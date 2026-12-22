@@ -88,8 +88,49 @@ struct LambScalar {
     kPromoteNumeric,
     kNullIf,
     kEmptyIn,
-    kCheckBool
+    kCheckBool,
+    // Execution-only ops emitted solely by LowerLambScalarForExec() (never by
+    // Match/Merge/RewriteLambScalar).
+    kInRange,
+    kCaseLut
   };
+  // kInRange (E15): lhs = value (non-predicate kInt64/kDate/kTime),
+  // extra_operands[rhs..rhs+1] = {lo, hi} (both IsLiteralLeaf of the same type,
+  // non-predicate, hence non-NULL), op byte = bitmask of the two flags below.
+  static constexpr uint8_t kInRangeLoInclusive = 1U << 0U;
+  static constexpr uint8_t kInRangeHiInclusive = 1U << 1U;
+  static constexpr uint8_t kInRangeFlagsMask =
+      kInRangeLoInclusive | kInRangeHiInclusive;
+  // kCaseLut (E7a): lhs = key (non-predicate kInt64), rhs = offset into
+  // imm_words holding (3 + span) words: {base, packed_meta, else_val,
+  // values[0..span-1]}. packed_meta bits: [0..7]=span (1..16),
+  // [8..23]=null_mask, [24]=else_is_null, [25]=all_byte_values.
+  static constexpr uint8_t kCaseLutMaxSpan = 16U;
+  static constexpr size_t kCaseLutHeaderWords = 3U;
+  struct CaseLutView {
+    int64_t base{};
+    uint8_t span{};
+    uint16_t null_mask{};
+    int64_t else_val{};
+    bool else_is_null{};
+    bool all_byte_values{};
+    std::array<int64_t, kCaseLutMaxSpan> values{};
+    bool operator==(const CaseLutView&) const = default;
+  };
+  [[nodiscard]] static constexpr int64_t PackCaseLutMeta(
+      uint8_t span, uint16_t null_mask, bool else_is_null,
+      bool all_byte_values) noexcept {
+    const uint64_t m = static_cast<uint64_t>(span) |
+                       (static_cast<uint64_t>(null_mask) << 8U) |
+                       (else_is_null ? (uint64_t{1} << 24U) : 0ULL) |
+                       (all_byte_values ? (uint64_t{1} << 25U) : 0ULL);
+    return std::bit_cast<int64_t>(m);
+  }
+  [[nodiscard]] static constexpr size_t CaseLutWordCount(
+      int64_t packed_meta) noexcept {
+    return kCaseLutHeaderWords +
+           static_cast<size_t>(std::bit_cast<uint64_t>(packed_meta) & 0xFFULL);
+  }
   // Explicit mask-refinement operations (stored in Inst::op when kind ==
   // kMask). Every kMask refines its parent mask MaskOf(id), forming a strict
   // dominance tree rooted at kRootMask (0). Fatal errors bypass kOnError
@@ -200,6 +241,20 @@ struct LambScalar {
     [[nodiscard]] constexpr DerivedKind GetDerivedKind() const noexcept {
       return static_cast<DerivedKind>(static_cast<uint8_t>(unary));
     }
+    [[nodiscard]] static constexpr Inst MakeInRange(uint32_t value_id,
+                                                    uint32_t extra_off,
+                                                    uint8_t flags) noexcept {
+      return Inst(Kind::kInRange, value_id, extra_off,
+                  static_cast<BinaryOperation>(flags), ValueType::kInt64);
+    }
+    [[nodiscard]] constexpr uint8_t InRangeFlags() const noexcept {
+      return static_cast<uint8_t>(op);
+    }
+    [[nodiscard]] static constexpr Inst MakeCaseLut(uint32_t key_id,
+                                                    uint32_t imm_off) noexcept {
+      return Inst(Kind::kCaseLut, key_id, imm_off, BinaryOperation{},
+                  ValueType::kInt64);
+    }
     [[nodiscard]] BindingScope Binding() const noexcept {
       if (kind == Kind::kInput) return BindingScope::kRow;
       if (kind == Kind::kFrameSlot || kind == Kind::kInSet ||
@@ -247,7 +302,7 @@ struct LambScalar {
   [[nodiscard]] static bool Predicate(const Inst& inst) noexcept {
     if (inst.predicate_result || inst.kind == Kind::kIsError ||
         inst.kind == Kind::kInSet || inst.kind == Kind::kEmptyIn ||
-        inst.kind == Kind::kCheckBool)
+        inst.kind == Kind::kCheckBool || inst.kind == Kind::kInRange)
       return true;
     if (inst.kind == Kind::kCallBuiltin) {
       using enum ScalarFunctionId;
@@ -427,6 +482,9 @@ struct LambScalar {
     if (op.kind == kSelect) {
       visit(SelectThen(id), Mask::kThen);
       visit(SelectElse(id), Mask::kElse);
+    } else if (op.kind == kInRange) {
+      visit(InRangeLo(id), Mask::kAfterLeft);
+      visit(InRangeHi(id), Mask::kAfterBoth);
     } else if (op.kind == kIfError) {
       visit(op.rhs, Mask::kRecovery);
     } else if (op.kind == kCoalesce) {
@@ -561,6 +619,8 @@ struct LambScalar {
       case kSafeCast:
       case kPromoteNumeric:
       case kNullIf:
+      case kInRange:
+      case kCaseLut:
         return false;
       case kCheckBool:
         return true;
@@ -1025,6 +1085,27 @@ struct LambScalar {
   }
   [[nodiscard]] uint32_t SelectElse(size_t id) const noexcept {
     return extra_operands[code[id].rhs + 1];
+  }
+  [[nodiscard]] uint32_t InRangeLo(size_t id) const noexcept {
+    return extra_operands[code[id].rhs];
+  }
+  [[nodiscard]] uint32_t InRangeHi(size_t id) const noexcept {
+    return extra_operands[code[id].rhs + 1];
+  }
+  [[nodiscard]] CaseLutView DecodeCaseLut(const Inst& inst) const noexcept {
+    CaseLutView v;
+    v.base = imm_words[inst.rhs];
+    const uint64_t m = std::bit_cast<uint64_t>(imm_words[inst.rhs + 1]);
+    v.span = static_cast<uint8_t>(m & 0xFFU);
+    v.null_mask = static_cast<uint16_t>((m >> 8U) & 0xFFFFU);
+    v.else_is_null = (m & (uint64_t{1} << 24U)) != 0;
+    v.all_byte_values = (m & (uint64_t{1} << 25U)) != 0;
+    v.else_val = imm_words[inst.rhs + 2];
+    v.values.fill(v.else_val);
+    for (uint8_t s = 0; s < v.span; ++s) {
+      v.values[s] = imm_words[inst.rhs + kCaseLutHeaderWords + s];
+    }
+    return v;
   }
   [[nodiscard]] uint32_t CallArg(size_t id, uint8_t index) const noexcept {
     const auto& inst = code[id];
@@ -1833,6 +1914,54 @@ struct LambScalar {
             return false;
           break;
         }
+        case Kind::kInRange: {
+          if (inst.type != ValueType::kInt64 ||
+              (inst.InRangeFlags() & ~kInRangeFlagsMask) != 0 ||
+              !is_val(inst.lhs) || inst.rhs > extra_operands.size() ||
+              extra_operands.size() - inst.rhs < 2)
+            return false;
+          const uint32_t lo_id = extra_operands[inst.rhs];
+          const uint32_t hi_id = extra_operands[inst.rhs + 1];
+          if (!is_val(lo_id) || !is_val(hi_id)) return false;
+          const Inst& xi = code[inst.lhs];
+          const Inst& li = code[lo_id];
+          const Inst& hi = code[hi_id];
+          if (!IsLiteralLeaf(li.kind) || !IsLiteralLeaf(hi.kind)) return false;
+          if (xi.type != ValueType::kInt64 && xi.type != ValueType::kDate &&
+              xi.type != ValueType::kTime)
+            return false;
+          if (li.type != xi.type || hi.type != xi.type || Predicate(xi) ||
+              Predicate(li) || Predicate(hi))
+            return false;
+          break;
+        }
+        case Kind::kCaseLut: {
+          if (inst.op != BinaryOperation{} || inst.type != ValueType::kInt64 ||
+              !is_val(inst.lhs) || code[inst.lhs].type != ValueType::kInt64 ||
+              Predicate(code[inst.lhs]) || inst.rhs > imm_words.size() ||
+              imm_words.size() - inst.rhs < kCaseLutHeaderWords)
+            return false;
+          const uint64_t mu = std::bit_cast<uint64_t>(imm_words[inst.rhs + 1]);
+          if ((mu >> 26U) != 0) return false;
+          const auto span = static_cast<uint8_t>(mu & 0xFFU);
+          if (span == 0 || span > kCaseLutMaxSpan) return false;
+          const auto null_mask = static_cast<uint16_t>((mu >> 8U) & 0xFFFFU);
+          if (span < kCaseLutMaxSpan && (null_mask >> span) != 0) return false;
+          if (imm_words.size() - inst.rhs < kCaseLutHeaderWords + span)
+            return false;
+          const bool else_null = (mu & (uint64_t{1} << 24U)) != 0;
+          const bool all_byte = (mu & (uint64_t{1} << 25U)) != 0;
+          if (all_byte) {
+            const int64_t ev = imm_words[inst.rhs + 2];
+            if (!else_null && (ev < 0 || ev > 255)) return false;
+            for (uint8_t s = 0; s < span; ++s) {
+              if ((null_mask & (uint16_t{1} << s)) != 0) continue;
+              const int64_t sv = imm_words[inst.rhs + kCaseLutHeaderWords + s];
+              if (sv < 0 || sv > 255) return false;
+            }
+          }
+          break;
+        }
         case Kind::kNullIf:
           if (inst.op != BinaryOperation::kEquals || !is_val(inst.lhs) ||
               !is_val(inst.rhs) || inst.type != code[inst.lhs].type)
@@ -1940,6 +2069,11 @@ struct LambScalar {
                 !dom_edge(masks[SelectThen(i)], m, MaskOp::kIsTrue, inst.lhs) ||
                 !dom_edge(masks[SelectElse(i)], m, MaskOp::kIsNotTrue,
                           inst.lhs))
+              return false;
+            break;
+          case kInRange:
+            if (!dom(masks[inst.lhs], m) || !dom(masks[InRangeLo(i)], m) ||
+                !dom(masks[InRangeHi(i)], m))
               return false;
             break;
           case kCoalesce:

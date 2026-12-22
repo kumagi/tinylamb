@@ -484,7 +484,7 @@ inline void RecordReplay(EvalOutcome& out, uint32_t lane) noexcept {
   if (cell.type != expected) return false;
   switch (expected) {
     case ValueType::kInt64:
-      if (cell.IsUnsigned()) return false;
+      if (cell.IsUnsigned() || cell.Collation() == 4) return false;
       dst.I64()[lane] = cell.value.int_value;
       return true;
     case ValueType::kDate:
@@ -501,6 +501,7 @@ inline void RecordReplay(EvalOutcome& out, uint32_t lane) noexcept {
       dst.Slice()[lane] = SliceLane{cell.value.varchar_value, nullptr};
       return true;
     case ValueType::kBytes:
+      if (cell.IsVector()) return false;
       dst.Slice()[lane] = SliceLane{cell.value.varchar_value, nullptr};
       return true;
     case ValueType::kNumeric:
@@ -1445,6 +1446,67 @@ inline void EvalGreatestLeastN(const LambScalar& program, size_t id,
         dst.null_mask = active;
         dst.err_mask = 0ULL;
         continue;
+      case kInRange: {
+        const Slot& xs = slots[inst.lhs];
+        const Slot& ls = slots[program.InRangeLo(id)];
+        const Slot& hs = slots[program.InRangeHi(id)];
+        const uint64_t err = xs.err_mask & active;
+        const uint64_t ok = active & ~err;
+        const uint64_t sn = xs.null_mask & ok;
+        const uint64_t snn = ok & ~sn;
+        const uint8_t flags = inst.InRangeFlags();
+        const bool lo_inc = (flags & LambScalar::kInRangeLoInclusive) != 0;
+        const bool hi_inc = (flags & LambScalar::kInRangeHiInclusive) != 0;
+        const int64_t* xv = xs.I64();
+        const int64_t* lv = ls.I64();
+        const int64_t* hv = hs.I64();
+        int64_t* out = dst.I64();
+        ForEachBit(snn, [&](uint32_t l) noexcept {
+          const int64_t x = xv[l];
+          const int64_t lo = lv[l];
+          const int64_t hi = hv[l];
+          const bool ok_lo = lo_inc ? (x >= lo) : (x > lo);
+          const bool ok_hi = hi_inc ? (x <= hi) : (x < hi);
+          out[l] = (ok_lo && ok_hi) ? 1 : 0;
+        });
+        dst.null_mask = sn;
+        dst.err_mask = err;
+        break;
+      }
+      case kCaseLut: {
+        const Slot& ks = slots[inst.lhs];
+        const auto lut = program.DecodeCaseLut(inst);
+        const uint64_t err = ks.err_mask & active;
+        const uint64_t ok = active & ~err;
+        const uint64_t kn = ks.null_mask & ok;
+        const uint64_t knn = ok & ~kn;
+        const int64_t* kv = ks.I64();
+        int64_t* out = dst.I64();
+        uint64_t nm = lut.else_is_null ? kn : 0ULL;
+        if (!lut.else_is_null) {
+          ForEachBit(kn, [&](uint32_t l) noexcept { out[l] = lut.else_val; });
+        }
+        const uint64_t base_u = std::bit_cast<uint64_t>(lut.base);
+        ForEachBit(knn, [&](uint32_t l) noexcept {
+          const uint64_t rel = std::bit_cast<uint64_t>(kv[l]) - base_u;
+          if (rel < lut.span) {
+            if ((lut.null_mask & (uint16_t{1} << rel)) != 0) {
+              nm |= (uint64_t{1} << l);
+              out[l] = 0;
+            } else {
+              out[l] = lut.values[rel];
+            }
+          } else if (lut.else_is_null) {
+            nm |= (uint64_t{1} << l);
+            out[l] = 0;
+          } else {
+            out[l] = lut.else_val;
+          }
+        });
+        dst.null_mask = nm;
+        dst.err_mask = err;
+        break;
+      }
       case kCheckBool: {
         const Slot& s = slots[inst.lhs];
         uint64_t err = s.err_mask & active;

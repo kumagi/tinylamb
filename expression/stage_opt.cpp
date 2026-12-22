@@ -178,6 +178,69 @@ size_t CanonicalizeCommutative(LambScalar& program) {
   return commuted;
 }
 
+// E15: move literal-leaf operands to the RHS of commutative binaries and
+// ordered comparisons (flipping `<`/`<=`/`>`/`>=`) when both subtrees are
+// error/fatal-free and dominate the enclosing mask. Used only by
+// `LowerLambScalarForExec` so `RewriteLambScalar` keeps `Match`/`Merge` order.
+size_t CanonicalizeConstRhs(LambScalar& program) {
+  const size_t n = program.code.size();
+  const auto meta = program.Analyze();
+  std::vector<uint8_t> subtree_err(n, 0);
+  for (size_t i = 0; i < n; ++i) {
+    uint8_t err = (meta[i].MayError() || meta[i].HasFatal()) ? 1U : 0U;
+    if (err == 0) {
+      program.ForEachOperand(
+          static_cast<uint32_t>(i), [&](uint32_t child, LambScalar::Mask) {
+            err = static_cast<uint8_t>(err | subtree_err[child]);
+          });
+    }
+    subtree_err[i] = err;
+  }
+  auto flip_cmp =
+      [](BinaryOperation op) noexcept -> std::optional<BinaryOperation> {
+    using enum BinaryOperation;
+    switch (op) {
+      case kLessThan:
+        return kGreaterThan;
+      case kLessThanEquals:
+        return kGreaterThanEquals;
+      case kGreaterThan:
+        return kLessThan;
+      case kGreaterThanEquals:
+        return kLessThanEquals;
+      default:
+        return std::nullopt;
+    }
+  };
+  auto lit_rank = [](Kind k) noexcept -> int {
+    if (k == Kind::kImm) return 2;
+    if (k == Kind::kFrameSlot) return 1;
+    return 0;
+  };
+  size_t swapped = 0;
+  for (size_t i = 0; i < n; ++i) {
+    Inst& inst = program.code[i];
+    if (inst.kind != Kind::kBinary) continue;
+    const bool comm = IsCommutativeBinary(inst);
+    const auto flipped =
+        comm ? std::optional<BinaryOperation>{inst.op} : flip_cmp(inst.op);
+    if (!flipped) continue;
+    const Inst& li = program.code[inst.lhs];
+    const Inst& ri = program.code[inst.rhs];
+    if (li.type != ri.type) continue;
+    if (lit_rank(li.kind) <= lit_rank(ri.kind)) continue;
+    if (subtree_err[inst.lhs] != 0 || subtree_err[inst.rhs] != 0) continue;
+    const uint32_t m = program.MaskOf(i);
+    if (!SafeMaskDominates(program, meta, program.MaskOf(inst.lhs), m) ||
+        !SafeMaskDominates(program, meta, program.MaskOf(inst.rhs), m))
+      continue;
+    std::swap(inst.lhs, inst.rhs);
+    inst.op = *flipped;
+    ++swapped;
+  }
+  return swapped;
+}
+
 // E6: stage-wide masked GVN + effect-aware DCE via `ScalarEditor`. Reuses an
 // earlier live definition only when its enclosing mask dominates the current
 // instruction's mask, never hoisting or widening a throwing instruction's
@@ -223,30 +286,193 @@ struct ExtractedBound {
   uint32_t value_id{};
   uint32_t bound_id{};
   bool is_lower{false};
+  bool inclusive{true};
 };
 
-[[nodiscard]] std::optional<ExtractedBound> ExtractInclusiveRangeBound(
-    const LambScalar& program, std::span<const InstMeta> meta,
-    uint32_t id) noexcept {
+[[nodiscard]] bool SameRangeValue(const LambScalar& program,
+                                  std::span<const size_t> input_columns,
+                                  uint32_t a, uint32_t b) noexcept {
+  if (a == b) return true;
+  const Inst& ia = program.code[a];
+  const Inst& ib = program.code[b];
+  if (ia.kind != Kind::kInput || ib.kind != Kind::kInput ||
+      ia.type != ib.type || ia.predicate_result || ib.predicate_result)
+    return false;
+  if (ia.lhs == ib.lhs) return true;
+  return ia.lhs < input_columns.size() && ib.lhs < input_columns.size() &&
+         input_columns[ia.lhs] == input_columns[ib.lhs];
+}
+
+[[nodiscard]] std::optional<ExtractedBound> ExtractRangeBound(
+    const LambScalar& program, std::span<const InstMeta> meta, uint32_t id,
+    bool require_literal_leaf, bool inclusive_only) noexcept {
   const Inst& inst = program.code[id];
   if (inst.kind != Kind::kBinary) return {};
-  if (inst.op != BinaryOperation::kGreaterThanEquals &&
-      inst.op != BinaryOperation::kLessThanEquals)
+  using enum BinaryOperation;
+  const bool is_inc =
+      inst.op == kGreaterThanEquals || inst.op == kLessThanEquals;
+  const bool is_strict = inst.op == kGreaterThan || inst.op == kLessThan;
+  if (!is_inc && (inclusive_only || !is_strict)) return {};
+  const Inst& li = program.code[inst.lhs];
+  const Inst& ri = program.code[inst.rhs];
+  if (li.type != ri.type || !IsIntegerLike(li.type) ||
+      LambScalar::Predicate(li) || LambScalar::Predicate(ri))
     return {};
-  const ValueType lt = program.code[inst.lhs].type;
-  const ValueType rt = program.code[inst.rhs].type;
-  if (lt != rt || !IsIntegerLike(lt)) return {};
-  const bool lhs_inv = IsQueryInvariantScalar(program, meta, inst.lhs);
-  const bool rhs_inv = IsQueryInvariantScalar(program, meta, inst.rhs);
+  const bool lhs_inv = require_literal_leaf
+                           ? LambScalar::IsLiteralLeaf(li.kind)
+                           : IsQueryInvariantScalar(program, meta, inst.lhs);
+  const bool rhs_inv = require_literal_leaf
+                           ? LambScalar::IsLiteralLeaf(ri.kind)
+                           : IsQueryInvariantScalar(program, meta, inst.rhs);
   if (rhs_inv && !lhs_inv) {
-    return ExtractedBound{inst.lhs, inst.rhs,
-                          inst.op == BinaryOperation::kGreaterThanEquals};
+    return ExtractedBound{
+        inst.lhs, inst.rhs,
+        inst.op == kGreaterThanEquals || inst.op == kGreaterThan, is_inc};
   }
   if (lhs_inv && !rhs_inv) {
     return ExtractedBound{inst.rhs, inst.lhs,
-                          inst.op == BinaryOperation::kLessThanEquals};
+                          inst.op == kLessThanEquals || inst.op == kLessThan,
+                          is_inc};
   }
   return {};
+}
+
+// E7a: matches a pure simple CASE chain (2..16 arms, span <= 16) on a
+// non-predicate INT64 key rooted at `root_id`, inserting inner `kSelect` links
+// into `inner_links` when non-null.
+[[nodiscard]] std::optional<std::pair<uint32_t, LambScalar::CaseLutView>>
+TryMatchCaseLut(const LambScalar& program, std::span<const InstMeta> meta,
+                uint32_t root_id, std::unordered_set<uint32_t>* inner_links) {
+  const Inst& root = program.code[root_id];
+  if (root.kind != Kind::kSelect || root.type != ValueType::kInt64 ||
+      LambScalar::Predicate(root))
+    return std::nullopt;
+  auto parse_case_eq = [&](uint32_t cmp_id, uint32_t* key_out,
+                           int64_t* imm_out) noexcept -> bool {
+    const Inst& ci = program.code[cmp_id];
+    if (ci.kind != Kind::kBinary || ci.op != BinaryOperation::kEquals)
+      return false;
+    const Inst& li = program.code[ci.lhs];
+    const Inst& ri = program.code[ci.rhs];
+    if (li.type != ValueType::kInt64 || ri.type != ValueType::kInt64 ||
+        LambScalar::Predicate(li) || LambScalar::Predicate(ri))
+      return false;
+    if (ri.kind == Kind::kImm && li.kind != Kind::kImm) {
+      *key_out = ci.lhs;
+      *imm_out = program.imm_words[ri.lhs];
+      return true;
+    }
+    if (li.kind == Kind::kImm && ri.kind != Kind::kImm) {
+      *key_out = ci.rhs;
+      *imm_out = program.imm_words[li.lhs];
+      return true;
+    }
+    return false;
+  };
+  auto parse_pure_int_leaf = [&](uint32_t leaf_id, int64_t* val_out,
+                                 bool* null_out) noexcept -> bool {
+    const Inst& li = program.code[leaf_id];
+    if (li.type != ValueType::kInt64 || LambScalar::Predicate(li)) return false;
+    if (li.kind == Kind::kNull) {
+      *val_out = 0;
+      *null_out = true;
+      return true;
+    }
+    if (li.kind == Kind::kImm) {
+      *val_out = program.imm_words[li.lhs];
+      *null_out = false;
+      return true;
+    }
+    return false;
+  };
+  struct CaseArm {
+    int64_t key{};
+    int64_t val{};
+    bool is_null{};
+  };
+  std::array<CaseArm, LambScalar::kCaseLutMaxSpan> arms{};
+  std::array<uint32_t, LambScalar::kCaseLutMaxSpan> seen_links{};
+  size_t arm_count = 0;
+  size_t link_count = 0;
+  uint32_t key_id = UINT32_MAX;
+  uint32_t cur = root_id;
+  int64_t else_val = 0;
+  bool else_is_null = false;
+  int64_t min_k = 0;
+  int64_t max_k = 0;
+  while (true) {
+    if (arm_count >= LambScalar::kCaseLutMaxSpan) return std::nullopt;
+    const Inst& si = program.code[cur];
+    if (si.kind != Kind::kSelect || si.type != ValueType::kInt64 ||
+        LambScalar::Predicate(si))
+      return std::nullopt;
+    uint32_t this_key = 0;
+    int64_t k_val = 0;
+    int64_t then_val = 0;
+    bool then_null = false;
+    if (!parse_case_eq(si.lhs, &this_key, &k_val) ||
+        !parse_pure_int_leaf(program.SelectThen(cur), &then_val, &then_null))
+      return std::nullopt;
+    if (arm_count == 0) {
+      key_id = this_key;
+      min_k = max_k = k_val;
+    } else {
+      if (this_key != key_id) return std::nullopt;
+      min_k = std::min(min_k, k_val);
+      max_k = std::max(max_k, k_val);
+      if (static_cast<platform::UInt128>(max_k) -
+              static_cast<platform::UInt128>(min_k) >=
+          LambScalar::kCaseLutMaxSpan)
+        return std::nullopt;
+    }
+    arms[arm_count++] = CaseArm{k_val, then_val, then_null};
+    const uint32_t el = program.SelectElse(cur);
+    if (parse_pure_int_leaf(el, &else_val, &else_is_null)) break;
+    if (program.code[el].kind == Kind::kSelect) {
+      if (link_count < seen_links.size()) seen_links[link_count++] = el;
+      cur = el;
+      continue;
+    }
+    return std::nullopt;
+  }
+  if (arm_count < 2) return std::nullopt;
+  if (!SafeMaskDominates(program, meta, program.MaskOf(key_id),
+                         program.MaskOf(root_id)))
+    return std::nullopt;
+  if (inner_links != nullptr) {
+    for (size_t k = 0; k < link_count; ++k) inner_links->insert(seen_links[k]);
+  }
+  LambScalar::CaseLutView lut;
+  lut.base = min_k;
+  lut.span = static_cast<uint8_t>(static_cast<uint64_t>(max_k) -
+                                  static_cast<uint64_t>(min_k) + 1U);
+  lut.else_val = else_val;
+  lut.else_is_null = else_is_null;
+  lut.values.fill(else_val);
+  lut.null_mask = 0;
+  uint16_t seen = 0;
+  for (size_t a = 0; a < arm_count; ++a) {
+    const auto slot = static_cast<uint8_t>(static_cast<uint64_t>(arms[a].key) -
+                                           static_cast<uint64_t>(min_k));
+    const auto bit = static_cast<uint16_t>(uint16_t{1} << slot);
+    if ((seen & bit) != 0) continue;  // First match wins.
+    seen |= bit;
+    lut.values[slot] = arms[a].val;
+    if (arms[a].is_null) lut.null_mask |= bit;
+  }
+  if (else_is_null) {
+    for (uint8_t s = 0; s < lut.span; ++s) {
+      const auto bit = static_cast<uint16_t>(uint16_t{1} << s);
+      if ((seen & bit) == 0) lut.null_mask |= bit;
+    }
+  }
+  bool all_byte = else_is_null || (else_val >= 0 && else_val <= 255);
+  for (uint8_t s = 0; s < lut.span && all_byte; ++s) {
+    if ((lut.null_mask & (uint16_t{1} << s)) != 0) continue;
+    all_byte = lut.values[s] >= 0 && lut.values[s] <= 255;
+  }
+  lut.all_byte_values = all_byte;
+  return std::pair{key_id, lut};
 }
 
 StageOptResult AnalyzeImpl(const LambScalar& program,
@@ -295,15 +521,6 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
       set_err(f, JoinErrorState(child_err, ErrorState::kMaySqlError),
               FactStrength::kNone);
     }
-  };
-
-  auto add_const_spec = [&](uint32_t inst_id, ConstSpecializeHint::Kind kind,
-                            uint64_t param) {
-    if (result.const_spec_hints.size() >= options.max_const_specialize_hints)
-      return;
-    result.const_spec_hints.push_back(
-        ConstSpecializeHint{inst_id, kind, param});
-    ++result.stats.const_spec_hints;
   };
 
   // Forward pass: E1 bool_canonical, E2a-b interval & ZoneMap guard
@@ -566,14 +783,6 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           } else {
             set_err(f, child_err, child_err_s);
           }
-          if ((inst.op == BinaryOperation::kEquals ||
-               inst.op == BinaryOperation::kNotEquals) &&
-              LambScalar::SliceInput(li.type) &&
-              LambScalar::SliceInput(ri.type) && ri.kind == Kind::kImm &&
-              ri.rhs <= 16) {
-            add_const_spec(static_cast<uint32_t>(i),
-                           ConstSpecializeHint::Kind::kFixedLenCmp, ri.rhs);
-          }
         } else if (LambScalar::IsLogical(inst.op)) {
           f.bool_canonical = FactStrength::kProven;
           const auto [ns, ns_s] = JoinNullWithStrength(
@@ -582,31 +791,19 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           set_bool_range(f);
           f.unchecked = FactStrength::kProven;
           set_err(f, child_err, child_err_s);
-          // E4: detect `x >= lo && x <= hi` on integer/date/time values.
+          // Count unlowered `x >= lo && x <= hi` pairs for EXPLAIN/planner
+          // stats (execution lowers directly to `kInRange`).
           if (inst.op == BinaryOperation::kAnd) {
-            auto same_value = [&](uint32_t a, uint32_t b) noexcept {
-              if (a == b) return true;
-              const Inst& ia = program.code[a];
-              const Inst& ib = program.code[b];
-              if (ia.kind != Kind::kInput || ib.kind != Kind::kInput ||
-                  ia.type != ib.type || ia.predicate_result ||
-                  ib.predicate_result)
-                return false;
-              if (ia.lhs == ib.lhs) return true;
-              return ia.lhs < options.input_columns.size() &&
-                     ib.lhs < options.input_columns.size() &&
-                     options.input_columns[ia.lhs] ==
-                         options.input_columns[ib.lhs];
-            };
-            const auto lb = ExtractInclusiveRangeBound(program, meta, inst.lhs);
-            const auto rb = ExtractInclusiveRangeBound(program, meta, inst.rhs);
-            if (lb && rb && same_value(lb->value_id, rb->value_id) &&
+            const auto lb = ExtractRangeBound(program, meta, inst.lhs,
+                                              /*require_literal_leaf=*/false,
+                                              /*inclusive_only=*/true);
+            const auto rb = ExtractRangeBound(program, meta, inst.rhs,
+                                              /*require_literal_leaf=*/false,
+                                              /*inclusive_only=*/true);
+            if (lb && rb &&
+                SameRangeValue(program, options.input_columns, lb->value_id,
+                               rb->value_id) &&
                 lb->is_lower != rb->is_lower) {
-              const uint32_t lo_id = lb->is_lower ? lb->bound_id : rb->bound_id;
-              const uint32_t hi_id = lb->is_lower ? rb->bound_id : lb->bound_id;
-              f.in_range_match = true;
-              result.in_range_hints.push_back(InRangeHint{
-                  static_cast<uint32_t>(i), lb->value_id, lo_id, hi_id});
               ++result.stats.in_range_detected;
             }
           }
@@ -672,9 +869,6 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
             if (rv && *rv >= 0 && *rv < 64) {
               f.unchecked = FactStrength::kProven;
               set_err(f, child_err, child_err_s);
-              add_const_spec(static_cast<uint32_t>(i),
-                             ConstSpecializeHint::Kind::kShiftWidth,
-                             static_cast<uint64_t>(*rv));
             } else {
               set_err(f, JoinErrorState(child_err, ErrorState::kMaySqlError),
                       FactStrength::kNone);
@@ -878,9 +1072,6 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           if (rv && *rv >= 0 && *rv < 64) {
             f.unchecked = FactStrength::kProven;
             set_err(f, child_err, child_err_s);
-            add_const_spec(static_cast<uint32_t>(i),
-                           ConstSpecializeHint::Kind::kShiftWidth,
-                           static_cast<uint64_t>(*rv));
           } else {
             set_err(f, JoinErrorState(child_err, ErrorState::kMaySqlError),
                     FactStrength::kNone);
@@ -1213,6 +1404,40 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         set_err(f, ErrorState::kMayFatal, FactStrength::kNone);
         break;
       }
+      case Kind::kInRange: {
+        const auto& lf = result.facts[inst.lhs];
+        set_null(f, lf.null_state, lf.null_strength);
+        f.bool_canonical = FactStrength::kProven;
+        set_bool_range(f);
+        f.unchecked = FactStrength::kProven;
+        set_err(f, lf.error_state, lf.error_strength);
+        ++result.stats.in_range_detected;
+        break;
+      }
+      case Kind::kCaseLut: {
+        const auto& lf = result.facts[inst.lhs];
+        const auto lut = program.DecodeCaseLut(inst);
+        const uint32_t full_mask = (uint32_t{1} << lut.span) - 1U;
+        if (!lut.else_is_null && lut.null_mask == 0) {
+          set_null(f, NullState::kNotNull, FactStrength::kProven);
+        } else if (lut.else_is_null && lut.null_mask == full_mask) {
+          set_null(f, NullState::kAlwaysNull, FactStrength::kProven);
+        } else {
+          set_null(f, NullState::kMayNull, FactStrength::kNone);
+        }
+        IntRange r = lut.else_is_null ? IntRange::Empty()
+                                      : IntRange::Singleton(lut.else_val);
+        for (uint8_t s = 0; s < lut.span; ++s) {
+          if ((lut.null_mask & (uint16_t{1} << s)) != 0) continue;
+          r = IntRange::Union(r, IntRange::Singleton(lut.values[s]));
+        }
+        f.int_range = r;
+        f.range_strength = FactStrength::kProven;
+        f.unchecked = FactStrength::kProven;
+        set_err(f, lf.error_state, lf.error_strength);
+        ++result.stats.case_luts_detected;
+        break;
+      }
     }
 
     if (LambScalar::IsValueKind(inst.kind) && inst.type == ValueType::kInt64 &&
@@ -1406,160 +1631,17 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
     }
   }
 
-  // E7a: detect pure simple CASE chains on non-predicate INT64 keys with
-  // 2..16 branches spanning <= 16 integer values. Skip inner chain links so
-  // only the root kSelect receives a CaseLutHint.
-  auto parse_case_eq = [&](uint32_t cmp_id, uint32_t* key_out,
-                           int64_t* imm_out) noexcept -> bool {
-    const Inst& ci = program.code[cmp_id];
-    if (ci.kind != Kind::kBinary || ci.op != BinaryOperation::kEquals)
-      return false;
-    const Inst& li = program.code[ci.lhs];
-    const Inst& ri = program.code[ci.rhs];
-    if (li.type != ValueType::kInt64 || ri.type != ValueType::kInt64 ||
-        LambScalar::Predicate(li) || LambScalar::Predicate(ri))
-      return false;
-    if (ri.kind == Kind::kImm && li.kind != Kind::kImm) {
-      *key_out = ci.lhs;
-      *imm_out = program.imm_words[ri.lhs];
-      return true;
-    }
-    if (li.kind == Kind::kImm && ri.kind != Kind::kImm) {
-      *key_out = ci.rhs;
-      *imm_out = program.imm_words[li.lhs];
-      return true;
-    }
-    return false;
-  };
-  auto parse_pure_int_leaf = [&](uint32_t leaf_id, int64_t* val_out,
-                                 bool* null_out) noexcept -> bool {
-    const Inst& li = program.code[leaf_id];
-    if (li.type != ValueType::kInt64 || LambScalar::Predicate(li)) return false;
-    if (li.kind == Kind::kNull) {
-      *val_out = 0;
-      *null_out = true;
-      return true;
-    }
-    if (li.kind == Kind::kImm) {
-      *val_out = program.imm_words[li.lhs];
-      *null_out = false;
-      return true;
-    }
-    return false;
-  };
+  // E7a: count unlowered simple CASE chains for stats (execution lowers
+  // directly to `kCaseLut` in `LowerLambScalarForExec`).
   std::unordered_set<uint32_t> inner_case_links;
   for (size_t i = n; i-- > 0;) {
     if (!meta[i].IsLive()) continue;
-    const Inst& root = program.code[i];
-    if (root.kind != Kind::kSelect || root.type != ValueType::kInt64 ||
-        LambScalar::Predicate(root) ||
-        inner_case_links.contains(static_cast<uint32_t>(i)))
+    const auto id = static_cast<uint32_t>(i);
+    if (program.code[i].kind != Kind::kSelect || inner_case_links.contains(id))
       continue;
-    struct CaseArm {
-      int64_t key{};
-      int64_t val{};
-      bool is_null{};
-    };
-    std::array<CaseArm, 16> arms{};
-    size_t arm_count = 0;
-    uint32_t key_id = UINT32_MAX;
-    uint32_t cur = static_cast<uint32_t>(i);
-    int64_t else_val = 0;
-    bool else_is_null = false;
-    bool ok = true;
-    int64_t min_k = 0;
-    int64_t max_k = 0;
-    while (true) {
-      if (arm_count >= 16) {
-        ok = false;
-        break;
-      }
-      const Inst& si = program.code[cur];
-      if (si.kind != Kind::kSelect || si.type != ValueType::kInt64 ||
-          LambScalar::Predicate(si)) {
-        ok = false;
-        break;
-      }
-      uint32_t this_key = 0;
-      int64_t k_val = 0;
-      int64_t then_val = 0;
-      bool then_null = false;
-      if (!parse_case_eq(si.lhs, &this_key, &k_val) ||
-          !parse_pure_int_leaf(program.SelectThen(cur), &then_val,
-                               &then_null)) {
-        ok = false;
-        break;
-      }
-      if (arm_count == 0) {
-        key_id = this_key;
-        min_k = max_k = k_val;
-      } else {
-        if (this_key != key_id) {
-          ok = false;
-          break;
-        }
-        min_k = std::min(min_k, k_val);
-        max_k = std::max(max_k, k_val);
-        if (static_cast<platform::UInt128>(max_k) -
-                static_cast<platform::UInt128>(min_k) >=
-            16U) {
-          ok = false;
-          break;
-        }
-      }
-      arms[arm_count++] = CaseArm{k_val, then_val, then_null};
-      const uint32_t el = program.SelectElse(cur);
-      if (parse_pure_int_leaf(el, &else_val, &else_is_null)) {
-        break;
-      }
-      if (program.code[el].kind == Kind::kSelect) {
-        inner_case_links.insert(el);
-        cur = el;
-        continue;
-      }
-      ok = false;
-      break;
+    if (TryMatchCaseLut(program, meta, id, &inner_case_links)) {
+      ++result.stats.case_luts_detected;
     }
-    if (!ok || arm_count < 2) continue;
-    // Key must dominate all arms (already guaranteed by SSA order) and
-    // must not introduce extra masked evaluation differences.
-    if (program.MaskOf(key_id) != program.MaskOf(i)) continue;
-    CaseLutHint hint;
-    hint.root_select_id = static_cast<uint32_t>(i);
-    hint.key_id = key_id;
-    hint.base = min_k;
-    hint.span = static_cast<uint8_t>(static_cast<uint64_t>(max_k) -
-                                     static_cast<uint64_t>(min_k) + 1U);
-    hint.else_val = else_val;
-    hint.else_is_null = else_is_null;
-    hint.values.fill(else_val);
-    hint.null_mask = 0;
-    uint16_t seen = 0;
-    for (size_t a = 0; a < arm_count; ++a) {
-      const auto slot = static_cast<uint8_t>(
-          static_cast<uint64_t>(arms[a].key) - static_cast<uint64_t>(min_k));
-      const uint16_t bit = static_cast<uint16_t>(uint16_t{1} << slot);
-      if ((seen & bit) != 0) continue;  // First match wins.
-      seen |= bit;
-      hint.values[slot] = arms[a].val;
-      if (arms[a].is_null) {
-        hint.null_mask |= bit;
-      }
-    }
-    if (else_is_null) {
-      for (uint8_t s = 0; s < hint.span; ++s) {
-        const uint16_t bit = static_cast<uint16_t>(uint16_t{1} << s);
-        if ((seen & bit) == 0) hint.null_mask |= bit;
-      }
-    }
-    bool all_byte = else_is_null || (else_val >= 0 && else_val <= 255);
-    for (uint8_t s = 0; s < hint.span && all_byte; ++s) {
-      if ((hint.null_mask & (uint16_t{1} << s)) != 0) continue;
-      all_byte = hint.values[s] >= 0 && hint.values[s] <= 255;
-    }
-    hint.all_byte_values = all_byte;
-    result.case_lut_hints.push_back(hint);
-    ++result.stats.case_luts_detected;
   }
 
   bool all_ok = true;
@@ -1600,6 +1682,432 @@ StageOptStats RewriteLambScalar(LambScalar& program,
   if (!program.Valid()) return stats;
   stats.commuted = CanonicalizeCommutative(program);
   RunMaskedGvnAndDce(program, options, stats);
+  return stats;
+}
+
+StageOptStats LowerLambScalarForExec(LambScalar& program,
+                                     const StageOptOptions& options) {
+  StageOptStats stats;
+  if (!program.Valid()) return stats;
+
+  stats.commuted += CanonicalizeCommutative(program);
+  stats.commuted += CanonicalizeConstRhs(program);
+
+  const ScalarEditor::Options ed_opts{
+      .input_columns = options.input_columns,
+      .domain_id = options.domain_id,
+      .regime = options.regime,
+      .collation = options.collation,
+      .hash_cons = true,
+      .canonicalize_builtin_binary = true,
+      .preserve_explicit_outputs = false,
+      .trust_frame_slot_eq_group = false,
+  };
+  auto run_gvn = [&]() -> bool {
+    auto ed = ScalarEditor::FromProgram(program, ed_opts,
+                                        /*preserve_implicit_root_inst=*/false);
+    if (!ed) return false;
+    if (ed->HashConsHits() == 0 && ed->LastDceEliminated() == 0 &&
+        ed->CanonicalizedCount() == 0) {
+      return false;
+    }
+    auto cand = ed->Commit();
+    if (!cand) return false;
+    program = std::move(*cand);
+    stats.gvn_eliminated += ed->HashConsHits();
+    stats.dce_eliminated += ed->LastDceEliminated();
+    return true;
+  };
+  (void)run_gvn();
+
+  // Bounded shrinking loop (E15 scalar algebra, direct kInRange, E7a direct
+  // kCaseLut, and E6 GVN/DCE). Uses strictly kProven facts (no runtime guards).
+  constexpr size_t kMaxIter = 6;
+  for (size_t iter = 0; iter < kMaxIter; ++iter) {
+    const size_t n = program.code.size();
+    const auto meta = program.Analyze();
+    const StageOptResult opt = AnalyzeLambScalar(program, options);
+    if (opt.facts.size() != n) break;
+
+    auto ed_opt = ScalarEditor::FromProgram(
+        program, ed_opts, /*preserve_implicit_root_inst=*/false);
+    if (!ed_opt) break;
+    // Guarantee 1:1 node IDs between `program.code` and `ed` before RAUW.
+    if (ed_opt->NodeCount() != n || ed_opt->HashConsHits() != 0 ||
+        ed_opt->LastDceEliminated() != 0 || ed_opt->CanonicalizedCount() != 0) {
+      auto cand = ed_opt->Commit();
+      if (!cand) break;
+      program = std::move(*cand);
+      stats.gvn_eliminated += ed_opt->HashConsHits();
+      stats.dce_eliminated += ed_opt->LastDceEliminated();
+      continue;
+    }
+    ScalarEditor& ed = *ed_opt;
+
+    std::vector<uint32_t> live_uses(n, 0);
+    if (program.outputs.empty()) {
+      ++live_uses[n - 1];
+    } else {
+      for (const uint32_t r : program.outputs) ++live_uses[r];
+    }
+    for (size_t i = 0; i < n; ++i) {
+      if (!meta[i].IsLive()) continue;
+      if (const uint32_t m = program.MaskOf(i); m != LambScalar::kRootMask) {
+        ++live_uses[m - 1U];
+      }
+      program.ForEachOperand(
+          static_cast<uint32_t>(i),
+          [&](uint32_t c, LambScalar::Mask) { ++live_uses[c]; });
+    }
+
+    auto can_replace = [&](uint32_t old_id, uint32_t new_id) noexcept {
+      if (old_id == new_id) return false;
+      const Inst& oi = program.code[old_id];
+      const Inst& ni = ed.InstAt(new_id);
+      if (oi.type != ni.type) return false;
+      if (LambScalar::Predicate(oi) != LambScalar::Predicate(ni)) return false;
+      // Valid() forbids a bare predicate_result kInput as implicit single root.
+      if (program.outputs.empty() && old_id + 1U == n &&
+          ni.kind == Kind::kInput && ni.predicate_result) {
+        return false;
+      }
+      return ed.MaskDominates(ed.MaskAt(new_id), program.MaskOf(old_id));
+    };
+    auto proven_nn_noerr = [&](uint32_t id) noexcept {
+      const auto& f = opt.facts[id];
+      return f.null_state == NullState::kNotNull &&
+             f.null_strength == FactStrength::kProven &&
+             f.error_state == ErrorState::kNever &&
+             f.error_strength == FactStrength::kProven;
+    };
+    auto proven_noerr = [&](uint32_t id) noexcept {
+      const auto& f = opt.facts[id];
+      return !meta[id].HasFatal() && f.error_state == ErrorState::kNever &&
+             f.error_strength == FactStrength::kProven;
+    };
+
+    // 1. E15 scalar algebra (strictly integer/bitwise/boolean/no-op cast;
+    //    never DOUBLE reassociation).
+    bool changed = false;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (!meta[i].IsLive() || ed.IsForwarded(i)) continue;
+      const Inst& inst = program.code[i];
+      const uint32_t m = program.MaskOf(i);
+      std::optional<uint32_t> repl;
+
+      if (inst.kind == Kind::kBinary && inst.type == ValueType::kInt64 &&
+          !LambScalar::Predicate(inst) &&
+          program.code[inst.lhs].type == ValueType::kInt64 &&
+          program.code[inst.rhs].type == ValueType::kInt64) {
+        const auto lv = Int64ImmValue(program, inst.lhs);
+        const auto rv = Int64ImmValue(program, inst.rhs);
+        using enum BinaryOperation;
+        if (inst.op == kAdd) {
+          if (rv && *rv == 0) {
+            repl = inst.lhs;
+          } else if (lv && *lv == 0) {
+            repl = inst.rhs;
+          } else if (rv && live_uses[inst.lhs] == 1U &&
+                     !ed.IsForwarded(inst.lhs)) {
+            const Inst& inner = program.code[inst.lhs];
+            if (inner.kind == Kind::kBinary && inner.op == kAdd &&
+                inner.type == ValueType::kInt64 &&
+                program.code[inner.lhs].type == ValueType::kInt64) {
+              if (const auto c1 = Int64ImmValue(program, inner.rhs)) {
+                const platform::Int128 sum =
+                    platform::Int128{*c1} + platform::Int128{*rv};
+                const bool same_sign =
+                    (*c1 >= 0 && *rv >= 0) || (*c1 <= 0 && *rv <= 0);
+                const bool both_proven =
+                    opt.facts[inst.lhs].unchecked == FactStrength::kProven &&
+                    opt.facts[i].unchecked == FactStrength::kProven;
+                if (sum >= IntRange::kMin && sum <= IntRange::kMax &&
+                    (same_sign || both_proven) &&
+                    ed.MaskDominates(ed.MaskAt(inner.lhs), m)) {
+                  const uint32_t cid = ed.AddImmFixed(
+                      ValueType::kInt64, static_cast<int64_t>(sum), m);
+                  repl =
+                      ed.AddBinary(kAdd, inner.lhs, cid, ValueType::kInt64, m);
+                }
+              }
+            }
+          }
+        } else if (inst.op == kSubtract) {
+          if (rv && *rv == 0) {
+            repl = inst.lhs;
+          } else if (inst.lhs == inst.rhs && proven_nn_noerr(inst.lhs)) {
+            repl = ed.AddImmFixed(ValueType::kInt64, 0, m);
+          }
+        } else if (inst.op == kMultiply) {
+          if (rv && *rv == 1) {
+            repl = inst.lhs;
+          } else if (lv && *lv == 1) {
+            repl = inst.rhs;
+          } else if (rv && *rv == 0 && proven_nn_noerr(inst.lhs)) {
+            repl = ed.AddImmFixed(ValueType::kInt64, 0, m);
+          } else if (lv && *lv == 0 && proven_nn_noerr(inst.rhs)) {
+            repl = ed.AddImmFixed(ValueType::kInt64, 0, m);
+          }
+        } else if (inst.op == kShiftLeft || inst.op == kShiftRight) {
+          if (rv && *rv == 0) repl = inst.lhs;
+        }
+      } else if (inst.kind == Kind::kCallBuiltin && inst.arity == 2 &&
+                 inst.type == ValueType::kInt64 &&
+                 program.code[inst.lhs].type == ValueType::kInt64 &&
+                 program.code[inst.rhs].type == ValueType::kInt64) {
+        const auto lv = Int64ImmValue(program, inst.lhs);
+        const auto rv = Int64ImmValue(program, inst.rhs);
+        using enum ScalarFunctionId;
+        if (inst.builtin == kInternalBitAnd) {
+          if (rv && *rv == -1) {
+            repl = inst.lhs;
+          } else if (lv && *lv == -1) {
+            repl = inst.rhs;
+          } else if ((rv && *rv == 0 && proven_nn_noerr(inst.lhs)) ||
+                     (lv && *lv == 0 && proven_nn_noerr(inst.rhs))) {
+            repl = ed.AddImmFixed(ValueType::kInt64, 0, m);
+          }
+        } else if (inst.builtin == kInternalBitOr) {
+          if (rv && *rv == 0) {
+            repl = inst.lhs;
+          } else if (lv && *lv == 0) {
+            repl = inst.rhs;
+          } else if ((rv && *rv == -1 && proven_nn_noerr(inst.lhs)) ||
+                     (lv && *lv == -1 && proven_nn_noerr(inst.rhs))) {
+            repl = ed.AddImmFixed(ValueType::kInt64, -1, m);
+          }
+        } else if (inst.builtin == kInternalBitXor) {
+          if (rv && *rv == 0) {
+            repl = inst.lhs;
+          } else if (lv && *lv == 0) {
+            repl = inst.rhs;
+          } else if (inst.lhs == inst.rhs && proven_nn_noerr(inst.lhs)) {
+            repl = ed.AddImmFixed(ValueType::kInt64, 0, m);
+          }
+        }
+      } else if (inst.kind == Kind::kUnary) {
+        const Inst& ci = program.code[inst.lhs];
+        if (inst.unary == UnaryOperation::kBitwiseNot &&
+            ci.kind == Kind::kUnary &&
+            ci.unary == UnaryOperation::kBitwiseNot) {
+          repl = ci.lhs;
+        } else if (inst.unary == UnaryOperation::kNot &&
+                   ci.kind == Kind::kUnary &&
+                   ci.unary == UnaryOperation::kNot &&
+                   LambScalar::Predicate(program.code[ci.lhs])) {
+          repl = ci.lhs;
+        }
+      } else if ((inst.kind == Kind::kCast || inst.kind == Kind::kSafeCast) &&
+                 !meta[i].MayError() && !meta[i].HasFatal()) {
+        const Inst& src = program.code[inst.lhs];
+        if (inst.type == src.type &&
+            (inst.type == ValueType::kInt64 ||
+             inst.type == ValueType::kDouble ||
+             inst.type == ValueType::kTime) &&
+            LambScalar::Predicate(inst) == LambScalar::Predicate(src)) {
+          repl = inst.lhs;
+        }
+      }
+
+      if (repl && can_replace(i, *repl) && ed.ReplaceAllUsesWith(i, *repl)) {
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      auto cand = ed.Commit();
+      if (!cand) break;
+      program = std::move(*cand);
+      stats.gvn_eliminated += ed.HashConsHits();
+      stats.dce_eliminated += ed.LastDceEliminated();
+      continue;
+    }
+
+    // 2. E15 direct `kInRange` (all 4 open/closed bounds, incl. non-adjacent
+    //    error-free AND chains) and E7a direct `kCaseLut`.
+    auto hoist_lit_at = [&](uint32_t bid, uint32_t m) -> uint32_t {
+      if (ed.MaskDominates(ed.MaskAt(bid), m)) return bid;
+      const Inst& bi = program.code[bid];
+      if (bi.kind == Kind::kImm) {
+        return ed.AddImmFixed(bi.type, program.imm_words[bi.lhs], m);
+      }
+      return ed.AddFrameSlot(bi.lhs, bi.rhs, bi.type, m);
+    };
+    auto pick_value_at = [&](uint32_t a, uint32_t b,
+                             uint32_t m) -> std::optional<uint32_t> {
+      if (ed.MaskDominates(ed.MaskAt(a), m)) return a;
+      if (ed.MaskDominates(ed.MaskAt(b), m)) return b;
+      const Inst& ia = program.code[a];
+      if (ia.kind == Kind::kInput && IsIntegerLike(ia.type) &&
+          !ia.predicate_result) {
+        return ed.AddInput(ia.lhs, ia.type, false, m);
+      }
+      return std::nullopt;
+    };
+    auto emit_range = [&](const ExtractedBound& lo_b,
+                          const ExtractedBound& hi_b,
+                          uint32_t m) -> std::optional<uint32_t> {
+      const auto x_id = pick_value_at(lo_b.value_id, hi_b.value_id, m);
+      if (!x_id) return std::nullopt;
+      const uint32_t lo_id = hoist_lit_at(lo_b.bound_id, m);
+      const uint32_t hi_id = hoist_lit_at(hi_b.bound_id, m);
+      const uint8_t flags =
+          (lo_b.inclusive ? LambScalar::kInRangeLoInclusive : 0U) |
+          (hi_b.inclusive ? LambScalar::kInRangeHiInclusive : 0U);
+      return ed.AddInRange(*x_id, lo_id, hi_id, flags, m);
+    };
+
+    std::unordered_set<uint32_t> skip_and;
+    std::unordered_set<uint32_t> skip_case;
+    std::vector<uint32_t> leaves;
+    std::vector<uint32_t> inner_ands;
+    std::vector<uint32_t> work;
+    for (size_t idx = n; idx-- > 0;) {
+      const auto i = static_cast<uint32_t>(idx);
+      if (!meta[i].IsLive() || ed.IsForwarded(i)) continue;
+      const Inst& inst = program.code[i];
+      const uint32_t m = program.MaskOf(i);
+
+      if (inst.kind == Kind::kSelect && !skip_case.contains(i)) {
+        if (const auto matched =
+                TryMatchCaseLut(program, meta, i, &skip_case)) {
+          const uint32_t lut_id =
+              ed.AddCaseLut(matched->first, matched->second, m);
+          if (ed.ReplaceAllUsesWith(i, lut_id)) {
+            ++stats.case_luts_detected;
+            changed = true;
+          }
+        }
+        continue;
+      }
+
+      if (inst.kind != Kind::kBinary || inst.op != BinaryOperation::kAnd ||
+          skip_and.contains(i)) {
+        continue;
+      }
+
+      // Case A: error-free AND tree (supports non-adjacent bounds such as
+      // `x >= lo AND y = 1 AND x < hi` and multiple disjoint ranges).
+      if (proven_noerr(i)) {
+        leaves.clear();
+        inner_ands.clear();
+        work.clear();
+        work.push_back(i);
+        while (!work.empty()) {
+          const uint32_t cur = work.back();
+          work.pop_back();
+          const Inst& ci = program.code[cur];
+          if (ci.kind == Kind::kBinary && ci.op == BinaryOperation::kAnd &&
+              !ed.IsForwarded(cur) && proven_noerr(cur)) {
+            if (cur != i) inner_ands.push_back(cur);
+            work.push_back(ci.rhs);
+            work.push_back(ci.lhs);
+          } else {
+            leaves.push_back(cur);
+          }
+        }
+        const size_t k = leaves.size();
+        std::vector<std::optional<ExtractedBound>> bounds(k);
+        for (size_t j = 0; j < k; ++j) {
+          bounds[j] = ExtractRangeBound(program, meta, leaves[j],
+                                        /*require_literal_leaf=*/true,
+                                        /*inclusive_only=*/false);
+        }
+        std::vector<uint8_t> paired(k, 0);
+        std::vector<std::pair<size_t, size_t>> pairs;
+        for (size_t a = 0; a < k; ++a) {
+          if (paired[a] || !bounds[a]) continue;
+          for (size_t b = a + 1; b < k; ++b) {
+            if (paired[b] || !bounds[b]) continue;
+            if (bounds[a]->is_lower == bounds[b]->is_lower) continue;
+            if (!SameRangeValue(program, options.input_columns,
+                                bounds[a]->value_id, bounds[b]->value_id)) {
+              continue;
+            }
+            if (!pick_value_at(bounds[a]->value_id, bounds[b]->value_id, m)) {
+              continue;
+            }
+            paired[a] = 1;
+            paired[b] = 1;
+            pairs.emplace_back(a, b);
+            break;
+          }
+        }
+        bool unmatched_dom = !pairs.empty();
+        for (size_t j = 0; j < k && unmatched_dom; ++j) {
+          if (!paired[j] && !ed.MaskDominates(ed.MaskAt(leaves[j]), m)) {
+            unmatched_dom = false;
+          }
+        }
+        if (unmatched_dom) {
+          std::vector<uint32_t> slot_repl(k, ScalarEditor::kInvalidId);
+          std::vector<uint8_t> dropped(k, 0);
+          bool ok = true;
+          for (const auto& [a, b] : pairs) {
+            const auto& lo_b = bounds[a]->is_lower ? *bounds[a] : *bounds[b];
+            const auto& hi_b = bounds[a]->is_lower ? *bounds[b] : *bounds[a];
+            const auto rid = emit_range(lo_b, hi_b, m);
+            if (!rid) {
+              ok = false;
+              break;
+            }
+            slot_repl[a] = *rid;
+            dropped[b] = 1;
+          }
+          if (ok) {
+            uint32_t acc = ScalarEditor::kInvalidId;
+            for (size_t j = 0; j < k; ++j) {
+              if (dropped[j]) continue;
+              const uint32_t term = slot_repl[j] != ScalarEditor::kInvalidId
+                                        ? slot_repl[j]
+                                        : leaves[j];
+              acc = acc == ScalarEditor::kInvalidId
+                        ? term
+                        : ed.AddBinary(BinaryOperation::kAnd, acc, term,
+                                       ValueType::kInt64, m);
+            }
+            if (acc != ScalarEditor::kInvalidId &&
+                ed.ReplaceAllUsesWith(i, acc)) {
+              stats.in_range_detected += pairs.size();
+              for (const uint32_t ia : inner_ands) {
+                if (live_uses[ia] == 1U) skip_and.insert(ia);
+              }
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+
+      // Case B: adjacent `x >= lo AND x <= hi` (even if `x` itself may error,
+      // e.g. `(a + b) >= lo AND (a + b) < hi`, since `x` is evaluated once
+      // and dominates `m` via the LHS comparison).
+      const auto lb = ExtractRangeBound(program, meta, inst.lhs,
+                                        /*require_literal_leaf=*/true,
+                                        /*inclusive_only=*/false);
+      const auto rb = ExtractRangeBound(program, meta, inst.rhs,
+                                        /*require_literal_leaf=*/true,
+                                        /*inclusive_only=*/false);
+      if (lb && rb && lb->is_lower != rb->is_lower &&
+          SameRangeValue(program, options.input_columns, lb->value_id,
+                         rb->value_id)) {
+        const auto& lo_b = lb->is_lower ? *lb : *rb;
+        const auto& hi_b = lb->is_lower ? *rb : *lb;
+        if (const auto rid = emit_range(lo_b, hi_b, m);
+            rid && ed.ReplaceAllUsesWith(i, *rid)) {
+          ++stats.in_range_detected;
+          changed = true;
+        }
+      }
+    }
+
+    if (!changed) break;
+    auto cand = ed.Commit();
+    if (!cand) break;
+    program = std::move(*cand);
+    stats.gvn_eliminated += ed.HashConsHits();
+    stats.dce_eliminated += ed.LastDceEliminated();
+  }
   return stats;
 }
 
@@ -2121,7 +2629,20 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
         if (has_int_req && !eff_ir.Contains(0)) covered = false;
         break;
       case Kind::kIsError:
+      case Kind::kInRange:
         if (has_int_req && !(eff_ir.lo <= 0 && eff_ir.hi >= 1)) covered = false;
+        break;
+      case Kind::kCaseLut:
+        if (has_int_req) {
+          const auto lut = program.DecodeCaseLut(inst);
+          if (!lut.else_is_null && !eff_ir.Contains(lut.else_val)) {
+            covered = false;
+          }
+          for (uint8_t s = 0; s < lut.span && covered; ++s) {
+            if ((lut.null_mask & (uint16_t{1} << s)) != 0) continue;
+            if (!eff_ir.Contains(lut.values[s])) covered = false;
+          }
+        }
         break;
       case Kind::kInSet:
       case Kind::kPromoteNumeric:

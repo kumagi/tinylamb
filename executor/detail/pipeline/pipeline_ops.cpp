@@ -6768,6 +6768,9 @@ Status EvaluateStageLane(
         RETURN_IF_FAIL(record_err(id, result.GetStatus()));
         break;
       }
+      case kInRange:
+      case kCaseLut:
+        return Status::kInvalidArgument;
     }
   }
   if (has_sc) {

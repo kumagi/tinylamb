@@ -2820,6 +2820,8 @@ bool CanEmitSimdProgram(const LambScalar& program) noexcept {
       case kIfError:
       case kSelect:
       case kCoalesce:
+      case kInRange:
+      case kCaseLut:
         break;
       case kCast:
       case kSafeCast:
@@ -2922,12 +2924,162 @@ OptK JitInt64Kernels::Impl::Compile(
       (filter && (!filter->outputs.empty() || !filter->Valid() ||
                   !filter->IsPredicate())))
     return std::nullopt;
-  // Validate StageProgram early so explicit-SIMD / Tier A routing sees the
-  // canonical `rof_planned` and `CanSinkErrors()` flags (M1/M5/L10).
+  // Validate original frames, StageProgram, decimal layouts, and same-frame
+  // column aliases before execution-only lowering (E15/E7a).
+  auto has_unsupported_variadic = [](const LambScalar& p) noexcept {
+    for (const auto& inst : p.code) {
+      if (inst.kind != LambScalar::Kind::kCallBuiltin) continue;
+      if (inst.arity > 3) return true;
+      if (inst.arity == 3 && (inst.builtin == ScalarFunctionId::kConcat ||
+                              inst.builtin == ScalarFunctionId::kGreatest ||
+                              inst.builtin == ScalarFunctionId::kLeast)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  if (filter && has_unsupported_variadic(*filter)) return std::nullopt;
+  for (const auto* program : programs) {
+    if (!program || !program->Valid() || has_unsupported_variadic(*program) ||
+        (!program->outputs.empty() && programs.size() != 1))
+      return std::nullopt;
+  }
+  const bool single_frame = (filter != nullptr && programs.empty()) ||
+                            (filter == nullptr && programs.size() == 1);
+  // StageInputGuards is indexed by a single frame's kInput slot ordinal
+  // (filter and each projection have independent slot spaces; a single
+  // multi-root DAG already satisfies single_frame).
+  if (guards != nullptr && !single_frame) return std::nullopt;
+  if (stage != nullptr && !stage->ValidFor(filter, programs))
+    return std::nullopt;
+  const size_t filter_offset = filter ? 1U : 0U;
+  auto frame_decimals =
+      [&](size_t frame) -> span<const LambScalar::DecimalInput> {
+    return decimal_inputs.empty() ? span<const LambScalar::DecimalInput>{}
+                                  : decimal_inputs[frame];
+  };
+  auto decimal_at = [](span<const LambScalar::DecimalInput> specs,
+                       uint32_t slot) -> LambScalar::DecimalInput {
+    return slot < specs.size() ? specs[slot] : LambScalar::DecimalInput{};
+  };
+  bool has_packed_decimal = false;
+  if (!decimal_inputs.empty()) {
+    if (!layouts.empty() ||
+        decimal_inputs.size() != filter_offset + programs.size())
+      return std::nullopt;
+    auto validate_frame = [&](const LambScalar& program,
+                              span<const LambScalar::DecimalInput> specs) {
+      if (specs.empty()) return true;
+      if (specs.size() != program.num_inputs) return false;
+      vector<uint8_t> is_numeric(specs.size(), 0);
+      for (const auto& inst : program.code) {
+        if (inst.kind == LambScalar::Kind::kInput &&
+            inst.type == ValueType::kNumeric)
+          is_numeric[inst.lhs] = 1;
+      }
+      for (size_t s = 0; s < specs.size(); ++s) {
+        const auto& spec = specs[s];
+        if (spec.layout == DecimalLayout::kNone) {
+          if (spec.scale != kUnspecifiedDecimalScale) return false;
+        } else if (spec.layout == DecimalLayout::kDec64 ||
+                   spec.layout == DecimalLayout::kDec128) {
+          if (!is_numeric[s] || spec.scale > Numeric128::kMaxNumericScale)
+            return false;
+          has_packed_decimal = true;
+        } else {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (filter && !validate_frame(*filter, decimal_inputs[0]))
+      return std::nullopt;
+    for (size_t i = 0; i < programs.size(); ++i)
+      if (!validate_frame(*programs[i], decimal_inputs[filter_offset + i]))
+        return std::nullopt;
+  }
+  // Record same-frame aliases on the original frames so RunStage still checks
+  // slot equality even if LowerLambScalarForExec folds `kInput(s)` into
+  // `kInput(p)`.
+  vector<SameFrameAlias> same_frame_aliases;
+  if (!columns.empty()) {
+    if (!filter || programs.empty() || columns.size() != programs.size() + 1U)
+      return std::nullopt;
+    for (size_t f = 0; f < columns.size(); ++f) {
+      const LambScalar& fp = f == 0 ? *filter : *programs[f - 1];
+      if (columns[f].size() != fp.num_inputs) return std::nullopt;
+      vector<uint8_t> used(fp.num_inputs, 0);
+      for (const auto& inst : fp.code) {
+        if (inst.kind == LambScalar::Kind::kInput && inst.lhs < used.size())
+          used[inst.lhs] = 1;
+      }
+      for (uint32_t s = 0; s < columns[f].size(); ++s) {
+        if (!used[s]) continue;
+        for (uint32_t p = 0; p < s; ++p) {
+          if (used[p] && columns[f][p] == columns[f][s]) {
+            same_frame_aliases.push_back({static_cast<uint32_t>(f), s, p});
+            break;
+          }
+        }
+      }
+    }
+  }
+  // Lower frames for execution (E15 scalar algebra + direct kInRange, E7a
+  // direct kCaseLut, canonicalized builtins) before SIMD routing,
+  // LinkPassingRows, and cache-key serialization. Skipped on Tier D so the
+  // diagnostic reference tier compiles unlowered IR.
+  const bool is_tier_d =
+      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB) ==
+      jit_detail::JitCompileTier::kTierD;
+  const bool use_opt_facts = !is_tier_d;
+  LambScalar lowered_filter;
+  vector<LambScalar> lowered_programs;
+  vector<const LambScalar*> lowered_ptrs;
+  if (use_opt_facts) {
+    vector<size_t> packed_in_cols;
+    if (!layouts.empty() && !input_columns.empty()) {
+      packed_in_cols.assign(input_columns.begin(), input_columns.end());
+    }
+    if (filter) {
+      lowered_filter = *filter;
+      const span<const size_t> f_cols =
+          !layouts.empty() ? span<const size_t>{packed_in_cols}
+                           : ((!columns.empty() && !has_packed_decimal)
+                                  ? columns[0]
+                                  : span<const size_t>{});
+      (void)LowerLambScalarForExec(
+          lowered_filter, {.root_true_only = true, .input_columns = f_cols});
+      filter = &lowered_filter;
+    }
+    if (!programs.empty()) {
+      lowered_programs.reserve(programs.size());
+      lowered_ptrs.reserve(programs.size());
+      for (size_t i = 0; i < programs.size(); ++i) {
+        lowered_programs.push_back(*programs[i]);
+        const span<const size_t> p_cols =
+            (!columns.empty() && !has_packed_decimal)
+                ? columns[filter_offset + i]
+                : span<const size_t>{};
+        (void)LowerLambScalarForExec(
+            lowered_programs.back(),
+            {.root_true_only = false, .input_columns = p_cols});
+        lowered_ptrs.push_back(&lowered_programs.back());
+      }
+      programs = span<const LambScalar* const>{lowered_ptrs};
+    }
+  }
   StageProgram owned_stage;
   const StageProgram* stage_ir = stage;
   if (stage_ir != nullptr) {
-    if (!stage_ir->ValidFor(filter, programs)) return std::nullopt;
+    if (use_opt_facts && filter != nullptr) {
+      owned_stage = *stage;
+      for (auto& op : owned_stage.ops) {
+        if (op.kind == StageProgram::OpKind::kFilter) {
+          op.aux = static_cast<uint32_t>(filter->code.size() - 1U);
+        }
+      }
+      stage_ir = &owned_stage;
+    }
   } else {
     owned_stage = StageProgram::Build(filter, programs);
     stage_ir = &owned_stage;
@@ -3023,80 +3175,11 @@ OptK JitInt64Kernels::Impl::Compile(
   key.append(reinterpret_cast<const char*>(&input_col_count),
              sizeof(input_col_count));
   for (auto col : input_columns) key.push_back(static_cast<char>(col));
-  auto has_unsupported_variadic = [](const LambScalar& p) noexcept {
-    for (const auto& inst : p.code) {
-      if (inst.kind != LambScalar::Kind::kCallBuiltin) continue;
-      if (inst.arity > 3) return true;
-      if (inst.arity == 3 && (inst.builtin == ScalarFunctionId::kConcat ||
-                              inst.builtin == ScalarFunctionId::kGreatest ||
-                              inst.builtin == ScalarFunctionId::kLeast)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  if (filter && has_unsupported_variadic(*filter)) return std::nullopt;
   for (const auto* program : programs) {
-    if (!program || !program->Valid() || has_unsupported_variadic(*program) ||
-        (!program->outputs.empty() && programs.size() != 1))
-      return std::nullopt;
     needs_arena |= program->NeedsArena();
     append(program);
   }
-  const bool use_opt_facts = tier != jit_detail::JitCompileTier::kTierD;
-  const bool single_frame = (filter != nullptr && programs.empty()) ||
-                            (filter == nullptr && programs.size() == 1);
-  // StageInputGuards is indexed by a single frame's kInput slot ordinal
-  // (filter and each projection have independent slot spaces; a single
-  // multi-root DAG already satisfies single_frame).
-  if (guards != nullptr && !single_frame) return std::nullopt;
   key.push_back(static_cast<char>(stage_ir->CanSinkErrors()));
-  const size_t filter_offset = filter ? 1U : 0U;
-  auto frame_decimals =
-      [&](size_t frame) -> span<const LambScalar::DecimalInput> {
-    return decimal_inputs.empty() ? span<const LambScalar::DecimalInput>{}
-                                  : decimal_inputs[frame];
-  };
-  auto decimal_at = [](span<const LambScalar::DecimalInput> specs,
-                       uint32_t slot) -> LambScalar::DecimalInput {
-    return slot < specs.size() ? specs[slot] : LambScalar::DecimalInput{};
-  };
-  bool has_packed_decimal = false;
-  if (!decimal_inputs.empty()) {
-    if (!layouts.empty() ||
-        decimal_inputs.size() != filter_offset + programs.size())
-      return std::nullopt;
-    auto validate_frame = [&](const LambScalar& program,
-                              span<const LambScalar::DecimalInput> specs) {
-      if (specs.empty()) return true;
-      if (specs.size() != program.num_inputs) return false;
-      vector<uint8_t> is_numeric(specs.size(), 0);
-      for (const auto& inst : program.code) {
-        if (inst.kind == LambScalar::Kind::kInput &&
-            inst.type == ValueType::kNumeric)
-          is_numeric[inst.lhs] = 1;
-      }
-      for (size_t s = 0; s < specs.size(); ++s) {
-        const auto& spec = specs[s];
-        if (spec.layout == DecimalLayout::kNone) {
-          if (spec.scale != kUnspecifiedDecimalScale) return false;
-        } else if (spec.layout == DecimalLayout::kDec64 ||
-                   spec.layout == DecimalLayout::kDec128) {
-          if (!is_numeric[s] || spec.scale > Numeric128::kMaxNumericScale)
-            return false;
-          has_packed_decimal = true;
-        } else {
-          return false;
-        }
-      }
-      return true;
-    };
-    if (filter && !validate_frame(*filter, decimal_inputs[0]))
-      return std::nullopt;
-    for (size_t i = 0; i < programs.size(); ++i)
-      if (!validate_frame(*programs[i], decimal_inputs[filter_offset + i]))
-        return std::nullopt;
-  }
   LambScalar::Dominance links;
   if (!columns.empty()) {
     if (!filter || programs.empty()) return std::nullopt;
@@ -3125,26 +3208,6 @@ OptK JitInt64Kernels::Impl::Compile(
     key.append(reinterpret_cast<const char*>(&alias.slot), sizeof(alias.slot));
     key.append(reinterpret_cast<const char*>(&alias.filter_slot),
                sizeof(alias.filter_slot));
-  }
-  vector<SameFrameAlias> same_frame_aliases;
-  if (!columns.empty()) {
-    for (size_t f = 0; f < columns.size(); ++f) {
-      const LambScalar& fp = f == 0 ? *filter : *programs[f - 1];
-      vector<uint8_t> used(fp.num_inputs, 0);
-      for (const auto& inst : fp.code) {
-        if (inst.kind == LambScalar::Kind::kInput && inst.lhs < used.size())
-          used[inst.lhs] = 1;
-      }
-      for (uint32_t s = 0; s < columns[f].size(); ++s) {
-        if (!used[s]) continue;
-        for (uint32_t p = 0; p < s; ++p) {
-          if (used[p] && columns[f][p] == columns[f][s]) {
-            same_frame_aliases.push_back({static_cast<uint32_t>(f), s, p});
-            break;
-          }
-        }
-      }
-    }
   }
   const size_t same_alias_count = same_frame_aliases.size();
   key.append(reinterpret_cast<const char*>(&same_alias_count),
@@ -3404,7 +3467,8 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   for (const auto& alias : impl_->same_frame_aliases) {
     const auto* frame_inputs =
         alias.frame ? outputs[alias.frame - 1].inputs : filter_inputs;
-    if (frame_inputs[alias.slot].values !=
+    if (!frame_inputs ||
+        frame_inputs[alias.slot].values !=
             frame_inputs[alias.first_slot].values ||
         frame_inputs[alias.slot].nulls != frame_inputs[alias.first_slot].nulls)
       return UINT64_MAX;
@@ -4015,10 +4079,37 @@ Val* EmitFixedLenBytesEq(IrUnit& u, SliceViewIr var, std::string_view imm,
   return negate ? u.Xor(same, u.I64(1)) : same;
 }
 
+// E15: exact overflow-free, poison-free unsigned-subtract range predicate for
+// all four open/closed bound combinations on scalar `i64` or vector `<W x i64>`
+// (no `nsw`/`nuw`; `lo`/`hi` are non-NULL literal leaves).
+Val* EmitInRangeCmp(IrUnit& u, Val* x, Val* lo, Val* hi, uint8_t flags,
+                    Val* one) {
+  const bool lo_inc = (flags & LambScalar::kInRangeLoInclusive) != 0;
+  const bool hi_inc = (flags & LambScalar::kInRangeHiInclusive) != 0;
+  Val* span = u.b.CreateSub(hi, lo);
+  if (lo_inc && hi_inc) {
+    return u.b.CreateAnd(u.b.CreateICmpSLE(lo, hi),
+                         u.b.CreateICmpULE(u.b.CreateSub(x, lo), span));
+  }
+  Val* ordered = u.b.CreateICmpSLT(lo, hi);
+  if (lo_inc) {
+    return u.b.CreateAnd(ordered,
+                         u.b.CreateICmpULT(u.b.CreateSub(x, lo), span));
+  }
+  if (hi_inc) {
+    return u.b.CreateAnd(ordered,
+                         u.b.CreateICmpULT(u.b.CreateSub(hi, x), span));
+  }
+  return u.b.CreateAnd(
+      ordered, u.b.CreateICmpULT(u.b.CreateSub(x, u.b.CreateAdd(lo, one)),
+                                 u.b.CreateSub(span, one)));
+}
+
 // E7a: constant <= 16-slot LUT for pure simple CASE on INT64 key. Uses
 // SSSE3/AVX2 pshufb or NEON tbl1 for byte values (portable fallback otherwise),
 // keeping ELSE/NULL slots separate and returning ELSE when key is NULL.
-SsaLane EmitCaseLut(IrUnit& u, const CaseLutHint& h, const SsaLane& key) {
+SsaLane EmitCaseLut(IrUnit& u, const LambScalar::CaseLutView& h,
+                    const SsaLane& key) {
   auto* fn = u.b.GetInsertBlock()->getParent();
   Val* rel = u.Sub(key.bits, u.I64(U64(h.base)));
   Val* in_rng = u.And(u.Not(key.is_null),
@@ -5447,30 +5538,16 @@ void CodegenBuilder::EmitStage(
           (single_frame && guards) ? *guards : empty_guards);
     }
   }
-  auto find_in_range_hint = [](const StageOptResult* opt,
-                               size_t id) noexcept -> const InRangeHint* {
-    if (!opt) return nullptr;
-    for (const auto& h : opt->in_range_hints) {
-      if (h.and_id == id) return &h;
-    }
-    return nullptr;
-  };
-  auto find_const_spec = [](const StageOptResult* opt, size_t id,
-                            ConstSpecializeHint::Kind kind) noexcept
-      -> const ConstSpecializeHint* {
-    if (!opt) return nullptr;
-    for (const auto& h : opt->const_spec_hints) {
-      if (h.inst_id == id && h.kind == kind) return &h;
-    }
-    return nullptr;
-  };
-  auto find_case_lut = [](const StageOptResult* opt,
-                          size_t id) noexcept -> const CaseLutHint* {
-    if (!opt) return nullptr;
-    for (const auto& h : opt->case_lut_hints) {
-      if (h.root_select_id == id) return &h;
-    }
-    return nullptr;
+  auto const_shift_width = [](const LambScalar& program,
+                              const StageOptResult* opt,
+                              uint32_t rhs_id) noexcept -> optional<uint64_t> {
+    if (!opt) return std::nullopt;
+    const auto& ri = program.code[rhs_id];
+    if (ri.kind != LambScalar::Kind::kImm || ri.type != ValueType::kInt64)
+      return std::nullopt;
+    const int64_t v = program.imm_words[ri.lhs];
+    if (v < 0 || v >= 64) return std::nullopt;
+    return static_cast<uint64_t>(v);
   };
   auto evaluate = [&](const LambScalar& program, span<const InputBinding> cols,
                       Val* literals, const DerivedMap& derived,
@@ -6427,9 +6504,8 @@ void CodegenBuilder::EmitStage(
           if (inst.arity == 2 &&
               (inst.builtin == ScalarFunctionId::kInternalShiftLeft ||
                inst.builtin == ScalarFunctionId::kInternalShiftRight)) {
-            if (const auto* sh = find_const_spec(
-                    opt, id, ConstSpecializeHint::Kind::kShiftWidth)) {
-              Val* amt = u.I64(sh->param);
+            if (const auto sh = const_shift_width(program, opt, arg1_id)) {
+              Val* amt = u.I64(*sh);
               Val* shifted =
                   inst.builtin == ScalarFunctionId::kInternalShiftLeft
                       ? u.Shl(arg.value.bits, amt)
@@ -6879,16 +6955,25 @@ void CodegenBuilder::EmitStage(
           num_ptr = input.num_ptr;
           break;
         }
+        case kInRange: {
+          const auto& xv = values[inst.lhs].value;
+          const auto& lov = values[program.InRangeLo(id)].value;
+          const auto& hiv = values[program.InRangeHi(id)].value;
+          Val* in_rng = EmitInRangeCmp(u, xv.bits, lov.bits, hiv.bits,
+                                       inst.InRangeFlags(), u.I64(1));
+          value = SsaLane{u.Z64(in_rng), xv.is_null};
+          failed = values[inst.lhs].failed;
+          break;
+        }
+        case kCaseLut: {
+          value = EmitCaseLut(u, program.DecodeCaseLut(inst),
+                              values[inst.lhs].value);
+          failed = values[inst.lhs].failed;
+          break;
+        }
         case kIfError:
         case kSelect:
         case kCoalesce: {
-          if (inst.kind == kSelect) {
-            if (const CaseLutHint* lut = find_case_lut(opt, id)) {
-              value = EmitCaseLut(u, *lut, values[lut->key_id].value);
-              failed = values[lut->key_id].failed;
-              break;
-            }
-          }
           const auto& lhs = values[inst.lhs];
           const bool select = inst.kind == kSelect;
           const bool recover = inst.kind == kIfError;
@@ -6970,8 +7055,11 @@ void CodegenBuilder::EmitStage(
                 active, "compare_text",
                 [&]() -> Val* {
                   if (direct_slice_cmp) {
-                    if (find_const_spec(
-                            opt, id, ConstSpecializeHint::Kind::kFixedLenCmp)) {
+                    const auto& ri = program.code[inst.rhs];
+                    if (opt != nullptr && inst.kind == kBinary &&
+                        (compare == BO::kEquals || compare == BO::kNotEquals) &&
+                        ri.kind == kImm && ri.rhs <= 16 &&
+                        LambScalar::SliceInput(ri.type)) {
                       return EmitFixedLenBytesEq(
                           u, EmitSliceView(u, lhs.bits, mask & 1),
                           program.ImmText(program.code[inst.rhs]),
@@ -7124,9 +7212,8 @@ void CodegenBuilder::EmitStage(
             break;
           }
           if (inst.op == BO::kShiftLeft || inst.op == BO::kShiftRight) {
-            if (const auto* sh = find_const_spec(
-                    opt, id, ConstSpecializeHint::Kind::kShiftWidth)) {
-              Val* amt = u.I64(sh->param);
+            if (const auto sh = const_shift_width(program, opt, inst.rhs)) {
+              Val* amt = u.I64(*sh);
               Val* shifted = inst.op == BO::kShiftLeft ? u.Shl(lhs.bits, amt)
                                                        : u.LShr(lhs.bits, amt);
               value = SsaLane{shifted, u.Or(lhs.is_null, rhs.is_null)};
@@ -7147,32 +7234,6 @@ void CodegenBuilder::EmitStage(
               value = *magic_res;
               failed = u.Or(failed, child_failed);
               break;
-            }
-          }
-          if (inst.op == BO::kAnd) {
-            if (const InRangeHint* h = find_in_range_hint(opt, id)) {
-              const auto& xv_i = program.code[h->value_id];
-              const auto& lv_i = program.code[h->lo_id];
-              const auto& hv_i = program.code[h->hi_id];
-              if (LambScalar::IsLiteralLeaf(lv_i.kind) &&
-                  LambScalar::IsLiteralLeaf(hv_i.kind) &&
-                  (xv_i.type == ValueType::kInt64 ||
-                   xv_i.type == ValueType::kDate) &&
-                  !LambScalar::Predicate(xv_i) &&
-                  !LambScalar::Predicate(lv_i) &&
-                  !LambScalar::Predicate(hv_i) &&
-                  !program.InstMayError(h->value_id)) {
-                const auto& xv = values[h->value_id].value;
-                const auto& lov = values[h->lo_id].value;
-                const auto& hiv = values[h->hi_id].value;
-                Val* ordered = u.b.CreateICmpSLE(lov.bits, hiv.bits);
-                Val* span = u.Sub(hiv.bits, lov.bits);
-                Val* in_rng =
-                    u.And(ordered, u.InRangeU(xv.bits, lov.bits, span));
-                value = SsaLane{u.Z64(in_rng), xv.is_null};
-                failed = values[inst.lhs].failed;
-                break;
-              }
             }
           }
           const bool floating =
@@ -8058,6 +8119,48 @@ void CodegenBuilder::EmitStage(
                      in.value.is_double};
             break;
           }
+          case kInRange: {
+            const auto& xv = vals[inst.lhs].value;
+            const auto& lov = vals[program.InRangeLo(id)].value;
+            const auto& hiv = vals[program.InRangeHi(id)].value;
+            Val* in_rng = EmitInRangeCmp(u, xv.bits, lov.bits, hiv.bits,
+                                         inst.InRangeFlags(), vi64(1));
+            value = {u.b.CreateZExt(in_rng, v64), xv.is_null, false};
+            failed = vals[inst.lhs].failed;
+            break;
+          }
+          case kCaseLut: {
+            const auto h = program.DecodeCaseLut(inst);
+            const auto& kv = vals[inst.lhs].value;
+            Val* rel = u.b.CreateSub(kv.bits, vi64(U64(h.base)));
+            Val* in_rng = u.b.CreateAnd(
+                u.b.CreateNot(kv.is_null),
+                u.b.CreateICmpULT(rel, vi64(static_cast<uint64_t>(h.span))));
+            Val* safe_idx = u.b.CreateSelect(in_rng, rel, vi64(16));
+            array<uint64_t, 17> table{};
+            for (uint8_t s = 0; s < 16; ++s) table[s] = U64(h.values[s]);
+            table[16] = U64(h.else_val);
+            auto* init = llvm::ConstantDataArray::get(*u.ctx, table);
+            auto* gv = new llvm::GlobalVariable(
+                *fn->getParent(), init->getType(), /*isConstant=*/true,
+                llvm::GlobalValue::PrivateLinkage, init, "lamb.case.lut64");
+            gv->setAlignment(llvm::Align(alignof(int64_t)));
+            gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+            Val* out_v = llvm::PoisonValue::get(v64);
+            for (unsigned lane = 0; lane < W; ++lane) {
+              Val* li = u.b.CreateExtractElement(safe_idx, lane);
+              Val* lv = u.LoadAt(u.i64, gv, li);
+              out_v = u.b.CreateInsertElement(out_v, lv, lane);
+            }
+            const uint64_t nm = static_cast<uint64_t>(h.null_mask) |
+                                (h.else_is_null ? (uint64_t{1} << 16U) : 0ULL);
+            Val* out_n = u.b.CreateICmpNE(
+                u.b.CreateAnd(u.b.CreateLShr(vi64(nm), safe_idx), vi64(1)),
+                vi64(0));
+            value = {out_v, out_n, false};
+            failed = vals[inst.lhs].failed;
+            break;
+          }
           case kIfError:
           case kSelect:
           case kCoalesce: {
@@ -8299,33 +8402,6 @@ void CodegenBuilder::EmitStage(
                 failed = u.b.CreateOr(e, u.b.CreateOr(vals[inst.lhs].failed,
                                                       vals[inst.rhs].failed));
                 break;
-              }
-            }
-            if (inst.op == BO::kAnd && !flt) {
-              if (const InRangeHint* h = find_in_range_hint(opt, id)) {
-                const auto& xv_i = program.code[h->value_id];
-                const auto& lv_i = program.code[h->lo_id];
-                const auto& hv_i = program.code[h->hi_id];
-                if (LambScalar::IsLiteralLeaf(lv_i.kind) &&
-                    LambScalar::IsLiteralLeaf(hv_i.kind) &&
-                    (xv_i.type == ValueType::kInt64 ||
-                     xv_i.type == ValueType::kDate) &&
-                    !LambScalar::Predicate(xv_i) &&
-                    !LambScalar::Predicate(lv_i) &&
-                    !LambScalar::Predicate(hv_i) &&
-                    !program.InstMayError(h->value_id)) {
-                  const auto& xv = vals[h->value_id].value;
-                  const auto& lov = vals[h->lo_id].value;
-                  const auto& hiv = vals[h->hi_id].value;
-                  Val* ordered = u.b.CreateICmpSLE(lov.bits, hiv.bits);
-                  Val* span = u.b.CreateSub(hiv.bits, lov.bits);
-                  Val* in_rng = u.b.CreateAnd(
-                      ordered, u.b.CreateICmpULE(
-                                   u.b.CreateSub(xv.bits, lov.bits), span));
-                  value = {u.b.CreateZExt(in_rng, v64), xv.is_null, false};
-                  failed = vals[inst.lhs].failed;
-                  break;
-                }
               }
             }
             if (flt) {

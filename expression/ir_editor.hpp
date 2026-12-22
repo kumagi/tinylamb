@@ -75,6 +75,10 @@ struct ScalarEditorOptions {
   bool hash_cons{true};
   bool canonicalize_builtin_binary{true};
   bool preserve_explicit_outputs{false};
+  // When false, `kFrameSlot` hash-conses strictly by slot ordinal (`lhs`)
+  // rather than `eq_group` (`rhs`), for raw `CompileStage` callers that leave
+  // `rhs` defaulted to 0 across distinct rebindable slots.
+  bool trust_frame_slot_eq_group{true};
 };
 
 class ScalarEditor {
@@ -136,6 +140,10 @@ class ScalarEditor {
                      uint32_t mask_id = LambScalar::kRootMask);
   uint32_t AddCall(ScalarFunctionId builtin, std::span<const uint32_t> args,
                    ValueType type, uint32_t mask_id = LambScalar::kRootMask);
+  uint32_t AddInRange(uint32_t value_id, uint32_t lo_id, uint32_t hi_id,
+                      uint8_t flags, uint32_t mask_id = LambScalar::kRootMask);
+  uint32_t AddCaseLut(uint32_t key_id, const LambScalar::CaseLutView& lut,
+                      uint32_t mask_id = LambScalar::kRootMask);
 
   // Strict O(1) RAUW: redirects `old_id` to `new_id` and splices `old_id`'s
   // intrusive use-list onto `new_id`. Rejects out-of-range IDs, `kDerivedFrame`

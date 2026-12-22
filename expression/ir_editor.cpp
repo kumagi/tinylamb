@@ -46,6 +46,7 @@ void VisitRawOperands(const Inst& inst,
     case Kind::kDerivedFrame:
       return;
     case Kind::kSelect:
+    case Kind::kInRange:
       visit(inst.lhs);
       visit(extra_operands[inst.rhs]);
       visit(extra_operands[inst.rhs + 1U]);
@@ -77,6 +78,7 @@ void VisitRawOperands(const Inst& inst,
     case Kind::kInSet:
     case Kind::kEmptyIn:
     case Kind::kCheckBool:
+    case Kind::kCaseLut:
       visit(inst.lhs);
       return;
   }
@@ -174,6 +176,11 @@ std::optional<ScalarEditor> ScalarEditor::FromProgram(
         extra_buf.push_back(remap[program.SelectThen(i)]);
         extra_buf.push_back(remap[program.SelectElse(i)]);
         break;
+      case Kind::kInRange:
+        inst.lhs = remap[inst.lhs];
+        extra_buf.push_back(remap[program.InRangeLo(i)]);
+        extra_buf.push_back(remap[program.InRangeHi(i)]);
+        break;
       case Kind::kCallBuiltin:
         inst.lhs = remap[inst.lhs];
         if (inst.arity == 2) {
@@ -202,6 +209,7 @@ std::optional<ScalarEditor> ScalarEditor::FromProgram(
       case Kind::kInSet:
       case Kind::kEmptyIn:
       case Kind::kCheckBool:
+      case Kind::kCaseLut:
         inst.lhs = remap[inst.lhs];
         break;
     }
@@ -324,9 +332,13 @@ uint64_t ScalarEditor::HashNode(const Inst& inst,
       }
       break;
     case Kind::kFrameSlot:
-      h = HashCombine64(h, SplitMix64Finalizer(inst.rhs));
-      if (IsPinnedSlot(inst.lhs)) {
-        h = HashCombine64(h, SplitMix64Finalizer(uint64_t{inst.lhs} + 1ULL));
+      if (!opts_.trust_frame_slot_eq_group) {
+        h = HashCombine64(h, SplitMix64Finalizer(inst.lhs));
+      } else {
+        h = HashCombine64(h, SplitMix64Finalizer(inst.rhs));
+        if (IsPinnedSlot(inst.lhs)) {
+          h = HashCombine64(h, SplitMix64Finalizer(uint64_t{inst.lhs} + 1ULL));
+        }
       }
       break;
     case Kind::kImm:
@@ -349,9 +361,19 @@ uint64_t ScalarEditor::HashNode(const Inst& inst,
       h = HashCombine64(h, (uint64_t{inst.lhs} << 32U) | mask_id);
       break;
     case Kind::kSelect:
+    case Kind::kInRange:
       h = HashCombine64(h, inst.lhs);
       for (const uint32_t e : extra) h = HashCombine64(h, e);
       break;
+    case Kind::kCaseLut: {
+      h = HashCombine64(h, inst.lhs);
+      const size_t wc = LambScalar::CaseLutWordCount(imm_words_[inst.rhs + 1U]);
+      for (size_t w = 0; w < wc; ++w) {
+        h = HashCombine64(h, SplitMix64Finalizer(std::bit_cast<uint64_t>(
+                                 imm_words_[inst.rhs + w])));
+      }
+      break;
+    }
     case Kind::kCallBuiltin:
       h = HashCombine64(h, inst.lhs);
       if (inst.arity == 2) {
@@ -401,6 +423,7 @@ bool ScalarEditor::SameNode(uint32_t cand_id, const Inst& inst,
                  : ci.lhs == inst.lhs;
     }
     case Kind::kFrameSlot: {
+      if (!opts_.trust_frame_slot_eq_group) return ci.lhs == inst.lhs;
       if (ci.rhs != inst.rhs) return false;
       const bool cp = IsPinnedSlot(ci.lhs);
       const bool ip = IsPinnedSlot(inst.lhs);
@@ -424,9 +447,21 @@ bool ScalarEditor::SameNode(uint32_t cand_id, const Inst& inst,
     case Kind::kMask:
       return Resolve(ci.lhs) == inst.lhs && ResolveMask(cn.mask_id) == mask_id;
     case Kind::kSelect:
+    case Kind::kInRange:
       return extra.size() == 2 && Resolve(ci.lhs) == inst.lhs &&
              Resolve(extra_operands_[ci.rhs]) == extra[0] &&
              Resolve(extra_operands_[ci.rhs + 1U]) == extra[1];
+    case Kind::kCaseLut: {
+      if (Resolve(ci.lhs) != inst.lhs) return false;
+      const size_t wc = LambScalar::CaseLutWordCount(imm_words_[inst.rhs + 1U]);
+      if (LambScalar::CaseLutWordCount(imm_words_[ci.rhs + 1U]) != wc) {
+        return false;
+      }
+      for (size_t w = 0; w < wc; ++w) {
+        if (imm_words_[ci.rhs + w] != imm_words_[inst.rhs + w]) return false;
+      }
+      return true;
+    }
     case Kind::kCallBuiltin:
       if (Resolve(ci.lhs) != inst.lhs) return false;
       if (inst.arity == 1) return true;
@@ -490,6 +525,7 @@ uint32_t ScalarEditor::Emit(Inst inst, std::span<const uint32_t> extra,
     case Kind::kNull:
       break;
     case Kind::kSelect:
+    case Kind::kInRange:
       assert(extra.size() == 2);
       inst.lhs = Resolve(inst.lhs);
       resolved_extra_buf[0] = Resolve(extra[0]);
@@ -539,6 +575,7 @@ uint32_t ScalarEditor::Emit(Inst inst, std::span<const uint32_t> extra,
     case Kind::kPromoteNumeric:
     case Kind::kEmptyIn:
     case Kind::kCheckBool:
+    case Kind::kCaseLut:
       inst.lhs = Resolve(inst.lhs);
       break;
   }
@@ -678,6 +715,34 @@ uint32_t ScalarEditor::AddSelect(uint32_t cond, uint32_t then_id,
   inst.predicate_result = predicate_result;
   const uint32_t arms[2] = {then_id, else_id};
   return Emit(inst, arms, mask_id);
+}
+
+uint32_t ScalarEditor::AddInRange(uint32_t value_id, uint32_t lo_id,
+                                  uint32_t hi_id, uint8_t flags,
+                                  uint32_t mask_id) {
+  const uint32_t bounds[2] = {lo_id, hi_id};
+  return Emit(Inst::MakeInRange(value_id, 0, flags), bounds, mask_id);
+}
+
+uint32_t ScalarEditor::AddCaseLut(uint32_t key_id,
+                                  const LambScalar::CaseLutView& lut,
+                                  uint32_t mask_id) {
+  assert(lut.span >= 1 && lut.span <= LambScalar::kCaseLutMaxSpan);
+  const size_t saved = imm_words_.size();
+  const size_t prev_nodes = nodes_.size();
+  imm_words_.push_back(lut.base);
+  imm_words_.push_back(LambScalar::PackCaseLutMeta(
+      lut.span, lut.null_mask, lut.else_is_null, lut.all_byte_values));
+  imm_words_.push_back(lut.else_val);
+  for (uint8_t s = 0; s < lut.span; ++s) {
+    imm_words_.push_back(lut.values[s]);
+  }
+  const uint32_t id = Emit(
+      Inst::MakeCaseLut(key_id, static_cast<uint32_t>(saved)), {}, mask_id);
+  if (nodes_.size() == prev_nodes) {
+    imm_words_.resize(saved);
+  }
+  return id;
 }
 
 uint32_t ScalarEditor::AddCall(ScalarFunctionId builtin,
@@ -929,7 +994,8 @@ std::optional<LambScalar> ScalarEditor::Commit() {
       case Kind::kNull:
       case Kind::kDerivedFrame:
         break;
-      case Kind::kSelect: {
+      case Kind::kSelect:
+      case Kind::kInRange: {
         inst.lhs = compact[Resolve(inst.lhs)];
         const auto off = static_cast<uint32_t>(out.extra_operands.size());
         out.extra_operands.push_back(
@@ -969,6 +1035,7 @@ std::optional<LambScalar> ScalarEditor::Commit() {
       case Kind::kInSet:
       case Kind::kEmptyIn:
       case Kind::kCheckBool:
+      case Kind::kCaseLut:
         inst.lhs = compact[Resolve(inst.lhs)];
         break;
     }

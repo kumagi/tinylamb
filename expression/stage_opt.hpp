@@ -35,8 +35,6 @@ struct StageOptOptions {
   // ordinal, allowing E4 `InRange` to recognize `a >= lo && a <= hi` when a
   // single-root `Match` emitted separate input slots for the same column.
   std::span<const size_t> input_columns{};
-  // E5 / M8 cap on selective constant specialization hints per stage.
-  size_t max_const_specialize_hints{8};
 };
 
 // Optional static/runtime guards indexed by `kInput` slot ordinal (`inst.lhs`).
@@ -46,43 +44,6 @@ struct StageInputGuards {
   std::span<const Guard<const ZoneMap*>> zone_maps{};
   std::span<const Proven<bool>> not_null{};
   std::span<const Proven<bool>> bool_canonical{};
-};
-
-// E4 pattern match for `x >= lo && x <= hi` (inclusive integer/date/time range)
-// where `lo` and `hi` are query- or static-scoped operands.
-struct InRangeHint {
-  uint32_t and_id{};
-  uint32_t value_id{};
-  uint32_t lo_id{};
-  uint32_t hi_id{};
-  bool operator==(const InRangeHint&) const = default;
-};
-
-// E5 selective constant specialization hint (bounded by M8 budget cap).
-struct ConstSpecializeHint {
-  enum class Kind : uint8_t {
-    kShiftWidth = 0,   // param = shift width in [0, 63]
-    kFixedLenCmp = 1,  // param = byte length in [0, 16]
-  };
-  uint32_t inst_id{};
-  Kind kind{Kind::kShiftWidth};
-  uint64_t param{};
-  bool operator==(const ConstSpecializeHint&) const = default;
-};
-
-// E7a pure simple CASE chain on an INT64 key lowered to a constant <= 16-slot
-// LUT (with distinct ELSE/NULL slots and zero exceptions on unselected arms).
-struct CaseLutHint {
-  uint32_t root_select_id{};
-  uint32_t key_id{};
-  int64_t base{};
-  uint8_t span{};  // 1..16
-  std::array<int64_t, 16> values{};
-  uint16_t null_mask{};
-  int64_t else_val{};
-  bool else_is_null{};
-  bool all_byte_values{};
-  bool operator==(const CaseLutHint&) const = default;
 };
 
 // E7b proven-non-overflowing affine integer aggregate factor:
@@ -159,8 +120,6 @@ struct ScalarInstFacts {
   // E3: under `ErrorRegime::kPermissiveConj`, this conjunct's catchable SQL
   // error may be masked on lanes where a non-fatal sibling is FALSE/NULL.
   bool permissive_conj_maskable{false};
-  // E4: this `kAnd` instruction matches `x >= lo && x <= hi` in `in_range`.
-  bool in_range_match{false};
   IntRange int_range{IntRange::Full()};
   DoubleRange double_range{DoubleRange::Full()};
 
@@ -176,7 +135,6 @@ struct StageOptStats {
   size_t date_clamps_redundant{};
   size_t errors_suppressed{};
   size_t in_range_detected{};
-  size_t const_spec_hints{};
   size_t case_luts_detected{};
   size_t narrowed_ints{};
   size_t pow2_hints{};
@@ -186,9 +144,6 @@ struct StageOptStats {
 
 struct StageOptResult {
   std::vector<ScalarInstFacts> facts;
-  std::vector<InRangeHint> in_range_hints;
-  std::vector<ConstSpecializeHint> const_spec_hints;
-  std::vector<CaseLutHint> case_lut_hints;
   StageOptStats stats;
   // True iff every live instruction has no fatal risk and every live
   // instruction that may raise a SQL error (or DATE out-of-range error) is
@@ -207,6 +162,15 @@ struct StageOptResult {
 // effect-aware DCE without computing `ScalarInstFacts` (used by `Match`/`Merge`
 // to avoid redundant analysis passes). Fails closed if `program` is invalid.
 [[nodiscard]] StageOptStats RewriteLambScalar(
+    LambScalar& program, const StageOptOptions& options = {});
+
+// Execution-only lowering (E15 scalar algebra + direct `kInRange` for all four
+// open/closed bounds, E7a direct `kCaseLut`, builtin-to-binary
+// canonicalization, and E6 masked GVN/DCE). Called only inside `expression/`
+// backends (JIT / Tier C0), never by `Match`/`Merge`/`RewriteLambScalar`, so
+// `executor/` never observes `kInRange` or `kCaseLut`. Uses strictly `kProven`
+// facts (no runtime guards). Fails closed if `program` is invalid.
+[[nodiscard]] StageOptStats LowerLambScalarForExec(
     LambScalar& program, const StageOptOptions& options = {});
 
 // C14: per-input-slot sufficient weakest-precondition bound derived backward

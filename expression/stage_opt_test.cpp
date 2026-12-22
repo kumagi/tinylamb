@@ -557,9 +557,14 @@ TEST(StageOptTest, E4InRangeNarrowingAndPow2Hints) {
 
   const auto ir_res = AnalyzeLambScalar(in_range);
 
-  EXPECT_TRUE(ir_res.facts[5].in_range_match);
-  ASSERT_EQ(ir_res.in_range_hints.size(), 1U);
-  EXPECT_EQ(ir_res.in_range_hints[0], (InRangeHint{5, 0, 1, 2}));
+  EXPECT_EQ(ir_res.stats.in_range_detected, 1U);
+  LambScalar lowered_ir = in_range;
+  const auto ir_lower_stats = LowerLambScalarForExec(lowered_ir);
+  ASSERT_TRUE(lowered_ir.Valid());
+  EXPECT_EQ(ir_lower_stats.in_range_detected, 1U);
+  ASSERT_EQ(lowered_ir.code.back().kind, Kind::kInRange);
+  EXPECT_EQ(lowered_ir.code.back().InRangeFlags(),
+            LambScalar::kInRangeLoInclusive | LambScalar::kInRangeHiInclusive);
 
   // Distinct kInput slots mapping to the same physical column match InRange;
   // distinct physical columns do not.
@@ -1175,7 +1180,7 @@ TEST(StageOptTest, KCallTileValidationExplainAndCut4Boundary) {
             StageProgram::OpKind::kFilter);
 }
 
-TEST(StageOptTest, E5ConstSpecializeBudgetAndBounds) {
+TEST(StageOptTest, E5ConstShiftUncheckedAndE15DirectInRangeLowering) {
   const LambScalar shift_ok{
       {{Kind::kInput, 0},
        {Kind::kImm, 0},
@@ -1185,12 +1190,6 @@ TEST(StageOptTest, E5ConstSpecializeBudgetAndBounds) {
       {},
       {3},
   };
-  const auto ok_res = AnalyzeLambScalar(shift_ok);
-  ASSERT_EQ(ok_res.const_spec_hints.size(), 1U);
-  EXPECT_EQ(ok_res.const_spec_hints[0].kind,
-            ConstSpecializeHint::Kind::kShiftWidth);
-  EXPECT_EQ(ok_res.const_spec_hints[0].param, 3U);
-
   const LambScalar shift_oob{
       {{Kind::kInput, 0},
        {Kind::kImm, 0},
@@ -1200,25 +1199,6 @@ TEST(StageOptTest, E5ConstSpecializeBudgetAndBounds) {
       {},
       {64},
   };
-  EXPECT_TRUE(AnalyzeLambScalar(shift_oob).const_spec_hints.empty());
-
-  // Budget cap limits emitted hints (two kShiftWidth hints; kPow2Divisor is
-  // not emitted since try_div_mod_magic already handles signed pow2 div/mod).
-  const LambScalar multi{
-      {{Kind::kInput, 0},
-       {Kind::kImm, 0},
-       {Kind::kImm, 1},
-       {Kind::kBinary, 0, 1, Op::kShiftLeft},
-       {Kind::kBinary, 3, 2, Op::kShiftRight}},
-      {},
-      {},
-      {},
-      {2, 3},
-  };
-  StageOptOptions capped;
-  capped.max_const_specialize_hints = 1;
-  EXPECT_EQ(AnalyzeLambScalar(multi, capped).const_spec_hints.size(), 1U);
-  EXPECT_EQ(AnalyzeLambScalar(multi).const_spec_hints.size(), 2U);
   const LambScalar pow2_mod{
       {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, Op::kModulo}},
       {},
@@ -1226,12 +1206,86 @@ TEST(StageOptTest, E5ConstSpecializeBudgetAndBounds) {
       {},
       {8},
   };
-  EXPECT_TRUE(AnalyzeLambScalar(pow2_mod).const_spec_hints.empty());
+
+  const auto ok_res = AnalyzeLambScalar(shift_ok);
+  const auto oob_res = AnalyzeLambScalar(shift_oob);
+  const auto mod_res = AnalyzeLambScalar(pow2_mod);
+
+  EXPECT_EQ(ok_res.facts[2].unchecked, FactStrength::kProven);
+  EXPECT_EQ(oob_res.facts[2].unchecked, FactStrength::kNone);
+  EXPECT_EQ(mod_res.facts[2].pow2_shift, 3U);
+
+  // All 4 open/closed bounds, plus RewriteLambScalar must NOT emit kInRange.
+  const struct {
+    Op lo_op;
+    Op hi_op;
+    uint8_t flags;
+  } cases[] = {
+      {Op::kGreaterThanEquals, Op::kLessThanEquals,
+       LambScalar::kInRangeLoInclusive | LambScalar::kInRangeHiInclusive},
+      {Op::kGreaterThanEquals, Op::kLessThan, LambScalar::kInRangeLoInclusive},
+      {Op::kGreaterThan, Op::kLessThanEquals, LambScalar::kInRangeHiInclusive},
+      {Op::kGreaterThan, Op::kLessThan, 0U},
+  };
+  for (const auto& c : cases) {
+    LambScalar p{
+        {{Kind::kInput, 0},
+         {Kind::kImm, 0},
+         {Kind::kImm, 1},
+         {Kind::kBinary, 0, 1, c.lo_op},
+         {Kind::kBinary, 0, 2, c.hi_op},
+         {Kind::kBinary, 3, 4, Op::kAnd}},
+        {},
+        {},
+        {},
+        {std::numeric_limits<int64_t>::min(),
+         std::numeric_limits<int64_t>::max()},
+    };
+    LambScalar rw = p;
+    (void)RewriteLambScalar(rw);
+    EXPECT_EQ(rw.code.back().kind, Kind::kBinary);
+    const auto st = LowerLambScalarForExec(p);
+    ASSERT_TRUE(p.Valid());
+    EXPECT_EQ(st.in_range_detected, 1U);
+    ASSERT_EQ(p.code.back().kind, Kind::kInRange);
+    EXPECT_EQ(p.code.back().InRangeFlags(), c.flags);
+    EXPECT_EQ(AnalyzeLambScalar(p).stats.in_range_detected, 1U);
+  }
+
+  // Non-adjacent error-free AND chain: (x >= 10 AND y = 1) AND x < 20.
+  LambScalar non_adj{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kImm, 1},
+       {Kind::kImm, 2},
+       {Kind::kBinary, 0, 2, Op::kGreaterThanEquals},
+       {Kind::kBinary, 1, 3, Op::kEquals},
+       {Kind::kBinary, 5, 6, Op::kAnd},
+       {Kind::kBinary, 0, 4, Op::kLessThan},
+       {Kind::kBinary, 7, 8, Op::kAnd}},
+      {},
+      {},
+      {},
+      {10, 1, 20},
+  };
+  ASSERT_TRUE(non_adj.Valid());
+  const auto na_st = LowerLambScalarForExec(non_adj);
+  ASSERT_TRUE(non_adj.Valid());
+  EXPECT_EQ(na_st.in_range_detected, 1U);
+  size_t ir_count = 0;
+  for (const auto& inst : non_adj.code) {
+    if (inst.kind == Kind::kInRange) {
+      ++ir_count;
+      EXPECT_EQ(inst.InRangeFlags(), LambScalar::kInRangeLoInclusive);
+    }
+  }
+  EXPECT_EQ(ir_count, 1U);
 }
 
-TEST(StageOptTest, E7aCaseLutHintValidation) {
+TEST(StageOptTest, E7aDirectCaseLutLoweringAndValidation) {
   // CASE x WHEN 10 THEN 42 WHEN 10 THEN 77 WHEN 12 THEN NULL ELSE 99 END
-  const LambScalar prog{
+  LambScalar prog{
       {{Kind::kInput, 0},
        {Kind::kImm, 0},  // 10
        {Kind::kImm, 1},  // 12
@@ -1250,11 +1304,19 @@ TEST(StageOptTest, E7aCaseLutHintValidation) {
       {10, 12, 42, 77, 99},
   };
   ASSERT_TRUE(prog.Valid());
-  const auto res = AnalyzeLambScalar(prog);
-  ASSERT_EQ(res.case_lut_hints.size(), 1U);
-  const auto& h = res.case_lut_hints[0];
-  EXPECT_EQ(h.root_select_id, 11U);
-  EXPECT_EQ(h.key_id, 0U);
+  EXPECT_EQ(AnalyzeLambScalar(prog).stats.case_luts_detected, 1U);
+  LambScalar rw = prog;
+  (void)RewriteLambScalar(rw);
+  EXPECT_EQ(rw.code.back().kind, Kind::kSelect);
+
+  const auto st = LowerLambScalarForExec(prog);
+
+  ASSERT_TRUE(prog.Valid());
+  EXPECT_EQ(st.case_luts_detected, 1U);
+  ASSERT_EQ(prog.code.size(), 2U);
+  ASSERT_EQ(prog.code.back().kind, Kind::kCaseLut);
+  EXPECT_EQ(prog.code.back().lhs, 0U);
+  const auto h = prog.DecodeCaseLut(prog.code.back());
   EXPECT_EQ(h.base, 10);
   EXPECT_EQ(h.span, 3U);
   EXPECT_EQ(h.values[0], 42);  // first match wins over 77
@@ -1263,9 +1325,17 @@ TEST(StageOptTest, E7aCaseLutHintValidation) {
   EXPECT_EQ(h.else_val, 99);
   EXPECT_FALSE(h.else_is_null);
   EXPECT_TRUE(h.all_byte_values);
+  const auto lowered_res = AnalyzeLambScalar(prog);
+  EXPECT_EQ(lowered_res.facts.back().int_range, IntRange::Bounded(42, 99));
+  EXPECT_EQ(lowered_res.facts.back().null_state, NullState::kMayNull);
+
+  // Bogus all_byte_values flag is rejected by Valid().
+  LambScalar bad_lut = prog;
+  bad_lut.imm_words[bad_lut.code.back().rhs + 2] = 300;
+  EXPECT_FALSE(bad_lut.Valid());
 
   // Span >= 17 must be rejected.
-  const LambScalar wide_span{
+  LambScalar wide_span{
       {{Kind::kInput, 0},
        {Kind::kImm, 0},
        {Kind::kImm, 1},
@@ -1281,7 +1351,8 @@ TEST(StageOptTest, E7aCaseLutHintValidation) {
       {0, 16, 1, 2},
   };
   ASSERT_TRUE(wide_span.Valid());
-  EXPECT_TRUE(AnalyzeLambScalar(wide_span).case_lut_hints.empty());
+  EXPECT_EQ(LowerLambScalarForExec(wide_span).case_luts_detected, 0U);
+  EXPECT_EQ(wide_span.code.back().kind, Kind::kSelect);
 }
 
 TEST(StageOptTest, E7bAffineAggFactorAndFinalize) {
