@@ -1485,6 +1485,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   std::optional<LambValue> required_ready_;
   std::shared_ptr<PipelineSource> probe_source_;
   std::vector<std::shared_ptr<PipelineOperator>> probe_ops_;
+  std::optional<JitBatchKernel> probe_ops_kernel_;
   std::string label_;
   bool opened_{false};
   bool probe_stream_opened_{false};

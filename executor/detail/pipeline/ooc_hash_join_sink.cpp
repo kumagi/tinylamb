@@ -7107,6 +7107,7 @@ struct alignas(64) OocAdaptiveHashProbeSource::ParallelProbeWorkerState {
   OocHashProbeStats stats;
   GraceWork grace;
   std::vector<std::shared_ptr<PipelineOperator>> probe_ops;
+  std::optional<JitBatchKernel> probe_ops_kernel;
   DataChunk active_probe_chunk;
   DataChunk scratch_chunk;
   size_t active_probe_row{0};
@@ -7181,8 +7182,9 @@ Status OocAdaptiveHashProbeSource::PullNextProbeChunk(PipelineContext* ctx,
     if (!use_reduced && !cur.Empty()) {
       DataChunk next;
       auto remaining = std::span(probe_ops_);
-      RETURN_IF_FAIL(
-          ApplyOperatorChain(ctx, remaining, &cur, &next, &probe_eof_));
+      RETURN_IF_FAIL(ApplyOperatorChain(
+          ctx, remaining, &cur, &next, &probe_eof_,
+          /*materialize_selection=*/true, &probe_ops_kernel_));
     }
     if (!cur.Empty()) {
       *out = std::move(cur);
@@ -7911,9 +7913,10 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatchParallel(
           pw.probe_eof = true;
           break;
         }
-        RETURN_IF_FAIL(ApplyOperatorChain(ctx, pw.probe_ops,
-                                          &pw.active_probe_chunk,
-                                          &pw.scratch_chunk, &pw.probe_eof));
+        RETURN_IF_FAIL(ApplyOperatorChain(
+            ctx, pw.probe_ops, &pw.active_probe_chunk, &pw.scratch_chunk,
+            &pw.probe_eof, /*materialize_selection=*/true,
+            &pw.probe_ops_kernel));
         pw.active_probe_row = 0;
         pw.batch_chain_cursor = kNil;
       }

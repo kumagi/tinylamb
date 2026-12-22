@@ -760,9 +760,20 @@ JitBatchKernel LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
 
 Status ApplyOperatorChain(PipelineContext* ctx, std::span<const OpPtr> ops,
                           DataChunk* chunk, DataChunk* scratch, bool* exhausted,
-                          bool materialize_selection) {
+                          bool materialize_selection,
+                          std::optional<JitBatchKernel>* cached_kernel) {
+  if (ops.empty() && (!materialize_selection || !chunk->HasSelection())) {
+    return Status::kSuccess;
+  }
   BatchFrame frame{ctx, ops, chunk, scratch, exhausted};
-  LowerBatch(ops, false, materialize_selection).Run(&frame, kBatchCalls);
+  if (cached_kernel != nullptr) {
+    if (!cached_kernel->has_value()) {
+      cached_kernel->emplace(LowerBatch(ops, false, materialize_selection));
+    }
+    (*cached_kernel)->Run(&frame, kBatchCalls);
+  } else {
+    LowerBatch(ops, false, materialize_selection).Run(&frame, kBatchCalls);
+  }
   return frame.status;
 }
 
@@ -3428,6 +3439,7 @@ StatusOr<bool> PullStreamChunk(
     return false;
   }
   DataChunk scratch;
+  std::optional<JitBatchKernel> chain_kernel;
   while (true) {
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     DataChunk cur;
@@ -3442,7 +3454,9 @@ StatusOr<bool> PullStreamChunk(
       return false;
     }
     bool op_exhausted = false;
-    RETURN_IF_FAIL(ApplyOperatorChain(ctx, ops, &cur, &scratch, &op_exhausted));
+    RETURN_IF_FAIL(ApplyOperatorChain(ctx, ops, &cur, &scratch, &op_exhausted,
+                                      /*materialize_selection=*/true,
+                                      &chain_kernel));
     if (op_exhausted) {
       *stream_eof = true;
       for (const auto& op : ops) op->ReleaseScratch();

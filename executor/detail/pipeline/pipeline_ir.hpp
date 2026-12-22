@@ -623,7 +623,8 @@ class LegacySource final : public PipelineSource {
 [[nodiscard]] Status ApplyOperatorChain(
     PipelineContext* ctx,
     std::span<const std::shared_ptr<PipelineOperator>> ops, DataChunk* chunk,
-    DataChunk* scratch, bool* exhausted, bool materialize_selection = true);
+    DataChunk* scratch, bool* exhausted, bool materialize_selection = true,
+    std::optional<JitBatchKernel>* cached_kernel = nullptr);
 
 // Borrowed state operands. Weights are relative to this window, whereas
 // the selection and group map are indexed by absolute logical row. Windows
