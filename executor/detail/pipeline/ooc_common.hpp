@@ -140,6 +140,37 @@ Status OpenStreamChain(
     PipelineContext* ctx, const std::shared_ptr<PipelineSource>& src,
     const std::vector<std::shared_ptr<PipelineOperator>>& ops);
 
+// Single transient in-flight 1-batch pipeline wire arena (ADR-0004 §3 & §5):
+// G_q is partitioned across blocking sinks that accumulate input, and sinkless
+// queries run with zero grant even when the kQuery pool is full. Callers MUST
+// reset this arena per batch (retaining at most one slab <= 256 KiB) and call
+// ReleaseAll() on SpillRequested() and stage/stream end. NEVER use this for
+// retained/accumulated tiles (bill those via QueryMemoryGrant or the owning
+// sink's LocalBatchCache). OS allocation failure still yields
+// kMemoryLimitExceeded.
+[[nodiscard]] inline TileArena MakePipelineWireArena() noexcept {
+  return TileArena(nullptr, TileArenaBilling::kExternallyAccounted);
+}
+
+// Pulls the next non-empty tile from `src` through `ops` into `out` backed by
+// `arena`. Rewinds `arena` to its entry watermark whenever a filtered-out
+// empty batch is skipped (and on EOF/error) so high-selectivity scans stay
+// O(1) memory.
+[[nodiscard]] StatusOr<bool> PullStreamTile(
+    PipelineContext* ctx, PipelineSource* src,
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops, TileArena& arena,
+    TileView* out, size_t max_rows, bool* stream_eof,
+    std::optional<size_t> parallel_worker_id = std::nullopt);
+
+// Copies `src` (compacting any selection and copying >12B string payloads) into
+// a self-contained, `BufferPin`-owned `TileView` that outlives any worker
+// scratch `TileArena`. Pass `kExternallyAccounted` when the owning container
+// already reserves memory via its own `LocalBatchCache` / `GrantGuard`.
+[[nodiscard]] Status CloneTileToPinned(
+    const TileView& src, TileView* out, QueryMemoryGrant* grant = nullptr,
+    TileArenaBilling billing = TileArenaBilling::kExternallyAccounted,
+    size_t* allocated_bytes = nullptr);
+
 StatusOr<bool> PullStreamChunk(
     PipelineContext* ctx, PipelineSource* src,
     const std::vector<std::shared_ptr<PipelineOperator>>& ops, DataChunk* out,

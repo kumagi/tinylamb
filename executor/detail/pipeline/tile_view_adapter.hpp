@@ -22,6 +22,8 @@
 
 namespace tinylamb {
 
+class FilterOp;
+class ProjectOp;
 class Projection;
 class Selection;
 
@@ -31,10 +33,15 @@ class Selection;
 struct ExecutorChunkScratch {
   DataChunk in;
   DataChunk out;
+  // Set when PullExecutorIntoTile pulled `in` from `exec` but
+  // TileViewFromDataChunk failed (e.g. kMemoryLimitExceeded on a grant-billed
+  // caller arena), so a retry replays `in` without dropping rows.
+  bool has_pending{false};
 
   void Reset() noexcept {
     in = DataChunk{};
     out = DataChunk{};
+    has_pending = false;
   }
 };
 
@@ -58,6 +65,12 @@ struct ExecutorChunkScratch {
     Projection& projection, const TileView& input, const Schema& input_schema,
     TileArena& arena, TileView* output,
     ExecutorChunkScratch* scratch = nullptr);
+
+// Temporary fused FilterOp+ProjectOp bridge (removed in C5 when ProjectOp
+// exposes TileView-native TryRunFusedStageTile).
+[[nodiscard]] StatusOr<bool> TryRunFusedStageOnTile(
+    PipelineContext* ctx, ProjectOp& project, FilterOp& filter,
+    const TileView& input, TileArena& arena, TileView* output);
 
 // DML staging boundary adapter for callers that inspect or transform staged
 // batches as DataChunks (e.g. query/sql_engine_statements.cpp).

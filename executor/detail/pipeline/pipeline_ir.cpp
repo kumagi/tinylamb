@@ -21,6 +21,7 @@
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/recursive_partitioner.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
+#include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -262,8 +263,8 @@ static Status VisitCallBatches(
   ASSIGN_OR_RETURN(std::shared_ptr<PipelineFrame>, activation,
                    BindActivation(entry, frame, outer, std::move(delta)));
   PipelineRunner exec(&ctx, entry.target, std::move(activation));
-  DataChunk batch;
-  while (exec.NextBatch(&batch)) {
+  TileView batch;
+  while (exec.NextTile(&batch)) {
     RETURN_IF_FAIL(consume(std::as_const(batch)));
     batch.Reset();
     if (stop != nullptr && *stop) return exec.GetStatus();
@@ -277,13 +278,13 @@ StatusOr<relational_detail::Relation> PipelineCalls::Entry::Invoke(
     std::shared_ptr<const relational_detail::Relation> delta) const {
   relational_detail::Relation rel;
   if (target) rel.schema = target->output_schema;
-  RETURN_IF_FAIL(VisitCallBatches(*this, ctx, frame, outer, std::move(delta),
-                                  [&](const DataChunk& batch) {
-                                    for (size_t i = 0; i < batch.Size(); ++i) {
-                                      rel.AddRow(batch.RowAt(i));
-                                    }
-                                    return rel.GetStatus();
-                                  }));
+  RETURN_IF_FAIL(VisitCallBatches(
+      *this, ctx, frame, outer, std::move(delta), [&](const TileView& batch) {
+        for (uint32_t i = 0; i < batch.Size(); ++i) {
+          rel.AddRow(batch.RowAt(i));
+        }
+        return rel.GetStatus();
+      }));
   RETURN_IF_FAIL(rel.FinishSpill());
   return rel;
 }
@@ -385,6 +386,7 @@ Status StreamingExecutorSource::Reset(PipelineContext* ctx) {
     (void)rebuilt->AttachCompositeRuntimeFilter(cf.group, cf.columns, cf.types,
                                                 cf.case_insensitive);
   }
+  if (scratch_) scratch_->Reset();
   exec_ = std::move(rebuilt);
   return Status::kSuccess;
 }
@@ -461,29 +463,34 @@ void RenderExecutorExplain(const Executor& exec, std::string_view label,
   }
 }
 
-StatusOr<bool> PullExecutorBatch(const Executor& exec,
-                                 PipelineContext* legacy_ctx, DataChunk* out,
-                                 size_t max_rows, const char* null_err) {
-  if (!exec) {
-    out->Reset();
-    return StatusError(StatusCode::kRuntimeError, null_err);
+Status CompactTileSelection(TileArena& arena, TileView* tile,
+                            TileView* scratch) {
+  if (!tile->HasSelection()) {
+    return Status::kSuccess;
   }
-  const auto t0 = legacy_ctx != nullptr
-                      ? std::chrono::steady_clock::now()
-                      : std::chrono::steady_clock::time_point{};
-  const size_t n = exec->NextBatch(out, max_rows);
-  if (legacy_ctx != nullptr) {
-    const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        std::chrono::steady_clock::now() - t0)
-                        .count();
-    legacy_ctx->legacy_source_ns.fetch_add(
-        static_cast<uint64_t>(std::max<int64_t>(1, dt)),
-        std::memory_order_relaxed);
+  const uint32_t n = tile->Size();
+  if (n == tile->PhysicalSize()) {
+    const uint32_t* sel = tile->SelectionData();
+    bool identity = true;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (sel[i] != i) {
+        identity = false;
+        break;
+      }
+    }
+    if (identity) {
+      tile->ClearSelection();
+      return Status::kSuccess;
+    }
   }
-  if (exec->GetStatus() != Status::kSuccess) {
-    return exec->GetStatus();
+  scratch->Reset();
+  RETURN_IF_FAIL(tile->CompactInto(arena, scratch, /*copy_strings=*/false));
+  if (tile->ColumnCount() > 0 && n > 0) {
+    OocQueryScope::RecordCompaction(n, scratch->EstimateBytes());
   }
-  return n != 0;
+  std::swap(*tile, *scratch);
+  scratch->Reset();
+  return Status::kSuccess;
 }
 
 std::string FormatStageDescription(const PipelineStageState& s) {
@@ -537,8 +544,9 @@ namespace {
 struct BatchFrame {
   PipelineContext* ctx;
   std::span<const OpPtr> ops;
-  DataChunk* batch;
-  DataChunk* scratch;
+  TileArena* arena;
+  TileView* batch;
+  TileView* scratch;
   bool* exhausted;
   PipelineSource* source{};
   PipelineSink* sink{};
@@ -561,7 +569,11 @@ struct BatchFrame {
   StatusOr<bool> Begin(uint32_t) {
     if (stop && stop->load(std::memory_order_acquire)) return false;
     RETURN_IF_FAIL(ctx->CheckCancelled());
-    batch->Reset();
+    if (source != nullptr) {
+      batch->Reset();
+      scratch->Reset();
+      arena->Reset();
+    }
     *exhausted = false;
     return true;
   }
@@ -584,15 +596,15 @@ struct BatchFrame {
     auto read = [&]() -> StatusOr<bool> {
       if (weights) weights->size = 0;
       if (parallel || !source_mu)
-        return source->PullBatch(
-            ctx, parallel ? std::optional{worker} : std::nullopt, batch, fetch,
-            weights);
+        return source->PullTile(ctx,
+                                parallel ? std::optional{worker} : std::nullopt,
+                                *arena, batch, fetch, weights);
       std::scoped_lock lock(*source_mu);
       if (stop->load(std::memory_order_acquire)) {
         skipped = true;
         return false;
       }
-      return source->PullBatch(ctx, std::nullopt, batch, fetch, weights);
+      return source->PullTile(ctx, std::nullopt, *arena, batch, fetch, weights);
     };
     auto next = read();
     if (!next.HasValue()) {
@@ -612,7 +624,8 @@ struct BatchFrame {
     if (!filter || !project) return 0;
     scratch->Reset();
     ASSIGN_OR_RETURN(bool, committed,
-                     project->TryRunFusedStage(ctx, *batch, *filter, scratch));
+                     TryRunFusedStageOnTile(ctx, *project, *filter, *batch,
+                                            *arena, scratch));
     if (!committed) return 0;
     std::swap(*batch, *scratch);
     scratch->Reset();
@@ -620,16 +633,18 @@ struct BatchFrame {
   }
   StatusOr<bool> Select(uint32_t slot) {
     bool handled = false;
-    RETURN_IF_FAIL(
-        ops[slot]->ProcessInPlaceSelection(ctx, batch, exhausted, &handled));
+    RETURN_IF_FAIL(ops[slot]->ProcessTileInPlaceSelection(ctx, *arena, batch,
+                                                          exhausted, &handled));
     return !handled;
   }
   StatusOr<bool> Transform(uint32_t slot) {
-    if (batch->HasSelection()) batch->MaterializeSelection(scratch);
+    if (batch->HasSelection()) {
+      RETURN_IF_FAIL(CompactTileSelection(*arena, batch, scratch));
+    }
     bool passed = false;
     scratch->Reset();
-    RETURN_IF_FAIL(
-        ops[slot]->ProcessOwned(ctx, batch, scratch, exhausted, &passed));
+    RETURN_IF_FAIL(ops[slot]->ProcessTileOwned(ctx, batch, *arena, scratch,
+                                               exhausted, &passed));
     if (!passed) {
       std::swap(*batch, *scratch);
       scratch->Reset();
@@ -642,19 +657,21 @@ struct BatchFrame {
       return Status::kInvalidArgument;
     const auto counts = std::span(weights->values).first(weights->size);
     ASSIGN_OR_RETURN(bool, consumed,
-                     sink->TryConsumeWeighted(ctx, worker, *batch, counts));
+                     sink->TryConsumeWeightedTile(ctx, worker, *batch, counts));
     if (consumed) return Status::kSuccess;
     // A runtime type change or a spill can invalidate a binding. Replay
     // only the untouched batch as bounded selections over the same values.
-    std::array<uint32_t, kDefaultVectorSize> positions, selection;
+    std::array<uint32_t, kDefaultVectorSize> positions;
+    alignas(64) std::array<uint32_t, kDefaultVectorSize> selection;
     for (size_t i = 0; i < counts.size(); ++i)
-      positions[i] = static_cast<uint32_t>(batch->MapRowIndex(i));
+      positions[i] = batch->MapRow(static_cast<uint32_t>(i));
     size_t used = 0;
     auto drain = [&]() -> Status {
       RETURN_IF_FAIL(ctx->CheckCancelled());
-      batch->SetSelection(std::span(selection).first(used));
+      TileView view = *batch;
+      view.SetSelection(selection.data(), static_cast<uint32_t>(used));
       used = 0;
-      return sink->Consume(ctx, worker, *batch);
+      return sink->ConsumeTile(ctx, worker, view);
     };
     for (size_t i = 0; i < counts.size(); ++i) {
       for (size_t n = counts[i]; n;) {
@@ -677,9 +694,10 @@ struct BatchFrame {
       if (batch->HasSelection()) batch->Reset();
       return false;
     }
-    if (dense && !output && batch->HasSelection())
-      batch->MaterializeSelection(scratch);
-    if (sink) RETURN_IF_FAIL(sink->Consume(ctx, worker, *batch));
+    if (dense && !output && batch->HasSelection()) {
+      RETURN_IF_FAIL(CompactTileSelection(*arena, batch, scratch));
+    }
+    if (sink) RETURN_IF_FAIL(sink->ConsumeTile(ctx, worker, *batch));
     if (output) {
       if (!*output)
         *output = std::make_unique<SpillableStore>(
@@ -687,8 +705,8 @@ struct BatchFrame {
                                     .memory_budget_bytes = budget,
                                     .grant = &ctx->grant,
                                     .register_consumer_guard = false});
-      RETURN_IF_FAIL((*output)->AppendChunk(std::move(*batch)));
-      *batch = DataChunk{};
+      RETURN_IF_FAIL((*output)->AppendTile(*batch));
+      batch->Reset();
     }
     return true;
   }
@@ -696,8 +714,9 @@ struct BatchFrame {
     if (sink) {
       if (*exhausted) stop->store(true, std::memory_order_release);
       if (!batch->Empty() && ctx->grant.SpillRequested()) {
-        *batch = DataChunk{};
-        *scratch = DataChunk{};
+        batch->Reset();
+        scratch->Reset();
+        arena->ReleaseAll();
         for (const auto& op : ops) op->ReleaseScratch();
         RETURN_IF_FAIL(ctx->Reclaim(
             *sink, source_mu ? std::optional{worker} : std::nullopt));
@@ -762,14 +781,15 @@ JitBatchKernel LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
 }
 }  // namespace
 
-Status ApplyOperatorChain(PipelineContext* ctx, std::span<const OpPtr> ops,
-                          DataChunk* chunk, DataChunk* scratch, bool* exhausted,
-                          bool materialize_selection,
-                          std::optional<JitBatchKernel>* cached_kernel) {
-  if (ops.empty() && (!materialize_selection || !chunk->HasSelection())) {
+Status ApplyOperatorChainTile(PipelineContext* ctx, std::span<const OpPtr> ops,
+                              TileArena& arena, TileView* tile,
+                              TileView* scratch, bool* exhausted,
+                              bool materialize_selection,
+                              std::optional<JitBatchKernel>* cached_kernel) {
+  if (ops.empty() && (!materialize_selection || !tile->HasSelection())) {
     return Status::kSuccess;
   }
-  BatchFrame frame{ctx, ops, chunk, scratch, exhausted};
+  BatchFrame frame{ctx, ops, &arena, tile, scratch, exhausted};
   if (cached_kernel != nullptr) {
     if (!cached_kernel->has_value()) {
       cached_kernel->emplace(LowerBatch(ops, false, materialize_selection));
@@ -991,11 +1011,11 @@ Status DeferredPipelineSource::Reset(PipelineContext* ctx) {
   return bound_->Reset(ctx);
 }
 
-StatusOr<bool> DeferredPipelineSource::NextBatch(PipelineContext* ctx,
-                                                 DataChunk* out,
-                                                 size_t max_rows) {
+StatusOr<bool> DeferredPipelineSource::NextTile(PipelineContext* ctx,
+                                                TileArena& arena, TileView* out,
+                                                size_t max_rows) {
   RETURN_IF_FAIL(RequireBound("read"));
-  return bound_->NextBatch(ctx, out, max_rows);
+  return bound_->NextTile(ctx, arena, out, max_rows);
 }
 
 Status DeferredPipelineSource::OpenParallel(PipelineContext* ctx,
@@ -1004,12 +1024,22 @@ Status DeferredPipelineSource::OpenParallel(PipelineContext* ctx,
   return bound_->OpenParallel(ctx, worker_count);
 }
 
-StatusOr<bool> DeferredPipelineSource::NextBatchParallel(PipelineContext* ctx,
-                                                         size_t worker_id,
-                                                         DataChunk* out,
-                                                         size_t max_rows) {
+StatusOr<bool> DeferredPipelineSource::NextTileParallel(PipelineContext* ctx,
+                                                        size_t worker_id,
+                                                        TileArena& arena,
+                                                        TileView* out,
+                                                        size_t max_rows) {
   RETURN_IF_FAIL(RequireBound("read"));
-  return bound_->NextBatchParallel(ctx, worker_id, out, max_rows);
+  return bound_->NextTileParallel(ctx, worker_id, arena, out, max_rows);
+}
+
+StatusOr<bool> DeferredPipelineSource::PullTile(PipelineContext* ctx,
+                                                std::optional<size_t> worker,
+                                                TileArena& arena, TileView* out,
+                                                size_t limit,
+                                                PipelineWeights* weights) {
+  RETURN_IF_FAIL(RequireBound("read"));
+  return bound_->PullTile(ctx, worker, arena, out, limit, weights);
 }
 
 void DeferredPipelineSource::DumpExplain(std::ostream& out, int indent) const {
@@ -1031,11 +1061,26 @@ void DeferredPipelineSource::Explain(std::ostream& out, int indent) const {
   out << PadIndent(indent) << Describe() << "\n";
 }
 
-StatusOr<bool> StreamingExecutorSource::NextBatch(PipelineContext* /*ctx*/,
-                                                  DataChunk* out,
-                                                  size_t max_rows) {
-  return PullExecutorBatch(exec_, nullptr, out, max_rows,
-                           "StreamingExecutorSource has null executor");
+StreamingExecutorSource::StreamingExecutorSource(
+    Executor exec, std::string label, ResetFactory reset_factory,
+    std::optional<uint64_t> estimated_rows)
+    : exec_(std::move(exec)),
+      label_(std::move(label)),
+      reset_factory_(std::move(reset_factory)),
+      estimated_rows_(estimated_rows) {}
+
+StreamingExecutorSource::~StreamingExecutorSource() = default;
+
+StatusOr<bool> StreamingExecutorSource::NextTile(PipelineContext* /*ctx*/,
+                                                 TileArena& arena,
+                                                 TileView* out,
+                                                 size_t max_rows) {
+  if (!scratch_) {
+    scratch_ = std::make_unique<ExecutorChunkScratch>();
+  }
+  return PullExecutorIntoTile(exec_, nullptr, arena, out, max_rows,
+                              "StreamingExecutorSource has null executor",
+                              scratch_.get());
 }
 
 void StreamingExecutorSource::DumpExplain(std::ostream& out, int indent) const {
@@ -1046,10 +1091,18 @@ void StreamingExecutorSource::Explain(std::ostream& out, int indent) const {
   RenderExecutorExplain(exec_, label_, out, indent, false);
 }
 
-StatusOr<bool> LegacySource::NextBatch(PipelineContext* ctx, DataChunk* out,
-                                       size_t max_rows) {
-  return PullExecutorBatch(exec_, ctx, out, max_rows,
-                           "LegacySource has null executor");
+LegacySource::LegacySource(Executor exec, std::string label)
+    : exec_(std::move(exec)), label_(std::move(label)) {}
+
+LegacySource::~LegacySource() = default;
+
+StatusOr<bool> LegacySource::NextTile(PipelineContext* ctx, TileArena& arena,
+                                      TileView* out, size_t max_rows) {
+  if (!scratch_) {
+    scratch_ = std::make_unique<ExecutorChunkScratch>();
+  }
+  return PullExecutorIntoTile(exec_, ctx, arena, out, max_rows,
+                              "LegacySource has null executor", scratch_.get());
 }
 
 void LegacySource::DumpExplain(std::ostream& out, int indent) const {
@@ -1119,7 +1172,15 @@ PipelineRunner::~PipelineRunner() {
   ctx_.reset();
 }
 
-void PipelineRunner::ReleaseExecutionState(bool release_grant) noexcept {
+void PipelineRunner::ReleaseGrantIfExhausted() noexcept {
+  if (root_exhausted_ && root_prefetch_idx_ >= root_outputs_.size() &&
+      !grant_released_) {
+    ReleaseExecutionState(/*release_grant=*/true, /*release_root_arena=*/true);
+  }
+}
+
+void PipelineRunner::ReleaseExecutionState(bool release_grant,
+                                           bool release_root_arena) noexcept {
   root_eval_ctx_.reset();
   root_code_ = nullptr;
   local_root_code_.reset();
@@ -1127,8 +1188,11 @@ void PipelineRunner::ReleaseExecutionState(bool release_grant) noexcept {
   root_ops_.clear();
   root_worker_ops_.clear();
   root_outputs_.clear();
-  root_batch_scratch_ = DataChunk{};
-  scratch_chunk_ = DataChunk{};
+  root_batch_scratch_.Reset();
+  scratch_tile_.Reset();
+  if (release_root_arena) {
+    root_arena_.ReleaseAll();
+  }
   for (auto& stage : stages_) {
     stage.operators.clear();
     stage.source.reset();
@@ -1430,12 +1494,11 @@ class PipelineEvaluationContext final : public EvaluationContext {
                            "unbound Pipeline IR call");
       RETURN_IF_FAIL(VisitCallBatches(
           *entry, *ctx_->txn, fn.frame, outer_ptr, {},
-          [&](const DataChunk& batch) -> Status {
-            for (size_t i = 0; i < batch.Size(); ++i) {
-              const size_t row = batch.MapRowIndex(i);
-              RETURN_IF_FAIL(append(
-                  entry->target->output_schema, batch.ColumnCount(),
-                  [&](size_t c) { return batch.ColumnAt(c).ValueAt(row); }));
+          [&](const TileView& batch) -> Status {
+            for (uint32_t i = 0; i < batch.Size(); ++i) {
+              RETURN_IF_FAIL(
+                  append(entry->target->output_schema, batch.ColumnCount(),
+                         [&](size_t c) { return batch.ValueAt(c, i); }));
               if (stop) return Status::kSuccess;
             }
             return Status::kSuccess;
@@ -1618,8 +1681,9 @@ struct StageWork {
 struct StageTask {
   StageWork work;
   std::unique_ptr<PipelineEvaluationContext> eval;
-  DataChunk batch;
-  DataChunk scratch;
+  TileArena arena{nullptr};
+  TileView batch;
+  TileView scratch;
   Status status{Status::kSuccess};
   bool retry_pull{false};
   bool source_eof{}, early_stop{};
@@ -1698,6 +1762,9 @@ struct StageFrame {
     }
 
     tasks.resize(dop);
+    for (auto& t : tasks) {
+      t.arena = MakePipelineWireArena();
+    }
     shared.reset();
     const auto& fn = ctx->subquery_executor;
     if (dop > 1 && fn.calls && !fn.execute && !fn.resolve &&
@@ -1727,6 +1794,7 @@ struct StageFrame {
     bool exhausted = false;
     BatchFrame frame{ctx,
                      ops,
+                     &task.arena,
                      &task.batch,
                      &task.scratch,
                      &exhausted,
@@ -1748,6 +1816,9 @@ struct StageFrame {
           frame.status.GetCode() != StatusCode::kMemoryLimitExceeded)
         return frame.status;
       task.retry_pull = true;
+      task.batch.Reset();
+      task.scratch.Reset();
+      task.arena.ReleaseAll();
       if (task.eval) task.eval->ClearCache();
       for (const auto& op : ops) op->ReleaseScratch();
       RETURN_IF_FAIL(ctx->Reclaim(*stage->sink, std::nullopt,
@@ -1998,8 +2069,9 @@ Status PipelineRunner::ExecuteBlockingStages(
         if (!slot.status.ok())
           frame.stop.store(true, std::memory_order_release);
         if (!again) {
-          slot.batch = DataChunk{};
-          slot.scratch = DataChunk{};
+          slot.batch.Reset();
+          slot.scratch.Reset();
+          slot.arena.ReleaseAll();
           slot.eval.reset();
           if (frame.dop > 1) frame.chains[job->lane].clear();
         }
@@ -2157,9 +2229,9 @@ class PartitionWiseChainSource final : public PipelineSource {
     for (const auto& op : input_ops_) {
       RETURN_IF_FAIL(op->Open(ctx));
     }
-    auto add_chunk = [&](const DataChunk& chunk) -> Status {
-      for (size_t r = 0; r < chunk.Size(); ++r) {
-        Row row = chunk.RowAt(r);
+    auto add_tile = [&](const TileView& tile) -> Status {
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        Row row = tile.RowAt(r);
         for (const auto& key : key_spec) {
           if (key.slot >= row.Count()) {
             return StatusError(StatusCode::kInvalidArgument,
@@ -2170,31 +2242,38 @@ class PartitionWiseChainSource final : public PipelineSource {
       }
       return Status::kSuccess;
     };
-    DataChunk batch;
-    DataChunk scratch;
+    TileArena pull_arena = MakePipelineWireArena();
+    TileView batch;
+    TileView scratch;
     bool exhausted = false;
     while (!exhausted) {
       RETURN_IF_FAIL(ctx->CheckCancelled());
+      batch.Reset();
+      scratch.Reset();
+      pull_arena.Reset();
       ASSIGN_OR_RETURN(
           bool, more,
-          input_source_->NextBatch(ctx, &batch, kDefaultVectorSize));
+          input_source_->NextTile(ctx, pull_arena, &batch, kDefaultVectorSize));
       if (!more) break;
       if (batch.Empty()) continue;
       if (input_ops_.empty()) {
-        RETURN_IF_FAIL(add_chunk(batch));
+        RETURN_IF_FAIL(add_tile(batch));
         continue;
       }
-      const DataChunk* cur = &batch;
+      const TileView* cur = &batch;
       for (size_t i = 0; i < input_ops_.size(); ++i) {
-        DataChunk* dst = (cur == &batch) ? &scratch : &batch;
+        TileView* dst = (cur == &batch) ? &scratch : &batch;
         bool passed = false;
-        RETURN_IF_FAIL(input_ops_[i]->ProcessPassThrough(ctx, *cur, dst,
-                                                         &exhausted, &passed));
+        RETURN_IF_FAIL(input_ops_[i]->ProcessTilePassThrough(
+            ctx, *cur, pull_arena, dst, &exhausted, &passed));
         if (!passed) cur = dst;
         if (exhausted || cur->Empty()) break;
       }
-      if (!cur->Empty()) RETURN_IF_FAIL(add_chunk(*cur));
+      if (!cur->Empty()) RETURN_IF_FAIL(add_tile(*cur));
     }
+    batch.Reset();
+    scratch.Reset();
+    pull_arena.ReleaseAll();
     for (const auto& op : input_ops_) op->ReleaseScratch();
     input_ops_.clear();
     input_source_.reset();
@@ -2221,8 +2300,9 @@ class PartitionWiseChainSource final : public PipelineSource {
     return Status::kSuccess;
   }
 
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override {
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
     if (!opened_) {
       return StatusError(StatusCode::kInvalidArgument,
                          "PartitionWiseChainSource used before Open");
@@ -2238,7 +2318,7 @@ class PartitionWiseChainSource final : public PipelineSource {
         if (!active_source_) return false;
       }
       RETURN_IF_FAIL(ctx->CheckCancelled());
-      StatusOr<bool> more = active_source_->NextBatch(ctx, out, max_rows);
+      StatusOr<bool> more = active_source_->NextTile(ctx, arena, out, max_rows);
       if (!more.HasValue()) {
         ReleaseAll();
         return more.GetStatus();
@@ -2331,47 +2411,72 @@ class PartitionWiseChainSource final : public PipelineSource {
           RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
         }
         if (s == 0) {
-          DataChunk batch(chain_->input_schema);
+          TileArena feed_arena = MakePipelineWireArena();
+          TileBuilder builder;
+          builder.Reset(feed_arena, chain_->input_schema, kDefaultVectorSize);
+          auto flush_builder = [&]() -> Status {
+            TileView tile;
+            RETURN_IF_FAIL(builder.Finish(&tile));
+            const Status cst = sink->ConsumeTile(ctx, 0, tile);
+            tile.Reset();
+            if (ctx->grant.SpillRequested()) {
+              feed_arena.ReleaseAll();
+            } else {
+              feed_arena.Reset();
+            }
+            RETURN_IF_FAIL(cst);
+            if (ctx->grant.SpillRequested()) {
+              RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
+            }
+            return Status::kSuccess;
+          };
           const Status feed_st = RecursivePartitioner::ReadLeafRows(
               &ctx->spill_store, leaf, [&](Row&& row) -> Status {
                 RETURN_IF_FAIL(ctx->CheckCancelled());
-                batch.Append(std::move(row));
-                if (batch.Size() >= kDefaultVectorSize) {
-                  RETURN_IF_FAIL(sink->Consume(ctx, 0, batch));
-                  batch.Reset(chain_->input_schema);
-                  if (ctx->grant.SpillRequested()) {
-                    RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
-                  }
+                if (!builder.Active()) {
+                  builder.Reset(feed_arena, chain_->input_schema,
+                                kDefaultVectorSize);
+                }
+                RETURN_IF_FAIL(builder.AppendRow(row));
+                if (builder.Full()) {
+                  RETURN_IF_FAIL(flush_builder());
                 }
                 return Status::kSuccess;
               });
           if (!feed_st.ok()) {
+            builder.Abort();
             leaves_.DropLeaf(leaf_idx);
             return feed_st;
           }
-          if (!batch.Empty()) {
-            RETURN_IF_FAIL(sink->Consume(ctx, 0, batch));
-            batch.Reset();
-            if (ctx->grant.SpillRequested()) {
-              RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
-            }
+          if (builder.Active() && !builder.Empty()) {
+            RETURN_IF_FAIL(flush_builder());
+          } else {
+            builder.Abort();
           }
+          feed_arena.ReleaseAll();
           // R10: drop input leaf p immediately after stage 0 consumes it.
           leaves_.DropLeaf(leaf_idx);
         } else {
-          DataChunk batch;
+          TileArena feed_arena = MakePipelineWireArena();
+          TileView batch;
           for (;;) {
             RETURN_IF_FAIL(ctx->CheckCancelled());
-            ASSIGN_OR_RETURN(
-                bool, more,
-                stage_src->NextBatch(ctx, &batch, kDefaultVectorSize));
+            batch.Reset();
+            feed_arena.Reset();
+            ASSIGN_OR_RETURN(bool, more,
+                             stage_src->NextTile(ctx, feed_arena, &batch,
+                                                 kDefaultVectorSize));
             if (!more) break;
             if (batch.Empty()) continue;
-            RETURN_IF_FAIL(sink->Consume(ctx, 0, batch));
+            RETURN_IF_FAIL(sink->ConsumeTile(ctx, 0, batch));
             if (ctx->grant.SpillRequested()) {
+              batch.Reset();
+              feed_arena.ReleaseAll();
               RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
             }
           }
+          batch.Reset();
+          feed_arena.ReleaseAll();
           // R10: release stage s - 1's finalized source before combining s.
           stage_src.reset();
         }
@@ -2665,6 +2770,7 @@ Status PipelineRunner::Initialize() {
 
   // Derive DOP from OperatorBudgetBytes() so DOP matches sink budgets.
   ctx_ = std::make_unique<PipelineContext>(txn_, std::move(grant));
+  root_arena_ = MakePipelineWireArena();
   ctx_->subquery_executor = graph_.subquery_executor;
   ctx_->shared_cte_states = std::move(shared_cte_states_);
   // A CTE used only inside independent calls has no producer in the
@@ -2923,14 +3029,18 @@ Status PipelineRunner::StageBatches(
       [&]() -> Status {
         std::unique_ptr<SpillableStore> ready;
         Status conversion = Status::kSuccess;
-        DataChunk batch;
-        while (PullBatch(&batch, kDefaultVectorSize, false)) {
+        TileView batch;
+        while (PullTile(&batch, kDefaultVectorSize, false)) {
           OocQueryScope scope(&ctx_->ooc_metrics, &ctx_->grant);
           RETURN_IF_FAIL(ctx_->CheckCancelled());
           // As with materialized inputs, SELECT errors precede coercion errors.
-          if (!conversion.ok()) continue;
-          conversion = map(batch);
           if (!conversion.ok()) {
+            batch.Reset();
+            continue;
+          }
+          conversion = map(batch, root_arena_);
+          if (!conversion.ok()) {
+            batch.Reset();
             ready.reset();
             continue;
           }
@@ -2939,9 +3049,11 @@ Status PipelineRunner::StageBatches(
                 .spill_store = &ctx_->spill_store,
                 .memory_budget_bytes = ctx_->OperatorBudgetBytes(),
                 .grant = &ctx_->grant});
-          RETURN_IF_FAIL(ready->AppendChunk(std::move(batch)));
-          batch = DataChunk{};
+          RETURN_IF_FAIL(ready->AppendTile(batch));
+          batch.Reset();
         }
+        batch.Reset();
+        root_arena_.ReleaseAll();
         RETURN_IF_FAIL(GetStatus());
         RETURN_IF_FAIL(conversion);
         if (!ready) {
@@ -2958,12 +3070,12 @@ Status PipelineRunner::StageBatches(
       "pipeline command staging out of memory");
 }
 
-size_t PipelineRunner::NextBatch(DataChunk* destination, size_t max_rows) {
-  return PullBatch(destination, max_rows, true);
+size_t PipelineRunner::NextTile(TileView* destination, size_t max_rows) {
+  return PullTile(destination, max_rows, true);
 }
 
-size_t PipelineRunner::PullBatch(DataChunk* destination, size_t max_rows,
-                                 bool release_grant) {
+size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
+                                bool release_grant) {
   destination->Reset();
   if (max_rows == 0 || GetStatus() != Status::kSuccess) {
     return 0;
@@ -2992,8 +3104,11 @@ size_t PipelineRunner::PullBatch(DataChunk* destination, size_t max_rows,
             while (root_prefetch_idx_ < root_outputs_.size()) {
               RETURN_IF_FAIL(ctx_->CheckCancelled());
               auto& output = root_outputs_[root_prefetch_idx_];
-              if (output)
-                RETURN_IF_FAIL(output->DrainBatch(destination, max_rows));
+              if (output) {
+                root_arena_.Reset();
+                RETURN_IF_FAIL(
+                    output->DrainTile(root_arena_, destination, max_rows));
+              }
               if (!output || output->Empty()) {
                 output.reset();
                 ++root_prefetch_idx_;
@@ -3027,14 +3142,16 @@ size_t PipelineRunner::PullBatch(DataChunk* destination, size_t max_rows,
                       deadline_ns);
                   OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics,
                                                  &ctx_->grant);
-                  DataChunk batch;
-                  DataChunk scratch;
+                  TileArena worker_arena = MakePipelineWireArena();
+                  TileView batch;
+                  TileView scratch;
                   bool exhausted = false;
-                  BatchFrame frame{ctx_.get(), root_worker_ops_[worker_id],
-                                   &batch,     &scratch,
-                                   &exhausted, root_source_.get(),
-                                   nullptr,    worker_id,
-                                   true};
+                  BatchFrame frame{
+                      ctx_.get(),         root_worker_ops_[worker_id],
+                      &worker_arena,      &batch,
+                      &scratch,           &exhausted,
+                      root_source_.get(), nullptr,
+                      worker_id,          true};
                   frame.stop = &stop_wave;
                   frame.output = &root_outputs_[worker_id];
                   frame.budget = budget;
@@ -3080,15 +3197,22 @@ size_t PipelineRunner::PullBatch(DataChunk* destination, size_t max_rows,
           if (root_exhausted_ && root_prefetch_idx_ >= root_outputs_.size()) {
             root_outputs_.clear();
             root_worker_ops_.clear();
-            root_batch_scratch_ = DataChunk{};
-            scratch_chunk_ = DataChunk{};
+            root_batch_scratch_.Reset();
+            scratch_tile_.Reset();
           }
         } else {
           if (destination->Empty() && !root_exhausted_) {
             bool exhausted = false;
-            BatchFrame frame{ctx_.get(),      root_ops_,  &root_batch_scratch_,
-                             &scratch_chunk_, &exhausted, root_source_.get(),
-                             nullptr,         0,          false,
+            BatchFrame frame{ctx_.get(),
+                             root_ops_,
+                             &root_arena_,
+                             &root_batch_scratch_,
+                             &scratch_tile_,
+                             &exhausted,
+                             root_source_.get(),
+                             nullptr,
+                             0,
+                             false,
                              max_rows};
             root_code_->Run(&frame, kBatchCalls);
             RETURN_IF_FAIL(frame.status);
@@ -3100,14 +3224,12 @@ size_t PipelineRunner::PullBatch(DataChunk* destination, size_t max_rows,
               root_exhausted_ = true;
             }
             if (!root_batch_scratch_.Empty()) {
-              // Swap keeps destination's previous column storage in
-              // `root_batch_scratch_` for the next `NextBatch` call.
               std::swap(*destination, root_batch_scratch_);
             }
           }
           if (root_exhausted_) {
-            root_batch_scratch_ = DataChunk{};
-            scratch_chunk_ = DataChunk{};
+            root_batch_scratch_.Reset();
+            scratch_tile_.Reset();
           }
         }
         if (root_eval_ctx_ != nullptr) {
@@ -3129,7 +3251,13 @@ size_t PipelineRunner::PullBatch(DataChunk* destination, size_t max_rows,
             stage_source_dumps_.back() = tree.str();
           }
           // Release downstream owners before returning the query grant.
-          ReleaseExecutionState(release_grant);
+          if (release_grant && !destination->Empty()) {
+            ASSIGN_OR_RETURN(BufferPin, pin, root_arena_.FreezeToPin());
+            if (pin) destination->AddPin(std::move(pin));
+          }
+          ReleaseExecutionState(
+              release_grant,
+              /*release_root_arena=*/release_grant || destination->Empty());
         }
         produced = destination->Size();
         return Status::kSuccess;
@@ -3438,6 +3566,101 @@ Status OpenStreamChain(
   return Status::kSuccess;
 }
 
+StatusOr<bool> PullStreamTile(
+    PipelineContext* ctx, PipelineSource* src,
+    const std::vector<std::shared_ptr<PipelineOperator>>& ops, TileArena& arena,
+    TileView* out, size_t max_rows, bool* stream_eof,
+    std::optional<size_t> parallel_worker_id) {
+  out->Reset();
+  if (*stream_eof || src == nullptr) {
+    *stream_eof = true;
+    return false;
+  }
+  if (max_rows == 0) {
+    return false;
+  }
+  const TileArena::Watermark mark = arena.Mark();
+  TileView scratch;
+  std::optional<JitBatchKernel> chain_kernel;
+  while (true) {
+    const Status cancel_st = CheckOocCancel(ctx);
+    if (!cancel_st.ok()) {
+      arena.Rewind(mark);
+      return cancel_st;
+    }
+    TileView cur;
+    StatusOr<bool> got_or =
+        parallel_worker_id.has_value()
+            ? src->NextTileParallel(ctx, *parallel_worker_id, arena, &cur,
+                                    max_rows)
+            : src->NextTile(ctx, arena, &cur, max_rows);
+    if (!got_or.HasValue()) {
+      cur.Reset();
+      arena.Rewind(mark);
+      return got_or.GetStatus();
+    }
+    if (!got_or.Value() || cur.Empty()) {
+      cur.Reset();
+      arena.Rewind(mark);
+      *stream_eof = true;
+      for (const auto& op : ops) op->ReleaseScratch();
+      return false;
+    }
+    bool op_exhausted = false;
+    const Status chain_st =
+        ApplyOperatorChainTile(ctx, ops, arena, &cur, &scratch, &op_exhausted,
+                               /*materialize_selection=*/true, &chain_kernel);
+    if (!chain_st.ok()) {
+      cur.Reset();
+      scratch.Reset();
+      arena.Rewind(mark);
+      return chain_st;
+    }
+    if (op_exhausted) {
+      *stream_eof = true;
+      for (const auto& op : ops) op->ReleaseScratch();
+    }
+    if (!cur.Empty()) {
+      *out = std::move(cur);
+      return true;
+    }
+    cur.Reset();
+    scratch.Reset();
+    arena.Rewind(mark);
+    if (*stream_eof) {
+      return false;
+    }
+  }
+}
+
+Status CloneTileToPinned(const TileView& src, TileView* out,
+                         QueryMemoryGrant* grant, TileArenaBilling billing,
+                         size_t* allocated_bytes) {
+  if (out == nullptr) {
+    return Status::kInvalidArgument;
+  }
+  out->Reset();
+  if (allocated_bytes != nullptr) {
+    *allocated_bytes = 0;
+  }
+  const size_t est = src.EstimateBytes();
+  const size_t init_slab =
+      std::clamp<size_t>(est, kTileAlignBytes, TileArena::kMaxGrowthSlabBytes);
+  TileArena owned(grant, billing, init_slab);
+  TileView copy;
+  RETURN_IF_FAIL(src.CompactInto(owned, &copy, /*copy_strings=*/true));
+  const size_t cap = owned.CapacityBytes();
+  ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
+  if (pin) {
+    copy.AddPin(std::move(pin));
+  }
+  if (allocated_bytes != nullptr) {
+    *allocated_bytes = cap;
+  }
+  *out = std::move(copy);
+  return Status::kSuccess;
+}
+
 StatusOr<bool> PullStreamChunk(
     PipelineContext* ctx, PipelineSource* src,
     const std::vector<std::shared_ptr<PipelineOperator>>& ops, DataChunk* out,
@@ -3677,8 +3900,9 @@ class SharedSnapshotScanHub::ReaderSource final : public PipelineSource {
                            : Status::kSuccess;
   }
   Status Reset(PipelineContext* ctx) override { return Open(ctx); }
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override {
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
     out->Reset();
     if (max_rows == 0 || hub_ == nullptr) {
       return false;
@@ -3700,13 +3924,11 @@ class SharedSnapshotScanHub::ReaderSource final : public PipelineSource {
       return true;
     }
     const size_t end = std::min(total, leftover_off_ + max_rows);
-    std::vector<uint32_t> sel;
-    sel.reserve(end - leftover_off_);
-    for (size_t i = leftover_off_; i < end; ++i) {
-      sel.push_back(static_cast<uint32_t>(leftover_.MapRowIndex(i)));
-    }
-    *out = leftover_;
-    out->SetSelection(sel);
+    TileView slice = leftover_;
+    RETURN_IF_FAIL(
+        slice.SliceInPlace(static_cast<uint32_t>(leftover_off_),
+                           static_cast<uint32_t>(end - leftover_off_), arena));
+    *out = std::move(slice);
     if (end >= total) {
       leftover_.Reset();
       leftover_off_ = 0;
@@ -3722,7 +3944,7 @@ class SharedSnapshotScanHub::ReaderSource final : public PipelineSource {
  private:
   std::shared_ptr<SharedSnapshotScanHub> hub_;
   size_t reader_id_{0};
-  DataChunk leftover_;
+  TileView leftover_;
   size_t leftover_off_{0};
 };
 
@@ -3938,7 +4160,7 @@ Status SharedSnapshotScanHub::OpenReader(size_t reader_id,
 
 StatusOr<bool> SharedSnapshotScanHub::NextChunk(size_t reader_id,
                                                 PipelineContext* ctx,
-                                                DataChunk* out) {
+                                                TileView* out) {
   out->Reset();
   if (reader_id >= readers_.size()) {
     return Status::kInvalidArgument;
@@ -3950,7 +4172,17 @@ StatusOr<bool> SharedSnapshotScanHub::NextChunk(size_t reader_id,
     if (r.solo_active && r.solo_src != nullptr) {
       std::shared_ptr<PipelineSource> solo = r.solo_src;
       lock.unlock();
-      return solo->NextBatch(ctx, out, kDefaultVectorSize);
+      TileArena solo_arena(nullptr, TileArenaBilling::kExternallyAccounted,
+                           1024);
+      ASSIGN_OR_RETURN(
+          bool, got, solo->NextTile(ctx, solo_arena, out, kDefaultVectorSize));
+      if (!got || out->Empty()) {
+        out->Reset();
+        return false;
+      }
+      ASSIGN_OR_RETURN(BufferPin, pin, solo_arena.FreezeToPin());
+      if (pin) out->AddPin(std::move(pin));
+      return true;
     }
     if (r.solo_pending) {
       RETURN_IF_FAIL(ActivateSoloLocked(reader_id, ctx, lock));
@@ -3960,7 +4192,7 @@ StatusOr<bool> SharedSnapshotScanHub::NextChunk(size_t reader_id,
       return false;
     }
     if (r.next_seq >= base_seq_ && r.next_seq < next_seq_) {
-      *out = queue_[static_cast<size_t>(r.next_seq - base_seq_)].chunk;
+      *out = queue_[static_cast<size_t>(r.next_seq - base_seq_)].tile;
       ++r.next_seq;
       TrimQueueLocked();
       cv_.notify_all();
@@ -3985,7 +4217,9 @@ StatusOr<bool> SharedSnapshotScanHub::NextChunk(size_t reader_id,
     std::shared_ptr<PipelineSource> up = upstream_;
     lock.unlock();
     Status open_st = Status::kSuccess;
-    DataChunk pulled;
+    // Queue residency is charged once via `grant_cache_` below.
+    TileArena pull_arena(nullptr, TileArenaBilling::kExternallyAccounted, 1024);
+    TileView pulled;
     StatusOr<bool> got = false;
     if (up == nullptr) {
       got = false;
@@ -3994,7 +4228,16 @@ StatusOr<bool> SharedSnapshotScanHub::NextChunk(size_t reader_id,
         open_st = up->Open(ctx);
       }
       if (open_st.ok()) {
-        got = up->NextBatch(ctx, &pulled, kDefaultVectorSize);
+        got = up->NextTile(ctx, pull_arena, &pulled, kDefaultVectorSize);
+        if (got.HasValue() && got.Value() && !pulled.Empty()) {
+          StatusOr<BufferPin> pin_or = pull_arena.FreezeToPin();
+          if (!pin_or.HasValue()) {
+            pulled.Reset();
+            got = pin_or.GetStatus();
+          } else if (pin_or.Value()) {
+            pulled.AddPin(pin_or.MoveValue());
+          }
+        }
       }
     }
     lock.lock();
@@ -4023,7 +4266,7 @@ StatusOr<bool> SharedSnapshotScanHub::NextChunk(size_t reader_id,
       return false;
     }
     ++upstream_pulls_;
-    const size_t bytes = EstimateChunkMemoryBytes(pulled);
+    const size_t bytes = EstimateTileMemoryBytes(pulled);
     const uint64_t chunk_seq = next_seq_;
     while (OtherSharedCountLocked(reader_id) > 0) {
       const bool fits_cap =

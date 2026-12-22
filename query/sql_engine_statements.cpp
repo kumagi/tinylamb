@@ -2047,8 +2047,8 @@ struct DerivedTableInput {
   Status Stage(Txn& ctx, const SelectStatement& query,
                const PipelineContext::SubqueryExecuteFn& inputs, bool infer,
                Str* err) {
-    auto staged = inputs.StageInput(
-        ctx, query,
+    auto staged = StageInputAsDataChunk(
+        inputs, ctx, query,
         [&](DataChunk& batch) -> Status {
           if (!infer) return kOk;
           if (facts.empty()) facts.resize(schema.ColumnCount());
@@ -3638,8 +3638,8 @@ ExecOr SqlEngine::ExecuteInsert(
       RETURN_IF_FAIL(check_width(sel->SelectList().size(), true));
     }
     clear_plan_cache_candidate();
-    auto staged = inputs.StageInput(
-        ctx, *insert.Query(), [&](DataChunk& batch) -> Status {
+    auto staged = StageInputAsDataChunk(
+        inputs, ctx, *insert.Query(), [&](DataChunk& batch) -> Status {
           vector<ColumnVector> columns;
           columns.reserve(width);
           for (size_t c = 0; c < width; ++c)
