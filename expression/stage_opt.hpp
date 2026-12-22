@@ -13,6 +13,7 @@
 #include "common/status_or.hpp"
 #include "expression/lamb_facts.hpp"
 #include "expression/lamb_scalar.hpp"
+#include "expression/op_traits.hpp"
 #include "expression/stage_program.hpp"
 #include "expression/zone_map.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
@@ -488,16 +489,8 @@ struct CodecPredPlan {
     const CodecDesc& desc, uint8_t required_collation,
     bool is_empty_check = false, bool has_exception_patch_path = true) noexcept;
 
-// G6/C4: order-preservation property, strictly separated from injectivity
-// (e.g. `-x` is injective + kDesc, `REVERSE` is injective + kNone, `x / 2` is
-// non-injective + kAsc).
-enum class Monotonicity : uint8_t {
-  kNone = 0,
-  kAsc = 1,
-  kDesc = 2,
-};
-
-// C4: dictionary functor / LUT fusion plan.
+// C4: dictionary functor / LUT fusion plan (`Monotonicity` lives in
+// `expression/op_traits.hpp`).
 struct DictFunctorPlan {
   bool eligible{false};
   bool simd_shuffle_16{false};

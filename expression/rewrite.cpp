@@ -195,22 +195,7 @@ Volatility GetFunctionVolatility(SV func_name) {
   }
   const ScalarFunctionId id = LookupScalarFunctionId(name);
   if (id != ScalarFunctionId::kUnknown) {
-    switch (id) {
-      case ScalarFunctionId::kRand:
-      case ScalarFunctionId::kGenerateUuid:
-      case ScalarFunctionId::kError:
-        return Volatility::kVolatile;
-      case ScalarFunctionId::kCurrentDate:
-      case ScalarFunctionId::kCurrentDatetime:
-      case ScalarFunctionId::kCurrentTime:
-      case ScalarFunctionId::kCurrentTimestamp:
-      case ScalarFunctionId::kCurrentUser:
-      case ScalarFunctionId::kSessionUser:
-      case ScalarFunctionId::kUser:
-        return Volatility::kStable;
-      default:
-        return Volatility::kImmutable;
-    }
+    return GetScalarFunctionTraits(id).volatility;
   }
   if (json_doc::family::IsJsonFamilyFunction(name) ||
       name.starts_with("kll_quantiles.extract_") ||
@@ -992,22 +977,6 @@ bool ConstantBool(const E& expr, bool* value) {
   }
   *value = CVal(expr).value.int_value != 0;
   return true;
-}
-BO FlipComparison(BO op) {
-  return op == BO::kLessThan            ? BO::kGreaterThan
-         : op == BO::kLessThanEquals    ? BO::kGreaterThanEquals
-         : op == BO::kGreaterThan       ? BO::kLessThan
-         : op == BO::kGreaterThanEquals ? BO::kLessThanEquals
-                                        : op;
-}
-BO NegateComparison(BO op) {
-  return op == BO::kEquals              ? BO::kNotEquals
-         : op == BO::kNotEquals         ? BO::kEquals
-         : op == BO::kLessThan          ? BO::kGreaterThanEquals
-         : op == BO::kLessThanEquals    ? BO::kGreaterThan
-         : op == BO::kGreaterThan       ? BO::kLessThanEquals
-         : op == BO::kGreaterThanEquals ? BO::kLessThan
-                                        : op;
 }
 bool IsNumConst(const E& e, int64_t iv, double dv) {
   int64_t v = 0;

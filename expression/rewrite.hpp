@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "expression/expression.hpp"
+#include "expression/op_traits.hpp"
 
 namespace tinylamb {
 
@@ -314,12 +315,7 @@ struct ExtractedWindow {
 ExtractWindowCalls(const Expression& expression, size_t* counter,
                    std::unordered_map<std::string, size_t>* dedup);
 
-enum class Volatility : uint8_t {
-  kImmutable,  // same result for the same inputs across calls and statements
-  kStable,     // fixed within one statement, may change between statements
-  kVolatile,   // may change between evaluations within a statement
-};
-
+// `Volatility` is defined in `expression/op_traits.hpp` and re-exported here.
 [[nodiscard]] Volatility GetFunctionVolatility(std::string_view func_name);
 
 class ScopedActiveRewriteSchema {
