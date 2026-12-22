@@ -14154,19 +14154,29 @@ TEST(HighProgramTest, StageScratchIsReusedWhileOpenAndReleasedOnReclaim) {
   EXPECT_EQ(other_ctx.grant.UsedBytes(), 0U);
 
   // OocGroupAggSink reuses ChildBatch scratch across Consume calls and drops
-  // it on OnSpillRequested / Combine / Finalize.
+  // it on OnSpillRequested / Combine / Finalize. Disable stage JIT (so
+  // TryRunUngroupedReduceStage does not fuse away ChildBatch) and use
+  // non-affine expressions (so E7b affine SUM factoring does not bypass it).
+  const ScopedEnvVar disable_reduce_jit("TINYLAMB_DISABLE_STAGE_JIT", "1");
+  const Expression ae0 = BinaryExpressionExp(
+      ColumnValueExp("t.x"), BinaryOperation::kAdd, ColumnValueExp("t.y"));
+  const Expression ae1 = BinaryExpressionExp(
+      ColumnValueExp("t.x"), BinaryOperation::kMultiply, ColumnValueExp("t.y"));
+  auto ai0 = LambProjectionStage::Match(0, ae0, schema);
+  auto ai1 = LambProjectionStage::Match(1, ae1, schema);
+  ASSERT_TRUE(ai0 && ai1);
   const Schema agg_out(
       "o", {Column("s0", ValueType::kInt64), Column("s1", ValueType::kInt64)});
   std::vector<Expression> aggs{
-      std::make_shared<AggregateExpression>(AggregationType::kSum, e0),
-      std::make_shared<AggregateExpression>(AggregationType::kSum, e1),
+      std::make_shared<AggregateExpression>(AggregationType::kSum, ae0),
+      std::make_shared<AggregateExpression>(AggregationType::kSum, ae1),
   };
   auto bindings = std::make_shared<StateBindings>();
   bindings->Define(&aggs[0]->AsAggregateExpression(), schema, std::nullopt);
   bindings->Define(&aggs[1]->AsAggregateExpression(), schema, std::nullopt);
   bindings->Seal();
   OocGroupAggSink sink(schema, {}, std::move(aggs), agg_out, "ScratchAgg");
-  const std::array<LambProjectionStage::Item, 2> children{*i0, *i1};
+  const std::array<LambProjectionStage::Item, 2> children{*ai0, *ai1};
   sink.BindReduction(HighRows{0},
                      HighMultiplicity{0, HighMultiplicity::Use::kEvaluatedRuns},
                      std::move(bindings), children);
@@ -14193,8 +14203,8 @@ TEST(HighProgramTest, StageScratchIsReusedWhileOpenAndReleasedOnReclaim) {
   ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*src, &agg_ctx, &res, 8));
   ASSERT_TRUE(got);
   ASSERT_EQ(res.Size(), 1U);
-  // 3 batches * (sum(1..4)=10, sum(20,22,24,26)=92)
-  EXPECT_EQ(res.RowAt(0), Row({Value(int64_t{30}), Value(int64_t{276})}));
+  // 3 batches * (sum(10,12,14,16)=52, sum(0,11,24,39)=74)
+  EXPECT_EQ(res.RowAt(0), Row({Value(int64_t{156}), Value(int64_t{222})}));
   src.reset();
   EXPECT_EQ(agg_ctx.grant.UsedBytes(), 0U);
 }
