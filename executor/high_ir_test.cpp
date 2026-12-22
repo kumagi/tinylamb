@@ -1326,11 +1326,12 @@ TEST(HighProgramTest, PassingRowsReuseOnlyDemandedShortCircuitOperands) {
     ASSERT_TRUE(links);
     EXPECT_EQ(links->sources.front().back(), source);
     if (!source)
-      EXPECT_EQ(links->sources.front(), (std::vector<uint32_t>{0, 0, 0}));
+      EXPECT_EQ(links->sources.front(), (std::vector<uint32_t>{0, 0}));
   };
-  // Explicit kMask at index 3 shifts b * b from index 5 to 6 (1-based 7).
-  check(conjunction, 7U);
-  check(negated, 7U);
+  // Explicit kMask at index 3 plus deduplicated kInput(b) at index 4 places
+  // b * b at index 5 (1-based 6).
+  check(conjunction, 6U);
+  check(negated, 6U);
   check(disjunction, 0U);
   check(recovered, 0U);
 
@@ -1641,24 +1642,26 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
     ASSERT_TRUE(program.Valid());
     ASSERT_TRUE(program.IsPredicate());
     using MO = LambScalar::MaskOp;
-    ASSERT_EQ(program.code.size(), 15U);
+    // Shared literal eq_group + GVN deduplicates the three `0` constants to
+    // code[1], leaving 13 instructions instead of 15.
+    ASSERT_EQ(program.code.size(), 13U);
     EXPECT_EQ(program.code[3],
               LambScalar::Inst::MakeMask(
                   outer == kAnd ? MO::kAndRight : MO::kOrRight, 2));
-    EXPECT_EQ(program.code[7],
+    EXPECT_EQ(program.code[6],
               LambScalar::Inst::MakeMask(
-                  inner == kAnd ? MO::kAndRight : MO::kOrRight, 6));
-    EXPECT_EQ(program.code[13],
-              (LambScalar::Inst{LambScalar::Kind::kBinary, 6, 12, inner,
+                  inner == kAnd ? MO::kAndRight : MO::kOrRight, 5));
+    EXPECT_EQ(program.code[11],
+              (LambScalar::Inst{LambScalar::Kind::kBinary, 5, 10, inner,
                                 ValueType::kInt64}));
-    EXPECT_EQ(program.code[14],
-              (LambScalar::Inst{LambScalar::Kind::kBinary, 2, 13, outer,
+    EXPECT_EQ(program.code[12],
+              (LambScalar::Inst{LambScalar::Kind::kBinary, 2, 11, outer,
                                 ValueType::kInt64}));
     auto invalid = program;
-    invalid.code[13].op = kAdd;
+    invalid.code[11].op = kAdd;
     EXPECT_FALSE(invalid.Valid());
     invalid = program;
-    invalid.code[6].op = kAdd;
+    invalid.code[5].op = kAdd;
     EXPECT_FALSE(invalid.Valid());
 
     DataChunk input(schema);
@@ -2176,15 +2179,29 @@ void CheckBuiltinStage(const Schema& schema, DataChunk input,
     EXPECT_EQ(root.type, result_type);
     EXPECT_EQ(item->program.code[root.lhs].builtin, direct);
   } else if (direct != ScalarFunctionId::kUnknown) {
-    const auto arity = expr->AsFunctionCallExpression().Args().size();
+    const auto& args = expr->AsFunctionCallExpression().Args();
+    const auto arity = args.size();
     const bool nested =
-        arity == 2 && expr->AsFunctionCallExpression().Args()[1]->Type() ==
-                          TypeTag::kFunctionCallExp;
-    ASSERT_EQ(item->program.code.size(), arity + 1 + nested);
+        arity == 2 && args[1]->Type() == TypeTag::kFunctionCallExp;
+    const bool has_div_magic = (direct == ScalarFunctionId::kDiv ||
+                                direct == ScalarFunctionId::kMod) &&
+                               arity == 2 && result_type == ValueType::kInt64 &&
+                               args[1]->Type() == TypeTag::kConstantValue;
+    ASSERT_EQ(item->program.code.size(), arity + 1 + nested + has_div_magic);
+    const uint32_t derived_prefix =
+        (has_div_magic &&
+         item->program.code[0].kind == LambScalar::Kind::kDerivedFrame)
+            ? 1U
+            : 0U;
+    if (has_div_magic) {
+      const auto& df = item->program.code[derived_prefix ? 0U : 2U];
+      EXPECT_EQ(df.kind, LambScalar::Kind::kDerivedFrame);
+      EXPECT_EQ(df.GetDerivedKind(), LambScalar::DerivedKind::kDivMagicI64);
+    }
     EXPECT_EQ(item->program.code.back(),
               (LambScalar::Inst{LambScalar::Kind::kCallBuiltin,
-                                0,
-                                arity == 2 ? 1U + nested : 0U,
+                                derived_prefix,
+                                arity == 2 ? 1U + nested + derived_prefix : 0U,
                                 {},
                                 result_type,
                                 {},

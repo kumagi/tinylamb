@@ -208,6 +208,19 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   std::vector<uint8_t> slice_fits_u32;
   uint32_t next_derived = 0;
   std::map<uint64_t, uint32_t> derived_emitted;
+  std::map<std::string, uint32_t> literal_eq_groups;
+  auto assign_eq_group = [&](const Expression& e, uint32_t slot, ValueType type,
+                             std::string_view payload) -> uint32_t {
+    // ParameterSlots can be rebound independently across executions, so keep
+    // each parameter in its own equivalence group.
+    if (dynamic_cast<const ParameterSlot*>(e.get()) != nullptr) return slot;
+    std::string key;
+    key.reserve(2 + payload.size());
+    key.push_back(static_cast<char>(type));
+    key.push_back(static_cast<char>(Collation::kNone));
+    key.append(payload);
+    return literal_eq_groups.try_emplace(std::move(key), slot).first->second;
+  };
   auto emit_derived = [&](LambScalar::DerivedKind dk, uint32_t src_slot,
                           ValueType domain) -> bool {
     const uint64_t key = LambScalar::DerivedUseKey(dk, src_slot);
@@ -342,6 +355,13 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     } else if (LambScalar::SliceInput(code[lhs].type) &&
                !LambScalar::IsLike(op)) {
       if (!emit_slice_hdr(lhs) || !emit_slice_hdr(rhs)) return false;
+    } else if (!nullif && op == BinaryOperation::kModulo &&
+               code[lhs].type == ValueType::kInt64 &&
+               code[rhs].type == ValueType::kInt64 &&
+               code[rhs].kind == kFrameSlot) {
+      if (!emit_derived(LambScalar::DerivedKind::kDivMagicI64, code[rhs].lhs,
+                        ValueType::kInt64))
+        return false;
     }
     push({nullif ? kNullIf : kBinary, lhs, rhs, op,
           nullif ? code[lhs].type : *type});
@@ -370,15 +390,27 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       const auto& literal = expr->AsConstantValue().GetValue();
       if (literal.type == ValueType::kNumeric && !literal.IsNull()) {
         const auto slot = static_cast<uint32_t>(literals.size());
-        push({LambScalar::Kind::kFrameSlot, slot, slot, {}, literal.type});
-        if (bound) decimals.emplace_back(literals.size(), literal.AsNumeric());
+        const Numeric128& nv = literal.AsNumeric();
+        const int64_t hi = nv.RawHi();
+        const uint64_t lo = nv.RawLo();
+        const uint8_t sc = nv.Scale();
+        char raw[sizeof(hi) + sizeof(lo) + sizeof(sc)];
+        std::memcpy(raw, &hi, sizeof(hi));
+        std::memcpy(raw + sizeof(hi), &lo, sizeof(lo));
+        raw[sizeof(hi) + sizeof(lo)] = static_cast<char>(sc);
+        const uint32_t eq = assign_eq_group(expr, slot, literal.type,
+                                            std::string_view(raw, sizeof(raw)));
+        push({LambScalar::Kind::kFrameSlot, slot, eq, {}, literal.type});
+        if (bound) decimals.emplace_back(literals.size(), nv);
         literals.push_back(0);
         return true;
       }
       if (LambScalar::SliceInput(literal.type) && !literal.IsNull() &&
           !literal.IsJson() && !literal.IsVector() && !literal.Collation()) {
         const auto slot = static_cast<uint32_t>(literals.size());
-        push({LambScalar::Kind::kFrameSlot, slot, slot, {}, literal.type});
+        const uint32_t eq = assign_eq_group(expr, slot, literal.type,
+                                            literal.value.varchar_value);
+        push({LambScalar::Kind::kFrameSlot, slot, eq, {}, literal.type});
         if (slice_fits_u32.size() <= slot) slice_fits_u32.resize(slot + 1, 0);
         slice_fits_u32[slot] =
             literal.value.varchar_value.size() <= UINT32_MAX ? 1U : 0U;
@@ -391,11 +423,15 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           literal.IsNull())
         return false;
       const auto slot = static_cast<uint32_t>(literals.size());
-      push({LambScalar::Kind::kFrameSlot, slot, slot, {}, literal.type});
-      literals.push_back(
+      const int64_t bits =
           literal.type == ValueType::kDouble
               ? std::bit_cast<int64_t>(literal.value.double_value)
-              : literal.value.int_value);
+              : literal.value.int_value;
+      const uint32_t eq = assign_eq_group(
+          expr, slot, literal.type,
+          std::string_view(reinterpret_cast<const char*>(&bits), sizeof(bits)));
+      push({LambScalar::Kind::kFrameSlot, slot, eq, {}, literal.type});
+      literals.push_back(bits);
     } else if (expr->Type() == TypeTag::kInExp) {
       using enum LambScalar::Kind;
       using MO = LambScalar::MaskOp;
@@ -634,6 +670,15 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
           extra.push_back(a1);
           extra.push_back(a2);
         }
+        if (args.size() == 2 &&
+            (call->FuncId() == ScalarFunctionId::kDiv ||
+             call->FuncId() == ScalarFunctionId::kMod) &&
+            code[child].type == ValueType::kInt64 &&
+            code[a1].type == ValueType::kInt64 && code[a1].kind == kFrameSlot) {
+          if (!emit_derived(LambScalar::DerivedKind::kDivMagicI64, code[a1].lhs,
+                            ValueType::kInt64))
+            return false;
+        }
         push({kCallBuiltin,
               child,
               rhs,
@@ -771,6 +816,29 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   };
   if (!(output ? emit(emit, expression) : condition(emit, expression)))
     return {};
+  // Deduplicate kInput slots per (physical column ordinal, predicate_result)
+  // after emission so predicate_arm() flips never collide in Valid()'s slot
+  // tag.
+  if (item.inputs.size() > 1) {
+    std::vector<size_t> dedup_inputs;
+    dedup_inputs.reserve(item.inputs.size());
+    std::vector<std::pair<size_t, bool>> seen;
+    seen.reserve(item.inputs.size());
+    for (auto& inst : code) {
+      if (inst.kind != LambScalar::Kind::kInput) continue;
+      const std::pair<size_t, bool> key{item.inputs[inst.lhs],
+                                        inst.predicate_result};
+      const auto it = std::ranges::find(seen, key);
+      if (it == seen.end()) {
+        inst.lhs = static_cast<uint32_t>(dedup_inputs.size());
+        seen.push_back(key);
+        dedup_inputs.push_back(key.first);
+      } else {
+        inst.lhs = static_cast<uint32_t>(it - seen.begin());
+      }
+    }
+    item.inputs = std::move(dedup_inputs);
+  }
   if (item.inputs.size() > LambScalar::kMaxInputSlots ||
       literals.size() > LambScalar::kMaxFrameSlots)
     return {};
@@ -780,6 +848,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   if (!item.program.Valid()) return {};
   StageOptOptions opt;
   opt.root_true_only = !output.has_value();
+  opt.input_columns = item.inputs;
   (void)RewriteLambScalar(item.program, opt);
   if (bound) {
     PackLiteralBodies(literals, next_derived, text, decimals);
