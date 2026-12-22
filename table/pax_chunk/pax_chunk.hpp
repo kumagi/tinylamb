@@ -61,6 +61,7 @@ struct PaxNativeBlock {
 
 inline constexpr size_t kPaxSchemeCount =
     static_cast<size_t>(PaxChunk::Scheme::kChimp128) + 1;
+inline constexpr uint8_t kPaxNativeWireVersion = 2;
 
 struct PaxColumnSchemeHint {
   bool valid{false};
@@ -84,8 +85,11 @@ struct PaxColumnSchemeHint {
     std::span<const uint8_t> raw, PaxNativeBlock* out);
 
 // A borrowed INT64 subregion. Rows start at start_row within the block.
-// Add unsigned deltas to base modulo 2^64. Plain and BitWeave are MSB-first,
-// ForBp stores whole little-endian bytes, and constants have no payload.
+// Add unsigned deltas to base modulo 2^64. In PaxNative wire v2, Plain,
+// BitWeave, and ForBp tails (< 1024 rows) are LSB-first little-endian
+// (`msb_first == false`); full 1024-row ForBp subregions are FastLanes
+// 1024-value LE tiles (`fastlanes == true`, `deltas.size() == 128 * bits`);
+// constants have no payload.
 struct PaxPackedView {
   std::span<const uint8_t> deltas;
   uint32_t start_row;
@@ -93,12 +97,16 @@ struct PaxPackedView {
   int64_t base;
   uint8_t bits;
   bool msb_first;
-  // When present, deltas are MSB-first codes into unaligned BE64 entries.
+  // When present, deltas are LSB-first LE codes into unaligned LE64 entries.
   // Check each code against dictionary.size() / 8 before looking it up.
   std::span<const uint8_t> dictionary{};
   // RLE has no deltas. Each record is a BE64 value and a BE32 length.
   // Copy the view before iterating to preserve the original run cursor.
   std::span<const uint8_t> runs{};
+  // True iff `deltas` is a single 1024-value FastLanes LE tile (implies
+  // !msb_first && dictionary.empty() && runs.empty() && row_count == 1024 &&
+  // bits in [1, 64] && deltas.size() == 128 * bits).
+  bool fastlanes{false};
   [[nodiscard]] bool NextRun(int64_t* value, uint32_t* count) noexcept;
 };
 

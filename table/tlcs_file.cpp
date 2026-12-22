@@ -233,6 +233,9 @@ template <typename T>
 void AppendLe(std::string& dst, T v) {
   if constexpr (sizeof(T) == 1) {
     dst.push_back(static_cast<char>(v));
+  } else if constexpr (sizeof(T) == 2) {
+    const uint16_t le = htole16(std::bit_cast<uint16_t>(v));
+    dst.append(reinterpret_cast<const char*>(&le), 2);
   } else if constexpr (sizeof(T) == 4) {
     const uint32_t le = htole32(std::bit_cast<uint32_t>(v));
     dst.append(reinterpret_cast<const char*>(&le), 4);
@@ -254,6 +257,10 @@ bool ReadLe(U8Span src, size_t* pos, T* out) {
   }
   if constexpr (sizeof(T) == 1) {
     *out = static_cast<T>(src[*pos]);
+  } else if constexpr (sizeof(T) == 2) {
+    uint16_t le = 0;
+    std::memcpy(&le, src.data() + *pos, 2);
+    *out = std::bit_cast<T>(le16toh(le));
   } else if constexpr (sizeof(T) == 4) {
     uint32_t le = 0;
     std::memcpy(&le, src.data() + *pos, 4);
@@ -2875,6 +2882,61 @@ struct TlcsFile::Helper {
                    "tlcs block count sum mismatch");
   }
 
+  static Status ParseDirAuxSections(U8Span dir, size_t* pos, const TlcsFile& f,
+                                    uint64_t dir_off) {
+    uint16_t count = 0;
+    RETURN_IF_FAIL(
+        Require(ReadAll(dir, pos, &count), "tlcs truncated aux section count"));
+    RETURN_IF_FAIL(Require(count <= TlcsFile::kMaxAuxSections,
+                           "tlcs too many aux sections"));
+    if (count == 0) {
+      return Status::kSuccess;
+    }
+    uint64_t min_aux_offset = kTlcsHeaderBytes;
+    for (const auto& gm : f.dir_groups_) {
+      const uint64_t end = gm.group_offset +
+                           (uint64_t{gm.block_count} * sizeof(page_id_t)) +
+                           gm.body_size;
+      min_aux_offset = std::max(min_aux_offset, end);
+    }
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    ranges.reserve(count);
+    uint32_t prev_tag = 0;
+    for (uint16_t i = 0; i < count; ++i) {
+      uint32_t tag = 0, flags = 0, crc32c = 0, reserved = 0;
+      uint64_t offset = 0, length = 0;
+      RETURN_IF_FAIL(Require(
+          ReadAll(dir, pos, &tag, &flags, &offset, &length, &crc32c, &reserved),
+          "tlcs truncated aux section entry"));
+      RETURN_IF_FAIL(Require(tag != 0 && (i == 0 || tag > prev_tag),
+                             "tlcs invalid or unsorted aux section tag"));
+      prev_tag = tag;
+      RETURN_IF_FAIL(
+          Require((flags & ~TlcsFile::kAuxFlagRequired) == 0 && reserved == 0,
+                  "tlcs invalid aux section flags or reserved"));
+      // No aux tags (including reserved kAuxTagParachute) have a reader yet;
+      // unknown required sections fail closed, optional ones are validated
+      // structurally and ignored.
+      RETURN_IF_FAIL(Require((flags & TlcsFile::kAuxFlagRequired) == 0,
+                             "tlcs unknown required aux section"));
+      if (length == 0) {
+        RETURN_IF_FAIL(Require(offset == 0 && crc32c == 0,
+                               "tlcs non-zero empty aux section metadata"));
+      } else {
+        RETURN_IF_FAIL(Require(
+            offset >= min_aux_offset && InWindow(offset, length, dir_off),
+            "tlcs invalid aux section bounds"));
+        ranges.emplace_back(offset, offset + length);
+      }
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (size_t i = 1; i < ranges.size(); ++i) {
+      RETURN_IF_FAIL(Require(ranges[i].first >= ranges[i - 1].second,
+                             "tlcs overlapping aux sections"));
+    }
+    return Status::kSuccess;
+  }
+
   static Status InitEagerDir(TlcsFile* f, bool always_spill) {
     if (f->dir_groups_.empty() || always_spill || f->block_count_ == 0) {
       return Status::kSuccess;
@@ -5038,6 +5100,7 @@ Status WriteDirectoryBlob(const PendingTlcsCommit& pc, std::string* out) {
     AppendAll(*out, b(s.has_null), b(s.is_monotonic), b(s.is_unique_nonnull),
               b(s.is_identity_1_to_n), s.min_int, s.max_int);
   }
+  AppendLe(*out, uint16_t{0});  // v5 aux_section_count (0 entries)
   return Status::kSuccess;
 }
 
@@ -6120,6 +6183,7 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
          .max_int = s.max_int};
   }
   f->has_col_synopses_ = true;
+  RETURN_IF_FAIL(Helper::ParseDirAuxSections(dir, &pos, *f, ph.dir_off));
   RETURN_IF_FAIL(Require(pos == dir.size(), "tlcs directory trailing bytes"));
   RETURN_IF_FAIL(
       Helper::InitEagerDir(f.get(), Budget::Global().AlwaysSpillEnabled()));

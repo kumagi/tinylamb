@@ -66,8 +66,10 @@ and removed).
   `SublimeSketch` collection).
 - `lstable_bridge.{hpp,cpp}`, `tlcs_file.{hpp,cpp}`, `pax_chunk/`, `fuzz/` —
   native `tinylamb` LSM/PAX columnar storage components (`LSTableStore` reserved
-  under `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 4` persistent
-  columnar files (`kTlcsMagic = "TLCS0001"` unchanged; supports 8B `kTime` in
+  under `MemoryPoolKind::kColumnar`, `TlcsFile` `kFormatVersion = 5` persistent
+  columnar files (`kTlcsMagic = "TLCS0001"` and 72-byte header unchanged, plus
+  an optional tagged aux-section table after `col_synopses` reserving
+  `kAuxTagParachute = "PRCH"`; supports 8B `kTime` in
   integer-like paths, 8B/12B SoA `kTimestamp`/`kDatetime` under
   `kFor`/`kZstdNumeric`, and uniform-scale `NUMERIC(p, s)` with `s <= 9` as
   8B `Decimal64` [`p <= 18`, `kFor`/`kBitPackedFor`/`kPaxNativeNumeric`/
@@ -82,7 +84,10 @@ and removed).
   defaulting `allow_zero_copy_cache = true` — callers should read via
   `.Column(i)` rather than direct `.columns[i]`; `PaxChunk::Scheme` 11 core
   codecs `kPlain` (0)..`kChimp128` (10), `kPaxSchemeCount == 11`, and
-  `PaxNative*` block codecs used by `TlcsFile`; standalone `SortedRun`, the
+  `PaxNative*` wire v2 (`kPaxNativeWireVersion = 2`) block codecs used by
+  `TlcsFile` (`kForBp` uses FastLanes 1024-value LE tiles + LSB-first LE tail
+  via `fastlanes_bitpack.{hpp,cpp}`; `kBitWeave`, numeric `kPlain`, and
+  `kDict`/`kOpDict` codes + numeric entries are LE); standalone `SortedRun`, the
   `PaxChunk` container, `TryReadIntegerKeyCounts`, `FindCachedIntegerKeyCounts`,
   and the 8 container-only fuzzers were retired in Wave 9c), plus persistent
   `.hnsw.<first_pid>.<hex_lower_name>` HNSW vector index sidecars

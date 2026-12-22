@@ -1178,6 +1178,8 @@ void WriteMinimalTlcsFile(const std::string& path, bool out_of_bounds,
   du32(0);  // four one-byte synopsis flags
   du64(0);  // min_int
   du64(0);  // max_int
+  du8(0);   // v5 aux_section_count (u16 LE = 0)
+  du8(0);
   const uint32_t dir_crc = Crc32C(dir.data(), dir.size());
 
   // --- header ---
@@ -1343,6 +1345,8 @@ void WriteOverlappingPidTlcsFile(const std::string& path) {
   du32(0);  // four one-byte synopsis flags
   du64(0);  // min_int
   du64(0);  // max_int
+  du8(0);   // v5 aux_section_count (u16 LE = 0)
+  du8(0);
   const uint32_t dir_crc = Crc32C(dir.data(), dir.size());
 
   std::vector<uint8_t> f;
@@ -5895,7 +5899,7 @@ TEST(TlcsFileTest, ZstdNumericPreservesNonZeroForBaseWithNulls) {
 }
 
 TEST(TlcsFileTest, TlcsV4NativeTemporalRoundTripAndModes) {
-  ASSERT_EQ(TlcsFile::kFormatVersion, 4U);
+  ASSERT_EQ(TlcsFile::kFormatVersion, 5U);
   const Schema schema("v4_temp", {Column("id", ValueType::kInt64),
                                   Column("tm", ValueType::kTime),
                                   Column("ts_sec", ValueType::kTimestamp),
@@ -6098,7 +6102,7 @@ TEST(TlcsFileTest, TlcsV4NativeTemporalRoundTripAndModes) {
       EXPECT_EQ(std::string_view(hdr.data(), 8), "TLCS0001");
       uint32_t ver = 0;
       std::memcpy(&ver, hdr.data() + 8, sizeof(ver));
-      EXPECT_EQ(ver, 4U);
+      EXPECT_EQ(ver, 5U);
     }
 
     for (const char* mmap_limit : {static_cast<const char*>(nullptr), "0"}) {
@@ -6106,7 +6110,7 @@ TEST(TlcsFileTest, TlcsV4NativeTemporalRoundTripAndModes) {
       ScopedEnvVar mmap_env("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", mmap_limit);
       ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
                             TlcsFile::Open(tlcs_path, schema));
-      EXPECT_EQ(tlcs->FormatVersion(), 4U);
+      EXPECT_EQ(tlcs->FormatVersion(), 5U);
       ASSERT_GE(tlcs->BlockCount(), 1U);
       EXPECT_FALSE(tlcs->SerializedColumnStats().empty());
 
@@ -6377,7 +6381,7 @@ TEST(TlcsFileTest, TlcsV4Decimal64RoundTripModesAndFallbacks) {
                 IsValidDecimal64Unscaled(kDecimal64MaxUnscaled + 1));
   static_assert(IsValidLSTableDecimal64Unscaled(kDecimal64MinUnscaled - 1) ==
                 IsValidDecimal64Unscaled(kDecimal64MinUnscaled - 1));
-  ASSERT_EQ(TlcsFile::kFormatVersion, 4U);
+  ASSERT_EQ(TlcsFile::kFormatVersion, 5U);
 
   const Schema schema(
       "v4_dec64",
@@ -6506,7 +6510,7 @@ TEST(TlcsFileTest, TlcsV4Decimal64RoundTripModesAndFallbacks) {
       Schema stored("unused", {});
       ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, opened_stored,
                             TlcsFile::OpenWithStoredSchema(tlcs_path, &stored));
-      EXPECT_EQ(opened_stored->FormatVersion(), 4U);
+      EXPECT_EQ(opened_stored->FormatVersion(), 5U);
       EXPECT_EQ(stored.GetColumn(1).NumericPrecision(), 18U);
       EXPECT_EQ(stored.GetColumn(1).NumericScale(), 2U);
       EXPECT_EQ(stored.GetColumn(3).NumericPrecision(), 9U);
@@ -6940,7 +6944,7 @@ TEST(TlcsFileTest, TlcsV4Decimal128RoundTripModesAndBareNumeric) {
       Schema stored("unused", {});
       ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, opened_stored,
                             TlcsFile::OpenWithStoredSchema(tlcs_path, &stored));
-      EXPECT_EQ(opened_stored->FormatVersion(), 4U);
+      EXPECT_EQ(opened_stored->FormatVersion(), 5U);
       EXPECT_EQ(stored.GetColumn(1).NumericPrecision(), 38U);
       EXPECT_EQ(stored.GetColumn(1).NumericScale(), 9U);
       EXPECT_EQ(stored.GetColumn(3).NumericPrecision(), 19U);
@@ -7203,6 +7207,7 @@ TEST(TlcsFileTest, TlcsV4StatsSectionZstdFramedRoundTripAndFailsClosed) {
                                   Column("v", ValueType::kDouble)});
   constexpr int64_t kRows = 2000;
   constexpr size_t kSynopsisBytes = 4 + (2 * sizeof(int64_t));
+  constexpr size_t kAuxCountBytes = sizeof(uint16_t);
   constexpr size_t kHdrDirOff = 48;
   constexpr size_t kHdrDirLen = 56;
   constexpr size_t kHdrDirCrc = 64;
@@ -7298,7 +7303,8 @@ TEST(TlcsFileTest, TlcsV4StatsSectionZstdFramedRoundTripAndFailsClosed) {
   const uint64_t raw_dir_off = rd64(raw.bytes.data() + kHdrDirOff);
   const uint64_t raw_dir_len = rd64(raw.bytes.data() + kHdrDirLen);
   const uint8_t* raw_dir = raw.bytes.data() + raw_dir_off;
-  const size_t raw_stats_end = raw_dir_len - (3 * kSynopsisBytes);
+  const size_t raw_stats_end =
+      raw_dir_len - (3 * kSynopsisBytes) - kAuxCountBytes;
   const size_t raw_pos = raw_stats_end - raw_stats.size();
   ASSERT_GE(raw_pos, 5U);
   EXPECT_EQ(raw_dir[raw_pos - 5], static_cast<uint8_t>(TlcsStatsCodec::kRaw));
@@ -7310,7 +7316,8 @@ TEST(TlcsFileTest, TlcsV4StatsSectionZstdFramedRoundTripAndFailsClosed) {
   const uint64_t comp_dir_off = rd64(comp.bytes.data() + kHdrDirOff);
   const uint64_t comp_dir_len = rd64(comp.bytes.data() + kHdrDirLen);
   const uint8_t* comp_dir = comp.bytes.data() + comp_dir_off;
-  const size_t comp_stats_end = comp_dir_len - (3 * kSynopsisBytes);
+  const size_t comp_stats_end =
+      comp_dir_len - (3 * kSynopsisBytes) - kAuxCountBytes;
   size_t frame_pos = 0;
   for (size_t p = 5; p + 10 <= comp_stats_end; ++p) {
     if (comp_dir[p] == TlcsFile::kStatsZstdInnerTag &&
@@ -7633,6 +7640,325 @@ TEST(TlcsFileTest, C5AllowIntSumReadCtxAndC6BufferPinColumnarCharge) {
 
   std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
   db->DeleteAll();
+}
+
+TEST(TlcsFileTest, TlcsV5RejectsOtherVersionsAndValidatesAuxSectionTable) {
+  ASSERT_EQ(TlcsFile::kFormatVersion, 5U);
+  const Schema schema("v5_aux", {Column("id", ValueType::kInt64)});
+  const std::string prefix = "tlcs_v5_aux_" + RandomString();
+  page_id_t first_pid = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    first_pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < 32; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(i)})).HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "v5_aux"));
+    ASSERT_SUCCESS(comp.PreCommit());
+  }
+  const std::string src_path = prefix + ".db.tlcs." + std::to_string(first_pid);
+  std::vector<uint8_t> orig;
+  {
+    std::ifstream in(src_path, std::ios::binary | std::ios::ate);
+    ASSERT_TRUE(in.is_open());
+    orig.resize(static_cast<size_t>(in.tellg()));
+    in.seekg(0);
+    in.read(reinterpret_cast<char*>(orig.data()),
+            static_cast<std::streamsize>(orig.size()));
+    ASSERT_TRUE(in.good());
+  }
+  constexpr size_t kHdrVer = 8;
+  constexpr size_t kHdrDirOff = 48;
+  constexpr size_t kHdrDirLen = 56;
+  constexpr size_t kHdrDirCrc = 64;
+  constexpr size_t kHdrCrc = 68;
+  const auto rd64 = [](const uint8_t* p) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < 8; ++i) {
+      v |= static_cast<uint64_t>(p[i]) << (8U * i);
+    }
+    return v;
+  };
+  const auto wr64 = [](uint8_t* p, uint64_t v) {
+    for (size_t i = 0; i < 8; ++i) {
+      p[i] = static_cast<uint8_t>(v >> (8U * i));
+    }
+  };
+  const auto write_file = [](const std::string& p,
+                             const std::vector<uint8_t>& bytes) {
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    ASSERT_TRUE(out.good());
+  };
+  const std::string probe_path = prefix + ".probe.tlcs";
+  const ScopeExit rm_probe([&] {
+    std::error_code ec;
+    std::filesystem::remove(probe_path, ec);
+  });
+
+  // Reject v1..v4 and v6 without unlinking.
+  for (const uint32_t ver : {1U, 2U, 3U, 4U, 6U}) {
+    SCOPED_TRACE(ver);
+    std::vector<uint8_t> patched = orig;
+    WriteLe32(patched.data() + kHdrVer, ver);
+    WriteLe32(patched.data() + kHdrCrc, Crc32C(patched.data(), kHdrCrc));
+    ASSERT_NO_FATAL_FAILURE(write_file(probe_path, patched));
+    EXPECT_TRUE(TlcsFile::IsVersionMismatch(probe_path));
+    auto res = TlcsFile::Open(probe_path, schema);
+    EXPECT_FALSE(res.HasValue());
+    EXPECT_EQ(res.GetStatus(), Status::kCorrupt);
+    EXPECT_TRUE(std::filesystem::exists(probe_path));
+  }
+
+  const uint64_t orig_dir_off = rd64(orig.data() + kHdrDirOff);
+  const uint64_t orig_dir_len = rd64(orig.data() + kHdrDirLen);
+  ASSERT_GE(orig_dir_len, 2U);
+  // Writer emits 2-byte aux_section_count = 0 at the end of meta_dir.
+  EXPECT_EQ(orig[orig_dir_off + orig_dir_len - 2], 0U);
+  EXPECT_EQ(orig[orig_dir_off + orig_dir_len - 1], 0U);
+
+  const std::vector<uint8_t> dir_prefix(
+      orig.begin() + static_cast<ptrdiff_t>(orig_dir_off),
+      orig.begin() + static_cast<ptrdiff_t>(orig_dir_off + orig_dir_len - 2));
+  const auto rd32 = [](const uint8_t* p) {
+    uint32_t v = 0;
+    for (size_t i = 0; i < 4; ++i) {
+      v |= static_cast<uint32_t>(p[i]) << (8U * i);
+    }
+    return v;
+  };
+  // Locate the exact end of the single DirGroup (orig_dir_off is 8-byte
+  // aligned, so up to 7 padding bytes may follow min_aux_off).
+  ASSERT_GE(dir_prefix.size(), 11U);
+  const uint32_t dict_entries = rd32(dir_prefix.data() + 2U + 5U);
+  const size_t gm_hdr = 2U + 9U + (static_cast<size_t>(dict_entries) * 8U);
+  ASSERT_GE(dir_prefix.size(), gm_hdr + 8U + 24U);
+  ASSERT_EQ(rd32(dir_prefix.data() + gm_hdr + 4U), 1U);
+  const uint8_t* gm0 = dir_prefix.data() + gm_hdr + 8U;
+  const uint64_t min_aux_off = rd64(gm0) +
+                               (uint64_t{rd32(gm0 + 8U)} * sizeof(page_id_t)) +
+                               rd64(gm0 + 16U);
+  ASSERT_LE(min_aux_off, orig_dir_off);
+  ASSERT_LT(orig_dir_off - min_aux_off, 8U);
+  constexpr uint64_t kAuxSpace = 64;
+  const uint64_t aux_base = orig_dir_off;
+  const uint64_t new_dir_off = orig_dir_off + kAuxSpace;
+  std::vector<uint8_t> aux_payload(kAuxSpace, 0x5AU);
+
+  auto build_and_open = [&](const std::vector<uint8_t>& aux_tail) {
+    std::vector<uint8_t> dir = dir_prefix;
+    dir.insert(dir.end(), aux_tail.begin(), aux_tail.end());
+    std::vector<uint8_t> bytes(
+        orig.begin(), orig.begin() + static_cast<ptrdiff_t>(orig_dir_off));
+    bytes.insert(bytes.end(), aux_payload.begin(), aux_payload.end());
+    bytes.insert(bytes.end(), dir.begin(), dir.end());
+    wr64(bytes.data() + kHdrDirOff, new_dir_off);
+    wr64(bytes.data() + kHdrDirLen, dir.size());
+    WriteLe32(bytes.data() + kHdrDirCrc, Crc32C(dir.data(), dir.size()));
+    WriteLe32(bytes.data() + kHdrCrc, Crc32C(bytes.data(), kHdrCrc));
+    std::ofstream out(probe_path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    out.close();
+    return TlcsFile::Open(probe_path, schema);
+  };
+
+  struct RawAux {
+    uint32_t tag;
+    uint32_t flags;
+    uint64_t offset;
+    uint64_t length;
+    uint32_t crc;
+    uint32_t reserved;
+  };
+  auto encode_aux = [](const std::vector<RawAux>& entries,
+                       uint16_t count_override = UINT16_MAX) {
+    std::vector<uint8_t> b;
+    const uint16_t cnt = count_override == UINT16_MAX
+                             ? static_cast<uint16_t>(entries.size())
+                             : count_override;
+    b.push_back(static_cast<uint8_t>(cnt & 0xFFU));
+    b.push_back(static_cast<uint8_t>(cnt >> 8U));
+    auto push_u32 = [&](uint32_t v) {
+      for (int i = 0; i < 4; ++i)
+        b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    };
+    auto push_u64 = [&](uint64_t v) {
+      for (int i = 0; i < 8; ++i)
+        b.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    };
+    for (const auto& e : entries) {
+      push_u32(e.tag);
+      push_u32(e.flags);
+      push_u64(e.offset);
+      push_u64(e.length);
+      push_u32(e.crc);
+      push_u32(e.reserved);
+    }
+    return b;
+  };
+
+  // Valid cases: empty, 0-length marker, disjoint reversed-offset optional
+  // sections (including reserved PRCH), and max count (64).
+  EXPECT_TRUE(build_and_open(encode_aux({})).HasValue());
+  EXPECT_TRUE(
+      build_and_open(encode_aux({{TlcsFile::kAuxTagParachute, 0, 0, 0, 0, 0}}))
+          .HasValue());
+  const uint32_t crc_hi = Crc32C(aux_payload.data() + 16, 48);
+  const uint32_t crc_lo = Crc32C(aux_payload.data(), 16);
+  EXPECT_TRUE(
+      build_and_open(encode_aux({{TlcsFile::kAuxTagParachute, 0, aux_base + 16,
+                                  48, crc_hi, 0},
+                                 {0x5A5A5A5AU, 0, aux_base, 16, crc_lo, 0}}))
+          .HasValue());
+  std::vector<RawAux> max_entries;
+  for (uint32_t i = 1; i <= TlcsFile::kMaxAuxSections; ++i) {
+    max_entries.push_back({i, 0, 0, 0, 0, 0});
+  }
+  EXPECT_TRUE(build_and_open(encode_aux(max_entries)).HasValue());
+  EXPECT_TRUE(
+      build_and_open(encode_aux({{1, 0, min_aux_off, 8, 0, 0}})).HasValue());
+
+  // Invalid cases: all must fail closed with kCorrupt.
+  std::vector<RawAux> too_many = max_entries;
+  too_many.push_back({TlcsFile::kMaxAuxSections + 1U, 0, 0, 0, 0, 0});
+  std::vector<uint8_t> trunc_entry = encode_aux({{1, 0, 0, 0, 0, 0}});
+  trunc_entry.pop_back();
+  std::vector<uint8_t> trailing = encode_aux({});
+  trailing.push_back(0);
+  const std::vector<std::pair<const char*, std::vector<uint8_t>>> bad_cases = {
+      {"missing_count", {}},
+      {"trunc_count", {0}},
+      {"too_many", encode_aux(too_many)},
+      {"trunc_entry", trunc_entry},
+      {"trailing_byte", trailing},
+      {"zero_tag", encode_aux({{0, 0, 0, 0, 0, 0}})},
+      {"dup_tag", encode_aux({{5, 0, 0, 0, 0, 0}, {5, 0, 0, 0, 0, 0}})},
+      {"desc_tag", encode_aux({{6, 0, 0, 0, 0, 0}, {5, 0, 0, 0, 0, 0}})},
+      {"unknown_flag_bit1", encode_aux({{1, 2, 0, 0, 0, 0}})},
+      {"unknown_flag_bit31", encode_aux({{1, 0x80000000U, 0, 0, 0, 0}})},
+      {"required_unknown",
+       encode_aux({{1, TlcsFile::kAuxFlagRequired, 0, 0, 0, 0}})},
+      {"required_prch", encode_aux({{TlcsFile::kAuxTagParachute,
+                                     TlcsFile::kAuxFlagRequired, 0, 0, 0, 0}})},
+      {"nonzero_reserved", encode_aux({{1, 0, 0, 0, 0, 1}})},
+      {"empty_nonzero_off", encode_aux({{1, 0, aux_base, 0, 0, 0}})},
+      {"empty_nonzero_crc", encode_aux({{1, 0, 0, 0, 1, 0}})},
+      {"nonempty_zero_off", encode_aux({{1, 0, 0, 8, 0, 0}})},
+      {"inside_data_region", encode_aux({{1, 0, 72, 8, 0, 0}})},
+      {"before_min_aux_off", encode_aux({{1, 0, min_aux_off - 1, 8, 0, 0}})},
+      {"past_dir_off", encode_aux({{1, 0, aux_base + 48, 17, 0, 0}})},
+      {"length_overflow", encode_aux({{1, 0, aux_base, UINT64_MAX, 0, 0}})},
+      {"overlapping", encode_aux({{1, 0, aux_base, 20, 0, 0},
+                                  {2, 0, aux_base + 19, 20, 0, 0}})},
+  };
+  for (const auto& [name, tail] : bad_cases) {
+    SCOPED_TRACE(name);
+    auto res = build_and_open(tail);
+    EXPECT_FALSE(res.HasValue());
+    EXPECT_EQ(res.GetStatus(), Status::kCorrupt);
+  }
+
+  std::unique_ptr<Database> cleanup = Database::Create(prefix).MoveValue();
+  cleanup->DeleteAll();
+}
+
+TEST(TlcsFileTest, TlcsV5FastLanesCloseOpenAndCrashRecoveryRoundTrip) {
+  const Schema schema(
+      "v5_rt",
+      {Column("id", ValueType::kInt64), Column("k", ValueType::kInt64),
+       Column("wide", ValueType::kInt64), Column("cat", ValueType::kInt64),
+       Column("tag", ValueType::kVarChar), Column("val", ValueType::kDouble)});
+  constexpr int64_t kTlcsRows = 2500;
+  constexpr int64_t kHeapRows = 25;
+  auto make_row = [](int64_t i) -> Row {
+    const int64_t k =
+        -5000 + static_cast<int64_t>(
+                    (static_cast<uint64_t>(i) * 2654435761ULL) & 8191ULL);
+    const Value wide = (i % 17 == 3)
+                           ? Value()
+                           : Value(i == 0   ? INT64_MIN
+                                   : i == 1 ? INT64_MAX
+                                            : (i * 0x01000000000001LL));
+    const Value tag =
+        (i % 23 == 5) ? Value() : Value("grp_" + std::to_string(i % 7));
+    return Row({Value(i), Value(k), wide, Value((i % 5) * 1000 - 2000), tag,
+                Value(static_cast<double>(i % 300) * 0.25)});
+  };
+  const std::string prefix = "tlcs_v5_rt_" + RandomString();
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+    for (int64_t i = 0; i < kTlcsRows; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, make_row(i)).HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "v5_rt"));
+    ASSERT_SUCCESS(comp.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  auto verify_all = [&](Database& db, int64_t expected_rows) {
+    TransactionContext ro = db.BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db.GetTable(ro, "v5_rt"));
+    ASSERT_NE(tbl.GetBackingTlcsStore(), nullptr);
+    EXPECT_EQ(tbl.GetBackingTlcsStore()->FormatVersion(), 5U);
+    Iterator it = tbl.BeginFullScan(ro.txn_);
+    std::vector<Row> got;
+    got.reserve(static_cast<size_t>(expected_rows));
+    for (; it.IsValid(); ++it) {
+      got.push_back(*it);
+    }
+    ASSERT_SUCCESS(it.GetStatus());
+    ASSERT_EQ(got.size(), static_cast<size_t>(expected_rows));
+    std::sort(got.begin(), got.end(), [](const Row& a, const Row& b) {
+      return a[0].AsInt64() < b[0].AsInt64();
+    });
+    for (int64_t i = 0; i < expected_rows; ++i) {
+      ASSERT_EQ(got[static_cast<size_t>(i)], make_row(i)) << "row=" << i;
+    }
+    ASSERT_SUCCESS(ro.PreCommit());
+  };
+
+  // Clean Close/Open, then append committed + uncommitted heap rows and crash.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    ASSERT_NO_FATAL_FAILURE(verify_all(*db, kTlcsRows));
+    {
+      TransactionContext w = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(w, "v5_rt"));
+      for (int64_t i = 0; i < kHeapRows; ++i) {
+        ASSERT_TRUE(tbl.Insert(w.txn_, make_row(kTlcsRows + i)).HasValue());
+      }
+      ASSERT_SUCCESS(w.PreCommit());
+    }
+    TransactionContext uncommitted = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(uncommitted, "v5_rt"));
+    ASSERT_TRUE(
+        tbl.Insert(uncommitted.txn_, make_row(kTlcsRows + kHeapRows + 99))
+            .HasValue());
+    db->EmulateCrash();
+  }
+
+  // Crash recovery preserves TLCS v5 + committed heap rows, drops uncommitted.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    ASSERT_NO_FATAL_FAILURE(verify_all(*db, kTlcsRows + kHeapRows));
+    db->DeleteAll();
+  }
 }
 
 }  // namespace

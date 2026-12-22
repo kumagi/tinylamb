@@ -88,8 +88,14 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
                                                              << 30;  // 1 GiB
   static constexpr uint64_t kEagerResidentFileBytes = uint64_t{64}
                                                       << 20;  // 64 MiB
-  static constexpr uint32_t kFormatVersion = 4;
+  static constexpr uint32_t kFormatVersion = 5;
   static constexpr uint32_t kDirGroupSize = 128;
+  // v5 optional tagged aux-section table (appended after col_synopses in
+  // meta_dir; payloads live out-of-line between the last DirGroup and
+  // meta_dir_offset).
+  static constexpr uint16_t kMaxAuxSections = 64;
+  static constexpr uint32_t kAuxFlagRequired = 1U;
+  static constexpr uint32_t kAuxTagParachute = 0x50524348U;  // "PRCH"
   // Decompressed TLCSST09 cap: writers drop larger stats (readers fall back to
   // scanning) and readers reject larger payloads with kCorrupt before
   // allocating (decompression-bomb guard).

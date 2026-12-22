@@ -18,10 +18,6 @@ namespace tinylamb::fastlanes {
 // For bw == 32 and bw == 64 this is byte-identical to sequential LE u32/u64.
 // Total packed size per 1024-value tile is always exactly 128 * bw bytes.
 inline constexpr uint32_t kTileSize = 1024U;
-inline constexpr uint8_t kHeaderFastLanesFlag = 0x80U;
-
-// Returns false when TINYLAMB_DISABLE_FASTLANES is set to a truthy value.
-[[nodiscard]] bool IsFastLanesEnabled();
 
 // Exact byte size of one packed 1024-value FastLanes tile at bit width `bw`.
 [[nodiscard]] constexpr size_t TileByteSize(unsigned bw) noexcept {

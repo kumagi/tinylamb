@@ -5281,9 +5281,9 @@ TEST_F(DatabaseExtraTest,
 }
 
 TEST(DatabaseTlcsStubSafetyTest,
-     V3ToV4StubWithoutBackupFailsClosedAndPreservesFile) {
-  ASSERT_EQ(TlcsFile::kFormatVersion, 4U);
-  const std::string prefix = "tlcs_v3v4_stub_nobak_" + RandomString(12);
+     V4ToV5StubWithoutBackupFailsClosedAndPreservesFile) {
+  ASSERT_EQ(TlcsFile::kFormatVersion, 5U);
+  const std::string prefix = "tlcs_v4v5_stub_nobak_" + RandomString(12);
   const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
   page_id_t first_pid = 0;
   {
@@ -5306,7 +5306,7 @@ TEST(DatabaseTlcsStubSafetyTest,
   }
   const std::string tlcs_path =
       prefix + ".db.tlcs." + std::to_string(first_pid);
-  const std::vector<char> expected_v3 = PatchTlcsHeaderVersion(tlcs_path, 3U);
+  const std::vector<char> expected_v4 = PatchTlcsHeaderVersion(tlcs_path, 4U);
   ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
 
   auto reopened = Database::Create(prefix);
@@ -5314,13 +5314,120 @@ TEST(DatabaseTlcsStubSafetyTest,
   ASSERT_FALSE(reopened.HasValue());
   EXPECT_EQ(reopened.GetStatus(), Status::kCorrupt);
   EXPECT_TRUE(std::filesystem::exists(tlcs_path));
-  EXPECT_EQ(ReadBinaryFile(tlcs_path), expected_v3);
+  EXPECT_EQ(ReadBinaryFile(tlcs_path), expected_v4);
 }
 
 TEST(DatabaseTlcsStubSafetyTest,
-     V3ToV4StubWithMatchingV4BackupRestoresAndReadsAllRows) {
-  ASSERT_EQ(TlcsFile::kFormatVersion, 4U);
-  const std::string prefix = "tlcs_v3v4_stub_bak_" + RandomString(12);
+     V4ToV5StubRejectsV4BackupAndPreservesOriginalFile) {
+  ASSERT_EQ(TlcsFile::kFormatVersion, 5U);
+  const std::string prefix = "tlcs_v4v5_stub_v4bak_" + RandomString(12);
+  const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+  page_id_t first_pid = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db->CreateTable(ctx, Schema("t", {Column("id", ValueType::kInt64)})));
+    first_pid = tbl.FirstPageId();
+    for (int64_t i = 0; i < 64; ++i) {
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(i)})).HasValue());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+    TransactionContext comp = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "t"));
+    ASSERT_SUCCESS(comp.PreCommit());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  const std::string bak_path = tlcs_path + ".bak.v4stale";
+  std::filesystem::copy_file(tlcs_path, bak_path);
+  static_cast<void>(PatchTlcsHeaderVersion(bak_path, 4U));
+  {
+    std::ofstream append(bak_path, std::ios::binary | std::ios::app);
+    append.put('\x7F');
+  }
+  const std::vector<char> expected_v4 = PatchTlcsHeaderVersion(tlcs_path, 4U);
+  ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
+  ASSERT_TRUE(TlcsFile::IsVersionMismatch(bak_path));
+
+  auto reopened = Database::Create(prefix);
+
+  ASSERT_FALSE(reopened.HasValue());
+  EXPECT_EQ(reopened.GetStatus(), Status::kCorrupt);
+  EXPECT_TRUE(std::filesystem::exists(tlcs_path));
+  EXPECT_EQ(ReadBinaryFile(tlcs_path), expected_v4);
+}
+
+TEST(DatabaseTlcsStubSafetyTest,
+     V4ToV5MidChainStubAfterNonStubFirstPageFailsClosedAndPreservesFile) {
+  ASSERT_EQ(TlcsFile::kFormatVersion, 5U);
+  const std::string prefix = "tlcs_v4v5_midstub_" + RandomString(12);
+  const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+  page_id_t first_pid = 0;
+  page_id_t stub_pid = 0;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, tbl,
+          db->CreateTable(ctx, Schema("t", {Column("id", ValueType::kInt64)})));
+      first_pid = tbl.FirstPageId();
+      ASSERT_TRUE(tbl.Insert(ctx.txn_, Row({Value(int64_t{1})})).HasValue());
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, stbl,
+          db->CreateTable(ctx,
+                          Schema("t_stub", {Column("id", ValueType::kInt64)})));
+      stub_pid = stbl.FirstPageId();
+      for (int64_t i = 0; i < 32; ++i) {
+        ASSERT_TRUE(stbl.Insert(ctx.txn_, Row({Value(i)})).HasValue());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext comp = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(comp, "t_stub"));
+      ASSERT_SUCCESS(comp.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(PageRef, stub_page,
+                            ctx.txn_.GetPageManager()->GetPage(stub_pid));
+      ASSERT_TRUE(stub_page->body.row_page.IsColumnarStub());
+      stub_page.PageUnlock();
+      ASSIGN_OR_ASSERT_FAIL(PageRef, first_page,
+                            ctx.txn_.GetPageManager()->GetPage(first_pid));
+      ASSERT_FALSE(first_page->body.row_page.IsColumnarStub());
+      ASSERT_SUCCESS(first_page->SetNextPage(ctx.txn_, stub_pid));
+      first_page.PageUnlock();
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+  const std::string tlcs_path =
+      prefix + ".db.tlcs." + std::to_string(first_pid);
+  const std::vector<char> expected_v4 =
+      WriteVersionMismatchedTlcsHeader(tlcs_path, first_pid, 4U);
+  ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
+
+  auto reopened = Database::Create(prefix);
+
+  ASSERT_FALSE(reopened.HasValue());
+  EXPECT_EQ(reopened.GetStatus(), Status::kCorrupt);
+  EXPECT_TRUE(std::filesystem::exists(tlcs_path));
+  EXPECT_EQ(ReadBinaryFile(tlcs_path), expected_v4);
+}
+
+TEST(DatabaseTlcsStubSafetyTest,
+     V4ToV5StubWithMatchingV5BackupRestoresAndReadsAllRows) {
+  ASSERT_EQ(TlcsFile::kFormatVersion, 5U);
+  const std::string prefix = "tlcs_v4v5_stub_bak_" + RandomString(12);
   const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
   page_id_t first_pid = 0;
   {
@@ -5347,9 +5454,9 @@ TEST(DatabaseTlcsStubSafetyTest,
   }
   const std::string tlcs_path =
       prefix + ".db.tlcs." + std::to_string(first_pid);
-  const std::string bak_path = tlcs_path + ".bak.v4restore";
+  const std::string bak_path = tlcs_path + ".bak.v5restore";
   std::filesystem::copy_file(tlcs_path, bak_path);
-  static_cast<void>(PatchTlcsHeaderVersion(tlcs_path, 3U));
+  static_cast<void>(PatchTlcsHeaderVersion(tlcs_path, 4U));
   ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
 
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
@@ -5359,7 +5466,7 @@ TEST(DatabaseTlcsStubSafetyTest,
   TransactionContext ro = reopened->BeginReadOnlyContext();
   ASSIGN_OR_ASSERT_FAIL(Table, tbl, reopened->GetTable(ro, "t"));
   ASSERT_NE(tbl.GetBackingTlcsStore(), nullptr);
-  EXPECT_EQ(tbl.GetBackingTlcsStore()->FormatVersion(), 4U);
+  EXPECT_EQ(tbl.GetBackingTlcsStore()->FormatVersion(), 5U);
   Iterator it = tbl.BeginFullScan(ro.txn_);
   int64_t count = 0;
   for (; it.IsValid(); ++it, ++count) {
@@ -5371,9 +5478,9 @@ TEST(DatabaseTlcsStubSafetyTest,
   ASSERT_SUCCESS(ro.PreCommit());
 }
 
-TEST(DatabaseTlcsStubSafetyTest, V3ToV4HeapOnlyRebuildsAsV4AndReadsAllRows) {
-  ASSERT_EQ(TlcsFile::kFormatVersion, 4U);
-  const std::string prefix = "tlcs_v3v4_heap_" + RandomString(12);
+TEST(DatabaseTlcsStubSafetyTest, V4ToV5HeapOnlyRebuildsAsV5AndReadsAllRows) {
+  ASSERT_EQ(TlcsFile::kFormatVersion, 5U);
+  const std::string prefix = "tlcs_v4v5_heap_" + RandomString(12);
   const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
   page_id_t first_pid = 0;
   {
@@ -5397,7 +5504,7 @@ TEST(DatabaseTlcsStubSafetyTest, V3ToV4HeapOnlyRebuildsAsV4AndReadsAllRows) {
   }
   const std::string tlcs_path =
       prefix + ".db.tlcs." + std::to_string(first_pid);
-  static_cast<void>(WriteVersionMismatchedTlcsHeader(tlcs_path, first_pid, 3U));
+  static_cast<void>(WriteVersionMismatchedTlcsHeader(tlcs_path, first_pid, 4U));
   ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
 
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
@@ -5408,7 +5515,7 @@ TEST(DatabaseTlcsStubSafetyTest, V3ToV4HeapOnlyRebuildsAsV4AndReadsAllRows) {
   TransactionContext ro = reopened->BeginReadOnlyContext();
   ASSIGN_OR_ASSERT_FAIL(Table, tbl, reopened->GetTable(ro, "t"));
   ASSERT_NE(tbl.GetBackingTlcsStore(), nullptr);
-  EXPECT_EQ(tbl.GetBackingTlcsStore()->FormatVersion(), 4U);
+  EXPECT_EQ(tbl.GetBackingTlcsStore()->FormatVersion(), 5U);
   Iterator it = tbl.BeginFullScan(ro.txn_);
   int64_t count = 0;
   for (; it.IsValid(); ++it, ++count) {
@@ -5421,10 +5528,10 @@ TEST(DatabaseTlcsStubSafetyTest, V3ToV4HeapOnlyRebuildsAsV4AndReadsAllRows) {
 }
 
 TEST(DatabaseTlcsStubSafetyTest,
-     V3ToV4IncompleteChainScanFailsClosedAndPreservesFile) {
-  ASSERT_EQ(TlcsFile::kFormatVersion, 4U);
+     V4ToV5IncompleteChainScanFailsClosedAndPreservesFile) {
+  ASSERT_EQ(TlcsFile::kFormatVersion, 5U);
   {
-    const std::string prefix = "tlcs_v3v4_dangling_" + RandomString(12);
+    const std::string prefix = "tlcs_v4v5_dangling_" + RandomString(12);
     const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
     page_id_t first_pid = 0;
     {
@@ -5447,7 +5554,7 @@ TEST(DatabaseTlcsStubSafetyTest,
     const std::string tlcs_path =
         prefix + ".db.tlcs." + std::to_string(first_pid);
     const std::vector<char> expected =
-        WriteVersionMismatchedTlcsHeader(tlcs_path, first_pid, 3U);
+        WriteVersionMismatchedTlcsHeader(tlcs_path, first_pid, 4U);
     ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
 
     auto reopened = Database::Create(prefix);
@@ -5458,7 +5565,7 @@ TEST(DatabaseTlcsStubSafetyTest,
     EXPECT_EQ(ReadBinaryFile(tlcs_path), expected);
   }
   {
-    const std::string prefix = "tlcs_v3v4_cycle_" + RandomString(12);
+    const std::string prefix = "tlcs_v4v5_cycle_" + RandomString(12);
     const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
     page_id_t first_pid = 0;
     page_id_t second_pid = 0;
@@ -5493,7 +5600,7 @@ TEST(DatabaseTlcsStubSafetyTest,
     const std::string tlcs_path =
         prefix + ".db.tlcs." + std::to_string(first_pid);
     const std::vector<char> expected =
-        WriteVersionMismatchedTlcsHeader(tlcs_path, first_pid, 3U);
+        WriteVersionMismatchedTlcsHeader(tlcs_path, first_pid, 4U);
     ASSERT_TRUE(TlcsFile::IsVersionMismatch(tlcs_path));
 
     auto reopened = Database::Create(prefix);

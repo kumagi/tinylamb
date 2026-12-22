@@ -32,6 +32,7 @@
 #include "common/platform/endian.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/status_or.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "table/pax_chunk/pax_chunk.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -94,6 +95,10 @@ TINYLAMB_ALWAYS_INLINE void AppendBE64(std::vector<char>& buf, uint64_t v) {
 TINYLAMB_ALWAYS_INLINE void AppendI64(std::vector<char>& buf, int64_t v) {
   AppendBE(buf, static_cast<uint64_t>(v));
 }
+TINYLAMB_ALWAYS_INLINE void AppendLE64(std::vector<char>& buf, uint64_t v) {
+  const uint64_t raw = htole64(v);
+  std::memcpy(BufTail(buf, sizeof(raw)), &raw, sizeof(raw));
+}
 
 bool ReadBE(const char* p, auto* out) = delete;
 template <class T>
@@ -114,19 +119,62 @@ inline uint64_t ReadBE64(const char* p) {
   return p == nullptr ? 0 : ReadBE<uint64_t>(p);
 }
 
-inline uint64_t ReadForByteOffset(const char* p, uint32_t width,
-                                  bool can_read_word) {
-  if (can_read_word) {
-    uint64_t raw = 0;
-    std::memcpy(&raw, p, sizeof(raw));
-    return le64toh(raw) & (width == 8 ? ~0ULL : ((1ULL << (8U * width)) - 1));
+inline uint64_t ReadLE64(const char* p) noexcept {
+  if (p == nullptr) {
+    return 0;
   }
-  uint64_t offset = 0;
-  for (uint32_t byte = 0; byte < width; ++byte) {
-    offset |= static_cast<uint64_t>(static_cast<uint8_t>(p[byte]))
-              << (byte * 8U);
+  uint64_t v = 0;
+  std::memcpy(&v, p, sizeof(v));
+  return le64toh(v);
+}
+
+inline void AppendPackLeBits(std::vector<char>& out,
+                             std::span<const uint64_t> vals, int w) {
+  if (w <= 0 || w > 64 || vals.empty()) {
+    return;
   }
-  return offset;
+  const auto bw = static_cast<unsigned>(w);
+  const size_t nbytes = fastlanes::PackedByteSize(vals.size(), bw);
+  auto* dst = reinterpret_cast<uint8_t*>(BufTail(out, nbytes));
+  fastlanes::PackLeBitsU64(vals.data(), vals.size(), bw, dst);
+}
+
+// Unpacks one delta from a kForBp payload (ft = n/1024 FastLanes 1024-value LE
+// tiles followed by n%1024 LSB-first LE tail rows). Caller must ensure
+// bw in [1, 64], idx < n, and payload_bytes >= PackedByteSize(n, bw).
+inline uint64_t UnpackForBpAt(const char* payload, size_t payload_bytes,
+                              uint32_t n, uint32_t bw, uint32_t idx) noexcept {
+  const auto* p = reinterpret_cast<const uint8_t*>(payload);
+  const uint32_t ft = n / fastlanes::kTileSize;
+  const uint32_t tr = ft * fastlanes::kTileSize;
+  const size_t tb = fastlanes::TileByteSize(bw);
+  if (idx < tr) {
+    return fastlanes::UnpackOneFromTile1024(
+        p + (static_cast<size_t>(idx / fastlanes::kTileSize) * tb), bw,
+        idx % fastlanes::kTileSize);
+  }
+  const size_t tiles_b = static_cast<size_t>(ft) * tb;
+  return fastlanes::UnpackOneLeBits(p + tiles_b, payload_bytes - tiles_b, bw,
+                                    idx - tr);
+}
+
+// Unpacks all `n` values from a kForBp payload with modular base_u addition.
+// Caller must ensure bw in [1, 64] and payload has >= PackedByteSize(n, bw) B.
+inline void UnpackForBpAll(const char* payload, uint32_t n, uint32_t bw,
+                           uint64_t base_u, int64_t* out) noexcept {
+  const auto* p = reinterpret_cast<const uint8_t*>(payload);
+  const uint32_t ft = n / fastlanes::kTileSize;
+  const size_t tb = fastlanes::TileByteSize(bw);
+  for (uint32_t t = 0; t < ft; ++t) {
+    fastlanes::UnpackTile1024ForI64(
+        p + (static_cast<size_t>(t) * tb), bw, base_u, 1ULL,
+        out + (static_cast<size_t>(t) * fastlanes::kTileSize));
+  }
+  const uint32_t tr = ft * fastlanes::kTileSize;
+  if (n > tr) {
+    fastlanes::UnpackLeBitsForI64(p + (static_cast<size_t>(ft) * tb), n - tr,
+                                  bw, base_u, 1ULL, out + tr);
+  }
 }
 
 inline int BitsNeeded(uint64_t maxv) { return std::bit_width(maxv); }
@@ -450,9 +498,14 @@ struct ParsedDictHeader {
   const char *codes = nullptr, *dict = nullptr;
   // Unlike TLCS narrow dictionaries, PAX has no NULL sentinel. Its writer
   // encodes a real dictionary entry even for the payload of a NULL row.
+  [[nodiscard]] uint64_t ReadCode(uint32_t idx) const noexcept {
+    return fastlanes::UnpackOneLeBits(reinterpret_cast<const uint8_t*>(codes),
+                                      static_cast<size_t>(dict - codes),
+                                      static_cast<unsigned>(cw), idx);
+  }
   [[nodiscard]] bool ReadInt64(uint64_t code, int64_t* out) const {
     if (code >= ncodes) return false;
-    *out = static_cast<int64_t>(ReadBE64(dict + (code * 8)));
+    *out = static_cast<int64_t>(ReadLE64(dict + (code * 8)));
     return true;
   }
 };
@@ -730,7 +783,7 @@ Value VarcharRegionAt(const char* r, Scheme s, uint32_t param, uint32_t n,
 EncodedCol EncConstI64(int64_t v);
 EncodedCol EncRleI64(const std::vector<int64_t>& vals,
                      size_t budget = kNoEncodeBudget);
-EncodedCol EncForBA(const std::vector<int64_t>& vals,
+EncodedCol EncForBp(const std::vector<int64_t>& vals,
                     size_t budget = kNoEncodeBudget);
 EncodedCol EncDictI64(const std::vector<int64_t>& vals,
                       size_t budget = kNoEncodeBudget, int known_distinct = 0);

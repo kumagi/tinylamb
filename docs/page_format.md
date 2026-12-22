@@ -97,20 +97,22 @@ and then starts WAL replay at `scan_start = std::max(anchor_lsn, log_start)`.
 `crc_data` と `crc_footer`（計 8 バイト）を `footer_size` の直前に付与していた（英語原文: historical PAX chunks wrote `format_version = 2` by default, appending `crc_data` and `crc_footer`）。
 これらは `Crc32cOf`（初期値 `0xffffffff`、**最終 XOR なし**の生の Castagnoli レジスタ値、標準 CRC-32C のビット反転）を使っていた。スナップショット側の `Crc32C` 規約とは異なる点に注意（`TINYLAMB_NO_CRC` 設定時は `format_version = 1`）。`Crc32CTest.AuditPaxChecksumUsesRawRegisterConvention` が生のレジスタ規約を固定している。
 
-## TLCS v4 columnar table file format (`table/tlcs_file.{hpp,cpp}`)
+## TLCS v5 columnar table file format (`table/tlcs_file.{hpp,cpp}`)
 
-`<db>.db.tlcs.<first_pid>` uses magic `TLCS0001` and `kFormatVersion = 4`. The
+`<db>.db.tlcs.<first_pid>` uses magic `TLCS0001` and `kFormatVersion = 5`. The
 trailing `0001` in the magic is a historical label; the authoritative format
-version is the `version` field in the header. `TlcsFile::Open` accepts v4 and
-rejects older versions, including v3 and v2, per ADR 0011 (a version-mismatched
-`.tlcs` file is never deleted when the table's page chain contains
-`RowPage::IsColumnarStub()` pages or cannot be scanned completely; it fails
-closed with `Status::kCorrupt` unless a matching v4 `.bak.*` restores it):
+version is the `version` field in the header. `TlcsFile::Open` accepts v5 and
+rejects all other versions, including v1–v4 and v6+, per ADR 0011 (a
+version-mismatched `.tlcs` file is never deleted when the table's page chain
+contains `RowPage::IsColumnarStub()` pages or cannot be scanned completely; it
+fails closed with `Status::kCorrupt` unless a matching v5 `.bak.*` restores
+it):
 
-- **Fixed 72-byte Header (offset `0`)**: magic (`8B`), `version = 4`,
+- **Fixed 72-byte Header (offset `0`)**: magic (`8B`), `version = 5`,
   `flags = 0`, `layout_generation`, `first_pid`, `total_rows`, `block_count`,
   `column_count`, `meta_dir_offset`, `meta_dir_length`, `meta_dir_crc32c`,
-  and `hdr_crc32c`.
+  and `hdr_crc32c` (layout unchanged from v4 so `TlcsFile::IsVersionMismatch`
+  cleanly distinguishes v1–v4 headers from corrupted headers).
 - **Interleaved Column Data & Paged Directory Groups**: every up-to-128 block
   batch writes column streams using `TlcsColumnEncoding` tags 0–16: active
   default writer tags `kNarrowDict` (1), `kFor` (2, all-NULL / fallback),
@@ -137,7 +139,7 @@ closed with `Status::kCorrupt` unless a matching v4 `.bak.*` restores it):
   `TimestampValue::IsValid()` and zero `reserved` on every row. Uniform-scale
   `NUMERIC(p, s)` (`DeclaredNumericKind::kNumeric`, `1 <= p <= 38`,
   `0 <= s <= min(9, p)`; bare `NUMERIC` maps to `(38, 9)`) is also stored in
-  TLCS v4 with no new `PaxChunk::Scheme` or encoding tag (dictionaries are
+  TLCS v5 with no new `PaxChunk::Scheme` or encoding tag (dictionaries are
   rejected, `has_min_max = false`, and all-NULL blocks use `kConstNull`):
   `p <= 18` (`Decimal64`) stores signed `int64_t` unscaled values via
   `kFor`/`kBitPackedFor`/`kPaxNativeNumeric`/`kZstdNumeric` and validates
@@ -177,10 +179,56 @@ closed with `Status::kCorrupt` unless a matching v4 `.bak.*` restores it):
   `Status::kCorrupt`, without unlinking the `.tlcs` file), allowing
   large tables to open with `O(N / 128)` directory index
   metadata in RAM and fault `DirGroup` slices through a bounded LRU cache.
-- **Column Synopsis Trailer (at the end of the compact meta directory)**:
+- **`PaxNativeBlock` wire v2 & `kBitPackedFor` (7) FastLanes LE layout**:
+  `kPaxNativeNumeric` (12) and `kPaxNativeVarChar` (13) carry
+  `kPaxNativeWireVersion = 2` (8-byte header `ver:u8=2, type:u8, sub_count:u16,
+  total_rows:u32` + 13-byte per-subregion header `scheme:u8, param:u32,
+  row_count:u32, byte_len:u32`; `ver != 2` fails closed;
+  `kPaxSchemeCount == 11`, ordinals `0..10` unchanged). In v2:
+  - `kForBp` (3): `param = bw` (`1 <= bw <= 64`), exact length
+    `8 + ceil(n * bw / 8)` bytes: `LE64 base` (reconstructed modulo `2^64` as
+    `base_u + delta`) followed by `n / 1024` FastLanes 1024-value LE tiles
+    (`128 * bw` bytes each, row-major `local_idx = step * Lanes + lane`, no
+    intra-tile permutation: `bw in [1, 32]` uses 32 lanes × 32 steps of LE
+    `uint32_t`, `bw in [33, 64]` uses 16 lanes × 64 steps of LE `uint64_t`;
+    `bw in {32, 64}` is byte-identical to sequential LE `u32`/`u64`) and
+    `n % 1024` sequential LSB-first LE tail rows (unused trailing bits zeroed).
+  - `kBitWeave` (6, including `kAlp` inner mantissas): `LE64 base` + `u8 w`
+    (`1 <= w <= 64`; `0` and `> 64` rejected) + `ceil(n * w / 8)` sequential
+    LSB-first LE bits.
+  - Numeric `kPlain` (0): `n * 8` bytes of `LE64` (varchar `kPlain` remains
+    `BE32 len + bytes`).
+  - `kDict` (4) / `kOpDict` (9, numeric and varchar, including `kAlp` inner
+    `kDict`): `BE16 ncodes` + `ceil(n * cw / 8)` sequential LSB-first LE codes
+    (`cw = bit_width(ncodes - 1)`, 0 bytes when `ncodes == 1`) + `ncodes * LE64`
+    numeric entries (varchar entries remain `BE32 len + bytes`).
+  - `kConst`, `kRle`, `kDeltaFp`, `kFsst`, `kChimp128`, and `kAlp` outer
+    headers/exceptions are unchanged.
+  - `kBitPackedFor` (7): `[u8 bw][LE64 stride]` with `bw in [1, 63]` (legacy
+    `0x80` flag bit and `TINYLAMB_DISABLE_FASTLANES` are retired; `enc[0] == 0`
+    or `>= 64` is rejected), always followed by `n / 1024` FastLanes 1024-value
+    LE tiles and `n % 1024` sequential LSB-first LE tail rows.
+- **Column Synopsis Trailer (in the compact meta directory)**:
   for each column, `has_null`, `is_monotonic`, `is_unique_nonnull`,
   `is_identity_1_to_n` (one byte each, 0/1) followed by `min_int` and `max_int`
-  (`int64_t` each). Every v4 file carries this trailer.
+  (`int64_t` each). Every v5 file carries this trailer.
+- **Optional Tagged Aux-Section Table (end of the compact meta directory,
+  covered by `meta_dir_crc32c`)**: immediately after `col_synopses`,
+  `aux_section_count: u16` (LE, `0 <= count <= kMaxAuxSections = 64`; 2 bytes
+  when empty; current writers emit `0`) followed by `aux_section_count`
+  32-byte LE records `(tag: u32, flags: u32, offset: u64, length: u64,
+  crc32c: u32, reserved: u32)`. `TlcsFile::Open` rejects (`Status::kCorrupt`):
+  `tag == 0`, non-strictly-ascending/duplicate tags, any set flag bit other
+  than `kAuxFlagRequired = 1U`, `reserved != 0`, unknown tags with
+  `kAuxFlagRequired` set (unknown optional tags are validated structurally and
+  ignored), `length == 0` with `offset != 0 || crc32c != 0`, `length > 0` with
+  `offset < min_aux_offset` (where
+  `min_aux_offset = max(72, max_gm(gm.group_offset + gm.block_count * 8 +
+  gm.body_size))`) or `[offset, offset + length)` outside `[0, meta_dir_offset)`,
+  overlapping non-empty payload ranges, and any trailing bytes after the table.
+  Tag `0x50524348` (`"PRCH"`, `TlcsFile::kAuxTagParachute`) is reserved for
+  out-of-line Parachute metadata; payload `crc32c` is standard `Crc32C`
+  verified on lazy payload read.
 
 For narrow TLCS dictionaries, every non-NULL row must reference an existing
 entry. The NULL bitmap permits a sentinel code on a NULL row. PAX Dict and
@@ -213,7 +261,7 @@ big-endian `uint64_t` magic tag, enforces bounded lengths and finite/in-range
 scalars, and must end at exact EOF (wrong magic, truncation, trailing bytes,
 unknown flag bits, non-finite floats, or missing/unexpected subkeys fail closed
 with `Status::kCorrupt`). `SublimeSketch` is transient during collection and is
-never persisted. `TlcsFile` stays v4, `<db>.db` checkpoint stays v7, and WAL
+never persisted. `TlcsFile` is v5 (see above), `<db>.db` checkpoint stays v7, and WAL
 stays v11.
 
 Every persisted 64-bit hash in Stats v9 (`ValueFrequency::full_hash`,

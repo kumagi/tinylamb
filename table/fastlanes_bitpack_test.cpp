@@ -14,7 +14,6 @@
 #include <string>
 #include <vector>
 
-#include "common/platform/process.hpp"
 #include "common/test_util.hpp"
 #include "table/tlcs_compression.hpp"
 
@@ -160,10 +159,8 @@ TEST(FastLanesBitpackTest, TlcsRoundTripPartialAndMultiTileBlocks) {
     ASSERT_TRUE(tlcs_compression::TryEncodeBitPackedFor(
         vals, nullptr, n, mn, mx, static_cast<uint64_t>(n) * 8U, &encoded))
         << "n=" << n;
-    if (n >= fastlanes::kTileSize) {
-      EXPECT_NE(encoded[0] & fastlanes::kHeaderFastLanesFlag, 0U)
-          << "Expected FastLanes flag for n=" << n;
-    }
+    EXPECT_GE(encoded[0], 1U) << "n=" << n;
+    EXPECT_LE(encoded[0], 63U) << "n=" << n;
 
     std::vector<int64_t> decoded(n, 0);
     ASSERT_TRUE(
@@ -200,23 +197,24 @@ TEST(FastLanesBitpackTest, DecodeThroughputMicrobenchmark) {
   std::vector<uint8_t> fl_enc;
   ASSERT_TRUE(tlcs_compression::TryEncodeBitPackedFor(
       src, nullptr, kRows, mn, mx, static_cast<uint64_t>(kRows) * 8U, &fl_enc));
-
-  std::vector<uint8_t> legacy_enc;
-  {
-    const ScopedEnvVar disable("TINYLAMB_DISABLE_FASTLANES", "1");
-    ASSERT_TRUE(tlcs_compression::TryEncodeBitPackedFor(
-        src, nullptr, kRows, mn, mx, static_cast<uint64_t>(kRows) * 8U,
-        &legacy_enc));
-  }
-  EXPECT_EQ(fl_enc.size(), legacy_enc.size());
+  ASSERT_EQ(fl_enc[0], 13U);
 
   std::vector<int64_t> dst(kRows, 0);
-  // Warmup
   ASSERT_TRUE(
       tlcs_compression::DecodeBitPackedFor(fl_enc, kRows, mn, dst.data()));
   ASSERT_EQ(dst, src);
-  ASSERT_TRUE(
-      tlcs_compression::DecodeBitPackedFor(legacy_enc, kRows, mn, dst.data()));
+
+  constexpr uint32_t kTiles = kRows / fastlanes::kTileSize;
+  const size_t tb = fastlanes::TileByteSize(13U);
+  const auto base_u = static_cast<uint64_t>(mn);
+  auto decode_scalar = [&]() {
+    for (uint32_t t = 0; t < kTiles; ++t) {
+      fastlanes::UnpackTile1024ForI64Scalar(
+          fl_enc.data() + 9U + (static_cast<size_t>(t) * tb), 13U, base_u, 1ULL,
+          dst.data() + (static_cast<size_t>(t) * fastlanes::kTileSize));
+    }
+  };
+  decode_scalar();
   ASSERT_EQ(dst, src);
 
   constexpr int kIters = 20;
@@ -227,21 +225,19 @@ TEST(FastLanesBitpackTest, DecodeThroughputMicrobenchmark) {
   }
   auto t1 = std::chrono::steady_clock::now();
   for (int it = 0; it < kIters; ++it) {
-    ASSERT_TRUE(tlcs_compression::DecodeBitPackedFor(legacy_enc, kRows, mn,
-                                                     dst.data()));
+    decode_scalar();
   }
   auto t2 = std::chrono::steady_clock::now();
 
   const double fl_ms =
       std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters;
-  const double leg_ms =
+  const double sc_ms =
       std::chrono::duration<double, std::milli>(t2 - t1).count() / kIters;
   const double fl_gbs = (static_cast<double>(kRows) * 8.0) / (fl_ms * 1e6);
-  const double leg_gbs = (static_cast<double>(kRows) * 8.0) / (leg_ms * 1e6);
-  std::cout << "[FastLanes Microbench 1M rows bw=13] FastLanes NEON=" << fl_ms
-            << "ms (" << fl_gbs << " GB/s) vs Legacy Scalar=" << leg_ms
-            << "ms (" << leg_gbs << " GB/s) -> " << (leg_ms / fl_ms)
-            << "x speedup\n";
+  const double sc_gbs = (static_cast<double>(kRows) * 8.0) / (sc_ms * 1e6);
+  std::cout << "[FastLanes Microbench 1M rows bw=13] FastLanes=" << fl_ms
+            << "ms (" << fl_gbs << " GB/s) vs Scalar=" << sc_ms << "ms ("
+            << sc_gbs << " GB/s)\n";
 }
 
 }  // namespace

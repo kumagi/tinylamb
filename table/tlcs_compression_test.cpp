@@ -237,6 +237,19 @@ TEST(TlcsCompressionTest, BitPackedForWithGcdStrideRoundTrip) {
   for (size_t j = 0; j < wide_rows.size(); ++j) {
     EXPECT_EQ(wide_gathered[j], wide_dec[wide_rows[j]]) << "wide idx " << j;
   }
+
+  // v5: enc[0] is strictly bw in [1, 63]; reject 0, 64, and retired 0x80 flag.
+  for (const uint8_t bad_hdr :
+       {uint8_t{0}, uint8_t{64}, static_cast<uint8_t>(enc[0] | 0x80U),
+        uint8_t{0xFF}}) {
+    std::vector<uint8_t> bad = enc;
+    bad[0] = bad_hdr;
+    EXPECT_FALSE(DecodeBitPackedFor(bad, kRows, mn, dec.data()))
+        << "hdr=" << static_cast<unsigned>(bad_hdr);
+    EXPECT_FALSE(
+        GatherBitPackedFor(bad, kRows, mn, sparse_rows, gathered.data()))
+        << "hdr=" << static_cast<unsigned>(bad_hdr);
+  }
 }
 
 TEST(TlcsCompressionTest, XorDoubleBitExactRoundTrip) {

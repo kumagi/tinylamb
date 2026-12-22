@@ -45,6 +45,16 @@ Out-of-Core 化では、TLCS のディレクトリ、ページディレクトリ
   および `TLSTATS` v7 以前・`TLSTMET7` は `Status::kCorrupt` で fail-closed 拒否する
   （`.tlcs` は `codec = 0` / `codec = 1` の双方で `TlcsFile::Open` 時に拒否し、
   スタブページを持つ `.tlcs` を決して削除しない。[`docs/page_format.md`](../page_format.md)）。
+- **TLCS 列指向ファイルと `PaxNativeBlock`**: `TlcsFile::kFormatVersion = 5`
+  （マジック `TLCS0001`・72 バイトヘッダ配置は維持）および
+  `kPaxNativeWireVersion = 2`（`kPaxSchemeCount == 11` 維持）のみを読み書きする。
+  `kForBp` を FastLanes 1024 値 LE（端数 `< 1024` は LSB-first LE）へ、`kBitWeave`・
+  数値 `kPlain`・`kDict`/`kOpDict`（符号と数値エントリ）を LE へ統一し、
+  `kBitPackedFor` の旧 `0x80` フラグ（`TINYLAMB_DISABLE_FASTLANES`）を撤去し、
+  `meta_dir` 末尾に任意タグ付き補助セクション表（`kAuxTagParachute = "PRCH"` 予約）を
+  追加した。v4 以前・v6 以降および `PaxNativeBlock` v1 は `Status::kCorrupt` で
+  fail-closed 拒否し、上記 4 のスタブページ保護（一致する v5 `.bak.*` が無い限り
+  `.tlcs` を削除しない）を維持する（[`docs/page_format.md`](../page_format.md)）。
 - **テーブルカタログ（`database/database.cpp`・`table/table.cpp`・`type/column.cpp`）**:
   `DecodeLegacyTable` / `DecodeLegacySchema` / `DecodeLegacyColumn` へのフォールバックは削除した。
   U3 B.2c で `VARCHAR` に載せていた旧 INTERVAL・テキスト領域（TIMESTAMP）・DATETIME/TIME の印も撤去し、

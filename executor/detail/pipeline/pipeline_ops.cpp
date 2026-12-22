@@ -2665,7 +2665,7 @@ bool HasValidLSTablePaxBlock(const LSTableColumnBlock& cb,
            cb.pax_native->total_rows >= row_count;
   }
   const std::span<const uint8_t> raw = cb.pax_native_bytes;
-  if (raw.size() < 8 || raw[0] != 1 ||
+  if (raw.size() < 8 || raw[0] != kPaxNativeWireVersion ||
       static_cast<ValueType>(raw[1]) != cb.type) {
     return false;
   }
@@ -4395,7 +4395,9 @@ std::optional<PaxPackedView> ScanPackedView(const LSTableColumnBlock& cb,
   const bool floating = cb.type == ValueType::kDouble;
   if (!floating && !cb.pax_native_bytes.empty()) {
     const auto sub = FindPaxPackedView(cb.pax_native_bytes, r0);
-    if (!sub) return std::nullopt;
+    // Guard transposed FastLanes 1024-value tiles until the paired 3-J commit
+    // adds JitPackedLayout::fastlanes and forwards view.fastlanes below.
+    if (!sub || sub->fastlanes) return std::nullopt;
     view = *sub;
   } else if (!floating && cb.dict && cb.dict->active &&
              !cb.dict_codes.empty()) {
@@ -4672,10 +4674,10 @@ namespace {
          (static_cast<uint32_t>(p[3]) << 24);
 }
 
-[[nodiscard]] uint64_t ReadPaxBE64(const char* p) noexcept {
+[[nodiscard]] uint64_t ReadPaxLe64(const char* p) noexcept {
   uint64_t v = 0;
   for (int i = 0; i < 8; ++i) {
-    v = (v << 8) | static_cast<uint8_t>(p[i]);
+    v |= static_cast<uint64_t>(static_cast<uint8_t>(p[i])) << (i * 8);
   }
   return v;
 }
@@ -4747,7 +4749,7 @@ template <typename Fn>
     return pos == cb.pax_native->total_rows && covered == take;
   }
   const std::span<const uint8_t> raw = cb.pax_native_bytes;
-  if (raw.size() < 8 || raw[0] != 1 ||
+  if (raw.size() < 8 || raw[0] != kPaxNativeWireVersion ||
       static_cast<ValueType>(raw[1]) != cb.type) {
     return false;
   }
@@ -4856,7 +4858,7 @@ template <typename Fn>
   };
   for (uint16_t c = 0; c < ncodes; ++c) {
     const auto v =
-        static_cast<int64_t>(ReadPaxBE64(dict + (static_cast<size_t>(c) * 8U)));
+        static_cast<int64_t>(ReadPaxLe64(dict + (static_cast<size_t>(c) * 8U)));
     entry_values[c] = eval_cmp(v) ? 1U : 0U;
   }
   std::array<uint8_t, PaxChunk::kRowGroupSize> errs{};

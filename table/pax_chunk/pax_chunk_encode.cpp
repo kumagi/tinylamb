@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
+#include <bit>
 #include <tuple>
 #include <unordered_map>
 
@@ -71,10 +72,17 @@ inline bool DistinctAtMost(const Vec<i64>& v, sz limit) {
 EC EncPlainU64(Span<const u64> vals) {
   EC e = MakeEC(kPlain);
   e.buf.resize(vals.size() * 8);
-  char* wp = e.buf.data();
-  for (u64 v : vals) {
-    PutBE(wp, v);
-    wp += 8;
+  if constexpr (std::endian::native == std::endian::little) {
+    if (!vals.empty()) {
+      std::memcpy(e.buf.data(), vals.data(), vals.size() * 8);
+    }
+  } else {
+    char* wp = e.buf.data();
+    for (u64 v : vals) {
+      const u64 le = htole64(v);
+      std::memcpy(wp, &le, sizeof(le));
+      wp += 8;
+    }
   }
   return e;
 }
@@ -82,10 +90,10 @@ template <class R>
 EC PackDict(Scheme s, const Vec<u64>& codes, const R& dict) {
   EC e = MakeEC(s, As<u32>(dict.size()));
   AppendBE16(e.buf, As<u16>(dict.size()));
-  AppendPackBits(e.buf, codes, BitsNeeded(dict.size() - 1));
+  AppendPackLeBits(e.buf, codes, BitsNeeded(dict.size() - 1));
   for (const auto& x : dict) {
     if constexpr (std::is_integral_v<std::decay_t<decltype(x)>>) {
-      AppendI64(e.buf, x);
+      AppendLE64(e.buf, As<u64>(x));
     } else {
       AppendLenStr(e.buf, x);
     }
@@ -554,7 +562,7 @@ EC EncodeInt64ByScheme(Scheme s, const Vec<i64>& vals, bool all_same, int kd,
   };
   return s == kConst      ? (all_same ? EncConstI64(vals[0]) : EC{})
          : s == kRle      ? EncRleI64(vals)
-         : s == kForBp    ? EncForBA(vals)
+         : s == kForBp    ? EncForBp(vals)
          : s == kDict     ? (dok() ? EncDictI64(vals) : EC{})
          : s == kOpDict   ? (dok() ? EncOpDictI64(vals) : EC{})
          : s == kDeltaFp  ? EncDeltaFp(vals)
@@ -589,23 +597,38 @@ EC EncRleI64(const Vec<i64>& vals, sz budget) {
   }
   return e;
 }
-EC EncForBA(const Vec<i64>& vals, sz budget) {
+EC EncForBp(const Vec<i64>& vals, sz budget) {
   if (vals.empty()) {
     return {};
   }
   const auto [mn, w] = MinMaxBits(vals);
-  const auto bpv = As<u32>((w + 7) / 8);
-  if (8 + (sz{bpv} * vals.size()) > budget) {
+  const auto bw = As<u32>(w);
+  const sz payload = fastlanes::PackedByteSize(vals.size(), bw);
+  if (payload > budget || 8 > budget - payload) {
     return {};
   }
-  EC e = MakeEC(kForBp, bpv);
-  AppendI64(e.buf, mn);
-  char* wp = BufTail(e.buf, sz{bpv} * vals.size());
-  for (i64 v : vals) {
-    const u64 off = As<u64>(v) - As<u64>(mn);
-    for (u32 b = 0; b < bpv; ++b) {
-      *wp++ = As<char>((off >> (b * 8)) & 0xFF);
+  EC e = MakeEC(kForBp, bw);
+  e.buf.reserve(8 + payload);
+  const u64 base_u = As<u64>(mn);
+  AppendLE64(e.buf, base_u);
+  auto* wp = reinterpret_cast<u8*>(BufTail(e.buf, payload));
+  const sz ft = vals.size() / fastlanes::kTileSize;
+  const sz tb = fastlanes::TileByteSize(bw);
+  Arr<u64, fastlanes::kTileSize> deltas{};
+  for (sz t = 0; t < ft; ++t) {
+    const sz off = t * fastlanes::kTileSize;
+    for (u32 i = 0; i < fastlanes::kTileSize; ++i) {
+      deltas[i] = As<u64>(vals[off + i]) - base_u;
     }
+    fastlanes::PackTile1024U64(deltas.data(), bw, wp + (t * tb));
+  }
+  const sz tr = ft * fastlanes::kTileSize;
+  const sz rem = vals.size() - tr;
+  if (rem > 0) {
+    for (sz i = 0; i < rem; ++i) {
+      deltas[i] = As<u64>(vals[tr + i]) - base_u;
+    }
+    fastlanes::PackLeBitsU64(deltas.data(), rem, bw, wp + (ft * tb));
   }
   return e;
 }
@@ -681,13 +704,13 @@ EC EncBitWeaveI64(const Vec<i64>& vals, sz budget) {
     return {};
   }
   EC e = MakeEC(kBitWeave, As<u32>(w));
-  AppendBE64(e.buf, As<u64>(mn));
+  AppendLE64(e.buf, As<u64>(mn));
   e.buf.push_back(As<char>(w));
   Vec<u64> offs(vals.size());
   for (sz i = 0; i < vals.size(); ++i) {
     offs[i] = As<u64>(vals[i]) - As<u64>(mn);
   }
-  AppendPackBits(e.buf, offs, w);
+  AppendPackLeBits(e.buf, offs, w);
   return e;
 }
 EC EncChimp128F64(const Vec<u64>& bits) {
@@ -1015,10 +1038,12 @@ EC EncodeColumnAdaptive(slot_t col_idx, const Schema& sc, Span<const Row> rows,
       prune_best = true;
     }
   };
-  EC bw = (!no_new && !is_dbl && vals.size() > 1) ? EncBitWeaveI64(vals) : EC{};
-  if (const double c = bw.buf.empty()
-                           ? prune_c
-                           : As<double>(bw.buf.size()) * mult(kBitWeave);
+  // kForBp (8 + ceil(n*bw/8) B, cost 1.01) strictly dominates kBitWeave
+  // (9 + ceil(n*bw/8) B, cost 1.04) with identical HintMult; use it directly
+  // as the early prune bound and skip redundant EncBitWeaveI64.
+  EC fbp = vals.size() > 1 ? EncForBp(vals, budget(kForBp)) : EC{};
+  if (const double c =
+          fbp.buf.empty() ? prune_c : As<double>(fbp.buf.size()) * mult(kForBp);
       c < prune_c) {
     std::tie(prune_c, prune_best) = std::pair{c, false};
   }
@@ -1030,10 +1055,7 @@ EC EncodeColumnAdaptive(slot_t col_idx, const Schema& sc, Span<const Row> rows,
                                 : EC{});
   }
   consider(!is_dbl && prof.mono ? EncDeltaFp(vals, budget(kDeltaFp)) : EC{});
-  if (!no_new && !is_dbl && !bw.buf.empty()) {
-    consider(std::move(bw));
-  }
-  consider(EncForBA(vals, budget(kForBp)));
+  consider(std::move(fbp));
   if (!no_new && is_dbl && vals.size() > 1) {
     consider(EncAlpF64(ub));
     consider(!prof.has_null ? EncChimp128F64(ub) : EC{});
@@ -1067,7 +1089,7 @@ namespace tinylamb {
 
 namespace {
 constexpr u32 kProbeInterval = 32;
-constexpr u8 kWireVer = 1;
+constexpr u8 kWireVer = kPaxNativeWireVersion;
 constexpr u32 kRgRows = As<u32>(PaxChunk::kRowGroupSize);
 struct alignas(64) AlignedSchemeCounter {
   std::atomic<u64> count{0};
@@ -1283,11 +1305,13 @@ bool ValidateFastRaNum(const char* r, sz len, Scheme s, u32 p, u32 n,
     return s == kPlain
                ? len >= sz{n} * 8
                : (s == kConst ? len >= 8
-                              : p >= 1 && p <= 8 && len >= 8 + (sz{n} * p));
+                              : p >= 1 && p <= 64 && len >= 8 &&
+                                    len - 8 >= fastlanes::PackedByteSize(n, p));
   }
   if (s == kBitWeave) {
-    const u32 w = len >= 9 ? As<u8>(r[8]) : 65U;
-    return w <= 64U && (p == 0 || w == p) && len >= 9 + PackB(n, w);
+    const u32 w = len >= 9 ? As<u8>(r[8]) : 0U;
+    return w >= 1U && w <= 64U && (p == 0 || w == p) &&
+           len - 9 >= fastlanes::PackedByteSize(n, w);
   }
   if (s == kDict || s == kOpDict) {
     ParsedDictHeader d{};
@@ -1384,7 +1408,7 @@ bool DecodeStrSub(const PaxSubView& s, const u8* nulls, u32 row_base,
     return false;
   }
   for (u32 i = 0; i < s.row_count; ++i) {
-    const u64 c = UnpackBitAt(d.codes, u64{i} * d.cw, d.cw);
+    const u64 c = d.ReadCode(i);
     if (c >= d.ncodes) return false;
     emit(i, dict[c]);
   }
@@ -1601,20 +1625,24 @@ std::optional<PaxPackedView> FindPaxPackedView(Span<const u8> raw,
                 .row_count = s.row_count,
                 .base = 0,
                 .bits = As<u8>(d.cw),
-                .msb_first = true,
+                .msb_first = false,
                 .dictionary = {reinterpret_cast<const u8*>(d.dict), bytes}};
           }
           return true;
         }
         const bool plain = s.scheme == kPlain;
+        const bool is_const = s.scheme == kConst;
+        const bool for_bp = s.scheme == kForBp;
         const bool weave = s.scheme == kBitWeave;
         const size_t prefix = plain ? 0 : weave ? 9 : 8;
-        const u8 bits = plain   ? 64
-                        : weave ? As<u8>(s.region[8])
-                                : As<u8>(s.param * 8);
-        if (((plain || s.scheme == kConst) && s.param != 0) ||
+        const u8 bits = plain      ? 64
+                        : is_const ? 0
+                        : weave    ? As<u8>(s.region[8])
+                                   : As<u8>(s.param);
+        if (((plain || is_const) && s.param != 0) ||
             (weave && (!bits || bits != s.param)) ||
-            len != prefix + PackB(s.row_count, bits))
+            (for_bp && (!bits || bits > 64)) ||
+            len != prefix + fastlanes::PackedByteSize(s.row_count, bits))
           return false;
         if (hit) {
           result = PaxPackedView{
@@ -1622,9 +1650,12 @@ std::optional<PaxPackedView> FindPaxPackedView(Span<const u8> raw,
                          len - prefix},
               .start_row = start,
               .row_count = s.row_count,
-              .base = plain ? 0 : As<i64>(ReadBE64(s.region)),
+              .base = plain ? 0
+                            : As<i64>(is_const ? ReadBE64(s.region)
+                                               : ReadLE64(s.region)),
               .bits = bits,
-              .msb_first = plain || weave};
+              .msb_first = false,
+              .fastlanes = for_bp && s.row_count == kRgRows};
         }
         return true;
       });
@@ -1848,8 +1879,7 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
   // ALP exceptions also have a valid encoded placeholder.
   if (d.codes) {
     for (size_t i = 0; i < row_indices.size(); ++i) {
-      const u64 code = UnpackBitAt(d.codes, u64{row_indices[i]} * d.cw, d.cw);
-      if (!d.ReadInt64(code, dst + i)) return false;
+      if (!d.ReadInt64(d.ReadCode(row_indices[i]), dst + i)) return false;
     }
     if (scheme != kAlp) return true;
   }
@@ -1866,7 +1896,7 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
   }
   if (scheme == kPlain) {
     return emit(
-        [&](u32 r) { return As<i64>(ReadBE64(region + (size_t{r} * 8))); });
+        [&](u32 r) { return As<i64>(ReadLE64(region + (size_t{r} * 8))); });
   }
   if (scheme == kAlp) {
     const double f = AlpFactorOf(alp.exp);
@@ -1894,18 +1924,19 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
     });
   }
   if (scheme == kForBp) {
-    const u64 base = ReadBE64(region);
+    const u64 base = ReadLE64(region);
+    const size_t plen = region_len - 8;
     return emit([&](u32 r) {
-      const char* p = region + 8 + (size_t{r} * param);
-      return As<i64>(base +
-                     ReadForByteOffset(p, param, As<size_t>(end - p) >= 8));
+      return As<i64>(base + UnpackForBpAt(region + 8, plen, n, param, r));
     });
   }
   if (scheme == kBitWeave) {
-    const u64 base = ReadBE64(region);
-    const int w = As<u8>(region[8]);
+    const u64 base = ReadLE64(region);
+    const auto w = As<unsigned>(As<u8>(region[8]));
+    const auto* p = reinterpret_cast<const u8*>(region + 9);
+    const size_t plen = region_len - 9;
     return emit([&](u32 r) {
-      return As<i64>(base + UnpackBitAt(region + 9, u64{r} * w, w));
+      return As<i64>(base + fastlanes::UnpackOneLeBits(p, plen, w, r));
     });
   }
   return false;

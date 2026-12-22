@@ -394,16 +394,17 @@ bool EvalPaxSubRegionIntPred(const char* region, size_t region_len,
     return true;
   }
   if (scheme == PaxChunk::Scheme::kForBp) {
-    if (param < 1 || param > 8 ||
-        region_len < 8U + (static_cast<size_t>(n) * param)) {
+    if (param < 1U || param > 64U || region_len < 8U ||
+        region_len - 8U < fastlanes::PackedByteSize(n, param)) {
       return false;
     }
-    const auto base = static_cast<int64_t>(ReadBE64(region));
+    const uint64_t base_u = ReadLE64(region);
+    const auto base = static_cast<int64_t>(base_u);
     const uint64_t max_delta =
-        param == 8 ? ~uint64_t{0} : ((uint64_t{1} << (8U * param)) - 1U);
-    const platform::Int128 lo =
-        is_unsigned ? static_cast<platform::Int128>(static_cast<uint64_t>(base))
-                    : static_cast<platform::Int128>(base);
+        param == 64U ? ~uint64_t{0} : ((uint64_t{1} << param) - 1U);
+    const platform::Int128 lo = is_unsigned
+                                    ? static_cast<platform::Int128>(base_u)
+                                    : static_cast<platform::Int128>(base);
     const platform::Int128 hi = lo + static_cast<platform::Int128>(max_delta);
     const platform::Int128 t =
         is_unsigned
@@ -421,13 +422,28 @@ bool EvalPaxSubRegionIntPred(const char* region, size_t region_len,
       if (eval_units_out != nullptr) *eval_units_out = 1;
       return true;
     }
-    const char* p = region + 8;
-    for (uint32_t i = 0; i < n; ++i) {
-      const uint64_t off =
-          ReadForByteOffset(p + (static_cast<size_t>(i) * param), param,
-                            static_cast<uint64_t>(n - i) * param >= 8U);
-      const auto v = static_cast<int64_t>(static_cast<uint64_t>(base) + off);
-      (*match_out)[i] = EvalIntCmp(v, is_unsigned, op, target) ? 1U : 0U;
+    const auto* p = reinterpret_cast<const uint8_t*>(region + 8);
+    const uint32_t ft = n / fastlanes::kTileSize;
+    const size_t tb = fastlanes::TileByteSize(param);
+    std::array<int64_t, fastlanes::kTileSize> decoded{};
+    for (uint32_t tile = 0; tile < ft; ++tile) {
+      fastlanes::UnpackTile1024ForI64(p + (static_cast<size_t>(tile) * tb),
+                                      param, base_u, 1ULL, decoded.data());
+      const uint32_t base_row = tile * fastlanes::kTileSize;
+      for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
+        (*match_out)[base_row + i] =
+            EvalIntCmp(decoded[i], is_unsigned, op, target) ? 1U : 0U;
+      }
+    }
+    const uint32_t tr = ft * fastlanes::kTileSize;
+    const uint32_t rem = n - tr;
+    if (rem > 0U) {
+      fastlanes::UnpackLeBitsForI64(p + (static_cast<size_t>(ft) * tb), rem,
+                                    param, base_u, 1ULL, decoded.data());
+      for (uint32_t i = 0; i < rem; ++i) {
+        (*match_out)[tr + i] =
+            EvalIntCmp(decoded[i], is_unsigned, op, target) ? 1U : 0U;
+      }
     }
     if (eval_units_out != nullptr) *eval_units_out = n;
     return true;
@@ -442,9 +458,8 @@ bool EvalPaxSubRegionIntPred(const char* region, size_t region_len,
       if (!d.ReadInt64(c, &v)) return false;
       dict_match[c] = EvalIntCmp(v, is_unsigned, op, target) ? 1U : 0U;
     }
-    WordBitReader br(d.codes, d.dict);
     for (uint32_t i = 0; i < n; ++i) {
-      const uint64_t code = br.get(d.cw);
+      const uint64_t code = d.ReadCode(i);
       if (code >= d.ncodes) return false;
       (*match_out)[i] = dict_match[static_cast<size_t>(code)];
     }
@@ -505,9 +520,8 @@ bool EvalPaxSubRegionAlpDoublePred(const char* region, size_t region_len,
           Chimp128Double(static_cast<uint64_t>(AlpDecodeMantissa(m, factor)));
       dict_match[c] = EvalDblCmp(v, op, target) ? 1U : 0U;
     }
-    WordBitReader br(dict.codes, dict.dict);
     for (uint32_t i = 0; i < n; ++i) {
-      const uint64_t code = br.get(dict.cw);
+      const uint64_t code = dict.ReadCode(i);
       if (code >= dict.ncodes) return false;
       (*match_out)[i] = dict_match[static_cast<size_t>(code)];
     }
@@ -555,12 +569,11 @@ bool ApplyPaxDictFunctor16(const char* region, size_t region_len, uint32_t n,
     err_tbl[c] = entry_errors[c] != 0 ? 1U : 0U;
   }
   std::array<uint8_t, 16> codes_buf{};
-  WordBitReader br(d.codes, d.dict);
   uint32_t i = 0;
   while (i < n) {
     const uint32_t chunk = std::min<uint32_t>(16U, n - i);
     for (uint32_t k = 0; k < chunk; ++k) {
-      const uint64_t code = br.get(d.cw);
+      const uint64_t code = d.ReadCode(i + k);
       if (code >= d.ncodes) return false;
       codes_buf[k] = static_cast<uint8_t>(code);
     }
@@ -674,9 +687,8 @@ std::optional<PaxSubRegionSummary> SummarizePaxSubRegionAllVisible(
       ParsedDictHeader d;
       if (!ParseDictHeader(region, end, n, 8, &d)) return std::nullopt;
       std::vector<uint64_t> freq(d.ncodes, 0);
-      WordBitReader br(d.codes, d.dict);
       for (uint32_t i = 0; i < n; ++i) {
-        const uint64_t code = br.get(d.cw);
+        const uint64_t code = d.ReadCode(i);
         if (code >= d.ncodes) return std::nullopt;
         ++freq[static_cast<size_t>(code)];
       }

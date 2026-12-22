@@ -419,19 +419,17 @@ bool ParseBitPackedHeader(U8Span enc, uint32_t n, BitPackedHeader* h) noexcept {
   if (enc.size() < 9U) {
     return false;
   }
-  h->bw = enc[0] & 0x7FU;
+  h->bw = enc[0];
   if (h->bw == 0 || h->bw >= 64U || !ReadLe(enc, &h->pos, &h->stride) ||
       h->stride == 0) {
     return false;
   }
-  h->ft = ((enc[0] & fastlanes::kHeaderFastLanesFlag) != 0U)
-              ? (n / fastlanes::kTileSize)
-              : 0U;
+  h->ft = n / fastlanes::kTileSize;
   h->tr = h->ft * fastlanes::kTileSize;
   h->rem_r = n - h->tr;
   h->tb = fastlanes::TileByteSize(h->bw);
   h->tiles_b = static_cast<size_t>(h->ft) * h->tb;
-  h->rem_b = (static_cast<size_t>(h->rem_r) * h->bw + 7ULL) / 8ULL;
+  h->rem_b = fastlanes::PackedByteSize(h->rem_r, h->bw);
   return enc.size() - h->pos == h->tiles_b + h->rem_b;
 }
 
@@ -781,37 +779,38 @@ bool TryEncodeBitPackedFor(std::span<const int64_t> ints, const uint8_t* nulls,
   }
   stride = stride != 0ULL ? stride : 1ULL;
   const auto bw = static_cast<unsigned>(std::bit_width(span / stride));
-  const bool fl = n >= fastlanes::kTileSize && fastlanes::IsFastLanesEnabled();
-  const uint32_t ft = fl ? (n / fastlanes::kTileSize) : 0U,
-                 tr = ft * fastlanes::kTileSize;
+  const uint32_t ft = n / fastlanes::kTileSize, tr = ft * fastlanes::kTileSize,
+                 rem_r = n - tr;
   const size_t tb = fastlanes::TileByteSize(bw),
-               total = 9U + (static_cast<size_t>(ft) * tb) +
-                       ((static_cast<size_t>(n - tr) * bw + 7ULL) / 8ULL);
+               rem_b = fastlanes::PackedByteSize(rem_r, bw),
+               total = 9U + (static_cast<size_t>(ft) * tb) + rem_b;
   if (bw == 0 || bw >= 64U || total >= byte_aligned_size) {
     return false;
   }
   out->reserve(total);
-  out->push_back(
-      static_cast<uint8_t>(bw | (fl ? fastlanes::kHeaderFastLanesFlag : 0U)));
+  out->push_back(static_cast<uint8_t>(bw));
   AppendLe(out, stride);
   auto q_at = [&](uint32_t r) noexcept {
     return (nulls && nulls[r])
                ? 0ULL
                : ((static_cast<uint64_t>(ints[r]) - base_u) / stride);
   };
+  std::array<uint64_t, fastlanes::kTileSize> qbuf{};
   for (uint32_t t = 0; t < ft; ++t) {
-    std::array<uint64_t, fastlanes::kTileSize> qbuf{};
     for (uint32_t i = 0; i < fastlanes::kTileSize; ++i) {
       qbuf[i] = q_at((t * fastlanes::kTileSize) + i);
     }
     out->resize(out->size() + tb);
     fastlanes::PackTile1024U64(qbuf.data(), bw, out->data() + out->size() - tb);
   }
-  BitWriter writer(out);
-  for (uint32_t r = tr; r < n; ++r) {
-    writer.WriteBits(q_at(r), bw);
+  if (rem_r > 0U) {
+    for (uint32_t i = 0; i < rem_r; ++i) {
+      qbuf[i] = q_at(tr + i);
+    }
+    out->resize(out->size() + rem_b);
+    fastlanes::PackLeBitsU64(qbuf.data(), rem_r, bw,
+                             out->data() + out->size() - rem_b);
   }
-  writer.Finish();
   return out->size() == total;
 }
 
@@ -827,13 +826,9 @@ bool DecodeBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
         encoded.data() + h.pos + (static_cast<size_t>(t) * h.tb), h.bw, base_u,
         h.stride, out + (static_cast<size_t>(t) * fastlanes::kTileSize));
   }
-  BitReader reader(encoded, h.pos + h.tiles_b);
-  for (uint32_t i = 0; i < h.rem_r; ++i) {
-    uint64_t q = 0;
-    if (!reader.ReadBits(h.bw, &q)) {
-      return false;
-    }
-    out[h.tr + i] = static_cast<int64_t>(base_u + (q * h.stride));
+  if (h.rem_r > 0U) {
+    fastlanes::UnpackLeBitsForI64(encoded.data() + h.pos + h.tiles_b, h.rem_r,
+                                  h.bw, base_u, h.stride, out + h.tr);
   }
   return true;
 }
@@ -859,16 +854,7 @@ bool GatherBitPackedFor(std::span<const uint8_t> encoded, uint32_t n,
           tiles + (static_cast<size_t>(r / fastlanes::kTileSize) * h.tb), h.bw,
           r % fastlanes::kTileSize);
     } else {
-      const size_t bpos = static_cast<size_t>(r - h.tr) * h.bw, bp = bpos >> 3U;
-      if (bp >= h.rem_b) {
-        return false;
-      }
-      BitReader tr({tail + bp, h.rem_b - bp}, 0);
-      uint64_t skip = 0;
-      if (!tr.ReadBits(static_cast<unsigned>(bpos & 7U), &skip) ||
-          !tr.ReadBits(h.bw, &q)) {
-        return false;
-      }
+      q = fastlanes::UnpackOneLeBits(tail, h.rem_b, h.bw, r - h.tr);
     }
     out[j] = static_cast<int64_t>(base_u + (q * h.stride));
   }

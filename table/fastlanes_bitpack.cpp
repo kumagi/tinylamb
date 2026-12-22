@@ -4,7 +4,6 @@
 #include <array>
 #include <bit>
 #include <cstring>
-#include <string_view>
 #include <utility>
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -34,7 +33,6 @@
 #endif
 
 #include "common/platform/endian.hpp"
-#include "common/platform/process.hpp"
 
 namespace tinylamb::fastlanes {
 namespace {
@@ -383,10 +381,6 @@ void UnpackTile1024U64Simd(const uint8_t* __restrict src, unsigned bw,
 #endif
 
 }  // namespace
-
-bool IsFastLanesEnabled() {
-  return !::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_FASTLANES");
-}
 
 void PackTile1024U64(const uint64_t* src, unsigned bw, uint8_t* dst) noexcept {
   if (bw == 0U || bw > 64U) {

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,12 +25,12 @@ using Scheme = PaxChunk::Scheme;
 
 TEST(PaxChunkCodecsTest, PackedViewBorrowsTheContainingNumericSubregion) {
   using namespace pax_detail;
-  const auto bytes = EncForBA({-42, 0, 100000});
+  const auto bytes = EncForBp({-42, 0, 100000});
   const auto woven = EncBitWeaveI64({-7, -2, -5, 0, -6});
   const auto runs = EncRleI64({9, 9});
   std::vector<char> plain;
-  AppendBE64(plain, UINT64_MAX);
-  AppendBE64(plain, 13);
+  AppendLE64(plain, UINT64_MAX);
+  AppendLE64(plain, 13);
   const PaxNativeBlock block{
       .type = ValueType::kInt64,
       .total_rows = 14,
@@ -73,18 +74,16 @@ TEST(PaxChunkCodecsTest, PackedViewBorrowsTheContainingNumericSubregion) {
                                : row < 5  ? 3U
                                : row < 12 ? 5U
                                           : 2U);
-    EXPECT_EQ(view->bits, row < 2 ? 0 : row < 5 ? 24 : row < 12 ? 3 : 64);
-    EXPECT_EQ(view->msb_first, row >= 7);
+    EXPECT_EQ(view->bits, row < 2 ? 0 : row < 5 ? 17 : row < 12 ? 3 : 64);
+    EXPECT_FALSE(view->msb_first);
+    EXPECT_FALSE(view->fastlanes);
     EXPECT_TRUE(view->dictionary.empty());
     ASSERT_GE(view->deltas.data(), raw.data());
     ASSERT_LE(view->deltas.data() + view->deltas.size(),
               raw.data() + raw.size());
-    const auto* data = reinterpret_cast<const char*>(view->deltas.data());
     const auto index = row - view->start_row;
-    const auto delta = view->msb_first
-                           ? UnpackBitAt(data, index * view->bits, view->bits)
-                           : ReadForByteOffset(data + index * (view->bits / 8),
-                                               view->bits / 8, false);
+    const auto delta = fastlanes::UnpackOneLeBits(
+        view->deltas.data(), view->deltas.size(), view->bits, index);
     EXPECT_EQ(static_cast<int64_t>(static_cast<uint64_t>(view->base) + delta),
               expected[row]);
   }
@@ -191,7 +190,8 @@ TEST(PaxChunkCodecsTest, PackedViewSeparatesDictionaryCodesAndEntries) {
     EXPECT_EQ(view->start_row, row / 7 * 7);
     EXPECT_EQ(view->row_count, single ? 2U : 7U);
     EXPECT_EQ(view->base, 0);
-    EXPECT_TRUE(view->msb_first);
+    EXPECT_FALSE(view->msb_first);
+    EXPECT_FALSE(view->fastlanes);
     ASSERT_EQ(view->bits, single ? 0 : 3);
     ASSERT_EQ(view->deltas.size(), single ? 0U : 3U);
     ASSERT_EQ(view->dictionary.size(), single ? 8U : 40U);
@@ -201,12 +201,12 @@ TEST(PaxChunkCodecsTest, PackedViewSeparatesDictionaryCodesAndEntries) {
     ASSERT_LE(view->dictionary.data() + view->dictionary.size(),
               raw.data() + raw.size());
     const auto code =
-        UnpackBitAt(reinterpret_cast<const char*>(view->deltas.data()),
-                    (row - view->start_row) * view->bits, view->bits);
+        fastlanes::UnpackOneLeBits(view->deltas.data(), view->deltas.size(),
+                                   view->bits, row - view->start_row);
     ASSERT_LT(code, view->dictionary.size() / 8);
     const auto* entry =
         reinterpret_cast<const char*>(view->dictionary.data() + code * 8);
-    EXPECT_EQ(static_cast<int64_t>(ReadBE64(entry)),
+    EXPECT_EQ(static_cast<int64_t>(ReadLE64(entry)),
               single ? -42 : values[row % 7]);
   }
 }
@@ -245,9 +245,16 @@ TEST(PaxChunkCodecsTest,
   sub.param = 65;
   sub.bytes[8] = 65;
   rejects();
-  sub = {Scheme::kForBp, 9, 2, std::vector<char>(26)};
+  sub.param = 0;
+  sub.bytes[8] = 0;
   rejects();
-  sub = {Scheme::kForBp, 2, 2, std::vector<char>(11)};
+  sub = {Scheme::kForBp, 0, 2, std::vector<char>(8)};
+  rejects();
+  sub = {Scheme::kForBp, 65, 2, std::vector<char>(25)};
+  rejects();
+  sub = {Scheme::kForBp, 16, 2, std::vector<char>(11)};
+  rejects();
+  sub = {Scheme::kForBp, 16, 2, std::vector<char>(13)};
   rejects();
   sub = {Scheme::kPlain, 0, 2, std::vector<char>(15)};
   rejects();
@@ -269,19 +276,19 @@ TEST(PaxChunkCodecsTest,
   rejects();
 }
 
-TEST(PaxChunkCodecsTest, ForByteRandomAccessHandlesTheLastOffset) {
+TEST(PaxChunkCodecsTest, ForBpRandomAccessHandlesTheLastOffset) {
   using namespace pax_detail;
   std::vector<char> region;
-  AppendBE64(region, static_cast<uint64_t>(-20));
+  AppendLE64(region, static_cast<uint64_t>(-20));
   for (size_t i = 0; i < 6; ++i) {
     region.push_back(static_cast<char>(0x80));
     region.push_back(static_cast<char>(0x01));
   }
   const char* end = region.data() + region.size();
   for (uint32_t i : {0U, 5U}) {
-    EXPECT_EQ(Int64RegionAt(region.data(), Scheme::kForBp, 2, 6, i, end), 364);
+    EXPECT_EQ(Int64RegionAt(region.data(), Scheme::kForBp, 16, 6, i, end), 364);
   }
-  EXPECT_EQ(Int64RegionAt(region.data(), Scheme::kForBp, 2, 6, 5, end - 1), 0);
+  EXPECT_EQ(Int64RegionAt(region.data(), Scheme::kForBp, 16, 6, 5, end - 1), 0);
 }
 
 TEST(PaxChunkCodecsTest, BulkCascadeZerosOutputOnTruncatedInnerRuns) {
@@ -451,9 +458,9 @@ TEST(PaxChunkCodecsTest,
     ASSERT_EQ(points, 1U);
     EXPECT_EQ(out[0], 0);
 
-    // The last two bits in the second code byte are row 7. Three is
+    // In LSB-first LE, bits 6..7 of the second code byte are row 7. Three is
     // representable, but there are only three dictionary entries.
-    data[header + 3] |= 3;
+    data[header + 3] |= static_cast<char>(0xC0U);
     ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
 
     EXPECT_FALSE(DecodePaxNativeNumericBlock(block, 8, out.data()));
@@ -475,7 +482,8 @@ TEST(PaxChunkCodecsTest, VarcharDictionaryRejectsUnusedCodeEvenForNullPayload) {
   std::vector<uint32_t> ends;
   ASSERT_TRUE(DecodePaxNativeVarcharBlock(block, nulls, 4, &bytes, &ends));
 
-  block.subs[0].bytes[2] |= 3;
+  // In LSB-first LE, bits 6..7 of the code byte are row 3 (the NULL row).
+  block.subs[0].bytes[2] |= static_cast<char>(0xC0U);
   ASSERT_TRUE(SerializePaxNativeBlock(block, &raw));
 
   EXPECT_FALSE(DecodePaxNativeVarcharBlock(block, nulls, 4, &bytes, &ends));
@@ -506,7 +514,7 @@ TEST(PaxChunkCodecsTest, C3PredPushdownRleForBpDictAlpAndFsstEmpty) {
   // C3: kForBp Int128 overflow-free short-circuit (wraps at INT64_MAX -> falls
   // back to exact modular per-row check; non-wrapping range short-circuits in 1
   // unit).
-  const auto f_wrap = EncForBA(
+  const auto f_wrap = EncForBp(
       {INT64_MAX - 5, INT64_MAX - 3, INT64_MAX, INT64_MAX - 1, INT64_MAX - 2});
   ASSERT_EQ(f_wrap.scheme, Scheme::kForBp);
   ASSERT_TRUE(EvalPaxSubRegionIntPred(
@@ -519,13 +527,20 @@ TEST(PaxChunkCodecsTest, C3PredPushdownRleForBpDictAlpAndFsstEmpty) {
       false, PaxPredOp::kEq, INT64_MAX - 1, &match, &units));
   EXPECT_EQ(match, (std::vector<uint8_t>{0, 0, 0, 1, 0}));
 
-  const auto f_enc = EncForBA({1000, 1002, 1005, 1001, 1004});
+  const auto f_enc = EncForBp({1000, 1002, 1005, 1001, 1004});
   ASSERT_EQ(f_enc.scheme, Scheme::kForBp);
+  ASSERT_EQ(f_enc.param, 3U);
   ASSERT_TRUE(EvalPaxSubRegionIntPred(f_enc.buf.data(), f_enc.buf.size(),
                                       Scheme::kForBp, f_enc.param, 5, false,
                                       PaxPredOp::kGe, 500, &match, &units));
   EXPECT_EQ(units, 1U);
   EXPECT_EQ(match, (std::vector<uint8_t>(5, 1)));
+  // Tight bit-exact upper bound: base=1000, bw=3 => hi=1007 < 1008.
+  ASSERT_TRUE(EvalPaxSubRegionIntPred(f_enc.buf.data(), f_enc.buf.size(),
+                                      Scheme::kForBp, f_enc.param, 5, false,
+                                      PaxPredOp::kGe, 1008, &match, &units));
+  EXPECT_EQ(units, 1U);
+  EXPECT_EQ(match, (std::vector<uint8_t>(5, 0)));
   ASSERT_TRUE(EvalPaxSubRegionIntPred(f_enc.buf.data(), f_enc.buf.size(),
                                       Scheme::kForBp, f_enc.param, 5, false,
                                       PaxPredOp::kEq, 1001, &match, &units));
@@ -600,10 +615,10 @@ TEST(PaxChunkCodecsTest, C4DictFunctor16C5AllVisibleAndC7Remap) {
   std::vector<uint64_t> codes(20, 0);
   codes[1] = 1;
   codes[17] = 1;
-  AppendPackBits(d3, codes, 2);
-  AppendI64(d3, 10);
-  AppendI64(d3, 20);
-  AppendI64(d3, 30);
+  AppendPackLeBits(d3, codes, 2);
+  AppendLE64(d3, 10);
+  AppendLE64(d3, 20);
+  AppendLE64(d3, 30);
   const std::array<uint8_t, 3> ev{7, 9, 99};
   const std::array<uint8_t, 3> ee{0, 0, 1};
   std::array<uint8_t, 20> ov{};
@@ -704,7 +719,7 @@ TEST(PaxChunkCodecsTest, PaxNativeDecodeRejectsNumericVarcharTypeConfusion) {
 
 TEST(PaxChunkCodecsTest, PaxNativeNumericRejectsTruncatedForBpSubRegion) {
   std::vector<uint8_t> raw;
-  raw.push_back(1U);                                       // version
+  raw.push_back(kPaxNativeWireVersion);                    // version
   raw.push_back(static_cast<uint8_t>(ValueType::kInt64));  // value_type
   raw.push_back(1U);
   raw.push_back(0U);  // sub_count = 1
@@ -734,19 +749,242 @@ TEST(PaxChunkCodecsTest, PaxNativeNumericRejectsTruncatedForBpSubRegion) {
   EXPECT_FALSE(ok);
 }
 
-TEST(PaxChunkCodecsTest, BitWeaveZeroWidthIsRejectedWithoutShiftUb) {
-  std::vector<char> reg(24, '\0');
-  reg[7] = 42;
+TEST(PaxChunkCodecsTest, BitWeaveInvalidWidthIsRejectedWithoutShiftUb) {
+  std::vector<char> reg(64, '\0');
+  reg[0] = 42;
   reg[8] = 0;  // hostile w == 0
+  std::array<int64_t, 4> out{};
 
   const int64_t fast_val =
       Int64AtBitWeave(reg.data(), 0, 4, 0, reg.data() + reg.size());
   const int64_t region_val =
       Int64RegionAt(reg.data(), PaxChunk::Scheme::kBitWeave, 0, 4, 0,
                     reg.data() + reg.size());
+  const bool dec_zero =
+      DecodeInt64RegionFast(reg.data(), reg.data() + reg.size(),
+                            PaxChunk::Scheme::kBitWeave, 0, 4, out.data());
+  reg[8] = 65;
+  const bool dec_over =
+      DecodeInt64RegionFast(reg.data(), reg.data() + reg.size(),
+                            PaxChunk::Scheme::kBitWeave, 65, 4, out.data());
+  reg[8] = 16;
+  const bool dec_trunc =
+      DecodeInt64RegionFast(reg.data(), reg.data() + 10,
+                            PaxChunk::Scheme::kBitWeave, 16, 4, out.data());
 
   EXPECT_EQ(fast_val, 0);
   EXPECT_EQ(region_val, 0);
+  EXPECT_FALSE(dec_zero);
+  EXPECT_FALSE(dec_over);
+  EXPECT_FALSE(dec_trunc);
+}
+
+TEST(PaxChunkCodecsTest, ForBpFastLanesAllWidthsAndLengthsRoundTrip) {
+  using namespace pax_detail;
+  auto rng = SeededTestRng<std::mt19937_64>(0xF02B905ULL);
+  constexpr std::array<uint32_t, 10> kCounts = {
+      1U, 2U, 7U, 31U, 32U, 33U, 1023U, 1024U, 1025U, 2048U};
+
+  for (unsigned bw = 1U; bw <= 64U; ++bw) {
+    const uint64_t mask =
+        (bw == 64U) ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1ULL);
+    const int64_t base = (bw == 64U) ? INT64_MIN : (INT64_MIN + 7);
+    const auto base_u = static_cast<uint64_t>(base);
+    for (const uint32_t n : kCounts) {
+      if (n == 1U && bw > 1U) continue;
+      std::vector<int64_t> vals(n);
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint64_t d =
+            (i == 0U) ? 0ULL : ((i + 1U == n) ? mask : (rng() & mask));
+        vals[i] = static_cast<int64_t>(base_u + d);
+      }
+
+      const EncodedCol enc = EncForBp(vals);
+      ASSERT_EQ(enc.scheme, Scheme::kForBp);
+      ASSERT_EQ(enc.param, bw) << "n=" << n;
+      ASSERT_EQ(enc.buf.size(), 8U + fastlanes::PackedByteSize(n, bw))
+          << "bw=" << bw << " n=" << n;
+      EXPECT_EQ(ReadLE64(enc.buf.data()), base_u);
+
+      std::vector<int64_t> dec(n, 0);
+      ASSERT_TRUE(
+          DecodeInt64RegionFast(enc.buf.data(), enc.buf.data() + enc.buf.size(),
+                                Scheme::kForBp, enc.param, n, dec.data()))
+          << "bw=" << bw << " n=" << n;
+      ASSERT_EQ(dec, vals) << "bw=" << bw << " n=" << n;
+      EXPECT_FALSE(DecodeInt64RegionFast(
+          enc.buf.data(), enc.buf.data() + enc.buf.size() - 1, Scheme::kForBp,
+          enc.param, n, dec.data()));
+
+      std::vector<uint32_t> probes = {0U, n / 2U, n - 1U};
+      if (n > 1024U) {
+        probes.push_back(1023U);
+        probes.push_back(1024U);
+      }
+      std::vector<int64_t> gathered(probes.size(), 0);
+      ASSERT_TRUE(GatherPaxSubRegionNumeric(enc.buf.data(), enc.buf.size(),
+                                            Scheme::kForBp, enc.param, n,
+                                            probes, gathered.data()));
+      for (size_t k = 0; k < probes.size(); ++k) {
+        ASSERT_EQ(gathered[k], vals[probes[k]])
+            << "bw=" << bw << " n=" << n << " r=" << probes[k];
+        ASSERT_EQ(Int64RegionAt(enc.buf.data(), Scheme::kForBp, enc.param, n,
+                                probes[k], enc.buf.data() + enc.buf.size()),
+                  vals[probes[k]]);
+      }
+
+      const PaxNativeBlock blk{
+          .type = ValueType::kInt64,
+          .total_rows = n,
+          .subs = {{Scheme::kForBp, enc.param, n, enc.buf}}};
+      std::vector<uint8_t> raw;
+      ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
+      EXPECT_EQ(raw[0], kPaxNativeWireVersion);
+      const auto view = FindPaxPackedView(raw, n - 1U);
+      if (n > PaxChunk::kRowGroupSize) {
+        // Wire subregions are capped at kRowGroupSize (1024); in-memory
+        // DecodePaxNativeNumericBlock still decodes multi-tile EncForBp.
+        EXPECT_FALSE(view.has_value());
+        EXPECT_FALSE(DecodePaxNativeNumericBytes(raw, n, dec.data()));
+        std::fill(dec.begin(), dec.end(), 0);
+        ASSERT_TRUE(DecodePaxNativeNumericBlock(blk, n, dec.data()));
+        EXPECT_EQ(dec, vals);
+      } else {
+        ASSERT_TRUE(view.has_value());
+        EXPECT_FALSE(view->msb_first);
+        EXPECT_EQ(view->bits, bw);
+        EXPECT_EQ(view->base, base);
+        EXPECT_EQ(view->fastlanes, n == PaxChunk::kRowGroupSize);
+        if (view->fastlanes) {
+          ASSERT_EQ(view->deltas.size(), fastlanes::TileByteSize(bw));
+          for (const uint32_t r : probes) {
+            const uint64_t d =
+                fastlanes::UnpackOneFromTile1024(view->deltas.data(), bw, r);
+            EXPECT_EQ(static_cast<int64_t>(base_u + d), vals[r]);
+          }
+        }
+      }
+
+      if (n == 1024U || n == 1025U) {
+        std::vector<uint8_t> match;
+        uint64_t units = 0;
+        const int64_t target = vals[n / 2U];
+        ASSERT_TRUE(EvalPaxSubRegionIntPred(
+            enc.buf.data(), enc.buf.size(), Scheme::kForBp, enc.param, n, false,
+            PaxPredOp::kLe, target, &match, &units));
+        for (uint32_t i = 0; i < n; ++i) {
+          ASSERT_EQ(match[i], vals[i] <= target ? 1U : 0U)
+              << "bw=" << bw << " n=" << n << " i=" << i;
+        }
+        ASSERT_TRUE(EvalPaxSubRegionIntPred(
+            enc.buf.data(), enc.buf.size(), Scheme::kForBp, enc.param, n, true,
+            PaxPredOp::kGt, target, &match, &units));
+        for (uint32_t i = 0; i < n; ++i) {
+          ASSERT_EQ(match[i], static_cast<uint64_t>(vals[i]) >
+                                      static_cast<uint64_t>(target)
+                                  ? 1U
+                                  : 0U)
+              << "u64 bw=" << bw << " n=" << n << " i=" << i;
+        }
+      }
+    }
+  }
+}
+
+TEST(PaxChunkCodecsTest,
+     PaxNativeV2RejectsOtherWireVersionsAndUsesLeForPlainDictAndAdaptive) {
+  using namespace pax_detail;
+  ASSERT_EQ(kPaxNativeWireVersion, 2U);
+  ASSERT_EQ(kPaxSchemeCount, 11U);
+
+  std::vector<int64_t> vals(1024);
+  for (size_t i = 0; i < vals.size(); ++i) {
+    vals[i] = 5000 + static_cast<int64_t>((i * 2654435761U) & 8191U);
+  }
+  const PaxNativeBlock blk =
+      EncodePaxNativeNumericBlock(ValueType::kInt64, false, vals, {});
+  ASSERT_EQ(blk.subs.size(), 1U);
+  EXPECT_EQ(blk.subs[0].scheme, Scheme::kForBp);
+  std::vector<uint8_t> raw;
+  ASSERT_TRUE(SerializePaxNativeBlock(blk, &raw));
+  const auto view = FindPaxPackedView(raw, 0);
+  ASSERT_TRUE(view.has_value());
+  EXPECT_TRUE(view->fastlanes);
+  EXPECT_FALSE(view->msb_first);
+
+  const std::vector<uint8_t> vbytes{'x', 'y'};
+  const std::vector<uint32_t> vends{1, 2};
+  std::vector<uint8_t> sraw;
+  ASSERT_TRUE(SerializePaxNativeBlock(
+      EncodePaxNativeVarcharBlock(vbytes, vends, {}, 2), &sraw));
+
+  PaxNativeBlock parsed;
+  std::vector<int64_t> out(1024);
+  const std::array<uint32_t, 1> probe{0};
+  std::vector<uint8_t> sb;
+  std::vector<uint32_t> se;
+  for (const uint8_t bad_ver : {uint8_t{0}, uint8_t{1}, uint8_t{3}}) {
+    std::vector<uint8_t> bad = raw;
+    bad[0] = bad_ver;
+    EXPECT_FALSE(DeserializePaxNativeBlockForTest(bad, &parsed));
+    EXPECT_FALSE(DecodePaxNativeNumericBytes(bad, 1024, out.data()));
+    EXPECT_FALSE(GatherPaxNativeNumericBytes(bad, 1024, probe, out.data()));
+    EXPECT_FALSE(FindPaxPackedView(bad, 0).has_value());
+
+    std::vector<uint8_t> sbad = sraw;
+    sbad[0] = bad_ver;
+    EXPECT_FALSE(DecodePaxNativeVarcharBytes(sbad, nullptr, 2, &sb, &se));
+  }
+
+  // Exact LE64 layout check for numeric kPlain.
+  {
+    ScopedEnvVar force_plain("TINYLAMB_FORCE_PLAIN", "1");
+    const std::vector<int64_t> pvals{0x0102030405060708LL, INT64_MIN};
+    const PaxNativeBlock pblk =
+        EncodePaxNativeNumericBlock(ValueType::kInt64, false, pvals, {});
+    ASSERT_EQ(pblk.subs.size(), 1U);
+    ASSERT_EQ(pblk.subs[0].scheme, Scheme::kPlain);
+    ASSERT_EQ(pblk.subs[0].bytes.size(), 16U);
+    EXPECT_EQ(static_cast<uint8_t>(pblk.subs[0].bytes[0]), 0x08U);
+    EXPECT_EQ(static_cast<uint8_t>(pblk.subs[0].bytes[7]), 0x01U);
+    EXPECT_EQ(static_cast<uint8_t>(pblk.subs[0].bytes[15]), 0x80U);
+  }
+
+  // Exact LE64 entry + LSB-first LE code check for kDict (BE16 ncodes).
+  const EncodedCol d = EncDictI64({0x1122334455667788LL, 1, 2, 1});
+  ASSERT_EQ(d.param, 3U);
+  ASSERT_EQ(d.buf.size(), 2U + 1U + 24U);
+  EXPECT_EQ(static_cast<uint8_t>(d.buf[0]), 0x00U);
+  EXPECT_EQ(static_cast<uint8_t>(d.buf[1]), 0x03U);
+  // codes = [0, 1, 2, 1] at 2 bits LSB-first = 0 | (1<<2) | (2<<4) | (1<<6) =
+  // 0x64.
+  EXPECT_EQ(static_cast<uint8_t>(d.buf[2]), 0x64U);
+  EXPECT_EQ(static_cast<uint8_t>(d.buf[3]), 0x88U);
+  EXPECT_EQ(static_cast<uint8_t>(d.buf[10]), 0x11U);
+
+  // kAlp with kBitWeave inner mantissas (many distinct decimal values).
+  std::vector<uint64_t> abits(128);
+  for (size_t i = 0; i < abits.size(); ++i) {
+    abits[i] = std::bit_cast<uint64_t>(static_cast<double>(i + 100) * 0.01);
+  }
+  const EncodedCol alp = EncAlpF64(abits);
+  ASSERT_EQ(alp.scheme, Scheme::kAlp);
+  ParsedAlpHeader ah{};
+  ASSERT_TRUE(ParseAlpHeader(alp.buf.data(), alp.buf.size(), 128, &ah));
+  EXPECT_EQ(ah.backend, Scheme::kBitWeave);
+  std::vector<int64_t> adec(128);
+  ASSERT_TRUE(DecodeInt64RegionFast(alp.buf.data(),
+                                    alp.buf.data() + alp.buf.size(),
+                                    Scheme::kAlp, alp.param, 128, adec.data()));
+  for (size_t i = 0; i < 128; ++i) {
+    EXPECT_EQ(static_cast<uint64_t>(adec[i]), abits[i]);
+  }
+  std::vector<uint8_t> amatch;
+  ASSERT_TRUE(EvalPaxSubRegionAlpDoublePred(alp.buf.data(), alp.buf.size(), 128,
+                                            PaxPredOp::kGe, 1.50, &amatch));
+  for (size_t i = 0; i < 128; ++i) {
+    EXPECT_EQ(amatch[i], std::bit_cast<double>(abits[i]) >= 1.50 ? 1U : 0U);
+  }
 }
 
 TEST(PaxChunkCodecsTest, OptFsstCompressionAndRoundTrip) {

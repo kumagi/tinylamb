@@ -2528,7 +2528,7 @@ TEST(PaxCodecExecWireTest, IntPredicatesCoverConstRleForBpDict16AndOpDict) {
   cases.push_back({"kRle", PaxChunk::Scheme::kRle, vals_rle,
                    pax_detail::EncRleI64(vals_rle), false});
   cases.push_back({"kForBp", PaxChunk::Scheme::kForBp, vals_for,
-                   pax_detail::EncForBA(vals_for), false});
+                   pax_detail::EncForBp(vals_for), false});
   cases.push_back({"kDict16", PaxChunk::Scheme::kDict, vals_dict16,
                    pax_detail::EncDictI64(vals_dict16), true});
   cases.push_back({"kOpDict20", PaxChunk::Scheme::kOpDict, vals_opdict,
