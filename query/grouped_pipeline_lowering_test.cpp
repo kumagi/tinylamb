@@ -60,10 +60,12 @@ std::shared_ptr<PipelineSink> LowerGroupAggSink(TransactionContext* ctx,
                                                    ColumnValueExp("*")))},
       {"v"}, Expression{});
   select.SetGroupBy({ColumnValueExp("k")});
-  // Supply one unexecuted placeholder row so R4a does not fold the grouped
-  // aggregate over a proven-empty ValuesPlan before callers inspect its sink.
+  // Supply two unexecuted placeholder rows so R4a (upper_bound <= 1) does not
+  // lower the grouped aggregate to serial OocSingletonReduceSink before
+  // callers inspect its parallel GroupAgg sink.
   const Plan core_plan = std::make_shared<ValuesPlan>(
-      schema, std::vector<Row>{Row({Value(int64_t{0})})});
+      schema,
+      std::vector<Row>{Row({Value(int64_t{0})}), Row({Value(int64_t{1})})});
   auto graph_or = TryLowerGroupedStatementToPipeline(select, core_plan, *ctx);
   if (!graph_or.HasValue()) {
     return nullptr;

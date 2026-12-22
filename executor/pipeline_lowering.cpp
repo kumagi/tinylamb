@@ -608,7 +608,7 @@ class OocSingletonReduceSink final : public PipelineSink {
   [[nodiscard]] string Describe() const override { return label_; }
   void DumpExplain(std::ostream& out, int indent) const override {
     out << string(static_cast<size_t>(std::max(0, indent)), ' ') << label_
-        << " Aggregate strategy=singleton_reduce rows=" << rows_consumed_
+        << " Aggregate strategy=singleton_reduce input_rows=" << rows_consumed_
         << " groups=" << groups_emitted_ << "\n";
   }
 
