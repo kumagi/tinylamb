@@ -201,8 +201,7 @@ class JitInt64Kernels {
   [[nodiscard]] static std::optional<JitInt64Kernels> CompileReduceStage(
       std::span<const StageAggBinding> aggs,
       std::span<const LambScalar* const> exprs = {},
-      const LambScalar* filter = nullptr, const StageProgram* stage = nullptr,
-      const StageInputGuards* guards = nullptr);
+      const LambScalar* filter = nullptr, const StageProgram* stage = nullptr);
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupReduceStage(
       std::span<const StageAggBinding> aggs,
       std::span<const LambScalar* const> exprs = {},
@@ -210,9 +209,9 @@ class JitInt64Kernels {
   // Returns matched row count (`== args.count` when `filter == nullptr`), or
   // `UINT64_MAX` on SQL error, `NaN` in `MIN`/`MAX(DOUBLE)`, count overflow,
   // `miss_buf` exhaustion, or `ExactF64Sum` Wide OOM while leaving `state_buf`
-  // and all `*exact_sums[i]` intact on SQL error / count overflow / miss-buf
-  // exhaustion (for `count > 1024`, accumulates into a local buffer and merges
-  // only on full success).
+  // and all `*exact_sums[i]` intact on every `UINT64_MAX` failure (assuming
+  // distinct `ExactF64Sum*` per `kSumDouble` slot). Already-wide destinations
+  // commit without a second Wide allocation on single-segment calls.
   [[nodiscard]] uint64_t RunReduceStage(
       const ReduceStageArgs& args) const noexcept;
 

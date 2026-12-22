@@ -614,7 +614,13 @@ TEST(ExactF64SumTest, SeenTracksEmptyNegativeZeroAndMerge) {
 
   empty.Merge(neg_zero);
   EXPECT_TRUE(empty.Seen());
+  EXPECT_FALSE(empty.IsWide());
   EXPECT_EQ(Bits(empty.Round()), Bits(-0.0));
+
+  empty.Add(1.0);
+  EXPECT_FALSE(empty.IsWide());
+  empty.Add(1e100);
+  EXPECT_TRUE(empty.IsWide());
 }
 
 }  // namespace

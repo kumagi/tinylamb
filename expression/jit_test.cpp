@@ -14311,7 +14311,7 @@ TEST(JitTest, ReduceStageMixedDirectAndFilteredMultiAgg) {
   uint64_t exp_matched = 0;
   int64_t exp_cnt_expr = 0;
   int64_t exp_sum_cnt = 0;
-  __int128 exp_sum = 0;
+  platform::Int128 exp_sum = 0;
   int64_t exp_min = INT64_MAX;
   int64_t exp_max = INT64_MIN;
   ExactF64Sum exp_fsum;
@@ -14355,7 +14355,7 @@ TEST(JitTest, ReduceStageMixedDirectAndFilteredMultiAgg) {
   const int64_t flit[] = {100};
   uint64_t mb_bits[64];
   uint16_t mb_agg[64];
-  ExactF64MissBuf mb{mb_bits, mb_agg, nullptr, 64, 0};
+  ExactF64MissBuf mb{mb_bits, mb_agg, 64, 0};
 
   JitInt64Kernels::ReduceStageArgs args{
       .direct_vals = dvals,
@@ -14500,6 +14500,7 @@ TEST(JitTest, ReduceStageAdaptiveTwoLimbToThreeLimbAndNegativeZero) {
     EXPECT_EQ(bits(ns[i].Round()), bits(-0.0));
   }
   EXPECT_EQ(hints[0].limbs, 2U);
+  EXPECT_EQ(hints[0].w0, -1);
 
   // Mix exponents spanning [2^-1, 2^10] (crosses 2-limb boundary w0=32 vs 31)
   // so OOW rate > 2% promotes hints.limbs 2 -> 3.
@@ -14518,7 +14519,7 @@ TEST(JitTest, ReduceStageAdaptiveTwoLimbToThreeLimbAndNegativeZero) {
   hints[2] = {31, 2};
   uint64_t mb_bits[512];
   uint16_t mb_agg[512];
-  ExactF64MissBuf mb{mb_bits, mb_agg, nullptr, 512, 0};
+  ExactF64MissBuf mb{mb_bits, mb_agg, 512, 0};
   args.direct_vals = cvals;
   args.exact_sums = outp;
   args.miss_buf = &mb;
@@ -14641,7 +14642,7 @@ TEST(JitTest, ReduceStageSentinelsPackedCountsAndDenseTailAtomicity) {
   svals[67] = bits(1e-40);
   uint64_t mb_bits[4]{};
   uint16_t mb_agg[4]{};
-  ExactF64MissBuf mb{mb_bits, mb_agg, nullptr, 2, 0};
+  ExactF64MissBuf mb{mb_bits, mb_agg, 2, 0};
 
   EXPECT_EQ(mm_k->RunReduceStage({.direct_vals = mm_vals,
                                   .state_buf = mm_state.data(),
@@ -14695,6 +14696,443 @@ TEST(JitTest, ReduceStageSentinelsPackedCountsAndDenseTailAtomicity) {
             bits(-std::numeric_limits<double>::infinity()));
   EXPECT_DOUBLE_EQ(sum.Round(), 67.0);
   EXPECT_EQ(mb.count, 0U);
+}
+
+TEST(JitTest, ReduceStageErrorsEdgeValuesWideOomAndIrInvariants) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Agg = JitStageAggKind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+  auto serialize_sum = [](const ExactF64Sum& s) {
+    std::string out;
+    s.Append(&out);
+    return out;
+  };
+
+  // (a) 1.0 / 0.0 suppressed on filtered-out rows and aborting atomically on
+  // kept rows, for both scalar _gen (n = 3) and dense SIMD (n = 64).
+  {
+    const LambScalar div_expr({{kInput, 0, 0, {}, VT::kDouble},
+                               {kInput, 1, 0, {}, VT::kDouble},
+                               {kBinary, 0, 1, Op::kDivide, VT::kDouble}});
+    const LambScalar flt({{kInput, 0, 0, {}, VT::kInt64},
+                          {kImm, 0, 0, {}, VT::kInt64},
+                          {kBinary, 0, 1, Op::kGreaterThan, VT::kInt64}},
+                         {}, {}, {}, {0});
+    ASSERT_TRUE(div_expr.Valid());
+    ASSERT_TRUE(flt.Valid());
+    const LambScalar* exprs[] = {&div_expr};
+    const StageAggBinding aggs[] = {
+        {.spec = {.kind = Agg::kCountStar}},
+        {.spec = {.kind = Agg::kSumDouble}, .expr_index = 0},
+    };
+    const JitGroupAggSpec specs[] = {aggs[0].spec, aggs[1].spec};
+    const auto ek = JitInt64Kernels::CompileReduceStage(aggs, exprs, &flt);
+    ASSERT_TRUE(ek);
+
+    for (size_t n : {size_t{3}, size_t{64}}) {
+      std::vector<int64_t> keep(n, 1);
+      std::vector<double> num(n, 6.0);
+      std::vector<double> den(n, 2.0);
+      keep[0] = 0;
+      num[0] = 1.0;
+      den[0] = 0.0;
+      const LambScalar::Input fin{keep.data(), nullptr};
+      const LambScalar::Input eins_row[] = {{num.data(), nullptr},
+                                            {den.data(), nullptr}};
+      const LambScalar::Input* eins[] = {eins_row};
+      AggStateBuf st(AggStateLayout::Build(specs), 1);
+      ExactF64Sum dst;
+      dst.Add(10.0);
+      ExactF64Sum* es[] = {nullptr, &dst};
+      const std::string before = serialize_sum(dst);
+
+      const uint64_t ok_m = ek->RunReduceStage({.expr_inputs = eins,
+                                                .filter_inputs = &fin,
+                                                .state_buf = st.data(),
+                                                .exact_sums = es,
+                                                .count = n});
+
+      ASSERT_EQ(ok_m, n - 1U) << "n=" << n;
+      EXPECT_EQ(st.Count(0, 0), static_cast<int64_t>(n - 1U));
+      EXPECT_EQ(bits(dst.Round()),
+                bits(10.0 + 3.0 * static_cast<double>(n - 1U)));
+      const std::string before_err = serialize_sum(dst);
+      EXPECT_NE(before, before_err);
+      const std::vector<uint8_t> st_before(st.data(),
+                                           st.data() + st.layout.record_bytes);
+
+      den[n - 1U] = 0.0;
+      const uint64_t err_m = ek->RunReduceStage({.expr_inputs = eins,
+                                                 .filter_inputs = &fin,
+                                                 .state_buf = st.data(),
+                                                 .exact_sums = es,
+                                                 .count = n});
+
+      EXPECT_EQ(err_m, UINT64_MAX) << "n=" << n;
+      EXPECT_EQ(serialize_sum(dst), before_err) << "n=" << n;
+      EXPECT_EQ(
+          std::vector<uint8_t>(st.data(), st.data() + st.layout.record_bytes),
+          st_before)
+          << "n=" << n;
+    }
+  }
+
+  // (b) SUM(DOUBLE) edge values (denorm_min, ±Inf, NaN, and w0=31 window
+  // boundaries 2^-31, 2^-30, 2^33, 2^34) on both dense SIMD (64) and _gen (5).
+  {
+    const StageAggBinding aggs[] = {{.spec = {.kind = Agg::kSumDouble}}};
+    const auto sk = JitInt64Kernels::CompileReduceStage(aggs);
+    ASSERT_TRUE(sk);
+    const std::vector<std::vector<double>> cases = {
+        {std::numeric_limits<double>::denorm_min(), 1.0, -1.0,
+         std::ldexp(1.0, -31), std::ldexp(1.0, -30)},
+        {std::ldexp(1.0, 33), std::ldexp(1.0, 34), -std::ldexp(1.0, 34),
+         std::ldexp(1.0, -30), std::numeric_limits<double>::denorm_min()},
+        {1.0, std::numeric_limits<double>::infinity(), 2.0, -0.0, 0.0},
+        {1.0, -std::numeric_limits<double>::infinity(), 2.0, 0.0, 0.0},
+        {std::numeric_limits<double>::infinity(),
+         -std::numeric_limits<double>::infinity(), 1.0, 0.0, 0.0},
+        {1.0, std::numeric_limits<double>::quiet_NaN(), 2.0, 0.0, 0.0},
+    };
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+      for (size_t n : {size_t{5}, size_t{64}}) {
+        std::vector<int64_t> col(n, bits(0.0));
+        ExactF64Sum ref;
+        for (size_t i = 0; i < cases[ci].size(); ++i) {
+          col[i] = bits(cases[ci][i]);
+        }
+        for (size_t i = 0; i < n; ++i) ref.Add(std::bit_cast<double>(col[i]));
+        const int64_t* dvals[] = {col.data()};
+        ExactF64Sum got;
+        ExactF64Sum* es[] = {&got};
+        K5bWindowHint hint{31, 3};
+        uint64_t mb_bits[64]{};
+        uint16_t mb_agg[64]{};
+        ExactF64MissBuf mb{mb_bits, mb_agg, 64, 0};
+
+        const uint64_t m = sk->RunReduceStage({.direct_vals = dvals,
+                                               .exact_sums = es,
+                                               .window_hints = &hint,
+                                               .miss_buf = &mb,
+                                               .count = n});
+
+        ASSERT_EQ(m, n) << "case=" << ci << " n=" << n;
+        EXPECT_EQ(mb.count, 0U);
+        EXPECT_EQ(got.InfiniteInput(), ref.InfiniteInput());
+        const double gr = got.Round();
+        const double rr = ref.Round();
+        if (std::isnan(rr)) {
+          EXPECT_TRUE(std::isnan(gr)) << "case=" << ci << " n=" << n;
+        } else {
+          EXPECT_EQ(bits(gr), bits(rr)) << "case=" << ci << " n=" << n;
+        }
+      }
+    }
+  }
+
+  // (c) Tight QueryMemoryGrant Wide-OOM atomicity (single-tile multi-SUM +
+  // state_buf, already-wide sibling, already-wide zero-extra-alloc success,
+  // and multi-tile > 1024).
+  {
+    const StageAggBinding aggs[] = {
+        {.spec = {.kind = Agg::kCountStar}},
+        {.spec = {.kind = Agg::kSumDouble}},
+        {.spec = {.kind = Agg::kSumDouble}},
+    };
+    const JitGroupAggSpec specs[] = {aggs[0].spec, aggs[1].spec, aggs[2].spec};
+    const auto layout = AggStateLayout::Build(specs);
+    const auto mk = JitInt64Kernels::CompileReduceStage(aggs);
+    ASSERT_TRUE(mk);
+
+    auto& budget = ProcessMemoryBudget::Global();
+    QueryMemoryCoordinator coordinator(&budget);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coordinator.AcquireGrant(1U << 20));
+    ASSERT_FALSE(grant.Unlimited());
+    OocQueryMetrics metrics;
+    OocQueryScope scope(&metrics, &grant);
+    QueryMemoryGrant::LocalBatchCache blocker(&grant, 0);
+    const double seed = std::numeric_limits<double>::denorm_min();
+    auto exhaust_grant = [&] {
+      const size_t rem = grant.GrantedBytes() - grant.UsedBytes();
+      ASSERT_TRUE(blocker.Reserve(rem));
+      ASSERT_EQ(grant.UsedBytes(), grant.GrantedBytes());
+    };
+
+    // Single-tile: dst0 in-window (and also already-wide), dst1 triggers Wide
+    // OOM; both sums and state_buf must remain byte-identical.
+    for (bool dst0_wide : {false, true}) {
+      AggStateBuf st(layout, 1);
+      ExactF64Sum dst0, dst1;
+      dst0.Add(1.0);
+      if (dst0_wide) {
+        dst0.Add(1e100);
+        ASSERT_TRUE(dst0.IsWide());
+      }
+      for (int i = 0; i < 1023; ++i) dst1.Add(seed);
+      const std::string b0 = serialize_sum(dst0);
+      const std::string b1 = serialize_sum(dst1);
+      const std::vector<uint8_t> bst(st.data(),
+                                     st.data() + layout.record_bytes);
+      std::vector<int64_t> c0(64, bits(1.0));
+      std::vector<int64_t> c1(64, bits(1.5));
+      const int64_t* dvals[] = {nullptr, c0.data(), c1.data()};
+      ExactF64Sum* es[] = {nullptr, &dst0, &dst1};
+      uint64_t mb_bits[64]{};
+      uint16_t mb_agg[64]{};
+      ExactF64MissBuf mb{mb_bits, mb_agg, 64, 0};
+      exhaust_grant();
+
+      const uint64_t res = mk->RunReduceStage({.direct_vals = dvals,
+                                               .state_buf = st.data(),
+                                               .exact_sums = es,
+                                               .miss_buf = &mb,
+                                               .count = 64});
+
+      blocker.ReleaseAll();
+      EXPECT_EQ(res, UINT64_MAX) << "dst0_wide=" << dst0_wide;
+      EXPECT_EQ(mb.count, 0U);
+      EXPECT_EQ(serialize_sum(dst0), b0) << "dst0_wide=" << dst0_wide;
+      EXPECT_EQ(serialize_sum(dst1), b1) << "dst0_wide=" << dst0_wide;
+      EXPECT_EQ(
+          std::vector<uint8_t>(st.data(), st.data() + layout.record_bytes), bst)
+          << "dst0_wide=" << dst0_wide;
+    }
+
+    // Single-tile: already-wide dst0 + dst1 with in-window 1.0 and OOW ±1e40
+    // succeeds with 0 bytes remaining in the grant (no second Wide alloc).
+    {
+      AggStateBuf st(layout, 1);
+      ExactF64Sum dst0, dst1;
+      dst0.Add(1.0);
+      dst0.Add(1e100);
+      dst1.Add(2.0);
+      ASSERT_TRUE(dst0.IsWide());
+      ASSERT_FALSE(dst1.IsWide());
+      std::vector<int64_t> c0(64, bits(1.0));
+      c0[5] = bits(1e40);
+      c0[19] = bits(-1e40);
+      std::vector<int64_t> c1(64, bits(0.5));
+      const int64_t* dvals[] = {nullptr, c0.data(), c1.data()};
+      ExactF64Sum* es[] = {nullptr, &dst0, &dst1};
+      uint64_t mb_bits[16]{};
+      uint16_t mb_agg[16]{};
+      ExactF64MissBuf mb{mb_bits, mb_agg, 16, 0};
+      exhaust_grant();
+
+      const uint64_t res = mk->RunReduceStage({.direct_vals = dvals,
+                                               .state_buf = st.data(),
+                                               .exact_sums = es,
+                                               .miss_buf = &mb,
+                                               .count = 64});
+
+      blocker.ReleaseAll();
+      ASSERT_EQ(res, 64U);
+      EXPECT_EQ(mb.count, 0U);
+      EXPECT_EQ(st.Count(0, 0), 64);
+      dst0.Add(-1e100);
+      EXPECT_EQ(bits(dst0.Round()), bits(63.0));
+      EXPECT_EQ(bits(dst1.Round()), bits(34.0));
+    }
+
+    // Multi-tile (1100 rows): tile 0 zeros, tile 1 1.5 triggers Wide OOM on
+    // dst1; dst0, dst1, and state_buf stay byte-identical.
+    {
+      AggStateBuf st(layout, 1);
+      ExactF64Sum dst0, dst1;
+      dst0.Add(2.0);
+      dst1.Add(seed);
+      const std::string b0 = serialize_sum(dst0);
+      const std::string b1 = serialize_sum(dst1);
+      const std::vector<uint8_t> bst(st.data(),
+                                     st.data() + layout.record_bytes);
+      std::vector<int64_t> c0(1100, bits(1.0));
+      std::vector<int64_t> c1(1100, bits(1.5));
+      std::fill(c1.begin(), c1.begin() + 1024, bits(0.0));
+      const int64_t* dvals[] = {nullptr, c0.data(), c1.data()};
+      ExactF64Sum* es[] = {nullptr, &dst0, &dst1};
+      exhaust_grant();
+
+      const uint64_t res = mk->RunReduceStage({.direct_vals = dvals,
+                                               .state_buf = st.data(),
+                                               .exact_sums = es,
+                                               .count = 1100});
+
+      blocker.ReleaseAll();
+      EXPECT_EQ(res, UINT64_MAX);
+      EXPECT_EQ(serialize_sum(dst0), b0);
+      EXPECT_EQ(serialize_sum(dst1), b1);
+      EXPECT_EQ(
+          std::vector<uint8_t>(st.data(), st.data() + layout.record_bytes),
+          bst);
+    }
+  }
+
+  // (d) SUM(expr) INT64_MAX overflow into Int128 (narrow_i64 guard), kTime
+  // rejection on kSumInt64 (accepted on kMinInt64), StageProgram::ValidFor
+  // duplicate kAggUpdate rejection, and single-outlier w0 hint stability.
+  {
+    const LambScalar id_i64({{kInput, 0, 0, {}, VT::kInt64}});
+    const LambScalar sub_i64({{kInput, 0, 0, {}, VT::kInt64},
+                              {kImm, 0, 0, {}, VT::kInt64},
+                              {kBinary, 0, 1, Op::kSubtract, VT::kInt64}},
+                             {}, {}, {}, {1});
+    const LambScalar* exprs[] = {&id_i64, &sub_i64};
+    const StageAggBinding aggs[] = {
+        {.spec = {.kind = Agg::kSumInt64}, .expr_index = 0},
+        {.spec = {.kind = Agg::kSumInt64}, .expr_index = 1},
+    };
+    const JitGroupAggSpec specs[] = {aggs[0].spec, aggs[1].spec};
+    const auto ik = JitInt64Kernels::CompileReduceStage(aggs, exprs);
+    ASSERT_TRUE(ik);
+    std::vector<int64_t> maxv(64, std::numeric_limits<int64_t>::max());
+    const LambScalar::Input in0{maxv.data(), nullptr};
+    const LambScalar::Input* eins[] = {&in0, &in0};
+    AggStateBuf st(AggStateLayout::Build(specs), 1);
+
+    ASSERT_EQ(ik->RunReduceStage(
+                  {.expr_inputs = eins, .state_buf = st.data(), .count = 64}),
+              64U);
+
+    const platform::Int128 imax = std::numeric_limits<int64_t>::max();
+    EXPECT_EQ(AggStateLayout::LoadInt128(st.Group(0), st.layout.fields[0]),
+              imax * 64);
+    EXPECT_EQ(AggStateLayout::LoadInt128(st.Group(0), st.layout.fields[1]),
+              (imax - 1) * 64);
+
+    const LambScalar time_expr({{kInput, 0, 0, {}, VT::kTime}});
+    ASSERT_TRUE(time_expr.Valid());
+    const LambScalar* t_exprs[] = {&time_expr};
+    const StageAggBinding t_sum[] = {
+        {.spec = {.kind = Agg::kSumInt64}, .expr_index = 0}};
+    const StageAggBinding t_min[] = {
+        {.spec = {.kind = Agg::kMinInt64}, .expr_index = 0}};
+    EXPECT_FALSE(JitInt64Kernels::CompileReduceStage(t_sum, t_exprs));
+    EXPECT_TRUE(JitInt64Kernels::CompileReduceStage(t_min, t_exprs));
+
+    StageProgram sp = StageProgram::Build(nullptr, {});
+    const StageProgram::Op barrier = sp.ops.back();
+    sp.ops.pop_back();
+    sp.ops.push_back(
+        {.kind = StageProgram::OpKind::kAggUpdate, .scalar_id = 0});
+    sp.ops.push_back(
+        {.kind = StageProgram::OpKind::kAggUpdate, .scalar_id = 0});
+    sp.ops.push_back(barrier);
+    EXPECT_FALSE(sp.ValidFor(nullptr, {}, /*agg_count=*/2));
+    sp.ops[sp.ops.size() - 2U].scalar_id = 1;
+    EXPECT_TRUE(sp.ValidFor(nullptr, {}, /*agg_count=*/2));
+
+    // One OOW outlier among 63 in-window rows must not evict default w0 = 31.
+    const LambScalar id_f64({{kInput, 0, 0, {}, VT::kDouble}});
+    const LambScalar* f_exprs[] = {&id_f64};
+    const StageAggBinding f_aggs[] = {
+        {.spec = {.kind = Agg::kSumDouble}, .expr_index = 0}};
+    const auto fk = JitInt64Kernels::CompileReduceStage(f_aggs, f_exprs);
+    ASSERT_TRUE(fk);
+    std::vector<double> fv(64, 1.0);
+    fv[0] = 1e40;
+    const LambScalar::Input fin{fv.data(), nullptr};
+    const LambScalar::Input* feins[] = {&fin};
+    ExactF64Sum fs;
+    ExactF64Sum* fes[] = {&fs};
+    K5bWindowHint fh{};
+    uint64_t mb_bits[8]{};
+    uint16_t mb_agg[8]{};
+    ExactF64MissBuf mb{mb_bits, mb_agg, 8, 0};
+    ASSERT_EQ(fk->RunReduceStage({.expr_inputs = feins,
+                                  .exact_sums = fes,
+                                  .window_hints = &fh,
+                                  .miss_buf = &mb,
+                                  .count = 64}),
+              64U);
+    EXPECT_EQ(fh.w0, 31);
+  }
+
+  // (e) prior_nan returns UINT64_MAX before lazily compiling the 3-limb kernel,
+  // and L17 emits exactly 3 `llvm.vector.reduce.add` (one per limb), zero
+  // `Tinylamb` helper calls, and zero forbidden fast-math flags.
+  {
+    IrDumpCapture dump;
+    const StageAggBinding pn_aggs[] = {
+        {.spec = {.kind = Agg::kSumDouble}},
+        {.spec = {.kind = Agg::kSumDouble}},
+        {.spec = {.kind = Agg::kSumDouble}},
+        {.spec = {.kind = Agg::kMinDouble}},
+    };
+    const JitGroupAggSpec pn_specs[] = {pn_aggs[0].spec, pn_aggs[1].spec,
+                                        pn_aggs[2].spec, pn_aggs[3].spec};
+    const auto pnk = JitInt64Kernels::CompileReduceStage(pn_aggs);
+    ASSERT_TRUE(pnk);
+    ASSERT_EQ(dump.ReadMatching("tinylamb_reduce_stage_2l-", ".pre.ll").size(),
+              1U);
+    ASSERT_TRUE(dump.ReadMatching("tinylamb_reduce_stage-", ".pre.ll").empty());
+
+    AggStateBuf st(AggStateLayout::Build(pn_specs), 1);
+    std::vector<int64_t> ones(64, bits(1.0));
+    const int64_t* dvals[] = {ones.data(), ones.data(), ones.data(),
+                              ones.data()};
+    ExactF64Sum ps[3];
+    ExactF64Sum* pes[] = {&ps[0], &ps[1], &ps[2], nullptr};
+    K5bWindowHint h2[4] = {{31, 2}, {31, 2}, {31, 2}, {}};
+    ASSERT_EQ(pnk->RunReduceStage({.direct_vals = dvals,
+                                   .state_buf = st.data(),
+                                   .exact_sums = pes,
+                                   .window_hints = h2,
+                                   .count = 64}),
+              64U);
+    ASSERT_TRUE(st.layout.fields[3].has_nan_bit);
+    AggStateLayout::SetBit(st.data(), st.layout.nan_offset,
+                           st.layout.fields[3].nan_bit);
+    K5bWindowHint h3[4] = {{31, 3}, {31, 3}, {31, 3}, {}};
+
+    EXPECT_EQ(pnk->RunReduceStage({.direct_vals = dvals,
+                                   .state_buf = st.data(),
+                                   .exact_sums = pes,
+                                   .window_hints = h3,
+                                   .count = 64}),
+              UINT64_MAX);
+    EXPECT_TRUE(dump.ReadMatching("tinylamb_reduce_stage-", ".pre.ll").empty());
+
+    const LambScalar dbl_expr({{kInput, 0, 0, {}, VT::kDouble},
+                               {kImm, 0, 0, {}, VT::kDouble},
+                               {kBinary, 0, 1, Op::kAdd, VT::kDouble}},
+                              {}, {}, {}, {bits(0.375)});
+    const LambScalar* l_exprs[] = {&dbl_expr};
+    const StageAggBinding l_aggs[] = {
+        {.spec = {.kind = Agg::kSumDouble}, .expr_index = 0}};
+    const auto lk = JitInt64Kernels::CompileReduceStage(l_aggs, l_exprs);
+    ASSERT_TRUE(lk);
+    const auto pre = dump.ReadMatching("tinylamb_reduce_stage-", ".pre.ll");
+    const auto opt = dump.ReadMatching("tinylamb_reduce_stage-", ".ll");
+    ASSERT_EQ(pre.size(), 1U);
+    ASSERT_EQ(opt.size(), 1U);
+    size_t add_reduces = 0;
+    for (size_t pos = pre[0].find("call i64 @llvm.vector.reduce.add.");
+         pos != std::string::npos;
+         pos = pre[0].find("call i64 @llvm.vector.reduce.add.", pos + 1)) {
+      ++add_reduces;
+    }
+    EXPECT_EQ(add_reduces, 3U);
+    EXPECT_EQ(pre[0].find("@Tinylamb"), std::string::npos);
+    EXPECT_EQ(opt[0].find("@Tinylamb"), std::string::npos);
+    EXPECT_FALSE(HasForbiddenFastMath(pre[0]));
+    EXPECT_FALSE(HasForbiddenFastMath(opt[0]));
+    EXPECT_EQ(pre[0].find(" nsz "), std::string::npos);
+    EXPECT_EQ(opt[0].find(" nsz "), std::string::npos);
+
+    std::vector<double> lv(64, 1.0);
+    const LambScalar::Input lin{lv.data(), nullptr};
+    const LambScalar::Input* leins[] = {&lin};
+    ExactF64Sum ls;
+    ExactF64Sum* les[] = {&ls};
+    ASSERT_EQ(lk->RunReduceStage(
+                  {.expr_inputs = leins, .exact_sums = les, .count = 64}),
+              64U);
+    EXPECT_EQ(bits(ls.Round()), bits(64.0 * 1.375));
+  }
 }
 
 }  // namespace tinylamb

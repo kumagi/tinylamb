@@ -7758,7 +7758,6 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
   ExactF64MissBuf miss_buf{
       .bits = any_sum_double ? miss_bits.data() : nullptr,
       .agg_idx = any_sum_double ? miss_agg.data() : nullptr,
-      .group_idx = nullptr,
       .capacity = any_sum_double ? static_cast<uint32_t>(miss_bits.size()) : 0U,
       .count = 0U,
   };

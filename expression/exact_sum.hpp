@@ -93,6 +93,9 @@ class ExactF64Sum {
     return merged.Round();
   }
   [[nodiscard]] bool Seen() const noexcept { return (flags_ & kSeen) != 0; }
+  // True once the full 72-limb Wide buffer is allocated; subsequent Add,
+  // TryAddBits, TryAddWindow3, and Merge calls never allocate or fail.
+  [[nodiscard]] bool IsWide() const noexcept { return wide_.buffer != nullptr; }
   [[nodiscard]] bool InfiniteInput() const {
     return flags_ & (kPosInf | kNegInf);
   }

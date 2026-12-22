@@ -2770,6 +2770,7 @@ struct JitInt64Kernels::Impl {
       for (const auto& o : proj_opts) {
         bytes += o.facts.capacity() * sizeof(ScalarInstFacts);
       }
+      bytes += reduce_aggs.capacity() * sizeof(StageAggBinding);
       return bytes;
     }
   };
@@ -3401,7 +3402,7 @@ namespace {
     case kMaxDouble:
       return AggregationType::kMax;
   }
-  return AggregationType::kCount;
+  return AggregationType::kArrayAgg;
 }
 [[nodiscard]] bool ReduceAggDecomposable(JitStageAggKind kind) noexcept {
   const AggregateTraits tr =
@@ -3410,9 +3411,9 @@ namespace {
          (tr.count_decomposable || tr.self_decomposable ||
           tr.supports_partial_mode);
 }
-[[nodiscard]] bool ValidReduceStageArgs(
-    span<const StageAggBinding> aggs, span<const LambScalar* const> exprs,
-    const LambScalar* filter, const StageInputGuards* guards) noexcept {
+[[nodiscard]] bool ValidReduceStageArgs(span<const StageAggBinding> aggs,
+                                        span<const LambScalar* const> exprs,
+                                        const LambScalar* filter) noexcept {
   if (aggs.empty() || aggs.size() > kMaxReduceStageAggs) return false;
   if (filter != nullptr && (!filter->outputs.empty() || !filter->Valid() ||
                             !filter->IsPredicate() || filter->NeedsArena())) {
@@ -3423,11 +3424,6 @@ namespace {
         (!e->outputs.empty() && exprs.size() != 1U)) {
       return false;
     }
-  }
-  if (guards != nullptr) {
-    const bool single_frame = (filter != nullptr && exprs.empty()) ||
-                              (filter == nullptr && exprs.size() == 1U);
-    if (!single_frame) return false;
   }
   using enum JitStageAggKind;
   for (const auto& a : aggs) {
@@ -3454,6 +3450,10 @@ namespace {
       case kCountExpr:
         break;
       case kSumInt64:
+        if (vt != ValueType::kInt64 && vt != ValueType::kDate) {
+          return false;
+        }
+        break;
       case kMinInt64:
       case kMaxInt64:
         if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
@@ -3474,17 +3474,16 @@ namespace {
 OptK JitInt64Kernels::CompileReduceStage(span<const StageAggBinding> aggs,
                                          span<const LambScalar* const> exprs,
                                          const LambScalar* filter,
-                                         const StageProgram* stage,
-                                         const StageInputGuards* guards) {
-  if (!ValidReduceStageArgs(aggs, exprs, filter, guards)) return std::nullopt;
+                                         const StageProgram* stage) {
+  if (!ValidReduceStageArgs(aggs, exprs, filter)) return std::nullopt;
   return Impl::Compile(exprs, filter, {}, {}, {}, {},
-                       /*compile_on_miss=*/true, stage, guards, aggs);
+                       /*compile_on_miss=*/true, stage, nullptr, aggs);
 }
 OptK JitInt64Kernels::LookupReduceStage(span<const StageAggBinding> aggs,
                                         span<const LambScalar* const> exprs,
                                         const LambScalar* filter,
                                         const StageProgram* stage) {
-  if (!ValidReduceStageArgs(aggs, exprs, filter, nullptr)) return std::nullopt;
+  if (!ValidReduceStageArgs(aggs, exprs, filter)) return std::nullopt;
   return Impl::Compile(exprs, filter, {}, {}, {}, {},
                        /*compile_on_miss=*/false, stage, nullptr, aggs);
 }
@@ -4621,6 +4620,7 @@ uint64_t JitInt64Kernels::RunReduceStage(
   array<ExactF64Sum*, kMaxReduceStageAggs> dst_exact{};
   array<int32_t, kMaxReduceStageAggs> w0_arr{};
   const bool any_sum_double = impl_->reduce_any_sum_double;
+  size_t na_f64 = 0;
   bool any_wants_3 = false;
   bool any_wants_2 = false;
   for (size_t a = 0; a < na; ++a) {
@@ -4647,6 +4647,7 @@ uint64_t JitInt64Kernels::RunReduceStage(
         if (dst == nullptr) return UINT64_MAX;
       }
       dst_exact[a] = dst;
+      ++na_f64;
       int32_t w0 = 31;
       if (args.window_hints != nullptr) {
         auto& h = args.window_hints[a];
@@ -4679,17 +4680,9 @@ uint64_t JitInt64Kernels::RunReduceStage(
       (args.window_hints == nullptr ? impl_->reduce_default_two_limb
                                     : (any_wants_2 && !any_wants_3));
 
-  const size_t slot = want_two_limb ? 1U : 0U;
-  Impl::ReduceFn fn = impl_->reduce_fns[slot].load(std::memory_order_acquire);
-#ifdef TINYLAMB_HAS_LLVM
-  if (!fn) fn = impl_->EnsureReduceFn(want_two_limb);
-#endif
-  if (!fn) return UINT64_MAX;
-
-  array<uint32_t, kMaxReduceStageAggs> miss_counts{};
-  array<int32_t, kMaxReduceStageAggs> first_miss_w0{};
-  first_miss_w0.fill(-1);
   if (args.miss_buf != nullptr) args.miss_buf->count = 0;
+  // Check prior NaN before EnsureReduceFn so a 2L->3L promotion on a state
+  // that already holds NaN never triggers a dead compile (executed == 0).
   if (args.state_buf != nullptr) {
     for (size_t a = 0; a < na; ++a) {
       const auto& f = layout.fields[a];
@@ -4699,6 +4692,18 @@ uint64_t JitInt64Kernels::RunReduceStage(
       }
     }
   }
+
+  const size_t slot = want_two_limb ? 1U : 0U;
+  Impl::ReduceFn fn = impl_->reduce_fns[slot].load(std::memory_order_acquire);
+#ifdef TINYLAMB_HAS_LLVM
+  if (!fn) fn = impl_->EnsureReduceFn(want_two_limb);
+#endif
+  if (!fn) return UINT64_MAX;
+
+  array<uint32_t, kMaxReduceStageAggs> miss_counts{};
+  array<int32_t, kMaxReduceStageAggs> first_miss_w0{};
+  array<bool, kMaxReduceStageAggs> saw_in_win_nz{};
+  first_miss_w0.fill(-1);
 
   alignas(64) array<uint64_t, 8> oow_scratch{};
   array<Impl::ReduceK5bOut, kMaxReduceStageAggs> k5b_out;
@@ -4747,9 +4752,10 @@ uint64_t JitInt64Kernels::RunReduceStage(
       const bool was_unset = h.w0 < ExactF64Sum::kMinWindowBase ||
                              h.w0 > ExactF64Sum::kMaxWindowBase;
       if (was_unset) {
-        if (first_miss_w0[a] >= ExactF64Sum::kMinWindowBase) {
+        if (first_miss_w0[a] >= ExactF64Sum::kMinWindowBase &&
+            (!saw_in_win_nz[a] || miss_counts[a] > promote_thr)) {
           h.w0 = static_cast<int8_t>(first_miss_w0[a]);
-        } else if (matched_rows > 0) {
+        } else if (saw_in_win_nz[a]) {
           h.w0 = static_cast<int8_t>(w0_arr[a]);
         }
       } else if (want_two_limb && miss_counts[a] > promote_thr) {
@@ -4768,8 +4774,9 @@ uint64_t JitInt64Kernels::RunReduceStage(
       for (size_t a = 0; a < na; ++a) {
         if (impl_->reduce_aggs[a].spec.kind != kSumDouble) continue;
         const auto& ko = k5b_out[a];
-        if ((ko.flags & ExactF64Sum::kFlagSeen) != 0 &&
-            ExactF64Sum::TryAddWindow3(dst_es[a], static_cast<int>(w0_arr[a]),
+        if ((ko.flags & ExactF64Sum::kFlagSeen) == 0) continue;
+        if ((ko.l0 | ko.l1 | ko.l2) != 0) saw_in_win_nz[a] = true;
+        if (ExactF64Sum::TryAddWindow3(dst_es[a], static_cast<int>(w0_arr[a]),
                                        ko.l0, ko.l1, ko.l2,
                                        static_cast<uint8_t>(ko.flags)) == 0) {
           return UINT64_MAX;
@@ -4784,26 +4791,37 @@ uint64_t JitInt64Kernels::RunReduceStage(
     return m;
   };
 
+  auto fail_reset = [&]() noexcept -> uint64_t {
+    if (args.miss_buf != nullptr) args.miss_buf->count = 0;
+    return UINT64_MAX;
+  };
+
   const bool is_simd_dense =
       args.selection == nullptr && impl_->simd_width >= 2U;
   const bool single_call =
       args.count <= ExactF64Sum::kWindowMaxRows &&
       (!is_simd_dense || args.count < 64U || (args.count & 63U) == 0U);
-  if (single_call) {
+  // Direct in-place commit is atomic iff there is no `ExactF64Sum` allocation
+  // after `fn()` writes `state_buf`, or there is a single `TryAddWindow3` call
+  // (which leaves `*dst` untouched on Wide OOM) with no `state_buf`/`miss_buf`.
+  const bool direct_single_call =
+      single_call &&
+      (!any_sum_double ||
+       (args.state_buf == nullptr && na_f64 == 1U && usable_miss == nullptr));
+  if (direct_single_call) {
     const uint64_t matched = run_seg(args.state_buf, dst_exact.data(), 0,
                                      args.count, /*drain_miss=*/true);
-    if (matched == UINT64_MAX) {
-      if (args.miss_buf != nullptr) args.miss_buf->count = 0;
-      return UINT64_MAX;
-    }
+    if (matched == UINT64_MAX) return fail_reset();
     update_hints(matched);
     return matched;
   }
 
-  // L20 multi-tile (> 1024 rows) or dense+tail split (64-aligned SIMD body
-  // plus < 64 scalar tail): accumulate into an empty local buffer and merge
-  // only on full success so SQL error / overflow / miss-buf exhaustion on a
-  // later segment leaves caller state untouched.
+  // Staged commit for: (a) single-segment calls that could otherwise partially
+  // commit `state_buf` or `dst_exact[0..a-1]` on Wide OOM, and (b) L20
+  // multi-tile (> 1024 rows) or dense+tail splits (64-aligned SIMD body plus
+  // < 64 scalar tail). Caller state is mutated only after every fallible step
+  // (SQL errors, count overflow, miss-buf capacity, and Wide allocations)
+  // succeeds.
   array<uint64_t, 64> stack_state{};
   uint8_t* local_state = nullptr;
   vector<uint64_t> heap_state;
@@ -4821,41 +4839,40 @@ uint64_t JitInt64Kernels::RunReduceStage(
   }
   array<ExactF64Sum, kMaxReduceStageAggs> local_exact;
   array<ExactF64Sum*, kMaxReduceStageAggs> local_exact_ptrs{};
+  array<bool, kMaxReduceStageAggs> was_wide{};
   if (any_sum_double) {
     for (size_t a = 0; a < na; ++a) {
       if (impl_->reduce_aggs[a].spec.kind == kSumDouble) {
         local_exact_ptrs[a] = &local_exact[a];
+        was_wide[a] = dst_exact[a]->IsWide();
       }
     }
   }
   uint64_t matched = 0;
-  for (uint64_t t0 = 0; t0 < args.count; t0 += ExactF64Sum::kWindowMaxRows) {
-    const uint64_t t1 =
-        std::min<uint64_t>(t0 + ExactF64Sum::kWindowMaxRows, args.count);
-    const uint64_t tlen = t1 - t0;
-    if (is_simd_dense && tlen >= 64U && (tlen & 63U) != 0U) {
-      const uint64_t tfull = t0 + (tlen & ~uint64_t{63});
-      const uint64_t m0 = run_seg(local_state, local_exact_ptrs.data(), t0,
-                                  tfull, /*drain_miss=*/false);
-      if (m0 == UINT64_MAX) {
-        if (args.miss_buf != nullptr) args.miss_buf->count = 0;
-        return UINT64_MAX;
+  if (single_call) {
+    desc.state_buf = local_state;
+    matched = fn(&desc, 0, args.count);
+    if (matched == UINT64_MAX) return fail_reset();
+  } else {
+    for (uint64_t t0 = 0; t0 < args.count; t0 += ExactF64Sum::kWindowMaxRows) {
+      const uint64_t t1 =
+          std::min<uint64_t>(t0 + ExactF64Sum::kWindowMaxRows, args.count);
+      const uint64_t tlen = t1 - t0;
+      if (is_simd_dense && tlen >= 64U && (tlen & 63U) != 0U) {
+        const uint64_t tfull = t0 + (tlen & ~uint64_t{63});
+        const uint64_t m0 = run_seg(local_state, local_exact_ptrs.data(), t0,
+                                    tfull, /*drain_miss=*/false);
+        if (m0 == UINT64_MAX) return fail_reset();
+        const uint64_t m1 = run_seg(local_state, local_exact_ptrs.data(), tfull,
+                                    t1, /*drain_miss=*/true);
+        if (m1 == UINT64_MAX) return fail_reset();
+        matched += m0 + m1;
+      } else {
+        const uint64_t m = run_seg(local_state, local_exact_ptrs.data(), t0, t1,
+                                   /*drain_miss=*/true);
+        if (m == UINT64_MAX) return fail_reset();
+        matched += m;
       }
-      const uint64_t m1 = run_seg(local_state, local_exact_ptrs.data(), tfull,
-                                  t1, /*drain_miss=*/true);
-      if (m1 == UINT64_MAX) {
-        if (args.miss_buf != nullptr) args.miss_buf->count = 0;
-        return UINT64_MAX;
-      }
-      matched += m0 + m1;
-    } else {
-      const uint64_t m = run_seg(local_state, local_exact_ptrs.data(), t0, t1,
-                                 /*drain_miss=*/true);
-      if (m == UINT64_MAX) {
-        if (args.miss_buf != nullptr) args.miss_buf->count = 0;
-        return UINT64_MAX;
-      }
-      matched += m;
     }
   }
   array<int64_t, kMaxReduceStageAggs> merged_cnt{};
@@ -4866,19 +4883,82 @@ uint64_t JitInt64Kernels::RunReduceStage(
       const int64_t c0 =
           AggStateLayout::LoadI64(args.state_buf, f.count_offset);
       const int64_t c1 = AggStateLayout::LoadI64(local_state, f.count_offset);
-      if (__builtin_add_overflow(c0, c1, &merged_cnt[a])) return UINT64_MAX;
+      if (__builtin_add_overflow(c0, c1, &merged_cnt[a])) return fail_reset();
     }
   }
   if (any_sum_double) {
-    try {
+    // Phase 1 (fallible, zero mutation of `dst_exact` or `args.state_buf`):
+    // stage and merge every non-wide destination into `local_exact[a]`. On
+    // `single_call`, already-wide destinations stay buffered in `k5b_out` and
+    // `usable_miss` so they never request a second Wide allocation.
+    if (single_call) {
       for (size_t a = 0; a < na; ++a) {
-        if (impl_->reduce_aggs[a].spec.kind == kSumDouble &&
-            local_exact[a].Seen()) {
-          dst_exact[a]->Merge(local_exact[a]);
+        if (impl_->reduce_aggs[a].spec.kind != kSumDouble) continue;
+        const auto& ko = k5b_out[a];
+        if ((ko.flags & ExactF64Sum::kFlagSeen) == 0) continue;
+        if ((ko.l0 | ko.l1 | ko.l2) != 0) saw_in_win_nz[a] = true;
+        if (!was_wide[a] &&
+            ExactF64Sum::TryAddWindow3(
+                &local_exact[a], static_cast<int>(w0_arr[a]), ko.l0, ko.l1,
+                ko.l2, static_cast<uint8_t>(ko.flags)) == 0) {
+          return fail_reset();
         }
       }
-    } catch (const std::bad_alloc&) {
-      return UINT64_MAX;
+      if (usable_miss != nullptr && usable_miss->count > 0) {
+        for (uint32_t i = 0; i < usable_miss->count; ++i) {
+          const uint16_t a = usable_miss->agg_idx[i];
+          const uint64_t b = usable_miss->bits[i];
+          ++miss_counts[a];
+          if (first_miss_w0[a] < 0) {
+            const uint32_t exp = static_cast<uint32_t>((b >> 52) & 0x7FFULL);
+            if (exp >= 1U && exp <= 2046U) {
+              first_miss_w0[a] =
+                  ClampK5bW0(static_cast<int32_t>((exp - 1U) >> 5));
+            }
+          }
+          if (!was_wide[a] &&
+              ExactF64Sum::TryAddBits(&local_exact[a], b, 1) == 0) {
+            return fail_reset();
+          }
+        }
+      }
+    }
+    for (size_t a = 0; a < na; ++a) {
+      if (impl_->reduce_aggs[a].spec.kind != kSumDouble || was_wide[a] ||
+          !local_exact[a].Seen() || !dst_exact[a]->Seen()) {
+        continue;
+      }
+      if (!local_exact[a].TryAddScaled(*dst_exact[a], 1)) return fail_reset();
+    }
+    // Phase 2 (infallible, zero allocation): commit already-wide destinations
+    // in place and `noexcept`-move staged non-wide destinations.
+    for (size_t a = 0; a < na; ++a) {
+      if (impl_->reduce_aggs[a].spec.kind != kSumDouble) continue;
+      if (was_wide[a]) {
+        if (single_call) {
+          const auto& ko = k5b_out[a];
+          if ((ko.flags & ExactF64Sum::kFlagSeen) != 0) {
+            [[maybe_unused]] const uint64_t ok = ExactF64Sum::TryAddWindow3(
+                dst_exact[a], static_cast<int>(w0_arr[a]), ko.l0, ko.l1, ko.l2,
+                static_cast<uint8_t>(ko.flags));
+            assert(ok != 0);
+          }
+        } else if (local_exact[a].Seen()) {
+          dst_exact[a]->Merge(local_exact[a]);
+        }
+      } else if (local_exact[a].Seen()) {
+        *dst_exact[a] = std::move(local_exact[a]);
+      }
+    }
+    if (single_call && usable_miss != nullptr && usable_miss->count > 0) {
+      for (uint32_t i = 0; i < usable_miss->count; ++i) {
+        const uint16_t a = usable_miss->agg_idx[i];
+        if (!was_wide[a]) continue;
+        [[maybe_unused]] const uint64_t ok =
+            ExactF64Sum::TryAddBits(dst_exact[a], usable_miss->bits[i], 1);
+        assert(ok != 0);
+      }
+      usable_miss->count = 0;
     }
   }
   if (args.state_buf != nullptr) {
@@ -6331,7 +6411,9 @@ K5bWindowState EmitK5bWindowStep(IrUnit& u, unsigned W, Val* bits, Val* keep,
   Val* neg = u.b.CreateICmpSLT(bits, c64(0));
   Val* s_low = u.b.CreateSelect(neg, u.b.CreateNeg(u_low), u_low);
   Val* s_high = u.b.CreateSelect(neg, u.b.CreateNeg(u_high), u_high);
-  Val* act = u.b.CreateAnd(keep, in_win);
+  // Use CreateLogicalAnd so poison in inactive/NULL `bits` lanes cannot leak
+  // into `act`, `seen`, `nnz`, or `oow` (TileView allows uninitialized NULLs).
+  Val* act = u.b.CreateLogicalAnd(keep, in_win);
   Val* new_l0 = nullptr;
   Val* new_l1 = nullptr;
   Val* new_l2 = st.l2;
@@ -6340,26 +6422,28 @@ K5bWindowState EmitK5bWindowStep(IrUnit& u, unsigned W, Val* bits, Val* keep,
     new_l1 = u.b.CreateAdd(st.l1, u.b.CreateSelect(act, s_high, c64(0)));
   } else {
     Val* is_hi = u.b.CreateICmpNE(u.b.CreateAnd(rel, c64(32)), c64(0));
-    Val* add0 = u.b.CreateSelect(u.b.CreateAnd(act, u.b.CreateNot(is_hi)),
-                                 s_low, c64(0));
+    Val* add0 = u.b.CreateSelect(
+        u.b.CreateLogicalAnd(act, u.b.CreateNot(is_hi)), s_low, c64(0));
     Val* add1 =
         u.b.CreateSelect(act, u.b.CreateSelect(is_hi, s_low, s_high), c64(0));
-    Val* add2 = u.b.CreateSelect(u.b.CreateAnd(act, is_hi), s_high, c64(0));
+    Val* add2 =
+        u.b.CreateSelect(u.b.CreateLogicalAnd(act, is_hi), s_high, c64(0));
     new_l0 = u.b.CreateAdd(st.l0, add0);
     new_l1 = u.b.CreateAdd(st.l1, add1);
     new_l2 = u.b.CreateAdd(st.l2, add2);
   }
   Val* nnz_bit = u.b.CreateICmpNE(bits, c64(0x8000000000000000ULL));
-  Val* step_oow = u.b.CreateAnd(
+  Val* step_oow = u.b.CreateLogicalAnd(
       keep, u.b.CreateAnd(u.b.CreateNot(is_zero), u.b.CreateNot(in_win)));
   Val* seen_mask =
-      split_oow ? u.b.CreateAnd(keep, u.b.CreateOr(in_win, is_zero)) : keep;
+      split_oow ? u.b.CreateLogicalAnd(keep, u.b.CreateOr(in_win, is_zero))
+                : keep;
   return {
       new_l0,
       new_l1,
       new_l2,
       u.b.CreateOr(st.seen, seen_mask),
-      u.b.CreateOr(st.nnz, u.b.CreateAnd(seen_mask, nnz_bit)),
+      u.b.CreateOr(st.nnz, u.b.CreateLogicalAnd(seen_mask, nnz_bit)),
       split_oow ? step_oow : u.b.CreateOr(st.oow, step_oow),
   };
 }
@@ -11343,6 +11427,7 @@ void CodegenBuilder::EmitStage(
     }
 
     if (is_reduce) {
+      CHECK_MSG(W <= 8U, "reduce oow_scratch holds at most 8 i64 lanes");
       using enum JitStageAggKind;
       const size_t na = reduce_aggs.size();
       auto* f64_ty = u.b.getDoubleTy();
@@ -11505,9 +11590,14 @@ void CodegenBuilder::EmitStage(
                   prog.outputs.empty()
                       ? static_cast<uint32_t>(prog.code.size() - 1U)
                       : prog.outputs[ab.root_index];
-              if (rid < proj_opts[ab.expr_index].facts.size() &&
-                  proj_opts[ab.expr_index].facts[rid].narrow_signed_bits <= 32U)
-                si.narrow_i64 = true;
+              if (rid < proj_opts[ab.expr_index].facts.size()) {
+                const auto& rf = proj_opts[ab.expr_index].facts[rid];
+                if (rf.narrow_signed_bits > 0U &&
+                    rf.narrow_signed_bits <= 32U &&
+                    rf.range_strength == FactStrength::kProven) {
+                  si.narrow_i64 = true;
+                }
+              }
             }
             zero_state.push_back(vi64(0));
             if (!si.narrow_i64) zero_state.push_back(vi64(0));
@@ -11561,7 +11651,7 @@ void CodegenBuilder::EmitStage(
                        use_opt_facts ? &proj_opts[e] : nullptr);
           Val* e_any = u.b.CreateOr(pe, pr);
           if (!is_i1_false(e_any)) {
-            Val* em = all_pass ? e_any : u.b.CreateAnd(keep_v, e_any);
+            Val* em = all_pass ? e_any : u.b.CreateLogicalAnd(keep_v, e_any);
             st[0] = set_vflag_if(st[0], em, kErrBit);
           }
         }
@@ -11574,8 +11664,9 @@ void CodegenBuilder::EmitStage(
                   u.ptr, offsetof(ReduceDesc, dnulls) + a * sizeof(void*));
               vnull = load_bm_slice_at(bm, lane_base);
             }
-            Val* act = all_pass ? u.b.CreateNot(vnull)
-                                : u.b.CreateAnd(keep_v, u.b.CreateNot(vnull));
+            Val* act = all_pass
+                           ? u.b.CreateNot(vnull)
+                           : u.b.CreateLogicalAnd(keep_v, u.b.CreateNot(vnull));
             if (ab.spec.kind == kCountExpr) return {nullptr, act};
             Val* dv = load_rdesc(
                 u.ptr, offsetof(ReduceDesc, dvals) + a * sizeof(void*));
@@ -11590,9 +11681,9 @@ void CodegenBuilder::EmitStage(
                   ? static_cast<uint32_t>(prog.code.size() - 1U)
                   : prog.outputs[ab.root_index];
           const auto& rv = evals[ab.expr_index][rid].value;
-          Val* act = all_pass
-                         ? u.b.CreateNot(rv.is_null)
-                         : u.b.CreateAnd(keep_v, u.b.CreateNot(rv.is_null));
+          Val* act = all_pass ? u.b.CreateNot(rv.is_null)
+                              : u.b.CreateLogicalAnd(keep_v,
+                                                     u.b.CreateNot(rv.is_null));
           return {ab.spec.kind == kCountExpr ? nullptr : as_i64(rv), act};
         };
         for (size_t a = 0; a < na; ++a) {
@@ -11631,7 +11722,8 @@ void CodegenBuilder::EmitStage(
               Val* cmp = ab.spec.kind == kMinInt64
                              ? u.b.CreateICmpSLT(bits_v, acc)
                              : u.b.CreateICmpSGT(bits_v, acc);
-              st[idx] = u.b.CreateSelect(u.b.CreateAnd(act, cmp), bits_v, acc);
+              st[idx] =
+                  u.b.CreateSelect(u.b.CreateLogicalAnd(act, cmp), bits_v, acc);
               if (si.needs_cnt)
                 add_packed_cnt(st, si.cnt_ord, popcnt_mask(act));
               if (si.needs_seen) st[0] = set_vflag_if(st[0], act, seen_bit(a));
@@ -11640,13 +11732,14 @@ void CodegenBuilder::EmitStage(
             case kMinDouble:
             case kMaxDouble: {
               Val* fv = u.b.CreateBitCast(bits_v, vf64);
-              Val* uno = u.b.CreateAnd(act, u.b.CreateFCmpUNO(fv, fv));
+              Val* uno = u.b.CreateLogicalAnd(act, u.b.CreateFCmpUNO(fv, fv));
               st[0] = set_vflag_if(st[0], uno, kErrBit);
               Val* acc = st[idx];
               Val* cmp = ab.spec.kind == kMinDouble
                              ? u.b.CreateFCmpOLT(fv, acc)
                              : u.b.CreateFCmpOGT(fv, acc);
-              st[idx] = u.b.CreateSelect(u.b.CreateAnd(act, cmp), fv, acc);
+              st[idx] =
+                  u.b.CreateSelect(u.b.CreateLogicalAnd(act, cmp), fv, acc);
               if (si.needs_cnt)
                 add_packed_cnt(st, si.cnt_ord, popcnt_mask(act));
               if (si.needs_seen) st[0] = set_vflag_if(st[0], act, seen_bit(a));
@@ -11708,9 +11801,9 @@ void CodegenBuilder::EmitStage(
                         off, /*all_nn=*/false, &verr, &vrep,
                         use_opt_facts ? &filter_opt : nullptr);
                     const auto& t = vals.back().value;
-                    Val* kv =
-                        u.b.CreateAnd(u.b.CreateNot(t.is_null),
-                                      u.b.CreateICmpNE(as_i64(t), vi64(0)));
+                    Val* kv = u.b.CreateLogicalAnd(
+                        u.b.CreateNot(t.is_null),
+                        u.b.CreateICmpNE(as_i64(t), vi64(0)));
                     Val* e_any = u.b.CreateOr(verr, vrep);
                     Val* fe = is_i1_false(e_any)
                                   ? static_cast<Val*>(fs[1])
@@ -11920,7 +12013,8 @@ void CodegenBuilder::EmitStage(
             Val* pv = r_load(u.i64, r_byte(st_ptr, f.value_offset));
             Val* cmp =
                 ab.spec.kind == kMinInt64 ? u.Slt(cur, pv) : u.Sgt(cur, pv);
-            Val* take = u.And(any_v, u.Or(u.Not(pne), cmp));
+            Val* take = u.b.CreateLogicalAnd(
+                any_v, u.b.CreateLogicalOr(u.Not(pne), cmp));
             r_store(u.Sel(take, cur, pv), r_byte(st_ptr, f.value_offset));
             commit_meta(any_v, false);
             break;
@@ -11942,7 +12036,8 @@ void CodegenBuilder::EmitStage(
             Val* pf = u.b.CreateBitCast(pbits, f64_ty);
             Val* cmp = ab.spec.kind == kMinDouble ? u.b.CreateFCmpOLT(cur, pf)
                                                   : u.b.CreateFCmpOGT(cur, pf);
-            Val* take = u.And(any_v, u.Or(u.Not(pne), cmp));
+            Val* take = u.b.CreateLogicalAnd(
+                any_v, u.b.CreateLogicalOr(u.Not(pne), cmp));
             r_store(u.Sel(take, u.b.CreateBitCast(cur, u.i64), pbits),
                     r_byte(st_ptr, f.value_offset));
             commit_meta(any_v, false);
@@ -12617,7 +12712,8 @@ void CodegenBuilder::EmitStage(
                   *programs[e], bindings[e].cols, bindings[e].literals,
                   bindings[e].derived, bindings[e].num_lit_slots, lane,
                   precomputed[e], {}, nullptr, nullptr, {}, {}, nullptr, &pe,
-                  true, false, use_opt_facts ? &proj_opts[e] : nullptr);
+                  /*dense_inbounds=*/false, false,
+                  use_opt_facts ? &proj_opts[e] : nullptr);
               cur[0] = set_flag_if(cur[0], pe, kErrBit);
             }
             for (size_t a = 0; a < na; ++a) {
@@ -12677,7 +12773,8 @@ void CodegenBuilder::EmitStage(
                 case kMaxInt64: {
                   Val* cmp = ab.spec.kind == kMinInt64 ? u.Slt(sbits, cur[k])
                                                        : u.Sgt(sbits, cur[k]);
-                  cur[k] = u.Sel(u.And(valid, cmp), sbits, cur[k]);
+                  cur[k] =
+                      u.Sel(u.b.CreateLogicalAnd(valid, cmp), sbits, cur[k]);
                   if (si.needs_cnt) add_packed_cnt(cur, si.cnt_ord, valid);
                   if (si.needs_seen)
                     cur[0] = set_flag_if(cur[0], valid, seen_bit(a));
@@ -12687,11 +12784,13 @@ void CodegenBuilder::EmitStage(
                 case kMaxDouble: {
                   Val* fv = u.b.CreateBitCast(sbits, f64_ty);
                   cur[0] = set_flag_if(
-                      cur[0], u.And(valid, u.b.CreateFCmpUNO(fv, fv)), kErrBit);
+                      cur[0],
+                      u.b.CreateLogicalAnd(valid, u.b.CreateFCmpUNO(fv, fv)),
+                      kErrBit);
                   Val* cmp = ab.spec.kind == kMinDouble
                                  ? u.b.CreateFCmpOLT(fv, cur[k])
                                  : u.b.CreateFCmpOGT(fv, cur[k]);
-                  cur[k] = u.Sel(u.And(valid, cmp), fv, cur[k]);
+                  cur[k] = u.Sel(u.b.CreateLogicalAnd(valid, cmp), fv, cur[k]);
                   if (si.needs_cnt) add_packed_cnt(cur, si.cnt_ord, valid);
                   if (si.needs_seen)
                     cur[0] = set_flag_if(cur[0], valid, seen_bit(a));
@@ -12761,11 +12860,12 @@ void CodegenBuilder::EmitStage(
           auto fv =
               evaluate(*filter, filter_cols, filter_literals, filter_derived,
                        filter_num_lit_slots, lane, filter_cache, {}, nullptr,
-                       nullptr, {}, {}, nullptr, &fe, true, false,
-                       use_opt_facts ? &filter_opt : nullptr);
+                       nullptr, {}, {}, nullptr, &fe, /*dense_inbounds=*/false,
+                       false, use_opt_facts ? &filter_opt : nullptr);
           const auto& t = fv.back().value;
-          Val* keep =
-              u.And(u.Not(fe), u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0))));
+          Val* keep = u.b.CreateLogicalAnd(
+              u.Not(fe),
+              u.b.CreateLogicalAnd(u.Not(t.is_null), u.Ne(t.bits, u.I64(0))));
           vector<Val*> st_e(st.begin(), st.end());
           st_e[0] = set_flag_if(st_e[0], fe, kErrBit);
           BB* pre = u.b.GetInsertBlock();
@@ -12913,9 +13013,10 @@ void CodegenBuilder::EmitStage(
           Val* pv = r_load(u.i64, r_byte(st_ptr, f.value_offset));
           Val* cmp = ab.spec.kind == kMinInt64 ? u.Slt(row_res[si.s0], pv)
                                                : u.Sgt(row_res[si.s0], pv);
-          r_store(
-              u.Sel(u.And(any_v, u.Or(u.Not(pne()), cmp)), row_res[si.s0], pv),
-              r_byte(st_ptr, f.value_offset));
+          r_store(u.Sel(u.b.CreateLogicalAnd(
+                            any_v, u.b.CreateLogicalOr(u.Not(pne()), cmp)),
+                        row_res[si.s0], pv),
+                  r_byte(st_ptr, f.value_offset));
           commit_meta(any_v, false);
           break;
         }
@@ -12927,7 +13028,8 @@ void CodegenBuilder::EmitStage(
           Val* cmp = ab.spec.kind == kMinDouble
                          ? u.b.CreateFCmpOLT(row_res[si.s0], pf)
                          : u.b.CreateFCmpOGT(row_res[si.s0], pf);
-          r_store(u.Sel(u.And(any_v, u.Or(u.Not(pne()), cmp)),
+          r_store(u.Sel(u.b.CreateLogicalAnd(
+                            any_v, u.b.CreateLogicalOr(u.Not(pne()), cmp)),
                         u.b.CreateBitCast(row_res[si.s0], u.i64), pb),
                   r_byte(st_ptr, f.value_offset));
           commit_meta(any_v, false);
@@ -13010,7 +13112,7 @@ void CodegenBuilder::EmitStage(
         alias_bases.emplace(b.nulls, AliasTag{b.null_scope, b.null_noalias});
     }
     if (logical_rows_arg) alias_bases.emplace(logical_rows_arg, rows_alias);
-    TagUntaggedMemOps(fn, alias_bases, reduce_state_alias);
+    TagUntaggedMemOps(fn, alias_bases);
   }
   if (simd_width >= 2U && !is_single_gen) {
     jit_detail::DisableFnLoopVectorization(*fn);

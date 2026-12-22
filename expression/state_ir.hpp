@@ -74,9 +74,8 @@ struct StageAggBinding {
 // spill buffer for K5b (K13/L11). Never flushed until after the tile's SQL
 // error barrier passes, keeping state intact on error/replay.
 struct ExactF64MissBuf {
-  uint64_t* bits{nullptr};       // raw IEEE-754 bit patterns
-  uint16_t* agg_idx{nullptr};    // owning aggregate ordinal in [0, na)
-  uint32_t* group_idx{nullptr};  // nullptr when ng == 0
+  uint64_t* bits{nullptr};     // raw IEEE-754 bit patterns
+  uint16_t* agg_idx{nullptr};  // owning aggregate ordinal in [0, na)
   uint32_t capacity{0};
   uint32_t count{0};
 };
