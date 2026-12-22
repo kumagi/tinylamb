@@ -779,6 +779,7 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
   if (check_unique) {
     for (const slot_t bc : bcols) {
       if (bc >= bschema.ColumnCount() ||
+          bschema.GetColumn(bc).Type() == ValueType::kDouble ||
           CollationOf(bschema.GetColumn(bc).GetCollation()) ==
               Collation::kCaseInsensitive) {
         check_unique = false;

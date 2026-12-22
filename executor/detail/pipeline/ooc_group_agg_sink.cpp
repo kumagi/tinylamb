@@ -5660,7 +5660,7 @@ Status OocGroupAggSink::TryActivateGroupJoin(PipelineContext* /*ctx*/,
       group_join_build_cols_.size() != group_keys_.size() ||
       !jc.HasUniqueBuildKeys() || bn == 0 ||
       bn >= std::numeric_limits<uint32_t>::max() ||
-      (group_join_allow_null_pad_ && jc.build_has_null_key)) {
+      (!group_join_is_inner_ && jc.build_has_null_key)) {
     return Status::kSuccess;
   }
   const size_t domain = bn + (group_join_allow_null_pad_ ? 1U : 0U);

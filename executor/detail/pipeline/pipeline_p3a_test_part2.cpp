@@ -3710,6 +3710,53 @@ TEST(PipelineP3aTest,
     EXPECT_EQ(fast, 0U);
     ASSERT_EQ(out.size(), 2U);
   }
+
+  // 10. Build-preserved LEFT OUTER with duplicate NULL build keys fails closed
+  //     and merges into a single NULL group.
+  {
+    uint64_t fast = 0;
+    auto out = run_case(JoinKind::kLeftOuter, true, dim_sc, fact_sc, {0}, {0},
+                        {Row({Value()}), Row({Value()})},
+                        {Row({Value(int64_t{1}), Value(int64_t{10})})},
+                        {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
+                        size_t{8} << 20, nullptr, nullptr, &fast, nullptr);
+    EXPECT_EQ(fast, 0U);
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_TRUE(out[0][0].IsNull());
+    EXPECT_EQ(out[0][1], Value(int64_t{2}));
+    EXPECT_EQ(out[0][2], Value(int64_t{0}));
+    EXPECT_TRUE(out[0][3].IsNull());
+  }
+
+  // 11. Composite (INT64, DOUBLE) build with -0.0 and +0.0 fails closed on
+  //     uniqueness and merges into one group.
+  {
+    const Schema dd_sc("dd", {Column("k1", ValueType::kInt64),
+                              Column("k2", ValueType::kDouble)});
+    const Schema ff_sc("ff", {Column("p1", ValueType::kInt64),
+                              Column("p2", ValueType::kDouble),
+                              Column("v", ValueType::kInt64)});
+    const Schema da_sc(
+        "da",
+        {Column("k1", ValueType::kInt64), Column("k2", ValueType::kDouble),
+         Column("cnt", ValueType::kInt64), Column("s", ValueType::kInt64)});
+    uint64_t fast = 0;
+    auto out = run_case(
+        JoinKind::kInner, true, dd_sc, ff_sc, {0, 1}, {0, 1},
+        {Row({Value(int64_t{1}), Value(-0.0)}),
+         Row({Value(int64_t{1}), Value(0.0)})},
+        {Row({Value(int64_t{1}), Value(0.0), Value(int64_t{10})})},
+        {ColumnValueExp("k1"), ColumnValueExp("k2")}, {0, 1},
+        {AggregateExpressionExp(AggregationType::kCount, nullptr),
+         AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        da_sc, 1, size_t{8} << 20, nullptr, nullptr, &fast, nullptr);
+    EXPECT_EQ(fast, 0U);
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out[0][0], Value(int64_t{1}));
+    EXPECT_EQ(out[0][1].value.double_value, 0.0);
+    EXPECT_EQ(out[0][2], Value(int64_t{2}));
+    EXPECT_EQ(out[0][3], Value(int64_t{20}));
+  }
 }
 
 }  // namespace
