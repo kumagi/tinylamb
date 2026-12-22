@@ -2671,28 +2671,66 @@ std::string PhysicalProperties::Key() const {
       k.push_back(c);
     }
   };
+  const auto canon_coll = [](std::string_view s) -> std::string_view {
+    if (s.empty()) {
+      return {};
+    }
+    if (const auto parsed = CollationOfSpec(s)) {
+      return *parsed == Collation::kBinary ? std::string_view{}
+                                           : CollationName(*parsed);
+    }
+    // Preserve unknown/locale strings (e.g. "en_US") verbatim.
+    return s;
+  };
   k += wait_for_write_intent ? "|wait:1" : "|wait:0";
+  const std::string_view fallback_coll = canon_coll(collation);
+  std::string_view summary_coll =
+      ordering.empty() ? fallback_coll : std::string_view{};
   for (size_t i = 0; i < ordering.size(); ++i) {
-    k += '|';
+    // Prefix ordering entries with "|o:" so a column named "col" (or any other
+    // tag name) can never collide with "|col:<collation>" etc.
+    k += "|o:";
     if (!ordering[i].schema.empty()) {
       esc(ordering[i].schema);
       k += '.';
     }
     esc(ordering[i].name);
-    const bool has_nf = i < sort_nulls_first.size();
-    const auto nf = has_nf ? sort_nulls_first[i] : std::nullopt;
+    const bool asc = i >= sort_ascending.size() || sort_ascending[i];
+    // Canonicalize missing / nullopt / explicit SQL-default NULLS placement
+    // (ASC -> NULLS FIRST, DESC -> NULLS LAST) to one memo key.
+    const bool nf =
+        (i < sort_nulls_first.size() && sort_nulls_first[i].has_value())
+            ? *sort_nulls_first[i]
+            : asc;
     k += ':';
-    k += i >= sort_ascending.size() || sort_ascending[i] ? 'a' : 'd';
-    k += has_nf ? ':' : '=';
-    k += nf.has_value() ? (*nf ? 'f' : 'l') : '?';
-    if (i < sort_collations.size() && !sort_collations[i].empty()) {
+    k += asc ? 'a' : 'd';
+    k += ':';
+    k += nf ? 'f' : 'l';
+    // Match SatisfiesOrderingCollation: an explicit sort_collations[i] (even
+    // "") overrides `collation`; only missing entries fall back to `collation`.
+    const std::string_view kc = i < sort_collations.size()
+                                    ? canon_coll(sort_collations[i])
+                                    : fallback_coll;
+    if (!kc.empty()) {
       k += ':';
-      esc(sort_collations[i]);
+      esc(kc);
+      if (summary_coll.empty()) {
+        summary_coll = kc;
+      }
     }
   }
-  if (!collation.empty()) {
+  for (size_t i = ordering.size(); i < sort_collations.size(); ++i) {
+    if (const std::string_view kc = canon_coll(sort_collations[i]);
+        !kc.empty()) {
+      k += "|sc:";
+      AppendInteger(k, i);
+      k += ':';
+      esc(kc);
+    }
+  }
+  if (!summary_coll.empty()) {
     k += "|col:";
-    esc(collation);
+    esc(summary_coll);
   }
   if (ordering_required) {
     k += "|ordreq:1";

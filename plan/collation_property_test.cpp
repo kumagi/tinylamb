@@ -505,4 +505,34 @@ TEST(CollationPropertyTest, FullScanAndPinnedIndexScanOrderCollation) {
   db->DeleteAll();
 }
 
+TEST(CollationPropertyTest, KeyCanonicalizesBinaryAndAvoidsColTagCollision) {
+  PhysicalProperties empty_coll;
+  empty_coll.ordering = {ColumnName("name")};
+  PhysicalProperties bin_coll = empty_coll;
+  bin_coll.collation = "binary";
+  PhysicalProperties bin_per_key = empty_coll;
+  bin_per_key.sort_collations = {"BINARY"};
+
+  EXPECT_EQ(empty_coll.Key(), bin_coll.Key());
+  EXPECT_EQ(empty_coll.Key(), bin_per_key.Key());
+
+  PhysicalProperties ci_summary = empty_coll;
+  ci_summary.collation = "und:ci";
+  PhysicalProperties ci_per_key = empty_coll;
+  ci_per_key.sort_collations = {"UND:CI"};
+  EXPECT_EQ(ci_summary.Key(), ci_per_key.Key());
+  EXPECT_NE(ci_summary.Key(), empty_coll.Key());
+
+  // Ordering on a column literally named "col" must never collide with the
+  // `|col:<collation>` tag of an unordered property.
+  PhysicalProperties ord_col;
+  ord_col.ordering = {ColumnName("col")};
+  PhysicalProperties unord_coll;
+  unord_coll.collation = "a:f";
+  PhysicalProperties unord_coll_eq;
+  unord_coll_eq.collation = "a=?";
+  EXPECT_NE(ord_col.Key(), unord_coll.Key());
+  EXPECT_NE(ord_col.Key(), unord_coll_eq.Key());
+}
+
 }  // namespace tinylamb::cascades

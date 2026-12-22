@@ -794,13 +794,26 @@ TEST(CascadesTest, PhysicalPropertiesKeyIncludesNullPlacement) {
   base.sort_ascending = {true};
   base.sort_nulls_first = {std::nullopt};
 
+  PhysicalProperties explicit_first = base;
+  explicit_first.sort_nulls_first = {std::optional<bool>(true)};
   PhysicalProperties explicit_last = base;
   explicit_last.sort_nulls_first = {std::optional<bool>(false)};
   PhysicalProperties missing = base;
   missing.sort_nulls_first.clear();
 
+  EXPECT_EQ(base.Key(), explicit_first.Key());
+  EXPECT_EQ(base.Key(), missing.Key());
   EXPECT_NE(base.Key(), explicit_last.Key());
-  EXPECT_NE(base.Key(), missing.Key());
+
+  PhysicalProperties desc_missing;
+  desc_missing.ordering = {ColumnName("a", "k")};
+  desc_missing.sort_ascending = {false};
+  PhysicalProperties desc_last = desc_missing;
+  desc_last.sort_nulls_first = {std::optional<bool>(false)};
+  PhysicalProperties desc_first = desc_missing;
+  desc_first.sort_nulls_first = {std::optional<bool>(true)};
+  EXPECT_EQ(desc_missing.Key(), desc_last.Key());
+  EXPECT_NE(desc_missing.Key(), desc_first.Key());
 }
 
 TEST(CascadesTest, PhysicalPropertiesKeysKeepColumnComponentsDistinct) {
