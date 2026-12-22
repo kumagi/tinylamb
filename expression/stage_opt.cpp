@@ -13,11 +13,13 @@
 #include <optional>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/hash.hpp"
 #include "common/value_type.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/exact_sum.hpp"
@@ -523,10 +525,315 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
     }
   };
 
+  // E14: bounded-depth path-sensitive IntRange / NullState / != refinements
+  // along `kMask` edges. Strictly per-mask (never leaks across joins) and
+  // tracks per-refinement FactStrength so kGuarded facts are never laundered
+  // into kProven.
+  struct MaskRefine {
+    uint32_t ssa_id{UINT32_MAX};
+    IntRange ir{IntRange::Full()};
+    FactStrength ir_s{FactStrength::kNone};
+    NullState ns{NullState::kMayNull};
+    FactStrength ns_s{FactStrength::kNone};
+    int64_t ne_val{0};
+    FactStrength ne_s{FactStrength::kNone};
+  };
+  struct MaskRefineList {
+    std::array<MaskRefine, 2> items{};
+    uint8_t count{0};
+  };
+  std::vector<MaskRefineList> mask_refines;
+  if (!program.masks.empty()) mask_refines.resize(n);
+  bool any_mask_refine = false;
+
+  auto fact_at = [&](uint32_t id, uint32_t m,
+                     FactStrength* nonzero_s_out = nullptr) -> ScalarInstFacts {
+    if (nonzero_s_out != nullptr) *nonzero_s_out = FactStrength::kNone;
+    ScalarInstFacts out = result.facts[id];
+    if (!any_mask_refine || m == LambScalar::kRootMask) return out;
+    constexpr unsigned kMaxRefineDepth = 16;
+    uint32_t cur = m;
+    for (unsigned depth = 0;
+         cur != LambScalar::kRootMask && depth < kMaxRefineDepth; ++depth) {
+      const MaskRefineList& list = mask_refines[cur - 1U];
+      for (uint8_t k = 0; k < list.count; ++k) {
+        const MaskRefine& r = list.items[k];
+        if (r.ssa_id != id) continue;
+        if (r.ns_s != FactStrength::kNone && r.ns != NullState::kMayNull) {
+          if (out.null_state == NullState::kMayNull) {
+            set_null(out, r.ns, r.ns_s);
+          } else if (out.null_state == r.ns) {
+            out.null_strength = JoinFactStrength(out.null_strength, r.ns_s);
+          } else {
+            out.int_range = IntRange::Empty();
+            out.range_strength = MeetFactStrength(out.null_strength, r.ns_s);
+          }
+        }
+        if (r.ir_s != FactStrength::kNone) {
+          const IntRange inter = IntRange::Intersect(out.int_range, r.ir);
+          const FactStrength met = MeetFactStrength(out.range_strength, r.ir_s);
+          if (inter == r.ir && inter == out.int_range) {
+            out.range_strength = JoinFactStrength(out.range_strength, r.ir_s);
+          } else if (inter == r.ir) {
+            out.range_strength = JoinFactStrength(met, r.ir_s);
+          } else if (inter != out.int_range) {
+            out.range_strength = met;
+          }
+          out.int_range = inter;
+        }
+        if (r.ne_s != FactStrength::kNone) {
+          if (r.ne_val == 0 && nonzero_s_out != nullptr) {
+            *nonzero_s_out = JoinFactStrength(*nonzero_s_out, r.ne_s);
+          }
+          if (!out.int_range.is_empty) {
+            if (out.int_range.lo == r.ne_val && out.int_range.hi == r.ne_val) {
+              out.int_range = IntRange::Empty();
+              out.range_strength = MeetFactStrength(out.range_strength, r.ne_s);
+            } else if (out.int_range.lo == r.ne_val) {
+              out.int_range = IntRange::Bounded(r.ne_val + 1, out.int_range.hi);
+              out.range_strength = MeetFactStrength(out.range_strength, r.ne_s);
+            } else if (out.int_range.hi == r.ne_val) {
+              out.int_range = IntRange::Bounded(out.int_range.lo, r.ne_val - 1);
+              out.range_strength = MeetFactStrength(out.range_strength, r.ne_s);
+            }
+          }
+        }
+      }
+      cur = program.MaskOf(cur - 1U);
+    }
+    if (out.null_state == NullState::kAlwaysNull && !out.int_range.is_empty) {
+      out.int_range = IntRange::Empty();
+      out.range_strength = out.null_strength;
+    }
+    if (program.code[id].type == ValueType::kInt64 && !out.int_range.is_empty &&
+        out.int_range.IsBoolCanonical()) {
+      out.bool_canonical =
+          JoinFactStrength(out.bool_canonical, out.range_strength);
+    }
+    return out;
+  };
+  auto record_mask_refine = [&](size_t mask_idx, const Inst& minst) {
+    if (mask_refines.empty()) return;
+    MaskRefineList& dst = mask_refines[mask_idx];
+    auto push = [&](const MaskRefine& mr) {
+      if (dst.count >= dst.items.size()) return;
+      if (LambScalar::IsLiteralLeaf(program.code[mr.ssa_id].kind)) return;
+      if (mr.ir_s == FactStrength::kNone && mr.ns_s == FactStrength::kNone &&
+          mr.ne_s == FactStrength::kNone) {
+        return;
+      }
+      dst.items[dst.count++] = mr;
+      any_mask_refine = true;
+    };
+    const MaskOp mop = minst.GetMaskOp();
+    const uint32_t parent_m = program.MaskOf(mask_idx);
+    if (mop == MaskOp::kIsNull) {
+      MaskRefine mr;
+      mr.ssa_id = minst.lhs;
+      mr.ns = NullState::kAlwaysNull;
+      mr.ns_s = FactStrength::kProven;
+      mr.ir = IntRange::Empty();
+      mr.ir_s = FactStrength::kProven;
+      push(mr);
+      return;
+    }
+    bool want_true = false;
+    bool allow_null = false;
+    if (mop == MaskOp::kIsTrue) {
+      want_true = true;
+      allow_null = false;
+    } else if (mop == MaskOp::kAndRight) {
+      want_true = true;
+      allow_null = true;
+    } else if (mop == MaskOp::kIsNotTrue || mop == MaskOp::kOrRight) {
+      want_true = false;
+      allow_null = true;
+    } else {
+      return;
+    }
+    uint32_t pid = minst.lhs;
+    while (program.code[pid].kind == Kind::kUnary &&
+           program.code[pid].unary == UnaryOperation::kNot) {
+      want_true = !want_true;
+      pid = program.code[pid].lhs;
+    }
+    const Inst& pi = program.code[pid];
+    if (pi.kind == Kind::kUnary && (pi.unary == UnaryOperation::kIsNull ||
+                                    pi.unary == UnaryOperation::kIsNotNull)) {
+      // IS [NOT] NULL is never NULL, so nullability holds even when allow_null.
+      const bool is_null_res =
+          (pi.unary == UnaryOperation::kIsNull) == want_true;
+      MaskRefine mr;
+      mr.ssa_id = pi.lhs;
+      mr.ns = is_null_res ? NullState::kAlwaysNull : NullState::kNotNull;
+      mr.ns_s = FactStrength::kProven;
+      if (is_null_res) {
+        mr.ir = IntRange::Empty();
+        mr.ir_s = FactStrength::kProven;
+      }
+      push(mr);
+      return;
+    }
+    if (pi.kind == Kind::kInRange && want_true) {
+      MaskRefine mr;
+      mr.ssa_id = pi.lhs;
+      if (!allow_null) {
+        mr.ns = NullState::kNotNull;
+        mr.ns_s = FactStrength::kProven;
+      }
+      IntRange r = IntRange::Full();
+      const uint8_t flags = pi.InRangeFlags();
+      const Inst& li = program.code[program.InRangeLo(pid)];
+      const Inst& hi = program.code[program.InRangeHi(pid)];
+      if (li.kind == Kind::kImm) {
+        const int64_t lv = program.imm_words[li.lhs];
+        if ((flags & LambScalar::kInRangeLoInclusive) != 0) {
+          r = IntRange::Intersect(r, IntRange::Bounded(lv, IntRange::kMax));
+        } else {
+          r = lv == IntRange::kMax
+                  ? IntRange::Empty()
+                  : IntRange::Intersect(
+                        r, IntRange::Bounded(lv + 1, IntRange::kMax));
+        }
+      }
+      if (hi.kind == Kind::kImm) {
+        const int64_t hv = program.imm_words[hi.lhs];
+        if ((flags & LambScalar::kInRangeHiInclusive) != 0) {
+          r = IntRange::Intersect(r, IntRange::Bounded(IntRange::kMin, hv));
+        } else {
+          r = hv == IntRange::kMin
+                  ? IntRange::Empty()
+                  : IntRange::Intersect(
+                        r, IntRange::Bounded(IntRange::kMin, hv - 1));
+        }
+      }
+      if (!r.IsFull()) {
+        mr.ir = r;
+        mr.ir_s = FactStrength::kProven;
+      }
+      push(mr);
+      return;
+    }
+    if (pi.kind != Kind::kBinary || !IsComparison(pi.op)) return;
+    const Inst& ai = program.code[pi.lhs];
+    const Inst& bi = program.code[pi.rhs];
+    if (ai.type != bi.type || !IsIntegerLike(ai.type) ||
+        LambScalar::Predicate(ai) || LambScalar::Predicate(bi)) {
+      return;
+    }
+    auto negate_cmp = [](BinaryOperation op) noexcept {
+      using enum BinaryOperation;
+      switch (op) {
+        case kEquals:
+          return kNotEquals;
+        case kNotEquals:
+          return kEquals;
+        case kLessThan:
+          return kGreaterThanEquals;
+        case kLessThanEquals:
+          return kGreaterThan;
+        case kGreaterThan:
+          return kLessThanEquals;
+        case kGreaterThanEquals:
+          return kLessThan;
+        default:
+          return op;
+      }
+    };
+    auto flip_cmp = [](BinaryOperation op) noexcept {
+      using enum BinaryOperation;
+      switch (op) {
+        case kLessThan:
+          return kGreaterThan;
+        case kLessThanEquals:
+          return kGreaterThanEquals;
+        case kGreaterThan:
+          return kLessThan;
+        case kGreaterThanEquals:
+          return kLessThanEquals;
+        default:
+          return op;
+      }
+    };
+    auto emit_side = [&](uint32_t x, uint32_t y, BinaryOperation cmp_op) {
+      const ScalarInstFacts yf = fact_at(y, parent_m);
+      MaskRefine mr;
+      mr.ssa_id = x;
+      if (!allow_null) {
+        mr.ns = NullState::kNotNull;
+        mr.ns_s = FactStrength::kProven;
+      }
+      // When the mask allows NULL predicates (kAndRight/kOrRight/kIsNotTrue),
+      // `x cmp y` only constrains non-NULL `x` if `y` is guaranteed non-NULL.
+      FactStrength base_s = FactStrength::kNone;
+      if (!allow_null) {
+        base_s = yf.range_strength;
+      } else if (yf.null_state == NullState::kNotNull) {
+        base_s = MeetFactStrength(yf.range_strength, yf.null_strength);
+      }
+      if (base_s != FactStrength::kNone) {
+        const BinaryOperation eff = want_true ? cmp_op : negate_cmp(cmp_op);
+        const IntRange& yr = yf.int_range;
+        using enum BinaryOperation;
+        if (eff == kEquals) {
+          if (!yr.IsFull()) {
+            mr.ir = yr;
+            mr.ir_s = base_s;
+          }
+        } else if (eff == kNotEquals) {
+          if (!yr.is_empty && yr.lo == yr.hi) {
+            mr.ne_val = yr.lo;
+            mr.ne_s = base_s;
+          }
+        } else if (eff == kLessThan) {
+          mr.ir = (yr.is_empty || yr.hi == IntRange::kMin)
+                      ? IntRange::Empty()
+                      : IntRange::Bounded(IntRange::kMin, yr.hi - 1);
+          mr.ir_s = base_s;
+        } else if (eff == kLessThanEquals) {
+          if (yr.is_empty || yr.hi < IntRange::kMax) {
+            mr.ir = yr.is_empty ? IntRange::Empty()
+                                : IntRange::Bounded(IntRange::kMin, yr.hi);
+            mr.ir_s = base_s;
+          }
+        } else if (eff == kGreaterThan) {
+          mr.ir = (yr.is_empty || yr.lo == IntRange::kMax)
+                      ? IntRange::Empty()
+                      : IntRange::Bounded(yr.lo + 1, IntRange::kMax);
+          mr.ir_s = base_s;
+        } else if (eff == kGreaterThanEquals) {
+          if (yr.is_empty || yr.lo > IntRange::kMin) {
+            mr.ir = yr.is_empty ? IntRange::Empty()
+                                : IntRange::Bounded(yr.lo, IntRange::kMax);
+            mr.ir_s = base_s;
+          }
+        }
+      }
+      push(mr);
+    };
+    emit_side(pi.lhs, pi.rhs, pi.op);
+    emit_side(pi.rhs, pi.lhs, flip_cmp(pi.op));
+  };
+  auto div_nonzero_strength =
+      [](const ScalarInstFacts& lf, const ScalarInstFacts& rf,
+         FactStrength rf_nz_s) noexcept -> FactStrength {
+    if (rf_nz_s == FactStrength::kNone) return FactStrength::kNone;
+    if (lf.int_range.is_empty) return lf.range_strength;
+    if (lf.int_range.lo > IntRange::kMin) {
+      return MeetFactStrength(rf_nz_s, lf.range_strength);
+    }
+    if (!rf.int_range.Contains(-1)) {
+      return MeetFactStrength(rf_nz_s, rf.range_strength);
+    }
+    return FactStrength::kNone;
+  };
+
   // Forward pass: E1 bool_canonical, E2a-b interval & ZoneMap guard
-  // propagation, E3 (val, null, err) dataflow, E4 narrowing / InRange / pow2.
+  // propagation, E3 (val, null, err) dataflow, E4 narrowing / InRange / pow2,
+  // E14 path-sensitive kMask edge refinement.
   for (size_t i = 0; i < n; ++i) {
     const Inst& inst = program.code[i];
+    const uint32_t cur_m = program.MaskOf(i);
     ScalarInstFacts& f = result.facts[i];
     KnownBits cur_kb_p = KnownBits::Unknown();
     KnownBits cur_kb_g = KnownBits::Unknown();
@@ -546,6 +853,7 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         set_null(f, NullState::kNotNull, FactStrength::kProven);
         f.unchecked = FactStrength::kProven;
         set_err(f, ErrorState::kNever, FactStrength::kProven);
+        if (inst.kind == Kind::kMask) record_mask_refine(i, inst);
         break;
       case Kind::kNull:
         set_null(f, NullState::kAlwaysNull, FactStrength::kProven);
@@ -686,7 +994,7 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         break;
       }
       case Kind::kCheckBool: {
-        const auto& lf = result.facts[inst.lhs];
+        const ScalarInstFacts lf = fact_at(inst.lhs, cur_m);
         set_null(f, lf.null_state, lf.null_strength);
         f.bool_canonical = FactStrength::kProven;
         set_bool_range(f);
@@ -697,7 +1005,7 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         break;
       }
       case Kind::kUnary: {
-        const auto& lf = result.facts[inst.lhs];
+        const ScalarInstFacts lf = fact_at(inst.lhs, cur_m);
         const Inst& li = program.code[inst.lhs];
         using enum UnaryOperation;
         if (inst.unary == kIsNull || inst.unary == kIsNotNull) {
@@ -755,8 +1063,9 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         break;
       }
       case Kind::kBinary: {
-        const auto& lf = result.facts[inst.lhs];
-        const auto& rf = result.facts[inst.rhs];
+        FactStrength rf_nz_s = FactStrength::kNone;
+        const ScalarInstFacts lf = fact_at(inst.lhs, cur_m);
+        const ScalarInstFacts rf = fact_at(inst.rhs, cur_m, &rf_nz_s);
         const Inst& li = program.code[inst.lhs];
         const Inst& ri = program.code[inst.rhs];
         const auto [child_err, child_err_s] =
@@ -892,6 +1201,8 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           f.range_strength = f.int_range.IsFull() ? FactStrength::kProven : s;
           if (checked.overflow_free) {
             f.unchecked = s;
+          } else if (inst.op == BinaryOperation::kModulo) {
+            f.unchecked = div_nonzero_strength(lf, rf, rf_nz_s);
           }
           set_checked_err(f, child_err, child_err_s, f.unchecked);
           if (li.type == ValueType::kInt64 && ri.type == ValueType::kInt64) {
@@ -971,11 +1282,11 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         // propagate kAlwaysNull, never kNotNull.
         const OpTraits traits = GetScalarFunctionTraits(inst.builtin);
         if (traits.null_strict && inst.arity >= 1) {
-          const auto& f0 = result.facts[program.CallArg(i, 0)];
+          const ScalarInstFacts f0 = fact_at(program.CallArg(i, 0), cur_m);
           NullState ns = f0.null_state;
           FactStrength ns_s = f0.null_strength;
           for (uint8_t a = 1; a < inst.arity; ++a) {
-            const auto& af = result.facts[program.CallArg(i, a)];
+            const ScalarInstFacts af = fact_at(program.CallArg(i, a), cur_m);
             std::tie(ns, ns_s) = StrictNullWithStrength(ns, ns_s, af.null_state,
                                                         af.null_strength);
           }
@@ -998,7 +1309,7 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         if (inst.builtin == kBitCount && inst.arity == 1 &&
             inst.type == ValueType::kInt64 &&
             program.code[inst.lhs].type == ValueType::kInt64) {
-          const auto& lf = result.facts[inst.lhs];
+          const ScalarInstFacts lf = fact_at(inst.lhs, cur_m);
           set_null(f, lf.null_state, lf.null_strength);
           if (lf.null_state == NullState::kAlwaysNull) {
             f.int_range = IntRange::Empty();
@@ -1012,7 +1323,7 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           break;
         }
         if (inst.builtin == kAbs && inst.arity == 1) {
-          const auto& lf = result.facts[inst.lhs];
+          const ScalarInstFacts lf = fact_at(inst.lhs, cur_m);
           set_null(f, lf.null_state, lf.null_strength);
           if (inst.type == ValueType::kInt64) {
             const auto checked = IntRange::Abs(lf.int_range);
@@ -1035,8 +1346,9 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         }
         if ((inst.builtin == kDiv || inst.builtin == kMod) && inst.arity == 2 &&
             inst.type == ValueType::kInt64) {
-          const auto& lf = result.facts[inst.lhs];
-          const auto& rf = result.facts[inst.rhs];
+          FactStrength rf_nz_s = FactStrength::kNone;
+          const ScalarInstFacts lf = fact_at(inst.lhs, cur_m);
+          const ScalarInstFacts rf = fact_at(inst.rhs, cur_m, &rf_nz_s);
           const auto [ns, ns_s] = StrictNullWithStrength(
               lf.null_state, lf.null_strength, rf.null_state, rf.null_strength);
           set_null(f, ns, ns_s);
@@ -1050,6 +1362,8 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           f.range_strength = f.int_range.IsFull() ? FactStrength::kProven : s;
           if (checked.overflow_free) {
             f.unchecked = s;
+          } else {
+            f.unchecked = div_nonzero_strength(lf, rf, rf_nz_s);
           }
           set_checked_err(f, child_err, child_err_s, f.unchecked);
           if (auto rv = Int64ImmValue(program, inst.rhs)) {
@@ -1228,7 +1542,7 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
       }
       case Kind::kCast:
       case Kind::kPromoteNumeric: {
-        const auto& lf = result.facts[inst.lhs];
+        const ScalarInstFacts lf = fact_at(inst.lhs, cur_m);
         const Inst& li = program.code[inst.lhs];
         set_null(f, lf.null_state, lf.null_strength);
         if (meta[i].HasFatal()) {
@@ -1360,8 +1674,8 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         break;
       }
       case Kind::kNullIf: {
-        const auto& lf = result.facts[inst.lhs];
-        const auto& rf = result.facts[inst.rhs];
+        const ScalarInstFacts lf = fact_at(inst.lhs, cur_m);
+        const ScalarInstFacts rf = fact_at(inst.rhs, cur_m);
         if (lf.null_state == NullState::kAlwaysNull) {
           set_null(f, NullState::kAlwaysNull, lf.null_strength);
         } else {
@@ -1405,7 +1719,7 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         break;
       }
       case Kind::kInRange: {
-        const auto& lf = result.facts[inst.lhs];
+        const ScalarInstFacts lf = fact_at(inst.lhs, cur_m);
         set_null(f, lf.null_state, lf.null_strength);
         f.bool_canonical = FactStrength::kProven;
         set_bool_range(f);
@@ -2107,6 +2421,178 @@ StageOptStats LowerLambScalarForExec(LambScalar& program,
     program = std::move(*cand);
     stats.gvn_eliminated += ed.HashConsHits();
     stats.dce_eliminated += ed.LastDceEliminated();
+  }
+
+  // 3. E16: 1-shot hoist of identical strictly-total, non-allocating sibling-
+  //    mask instructions to their mask-tree LCA (never mixed into the shrinking
+  //    loop, and never widens fallible ops: checks `meta[i].MayError()` /
+  //    `InstMayError`, not E14-refined `unchecked`).
+  if (!program.masks.empty()) {
+    const size_t n = program.code.size();
+    const auto meta = program.Analyze();
+    auto is_hoistable = [&](uint32_t id) noexcept -> bool {
+      if (!meta[id].IsLive() || meta[id].MayError() || meta[id].HasFatal()) {
+        return false;
+      }
+      if (program.MaskOf(id) == LambScalar::kRootMask) return false;
+      const Inst& inst = program.code[id];
+      if (!LambScalar::FixedWidth(inst.type)) return false;
+      if (inst.kind != Kind::kUnary && inst.kind != Kind::kBinary &&
+          inst.kind != Kind::kInRange && inst.kind != Kind::kCaseLut &&
+          !(inst.kind == Kind::kCallBuiltin && program.IsInlineBuiltin(id))) {
+        return false;
+      }
+      bool ok = true;
+      program.ForEachOperand(id, [&](uint32_t op, LambScalar::Mask) {
+        if (!LambScalar::FixedWidth(program.code[op].type)) ok = false;
+      });
+      return ok;
+    };
+    auto hash_expr = [&](uint32_t id) noexcept -> uint64_t {
+      const Inst& inst = program.code[id];
+      uint64_t h = SplitMix64(
+          static_cast<uint64_t>(inst.kind) |
+          (static_cast<uint64_t>(inst.op) << 8U) |
+          (static_cast<uint64_t>(inst.type) << 16U) |
+          (static_cast<uint64_t>(inst.unary) << 24U) |
+          (static_cast<uint64_t>(inst.arity) << 32U) |
+          (static_cast<uint64_t>(inst.predicate_result ? 1U : 0U) << 40U) |
+          (static_cast<uint64_t>(inst.builtin) << 48U));
+      program.ForEachOperand(id, [&](uint32_t op, LambScalar::Mask) {
+        h = HashCombine64(h, SplitMix64Finalizer(op));
+      });
+      if (inst.kind == Kind::kCaseLut) {
+        const size_t wc =
+            LambScalar::CaseLutWordCount(program.imm_words[inst.rhs + 1U]);
+        for (size_t w = 0; w < wc; ++w) {
+          h = HashCombine64(h, SplitMix64Finalizer(std::bit_cast<uint64_t>(
+                                   program.imm_words[inst.rhs + w])));
+        }
+      }
+      return h;
+    };
+    auto same_expr = [&](uint32_t a, uint32_t b) noexcept -> bool {
+      const Inst& ia = program.code[a];
+      const Inst& ib = program.code[b];
+      if (ia.kind != ib.kind || ia.op != ib.op || ia.type != ib.type ||
+          ia.unary != ib.unary || ia.builtin != ib.builtin ||
+          ia.arity != ib.arity || ia.predicate_result != ib.predicate_result ||
+          ia.lhs != ib.lhs) {
+        return false;
+      }
+      if (ia.kind == Kind::kBinary) return ia.rhs == ib.rhs;
+      if (ia.kind == Kind::kInRange) {
+        return program.InRangeLo(a) == program.InRangeLo(b) &&
+               program.InRangeHi(a) == program.InRangeHi(b);
+      }
+      if (ia.kind == Kind::kCallBuiltin) {
+        for (uint8_t k = 1; k < ia.arity; ++k) {
+          if (program.CallArg(a, k) != program.CallArg(b, k)) return false;
+        }
+        return true;
+      }
+      if (ia.kind == Kind::kCaseLut) {
+        const size_t wc =
+            LambScalar::CaseLutWordCount(program.imm_words[ia.rhs + 1U]);
+        if (LambScalar::CaseLutWordCount(program.imm_words[ib.rhs + 1U]) !=
+            wc) {
+          return false;
+        }
+        for (size_t w = 0; w < wc; ++w) {
+          if (program.imm_words[ia.rhs + w] != program.imm_words[ib.rhs + w]) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    auto mask_lca = [&](uint32_t m1, uint32_t m2) noexcept -> uint32_t {
+      uint32_t cur = m1;
+      while (cur != LambScalar::kRootMask &&
+             !SafeMaskDominates(program, meta, cur, m2)) {
+        cur = program.MaskOf(cur - 1U);
+      }
+      return cur;
+    };
+    std::unordered_map<uint64_t, std::vector<uint32_t>> buckets;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (is_hoistable(i)) buckets[hash_expr(i)].push_back(i);
+    }
+    bool has_dup = false;
+    for (const auto& [_, ids] : buckets) {
+      if (ids.size() >= 2U) {
+        has_dup = true;
+        break;
+      }
+    }
+    if (has_dup) {
+      auto ed_opt = ScalarEditor::FromProgram(
+          program, ed_opts, /*preserve_implicit_root_inst=*/false);
+      if (ed_opt && ed_opt->NodeCount() == n && ed_opt->HashConsHits() == 0 &&
+          ed_opt->LastDceEliminated() == 0) {
+        ScalarEditor& ed = *ed_opt;
+        bool hoisted_any = false;
+        std::vector<uint32_t> call_args;
+        // Iterate in deterministic instruction order (never hash-bucket order).
+        for (uint32_t i = 0; i < n; ++i) {
+          if (!is_hoistable(i) || ed.IsForwarded(i)) continue;
+          const auto it = buckets.find(hash_expr(i));
+          if (it == buckets.end() || it->second.size() < 2U) continue;
+          std::vector<uint32_t> group;
+          group.push_back(i);
+          uint32_t lca = program.MaskOf(i);
+          for (const uint32_t j : it->second) {
+            if (j <= i || ed.IsForwarded(j) || !same_expr(i, j)) continue;
+            const uint32_t mj = program.MaskOf(j);
+            if (SafeMaskDominates(program, meta, lca, mj) ||
+                SafeMaskDominates(program, meta, mj, lca)) {
+              continue;
+            }
+            const uint32_t cand_lca = mask_lca(lca, mj);
+            bool ops_dom = true;
+            program.ForEachOperand(i, [&](uint32_t op, LambScalar::Mask) {
+              if (!SafeMaskDominates(program, meta, program.MaskOf(op),
+                                     cand_lca)) {
+                ops_dom = false;
+              }
+            });
+            if (!ops_dom) continue;
+            lca = cand_lca;
+            group.push_back(j);
+          }
+          if (group.size() < 2U) continue;
+          const Inst& inst = program.code[i];
+          uint32_t hid = ScalarEditor::kInvalidId;
+          if (inst.kind == Kind::kUnary) {
+            hid = ed.AddUnary(inst.unary, inst.lhs, inst.type, lca);
+          } else if (inst.kind == Kind::kBinary) {
+            hid = ed.AddBinary(inst.op, inst.lhs, inst.rhs, inst.type, lca);
+          } else if (inst.kind == Kind::kInRange) {
+            hid = ed.AddInRange(inst.lhs, program.InRangeLo(i),
+                                program.InRangeHi(i), inst.InRangeFlags(), lca);
+          } else if (inst.kind == Kind::kCaseLut) {
+            hid = ed.AddCaseLut(inst.lhs, program.DecodeCaseLut(inst), lca);
+          } else if (inst.kind == Kind::kCallBuiltin) {
+            call_args.clear();
+            for (uint8_t k = 0; k < inst.arity; ++k) {
+              call_args.push_back(program.CallArg(i, k));
+            }
+            hid = ed.AddCall(inst.builtin, call_args, inst.type, lca);
+          }
+          if (hid == ScalarEditor::kInvalidId) continue;
+          for (const uint32_t g : group) {
+            if (ed.ReplaceAllUsesWith(g, hid)) hoisted_any = true;
+          }
+        }
+        if (hoisted_any) {
+          if (auto cand = ed.Commit()) {
+            program = std::move(*cand);
+            stats.gvn_eliminated += ed.HashConsHits();
+            stats.dce_eliminated += ed.LastDceEliminated();
+          }
+        }
+      }
+    }
   }
   return stats;
 }
