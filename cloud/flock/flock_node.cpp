@@ -56,13 +56,22 @@ class SqlSource final : public PipelineSource {
       : engine_(std::move(engine)),
         result_(std::move(result)),
         map_us_(map_us) {}
-  StatusOr<bool> NextBatch(PipelineContext*, DataChunk* out,
-                           size_t max_rows) override {
-    const auto begin = Clock::now();
-    const auto n = result_.NextBatch(out, max_rows);
-    if (map_us_) *map_us_ += ElapsedUs(begin);
-    RETURN_IF_FAIL(result_.GetStatus());
-    return n != 0;
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
+    out->Reset();
+    if (!has_pending_) {
+      const auto begin = Clock::now();
+      const auto n = result_.NextBatch(&scratch_, max_rows);
+      if (map_us_) *map_us_ += ElapsedUs(begin);
+      RETURN_IF_FAIL(result_.GetStatus());
+      if (n == 0) return false;
+      has_pending_ = true;
+    }
+    RETURN_IF_FAIL(TileViewFromDataChunk(scratch_, arena, out));
+    has_pending_ = false;
+    scratch_.Reset();
+    return true;
   }
   std::string Describe() const override { return "ExchangeInput"; }
 
@@ -70,6 +79,8 @@ class SqlSource final : public PipelineSource {
   std::shared_ptr<SqlEngine> engine_;
   QueryResult result_;
   uint64_t* map_us_;
+  DataChunk scratch_;
+  bool has_pending_{false};
 };
 struct Stream {
   Schema schema;
@@ -86,11 +97,16 @@ Stream Read(const Input& input) {
 class ExchangeSink final : public PipelineSink {
  public:
   explicit ExchangeSink(BatchConsumer emit) : emit_(std::move(emit)) {}
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
-  Status Consume(PipelineContext* ctx, size_t,
-                 const DataChunk& batch) override {
+  Status ConsumeTile(PipelineContext* ctx, size_t,
+                     const TileView& batch) override {
     RETURN_IF_FAIL(ctx->CheckCancelled());
-    return emit_(batch);
+    RETURN_IF_FAIL(MaterializeTileToDataChunk(batch, &scratch_, nullptr,
+                                              /*populate_zone_maps=*/false));
+    const Status st = emit_(scratch_);
+    scratch_.Reset();
+    return st;
   }
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext*) override {
@@ -100,6 +116,7 @@ class ExchangeSink final : public PipelineSink {
 
  private:
   BatchConsumer emit_;
+  DataChunk scratch_;
 };
 
 // The aliased state keeps the grant and its spill store alive across nested
@@ -239,7 +256,10 @@ struct Execution {
       if (ctx->grant.SpillRequested() ||
           ProcessMemoryBudget::Global().AlwaysSpillEnabled())
         RETURN_IF_FAIL(ctx->Reclaim(sink));
-      RETURN_IF_FAIL(sink.Consume(ctx, 0, chunk));
+      TileArena wire(nullptr, TileArenaBilling::kExternallyAccounted);
+      TileView tile;
+      RETURN_IF_FAIL(TileViewFromDataChunk(chunk, wire, &tile));
+      RETURN_IF_FAIL(sink.ConsumeTile(ctx, 0, tile));
       chunk.Reset();
       staging.ReleaseAll();
       return Status::kSuccess;

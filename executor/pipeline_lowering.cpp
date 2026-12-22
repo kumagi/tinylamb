@@ -21,6 +21,7 @@
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
 #include "executor/detail/lowering_admission.hpp"
+#include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -469,6 +470,7 @@ class OocSingletonReduceSink final : public PipelineSink {
         agg_owners_(std::move(agg_owners)),
         label_(std::move(label)) {}
 
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
@@ -498,11 +500,11 @@ class OocSingletonReduceSink final : public PipelineSink {
     }
     return Status::kSuccess;
   }
-  Status Consume(PipelineContext* ctx, size_t /*worker_id*/,
-                 const DataChunk& input) override {
+  Status ConsumeTile(PipelineContext* ctx, size_t /*worker_id*/,
+                     const TileView& input) override {
     RETURN_IF_FAIL(CheckOocCancel(ctx));
-    const size_t n_rows = input.Size();
-    for (size_t r = 0; r < n_rows; ++r) {
+    const uint32_t n_rows = input.Size();
+    for (uint32_t r = 0; r < n_rows; ++r) {
       ++rows_consumed_;
       if (rows_consumed_ > 1) {
         return Err(SC::kInvalidArgument,
@@ -637,13 +639,35 @@ class PipelineStreamExecutor final : public ExecutorBase {
         return 0;
       }
     }
-    const StatusOr<bool> got = PullStreamChunk(pctx_, source_.get(), ops_,
-                                               destination, max_rows, &eof_);
+    if (pctx_ != nullptr && pctx_->grant.SpillRequested()) {
+      wire_arena_.ReleaseAll();
+    } else {
+      wire_arena_.Reset();
+    }
+    TileView tile;
+    const StatusOr<bool> got = PullStreamTile(
+        pctx_, source_.get(), ops_, wire_arena_, &tile, max_rows, &eof_);
     if (!got.HasValue()) {
+      wire_arena_.ReleaseAll();
       FailWith(got.GetStatus());
       return 0;
     }
-    return got.Value() ? destination->Size() : 0;
+    if (!got.Value() || tile.Empty()) {
+      if (eof_) wire_arena_.ReleaseAll();
+      return 0;
+    }
+    const Status mat_st = MaterializeTileToDataChunk(
+        tile, destination, nullptr, /*populate_zone_maps=*/false);
+    tile.Reset();
+    if (eof_ || !mat_st.ok()) {
+      wire_arena_.ReleaseAll();
+    }
+    if (!mat_st.ok()) {
+      destination->Reset();
+      FailWith(mat_st);
+      return 0;
+    }
+    return destination->Size();
   }
   void Dump(std::ostream& output, int indent) const override {
     DumpStreamChain(output, indent, /*is_dump=*/true, source_, ops_);
@@ -658,6 +682,7 @@ class PipelineStreamExecutor final : public ExecutorBase {
   SrcPtr source_;
   OpVec ops_;
   string explain_name_;
+  TileArena wire_arena_{MakePipelineWireArena()};
   bool opened_{false};
   bool eof_{false};
 };
@@ -695,24 +720,20 @@ class LazyAdaptedPipelineSource final : public PipelineSource {
   [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
     return requires_buffer_memory_grant_;
   }
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   Status Open(PipelineContext* ctx) override {
+    scratch_.Reset();
     if (!exec_) {
       ASSIGN_OR_RETURN(Executor, built, factory_(ctx));
       exec_ = std::move(built);
     }
     return Status::kSuccess;
   }
-  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
-                           size_t max_rows) override {
-    if (!exec_) {
-      return Err(SC::kRuntimeError,
-                 "LazyAdaptedPipelineSource read before Open");
-    }
-    const size_t n = exec_->NextBatch(out, max_rows);
-    if (exec_->GetStatus() != Status::kSuccess) {
-      return exec_->GetStatus();
-    }
-    return n > 0;
+  StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& arena,
+                          TileView* out, size_t max_rows) override {
+    return PullExecutorIntoTile(exec_, nullptr, arena, out, max_rows,
+                                "LazyAdaptedPipelineSource read before Open",
+                                &scratch_);
   }
   void DumpExplain(std::ostream& out, int indent) const override {
     if (exec_ != nullptr) {
@@ -733,6 +754,7 @@ class LazyAdaptedPipelineSource final : public PipelineSource {
   std::function<void(std::ostream&, int)> explain_fn_;
   bool requires_buffer_memory_grant_{false};
   Executor exec_;
+  ExecutorChunkScratch scratch_;
 };
 
 bool MarkColumnIsNullAware(const LambOp& ins) noexcept {
@@ -1497,17 +1519,31 @@ class DeltaSource final : public PipelineSource {
     reader_.reset();
     return data_->GetStatus();
   }
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override {
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
     out->Reset();
     RETURN_IF_FAIL(ctx->CheckCancelled());
-    while (out->Size() < max_rows) {
+    if (max_rows == 0) {
+      return false;
+    }
+    const auto cap = static_cast<uint32_t>(
+        std::min<size_t>(max_rows, TileBuilder::kMaxRows));
+    TileBuilder builder;
+    const ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
+    auto append_row = [&](const Row& r) -> Status {
+      if (!builder.Active()) {
+        builder.ResetUntyped(arena, r.Count(), cap);
+      }
+      return builder.AppendRow(r);
+    };
+    while (builder.Size() < cap) {
       if (reader_) {
         Row row;
         bool has = false;
         RETURN_IF_FAIL(reader_->Next(&row, &has));
         if (has) {
-          out->Append(std::move(row));
+          RETURN_IF_FAIL(append_row(row));
           continue;
         }
         reader_.reset();
@@ -1525,9 +1561,14 @@ class DeltaSource final : public PipelineSource {
       }
       auto rows = data_->InMemoryRows();
       if (row_ >= rows.size()) break;
-      out->Append(rows[row_++]);
+      RETURN_IF_FAIL(append_row(rows[row_]));
+      ++row_;
     }
-    return !out->Empty();
+    if (builder.Empty()) {
+      return false;
+    }
+    RETURN_IF_FAIL(builder.Finish(out));
+    return true;
   }
 
  private:
@@ -3147,10 +3188,16 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                             FullScan full_right(pctx->txn->txn_, *rtbl);
                             DataChunk chunk(rtbl->GetSchema(),
                                             kDefaultVectorSize);
+                            TileArena wire_arena = MakePipelineWireArena();
+                            TileView tile;
                             while (full_right.NextBatch(
                                        &chunk, kDefaultVectorSize) > 0) {
+                              wire_arena.Reset();
+                              RETURN_IF_FAIL(TileViewFromDataChunk(
+                                  chunk, wire_arena, &tile));
                               RETURN_IF_FAIL(
-                                  build_sink->Consume(pctx, 0, chunk));
+                                  build_sink->ConsumeTile(pctx, 0, tile));
+                              tile.Reset();
                               chunk.Reset();
                             }
                             RETURN_IF_FAIL(full_right.GetStatus());
@@ -3653,9 +3700,16 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
                             make_shared<FullScan>(pctx->txn->txn_, *rtbl));
                         DataChunk chunk(right_proj.right_out,
                                         kDefaultVectorSize);
+                        TileArena wire_arena = MakePipelineWireArena();
+                        TileView tile;
                         while (full_right.NextBatch(&chunk,
                                                     kDefaultVectorSize) > 0) {
-                          RETURN_IF_FAIL(build_sink->Consume(pctx, 0, chunk));
+                          wire_arena.Reset();
+                          RETURN_IF_FAIL(
+                              TileViewFromDataChunk(chunk, wire_arena, &tile));
+                          RETURN_IF_FAIL(
+                              build_sink->ConsumeTile(pctx, 0, tile));
+                          tile.Reset();
                           chunk.Reset();
                         }
                         RETURN_IF_FAIL(full_right.GetStatus());

@@ -66,16 +66,21 @@ class VectorSource final : public PipelineSource {
     return Status::kSuccess;
   }
 
-  StatusOr<bool> NextBatch(PipelineContext* /*ctx*/, DataChunk* out,
-                           size_t max_rows) override {
-    if (idx_ >= rows_.size()) {
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+
+  StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& arena,
+                          TileView* out, size_t max_rows) override {
+    out->Reset();
+    if (idx_ >= rows_.size() || max_rows == 0) {
       return false;
     }
     const size_t take = std::min(max_rows, rows_.size() - idx_);
-    out->Initialize(types_, take);
+    DataChunk chunk;
+    chunk.Initialize(types_, take);
     for (size_t i = 0; i < take; ++i) {
-      out->Append(rows_[idx_ + i]);
+      chunk.Append(rows_[idx_ + i]);
     }
+    RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, out));
     idx_ += take;
     return true;
   }
@@ -123,15 +128,18 @@ std::vector<std::string> DrainSource(PipelineContext* ctx,
                                      bool sort_rows) {
   assert(src->Open(ctx) == Status::kSuccess);
   std::vector<std::string> out;
-  DataChunk chunk;
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
   while (true) {
-    auto res = src->NextBatch(ctx, &chunk, 64);
+    tile.Reset();
+    arena.Reset();
+    auto res = src->NextTile(ctx, arena, &tile, 64);
     assert(res.HasValue());
     if (!res.Value()) {
       break;
     }
-    for (size_t r = 0; r < chunk.Size(); ++r) {
-      out.push_back(CanonicalRow(chunk.RowAt(r)));
+    for (uint32_t r = 0; r < tile.Size(); ++r) {
+      out.push_back(CanonicalRow(tile.RowAt(r)));
     }
   }
   if (sort_rows) {
@@ -178,6 +186,7 @@ std::vector<Row> GenRows(FuzzedDataProvider& fdp, int count, int key_domain,
 void FeedChunks(PipelineContext* ctx, PipelineSink* sink,
                 const std::vector<ValueType>& types,
                 const std::vector<Row>& rows, size_t batch_size) {
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
   for (size_t i = 0; i < rows.size(); i += batch_size) {
     const size_t n = std::min(batch_size, rows.size() - i);
     DataChunk chunk;
@@ -185,7 +194,10 @@ void FeedChunks(PipelineContext* ctx, PipelineSink* sink,
     for (size_t j = 0; j < n; ++j) {
       chunk.Append(rows[i + j]);
     }
-    assert(sink->Consume(ctx, 0, chunk) == Status::kSuccess);
+    arena.Reset();
+    TileView tile;
+    assert(TileViewFromDataChunk(chunk, arena, &tile) == Status::kSuccess);
+    assert(sink->ConsumeTile(ctx, 0, tile) == Status::kSuccess);
   }
 }
 
