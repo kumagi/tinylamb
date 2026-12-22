@@ -12161,17 +12161,37 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
               item.expression->ToString() == tstr || !EqCi(item.name, tname)) {
             return false;
           }
-          // `SELECT t.a AS a FROM t ORDER BY a` names the same underlying
-          // column already substituted into `query.order_expressions_`, so do
-          // not strip ORDER BY / LIMIT from Cascades.
-          if (IsCol(item.expression) &&
-              EqCi(AsCol(item.expression).name, tname) &&
+          // An unambiguous alias of a source column (e.g. `SELECT id AS x FROM
+          // d ORDER BY x LIMIT 5` or `SELECT a AS b, b AS a FROM t ORDER BY a`)
+          // is already substituted into `query.order_expressions_` above, and
+          // Optimizer::NormalizeOrdering maps it back to the output alias above
+          // ProjectionPlan. Keep ORDER BY / LIMIT visible to Cascades; leave
+          // non-column aliases (volatile, window, subquery, or expressions
+          // rewritten only in SELECT by RewriteTypedArithmetic) on the
+          // post-projection path.
+          if (IsCol(item.expression) && AsCol(item.expression).name != "*" &&
               (AsCol(item.expression).schema.empty() ||
-               matches_source(AsCol(item.expression).schema)) &&
-              rg::count_if(sel.SelectList(), [&](const NamedExpr& other) {
-                return !other.name.empty() && EqCi(other.name, tname);
-              }) == 1) {
-            return false;
+               matches_source(AsCol(item.expression).schema))) {
+            size_t carriers = 0;
+            for (size_t c = 0; c < visible_columns && c < query.select_.size();
+                 ++c) {
+              const NamedExpr& other = query.select_[c];
+              const string oname =
+                  !other.name.empty() ? string(other.name)
+                  : (other.expression && IsCol(other.expression))
+                      ? AsCol(other.expression).name
+                      : string();
+              if (!oname.empty() && EqCi(oname, tname)) {
+                ++carriers;
+              }
+            }
+            const auto sel_alias_hits =
+                rg::count_if(sel.SelectList(), [&](const NamedExpr& other) {
+                  return !other.name.empty() && EqCi(other.name, tname);
+                });
+            if (carriers == 1 && sel_alias_hits == 1) {
+              return false;
+            }
           }
           return true;
         });

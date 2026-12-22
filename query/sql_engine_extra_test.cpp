@@ -6083,4 +6083,62 @@ TEST_F(SqlEngineExtraTest,
   ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest, OrderByOutputAliasPreservesIndexScanAndLimit) {
+  TransactionContext setup = database_->BeginContext();
+  RunSql(engine_.get(), &setup,
+         "CREATE TABLE oba_d (id INT64 PRIMARY KEY, v INT64)");
+  std::string ins = "INSERT INTO oba_d VALUES ";
+  for (int i = 200; i >= 1; --i) {
+    if (i < 200) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(201 - i) + ")";
+  }
+  RunSql(engine_.get(), &setup, ins);
+  RunSql(engine_.get(), &setup, "ANALYZE oba_d");
+  ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  std::string plan;
+  for (const Row& r :
+       RunSql(engine_.get(), &ro,
+              "EXPLAIN SELECT id AS x, v FROM oba_d ORDER BY x LIMIT 5")) {
+    plan += r[0].AsString();
+    plan.push_back('\n');
+  }
+  EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("FullScan"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("TopN"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("BufferedSort"), std::string::npos) << plan;
+
+  const auto rows = RunSql(engine_.get(), &ro,
+                           "SELECT id AS x, v FROM oba_d ORDER BY x LIMIT 5");
+  ASSERT_EQ(rows.size(), 5U);
+  for (int64_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(rows[static_cast<size_t>(i)][0], Value(i + 1));
+    EXPECT_EQ(rows[static_cast<size_t>(i)][1], Value(200 - i));
+  }
+
+  // Swapped column aliases must still sort by the output alias `id` (= `v`).
+  const auto swapped =
+      RunSql(engine_.get(), &ro,
+             "SELECT id AS v, v AS id FROM oba_d ORDER BY id LIMIT 3");
+  ASSERT_EQ(swapped.size(), 3U);
+  EXPECT_EQ(swapped[0], Row({Value(int64_t{200}), Value(int64_t{1})}));
+  EXPECT_EQ(swapped[1], Row({Value(int64_t{199}), Value(int64_t{2})}));
+  EXPECT_EQ(swapped[2], Row({Value(int64_t{198}), Value(int64_t{3})}));
+
+  // Non-column expression and window aliases remain exact.
+  const auto expr_rows = RunSql(
+      engine_.get(), &ro, "SELECT v + 10 AS id FROM oba_d ORDER BY id LIMIT 2");
+  EXPECT_EQ(expr_rows, (std::vector<Row>{Row({Value(int64_t{11})}),
+                                         Row({Value(int64_t{12})})}));
+  const auto win_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT id, ROW_NUMBER() OVER (ORDER BY v) AS rn "
+             "FROM oba_d ORDER BY rn LIMIT 2");
+  EXPECT_EQ(win_rows,
+            (std::vector<Row>{Row({Value(int64_t{200}), Value(int64_t{1})}),
+                              Row({Value(int64_t{199}), Value(int64_t{2})})}));
+  ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
