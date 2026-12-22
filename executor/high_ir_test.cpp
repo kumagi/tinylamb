@@ -19095,5 +19095,54 @@ TEST(HighProgramTest, R11PreservesCardinalityAccessRowsAndJoinWorkingSet) {
   EXPECT_FALSE(unk_prog.Cardinality(unk_pre_r).rows.has_value());
   ASSERT_SUCCESS(ro.Abort());
 }
+
+TEST(HighProgramTest, JoinAndSetPropagateAccessRowsOnlyWhenAllInputsKnown) {
+  const Schema l_sc("l", {Column("k", ValueType::kInt64)});
+  const Schema r_sc("r", {Column("k", ValueType::kInt64)});
+  auto make_delta = [](const Schema& sc, const char* label, size_t access) {
+    LambOp op;
+    op.op = HighOp::kDelta;
+    op.label = label;
+    op.schema = sc;
+    op.access_rows = access;
+    return op;
+  };
+  auto make_join = [&](size_t l_access, size_t r_access) {
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = JoinKind::kInner;
+    hj->left_keys = {ColumnName("l", "k")};
+    hj->right_keys = {ColumnName("r", "k")};
+    LambOp j;
+    j.op = HighOp::kJoin;
+    j.schema = l_sc + r_sc;
+    j.inputs = {{0, {}, {}}, {1, {}, {}}};
+    j.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+    return HighProgram(
+        {make_delta(l_sc, "l", l_access), make_delta(r_sc, "r", r_access), j});
+  };
+  auto make_union = [&](size_t a_access, size_t b_access) {
+    LambOp s;
+    s.op = HighOp::kSet;
+    s.schema = l_sc;
+    s.inputs = {{0, {}, {}}, {1, {}, {}}};
+    s.attrs = LambSet{};
+    return HighProgram(
+        {make_delta(l_sc, "a", a_access), make_delta(l_sc, "b", b_access), s});
+  };
+
+  const HighProgram j_known = make_join(200000, 20000);
+  const HighProgram j_partial = make_join(0, 1);
+  const HighProgram s_known = make_union(10000, 20000);
+  const HighProgram s_partial = make_union(10000, 0);
+
+  ASSERT_SUCCESS(j_known.GetStatus());
+  ASSERT_SUCCESS(j_partial.GetStatus());
+  ASSERT_SUCCESS(s_known.GetStatus());
+  ASSERT_SUCCESS(s_partial.GetStatus());
+  EXPECT_EQ(j_known.Cardinality(2).access_rows, 220000U);
+  EXPECT_FALSE(j_partial.Cardinality(2).access_rows.has_value());
+  EXPECT_EQ(s_known.Cardinality(2).access_rows, 30000U);
+  EXPECT_FALSE(s_partial.Cardinality(2).access_rows.has_value());
+}
 }  // namespace
 }  // namespace tinylamb

@@ -6583,6 +6583,20 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
     } else if (n.op == HighOp::kDummyScan) {
       exact(1);
     } else if (const auto* set = n.Set(); set && !n.inputs.empty()) {
+      if (!out.access_rows) {
+        size_t total_access = 0;
+        bool all_access = true;
+        for (const auto& edge : n.inputs) {
+          const auto& in = facts[edge.producer];
+          if (!in.access_rows) {
+            all_access = false;
+            break;
+          }
+          total_access =
+              high_detail::SaturatingAdd(total_access, *in.access_rows);
+        }
+        if (all_access) out.access_rows = total_access;
+      }
       using enum SetOperationKind;
       const auto kind = set->operation;
       if (kind == kUnion || kind == kUnionAll) {
@@ -6621,6 +6635,10 @@ std::span<const LambCardinality> LambEditor::Cardinalities() {
     } else if (const auto& join = n.Join(); join && n.inputs.size() == 2) {
       const auto& left = facts[n.inputs.front().producer];
       const auto& right = facts[n.inputs.back().producer];
+      if (!out.access_rows && left.access_rows && right.access_rows) {
+        out.access_rows =
+            high_detail::SaturatingAdd(*left.access_rows, *right.access_rows);
+      }
       using enum JoinKind;
       const auto kind = join->kind;
       if (join->OutputsLeftOnly() || kind == kMark || kind == kSingle) {
