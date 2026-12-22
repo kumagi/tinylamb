@@ -4348,7 +4348,8 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
     const auto join = n.Join();
     if (n.op != HighOp::kJoin || n.inputs.size() != 2 || !join ||
         join->lookup.has_value() || join->semi_reduction ||
-        !join->left_keys.empty() || !join->right_keys.empty() ||
+        join->table != nullptr || join->index != nullptr ||
+        !join->projection.empty() || join->comparison != BinaryOperation{} ||
         (join->kind != JoinKind::kInner &&
          join->kind != JoinKind::kLeftOuter) ||
         !n.predicate || !n.regions.empty() || n.ContainsParameterSlots() ||
@@ -4583,7 +4584,12 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
       }
       remove_use(l_id, Use{id, 0});
       add_use(new_l, Use{id, 0});
-      nodes_[id].inputs[0] = {new_l, {}, {}};
+      // Mask column is appended at the end, so existing equi-join key slots
+      // stay valid; clear stale liveness vectors for reanalysis.
+      nodes_[id].inputs[0].producer = new_l;
+      nodes_[id].inputs[0].required.clear();
+      nodes_[id].inputs[0].last_use.clear();
+      nodes_[id].inputs[0].result = 0;
     }
 
     NodeId new_r = r_id;
@@ -4604,7 +4610,10 @@ StatusOr<size_t> LambEditor::ApplyDisjunctiveBranchMasks() {
       }
       remove_use(r_id, Use{id, 1});
       add_use(new_r, Use{id, 1});
-      nodes_[id].inputs[1] = {new_r, {}, {}};
+      nodes_[id].inputs[1].producer = new_r;
+      nodes_[id].inputs[1].required.clear();
+      nodes_[id].inputs[1].last_use.clear();
+      nodes_[id].inputs[1].result = 0;
     }
 
     ClearStage(nodes_[id]);
