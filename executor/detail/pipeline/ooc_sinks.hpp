@@ -1501,6 +1501,10 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   size_t batch_chain_cursor_{PipelineJoinHashIndex::kNil};
   std::vector<uint32_t> probe_match_indices_;
   std::vector<uint32_t> build_match_indices_;
+  std::vector<uint64_t> tuple_probe_hashes_;
+  std::vector<uint8_t> tuple_probe_has_null_;
+  std::vector<const uint8_t*> tuple_probe_bptrs_;
+  bool tuple_probe_hashes_valid_{false};
   std::vector<uint32_t> serial_surrogate_ids_;
   ActiveProbeRowState active_probe_state_;
   std::string key_scratch_;

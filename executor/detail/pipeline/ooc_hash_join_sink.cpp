@@ -1146,16 +1146,15 @@ void GatherTuplePairs(const JoinCtx& jc, const DataChunk& probe_chunk,
   }
 }
 
-Status ProbeTupleBatch(Ctx* ctx, const JoinCtx& jc,
-                       const DataChunk& probe_chunk, size_t max_rows,
-                       size_t* rcur, size_t* ccur, std::vector<uint32_t>* psel,
-                       std::vector<const uint8_t*>* bptrs_out, DataChunk* out,
-                       OocHashProbeStats& stats,
-                       std::vector<uint8_t>* build_matched = nullptr,
-                       const JoinOutputLayout* layout = nullptr,
-                       PipelineWeights* weights = nullptr,
-                       std::vector<uint32_t>* bsel_out = nullptr,
-                       const BuildIdEmitter& id_emitter = {}) {
+Status ProbeTupleBatch(
+    Ctx* ctx, const JoinCtx& jc, const DataChunk& probe_chunk, size_t max_rows,
+    size_t* rcur, size_t* ccur, std::vector<uint32_t>* psel,
+    std::vector<const uint8_t*>* bptrs_out, DataChunk* out,
+    OocHashProbeStats& stats, std::vector<uint8_t>* build_matched,
+    const JoinOutputLayout* layout, PipelineWeights* weights,
+    std::vector<uint32_t>* bsel_out, const BuildIdEmitter& id_emitter,
+    std::vector<uint64_t>* cached_hashes, std::vector<uint8_t>* cached_has_null,
+    bool* hashes_valid) {
   if (!jc.tuple_index_ready || *rcur >= probe_chunk.Size() ||
       out->Size() >= max_rows) {
     return Status::kSuccess;
@@ -1182,10 +1181,19 @@ Status ProbeTupleBatch(Ctx* ctx, const JoinCtx& jc,
   const bool emit_ids = (id_emitter.Active() && !encode && !is_semi &&
                          !is_anti && bsel_out != nullptr);
   constexpr uint32_t kNullPadBuildIdx = std::numeric_limits<uint32_t>::max();
-  std::vector<uint64_t> hashes(n);
-  std::vector<uint8_t> has_null(n);
-  ooc::HashTupleKeys(probe_chunk, jc.tuple_probe_keys, hashes.data(),
-                     has_null.data());
+  if (*rcur == 0 && *ccur == kNil) {
+    *hashes_valid = false;
+  }
+  if (!*hashes_valid || cached_hashes->size() != n ||
+      cached_has_null->size() != n) {
+    cached_hashes->resize(n);
+    cached_has_null->resize(n);
+    ooc::HashTupleKeys(probe_chunk, jc.tuple_probe_keys, cached_hashes->data(),
+                       cached_has_null->data());
+    *hashes_valid = true;
+  }
+  const uint64_t* hashes = cached_hashes->data();
+  const uint8_t* has_null = cached_has_null->data();
 
   psel->clear();
   bptrs_out->clear();
@@ -7127,6 +7135,10 @@ struct alignas(64) OocAdaptiveHashProbeSource::ParallelProbeWorkerState {
   size_t batch_chain_cursor{PipelineJoinHashIndex::kNil};
   std::vector<uint32_t> probe_match_indices;
   std::vector<uint32_t> build_match_indices;
+  std::vector<uint64_t> tuple_probe_hashes;
+  std::vector<uint8_t> tuple_probe_has_null;
+  std::vector<const uint8_t*> tuple_probe_bptrs;
+  bool tuple_probe_hashes_valid{false};
   std::vector<uint32_t> surrogate_ids;
   bool probe_eof{false};
   bool probe_finished_signaled{false};
@@ -7932,6 +7944,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatchParallel(
             &pw.probe_ops_kernel));
         pw.active_probe_row = 0;
         pw.batch_chain_cursor = kNil;
+        pw.tuple_probe_hashes_valid = false;
       }
       if (pw.probe_eof && pw.active_probe_row >= pw.active_probe_chunk.Size()) {
         break;
@@ -7952,16 +7965,17 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatchParallel(
         continue;
       }
       if (CanProbeTupleBatch(jc, pw.active_probe_chunk, *out)) {
-        std::vector<const uint8_t*> bptrs;
         RETURN_IF_FAIL(ProbeTupleBatch(
             ctx, jc, pw.active_probe_chunk, max_rows, &pw.active_probe_row,
-            &pw.batch_chain_cursor, &pw.probe_match_indices, &bptrs, out,
-            pw.stats, parallel_drain_unmatched_ ? &jc.build_matched : nullptr,
+            &pw.batch_chain_cursor, &pw.probe_match_indices,
+            &pw.tuple_probe_bptrs, out, pw.stats,
+            parallel_drain_unmatched_ ? &jc.build_matched : nullptr,
             !join_ctx_->output_layout.slots.empty() && out->Empty()
                 ? &join_ctx_->output_layout
                 : nullptr,
             weights, id_emitter.Active() ? &pw.build_match_indices : nullptr,
-            id_emitter));
+            id_emitter, &pw.tuple_probe_hashes, &pw.tuple_probe_has_null,
+            &pw.tuple_probe_hashes_valid));
         if (((jc.tuple_residual || !join_ctx_->output_layout.slots.empty()) &&
              !out->Empty()) ||
             out->Size() >= max_rows) {
@@ -8026,6 +8040,7 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatch(PipelineContext* ctx,
         break;
       }
       active_probe_row_ = 0;
+      tuple_probe_hashes_valid_ = false;
       if (reset_chain) {
         batch_chain_cursor_ = kNil;
       }
@@ -8172,17 +8187,17 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadBatch(PipelineContext* ctx,
         continue;
       }
       if (CanProbeTupleBatch(jc, active_probe_chunk_, *out)) {
-        std::vector<const uint8_t*> bptrs;
         RETURN_IF_FAIL(ProbeTupleBatch(
             ctx, jc, active_probe_chunk_, max_rows, &active_probe_row_,
-            &batch_chain_cursor_, &probe_match_indices_, &bptrs, out,
-            jc.probe_stats,
+            &batch_chain_cursor_, &probe_match_indices_, &tuple_probe_bptrs_,
+            out, jc.probe_stats,
             KeepBuildUnmatched(spec) ? &jc.build_matched : nullptr,
             !join_ctx_->output_layout.slots.empty() && out->Empty()
                 ? &join_ctx_->output_layout
                 : nullptr,
             weights, id_emitter.Active() ? &build_match_indices_ : nullptr,
-            id_emitter));
+            id_emitter, &tuple_probe_hashes_, &tuple_probe_has_null_,
+            &tuple_probe_hashes_valid_));
         if (((jc.tuple_residual || !join_ctx_->output_layout.slots.empty()) &&
              !out->Empty()) ||
             out->Size() >= max_rows) {
