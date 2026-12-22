@@ -1359,13 +1359,33 @@ std::string LogicalExpression::Fingerprint() const {
   return std::move(out).Take();
 }
 
-std::string Memo::GroupKey(const StrVec& relations) {
-  std::string key;
-  key.reserve(relations.size() * 32);
+size_t DecimalDigits(size_t v) noexcept {
+  size_t n = 1;
+  while (v >= 10) {
+    v /= 10;
+    ++n;
+  }
+  return n;
+}
+void AppendGroupKey(std::string& key, const StrVec& relations) {
   for (const std::string& r : relations) {
     AppendLen(key, r);
     key.push_back(';');
   }
+}
+void AppendLenGroupKey(std::string& key, const StrVec& relations) {
+  size_t gk_len = 0;
+  for (const std::string& r : relations) {
+    gk_len += DecimalDigits(r.size()) + 1 + r.size() + 1;
+  }
+  AppendInteger(key, gk_len);
+  key.push_back(':');
+  AppendGroupKey(key, relations);
+}
+std::string Memo::GroupKey(const StrVec& relations) {
+  std::string key;
+  key.reserve(relations.size() * 32);
+  AppendGroupKey(key, relations);
   return key;
 }
 StatusOr<GroupId> Memo::TryBuild(const StrVec& relations) {
@@ -1899,12 +1919,16 @@ Memo::ExprKey Memo::MakeGroupExprKey(GroupId group, std::string_view fp) const {
 Memo::ExprKey Memo::MakeCongruenceKey(const Group& group,
                                       std::string_view fp) const {
   std::string k;
-  k.reserve(64 + fp.size() + group.tag.size());
+  k.reserve(64 + fp.size() + group.tag.size() + (group.relations.size() * 24));
   AppendLen(k, group.tag);
   k.push_back('|');
-  AppendLen(k, GroupKey(group.relations));
+  AppendLenGroupKey(k, group.relations);
   k.push_back('|');
-  AppendLen(k, group.filter ? ExpressionIdentity(group.filter) : std::string());
+  if (group.filter) {
+    AppendLen(k, ExpressionIdentity(group.filter));
+  } else {
+    k.append("0:");
+  }
   k.push_back(group.sample_barrier ? '1' : '0');
   k.push_back(group.branch_local ? '1' : '0');
   k.push_back(group.preserves_base_cardinality ? '1' : '0');
@@ -2217,9 +2241,10 @@ GroupId Memo::EnsureDerivedGroup(const StrVec& relations,
                                  std::string_view tag) {
   const StrVec norm = NormalizeRels(relations);
   std::string key;
+  key.reserve(tag.size() + 16 + (norm.size() * 24));
   AppendLen(key, tag);
   key.push_back('|');
-  key.append(GroupKey(norm));
+  AppendGroupKey(key, norm);
   if (const auto it = groups_by_key_.find(key); it != groups_by_key_.end()) {
     return FindGroupCompress(it->second);
   }
@@ -3081,8 +3106,41 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
     return;
   }
 
+  // Fast pre-check matching GenerateCdcForRoot's chosen-expression walk so
+  // pure inner-join trees skip allocating FlatHashMap/CdcNode/predicates.
+  bool maybe_non_inner = false;
+  if (n >= 2) {
+    std::vector<GroupId> st{m.FindGroup(g)};
+    std::unordered_set<GroupId> seen_cdc;
+    while (!st.empty() && !maybe_non_inner) {
+      const GroupId gid = st.back();
+      st.pop_back();
+      if (gid >= m.GroupCount() || !seen_cdc.insert(gid).second) {
+        continue;
+      }
+      const Group& grp = m.Get(gid);
+      if (grp.relations.size() <= 1) {
+        continue;
+      }
+      for (const LE& ex : grp.expressions) {
+        if (OneOf(ex.operation, LO::kJoin, LO::kOuterJoin, LO::kSemiJoin,
+                  LO::kAntiJoin, LO::kCrossJoin) &&
+            ex.children.size() == 2) {
+          if (ex.operation != LO::kJoin || ex.join_type != 0) {
+            maybe_non_inner = true;
+          } else {
+            st.push_back(m.FindGroup(ex.children[1]));
+            st.push_back(m.FindGroup(ex.children[0]));
+          }
+          break;
+        }
+      }
+    }
+  }
   std::vector<Expr> cdc_preds;
-  const auto cdc_edges = m.GenerateCdcForRoot(g, rels, {}, &cdc_preds);
+  const auto cdc_edges = maybe_non_inner
+                             ? m.GenerateCdcForRoot(g, rels, {}, &cdc_preds)
+                             : std::nullopt;
   const bool has_non_inner_or_rules =
       cdc_edges.has_value() &&
       rg::any_of(*cdc_edges, [](const join_order::CdcEdge& ce) {
@@ -3589,41 +3647,62 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
   if (in.tag.starts_with("join-project-join:")) {
     return;
   }
-  const Bld bld{m, g};
-  const std::vector<LE> join_cands = in.expressions;
-  for (const LE& j : join_cands) {
-    if (j.operation != LO::kJoin || j.join_type != 0 ||
-        j.children.size() != 2 ||
-        m.Get(j.children[0]).tag.starts_with("join-project-left:") ||
-        m.Get(j.children[1]).tag.starts_with("join-project-right:")) {
+  std::vector<LE> join_cands;
+  for (const LE& j : in.expressions) {
+    if (j.operation == LO::kJoin && j.join_type == 0 &&
+        j.children.size() == 2 &&
+        !m.Get(j.children[0]).tag.starts_with("join-project-left:") &&
+        !m.Get(j.children[1]).tag.starts_with("join-project-right:")) {
+      join_cands.push_back(j);
+    }
+  }
+  if (join_cands.empty()) {
+    return;
+  }
+  std::vector<Col> target_cols;
+  for (const NE& o : e.target_list) {
+    if (!o.expression) {
       continue;
     }
+    for (const Col& c : o.expression->TouchedColumns()) {
+      if (c.schema.empty()) {
+        return;
+      }
+      if (!Has(target_cols, c)) {
+        target_cols.push_back(c);
+      }
+    }
+  }
+  const Bld bld{m, g};
+  for (const LE& j : join_cands) {
     const StrVec& lr = m.Get(j.children[0]).relations;
     const StrVec& rr = m.Get(j.children[1]).relations;
     std::array<std::vector<Col>, 2> req;
-    const auto collect = [&](const Expr& item) {
-      return !item || rg::all_of(item->TouchedColumns(), [&](const Col& c) {
-        const bool il = !c.schema.empty() && Has(lr, c.schema);
-        const bool ir = !c.schema.empty() && Has(rr, c.schema);
-        if (c.schema.empty() || il == ir) {
-          return false;
-        }
-        auto& side = req[il ? 0 : 1];
-        if (!Has(side, c)) {
-          side.push_back(c);
-        }
-        return true;
-      });
+    const auto route_col = [&](const Col& c) {
+      const bool il = !c.schema.empty() && Has(lr, c.schema);
+      const bool ir = !c.schema.empty() && Has(rr, c.schema);
+      if (c.schema.empty() || il == ir) {
+        return false;
+      }
+      auto& side = req[il ? 0 : 1];
+      if (!Has(side, c)) {
+        side.push_back(c);
+      }
+      return true;
     };
-    if (!rg::all_of(e.target_list,
-                    [&](const NE& o) { return collect(o.expression); }) ||
-        (j.predicate && !collect(*j.predicate)) || req[0].empty() ||
-        req[1].empty()) {
+    const bool t_ok = rg::all_of(target_cols, route_col);
+    const bool p_ok =
+        t_ok && (!j.predicate || !*j.predicate ||
+                 rg::all_of((*j.predicate)->TouchedColumns(), route_col));
+    if (!p_ok || req[0].empty() || req[1].empty()) {
       continue;
     }
     std::string sig;
+    sig.reserve((req[0].size() + req[1].size()) * 24 + 16);
     for (const auto& cols : req) {
-      sig += '|' + std::to_string(cols.size()) + ':';
+      sig.push_back('|');
+      AppendInteger(sig, cols.size());
+      sig.push_back(':');
       for (const Col& c : cols) {
         AppendLen(sig, c.ToString());
       }
@@ -3632,7 +3711,7 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
       const GroupId cid = j.children[s];
       const GroupId pg =
           m.EnsureDerivedGroup(rels, pfx + GroupIdsTag({cid}) + sig);
-      if (pg != cid) {
+      if (pg != cid && m.Get(pg).expressions.empty()) {
         std::vector<NE> tl;
         tl.reserve(req[s].size());
         for (const Col& c : req[s]) {
@@ -3823,13 +3902,15 @@ void RuleSemiJoinInnerJoinReorder(const Bindings& /*b*/, Memo& m, GroupId g,
       return;
     }
     const GroupId in_id = e.children[0], t_id = e.children[1];
-    const std::vector<LE> semi_cands = m.Get(in_id).expressions;
-    for (const LE& semi : semi_cands) {
-      if (semi.operation != LO::kSemiJoin || semi.children.size() != 2 ||
-          (semi.predicate && *semi.predicate &&
-           !SafePlannerExpression(m, *semi.predicate))) {
-        continue;
+    std::vector<LE> semi_cands;
+    for (const LE& semi : m.Get(in_id).expressions) {
+      if (semi.operation == LO::kSemiJoin && semi.children.size() == 2 &&
+          (!semi.predicate || !*semi.predicate ||
+           SafePlannerExpression(m, *semi.predicate))) {
+        semi_cands.push_back(semi);
       }
+    }
+    for (const LE& semi : semi_cands) {
       const GroupId r = semi.children[0], s = semi.children[1];
       const auto& rr = m.Get(r).relations;
       const auto& tr = m.Get(t_id).relations;
@@ -3851,12 +3932,14 @@ void RuleSemiJoinInnerJoinReorder(const Bindings& /*b*/, Memo& m, GroupId g,
   }
   const GroupId cid = e.children[1];
   const StrVec cr = m.Get(cid).relations;
-  const std::vector<LE> joins = m.Get(e.children[0]).expressions;
-  for (const LE& je : joins) {
-    if (je.operation != LO::kJoin || je.join_type != 0 ||
-        je.children.size() != 2) {
-      continue;
+  std::vector<LE> joins;
+  for (const LE& je : m.Get(e.children[0]).expressions) {
+    if (je.operation == LO::kJoin && je.join_type == 0 &&
+        je.children.size() == 2) {
+      joins.push_back(je);
     }
+  }
+  for (const LE& je : joins) {
     const GroupId aid = je.children[0], bid = je.children[1];
     const StrVec& ar = m.Get(aid).relations;
     const StrVec& br = m.Get(bid).relations;
