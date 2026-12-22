@@ -3938,4 +3938,150 @@ TEST(CascadesTest, JoinInterestingOrdersSkipUnindexedAndDeduplicateEcKeys) {
   db->DeleteAll();
 }
 
+TEST(CascadesTest, TopNNormalizesNullsAndGatesMultiKeyPrefixes) {
+  const std::string db_name = "cascades_topn_pfx_" + RandomString();
+  auto db = Database::Create(db_name).MoveValue();
+  ASSERT_NE(db, nullptr);
+  Schema sc("t",
+            {Column("pk", ValueType::kInt64), Column("c1", ValueType::kInt64),
+             Column("c2", ValueType::kInt64)});
+  {
+    TransactionContext init_tx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(init_tx, sc).GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(init_tx, "t", IndexSchema("idx_pk", {0})));
+    ASSERT_SUCCESS(init_tx.PreCommit());
+  }
+  TransactionContext tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tt, tx.GetTable("t"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st, tx.GetStats("t"));
+  RuleContext rctx;
+  rctx.tables = {{"t", tt}};
+  rctx.statistics = {{"t", st}};
+  RuleSet empty_rules;
+  auto make_recorder =
+      [](std::vector<std::pair<GroupId, PhysicalProperties>>* seen) {
+        return [seen](GroupId g, const Memo&, const LogicalExpression& e,
+                      const std::vector<BestPlan>&,
+                      const PhysicalProperties& req, const RuleContext&) {
+          seen->emplace_back(g, req);
+          if (e.operation == LogicalOperator::kScan) {
+            return std::vector<PlanAlternative>{
+                PlanAlternative{.plan = std::make_shared<ValuesPlan>(
+                                    Schema("t", {}), std::vector<Row>{}),
+                                .local_cost = 1.0,
+                                .estimated_rows = 10.0}};
+          }
+          return std::vector<PlanAlternative>{};
+        };
+      };
+
+  // Indexed leading key: 3-key TopN with nullopt NULLS emits only unordered
+  // and the normalized 1-key prefix [t.pk ASC NULLS FIRST].
+  {
+    Memo m;
+    m.SetTableSchemas({{"t", sc}});
+    const GroupId gt = m.Build({"t"});
+    const GroupId gtop = m.EnsureDerivedGroup({"t"}, "topn_idx");
+    ASSERT_TRUE(m.AddExpression(
+        gtop,
+        LogicalExpression{
+            .operation = LogicalOperator::kTopN,
+            .children = {gt},
+            .target_list = {NamedExpression(ColumnName("t", "pk")),
+                            NamedExpression(ColumnName("t", "c1")),
+                            NamedExpression(ColumnName("t", "c2"))},
+            .sort_ascending = {true, true, true},
+            .sort_nulls_first = {std::nullopt, std::nullopt, std::nullopt},
+            .limit_count = 10}));
+
+    std::vector<std::pair<GroupId, PhysicalProperties>> seen;
+    SearchEngine engine(std::move(m), empty_rules);
+    (void)engine.Optimize(gtop, PhysicalProperties{}, make_recorder(&seen),
+                          rctx);
+
+    bool saw_unord = false;
+    bool saw_pk_norm = false;
+    for (const auto& [g, req] : seen) {
+      if (g != gt) {
+        continue;
+      }
+      if (req.ordering.empty()) {
+        saw_unord = true;
+      } else {
+        EXPECT_EQ(req.ordering,
+                  (std::vector<ColumnName>{ColumnName("t", "pk")}));
+        EXPECT_EQ(req.sort_nulls_first,
+                  (std::vector<std::optional<bool>>{true}));
+        saw_pk_norm = true;
+      }
+    }
+    EXPECT_TRUE(saw_unord);
+    EXPECT_TRUE(saw_pk_norm);
+  }
+
+  // Unindexed leading key: 2-key TopN emits only unordered child request.
+  {
+    Memo m;
+    m.SetTableSchemas({{"t", sc}});
+    const GroupId gt = m.Build({"t"});
+    const GroupId gtop = m.EnsureDerivedGroup({"t"}, "topn_unidx");
+    ASSERT_TRUE(m.AddExpression(
+        gtop, LogicalExpression{
+                  .operation = LogicalOperator::kTopN,
+                  .children = {gt},
+                  .target_list = {NamedExpression(ColumnName("t", "c1")),
+                                  NamedExpression(ColumnName("t", "c2"))},
+                  .sort_ascending = {true, false},
+                  .sort_nulls_first = {std::nullopt, std::nullopt},
+                  .limit_count = 10}));
+
+    std::vector<std::pair<GroupId, PhysicalProperties>> seen;
+    SearchEngine engine(std::move(m), empty_rules);
+    (void)engine.Optimize(gtop, PhysicalProperties{}, make_recorder(&seen),
+                          rctx);
+
+    bool saw_unord = false;
+    for (const auto& [g, req] : seen) {
+      if (g == gt) {
+        EXPECT_TRUE(req.ordering.empty());
+        saw_unord = true;
+      }
+    }
+    EXPECT_TRUE(saw_unord);
+  }
+
+  // Unindexed Sort emits no soft ordering; indexed Sort emits only the
+  // matched prefix.
+  {
+    Memo m;
+    m.SetTableSchemas({{"t", sc}});
+    const GroupId gt = m.Build({"t"});
+    const GroupId gs = m.EnsureDerivedGroup({"t"}, "sort_pfx");
+    ASSERT_TRUE(m.AddExpression(
+        gs, LogicalExpression{
+                .operation = LogicalOperator::kSort,
+                .children = {gt},
+                .target_list = {NamedExpression(ColumnName("t", "pk")),
+                                NamedExpression(ColumnName("t", "c1"))},
+                .sort_ascending = {true, true},
+                .sort_nulls_first = {std::nullopt, std::nullopt}}));
+
+    std::vector<std::pair<GroupId, PhysicalProperties>> seen;
+    SearchEngine engine(std::move(m), empty_rules);
+    (void)engine.Optimize(gs, PhysicalProperties{}, make_recorder(&seen), rctx);
+
+    for (const auto& [g, req] : seen) {
+      if (g == gt && !req.ordering.empty()) {
+        EXPECT_EQ(req.ordering,
+                  (std::vector<ColumnName>{ColumnName("t", "pk")}));
+        EXPECT_EQ(req.sort_nulls_first,
+                  (std::vector<std::optional<bool>>{true}));
+      }
+    }
+  }
+
+  ASSERT_SUCCESS(tx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb::cascades
