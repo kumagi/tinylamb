@@ -7167,6 +7167,63 @@ TEST_F(SqlEngineExtraTest, UnnestAndDmlSyncCeFeedbackStatsEpoch) {
 }
 
 TEST_F(SqlEngineExtraTest,
+       UnnestSelectPropagatesCancellationInsteadOfNotImplemented) {
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE uc_t (id INT64 PRIMARY KEY, xs ARRAY<INT64>)");
+    RunSql(engine_.get(), &setup,
+           "INSERT INTO uc_t VALUES (1, [10, 20]), (2, [30])");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+  const std::vector<std::pair<std::string, size_t>> queries = {
+      {"SELECT x FROM UNNEST([1, 2, 3]) AS x ORDER BY x", 3U},
+      {"SELECT x, COUNT(*) FROM UNNEST([1, 2, 2]) AS x GROUP BY x ORDER BY x",
+       2U},
+      {"SELECT x FROM UNNEST([1, 2, 3]) AS x LIMIT 0", 0U},
+      {"SELECT x, ROW_NUMBER() OVER (ORDER BY x) FROM UNNEST([2, 1]) AS x "
+       "ORDER BY x",
+       2U},
+      {"SELECT uc_t.id, x FROM uc_t, UNNEST(uc_t.xs) AS x ORDER BY uc_t.id, x",
+       3U},
+  };
+  {
+    TransactionContext warm = database_->BeginReadOnlyContext();
+    for (const auto& [sql, expected_rows] : queries) {
+      EXPECT_EQ(RunSql(engine_.get(), &warm, sql).size(), expected_rows) << sql;
+    }
+    ASSERT_EQ(warm.PreCommit(), Status::kSuccess);
+  }
+
+  engine_->SetBypassPlanCache(true);
+  {
+    TransactionContext canceled = database_->BeginReadOnlyContext();
+    canceled.txn_.Cancel();
+    for (const auto& [sql, expected_rows] : queries) {
+      (void)expected_rows;
+      auto prepared = engine_->Prepare(canceled, sql);
+      ASSERT_FALSE(prepared.HasValue()) << sql;
+      EXPECT_EQ(prepared.GetStatus().GetCode(), StatusCode::kQueryCanceled)
+          << sql << ": " << prepared.GetStatus().GetMessage();
+    }
+    EXPECT_EQ(canceled.Abort(), Status::kSuccess);
+  }
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    const Transaction::ScopedThreadStatementDeadline expired(/*deadline_ns=*/1);
+    for (const auto& [sql, expected_rows] : queries) {
+      (void)expected_rows;
+      auto prepared = engine_->Prepare(ro, sql);
+      ASSERT_FALSE(prepared.HasValue()) << sql;
+      EXPECT_EQ(prepared.GetStatus().GetCode(), StatusCode::kQueryCanceled)
+          << sql << ": " << prepared.GetStatus().GetMessage();
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+  }
+  engine_->SetBypassPlanCache(false);
+}
+
+TEST_F(SqlEngineExtraTest,
        InlinedMultiRefCteReflattensAndPushesOuterWhereSoundly) {
   auto ctx = database_->BeginContext();
   RunSql(engine_.get(), &ctx,
