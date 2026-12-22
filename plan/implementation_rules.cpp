@@ -1053,10 +1053,13 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     }
   }
   const std::optional<double> card_ov = ctx.cardinality_override;
-  const double raw_fsel = Selectivity(st, sc, filter);
-  const double fsel = (filter && card_ov.has_value() && st.Rows() > 0)
-                          ? std::clamp(*card_ov / ToD(st.Rows()), 0.0, 1.0)
-                          : raw_fsel;
+  const std::optional<double> known_rows =
+      card_ov.has_value() ? card_ov : ctx.group_rows;
+  const double fsel = !filter ? 1.0
+                      : (known_rows.has_value() && st.Rows() > 0 &&
+                         (card_ov.has_value() || *known_rows > 0.0))
+                          ? std::clamp(*known_rows / ToD(st.Rows()), 0.0, 1.0)
+                          : Selectivity(st, sc, filter);
   if (!inc_idx) {
     return inc_fs ? Alts{BuildFullScanAlt(tbl, st, filter, fb_sel, fsel, rel,
                                           req, ctx)}
