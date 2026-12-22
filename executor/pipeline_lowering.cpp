@@ -475,6 +475,170 @@ SrcPtr MakeSingleRowSource(PipelineGraph* graph) {
   });
 }
 
+// R4a singleton kReduce sink: when input upper_bound <= 1, evaluates group
+// keys and canonical AggregateAccumulators directly without building any hash
+// table, partitioner, or post-aggregate sort stage. Always drains its input
+// to EOF so errors are never suppressed (G4).
+class OocSingletonReduceSink final : public PipelineSink {
+ public:
+  OocSingletonReduceSink(Schema input_schema, vector<Expression> group_keys,
+                         vector<Expression> agg_owners, Schema output_schema,
+                         string label)
+      : input_schema_(std::move(input_schema)),
+        group_keys_(std::move(group_keys)),
+        agg_owners_(std::move(agg_owners)),
+        output_schema_(std::move(output_schema)),
+        label_(std::move(label)) {}
+
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
+    return false;
+  }
+  [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
+    return 0;
+  }
+  Status Init(PipelineContext* /*ctx*/, size_t /*worker_count*/) override {
+    rows_consumed_ = 0;
+    groups_emitted_ = 0;
+    group_values_.clear();
+    accs_.clear();
+    shapes_.clear();
+    shapes_.reserve(agg_owners_.size());
+    for (const Expression& expr : agg_owners_) {
+      if (!expr || expr->Type() != TT::kAggregateExp) {
+        return Err(SC::kInvalidArgument,
+                   "singleton reduce expects aggregate expression");
+      }
+      shapes_.push_back(relational_detail::AggregateAccumulator::AnalyzeShape(
+          &expr->AsAggregateExpression(), &input_schema_));
+    }
+    if (group_keys_.empty()) {
+      EnsureAccumulators();
+    }
+    return Status::kSuccess;
+  }
+  Status Consume(PipelineContext* ctx, size_t /*worker_id*/,
+                 const DataChunk& input) override {
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    const size_t n_rows = input.Size();
+    for (size_t r = 0; r < n_rows; ++r) {
+      ++rows_consumed_;
+      if (rows_consumed_ > 1) {
+        return Err(SC::kInvalidArgument,
+                   "R4a singleton reduce received more than 1 row");
+      }
+      const Row row = input.RowAt(r);
+      group_values_.clear();
+      group_values_.reserve(group_keys_.size());
+      for (const Expression& key : group_keys_) {
+        ASSIGN_OR_RETURN(Value, kv, key->TryEvaluate(row, input_schema_));
+        group_values_.push_back(std::move(kv));
+      }
+      EnsureAccumulators();
+      for (size_t i = 0; i < agg_owners_.size(); ++i) {
+        const AggregateExpression& agg =
+            agg_owners_[i]->AsAggregateExpression();
+        if (accs_[i].IsDone()) {
+          continue;
+        }
+        if (agg.WhereFilter()) {
+          ASSIGN_OR_RETURN(Value, keep,
+                           agg.WhereFilter()->TryEvaluate(row, input_schema_));
+          if (!relational_detail::Truthy(keep)) {
+            continue;
+          }
+        }
+        relational_detail::AggregateInput agg_in;
+        if (LambAggregateTraits::CountStar(agg)) {
+          agg_in.value = Value(1);
+        } else if (agg.Child()) {
+          ASSIGN_OR_RETURN(Value, val,
+                           agg.Child()->TryEvaluate(row, input_schema_));
+          agg_in.value = std::move(val);
+        }
+        if (agg.Having() != AggregateHavingModifier::kNone &&
+            agg.HavingCondition()) {
+          ASSIGN_OR_RETURN(
+              Value, cond,
+              agg.HavingCondition()->TryEvaluate(row, input_schema_));
+          agg_in.condition = std::move(cond);
+        }
+        for (const auto& term : agg.InnerOrderBy()) {
+          ASSIGN_OR_RETURN(Value, ok,
+                           term.expression->TryEvaluate(row, input_schema_));
+          agg_in.order_keys.push_back(std::move(ok));
+        }
+        if (agg.SecondaryArg()) {
+          ASSIGN_OR_RETURN(Value, aux,
+                           agg.SecondaryArg()->TryEvaluate(row, input_schema_));
+          agg_in.auxiliary = std::move(aux);
+        }
+        for (const Expression& extra : agg.TrailingArgs()) {
+          if (!extra) continue;
+          ASSIGN_OR_RETURN(Value, tv, extra->TryEvaluate(row, input_schema_));
+          agg_in.trailing_values.push_back(std::move(tv));
+        }
+        RETURN_IF_FAIL(accs_[i].Add(std::move(agg_in)));
+      }
+    }
+    return Status::kSuccess;
+  }
+  Status Combine(PipelineContext* /*ctx*/) override { return Status::kSuccess; }
+  StatusOr<SrcPtr> Finalize(PipelineContext* /*ctx*/) override {
+    if (rows_consumed_ == 0 && !group_keys_.empty()) {
+      groups_emitted_ = 0;
+      return make_shared<StreamingExecutorSource>(
+          make_shared<ValuesExecutor>(vector<Row>{}), label_);
+    }
+    EnsureAccumulators();
+    vector<Value> cells;
+    cells.reserve(group_values_.size() + accs_.size());
+    for (Value& gv : group_values_) {
+      cells.push_back(std::move(gv));
+    }
+    for (auto& acc : accs_) {
+      ASSIGN_OR_RETURN(Value, fin, acc.TryFinish());
+      cells.push_back(std::move(fin));
+    }
+    groups_emitted_ = 1;
+    (void)output_schema_;
+    return make_shared<StreamingExecutorSource>(
+        make_shared<ValuesExecutor>(vector<Row>{Row(std::move(cells))}),
+        label_);
+  }
+  [[nodiscard]] string Describe() const override { return label_; }
+  void DumpExplain(std::ostream& out, int indent) const override {
+    out << string(static_cast<size_t>(std::max(0, indent)), ' ') << label_
+        << " Aggregate strategy=singleton_reduce rows=" << rows_consumed_
+        << " groups=" << groups_emitted_ << "\n";
+  }
+
+ private:
+  void EnsureAccumulators() {
+    if (accs_.size() == agg_owners_.size()) {
+      return;
+    }
+    accs_.clear();
+    accs_.reserve(agg_owners_.size());
+    for (size_t i = 0; i < agg_owners_.size(); ++i) {
+      accs_.emplace_back(&agg_owners_[i]->AsAggregateExpression(), shapes_[i]);
+    }
+  }
+
+  Schema input_schema_;
+  vector<Expression> group_keys_;
+  vector<Expression> agg_owners_;
+  Schema output_schema_;
+  string label_;
+  vector<relational_detail::AggregateAccumulator::Shape> shapes_;
+  vector<relational_detail::AggregateAccumulator> accs_;
+  vector<Value> group_values_;
+  uint64_t rows_consumed_{0};
+  size_t groups_emitted_{0};
+};
+
 class PipelineStreamExecutor final : public ExecutorBase {
  public:
   PipelineStreamExecutor(PipelineContext* pctx, SrcPtr source, OpVec ops,
@@ -2217,6 +2381,18 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
         return Err(SC::kInvalidArgument, "invalid transition operand");
       agg_owners.push_back(transition.aggregate);
     }
+    const size_t in_prod = ins.inputs.front().producer;
+    const auto in_card = high.Cardinality(in_prod);
+    const bool singleton_reduce =
+        in_card.upper_bound.has_value() && *in_card.upper_bound <= 1 &&
+        !ins.shared_cte && ins.regions.empty() &&
+        !ins.ContainsParameterSlots() &&
+        (in_prod >= high.Instructions().size() ||
+         !high.Instructions()[in_prod].Repeat().has_value()) &&
+        rg::all_of(agg_owners, [](const Expression& e) {
+          return e && e->Type() == TT::kAggregateExp &&
+                 !e->AsAggregateExpression().HasInnerGroupBy();
+        });
     if (!reduce->finalizers.empty()) {
       vector<NamedExpression> post_proj;
       const size_t gk_count = spec.groups.size();
@@ -2252,13 +2428,22 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
       auto group_key_origin = ProjectGroupKeyScanOrigin(
           lower, id, ins, group_key_exprs, final_schema, out->schema,
           out->scan_origin);
-      auto sink = MakeAggSink(graph, ins, out->schema,
-                              std::move(group_key_exprs), std::move(agg_owners),
-                              raw_schema, std::move(input_slots), true);
-      RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
-                                                 ins.label, raw_schema, false,
-                                                 ins.Completion(id)));
-      RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, raw_schema));
+      if (singleton_reduce) {
+        auto sink = MakeState<OocSingletonReduceSink>(
+            graph, out->schema, std::move(group_key_exprs),
+            std::move(agg_owners), raw_schema, ins.label);
+        RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
+                                                   ins.label, raw_schema, false,
+                                                   ins.Completion(id)));
+      } else {
+        auto sink = MakeAggSink(
+            graph, ins, out->schema, std::move(group_key_exprs),
+            std::move(agg_owners), raw_schema, std::move(input_slots), true);
+        RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
+                                                   ins.label, raw_schema, false,
+                                                   ins.Completion(id)));
+        RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, raw_schema));
+      }
       if (rewritten_having) {
         out->operators.push_back(MakeState<FilterOp>(
             graph, std::move(rewritten_having), raw_schema));
@@ -2283,6 +2468,21 @@ Status LowerCtx::Emit(size_t id, LoweredStream* out,
     auto group_key_origin =
         ProjectGroupKeyScanOrigin(lower, id, ins, group_key_exprs, agg_schema,
                                   out->schema, out->scan_origin);
+    if (singleton_reduce) {
+      auto sink = MakeState<OocSingletonReduceSink>(
+          graph, out->schema, std::move(group_key_exprs), std::move(agg_owners),
+          agg_schema, ins.label);
+      RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
+                                                 ins.label, agg_schema, false,
+                                                 ins.Completion(id)));
+      if (spec.having) {
+        out->operators.push_back(
+            MakeState<FilterOp>(graph, spec.having, agg_schema));
+      }
+      out->schema = agg_schema;
+      out->scan_origin = std::move(group_key_origin);
+      return Status::kSuccess;
+    }
     if (spec.groups.empty() && spec.outputs.size() == 1 &&
         out->schema.ColumnCount() == 1 && out->operators.empty()) {
       const auto& ae = spec.outputs[0].expression->AsAggregateExpression();

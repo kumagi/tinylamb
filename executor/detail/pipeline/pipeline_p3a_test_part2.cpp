@@ -2392,5 +2392,148 @@ TEST(PipelineP3aTest,
   EXPECT_FALSE(stale_target->single_.contains(1));
 }
 
+TEST(PipelineP3aTest, R4aSingletonReduceSkipsGroupingAndPreservesSemantics) {
+  const Schema schema(
+      "t", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  auto lower_agg =
+      [&](std::vector<Row> rows, bool grouped, bool ordered,
+          Expression having = {},
+          Expression agg_arg = {}) -> std::pair<std::string, std::vector<Row>> {
+    auto values = std::make_shared<ValuesPlan>(schema, std::move(rows));
+    std::vector<NamedExpression> groups;
+    if (grouped) {
+      groups.emplace_back("k", ColumnValueExp(ColumnName("t", "k")));
+    }
+    std::vector<NamedExpression> aggs;
+    aggs.emplace_back("cnt_all", AggregateExpressionExp(AggregationType::kCount,
+                                                        Expression()));
+    Expression col_x =
+        agg_arg ? std::move(agg_arg) : ColumnValueExp(ColumnName("t", "x"));
+    aggs.emplace_back("cnt_x",
+                      AggregateExpressionExp(AggregationType::kCount, col_x));
+    aggs.emplace_back("sum_x",
+                      AggregateExpressionExp(AggregationType::kSum, col_x));
+    AggregatePayload payload;
+    payload.group_keys = std::move(groups);
+    payload.aggregates = std::move(aggs);
+    payload.having = std::move(having);
+    Plan agg;
+    if (ordered) {
+      agg = std::make_shared<StreamAggregatePlan>(values, std::move(payload));
+    } else {
+      agg = std::make_shared<HashAggregatePlan>(values, std::move(payload));
+    }
+    std::string db_name = "r4a_db_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    TransactionContext txn = db->BeginContext();
+    PipelineLoweringOptions explain_opts;
+    explain_opts.capture_explain = true;
+    ASSIGN_OR_ASSERT_FAIL(
+        Executor, exec,
+        PipelineLowering::LowerToExecutor(agg, txn, explain_opts));
+    std::vector<Row> out;
+    DataChunk batch(agg->GetSchema(), 16);
+    while (exec->NextBatch(&batch, 16) > 0) {
+      for (size_t r = 0; r < batch.Size(); ++r) {
+        out.push_back(batch.RowAt(r));
+      }
+      batch.Reset();
+    }
+    EXPECT_SUCCESS(exec->GetStatus());
+    std::ostringstream oss;
+    exec->Explain(oss, 0);
+    EXPECT_SUCCESS(txn.Abort());
+    return {oss.str(), std::move(out)};
+  };
+
+  // 1-row grouped agg with NULL column: COUNT(*)=1, COUNT(NULL)=0,
+  // SUM(NULL)=NULL, uses singleton_reduce and skips AggregateOrder even when
+  // ordered=true.
+  {
+    auto [explain, out] =
+        lower_agg({Row({Value(int64_t{7}), Value()})}, /*grouped=*/true,
+                  /*ordered=*/true);
+    EXPECT_NE(explain.find("singleton_reduce"), std::string::npos) << explain;
+    EXPECT_EQ(explain.find("AggregateOrder"), std::string::npos) << explain;
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out[0], Row({Value(int64_t{7}), Value(int64_t{1}),
+                           Value(int64_t{0}), Value()}));
+  }
+
+  // 0-row grouped agg emits 0 rows (even with HAVING true).
+  {
+    auto [explain, out] = lower_agg({}, /*grouped=*/true, /*ordered=*/true,
+                                    ConstantValueExp(Value(true)));
+    EXPECT_EQ(out.size(), 0U);
+    EXPECT_EQ(explain.find("AggregateOrder"), std::string::npos) << explain;
+  }
+
+  // 0-row global agg emits 1 row: COUNT(*)=0, COUNT(x)=0, SUM(x)=NULL;
+  // HAVING false drops that row.
+  {
+    auto [explain, out] = lower_agg({}, /*grouped=*/false, /*ordered=*/false);
+    ASSERT_EQ(out.size(), 1U);
+    EXPECT_EQ(out[0], Row({Value(int64_t{0}), Value(int64_t{0}), Value()}));
+    (void)explain;
+  }
+  {
+    auto [explain, out] = lower_agg({}, /*grouped=*/false, /*ordered=*/false,
+                                    ConstantValueExp(Value(false)));
+    EXPECT_EQ(out.size(), 0U);
+    (void)explain;
+  }
+
+  // 1-row grouped agg with HAVING false drops the row.
+  {
+    auto [explain, out] = lower_agg(
+        {Row({Value(int64_t{7}), Value(int64_t{5})})},
+        /*grouped=*/true, /*ordered=*/false, ConstantValueExp(Value(false)));
+    EXPECT_NE(explain.find("singleton_reduce"), std::string::npos) << explain;
+    EXPECT_EQ(out.size(), 0U);
+  }
+
+  // 2-row grouped agg must NOT use singleton_reduce.
+  {
+    auto [explain, out] =
+        lower_agg({Row({Value(int64_t{1}), Value(int64_t{10})}),
+                   Row({Value(int64_t{2}), Value(int64_t{20})})},
+                  /*grouped=*/true, /*ordered=*/false);
+    EXPECT_EQ(explain.find("singleton_reduce"), std::string::npos) << explain;
+    EXPECT_EQ(out.size(), 2U);
+  }
+
+  // Error semantics preserved: 1-row grouped agg with 1/0 must return an error.
+  {
+    auto values = std::make_shared<ValuesPlan>(
+        schema, std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{0})})});
+    std::vector<NamedExpression> groups;
+    groups.emplace_back("k", ColumnValueExp(ColumnName("t", "k")));
+    std::vector<NamedExpression> aggs;
+    aggs.emplace_back(
+        "bad", AggregateExpressionExp(
+                   AggregationType::kSum,
+                   BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                       BinaryOperation::kDivide,
+                                       ColumnValueExp(ColumnName("t", "x")))));
+    AggregatePayload payload;
+    payload.group_keys = std::move(groups);
+    payload.aggregates = std::move(aggs);
+    auto agg = std::make_shared<HashAggregatePlan>(values, std::move(payload));
+    std::string db_name = "r4a_err_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    TransactionContext txn = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                          PipelineLowering::LowerToExecutor(agg, txn));
+    DataChunk batch(agg->GetSchema(), 16);
+    while (exec->NextBatch(&batch, 16) > 0) {
+      batch.Reset();
+    }
+    EXPECT_FALSE(exec->GetStatus().ok());
+    EXPECT_SUCCESS(txn.Abort());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
