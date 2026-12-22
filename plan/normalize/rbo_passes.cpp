@@ -132,16 +132,6 @@ ConstTruth EvalConstPred(const OptExpr& p) {
                                      : ConstTruth::kFalseOrNull;
 }
 
-bool HasQuery(const Expr& e) {  // NOLINT(misc-no-recursion)
-  return e && (e->Type() == TT::kQueryExp ||
-               rg::any_of(ExpressionChildren(e), HasQuery));
-}
-
-bool IsSetOp(LO op) {
-  return rd::OneOf(op, LO::kUnion, LO::kUnionAll, LO::kIntersect,
-                   LO::kIntersectAll, LO::kExcept, LO::kExceptAll);
-}
-
 bool SameColRef(const Col& a, const Col& b) {
   return (a.schema.empty() || b.schema.empty()
               ? (a.schema.empty() && b.schema.empty())
@@ -429,7 +419,7 @@ enum class MergeScanResult : uint8_t {
 MergeScanResult MergeFilterIntoScanSlot(NodePtr& slot, const Expr& pred,
                                         bool branch_local) {
   if (!slot || !IsFilterableLeaf(slot->expr) || slot->relations.size() != 1 ||
-      slot->sample_barrier || !pred || HasQuery(pred)) {
+      slot->sample_barrier || !pred || ExpressionContainsQuery(pred)) {
     return MergeScanResult::kRejected;
   }
   const Expr next = rd::CanonicalizeConjuncts(
@@ -1167,7 +1157,7 @@ size_t OuterToAntiRec(const Memo& m, PropCache& props,
   // outer_to_anti_join: Selection(LeftJoin(l, r))
   if (child.expr.operation == LO::kOuterJoin && child.kids.size() == 2 &&
       child.expr.join_type == 0 && rd::HasPred(child.expr) &&
-      !HasQuery(*child.expr.predicate)) {
+      !ExpressionContainsQuery(*child.expr.predicate)) {
     const StrSet lrels = rd::RelSet(child.kids[0]->relations);
     const StrSet rrels = rd::RelSet(child.kids[1]->relations);
     const LP& rprops = props.Get(*child.kids[1]);
@@ -1222,7 +1212,7 @@ size_t OuterToAntiRec(const Memo& m, PropCache& props,
       LogicalNode& c_ref = *child.kids[static_cast<size_t>(1 - side)];
       if (oj_ref.expr.operation != LO::kOuterJoin || oj_ref.kids.size() != 2 ||
           oj_ref.expr.join_type != 0 || !rd::HasPred(oj_ref.expr) ||
-          HasQuery(*oj_ref.expr.predicate)) {
+          ExpressionContainsQuery(*oj_ref.expr.predicate)) {
         continue;
       }
       const StrVec ac_rels =
@@ -1292,34 +1282,6 @@ size_t OuterToAntiRec(const Memo& m, PropCache& props,
 // ============================================================================
 // Pass 5: push_filter_through_ops (9 rules)
 // ============================================================================
-
-bool FreeOfDataDepErrors(const Expr& e) {  // NOLINT(misc-no-recursion)
-  if (!e) {
-    return false;
-  }
-  const TT t = e->Type();
-  if (rd::OneOf(t, TT::kConstantValue, TT::kColumnValue)) {
-    return true;
-  }
-  if (t == TT::kUnaryExp) {
-    const auto& u = e->AsUnaryExpression();
-    return rd::OneOf(u.Op(), UO::kIsNull, UO::kIsNotNull, UO::kNot, UO::kIsTrue,
-                     UO::kIsNotTrue, UO::kIsFalse, UO::kIsNotFalse) &&
-           FreeOfDataDepErrors(u.Child());
-  }
-  if (t == TT::kBinaryExp) {
-    const auto& b = e->AsBinaryExpression();
-    return (rd::IsAnyCmp(b.Op()) ||
-            rd::OneOf(b.Op(), BO::kAnd, BO::kOr, BO::kXor)) &&
-           FreeOfDataDepErrors(b.Left()) && FreeOfDataDepErrors(b.Right());
-  }
-  if (t == TT::kInExp) {
-    const auto& in = e->AsInExpression();
-    return FreeOfDataDepErrors(in.child_) &&
-           rg::all_of(in.list_, FreeOfDataDepErrors);
-  }
-  return false;
-}
 
 bool ExprHasNonBinaryCollation(const Memo& m, const StrVec& rels,
                                const Expr& x) {
@@ -1455,7 +1417,7 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
     std::vector<Expr> pushed, residual;
     for (const Expr& c : SplitConjuncts(pred)) {
       OptExpr rw;
-      if (c && rd::IsPureImmutableExpr(c)) {
+      if (c && IsPureScalarExpression(c)) {
         rw = rd::RewriteThroughOutputs(c, grouping);
         if (!rw) {
           rw = RewriteColumnsWithMap(c, map_col);
@@ -1464,8 +1426,7 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
       if (rw && *rw && !rd::ContainsAggregate(*rw) &&
           !ExprTouchesRels(*rw, anti_rels) &&
           !ExprHasNonBinaryCollation(m, arels, *rw) &&
-          (rd::SafePlannerExpression(m, *rw) ||
-           rd::SafeExtendedScanConjunct(m, *rw))) {
+          rd::SafePlannerExpression(m, *rw)) {
         pushed.push_back(std::move(*rw));
       } else {
         residual.push_back(c);
@@ -1581,8 +1542,8 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
   }
 
   // push_filter_past_setop
-  if (IsSetOp(cop) && !child.kids.empty()) {
-    if (!rd::IsPureImmutableExpr(pred)) {
+  if (rd::IsSetOp(cop) && !child.kids.empty()) {
+    if (!IsPureScalarExpression(pred)) {
       return false;
     }
     const auto names =
@@ -1677,7 +1638,7 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
 
   // unnest_filter_pushdown
   if (cop == LO::kUnnest && child.kids.size() == 1) {
-    if (!FreeOfDataDepErrors(pred) || !rd::SafePlannerExpression(m, pred)) {
+    if (!rd::SafePlannerExpression(m, pred)) {
       return false;
     }
     const Str alias =
@@ -1741,8 +1702,7 @@ void PushSingleRelConjunctsIntoJoin(const Memo& m, NodePtr& join,
         touched.insert(x.schema);
       }
       if (touched.size() == 1 && rd::Has(join->relations, *touched.begin()) &&
-          ((!unqual && rd::SafePlannerExpression(m, cand)) ||
-           rd::SafeExtendedScanConjunct(m, cand))) {
+          rd::SafePlannerExpression(m, cand)) {
         if (NodePtr* slot = LookupUniqueScanSlot(join, *touched.begin())) {
           const auto res = MergeFilterIntoScanSlot(*slot, cand, bl);
           if (res != MergeScanResult::kRejected) {
@@ -1776,7 +1736,7 @@ size_t PushFilterToScanRec(const Memo& m,
 
     // push_selection_into_scan
     if (IsFilterableLeaf(child->expr) && child->relations.size() == 1 &&
-        !child->sample_barrier && !HasQuery(pred)) {
+        !child->sample_barrier && !ExpressionContainsQuery(pred)) {
       const Str& rel = child->relations[0];
       const bool within = rg::all_of(pred->TouchedColumns(), [&](const Col& c) {
         return c.schema.empty() || c.schema == rel;
@@ -2488,7 +2448,7 @@ size_t SimplifyAggregatesRec(const Memo& m,
             const bool sw = rd::IsConst(bin.Left());
             const Expr& lhs = sw ? bin.Right() : bin.Left();
             const Expr& rhs = sw ? bin.Left() : bin.Right();
-            const BO op = sw ? rd::MirrorCmp(bin.Op()) : bin.Op();
+            const BO op = sw ? FlipComparison(bin.Op()) : bin.Op();
             const bool ok_b =
                 (ext == AT::kMax &&
                  (op == BO::kGreaterThan || op == BO::kGreaterThanEquals)) ||
@@ -2986,34 +2946,6 @@ size_t PushLimitTopNThroughUnionAllRec(
 // Pass 14: push_limit_topn_through_join (4 rules)
 // ============================================================================
 
-bool IsPureJoinSideExpr(const Expr& e) {  // NOLINT(misc-no-recursion)
-  if (!e) {
-    return false;
-  }
-  switch (e->Type()) {
-    case TT::kColumnValue:
-      return true;
-    case TT::kConstantValue:
-      return dynamic_cast<const ParameterSlot*>(e.get()) == nullptr;
-    case TT::kBinaryExp: {
-      const auto& b = e->AsBinaryExpression();
-      return (rd::IsAnyCmp(b.Op()) ||
-              rd::OneOf(b.Op(), BO::kAnd, BO::kOr, BO::kXor)) &&
-             IsPureJoinSideExpr(b.Left()) && IsPureJoinSideExpr(b.Right());
-    }
-    case TT::kUnaryExp:
-      return e->AsUnaryExpression().Op() != UO::kMinus &&
-             IsPureJoinSideExpr(e->AsUnaryExpression().Child());
-    case TT::kInExp:
-    case TT::kCaseExp: {
-      const auto ch = ExpressionChildren(e);
-      return !ch.empty() && rg::all_of(ch, IsPureJoinSideExpr);
-    }
-    default:
-      return false;
-  }
-}
-
 bool IsProvenOneToOneSide(const Memo& m, PropCache& props,
                           const LogicalNode& pnode, const LogicalNode& onode,
                           const Str& prel, const Str& orel, const Expr& jpred) {
@@ -3135,7 +3067,8 @@ size_t PushLimitTopNThroughJoinRec(
         e.limit_count.has_value() && *e.limit_count != 0 &&
         e.prior_limit_offset == 0 && !e.target_list.empty() &&
         e.target_list.size() == e.sort_ascending.size() &&
-        rd::HasPred(j.expr) && IsPureJoinSideExpr(*j.expr.predicate)) {
+        rd::HasPred(j.expr) &&
+        rd::SafePlannerExpression(m, *j.expr.predicate)) {
       size_t total = 0;
       if (!__builtin_add_overflow(*e.limit_count, e.limit_offset, &total) &&
           total != 0) {
@@ -3155,7 +3088,7 @@ size_t PushLimitTopNThroughJoinRec(
         bool any = false;
         const bool left_only =
             !already && rg::all_of(e.target_list, [&](const NE& k) {
-              return IsPureJoinSideExpr(k.expression) &&
+              return rd::SafePlannerExpression(m, k.expression) &&
                      rg::all_of(
                          k.expression->TouchedColumns(), [&](const Col& c) {
                            any = true;
@@ -3931,7 +3864,8 @@ size_t SimplifySetopsUnnestCteRec(
   }
 
   // setop_empty_simplification + setop_empty_identity
-  if (!sample_safe && IsSetOp(node->expr.operation) && node->kids.size() >= 2) {
+  if (!sample_safe && rd::IsSetOp(node->expr.operation) &&
+      node->kids.size() >= 2) {
     const LO sop = node->expr.operation;
     const auto is_empty = [](const NodePtr& k) {
       return k->expr.operation == LO::kEmpty;
@@ -4170,7 +4104,7 @@ size_t SimplifySetopsUnnestCteRec(
           }
           const Col& col = rd::ColOf(l ? bin.Left() : bin.Right());
           const Value& val = rd::ValOf(l ? bin.Right() : bin.Left());
-          const BO bop = l ? bin.Op() : rd::MirrorCmp(bin.Op());
+          const BO bop = l ? bin.Op() : FlipComparison(bin.Op());
           if (!rd::IsRangeCmp(bop) ||
               !IdentifierEquals(col.name, spec.column) ||
               (!col.schema.empty() &&

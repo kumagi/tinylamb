@@ -1205,6 +1205,9 @@ TEST(CascadesTest, PushSelectionThroughJoinMovesSingleRelationConjuncts) {
   // spanning one.
   Memo memo;
   const GroupId root = memo.Build({"a", "b"});
+  memo.SetTableSchemas({{"a", Schema("a", {Column("x", ValueType::kInt64),
+                                           Column("y", ValueType::kInt64)})},
+                        {"b", Schema("b", {Column("z", ValueType::kInt64)})}});
   const GroupId base_a = memo.EnsureGroup({"a"});
   const GroupId selection = memo.EnsureDerivedGroup({"a", "b"}, "selection");
   const Expression spanning = BinaryExpressionExp(
@@ -1931,6 +1934,8 @@ TEST(CascadesTest, ProjectionThroughOuterJoinIsConservativelySkipped) {
 TEST(CascadesTest, FilterIsPushedBelowDistinct) {
   Memo memo;
   const GroupId scan = memo.Build({"items"});
+  memo.SetTableSchemas(
+      {{"items", Schema("items", {Column("value", ValueType::kInt64)})}});
   const GroupId distinct = memo.EnsureDerivedGroup({"items"}, "distinct");
   ASSERT_TRUE(memo.AddExpression(
       distinct, LogicalExpression{.operation = LogicalOperator::kDistinct,

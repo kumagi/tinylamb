@@ -61,11 +61,6 @@ using TVec = std::vector<NE>;
 
 using Bld = RuleBuilder;
 
-bool IsNum(VT t) { return OneOf(t, VT::kInt64, VT::kDouble); }
-bool IsComposite(VT t) { return OneOf(t, VT::kArray, VT::kStruct); }
-bool IsIntOrNull(VT t) { return OneOf(t, VT::kInt64, VT::kNull); }
-bool IsLogicOp(BO o) { return OneOf(o, BO::kAnd, BO::kOr, BO::kXor); }
-bool IsAnyCmpOp(BO o) { return IsAnyCmp(o); }
 GId Derive(Memo& m, const StrVec& rels, SV tag, LE e, GIds forbid,
            GId inherit_from = kInvalidGroup) {
   return Bld{m, inherit_from}.Derive(rels, tag, std::move(e), forbid,
@@ -134,7 +129,7 @@ std::optional<ColConstCmp> MatchColConstCmp(const Expr& e,
   return h ? std::optional(ColConstCmp{
                  .col = ColOf(*h->side),
                  .val = ValOf(*h->cside),
-                 .op = h->on_left ? h->raw_op : MirrorCmp(h->raw_op)})
+                 .op = h->on_left ? h->raw_op : FlipComparison(h->raw_op)})
            : std::nullopt;
 }
 bool MemoColIsCI(const Memo& m, const Col& col, const Schema& fallback) {
@@ -158,150 +153,7 @@ bool MemoColIsCI(const Memo& m, const Col& col, const Schema& fallback) {
   return off >= 0 ? ci(&fallback.GetColumn(static_cast<size_t>(off)))
                   : ci(LookupSchemaCol(fallback, col.name));
 }
-bool HasTrailingUnescapedBackslash(SV pat) {
-  const size_t p = pat.find_last_not_of('\\');
-  return ((pat.size() - (p == SV::npos ? 0 : p + 1)) % 2) == 1;
-}
-bool ExtendedTypesComparable(VT l, VT r) {
-  return !IsComposite(l) && !IsComposite(r) &&
-         (l == VT::kNull || r == VT::kNull || l == r || (IsNum(l) && IsNum(r)));
-}
-bool IsIntConst(const Expr& e, int64_t expected) {
-  return IsConst(e) && !ValOf(e).IsNull() && ValOf(e).type == VT::kInt64 &&
-         !ValOf(e).IsUnsigned() && ValOf(e).value.int_value == expected;
-}
-
-// Proves `e` cannot throw on any row of `m`'s catalog schemas and returns its
-// result ValueType.
-std::optional<VT> SafeExtType(const Memo& m, const Expr& e, size_t depth = 0) {
-  if (!e || depth > 64) {
-    return std::nullopt;
-  }
-  auto rec = [&](const Expr& x) { return SafeExtType(m, x, depth + 1); };
-  auto opt = [](bool ok, VT t) { return ok ? std::optional(t) : std::nullopt; };
-  const Tag tag = e->Type();
-  if (tag == Tag::kConstantValue) {
-    const Value& v = ValOf(e);
-    return v.IsNull() ? std::optional(VT::kNull)
-                      : opt(!IsComposite(v.type), v.type);
-  }
-  if (tag == Tag::kColumnValue) {
-    const auto ct = ResolveMemoColumnType(m, ColOf(e));
-    return ct && !IsComposite(*ct) ? ct : std::nullopt;
-  }
-  if (tag == Tag::kUnaryExp) {
-    const auto& u = e->AsUnaryExpression();
-    const auto ct = rec(u.Child());
-    return !ct ? std::nullopt
-           : OneOf(u.Op(), UO::kIsNull, UO::kIsNotNull)
-               ? std::optional(VT::kInt64)
-           : u.Op() == UO::kNot
-               ? opt(IsIntOrNull(*ct), VT::kInt64)
-               : opt(u.Op() == UO::kMinus && *ct == VT::kDouble, VT::kDouble);
-  }
-  if (tag == Tag::kBinaryExp) {
-    const auto& b = e->AsBinaryExpression();
-    const BO op = b.Op();
-    if (OneOf(op, BO::kLike, BO::kNotLike)) {
-      if (!b.Left() || !IsConst(b.Right()) ||
-          CollationOfExpression(e) != Collation::kNone ||
-          CollationOfExpression(b.Left()) != Collation::kNone) {
-        return std::nullopt;
-      }
-      const Value& pat = ValOf(b.Right());
-      const bool pok =
-          pat.IsNull() ||
-          (pat.type == VT::kVarChar && !pat.IsCaseInsensitive() &&
-           !HasTrailingUnescapedBackslash(pat.value.varchar_value));
-      const auto lt = pok ? rec(b.Left()) : std::nullopt;
-      return opt(lt && (pat.IsNull() || OneOf(*lt, VT::kVarChar, VT::kNull)),
-                 VT::kInt64);
-    }
-    const auto lt = rec(b.Left()), rt = rec(b.Right());
-    if (!lt || !rt) {
-      return std::nullopt;
-    }
-    if (IsLogicOp(op) || IsAnyCmpOp(op)) {
-      return opt(IsLogicOp(op) ? (IsIntOrNull(*lt) && IsIntOrNull(*rt))
-                               : ExtendedTypesComparable(*lt, *rt),
-                 VT::kInt64);
-    }
-    if (!OneOf(op, BO::kAdd, BO::kSubtract, BO::kMultiply)) {
-      return std::nullopt;
-    }
-    const bool zl = IsIntConst(b.Left(), 0), zr = IsIntConst(b.Right(), 0);
-    const bool si =
-        *lt == VT::kInt64 && *rt == VT::kInt64 &&
-        ((op == BO::kAdd && (zl || zr)) || (op == BO::kSubtract && zr) ||
-         (op == BO::kMultiply &&
-          (zl || zr || IsIntConst(b.Left(), 1) || IsIntConst(b.Right(), 1))));
-    return (*lt == VT::kNull || *rt == VT::kNull) ? std::optional(VT::kNull)
-           : (op == BO::kAdd && *lt == VT::kVarChar && *rt == VT::kVarChar)
-               ? std::optional(VT::kVarChar)
-           : (IsNum(*lt) && IsNum(*rt) &&
-              (*lt == VT::kDouble || *rt == VT::kDouble))
-               ? std::optional(VT::kDouble)
-               : opt(si, VT::kInt64);
-  }
-  if (tag == Tag::kInExp) {
-    const auto& in = e->AsInExpression();
-    const auto ct = rec(in.child_);
-    return opt(ct && rg::all_of(in.list_,
-                                [&](const Expr& it) {
-                                  const auto t = rec(it);
-                                  return t && ExtendedTypesComparable(*ct, *t);
-                                }),
-               VT::kInt64);
-  }
-  if (tag != Tag::kFunctionCallExp) {
-    return std::nullopt;
-  }
-  const auto& fn = e->AsFunctionCallExpression();
-  const Str& nm = fn.FuncName();
-  const auto& args = fn.Args();
-  const size_t na = args.size();
-  auto all_is = [&](VT want) {
-    return rg::all_of(args, [&](const Expr& a) {
-      const auto t = rec(a);
-      return t && OneOf(*t, want, VT::kNull);
-    });
-  };
-  if ((OneOf(nm, "upper", "lower") && na == 1) ||
-      (OneOf(nm, "trim", "ltrim", "rtrim") &&
-       OneOf(na, size_t{1}, size_t{2}))) {
-    return opt(all_is(VT::kVarChar), VT::kVarChar);
-  }
-  if (na == 1 &&
-      (nm == "abs" || OneOf(nm, "length", "char_length", "character_length",
-                            "byte_length", "octet_length"))) {
-    return nm == "abs" ? opt(all_is(VT::kDouble), VT::kDouble)
-                       : opt(all_is(VT::kVarChar), VT::kInt64);
-  }
-  if ((nm != "coalesce" || na == 0) && (nm != "ifnull" || na != 2)) {
-    return std::nullopt;
-  }
-  VT common = VT::kNull;
-  for (const Expr& a : args) {
-    const auto at = rec(a);
-    if (!at || (*at != VT::kNull && common != *at && common != VT::kNull &&
-                !(IsNum(common) && IsNum(*at)))) {
-      return std::nullopt;
-    }
-    if (*at != VT::kNull && common != *at) {
-      common = common == VT::kNull ? *at : VT::kDouble;
-    }
-  }
-  return common;
-}
-bool SafeExtendedPlannerExpr(const Memo& m, const Expr& e) {
-  return e && IsPureImmutableExpr(e) && !ContainsParameterSlot(e) &&
-         (SafePlannerExpression(m, e) || SafeExtType(m, e).has_value());
-}
 }  // namespace
-
-bool SafeExtendedScanConjunct(const Memo& memo, const Expression& expr) {
-  return SafeExtendedPlannerExpr(memo, expr);
-}
 
 bool ValuesColumnCompatible(const Column& bc, const Column& fc,
                             const Value* val) {
@@ -412,7 +264,7 @@ std::optional<Expression> RemapUnionExprToBranch(
       rep &&
       (rep->Type() == Tag::kColumnValue ||
        (rep->Type() == Tag::kConstantValue && !ContainsParameterSlot(rep)) ||
-       (IsPureImmutableExpr(rep) && ExpressionCannotThrowForPlanner(rep)));
+       SummarizeEffects(rep).SafeToDuplicateOrDrop());
   return rep && (!require_safe_eval || rep_safe) ? OptExpr(rep) : std::nullopt;
 }
 

@@ -825,6 +825,10 @@ TEST(CascadesTest, AuditOuterJoinProofKeepsSuffixedRelationsDistinct) {
 TEST(CascadesTest, OuterToInnerJoinOnNullRejectingFilter) {
   Memo memo;
   (void)memo.Build({"t1", "t2"});
+  memo.SetTableSchemas(
+      {{"t1", Schema("t1", {Column("id", ValueType::kInt64)})},
+       {"t2", Schema("t2", {Column("id", ValueType::kInt64),
+                            Column("val", ValueType::kInt64)})}});
   const GroupId left = memo.EnsureGroup({"t1"});
   const GroupId right = memo.EnsureGroup({"t2"});
   const GroupId oj_group = memo.EnsureDerivedGroup({"t1", "t2"}, "loj");
@@ -905,6 +909,10 @@ TEST(CascadesTest, OuterToInnerJoinOnNullRejectingIsNotNull) {
 TEST(CascadesTest, OuterJoinAssociativity) {
   Memo memo;
   (void)memo.Build({"a", "b", "c"});
+  memo.SetTableSchemas({{"a", Schema("a", {Column("id", ValueType::kInt64)})},
+                        {"b", Schema("b", {Column("id", ValueType::kInt64),
+                                           Column("c_id", ValueType::kInt64)})},
+                        {"c", Schema("c", {Column("id", ValueType::kInt64)})}});
   const GroupId a = memo.EnsureGroup({"a"});
   const GroupId b = memo.EnsureGroup({"b"});
   const GroupId c = memo.EnsureGroup({"c"});
@@ -947,6 +955,10 @@ TEST(CascadesTest, OuterJoinAssociativity) {
 TEST(CascadesTest, SemiJoinInnerJoinReorder) {
   Memo memo;
   (void)memo.Build({"r", "s", "t"});
+  memo.SetTableSchemas({{"r", Schema("r", {Column("s_id", ValueType::kInt64),
+                                           Column("t_id", ValueType::kInt64)})},
+                        {"s", Schema("s", {Column("id", ValueType::kInt64)})},
+                        {"t", Schema("t", {Column("id", ValueType::kInt64)})}});
   const GroupId r = memo.EnsureGroup({"r"});
   const GroupId s = memo.EnsureGroup({"s"});
   const GroupId t = memo.EnsureGroup({"t"});
@@ -1266,6 +1278,8 @@ TEST(CascadesTest, LogicalPropertiesAggregationAndLimitOne) {
 TEST(CascadesTest, PushSelectionThroughWindowOnPartitionColumns) {
   Memo memo;
   (void)memo.Build({"t1"});
+  memo.SetTableSchemas(
+      {{"t1", Schema("t1", {Column("part_col", ValueType::kInt64)})}});
   const GroupId scan = memo.EnsureGroup({"t1"});
   const GroupId win_group = memo.EnsureDerivedGroup({"t1"}, "win");
   const Expression rn_call = WindowFunctionCallExp(
@@ -1539,6 +1553,10 @@ TEST(CascadesTest, InferFilterFromEquivalenceClassTransitiveChain) {
 TEST(CascadesTest, PushSemiJoinThroughInnerJoin) {
   Memo memo;
   (void)memo.Build({"t1", "t2", "t3"});
+  memo.SetTableSchemas(
+      {{"t1", Schema("t1", {Column("id", ValueType::kInt64)})},
+       {"t2", Schema("t2", {Column("id", ValueType::kInt64)})},
+       {"t3", Schema("t3", {Column("id", ValueType::kInt64)})}});
   const GroupId t1 = memo.EnsureGroup({"t1"});
   const GroupId t2 = memo.EnsureGroup({"t2"});
   const GroupId t3 = memo.EnsureGroup({"t3"});
@@ -2936,6 +2954,10 @@ TEST(CascadesTest, OuterFetchTiesPushesThroughLeftJoin) {
   for (const bool with_ties : {false, true}) {
     Memo memo;
     (void)memo.Build({"l", "r"});
+    memo.SetTableSchemas(
+        {{"l", Schema("l", {Column("id", ValueType::kInt64),
+                            Column("score", ValueType::kInt64)})},
+         {"r", Schema("r", {Column("id", ValueType::kInt64)})}});
     const GroupId l_scan = memo.EnsureGroup({"l"});
     const GroupId r_scan = memo.EnsureGroup({"r"});
     const GroupId ojoin = memo.EnsureDerivedGroup({"l", "r"}, "left_outer");

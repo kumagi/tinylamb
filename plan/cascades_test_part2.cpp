@@ -1880,6 +1880,8 @@ TEST(CascadesTest, IntersectExceptLoweringUsesNullSafeRowEquality) {
 TEST(CascadesTest, UnnestFilterPushdown) {
   Memo memo;
   const GroupId scan = memo.Build({"t1"});
+  memo.SetTableSchemas(
+      {{"t1", Schema("t1", {Column("id", ValueType::kInt64)})}});
   const GroupId unnest_group = memo.EnsureDerivedGroup({"t1"}, "unnest_grp");
   memo.AddExpression(unnest_group,
                      LogicalExpression{.operation = LogicalOperator::kUnnest,

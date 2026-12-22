@@ -20,11 +20,6 @@ using GId = cascades::GroupId;
 
 constexpr size_t kMaxLogicalTreeDepth = 512;
 
-bool IsSetOp(LO op) {
-  return rd::OneOf(op, LO::kUnion, LO::kUnionAll, LO::kIntersect,
-                   LO::kIntersectAll, LO::kExcept, LO::kExceptAll);
-}
-
 bool IsJoinOp(LO op) {
   return rd::OneOf(op, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin, LO::kSemiJoin,
                    LO::kAntiJoin);
@@ -129,7 +124,7 @@ Status VerifyNode(const LogicalNode& node, size_t depth) {
     }
     return Status::kSuccess;
   }
-  if (IsSetOp(op)) {
+  if (rd::IsSetOp(op)) {
     if (node.kids.size() < 2) {
       return bad("set-op LogicalNode needs at least two children");
     }

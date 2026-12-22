@@ -2729,13 +2729,20 @@ TEST_F(OptimizerTest,
       BinaryExpressionExp(ColumnValueExp(ColumnName("Sc1", "c3")),
                           BinaryOperation::kAdd, ConstantValueExp(Value(1.0))),
       BinaryOperation::kGreaterThan, ConstantValueExp(Value(20.0)));
+  const Expression abs_pred = BinaryExpressionExp(
+      std::make_shared<FunctionCallExpression>(
+          "abs",
+          std::vector<Expression>{ColumnValueExp(ColumnName("Sc1", "c3"))}),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(20.0)));
   const Expression unqual_pred =
       BinaryExpressionExp(ColumnValueExp(ColumnName("", "d4")),
                           BinaryOperation::kEquals, ConstantValueExp(Value(5)));
   const Expression combined = BinaryExpressionExp(
       BinaryExpressionExp(like_pred, BinaryOperation::kAnd, lower_pred),
       BinaryOperation::kAnd,
-      BinaryExpressionExp(arith_pred, BinaryOperation::kAnd, unqual_pred));
+      BinaryExpressionExp(
+          BinaryExpressionExp(arith_pred, BinaryOperation::kAnd, abs_pred),
+          BinaryOperation::kAnd, unqual_pred));
   memo.AddExpression(root,
                      cascades::LogicalExpression{
                          .operation = cascades::LogicalOperator::kSelection,
@@ -2754,7 +2761,10 @@ TEST_F(OptimizerTest,
   const std::string g1_filter = out.Get(g1).filter->ToString();
   EXPECT_NE(g1_filter.find("LIKE"), std::string::npos) << g1_filter;
   EXPECT_NE(g1_filter.find("lower"), std::string::npos) << g1_filter;
-  EXPECT_NE(g1_filter.find('+'), std::string::npos) << g1_filter;
+  EXPECT_NE(g1_filter.find("abs"), std::string::npos) << g1_filter;
+  // DOUBLE + DOUBLE may overflow to Inf and throw, so SummarizeEffects keeps
+  // may_throw=true and leaves it above the join.
+  EXPECT_EQ(g1_filter.find('+'), std::string::npos) << g1_filter;
   ASSERT_NE(out.Get(g2).filter, nullptr);
   const std::string g2_filter = out.Get(g2).filter->ToString();
   EXPECT_NE(g2_filter.find("Sc2.d4"), std::string::npos) << g2_filter;

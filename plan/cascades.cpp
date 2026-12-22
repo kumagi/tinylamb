@@ -86,10 +86,6 @@ bool SameExpr(const Expr& a, const Expr& b) {
   return (!a && !b) ||
          (a && b && ExpressionIdentity(a) == ExpressionIdentity(b));
 }
-bool IsSetOp(LO op) {
-  return OneOf(op, LO::kUnion, LO::kUnionAll, LO::kIntersect, LO::kIntersectAll,
-               LO::kExcept, LO::kExceptAll);
-}
 template <typename Range>
 std::string FormatIds(const Range& ids, char prefix, char suffix) {
   std::string out;
@@ -186,8 +182,8 @@ bool ConjunctionIsContradictory(const std::vector<Expr>& conjuncts) {
       if (IsCol(b.Left()) && IsConst(b.Right())) {
         preds.push_back({ColOf(b.Left()).ToString(), b.Op(), ValOf(b.Right())});
       } else if (IsConst(b.Left()) && IsCol(b.Right())) {
-        preds.push_back(
-            {ColOf(b.Right()).ToString(), MirrorCmp(b.Op()), ValOf(b.Left())});
+        preds.push_back({ColOf(b.Right()).ToString(), FlipComparison(b.Op()),
+                         ValOf(b.Left())});
       }
     }
   }
@@ -298,9 +294,9 @@ int ConjunctCostClass(const Expr& c) {
     const bool lc = IsCol(b.Left());
     const bool rc = IsCol(b.Right());
     if ((lc && IsConst(b.Right())) || (IsConst(b.Left()) && rc)) {
-      return IsOrdCmp(op) ? 1 : 3;
+      return IsRelationalComparison(op) ? 1 : 3;
     }
-    return (lc && rc && IsOrdCmp(op)) ? 2 : 4;
+    return (lc && rc && IsRelationalComparison(op)) ? 2 : 4;
   }
   return OneOf(t, TT::kInExp, TT::kCastExp) ? 3
          : t == TT::kFunctionCallExp        ? 5
@@ -690,11 +686,13 @@ void MatchTransferableFilter(const Expr& c, bool norm_eq_left, EmitFn&& emit) {
     emit(ColOf(b.Left()), false, [&](const Col& to) {
       return BinaryExpressionExp(ColumnValueExp(to), BO::kLike, b.Right());
     });
-  } else if (IsOrdCmp(op) && IsCol(b.Left()) && IsConst(b.Right())) {
+  } else if (IsRelationalComparison(op) && IsCol(b.Left()) &&
+             IsConst(b.Right())) {
     emit(ColOf(b.Left()), op == BO::kEquals, [&](const Col& to) {
       return BinaryExpressionExp(ColumnValueExp(to), op, b.Right());
     });
-  } else if (IsOrdCmp(op) && IsCol(b.Right()) && IsConst(b.Left())) {
+  } else if (IsRelationalComparison(op) && IsCol(b.Right()) &&
+             IsConst(b.Left())) {
     emit(ColOf(b.Right()), op == BO::kEquals, [&](const Col& to) {
       return (norm_eq_left && op == BO::kEquals)
                  ? BinaryExpressionExp(ColumnValueExp(to), op, b.Left())
@@ -1031,7 +1029,7 @@ Expr CanonicalizeConjuncts(const Expr& pred) {
   }
   auto cs = SplitConjuncts(pred);
   const auto reorder_safe = [](const Expr& c) {
-    return c && IsPureImmutableExpr(c) && ExpressionCannotThrowForPlanner(c);
+    return c && SummarizeEffects(c).SafeToDuplicateOrDrop();
   };
   const auto cmp = [](const Expr& a, const Expr& b) {
     if (const int la = ConjunctCostClass(a), lb = ConjunctCostClass(b);
@@ -3577,8 +3575,8 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
 }
 
 constexpr bool IsIdempotentAgg(AT t) noexcept {
-  return OneOf(t, AT::kMin, AT::kMax, AT::kLogicalAnd, AT::kLogicalOr,
-               AT::kBitAnd, AT::kBitOr);
+  const AggregateTraits tr = GetAggregateTraits(t);
+  return tr.idempotent_distinct && tr.is_deterministic;
 }
 
 Expr SubstUnmatchedAggs(const Expr& e) {  // NOLINT(misc-no-recursion)
@@ -3613,117 +3611,6 @@ Expr SubstUnmatchedAggs(const Expr& e) {  // NOLINT(misc-no-recursion)
     }
   }
   return rb;
-}
-
-bool PlannerCmpCompat(const Memo& m, const Col& col, const Value& v) {
-  const auto ct = ResolveMemoColumnType(m, col);
-  if (OneOf(v.type, VT::kStruct, VT::kArray) ||
-      (ct && OneOf(*ct, VT::kStruct, VT::kArray))) {
-    return false;
-  }
-  if (!ct) {
-    return m.GetTableSchemas().empty();
-  }
-  if (v.IsNull()) {
-    return true;
-  }
-  const Column* c = LookupMemoCol(m, col);
-  if (*ct == v.type) {
-    if (*ct == VT::kVarChar && c != nullptr && c->GetCollation() != 0 &&
-        v.Collation() != 0 && c->GetCollation() != v.Collation()) {
-      return false;
-    }
-    return true;
-  }
-  return OneOf(*ct, VT::kInt64, VT::kDouble, VT::kNumeric) &&
-         OneOf(v.type, VT::kInt64, VT::kDouble, VT::kNumeric);
-}
-
-bool SchemaFreeSafe(const Memo& m,
-                    const Expr& e) {  // NOLINT(misc-no-recursion)
-  if (!e || ContainsParameterSlot(e)) {
-    return false;
-  }
-  switch (e->Type()) {
-    case TT::kConstantValue:
-    case TT::kColumnValue:
-      return true;
-    case TT::kUnaryExp: {
-      const auto& u = e->AsUnaryExpression();
-      return OneOf(u.Op(), UO::kIsNull, UO::kIsNotNull) &&
-             SchemaFreeSafe(m, u.Child());
-    }
-    case TT::kInExp: {
-      const auto& in = e->AsInExpression();
-      if (!IsCol(in.child_) && !IsConst(in.child_)) {
-        return false;
-      }
-      return SchemaFreeSafe(m, in.child_) &&
-             rg::all_of(in.list_, [&](const Expr& it) {
-               if (!SchemaFreeSafe(m, it)) {
-                 return false;
-               }
-               if (IsCol(in.child_) && IsConst(it)) {
-                 return PlannerCmpCompat(m, ColOf(in.child_), ValOf(it));
-               }
-               if (IsConst(in.child_) && IsCol(it)) {
-                 return PlannerCmpCompat(m, ColOf(it), ValOf(in.child_));
-               }
-               if (IsCol(in.child_) && IsCol(it)) {
-                 const auto lt = ResolveMemoColumnType(m, ColOf(in.child_));
-                 const auto rt = ResolveMemoColumnType(m, ColOf(it));
-                 if ((!lt || !rt) && !m.GetTableSchemas().empty()) {
-                   return false;
-                 }
-                 return (!lt || *lt != VT::kStruct) &&
-                        (!rt || *rt != VT::kStruct) &&
-                        !ColumnsProvenDifferentType(m, ColOf(in.child_),
-                                                    ColOf(it));
-               }
-               return IsConst(in.child_) && IsConst(it) &&
-                      TryEvaluateBinary(BO::kEquals, ValOf(in.child_),
-                                        ValOf(it))
-                          .HasValue();
-             });
-    }
-    case TT::kBinaryExp: {
-      const auto& b = e->AsBinaryExpression();
-      if (OneOf(b.Op(), BO::kAnd, BO::kOr, BO::kXor)) {
-        return SchemaFreeSafe(m, b.Left()) && SchemaFreeSafe(m, b.Right());
-      }
-      if (!IsAnyCmp(b.Op()) || !SchemaFreeSafe(m, b.Left()) ||
-          !SchemaFreeSafe(m, b.Right())) {
-        return false;
-      }
-      if (IsConst(b.Left()) && IsConst(b.Right())) {
-        return ExpressionCannotThrowForPlanner(e);
-      }
-      if (IsCol(b.Left()) && IsCol(b.Right())) {
-        const auto lt = ResolveMemoColumnType(m, ColOf(b.Left()));
-        const auto rt = ResolveMemoColumnType(m, ColOf(b.Right()));
-        if ((!lt || !rt) && !m.GetTableSchemas().empty()) {
-          return false;
-        }
-        const auto is_t = [](std::optional<VT> x, VT t) {
-          return x && *x == t;
-        };
-        return !is_t(lt, VT::kStruct) && !is_t(rt, VT::kStruct) &&
-               !(IsRangeCmp(b.Op()) &&
-                 (is_t(lt, VT::kArray) || is_t(rt, VT::kArray))) &&
-               !ColumnsProvenDifferentType(m, ColOf(b.Left()),
-                                           ColOf(b.Right()));
-      }
-      if (IsCol(b.Left()) && IsConst(b.Right())) {
-        return PlannerCmpCompat(m, ColOf(b.Left()), ValOf(b.Right()));
-      }
-      if (IsCol(b.Right()) && IsConst(b.Left())) {
-        return PlannerCmpCompat(m, ColOf(b.Right()), ValOf(b.Left()));
-      }
-      return false;
-    }
-    default:
-      return false;
-  }
 }
 
 void WalkAggScope(const Expr& e,  // NOLINT(misc-no-recursion)
@@ -3814,18 +3701,18 @@ std::optional<VT> ResolveMemoColumnType(const Memo& m, const Col& col) {
   const Column* c = col.name == "*" ? nullptr : LookupMemoCol(m, col);
   return c != nullptr ? std::optional(c->Type()) : std::nullopt;
 }
-bool IsPureImmutableExpr(const Expr& e) {  // NOLINT(misc-no-recursion)
-  return e &&
-         !OneOf(e->Type(), TT::kQueryExp, TT::kAggregateExp,
-                TT::kWindowFunctionExp, TT::kLambdaExp) &&
-         (e->Type() != TT::kFunctionCallExp ||
-          GetFunctionVolatility(e->AsFunctionCallExpression().FuncName()) ==
-              Volatility::kImmutable) &&
-         rg::all_of(ExpressionChildren(e), IsPureImmutableExpr);
-}
 bool SafePlannerExpression(const Memo& m, const Expr& e) {
-  return IsPureImmutableExpr(e) &&
-         (ExpressionCannotThrowForPlanner(e) || SchemaFreeSafe(m, e));
+  if (!e) {
+    return false;
+  }
+  const EffectSummary eff =
+      SummarizeEffects(e, [&](const ColumnName& col) -> const Column* {
+        return col.name == "*" ? nullptr : LookupMemoCol(m, col);
+      });
+  if (!eff.IsPure() || eff.has_param_slot) {
+    return false;
+  }
+  return !eff.may_throw || !SummarizeEffects(e).may_throw;
 }
 bool GroupSubtreeHasVolatileOrSample(const Memo& m, GroupId root) {
   std::vector<GroupId> stack{root};

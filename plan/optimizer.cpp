@@ -110,7 +110,7 @@ bool IsStar(const Named& n) {
 }
 bool IsLo(BO o) { return o == BO::kGreaterThan || o == BO::kGreaterThanEquals; }
 bool IsHi(BO o) { return o == BO::kLessThan || o == BO::kLessThanEquals; }
-bool IsCmp(BO o) { return rd::IsOrdCmp(o); }
+bool IsCmp(BO o) { return IsRelationalComparison(o); }
 bool IsUniqueOrPk(const Column& c) {
   return c.GetConstraint().ctype == Constraint::kPrimaryKey ||
          c.GetConstraint().IsUnique();
@@ -208,8 +208,6 @@ bool ContainsTag(const Expr& e, TT tag, bool stop_q) {
             return ContainsTag(ch, tag, stop_q);
           }));
 }
-bool HasQuery(const Expr& e) { return ContainsTag(e, TT::kQueryExp, false); }
-
 // Excludes rules that bypass sample_barrier, duplicate samples, or assume
 // unsampled 1:1 containment across TABLESAMPLE relations.
 cascades::RuleSet BuildSampleSafeRuleSet(const cascades::RuleSet& base) {
@@ -358,87 +356,22 @@ Opt<CrossEq> DirectCrossEq(const Expr& e, const Tables& tables,
   return eq;
 }
 
-Exprs SplitOr(const Expr& e) {
-  Exprs st = e ? Exprs{e} : Exprs{}, out;
-  while (!st.empty()) {
-    Expr cur = std::move(st.back());
-    st.pop_back();
-    if (IsBin(cur, BO::kOr)) {
-      st.push_back(BinOf(cur).Right());
-      st.push_back(BinOf(cur).Left());
-    } else {
-      out.push_back(std::move(cur));
-    }
-  }
-  return out;
-}
-
-Opt<std::pair<VT, uint8_t>> ResolveMeta(const Expr& e, const Tables& tables) {
-  if (IsConst(e)) {
-    return std::make_pair(ValOf(e).type, ValOf(e).Collation());
-  }
-  if (!IsCol(e)) {
-    return nullopt;
-  }
-  const StrSet rels = ColumnRelations(ColOf(e), tables);
-  const auto it = rels.size() == 1 ? tables.find(*rels.begin()) : tables.end();
-  const Column* c = (it != tables.end() && it->second)
-                        ? FindBareCol(*it->second, ColOf(e).name)
-                        : nullptr;
-  return c != nullptr
-             ? Opt<std::pair<VT, uint8_t>>({c->Type(), c->GetCollation()})
-             : nullopt;
-}
-
-bool PredCannotThrow(const Expr& e, const Tables& tables, bool outer_on) {
+bool PredCannotThrow(const Expr& e, const Tables& tables) {
   if (!e) {
-    return !outer_on && ExpressionCannotThrowForPlanner(e);
-  }
-  if (ExpressionCannotThrowForPlanner(e)) {
-    return true;
-  }
-  if (outer_on && e->Type() == TT::kUnaryExp) {
-    const UO op = UnOf(e).Op();
-    return (op == UO::kNot || op == UO::kIsNull || op == UO::kIsNotNull ||
-            op == UO::kIsTrue || op == UO::kIsFalse || op == UO::kIsNotTrue ||
-            op == UO::kIsNotFalse) &&
-           PredCannotThrow(UnOf(e).Child(), tables, true);
-  }
-  if (e->Type() != TT::kBinaryExp) {
     return false;
   }
-  const auto& b = BinOf(e);
-  const BO op = b.Op();
-  if (op == BO::kAnd || op == BO::kOr || (outer_on && op == BO::kXor)) {
-    return PredCannotThrow(b.Left(), tables, outer_on) &&
-           PredCannotThrow(b.Right(), tables, outer_on);
-  }
-  const bool cmp_ok =
-      IsCmp(op) ||
-      (outer_on && (op == BO::kIsDistinctFrom || op == BO::kIsNotDistinctFrom));
-  if (!cmp_ok || (outer_on && (!PredCannotThrow(b.Left(), tables, true) ||
-                               !PredCannotThrow(b.Right(), tables, true)))) {
-    return false;
-  }
-  const auto lm = ResolveMeta(b.Left(), tables);
-  const auto rm = ResolveMeta(b.Right(), tables);
-  if (!lm || !rm) {
-    return false;
-  }
-  const VT lt = lm->first, rt = rm->first;
-  const auto is_num = [](VT t) { return t == VT::kInt64 || t == VT::kDouble; };
-  const auto is_temporal = [](VT t) {
-    return t == VT::kDate || t == VT::kTimestamp || t == VT::kDatetime ||
-           t == VT::kTime || t == VT::kInterval;
-  };
-  if (!outer_on) {
-    return lt == rt && (is_num(lt) || is_temporal(lt));
-  }
-  return lt != VT::kArray && rt != VT::kArray &&
-         (lt == VT::kNull || rt == VT::kNull ||
-          (lt == rt ? (lt != VT::kVarChar || lm->second == 0 ||
-                       rm->second == 0 || lm->second == rm->second)
-                    : (is_num(lt) && is_num(rt))));
+  const EffectSummary eff =
+      SummarizeEffects(e, [&](const ColumnName& col) -> const Column* {
+        const StrSet rels = ColumnRelations(col, tables);
+        if (rels.size() != 1) {
+          return nullptr;
+        }
+        const auto it = tables.find(*rels.begin());
+        return (it != tables.end() && it->second)
+                   ? FindBareCol(*it->second, col.name)
+                   : nullptr;
+      });
+  return !eff.may_throw || !SummarizeEffects(e).may_throw;
 }
 
 std::vector<CrossEq> InferCommonOrJoinEqs(const Exprs& conjs,
@@ -453,12 +386,12 @@ std::vector<CrossEq> InferCommonOrJoinEqs(const Exprs& conjs,
   }
   std::vector<CrossEq> inferred;
   for (const Expr& c : conjs) {
-    if (!IsBin(c, BO::kOr) || !(rd::SafePlannerExpression(memo, c) ||
-                                (SafeToReduceEvaluationCount(c) &&
-                                 PredCannotThrow(c, tables, false)))) {
+    if (!IsBin(c, BO::kOr) ||
+        !(rd::SafePlannerExpression(memo, c) ||
+          (IsPureScalarExpression(c) && PredCannotThrow(c, tables)))) {
       continue;
     }
-    const Exprs brs = SplitOr(c);
+    const Exprs brs = ::tinylamb::SplitDisjuncts(c);
     if (brs.size() < 2 || brs.size() > 64) {
       continue;
     }
@@ -829,7 +762,7 @@ Opt<QueryData> TryEliminateUnusedOuterJoin(const QueryData& q,
   }
   const auto& edge = q.outer_joins_[0];
   auto tables_opt = LoadTables(q, ctx);
-  if (!tables_opt || !PredCannotThrow(edge.on_condition, *tables_opt, true)) {
+  if (!tables_opt || !PredCannotThrow(edge.on_condition, *tables_opt)) {
     return nullopt;
   }
   const Tables& tables = *tables_opt;
@@ -1541,7 +1474,9 @@ Expr SimplifyFilter(const Expr& pred, const Schema& sc) {
     if (!keep[i]) {
       continue;
     }
-    const Exprs brs = IsBin(conjs[i], BO::kOr) ? SplitOr(conjs[i]) : Exprs{};
+    const Exprs brs = IsBin(conjs[i], BO::kOr)
+                          ? ::tinylamb::SplitDisjuncts(conjs[i])
+                          : Exprs{};
     if (!brs.empty() && siblings_safe(i, i) &&
         rg::all_of(brs, [&](const Expr& br) {
           const Expr f = SimplifyFilter(br, sc);
@@ -1605,7 +1540,7 @@ Opt<QueryData> TryEliminateSelfJoin(const QueryData& q, const Nameds& exp_sel,
                       [&](const Expr& ch) { return self(self, ch); });
   };
   const auto expr_blocked = [&](const Expr& e) {
-    return e && (HasQuery(e) || rd::TreeContainsWindowCall(e) ||
+    return e && (ExpressionContainsQuery(e) || rd::TreeContainsWindowCall(e) ||
                  has_complex_agg(has_complex_agg, e));
   };
   if (expr_blocked(q.where_) || expr_blocked(q.having_) ||
@@ -1783,7 +1718,8 @@ size_t ReduceOuterJoins(const QueryData& qd, const Tables& tables,
       return hits.size() == 1 && rels.contains(*hits.begin());
     };
     return rg::any_of(preds, [&](const Expr& p) {
-      return p && !HasQuery(p) && !rd::TreeContainsWindowCall(p) &&
+      return p && !ExpressionContainsQuery(p) &&
+             !rd::TreeContainsWindowCall(p) &&
              ExpressionRejectsNullsWhere(p, matches, false);
     });
   };
@@ -1984,7 +1920,7 @@ size_t ReduceOuterJoins(const QueryData& qd, const Tables& tables,
     size_t p = 0;
     while (
         p < edges.size() && edges[p].join_kind == 3 &&
-        !HasQuery(edges[p].on_condition) &&
+        !ExpressionContainsQuery(edges[p].on_condition) &&
         SafeToReduceEvaluationCountWithSchema(edges[p].on_condition, in_sc)) {
       ++p;
     }
@@ -2319,7 +2255,7 @@ StatusOr<size_t> NormalizeOrderBy(const QueryData& qd, const Tables& tables,
     if (!null_supplied && col.IsNotNull()) {
       return true;
     }
-    if (!qd.where_ || HasQuery(qd.where_) ||
+    if (!qd.where_ || ExpressionContainsQuery(qd.where_) ||
         rd::TreeContainsWindowCall(qd.where_)) {
       return false;
     }
@@ -2638,7 +2574,7 @@ StatusOr<size_t> NormalizeOrderBy(const QueryData& qd, const Tables& tables,
       continue;
     }
     if (can_reduce_keys && e && !rd::TreeContainsWindowCall(e) &&
-        !HasQuery(e) && !ContainsParameterSlot(e) &&
+        !ExpressionContainsQuery(e) && !ContainsParameterSlot(e) &&
         SafeToReduceEvaluationCountWithSchema(e, in_sc)) {
       const ExpressionBase* base = plan_detail::UnwrapCollateKey(e);
       const Str base_text = base != nullptr ? base->ToString() : e->ToString();
@@ -2840,7 +2776,7 @@ size_t PushOuterJoinPredicates(
       for (size_t i = 0; i < above.size(); ++i) {
         const Expr& c = above[i];
         StrSet rels;
-        if (is_true(c) || HasQuery(c) ||
+        if (is_true(c) || ExpressionContainsQuery(c) ||
             !ConjunctRels(c, tables, opaque, &rels) || rels.empty() ||
             !is_subset(rels, nd.rels) || TouchesAny(rels, blocked) ||
             !SafeToReduceEvaluationCountWithSchema(c, in_sc)) {
@@ -2875,7 +2811,7 @@ size_t PushOuterJoinPredicates(
     std::vector<Item> meta_l, meta_r;
     const auto route = [&](const Expr& c, bool from_on, size_t idx,
                            bool allow_l, bool allow_r) {
-      if ((!allow_l && !allow_r) || is_true(c) || HasQuery(c)) {
+      if ((!allow_l && !allow_r) || is_true(c) || ExpressionContainsQuery(c)) {
         return;
       }
       StrSet rels;
@@ -3242,7 +3178,7 @@ ConjClass ClassifySubConj(const Expr& c, const ScopeMaps& in,
   // QueryExpression::TouchedColumns() omits columns inside the subquery body,
   // so verify nested subqueries cannot reference `out` (or any enclosing scope)
   // before treating `c` as purely inner and detaching it onto a join RHS.
-  if (HasQuery(c)) {
+  if (ExpressionContainsQuery(c)) {
     std::vector<ScopeMaps> allowed{in};
     if (ExprSubqueriesMayReferenceOutside(c, &allowed, ctx, 0)) {
       return ConjClass::kReject;
@@ -3277,7 +3213,8 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
       !sub.HasLimit() || (exists && sub.Offset() == 0 && sub.Limit() > 0);
   const bool grouped_exists = exists && !sub.GroupBy().empty();
   const bool having_ok =
-      !sub.Having() || (grouped_exists && !HasQuery(sub.Having()));
+      !sub.Having() ||
+      (grouped_exists && !ExpressionContainsQuery(sub.Having()));
   const bool select_agg_ok =
       grouped_exists || rg::none_of(sub.SelectList(), [](const Named& i) {
         return rd::ContainsAggregate(i.expression);
@@ -3287,9 +3224,9 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
       rg::any_of(sub.SelectList(),
                  [](const Named& i) {
                    return rd::TreeContainsWindowCall(i.expression) ||
-                          HasQuery(i.expression);
+                          ExpressionContainsQuery(i.expression);
                  }) ||
-      rg::any_of(sub.GroupBy(), HasQuery) || sub.IsGroupAll() ||
+      rg::any_of(sub.GroupBy(), ExpressionContainsQuery) || sub.IsGroupAll() ||
       sub.IsGroupByAll() || !sub.GroupingSets().empty() ||
       !sub.GroupingSetKeys().empty() || sub.HasDistinctOn() || sub.WithTies() ||
       (!exists && !sub.GroupBy().empty()) || !having_ok || !limit_ok ||
@@ -3338,7 +3275,7 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
       const ConjClass cc =
           ClassifySubConj(e, inner_sc, outer_sc, ctx, &ok, &ik);
       if (cc == ConjClass::kReject) {
-        if (!exists || HasQuery(e)) {
+        if (!exists || ExpressionContainsQuery(e)) {
           return false;
         }
         bool has_inner = false;
@@ -3432,7 +3369,8 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
       }
       const ScopeMaps empty_outer;
       for (const Expr& g : sub.GroupBy()) {
-        if (g == nullptr || g->Type() == TT::kConstantValue || HasQuery(g)) {
+        if (g == nullptr || g->Type() == TT::kConstantValue ||
+            ExpressionContainsQuery(g)) {
           return nullopt;
         }
         auto qg = QualifyExpr(g, inner_sc, empty_outer);
@@ -3701,7 +3639,7 @@ bool IsSupportedGroupingAgg(const AggregateExpression& a) {
 }
 
 bool SupportsGroupingOutputExpr(const Expr& e, bool* saw_agg) {
-  if (!e || HasQuery(e) || rd::TreeContainsWindowCall(e)) {
+  if (!e || ExpressionContainsQuery(e) || rd::TreeContainsWindowCall(e)) {
     return false;
   }
   if (e->Type() == TT::kAggregateExp) {
@@ -3727,7 +3665,7 @@ bool Optimizer::SupportsGrouping(const Exprs& keys, const Nameds& outputs) {
     return false;
   }
   for (const Expr& k : keys) {
-    if (!k || HasQuery(k) || rd::TreeContainsWindowCall(k) ||
+    if (!k || ExpressionContainsQuery(k) || rd::TreeContainsWindowCall(k) ||
         rd::ContainsAggregate(k)) {
       return false;
     }
@@ -3750,8 +3688,9 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
                                            const Expression& having,
                                            const GroupingTailSpec& tail) {
   const Expression eff_having = tail.having ? tail.having : having;
-  if (!SupportsGrouping(keys, outputs) || HasQuery(core.where_) ||
-      HasQuery(eff_having)) {
+  if (!SupportsGrouping(keys, outputs) ||
+      ExpressionContainsQuery(core.where_) ||
+      ExpressionContainsQuery(eff_having)) {
     return Status::kNotImplemented;
   }
   if (!tail.order_expressions.empty() &&
@@ -3865,7 +3804,7 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
       if (!e || !*ok) {
         return e;
       }
-      if (HasQuery(e) || rd::TreeContainsWindowCall(e)) {
+      if (ExpressionContainsQuery(e) || rd::TreeContainsWindowCall(e)) {
         *ok = false;
         return e;
       }
@@ -3922,7 +3861,8 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
   if (!tail.order_expressions.empty()) {
     rw_order.reserve(tail.order_expressions.size());
     for (const Expr& ord : tail.order_expressions) {
-      if (!ord || HasQuery(ord) || rd::TreeContainsWindowCall(ord)) {
+      if (!ord || ExpressionContainsQuery(ord) ||
+          rd::TreeContainsWindowCall(ord)) {
         return Status::kNotImplemented;
       }
       Expr bound_ord;
@@ -5361,11 +5301,11 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     }
   }
 
-  bool any_query_expr = HasQuery(eff_pred);
+  bool any_query_expr = ExpressionContainsQuery(eff_pred);
   std::unordered_set<Col> touched = eff_pred->TouchedColumns();
   const auto touch = [&](const Expr& e) {
     if (e) {
-      if (HasQuery(e)) {
+      if (ExpressionContainsQuery(e)) {
         any_query_expr = true;
       }
       touched.merge(e->TouchedColumns());
@@ -5474,7 +5414,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   const auto collect_or_envelopes = [&](const Exprs& list,
                                         const StrSet* allowed_rels) {
     for (const Expr& c : list) {
-      if (!IsBin(c, BO::kOr) || HasQuery(c) ||
+      if (!IsBin(c, BO::kOr) || ExpressionContainsQuery(c) ||
           !rd::SafePlannerExpression(memo, c)) {
         continue;
       }
@@ -5538,10 +5478,10 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         }
         StrSet rels;
         const bool all_in_from =
-            !HasQuery(c) && ConjunctRels(c, rctx.tables, opaque, &rels) &&
-            !rels.empty() && rg::all_of(rels, [&](const Str& r) {
-              return from_set.contains(r);
-            });
+            !ExpressionContainsQuery(c) &&
+            ConjunctRels(c, rctx.tables, opaque, &rels) && !rels.empty() &&
+            rg::all_of(rels,
+                       [&](const Str& r) { return from_set.contains(r); });
         // Single-relation predicates on opaque/sampled leaves stay above the
         // leaf because their implementation rules do not read Group::filter.
         // Multi-relation predicates over q.from_ are placed on kJoin via
@@ -5741,8 +5681,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
           !rctx.tables.contains(sub_rel) &&
           rg::find(q.from_, spec.from[0]) == q.from_.end() &&
           rg::find(root_rels, spec.from[0]) == root_rels.end() &&
-          !rg::any_of(spec.inner_conjs, HasQuery) &&
-          !rg::any_of(spec.residual_conjs, HasQuery)) {
+          !rg::any_of(spec.inner_conjs, ExpressionContainsQuery) &&
+          !rg::any_of(spec.residual_conjs, ExpressionContainsQuery)) {
         const Str& rel = spec.from[0];
         const Str& phys = PhysName(spec.aliases, rel);
         auto tbl_or = ctx.GetTable(phys);

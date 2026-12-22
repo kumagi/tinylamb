@@ -383,6 +383,9 @@ TEST(CascadesTest, AggregateUnionTranspose) {
 TEST(CascadesTest, WindowPartitionFilterPushdownUsesCanonicalRule) {
   Memo memo;
   (void)memo.Build({"t1"});
+  memo.SetTableSchemas(
+      {{"t1", Schema("t1", {Column("part", ValueType::kInt64),
+                            Column("val", ValueType::kInt64)})}});
   const GroupId scan = memo.EnsureGroup({"t1"});
   const GroupId win_group = memo.EnsureDerivedGroup({"t1"}, "win_node");
   memo.AddExpression(
@@ -573,6 +576,8 @@ TEST(CascadesTest, AuditJoinInferenceDoesNotStrengthenBranchLocalScans) {
 TEST(CascadesTest, SplitSelectionOverJoinPushesConjunctsOfBothSides) {
   Memo memo;
   const GroupId root = memo.Build({"a", "b"});
+  memo.SetTableSchemas({{"a", Schema("a", {Column("x", ValueType::kInt64)})},
+                        {"b", Schema("b", {Column("z", ValueType::kInt64)})}});
   const GroupId selection = memo.EnsureDerivedGroup({"a", "b"}, "selection");
   LogicalExpression expression;
   expression.operation = LogicalOperator::kSelection;
@@ -646,6 +651,7 @@ TEST(CascadesTest, PushSelectionThroughProjectionRewritesPredicate) {
   // Selection below must reference the underlying column instead.
   Memo memo;
   const GroupId scan = memo.Build({"a"});
+  memo.SetTableSchemas({{"a", Schema("a", {Column("x", ValueType::kInt64)})}});
   const GroupId proj_group = memo.EnsureDerivedGroup({"a"}, "proj");
   ASSERT_TRUE(memo.AddExpression(
       proj_group, LogicalExpression{.operation = LogicalOperator::kProjection,
@@ -686,6 +692,8 @@ TEST(CascadesTest, PushSelectionThroughAggregationFiltersGroupingKeys) {
   // aggregation still applies to the filtered input.
   Memo memo;
   const GroupId scan = memo.Build({"a"});
+  memo.SetTableSchemas({{"a", Schema("a", {Column("x", ValueType::kInt64),
+                                           Column("y", ValueType::kInt64)})}});
   const GroupId agg_group = memo.EnsureDerivedGroup({"a"}, "agg");
   ASSERT_TRUE(memo.AddExpression(
       agg_group,
@@ -732,6 +740,8 @@ TEST(CascadesTest, PushFilterThroughLeftJoinLeftSide) {
   // input before the outer join; unmatched left rows are still NULL-padded.
   Memo memo;
   (void)memo.Build({"a", "b"});
+  memo.SetTableSchemas({{"a", Schema("a", {Column("x", ValueType::kInt64)})},
+                        {"b", Schema("b", {Column("y", ValueType::kInt64)})}});
   const GroupId join_group = memo.EnsureDerivedGroup({"a", "b"}, "outer-join");
   ASSERT_TRUE(memo.AddExpression(
       join_group, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
@@ -1036,6 +1046,11 @@ TEST(CascadesTest, InnerJoinToSemiJoinForIdempotentAggsAndRefusesSum) {
   auto check_for_agg_type = [](AggregationType type, bool distinct) {
     Memo memo;
     (void)memo.Build({"l", "r"});
+    memo.SetTableSchemas(
+        {{"l", Schema("l", {Column("id", ValueType::kInt64),
+                            Column("dept", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)})},
+         {"r", Schema("r", {Column("id", ValueType::kInt64)})}});
     const GroupId left = memo.EnsureGroup({"l"});
     const GroupId right = memo.EnsureGroup({"r"});
     const GroupId join_group = memo.EnsureDerivedGroup({"l", "r"}, "j");
@@ -1337,6 +1352,9 @@ TEST(CascadesTest,
   {
     Memo memo;
     const GroupId scan = memo.Build({"t"});
+    memo.SetTableSchemas(
+        {{"t", Schema("t", {Column("k", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)})}});
     const GroupId agg_group = memo.EnsureDerivedGroup({"t"}, "grouped_agg");
     memo.AddExpression(
         agg_group,
@@ -2169,6 +2187,11 @@ TEST(CascadesTest,
   {
     Memo memo;
     (void)memo.Build({"a", "b", "c"});
+    memo.SetTableSchemas(
+        {{"a", Schema("a", {Column("id", ValueType::kInt64),
+                            Column("dt", ValueType::kInt64)})},
+         {"b", Schema("b", {Column("id", ValueType::kInt64)})},
+         {"c", Schema("c", {Column("dt", ValueType::kInt64)})}});
     const GroupId ga = memo.EnsureGroup({"a"});
     const GroupId gb = memo.EnsureGroup({"b"});
     const GroupId gc = memo.EnsureGroup({"c"});
@@ -2362,6 +2385,13 @@ TEST(CascadesTest,
   {
     Memo memo;
     (void)memo.Build({"f", "d1", "d2"});
+    memo.SetTableSchemas(
+        {{"f", Schema("f", {Column("c_sk", ValueType::kInt64),
+                            Column("d_sk", ValueType::kInt64)})},
+         {"d1", Schema("d1", {Column("c_sk", ValueType::kInt64),
+                              Column("name", ValueType::kVarChar)})},
+         {"d2", Schema("d2", {Column("d_sk", ValueType::kInt64),
+                              Column("dt", ValueType::kInt64)})}});
     const GroupId gf = memo.EnsureGroup({"f"});
     const GroupId gd1 = memo.EnsureGroup({"d1"});
     const GroupId gd2 = memo.EnsureGroup({"d2"});
@@ -2686,10 +2716,7 @@ TEST(CascadesTest, StructOrderingComparisonIsNotSafeExtendedExpr) {
   EXPECT_FALSE(rule_detail::SafePlannerExpression(memo, col_lt_col));
   EXPECT_FALSE(rule_detail::SafePlannerExpression(memo, col_lt_const));
   EXPECT_FALSE(rule_detail::SafePlannerExpression(memo, col_eq_col));
-  EXPECT_FALSE(rule_detail::SafeExtendedScanConjunct(memo, col_lt_col));
-  EXPECT_FALSE(rule_detail::SafeExtendedScanConjunct(memo, col_lt_const));
-  EXPECT_FALSE(rule_detail::SafeExtendedScanConjunct(memo, col_eq_col));
-  EXPECT_TRUE(rule_detail::SafeExtendedScanConjunct(memo, int_lt_const));
+  EXPECT_TRUE(rule_detail::SafePlannerExpression(memo, int_lt_const));
 }
 
 TEST(CascadesTest,
@@ -3600,6 +3627,10 @@ TEST(CascadesTest, ApplyDecorrelateToJoinTransformsUncorrelatedApplyOnly) {
   // kApply and not become kJoin.
   Memo corr_memo;
   (void)corr_memo.Build({"a", "b"}, {});
+  corr_memo.SetTableSchemas(
+      {{"a", Schema("a", {Column("k", ValueType::kInt64)})},
+       {"b", Schema("b", {Column("k", ValueType::kInt64),
+                          Column("v", ValueType::kInt64)})}});
   const GroupId cga = corr_memo.EnsureGroup({"a"});
   const GroupId cgb = corr_memo.EnsureDerivedGroup({"b"}, "corr_inner");
   corr_memo.Get(cgb).filter = pred;
@@ -3626,6 +3657,9 @@ TEST(CascadesTest, ApplyDecorrelateToJoinTransformsUncorrelatedApplyOnly) {
   {
     Memo m2;
     (void)m2.Build({"a", "b"}, {});
+    m2.SetTableSchemas({{"a", Schema("a", {Column("k", ValueType::kInt64)})},
+                        {"b", Schema("b", {Column("k", ValueType::kInt64),
+                                           Column("v", ValueType::kInt64)})}});
     const GroupId g_a = m2.EnsureGroup({"a"});
     const GroupId g_b = m2.EnsureGroup({"b"});
     const Expression local_pred = BinaryExpressionExp(
@@ -6708,7 +6742,7 @@ TEST(CascadesTest, NativeTemporalFingerprintsRulesAndProperties) {
               ColumnValueExp(ColumnName("t", "s")), BinaryOperation::kEquals,
               ConstantValueExp(
                   Value::Interval(IntervalValue::Parse("0-0 1 0:0:0"))))));
-  EXPECT_TRUE(rule_detail::SafeExtendedScanConjunct(
+  EXPECT_TRUE(rule_detail::SafePlannerExpression(
       sm,
       BinaryExpressionExp(
           FunctionCallExp("coalesce", {ColumnValueExp(ColumnName("t", "iv")),

@@ -17,6 +17,7 @@
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/op_traits.hpp"
 #include "expression/rewrite.hpp"
 #include "plan/cascades.hpp"
 
@@ -53,22 +54,10 @@ inline bool IsRangeCmp(BinaryOperation op) {
                BinaryOperation::kGreaterThan,
                BinaryOperation::kGreaterThanEquals);
 }
-inline bool IsOrdCmp(BinaryOperation op) {
-  return op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals ||
-         IsRangeCmp(op);
-}
-inline bool IsAnyCmp(BinaryOperation op) {
-  return IsOrdCmp(op) || OneOf(op, BinaryOperation::kIsDistinctFrom,
-                               BinaryOperation::kIsNotDistinctFrom);
-}
-inline BinaryOperation MirrorCmp(BinaryOperation op) {
-  return op == BinaryOperation::kLessThan      ? BinaryOperation::kGreaterThan
-         : op == BinaryOperation::kGreaterThan ? BinaryOperation::kLessThan
-         : op == BinaryOperation::kLessThanEquals
-             ? BinaryOperation::kGreaterThanEquals
-         : op == BinaryOperation::kGreaterThanEquals
-             ? BinaryOperation::kLessThanEquals
-             : op;
+inline bool IsSetOp(LogicalOperator op) {
+  return OneOf(op, LogicalOperator::kUnion, LogicalOperator::kUnionAll,
+               LogicalOperator::kIntersect, LogicalOperator::kIntersectAll,
+               LogicalOperator::kExcept, LogicalOperator::kExceptAll);
 }
 inline std::optional<std::pair<ColumnName, ColumnName>> MatchColEq(
     const Expression& e) {
@@ -249,7 +238,6 @@ bool RelationHasNonBinaryCollation(const Memo& memo,
                                    const std::string& relation);
 bool ColumnIsDeclaredNonNull(const Memo& memo, const std::string& relation,
                              const ColumnName& column);
-bool SafeExtendedScanConjunct(const Memo& memo, const Expression& expr);
 std::string ExpressionIdentity(const Expression& expression);
 bool IsMultiplicityInsensitiveAggregate(const AggregateExpression& agg);
 Expression StripRedundantDistinctInExpr(  // NOLINT(misc-no-recursion)
@@ -271,7 +259,6 @@ std::optional<std::string> SingleUniqueKeyEquality(const Memo& memo,
 bool ValuesColumnCompatible(const Column& branch_col, const Column& first_col,
                             const Value* value);
 bool HavingConjunctRejectsUnmatchedGroup(const Expression& resolved_conjunct);
-bool IsPureImmutableExpr(const Expression& expression);
 bool SafePlannerExpression(const Memo& memo, const Expression& expression);
 bool GroupSubtreeHasVolatileOrSample(const Memo& memo, GroupId root);
 // Extracts sound single-relation disjunctive envelope predicates from a

@@ -35,6 +35,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
+#include "expression/op_traits.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
@@ -611,17 +612,9 @@ bool ContainsExprKind(const Expr& e, TT kind) {
                  return ContainsExprKind(ch, kind);
                }));
 }
-bool HasQuery(const Expr& e) { return ContainsExprKind(e, TT::kQueryExp); }
 bool HasAgg(const Expr& e) { return ContainsExprKind(e, TT::kAggregateExp); }
 bool IsHolistic(const Expr& e) {
   return HasAgg(e) || ContainsExprKind(e, TT::kWindowFunctionExp);
-}
-bool DeterministicForPushdown(const Expr& e) {
-  return ExpressionCannotThrowForPlanner(e) &&
-         (e->Type() != TT::kFunctionCallExp ||
-          GetFunctionVolatility(e->AsFunctionCallExpression().FuncName()) ==
-              Volatility::kImmutable) &&
-         rg::all_of(ExpressionChildren(e), DeterministicForPushdown);
 }
 bool CanShortCircuitUnorderedLimit(const QueryData& q, const PP& req) {
   return q.limit_count_.has_value() && *q.limit_count_ != 0 && !q.distinct_ &&
@@ -1154,7 +1147,7 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
   auto peeks = relational_detail::BuildIntegerPeeks(pf, nullptr, sc);
   const bool keep_clust = !req.ordering.empty() &&
                           ClusteredOrderColumn(tbl, st) != kNoClusteredColumn;
-  const bool filter_has_query = filter && HasQuery(filter);
+  const bool filter_has_query = filter && ExpressionContainsQuery(filter);
   bool narrow = ScanProjectionEnabled() && !req.require_row_position &&
                 !keep_clust && !filter_has_query &&
                 fb_sel.size() < sc.ColumnCount();
@@ -3424,16 +3417,6 @@ bool SamePhysicalJoinType(const Schema& lsc, const CN& l, const Schema& rsc,
          lc->IsUnsigned() == rc->IsUnsigned() &&
          lc->IsVector() == rc->IsVector();
 }
-BO MirrorOp(BO op) {
-  return op == BO::kLessThan
-             ? BO::kGreaterThan
-             : (op == BO::kLessThanEquals
-                    ? BO::kGreaterThanEquals
-                    : (op == BO::kGreaterThan
-                           ? BO::kLessThan
-                           : (op == BO::kGreaterThanEquals ? BO::kLessThanEquals
-                                                           : op)));
-}
 bool IsBandCmp(BO op) {
   return op == BO::kLessThan || op == BO::kLessThanEquals ||
          op == BO::kGreaterThan || op == BO::kGreaterThanEquals;
@@ -3464,7 +3447,7 @@ bool ExtractSpanningBin(const Expr& conj, const Schema& lsc, const Schema& rsc,
   }
   *lc = fwd ? lhs : rhs;
   *rc = fwd ? rhs : lhs;
-  *op_out = (rev && mirror) ? MirrorOp(bin.Op()) : bin.Op();
+  *op_out = (rev && mirror) ? FlipComparison(bin.Op()) : bin.Op();
   return true;
 }
 
@@ -3943,7 +3926,7 @@ std::vector<LookupRangeCand> FindLookupRanges(const Exprs& conjs,
         !IsBandCmp(op) || rc != rkey) {
       continue;
     }
-    const BO rop = MirrorOp(op);
+    const BO rop = FlipComparison(op);
     bool& slot = IsLowerLookupRange(rop) ? have_lo : have_hi;
     if (!slot) {
       slot = true;
@@ -4286,8 +4269,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         continue;
       }
       const auto touched = conj->TouchedColumns();
-      bool lo =
-          !touched.empty() && !HasQuery(conj) && DeterministicForPushdown(conj);
+      bool lo = !touched.empty() && SummarizeEffects(conj).SafeToPushDown();
       bool ro = lo;
       for (const CN& col : touched) {
         if (!lo && !ro) {
@@ -4319,7 +4301,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                           kind == JK::kNullAwareAnti || kind == JK::kMark ||
                           kind == JK::kSingle;
   if (kind != JK::kInner && residual &&
-      (!allow_outer_res || !allows_res || HasQuery(residual))) {
+      (!allow_outer_res || !allows_res || ExpressionContainsQuery(residual))) {
     return {};
   }
   const auto keep_card_conj = [&](const Expr& conj) {
@@ -4706,7 +4688,7 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
   const Expr& inf = memo.Get(rgrp).filter;
   Expr eff = *cond;
   if (inf) {
-    if (HasQuery(inf) || !DeterministicForPushdown(inf) ||
+    if (!SummarizeEffects(inf).SafeToPushDown() ||
         rg::any_of(inf->TouchedColumns(), [&](const CN& col) {
           return rsc.Offset(col) < 0 || lsc.Offset(col) >= 0;
         })) {
@@ -4749,7 +4731,7 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
     lcols.push_back(lc);
     eqs.emplace_back(std::move(lc), std::move(rc));
   }
-  if (eqs.empty() || HasQuery(*cond) || !DeterministicForPushdown(*cond) ||
+  if (eqs.empty() || !SummarizeEffects(*cond).SafeToPushDown() ||
       rg::any_of((*cond)->TouchedColumns(), [&](const CN& col) {
         return lsc.Offset(col) < 0 && rsc.Offset(col) < 0;
       })) {
@@ -4932,7 +4914,7 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   }
   Expr mres;
   if (kind != JK::kInner && !eq.residuals.empty()) {
-    if (rg::any_of(eq.residuals, HasQuery)) {
+    if (rg::any_of(eq.residuals, ExpressionContainsQuery)) {
       return {};
     }
     mres = CombineConjuncts(eq.residuals);
@@ -5015,9 +4997,10 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
       kind && (*kind == JK::kLeftOuter || *kind == JK::kRightOuter ||
                *kind == JK::kFullOuter);
   // Non-inner hash and merge join rules reject residuals containing subqueries
-  // (HasQuery), so let nested loop serve equi+subquery predicates for them.
-  const bool skip_equi_gate =
-      allow_equi || (kind && *kind != JK::kInner && HasQuery(pred));
+  // (ExpressionContainsQuery), so let nested loop serve equi+subquery
+  // predicates for them.
+  const bool skip_equi_gate = allow_equi || (kind && *kind != JK::kInner &&
+                                             ExpressionContainsQuery(pred));
   if ((!wrap_sel && !is_outer && IsConst(pred) &&
        (AsConst(pred).IsNull() || !AsConst(pred).Truthy())) ||
       (!skip_equi_gate && HasCompatEquiPair(pred, left.plan, right.plan))) {
@@ -5485,21 +5468,21 @@ Plan TryNarrowScanForProjection(const Plan& root, const NEs& targets) {
     if (w->NodeKind() == PlanKind::kProjection) {
       const auto* p = static_cast<const ProjectionPlan*>(w);
       for (const auto& n : p->Columns()) {
-        if (HasQuery(n.expression)) {
+        if (ExpressionContainsQuery(n.expression)) {
           return root;
         }
         AddTouchedSlots(n.expression, sc, &needed);
       }
     } else {
       const auto* f = static_cast<const SelectionPlan*>(w);
-      if (HasQuery(f->Predicate())) {
+      if (ExpressionContainsQuery(f->Predicate())) {
         return root;
       }
       AddTouchedSlots(f->Predicate(), sc, &needed);
     }
   }
   for (const auto& t : targets) {
-    if (HasQuery(t.expression)) {
+    if (ExpressionContainsQuery(t.expression)) {
       return root;
     }
     AddTouchedSlots(t.expression, sc, &needed);

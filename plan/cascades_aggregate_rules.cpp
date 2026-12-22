@@ -659,7 +659,7 @@ bool TryDisjointUnionAggBypass(const Bld& b, Memo& m, const LE& expr,
              x.target_list.size() == ucols->size();
     });
     if (it == ex.end() || !rg::all_of(it->target_list, [](const NE& t) {
-          return t.expression && IsPureImmutableExpr(t.expression);
+          return t.expression && IsPureScalarExpression(t.expression);
         })) {
       return false;
     }
@@ -1064,7 +1064,7 @@ void SelfJoinAggToWin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       if (SafePlannerExpression(m, c)) {
         return true;
       }
-      if (!win_sc.has_value() || !IsPureImmutableExpr(c)) {
+      if (!win_sc.has_value() || !IsPureScalarExpression(c)) {
         return false;
       }
       const ScopedActiveRewriteSchema guard(&*win_sc);

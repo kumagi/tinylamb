@@ -14,6 +14,7 @@
 #include "common/memory_budget.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/query_memory.hpp"
+#include "expression/op_traits.hpp"
 #include "expression/parameter_slot.hpp"
 #include "index/index.hpp"
 #include "plan/output_statistics.hpp"
@@ -141,18 +142,6 @@ const Column* ResolveCol(const Schema& sc, const ColumnName& col) {
   return off < 0 ? nullptr : &sc.GetColumn(static_cast<size_t>(off));
 }
 
-BinaryOperation FlipOp(BinaryOperation op) {
-  using enum BinaryOperation;
-  return op == kLessThan
-             ? kGreaterThan
-             : (op == kLessThanEquals
-                    ? kGreaterThanEquals
-                    : (op == kGreaterThan
-                           ? kLessThan
-                           : (op == kGreaterThanEquals ? kLessThanEquals
-                                                       : op)));
-}
-
 std::string_view KindLabel(JoinKind k, bool no_keys, bool is_idx,
                            HashJoinMode m) {
   using enum JoinKind;
@@ -273,11 +262,11 @@ std::string ProductPlan::LookupProbeText() const {
           lo_first ? lk.range_operation : *lk.second_range_operation;
       const auto hi_op =
           lo_first ? *lk.second_range_operation : lk.range_operation;
-      text += lo_c.ToString() + " " + op_s(FlipOp(lo_op)) + " " + r + " " +
-              op_s(hi_op) + " " + hi_c.ToString();
+      text += lo_c.ToString() + " " + op_s(FlipComparison(lo_op)) + " " + r +
+              " " + op_s(hi_op) + " " + hi_c.ToString();
     } else {
       text += lk.left_columns[i].ToString() + " " +
-              op_s(FlipOp(lk.range_operation)) + " " + r;
+              op_s(FlipComparison(lk.range_operation)) + " " + r;
     }
   }
   return text + "} ";
