@@ -1133,5 +1133,44 @@ TEST_F(ImplementationRulesTest,
   EXPECT_GT(fanout_alts[0].local_cost, small_alts[0].local_cost * 10.0);
 }
 
+TEST_F(ImplementationRulesTest, SpillingHashJoinPricesSymmetricallyWithMerge) {
+  TransactionContext ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl, ctx.GetTable("fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, fact_st,
+                        ctx.GetStats("fact"));
+  const Plan lp = std::make_shared<RelationRenamePlan>(
+      std::make_shared<FullScanPlan>(*fact_tbl, *fact_st), "a", "fact");
+  const Plan rp = std::make_shared<RelationRenamePlan>(
+      std::make_shared<FullScanPlan>(*fact_tbl, *fact_st), "b", "fact");
+  Memo memo;
+  const GroupId root = memo.Build({"a", "b"});
+  const GroupId gl = memo.EnsureGroup({"a"});
+  const GroupId gr = memo.EnsureGroup({"b"});
+  LogicalExpression le = memo.Get(root).expressions.front();
+  le.operation = LogicalOperator::kJoin;
+  le.join_type = 0;
+  le.predicate = MakeEq("a", "k", "b", "k");
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = lp, .estimated_rows = 500'000.0, .group = gl},
+      BestPlan{.plan = rp, .estimated_rows = 500'000.0, .group = gr}};
+  RuleContext rctx;
+  rctx.operator_memory_budget_bytes = size_t{8} << 20;
+  rctx.effective_dop = 8;
+
+  const auto hj_alts =
+      FindRule("hash_join")
+          .Apply(memo, root, le, children, PhysicalProperties{}, rctx);
+  const auto mj_alts =
+      FindRule("merge_join")
+          .Apply(memo, root, le, children, PhysicalProperties{}, rctx);
+
+  ASSERT_EQ(hj_alts.size(), 1U);
+  ASSERT_EQ(mj_alts.size(), 1U);
+  const auto hj_prod = std::dynamic_pointer_cast<ProductPlan>(hj_alts[0].plan);
+  ASSERT_NE(hj_prod, nullptr);
+  EXPECT_EQ(hj_prod->GetHashJoinMode(), HashJoinMode::kHybrid);
+  EXPECT_LT(hj_alts[0].local_cost, mj_alts[0].local_cost);
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -2823,6 +2823,7 @@ TEST_F(OptimizerTest, DynamicFilterHonorsActualBuildSideMemoryBudget) {
   auto apply_with_budget = [&](size_t budget_bytes) {
     cascades::RuleContext rule_context;
     rule_context.operator_memory_budget_bytes = budget_bytes;
+    rule_context.effective_dop = 1;
     return hash_rule->Apply(annotated_memo, j, *join_expr, children,
                             cascades::PhysicalProperties{}, rule_context);
   };

@@ -4115,15 +4115,16 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     const bool pref_h = ShouldUseHybridHashJoinForPlan(br, bsc, ctx, &budget);
     double hover = 0.0;
     if (pref_h) {
-      double hspill = c::EstimateMemorySpillCost(c::OperatorCostKind::kHashJoin,
-                                                 br, budget);
-      if (hspill > 0.0 && br > 0.0 && std::isfinite(br)) {
-        const double cap = budget.max_memory_bytes / budget.row_size_bytes;
-        const double spill_frac = std::clamp(1.0 - (cap / br), 0.0, 1.0);
-        // Byte-based probe spill re-write + re-read for spilled partitions.
-        hspill += pr * probe_row_bytes * spill_frac * 2.0 *
-                  cost_model::kDefaultWeights.spill_byte_factor;
-      }
+      // EstimateMemorySpillCost already multiplies kHashJoin by 2.0 for
+      // build+probe spill I/O. Use kSortEstimatedRowBytes (matching Sort /
+      // MergeJoin) so serialized spill bytes are priced symmetrically;
+      // ShouldUseHybridHashJoinForPlan retains kHashJoinRowBytesEstimate for
+      // the in-memory hash-table threshold.
+      const c::MemoryBudget spill_budget = MakeMemBudget(
+          static_cast<size_t>(budget.max_memory_bytes),
+          c::EffectiveEstimatedRowBytes(ctx, bsc, kSortEstimatedRowBytes));
+      const double hspill = c::EstimateMemorySpillCost(
+          c::OperatorCostKind::kHashJoin, br, spill_budget);
       hover = hspill + (br * 0.05);
     }
     pp->SetJoinNotes(eq.null_safe, residual);
@@ -4167,8 +4168,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           c::MemoryBudget new_b;
           (void)ShouldUseHybridHashJoinForPlan(b_r, bp->GetSchema(), ctx,
                                                &new_b);
+          const c::MemoryBudget new_spill_budget =
+              MakeMemBudget(static_cast<size_t>(new_b.max_memory_bytes),
+                            c::EffectiveEstimatedRowBytes(
+                                ctx, bp->GetSchema(), kSortEstimatedRowBytes));
           const double new_spill = c::EstimateMemorySpillCost(
-              c::OperatorCostKind::kHashJoin, b_r, new_b);
+              c::OperatorCostKind::kHashJoin, b_r, new_spill_budget);
           flip_delta = ((b_r - br) * 0.5 * hj_dfac) + new_spill;
           df_flipped = true;
         }
@@ -4267,8 +4272,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       rpp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,
                                 jce.unmatched_right, jce.left_unique,
                                 jce.right_unique);
+      const c::MemoryBudget lspill_budget =
+          MakeMemBudget(static_cast<size_t>(lbudget.max_memory_bytes),
+                        c::EffectiveEstimatedRowBytes(ctx, lchild->GetSchema(),
+                                                      kSortEstimatedRowBytes));
       const double lspill = c::EstimateMemorySpillCost(
-          c::OperatorCostKind::kHashJoin, lr, lbudget);
+          c::OperatorCostKind::kHashJoin, lr, lspill_budget);
       const double lcost = rr + lr * 1.5 + lspill;
       c::PlanAlternative lb_alt = MkAlt(Plan(std::move(rpp)), lcost, est);
       if (std::isfinite(lcost) && lcost >= 0.0) {
