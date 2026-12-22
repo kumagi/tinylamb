@@ -2365,4 +2365,49 @@ TEST(PlanExtraTest, SyntheticBoundaryStatsUseZeroCountSentinel) {
   EXPECT_EQ(grouped.Column(0).LowestValues().front().count, 0U);
 }
 
+TEST(PlanExtraTest, IndexRangeStatsSetsPostRangeCountsAndPreservesNulls) {
+  const std::string db_name = "plan_extra_irs_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  TransactionContext ctx = db->BeginContext();
+  const Schema sc("t_irs", {Column("x", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+  (void)tbl;
+  ASSERT_SUCCESS(db->CreateIndex(ctx, "t_irs", IndexSchema("idx_x", {0})));
+  ASSERT_SUCCESS(ctx.PreCommit());
+  TransactionContext rctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fresh, rctx.GetTable("t_irs"));
+  const Index& idx = fresh->GetIndex(0);
+  std::vector<HistogramBucket> hist;
+  for (int64_t i = 0; i < 10; ++i) {
+    hist.push_back(HistogramBucket{.lower = Value(i),
+                                   .upper = Value(i),
+                                   .count = 10,
+                                   .distinct = 1,
+                                   .repeat_count = 10});
+  }
+  TableStatistics src(sc);
+  src.Assign(120,
+             {ColumnStats::FromRawParts(
+                 ValueType::kInt64, 100, 20, 10, std::move(hist),
+                 {ValueFrequency{.value = Value(int64_t{0}), .count = 10}},
+                 {ValueFrequency{.value = Value(int64_t{9}), .count = 10}}, {},
+                 0.0, 0.0, 0.0, 8.0, 0, false, /*is_measured=*/true)},
+             42, true);
+
+  const TableStatistics eq_st = plan_detail::IndexRangeStats(
+      src, idx, {Value(int64_t{3})}, {Value(int64_t{3})});
+  const TableStatistics hi_st =
+      plan_detail::IndexRangeStats(src, idx, {}, {Value(int64_t{1})});
+
+  EXPECT_EQ(eq_st.Rows(), 10U);
+  EXPECT_EQ(eq_st.Column(0).NonNullCount(), 10U);
+  EXPECT_EQ(eq_st.Column(0).NullCount(), 0U);
+  EXPECT_EQ(eq_st.Column(0).Distinct(), 1U);
+  EXPECT_EQ(hi_st.Column(0).NullCount(), 20U);
+  EXPECT_EQ(hi_st.Column(0).NonNullCount() + hi_st.Column(0).NullCount(),
+            hi_st.Rows());
+  EXPECT_GE(hi_st.Column(0).Distinct(), 1U);
+}
+
 }  // namespace tinylamb

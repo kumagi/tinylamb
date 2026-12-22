@@ -259,6 +259,7 @@ TableStatistics IndexRangeStats(const TableStatistics& src, const Index& idx,
   size_t eq_rows = res.Rows(), eq_keys = 0;
   const size_t n =
       std::min(idx.sc_.key_.size(), std::max(beg.size(), end.size()));
+  std::vector<size_t> range_nulls(n, 0);
   for (size_t i = 0; i < n; ++i) {
     const slot_t s = idx.sc_.key_[i];
     const Value lo = i < beg.size() ? beg[i] : Value();
@@ -270,8 +271,9 @@ TableStatistics IndexRangeStats(const TableStatistics& src, const Index& idx,
         src.Column(s).NullCount() > 0) {
       const size_t nulls = ToSz(std::ceil(
           ToD(before) * (ToD(src.Column(s).NullCount()) / ToD(src.Rows()))));
-      if (const size_t tot = std::min(before, res.Rows() + nulls);
-          tot > res.Rows()) {
+      const size_t nn_only = res.Rows();
+      if (const size_t tot = std::min(before, nn_only + nulls); tot > nn_only) {
+        range_nulls[i] = tot - nn_only;
         res = res.ScaleCardinality(tot);
       }
     }
@@ -310,15 +312,32 @@ TableStatistics IndexRangeStats(const TableStatistics& src, const Index& idx,
           clipped = true;
         }
         ColumnStats& cs = cols[ToSz(s)];
-        cs.ClipToRange(has_lo ? std::optional<Value>(lo) : std::nullopt, true,
-                       has_hi ? std::optional<Value>(hi) : std::nullopt, true);
+        // Update counts before ClipToRange so ClipToRange renormalizes
+        // dist_scale_ against the post-range non_null_count_.
+        const size_t src_ndv =
+            ToSz(s) < src.Columns() ? src.Column(s).Distinct() : 0;
+        const auto clamp_ndv = [&](size_t nn) {
+          size_t ndv = cs.Distinct();
+          if (nn > 0 && ndv == 0 && src_ndv > 0) {
+            ndv = 1;
+          }
+          return nn == 0 ? 0 : std::min(ndv, nn);
+        };
         if (has_lo && has_hi && lo == hi) {
           const size_t nn = res.Rows();
           cs.SetCounts(nn, 0, nn > 0 ? 1 : 0);
         } else if (has_lo) {
           const size_t nn = res.Rows();
-          cs.SetCounts(nn, 0, cs.Distinct());
+          cs.SetCounts(nn, 0, clamp_ndv(nn));
+        } else if (range_nulls[i] > 0 && range_nulls[i] <= res.Rows()) {
+          const size_t nn = res.Rows() - range_nulls[i];
+          cs.SetCounts(nn, range_nulls[i], clamp_ndv(nn));
+        } else if (cs.NullCount() == 0) {
+          const size_t nn = res.Rows();
+          cs.SetCounts(nn, 0, clamp_ndv(nn));
         }
+        cs.ClipToRange(has_lo ? std::optional<Value>(lo) : std::nullopt, true,
+                       has_hi ? std::optional<Value>(hi) : std::nullopt, true);
       }
       if (!(has_lo && has_hi && lo == hi)) {
         break;
