@@ -1586,6 +1586,7 @@ Status DecodeTile(std::string_view* src, TileArena& arena, TileView* tile_out,
   tv_opts.preserve_zone_maps = options.populate_zone_maps;
   tv_opts.preserve_selection = false;
   st = TileViewFromDataChunk(chunk, arena, tile_out, tv_opts);
+  chunk = DataChunk{};
   if (!st.ok()) {
     tile_out->Reset();
     if (charge != nullptr && charge->Bytes() > initial_charge) {

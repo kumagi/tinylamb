@@ -476,18 +476,21 @@ Status TileBuilder::AppendValue(ColState& col, uint32_t row_idx,
     } else if (value.IsJson()) {
       col.is_heterogeneous = true;
       if (!col.has_non_null) col.is_json = true;
-    } else if (col.is_json) {
-      col.is_json = false;
-      col.is_heterogeneous = true;
-    } else if (value.type == ValueType::kVarChar && !col.has_mixed_collation) {
-      const Collation vc = CollationOf(value);
-      if (!col.observed_collation) {
-        col.collation = vc;
-        col.observed_collation = true;
-      } else if (vc != col.collation) {
-        col.has_mixed_collation = true;
+    } else {
+      if (col.is_json) {
+        col.is_json = false;
         col.is_heterogeneous = true;
-        col.collation = Collation::kNone;
+      }
+      if (value.type == ValueType::kVarChar && !col.has_mixed_collation) {
+        const Collation vc = CollationOf(value);
+        if (!col.observed_collation) {
+          col.collation = vc;
+          col.observed_collation = true;
+        } else if (vc != col.collation) {
+          col.has_mixed_collation = true;
+          col.is_heterogeneous = true;
+          col.collation = Collation::kNone;
+        }
       }
     }
   } else {

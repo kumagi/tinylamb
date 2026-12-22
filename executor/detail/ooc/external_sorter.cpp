@@ -1599,6 +1599,7 @@ Status ExternalSorter::AddTile(const TileView& tile) {
   for (const TileColumnView& col : tile.Columns()) {
     if (col.encoding == TileEncoding::kRowRef ||
         col.phys_type.kind == PhysTypeKind::kRowRef ||
+        col.phys_type.kind == PhysTypeKind::kDictCode ||
         col.phys_type.kind == PhysTypeKind::kToken) {
       return StatusError(StatusCode::kInvalidArgument,
                          "ExternalSorter::AddTile rejects unresolved kRowRef");

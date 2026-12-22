@@ -247,7 +247,9 @@ class TileBuilder {
   // Gathers `logical_rows` (indexed into `src`'s logical row space; supports
   // `kNullRowIndex` for NULL-extended rows). `slots == std::nullopt` selects
   // all columns of `src`; an empty span selects 0 columns. When `copy_strings`
-  // is false, `src`'s `BufferPin`s are retained on the finished `TileView`.
+  // is false, `src`'s `BufferPin`s are retained on the finished `TileView`;
+  // if `src` borrows unpinned strings from a `TileArena`, the caller must keep
+  // that arena alive for the lifetime of the finished `TileView`.
   [[nodiscard]] Status AppendGather(
       const TileView& src, std::span<const uint32_t> logical_rows,
       std::optional<std::span<const size_t>> slots = std::nullopt,

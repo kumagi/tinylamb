@@ -588,6 +588,11 @@ StatusOr<bool> SpillableStore::NextTile(TileArena& arena, TileView* tile_out) {
   opts.preserve_selection = false;
   const Status st = TileViewFromDataChunk(*view, arena, tile_out, opts);
   if (!st.ok()) {
+    if (!spilled_) {
+      --mem_cursor_idx_;
+    } else {
+      failure_status_ = st;
+    }
     tile_out->Reset();
     return st;
   }
