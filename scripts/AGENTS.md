@@ -41,12 +41,39 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   `executor/relational_*.cpp`, and `query/*_rewrites.cpp` (baseline pinned to
   `phase2-complete`); `python3 scripts/check_code_budget.py` must exit 0
   (`--strict-stale` / `--print-baseline` assist paydown).
+- `check_wiring.py` — static 0-caller, write-only, unused-field, and
+  never-written wiring gate over governed optimizer, Lamb-IR, JIT, PAX/TLCS,
+  stats, cost-model, and RPT headers (plus targeted Wave F hooks). Uses a
+  phase-expiring, strictly monotonic-decreasing `DEFAULT_ALLOWLIST`
+  (`due_phase` in `0..4`, target 0 at G4); supports `--strict-stale`,
+  `--phase N`, `--baseline JSON`, `--print-allowlist`, `--json`, and
+  `--forbid-pipeline-datachunk` (auto-enabled at `--phase >= 1`, restricting
+  `DataChunk` in `executor/detail/pipeline/` to the 2 boundary adapters).
+- `check_jit_ir_gate.py` — LLVM IR (`.pre.ll`/`.ll`), native object (`.o` via
+  `llvm-objdump-23`, optional `--mca` via `llvm-mca-23`), `jit_stats*.json[l]`
+  (`compiled`/`executed` + 6-stage `compile_us`), and `MemoryEffects::unknown`
+  source-scan gate. Supports labeled `--dump-dir <label>=<path>`
+  (`jit_test`, `sql`, `tpcds`, `const_div`, `default`), `--gate G0..G5`,
+  `--baseline JSON`, and `--json`.
+- `check_rule_reachability.py` + `representative_sql_suite.sql` — runs or
+  parses real-SQL `EXPLAIN` / `EXPLAIN ANALYZE` / `EXPLAIN (IR)` outputs to
+  tabulate `cbo`/`rbo`/`phys`/`expr`/`lamb` rule firings and unexpected
+  `downgrade=<op>:<reason>` tokens, and cross-checks
+  `docs/ir/77-optimization-rules.md` status column (`--check-doc`,
+  `--report-only`, `--only-tag`, `--jit-dump-dir`, `--baseline`, `--json`).
+- `optimizer_probes.py` — 49+4 (`Q01`–`Q49` + `P50`–`P53`) separate-process
+  reopen `EXPLAIN ANALYZE` regression suite checking errors, exact results,
+  q-error, spill, granted memory, stage count, and `Plan nodes:` observability
+  % (`--gate G0..G5`, `--filter`, `--json`, `--save-raw`, `--list-probes`).
 - `run_clang_tidy.py` — runs `clang-tidy` across translation units in
   parallel locally (`--jobs`; no remote/distributed mode).
 - `verify_all.sh` — configures and builds the verification build directory
   (`cmake -S ... -B ... -G Ninja`, `cmake --build`), then runs `ctest`,
   `check_layering.py`, `check_ooc_invariants.py`, `check_perf_antipatterns.py`,
-  `check_docs_links.py`, `check_tlaplus.py`, and `check_code_budget.py`.
+  `check_docs_links.py`, `check_lean_refs.py`, `check_tlaplus.py`,
+  `check_code_budget.py`, and `check_wiring.py --strict-stale` (plus optional
+  env-gated `WIRING_PHASE`, `FORBID_PIPELINE_DATACHUNK`,
+  `RUN_RULE_REACHABILITY`, and `RUN_JIT_IR_GATE` / `JIT_IR_DUMP_DIR`).
 - `clean_root_artifacts.py` — sweeps leftover `.db`/`.log`/benchmark
   artifacts (`--dry-run` supported); fuzzer crash/timeout inputs and
   `*-repro-*.test` files are removed only with `--fuzz-artifacts`; stale
@@ -68,12 +95,16 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   and Markdown tables with geomean, median, p90, win rate, and drop-best-1
   metrics.
 - `ce_bench.py` — opt-in offline cardinality-estimation harness (`run` /
-  `compare` / `list-queries`, stdlib-only, no network fetch) over a built
-  `tinylamb` binary; parses `EXPLAIN (ANALYZE, FORMAT JSON)` and text
-  `EXPLAIN ANALYZE` (`Plan nodes:`) for a deterministic synthetic suite (skew,
-  MCV, range, correlation, FD, OR/IN, PK-FK, composite, SEMI/ANTI, LEFT/FULL,
-  3-way joins) or external `--data-dir` SQL+CSV suites (JOB / STATS-CEB),
-  emitting JSON and Markdown `q-error` summaries (geomean/p50/p90/p99/max).
+  `run-lanes` / `compare` / `list-queries` / `list-lanes`, stdlib-only, no
+  network fetch) over a built `tinylamb` binary; parses
+  `EXPLAIN (ANALYZE, FORMAT JSON)` and text `EXPLAIN ANALYZE` (`Plan nodes:`)
+  for a deterministic synthetic suite (lanes: `4k` default, `40k`, `200k` with
+  chunked `<16 MiB` stdin loading, `reopen` same-session vs reopen drift,
+  `oor_append` post-`ANALYZE` ascending append, and opt-in `block_sample`
+  `>32,768`-page heap table via `--include-block-sample` or
+  `--lane block_sample`) or external `--data-dir` SQL+CSV suites (JOB /
+  STATS-CEB), emitting JSON and Markdown `q-error` summaries
+  (geomean/p50/p90/p99/max).
 - `compliance_summary.py` — runs the `googlesql_compliance_test` binary and
   aggregates results. Default is `build/googlesql_compliance_test`; pass
   `--binary PATH` to use a custom build directory (e.g. `build-fuzz/`).
