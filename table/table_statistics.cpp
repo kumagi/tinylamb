@@ -292,7 +292,7 @@ size_t Utf8SafePrefixLength(std::string_view s, size_t max_bytes) noexcept {
              : max_bytes;
 }
 
-uint64_t HashBytes64(std::string_view s) noexcept {
+uint64_t StatsHashBytes64(std::string_view s) noexcept {
   constexpr uint64_t kMul = 0xc6a4a7935bd1e995ULL;
   uint64_t h = 0x9e3779b97f4a7c15ULL ^ (s.size() * kMul);
   const char* p = s.data();
@@ -375,22 +375,23 @@ uint64_t HashFullValue(const Value& value,
           0x4E554D3132380001ULL, value.value.numeric_value.Hash()));
     case ValueType::kVarChar: {
       if (value.IsJson()) {
-        return SplitMix64Finalizer(HashCombine64(
-            0x4A534F4E00000001ULL, HashBytes64(value.value.varchar_value)));
+        return SplitMix64Finalizer(
+            HashCombine64(0x4A534F4E00000001ULL,
+                          StatsHashBytes64(value.value.varchar_value)));
       }
       const bool ci = override_coll == Collation::kCaseInsensitive ||
                       CollationOf(value) == Collation::kCaseInsensitive;
       return ci ? HashFoldedVarChar(value.value.varchar_value)
-                : HashBytes64(value.value.varchar_value);
+                : StatsHashBytes64(value.value.varchar_value);
     }
     case ValueType::kBytes: {
-      const uint64_t h = HashBytes64(value.value.varchar_value);
+      const uint64_t h = StatsHashBytes64(value.value.varchar_value);
       return value.IsVector() ? SplitMix64Finalizer(h ^ 0x564543544f525631ULL)
                               : h;
     }
     case ValueType::kArray: {
       uint64_t h = HashCombine64(0x4152525900000001ULL,
-                                 HashBytes64(value.ArrayElementSqlType()));
+                                 StatsHashBytes64(value.ArrayElementSqlType()));
       h = HashCombine64(h, U64(value.ArrayElements().size()));
       for (const Value& elem : value.ArrayElements()) {
         h = HashCombine64(h, HashFullValue(elem));
@@ -2081,12 +2082,12 @@ class ColumnCollector {
     uint64_t h = 0;
     if (json_val) {
       h = SplitMix64Finalizer(
-          HashCombine64(0x4A534F4E00000001ULL, HashBytes64(val)));
+          HashCombine64(0x4A534F4E00000001ULL, StatsHashBytes64(val)));
     } else if (is_vector_ && type_ == ValueType::kBytes) {
-      h = SplitMix64Finalizer(HashBytes64(val) ^ 0x564543544f525631ULL);
+      h = SplitMix64Finalizer(StatsHashBytes64(val) ^ 0x564543544f525631ULL);
     } else {
       h = IsCaseInsensitiveVarChar() ? HashFoldedVarChar(val)
-                                     : HashBytes64(val);
+                                     : StatsHashBytes64(val);
     }
     hll_.AddHash(h);
     if (is_vector_) {
