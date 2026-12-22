@@ -2213,5 +2213,217 @@ TEST(TierC0Test, LoweredInRangeAllFourBoundsAndCaseLutParity) {
   EXPECT_EQ(cr.values[0][4], -55);
 }
 
+TEST(TierC0Test, ClusteredFilterMaskReprBranchAndLoadStrategies) {
+  constexpr uint32_t kRows = 320;  // 5 micro-tiles of 64 rows
+  // Heavy kVarChar predicate written FIRST, cheap INT64 predicates SECOND/THIRD
+  // (sharing kInput 0) so S1/S2 reorders cheap -> heavy with empty-mask gate.
+  const LambScalar filter{{{Kind::kInput, 0, 0, {}, VT::kInt64},
+                           {Kind::kInput, 1, 0, {}, VT::kVarChar},
+                           {Kind::kFrameSlot, 0, 0, {}, VT::kVarChar},
+                           {Kind::kBinary, 1, 2, BO::kEquals, VT::kInt64},
+                           {Kind::kImm, 0, 0, {}, VT::kInt64},
+                           {Kind::kBinary, 0, 4, BO::kGreaterThan, VT::kInt64},
+                           {Kind::kImm, 1, 0, {}, VT::kInt64},
+                           {Kind::kBinary, 0, 6, BO::kLessThan, VT::kInt64},
+                           {Kind::kBinary, 3, 5, BO::kAnd, VT::kInt64},
+                           {Kind::kBinary, 8, 7, BO::kAnd, VT::kInt64}},
+                          {},
+                          {},
+                          {},
+                          {10, 100}};
+  ASSERT_TRUE(filter.Valid());
+  const auto ordered =
+      PlanConjunctOrder(filter, static_cast<uint32_t>(filter.code.size() - 1));
+  ASSERT_EQ(ordered.size(), 3U);
+  EXPECT_EQ(ordered.back(), 3U);
+  const auto clusters = PlanPredicateClusters(
+      filter, AnalyzeLambScalar(filter, {.root_true_only = true}));
+  EXPECT_EQ(clusters.cheap_simd_ids.size(), 2U);
+  EXPECT_EQ(clusters.gated_heavy_ids.size(), 1U);
+  EXPECT_TRUE(clusters.emit_empty_mask_check);
+
+  TileArena in_arena;
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnWriter, wx,
+      TileColumnWriter::BeginFlat(in_arena, VT::kInt64,
+                                  PhysType{.kind = PhysTypeKind::kI64}, kRows,
+                                  true, {.zero_null_bitmap = true}));
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnWriter, ws,
+      TileColumnWriter::BeginFlat(in_arena, VT::kVarChar,
+                                  PhysType{.kind = PhysTypeKind::kSlice16},
+                                  kRows, true, {.zero_null_bitmap = true}));
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnWriter, wy,
+      TileColumnWriter::BeginFlat(in_arena, VT::kInt64,
+                                  PhysType{.kind = PhysTypeKind::kI64}, kRows,
+                                  false));
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnWriter, wz,
+      TileColumnWriter::BeginFlat(in_arena, VT::kInt64,
+                                  PhysType{.kind = PhysTypeKind::kI64}, kRows,
+                                  true, {.zero_null_bitmap = true}));
+  auto* xv = static_cast<int64_t*>(wx.Data());
+  auto* sv = static_cast<StringSlice*>(ws.Data());
+  auto* yv = static_cast<int64_t*>(wy.Data());
+  auto* zv = static_cast<int64_t*>(wz.Data());
+  uint64_t* xn = wx.NullBitmap();
+  uint64_t* sn = ws.NullBitmap();
+  uint64_t* zn = wz.NullBitmap();
+  uint32_t x_nc = 0, s_nc = 0, z_nc = 0;
+  auto set_null = [](uint64_t* bm, uint32_t r, uint32_t& nc) {
+    bm[r >> 6U] |= uint64_t{1} << (r & 63U);
+    ++nc;
+  };
+  const StringSlice ok_s = MakeSlice("ok");
+  const StringSlice no_s = MakeSlice("no");
+  std::vector<uint32_t> expected_rows;
+  for (uint32_t r = 0; r < kRows; ++r) {
+    yv[r] = static_cast<int64_t>(r) * 10;
+    zv[r] = -static_cast<int64_t>(r);
+    if (r % 11U == 0U) set_null(zn, r, z_nc);
+    bool x_null = false;
+    bool s_null = false;
+    if (r < 64U) {
+      // Tile 0: kEmpty (all rejected by cheap conjuncts; heavy skipped).
+      xv[r] = (r == 0U) ? 200 : 5;
+      sv[r] = ok_s;
+      if (r == 3U) x_null = true;
+    } else if (r < 128U) {
+      // Tile 1: kRange [70, 90).
+      xv[r] = (r >= 68U && r < 92U) ? 50 : 0;
+      sv[r] = (r >= 70U && r < 90U) ? ok_s : no_s;
+      if (r == 69U) s_null = true;
+      if (r == 90U) x_null = true;
+    } else if (r < 192U) {
+      // Tile 2: kAll (all 64 pass).
+      xv[r] = 42;
+      sv[r] = ok_s;
+    } else if (r < 256U) {
+      // Tile 3: kRowListU16 (2 / 64 < 0.05).
+      xv[r] = (r == 195U || r == 240U) ? 33 : 1;
+      sv[r] = ok_s;
+    } else {
+      // Tile 4: kBitmask (~31% pass -> S5 kContiguousBulk on y, indexed on z).
+      xv[r] = (r % 3U == 0U) ? 77 : 2;
+      sv[r] = ok_s;
+    }
+    if (x_null) set_null(xn, r, x_nc);
+    if (s_null) set_null(sn, r, s_nc);
+    const bool s_ok = (r < 64U) || (r >= 70U && r < 90U) || (r >= 128U);
+    if (!x_null && !s_null && xv[r] > 10 && xv[r] < 100 && s_ok) {
+      expected_rows.push_back(r);
+    }
+  }
+  TileView input;
+  input.SetColumns(kRows, {wx.Commit(kRows, x_nc), ws.Commit(kRows, s_nc),
+                           wy.Commit(kRows, 0), wz.Commit(kRows, z_nc)});
+  ASSERT_TRUE(input.Valid());
+
+  const LambScalar py{{{Kind::kInput, 0}}};
+  const LambScalar pz{{{Kind::kInput, 0}}};
+  const LambScalar* projs[] = {&py, &pz};
+  const StageProgram stage = StageProgram::Build(&filter, projs);
+  auto lit_ok = MakeTextFrame("ok");
+  const size_t fs[] = {0, 1};
+  const size_t ys[] = {2};
+  const size_t zs[] = {3};
+  const TierC0FrameBinding frames[] = {
+      {fs, lit_ok.data()}, {ys, nullptr}, {zs, nullptr}};
+  TileArena out_arena;
+  TierC0Result res;
+
+  ASSERT_TRUE(
+      ExecuteStageTierC0(stage, &filter, projs, input, frames, out_arena, &res)
+          .ok());
+
+  ExpectL22Tile(res.tile);
+  ASSERT_EQ(res.selected_count, expected_rows.size());
+  for (size_t i = 0; i < expected_rows.size(); ++i) {
+    const uint32_t r = expected_rows[i];
+    EXPECT_EQ(res.selected_rows[i], r);
+    EXPECT_EQ(res.tile.ValueAt(0, i).value.int_value,
+              static_cast<int64_t>(r) * 10);
+    if (r % 11U == 0U) {
+      EXPECT_TRUE(res.tile.ValueAt(1, i).IsNull());
+    } else {
+      EXPECT_EQ(res.tile.ValueAt(1, i).value.int_value,
+                -static_cast<int64_t>(r));
+    }
+  }
+
+  // RunStageTierC0 parity on the same 5-tile clustered filter.
+  const LambScalar::Input fins[] = {{xv, xn}, {sv, sn}};
+  const LambScalar::Input yin{yv, nullptr};
+  const LambScalar::Input zin{zv, zn};
+  std::vector<int64_t> ry(kRows), rz(kRows);
+  std::array<uint64_t, 5> rny{}, rnz{};
+  std::vector<uint32_t> rsel(kRows);
+  const LambScalar::Output routs[] = {{&yin, nullptr, ry.data(), rny.data()},
+                                      {&zin, nullptr, rz.data(), rnz.data()}};
+  ASSERT_EQ(RunStageTierC0(projs, &filter, routs, nullptr, 0, kRows, fins,
+                           lit_ok.data(), rsel.data(), nullptr, {}, &stage),
+            expected_rows.size());
+  rsel.resize(expected_rows.size());
+  EXPECT_EQ(rsel, expected_rows);
+
+  // S4: dense non-null unmasked kSelect (kTrapFreeSelect) vs nullable arm
+  // (kMaskedBranch), compared against JIT.
+  const LambScalar sel_prog{{{Kind::kInput, 0},
+                             {Kind::kImm, 0},
+                             {Kind::kBinary, 0, 1, BO::kGreaterThan},
+                             {Kind::kInput, 1},
+                             {Kind::kInput, 2},
+                             {Kind::kSelect, 2, 0}},
+                            {},
+                            {},
+                            {3, 4},
+                            {10}};
+  ASSERT_TRUE(sel_prog.Valid());
+  const LambScalar* sps[] = {&sel_prog};
+  const LambScalar::Input dense_ins[] = {
+      {xv, nullptr}, {yv, nullptr}, {zv, nullptr}};
+  const FrameRaw dense_pf[] = {{dense_ins, nullptr}};
+  const auto dr = RunAndCompareJit(sps, nullptr, dense_pf, {}, nullptr, 128);
+  ASSERT_EQ(dr.count, 128U);
+  for (size_t i = 0; i < 128U; ++i) {
+    EXPECT_EQ(dr.values[0][i], xv[i] > 10 ? yv[i] : zv[i]);
+  }
+  const LambScalar::Input null_ins[] = {{xv, xn}, {yv, nullptr}, {zv, zn}};
+  const FrameRaw null_pf[] = {{null_ins, nullptr}};
+  const auto nr = RunAndCompareJit(sps, nullptr, null_pf, {}, nullptr, 128);
+  ASSERT_EQ(nr.count, 128U);
+
+  // Throwing RHS `(100 % d) > 0 AND x > 10` must NOT be flattened/reordered.
+  const LambScalar err_flt{{{Kind::kInput, 0},
+                            {Kind::kInput, 1},
+                            {Kind::kImm, 0},
+                            {Kind::kBinary, 2, 1, BO::kModulo},
+                            {Kind::kImm, 1},
+                            {Kind::kBinary, 3, 4, BO::kGreaterThan},
+                            {Kind::kImm, 2},
+                            {Kind::kBinary, 0, 6, BO::kGreaterThan},
+                            {Kind::kBinary, 5, 7, BO::kAnd}},
+                           {},
+                           {},
+                           {},
+                           {100, 0, 10}};
+  ASSERT_TRUE(err_flt.Valid());
+  EXPECT_EQ(
+      PlanConjunctOrder(err_flt, static_cast<uint32_t>(err_flt.code.size() - 1))
+          .size(),
+      1U);
+  std::vector<int64_t> ex(16, 0), ed(16, 3);
+  ed[5] = 0;
+  const LambScalar::Input efins[] = {{ex.data(), nullptr},
+                                     {ed.data(), nullptr}};
+  std::vector<uint32_t> esel(16);
+  uint64_t err_row = UINT64_MAX;
+  EXPECT_EQ(RunStageTierC0({}, &err_flt, {}, nullptr, 0, 16, efins, nullptr,
+                           esel.data(), nullptr, {}, nullptr, 0, &err_row),
+            UINT64_MAX);
+  EXPECT_EQ(err_row, 5U);
+}
+
 }  // namespace
 }  // namespace tinylamb

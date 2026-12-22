@@ -30,6 +30,7 @@
 #include "expression/numeric_cast.hpp"
 #include "expression/phys_type.hpp"
 #include "expression/selection_vector.hpp"
+#include "expression/stage_opt.hpp"
 #include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/numeric.hpp"
@@ -513,6 +514,34 @@ inline void RecordReplay(EvalOutcome& out, uint32_t lane) noexcept {
   }
 }
 
+// S5: selects contiguous bulk memcpy vs per-lane indexed load for dense flat
+// 8-byte inputs. Bulk copy is restricted to micro-tiles with zero NULL slots
+// (`raw_nm == 0`) because TileView permits uninitialized bytes in NULL slots.
+void LoadFlatI64Slice(const void* data, const uint64_t* null_bm,
+                      uint64_t mt_begin, uint32_t mt_len, uint64_t active,
+                      Slot& dst) noexcept {
+  const uint64_t raw_nm = LoadBitmapSlice(null_bm, mt_begin, mt_len);
+  const uint64_t nm = raw_nm & active;
+  dst.null_mask = nm;
+  const uint64_t nn = active & ~nm;
+  if (nn == 0ULL) return;
+  const auto* src =
+      static_cast<const std::byte*>(data) + mt_begin * sizeof(int64_t);
+  int64_t* out = dst.I64();
+  const double density =
+      static_cast<double>(std::popcount(nn)) / static_cast<double>(mt_len);
+  if (ChooseLoadStrategy(/*is_flat_initialized_inbounds=*/raw_nm == 0ULL,
+                         sizeof(int64_t),
+                         density) == LoadStrategy::kContiguousBulk) {
+    std::memcpy(out, src, static_cast<size_t>(mt_len) * sizeof(int64_t));
+  } else {
+    ForEachBit(nn, [&](uint32_t l) noexcept {
+      std::memcpy(&out[l], src + static_cast<size_t>(l) * sizeof(int64_t),
+                  sizeof(int64_t));
+    });
+  }
+}
+
 [[nodiscard]] bool LoadTileInput(const TileColumnView& col, ValueType expected,
                                  const uint32_t* sel, uint64_t mt_begin,
                                  uint32_t mt_len, uint64_t active,
@@ -531,21 +560,7 @@ inline void RecordReplay(EvalOutcome& out, uint32_t lane) noexcept {
   if (sel == nullptr && col.encoding == TileEncoding::kFlat &&
       (col.phys_type.kind == PhysTypeKind::kI64 ||
        col.phys_type.kind == PhysTypeKind::kF64)) {
-    const uint64_t nm = LoadBitmapSlice(col.null_bm, mt_begin, mt_len) & active;
-    dst.null_mask = nm;
-    const uint64_t nn = active & ~nm;
-    if (nn == 0ULL) return true;
-    const auto* src =
-        static_cast<const std::byte*>(col.data) + mt_begin * sizeof(int64_t);
-    int64_t* out = dst.I64();
-    if (nn == LowBits(mt_len)) {
-      std::memcpy(out, src, static_cast<size_t>(mt_len) * sizeof(int64_t));
-    } else {
-      ForEachBit(nn, [&](uint32_t l) noexcept {
-        std::memcpy(&out[l], src + static_cast<size_t>(l) * sizeof(int64_t),
-                    sizeof(int64_t));
-      });
-    }
+    LoadFlatI64Slice(col.data, col.null_bm, mt_begin, mt_len, active, dst);
     return true;
   }
 
@@ -683,21 +698,7 @@ inline void RecordReplay(EvalOutcome& out, uint32_t lane) noexcept {
   dst.err_mask = 0ULL;
   if (sel == nullptr && in.values != nullptr &&
       LambScalar::FixedWidth(expected)) {
-    const uint64_t nm = LoadBitmapSlice(in.nulls, mt_begin, mt_len) & active;
-    dst.null_mask = nm;
-    const uint64_t nn = active & ~nm;
-    if (nn == 0ULL) return true;
-    const auto* src =
-        static_cast<const std::byte*>(in.values) + mt_begin * sizeof(int64_t);
-    int64_t* out = dst.I64();
-    if (nn == LowBits(mt_len)) {
-      std::memcpy(out, src, static_cast<size_t>(mt_len) * sizeof(int64_t));
-    } else {
-      ForEachBit(nn, [&](uint32_t l) noexcept {
-        std::memcpy(&out[l], src + static_cast<size_t>(l) * sizeof(int64_t),
-                    sizeof(int64_t));
-      });
-    }
+    LoadFlatI64Slice(in.values, in.nulls, mt_begin, mt_len, active, dst);
     return true;
   }
 
@@ -1179,15 +1180,15 @@ inline void EvalGreatestLeastN(const LambScalar& program, size_t id,
   return LambScalar::FixedValue(type, s.I64()[lane]);
 }
 
-[[nodiscard]] bool EvalFrame(const LambScalar& program,
-                             const FrameInputSource& src,
-                             const BoundScratch& scratch, uint64_t mt_begin,
-                             uint32_t mt_len, uint64_t root_active,
-                             LambStageArena* arena,
-                             EvalOutcome& outcome) noexcept {
+[[nodiscard]] bool EvalFrame(
+    const LambScalar& program, const FrameInputSource& src,
+    const BoundScratch& scratch, uint64_t mt_begin, uint32_t mt_len,
+    uint64_t root_active, LambStageArena* arena, EvalOutcome& outcome,
+    std::span<const uint32_t> inst_order = {}) noexcept {
   using enum LambScalar::Kind;
   Slot* const slots = scratch.slots;
-  const size_t n = program.code.size();
+  const bool use_order = !inst_order.empty();
+  const size_t n = use_order ? inst_order.size() : program.code.size();
   uint64_t uncaught_err = 0ULL;
   auto note_uncaught = [&](size_t id, uint64_t err) noexcept {
     if (!scratch.has_sc ||
@@ -1203,7 +1204,8 @@ inline void EvalGreatestLeastN(const LambScalar& program, size_t id,
     });
   };
 
-  for (size_t id = 0; id < n; ++id) {
+  for (size_t step_i = 0; step_i < n; ++step_i) {
+    const size_t id = use_order ? inst_order[step_i] : step_i;
     const LambScalar::Inst& inst = program.code[id];
     Slot& dst = slots[id];
     if (inst.kind == kDerivedFrame) {
@@ -1639,10 +1641,37 @@ inline void EvalGreatestLeastN(const LambScalar& program, size_t id,
         dst.null_mask = nm;
         dst.err_mask = err;
         const uint64_t live = ~nm & ~err;
-        CopySlotLanes(dst, inst.type, yes, program.code[yes_id].type,
-                      take_yes & live);
-        CopySlotLanes(dst, inst.type, no, program.code[no_id].type,
-                      take_no & live);
+        const uint64_t yes_live = take_yes & live;
+        const uint64_t no_live = take_no & live;
+        const uint64_t live_any = yes_live | no_live;
+        const uint64_t full = LowBits(mt_len);
+        const bool same_fixed8 =
+            LambScalar::FixedWidth(inst.type) &&
+            LambScalar::FixedWidth(program.code[yes_id].type) &&
+            LambScalar::FixedWidth(program.code[no_id].type);
+        // S4: branchless select is MSan-safe iff both arms were evaluated on
+        // the full micro-tile without null/error lanes (every slot written).
+        const bool arms_dense_init =
+            same_fixed8 && active == full && live_any == full &&
+            program.MaskOf(yes_id) == mid && program.MaskOf(no_id) == mid &&
+            ((yes.null_mask | no.null_mask | yes.err_mask | no.err_mask) &
+             full) == 0ULL;
+        const double density = static_cast<double>(std::popcount(live_any)) /
+                               static_cast<double>(mt_len);
+        if (ChooseBranchStrategy(/*has_volatile_or_corr=*/false,
+                                 /*pure_and_light=*/arms_dense_init,
+                                 density) == BranchStrategy::kTrapFreeSelect) {
+          int64_t* d = dst.I64();
+          const int64_t* y = yes.I64();
+          const int64_t* nv = no.I64();
+          for (uint32_t l = 0; l < mt_len; ++l) {
+            d[l] = ((yes_live >> l) & 1ULL) != 0ULL ? y[l] : nv[l];
+          }
+        } else {
+          CopySlotLanes(dst, inst.type, yes, program.code[yes_id].type,
+                        yes_live);
+          CopySlotLanes(dst, inst.type, no, program.code[no_id].type, no_live);
+        }
         break;
       }
       case kPromoteNumeric:
@@ -2720,6 +2749,185 @@ inline void EvalGreatestLeastN(const LambScalar& program, size_t id,
   return pass;
 }
 
+// S1/S2/S9: precomputed two-cluster (cheap fixed-width -> gated heavy)
+// topological evaluation schedule for pure, error-free, fatal-free AND filters
+// at `kRootMask`. Each instruction appears in the first conjunct cone that
+// needs it; because `cur_mask` shrinks monotonically across steps, every
+// shared operand is already valid on all surviving lanes.
+struct FilterClusterSchedule {
+  struct Step {
+    uint32_t root_id{};
+    uint32_t begin{};
+    uint32_t end{};
+  };
+  std::vector<Step> steps;
+  std::vector<uint32_t> insts;
+  size_t cheap_count{0};
+  bool emit_empty_mask_check{false};
+
+  [[nodiscard]] bool Active() const noexcept { return steps.size() > 1U; }
+};
+
+[[nodiscard]] FilterClusterSchedule BuildFilterClusterSchedule(
+    const LambScalar& filter) noexcept {
+  if (!filter.outputs.empty() || filter.code.size() < 3U ||
+      filter.NeedsArena()) {
+    return {};
+  }
+  const auto root = static_cast<uint32_t>(filter.code.size() - 1U);
+  const auto& rinst = filter.code[root];
+  if (rinst.kind != LambScalar::Kind::kBinary ||
+      rinst.op != BinaryOperation::kAnd ||
+      filter.MaskOf(root) != LambScalar::kRootMask) {
+    return {};
+  }
+  try {
+    const std::vector<uint32_t> ordered = PlanConjunctOrder(filter, root);
+    if (ordered.size() <= 1U) return {};
+    const StageOptResult analysis =
+        AnalyzeLambScalar(filter, {.root_true_only = true});
+    const PredicateClusterPlan clusters =
+        PlanPredicateClusters(filter, analysis);
+    auto in_list = [](const std::vector<uint32_t>& v, uint32_t id) noexcept {
+      return std::ranges::find(v, id) != v.end();
+    };
+    std::vector<uint32_t> seq;
+    seq.reserve(ordered.size());
+    for (const uint32_t id : ordered) {
+      if (in_list(clusters.cheap_simd_ids, id)) seq.push_back(id);
+    }
+    const size_t cheap_count = seq.size();
+    for (const uint32_t id : ordered) {
+      if (in_list(clusters.gated_heavy_ids, id)) seq.push_back(id);
+    }
+    if (seq.size() != ordered.size() || seq.size() <= 1U) return {};
+
+    FilterClusterSchedule sched;
+    sched.cheap_count = cheap_count;
+    sched.emit_empty_mask_check = clusters.emit_empty_mask_check;
+    sched.steps.reserve(seq.size());
+    sched.insts.reserve(filter.code.size());
+    std::vector<uint8_t> emitted(filter.code.size(), 0U);
+    std::vector<uint32_t> stack;
+    for (const uint32_t cid : seq) {
+      if (filter.code[cid].type != ValueType::kInt64) return {};
+      const auto begin = static_cast<uint32_t>(sched.insts.size());
+      if (emitted[cid] == 0U) {
+        stack.clear();
+        stack.push_back(cid);
+        while (!stack.empty()) {
+          const uint32_t cur = stack.back();
+          stack.pop_back();
+          if (emitted[cur] != 0U) continue;
+          if (filter.MaskOf(cur) != LambScalar::kRootMask) return {};
+          if (filter.code[cur].kind == LambScalar::Kind::kInput &&
+              filter.code[cur].type == ValueType::kNumeric) {
+            return {};
+          }
+          emitted[cur] = 1U;
+          sched.insts.push_back(cur);
+          filter.ForEachOperand(cur, [&](uint32_t child, LambScalar::Mask) {
+            if (emitted[child] == 0U) stack.push_back(child);
+          });
+        }
+        std::sort(sched.insts.begin() + begin, sched.insts.end());
+      }
+      sched.steps.push_back(
+          {cid, begin, static_cast<uint32_t>(sched.insts.size())});
+    }
+    return sched;
+  } catch (const std::bad_alloc&) {
+    return {};
+  }
+}
+
+[[nodiscard]] bool EvalFilterFrame(
+    const LambScalar& filter, const FilterClusterSchedule& sched,
+    const FrameInputSource& fsrc, const BoundScratch& bs, uint64_t mt_begin,
+    uint32_t mt_len, uint64_t active_mask, LambStageArena* arena,
+    EvalOutcome& outcome, uint64_t* out_pass, uint64_t* out_err) noexcept {
+  if (!sched.Active()) {
+    if (!EvalFrame(filter, fsrc, bs, mt_begin, mt_len, active_mask, arena,
+                   outcome)) {
+      return false;
+    }
+    const uint64_t f_err = ComputeFrameRootErrors(filter, bs.slots, active_mask,
+                                                  outcome.replay_mask);
+    *out_err = f_err;
+    *out_pass = ComputeFilterPassMask(bs.slots[filter.code.size() - 1U],
+                                      active_mask, f_err);
+    return true;
+  }
+  uint64_t cur = active_mask;
+  uint64_t err = 0ULL;
+  auto run_step = [&](const FilterClusterSchedule::Step& step) noexcept {
+    if (step.end > step.begin) {
+      const std::span<const uint32_t> slice(sched.insts.data() + step.begin,
+                                            step.end - step.begin);
+      if (!EvalFrame(filter, fsrc, bs, mt_begin, mt_len, cur, arena, outcome,
+                     slice)) {
+        return false;
+      }
+    }
+    const uint64_t s_err =
+        (bs.slots[step.root_id].err_mask | outcome.replay_mask) & cur;
+    err |= s_err;
+    cur = ComputeFilterPassMask(bs.slots[step.root_id], cur, s_err);
+    return true;
+  };
+  for (size_t i = 0; i < sched.cheap_count && cur != 0ULL; ++i) {
+    if (!run_step(sched.steps[i])) return false;
+  }
+  if (!(sched.emit_empty_mask_check && cur == 0ULL)) {
+    for (size_t i = sched.cheap_count; i < sched.steps.size() && cur != 0ULL;
+         ++i) {
+      if (!run_step(sched.steps[i])) return false;
+    }
+  }
+  *out_err = err;
+  *out_pass = cur;
+  return true;
+}
+
+// S3: emits matching logical row ordinals using the chosen mask representation
+// (skip on empty, dense iota on all/contiguous range, cttz on sparse/bitmask).
+[[nodiscard]] uint64_t EmitSelectedRows(uint32_t* dst, uint64_t out_count,
+                                        uint64_t mt_begin, uint32_t mt_len,
+                                        uint64_t pass_mask) noexcept {
+  const auto pass_cnt = static_cast<uint32_t>(std::popcount(pass_mask));
+  const double sel =
+      static_cast<double>(pass_cnt) / static_cast<double>(mt_len);
+  const uint32_t first =
+      pass_cnt == 0U ? 0U : static_cast<uint32_t>(std::countr_zero(pass_mask));
+  const bool contiguous =
+      pass_cnt > 0U && ((pass_mask >> first) == LowBits(pass_cnt));
+  switch (ChooseMaskRepr(mt_len, sel, contiguous)) {
+    case MaskRepr::kEmpty:
+      return out_count;
+    case MaskRepr::kAll: {
+      const auto base = static_cast<uint32_t>(mt_begin);
+      for (uint32_t l = 0; l < mt_len; ++l) dst[out_count + l] = base + l;
+      return out_count + mt_len;
+    }
+    case MaskRepr::kRange: {
+      const auto base = static_cast<uint32_t>(mt_begin + first);
+      for (uint32_t l = 0; l < pass_cnt; ++l) dst[out_count + l] = base + l;
+      return out_count + pass_cnt;
+    }
+    case MaskRepr::kRowListU16:
+    case MaskRepr::kRowListU32:
+    case MaskRepr::kBitmask:
+    case MaskRepr::kRunWeighted: {
+      uint64_t pos = out_count;
+      ForEachBit(pass_mask, [&](uint32_t l) noexcept {
+        dst[pos++] = static_cast<uint32_t>(mt_begin + l);
+      });
+      return pos;
+    }
+  }
+  return out_count;
+}
+
 // Writes one root Slot's active lanes into a TileColumnWriter (DPS).
 [[nodiscard]] Status StoreRootToTileWriter(
     const Slot& root, ValueType type, uint64_t pass_mask, uint32_t mt_len,
@@ -3006,6 +3214,10 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
     }
     LambStageArena* arena_ptr = temp_arena.has_value() ? &*temp_arena : nullptr;
     const uint32_t* in_sel = input.SelectionData();
+    const FilterClusterSchedule filter_sched =
+        (filter != nullptr && lane_cap > 1U && !any_boxed_input)
+            ? BuildFilterClusterSchedule(*filter)
+            : FilterClusterSchedule{};
 
     for (uint32_t tile_begin = 0U; tile_begin < row_count;) {
       const uint32_t tile_end =
@@ -3041,14 +3253,14 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
                     .selection = in_sel,
                 };
                 EvalOutcome outcome;
-                if (!EvalFrame(*filter, fsrc, bs, mt_begin, mt_len, active_mask,
-                               arena_ptr, outcome)) {
+                uint64_t f_err = 0ULL;
+                if (!EvalFilterFrame(*filter, filter_sched, fsrc, bs, mt_begin,
+                                     mt_len, active_mask, arena_ptr, outcome,
+                                     &pass_mask, &f_err)) {
                   out->error_row = mt_begin + outcome.abort_lane;
                   return Status(outcome.abort_code);
                 }
                 lane_dirty |= outcome.arena_dirty;
-                const uint64_t f_err = ComputeFrameRootErrors(
-                    *filter, bs.slots, active_mask, outcome.replay_mask);
                 if (f_err != 0ULL) {
                   const auto fl =
                       static_cast<uint32_t>(std::countr_zero(f_err));
@@ -3060,8 +3272,6 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
                             : outcome.sql_err_code;
                   }
                 }
-                pass_mask = ComputeFilterPassMask(
-                    bs.slots[filter->code.size() - 1U], active_mask, f_err);
                 // Keep only passing lanes strictly before any observed error so
                 // an earlier row's projection error still wins error_row.
                 active_mask = pass_mask & LowBits(first_err_lane);
@@ -3137,11 +3347,8 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
         }
 
         if (filter != nullptr) {
-          uint32_t pos = out_count;
-          ForEachBit(pass_mask, [&](uint32_t l) noexcept {
-            sel_out[pos++] = mt_begin + l;
-          });
-          out_count = pos;
+          out_count = static_cast<uint32_t>(EmitSelectedRows(
+              sel_out, out_count, mt_begin, mt_len, pass_mask));
         } else {
           out_count += mt_len;
         }
@@ -3388,6 +3595,10 @@ uint64_t RunStageTierC0(std::span<const LambScalar* const> projections,
     return UINT64_MAX;
   };
 
+  const FilterClusterSchedule filter_sched =
+      (filter != nullptr && lane_cap > 1U && (count - start_row) >= 8U)
+          ? BuildFilterClusterSchedule(*filter)
+          : FilterClusterSchedule{};
   uint64_t out_count = initial_out_count;
   for (uint64_t tile_begin = start_row; tile_begin < count;) {
     const uint64_t tile_end =
@@ -3410,20 +3621,17 @@ uint64_t RunStageTierC0(std::span<const LambScalar* const> projections,
             .selection = selection,
         };
         EvalOutcome outcome;
-        if (!EvalFrame(*filter, fsrc, bs, mt_begin, mt_len, active_mask, arena,
-                       outcome)) {
+        uint64_t f_err = 0ULL;
+        if (!EvalFilterFrame(*filter, filter_sched, fsrc, bs, mt_begin, mt_len,
+                             active_mask, arena, outcome, &pass_mask, &f_err)) {
           (void)fail_at(mt_begin + outcome.abort_lane);
           return false;
         }
         lane_dirty |= outcome.arena_dirty;
-        const uint64_t f_err = ComputeFrameRootErrors(
-            *filter, bs.slots, active_mask, outcome.replay_mask);
         if (f_err != 0ULL) {
           first_err_lane = std::min(
               first_err_lane, static_cast<uint32_t>(std::countr_zero(f_err)));
         }
-        pass_mask = ComputeFilterPassMask(bs.slots[filter->code.size() - 1U],
-                                          active_mask, f_err);
         active_mask = pass_mask & LowBits(first_err_lane);
         return true;
       };
@@ -3516,11 +3724,8 @@ uint64_t RunStageTierC0(std::span<const LambScalar* const> projections,
       }
 
       if (filter != nullptr) {
-        uint64_t pos = out_count;
-        ForEachBit(pass_mask, [&](uint32_t l) noexcept {
-          logical_rows[pos++] = static_cast<uint32_t>(mt_begin + l);
-        });
-        out_count = pos;
+        out_count = EmitSelectedRows(logical_rows, out_count, mt_begin, mt_len,
+                                     pass_mask);
       } else {
         out_count += mt_len;
       }
