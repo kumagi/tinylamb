@@ -604,6 +604,7 @@ tinylamb_add_layer(tinylamb_expression
         expression/window_function_expression.cpp
         expression/proto_text.cpp
         expression/rewrite.cpp
+        expression/sarg_set.cpp
         expression/sql_udf.cpp
         expression/tier_c0.cpp
         expression/tile_builtin.cpp
@@ -1386,6 +1387,7 @@ add_simple_test(expression/expression_test.cpp)
 add_simple_test(expression/in_expression_test.cpp)
 add_simple_test(expression/differential_test.cpp)
 add_simple_test(expression/rewrite_test.cpp)
+add_simple_test(expression/sarg_set_test.cpp)
 add_simple_test(expression/bytecode_test.cpp)
 add_simple_test(expression/jit_test.cpp)
 add_simple_test(expression/parameter_slot_test.cpp)

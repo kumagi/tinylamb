@@ -1,0 +1,90 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#ifndef TINYLAMB_EXPRESSION_SARG_SET_HPP
+#define TINYLAMB_EXPRESSION_SARG_SET_HPP
+
+#include <cstddef>
+#include <optional>
+#include <span>
+#include <vector>
+
+#include "common/value_type.hpp"
+#include "expression/binary_expression.hpp"
+#include "type/collation.hpp"
+#include "type/value.hpp"
+
+namespace tinylamb {
+
+// Exact, non-coercing scalar domain over which SargSet performs interval
+// algebra. Excludes DOUBLE (NaN, -0.0, 2^53 rounding), JSON, VECTOR, INTERVAL,
+// NULL, ARRAY, STRUCT, and VARCHAR while compliance ENUM ranks are enabled.
+struct SargDomain {
+  ValueType type{ValueType::kNull};
+  bool is_unsigned{false};
+  Collation collation{Collation::kNone};
+
+  [[nodiscard]] bool operator==(const SargDomain& o) const noexcept = default;
+  [[nodiscard]] bool IsSupported() const noexcept;
+  [[nodiscard]] bool IsDiscrete() const noexcept;
+  [[nodiscard]] bool IsValidValue(const Value& v) const noexcept;
+  [[nodiscard]] int Compare(const Value& a, const Value& b) const noexcept;
+};
+
+struct SargBound {
+  Value value;
+  bool inclusive{true};
+};
+
+// Non-empty normalized interval in a SargDomain. nullopt endpoints represent
+// -infinity (lo) or +infinity (hi) over non-NULL domain values.
+struct SargInterval {
+  std::optional<SargBound> lo;
+  std::optional<SargBound> hi;
+
+  [[nodiscard]] bool IsSingleton(const SargDomain& dom) const noexcept;
+  [[nodiscard]] bool IsUnbounded() const noexcept { return !lo && !hi; }
+};
+
+// Sorted, disjoint, coalesced union of non-empty scalar intervals (search
+// arguments / SARG). Represents a subset of non-NULL values in `domain_`;
+// original inclusivity flags are preserved unless a discrete interval collapses
+// to a singleton (e.g. `x > 4 AND x < 6` -> `[5, 5]`), empty, or merges across
+// adjacent integers/dates/times.
+class SargSet {
+ public:
+  [[nodiscard]] static SargSet Empty(SargDomain domain);
+  [[nodiscard]] static SargSet All(SargDomain domain);
+  [[nodiscard]] static std::optional<SargSet> FromComparison(
+      SargDomain domain, BinaryOperation op, const Value& value);
+  [[nodiscard]] static std::optional<SargSet> FromPoints(
+      SargDomain domain, std::span<const Value> values);
+
+  [[nodiscard]] static SargSet Intersect(const SargSet& a, const SargSet& b);
+  [[nodiscard]] static SargSet Union(const SargSet& a, const SargSet& b);
+
+  [[nodiscard]] SargSet Complement() const;
+  [[nodiscard]] bool Contains(const Value& value) const noexcept;
+  [[nodiscard]] bool IsEmpty() const noexcept { return intervals_.empty(); }
+  [[nodiscard]] bool IsAll() const noexcept;
+  [[nodiscard]] const std::vector<SargInterval>& Intervals() const noexcept {
+    return intervals_;
+  }
+
+  // Returns all distinct values if the set is finite with <= max_points
+  // elements (for discrete domains, enumerates contiguous spans up to the cap;
+  // for non-discrete domains, requires every interval to be a singleton).
+  [[nodiscard]] std::optional<std::vector<Value>> TryExtractPoints(
+      size_t max_points) const;
+  [[nodiscard]] std::optional<std::vector<Value>> TryExtractExcludedPoints(
+      size_t max_points) const;
+
+ private:
+  SargSet(SargDomain domain, std::vector<SargInterval> intervals)
+      : domain_(domain), intervals_(std::move(intervals)) {}
+
+  SargDomain domain_;
+  std::vector<SargInterval> intervals_;
+};
+
+}  // namespace tinylamb
+
+#endif  // TINYLAMB_EXPRESSION_SARG_SET_HPP

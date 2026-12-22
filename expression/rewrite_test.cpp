@@ -5734,17 +5734,16 @@ TEST(ExpressionRewriteTest, ArithInverseSargablePreservesOverflowAndSafeOps) {
   EXPECT_EQ(rw.Rewrite(right_bound, RewriteContext::kPredicate)->ToString(),
             right_bound->ToString());
 
-  // Left-side bound proves no overflow: a <= 100 AND a + 1 < 10 -> a <= 8.
+  // Left-side bound proves no overflow: a <= 100 AND a + 1 < 10 -> a <= 8
+  // (sarg_simplify then drops the redundant a <= 100 bound).
   const Expression left_bound = BinaryExpressionExp(
       BinaryExpressionExp(a, BO::kLessThanEquals, i64(100)), BO::kAnd, unb_add);
   const Expression left_rw = rw.Rewrite(left_bound, RewriteContext::kPredicate);
   ASSERT_EQ(left_rw->Type(), TypeTag::kBinaryExp);
-  const Expression& rhs_cmp = left_rw->AsBinaryExpression().Right();
-  ASSERT_EQ(rhs_cmp->Type(), TypeTag::kBinaryExp);
-  EXPECT_EQ(rhs_cmp->AsBinaryExpression().Left()->Type(),
+  EXPECT_EQ(left_rw->AsBinaryExpression().Left()->Type(),
             TypeTag::kColumnValue);
-  EXPECT_EQ(rhs_cmp->AsBinaryExpression().Op(), BO::kLessThanEquals);
-  EXPECT_EQ(rhs_cmp->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
+  EXPECT_EQ(left_rw->AsBinaryExpression().Op(), BO::kLessThanEquals);
+  EXPECT_EQ(left_rw->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
             Value(int64_t{8}));
   // kValue must keep predicate-only rule disabled.
   EXPECT_EQ(rw.Rewrite(left_bound, RewriteContext::kValue)->ToString(),
@@ -6181,13 +6180,11 @@ TEST(ExpressionRewriteTest, DateArithExtractAndTruncSargable) {
           FunctionCallExp("date_sub", {d, IntervalExpressionExp(2, "week")}),
           BO::kEquals, ConstantValueExp(Value::Date("2024-03-01"))));
   const Expression dsub_wk_rw = rw.Rewrite(dsub_wk, RewriteContext::kPredicate);
-  EXPECT_EQ(dsub_wk_rw->AsBinaryExpression()
-                .Right()
-                ->AsBinaryExpression()
-                .Right()
-                ->AsConstantValue()
-                .GetValue(),
-            Value::Date("2024-03-15"));
+  ASSERT_EQ(dsub_wk_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(dsub_wk_rw->AsBinaryExpression().Op(), BO::kEquals);
+  EXPECT_EQ(
+      dsub_wk_rw->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
+      Value::Date("2024-03-15"));
 
   // Trailing throwing conjunct blocks non-boundary trunc NULL->FALSE collapse,
   // and an unsafe middle conjunct blocks YEAR+MONTH fusion.
@@ -6247,13 +6244,11 @@ TEST(ExpressionRewriteTest, DateArithExtractAndTruncSargable) {
                           ConstantValueExp(Value::Date("2025-01-01"))),
       BO::kAnd, da_unb);
   const Expression da_bnd_rw = rw.Rewrite(da_bnd, RewriteContext::kPredicate);
-  EXPECT_EQ(da_bnd_rw->AsBinaryExpression()
-                .Right()
-                ->AsBinaryExpression()
-                .Right()
-                ->AsConstantValue()
-                .GetValue(),
-            Value::Date("2024-03-08"));
+  ASSERT_EQ(da_bnd_rw->Type(), TypeTag::kBinaryExp);
+  EXPECT_EQ(da_bnd_rw->AsBinaryExpression().Op(), BO::kEquals);
+  EXPECT_EQ(
+      da_bnd_rw->AsBinaryExpression().Right()->AsConstantValue().GetValue(),
+      Value::Date("2024-03-08"));
 
   const Expression da_mon = BinaryExpressionExp(
       BinaryExpressionExp(d, BO::kLessThanEquals,
@@ -6723,9 +6718,9 @@ TEST(ExpressionRewriteTest, OrVarcharInEnvelopeConvergesWithPruneIn) {
   ExpectPredParity(or_expr, out, schema, rows);
   ExpectPredParity(with_ne, with_ne_rw, schema, rows);
 
-  // Confirm Default() rule-set counts (62 total) and zero untyped Any() roots.
+  // Confirm Default() rule-set counts (63 total) and zero untyped Any() roots.
   const ExpressionRuleSet& def = ExpressionRuleSet::Default();
-  EXPECT_EQ(def.Rules().size(), 62U);
+  EXPECT_EQ(def.Rules().size(), 63U);
   EXPECT_FALSE(def.Contains("is_null_of_null_check"));
   EXPECT_FALSE(def.Contains("is_not_null_of_null_check"));
   for (const ExpressionRule& r : def.Rules()) {

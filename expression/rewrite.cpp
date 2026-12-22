@@ -46,6 +46,7 @@
 #include "expression/lambda_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
+#include "expression/sarg_set.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "type/collation.hpp"
@@ -5000,6 +5001,613 @@ E R_OrVarcharInEnvelope(const E& expr) {
   return changed ? CombineConjuncts(result) : E{};
 }
 
+constexpr size_t kMaxSargAtomPoints = 256;
+
+std::optional<SargDomain> ResolveSargDomain(
+    const E& target, const Schema& schema,
+    Collation lit_coll = Collation::kNone, bool allow_ci = true) {
+  if (!target || IsConst(target) || !SafeDup(target) || HasParam(target)) {
+    return std::nullopt;
+  }
+  const OSB sb = ResolveSBType(target, schema);
+  if (!sb || sb->is_json || sb->is_boolean) {
+    return std::nullopt;
+  }
+  if (sb->type == VT::kBytes) {
+    if (!HasType(target, TT::kColumnValue) || lit_coll != Collation::kNone) {
+      return std::nullopt;
+    }
+    const Column* col = FindUniqueCol(schema, AsCol(target).GetColumnName());
+    if (col == nullptr || col->IsVector()) {
+      return std::nullopt;
+    }
+    return SargDomain{VT::kBytes, false, Collation::kNone};
+  }
+  if (sb->type == VT::kVarChar) {
+    if (!IsPlainStr(target)) {
+      return std::nullopt;
+    }
+    Collation tc = sb->collation;
+    if (HasCaseInsensitiveCollation(target)) {
+      if (tc == Collation::kBinary) {
+        return std::nullopt;
+      }
+      tc = Collation::kCaseInsensitive;
+    }
+    if (lit_coll != Collation::kNone && tc != lit_coll) {
+      return std::nullopt;
+    }
+    const Collation eff = ResolveCollation(tc, lit_coll);
+    if (!allow_ci && eff == Collation::kCaseInsensitive) {
+      return std::nullopt;
+    }
+    const SargDomain dom{VT::kVarChar, false, eff};
+    return dom.IsSupported() ? std::optional<SargDomain>(dom) : std::nullopt;
+  }
+  if (lit_coll != Collation::kNone) {
+    return std::nullopt;
+  }
+  const SargDomain dom{sb->type, sb->is_unsigned, Collation::kNone};
+  return dom.IsSupported() ? std::optional<SargDomain>(dom) : std::nullopt;
+}
+
+struct SargAtom {
+  E target;
+  SargDomain domain;
+  SargSet set;
+  bool is_eq{false};
+  bool is_in{false};
+  bool is_not_in{false};
+  bool is_neq{false};
+  VE in_items;
+
+  SargAtom(E t, SargDomain d, SargSet s)
+      : target(std::move(t)), domain(d), set(std::move(s)) {}
+};
+
+std::optional<SargAtom> ParseSargInList(const InExpression& in, bool negated,
+                                        const Schema& schema,
+                                        bool allow_ci = true) {
+  if (in.list_.empty() || in.list_.size() > kMaxSargAtomPoints) {
+    return std::nullopt;
+  }
+  const E& first = in.list_.front();
+  if (!IsConst(first) || HasParam(first) || CVal(first).IsNull()) {
+    return std::nullopt;
+  }
+  const Collation first_lc = CVal(first).type == VT::kVarChar
+                                 ? CollationOf(CVal(first))
+                                 : Collation::kNone;
+  const auto dom = ResolveSargDomain(in.child_, schema, first_lc, allow_ci);
+  if (!dom) {
+    return std::nullopt;
+  }
+  std::vector<Value> vals;
+  vals.reserve(in.list_.size());
+  VE deduped;
+  deduped.reserve(in.list_.size());
+  for (const E& item : in.list_) {
+    if (!IsConst(item) || HasParam(item) || CVal(item).IsNull()) {
+      return std::nullopt;
+    }
+    const Value& v = CVal(item);
+    if (!dom->IsValidValue(v)) {
+      return std::nullopt;
+    }
+    if (dom->type == VT::kVarChar && CollationOf(v) != first_lc) {
+      return std::nullopt;
+    }
+    if (!AnyOf(deduped,
+               [&](const E& k) { return dom->Compare(CVal(k), v) == 0; })) {
+      deduped.push_back(item);
+      vals.push_back(v);
+    }
+  }
+  auto ss = SargSet::FromPoints(*dom, vals);
+  if (!ss) {
+    return std::nullopt;
+  }
+  if (negated) {
+    *ss = ss->Complement();
+  }
+  SargAtom atom(in.child_, *dom, std::move(*ss));
+  atom.is_in = !negated;
+  atom.is_not_in = negated;
+  if (!negated) {
+    atom.in_items = std::move(deduped);
+  }
+  return atom;
+}
+
+std::optional<SargAtom> ParseSargAtom(const E& expr, const Schema& schema) {
+  if (!expr) {
+    return std::nullopt;
+  }
+  const E* lhs = nullptr;
+  const E* lit = nullptr;
+  BO op = BO::kEquals;
+  if (MatchExprCmpConst(expr, &lhs, &op, &lit)) {
+    if (HasParam(*lit) || CVal(*lit).IsNull()) {
+      return std::nullopt;
+    }
+    const Value& v = CVal(*lit);
+    const Collation lc =
+        v.type == VT::kVarChar ? CollationOf(v) : Collation::kNone;
+    const auto dom = ResolveSargDomain(*lhs, schema, lc);
+    if (!dom) {
+      return std::nullopt;
+    }
+    auto ss = SargSet::FromComparison(*dom, op, v);
+    if (!ss) {
+      return std::nullopt;
+    }
+    SargAtom atom(*lhs, *dom, std::move(*ss));
+    atom.is_eq = (op == BO::kEquals);
+    atom.is_neq = (op == BO::kNotEquals);
+    return atom;
+  }
+  if (HasType(expr, TT::kInExp)) {
+    return ParseSargInList(AsIn(expr), false, schema);
+  }
+  if (HasType(expr, TT::kUnaryExp) && AsUn(expr).Op() == UO::kNot &&
+      HasType(AsUn(expr).Child(), TT::kInExp)) {
+    return ParseSargInList(AsIn(AsUn(expr).Child()), true, schema);
+  }
+  return std::nullopt;
+}
+
+E EmitSargInterval(const E& target, const SargDomain& dom,
+                   const SargInterval& iv) {
+  if (iv.IsSingleton(dom)) {
+    return Bin(target, BO::kEquals, Lit(iv.lo->value));
+  }
+  E lo_e =
+      iv.lo ? Bin(target,
+                  iv.lo->inclusive ? BO::kGreaterThanEquals : BO::kGreaterThan,
+                  Lit(iv.lo->value))
+            : E{};
+  E hi_e = iv.hi ? Bin(target,
+                       iv.hi->inclusive ? BO::kLessThanEquals : BO::kLessThan,
+                       Lit(iv.hi->value))
+                 : E{};
+  if (lo_e && hi_e) {
+    return Bin(std::move(lo_e), BO::kAnd, std::move(hi_e));
+  }
+  return lo_e ? std::move(lo_e) : std::move(hi_e);
+}
+
+E EmitSargExcluded(const E& target, const std::vector<Value>& excl) {
+  if (excl.size() == 1) {
+    return Bin(target, BO::kNotEquals, Lit(excl.front()));
+  }
+  VE items;
+  items.reserve(excl.size());
+  for (const Value& v : excl) {
+    items.push_back(Lit(v));
+  }
+  return Un(InExp(target, std::move(items)), UO::kNot);
+}
+
+bool NotInNullAlwaysFalse(const InExpression& in, const Schema& schema) {
+  if (in.list_.empty() || !in.child_ || !SafeDup(in.child_)) {
+    return false;
+  }
+  bool has_null = false;
+  for (const E& item : in.list_) {
+    if (IsNullC(item)) {
+      has_null = true;
+    } else if (!SafeDup(item)) {
+      return false;
+    }
+  }
+  if (!has_null) {
+    return false;
+  }
+  const OSB cs = ResolveSBType(in.child_, schema);
+  if (!cs) {
+    return false;
+  }
+  for (const E& item : in.list_) {
+    if (IsNullC(item)) {
+      continue;
+    }
+    const OSB is = ResolveSBType(item, schema);
+    if (!is || !SBComparable(*cs, *is)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<SargSet> TryParseSingleTargetSarg(const E& expr, const E& target,
+                                                SargDomain dom,
+                                                const Schema& schema,
+                                                bool* has_non_point = nullptr,
+                                                bool* all_excluded = nullptr,
+                                                size_t* source_ivs = nullptr) {
+  const auto parse_conj = [&](const E& term) -> std::optional<SargSet> {
+    const VE parts = SplitConjuncts(term);
+    if (parts.empty()) {
+      return std::nullopt;
+    }
+    std::optional<SargSet> acc;
+    for (const E& p : parts) {
+      const auto atom = ParseSargAtom(p, schema);
+      if (!atom || !Same(atom->target, target) || atom->domain != dom) {
+        return std::nullopt;
+      }
+      if (has_non_point != nullptr && (!atom->is_eq && !atom->is_in)) {
+        *has_non_point = true;
+      }
+      if (all_excluded != nullptr && !(atom->is_neq || atom->is_not_in)) {
+        *all_excluded = false;
+      }
+      acc = acc ? SargSet::Intersect(*acc, atom->set) : atom->set;
+      if (acc->Intervals().size() > kMaxSargAtomPoints) {
+        return std::nullopt;
+      }
+    }
+    if (has_non_point != nullptr && parts.size() > 1) {
+      *has_non_point = true;
+    }
+    if (source_ivs != nullptr && acc) {
+      *source_ivs += acc->Intervals().size();
+    }
+    return acc;
+  };
+  if (IsBinOp(expr, BO::kOr)) {
+    const VE disjs = SplitDisjuncts(expr);
+    if (disjs.size() > 32) {
+      return std::nullopt;
+    }
+    std::optional<SargSet> acc;
+    for (const E& d : disjs) {
+      auto ds = parse_conj(d);
+      if (!ds) {
+        return std::nullopt;
+      }
+      acc = acc ? SargSet::Union(*acc, *ds) : std::move(*ds);
+      if (acc->Intervals().size() > kMaxSargAtomPoints) {
+        return std::nullopt;
+      }
+    }
+    return acc;
+  }
+  return parse_conj(expr);
+}
+
+E R_SargSimplify(const E& expr) {
+  const Schema* schema = NEmpS();
+  if (schema == nullptr) {
+    return {};
+  }
+  if (HasType(expr, TT::kUnaryExp) && AsUn(expr).Op() == UO::kNot) {
+    const E& ch = AsUn(expr).Child();
+    if (HasType(ch, TT::kInExp) && NotInNullAlwaysFalse(AsIn(ch), *schema)) {
+      return Lit(Value(false));
+    }
+    return {};
+  }
+  if (!HasType(expr, TT::kBinaryExp)) {
+    return {};
+  }
+  const BO root_op = AsBin(expr).Op();
+  if (root_op == BO::kAnd) {
+    VE conjs = SplitConjuncts(expr);
+    if (conjs.size() < 2) {
+      return {};
+    }
+    std::vector<std::optional<SargAtom>> atoms(conjs.size());
+    std::vector<bool> safe(conjs.size(), false);
+    for (size_t i = 0; i < conjs.size(); ++i) {
+      safe[i] = SafeBooleanOperand(conjs[i]) && SafeDup(conjs[i]);
+      if (safe[i]) {
+        atoms[i] = ParseSargAtom(conjs[i], *schema);
+      }
+    }
+    const bool all_conjs_safe = AllOf(safe, [](bool s) { return s; });
+    std::vector<bool> dropped(conjs.size(), false);
+    bool changed = false;
+    const auto drop_rest = [&](const std::vector<size_t>& grp) {
+      for (size_t k = 1; k < grp.size(); ++k) {
+        dropped[grp[k]] = true;
+      }
+    };
+    for (size_t i = 0; i < conjs.size(); ++i) {
+      if (dropped[i] || !atoms[i]) {
+        continue;
+      }
+      const E& target = atoms[i]->target;
+      const SargDomain dom = atoms[i]->domain;
+      std::vector<size_t> grp = {i};
+      for (size_t j = i + 1; j < conjs.size(); ++j) {
+        if (dropped[j]) {
+          continue;
+        }
+        if (!safe[j]) {
+          break;
+        }
+        if (atoms[j] && Same(atoms[j]->target, target) &&
+            atoms[j]->domain == dom) {
+          grp.push_back(j);
+        }
+      }
+      if (grp.size() < 2) {
+        continue;
+      }
+      SargSet merged = atoms[i]->set;
+      bool overflowed = false;
+      size_t first_in_idx = conjs.size();
+      bool all_excluded = true;
+      for (const size_t idx : grp) {
+        if (idx != i) {
+          merged = SargSet::Intersect(merged, atoms[idx]->set);
+          if (merged.Intervals().size() > kMaxSargAtomPoints) {
+            overflowed = true;
+            break;
+          }
+        }
+        if (atoms[idx]->is_in && first_in_idx == conjs.size()) {
+          first_in_idx = idx;
+        }
+        all_excluded &= (atoms[idx]->is_neq || atoms[idx]->is_not_in);
+      }
+      if (overflowed) {
+        continue;
+      }
+      if (merged.IsEmpty()) {
+        if (all_conjs_safe) {
+          conjs[i] = Lit(Value(false));
+          drop_rest(grp);
+          changed = true;
+        }
+        continue;
+      }
+      if (merged.IsAll()) {
+        if (all_conjs_safe) {
+          conjs[i] = EmitNotNullOrTrue(target);
+          drop_rest(grp);
+          changed = true;
+        }
+        continue;
+      }
+      if (const auto pt = merged.TryExtractPoints(1); pt && !pt->empty()) {
+        conjs[i] = Bin(target, BO::kEquals, Lit(pt->front()));
+        drop_rest(grp);
+        changed = true;
+        continue;
+      }
+      if (first_in_idx < conjs.size()) {
+        VE kept;
+        const VE& src = atoms[first_in_idx]->in_items;
+        kept.reserve(src.size());
+        for (const E& item : src) {
+          if (merged.Contains(CVal(item))) {
+            kept.push_back(item);
+          }
+        }
+        if (!kept.empty()) {
+          conjs[i] = kept.size() == 1 ? Bin(target, BO::kEquals, kept.front())
+                                      : InExp(target, std::move(kept));
+          drop_rest(grp);
+          changed = true;
+        }
+        continue;
+      }
+      if (all_excluded) {
+        if (const auto excl =
+                merged.TryExtractExcludedPoints(kMaxSargAtomPoints);
+            excl && !excl->empty()) {
+          conjs[i] = EmitSargExcluded(target, *excl);
+          drop_rest(grp);
+          changed = true;
+        }
+        continue;
+      }
+      if (merged.Intervals().size() == 1) {
+        const SargInterval& iv = merged.Intervals().front();
+        const size_t emitted = (iv.lo ? 1U : 0U) + (iv.hi ? 1U : 0U);
+        if (emitted < grp.size()) {
+          conjs[i] = EmitSargInterval(target, dom, iv);
+          drop_rest(grp);
+          changed = true;
+        }
+        continue;
+      }
+      // Keep range bounds separate from != / NOT IN holes so we never split a
+      // contiguous index range into a disjunction.
+      std::vector<size_t> range_grp;
+      std::vector<size_t> hole_grp;
+      for (const size_t idx : grp) {
+        if (atoms[idx]->is_neq || atoms[idx]->is_not_in) {
+          hole_grp.push_back(idx);
+        } else {
+          range_grp.push_back(idx);
+        }
+      }
+      if (range_grp.size() >= 2) {
+        SargSet r_merged = atoms[range_grp.front()]->set;
+        for (size_t k = 1; k < range_grp.size(); ++k) {
+          r_merged = SargSet::Intersect(r_merged, atoms[range_grp[k]]->set);
+        }
+        if (r_merged.Intervals().size() == 1) {
+          const SargInterval& iv = r_merged.Intervals().front();
+          const size_t emitted = (iv.lo ? 1U : 0U) + (iv.hi ? 1U : 0U);
+          if (emitted < range_grp.size()) {
+            conjs[range_grp.front()] = EmitSargInterval(target, dom, iv);
+            drop_rest(range_grp);
+            changed = true;
+          }
+        }
+      }
+      if (hole_grp.size() >= 2) {
+        SargSet h_merged = atoms[hole_grp.front()]->set;
+        for (size_t k = 1; k < hole_grp.size(); ++k) {
+          h_merged = SargSet::Intersect(h_merged, atoms[hole_grp[k]]->set);
+        }
+        if (const auto excl =
+                h_merged.TryExtractExcludedPoints(kMaxSargAtomPoints);
+            excl && !excl->empty()) {
+          conjs[hole_grp.front()] = EmitSargExcluded(target, *excl);
+          drop_rest(hole_grp);
+          changed = true;
+        }
+      }
+    }
+    if (!changed) {
+      return {};
+    }
+    VE out;
+    out.reserve(conjs.size());
+    for (size_t i = 0; i < conjs.size(); ++i) {
+      if (!dropped[i]) {
+        out.push_back(std::move(conjs[i]));
+      }
+    }
+    E rebuilt = CombineConjuncts(out);
+    return Same(expr, rebuilt) ? E{} : rebuilt;
+  }
+  if (root_op != BO::kOr) {
+    return {};
+  }
+  VE disjs = SplitDisjuncts(expr);
+  if (disjs.size() < 2) {
+    return {};
+  }
+  struct ParsedDisj {
+    E target;
+    SargDomain domain;
+    SargSet set;
+    bool has_non_point{false};
+    bool all_excluded{true};
+    size_t source_ivs{0};
+    ParsedDisj(E t, SargDomain d, SargSet s)
+        : target(std::move(t)), domain(d), set(std::move(s)) {}
+  };
+  std::vector<std::optional<ParsedDisj>> parsed(disjs.size());
+  std::vector<bool> safe(disjs.size(), false);
+  for (size_t i = 0; i < disjs.size(); ++i) {
+    safe[i] = SafeBooleanOperand(disjs[i]) && SafeDup(disjs[i]);
+    if (!safe[i]) {
+      continue;
+    }
+    const VE parts = SplitConjuncts(disjs[i]);
+    if (parts.empty()) {
+      continue;
+    }
+    const auto first = ParseSargAtom(parts.front(), *schema);
+    if (!first) {
+      continue;
+    }
+    bool hnp = false;
+    bool all_ex = true;
+    size_t siv = 0;
+    auto ss = TryParseSingleTargetSarg(disjs[i], first->target, first->domain,
+                                       *schema, &hnp, &all_ex, &siv);
+    if (!ss) {
+      continue;
+    }
+    ParsedDisj pd(first->target, first->domain, std::move(*ss));
+    pd.has_non_point = hnp;
+    pd.all_excluded = all_ex;
+    pd.source_ivs = siv;
+    parsed[i] = std::move(pd);
+  }
+  std::vector<bool> dropped(disjs.size(), false);
+  bool changed = false;
+  for (size_t i = 0; i < disjs.size(); ++i) {
+    if (dropped[i] || !parsed[i]) {
+      continue;
+    }
+    const E& target = parsed[i]->target;
+    const SargDomain dom = parsed[i]->domain;
+    std::vector<size_t> grp = {i};
+    for (size_t j = i + 1; j < disjs.size(); ++j) {
+      if (dropped[j]) {
+        continue;
+      }
+      if (!safe[j]) {
+        break;
+      }
+      if (parsed[j] && Same(parsed[j]->target, target) &&
+          parsed[j]->domain == dom) {
+        grp.push_back(j);
+      }
+    }
+    if (grp.size() < 2) {
+      continue;
+    }
+    bool any_non_point = false;
+    bool all_excl = true;
+    size_t total_ivs = 0;
+    for (const size_t idx : grp) {
+      any_non_point |= parsed[idx]->has_non_point;
+      all_excl &= parsed[idx]->all_excluded;
+      total_ivs += parsed[idx]->source_ivs;
+    }
+    // Leave pure = / IN disjunctions to or_of_ranges_to_in so literal ordering
+    // and point-set representation stay intact.
+    if (!any_non_point) {
+      continue;
+    }
+    SargSet merged = parsed[i]->set;
+    bool overflowed = false;
+    for (size_t k = 1; k < grp.size(); ++k) {
+      merged = SargSet::Union(merged, parsed[grp[k]]->set);
+      if (merged.Intervals().size() > kMaxSargAtomPoints) {
+        overflowed = true;
+        break;
+      }
+    }
+    if (overflowed) {
+      continue;
+    }
+    E repl;
+    if (merged.IsAll()) {
+      repl = EmitNotNullOrTrue(target);
+    } else if (merged.IsEmpty()) {
+      repl = Lit(Value(false));
+    } else if (const auto pt = merged.TryExtractPoints(1); pt && !pt->empty()) {
+      repl = Bin(target, BO::kEquals, Lit(pt->front()));
+    } else if (const auto ex1 = merged.TryExtractExcludedPoints(1);
+               ex1 && ex1->size() == 1) {
+      repl = Bin(target, BO::kNotEquals, Lit(ex1->front()));
+    } else if (all_excl) {
+      if (const auto ex = merged.TryExtractExcludedPoints(kMaxSargAtomPoints);
+          ex && !ex->empty() && merged.Intervals().size() <= total_ivs) {
+        repl = EmitSargExcluded(target, *ex);
+      }
+    } else if (merged.Intervals().size() < total_ivs &&
+               merged.Intervals().size() <= 32) {
+      VE parts;
+      parts.reserve(merged.Intervals().size());
+      for (const SargInterval& iv : merged.Intervals()) {
+        parts.push_back(EmitSargInterval(target, dom, iv));
+      }
+      repl = CombineDisjuncts(parts);
+    }
+    if (repl) {
+      disjs[i] = std::move(repl);
+      for (size_t k = 1; k < grp.size(); ++k) {
+        dropped[grp[k]] = true;
+      }
+      changed = true;
+    }
+  }
+  if (!changed) {
+    return {};
+  }
+  VE out;
+  out.reserve(disjs.size());
+  for (size_t i = 0; i < disjs.size(); ++i) {
+    if (!dropped[i]) {
+      out.push_back(std::move(disjs[i]));
+    }
+  }
+  E rebuilt = CombineDisjuncts(out);
+  return Same(expr, rebuilt) ? E{} : rebuilt;
+}
+
 }  // namespace
 
 const ExpressionRuleSet& ExpressionRuleSet::Default() {
@@ -5114,6 +5722,13 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
              BO::kNotLike}),
        R_NullEq);
     a1("greatest_least_fold", fn(), R_FlatFn<true>);
+    {
+      ExpressionPattern p =
+          ExpressionPattern::AnyOfTypes({TT::kBinaryExp, TT::kUnaryExp});
+      p.WithBinaryOps({BO::kAnd, BO::kOr});
+      p.WithUnaryOps({UO::kNot});
+      a1("sarg_simplify", std::move(p), R_SargSimplify, false, true);
+    }
     ab_f("not_in_null_semantics", n_(Is(TT::kInExp, "in")), R_NotInNull);
     a1("concat_flatten", fn(), R_FlatFn<false>);
     a1("array_flatten_optimization", fn(), R_ArrFlat);
