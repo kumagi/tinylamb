@@ -507,12 +507,15 @@ def _summarize_compile_ms(records: list[dict[str, Any]]) -> dict[str, Any]:
   return out
 
 
-def load_jit_stats(paths: Iterable[Path]) -> dict[str, Any]:
-  """Load `jit_stats*.json` / `*.jsonl` files and aggregate per-kernel stats."""
+def _load_jit_stats_with_tiers(
+    paths: Iterable[Path],
+) -> tuple[dict[str, Any], dict[str, set[str]]]:
+  """Load `jit_stats*.json[l]` files, returning `(summary, tiers_by_name)`."""
   files_read = 0
   # Merge duplicate kernel entries (same (file_or_pid, name)) by summing.
   merged_by_key: dict[tuple[str, str], dict[str, Any]] = {}
   kernels: list[dict[str, Any]] = []
+  tiers_by_name: dict[str, set[str]] = defaultdict(set)
 
   def _add_kernel(rec: Any, source_id: str, outer_pid: Any = None) -> None:
     if not isinstance(rec, dict):
@@ -521,6 +524,11 @@ def load_jit_stats(paths: Iterable[Path]) -> dict[str, Any]:
     if not name:
       kernels.append(dict(rec))
       return
+    raw_rec_tier = str(rec.get("tier") or "").strip()
+    if raw_rec_tier:
+      tiers_by_name[name].add(raw_rec_tier.upper())
+    elif int(rec.get("compiled", 0)) > 0:
+      tiers_by_name[name].add("UNKNOWN")
     pid = rec.get("pid") if rec.get("pid") is not None else outer_pid
     key = (f"pid:{pid}" if pid is not None else f"file:{source_id}", name)
     prev = merged_by_key.get(key)
@@ -595,8 +603,12 @@ def load_jit_stats(paths: Iterable[Path]) -> dict[str, Any]:
           "compiled": comp,
           "executed": exe,
       })
-    tier = str(k.get("tier", "unknown")).upper()
+    raw_tier = str(k.get("tier") or "").strip()
+    tier = raw_tier.upper() if raw_tier else "UNKNOWN"
     by_tier[tier].append(k)
+    kname = str(k.get("name", ""))
+    if kname:
+      tiers_by_name[kname].add(tier)
 
   compile_overall = _summarize_compile_ms(kernels)
   compile_by_tier = {t: _summarize_compile_ms(rs) for t, rs in sorted(by_tier.items())}
@@ -608,7 +620,7 @@ def load_jit_stats(paths: Iterable[Path]) -> dict[str, Any]:
     vs = tier_a["stages_ms"]["verify"]
     q13b_relax_candidate = vs["pct_of_total"] > 20.0 and vs["mean"] > 0.3
 
-  return {
+  summary = {
       "files_read": files_read,
       "kernel_records": len(kernels),
       "total_compiled": total_compiled,
@@ -619,6 +631,13 @@ def load_jit_stats(paths: Iterable[Path]) -> dict[str, Any]:
       "compile_ms_by_tier": compile_by_tier,
       "q13b_verify_relax_candidate": q13b_relax_candidate,
   }
+  return summary, dict(tiers_by_name)
+
+
+def load_jit_stats(paths: Iterable[Path]) -> dict[str, Any]:
+  """Load `jit_stats*.json` / `*.jsonl` files and aggregate per-kernel stats."""
+  summary, _ = _load_jit_stats_with_tiers(paths)
+  return summary
 
 
 # ---------------------------------------------------------------------------
@@ -671,11 +690,20 @@ def analyze_dump_dir(
       p for p in dump_dir.glob("*.ll")
       if p.is_file() and not p.name.endswith(".pre.ll")
   )
+  # Collect jit_stats*.json[l] up front so module stems can be matched to
+  # their compilation tier (used to isolate diagnostic Tier D / O0 modules).
+  stat_paths = list(dump_dir.glob("jit_stats*.json")) + list(
+      dump_dir.glob("jit_stats*.jsonl")
+  )
+  stat_paths.extend(extra_stats_paths)
+  jit_stats, tiers_by_name = _load_jit_stats_with_tiers(stat_paths)
+
   by_tag: dict[str, Counter[str]] = defaultdict(Counter)
   totals: Counter[str] = Counter()
   has_avx512f = False
   target_cpu = ""
   hot_fns: list[dict[str, Any]] = []
+  opt_hot_fns: list[dict[str, Any]] = []
   mca_candidates: list[tuple[int, str, list[str], str]] = []
   obj_files_seen = 0
   obj_files_parsed = 0
@@ -687,6 +715,12 @@ def analyze_dump_dir(
     stem = ll_path.name[:-3]
     pre_path = dump_dir / f"{stem}.pre.ll"
     obj_path = dump_dir / f"{stem}.o"
+    # Fail closed: classify as diagnostic Tier D (O0) only when every stats
+    # record for `stem` explicitly reports tier "D" (missing stats, unknown
+    # tiers, or multi-PID collisions such as {"A", "D"} stay in non-Tier-D).
+    is_tier_d = tiers_by_name.get(stem) == {"D"}
+    if is_tier_d:
+      totals["tier_d_modules"] += 1
 
     post_ir = ll_path.read_text(encoding="utf-8", errors="replace")
     pre_ir = (
@@ -738,6 +772,13 @@ def analyze_dump_dir(
         totals["total_insns"] += om["total_insns"]
         totals["hot_insns"] += om["hot_insns"]
         totals["hot_rsp_refs"] += om["hot_rsp_refs"]
+        if is_tier_d:
+          totals["tier_d_obj_files"] += 1
+          totals["tier_d_hot_insns"] += om["hot_insns"]
+          totals["tier_d_hot_rsp_refs"] += om["hot_rsp_refs"]
+        else:
+          totals["opt_hot_insns"] += om["hot_insns"]
+          totals["opt_hot_rsp_refs"] += om["hot_rsp_refs"]
         totals["movabs_total"] += om["movabs_total"]
         totals["movabs_relocs"] += om["movabs_relocs"]
         totals["abs64_relocs"] += om["abs64_relocs"]
@@ -752,14 +793,19 @@ def analyze_dump_dir(
         for fn in om["functions"]:
           if fn["hot"] and fn["insns"] > 0:
             ratio = fn["rsp_refs"] / fn["insns"]
-            hot_fns.append({
+            entry: dict[str, Any] = {
                 "module": stem,
                 "name": fn["name"],
                 "insns": fn["insns"],
                 "rsp_refs": fn["rsp_refs"],
                 "rsp_ratio": round(ratio, 4),
-            })
-            if mca_bin:
+            }
+            if is_tier_d:
+              entry["tier"] = "D"
+            hot_fns.append(entry)
+            if not is_tier_d:
+              opt_hot_fns.append(entry)
+            if mca_bin and not is_tier_d:
               mca_candidates.append((
                   fn["insns"],
                   f"{stem}:{fn['name']}",
@@ -783,7 +829,24 @@ def analyze_dump_dir(
   eligible_hot_fns = [f for f in hot_fns if f["insns"] >= 20]
   hot_rsp_max = eligible_hot_fns[0]["rsp_ratio"] if eligible_hot_fns else None
 
-  # Optional llvm-mca auxiliary summary on largest hot functions.
+  opt_hot_insns = totals["opt_hot_insns"]
+  hot_rsp_ratio_non_tier_d = (
+      (totals["opt_hot_rsp_refs"] / opt_hot_insns) if opt_hot_insns > 0 else None
+  )
+  opt_hot_fns.sort(key=lambda x: (x["rsp_ratio"], x["insns"]), reverse=True)
+  eligible_opt_hot_fns = [f for f in opt_hot_fns if f["insns"] >= 20]
+  hot_rsp_max_non_tier_d = (
+      eligible_opt_hot_fns[0]["rsp_ratio"] if eligible_opt_hot_fns else None
+  )
+
+  tier_d_hot_insns = totals["tier_d_hot_insns"]
+  tier_d_hot_rsp_ratio = (
+      (totals["tier_d_hot_rsp_refs"] / tier_d_hot_insns)
+      if tier_d_hot_insns > 0
+      else None
+  )
+
+  # Optional llvm-mca auxiliary summary on largest non-Tier-D hot functions.
   mca_summary: list[dict[str, Any]] = []
   if mca_bin and mca_candidates:
     mca_candidates.sort(key=lambda x: x[0], reverse=True)
@@ -791,13 +854,6 @@ def analyze_dump_dir(
       res = _run_mca_summary(mca_bin, asm_lines, cpu)
       if res is not None:
         mca_summary.append({"function": fn_id, **res})
-
-  # Collect jit_stats*.json[l] from dump_dir + explicit extras.
-  stat_paths = list(dump_dir.glob("jit_stats*.json")) + list(
-      dump_dir.glob("jit_stats*.jsonl")
-  )
-  stat_paths.extend(extra_stats_paths)
-  jit_stats = load_jit_stats(stat_paths)
 
   tag_summary = {}
   for tag, c in sorted(by_tag.items()):
@@ -827,6 +883,22 @@ def analyze_dump_dir(
       "hot_rsp_ratio": round(hot_rsp_ratio, 4) if hot_rsp_ratio is not None else None,
       "hot_rsp_max_ratio": round(hot_rsp_max, 4) if hot_rsp_max is not None else None,
       "worst_hot_fns": (eligible_hot_fns or hot_fns)[:5],
+      "hot_rsp_ratio_non_tier_d": (
+          round(hot_rsp_ratio_non_tier_d, 4)
+          if hot_rsp_ratio_non_tier_d is not None
+          else None
+      ),
+      "hot_rsp_max_ratio_non_tier_d": (
+          round(hot_rsp_max_non_tier_d, 4)
+          if hot_rsp_max_non_tier_d is not None
+          else None
+      ),
+      "worst_hot_fns_non_tier_d": (eligible_opt_hot_fns or opt_hot_fns)[:5],
+      "tier_d_hot_rsp_ratio": (
+          round(tier_d_hot_rsp_ratio, 4)
+          if tier_d_hot_rsp_ratio is not None
+          else None
+      ),
       "const_div_ir_idiv": const_div_ir_idiv,
       "deref_drop_pct": deref_drop_pct,
       "totals": {
@@ -838,7 +910,11 @@ def analyze_dump_dir(
               "compressstore_post", "bm_scan_pre", "bm_scan_labels",
               "bm_scan_b", "null_rmw_hot", "deref_pre", "deref_post",
               "deref_drop", "deref_dropped_modules", "ltext_files",
-              "total_insns", "hot_insns", "hot_rsp_refs", "movabs_total",
+              "total_insns", "hot_insns", "hot_rsp_refs",
+              "opt_hot_insns", "opt_hot_rsp_refs",
+              "tier_d_modules", "tier_d_obj_files",
+              "tier_d_hot_insns", "tier_d_hot_rsp_refs",
+              "movabs_total",
               "movabs_relocs", "abs64_relocs", "idiv", "udiv", "vpcompress",
               "zmm_insns", "ymm_insns", "neon_insns",
           )
@@ -973,24 +1049,65 @@ def evaluate_gate(
       if t["movabs_relocs"] > 0:
         failures.append(f"[{label}] movabs relocations={t['movabs_relocs']} (must be 0 at {gate})")
 
-    # 7. Hot-fn (%rsp) ratio: monotonic non-increasing at G0, < 5% at G1+.
-    rsp = c["hot_rsp_ratio"]
-    if rsp is not None:
-      if g >= 1:
+    # 7. Hot-fn (%rsp) ratio: monotonic non-increasing at G0 (all-tier to stay
+    # comparable with pre-jit_stats baselines), < 5% at G1+ excluding diagnostic
+    # Tier D (O0) modules (still reported separately).
+    tier_d_rsp = c.get("tier_d_hot_rsp_ratio")
+    tier_d_objs = int(t.get("tier_d_obj_files", 0))
+    tier_d_hot_insns = int(t.get("tier_d_hot_insns", 0))
+    if g >= 1:
+      rsp = (
+          c["hot_rsp_ratio_non_tier_d"]
+          if "hot_rsp_ratio_non_tier_d" in c
+          else c["hot_rsp_ratio"]
+      )
+      rsp_max = (
+          c["hot_rsp_max_ratio_non_tier_d"]
+          if "hot_rsp_max_ratio_non_tier_d" in c
+          else c["hot_rsp_max_ratio"]
+      )
+      worst_list = (
+          c["worst_hot_fns_non_tier_d"]
+          if "worst_hot_fns_non_tier_d" in c
+          else c["worst_hot_fns"]
+      )
+      if tier_d_rsp is not None:
+        notes.append(
+            f"[{label}] excluded {tier_d_objs} diagnostic Tier D (O0) object(s) "
+            f"from {gate} hot-fn (%rsp) gate "
+            f"(tier_d={tier_d_rsp * 100:.2f}%, {tier_d_hot_insns} hot insns)"
+        )
+      if rsp is not None:
         if rsp >= 0.05:
+          suffix = " (excl. Tier D)" if tier_d_objs > 0 else ""
           failures.append(
-              f"[{label}] hot-fn (%rsp) ratio={rsp * 100:.2f}% (must be < 5.00% at {gate})"
+              f"[{label}] hot-fn (%rsp) ratio{suffix}={rsp * 100:.2f}% "
+              f"(must be < 5.00% at {gate})"
           )
-        if strict_per_fn_rsp and c["hot_rsp_max_ratio"] is not None and c["hot_rsp_max_ratio"] >= 0.05:
+        if strict_per_fn_rsp and rsp_max is not None and rsp_max >= 0.05:
           worst = next(
-              (fn for fn in c["worst_hot_fns"] if fn.get("insns", 0) >= 20),
+              (fn for fn in worst_list if fn.get("insns", 0) >= 20),
               {},
           )
           failures.append(
-              f"[{label}] worst hot-fn (%rsp) ratio={c['hot_rsp_max_ratio'] * 100:.2f}% "
+              f"[{label}] worst hot-fn (%rsp) ratio={rsp_max * 100:.2f}% "
               f"({worst.get('name', '?')}; must be < 5.00% at {gate})"
           )
-      elif isinstance(bc, dict) and bc.get("hot_rsp_ratio") is not None:
+      elif c["obj_files_parsed"] > 0 and (tier_d_hot_insns > 0 or tier_d_rsp is not None):
+        failures.append(
+            f"[{label}] all hot-fn instructions belong to diagnostic Tier D (O0) "
+            f"({tier_d_objs} object(s), {tier_d_hot_insns} hot insns); "
+            f"cannot verify non-Tier-D (%rsp) < 5.00% at {gate}"
+        )
+      elif c["obj_files_parsed"] > 0 and int(t.get("total_insns", 0)) > 0:
+        failures.append(
+            f"[{label}] 0 hot-fn instructions across {t['total_insns']} total "
+            f"instructions (all functions classified non-hot); "
+            f"cannot verify non-Tier-D (%rsp) < 5.00% at {gate}"
+        )
+    else:
+      rsp = c["hot_rsp_ratio"]
+      if rsp is not None and isinstance(bc, dict) and bc.get("hot_rsp_ratio") is not None:
         if rsp > bc["hot_rsp_ratio"] + 1e-9:
           failures.append(
               f"[{label}] hot-fn (%rsp) ratio regressed: "
@@ -1120,7 +1237,17 @@ def format_summary(report: dict[str, Any]) -> str:
     t = c["totals"]
     js = c["jit_stats"]
     vp = f"{c['scalar_stage_vec_pct']:.1f}%" if c["scalar_stage_vec_pct"] is not None else "n/a"
-    rsp = f"{c['hot_rsp_ratio'] * 100:.1f}%" if c["hot_rsp_ratio"] is not None else "n/a"
+    tier_d_objs = int(t.get("tier_d_obj_files", 0))
+    if tier_d_objs > 0:
+      non_d = c.get("hot_rsp_ratio_non_tier_d")
+      td_r = c.get("tier_d_hot_rsp_ratio")
+      all_r = c["hot_rsp_ratio"]
+      non_d_s = f"{non_d * 100:.1f}%" if non_d is not None else "n/a"
+      td_s = f"{td_r * 100:.1f}%" if td_r is not None else "n/a"
+      all_s = f"{all_r * 100:.1f}%" if all_r is not None else "n/a"
+      rsp = f"{non_d_s} rsp_tier_d={td_s}(obj={tier_d_objs}) rsp_all={all_s}"
+    else:
+      rsp = f"{c['hot_rsp_ratio'] * 100:.1f}%" if c["hot_rsp_ratio"] is not None else "n/a"
     dead = (
         f"{js['dead_compile_count']}/{js['kernel_records']}"
         if js["files_read"] > 0
@@ -1240,7 +1367,8 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument(
       "--strict-per-fn-rsp",
       action="store_true",
-      help="At G1+, also require every hot fn (>=20 insns) to have (%rsp) < 5%%.",
+      help="At G1+, also require every non-Tier-D hot fn (>=20 insns) to have "
+      "(%%rsp) < 5%%.",
   )
   parser.add_argument(
       "--json",

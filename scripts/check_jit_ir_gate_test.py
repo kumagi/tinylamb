@@ -23,6 +23,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -419,6 +420,166 @@ Disassembly of section .ltext:
     self.assertTrue(any("real_hot" in e for e in f_rsp))
     self.assertFalse(any("tiny_fn" in e for e in f_rsp))
     self.assertEqual(rc_multi, 2)
+
+  def test_tier_d_excluded_from_g1_hot_rsp_ratio_and_fail_closed(self):
+    def _make_disasm(fn_name: str, total: int, rsp_count: int) -> str:
+      lines = [
+          "m.o:\tfile format elf64-x86-64",
+          "",
+          "Disassembly of section .text:",
+          "",
+          f"0000000000000000 <{fn_name}>:",
+      ]
+      for i in range(total):
+        if i < rsp_count:
+          lines.append(f"  {i * 4:x}: 48 8b 44 24 08\tmovq\t0x8(%rsp), %rax")
+        else:
+          lines.append(f"  {i * 4:x}: 48 01 c8\taddq\t%rcx, %rax")
+      return "\n".join(lines) + "\n"
+
+    vec_ir = (
+        "define void @f(ptr %p) {\n"
+        "  %v = load <8 x i64>, ptr %p\n"
+        "  store <8 x i64> %v, ptr %p\n"
+        "  ret void\n"
+        "}\n"
+    )
+    disasm_by_stem = {
+        "tinylamb_scalar_stage-1": _make_disasm("stage_a_hot$tl1", 25, 1),
+        "tinylamb_scalar_stage-2": _make_disasm("stage_d_hot$tl2", 25, 10),
+        "tinylamb_scalar_stage-3": _make_disasm("stage_collide_hot$tl3", 25, 5),
+        "tinylamb_scalar_stage-4": _make_disasm("stage_unmapped_hot$tl4", 25, 0),
+        "tinylamb_scalar_stage-5": _make_disasm("stage_d_unk_hot$tl5", 25, 0),
+    }
+
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      mixed = root / "mixed"
+      mixed.mkdir()
+      for stem in disasm_by_stem:
+        (mixed / f"{stem}.ll").write_text(vec_ir, encoding="utf-8")
+        (mixed / f"{stem}.o").write_bytes(b"")
+      (mixed / "jit_stats-100.json").write_text(
+          json.dumps({
+              "pid": 100,
+              "kernels": [
+                  {"name": "tinylamb_scalar_stage-1", "tier": "A", "compiled": 1, "executed": 1},
+                  {"name": "tinylamb_scalar_stage-2", "tier": "D", "compiled": 1, "executed": 1},
+                  {"name": "tinylamb_scalar_stage-3", "tier": "D", "compiled": 1, "executed": 1},
+                  {"name": "tinylamb_scalar_stage-5", "tier": "D", "compiled": 1, "executed": 1},
+              ],
+          }),
+          encoding="utf-8",
+      )
+      (mixed / "jit_stats-101.json").write_text(
+          json.dumps({
+              "pid": 101,
+              "kernels": [
+                  {"name": "tinylamb_scalar_stage-3", "tier": "A", "compiled": 1, "executed": 1},
+                  {"name": "tinylamb_scalar_stage-5", "compiled": 1, "executed": 1},
+              ],
+          }),
+          encoding="utf-8",
+      )
+
+      clean = root / "clean"
+      clean.mkdir()
+      for stem in ("tinylamb_scalar_stage-1", "tinylamb_scalar_stage-2"):
+        (clean / f"{stem}.ll").write_text(vec_ir, encoding="utf-8")
+        (clean / f"{stem}.o").write_bytes(b"")
+      (clean / "jit_stats-200.jsonl").write_text(
+          '{"name":"tinylamb_scalar_stage-1","tier":"A","compiled":1,"executed":1}\n'
+          '{"name":"tinylamb_scalar_stage-2","tier":"d","compiled":1,"executed":0}\n'
+          '{"name":"tinylamb_scalar_stage-2","compiled":0,"executed":2}\n',
+          encoding="utf-8",
+      )
+
+      only_d = root / "only_d"
+      only_d.mkdir()
+      (only_d / "tinylamb_scalar_stage-2.ll").write_text(vec_ir, encoding="utf-8")
+      (only_d / "tinylamb_scalar_stage-2.o").write_bytes(b"")
+      (only_d / "jit_stats-300.json").write_text(
+          json.dumps({
+              "pid": 300,
+              "kernels": [
+                  {"name": "tinylamb_scalar_stage-2", "tier": "D", "compiled": 1, "executed": 1},
+              ],
+          }),
+          encoding="utf-8",
+      )
+
+      def _fake_objdump(_bin: str, obj_path: Path) -> str:
+        return disasm_by_stem[obj_path.stem]
+
+      with mock.patch.object(jg, "_run_objdump", side_effect=_fake_objdump):
+        c_mixed = jg.analyze_dump_dir("jit_test", mixed, objdump_bin="fake-objdump")
+        c_clean = jg.analyze_dump_dir("jit_test", clean, objdump_bin="fake-objdump")
+        c_only_d = jg.analyze_dump_dir("jit_test", only_d, objdump_bin="fake-objdump")
+
+    me_ok = {"total": 0, "unjustified": 0}
+    f_mixed_g1, n_mixed_g1 = jg.evaluate_gate("G1", {"jit_test": c_mixed}, me_ok)
+    f_clean_g1, n_clean_g1 = jg.evaluate_gate(
+        "G1", {"jit_test": c_clean}, me_ok, strict_per_fn_rsp=True
+    )
+    f_clean_g0, _ = jg.evaluate_gate(
+        "G0",
+        {"jit_test": c_clean},
+        me_ok,
+        baseline={"corpora": {"jit_test": {"hot_rsp_ratio": 0.10, "totals": {}}}},
+    )
+    f_only_d_g1, _ = jg.evaluate_gate("G1", {"jit_test": c_only_d}, me_ok)
+    summary = jg.format_summary({
+        "gate": "G1",
+        "ok": not f_clean_g1,
+        "corpora": {"jit_test": c_clean},
+        "notes": n_clean_g1,
+        "failures": f_clean_g1,
+    })
+
+    self.assertEqual(c_mixed["totals"]["tier_d_modules"], 1)
+    self.assertEqual(c_mixed["totals"]["tier_d_obj_files"], 1)
+    self.assertEqual(c_mixed["totals"]["tier_d_hot_insns"], 25)
+    self.assertEqual(c_mixed["totals"]["tier_d_hot_rsp_refs"], 10)
+    self.assertEqual(c_mixed["totals"]["opt_hot_insns"], 100)
+    self.assertEqual(c_mixed["totals"]["opt_hot_rsp_refs"], 6)
+    self.assertEqual(c_mixed["hot_rsp_ratio"], round(16 / 125, 4))
+    self.assertEqual(c_mixed["hot_rsp_ratio_non_tier_d"], 0.06)
+    self.assertEqual(c_mixed["tier_d_hot_rsp_ratio"], 0.4)
+    self.assertEqual(c_mixed["hot_rsp_max_ratio"], 0.4)
+    self.assertEqual(c_mixed["hot_rsp_max_ratio_non_tier_d"], 0.2)
+    self.assertEqual(c_mixed["worst_hot_fns_non_tier_d"][0]["name"], "stage_collide_hot$tl3")
+    self.assertNotIn("tiers_by_name", c_mixed["jit_stats"])
+    self.assertTrue(any("6.00%" in e and "excl. Tier D" in e for e in f_mixed_g1))
+    self.assertTrue(any("tier_d=40.00%" in n for n in n_mixed_g1))
+
+    self.assertEqual(c_clean["hot_rsp_ratio"], 0.22)
+    self.assertEqual(c_clean["hot_rsp_ratio_non_tier_d"], 0.04)
+    self.assertEqual(c_clean["tier_d_hot_rsp_ratio"], 0.4)
+    self.assertEqual(f_clean_g1, [])
+    self.assertTrue(any("10.00% -> 22.00%" in e for e in f_clean_g0))
+
+    self.assertIsNone(c_only_d["hot_rsp_ratio_non_tier_d"])
+    self.assertEqual(c_only_d["tier_d_hot_rsp_ratio"], 0.4)
+    self.assertTrue(any("all hot-fn instructions belong to diagnostic Tier D" in e for e in f_only_d_g1))
+
+    self.assertIn("rsp=4.0% rsp_tier_d=40.0%(obj=1) rsp_all=22.0%", summary)
+
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      jl = root / "jit_stats-400.jsonl"
+      jl.write_text(
+          '{"name":"tinylamb_scalar_stage-9","tier":"D","compiled":1,"executed":1}\n'
+          '{"name":"tinylamb_scalar_stage-9","compiled":1,"executed":1}\n',
+          encoding="utf-8",
+      )
+      _, tiers = jg._load_jit_stats_with_tiers([jl])
+    all_cold = _make_corpus(hot_rsp_ratio=0.0, total_insns=50, hot_insns=0, hot_rsp_refs=0)
+    all_cold["hot_rsp_ratio"] = None
+    all_cold["hot_rsp_ratio_non_tier_d"] = None
+    f_all_cold, _ = jg.evaluate_gate("G1", {"jit_test": all_cold}, me_ok)
+
+    self.assertEqual(tiers["tinylamb_scalar_stage-9"], {"D", "UNKNOWN"})
+    self.assertTrue(any("0 hot-fn instructions" in e for e in f_all_cold))
 
 
 if __name__ == "__main__":

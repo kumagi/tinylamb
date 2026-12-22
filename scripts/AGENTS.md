@@ -54,7 +54,11 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   (`compiled`/`executed` + 6-stage `compile_us`), and `MemoryEffects::unknown`
   source-scan gate. Supports labeled `--dump-dir <label>=<path>`
   (`jit_test`, `sql`, `tpcds`, `const_div`, `default`), `--gate G0..G5`,
-  `--baseline JSON`, and `--json`.
+  `--baseline JSON`, and `--json`. At `G1+`, `hot_rsp_ratio` (`< 5%`) excludes
+  diagnostic `Tier D` (`O0`) modules fail-closed (only when every `jit_stats`
+  record for the module stem reports `tier == "D"`) and reports `Tier D`
+  separately (`rsp_tier_d` / `rsp_all`); `G0` stays all-tier for baseline
+  comparability.
 - `check_rule_reachability.py` + `representative_sql_suite.sql` — runs or
   parses real-SQL `EXPLAIN` / `EXPLAIN ANALYZE` / `EXPLAIN (IR)` outputs to
   tabulate `cbo`/`rbo`/`phys`/`expr`/`lamb` rule firings and unexpected
