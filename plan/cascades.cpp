@@ -5,6 +5,7 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +31,7 @@
 #include "common/statement_deadline.hpp"
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
@@ -2893,13 +2895,146 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
   join_order::DpHypOptions opts;
   opts.max_pairs = max_pairs;
   opts.max_visits = join_order::RelDpHypSolver::DefaultMaxVisits(max_pairs);
-  opts.cardinality_fn = join_cardinality_fn_;
+  if (const auto& cb = JoinCardinalityCallback()) {
+    std::vector<size_t> local_to_global;
+    local_to_global.reserve(rels.size());
+    bool all_mapped = true;
+    for (const std::string& r : rels) {
+      const auto it = relation_index_.find(r);
+      if (it == relation_index_.end()) {
+        all_mapped = false;
+        break;
+      }
+      local_to_global.push_back(it->second);
+    }
+    if (all_mapped) {
+      opts.cardinality_fn =
+          [cb, map = std::move(local_to_global)](
+              const join_order::JoinCardinalityInput& in) -> double {
+        plan_ir::RelBitSet gl;
+        plan_ir::RelBitSet gr;
+        in.lhs_rels.ForEachBit([&](size_t b) {
+          if (b < map.size()) {
+            gl.Set(map[b]);
+          }
+        });
+        in.rhs_rels.ForEachBit([&](size_t b) {
+          if (b < map.size()) {
+            gr.Set(map[b]);
+          }
+        });
+        return cb(join_order::JoinCardinalityInput{
+            .lhs_rels = gl,
+            .rhs_rels = gr,
+            .lhs_rows = in.lhs_rows,
+            .rhs_rows = in.rhs_rows,
+            .kind = in.kind,
+            .combined_selectivity = in.combined_selectivity,
+            .edge_indices = in.edge_indices,
+        });
+      };
+    }
+  }
+  std::vector<double> rel_payload_bytes(rels.size(), 48.0);
+  for (size_t i = 0; i < rels.size(); ++i) {
+    if (const auto it = table_schemas_.find(rels[i]);
+        it != table_schemas_.end()) {
+      const size_t raw = EstimateSchemaRowBytes(it->second, 0);
+      rel_payload_bytes[i] =
+          static_cast<double>(raw > 16 ? (raw - 16) : std::max<size_t>(8, raw));
+    }
+  }
+  const double mem_budget = static_cast<double>(
+      join_cost_mem_bytes_ > 0 ? join_cost_mem_bytes_
+                               : DefaultPlannerOperatorMemoryBudgetBytes(1));
+  const size_t dop = join_cost_dop_;
+  opts.cost_fn = [rel_payload_bytes = std::move(rel_payload_bytes), mem_budget,
+                  dop](const join_order::JoinCostInput& in) -> double {
+    const double lr = std::max(0.0, in.lhs_rows);
+    const double rr = std::max(0.0, in.rhs_rows);
+    const double out = std::max(0.0, in.out_rows);
+    const auto& w = cost_model::kDefaultWeights;
+    if (in.is_cross) {
+      const double br = std::min(lr, rr);
+      const double pr = std::max(lr, rr);
+      return ((br * w.hash_build_row) + (pr * w.hash_probe_row) +
+              (out * w.seq_row_scan)) *
+             1000.0;
+    }
+    const auto side_bytes = [&](const plan_ir::RelBitSet* bs) -> double {
+      if (bs == nullptr || bs->Empty()) {
+        return 64.0;
+      }
+      double bytes = 16.0;
+      bs->ForEachBit([&](size_t idx) {
+        bytes += idx < rel_payload_bytes.size() ? rel_payload_bytes[idx] : 48.0;
+      });
+      return bytes;
+    };
+    const double lb = side_bytes(in.lhs_rels);
+    const double rb = side_bytes(in.rhs_rels);
+    bool build_left = (lr * lb) <= (rr * rb);
+    switch (in.kind) {
+      case JoinKind::kSemi:
+      case JoinKind::kAnti:
+        build_left = (lr * 4.0 < rr && rr >= 256.0);
+        break;
+      case JoinKind::kNullAwareAnti:
+      case JoinKind::kMark:
+      case JoinKind::kSingle:
+        build_left = false;
+        break;
+      default:
+        break;
+    }
+    const double br = build_left ? lr : rr;
+    const double bb = build_left ? lb : rb;
+    const double pr = build_left ? rr : lr;
+    const double pb = build_left ? rb : lb;
+    const double build_work =
+        br * w.hash_build_row * std::sqrt(std::max(1.0, bb / 128.0));
+    const double probe_work =
+        pr * w.hash_probe_row * std::sqrt(std::max(1.0, pb / 128.0));
+    const double emit_work = out * w.seq_row_scan;
+    double cpu = build_work + probe_work + emit_work;
+    if (dop > 1 && (br + pr) >= 1024.0) {
+      cpu /= cost_model::ParallelSpeedup(dop, 0.88);
+    }
+    double spill = 0.0;
+    const double build_bytes = br * bb;
+    if (mem_budget > 0.0 && build_bytes > mem_budget) {
+      MemoryBudget mb;
+      mb.max_memory_bytes = mem_budget;
+      mb.row_size_bytes = bb;
+      spill = EstimateMemorySpillCost(OperatorCostKind::kHashJoin, br, mb);
+      if (std::isfinite(build_bytes) && pr > 0.0) {
+        const double spill_frac =
+            std::clamp((build_bytes - mem_budget) / build_bytes, 0.0, 1.0);
+        const double fan = std::clamp(mem_budget / 65536.0, 2.0, 32.0);
+        const double passes =
+            std::log(build_bytes / mem_budget) / std::log(fan);
+        const double probe_spill =
+            pr * pb * spill_frac * (1.0 + passes) * w.spill_byte_factor * 2.0;
+        if (std::isfinite(probe_spill)) {
+          spill += probe_spill;
+        }
+      }
+    }
+    return cpu + spill;
+  };
   opts.deadline_fn = MemoDeadlineExpired;
   join_order::RelDpHypSolver solver(hg, std::move(opts));
-  return solver.Solve();
+  join_order::RelDpHypResult res = solver.Solve();
+  dphyp_pairs_evaluated_ += res.pairs_evaluated;
+  dphyp_visits_ += res.visits;
+  return res;
 }
 
 void Memo::Dump(std::ostream& out) const {
+  if (dphyp_pairs_evaluated_ > 0 || dphyp_visits_ > 0) {
+    out << "dphyp pairs=" << dphyp_pairs_evaluated_
+        << " visits=" << dphyp_visits_ << "\n";
+  }
   for (const Group& g : groups_) {
     out << "group " << g.id << " relations={";
     for (size_t i = 0; i < g.relations.size(); ++i) {

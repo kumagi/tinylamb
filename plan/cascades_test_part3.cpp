@@ -4500,4 +4500,106 @@ TEST(CascadesTest,
   }
 }
 
+TEST(CascadesTest, SolveJoinOrderWiresCostFnGlobalBitsAndDumpTelemetry) {
+  std::vector<Column> wide_cols{Column("k", ValueType::kInt64)};
+  for (int i = 0; i < 64; ++i) {
+    wide_cols.emplace_back("p" + std::to_string(i), ValueType::kInt64);
+  }
+  Memo m;
+  m.SetTableSchemas({
+      {"a_wide", Schema("a_wide", std::move(wide_cols))},
+      {"b_mid", Schema("b_mid", {Column("k", ValueType::kInt64)})},
+      {"c_narrow", Schema("c_narrow", {Column("k", ValueType::kInt64)})},
+      {"0_unused", Schema("0_unused", {Column("k", ValueType::kInt64)})},
+  });
+  m.SetRelationRows(
+      {{"a_wide", 1000.0}, {"b_mid", 1000.0}, {"c_narrow", 1000.0}});
+  const Expression eq_ab = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a_wide", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("b_mid", "k")));
+  const Expression eq_bc = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("b_mid", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("c_narrow", "k")));
+  // Put 0_unused first (both lexicographically and by insertion) so subset
+  // {a_wide, b_mid, c_narrow} has non-identity global Memo relation bits.
+  ASSERT_TRUE(
+      m.TryBuild({"0_unused", "a_wide", "b_mid", "c_narrow"},
+                 {{eq_ab, {"a_wide", "b_mid"}}, {eq_bc, {"b_mid", "c_narrow"}}})
+          .HasValue());
+  const size_t unused_bit = m.RelBits({"0_unused"}).MinBit().value();
+  ASSERT_EQ(unused_bit, 0U);
+  const plan_ir::RelBitSet subset_global =
+      m.RelBits({"a_wide", "b_mid", "c_narrow"});
+  bool saw_unused_bit = false;
+  bool all_in_subset = true;
+  size_t cb_calls = 0;
+  m.SetJoinCardinalityCallback([&](const join_order::JoinCardinalityInput& in) {
+    ++cb_calls;
+    const plan_ir::RelBitSet u = in.lhs_rels.Union(in.rhs_rels);
+    if (u.Test(unused_bit)) {
+      saw_unused_bit = true;
+    }
+    if (!u.IsSubsetOf(subset_global)) {
+      all_in_subset = false;
+    }
+    return 1000.0;
+  });
+
+  // Fit-in-memory solve: joining narrow c_narrow with b_mid first keeps the
+  // intermediate narrow (< 128 B) instead of carrying a_wide (~536 B) into the
+  // second join.
+  m.SetJoinCostBudget(size_t{64} << 20, /*effective_dop=*/1);
+  const auto fit_res = m.SolveJoinOrder({"a_wide", "b_mid", "c_narrow"});
+  m.SetJoinCostBudget(size_t{8} << 10, /*effective_dop=*/1);
+  const auto spill_res = m.SolveJoinOrder({"a_wide", "b_mid", "c_narrow"});
+  std::ostringstream dump;
+  m.Dump(dump);
+
+  ASSERT_NE(fit_res.root, nullptr);
+  ASSERT_NE(spill_res.root, nullptr);
+  EXPECT_GT(cb_calls, 0U);
+  EXPECT_FALSE(saw_unused_bit);
+  EXPECT_TRUE(all_in_subset);
+  const auto& inner = fit_res.root->left->rels.PopCount() == 2
+                          ? fit_res.root->left
+                          : fit_res.root->right;
+  EXPECT_TRUE(inner->rels.Test(1));  // b_mid
+  EXPECT_TRUE(inner->rels.Test(2));  // c_narrow
+  EXPECT_GT(spill_res.root->cost, fit_res.root->cost);
+  EXPECT_NE(dump.str().find("dphyp pairs="), std::string::npos);
+  EXPECT_NE(dump.str().find("visits="), std::string::npos);
+}
+
+TEST(CascadesTest, HundredTableChainExploresWithout64TableCap) {
+  constexpr size_t kN = 100;
+  std::vector<std::string> rels;
+  rels.reserve(kN);
+  std::unordered_map<std::string, double> rows;
+  std::vector<ConjunctInfo> conjs;
+  for (size_t i = 0; i < kN; ++i) {
+    std::string name = (i < 10 ? "r0" : "r") + std::to_string(i);
+    rows.emplace(name, i == 50 ? 10.0 : 1000.0);
+    rels.push_back(std::move(name));
+  }
+  for (size_t i = 0; i + 1 < kN; ++i) {
+    conjs.push_back(
+        {BinaryExpressionExp(ColumnValueExp(ColumnName(rels[i], "b")),
+                             BinaryOperation::kEquals,
+                             ColumnValueExp(ColumnName(rels[i + 1], "a"))),
+         {rels[i], rels[i + 1]}});
+  }
+  Memo m;
+  m.SetRelationRows(std::move(rows));
+  const auto root_or = m.TryBuild(rels, conjs);
+  ASSERT_TRUE(root_or.HasValue());
+
+  SearchEngine eng(std::move(m), RuleSet::Default());
+  eng.Explore(root_or.Value());
+
+  const Group& root = eng.GetMemo().Get(root_or.Value());
+  EXPECT_EQ(root.relations.size(), kN);
+  EXPECT_FALSE(root.expressions.empty());
+  EXPECT_EQ(eng.GetMemo().RelationCount(), kN);
+}
+
 }  // namespace tinylamb::cascades

@@ -458,6 +458,11 @@ class Memo {
       const noexcept {
     return join_cardinality_fn_;
   }
+  void SetJoinCostBudget(size_t op_memory_budget_bytes,
+                         size_t effective_dop) noexcept {
+    join_cost_mem_bytes_ = op_memory_budget_bytes;
+    join_cost_dop_ = effective_dop;
+  }
   // Builds an initial binary CdcNode tree from `root` and runs bottom-up CD-C
   // (SES/TES + edge-local RelConflictRules). Uses
   // ExpressionRejectsNullsOnRelations when `rejects_null` is empty.
@@ -561,6 +566,10 @@ class Memo {
   std::unordered_map<std::string, double> relation_rows_;
   std::unordered_map<std::string, double> unfiltered_relation_rows_;
   join_order::JoinCardinalityFn join_cardinality_fn_{};
+  size_t join_cost_mem_bytes_{0};
+  size_t join_cost_dop_{0};
+  mutable size_t dphyp_pairs_evaluated_{0};
+  mutable size_t dphyp_visits_{0};
   std::vector<uint8_t> join_enumerated_;
   const size_t expression_cap_;
   size_t max_memo_groups_{0};

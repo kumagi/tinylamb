@@ -4021,6 +4021,400 @@ StatusOr<Plan> Optimizer::OptimizeGrouping(const QueryData& core,
 }
 
 namespace {
+
+struct DphypCeConj {
+  plan_ir::RelBitSet bits;
+  Str text;  // Non-empty only when ce_feedback is enabled and not const-true.
+  bool is_col_eq{false};
+  bool has_measured{false};
+  double sel{0.33};
+  int32_t ec_id{-1};
+};
+
+struct DphypCeContext {
+  std::vector<Str> idx_to_rel;
+  std::vector<Opt<std::pair<Str, uint64_t>>> idx_canon_gen;
+  std::vector<DphypCeConj> conjs;
+  std::function<Opt<double>(const Strs&)> cardinality_oracle;
+  const feedback::CeFeedbackCache* ce_feedback{nullptr};
+  bool has_samples{false};
+};
+
+join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
+    const cascades::Memo& memo, const Strs& from_rels,
+    const std::vector<cascades::ConjunctInfo>& conjs,
+    const cascades::RuleContext& rctx, bool has_samples) {
+  auto ctx = std::make_shared<DphypCeContext>();
+  ctx->cardinality_oracle = rctx.cardinality_oracle;
+  ctx->ce_feedback = rctx.ce_feedback;
+  ctx->has_samples = has_samples;
+  const bool want_fb = ctx->ce_feedback != nullptr && !has_samples &&
+                       !static_cast<bool>(ctx->cardinality_oracle);
+
+  for (const Str& rel : from_rels) {
+    if (!memo.ContainsRelation({rel})) {
+      continue;
+    }
+    const auto bit = memo.RelBits({rel}).MinBit();
+    if (!bit.has_value()) {
+      continue;
+    }
+    if (*bit >= ctx->idx_to_rel.size()) {
+      ctx->idx_to_rel.resize(*bit + 1);
+      if (want_fb) {
+        ctx->idx_canon_gen.resize(*bit + 1);
+      }
+    }
+    ctx->idx_to_rel[*bit] = rel;
+    if (want_fb) {
+      if (const auto tit = rctx.tables.find(rel);
+          tit != rctx.tables.end() && tit->second != nullptr) {
+        const std::string_view phys = tit->second->GetSchema().Name();
+        Str canon = IdentifierEquals(rel, phys) ? rel : (rel + "=" + Str(phys));
+        ctx->idx_canon_gen[*bit] = std::pair<Str, uint64_t>{
+            std::move(canon), tit->second->LayoutGeneration()};
+      }
+    }
+  }
+
+  const auto is_single_unique = [&](const Str& rel, const Schema& tsc,
+                                    const Column& col) -> bool {
+    if (col.GetConstraint().ctype == Constraint::kPrimaryKey) {
+      size_t pk_cols = 0;
+      for (size_t i = 0; i < tsc.ColumnCount(); ++i) {
+        if (tsc.GetColumn(i).GetConstraint().ctype == Constraint::kPrimaryKey) {
+          ++pk_cols;
+        }
+      }
+      if (pk_cols == 1) {
+        return true;
+      }
+    } else if (col.GetConstraint().IsUnique() && col.IsNotNull()) {
+      return true;
+    }
+    const auto& uks = memo.GetTableUniqueKeys();
+    if (const auto uit = uks.find(rel); uit != uks.end()) {
+      for (const auto& kc : uit->second) {
+        if (kc.size() == 1 && IdentifierEquals(kc[0], col.Name().name)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+
+  struct ColSide {
+    Str rel;
+    const Column* meta{nullptr};
+    double base_r{1.0};
+    double ndv{0.0};
+    double nn_frac{1.0};
+    bool measured{false};
+    bool unique{false};
+  };
+  const auto resolve_side = [&](const Col& col,
+                                const Strs& cand_rels) -> Opt<ColSide> {
+    Str rel;
+    if (!col.schema.empty()) {
+      if (rctx.tables.contains(col.schema)) {
+        rel = col.schema;
+      } else {
+        for (const Str& cr : cand_rels) {
+          if (IdentifierEquals(cr, col.schema) && rctx.tables.contains(cr)) {
+            rel = cr;
+            break;
+          }
+        }
+      }
+    } else {
+      for (const Str& cr : cand_rels) {
+        const auto tit = rctx.tables.find(cr);
+        if (tit == rctx.tables.end() || tit->second == nullptr) {
+          continue;
+        }
+        if (tit->second->GetSchema().Offset(Col("", col.name)) >= 0) {
+          if (!rel.empty()) {
+            return nullopt;
+          }
+          rel = cr;
+        }
+      }
+    }
+    if (rel.empty()) {
+      return nullopt;
+    }
+    const auto tit = rctx.tables.find(rel);
+    if (tit == rctx.tables.end() || tit->second == nullptr) {
+      return nullopt;
+    }
+    const Schema& tsc = tit->second->GetSchema();
+    const int off = tsc.Offset(Col("", col.name));
+    if (off < 0 || static_cast<size_t>(off) >= tsc.ColumnCount()) {
+      return nullopt;
+    }
+    ColSide out;
+    out.rel = rel;
+    out.meta = &tsc.GetColumn(static_cast<size_t>(off));
+    out.unique = is_single_unique(rel, tsc, *out.meta);
+    if (const auto sit = rctx.statistics.find(rel);
+        sit != rctx.statistics.end() && sit->second != nullptr) {
+      out.base_r = std::max(1.0, static_cast<double>(sit->second->Rows()));
+      if (static_cast<size_t>(off) < sit->second->Columns()) {
+        const ColumnStats& cs = sit->second->Column(static_cast<size_t>(off));
+        if (cs.IsMeasured()) {
+          out.measured = true;
+          const double tot =
+              static_cast<double>(cs.NonNullCount() + cs.NullCount());
+          out.nn_frac =
+              tot > 0.0 ? static_cast<double>(cs.NonNullCount()) / tot : 0.0;
+          out.ndv = static_cast<double>(
+              cs.BaseDomainNdv() > 0 ? cs.BaseDomainNdv() : cs.Distinct());
+        }
+      }
+    } else {
+      const double ur = memo.UnfilteredRelationRows(rel);
+      out.base_r = (std::isfinite(ur) && ur >= 1.0) ? ur : 1.0;
+    }
+    return out;
+  };
+
+  std::unordered_map<Str, size_t> col_ids;
+  std::vector<size_t> dsu;
+  const auto get_col_id = [&](const Str& rel, const Str& name) -> size_t {
+    Str key = rel;
+    key.push_back('\0');
+    key.append(name);
+    const auto [it, ins] = col_ids.emplace(std::move(key), dsu.size());
+    if (ins) {
+      dsu.push_back(it->second);
+    }
+    return it->second;
+  };
+  const auto dsu_find = [&](size_t x) -> size_t {
+    while (dsu[x] != x) {
+      dsu[x] = dsu[dsu[x]];
+      x = dsu[x];
+    }
+    return x;
+  };
+  std::vector<size_t> conj_dsu_node;
+  bool any_measured_conj = false;
+
+  for (const auto& ci : conjs) {
+    if (!ci.conjunct || ci.relations.empty() ||
+        !memo.ContainsRelation(ci.relations)) {
+      continue;
+    }
+    const plan_ir::RelBitSet bits = memo.RelBits(ci.relations);
+    const bool is_multi = bits.PopCount() >= 2;
+    if (!is_multi && !want_fb) {
+      continue;
+    }
+    for (const Expr& part : SplitConjuncts(ci.conjunct)) {
+      if (!part) {
+        continue;
+      }
+      DphypCeConj dc;
+      dc.bits = bits;
+      if (want_fb) {
+        bool skip_text = false;
+        if (part->Type() == TT::kConstantValue &&
+            !ContainsParameterSlot(part)) {
+          const Value& v = part->AsConstantValue().GetValue();
+          skip_text = !v.IsNull() && v.Truthy();
+        }
+        if (!skip_text) {
+          dc.text = part->ToString();
+        }
+      }
+      size_t ec_node = std::numeric_limits<size_t>::max();
+      if (is_multi) {
+        if (IsBin(part, BO::kEquals) && IsCol(BinOf(part).Left()) &&
+            IsCol(BinOf(part).Right())) {
+          dc.is_col_eq = true;
+          const auto s1 = resolve_side(ColOf(BinOf(part).Left()), ci.relations);
+          const auto s2 =
+              resolve_side(ColOf(BinOf(part).Right()), ci.relations);
+          if (s1 && s2) {
+            if (s1->measured || s2->measured) {
+              const double d1 = (s1->measured && s1->ndv > 0.0)
+                                    ? s1->ndv
+                                    : (s1->unique ? s1->base_r : 0.0);
+              const double d2 = (s2->measured && s2->ndv > 0.0)
+                                    ? s2->ndv
+                                    : (s2->unique ? s2->base_r : 0.0);
+              const double denom = std::max({1.0, d1, d2});
+              dc.sel =
+                  std::clamp((s1->nn_frac * s2->nn_frac) / denom, 0.0, 1.0);
+              dc.has_measured = true;
+              any_measured_conj = true;
+            } else if (s1->unique && s2->unique) {
+              dc.sel = 1.0 / std::max(s1->base_r, s2->base_r);
+            } else if (s1->unique) {
+              dc.sel = 1.0 / s1->base_r;
+            } else if (s2->unique) {
+              dc.sel = 1.0 / s2->base_r;
+            } else {
+              dc.sel =
+                  std::clamp(1.0 / std::sqrt(std::min(s1->base_r, s2->base_r)),
+                             1e-6, 0.25);
+            }
+            if (s1->meta->Type() == s2->meta->Type() &&
+                s1->meta->IsUnsigned() == s2->meta->IsUnsigned() &&
+                s1->meta->GetCollation() == s2->meta->GetCollation()) {
+              const size_t a =
+                  dsu_find(get_col_id(s1->rel, s1->meta->Name().name));
+              const size_t b =
+                  dsu_find(get_col_id(s2->rel, s2->meta->Name().name));
+              if (a != b) {
+                dsu[b] = a;
+              }
+              ec_node = a;
+            }
+          } else {
+            dc.sel = 0.1;
+          }
+        } else if (IsBin(part, BO::kEquals)) {
+          dc.sel = 0.1;
+        } else {
+          dc.sel = 0.33;
+        }
+      }
+      conj_dsu_node.push_back(ec_node);
+      ctx->conjs.push_back(std::move(dc));
+    }
+  }
+
+  if (!ctx->cardinality_oracle && !want_fb && !any_measured_conj) {
+    return {};
+  }
+
+  std::unordered_map<size_t, int32_t> root_to_ec;
+  int32_t next_ec = 0;
+  for (size_t i = 0; i < ctx->conjs.size(); ++i) {
+    if (conj_dsu_node[i] == std::numeric_limits<size_t>::max()) {
+      continue;
+    }
+    const size_t r = dsu_find(conj_dsu_node[i]);
+    const auto [it, ins] = root_to_ec.emplace(r, next_ec);
+    if (ins) {
+      ++next_ec;
+    }
+    ctx->conjs[i].ec_id = it->second;
+  }
+
+  return [ctx = std::shared_ptr<const DphypCeContext>(std::move(ctx))](
+             const join_order::JoinCardinalityInput& in) -> double {
+    const plan_ir::RelBitSet all = in.lhs_rels.Union(in.rhs_rels);
+    bool all_known = true;
+    all.ForEachBit([&](size_t b) {
+      if (b >= ctx->idx_to_rel.size() || ctx->idx_to_rel[b].empty()) {
+        all_known = false;
+      }
+    });
+    if (all_known && ctx->cardinality_oracle) {
+      Strs rels;
+      rels.reserve(all.PopCount());
+      all.ForEachBit([&](size_t b) { rels.push_back(ctx->idx_to_rel[b]); });
+      rg::sort(rels);
+      if (const auto ov = ctx->cardinality_oracle(rels);
+          ov && std::isfinite(*ov) && *ov >= 0.0) {
+        return *ov;
+      }
+    } else if (all_known && ctx->ce_feedback != nullptr && !ctx->has_samples &&
+               in.kind == JoinKind::kInner && ctx->ce_feedback->Size() > 0) {
+      std::vector<std::pair<Str, uint64_t>> rel_gens;
+      rel_gens.reserve(all.PopCount());
+      bool all_tables = true;
+      all.ForEachBit([&](size_t b) {
+        if (b >= ctx->idx_canon_gen.size() || !ctx->idx_canon_gen[b]) {
+          all_tables = false;
+          return;
+        }
+        rel_gens.push_back(*ctx->idx_canon_gen[b]);
+      });
+      if (all_tables) {
+        rg::sort(rel_gens, {}, &std::pair<Str, uint64_t>::first);
+        const auto [uf, ul] =
+            rg::unique(rel_gens, {}, &std::pair<Str, uint64_t>::first);
+        rel_gens.erase(uf, ul);
+        Strs canon_rels;
+        canon_rels.reserve(rel_gens.size());
+        uint64_t layout_hash = 0;
+        for (const auto& [cr, gen] : rel_gens) {
+          canon_rels.push_back(cr);
+          layout_hash =
+              feedback::MixHash64(layout_hash, std::hash<uint64_t>{}(gen));
+        }
+        Strs conj_texts;
+        for (const DphypCeConj& dc : ctx->conjs) {
+          if (!dc.text.empty() && dc.bits.IsSubsetOf(all)) {
+            conj_texts.push_back(dc.text);
+          }
+        }
+        rg::sort(conj_texts);
+        const auto [cf, cl] = rg::unique(conj_texts);
+        conj_texts.erase(cf, cl);
+        Str pred_text;
+        for (size_t i = 0; i < conj_texts.size(); ++i) {
+          if (i > 0) {
+            pred_text.push_back('\x1f');
+          }
+          pred_text.append(conj_texts[i]);
+        }
+        const uint64_t sig = feedback::MakePlanFeedbackSignature(
+            static_cast<uint8_t>(Op::kJoin), canon_rels, pred_text);
+        if (const auto obs = ctx->ce_feedback->Lookup(
+                feedback::FeedbackKey{sig, layout_hash});
+            obs.has_value() && std::isfinite(obs->observed_rows) &&
+            obs->observed_rows >= 0.0) {
+          return obs->observed_rows;
+        }
+      }
+    }
+
+    double sel = std::clamp(in.combined_selectivity, 0.0, 1.0);
+    if (all_known && in.kind == JoinKind::kInner) {
+      bool any_meas = false;
+      std::vector<double> eq_sels;
+      std::vector<std::pair<int32_t, size_t>> seen_ec;
+      double non_eq_sel = 1.0;
+      for (const DphypCeConj& dc : ctx->conjs) {
+        if (!dc.bits.IsSubsetOf(all) || !dc.bits.Intersects(in.lhs_rels) ||
+            !dc.bits.Intersects(in.rhs_rels)) {
+          continue;
+        }
+        any_meas |= dc.has_measured;
+        if (dc.is_col_eq) {
+          if (dc.ec_id >= 0) {
+            auto it = rg::find_if(
+                seen_ec, [&](const auto& kv) { return kv.first == dc.ec_id; });
+            if (it != seen_ec.end()) {
+              eq_sels[it->second] = std::min(eq_sels[it->second], dc.sel);
+              continue;
+            }
+            seen_ec.emplace_back(dc.ec_id, eq_sels.size());
+          }
+          eq_sels.push_back(dc.sel);
+        } else {
+          non_eq_sel *= dc.sel;
+        }
+      }
+      if (any_meas) {
+        sel = std::clamp(
+            cascades::EstimateEquijoinSelectivity(eq_sels) * non_eq_sel, 0.0,
+            1.0);
+      }
+    }
+    const double log_l = std::log(std::max(1.0, in.lhs_rows));
+    const double log_r = std::log(std::max(1.0, in.rhs_rows));
+    const double log_s = sel > 0.0 ? std::log(sel) : -1e9;
+    return std::max(1.0, join_order::detail::SafeExp(
+                             join_order::detail::EstimateJoinLogRows(
+                                 log_l, log_r, log_s, in.kind)));
+  };
+}
+
 void ApplyOptimizerOptionsToRuleContext(const OptimizerOptions& opts,
                                         size_t blocking_ops,
                                         cascades::RuleContext* rctx) {
@@ -5215,6 +5609,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     need_root_sel = true;
     root_sel_pred = eff_pred;
   }
+  std::unordered_map<Str, double> unfiltered_rows;
+  unfiltered_rows.reserve(rctx.statistics.size());
   for (const auto& [rel, st] : rctx.statistics) {
     const Schema sc =
         BuildRelSchema(rctx.tables.at(rel)->GetSchema(), rel, true, nullptr);
@@ -5229,11 +5625,14 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         local.push_back(env);
       }
     }
-    rel_rows.emplace(rel,
-                     static_cast<double>(st->Rows()) *
-                         st->EstimateSelectivity(sc, CombineConjuncts(local)));
+    const double base_rows = static_cast<double>(st->Rows());
+    unfiltered_rows.emplace(rel, base_rows);
+    rel_rows.emplace(
+        rel, base_rows * st->EstimateSelectivity(sc, CombineConjuncts(local)));
   }
   memo.SetRelationRows(std::move(rel_rows));
+  memo.SetUnfilteredRelationRows(std::move(unfiltered_rows));
+  memo.SetJoinCostBudget(rctx.operator_memory_budget_bytes, rctx.effective_dop);
   log_prof("stats+schema+rewrites (pre memo.Build)");
   GroupId root = cascades::kInvalidGroup;
   if (!is_outer) {
@@ -5261,6 +5660,12 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   }
   if (!unique_keys.empty()) {
     memo.SetTableUniqueKeys(std::move(unique_keys));
+  }
+  if (!is_outer && q.from_.size() >= 2) {
+    if (auto cb = BuildDphypCardinalityCallback(memo, q.from_, conjs, rctx,
+                                                !q.samples_.empty())) {
+      memo.SetJoinCardinalityCallback(std::move(cb));
+    }
   }
 
   if (!q.samples_.empty()) {

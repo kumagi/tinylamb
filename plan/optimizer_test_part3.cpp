@@ -5216,4 +5216,92 @@ TEST_F(OptimizerTest, TrustNotNullSimplifiesPkAndPreservesOuterJoinNulls) {
   }
 }
 
+TEST_F(OptimizerTest, CardinalityOracleSteersSevenTableCyclicDphyp) {
+  std::vector<std::string> names;
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    for (int i = 0; i < 7; ++i) {
+      std::string name = "CycT" + std::to_string(i);
+      const Schema sc(name, {Column("a", ValueType::kInt64),
+                             Column("b", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(ctx, sc));
+      (void)tbl;
+      names.push_back(std::move(name));
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  std::vector<Expression> preds;
+  for (size_t i = 0; i < names.size(); ++i) {
+    const size_t next = (i + 1) % names.size();
+    preds.push_back(BinaryExpressionExp(
+        ColumnValueExp(ColumnName(names[i], "b")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName(names[next], "a"))));
+  }
+  QueryData q{
+      names,
+      CombineConjuncts(preds),
+      {NamedExpression("a0", ColumnValueExp(ColumnName("CycT0", "a")))}};
+  OptimizerOptions opts = OptimizerOptions::Default();
+  bool saw_pair_34 = false;
+  opts.cardinality_oracle =
+      [&](const std::vector<std::string>& rels) -> std::optional<double> {
+    if (rels.size() <= 1) {
+      return 1000.0;
+    }
+    const bool has3 = std::ranges::find(rels, "CycT3") != rels.end();
+    const bool has4 = std::ranges::find(rels, "CycT4") != rels.end();
+    if (has3 && has4) {
+      if (rels.size() == 2) {
+        saw_pair_34 = true;
+      }
+      return 1.0;
+    }
+    return 100000.0;
+  };
+  TransactionContext ctx = rs_->BeginContext();
+  ASSERT_SUCCESS(q.Rewrite(ctx));
+
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx, opts));
+
+  bool joined_34_directly = false;
+  auto collect_leaves = [&](auto& self,
+                            const PlanBase* node) -> std::vector<std::string> {
+    if (node == nullptr) {
+      return {};
+    }
+    std::vector<const PlanBase*> kids;
+    if (const auto* pr = dynamic_cast<const ProjectionPlan*>(node)) {
+      kids.push_back(pr->GetSource().get());
+    } else if (const auto* sel = dynamic_cast<const SelectionPlan*>(node)) {
+      kids.push_back(sel->Src().get());
+    } else if (const auto* prod = dynamic_cast<const ProductPlan*>(node)) {
+      kids.push_back(prod->Left().get());
+      kids.push_back(prod->Right().get());
+    }
+    if (kids.empty()) {
+      const Table* src = node->ScanSource();
+      if (src != nullptr) {
+        return {std::string(src->GetSchema().Name())};
+      }
+      return {};
+    }
+    std::vector<std::string> out;
+    for (const PlanBase* k : kids) {
+      auto sub = self(self, k);
+      out.insert(out.end(), sub.begin(), sub.end());
+    }
+    std::ranges::sort(out);
+    if (kids.size() == 2 && out == std::vector<std::string>{"CycT3", "CycT4"}) {
+      joined_34_directly = true;
+    }
+    return out;
+  };
+  (void)collect_leaves(collect_leaves, plan.get());
+  std::ostringstream dump;
+  plan->Dump(dump, 0);
+  EXPECT_TRUE(saw_pair_34);
+  EXPECT_TRUE(joined_34_directly) << dump.str();
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb
