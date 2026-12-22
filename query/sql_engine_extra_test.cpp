@@ -5576,4 +5576,225 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(ctx.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       VectorSearchComposesWithCteSubqueryJoinGroupByDistinctAndSetOps) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE vs_comp (id INT64, tag STRING, v VECTOR(2))");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO vs_comp VALUES "
+         "(1, 'a', CAST('[1,0]' AS VECTOR(2))), "
+         "(2, 'a', CAST('[0.8,0.6]' AS VECTOR(2))), "
+         "(3, 'b', CAST('[0,1]' AS VECTOR(2))), "
+         "(4, 'b', CAST('[-1,0]' AS VECTOR(2)))");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE VECTOR INDEX vs_comp_idx ON vs_comp (v)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE vs_meta (id INT64, label STRING)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO vs_meta VALUES (1, 'm1'), (2, 'm2'), (3, 'm3')");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  const auto ids_of = [](const std::vector<Row>& rows) {
+    std::vector<int64_t> ids;
+    ids.reserve(rows.size());
+    for (const Row& row : rows) {
+      ids.push_back(row[0].value.int_value);
+    }
+    return ids;
+  };
+
+  // CTE over VECTOR_SEARCH.
+  EXPECT_EQ(
+      ids_of(RunSql(
+          engine_.get(), &ro,
+          "WITH hits AS ("
+          "  SELECT id, distance FROM VECTOR_SEARCH("
+          "    TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 2)"
+          ") SELECT id FROM hits ORDER BY id")),
+      (std::vector<int64_t>{1, 2}));
+
+  // FROM subquery and LIMIT 0 inside subquery.
+  EXPECT_EQ(
+      ids_of(RunSql(
+          engine_.get(), &ro,
+          "SELECT id FROM ("
+          "  SELECT id, distance FROM VECTOR_SEARCH("
+          "    TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 3)"
+          ") AS sub WHERE distance >= 0 ORDER BY id")),
+      (std::vector<int64_t>{1, 2, 3}));
+  EXPECT_TRUE(
+      RunSql(engine_.get(), &ro,
+             "SELECT id FROM ("
+             "  SELECT id FROM VECTOR_SEARCH("
+             "    TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 3) "
+             "  LIMIT 0) AS empty_sub")
+          .empty());
+
+  // WHERE IN subquery referencing VECTOR_SEARCH, and plain subquery inside
+  // outer VECTOR_SEARCH WHERE clause.
+  EXPECT_EQ(
+      ids_of(RunSql(
+          engine_.get(), &ro,
+          "SELECT id FROM vs_meta WHERE id IN ("
+          "  SELECT id FROM VECTOR_SEARCH("
+          "    TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 2)"
+          ") ORDER BY id")),
+      (std::vector<int64_t>{1, 2}));
+  EXPECT_EQ(ids_of(RunSql(
+                engine_.get(), &ro,
+                "SELECT id FROM VECTOR_SEARCH("
+                "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 3) "
+                "WHERE id IN (SELECT id FROM vs_meta WHERE id = 2)")),
+            (std::vector<int64_t>{2}));
+
+  // INNER JOIN and LEFT JOIN preserving unmatched VECTOR_SEARCH rows.
+  const auto inner_rows = RunSql(
+      engine_.get(), &ro,
+      "SELECT v.id, m.label FROM VECTOR_SEARCH("
+      "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 4) AS v "
+      "INNER JOIN vs_meta AS m ON v.id = m.id ORDER BY v.id");
+  ASSERT_EQ(inner_rows.size(), 3U);
+  EXPECT_EQ(ids_of(inner_rows), (std::vector<int64_t>{1, 2, 3}));
+  EXPECT_EQ(inner_rows[2][1], Value(std::string("m3")));
+
+  const auto left_rows = RunSql(
+      engine_.get(), &ro,
+      "SELECT v.id, m.label FROM VECTOR_SEARCH("
+      "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 4) AS v "
+      "LEFT JOIN vs_meta AS m ON v.id = m.id ORDER BY v.id");
+  ASSERT_EQ(left_rows.size(), 4U);
+  EXPECT_EQ(ids_of(left_rows), (std::vector<int64_t>{1, 2, 3, 4}));
+  EXPECT_TRUE(left_rows[3][1].IsNull());
+
+  // Self-join of two VECTOR_SEARCH calls with distinct query vectors/aliases.
+  EXPECT_EQ(ids_of(RunSql(
+                engine_.get(), &ro,
+                "SELECT a.id FROM VECTOR_SEARCH("
+                "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 2) "
+                "  AS a "
+                "INNER JOIN VECTOR_SEARCH("
+                "  TABLE vs_comp, 'v', CAST('[0.1,1]' AS VECTOR(2)), "
+                "  top_k => 2) AS b ON a.id = b.id ORDER BY a.id")),
+            (std::vector<int64_t>{2}));
+
+  // GROUP BY + aggregate and DISTINCT over VECTOR_SEARCH.
+  const auto grouped =
+      RunSql(engine_.get(), &ro,
+             "SELECT tag, COUNT(*) AS c FROM VECTOR_SEARCH("
+             "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 3) "
+             "GROUP BY tag ORDER BY tag");
+  ASSERT_EQ(grouped.size(), 2U);
+  EXPECT_EQ(grouped[0][0], Value(std::string("a")));
+  EXPECT_EQ(grouped[0][1], Value(int64_t{2}));
+  EXPECT_EQ(grouped[1][0], Value(std::string("b")));
+  EXPECT_EQ(grouped[1][1], Value(int64_t{1}));
+
+  const auto distinct_tags =
+      RunSql(engine_.get(), &ro,
+             "SELECT DISTINCT tag FROM VECTOR_SEARCH("
+             "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 3) "
+             "ORDER BY tag");
+  ASSERT_EQ(distinct_tags.size(), 2U);
+  EXPECT_EQ(distinct_tags[0][0], Value(std::string("a")));
+  EXPECT_EQ(distinct_tags[1][0], Value(std::string("b")));
+
+  // Set operations: UNION ALL and INTERSECT DISTINCT.
+  auto union_ids = ids_of(
+      RunSql(engine_.get(), &ro,
+             "SELECT id FROM VECTOR_SEARCH("
+             "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 2) "
+             "UNION ALL "
+             "SELECT id FROM VECTOR_SEARCH("
+             "  TABLE vs_comp, 'v', CAST('[-1,0]' AS VECTOR(2)), top_k => 1)"));
+  std::sort(union_ids.begin(), union_ids.end());
+  EXPECT_EQ(union_ids, (std::vector<int64_t>{1, 2, 4}));
+
+  EXPECT_EQ(ids_of(RunSql(
+                engine_.get(), &ro,
+                "SELECT id FROM VECTOR_SEARCH("
+                "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 2) "
+                "INTERSECT DISTINCT "
+                "SELECT id FROM vs_meta WHERE id >= 2")),
+            (std::vector<int64_t>{2}));
+
+  // Nested VECTOR_SEARCH inside WHERE IN of an outer VECTOR_SEARCH.
+  EXPECT_EQ(ids_of(RunSql(
+                engine_.get(), &ro,
+                "SELECT id FROM VECTOR_SEARCH("
+                "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 3) "
+                "WHERE id IN ("
+                "  SELECT id FROM VECTOR_SEARCH("
+                "    TABLE vs_comp, 'v', CAST('[0.1,1]' AS VECTOR(2)), "
+                "    top_k => 2)"
+                ") ORDER BY id")),
+            (std::vector<int64_t>{2, 3}));
+
+  // Exact ORDER BY COSINE_DISTANCE(v, q) LIMIT k must stay exact (never HNSW).
+  const auto exact_plan = RunSql(
+      engine_.get(), &ro,
+      "EXPLAIN SELECT id FROM vs_comp "
+      "ORDER BY COSINE_DISTANCE(v, CAST('[1,0]' AS VECTOR(2))) ASC LIMIT 2");
+  std::string exact_plan_text;
+  for (const Row& row : exact_plan) exact_plan_text += row[0].AsString();
+  EXPECT_EQ(exact_plan_text.find("op=vector_scan"), std::string::npos)
+      << exact_plan_text;
+  EXPECT_EQ(exact_plan_text.find("approx=true"), std::string::npos)
+      << exact_plan_text;
+  EXPECT_EQ(ids_of(RunSql(engine_.get(), &ro,
+                          "SELECT id FROM vs_comp "
+                          "ORDER BY COSINE_DISTANCE(v, CAST('[1,0]' AS "
+                          "VECTOR(2))) ASC LIMIT 2")),
+            (std::vector<int64_t>{1, 2}));
+
+  // Template/plan cache isolation across distinct query vectors and top_k.
+  const uint64_t tpl_hits0 = PlanCacheStats().template_hits.load();
+  const uint64_t tpl_fills0 = PlanCacheStats().template_fills.load();
+  EXPECT_EQ(ids_of(RunSql(
+                engine_.get(), &ro,
+                "SELECT v.id FROM VECTOR_SEARCH("
+                "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 1) "
+                "  AS v INNER JOIN vs_meta AS m ON v.id = m.id ORDER BY v.id")),
+            (std::vector<int64_t>{1}));
+  EXPECT_EQ(ids_of(RunSql(
+                engine_.get(), &ro,
+                "SELECT v.id FROM VECTOR_SEARCH("
+                "  TABLE vs_comp, 'v', CAST('[0,1]' AS VECTOR(2)), top_k => 1) "
+                "  AS v INNER JOIN vs_meta AS m ON v.id = m.id ORDER BY v.id")),
+            (std::vector<int64_t>{3}));
+  EXPECT_EQ(ids_of(RunSql(
+                engine_.get(), &ro,
+                "SELECT v.id FROM VECTOR_SEARCH("
+                "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), top_k => 2) "
+                "  AS v INNER JOIN vs_meta AS m ON v.id = m.id ORDER BY v.id")),
+            (std::vector<int64_t>{1, 2}));
+  EXPECT_EQ(PlanCacheStats().template_hits.load(), tpl_hits0);
+  EXPECT_EQ(PlanCacheStats().template_fills.load(), tpl_fills0);
+
+  // FOR UPDATE and TABLESAMPLE remain rejected on VECTOR_SEARCH.
+  EXPECT_FALSE(
+      engine_
+          ->Prepare(ro,
+                    "SELECT id FROM VECTOR_SEARCH("
+                    "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), "
+                    "  top_k => 2) FOR UPDATE")
+          .HasValue());
+  EXPECT_FALSE(
+      engine_
+          ->Prepare(ro,
+                    "SELECT v.id FROM VECTOR_SEARCH("
+                    "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), "
+                    "  top_k => 2) AS v "
+                    "INNER JOIN vs_meta AS m ON v.id = m.id FOR UPDATE")
+          .HasValue());
+  EXPECT_FALSE(
+      engine_
+          ->Prepare(ro,
+                    "SELECT id FROM VECTOR_SEARCH("
+                    "  TABLE vs_comp, 'v', CAST('[1,0]' AS VECTOR(2)), "
+                    "  top_k => 2) TABLESAMPLE BERNOULLI (50 PERCENT)")
+          .HasValue());
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

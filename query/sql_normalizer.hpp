@@ -124,6 +124,7 @@ inline bool IsPlainTableSource(const SelectSource& src,
                                bool allow_sample = false) {
   return !src.table.empty() && !src.query && !src.unnest && !src.is_lateral &&
          !src.from_nested_join && src.using_columns.empty() &&
+         !src.vector_search.has_value() &&
          (allow_sample || !src.sample.has_value()) &&
          (allow_join_condition || !src.join_condition) &&
          (!inner_or_cross_only || src.join_type == JoinType::kCross ||

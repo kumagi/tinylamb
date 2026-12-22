@@ -228,6 +228,45 @@ bool IsStrictFlat(const SelStmt& s) {
   return !HasOuterClauses(s) && !s.AsStruct() && !s.WithTies() &&
          !s.ForUpdate();
 }
+bool SrcContainsVectorSearch(const SelSrc& s) {
+  if (s.vector_search.has_value()) {
+    return true;
+  }
+  return rg::any_of(s.nested_sources, SrcContainsVectorSearch);
+}
+bool StmtContainsVectorSearch(const SelStmt& stmt) {
+  bool found = false;
+  auto check_expr = [&](const Expr& e) {
+    if (found || !e) {
+      return;
+    }
+    sr::VisitExpressionQueryNodes(e, [&](const SelStmt* sub) {
+      if (!found && StmtContainsVectorSearch(*sub)) {
+        found = true;
+      }
+    });
+  };
+  for (const SelSrc& s : stmt.Sources()) {
+    if (SrcContainsVectorSearch(s)) {
+      return true;
+    }
+    check_expr(s.join_condition);
+    check_expr(s.unnest);
+    if (found) {
+      return true;
+    }
+  }
+  sr::ForEachDirectChildStatement(
+      stmt, /*include_with=*/true, [&](const SelStmt& child) {
+        if (!found && &child != &stmt && StmtContainsVectorSearch(child)) {
+          found = true;
+        }
+      });
+  if (!found) {
+    sr::VisitStatementClauses(stmt, check_expr);
+  }
+  return found;
+}
 void ClearResultMeta(vector<string>& names, vector<VT>& types,
                      vector<Column>& cols) {
   names.clear();
@@ -4498,9 +4537,7 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
   if ((statement->Type() == ST::kUpdate &&
        dynamic_cast<const UpdateStatement&>(*statement).HasNestedDml()) ||
       (statement->Type() == ST::kSelect &&
-       rg::any_of(
-           dynamic_cast<const SelStmt&>(*statement).Sources(),
-           [](const SelSrc& s) { return s.vector_search.has_value(); }))) {
+       StmtContainsVectorSearch(dynamic_cast<const SelStmt&>(*statement)))) {
     templated.templatable = false;
   }
   if (templated.templatable && !cache_hit && catalog_clean &&
@@ -7207,75 +7244,29 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   }
   auto select = shared_ptr<SelStmt>(std::move(select_statement));
   SelStmt& sel = *select;
-  auto stmt_contains_vector_search = [](const auto& self,
-                                        const SelStmt& stmt) -> bool {
+  auto has_subquery = [](const Expr& e) {
     bool found = false;
-    auto check_expr = [&](const Expr& e) {
-      if (found || !e) {
-        return;
-      }
-      sr::VisitExpressionQueryNodes(e, [&](const SelStmt* sub) {
-        if (!found && self(self, *sub)) {
-          found = true;
-        }
-      });
-    };
-    for (const SelSrc& s : stmt.Sources()) {
-      if (s.vector_search.has_value()) {
-        return true;
-      }
-      check_expr(s.join_condition);
-      check_expr(s.unnest);
-      if (found) {
-        return true;
-      }
-    }
-    sr::ForEachDirectChildStatement(
-        stmt, /*include_with=*/true, [&](const SelStmt& child) {
-          if (!found && &child != &stmt && self(self, child)) {
-            found = true;
-          }
-        });
-    if (!found) {
-      sr::VisitStatementClauses(stmt, check_expr);
-    }
+    sr::VisitExpressionQueryNodes(e, [&](const SelStmt*) { found = true; });
     return found;
   };
-  if (sel.Sources().size() == 1 &&
-      sel.Sources().front().vector_search.has_value()) {
-    if (derived_plan_out != nullptr) {
-      return Status::kNotImplemented;
-    }
+  const bool has_direct_vs = sel.Sources().size() == 1 &&
+                             sel.Sources().front().vector_search.has_value();
+  if (has_direct_vs && sel.Sources().front().sample.has_value()) {
+    return Fail(&last_error_, SC::kNotImplemented,
+                "TABLESAMPLE is not valid directly on VECTOR_SEARCH");
+  }
+  const bool has_aggregate_for_vs =
+      has_direct_vs && (AnySelectOrOrderExpr(sel, rd::ContainsAggregate) ||
+                        rd::ContainsAggregate(sel.WhereClause()) ||
+                        rd::ContainsAggregate(sel.Having()));
+  const bool can_run_direct_vs =
+      has_direct_vs && !sel.Distinct() && sel.GroupBy().empty() &&
+      !sel.IsGroupAll() && !sel.IsGroupByAll() && IsStrictFlat(sel) &&
+      !has_aggregate_for_vs && !rd::HasWindowFunctions(sel) &&
+      !has_subquery(sel.WhereClause()) &&
+      !AnySelectOrOrderExpr(sel, has_subquery);
+  if (can_run_direct_vs) {
     const SelSrc& src = sel.Sources().front();
-    const bool has_aggregate =
-        AnySelectOrOrderExpr(sel, rd::ContainsAggregate) ||
-        rd::ContainsAggregate(sel.WhereClause()) ||
-        rd::ContainsAggregate(sel.Having());
-    if (sel.Distinct() || !sel.GroupBy().empty() || sel.IsGroupAll() ||
-        sel.IsGroupByAll() || !IsStrictFlat(sel) || src.sample ||
-        has_aggregate || rd::HasWindowFunctions(sel)) {
-      return Fail(
-          &last_error_, SC::kNotImplemented,
-          "VECTOR_SEARCH does not support DISTINCT, DISTINCT ON, GROUP BY, "
-          "HAVING, QUALIFY, aggregates, window functions, set operations, "
-          "FOR UPDATE, WITH TIES, WITH CTEs, AS STRUCT, or TABLESAMPLE");
-    }
-    auto has_nested_vs = [&](const Expr& e) {
-      bool found = false;
-      sr::VisitExpressionQueryNodes(e, [&](const SelStmt* sub) {
-        if (!found &&
-            stmt_contains_vector_search(stmt_contains_vector_search, *sub)) {
-          found = true;
-        }
-      });
-      return found;
-    };
-    if (has_nested_vs(sel.WhereClause()) ||
-        AnySelectOrOrderExpr(sel, has_nested_vs)) {
-      return Fail(&last_error_, SC::kNotImplemented,
-                  "VECTOR_SEARCH must be the top-level FROM source (nested "
-                  "VECTOR_SEARCH in subqueries is not supported)");
-    }
     const VectorSearchSpec& spec = *src.vector_search;
     ASSIGN_OR_RETURN(shared_ptr<Table>, table_ptr, ctx.GetTable(spec.table));
     const Table& table = *table_ptr;
@@ -7498,6 +7489,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     if (!identity_projection)
       root =
           make_shared<ProjectionPlan>(std::move(root), std::move(proj_exprs));
+    if (derived_plan_out != nullptr) {
+      if (sel.HasLimit() || sel.Offset() > 0) {
+        root = make_shared<LimitPlan>(
+            std::move(root),
+            sel.HasLimit() ? optional<size_t>(sel.Limit()) : nullopt,
+            sel.Offset());
+      }
+      *derived_plan_out = std::move(root);
+      return Executor{};
+    }
     auto opts = MakePipeOpts(1, capture_pipeline_explain_,
                              MakeSubqueryExecutor(), MakeGroupedBinder());
     if (sel.HasLimit()) opts.post_limit = sel.Limit();
@@ -7505,12 +7506,52 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     last_statement_type_ = ST::kSelect;
     return PipelineLowering::LowerToExecutor(root, ctx, opts);
   }
-  if (stmt_contains_vector_search(stmt_contains_vector_search, sel)) {
-    return Fail(
-        &last_error_, SC::kNotImplemented,
-        "VECTOR_SEARCH must be the top-level FROM source (nested "
-        "VECTOR_SEARCH in subqueries, CTEs, joins, or set operations is not "
-        "supported)");
+  if (StmtContainsVectorSearch(sel)) {
+    // Keep baked-in query vectors / top_k out of templated plan reuse.
+    plan_cache_exact_only_ = true;
+    // Lift every VECTOR_SEARCH source into a flat derived leaf so joins,
+    // GROUP BY, DISTINCT, windows, CTEs, subqueries, and set operations all
+    // compose through the canonical planner and pipeline paths.
+    bool rewrote_vs = false;
+    bool sample_on_vs = false;
+    auto rewrite_vs_src = [&](auto& self, SelSrc& s) -> void {
+      if (s.vector_search.has_value()) {
+        if (s.sample.has_value()) {
+          sample_on_vs = true;
+          return;
+        }
+        const string eff_alias =
+            s.alias.empty() ? s.vector_search->table : s.alias;
+        auto inner = make_shared<SelStmt>();
+        SelSrc inner_src;
+        inner_src.table = s.vector_search->table;
+        inner_src.alias = eff_alias;
+        inner_src.vector_search = std::move(s.vector_search);
+        s.vector_search.reset();
+        inner->SetSources({std::move(inner_src)});
+        inner->SetSelectList(
+            {NamedExpr("", ColumnValueExp(CN(eff_alias, "*")))});
+        s.query = std::move(inner);
+        s.table.clear();
+        s.alias = eff_alias;
+        rewrote_vs = true;
+        return;
+      }
+      for (SelSrc& ns : s.nested_sources) {
+        self(self, ns);
+      }
+    };
+    vector<SelSrc> updated_vs_sources = sel.Sources();
+    for (SelSrc& s : updated_vs_sources) {
+      rewrite_vs_src(rewrite_vs_src, s);
+    }
+    if (sample_on_vs) {
+      return Fail(&last_error_, SC::kNotImplemented,
+                  "TABLESAMPLE is not valid directly on VECTOR_SEARCH");
+    }
+    if (rewrote_vs) {
+      sel.SetSources(std::move(updated_vs_sources));
+    }
   }
   // FOR UPDATE requires a single base table so every row has a lockable pos.
   const bool for_update = sel.ForUpdate();

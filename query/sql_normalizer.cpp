@@ -102,8 +102,8 @@ bool IsSetOp(const Stmt& s) {
 bool IsInnerOrCross(JT jt) { return jt == JT::kCross || jt == JT::kInner; }
 bool IsOuterJoin(JT jt) { return In(jt, JT::kLeft, JT::kRight, JT::kFull); }
 bool IsPlainDerivedSlot(const Src& s) {
-  return !s.unnest && !s.is_lateral && !s.sample && s.using_columns.empty() &&
-         !s.from_nested_join;
+  return !s.unnest && !s.is_lateral && !s.sample && !s.vector_search &&
+         s.using_columns.empty() && !s.from_nested_join;
 }
 bool IsSimpleBlock(const Stmt& s, bool allow_gb = false,
                    bool allow_having = false, bool allow_limit = false,

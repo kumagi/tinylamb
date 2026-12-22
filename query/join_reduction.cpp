@@ -79,8 +79,8 @@ bool AllInner(const Stmt& s) {
   return rg::all_of(s.Sources(), [](auto& x) { return IsInner(x.join_type); });
 }
 bool IsPlainSlot(const Src& s) {
-  return !s.unnest && !s.is_lateral && !s.sample && s.using_columns.empty() &&
-         !s.from_nested_join;
+  return !s.unnest && !s.is_lateral && !s.sample && !s.vector_search &&
+         s.using_columns.empty() && !s.from_nested_join;
 }
 bool NoGroupOrLimit(const Stmt& s) {
   return s.GroupBy().empty() && !s.Having() && !s.Qualify() && !s.HasLimit() &&
