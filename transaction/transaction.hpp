@@ -234,6 +234,11 @@ class Transaction final {
   [[nodiscard]] bool HasCommitsAfterSnapshot() const {
     return tm_ != nullptr && tm_->CurrentCommitTimestamp() != snapshot_ts_;
   }
+  // True iff any non-stats-only (data or catalog) commit was allocated after
+  // this transaction's snapshot.
+  [[nodiscard]] bool HasDataCommitsAfterSnapshot() const {
+    return tm_ != nullptr && tm_->CurrentDataCommitTimestamp() > snapshot_ts_;
+  }
   [[nodiscard]] bool RequiresHistoricalRead() const {
     return tm_ != nullptr && tm_->RequiresHistoricalRead(*this);
   }
@@ -346,6 +351,10 @@ class Transaction final {
   [[nodiscard]] bool IsStatsDirty() const noexcept {
     return stats_dirty_.load(detail::kAcq);
   }
+  // Marks an internal statistics-publication transaction that writes solely to
+  // the statistics tree (never user tables, user indexes, or catalog_).
+  void MarkStatsOnly() noexcept { stats_only_ = true; }
+  [[nodiscard]] bool IsStatsOnlyCommit() const noexcept;
   // Empty span when IsStatsDirty() means all tables must be invalidated.
   [[nodiscard]] std::span<const std::string> StatsDirtyTables() const noexcept {
     return stats_dirty_all_ ? std::span<const std::string>{}
@@ -663,6 +672,7 @@ class Transaction final {
   std::vector<PendingTableLayoutMeta> pending_table_layout_meta_;
   std::vector<std::string> stats_dirty_tables_;
   bool stats_dirty_all_{false};
+  bool stats_only_{false};
   std::vector<LayoutGenerationCheck> layout_generation_checks_;
   std::vector<std::shared_ptr<TableIncarnation>> live_incarnation_checks_;
   std::unordered_map<std::thread::id, std::unique_ptr<VersionCacheShard>>

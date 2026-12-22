@@ -5325,6 +5325,48 @@ TEST_F(SqlEngineExtraTest, SyncAutoAnalyzeClearsLayoutProofsForOlderSnapshot) {
   ASSERT_EQ(fresh.PreCommit(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest, SyncAutoAnalyzeDoesNotBlockSameTxnCreateIndex) {
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  {
+    auto setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup, "CREATE TABLE saa_idx (k INT64, v INT64)");
+    RunSql(engine_.get(), &setup,
+           "INSERT INTO saa_idx SELECT x, MOD(x, 17) FROM "
+           "UNNEST(GENERATE_ARRAY(1, 300)) AS x");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_TRUE(database_->TableNeedsAutoAnalyze("saa_idx"));
+
+  auto ctx = database_->BeginContext();
+  const auto rows = RunSql(engine_.get(), &ctx, "SELECT COUNT(*) FROM saa_idx");
+  ASSERT_EQ(rows, (std::vector<Row>{Row({Value(int64_t{300})})}));
+  EXPECT_FALSE(database_->TableNeedsAutoAnalyze("saa_idx"));
+  EXPECT_TRUE(ctx.txn_.HasCommitsAfterSnapshot());
+  EXPECT_FALSE(ctx.txn_.HasDataCommitsAfterSnapshot());
+
+  EXPECT_EQ(database_->CreateIndex(
+                ctx, "saa_idx",
+                IndexSchema("idx_saa_v", {1}, {0}, IndexMode::kNonUnique)),
+            Status::kSuccess);
+  (void)RunSql(engine_.get(), &ctx, "ANALYZE saa_idx");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  auto stale = database_->BeginContext();
+  {
+    auto writer = database_->BeginContext();
+    RunSql(engine_.get(), &writer, "INSERT INTO saa_idx VALUES (301, 1)");
+    ASSERT_EQ(writer.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_TRUE(stale.txn_.HasDataCommitsAfterSnapshot());
+  EXPECT_EQ(database_
+                ->CreateIndex(
+                    stale, "saa_idx",
+                    IndexSchema("idx_saa_k", {0}, {}, IndexMode::kNonUnique))
+                .GetCode(),
+            StatusCode::kConflicts);
+  ASSERT_EQ(stale.Abort(), Status::kSuccess);
+}
+
 TEST_F(SqlEngineExtraTest, BypassPlanCachePreventsProbeCachePollution) {
   auto ctx0 = database_->BeginContext();
   RunSql(engine_.get(), &ctx0, "CREATE TABLE bpc_t (id INT64, v INT64)");

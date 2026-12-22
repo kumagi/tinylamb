@@ -640,7 +640,7 @@ struct TableInternal {
       std::atomic_thread_fence(std::memory_order_seq_cst);
     }
     const uint64_t generation = t.LayoutGeneration();
-    if (txn.HasCommitsAfterSnapshot()) {
+    if (txn.HasDataCommitsAfterSnapshot()) {
       return StatusError(
           StatusCode::kConflicts,
           "table snapshot is stale due to concurrent commits while starting "

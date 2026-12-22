@@ -1019,6 +1019,7 @@ void Transaction::MoveStateFrom(Transaction&& o) noexcept {
   pending_table_layout_meta_ = std::move(o.pending_table_layout_meta_);
   stats_dirty_tables_ = std::move(o.stats_dirty_tables_);
   stats_dirty_all_ = std::exchange(o.stats_dirty_all_, false);
+  stats_only_ = std::exchange(o.stats_only_, false);
   layout_generation_checks_ = std::move(o.layout_generation_checks_);
   live_incarnation_checks_ = std::move(o.live_incarnation_checks_);
   staged_records_ = std::move(o.staged_records_);
@@ -1826,6 +1827,17 @@ bool Transaction::NeedsExclusiveLayoutCommit() const noexcept {
   return std::ranges::any_of(pending_table_layout_meta_, [](const auto& e) {
     return e.first_pid != 0 && (e.stats_reset || e.created || e.dropped);
   });
+}
+
+bool Transaction::IsStatsOnlyCommit() const noexcept {
+  if (!stats_only_ || !IsStatsDirty() || IsCatalogDirty() ||
+      !mutated_incarnations_.empty()) {
+    return false;
+  }
+  return std::ranges::none_of(pending_table_layout_meta_,
+                              [](const PendingTableLayoutMeta& e) {
+                                return e.mutated || e.created || e.dropped;
+                              });
 }
 
 void Transaction::MarkStatsDirty(std::string_view canonical_lower) {

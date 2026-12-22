@@ -1256,7 +1256,7 @@ Status TransactionManager::PreCommit(Transaction& txn,
     const bool cat_dirty = txn.IsCatalogDirty();
     const bool stats_dirty = txn.IsStatsDirty();
     if (cat_dirty || stats_dirty) {
-      const uint64_t ts = AllocatePendingCommit();
+      const uint64_t ts = AllocatePendingCommit(txn.IsStatsOnlyCommit());
       PublishCommit(ts);
       if (cat_dirty) {
         NotifyCatalogCommitted(ts);
@@ -2347,9 +2347,12 @@ TransactionManager::AcquireIndexWriteGuards(
   return locks;
 }
 
-uint64_t TransactionManager::AllocatePendingCommit() {
+uint64_t TransactionManager::AllocatePendingCommit(bool stats_only) {
   std::scoped_lock lk(pending_commits_mutex_);
   const uint64_t ts = commit_timestamp_.fetch_add(1) + 1;
+  if (!stats_only) {
+    last_data_commit_timestamp_.store(ts, std::memory_order_seq_cst);
+  }
   unpublished_commits_.insert(ts);
   return ts;
 }
@@ -2446,7 +2449,7 @@ void TransactionManager::RollbackCommittedVersions(uint64_t ts,
 }
 
 Status TransactionManager::CommitVersions(Transaction& txn, lsn_t commit_lsn) {
-  const uint64_t ts = AllocatePendingCommit();
+  const uint64_t ts = AllocatePendingCommit(txn.IsStatsOnlyCommit());
   const size_t total = txn.write_set_.size();
   size_t done = 0;
   ShardNotifyBatcher<kVersionShardCount, decltype(version_shards_)> batcher(

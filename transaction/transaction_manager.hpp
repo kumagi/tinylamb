@@ -205,6 +205,12 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   [[nodiscard]] uint64_t CurrentCommitTimestamp() const {
     return commit_timestamp_.load();
   }
+  // Highest commit timestamp allocated to a non-stats-only transaction (data
+  // or catalog). Used by index builds so background/sync auto-analyze commits
+  // to the statistics tree do not spuriously invalidate an open snapshot.
+  [[nodiscard]] uint64_t CurrentDataCommitTimestamp() const {
+    return last_data_commit_timestamp_.load();
+  }
   [[nodiscard]] uint64_t StableTimestamp() const {
     return stable_timestamp_.load(detail::kAcq);
   }
@@ -418,7 +424,7 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   void GarbageCollectVersions(mvcc::GcSweepWakeupFence* out_fence = nullptr,
                               bool* out_valid = nullptr,
                               bool force_full_scan = false);
-  uint64_t AllocatePendingCommit();
+  uint64_t AllocatePendingCommit(bool stats_only = false);
   void PublishCommit(uint64_t ts);
   void StartDeadlockDetectorLocked(bool warn_only);
   void DeadlockDetectorLoop();
@@ -509,6 +515,7 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
 
   alignas(64) std::atomic<lsn_t> last_published_commit_lsn_{0};
   alignas(64) std::atomic<uint64_t> commit_timestamp_{0};
+  alignas(64) std::atomic<uint64_t> last_data_commit_timestamp_{0};
   alignas(64) std::atomic<uint64_t> stable_timestamp_{0};
   alignas(64) mutable std::mutex pending_commits_mutex_;
   std::set<uint64_t> unpublished_commits_;

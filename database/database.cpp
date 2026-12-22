@@ -5436,6 +5436,7 @@ Status Database::RunAutoAnalyzeTableWithPolicy(
     }
   }
   TransactionContext pub_ctx = BeginContext();
+  pub_ctx.txn_.MarkStatsOnly();
   auto latest_or = GetTable(pub_ctx, table_name);
   auto schemas_match = [](const Schema& a, const Schema& b) {
     if (a.ColumnCount() != b.ColumnCount()) {
