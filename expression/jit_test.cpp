@@ -16899,6 +16899,169 @@ TEST(JitTest, E10StaticScaleRegisterOpsAndDec64SimdParityAcrossTiers) {
     for (size_t i = 0; i < 6; ++i) {
       EXPECT_EQ(gdv[i], rdv[i]) << i;
     }
+
+    // (g) Regression tests for B1, B2, B3, and nit (c):
+    // B1: 10^38-overflowing NUMERIC product inside NULLIFERROR(...) > 1.0,
+    // NULLIFERROR(...) + 1.0, and IFERROR(CAST(... AS DOUBLE), 0.0) must not
+    // read uninitialized fb_oslot or branch on poison.
+    {
+      const auto huge25 = parse_num("10000000000000000000000000", 38, 0);
+      const std::array<Decimal128Bits, 4> d128_in{
+          Decimal128Bits{.lo = huge25.RawLo(), .hi = huge25.RawHi()},
+          Decimal128Bits::FromInt64(5),
+          Decimal128Bits{.lo = huge25.RawLo(), .hi = huge25.RawHi()},
+          Decimal128Bits::FromInt64(-3)};
+      const DI d128_s0[] = {{DecimalLayout::kDec128, 0}};
+      const std::span<const DI> f_d128[] = {d128_s0};
+      const LambScalar::Input in128{d128_in.data(), nullptr};
+      const int64_t dbl_one = std::bit_cast<int64_t>(1.0);
+      const int64_t dbl_zero = std::bit_cast<int64_t>(0.0);
+
+      // 1) NULLIFERROR(a * a) > 1.0
+      const LambScalar b1_cmp({{kInput, 0, 0, {}, VT::kNumeric},
+                               {kBinary, 0, 0, Op::kMultiply, VT::kNumeric},
+                               {kNullIfError, 1, 0, {}, VT::kNumeric},
+                               {kImm, 0, 0, {}, VT::kDouble},
+                               {kBinary, 2, 3, Op::kGreaterThan, VT::kInt64}},
+                              {}, {}, {}, {dbl_one});
+      // 2) NULLIFERROR(a * a) + 1.0
+      const LambScalar b1_add({{kInput, 0, 0, {}, VT::kNumeric},
+                               {kBinary, 0, 0, Op::kMultiply, VT::kNumeric},
+                               {kNullIfError, 1, 0, {}, VT::kNumeric},
+                               {kImm, 0, 0, {}, VT::kDouble},
+                               {kBinary, 2, 3, Op::kAdd, VT::kDouble}},
+                              {}, {}, {}, {dbl_one});
+      // 3) IFERROR(CAST(a * a AS DOUBLE), 0.0)
+      const LambScalar b1_iferr({{kInput, 0, 0, {}, VT::kNumeric},
+                                 {kBinary, 0, 0, Op::kMultiply, VT::kNumeric},
+                                 {kCast, 1, 0, {}, VT::kDouble},
+                                 {kImm, 0, 0, {}, VT::kDouble},
+                                 {kIfError, 2, 3, {}, VT::kDouble}},
+                                {}, {}, {}, {dbl_zero});
+
+      for (const LambScalar* prog : {&b1_cmp, &b1_add, &b1_iferr}) {
+        const LambScalar* ps[] = {prog};
+        std::array<int64_t, 4> rv{};
+        uint64_t b1_rn = 0;
+        const LambScalar::Output ro{&in128, nullptr, rv.data(), &b1_rn};
+        ASSERT_EQ(
+            RunStageTierC0(ps, nullptr, std::span(&ro, 1), nullptr, 0, 4,
+                           nullptr, nullptr, nullptr, &tiny_arena, f_d128),
+            4U);
+        for (const Tier tier : {Tier::kTierA, Tier::kTierD}) {
+          const ScopedTier scoped(tier);
+          auto kp = JitInt64Kernels::CompileStage(ps, nullptr, {}, f_d128);
+          ASSERT_TRUE(kp);
+          std::array<int64_t, 4> gv{};
+          uint64_t b1_gn = 0;
+          const LambScalar::Output go{&in128, nullptr, gv.data(), &b1_gn};
+          ASSERT_EQ(kp->RunStage(std::span(&go, 1), nullptr, 4, nullptr,
+                                 nullptr, nullptr, &tiny_arena),
+                    4U);
+          EXPECT_EQ(b1_gn, b1_rn);
+          for (size_t i = 0; i < 4; ++i) {
+            if (((b1_rn >> i) & 1ULL) == 0ULL) EXPECT_EQ(gv[i], rv[i]) << i;
+          }
+        }
+      }
+
+      // Nit (c): kDec128 escaping arithmetic + same-scale NUMERIC ->
+      // NUMERIC(p, s) cast parity.
+      const uint32_t ps_4_0 = NumericCastSpec{4, 0}.Encode();
+      const LambScalar d128_cast{{{kInput, 0, 0, {}, VT::kNumeric},
+                                  {kSafeCast, 0, ps_4_0, {}, VT::kNumeric}}};
+      const LambScalar* dc_ps[] = {&d128_cast};
+      auto k_dc = JitInt64Kernels::CompileStage(dc_ps, nullptr, {}, f_d128);
+      ASSERT_TRUE(k_dc);
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, big_g,
+                            coord.AcquireGrant(1 << 16));
+      LambStageArena g_ar(&big_g), r_ar(&big_g);
+      std::array<int64_t, 4> gdv128{}, rdv128{};
+      uint64_t gdn128 = 0, rdn128 = 0;
+      const LambScalar::Output gdo128{&in128, nullptr, gdv128.data(), &gdn128};
+      const LambScalar::Output rdo128{&in128, nullptr, rdv128.data(), &rdn128};
+      ASSERT_EQ(k_dc->RunStage(std::span(&gdo128, 1), nullptr, 4, nullptr,
+                               nullptr, nullptr, &g_ar),
+                4U);
+      ASSERT_EQ(RunStageTierC0(dc_ps, nullptr, std::span(&rdo128, 1), nullptr,
+                               0, 4, nullptr, nullptr, nullptr, &r_ar, f_d128),
+                4U);
+      EXPECT_EQ(gdn128, rdn128);
+      EXPECT_EQ(gdn128, (1ULL << 0) | (1ULL << 2));
+      for (const size_t i : {size_t{1}, size_t{3}}) {
+        EXPECT_EQ(*std::bit_cast<const Numeric128*>(gdv128[i]),
+                  *std::bit_cast<const Numeric128*>(rdv128[i]));
+      }
+    }
+
+    // B2: multi-root stage where root 0 hits an uncaught SQL error (1 / 0) and
+    // root 1 is a mixed arena+register CASE under a 1-byte arena grant; root 1
+    // must NOT call TinylambStoreNumericParts and shadow the SQL error with
+    // kMemoryLimitExceeded.
+    {
+      LambScalar mr_b2(
+          {{kInput, 0, 0, {}, VT::kInt64},              // 0: cond (pred)
+           {kInput, 1, 0, {}, VT::kInt64},              // 1: divisor (0)
+           {kImm, 0, 0, {}, VT::kInt64},                // 2: 1
+           {kBinary, 2, 1, Op::kModulo, VT::kInt64},    // 3: 1 % divisor (err)
+           {kInput, 2, 0, {}, VT::kNumeric},            // 4: a (s2)
+           {kInput, 3, 0, {}, VT::kNumeric},            // 5: b (s2)
+           {kBinary, 4, 5, Op::kDivide, VT::kNumeric},  // 6: a / b (arena)
+           {kSelect, 0, 0, {}, VT::kNumeric}},          // 7: cond ? a/b : a
+          {3, 7}, {}, {6, 4}, {1});
+      mr_b2.code[0].predicate_result = true;
+      const DI b2_d[] = {
+          {}, {}, {DecimalLayout::kDec64, 2}, {DecimalLayout::kDec64, 2}};
+      const std::span<const DI> f_b2[] = {b2_d};
+      const LambScalar* b2_ps[] = {&mr_b2};
+      auto k_b2 = JitInt64Kernels::CompileStage(b2_ps, nullptr, {}, f_b2);
+      ASSERT_TRUE(k_b2);
+      const int64_t cond_v = 0;  // selects register arm `a`
+      const int64_t zero_div = 0;
+      const int64_t num_a = 100;
+      const int64_t num_b = 200;
+      const std::array<LambScalar::Input, 4> b2_in{{{&cond_v, nullptr},
+                                                    {&zero_div, nullptr},
+                                                    {&num_a, nullptr},
+                                                    {&num_b, nullptr}}};
+      int64_t o0 = 0, o1 = 0;
+      uint64_t n0 = 0, n1 = 0;
+      const std::array<LambScalar::Output, 2> b2_out{
+          {{b2_in.data(), nullptr, &o0, &n0}, {nullptr, nullptr, &o1, &n1}}};
+      ASSERT_SUCCESS(tiny_arena.GetStatus());
+      EXPECT_EQ(k_b2->RunStage(b2_out, nullptr, 1, nullptr, nullptr, nullptr,
+                               &tiny_arena),
+                UINT64_MAX);
+      ASSERT_SUCCESS(tiny_arena.GetStatus());
+      EXPECT_EQ(tiny.UsedBytes(), 0U);
+    }
+
+    // B3: root-mask kFrameSlot kNumeric used only by IS NULL (folded by
+    // stage_opt/DCE while retained for InstHasFatal) with scale = 39 alongside
+    // a packed Dec64 SIMD filter on count = 128 must deopt to Tier C0 and
+    // report kCorrupt (matching scalar evaluate / Tier C0).
+    {
+      constexpr size_t kN = 128;
+      const LambScalar b3_flt{{{kFrameSlot, 0, 0, {}, VT::kNumeric},
+                               {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNull},
+                               {kInput, 0, 0, {}, VT::kNumeric},
+                               {kFrameSlot, 1, 0, {}, VT::kNumeric},
+                               {kBinary, 2, 3, Op::kGreaterThan, VT::kInt64},
+                               {kBinary, 1, 4, Op::kOr, VT::kInt64}}};
+      const DI d64_s2[] = {{DecimalLayout::kDec64, 2}};
+      auto k_b3 = JitInt64Kernels::CompileSelection(b3_flt, d64_s2);
+      ASSERT_TRUE(k_b3);
+      std::vector<int64_t> col(kN, 500);
+      const LambScalar::Input b3_in{col.data(), nullptr};
+      // slot 0 -> offset 2 (bad scale 39), slot 1 -> offset 5 (valid 1.00)
+      const std::array<int64_t, 8> b3_lits{2, 5, 0, 1, 39, 0, 100, 2};
+      std::vector<uint32_t> kept(kN);
+      EXPECT_EQ(k_b3->RunSelection(&b3_in, b3_lits.data(), nullptr, kN,
+                                   kept.data(), &tiny_arena),
+                UINT64_MAX);
+      EXPECT_EQ(tiny_arena.GetStatus().GetCode(), StatusCode::kCorrupt);
+      tiny_arena.Reset();
+    }
   }
 }
 

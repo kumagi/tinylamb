@@ -1164,6 +1164,32 @@ TEST(TileViewTest, DictNullCodesNormalizedToZero) {
   EXPECT_FALSE(col.IsNullPhysical(1));
   EXPECT_TRUE(col.IsNullPhysical(2));
   EXPECT_EQ(col.ValueAtPhysical(1).AsStringView(), "only-entry");
+
+  // All-NULL dict batch with sentinel 0xFF codes also normalizes cleanly.
+  const std::array<uint8_t, 3> all_bad_codes = {0xFFU, 0xFFU, 0xFFU};
+  const std::array<uint8_t, 3> all_nulls = {1, 1, 1};
+  ColumnVector all_null_cv(ValueType::kVarChar, 3);
+  all_null_cv.AppendDictCodeBatch(dict, all_bad_codes.data(), all_nulls.data(),
+                                  3);
+  DataChunk all_null_chunk;
+  std::vector<ColumnVector> all_null_cols;
+  all_null_cols.push_back(std::move(all_null_cv));
+  all_null_chunk.AdoptColumns(std::move(all_null_cols), 3, nullptr);
+
+  TileView all_null_tile;
+  ASSERT_EQ(TileViewFromDataChunk(all_null_chunk, arena, &all_null_tile),
+            Status::kSuccess);
+
+  ASSERT_TRUE(all_null_tile.Valid());
+  ASSERT_EQ(all_null_tile.ColumnCount(), 1U);
+  const TileColumnView& acol = all_null_tile.Col(0);
+  EXPECT_EQ(acol.null_count, 3U);
+  for (uint32_t r = 0; r < 3; ++r) {
+    EXPECT_TRUE(acol.IsNullPhysical(r));
+    if (acol.encoding == TileEncoding::kDict) {
+      EXPECT_EQ(acol.DictCodeAt(r), 0U);
+    }
+  }
 }
 
 }  // namespace

@@ -6835,9 +6835,6 @@ constexpr uint32_t FixedSignature(ValueType lhs, ValueType rhs,
   return static_cast<uint32_t>(lhs) | (static_cast<uint32_t>(rhs) << 8) |
          (static_cast<uint32_t>(result) << 16);
 }
-// Copies a boxed numeric Value cell into caller-supplied `out_slot` without
-// allocating into `LambStageArena`. Returns 1 on success, or 0 after recording
-// kCorrupt on a non-numeric cell. Only active, non-NULL lanes may inspect it.
 // Zero-allocation leaf read for boxed Value[] kNumeric columns: returns a
 // direct pointer to the cell's inline ValueStorage ({hi@0, lo@8, scale@16},
 // alive for the entire RunStage call), or nullptr after recording kCorrupt.
@@ -6999,6 +6996,7 @@ extern "C" TINYLAMB_JIT_HELPER_CC JitWordResult
 TinylambPrepareDec64Cmp(const int64_t* literals, uint64_t slot,
                         uint64_t col_scale, uint32_t op) noexcept {
   const int64_t off = literals[slot];
+  if (off < 0) return {0, kDec64CmpInvalid};
   const int64_t* body = literals + off;
   return PrepareDec64CmpExact(body[0], std::bit_cast<uint64_t>(body[1]),
                               std::bit_cast<uint64_t>(body[2]), col_scale,
@@ -8581,7 +8579,7 @@ void CodegenBuilder::EmitStage(
     // scale <= 22, both `double(unscaled)` and `10^scale` are bit-exact so a
     // single hardware `fdiv` is correctly rounded to nearest-even with zero
     // double-rounding; falls back to TinylambNumericToDouble outside that band.
-    auto emit_dec_to_double = [&](const DecReg& dreg, Val* is_null) -> Val* {
+    auto emit_dec_to_double = [&](const DecReg& dreg, Val* skip) -> Val* {
       Ty* f64 = u.b.getDoubleTy();
       Val* lo = dreg.i64_val != nullptr ? dreg.i64_val
                                         : u.b.CreateTrunc(dreg.i128_val, u.i64);
@@ -8597,7 +8595,9 @@ void CodegenBuilder::EmitStage(
           static_sc ? static_cast<Val*>(*dreg.static_scale <= 22U ? BTrue(u)
                                                                   : BFalse(u))
                     : u.Ule(dreg.scale_i64, u.I64(22));
-      Val* fast = u.Or(is_null, u.And(u.And(fits64, in_53), sc_ok));
+      Val* fast = u.b.CreateLogicalOr(
+          skip,
+          u.b.CreateLogicalAnd(u.b.CreateLogicalAnd(fits64, in_53), sc_ok));
       auto call_slow = [&]() -> Val* {
         auto* callee = u.DeclareHelper(
             "TinylambNumericToDouble", f64, {u.i64, u.i64, u.i64}, pure_no_mem,
@@ -8612,7 +8612,7 @@ void CodegenBuilder::EmitStage(
       BB* join_bb = u.BB(fn, "dec2dbl.j");
       CBr(u, fast, fast_bb, slow_bb, u.LikelyWeights());
       SetIP(u, fast_bb);
-      Val* safe_lo = u.Sel(is_null, u.I64(0), lo);
+      Val* safe_lo = u.Sel(skip, u.I64(0), lo);
       Val* df = u.b.CreateSIToFP(safe_lo, f64);
       Val* fast_res = df;
       if (static_sc) {
@@ -8622,7 +8622,7 @@ void CodegenBuilder::EmitStage(
           fast_res = u.b.CreateFDiv(df, llvm::ConstantFP::get(f64, p10));
         }
       } else {
-        Val* safe_sc = u.Sel(is_null, u.I64(0), dreg.scale_i64);
+        Val* safe_sc = u.Sel(skip, u.I64(0), dreg.scale_i64);
         Val* denom = get_pow10_f64(safe_sc);
         fast_res = u.b.CreateFDiv(df, denom);
       }
@@ -8851,7 +8851,8 @@ void CodegenBuilder::EmitStage(
         if ((inst.kind == kCast || inst.kind == kSafeCast) &&
             !inst.predicate_result && inst.type == ValueType::kDouble &&
             l_ty == ValueType::kNumeric && left.dec.i128_val != nullptr) {
-          Val* d = emit_dec_to_double(left.dec, left.value.is_null);
+          Val* d = emit_dec_to_double(left.dec,
+                                      u.Or(left.value.is_null, left.failed));
           value = {u.b.CreateBitCast(d, u.i64), left.value.is_null, true};
           failed = left.failed;
           note_uncaught(id, failed);
@@ -8866,13 +8867,14 @@ void CodegenBuilder::EmitStage(
              (l_ty == ValueType::kDouble && r_ty == ValueType::kNumeric &&
               right.dec.i128_val != nullptr))) {
           Val* en = u.Or(left.value.is_null, right.value.is_null);
+          Val* skip_op = u.Or(en, child_failed);
           SsaLane dl = left.value;
           SsaLane dr = right.value;
           if (l_ty == ValueType::kNumeric) {
-            Val* d = emit_dec_to_double(left.dec, en);
+            Val* d = emit_dec_to_double(left.dec, skip_op);
             dl = {u.b.CreateBitCast(d, u.i64), left.value.is_null, true};
           } else {
-            Val* d = emit_dec_to_double(right.dec, en);
+            Val* d = emit_dec_to_double(right.dec, skip_op);
             dr = {u.b.CreateBitCast(d, u.i64), right.value.is_null, true};
           }
           Val* op_err = BFalse(u);
@@ -8892,12 +8894,14 @@ void CodegenBuilder::EmitStage(
           const DecReg& ndec = l_dbl ? right.dec : left.dec;
           Val* dv = EmitLaneToF64(u, l_dbl ? left.value : right.value);
           Val* en = u.Or(left.value.is_null, right.value.is_null);
-          Val* nv = emit_dec_to_double(ndec, en);
+          Val* skip_cmp = u.Or(en, child_failed);
+          Val* nv = emit_dec_to_double(ndec, skip_cmp);
           Val* d_nan = u.b.CreateFCmpUNO(dv, dv);
           Val* lt = u.b.CreateFCmpOLT(nv, dv);
           Val* gt = u.b.CreateFCmpOGT(nv, dv);
-          Val* need_tie =
-              u.And(u.Not(en), u.And(u.Not(d_nan), u.Not(u.Or(lt, gt))));
+          Val* need_tie = u.b.CreateLogicalAnd(
+              u.Not(skip_cmp),
+              u.b.CreateLogicalAnd(u.Not(d_nan), u.Not(u.Or(lt, gt))));
           Val* fast_cmp = u.Sel(lt, u.I64(U64(int64_t{-1})), u.I64(1));
           BB* pre_bb = u.b.GetInsertBlock();
           BB* tie_bb = u.BB(fn, "num.cmp.tie");
@@ -9188,9 +9192,17 @@ void CodegenBuilder::EmitStage(
           Val* fb_v128 = zero128;
           Val* fb_sc = u.I64(0);
           if (is_num_arith) {
-            auto [rv128, rsc64] = load_num128(fb_oslot);
-            fb_v128 = rv128;
-            fb_sc = rsc64;
+            BB* fb_call_bb = u.b.GetInsertBlock();
+            BB* fb_ok_bb = u.BB(fn, "num.fb.ok");
+            BB* fb_done_bb = u.BB(fn, "num.fb.d");
+            CBr(u, u.Eq(fb_code, u.I64(0)), fb_ok_bb, fb_done_bb,
+                u.LikelyWeights());
+            SetIP(u, fb_ok_bb);
+            const auto [rv128, rsc64] = load_num128(fb_oslot);
+            Br(u, fb_done_bb);
+            SetIP(u, fb_done_bb);
+            fb_v128 = u.Phi2(u.i128, rv128, fb_ok_bb, zero128, fb_call_bb);
+            fb_sc = u.Phi2(u.i64, rsc64, fb_ok_bb, u.I64(0), fb_call_bb);
           }
           BB* fb_end = u.b.GetInsertBlock();
           Br(u, join_bb);
@@ -10327,7 +10339,7 @@ void CodegenBuilder::EmitStage(
                   u.Not(recover ? u.And(lhs.failed, no.failed)
                                 : u.Or(lhs.failed,
                                        u.Sel(take, yes.failed, no.failed)));
-              Val* base_act = u.And(mask_of(id), arm_ok);
+              Val* base_act = call_active(BFalse(u), u.Not(arm_ok));
               Val* y_bits = yes.value.bits;
               if (!yes.dec.in_arena && yes.dec.i128_val != nullptr) {
                 y_bits = dec_to_arena(yes.dec, u.And(u.And(base_act, take),
@@ -11703,6 +11715,9 @@ void CodegenBuilder::EmitStage(
               emit_deopt_if(bad, "dec.lit.ok");
               op.scale_i64 = sc;
               op.lit_vec = splat64(lo);
+            } else if (i < hoisted_lits.size() &&
+                       hoisted_lits[i].bad_scale != nullptr) {
+              emit_deopt_if(hoisted_lits[i].bad_scale, "dec.lit.bad");
             }
             break;
           }
