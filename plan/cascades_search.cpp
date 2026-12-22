@@ -2180,25 +2180,26 @@ void Memo::DeriveLogicalProperties(GroupId group) {
     } else if (op == LO::kApply) {
       if (!e.children.empty() && e.children[0] < groups_.size()) {
         const auto& lp = groups_[e.children[0]].logical_properties;
-        // kApply join_type encoding (see plan/normalize/decorrelate.cpp):
-        // 0=INNER, 1=LEFT OUTER, 4=SEMI, 5=ANTI, kNullAwareAnti, kMark,
-        // kSingle.
-        copy_nn(lp);
-        copy_consts(lp);
-        const bool is_left_preserving =
-            e.join_type == 1 ||
-            e.join_type == static_cast<uint8_t>(JoinKind::kMark) ||
-            e.join_type == static_cast<uint8_t>(JoinKind::kSingle);
-        const bool is_left_filtering =
-            e.join_type == 4 || e.join_type == 5 ||
-            e.join_type == static_cast<uint8_t>(JoinKind::kNullAwareAnti);
-        if (is_left_preserving || is_left_filtering) {
-          copy_cks(lp);
-          props.max_1_row |= lp.max_1_row;
-        }
-        if (is_left_preserving) {
-          props.min_1_row |= lp.min_1_row;
-          props.is_empty |= lp.is_empty;
+        // kApply join_type uses common/join_kind.hpp JoinKind directly.
+        if (e.join_type < kJoinKindCount) {
+          const auto jk = static_cast<JoinKind>(e.join_type);
+          const bool left_nullable =
+              jk == JoinKind::kRightOuter || jk == JoinKind::kFullOuter;
+          if (!left_nullable) {
+            copy_nn(lp);
+            copy_consts(lp);
+            props.is_empty |= lp.is_empty;
+          }
+          // INNER and LEFT/RIGHT/FULL OUTER can expand an outer row 1:N, so
+          // only semi/anti/mark/single preserve left keys and max_1_row.
+          if (IsSemiOrAntiJoinKind(jk) || IsMarkOrSingleJoinKind(jk)) {
+            copy_cks(lp);
+            props.max_1_row |= lp.max_1_row;
+          }
+          if (jk == JoinKind::kLeftOuter || jk == JoinKind::kFullOuter ||
+              IsMarkOrSingleJoinKind(jk)) {
+            props.min_1_row |= lp.min_1_row;
+          }
         }
         props.free_variables.insert(lp.free_variables.begin(),
                                     lp.free_variables.end());

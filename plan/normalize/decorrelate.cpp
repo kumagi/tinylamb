@@ -101,24 +101,24 @@ bool NodeRefsRels(const LogicalNode& node,  // NOLINT(misc-no-recursion)
 }
 
 std::optional<JoinKind> DecodeApplyKind(uint8_t jt) {
-  switch (jt) {
-    case 0:
-      return JoinKind::kInner;
-    case 1:
-      return JoinKind::kLeftOuter;
-    case static_cast<uint8_t>(JoinKind::kNullAwareAnti):
-      return JoinKind::kNullAwareAnti;
-    case 4:
-      return JoinKind::kSemi;
-    case 5:
-      return JoinKind::kAnti;
-    case static_cast<uint8_t>(JoinKind::kMark):
-      return JoinKind::kMark;
-    case static_cast<uint8_t>(JoinKind::kSingle):
-      return JoinKind::kSingle;
-    default:
+  if (jt >= kJoinKindCount) {
+    return std::nullopt;
+  }
+  const auto kind = static_cast<JoinKind>(jt);
+  switch (kind) {
+    case JoinKind::kInner:
+    case JoinKind::kSemi:
+    case JoinKind::kAnti:
+    case JoinKind::kNullAwareAnti:
+    case JoinKind::kLeftOuter:
+    case JoinKind::kMark:
+    case JoinKind::kSingle:
+      return kind;
+    case JoinKind::kRightOuter:
+    case JoinKind::kFullOuter:
       return std::nullopt;
   }
+  return std::nullopt;
 }
 
 std::pair<LO, uint8_t> EncodeJoinOp(JoinKind kind, bool has_pred) {

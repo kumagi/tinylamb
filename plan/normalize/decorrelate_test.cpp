@@ -89,8 +89,9 @@ bool ContainsOp(const LogicalNode& n, LO op) {
 }
 
 TEST(DecorrelateTest, UncorrelatedApplyLowersToJoinAndIsIdempotent) {
-  auto root =
-      MakeApply(MakeScan("o"), MakeScan("r"), 4, EqCol("o", "k", "r", "k"));
+  auto root = MakeApply(MakeScan("o"), MakeScan("r"),
+                        static_cast<uint8_t>(JoinKind::kSemi),
+                        EqCol("o", "k", "r", "k"));
   LogicalTree tree{.root = std::move(root)};
 
   EXPECT_EQ(DecorrelateTree(tree.root), 1U);
@@ -148,7 +149,9 @@ TEST(DecorrelateTest, CorrelatedGlobalHavingUsesMagicDomainPreservingEmpty) {
                                           BO::kEquals,
                                           ConstantValueExp(Value(int64_t{0})))},
       std::move(agg));
-  LogicalTree tree{.root = MakeApply(MakeScan("o"), std::move(having), 1)};
+  LogicalTree tree{.root =
+                       MakeApply(MakeScan("o"), std::move(having),
+                                 static_cast<uint8_t>(JoinKind::kLeftOuter))};
 
   cascades::Memo memo = MakeSchemaMemo();
   ASSERT_EQ(DecorrelateTree(tree.root, &memo), 1U);
@@ -286,7 +289,9 @@ TEST(DecorrelateTest, CorrelatedLimitUsesRowNumberWindowWithRankingLimit) {
   auto lim1 = MakeUnaryLogicalNode(
       LE{.operation = LO::kLimit, .limit_count = 1, .limit_offset = 0},
       std::move(sel_exists));
-  LogicalTree exists_tree{.root = MakeApply(MakeScan("o"), std::move(lim1), 4)};
+  LogicalTree exists_tree{.root =
+                              MakeApply(MakeScan("o"), std::move(lim1),
+                                        static_cast<uint8_t>(JoinKind::kSemi))};
   ASSERT_EQ(DecorrelateTree(exists_tree.root, &memo), 1U);
   EXPECT_SUCCESS(VerifyLogicalTree(exists_tree));
   EXPECT_EQ(exists_tree.root->expr.operation, LO::kSemiJoin);
@@ -298,7 +303,9 @@ TEST(DecorrelateTest, CorrelatedLimitUsesRowNumberWindowWithRankingLimit) {
   auto lim0 = MakeUnaryLogicalNode(
       LE{.operation = LO::kLimit, .limit_count = size_t{0}, .limit_offset = 0},
       std::move(sel_zero));
-  LogicalTree zero_tree{.root = MakeApply(MakeScan("o"), std::move(lim0), 4)};
+  LogicalTree zero_tree{.root =
+                            MakeApply(MakeScan("o"), std::move(lim0),
+                                      static_cast<uint8_t>(JoinKind::kSemi))};
   EXPECT_EQ(DecorrelateTree(zero_tree.root, &memo), 0U);
   EXPECT_TRUE(ContainsOp(*zero_tree.root, LO::kLimit));
 }
@@ -411,7 +418,8 @@ TEST(DecorrelateTest, ReviewSoundnessGuardsAndNoOptionLeakage) {
                ConstantValueExp(Value(int64_t{0})))},
         std::move(agg));
     LogicalTree t{.root =
-                      MakeApply(std::move(outer_sample), std::move(having), 1)};
+                      MakeApply(std::move(outer_sample), std::move(having),
+                                static_cast<uint8_t>(JoinKind::kLeftOuter))};
     EXPECT_EQ(DecorrelateTree(t.root, &memo), 0U);
   }
   // 4. DecorrelateTree does not leak root mark_null_aware into nested kApply.

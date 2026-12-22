@@ -1334,7 +1334,7 @@ std::string LogicalExpression::Fingerprint() const {
     stmt("#rcte:");
   } else if (operation == LO::kApply) {
     stmt("#apply:");
-    out << ':' << OuterJoinTypeName(join_type);
+    out << ':' << static_cast<unsigned>(join_type);
   } else if (operation == LO::kSample) {
     out << "#sample:" << TableSampleMethodName(sample_method) << ':'
         << TableSampleUnitName(sample_unit) << ':';

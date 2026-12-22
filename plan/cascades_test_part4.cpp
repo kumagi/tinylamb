@@ -3634,7 +3634,7 @@ TEST(CascadesTest, ApplyDecorrelateToJoinTransformsUncorrelatedApplyOnly) {
     const GroupId g_app = m2.EnsureDerivedGroup({"a", "b"}, "corr_semi_apply");
     LogicalExpression app_le;
     app_le.operation = LogicalOperator::kApply;
-    app_le.join_type = 4;  // Semi
+    app_le.join_type = static_cast<uint8_t>(JoinKind::kSemi);
     app_le.children = {g_a, g_sel};
     app_le.correlated_columns = {ColumnName("a", "k")};
     m2.AddExpression(g_app, app_le);

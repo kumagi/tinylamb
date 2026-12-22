@@ -5272,12 +5272,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
         join_preds.push_back(rewrite_inner_cols(rc, item.inner_col_map));
       }
       root_rels.push_back(item.sub_rel);
-      const uint8_t apply_jt =
-          item.spec.kind == SemiJoinKind()
-              ? uint8_t{4}
-              : (item.spec.kind == NullAwareAntiJoinKind()
-                     ? static_cast<uint8_t>(NullAwareAntiJoinKind())
-                     : uint8_t{5});
+      const uint8_t apply_jt = static_cast<uint8_t>(item.spec.kind);
       std::vector<std::unique_ptr<normalize::LogicalNode>> apply_kids;
       apply_kids.reserve(2);
       apply_kids.push_back(std::move(ltree.root));

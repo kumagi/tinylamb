@@ -2384,23 +2384,95 @@ TEST(CascadesTest, LogicalPropertiesHardeningEcFdConstNullUniqueAndOps) {
   EXPECT_FALSE(memo.Get(ua).logical_properties.is_empty);
 
   const GroupId ap_semi = memo.EnsureDerivedGroup({"a", "b"}, "apply_semi");
-  ASSERT_TRUE(
-      memo.TryAddExpression(
-              ap_semi, LogicalExpression{.operation = LogicalOperator::kApply,
-                                         .children = {a_g, b_g},
-                                         .join_type = 4})
-          .HasValue());
+  ASSERT_TRUE(memo.TryAddExpression(
+                      ap_semi,
+                      LogicalExpression{
+                          .operation = LogicalOperator::kApply,
+                          .children = {a_g, b_g},
+                          .join_type = static_cast<uint8_t>(JoinKind::kSemi)})
+                  .HasValue());
   EXPECT_TRUE(memo.Get(ap_semi).logical_properties.IsUniqueOn({"a.id"}));
   EXPECT_FALSE(memo.Get(ap_semi).logical_properties.min_1_row);
 
   const GroupId ap_inner = memo.EnsureDerivedGroup({"a", "b"}, "apply_inner");
+  ASSERT_TRUE(memo.TryAddExpression(
+                      ap_inner,
+                      LogicalExpression{
+                          .operation = LogicalOperator::kApply,
+                          .children = {a_g, b_g},
+                          .join_type = static_cast<uint8_t>(JoinKind::kInner)})
+                  .HasValue());
+  EXPECT_FALSE(memo.Get(ap_inner).logical_properties.IsUniqueOn({"a.id"}));
+
+  const GroupId ap_left = memo.EnsureDerivedGroup({"a", "b"}, "apply_left");
   ASSERT_TRUE(
       memo.TryAddExpression(
-              ap_inner, LogicalExpression{.operation = LogicalOperator::kApply,
-                                          .children = {a_g, b_g},
-                                          .join_type = 0})
+              ap_left, LogicalExpression{.operation = LogicalOperator::kApply,
+                                         .children = {a_g, b_g},
+                                         .join_type = static_cast<uint8_t>(
+                                             JoinKind::kLeftOuter)})
           .HasValue());
-  EXPECT_FALSE(memo.Get(ap_inner).logical_properties.IsUniqueOn({"a.id"}));
+  EXPECT_FALSE(memo.Get(ap_left).logical_properties.IsUniqueOn({"a.id"}));
+  EXPECT_TRUE(
+      memo.Get(ap_left).logical_properties.not_null_columns.contains("a.id"));
+
+  const GroupId ap_left_one =
+      memo.EnsureDerivedGroup({"a", "b"}, "apply_left_one");
+  ASSERT_TRUE(memo.TryAddExpression(
+                      ap_left_one,
+                      LogicalExpression{.operation = LogicalOperator::kApply,
+                                        .children = {gagg, b_g},
+                                        .join_type = static_cast<uint8_t>(
+                                            JoinKind::kLeftOuter)})
+                  .HasValue());
+  EXPECT_FALSE(memo.Get(ap_left_one).logical_properties.max_1_row);
+  EXPECT_TRUE(memo.Get(ap_left_one).logical_properties.min_1_row);
+
+  const GroupId a_const = memo.EnsureDerivedGroup({"a"}, "a_const_apply");
+  ASSERT_TRUE(
+      memo.TryAddExpression(
+              a_const,
+              LogicalExpression{.operation = LogicalOperator::kSelection,
+                                .children = {a_g},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("a", "id")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{7})))})
+          .HasValue());
+  for (const JoinKind jk : {JoinKind::kRightOuter, JoinKind::kFullOuter}) {
+    const GroupId ap_rf = memo.EnsureDerivedGroup(
+        {"a", "b"}, "apply_rf_" + std::to_string(static_cast<unsigned>(jk)));
+    ASSERT_TRUE(
+        memo.TryAddExpression(
+                ap_rf, LogicalExpression{.operation = LogicalOperator::kApply,
+                                         .children = {a_const, b_g},
+                                         .join_type = static_cast<uint8_t>(jk)})
+            .HasValue());
+    const auto& rfp = memo.Get(ap_rf).logical_properties;
+    EXPECT_FALSE(rfp.IsUniqueOn({"a.id"}));
+    EXPECT_FALSE(rfp.not_null_columns.contains("a.id"));
+    EXPECT_FALSE(rfp.constant_columns.contains("a.id"));
+  }
+  const GroupId ap_right_emp =
+      memo.EnsureDerivedGroup({"a", "b"}, "apply_right_emp");
+  ASSERT_TRUE(memo.TryAddExpression(
+                      ap_right_emp,
+                      LogicalExpression{.operation = LogicalOperator::kApply,
+                                        .children = {emp, b_g},
+                                        .join_type = static_cast<uint8_t>(
+                                            JoinKind::kRightOuter)})
+                  .HasValue());
+  EXPECT_FALSE(memo.Get(ap_right_emp).logical_properties.is_empty);
+
+  const GroupId ap_anti = memo.EnsureDerivedGroup({"a", "b"}, "apply_anti");
+  ASSERT_TRUE(memo.TryAddExpression(
+                      ap_anti,
+                      LogicalExpression{
+                          .operation = LogicalOperator::kApply,
+                          .children = {a_g, b_g},
+                          .join_type = static_cast<uint8_t>(JoinKind::kAnti)})
+                  .HasValue());
+  EXPECT_TRUE(memo.Get(ap_anti).logical_properties.IsUniqueOn({"a.id"}));
 }
 
 TEST(CascadesTest, MemoMergeGroupsRemovesSelfLoopsAndClosesCongruence) {

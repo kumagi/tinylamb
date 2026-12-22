@@ -91,7 +91,8 @@ struct LogicalExpression {
   size_t limit_offset{0};
   size_t prior_limit_offset{0};
   bool with_ties{false};
-  uint8_t join_type{0};  // 0 = LEFT, 1 = RIGHT, 2 = FULL for kOuterJoin.
+  // kOuterJoin: 0 = LEFT, 1 = RIGHT, 2 = FULL. kApply: JoinKind.
+  uint8_t join_type{0};
   std::shared_ptr<const SelectStatement> relational_statement{};
   Plan derived_plan{};
   Schema output_schema{};
