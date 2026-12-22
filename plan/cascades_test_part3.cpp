@@ -3641,8 +3641,8 @@ TEST(CascadesTest, EagerAggLeftOuterRightCountUsesCoalesceAndCrossKeys) {
             }));
   }
 
-  // INT64, UINT64, and DOUBLE SUM/AVG push via kPartial (kBytes) -> kFinal
-  // without COALESCE; NUMERIC SUM/AVG stays fail-closed.
+  // INT64, UINT64, DOUBLE, and NUMERIC SUM/AVG push via kPartial (kBytes) ->
+  // kFinal without COALESCE (NUMERIC uses deferred-overflow WideNumericSum).
   struct Case {
     AggregationType at;
     const char* col;
@@ -3651,8 +3651,10 @@ TEST(CascadesTest, EagerAggLeftOuterRightCountUsesCoalesceAndCrossKeys) {
   for (const Case& c : {Case{AggregationType::kSum, "v", "INT64"},
                         Case{AggregationType::kSum, "u", "UINT64"},
                         Case{AggregationType::kSum, "d", "FLOAT64"},
+                        Case{AggregationType::kSum, "n", "NUMERIC"},
                         Case{AggregationType::kAvg, "v", "INT64"},
-                        Case{AggregationType::kAvg, "d", "FLOAT64"}}) {
+                        Case{AggregationType::kAvg, "d", "FLOAT64"},
+                        Case{AggregationType::kAvg, "n", "NUMERIC"}}) {
     const AggregationType at = c.at;
     const char* col = c.col;
     const char* elem = c.elem;
@@ -3698,23 +3700,6 @@ TEST(CascadesTest, EagerAggLeftOuterRightCountUsesCoalesceAndCrossKeys) {
       saw_partial_and_final = saw_partial_and_final || (fin_ok && pre_ok);
     }
     EXPECT_TRUE(saw_partial_and_final) << col;
-  }
-  for (const AggregationType at :
-       {AggregationType::kSum, AggregationType::kAvg}) {
-    auto [search, root] = make_memo(
-        {ColumnValueExp(ColumnName("l", "g"))},
-        {NamedExpression("g", ColumnValueExp(ColumnName("l", "g"))),
-         NamedExpression("m", AggregateExpressionExp(
-                                  at, ColumnValueExp(ColumnName("r", "n"))))});
-    const Memo& m = search.GetMemo();
-    const bool pushed = std::ranges::any_of(
-        m.Get(root).expressions, [&](const LogicalExpression& e) {
-          return e.children.size() == 1 &&
-                 (m.Get(e.children[0])
-                      .tag.starts_with("eager_agg_left_join:") ||
-                  m.Get(e.children[0]).tag.starts_with("eager_final_agg:"));
-        });
-    EXPECT_FALSE(pushed);
   }
 }
 
@@ -3783,10 +3768,10 @@ TEST(CascadesTest, EagerAggInnerAndLeftPreservedPushPartialSumAndAvg) {
     EXPECT_TRUE(has_eager(AggregationType::kSum, "vi", lo));
     EXPECT_TRUE(has_eager(AggregationType::kSum, "vu", lo));
     EXPECT_TRUE(has_eager(AggregationType::kSum, "vd", lo));
-    EXPECT_FALSE(has_eager(AggregationType::kSum, "vn", lo));
+    EXPECT_TRUE(has_eager(AggregationType::kSum, "vn", lo));
     EXPECT_TRUE(has_eager(AggregationType::kAvg, "vi", lo));
     EXPECT_TRUE(has_eager(AggregationType::kAvg, "vd", lo));
-    EXPECT_FALSE(has_eager(AggregationType::kAvg, "vn", lo));
+    EXPECT_TRUE(has_eager(AggregationType::kAvg, "vn", lo));
     EXPECT_FALSE(has_eager(AggregationType::kSum, "vb", lo));
     EXPECT_FALSE(has_eager(AggregationType::kAvg, "vb", lo));
   }
@@ -4227,6 +4212,10 @@ TEST(CascadesTest, AggUnionTransposeUsesPartialAggModeForSumAndAvg) {
   run_case(Column("v", ValueType::kInt64), u64, AggregationType::kSum, false,
            "");
   run_case(Column("v", ValueType::kNumeric), Column("v", ValueType::kNumeric),
+           AggregationType::kSum, true, "NUMERIC");
+  run_case(Column("v", ValueType::kNumeric), Column("v", ValueType::kNumeric),
+           AggregationType::kAvg, true, "NUMERIC");
+  run_case(Column("v", ValueType::kNumeric), Column("v", ValueType::kDouble),
            AggregationType::kSum, false, "");
 }
 

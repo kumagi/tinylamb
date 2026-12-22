@@ -90,6 +90,9 @@ Str SumAvgElemTypeForColumn(const Column& col) {
   if (col.Type() == VT::kDouble) {
     return "FLOAT64";
   }
+  if (col.Type() == VT::kNumeric) {
+    return "NUMERIC";
+  }
   return "";
 }
 const Column* FindUniqueSchemaColumn(const Schema& sc, const Col& c) {
@@ -156,6 +159,9 @@ Str ResolveSumAvgElemType(const Memo& m, const Expr& ch,
     }
     if (up == "FLOAT64" || up == "DOUBLE") {
       return "FLOAT64";
+    }
+    if (up == "NUMERIC" || up == "BIGNUMERIC") {
+      return "NUMERIC";
     }
     return "";
   }
@@ -704,7 +710,8 @@ bool TryDisjointUnionAggBypass(const Bld& b, Memo& m, const LE& expr,
 // Unified aggregate_union_transpose: omits the outer re-aggregation when a
 // grouping key carries pairwise-disjoint constant branch tags; otherwise emits
 // two-phase partial/final aggregation for non-distinct COUNT/MIN/MAX and
-// exact PartialAggMode SUM/AVG (INT64/UINT64/FLOAT64 when all branches agree).
+// exact PartialAggMode SUM/AVG (INT64/UINT64/FLOAT64/NUMERIC when all branches
+// agree).
 void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
   if (in_id == g || expr.target_list.empty() ||
