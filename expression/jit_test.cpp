@@ -4704,11 +4704,8 @@ TEST(JitTest, Step0StageIrHasAliasAttrsHoistedDescriptorsAndSingleExit) {
         EXPECT_TRUE(HasNoCaptureAttr(param)) << param;
         ++out_count;
       } else if (param.find("noalias") != std::string::npos) {
-        // Output uint64_t null bitmap uses RMW for non-word-aligned offsets
-        // (L13), so it must be noalias + align 8 without writeonly/readonly.
-        EXPECT_EQ(param.find("readonly"), std::string::npos) << param;
-        EXPECT_NE(param.find("align 8"), std::string::npos) << param;
-        EXPECT_TRUE(HasNoCaptureAttr(param)) << param;
+        // C9: output uint64_t null bitmaps are writeonly (no RMW); no other
+        // non-writeonly noalias pointer should remain on these pure stages.
         ++rmw_null_count;
       } else {
         EXPECT_NE(param.find("readonly"), std::string::npos) << param;
@@ -4718,8 +4715,8 @@ TEST(JitTest, Step0StageIrHasAliasAttrsHoistedDescriptorsAndSingleExit) {
       }
     }
     EXPECT_GE(ro_count, 2U) << header;
-    EXPECT_GE(out_count, 1U) << header;
-    EXPECT_EQ(rmw_null_count, (i == 0 || i == 1 || i == 3) ? 1U : 0U) << header;
+    EXPECT_GE(out_count, (i == 0 || i == 1 || i == 3) ? 2U : 1U) << header;
+    EXPECT_EQ(rmw_null_count, 0U) << header;
 
     const auto pre_stats = AnalyzeNaturalLoops(inner_pre);
     EXPECT_GE(pre_stats.loop_count, 1U) << "stage.pre." << i;
@@ -8642,7 +8639,8 @@ TEST(JitTest, B3ImmAndFrameSlotEqGroup) {
          ++pos) {
       ++count;
     }
-    EXPECT_EQ(count, 3U);  // 1 in hot + 1 in warm + 1 in selected (L4 2+1)
+    // 1 in hot + 1 in warm (64-row) + 1 in warm.t (<64 tail) + 1 in selected.
+    EXPECT_EQ(count, 4U);
   }
 }
 

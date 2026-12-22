@@ -3830,9 +3830,9 @@ void CodegenBuilder::EmitStage(
       add_program_args(*programs[i], b.cols, &b.literals);
     inner_args.Add(&b.values, true, false, true, true, sizeof(int64_t),
                    alignof(int64_t));
-    // Bit-packed uint64_t* null bitmap uses RMW for non-multiple-of-64 lanes,
-    // so it must NOT be marked writeonly.
-    inner_args.Add(&b.nulls, true, false, false, true, sizeof(uint64_t),
+    // Output uint64_t* null bitmap is accumulated in u64 registers and written
+    // once per 64 rows with zero loads (C9), so it is strictly writeonly.
+    inner_args.Add(&b.nulls, true, false, true, true, sizeof(uint64_t),
                    alignof(uint64_t));
   }
 
@@ -4152,7 +4152,8 @@ void CodegenBuilder::EmitStage(
                       span<const uint32_t> sources = {},
                       Val** arena_dirty = nullptr, Val** err_io = nullptr,
                       bool dense_inbounds = false, bool assume_nonnull = false,
-                      const StageOptResult* opt = nullptr) {
+                      const StageOptResult* opt = nullptr,
+                      span<const std::pair<Val*, Val*>> blk_bm_words = {}) {
     // Unified explicit-mask SSA error model: every instruction carries its own
     // catchable SQL error bit in values[id].failed (fatal/arena failures live
     // separately in runtime_failure and are never absorbed by IFERROR).
@@ -4656,16 +4657,31 @@ void CodegenBuilder::EmitStage(
           }
           auto* data = cols[inst.lhs].data;
           auto* bitmap = cols[inst.lhs].bitmap;
+          Val* hoisted_bm_word = nullptr;
+          if (!assume_nonnull && !blk_bm_words.empty()) {
+            for (const auto& [bm, word] : blk_bm_words) {
+              if (bm == bitmap) {
+                hoisted_bm_word = word;
+                break;
+              }
+            }
+          }
           Val* missing =
               assume_nonnull
                   ? static_cast<Val*>(BFalse(u))
-                  : u.IfElse(
-                        u.b.CreateIsNull(bitmap), "nulls",
-                        [&] { return BFalse(u); },
-                        [&] {
-                          return IsNull(bitmap, physical, in_scope_md,
-                                        all_out_md, dense_inbounds);
-                        });
+                  : (hoisted_bm_word != nullptr
+                         ? u.b.CreateTrunc(
+                               u.b.CreateLShr(
+                                   hoisted_bm_word,
+                                   u.b.CreateAnd(physical, u.I64(63))),
+                               u.i1)
+                         : u.IfElse(
+                               u.b.CreateIsNull(bitmap), "nulls",
+                               [&] { return BFalse(u); },
+                               [&] {
+                                 return IsNull(bitmap, physical, in_scope_md,
+                                               all_out_md, dense_inbounds);
+                               }));
           if (inst.type == ValueType::kNumeric) {
             const auto& col = cols[inst.lhs];
             if (col.decimal.layout == DecimalLayout::kNone) {
@@ -5988,36 +6004,116 @@ void CodegenBuilder::EmitStage(
       }
     }
   }
-  auto store_null_bit = [&](Val* is_null, Val* base, Val* idx,
-                            llvm::MDNode* scope, llvm::MDNode* noalias) {
-    Val* wi = u.LShr(idx, u.I64(6));
-    Val* bo = u.And(idx, u.I64(63));
-    Val* bit = u.Shl(u.I64(1), bo);
-    Val* p = u.b.CreateInBoundsGEP(u.i64, base, wi);
-    Val* cur = u.IfElse(
-        u.Eq(bo, u.I64(0)), "nb.z", [&]() -> Val* { return u.I64(0); },
-        [&]() -> Val* {
-          auto* ld = u.Load(u.i64, p);
-          TagAlias(ld, scope, noalias);
-          return ld;
-        });
-    Val* next = u.Sel(is_null, u.Or(cur, bit), u.And(cur, u.Not(bit)));
-    auto* st = u.b.CreateStore(next, p);
-    st->setAlignment(llvm::Align(alignof(uint64_t)));
-    TagAlias(st, scope, noalias);
+  // C9: write-only u64 register accumulation for output null bitmaps (zero
+  // per-row/per-vector bitmap loads or RMW branches; 1 store per 64 rows).
+  auto store_null_word = [&](Val* word, const Binding& dest, Val* word_idx) {
+    auto* st = u.StoreAt(u.i64, word, dest.nulls, word_idx, alignof(uint64_t),
+                         /*inbounds=*/true);
+    TagAlias(st, dest.null_scope, dest.null_noalias);
   };
+  auto append_null_bit = [&](Val* cur_word, Val* is_null,
+                             Val* bit_off) -> Val* {
+    if (is_null == BFalse(u)) return cur_word;
+    return u.Or(cur_word, u.Shl(u.Z64(is_null), bit_off));
+  };
+  auto flush_pending_if_full = [&](Val* cur_pos, Val* bo, vector<Val*>& nw) {
+    if (nw.empty()) return;
+    BB* pre = u.b.GetInsertBlock();
+    BB* fl = u.BB(fn, "nw.flush");
+    BB* dn = u.BB(fn, "nw.cont");
+    CBr(u, u.Eq(bo, u.I64(63)), fl, dn, u.UnlikelyWeights());
+    SetIP(u, fl);
+    Val* wi = u.LShr(cur_pos, u.I64(6));
+    for (size_t k = 0; k < nw.size(); ++k)
+      store_null_word(nw[k], bindings[k], wi);
+    Br(u, dn);
+    SetIP(u, dn);
+    for (size_t k = 0; k < nw.size(); ++k)
+      nw[k] = u.Phi2(u.i64, u.I64(0), fl, nw[k], pre);
+  };
+  auto flush_pending_tail = [&](Val* out_cnt, span<Val* const> nw) {
+    if (nw.empty()) return;
+    BB* fl = u.BB(fn, "nw.tail");
+    BB* dn = u.BB(fn, "nw.done");
+    CBr(u, u.Ne(u.And(out_cnt, u.I64(63)), u.I64(0)), fl, dn);
+    SetIP(u, fl);
+    Val* wi = u.LShr(out_cnt, u.I64(6));
+    for (size_t k = 0; k < nw.size(); ++k)
+      store_null_word(nw[k], bindings[k], wi);
+    Br(u, dn);
+    SetIP(u, dn);
+  };
+  vector<Val*> unique_bitmaps;
+  auto collect_bitmaps = [&](span<const InputBinding> cols) {
+    for (const auto& c : cols) {
+      if (c.bitmap &&
+          std::ranges::find(unique_bitmaps, c.bitmap) == unique_bitmaps.end())
+        unique_bitmaps.push_back(c.bitmap);
+    }
+  };
+  if (filter) collect_bitmaps(filter_cols);
+  for (const auto& b : bindings) collect_bitmaps(b.cols);
   auto emit_loop = [&](Val* optional_rows, bool assume_nonnull,
                        const std::string& loop_tag) {
     const bool is_dense = optional_rows == nullptr;
+    const size_t nw_base = (filter ? 1U : 0U) + (sink_errors ? 1U : 0U);
+    const bool track_nw = output_count > 0;
+    // In `stage_hot` (all input bitmaps verified nullptr at entry), when every
+    // projection root is proven non-null under all-nonnull inputs, skip
+    // per-row null-word PHIs and `.w64` strip-mining and zero each output null
+    // bitmap once after `stage.ok`.
+    bool elide_hot_nulls = !filter && track_nw && assume_nonnull &&
+                           use_opt_facts && !any_call && sink_errors;
+    if (elide_hot_nulls) {
+      for (size_t i = 0; i < programs.size() && elide_hot_nulls; ++i) {
+        const LambScalar& p = *programs[i];
+        vector<Proven<bool>> all_nn(bindings[i].cols.size(),
+                                    Proven<bool>{true});
+        const StageInputGuards nn_guards{.not_null = all_nn};
+        const auto hot_opt =
+            AnalyzeLambScalar(p, {.root_true_only = false}, nn_guards);
+        auto is_proven_nn = [&](size_t id) {
+          return id < hot_opt.facts.size() &&
+                 hot_opt.facts[id].null_state == NullState::kNotNull &&
+                 hot_opt.facts[id].null_strength == FactStrength::kProven;
+        };
+        if (p.outputs.empty()) {
+          elide_hot_nulls = is_proven_nn(p.code.size() - 1);
+        } else {
+          for (uint32_t out_id : p.outputs) {
+            if (!is_proven_nn(out_id)) {
+              elide_hot_nulls = false;
+              break;
+            }
+          }
+        }
+      }
+    }
+    const bool carry_nw = track_nw && !elide_hot_nulls;
+    const size_t nw_count = carry_nw ? output_count : 0;
+    // Keep `.w64` strip-mining only for optimized, dense, call-free,
+    // error-sunk loops where Tier B LoopVectorize can turn the word into an
+    // OR-reduction; on Tier D (O0), helper-calling, early-exit, or
+    // selected-row loops a single flat loop avoids holding `blk`/`blk_end`/`wi`
+    // live across calls or inflating frame spills while remaining strictly
+    // write-only (zero bitmap RMW).
+    const bool strip_mine_nw = !filter && carry_nw && is_dense && !any_call &&
+                               sink_errors && use_opt_facts;
+    const bool flat_flush_nw = !filter && carry_nw && !strip_mine_nw;
     vector<Val*> inits;
     if (filter) inits.push_back(u.I64(0));
     if (sink_errors) inits.push_back(BFalse(u));
-    auto make_body = [&](bool bounds_checked) {
-      return [&, bounds_checked, is_dense, assume_nonnull](
-                 Val* lane, const auto& state) -> vector<Val*> {
+    auto make_body = [&](bool bounds_checked, Val* blk_base = nullptr,
+                         span<const std::pair<Val*, Val*>> blk_bm_words = {}) {
+      return [&, bounds_checked, blk_base, blk_bm_words, is_dense,
+              assume_nonnull, nw_base, carry_nw, nw_count,
+              flat_flush_nw](Val* lane, const auto& state) -> vector<Val*> {
         Val* cursor = filter ? static_cast<Val*>(state[0]) : lane;
         Val* err_acc =
             sink_errors ? static_cast<Val*>(state[filter ? 1 : 0]) : nullptr;
+        vector<Val*> cur_nw(nw_count);
+        for (size_t k = 0; k < nw_count; ++k)
+          cur_nw[k] = static_cast<Val*>(state[nw_base + k]);
         Val* physical = PhysicalRow(optional_rows, lane, in_scope_md,
                                     all_out_md, /*inbounds=*/true);
         Val* lane_dirty = BFalse(u);
@@ -6042,7 +6138,8 @@ void CodegenBuilder::EmitStage(
                     cursor, 0, /*inbounds=*/true);
         };
         vector<Checked> passing;
-        auto project = [&](Val** dirty_io, Val** err_io) {
+        auto project = [&](Val** dirty_io, Val** err_io, Val* bit_off,
+                           vector<Val*>& nw_io) {
           for (size_t i = 0; i < programs.size(); ++i) {
             const auto& out = bindings[i];
             const auto& program = *programs[i];
@@ -6052,8 +6149,9 @@ void CodegenBuilder::EmitStage(
                 links.sources.empty() ? span<const uint32_t>{}
                                       : span<const uint32_t>{links.sources[i]},
                 dirty_io, err_io, is_dense, assume_nonnull,
-                use_opt_facts ? &proj_opts[i] : nullptr);
-            auto store = [&](size_t id, const Binding& dest) {
+                use_opt_facts ? &proj_opts[i] : nullptr, blk_bm_words);
+            auto store = [&](size_t id, size_t out_idx) {
+              const Binding& dest = bindings[out_idx];
               auto result = values[id].value;
               if (LambScalar::SliceInput(program.code[id].type)) {
                 result.bits = u.b.CreatePtrToInt(result.bits, u.i64);
@@ -6075,14 +6173,16 @@ void CodegenBuilder::EmitStage(
               TagAlias(u.StoreAt(u.i64, result.bits, dest.values, cursor, 0,
                                  /*inbounds=*/true),
                        dest.val_scope, dest.val_noalias);
-              store_null_bit(result.is_null, dest.nulls, cursor,
-                             dest.null_scope, dest.null_noalias);
+              if (carry_nw) {
+                nw_io[out_idx] =
+                    append_null_bit(nw_io[out_idx], result.is_null, bit_off);
+              }
             };
             if (program.outputs.empty())
-              store(values.size() - 1, out);
+              store(values.size() - 1, i);
             else
               for (size_t j = 0; j < program.outputs.size(); ++j)
-                store(program.outputs[j], bindings[j]);
+                store(program.outputs[j], j);
           }
           if (filter) record();
           return filter ? u.b.CreateAdd(cursor, u.I64(1), "", /*HasNUW=*/true,
@@ -6091,11 +6191,19 @@ void CodegenBuilder::EmitStage(
         };
         if (!filter) {
           Val* lane_err = BFalse(u);
+          Val* bit_off = !carry_nw ? nullptr
+                                   : (blk_base ? u.Sub(lane, blk_base)
+                                               : u.And(lane, u.I64(63)));
+          vector<Val*> next_nw = cur_nw;
           (void)project(reuse ? &lane_dirty : nullptr,
-                        sink_errors ? &lane_err : nullptr);
+                        sink_errors ? &lane_err : nullptr, bit_off, next_nw);
+          if (flat_flush_nw) flush_pending_if_full(lane, bit_off, next_nw);
           finish_lane(lane_dirty);
-          if (sink_errors) return {u.Or(err_acc, lane_err)};
-          return {};
+          vector<Val*> ret;
+          ret.reserve(nw_base + nw_count);
+          if (sink_errors) ret.push_back(u.Or(err_acc, lane_err));
+          for (Val* w : next_nw) ret.push_back(w);
+          return ret;
         }
         array<SsaLane, kMaxJitCols> decoded;
         Val* invalid_code = nullptr;
@@ -6151,8 +6259,12 @@ void CodegenBuilder::EmitStage(
         SetIP(u, keep_bb);
         Val* proj_dirty = lane_dirty;
         Val* proj_err = BFalse(u);
-        auto* kept_cursor = project(reuse ? &proj_dirty : nullptr,
-                                    sink_errors ? &proj_err : nullptr);
+        Val* bo = u.And(cursor, u.I64(63));
+        vector<Val*> kept_nw = cur_nw;
+        auto* kept_cursor =
+            project(reuse ? &proj_dirty : nullptr,
+                    sink_errors ? &proj_err : nullptr, bo, kept_nw);
+        flush_pending_if_full(cursor, bo, kept_nw);
         auto* keep_end = u.b.GetInsertBlock();
         Br(u, merge_bb);
         SetIP(u, skip_bb);
@@ -6160,23 +6272,30 @@ void CodegenBuilder::EmitStage(
         SetIP(u, merge_bb);
         auto* next_cursor =
             u.Phi2(u.i64, kept_cursor, keep_end, cursor, skip_bb);
-        Val* merged_err = nullptr;
-        if (sink_errors) {
-          Val* taken_err =
-              proj_err == BFalse(u)
-                  ? BFalse(u)
-                  : u.Phi2(u.i1, proj_err, keep_end, BFalse(u), skip_bb);
-          merged_err = u.Or(err_acc, u.Or(filter_err, taken_err));
+        Val* taken_err =
+            (sink_errors && proj_err != BFalse(u))
+                ? u.Phi2(u.i1, proj_err, keep_end, BFalse(u), skip_bb)
+                : BFalse(u);
+        Val* merged_dirty =
+            (reuse && proj_dirty != lane_dirty)
+                ? u.Phi2(u.i1, proj_dirty, keep_end, lane_dirty, skip_bb)
+                : lane_dirty;
+        vector<Val*> next_nw(output_count);
+        for (size_t k = 0; k < output_count; ++k) {
+          next_nw[k] =
+              kept_nw[k] == cur_nw[k]
+                  ? cur_nw[k]
+                  : u.Phi2(u.i64, kept_nw[k], keep_end, cur_nw[k], skip_bb);
         }
-        if (reuse) {
-          Val* merged_dirty =
-              proj_dirty == lane_dirty
-                  ? lane_dirty
-                  : u.Phi2(u.i1, proj_dirty, keep_end, lane_dirty, skip_bb);
-          finish_lane(merged_dirty);
-        }
-        if (sink_errors) return {next_cursor, merged_err};
-        return {next_cursor};
+        Val* merged_err =
+            sink_errors ? u.Or(err_acc, u.Or(filter_err, taken_err)) : nullptr;
+        if (reuse) finish_lane(merged_dirty);
+        vector<Val*> ret;
+        ret.reserve(nw_base + output_count);
+        ret.push_back(next_cursor);
+        if (sink_errors) ret.push_back(merged_err);
+        for (Val* w : next_nw) ret.push_back(w);
+        return ret;
       };
     };
     vector<Val*> end;
@@ -6222,10 +6341,78 @@ void CodegenBuilder::EmitStage(
       end = u.ForLoop(fn, body_end, count_arg, u.I64(1), cur, nullptr,
                       "packed.tail", make_body(/*bounds_checked=*/true),
                       /*nuw_step=*/true);
+    } else if (strip_mine_nw) {
+      // Strip-mine full 64-row blocks (constant inner trip count 64, peeling
+      // the <64 tail outside) and hoist each input null-bitmap word once per
+      // 64 rows so Tier B LV avoids per-block epilogue loops and masked
+      // gathers of the same bitmap word.
+      auto load_blk_bm_words = [&](Val* wi) {
+        vector<std::pair<Val*, Val*>> words;
+        if (assume_nonnull) return words;
+        words.reserve(unique_bitmaps.size());
+        for (Val* bm : unique_bitmaps) {
+          Val* w = u.IfElse(
+              u.b.CreateIsNull(bm), "bm.w", [&] { return u.I64(0); },
+              [&] { return load_in(u.i64, bm, wi, /*inbounds=*/true); });
+          words.emplace_back(bm, w);
+        }
+        return words;
+      };
+      Val* full_end = u.And(count_arg, u.I64(~uint64_t{63}));
+      auto full_res = u.ForLoop(
+          fn, u.I64(0), full_end, u.I64(64), inits, nullptr, loop_tag + ".w64",
+          [&](Val* blk, const auto& ost) -> vector<Val*> {
+            Val* wi = u.LShr(blk, u.I64(6));
+            const auto bm_words = load_blk_bm_words(wi);
+            Val* blk_end = u.b.CreateAdd(blk, u.I64(64), "", /*HasNUW=*/true,
+                                         /*HasNSW=*/false);
+            vector<Val*> inner_inits;
+            inner_inits.reserve(nw_base + output_count);
+            if (sink_errors) inner_inits.push_back(ost[0]);
+            for (size_t k = 0; k < output_count; ++k)
+              inner_inits.push_back(u.I64(0));
+            auto inner_end = u.ForLoop(
+                fn, blk, blk_end, u.I64(1), inner_inits, nullptr, loop_tag,
+                make_body(/*bounds_checked=*/true, blk, bm_words),
+                /*nuw_step=*/true);
+            for (size_t k = 0; k < output_count; ++k)
+              store_null_word(inner_end[nw_base + k], bindings[k], wi);
+            if (sink_errors) return {inner_end[0]};
+            return {};
+          },
+          /*nuw_step=*/true);
+      BB* pre_tail = u.b.GetInsertBlock();
+      BB* tail_bb = u.BB(fn, loop_tag + ".tail");
+      BB* done_bb = u.BB(fn, loop_tag + ".done");
+      CBr(u, u.Ult(full_end, count_arg), tail_bb, done_bb);
+      SetIP(u, tail_bb);
+      Val* tail_wi = u.LShr(full_end, u.I64(6));
+      const auto tail_bm_words = load_blk_bm_words(tail_wi);
+      vector<Val*> tail_inits;
+      tail_inits.reserve(nw_base + output_count);
+      if (sink_errors) tail_inits.push_back(full_res[0]);
+      for (size_t k = 0; k < output_count; ++k) tail_inits.push_back(u.I64(0));
+      auto tail_end =
+          u.ForLoop(fn, full_end, count_arg, u.I64(1), tail_inits, nullptr,
+                    loop_tag + ".t",
+                    make_body(/*bounds_checked=*/true, full_end, tail_bm_words),
+                    /*nuw_step=*/true, /*disable_vec_unroll=*/true);
+      for (size_t k = 0; k < output_count; ++k)
+        store_null_word(tail_end[nw_base + k], bindings[k], tail_wi);
+      BB* tail_exit = u.b.GetInsertBlock();
+      Br(u, done_bb);
+      SetIP(u, done_bb);
+      if (sink_errors) {
+        end = {u.Phi2(u.i1, tail_end[0], tail_exit, full_res[0], pre_tail)};
+      }
     } else {
+      for (size_t k = 0; k < nw_count; ++k) inits.push_back(u.I64(0));
+      // Keep the selected-row gather fallback (`stage_gen`) scalar so Tier B
+      // does not emit a bloated gather-vectorized loop + epilogue in the same
+      // function frame as the dense fast path.
       end = u.ForLoop(fn, u.I64(0), count_arg, u.I64(1), inits, nullptr,
                       loop_tag, make_body(/*bounds_checked=*/true),
-                      /*nuw_step=*/true);
+                      /*nuw_step=*/true, /*disable_vec_unroll=*/!is_dense);
     }
     Val* out_count = filter ? end[0] : count_arg;
     if (sink_errors) {
@@ -6234,21 +6421,24 @@ void CodegenBuilder::EmitStage(
       CBr(u, end_err, overflow, ok, u.UnlikelyWeights());
       SetIP(u, ok);
     }
+    if (elide_hot_nulls) {
+      // Overflow- and zero-safe ceil(count_arg / 64) * 8.
+      Val* nwords = u.Add(u.LShr(count_arg, u.I64(6)),
+                          u.Z64(u.Ne(u.And(count_arg, u.I64(63)), u.I64(0))));
+      Val* null_bytes = u.Shl(nwords, u.I64(3));
+      for (size_t k = 0; k < output_count; ++k) {
+        auto* ms = u.b.CreateMemSet(bindings[k].nulls, I8(u, 0), null_bytes,
+                                    llvm::MaybeAlign(alignof(uint64_t)));
+        TagAlias(ms, bindings[k].null_scope, bindings[k].null_noalias);
+      }
+    } else if ((filter && track_nw) || flat_flush_nw) {
+      flush_pending_tail(out_count, span<Val* const>(end).subspan(nw_base));
+    }
     Ret(u, out_count);
   };
   constexpr size_t kMaxVersionedStageInsts = 64;
   size_t total_stage_insts = filter ? filter->code.size() : 0;
   for (const auto* p : programs) total_stage_insts += p->code.size();
-  vector<Val*> unique_bitmaps;
-  auto collect_bitmaps = [&](span<const InputBinding> cols) {
-    for (const auto& c : cols) {
-      if (c.bitmap &&
-          std::ranges::find(unique_bitmaps, c.bitmap) == unique_bitmaps.end())
-        unique_bitmaps.push_back(c.bitmap);
-    }
-  };
-  if (filter) collect_bitmaps(filter_cols);
-  for (const auto& b : bindings) collect_bitmaps(b.cols);
   const bool enable_hot_version = !packed && sink_errors && !any_call &&
                                   !unique_bitmaps.empty() &&
                                   total_stage_insts <= kMaxVersionedStageInsts;
@@ -6326,37 +6516,9 @@ void CodegenBuilder::EmitStage(
       auto* st = u.b.CreateStore(vec, p);
       st->setAlignment(llvm::Align(alignof(int64_t)));
     };
-    auto store_vec_null = [&](Val* vnull, Val* base, Val* idx,
-                              llvm::MDNode* scope, llvm::MDNode* noalias) {
-      Val* bits_w =
-          u.b.CreateZExt(u.b.CreateBitCast(vnull, mask_int_ty), u.i64);
-      Val* wi = u.LShr(idx, u.I64(6));
-      Val* bo = u.And(idx, u.I64(63));
-      Val* mask_w = u.I64((uint64_t{1} << W) - 1U);
-      Val* p_lo = u.b.CreateInBoundsGEP(u.i64, base, wi);
-      Val* cur_lo = u.IfElse(
-          u.Eq(bo, u.I64(0)), "vn.z", [&]() -> Val* { return u.I64(0); },
-          [&]() -> Val* {
-            auto* ld = u.Load(u.i64, p_lo);
-            TagAlias(ld, scope, noalias);
-            return ld;
-          });
-      Val* next_lo =
-          u.Or(u.And(cur_lo, u.Not(u.Shl(mask_w, bo))), u.Shl(bits_w, bo));
-      auto* st_lo = u.b.CreateStore(next_lo, p_lo);
-      st_lo->setAlignment(llvm::Align(alignof(uint64_t)));
-      TagAlias(st_lo, scope, noalias);
-      BB* hi_bb = u.BB(fn, "vn.hi");
-      BB* dn_bb = u.BB(fn, "vn.dn");
-      CBr(u, u.b.CreateICmpUGT(bo, u.I64(64U - W)), hi_bb, dn_bb);
-      SetIP(u, hi_bb);
-      Val* rem = u.Sub(u.I64(64), bo);
-      Val* p_hi = u.b.CreateInBoundsGEP(u.i64, base, u.Add(wi, u.I64(1)));
-      auto* st_hi = u.b.CreateStore(u.LShr(bits_w, rem), p_hi);
-      st_hi->setAlignment(llvm::Align(alignof(uint64_t)));
-      TagAlias(st_hi, scope, noalias);
-      Br(u, dn_bb);
-      SetIP(u, dn_bb);
+    auto append_vec_null = [&](Val* cur_word, Val* vnull, Val* off) -> Val* {
+      if (vnull == vi1(false)) return cur_word;
+      return u.Or(cur_word, u.Shl(pack_mask(vnull), off));
     };
     auto store_vec_rows = [&](Val* cursor, Val* lane_base) {
       llvm::SmallVector<llvm::Constant*, 8> idx_elems;
@@ -7048,8 +7210,8 @@ void CodegenBuilder::EmitStage(
       *replay_out = u.b.CreateOr(*replay_out, replay_v);
       return vals;
     };
-    auto project_scalar_one = [&](Val* lane, Val* cur_pos,
-                                  bool assume_nn) -> Val* {
+    auto project_scalar_one = [&](Val* lane, Val* cur_pos, bool assume_nn,
+                                  Val* bit_off, vector<Val*>& nw_io) -> Val* {
       Val* lane_err = BFalse(u);
       for (size_t i = 0; i < programs.size(); ++i) {
         const auto& out = bindings[i];
@@ -7059,27 +7221,29 @@ void CodegenBuilder::EmitStage(
             lane, precomputed[i], {}, nullptr, nullptr, {}, {}, nullptr,
             &lane_err, /*dense_inbounds=*/true, assume_nn,
             use_opt_facts ? &proj_opts[i] : nullptr);
-        auto st_one = [&](size_t id, const Binding& dest) {
+        auto st_one = [&](size_t id, size_t out_idx) {
+          const Binding& dest = bindings[out_idx];
           auto res = values[id].value;
           TagAlias(u.StoreAt(u.i64, res.bits, dest.values, cur_pos, 0,
                              /*inbounds=*/true),
                    dest.val_scope, dest.val_noalias);
-          store_null_bit(res.is_null, dest.nulls, cur_pos, dest.null_scope,
-                         dest.null_noalias);
+          nw_io[out_idx] =
+              append_null_bit(nw_io[out_idx], res.is_null, bit_off);
         };
         if (program.outputs.empty())
-          st_one(values.size() - 1, out);
+          st_one(values.size() - 1, i);
         else
           for (size_t j = 0; j < program.outputs.size(); ++j)
-            st_one(program.outputs[j], bindings[j]);
+            st_one(program.outputs[j], j);
       }
       if (filter)
         u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), logical_rows_arg,
                   cur_pos, 0, /*inbounds=*/true);
       return lane_err;
     };
-    auto emit_cttz_loop = [&](Val* init_w, Val* blk_base, Val* init_cur,
-                              bool emit_proj) -> std::pair<Val*, Val*> {
+    auto emit_cttz_loop =
+        [&](Val* init_w, Val* blk_base, Val* init_cur, bool emit_proj,
+            span<Val* const> init_nw) -> std::tuple<Val*, Val*, vector<Val*>> {
       BB* pre = u.b.GetInsertBlock();
       BB* hdr = u.BB(fn, "l10.h");
       BB* body = u.BB(fn, "l10.b");
@@ -7092,6 +7256,18 @@ void CodegenBuilder::EmitStage(
       w_phi->addIncoming(init_w, pre);
       cur_phi->addIncoming(init_cur, pre);
       err_phi->addIncoming(BFalse(u), pre);
+      vector<Phi*> nw_phis;
+      vector<Val*> nw_out;
+      if (emit_proj) {
+        nw_phis.reserve(init_nw.size());
+        nw_out.reserve(init_nw.size());
+        for (Val* w : init_nw) {
+          auto* p = u.b.CreatePHI(u.i64, 2, "l10.nw");
+          p->addIncoming(w, pre);
+          nw_phis.push_back(p);
+          nw_out.push_back(p);
+        }
+      }
       // Guard cttz(w, is_zero_undef=true) so w == 0 never invokes cttz(0).
       CBr(u, u.Ne(w_phi, u.I64(0)), body, done);
       SetIP(u, body);
@@ -7099,8 +7275,13 @@ void CodegenBuilder::EmitStage(
                                 {w_phi, u.b.getTrue()});
       Val* lane = u.b.CreateAdd(blk_base, bit, "", /*HasNUW=*/true, false);
       Val* step_err = BFalse(u);
+      vector<Val*> step_nw;
       if (emit_proj) {
-        step_err = project_scalar_one(lane, cur_phi, /*assume_nn=*/false);
+        step_nw.assign(nw_out.begin(), nw_out.end());
+        Val* bo = u.And(cur_phi, u.I64(63));
+        step_err =
+            project_scalar_one(lane, cur_phi, /*assume_nn=*/false, bo, step_nw);
+        flush_pending_if_full(cur_phi, bo, step_nw);
       } else {
         u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), logical_rows_arg,
                   cur_phi, 0, /*inbounds=*/true);
@@ -7112,9 +7293,11 @@ void CodegenBuilder::EmitStage(
       w_phi->addIncoming(next_w, latch);
       cur_phi->addIncoming(next_cur, latch);
       err_phi->addIncoming(next_err, latch);
+      for (size_t k = 0; k < nw_phis.size(); ++k)
+        nw_phis[k]->addIncoming(step_nw[k], latch);
       Br(u, hdr);
       SetIP(u, done);
-      return {cur_phi, err_phi};
+      return {cur_phi, err_phi, std::move(nw_out)};
     };
 
     // Main 64-row Word64MaskSkip block loop (single post-loop error exit).
@@ -7138,37 +7321,52 @@ void CodegenBuilder::EmitStage(
             u.b.CreateOrReduce(s[off + 4]),  u.b.CreateOrReduce(s[off + 5]),
         };
       };
-      auto merge_k5b = [&](const K5bWindowState& a, const K5bWindowState& b) {
-        return K5bWindowState{
-            u.b.CreateAdd(a.l0, b.l0),  u.b.CreateAdd(a.l1, b.l1),
-            u.b.CreateAdd(a.l2, b.l2),  u.b.CreateOr(a.seen, b.seen),
-            u.b.CreateOr(a.nnz, b.nnz), u.b.CreateOr(a.oow, b.oow)};
-      };
       auto scalar_one_k5b = [&](Val* lane, const K5bWindowState& ks)
           -> std::tuple<Val*, Val*, K5bWindowState> {
-        Val* fe = BFalse(u);
-        Val* keep = BTrue(u);
-        if (filter) {
-          auto fv =
-              evaluate(*filter, filter_cols, filter_literals, filter_derived,
-                       filter_num_lit_slots, lane, filter_cache, {}, nullptr,
-                       nullptr, {}, {}, nullptr, &fe, true, false,
-                       use_opt_facts ? &filter_opt : nullptr);
-          const auto& t = fv.back().value;
-          keep = u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0)));
+        auto eval_proj = [&]() -> std::pair<Val*, K5bWindowState> {
+          Val* pe = BFalse(u);
+          const auto& out = bindings[0];
+          const auto& prog = *programs[0];
+          auto ev = evaluate(prog, out.cols, out.literals, out.derived,
+                             out.num_lit_slots, lane, precomputed[0], {},
+                             nullptr, nullptr, {}, {}, nullptr, &pe, true,
+                             false, use_opt_facts ? &proj_opts[0] : nullptr);
+          const auto& res = ev.back().value;
+          return {pe, EmitK5bWindow3Step(u, 1, res.bits, u.Not(res.is_null),
+                                         fused_w0_arg, ks)};
+        };
+        if (!filter) {
+          auto [pe, next_ks] = eval_proj();
+          return {u.I64(1), pe, next_ks};
         }
-        Val* pe = BFalse(u);
-        const auto& out = bindings[0];
-        const auto& prog = *programs[0];
-        auto ev = evaluate(prog, out.cols, out.literals, out.derived,
-                           out.num_lit_slots, lane, precomputed[0], {}, nullptr,
-                           nullptr, {}, {}, nullptr, &pe, true, false,
-                           use_opt_facts ? &proj_opts[0] : nullptr);
-        const auto& res = ev.back().value;
-        Val* valid = u.And(keep, u.Not(res.is_null));
-        Val* next_err = u.Or(fe, u.And(keep, pe));
-        return {u.Z64(keep), next_err,
-                EmitK5bWindow3Step(u, 1, res.bits, valid, fused_w0_arg, ks)};
+        Val* fe = BFalse(u);
+        auto fv =
+            evaluate(*filter, filter_cols, filter_literals, filter_derived,
+                     filter_num_lit_slots, lane, filter_cache, {}, nullptr,
+                     nullptr, {}, {}, nullptr, &fe, true, false,
+                     use_opt_facts ? &filter_opt : nullptr);
+        const auto& t = fv.back().value;
+        Val* keep =
+            u.And(u.Not(fe), u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0))));
+        BB* pre_bb = u.b.GetInsertBlock();
+        BB* keep_bb = u.BB(fn, "k5b.keep");
+        BB* merge_bb = u.BB(fn, "k5b.m");
+        CBr(u, keep, keep_bb, merge_bb);
+        SetIP(u, keep_bb);
+        auto [pe, k_next] = eval_proj();
+        BB* keep_end = u.b.GetInsertBlock();
+        Br(u, merge_bb);
+        SetIP(u, merge_bb);
+        Val* taken_pe = u.Phi2(u.i1, pe, keep_end, BFalse(u), pre_bb);
+        K5bWindowState merged{
+            u.Phi2(u.i64, k_next.l0, keep_end, ks.l0, pre_bb),
+            u.Phi2(u.i64, k_next.l1, keep_end, ks.l1, pre_bb),
+            u.Phi2(u.i64, k_next.l2, keep_end, ks.l2, pre_bb),
+            u.Phi2(u.i1, k_next.seen, keep_end, ks.seen, pre_bb),
+            u.Phi2(u.i1, k_next.nnz, keep_end, ks.nnz, pre_bb),
+            u.Phi2(u.i1, k_next.oow, keep_end, ks.oow, pre_bb),
+        };
+        return {u.Z64(keep), u.Or(fe, taken_pe), merged};
       };
       auto fold_scalar_lane0 = [&](const K5bWindowState& kst, Val* l0, Val* l1,
                                    Val* l2, Val* s, Val* n, Val* o) {
@@ -7208,8 +7406,13 @@ void CodegenBuilder::EmitStage(
                       u.I64(ExactF64Sum::kWindowMaxRows));
             Val* tile_end =
                 u.b.CreateAdd(tile_start, tile_len, "", true, false);
+            // L17: peel the <64-row tail outside simd.w64 and keep <W x i64>
+            // K5b accumulators unreduced until tile end (tile_len <= 1024).
+            Val* tile_full_end =
+                u.b.CreateAdd(tile_start, u.And(tile_len, u.I64(~uint64_t{63})),
+                              "", true, false);
             auto blk_res = u.ForLoop(
-                fn, tile_start, tile_end, u.I64(64),
+                fn, tile_start, tile_full_end, u.I64(64),
                 {u.I64(0), BFalse(u), z_k5b.l0, z_k5b.l1, z_k5b.l2, z_k5b.seen,
                  z_k5b.nnz, z_k5b.oow},
                 nullptr, "simd.w64",
@@ -7217,22 +7420,18 @@ void CodegenBuilder::EmitStage(
                   Val* mcnt = st[0];
                   Val* err_acc = st[1];
                   K5bWindowState kst{st[2], st[3], st[4], st[5], st[6], st[7]};
-                  Val* rem = u.Sub(tile_end, blk);
-                  Val* blk_len = u.Sel(u.Ult(rem, u.I64(64)), rem, u.I64(64));
                   Val* word_idx = u.LShr(blk, u.I64(6));
-                  Val* is_full = u.Eq(blk_len, u.I64(64));
-                  Val* vec_end = u.And(blk_len, u.I64(~uint64_t{W - 1U}));
                   std::unordered_map<Val*, Val*> bm_words;
                   for (Val* bm : unique_bitmaps) {
                     bm_words.emplace(bm, load_bm_word(bm, word_idx));
                   }
-                  auto run_expr_vec =
-                      [&](Val* lim,
-                          bool all_nn) -> std::pair<Val*, K5bWindowState> {
+                  auto run_expr_vec = [&](Val* lim, bool all_nn,
+                                          const K5bWindowState& init_ks)
+                      -> std::pair<Val*, K5bWindowState> {
                     auto pv = u.ForLoop(
                         fn, u.I64(0), lim, u.I64(W),
-                        {vi1(false), vi1(false), z_k5b.l0, z_k5b.l1, z_k5b.l2,
-                         z_k5b.seen, z_k5b.nnz, z_k5b.oow},
+                        {vi1(false), vi1(false), init_ks.l0, init_ks.l1,
+                         init_ks.l2, init_ks.seen, init_ks.nnz, init_ks.oow},
                         nullptr, all_nn ? "simd.prj" : "simd.warm",
                         [&](Val* off, const auto& ps) -> vector<Val*> {
                           Val* verr = ps[0];
@@ -7257,36 +7456,18 @@ void CodegenBuilder::EmitStage(
                             {pv[2], pv[3], pv[4], pv[5], pv[6], pv[7]}};
                   };
                   if (!filter) {
-                    auto [verr, nks] = run_expr_vec(vec_end, false);
-                    auto red = reduce_k5b(
-                        {nks.l0, nks.l1, nks.l2, nks.seen, nks.nnz, nks.oow},
-                        0);
-                    auto pt = u.ForLoop(
-                        fn, vec_end, blk_len, u.I64(1),
-                        {verr, red.l0, red.l1, red.l2, red.seen, red.nnz,
-                         red.oow},
-                        nullptr, "simd.warm.t",
-                        [&](Val* off, const auto& ps) -> vector<Val*> {
-                          Val* lane = u.b.CreateAdd(blk, off, "", true, false);
-                          auto [_, se, sks] = scalar_one_k5b(
-                              lane, {ps[1], ps[2], ps[3], ps[4], ps[5], ps[6]});
-                          return {u.Or(ps[0], se), sks.l0,  sks.l1, sks.l2,
-                                  sks.seen,        sks.nnz, sks.oow};
-                        },
-                        /*nuw_step=*/true);
-                    auto mks = fold_scalar_lane0(kst, pt[1], pt[2], pt[3],
-                                                 pt[4], pt[5], pt[6]);
-                    return {u.b.CreateAdd(mcnt, blk_len, "", true, false),
-                            u.Or(err_acc, pt[0]),
-                            mks.l0,
-                            mks.l1,
-                            mks.l2,
-                            mks.seen,
-                            mks.nnz,
-                            mks.oow};
+                    auto [verr, nks] = run_expr_vec(u.I64(64), false, kst);
+                    return {u.b.CreateAdd(mcnt, u.I64(64), "", true, false),
+                            u.Or(err_acc, verr),
+                            nks.l0,
+                            nks.l1,
+                            nks.l2,
+                            nks.seen,
+                            nks.nnz,
+                            nks.oow};
                   }
                   auto f_vec = u.ForLoop(
-                      fn, u.I64(0), vec_end, u.I64(W),
+                      fn, u.I64(0), u.I64(64), u.I64(W),
                       {u.I64(0), vi1(false), vi1(false)}, nullptr, "simd.flt",
                       [&](Val* off, const auto& fs) -> vector<Val*> {
                         Val* verr = fs[1];
@@ -7307,26 +7488,7 @@ void CodegenBuilder::EmitStage(
                       /*nuw_step=*/true);
                   Val* f_err = u.Or(u.b.CreateOrReduce(f_vec[1]),
                                     u.b.CreateOrReduce(f_vec[2]));
-                  auto f_tail = u.ForLoop(
-                      fn, vec_end, blk_len, u.I64(1), {f_vec[0], f_err},
-                      nullptr, "simd.flt.t",
-                      [&](Val* off, const auto& ts2) -> vector<Val*> {
-                        Val* te = BFalse(u);
-                        auto vals =
-                            evaluate(*filter, filter_cols, filter_literals,
-                                     filter_derived, filter_num_lit_slots,
-                                     u.b.CreateAdd(blk, off, "", true, false),
-                                     filter_cache, {}, nullptr, nullptr, {}, {},
-                                     nullptr, &te, true, false,
-                                     use_opt_facts ? &filter_opt : nullptr);
-                        const auto& t = vals.back().value;
-                        Val* keep =
-                            u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0)));
-                        return {u.Or(ts2[0], u.Shl(u.Z64(keep), off)),
-                                u.Or(ts2[1], te)};
-                      },
-                      /*nuw_step=*/true);
-                  Val* pass_word = u.Sel(f_tail[1], u.I64(0), f_tail[0]);
+                  Val* pass_word = u.Sel(f_err, u.I64(0), f_vec[0]);
                   BB* skip_bb = u.BB(fn, "l10.skip");
                   BB* non0_bb = u.BB(fn, "l10.non0");
                   BB* all_bb = u.BB(fn, "l10.all");
@@ -7336,11 +7498,9 @@ void CodegenBuilder::EmitStage(
                   SetIP(u, skip_bb);
                   Br(u, join_bb);
                   SetIP(u, non0_bb);
-                  CBr(u, u.And(is_full, u.Eq(pass_word, u.I64(~uint64_t{0}))),
-                      all_bb, mix_bb);
+                  CBr(u, u.Eq(pass_word, u.I64(~uint64_t{0})), all_bb, mix_bb);
                   SetIP(u, all_bb);
-                  auto [all_err, all_ks] = run_expr_vec(u.I64(64), false);
-                  auto all_m = merge_k5b(kst, all_ks);
+                  auto [all_err, all_m] = run_expr_vec(u.I64(64), false, kst);
                   Val* all_cnt =
                       u.b.CreateAdd(mcnt, u.I64(64), "", true, false);
                   BB* all_end = u.b.GetInsertBlock();
@@ -7412,19 +7572,38 @@ void CodegenBuilder::EmitStage(
                   Val* js = mk_phi(v1, kst.seen, all_m.seen, mix_ks.seen);
                   Val* jn = mk_phi(v1, kst.nnz, all_m.nnz, mix_ks.nnz);
                   Val* jo = mk_phi(v1, kst.oow, all_m.oow, mix_ks.oow);
-                  return {jc,  u.Or(err_acc, u.Or(f_tail[1], je)),
-                          jl0, jl1,
-                          jl2, js,
-                          jn,  jo};
+                  return {
+                      jc, u.Or(err_acc, u.Or(f_err, je)), jl0, jl1, jl2, js, jn,
+                      jo};
                 },
-                /*nuw_step=*/false);
+                /*nuw_step=*/true);
+            auto red = reduce_k5b(blk_res, 2);
+            auto tail_res = u.ForLoop(
+                fn, tile_full_end, tile_end, u.I64(1),
+                {blk_res[0], blk_res[1], red.l0, red.l1, red.l2, red.seen,
+                 red.nnz, red.oow},
+                nullptr, "k5b.tail",
+                [&](Val* lane, const auto& ps) -> vector<Val*> {
+                  auto [km, se, sks] = scalar_one_k5b(
+                      lane, {ps[2], ps[3], ps[4], ps[5], ps[6], ps[7]});
+                  return {u.b.CreateAdd(ps[0], km, "", true, false),
+                          u.Or(ps[1], se),
+                          sks.l0,
+                          sks.l1,
+                          sks.l2,
+                          sks.seen,
+                          sks.nnz,
+                          sks.oow};
+                },
+                /*nuw_step=*/true);
             // Never commit a failing tile; return UINT64_MAX for replay.
             BB* commit_bb = u.BB(fn, "k5b.chk_ok");
-            CBr(u, blk_res[1], overflow, commit_bb, u.UnlikelyWeights());
+            CBr(u, tail_res[1], overflow, commit_bb, u.UnlikelyWeights());
             SetIP(u, commit_bb);
-            auto red = reduce_k5b(blk_res, 2);
+            const K5bWindowState tile_ks{tail_res[2], tail_res[3], tail_res[4],
+                                         tail_res[5], tail_res[6], tail_res[7]};
             EmitK5bWindow3Commit(
-                u, fn, fused_dst_arg, fused_w0_arg, red, overflow,
+                u, fn, fused_dst_arg, fused_w0_arg, tile_ks, overflow,
                 fused_exact_mem, [&] {
                   u.ForLoop(
                       fn, tile_start, tile_end, u.I64(1), {}, nullptr,
@@ -7465,25 +7644,28 @@ void CodegenBuilder::EmitStage(
                       },
                       /*nuw_step=*/true);
                 });
-            return {u.b.CreateAdd(ts[0], blk_res[0], "", true, false)};
+            return {u.b.CreateAdd(ts[0], tail_res[0], "", true, false)};
           },
           /*nuw_step=*/false);
       Ret(u, tile_end_res[0]);
       return;
     }
+    // L17 + C9: run full 64-row blocks in simd.w64 with zero inner tail loops
+    // and register-accumulated u64 output null words, then peel the <64 tail
+    // once outside simd.w64.
+    Val* full_end = u.And(count_arg, u.I64(~uint64_t{63}));
     vector<Val*> inits;
     if (filter) inits.push_back(u.I64(0));
     inits.push_back(BFalse(u));
+    if (filter) {
+      for (size_t k = 0; k < output_count; ++k) inits.push_back(u.I64(0));
+    }
     auto end = u.ForLoop(
-        fn, u.I64(0), count_arg, u.I64(64), inits, nullptr, "simd.w64",
+        fn, u.I64(0), full_end, u.I64(64), inits, nullptr, "simd.w64",
         [&](Val* blk, const auto& st) -> vector<Val*> {
           Val* cursor = filter ? static_cast<Val*>(st[0]) : blk;
           Val* err_acc = st[filter ? 1 : 0];
-          Val* rem = u.Sub(count_arg, blk);
-          Val* blk_len = u.Sel(u.Ult(rem, u.I64(64)), rem, u.I64(64));
           Val* word_idx = u.LShr(blk, u.I64(6));
-          Val* is_full = u.Eq(blk_len, u.I64(64));
-          Val* vec_end = u.And(blk_len, u.I64(~uint64_t{W - 1U}));
           std::unordered_map<Val*, Val*> bm_words;
           Val* null_or = u.I64(0);
           for (Val* bm : unique_bitmaps) {
@@ -7493,7 +7675,7 @@ void CodegenBuilder::EmitStage(
           }
           if (filter) {
             auto f_vec = u.ForLoop(
-                fn, u.I64(0), vec_end, u.I64(W),
+                fn, u.I64(0), u.I64(64), u.I64(W),
                 {u.I64(0), vi1(false), vi1(false)}, nullptr, "simd.flt",
                 [&](Val* off, const auto& fs) -> vector<Val*> {
                   Val* verr = fs[1];
@@ -7512,29 +7694,14 @@ void CodegenBuilder::EmitStage(
                 /*nuw_step=*/true);
             Val* f_err = u.Or(u.b.CreateOrReduce(f_vec[1]),
                               u.b.CreateOrReduce(f_vec[2]));
-            auto f_tail = u.ForLoop(
-                fn, vec_end, blk_len, u.I64(1), {f_vec[0], f_err}, nullptr,
-                "simd.flt.t",
-                [&](Val* off, const auto& ts) -> vector<Val*> {
-                  Val* te = BFalse(u);
-                  auto vals = evaluate(*filter, filter_cols, filter_literals,
-                                       filter_derived, filter_num_lit_slots,
-                                       u.b.CreateAdd(blk, off, "", true, false),
-                                       filter_cache, {}, nullptr, nullptr, {},
-                                       {}, nullptr, &te, true, false,
-                                       use_opt_facts ? &filter_opt : nullptr);
-                  const auto& t = vals.back().value;
-                  Val* keep = u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0)));
-                  Val* next_w = u.Or(ts[0], u.Shl(u.Z64(keep), off));
-                  return {next_w, u.Or(ts[1], te)};
-                },
-                /*nuw_step=*/true);
-            Val* pass_word = u.Sel(f_tail[1], u.I64(0), f_tail[0]);
+            Val* pass_word = u.Sel(f_err, u.I64(0), f_vec[0]);
             if (programs.empty()) {
-              auto [next_cur, _] = emit_cttz_loop(pass_word, blk, cursor,
-                                                  /*emit_proj=*/false);
-              return {next_cur, u.Or(err_acc, f_tail[1])};
+              auto [next_cur, _, _nw] = emit_cttz_loop(pass_word, blk, cursor,
+                                                       /*emit_proj=*/false, {});
+              return {next_cur, u.Or(err_acc, f_err)};
             }
+            vector<Val*> pending(output_count);
+            for (size_t k = 0; k < output_count; ++k) pending[k] = st[2 + k];
             // L10 Word64MaskSkip: skip all 64 projection rows when 0, run
             // dense <W x T> SIMD when ~0ULL, else sparse cttz loop.
             BB* skip_bb = u.BB(fn, "l10.skip");
@@ -7546,15 +7713,23 @@ void CodegenBuilder::EmitStage(
             SetIP(u, skip_bb);
             Br(u, join_bb);
             SetIP(u, non0_bb);
-            CBr(u, u.And(is_full, u.Eq(pass_word, u.I64(~uint64_t{0}))), all_bb,
-                mix_bb);
+            CBr(u, u.Eq(pass_word, u.I64(~uint64_t{0})), all_bb, mix_bb);
             SetIP(u, all_bb);
+            vector<Val*> pv_inits;
+            pv_inits.reserve(2 + output_count);
+            pv_inits.push_back(vi1(false));
+            pv_inits.push_back(vi1(false));
+            for (size_t k = 0; k < output_count; ++k)
+              pv_inits.push_back(u.I64(0));
             auto pv = u.ForLoop(
-                fn, u.I64(0), u.I64(64), u.I64(W), {vi1(false), vi1(false)},
-                nullptr, "simd.prj",
+                fn, u.I64(0), u.I64(64), u.I64(W), pv_inits, nullptr,
+                "simd.prj",
                 [&](Val* off, const auto& ps) -> vector<Val*> {
                   Val* verr = ps[0];
                   Val* vrep = ps[1];
+                  vector<Val*> blk_nw(output_count);
+                  for (size_t k = 0; k < output_count; ++k)
+                    blk_nw[k] = ps[2 + k];
                   Val* lane_base = u.b.CreateAdd(blk, off, "", true, false);
                   Val* cur_base = u.b.CreateAdd(cursor, off, "", true, false);
                   for (size_t i = 0; i < programs.size(); ++i) {
@@ -7564,30 +7739,46 @@ void CodegenBuilder::EmitStage(
                         prog, out.cols, out.literals, out.derived, bm_words,
                         lane_base, off, /*all_nn=*/false, &verr, &vrep,
                         use_opt_facts ? &proj_opts[i] : nullptr);
-                    auto sv = [&](size_t id, const Binding& dest) {
-                      store_vec_i64(vals[id].value.bits, dest.values, cur_base);
-                      store_vec_null(vals[id].value.is_null, dest.nulls,
-                                     cur_base, dest.null_scope,
-                                     dest.null_noalias);
+                    auto sv = [&](size_t id, size_t out_idx) {
+                      store_vec_i64(vals[id].value.bits,
+                                    bindings[out_idx].values, cur_base);
+                      blk_nw[out_idx] = append_vec_null(
+                          blk_nw[out_idx], vals[id].value.is_null, off);
                     };
                     if (prog.outputs.empty())
-                      sv(vals.size() - 1, out);
+                      sv(vals.size() - 1, i);
                     else
                       for (size_t j = 0; j < prog.outputs.size(); ++j)
-                        sv(prog.outputs[j], bindings[j]);
+                        sv(prog.outputs[j], j);
                   }
                   store_vec_rows(cur_base, lane_base);
-                  return {verr, vrep};
+                  vector<Val*> ret;
+                  ret.reserve(2 + output_count);
+                  ret.push_back(verr);
+                  ret.push_back(vrep);
+                  for (Val* w : blk_nw) ret.push_back(w);
+                  return ret;
                 },
                 /*nuw_step=*/true);
+            Val* wi = u.LShr(cursor, u.I64(6));
+            Val* bo = u.And(cursor, u.I64(63));
+            Val* bo_zero = u.Eq(bo, u.I64(0));
+            // Mask shift count by 63 so bo == 0 never produces a poison lshr.
+            Val* rsh = u.And(u.Sub(u.I64(64), bo), u.I64(63));
+            vector<Val*> all_nw(output_count);
+            for (size_t k = 0; k < output_count; ++k) {
+              Val* bw = pv[2 + k];
+              store_null_word(u.Or(pending[k], u.Shl(bw, bo)), bindings[k], wi);
+              all_nw[k] = u.Sel(bo_zero, u.I64(0), u.LShr(bw, rsh));
+            }
             Val* all_cur = u.b.CreateAdd(cursor, u.I64(64), "", true, false);
             Val* all_err =
                 u.Or(u.b.CreateOrReduce(pv[0]), u.b.CreateOrReduce(pv[1]));
             BB* all_end = u.b.GetInsertBlock();
             Br(u, join_bb);
             SetIP(u, mix_bb);
-            auto [mix_cur, mix_err] = emit_cttz_loop(pass_word, blk, cursor,
-                                                     /*emit_proj=*/true);
+            auto [mix_cur, mix_err, mix_nw] = emit_cttz_loop(
+                pass_word, blk, cursor, /*emit_proj=*/true, pending);
             BB* mix_end = u.b.GetInsertBlock();
             Br(u, join_bb);
             SetIP(u, join_bb);
@@ -7599,17 +7790,39 @@ void CodegenBuilder::EmitStage(
             err_phi->addIncoming(BFalse(u), skip_bb);
             err_phi->addIncoming(all_err, all_end);
             err_phi->addIncoming(mix_err, mix_end);
-            return {cur_phi, u.Or(err_acc, u.Or(f_tail[1], err_phi))};
+            vector<Val*> nw_phis(output_count);
+            for (size_t k = 0; k < output_count; ++k) {
+              auto* p = u.b.CreatePHI(u.i64, 3, "l10.nnw");
+              p->addIncoming(pending[k], skip_bb);
+              p->addIncoming(all_nw[k], all_end);
+              p->addIncoming(mix_nw[k], mix_end);
+              nw_phis[k] = p;
+            }
+            vector<Val*> ret;
+            ret.reserve(2 + output_count);
+            ret.push_back(cur_phi);
+            ret.push_back(u.Or(err_acc, u.Or(f_err, err_phi)));
+            for (Val* w : nw_phis) ret.push_back(w);
+            return ret;
           }
-          // Projection-only dense block: hot all-nonnull <W x T> vs masked
-          // <W x T> + scalar tail.
+          // Projection-only full 64-row block: hot all-nonnull <W x T> vs
+          // masked <W x T>, storing 1 null bitmap word per output per block.
           auto run_proj_vec = [&](bool all_nn) -> Val* {
+            vector<Val*> pv_inits;
+            pv_inits.reserve(2 + output_count);
+            pv_inits.push_back(vi1(false));
+            pv_inits.push_back(vi1(false));
+            for (size_t k = 0; k < output_count; ++k)
+              pv_inits.push_back(u.I64(0));
             auto pv = u.ForLoop(
-                fn, u.I64(0), vec_end, u.I64(W), {vi1(false), vi1(false)},
-                nullptr, all_nn ? "simd.hot" : "simd.warm",
+                fn, u.I64(0), u.I64(64), u.I64(W), pv_inits, nullptr,
+                all_nn ? "simd.hot" : "simd.warm",
                 [&](Val* off, const auto& ps) -> vector<Val*> {
                   Val* verr = ps[0];
                   Val* vrep = ps[1];
+                  vector<Val*> blk_nw(output_count);
+                  for (size_t k = 0; k < output_count; ++k)
+                    blk_nw[k] = ps[2 + k];
                   Val* lane_base = u.b.CreateAdd(blk, off, "", true, false);
                   for (size_t i = 0; i < programs.size(); ++i) {
                     const auto& out = bindings[i];
@@ -7618,33 +7831,29 @@ void CodegenBuilder::EmitStage(
                         eval_vec(prog, out.cols, out.literals, out.derived,
                                  bm_words, lane_base, off, all_nn, &verr, &vrep,
                                  use_opt_facts ? &proj_opts[i] : nullptr);
-                    auto sv = [&](size_t id, const Binding& dest) {
-                      store_vec_i64(vals[id].value.bits, dest.values,
-                                    lane_base);
-                      store_vec_null(vals[id].value.is_null, dest.nulls,
-                                     lane_base, dest.null_scope,
-                                     dest.null_noalias);
+                    auto sv = [&](size_t id, size_t out_idx) {
+                      store_vec_i64(vals[id].value.bits,
+                                    bindings[out_idx].values, lane_base);
+                      blk_nw[out_idx] = append_vec_null(
+                          blk_nw[out_idx], vals[id].value.is_null, off);
                     };
                     if (prog.outputs.empty())
-                      sv(vals.size() - 1, out);
+                      sv(vals.size() - 1, i);
                     else
                       for (size_t j = 0; j < prog.outputs.size(); ++j)
-                        sv(prog.outputs[j], bindings[j]);
+                        sv(prog.outputs[j], j);
                   }
-                  return {verr, vrep};
+                  vector<Val*> ret;
+                  ret.reserve(2 + output_count);
+                  ret.push_back(verr);
+                  ret.push_back(vrep);
+                  for (Val* w : blk_nw) ret.push_back(w);
+                  return ret;
                 },
                 /*nuw_step=*/true);
-            Val* verr =
-                u.Or(u.b.CreateOrReduce(pv[0]), u.b.CreateOrReduce(pv[1]));
-            auto pt = u.ForLoop(
-                fn, vec_end, blk_len, u.I64(1), {verr}, nullptr,
-                all_nn ? "simd.hot.t" : "simd.warm.t",
-                [&](Val* off, const auto& ts) -> vector<Val*> {
-                  Val* lane = u.b.CreateAdd(blk, off, "", true, false);
-                  return {u.Or(ts[0], project_scalar_one(lane, lane, all_nn))};
-                },
-                /*nuw_step=*/true);
-            return pt[0];
+            for (size_t k = 0; k < output_count; ++k)
+              store_null_word(pv[2 + k], bindings[k], word_idx);
+            return u.Or(u.b.CreateOrReduce(pv[0]), u.b.CreateOrReduce(pv[1]));
           };
           BB* hot_bb = u.BB(fn, "simd.blk.hot");
           BB* warm_bb = u.BB(fn, "simd.blk.warm");
@@ -7662,12 +7871,112 @@ void CodegenBuilder::EmitStage(
           return {u.Or(err_acc,
                        u.Phi2(u.i1, hot_err, hot_end, warm_err, warm_end))};
         },
-        /*nuw_step=*/false);
-    Val* out_count = filter ? end[0] : count_arg;
-    Val* end_err = end[filter ? 1 : 0];
+        /*nuw_step=*/true);
+    // Peeled <64-row remainder executed at most once per batch.
+    BB* pre_tail = u.b.GetInsertBlock();
+    BB* tail_bb = u.BB(fn, "simd.rem");
+    BB* after_tail = u.BB(fn, "simd.rem.d");
+    CBr(u, u.Ult(full_end, count_arg), tail_bb, after_tail);
+    SetIP(u, tail_bb);
+    vector<Val*> tail_out;
+    if (filter) {
+      tail_out = u.ForLoop(
+          fn, full_end, count_arg, u.I64(1), end, nullptr, "simd.tail",
+          [&](Val* lane, const auto& ts) -> vector<Val*> {
+            Val* cur = ts[0];
+            Val* err = ts[1];
+            Val* fe = BFalse(u);
+            auto fv =
+                evaluate(*filter, filter_cols, filter_literals, filter_derived,
+                         filter_num_lit_slots, lane, filter_cache, {}, nullptr,
+                         nullptr, {}, {}, nullptr, &fe, true, false,
+                         use_opt_facts ? &filter_opt : nullptr);
+            const auto& t = fv.back().value;
+            Val* keep = u.And(u.Not(fe),
+                              u.And(u.Not(t.is_null), u.Ne(t.bits, u.I64(0))));
+            if (programs.empty()) {
+              u.StoreAt(u.i32, u.b.CreateTrunc(lane, u.i32), logical_rows_arg,
+                        cur, 0, /*inbounds=*/true);
+              return {u.b.CreateAdd(cur, u.Z64(keep), "", true, false),
+                      u.Or(err, fe)};
+            }
+            vector<Val*> cur_nw(output_count);
+            for (size_t k = 0; k < output_count; ++k) cur_nw[k] = ts[2 + k];
+            BB* tk = u.BB(fn, "simd.tk");
+            BB* tsk = u.BB(fn, "simd.ts");
+            BB* tm = u.BB(fn, "simd.tm");
+            CBr(u, keep, tk, tsk);
+            SetIP(u, tk);
+            Val* bo = u.And(cur, u.I64(63));
+            vector<Val*> knw = cur_nw;
+            Val* pe =
+                project_scalar_one(lane, cur, /*assume_nn=*/false, bo, knw);
+            flush_pending_if_full(cur, bo, knw);
+            Val* kcur = u.b.CreateAdd(cur, u.I64(1), "", true, false);
+            BB* tk_end = u.b.GetInsertBlock();
+            Br(u, tm);
+            SetIP(u, tsk);
+            Br(u, tm);
+            SetIP(u, tm);
+            Val* ncur = u.Phi2(u.i64, kcur, tk_end, cur, tsk);
+            Val* tpe = pe == BFalse(u)
+                           ? BFalse(u)
+                           : u.Phi2(u.i1, pe, tk_end, BFalse(u), tsk);
+            vector<Val*> nnw(output_count);
+            for (size_t k = 0; k < output_count; ++k) {
+              nnw[k] = knw[k] == cur_nw[k]
+                           ? cur_nw[k]
+                           : u.Phi2(u.i64, knw[k], tk_end, cur_nw[k], tsk);
+            }
+            vector<Val*> ret;
+            ret.reserve(2 + output_count);
+            ret.push_back(ncur);
+            ret.push_back(u.Or(err, u.Or(fe, tpe)));
+            for (Val* w : nnw) ret.push_back(w);
+            return ret;
+          },
+          /*nuw_step=*/true);
+    } else {
+      vector<Val*> t_inits;
+      t_inits.reserve(1 + output_count);
+      t_inits.push_back(end[0]);
+      for (size_t k = 0; k < output_count; ++k) t_inits.push_back(u.I64(0));
+      auto t_end = u.ForLoop(
+          fn, full_end, count_arg, u.I64(1), t_inits, nullptr, "simd.tail",
+          [&](Val* lane, const auto& ts) -> vector<Val*> {
+            Val* bo = u.Sub(lane, full_end);
+            vector<Val*> nw(output_count);
+            for (size_t k = 0; k < output_count; ++k) nw[k] = ts[1 + k];
+            Val* pe =
+                project_scalar_one(lane, lane, /*assume_nn=*/false, bo, nw);
+            vector<Val*> ret;
+            ret.reserve(1 + output_count);
+            ret.push_back(u.Or(ts[0], pe));
+            for (Val* w : nw) ret.push_back(w);
+            return ret;
+          },
+          /*nuw_step=*/true);
+      Val* tail_wi = u.LShr(full_end, u.I64(6));
+      for (size_t k = 0; k < output_count; ++k)
+        store_null_word(t_end[1 + k], bindings[k], tail_wi);
+      tail_out = {t_end[0]};
+    }
+    BB* tail_end_bb = u.b.GetInsertBlock();
+    Br(u, after_tail);
+    SetIP(u, after_tail);
+    vector<Val*> final_state(end.size());
+    for (size_t k = 0; k < end.size(); ++k) {
+      final_state[k] =
+          u.Phi2(end[k]->getType(), end[k], pre_tail, tail_out[k], tail_end_bb);
+    }
+    Val* out_count = filter ? final_state[0] : count_arg;
+    Val* end_err = final_state[filter ? 1 : 0];
     BB* ok = u.BB(fn, "stage.ok");
     CBr(u, end_err, overflow, ok, u.UnlikelyWeights());
     SetIP(u, ok);
+    if (filter && output_count > 0) {
+      flush_pending_tail(out_count, span<Val* const>(final_state).subspan(2));
+    }
     Ret(u, out_count);
   };
   if (packed) {
@@ -7741,35 +8050,12 @@ void CodegenBuilder::EmitStage(
         emit_loop(optional_rows, /*assume_nonnull=*/false, "stage_gen");
         return;
       }
+      // O(1) nullness check (C9): ColumnVector/ToUnifiedFormat clears
+      // null_bitmap to nullptr when null_count == 0. A non-null all-zero
+      // bitmap conservatively takes stage_warm without an O(N) pre-scan.
       Val* any_null = BFalse(u);
-      Val* full_words = u.LShr(count_arg, u.I64(6));
-      Val* rem = u.And(count_arg, u.I64(63));
-      Val* has_tail = u.Ne(rem, u.I64(0));
-      Val* tail_mask = u.Sub(u.Shl(u.I64(1), rem), u.I64(1));
       for (Val* bm : unique_bitmaps) {
-        Val* bm_has_null = u.IfElse(
-            u.b.CreateIsNull(bm), "bm.null",
-            [&]() -> Val* { return BFalse(u); },
-            [&]() -> Val* {
-              auto res = u.ForLoop(
-                  fn, u.I64(0), full_words, u.I64(1), {u.I64(0)}, nullptr,
-                  "bm.scan",
-                  [&](Val* w, const auto& st) -> vector<Val*> {
-                    return {u.Or(st[0], load_in(u.i64, bm, w,
-                                                /*inbounds=*/true))};
-                  },
-                  /*nuw_step=*/true, /*disable_vec_unroll=*/true);
-              Val* tail_bits = u.IfElse(
-                  has_tail, "bm.tail",
-                  [&]() -> Val* {
-                    return u.And(
-                        load_in(u.i64, bm, full_words, /*inbounds=*/true),
-                        tail_mask);
-                  },
-                  [&]() -> Val* { return u.I64(0); });
-              return u.Ne(u.Or(res[0], tail_bits), u.I64(0));
-            });
-        any_null = u.Or(any_null, bm_has_null);
+        any_null = u.Or(any_null, u.b.CreateIsNotNull(bm));
       }
       const Guard<bool> all_nonnull_guard{true};
       auto* hot_bb = u.BB(fn, "stage.hot");
