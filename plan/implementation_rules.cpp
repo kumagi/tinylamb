@@ -5437,14 +5437,29 @@ Alts ImplAggregation(const RuleArgs& a) {
   pl.estimated_groups = orows;
   pl.memory = MakeAggMem(csc, a.ctx);
   double carg = 0.0;
+  bool has_partial_mode = false;
+  size_t partial_state_aggs = 0;
   for (const auto& t : targets) {
     if (t.expression && t.expression->Type() == TT::kAggregateExp) {
       const auto& ag = t.expression->AsAggregateExpression();
       carg += (ag.GetType() == AggregationType::kCount && ag.Child())
                   ? rows * 0.1
                   : 0.0;
+      if (ag.GetPartialMode() != PartialAggMode::kNone) {
+        has_partial_mode = true;
+        if (ag.GetPartialMode() == PartialAggMode::kPartial) {
+          ++partial_state_aggs;
+        }
+      }
     }
   }
+  // LambAggregateTraits::Simple rejects PartialAggMode != kNone, routing the
+  // entire aggregate off the columnar/JIT ooc_group_agg_sink paths into
+  // row-based AggregateAccumulator plus kBytes state serialization/decoding.
+  // Price that overhead so two-phase SUM/AVG is chosen when it avoids
+  // expanding or spilling joins rather than cheap 1:1 FK-PK probes.
+  const double row_unit = has_partial_mode ? 4.0 : 1.0;
+  const double state_codec = ToD(partial_state_aggs) * orows * 0.5;
   Plan in = (gkeys.empty() && rows >= kParallelScanMinRows &&
              a.req.access_method == c::AccessMethod::kAny)
                 ? MaybeCountStarHeapScan(ch.plan, pl.aggregates, a.ctx)
@@ -5453,7 +5468,7 @@ Alts ImplAggregation(const RuleArgs& a) {
   const double agg_dfac =
       agg_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(agg_dop, 0.85));
   const double hcost =
-      (rows * agg_dfac) +
+      (((rows * row_unit) + state_codec) * agg_dfac) +
       SpillCost(c::OperatorCostKind::kHashJoin, orows, pl.memory);
   auto hash_plan = make_shared<HashAggregatePlan>(in, pl);
   const double emit_rows =
@@ -5464,7 +5479,8 @@ Alts ImplAggregation(const RuleArgs& a) {
   if (gkeys.empty() || (ChildDeliversGroupKeyOrder(ch, gkeys) &&
                         CanStreamCombineTargets(targets, gkeys, csc))) {
     alts.push_back(MkAlt(make_shared<StreamAggregatePlan>(in, pl),
-                         (rows * 0.8) + carg, emit_rows));
+                         (rows * 0.8 * row_unit) + state_codec + carg,
+                         emit_rows));
   }
   return alts;
 }

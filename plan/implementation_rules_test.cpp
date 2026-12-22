@@ -1724,5 +1724,49 @@ TEST_F(ImplementationRulesTest,
   EXPECT_GT(bj_unord[0].startup_cost, l_unord_bp.cost + r_unord_bp.cost);
 }
 
+TEST_F(ImplementationRulesTest,
+       AggregationPricesPartialAggModeAboveColumnarSimpleAgg) {
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kDouble)});
+  const Plan leaf = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  const BestPlan ch{.plan = leaf, .cost = 1000.0, .estimated_rows = 10000.0};
+  const Expression k = ColumnValueExp(ColumnName("t", "k"));
+  const Expression v = ColumnValueExp(ColumnName("t", "v"));
+  auto make_le = [&](GroupId gl, PartialAggMode mode) {
+    auto sum =
+        std::make_shared<AggregateExpression>(AggregationType::kSum, v, false);
+    sum->SetPartialMode(mode);
+    sum->SetArrayElementSqlType("FLOAT64");
+    return LogicalExpression{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gl},
+        .target_list = {NamedExpression("k", k),
+                        NamedExpression("s", std::move(sum))},
+        .grouping_sets = {k}};
+  };
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+  Memo m;
+  const GroupId gl = m.Build({"t"});
+  const GroupId ga = m.EnsureDerivedGroup({"t"}, "agg");
+
+  const auto plain = FindRule("aggregation")
+                         .Apply(m, ga, make_le(gl, PartialAggMode::kNone), {ch},
+                                PhysicalProperties{}, rctx);
+  const auto partial = FindRule("aggregation")
+                           .Apply(m, ga, make_le(gl, PartialAggMode::kPartial),
+                                  {ch}, PhysicalProperties{}, rctx);
+  const auto fin = FindRule("aggregation")
+                       .Apply(m, ga, make_le(gl, PartialAggMode::kFinal), {ch},
+                              PhysicalProperties{}, rctx);
+
+  ASSERT_FALSE(plain.empty());
+  ASSERT_FALSE(partial.empty());
+  ASSERT_FALSE(fin.empty());
+  EXPECT_GE(partial[0].local_cost, plain[0].local_cost * 3.0);
+  EXPECT_GE(fin[0].local_cost, plain[0].local_cost * 3.0);
+}
+
 }  // namespace
 }  // namespace tinylamb
