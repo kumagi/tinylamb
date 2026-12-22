@@ -18303,5 +18303,166 @@ TEST(PipelineP3bTest, UngroupedConditionalAggMaskK9AndSqlE2E) {
   }
 }
 
+TEST(PipelineP3bTest, OocWindowSkewFailureFailsClosedOnPullRetry) {
+  const std::string prefix = "p3b_win_skew_retry_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+
+  {
+    const Schema in_schema("win_in", {Column("k", ValueType::kInt64),
+                                      Column("g", ValueType::kInt64),
+                                      Column("pad", ValueType::kVarChar)});
+    const Schema out_schema(
+        "win_out",
+        {Column("k", ValueType::kInt64), Column("g", ValueType::kInt64),
+         Column("pad", ValueType::kVarChar), Column("c3", ValueType::kInt64)});
+    auto call = std::make_shared<WindowFunctionCallExpression>();
+    call->function = "SUM";
+    call->args = {FunctionCallExp("LENGTH", {ColumnValueExp("pad")})};
+    call->partition_by = {ColumnValueExp("g")};
+    call->order_by = {
+        WindowOrderTerm{.expression = ColumnValueExp("pad"),
+                        .ascending = false},
+        WindowOrderTerm{.expression = ColumnValueExp("k"), .ascending = true},
+    };
+    call->has_frame = true;
+    call->frame_unit = WindowFrameUnit::kRows;
+    call->frame_start = {.type = WindowFrameBoundType::kOffsetPreceding,
+                         .offset = ConstantValueExp(Value(int64_t{2}))};
+    call->frame_end = {.type = WindowFrameBoundType::kUnboundedFollowing,
+                       .offset = nullptr};
+    const std::vector<NamedExpression> outputs{{"c3", call}};
+
+    DataChunk dc(in_schema, 15);
+    for (int64_t i = 0; i < 13; ++i) {
+      std::string pad(10240, static_cast<char>('a' + (i % 26)));
+      dc.Append(Row({Value(i), Value(int64_t{0}), Value(std::move(pad))}));
+    }
+    for (int64_t i = 0; i < 2; ++i) {
+      dc.Append(Row(
+          {Value(100 + i), Value(int64_t{1}), Value(std::string(1024, 'z'))}));
+    }
+
+    TestKnobsGuard tight_budget(size_t{256} << 10, /*always_spill=*/false);
+    TransactionContext ro = db->BeginReadOnlyContext();
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    TileArena in_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView in_tile;
+    ASSERT_SUCCESS(TileViewFromDataChunk(dc, in_arena, &in_tile));
+    OocWindowSink sink(in_schema, out_schema, outputs,
+                       /*preserve_input_order=*/false,
+                       /*spill_capable_plan=*/true,
+                       /*plan_memory_budget_bytes=*/size_t{256} << 10);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, in_tile));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+
+    TileArena out_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView out_tile;
+    const StatusOr<bool> first =
+        src->NextTile(&ctx, out_arena, &out_tile, kDefaultVectorSize);
+    out_arena.Reset();
+    const StatusOr<bool> retry =
+        src->NextTile(&ctx, out_arena, &out_tile, kDefaultVectorSize);
+    EXPECT_SUCCESS(ro.Abort());
+
+    ASSERT_FALSE(first.HasValue());
+    EXPECT_EQ(first.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+    ASSERT_FALSE(retry.HasValue());
+    EXPECT_EQ(retry.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  }
+
+  {
+    const Schema t1_schema(
+        "t1", {Column("k", ValueType::kInt64), Column("g", ValueType::kInt64),
+               Column("t", ValueType::kInt64), Column("v", ValueType::kInt64),
+               Column("pad", ValueType::kVarChar)});
+    TransactionContext w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, t1_schema));
+    for (int64_t i = 0; i < 13; ++i) {
+      std::string pad(10240, static_cast<char>('a' + (i % 26)));
+      ASSERT_SUCCESS(
+          tbl.Insert(w.txn_, Row({Value(i), Value(int64_t{0}), Value(i % 3),
+                                  Value(i * 10), Value(std::move(pad))}))
+              .GetStatus());
+    }
+    for (int64_t i = 0; i < 12; ++i) {
+      std::string pad(10240, static_cast<char>('A' + (i % 26)));
+      ASSERT_SUCCESS(tbl.Insert(w.txn_, Row({Value(100 + i), Value(int64_t{1}),
+                                             Value(i % 3), Value(i * 10),
+                                             Value(std::move(pad))}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  auto run_sql = [&](TransactionContext& tx,
+                     const std::string& sql) -> StatusOr<std::vector<Row>> {
+    ASSIGN_OR_RETURN(QueryResult, res, SqlEngine(*db).Execute(tx, sql));
+    std::vector<Row> rows = res.Collect();
+    RETURN_IF_FAIL(res.GetStatus());
+    return rows;
+  };
+  const std::string q_w12 =
+      "SELECT COUNT(*) FROM ("
+      "SELECT k AS c1, "
+      "COUNT(v) OVER (PARTITION BY g, t ORDER BY g, k "
+      "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS c2, "
+      "SUM(LENGTH(pad)) OVER (PARTITION BY g ORDER BY pad DESC, k "
+      "ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) AS c3 "
+      "FROM t1);";
+  const std::string q_w21 =
+      "SELECT COUNT(*) FROM ("
+      "SELECT k AS c1, "
+      "SUM(LENGTH(pad)) OVER (PARTITION BY g ORDER BY pad DESC, k "
+      "ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) AS c3, "
+      "COUNT(v) OVER (PARTITION BY g, t ORDER BY g, k "
+      "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS c2 "
+      "FROM t1);";
+  const std::string q_by_g =
+      "SELECT g, COUNT(*) FROM ("
+      "SELECT g, k AS c1, "
+      "COUNT(v) OVER (PARTITION BY g, t ORDER BY g, k "
+      "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS c2, "
+      "SUM(LENGTH(pad)) OVER (PARTITION BY g ORDER BY pad DESC, k "
+      "ROWS BETWEEN 2 PRECEDING AND UNBOUNDED FOLLOWING) AS c3 "
+      "FROM t1) GROUP BY g ORDER BY g;";
+
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r12, run_sql(ro, q_w12));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r21, run_sql(ro, q_w21));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rbg, run_sql(ro, q_by_g));
+    EXPECT_SUCCESS(ro.Abort());
+
+    ASSERT_EQ(r12.size(), 1U);
+    EXPECT_EQ(r12[0][0], Value(int64_t{25}));
+    ASSERT_EQ(r21.size(), 1U);
+    EXPECT_EQ(r21[0][0], Value(int64_t{25}));
+    ASSERT_EQ(rbg.size(), 2U);
+    EXPECT_EQ(rbg[0], Row({Value(int64_t{0}), Value(int64_t{13})}));
+    EXPECT_EQ(rbg[1], Row({Value(int64_t{1}), Value(int64_t{12})}));
+  }
+
+  {
+    TestKnobsGuard tight_budget(size_t{256} << 10, /*always_spill=*/false);
+    TransactionContext ro = db->BeginReadOnlyContext();
+    const StatusOr<std::vector<Row>> r12 = run_sql(ro, q_w12);
+    const StatusOr<std::vector<Row>> r21 = run_sql(ro, q_w21);
+    const StatusOr<std::vector<Row>> rbg = run_sql(ro, q_by_g);
+    EXPECT_SUCCESS(ro.Abort());
+
+    ASSERT_FALSE(r12.HasValue());
+    EXPECT_EQ(r12.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+    ASSERT_FALSE(r21.HasValue());
+    EXPECT_EQ(r21.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+    ASSERT_FALSE(rbg.HasValue());
+    EXPECT_EQ(rbg.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

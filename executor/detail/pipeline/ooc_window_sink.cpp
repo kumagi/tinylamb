@@ -3127,6 +3127,23 @@ class SkewCallStream {
   }
 
   StatusOr<bool> Next(Row* row_out, Value* val_out) {
+    if (fatal_error_ != Status::kSuccess) {
+      return fatal_error_;
+    }
+    StatusOr<bool> res = NextImpl(row_out, val_out);
+    if (!res.HasValue()) {
+      fatal_error_ = res.GetStatus();
+      extrema_.reset();
+      minmax_.reset();
+      ClearSliceRows();
+      window_deque_.clear();
+      deque_tracker_.ReleaseAll();
+    }
+    return res;
+  }
+
+ private:
+  StatusOr<bool> NextImpl(Row* row_out, Value* val_out) {
     if (k_ >= total_rows_) {
       ClearSliceRows();
       return false;
@@ -3329,7 +3346,6 @@ class SkewCallStream {
     return true;
   }
 
- private:
   Status OpenPeerGroupCursor() {
     peer_group_cursor_ = std::make_unique<PeerGroupCursor>(
         store_, seg_id_, ReaderBufBytes(), order_slots_);
@@ -4477,6 +4493,7 @@ class SkewCallStream {
   std::optional<SlidingMinMax> minmax_;
   uint64_t minmax_hi_pushed_{0};
   std::optional<size_t> positional_nth_;
+  Status fatal_error_{Status::kSuccess};
 
   Status AddPrefixRow(const Row& row) {
     if (prefix_collection_agg_ != nullptr) {
@@ -5559,12 +5576,16 @@ class WindowPassthroughSpillSource final : public PipelineSource {
     pending_arena_.ReleaseAll();
     pending_cursor_ = 0;
     eof_ = false;
+    fatal_error_ = Status::kSuccess;
     return store_->ResetCursor();
   }
 
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
     out->Reset();
+    if (fatal_error_ != Status::kSuccess) {
+      return fatal_error_;
+    }
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     if (max_rows == 0 || eof_) {
       return false;
@@ -5594,7 +5615,12 @@ class WindowPassthroughSpillSource final : public PipelineSource {
         const Status clone_st = CloneTileToPinned(
             fresh, &pending_, nullptr, TileArenaBilling::kExternallyAccounted);
         arena.Rewind(mark);
-        RETURN_IF_FAIL(clone_st);
+        if (!clone_st.ok()) {
+          fatal_error_ = clone_st;
+          pending_.Reset();
+          pending_arena_.ReleaseAll();
+          return clone_st;
+        }
       } else {
         if (ctx != nullptr && ctx->grant.SpillRequested()) {
           pending_arena_.ReleaseAll();
@@ -5619,6 +5645,7 @@ class WindowPassthroughSpillSource final : public PipelineSource {
         }
         StatusOr<BufferPin> pin_or = pending_arena_.FreezeToPin();
         if (!pin_or.HasValue()) {
+          fatal_error_ = pin_or.GetStatus();
           pending_.Reset();
           pending_arena_.ReleaseAll();
           return pin_or.GetStatus();
@@ -5666,6 +5693,7 @@ class WindowPassthroughSpillSource final : public PipelineSource {
   TileView pending_;
   uint32_t pending_cursor_{0};
   bool eof_{false};
+  Status fatal_error_{Status::kSuccess};
 };
 
 struct SortedPartitionBatch {
@@ -5903,15 +5931,19 @@ class OocWindowStreamSource final : public PipelineSource {
         const size_t target_slot = input_width_ + last_call.output_idx;
         while (pending_out_.Size() < cap) {
           if ((pending_out_.Size() & 4095U) == 0) {
-            RETURN_IF_FAIL(CheckOocCancel(ctx));
+            if (const Status cst = CheckOocCancel(ctx); !cst.ok()) {
+              return FailStream(cst);
+            }
           }
           Row r;
           Value v;
           StatusOr<bool> got_res = active_skew_stream_->Next(&r, &v);
           if (!got_res.HasValue()) {
-            if (got_res.GetStatus().GetCode() == SC::kMemoryLimitExceeded) {
-              return got_res.GetStatus();
-            }
+            // SkewCallStream::Next advances internal spill readers and sliding
+            // frame state before returning errors (including
+            // kMemoryLimitExceeded), so retrying a failed skew pull would skip
+            // rows and corrupt window frames. Fail closed; pending_out_.Flush
+            // remains retry-safe for output-arena OOM.
             return FailStream(got_res.GetStatus());
           }
           if (!got_res.Value()) {
