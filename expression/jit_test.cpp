@@ -8815,13 +8815,18 @@ TEST(JitTest, B3DerivedFrameLikeInSetSliceHeaderAndDeferredErrors) {
     ASSERT_TRUE(JitInt64Kernels::CompileStage(slice_eq));
     ASSERT_TRUE(JitInt64Kernels::CompileStage(slice_lt));
     const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    const auto opts = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
     ASSERT_EQ(pres.size(), 2U);
+    ASSERT_EQ(opts.size(), 2U);
     bool saw_eq_head = false;
     bool saw_ord_pfx = false;
     for (const auto& ir : pres) {
       ExpectCommonIrInvariants(ir, "slice_hdr.pre");
       if (ir.find("slice.eq.head") != std::string::npos) saw_eq_head = true;
       if (ir.find("slice.ord.pfx") != std::string::npos) saw_ord_pfx = true;
+    }
+    for (const auto& ir : opts) {
+      ExpectCommonIrInvariants(ir, "slice_hdr.ll");
     }
     EXPECT_TRUE(saw_eq_head);
     EXPECT_TRUE(saw_ord_pfx);

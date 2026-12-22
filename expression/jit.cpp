@@ -3243,8 +3243,14 @@ SsaLane EmitCaseLut(IrUnit& u, const CaseLutHint& h, const SsaLane& key) {
 }
 
 // Direct unsigned lexicographic comparison of two 16B zero-padded StringSlice
-// descriptors (8B-aligned, active non-NULL lanes only).
-Val* EmitStringSliceComparison(IrUnit& u, BO op, Val* lhs_slot, Val* rhs_slot) {
+// descriptors (8B-aligned, active non-NULL lanes only). When `*_ext_base` is
+// non-null (a `kSliceHeader8` frame-resident descriptor), offset 8 holds an
+// `i64` copy-relocatable body word offset into `*_ext_base` for `len > 12`
+// instead of a raw `ptr`, avoiding mixed `i64`/`ptr` allocas and SROA
+// `inttoptr` casts.
+Val* EmitStringSliceComparison(IrUnit& u, BO op, Val* lhs_slot, Val* rhs_slot,
+                               Val* lhs_ext_base = nullptr,
+                               Val* rhs_ext_base = nullptr) {
   static_assert(sizeof(StringSlice) == 16 && alignof(StringSlice) == 8 &&
                 offsetof(StringSlice, length) == 0 &&
                 offsetof(StringSlice, prefix) == 4 &&
@@ -3252,6 +3258,13 @@ Val* EmitStringSliceComparison(IrUnit& u, BO op, Val* lhs_slot, Val* rhs_slot) {
                 StringSlice::kInlineLimit == 12);
   static_assert(std::endian::native == std::endian::little ||
                 std::endian::native == std::endian::big);
+  auto load_ext_ptr = [&](Val* tail, Val* ext_base) -> Val* {
+    if (ext_base != nullptr) {
+      Val* body_off = u.Load(u.i64, tail);
+      return Gep(u, u.i64, ext_base, u.Add(body_off, u.I64(1)));
+    }
+    return u.Load(u.ptr, tail);
+  };
   if (op == BO::kEquals || op == BO::kNotEquals) {
     // Word 0 holds {uint32_t length, char prefix[4]} (zero-padded).
     Val* l_w0 = u.Load(u.i64, lhs_slot);
@@ -3270,8 +3283,10 @@ Val* EmitStringSliceComparison(IrUnit& u, BO op, Val* lhs_slot, Val* rhs_slot) {
               },
               [&]() -> Val* {
                 // len > 12 => len - 4 >= 9 > 0; prefix[0..3] already matched.
-                Val* lp = Gep(u, u.i8, u.Load(u.ptr, l_tail), u.I64(4));
-                Val* rp = Gep(u, u.i8, u.Load(u.ptr, r_tail), u.I64(4));
+                Val* lp =
+                    Gep(u, u.i8, load_ext_ptr(l_tail, lhs_ext_base), u.I64(4));
+                Val* rp =
+                    Gep(u, u.i8, load_ext_ptr(r_tail, rhs_ext_base), u.I64(4));
                 return u.Eq(EmitMemcmp(u, lp, rp, u.Sub(len, u.I32(4))),
                             u.I32(0));
               });
@@ -3319,12 +3334,14 @@ Val* EmitStringSliceComparison(IrUnit& u, BO op, Val* lhs_slot, Val* rhs_slot) {
                   [&]() -> Val* {
                     // min_len > 4 => min_len - 4 >= 1. Non-inbounds GEP on
                     // the unselected inline tail is never dereferenced.
-                    Val* l_rest =
-                        u.Sel(l_inl, l_tail,
-                              Gep(u, u.i8, u.Load(u.ptr, l_tail), u.I64(4)));
-                    Val* r_rest =
-                        u.Sel(r_inl, r_tail,
-                              Gep(u, u.i8, u.Load(u.ptr, r_tail), u.I64(4)));
+                    Val* l_rest = u.Sel(
+                        l_inl, l_tail,
+                        Gep(u, u.i8, load_ext_ptr(l_tail, lhs_ext_base),
+                            u.I64(4)));
+                    Val* r_rest = u.Sel(
+                        r_inl, r_tail,
+                        Gep(u, u.i8, load_ext_ptr(r_tail, rhs_ext_base),
+                            u.I64(4)));
                     Val* cmp =
                         EmitMemcmp(u, l_rest, r_rest, u.Sub(min_len, u.I32(4)));
                     return u.Sel(u.Eq(cmp, u.I32(0)),
@@ -4289,7 +4306,6 @@ void CodegenBuilder::EmitStage(
   // Hoist precomputed kDerivedFrame descriptors (C8) once in fn's prologue,
   // before both dense and selected loops. No runtime bind helpers are called
   // and no deferred err_tag is acted on until an active non-NULL lane.
-  auto* slice_slot_ty = llvm::ArrayType::get(u.i8, sizeof(StringSlice));
   auto init_derived = [&](const LambScalar& program, Val* literals) {
     DerivedMap out;
     if (program.num_derived == 0 || !literals) return out;
@@ -4301,27 +4317,11 @@ void CodegenBuilder::EmitStage(
       if (out.contains(key)) continue;
       const uint64_t off = program.DerivedWordOffset(inst.lhs);
       if (dk == DK::kSliceHeader8) {
-        llvm::IRBuilder<> eb(&fn->getEntryBlock(), fn->getEntryBlock().begin());
-        auto* slot = eb.CreateAlloca(slice_slot_ty);
-        slot->setAlignment(llvm::Align(alignof(StringSlice)));
-        Val* w0 = load_in(u.i64, literals, u.I64(off));
-        Val* w1 = load_in(u.i64, literals, u.I64(off + 1));
-        u.Store(w0, slot);
-        Val* len = u.Load(u.i32, slot);
-        Val* tail = Gep(u, u.i8, slot, u.I64(8));
-        auto* inl_bb = u.BB(fn, "dslice.inl");
-        auto* ptr_bb = u.BB(fn, "dslice.ptr");
-        auto* join_bb = u.BB(fn, "dslice.m");
-        CBr(u, u.Ule(len, u.I32(StringSlice::kInlineLimit)), inl_bb, ptr_bb);
-        SetIP(u, inl_bb);
-        u.Store(w1, tail);
-        Br(u, join_bb);
-        SetIP(u, ptr_bb);
-        // Resolve copy-relocatable body word offset with zero inttoptr.
-        u.Store(Gep(u, u.i64, literals, u.Add(w1, u.I64(1))), tail);
-        Br(u, join_bb);
-        SetIP(u, join_bb);
-        out.emplace(key, DerivedBinding{slot, nullptr});
+        // Point directly at the 8B-aligned `{w0, w1}` pair in `literals` and
+        // keep `literals` in `w1` to resolve `>12B` body word offsets with pure
+        // pointer provenance (no mixed i64/ptr alloca -> zero SROA inttoptr).
+        Val* slot = Gep(u, u.i64, literals, u.I64(off));
+        out.emplace(key, DerivedBinding{slot, literals});
       } else if (dk == DK::kDivMagicI64) {
         Val* w0 = load_in(u.i64, literals, u.I64(off));
         Val* w1 = load_in(u.i64, literals, u.I64(off + 1));
@@ -5950,27 +5950,30 @@ void CodegenBuilder::EmitStage(
                     }
                     Val* cmp_lhs = lhs.bits;
                     Val* cmp_rhs = rhs.bits;
+                    Val* lhs_ext = nullptr;
+                    Val* rhs_ext = nullptr;
                     unsigned cmp_mask = mask;
                     auto try_hdr = [&](uint32_t operand, unsigned bit,
-                                       Val*& ptr) {
+                                       Val*& ptr, Val*& ext_base) {
                       if ((cmp_mask & bit) &&
                           program.code[operand].kind == kFrameSlot) {
                         if (auto it = derived.find(LambScalar::DerivedUseKey(
                                 DK::kSliceHeader8, program.code[operand].lhs));
                             it != derived.end()) {
                           ptr = it->second.w0;
+                          ext_base = it->second.w1;
                           cmp_mask &= ~bit;
                         }
                       }
                     };
-                    try_hdr(inst.lhs, 1U, cmp_lhs);
-                    try_hdr(inst.rhs, 2U, cmp_rhs);
+                    try_hdr(inst.lhs, 1U, cmp_lhs, lhs_ext);
+                    try_hdr(inst.rhs, 2U, cmp_rhs, rhs_ext);
                     if (cmp_mask == 0)
-                      return EmitStringSliceComparison(u, compare, cmp_lhs,
-                                                       cmp_rhs);
+                      return EmitStringSliceComparison(
+                          u, compare, cmp_lhs, cmp_rhs, lhs_ext, rhs_ext);
                     return EmitBytesComparison(
-                        u, compare, EmitSliceView(u, cmp_lhs, cmp_mask & 1),
-                        EmitSliceView(u, cmp_rhs, cmp_mask & 2));
+                        u, compare, EmitSliceView(u, lhs.bits, mask & 1),
+                        EmitSliceView(u, rhs.bits, mask & 2));
                   }
                   if (!like_length) return runtime_compare();
                   Val* like_err_tag = u.And(like_err, u.I64(3));
