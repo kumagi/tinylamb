@@ -996,6 +996,7 @@ std::shared_ptr<AggregateExpression> CloneAggregate(
   }
   c->SetArrayElementSqlType(s.ArrayElementSqlType());
   c->SetInnerGroupBy(s.InnerGroupBy());
+  c->SetPartialMode(s.GetPartialMode());
   return c;
 }
 bool TreeContainsWindowCall(const Expr& expr) {

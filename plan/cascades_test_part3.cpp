@@ -4,6 +4,7 @@
 #include "common/platform/process.hpp"
 #include "common/test_util.hpp"
 #include "expression/statement.hpp"
+#include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
 #include "plan/values_plan.hpp"
 #include "type/collation.hpp"
@@ -3863,6 +3864,21 @@ TEST(CascadesTest, EagerAggInnerJoinCrossTableGroupByWithNonUniquePartner) {
   EXPECT_TRUE(pre_has_lg);
   EXPECT_TRUE(pre_has_k);
   EXPECT_FALSE(pre_has_rg);
+}
+
+TEST(CascadesTest, CloneAggregatePreservesPartialMode) {
+  for (PartialAggMode mode : {PartialAggMode::kNone, PartialAggMode::kPartial,
+                              PartialAggMode::kFinal}) {
+    AggregateExpression src(AggregationType::kSum, ColumnValueExp("v"), false);
+    src.SetPartialMode(mode);
+    src.SetArrayElementSqlType("UINT64");
+
+    auto cloned = rule_detail::CloneAggregate(src, false);
+
+    ASSERT_NE(cloned, nullptr);
+    EXPECT_EQ(cloned->GetPartialMode(), mode);
+    EXPECT_EQ(cloned->ArrayElementSqlType(), "UINT64");
+  }
 }
 
 }  // namespace tinylamb::cascades
