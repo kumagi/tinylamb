@@ -9,6 +9,7 @@
 #include "common/scope_exit.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
+#include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
@@ -142,14 +143,21 @@ struct ColumnarSortPosition {
   uint32_t row_index;
 };
 
-size_t BufferedChunkBytes(const DataChunk& chunk) {
-  return EstimateChunkMemoryBytes(chunk) +
-         (chunk.Size() * sizeof(ColumnarSortPosition));
+uint32_t ClampTileRows(size_t max_rows) noexcept {
+  return static_cast<uint32_t>(
+      std::min<size_t>(max_rows, TileBuilder::kMaxRows));
+}
+
+size_t BufferedTileBytes(const TileView& tile) noexcept {
+  const size_t est = EstimateTileMemoryBytes(tile);
+  const size_t pos =
+      static_cast<size_t>(tile.Size()) * sizeof(ColumnarSortPosition);
+  return pos > kMaxSize - est ? kMaxSize : est + pos;
 }
 
 class ColumnarIntSortOutput final : public PipelineSource {
  public:
-  ColumnarIntSortOutput(std::vector<DataChunk> batches, size_t key_slot,
+  ColumnarIntSortOutput(std::vector<TileView> batches, size_t key_slot,
                         bool ascending, bool nulls_first,
                         const std::optional<SlotVec>& output_projection,
                         std::string label, BatchCache memory)
@@ -161,7 +169,7 @@ class ColumnarIntSortOutput final : public PipelineSource {
                                  output_projection->end());
     }
     size_t count = 0;
-    for (const DataChunk& batch : batches_) {
+    for (const TileView& batch : batches_) {
       count += batch.Size();
     }
     order_.reserve(count);
@@ -170,16 +178,24 @@ class ColumnarIntSortOutput final : public PipelineSource {
         order_.push_back({.batch_index = batch, .row_index = row});
       }
     }
+    const auto read_key = [](const TileColumnView& col,
+                             uint32_t row) noexcept -> int64_t {
+      return (col.encoding == TileEncoding::kFlat &&
+              col.phys_type.kind == PhysTypeKind::kI64)
+                 ? col.As<int64_t>()[row]
+                 : tile_detail::ReadIntPhysical(col, row);
+    };
     const auto less = [&](ColumnarSortPosition a, ColumnarSortPosition b) {
-      const ColumnVector& left = batches_[a.batch_index].ColumnAt(key_slot);
-      const ColumnVector& right = batches_[b.batch_index].ColumnAt(key_slot);
-      const bool ln = left.IsNull(a.row_index), rn = right.IsNull(b.row_index);
+      const TileColumnView& left = batches_[a.batch_index].Col(key_slot);
+      const TileColumnView& right = batches_[b.batch_index].Col(key_slot);
+      const bool ln = left.IsNullPhysical(a.row_index);
+      const bool rn = right.IsNullPhysical(b.row_index);
       if (ln != rn) {
         return ln == nulls_first;
       }
       if (!ln) {
-        const auto lv = left.IntegerData()[a.row_index];
-        const auto rv = right.IntegerData()[b.row_index];
+        const int64_t lv = read_key(left, a.row_index);
+        const int64_t rv = read_key(right, b.row_index);
         if (lv != rv) {
           return ascending ? lv < rv : rv < lv;
         }
@@ -192,8 +208,10 @@ class ColumnarIntSortOutput final : public PipelineSource {
     }
   }
 
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override {
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
     out->Reset();
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     const size_t count =
@@ -201,24 +219,40 @@ class ColumnarIntSortOutput final : public PipelineSource {
     if (count == 0) {
       return false;
     }
+    const TileView& first = batches_[order_[cursor_].batch_index];
+    std::vector<TileColumnView> proj_proto;
+    std::span<const TileColumnView> proto = first.Columns();
+    std::optional<std::span<const size_t>> slots;
+    if (output_projection_.has_value()) {
+      proj_proto.reserve(output_projection_->size());
+      for (const size_t s : *output_projection_) {
+        proj_proto.push_back(first.Col(s));
+      }
+      proto = proj_proto;
+      slots = std::span<const size_t>(*output_projection_);
+    }
+    TileBuilder builder;
+    builder.ResetFromColumns(arena, proto, static_cast<uint32_t>(count),
+                             /*keep_positions=*/false,
+                             /*exact_capacity=*/true);
+    ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
+    size_t pos = cursor_;
     const size_t end = cursor_ + count;
     std::array<uint32_t, kDefaultVectorSize> sel{};
-    while (cursor_ < end) {
-      const size_t batch = order_[cursor_].batch_index;
+    while (pos < end) {
+      const size_t batch = order_[pos].batch_index;
       size_t n = 0;
       do {
-        sel[n++] = order_[cursor_++].row_index;
-      } while (cursor_ < end && order_[cursor_].batch_index == batch);
-      if (output_projection_.has_value()) {
-        out->AppendGatherProjected(batches_[batch], sel.data(), n,
-                                   *output_projection_);
-      } else {
-        out->AppendGather(batches_[batch], sel.data(), n);
-      }
+        sel[n++] = order_[pos++].row_index;
+      } while (pos < end && order_[pos].batch_index == batch);
+      RETURN_IF_FAIL(builder.AppendGather(
+          batches_[batch], std::span<const uint32_t>(sel.data(), n), slots,
+          /*copy_strings=*/true));
     }
-    for (size_t i = 0; i < count; ++i) {
-      out->SetPositionAt(i, RowPosition());
-    }
+    RETURN_IF_FAIL(builder.Finish(out));
+    abort_builder.Release();
+    out->SetPositions(nullptr);
+    cursor_ = pos;
     if (cursor_ == order_.size()) {
       FreeVec(batches_);
       FreeVec(order_);
@@ -233,7 +267,7 @@ class ColumnarIntSortOutput final : public PipelineSource {
   }
 
  private:
-  std::vector<DataChunk> batches_;
+  std::vector<TileView> batches_;
   std::optional<std::vector<size_t>> output_projection_;
   std::string label_;
   BatchCache memory_;
@@ -304,46 +338,110 @@ class SortedOutputSource final : public PipelineSource {
     }
   }
 
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override {
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
     out->Reset();
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     if (max_rows == 0) {
       return false;
     }
+    const uint32_t cap = ClampTileRows(max_rows);
     const bool allow_ties = tie_count_ > 0 && limit_.has_value() && *limit_ > 0;
     auto at_limit = [&]() {
       return limit_.has_value() && !allow_ties && emitted_ >= *limit_;
     };
-    while (pending_cur_ < pending_.Size() && out->Size() < max_rows &&
-           !at_limit()) {
-      out->Append(pending_.RowAt(pending_cur_++));
-      ++emitted_;
-    }
-    if (pending_cur_ >= pending_.Size() && pending_.Size() > 0) {
-      pending_.Reset();
-      pending_cur_ = 0;
-    }
-    if (out->Size() >= max_rows || (!out->Empty() && at_limit())) {
+    const TileArena::Watermark entry_mark = arena.Mark();
+    TileBuilder builder;
+    ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
+    auto append_out = [&](const Row& r) -> Status {
+      if (!builder.Active()) {
+        builder.ResetUntyped(arena, r.Count(), cap);
+      }
+      return builder.AppendRow(r);
+    };
+    auto finish_out = [&]() -> StatusOr<bool> {
+      if (!builder.Active() || builder.Empty()) {
+        return false;
+      }
+      RETURN_IF_FAIL(builder.Finish(out));
+      abort_builder.Release();
       return true;
+    };
+    uint32_t drained_pending = 0;
+    while (pending_cur_ + drained_pending < pending_.Size() &&
+           builder.Size() < cap &&
+           !(limit_.has_value() && !allow_ties &&
+             emitted_ + drained_pending >= *limit_)) {
+      RETURN_IF_FAIL(append_out(pending_.RowAt(
+          static_cast<uint32_t>(pending_cur_ + drained_pending))));
+      ++drained_pending;
     }
-    if (IsDone() || at_limit()) {
+    auto commit_pending = [&]() noexcept {
+      pending_cur_ += drained_pending;
+      emitted_ += drained_pending;
+      drained_pending = 0;
+      if (pending_cur_ >= pending_.Size() && pending_.Size() > 0) {
+        pending_.Reset();
+        pending_arena_.ReleaseAll();
+        pending_cur_ = 0;
+      }
+    };
+    const bool pending_hits_limit = limit_.has_value() && !allow_ties &&
+                                    emitted_ + drained_pending >= *limit_;
+    if (builder.Size() >= cap || (!builder.Empty() && pending_hits_limit)) {
+      ASSIGN_OR_RETURN(bool, got, finish_out());
+      commit_pending();
+      return got;
+    }
+    if (IsDone() || pending_hits_limit) {
+      ASSIGN_OR_RETURN(bool, got, finish_out());
+      commit_pending();
       Close();
-      return !out->Empty();
+      if (at_limit()) {
+        pending_.Reset();
+        pending_arena_.ReleaseAll();
+        pending_cur_ = 0;
+      }
+      return got;
     }
+    commit_pending();
+    auto save_pending_on_error = [&]() noexcept {
+      if (!builder.Active() || builder.Empty()) {
+        return;
+      }
+      const uint32_t saved = builder.Size();
+      TileView partial;
+      if (builder.Finish(&partial).ok()) {
+        abort_builder.Release();
+        pending_.Reset();
+        pending_arena_.Reset();
+        if (partial
+                .CompactInto(pending_arena_, &pending_,
+                             /*copy_strings=*/true)
+                .ok()) {
+          emitted_ -= saved;
+          pending_cur_ = 0;
+        } else {
+          pending_.Reset();
+          pending_arena_.ReleaseAll();
+        }
+      }
+      arena.Rewind(entry_mark);
+      out->Reset();
+    };
     Row row;
     size_t iter = 0;
-    while (out->Size() < max_rows && !at_limit()) {
-      RETURN_IF_FAIL(PollCancel(ctx, iter));
+    while (builder.Size() < cap && !at_limit()) {
+      if (const Status cst = PollCancel(ctx, iter); !cst.ok()) {
+        save_pending_on_error();
+        return cst;
+      }
       StatusOr<bool> has_or =
           single_ != nullptr ? single_->NextRow(&row) : NextKWayRow(&row);
       if (!has_or.HasValue()) {
-        if (!out->Empty()) {
-          emitted_ -= out->Size();
-          pending_ = std::move(*out);
-          pending_cur_ = 0;
-          out->Reset();
-        }
+        save_pending_on_error();
         return has_or.GetStatus();
       }
       if (!has_or.Value()) {
@@ -365,13 +463,13 @@ class SortedOutputSource final : public PipelineSource {
         tie_anchor_ = row;
         has_tie_anchor_ = true;
       }
-      AppendRow(std::move(row), out);
+      RETURN_IF_FAIL(append_out(ProjectRow(std::move(row))));
       ++emitted_;
     }
-    if (out->Empty() && (IsDone() || at_limit())) {
+    if (builder.Empty() && (IsDone() || at_limit())) {
       Close();
     }
-    return !out->Empty();
+    return finish_out();
   }
 
   [[nodiscard]] std::string Describe() const override { return label_; }
@@ -453,7 +551,7 @@ class SortedOutputSource final : public PipelineSource {
     return true;
   }
 
-  void AppendRow(Row row, DataChunk* out) const {
+  Row ProjectRow(Row row) const {
     if (proj_.has_value()) {
       std::vector<Value> p;
       p.reserve(proj_->size());
@@ -462,13 +560,12 @@ class SortedOutputSource final : public PipelineSource {
                                      : (proj_unique_ ? std::move(row.values_[s])
                                                      : row.values_[s]));
       }
-      out->Append(Row(std::move(p)));
-      return;
+      return Row(std::move(p));
     }
     if (row.Count() > payload_cols_) {
       row.values_.resize(payload_cols_);
     }
-    out->Append(std::move(row));
+    return row;
   }
 
   SorterPtr single_;
@@ -482,7 +579,8 @@ class SortedOutputSource final : public PipelineSource {
   std::optional<size_t> limit_;
   std::optional<SlotVec> proj_;
   bool proj_unique_{false}, has_tie_anchor_{false};
-  DataChunk pending_;
+  TileArena pending_arena_{MakePipelineWireArena()};
+  TileView pending_;
   std::string label_;
   Row tie_anchor_;
 };
@@ -765,17 +863,30 @@ class DistinctOutputSource final : public PipelineSource {
     return Status::kSuccess;
   }
 
-  StatusOr<bool> NextBatch(PipelineContext* ctx, DataChunk* out,
-                           size_t max_rows) override {
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
+
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
     out->Reset();
     RETURN_IF_FAIL(open_error_);
     if (max_rows == 0) {
       return false;
     }
+    const uint32_t cap = ClampTileRows(max_rows);
+    TileBuilder builder;
+    ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
+    auto append_row = [&](const Row& r, uint32_t limit,
+                          bool exact_capacity = false) -> Status {
+      if (!builder.Active()) {
+        builder.ResetUntyped(arena, r.Count(), limit, /*keep_positions=*/false,
+                             exact_capacity);
+      }
+      return builder.AppendRow(r);
+    };
     if (restored_order_sorter_ != nullptr) {
       Row row;
       size_t iter = 0;
-      while (out->Size() < max_rows) {
+      while (builder.Size() < cap) {
         RETURN_IF_FAIL(PollCancel(ctx, iter));
         ASSIGN_OR_RETURN(bool, has, restored_order_sorter_->NextRow(&row));
         if (!has) {
@@ -784,20 +895,31 @@ class DistinctOutputSource final : public PipelineSource {
         }
         RETURN_IF_FAIL(CheckOrderSequence(row));
         row.values_.resize(payload_width_);
-        out->Append(std::move(row));
+        RETURN_IF_FAIL(append_row(row, cap));
       }
-      if (out->Empty()) {
+      if (builder.Empty()) {
         guard_.reset();
+        return false;
       }
-      return !out->Empty();
+      RETURN_IF_FAIL(builder.Finish(out));
+      abort_builder.Release();
+      return true;
     }
-    while (out->Empty()) {
+    while (builder.Empty()) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
       if (hash_leaf_cursor_ < hash_leaf_rows_.size()) {
-        while (out->Size() < max_rows &&
-               hash_leaf_cursor_ < hash_leaf_rows_.size()) {
-          out->Append(std::move(hash_leaf_rows_[hash_leaf_cursor_++]));
+        const auto count = static_cast<uint32_t>(
+            std::min<size_t>(cap, hash_leaf_rows_.size() - hash_leaf_cursor_));
+        for (uint32_t i = 0; i < count; ++i) {
+          RETURN_IF_FAIL(append_row(hash_leaf_rows_[hash_leaf_cursor_ + i],
+                                    count, /*exact_capacity=*/true));
         }
+        RETURN_IF_FAIL(builder.Finish(out));
+        abort_builder.Release();
+        for (uint32_t i = 0; i < count; ++i) {
+          hash_leaf_rows_[hash_leaf_cursor_ + i] = Row();
+        }
+        hash_leaf_cursor_ += count;
         if (hash_leaf_cursor_ >= hash_leaf_rows_.size()) {
           FreeVec(hash_leaf_rows_);
           hash_leaf_cursor_ = 0;
@@ -809,14 +931,13 @@ class DistinctOutputSource final : public PipelineSource {
         ASSIGN_OR_RETURN(
             bool, eof,
             DrainUniqueSorted(
-                ctx, skew_sorter_.get(), max_rows, false, &prev_key_,
+                ctx, skew_sorter_.get(), cap, false, &prev_key_,
                 &have_prev_key_, [&](Row&& row) {
                   if ((!distinct_on_exprs_.empty() || has_seq_suffix_) &&
                       row.Count() > payload_width_) {
                     row.values_.resize(payload_width_);
                   }
-                  out->Append(std::move(row));
-                  return Status::kSuccess;
+                  return append_row(row, cap);
                 }));
         if (eof) {
           skew_sorter_.reset();
@@ -844,6 +965,8 @@ class DistinctOutputSource final : public PipelineSource {
       skew_sorter_ = std::move(sk);
       have_prev_key_ = false;
     }
+    RETURN_IF_FAIL(builder.Finish(out));
+    abort_builder.Release();
     return true;
   }
 
@@ -1365,14 +1488,15 @@ Status OocSortSink::FallBackToRowSort(PipelineContext* ctx) {
     }
     RETURN_IF_FAIL(
         EnsureWorkerSorter(ctx, 0, columnar_batches_.front().ColumnCount()));
-    for (DataChunk& buffered : columnar_batches_) {
+    for (TileView& buffered : columnar_batches_) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
-      DataChunk batch = std::move(buffered);
+      TileView batch = std::move(buffered);
+      buffered.Reset();
       if (columnar_memory_.has_value()) {
-        columnar_memory_->Release(BufferedChunkBytes(batch));
+        columnar_memory_->Release(BufferedTileBytes(batch));
         columnar_memory_->FlushUnusedCache();
       }
-      RETURN_IF_FAIL(workers_[0].sorter->AddChunk(batch));
+      RETURN_IF_FAIL(workers_[0].sorter->AddTile(batch));
       workers_[0].input_rows += batch.Size();
     }
     FreeVec(columnar_batches_);
@@ -1422,8 +1546,8 @@ Status OocSortSink::Combine(PipelineContext* ctx) {
       [&](size_t idx) { return workers_[active[idx]].sorter->Finish(); });
 }
 
-Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
-                            const DataChunk& input) {
+Status OocSortSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                                const TileView& input) {
   if (input.Empty()) {
     return Status::kSuccess;
   }
@@ -1433,20 +1557,47 @@ Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
     if (!key_slot.has_value()) {
       return Status::kCorrupt;
     }
-    const size_t bytes = BufferedChunkBytes(input);
-    const size_t held = columnar_memory_->HeldBytes();
+    bool key_ok = false;
     if (worker_id == 0 && !input.HasSelection() &&
-        input.HasLayout(input_schema_) &&
-        input.Size() <= std::numeric_limits<uint32_t>::max() &&
-        input.ColumnAt(*key_slot).Type() == ValueType::kInt64 &&
-        !input.ColumnAt(*key_slot).IsUnsigned() &&
-        !input.ColumnAt(*key_slot).IsHeterogeneous() &&
-        !ctx->grant.SpillRequested() &&
-        bytes <= per_worker_budget_ - std::min(per_worker_budget_, held) &&
+        TileHasLayout(input, input_schema_) &&
+        *key_slot < input.ColumnCount()) {
+      const TileColumnView& kcol = input.Col(*key_slot);
+      key_ok = kcol.logical_type == ValueType::kInt64 && !kcol.IsUnsigned() &&
+               !kcol.is_heterogeneous &&
+               kcol.encoding != TileEncoding::kRowRef &&
+               (tile_detail::IsIntLikePhysKind(kcol.phys_type.kind) ||
+                kcol.phys_type.kind == PhysTypeKind::kNull);
+    }
+    const size_t bytes = BufferedTileBytes(input);
+    const size_t held = columnar_memory_->HeldBytes();
+    const size_t avail =
+        per_worker_budget_ - std::min(per_worker_budget_, held);
+    if (key_ok && !ctx->grant.SpillRequested() && bytes <= avail &&
         columnar_memory_->Reserve(bytes)) {
-      columnar_batches_.push_back(input);
-      ctx->ooc_metrics.RecordOperatorPeakBytes(columnar_memory_->HeldBytes());
-      return Status::kSuccess;
+      TileView pinned;
+      const Status clone_st = CloneTileToPinned(
+          input, &pinned, nullptr, TileArenaBilling::kExternallyAccounted);
+      if (!clone_st.ok()) {
+        columnar_memory_->Release(bytes);
+        return clone_st;
+      }
+      pinned.SetPositions(nullptr);
+      const size_t pinned_bytes = BufferedTileBytes(pinned);
+      bool charge_ok = true;
+      if (pinned_bytes > bytes) {
+        if (pinned_bytes > avail ||
+            !columnar_memory_->Reserve(pinned_bytes - bytes)) {
+          columnar_memory_->Release(bytes);
+          charge_ok = false;
+        }
+      } else if (pinned_bytes < bytes) {
+        columnar_memory_->Release(bytes - pinned_bytes);
+      }
+      if (charge_ok) {
+        columnar_batches_.push_back(std::move(pinned));
+        ctx->ooc_metrics.RecordOperatorPeakBytes(columnar_memory_->HeldBytes());
+        return Status::kSuccess;
+      }
     }
     RETURN_IF_FAIL(FallBackToRowSort(ctx));
   }
@@ -1454,7 +1605,7 @@ Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
   WorkerState& w = workers_[worker_id];
   w.input_rows += input.Size();
   if (computed_key_indices_.empty() && !limit_.has_value()) {
-    return w.sorter->AddChunk(input);
+    return w.sorter->AddTile(input);
   }
   const bool can_fast_skip_topk =
       limit_.has_value() && computed_key_indices_.empty();
@@ -1466,9 +1617,9 @@ Status OocSortSink::Consume(PipelineContext* ctx, size_t worker_id,
                     ? next_seq_.fetch_add(static_cast<int64_t>(input.Size()),
                                           std::memory_order_relaxed)
                     : 0;
-  for (size_t r = 0; r < input.Size(); ++r) {
+  for (uint32_t r = 0; r < input.Size(); ++r) {
     if (can_fast_skip_topk &&
-        w.sorter->ShouldSkipTopKChunkRow(input, r, sql_key_count)) {
+        w.sorter->ShouldSkipTopKTileRow(input, r, sql_key_count)) {
       ++seq;
       w.sorter->RecordSkippedRow();
       continue;
@@ -1501,7 +1652,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::Finalize(
       return Status::kCorrupt;
     }
     input_rows_ = 0;
-    for (const DataChunk& batch : columnar_batches_) {
+    for (const TileView& batch : columnar_batches_) {
       input_rows_ += batch.Size();
     }
     output_rows_ = input_rows_;
@@ -1758,8 +1909,8 @@ Status OocDistinctSink::TransitionWorkerToSpill(PipelineContext* ctx,
   return Status::kSuccess;
 }
 
-Status OocDistinctSink::Consume(PipelineContext* ctx, size_t worker_id,
-                                const DataChunk& input) {
+Status OocDistinctSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                                    const TileView& input) {
   if (input.Empty()) {
     return Status::kSuccess;
   }
@@ -1780,51 +1931,57 @@ Status OocDistinctSink::Consume(PipelineContext* ctx, size_t worker_id,
           ? std::min<size_t>(kMaxIntSeenEntries, w.budget_bytes / 128)
           : kMaxIntSeenEntries;
   bool use_int_prefilter = false;
-  const int64_t* int_keys = nullptr;
-  const std::vector<uint64_t>* int_nulls = nullptr;
+  const TileColumnView* int_col = nullptr;
+  const int64_t* flat_int_keys = nullptr;
   if (!w.spilled && !w.int_seen_disabled && distinct_on_exprs_.empty() &&
       ((key_cols_.empty() && input.ColumnCount() == 1) ||
        key_cols_.size() == 1)) {
     const slot_t kcol = key_cols_.empty() ? 0 : key_cols_[0];
     if (kcol < input.ColumnCount()) {
-      const ColumnVector& cv = input.ColumnAt(kcol);
-      const ValueType vt = cv.Type();
-      if (!cv.IsHeterogeneous() && !cv.IsUnsigned() &&
+      const TileColumnView& cv = input.Col(kcol);
+      const ValueType vt = cv.logical_type;
+      const bool int_phys =
+          cv.encoding != TileEncoding::kRowRef &&
+          (tile_detail::IsIntLikePhysKind(cv.phys_type.kind) ||
+           cv.phys_type.kind == PhysTypeKind::kNull);
+      if (!cv.is_heterogeneous && !cv.IsUnsigned() &&
           (vt == ValueType::kInt64 || vt == ValueType::kDate ||
            vt == ValueType::kTime) &&
-          cv.IntegerData().size() >= input.PhysicalSize()) {
+          int_phys && cv.phys_rows >= input.PhysicalSize()) {
         if (w.int_seen_type == ValueType::kNull) {
           w.int_seen_type = vt;
         }
         if (w.int_seen_type == vt) {
           use_int_prefilter = true;
-          int_keys = cv.IntegerData().data();
-          int_nulls = &cv.NullBitmap();
+          int_col = &cv;
+          if (cv.encoding == TileEncoding::kFlat &&
+              cv.phys_type.kind == PhysTypeKind::kI64) {
+            flat_int_keys = cv.As<int64_t>();
+          }
         } else {
           w.int_seen.clear();
           w.int_seen_disabled = true;
         }
-      } else if (vt != ValueType::kNull || cv.IsHeterogeneous()) {
+      } else if (vt != ValueType::kNull || cv.is_heterogeneous) {
         w.int_seen.clear();
         w.int_seen_disabled = true;
       }
     }
   }
-  const bool int_has_nulls = int_nulls != nullptr && !int_nulls->empty();
-  for (size_t r = 0; r < input.Size(); ++r) {
+  for (uint32_t r = 0; r < input.Size(); ++r) {
     bool row_is_int_null = false;
     int64_t row_int_key = 0;
     if (use_int_prefilter && !w.spilled) {
-      const size_t pr = input.MapRowIndex(r);
-      const size_t nw = pr >> 6;
-      row_is_int_null = int_has_nulls && nw < int_nulls->size() &&
-                        (((*int_nulls)[nw] >> (pr & 63U)) & 1U) != 0U;
+      const uint32_t pr = input.MapRow(r);
+      row_is_int_null = (pr == kNullRowIndex) || int_col->IsNullPhysical(pr);
       if (row_is_int_null) {
         if (w.int_null_seen) {
           continue;
         }
       } else {
-        row_int_key = int_keys[pr];
+        row_int_key = flat_int_keys != nullptr
+                          ? flat_int_keys[pr]
+                          : tile_detail::ReadIntPhysical(*int_col, pr);
         if (w.int_seen.find(row_int_key) != w.int_seen.end()) {
           continue;
         }

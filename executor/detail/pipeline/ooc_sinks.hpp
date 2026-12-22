@@ -80,12 +80,13 @@ class OocSortSink final : public PipelineSink {
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{256} << 10;
   }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
-  Status Consume(PipelineContext* ctx, size_t worker_id,
-                 const DataChunk& input) override;
+  Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                     const TileView& input) override;
   Status Combine(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
@@ -156,7 +157,7 @@ class OocSortSink final : public PipelineSink {
   std::vector<WorkerState> workers_;
   std::atomic<int64_t> next_seq_{0};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
-  std::vector<DataChunk> columnar_batches_;
+  std::vector<TileView> columnar_batches_;
   std::optional<QueryMemoryGrant::LocalBatchCache> columnar_memory_;
   std::shared_ptr<SharedTopKFence> shared_fence_;
 };
@@ -181,10 +182,11 @@ class OocDistinctSink final : public PipelineSink {
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{256} << 10;
   }
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
-  Status Consume(PipelineContext* ctx, size_t worker_id,
-                 const DataChunk& input) override;
+  Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                     const TileView& input) override;
   Status Combine(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
