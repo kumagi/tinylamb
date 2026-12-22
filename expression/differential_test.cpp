@@ -2447,4 +2447,83 @@ TEST(DifferentialTest, SubstrAsciiUtf8AndEdgeCaseParity) {
   tally.Summarize("substr ascii/utf8/nul/orphan/edge-case parity");
 }
 
+TEST(DifferentialTest, CastInt64ToDateBoundaryAndSignedZeroAndShortCircuit) {
+  const Schema schema(
+      "t", {Column("i", ValueType::kInt64), Column("j", ValueType::kInt64),
+            Column("d", ValueType::kDouble)});
+  const std::vector<Row> rows = {
+      Row({Value(int64_t{-719163}), Value(int64_t{2}), Value(-0.0)}),
+      Row({Value(int64_t{-719162}), Value(int64_t{0}), Value(0.0)}),
+      Row({Value(int64_t{0}), Value(int64_t{2}),
+           Value(std::numeric_limits<double>::quiet_NaN())}),
+      Row({Value(int64_t{1}), Value(int64_t{2}), Value(-1.0)}),
+      Row({Value(int64_t{2932896}), Value(int64_t{-1}),
+           Value(std::numeric_limits<double>::infinity())}),
+      Row({Value(int64_t{2932897}), Value(int64_t{1}),
+           Value(-std::numeric_limits<double>::infinity())}),
+      Row({Value(std::numeric_limits<int64_t>::min()), Value(int64_t{-1}),
+           Value(-0.0)}),
+      Row({Value(), Value(int64_t{2}), Value()}),
+  };
+  const std::vector<std::pair<std::string, Expression>> cases = {
+      {"cast_i64_date", CastExpressionExp(ColumnValueExp("i"), "DATE",
+                                          /*return_null_on_error=*/false)},
+      {"safe_cast_i64_date", CastExpressionExp(ColumnValueExp("i"), "DATE",
+                                               /*return_null_on_error=*/true)},
+      {"abs_double", FunctionCallExp("abs", {ColumnValueExp("d")})},
+      {"and_short_circuit",
+       BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kAnd,
+                           ColumnValueExp("j"))},
+      {"or_short_circuit",
+       BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kOr,
+                           ColumnValueExp("j"))},
+      {"div_i64",
+       FunctionCallExp("div", {ColumnValueExp("i"), ColumnValueExp("j")})},
+      {"mod_i64",
+       BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kModulo,
+                           ColumnValueExp("j"))},
+  };
+
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  DifferentialTally tally;
+  for (const auto& [name, expr] : cases) {
+    const Expression rewritten = rewriter.Rewrite(expr);
+    const auto bytecode = BytecodeCompiler::Compile(expr, schema);
+    for (const Row& row : rows) {
+      const std::string input = DescribeRow(schema, row);
+      tally.Compare(name, input,
+                    {{"ast", EvaluateAst(expr, row, schema)},
+                     {"rewritten_ast", EvaluateAst(rewritten, row, schema)},
+                     {"bytecode", EvaluateBytecode(bytecode, schema, row)},
+                     {"relational", EvaluateDetailPath(expr, row, schema)}});
+    }
+  }
+  tally.Summarize("date cast boundary, signed zero, and short-circuit parity");
+
+  if (!JitInt64Kernels::Available()) return;
+  using enum LambScalar::Kind;
+  const LambScalar cast_prog{{{kInput, 0, 0, {}, ValueType::kInt64},
+                              {kCast, 0, 0, {}, ValueType::kDate}}};
+  const auto cast_jit = JitInt64Kernels::CompileStage(cast_prog);
+  ASSERT_TRUE(cast_jit);
+  const Expression cast_expr = CastExpressionExp(
+      ColumnValueExp("i"), "DATE", /*return_null_on_error=*/false);
+  for (const int64_t day :
+       {int64_t{-719163}, int64_t{-719162}, int64_t{0}, int64_t{2932896},
+        int64_t{2932897}, kDateMaxDays, kDateMaxDays + 1}) {
+    const auto ast = cast_expr->TryEvaluate(
+        Row({Value(day), Value(int64_t{0}), Value(0.0)}), schema);
+    const LambScalar::Input in{&day, nullptr};
+    int64_t out = 0;
+    uint64_t nf = ~0ULL;
+    const uint64_t rc = cast_jit->RunStage(&in, nullptr, nullptr, 1, &out, &nf);
+    EXPECT_EQ(rc == 1U, ast.HasValue()) << "day=" << day;
+    if (ast.HasValue()) {
+      EXPECT_EQ(out, ast.Value().value.int_value) << "day=" << day;
+      EXPECT_EQ(nf, 0ULL) << "day=" << day;
+    }
+  }
+}
+
 }  // namespace tinylamb

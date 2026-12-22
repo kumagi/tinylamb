@@ -2492,12 +2492,15 @@ SsaLane EmitBinarySsa(IrUnit& u, BO op, const SsaLane& l, const SsaLane& r,
     return {u.Z64(u.b.CreateICmp(*pred, l.bits, r.bits)), en};
   }
   if (op == kAnd || op == kOr || op == kXor) {
-    *err = u.Or(EmitNonBool(u, l), EmitNonBool(u, r));
     Val *lnz = u.Ne(l.bits, z), *rnz = u.Ne(r.bits, z);
     if (op == kXor) {
+      *err = u.Or(EmitNonBool(u, l), EmitNonBool(u, r));
       return {u.Z64(u.Xor(lnz, rnz)), en};
     }
     const bool is_and = op == kAnd;
+    Val* rhs_active = u.Or(l.is_null, is_and ? lnz : u.Not(lnz));
+    *err = u.Or(EmitNonBool(u, l),
+                u.Sel(rhs_active, EmitNonBool(u, r), BFalse(u)));
     if (l.is_null == BFalse(u) && r.is_null == BFalse(u)) {
       return {u.Z64(is_and ? u.And(lnz, rnz) : u.Or(lnz, rnz)), BFalse(u)};
     }
@@ -4060,35 +4063,6 @@ void CodegenBuilder::EmitStage(
   for (size_t i = 0; i < programs.size(); ++i)
     bindings[i].derived = init_derived(*programs[i], bindings[i].literals);
   const DerivedMap empty_derived;
-  struct IntRange {
-    int64_t lo{};
-    int64_t hi{};
-  };
-  auto try_range_binary = [](BO op, IntRange a,
-                             IntRange b) noexcept -> optional<IntRange> {
-    using I128 = __int128;
-    constexpr I128 kMin = kI64Min;
-    constexpr I128 kMax = kI64Max;
-    I128 lo = 0, hi = 0;
-    if (op == BO::kAdd) {
-      lo = I128(a.lo) + I128(b.lo);
-      hi = I128(a.hi) + I128(b.hi);
-    } else if (op == BO::kSubtract) {
-      lo = I128(a.lo) - I128(b.hi);
-      hi = I128(a.hi) - I128(b.lo);
-    } else if (op == BO::kMultiply) {
-      const I128 p0 = I128(a.lo) * I128(b.lo);
-      const I128 p1 = I128(a.lo) * I128(b.hi);
-      const I128 p2 = I128(a.hi) * I128(b.lo);
-      const I128 p3 = I128(a.hi) * I128(b.hi);
-      lo = std::min({p0, p1, p2, p3});
-      hi = std::max({p0, p1, p2, p3});
-    } else {
-      return std::nullopt;
-    }
-    if (lo < kMin || hi > kMax) return std::nullopt;
-    return IntRange{static_cast<int64_t>(lo), static_cast<int64_t>(hi)};
-  };
   struct Checked {
     SsaLane value;
     Val* failed{};
@@ -5809,60 +5783,6 @@ void CodegenBuilder::EmitStage(
                 break;
               }
             }
-            auto parse_bound = [&](uint32_t cmp_id, uint32_t* x_id,
-                                   uint32_t* lit_id, bool* is_lo) -> bool {
-              const auto& ci = program.code[cmp_id];
-              if (ci.kind != kBinary || (ci.op != BO::kGreaterThanEquals &&
-                                         ci.op != BO::kLessThanEquals))
-                return false;
-              const auto& cl = program.code[ci.lhs];
-              const auto& cr = program.code[ci.rhs];
-              if (cl.type != cr.type ||
-                  (cl.type != ValueType::kInt64 &&
-                   cl.type != ValueType::kDate) ||
-                  LambScalar::Predicate(cl) || LambScalar::Predicate(cr))
-                return false;
-              if (LambScalar::IsLiteralLeaf(cr.kind)) {
-                *x_id = ci.lhs;
-                *lit_id = ci.rhs;
-                *is_lo = ci.op == BO::kGreaterThanEquals;
-                return true;
-              }
-              if (LambScalar::IsLiteralLeaf(cl.kind)) {
-                *x_id = ci.rhs;
-                *lit_id = ci.lhs;
-                *is_lo = ci.op == BO::kLessThanEquals;
-                return true;
-              }
-              return false;
-            };
-            uint32_t x1 = 0, l1 = 0, x2 = 0, l2 = 0;
-            bool lo1 = false, lo2 = false;
-            // InstMayError(x1) is intentionally shallow: for x1 == x2 both
-            // comparisons share values[x1].failed (and bounds are non-throwing
-            // literal leaves), so keeping values[inst.lhs].failed preserves
-            // operand errors.
-            if (parse_bound(inst.lhs, &x1, &l1, &lo1) &&
-                parse_bound(inst.rhs, &x2, &l2, &lo2) && lo1 != lo2 &&
-                !program.InstMayError(x1) &&
-                (x1 == x2 || (program.code[x1].kind == kInput &&
-                              program.code[x2].kind == kInput &&
-                              program.code[x1].lhs == program.code[x2].lhs &&
-                              program.code[x1].type == program.code[x2].type &&
-                              !program.code[x1].predicate_result &&
-                              !program.code[x2].predicate_result))) {
-              const auto& xv = values[x1].value;
-              const auto& lov = values[lo1 ? l1 : l2].value;
-              const auto& hiv = values[lo1 ? l2 : l1].value;
-              // (u64)(x - lo) <= (u64)(hi - lo) gated on signed lo <= hi; NULL
-              // x stays NULL (NULL AND NULL == NULL in 3VL).
-              Val* ordered = u.b.CreateICmpSLE(lov.bits, hiv.bits);
-              Val* span = u.Sub(hiv.bits, lov.bits);
-              Val* in_rng = u.And(ordered, u.InRangeU(xv.bits, lov.bits, span));
-              value = SsaLane{u.Z64(in_rng), xv.is_null};
-              failed = values[inst.lhs].failed;
-              break;
-            }
           }
           const bool floating =
               inst.type == ValueType::kDouble || lhs.is_double || rhs.is_double;
@@ -5881,10 +5801,14 @@ void CodegenBuilder::EmitStage(
             optional<Proven<IntRange>> proven;
             if (root_nonnull && values[inst.lhs].range &&
                 values[inst.rhs].range) {
-              if (const auto r =
-                      try_range_binary(inst.op, values[inst.lhs].range->value,
-                                       values[inst.rhs].range->value))
-                proven = Proven<IntRange>{*r};
+              const IntRange& lr = values[inst.lhs].range->value;
+              const IntRange& rr = values[inst.rhs].range->value;
+              const CheckedIntRange cr =
+                  inst.op == BO::kAdd        ? IntRange::Add(lr, rr)
+                  : inst.op == BO::kSubtract ? IntRange::Sub(lr, rr)
+                                             : IntRange::Mul(lr, rr);
+              if (cr.overflow_free && !cr.is_empty)
+                proven = Proven<IntRange>{IntRange::FromChecked(cr)};
             }
             if (proven || (sf && sf->unchecked != FactStrength::kNone)) {
               Val* res =
@@ -5900,8 +5824,8 @@ void CodegenBuilder::EmitStage(
               range = proven;
               handled_arith = true;
               if (inst.type == ValueType::kDate &&
-                  ((proven && proven->value.lo >= kDateMinDays &&
-                    proven->value.hi <= kDateMaxDays) ||
+                  ((proven &&
+                    proven->value.Within(kDateMinDays, kDateMaxDays)) ||
                    (sf && sf->date_range_check_free != FactStrength::kNone))) {
                 date_in_range = true;
               }
@@ -5948,14 +5872,15 @@ void CodegenBuilder::EmitStage(
                              u.Sel(u.Sgt(value.bits, hi), hi, value.bits));
         }
         if (value.is_null == BFalse(u) && !range)
-          range = Proven<IntRange>{{kDateMinDays, kDateMaxDays}};
+          range =
+              Proven<IntRange>{IntRange::Bounded(kDateMinDays, kDateMaxDays)};
       } else if (value.is_null == BFalse(u) && !range) {
         if (inst.kind == kImm && inst.type == ValueType::kInt64) {
           const int64_t v = program.imm_words[inst.lhs];
-          range = Proven<IntRange>{{v, v}};
+          range = Proven<IntRange>{IntRange::Singleton(v)};
         } else if (inst.kind == kCallBuiltin &&
                    inst.builtin == ScalarFunctionId::kBitCount) {
-          range = Proven<IntRange>{{0, 64}};
+          range = Proven<IntRange>{IntRange::Bounded(0, 64)};
         }
       }
       note_uncaught(id, failed);
@@ -6936,14 +6861,19 @@ void CodegenBuilder::EmitStage(
                        vi1(false), false};
             } else if (inst.op == BO::kAnd || inst.op == BO::kOr ||
                        inst.op == BO::kXor) {
-              e = u.b.CreateOr(v_nonbool(l), v_nonbool(r));
               Val* lnz = u.b.CreateICmpNE(l.bits, vi64(0));
               Val* rnz = u.b.CreateICmpNE(r.bits, vi64(0));
               if (inst.op == BO::kXor) {
+                e = u.b.CreateOr(v_nonbool(l), v_nonbool(r));
                 value = {u.b.CreateZExt(u.b.CreateXor(lnz, rnz), v64), en,
                          false};
               } else {
                 const bool is_and = inst.op == BO::kAnd;
+                Val* rhs_active =
+                    u.b.CreateOr(l.is_null, is_and ? lnz : u.b.CreateNot(lnz));
+                e = u.b.CreateOr(
+                    v_nonbool(l),
+                    u.b.CreateSelect(rhs_active, v_nonbool(r), vi1(false)));
                 Val* lt = u.b.CreateAnd(u.b.CreateNot(l.is_null), lnz);
                 Val* rt = u.b.CreateAnd(u.b.CreateNot(r.is_null), rnz);
                 Val* rb = is_and ? u.b.CreateAnd(lt, rt) : u.b.CreateOr(lt, rt);

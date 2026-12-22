@@ -12046,4 +12046,228 @@ TEST(JitTest, AggStateLayoutPackedSizesAndMinCountBounds) {
   }
 }
 
+TEST(JitTest, LogicalAndOrShortCircuitsNonBoolRhsInScalarAndSimd) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  constexpr size_t kN = 128;
+  for (const auto op : {BinaryOperation::kAnd, BinaryOperation::kOr}) {
+    const LambScalar prog{{{kInput, 0},
+                           {kCheckBool, 0, 0, op},
+                           {kInput, 1},
+                           {kCheckBool, 2, 0, op},
+                           {kBinary, 1, 3, op},
+                           {kIsError, 4}}};
+    ASSERT_TRUE(prog.Valid());
+    const LambScalar* ps[] = {&prog};
+    StageProgram sp = StageProgram::Build(nullptr, ps);
+    PlanStageRegions(sp);
+    ASSERT_TRUE(sp.rof_planned);
+    auto scalar_k = JitInt64Kernels::CompileStage(prog);
+    auto simd_k = JitInt64Kernels::CompileStage(prog, nullptr, {}, &sp);
+    ASSERT_TRUE(scalar_k);
+    ASSERT_TRUE(simd_k);
+
+    const int64_t stop = op == BinaryOperation::kOr ? 1 : 0;
+    std::vector<int64_t> lhs(kN, stop), rhs(kN, 2);
+    std::vector<uint64_t> lhs_null(kN / 64, 0);
+    // Active non-bool RHS rows: non-short-circuiting LHS and NULL LHS.
+    lhs[5] = 1 - stop;
+    lhs_null[1] |= uint64_t{1} << 3;  // row 67: NULL AND/OR 2 -> error
+    // Active valid RHS row.
+    lhs[10] = 1 - stop;
+    rhs[10] = stop;
+    // Non-bool LHS must still error even if RHS is valid.
+    lhs[20] = 7;
+    rhs[20] = stop;
+    const LambScalar::Input ins[] = {{lhs.data(), lhs_null.data()},
+                                     {rhs.data(), nullptr}};
+    std::vector<int64_t> out_s(kN, -1), out_v(kN, -1);
+    std::vector<uint64_t> nf_s(kN / 64, ~0ULL), nf_v(kN / 64, ~0ULL);
+
+    ASSERT_EQ(scalar_k->RunStage(ins, nullptr, nullptr, kN, out_s.data(),
+                                 nf_s.data()),
+              kN);
+    ASSERT_EQ(
+        simd_k->RunStage(ins, nullptr, nullptr, kN, out_v.data(), nf_v.data()),
+        kN);
+
+    for (size_t i = 0; i < kN; ++i) {
+      const int64_t expect_err = (i == 5 || i == 67 || i == 20) ? 1 : 0;
+      EXPECT_EQ(out_s[i], expect_err) << "scalar row " << i;
+      EXPECT_EQ(out_v[i], expect_err) << "simd row " << i;
+    }
+    EXPECT_EQ(nf_s[0], 0ULL);
+    EXPECT_EQ(nf_s[1], 0ULL);
+    EXPECT_EQ(nf_v[0], 0ULL);
+    EXPECT_EQ(nf_v[1], 0ULL);
+
+    // Also test the all-non-null (hot) path with a short-circuited RHS=2 and
+    // no ISERROR wrapper so an unmasked non-bool leak returns UINT64_MAX.
+    const LambScalar raw{{{kInput, 0},
+                          {kCheckBool, 0, 0, op},
+                          {kInput, 1},
+                          {kCheckBool, 2, 0, op},
+                          {kBinary, 1, 3, op}}};
+    const LambScalar* rps[] = {&raw};
+    StageProgram rsp = StageProgram::Build(nullptr, rps);
+    PlanStageRegions(rsp);
+    auto raw_s = JitInt64Kernels::CompileStage(raw);
+    auto raw_v = JitInt64Kernels::CompileStage(raw, nullptr, {}, &rsp);
+    ASSERT_TRUE(raw_s);
+    ASSERT_TRUE(raw_v);
+    std::vector<int64_t> stop_lhs(kN, stop), bad_rhs(kN, 2);
+    const LambScalar::Input hot_ins[] = {{stop_lhs.data(), nullptr},
+                                         {bad_rhs.data(), nullptr}};
+    ASSERT_EQ(raw_s->RunStage(hot_ins, nullptr, nullptr, kN, out_s.data(),
+                              nf_s.data()),
+              kN);
+    ASSERT_EQ(raw_v->RunStage(hot_ins, nullptr, nullptr, kN, out_v.data(),
+                              nf_v.data()),
+              kN);
+    for (size_t i = 0; i < kN; ++i) {
+      EXPECT_EQ(out_s[i], stop);
+      EXPECT_EQ(out_v[i], stop);
+    }
+
+    // Pass kInput with predicate_result=true directly (bypassing kCheckBool's
+    // `bits & 1` mask) so EmitNonBool / v_nonbool actually observe payload 2.
+    LambScalar::Inst p_lhs{kInput, 0};
+    LambScalar::Inst p_rhs{kInput, 1};
+    p_lhs.predicate_result = true;
+    p_rhs.predicate_result = true;
+    const LambScalar direct_iserr{
+        {p_lhs, p_rhs, {kBinary, 0, 1, op}, {kIsError, 2}}};
+    const LambScalar direct_raw{{p_lhs, p_rhs, {kBinary, 0, 1, op}}};
+    ASSERT_TRUE(direct_iserr.Valid());
+    ASSERT_TRUE(direct_raw.Valid());
+    const LambScalar* dps[] = {&direct_iserr};
+    StageProgram dsp = StageProgram::Build(nullptr, dps);
+    PlanStageRegions(dsp);
+    auto ds = JitInt64Kernels::CompileStage(direct_iserr);
+    auto dv = JitInt64Kernels::CompileStage(direct_iserr, nullptr, {}, &dsp);
+    ASSERT_TRUE(ds);
+    ASSERT_TRUE(dv);
+    ASSERT_EQ(
+        ds->RunStage(ins, nullptr, nullptr, kN, out_s.data(), nf_s.data()), kN);
+    ASSERT_EQ(
+        dv->RunStage(ins, nullptr, nullptr, kN, out_v.data(), nf_v.data()), kN);
+    for (size_t i = 0; i < kN; ++i) {
+      const int64_t expect_err = (i == 5 || i == 67 || i == 20) ? 1 : 0;
+      EXPECT_EQ(out_s[i], expect_err) << "direct scalar row " << i;
+      EXPECT_EQ(out_v[i], expect_err) << "direct simd row " << i;
+    }
+
+    const LambScalar* drps[] = {&direct_raw};
+    StageProgram drsp = StageProgram::Build(nullptr, drps);
+    PlanStageRegions(drsp);
+    auto drs = JitInt64Kernels::CompileStage(direct_raw);
+    auto drv = JitInt64Kernels::CompileStage(direct_raw, nullptr, {}, &drsp);
+    ASSERT_TRUE(drs);
+    ASSERT_TRUE(drv);
+    ASSERT_EQ(
+        drs->RunStage(hot_ins, nullptr, nullptr, kN, out_s.data(), nf_s.data()),
+        kN);
+    ASSERT_EQ(
+        drv->RunStage(hot_ins, nullptr, nullptr, kN, out_v.data(), nf_v.data()),
+        kN);
+    for (size_t i = 0; i < kN; ++i) {
+      EXPECT_EQ(out_s[i], stop);
+      EXPECT_EQ(out_v[i], stop);
+    }
+  }
+
+  // XOR never short-circuits: non-bool RHS must error for both 0 and 1 LHS.
+  LambScalar::Inst x_lhs{kInput, 0};
+  LambScalar::Inst x_rhs{kInput, 1};
+  x_lhs.predicate_result = true;
+  x_rhs.predicate_result = true;
+  const LambScalar xor_prog{
+      {x_lhs, x_rhs, {kBinary, 0, 1, BinaryOperation::kXor}, {kIsError, 2}}};
+  ASSERT_TRUE(xor_prog.Valid());
+  const LambScalar* xps[] = {&xor_prog};
+  StageProgram xsp = StageProgram::Build(nullptr, xps);
+  PlanStageRegions(xsp);
+  auto xs = JitInt64Kernels::CompileStage(xor_prog);
+  auto xv = JitInt64Kernels::CompileStage(xor_prog, nullptr, {}, &xsp);
+  ASSERT_TRUE(xs);
+  ASSERT_TRUE(xv);
+  std::vector<int64_t> xl(kN, 0), xr(kN, 2), out_s(kN, -1), out_v(kN, -1);
+  for (size_t i = 0; i < kN; ++i) xl[i] = static_cast<int64_t>(i & 1U);
+  std::vector<uint64_t> nf_s(kN / 64, 0), nf_v(kN / 64, 0);
+  const LambScalar::Input xins[] = {{xl.data(), nullptr}, {xr.data(), nullptr}};
+  ASSERT_EQ(xs->RunStage(xins, nullptr, nullptr, kN, out_s.data(), nf_s.data()),
+            kN);
+  ASSERT_EQ(xv->RunStage(xins, nullptr, nullptr, kN, out_v.data(), nf_v.data()),
+            kN);
+  for (size_t i = 0; i < kN; ++i) {
+    EXPECT_EQ(out_s[i], 1);
+    EXPECT_EQ(out_v[i], 1);
+  }
+}
+
+TEST(JitTest, CastInt64ToDateGuardedLowerBoundRejectsBeforeYearOne) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  const LambScalar prog{{{kInput, 0, 0, {}, ValueType::kInt64},
+                         {kCast, 0, 0, {}, ValueType::kDate}}};
+  ASSERT_TRUE(prog.Valid());
+  ZoneMap zm;
+  zm.AddIntRange(-719163, -719162, 2);
+  const Guard<const ZoneMap*> zms[] = {Guard<const ZoneMap*>{&zm}};
+  StageInputGuards guards;
+  guards.zone_maps = zms;
+  auto k = JitInt64Kernels::CompileStage(prog, nullptr, {}, nullptr, &guards);
+  ASSERT_TRUE(k);
+
+  const int64_t ok_day = -719162;   // 0001-01-01
+  const int64_t bad_day = -719163;  // 0000-12-31
+  int64_t out = 0;
+  uint64_t nf = ~0ULL;
+  const LambScalar::Input ok_in{&ok_day, nullptr};
+  const LambScalar::Input bad_in{&bad_day, nullptr};
+
+  EXPECT_EQ(k->RunStage(&ok_in, nullptr, nullptr, 1, &out, &nf), 1U);
+  EXPECT_EQ(out, -719162);
+  EXPECT_EQ(nf, 0ULL);
+  EXPECT_EQ(k->RunStage(&bad_in, nullptr, nullptr, 1, &out, &nf), UINT64_MAX);
+
+  // Exercise the guarded IFERROR recovery arm + downstream
+  // date_range_check_free: if CAST(-719163 AS DATE) were falsely marked kNever,
+  // IFERROR would drop kDateMaxDays and `+ 1` would skip the DATE range check.
+  const LambScalar iferr_add(
+      {{kInput, 0, 0, {}, ValueType::kInt64},
+       {kCast, 0, 0, {}, ValueType::kDate},
+       {kImm, 0, 0, {}, ValueType::kDate},
+       {kIfError, 1, 2, {}, ValueType::kDate},
+       {kImm, 1, 0, {}, ValueType::kInt64},
+       {kBinary, 3, 4, BinaryOperation::kAdd, ValueType::kDate}},
+      {}, {}, {}, {kDateMaxDays, 1});
+  ASSERT_TRUE(iferr_add.Valid());
+  const LambScalar* ips[] = {&iferr_add};
+  StageProgram isp = StageProgram::Build(nullptr, ips);
+  PlanStageRegions(isp);
+  auto ks =
+      JitInt64Kernels::CompileStage(iferr_add, nullptr, {}, nullptr, &guards);
+  auto kv =
+      JitInt64Kernels::CompileStage(iferr_add, nullptr, {}, &isp, &guards);
+  ASSERT_TRUE(ks);
+  ASSERT_TRUE(kv);
+  constexpr size_t kN = 64;
+  std::vector<int64_t> ok_vec(kN, -719162), bad_vec(kN, -719162), out_v(kN, 0);
+  bad_vec[7] = -719163;
+  uint64_t nf_v = ~0ULL;
+  const LambScalar::Input ok_vin{ok_vec.data(), nullptr};
+  const LambScalar::Input bad_vin{bad_vec.data(), nullptr};
+  EXPECT_EQ(ks->RunStage(&ok_vin, nullptr, nullptr, kN, out_v.data(), &nf_v),
+            kN);
+  EXPECT_EQ(out_v[0], -719161);
+  EXPECT_EQ(ks->RunStage(&bad_vin, nullptr, nullptr, kN, out_v.data(), &nf_v),
+            UINT64_MAX);
+  EXPECT_EQ(kv->RunStage(&ok_vin, nullptr, nullptr, kN, out_v.data(), &nf_v),
+            kN);
+  EXPECT_EQ(out_v[0], -719161);
+  EXPECT_EQ(kv->RunStage(&bad_vin, nullptr, nullptr, kN, out_v.data(), &nf_v),
+            UINT64_MAX);
+}
+
 }  // namespace tinylamb
