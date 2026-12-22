@@ -310,8 +310,8 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 | `TINYLAMB_SMALL_HASH_IDX` | Use two hash slots per PAX row instead of four, rounded up to a power of two. |
 | `TINYLAMB_VALDBG` | PAX validation diagnostics. |
 | `TINYLAMB_FORCE_SIMD_ISA` | Startup-cached SIMD comparison ISA override (`executor/simd_comparison.cpp`, `executor/simd_comparison.hpp`): one of `auto`, `scalar`, `sse2`, `avx2`, `avx512`, `neon`; unknown names silently fall back to `auto`. |
-| `TINYLAMB_JIT_THRESHOLD_ROWS` | Strict unsigned decimal row threshold for default LLVM JIT promotion (`expression/jit.cpp`, default `65536`; leading whitespace, signs, overflow, or non-digits fall back to the default). |
-| `TINYLAMB_JIT_EARLY_PROMOTION_ROWS` | Strict unsigned decimal row threshold for early full-batch LLVM JIT promotion (`expression/jit.cpp`, default `16384`; leading whitespace, signs, overflow, or non-digits fall back to the default). |
+| `TINYLAMB_JIT_THRESHOLD_ROWS` | Strict unsigned decimal row threshold for default LLVM JIT promotion (`expression/jit.cpp`, default `1024`; leading whitespace, signs, overflow, or non-digits fall back to the default). |
+| `TINYLAMB_JIT_EARLY_PROMOTION_ROWS` | Strict unsigned decimal row threshold for early full-batch LLVM JIT promotion (`expression/jit.cpp`, default `1024`; leading whitespace, signs, overflow, or non-digits fall back to the default). |
 | `TINYLAMB_PAX_JIT_MAX_ROWS` | Unsigned integer maximum table row count allowed when building a full `PaxChunk` for PAX JIT (default `10000000`; `table/lstable_bridge.cpp`). |
 | `TINYLAMB_DISABLE_PAX_NATIVE_ENCODING` | Disable PAX native column encoding in `table/lstable_bridge.cpp` and `table/tlcs_file.cpp`; PAX native encoding is used only when unset or exactly `"0"`. |
 

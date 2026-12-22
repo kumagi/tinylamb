@@ -322,7 +322,7 @@ code remains reusable. This avoids repeatedly optimizing modules under
 severe cache pressure. The module must be destroyed before its LLVM
 context on every exit, including rejected compilations.
 
-Promotion rules (default: `JitDefaultThresholdRows()` = 65,536 rows, or early promotion at `JitEarlyPromotionRows()` = 16,384 rows on a full 1,024-row batch, overridable via `TINYLAMB_JIT_THRESHOLD_ROWS` / `TINYLAMB_JIT_EARLY_PROMOTION_ROWS`) live in executor
+Promotion rules (default: `JitDefaultThresholdRows()` = 1,024 rows, or early promotion at `JitEarlyPromotionRows()` = 1,024 rows on a full 1,024-row batch, overridable via `TINYLAMB_JIT_THRESHOLD_ROWS` / `TINYLAMB_JIT_EARLY_PROMOTION_ROWS`) live in executor
 code and `docs/jit_profile.md`. **New JIT shapes must be justified against an
 existing bytecode program**, not against ad-hoc AST rewrites.
 

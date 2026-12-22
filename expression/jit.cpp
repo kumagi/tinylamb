@@ -13558,10 +13558,10 @@ double JitGroupAggKernel::CompileMilliseconds() const noexcept {
 }
 
 size_t JitDefaultThresholdRows() noexcept {
-  return ParseJitRowThresholdEnv("TINYLAMB_JIT_THRESHOLD_ROWS", 65'536);
+  return ParseJitRowThresholdEnv("TINYLAMB_JIT_THRESHOLD_ROWS", 1'024);
 }
 size_t JitEarlyPromotionRows() noexcept {
-  return ParseJitRowThresholdEnv("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", 16'384);
+  return ParseJitRowThresholdEnv("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", 1'024);
 }
 JitBatchKernel::JitBatchKernel(std::span<const Input> inputs, bool pull,
                                bool dense)

@@ -25,7 +25,7 @@
 ## 実装上の注意(2026-08-24 レビュー反映)
 
 - 本稿は測定記録。昇格判定は静的ヒューリスティクス(プロファイラによる動的判定は未実装)。
-- 式 JIT の昇格条件は呼び出し元によって異なる。現行の既定昇格閾値は `JitDefaultThresholdRows()` = 65,536 行（`TINYLAMB_JIT_THRESHOLD_ROWS`）、および満幅（1,024 行）バッチ時の早期昇格 `JitEarlyPromotionRows()` = 16,384 行（`TINYLAMB_JIT_EARLY_PROMOTION_ROWS`）（旧既定の 2,000 万行 / 512K 行から引き下げ済み）。
+- 式 JIT の昇格条件は呼び出し元によって異なる。現行の既定昇格閾値は `JitDefaultThresholdRows()` = 1,024 行（`TINYLAMB_JIT_THRESHOLD_ROWS`）、および満幅（1,024 行）バッチ時の早期昇格 `JitEarlyPromotionRows()` = 1,024 行（`TINYLAMB_JIT_EARLY_PROMOTION_ROWS`）（旧既定の 65,536 行 / 16,384 行から引き下げ済み）。
 - `Selection` の数値述語は LambIR の命令列を通常実行と `CompileStage` で共有し、NULL を含む真偽列を論理行順で返す。パイプラインの `FilterOp` は同じ命令列から通過行の番号を生成できる。
 - 対応外の式はバイトコード VM（`BytecodeProgram::TryEvaluateBatch`）または AST で評価する（旧 `JitBranchlessProgram` は廃止済み）。バッチの評価に失敗したときは行ごとの評価で、他の条件によるエラーの抑制を確認する。ゾーンマップによる除外は述語評価に先行する。
 - break_even 約2097万は測定グリッド最大点(LLVM ORC compile 約2.36ms、測定環境依存)。

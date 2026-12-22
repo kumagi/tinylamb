@@ -2778,8 +2778,8 @@ TEST(JitTest, JitRowThresholdEnvRejectsNegativeLeadingSpaceAndOverflow) {
   (void)::tinylamb::platform::UnsetEnv("TINYLAMB_JIT_THRESHOLD_ROWS");
   (void)::tinylamb::platform::UnsetEnv("TINYLAMB_JIT_EARLY_PROMOTION_ROWS");
 
-  EXPECT_EQ(JitDefaultThresholdRows(), 65536U);
-  EXPECT_EQ(JitEarlyPromotionRows(), 16384U);
+  EXPECT_EQ(JitDefaultThresholdRows(), 1024U);
+  EXPECT_EQ(JitEarlyPromotionRows(), 1024U);
 
   for (const char* bad : {"", "-1", " -1", "+100", " 100", "100x",
                           "99999999999999999999999999999999"}) {
@@ -2788,8 +2788,8 @@ TEST(JitTest, JitRowThresholdEnvRejectsNegativeLeadingSpaceAndOverflow) {
     ASSERT_EQ(::tinylamb::platform::SetEnv("TINYLAMB_JIT_EARLY_PROMOTION_ROWS",
                                            bad, 1),
               0);
-    EXPECT_EQ(JitDefaultThresholdRows(), 65536U) << "bad=" << bad;
-    EXPECT_EQ(JitEarlyPromotionRows(), 16384U) << "bad=" << bad;
+    EXPECT_EQ(JitDefaultThresholdRows(), 1024U) << "bad=" << bad;
+    EXPECT_EQ(JitEarlyPromotionRows(), 1024U) << "bad=" << bad;
   }
 
   ASSERT_EQ(
