@@ -67,6 +67,39 @@ G0_GRANT_CHECK_PROBES = (
     "Q07_left_reorder_inner",
     "Q26_cte_multi_use",
 )
+G1_SCALE_JOIN_NAMES = (
+    "S1_star_15way",
+    "S2_join_100way",
+)
+# G2 CE improvements (G0 baseline: Q15=666.6, Q49=500.0).
+G2_QERROR_LIMITS: dict[str, float] = {
+    "Q15_window_unpart_topn": 5.0,
+    "Q49_ce_oor_after_insert": 10.0,
+}
+# G3 single-Memo / decorrelation / pushdown probes (plan §6 G3).
+G3_SINGLE_MEMO_PROBES = (
+    "Q12_multi_count_distinct",
+    "Q14_window_topn_qualify",
+    "Q15_window_unpart_topn",
+    "Q17_groupby_plus_window",
+    "Q19_corr_or_exists",
+    "Q20_corr_scalar_count_sel",
+    "Q21_corr_nonequi_scalar",
+    "Q22_corr_avg_q17",
+    "Q23_corr_top1",
+    "Q28_intersect_except",
+    "Q45_rollup",
+    "Q47_2level_corr",
+    "Q48_union_filter_push",
+)
+G3_DECORRELATED_PROBES = (
+    "Q19_corr_or_exists",
+    "Q20_corr_scalar_count_sel",
+    "Q21_corr_nonequi_scalar",
+    "Q22_corr_avg_q17",
+    "Q23_corr_top1",
+    "Q47_2level_corr",
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -78,6 +111,8 @@ class Probe:
   expected_output: tuple[str, ...] | None = None
   # Optional check on SQL executed after setup (Q49 appends 500 rows first).
   pre_sql: str | None = None
+  # If True, run `EXPLAIN` (plan-only smoke) instead of `EXPLAIN ANALYZE`.
+  explain_only: bool = False
 
 
 def build_setup_sql() -> str:
@@ -270,6 +305,61 @@ def build_probes() -> list[Probe]:
   ]
 
 
+def build_scale_join_setup_sql() -> str:
+  """Generate isolated DDL + data + ANALYZE for G1+ 15-star & N=100 probes."""
+  fk_cols = ", ".join(f"k{i} INT64 NOT NULL" for i in range(1, 15))
+  stmts = [
+      f"CREATE TABLE s_fact (id INT64 PRIMARY KEY, {fk_cols}, v INT64 NOT NULL);"
+  ]
+  dim_vals = ",".join(f"({x}, {x})" for x in range(100))
+  for i in range(1, 15):
+    stmts.append(f"CREATE TABLE s_d{i:02d} (id INT64 PRIMARY KEY, v INT64 NOT NULL);")
+    stmts.append(f"INSERT INTO s_d{i:02d} VALUES {dim_vals};")
+
+  for start in range(0, 1000, 500):
+    rows = []
+    for r in range(start, min(start + 500, 1000)):
+      ks = [str((r + i) % 100) for i in range(1, 14)]
+      ks.append(str(r % 100))
+      rows.append(f"({r}, {','.join(ks)}, {r})")
+    stmts.append("INSERT INTO s_fact VALUES " + ",".join(rows) + ";")
+
+  stmts.append(
+      "CREATE TABLE j_node (id INT64 PRIMARY KEY, nxt INT64 NOT NULL, v INT64 NOT NULL);"
+  )
+  stmts.append(
+      "INSERT INTO j_node VALUES (0, 0, 1), (1, 1, 2), (2, 2, 3), (3, 3, 4), (4, 4, 5);"
+  )
+  stmts.append("ANALYZE TABLE s_fact;")
+  for i in range(1, 15):
+    stmts.append(f"ANALYZE TABLE s_d{i:02d};")
+  stmts.append("ANALYZE TABLE j_node;")
+  return "\n".join(stmts) + "\n"
+
+
+def build_scale_join_probes() -> list[Probe]:
+  """Return G1+ large-join smoke probes (kept separate from the 53 core probes)."""
+  star_joins = " ".join(
+      f"JOIN s_d{i:02d} d{i:02d} ON f.k{i} = d{i:02d}.id" for i in range(1, 15)
+  )
+  chain_joins = " ".join(
+      f"JOIN j_node t{i} ON t{i - 1}.nxt = t{i}.id" for i in range(1, 100)
+  )
+  return [
+      Probe(
+          "S1_star_15way",
+          f"SELECT f.id FROM s_fact f {star_joins} WHERE d14.v = 0;",
+          expected_rows=10,
+      ),
+      Probe(
+          "S2_join_100way",
+          f"SELECT t0.id, t99.v FROM j_node t0 {chain_joins} WHERE t0.v = 1;",
+          expected_rows=None,
+          explain_only=True,
+      ),
+  ]
+
+
 # ---------------------------------------------------------------------------
 # EXPLAIN ANALYZE parser
 # ---------------------------------------------------------------------------
@@ -289,6 +379,20 @@ _RSS_RE = re.compile(r"\brss=(\d+)B\b")
 _STAGES_KV_RE = re.compile(r"\bstages=(\d+)\b")
 _STAGE_ITEM_RE = re.compile(r"\bStage\s+\d+\s*\(")
 _NODE_LINE_RE = re.compile(r"^\s+[A-Za-z0-9_]+\s+est_rows=\d+.*\bactual_rows=(\d+|n/a)\b")
+_SEARCH_GROUPS_RE = re.compile(r"\bgroups=(\d+)\b")
+_SEARCH_COMPLEXITY_RE = re.compile(r"\bcomplexity=(\d+)\b")
+_SEARCH_TRUNCATED_RE = re.compile(r"\btruncated=([^\s]+)")
+_JOIN_KEYS_RE = re.compile(r"\bjoin_keys=\[([^\]]+)\]")
+_PIPE_CALL_CAP_RE = re.compile(r"^PipelineIR\s+%\d+\s+call=%\d+.*\bcaptures=([1-9]\d*)\b")
+_HIGH_CALL_CAP_RE = re.compile(r"^HighIR\s+.*\bcall=%\d+.*\bcapture=\[[^\]]+\]")
+_APPLY_OP_RE = re.compile(r"\bApply(?:Plan|Executor)?\b")
+_DERIVED_INPUT_RE = re.compile(r"\bDerivedInput\b")
+_LEGACY_WG_RE = re.compile(r"\b__tinylamb_(?:wg|agg_win)\b")
+_SKIP_SCAN_RE = re.compile(r"\b(?:IndexSkipScan|SkipScan)\b")
+_FULL_SCAN_FACT_RE = re.compile(r"\bFullScan:\s*fact\b")
+_IE_JOIN_RE = re.compile(r"\b(?:IEJoin|InequalityJoin)\b")
+_BNLJ_RE = re.compile(r"\bBatchNestedLoopJoin\b")
+_OUTER_UNION_SEL_RE = re.compile(r"\bSetOperation\s*->\s*(?:Rename\s*->\s*)?Selection\b")
 _SQL_ERR_RE = re.compile(r"^\s*(?:SQL error:|Error:|ERROR:)\s", re.M)
 
 
@@ -327,11 +431,53 @@ def parse_explain_output(raw_stdout: str) -> dict[str, Any]:
   nodes_observed = 0
   in_plan_nodes = False
   has_search = False
+  search_groups: int | None = None
+  search_complexity: int | None = None
+  search_truncated: str | None = None
+  has_step_budget_exhausted = False
   has_buffered_sort = False
   has_topn = False
   has_grouped_pipeline_fallback = False
   has_df_unsupported = False
   has_redundant_in_sel = False
+  has_derived_input = False
+  has_legacy_wg_wrapper = False
+  has_correlated_subquery = False
+  has_outer_union_filter = False
+  pipeline_fact_scans = 0
+  has_index_skip_scan = False
+  has_full_scan_fact = False
+  has_ie_join = False
+  has_bnlj = False
+  deepest_join_indent = -1
+  deepest_join_keys: str | None = None
+
+  def _scan_op_markers(text: str) -> None:
+    nonlocal has_derived_input, has_legacy_wg_wrapper, has_index_skip_scan
+    nonlocal has_full_scan_fact, has_ie_join, has_bnlj, has_correlated_subquery
+    if _DERIVED_INPUT_RE.search(text):
+      has_derived_input = True
+    if _LEGACY_WG_RE.search(text):
+      has_legacy_wg_wrapper = True
+    if _SKIP_SCAN_RE.search(text):
+      has_index_skip_scan = True
+    if _FULL_SCAN_FACT_RE.search(text):
+      has_full_scan_fact = True
+    if _IE_JOIN_RE.search(text):
+      has_ie_join = True
+    if _BNLJ_RE.search(text):
+      has_bnlj = True
+    if (
+        "EXISTS(...)" in text
+        or "SCALAR_SUBQUERY(...)" in text
+        or _PIPE_CALL_CAP_RE.search(text)
+        or _HIGH_CALL_CAP_RE.search(text)
+        or (
+            not text.startswith(("Applied rules:", "Rule:", "HighIR ", "LambIR "))
+            and _APPLY_OP_RE.search(text)
+        )
+    ):
+      has_correlated_subquery = True
 
   for ln in lines:
     st = ln.strip()
@@ -344,6 +490,12 @@ def parse_explain_output(raw_stdout: str) -> dict[str, Any]:
         nodes_total += 1
         if nm.group(1) != "n/a":
           nodes_observed += 1
+        _scan_op_markers(st)
+        if (jkm := _JOIN_KEYS_RE.search(st)):
+          indent = len(ln) - len(ln.lstrip(" "))
+          if indent > deepest_join_indent:
+            deepest_join_indent = indent
+            deepest_join_keys = jkm.group(1)
         continue
       if st and not ln.startswith("  "):
         in_plan_nodes = False
@@ -362,7 +514,18 @@ def parse_explain_output(raw_stdout: str) -> dict[str, Any]:
       applied_rules = [t.strip() for t in m.group(1).split(",") if t.strip()]
     elif st.startswith("Search:"):
       has_search = True
+      if (sg := _SEARCH_GROUPS_RE.search(st)):
+        search_groups = int(sg.group(1))
+      if (sc := _SEARCH_COMPLEXITY_RE.search(st)):
+        search_complexity = int(sc.group(1))
+      if (strunc := _SEARCH_TRUNCATED_RE.search(st)):
+        search_truncated = strunc.group(1)
+        if "step_budget_exhausted" in search_truncated.split(","):
+          has_step_budget_exhausted = True
     elif st.startswith("Pipeline:"):
+      pipeline_fact_scans += len(_FULL_SCAN_FACT_RE.findall(st))
+      if _OUTER_UNION_SEL_RE.search(st):
+        has_outer_union_filter = True
       if (gm := _GRANTED_RE.search(st)):
         granted_bytes = max(granted_bytes or 0, int(gm.group(1)))
       if (om := _OP_BUDGET_RE.search(st)):
@@ -396,6 +559,9 @@ def parse_explain_output(raw_stdout: str) -> dict[str, Any]:
       has_df_unsupported = True
     if "Selection:" in st and "__in_k" in st:
       has_redundant_in_sel = True
+    if "Selection:" in st and re.search(r"\bu\.a\s*=\s*0\b", st):
+      has_outer_union_filter = True
+    _scan_op_markers(st)
 
   q_err = (
       round(compute_q_error(est_rows, float(actual_rows)), 4)
@@ -411,6 +577,10 @@ def parse_explain_output(raw_stdout: str) -> dict[str, Any]:
       "root_rule": root_rule,
       "applied_rules": applied_rules,
       "has_search": has_search,
+      "search_groups": search_groups,
+      "search_complexity": search_complexity,
+      "search_truncated": search_truncated,
+      "has_step_budget_exhausted": has_step_budget_exhausted,
       "granted_bytes": granted_bytes,
       "op_budget_bytes": op_budget_bytes,
       "spill_bytes": spill_bytes,
@@ -425,12 +595,25 @@ def parse_explain_output(raw_stdout: str) -> dict[str, Any]:
       "has_grouped_pipeline_fallback": has_grouped_pipeline_fallback,
       "has_df_unsupported": has_df_unsupported,
       "has_redundant_in_sel": has_redundant_in_sel,
+      "has_derived_input": has_derived_input,
+      "has_legacy_wg_wrapper": has_legacy_wg_wrapper,
+      "has_correlated_subquery": has_correlated_subquery,
+      "has_outer_union_filter": has_outer_union_filter,
+      "pipeline_fact_scans": pipeline_fact_scans,
+      "has_index_skip_scan": has_index_skip_scan,
+      "has_full_scan_fact": has_full_scan_fact,
+      "has_ie_join": has_ie_join,
+      "has_bnlj": has_bnlj,
+      "deepest_join_keys": deepest_join_keys,
   }
 
 
 def evaluate_probes(
     results: list[dict[str, Any]],
     gate: str | None = None,
+    *,
+    scale_results: list[dict[str, Any]] | None = None,
+    require_scale_joins: bool = False,
 ) -> tuple[list[str], dict[str, Any]]:
   """Compute aggregate summary and optional gate failures (`G0`..`G5`)."""
   by_name = {r["name"]: r for r in results}
@@ -466,13 +649,19 @@ def evaluate_probes(
       "nodes_observed": nodes_obs,
       "node_observability_pct": obs_pct,
   }
+  if scale_results is not None:
+    summary["scale_joins_total"] = len(scale_results)
+    summary["scale_joins_ok"] = sum(
+        1 for r in scale_results
+        if not r.get("error") and not r.get("result_mismatch")
+    )
 
   failures: list[str] = []
   if gate is None:
     return failures, summary
   if gate not in GATES:
     raise ValueError(f"unknown gate: {gate!r}")
-  if not results:
+  if not results and not scale_results:
     return [f"0 probes evaluated at {gate} (check --filter)"], summary
   g = int(gate[1:])
 
@@ -549,40 +738,154 @@ def evaluate_probes(
     if "join_enumeration" not in r.get("applied_rules", []):
       failures.append("P53_in_20_3way_join: join_enumeration did not fire")
 
-  # G2+: EXPLAIN ANALYZE node observability >= 90%.
-  if g >= 2 and (obs_pct is None or obs_pct < 90.0):
-    failures.append(
-        f"node observability={obs_pct}% (must be >= 90.0% at {gate})"
-    )
+  # G1+: 15-table star (no TryEmitTreeCuts cliff) + N=100 join plan smoke.
+  if g >= 1:
+    scale_by_name = {r["name"]: r for r in (scale_results or [])}
+    if require_scale_joins:
+      for sname in G1_SCALE_JOIN_NAMES:
+        if sname not in scale_by_name:
+          failures.append(f"{sname}: missing required scale-join probe at {gate}")
+    for r in scale_results or []:
+      sname = r["name"]
+      if r.get("error"):
+        failures.append(f"{sname}: SQL/exec error: {r['error']}")
+        continue
+      if r.get("result_mismatch"):
+        failures.append(f"{sname}: wrong result: {r['result_mismatch']}")
+      if not r.get("has_search"):
+        failures.append(f"{sname}: missing Search: telemetry at {gate}")
+      if "join_enumeration" not in r.get("applied_rules", []):
+        failures.append(f"{sname}: join_enumeration did not fire at {gate}")
+      if r.get("has_step_budget_exhausted"):
+        failures.append(f"{sname}: hit step_budget_exhausted at {gate}")
+      if r.get("has_bnlj"):
+        failures.append(f"{sname}: fell back to BatchNestedLoopJoin at {gate}")
+      if sname == "S1_star_15way":
+        djk = r.get("deepest_join_keys")
+        if djk is not None and "d14.id" not in djk:
+          failures.append(
+              f"{sname}: selective dim d14 (1/100) not joined first "
+              f"(deepest_join_keys={djk!r}) at {gate}"
+          )
+      elif sname == "S2_join_100way":
+        if r.get("plan_ms") is None:
+          failures.append(f"{sname}: missing Planning Time telemetry at {gate}")
+        sc = r.get("search_complexity")
+        if sc is not None and sc < 100:
+          failures.append(
+              f"{sname}: search complexity={sc} < 100 (expected 100-table join) at {gate}"
+          )
+
+  # G2+: EXPLAIN ANALYZE node observability >= 90% and Q15/Q49 CE recovery.
+  if g >= 2:
+    if results and (obs_pct is None or obs_pct < 90.0):
+      failures.append(
+          f"node observability={obs_pct}% (must be >= 90.0% at {gate})"
+      )
+    for pname, limit in G2_QERROR_LIMITS.items():
+      r = by_name.get(pname)
+      if r and not r.get("error"):
+        qe = r.get("q_error")
+        if qe is None or qe > limit:
+          failures.append(
+              f"{pname}: q_error={qe} (must be <= {limit} at {gate})"
+          )
+
+  # G3+: single-Memo, decorrelation, and pushdown across Q12/Q14/Q15/Q17/Q19-23/Q28/Q45/Q47/Q48.
+  if g >= 3:
+    for pname in G3_SINGLE_MEMO_PROBES:
+      r = by_name.get(pname)
+      if not r or r.get("error"):
+        continue
+      if not r.get("has_search"):
+        failures.append(f"{pname}: missing single-Memo Search: at {gate}")
+      if r.get("has_grouped_pipeline_fallback"):
+        failures.append(f"{pname}: still uses GroupedPipeline fallback at {gate}")
+      if r.get("has_derived_input"):
+        failures.append(f"{pname}: opaque DerivedInput sub-Memo remains at {gate}")
+    for pname in G3_DECORRELATED_PROBES:
+      r = by_name.get(pname)
+      if r and not r.get("error") and r.get("has_correlated_subquery"):
+        failures.append(f"{pname}: correlated subquery not decorrelated at {gate}")
+    if (r := by_name.get("Q17_groupby_plus_window")) and not r.get("error"):
+      if r.get("has_legacy_wg_wrapper"):
+        failures.append(
+            f"Q17_groupby_plus_window: legacy __tinylamb_wg/__tinylamb_agg_win wrapper remains at {gate}"
+        )
+    if (r := by_name.get("Q45_rollup")) and not r.get("error"):
+      if r.get("pipeline_fact_scans", 0) > 1:
+        failures.append(
+            f"Q45_rollup: scans fact {r['pipeline_fact_scans']}x "
+            f"(must be <= 1 via native GROUPING SETS / lattice at {gate})"
+        )
+    if (r := by_name.get("Q48_union_filter_push")) and not r.get("error"):
+      if r.get("has_outer_union_filter"):
+        failures.append(
+            f"Q48_union_filter_push: outer filter u.a = 0 not pushed below SetOperation at {gate}"
+        )
+
+  # G4+: Q32 IndexSkipScan and Q46 IEJoin.
+  if g >= 4:
+    if (r := by_name.get("Q32_idx_skip_nonlead")) and not r.get("error"):
+      if not r.get("has_index_skip_scan") or r.get("has_full_scan_fact"):
+        failures.append(
+            f"Q32_idx_skip_nonlead: expected IndexSkipScan without FullScan: fact "
+            f"(skip_scan={r.get('has_index_skip_scan')}, "
+            f"full_scan={r.get('has_full_scan_fact')}) at {gate}"
+        )
+    if (r := by_name.get("Q46_ineq_join")) and not r.get("error"):
+      if not r.get("has_ie_join") or r.get("has_bnlj"):
+        failures.append(
+            f"Q46_ineq_join: expected IEJoin without BatchNestedLoopJoin "
+            f"(ie_join={r.get('has_ie_join')}, bnlj={r.get('has_bnlj')}) at {gate}"
+        )
+
+  # G5: all G0-G4 assertions plus zero spills & <= 64 MiB grants across all
+  # 53 tiny 10k-row probes (frontier-join/MV/L1a gates live in frontier_bench.py).
+  if g >= 5:
+    for r in results:
+      if r.get("error"):
+        continue
+      if r.get("spill_bytes", 0) > 0 and r["name"] not in G0_NO_SPILL_PROBES:
+        failures.append(
+            f"{r['name']}: unexpected spill_bytes={r['spill_bytes']} at {gate}"
+        )
+      gb = r.get("granted_bytes")
+      if (
+          gb is not None
+          and gb > G0_MAX_GRANTED_BYTES
+          and r["name"] not in G0_GRANT_CHECK_PROBES
+      ):
+        failures.append(
+            f"{r['name']}: granted_bytes={gb} exceeds {G0_MAX_GRANTED_BYTES} at {gate}"
+        )
 
   return failures, summary
 
 
-def run_probes(
+def _run_probe_list(
     binary: Path,
+    setup_sql: str,
+    probes: list[Probe],
     *,
     threads: int = 4,
     timeout_s: float = 30.0,
-    only_filter: str | None = None,
-    save_raw: Path | None = None,
+    raw_blocks: list[str] | None = None,
+    prefix: str = "tinylamb_probes_",
 ) -> list[dict[str, Any]]:
-  """Load + ANALYZE, then execute every probe in a separate reopened process."""
-  probes = build_probes()
-  if only_filter:
-    pat = re.compile(only_filter)
-    probes = [p for p in probes if pat.search(p.name)]
-
-  work = Path(tempfile.mkdtemp(prefix="tinylamb_probes_"))
+  """Load + ANALYZE `setup_sql`, then run each probe in a reopened process."""
+  if not probes:
+    return []
+  work = Path(tempfile.mkdtemp(prefix=prefix))
   db = work / "probe_db"
   env = os.environ.copy()
   env["TINYLAMB_MAX_THREADS"] = str(threads)
-  raw_blocks: list[str] = []
   results: list[dict[str, Any]] = []
 
   try:
     sp = subprocess.run(
         [str(binary), str(db)],
-        input=build_setup_sql(),
+        input=setup_sql,
         capture_output=True,
         text=True,
         env=env,
@@ -612,10 +915,11 @@ def run_probes(
           })
           continue
 
+      explain_kw = "EXPLAIN" if probe.explain_only else "EXPLAIN ANALYZE"
       try:
         rp = subprocess.run(
             [str(binary), str(db)],
-            input=f"EXPLAIN ANALYZE {probe.sql}\n",
+            input=f"{explain_kw} {probe.sql}\n",
             capture_output=True,
             text=True,
             env=env,
@@ -629,11 +933,12 @@ def run_probes(
         })
         continue
 
-      raw_blocks.append(
-          f"===== {probe.name} (rc={rp.returncode}) =====\n"
-          f"SQL: {probe.sql}\n{rp.stdout.strip()}\n"
-          + (f"[STDERR] {rp.stderr.strip()}\n" if rp.stderr.strip() else "")
-      )
+      if raw_blocks is not None:
+        raw_blocks.append(
+            f"===== {probe.name} (rc={rp.returncode}) =====\n"
+            f"SQL: {probe.sql}\n{rp.stdout.strip()}\n"
+            + (f"[STDERR] {rp.stderr.strip()}\n" if rp.stderr.strip() else "")
+        )
 
       combined = rp.stdout + "\n" + rp.stderr
       if rp.returncode != 0 or _SQL_ERR_RE.search(combined):
@@ -687,11 +992,61 @@ def run_probes(
       results.append(rec)
   finally:
     shutil.rmtree(work, ignore_errors=True)
+  return results
 
+
+def run_probes(
+    binary: Path,
+    *,
+    threads: int = 4,
+    timeout_s: float = 30.0,
+    only_filter: str | None = None,
+    save_raw: Path | None = None,
+    raw_blocks: list[str] | None = None,
+) -> list[dict[str, Any]]:
+  """Load + ANALYZE, then execute every core probe in a separate reopened process."""
+  probes = build_probes()
+  if only_filter:
+    pat = re.compile(only_filter)
+    probes = [p for p in probes if pat.search(p.name)]
+  blocks = raw_blocks if raw_blocks is not None else []
+  results = _run_probe_list(
+      binary,
+      build_setup_sql(),
+      probes,
+      threads=threads,
+      timeout_s=timeout_s,
+      raw_blocks=blocks,
+      prefix="tinylamb_probes_",
+  )
   if save_raw is not None:
     save_raw.parent.mkdir(parents=True, exist_ok=True)
-    save_raw.write_text("\n".join(raw_blocks), encoding="utf-8")
+    save_raw.write_text("\n".join(blocks), encoding="utf-8")
   return results
+
+
+def run_scale_join_probes(
+    binary: Path,
+    *,
+    threads: int = 4,
+    timeout_s: float = 30.0,
+    only_filter: str | None = None,
+    raw_blocks: list[str] | None = None,
+) -> list[dict[str, Any]]:
+  """Run G1+ 15-table star and N=100 join smoke probes in an isolated temp DB."""
+  probes = build_scale_join_probes()
+  if only_filter:
+    pat = re.compile(only_filter)
+    probes = [p for p in probes if pat.search(p.name)]
+  return _run_probe_list(
+      binary,
+      build_scale_join_setup_sql(),
+      probes,
+      threads=threads,
+      timeout_s=max(timeout_s, 30.0),
+      raw_blocks=raw_blocks,
+      prefix="tinylamb_scale_probes_",
+  )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -716,6 +1071,12 @@ def main(argv: list[str] | None = None) -> int:
   parser.add_argument("--json", type=Path, default=None, help="Output JSON path.")
   parser.add_argument("--save-raw", type=Path, default=None, help="Save raw EXPLAIN text.")
   parser.add_argument(
+      "--include-scale-joins",
+      action="store_true",
+      help="Also run G1+ 15-table star & N=100 join smoke probes "
+      "(auto-enabled for --gate G1..G5).",
+  )
+  parser.add_argument(
       "--list-probes",
       action="store_true",
       help="Print probe catalog and exit 0.",
@@ -725,21 +1086,45 @@ def main(argv: list[str] | None = None) -> int:
   if args.list_probes:
     for p in build_probes():
       print(f"{p.name}\texpected_rows={p.expected_rows}\t{p.sql}")
+    for p in build_scale_join_probes():
+      mode = "explain_only" if p.explain_only else "explain_analyze"
+      print(f"{p.name}\texpected_rows={p.expected_rows}\t[{mode}, G1+]")
     return 0
 
   if not args.binary.is_file():
     print(f"optimizer-probes error: binary not found: {args.binary}", file=sys.stderr)
     return 2
 
+  gate_num = int(args.gate[1:]) if args.gate is not None else -1
+  want_scale = args.include_scale_joins or gate_num >= 1
+  raw_blocks: list[str] = []
   results = run_probes(
       args.binary,
       threads=args.threads,
       timeout_s=args.timeout,
       only_filter=args.filter,
-      save_raw=args.save_raw,
+      raw_blocks=raw_blocks,
   )
-  failures, summary = evaluate_probes(results, gate=args.gate)
-  report = {
+  scale_results: list[dict[str, Any]] | None = None
+  if want_scale:
+    scale_results = run_scale_join_probes(
+        args.binary,
+        threads=args.threads,
+        timeout_s=args.timeout,
+        only_filter=args.filter,
+        raw_blocks=raw_blocks,
+    )
+  if args.save_raw is not None:
+    args.save_raw.parent.mkdir(parents=True, exist_ok=True)
+    args.save_raw.write_text("\n".join(raw_blocks), encoding="utf-8")
+
+  failures, summary = evaluate_probes(
+      results,
+      gate=args.gate,
+      scale_results=scale_results,
+      require_scale_joins=(gate_num >= 1 and not args.filter),
+  )
+  report: dict[str, Any] = {
       "schema": 1,
       "ok": not failures,
       "gate": args.gate,
@@ -747,12 +1132,19 @@ def main(argv: list[str] | None = None) -> int:
       "failures": failures,
       "probes": results,
   }
+  if scale_results is not None:
+    report["scale_joins"] = scale_results
   if args.json is not None:
     args.json.parent.mkdir(parents=True, exist_ok=True)
     args.json.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
   tag = args.gate or "report-only"
   status = "PASS" if not failures else "FAIL"
+  scale_tok = (
+      f" scale_joins={summary['scale_joins_ok']}/{summary['scale_joins_total']}"
+      if scale_results is not None
+      else ""
+  )
   print(
       f"optimizer-probes [{tag}] {status}: total={summary['total_probes']} "
       f"errors={summary['errors']} wrong={summary['wrong_results']} "
@@ -761,7 +1153,7 @@ def main(argv: list[str] | None = None) -> int:
       f"max_granted={summary['max_granted_bytes']}B "
       f"stages={summary['total_stages']} "
       f"obs={summary['node_observability_pct']}% "
-      f"({summary['nodes_observed']}/{summary['nodes_total']})"
+      f"({summary['nodes_observed']}/{summary['nodes_total']}){scale_tok}"
   )
   for f in failures:
     print(f"  FAIL: {f}")
