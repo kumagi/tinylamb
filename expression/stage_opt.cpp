@@ -2003,6 +2003,7 @@ StageOptStats LowerLambScalarForExec(LambScalar& program,
                                      const StageOptOptions& options) {
   StageOptStats stats;
   if (!program.Valid()) return stats;
+  const LambScalar original = program;
 
   stats.commuted += CanonicalizeCommutative(program);
   stats.commuted += CanonicalizeConstRhs(program);
@@ -2594,6 +2595,10 @@ StageOptStats LowerLambScalarForExec(LambScalar& program,
       }
     }
   }
+  if (!program.Valid()) {
+    program = original;
+    return StageOptStats{};
+  }
   return stats;
 }
 
@@ -2877,8 +2882,9 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
             // Exact INT64 fits in [-2^63, 2^63]; only accept if dr covers it.
             if (cur.dr.lo > -0x1p63 || cur.dr.hi < 0x1p63) covered = false;
           }
-        } else if (inst.predicate_result || (LambScalar::Predicate(src) &&
-                                             inst.type == ValueType::kInt64)) {
+        } else if (!meta[i].MayError() && (inst.predicate_result ||
+                                           (LambScalar::Predicate(src) &&
+                                            inst.type == ValueType::kInt64))) {
           if (has_int_req && !(eff_ir.lo <= 0 && eff_ir.hi >= 1))
             covered = false;
         } else if (meta[i].MayError() || has_int_req || has_dbl_req) {
@@ -2895,6 +2901,20 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
         using enum BinaryOperation;
         if (LambScalar::IsComparisonPredicate(inst.op) ||
             LambScalar::IsLogical(inst.op)) {
+          if (meta[i].MayError()) {
+            covered = false;
+            break;
+          }
+          if (LambScalar::IsLogical(inst.op)) {
+            if (!LambScalar::Predicate(li)) {
+              reqs[inst.lhs].need_bool = true;
+              tighten_int(inst.lhs, IntRange::Bounded(0, 1));
+            }
+            if (!LambScalar::Predicate(ri)) {
+              reqs[inst.rhs].need_bool = true;
+              tighten_int(inst.rhs, IntRange::Bounded(0, 1));
+            }
+          }
           if (has_int_req && !(eff_ir.lo <= 0 && eff_ir.hi >= 1))
             covered = false;
           break;
@@ -3015,9 +3035,11 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
             sym = std::min(-cur.dr.lo, cur.dr.hi);
           }
           auto push_dbl_op = [&](uint32_t op_id, double b) {
-            if (program.code[op_id].type == ValueType::kDouble) {
+            const ValueType ot = program.code[op_id].type;
+            if (ot == ValueType::kDouble) {
               tighten_dbl(op_id, b);
-            } else if (b < 0x1p63) {
+            } else if (ot != ValueType::kNull &&
+                       (ot != ValueType::kInt64 || b < 0x1p63)) {
               covered = false;
             }
           };
@@ -3083,6 +3105,10 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
         break;
       }
       case Kind::kSelect: {
+        if (!LambScalar::Predicate(program.code[inst.lhs])) {
+          reqs[inst.lhs].need_bool = true;
+          tighten_int(inst.lhs, IntRange::Bounded(0, 1));
+        }
         const uint32_t ti = program.SelectThen(i);
         const uint32_t ei = program.SelectElse(i);
         if (has_int_req) {
@@ -3119,7 +3145,9 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
         if (has_int_req && !(eff_ir.lo <= 0 && eff_ir.hi >= 1)) covered = false;
         break;
       case Kind::kCaseLut:
-        if (has_int_req) {
+        if (has_dbl_req) {
+          covered = false;
+        } else if (has_int_req) {
           const auto lut = program.DecodeCaseLut(inst);
           if (!lut.else_is_null && !eff_ir.Contains(lut.else_val)) {
             covered = false;

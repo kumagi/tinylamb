@@ -2565,10 +2565,14 @@ Int64KernelCache& Int64KernelsCache() {
   return *cache;
 }
 
-// C14/M8: fixed-size, zero-allocation per-stage specialization cap (at most 8
-// versions per base stage: 1 unguarded general + up to 7 guarded/shaped
-// versions; slot 0 is reserved for the C14 all-unchecked WP-satisfied version
-// when present). Cleared via `try_to_lock` on `JitCacheRegistry::Reclaim`.
+// C14/M8: fixed-size, zero-allocation soft per-stage specialization cap (at
+// most 8 versions per base stage: 1 unguarded general + up to 7 guarded/shaped
+// versions; 1 of the 7 specialized counts is held back until a C14
+// all-unchecked WP-satisfied version is admitted so partial-guard churn cannot
+// starve it). Direct-mapped across 512 buckets, so a hash-bucket collision
+// evicts the prior stage's counter (making the cap soft; the global
+// SingleflightJitCache entry/byte cap remains hard). Cleared via `try_to_lock`
+// on `JitCacheRegistry::Reclaim`.
 class StageVersionBudget {
  public:
   static constexpr size_t kMaxVersionsPerStage = 8;
@@ -2691,8 +2695,8 @@ class CodegenBuilder {
                  const StageInputGuards* guards = nullptr,
                  LambScalar::Columns frame_columns = {},
                  StageVariant variant = StageVariant::kEntry,
-                 LFn* precreated_outer = nullptr,
-                 LFn* shared_tail_fn = nullptr);
+                 LFn* precreated_outer = nullptr, LFn* shared_tail_fn = nullptr,
+                 bool wp_all_unchecked = false);
 
  private:
   static void TagAlias(llvm::Instruction* inst, llvm::MDNode* scope,
@@ -3092,6 +3096,10 @@ OptK JitInt64Kernels::Impl::Compile(
                                   : span<const size_t>{});
       (void)LowerLambScalarForExec(
           lowered_filter, {.root_true_only = true, .input_columns = f_cols});
+      if (!lowered_filter.outputs.empty() || !lowered_filter.Valid() ||
+          !lowered_filter.IsPredicate()) {
+        return std::nullopt;
+      }
       filter = &lowered_filter;
     }
     if (!programs.empty()) {
@@ -3106,6 +3114,11 @@ OptK JitInt64Kernels::Impl::Compile(
         (void)LowerLambScalarForExec(
             lowered_programs.back(),
             {.root_true_only = false, .input_columns = p_cols});
+        if (!lowered_programs.back().Valid() ||
+            (!lowered_programs.back().outputs.empty() &&
+             programs.size() != 1U)) {
+          return std::nullopt;
+        }
         lowered_ptrs.push_back(&lowered_programs.back());
       }
       programs = span<const LambScalar* const>{lowered_ptrs};
@@ -3123,8 +3136,12 @@ OptK JitInt64Kernels::Impl::Compile(
       }
       stage_ir = &owned_stage;
     }
+    if (use_opt_facts && !stage_ir->ValidFor(filter, programs)) {
+      return std::nullopt;
+    }
   } else {
     owned_stage = StageProgram::Build(filter, programs);
+    if (!owned_stage.ValidFor(filter, programs)) return std::nullopt;
     stage_ir = &owned_stage;
   }
   // LLVM LoopVectorize cannot auto-vectorize `logical_rows[cursor++]` stream
@@ -3279,15 +3296,22 @@ OptK JitInt64Kernels::Impl::Compile(
   }
   // Packed predicates do not receive the stage arena.
   if (needs_arena && !layouts.empty()) return std::nullopt;
-  // C14/M8: append derived guard fact bits at the end of the key (never raw
-  // ZoneMap* pointers or exact [min, max]). Canonicalize guards that add zero
-  // new codegen-observable bits over the unguarded stage onto the single
-  // unguarded key (avoiding duplicate compiles), and cap each stage at
-  // kMaxVersionsPerStage (8: 1 general + 7 specialized), falling back to the
-  // unguarded version when the budget is full.
+  // C14/M8: append derived guard specialization tag at the end of the key
+  // (never raw ZoneMap* pointers or exact [min, max]):
+  //   0 = unguarded general version (also used when guards add 0 new bits)
+  //   1 + guard_bits = per-inst codegen-observable fact bits (partial guards,
+  //       or stages with DATE clamp / Proven input guards such as
+  //       bool_canonical/not_null that can tighten C8's proven-i32 GM magic)
+  //   2 = single canonical WP-satisfied all-unchecked version (EmitStage runs
+  //       with `guards = nullptr` and `wp_all_unchecked = true`, eliminating
+  //       overflow checks directly from `StageWpGuard::SatisfiedBy`).
+  // Cap each stage at kMaxVersionsPerStage (8: 1 general + 7 specialized),
+  // falling back to the unguarded version when the budget is full.
   const StageInputGuards* effective_guards = nullptr;
   string guard_bits;
+  uint8_t guard_tag = 0;
   bool wp_all_unchecked = false;
+  bool emit_wp_unchecked = false;
   if (use_opt_facts && guards != nullptr) {
     const LambScalar& gp = filter ? *filter : *programs[0];
     const StageWpGuard wp = ComputeStageWpGuard(gp);
@@ -3295,41 +3319,69 @@ OptK JitInt64Kernels::Impl::Compile(
     const bool has_date = std::any_of(
         gp.code.begin(), gp.code.end(),
         [](const auto& inst) { return inst.type == ValueType::kDate; });
-    if (!(wp_all_unchecked && wp.slots.empty() && !has_date)) {
-      auto pack_bits = [](const StageOptResult& r) {
+    const auto is_true = [](const Proven<bool>& b) noexcept { return b.value; };
+    const bool has_proven_guard =
+        std::any_of(guards->bool_canonical.begin(),
+                    guards->bool_canonical.end(), is_true) ||
+        std::any_of(guards->not_null.begin(), guards->not_null.end(), is_true);
+    if (wp_all_unchecked && !has_date && !has_proven_guard) {
+      if (!wp.slots.empty()) {
+        guard_tag = 2;
+        emit_wp_unchecked = true;
+      }
+    } else {
+      auto pack_bits = [&](const StageOptResult& r, bool promote_wp) {
         string out;
         out.reserve(r.facts.size());
-        for (const auto& f : r.facts) {
+        for (size_t i = 0; i < r.facts.size(); ++i) {
+          const auto& f = r.facts[i];
+          const auto& inst = gp.code[i];
+          const bool date_add_sub =
+              inst.type == ValueType::kDate &&
+              inst.kind == LambScalar::Kind::kBinary &&
+              (inst.op == BO::kAdd || inst.op == BO::kSubtract);
+          const bool proven_i32 = f.narrow_signed_bits > 0 &&
+                                  f.narrow_signed_bits <= 32 &&
+                                  f.range_strength == FactStrength::kProven;
           const uint8_t bits =
-              (f.unchecked != FactStrength::kNone ? 1U : 0U) |
-              (f.date_range_check_free != FactStrength::kNone ? 2U : 0U) |
-              (f.date_clamp_redundant != FactStrength::kNone ? 4U : 0U);
+              ((promote_wp || f.unchecked != FactStrength::kNone) ? 1U : 0U) |
+              (((promote_wp && date_add_sub) ||
+                f.date_range_check_free != FactStrength::kNone)
+                   ? 2U
+                   : 0U) |
+              (f.date_clamp_redundant != FactStrength::kNone ? 4U : 0U) |
+              (proven_i32 ? 8U : 0U);
           out.push_back(static_cast<char>(bits));
         }
         return out;
       };
       const StageOptOptions g_opts{.root_true_only = filter != nullptr};
-      const string base_bits = pack_bits(AnalyzeLambScalar(gp, g_opts));
-      string cand_bits = pack_bits(AnalyzeLambScalar(gp, g_opts, *guards));
+      const string base_bits =
+          pack_bits(AnalyzeLambScalar(gp, g_opts), /*promote_wp=*/false);
+      string cand_bits = pack_bits(AnalyzeLambScalar(gp, g_opts, *guards),
+                                   /*promote_wp=*/wp_all_unchecked);
       if (cand_bits != base_bits) {
+        guard_tag = 1;
         guard_bits = std::move(cand_bits);
         effective_guards = guards;
+        emit_wp_unchecked = wp_all_unchecked;
       }
     }
   }
-  if (effective_guards != nullptr) {
+  if (guard_tag != 0) {
     const uint64_t base_hash = SplitMix64Finalizer(std::hash<string>{}(key));
-    const uint64_t spec_hash =
-        SplitMix64Finalizer(std::hash<string>{}(guard_bits));
     const size_t base_len = key.size();
-    key.push_back(1);
-    key.append(guard_bits);
+    key.push_back(static_cast<char>(guard_tag));
+    if (guard_tag == 1) key.append(guard_bits);
+    const uint64_t spec_hash = SplitMix64Finalizer(
+        std::hash<std::string_view>{}(std::string_view(key).substr(base_len)));
     if (compile_on_miss && !Int64KernelsCache().Lookup(key) &&
         !StageVersionBudget::Global().TryAdmit(base_hash, spec_hash,
                                                wp_all_unchecked)) {
       key.resize(base_len);
       key.push_back(0);
       effective_guards = nullptr;
+      emit_wp_unchecked = false;
     }
   } else {
     key.push_back(0);
@@ -3349,7 +3401,8 @@ OptK JitInt64Kernels::Impl::Compile(
         CodegenBuilder(unit).EmitStage(
             programs, filter, layouts, input_columns, links, decimal_inputs,
             *stage_ir, simd_width, fused_sum_double, use_opt_facts,
-            effective_guards, columns);
+            effective_guards, columns, CodegenBuilder::StageVariant::kEntry,
+            nullptr, nullptr, emit_wp_unchecked);
         auto jit = unit.Compile(sym, tier);
         if (!jit) return nullptr;
         auto impl = std::make_shared<Impl>();
@@ -4904,7 +4957,8 @@ void CodegenBuilder::EmitStage(
     LambScalar::DecimalInputs decimal_inputs, const StageProgram& stage_ir,
     unsigned simd_width, bool fused_sum_double, bool use_opt_facts,
     const StageInputGuards* guards, LambScalar::Columns frame_columns,
-    StageVariant variant, LFn* precreated_outer, LFn* shared_tail_fn) {
+    StageVariant variant, LFn* precreated_outer, LFn* shared_tail_fn,
+    bool wp_all_unchecked) {
   const bool packed = !layouts.empty();
   const size_t filter_offset = filter ? 1U : 0U;
   auto frame_decimals =
@@ -5649,6 +5703,26 @@ void CodegenBuilder::EmitStage(
       proj_opts[i] = AnalyzeLambScalar(
           *programs[i], {.root_true_only = false, .input_columns = p_cols},
           (single_frame && guards) ? *guards : empty_guards);
+    }
+    if (wp_all_unchecked && single_frame) {
+      // C14: caller proved `StageWpGuard::SatisfiedBy` with
+      // `covers_all_checks == true`, so promote every instruction's own check
+      // to `kGuarded` (never `kProven`) for the canonical unchecked kernel.
+      StageOptResult& opt = filter ? filter_opt : proj_opts[0];
+      const LambScalar& gp = filter ? *filter : *programs[0];
+      for (size_t i = 0; i < opt.facts.size(); ++i) {
+        if (opt.facts[i].unchecked == FactStrength::kNone) {
+          opt.facts[i].unchecked = FactStrength::kGuarded;
+        }
+        const auto& inst = gp.code[i];
+        if (inst.type == ValueType::kDate &&
+            inst.kind == LambScalar::Kind::kBinary &&
+            (inst.op == BO::kAdd || inst.op == BO::kSubtract) &&
+            opt.facts[i].date_range_check_free == FactStrength::kNone) {
+          opt.facts[i].date_range_check_free = FactStrength::kGuarded;
+        }
+      }
+      opt.all_unchecked = true;
     }
   }
   auto const_shift_width = [](const LambScalar& program,
@@ -9703,17 +9777,20 @@ void CodegenBuilder::EmitStage(
   if (warm_fn != nullptr) {
     EmitStage(programs, filter, layouts, input_columns, links, decimal_inputs,
               stage_ir, simd_width, fused_sum_double, use_opt_facts, guards,
-              frame_columns, StageVariant::kDenseWarm, warm_fn, tail_fn);
+              frame_columns, StageVariant::kDenseWarm, warm_fn, tail_fn,
+              wp_all_unchecked);
   }
   if (emit_tail_body) {
     EmitStage(programs, filter, layouts, input_columns, links, decimal_inputs,
               stage_ir, simd_width, fused_sum_double, use_opt_facts, guards,
-              frame_columns, StageVariant::kDenseTail, tail_fn);
+              frame_columns, StageVariant::kDenseTail, tail_fn, nullptr,
+              wp_all_unchecked);
   }
   if (gen_fn != nullptr) {
     EmitStage(programs, filter, layouts, input_columns, links, decimal_inputs,
               stage_ir, simd_width, fused_sum_double, use_opt_facts, guards,
-              frame_columns, StageVariant::kSelectedGen, gen_fn);
+              frame_columns, StageVariant::kSelectedGen, gen_fn, nullptr,
+              wp_all_unchecked);
   }
 }
 

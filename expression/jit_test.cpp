@@ -10868,8 +10868,8 @@ TEST(JitTest, C2StageOptGuardsAndTierParity) {
     }
   }
 
-  // InRangeHint (`x >= lo && x <= hi`) in both scalar and SIMD dense paths,
-  // including NULLs, inverted bounds (lo > hi), and INT64_MIN/INT64_MAX.
+  // Direct kInRange (`x >= lo && x <= hi`) in both scalar and SIMD dense
+  // paths, including NULLs, inverted bounds (lo > hi), and INT64_MIN/MAX.
   {
     const LambScalar in_range(
         {{kInput, 0, 0, {}, ValueType::kInt64},
@@ -13267,6 +13267,28 @@ TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
   EXPECT_FALSE(k_all->WasCacheHit());
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - b0, 8U);
 
+  // A distinct WP-satisfying ZoneMap reuses the exact same canonical version.
+  ZoneMap zm_mid;
+  zm_mid.Add(Value(int64_t{-500}));
+  zm_mid.Add(Value(int64_t{500}));
+  const std::array<Guard<const ZoneMap*>, 4> g_mid{
+      Guard<const ZoneMap*>{&zm_mid}, Guard<const ZoneMap*>{&zm_mid},
+      Guard<const ZoneMap*>{&zm_mid}, Guard<const ZoneMap*>{&zm_mid}};
+  const StageInputGuards s_mid{.zone_maps = g_mid};
+  ASSERT_TRUE(wp.SatisfiedBy(s_mid));
+  auto k_mid =
+      JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &s_mid);
+  ASSERT_TRUE(k_mid);
+  EXPECT_TRUE(k_mid->WasCacheHit());
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - b0, 8U);
+
+  // Fallible CAST(VARCHAR AS BOOL) must not be marked WP-covered.
+  LambScalar cast_str_bool(
+      {{kInput, 0, 0, {}, ValueType::kVarChar}, {kCast, 0}});
+  cast_str_bool.code[1].predicate_result = true;
+  ASSERT_TRUE(cast_str_bool.Valid());
+  EXPECT_FALSE(ComputeStageWpGuard(cast_str_bool).covers_all_checks);
+
   // 11th partial guard is rejected (total stays capped at 8).
   const auto g11 = make_guards(11U);
   const StageInputGuards s11{.zone_maps = g11};
@@ -13285,6 +13307,24 @@ TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
   auto k_ung_after = JitInt64Kernels::CompileStage(add4);
   ASSERT_TRUE(k_ung_after);
   EXPECT_FALSE(k_ung_after->WasCacheHit());
+
+  // Verify the canonical WP-satisfied kernel truly eliminates overflow checks
+  // in both .pre.ll and .ll (whereas the unguarded kernel keeps them).
+  {
+    IrDumpCapture wp_dump;
+    ASSERT_TRUE(
+        JitInt64Kernels::CompileStage(add4, nullptr, {}, nullptr, &s_all));
+    ASSERT_TRUE(JitInt64Kernels::CompileStage(add4));
+    const auto wp_pre =
+        wp_dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    const auto wp_opt = wp_dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+    ASSERT_EQ(wp_pre.size(), 2U);
+    ASSERT_EQ(wp_opt.size(), 2U);
+    EXPECT_EQ(wp_pre[0].find("sadd.with.overflow"), std::string::npos);
+    EXPECT_EQ(wp_opt[0].find("sadd.with.overflow"), std::string::npos);
+    EXPECT_EQ(wp_opt[0].find("ret i64 -1"), std::string::npos);
+    EXPECT_NE(wp_pre[1].find("sadd.with.overflow"), std::string::npos);
+  }
 }
 
 TEST(JitTest, E15InRangeAllFourBoundsAndCaseLutSimdParity) {
@@ -13585,6 +13625,81 @@ TEST(JitTest, C8DivMagicI32NegPow2AndS8PrologueErrTagHoist) {
   EXPECT_EQ(
       ki->RunStage(in_skip, bad_in_lits, nullptr, 64, out64.data(), &nf64),
       UINT64_MAX);
+
+  // 4. Cache key includes proven-i32 (bool_canonical) so a 32-bit GM magic
+  //    kernel is never reused for a non-bool_canonical stage with |x| >= 2^31.
+  ZoneMap zm_wide;
+  zm_wide.Add(Value(int64_t{0}));
+  zm_wide.Add(Value(int64_t{1} << 42));
+  const Proven<bool> bc_true[] = {Proven<bool>{true}};
+  const Guard<const ZoneMap*> g_wide[] = {Guard<const ZoneMap*>{&zm_wide}};
+  const StageInputGuards sig_bc{.bool_canonical = bc_true};
+  const StageInputGuards sig_wide{.zone_maps = g_wide};
+  std::vector<int64_t> wide_xs(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    wide_xs[i] = (int64_t{1} << 40) + static_cast<int64_t>(i * 131 + 7);
+  }
+  const LambScalar::Input wide_in{wide_xs.data(), nullptr};
+  for (bool is_mod : {false, true}) {
+    const LambScalar raw_div(
+        {{kInput, 0},
+         {kImm, 0},
+         {kCallBuiltin,
+          0,
+          1,
+          {},
+          ValueType::kInt64,
+          {},
+          is_mod ? ScalarFunctionId::kMod : ScalarFunctionId::kDiv,
+          2}},
+        {}, {}, {}, {3});
+    ASSERT_TRUE(raw_div.Valid());
+    const LambScalar div_p(
+        {{kInput, 0},
+         {kImm, 0},
+         {kBinary, 0, 1, BO::kAdd},
+         {kImm, 1},
+         {kCallBuiltin,
+          2,
+          3,
+          {},
+          ValueType::kInt64,
+          {},
+          is_mod ? ScalarFunctionId::kMod : ScalarFunctionId::kDiv,
+          2}},
+        {}, {}, {}, {1, 3});
+    ASSERT_TRUE(div_p.Valid());
+    for (bool rof : {false, true}) {
+      for (const bool with_add : {false, true}) {
+        const LambScalar& cur = with_add ? div_p : raw_div;
+        const LambScalar* pp[] = {&cur};
+        StageProgram sp = StageProgram::Build(nullptr, pp);
+        if (rof) PlanStageRegions(sp);
+        auto k_bc =
+            JitInt64Kernels::CompileStage(cur, nullptr, {}, &sp, &sig_bc);
+        ASSERT_TRUE(k_bc);
+        auto k_wide =
+            JitInt64Kernels::CompileStage(cur, nullptr, {}, &sp, &sig_wide);
+        ASSERT_TRUE(k_wide);
+        const bool is_tier_d = jit_detail::ResolveJitCompileTier(
+                                   jit_detail::JitCompileTier::kTierB) ==
+                               jit_detail::JitCompileTier::kTierD;
+        EXPECT_EQ(k_wide->WasCacheHit(), is_tier_d)
+            << "mod=" << is_mod << " rof=" << rof << " add=" << with_add;
+        std::vector<int64_t> out(kRows, 0);
+        std::vector<uint64_t> nf((kRows + 63) / 64, 0);
+        ASSERT_EQ(k_wide->RunStage(&wide_in, nullptr, nullptr, kRows,
+                                   out.data(), nf.data()),
+                  kRows);
+        for (size_t i = 0; i < kRows; ++i) {
+          const int64_t num = with_add ? (wide_xs[i] + 1) : wide_xs[i];
+          ASSERT_EQ(out[i], is_mod ? (num % 3) : (num / 3))
+              << "mod=" << is_mod << " rof=" << rof << " add=" << with_add
+              << " i=" << i;
+        }
+      }
+    }
+  }
 }
 
 }  // namespace tinylamb
