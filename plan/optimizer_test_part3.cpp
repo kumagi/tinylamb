@@ -4848,4 +4848,111 @@ TEST_F(OptimizerTest, RewritePrefixLikeSkipsParameterSlotAndAsciiDel) {
   }
 }
 
+TEST_F(OptimizerTest, OpaqueDerivedJoinDoesNotDuplicateJoinPredicateAtRoot) {
+  TransactionContext writer = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tbl,
+      rs_->CreateTable(
+          writer, Schema("Q25Dim", {Column("id", ValueType::kInt64,
+                                           Constraint(Constraint::kPrimaryKey)),
+                                    Column("v", ValueType::kInt64)})));
+  for (int64_t i = 1; i <= 50; ++i) {
+    ASSERT_TRUE(
+        tbl.Insert(writer.txn_, Row({Value(i), Value(i * 10)})).HasValue());
+  }
+  ASSERT_SUCCESS(writer.PreCommit());
+  TransactionContext stx = rs_->BeginContext();
+  ASSERT_SUCCESS(rs_->RefreshStatistics(stx, "Q25Dim"));
+  ASSERT_SUCCESS(stx.PreCommit());
+
+  const Schema sub_sc("__in_sub", {Column("__in_k", ValueType::kInt64),
+                                   Column("tag", ValueType::kInt64)});
+  std::vector<Row> sub_rows;
+  for (int64_t i = 1; i <= 20; ++i) {
+    sub_rows.push_back(Row({Value(i), Value(i)}));
+  }
+  const Plan sub_plan = std::make_shared<ValuesPlan>(sub_sc, sub_rows);
+  const Expression d_id = ColumnValueExp(ColumnName("Q25Dim", "id"));
+  const Expression sub_k = ColumnValueExp(ColumnName("__in_sub", "__in_k"));
+  const Expression sub_tag = ColumnValueExp(ColumnName("__in_sub", "tag"));
+  const Expression join_eq =
+      BinaryExpressionExp(d_id, BinaryOperation::kEquals, sub_k);
+  const auto collect_selections = [](const Plan& root) {
+    std::vector<std::string> out;
+    const PlanBase* cur = root.get();
+    while (cur != nullptr) {
+      if (cur->NodeKind() == PlanKind::kProjection) {
+        cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
+      } else if (cur->NodeKind() == PlanKind::kSelection) {
+        const auto* sel = static_cast<const SelectionPlan*>(cur);
+        out.push_back(sel->Predicate() ? sel->Predicate()->ToString()
+                                       : std::string{});
+        cur = sel->Src().get();
+      } else {
+        break;
+      }
+    }
+    return out;
+  };
+
+  {
+    QueryData q{{"Q25Dim", "__in_sub"}, join_eq, {NamedExpression("id", d_id)}};
+    q.derived_plans_.emplace("__in_sub", sub_plan);
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    const auto sels = collect_selections(plan);
+
+    for (const std::string& s : sels) {
+      EXPECT_EQ(s.find('='), std::string::npos) << dump.str();
+    }
+    EXPECT_GE(plan->EmitRowCount(), 10U) << dump.str();
+    Executor exec = plan->EmitExecutor(ctx);
+    Row row;
+    size_t count = 0;
+    while (exec->Next(&row, nullptr)) {
+      ++count;
+    }
+    EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+    EXPECT_EQ(count, 20U);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  {
+    const Expression tag_gt =
+        BinaryExpressionExp(sub_tag, BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{15})));
+    QueryData q{{"Q25Dim", "__in_sub"},
+                BinaryExpressionExp(join_eq, BinaryOperation::kAnd, tag_gt),
+                {NamedExpression("id", d_id)}};
+    q.derived_plans_.emplace("__in_sub", sub_plan);
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    const auto sels = collect_selections(plan);
+
+    bool saw_tag = false;
+    for (const std::string& s : sels) {
+      EXPECT_EQ(s.find('='), std::string::npos) << dump.str();
+      saw_tag = saw_tag || s.find("tag > 15") != std::string::npos;
+    }
+    EXPECT_TRUE(saw_tag) << dump.str();
+    Executor exec = plan->EmitExecutor(ctx);
+    Row row;
+    size_t count = 0;
+    while (exec->Next(&row, nullptr)) {
+      ++count;
+    }
+    EXPECT_EQ(exec->GetStatus(), Status::kSuccess);
+    EXPECT_EQ(count, 5U);
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+}
+
 }  // namespace tinylamb

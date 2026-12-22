@@ -4931,18 +4931,33 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       bool invalid_on{false};
     } pstate;
     if (!is_outer) {
+      const StrSet from_set(q.from_.begin(), q.from_.end());
+      Exprs unpushed_where;
       for (const Expr& c : pred_conjs) {
         if (is_true(c)) {
           continue;
         }
         StrSet rels;
-        if (HasQuery(c) || !ConjunctRels(c, rctx.tables, opaque, &rels) ||
-            rels.empty() || (rels.size() == 1 && TouchesAny(rels, blocked))) {
-          need_root_sel = true;
+        const bool all_in_from =
+            !HasQuery(c) && ConjunctRels(c, rctx.tables, opaque, &rels) &&
+            !rels.empty() && rg::all_of(rels, [&](const Str& r) {
+              return from_set.contains(r);
+            });
+        // Single-relation predicates on opaque/sampled leaves stay above the
+        // leaf because their implementation rules do not read Group::filter.
+        // Multi-relation predicates over q.from_ are placed on kJoin via
+        // Memo::JoinConditionFor (and enforced by every join implementation
+        // rule), so do not re-wrap them at the root and double-count
+        // selectivity.
+        if (!all_in_from || (rels.size() == 1 && TouchesAny(rels, blocked))) {
+          unpushed_where.push_back(c);
           continue;
         }
-        need_root_sel = need_root_sel || TouchesAny(rels, opaque);
         conjs.push_back({c, {rels.begin(), rels.end()}});
+      }
+      if (!unpushed_where.empty()) {
+        need_root_sel = true;
+        root_sel_pred = And(unpushed_where);
       }
     }
     normalize::PassManager<PlacementState> ppm;
