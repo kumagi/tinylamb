@@ -5953,12 +5953,14 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   vector<Plan> direct_branch_plans;
   vector<vector<ValueType>> branch_types;
   vector<vector<ValueType>> branch_declared_types;
+  vector<vector<uint8_t>> branch_typed_null_casts;
   vector<vector<Column>> branch_columns;
   vector<vector<string>> branch_names;
   vector<vector<size_t>> branch_alignments;
   direct_branch_plans.reserve(terms.size());
   branch_types.reserve(terms.size());
   branch_declared_types.reserve(terms.size());
+  branch_typed_null_casts.reserve(terms.size());
   branch_columns.reserve(terms.size());
   branch_names.reserve(terms.size());
   branch_alignments.reserve(terms.size());
@@ -6059,21 +6061,28 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       btypes.resize(width, VT::kNull);
     }
     vector<ValueType> bdeclared = btypes;
+    vector<uint8_t> btyped_null(btypes.size(), 0);
     if (terms[i] && terms[i]->SelectList().size() == btypes.size()) {
       for (size_t c = 0; c < btypes.size(); ++c) {
         const Expr& item_expr = terms[i]->SelectList()[c].expression;
-        if ((item_expr && item_expr->Type() == TT::kCastExp &&
-             item_expr->AsCastExpression().Child() &&
-             item_expr->AsCastExpression().Child()->Type() ==
-                 TT::kConstantValue &&
-             AsConst(item_expr->AsCastExpression().Child()).IsNull()) ||
-            (item_expr && item_expr->Type() == TT::kFunctionCallExp &&
-             (AsFn(item_expr).FuncName() == "__get_field_safe" ||
-              AsFn(item_expr).FuncName() == "get_field"))) {
+        const bool is_typed_null_cast =
+            item_expr && item_expr->Type() == TT::kCastExp &&
+            item_expr->AsCastExpression().Child() &&
+            item_expr->AsCastExpression().Child()->Type() ==
+                TT::kConstantValue &&
+            AsConst(item_expr->AsCastExpression().Child()).IsNull();
+        const bool is_dynamic_field =
+            item_expr && item_expr->Type() == TT::kFunctionCallExp &&
+            (AsFn(item_expr).FuncName() == "__get_field_safe" ||
+             AsFn(item_expr).FuncName() == "get_field");
+        if (is_typed_null_cast || is_dynamic_field) {
           // Typed NULL literal or dynamically-typed struct/proto field read:
-          // defer type unification to runtime values / other branches.
-          if (item_expr->Type() == TT::kCastExp) {
+          // defer strict type unification to runtime values / other branches
+          // so unknown enum/proto/range cast targets do not spuriously fail;
+          // compatible typed-NULL casts still widen the common type below.
+          if (is_typed_null_cast) {
             bdeclared[c] = item_expr->AsCastExpression().TargetValueType();
+            btyped_null[c] = 1;
           }
           btypes[c] = VT::kNull;
         } else if (btypes[c] == VT::kNull) {
@@ -6138,6 +6147,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     direct_branch_plans.push_back(std::move(direct_plan));
     branch_types.push_back(std::move(btypes));
     branch_declared_types.push_back(std::move(bdeclared));
+    branch_typed_null_casts.push_back(std::move(btyped_null));
     branch_columns.push_back(result_columns_);
     branch_names.push_back(std::move(bnames));
     branch_alignments.push_back(std::move(alignment));
@@ -6168,19 +6178,42 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     }
   }
   for (size_t c = 0; c < schema_width; ++c) {
-    if (unified_types[c] != VT::kNull) {
-      continue;
-    }
+    const bool all_null = unified_types[c] == VT::kNull;
     for (size_t i = 0; i < branch_declared_types.size(); ++i) {
       const bool has_align =
           i < branch_alignments.size() && !branch_alignments[i].empty();
       const size_t src = has_align ? branch_alignments[i][c] : c;
-      if (src < branch_declared_types[i].size() &&
-          branch_declared_types[i][src] != VT::kNull) {
-        if (auto common = unify_setop_type(unified_types[c],
-                                           branch_declared_types[i][src]);
-            common.HasValue()) {
-          unified_types[c] = common.Value();
+      if (src >= branch_declared_types[i].size() ||
+          branch_declared_types[i][src] == VT::kNull) {
+        continue;
+      }
+      const bool typed_null = i < branch_typed_null_casts.size() &&
+                              src < branch_typed_null_casts[i].size() &&
+                              branch_typed_null_casts[i][src] != 0;
+      if (!all_null && !typed_null) {
+        continue;
+      }
+      if (auto common =
+              unify_setop_type(unified_types[c], branch_declared_types[i][src]);
+          common.HasValue()) {
+        unified_types[c] = common.Value();
+      }
+    }
+    // Reflect the winning typed-NULL declared type onto its branch alias
+    // schema so SetOperationPlan and the OOC set-op sinks coerce sibling
+    // branches to the same common type (e.g. 1 UNION ALL CAST(NULL AS NUMERIC)
+    // emits kNumeric rather than kInt64).
+    if (unified_types[c] != VT::kNull) {
+      for (size_t i = 0; i < branch_types.size(); ++i) {
+        const bool has_align =
+            i < branch_alignments.size() && !branch_alignments[i].empty();
+        const size_t src = has_align ? branch_alignments[i][c] : c;
+        if (src < branch_types[i].size() && branch_types[i][src] == VT::kNull &&
+            i < branch_typed_null_casts.size() &&
+            src < branch_typed_null_casts[i].size() &&
+            branch_typed_null_casts[i][src] != 0 &&
+            branch_declared_types[i][src] == unified_types[c]) {
+          branch_types[i][src] = unified_types[c];
         }
       }
     }

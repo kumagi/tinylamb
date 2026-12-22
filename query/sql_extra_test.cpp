@@ -1161,6 +1161,98 @@ TEST_F(AggregateHavingTest, SetOperationCtasPreservesWidenedDomain) {
             DeclaredNumericKind::kBigNumeric);
 }
 
+TEST_F(AggregateHavingTest, SetOperationWidensCommonTypeForTypedNullCast) {
+  const auto check = [&](const std::string& sql, ValueType expected_type,
+                         std::optional<DeclaredNumericKind> expected_nk =
+                             std::nullopt) {
+    StatusOr<QueryResult> res = engine_->Execute(*context_, sql);
+    ASSERT_TRUE(res.HasValue()) << sql << ": " << engine_->LastError();
+    const auto types = res.Value().ColumnTypes();
+    const auto cols = res.Value().Columns();
+    ASSERT_EQ(types.size(), 1U) << sql;
+    EXPECT_EQ(types[0], expected_type) << sql;
+    if (expected_nk.has_value()) {
+      ASSERT_EQ(cols.size(), 1U) << sql;
+      EXPECT_EQ(cols[0].GetDeclaredNumericKind(), *expected_nk) << sql;
+    }
+    size_t non_null = 0;
+    size_t nulls = 0;
+    res.Value().ForEach([&](const Row& r) {
+      ASSERT_EQ(r.Count(), 1U) << sql;
+      if (r[0].IsNull()) {
+        ++nulls;
+      } else {
+        ++non_null;
+        EXPECT_EQ(r[0].type, expected_type) << sql;
+      }
+    });
+    EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    EXPECT_EQ(non_null, 1U) << sql;
+    EXPECT_EQ(nulls, 1U) << sql;
+  };
+
+  check("SELECT 1 AS x UNION ALL SELECT CAST(NULL AS NUMERIC) AS x",
+        ValueType::kNumeric, DeclaredNumericKind::kNumeric);
+  check("SELECT CAST(NULL AS NUMERIC) AS x UNION ALL SELECT 1 AS x",
+        ValueType::kNumeric, DeclaredNumericKind::kNumeric);
+  check("SELECT 1 AS x UNION DISTINCT SELECT CAST(NULL AS NUMERIC) AS x",
+        ValueType::kNumeric, DeclaredNumericKind::kNumeric);
+  check("SELECT 1 AS x UNION ALL SELECT CAST(NULL AS BIGNUMERIC) AS x",
+        ValueType::kNumeric, DeclaredNumericKind::kBigNumeric);
+  check("SELECT 1 AS x UNION ALL SELECT CAST(NULL AS FLOAT64) AS x",
+        ValueType::kDouble);
+  check("SELECT 1.5 AS x UNION ALL SELECT CAST(NULL AS NUMERIC) AS x",
+        ValueType::kDouble);
+  check(
+      "SELECT x FROM (SELECT 1 AS x UNION ALL "
+      "SELECT CAST(NULL AS NUMERIC) AS x) sub",
+      ValueType::kNumeric);
+  check("SELECT '2020-01-01' AS x UNION ALL SELECT CAST(NULL AS DATE) AS x",
+        ValueType::kDate);
+
+  StatusOr<QueryResult> i32_null_i64 = engine_->Execute(
+      *context_,
+      "SELECT CAST(1 AS INT32) AS x UNION ALL SELECT CAST(NULL AS INT64) AS x");
+  ASSERT_TRUE(i32_null_i64.HasValue()) << engine_->LastError();
+  ASSERT_EQ(i32_null_i64.Value().Columns().size(), 1U);
+  EXPECT_EQ(i32_null_i64.Value().Columns()[0].IntegerBits(), 64);
+  i32_null_i64.Value().ForEach([](const Row&) {});
+  EXPECT_EQ(i32_null_i64.Value().GetStatus(), Status::kSuccess);
+
+  StatusOr<QueryResult> i32_null_i32 = engine_->Execute(
+      *context_,
+      "SELECT CAST(1 AS INT32) AS x UNION ALL SELECT CAST(NULL AS INT32) AS x");
+  ASSERT_TRUE(i32_null_i32.HasValue()) << engine_->LastError();
+  ASSERT_EQ(i32_null_i32.Value().Columns().size(), 1U);
+  EXPECT_EQ(i32_null_i32.Value().Columns()[0].IntegerBits(), 32);
+  i32_null_i32.Value().ForEach([](const Row&) {});
+  EXPECT_EQ(i32_null_i32.Value().GetStatus(), Status::kSuccess);
+
+  StatusOr<QueryResult> by_name =
+      engine_->Execute(*context_,
+                       "SELECT 1 AS a, 'hi' AS b UNION ALL BY NAME "
+                       "SELECT 'yo' AS b, CAST(NULL AS NUMERIC) AS a");
+  ASSERT_TRUE(by_name.HasValue()) << engine_->LastError();
+  ASSERT_EQ(by_name.Value().ColumnTypes().size(), 2U);
+  EXPECT_EQ(by_name.Value().ColumnTypes()[0], ValueType::kNumeric);
+  EXPECT_EQ(by_name.Value().ColumnTypes()[1], ValueType::kVarChar);
+  by_name.Value().ForEach([](const Row& r) {
+    if (!r[0].IsNull()) {
+      EXPECT_EQ(r[0].type, ValueType::kNumeric);
+    }
+  });
+  EXPECT_EQ(by_name.Value().GetStatus(), Status::kSuccess);
+
+  StatusOr<QueryResult> unknown_enum = engine_->Execute(
+      *context_,
+      "SELECT 'ENUM_A' AS x UNION ALL SELECT CAST(NULL AS TestEnum) AS x");
+  ASSERT_TRUE(unknown_enum.HasValue()) << engine_->LastError();
+  ASSERT_EQ(unknown_enum.Value().ColumnTypes().size(), 1U);
+  EXPECT_EQ(unknown_enum.Value().ColumnTypes()[0], ValueType::kVarChar);
+  unknown_enum.Value().ForEach([](const Row&) {});
+  EXPECT_EQ(unknown_enum.Value().GetStatus(), Status::kSuccess);
+}
+
 TEST_F(AggregateHavingTest, StatementTimeoutAbortsLongQueryAndAllowsFollowup) {
   context_->txn_.SetStatementTimeout(std::chrono::milliseconds(20));
   StatusOr<Executor> exec =
