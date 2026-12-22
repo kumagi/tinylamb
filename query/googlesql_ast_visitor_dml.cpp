@@ -1408,6 +1408,9 @@ string ResolveLatticeSumAvgElemType(  // NOLINT(misc-no-recursion)
       if (match->Type() == ValueType::kDouble) {
         return "FLOAT64";
       }
+      if (match->Type() == ValueType::kNumeric) {
+        return "NUMERIC";
+      }
       return {};
     }
     case TypeTag::kCastExp: {
@@ -1434,6 +1437,9 @@ string ResolveLatticeSumAvgElemType(  // NOLINT(misc-no-recursion)
       if (In(base, {"FLOAT64", "DOUBLE", "FLOAT", "FLOAT32", "REAL"})) {
         return "FLOAT64";
       }
+      if (In(base, {"NUMERIC", "DECIMAL", "BIGNUMERIC", "BIGDECIMAL"})) {
+        return "NUMERIC";
+      }
       return {};
     }
     case TypeTag::kConstantValue: {
@@ -1447,6 +1453,9 @@ string ResolveLatticeSumAvgElemType(  // NOLINT(misc-no-recursion)
       if (v.type == ValueType::kDouble) {
         return "FLOAT64";
       }
+      if (v.type == ValueType::kNumeric) {
+        return "NUMERIC";
+      }
       return {};
     }
     case TypeTag::kUnaryExp: {
@@ -1456,7 +1465,8 @@ string ResolveLatticeSumAvgElemType(  // NOLINT(misc-no-recursion)
       }
       const string ct =
           ResolveLatticeSumAvgElemType(ue.Child(), sources, depth + 1);
-      return (ct == "INT64" || ct == "FLOAT64") ? ct : string{};
+      return (ct == "INT64" || ct == "FLOAT64" || ct == "NUMERIC") ? ct
+                                                                   : string{};
     }
     case TypeTag::kBinaryExp: {
       const auto& be = e->AsBinaryExpression();
@@ -1474,6 +1484,9 @@ string ResolveLatticeSumAvgElemType(  // NOLINT(misc-no-recursion)
       }
       if (lt == "FLOAT64" || rt == "FLOAT64") {
         return "FLOAT64";
+      }
+      if (lt == "NUMERIC" || rt == "NUMERIC") {
+        return (lt == "UINT64" || rt == "UINT64") ? string{} : "NUMERIC";
       }
       if (lt == rt && (lt == "INT64" || lt == "UINT64")) {
         return op == BinaryOperation::kDivide ? "FLOAT64" : lt;

@@ -1087,4 +1087,94 @@ TEST_F(SqlGroupingSetsTest,
                std::runtime_error);
 }
 
+TEST_F(SqlGroupingSetsTest,
+       RollupSumAvgLatticeNumericExactAndDeferredOverflow) {
+  Run("CREATE TABLE num_t (a INT64, b INT64, c INT64, n NUMERIC, q INT64)");
+  Run("INSERT INTO num_t VALUES "
+      "(1, 1, 1, NUMERIC '1.25', 2), "
+      "(1, 1, 2, NUMERIC '2.500', 3), "
+      "(1, 2, 1, NUMERIC '0.25', 4), "
+      "(2, 1, 1, NUMERIC '4.0', 1), "
+      "(2, 1, 2, NULL, 5)");
+  Run("CREATE TABLE num_emp (a INT64, b INT64, n NUMERIC)");
+  Run("CREATE TABLE num_big (a INT64, b INT64, n NUMERIC)");
+  Run("INSERT INTO num_big VALUES "
+      "(1, 1, NUMERIC '90000000000000000000000000000.000000001'), "
+      "(1, 2, NUMERIC '90000000000000000000000000000.000000001'), "
+      "(1, 3, NUMERIC '-90000000000000000000000000000.000000001'), "
+      "(1, 4, NUMERIC '-90000000000000000000000000000.000000001'), "
+      "(2, 1, NUMERIC '5.25')");
+  Run("CREATE TABLE num_ovf (a INT64, b INT64, n NUMERIC)");
+  Run("INSERT INTO num_ovf VALUES "
+      "(1, 1, NUMERIC '90000000000000000000000000000.000000001'), "
+      "(2, 1, NUMERIC '90000000000000000000000000000.000000001')");
+  const std::string sql =
+      "SELECT a, b, c, GROUPING(a, b, c) AS gid, "
+      "SUM(n) AS s, AVG(n) AS av, SUM(n * q) AS ws, SUM(-n) AS ns "
+      "FROM num_t GROUP BY ROLLUP(a, b, c) "
+      "ORDER BY gid, a NULLS LAST, b NULLS LAST, c NULLS LAST";
+
+  std::string explain;
+  for (const auto& row : Run("EXPLAIN " + sql)) {
+    explain += row[0].AsString();
+    explain.push_back('\n');
+  }
+  const auto rows = Run(sql);
+  const auto plain =
+      Run("SELECT SUM(n), AVG(n), SUM(n * q), SUM(-n) FROM num_t");
+  const auto emp =
+      Run("SELECT SUM(n), AVG(n) FROM num_emp GROUP BY ROLLUP(a, b)");
+  const auto count_substr = [](std::string_view hay, std::string_view needle) {
+    size_t n = 0;
+    for (size_t pos = hay.find(needle); pos != std::string_view::npos;
+         pos = hay.find(needle, pos + needle.size())) {
+      ++n;
+    }
+    return n;
+  };
+  const auto big =
+      Run("SELECT a, GROUPING(a, b) AS gid, SUM(n) AS s "
+          "FROM num_big GROUP BY ROLLUP(a, b) ORDER BY gid, a NULLS LAST");
+
+  EXPECT_NE(explain.find("SharedCteScan"), std::string::npos) << explain;
+  EXPECT_NE(explain.find("__tinylamb_gset_lat_0"), std::string::npos)
+      << explain;
+  EXPECT_NE(explain.find("__tinylamb_gset_lat_1"), std::string::npos)
+      << explain;
+  EXPECT_NE(explain.find("__tinylamb_gset_lat_2"), std::string::npos)
+      << explain;
+  EXPECT_NE(explain.find("FINAL"), std::string::npos) << explain;
+  EXPECT_EQ(count_substr(explain, "op=scan "), 1U) << explain;
+  EXPECT_EQ(count_substr(explain, "op=reduce "), 7U) << explain;
+  // 5 (a,b,c) + 3 (a,b) + 2 (a) + 1 () = 11 rows.
+  ASSERT_EQ(rows.size(), 11U);
+  ASSERT_EQ(plain.size(), 1U);
+  EXPECT_EQ(rows.back()[4].type, ValueType::kNumeric);
+  EXPECT_EQ(rows.back()[5].type, ValueType::kNumeric);
+  EXPECT_EQ(rows.back()[6].type, ValueType::kNumeric);
+  EXPECT_EQ(rows.back()[7].type, ValueType::kNumeric);
+  EXPECT_EQ(rows.back()[4], plain[0][0]);
+  EXPECT_EQ(rows.back()[5], plain[0][1]);
+  EXPECT_EQ(rows.back()[6], plain[0][2]);
+  EXPECT_EQ(rows.back()[7], plain[0][3]);
+  // (1, 1, NULL): 1.25 + 2.500 = 3.75, avg = 1.875.
+  EXPECT_EQ(rows[5][4].AsNumeric().ToString(), "3.75");
+  EXPECT_EQ(rows[5][5].AsNumeric().ToString(), "1.875");
+  // (2, 1, 2) is NULL-only.
+  EXPECT_TRUE(rows[4][4].IsNull());
+  EXPECT_TRUE(rows[4][5].IsNull());
+  ASSERT_EQ(emp.size(), 1U);
+  EXPECT_TRUE(emp[0][0].IsNull());
+  EXPECT_TRUE(emp[0][1].IsNull());
+  // 5 (a,b) + 2 (a) + 1 () = 8 rows; intermediate > 10^38 cancels cleanly
+  // via PartialAggMode's deferred-overflow 384-bit NUMERIC accumulator.
+  ASSERT_EQ(big.size(), 8U);
+  EXPECT_EQ(big[5][2].type, ValueType::kNumeric);
+  EXPECT_EQ(big[5][2].AsNumeric().ToString(), "0");
+  EXPECT_EQ(big.back()[2].type, ValueType::kNumeric);
+  EXPECT_EQ(big.back()[2].AsNumeric().ToString(), "5.25");
+  EXPECT_THROW(Run("SELECT a, b, SUM(n) FROM num_ovf GROUP BY ROLLUP(a, b)"),
+               std::runtime_error);
+}
+
 }  // namespace tinylamb
