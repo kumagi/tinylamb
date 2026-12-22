@@ -474,7 +474,7 @@ class StreamingStatsCollector {
   void AddDouble(slot_t col, double val);
   void AddTimestamp(slot_t col, TimestampValue val);
   void AddNumeric(slot_t col, const Numeric128& val);
-  void AddVarChar(slot_t col, std::string_view val);
+  void AddVarChar(slot_t col, std::string_view val, bool is_json = false);
   [[nodiscard]] uint64_t RowCount() const noexcept;
   [[nodiscard]] bool BudgetExceeded() const noexcept;
   [[nodiscard]] bool HasVectorColumns() const noexcept;
@@ -506,6 +506,15 @@ DecodeFunctionalDepsV8(std::string_view encoded, size_t column_count);
 [[nodiscard]] Status DecodeRowSampleChunkV8(
     std::string_view encoded, size_t column_count,
     const std::vector<ValueType>& expected_types, RowSampleData* out);
+
+// Charikar et al. (PODS 2000) GEE NDV estimator for block-sampled columns,
+// scaling reservoir singleton counts up to the scanned block-sample domain
+// (`scanned_non_null`) so `observed` (from HLL over all sampled blocks) and
+// `f_1` share the same sample scale before multiplying by `sqrt(pop_scale)-1`.
+[[nodiscard]] size_t EstimateBlockSampledGeeNdv(
+    size_t scanned_non_null, size_t population_non_null, double pop_scale,
+    size_t hll_estimate, size_t reservoir_rows, size_t reservoir_distinct,
+    size_t reservoir_singletons, size_t reservoir_exact_repeats) noexcept;
 
 // Encode/decode the TLCSST08 stats blob stored in the TLCS directory.
 [[nodiscard]] StatusOr<std::string> EncodeTlcsStats(

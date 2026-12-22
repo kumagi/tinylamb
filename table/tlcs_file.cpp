@@ -868,7 +868,8 @@ struct WriterColBuf {
 
   Status AddCell(uint32_t cur_row, bool is_null, int64_t iv,
                  std::string_view sv, WriterColState* st,
-                 StreamingStatsCollector* stats, slot_t c) {
+                 StreamingStatsCollector* stats, slot_t c,
+                 bool is_json = false) {
     if (is_null) {
       stats->AddNull(c);
       if (!has_null) {
@@ -917,7 +918,7 @@ struct WriterColBuf {
         has_double_min_max = true;
       }
     } else {
-      stats->AddVarChar(c, sv);
+      stats->AddVarChar(c, sv, is_json);
       if (sv.size() != 1) {
         all_single_byte = false;
       }
@@ -6109,7 +6110,7 @@ struct WriteAccum {
           IsByteStringType(states[c].type) && v.type != ValueType::kNull
               ? std::string_view(v.value.varchar_value)
               : std::string_view{},
-          &states[c], &stats, c));
+          &states[c], &stats, c, v.IsJson()));
     }
     stats.EndRow();
     ++cur_rows;

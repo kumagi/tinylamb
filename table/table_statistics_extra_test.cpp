@@ -2207,4 +2207,137 @@ TEST(StatsV8PropagationTest,
               80.0, 1e-6);
 }
 
+TEST(StatsV8PropagationTest, BlockSampledGeeNdvUsesConsistentSampleScale) {
+  // 100M unique column, 10M scanned in sampled blocks (pop_scale=10), 16,384
+  // reservoir: true GEE = 10M * sqrt(10) ~= 31.62M (not ~10.03M).
+  const size_t unique_est = EstimateBlockSampledGeeNdv(
+      /*scanned_non_null=*/10'000'000, /*population_non_null=*/100'000'000,
+      /*pop_scale=*/10.0, /*hll_estimate=*/10'000'000,
+      /*reservoir_rows=*/16'384, /*reservoir_distinct=*/16'384,
+      /*reservoir_singletons=*/16'384, /*reservoir_exact_repeats=*/0);
+  EXPECT_NEAR(static_cast<double>(unique_est), 10'000'000.0 * std::sqrt(10.0),
+              10.0);
+
+  // Low-cardinality column (10 values, 0 singletons) stays at 10.
+  EXPECT_EQ(EstimateBlockSampledGeeNdv(10'000'000, 100'000'000, 10.0, 10,
+                                       16'384, 10, 0, 10),
+            10U);
+
+  // Unique >64B strings sharing a 64B prefix collapse in the reservoir, but
+  // exact_repeats == 0 and pigeonhole bound recovers all 10M singletons.
+  const size_t trunc_est = EstimateBlockSampledGeeNdv(
+      10'000'000, 100'000'000, 10.0, 10'000'000, 16'384, 1, 0, 0);
+  EXPECT_NEAR(static_cast<double>(trunc_est), 10'000'000.0 * std::sqrt(10.0),
+              10.0);
+
+  // 10 heavy keys + 100k unique tail keys (1% of rows -> 164 in reservoir).
+  const size_t skewed_est = EstimateBlockSampledGeeNdv(
+      10'000'000, 100'000'000, 10.0, 100'010, 16'384, 174, 164, 10);
+  EXPECT_NEAR(static_cast<double>(skewed_est),
+              100'010.0 + (std::sqrt(10.0) - 1.0) * 100'000.0, 100.0);
+}
+
+TEST(StatsV8PropagationTest, FilterFloorsPositiveSubHalfRowButKeepsProvenZero) {
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  TableStatistics ts(sc);
+  ts.Assign(
+      1,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 1, 0, 1, {},
+                                 {{Value(int64_t{5}), 1, false}},
+                                 {{Value(int64_t{5}), 1, false}}, {}, 0.0),
+       ColumnStats(ValueType::kInt64)},
+      /*layout_generation=*/1, /*is_measured=*/true);
+
+  const TableStatistics pos =
+      ts.Filter(sc, Cmp("v", BinaryOperation::kGreaterThan, Value(int64_t{0})));
+  const TableStatistics contra = ts.Filter(
+      sc, And(Cmp("k", BinaryOperation::kGreaterThan, Value(int64_t{10})),
+              Cmp("k", BinaryOperation::kLessThan, Value(int64_t{5}))));
+  const TableStatistics is_null =
+      ts.Filter(sc, UnaryExpressionExp(ColumnValueExp(ColumnName("k")),
+                                       UnaryOperation::kIsNull));
+
+  EXPECT_EQ(pos.Rows(), 1U);
+  EXPECT_EQ(pos.Column(0).NonNullCount(), 1U);
+  EXPECT_EQ(contra.Rows(), 0U);
+  EXPECT_EQ(is_null.Rows(), 0U);
+}
+
+TEST(StatsV8PropagationTest, JsonHllTagMatchesBetweenRowAndStreamingVarChar) {
+  const Schema sc("j", {Column("payload", ValueType::kVarChar)});
+  StreamingStatsCollector row_col(sc);
+  StreamingStatsCollector stream_col(sc);
+  StreamingStatsCollector plain_col(sc);
+  for (int i = 0; i < 20; ++i) {
+    const std::string s = "{\"k\":" + std::to_string(i) + "}";
+    row_col.AddRow(Row({Value(std::string(s)).WithJson()}));
+    stream_col.BeginRow();
+    stream_col.AddVarChar(0, s, /*is_json=*/true);
+    stream_col.EndRow();
+    plain_col.BeginRow();
+    plain_col.AddVarChar(0, s, /*is_json=*/false);
+    plain_col.EndRow();
+  }
+
+  const auto r_stats = row_col.FinishStats();
+  const auto s_stats = stream_col.FinishStats();
+  const auto p_stats = plain_col.FinishStats();
+
+  ASSERT_NE(r_stats[0].Hll(), nullptr);
+  ASSERT_NE(s_stats[0].Hll(), nullptr);
+  ASSERT_NE(p_stats[0].Hll(), nullptr);
+  EXPECT_EQ(
+      stats::HllSketch::EstimateUnion(*r_stats[0].Hll(), *s_stats[0].Hll()),
+      20U);
+  EXPECT_EQ(
+      stats::HllSketch::EstimateUnion(*r_stats[0].Hll(), *p_stats[0].Hll()),
+      40U);
+}
+
+TEST(StatsV8PropagationTest,
+     TruncatedHistogramBoundaryDoesNotFalselyReturnZeroJoinMatches) {
+  // 62 'a's + 3-byte UTF-8 char (65B) compacts to a 62-byte prefix "aaa...a",
+  // which compares strictly below "aaa...ab" (63B) even though the full string
+  // sorts inside ["aaa...ab", "b"].
+  const std::string pfx62(62, 'a');
+  const std::string full_utf8 = pfx62 + "\xE6\x97\xA5";
+  const ColumnStats left = ColumnStats::FromRawParts(
+      ValueType::kVarChar, 100, 0, 10,
+      {{Value(std::string(full_utf8)), Value(std::string(full_utf8)), 100, 10,
+        10}},
+      {}, {}, {}, 0.0, 0.0, 0.0, 65.0, 0, false, true, false, 0, nullptr,
+      /*has_truncated_values=*/true);
+  const ColumnStats right_overlap = ColumnStats::FromRawParts(
+      ValueType::kVarChar, 100, 0, 10,
+      {{Value(pfx62 + "b"), Value("b"), 100, 10, 10}}, {}, {}, {}, 0.0);
+  const ColumnStats right_disjoint = ColumnStats::FromRawParts(
+      ValueType::kVarChar, 100, 0, 10, {{Value("y"), Value("z"), 100, 10, 10}},
+      {}, {}, {}, 0.0);
+
+  EXPECT_GT(left.EstimateJoinMatches(right_overlap), 0.0);
+  EXPECT_GT(right_overlap.EstimateJoinMatches(left), 0.0);
+  EXPECT_DOUBLE_EQ(left.EstimateJoinMatches(right_disjoint), 0.0);
+
+  // Oversized ARRAY values are omitted (not prefix-truncated), so truncation on
+  // only the upper side (lo_trunc=true, hi_trunc=false) must still prevent
+  // returning a false 0.
+  const Value arr_lo = Value::Array({Value(int64_t{1})}, "INT64");
+  const Value arr_hi = Value::Array({Value(int64_t{9})}, "INT64");
+  const ColumnStats arr_left = ColumnStats::FromRawParts(
+      ValueType::kArray, 100, 0, 10, {{arr_lo, arr_lo, 100, 10, 10}}, {}, {},
+      {}, 0.0);
+  const ColumnStats arr_right_trunc = ColumnStats::FromRawParts(
+      ValueType::kArray, 100, 0, 10, {{arr_hi, arr_hi, 100, 10, 10}}, {}, {},
+      {}, 0.0, 0.0, 0.0, 16.0, 0, false, true, false, 0, nullptr,
+      /*has_truncated_values=*/true);
+  const ColumnStats arr_right_exact = ColumnStats::FromRawParts(
+      ValueType::kArray, 100, 0, 10, {{arr_hi, arr_hi, 100, 10, 10}}, {}, {},
+      {}, 0.0);
+
+  EXPECT_GT(arr_left.EstimateJoinMatches(arr_right_trunc), 0.0);
+  EXPECT_GT(arr_right_trunc.EstimateJoinMatches(arr_left), 0.0);
+  EXPECT_DOUBLE_EQ(arr_left.EstimateJoinMatches(arr_right_exact), 0.0);
+}
+
 }  // namespace tinylamb

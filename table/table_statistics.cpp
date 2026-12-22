@@ -666,15 +666,24 @@ class ColumnCollector {
     RecordTracked(cr.value, cr.truncated, pos);
   }
 
-  void AddVarChar(std::string_view val) {
+  void AddVarChar(std::string_view val, bool is_json = false) {
     if (type_ != ValueType::kVarChar && type_ != ValueType::kBytes) {
       LOG(FATAL) << "column statistics type mismatch";
     }
     const uint64_t pos = U64(non_null_count_);
     ++non_null_count_;
     total_width_bytes_ += val.size();
-    const uint64_t h =
-        IsCaseInsensitiveVarChar() ? HashFoldedVarChar(val) : HashBytes64(val);
+    const bool json_val = is_json && type_ == ValueType::kVarChar;
+    uint64_t h = 0;
+    if (json_val) {
+      h = SplitMix64Finalizer(
+          HashCombine64(0x4A534F4E00000001ULL, HashBytes64(val)));
+    } else if (is_vector_ && type_ == ValueType::kBytes) {
+      h = SplitMix64Finalizer(HashBytes64(val) ^ 0x564543544f525631ULL);
+    } else {
+      h = IsCaseInsensitiveVarChar() ? HashFoldedVarChar(val)
+                                     : HashBytes64(val);
+    }
     hll_.AddHash(h);
     if (is_vector_) {
       order_ambiguous_ = true;
@@ -698,7 +707,11 @@ class ColumnCollector {
                  ? Utf8SafePrefixLength(val, kStoredStringPrefixLength)
                  : kStoredStringPrefixLength);
     }
-    RecordTracked(MakeVarCharValue(prefix), truncated, pos);
+    Value tracked = MakeVarCharValue(prefix);
+    if (json_val) {
+      tracked.SetJson();
+    }
+    RecordTracked(tracked, truncated, pos);
   }
 
   // Merge `other` (strictly following `*this` in scan/physical order).
@@ -838,10 +851,13 @@ class ColumnCollector {
     std::vector<size_t> raw_counts;
     raw_counts.reserve(values.size());
     size_t singletons = 0;
+    size_t exact_repeats = 0;
     for (const ValueFrequency& vf : values) {
       raw_counts.push_back(vf.count);
       if (vf.count == 1) {
         ++singletons;
+      } else if (!vf.truncated && vf.count >= 2) {
+        ++exact_repeats;
       }
     }
     const bool is_sampled =
@@ -857,16 +873,9 @@ class ColumnCollector {
     if (result.non_null_count == 0) {
       result.distinct_count = 0;
     } else if (block_sampled) {
-      // Charikar et al. GEE estimator for block-sampled NDV.
-      const size_t observed = std::max(values.size(), hll_.Estimate());
-      const double gee =
-          Dbl(observed) +
-          (std::sqrt(pop_scale) - 1.0) * Dbl(std::min(singletons, observed));
-      const size_t est =
-          std::isfinite(gee) && gee > 0.0 ? SafeRoundToSize(gee) : observed;
-      result.distinct_count =
-          std::clamp(est, std::min(observed, result.non_null_count),
-                     result.non_null_count);
+      result.distinct_count = EstimateBlockSampledGeeNdv(
+          non_null_count_, result.non_null_count, pop_scale, hll_.Estimate(),
+          sorted.size(), values.size(), singletons, exact_repeats);
     } else if (non_null_count_ > sample_cap_ || any_truncated_ ||
                any_omitted_) {
       result.distinct_count = std::clamp(
@@ -4229,10 +4238,30 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
   const size_t r_start = first_non_nan(r_hist);
   const bool l_has_hist = l_start < l_hist.size();
   const bool r_has_hist = r_start < r_hist.size();
-  const bool histograms_disjoint =
+  const auto trunc_may_overlap = [&](const Value& hi, bool hi_trunc,
+                                     const Value& lo, bool lo_trunc) {
+    if (type_ != ValueType::kVarChar && type_ != ValueType::kBytes) {
+      // Oversized ARRAY/STRUCT values are omitted from histogram buckets (not
+      // prefix-truncated), so an omitted value on either side can overlap.
+      return hi_trunc || lo_trunc;
+    }
+    return hi_trunc && SharesTruncatedPrefix(lo, hi, coll);
+  };
+  const bool l_strictly_below =
       same_collation && l_has_hist && r_has_hist &&
-      (CmpStatsVal(l_hist.back().upper, r_hist[r_start].lower, coll) < 0 ||
-       CmpStatsVal(r_hist.back().upper, l_hist[l_start].lower, coll) < 0);
+      CmpStatsVal(l_hist.back().upper, r_hist[r_start].lower, coll) < 0;
+  const bool r_strictly_below =
+      same_collation && l_has_hist && r_has_hist &&
+      CmpStatsVal(r_hist.back().upper, l_hist[l_start].lower, coll) < 0;
+  const bool trunc_boundary_ambiguous =
+      (l_strictly_below &&
+       trunc_may_overlap(l_hist.back().upper, has_truncated_values_,
+                         r_hist[r_start].lower, other.has_truncated_values_)) ||
+      (r_strictly_below &&
+       trunc_may_overlap(r_hist.back().upper, other.has_truncated_values_,
+                         l_hist[l_start].lower, has_truncated_values_));
+  const bool histograms_disjoint =
+      !trunc_boundary_ambiguous && (l_strictly_below || r_strictly_below);
   if (histograms_disjoint && l_mcv.empty() && r_mcv.empty()) {
     return std::clamp(pairs, 0.0, cross) + null_pairs;
   }
@@ -4386,7 +4415,7 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
   }
 
   double residual_pairs = l_mass * r_mass / std::max({1.0, l_ndv, r_ndv});
-  if (same_collation && l_has_hist && r_has_hist) {
+  if (same_collation && l_has_hist && r_has_hist && !trunc_boundary_ambiguous) {
     // Two-pointer bucket-aligned join over non-MCV, non-NaN residual mass.
     double l_hist_total = 0.0, r_hist_total = 0.0;
     for (size_t i = l_start; i < l_hist.size(); ++i) {
@@ -4433,17 +4462,29 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
       };
       size_t li = l_start, ri = r_start;
       BucketPosCache lcache, rcache;
+      bool saw_trunc_skip = false;
       while (li < l_hist.size() && ri < r_hist.size()) {
         const auto& lb = l_hist[li];
         const auto& rb = r_hist[ri];
         const int lr = CmpStatsVal(lb.upper, rb.lower, coll);
-        if (lr < 0 || (lr == 0 && rcache.Open(r_hist, ri, coll))) {
+        if (lr < 0 || (lr == 0 && !has_truncated_values_ &&
+                       rcache.Open(r_hist, ri, coll))) {
+          if (lr < 0 &&
+              trunc_may_overlap(lb.upper, has_truncated_values_, rb.lower,
+                                other.has_truncated_values_)) {
+            saw_trunc_skip = true;
+          }
           ++li;
           lcache.Reset();
           continue;
         }
         const int rl = CmpStatsVal(rb.upper, lb.lower, coll);
-        if (rl < 0 || (rl == 0 && lcache.Open(l_hist, li, coll))) {
+        if (rl < 0 || (rl == 0 && !other.has_truncated_values_ &&
+                       lcache.Open(l_hist, li, coll))) {
+          if (rl < 0 && trunc_may_overlap(rb.upper, other.has_truncated_values_,
+                                          lb.lower, has_truncated_values_)) {
+            saw_trunc_skip = true;
+          }
           ++ri;
           rcache.Reset();
           continue;
@@ -4493,7 +4534,10 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
           rcache.Reset();
         }
       }
-      residual_pairs = stats::EstimateFactorJoin(factor_bins);
+      const double bucket_pairs = stats::EstimateFactorJoin(factor_bins);
+      if (bucket_pairs > 0.0 || !saw_trunc_skip) {
+        residual_pairs = bucket_pairs;
+      }
     }
   }
 
@@ -6476,7 +6520,17 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
   }
   const double mult =
       contradiction ? 0.0 : EstimateSelectivity(schema, predicate);
-  result.row_count_ = ScaleCount(row_count_, mult);
+  const size_t raw_rows = ScaleCount(row_count_, mult);
+  // Keep proven-empty (contradiction or mult == 0) at 0, while avoiding
+  // rounding strictly positive 0 < rows * sel < 0.5 down to 0 and collapsing
+  // downstream join/spill cost estimates.
+  result.row_count_ =
+      (!contradiction && row_count_ > 0 && mult > 0.0 && raw_rows == 0)
+          ? size_t{1}
+          : raw_rows;
+  const double col_mult = (result.row_count_ != raw_rows && row_count_ > 0)
+                              ? (Dbl(result.row_count_) / Dbl(row_count_))
+                              : mult;
   auto& mutable_cols = result.MutableColumns();
   for (size_t i = 0; i < mutable_cols.size(); ++i) {
     ColumnStats& s = mutable_cols[i];
@@ -6516,10 +6570,10 @@ TableStatistics TableStatistics::Filter(const Schema& schema,
       continue;
     }
     if (ncs[i] == NullConstraint::kNone && !dc.has_constraint) {
-      s *= mult;
+      s *= col_mult;
       s.base_domain_ndv_ = orig_base_ndv;
     } else if (orig.Unmeasured()) {
-      s *= mult;
+      s *= col_mult;
       s.base_domain_ndv_ = orig_base_ndv;
     } else if (orig.non_null_count_ == 0 || result.row_count_ == 0) {
       reset_prior(0);
@@ -7675,7 +7729,8 @@ void StreamingStatsCollector::AddNumeric(slot_t col, const Numeric128& val) {
   impl_->collectors[col].Add(v);
 }
 
-void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val) {
+void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val,
+                                         bool is_json) {
   if (!impl_ || impl_->budget_exceeded || col >= impl_->collectors.size()) {
     return;
   }
@@ -7687,13 +7742,52 @@ void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val) {
       const bool is_bytes = impl_->types[col] == ValueType::kBytes;
       Value cell =
           is_bytes ? Value::Bytes(std::string(val)) : Value(std::string(val));
-      if (!is_bytes && impl_->collations[col] != 0) {
+      if (!is_bytes && is_json) {
+        cell.SetJson();
+      } else if (!is_bytes && impl_->collations[col] != 0) {
         cell.SetCollation(impl_->collations[col]);
       }
       impl_->pending_sample_cells[col] = std::move(cell);
     }
   }
-  impl_->collectors[col].AddVarChar(val);
+  impl_->collectors[col].AddVarChar(val, is_json);
+}
+
+size_t EstimateBlockSampledGeeNdv(size_t scanned_non_null,
+                                  size_t population_non_null, double pop_scale,
+                                  size_t hll_estimate, size_t reservoir_rows,
+                                  size_t reservoir_distinct,
+                                  size_t reservoir_singletons,
+                                  size_t reservoir_exact_repeats) noexcept {
+  if (population_non_null == 0 || scanned_non_null == 0) {
+    return 0;
+  }
+  const size_t observed =
+      std::min(std::max(reservoir_distinct, hll_estimate), scanned_non_null);
+  const size_t clamped_obs = std::min(observed, population_non_null);
+  if (!(pop_scale > 1.0) || observed == 0) {
+    return clamped_obs;
+  }
+  const size_t exact_repeats = std::min(observed, reservoir_exact_repeats);
+  const double max_singletons = Dbl(observed - exact_repeats);
+  const size_t non_distinct = scanned_non_null - observed;
+  const double pigeonhole_min =
+      observed > non_distinct
+          ? std::min(max_singletons, Dbl(observed - non_distinct))
+          : 0.0;
+  double est_singletons = pigeonhole_min;
+  if (reservoir_rows > 0) {
+    const double scaled = Dbl(reservoir_singletons) *
+                          (Dbl(scanned_non_null) / Dbl(reservoir_rows));
+    est_singletons = std::isfinite(scaled)
+                         ? std::clamp(scaled, pigeonhole_min, max_singletons)
+                         : max_singletons;
+  }
+  const double gee =
+      Dbl(observed) + (std::sqrt(pop_scale) - 1.0) * est_singletons;
+  const size_t est =
+      std::isfinite(gee) && gee > 0.0 ? SafeRoundToSize(gee) : observed;
+  return std::clamp(est, clamped_obs, population_non_null);
 }
 
 uint64_t StreamingStatsCollector::RowCount() const noexcept {
