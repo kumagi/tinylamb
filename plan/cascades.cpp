@@ -3019,7 +3019,10 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
       MemoryBudget mb;
       mb.max_memory_bytes = mem_budget;
       mb.row_size_bytes = bb;
-      spill = EstimateMemorySpillCost(OperatorCostKind::kHashJoin, br, mb);
+      // EstimateMemorySpillCost(kHashJoin) applies a 2x factor for callers that
+      // only pass the build side; price both explicit build and probe streams
+      // at the 1x per-stream kSort rate to match EstimateHashJoinSpillCost.
+      spill = EstimateMemorySpillCost(OperatorCostKind::kSort, br, mb);
       if (std::isfinite(build_bytes) && pr > 0.0) {
         const double spill_frac =
             std::clamp((build_bytes - mem_budget) / build_bytes, 0.0, 1.0);
@@ -3027,7 +3030,7 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
         const double passes =
             std::log(build_bytes / mem_budget) / std::log(fan);
         const double probe_spill =
-            pr * pb * spill_frac * (1.0 + passes) * w.spill_byte_factor * 2.0;
+            pr * pb * spill_frac * (1.0 + passes) * w.spill_byte_factor;
         if (std::isfinite(probe_spill)) {
           spill += probe_spill;
         }

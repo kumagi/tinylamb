@@ -1183,6 +1183,76 @@ TEST_F(ImplementationRulesTest, SpillingHashJoinPricesSymmetricallyWithMerge) {
   EXPECT_LT(hj_alts[0].local_cost, mj_alts[0].local_cost);
 }
 
+TEST_F(ImplementationRulesTest,
+       SpillingOneToOneHashJoinBeatsMergeJoinWithoutDoubleSpill) {
+  const Schema sc_a("a", {Column("id", ValueType::kInt64),
+                          Column("hi_key", ValueType::kInt64),
+                          Column("val1", ValueType::kInt64)});
+  const Schema sc_b("b", {Column("id", ValueType::kInt64),
+                          Column("val1", ValueType::kInt64)});
+  const Plan lp = std::make_shared<ValuesPlan>(sc_a, std::vector<Row>{});
+  const Plan rp = std::make_shared<ValuesPlan>(sc_b, std::vector<Row>{});
+  Memo memo;
+  const GroupId root = memo.Build({"a", "b"});
+  const GroupId gl = memo.EnsureGroup({"a"});
+  const GroupId gr = memo.EnsureGroup({"b"});
+  LogicalExpression le = memo.Get(root).expressions.front();
+  le.operation = LogicalOperator::kJoin;
+  le.join_type = 0;
+  le.predicate = MakeEq("a", "id", "b", "id");
+  const std::vector<BestPlan> equal_children{
+      BestPlan{.plan = lp, .estimated_rows = 500'000.0, .group = gl},
+      BestPlan{.plan = rp, .estimated_rows = 500'000.0, .group = gr}};
+  const std::vector<BestPlan> wide_probe_children{
+      BestPlan{.plan = lp, .estimated_rows = 5'000'000.0, .group = gl},
+      BestPlan{.plan = rp, .estimated_rows = 500'000.0, .group = gr}};
+  constexpr size_t kBudget = size_t{8} << 20;
+  cascades::MemoryBudget sort_mb;
+  sort_mb.max_memory_bytes = static_cast<double>(kBudget);
+  sort_mb.row_size_bytes = static_cast<double>(
+      cascades::EffectiveEstimatedRowBytes(RuleContext::Empty(), sc_b, 64));
+  const double one_sort_spill = cascades::EstimateMemorySpillCost(
+      cascades::OperatorCostKind::kSort, 500'000.0, sort_mb);
+
+  RuleContext rctx8;
+  rctx8.operator_memory_budget_bytes = kBudget;
+  rctx8.effective_dop = 8;
+  rctx8.cardinality_override = 500'000.0;
+  const auto hj8 =
+      FindRule("hash_join")
+          .Apply(memo, root, le, equal_children, PhysicalProperties{}, rctx8);
+  const auto mj8 =
+      FindRule("merge_join")
+          .Apply(memo, root, le, equal_children, PhysicalProperties{}, rctx8);
+
+  RuleContext rctx1 = rctx8;
+  rctx1.effective_dop = 1;
+  const auto hj1 =
+      FindRule("hash_join")
+          .Apply(memo, root, le, equal_children, PhysicalProperties{}, rctx1);
+  const auto mj1 =
+      FindRule("merge_join")
+          .Apply(memo, root, le, equal_children, PhysicalProperties{}, rctx1);
+  const auto hj_wide = FindRule("hash_join")
+                           .Apply(memo, root, le, wide_probe_children,
+                                  PhysicalProperties{}, rctx8);
+
+  ASSERT_EQ(hj8.size(), 1U);
+  ASSERT_EQ(mj8.size(), 1U);
+  ASSERT_EQ(hj1.size(), 1U);
+  ASSERT_EQ(mj1.size(), 1U);
+  ASSERT_EQ(hj_wide.size(), 1U);
+  const auto* prod8 = dynamic_cast<const ProductPlan*>(hj8[0].plan.get());
+  ASSERT_NE(prod8, nullptr);
+  EXPECT_EQ(prod8->GetHashJoinMode(), HashJoinMode::kHybrid);
+  EXPECT_NEAR(hj8[0].cost_breakdown.spill_io, 2.0 * one_sort_spill,
+              one_sort_spill * 0.05);
+  EXPECT_LT(hj8[0].local_cost, mj8[0].local_cost);
+  EXPECT_LT(hj1[0].local_cost, mj1[0].local_cost);
+  EXPECT_GT(hj_wide[0].cost_breakdown.spill_io,
+            hj8[0].cost_breakdown.spill_io * 2.0);
+}
+
 TEST_F(ImplementationRulesTest, HashJoinDeduplicatesKeysEnforcedBelowProj) {
   auto make_leaf = [](const std::string& name, std::vector<Column> cols) {
     return Plan(std::make_shared<ValuesPlan>(Schema(name, std::move(cols)),

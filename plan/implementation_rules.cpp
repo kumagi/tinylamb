@@ -3665,11 +3665,17 @@ double EstimateHashJoinSpillCost(double br, const Schema& bsc, double pr,
       c::EffectiveEstimatedRowBytes(ctx, bsc, kSortEstimatedRowBytes);
   c::MemoryBudget spill_budget = ht_budget;
   spill_budget.row_size_bytes = ToD(b_rb);
-  double spill = c::EstimateMemorySpillCost(c::OperatorCostKind::kHashJoin, br,
-                                            spill_budget);
+  // EstimateMemorySpillCost(kHashJoin) applies a 2x factor for callers that
+  // only pass the build side; price both explicit build and probe streams at
+  // the 1x per-stream kSort rate so an equal-sized join pays 2x (matching two
+  // external sorts) instead of 4x.
+  double spill =
+      c::EstimateMemorySpillCost(c::OperatorCostKind::kSort, br, spill_budget);
   const double build_bytes = br * ToD(b_rb);
   if (mem > 0.0 && std::isfinite(build_bytes) && build_bytes > mem &&
-      std::isfinite(pr) && pr > 0.0) {
+      std::isfinite(pr) && pr > 0.0 &&
+      std::isfinite(spill_budget.io_spill_cost_multiplier) &&
+      spill_budget.io_spill_cost_multiplier > 0.0) {
     const double p_rb =
         ToD(c::EffectiveEstimatedRowBytes(ctx, psc, kSortEstimatedRowBytes));
     const double spill_frac =
@@ -3678,9 +3684,10 @@ double EstimateHashJoinSpillCost(double br, const Schema& bsc, double pr,
     const double passes = std::log(build_bytes / mem) / std::log(fan);
     // Spilled build partitions also force the matching fraction of probe rows
     // to be written out and read back during Grace/hybrid hash join.
-    const double probe_spill = pr * p_rb * spill_frac * (1.0 + passes) *
-                               cost_model::kDefaultWeights.spill_byte_factor *
-                               2.0;
+    const double probe_mult = cost_model::kDefaultWeights.spill_byte_factor *
+                              (spill_budget.io_spill_cost_multiplier / 3.5);
+    const double probe_spill =
+        pr * p_rb * spill_frac * (1.0 + passes) * probe_mult;
     if (std::isfinite(probe_spill)) {
       spill += probe_spill;
     }
