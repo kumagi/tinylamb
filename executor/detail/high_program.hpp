@@ -467,7 +467,8 @@ struct LambAggregateTraits {
 
   [[nodiscard]] static bool Simple(const AggregateExpression& agg) {
     return !agg.Distinct() && !agg.HasWhereFilter() &&
-           !agg.NeedsGroupContext() && !agg.HasInnerGroupBy();
+           !agg.NeedsGroupContext() && !agg.HasInnerGroupBy() &&
+           agg.GetPartialMode() == PartialAggMode::kNone;
   }
   [[nodiscard]] static bool CompactKind(AggregationType kind) {
     using A = AggregationType;
