@@ -1007,6 +1007,7 @@ std::optional<std::string_view> TryGetHostTargetFeaturesLE() noexcept {
 void DisableFnLoopVectorization(llvm::Function& fn) {
   DisableLoopVectorization(fn);
 }
+bool IsJitOptDisabled() noexcept { return g_disable_jit_opt_env.Get(); }
 #endif
 uint64_t TotalJitRemovalsForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
@@ -1904,6 +1905,7 @@ OptK JitInt64Kernels::Impl::Compile(
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
+  key.push_back(static_cast<char>(jit_detail::IsJitOptDisabled()));
   key.push_back(static_cast<char>(simd_width));
   key.push_back(static_cast<char>(fused_sum_double));
   bool needs_arena = filter && filter->NeedsArena();
@@ -8516,8 +8518,10 @@ JitProbe::JitProbe(LowProbe probe) {
             : jit_detail::JitCompileTier::kTierA);
   static_assert(jit_detail::kJitCompileTierCount <= 4);
   const size_t key =
-      ((probe.width * 4 + static_cast<size_t>(probe.layout)) * 4) +
-      static_cast<size_t>(tier);
+      (((probe.width * 4 + static_cast<size_t>(probe.layout)) * 4) +
+       static_cast<size_t>(tier)) *
+          2 +
+      (jit_detail::IsJitOptDisabled() ? 1U : 0U);
   module_ = cache->GetOrCompile(
       key,
       [&]() -> Handle {
@@ -9673,7 +9677,8 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
   }
   const auto tier =
       jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
-  string key = "GA;t=" + Str(tier) + ";";
+  string key = "GA;t=" + Str(tier) +
+               ";no=" + (jit_detail::IsJitOptDisabled() ? '1' : '0') + ";";
   key.reserve(specs.size() * 8 + 16);
   for (const auto& sp : specs) {
     key.append(Str(sp.kind) + ":" + Str(sp.meta_kind_byte) + ":" +
