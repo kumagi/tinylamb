@@ -333,7 +333,10 @@ TEST_F(ExecutorTest, RelationalExplainNestedLoopUnknownRows) {
   const std::string analyze = RelationalExplain(*rs_, kSql, /*analyze=*/true);
   const auto rows = RelationalRun(*rs_, kSql);
 
-  EXPECT_NE(plan.find("BandJoin (comparison=>, kind=0)"), std::string::npos)
+  // Unmeasured single-page SampleTable now receives a 1-row footprint hint, so
+  // BatchNestedLoopJoin (1x1) beats BandJoin (which sorts both inputs).
+  EXPECT_NE(plan.find("BatchNestedLoopJoin(block_size=1024, kind=0)"),
+            std::string::npos)
       << plan;
   EXPECT_NE(plan.find("Rename: a"), std::string::npos) << plan;
   EXPECT_NE(analyze.find("legacy_source_ms=0"), std::string::npos) << analyze;
@@ -360,10 +363,12 @@ TEST_F(ExecutorTest, RelationalExplainSortLimitAnnotations) {
       *rs_,
       "SELECT name FROM SampleTable AS a WHERE EXISTS (SELECT 1 FROM "
       "SampleTable) ORDER BY name DESC NULLS LAST LIMIT 2 WITH TIES;");
+  // Reverse Idx2 already supplies name DESC NULLS LAST, so TopN WITH TIES
+  // elides the redundant BufferedSort.
   EXPECT_NE(ties.find("TopN (limit=2, offset=0, with ties)"), std::string::npos)
       << ties;
-  EXPECT_NE(ties.find("ParallelSort (BufferedSort)"), std::string::npos)
-      << ties;
+  EXPECT_NE(ties.find("IndexScan: Idx2"), std::string::npos) << ties;
+  EXPECT_NE(ties.find("reverse"), std::string::npos) << ties;
   const std::string paged = RelationalExplain(
       *rs_,
       "SELECT name FROM SampleTable AS a WHERE EXISTS (SELECT 1 FROM "

@@ -97,7 +97,9 @@ TEST(BandJoinTest, PlanRuleAddsSortsAndFixedOutputContract) {
       band->IsOrderedBy({ColumnValueExp(ColumnName("l", "x"))}, {true}));
   EXPECT_EQ(band->GetSchema().ColumnCount(), 2U);
   EXPECT_EQ(band->Comparison(), BinaryOperation::kLessThan);
-  EXPECT_EQ(alternatives.front().estimated_rows, 3.0);
+  // Derived ValuesPlan stats give the exact 6 matching pairs of {1,2,3} <
+  // {2,3,4}.
+  EXPECT_EQ(alternatives.front().estimated_rows, 6.0);
 
   Plan left_plan = left;
   Plan right_plan = right;
