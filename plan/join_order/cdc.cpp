@@ -11,7 +11,9 @@ using plan_ir::RelBitSet;
 struct OperatorInfo {
   JoinKind kind{JoinKind::kInner};
   size_t pred_id{0};
+  bool unsafe_pred{false};
   RelBitSet ses;
+  RelBitSet tes;
   RelBitSet left_rels;
   RelBitSet right_rels;
 };
@@ -131,46 +133,87 @@ bool BuildSubtree(const CdcNode& node, const NullRejectPredicate& rejects_null,
     return false;
   }
 
+  // MFE 2013 CD-C: restrict the required side of a conflict rule to
+  // `side ∩ TES(oa)` (falling back to `side` if empty) so unrelated relations
+  // inside `oa`'s subtree remain free to reorder. When either predicate is
+  // impure or may throw, keep the full `side` as a strict reordering barrier.
+  const auto required_anchor = [](const RelBitSet& side,
+                                  const RelBitSet& oa_tes,
+                                  bool strict_barrier) -> RelBitSet {
+    if (strict_barrier) {
+      return side;
+    }
+    RelBitSet inter = side.Intersect(oa_tes);
+    return inter.Empty() ? side : inter;
+  };
+
   std::vector<RelConflictRule> raw_rules;
   // Left subtree descendants: (e1 oa e2) ob e3.
   for (const OperatorInfo& oa : left_info.ops) {
+    const bool unsafe_pair = oa.unsafe_pred || node.unsafe_pred;
     const bool rej_a_e2 =
         RejectsNullOn(rejects_null, oa.pred_id, oa.ses, oa.right_rels);
     const bool rej_b_e2 =
         RejectsNullOn(rejects_null, node.pred_id, node.ses, oa.right_rels);
-    if (!CanAssociate(oa.kind, kind, rej_a_e2, rej_b_e2)) {
-      AppendUniqueRule(&raw_rules, oa.right_rels, oa.left_rels);
+    if (unsafe_pair || !CanAssociate(oa.kind, kind, rej_a_e2, rej_b_e2)) {
+      AppendUniqueRule(&raw_rules, oa.right_rels,
+                       required_anchor(oa.left_rels, oa.tes, unsafe_pair));
     }
 
     const bool rej_a_e1 =
         RejectsNullOn(rejects_null, oa.pred_id, oa.ses, oa.left_rels);
     const bool rej_b_e1 =
         RejectsNullOn(rejects_null, node.pred_id, node.ses, oa.left_rels);
-    if (!CanLeftAsscom(oa.kind, kind, rej_a_e1, rej_b_e1)) {
-      AppendUniqueRule(&raw_rules, oa.left_rels, oa.right_rels);
+    if (unsafe_pair || !CanLeftAsscom(oa.kind, kind, rej_a_e1, rej_b_e1)) {
+      AppendUniqueRule(&raw_rules, oa.left_rels,
+                       required_anchor(oa.right_rels, oa.tes, unsafe_pair));
     }
   }
 
   // Right subtree descendants: e1 ob (e2 oa e3).
   for (const OperatorInfo& oa : right_info.ops) {
+    const bool unsafe_pair = oa.unsafe_pred || node.unsafe_pred;
     const bool rej_b_e2 =
         RejectsNullOn(rejects_null, node.pred_id, node.ses, oa.left_rels);
     const bool rej_a_e2 =
         RejectsNullOn(rejects_null, oa.pred_id, oa.ses, oa.left_rels);
-    if (!CanAssociate(kind, oa.kind, rej_b_e2, rej_a_e2)) {
-      AppendUniqueRule(&raw_rules, oa.left_rels, oa.right_rels);
+    if (unsafe_pair || !CanAssociate(kind, oa.kind, rej_b_e2, rej_a_e2)) {
+      AppendUniqueRule(&raw_rules, oa.left_rels,
+                       required_anchor(oa.right_rels, oa.tes, unsafe_pair));
     }
 
     const bool rej_b_e3 =
         RejectsNullOn(rejects_null, node.pred_id, node.ses, oa.right_rels);
     const bool rej_a_e3 =
         RejectsNullOn(rejects_null, oa.pred_id, oa.ses, oa.right_rels);
-    if (!CanRightAsscom(kind, oa.kind, rej_b_e3, rej_a_e3)) {
-      AppendUniqueRule(&raw_rules, oa.right_rels, oa.left_rels);
+    if (unsafe_pair || !CanRightAsscom(kind, oa.kind, rej_b_e3, rej_a_e3)) {
+      AppendUniqueRule(&raw_rules, oa.right_rels,
+                       required_anchor(oa.left_rels, oa.tes, unsafe_pair));
     }
   }
 
   RelBitSet tes = node.ses;
+  for (size_t req_pid : node.required_pred_ids) {
+    const OperatorInfo* producer = nullptr;
+    for (const OperatorInfo& oa : left_info.ops) {
+      if (oa.pred_id == req_pid) {
+        producer = &oa;
+        break;
+      }
+    }
+    if (producer == nullptr) {
+      for (const OperatorInfo& oa : right_info.ops) {
+        if (oa.pred_id == req_pid) {
+          producer = &oa;
+          break;
+        }
+      }
+    }
+    if (producer == nullptr) {
+      return false;
+    }
+    tes.OrWith(producer->tes);
+  }
   while (AbsorbRulesIntoTes(&tes, raw_rules, left_info.rels, right_info.rels)) {
   }
 
@@ -183,6 +226,7 @@ bool BuildSubtree(const CdcNode& node, const NullRejectPredicate& rejects_null,
 
   RelBitSet left_end = tes.Intersect(left_info.rels);
   RelBitSet right_end = tes.Intersect(right_info.rels);
+  RelBitSet op_tes = tes;
   out_edges->push_back(CdcEdge{
       .pred_id = node.pred_id,
       .kind = kind,
@@ -206,7 +250,9 @@ bool BuildSubtree(const CdcNode& node, const NullRejectPredicate& rejects_null,
   combined_ops.push_back(OperatorInfo{
       .kind = kind,
       .pred_id = node.pred_id,
+      .unsafe_pred = node.unsafe_pred,
       .ses = node.ses,
+      .tes = std::move(op_tes),
       .left_rels = std::move(left_info.rels),
       .right_rels = std::move(right_info.rels),
   });

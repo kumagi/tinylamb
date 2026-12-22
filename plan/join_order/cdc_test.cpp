@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -395,6 +396,13 @@ TEST(CdcTest, ExhaustiveThreeTableBagEquivalence) {
       return *r[a] == *r[b] ? Tri::kTrue : Tri::kFalse;
     };
   };
+  auto left_strict_or_null = [](size_t a, size_t b) -> PredEval {
+    return [a, b](const BagRow& r) {
+      if (!r[a].has_value()) return Tri::kFalse;
+      if (!r[b].has_value()) return Tri::kTrue;
+      return *r[a] == *r[b] ? Tri::kTrue : Tri::kFalse;
+    };
+  };
 
   const std::vector<JoinKind> kinds = {
       JoinKind::kInner,         JoinKind::kLeftOuter, JoinKind::kRightOuter,
@@ -404,7 +412,7 @@ TEST(CdcTest, ExhaustiveThreeTableBagEquivalence) {
   for (JoinKind k0 : kinds) {
     for (JoinKind k1 : kinds) {
       for (int shape = 0; shape < 4; ++shape) {
-        for (int pmode = 0; pmode < 2; ++pmode) {
+        for (int pmode = 0; pmode < 3; ++pmode) {
           // shape 0: (R0 k0 R1) k1 R2 on (R0,R1) and (R1,R2) (assoc)
           // shape 1: R0 k1 (R1 k0 R2) on (R1,R2) and (R0,R1) (assoc)
           // shape 2: (R0 k0 R1) k1 R2 on (R0,R1) and (R0,R2) (l-asscom)
@@ -420,9 +428,14 @@ TEST(CdcTest, ExhaustiveThreeTableBagEquivalence) {
           const size_t p0_b = left_deep ? 1 : 2;
           const size_t p1_a = (shape == 0) ? 1 : 0;
           const size_t p1_b = (shape == 1) ? 1 : 2;
+          const auto mk_pred = [&](size_t a, size_t b) {
+            if (pmode == 0) return eq_pred(a, b);
+            if (pmode == 1) return is_null_or_eq(a, b);
+            return left_strict_or_null(a, b);
+          };
           const std::vector<PredEval> preds = {
-              pmode == 0 ? eq_pred(p0_a, p0_b) : is_null_or_eq(p0_a, p0_b),
-              pmode == 0 ? eq_pred(p1_a, p1_b) : is_null_or_eq(p1_a, p1_b),
+              mk_pred(p0_a, p0_b),
+              mk_pred(p1_a, p1_b),
           };
           auto rejects = [&](size_t pid, const RelBitSet& nulled) {
             const size_t a = pid == 0 ? p0_a : p1_a;
@@ -430,7 +443,12 @@ TEST(CdcTest, ExhaustiveThreeTableBagEquivalence) {
             if (pmode == 0) {
               return nulled.Test(a) || nulled.Test(b);
             }
-            return !nulled.Test(a) && nulled.Test(b);
+            if (pmode == 1) {
+              // `a IS NULL OR a = b` returns TRUE when `a` is NULL even if `b`
+              // is NULL, so it rejects NULLs on neither side.
+              return false;
+            }
+            return nulled.Test(a);
           };
           std::shared_ptr<CdcNode> root =
               left_deep
@@ -491,6 +509,409 @@ TEST(CdcTest, ExhaustiveThreeTableBagEquivalence) {
       }
     }
   }
+}
+
+TEST(CdcTest, TrueTesScopesRulesAndEnforcesUnsafeAndMarkGuards) {
+  // ((R0 ⋈ R1) ⟕_{1=2} R2) ⋈_{2=3} R3: true CD-C emits {2} -> {0,1} ∩ {1,2} =
+  // {1} (not {0,1}), so R0 may be joined last: R0 ⋈ ((R1 ⟕ R2) ⋈ R3).
+  auto t = Join(
+      JoinKind::kInner, 2, Bits({2, 3}),
+      Join(JoinKind::kLeftOuter, 1, Bits({1, 2}),
+           Join(JoinKind::kInner, 0, Bits({0, 1}), Leaf(0), Leaf(1)), Leaf(2)),
+      Leaf(3));
+  auto rejects_eq = [](size_t pid, const RelBitSet& nulled) {
+    if (pid == 0) return nulled.Test(0) || nulled.Test(1);
+    if (pid == 1) return nulled.Test(1) || nulled.Test(2);
+    return false;
+  };
+
+  const auto edges = GenerateCdc(*t, rejects_eq);
+
+  ASSERT_TRUE(edges.has_value());
+  const CdcEdge* e2 = FindEdge(*edges, 2);
+  ASSERT_NE(e2, nullptr);
+  EXPECT_EQ(e2->tes, Bits({1, 2, 3}));
+  EXPECT_EQ(e2->left, Bits({1, 2}));
+  EXPECT_EQ(e2->right, Bits({3}));
+  EXPECT_FALSE(EdgeAllows(*e2, Bits({2}), Bits({3})));
+  EXPECT_TRUE(EdgeAllows(*e2, Bits({1, 2}), Bits({3})));
+
+  // Transitive absorption: ((R0 ⟕ R1) ⟕ R2) ⋈ R3 (with 1=2 null-rejecting)
+  // still pulls R0 into e2.tes via {2}->{1} then {1}->{0}.
+  auto chain =
+      Join(JoinKind::kInner, 2, Bits({2, 3}),
+           Join(JoinKind::kLeftOuter, 1, Bits({1, 2}),
+                Join(JoinKind::kLeftOuter, 0, Bits({0, 1}), Leaf(0), Leaf(1)),
+                Leaf(2)),
+           Leaf(3));
+  const auto cedges = GenerateCdc(*chain, rejects_eq);
+  ASSERT_TRUE(cedges.has_value());
+  EXPECT_EQ(FindEdge(*cedges, 1)->tes, Bits({1, 2}));
+  EXPECT_EQ(FindEdge(*cedges, 2)->tes, Bits({0, 1, 2, 3}));
+
+  // unsafe_pred is a strict reordering barrier on both sides of the join.
+  auto unsafe_top =
+      Join(JoinKind::kInner, 1, Bits({1, 2}),
+           Join(JoinKind::kInner, 0, Bits({0, 1}), Leaf(0), Leaf(1)), Leaf(2));
+  unsafe_top->unsafe_pred = true;
+  const auto uedges = GenerateCdc(*unsafe_top);
+  ASSERT_TRUE(uedges.has_value());
+  EXPECT_EQ(FindEdge(*uedges, 1)->tes, Bits({0, 1, 2}));
+  EXPECT_FALSE(EdgeAllows(*FindEdge(*uedges, 1), Bits({1}), Bits({2})));
+
+  auto unsafe_child = Join(JoinKind::kInner, 0, Bits({0, 1}), Leaf(0), Leaf(1));
+  unsafe_child->unsafe_pred = true;
+  auto above_unsafe =
+      Join(JoinKind::kInner, 1, Bits({0, 2}), unsafe_child, Leaf(2));
+  const auto aedges = GenerateCdc(*above_unsafe);
+  ASSERT_TRUE(aedges.has_value());
+  EXPECT_EQ(FindEdge(*aedges, 1)->tes, Bits({0, 1, 2}));
+  EXPECT_FALSE(EdgeAllows(*FindEdge(*aedges, 1), Bits({0}), Bits({2})));
+
+  // required_pred_ids absorbs a descendant kMark producer's TES (and fails
+  // closed when referencing a non-descendant pred_id).
+  auto mark_node = Join(JoinKind::kMark, 0, Bits({0, 1}), Leaf(0), Leaf(1));
+  auto mark_user = Join(JoinKind::kInner, 1, Bits({0, 2}), mark_node, Leaf(2));
+  mark_user->required_pred_ids = {0};
+  const auto medges = GenerateCdc(*mark_user);
+  ASSERT_TRUE(medges.has_value());
+  EXPECT_EQ(FindEdge(*medges, 1)->tes, Bits({0, 1, 2}));
+  EXPECT_FALSE(EdgeAllows(*FindEdge(*medges, 1), Bits({0}), Bits({2})));
+
+  auto bad_dep =
+      Join(JoinKind::kInner, 1, Bits({0, 2}),
+           Join(JoinKind::kMark, 0, Bits({0, 1}), Leaf(0), Leaf(1)), Leaf(2));
+  bad_dep->required_pred_ids = {99};
+  EXPECT_FALSE(GenerateCdc(*bad_dep).has_value());
+}
+
+// Tuple carrying 4 nullable relation keys + 3 nullable kMark columns (indexed
+// by pred_id 0..2; -1=NULL, 0=false, 1=true).
+struct MarkRow {
+  std::array<int8_t, 4> rel{-1, -1, -1, -1};
+  std::array<int8_t, 3> mark{-1, -1, -1};
+  bool operator==(const MarkRow&) const noexcept = default;
+  auto operator<=>(const MarkRow&) const noexcept = default;
+};
+using MarkBag = std::vector<MarkRow>;
+
+bool HidesRight(JoinKind k) noexcept {
+  return k == JoinKind::kSemi || k == JoinKind::kAnti ||
+         k == JoinKind::kNullAwareAnti || k == JoinKind::kMark;
+}
+
+Tri EvalIntPred(int8_t a, int8_t b, int mode) noexcept {
+  if (mode == 0) {
+    if (a < 0 || b < 0) return Tri::kUnknown;
+    return a == b ? Tri::kTrue : Tri::kFalse;
+  }
+  if (mode == 1) {
+    // `a IS NULL OR a = b` (rejects NULL on neither side).
+    if (a < 0) return Tri::kTrue;
+    if (b < 0) return Tri::kUnknown;
+    return a == b ? Tri::kTrue : Tri::kFalse;
+  }
+  // `a IS NOT NULL AND (b IS NULL OR a = b)` (rejects NULL on `a` only).
+  if (a < 0) return Tri::kFalse;
+  if (b < 0) return Tri::kTrue;
+  return a == b ? Tri::kTrue : Tri::kFalse;
+}
+
+MarkBag MergeMarkBags(const MarkBag& lhs, const MarkBag& rhs, uint8_t r_rels,
+                      uint8_t r_marks, JoinKind kind, size_t pid, size_t pa,
+                      size_t pb, int pmode, bool mark_null_aware) {
+  MarkBag out;
+  std::vector<uint8_t> rhs_matched(rhs.size(), 0);
+  for (const MarkRow& lr : lhs) {
+    bool any_true = false;
+    bool any_unk = false;
+    for (size_t j = 0; j < rhs.size(); ++j) {
+      MarkRow comb = lr;
+      for (size_t b = 0; b < 4; ++b) {
+        if ((r_rels >> b) & 1U) comb.rel[b] = rhs[j].rel[b];
+      }
+      for (size_t m = 0; m < 3; ++m) {
+        if ((r_marks >> m) & 1U) comb.mark[m] = rhs[j].mark[m];
+      }
+      const Tri t = EvalIntPred(comb.rel[pa], comb.rel[pb], pmode);
+      if (t == Tri::kTrue) {
+        any_true = true;
+        rhs_matched[j] = 1;
+        if (kind == JoinKind::kInner || kind == JoinKind::kLeftOuter ||
+            kind == JoinKind::kFullOuter) {
+          out.push_back(comb);
+        }
+      } else if (t == Tri::kUnknown) {
+        any_unk = true;
+      }
+    }
+    if (kind == JoinKind::kLeftOuter || kind == JoinKind::kFullOuter) {
+      if (!any_true) {
+        MarkRow pad = lr;
+        for (size_t b = 0; b < 4; ++b) {
+          if ((r_rels >> b) & 1U) pad.rel[b] = -1;
+        }
+        for (size_t m = 0; m < 3; ++m) {
+          if ((r_marks >> m) & 1U) pad.mark[m] = -1;
+        }
+        out.push_back(pad);
+      }
+    } else if (kind == JoinKind::kSemi) {
+      if (any_true) out.push_back(lr);
+    } else if (kind == JoinKind::kAnti) {
+      if (!any_true) out.push_back(lr);
+    } else if (kind == JoinKind::kNullAwareAnti) {
+      if (!any_true && !any_unk) out.push_back(lr);
+    } else if (kind == JoinKind::kMark) {
+      MarkRow mr = lr;
+      mr.mark[pid] = any_true ? 1 : ((mark_null_aware && any_unk) ? -1 : 0);
+      out.push_back(mr);
+    }
+  }
+  if (kind == JoinKind::kFullOuter) {
+    for (size_t j = 0; j < rhs.size(); ++j) {
+      if (rhs_matched[j] == 0) {
+        MarkRow pad;
+        for (size_t b = 0; b < 4; ++b) {
+          if ((r_rels >> b) & 1U) pad.rel[b] = rhs[j].rel[b];
+        }
+        for (size_t m = 0; m < 3; ++m) {
+          if ((r_marks >> m) & 1U) pad.mark[m] = rhs[j].mark[m];
+        }
+        out.push_back(pad);
+      }
+    }
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+TEST(CdcTest, ExhaustiveFourTableMixedJoinAndMarkBagEquivalence) {
+  auto mk_bag = [](size_t col, std::initializer_list<int8_t> vs) {
+    MarkBag b;
+    for (int8_t v : vs) {
+      MarkRow r;
+      r.rel[col] = v;
+      b.push_back(r);
+    }
+    std::sort(b.begin(), b.end());
+    return b;
+  };
+  const std::vector<std::array<MarkBag, 4>> datasets = {
+      {mk_bag(0, {1, 2, -1, 1}), mk_bag(1, {1, 3, -1}), mk_bag(2, {1, 2, -1}),
+       mk_bag(3, {1, 3, -1})},
+      {mk_bag(0, {1, -1}), mk_bag(1, {}), mk_bag(2, {1, -1}), mk_bag(3, {})},
+  };
+  const std::array<JoinKind, 7> kinds = {
+      JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kFullOuter,
+      JoinKind::kSemi,  JoinKind::kAnti,      JoinKind::kNullAwareAnti,
+      JoinKind::kMark,
+  };
+  struct Topo {
+    int shape;  // 0: left-deep ((0,1),2),3; 1: right-deep 0,(1,(2,3));
+                // 2: bushy (0,1),(2,3)
+    std::array<std::pair<size_t, size_t>, 3> p;
+  };
+  const std::array<Topo, 5> topos = {{
+      {0, {{{0, 1}, {1, 2}, {2, 3}}}},  // left-deep chain (hits true-TES!)
+      {0, {{{0, 1}, {0, 2}, {0, 3}}}},  // left-deep star (l-asscom)
+      {0, {{{0, 1}, {0, 2}, {1, 3}}}},  // left-deep mixed
+      {1, {{{2, 3}, {1, 2}, {0, 1}}}},  // right-deep chain
+      {2, {{{0, 1}, {2, 3}, {1, 2}}}},  // bushy
+  }};
+
+  auto mask_to_bs = [](uint8_t m) {
+    RelBitSet bs;
+    for (size_t b = 0; b < 4; ++b) {
+      if ((m >> b) & 1U) bs.Set(b);
+    }
+    return bs;
+  };
+  struct Vis {
+    uint8_t rels{0};
+    uint8_t marks{0};
+  };
+  auto join_vis = [](Vis lv, Vis rv, JoinKind k, size_t pid) -> Vis {
+    if (k == JoinKind::kMark) {
+      return Vis{lv.rels, static_cast<uint8_t>(lv.marks | (1U << pid))};
+    }
+    if (HidesRight(k)) {
+      return lv;
+    }
+    return Vis{static_cast<uint8_t>(lv.rels | rv.rels),
+               static_cast<uint8_t>(lv.marks | rv.marks)};
+  };
+
+  size_t total_cases = 0;
+  size_t total_reordered_trees = 0;
+  for (const Topo& topo : topos) {
+    for (JoinKind k0 : kinds) {
+      for (JoinKind k1 : kinds) {
+        for (JoinKind k2 : kinds) {
+          const std::array<JoinKind, 3> ks{k0, k1, k2};
+          std::shared_ptr<CdcNode> root;
+          if (topo.shape == 0) {
+            auto n0 = Join(k0, 0, Bits({topo.p[0].first, topo.p[0].second}),
+                           Leaf(0), Leaf(1));
+            auto n1 = Join(k1, 1, Bits({topo.p[1].first, topo.p[1].second}), n0,
+                           Leaf(2));
+            root = Join(k2, 2, Bits({topo.p[2].first, topo.p[2].second}), n1,
+                        Leaf(3));
+          } else if (topo.shape == 1) {
+            auto n0 = Join(k0, 0, Bits({topo.p[0].first, topo.p[0].second}),
+                           Leaf(2), Leaf(3));
+            auto n1 = Join(k1, 1, Bits({topo.p[1].first, topo.p[1].second}),
+                           Leaf(1), n0);
+            root = Join(k2, 2, Bits({topo.p[2].first, topo.p[2].second}),
+                        Leaf(0), n1);
+          } else {
+            auto n0 = Join(k0, 0, Bits({topo.p[0].first, topo.p[0].second}),
+                           Leaf(0), Leaf(1));
+            auto n1 = Join(k1, 1, Bits({topo.p[1].first, topo.p[1].second}),
+                           Leaf(2), Leaf(3));
+            root =
+                Join(k2, 2, Bits({topo.p[2].first, topo.p[2].second}), n0, n1);
+          }
+          // Skip syntactically invalid trees where a predicate reads a column
+          // hidden by a descendant semi/anti/mark join.
+          std::function<std::optional<Vis>(const CdcNode&)> check_vis =
+              [&](const CdcNode& n) -> std::optional<Vis> {
+            if (n.rel_idx >= 0) {
+              return Vis{static_cast<uint8_t>(1U << n.rel_idx), 0};
+            }
+            const auto lv = check_vis(*n.left);
+            const auto rv = check_vis(*n.right);
+            if (!lv || !rv) return std::nullopt;
+            const uint8_t avail = static_cast<uint8_t>(lv->rels | rv->rels);
+            const auto [pa, pb] = topo.p[n.pred_id];
+            if (((avail >> pa) & 1U) == 0 || ((avail >> pb) & 1U) == 0) {
+              return std::nullopt;
+            }
+            return join_vis(*lv, *rv, n.kind, n.pred_id);
+          };
+          if (!check_vis(*root).has_value()) {
+            continue;
+          }
+          for (int pmode = 0; pmode < 3; ++pmode) {
+            auto rejects = [&](size_t pid, const RelBitSet& nulled) {
+              const auto [pa, pb] = topo.p[pid];
+              if (pmode == 0) return nulled.Test(pa) || nulled.Test(pb);
+              if (pmode == 1) return false;
+              return nulled.Test(pa);
+            };
+            const auto edges_opt = GenerateCdc(*root, rejects);
+            ASSERT_TRUE(edges_opt.has_value());
+            const auto& edges = *edges_opt;
+
+            // Precompute all valid (s1, s2, edge_idx) cuts over subsets 1..15.
+            struct Cut {
+              uint8_t s1;
+              uint8_t s2;
+              size_t ei;
+            };
+            std::array<std::vector<Cut>, 16> cuts;
+            for (uint8_t s = 1; s < 16; ++s) {
+              if ((s & (s - 1U)) == 0) continue;
+              for (uint8_t s1 = (s - 1U) & s; s1 != 0; s1 = (s1 - 1U) & s) {
+                const uint8_t s2 = static_cast<uint8_t>(s ^ s1);
+                const RelBitSet b1 = mask_to_bs(s1);
+                const RelBitSet b2 = mask_to_bs(s2);
+                size_t hit = edges.size();
+                size_t hit_cnt = 0;
+                for (size_t ei = 0; ei < edges.size(); ++ei) {
+                  if (EdgeAllows(edges[ei], b1, b2)) {
+                    hit = ei;
+                    ++hit_cnt;
+                  }
+                }
+                if (hit_cnt == 1) {
+                  cuts[s].push_back(Cut{s1, s2, hit});
+                }
+              }
+            }
+
+            const bool has_mark = k0 == JoinKind::kMark ||
+                                  k1 == JoinKind::kMark ||
+                                  k2 == JoinKind::kMark;
+            for (int na = 0; na < (has_mark ? 2 : 1); ++na) {
+              const bool mark_na = (na == 1);
+              for (size_t di = 0; di < datasets.size(); ++di) {
+                const auto& base = datasets[di];
+                std::function<std::pair<MarkBag, Vis>(const CdcNode&)> eval =
+                    [&](const CdcNode& n) -> std::pair<MarkBag, Vis> {
+                  if (n.rel_idx >= 0) {
+                    return {base[static_cast<size_t>(n.rel_idx)],
+                            Vis{static_cast<uint8_t>(1U << n.rel_idx), 0}};
+                  }
+                  const auto [lb, lv] = eval(*n.left);
+                  const auto [rb, rv] = eval(*n.right);
+                  const auto [pa, pb] = topo.p[n.pred_id];
+                  return {MergeMarkBags(lb, rb, rv.rels, rv.marks, n.kind,
+                                        n.pred_id, pa, pb, pmode, mark_na),
+                          join_vis(lv, rv, n.kind, n.pred_id)};
+                };
+                const MarkBag expected = eval(*root).first;
+
+                // Bottom-up DP keeping the distinct (bag, vis) results for
+                // every reachable subset; assert every full-set tree matches!
+                std::array<std::vector<std::pair<MarkBag, Vis>>, 16> dp;
+                for (size_t b = 0; b < 4; ++b) {
+                  dp[1U << b].push_back(
+                      {base[b], Vis{static_cast<uint8_t>(1U << b), 0}});
+                }
+                for (int sz = 2; sz <= 4; ++sz) {
+                  for (uint8_t s = 1; s < 16; ++s) {
+                    if (std::popcount(s) != sz) continue;
+                    for (const Cut& c : cuts[s]) {
+                      if (dp[c.s1].empty() || dp[c.s2].empty()) continue;
+                      const CdcEdge& e = edges[c.ei];
+                      const auto [pa, pb] = topo.p[e.pred_id];
+                      for (const auto& [lb, lv] : dp[c.s1]) {
+                        for (const auto& [rb, rv] : dp[c.s2]) {
+                          MarkBag got =
+                              MergeMarkBags(lb, rb, rv.rels, rv.marks, e.kind,
+                                            e.pred_id, pa, pb, pmode, mark_na);
+                          if (s == 15) {
+                            ++total_reordered_trees;
+                            ASSERT_EQ(got, expected)
+                                << "shape=" << topo.shape
+                                << " ks=" << static_cast<int>(ks[0]) << ","
+                                << static_cast<int>(ks[1]) << ","
+                                << static_cast<int>(ks[2]) << " pmode=" << pmode
+                                << " na=" << na << " di=" << di << " cut=("
+                                << static_cast<int>(c.s1) << ","
+                                << static_cast<int>(c.s2) << ")";
+                          }
+                          const Vis nv = join_vis(lv, rv, e.kind, e.pred_id);
+                          const bool dup =
+                              std::ranges::any_of(dp[s], [&](const auto& ex) {
+                                return ex.second.rels == nv.rels &&
+                                       ex.second.marks == nv.marks &&
+                                       ex.first == got;
+                              });
+                          if (!dup) {
+                            dp[s].push_back({std::move(got), nv});
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                ASSERT_FALSE(dp[15].empty())
+                    << "shape=" << topo.shape
+                    << " ks=" << static_cast<int>(ks[0]) << ","
+                    << static_cast<int>(ks[1]) << "," << static_cast<int>(ks[2])
+                    << " pmode=" << pmode;
+                ++total_cases;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(total_cases, 1000U);
+  EXPECT_GT(total_reordered_trees, total_cases);
 }
 
 }  // namespace

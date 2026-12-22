@@ -38,6 +38,14 @@ struct CdcNode {
   JoinKind kind{JoinKind::kInner};
   size_t pred_id{0};
   plan_ir::RelBitSet ses;  // syntactic eligibility set (referenced relations)
+  // True when the predicate is impure/volatile or may throw at runtime; blocks
+  // reordering this join across any ancestor/descendant join so errors or
+  // volatile evaluations are never introduced or suppressed.
+  bool unsafe_pred{false};
+  // Descendant join `pred_id`s whose synthetic output (e.g. a `kMark` boolean
+  // column) is referenced by this node's predicate; each producer's `TES` is
+  // absorbed into this node's `TES` (fails closed if not in this subtree).
+  std::vector<size_t> required_pred_ids{};
   double selectivity{0.1};
   std::shared_ptr<CdcNode> left;
   std::shared_ptr<CdcNode> right;
