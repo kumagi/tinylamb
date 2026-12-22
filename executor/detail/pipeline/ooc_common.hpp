@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/query_grant.hpp"
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
@@ -35,6 +36,46 @@ inline Status CheckAggregateCount(int64_t count, uint32_t weight) {
   if (count > INT64_MAX - weight)
     return StatusError(StatusCode::kIsInfinity, "aggregate count overflow");
   return Status::kSuccess;
+}
+
+// Fixed 25-byte prefix written by AggregateAccumulator::SerializePartialState
+// for SUM/AVG (`count`, `int_total`, `flags`), followed by an optional
+// ExactF64Sum / NUMERIC tail.
+struct PartialSumAvgHeader {
+  static constexpr size_t kByteSize =
+      sizeof(int64_t) + sizeof(platform::Int128) + sizeof(uint8_t);
+  static constexpr uint8_t kFlagUint64 = 1U;
+  static constexpr uint8_t kFlagDouble = 2U;
+  static constexpr uint8_t kFlagInfiniteInput = 4U;
+  static constexpr uint8_t kFlagNumeric = 8U;
+  static constexpr uint8_t kFlagHasExact = 16U;
+  static constexpr uint8_t kFlagWideNumeric = 32U;
+
+  int64_t count{0};
+  platform::Int128 int_total{0};
+  uint8_t flags{0};
+  std::string_view tail;
+};
+
+[[nodiscard]] inline bool TryDecodePartialSumAvgHeader(
+    std::string_view sv, PartialSumAvgHeader* out) noexcept {
+  if (sv.size() < PartialSumAvgHeader::kByteSize) {
+    return false;
+  }
+  std::memcpy(&out->count, sv.data(), sizeof(out->count));
+  std::memcpy(&out->int_total, sv.data() + sizeof(out->count),
+              sizeof(out->int_total));
+  out->flags =
+      static_cast<uint8_t>(sv[sizeof(out->count) + sizeof(out->int_total)]);
+  out->tail = sv.substr(PartialSumAvgHeader::kByteSize);
+  return out->count >= 0 && out->flags < 64U;
+}
+
+[[nodiscard]] inline bool IsValidSignedInt64Partial(
+    const PartialSumAvgHeader& hdr) noexcept {
+  return hdr.flags == 0U && hdr.tail.empty() &&
+         hdr.int_total >= platform::Int128{INT64_MIN} * hdr.count &&
+         hdr.int_total <= platform::Int128{INT64_MAX} * hdr.count;
 }
 
 inline constexpr size_t kOocPeakReportStepBytes = size_t{64} << 10;

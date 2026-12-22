@@ -511,6 +511,17 @@ struct LambAggregateTraits {
              (agg.GetType() == AggregationType::kSum ||
               agg.GetType() == AggregationType::kAvg)));
   }
+  // True for SUM/AVG kCombine or kFinal aggregates whose input is a serialized
+  // kBytes partial-state blob produced by AggregateAccumulator / CompactState.
+  [[nodiscard]] static bool IsPartialSumAvgInput(
+      const AggregateExpression& agg) {
+    const auto mode = agg.GetPartialMode();
+    return !agg.Distinct() && !agg.HasWhereFilter() &&
+           !agg.NeedsGroupContext() && !agg.HasInnerGroupBy() &&
+           (agg.GetType() == AggregationType::kSum ||
+            agg.GetType() == AggregationType::kAvg) &&
+           (mode == PartialAggMode::kCombine || mode == PartialAggMode::kFinal);
+  }
   [[nodiscard]] static bool CompactKind(AggregationType kind) {
     using A = AggregationType;
     return kind == A::kCount || kind == A::kSum || kind == A::kAvg ||

@@ -319,6 +319,7 @@ struct AggregateInputView {
   const void* f64{};
   const Value* numeric{};
   const int64_t* numeric_words{};
+  const StringSlice* slices{};
   bool is_unsigned{};
   bool heterogeneous{};
   // Packed kNumeric storage: kDec64 reuses `i64`; kDec128 borrows `dec128`.
@@ -484,6 +485,7 @@ class OocGroupAggSink final : public PipelineSink {
     bool is_physical_col{true};
     bool all_null{false};
     bool has_nulls{false};
+    bool is_partial_bytes{false};
   };
   struct FlatInt64GroupMap {
     struct Entry {

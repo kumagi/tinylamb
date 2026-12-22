@@ -849,6 +849,9 @@ AggregateInputView BorrowFlatTileColumn(const TileColumnView& col) noexcept {
     } else if (col.phys_type.kind == PhysTypeKind::kBoxedValue) {
       view.numeric = col.As<Value>();
     }
+  } else if (view.col_type == VT::kBytes &&
+             col.phys_type.kind == PhysTypeKind::kSlice16) {
+    view.slices = col.As<StringSlice>();
   }
   return view;
 }
@@ -906,7 +909,10 @@ StatusOr<AggregateInputView> BorrowOrFlattenTileColumn(
         col.phys_type.kind == PhysTypeKind::kDec128 ||
         col.phys_type.kind == PhysTypeKind::kBoxedValue) &&
        view.i64 == nullptr && view.dec128 == nullptr &&
-       view.numeric == nullptr)) {
+       view.numeric == nullptr) ||
+      (col.logical_type == VT::kBytes &&
+       col.phys_type.kind == PhysTypeKind::kSlice16 &&
+       view.slices == nullptr)) {
     ASSIGN_OR_RETURN(TileColumnView, flat,
                      TileView::FlattenColumn(col, nullptr, col.phys_rows,
                                              scratch, /*copy_strings=*/false));
@@ -1419,10 +1425,23 @@ StatusOr<Row> FinishGroup(PipelineGroupTable& table, size_t group,
     const size_t slot = slots.empty() ? i : slots[i];
     ASSIGN_OR_RETURN(AggAcc*, state, table.StateFor(group, slot));
     const auto kind = outputs[i]->GetType();
-    ASSIGN_OR_RETURN(Value, finished,
-                     !slots.empty() && (kind == AT::kSum || kind == AT::kAvg)
-                         ? state->TryFinishTotal(kind)
-                         : state->TryFinish());
+    const auto pmode = outputs[i]->GetPartialMode();
+    Value finished;
+    if ((pmode == PartialAggMode::kPartial ||
+         pmode == PartialAggMode::kCombine) &&
+        (kind == AT::kSum || kind == AT::kAvg)) {
+      if (state->count > 0) {
+        std::string bytes;
+        RETURN_IF_FAIL(state->SerializePartialState(&bytes));
+        finished = Value::Bytes(std::move(bytes));
+      }
+    } else if (!slots.empty() && (kind == AT::kSum || kind == AT::kAvg)) {
+      ASSIGN_OR_RETURN(Value, total_val, state->TryFinishTotal(kind));
+      finished = std::move(total_val);
+    } else {
+      ASSIGN_OR_RETURN(Value, fin_val, state->TryFinish());
+      finished = std::move(fin_val);
+    }
     values.push_back(std::move(finished));
   }
   return Row(std::move(values));
@@ -5026,7 +5045,31 @@ struct OocGroupAggSink::CompactState {
             break;
           case AT::kSum:
           case AT::kAvg:
-            if (av.i64 != nullptr) {
+            if (av.is_partial_bytes) {
+              PartialSumAvgHeader hdr;
+              if (!TryDecodePartialSumAvgHeader(av.slices[r].View(), &hdr)) {
+                return Status::kCorrupt;
+              }
+              count = hdr.count;
+              if (hdr.count == 0) {
+                kind = kKindEmpty;
+              } else if (hdr.flags == 0U) {
+                int_total = hdr.int_total;
+                kind = kKindInt64;
+              } else {
+                std::string_view rem = hdr.tail;
+                try {
+                  exact_tmp.emplace();
+                  if (!exact_tmp->Read(&rem) || !rem.empty()) {
+                    return Status::kCorrupt;
+                  }
+                } catch (const std::bad_alloc&) {
+                  return Status::kMemoryLimitExceeded;
+                }
+                exact = &*exact_tmp;
+                kind = kKindExact;
+              }
+            } else if (av.i64 != nullptr) {
               int_total = static_cast<platform::Int128>(av.i64[r]);
               kind = kKindInt64;
               count = 1;
@@ -6090,7 +6133,8 @@ bool OocGroupAggSink::WillTryCompactMode() const noexcept {
   }
   for (const AggregateExpression* agg : aggregates_) {
     if (agg == nullptr) continue;
-    if (!LambAggregateTraits::SimpleRawInput(*agg) ||
+    if ((!LambAggregateTraits::SimpleRawInput(*agg) &&
+         !LambAggregateTraits::IsPartialSumAvgInput(*agg)) ||
         !LambAggregateTraits::CompactKind(agg->GetType())) {
       return false;
     }
@@ -6157,7 +6201,11 @@ Status OocGroupAggSink::TryActivateGroupJoin(PipelineContext* /*ctx*/,
       group_join_build_cols_.size() != group_keys_.size() ||
       !jc.HasUniqueBuildKeys() || bn == 0 ||
       bn >= std::numeric_limits<uint32_t>::max() ||
-      (!group_join_is_inner_ && jc.build_has_null_key)) {
+      (!group_join_is_inner_ && jc.build_has_null_key) ||
+      std::ranges::any_of(aggregates_, [](const AggregateExpression* agg) {
+        return agg != nullptr &&
+               LambAggregateTraits::IsPartialSumAvgInput(*agg);
+      })) {
     return Status::kSuccess;
   }
   const size_t domain = bn + (group_join_allow_null_pad_ ? 1U : 0U);
@@ -6706,7 +6754,10 @@ void OocGroupAggSink::BindAggregateInputs() {
   agg_direct_slots_.resize(aggregates_.size());
   for (size_t ai = 0; ai < aggregates_.size(); ++ai) {
     const auto* agg = aggregates_[ai];
-    if (!agg || !LambAggregateTraits::SimpleRawInput(*agg)) continue;
+    if (!agg || (!LambAggregateTraits::SimpleRawInput(*agg) &&
+                 !LambAggregateTraits::IsPartialSumAvgInput(*agg))) {
+      continue;
+    }
     if (LambAggregateTraits::CountStar(*agg)) {
       agg_direct_slots_[ai].is_count_star = true;
       continue;
@@ -6723,7 +6774,9 @@ void OocGroupAggSink::SetGroupEstimate(size_t domain, size_t rows) {
     return;
   BindAggregateInputs();
   for (const auto* agg : aggregates_) {
-    if (!agg || !LambAggregateTraits::SimpleRawInput(*agg) ||
+    if (!agg ||
+        (!LambAggregateTraits::SimpleRawInput(*agg) &&
+         !LambAggregateTraits::IsPartialSumAvgInput(*agg)) ||
         !LambAggregateTraits::CompactKind(agg->GetType()))
       return;
   }
@@ -6892,7 +6945,8 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
     if (agg == nullptr) {
       continue;
     }
-    if (!LambAggregateTraits::SimpleRawInput(*agg)) {
+    const bool is_partial_in = LambAggregateTraits::IsPartialSumAvgInput(*agg);
+    if (!LambAggregateTraits::SimpleRawInput(*agg) && !is_partial_in) {
       all_aggregates_direct_ = false;
       compact_capable_ = false;
       continue;
@@ -6902,6 +6956,10 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
     if (agg_direct_slots_[ai].is_count_star || agg_direct_slots_[ai].child_slot)
       continue;
     all_aggregates_direct_ = false;
+    if (is_partial_in) {
+      compact_capable_ = false;
+      continue;
+    }
     if (const auto* cs = ChildStage(ai)) {
       if (agg->GetType() != AT::kCount && !cs->stage.program.code.empty()) {
         const VT ct = cs->stage.program.code.back().type;
@@ -7803,6 +7861,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     CompactAggInputView& v = compact_agg_views_[a];
     v.agg_type = agg->GetType();
+    v.is_partial_bytes = LambAggregateTraits::IsPartialSumAvgInput(*agg);
     if (agg_direct_slots_[a].is_count_star) {
       v.is_count_star = true;
       continue;
@@ -7868,6 +7927,53 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     v.all_null = (ctype == VT::kNull) || direct_all_null;
     v.has_nulls = v.all_null || HasNullBits(col.nulls, col.size);
+    if (v.is_partial_bytes) {
+      const AggFieldLayout& f =
+          compact_->state_layout.fields[compact_->SlotIndex(a)];
+      if (!multiplicities.empty() || !v.is_physical_col || !f.has_tag ||
+          !f.has_count) {
+        return demote();
+      }
+      if (!v.all_null) {
+        if (ctype != VT::kBytes || v.slices == nullptr) {
+          return demote();
+        }
+        // Validate every blob before mutating any group so uint64/numeric/wide
+        // partials and corrupt payloads fall back cleanly to AggAcc in exact
+        // row order.
+        for (size_t idx = 0; idx < phys_n; ++idx) {
+          if (v.has_nulls && v.IsNull(idx)) continue;
+          PartialSumAvgHeader hdr;
+          if (!TryDecodePartialSumAvgHeader(v.slices[idx].View(), &hdr)) {
+            return demote();
+          }
+          if (IsValidSignedInt64Partial(hdr)) continue;
+          constexpr uint8_t kDblAllowed =
+              PartialSumAvgHeader::kFlagDouble |
+              PartialSumAvgHeader::kFlagInfiniteInput |
+              PartialSumAvgHeader::kFlagHasExact;
+          if ((hdr.flags & ~kDblAllowed) != 0U ||
+              (hdr.flags & PartialSumAvgHeader::kFlagHasExact) == 0U ||
+              hdr.int_total != 0) {
+            return demote();
+          }
+          std::string_view rem = hdr.tail;
+          ExactF64Sum probe;
+          bool ok = false;
+          try {
+            ok = probe.Read(&rem) && rem.empty() &&
+                 ((hdr.flags & PartialSumAvgHeader::kFlagInfiniteInput) == 0U ||
+                  probe.InfiniteInput());
+          } catch (const std::bad_alloc&) {
+            return demote();
+          }
+          if (!ok) return demote();
+        }
+      }
+      v.i64 = nullptr;
+      v.f64 = nullptr;
+      continue;
+    }
     if (v.agg_type == AT::kCount || v.all_null) {
       continue;
     }
@@ -7910,6 +8016,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     for (size_t a = 0; a < na; ++a) {
       if (aggregates_[a] != nullptr && !compact_agg_views_[a].is_count_star &&
           !compact_agg_views_[a].all_null &&
+          !compact_agg_views_[a].is_partial_bytes &&
           (compact_agg_views_[a].agg_type == AT::kSum ||
            compact_agg_views_[a].agg_type == AT::kAvg ||
            compact_agg_views_[a].agg_type == AT::kMin ||
@@ -8162,7 +8269,13 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         const size_t r = av.RowAt(rows, idx);
         if (!active(a, av, r)) continue;
         const AggFieldLayout& f = sl.fields[a];
-        if (f.has_count) {
+        if (av.is_partial_bytes) {
+          int64_t pc = 0;
+          std::memcpy(&pc, av.slices[r].View().data(), sizeof(pc));
+          if (AggStateLayout::LoadI64(rec, f.count_offset) > INT64_MAX - pc) {
+            return StatusError(SC::kIsInfinity, "aggregate count overflow");
+          }
+        } else if (f.has_count) {
           RETURN_IF_FAIL(CheckAggregateCount(
               AggStateLayout::LoadI64(rec, f.count_offset), weight));
         }
@@ -8180,6 +8293,87 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             break;
           case AT::kSum:
           case AT::kAvg:
+            if (av.is_partial_bytes) {
+              PartialSumAvgHeader hdr;
+              if (!TryDecodePartialSumAvgHeader(av.slices[r].View(), &hdr)) {
+                return Status::kCorrupt;
+              }
+              if (hdr.count == 0) {
+                break;
+              }
+              const uint8_t cur_k = compact_->GetKind(rec, f);
+              auto ensure_exact = [&]() -> StatusOr<ExactF64Sum*> {
+                if (cur_k == CompactState::kKindExact) {
+                  return CompactState::LoadExact(rec, f);
+                }
+                ExactF64Sum* dst = nullptr;
+                try {
+                  dst = &compact_->sums.emplace_back();
+                } catch (const std::bad_alloc&) {
+                  return Status::kMemoryLimitExceeded;
+                }
+                try {
+                  if (cur_k == CompactState::kKindInt64) {
+                    const auto prior = AggStateLayout::LoadInt128(rec, f);
+                    if (av.agg_type == AT::kAvg) {
+                      relational_detail::AddInt128ToExactSum(*dst, prior);
+                    } else {
+                      dst->Add(static_cast<double>(prior));
+                    }
+                  } else if (cur_k == CompactState::kKindDouble) {
+                    dst->Add(CompactState::LoadDouble(rec, f));
+                  }
+                } catch (const std::bad_alloc&) {
+                  compact_->sums.pop_back();
+                  return Status::kMemoryLimitExceeded;
+                }
+                CompactState::StoreExact(rec, f, dst);
+                compact_->SetKind(rec, f, CompactState::kKindExact);
+                return dst;
+              };
+              if (hdr.flags == 0U) {
+                if (cur_k == CompactState::kKindEmpty) {
+                  AggStateLayout::StoreInt128(rec, f, hdr.int_total);
+                  compact_->SetKind(rec, f, CompactState::kKindInt64);
+                } else if (cur_k == CompactState::kKindInt64) {
+                  AggStateLayout::StoreInt128(
+                      rec, f,
+                      AggStateLayout::LoadInt128(rec, f) + hdr.int_total);
+                } else {
+                  ASSIGN_OR_RETURN(ExactF64Sum*, dst, ensure_exact());
+                  try {
+                    if (av.agg_type == AT::kAvg) {
+                      relational_detail::AddInt128ToExactSum(*dst,
+                                                             hdr.int_total);
+                    } else {
+                      dst->Add(static_cast<double>(hdr.int_total));
+                    }
+                  } catch (const std::bad_alloc&) {
+                    return Status::kMemoryLimitExceeded;
+                  }
+                }
+              } else {
+                std::string_view rem = hdr.tail;
+                ExactF64Sum tmp;
+                try {
+                  if (!tmp.Read(&rem) || !rem.empty()) {
+                    return Status::kCorrupt;
+                  }
+                } catch (const std::bad_alloc&) {
+                  return Status::kMemoryLimitExceeded;
+                }
+                ASSIGN_OR_RETURN(ExactF64Sum*, dst, ensure_exact());
+                try {
+                  dst->Merge(tmp);
+                } catch (const std::bad_alloc&) {
+                  return Status::kMemoryLimitExceeded;
+                }
+              }
+              AggStateLayout::StoreI64(
+                  rec, f.count_offset,
+                  AggStateLayout::LoadI64(rec, f.count_offset) + hdr.count);
+              break;
+            }
             if (av.i64 != nullptr) {
               const uint8_t cur_k = compact_->GetKind(rec, f);
               const platform::Int128 prior =
@@ -8465,7 +8659,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             HighMultiplicity::Use::kOrdered &&
         std::ranges::none_of(updates, [&](size_t a) {
           const auto& v = compact_agg_views_[a];
-          return v.agg_type == AT::kAvg || (v.agg_type == AT::kSum && v.f64);
+          return v.is_partial_bytes || v.agg_type == AT::kAvg ||
+                 (v.agg_type == AT::kSum && v.f64);
         });
     auto equivalent = [&](size_t left, size_t right) {
       if (rows[left] == rows[right]) return true;
