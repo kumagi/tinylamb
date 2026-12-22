@@ -5418,7 +5418,7 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
           if (auto opt_plan = Optimizer::OptimizeUnionAllOrdering(
                   sop->Children(), req_exprs, req_asc, req_nf, req_colls,
                   select.HasLimit() ? select.Limit() : 0, select.Offset(),
-                  select.WithTies(), ctx);
+                  select.WithTies(), ctx, BuildOptimizerOptions());
               opt_plan.HasValue() && opt_plan.Value() != nullptr) {
             root_plan = opt_plan.MoveValue();
             memo_ok = true;
