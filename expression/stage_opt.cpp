@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <compare>
 #include <cstddef>
@@ -12,6 +13,7 @@
 #include <map>
 #include <optional>
 #include <string_view>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -64,6 +66,45 @@ using MaskOp = LambScalar::MaskOp;
     }
   }
   return false;
+}
+
+// CAST(INT64 AS DATE) validates via TryFormatDateDays, which rejects year <= 0
+// (days < 0001-01-01 == -719162), strictly tighter than kDateMinDays.
+inline constexpr int64_t kCastDateMinDays = -719162;
+static_assert(std::chrono::sys_days{std::chrono::year{1} /
+                                    std::chrono::January / 1}
+                  .time_since_epoch()
+                  .count() == kCastDateMinDays);
+
+[[nodiscard]] std::pair<NullState, FactStrength> JoinNullWithStrength(
+    NullState a, FactStrength sa, NullState b, FactStrength sb) noexcept {
+  const NullState joined = JoinNullState(a, b);
+  if (joined != NullState::kMayNull) {
+    return {joined, MeetFactStrength(sa, sb)};
+  }
+  return {NullState::kMayNull, FactStrength::kNone};
+}
+
+[[nodiscard]] std::pair<NullState, FactStrength> StrictNullWithStrength(
+    NullState a, FactStrength sa, NullState b, FactStrength sb) noexcept {
+  if (a == NullState::kAlwaysNull && b == NullState::kAlwaysNull) {
+    return {NullState::kAlwaysNull, JoinFactStrength(sa, sb)};
+  }
+  if (a == NullState::kAlwaysNull) return {NullState::kAlwaysNull, sa};
+  if (b == NullState::kAlwaysNull) return {NullState::kAlwaysNull, sb};
+  if (a == NullState::kNotNull && b == NullState::kNotNull) {
+    return {NullState::kNotNull, MeetFactStrength(sa, sb)};
+  }
+  return {NullState::kMayNull, FactStrength::kNone};
+}
+
+[[nodiscard]] std::pair<ErrorState, FactStrength> JoinErrorWithStrength(
+    ErrorState a, FactStrength sa, ErrorState b, FactStrength sb) noexcept {
+  const ErrorState joined = JoinErrorState(a, b);
+  if (joined == ErrorState::kNever) {
+    return {ErrorState::kNever, MeetFactStrength(sa, sb)};
+  }
+  return {joined, FactStrength::kNone};
 }
 
 [[nodiscard]] FactStrength BinaryEmptyAwareStrength(bool a_empty,
@@ -166,18 +207,21 @@ struct GvnKey {
 // E6: stage-wide masked GVN + effect-aware DCE. Reuses an earlier live
 // definition only when its enclosing mask strictly dominates the current
 // instruction's mask (`MaskDominates`), never hoisting or widening a throwing
-// instruction's domain. Preserves all `kDerivedFrame` nodes and binding-frame
-// sizes (`num_inputs`, `num_frame_slots`, `num_derived`, `imm_words`).
+// instruction's domain. Preserves live `kDerivedFrame` nodes (all in
+// single-root, referenced-only in multi-root, emitted first so `code.back()`
+// stays a value instruction) and binding-frame sizes (`num_inputs`,
+// `num_frame_slots`, `num_derived`, `imm_words`).
 void RunMaskedGvnAndDce(LambScalar& program, const StageOptOptions& options,
                         StageOptStats& stats) {
   const size_t n = program.code.size();
   const auto meta = program.Analyze();
 
-  // Keep distinct `kFrameSlot` ordinals separate whenever a multi-root
-  // `kDerivedFrame` references that source slot so `Valid()`'s derived-use
-  // liveness check remains satisfied.
+  // Keep distinct `kFrameSlot` ordinals separate whenever a `kDerivedFrame`
+  // references that source slot so multi-root `Valid()`'s derived-use liveness
+  // check stays satisfied and single-root accelerators (e.g. kDivMagicI64) are
+  // never detached onto an un-derived sibling slot.
   std::vector<uint32_t> pinned_slots;
-  if (!program.outputs.empty() && program.num_derived > 0) {
+  if (program.num_derived > 0) {
     for (const Inst& inst : program.code) {
       if (inst.kind == Kind::kDerivedFrame) pinned_slots.push_back(inst.rhs);
     }
@@ -219,7 +263,13 @@ void RunMaskedGvnAndDce(LambScalar& program, const StageOptOptions& options,
 
     switch (inst.kind) {
       case Kind::kInput:
-        key.op0 = inst.lhs;
+        if (inst.lhs < options.input_columns.size()) {
+          key.aux = 1;
+          key.imm[0] = std::bit_cast<int64_t>(
+              static_cast<uint64_t>(options.input_columns[inst.lhs]));
+        } else {
+          key.op0 = inst.lhs;
+        }
         break;
       case Kind::kFrameSlot:
         // Key by canonical equivalence group (`rhs`), pinning `lhs` only when
@@ -321,7 +371,7 @@ void RunMaskedGvnAndDce(LambScalar& program, const StageOptOptions& options,
   }
   for (size_t i = n; i-- > 0;) {
     if (program.code[i].kind == Kind::kDerivedFrame) {
-      live[i] = 1;
+      if (program.outputs.empty()) live[i] = 1;
       continue;
     }
     if (live[i] == 0) continue;
@@ -329,6 +379,26 @@ void RunMaskedGvnAndDce(LambScalar& program, const StageOptOptions& options,
     program.ForEachOperand(
         static_cast<uint32_t>(i),
         [&](uint32_t child, LambScalar::Mask) { live[remap[child]] = 1; });
+  }
+  if (!program.outputs.empty() && program.num_derived > 0) {
+    std::vector<uint64_t> used_derived;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (live[i] == 0 || program.code[i].kind == Kind::kDerivedFrame) continue;
+      program.ForEachDerivedUse(
+          i, [&](LambScalar::DerivedKind dk, uint32_t src) {
+            used_derived.push_back(LambScalar::DerivedUseKey(dk, src));
+          });
+    }
+    std::sort(used_derived.begin(), used_derived.end());
+    for (size_t i = 0; i < n; ++i) {
+      if (program.code[i].kind == Kind::kDerivedFrame &&
+          std::binary_search(
+              used_derived.begin(), used_derived.end(),
+              LambScalar::DerivedUseKey(program.code[i].GetDerivedKind(),
+                                        program.code[i].rhs))) {
+        live[i] = 1;
+      }
+    }
   }
 
   size_t live_count = 0;
@@ -354,8 +424,20 @@ void RunMaskedGvnAndDce(LambScalar& program, const StageOptOptions& options,
 
   std::vector<uint32_t> compact(n, UINT32_MAX);
   bool any_masked = false;
+  // Emit live kDerivedFrame descriptors first (they carry no SSA operands,
+  // live at kRootMask, and are never referenced by SSA ID) so eliminating a
+  // trailing multi-root duplicate can never leave kDerivedFrame at code.back()
+  // and trip Valid()'s IsValueKind(code.back().kind) check.
+  if (program.num_derived > 0) {
+    for (size_t i = 0; i < n; ++i) {
+      if (live[i] == 0 || program.code[i].kind != Kind::kDerivedFrame) continue;
+      compact[i] = static_cast<uint32_t>(candidate.code.size());
+      candidate.code.push_back(program.code[i]);
+      if (had_masks) candidate.masks.push_back(LambScalar::kRootMask);
+    }
+  }
   for (size_t i = 0; i < n; ++i) {
-    if (live[i] == 0) continue;
+    if (live[i] == 0 || program.code[i].kind == Kind::kDerivedFrame) continue;
     const auto new_id = static_cast<uint32_t>(candidate.code.size());
     compact[i] = new_id;
     Inst inst = program.code[i];
@@ -483,7 +565,36 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
   const size_t n = program.code.size();
   const auto meta = program.Analyze();
   result.facts.resize(n);
-  std::vector<FactStrength> range_strength(n, FactStrength::kProven);
+
+  auto set_null = [](ScalarInstFacts& f, NullState ns,
+                     FactStrength s) noexcept {
+    f.null_state = ns;
+    f.null_strength = ns == NullState::kMayNull ? FactStrength::kNone : s;
+  };
+  auto set_err = [](ScalarInstFacts& f, ErrorState es,
+                    FactStrength s) noexcept {
+    f.error_state = es;
+    f.error_strength = es == ErrorState::kNever ? s : FactStrength::kNone;
+  };
+  auto set_bool_range = [](ScalarInstFacts& f) noexcept {
+    if (f.null_state == NullState::kAlwaysNull) {
+      f.int_range = IntRange::Empty();
+      f.range_strength = f.null_strength;
+    } else {
+      f.int_range = IntRange::Bounded(0, 1);
+      f.range_strength = FactStrength::kProven;
+    }
+  };
+  auto set_checked_err = [&](ScalarInstFacts& f, ErrorState child_err,
+                             FactStrength child_err_s,
+                             FactStrength own_unchecked) noexcept {
+    if (own_unchecked != FactStrength::kNone) {
+      set_err(f, child_err, MeetFactStrength(child_err_s, own_unchecked));
+    } else {
+      set_err(f, JoinErrorState(child_err, ErrorState::kMaySqlError),
+              FactStrength::kNone);
+    }
+  };
 
   auto add_const_spec = [&](uint32_t inst_id, ConstSpecializeHint::Kind kind,
                             uint64_t param) {
@@ -501,38 +612,41 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
     ScalarInstFacts& f = result.facts[i];
     f.int_range = IntRange::Full();
     f.double_range = DoubleRange::Full();
-    f.null_state = NullState::kMayNull;
-    f.error_state = meta[i].HasFatal()
-                        ? ErrorState::kMayFatal
-                        : (meta[i].MayError() ? ErrorState::kMaySqlError
-                                              : ErrorState::kNever);
+    f.range_strength = FactStrength::kProven;
+    set_null(f, NullState::kMayNull, FactStrength::kNone);
+    set_err(f,
+            meta[i].HasFatal() ? ErrorState::kMayFatal
+                               : (meta[i].MayError() ? ErrorState::kMaySqlError
+                                                     : ErrorState::kNever),
+            FactStrength::kProven);
 
     switch (inst.kind) {
       case Kind::kDerivedFrame:
       case Kind::kMask:
-        f.null_state = NullState::kNotNull;
+        set_null(f, NullState::kNotNull, FactStrength::kProven);
         f.unchecked = FactStrength::kProven;
-        f.error_state = ErrorState::kNever;
+        set_err(f, ErrorState::kNever, FactStrength::kProven);
         break;
       case Kind::kNull:
-        f.null_state = NullState::kAlwaysNull;
-        f.error_state = ErrorState::kNever;
+        set_null(f, NullState::kAlwaysNull, FactStrength::kProven);
+        set_err(f, ErrorState::kNever, FactStrength::kProven);
         f.unchecked = FactStrength::kProven;
         f.int_range = IntRange::Empty();
         f.double_range = DoubleRange::Empty();
-        range_strength[i] = FactStrength::kProven;
+        f.range_strength = FactStrength::kProven;
         if (inst.type == ValueType::kDate) {
           f.date_range_check_free = FactStrength::kProven;
           f.date_clamp_redundant = FactStrength::kProven;
         }
         break;
       case Kind::kImm: {
-        f.null_state = NullState::kNotNull;
-        f.error_state =
-            meta[i].HasFatal() ? ErrorState::kMayFatal : ErrorState::kNever;
+        set_null(f, NullState::kNotNull, FactStrength::kProven);
+        set_err(f,
+                meta[i].HasFatal() ? ErrorState::kMayFatal : ErrorState::kNever,
+                FactStrength::kProven);
         f.unchecked =
             meta[i].HasFatal() ? FactStrength::kNone : FactStrength::kProven;
-        range_strength[i] = FactStrength::kProven;
+        f.range_strength = FactStrength::kProven;
         if (IsIntegerLike(inst.type)) {
           const int64_t v = program.imm_words[inst.lhs];
           f.int_range = IntRange::Singleton(v);
@@ -550,9 +664,10 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         break;
       }
       case Kind::kFrameSlot:
-        f.null_state = NullState::kNotNull;
-        f.error_state =
-            meta[i].HasFatal() ? ErrorState::kMayFatal : ErrorState::kNever;
+        set_null(f, NullState::kNotNull, FactStrength::kProven);
+        set_err(f,
+                meta[i].HasFatal() ? ErrorState::kMayFatal : ErrorState::kNever,
+                FactStrength::kProven);
         f.unchecked =
             meta[i].HasFatal() ? FactStrength::kNone : FactStrength::kProven;
         // Raw RunStage callers may pass arbitrary int64 words in a DATE frame
@@ -560,28 +675,32 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         break;
       case Kind::kInput: {
         const uint32_t slot = inst.lhs;
-        f.error_state =
-            meta[i].HasFatal() ? ErrorState::kMayFatal : ErrorState::kNever;
+        set_err(f,
+                meta[i].HasFatal() ? ErrorState::kMayFatal : ErrorState::kNever,
+                FactStrength::kProven);
         f.unchecked =
             meta[i].HasFatal() ? FactStrength::kNone : FactStrength::kProven;
         if (slot < guards.not_null.size() && guards.not_null[slot].value)
-          f.null_state = NullState::kNotNull;
+          set_null(f, NullState::kNotNull, FactStrength::kProven);
         if (inst.type == ValueType::kInt64 &&
             slot < guards.bool_canonical.size() &&
             guards.bool_canonical[slot].value) {
           f.bool_canonical = FactStrength::kProven;
           f.int_range = IntRange::Bounded(0, 1);
-          range_strength[i] = FactStrength::kProven;
+          f.range_strength = FactStrength::kProven;
         }
         if (slot < guards.zone_maps.size()) {
           const ZoneMap* zm = guards.zone_maps[slot].value;
           if (zm != nullptr && zm->EnvelopeTrusted()) {
-            if (zm->NullCount() == 0) f.null_state = NullState::kNotNull;
+            if (zm->NullCount() == 0 && f.null_state != NullState::kNotNull) {
+              set_null(f, NullState::kNotNull, FactStrength::kGuarded);
+              result.used_zone_map_guard = true;
+            }
             if (zm->ValueCount() == 0) {
-              f.null_state = NullState::kAlwaysNull;
+              set_null(f, NullState::kAlwaysNull, FactStrength::kGuarded);
               f.int_range = IntRange::Empty();
               f.double_range = DoubleRange::Empty();
-              range_strength[i] = FactStrength::kGuarded;
+              f.range_strength = FactStrength::kGuarded;
               result.used_zone_map_guard = true;
               if (inst.type == ValueType::kDate) {
                 f.date_range_check_free = FactStrength::kGuarded;
@@ -589,18 +708,25 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
               }
             } else if (IsIntegerLike(inst.type) && zm->Minimum() &&
                        zm->Maximum() && zm->Minimum()->type == inst.type &&
-                       zm->Maximum()->type == inst.type) {
+                       zm->Maximum()->type == inst.type &&
+                       !zm->Minimum()->IsUnsigned() &&
+                       !zm->Maximum()->IsUnsigned()) {
               const int64_t lo = zm->Minimum()->value.int_value;
               const int64_t hi = zm->Maximum()->value.int_value;
               if (lo <= hi) {
-                f.int_range = IntRange::Bounded(lo, hi);
-                if (f.bool_canonical == FactStrength::kProven && lo <= 0 &&
-                    hi >= 1) {
-                  // Preserve tighter proven [0, 1] when ZoneMap is wider.
-                  f.int_range = IntRange::Bounded(0, 1);
-                  range_strength[i] = FactStrength::kProven;
+                const IntRange zm_range = IntRange::Bounded(lo, hi);
+                if (f.bool_canonical == FactStrength::kProven) {
+                  // Intersect with proven [0, 1]; never widen to e.g. [1, 5].
+                  const IntRange inter =
+                      IntRange::Intersect(f.int_range, zm_range);
+                  if (inter != f.int_range) {
+                    f.int_range = inter;
+                    f.range_strength = FactStrength::kGuarded;
+                    result.used_zone_map_guard = true;
+                  }
                 } else {
-                  range_strength[i] = FactStrength::kGuarded;
+                  f.int_range = zm_range;
+                  f.range_strength = FactStrength::kGuarded;
                   result.used_zone_map_guard = true;
                 }
                 if (inst.type == ValueType::kInt64 && lo >= 0 && hi <= 1) {
@@ -617,11 +743,16 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                        zm->Minimum() && zm->Maximum() &&
                        zm->Minimum()->type == ValueType::kDouble &&
                        zm->Maximum()->type == ValueType::kDouble) {
-              const double lo = zm->Minimum()->value.double_value;
-              const double hi = zm->Maximum()->value.double_value;
-              if (std::isfinite(lo) && std::isfinite(hi) && lo <= hi) {
+              const double raw_lo = zm->Minimum()->value.double_value;
+              const double raw_hi = zm->Maximum()->value.double_value;
+              if (std::isfinite(raw_lo) && std::isfinite(raw_hi) &&
+                  raw_lo <= raw_hi) {
+                // ZoneMap compares doubles with IEEE `<`/`>`, so widen zero
+                // endpoints to [-0.0, +0.0] to preserve signed-zero soundness.
+                const double lo = raw_lo == 0.0 ? -0.0 : raw_lo;
+                const double hi = raw_hi == 0.0 ? 0.0 : raw_hi;
                 f.double_range = DoubleRange::Finite(lo, hi);
-                range_strength[i] = FactStrength::kGuarded;
+                f.range_strength = FactStrength::kGuarded;
                 result.used_zone_map_guard = true;
               }
             }
@@ -631,18 +762,13 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
       }
       case Kind::kCheckBool: {
         const auto& lf = result.facts[inst.lhs];
-        f.null_state = lf.null_state;
+        set_null(f, lf.null_state, lf.null_strength);
         f.bool_canonical = FactStrength::kProven;
-        f.int_range = lf.null_state == NullState::kAlwaysNull
-                          ? IntRange::Empty()
-                          : IntRange::Bounded(0, 1);
+        set_bool_range(f);
         f.unchecked = lf.null_state == NullState::kAlwaysNull
-                          ? range_strength[inst.lhs]
+                          ? lf.null_strength
                           : lf.bool_canonical;
-        f.error_state =
-            f.unchecked != FactStrength::kNone
-                ? lf.error_state
-                : JoinErrorState(lf.error_state, ErrorState::kMaySqlError);
+        set_checked_err(f, lf.error_state, lf.error_strength, f.unchecked);
         break;
       }
       case Kind::kUnary: {
@@ -650,56 +776,53 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         const Inst& li = program.code[inst.lhs];
         using enum UnaryOperation;
         if (inst.unary == kIsNull || inst.unary == kIsNotNull) {
-          f.null_state = NullState::kNotNull;
+          set_null(f, NullState::kNotNull, FactStrength::kProven);
           f.bool_canonical = FactStrength::kProven;
           f.int_range = IntRange::Bounded(0, 1);
+          f.range_strength = FactStrength::kProven;
           f.unchecked = FactStrength::kProven;
-          f.error_state = lf.error_state;
+          set_err(f, lf.error_state, lf.error_strength);
         } else if (inst.unary == kIsTrue || inst.unary == kIsNotTrue ||
                    inst.unary == kIsFalse || inst.unary == kIsNotFalse ||
                    inst.unary == kNot) {
-          f.null_state =
-              inst.unary == kNot ? lf.null_state : NullState::kNotNull;
+          if (inst.unary == kNot) {
+            set_null(f, lf.null_state, lf.null_strength);
+          } else {
+            set_null(f, NullState::kNotNull, FactStrength::kProven);
+          }
           f.bool_canonical = FactStrength::kProven;
-          f.int_range = f.null_state == NullState::kAlwaysNull
-                            ? IntRange::Empty()
-                            : IntRange::Bounded(0, 1);
+          set_bool_range(f);
           f.unchecked = LambScalar::Predicate(li) ? FactStrength::kProven
                                                   : lf.bool_canonical;
-          f.error_state =
-              f.unchecked != FactStrength::kNone
-                  ? lf.error_state
-                  : JoinErrorState(lf.error_state, ErrorState::kMaySqlError);
+          set_checked_err(f, lf.error_state, lf.error_strength, f.unchecked);
         } else if (inst.unary == kBitwiseNot) {
-          f.null_state = lf.null_state;
+          set_null(f, lf.null_state, lf.null_strength);
           f.unchecked = FactStrength::kProven;
-          f.error_state = lf.error_state;
+          set_err(f, lf.error_state, lf.error_strength);
           f.int_range =
               lf.int_range.is_empty
                   ? IntRange::Empty()
                   : IntRange::Bounded(~lf.int_range.hi, ~lf.int_range.lo);
-          range_strength[i] = range_strength[inst.lhs];
+          f.range_strength = lf.range_strength;
         } else if (inst.unary == kMinus) {
-          f.null_state = lf.null_state;
+          set_null(f, lf.null_state, lf.null_strength);
           if (inst.type == ValueType::kInt64) {
             const auto checked = IntRange::Neg(lf.int_range);
             f.int_range = IntRange::FromChecked(checked);
-            range_strength[i] = range_strength[inst.lhs];
+            f.range_strength = f.int_range.IsFull() ? FactStrength::kProven
+                                                    : lf.range_strength;
             if (checked.overflow_free) {
-              f.unchecked = range_strength[inst.lhs];
-              f.error_state = lf.error_state;
-            } else {
-              f.error_state =
-                  JoinErrorState(lf.error_state, ErrorState::kMaySqlError);
+              f.unchecked = lf.range_strength;
             }
+            set_checked_err(f, lf.error_state, lf.error_strength, f.unchecked);
           } else if (inst.type == ValueType::kDouble) {
             f.double_range = DoubleRange::Neg(lf.double_range);
-            range_strength[i] = range_strength[inst.lhs];
+            f.range_strength = lf.range_strength;
             f.unchecked = FactStrength::kProven;
-            f.error_state = lf.error_state;
+            set_err(f, lf.error_state, lf.error_strength);
           } else {
-            f.error_state =
-                JoinErrorState(lf.error_state, ErrorState::kMayFatal);
+            set_err(f, JoinErrorState(lf.error_state, ErrorState::kMayFatal),
+                    FactStrength::kNone);
           }
         }
         break;
@@ -709,29 +832,30 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         const auto& rf = result.facts[inst.rhs];
         const Inst& li = program.code[inst.lhs];
         const Inst& ri = program.code[inst.rhs];
-        const ErrorState child_err =
-            JoinErrorState(lf.error_state, rf.error_state);
-        auto strict_null = [&]() noexcept {
-          if (lf.null_state == NullState::kAlwaysNull ||
-              rf.null_state == NullState::kAlwaysNull)
-            return NullState::kAlwaysNull;
-          if (lf.null_state == NullState::kNotNull &&
-              rf.null_state == NullState::kNotNull)
-            return NullState::kNotNull;
-          return NullState::kMayNull;
+        const auto [child_err, child_err_s] =
+            JoinErrorWithStrength(lf.error_state, lf.error_strength,
+                                  rf.error_state, rf.error_strength);
+        auto apply_strict_null = [&]() noexcept {
+          const auto [ns, s] = StrictNullWithStrength(
+              lf.null_state, lf.null_strength, rf.null_state, rf.null_strength);
+          set_null(f, ns, s);
         };
 
         if (LambScalar::IsComparisonPredicate(inst.op)) {
           f.bool_canonical = FactStrength::kProven;
-          f.null_state = LambScalar::IsDistinct(inst.op) ? NullState::kNotNull
-                                                         : strict_null();
-          f.int_range = f.null_state == NullState::kAlwaysNull
-                            ? IntRange::Empty()
-                            : IntRange::Bounded(0, 1);
+          if (LambScalar::IsDistinct(inst.op)) {
+            set_null(f, NullState::kNotNull, FactStrength::kProven);
+          } else {
+            apply_strict_null();
+          }
+          set_bool_range(f);
           f.unchecked =
               meta[i].HasFatal() ? FactStrength::kNone : FactStrength::kProven;
-          f.error_state =
-              meta[i].HasFatal() ? ErrorState::kMayFatal : child_err;
+          if (meta[i].HasFatal()) {
+            set_err(f, ErrorState::kMayFatal, FactStrength::kNone);
+          } else {
+            set_err(f, child_err, child_err_s);
+          }
           if ((inst.op == BinaryOperation::kEquals ||
                inst.op == BinaryOperation::kNotEquals) &&
               LambScalar::SliceInput(li.type) &&
@@ -742,43 +866,24 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           }
         } else if (LambScalar::IsLogical(inst.op)) {
           f.bool_canonical = FactStrength::kProven;
-          if (lf.null_state == NullState::kNotNull &&
-              rf.null_state == NullState::kNotNull) {
-            f.null_state = NullState::kNotNull;
-          } else if (lf.null_state == NullState::kAlwaysNull &&
-                     rf.null_state == NullState::kAlwaysNull) {
-            f.null_state = NullState::kAlwaysNull;
-          } else {
-            f.null_state = NullState::kMayNull;
-          }
-          f.int_range = f.null_state == NullState::kAlwaysNull
-                            ? IntRange::Empty()
-                            : IntRange::Bounded(0, 1);
+          const auto [ns, ns_s] = JoinNullWithStrength(
+              lf.null_state, lf.null_strength, rf.null_state, rf.null_strength);
+          set_null(f, ns, ns_s);
+          set_bool_range(f);
           f.unchecked = FactStrength::kProven;
-          f.error_state = child_err;
-          // E3: under kPermissiveConj, a catchable SQL error on one conjunct
-          // can be masked on lanes where the other conjunct evaluates cleanly
-          // to FALSE/NULL. Fatal errors are never maskable.
-          if (options.regime == ErrorRegime::kPermissiveConj &&
-              inst.op == BinaryOperation::kAnd) {
-            if (lf.error_state == ErrorState::kMaySqlError &&
-                rf.error_state != ErrorState::kMayFatal) {
-              result.facts[inst.lhs].permissive_conj_maskable = true;
-            }
-            if (rf.error_state == ErrorState::kMaySqlError &&
-                lf.error_state != ErrorState::kMayFatal) {
-              result.facts[inst.rhs].permissive_conj_maskable = true;
-            }
-          }
+          set_err(f, child_err, child_err_s);
           // E4: detect `x >= lo && x <= hi` on integer/date/time values.
           if (inst.op == BinaryOperation::kAnd) {
             auto same_value = [&](uint32_t a, uint32_t b) noexcept {
               if (a == b) return true;
               const Inst& ia = program.code[a];
               const Inst& ib = program.code[b];
-              return ia.kind == Kind::kInput && ib.kind == Kind::kInput &&
-                     ia.type == ib.type &&
-                     ia.lhs < options.input_columns.size() &&
+              if (ia.kind != Kind::kInput || ib.kind != Kind::kInput ||
+                  ia.type != ib.type || ia.predicate_result ||
+                  ib.predicate_result)
+                return false;
+              if (ia.lhs == ib.lhs) return true;
+              return ia.lhs < options.input_columns.size() &&
                      ib.lhs < options.input_columns.size() &&
                      options.input_columns[ia.lhs] ==
                          options.input_columns[ib.lhs];
@@ -797,10 +902,8 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           }
         } else if (inst.op == BinaryOperation::kXor) {
           f.bool_canonical = FactStrength::kProven;
-          f.null_state = strict_null();
-          f.int_range = f.null_state == NullState::kAlwaysNull
-                            ? IntRange::Empty()
-                            : IntRange::Bounded(0, 1);
+          apply_strict_null();
+          set_bool_range(f);
           const bool l_ok = LambScalar::Predicate(li) ||
                             lf.bool_canonical != FactStrength::kNone;
           const bool r_ok = LambScalar::Predicate(ri) ||
@@ -813,22 +916,20 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                                         ? FactStrength::kProven
                                         : rf.bool_canonical;
             f.unchecked = MeetFactStrength(ls, rs);
-            f.error_state = child_err;
-          } else {
-            f.error_state = JoinErrorState(child_err, ErrorState::kMaySqlError);
           }
+          set_checked_err(f, child_err, child_err_s, f.unchecked);
         } else if (inst.type == ValueType::kDate &&
                    (inst.op == BinaryOperation::kAdd ||
                     inst.op == BinaryOperation::kSubtract)) {
-          f.null_state = strict_null();
+          apply_strict_null();
           const auto checked = inst.op == BinaryOperation::kAdd
                                    ? IntRange::Add(lf.int_range, rf.int_range)
                                    : IntRange::Sub(lf.int_range, rf.int_range);
           f.int_range = IntRange::FromChecked(checked);
           const FactStrength s = BinaryEmptyAwareStrength(
-              lf.int_range.is_empty, range_strength[inst.lhs],
-              rf.int_range.is_empty, range_strength[inst.rhs]);
-          range_strength[i] = s;
+              lf.int_range.is_empty, lf.range_strength, rf.int_range.is_empty,
+              rf.range_strength);
+          f.range_strength = f.int_range.IsFull() ? FactStrength::kProven : s;
           // Preserve `outside` DATE error detection unless both i64 overflow
           // AND [kDateMinDays, kDateMaxDays] bounds are proven/guarded.
           if (checked.overflow_free &&
@@ -836,10 +937,8 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
             f.unchecked = s;
             f.date_range_check_free = s;
             f.date_clamp_redundant = s;
-            f.error_state = child_err;
-          } else {
-            f.error_state = JoinErrorState(child_err, ErrorState::kMaySqlError);
           }
+          set_checked_err(f, child_err, child_err_s, f.unchecked);
         } else if (inst.type == ValueType::kInt64 && IsIntegerLike(li.type) &&
                    IsIntegerLike(ri.type) &&
                    (inst.op == BinaryOperation::kAdd ||
@@ -848,19 +947,19 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                     inst.op == BinaryOperation::kModulo ||
                     inst.op == BinaryOperation::kShiftLeft ||
                     inst.op == BinaryOperation::kShiftRight)) {
-          f.null_state = strict_null();
+          apply_strict_null();
           if (inst.op == BinaryOperation::kShiftLeft ||
               inst.op == BinaryOperation::kShiftRight) {
             if (auto rv = Int64ImmValue(program, inst.rhs);
                 rv && *rv >= 0 && *rv < 64) {
               f.unchecked = FactStrength::kProven;
-              f.error_state = child_err;
+              set_err(f, child_err, child_err_s);
               add_const_spec(static_cast<uint32_t>(i),
                              ConstSpecializeHint::Kind::kShiftWidth,
                              static_cast<uint64_t>(*rv));
             } else {
-              f.error_state =
-                  JoinErrorState(child_err, ErrorState::kMaySqlError);
+              set_err(f, JoinErrorState(child_err, ErrorState::kMaySqlError),
+                      FactStrength::kNone);
             }
             break;
           }
@@ -876,15 +975,13 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           }
           f.int_range = IntRange::FromChecked(checked);
           const FactStrength s = BinaryEmptyAwareStrength(
-              lf.int_range.is_empty, range_strength[inst.lhs],
-              rf.int_range.is_empty, range_strength[inst.rhs]);
-          range_strength[i] = s;
+              lf.int_range.is_empty, lf.range_strength, rf.int_range.is_empty,
+              rf.range_strength);
+          f.range_strength = f.int_range.IsFull() ? FactStrength::kProven : s;
           if (checked.overflow_free) {
             f.unchecked = s;
-            f.error_state = child_err;
-          } else {
-            f.error_state = JoinErrorState(child_err, ErrorState::kMaySqlError);
           }
+          set_checked_err(f, child_err, child_err_s, f.unchecked);
           if (li.type == ValueType::kInt64 && ri.type == ValueType::kInt64) {
             if (inst.op == BinaryOperation::kMultiply) {
               if (auto rv = Int64ImmValue(program, inst.rhs))
@@ -908,7 +1005,7 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                     inst.op == BinaryOperation::kSubtract ||
                     inst.op == BinaryOperation::kMultiply ||
                     inst.op == BinaryOperation::kDivide)) {
-          f.null_state = strict_null();
+          apply_strict_null();
           const DoubleRange lr = li.type == ValueType::kDouble
                                      ? lf.double_range
                                      : DoubleRange::FromIntRange(lf.int_range);
@@ -926,34 +1023,36 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
             checked = DoubleRange::Div(lr, rr);
           }
           f.double_range = DoubleRange::FromChecked(checked);
-          const FactStrength s =
-              BinaryEmptyAwareStrength(lr.is_empty, range_strength[inst.lhs],
-                                       rr.is_empty, range_strength[inst.rhs]);
-          range_strength[i] = s;
+          const FactStrength s = BinaryEmptyAwareStrength(
+              lr.is_empty, lf.range_strength, rr.is_empty, rf.range_strength);
+          f.range_strength =
+              f.double_range == DoubleRange::Full() ? FactStrength::kProven : s;
           if (checked.overflow_free) {
             f.unchecked = s;
-            f.error_state = child_err;
-          } else {
-            f.error_state = JoinErrorState(child_err, ErrorState::kMaySqlError);
           }
+          set_checked_err(f, child_err, child_err_s, f.unchecked);
         } else {
-          f.null_state = strict_null();
-          f.error_state =
-              meta[i].HasFatal()
-                  ? ErrorState::kMayFatal
-                  : JoinErrorState(child_err, ErrorState::kMaySqlError);
+          apply_strict_null();
+          set_err(f,
+                  meta[i].HasFatal()
+                      ? ErrorState::kMayFatal
+                      : JoinErrorState(child_err, ErrorState::kMaySqlError),
+                  FactStrength::kNone);
         }
         break;
       }
       case Kind::kCallBuiltin: {
         ErrorState child_err = ErrorState::kNever;
+        FactStrength child_err_s = FactStrength::kProven;
         for (uint8_t a = 0; a < inst.arity; ++a) {
-          child_err = JoinErrorState(
-              child_err, result.facts[program.CallArg(i, a)].error_state);
+          const auto& af = result.facts[program.CallArg(i, a)];
+          std::tie(child_err, child_err_s) = JoinErrorWithStrength(
+              child_err, child_err_s, af.error_state, af.error_strength);
         }
         if (LambScalar::Predicate(inst)) {
           f.bool_canonical = FactStrength::kProven;
           f.int_range = IntRange::Bounded(0, 1);
+          f.range_strength = FactStrength::kProven;
         }
         using enum ScalarFunctionId;
         const bool is_safe_arith =
@@ -963,31 +1062,45 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         if (is_safe_arith && !meta[i].HasFatal()) {
           f.error_suppressed = true;
           f.unchecked = FactStrength::kProven;
-          f.error_state = child_err;
+          set_err(f, child_err, child_err_s);
           ++result.stats.errors_suppressed;
+          break;
+        }
+        if (inst.builtin == kBitCount && inst.arity == 1 &&
+            inst.type == ValueType::kInt64 &&
+            program.code[inst.lhs].type == ValueType::kInt64) {
+          const auto& lf = result.facts[inst.lhs];
+          set_null(f, lf.null_state, lf.null_strength);
+          if (lf.null_state == NullState::kAlwaysNull) {
+            f.int_range = IntRange::Empty();
+            f.range_strength = lf.null_strength;
+          } else {
+            f.int_range = IntRange::Bounded(0, 64);
+            f.range_strength = FactStrength::kProven;
+          }
+          f.unchecked = FactStrength::kProven;
+          set_err(f, child_err, child_err_s);
           break;
         }
         if (inst.builtin == kAbs && inst.arity == 1) {
           const auto& lf = result.facts[inst.lhs];
-          f.null_state = lf.null_state;
+          set_null(f, lf.null_state, lf.null_strength);
           if (inst.type == ValueType::kInt64) {
             const auto checked = IntRange::Abs(lf.int_range);
             f.int_range = IntRange::FromChecked(checked);
-            range_strength[i] = range_strength[inst.lhs];
+            f.range_strength = f.int_range.IsFull() ? FactStrength::kProven
+                                                    : lf.range_strength;
             if (checked.overflow_free) {
-              f.unchecked = range_strength[inst.lhs];
-              f.error_state = child_err;
-            } else {
-              f.error_state =
-                  JoinErrorState(child_err, ErrorState::kMaySqlError);
+              f.unchecked = lf.range_strength;
             }
+            set_checked_err(f, child_err, child_err_s, f.unchecked);
             break;
           }
           if (inst.type == ValueType::kDouble) {
             f.double_range = DoubleRange::Abs(lf.double_range);
-            range_strength[i] = range_strength[inst.lhs];
+            f.range_strength = lf.range_strength;
             f.unchecked = FactStrength::kProven;
-            f.error_state = child_err;
+            set_err(f, child_err, child_err_s);
             break;
           }
         }
@@ -995,27 +1108,21 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
             inst.type == ValueType::kInt64) {
           const auto& lf = result.facts[inst.lhs];
           const auto& rf = result.facts[inst.rhs];
-          if (lf.null_state == NullState::kAlwaysNull ||
-              rf.null_state == NullState::kAlwaysNull) {
-            f.null_state = NullState::kAlwaysNull;
-          } else if (lf.null_state == NullState::kNotNull &&
-                     rf.null_state == NullState::kNotNull) {
-            f.null_state = NullState::kNotNull;
-          }
+          const auto [ns, ns_s] = StrictNullWithStrength(
+              lf.null_state, lf.null_strength, rf.null_state, rf.null_strength);
+          set_null(f, ns, ns_s);
           const auto checked = inst.builtin == kDiv
                                    ? IntRange::Div(lf.int_range, rf.int_range)
                                    : IntRange::Mod(lf.int_range, rf.int_range);
           f.int_range = IntRange::FromChecked(checked);
           const FactStrength s = BinaryEmptyAwareStrength(
-              lf.int_range.is_empty, range_strength[inst.lhs],
-              rf.int_range.is_empty, range_strength[inst.rhs]);
-          range_strength[i] = s;
+              lf.int_range.is_empty, lf.range_strength, rf.int_range.is_empty,
+              rf.range_strength);
+          f.range_strength = f.int_range.IsFull() ? FactStrength::kProven : s;
           if (checked.overflow_free) {
             f.unchecked = s;
-            f.error_state = child_err;
-          } else {
-            f.error_state = JoinErrorState(child_err, ErrorState::kMaySqlError);
           }
+          set_checked_err(f, child_err, child_err_s, f.unchecked);
           if (auto rv = Int64ImmValue(program, inst.rhs)) {
             f.pow2_shift = PositivePow2Shift(*rv);
           }
@@ -1027,39 +1134,44 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           if (auto rv = Int64ImmValue(program, inst.rhs);
               rv && *rv >= 0 && *rv < 64) {
             f.unchecked = FactStrength::kProven;
-            f.error_state = child_err;
+            set_err(f, child_err, child_err_s);
             add_const_spec(static_cast<uint32_t>(i),
                            ConstSpecializeHint::Kind::kShiftWidth,
                            static_cast<uint64_t>(*rv));
           } else {
-            f.error_state = JoinErrorState(child_err, ErrorState::kMaySqlError);
+            set_err(f, JoinErrorState(child_err, ErrorState::kMaySqlError),
+                    FactStrength::kNone);
           }
           break;
         }
         if (meta[i].HasFatal()) {
-          f.error_state = ErrorState::kMayFatal;
+          set_err(f, ErrorState::kMayFatal, FactStrength::kNone);
         } else if (!meta[i].MayError()) {
           f.unchecked = FactStrength::kProven;
-          f.error_state = child_err;
+          set_err(f, child_err, child_err_s);
         } else {
-          f.error_state = JoinErrorState(child_err, ErrorState::kMaySqlError);
+          set_err(f, JoinErrorState(child_err, ErrorState::kMaySqlError),
+                  FactStrength::kNone);
         }
         break;
       }
       case Kind::kIsError: {
         const auto& lf = result.facts[inst.lhs];
-        f.null_state = NullState::kNotNull;
+        set_null(f, NullState::kNotNull, FactStrength::kProven);
         f.bool_canonical = FactStrength::kProven;
         f.int_range = IntRange::Bounded(0, 1);
+        f.range_strength = FactStrength::kProven;
         f.unchecked = FactStrength::kProven;
         if (lf.error_state == ErrorState::kMaySqlError) {
           f.error_suppressed = true;
           ++result.stats.errors_suppressed;
         }
-        // Fatal errors are never caught by ISERROR.
-        f.error_state = lf.error_state == ErrorState::kMayFatal
-                            ? ErrorState::kMayFatal
-                            : ErrorState::kNever;
+        // Fatal errors are never caught by ISERROR; catchable SQL errors are
+        // suppressed statically (kProven).
+        set_err(f,
+                lf.error_state == ErrorState::kMayFatal ? ErrorState::kMayFatal
+                                                        : ErrorState::kNever,
+                FactStrength::kProven);
         break;
       }
       case Kind::kNullIfError: {
@@ -1070,17 +1182,21 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         f.bool_canonical = lf.bool_canonical;
         f.date_range_check_free = lf.date_range_check_free;
         f.date_clamp_redundant = lf.date_clamp_redundant;
-        range_strength[i] = range_strength[inst.lhs];
-        f.null_state = lf.error_state == ErrorState::kNever
-                           ? lf.null_state
-                           : NullState::kMayNull;
+        f.range_strength = lf.range_strength;
+        if (lf.error_state == ErrorState::kNever) {
+          set_null(f, lf.null_state,
+                   MeetFactStrength(lf.null_strength, lf.error_strength));
+        } else {
+          set_null(f, NullState::kMayNull, FactStrength::kNone);
+        }
         if (lf.error_state == ErrorState::kMaySqlError) {
           f.error_suppressed = true;
           ++result.stats.errors_suppressed;
         }
-        f.error_state = lf.error_state == ErrorState::kMayFatal
-                            ? ErrorState::kMayFatal
-                            : ErrorState::kNever;
+        set_err(f,
+                lf.error_state == ErrorState::kMayFatal ? ErrorState::kMayFatal
+                                                        : ErrorState::kNever,
+                FactStrength::kProven);
         break;
       }
       case Kind::kIfError: {
@@ -1088,29 +1204,45 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         const auto& rf = result.facts[inst.rhs];
         f.unchecked = FactStrength::kProven;
         if (lf.error_state == ErrorState::kNever) {
-          f.null_state = lf.null_state;
+          // Dropping the recovery arm depends on `lf.error_strength`; meet it
+          // into every narrowed fact so a guarded proof cannot be laundered to
+          // kProven.
+          const FactStrength guard_s = lf.error_strength;
+          set_null(f, lf.null_state,
+                   MeetFactStrength(lf.null_strength, guard_s));
           f.int_range = lf.int_range;
           f.double_range = lf.double_range;
-          f.bool_canonical = lf.bool_canonical;
-          f.date_clamp_redundant = lf.date_clamp_redundant;
-          range_strength[i] = range_strength[inst.lhs];
-          f.error_state = ErrorState::kNever;
+          f.bool_canonical = MeetFactStrength(lf.bool_canonical, guard_s);
+          f.date_clamp_redundant =
+              MeetFactStrength(lf.date_clamp_redundant, guard_s);
+          f.range_strength = MeetFactStrength(lf.range_strength, guard_s);
+          // Keep `error_state != kMayFatal` strictly kProven so downstream
+          // kIsError/kNullIfError/kIfError cannot launder a guarded-away fatal
+          // recovery arm into (kNever, kProven).
+          if (guard_s != FactStrength::kProven &&
+              rf.error_state == ErrorState::kMayFatal) {
+            set_err(f, ErrorState::kMayFatal, FactStrength::kNone);
+          } else {
+            set_err(f, ErrorState::kNever, guard_s);
+          }
         } else {
-          f.null_state = JoinNullState(lf.null_state, rf.null_state);
+          const auto [ns, ns_s] = JoinNullWithStrength(
+              lf.null_state, lf.null_strength, rf.null_state, rf.null_strength);
+          set_null(f, ns, ns_s);
           f.int_range = IntRange::Union(lf.int_range, rf.int_range);
           f.double_range = DoubleRange::Union(lf.double_range, rf.double_range);
           f.bool_canonical =
               MeetFactStrength(lf.bool_canonical, rf.bool_canonical);
           f.date_clamp_redundant = MeetFactStrength(lf.date_clamp_redundant,
                                                     rf.date_clamp_redundant);
-          range_strength[i] = MeetFactStrength(range_strength[inst.lhs],
-                                               range_strength[inst.rhs]);
+          f.range_strength =
+              MeetFactStrength(lf.range_strength, rf.range_strength);
           if (lf.error_state == ErrorState::kMaySqlError) {
             f.error_suppressed = true;
             ++result.stats.errors_suppressed;
-            f.error_state = rf.error_state;
+            set_err(f, rf.error_state, rf.error_strength);
           } else {
-            f.error_state = ErrorState::kMayFatal;
+            set_err(f, ErrorState::kMayFatal, FactStrength::kNone);
           }
         }
         break;
@@ -1120,14 +1252,15 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         if (!meta[i].HasFatal()) {
           f.error_suppressed = true;
           f.unchecked = FactStrength::kProven;
-          f.error_state = lf.error_state;
+          set_err(f, lf.error_state, lf.error_strength);
           ++result.stats.errors_suppressed;
         } else {
-          f.error_state = ErrorState::kMayFatal;
+          set_err(f, ErrorState::kMayFatal, FactStrength::kNone);
         }
         if (inst.predicate_result) {
           f.bool_canonical = FactStrength::kProven;
           f.int_range = IntRange::Bounded(0, 1);
+          f.range_strength = FactStrength::kProven;
         }
         break;
       }
@@ -1135,47 +1268,44 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
       case Kind::kPromoteNumeric: {
         const auto& lf = result.facts[inst.lhs];
         const Inst& li = program.code[inst.lhs];
-        f.null_state = lf.null_state;
+        set_null(f, lf.null_state, lf.null_strength);
         if (meta[i].HasFatal()) {
-          f.error_state = ErrorState::kMayFatal;
+          set_err(f, ErrorState::kMayFatal, FactStrength::kNone);
         } else if (li.type == ValueType::kDate &&
                    inst.type == ValueType::kInt64) {
           f.int_range = lf.int_range;
-          range_strength[i] = range_strength[inst.lhs];
+          f.range_strength = lf.range_strength;
           f.unchecked = FactStrength::kProven;
-          f.error_state = lf.error_state;
+          set_err(f, lf.error_state, lf.error_strength);
         } else if (li.type == ValueType::kInt64 &&
                    inst.type == ValueType::kDouble) {
           f.double_range = DoubleRange::FromIntRange(lf.int_range);
-          range_strength[i] = range_strength[inst.lhs];
+          f.range_strength = lf.range_strength;
           f.unchecked = FactStrength::kProven;
-          f.error_state = lf.error_state;
+          set_err(f, lf.error_state, lf.error_strength);
         } else if (li.type == ValueType::kInt64 &&
                    inst.type == ValueType::kDate && !inst.predicate_result) {
           f.int_range = lf.int_range;
-          range_strength[i] = range_strength[inst.lhs];
-          if (lf.int_range.Within(kDateMinDays, kDateMaxDays)) {
-            f.unchecked = range_strength[inst.lhs];
-            f.date_range_check_free = range_strength[inst.lhs];
-            f.date_clamp_redundant = range_strength[inst.lhs];
-            f.error_state = lf.error_state;
-          } else {
-            f.error_state =
-                JoinErrorState(lf.error_state, ErrorState::kMaySqlError);
+          f.range_strength = lf.range_strength;
+          if (lf.int_range.Within(kCastDateMinDays, kDateMaxDays)) {
+            f.unchecked = lf.range_strength;
+            f.date_range_check_free = lf.range_strength;
+            f.date_clamp_redundant = lf.range_strength;
           }
+          set_checked_err(f, lf.error_state, lf.error_strength, f.unchecked);
         } else if (inst.predicate_result) {
           f.bool_canonical = FactStrength::kProven;
-          f.int_range = IntRange::Bounded(0, 1);
+          set_bool_range(f);
           f.unchecked = FactStrength::kProven;
-          f.error_state = lf.error_state;
+          set_err(f, lf.error_state, lf.error_strength);
         } else if (LambScalar::Predicate(li) &&
                    inst.type == ValueType::kInt64) {
-          f.int_range = IntRange::Bounded(0, 1);
+          set_bool_range(f);
           f.unchecked = FactStrength::kProven;
-          f.error_state = lf.error_state;
+          set_err(f, lf.error_state, lf.error_strength);
         } else {
-          f.error_state =
-              JoinErrorState(lf.error_state, ErrorState::kMaySqlError);
+          set_err(f, JoinErrorState(lf.error_state, ErrorState::kMaySqlError),
+                  FactStrength::kNone);
         }
         break;
       }
@@ -1185,18 +1315,24 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         const uint32_t ei = program.SelectElse(i);
         const auto& tf = result.facts[ti];
         const auto& ef = result.facts[ei];
-        f.null_state = JoinNullState(tf.null_state, ef.null_state);
+        const auto [ns, ns_s] = JoinNullWithStrength(
+            tf.null_state, tf.null_strength, ef.null_state, ef.null_strength);
+        set_null(f, ns, ns_s);
         f.int_range = IntRange::Union(tf.int_range, ef.int_range);
         f.double_range = DoubleRange::Union(tf.double_range, ef.double_range);
         f.bool_canonical =
             MeetFactStrength(tf.bool_canonical, ef.bool_canonical);
         f.date_clamp_redundant =
             MeetFactStrength(tf.date_clamp_redundant, ef.date_clamp_redundant);
-        range_strength[i] =
-            MeetFactStrength(range_strength[ti], range_strength[ei]);
+        f.range_strength =
+            MeetFactStrength(tf.range_strength, ef.range_strength);
         f.unchecked = FactStrength::kProven;
-        f.error_state = JoinErrorState(
-            cf.error_state, JoinErrorState(tf.error_state, ef.error_state));
+        const auto [arm_e, arm_es] =
+            JoinErrorWithStrength(tf.error_state, tf.error_strength,
+                                  ef.error_state, ef.error_strength);
+        const auto [all_e, all_es] = JoinErrorWithStrength(
+            cf.error_state, cf.error_strength, arm_e, arm_es);
+        set_err(f, all_e, all_es);
         break;
       }
       case Kind::kCoalesce: {
@@ -1204,61 +1340,91 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         const auto& rf = result.facts[inst.rhs];
         f.unchecked = FactStrength::kProven;
         if (lf.null_state == NullState::kNotNull) {
-          f.null_state = NullState::kNotNull;
+          // Dropping the fallback arm depends on `lf.null_strength`; meet it
+          // into every narrowed fact to prevent kGuarded -> kProven laundering.
+          const FactStrength guard_s = lf.null_strength;
+          set_null(f, NullState::kNotNull, guard_s);
           f.int_range = lf.int_range;
           f.double_range = lf.double_range;
-          f.bool_canonical = lf.bool_canonical;
-          f.date_clamp_redundant = lf.date_clamp_redundant;
-          range_strength[i] = range_strength[inst.lhs];
-          f.error_state = lf.error_state;
+          f.bool_canonical = MeetFactStrength(lf.bool_canonical, guard_s);
+          f.date_clamp_redundant =
+              MeetFactStrength(lf.date_clamp_redundant, guard_s);
+          f.range_strength = MeetFactStrength(lf.range_strength, guard_s);
+          // Keep `error_state != kMayFatal` strictly kProven so downstream
+          // kIsError/kNullIfError/kIfError cannot launder a guarded-away fatal
+          // fallback arm into (kNever, kProven).
+          if (guard_s != FactStrength::kProven &&
+              rf.error_state == ErrorState::kMayFatal) {
+            set_err(f, ErrorState::kMayFatal, FactStrength::kNone);
+          } else {
+            set_err(f, lf.error_state,
+                    MeetFactStrength(lf.error_strength, guard_s));
+          }
         } else {
-          f.null_state = rf.null_state == NullState::kNotNull
-                             ? NullState::kNotNull
-                             : JoinNullState(lf.null_state, rf.null_state);
+          if (rf.null_state == NullState::kNotNull) {
+            set_null(f, NullState::kNotNull, rf.null_strength);
+          } else {
+            const auto [ns, ns_s] =
+                JoinNullWithStrength(lf.null_state, lf.null_strength,
+                                     rf.null_state, rf.null_strength);
+            set_null(f, ns, ns_s);
+          }
           f.int_range = IntRange::Union(lf.int_range, rf.int_range);
           f.double_range = DoubleRange::Union(lf.double_range, rf.double_range);
           f.bool_canonical =
               MeetFactStrength(lf.bool_canonical, rf.bool_canonical);
           f.date_clamp_redundant = MeetFactStrength(lf.date_clamp_redundant,
                                                     rf.date_clamp_redundant);
-          range_strength[i] = MeetFactStrength(range_strength[inst.lhs],
-                                               range_strength[inst.rhs]);
-          f.error_state = JoinErrorState(lf.error_state, rf.error_state);
+          f.range_strength =
+              MeetFactStrength(lf.range_strength, rf.range_strength);
+          const auto [ce, ces] =
+              JoinErrorWithStrength(lf.error_state, lf.error_strength,
+                                    rf.error_state, rf.error_strength);
+          set_err(f, ce, ces);
         }
         break;
       }
       case Kind::kNullIf: {
         const auto& lf = result.facts[inst.lhs];
         const auto& rf = result.facts[inst.rhs];
-        f.null_state = lf.null_state == NullState::kAlwaysNull
-                           ? NullState::kAlwaysNull
-                           : NullState::kMayNull;
+        if (lf.null_state == NullState::kAlwaysNull) {
+          set_null(f, NullState::kAlwaysNull, lf.null_strength);
+        } else {
+          set_null(f, NullState::kMayNull, FactStrength::kNone);
+        }
         f.int_range = lf.int_range;
         f.double_range = lf.double_range;
         f.bool_canonical = lf.bool_canonical;
         f.date_clamp_redundant = lf.date_clamp_redundant;
-        range_strength[i] = range_strength[inst.lhs];
+        f.range_strength = lf.range_strength;
         f.unchecked =
             meta[i].HasFatal() ? FactStrength::kNone : FactStrength::kProven;
-        f.error_state = meta[i].HasFatal()
-                            ? ErrorState::kMayFatal
-                            : JoinErrorState(lf.error_state, rf.error_state);
+        if (meta[i].HasFatal()) {
+          set_err(f, ErrorState::kMayFatal, FactStrength::kNone);
+        } else {
+          const auto [ce, ces] =
+              JoinErrorWithStrength(lf.error_state, lf.error_strength,
+                                    rf.error_state, rf.error_strength);
+          set_err(f, ce, ces);
+        }
         break;
       }
       case Kind::kEmptyIn: {
         const auto& lf = result.facts[inst.lhs];
-        f.null_state = NullState::kNotNull;
+        set_null(f, NullState::kNotNull, FactStrength::kProven);
         f.bool_canonical = FactStrength::kProven;
         f.int_range = IntRange::Singleton(0);
+        f.range_strength = FactStrength::kProven;
         f.unchecked = FactStrength::kProven;
-        f.error_state = lf.error_state;
+        set_err(f, lf.error_state, lf.error_strength);
         break;
       }
       case Kind::kInSet: {
         f.bool_canonical = FactStrength::kProven;
         f.int_range = IntRange::Bounded(0, 1);
+        f.range_strength = FactStrength::kProven;
         f.unchecked = FactStrength::kNone;
-        f.error_state = ErrorState::kMayFatal;
+        set_err(f, ErrorState::kMayFatal, FactStrength::kNone);
         break;
       }
     }
@@ -1370,6 +1536,43 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                                  needs_3vl[child] = 1;
                                });
         break;
+    }
+  }
+
+  // E3: under kPermissiveConj, a catchable SQL error on a single-use conjunct
+  // of a `true_only` AND may be masked on lanes where its non-fatal sibling is
+  // FALSE/NULL. Never mark non-`true_only` ANDs (where NULL vs FALSE/error is
+  // observable) or shared DAG nodes consumed elsewhere.
+  if (options.regime == ErrorRegime::kPermissiveConj) {
+    std::vector<uint32_t> live_uses(n, 0);
+    if (program.outputs.empty()) {
+      ++live_uses[n - 1];
+    } else {
+      for (const uint32_t root : program.outputs) ++live_uses[root];
+    }
+    for (size_t i = 0; i < n; ++i) {
+      if (!meta[i].IsLive()) continue;
+      program.ForEachOperand(
+          static_cast<uint32_t>(i),
+          [&](uint32_t child, LambScalar::Mask) { ++live_uses[child]; });
+    }
+    for (size_t i = 0; i < n; ++i) {
+      if (!meta[i].IsLive() || !result.facts[i].true_only) continue;
+      const Inst& inst = program.code[i];
+      if (inst.kind != Kind::kBinary || inst.op != BinaryOperation::kAnd)
+        continue;
+      const auto& lf = result.facts[inst.lhs];
+      const auto& rf = result.facts[inst.rhs];
+      if (live_uses[inst.lhs] == 1 &&
+          lf.error_state == ErrorState::kMaySqlError &&
+          rf.error_state != ErrorState::kMayFatal) {
+        result.facts[inst.lhs].permissive_conj_maskable = true;
+      }
+      if (live_uses[inst.rhs] == 1 &&
+          rf.error_state == ErrorState::kMaySqlError &&
+          lf.error_state != ErrorState::kMayFatal) {
+        result.facts[inst.rhs].permissive_conj_maskable = true;
+      }
     }
   }
 
@@ -1694,11 +1897,12 @@ StatusOr<std::optional<int64_t>> FinalizeAffineSum(
 }
 
 std::optional<ConditionalAggMask> TryExtractConditionalAggMask(
-    const LambScalar& program, bool is_count_agg) {
+    const LambScalar& program, ConditionalAggKind agg_kind) {
   if (!program.Valid() || !program.outputs.empty()) return std::nullopt;
   const uint32_t root = static_cast<uint32_t>(program.code.size() - 1);
   const Inst& inst = program.code[root];
-  if (LambScalar::Predicate(inst)) {
+  if (agg_kind == ConditionalAggKind::kCountIf) {
+    if (!LambScalar::Predicate(inst)) return std::nullopt;
     return ConditionalAggMask{
         .pred_id = root,
         .value_id = 0,
@@ -1708,7 +1912,10 @@ std::optional<ConditionalAggMask> TryExtractConditionalAggMask(
         .empty_is_zero = true,
     };
   }
-  if (inst.kind != Kind::kSelect) return std::nullopt;
+  // Bare predicates are invalid here: COUNT(p) also counts FALSE, and SUM(p)
+  // is not COUNTIF (and returns NULL on empty groups).
+  if (LambScalar::Predicate(inst) || inst.kind != Kind::kSelect)
+    return std::nullopt;
   const uint32_t pred_id = inst.lhs;
   if (!LambScalar::Predicate(program.code[pred_id])) return std::nullopt;
   const uint32_t then_id = program.SelectThen(root);
@@ -1719,13 +1926,16 @@ std::optional<ConditionalAggMask> TryExtractConditionalAggMask(
     else_is_zero = false;
   } else if (else_inst.kind == Kind::kImm &&
              else_inst.type == ValueType::kInt64 &&
+             !LambScalar::Predicate(else_inst) &&
              program.imm_words[else_inst.lhs] == 0) {
     else_is_zero = true;
   } else {
     return std::nullopt;
   }
   const Inst& then_inst = program.code[then_id];
+  const bool is_count_agg = agg_kind == ConditionalAggKind::kCount;
   if (then_inst.kind == Kind::kImm && then_inst.type == ValueType::kInt64 &&
+      !LambScalar::Predicate(then_inst) &&
       program.imm_words[then_inst.lhs] == 1) {
     if (is_count_agg) {
       // COUNT(CASE WHEN p THEN 1 ELSE 0 END) counts 0s too.
@@ -2141,77 +2351,108 @@ std::vector<FusionSpan> PlanMaximalFusion(
 
 namespace {
 
-[[nodiscard]] bool IsPureCommutableSubtree(const LambScalar& program,
-                                           std::span<const InstMeta> meta,
-                                           uint32_t id, uint32_t root_mask) {
-  if (id >= program.code.size() || program.MaskOf(id) != root_mask)
-    return false;
-  if (meta[id].MayError() || meta[id].HasFatal()) return false;
-  bool ok = true;
-  program.ForEachOperand(id, [&](uint32_t child, LambScalar::Mask) {
-    if (ok && !IsPureCommutableSubtree(program, meta, child, root_mask))
-      ok = false;
-  });
-  return ok;
+// O(N) forward topological tables for S1/S2 so shared diamond DAGs never
+// trigger exponential recursion.
+[[nodiscard]] std::vector<uint8_t> ComputePureCommutableTable(
+    const LambScalar& program, std::span<const InstMeta> meta,
+    uint32_t root_mask) {
+  const size_t n = program.code.size();
+  std::vector<uint8_t> pure(n, 0);
+  for (size_t i = 0; i < n; ++i) {
+    if (program.MaskOf(i) != root_mask || meta[i].MayError() ||
+        meta[i].HasFatal()) {
+      continue;
+    }
+    uint8_t ok = 1;
+    program.ForEachOperand(static_cast<uint32_t>(i),
+                           [&](uint32_t child, LambScalar::Mask) {
+                             ok = static_cast<uint8_t>(ok & pure[child]);
+                           });
+    pure[i] = ok;
+  }
+  return pure;
 }
 
-[[nodiscard]] double EstimateConjunctCost(const LambScalar& program,
-                                          uint32_t id) {
-  const Inst& inst = program.code[id];
-  if (inst.kind == Kind::kInput) {
-    return LambScalar::SliceInput(inst.type) || inst.type == ValueType::kNumeric
-               ? 8.0
-               : 1.0;
+[[nodiscard]] std::vector<double> ComputeConjunctCostTable(
+    const LambScalar& program) {
+  constexpr double kMaxCost = 1e12;
+  const size_t n = program.code.size();
+  std::vector<double> costs(n, 0.0);
+  for (size_t i = 0; i < n; ++i) {
+    const Inst& inst = program.code[i];
+    if (inst.kind == Kind::kInput) {
+      costs[i] =
+          LambScalar::SliceInput(inst.type) || inst.type == ValueType::kNumeric
+              ? 8.0
+              : 1.0;
+      continue;
+    }
+    double cost = 1.0;
+    if (inst.kind == Kind::kCallBuiltin) {
+      cost = program.IsInlineBuiltin(i) ? 3.0 : 25.0;
+    } else if (inst.kind == Kind::kInSet || inst.type == ValueType::kNumeric ||
+               (inst.kind == Kind::kBinary &&
+                LambScalar::SliceInput(program.code[inst.lhs].type))) {
+      cost = 16.0;
+    }
+    program.ForEachOperand(static_cast<uint32_t>(i),
+                           [&](uint32_t child, LambScalar::Mask) {
+                             cost = std::min(kMaxCost, cost + costs[child]);
+                           });
+    costs[i] = cost;
   }
-  double cost = 1.0;
-  if (inst.kind == Kind::kCallBuiltin) {
-    cost = program.IsInlineBuiltin(id) ? 3.0 : 25.0;
-  } else if (inst.kind == Kind::kInSet || inst.type == ValueType::kNumeric ||
-             (inst.kind == Kind::kBinary &&
-              LambScalar::SliceInput(program.code[inst.lhs].type))) {
-    cost = 16.0;
-  }
-  program.ForEachOperand(id, [&](uint32_t child, LambScalar::Mask) {
-    cost += EstimateConjunctCost(program, child);
-  });
-  return cost;
+  return costs;
 }
 
 void CollectAndConjuncts(const LambScalar& program,
-                         std::span<const InstMeta> meta, uint32_t id,
+                         std::span<const uint8_t> pure, uint32_t root_id,
                          uint32_t root_mask, std::vector<uint32_t>& out) {
-  const Inst& inst = program.code[id];
-  if (inst.kind == Kind::kBinary && inst.op == BinaryOperation::kAnd &&
-      program.MaskOf(id) == root_mask &&
-      IsPureCommutableSubtree(program, meta, id, root_mask)) {
-    CollectAndConjuncts(program, meta, inst.lhs, root_mask, out);
-    CollectAndConjuncts(program, meta, inst.rhs, root_mask, out);
-    return;
+  std::vector<uint8_t> visited(program.code.size(), 0);
+  std::vector<uint32_t> stack;
+  stack.push_back(root_id);
+  while (!stack.empty()) {
+    const uint32_t id = stack.back();
+    stack.pop_back();
+    if (visited[id] != 0) continue;
+    visited[id] = 1;
+    const Inst& inst = program.code[id];
+    if (inst.kind == Kind::kBinary && inst.op == BinaryOperation::kAnd &&
+        program.MaskOf(id) == root_mask && pure[id] != 0) {
+      // Push RHS first so LHS is emitted first (preserves original order).
+      stack.push_back(inst.rhs);
+      stack.push_back(inst.lhs);
+      continue;
+    }
+    out.push_back(id);
   }
-  out.push_back(id);
 }
 
-[[nodiscard]] bool IsCheapFixedPredicate(const LambScalar& program,
-                                         const StageOptResult& analysis,
-                                         uint32_t id) {
-  const Inst& inst = program.code[id];
-  if (id >= analysis.facts.size() ||
-      analysis.facts[id].error_state != ErrorState::kNever)
-    return false;
-  if (inst.kind == Kind::kCallBuiltin || inst.kind == Kind::kInSet ||
-      inst.type == ValueType::kNumeric)
-    return false;
-  if (inst.kind == Kind::kBinary &&
-      (LambScalar::SliceInput(program.code[inst.lhs].type) ||
-       LambScalar::SliceInput(program.code[inst.rhs].type) ||
-       program.code[inst.lhs].type == ValueType::kNumeric ||
-       program.code[inst.rhs].type == ValueType::kNumeric))
-    return false;
-  bool ok = true;
-  program.ForEachOperand(id, [&](uint32_t child, LambScalar::Mask) {
-    if (ok && !IsCheapFixedPredicate(program, analysis, child)) ok = false;
-  });
-  return ok;
+[[nodiscard]] std::vector<uint8_t> ComputeCheapFixedPredicateTable(
+    const LambScalar& program, const StageOptResult& analysis) {
+  const size_t n = program.code.size();
+  std::vector<uint8_t> cheap(n, 0);
+  for (size_t i = 0; i < n; ++i) {
+    const Inst& inst = program.code[i];
+    if (i >= analysis.facts.size() ||
+        analysis.facts[i].error_state != ErrorState::kNever)
+      continue;
+    if (inst.kind == Kind::kCallBuiltin || inst.kind == Kind::kInSet ||
+        inst.type == ValueType::kNumeric)
+      continue;
+    if (inst.kind == Kind::kBinary &&
+        (LambScalar::SliceInput(program.code[inst.lhs].type) ||
+         LambScalar::SliceInput(program.code[inst.rhs].type) ||
+         program.code[inst.lhs].type == ValueType::kNumeric ||
+         program.code[inst.rhs].type == ValueType::kNumeric))
+      continue;
+    uint8_t ok = 1;
+    program.ForEachOperand(static_cast<uint32_t>(i),
+                           [&](uint32_t child, LambScalar::Mask) {
+                             ok = static_cast<uint8_t>(ok & cheap[child]);
+                           });
+    cheap[i] = ok;
+  }
+  return cheap;
 }
 
 }  // namespace
@@ -2222,13 +2463,15 @@ std::vector<uint32_t> PlanConjunctOrder(
   if (!program.Valid() || root_and_id >= program.code.size()) return {};
   const auto meta = program.Analyze();
   const uint32_t root_mask = program.MaskOf(root_and_id);
+  const auto pure = ComputePureCommutableTable(program, meta, root_mask);
   std::vector<uint32_t> leaves;
-  CollectAndConjuncts(program, meta, root_and_id, root_mask, leaves);
+  CollectAndConjuncts(program, pure, root_and_id, root_mask, leaves);
   if (leaves.size() <= 1) return leaves;
   // Reorder only when every conjunct is pure and G4-commutable.
   for (const uint32_t id : leaves) {
-    if (!IsPureCommutableSubtree(program, meta, id, root_mask)) return leaves;
+    if (pure[id] == 0) return leaves;
   }
+  const auto costs = ComputeConjunctCostTable(program);
   struct Scored {
     uint32_t id{};
     double key{};
@@ -2237,7 +2480,7 @@ std::vector<uint32_t> PlanConjunctOrder(
   std::vector<Scored> scored;
   scored.reserve(leaves.size());
   for (size_t i = 0; i < leaves.size(); ++i) {
-    const double cost = EstimateConjunctCost(program, leaves[i]);
+    const double cost = costs[leaves[i]];
     const double p =
         (i < stop_probs.size() && std::isfinite(stop_probs[i].value))
             ? std::clamp(stop_probs[i].value, 0.0, 1.0)
@@ -2264,10 +2507,13 @@ PredicateClusterPlan PlanPredicateClusters(const LambScalar& program,
   if (!program.Valid() || !program.outputs.empty()) return plan;
   const auto meta = program.Analyze();
   const auto root = static_cast<uint32_t>(program.code.size() - 1);
+  const uint32_t root_mask = program.MaskOf(root);
+  const auto pure = ComputePureCommutableTable(program, meta, root_mask);
+  const auto cheap = ComputeCheapFixedPredicateTable(program, analysis);
   std::vector<uint32_t> leaves;
-  CollectAndConjuncts(program, meta, root, program.MaskOf(root), leaves);
+  CollectAndConjuncts(program, pure, root, root_mask, leaves);
   for (const uint32_t id : leaves) {
-    if (IsCheapFixedPredicate(program, analysis, id)) {
+    if (cheap[id] != 0) {
       plan.cheap_simd_ids.push_back(id);
     } else {
       plan.gated_heavy_ids.push_back(id);
@@ -2559,6 +2805,7 @@ CodecPredPlan CanPushCodecPredicate(const CodecDesc& desc,
 }
 
 DictFunctorPlan PlanDictFunctorLut(const CodecDesc& desc, bool injective,
+                                   Monotonicity monotonicity,
                                    bool has_exception_handler) noexcept {
   DictFunctorPlan out;
   if (!CodecBoundaryValid(desc)) return out;
@@ -2575,7 +2822,9 @@ DictFunctorPlan PlanDictFunctorLut(const CodecDesc& desc, bool injective,
   out.eligible = true;
   out.simd_shuffle_16 = (desc.dict_size <= 16);
   out.u64_bitset_pred = (desc.dict_size <= 64);
-  out.invalidates_order_and_uniqueness = !injective;
+  out.invalidates_uniqueness = !injective;
+  out.invalidates_order = (monotonicity != Monotonicity::kAsc);
+  out.monotonicity = monotonicity;
   out.observe_err_on_referenced_only = true;
   return out;
 }
@@ -2710,10 +2959,17 @@ CodecStagePlan PlanCodecStage(const LambScalar& program,
   out.boundary_ok = program.Valid();
   out.pred_plans.reserve(input_codecs.size());
   out.dict_functors.reserve(input_codecs.size());
-  for (const CodecDesc& cd : input_codecs) {
+  const bool single_identity = out.boundary_ok && program.outputs.empty() &&
+                               program.code.size() == 1 &&
+                               program.code[0].kind == Kind::kInput;
+  for (size_t idx = 0; idx < input_codecs.size(); ++idx) {
+    const CodecDesc& cd = input_codecs[idx];
     out.boundary_ok = out.boundary_ok && CodecBoundaryValid(cd);
     out.pred_plans.push_back(CanPushCodecPredicate(cd, cd.collation));
-    out.dict_functors.push_back(PlanDictFunctorLut(cd, /*injective=*/true));
+    const bool is_id = single_identity && program.code[0].lhs == idx;
+    out.dict_functors.push_back(
+        PlanDictFunctorLut(cd, /*injective=*/is_id,
+                           is_id ? Monotonicity::kAsc : Monotonicity::kNone));
   }
   if (!out.boundary_ok) return out;
   out.hoist = PlanScopeHoist(program, input_codecs);

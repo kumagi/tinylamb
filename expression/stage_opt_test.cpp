@@ -467,15 +467,30 @@ TEST(StageOptTest, E3ErrorDataflowPermissiveConjAndFatalNonSuppression) {
       {0},
   };
   ASSERT_TRUE(conj.Valid());
-  StageOptOptions strict_opt{.regime = ErrorRegime::kStrict};
-  StageOptOptions perm_opt{.regime = ErrorRegime::kPermissiveConj};
+  StageOptOptions strict_opt{.regime = ErrorRegime::kStrict,
+                             .root_true_only = true};
+  StageOptOptions perm_val_opt{.regime = ErrorRegime::kPermissiveConj,
+                               .root_true_only = false};
+  StageOptOptions perm_opt{.regime = ErrorRegime::kPermissiveConj,
+                           .root_true_only = true};
 
   EXPECT_FALSE(
       AnalyzeLambScalar(conj, strict_opt).facts[4].permissive_conj_maskable);
+  EXPECT_FALSE(
+      AnalyzeLambScalar(conj, perm_val_opt).facts[4].permissive_conj_maskable);
   EXPECT_TRUE(
       AnalyzeLambScalar(conj, perm_opt).facts[4].permissive_conj_maskable);
   EXPECT_FALSE(
       AnalyzeLambScalar(conj, perm_opt).facts[5].permissive_conj_maskable);
+
+  // Shared DAG conjunct also consumed outside the AND must not be marked
+  // maskable.
+  LambScalar shared_conj = conj;
+  shared_conj.code.push_back({Kind::kBinary, 6, 4, Op::kOr});
+  ASSERT_TRUE(shared_conj.Valid());
+  EXPECT_FALSE(AnalyzeLambScalar(shared_conj, perm_opt)
+                   .facts[4]
+                   .permissive_conj_maskable);
 
   LambScalar fatal_conj{
       {{Kind::kInput, 0, 0, {}, VT::kVarChar},
@@ -1363,7 +1378,7 @@ TEST(StageOptTest, K9ConditionalAggMaskZeroOnFalseVsNull) {
   };
   ASSERT_TRUE(count_case_one.Valid());
   const auto m_cc1 =
-      TryExtractConditionalAggMask(count_case_one, /*is_count_agg=*/true);
+      TryExtractConditionalAggMask(count_case_one, ConditionalAggKind::kCount);
   ASSERT_TRUE(m_cc1.has_value());
   EXPECT_TRUE(m_cc1->is_count_one);
   EXPECT_TRUE(m_cc1->zero_on_false);
@@ -1385,9 +1400,9 @@ TEST(StageOptTest, K9ConditionalAggMaskZeroOnFalseVsNull) {
       {0, 1},
   };
   ASSERT_TRUE(count_case_one_zero.Valid());
-  EXPECT_FALSE(
-      TryExtractConditionalAggMask(count_case_one_zero, /*is_count_agg=*/true)
-          .has_value());
+  EXPECT_FALSE(TryExtractConditionalAggMask(count_case_one_zero,
+                                            ConditionalAggKind::kCount)
+                   .has_value());
 
   // Non-INT64 and potentially-erroring THEN branches are rejected.
   const LambScalar varchar_then{
@@ -1431,7 +1446,12 @@ TEST(StageOptTest, K9ConditionalAggMaskZeroOnFalseVsNull) {
       {0},
   };
   ASSERT_TRUE(countif.Valid());
-  const auto m_ci = TryExtractConditionalAggMask(countif);
+  EXPECT_FALSE(TryExtractConditionalAggMask(countif, ConditionalAggKind::kSum)
+                   .has_value());
+  EXPECT_FALSE(TryExtractConditionalAggMask(countif, ConditionalAggKind::kCount)
+                   .has_value());
+  const auto m_ci =
+      TryExtractConditionalAggMask(countif, ConditionalAggKind::kCountIf);
   ASSERT_TRUE(m_ci.has_value());
   EXPECT_TRUE(m_ci->is_count_one);
   EXPECT_TRUE(m_ci->zero_on_false);
@@ -1573,8 +1593,10 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
       ValueType::kVarChar, BlockVisibility::kAllVisible, false, false, 64, 0, 1,
       1, 16);
   EXPECT_EQ(partial.canonical_repr, CanonicalRepr::kFlat);
-  EXPECT_FALSE(PlanDictFunctorLut(partial, true, false).eligible);
-  EXPECT_TRUE(PlanDictFunctorLut(partial, true, true).eligible);
+  EXPECT_FALSE(
+      PlanDictFunctorLut(partial, true, Monotonicity::kAsc, false).eligible);
+  EXPECT_TRUE(
+      PlanDictFunctorLut(partial, true, Monotonicity::kAsc, true).eligible);
 
   // C2: incomparable Dict(col=0, id, gen) vs Run(col=1, 0) joins to a
   // row-varying fiber (never kTile), so it is not hoisted above row level.
@@ -1611,11 +1633,22 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
   EXPECT_FALSE(CanPushCodecPredicate(dict_ci, 0).can_push);
   EXPECT_TRUE(CanPushCodecPredicate(dict_ci, 2).can_push);
 
-  // C4: <= 16 enables SIMD shuffle; non-injective invalidates order/unique.
-  const auto f16 = PlanDictFunctorLut(dict_ci, /*injective=*/false);
+  // C4: <= 16 enables SIMD shuffle; injectivity and monotonicity are separate.
+  const auto f16 =
+      PlanDictFunctorLut(dict_ci, /*injective=*/false, Monotonicity::kNone);
   EXPECT_TRUE(f16.eligible);
   EXPECT_TRUE(f16.simd_shuffle_16);
-  EXPECT_TRUE(f16.invalidates_order_and_uniqueness);
+  EXPECT_TRUE(f16.invalidates_uniqueness);
+  EXPECT_TRUE(f16.invalidates_order);
+  const auto f_neg =
+      PlanDictFunctorLut(dict_ci, /*injective=*/true, Monotonicity::kDesc);
+  EXPECT_FALSE(f_neg.invalidates_uniqueness);
+  EXPECT_TRUE(f_neg.invalidates_order);
+  EXPECT_EQ(f_neg.monotonicity, Monotonicity::kDesc);
+  const auto f_div =
+      PlanDictFunctorLut(dict_ci, /*injective=*/false, Monotonicity::kAsc);
+  EXPECT_TRUE(f_div.invalidates_uniqueness);
+  EXPECT_FALSE(f_div.invalidates_order);
 
   // C5: AllVisible required; ALP/DOUBLE forbid int sum.
   EXPECT_FALSE(
@@ -1835,6 +1868,258 @@ TEST(StageOptTest, DoubleRangeSignedZeroAndNanSemantics) {
   EXPECT_FALSE(std::signbit(mul_a.hi));
   EXPECT_EQ(nan_a, nan_b);
   EXPECT_EQ(DoubleRange::Empty(), (DoubleRange{9.0, 2.0, true, true}));
+}
+
+TEST(StageOptTest, CastInt64ToDateLowerBoundAndFactStrengthNoLaundering) {
+  const LambScalar cast_date{
+      {{Kind::kInput, 0}, {Kind::kCast, 0, 0, {}, VT::kDate}},
+  };
+  ASSERT_TRUE(cast_date.Valid());
+  ZoneMap zm_bc;
+  zm_bc.AddIntRange(-719163, -719163, 2);
+  ZoneMap zm_ok;
+  zm_ok.AddIntRange(-719162, 0, 2);
+  const Guard<const ZoneMap*> g_bc[] = {Guard<const ZoneMap*>(&zm_bc)};
+  const Guard<const ZoneMap*> g_ok[] = {Guard<const ZoneMap*>(&zm_ok)};
+
+  const auto r_bc = AnalyzeLambScalar(cast_date, {}, {.zone_maps = g_bc});
+  const auto r_ok = AnalyzeLambScalar(cast_date, {}, {.zone_maps = g_ok});
+
+  EXPECT_EQ(r_bc.facts[1].unchecked, FactStrength::kNone);
+  EXPECT_EQ(r_bc.facts[1].date_range_check_free, FactStrength::kNone);
+  EXPECT_EQ(r_bc.facts[1].error_state, ErrorState::kMaySqlError);
+  EXPECT_EQ(r_bc.facts[1].error_strength, FactStrength::kNone);
+  EXPECT_EQ(r_ok.facts[1].unchecked, FactStrength::kGuarded);
+  EXPECT_EQ(r_ok.facts[1].date_range_check_free, FactStrength::kGuarded);
+  EXPECT_EQ(r_ok.facts[1].error_state, ErrorState::kNever);
+  EXPECT_EQ(r_ok.facts[1].error_strength, FactStrength::kGuarded);
+
+  // ZoneMap NullCount()==0 must set used_zone_map_guard and kGuarded strength,
+  // and COALESCE must not launder a guarded kNotNull into kProven.
+  const LambScalar coal{
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kCoalesce, 0, 1}},
+      {},
+      {},
+      {},
+      {5},
+  };
+  ASSERT_TRUE(coal.Valid());
+  ZoneMap zm_wide_nn;
+  zm_wide_nn.AddIntRange(-10, 10, 4);
+  const Guard<const ZoneMap*> g_nn[] = {Guard<const ZoneMap*>(&zm_wide_nn)};
+  const Proven<bool> bc_true[] = {Proven<bool>(true)};
+
+  const auto r_coal = AnalyzeLambScalar(
+      coal, {}, {.zone_maps = g_nn, .bool_canonical = bc_true});
+
+  EXPECT_TRUE(r_coal.used_zone_map_guard);
+  EXPECT_EQ(r_coal.facts[0].null_state, NullState::kNotNull);
+  EXPECT_EQ(r_coal.facts[0].null_strength, FactStrength::kGuarded);
+  EXPECT_EQ(r_coal.facts[0].int_range, IntRange::Bounded(0, 1));
+  EXPECT_EQ(r_coal.facts[0].range_strength, FactStrength::kProven);
+  EXPECT_EQ(r_coal.facts[2].null_strength, FactStrength::kGuarded);
+  EXPECT_EQ(r_coal.facts[2].bool_canonical, FactStrength::kGuarded);
+  EXPECT_EQ(r_coal.facts[2].range_strength, FactStrength::kGuarded);
+
+  // Proven bool_canonical [0, 1] intersected with ZoneMap [1, 5] -> [1, 1].
+  ZoneMap zm_1_5;
+  zm_1_5.AddIntRange(1, 5, 3);
+  const Guard<const ZoneMap*> g_1_5[] = {Guard<const ZoneMap*>(&zm_1_5)};
+  const auto r_inter = AnalyzeLambScalar(
+      coal, {}, {.zone_maps = g_1_5, .bool_canonical = bc_true});
+  EXPECT_EQ(r_inter.facts[0].int_range, IntRange::Singleton(1));
+  EXPECT_EQ(r_inter.facts[0].range_strength, FactStrength::kGuarded);
+
+  // Unsigned ZoneMap bounds must be ignored for signed IntRange.
+  ZoneMap zm_u;
+  zm_u.Add(Value(int64_t{1}).WithUnsigned());
+  zm_u.Add(Value(int64_t{5}).WithUnsigned());
+  const Guard<const ZoneMap*> g_u[] = {Guard<const ZoneMap*>(&zm_u)};
+  const auto r_u = AnalyzeLambScalar(cast_date, {}, {.zone_maps = g_u});
+  EXPECT_TRUE(r_u.facts[0].int_range.IsFull());
+  EXPECT_EQ(r_u.facts[1].unchecked, FactStrength::kNone);
+
+  // IFERROR dropping recovery arm via guarded kNever must stay kGuarded.
+  const LambScalar iferr_date{
+      {{Kind::kInput, 0},
+       {Kind::kCast, 0, 0, {}, VT::kDate},
+       {Kind::kImm, 0, 0, {}, VT::kDate},
+       {Kind::kIfError, 1, 2, {}, VT::kDate}},
+      {},
+      {},
+      {},
+      {100},
+  };
+  ASSERT_TRUE(iferr_date.Valid());
+  const auto r_ie = AnalyzeLambScalar(iferr_date, {}, {.zone_maps = g_ok});
+  EXPECT_EQ(r_ie.facts[3].error_state, ErrorState::kNever);
+  EXPECT_EQ(r_ie.facts[3].error_strength, FactStrength::kGuarded);
+  EXPECT_EQ(r_ie.facts[3].range_strength, FactStrength::kGuarded);
+  EXPECT_EQ(r_ie.facts[3].date_clamp_redundant, FactStrength::kGuarded);
+
+  // Double ZoneMap containing +0.0 widens zero endpoints to [-0.0, +0.0].
+  const LambScalar dbl_id{{{Kind::kInput, 0, 0, {}, VT::kDouble}}};
+  ZoneMap zm_dz;
+  zm_dz.AddDouble(0.0);
+  zm_dz.AddDouble(-0.0);
+  const Guard<const ZoneMap*> g_dz[] = {Guard<const ZoneMap*>(&zm_dz)};
+  const auto r_dz = AnalyzeLambScalar(dbl_id, {}, {.zone_maps = g_dz});
+  EXPECT_TRUE(std::signbit(r_dz.facts[0].double_range.lo));
+  EXPECT_FALSE(std::signbit(r_dz.facts[0].double_range.hi));
+  EXPECT_EQ(r_dz.facts[0].range_strength, FactStrength::kGuarded);
+
+  // Guarded kNotNull / kNever must not drop a kMayFatal fallback arm and let
+  // downstream ISERROR launder it to (kNever, kProven).
+  ZoneMap zm_str;
+  zm_str.AddString("a");
+  const Guard<const ZoneMap*> g_str[] = {Guard<const ZoneMap*>(&zm_str),
+                                         Guard<const ZoneMap*>(nullptr)};
+  const LambScalar iserr_coal_upper{
+      {{Kind::kInput, 0, 0, {}, VT::kVarChar},
+       {Kind::kInput, 1, 0, {}, VT::kVarChar},
+       {Kind::kCallBuiltin,
+        1,
+        0,
+        {},
+        VT::kVarChar,
+        {},
+        ScalarFunctionId::kUpper,
+        1},
+       {Kind::kCoalesce, 0, 2, {}, VT::kVarChar},
+       {Kind::kIsError, 3}},
+  };
+  ASSERT_TRUE(iserr_coal_upper.Valid());
+  const auto r_cu_g =
+      AnalyzeLambScalar(iserr_coal_upper, {}, {.zone_maps = g_str});
+  EXPECT_EQ(r_cu_g.facts[2].error_state, ErrorState::kMayFatal);
+  EXPECT_EQ(r_cu_g.facts[3].error_state, ErrorState::kMayFatal);
+  EXPECT_EQ(r_cu_g.facts[3].error_strength, FactStrength::kNone);
+  EXPECT_EQ(r_cu_g.facts[4].error_state, ErrorState::kMayFatal);
+  const Proven<bool> p_nn[] = {Proven<bool>{true}, Proven<bool>{false}};
+  const auto r_cu_p =
+      AnalyzeLambScalar(iserr_coal_upper, {}, {.not_null = p_nn});
+  EXPECT_EQ(r_cu_p.facts[3].error_state, ErrorState::kNever);
+  EXPECT_EQ(r_cu_p.facts[3].error_strength, FactStrength::kProven);
+  EXPECT_EQ(r_cu_p.facts[4].error_state, ErrorState::kNever);
+
+  const Guard<const ZoneMap*> g_bc2[] = {Guard<const ZoneMap*>(&zm_bc),
+                                         Guard<const ZoneMap*>(nullptr)};
+  const LambScalar iserr_coal_date{
+      {{Kind::kInput, 0, 0, {}, VT::kInt64},
+       {Kind::kCast, 0, 0, {}, VT::kDate},
+       {Kind::kInput, 1, 0, {}, VT::kVarChar},
+       {Kind::kCast, 2, 0, {}, VT::kDate},
+       {Kind::kCoalesce, 1, 3, {}, VT::kDate},
+       {Kind::kIsError, 4}},
+  };
+  ASSERT_TRUE(iserr_coal_date.Valid());
+  const auto r_cd =
+      AnalyzeLambScalar(iserr_coal_date, {}, {.zone_maps = g_bc2});
+  EXPECT_EQ(r_cd.facts[3].error_state, ErrorState::kMayFatal);
+  EXPECT_EQ(r_cd.facts[4].error_state, ErrorState::kMayFatal);
+  EXPECT_EQ(r_cd.facts[5].error_state, ErrorState::kMayFatal);
+
+  const Guard<const ZoneMap*> g_ok2[] = {Guard<const ZoneMap*>(&zm_ok),
+                                         Guard<const ZoneMap*>(nullptr)};
+  const LambScalar iserr_iferr_date{
+      {{Kind::kInput, 0, 0, {}, VT::kInt64},
+       {Kind::kCast, 0, 0, {}, VT::kDate},
+       {Kind::kInput, 1, 0, {}, VT::kVarChar},
+       {Kind::kCast, 2, 0, {}, VT::kDate},
+       {Kind::kIfError, 1, 3, {}, VT::kDate},
+       {Kind::kIsError, 4}},
+  };
+  ASSERT_TRUE(iserr_iferr_date.Valid());
+  const auto r_id =
+      AnalyzeLambScalar(iserr_iferr_date, {}, {.zone_maps = g_ok2});
+  EXPECT_EQ(r_id.facts[3].error_state, ErrorState::kMayFatal);
+  EXPECT_EQ(r_id.facts[4].error_state, ErrorState::kMayFatal);
+  EXPECT_EQ(r_id.facts[5].error_state, ErrorState::kMayFatal);
+}
+
+TEST(StageOptTest, E6InputColumnsAndTrailingDerivedFrameAndS1Diamond) {
+  LambScalar dup_col{
+      {{Kind::kInput, 0},
+       {Kind::kInput, 1},
+       {Kind::kImm, 0},
+       {Kind::kBinary, 0, 2, Op::kAdd},
+       {Kind::kBinary, 1, 2, Op::kAdd},
+       {Kind::kBinary, 3, 4, Op::kAdd}},
+      {},
+      {},
+      {},
+      {7},
+  };
+  ASSERT_TRUE(dup_col.Valid());
+  const size_t same_cols[] = {3, 3};
+
+  const auto st_col = RewriteLambScalar(dup_col, {.input_columns = same_cols});
+
+  ASSERT_TRUE(dup_col.Valid());
+  EXPECT_EQ(st_col.gvn_eliminated, 2U);
+  EXPECT_EQ(dup_col.code.size(), 4U);
+
+  // Multi-root DAG where eliminating the trailing duplicate root would leave
+  // kDerivedFrame at code.back() must still succeed without silent discard.
+  LambScalar multi;
+  multi.code = {
+      {Kind::kInput, 0},
+      {Kind::kFrameSlot, 0, 0},
+      {Kind::kBinary, 0, 1, Op::kModulo},
+      Inst::MakeDerived(LambScalar::DerivedKind::kDivMagicI64, 0, 0,
+                        VT::kInt64),
+      {Kind::kBinary, 0, 1, Op::kModulo},
+  };
+  multi.outputs = {2, 4};
+  multi.SyncSlotCounts();
+  ASSERT_TRUE(multi.Valid());
+
+  const auto st_multi = RewriteLambScalar(multi);
+
+  ASSERT_TRUE(multi.Valid());
+  EXPECT_EQ(st_multi.gvn_eliminated, 1U);
+  EXPECT_EQ(multi.outputs[0], multi.outputs[1]);
+  EXPECT_TRUE(LambScalar::IsValueKind(multi.code.back().kind));
+
+  // PlanCodecStage must not hardcode injective=true for non-identity programs.
+  const CodecDesc dict_i64 = BindPaxCodecDesc(
+      PaxChunk::Scheme::kDict, VT::kInt64, BlockVisibility::kAllVisible, false,
+      false, 64, 0, 9, 1, 8);
+  const LambScalar id_prog{{{Kind::kInput, 0}}};
+  const LambScalar neg_prog{
+      {{Kind::kInput, 0}, {Kind::kUnary, 0, 0, {}, VT::kInt64, Unary::kMinus}},
+  };
+  const auto id_plan = PlanCodecStage(id_prog, std::span{&dict_i64, 1});
+  const auto neg_plan = PlanCodecStage(neg_prog, std::span{&dict_i64, 1});
+  EXPECT_FALSE(id_plan.dict_functors[0].invalidates_uniqueness);
+  EXPECT_FALSE(id_plan.dict_functors[0].invalidates_order);
+  EXPECT_TRUE(neg_plan.dict_functors[0].invalidates_uniqueness);
+  EXPECT_TRUE(neg_plan.dict_functors[0].invalidates_order);
+
+  // Depth-40 diamond of pure ANDs must finish in O(N) (not 2^40).
+  LambScalar diamond;
+  diamond.code = {
+      {Kind::kInput, 0},
+      {Kind::kImm, 0},
+      {Kind::kBinary, 0, 1, Op::kGreaterThan},
+  };
+  diamond.imm_words = {0};
+  for (uint32_t d = 0; d < 40; ++d) {
+    const auto prev = static_cast<uint32_t>(diamond.code.size() - 1);
+    diamond.code.push_back({Kind::kBinary, prev, prev, Op::kAnd});
+  }
+  diamond.SyncSlotCounts();
+  ASSERT_TRUE(diamond.Valid());
+  const auto root = static_cast<uint32_t>(diamond.code.size() - 1);
+
+  const auto order = PlanConjunctOrder(diamond, root);
+  const auto clusters =
+      PlanPredicateClusters(diamond, AnalyzeLambScalar(diamond));
+
+  ASSERT_EQ(order.size(), 1U);
+  EXPECT_EQ(order[0], 2U);
+  EXPECT_EQ(clusters.cheap_simd_ids.size(), 1U);
+  EXPECT_TRUE(clusters.gated_heavy_ids.empty());
 }
 
 }  // namespace

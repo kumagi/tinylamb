@@ -96,6 +96,15 @@ struct AffineAggFactor {
   bool operator==(const AffineAggFactor&) const = default;
 };
 
+// K9 aggregate kind passed to `TryExtractConditionalAggMask` so bare
+// predicates are only accepted for `COUNTIF(p)` (never `COUNT(p)`, which also
+// counts FALSE, or `SUM(p)`, whose empty-group result is NULL).
+enum class ConditionalAggKind : uint8_t {
+  kSum = 0,
+  kCount = 1,
+  kCountIf = 2,
+};
+
 // K9 unified conditional aggregate mask descriptor:
 // zero_on_false == true  for ELSE 0 / COUNT / COUNTIF (all-false group -> 0)
 // zero_on_false == false for FILTER / SUM ELSE NULL (all-false group -> NULL).
@@ -127,9 +136,17 @@ struct ScalarInstFacts {
   FactStrength date_range_check_free{FactStrength::kNone};
   // E2a-b: trailing DATE clamping to [kDateMinDays, kDateMaxDays] is redundant.
   FactStrength date_clamp_redundant{FactStrength::kNone};
-  // E3: three-point nullability and error summaries on active lanes.
+  // E3: three-point nullability and error summaries on active lanes, each
+  // paired with its own provenance strength so `kGuarded` facts (e.g. ZoneMap)
+  // can never be laundered into `kProven` across COALESCE/IFERROR/NULLIFERROR.
   NullState null_state{NullState::kMayNull};
+  FactStrength null_strength{FactStrength::kNone};
   ErrorState error_state{ErrorState::kMayFatal};
+  FactStrength error_strength{FactStrength::kNone};
+  // Provenance strength of `int_range` / `double_range` (`Full()` is trivially
+  // `kProven`; any tightening derived from a ZoneMap or guarded branch is
+  // `kGuarded`).
+  FactStrength range_strength{FactStrength::kProven};
   // E4: smallest signed bit-width (8, 16, 32, 64; 0 if always-NULL) for
   // INT64/DATE/TIME values.
   uint8_t narrow_signed_bits{64};
@@ -219,12 +236,13 @@ struct StageOptResult {
     const AffineAggFactor& factor, platform::Int128 sum_x, uint64_t count_x);
 
 // K9: matches INT64 error-free `CASE WHEN p THEN x ELSE 0/NULL END`
-// (`is_count_agg == false`), `COUNT(CASE WHEN p THEN 1 END)` (`is_count_agg ==
-// true`), and bare predicate `COUNTIF(p)`. Rejects `COUNT(CASE WHEN p THEN 1
-// ELSE 0 END)` (which counts 0s in SQL) and non-INT64 or potentially-erroring
-// `then` branches.
+// (`kSum`), `COUNT(CASE WHEN p THEN 1 END)` (`kCount`), and bare predicate
+// `COUNTIF(p)` (`kCountIf`). Rejects `COUNT(CASE WHEN p THEN 1 ELSE 0 END)`
+// (counts 0s in SQL), bare predicates under `kSum`/`kCount`, and non-INT64 or
+// potentially-erroring `then` branches.
 [[nodiscard]] std::optional<ConditionalAggMask> TryExtractConditionalAggMask(
-    const LambScalar& program, bool is_count_agg = false);
+    const LambScalar& program,
+    ConditionalAggKind agg_kind = ConditionalAggKind::kSum);
 
 // K9: finalizes a conditional aggregate result (`group_rows == 0` -> 0 iff
 // `empty_is_zero`, else NULL; `matched_rows == 0` -> 0 iff `zero_on_false`,
@@ -487,16 +505,28 @@ struct CodecPredPlan {
     const CodecDesc& desc, uint8_t required_collation,
     bool is_empty_check = false, bool has_exception_patch_path = true) noexcept;
 
+// G6/C4: order-preservation property, strictly separated from injectivity
+// (e.g. `-x` is injective + kDesc, `REVERSE` is injective + kNone, `x / 2` is
+// non-injective + kAsc).
+enum class Monotonicity : uint8_t {
+  kNone = 0,
+  kAsc = 1,
+  kDesc = 2,
+};
+
 // C4: dictionary functor / LUT fusion plan.
 struct DictFunctorPlan {
   bool eligible{false};
   bool simd_shuffle_16{false};
   bool u64_bitset_pred{false};
-  bool invalidates_order_and_uniqueness{false};
+  bool invalidates_uniqueness{true};
+  bool invalidates_order{true};
+  Monotonicity monotonicity{Monotonicity::kNone};
   bool observe_err_on_referenced_only{true};
 };
 [[nodiscard]] DictFunctorPlan PlanDictFunctorLut(
     const CodecDesc& desc, bool injective,
+    Monotonicity monotonicity = Monotonicity::kNone,
     bool has_exception_handler = false) noexcept;
 
 // C5: aggregate pushdown eligibility (AllVisible + pred_holds_all strictly
