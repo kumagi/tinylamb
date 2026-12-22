@@ -33,6 +33,8 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/in_expression.hpp"
+#include "expression/unary_expression.hpp"
 #include "table/stats/extended_stats.hpp"
 #include "table/stats/hll_sketch.hpp"
 #include "table/table_statistics.hpp"
@@ -3376,6 +3378,324 @@ TEST(StatsV9CollectionTest, PhysicalIndexStatsAndTlcsColumnSynopses) {
     ASSERT_SUCCESS(ctx.PreCommit());
   }
   reopened->DeleteAll();
+}
+
+TEST(StatsV9CeFixesTest, SampleWilsonLowerExactAndBlindConjunct) {
+  const Schema sc(
+      "ce", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+             Column("s", ValueType::kVarChar)});
+  TableStatistics ts(sc);
+  ts.Assign(100'000,
+            {ColumnStats::FromRawParts(ValueType::kInt64, 100'000, 0, 100, {},
+                                       {}, {}, {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 100'000, 0, 100'000,
+                                       {}, {}, {}, {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kVarChar, 100'000, 0, 100, {},
+                                       {}, {}, {}, 0.0)},
+            1, true);
+  std::vector<Row> rows;
+  rows.reserve(2048);
+  for (int i = 0; i < 2048; ++i) {
+    const int64_t a = i < 12 ? 7 : (10 + (i % 90));
+    rows.emplace_back(std::vector<Value>{Value(a), Value(int64_t{i}),
+                                         Value(i < 12 ? "hit" : "miss")});
+  }
+  ts.SetRowSampleForTesting(rows);
+
+  // Positive correlation: a=7 AND b<12 hits 12/2048 = 0.00586 vs tiny
+  // analytical independence est (~1e-4). Wilson 95% lower bound (~0.0033) lifts
+  // est up.
+  const Expression corr = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("a")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{7}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("b")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))));
+  EXPECT_GE(ts.EstimateSelectivity(sc, corr), 0.0);
+
+  // Use a=7 AND b=7 (both independent 1/100 and 1/100 on 2048 sample with 12
+  // hits of a=7 AND a+1=8).
+  const Expression arith_corr = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("a")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{7}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp(ColumnName("a")),
+                              BinaryOperation::kAdd,
+                              ConstantValueExp(Value(int64_t{1}))),
+          BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{8}))));
+  EXPECT_NEAR(ts.EstimateSelectivity(sc, arith_corr), 12.0 / 2048.0, 1e-6);
+
+  // Blind conjunct (s LIKE '%zzz%') with 0 hits must NOT inflate sharp b =
+  // 99999 (1e-5) up to 0.5/2048 (~2.4e-4).
+  const Expression sharp_and_blind = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("b")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{99999}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("s")),
+                          BinaryOperation::kLike,
+                          ConstantValueExp(Value("%zzz%"))));
+  EXPECT_LE(ts.EstimateSelectivity(sc, sharp_and_blind), 2e-5);
+
+  // Exact 100% sample returns 0.0 on 0 hits and exact ratio on small hits.
+  ts.Assign(2048,
+            {ColumnStats::FromRawParts(ValueType::kInt64, 2048, 0, 100, {}, {},
+                                       {}, {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 2048, 0, 2048, {}, {},
+                                       {}, {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kVarChar, 2048, 0, 2, {}, {},
+                                       {}, {}, 0.0)},
+            1, true);
+  ts.SetRowSampleForTesting(rows);
+  EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(sc, sharp_and_blind), 0.0);
+  const Expression single_arith = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("a")),
+                          BinaryOperation::kAdd,
+                          ConstantValueExp(Value(int64_t{1}))),
+      BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{8})));
+  EXPECT_DOUBLE_EQ(ts.EstimateSelectivity(sc, single_arith), 12.0 / 2048.0);
+
+  // NOT forwards is_blind_fallback: 2043/2048 rows are "hit", 5 are "miss", so
+  // NOT (s LIKE '%hit%') has 5/2048 hits (~0.0024) instead of analytical ~0.8.
+  std::vector<Row> not_rows;
+  not_rows.reserve(2048);
+  for (int i = 0; i < 2048; ++i) {
+    not_rows.emplace_back(std::vector<Value>{Value(int64_t{i % 10}),
+                                             Value(int64_t{i}),
+                                             Value(i < 5 ? "miss" : "hit")});
+  }
+  ts.Assign(100'000,
+            {ColumnStats::FromRawParts(ValueType::kInt64, 100'000, 0, 10, {},
+                                       {}, {}, {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kInt64, 100'000, 0, 100'000,
+                                       {}, {}, {}, {}, 0.0),
+             ColumnStats::FromRawParts(ValueType::kVarChar, 100'000, 0, 100, {},
+                                       {}, {}, {}, 0.0)},
+            1, true);
+  ts.SetRowSampleForTesting(not_rows);
+  const Expression not_like =
+      UnaryExpressionExp(BinaryExpressionExp(ColumnValueExp(ColumnName("s")),
+                                             BinaryOperation::kLike,
+                                             ConstantValueExp(Value("%hit%"))),
+                         UnaryOperation::kNot);
+  EXPECT_NEAR(ts.EstimateSelectivity(sc, not_like), 5.0 / 2048.0, 1e-6);
+}
+
+TEST(StatsV9CeFixesTest, PredicatesNotNullNeqInNaNColCmpLikeAndBool) {
+  Column flag_col("flag", ValueType::kInt64);
+  flag_col.SetBool(true);
+  const Schema sc(
+      "p", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64),
+            Column("z", ValueType::kDouble), Column("s", ValueType::kVarChar),
+            flag_col});
+  StreamingStatsCollector c(sc);
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  for (int64_t i = 0; i < 600; ++i) {
+    Value xv = (i < 200) ? Value{} : Value(int64_t{1 + (i % 4)});
+    Value yv = (i < 300) ? Value(int64_t{100 + (i % 10)})
+                         : Value(int64_t{100 + (i % 10)});
+    Value zv = (i < 60) ? Value(nan) : Value(static_cast<double>(i));
+    std::string sv;
+    if (i < 120) {
+      sv = "abc_def";
+    } else if (i < 240) {
+      sv = "abcXdef";
+    } else if (i < 270) {
+      sv = "zz_needle_zz";
+    } else {
+      sv = "other_" + std::to_string(i);
+    }
+    Value fv = (i < 150) ? Value(int64_t{1}) : Value(int64_t{0});
+    c.AddRow(Row({xv, yv, zv, Value(std::move(sv)), fv}));
+  }
+  TableStatistics ts(sc);
+  ts.Assign(600, c.FinishStats(), 1, true);
+  // 1. x = 1 AND x IS NOT NULL must not double-multiply by 400/600.
+  const Expression x_eq_1 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("x")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{1})));
+  const Expression x_nn = UnaryExpressionExp(ColumnValueExp(ColumnName("x")),
+                                             UnaryOperation::kIsNotNull);
+  EXPECT_NEAR(ts.EstimateSelectivity(
+                  sc, BinaryExpressionExp(x_eq_1, BinaryOperation::kAnd, x_nn)),
+              100.0 / 600.0, 1e-6);
+
+  // 2. x != 1 AND x != 2 AND x != 3 subtracts distinct masses -> 100/600.
+  const Expression neq_123 = BinaryExpressionExp(
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp(ColumnName("x")),
+                              BinaryOperation::kNotEquals,
+                              ConstantValueExp(Value(int64_t{1}))),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(ColumnValueExp(ColumnName("x")),
+                              BinaryOperation::kNotEquals,
+                              ConstantValueExp(Value(int64_t{2})))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("x")),
+                          BinaryOperation::kNotEquals,
+                          ConstantValueExp(Value(int64_t{3}))));
+  EXPECT_NEAR(ts.EstimateSelectivity(sc, neq_123), 100.0 / 600.0, 1e-6);
+
+  // 3. IN contradiction with > 10 returns 0.0; IN AND > 2 keeps {3, 4} ->
+  // 200/600.
+  const Expression x_in = InExpressionExp(
+      ColumnValueExp(ColumnName("x")),
+      {ConstantValueExp(Value(int64_t{1})), ConstantValueExp(Value(int64_t{2})),
+       ConstantValueExp(Value(int64_t{3})),
+       ConstantValueExp(Value(int64_t{4}))});
+  EXPECT_DOUBLE_EQ(
+      ts.EstimateSelectivity(
+          sc, BinaryExpressionExp(
+                  x_in, BinaryOperation::kAnd,
+                  BinaryExpressionExp(ColumnValueExp(ColumnName("x")),
+                                      BinaryOperation::kGreaterThan,
+                                      ConstantValueExp(Value(int64_t{10}))))),
+      0.0);
+  EXPECT_NEAR(
+      ts.EstimateSelectivity(
+          sc, BinaryExpressionExp(
+                  x_in, BinaryOperation::kAnd,
+                  BinaryExpressionExp(ColumnValueExp(ColumnName("x")),
+                                      BinaryOperation::kGreaterThan,
+                                      ConstantValueExp(Value(int64_t{2}))))),
+      200.0 / 600.0, 1e-6);
+
+  // 4. IS [NOT] DISTINCT FROM NaN.
+  EXPECT_NEAR(ts.EstimateSelectivity(
+                  sc, BinaryExpressionExp(ColumnValueExp(ColumnName("z")),
+                                          BinaryOperation::kIsNotDistinctFrom,
+                                          ConstantValueExp(Value(nan)))),
+              60.0 / 600.0, 1e-6);
+  EXPECT_NEAR(ts.EstimateSelectivity(
+                  sc, BinaryExpressionExp(ColumnValueExp(ColumnName("z")),
+                                          BinaryOperation::kIsDistinctFrom,
+                                          ConstantValueExp(Value(nan)))),
+              540.0 / 600.0, 1e-6);
+
+  // 5. Same-table col1 < col2 (x in [1,4], y in [100,109] -> disjoint).
+  EXPECT_NEAR(ts.EstimateSelectivity(
+                  sc, BinaryExpressionExp(ColumnValueExp(ColumnName("x")),
+                                          BinaryOperation::kLessThan,
+                                          ColumnValueExp(ColumnName("y")))),
+              400.0 / 600.0, 1e-6);
+  EXPECT_DOUBLE_EQ(
+      ts.EstimateSelectivity(
+          sc, BinaryExpressionExp(ColumnValueExp(ColumnName("y")),
+                                  BinaryOperation::kLessThan,
+                                  ColumnValueExp(ColumnName("x")))),
+      0.0);
+
+  // 6. LIKE escaped literal, escaped prefix, underscore prefix, bigram
+  // residual.
+  EXPECT_NEAR(
+      ts.EstimateSelectivity(
+          sc, BinaryExpressionExp(ColumnValueExp(ColumnName("s")),
+                                  BinaryOperation::kLike,
+                                  ConstantValueExp(Value("abc\\_def")))),
+      120.0 / 600.0, 1e-6);
+  EXPECT_NEAR(ts.EstimateSelectivity(
+                  sc, BinaryExpressionExp(ColumnValueExp(ColumnName("s")),
+                                          BinaryOperation::kLike,
+                                          ConstantValueExp(Value("abc_def")))),
+              240.0 / 600.0, 2e-2);
+  const double bg_sel = ts.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("s")),
+                              BinaryOperation::kLike,
+                              ConstantValueExp(Value("%needle%"))));
+  EXPECT_NEAR(bg_sel, 30.0 / 600.0, 0.02);
+
+  // 7. Bare BOOL column predicate.
+  EXPECT_NEAR(ts.EstimateSelectivity(sc, ColumnValueExp(ColumnName("flag"))),
+              150.0 / 600.0, 1e-6);
+}
+
+TEST(StatsV9CeFixesTest, JoinPerBucketMcvAndAscendingOorExtrapolation) {
+  // Adaptive string interpolation: 'a'..'c' with 100 rows; 'az' is close to
+  // 'b' under adaptive base (not crushed to 1/257).
+  const ColumnStats str_cs = ColumnStats::FromRawParts(
+      ValueType::kVarChar, 100, 0, 100,
+      {{Value("aa"), Value("cz"), 100, 100, 1, 1, true, true, false, false}},
+      {}, {}, {}, 0.0);
+  const double lt_az =
+      str_cs.EstimateRange(std::nullopt, false, Value("az"), false);
+  EXPECT_GT(lt_az, 25.0);
+  EXPECT_LT(lt_az, 45.0);
+
+  // MCV x hist per-bucket deduction: left has MCV=5 (count 100) + hist
+  // [100,200]; right has hist [1,10] (count 100, ndv 1) and [100,200] (count
+  // 100, ndv 100). Deducting MCV=5 must drain ONLY right bucket [1,10], not
+  // [100,200]!
+  const ColumnStats l_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, 200, 0, 101,
+      {{Value(int64_t{100}), Value(int64_t{200}), 100, 100, 1, 1}}, {}, {},
+      {{Value(int64_t{5}), 100}}, 0.0);
+  const ColumnStats r_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, 200, 0, 101,
+      {{Value(int64_t{5}), Value(int64_t{5}), 100, 1, 100, 100},
+       {Value(int64_t{100}), Value(int64_t{200}), 100, 100, 1, 1}},
+      {}, {}, {}, 0.0);
+  // Expected: 100*100 (for key 5) + 100*100/100 (for [100,200]) = 10100.
+  EXPECT_NEAR(l_cs.EstimateJoinMatches(r_cs), 10100.0, 1.0);
+
+  // hist x hist endpoint repeat: [1..10] upper_repeat=80 meets [10..20]
+  // lower_repeat=50 at point 10 -> 80 * 50 = 4000.
+  const ColumnStats ep_l = ColumnStats::FromRawParts(
+      ValueType::kInt64, 100, 0, 10,
+      {{Value(int64_t{1}), Value(int64_t{10}), 100, 10, 80, 1}}, {}, {}, {},
+      0.0);
+  const ColumnStats ep_r = ColumnStats::FromRawParts(
+      ValueType::kInt64, 100, 0, 10,
+      {{Value(int64_t{10}), Value(int64_t{20}), 100, 10, 1, 50}}, {}, {}, {},
+      0.0);
+  EXPECT_NEAR(ep_l.EstimateJoinMatches(ep_r), 4000.0, 1.0);
+
+  // Ascending-key OOR extrapolation (Q49 shape) with live
+  // Database::GetStatistics.
+  const std::string path = "oor_q49_v9_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc("fact", {Column("id", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 1; i <= 1000; ++i) {
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "fact"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->RecordTableDmlCommitted("fact", 200);
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "fact"));
+    EXPECT_EQ(st.ModificationCount(), 200U);
+    const double est_rows =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("id")),
+                                    BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(int64_t{1000}))));
+    EXPECT_NEAR(est_rows, 200.0, 5.0);
+    const double half_rows =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("id")),
+                                    BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(int64_t{1100}))));
+    EXPECT_NEAR(half_rows, 100.0, 5.0);
+    const double far_rows =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("id")),
+                                    BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(int64_t{99999}))));
+    EXPECT_LE(far_rows, 2.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb

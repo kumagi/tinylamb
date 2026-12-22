@@ -3692,6 +3692,94 @@ long double Position(const Value& value, uint8_t collation, size_t offset) {
   }
 }
 
+// Adaptive-alphabet string/scalar interpolation (PostgreSQL
+// convert_string_to_scalar style) shared by ClipToRange, EstimateLessThan, and
+// EstimateJoinMatches so narrow ASCII ranges (e.g. 'aaa'..'zzz') are not
+// distorted by a fixed base-257 radix.
+double InterpolateSubrangeFraction(const Value& lo, const Value& hi,
+                                   const Value& sub_lo, const Value& sub_hi,
+                                   uint8_t collation, double fallback) {
+  if ((lo.type == ValueType::kVarChar || lo.type == ValueType::kBytes) &&
+      hi.type == lo.type && sub_lo.type == lo.type && sub_hi.type == lo.type) {
+    const bool ci = lo.type == ValueType::kVarChar &&
+                    CollationOf(collation) == Collation::kCaseInsensitive &&
+                    !lo.IsJson() && !hi.IsJson();
+    const size_t lcp = CommonPrefixLen(lo, hi, collation);
+    auto byte_at = [&](std::string_view sv, size_t idx,
+                       uint8_t* out) noexcept -> bool {
+      if (idx >= sv.size()) {
+        return false;
+      }
+      uint8_t b = static_cast<uint8_t>(sv[idx]);
+      if (ci && b >= 'A' && b <= 'Z') {
+        b = static_cast<uint8_t>(b - 'A' + 'a');
+      }
+      *out = b;
+      return true;
+    };
+    const std::array<std::string_view, 4> svs = {
+        lo.value.varchar_value, hi.value.varchar_value,
+        sub_lo.value.varchar_value, sub_hi.value.varchar_value};
+    uint8_t min_b = 255;
+    uint8_t max_b = 0;
+    bool any_b = false;
+    for (std::string_view sv : svs) {
+      for (size_t i = 0; i < 12; ++i) {
+        uint8_t b = 0;
+        if (byte_at(sv, lcp + i, &b)) {
+          min_b = std::min(min_b, b);
+          max_b = std::max(max_b, b);
+          any_b = true;
+        }
+      }
+    }
+    if (!any_b) {
+      return fallback;
+    }
+    const long double base = static_cast<long double>((max_b - min_b) + 2U);
+    const size_t depth = (max_b - min_b) + 2U <= 64U ? 10U : 8U;
+    auto encode = [&](std::string_view sv) noexcept -> long double {
+      long double acc = 0.0L;
+      for (size_t i = 0; i < depth; ++i) {
+        acc *= base;
+        uint8_t b = 0;
+        if (byte_at(sv, lcp + i, &b)) {
+          acc += static_cast<long double>((b - min_b) + 1U);
+        }
+      }
+      return acc;
+    };
+    const long double p_lo = encode(svs[0]);
+    const long double p_hi = encode(svs[1]);
+    const long double span = p_hi - p_lo;
+    if (!std::isfinite(span) || span <= 0.0L) {
+      return fallback;
+    }
+    const long double s_lo = std::clamp(encode(svs[2]), p_lo, p_hi);
+    const long double s_hi = std::clamp(encode(svs[3]), s_lo, p_hi);
+    const double raw = Dbl((s_hi - s_lo) / span);
+    return std::isfinite(raw) ? std::clamp(raw, 0.0, 1.0) : fallback;
+  }
+  const long double p_lo = Position(lo, collation, 0);
+  const long double p_hi = Position(hi, collation, 0);
+  const long double span = p_hi - p_lo;
+  if (!std::isfinite(span) || span <= 0.0L) {
+    return fallback;
+  }
+  const long double s_lo = Position(sub_lo, collation, 0);
+  const long double s_hi = Position(sub_hi, collation, 0);
+  if (!std::isfinite(s_lo) || !std::isfinite(s_hi)) {
+    return fallback;
+  }
+  const double raw = Dbl((s_hi - s_lo) / span);
+  return std::isfinite(raw) ? std::clamp(raw, 0.0, 1.0) : fallback;
+}
+
+double InterpolateFraction(const Value& lo, const Value& hi, const Value& q,
+                           uint8_t collation, double fallback) {
+  return InterpolateSubrangeFraction(lo, hi, lo, q, collation, fallback);
+}
+
 bool ParseAsciiUint(std::string_view sv, size_t* pos, size_t min_digits,
                     size_t max_digits, int64_t* out) noexcept {
   const size_t start = *pos;
@@ -4068,12 +4156,37 @@ struct LikePrefixRange {
   bool has_underscore{false};
 };
 
+struct ParsedLikePrefix {
+  std::string literal;
+  bool has_wildcard{false};
+  size_t wild_pos{0};
+};
+
+ParsedLikePrefix ParseLikePrefix(std::string_view pat) {
+  ParsedLikePrefix out;
+  out.literal.reserve(pat.size());
+  for (size_t i = 0; i < pat.size(); ++i) {
+    const char c = pat[i];
+    if (c == '\\' && i + 1 < pat.size()) {
+      out.literal.push_back(pat[++i]);
+      continue;
+    }
+    if (c == '%' || c == '_') {
+      out.has_wildcard = true;
+      out.wild_pos = i;
+      return out;
+    }
+    out.literal.push_back(c);
+  }
+  return out;
+}
+
 std::optional<LikePrefixRange> ExtractLikePrefixRange(std::string_view pat) {
-  const size_t wild = pat.find_first_of("%_\\");
-  if (wild == std::string_view::npos || wild == 0 || pat[wild] != '%') {
+  ParsedLikePrefix parsed = ParseLikePrefix(pat);
+  if (!parsed.has_wildcard || parsed.literal.empty()) {
     return std::nullopt;
   }
-  std::string lo(pat.substr(0, wild));
+  std::string lo = std::move(parsed.literal);
   std::string hi = lo;
   while (!hi.empty() && static_cast<unsigned char>(hi.back()) == 0xFF) {
     hi.pop_back();
@@ -4085,8 +4198,8 @@ std::optional<LikePrefixRange> ExtractLikePrefixRange(std::string_view pat) {
   }
   size_t extra_segs = 0;
   bool in_seg = false;
-  bool has_underscore = false;
-  for (size_t i = wild + 1; i < pat.size(); ++i) {
+  bool has_underscore = (pat[parsed.wild_pos] == '_');
+  for (size_t i = parsed.wild_pos + 1; i < pat.size(); ++i) {
     const char c = pat[i];
     if (c == '\\' && i + 1 < pat.size()) {
       if (!in_seg) {
@@ -4255,11 +4368,127 @@ double ClampProbability(double p) {
 
 constexpr double kUnmeasuredDefaultRows = 1000.0;
 
+std::optional<bool> ValueSatisfies(const Value& value, BinaryOperation op,
+                                   const Value& boundary,
+                                   Collation coll = Collation::kNone);
+
+bool GetDomainMinMax(const ColumnStats& stats, const Value** lo_out,
+                     const Value** hi_out, bool* lo_exact = nullptr,
+                     bool* hi_exact = nullptr) noexcept {
+  if (stats.MinMax().has_value() && !IsDoubleNaN(stats.MinMax()->min_value) &&
+      !IsDoubleNaN(stats.MinMax()->max_value)) {
+    *lo_out = &stats.MinMax()->min_value;
+    *hi_out = &stats.MinMax()->max_value;
+    if (lo_exact != nullptr) *lo_exact = stats.MinMax()->min_exact;
+    if (hi_exact != nullptr) *hi_exact = stats.MinMax()->max_exact;
+    return true;
+  }
+  const auto& lowest = stats.LowestValues();
+  const auto& highest = stats.HighestValues();
+  if (!lowest.empty() && !highest.empty() &&
+      !IsDoubleNaN(lowest.front().value) &&
+      !IsDoubleNaN(highest.back().value)) {
+    *lo_out = &lowest.front().value;
+    *hi_out = &highest.back().value;
+    if (lo_exact != nullptr) *lo_exact = !lowest.front().truncated;
+    if (hi_exact != nullptr) *hi_exact = !highest.back().truncated;
+    return true;
+  }
+  return false;
+}
+
+// Extrapolates expected rows in `(dom_hi, dom_hi + avg_step * ext_rows]` for
+// ascending / strongly correlated numeric/temporal columns when uncommitted-to-
+// stats mutations exist (fixes Q49 OOR range underestimation after appends).
+double ExtrapolateAscendingOorRows(const ColumnStats& stats,
+                                   const std::optional<Value>& lower,
+                                   const std::optional<Value>& upper,
+                                   uint64_t mod_count) noexcept {
+  if (mod_count == 0 || stats.Unmeasured() || stats.NonNullCount() == 0 ||
+      stats.Distinct() < 10 || !IsGapMetricType(stats.Type()) ||
+      (!stats.IsNonDecreasing() && stats.Correlation() < 0.9)) {
+    return 0.0;
+  }
+  const Value* dom_lo = nullptr;
+  const Value* dom_hi = nullptr;
+  if (!GetDomainMinMax(stats, &dom_lo, &dom_hi)) {
+    return 0.0;
+  }
+  const long double p_lo = Position(*dom_lo, 0, 0);
+  const long double p_hi = Position(*dom_hi, 0, 0);
+  const long double span = p_hi - p_lo;
+  if (!std::isfinite(p_lo) || !std::isfinite(p_hi) || !std::isfinite(span) ||
+      !(span > 0.0L)) {
+    return 0.0;
+  }
+  const double ext_rows =
+      stats.IsNonDecreasing() ? Dbl(mod_count) : (0.5 * Dbl(mod_count));
+  if (!(ext_rows > 0.0)) {
+    return 0.0;
+  }
+  const long double avg_step = span / static_cast<long double>(std::max<size_t>(
+                                          1, stats.Distinct() - 1));
+  const long double ext_span = avg_step * static_cast<long double>(ext_rows);
+  if (!std::isfinite(ext_span) || !(ext_span > 0.0L)) {
+    return 0.0;
+  }
+  const long double ext_hi = p_hi + ext_span;
+  long double a = p_hi;
+  if (lower.has_value()) {
+    const long double ql = Position(*lower, 0, 0);
+    if (std::isnan(ql) || ql >= ext_hi) {
+      return 0.0;
+    }
+    if (ql > p_hi) {
+      a = ql;
+    }
+  }
+  long double b = ext_hi;
+  if (upper.has_value()) {
+    const long double qu = Position(*upper, 0, 0);
+    if (std::isnan(qu) || qu <= p_hi) {
+      return 0.0;
+    }
+    if (qu < ext_hi) {
+      b = qu;
+    }
+  }
+  if (!(b > a)) {
+    return 0.0;
+  }
+  const double frac = std::clamp(Dbl((b - a) / ext_span), 0.0, 1.0);
+  return ext_rows * frac;
+}
+
+double UniformLessThanProb(long double a, long double b, long double c,
+                           long double d) noexcept {
+  if (b <= c) {
+    return 1.0;
+  }
+  if (a >= d) {
+    return 0.0;
+  }
+  const long double w1 = b - a;
+  const long double w2 = d - c;
+  if (!(w1 > 0.0L) || !(w2 > 0.0L)) {
+    return 0.5;
+  }
+  // Exact P(U[a,b] < U[c,d]) over overlapping x in [max(a,c), min(b,d)].
+  const long double ol = std::max(a, c);
+  const long double oh = std::min(b, d);
+  const long double left_prob = ol > a ? (ol - a) / w1 : 0.0L;
+  const long double mid_len = oh > ol ? (oh - ol) : 0.0L;
+  const long double mid_prob = (mid_len / w1) * ((d - (0.5L * (ol + oh))) / w2);
+  return std::clamp(Dbl(left_prob + mid_prob), 0.0, 1.0);
+}
+
 double ColumnConstantSelectivity(const ColumnStats& stats, size_t rows,
                                  BinaryOperation op, const Value& raw_value,
                                  bool* is_blind_fallback = nullptr,
                                  bool apply_oor_floor = true,
-                                 bool schema_unsigned = false) {
+                                 bool schema_unsigned = false,
+                                 bool is_sampled = false,
+                                 uint64_t mod_count = 0) {
   if (raw_value.IsNull()) {
     return 0.0;
   }
@@ -4322,9 +4551,14 @@ double ColumnConstantSelectivity(const ColumnStats& stats, size_t rows,
       const double eq = stats.EstimateEqual(cb.value);
       count = floor_if_oor(std::max(0.0, nn - eq));
     } else if (DecodeRangeOp(cb.op, &is_upper, &inc)) {
+      const std::optional<Value> lo =
+          is_upper ? std::nullopt : std::optional<Value>(cb.value);
+      const std::optional<Value> hi =
+          is_upper ? std::optional<Value>(cb.value) : std::nullopt;
       const double raw_cnt =
-          is_upper ? stats.EstimateRange(std::nullopt, false, cb.value, inc)
-                   : stats.EstimateRange(cb.value, inc, std::nullopt, false);
+          stats.EstimateRange(lo, is_upper ? false : inc, hi,
+                              is_upper ? inc : false) +
+          ExtrapolateAscendingOorRows(stats, lo, hi, mod_count);
       count = floor_if_oor(raw_cnt);
     }
     return ClampProbability(count / Dbl(rows));
@@ -4343,35 +4577,87 @@ double ColumnConstantSelectivity(const ColumnStats& stats, size_t rows,
                                             : 0.0;
       }
     }
-    const bool has_wildcard = (value->type == ValueType::kVarChar ||
-                               value->type == ValueType::kBytes) &&
-                              value->value.varchar_value.find_first_of(
-                                  "%_\\") != std::string_view::npos;
+    const bool is_str =
+        value->type == ValueType::kVarChar || value->type == ValueType::kBytes;
+    const ParsedLikePrefix parsed =
+        is_str ? ParseLikePrefix(value->value.varchar_value)
+               : ParsedLikePrefix{};
     double match = 0.0;
-    if (!has_wildcard) {
-      match = stats.EstimateEqual(*value);
+    if (!is_str || !parsed.has_wildcard) {
+      Value lit = is_str ? (value->type == ValueType::kVarChar
+                                ? Value(std::string(parsed.literal))
+                                      .WithCollation(value->Collation())
+                                : Value::Bytes(parsed.literal))
+                         : *value;
+      match = stats.EstimateEqual(lit);
     } else if (value->type == ValueType::kVarChar &&
                !value->IsCaseInsensitive() &&
                CollationOf(stats.CollationId()) !=
                    Collation::kCaseInsensitive) {
-      if (auto pr = ExtractLikePrefixRange(value->value.varchar_value);
-          pr.has_value()) {
-        match = stats.EstimateRange(pr->lower, true, pr->upper, false);
+      const std::string_view pat = value->value.varchar_value;
+      const Collation coll = CollationOf(stats.CollationId());
+      const double ds = stats.DistScale();
+      double mcv_match = 0.0;
+      double mcv_total = 0.0;
+      double mcv_in_prefix = 0.0;
+      const auto pr = ExtractLikePrefixRange(pat);
+      for (const ValueFrequency& f : stats.MostCommonValues()) {
+        if (f.truncated || f.count == 0 ||
+            f.value.type != ValueType::kVarChar) {
+          continue;
+        }
+        const double fc = Dbl(f.count) * ds;
+        mcv_total += fc;
+        const auto sat =
+            ValueSatisfies(f.value, BinaryOperation::kLike, *value, coll);
+        if (sat.has_value() && *sat) {
+          mcv_match += fc;
+        }
+        if (pr.has_value()) {
+          const int cl = CompareUnderCollation(f.value, pr->lower, coll);
+          const bool ok_u =
+              !pr->upper.has_value() ||
+              CompareUnderCollation(f.value, *pr->upper, coll) < 0;
+          if (cl >= 0 && ok_u) {
+            mcv_in_prefix += fc;
+          }
+        }
+      }
+      const double residual_nn = std::max(0.0, nn - mcv_total);
+      if (mcv_total >= nn - 1e-9) {
+        match = mcv_match;
+      } else if (pr.has_value()) {
+        const double range_cnt =
+            stats.EstimateRange(pr->lower, true, pr->upper, false);
+        double res_range = std::max(0.0, range_cnt - mcv_in_prefix);
         if (pr->extra_literal_segments > 0) {
-          match *= std::pow(
+          res_range *= std::pow(
               0.25, Dbl(std::min<size_t>(pr->extra_literal_segments, 4)));
         }
         if (pr->has_underscore) {
-          match *= 0.5;
+          res_range *= 0.5;
         }
+        match = std::min(nn, mcv_match + res_range);
       } else {
-        if (is_blind_fallback != nullptr) {
-          *is_blind_fallback = true;
+        std::optional<double> bigram_sel;
+        if (stats.BigramDf() != nullptr) {
+          if (const auto q = fulltext::LikePatternSearchQuery(pat);
+              q.has_value()) {
+            bigram_sel = stats.EstimateBigramSelectivity(*q, is_sampled);
+          }
         }
-        const double base = stats.Distinct() == 0
-                                ? 0.0
-                                : 1.0 / std::sqrt(Dbl(stats.Distinct()));
-        match = nn * std::clamp(base, 0.05, 0.25);
+        if (bigram_sel.has_value()) {
+          match = std::max(mcv_match, std::min(nn, nn * (*bigram_sel)));
+        } else {
+          if (is_blind_fallback != nullptr) {
+            *is_blind_fallback = true;
+          }
+          const double base = stats.Distinct() == 0
+                                  ? 0.0
+                                  : 1.0 / std::sqrt(Dbl(stats.Distinct()));
+          match = std::min(
+              nn, mcv_match + (residual_nn * std::clamp(base, 0.05, 0.25)));
+        }
       }
     } else {
       if (is_blind_fallback != nullptr) {
@@ -4422,8 +4708,7 @@ std::optional<AtomicColumnPredicate> ExtractAtomicPredicate(
 }
 
 std::optional<bool> ValueSatisfies(const Value& value, BinaryOperation op,
-                                   const Value& boundary,
-                                   Collation coll = Collation::kNone) {
+                                   const Value& boundary, Collation coll) {
   if (value.IsNull() || boundary.IsNull()) {
     return false;
   }
@@ -4777,8 +5062,32 @@ double EstimateColumnConjuncts(const TableStatistics& table,
       }
     }
   }
+  std::vector<Value> neq_vals;
+  std::vector<const GroupedAtom*> other_non_range;
+  other_non_range.reserve(non_range.size());
+  for (const GroupedAtom* o : non_range) {
+    if (o->atom.operation == BinaryOperation::kNotEquals) {
+      if (o->atom.value.IsNull()) {
+        return 0.0;
+      }
+      if (IsDoubleNaN(o->atom.value)) {
+        // col != NaN is TRUE for every non-null row (incl. NaN).
+        continue;
+      }
+      const CoercedBound cb = CoerceBound(
+          o->atom.value, stats.Type(), is_unsigned, BinaryOperation::kEquals);
+      if (cb.kind == CoercedBound::Kind::kValue) {
+        neq_vals.push_back(std::move(cb.value));
+      } else if (cb.kind == CoercedBound::Kind::kUnknown) {
+        other_non_range.push_back(o);
+      }
+    } else {
+      other_non_range.push_back(o);
+    }
+  }
   double sel = 1.0;
-  if (any_range) {
+  const double nn = Dbl(stats.NonNullCount());
+  if (any_range || !neq_vals.empty()) {
     if (table.Rows() == 0 || stats.NonNullCount() == 0) {
       return 0.0;
     }
@@ -4788,13 +5097,41 @@ double EstimateColumnConjuncts(const TableStatistics& table,
         return 0.0;
       }
     }
-    double cnt = stats.EstimateRange(lower, lower_inc, upper, upper_inc);
-    if (cnt < 1.0) {
-      cnt = std::min(1.0, Dbl(stats.NonNullCount()));
+    double cnt =
+        any_range ? (stats.EstimateRange(lower, lower_inc, upper, upper_inc) +
+                     ExtrapolateAscendingOorRows(stats, lower, upper,
+                                                 table.ModificationCount()))
+                  : nn;
+    const std::vector<size_t> distinct_neq =
+        FirstDistinctValueIndices(neq_vals, coll);
+    bool subtracted_any = false;
+    for (const size_t idx : distinct_neq) {
+      const Value& nv = neq_vals[idx];
+      if (lower.has_value()) {
+        const int cl = CompareUnderCollation(nv, *lower, coll);
+        if (cl < 0 || (cl == 0 && !lower_inc)) {
+          continue;
+        }
+      }
+      if (upper.has_value()) {
+        const int cu = CompareUnderCollation(nv, *upper, coll);
+        if (cu > 0 || (cu == 0 && !upper_inc)) {
+          continue;
+        }
+      }
+      cnt -= stats.EstimateEqual(nv);
+      subtracted_any = true;
+    }
+    cnt = std::max(0.0, cnt);
+    const bool provably_exhausted = !any_range && subtracted_any &&
+                                    cnt == 0.0 && !stats.HasTruncatedValues() &&
+                                    distinct_neq.size() >= stats.Distinct();
+    if (!provably_exhausted && cnt < 1.0) {
+      cnt = std::min(1.0, nn);
     }
     sel = ClampProbability(cnt / Dbl(table.Rows()));
   }
-  for (const GroupedAtom* o : non_range) {
+  for (const GroupedAtom* o : other_non_range) {
     sel = std::min(
         sel, EstimatePredicate(table, schema, o->expr, is_blind_fallback));
   }
@@ -4825,20 +5162,41 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
   if (unique.size() == 1) {
     return EstimatePredicate(table, schema, unique.front(), is_blind_fallback);
   }
-  std::vector<std::pair<int, std::vector<GroupedAtom>>> col_groups;
+  struct ColGroupEntry {
+    int col{-1};
+    std::vector<GroupedAtom> atoms;
+    std::vector<Expression> in_exprs;
+  };
+  std::vector<ColGroupEntry> col_groups;
+  auto find_or_add_group = [&](int col) -> ColGroupEntry& {
+    auto it = std::ranges::find_if(
+        col_groups, [&](const ColGroupEntry& g) { return g.col == col; });
+    if (it == col_groups.end()) {
+      col_groups.push_back(
+          ColGroupEntry{.col = col, .atoms = {}, .in_exprs = {}});
+      return col_groups.back();
+    }
+    return *it;
+  };
   std::vector<std::pair<CosineDistanceBound, Expression>> cos_conjs;
   std::vector<Expression> others;
   for (const Expression& conj : unique) {
     if (auto atom = ExtractAtomicPredicate(schema, conj);
         atom && atom->column >= 0 &&
         static_cast<size_t>(atom->column) < table.Columns()) {
-      auto it = std::ranges::find_if(
-          col_groups, [&](const auto& g) { return g.first == atom->column; });
-      if (it == col_groups.end()) {
-        col_groups.emplace_back(atom->column, std::vector<GroupedAtom>{});
-        it = std::prev(col_groups.end());
+      find_or_add_group(atom->column)
+          .atoms.push_back(GroupedAtom{.atom = std::move(*atom), .expr = conj});
+    } else if (conj && conj->Type() == TypeTag::kInExp &&
+               conj->AsInExpression().child_ &&
+               conj->AsInExpression().child_->Type() == TypeTag::kColumnValue) {
+      const int off = ResolveStatsColumn(
+          table, schema,
+          conj->AsInExpression().child_->AsColumnValue().GetColumnName());
+      if (off >= 0) {
+        find_or_add_group(off).in_exprs.push_back(conj);
+      } else {
+        others.push_back(conj);
       }
-      it->second.push_back(GroupedAtom{.atom = std::move(*atom), .expr = conj});
     } else if (auto cos = ExtractCosineDistanceBound(table, schema, conj)) {
       cos_conjs.emplace_back(std::move(*cos), conj);
     } else {
@@ -4851,11 +5209,19 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
   std::string_view pk_schema;
   bool single_table_schema = true;
   std::string_view first_schema;
-  std::vector<std::pair<size_t, double>> non_pk_col_sels;
+  struct ColSelEntry {
+    size_t col{0};
+    double sel{1.0};
+    bool is_eq_or_in{false};
+  };
+  std::vector<ColSelEntry> non_pk_col_sels;
   non_pk_col_sels.reserve(col_groups.size());
-  // Detect x IS NULL AND (x IS NOT NULL | null-rejecting predicate on x).
+  // Detect x IS NULL AND (x IS NOT NULL | null-rejecting predicate on x), and
+  // drop redundant x IS NOT NULL when a null-rejecting predicate on x already
+  // exists in col_groups so selectivity is not double-multiplied.
   {
     std::vector<uint8_t> null_state(table.Columns(), 0);  // 1=null, 2=non-null
+    std::vector<uint8_t> null_rejected_by_group(table.Columns(), 0);
     auto mark = [&](int off, uint8_t bit) -> bool {
       if (off < 0 || static_cast<size_t>(off) >= null_state.size()) {
         return true;
@@ -4864,14 +5230,21 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
       st |= bit;
       return st != 3U;
     };
-    for (const auto& [col, atoms] : col_groups) {
-      for (const GroupedAtom& ga : atoms) {
+    for (const ColGroupEntry& grp : col_groups) {
+      if (!grp.in_exprs.empty()) {
+        if (!mark(grp.col, 2U)) {
+          return 0.0;
+        }
+        null_rejected_by_group[static_cast<size_t>(grp.col)] = 1;
+      }
+      for (const GroupedAtom& ga : grp.atoms) {
         if (IsRelationalOp(ga.atom.operation) ||
             ga.atom.operation == BinaryOperation::kLike ||
             ga.atom.operation == BinaryOperation::kNotLike) {
-          if (!mark(col, 2U)) {
+          if (!mark(grp.col, 2U)) {
             return 0.0;
           }
+          null_rejected_by_group[static_cast<size_t>(grp.col)] = 1;
         }
       }
     }
@@ -4890,20 +5263,122 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
         }
       }
     }
+    std::erase_if(others, [&](const Expression& other) {
+      if (!other || other->Type() != TypeTag::kUnaryExp) {
+        return false;
+      }
+      const auto& u = other->AsUnaryExpression();
+      if (u.Op() != UnaryOperation::kIsNotNull || !u.Child() ||
+          u.Child()->Type() != TypeTag::kColumnValue) {
+        return false;
+      }
+      const int off = ResolveStatsColumn(
+          table, schema, u.Child()->AsColumnValue().GetColumnName());
+      return off >= 0 && null_rejected_by_group[static_cast<size_t>(off)] != 0;
+    });
   }
-  for (const auto& [col, atoms] : col_groups) {
-    const double s =
-        EstimateColumnConjuncts(table, schema, col, atoms, is_blind_fallback);
+  for (const ColGroupEntry& grp : col_groups) {
+    const int col = grp.col;
+    const auto& atoms = grp.atoms;
+    const auto& in_exprs = grp.in_exprs;
+    const Column& c = schema.GetColumn(static_cast<size_t>(col));
+    const ColumnStats& cs = table.Column(static_cast<size_t>(col));
+    const Collation coll = CollationOf(cs.CollationId());
+    double s = 1.0;
+    if (in_exprs.empty()) {
+      s = EstimateColumnConjuncts(table, schema, col, atoms, is_blind_fallback);
+    } else if (atoms.empty() && in_exprs.size() == 1) {
+      s = EstimatePredicate(table, schema, in_exprs[0], is_blind_fallback);
+    } else {
+      // Intersect constant IN-list values against every IN list and atomic
+      // predicate on this column to catch contradictions (e.g. x IN (1,2) AND
+      // x > 5) without double-counting.
+      const bool is_unsigned =
+          IsUnsignedColumn(schema, static_cast<size_t>(col), cs);
+      bool all_const_in = !cs.Unmeasured();
+      std::vector<std::vector<Value>> parsed_ins;
+      if (all_const_in) {
+        for (const Expression& ie : in_exprs) {
+          std::vector<Value> cur;
+          for (const Expression& item : ie->AsInExpression().list_) {
+            if (!item || item->Type() != TypeTag::kConstantValue) {
+              all_const_in = false;
+              break;
+            }
+            CoercedBound cb =
+                CoerceBound(item->AsConstantValue().GetValue(), cs.Type(),
+                            is_unsigned, BinaryOperation::kEquals);
+            if (cb.kind == CoercedBound::Kind::kUnknown) {
+              all_const_in = false;
+              break;
+            }
+            if (cb.kind == CoercedBound::Kind::kValue) {
+              cur.push_back(std::move(cb.value));
+            }
+          }
+          if (!all_const_in) {
+            break;
+          }
+          parsed_ins.push_back(std::move(cur));
+        }
+      }
+      if (all_const_in && !parsed_ins.empty()) {
+        if (table.Rows() == 0 || cs.NonNullCount() == 0) {
+          return 0.0;
+        }
+        std::vector<Value> survivors;
+        for (const size_t idx :
+             FirstDistinctValueIndices(parsed_ins[0], coll)) {
+          const Value& cand = parsed_ins[0][idx];
+          bool keep = true;
+          for (size_t k = 1; k < parsed_ins.size() && keep; ++k) {
+            keep = std::ranges::any_of(parsed_ins[k], [&](const Value& ov) {
+              return CompareUnderCollation(cand, ov, coll) == 0;
+            });
+          }
+          for (const GroupedAtom& ga : atoms) {
+            if (!keep) {
+              break;
+            }
+            const auto sat =
+                ValueSatisfies(cand, ga.atom.operation, ga.atom.value, coll);
+            if (sat.has_value() && !*sat) {
+              keep = false;
+            }
+          }
+          if (keep) {
+            survivors.push_back(cand);
+          }
+        }
+        if (survivors.empty()) {
+          return 0.0;
+        }
+        double total_eq = 0.0;
+        for (const Value& sv : survivors) {
+          total_eq += cs.EstimateEqual(sv);
+        }
+        const double floored =
+            std::min(Dbl(cs.NonNullCount()), std::max(total_eq, 1.0));
+        s = ClampProbability(floored / Dbl(table.Rows()));
+      } else {
+        if (!atoms.empty()) {
+          s = std::min(s, EstimateColumnConjuncts(table, schema, col, atoms,
+                                                  is_blind_fallback));
+        }
+        for (const Expression& ie : in_exprs) {
+          s = std::min(s,
+                       EstimatePredicate(table, schema, ie, is_blind_fallback));
+        }
+      }
+    }
     if (s == 0.0) {
       return 0.0;
     }
-    const Column& c = schema.GetColumn(static_cast<size_t>(col));
     if (first_schema.empty()) {
       first_schema = c.Name().schema;
     } else if (c.Name().schema != first_schema) {
       single_table_schema = false;
     }
-    const ColumnStats& cs = table.Column(static_cast<size_t>(col));
     // Gate the PK shortcut on a base-table layout stamp or a proven
     // exact L_inf <= 1.0 norm so post-join/post-UNNEST schemas that still
     // carry Constraint::kPrimaryKey do not suppress other conjuncts.
@@ -4918,12 +5393,17 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
     const bool has_eq = std::ranges::any_of(atoms, [](const GroupedAtom& ga) {
       return ga.atom.operation == BinaryOperation::kEquals;
     });
+    const bool is_eq_or_in = has_eq || !in_exprs.empty();
     if (is_unique_key && has_eq) {
       has_pk_eq = true;
       pk_schema = c.Name().schema;
       pk_eq_sel = std::min(pk_eq_sel, s);
     } else {
-      non_pk_col_sels.emplace_back(static_cast<size_t>(col), s);
+      non_pk_col_sels.push_back(ColSelEntry{
+          .col = static_cast<size_t>(col),
+          .sel = s,
+          .is_eq_or_in = is_eq_or_in,
+      });
     }
   }
   if (has_pk_eq && single_table_schema && pk_schema == first_schema) {
@@ -4932,8 +5412,9 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
     // must not cascade into sub-row underestimation when non-contradictory.
     total = pk_eq_sel;
   } else {
-    // Phase 6A: combine functionally dependent columns using ExtendedStats
-    // before multiplying remaining independent selectivities.
+    // Combine functionally dependent columns using ExtendedStats (restricted
+    // to equality/IN predicates, where FD semantics apply) before multiplying
+    // remaining independent selectivities.
     std::vector<bool> absorbed(non_pk_col_sels.size(), false);
     if (single_table_schema && table.FunctionalDeps() != nullptr &&
         !table.FunctionalDeps()->empty() && non_pk_col_sels.size() >= 2) {
@@ -4946,21 +5427,21 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
         size_t det_idx = non_pk_col_sels.size();
         size_t dep_idx = non_pk_col_sels.size();
         for (size_t i = 0; i < non_pk_col_sels.size(); ++i) {
-          if (absorbed[i]) {
+          if (absorbed[i] || !non_pk_col_sels[i].is_eq_or_in) {
             continue;
           }
-          if (non_pk_col_sels[i].first == det_c) {
+          if (non_pk_col_sels[i].col == det_c) {
             det_idx = i;
-          } else if (non_pk_col_sels[i].first == dep_c) {
+          } else if (non_pk_col_sels[i].col == dep_c) {
             dep_idx = i;
           }
         }
         if (det_idx < non_pk_col_sels.size() &&
             dep_idx < non_pk_col_sels.size() && det_idx != dep_idx) {
-          non_pk_col_sels[det_idx].second =
+          non_pk_col_sels[det_idx].sel =
               stats::ExtendedStats::CombineWithDependency(
-                  non_pk_col_sels[det_idx].second,
-                  non_pk_col_sels[dep_idx].second, fd.degree);
+                  non_pk_col_sels[det_idx].sel, non_pk_col_sels[dep_idx].sel,
+                  fd.degree);
           absorbed[dep_idx] = true;
         }
       }
@@ -4969,7 +5450,7 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
     non_pk_sels.reserve(non_pk_col_sels.size() + 1);
     for (size_t i = 0; i < non_pk_col_sels.size(); ++i) {
       if (!absorbed[i]) {
-        non_pk_sels.push_back(non_pk_col_sels[i].second);
+        non_pk_sels.push_back(non_pk_col_sels[i].sel);
       }
     }
     if (has_pk_eq) {
@@ -5088,7 +5569,8 @@ double EstimatePredicate(const TableStatistics& table,
                 st.Unmeasured() ? 0.0 : Dbl(st.NullCount()) / Dbl(table.Rows());
           }
         }
-        const double p_in = EstimatePredicate(table, schema, ch);
+        const double p_in =
+            EstimatePredicate(table, schema, ch, is_blind_fallback);
         return ClampProbability(1.0 - p_in - null_frac);
       }
       if (ch && ch->Type() == TypeTag::kBinaryExp) {
@@ -5100,7 +5582,8 @@ double EstimatePredicate(const TableStatistics& table,
               UnaryExpressionExp(cb.Right(), UnaryOperation::kNot);
           return EstimatePredicate(
               table, schema,
-              BinaryExpressionExp(not_a, BinaryOperation::kOr, not_b));
+              BinaryExpressionExp(not_a, BinaryOperation::kOr, not_b),
+              is_blind_fallback);
         }
         if (cb.Op() == BinaryOperation::kOr) {
           const Expression not_a =
@@ -5109,7 +5592,8 @@ double EstimatePredicate(const TableStatistics& table,
               UnaryExpressionExp(cb.Right(), UnaryOperation::kNot);
           return EstimatePredicate(
               table, schema,
-              BinaryExpressionExp(not_a, BinaryOperation::kAnd, not_b));
+              BinaryExpressionExp(not_a, BinaryOperation::kAnd, not_b),
+              is_blind_fallback);
         }
         if (cb.Op() != BinaryOperation::kIsDistinctFrom &&
             cb.Op() != BinaryOperation::kIsNotDistinctFrom &&
@@ -5131,8 +5615,9 @@ double EstimatePredicate(const TableStatistics& table,
         unknown_frac =
             st.Unmeasured() ? 0.0 : Dbl(st.NullCount()) / Dbl(table.Rows());
       }
-      return ClampProbability(1.0 - EstimatePredicate(table, schema, ch) -
-                              unknown_frac);
+      return ClampProbability(
+          1.0 - EstimatePredicate(table, schema, ch, is_blind_fallback) -
+          unknown_frac);
     }
     if ((unary.Op() == UnaryOperation::kIsNull ||
          unary.Op() == UnaryOperation::kIsNotNull) &&
@@ -5238,6 +5723,24 @@ double EstimatePredicate(const TableStatistics& table,
     const double floored = std::min(nn, std::max(total_eq, 1.0));
     return ClampProbability(floored / Dbl(table.Rows()));
   }
+  if (predicate->Type() == TypeTag::kColumnValue) {
+    const int off = ResolveStatsColumn(
+        table, schema, predicate->AsColumnValue().GetColumnName());
+    if (off >= 0) {
+      const ColumnStats& st = table.Column(static_cast<size_t>(off));
+      const bool is_bool =
+          st.IsBool() || (static_cast<size_t>(off) < schema.ColumnCount() &&
+                          schema.GetColumn(static_cast<size_t>(off)).IsBool());
+      if (is_bool) {
+        if (st.Unmeasured()) {
+          return 0.5;
+        }
+        return ColumnConstantSelectivity(
+            st, table.Rows(), BinaryOperation::kEquals, Value(int64_t{1}),
+            is_blind_fallback, /*apply_oor_floor=*/false, false);
+      }
+    }
+  }
   if (predicate->Type() != TypeTag::kBinaryExp) {
     if (is_blind_fallback != nullptr) {
       *is_blind_fallback = true;
@@ -5251,8 +5754,10 @@ double EstimatePredicate(const TableStatistics& table,
   if (binary.Op() == BinaryOperation::kOr ||
       binary.Op() == BinaryOperation::kXor) {
     if (binary.Op() == BinaryOperation::kXor) {
-      const double l = EstimatePredicate(table, schema, binary.Left());
-      const double r = EstimatePredicate(table, schema, binary.Right());
+      const double l =
+          EstimatePredicate(table, schema, binary.Left(), is_blind_fallback);
+      const double r =
+          EstimatePredicate(table, schema, binary.Right(), is_blind_fallback);
       return ClampProbability((l * (1 - r)) + (r * (1 - l)));
     }
     // Flatten multi-branch OR trees so 3+ same-column disjuncts and overlapping
@@ -5514,16 +6019,21 @@ double EstimatePredicate(const TableStatistics& table,
         return 0.0;
       }
       const Value& v = b->AsConstantValue().GetValue();
-      const double eq_prob =
-          v.IsNull()
-              ? (st.Unmeasured() ? 0.1
-                                 : Dbl(st.NullCount()) / Dbl(table.Rows()))
-              : ColumnConstantSelectivity(
-                    st, table.Rows(), BinaryOperation::kEquals, v, nullptr,
-                    true,
-                    static_cast<size_t>(off) < schema.ColumnCount() &&
-                        schema.GetColumn(static_cast<size_t>(off))
-                            .IsUnsigned());
+      double eq_prob = 0.0;
+      if (v.IsNull()) {
+        eq_prob =
+            st.Unmeasured() ? 0.1 : Dbl(st.NullCount()) / Dbl(table.Rows());
+      } else if (IsDoubleNaN(v)) {
+        eq_prob = (!st.Unmeasured() && st.Type() == ValueType::kDouble)
+                      ? (EstimateNaNCount(st) / Dbl(table.Rows()))
+                      : 0.0;
+      } else {
+        eq_prob = ColumnConstantSelectivity(
+            st, table.Rows(), BinaryOperation::kEquals, v, nullptr, true,
+            static_cast<size_t>(off) < schema.ColumnCount() &&
+                schema.GetColumn(static_cast<size_t>(off)).IsUnsigned(),
+            table.IsSampled(), table.ModificationCount());
+      }
       return is_distinct ? ClampProbability(1.0 - eq_prob)
                          : ClampProbability(eq_prob);
     };
@@ -5547,7 +6057,8 @@ double EstimatePredicate(const TableStatistics& table,
         table.Column(col_idx), table.Rows(), atom->operation, atom->value,
         is_blind_fallback, true,
         col_idx < schema.ColumnCount() &&
-            schema.GetColumn(col_idx).IsUnsigned());
+            schema.GetColumn(col_idx).IsUnsigned(),
+        table.IsSampled(), table.ModificationCount());
   }
   if (binary.Left()->Type() == TypeTag::kColumnValue &&
       binary.Right()->Type() == TypeTag::kColumnValue &&
@@ -5611,10 +6122,61 @@ double EstimatePredicate(const TableStatistics& table,
           return ClampProbability(both_nn - eq_sel);
         case BinaryOperation::kLessThan:
         case BinaryOperation::kGreaterThan:
-          return ClampProbability(0.5 * (both_nn - eq_sel));
         case BinaryOperation::kLessThanEquals:
-        case BinaryOperation::kGreaterThanEquals:
-          return ClampProbability(0.5 * (both_nn - eq_sel) + eq_sel);
+        case BinaryOperation::kGreaterThanEquals: {
+          const bool inc = (op == BinaryOperation::kLessThanEquals ||
+                            op == BinaryOperation::kGreaterThanEquals);
+          if (!l.Unmeasured() && !r.Unmeasured() && l.Type() == r.Type() &&
+              l.CollationId() == r.CollationId() && rows > 0.0) {
+            const bool swap_lr = (op == BinaryOperation::kGreaterThan ||
+                                  op == BinaryOperation::kGreaterThanEquals);
+            const ColumnStats& a_st = swap_lr ? r : l;
+            const ColumnStats& b_st = swap_lr ? l : r;
+            const Value* a_lo = nullptr;
+            const Value* a_hi = nullptr;
+            const Value* b_lo = nullptr;
+            const Value* b_hi = nullptr;
+            if (GetDomainMinMax(a_st, &a_lo, &a_hi) &&
+                GetDomainMinMax(b_st, &b_lo, &b_hi)) {
+              const Collation cc = CollationOf(a_st.CollationId());
+              const double a_fin = std::max(0.0, Dbl(a_st.NonNullCount()) -
+                                                     EstimateNaNCount(a_st)) /
+                                   rows;
+              const double b_fin = std::max(0.0, Dbl(b_st.NonNullCount()) -
+                                                     EstimateNaNCount(b_st)) /
+                                   rows;
+              const double both_fin = a_fin * b_fin;
+              const bool trunc_any =
+                  a_st.HasTruncatedValues() || b_st.HasTruncatedValues();
+              const int hi_vs_lo = CompareUnderCollation(*a_hi, *b_lo, cc);
+              if (!trunc_any && (hi_vs_lo < 0 || (hi_vs_lo == 0 && inc))) {
+                return ClampProbability(both_fin);
+              }
+              const int lo_vs_hi = CompareUnderCollation(*a_lo, *b_hi, cc);
+              if (!trunc_any && (lo_vs_hi > 0 || (lo_vs_hi == 0 && !inc))) {
+                return 0.0;
+              }
+              if (IsGapMetricType(a_st.Type())) {
+                const long double pa0 = Position(*a_lo, 0, 0);
+                const long double pa1 = Position(*a_hi, 0, 0);
+                const long double pb0 = Position(*b_lo, 0, 0);
+                const long double pb1 = Position(*b_hi, 0, 0);
+                if (std::isfinite(pa0) && std::isfinite(pa1) &&
+                    std::isfinite(pb0) && std::isfinite(pb1) && pa1 > pa0 &&
+                    pb1 > pb0) {
+                  const double lt_p = UniformLessThanProb(pa0, pa1, pb0, pb1);
+                  const double p =
+                      inc ? std::min(1.0, lt_p + (eq_sel /
+                                                  std::max(both_fin, 1e-12)))
+                          : lt_p;
+                  return ClampProbability(both_fin * p);
+                }
+              }
+            }
+          }
+          return inc ? ClampProbability(0.5 * (both_nn - eq_sel) + eq_sel)
+                     : ClampProbability(0.5 * (both_nn - eq_sel));
+        }
         default:
           break;
       }
@@ -6373,19 +6935,11 @@ void ColumnStats::ClipToRange(const std::optional<Value>& raw_lower,
     if (clip_lo || clip_hi) {
       const Value new_lo = clip_lo ? *clo : b.lower;
       const Value new_hi = clip_hi ? *chi : b.upper;
-      const size_t lcp = CommonPrefixLen(b.lower, b.upper, collation_);
-      const long double orig_lo = Position(b.lower, collation_, lcp);
-      const long double orig_hi = Position(b.upper, collation_, lcp);
-      const long double span = orig_hi - orig_lo;
-      double frac = 0.5;
-      if (std::isfinite(span) && span > 0.0L) {
-        const long double sub = Position(new_hi, collation_, lcp) -
-                                Position(new_lo, collation_, lcp);
-        if (std::isfinite(sub)) {
-          frac = sub <= 0.0L ? (1.0 / std::max(1.0, Dbl(b.distinct)))
-                             : std::clamp(Dbl(sub / span), 0.0, 1.0);
-        }
-      }
+      const double frac = InterpolateSubrangeFraction(
+          b.lower, b.upper, new_lo, new_hi, collation_,
+          (CompareUnderCollation(new_lo, new_hi, coll) == 0)
+              ? (1.0 / std::max(1.0, Dbl(b.distinct)))
+              : 0.5);
       const size_t rep =
           (!clip_hi && !drop_upper) ? std::min(b.repeat_count, b.count) : 0;
       const size_t interior = b.count > rep ? b.count - rep : 0;
@@ -6798,6 +7352,29 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
       matched_mcv_ndv += 1.0;
     }
   };
+  std::vector<std::pair<size_t, double>> l_bucket_deducts;
+  std::vector<std::pair<size_t, double>> r_bucket_deducts;
+  bool per_bucket_deduct_valid = false;
+  auto record_hist_deduct = [&](const std::vector<HistogramBucket>& h,
+                                const Value& v, double cnt,
+                                std::vector<std::pair<size_t, double>>* dst) {
+    if (!(cnt > 0.0) || h.empty()) {
+      return;
+    }
+    CompactResult cr = CompactValueWithInfo(v, kStoredStringPrefixLength);
+    if (cr.omitted) {
+      return;
+    }
+    const auto it =
+        std::lower_bound(h.begin(), h.end(), cr.value,
+                         [&](const HistogramBucket& b, const Value& target) {
+                           return CmpStatsVal(b.upper, target, coll) < 0;
+                         });
+    if (it != h.end() && !IsDoubleNaN(it->upper) &&
+        CmpStatsVal(cr.value, it->lower, coll) >= 0) {
+      dst->emplace_back(static_cast<size_t>(it - h.begin()), cnt);
+    }
+  };
   if (!l_mcv.empty() || !r_mcv.empty()) {
     const auto fast_mcv_ok = [](const ValueFrequency& f, ValueType t) {
       if (f.count == 0 || f.value.type != t || f.value.IsVector()) {
@@ -6805,7 +7382,7 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
       }
       if (f.value.type == ValueType::kVarChar ||
           f.value.type == ValueType::kBytes) {
-        return f.value.value.varchar_value.size() <= kStoredStringPrefixLength;
+        return f.value.value.varchar_value.size() <= kStoredMcvMaxBytes;
       }
       if (f.value.type == ValueType::kArray ||
           f.value.type == ValueType::kStruct) {
@@ -6871,6 +7448,7 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
         }
         idx.resize(out_n);
       };
+      per_bucket_deduct_valid = true;
       sort_dedup(l_mcv, l_idx);
       sort_dedup(r_mcv, r_idx);
       const double l_nn = Dbl(non_null_count_);
@@ -6889,28 +7467,34 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
           ++li;
           ++ri;
         } else if (c < 0) {
-          record_mcv_pair(
-              std::min(l_nn, Dbl(lf.count) * dist_scale_),
-              EstimateEqualImpl(other, lf.value, /*check_mcv=*/false, &r_sum));
+          const double r_cnt =
+              EstimateEqualImpl(other, lf.value, /*check_mcv=*/false, &r_sum);
+          record_hist_deduct(r_hist, lf.value, r_cnt, &r_bucket_deducts);
+          record_mcv_pair(std::min(l_nn, Dbl(lf.count) * dist_scale_), r_cnt);
           ++li;
         } else {
-          record_mcv_pair(
-              EstimateEqualImpl(*this, rf.value, /*check_mcv=*/false, &l_sum),
-              std::min(r_nn, Dbl(rf.count) * other.dist_scale_));
+          const double l_cnt =
+              EstimateEqualImpl(*this, rf.value, /*check_mcv=*/false, &l_sum);
+          record_hist_deduct(l_hist, rf.value, l_cnt, &l_bucket_deducts);
+          record_mcv_pair(l_cnt,
+                          std::min(r_nn, Dbl(rf.count) * other.dist_scale_));
           ++ri;
         }
       }
       while (li < l_idx.size()) {
         const ValueFrequency& lf = l_mcv[l_idx[li++]];
-        record_mcv_pair(
-            std::min(l_nn, Dbl(lf.count) * dist_scale_),
-            EstimateEqualImpl(other, lf.value, /*check_mcv=*/false, &r_sum));
+        const double r_cnt =
+            EstimateEqualImpl(other, lf.value, /*check_mcv=*/false, &r_sum);
+        record_hist_deduct(r_hist, lf.value, r_cnt, &r_bucket_deducts);
+        record_mcv_pair(std::min(l_nn, Dbl(lf.count) * dist_scale_), r_cnt);
       }
       while (ri < r_idx.size()) {
         const ValueFrequency& rf = r_mcv[r_idx[ri++]];
-        record_mcv_pair(
-            EstimateEqualImpl(*this, rf.value, /*check_mcv=*/false, &l_sum),
-            std::min(r_nn, Dbl(rf.count) * other.dist_scale_));
+        const double l_cnt =
+            EstimateEqualImpl(*this, rf.value, /*check_mcv=*/false, &l_sum);
+        record_hist_deduct(l_hist, rf.value, l_cnt, &l_bucket_deducts);
+        record_mcv_pair(l_cnt,
+                        std::min(r_nn, Dbl(rf.count) * other.dist_scale_));
       }
     } else {
       std::vector<Value> tracked_raw;
@@ -6945,6 +7529,35 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
       r_hist_total += Dbl(r_hist[i].count) * other.dist_scale_;
     }
     if (l_hist_total > 0.0 && r_hist_total > 0.0) {
+      const bool use_per_bucket =
+          per_bucket_deduct_valid &&
+          (!l_bucket_deducts.empty() || !r_bucket_deducts.empty());
+      std::vector<double> l_rem;
+      std::vector<double> r_rem;
+      std::vector<double> l_ndv_rem;
+      std::vector<double> r_ndv_rem;
+      if (use_per_bucket) {
+        l_rem.resize(l_hist.size());
+        l_ndv_rem.resize(l_hist.size());
+        for (size_t i = l_start; i < l_hist.size(); ++i) {
+          l_rem[i] = Dbl(l_hist[i].count) * dist_scale_;
+          l_ndv_rem[i] = Dbl(l_hist[i].distinct);
+        }
+        for (const auto& [bi, d] : l_bucket_deducts) {
+          l_rem[bi] = std::max(0.0, l_rem[bi] - d);
+          l_ndv_rem[bi] = std::max(0.0, l_ndv_rem[bi] - 1.0);
+        }
+        r_rem.resize(r_hist.size());
+        r_ndv_rem.resize(r_hist.size());
+        for (size_t i = r_start; i < r_hist.size(); ++i) {
+          r_rem[i] = Dbl(r_hist[i].count) * other.dist_scale_;
+          r_ndv_rem[i] = Dbl(r_hist[i].distinct);
+        }
+        for (const auto& [bi, d] : r_bucket_deducts) {
+          r_rem[bi] = std::max(0.0, r_rem[bi] - d);
+          r_ndv_rem[bi] = std::max(0.0, r_ndv_rem[bi] - 1.0);
+        }
+      }
       const double l_scale = l_mass / l_hist_total;
       const double r_scale = r_mass / r_hist_total;
       double bucket_pairs = 0.0;
@@ -7012,30 +7625,67 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
         const bool l_hi_wins = ucmp <= 0;
         const Value& ov_lo = l_lo_wins ? lb.lower : rb.lower;
         const Value& ov_hi = l_hi_wins ? lb.upper : rb.upper;
-        auto frac = [&](const HistogramBucket& b, BucketPosCache& cache,
-                        bool reuse_lo, bool reuse_hi) -> double {
-          cache.EnsurePos(b, collation_);
-          if (!std::isfinite(cache.span) || cache.span <= 0.0L) {
-            return 1.0;
+        const double l_base = use_per_bucket
+                                  ? l_rem[li]
+                                  : (Dbl(lb.count) * dist_scale_ * l_scale);
+        const double r_base =
+            use_per_bucket ? r_rem[ri]
+                           : (Dbl(rb.count) * other.dist_scale_ * r_scale);
+        const double l_base_d =
+            use_per_bucket ? l_ndv_rem[li] : Dbl(lb.distinct);
+        const double r_base_d =
+            use_per_bucket ? r_ndv_rem[ri] : Dbl(rb.distinct);
+        if (CmpStatsVal(ov_lo, ov_hi, coll) == 0) {
+          auto point_mass = [&](const HistogramBucket& b, double base,
+                                double base_d, double ds) -> double {
+            if (base <= 0.0) {
+              return 0.0;
+            }
+            if (CmpStatsVal(ov_lo, b.upper, coll) == 0 && b.repeat_count > 0) {
+              return std::min(base, Dbl(b.repeat_count) * ds);
+            }
+            if (CmpStatsVal(ov_lo, b.lower, coll) == 0 && b.lower_inclusive &&
+                b.lower_repeat > 0) {
+              return std::min(base, Dbl(b.lower_repeat) * ds);
+            }
+            return base / std::max(1.0, base_d);
+          };
+          bucket_pairs += point_mass(lb, l_base, l_base_d, dist_scale_) *
+                          point_mass(rb, r_base, r_base_d, other.dist_scale_);
+        } else {
+          auto frac = [&](const HistogramBucket& b, BucketPosCache& cache,
+                          bool reuse_lo, bool reuse_hi) -> double {
+            if (reuse_lo && reuse_hi) {
+              return 1.0;
+            }
+            if (type_ == ValueType::kVarChar || type_ == ValueType::kBytes) {
+              return InterpolateSubrangeFraction(
+                  b.lower, b.upper, ov_lo, ov_hi, collation_,
+                  1.0 / std::max(1.0, Dbl(b.distinct)));
+            }
+            cache.EnsurePos(b, collation_);
+            if (!std::isfinite(cache.span) || cache.span <= 0.0L) {
+              return 1.0;
+            }
+            const long double p_lo =
+                reuse_lo ? cache.lo : Position(ov_lo, collation_, cache.lcp);
+            const long double p_hi =
+                reuse_hi ? cache.hi : Position(ov_hi, collation_, cache.lcp);
+            const long double sub = p_hi - p_lo;
+            if (!std::isfinite(sub) || sub <= 0.0L) {
+              return 1.0 / std::max(1.0, Dbl(b.distinct));
+            }
+            return std::clamp(Dbl(sub / cache.span), 0.0, 1.0);
+          };
+          const double fl = frac(lb, lcache, l_lo_wins, l_hi_wins);
+          const double fr = frac(rb, rcache, !l_lo_wins, !l_hi_wins);
+          const double l_cnt = l_base * fl;
+          const double r_cnt = r_base * fr;
+          const double l_d = std::max(1.0, l_base_d * fl);
+          const double r_d = std::max(1.0, r_base_d * fr);
+          if (l_cnt > 0.0 && r_cnt > 0.0) {
+            bucket_pairs += (l_cnt * r_cnt) / std::max({1.0, l_d, r_d});
           }
-          const long double p_lo =
-              reuse_lo ? cache.lo : Position(ov_lo, collation_, cache.lcp);
-          const long double p_hi =
-              reuse_hi ? cache.hi : Position(ov_hi, collation_, cache.lcp);
-          const long double sub = p_hi - p_lo;
-          if (!std::isfinite(sub) || sub <= 0.0L) {
-            return 1.0 / std::max(1.0, Dbl(b.distinct));
-          }
-          return std::clamp(Dbl(sub / cache.span), 0.0, 1.0);
-        };
-        const double fl = frac(lb, lcache, l_lo_wins, l_hi_wins);
-        const double fr = frac(rb, rcache, !l_lo_wins, !l_hi_wins);
-        const double l_cnt = Dbl(lb.count) * dist_scale_ * l_scale * fl;
-        const double r_cnt = Dbl(rb.count) * other.dist_scale_ * r_scale * fr;
-        const double l_d = std::max(1.0, Dbl(lb.distinct) * fl);
-        const double r_d = std::max(1.0, Dbl(rb.distinct) * fr);
-        if (l_cnt > 0.0 && r_cnt > 0.0) {
-          bucket_pairs += (l_cnt * r_cnt) / std::max({1.0, l_d, r_d});
         }
         if (ucmp < 0) {
           ++li;
@@ -7318,17 +7968,8 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
             ? std::min(without_hi, Dbl(b.lower_repeat))
             : 0.0;
     const double interior = std::max(0.0, without_hi - lo_rep);
-    const size_t lcp = CommonPrefixLen(b.lower, b.upper, collation_);
-    const long double lo = Position(b.lower, collation_, lcp),
-                      hi = Position(b.upper, collation_, lcp),
-                      t = Position(q, collation_, lcp);
-    double frac = b.distinct > 1 ? 0.5 : 0.0;
-    if (std::isfinite(lo) && std::isfinite(hi) && std::isfinite(t) && hi > lo) {
-      const auto raw = Dbl((t - lo) / (hi - lo));
-      if (std::isfinite(raw)) {
-        frac = std::clamp(raw, 0.0, 1.0);
-      }
-    }
+    const double frac = InterpolateFraction(b.lower, b.upper, q, collation_,
+                                            b.distinct > 1 ? 0.5 : 0.0);
     result += (lo_rep + (interior * frac)) * ds;
     break;
   }
@@ -9603,9 +10244,9 @@ bool RowHasTruncatedTouchedCell(const RowSampleData& sample, size_t row_idx,
   return false;
 }
 
-double WilsonUpperBound95(size_t hits, size_t n) noexcept {
+std::pair<double, double> WilsonBounds95(size_t hits, size_t n) noexcept {
   if (n == 0) {
-    return 1.0;
+    return {0.0, 1.0};
   }
   constexpr double kZ = 1.96;
   constexpr double kZ2 = kZ * kZ;
@@ -9615,7 +10256,8 @@ double WilsonUpperBound95(size_t hits, size_t n) noexcept {
   const double center = p + (kZ2 / (2.0 * dn));
   const double half =
       kZ * std::sqrt(((p * (1.0 - p)) + (kZ2 / (4.0 * dn))) / dn);
-  return std::clamp((center + half) / denom, 0.0, 1.0);
+  return {std::clamp((center - half) / denom, 0.0, 1.0),
+          std::clamp((center + half) / denom, 0.0, 1.0)};
 }
 }  // namespace
 
@@ -9640,9 +10282,9 @@ double TableStatistics::EstimateSelectivity(const Schema& schema,
       const TypeTag t = e->Type();
       if (t == TypeTag::kBinaryExp) {
         const auto& bin = e->AsBinaryExpression();
-        if (bin.Op() == BinaryOperation::kOr ||
-            bin.Op() == BinaryOperation::kLike ||
-            bin.Op() == BinaryOperation::kNotLike) {
+        if (!IsRelationalOp(bin.Op()) && bin.Op() != BinaryOperation::kAnd &&
+            bin.Op() != BinaryOperation::kIsDistinctFrom &&
+            bin.Op() != BinaryOperation::kIsNotDistinctFrom) {
           is_complex = true;
           return;
         }
@@ -9693,6 +10335,9 @@ double TableStatistics::EstimateSelectivity(const Schema& schema,
       }
       if (eval_ok && eval_n >= 32) {
         const size_t n = eval_n;
+        if (n == row_count_ && !is_sampled_ && modification_count_ == 0) {
+          return ClampProbability(Dbl(hits) / Dbl(n));
+        }
         if (hits >= 16) {
           return ClampProbability(Dbl(hits) / Dbl(n));
         }
@@ -9702,14 +10347,18 @@ double TableStatistics::EstimateSelectivity(const Schema& schema,
         if (est == 0.0) {
           return 0.0;
         }
-        const double upper = WilsonUpperBound95(hits, n);
+        const auto [lower, upper] = WilsonBounds95(hits, n);
         const double floor_sel = std::min({1.0, 1.0 / Dbl(row_count_), upper});
+        const double lo_clamp = std::max(floor_sel, lower);
         if (blind) {
           const double sample_est = std::max(Dbl(hits) / Dbl(n), 0.5 / Dbl(n));
-          return ClampProbability(std::clamp(sample_est, floor_sel, upper));
+          // When hits == 0, do not let a blind fallback conjunct inflate a
+          // much sharper non-blind conjunct estimate (e.g. b = 1 AND f(c)).
+          const double chosen =
+              hits == 0 ? std::min(sample_est, est) : sample_est;
+          return ClampProbability(std::clamp(chosen, lo_clamp, upper));
         }
-        return ClampProbability(
-            std::clamp(std::min(est, upper), floor_sel, 1.0));
+        return ClampProbability(std::clamp(est, lo_clamp, upper));
       }
     }
   }

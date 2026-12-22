@@ -3332,6 +3332,7 @@ StatusOr<TableStatistics> Database::GetStatistics(
   uint64_t cache_gen = 0;
   uint64_t tbl_ver = 0;
   uint64_t tbl_commit_ts = 0;
+  std::optional<TableStatistics> cached_hit;
   if (cache_eligible) {
     std::scoped_lock cache_lock(shared_stats_cache_mu_);
     cache_gen = shared_stats_cache_gen_;
@@ -3350,9 +3351,17 @@ StatusOr<TableStatistics> Database::GetStatistics(
           snapshot >= it->second->commit_ts) {
         shared_stats_cache_lru_.splice(shared_stats_cache_lru_.begin(),
                                        shared_stats_cache_lru_, it->second);
-        return it->second->stats;
+        cached_hit = it->second->stats;
       }
     }
+  }
+  if (cached_hit.has_value()) {
+    // Overlay unflushed in-memory committed DML count outside
+    // shared_stats_cache_mu_ so OOR extrapolation sees live appends before the
+    // next checkpoint flush (planner-only hint; cached entry stays unchanged).
+    cached_hit->SetModificationCount(std::max(
+        cached_hit->ModificationCount(), TablePendingMutations(lookup_key)));
+    return std::move(*cached_hit);
   }
   ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, schema_name));
   const std::string canonical(tbl.GetSchema().Name());
@@ -3579,6 +3588,10 @@ StatusOr<TableStatistics> Database::GetStatistics(
         }
       }
     }
+  }
+  if (!stats_dirty && snapshot >= catalog_commit_ts) {
+    ts.SetModificationCount(
+        std::max(ts.ModificationCount(), TablePendingMutations(lookup_key)));
   }
   return ts;
 }
