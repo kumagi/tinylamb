@@ -7062,4 +7062,62 @@ TEST_F(SqlEngineExtraTest, SetOpKeepsPreplannedGroupedCteSharedAcrossBranches) {
   ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest, OrderByImmutableExprAliasKeepsTopNAndLimit) {
+  TransactionContext setup = database_->BeginContext();
+  RunSql(engine_.get(), &setup,
+         "CREATE TABLE obe_t (id INT64 PRIMARY KEY, v INT64)");
+  std::string ins = "INSERT INTO obe_t VALUES ";
+  for (int i = 100; i >= 1; --i) {
+    if (i < 100) ins += ", ";
+    ins += "(" + std::to_string(i) + ", " + std::to_string(101 - i) + ")";
+  }
+  RunSql(engine_.get(), &setup, ins);
+  RunSql(engine_.get(), &setup, "ANALYZE obe_t");
+  ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  const auto explain_of = [&](TransactionContext* tx, const std::string& sql) {
+    std::string out;
+    for (const Row& r : RunSql(engine_.get(), tx, "EXPLAIN " + sql)) {
+      out += r[0].AsString();
+      out.push_back('\n');
+    }
+    return out;
+  };
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  const std::string expr_sql =
+      "SELECT id + 1 AS x, v FROM obe_t ORDER BY x LIMIT 5";
+  const std::string expr_plan = explain_of(&ro, expr_sql);
+  const auto expr_rows = RunSql(engine_.get(), &ro, expr_sql);
+  const auto self_shadow = RunSql(
+      engine_.get(), &ro, "SELECT -v AS v FROM obe_t ORDER BY v LIMIT 3");
+  const std::string rand_sql =
+      "SELECT RAND() AS r, id FROM obe_t ORDER BY r LIMIT 5";
+  const std::string rand_plan = explain_of(&ro, rand_sql);
+  const auto rand_rows = RunSql(engine_.get(), &ro, rand_sql);
+  const auto dup_res = engine_->Execute(
+      ro, "SELECT id + 1 AS x, v + 1 AS x FROM obe_t ORDER BY x LIMIT 5");
+  const std::string dup_err = engine_->LastError();
+
+  EXPECT_NE(expr_plan.find("TopN"), std::string::npos) << expr_plan;
+  EXPECT_NE(expr_plan.find("limit_hint=5"), std::string::npos) << expr_plan;
+  ASSERT_EQ(expr_rows.size(), 5U);
+  for (int64_t i = 0; i < 5; ++i) {
+    EXPECT_EQ(expr_rows[static_cast<size_t>(i)][0], Value(i + 2));
+    EXPECT_EQ(expr_rows[static_cast<size_t>(i)][1], Value(100 - i));
+  }
+  EXPECT_EQ(self_shadow, (std::vector<Row>{Row({Value(int64_t{-100})}),
+                                           Row({Value(int64_t{-99})}),
+                                           Row({Value(int64_t{-98})})}));
+  EXPECT_NE(rand_plan.find("limit_hint=unlimited"), std::string::npos)
+      << rand_plan;
+  ASSERT_EQ(rand_rows.size(), 5U);
+  for (size_t i = 1; i < rand_rows.size(); ++i) {
+    EXPECT_LE(rand_rows[i - 1][0].value.double_value,
+              rand_rows[i][0].value.double_value);
+  }
+  EXPECT_FALSE(dup_res.HasValue());
+  EXPECT_NE(dup_err.find("ambiguous"), std::string::npos) << dup_err;
+  ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
