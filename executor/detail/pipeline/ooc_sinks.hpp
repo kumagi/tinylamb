@@ -660,6 +660,7 @@ class OocGroupAggSink final : public PipelineSink {
   uint64_t lamb_agg_batches_{}, lamb_agg_jit_attempts_{},
       fused_child_batches_{}, shared_key_reads_{};
   uint64_t affine_sum_batches_{0};
+  uint64_t cond_agg_batches_{0};
   size_t group_domain_{}, input_rows_estimate_{};
   std::vector<DirectAggSlot> agg_direct_slots_;
   std::vector<std::optional<BatchExpression>> agg_child_programs_;

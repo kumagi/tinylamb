@@ -3209,16 +3209,27 @@ struct OocGroupAggSink::ChildStages {
     size_t x_col{0};
     std::optional<AffineAggFactor> proven_factor;
   };
+  struct CondAggPlan {
+    ConditionalAggMask mask{};
+    Child pred_bound;
+    StageProgram pred_stage_program;
+    mutable LambSelectionKernel pred_kernel;
+    bool value_is_imm{false};
+    int64_t value_imm{0};
+    size_t value_col{0};
+  };
   bool fused{};
   bool has_numeric{};
   bool want_jit{};
   bool has_affine{};
+  bool has_cond{};
   std::vector<Child> unique;
   std::optional<Child> dag;
   StageProgram stage_program;
   std::vector<size_t> keys;
   std::vector<size_t> outputs;
   std::vector<std::optional<AffineAggPlan>> affine_plans;
+  std::vector<std::unique_ptr<CondAggPlan>> cond_plans;
   std::vector<LambScalar::DecimalInput> declared_decimals;
   std::vector<std::pair<size_t, size_t>> declared_decimal_ranges;
   mutable std::atomic<size_t> rows_seen{0};
@@ -3570,7 +3581,8 @@ void OocGroupAggSink::BindReduction(
             }
             const AggregateExpression& agg = *aggregates_[i];
             const AT at = agg.GetType();
-            if ((at != AT::kSum && at != AT::kAvg) ||
+            const bool is_sum_avg = (at == AT::kSum || at == AT::kAvg);
+            if ((!is_sum_avg && at != AT::kCount && at != AT::kCountIf) ||
                 !LambAggregateTraits::SimpleRawInput(agg) ||
                 agg.Child() == nullptr || ContainsVolatileCall(agg.Child())) {
               continue;
@@ -3579,32 +3591,148 @@ void OocGroupAggSink::BindReduction(
             auto spec = MaterializeInt64FrameSlots(child.stage.program,
                                                    child.literals.words);
             if (!spec.has_value()) continue;
-            uint32_t x_slot = 0;
-            if (!LooksAffineInt64(*spec, &x_slot) ||
-                x_slot >= child.stage.inputs.size()) {
+            if (is_sum_avg) {
+              uint32_t x_slot = 0;
+              if (LooksAffineInt64(*spec, &x_slot) &&
+                  x_slot < child.stage.inputs.size()) {
+                const size_t x_col = child.stage.inputs[x_slot];
+                if (x_col < input_schema_.ColumnCount()) {
+                  const Column& col_meta = input_schema_.GetColumn(x_col);
+                  if (col_meta.Type() == VT::kInt64 && !col_meta.IsUnsigned() &&
+                      !col_meta.IsBool()) {
+                    ChildStages::AffineAggPlan plan;
+                    plan.x_input_slot = x_slot;
+                    plan.x_col = x_col;
+                    if (auto pf = TryFactorAffineSum(*spec);
+                        pf.has_value() &&
+                        pf->proof_strength == FactStrength::kProven &&
+                        pf->x_input_slot == x_slot) {
+                      plan.proven_factor = *pf;
+                    }
+                    plan.spec_prog = std::move(*spec);
+                    if (stages->affine_plans.empty()) {
+                      stages->affine_plans.resize(aggregates_.size());
+                    }
+                    stages->affine_plans[i] = std::move(plan);
+                    stages->has_affine = true;
+                  }
+                }
+                continue;
+              }
+            }
+            const ConditionalAggKind ckind =
+                is_sum_avg ? ConditionalAggKind::kSum
+                           : (at == AT::kCount ? ConditionalAggKind::kCount
+                                               : ConditionalAggKind::kCountIf);
+            auto mask = TryExtractConditionalAggMask(*spec, ckind);
+            if (!mask.has_value() && is_sum_avg && !spec->code.empty() &&
+                spec->outputs.empty()) {
+              // expression/rewrite.cpp folds `CASE WHEN p THEN 1 ELSE 0 END`
+              // (and `0 ELSE 1`) into a total, never-NULL {0, 1} unary
+              // predicate (IS [NOT] TRUE/FALSE/NULL) before ImportHigh.
+              const auto& root = spec->code.back();
+              const bool is_null_test =
+                  root.unary == UnaryOperation::kIsNull ||
+                  root.unary == UnaryOperation::kIsNotNull;
+              const bool is_bool_test =
+                  (root.unary == UnaryOperation::kIsTrue ||
+                   root.unary == UnaryOperation::kIsNotTrue ||
+                   root.unary == UnaryOperation::kIsFalse ||
+                   root.unary == UnaryOperation::kIsNotFalse) &&
+                  root.lhs < spec->code.size() &&
+                  LambScalar::Predicate(spec->code[root.lhs]);
+              if (root.kind == LambScalar::Kind::kUnary &&
+                  root.type == VT::kInt64 && (is_null_test || is_bool_test)) {
+                if (auto pm = TryExtractConditionalAggMask(
+                        *spec, ConditionalAggKind::kCountIf)) {
+                  pm->empty_is_zero = false;
+                  if (root.unary == UnaryOperation::kIsTrue &&
+                      spec->code[root.lhs].kind != LambScalar::Kind::kInput) {
+                    pm->pred_id = root.lhs;
+                  }
+                  mask = *pm;
+                }
+              }
+            }
+            if (!mask.has_value() ||
+                mask->pred_id >= child.stage.program.code.size() ||
+                child.stage.program.MaskOf(mask->pred_id) !=
+                    LambScalar::kRootMask) {
               continue;
             }
-            const size_t x_col = child.stage.inputs[x_slot];
-            if (x_col >= input_schema_.ColumnCount()) continue;
-            const Column& col_meta = input_schema_.GetColumn(x_col);
-            if (col_meta.Type() != VT::kInt64 || col_meta.IsUnsigned() ||
-                col_meta.IsBool()) {
+            // Refuse to truncate past any trailing kDerivedFrame descriptor
+            // that the predicate may rely on (e.g. kDivMagicI64 / kInSetDesc).
+            bool trailing_derived = false;
+            for (size_t k = static_cast<size_t>(mask->pred_id) + 1;
+                 k < child.stage.program.code.size(); ++k) {
+              if (child.stage.program.code[k].kind ==
+                  LambScalar::Kind::kDerivedFrame) {
+                trailing_derived = true;
+                break;
+              }
+            }
+            if (trailing_derived) continue;
+            bool value_is_imm = false;
+            int64_t value_imm = 0;
+            size_t value_col = 0;
+            if (mask->has_value_expr) {
+              if (mask->value_id >= spec->code.size()) continue;
+              const auto& vi = spec->code[mask->value_id];
+              if (vi.type != VT::kInt64 || LambScalar::Predicate(vi)) continue;
+              if (vi.kind == LambScalar::Kind::kInput) {
+                if (vi.lhs >= child.stage.inputs.size()) continue;
+                value_col = child.stage.inputs[vi.lhs];
+                if (value_col >= input_schema_.ColumnCount()) continue;
+                const Column& cm = input_schema_.GetColumn(value_col);
+                if (cm.Type() != VT::kInt64 || cm.IsUnsigned() || cm.IsBool()) {
+                  continue;
+                }
+              } else if (vi.kind == LambScalar::Kind::kImm) {
+                if (vi.lhs >= spec->imm_words.size()) continue;
+                value_is_imm = true;
+                value_imm = spec->imm_words[vi.lhs];
+              } else {
+                continue;
+              }
+            } else if (!mask->is_count_one) {
               continue;
             }
-            ChildStages::AffineAggPlan plan;
-            plan.x_input_slot = x_slot;
-            plan.x_col = x_col;
-            if (auto pf = TryFactorAffineSum(*spec);
-                pf.has_value() && pf->proof_strength == FactStrength::kProven &&
-                pf->x_input_slot == x_slot) {
-              plan.proven_factor = *pf;
+            // Slice the original kFrameSlot-parameterized program so
+            // SelectStageRows continues to share cached JIT selection kernels.
+            Child pred_bound;
+            pred_bound.stage = child.stage;
+            pred_bound.stage.program.code.resize(
+                static_cast<size_t>(mask->pred_id) + 1);
+            if (!pred_bound.stage.program.masks.empty()) {
+              pred_bound.stage.program.masks.resize(
+                  static_cast<size_t>(mask->pred_id) + 1);
             }
-            plan.spec_prog = std::move(*spec);
-            if (stages->affine_plans.empty()) {
-              stages->affine_plans.resize(aggregates_.size());
+            pred_bound.stage.program.outputs.clear();
+            if (!pred_bound.stage.program.Valid() ||
+                !pred_bound.stage.program.IsPredicate()) {
+              continue;
             }
-            stages->affine_plans[i] = std::move(plan);
-            stages->has_affine = true;
+            pred_bound.literals = child.literals;
+            std::vector<size_t> pred_cols;
+            pred_cols.reserve(pred_bound.stage.inputs.size());
+            for (const size_t c : pred_bound.stage.inputs) {
+              if (std::ranges::find(pred_cols, c) == pred_cols.end()) {
+                pred_cols.push_back(c);
+              }
+            }
+            auto cplan = std::make_unique<ChildStages::CondAggPlan>();
+            cplan->mask = *mask;
+            cplan->pred_bound = std::move(pred_bound);
+            cplan->pred_stage_program = StageProgram::Build(
+                &cplan->pred_bound.stage.program, {}, pred_cols);
+            cplan->value_is_imm = value_is_imm;
+            cplan->value_imm = value_imm;
+            cplan->value_col = value_col;
+            if (stages->cond_plans.empty()) {
+              stages->cond_plans.resize(aggregates_.size());
+            }
+            stages->cond_plans[i] = std::move(cplan);
+            stages->has_cond = true;
           }
         }
       }
@@ -7246,6 +7374,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   compact_merge_width_ = 0;
   folded_rows_ = represented_rows_ = representative_rows_ = 0;
   affine_sum_batches_ = 0;
+  cond_agg_batches_ = 0;
   affine_guard_cache_.reset();
   filtered_input_rows_ = 0;
   input_filter_selected_.clear();
@@ -7431,6 +7560,7 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
     lamb_agg_batches_ += workers_[wi]->lamb_agg_batches_;
     lamb_agg_jit_attempts_ += workers_[wi]->lamb_agg_jit_attempts_;
     affine_sum_batches_ += workers_[wi]->affine_sum_batches_;
+    cond_agg_batches_ += workers_[wi]->cond_agg_batches_;
     surrogate_fast_rows_ += workers_[wi]->surrogate_fast_rows_;
     surrogate_groups_created_ += workers_[wi]->surrogate_groups_created_;
     group_join_fast_rows_ += workers_[wi]->group_join_fast_rows_;
@@ -8154,7 +8284,8 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
                                                     bool* handled) {
   *handled = false;
   if (!compact_active_ || compact_ == nullptr || compact_->ng != 0 ||
-      !child_stages_ || !child_stages_->has_affine) {
+      !child_stages_ ||
+      (!child_stages_->has_affine && !child_stages_->has_cond)) {
     return Status::kSuccess;
   }
   const size_t n = input.Size();
@@ -8184,7 +8315,7 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
     }
   }
   // Quick eligibility scan before touching any column data.
-  size_t candidate_affine = 0;
+  size_t candidate_fast = 0;
   for (size_t s = 0; s < width; ++s) {
     const size_t u = updates[s];
     if (aggregates_[u] == nullptr) return Status::kSuccess;
@@ -8196,23 +8327,34 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
       continue;
     }
     if (agg_direct_slots_[u].volatile_child ||
-        child_stages_->keys[u] != SIZE_MAX || f.has_tag ||
-        f.kind != JitStageAggKind::kSumInt64 ||
-        f.static_kind != CompactState::kKindInt64 ||
-        (compact_->agg_expected_types[u] != VT::kNull &&
-         compact_->agg_expected_types[u] != VT::kInt64)) {
+        child_stages_->keys[u] != SIZE_MAX || f.has_tag) {
       return Status::kSuccess;
     }
-    if (u >= child_stages_->affine_plans.size() ||
-        !child_stages_->affine_plans[u].has_value()) {
+    const bool has_affine_plan = u < child_stages_->affine_plans.size() &&
+                                 child_stages_->affine_plans[u].has_value();
+    const ChildStages::CondAggPlan* cplan =
+        (u < child_stages_->cond_plans.size())
+            ? child_stages_->cond_plans[u].get()
+            : nullptr;
+    if (has_affine_plan || (cplan != nullptr && !cplan->mask.empty_is_zero)) {
+      if (f.kind != JitStageAggKind::kSumInt64 ||
+          f.static_kind != CompactState::kKindInt64 ||
+          (compact_->agg_expected_types[u] != VT::kNull &&
+           compact_->agg_expected_types[u] != VT::kInt64)) {
+        return Status::kSuccess;
+      }
+    } else if (cplan != nullptr && cplan->mask.empty_is_zero) {
+      if (f.kind != JitStageAggKind::kCountExpr || !f.has_count) {
+        return Status::kSuccess;
+      }
+    } else {
       return Status::kSuccess;
     }
-    ++candidate_affine;
+    ++candidate_fast;
   }
-  if (candidate_affine == 0) {
+  if (candidate_fast == 0) {
     return Status::kSuccess;
   }
-  (void)ctx;
   const bool was_empty = compact_->Empty();
   const uint8_t* prev_rec = was_empty ? nullptr : compact_->GroupPtr(0);
   const uint32_t* in_sel = input.SelectionData();
@@ -8226,6 +8368,8 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
   };
   std::array<Pending, kMaxFastAggs> pending{};
   size_t used_affine = 0;
+  size_t used_cond = 0;
+  const ChildStages::CondAggPlan* last_cond = nullptr;
   for (size_t s = 0; s < width; ++s) {
     const size_t u = updates[s];
     const AggFieldLayout& f = sl.fields[s];
@@ -8236,6 +8380,125 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
     if (agg_direct_slots_[u].is_count_star) {
       p.is_count_only = true;
       p.delta_count = static_cast<uint64_t>(n);
+      continue;
+    }
+    const ChildStages::CondAggPlan* cplan =
+        (u < child_stages_->cond_plans.size())
+            ? child_stages_->cond_plans[u].get()
+            : nullptr;
+    if (cplan != nullptr) {
+      if (!cplan->mask.empty_is_zero) {
+        const uint8_t prev_kind = was_empty ? CompactState::kKindEmpty
+                                            : compact_->GetKind(prev_rec, f);
+        if (prev_kind != CompactState::kKindEmpty &&
+            prev_kind != CompactState::kKindInt64) {
+          return Status::kSuccess;
+        }
+      }
+      const int64_t* val_ptrs = nullptr;
+      const uint64_t* val_nulls = nullptr;
+      bool val_all_null = false;
+      if (cplan->mask.has_value_expr && !cplan->value_is_imm) {
+        if (cplan->value_col >= input.ColumnCount() ||
+            !TryBorrowFlatSignedI64(input.Col(cplan->value_col), phys_n,
+                                    &val_ptrs, &val_nulls, &val_all_null)) {
+          return Status::kSuccess;
+        }
+      }
+      // Reuse input_filter_selected_ (caller guarantees !use_selection) and
+      // skip re-evaluating an identical predicate across adjacent K9 slots.
+      if (last_cond == nullptr ||
+          !last_cond->pred_bound.stage.SameDefinition(
+              cplan->pred_bound.stage) ||
+          !(last_cond->pred_bound.literals == cplan->pred_bound.literals)) {
+        auto sel_or =
+            SelectStageRows(ctx, input, input_schema_, cplan->pred_bound,
+                            cplan->pred_kernel, batch_threshold_,
+                            input_filter_selected_, &cplan->pred_stage_program);
+        if (!sel_or.HasValue()) {
+          const SC code = sel_or.GetStatus().GetCode();
+          if (code == SC::kIsInfinity || code == SC::kInvalidArgument ||
+              code == SC::kRuntimeError) {
+            return Status::kSuccess;
+          }
+          return sel_or.GetStatus();
+        }
+        last_cond = cplan;
+      }
+      const uint64_t matched =
+          static_cast<uint64_t>(input_filter_selected_.size());
+      const uint64_t group_rows = static_cast<uint64_t>(n);
+      if (cplan->mask.is_count_one) {
+        const std::optional<int64_t> agg_val =
+            matched > 0 ? std::optional<int64_t>(static_cast<int64_t>(matched))
+                        : std::nullopt;
+        const std::optional<int64_t> combined = CombineConditionalAggResult(
+            cplan->mask, group_rows, matched, agg_val);
+        if (cplan->mask.empty_is_zero) {
+          p.is_count_only = true;
+          p.delta_count =
+              combined.has_value() ? static_cast<uint64_t>(*combined) : 0ULL;
+        } else if (combined.has_value()) {
+          p.has_value = true;
+          p.delta_sum = static_cast<platform::Int128>(*combined);
+          p.delta_count =
+              matched +
+              (cplan->mask.zero_on_false ? (group_rows - matched) : 0ULL);
+        }
+      } else if (cplan->mask.has_value_expr) {
+        platform::Int128 sum_v = 0;
+        uint64_t non_null_matched = 0;
+        if (cplan->value_is_imm) {
+          sum_v = static_cast<platform::Int128>(cplan->value_imm) *
+                  static_cast<platform::Int128>(matched);
+          non_null_matched = matched;
+        } else if (!val_all_null && matched > 0) {
+          if (val_nulls == nullptr) {
+            for (const uint32_t lr : input_filter_selected_) {
+              const uint32_t pr = in_sel != nullptr ? in_sel[lr] : lr;
+              sum_v += val_ptrs[pr];
+            }
+            non_null_matched = matched;
+          } else {
+            for (const uint32_t lr : input_filter_selected_) {
+              const uint32_t pr = in_sel != nullptr ? in_sel[lr] : lr;
+              if (((val_nulls[pr >> 6U] >> (pr & 63U)) & 1ULL) == 0ULL) {
+                sum_v += val_ptrs[pr];
+                ++non_null_matched;
+              }
+            }
+          }
+        }
+        const uint64_t non_null_total =
+            non_null_matched +
+            (cplan->mask.zero_on_false ? (group_rows - matched) : 0ULL);
+        constexpr platform::Int128 kI64Min =
+            static_cast<platform::Int128>(std::numeric_limits<int64_t>::min());
+        constexpr platform::Int128 kI64Max =
+            static_cast<platform::Int128>(std::numeric_limits<int64_t>::max());
+        if (non_null_matched > 0 && (sum_v < kI64Min || sum_v > kI64Max)) {
+          // Keep Int128 for cross-tile INT64 cancellation and deferred
+          // kIsInfinity at Finalize (non_null_matched > 0 implies non-NULL).
+          p.has_value = true;
+          p.delta_sum = sum_v;
+          p.delta_count = non_null_total;
+        } else {
+          const std::optional<int64_t> agg_val =
+              non_null_matched > 0
+                  ? std::optional<int64_t>(static_cast<int64_t>(sum_v))
+                  : std::nullopt;
+          const std::optional<int64_t> combined = CombineConditionalAggResult(
+              cplan->mask, group_rows, matched, agg_val);
+          if (combined.has_value()) {
+            p.has_value = true;
+            p.delta_sum = static_cast<platform::Int128>(*combined);
+            p.delta_count = non_null_total;
+          }
+        }
+      } else {
+        return Status::kSuccess;
+      }
+      ++used_cond;
       continue;
     }
     const uint8_t prev_kind =
@@ -8361,7 +8624,7 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
     }
     ++used_affine;
   }
-  if (used_affine == 0) {
+  if (used_affine == 0 && used_cond == 0) {
     return Status::kSuccess;
   }
   // Preflight every count and Int128 accumulation before mutating group 0.
@@ -8427,7 +8690,8 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
       compact_->agg_expected_types[u] = VT::kInt64;
     }
   }
-  ++affine_sum_batches_;
+  if (used_affine > 0) ++affine_sum_batches_;
+  if (used_cond > 0) ++cond_agg_batches_;
   *handled = true;
   return Status::kSuccess;
 }
@@ -10488,6 +10752,7 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       handled_mask = heap_handled.data();
     }
     size_t handled_count = 0;
+    bool tile_used_cond = false;
     TileArena bulk_scratch = MakePipelineWireArena();
     for (size_t a = 0; a < aggregates_.size(); ++a) {
       if (aggregates_[a] == nullptr) {
@@ -10501,6 +10766,48 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
             bool, handled,
             TryBulkAccumulateUngroupedColumn(aggregates_[a], state, input,
                                              input_schema_, bulk_scratch));
+        if (!handled && !state->IsDone() &&
+            !agg_direct_slots_[a].volatile_child &&
+            LambAggregateTraits::Simple(*aggregates_[a]) && child_stages_ &&
+            a < child_stages_->cond_plans.size() &&
+            child_stages_->cond_plans[a] != nullptr &&
+            child_stages_->cond_plans[a]->mask.empty_is_zero &&
+            child_stages_->cond_plans[a]->mask.is_count_one &&
+            (aggregates_[a]->GetType() == AT::kCountIf ||
+             aggregates_[a]->GetType() == AT::kCount) &&
+            input.ColumnCount() == input_schema_.ColumnCount()) {
+          const auto& cplan = *child_stages_->cond_plans[a];
+          auto sel_or = SelectStageRows(
+              ctx, input, input_schema_, cplan.pred_bound, cplan.pred_kernel,
+              batch_threshold_, input_filter_selected_,
+              &cplan.pred_stage_program);
+          if (!sel_or.HasValue()) {
+            const auto code = sel_or.GetStatus().GetCode();
+            if (code != SC::kIsInfinity && code != SC::kInvalidArgument &&
+                code != SC::kRuntimeError) {
+              return sel_or.GetStatus();
+            }
+            // Evaluate this and the remaining transitions in row order.
+            break;
+          }
+          const uint64_t matched =
+              static_cast<uint64_t>(input_filter_selected_.size());
+          const std::optional<int64_t> agg_val =
+              matched > 0
+                  ? std::optional<int64_t>(static_cast<int64_t>(matched))
+                  : std::nullopt;
+          const std::optional<int64_t> combined = CombineConditionalAggResult(
+              cplan.mask, static_cast<uint64_t>(input.Size()), matched,
+              agg_val);
+          if (combined.has_value() && *combined > 0) {
+            if (state->count > INT64_MAX - *combined) {
+              return StatusError(SC::kIsInfinity, "aggregate count overflow");
+            }
+            state->count += *combined;
+          }
+          tile_used_cond = true;
+          handled = true;
+        }
         if (!handled &&
             (ChildStage(a) ||
              (!input.HasSelection() && agg_child_programs_[a])) &&
@@ -10566,6 +10873,9 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
         handled_mask[a] = 1;
         ++handled_count;
       }
+    }
+    if (tile_used_cond) {
+      ++cond_agg_batches_;
     }
     if (handled_count == aggregates_.size()) {
       return Status::kSuccess;
@@ -12754,6 +13064,8 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
       out << " [lamb_agg_key_reads=" << shared_key_reads_ << "]";
     if (affine_sum_batches_ > 0)
       out << " [affine_sum_batches=" << affine_sum_batches_ << "]";
+    if (cond_agg_batches_ > 0)
+      out << " [cond_agg_batches=" << cond_agg_batches_ << "]";
     if (surrogate_fast_rows_ > 0)
       out << " [surrogate_dim_rows=" << surrogate_fast_rows_
           << " surrogate_dim_groups=" << surrogate_groups_created_ << "]";

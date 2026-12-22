@@ -45,6 +45,7 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/bytecode.hpp"
+#include "expression/case_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/data_chunk.hpp"
@@ -17996,6 +17997,308 @@ TEST(PipelineP3bTest, UngroupedAffineSumFactoringE7bAndSqlE2E) {
     if (BytecodeEnabled()) {
       EXPECT_NE(ex1.find("affine_sum_batches="), std::string::npos) << ex1;
       EXPECT_NE(ex2.find("affine_sum_batches="), std::string::npos) << ex2;
+    }
+  }
+}
+
+TEST(PipelineP3bTest, UngroupedConditionalAggMaskK9AndSqlE2E) {
+  auto finalize_one = [](OocGroupAggSink& sink,
+                         PipelineContext& ctx) -> StatusOr<Row> {
+    RETURN_IF_FAIL(sink.Combine(&ctx));
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src, sink.Finalize(&ctx));
+    RETURN_IF_FAIL(src->Open(&ctx));
+    DataChunk out;
+    ASSIGN_OR_RETURN(bool, got, TestNextChunk(*src, &ctx, &out, 16));
+    if (!got || out.Size() != 1U) {
+      return StatusError(StatusCode::kRuntimeError, "expected 1 row");
+    }
+    return out.RowAt(0);
+  };
+  auto dump_explain = [](const OocGroupAggSink& sink) {
+    std::ostringstream os;
+    sink.DumpExplain(os, 0);
+    return os.str();
+  };
+
+  // 1. Selected TileView maps SelectStageRows logical positions to physical
+  //    rows for SUM(CASE WHEN flag > 0 THEN x ELSE 0 END) and
+  //    SUM(CASE WHEN flag > 0 THEN x END), plus kPartial AVG count semantics.
+  {
+    const Schema sc("t", {Column("flag", ValueType::kInt64),
+                          Column("x", ValueType::kInt64)});
+    const Expression pred = BinaryExpressionExp(
+        ColumnValueExp("flag"), BinaryOperation::kGreaterThan,
+        ConstantValueExp(Value(int64_t{0})));
+    const Expression case_zero = CaseExpressionExp(
+        {{pred, ColumnValueExp("x")}}, ConstantValueExp(Value(int64_t{0})));
+    const Expression case_null =
+        CaseExpressionExp({{pred, ColumnValueExp("x")}}, nullptr);
+    const Schema out_sc("o", {Column("s0", ValueType::kInt64),
+                              Column("sn", ValueType::kInt64)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink sink(
+        sc, {},
+        {AggregateExpressionExp(AggregationType::kSum, case_zero),
+         AggregateExpressionExp(AggregationType::kSum, case_null)},
+        out_sc);
+    auto i0 = LambProjectionStage::Match(0, case_zero, sc);
+    auto i1 = LambProjectionStage::Match(1, case_null, sc);
+    ASSERT_TRUE(i0.has_value() && i1.has_value());
+    std::vector<LambProjectionStage::Item> items{*i0, *i1};
+    sink.BindReduction({0}, {0}, nullptr, items);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+    DataChunk b(sc, 5);
+    b.Append(Row({Value(int64_t{1}), Value(int64_t{999})}));  // excluded
+    b.Append(Row({Value(int64_t{0}), Value(int64_t{50})}));   // false -> 0/NULL
+    b.Append(Row({Value(int64_t{1}), Value()}));              // true, NULL
+    b.Append(Row({Value(int64_t{1}), Value(int64_t{12})}));   // true, 12
+    b.Append(Row({Value(), Value(int64_t{77})}));             // NULL -> 0/NULL
+    b.SetSelection(std::array<uint32_t, 4>{3, 1, 2, 4});
+
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, b));
+    ASSIGN_OR_ASSERT_FAIL(Row, row, finalize_one(sink, ctx));
+
+    EXPECT_EQ(row[0], Value(int64_t{12}));
+    EXPECT_EQ(row[1], Value(int64_t{12}));
+    if (BytecodeEnabled()) {
+      EXPECT_NE(dump_explain(sink).find("cond_agg_batches=1"),
+                std::string::npos)
+          << dump_explain(sink);
+    }
+
+    // kPartial AVG(CASE WHEN flag > 0 THEN x ELSE 0 END): rows {3, 1, 2, 4}
+    // yield {12, 0, NULL, 0} -> sum=12, count=3 -> avg=4.0.
+    auto p_avg = std::make_shared<AggregateExpression>(
+        AggregationType::kAvg, case_zero, /*distinct=*/false);
+    p_avg->SetPartialMode(PartialAggMode::kPartial);
+    const Schema part_sc("p", {Column("a", ValueType::kBytes)});
+    PipelineContext pctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink psink(sc, {}, {Expression(p_avg)}, part_sc);
+    std::vector<LambProjectionStage::Item> pitems{*i0};
+    psink.BindReduction({0}, {0}, nullptr, pitems);
+    ASSERT_SUCCESS(psink.Init(&pctx, 1));
+
+    ASSERT_SUCCESS(TestConsumeChunk(psink, &pctx, 0, b));
+    ASSIGN_OR_ASSERT_FAIL(Row, prow, finalize_one(psink, pctx));
+
+    if (BytecodeEnabled()) {
+      EXPECT_NE(dump_explain(psink).find("cond_agg_batches=1"),
+                std::string::npos)
+          << dump_explain(psink);
+    }
+    auto f_avg = std::make_shared<AggregateExpression>(
+        AggregationType::kAvg, ColumnValueExp("a"), /*distinct=*/false);
+    f_avg->SetPartialMode(PartialAggMode::kFinal);
+    const Schema fin_sc("f", {Column("a", ValueType::kDouble)});
+    PipelineContext fctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink fsink(part_sc, {}, {Expression(f_avg)}, fin_sc);
+    ASSERT_SUCCESS(fsink.Init(&fctx, 1));
+    DataChunk pc(part_sc, 1);
+    pc.Append(prow);
+    ASSERT_SUCCESS(TestConsumeChunk(fsink, &fctx, 0, pc));
+    ASSIGN_OR_ASSERT_FAIL(Row, frow, finalize_one(fsink, fctx));
+    EXPECT_DOUBLE_EQ(frow[0].AsDouble(), 4.0);
+  }
+
+  // 2. Cross-tile INT64 cancellation in K9 SUM(CASE WHEN flag > 0 THEN x ...).
+  {
+    const Schema sc("t", {Column("flag", ValueType::kInt64),
+                          Column("x", ValueType::kInt64)});
+    const Schema out_sc("o", {Column("s", ValueType::kInt64)});
+    const Expression pred = BinaryExpressionExp(
+        ColumnValueExp("flag"), BinaryOperation::kGreaterThan,
+        ConstantValueExp(Value(int64_t{0})));
+    const Expression expr = CaseExpressionExp(
+        {{pred, ColumnValueExp("x")}}, ConstantValueExp(Value(int64_t{0})));
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink sink(
+        sc, {}, {AggregateExpressionExp(AggregationType::kSum, expr)}, out_sc);
+    auto item = LambProjectionStage::Match(0, expr, sc);
+    ASSERT_TRUE(item.has_value());
+    std::vector<LambProjectionStage::Item> items{*item};
+    sink.BindReduction({0}, {0}, nullptr, items);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk b1(sc, 2);
+    b1.Append(Row({Value(int64_t{1}), Value(INT64_MAX)}));
+    b1.Append(Row({Value(int64_t{1}), Value(INT64_MAX)}));
+    DataChunk b2(sc, 1);
+    b2.Append(Row({Value(int64_t{1}), Value(-INT64_MAX)}));
+
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, b1));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, b2));
+    ASSIGN_OR_ASSERT_FAIL(Row, row, finalize_one(sink, ctx));
+
+    EXPECT_EQ(row[0], Value(INT64_MAX));
+    if (BytecodeEnabled()) {
+      EXPECT_NE(dump_explain(sink).find("cond_agg_batches=2"),
+                std::string::npos)
+          << dump_explain(sink);
+    }
+  }
+
+  // 3. Real SQL E2E covering the full K9 truth table, COUNT(CASE ... ELSE 0)
+  //    rejection, COUNTIF, mixed E7b + K9 + COUNT(*), and predicate SQL errors.
+  {
+    const std::string prefix = "p3b_k9_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    const ScopeExit cleanup([&]() { db->DeleteAll(); });
+    auto run_sql = [&](TransactionContext& tx,
+                       const std::string& sql) -> StatusOr<std::vector<Row>> {
+      SqlEngine eng(*db);
+      ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+      std::vector<Row> out;
+      Row row;
+      RowPosition pos;
+      while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+      RETURN_IF_FAIL(exec->GetStatus());
+      return out;
+    };
+    auto explain_sql = [&](TransactionContext& tx, const std::string& sql) {
+      auto rows = run_sql(tx, "EXPLAIN ANALYZE " + sql);
+      EXPECT_TRUE(rows.HasValue()) << rows.GetStatus();
+      std::string text;
+      if (rows.HasValue()) {
+        for (const Row& r : rows.Value()) {
+          text += std::string(r[0].AsStringView()) + "\n";
+        }
+      }
+      return text;
+    };
+    {
+      TransactionContext tx = db->BeginContext();
+      for (const char* name :
+           {"k9_mix", "k9_false", "k9_tnull", "k9_tnull_f", "k9_empty"}) {
+        ASSERT_SUCCESS(run_sql(tx, std::string("CREATE TABLE ") + name +
+                                       "(flag INT64, x INT64);")
+                           .GetStatus());
+      }
+      auto insert_rows = [&](const char* name,
+                             std::initializer_list<Row> rows) {
+        ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, name));
+        for (const Row& r : rows) {
+          ASSERT_SUCCESS(tbl.Insert(tx.txn_, r).GetStatus());
+        }
+      };
+      insert_rows("k9_mix", {Row({Value(int64_t{1}), Value(int64_t{10})}),
+                             Row({Value(int64_t{1}), Value(int64_t{20})}),
+                             Row({Value(int64_t{1}), Value()}),
+                             Row({Value(int64_t{0}), Value(int64_t{100})}),
+                             Row({Value(), Value(int64_t{200})})});
+      insert_rows("k9_false", {Row({Value(int64_t{0}), Value(int64_t{5})}),
+                               Row({Value(), Value(int64_t{6})})});
+      insert_rows("k9_tnull", {Row({Value(int64_t{1}), Value()}),
+                               Row({Value(int64_t{2}), Value()})});
+      insert_rows("k9_tnull_f", {Row({Value(int64_t{1}), Value()}),
+                                 Row({Value(int64_t{0}), Value(int64_t{9})})});
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+
+    TransactionContext ro = db->BeginReadOnlyContext();
+    const std::string q_sum =
+        "SELECT SUM(CASE WHEN flag > 0 THEN x ELSE 0 END), "
+        "SUM(CASE WHEN flag > 0 THEN x END), "
+        "SUM(CASE WHEN flag > 0 THEN 1 ELSE 0 END), "
+        "SUM(CASE WHEN flag > 0 THEN 1 END), "
+        "SUM(CASE WHEN flag > 0 THEN 7 ELSE 0 END), "
+        "COUNT(CASE WHEN flag > 0 THEN 1 END) FROM ";
+    const std::string ex_mix = explain_sql(ro, q_sum + "k9_mix;");
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r_mix,
+                          run_sql(ro, q_sum + "k9_mix;"));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r_false,
+                          run_sql(ro, q_sum + "k9_false;"));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r_tnull,
+                          run_sql(ro, q_sum + "k9_tnull;"));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r_tnull_f,
+                          run_sql(ro, q_sum + "k9_tnull_f;"));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r_empty,
+                          run_sql(ro, q_sum + "k9_empty;"));
+
+    const std::string q_cnt0 =
+        "SELECT COUNT(CASE WHEN flag > 0 THEN 1 ELSE 0 END) FROM k9_mix;";
+    const std::string ex_cnt0 = explain_sql(ro, q_cnt0);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r_cnt0, run_sql(ro, q_cnt0));
+
+    const std::string q_inv =
+        "SELECT SUM(CASE WHEN flag > 0 THEN 0 ELSE 1 END), "
+        "SUM(CASE WHEN flag IS NULL THEN 1 ELSE 0 END) FROM k9_mix;";
+    const std::string ex_inv = explain_sql(ro, q_inv);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r_inv, run_sql(ro, q_inv));
+
+    const std::string q_cif = "SELECT COUNTIF(flag > 0), COUNT(*) FROM k9_mix;";
+    const std::string ex_cif = explain_sql(ro, q_cif);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r_cif, run_sql(ro, q_cif));
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, r_cif_empty,
+        run_sql(ro, "SELECT COUNTIF(flag > 0) FROM k9_empty;"));
+
+    const std::string q_both =
+        "SELECT SUM(2 * x + 3), "
+        "SUM(CASE WHEN flag > 0 THEN x ELSE 0 END), "
+        "AVG(CASE WHEN flag > 0 THEN x ELSE 0 END), "
+        "COUNT(*) FROM k9_mix;";
+    const std::string ex_both = explain_sql(ro, q_both);
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r_both, run_sql(ro, q_both));
+
+    const auto err_sum =
+        run_sql(ro,
+                "SELECT SUM(CASE WHEN DIV(10, flag) > 0 THEN 1 ELSE 0 END) "
+                "FROM k9_mix;");
+    const auto err_cif =
+        run_sql(ro, "SELECT COUNTIF(DIV(10, flag) > 0) FROM k9_mix;");
+    EXPECT_SUCCESS(ro.Abort());
+
+    ASSERT_EQ(r_mix.size(), 1U);
+    EXPECT_EQ(r_mix[0],
+              Row({Value(int64_t{30}), Value(int64_t{30}), Value(int64_t{3}),
+                   Value(int64_t{3}), Value(int64_t{21}), Value(int64_t{3})}));
+    ASSERT_EQ(r_false.size(), 1U);
+    EXPECT_EQ(r_false[0], Row({Value(int64_t{0}), Value(), Value(int64_t{0}),
+                               Value(), Value(int64_t{0}), Value(int64_t{0})}));
+    ASSERT_EQ(r_tnull.size(), 1U);
+    EXPECT_EQ(r_tnull[0],
+              Row({Value(), Value(), Value(int64_t{2}), Value(int64_t{2}),
+                   Value(int64_t{14}), Value(int64_t{2})}));
+    ASSERT_EQ(r_tnull_f.size(), 1U);
+    EXPECT_EQ(r_tnull_f[0],
+              Row({Value(int64_t{0}), Value(), Value(int64_t{1}),
+                   Value(int64_t{1}), Value(int64_t{7}), Value(int64_t{1})}));
+    ASSERT_EQ(r_empty.size(), 1U);
+    EXPECT_EQ(r_empty[0], Row({Value(), Value(), Value(), Value(), Value(),
+                               Value(int64_t{0})}));
+
+    ASSERT_EQ(r_cnt0.size(), 1U);
+    EXPECT_EQ(r_cnt0[0][0], Value(int64_t{5}));
+    EXPECT_EQ(ex_cnt0.find("cond_agg_batches="), std::string::npos) << ex_cnt0;
+
+    ASSERT_EQ(r_inv.size(), 1U);
+    EXPECT_EQ(r_inv[0], Row({Value(int64_t{2}), Value(int64_t{1})}));
+
+    ASSERT_EQ(r_cif.size(), 1U);
+    EXPECT_EQ(r_cif[0], Row({Value(int64_t{3}), Value(int64_t{5})}));
+    ASSERT_EQ(r_cif_empty.size(), 1U);
+    EXPECT_EQ(r_cif_empty[0][0], Value(int64_t{0}));
+
+    // x non-null: {10, 20, 100, 200} -> 2*330 + 3*4 = 672.
+    // CASE ELSE 0: {10, 20, NULL, 0, 0} -> sum=30, avg=30/4=7.5.
+    ASSERT_EQ(r_both.size(), 1U);
+    EXPECT_EQ(r_both[0][0], Value(int64_t{672}));
+    EXPECT_EQ(r_both[0][1], Value(int64_t{30}));
+    EXPECT_DOUBLE_EQ(r_both[0][2].AsDouble(), 7.5);
+    EXPECT_EQ(r_both[0][3], Value(int64_t{5}));
+
+    EXPECT_FALSE(err_sum.HasValue());
+    EXPECT_FALSE(err_cif.HasValue());
+
+    if (BytecodeEnabled()) {
+      EXPECT_NE(ex_mix.find("cond_agg_batches="), std::string::npos) << ex_mix;
+      EXPECT_NE(ex_inv.find("cond_agg_batches="), std::string::npos) << ex_inv;
+      EXPECT_NE(ex_cif.find("cond_agg_batches="), std::string::npos) << ex_cif;
+      EXPECT_NE(ex_both.find("affine_sum_batches="), std::string::npos)
+          << ex_both;
+      EXPECT_NE(ex_both.find("cond_agg_batches="), std::string::npos)
+          << ex_both;
     }
   }
 }
