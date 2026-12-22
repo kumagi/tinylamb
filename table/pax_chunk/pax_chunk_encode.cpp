@@ -1507,7 +1507,7 @@ bool SerializePaxNativeBlock(const PaxNativeBlock& block, Vec<u8>* out) {
   }
   return true;
 }
-bool DeserializePaxNativeBlock(Span<const u8> raw, PaxNativeBlock* out) {
+bool DeserializePaxNativeBlockForTest(Span<const u8> raw, PaxNativeBlock* out) {
   size_t pos = 0;
   PaxWireHeader hdr;
   if (out == nullptr || !ReadHdr(raw, &pos, &hdr)) {

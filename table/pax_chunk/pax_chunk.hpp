@@ -80,8 +80,8 @@ struct PaxColumnSchemeHint {
 [[nodiscard]] bool SerializePaxNativeBlock(const PaxNativeBlock& block,
                                            std::vector<uint8_t>* out);
 
-[[nodiscard]] bool DeserializePaxNativeBlock(std::span<const uint8_t> raw,
-                                             PaxNativeBlock* out);
+[[nodiscard]] bool DeserializePaxNativeBlockForTest(
+    std::span<const uint8_t> raw, PaxNativeBlock* out);
 
 // A borrowed INT64 subregion. Rows start at start_row within the block.
 // Add unsigned deltas to base modulo 2^64. Plain and BitWeave are MSB-first,

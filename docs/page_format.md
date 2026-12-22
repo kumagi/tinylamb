@@ -154,7 +154,7 @@ closed with `Status::kCorrupt` unless a matching v4 `.bak.*` restores it):
   compacted to TLCS and returns `Status::kNotImplemented` (heap `RowPage`
   storage). `kTemporalText` (5) remains for `STRING` columns. Each batch
   is followed by an aligned `DirGroup` containing
-  `[block_count * uint64_t stub_pids]` (patched during `FinalizeTlcsFile`)
+  `[block_count * uint64_t stub_pids]` (patched during `FinalizeTlcsTempFile`)
   and `block_count` serialized `BlockDirEntry` payloads (`row_count`,
   `has_any_null`, per-column `ColumnMeta`).
 - **Compact Meta Directory (at `meta_dir_offset`)**: stores column types

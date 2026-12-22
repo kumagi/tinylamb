@@ -290,7 +290,6 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   // (ADR-0011 Rule 4).
   [[nodiscard]] static bool IsVersionMismatch(const std::string& path);
 
-  [[nodiscard]] const std::string& Path() const noexcept { return path_; }
   [[nodiscard]] uint64_t FileSize() const noexcept { return file_size_; }
   [[nodiscard]] uint64_t LayoutGeneration() const noexcept {
     return layout_generation_.load(std::memory_order_acquire);
@@ -356,7 +355,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     std::shared_lock lk(resident_mu_);
     return resident_store_ == nullptr;
   }
-  [[nodiscard]] bool IsPagedDirectory() const noexcept {
+  [[nodiscard]] bool IsPagedDirectoryForTest() const noexcept {
     return block_count_ > 0 &&
            (eager_dir_group_count_ == 0 ||
             eager_dir_evicted_.load(std::memory_order_acquire));
@@ -420,21 +419,23 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   // C6: RAII lifetime pin keeping the owning TlcsFile, DirGroup, mmap, and
   // DecodedColumnChunk alive until borrowed StringSlice/dict pointers have been
   // consumed or copied into owned storage before spill/release.
-  struct BufferPin {
-    std::shared_ptr<const TlcsFile> file;
-    std::shared_ptr<const platform::MemoryMap> mmap;
-    std::shared_ptr<const DirGroup> dir_group;
-    std::shared_ptr<const DecodedColumnChunk> chunk;
+  class BufferPin {
+   public:
+    BufferPin() = default;
 
     [[nodiscard]] bool IsPinned() const noexcept {
-      return file != nullptr && chunk != nullptr;
+      return file_ != nullptr && chunk_ != nullptr;
     }
     [[nodiscard]] const DecodedColumnChunk* Chunk() const noexcept {
-      return chunk.get();
+      return chunk_.get();
     }
-    [[nodiscard]] static std::string CopyOwned(std::string_view borrowed) {
-      return std::string(borrowed);
-    }
+
+   private:
+    friend class TlcsFile;
+    std::shared_ptr<const TlcsFile> file_;
+    std::shared_ptr<const platform::MemoryMap> mmap_;
+    std::shared_ptr<const DirGroup> dir_group_;
+    std::shared_ptr<const DecodedColumnChunk> chunk_;
   };
 
   [[nodiscard]] StatusOr<BufferPin> PinBlockColumn(
@@ -498,13 +499,6 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   }
   [[nodiscard]] uint32_t DirGroupSize() const noexcept {
     return dir_group_size_;
-  }
-  [[nodiscard]] const std::vector<LSTableColumnDictionary>& Dicts()
-      const noexcept {
-    return dicts_;
-  }
-  [[nodiscard]] const std::vector<TlcsDictKind>& DictKinds() const noexcept {
-    return dict_kinds_;
   }
   struct DirGroup {
     std::vector<page_id_t> pids;
@@ -670,7 +664,6 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       const std::shared_ptr<const platform::MemoryMap>& mmap,
       bool* capacity_rejected = nullptr) const;
 
-  std::string path_;
   int fd_{-1};
   uint64_t file_size_{0};
   uint32_t format_version_{kFormatVersion};
@@ -790,7 +783,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   alignas(64) mutable std::atomic<size_t> stream_cache_bytes_{0};
 
  public:
-  [[nodiscard]] static size_t StreamBlockCacheLimitBytes() noexcept;
+  [[nodiscard]] static size_t StreamBlockCacheLimitBytesForTest() noexcept;
 
  private:
   [[nodiscard]] std::shared_ptr<const platform::MemoryMap>
@@ -836,13 +829,6 @@ struct PendingTlcsCommit {
   ~PendingTlcsCommit();
 
   void Abort() noexcept;
-
-  // Publish-failure escape hatch: once the page chain points at columnar
-  // stubs, the finalized temp file is the only row-image copy, so a rename
-  // or reopen failure must leave it on disk for recovery instead of
-  // deleting it through Abort(). Clearing temp_path keeps the file while
-  // making the destructor's Abort() a no-op for it.
-  void KeepTempFileOnDisk() noexcept { temp_path.clear(); }
 };
 
 [[nodiscard]] StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
@@ -857,11 +843,6 @@ struct PendingTlcsCommit {
 
 [[nodiscard]] Status RenameFinalizedTlcsTemp(PendingTlcsCommit& pending,
                                              const std::string& final_path);
-
-[[nodiscard]] Status FinalizeTlcsFile(PendingTlcsCommit& pending,
-                                      const std::vector<page_id_t>& stub_pids,
-                                      uint64_t final_layout_generation,
-                                      const std::string& final_path);
 
 // Parses TINYLAMB_TLCS_ZSTD_LEVEL ("1".."19"); returns the default (3) for
 // null, empty, signed, whitespace-padded, non-numeric, or out-of-range strings.

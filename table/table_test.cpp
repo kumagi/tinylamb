@@ -3115,9 +3115,9 @@ TEST_F(TableTest, ImportLowCardVarCharEmitsNarrowDict) {
   std::shared_ptr<const TlcsFile> tlcs = tbl->GetBackingTlcsStore();
   ASSERT_NE(tlcs, nullptr);
   EXPECT_EQ(tlcs->BlockCount(), kBlocks);
-  ASSERT_GE(tlcs->DictKinds().size(), 3U);
-  EXPECT_EQ(tlcs->DictKinds()[1], TlcsDictKind::kCompleteNarrow);
-  EXPECT_EQ(tlcs->DictKinds()[2], TlcsDictKind::kPartialFrozen);
+  ASSERT_GE(tlcs->ColumnCount(), 3U);
+  EXPECT_EQ(tlcs->DictionaryKind(1), TlcsDictKind::kCompleteNarrow);
+  EXPECT_EQ(tlcs->DictionaryKind(2), TlcsDictKind::kPartialFrozen);
 
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const TlcsFile::DirGroup>, dg,
                         tlcs->GetDirGroup(0));

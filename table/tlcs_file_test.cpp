@@ -1429,7 +1429,7 @@ TEST(TlcsFileTest, FindBlockIndexWithOverlappingPidRanges) {
     ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
                           TlcsFile::Open(path, schema));
-    EXPECT_TRUE(tlcs->IsPagedDirectory());
+    EXPECT_TRUE(tlcs->IsPagedDirectoryForTest());
     EXPECT_EQ(tlcs->FindBlockIndex(50000), 0U);
     EXPECT_EQ(tlcs->FindBlockIndex(10000), 1U);
     EXPECT_EQ(tlcs->FindBlockIndex(12345), LSTableStore::kInvalidBlockIndex);
@@ -1473,7 +1473,7 @@ TEST(TlcsFileTest, PagedDirectoryModeAndReclaimDropResidentAndEagerCaches) {
     std::shared_ptr<const TlcsFile> tlcs = tbl.GetBackingTlcsStore();
     ASSERT_NE(tlcs, nullptr);
     EXPECT_FALSE(tlcs->IsPaged());
-    EXPECT_FALSE(tlcs->IsPagedDirectory());
+    EXPECT_FALSE(tlcs->IsPagedDirectoryForTest());
     std::shared_ptr<const LSTableStore> active_res = tlcs->ResidentStore();
     ASSERT_NE(active_res, nullptr);
     const size_t before_used = budget.ColumnarUsed();
@@ -1494,7 +1494,7 @@ TEST(TlcsFileTest, PagedDirectoryModeAndReclaimDropResidentAndEagerCaches) {
 
     EXPECT_TRUE(tlcs->IsPaged());
     EXPECT_EQ(tlcs->ResidentStore(), nullptr);
-    EXPECT_TRUE(tlcs->IsPagedDirectory());
+    EXPECT_TRUE(tlcs->IsPagedDirectoryForTest());
     // Active scan reference stays intact and readable while cached copy fell
     // back.
     EXPECT_EQ(active_res->total_rows, static_cast<uint64_t>(kRows));
@@ -1511,7 +1511,7 @@ TEST(TlcsFileTest, PagedDirectoryModeAndReclaimDropResidentAndEagerCaches) {
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, paged_tlcs,
                           TlcsFile::Open(tlcs_path, schema));
     EXPECT_TRUE(paged_tlcs->IsPaged());
-    EXPECT_TRUE(paged_tlcs->IsPagedDirectory());
+    EXPECT_TRUE(paged_tlcs->IsPagedDirectoryForTest());
     EXPECT_EQ(paged_tlcs->BlockCount(), 2U);
 
     ASSIGN_OR_ASSERT_FAIL(uint32_t, rows0, paged_tlcs->BlockRowCount(0));
@@ -1616,9 +1616,9 @@ TEST(TlcsFileTest, NarrowDictMetadataAndLengthsOnlyDecode) {
       prefix + ".db.tlcs." + std::to_string(first_pid);
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs,
                         TlcsFile::Open(tlcs_path, schema));
-  ASSERT_EQ(tlcs->DictKinds().size(), 2U);
-  EXPECT_EQ(tlcs->DictKinds()[0], TlcsDictKind::kCompleteNarrow);
-  EXPECT_NE(tlcs->DictKinds()[1], TlcsDictKind::kCompleteNarrow);
+  ASSERT_EQ(tlcs->ColumnCount(), 2U);
+  EXPECT_EQ(tlcs->DictionaryKind(0), TlcsDictKind::kCompleteNarrow);
+  EXPECT_NE(tlcs->DictionaryKind(1), TlcsDictKind::kCompleteNarrow);
 
   const std::array<slot_t, 2> proj = {0, 1};
   const std::array<uint8_t, 2> lengths_only = {1, 1};
@@ -1768,7 +1768,7 @@ TEST(TlcsFileTest, VarcharBlockBoundsFromOrderedDictionary) {
   EXPECT_EQ(tlcs->DictionaryKind(1), TlcsDictKind::kCompleteNarrow);
   EXPECT_EQ(tlcs->DictionaryKind(2), TlcsDictKind::kNone);
   EXPECT_FALSE(tlcs->Dictionary(2).active);
-  EXPECT_TRUE(tlcs->Dicts()[1].codes_follow_string_order);
+  EXPECT_TRUE(tlcs->Dictionary(1).codes_follow_string_order);
 
   ASSIGN_OR_ASSERT_FAIL(
       std::shared_ptr<const std::vector<TlcsFile::VarcharBlockBound>>, bounds,
@@ -3333,7 +3333,7 @@ TEST(TlcsFileTest,
     ASSERT_SUCCESS(ctx.PreCommit());
   }
 
-  // PendingTlcsCommit move assignment + Abort / KeepTempFileOnDisk lifecycle.
+  // PendingTlcsCommit move assignment + Abort lifecycle.
   {
     TransactionContext ctx = db->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "ext_tbl"));
@@ -3344,10 +3344,11 @@ TEST(TlcsFileTest,
     ASSIGN_OR_ASSERT_FAIL(PendingTlcsCommit, p2,
                           WriteTlcsTempFile(ctx.txn_, tbl, nullptr, tmp2));
     p2 = std::move(p1);
-    p2.KeepTempFileOnDisk();
-    p2.Abort();
     std::error_code ec;
     EXPECT_TRUE(std::filesystem::exists(tmp1, ec));
+    EXPECT_FALSE(std::filesystem::exists(tmp2, ec));
+    p2.Abort();
+    EXPECT_FALSE(std::filesystem::exists(tmp1, ec));
     std::filesystem::remove(tmp1, ec);
     std::filesystem::remove(tmp2, ec);
     ASSERT_SUCCESS(ctx.Abort());
@@ -3740,7 +3741,8 @@ TEST(TlcsFileTest, All11SchemesTlcsPersistenceReopenAndSqlParity) {
     const LSTableColumnBlock& cb = store->blocks[0].columns[0];
     PaxNativeBlock decoded;
     if (!cb.pax_native_bytes.empty()) {
-      ASSERT_TRUE(DeserializePaxNativeBlock(cb.pax_native_bytes, &decoded))
+      ASSERT_TRUE(
+          DeserializePaxNativeBlockForTest(cb.pax_native_bytes, &decoded))
           << "scheme=" << scheme_name;
     } else {
       ASSERT_NE(cb.pax_native, nullptr) << "scheme=" << scheme_name;
@@ -4165,7 +4167,8 @@ TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
     const auto& col = store->blocks[0].columns[1U];
     PaxNativeBlock decoded;
     if (!col.pax_native_bytes.empty()) {
-      ASSERT_TRUE(DeserializePaxNativeBlock(col.pax_native_bytes, &decoded));
+      ASSERT_TRUE(
+          DeserializePaxNativeBlockForTest(col.pax_native_bytes, &decoded));
     } else {
       ASSERT_NE(col.pax_native, nullptr);
       decoded = *col.pax_native;
@@ -4210,23 +4213,23 @@ TEST(TlcsFileTest, SparseDoubleAggSqlUsesPointGatherForRandomAccessScheme) {
 }
 
 TEST(TlcsFileTest, StreamCacheLimitRejectsNegativeAndOverflowEnv) {
-  const size_t baseline = TlcsFile::StreamBlockCacheLimitBytes();
+  const size_t baseline = TlcsFile::StreamBlockCacheLimitBytesForTest();
 
   size_t neg_val = 0;
   {
     ScopedEnvVar env("TINYLAMB_TLCS_STREAM_CACHE_BYTES", "-1");
-    neg_val = TlcsFile::StreamBlockCacheLimitBytes();
+    neg_val = TlcsFile::StreamBlockCacheLimitBytesForTest();
   }
   size_t overflow_val = 0;
   {
     ScopedEnvVar env("TINYLAMB_TLCS_STREAM_CACHE_BYTES",
                      "999999999999999999999999999999");
-    overflow_val = TlcsFile::StreamBlockCacheLimitBytes();
+    overflow_val = TlcsFile::StreamBlockCacheLimitBytesForTest();
   }
   size_t small_val = 0;
   {
     ScopedEnvVar env("TINYLAMB_TLCS_STREAM_CACHE_BYTES", "1024");
-    small_val = TlcsFile::StreamBlockCacheLimitBytes();
+    small_val = TlcsFile::StreamBlockCacheLimitBytesForTest();
   }
 
   EXPECT_EQ(neg_val, baseline);
@@ -5484,8 +5487,8 @@ TEST(TlcsFileTest, LazyMapPinsGenerationAfterAtomicReplacement) {
         PendingTlcsCommit, pending,
         WriteTlcsTempFile(ctx.txn_, table, nullptr, path + ".tmp", next));
     ASSERT_EQ(pending.block_count, 1U);
-    ASSERT_SUCCESS(
-        FinalizeTlcsFile(pending, {table.FirstPageId()}, value, path));
+    ASSERT_SUCCESS(FinalizeTlcsTempFile(pending, {table.FirstPageId()}, value));
+    ASSERT_SUCCESS(RenameFinalizedTlcsTemp(pending, path));
     ASSERT_SUCCESS(ctx.PreCommit());
   };
   ASSERT_NO_FATAL_FAILURE(publish(12));
@@ -7463,7 +7466,7 @@ TEST(TlcsFileTest, C6BufferPinSurvivesCacheEvictionAndC5SummaryGuards) {
   }
   ASSERT_TRUE(pin.IsPinned());
   ASSERT_EQ(pin.Chunk()->row_count, 64U);
-  EXPECT_EQ(TlcsFile::BufferPin::CopyOwned(pin.Chunk()->VarcharAt(5)), "tag_1");
+  EXPECT_EQ(std::string(pin.Chunk()->VarcharAt(5)), "tag_1");
   pin = {};
 
   std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();

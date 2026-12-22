@@ -3366,7 +3366,7 @@ size_t ComputeStreamCacheLimit(bool disabled,
 }
 }  // namespace
 
-size_t TlcsFile::StreamBlockCacheLimitBytes() noexcept {
+size_t TlcsFile::StreamBlockCacheLimitBytesForTest() noexcept {
   return ComputeStreamCacheLimit(
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_TLCS_STREAM_CACHE") !=
           nullptr,
@@ -3848,13 +3848,14 @@ StatusOr<TlcsFile::BufferPin> TlcsFile::PinBlockColumn(
       /*io_scratch=*/nullptr, {}, /*read_projected_streams_directly=*/false, {},
       /*allow_zero_copy_cache=*/true, read_ctx));
   BufferPin pin;
-  pin.file = shared_from_this();
-  pin.mmap = std::move(mmap_pin);
-  pin.dir_group = std::move(dg);
+  pin.file_ = shared_from_this();
+  pin.mmap_ = std::move(mmap_pin);
+  pin.dir_group_ = std::move(dg);
   if (!blk.cached_columns.empty() && blk.cached_columns[0] != nullptr) {
-    pin.chunk = std::move(blk.cached_columns[0]);
+    pin.chunk_ = std::move(blk.cached_columns[0]);
   } else if (!blk.columns.empty()) {
-    pin.chunk = std::make_shared<DecodedColumnChunk>(std::move(blk.columns[0]));
+    pin.chunk_ =
+        std::make_shared<DecodedColumnChunk>(std::move(blk.columns[0]));
   } else {
     return StatusError(StatusCode::kCorrupt, "tlcs pin decoded empty block");
   }
@@ -5960,7 +5961,6 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
                  platform::StrError(errno));
   }
   auto f = std::make_shared<TlcsFile>();
-  f->path_ = path;
   f->fd_ = fd;
   int64_t fsz_i64 = 0;
   if (platform::FileSize(fd, &fsz_i64) != 0 || fsz_i64 < 0) {
@@ -6593,19 +6593,6 @@ Status RenameFinalizedTlcsTemp(PendingTlcsCommit& pending,
     platform::SyncDirectory(parent);
   }
   return Status::kSuccess;
-}
-
-Status FinalizeTlcsFile(PendingTlcsCommit& pending,
-                        const std::vector<page_id_t>& stub_pids,
-                        uint64_t final_layout_generation,
-                        const std::string& final_path) {
-  RETURN_IF_FAIL(
-      FinalizeTlcsTempFile(pending, stub_pids, final_layout_generation));
-  const Status st = RenameFinalizedTlcsTemp(pending, final_path);
-  if (!st.ok()) {
-    pending.KeepTempFileOnDisk();
-  }
-  return st;
 }
 
 int ParseTlcsZstdLevel(const char* env) noexcept {
