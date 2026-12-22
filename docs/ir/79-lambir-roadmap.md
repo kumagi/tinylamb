@@ -1,6 +1,6 @@
 # 79. LambIR 実装ロードマップ
 
-**現在地は統合 Wave F / F.2 完了（`59ca58dc`、`539194fc0` から 460 コミット）。** Wave F ゲート（§2.2）で LLVM 有効非 scale CTest **7,484/7,485 成功（1 スキップ・0 失敗・0 タイムアウト）**、LLVM 無効 **10/10**、`ce_bench` **42/42 一致**、全 6 レーン差分 0、TPC-DS `total@1T` **1,929.4 ms**・`plan@1T/8T` **1,013.5 / 1,097.5 ms** の新記録を達成した（Phase 3 ファザーは `59ca58dc` 上で継続中）。2026-12-21 の Wave A 静穏時ペア A/B と LLVM 23.1.6 IR 実測（§2.1）を受け、[77](77-optimization-rules.md) を 48 規則から 86 原子規則へ改訂し、W2.2 の残余 152 組込み関数の個別移植を一時停止して Step 0–2（IR 品質・脱 postorder・融合/明示 SIMD）を前倒しした（§3.1）。なお `BytecodeProgram`（VM）は意図的に維持する（LOC はハード上限ではない）。また `koguma` はオフラインかつ DuckDB 未導入のため、W0.4 の無負荷 DuckDB 12 スイート比較は引き続き別ホスト残課題（§5）として未完のまま分離する。
+**現在地は統合 Wave F / F.2 完了（`59ca58dc`、`539194fc0` から 460 コミット）。** Wave F ゲート（§2.2）で LLVM 有効非 scale CTest **7,484/7,485 成功（1 スキップ・0 失敗・0 タイムアウト）**、LLVM 無効 **10/10（897/91/0）**、`ce_bench` **42/42 一致**、Phase 3 ファザー **5/5 クリーン（検出 0）**、全 6 レーン差分 0、TPC-DS `total@1T` **1,929.4 ms**・`plan@1T/8T` **1,013.5 / 1,097.5 ms** の新記録を達成した。2026-12-21 の Wave A 静穏時ペア A/B と LLVM 23.1.6 IR 実測（§2.1）を受け、[77](77-optimization-rules.md) を 48 規則から 86 原子規則へ改訂し、W2.2 の残余 152 組込み関数の個別移植を一時停止して Step 0–2（IR 品質・脱 postorder・融合/明示 SIMD）を前倒しした（§3.1）。なお `BytecodeProgram`（VM）は意図的に維持する（LOC はハード上限ではない）。また `koguma` はオフラインかつ DuckDB 未導入のため、W0.4 の無負荷 DuckDB 12 スイート比較は引き続き別ホスト残課題（§5）として未完のまま分離する。
 
 実装順と進捗はこの文書で管理する。[73](73-execution-contract.md) は現行の実行契約、[74](74-lambir.md) は全体設計と P 番号別の受入条件、[75](75-distributed.md) は分散設計、[76](76-lambir-proposal.md) は単機 OOC・HTAP の提案記録。[77](77-optimization-rules.md) に適用条件、[78](78-verification.md) に検証方法を置く。旧四段階の順序は以下の六つの Wave に置き換える。
 
@@ -103,7 +103,7 @@
 
 ### 2.2 Wave F / F.2 実測記録（2026-12-22、`59ca58dc`）
 
-`opt/unified-v3` HEAD **`59ca58dc`**（`539194fc0` から 460 コミット、Wave E `d0c9c332` から 34 コミット、非 `c2y-extensions` 警告 8 件）のゲート結果。`59ca58dc` での 5 種 Phase 3 ファザー（`rule_fuzzer`, `sql_oracle`, `expr_oracle`, `griffin`, 30 分 `ooc_fuzz.py`）は別途完了後に追記する（`c76f94bf` 時点の短時間 4 種は 4/4 rc=0・検出 0）。
+`opt/unified-v3` HEAD **`59ca58dc`**（`539194fc0` から 460 コミット、Wave E `d0c9c332` から 34 コミット、非 `c2y-extensions` 警告 8 件）のゲート結果。Phase 3 ファザー 5 種はすべて `rc=0`・検出 0 で完了した（`rule_fuzzer` 195 反復、`sql_oracle` `cov=83,150`、`expr_oracle` `cov=43,119`、`griffin` `cov=73,558`、30 分 `ooc_fuzz.py` 460 セッション / 182,977 文 / 9.92 GiB スピル / 969 クラッシュ / 709 再オープン）。
 
 #### 正しさ・ゲート・パリティ
 
