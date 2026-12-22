@@ -43,7 +43,10 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   (`--strict-stale` / `--print-baseline` assist paydown).
 - `check_wiring.py` — static 0-caller, write-only, unused-field, and
   never-written wiring gate over governed optimizer, Lamb-IR, JIT, PAX/TLCS,
-  stats, cost-model, and RPT headers (plus targeted Wave F hooks). Uses a
+  stats, cost-model, and RPT headers (plus targeted Wave F hooks and the 5 new
+  Phase 1 headers `op_traits.hpp`, `phys_type.hpp`, `tile_view.hpp`,
+  `ir_editor.hpp`, `lowering_admission.hpp` gated on `min_phase=1` until the
+  pre-G1 wiring sync). Uses a
   phase-expiring, strictly monotonic-decreasing `DEFAULT_ALLOWLIST`
   (`due_phase` in `0..4`, target 0 at G4); supports `--strict-stale`,
   `--phase N`, `--baseline JSON`, `--print-allowlist`, `--json`, and
@@ -72,7 +75,13 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
 - `optimizer_probes.py` — 49+4 (`Q01`–`Q49` + `P50`–`P53`) separate-process
   reopen `EXPLAIN ANALYZE` regression suite checking errors, exact results,
   q-error, spill, granted memory, stage count, and `Plan nodes:` observability
-  % (`--gate G0..G5`, `--filter`, `--json`, `--save-raw`, `--list-probes`).
+  %, plus isolated `G1+` scale-join smoke probes (`S1_star_15way`,
+  `S2_join_100way`, via `--include-scale-joins` or auto-enabled for
+  `--gate G1..G5`) and `G0..G5` gate assertions (`G1` scale joins, `G2`
+  `obs >= 90%` + `Q15`/`Q49` q-error, `G3` single-Memo/decorrelation/pushdown,
+  `G4` `Q32` `IndexSkipScan` / `Q46` `IEJoin`, `G5` zero-spill & `<= 64 MiB`
+  across all 53 probes; `--gate G0..G5`, `--filter`, `--json`, `--save-raw`,
+  `--list-probes`).
 - `run_clang_tidy.py` — runs `clang-tidy` across translation units in
   parallel locally (`--jobs`; no remote/distributed mode).
 - `verify_all.sh` — configures and builds the verification build directory

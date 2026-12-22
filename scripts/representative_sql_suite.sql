@@ -374,3 +374,105 @@ WITH c AS (SELECT r, SUM(a) AS sa FROM t GROUP BY r)
 SELECT c1.r, c1.sa, c2.sa
 FROM c c1 JOIN c c2 ON c1.r = c2.r
 WHERE c1.r = 2 AND c2.r = 2;
+
+-- ===========================================================================
+-- Phase 1 additive coverage (all 46 G0 queries above remain unchanged for
+-- baseline comparability; new queries carry tag `p1`).
+-- ===========================================================================
+
+-- @query r7b_derived_order_limit tags=p1,r7b,topn
+-- Sort on unindexed `p` (not indexed `a`) so an explicit kOrder/kTopN exists.
+SELECT id, p
+FROM (SELECT id, p FROM t ORDER BY p DESC) u
+LIMIT 5;
+
+-- @query r7b_union_all_branch_limit tags=p1,r7b,setop,topn
+SELECT id, p FROM (SELECT id, p FROM t WHERE r = 0 ORDER BY p DESC LIMIT 50)
+UNION ALL
+SELECT id, p FROM (SELECT id, p FROM t WHERE r = 1 ORDER BY p DESC LIMIT 50)
+LIMIT 5;
+
+-- @query r7b_derived_limit_offset tags=p1,r7b,topn
+SELECT id, p
+FROM (SELECT id, p FROM t WHERE r = 0 ORDER BY p DESC LIMIT 50) u
+LIMIT 5 OFFSET 3;
+
+-- @query rollup_lattice_sum_avg_numeric tags=p1,rollup,agg,numeric
+SELECT r, g,
+       SUM(a), AVG(a),
+       SUM(p), AVG(p),
+       SUM(amt), AVG(amt),
+       COUNT(*)
+FROM t
+WHERE r < 4
+GROUP BY ROLLUP(r, g);
+
+-- @query rollup_3col_join tags=p1,rollup,agg,join
+SELECT dim.cat, dim2.label, t.g, SUM(t.a), AVG(t.p), COUNT(*)
+FROM t
+JOIN dim ON t.k = dim.k
+JOIN dim2 ON t.r = dim2.r
+WHERE t.r < 3
+GROUP BY ROLLUP(dim.cat, dim2.label, t.g);
+
+-- @query k8_surrogate_dim_compact tags=p1,k8,join,agg
+SELECT dim.cat, dim2.label, SUM(t.a), COUNT(*)
+FROM t
+JOIN dim ON t.k = dim.k
+JOIN dim2 ON t.r = dim2.r
+GROUP BY dim.cat, dim2.label;
+
+-- @query k11_group_join_left_outer tags=p1,k11,join,agg
+SELECT dim.k, SUM(t.a), COUNT(t.b)
+FROM t LEFT JOIN dim ON t.k = dim.k
+WHERE t.a < 500
+GROUP BY dim.k;
+
+-- @query numeric_case_round_setop tags=p1,jit,numeric,setop
+SELECT g, SUM(ROUND(amt, 1)), MIN(amt), MAX(COALESCE(tax, NUMERIC '0.00'))
+FROM (
+  SELECT g, amt, tax FROM t WHERE r = 0
+  UNION ALL
+  SELECT g, amt * NUMERIC '2.0', tax FROM t WHERE r = 1
+) u
+GROUP BY g;
+
+-- @query timestamp_interval_arith tags=p1,jit,timestamp,interval,filter
+SELECT EXTRACT(HOUR FROM ts) AS hr,
+       COUNT(*),
+       SUM(TIMESTAMP_DIFF(TIMESTAMP_ADD(ts, INTERVAL 2 HOUR), ts, HOUR))
+FROM t
+WHERE ts >= TIMESTAMP_ADD(TIMESTAMP '2024-01-01 00:00:00 UTC', INTERVAL 1 DAY)
+  AND ts < TIMESTAMP '2024-01-08 00:00:00 UTC'
+  AND d >= DATE_ADD(DATE '1994-01-01', INTERVAL 30 DAY)
+GROUP BY hr
+ORDER BY hr;
+
+-- @query window_sliding_frame_and_lag tags=p1,window
+SELECT id, r,
+       SUM(a) OVER (PARTITION BY r ORDER BY id ROWS BETWEEN 2 PRECEDING AND CURRENT ROW),
+       LAG(a, 1, 0) OVER (PARTITION BY r ORDER BY id),
+       DENSE_RANK() OVER (PARTITION BY r ORDER BY a DESC)
+FROM t
+WHERE r < 2 AND a < 100;
+
+-- @query setop_union_all_outer_filter tags=p1,setop,filter
+SELECT id
+FROM (
+  SELECT id, r FROM t WHERE a < 100
+  UNION ALL
+  SELECT id, r FROM t WHERE a > 900
+) u
+WHERE u.r = 0;
+
+-- @query like_escape_and_prefix_suffix tags=p1,jit,like,filter
+SELECT COUNT(*)
+FROM t
+WHERE (s LIKE 'PROMO\\_%' AND s NOT LIKE 'OTHER%')
+   OR (STARTS_WITH(s, 'STD') AND ENDS_WITH(s, '_D'));
+
+-- @query in_string_and_dense_int_nullable tags=p1,jit,in,filter
+SELECT COUNT(*)
+FROM t
+WHERE s IN ('PROMO_A', 'STD_C', 'OTHER_E')
+  AND b IN (0, 7, 14, 21, 28, 35, 42, 49);

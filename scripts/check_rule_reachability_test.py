@@ -58,8 +58,8 @@ class CheckRuleReachabilityTest(unittest.TestCase):
   def test_parse_live_rules_doc_excludes_reserved_parents(self):
     rules, has_status = rr.parse_rules_doc(rr.DEFAULT_DOC)
 
-    self.assertGreaterEqual(len(rules), 86)
-    self.assertIsInstance(has_status, bool)
+    self.assertGreaterEqual(len(rules), 127)
+    self.assertTrue(has_status)
     self.assertTrue(rr.RESERVED_PARENT_IDS.isdisjoint(rules.keys()))
     self.assertIn("R4a", rules)
     self.assertIn("K11", rules)
@@ -116,7 +116,7 @@ class CheckRuleReachabilityTest(unittest.TestCase):
     self.assertIn("CREATE TABLE t", setup)
     self.assertIn("ANALYZE TABLE t", setup)
     names = {q.name for q in queries}
-    self.assertGreaterEqual(len(queries), 35)
+    self.assertGreaterEqual(len(queries), 59)
     for expected in (
         "q1_scan_filter_agg",
         "q2_low_ndv_group_agg",
@@ -133,6 +133,14 @@ class CheckRuleReachabilityTest(unittest.TestCase):
         "wavef_r8a_window_sort_share",
         "wavef_r8b_distinct_on_top1",
         "wavef_r4a_singleton_reduce",
+        "r7b_derived_order_limit",
+        "r7b_union_all_branch_limit",
+        "rollup_lattice_sum_avg_numeric",
+        "timestamp_interval_arith",
+        "window_sliding_frame_and_lag",
+        "setop_union_all_outer_filter",
+        "like_escape_and_prefix_suffix",
+        "in_string_and_dense_int_nullable",
     ):
       self.assertIn(expected, names)
     const_div = [q for q in queries if "const_div" in q.tags]
