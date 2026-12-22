@@ -21,6 +21,7 @@
 #include "common/platform/process.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/check_constraint_codec.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
@@ -4365,6 +4366,248 @@ void ApplyOptimizerOptionsToRuleContext(const OptimizerOptions& opts,
   rctx->ce_feedback = opts.ce_feedback;
 }
 
+Expr QualifyCheckExprForRel(const Expr& e,  // NOLINT(misc-no-recursion)
+                            const Str& rel) {
+  if (!e) {
+    return e;
+  }
+  if (e->Type() == TT::kColumnValue) {
+    const Col& cn = e->AsColumnValue().GetColumnName();
+    return ColumnValueExp(Col(rel, cn.name));
+  }
+  auto kids = ExpressionChildren(e);
+  if (kids.empty()) {
+    return e;
+  }
+  for (Expr& ch : kids) {
+    ch = QualifyCheckExprForRel(ch, rel);
+  }
+  return WithExpressionChildren(e, std::move(kids));
+}
+
+Expr SubstituteColWithNull(const Expr& e,  // NOLINT(misc-no-recursion)
+                           const Col& target) {
+  if (!e) {
+    return e;
+  }
+  if (e->Type() == TT::kColumnValue &&
+      e->AsColumnValue().GetColumnName() == target) {
+    return ConstantValueExp(Value());
+  }
+  auto kids = ExpressionChildren(e);
+  if (kids.empty()) {
+    return e;
+  }
+  for (Expr& ch : kids) {
+    ch = SubstituteColWithNull(ch, target);
+  }
+  return WithExpressionChildren(e, std::move(kids));
+}
+
+bool CollectNullCauseCols(const Expr& e,  // NOLINT(misc-no-recursion)
+                          const Schema& sc, std::vector<Col>* out) {
+  if (!e) {
+    return false;
+  }
+  switch (e->Type()) {
+    case TT::kColumnValue: {
+      const Col& cn = e->AsColumnValue().GetColumnName();
+      const int off = sc.Offset(cn);
+      if (off < 0) {
+        return false;
+      }
+      const Column& col = sc.GetColumn(static_cast<size_t>(off));
+      // Non-NULL STRUCT/ARRAY values can still contain NULL elements/fields and
+      // make comparisons (e.g. STRUCT(1, NULL) = STRUCT(1, 1)) return NULL.
+      if (rd::OneOf(col.Type(), VT::kStruct, VT::kArray, VT::kNull) ||
+          col.IsVector()) {
+        return false;
+      }
+      if (rg::find(*out, cn) == out->end()) {
+        out->push_back(cn);
+      }
+      return true;
+    }
+    case TT::kConstantValue: {
+      const Value& v = ValOf(e);
+      return !v.IsNull() &&
+             !rd::OneOf(v.type, VT::kStruct, VT::kArray, VT::kNull) &&
+             !v.IsJson();
+    }
+    case TT::kUnaryExp: {
+      const UO op = e->AsUnaryExpression().Op();
+      if (rd::OneOf(op, UO::kIsNull, UO::kIsNotNull, UO::kIsTrue,
+                    UO::kIsNotTrue, UO::kIsFalse, UO::kIsNotFalse)) {
+        return true;
+      }
+      if (rd::OneOf(op, UO::kNot, UO::kMinus, UO::kBitwiseNot)) {
+        return CollectNullCauseCols(e->AsUnaryExpression().Child(), sc, out);
+      }
+      return false;
+    }
+    case TT::kBinaryExp: {
+      const auto& b = e->AsBinaryExpression();
+      const BO op = b.Op();
+      if (op == BO::kIsDistinctFrom || op == BO::kIsNotDistinctFrom) {
+        return true;
+      }
+      if (rd::OneOf(op, BO::kAnd, BO::kOr, BO::kXor, BO::kEquals,
+                    BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
+                    BO::kGreaterThan, BO::kGreaterThanEquals, BO::kLike,
+                    BO::kNotLike, BO::kAdd, BO::kSubtract, BO::kMultiply,
+                    BO::kDivide, BO::kModulo, BO::kShiftLeft,
+                    BO::kShiftRight)) {
+        return CollectNullCauseCols(b.Left(), sc, out) &&
+               CollectNullCauseCols(b.Right(), sc, out);
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+}
+
+bool IsAlwaysNonTruthy(const Expr& e) {  // NOLINT(misc-no-recursion)
+  if (!e) {
+    return false;
+  }
+  if (e->Type() == TT::kConstantValue) {
+    return ValOf(e).IsNull() || !ValOf(e).Truthy();
+  }
+  if (e->Type() == TT::kCastExp) {
+    const auto kids = ExpressionChildren(e);
+    return kids.size() == 1 && kids[0] &&
+           kids[0]->Type() == TT::kConstantValue && ValOf(kids[0]).IsNull();
+  }
+  if (e->Type() == TT::kBinaryExp) {
+    const auto& b = e->AsBinaryExpression();
+    if (b.Op() == BO::kAnd) {
+      return IsAlwaysNonTruthy(b.Left()) || IsAlwaysNonTruthy(b.Right());
+    }
+    if (b.Op() == BO::kOr) {
+      return IsAlwaysNonTruthy(b.Left()) && IsAlwaysNonTruthy(b.Right());
+    }
+  }
+  return false;
+}
+
+bool ExprAllPureNoThrow(const Expr& e, const Schema& sc) {
+  if (!e || ContainsParameterSlot(e) || ExpressionContainsQuery(e)) {
+    return false;
+  }
+  const EffectSummary eff = SummarizeEffects(e, &sc);
+  return eff.is_deterministic && !eff.has_param_slot && !eff.may_throw;
+}
+
+StatusOr<size_t>
+FoldCheckConstraintContradictions(  // NOLINT(misc-no-recursion)
+    std::unique_ptr<normalize::LogicalNode>* node_ptr,
+    const std::unordered_map<Str, std::shared_ptr<Table>>& tables,
+    const ExpressionRuleSet& expr_rules,
+    const std::unordered_map<Str, std::vector<CheckConstraintCheck>>& decoded) {
+  if (node_ptr == nullptr || !*node_ptr) {
+    return size_t{0};
+  }
+  normalize::LogicalNode& node = **node_ptr;
+  if (node.expr.operation == Op::kEmpty || node.sample_barrier) {
+    return size_t{0};
+  }
+  if (node.expr.operation == Op::kScan && node.scan_filter &&
+      !node.relations.empty() && node.relations.size() == 1) {
+    const Str& rel = node.relations[0];
+    const auto ck_it = decoded.find(rel);
+    const auto tbl_it = tables.find(rel);
+    if (ck_it != decoded.end() && tbl_it != tables.end() &&
+        !ck_it->second.empty()) {
+      const Schema& phys_sc = tbl_it->second->GetSchema();
+      const Schema rel_sc =
+          BuildRelSchema(phys_sc, rel, /*qualify=*/true, nullptr);
+      bool filter_safe = true;
+      for (const Expr& conj : SplitConjuncts(node.scan_filter)) {
+        if (!ExprAllPureNoThrow(conj, rel_sc)) {
+          filter_safe = false;
+          break;
+        }
+      }
+      if (filter_safe) {
+        ExpressionRewriter rw(expr_rules);
+        rw.set_schema(&rel_sc, /*trust_not_null=*/false);
+        const auto branch_impossible = [&](const Expr& cond) -> StatusOr<bool> {
+          auto rw_or = rw.TryRewrite(cond, RewriteContext::kPredicate);
+          if (!rw_or.HasValue()) {
+            // Wrapping a near-limit scan_filter in `qck AND ...` can exceed
+            // ExpressionRewriter's depth limit; skip folding instead of failing
+            // optimization.
+            if (rw_or.GetStatus().GetCode() == StatusCode::kInvalidArgument) {
+              return false;
+            }
+            return rw_or.GetStatus();
+          }
+          const Expr rewritten = rw_or.MoveValue();
+          if (IsAlwaysNonTruthy(rewritten)) {
+            return true;
+          }
+          const Expr simplified =
+              SimplifyFilter(rewritten ? rewritten : cond, rel_sc);
+          return IsAlwaysNonTruthy(simplified);
+        };
+        for (const CheckConstraintCheck& ck : ck_it->second) {
+          if (!ck.expr || !ExprAllPureNoThrow(ck.expr, phys_sc)) {
+            continue;
+          }
+          // In SQL 3VL, (a AND b) IS NOT FALSE iff (a IS NOT FALSE) AND
+          // (b IS NOT FALSE), so each conjunct is independently enforceable.
+          for (const Expr& raw_conj : SplitConjuncts(ck.expr)) {
+            const Expr qck = QualifyCheckExprForRel(raw_conj, rel);
+            // SQL CHECK(p) allows p IS TRUE or p IS NULL (rejects only FALSE).
+            // Contradiction holds iff filter is impossible both when p is TRUE
+            // and for every column whose NULL can make p evaluate to NULL.
+            ASSIGN_OR_RETURN(bool, true_dead,
+                             branch_impossible(BinaryExpressionExp(
+                                 qck, BO::kAnd, node.scan_filter)));
+            if (!true_dead) {
+              continue;
+            }
+            std::vector<Col> null_cols;
+            if (!CollectNullCauseCols(qck, rel_sc, &null_cols)) {
+              continue;
+            }
+            bool null_dead = true;
+            for (const Col& col : null_cols) {
+              ASSIGN_OR_RETURN(bool, dead,
+                               branch_impossible(SubstituteColWithNull(
+                                   node.scan_filter, col)));
+              if (!dead) {
+                null_dead = false;
+                break;
+              }
+            }
+            if (null_dead) {
+              const bool bl = node.branch_local;
+              const bool sb = node.sample_barrier;
+              *node_ptr = normalize::MakeUnaryLogicalNode(
+                  LE{.operation = Op::kEmpty}, std::move(*node_ptr),
+                  "check_empty");
+              (*node_ptr)->branch_local = bl;
+              (*node_ptr)->sample_barrier = sb;
+              return size_t{1};
+            }
+          }
+        }
+      }
+    }
+    return size_t{0};
+  }
+  size_t folded = 0;
+  for (auto& kid : node.kids) {
+    ASSIGN_OR_RETURN(
+        size_t, sub,
+        FoldCheckConstraintContradictions(&kid, tables, expr_rules, decoded));
+    folded += sub;
+  }
+  return folded;
+}
+
 Status MaybeLoadFreshTlcsStats(const Table& tbl,
                                std::shared_ptr<TableStatistics>* st) {
   const uint64_t gen = tbl.LayoutGeneration();
@@ -6012,6 +6255,36 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     ASSIGN_OR_RETURN(std::vector<normalize::PassStats>, s1b_stats,
                      normalize::NormalizeLogicalTree(ltree, rbo_opts));
     record_rbo_stats(s1b_stats);
+  }
+  {
+    std::unordered_map<Str, std::vector<CheckConstraintCheck>> decoded_checks;
+    for (const auto& [rel, tbl] : rctx.tables) {
+      if (tbl != nullptr && !tbl->EnforcedCheckConstraints().empty()) {
+        ASSIGN_OR_RETURN(std::vector<CheckConstraintCheck>, checks,
+                         DecodeTableCheckConstraints(*tbl));
+        if (!checks.empty()) {
+          decoded_checks.emplace(rel, std::move(checks));
+        }
+      }
+    }
+    if (!decoded_checks.empty()) {
+      ASSIGN_OR_RETURN(
+          size_t, folded,
+          FoldCheckConstraintContradictions(
+              &ltree.root, rctx.tables, opts.expression_rules, decoded_checks));
+      if (folded > 0) {
+        Opt<ScopedActiveRewriteSchema> rbo_schema_guard;
+        if (search_sc.has_value()) {
+          rbo_schema_guard.emplace(&*search_sc);
+        }
+        normalize::RboOptions rbo_opts;
+        rbo_opts.sample_safe = !q.samples_.empty();
+        rbo_opts.disabled_passes = opts.disabled_rbo_passes;
+        ASSIGN_OR_RETURN(std::vector<normalize::PassStats>, s1b_stats,
+                         normalize::NormalizeLogicalTree(ltree, rbo_opts));
+        record_rbo_stats(s1b_stats);
+      }
+    }
   }
   ASSIGN_OR_RETURN(GroupId, imported_root,
                    normalize::ImportLogicalTreeIntoMemo(ltree, memo));
