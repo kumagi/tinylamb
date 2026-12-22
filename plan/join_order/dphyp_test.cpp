@@ -317,5 +317,105 @@ TEST(DpHypTest, PreservesAllThreeWaveAFixes) {
   EXPECT_EQ(qr.root->rels, AllBits(8));
 }
 
+TEST(DpHypTest,
+     DecomposesDisconnectedComponentsChecksConnectedAndRejectsMixedCut) {
+  // 1. Disconnected graph ({0,1,2} and {3,4}) solves each component with exact
+  // DPhyp (truncated == false) and remaps cardinality_fn rels/edge_indices.
+  {
+    RelHyperGraph g;
+    g.num_relations = 5;
+    g.base_rows = {100.0, 10.0, 100.0, 20.0, 30.0};
+    g.edges = {
+        {.left = RelBitSet::Single(0),
+         .right = RelBitSet::Single(1),
+         .selectivity = 0.1},
+        {.left = RelBitSet::Single(1),
+         .right = RelBitSet::Single(2),
+         .selectivity = 0.1},
+        {.left = RelBitSet::Single(3),
+         .right = RelBitSet::Single(4),
+         .selectivity = 0.05},
+    };
+    bool saw_orig_edge2 = false;
+    DpHypOptions opts;
+    opts.cardinality_fn = [&](const JoinCardinalityInput& in) {
+      if (in.lhs_rels.Union(in.rhs_rels) == Bits({3, 4})) {
+        EXPECT_EQ(in.edge_indices.size(), 1U);
+        if (!in.edge_indices.empty() && in.edge_indices[0] == 2U) {
+          saw_orig_edge2 = true;
+        }
+      }
+      return std::max(1.0, in.lhs_rows * in.rhs_rows * in.combined_selectivity);
+    };
+    const RelDpHypResult res = RelDpHypSolver(g, opts).Solve();
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_FALSE(res.truncated);
+    EXPECT_EQ(res.stage, JoinOrderStage::kExactDphyp);
+    EXPECT_TRUE(res.root->is_cross);
+    EXPECT_EQ(res.root->rels, AllBits(5));
+    EXPECT_EQ(res.pairs_evaluated, 5U);  // C(4,3)=4 + C(3,3)=1
+    EXPECT_TRUE(saw_orig_edge2);
+  }
+
+  // 2. Hyperedge {0} -- {1, 2} with binary (1, 2): ({0}, {1}) is NOT connected
+  // and must not consume a pairs_evaluated slot.
+  {
+    RelHyperGraph g;
+    g.num_relations = 3;
+    g.base_rows = {10.0, 10.0, 10.0};
+    g.edges = {
+        {.left = RelBitSet::Single(1),
+         .right = RelBitSet::Single(2),
+         .selectivity = 0.1},
+        {.left = RelBitSet::Single(0),
+         .right = Bits({1, 2}),
+         .selectivity = 0.1},
+    };
+    const RelDpHypResult res = RelDpHypSolver(g).Solve();
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_FALSE(res.truncated);
+    EXPECT_EQ(res.pairs_evaluated, 2U);  // ({1},{2}) and ({0},{1,2}) only
+  }
+
+  // 3. Mixing kInner and kLeftOuter on the same cut is rejected (fail-closed).
+  {
+    RelHyperGraph g;
+    g.num_relations = 2;
+    g.base_rows = {100.0, 100.0};
+    g.edges = {
+        {.left = RelBitSet::Single(0),
+         .right = RelBitSet::Single(1),
+         .kind = JoinKind::kInner,
+         .selectivity = 0.1},
+        {.left = RelBitSet::Single(0),
+         .right = RelBitSet::Single(1),
+         .kind = JoinKind::kLeftOuter,
+         .selectivity = 0.1},
+    };
+    const RelDpHypResult res = RelDpHypSolver(g).Solve();
+    EXPECT_EQ(res.root, nullptr);
+  }
+
+  // 4. Fallback on N > 64 honors deadline_fn and returns a valid fast tree.
+  {
+    RelHyperGraph g;
+    g.num_relations = 80;
+    g.base_rows.assign(80, 100.0);
+    for (size_t i = 0; i + 1 < 80; ++i) {
+      g.edges.push_back({.left = RelBitSet::Single(i),
+                         .right = RelBitSet::Single(i + 1),
+                         .selectivity = 0.05});
+    }
+    size_t checks = 0;
+    DpHypOptions opts;
+    opts.deadline_fn = [&checks] { return ++checks >= 2; };
+    const RelDpHypResult res = RelDpHypSolver(g, opts).Solve();
+    ASSERT_NE(res.root, nullptr);
+    EXPECT_TRUE(res.truncated);
+    EXPECT_TRUE(res.deadline_exceeded);
+    EXPECT_EQ(res.root->rels, AllBits(80));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb::join_order

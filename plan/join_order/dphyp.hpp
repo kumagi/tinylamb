@@ -111,11 +111,13 @@ struct JoinCostInput {
   double out_rows{1.0};
   JoinKind kind{JoinKind::kInner};
   bool is_cross{false};
+  const plan_ir::RelBitSet* lhs_rels{nullptr};
+  const plan_ir::RelBitSet* rhs_rels{nullptr};
 };
 
 using JoinCardinalityFn = std::function<double(const JoinCardinalityInput&)>;
 using JoinCostFn = std::function<double(const JoinCostInput&)>;
-using DeadlineFn = std::function<bool()>;
+using DeadlineFn = LargeJoinDeadlineFn;
 
 struct DpHypOptions {
   static constexpr size_t kDefaultMaxPairs = 10000;
@@ -178,70 +180,204 @@ class RelDpHypSolver {
       res.stage = JoinOrderStage::kExactDphyp;
       return res;
     }
-    if (n > 64) {
-      res.root = SolveFallback(&res.stage);
-      res.truncated = true;
-      return res;
-    }
     if (options_.deadline_fn && options_.deadline_fn()) {
-      res.root = SolveFallback(&res.stage);
+      res.root = SolveFallback(&res.stage, nullptr, /*fast_only=*/true);
       res.truncated = true;
       res.deadline_exceeded = true;
       return res;
     }
 
-    PrepareFastEdges(n);
-    dp_.clear();
-    pairs_ = 0;
-    visits_ = 0;
-    last_deadline_check_ = 0;
-    truncated_ = false;
-    deadline_exceeded_ = false;
-
-    for (size_t i = 0; i < n; ++i) {
-      dp_[uint64_t{1} << i] = MakeLeaf(i);
-    }
-
-    // Iterate nodes in reverse order (n - 1 down to 0) per Moerkotte-Neumann.
-    for (size_t rev = n; rev > 0; --rev) {
-      if (ShouldStop()) {
-        break;
+    // Decompose disconnected graphs into independent components first so
+    // exact DPhyp results are preserved per component instead of discarding
+    // dp_ and falling back on the entire graph. Unite conflict-rule endpoints
+    // so CD-C constraints never straddle separate components.
+    detail::Dsu dsu(n);
+    for (const RelHyperEdge& e : graph_.edges) {
+      if (e.left.Empty() || e.right.Empty() || e.left.Intersects(e.right) ||
+          *e.left.MaxBit() >= n || *e.right.MaxBit() >= n) {
+        continue;
       }
-      const size_t i = rev - 1;
-      const uint64_t s = uint64_t{1} << i;
-      const uint64_t b = detail::PrefixMask64(i);
-      EmitCsg(s);
-      EnumerateCsgRec(s, b);
+      const size_t anchor = *e.left.MinBit();
+      e.left.ForEachBit([&](size_t b) { dsu.Unite(anchor, b); });
+      e.right.ForEachBit([&](size_t b) { dsu.Unite(anchor, b); });
+      for (const RelConflictRule& r : e.rules) {
+        r.trigger.ForEachBit([&](size_t b) {
+          if (b < n) dsu.Unite(anchor, b);
+        });
+        r.required.ForEachBit([&](size_t b) {
+          if (b < n) dsu.Unite(anchor, b);
+        });
+      }
+    }
+    std::unordered_map<size_t, std::vector<size_t>> comp_map;
+    for (size_t i = 0; i < n; ++i) {
+      comp_map[dsu.Find(i)].push_back(i);
+    }
+    if (comp_map.size() == 1) {
+      return SolveConnected();
     }
 
-    const uint64_t full = detail::FullMask64(n);
-    res.pairs_evaluated = pairs_;
-    res.visits = visits_;
-    res.deadline_exceeded = deadline_exceeded_;
-    auto it = dp_.find(full);
-    if (!truncated_ && it != dp_.end()) {
-      res.root = it->second;
-      res.truncated = false;
-      res.stage = JoinOrderStage::kExactDphyp;
-      return res;
+    std::vector<std::vector<size_t>> comps;
+    comps.reserve(comp_map.size());
+    for (auto& [_, members] : comp_map) comps.push_back(std::move(members));
+    std::sort(comps.begin(), comps.end(), [](const auto& a, const auto& b) {
+      return a.front() < b.front();
+    });
+
+    std::vector<size_t> comp_of(n, 0);
+    std::vector<size_t> local_id(n, 0);
+    for (size_t ci = 0; ci < comps.size(); ++ci) {
+      for (size_t li = 0; li < comps[ci].size(); ++li) {
+        comp_of[comps[ci][li]] = ci;
+        local_id[comps[ci][li]] = li;
+      }
+    }
+    std::vector<std::vector<size_t>> comp_edges(comps.size());
+    for (size_t ei = 0; ei < graph_.edges.size(); ++ei) {
+      const RelHyperEdge& e = graph_.edges[ei];
+      if (e.left.Empty() || e.right.Empty() || e.left.Intersects(e.right) ||
+          *e.left.MaxBit() >= n || *e.right.MaxBit() >= n) {
+        continue;
+      }
+      comp_edges[comp_of[*e.left.MinBit()]].push_back(ei);
     }
 
-    JoinOrderStage fb_stage = JoinOrderStage::kIkkbzLinDp;
-    auto fb_root = SolveFallback(&fb_stage);
-    res.truncated = true;
-    if (it != dp_.end() && (!fb_root || IsCheaper(*it->second, *fb_root))) {
-      res.root = it->second;
-      res.stage = JoinOrderStage::kExactDphyp;
-    } else {
-      res.root = std::move(fb_root);
-      res.stage = fb_stage;
+    std::vector<std::shared_ptr<RelDpJoinNode>> roots;
+    roots.reserve(comps.size());
+    for (size_t ci = 0; ci < comps.size(); ++ci) {
+      const auto& members = comps[ci];
+      const size_t m = members.size();
+      if (m == 1) {
+        roots.push_back(MakeLeaf(members[0]));
+        continue;
+      }
+      RelHyperGraph sub;
+      sub.num_relations = m;
+      sub.base_rows.reserve(m);
+      for (size_t r : members) sub.base_rows.push_back(graph_.base_rows[r]);
+      const auto& orig_eids = comp_edges[ci];
+      sub.edges.reserve(orig_eids.size());
+      const auto remap_in = [&](const plan_ir::RelBitSet& bs,
+                                bool keep_oor) -> plan_ir::RelBitSet {
+        plan_ir::RelBitSet out;
+        bs.ForEachBit([&](size_t b) {
+          if (b < n) {
+            out.Set(local_id[b]);
+          } else if (keep_oor) {
+            out.Set(m);
+          }
+        });
+        return out;
+      };
+      for (size_t ei : orig_eids) {
+        const RelHyperEdge& e = graph_.edges[ei];
+        RelHyperEdge se;
+        se.left = remap_in(e.left, false);
+        se.right = remap_in(e.right, false);
+        se.kind = e.kind;
+        se.selectivity = e.selectivity;
+        se.equiv_class = e.equiv_class;
+        se.rules.reserve(e.rules.size());
+        for (const RelConflictRule& r : e.rules) {
+          se.rules.push_back(RelConflictRule{
+              .trigger = remap_in(r.trigger, false),
+              .required = remap_in(r.required, true),
+          });
+        }
+        sub.edges.push_back(std::move(se));
+      }
+
+      const auto remap_out =
+          [&](const plan_ir::RelBitSet& bs) -> plan_ir::RelBitSet {
+        plan_ir::RelBitSet out;
+        bs.ForEachBit([&](size_t b) {
+          if (b < m) out.Set(members[b]);
+        });
+        return out;
+      };
+      DpHypOptions sub_opts;
+      const size_t rem_pairs = max_pairs_ > res.pairs_evaluated
+                                   ? max_pairs_ - res.pairs_evaluated
+                                   : 0;
+      const size_t rem_visits =
+          max_visits_ > res.visits ? max_visits_ - res.visits : 0;
+      sub_opts.max_pairs = rem_pairs;
+      sub_opts.max_visits = rem_visits == 0 ? 1 : rem_visits;
+      sub_opts.deadline_fn = options_.deadline_fn;
+      if (options_.cardinality_fn) {
+        sub_opts.cardinality_fn = [&](const JoinCardinalityInput& in) {
+          const plan_ir::RelBitSet gl = remap_out(in.lhs_rels);
+          const plan_ir::RelBitSet gr = remap_out(in.rhs_rels);
+          std::vector<size_t> ge;
+          ge.reserve(in.edge_indices.size());
+          for (size_t lei : in.edge_indices) {
+            if (lei < orig_eids.size()) ge.push_back(orig_eids[lei]);
+          }
+          return options_.cardinality_fn(JoinCardinalityInput{
+              .lhs_rels = gl,
+              .rhs_rels = gr,
+              .lhs_rows = in.lhs_rows,
+              .rhs_rows = in.rhs_rows,
+              .kind = in.kind,
+              .combined_selectivity = in.combined_selectivity,
+              .edge_indices = ge,
+          });
+        };
+      }
+      if (options_.cost_fn) {
+        sub_opts.cost_fn = [&](const JoinCostInput& in) {
+          const plan_ir::RelBitSet gl = in.lhs_rels != nullptr
+                                            ? remap_out(*in.lhs_rels)
+                                            : plan_ir::RelBitSet{};
+          const plan_ir::RelBitSet gr = in.rhs_rels != nullptr
+                                            ? remap_out(*in.rhs_rels)
+                                            : plan_ir::RelBitSet{};
+          return options_.cost_fn(JoinCostInput{
+              .lhs_rows = in.lhs_rows,
+              .rhs_rows = in.rhs_rows,
+              .out_rows = in.out_rows,
+              .kind = in.kind,
+              .is_cross = in.is_cross,
+              .lhs_rels = in.lhs_rels != nullptr ? &gl : nullptr,
+              .rhs_rels = in.rhs_rels != nullptr ? &gr : nullptr,
+          });
+        };
+      }
+
+      RelDpHypResult sr;
+      RelDpHypSolver sub_solver(sub, std::move(sub_opts));
+      if (res.deadline_exceeded || rem_pairs == 0 || rem_visits == 0) {
+        sr.root = sub_solver.SolveFallback(&sr.stage, &sr.deadline_exceeded,
+                                           /*fast_only=*/res.deadline_exceeded);
+        sr.truncated = true;
+      } else {
+        sr = sub_solver.SolveConnected();
+      }
+      res.pairs_evaluated += sr.pairs_evaluated;
+      res.visits += sr.visits;
+      res.truncated = res.truncated || sr.truncated;
+      res.deadline_exceeded = res.deadline_exceeded || sr.deadline_exceeded;
+      if (static_cast<uint8_t>(sr.stage) > static_cast<uint8_t>(res.stage)) {
+        res.stage = sr.stage;
+      }
+      if (!sr.root) {
+        res.root = nullptr;
+        return res;
+      }
+      RemapDpNode(sr.root, members);
+      roots.push_back(std::move(sr.root));
     }
+    res.root = CombineComponentRoots(std::move(roots));
     return res;
   }
 
   // Directly runs the Stage 2/3 fallback (`IKKBZ + LinDP` or `CD-C GOO`).
+  // When `fast_only` is true (deadline already expired), skips O(N^3) work and
+  // does not re-invoke `deadline_fn` (returns an O(N + E) left-deep tree for
+  // pure binary inner graphs, or `nullptr` for non-inner/hyperedge graphs).
   [[nodiscard]] std::shared_ptr<RelDpJoinNode> SolveFallback(
-      JoinOrderStage* stage_out = nullptr) const {
+      JoinOrderStage* stage_out = nullptr,
+      bool* deadline_exceeded_out = nullptr, bool fast_only = false) const {
     const size_t n = graph_.num_relations;
     if (n == 0 || graph_.base_rows.size() != n) {
       return nullptr;
@@ -280,7 +416,9 @@ class RelDpHypSolver {
       *stage_out = non_inner_or_hyper ? JoinOrderStage::kCdcGoo
                                       : JoinOrderStage::kIkkbzLinDp;
     }
-    auto lin_root = SolveLargeJoinGraph(lg);
+    auto lin_root =
+        SolveLargeJoinGraph(lg, fast_only ? DeadlineFn{} : options_.deadline_fn,
+                            deadline_exceeded_out, fast_only);
     if (!lin_root) {
       return nullptr;
     }
@@ -407,6 +545,191 @@ class RelDpHypSolver {
     }
   }
 
+  [[nodiscard]] RelDpHypResult SolveConnected() {
+    RelDpHypResult res;
+    const size_t n = graph_.num_relations;
+    if (n > 64) {
+      res.root = SolveFallback(&res.stage, &res.deadline_exceeded,
+                               /*fast_only=*/false);
+      res.truncated = true;
+      return res;
+    }
+
+    PrepareFastEdges(n);
+    dp_.clear();
+    pairs_ = 0;
+    visits_ = 0;
+    last_deadline_check_ = 0;
+    truncated_ = false;
+    deadline_exceeded_ = false;
+
+    for (size_t i = 0; i < n; ++i) {
+      dp_[uint64_t{1} << i] = MakeLeaf(i);
+    }
+
+    // Iterate nodes in reverse order (n - 1 down to 0) per Moerkotte-Neumann.
+    for (size_t rev = n; rev > 0; --rev) {
+      if (ShouldStop()) {
+        break;
+      }
+      const size_t i = rev - 1;
+      const uint64_t s = uint64_t{1} << i;
+      const uint64_t b = detail::PrefixMask64(i);
+      EmitCsg(s);
+      EnumerateCsgRec(s, b);
+    }
+
+    const uint64_t full = detail::FullMask64(n);
+    res.pairs_evaluated = pairs_;
+    res.visits = visits_;
+    res.deadline_exceeded = deadline_exceeded_;
+    auto it = dp_.find(full);
+    if (!truncated_ && it != dp_.end()) {
+      res.root = it->second;
+      res.truncated = false;
+      res.stage = JoinOrderStage::kExactDphyp;
+      return res;
+    }
+
+    JoinOrderStage fb_stage = JoinOrderStage::kIkkbzLinDp;
+    auto fb_root = SolveFallback(&fb_stage, &res.deadline_exceeded,
+                                 /*fast_only=*/deadline_exceeded_);
+    res.truncated = true;
+    if (it != dp_.end() && (!fb_root || IsCheaper(*it->second, *fb_root))) {
+      res.root = it->second;
+      res.stage = JoinOrderStage::kExactDphyp;
+    } else {
+      res.root = std::move(fb_root);
+      res.stage = fb_stage;
+    }
+    return res;
+  }
+
+  static void RemapDpNode(const std::shared_ptr<RelDpJoinNode>& root,
+                          const std::vector<size_t>& members) {
+    if (!root) return;
+    struct Frame {
+      RelDpJoinNode* node;
+      bool expanded;
+    };
+    std::vector<Frame> stack{{root.get(), false}};
+    while (!stack.empty()) {
+      Frame& f = stack.back();
+      RelDpJoinNode* cur = f.node;
+      if (cur->rel_idx >= 0) {
+        const size_t orig = members[static_cast<size_t>(cur->rel_idx)];
+        cur->rel_idx = static_cast<int>(orig);
+        cur->rels = plan_ir::RelBitSet::Single(orig);
+        stack.pop_back();
+        continue;
+      }
+      if (!f.expanded) {
+        f.expanded = true;
+        if (cur->right) stack.push_back({cur->right.get(), false});
+        if (cur->left) stack.push_back({cur->left.get(), false});
+        continue;
+      }
+      cur->rels = cur->left->rels.Union(cur->right->rels);
+      stack.pop_back();
+    }
+  }
+
+  [[nodiscard]] std::shared_ptr<RelDpJoinNode> CombineComponentRoots(
+      std::vector<std::shared_ptr<RelDpJoinNode>> comps) const {
+    if (comps.empty()) return nullptr;
+    while (comps.size() > 1) {
+      size_t a = 0;
+      size_t b = 1;
+      auto less_rows = [&](size_t i, size_t j) {
+        if (comps[i]->log_rows != comps[j]->log_rows) {
+          return comps[i]->log_rows < comps[j]->log_rows;
+        }
+        return comps[i]->log_cost < comps[j]->log_cost;
+      };
+      if (less_rows(b, a)) std::swap(a, b);
+      for (size_t i = 2; i < comps.size(); ++i) {
+        if (less_rows(i, a)) {
+          b = a;
+          a = i;
+        } else if (less_rows(i, b)) {
+          b = i;
+        }
+      }
+      const auto& lhs = comps[a];
+      const auto& rhs = comps[b];
+      double log_out = std::max(0.0, lhs->log_rows + rhs->log_rows);
+      double out_rows = std::max(1.0, detail::SafeExp(log_out));
+      if (options_.cardinality_fn) {
+        const JoinCardinalityInput ci{
+            .lhs_rels = lhs->rels,
+            .rhs_rels = rhs->rels,
+            .lhs_rows = lhs->rows,
+            .rhs_rows = rhs->rows,
+            .kind = JoinKind::kInner,
+            .combined_selectivity = 1.0,
+            .edge_indices = {},
+        };
+        out_rows = detail::SanitizeRows(options_.cardinality_fn(ci));
+        log_out = detail::SafeLog(out_rows);
+      }
+      double log_total = 0.0;
+      double total_cost = 0.0;
+      if (options_.cost_fn) {
+        const JoinCostInput ki{
+            .lhs_rows = lhs->rows,
+            .rhs_rows = rhs->rows,
+            .out_rows = out_rows,
+            .kind = JoinKind::kInner,
+            .is_cross = true,
+            .lhs_rels = &lhs->rels,
+            .rhs_rels = &rhs->rels,
+        };
+        double local = options_.cost_fn(ki);
+        if (std::isnan(local) || local < 0.0) local = 0.0;
+        if (!std::isfinite(local)) local = std::numeric_limits<double>::max();
+        log_total =
+            detail::LogAddExp(detail::LogAddExp(lhs->log_cost, rhs->log_cost),
+                              detail::SafeLog(local));
+        const double sum = lhs->cost + rhs->cost + local;
+        total_cost =
+            std::isfinite(sum) ? sum : std::numeric_limits<double>::max();
+      } else {
+        const double log_local = detail::EstimateJoinLocalLogCost(
+            lhs->log_rows, rhs->log_rows, log_out,
+            /*apply_cross_penalty=*/false);
+        log_total = detail::LogAddExp(
+            detail::LogAddExp(lhs->log_cost, rhs->log_cost), log_local);
+        total_cost = detail::SafeExp(log_total);
+      }
+      auto merged = std::make_shared<RelDpJoinNode>();
+      merged->rels = lhs->rels.Union(rhs->rels);
+      merged->kind = JoinKind::kInner;
+      merged->rows = out_rows;
+      merged->log_rows = log_out;
+      merged->cost = total_cost;
+      merged->log_cost = log_total;
+      merged->is_cross = true;
+      merged->left = lhs;
+      merged->right = rhs;
+      const size_t hi = std::max(a, b);
+      const size_t lo = std::min(a, b);
+      comps.erase(comps.begin() + static_cast<std::ptrdiff_t>(hi));
+      comps.erase(comps.begin() + static_cast<std::ptrdiff_t>(lo));
+      comps.push_back(std::move(merged));
+    }
+    return comps.front();
+  }
+
+  [[nodiscard]] bool Connected64(uint64_t s1, uint64_t s2) const noexcept {
+    for (const FastEdge& e : fast_edges_) {
+      if (((e.left & s1) == e.left && (e.right & s2) == e.right) ||
+          ((e.left & s2) == e.left && (e.right & s1) == e.right)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   [[nodiscard]] uint64_t Neighborhood64(uint64_t s, uint64_t x) const noexcept {
     uint64_t n = 0;
     const uint64_t forbid = s | x;
@@ -445,6 +768,7 @@ class RelDpHypSolver {
     const uint64_t both = s1 | s2;
     matched_edges_.clear();
     seen_ecs_.clear();
+    bool has_inner = false;
     bool has_non_inner = false;
     JoinKind kind = JoinKind::kInner;
     double log_sel = 0.0;
@@ -465,11 +789,16 @@ class RelDpHypSolver {
         }
       }
       if (e.kind != JoinKind::kInner) {
-        if (has_non_inner) {
+        if (has_non_inner || has_inner) {
           return nullptr;
         }
         has_non_inner = true;
         kind = e.kind;
+      } else {
+        if (has_non_inner) {
+          return nullptr;
+        }
+        has_inner = true;
       }
       if (e.equiv_class >= 0) {
         auto it = std::find_if(
@@ -522,6 +851,8 @@ class RelDpHypSolver {
           .out_rows = out_rows,
           .kind = kind,
           .is_cross = false,
+          .lhs_rels = &lhs->rels,
+          .rhs_rels = &rhs->rels,
       };
       double local = options_.cost_fn(ki);
       if (std::isnan(local) || local < 0.0) local = 0.0;
@@ -565,7 +896,7 @@ class RelDpHypSolver {
       const unsigned hi_bit = 63U - static_cast<unsigned>(std::countl_zero(n));
       const uint64_t v = uint64_t{1} << hi_bit;
       n &= ~v;
-      if (dp_.contains(v)) {
+      if (dp_.contains(v) && Connected64(s1, v)) {
         EmitCsgCmp(s1, v);
       }
       // Moerkotte-Neumann: exclude B_v intersected with N(S1, X), not all
@@ -603,7 +934,7 @@ class RelDpHypSolver {
     for (uint64_t sub = (uint64_t{0} - n) & n; sub != 0; sub = (sub - n) & n) {
       ++visits_;
       if (ShouldStop()) return;
-      if (dp_.contains(s2 | sub)) {
+      if (dp_.contains(s2 | sub) && Connected64(s1, s2 | sub)) {
         EmitCsgCmp(s1, s2 | sub);
       }
     }
