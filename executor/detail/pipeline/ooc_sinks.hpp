@@ -814,8 +814,7 @@ class PipelineJoinHashIndex {
   enum class KeyMode : uint8_t { kInt64, kBytes };
   enum class DirectMode : uint8_t { kNone = 0, kArray, kBitset };
   struct Int64Slots {
-    const size_t* heads;
-    const int64_t* keys;
+    const FlatAoS16Slot* slots;
     size_t mask;
   };
   struct DirectInt64View {
@@ -882,10 +881,10 @@ class PipelineJoinHashIndex {
                        PipelineContext* ctx, KeyAt key_at, bool existence_only,
                        bool* has_null_out, size_t* distinct_out,
                        bool reverse_insert);
-  [[nodiscard]] bool SlotKeyEquals(size_t slot, int64_t int_key,
+  [[nodiscard]] bool SlotKeyEquals(size_t slot,
                                    std::string_view byte_key) const;
   void Grow();
-  [[nodiscard]] size_t Bucket(uint64_t, int64_t, std::string_view) const;
+  [[nodiscard]] size_t Bucket(uint64_t hash, std::string_view byte_key) const;
   KeyMode mode_{KeyMode::kBytes};
   DirectMode direct_mode_{DirectMode::kNone};
   int64_t direct_min_{0};
@@ -895,12 +894,13 @@ class PipelineJoinHashIndex {
   size_t singleton_entry_{kNil};
   std::vector<uint32_t> direct_heads_;
   std::vector<uint64_t> direct_bits_;
+  std::vector<FlatAoS16Slot> int_slots_;
   std::vector<size_t> slots_;
+  std::vector<uint8_t> byte_ctrl_;
   size_t mask_{0};
   size_t occupied_slots_{0};
   bool unique_keys_{true};
   std::vector<Entry> entries_;
-  std::vector<int64_t> slot_int_keys_;
   std::string arena_;
   std::vector<LowProbe::Slice> slot_byte_keys_;
 };

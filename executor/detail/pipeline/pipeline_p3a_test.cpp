@@ -1015,6 +1015,110 @@ TEST(PipelineP3aTest, JoinIndexBudgetCoversFixedStorageAfterResize) {
   }
 }
 
+TEST(PipelineP3aTest, JoinIndexFlatAoS16SwissGroupAndK14HashParity) {
+  using Index = PipelineJoinHashIndex;
+  const std::vector<int64_t> edge_keys{INT64_MIN, INT64_MIN + 1, -1, 0, 1,
+                                       42,        INT64_MAX};
+  for (int64_t k : edge_keys) {
+    EXPECT_EQ(Index::HashInt64(k), HashInt64(k));
+    EXPECT_EQ(Index::HashInt64(k), BlockedBloomRuntimeFilter::MixKey(k));
+  }
+  const std::string with_nul("ab\0cd", 5);
+  for (std::string_view s :
+       {std::string_view{}, std::string_view("x"), std::string_view(with_nul),
+        std::string_view("longer_key_spanning_multiple_wyhash_lanes_012345")}) {
+    EXPECT_EQ(Index::HashBytes(s), HashBytes64(s));
+    EXPECT_EQ(Index::HashBytes(s),
+              BlockedBloomRuntimeFilter::HashBytesKey(s, false));
+  }
+  EXPECT_TRUE(HashSpec::DisjointFor(32, 16));
+
+  Index int_idx;
+  int_idx.Init(Index::KeyMode::kInt64, 0);
+  for (size_t i = 0; i < edge_keys.size(); ++i) {
+    int_idx.Insert(Index::HashInt64(edge_keys[i]), edge_keys[i], {}, i);
+  }
+  for (int64_t k = 100; k < 300; ++k) {
+    int_idx.Insert(Index::HashInt64(k * 97), k * 97, {},
+                   static_cast<size_t>(k));
+  }
+  int_idx.Insert(Index::HashInt64(INT64_MIN), INT64_MIN, {}, 999);
+  const auto view = int_idx.ViewInt64Slots();
+  ASSERT_NE(view.slots, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(view.slots) % alignof(FlatAoS16Slot),
+            0U);
+  EXPECT_FALSE(int_idx.HasUniqueKeys());
+  const size_t min_head =
+      int_idx.Find(Index::HashInt64(INT64_MIN), INT64_MIN, {});
+  ASSERT_NE(min_head, Index::kNil);
+  EXPECT_EQ(int_idx.RowIndex(min_head), 999U);
+  const size_t min_next = int_idx.ChainNext(min_head);
+  ASSERT_NE(min_next, Index::kNil);
+  EXPECT_EQ(int_idx.RowIndex(min_next), 0U);
+  EXPECT_EQ(int_idx.ChainNext(min_next), Index::kNil);
+  for (size_t i = 1; i < edge_keys.size(); ++i) {
+    const size_t e =
+        int_idx.Find(Index::HashInt64(edge_keys[i]), edge_keys[i], {});
+    ASSERT_NE(e, Index::kNil);
+    EXPECT_EQ(int_idx.RowIndex(e), i);
+  }
+  EXPECT_EQ(int_idx.Find(Index::HashInt64(INT64_MAX - 1), INT64_MAX - 1, {}),
+            Index::kNil);
+
+  // Force 20 distinct keys with identical group and Tag7 (0x55) into a 64-slot
+  // kBytes index (no Grow) so probing overflows the first 16-slot Swiss group.
+  Index byte_idx;
+  byte_idx.Init(Index::KeyMode::kBytes, 40);
+  EXPECT_EQ(byte_idx.AllocatedBytes(),
+            Index::EstimateFixedBytes(40, Index::KeyMode::kBytes));
+  constexpr uint64_t kSameTagHash =
+      (uint64_t{0x55} << HashSpec::kSaltShift) | uint64_t{3};
+  constexpr uint64_t kOtherTagHash =
+      (uint64_t{0x2A} << HashSpec::kSaltShift) | uint64_t{3};
+  std::vector<std::string> collide;
+  for (size_t i = 0; i < 20; ++i) {
+    collide.push_back("dup_tag_" + std::to_string(i));
+    byte_idx.Insert(kSameTagHash, 0, collide.back(), i);
+  }
+  byte_idx.Insert(kSameTagHash, 0, collide[19], 1234);
+  for (size_t i = 0; i < 19; ++i) {
+    const size_t e = byte_idx.Find(kSameTagHash, 0, collide[i]);
+    ASSERT_NE(e, Index::kNil);
+    EXPECT_EQ(byte_idx.RowIndex(e), i);
+  }
+  const size_t e19 = byte_idx.Find(kSameTagHash, 0, collide[19]);
+  ASSERT_NE(e19, Index::kNil);
+  EXPECT_EQ(byte_idx.RowIndex(e19), 1234U);
+  EXPECT_EQ(byte_idx.RowIndex(byte_idx.ChainNext(e19)), 19U);
+  EXPECT_EQ(byte_idx.Find(kSameTagHash, 0, "dup_tag_missing"), Index::kNil);
+  EXPECT_EQ(byte_idx.Find(kOtherTagHash, 0, collide[0]), Index::kNil);
+
+  // Exercise kBytes Grow() across multiple doublings and mode-switch cleanup.
+  byte_idx.Init(Index::KeyMode::kBytes, 0);
+  std::vector<std::string> keys{"", with_nul};
+  for (size_t i = 0; i < 220; ++i) {
+    keys.push_back(
+        std::string((i % 70) + 1, static_cast<char>('a' + (i % 26))) + "_" +
+        std::to_string(i));
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    byte_idx.Insert(Index::HashBytes(keys[i]), 0, keys[i], i);
+  }
+  for (size_t i = 0; i < keys.size(); ++i) {
+    const size_t e = byte_idx.Find(Index::HashBytes(keys[i]), 0, keys[i]);
+    ASSERT_NE(e, Index::kNil);
+    EXPECT_EQ(byte_idx.RowIndex(e), i);
+  }
+  EXPECT_EQ(byte_idx.Find(Index::HashBytes("absent"), 0, "absent"),
+            Index::kNil);
+  byte_idx.Init(Index::KeyMode::kInt64, 10);
+  EXPECT_EQ(byte_idx.AllocatedBytes(),
+            Index::EstimateFixedBytes(10, Index::KeyMode::kInt64));
+  byte_idx.Init(Index::KeyMode::kBytes, 10);
+  EXPECT_EQ(byte_idx.AllocatedBytes(),
+            Index::EstimateFixedBytes(10, Index::KeyMode::kBytes));
+}
+
 TEST(PipelineP3aTest, LateIndexSpillCommitsOrRollsBackPackedInput) {
   const Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});

@@ -26,7 +26,6 @@
 
 #include "common/container_util.hpp"
 #include "common/hash.hpp"
-#include "common/join_hash.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
@@ -1917,12 +1916,14 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const TileView& probe_tile,
 
 constexpr size_t kAmacLlcBytes = size_t{4} << 20;
 
-// L7: 16-slot Asynchronous Memory Access Chaining ring state machine for
-// out-of-LLC INT64 hash-table probes. Callers pass only non-NULL, RF-passing
-// keys, and all in-flight slots drain before returning so Yield / cap limits
-// never retain or drop pending probes.
+// L7 + K12: 16-slot Asynchronous Memory Access Chaining ring state machine for
+// out-of-LLC INT64 `FlatAoS16Slot` hash-table probes (1 cache-line prefetch per
+// bucket, 4 slots per 64B line). Callers pass only non-NULL, RF-passing keys
+// and their precomputed K14 `hashes`, and all in-flight slots drain before
+// returning so Yield / cap limits never retain or drop pending probes.
 void ProbeInt64Amac(const PipelineJoinHashIndex::Int64Slots& slots,
-                    const int64_t* keys, size_t count, size_t* out) noexcept {
+                    const int64_t* keys, const uint64_t* hashes, size_t count,
+                    size_t* out) noexcept {
   constexpr size_t kAmacSlots = 16;
   struct Slot {
     size_t pos{};
@@ -1936,7 +1937,7 @@ void ProbeInt64Amac(const PipelineJoinHashIndex::Int64Slots& slots,
   size_t active = 0;
   auto fill = [&](Slot& s) noexcept {
     const int64_t k = keys[next_in];
-    const size_t start = static_cast<size_t>(HashInt64Key(k)) & slots.mask;
+    const size_t start = HashSpec::Bucket(hashes[next_in], slots.mask);
     s = {.pos = start,
          .start = start,
          .key = k,
@@ -1945,8 +1946,7 @@ void ProbeInt64Amac(const PipelineJoinHashIndex::Int64Slots& slots,
     ++next_in;
     ++active;
 #if defined(__GNUC__) || defined(__clang__)
-    __builtin_prefetch(&slots.heads[start], 0, 1);
-    __builtin_prefetch(&slots.keys[start], 0, 1);
+    __builtin_prefetch(&slots.slots[start], 0, 1);
 #endif
   };
   for (Slot& s : ring) {
@@ -1956,16 +1956,16 @@ void ProbeInt64Amac(const PipelineJoinHashIndex::Int64Slots& slots,
   while (active > 0) {
     for (Slot& s : ring) {
       if (!s.active) continue;
-      const size_t head = slots.heads[s.pos];
-      if (head == kNil) {
+      const FlatAoS16Slot& bucket = slots.slots[s.pos];
+      if (bucket.head == FlatAoS16Slot::kEmpty) {
         out[s.out_idx] = kNil;
         s.active = false;
         --active;
         if (next_in < count) fill(s);
         continue;
       }
-      if (slots.keys[s.pos] == s.key) {
-        out[s.out_idx] = head;
+      if (bucket.key == s.key) {
+        out[s.out_idx] = static_cast<size_t>(bucket.head);
         s.active = false;
         --active;
         if (next_in < count) fill(s);
@@ -1980,34 +1980,36 @@ void ProbeInt64Amac(const PipelineJoinHashIndex::Int64Slots& slots,
         continue;
       }
 #if defined(__GNUC__) || defined(__clang__)
-      __builtin_prefetch(&slots.heads[s.pos], 0, 1);
-      __builtin_prefetch(&slots.keys[s.pos], 0, 1);
+      if ((s.pos & 3U) == 0U) {
+        __builtin_prefetch(&slots.slots[s.pos], 0, 1);
+      }
 #endif
     }
   }
 }
 
-LowProbe::InsertResult LinkInt64Inline(size_t* heads, size_t mask,
-                                       int64_t* keys, LowProbe::Entry* entries,
-                                       size_t entry, size_t row, uint64_t hash,
-                                       int64_t key, size_t limit = 0,
+LowProbe::InsertResult LinkInt64Inline(FlatAoS16Slot* slots, size_t mask,
+                                       LowProbe::Entry* entries, size_t entry,
+                                       size_t row, uint64_t hash, int64_t key,
+                                       size_t limit = 0,
                                        bool dedup = false) noexcept {
-  const size_t start = hash & mask;
+  const size_t start = HashSpec::Bucket(hash, mask);
   size_t pos = start;
-  while (heads[pos] != kNil && keys[pos] != key) {
+  while (slots[pos].head != FlatAoS16Slot::kEmpty && slots[pos].key != key) {
     if (pos + 1 == limit) return LowProbe::InsertResult::kOverflow;
     pos = (pos + 1) & mask;
     if (pos == start) return LowProbe::InsertResult::kOverflow;
   }
-  const size_t head = heads[pos];
-  if (dedup && head != kNil) {
+  const uint64_t head = slots[pos].head;
+  if (dedup && head != FlatAoS16Slot::kEmpty) {
     return LowProbe::InsertResult::kExisting;
   }
-  keys[pos] = key;
-  entries[entry] = {row, head};
-  heads[pos] = entry;
-  return head == kNil ? LowProbe::InsertResult::kNew
-                      : LowProbe::InsertResult::kExisting;
+  slots[pos].key = key;
+  entries[entry] = {
+      row, head == FlatAoS16Slot::kEmpty ? kNil : static_cast<size_t>(head)};
+  slots[pos].head = static_cast<uint64_t>(entry);
+  return head == FlatAoS16Slot::kEmpty ? LowProbe::InsertResult::kNew
+                                       : LowProbe::InsertResult::kExisting;
 }
 
 // R13: columnar passthrough when the build side is empty and unmatched probe
@@ -2162,6 +2164,7 @@ StatusOr<bool> TryProbeInt64Batch(
   constexpr size_t kProbeBatchSize = 64;
   constexpr size_t kProbeScanLimit = 256;
   std::array<size_t, kProbeBatchSize> matches;
+  std::array<uint64_t, kProbeBatchSize> hashes;
   std::array<int64_t, kProbeBatchSize> live_keys;
   std::array<uint32_t, kProbeBatchSize> live_rows;
   size_t begin = 0, end = 0, live_count = 0, live_cursor = 0;
@@ -2170,7 +2173,7 @@ StatusOr<bool> TryProbeInt64Batch(
                         filter_rf || !flat_i64;
   const bool can_batch = !use_direct && !all_null_col &&
                          key_col.encoding != TileEncoding::kConst &&
-                         slots.heads != nullptr && slots.keys != nullptr;
+                         slots.slots != nullptr;
   const bool use_amac = can_batch && index.AllocatedBytes() > kAmacLlcBytes;
   const bool native = can_batch && !use_amac;
   const bool batched = native || use_amac;
@@ -2179,11 +2182,14 @@ StatusOr<bool> TryProbeInt64Batch(
       begin = r;
       if (!may_skip) {
         end = r + std::min(n - r, matches.size());
+        const size_t cnt = end - begin;
+        HashInt64Batch(flat_ints + begin, cnt, hashes.data());
         if (use_amac) {
-          ProbeInt64Amac(slots, flat_ints + begin, end - begin, matches.data());
+          ProbeInt64Amac(slots, flat_ints + begin, hashes.data(), cnt,
+                         matches.data());
         } else {
-          ProbeInlineInt64Batch(slots.heads, slots.mask, slots.keys, flat_ints,
-                                nullptr, 0, begin, end - begin, matches.data());
+          ProbeFlatAoS16Batch(slots.slots, slots.mask, flat_ints, nullptr, 0,
+                              begin, cnt, matches.data(), hashes.data());
         }
       } else {
         // Compact only non-NULL, RF-passing rows into a dense buffer so
@@ -2206,12 +2212,14 @@ StatusOr<bool> TryProbeInt64Batch(
           ++live_count;
         }
         end = j;
+        HashInt64Batch(live_keys.data(), live_count, hashes.data());
         if (use_amac) {
-          ProbeInt64Amac(slots, live_keys.data(), live_count, matches.data());
+          ProbeInt64Amac(slots, live_keys.data(), hashes.data(), live_count,
+                         matches.data());
         } else {
-          ProbeInlineInt64Batch(slots.heads, slots.mask, slots.keys,
-                                live_keys.data(), nullptr, 0, 0, live_count,
-                                matches.data());
+          ProbeFlatAoS16Batch(slots.slots, slots.mask, live_keys.data(),
+                              nullptr, 0, 0, live_count, matches.data(),
+                              hashes.data());
         }
       }
       // Count actual batch probe calls, not rows scanned or duplicate-chain
@@ -2299,9 +2307,8 @@ StatusOr<bool> TryProbeInt64Batch(
       if (!batched && !use_direct && prefetch && r + 8 < n &&
           !key_is_null(r + 8)) {
         const size_t pb =
-            static_cast<size_t>(HashInt64Key(key_int_at(r + 8))) & slots.mask;
-        __builtin_prefetch(&slots.heads[pb], 0, 1);
-        __builtin_prefetch(&slots.keys[pb], 0, 1);
+            HashSpec::Bucket(HashInt64Key(key_int_at(r + 8)), slots.mask);
+        __builtin_prefetch(&slots.slots[pb], 0, 1);
       }
 #endif
       ++actual_probe;
@@ -4227,14 +4234,17 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
 
 }  // namespace
 
+static_assert(FlatAoS16Slot::kEmpty == PipelineJoinHashIndex::kNil);
+
 size_t PipelineJoinHashIndex::EstimateFixedBytes(uint64_t rows,
                                                  KeyMode mode) noexcept {
   const size_t slots = JoinSlotCount(rows);
   if (slots == SIZE_MAX) return SIZE_MAX;
   const size_t entries = static_cast<size_t>(rows) * sizeof(Entry);
   const size_t stride =
-      sizeof(size_t) +
-      (mode == KeyMode::kInt64 ? sizeof(int64_t) : sizeof(LowProbe::Slice));
+      mode == KeyMode::kInt64
+          ? sizeof(FlatAoS16Slot)
+          : (sizeof(size_t) + sizeof(uint8_t) + sizeof(LowProbe::Slice));
   if (slots > (SIZE_MAX - entries) / stride) return SIZE_MAX;
   return entries + slots * stride;
 }
@@ -4242,8 +4252,9 @@ size_t PipelineJoinHashIndex::EstimateFixedBytes(uint64_t rows,
 size_t PipelineJoinHashIndex::AllocatedBytes() const {
   return (direct_heads_.capacity() * sizeof(uint32_t)) +
          (direct_bits_.capacity() * sizeof(uint64_t)) +
+         (int_slots_.capacity() * sizeof(FlatAoS16Slot)) +
          (slots_.capacity() * sizeof(size_t)) +
-         (slot_int_keys_.capacity() * sizeof(int64_t)) +
+         (byte_ctrl_.capacity() * sizeof(uint8_t)) +
          (slot_byte_keys_.capacity() * sizeof(LowProbe::Slice)) +
          (entries_.capacity() * sizeof(Entry)) +
          (arena_.empty() ? 0 : arena_.capacity());
@@ -4264,15 +4275,19 @@ void PipelineJoinHashIndex::Init(KeyMode mode, size_t expected_entries) {
   entries_.clear();
   if (entries_.capacity() > expected_entries) FreeContainer(entries_);
   const size_t slots = JoinSlotCount(expected_entries);
-  if (slots_.capacity() > slots) FreeContainer(slots_);
-  if (slot_int_keys_.capacity() > slots) FreeContainer(slot_int_keys_);
-  if (slot_byte_keys_.capacity() > slots) FreeContainer(slot_byte_keys_);
-  slots_.assign(slots, kNil);
   if (mode_ == KeyMode::kInt64) {
-    slot_int_keys_.assign(slots, 0);
+    if (int_slots_.capacity() > slots) FreeContainer(int_slots_);
+    int_slots_.assign(slots, FlatAoS16Slot{});
+    FreeContainer(slots_);
+    FreeContainer(byte_ctrl_);
     FreeContainer(slot_byte_keys_);
   } else {
-    FreeContainer(slot_int_keys_);
+    FreeContainer(int_slots_);
+    if (slots_.capacity() > slots) FreeContainer(slots_);
+    if (byte_ctrl_.capacity() > slots) FreeContainer(byte_ctrl_);
+    if (slot_byte_keys_.capacity() > slots) FreeContainer(slot_byte_keys_);
+    slots_.assign(slots, kNil);
+    byte_ctrl_.assign(slots, SwissGroup16::kEmpty);
     slot_byte_keys_.assign(slots, {0, 0});
   }
   mask_ = slots - 1;
@@ -4289,11 +4304,8 @@ uint64_t PipelineJoinHashIndex::HashBytes(std::string_view key) {
   return HashBytesKey(key);
 }
 
-bool PipelineJoinHashIndex::SlotKeyEquals(size_t slot, int64_t int_key,
+bool PipelineJoinHashIndex::SlotKeyEquals(size_t slot,
                                           std::string_view byte_key) const {
-  if (mode_ == KeyMode::kInt64) {
-    return slot_int_keys_[slot] == int_key;
-  }
   const auto& span = slot_byte_keys_[slot];
   return std::string_view(arena_.data() + span.offset, span.length) == byte_key;
 }
@@ -4301,15 +4313,17 @@ bool PipelineJoinHashIndex::SlotKeyEquals(size_t slot, int64_t int_key,
 void PipelineJoinHashIndex::Insert(uint64_t hash, int64_t int_key,
                                    std::string_view byte_key,
                                    size_t row_index) {
-  if (occupied_slots_ * 10 >= slots_.size() * 7) {
+  const size_t cap =
+      mode_ == KeyMode::kInt64 ? int_slots_.size() : slots_.size();
+  if (occupied_slots_ * 10 >= cap * 7) {
     Grow();
   }
   if (mode_ == KeyMode::kInt64) {
     const auto entry = entries_.size();
     entries_.emplace_back();
     const auto result =
-        LinkInt64Inline(slots_.data(), mask_, slot_int_keys_.data(),
-                        entries_.data(), entry, row_index, hash, int_key);
+        LinkInt64Inline(int_slots_.data(), mask_, entries_.data(), entry,
+                        row_index, hash, int_key);
     if (result == LowProbe::InsertResult::kNew) {
       ++occupied_slots_;
       if (occupied_slots_ == 1) {
@@ -4321,12 +4335,13 @@ void PipelineJoinHashIndex::Insert(uint64_t hash, int64_t int_key,
     }
     return;
   }
-  const size_t idx = Bucket(hash, int_key, byte_key);
+  const size_t idx = Bucket(hash, byte_key);
   const auto head = slots_[idx];
   if (head == kNil) {
     const size_t off = arena_.size();
     arena_.append(byte_key);
     slot_byte_keys_[idx] = {off, byte_key.size()};
+    byte_ctrl_[idx] = HashSpec::Tag7(hash);
     ++occupied_slots_;
   } else {
     unique_keys_ = false;
@@ -4431,8 +4446,7 @@ Status PipelineJoinHashIndex::BuildIntegers(
         (span_minus_1 + 1) <= std::max<uint64_t>(non_null_count * 16, 1024);
     const size_t ht_slots = JoinSlotCount(n);
     const size_t ht_slot_bytes =
-        ht_slots == SIZE_MAX ? SIZE_MAX
-                             : ht_slots * (sizeof(size_t) + sizeof(int64_t));
+        ht_slots == SIZE_MAX ? SIZE_MAX : ht_slots * sizeof(FlatAoS16Slot);
     const bool can_array =
         !can_bitset && span_minus_1 < kMaxDirectArraySpan &&
         non_null_count <= UINT64_MAX / 4 &&
@@ -4450,8 +4464,9 @@ Status PipelineJoinHashIndex::BuildIntegers(
       singleton_entry_ = kNil;
       FreeContainer(arena_);
       FreeContainer(entries_);
+      FreeContainer(int_slots_);
       FreeContainer(slots_);
-      FreeContainer(slot_int_keys_);
+      FreeContainer(byte_ctrl_);
       FreeContainer(slot_byte_keys_);
       FreeContainer(direct_heads_);
       FreeContainer(direct_bits_);
@@ -4542,7 +4557,7 @@ Status PipelineJoinHashIndex::BuildIntegers(
     }
   }
   Init(KeyMode::kInt64, n);
-  const size_t cap = slots_.size();
+  const size_t cap = int_slots_.size();
   constexpr size_t kParts = 64;
   struct Range {
     size_t cursor{}, end{};
@@ -4608,7 +4623,7 @@ Status PipelineJoinHashIndex::BuildIntegers(
         entries_[r].next = kNil;
         continue;
       }
-      const auto p = (HashInt64(*key) & mask_) >> shift;
+      const auto p = HashSpec::Bucket(HashInt64(*key), mask_) >> shift;
       entries_[r].next = p;
       ++ranges[p].end;
     }
@@ -4654,11 +4669,10 @@ Status PipelineJoinHashIndex::BuildIntegers(
     const auto key = key_at(row);
     if (!key) return LowProbe::InsertResult::kOverflow;
     const auto hash = HashInt64(*key);
-    if (((hash & mask_) >> shift) != p)
+    if ((HashSpec::Bucket(hash, mask_) >> shift) != p)
       return LowProbe::InsertResult::kOverflow;
-    return LinkInt64Inline(slots_.data(), mask_, slot_int_keys_.data(),
-                           entries_.data(), i, row, hash, *key, limit,
-                           existence_only);
+    return LinkInt64Inline(int_slots_.data(), mask_, entries_.data(), i, row,
+                           hash, *key, limit, existence_only);
   };
   std::atomic<size_t> next_p{0};
   RETURN_IF_FAIL(phase([&](size_t) -> Status {
@@ -4702,9 +4716,9 @@ Status PipelineJoinHashIndex::BuildIntegers(
   }
   if (occupied_slots_ == 1 && unique_keys_) {
     for (size_t s = 0; s < cap; ++s) {
-      if (slots_[s] != kNil) {
-        singleton_key_ = slot_int_keys_[s];
-        singleton_entry_ = slots_[s];
+      if (int_slots_[s].head != FlatAoS16Slot::kEmpty) {
+        singleton_key_ = int_slots_[s].key;
+        singleton_entry_ = static_cast<size_t>(int_slots_[s].head);
         break;
       }
     }
@@ -4716,8 +4730,8 @@ Status PipelineJoinHashIndex::BuildIntegers(
     rf_builder->Reserve(occupied_slots_);
     for (size_t s = 0; s < cap; ++s) {
       RETURN_IF_FAIL(PollCancel(ctx, s));
-      if (slots_[s] != kNil) {
-        rf_builder->Observe(slot_int_keys_[s]);
+      if (int_slots_[s].head != FlatAoS16Slot::kEmpty) {
+        rf_builder->Observe(int_slots_[s].key);
       }
     }
   }
@@ -4735,14 +4749,35 @@ size_t PipelineJoinHashIndex::Find(uint64_t hash, int64_t int_key,
                ? static_cast<size_t>(first_valid_row_)
                : kNil;
   }
-  return slots_[Bucket(hash, int_key, byte_key)];
+  if (mode_ == KeyMode::kInt64) {
+    return ProbeFlatAoS16One(int_slots_.data(), mask_, hash, int_key);
+  }
+  return slots_[Bucket(hash, byte_key)];
 }
-size_t PipelineJoinHashIndex::Bucket(uint64_t hash, int64_t int_key,
+size_t PipelineJoinHashIndex::Bucket(uint64_t hash,
                                      std::string_view byte_key) const {
-  size_t idx = hash & mask_;
-  while (slots_[idx] != kNil && !SlotKeyEquals(idx, int_key, byte_key))
-    idx = (idx + 1) & mask_;
-  return idx;
+  // JoinSlotCount is always a power of two >= SwissGroup16::kWidth (16), so
+  // aligned group probing needs no mirrored tail bytes.
+  constexpr size_t kGroupMask = ~(SwissGroup16::kWidth - 1U);
+  const uint8_t tag = HashSpec::Tag7(hash);
+  const size_t start = HashSpec::Bucket(hash, mask_) & kGroupMask;
+  size_t group = start;
+  for (;;) {
+    uint16_t hits = SwissGroup16::MatchTag(&byte_ctrl_[group], tag);
+    while (hits != 0) {
+      const size_t idx = group + static_cast<size_t>(std::countr_zero(hits));
+      if (SlotKeyEquals(idx, byte_key)) return idx;
+      hits &= static_cast<uint16_t>(hits - 1U);
+    }
+    const uint16_t empty = SwissGroup16::MatchEmpty(&byte_ctrl_[group]);
+    if (empty != 0) {
+      return group + static_cast<size_t>(std::countr_zero(empty));
+    }
+    group = (group + SwissGroup16::kWidth) & mask_;
+    if (group == start) [[unlikely]] {
+      return start;
+    }
+  }
 }
 
 size_t PipelineJoinHashIndex::ChainNext(size_t entry) const {
@@ -4757,7 +4792,7 @@ size_t PipelineJoinHashIndex::RowIndex(size_t entry) const {
 
 PipelineJoinHashIndex::Int64Slots PipelineJoinHashIndex::ViewInt64Slots()
     const {
-  return {.heads = slots_.data(), .keys = slot_int_keys_.data(), .mask = mask_};
+  return {.slots = int_slots_.data(), .mask = mask_};
 }
 
 PipelineJoinHashIndex::DirectInt64View PipelineJoinHashIndex::ViewDirectInt64()
@@ -4781,9 +4816,7 @@ PipelineJoinHashIndex::ViewSingletonInt64() const noexcept {
 void PipelineJoinHashIndex::PrefetchInt64(uint64_t hash) const {
   if (direct_mode_ != DirectMode::kNone) return;
 #if defined(__GNUC__) || defined(__clang__)
-  const size_t slot = hash & mask_;
-  __builtin_prefetch(&slots_[slot], 0, 1);
-  __builtin_prefetch(&slot_int_keys_[slot], 0, 1);
+  __builtin_prefetch(&int_slots_[HashSpec::Bucket(hash, mask_)], 0, 1);
 #else
   (void)hash;
 #endif
@@ -4792,36 +4825,45 @@ void PipelineJoinHashIndex::PrefetchInt64(uint64_t hash) const {
 void PipelineJoinHashIndex::Grow() {
   const size_t new_count = JoinSlotCount(occupied_slots_ + 1);
   const size_t new_mask = new_count - 1;
-  std::vector<size_t> new_slots(new_count, kNil);
-  std::vector<int64_t> new_int_keys;
-  decltype(slot_byte_keys_) new_byte_keys;
   if (mode_ == KeyMode::kInt64) {
-    new_int_keys.resize(new_count);
-  } else {
-    new_byte_keys.resize(new_count);
+    std::vector<FlatAoS16Slot> new_slots(new_count);
+    for (size_t old = 0; old <= mask_; ++old) {
+      const FlatAoS16Slot& s = int_slots_[old];
+      if (s.head == FlatAoS16Slot::kEmpty) continue;
+      size_t idx = HashSpec::Bucket(HashInt64Key(s.key), new_mask);
+      while (new_slots[idx].head != FlatAoS16Slot::kEmpty) {
+        idx = (idx + 1) & new_mask;
+      }
+      new_slots[idx] = s;
+    }
+    int_slots_ = std::move(new_slots);
+    mask_ = new_mask;
+    return;
   }
+  constexpr size_t kGroupMask = ~(SwissGroup16::kWidth - 1U);
+  std::vector<size_t> new_slots(new_count, kNil);
+  std::vector<uint8_t> new_ctrl(new_count, SwissGroup16::kEmpty);
+  decltype(slot_byte_keys_) new_byte_keys(new_count);
   for (size_t old = 0; old <= mask_; ++old) {
-    if (slots_[old] == kNil) {
-      continue;
+    if (slots_[old] == kNil) continue;
+    const uint64_t hash = HashBytesKey(
+        std::string_view(arena_.data() + slot_byte_keys_[old].offset,
+                         slot_byte_keys_[old].length));
+    size_t group = HashSpec::Bucket(hash, new_mask) & kGroupMask;
+    for (;;) {
+      const uint16_t empty = SwissGroup16::MatchEmpty(&new_ctrl[group]);
+      if (empty != 0) {
+        const size_t idx = group + static_cast<size_t>(std::countr_zero(empty));
+        new_ctrl[idx] = HashSpec::Tag7(hash);
+        new_byte_keys[idx] = slot_byte_keys_[old];
+        new_slots[idx] = slots_[old];
+        break;
+      }
+      group = (group + SwissGroup16::kWidth) & new_mask;
     }
-    const uint64_t hash = mode_ == KeyMode::kInt64
-                              ? HashInt64Key(slot_int_keys_[old])
-                              : HashBytesKey(std::string_view(
-                                    arena_.data() + slot_byte_keys_[old].offset,
-                                    slot_byte_keys_[old].length));
-    size_t idx = hash & new_mask;
-    while (new_slots[idx] != kNil) {
-      idx = (idx + 1) & new_mask;
-    }
-    if (mode_ == KeyMode::kInt64) {
-      new_int_keys[idx] = slot_int_keys_[old];
-    } else {
-      new_byte_keys[idx] = slot_byte_keys_[old];
-    }
-    new_slots[idx] = slots_[old];
   }
   slots_ = std::move(new_slots);
-  slot_int_keys_ = std::move(new_int_keys);
+  byte_ctrl_ = std::move(new_ctrl);
   slot_byte_keys_ = std::move(new_byte_keys);
   mask_ = new_mask;
 }
@@ -9095,9 +9137,16 @@ StatusOr<bool> OocAdaptiveHashProbeSource::PrepareMultiplicity(
     } else {
       const auto index = jc.hash_index.ViewInt64Slots();
       RETURN_IF_FAIL(seal(
-          std::span(index.heads, index.mask + 1), kNil,
-          [&](size_t i) { return jc.hash_index.ChainNext(i); },
-          [](size_t, size_t) { return true; }));
+          std::span(index.slots, index.mask + 1) |
+              std::views::transform(
+                  [](const FlatAoS16Slot& s) { return s.head; }),
+          FlatAoS16Slot::kEmpty,
+          [&](uint64_t i) {
+            const size_t next = jc.hash_index.ChainNext(static_cast<size_t>(i));
+            return next == kNil ? FlatAoS16Slot::kEmpty
+                                : static_cast<uint64_t>(next);
+          },
+          [](uint64_t, uint64_t) { return true; }));
     }
   } else {
     RETURN_IF_FAIL(seal(
