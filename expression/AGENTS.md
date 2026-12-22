@@ -54,10 +54,12 @@ after clearing null-supplying columns via `Column::Projected`.
   vectorized C++ `Tier C0` executor over the same `StageProgram` (serving
   LLVM-OFF, short-lived OLTP, `replay`, and async tier-up wait; `BytecodeProgram`
   remains active until `Tier C0` completes and is retired in Phase 3).
-  Transitional standalone LLVM entry points currently still present in Phase 0
-  are **scheduled for retirement, not expansion**: standalone `JitProbe` LLVM
-  codegen (moves to `Tier C0` AOT C++ in Phase 1; `JitProbe(kBytes)` and
-  `CompileCallTile`/`RunCallTile` are already deleted), `CompileFusedSumDouble`
+  Standalone `JitProbe` / `EmitProbe` / `EmitProbeBatch` LLVM codegen is
+  **deleted** (replaced in Phase 1 by zero-LLVM `Tier C0` AOT C++
+  `ProbeInlineInt64Batch`, `de2b050f`, which also works under LLVM-OFF;
+  `JitProbe(kBytes)` and `CompileCallTile`/`RunCallTile` were deleted in
+  Phase 0). Remaining transitional standalone LLVM entry points are
+  **scheduled for retirement, not expansion**: `CompileFusedSumDouble`
   and standalone `JitGroupAggKernel` / `EmitGroupAgg` (absorbed into
   `StageProgram` + `EmitRegion<W>` in Phase 2, alongside Wave F's `K8`/`K11`
   side paths). Legacy `JitBranchlessProgram` / `BranchlessCache` /
@@ -90,7 +92,19 @@ after clearing null-supplying columns via `Column::Projected`.
     `tm`/`ir_build`/`verify`/`middle_end`/`backend`/`jitlink`/`total`), gated
     by `scripts/check_jit_ir_gate.py` (including `compiled > 0 && executed == 0`
     == 0). All caches live under `JitCacheRegistry` budgeted singleflight LRU
-    caches with non-compiling `Lookup*` (R4b).
+    caches with non-compiling `Lookup*` (R4b, plus per-handle `WasCacheHit()`).
+    Linked code uses `CodeModel::Small` + `Reloc::PIC_` over an explicit
+    `ObjectLinkingLayer` with a 2 GiB slab `JITLinkMemoryManager` (`M10`,
+    `61624c4d..8cbb0f4f`, real-page `ProcessMemoryBudget` charging).
+- `op_traits.hpp`, `phys_type.hpp`, `tile_view.{hpp,cpp}`,
+  `ir_editor.{hpp,cpp}` — Phase 1 shared `constexpr` operator/aggregate traits
+  (`OpTraits`, `AggregateTraits`, `ErrorClass`, `Monotonicity`, comparison
+  helpers), `PhysType` + `StringSlice`/`StringArena`/`Decimal128Bits`
+  (extracted from `data_chunk.hpp`), independent 6-encoding `TileView` /
+  `TileArena` / `TileColumnWriter` / `BufferPin` (64 B align + 64 B zero tail
+  pad, `null_bm == nullptr <=> null_count == 0`, `TileViewFromDataChunk` /
+  `MaterializeTileToDataChunk` boundary adapters), and `ScalarEditor` /
+  `StageEditor` (O(1) RAUW, hash-consing, `U4a`).
 - `lamb_facts.hpp`, `lamb_scalar.hpp`, `stage_program.{hpp,cpp}`,
   `stage_opt.{hpp,cpp}` — LLVM-free LambIR scalar/stage IR and analyses shared
   by `jit.cpp` and `executor/detail/`. `lamb_facts.hpp` defines the
