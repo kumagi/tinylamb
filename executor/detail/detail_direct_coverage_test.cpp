@@ -1376,7 +1376,7 @@ TEST(DetailDirectCoverageTest, NativeTemporalSortPrefixAndWindowEval) {
   }
 }
 
-TEST(DetailDirectCoverageTest, PartialSumAvgAndMergeScaledExactness) {
+TEST(DetailDirectCoverageTest, PartialSumAvgExactness) {
   using relational_detail::AggregateAccumulator;
   auto make_agg = [](AggregationType at, Expression child, PartialAggMode mode,
                      const std::string& elem = "") {
@@ -1491,50 +1491,6 @@ TEST(DetailDirectCoverageTest, PartialSumAvgAndMergeScaledExactness) {
   std::string with_tail(p_cancel.value.varchar_value);
   with_tail.push_back('x');
   EXPECT_NE(bad_type.Add(Value::Bytes(with_tail)), Status::kSuccess);
-
-  // MergeScaled exercises ExactF64Sum::TryAddScaled + Int128 + count overflow.
-  const auto sd_plain = make_agg(AggregationType::kSum, ColumnValueExp("d"),
-                                 PartialAggMode::kNone);
-  AggregateAccumulator s_pair(sd_plain.get()), s_cancel(sd_plain.get()),
-      s_out(sd_plain.get());
-  ASSERT_SUCCESS(s_pair.Add(Value(1e20)));
-  ASSERT_SUCCESS(s_pair.Add(Value(1.0)));
-  ASSERT_SUCCESS(s_cancel.Add(Value(-1e20)));
-  ASSERT_SUCCESS(s_out.MergeScaled(s_pair, 0));
-  ASSERT_SUCCESS(s_out.MergeScaled(s_pair, 5));
-  ASSERT_SUCCESS(s_out.MergeScaled(s_cancel, 5));
-  ASSIGN_OR_ASSERT_FAIL(Value, ms_res, s_out.TryFinish());
-  EXPECT_EQ(ms_res.value.double_value, 5.0);
-  EXPECT_EQ(s_out.count, 15);
-
-  // MergeScaled numeric O(log weight) doubling (no linear hang on large w).
-  const auto sn_plain = make_agg(AggregationType::kSum, ColumnValueExp("n"),
-                                 PartialAggMode::kNone);
-  AggregateAccumulator n_one(sn_plain.get()), n_dst(sn_plain.get());
-  ASSERT_SUCCESS(n_one.Add(Value::Numeric(Numeric128::FromInt64(3, 0))));
-  ASSERT_SUCCESS(n_dst.MergeScaled(n_one, 1'000'000'000ULL));
-  ASSIGN_OR_ASSERT_FAIL(Value, n_res, n_dst.TryFinish());
-  EXPECT_EQ(n_res.value.numeric_value, Numeric128::FromInt64(3'000'000'000LL));
-  EXPECT_EQ(n_dst.count, 1'000'000'000LL);
-
-  // MergeScaled rolls back int_total/sum_is_uint64/total on grant denial.
-  auto& budget = ProcessMemoryBudget::Global();
-  QueryMemoryCoordinator coordinator(&budget);
-  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
-                        coordinator.AcquireGrant(1U << 20));
-  ASSERT_FALSE(grant.Unlimited());
-  OocQueryMetrics metrics;
-  OocQueryScope scope(&metrics, &grant);
-  QueryMemoryGrant::LocalBatchCache blocker(&grant, 0);
-  AggregateAccumulator m_dst(sd_plain.get());
-  ASSERT_SUCCESS(m_dst.Add(Value(int64_t{7})));
-  ASSERT_TRUE(blocker.Reserve(grant.GrantedBytes()));
-  EXPECT_EQ(m_dst.MergeScaled(s_pair, 3), Status::kMemoryLimitExceeded);
-  EXPECT_EQ(m_dst.int_total, 7);
-  EXPECT_FALSE(m_dst.sum_is_uint64);
-  EXPECT_EQ(m_dst.total, nullptr);
-  EXPECT_EQ(m_dst.count, 1);
-  blocker.ReleaseAll();
 }
 
 TEST(DetailDirectCoverageTest,

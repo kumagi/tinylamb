@@ -191,8 +191,6 @@ struct AggregateAccumulator {
   Status Add(const Value& value);
   [[nodiscard]] bool CanMerge() const;
   Status Merge(const AggregateAccumulator& other);
-  [[nodiscard]] Status MergeScaled(const AggregateAccumulator& other,
-                                   uint64_t weight);
   [[nodiscard]] bool CanSerializePartial() const noexcept;
   [[nodiscard]] Status SerializePartialState(std::string* dst) const;
   [[nodiscard]] Status MergeSerializedPartialState(std::string_view* src);
