@@ -1732,6 +1732,7 @@ class OocMergeAppendSource final : public PipelineSource {
   Schema output_schema_;
   std::vector<ValueType> common_types_;
   Status common_type_status_{Status::kSuccess};
+  StagedRowTileBuffer pending_out_;
 };
 
 struct OocSetOpExplainRef {
@@ -1859,6 +1860,7 @@ class IncrementalSortSource final : public PipelineSource {
   std::optional<Row> singleton_row_;
   uint64_t singleton_runs_{0};
   TransactionContext* txn_{nullptr};
+  StagedRowTileBuffer pending_out_;
 };
 
 class MinMaxIndexSource final : public PipelineSource {
@@ -1879,6 +1881,7 @@ class MinMaxIndexSource final : public PipelineSource {
   Schema out_schema_;
   size_t value_slot_{0};
   bool emitted_{false};
+  StagedRowTileBuffer pending_out_;
 };
 
 struct OocIndexRange {
@@ -1927,6 +1930,7 @@ class OocBitmapScanSource final : public PipelineSource {
   std::optional<RowPosition> last_emitted_pos_;
   TransactionContext* txn_{nullptr};
   size_t scanned_positions_{0};
+  StagedRowTileBuffer pending_out_;
 };
 
 class OocMultiIndexCoveringSource final : public PipelineSource {
@@ -1969,6 +1973,7 @@ class OocMultiIndexCoveringSource final : public PipelineSource {
   OocScanFallbackFactory fallback_factory_;
   std::shared_ptr<PipelineSource> fallback_source_;
   TransactionContext* txn_{nullptr};
+  StagedRowTileBuffer pending_out_;
 };
 
 class OocMergeJoinSource final : public PipelineSource {

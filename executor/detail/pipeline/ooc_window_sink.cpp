@@ -5851,6 +5851,12 @@ class OocWindowStreamSource final : public PipelineSource {
     if (max_rows == 0) {
       return false;
     }
+    if (!pending_out_.Empty()) {
+      ASSIGN_OR_RETURN(
+          size_t, committed,
+          pending_out_.Flush(arena, out, max_rows, &output_schema_));
+      return committed > 0;
+    }
     const uint32_t cap = ClampWindowTileRows(max_rows);
     while (true) {
       // 1. Drain current in-memory partition rows if any.
@@ -5887,19 +5893,25 @@ class OocWindowStreamSource final : public PipelineSource {
 
       // 2. Drain current skew partition stream if open.
       if (active_skew_stream_ != nullptr) {
-        TileBuilder builder;
-        ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
+        if (const Status rst = pending_out_.Reserve(cap); !rst.ok()) {
+          if (rst.GetCode() == SC::kMemoryLimitExceeded) {
+            return rst;
+          }
+          return FailStream(rst);
+        }
         const auto& last_call = group_.calls.back();
         const size_t target_slot = input_width_ + last_call.output_idx;
-        uint32_t emitted = 0;
-        while (emitted < cap) {
-          if ((emitted & 4095U) == 0) {
+        while (pending_out_.Size() < cap) {
+          if ((pending_out_.Size() & 4095U) == 0) {
             RETURN_IF_FAIL(CheckOocCancel(ctx));
           }
           Row r;
           Value v;
           StatusOr<bool> got_res = active_skew_stream_->Next(&r, &v);
           if (!got_res.HasValue()) {
+            if (got_res.GetStatus().GetCode() == SC::kMemoryLimitExceeded) {
+              return got_res.GetStatus();
+            }
             return FailStream(got_res.GetStatus());
           }
           if (!got_res.Value()) {
@@ -5909,22 +5921,17 @@ class OocWindowStreamSource final : public PipelineSource {
           if (target_slot < r.values_.size()) {
             r.values_[target_slot] = std::move(v);
           }
-          Row trimmed = TrimToWidth(std::move(r), base_width_);
-          if (!builder.Active()) {
-            ResetWindowTileBuilder(builder, arena, output_schema_,
-                                   trimmed.Count(), cap);
-          }
-          if (const Status st = builder.AppendRow(trimmed); !st.ok()) {
+          if (const Status st =
+                  pending_out_.Push(TrimToWidth(std::move(r), base_width_));
+              !st.ok()) {
             return FailStream(st);
           }
-          ++emitted;
         }
-        if (emitted > 0) {
-          if (const Status st = builder.Finish(out); !st.ok()) {
-            return FailStream(st);
-          }
-          abort_builder.Release();
-          return true;
+        if (!pending_out_.Empty()) {
+          ASSIGN_OR_RETURN(
+              size_t, committed,
+              pending_out_.Flush(arena, out, max_rows, &output_schema_));
+          return committed > 0;
         }
       }
 
@@ -5968,6 +5975,7 @@ class OocWindowStreamSource final : public PipelineSource {
     lookahead_row_ = Row();
     active_mem_rows_.clear();
     mem_cursor_ = 0;
+    pending_out_.Release();
     CleanupActiveSkew();
     ReleaseSorterAndGrant();
     return st;
@@ -6048,6 +6056,7 @@ class OocWindowStreamSource final : public PipelineSource {
   SpillStore::LifetimeTokenHandle skew_store_alive_;
   SpillSegmentId active_skew_seg_{kInvalidSpillSegmentId};
   std::unique_ptr<SkewCallStream> active_skew_stream_;
+  StagedRowTileBuffer pending_out_;
 };
 
 // Strips trailing `[seq, keys...]` columns when emitting from a restore-order
@@ -6074,15 +6083,23 @@ class WindowRestoredOrderSource final : public PipelineSource {
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
     out->Reset();
-    if (eof_ || max_rows == 0) {
+    if (max_rows == 0) {
+      return false;
+    }
+    if (!pending_out_.Empty()) {
+      ASSIGN_OR_RETURN(
+          size_t, committed,
+          pending_out_.Flush(arena, out, max_rows, &output_schema_));
+      return committed > 0;
+    }
+    if (eof_) {
+      pending_out_.Release();
       return false;
     }
     const uint32_t cap = ClampWindowTileRows(max_rows);
-    TileBuilder builder;
-    ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
-    uint32_t count = 0;
-    while (count < cap) {
-      if ((count & 4095U) == 0) {
+    RETURN_IF_FAIL(pending_out_.Reserve(cap));
+    while (pending_out_.Size() < cap) {
+      if ((pending_out_.Size() & 4095U) == 0) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
       }
       Row r;
@@ -6093,20 +6110,15 @@ class WindowRestoredOrderSource final : public PipelineSource {
         guard_.reset();
         break;
       }
-      Row trimmed = TrimToWidth(std::move(r), base_width_);
-      if (!builder.Active()) {
-        ResetWindowTileBuilder(builder, arena, output_schema_, trimmed.Count(),
-                               cap);
-      }
-      RETURN_IF_FAIL(builder.AppendRow(trimmed));
-      ++count;
+      RETURN_IF_FAIL(pending_out_.Push(TrimToWidth(std::move(r), base_width_)));
     }
-    if (count == 0) {
+    if (pending_out_.Empty()) {
+      pending_out_.Release();
       return false;
     }
-    RETURN_IF_FAIL(builder.Finish(out));
-    abort_builder.Release();
-    return true;
+    ASSIGN_OR_RETURN(size_t, committed,
+                     pending_out_.Flush(arena, out, max_rows, &output_schema_));
+    return committed > 0;
   }
 
   void DumpExplain(std::ostream& out, int indent) const override {
@@ -6127,6 +6139,7 @@ class WindowRestoredOrderSource final : public PipelineSource {
   std::shared_ptr<std::atomic<bool>> runtime_spilled_;
   std::shared_ptr<std::atomic<uint64_t>> runtime_partitions_;
   std::shared_ptr<std::atomic<size_t>> runtime_peak_resident_rows_;
+  StagedRowTileBuffer pending_out_;
 };
 
 // Drains ONE completed sorted group `g` (using OocWindowStreamSource internally

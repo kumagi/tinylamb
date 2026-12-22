@@ -345,102 +345,35 @@ class SortedOutputSource final : public PipelineSource {
     }
     const uint32_t cap = ClampTileRows(max_rows);
     const bool allow_ties = tie_count_ > 0 && limit_.has_value() && *limit_ > 0;
-    auto at_limit = [&]() {
-      return limit_.has_value() && !allow_ties && emitted_ >= *limit_;
+    auto total_emitted = [&]() noexcept {
+      return emitted_ + pending_out_.Size();
     };
-    const TileArena::Watermark entry_mark = arena.Mark();
-    TileBuilder builder;
-    ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
-    auto append_out = [&](const Row& r) -> Status {
-      if (!builder.Active()) {
-        builder.ResetUntyped(arena, r.Count(), cap);
-      }
-      return builder.AppendRow(r);
+    auto at_limit = [&]() noexcept {
+      return limit_.has_value() && !allow_ties && total_emitted() >= *limit_;
     };
-    auto finish_out = [&]() -> StatusOr<bool> {
-      if (!builder.Active() || builder.Empty()) {
-        return false;
-      }
-      RETURN_IF_FAIL(builder.Finish(out));
-      abort_builder.Release();
-      return true;
+    auto flush_pending = [&]() -> StatusOr<bool> {
+      ASSIGN_OR_RETURN(size_t, committed,
+                       pending_out_.Flush(arena, out, max_rows));
+      emitted_ += committed;
+      return committed > 0;
     };
-    uint32_t drained_pending = 0;
-    while (pending_cur_ + drained_pending < pending_.Size() &&
-           builder.Size() < cap &&
-           !(limit_.has_value() && !allow_ties &&
-             emitted_ + drained_pending >= *limit_)) {
-      RETURN_IF_FAIL(append_out(pending_.RowAt(
-          static_cast<uint32_t>(pending_cur_ + drained_pending))));
-      ++drained_pending;
+    if (!pending_out_.Empty()) {
+      return flush_pending();
     }
-    auto commit_pending = [&]() noexcept {
-      pending_cur_ += drained_pending;
-      emitted_ += drained_pending;
-      drained_pending = 0;
-      if (pending_cur_ >= pending_.Size() && pending_.Size() > 0) {
-        pending_.Reset();
-        pending_arena_.ReleaseAll();
-        pending_cur_ = 0;
-      }
-    };
-    const bool pending_hits_limit = limit_.has_value() && !allow_ties &&
-                                    emitted_ + drained_pending >= *limit_;
-    if (builder.Size() >= cap || (!builder.Empty() && pending_hits_limit)) {
-      ASSIGN_OR_RETURN(bool, got, finish_out());
-      commit_pending();
-      return got;
-    }
-    if (IsDone() || pending_hits_limit) {
-      ASSIGN_OR_RETURN(bool, got, finish_out());
-      commit_pending();
+    if (IsDone() || at_limit()) {
       Close();
-      if (at_limit()) {
-        pending_.Reset();
-        pending_arena_.ReleaseAll();
-        pending_cur_ = 0;
-      }
-      return got;
+      pending_out_.Release();
+      return false;
     }
-    commit_pending();
-    auto save_pending_on_error = [&]() noexcept {
-      if (!builder.Active() || builder.Empty()) {
-        return;
-      }
-      const uint32_t saved = builder.Size();
-      TileView partial;
-      if (builder.Finish(&partial).ok()) {
-        abort_builder.Release();
-        pending_.Reset();
-        pending_arena_.Reset();
-        if (partial
-                .CompactInto(pending_arena_, &pending_,
-                             /*copy_strings=*/true)
-                .ok()) {
-          emitted_ -= saved;
-          pending_cur_ = 0;
-        } else {
-          pending_.Reset();
-          pending_arena_.ReleaseAll();
-        }
-      }
-      arena.Rewind(entry_mark);
-      out->Reset();
-    };
+    RETURN_IF_FAIL(pending_out_.Reserve(cap));
     Row row;
     size_t iter = 0;
-    while (builder.Size() < cap && !at_limit()) {
-      if (const Status cst = PollCancel(ctx, iter); !cst.ok()) {
-        save_pending_on_error();
-        return cst;
-      }
-      StatusOr<bool> has_or =
-          single_ != nullptr ? single_->NextRow(&row) : NextKWayRow(&row);
-      if (!has_or.HasValue()) {
-        save_pending_on_error();
-        return has_or.GetStatus();
-      }
-      if (!has_or.Value()) {
+    while (pending_out_.Size() < cap && !at_limit()) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
+      ASSIGN_OR_RETURN(
+          bool, has,
+          single_ != nullptr ? single_->NextRow(&row) : NextKWayRow(&row));
+      if (!has) {
         Close();
         break;
       }
@@ -448,24 +381,24 @@ class SortedOutputSource final : public PipelineSource {
         ++skipped_;
         continue;
       }
-      if (limit_.has_value() && emitted_ >= *limit_) {
+      if (limit_.has_value() && total_emitted() >= *limit_) {
         if (!allow_ties || !has_tie_anchor_ ||
             CompareSortKeySlice(keys_, orders_, tie_count_, tie_anchor_, row) !=
                 0) {
           Close();
           break;
         }
-      } else if (allow_ties && limit_.has_value() && emitted_ + 1 == *limit_) {
+      } else if (allow_ties && limit_.has_value() &&
+                 total_emitted() + 1 == *limit_) {
         tie_anchor_ = row;
         has_tie_anchor_ = true;
       }
-      RETURN_IF_FAIL(append_out(ProjectRow(std::move(row))));
-      ++emitted_;
+      RETURN_IF_FAIL(pending_out_.Push(ProjectRow(std::move(row))));
     }
-    if (builder.Empty() && (IsDone() || at_limit())) {
+    if (pending_out_.Empty() && (IsDone() || at_limit())) {
       Close();
     }
-    return finish_out();
+    return flush_pending();
   }
 
   [[nodiscard]] std::string Describe() const override { return label_; }
@@ -570,13 +503,11 @@ class SortedOutputSource final : public PipelineSource {
   bool heap_init_{false};
   KeyVec keys_;
   std::vector<SortKeyOrder> orders_;
-  size_t payload_cols_{0}, offset_{0}, skipped_{0}, emitted_{0},
-      pending_cur_{0}, tie_count_{0};
+  size_t payload_cols_{0}, offset_{0}, skipped_{0}, emitted_{0}, tie_count_{0};
   std::optional<size_t> limit_;
   std::optional<SlotVec> proj_;
   bool proj_unique_{false}, has_tie_anchor_{false};
-  TileArena pending_arena_{MakePipelineWireArena()};
-  TileView pending_;
+  StagedRowTileBuffer pending_out_;
   std::string label_;
   Row tie_anchor_;
 };
@@ -866,21 +797,18 @@ class DistinctOutputSource final : public PipelineSource {
     if (max_rows == 0) {
       return false;
     }
+    if (!pending_out_.Empty()) {
+      ASSIGN_OR_RETURN(
+          size_t, committed,
+          pending_out_.Flush(arena, out, max_rows, &input_schema_));
+      return committed > 0;
+    }
     const uint32_t cap = ClampTileRows(max_rows);
-    TileBuilder builder;
-    ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
-    auto append_row = [&](const Row& r, uint32_t limit,
-                          bool exact_capacity = false) -> Status {
-      if (!builder.Active()) {
-        builder.ResetUntyped(arena, r.Count(), limit, /*keep_positions=*/false,
-                             exact_capacity);
-      }
-      return builder.AppendRow(r);
-    };
     if (restored_order_sorter_ != nullptr) {
+      RETURN_IF_FAIL(pending_out_.Reserve(cap));
       Row row;
       size_t iter = 0;
-      while (builder.Size() < cap) {
+      while (pending_out_.Size() < cap) {
         RETURN_IF_FAIL(PollCancel(ctx, iter));
         ASSIGN_OR_RETURN(bool, has, restored_order_sorter_->NextRow(&row));
         if (!has) {
@@ -889,24 +817,33 @@ class DistinctOutputSource final : public PipelineSource {
         }
         RETURN_IF_FAIL(CheckOrderSequence(row));
         row.values_.resize(payload_width_);
-        RETURN_IF_FAIL(append_row(row, cap));
+        RETURN_IF_FAIL(pending_out_.Push(std::move(row)));
       }
-      if (builder.Empty()) {
+      if (pending_out_.Empty()) {
         guard_.reset();
+        pending_out_.Release();
         return false;
       }
-      RETURN_IF_FAIL(builder.Finish(out));
-      abort_builder.Release();
-      return true;
+      ASSIGN_OR_RETURN(
+          size_t, committed,
+          pending_out_.Flush(arena, out, max_rows, &input_schema_));
+      return committed > 0;
     }
-    while (builder.Empty()) {
+    while (pending_out_.Empty()) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
       if (hash_leaf_cursor_ < hash_leaf_rows_.size()) {
         const auto count = static_cast<uint32_t>(
             std::min<size_t>(cap, hash_leaf_rows_.size() - hash_leaf_cursor_));
+        TileBuilder builder;
+        ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
         for (uint32_t i = 0; i < count; ++i) {
-          RETURN_IF_FAIL(append_row(hash_leaf_rows_[hash_leaf_cursor_ + i],
-                                    count, /*exact_capacity=*/true));
+          const Row& r = hash_leaf_rows_[hash_leaf_cursor_ + i];
+          if (!builder.Active()) {
+            builder.ResetUntyped(arena, r.Count(), count,
+                                 /*keep_positions=*/false,
+                                 /*exact_capacity=*/true);
+          }
+          RETURN_IF_FAIL(builder.AppendRow(r));
         }
         RETURN_IF_FAIL(builder.Finish(out));
         abort_builder.Release();
@@ -922,6 +859,7 @@ class DistinctOutputSource final : public PipelineSource {
         return true;
       }
       if (skew_sorter_ != nullptr) {
+        RETURN_IF_FAIL(pending_out_.Reserve(cap));
         ASSIGN_OR_RETURN(
             bool, eof,
             DrainUniqueSorted(
@@ -931,7 +869,7 @@ class DistinctOutputSource final : public PipelineSource {
                       row.Count() > payload_width_) {
                     row.values_.resize(payload_width_);
                   }
-                  return append_row(row, cap);
+                  return pending_out_.Push(std::move(row));
                 }));
         if (eof) {
           skew_sorter_.reset();
@@ -941,6 +879,7 @@ class DistinctOutputSource final : public PipelineSource {
       }
       if (leaf_idx_ >= leaves_.leaves.size()) {
         guard_.reset();
+        pending_out_.Release();
         return false;
       }
       const PartitionLeaf& leaf = leaves_.leaves[leaf_idx_];
@@ -959,9 +898,9 @@ class DistinctOutputSource final : public PipelineSource {
       skew_sorter_ = std::move(sk);
       have_prev_key_ = false;
     }
-    RETURN_IF_FAIL(builder.Finish(out));
-    abort_builder.Release();
-    return true;
+    ASSIGN_OR_RETURN(size_t, committed,
+                     pending_out_.Flush(arena, out, max_rows, &input_schema_));
+    return committed > 0;
   }
 
   [[nodiscard]] std::string Describe() const override { return label_; }
@@ -1290,6 +1229,7 @@ class DistinctOutputSource final : public PipelineSource {
   SorterPtr skew_sorter_, restored_order_sorter_;
   Row prev_key_;
   Status open_error_{Status::kSuccess};
+  StagedRowTileBuffer pending_out_;
 };
 
 }  // namespace

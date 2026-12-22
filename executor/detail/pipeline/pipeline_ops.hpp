@@ -20,6 +20,7 @@
 #include "executor/detail/batch_expression.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/ooc/spillable_store.hpp"
+#include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -392,6 +393,14 @@ class ParallelTableScanSource final : public PipelineSource {
     uint64_t top_k_fence_version{0};
     bool top_k_fence_has{false};
     std::vector<Value> top_k_fence_values;
+    struct LSTableSlice {
+      size_t block_idx{0};
+      uint32_t begin{0};
+      uint32_t end{0};
+    };
+    std::vector<LSTableSlice> replay_lstable_slices;
+    StagedRowTileBuffer pending_rows;
+    size_t pending_typed_count{0};
     bool eof{false};
   };
 
@@ -465,6 +474,9 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] StatusOr<bool> NextTileWorker(
       PipelineContext* ctx, size_t worker_id, TileArena& arena, TileView* out,
       size_t max_rows, PipelineWeights* weights = nullptr);
+  [[nodiscard]] Status PackTypedBatchToTile(TypedCellBatch* batch, size_t count,
+                                            TileArena& arena,
+                                            TileView* out) const;
   [[nodiscard]] Status FillTypedTile(Iterator* iter, TypedCellBatch* batch,
                                      TileArena& arena, TileView* out,
                                      size_t max_rows) const;

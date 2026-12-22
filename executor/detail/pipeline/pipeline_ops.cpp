@@ -3446,6 +3446,17 @@ Status ParallelTableScanSource::FillTypedTile(Iterator* iter,
   if (count == 0) {
     return Status::kSuccess;
   }
+  return PackTypedBatchToTile(batch, count, arena, out);
+}
+
+Status ParallelTableScanSource::PackTypedBatchToTile(TypedCellBatch* batch,
+                                                     size_t count,
+                                                     TileArena& arena,
+                                                     TileView* out) const {
+  out->Reset();
+  if (count == 0) {
+    return Status::kSuccess;
+  }
   if (batch->stride != output_schema_.ColumnCount()) {
     return Status::kCorrupt;
   }
@@ -5503,6 +5514,17 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
   if (w->has_lstable_block)
     return visible(w->lstable_block_idx) ? BlockState::kReady
                                          : BlockState::kUnsafe;
+  if (!w->replay_lstable_slices.empty()) {
+    const auto slice = w->replay_lstable_slices.back();
+    if (!visible(slice.block_idx)) return BlockState::kUnsafe;
+    w->replay_lstable_slices.pop_back();
+    w->lstable_block_idx = slice.block_idx;
+    w->lstable_row_cursor = slice.begin;
+    w->lstable_row_end = slice.end;
+    w->lstable_started = true;
+    w->has_lstable_block = true;
+    return BlockState::kReady;
+  }
   // C5: derive exact integer min/max from AllVisible PAX sub-regions when
   // block-level synopses are absent (non-null only; never uses int-sum on
   // DOUBLE/ALP).
@@ -5654,14 +5676,58 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
   const size_t chunk_cap = std::min(max_rows, kDefaultVectorSize);
   const bool has_uncovered_peeks = HasUncoveredBasePeeks(
       peek_compares_, base_peek_compare_count_, row_filter_ != nullptr);
+  std::vector<WorkerState::LSTableSlice> consumed_slices;
+  consumed_slices.reserve(16);
+  auto record_consumed = [&](size_t bi, uint32_t begin, uint32_t end) {
+    if (begin >= end) return;
+    if (!consumed_slices.empty() && consumed_slices.back().block_idx == bi &&
+        consumed_slices.back().end == begin) {
+      consumed_slices.back().end = end;
+      return;
+    }
+    consumed_slices.push_back(
+        WorkerState::LSTableSlice{.block_idx = bi, .begin = begin, .end = end});
+  };
+  ScopeExit rollback_slices([&]() noexcept {
+    if (consumed_slices.empty()) return;
+    try {
+      if (w.has_lstable_block && w.lstable_row_cursor < w.lstable_row_end) {
+        if (!consumed_slices.empty() &&
+            consumed_slices.back().block_idx == w.lstable_block_idx &&
+            consumed_slices.back().end == w.lstable_row_cursor) {
+          consumed_slices.back().end = w.lstable_row_end;
+        } else {
+          consumed_slices.push_back(
+              WorkerState::LSTableSlice{.block_idx = w.lstable_block_idx,
+                                        .begin = w.lstable_row_cursor,
+                                        .end = w.lstable_row_end});
+        }
+      }
+      std::reverse(consumed_slices.begin(), consumed_slices.end());
+      if (w.replay_lstable_slices.empty()) {
+        w.replay_lstable_slices.swap(consumed_slices);
+      } else {
+        for (const auto& s : consumed_slices) {
+          w.replay_lstable_slices.push_back(s);
+        }
+      }
+      w.has_lstable_block = false;
+      w.eof = false;
+    } catch (...) {
+      // Best-effort under OS OOM; consumed_slices pre-reserved 16 entries.
+    }
+    if (weights != nullptr) weights->size = 0;
+  });
   ScanTileWriter out_writer;
   const ScopeExit out_guard([&]() noexcept { out_writer.Abort(); });
   auto finish_out = [&]() -> StatusOr<bool> {
     if (out_writer.Empty()) {
       out_writer.Abort();
+      rollback_slices.Release();
       return false;
     }
     RETURN_IF_FAIL(out_writer.Finish(out));
+    rollback_slices.Release();
     return true;
   };
   while (true) {
@@ -5698,6 +5764,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         lstable_fast_path_ = false;
         w.next_morsel = 0;
         out_writer.Abort();
+        rollback_slices.Release();
         return NextTileWorker(ctx, worker_id, arena, out, max_rows);
       }
       if (lstable_slices_.empty() &&
@@ -5721,6 +5788,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         // NextTileWorker resets out. Return the completed prefix first.
         if (!out_writer.Empty()) return finish_out();
         out_writer.Abort();
+        rollback_slices.Release();
         return NextTileWorker(ctx, worker_id, arena, out, max_rows);
       }
       return StatusError(StatusCode::kConflicts,
@@ -5769,7 +5837,10 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       if (!representatives)
         RETURN_IF_FAIL(AppendLSTableBlockSlice(blk, w.lstable_row_cursor, take,
                                                &out_writer));
-      w.lstable_row_cursor += static_cast<uint32_t>(take);
+      const uint32_t next_cur =
+          w.lstable_row_cursor + static_cast<uint32_t>(take);
+      record_consumed(w.lstable_block_idx, w.lstable_row_cursor, next_cur);
+      w.lstable_row_cursor = next_cur;
       if (w.lstable_row_cursor >= w.lstable_row_end) {
         w.has_lstable_block = false;
       }
@@ -5840,7 +5911,10 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
                                              w.filter_sel, &out_writer,
                                              /*emit_only=*/true));
         }
-        w.lstable_row_cursor += static_cast<uint32_t>(direct_take);
+        const uint32_t next_cur =
+            w.lstable_row_cursor + static_cast<uint32_t>(direct_take);
+        record_consumed(w.lstable_block_idx, w.lstable_row_cursor, next_cur);
+        w.lstable_row_cursor = next_cur;
         if (w.lstable_row_cursor >= w.lstable_row_end) {
           w.has_lstable_block = false;
         }
@@ -5928,7 +6002,10 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         RETURN_IF_FAIL(AppendLSTableBlockSlice(cur_blk, w.lstable_row_cursor,
                                                take, &typed_writer));
       }
-      w.lstable_row_cursor += static_cast<uint32_t>(take);
+      const uint32_t next_cur =
+          w.lstable_row_cursor + static_cast<uint32_t>(take);
+      record_consumed(w.lstable_block_idx, w.lstable_row_cursor, next_cur);
+      w.lstable_row_cursor = next_cur;
       if (w.lstable_row_cursor >= w.lstable_row_end) {
         w.has_lstable_block = false;
       }
@@ -5958,6 +6035,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       }
       *out = std::move(w.typed_tile);
       w.typed_tile.Reset();
+      rollback_slices.Release();
       return true;
     }
     if (!out_writer.Active()) {
@@ -6032,21 +6110,33 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
     return false;
   }
   WorkerState& w = workers_[worker_id];
+  if (!w.pending_rows.Empty()) {
+    const Schema& pending_schema =
+        used_search_index_ ? output_schema_ : EmitSchema();
+    ASSIGN_OR_RETURN(size_t, committed,
+                     w.pending_rows.Flush(arena, out, max_rows, &pending_schema,
+                                          capture_positions_, &ctx->grant));
+    return committed > 0;
+  }
+  if (w.pending_typed_count > 0) {
+    const size_t n = w.pending_typed_count;
+    RETURN_IF_FAIL(PackTypedBatchToTile(&w.typed_batch, n, arena, out));
+    w.pending_typed_count = 0;
+    return !out->Empty();
+  }
   if (w.eof) {
     return false;
   }
   if (used_search_index_) {
     const size_t total = search_positions_.size();
     const size_t take = std::min<size_t>(max_rows, 256);
-    TileBuilder builder;
-    builder.Reset(arena, output_schema_, static_cast<uint32_t>(take),
-                  capture_positions_);
-    const ScopeExit builder_guard([&]() noexcept { builder.Abort(); });
-    while (builder.Empty()) {
+    RETURN_IF_FAIL(w.pending_rows.Reserve(take, capture_positions_));
+    while (w.pending_rows.Empty()) {
       const size_t begin =
           next_lstable_block_.fetch_add(take, std::memory_order_relaxed);
       if (begin >= total) {
         w.eof = true;
+        w.pending_rows.Release();
         return false;
       }
       const size_t end = std::min(begin + take, total);
@@ -6075,22 +6165,27 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
             projected.push_back(std::move(full.values_[col]));
           }
           RETURN_IF_FAIL(
-              builder.AppendRow(Row(std::move(projected)), keep_pos));
+              w.pending_rows.Push(Row(std::move(projected)), keep_pos));
         } else {
-          RETURN_IF_FAIL(builder.AppendRow(full, keep_pos));
+          RETURN_IF_FAIL(w.pending_rows.Push(std::move(full), keep_pos));
         }
       }
       if (end >= total) {
         w.eof = true;
-        if (builder.Empty()) {
+        if (w.pending_rows.Empty()) {
+          w.pending_rows.Release();
           return false;
         }
-        RETURN_IF_FAIL(builder.Finish(out));
-        return true;
+        ASSIGN_OR_RETURN(size_t, committed,
+                         w.pending_rows.Flush(arena, out, take, &output_schema_,
+                                              capture_positions_));
+        return committed > 0;
       }
     }
-    RETURN_IF_FAIL(builder.Finish(out));
-    return true;
+    ASSIGN_OR_RETURN(size_t, committed,
+                     w.pending_rows.Flush(arena, out, take, &output_schema_,
+                                          capture_positions_));
+    return committed > 0;
   }
   if (lstable_fast_path_ && lstable_store_ != nullptr &&
       !w.lstable_mvcc_fallback) {
@@ -6148,21 +6243,18 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
     return st;
   };
   const size_t batch_cap = std::min(max_rows, kDefaultVectorSize);
-  TileBuilder out_builder;
-  const ScopeExit out_guard([&]() noexcept { out_builder.Abort(); });
-  auto ensure_builder = [&]() {
-    if (!out_builder.Active()) {
-      out_builder.Reset(arena, EmitSchema(), static_cast<uint32_t>(batch_cap),
-                        capture_positions_);
-    }
+  auto ensure_pending = [&]() -> Status {
+    return w.pending_rows.Reserve(batch_cap, capture_positions_);
   };
   auto finish_out = [&]() -> StatusOr<bool> {
-    if (out_builder.Empty()) {
-      out_builder.Abort();
+    if (w.pending_rows.Empty()) {
+      w.pending_rows.Release();
       return false;
     }
-    RETURN_IF_FAIL(out_builder.Finish(out));
-    return true;
+    ASSIGN_OR_RETURN(size_t, committed,
+                     w.pending_rows.Flush(arena, out, batch_cap, &EmitSchema(),
+                                          capture_positions_, &ctx->grant));
+    return committed > 0;
   };
   while (true) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
@@ -6188,19 +6280,25 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
     }
 
     if (use_typed_fast_path && row_filter_ == nullptr && emit_slots_.empty() &&
-        out_builder.Empty()) {
-      out_builder.Abort();
-      RETURN_IF_FAIL(
-          FillTypedTile(&*w.iter, &w.typed_batch, arena, out, batch_cap));
-      if (!out->Empty()) {
-        return true;
+        w.pending_rows.Empty()) {
+      w.typed_batch.capture_positions = capture_positions_;
+      w.typed_batch.prefer_columnar = true;
+      const size_t count =
+          w.iter->DecodeNextTypedBatch(&w.typed_batch, batch_cap);
+      w.iter->DropPageLatch();
+      RETURN_IF_FAIL(w.iter->GetStatus());
+      if (count > 0) {
+        w.pending_typed_count = count;
+        RETURN_IF_FAIL(PackTypedBatchToTile(&w.typed_batch, count, arena, out));
+        w.pending_typed_count = 0;
+        return !out->Empty();
       }
       if (!w.iter->IsValid()) {
         RETURN_IF_FAIL(retire_invalid_iter());
         continue;
       }
     } else if (use_typed_fast_path && row_filter_ != nullptr &&
-               out_builder.Size() < batch_cap) {
+               w.pending_rows.Size() < batch_cap) {
       if (row_filter_->compile_decided_reject) {
         w.eof = true;
         w.typed_tile.Reset();
@@ -6230,7 +6328,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
       }
       const auto decoded =
           FillTypedTile(&*w.iter, &w.typed_batch, w.typed_arena, &w.typed_tile,
-                        batch_cap - out_builder.Size());
+                        batch_cap - w.pending_rows.Size());
       w.typed_batch.selection = nullptr;
       RETURN_IF_FAIL(decoded);
       if (!w.typed_tile.Empty()) {
@@ -6240,8 +6338,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
           RETURN_IF_FAIL(FilterTileRows(ctx, w.typed_tile, &w));
         }
         bool full_swap = false;
-        if ((applied || w.filter_sel.size() == n) && out_builder.Empty()) {
-          out_builder.Abort();
+        if ((applied || w.filter_sel.size() == n) && w.pending_rows.Empty()) {
           ASSIGN_OR_RETURN(BufferPin, pin, w.typed_arena.FreezeToPin());
           w.typed_tile.AddPin(std::move(pin));
           if (!emit_slots_.empty()) {
@@ -6258,14 +6355,44 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
             }
           }
           if (!w.filter_sel.empty()) {
-            ensure_builder();
-            const std::optional<std::span<const size_t>> slots =
-                emit_slots_.empty()
-                    ? std::nullopt
-                    : std::optional<std::span<const size_t>>(emit_slots_);
-            RETURN_IF_FAIL(out_builder.AppendGather(w.typed_tile, w.filter_sel,
-                                                    slots,
-                                                    /*copy_strings=*/true));
+            auto stash_selected = [&](bool projected) -> Status {
+              RETURN_IF_FAIL(ensure_pending());
+              for (const uint32_t r : w.filter_sel) {
+                Row row = w.typed_tile.RowAt(r);
+                const RowPosition keep_pos = capture_positions_
+                                                 ? w.typed_tile.PositionAt(r)
+                                                 : RowPosition{};
+                if (!projected && !emit_slots_.empty()) {
+                  std::vector<Value> emitted;
+                  emitted.reserve(emit_slots_.size());
+                  for (const size_t rs : emit_slots_) {
+                    emitted.push_back(std::move(row[rs]));
+                  }
+                  RETURN_IF_FAIL(
+                      w.pending_rows.Push(Row(std::move(emitted)), keep_pos));
+                } else {
+                  RETURN_IF_FAIL(w.pending_rows.Push(std::move(row), keep_pos));
+                }
+              }
+              return Status::kSuccess;
+            };
+            if (w.pending_rows.Empty() && (w.filter_sel.size() >= batch_cap ||
+                                           w.filter_sel.size() >= 512)) {
+              if (!emit_slots_.empty()) {
+                w.typed_tile.ProjectSlotsInPlace(emit_slots_);
+              }
+              const Status gst =
+                  TileView::GatherInto(w.typed_tile, w.filter_sel, arena, out,
+                                       {}, /*copy_strings=*/true);
+              if (gst.ok()) {
+                full_swap = true;
+              } else {
+                (void)stash_selected(/*projected=*/true);
+                return gst;
+              }
+            } else {
+              RETURN_IF_FAIL(stash_selected(/*projected=*/false));
+            }
           }
         }
         if (!w.iter->IsValid()) {
@@ -6277,7 +6404,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
         if (full_swap) {
           return true;
         }
-        if (out_builder.Size() >= batch_cap || out_builder.Size() >= 512) {
+        if (w.pending_rows.Size() >= batch_cap ||
+            w.pending_rows.Size() >= 512) {
           return finish_out();
         }
         continue;
@@ -6288,9 +6416,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
       }
     }
 
-    // Track init via Active() so 0-column projections don't wipe across
-    // morsels.
-    ensure_builder();
+    RETURN_IF_FAIL(ensure_pending());
     const Schema& table_schema = table_->GetSchema();
     const bool has_non_varchar_vf = std::ranges::any_of(
         varchar_runtime_filters_, [&](const VarcharRuntimeFilterEntry& vf) {
@@ -6303,7 +6429,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
                           (has_non_varchar_vf || !iter_enforces_varchar);
     const bool check_cf = !composite_runtime_filters_.empty() &&
                           !w.iter->EnforcesCompositeRuntimeFilters();
-    while (w.iter->IsValid() && out_builder.Size() < batch_cap) {
+    while (w.iter->IsValid() && w.pending_rows.Size() < batch_cap) {
       const RowPosition position = w.iter->Position();
       Row row = *(*w.iter);
       if (const Status st = w.iter->GetStatus(); !st.ok()) {
@@ -6424,13 +6550,14 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
           emitted.push_back(std::move(row[rs]));
         }
         if (const Status st =
-                out_builder.AppendRow(Row(std::move(emitted)), keep_pos);
+                w.pending_rows.Push(Row(std::move(emitted)), keep_pos);
             !st.ok()) {
           w.iter->DropPageLatch();
           return st;
         }
       } else {
-        if (const Status st = out_builder.AppendRow(row, keep_pos); !st.ok()) {
+        if (const Status st = w.pending_rows.Push(std::move(row), keep_pos);
+            !st.ok()) {
           w.iter->DropPageLatch();
           return st;
         }
@@ -6442,7 +6569,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
       out->Reset();
       return st;
     }
-    if (out_builder.Size() >= batch_cap) {
+    if (w.pending_rows.Size() >= batch_cap) {
       return finish_out();
     }
     if (!w.iter->IsValid()) {

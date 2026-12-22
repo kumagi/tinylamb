@@ -747,22 +747,22 @@ class OocSetOpOutputSource final : public PipelineSource {
     if (max_rows == 0) {
       return false;
     }
+    if (!pending_out_.Empty()) {
+      ASSIGN_OR_RETURN(
+          size_t, committed,
+          pending_out_.Flush(arena, out, max_rows, &output_schema_));
+      return committed > 0;
+    }
     const uint32_t cap = ClampTileRows(max_rows);
-    TileBuilder builder;
-    ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
-    auto append_row = [&](const Row& r, RowPosition pos = {}) -> Status {
-      if (!builder.Active()) {
-        ResetTileBuilderForRow(builder, arena, output_schema_, r.Count(), cap);
-      }
-      return builder.AppendRow(r, pos);
-    };
+    RETURN_IF_FAIL(pending_out_.Reserve(cap));
     size_t iter = 0;
-    while (builder.Size() < cap) {
+    while (pending_out_.Size() < cap) {
       RETURN_IF_FAIL(PollCancel(ctx, iter));
       if (ready_cursor_ < ready_rows_.size()) {
-        while (builder.Size() < cap && ready_cursor_ < ready_rows_.size()) {
-          RETURN_IF_FAIL(append_row(ready_rows_[ready_cursor_]));
-          ready_rows_[ready_cursor_++] = Row();
+        while (pending_out_.Size() < cap &&
+               ready_cursor_ < ready_rows_.size()) {
+          RETURN_IF_FAIL(
+              pending_out_.Push(std::move(ready_rows_[ready_cursor_++])));
         }
         if (ready_cursor_ >= ready_rows_.size()) {
           FreeVec(ready_rows_);
@@ -772,7 +772,7 @@ class OocSetOpOutputSource final : public PipelineSource {
         continue;
       }
       if (ready_store_ != nullptr) {
-        while (builder.Size() < cap) {
+        while (pending_out_.Size() < cap) {
           if (ready_store_row_idx_ >= ready_store_tile_.Size()) {
             ready_store_tile_.Reset();
             if (ctx != nullptr && ctx->grant.SpillRequested()) {
@@ -795,18 +795,18 @@ class OocSetOpOutputSource final : public PipelineSource {
               break;
             }
           }
-          RETURN_IF_FAIL(
-              append_row(ready_store_tile_.RowAt(ready_store_row_idx_),
-                         ready_store_tile_.PositionAt(ready_store_row_idx_)));
+          RETURN_IF_FAIL(pending_out_.Push(
+              ready_store_tile_.RowAt(ready_store_row_idx_),
+              ready_store_tile_.PositionAt(ready_store_row_idx_)));
           ++ready_store_row_idx_;
         }
-        if (ready_store_ != nullptr || !builder.Empty()) {
+        if (ready_store_ != nullptr || !pending_out_.Empty()) {
           continue;
         }
       }
       if (skew_pending_emits_ > 0) {
-        while (skew_pending_emits_ > 0 && builder.Size() < cap) {
-          RETURN_IF_FAIL(append_row(skew_current_row_));
+        while (skew_pending_emits_ > 0 && pending_out_.Size() < cap) {
+          RETURN_IF_FAIL(pending_out_.Push(skew_current_row_));
           --skew_pending_emits_;
         }
         continue;
@@ -832,12 +832,13 @@ class OocSetOpOutputSource final : public PipelineSource {
         leaves_->DropLeaf(leaf_idx_++);
       }
     }
-    if (builder.Empty()) {
+    if (pending_out_.Empty()) {
+      pending_out_.Release();
       return false;
     }
-    RETURN_IF_FAIL(builder.Finish(out));
-    abort_builder.Release();
-    return true;
+    ASSIGN_OR_RETURN(size_t, committed,
+                     pending_out_.Flush(arena, out, max_rows, &output_schema_));
+    return committed > 0;
   }
 
   void DumpExplain(std::ostream& out, int indent) const override {
@@ -1022,6 +1023,7 @@ class OocSetOpOutputSource final : public PipelineSource {
   uint64_t skew_pending_emits_{0};
   std::optional<Row> skew_lookahead_;
   size_t skew_lookahead_src_{0};
+  StagedRowTileBuffer pending_out_;
 };
 
 namespace {
@@ -1268,28 +1270,32 @@ StatusOr<bool> OocMergeAppendSource::NextTile(PipelineContext* ctx,
                                               TileArena& arena, TileView* out,
                                               size_t max_rows) {
   out->Reset();
-  if (max_rows == 0 || heap_.empty()) {
+  if (max_rows == 0) {
+    return false;
+  }
+  OutTileBuilder out_b(pending_out_, arena, output_schema_, max_rows);
+  if (!out_b.Empty()) {
+    return out_b.Finish(out);
+  }
+  if (heap_.empty()) {
+    pending_out_.Release();
     return false;
   }
   const uint32_t cap = ClampTileRows(max_rows);
+  RETURN_IF_FAIL(pending_out_.Reserve(cap));
   const auto heap_worse = [this](size_t l, size_t r) {
     const int cmp = CompareHeads(l, r);
     return cmp != 0 ? cmp > 0 : l > r;
   };
-  TileBuilder builder;
-  ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
   size_t iter = 0;
-  while (builder.Size() < cap && !heap_.empty()) {
+  while (out_b.Size() < cap && !heap_.empty()) {
     RETURN_IF_FAIL(PollCancel(ctx, iter));
     std::pop_heap(heap_.begin(), heap_.end(), heap_worse);
     const size_t best = heap_.back();
     heap_.pop_back();
     Cursor& c = cursors_[best];
-    Row row = c.tile.RowAt(c.row_idx);
-    if (!builder.Active()) {
-      ResetTileBuilderForRow(builder, arena, output_schema_, row.Count(), cap);
-    }
-    if (const Status st = builder.AppendRow(row, c.tile.PositionAt(c.row_idx));
+    if (const Status st =
+            out_b.Append(c.tile.RowAt(c.row_idx), c.tile.PositionAt(c.row_idx));
         !st.ok()) {
       heap_.push_back(best);
       std::push_heap(heap_.begin(), heap_.end(), heap_worse);
@@ -1304,12 +1310,7 @@ StatusOr<bool> OocMergeAppendSource::NextTile(PipelineContext* ctx,
       std::push_heap(heap_.begin(), heap_.end(), heap_worse);
     }
   }
-  if (builder.Empty()) {
-    return false;
-  }
-  RETURN_IF_FAIL(builder.Finish(out));
-  abort_builder.Release();
-  return true;
+  return out_b.Finish(out);
 }
 
 void OocMergeAppendSource::Explain(std::ostream& out, int indent) const {
@@ -1912,30 +1913,31 @@ StatusOr<bool> IncrementalSortSource::NextTile(PipelineContext* ctx,
   if (max_rows == 0) {
     return false;
   }
+  if (!pending_out_.Empty()) {
+    ASSIGN_OR_RETURN(size_t, committed,
+                     pending_out_.Flush(arena, out, max_rows, &schema_));
+    return committed > 0;
+  }
   const size_t base_cols = schema_.ColumnCount();
   const uint32_t cap = ClampTileRows(max_rows);
-  TileBuilder builder;
-  ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
-  auto emit = [&](Row& r) -> Status {
+  RETURN_IF_FAIL(pending_out_.Reserve(cap));
+  auto emit = [&](Row r) -> Status {
     if (r.Count() > base_cols) {
       r.values_.resize(base_cols);
     }
-    if (!builder.Active()) {
-      ResetTileBuilderForRow(builder, arena, schema_, r.Count(), cap);
-    }
-    return builder.AppendRow(r);
+    return pending_out_.Push(std::move(r));
   };
-  while (builder.Size() < cap) {
+  while (pending_out_.Size() < cap) {
     if (singleton_row_.has_value()) {
-      RETURN_IF_FAIL(emit(*singleton_row_));
+      RETURN_IF_FAIL(emit(std::move(*singleton_row_)));
       singleton_row_.reset();
       continue;
     }
     if (in_mem_group_cursor_ < in_mem_group_rows_.size()) {
-      while (builder.Size() < cap &&
+      while (pending_out_.Size() < cap &&
              in_mem_group_cursor_ < in_mem_group_rows_.size()) {
-        RETURN_IF_FAIL(emit(in_mem_group_rows_[in_mem_group_cursor_]));
-        in_mem_group_rows_[in_mem_group_cursor_++] = Row();
+        RETURN_IF_FAIL(
+            emit(std::move(in_mem_group_rows_[in_mem_group_cursor_++])));
       }
       if (in_mem_group_cursor_ >= in_mem_group_rows_.size()) {
         FreeVec(in_mem_group_rows_);
@@ -1948,7 +1950,7 @@ StatusOr<bool> IncrementalSortSource::NextTile(PipelineContext* ctx,
       Row r;
       ASSIGN_OR_RETURN(bool, has, group_sorter_->NextRow(&r));
       if (has) {
-        RETURN_IF_FAIL(emit(r));
+        RETURN_IF_FAIL(emit(std::move(r)));
         continue;
       }
       group_sorter_.reset();
@@ -1962,12 +1964,13 @@ StatusOr<bool> IncrementalSortSource::NextTile(PipelineContext* ctx,
       break;
     }
   }
-  if (builder.Empty()) {
+  if (pending_out_.Empty()) {
+    pending_out_.Release();
     return false;
   }
-  RETURN_IF_FAIL(builder.Finish(out));
-  abort_builder.Release();
-  return true;
+  ASSIGN_OR_RETURN(size_t, committed,
+                   pending_out_.Flush(arena, out, max_rows, &schema_));
+  return committed > 0;
 }
 
 void IncrementalSortSource::Explain(std::ostream& out, int indent) const {
@@ -2003,6 +2006,7 @@ MinMaxIndexSource::MinMaxIndexSource(
 
 Status MinMaxIndexSource::Open(PipelineContext* ctx) {
   emitted_ = false;
+  pending_out_.Release();
   return OpenStreamChain(ctx, child_source_, ops_);
 }
 
@@ -2010,19 +2014,23 @@ StatusOr<bool> MinMaxIndexSource::NextTile(PipelineContext* ctx,
                                            TileArena& arena, TileView* out,
                                            size_t max_rows) {
   out->Reset();
-  if (max_rows == 0 || emitted_) {
+  if (max_rows == 0) {
+    return false;
+  }
+  if (!pending_out_.Empty()) {
+    ASSIGN_OR_RETURN(size_t, committed,
+                     pending_out_.Flush(arena, out, max_rows, &out_schema_));
+    return committed > 0;
+  }
+  if (emitted_) {
     return false;
   }
   emitted_ = true;
   auto emit_single = [&](Value v) -> StatusOr<bool> {
-    TileBuilder builder;
-    ResetTileBuilderForRow(builder, arena, out_schema_, 1, 1,
-                           /*keep_positions=*/false, /*exact_capacity=*/true);
-    ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
-    RETURN_IF_FAIL(builder.AppendRow(Row({std::move(v)})));
-    RETURN_IF_FAIL(builder.Finish(out));
-    abort_builder.Release();
-    return true;
+    RETURN_IF_FAIL(pending_out_.Push(Row({std::move(v)})));
+    ASSIGN_OR_RETURN(size_t, committed,
+                     pending_out_.Flush(arena, out, max_rows, &out_schema_));
+    return committed > 0;
   };
   TileArena pull_arena = MakePipelineWireArena();
   bool eof = false;
@@ -2362,11 +2370,14 @@ StatusOr<bool> OocBitmapScanSource::NextTile(PipelineContext* ctx,
     return false;
   }
   const uint32_t cap = ClampTileRows(max_rows);
-  TileBuilder builder;
-  builder.Reset(arena, schema_, cap, /*keep_positions=*/true);
-  ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
+  OutTileBuilder out_b(pending_out_, arena, schema_, cap,
+                       /*keep_pos=*/true);
+  if (!out_b.Empty()) {
+    return out_b.Finish(out);
+  }
+  RETURN_IF_FAIL(out_b.Reserve());
   size_t iter = 0;
-  while (builder.Size() < cap) {
+  while (out_b.Size() < cap) {
     RETURN_IF_FAIL(PollCancel(ctx, iter));
     RowPosition pos;
     ASSIGN_OR_RETURN(bool, got, NextPosition(&pos));
@@ -2383,15 +2394,10 @@ StatusOr<bool> OocBitmapScanSource::NextTile(PipelineContext* ctx,
         bool, pass,
         PassesWhere(where_, where_conjuncts_, row_or.Value(), schema_));
     if (pass) {
-      RETURN_IF_FAIL(builder.AppendRow(row_or.Value(), pos));
+      RETURN_IF_FAIL(out_b.Append(row_or.MoveValue(), pos));
     }
   }
-  if (builder.Empty()) {
-    return false;
-  }
-  RETURN_IF_FAIL(builder.Finish(out));
-  abort_builder.Release();
-  return true;
+  return out_b.Finish(out);
 }
 
 void OocBitmapScanSource::DumpExplain(std::ostream& out, int indent) const {
@@ -2508,11 +2514,14 @@ StatusOr<bool> OocMultiIndexCoveringSource::NextTile(PipelineContext* ctx,
     return false;
   }
   const uint32_t cap = ClampTileRows(max_rows);
-  TileBuilder builder;
-  builder.Reset(arena, output_schema_, cap, /*keep_positions=*/true);
-  ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
+  OutTileBuilder out_b(pending_out_, arena, output_schema_, cap,
+                       /*keep_pos=*/true);
+  if (!out_b.Empty()) {
+    return out_b.Finish(out);
+  }
+  RETURN_IF_FAIL(out_b.Reserve());
   size_t iter = 0;
-  while (builder.Size() < cap) {
+  while (out_b.Size() < cap) {
     RETURN_IF_FAIL(PollCancel(ctx, iter));
     RowPosition max_pos;
     ASSIGN_OR_RETURN(
@@ -2564,15 +2573,10 @@ StatusOr<bool> OocMultiIndexCoveringSource::NextTile(PipelineContext* ctx,
         bool, pass,
         PassesWhere(where_, where_conjuncts_, assembled, output_schema_));
     if (pass) {
-      RETURN_IF_FAIL(builder.AppendRow(assembled, max_pos));
+      RETURN_IF_FAIL(out_b.Append(std::move(assembled), max_pos));
     }
   }
-  if (builder.Empty()) {
-    return false;
-  }
-  RETURN_IF_FAIL(builder.Finish(out));
-  abort_builder.Release();
-  return true;
+  return out_b.Finish(out);
 }
 
 void OocMultiIndexCoveringSource::DumpExplain(std::ostream& out,
