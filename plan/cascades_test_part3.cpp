@@ -3,6 +3,7 @@
 
 #include "common/platform/process.hpp"
 #include "common/test_util.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/statement.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
@@ -4138,6 +4139,272 @@ TEST(CascadesTest, TopNClearsLimitHintForUnorderedExpressionKeyAndCandidate) {
 
   EXPECT_TRUE(saw_unordered_unlimited);
   EXPECT_FALSE(saw_unordered_limited);
+}
+
+TEST(CascadesTest, AggUnionTransposeUsesPartialAggModeForSumAndAvg) {
+  auto run_case = [](const Column& c1, const Column& c2, AggregationType at,
+                     bool expect_pushed, std::string_view expected_elem) {
+    Memo m;
+    (void)m.Build({"b1", "b2"});
+    const GroupId g1 = m.EnsureGroup({"b1"});
+    const GroupId g2 = m.EnsureGroup({"b2"});
+    m.SetTableSchemas(
+        {{"b1", Schema("b1", {Column("k", ValueType::kInt64), c1})},
+         {"b2", Schema("b2", {Column("k", ValueType::kInt64), c2})}});
+    const GroupId ug = m.EnsureDerivedGroup({"b1", "b2"}, "u_src");
+    ASSERT_TRUE(m.AddExpression(
+        ug, LogicalExpression{
+                .operation = LogicalOperator::kUnionAll,
+                .children = {g1, g2},
+                .target_list = {NamedExpression("k", ColumnValueExp("k")),
+                                NamedExpression("v", ColumnValueExp("v"))}}));
+    const GroupId ag = m.EnsureDerivedGroup({"b1", "b2"}, "agg_src");
+    ASSERT_TRUE(m.AddExpression(
+        ag, LogicalExpression{
+                .operation = LogicalOperator::kAggregation,
+                .children = {ug},
+                .target_list = {NamedExpression(
+                    "res", AggregateExpressionExp(at, ColumnValueExp("v")))},
+                .grouping_sets = {ColumnValueExp("k")}}));
+    RuleSet rules;
+    for (const Rule& r : RuleSet::Default().Rules()) {
+      if (r.Name() == "aggregate_union_transpose") {
+        rules.Add(r);
+      }
+    }
+
+    SearchEngine eng(std::move(m), rules);
+    eng.Explore(ag);
+    const Memo& out = eng.GetMemo();
+
+    bool found = false;
+    for (const LogicalExpression& e : out.Get(ag).expressions) {
+      if (e.operation != LogicalOperator::kAggregation ||
+          e.children.size() != 1 ||
+          !out.Get(e.children[0]).tag.starts_with("union_all_pushed_aggs:")) {
+        continue;
+      }
+      found = true;
+      ASSERT_EQ(e.target_list.size(), 1U);
+      const auto& fa = e.target_list[0].expression->AsAggregateExpression();
+      EXPECT_EQ(fa.GetType(), at);
+      EXPECT_EQ(fa.GetPartialMode(), PartialAggMode::kFinal);
+      EXPECT_EQ(fa.ArrayElementSqlType(), expected_elem);
+      const auto& u_expr = out.Get(e.children[0]).expressions.front();
+      ASSERT_EQ(u_expr.children.size(), 2U);
+      for (GroupId bg : u_expr.children) {
+        const auto& be = out.Get(bg).expressions.front();
+        ASSERT_EQ(be.target_list.size(), 1U);
+        const auto& pa = be.target_list[0].expression->AsAggregateExpression();
+        EXPECT_EQ(pa.GetType(), at);
+        EXPECT_EQ(pa.GetPartialMode(), PartialAggMode::kPartial);
+        EXPECT_EQ(pa.ArrayElementSqlType(), expected_elem);
+      }
+    }
+    EXPECT_EQ(found, expect_pushed);
+  };
+
+  Column u64("v", ValueType::kInt64);
+  u64.SetUnsigned(true);
+  Column u32("v", ValueType::kInt64);
+  u32.SetUnsigned(true);
+  u32.SetIntegerBits(32);
+  run_case(Column("v", ValueType::kInt64), Column("v", ValueType::kInt64),
+           AggregationType::kSum, true, "INT64");
+  run_case(u64, u64, AggregationType::kSum, true, "UINT64");
+  run_case(u32, u32, AggregationType::kSum, false, "");
+  run_case(Column("v", ValueType::kDouble), Column("v", ValueType::kDouble),
+           AggregationType::kAvg, true, "FLOAT64");
+  run_case(Column("v", ValueType::kInt64), Column("v", ValueType::kDouble),
+           AggregationType::kSum, false, "");
+  run_case(Column("v", ValueType::kInt64), u64, AggregationType::kSum, false,
+           "");
+  run_case(Column("v", ValueType::kNumeric), Column("v", ValueType::kNumeric),
+           AggregationType::kSum, false, "");
+}
+
+TEST(CascadesTest, AggUnionTransposeSumAvgTypingGuards) {
+  auto explore_transpose = [](Memo m, GroupId br1, GroupId br2,
+                              std::vector<NamedExpression> u_targets = {}) {
+    if (u_targets.empty()) {
+      u_targets = {NamedExpression("k", ColumnValueExp("k")),
+                   NamedExpression("v", ColumnValueExp("v"))};
+    }
+    const GroupId ug = m.EnsureDerivedGroup({"b1", "b2"}, "u_src");
+    EXPECT_TRUE(m.AddExpression(
+        ug, LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                              .children = {br1, br2},
+                              .target_list = std::move(u_targets)}));
+    const GroupId ag = m.EnsureDerivedGroup({"b1", "b2"}, "agg_src");
+    EXPECT_TRUE(m.AddExpression(
+        ag, LogicalExpression{
+                .operation = LogicalOperator::kAggregation,
+                .children = {ug},
+                .target_list = {NamedExpression(
+                    "res", AggregateExpressionExp(AggregationType::kSum,
+                                                  ColumnValueExp("v")))},
+                .grouping_sets = {ColumnValueExp("k")}}));
+    RuleSet rules;
+    for (const Rule& r : RuleSet::Default().Rules()) {
+      if (r.Name() == "aggregate_union_transpose") {
+        rules.Add(r);
+      }
+    }
+    SearchEngine eng(std::move(m), rules);
+    eng.Explore(ag);
+    const Memo& out = eng.GetMemo();
+    std::optional<std::string> elem;
+    for (const LogicalExpression& e : out.Get(ag).expressions) {
+      if (e.operation == LogicalOperator::kAggregation &&
+          e.children.size() == 1 &&
+          out.Get(e.children[0]).tag.starts_with("union_all_pushed_aggs:")) {
+        elem = e.target_list[0]
+                   .expression->AsAggregateExpression()
+                   .ArrayElementSqlType();
+      }
+    }
+    return elem;
+  };
+
+  // 1. kSelection(kProjection(CAST(b1.v AS FLOAT64) AS v, b1)) must see FLOAT64
+  //    rather than base b1.v's INT64.
+  for (const ValueType b2_type : {ValueType::kInt64, ValueType::kDouble}) {
+    Memo m;
+    (void)m.Build({"b1", "b2"});
+    const GroupId g1 = m.EnsureGroup({"b1"});
+    const GroupId g2 = m.EnsureGroup({"b2"});
+    m.SetTableSchemas({{"b1", Schema("b1", {Column("k", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)})},
+                       {"b2", Schema("b2", {Column("k", ValueType::kInt64),
+                                            Column("v", b2_type)})}});
+    const GroupId p1 = m.EnsureDerivedGroup({"b1"}, "p1");
+    ASSERT_TRUE(m.AddExpression(
+        p1,
+        LogicalExpression{
+            .operation = LogicalOperator::kProjection,
+            .children = {g1},
+            .target_list = {
+                NamedExpression("k", ColumnValueExp(ColumnName("b1", "k"))),
+                NamedExpression("v", std::make_shared<CastExpression>(
+                                         ColumnValueExp(ColumnName("b1", "v")),
+                                         "FLOAT64"))}}));
+    const GroupId s1 = m.EnsureDerivedGroup({"b1"}, "s1");
+    ASSERT_TRUE(m.AddExpression(
+        s1, LogicalExpression{.operation = LogicalOperator::kSelection,
+                              .children = {p1},
+                              .predicate = BinaryExpressionExp(
+                                  ColumnValueExp(ColumnName("b1", "k")),
+                                  BinaryOperation::kGreaterThan,
+                                  ConstantValueExp(Value(int64_t{0})))}));
+
+    const auto elem = explore_transpose(std::move(m), s1, g2);
+    if (b2_type == ValueType::kDouble) {
+      EXPECT_EQ(elem, std::optional<std::string>{"FLOAT64"});
+    } else {
+      EXPECT_FALSE(elem.has_value());
+    }
+  }
+
+  // 2. Re-typed kDerivedPlan overrides m.GetTableSchemas()["b1"] and must not
+  //    fall through when the derived column is unsupported (BOOL).
+  {
+    Column bool_v("v", ValueType::kInt64);
+    bool_v.SetBool(true);
+    struct Case {
+      Column derived_v;
+      ValueType b2_type;
+      std::optional<std::string> expected;
+    };
+    for (const Case& tc :
+         {Case{Column("v", ValueType::kDouble), ValueType::kInt64,
+               std::nullopt},
+          Case{Column("v", ValueType::kDouble), ValueType::kDouble, "FLOAT64"},
+          Case{bool_v, ValueType::kInt64, std::nullopt}}) {
+      Memo m;
+      (void)m.Build({"b1", "b2"});
+      const GroupId g2 = m.EnsureGroup({"b2"});
+      m.SetTableSchemas({{"b1", Schema("b1", {Column("k", ValueType::kInt64),
+                                              Column("v", ValueType::kInt64)})},
+                         {"b2", Schema("b2", {Column("k", ValueType::kInt64),
+                                              Column("v", tc.b2_type)})}});
+      const Plan dp = std::make_shared<ValuesPlan>(
+          Schema("b1", {Column("k", ValueType::kInt64), tc.derived_v}),
+          std::vector<Row>{});
+      const GroupId d1 = m.EnsureDerivedGroup({"b1"}, "d1");
+      ASSERT_TRUE(m.AddExpression(
+          d1, LogicalExpression{.operation = LogicalOperator::kDerivedPlan,
+                                .derived_plan = dp}));
+
+      EXPECT_EQ(explore_transpose(std::move(m), d1, g2), tc.expected);
+    }
+  }
+
+  // 3. kAggregation without output_schema fails closed instead of reading base
+  //    b1.v's INT64.
+  {
+    Memo m;
+    (void)m.Build({"b1", "b2"});
+    const GroupId g1 = m.EnsureGroup({"b1"});
+    const GroupId g2 = m.EnsureGroup({"b2"});
+    m.SetTableSchemas({{"b1", Schema("b1", {Column("k", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)})},
+                       {"b2", Schema("b2", {Column("k", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)})}});
+    const GroupId a1 = m.EnsureDerivedGroup({"b1"}, "a1");
+    ASSERT_TRUE(m.AddExpression(
+        a1, LogicalExpression{
+                .operation = LogicalOperator::kAggregation,
+                .children = {g1},
+                .target_list = {
+                    NamedExpression("k", ColumnValueExp(ColumnName("b1", "k"))),
+                    NamedExpression(
+                        "v", AggregateExpressionExp(
+                                 AggregationType::kAvg,
+                                 ColumnValueExp(ColumnName("b1", "v"))))},
+                .grouping_sets = {ColumnValueExp(ColumnName("b1", "k"))}}));
+
+    EXPECT_FALSE(explore_transpose(std::move(m), a1, g2).has_value());
+  }
+
+  // 4. Branch whose output columns cannot be matched to ucols fails closed for
+  //    partial SUM/AVG instead of leaving branch 1 un-remapped.
+  {
+    Memo m;
+    (void)m.Build({"b1", "b2"});
+    const GroupId g1 = m.EnsureGroup({"b1"});
+    const GroupId g2 = m.EnsureGroup({"b2"});
+    m.SetTableSchemas(
+        {{"b1", Schema("b1", {Column("k", ValueType::kInt64),
+                              Column("v", ValueType::kInt64)})},
+         {"b2", Schema("b2", {Column("k", ValueType::kInt64),
+                              Column("v", ValueType::kInt64),
+                              Column("extra", ValueType::kInt64)})}});
+
+    EXPECT_FALSE(explore_transpose(std::move(m), g1, g2).has_value());
+  }
+
+  // 5. Duplicate alias in kProjection target_list fails closed.
+  {
+    Memo m;
+    (void)m.Build({"b1", "b2"});
+    const GroupId g1 = m.EnsureGroup({"b1"});
+    const GroupId g2 = m.EnsureGroup({"b2"});
+    m.SetTableSchemas({{"b1", Schema("b1", {Column("k", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)})},
+                       {"b2", Schema("b2", {Column("k", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)})}});
+    const GroupId p1 = m.EnsureDerivedGroup({"b1"}, "p_dup");
+    ASSERT_TRUE(m.AddExpression(
+        p1,
+        LogicalExpression{
+            .operation = LogicalOperator::kProjection,
+            .children = {g1},
+            .target_list = {
+                NamedExpression("v", ColumnValueExp(ColumnName("b1", "k"))),
+                NamedExpression("v", ColumnValueExp(ColumnName("b1", "v")))}}));
+
+    EXPECT_FALSE(explore_transpose(std::move(m), p1, g2).has_value());
+  }
 }
 
 }  // namespace tinylamb::cascades

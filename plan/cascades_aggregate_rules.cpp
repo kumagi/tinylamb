@@ -78,6 +78,159 @@ SV BasicAggName(AT t) {
          : t == AT::kCount ? "COUNT"
                            : "";
 }
+Str SumAvgElemTypeForColumn(const Column& col) {
+  if (col.Type() == VT::kInt64 && !col.IsBool()) {
+    if (col.IsUnsigned()) {
+      // Sub-64-bit unsigned columns (UINT8/16/32) emit signed runtime Values;
+      // tagging them UINT64 would flip SUM's Value::IsUnsigned().
+      return col.IntegerBits() == 64 ? "UINT64" : "";
+    }
+    return "INT64";
+  }
+  if (col.Type() == VT::kDouble) {
+    return "FLOAT64";
+  }
+  return "";
+}
+const Column* FindUniqueSchemaColumn(const Schema& sc, const Col& c) {
+  if (!c.schema.empty()) {
+    const Column* qmatch = nullptr;
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      const Column& col = sc.GetColumn(i);
+      const SV cschema =
+          col.Name().schema.empty() ? SV(sc.Name()) : SV(col.Name().schema);
+      if (IdentifierEquals(cschema, c.schema) &&
+          IdentifierEquals(col.Name().name, c.name)) {
+        if (qmatch != nullptr) {
+          return nullptr;
+        }
+        qmatch = &col;
+      }
+    }
+    if (qmatch != nullptr) {
+      return qmatch;
+    }
+  }
+  const Column* match = nullptr;
+  for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+    const Column& col = sc.GetColumn(i);
+    if (IdentifierEquals(col.Name().name, c.name)) {
+      if (match != nullptr) {
+        return nullptr;
+      }
+      match = &col;
+    }
+  }
+  return match;
+}
+Str ResolveSumAvgElemType(const Memo& m, const Expr& ch,
+                          const Schema* schema = nullptr) {
+  if (!ch) {
+    return "";
+  }
+  if (IsCol(ch)) {
+    const Col& c = ColOf(ch);
+    // When an explicit schema is supplied (e.g. a branch output_schema or
+    // kDerivedPlan), resolve against it exclusively so a re-typed column never
+    // reads the underlying base table's type from GetTableSchemas().
+    if (schema != nullptr) {
+      const Column* col = FindUniqueSchemaColumn(*schema, c);
+      return col != nullptr ? SumAvgElemTypeForColumn(*col) : "";
+    }
+    const auto& schemas = m.GetTableSchemas();
+    if (!c.schema.empty()) {
+      if (const auto it = schemas.find(c.schema); it != schemas.end()) {
+        const Column* col = FindUniqueSchemaColumn(it->second, Col("", c.name));
+        return col != nullptr ? SumAvgElemTypeForColumn(*col) : "";
+      }
+    }
+    return "";
+  }
+  if (ch->Type() == Tag::kCastExp) {
+    const Str up = AsciiToUpper(ch->AsCastExpression().TargetTypeName());
+    if (up == "INT64" || up == "BIGINT") {
+      return "INT64";
+    }
+    if (up == "UINT64") {
+      return "UINT64";
+    }
+    if (up == "FLOAT64" || up == "DOUBLE") {
+      return "FLOAT64";
+    }
+    return "";
+  }
+  return "";
+}
+Str ResolveBranchSumAvgElemType(const Memo& m, GId bid, const Expr& ch,
+                                int depth = 0) {
+  if (!ch || depth > 8 || bid >= m.GroupCount()) {
+    return "";
+  }
+  if (!IsCol(ch)) {
+    return ResolveSumAvgElemType(m, ch);
+  }
+  const Group& bg = m.Get(bid);
+  for (const LE& be : bg.expressions) {
+    if (be.output_schema.ColumnCount() > 0) {
+      return ResolveSumAvgElemType(m, ch, &be.output_schema);
+    }
+    if (be.operation == Op::kDerivedPlan && be.derived_plan != nullptr &&
+        be.derived_plan->GetSchema().ColumnCount() > 0) {
+      return ResolveSumAvgElemType(m, ch, &be.derived_plan->GetSchema());
+    }
+  }
+  const Col& c = ColOf(ch);
+  for (const LE& be : bg.expressions) {
+    if (be.operation != Op::kProjection || be.children.size() != 1 ||
+        be.children[0] == bid) {
+      continue;
+    }
+    const Expr* matched = nullptr;
+    for (const NE& t : be.target_list) {
+      const SV tname =
+          !t.name.empty()
+              ? SV(t.name)
+              : (IsCol(t.expression) ? SV(ColOf(t.expression).name) : SV{});
+      if (!tname.empty() && IdentifierEquals(tname, c.name)) {
+        if (matched != nullptr || !t.expression) {
+          return "";
+        }
+        matched = &t.expression;
+      }
+    }
+    return matched != nullptr ? ResolveBranchSumAvgElemType(m, be.children[0],
+                                                            *matched, depth + 1)
+                              : "";
+  }
+  for (const LE& be : bg.expressions) {
+    if (be.children.size() == 1 && be.children[0] != bid &&
+        (be.operation == Op::kSelection || be.operation == Op::kSort ||
+         be.operation == Op::kTopN || be.operation == Op::kLimit ||
+         be.operation == Op::kDistinct)) {
+      return ResolveBranchSumAvgElemType(m, be.children[0], ch, depth + 1);
+    }
+  }
+  const auto& schemas = m.GetTableSchemas();
+  for (const LE& be : bg.expressions) {
+    if (be.operation != Op::kScan) {
+      continue;
+    }
+    const Str& rel =
+        !be.table.empty()
+            ? be.table
+            : (bg.relations.size() == 1 ? bg.relations.front() : be.table);
+    if (!rel.empty()) {
+      if (const auto it = schemas.find(rel); it != schemas.end()) {
+        return ResolveSumAvgElemType(m, ch, &it->second);
+      }
+    }
+    return "";
+  }
+  // Fail closed on kAggregation/kWindow/set-op/kApply/kUnnest/joins without an
+  // explicit output_schema so we never confuse a derived column with a base
+  // table column of the same name.
+  return "";
+}
 bool CollectSchemas(const Expr& e, StrSet* out, bool allow_star = false) {
   return !e || rg::all_of(e->TouchedColumns(), [&](const Col& c) {
     if (c.name == "*" || c.schema.empty()) {
@@ -195,44 +348,6 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     bool nonnull_row_count{false};
     bool is_partial_sum_avg{false};
   };
-  auto resolve_sum_avg_elem_type = [&](const AggregateExpression& a) -> Str {
-    const Expr& ch = a.Child();
-    if (!ch) {
-      return "";
-    }
-    if (IsCol(ch)) {
-      const Col& c = ColOf(ch);
-      const auto& schemas = m.GetTableSchemas();
-      if (const auto it = schemas.find(c.schema); it != schemas.end()) {
-        const int off = it->second.Offset(Col("", c.name));
-        if (off >= 0 && static_cast<size_t>(off) < it->second.ColumnCount()) {
-          const Column& col = it->second.GetColumn(static_cast<size_t>(off));
-          if (col.Type() == VT::kInt64 && !col.IsBool()) {
-            return col.IsUnsigned() ? "UINT64" : "INT64";
-          }
-          if (col.Type() == VT::kDouble) {
-            return "FLOAT64";
-          }
-          return "";
-        }
-      }
-      return "";
-    }
-    if (ch->Type() == Tag::kCastExp) {
-      const Str up = AsciiToUpper(ch->AsCastExpression().TargetTypeName());
-      if (up == "INT64" || up == "BIGINT") {
-        return "INT64";
-      }
-      if (up == "UINT64") {
-        return "UINT64";
-      }
-      if (up == "FLOAT64" || up == "DOUBLE") {
-        return "FLOAT64";
-      }
-      return "";
-    }
-    return "";
-  };
   TVec pre_tgts, fin_tgts;
   std::vector<AggItem> agg_items;
   size_t pidx = 0;
@@ -266,7 +381,7 @@ void EagerAggOverJoin(const Bindings& bd, Memo& m, GId g, const LE& expr) {
     // count) -> kFinal (single final range/Inf check and single division).
     Str elem_type = a.ArrayElementSqlType();
     if (is_sum_avg) {
-      elem_type = resolve_sum_avg_elem_type(a);
+      elem_type = ResolveSumAvgElemType(m, a.Child());
       if (elem_type.empty()) {
         return;
       }
@@ -588,7 +703,8 @@ bool TryDisjointUnionAggBypass(const Bld& b, Memo& m, const LE& expr,
 
 // Unified aggregate_union_transpose: omits the outer re-aggregation when a
 // grouping key carries pairwise-disjoint constant branch tags; otherwise emits
-// two-phase partial/final aggregation for non-distinct COUNT/MIN/MAX.
+// two-phase partial/final aggregation for non-distinct COUNT/MIN/MAX and
+// exact PartialAggMode SUM/AVG (INT64/UINT64/FLOAT64 when all branches agree).
 void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   const GId in_id = bd.at("input");
   if (in_id == g || expr.target_list.empty() ||
@@ -602,7 +718,9 @@ void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
   // Precompute two-phase partial/final target lists when eligible.
   bool two_phase_ok = rg::all_of(expr.grouping_sets, IsCol);
   TVec base_bt, put, ft;
+  std::vector<bool> is_partial_sum_avg;
   if (two_phase_ok) {
+    is_partial_sum_avg.reserve(expr.target_list.size());
     StrSet used_lower, seen_agg;
     for (const Col& k : gkeys) {
       used_lower.insert(AsciiToLower(k.name));
@@ -629,10 +747,13 @@ void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       if (t.expression->Type() == Tag::kAggregateExp) {
         const auto& a = t.expression->AsAggregateExpression();
         const Str lo = AsciiToLower(t.name);
-        // SUM excluded: splitting INT64 SUM can mask or introduce overflow.
+        const bool sum_avg = OneOf(a.GetType(), AT::kSum, AT::kAvg);
+        // INT64/UINT64/DOUBLE SUM/AVG use exact kPartial (kBytes: Int128 /
+        // ExactF64Sum / count) -> kFinal so overflow/Inf/division happen once.
         if (t.name.empty() || !seen_agg.insert(lo).second || a.Distinct() ||
-            !SimpleAgg(a) ||
-            !OneOf(a.GetType(), AT::kCount, AT::kMin, AT::kMax)) {
+            !SimpleAgg(a) || a.GetPartialMode() != PartialAggMode::kNone ||
+            (!sum_avg && !OneOf(a.GetType(), AT::kCount, AT::kMin, AT::kMax)) ||
+            (sum_avg && !a.Child())) {
           two_phase_ok = false;
           break;
         }
@@ -642,6 +763,7 @@ void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         const AT at = a.GetType() == AT::kCount ? AT::kSum : a.GetType();
         ft.emplace_back(t.name,
                         AggregateExpressionExp(at, ColumnValueExp(Col(pn))));
+        is_partial_sum_avg.push_back(sum_avg);
         has_agg = true;
       } else {
         if (ContainsAggregate(t.expression) ||
@@ -650,6 +772,7 @@ void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
           break;
         }
         ft.push_back(t);
+        is_partial_sum_avg.push_back(false);
       }
       put.emplace_back(pn, ColumnValueExp(Col(pn)));
       base_bt.emplace_back(std::move(pn), t.expression);
@@ -673,7 +796,27 @@ void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
       return;
     }
     const auto ucols = UnionOutputColumnNames(m, u);
-    std::vector<GId> pushed;
+    const Schema* usc =
+        u.output_schema.ColumnCount() > 0 ? &u.output_schema : nullptr;
+    const bool any_partial_sum_avg =
+        rg::any_of(is_partial_sum_avg, [](bool v) { return v; });
+    std::vector<Str> agreed_elem(base_bt.size());
+    for (size_t ti = 0; ti < base_bt.size(); ++ti) {
+      if (is_partial_sum_avg[ti] && usc != nullptr) {
+        agreed_elem[ti] = ResolveSumAvgElemType(
+            m, base_bt[ti].expression->AsAggregateExpression().Child(), usc);
+        if (agreed_elem[ti].empty()) {
+          return;
+        }
+      }
+    }
+    struct BranchAgg {
+      GId bid;
+      TVec bt;
+      std::vector<Expr> bgs;
+    };
+    std::vector<BranchAgg> branch_aggs;
+    branch_aggs.reserve(u.children.size());
     for (size_t i = 0; i < u.children.size(); ++i) {
       const GId bid = u.children[i];
       TVec bt = base_bt;
@@ -687,31 +830,81 @@ void AggUnionTranspose(const Bindings& bd, Memo& m, GId g, const LE& expr) {
         s = std::move(*r);
         return true;
       };
-      if (bo && bo->size() == ucols->size() &&
-          (!rg::all_of(bt, rm, &NE::expression) || !rg::all_of(bgs, rm))) {
-        break;
+      if (!bo || bo->size() != ucols->size()) {
+        if (any_partial_sum_avg) {
+          return;
+        }
+      } else if (!rg::all_of(bt, rm, &NE::expression) || !rg::all_of(bgs, rm)) {
+        return;
       }
-      const GId ba = b.Derive(m.Get(bid).relations,
-                              "agg_union_branch_" + std::to_string(i) + ":" +
-                                  std::to_string(bid) + ":" + tfp,
-                              {.operation = Op::kAggregation,
-                               .children = {bid},
-                               .target_list = std::move(bt),
-                               .grouping_sets = std::move(bgs)},
-                              {bid}, true);
-      if (ba != kInvalidGroup) {
-        pushed.push_back(ba);
+      for (size_t ti = 0; ti < bt.size(); ++ti) {
+        if (!is_partial_sum_avg[ti]) {
+          continue;
+        }
+        if (!bt[ti].expression ||
+            bt[ti].expression->Type() != Tag::kAggregateExp) {
+          return;
+        }
+        const auto& ba_expr = bt[ti].expression->AsAggregateExpression();
+        const Str belem = ResolveBranchSumAvgElemType(m, bid, ba_expr.Child());
+        if (belem.empty()) {
+          return;
+        }
+        if (agreed_elem[ti].empty()) {
+          agreed_elem[ti] = belem;
+        } else if (agreed_elem[ti] != belem) {
+          return;
+        }
+        // Apply kPartial after RemapUnionExprToBranch so partial_mode_ is
+        // always preserved on the rewritten branch aggregate.
+        auto pre = CloneAggregate(ba_expr, false);
+        pre->SetPartialMode(PartialAggMode::kPartial);
+        pre->SetArrayElementSqlType(belem);
+        bt[ti].expression = std::move(pre);
       }
+      branch_aggs.push_back(
+          BranchAgg{.bid = bid, .bt = std::move(bt), .bgs = std::move(bgs)});
     }
-    if (pushed.size() != u.children.size()) {
-      return;
+    TVec u_ft = ft;
+    for (size_t ti = 0; ti < u_ft.size(); ++ti) {
+      if (!is_partial_sum_avg[ti]) {
+        continue;
+      }
+      if (agreed_elem[ti].empty()) {
+        return;
+      }
+      auto fa =
+          CloneAggregate(u_ft[ti].expression->AsAggregateExpression(), false);
+      fa->SetPartialMode(PartialAggMode::kFinal);
+      fa->SetArrayElementSqlType(agreed_elem[ti]);
+      u_ft[ti].expression = std::move(fa);
+    }
+    std::vector<GId> pushed;
+    pushed.reserve(branch_aggs.size());
+    for (size_t i = 0; i < branch_aggs.size(); ++i) {
+      BranchAgg& br = branch_aggs[i];
+      const GId ba = b.Derive(m.Get(br.bid).relations,
+                              "agg_union_branch_" + std::to_string(i) + ":" +
+                                  std::to_string(br.bid) + ":" + tfp,
+                              {.operation = Op::kAggregation,
+                               .children = {br.bid},
+                               .target_list = std::move(br.bt),
+                               .grouping_sets = std::move(br.bgs)},
+                              {br.bid}, true);
+      if (ba == kInvalidGroup) {
+        return;
+      }
+      pushed.push_back(ba);
     }
     Str utag = "union_all_pushed_aggs:";
     rg::for_each(pushed, [&](GId p) { utag += IntegerToString(p) + ','; });
     const GId uoa = b.Derive(m.Get(g).relations, utag,
                              MakeLE(Op::kUnionAll, std::move(pushed), {}, put),
                              {in_id}, true);
-    LE final_agg = WithChild(expr, uoa, ft);
+    if (uoa == kInvalidGroup) {
+      return;
+    }
+    LE final_agg = WithChild(expr, uoa, std::move(u_ft));
     b.Emit(std::move(final_agg));
   });
 }
