@@ -51,6 +51,14 @@ enum class ErrorClass : uint8_t {
   return (static_cast<uint8_t>(mask) & static_cast<uint8_t>(bit)) != 0;
 }
 
+// True iff `mask` may raise a user-observable error (catchable SQL error or
+// uncatchable fatal failure; `kFatal` dominates, while `kDeopt` alone is an
+// invisible speculative bailout to Tier C0).
+[[nodiscard]] constexpr bool MayRaiseObservableError(ErrorClass mask) noexcept {
+  return HasErrorClass(mask, ErrorClass::kDataError) ||
+         HasErrorClass(mask, ErrorClass::kFatal);
+}
+
 // G6/C4: order-preservation property over totally ordered non-NaN domain
 // values, strictly separated from injectivity (e.g. `-x` is injective + kDesc,
 // `BYTE_REVERSE` is injective + kNone, `FLOOR(x)` is non-injective + kAsc).

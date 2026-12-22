@@ -276,6 +276,16 @@ enum class FactStrength : uint8_t {
   return static_cast<uint8_t>(a) >= static_cast<uint8_t>(b) ? a : b;
 }
 
+// G2 (U4c): provenance-tagged fact wrapper pairing a derived lattice value with
+// its own `FactStrength` so `kGuarded` facts cannot be silently laundered into
+// `kProven`.
+template <class T>
+struct Fact {
+  T value{};
+  FactStrength strength{FactStrength::kNone};
+  constexpr bool operator==(const Fact&) const noexcept = default;
+};
+
 // G2: three-point nullability summary for a scalar SSA value.
 enum class NullState : uint8_t {
   kNotNull = 0,
@@ -603,6 +613,80 @@ struct DoubleRange {
            std::bit_cast<uint64_t>(lo) == std::bit_cast<uint64_t>(other.lo) &&
            std::bit_cast<uint64_t>(hi) == std::bit_cast<uint64_t>(other.hi);
   }
+};
+
+// G2 (U4c): 64-bit known-zero / known-one bitmask over non-NULL INT64 payloads.
+// Invariant: `(zero & one) == 0`. Right shift is logical (`Lshr`) because
+// GoogleSQL / tinylamb `>>` always zero-fills and shifts by `>= 64` yield 0.
+struct KnownBits {
+  uint64_t zero{0};
+  uint64_t one{0};
+
+  [[nodiscard]] static constexpr KnownBits Unknown() noexcept { return {0, 0}; }
+  [[nodiscard]] static constexpr KnownBits Constant(int64_t v) noexcept {
+    const auto u = std::bit_cast<uint64_t>(v);
+    return {~u, u};
+  }
+  [[nodiscard]] static constexpr KnownBits FromIntRange(IntRange r) noexcept {
+    if (r.is_empty || (r.lo < 0) != (r.hi < 0)) return Unknown();
+    const auto ulo = std::bit_cast<uint64_t>(r.lo);
+    const auto uhi = std::bit_cast<uint64_t>(r.hi);
+    const uint64_t diff = ulo ^ uhi;
+    if (diff == 0) return {~ulo, ulo};
+    const int lead = std::countl_zero(diff);
+    if (lead == 0) return Unknown();
+    const uint64_t mask = ~uint64_t{0} << (64 - lead);
+    return {(~ulo) & mask, ulo & mask};
+  }
+  [[nodiscard]] static constexpr KnownBits And(KnownBits a,
+                                               KnownBits b) noexcept {
+    return {a.zero | b.zero, a.one & b.one};
+  }
+  [[nodiscard]] static constexpr KnownBits Or(KnownBits a,
+                                              KnownBits b) noexcept {
+    return {a.zero & b.zero, a.one | b.one};
+  }
+  [[nodiscard]] static constexpr KnownBits Xor(KnownBits a,
+                                               KnownBits b) noexcept {
+    return {(a.zero & b.zero) | (a.one & b.one),
+            (a.zero & b.one) | (a.one & b.zero)};
+  }
+  [[nodiscard]] static constexpr KnownBits Not(KnownBits a) noexcept {
+    return {a.one, a.zero};
+  }
+  [[nodiscard]] static constexpr KnownBits Shl(KnownBits a,
+                                               uint64_t sh) noexcept {
+    if (sh >= 64U) return {~uint64_t{0}, 0};
+    if (sh == 0U) return a;
+    const uint64_t low = (uint64_t{1} << sh) - 1U;
+    return {(a.zero << sh) | low, a.one << sh};
+  }
+  [[nodiscard]] static constexpr KnownBits Lshr(KnownBits a,
+                                                uint64_t sh) noexcept {
+    if (sh >= 64U) return {~uint64_t{0}, 0};
+    if (sh == 0U) return a;
+    const uint64_t hi = ~uint64_t{0} << (64U - sh);
+    return {(a.zero >> sh) | hi, a.one >> sh};
+  }
+  [[nodiscard]] static constexpr KnownBits Union(KnownBits a,
+                                                 KnownBits b) noexcept {
+    return {a.zero & b.zero, a.one & b.one};
+  }
+  [[nodiscard]] static constexpr KnownBits Intersect(KnownBits a,
+                                                     KnownBits b) noexcept {
+    const uint64_t z = a.zero | b.zero;
+    const uint64_t o = a.one | b.one;
+    return (z & o) != 0U ? Unknown() : KnownBits{z, o};
+  }
+  [[nodiscard]] constexpr IntRange ToIntRange() const noexcept {
+    constexpr uint64_t kSign = uint64_t{1} << 63U;
+    const uint64_t umin = (one & ~kSign) | ((zero & kSign) != 0U ? 0U : kSign);
+    const uint64_t umax =
+        ((~zero) & ~kSign) | ((one & kSign) != 0U ? kSign : 0U);
+    return IntRange::Bounded(std::bit_cast<int64_t>(umin),
+                             std::bit_cast<int64_t>(umax));
+  }
+  constexpr bool operator==(const KnownBits&) const noexcept = default;
 };
 
 }  // namespace tinylamb

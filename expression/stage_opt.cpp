@@ -260,6 +260,12 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
   const size_t n = program.code.size();
   const auto meta = program.Analyze();
   result.facts.resize(n);
+  // G2 (U4c): track strictly-proven and guarded INT64 KnownBits separately so
+  // e.g. `x & 1` stays `kProven` even when `x` carries a ZoneMap guard, while
+  // guarded bits can never be laundered into `kProven`.
+  std::vector<KnownBits> kb_proven(n, KnownBits::Unknown());
+  std::vector<Fact<KnownBits>> kb_best(
+      n, Fact<KnownBits>{KnownBits::Unknown(), FactStrength::kProven});
 
   auto set_null = [](ScalarInstFacts& f, NullState ns,
                      FactStrength s) noexcept {
@@ -305,6 +311,8 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
   for (size_t i = 0; i < n; ++i) {
     const Inst& inst = program.code[i];
     ScalarInstFacts& f = result.facts[i];
+    KnownBits cur_kb_p = KnownBits::Unknown();
+    KnownBits cur_kb_g = KnownBits::Unknown();
     f.int_range = IntRange::Full();
     f.double_range = DoubleRange::Full();
     f.range_strength = FactStrength::kProven;
@@ -345,8 +353,12 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         if (IsIntegerLike(inst.type)) {
           const int64_t v = program.imm_words[inst.lhs];
           f.int_range = IntRange::Singleton(v);
-          if (inst.type == ValueType::kInt64 && (v == 0 || v == 1))
-            f.bool_canonical = FactStrength::kProven;
+          if (inst.type == ValueType::kInt64) {
+            cur_kb_p = KnownBits::Constant(v);
+            cur_kb_g = cur_kb_p;
+            if (f.int_range.IsBoolCanonical())
+              f.bool_canonical = FactStrength::kProven;
+          }
           if (inst.type == ValueType::kDate && v >= kDateMinDays &&
               v <= kDateMaxDays) {
             f.date_range_check_free = FactStrength::kProven;
@@ -424,7 +436,8 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                   f.range_strength = FactStrength::kGuarded;
                   result.used_zone_map_guard = true;
                 }
-                if (inst.type == ValueType::kInt64 && lo >= 0 && hi <= 1) {
+                if (inst.type == ValueType::kInt64 &&
+                    zm_range.IsBoolCanonical()) {
                   f.bool_canonical = JoinFactStrength(f.bool_canonical,
                                                       FactStrength::kGuarded);
                 }
@@ -499,6 +512,8 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                   ? IntRange::Empty()
                   : IntRange::Bounded(~lf.int_range.hi, ~lf.int_range.lo);
           f.range_strength = lf.range_strength;
+          cur_kb_p = KnownBits::Not(kb_proven[inst.lhs]);
+          cur_kb_g = KnownBits::Not(kb_best[inst.lhs].value);
         } else if (inst.unary == kMinus) {
           set_null(f, lf.null_state, lf.null_strength);
           if (inst.type == ValueType::kInt64) {
@@ -645,8 +660,16 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           apply_strict_null();
           if (inst.op == BinaryOperation::kShiftLeft ||
               inst.op == BinaryOperation::kShiftRight) {
-            if (auto rv = Int64ImmValue(program, inst.rhs);
-                rv && *rv >= 0 && *rv < 64) {
+            const auto rv = Int64ImmValue(program, inst.rhs);
+            if (rv && *rv >= 0) {
+              const auto sh = static_cast<uint64_t>(*rv);
+              const bool is_shl = inst.op == BinaryOperation::kShiftLeft;
+              cur_kb_p = is_shl ? KnownBits::Shl(kb_proven[inst.lhs], sh)
+                                : KnownBits::Lshr(kb_proven[inst.lhs], sh);
+              cur_kb_g = is_shl ? KnownBits::Shl(kb_best[inst.lhs].value, sh)
+                                : KnownBits::Lshr(kb_best[inst.lhs].value, sh);
+            }
+            if (rv && *rv >= 0 && *rv < 64) {
               f.unchecked = FactStrength::kProven;
               set_err(f, child_err, child_err_s);
               add_const_spec(static_cast<uint32_t>(i),
@@ -843,8 +866,16 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         if ((inst.builtin == kInternalShiftLeft ||
              inst.builtin == kInternalShiftRight) &&
             inst.arity == 2 && inst.type == ValueType::kInt64) {
-          if (auto rv = Int64ImmValue(program, inst.rhs);
-              rv && *rv >= 0 && *rv < 64) {
+          const auto rv = Int64ImmValue(program, inst.rhs);
+          if (rv && *rv >= 0) {
+            const auto sh = static_cast<uint64_t>(*rv);
+            const bool is_shl = inst.builtin == kInternalShiftLeft;
+            cur_kb_p = is_shl ? KnownBits::Shl(kb_proven[inst.lhs], sh)
+                              : KnownBits::Lshr(kb_proven[inst.lhs], sh);
+            cur_kb_g = is_shl ? KnownBits::Shl(kb_best[inst.lhs].value, sh)
+                              : KnownBits::Lshr(kb_best[inst.lhs].value, sh);
+          }
+          if (rv && *rv >= 0 && *rv < 64) {
             f.unchecked = FactStrength::kProven;
             set_err(f, child_err, child_err_s);
             add_const_spec(static_cast<uint32_t>(i),
@@ -855,6 +886,23 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                     FactStrength::kNone);
           }
           break;
+        }
+        if (inst.arity == 2 && inst.type == ValueType::kInt64 &&
+            program.code[inst.lhs].type == ValueType::kInt64 &&
+            program.code[inst.rhs].type == ValueType::kInt64) {
+          if (inst.builtin == kInternalBitAnd) {
+            cur_kb_p = KnownBits::And(kb_proven[inst.lhs], kb_proven[inst.rhs]);
+            cur_kb_g = KnownBits::And(kb_best[inst.lhs].value,
+                                      kb_best[inst.rhs].value);
+          } else if (inst.builtin == kInternalBitOr) {
+            cur_kb_p = KnownBits::Or(kb_proven[inst.lhs], kb_proven[inst.rhs]);
+            cur_kb_g =
+                KnownBits::Or(kb_best[inst.lhs].value, kb_best[inst.rhs].value);
+          } else if (inst.builtin == kInternalBitXor) {
+            cur_kb_p = KnownBits::Xor(kb_proven[inst.lhs], kb_proven[inst.rhs]);
+            cur_kb_g = KnownBits::Xor(kb_best[inst.lhs].value,
+                                      kb_best[inst.rhs].value);
+          }
         }
         if (meta[i].HasFatal()) {
           set_err(f, ErrorState::kMayFatal, FactStrength::kNone);
@@ -928,6 +976,14 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           f.date_clamp_redundant =
               MeetFactStrength(lf.date_clamp_redundant, guard_s);
           f.range_strength = MeetFactStrength(lf.range_strength, guard_s);
+          cur_kb_g = guard_s != FactStrength::kNone
+                         ? kb_best[inst.lhs].value
+                         : KnownBits::Union(kb_best[inst.lhs].value,
+                                            kb_best[inst.rhs].value);
+          cur_kb_p =
+              guard_s == FactStrength::kProven
+                  ? kb_proven[inst.lhs]
+                  : KnownBits::Union(kb_proven[inst.lhs], kb_proven[inst.rhs]);
           // Keep `error_state != kMayFatal` strictly kProven so downstream
           // kIsError/kNullIfError/kIfError cannot launder a guarded-away fatal
           // recovery arm into (kNever, kProven).
@@ -949,6 +1005,9 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                                                     rf.date_clamp_redundant);
           f.range_strength =
               MeetFactStrength(lf.range_strength, rf.range_strength);
+          cur_kb_p = KnownBits::Union(kb_proven[inst.lhs], kb_proven[inst.rhs]);
+          cur_kb_g = KnownBits::Union(kb_best[inst.lhs].value,
+                                      kb_best[inst.rhs].value);
           if (lf.error_state == ErrorState::kMaySqlError) {
             f.error_suppressed = true;
             ++result.stats.errors_suppressed;
@@ -1038,6 +1097,8 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
             MeetFactStrength(tf.date_clamp_redundant, ef.date_clamp_redundant);
         f.range_strength =
             MeetFactStrength(tf.range_strength, ef.range_strength);
+        cur_kb_p = KnownBits::Union(kb_proven[ti], kb_proven[ei]);
+        cur_kb_g = KnownBits::Union(kb_best[ti].value, kb_best[ei].value);
         f.unchecked = FactStrength::kProven;
         const auto [arm_e, arm_es] =
             JoinErrorWithStrength(tf.error_state, tf.error_strength,
@@ -1062,6 +1123,14 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           f.date_clamp_redundant =
               MeetFactStrength(lf.date_clamp_redundant, guard_s);
           f.range_strength = MeetFactStrength(lf.range_strength, guard_s);
+          cur_kb_g = guard_s != FactStrength::kNone
+                         ? kb_best[inst.lhs].value
+                         : KnownBits::Union(kb_best[inst.lhs].value,
+                                            kb_best[inst.rhs].value);
+          cur_kb_p =
+              guard_s == FactStrength::kProven
+                  ? kb_proven[inst.lhs]
+                  : KnownBits::Union(kb_proven[inst.lhs], kb_proven[inst.rhs]);
           // Keep `error_state != kMayFatal` strictly kProven so downstream
           // kIsError/kNullIfError/kIfError cannot launder a guarded-away fatal
           // fallback arm into (kNever, kProven).
@@ -1089,6 +1158,9 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                                                     rf.date_clamp_redundant);
           f.range_strength =
               MeetFactStrength(lf.range_strength, rf.range_strength);
+          cur_kb_p = KnownBits::Union(kb_proven[inst.lhs], kb_proven[inst.rhs]);
+          cur_kb_g = KnownBits::Union(kb_best[inst.lhs].value,
+                                      kb_best[inst.rhs].value);
           const auto [ce, ces] =
               JoinErrorWithStrength(lf.error_state, lf.error_strength,
                                     rf.error_state, rf.error_strength);
@@ -1109,6 +1181,8 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         f.bool_canonical = lf.bool_canonical;
         f.date_clamp_redundant = lf.date_clamp_redundant;
         f.range_strength = lf.range_strength;
+        cur_kb_p = kb_proven[inst.lhs];
+        cur_kb_g = kb_best[inst.lhs].value;
         f.unchecked =
             meta[i].HasFatal() ? FactStrength::kNone : FactStrength::kProven;
         if (meta[i].HasFatal()) {
@@ -1138,6 +1212,50 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         f.unchecked = FactStrength::kNone;
         set_err(f, ErrorState::kMayFatal, FactStrength::kNone);
         break;
+      }
+    }
+
+    if (LambScalar::IsValueKind(inst.kind) && inst.type == ValueType::kInt64 &&
+        !f.int_range.is_empty) {
+      constexpr KnownBits kBoolBits{~uint64_t{1}, 0};
+      if (f.range_strength == FactStrength::kProven) {
+        cur_kb_p = KnownBits::Intersect(cur_kb_p,
+                                        KnownBits::FromIntRange(f.int_range));
+      }
+      if (f.range_strength != FactStrength::kNone) {
+        cur_kb_g = KnownBits::Intersect(cur_kb_g,
+                                        KnownBits::FromIntRange(f.int_range));
+      }
+      if (f.bool_canonical == FactStrength::kProven) {
+        cur_kb_p = KnownBits::Intersect(cur_kb_p, kBoolBits);
+      } else if (f.bool_canonical == FactStrength::kGuarded) {
+        cur_kb_g = KnownBits::Intersect(cur_kb_g, kBoolBits);
+      }
+      cur_kb_g = KnownBits::Intersect(cur_kb_g, cur_kb_p);
+
+      const IntRange pr = cur_kb_p.ToIntRange();
+      const IntRange inter_p = IntRange::Intersect(f.int_range, pr);
+      if (inter_p != f.int_range) {
+        f.int_range = inter_p;
+      }
+      if (f.int_range == pr) {
+        f.range_strength = FactStrength::kProven;
+      }
+      const IntRange gr = cur_kb_g.ToIntRange();
+      const IntRange inter_g = IntRange::Intersect(f.int_range, gr);
+      if (inter_g != f.int_range) {
+        f.int_range = inter_g;
+        f.range_strength =
+            MeetFactStrength(f.range_strength, FactStrength::kGuarded);
+      }
+      kb_proven[i] = cur_kb_p;
+      kb_best[i] = Fact<KnownBits>{cur_kb_g, cur_kb_g == cur_kb_p
+                                                 ? FactStrength::kProven
+                                                 : FactStrength::kGuarded};
+      if (pr.IsBoolCanonical()) {
+        f.bool_canonical = FactStrength::kProven;
+      } else if (f.int_range.IsBoolCanonical()) {
+        f.bool_canonical = JoinFactStrength(f.bool_canonical, f.range_strength);
       }
     }
 
