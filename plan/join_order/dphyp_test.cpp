@@ -417,5 +417,117 @@ TEST(DpHypTest,
   }
 }
 
+TEST(DpHypTest, TruncatedFallbackRescoredWithCostFnAndCardinalityFn) {
+  // 6-table chain where exact DPhyp populates dp_[full] before truncating on a
+  // tight max_pairs; cost_fn scales costs by 1e6 (so an un-rescored fallback
+  // would look ~1e6x cheaper than dp_[full] and wrongly win!).
+  constexpr size_t kN = 6;
+  RelHyperGraph g;
+  g.num_relations = kN;
+  g.base_rows = {10.0, 20.0, 30.0, 40.0, 50.0, 1000.0};
+  for (size_t i = 0; i + 1 < kN; ++i) {
+    g.edges.push_back({.left = RelBitSet::Single(i),
+                       .right = RelBitSet::Single(i + 1),
+                       .selectivity = 0.01});
+  }
+  const size_t full_pairs = RelDpHypSolver(g).Solve().pairs_evaluated;
+  ASSERT_GT(full_pairs, 10U);
+
+  // Give the right-deep tree (0, {1..5}) — which DPhyp visits early during
+  // rev=0 — a strictly lower cost_fn than any other split (while IKKBZ+LinDP
+  // prefers joining small {0..4} before 1000-row relation 5), scaled by 1e6.
+  DpHypOptions opts;
+  opts.max_pairs = full_pairs - 1;
+  opts.cardinality_fn = [](const JoinCardinalityInput& in) {
+    return std::max(1.0, in.lhs_rows * in.rhs_rows * in.combined_selectivity);
+  };
+  opts.cost_fn = [](const JoinCostInput& in) {
+    const double base = (in.lhs_rows + in.rhs_rows + in.out_rows) * 1e6;
+    const bool is_root =
+        in.lhs_rels != nullptr && in.rhs_rels != nullptr &&
+        (in.lhs_rels->PopCount() + in.rhs_rels->PopCount() == kN);
+    const bool is_0_rest =
+        is_root && (in.lhs_rels->PopCount() == 1 && in.lhs_rels->Test(0));
+    return is_root && !is_0_rest ? base * 100.0 : base;
+  };
+  const RelDpHypResult res = RelDpHypSolver(g, opts).Solve();
+
+  ASSERT_NE(res.root, nullptr);
+  EXPECT_TRUE(res.truncated);
+  EXPECT_GT(res.root->cost, 1e6);
+  EXPECT_EQ(res.stage, JoinOrderStage::kExactDphyp);
+  EXPECT_EQ(res.root->left->rels, Bits({0}));
+
+  // Even when dp_[full] is NOT reached (max_pairs = 1), fallback root is
+  // rescored into cost_fn units and picks a different split from (0, {1..5}).
+  opts.max_pairs = 1;
+  const RelDpHypResult fb_only = RelDpHypSolver(g, opts).Solve();
+  ASSERT_NE(fb_only.root, nullptr);
+  EXPECT_TRUE(fb_only.truncated);
+  EXPECT_EQ(fb_only.stage, JoinOrderStage::kIkkbzLinDp);
+  EXPECT_GT(fb_only.root->cost, 1e6);
+  EXPECT_NE(fb_only.root->left->rels, Bits({0}));
+}
+
+TEST(DpHypTest, EmitPairFnCollectsOnlyValidConflictFreeCuts) {
+  // (R0 ⟕ R1) ⋈ R2 on R0=R1 and R0=R2 (l-asscom allowed; R1 ⟕ R0 forbidden).
+  auto mk_leaf = [](int i) {
+    auto n = std::make_shared<CdcNode>();
+    n->rel_idx = i;
+    return n;
+  };
+  auto lo = std::make_shared<CdcNode>();
+  lo->kind = JoinKind::kLeftOuter;
+  lo->pred_id = 0;
+  lo->ses = Bits({0, 1});
+  lo->left = mk_leaf(0);
+  lo->right = mk_leaf(1);
+  auto top = std::make_shared<CdcNode>();
+  top->kind = JoinKind::kInner;
+  top->pred_id = 1;
+  top->ses = Bits({0, 2});
+  top->left = lo;
+  top->right = mk_leaf(2);
+  const auto edges = GenerateCdc(*top);
+  ASSERT_TRUE(edges.has_value());
+  const RelHyperGraph g =
+      RelHyperGraph::FromCdcEdges(3, {100.0, 50.0, 10.0}, *edges);
+
+  bool saw_lo_0_1 = false;
+  bool saw_lo_02_1 = false;
+  bool saw_in_0_2 = false;
+  bool saw_in_2_0 = false;
+  bool saw_reversed_lo = false;
+  DpHypOptions opts;
+  opts.emit_pair_fn = [&](const std::shared_ptr<RelDpJoinNode>& cand) {
+    if (cand->kind == JoinKind::kLeftOuter) {
+      if (cand->left->rels == Bits({0}) && cand->right->rels == Bits({1})) {
+        saw_lo_0_1 = true;
+      } else if (cand->left->rels == Bits({0, 2}) &&
+                 cand->right->rels == Bits({1})) {
+        saw_lo_02_1 = true;
+      } else if (cand->left->rels.Test(1)) {
+        saw_reversed_lo = true;
+      }
+    } else if (cand->kind == JoinKind::kInner) {
+      if (cand->left->rels == Bits({0}) && cand->right->rels == Bits({2})) {
+        saw_in_0_2 = true;
+      } else if (cand->left->rels == Bits({2}) &&
+                 cand->right->rels == Bits({0})) {
+        saw_in_2_0 = true;
+      }
+    }
+  };
+  const RelDpHypResult res = RelDpHypSolver(g, opts).Solve();
+
+  ASSERT_NE(res.root, nullptr);
+  EXPECT_FALSE(res.truncated);
+  EXPECT_TRUE(saw_lo_0_1);
+  EXPECT_TRUE(saw_lo_02_1);
+  EXPECT_TRUE(saw_in_0_2);
+  EXPECT_TRUE(saw_in_2_0);
+  EXPECT_FALSE(saw_reversed_lo);
+}
+
 }  // namespace
 }  // namespace tinylamb::join_order

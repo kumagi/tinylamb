@@ -117,6 +117,7 @@ struct JoinCostInput {
 
 using JoinCardinalityFn = std::function<double(const JoinCardinalityInput&)>;
 using JoinCostFn = std::function<double(const JoinCostInput&)>;
+using EmitPairFn = std::function<void(const std::shared_ptr<RelDpJoinNode>&)>;
 using DeadlineFn = LargeJoinDeadlineFn;
 
 struct DpHypOptions {
@@ -128,6 +129,9 @@ struct DpHypOptions {
   size_t max_visits{kDefaultMaxVisits};  // 0 => 8 * max_pairs
   JoinCardinalityFn cardinality_fn{};
   JoinCostFn cost_fn{};
+  // Optional hook invoked for each valid, conflict-free (lhs, rhs) join node
+  // produced during exact single-component DPhyp (N <= 64).
+  EmitPairFn emit_pair_fn{};
   DeadlineFn deadline_fn{};
 };
 
@@ -594,8 +598,12 @@ class RelDpHypSolver {
     JoinOrderStage fb_stage = JoinOrderStage::kIkkbzLinDp;
     auto fb_root = SolveFallback(&fb_stage, &res.deadline_exceeded,
                                  /*fast_only=*/deadline_exceeded_);
+    if (fb_root && (options_.cost_fn || options_.cardinality_fn) &&
+        (it != dp_.end() || !deadline_exceeded_)) {
+      RescoreTree64(*fb_root);
+    }
     res.truncated = true;
-    if (it != dp_.end() && (!fb_root || IsCheaper(*it->second, *fb_root))) {
+    if (it != dp_.end() && (!fb_root || !IsCheaper(*fb_root, *it->second))) {
       res.root = it->second;
       res.stage = JoinOrderStage::kExactDphyp;
     } else {
@@ -603,6 +611,135 @@ class RelDpHypSolver {
       res.stage = fb_stage;
     }
     return res;
+  }
+
+  // Rescores a fallback tree (built under IKKBZ/LinDP/CD-C GOO's internal
+  // log-cost model) bottom-up using `options_.cardinality_fn` and
+  // `options_.cost_fn` so `IsCheaper(*it->second, *fb_root)` and returned
+  // `root->cost` stay in consistent units.
+  void RescoreTree64(RelDpJoinNode& root) {
+    struct Frame {
+      RelDpJoinNode* node{nullptr};
+      bool expanded{false};
+    };
+    std::vector<Frame> stack{{&root, false}};
+    while (!stack.empty()) {
+      Frame& f = stack.back();
+      RelDpJoinNode* cur = f.node;
+      if (cur == nullptr) {
+        stack.pop_back();
+        continue;
+      }
+      if (cur->rel_idx >= 0 || !cur->left || !cur->right) {
+        if (cur->rel_idx >= 0 &&
+            static_cast<size_t>(cur->rel_idx) < graph_.base_rows.size()) {
+          cur->rows = detail::SanitizeRows(
+              graph_.base_rows[static_cast<size_t>(cur->rel_idx)]);
+          cur->log_rows = detail::SafeLog(cur->rows);
+        }
+        cur->cost = 0.0;
+        cur->log_cost = -std::numeric_limits<double>::infinity();
+        stack.pop_back();
+        continue;
+      }
+      if (!f.expanded) {
+        f.expanded = true;
+        stack.push_back({cur->right.get(), false});
+        stack.push_back({cur->left.get(), false});
+        continue;
+      }
+      stack.pop_back();
+      const RelDpJoinNode& lhs = *cur->left;
+      const RelDpJoinNode& rhs = *cur->right;
+      const uint64_t s1 = detail::RelBitSetToMask64(lhs.rels);
+      const uint64_t s2 = detail::RelBitSetToMask64(rhs.rels);
+      matched_edges_.clear();
+      seen_ecs_.clear();
+      double log_sel = 0.0;
+      for (const FastEdge& e : fast_edges_) {
+        const bool fwd = (e.left & s1) == e.left && (e.right & s2) == e.right;
+        const bool bwd = (e.left & s2) == e.left && (e.right & s1) == e.right;
+        if (!fwd && !bwd) {
+          continue;
+        }
+        if (bwd && !detail::IsCommutativeJoin(e.kind)) {
+          continue;
+        }
+        if (e.equiv_class >= 0) {
+          auto eit = std::find_if(
+              seen_ecs_.begin(), seen_ecs_.end(),
+              [&](const auto& kv) { return kv.first == e.equiv_class; });
+          if (eit == seen_ecs_.end()) {
+            seen_ecs_.emplace_back(e.equiv_class, e.log_sel);
+          } else {
+            eit->second = std::min(eit->second, e.log_sel);
+          }
+        } else {
+          log_sel += e.log_sel;
+        }
+        matched_edges_.push_back(e.orig_idx);
+      }
+      for (const auto& kv : seen_ecs_) {
+        log_sel += kv.second;
+      }
+      const bool is_cross = cur->is_cross || matched_edges_.empty();
+      double log_out = 0.0;
+      double out_rows = 1.0;
+      if (options_.cardinality_fn) {
+        const JoinCardinalityInput ci{
+            .lhs_rels = lhs.rels,
+            .rhs_rels = rhs.rels,
+            .lhs_rows = lhs.rows,
+            .rhs_rows = rhs.rows,
+            .kind = cur->kind,
+            .combined_selectivity =
+                is_cross ? 1.0 : std::clamp(detail::SafeExp(log_sel), 0.0, 1.0),
+            .edge_indices = matched_edges_,
+        };
+        out_rows = detail::SanitizeRows(options_.cardinality_fn(ci));
+        log_out = detail::SafeLog(out_rows);
+      } else if (is_cross) {
+        log_out = std::max(0.0, lhs.log_rows + rhs.log_rows);
+        out_rows = std::max(1.0, detail::SafeExp(log_out));
+      } else {
+        log_out = detail::EstimateJoinLogRows(lhs.log_rows, rhs.log_rows,
+                                              log_sel, cur->kind);
+        out_rows = std::max(1.0, detail::SafeExp(log_out));
+      }
+      double log_total = 0.0;
+      double total_cost = 0.0;
+      if (options_.cost_fn) {
+        const JoinCostInput ki{
+            .lhs_rows = lhs.rows,
+            .rhs_rows = rhs.rows,
+            .out_rows = out_rows,
+            .kind = cur->kind,
+            .is_cross = is_cross,
+            .lhs_rels = &lhs.rels,
+            .rhs_rels = &rhs.rels,
+        };
+        double local = options_.cost_fn(ki);
+        if (std::isnan(local) || local < 0.0) local = 0.0;
+        if (!std::isfinite(local)) local = std::numeric_limits<double>::max();
+        log_total =
+            detail::LogAddExp(detail::LogAddExp(lhs.log_cost, rhs.log_cost),
+                              detail::SafeLog(local));
+        const double sum = lhs.cost + rhs.cost + local;
+        total_cost =
+            std::isfinite(sum) ? sum : std::numeric_limits<double>::max();
+      } else {
+        const double log_local = detail::EstimateJoinLocalLogCost(
+            lhs.log_rows, rhs.log_rows, log_out,
+            /*apply_cross_penalty=*/is_cross);
+        log_total = detail::LogAddExp(
+            detail::LogAddExp(lhs.log_cost, rhs.log_cost), log_local);
+        total_cost = detail::SafeExp(log_total);
+      }
+      cur->rows = out_rows;
+      cur->log_rows = log_out;
+      cur->cost = total_cost;
+      cur->log_cost = log_total;
+    }
   }
 
   static void RemapDpNode(const std::shared_ptr<RelDpJoinNode>& root,
@@ -960,6 +1097,9 @@ class RelDpHypSolver {
                         const std::shared_ptr<RelDpJoinNode>& b) {
       auto cand = TryJoin64(la, lb, a, b);
       if (!cand) return;
+      if (options_.emit_pair_fn) {
+        options_.emit_pair_fn(cand);
+      }
       auto& slot = dp_[merged];
       if (!slot || IsCheaper(*cand, *slot)) {
         slot = std::move(cand);
