@@ -5358,7 +5358,7 @@ TEST(PipelineP3bTest, CompositeTupleFilterRejectsBeforePayloadMaterialization) {
     SqlEngine eng(*reopened);
     ResetRuntimeFilterPushdownTelemetry();
     FullScanIterator::ResetMaterializeTelemetry();
-    TlcsFile::ResetColumnAccessTelemetry();
+    TlcsFile::ResetColumnAccessTelemetryForTest();
     {
       TransactionContext rctx = reopened->BeginReadOnlyContext();
       ASSIGN_OR_ASSERT_FAIL(QueryResult, qr,
@@ -5398,7 +5398,7 @@ TEST(PipelineP3bTest, CompositeTupleFilterRejectsBeforePayloadMaterialization) {
     EXPECT_LT(mat_tel.materialized_varchar_bytes,
               static_cast<uint64_t>(kDim) * (kPayloadLen + 32U));
 
-    const auto tlcs_tel = TlcsFile::GetColumnAccessTelemetry();
+    const auto tlcs_tel = TlcsFile::GetColumnAccessTelemetryForTest();
     const auto& col2 = tlcs_tel.by_col[2];
     const auto& col3 = tlcs_tel.by_col[3];
     if (point_readable) {

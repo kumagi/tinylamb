@@ -332,10 +332,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
     // Aggregated counters for columns with index >= kTelemetryMaxColumns.
     ColumnAccessCounters overflow{};
   };
-  static void SetColumnAccessTelemetryEnabled(bool enabled) noexcept;
-  static void ResetColumnAccessTelemetry() noexcept;
+  static void SetColumnAccessTelemetryEnabledForTest(bool enabled) noexcept;
+  static void ResetColumnAccessTelemetryForTest() noexcept;
   [[nodiscard]] static ColumnAccessTelemetry
-  GetColumnAccessTelemetry() noexcept;
+  GetColumnAccessTelemetryForTest() noexcept;
   [[nodiscard]] static uint64_t ComputeMapOnlyCapForTest(
       uint64_t budget_limit, uint64_t effective_col_max,
       std::optional<uint64_t> env_limit) noexcept;

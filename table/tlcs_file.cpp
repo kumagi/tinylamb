@@ -3351,15 +3351,16 @@ uint64_t TlcsFile::DecodeCallsForTest() {
   g_tlcs_telemetry_enabled.store(true, std::memory_order_release);
   return g_tlcs_decode_calls.load(std::memory_order_acquire);
 }
-void TlcsFile::SetColumnAccessTelemetryEnabled(bool enabled) noexcept {
+void TlcsFile::SetColumnAccessTelemetryEnabledForTest(bool enabled) noexcept {
   g_tlcs_telemetry_enabled.store(enabled, std::memory_order_release);
 }
-void TlcsFile::ResetColumnAccessTelemetry() noexcept {
+void TlcsFile::ResetColumnAccessTelemetryForTest() noexcept {
   g_tlcs_telemetry_enabled.store(true, std::memory_order_release);
   std::scoped_lock lk(g_tlcs_col_access_mu);
   g_tlcs_col_access = ColumnAccessTelemetry{};
 }
-TlcsFile::ColumnAccessTelemetry TlcsFile::GetColumnAccessTelemetry() noexcept {
+TlcsFile::ColumnAccessTelemetry
+TlcsFile::GetColumnAccessTelemetryForTest() noexcept {
   std::scoped_lock lk(g_tlcs_col_access_mu);
   return g_tlcs_col_access;
 }

@@ -4076,7 +4076,7 @@ TEST(TlcsFileTest, ColdFirstSqlAggregateDoesNotTouchUnusedPayloadColumn) {
   budget.ResetPeaks();
   const size_t columnar_before = budget.ColumnarUsed();
   const size_t query_before = budget.QueryUsed();
-  TlcsFile::ResetColumnAccessTelemetry();
+  TlcsFile::ResetColumnAccessTelemetryForTest();
   FullScanIterator::ResetMaterializeTelemetry();
 
   {
@@ -4091,7 +4091,7 @@ TEST(TlcsFileTest, ColdFirstSqlAggregateDoesNotTouchUnusedPayloadColumn) {
     EXPECT_NEAR(rows[0][0].AsDouble(), expected_sum, 1e-6);
   }
 
-  const auto tlcs_tel = TlcsFile::GetColumnAccessTelemetry();
+  const auto tlcs_tel = TlcsFile::GetColumnAccessTelemetryForTest();
   // Positive control: the first cold SQL must actually read the used TLCS
   // columns `k` (col 0) and `v` (col 1), proving the TLCS path ran.
   EXPECT_GE(tlcs_tel.by_col[0].TotalAccesses(), 1U);
@@ -5650,11 +5650,13 @@ TEST(TlcsFileTest, TelemetryDisabledSkipsCountersAndStreamCacheEvictsLru) {
   // Per-query bytes are independent of optional global access telemetry.
   OocQueryMetrics query_metrics;
   OocQueryScope scope(&query_metrics);
-  TlcsFile::ResetColumnAccessTelemetry();
-  TlcsFile::SetColumnAccessTelemetryEnabled(false);
+  TlcsFile::ResetColumnAccessTelemetryForTest();
+  TlcsFile::SetColumnAccessTelemetryEnabledForTest(false);
   ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
       0, col0, sc, &blk, true, nullptr, {}, false, {}, true));
-  EXPECT_EQ(TlcsFile::GetColumnAccessTelemetry().by_col[0].TotalAccesses(), 0U);
+  EXPECT_EQ(
+      TlcsFile::GetColumnAccessTelemetryForTest().by_col[0].TotalAccesses(),
+      0U);
 
   EXPECT_EQ(query_metrics.Snapshot().decoded_bytes,
             blk.columns[0].int_cells.size() * sizeof(int64_t) +
@@ -5662,7 +5664,7 @@ TEST(TlcsFileTest, TelemetryDisabledSkipsCountersAndStreamCacheEvictsLru) {
   EXPECT_GT(query_metrics.Snapshot().decoded_bytes, 0U);
 
   // Re-enable telemetry and admit block 0 on its 2nd hit.
-  TlcsFile::ResetColumnAccessTelemetry();
+  TlcsFile::ResetColumnAccessTelemetryForTest();
   ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
       0, col0, sc, &blk, true, nullptr, {}, false, {}, true));
   EXPECT_GT(tlcs->StreamCacheBytesForTest(), 0U);
@@ -5680,10 +5682,12 @@ TEST(TlcsFileTest, TelemetryDisabledSkipsCountersAndStreamCacheEvictsLru) {
 
   // Third read of block 1 must be served directly from stream cache (0
   // decodes).
-  TlcsFile::ResetColumnAccessTelemetry();
+  TlcsFile::ResetColumnAccessTelemetryForTest();
   ASSERT_SUCCESS(tlcs->DecodeBlockColumnsWithOptions(
       1, col0, sc, &blk, true, nullptr, {}, false, {}, true));
-  EXPECT_EQ(TlcsFile::GetColumnAccessTelemetry().by_col[0].TotalAccesses(), 0U);
+  EXPECT_EQ(
+      TlcsFile::GetColumnAccessTelemetryForTest().by_col[0].TotalAccesses(),
+      0U);
   EXPECT_EQ(blk.Column(0).int_cells[0], 32768);
 
   std::unique_ptr<Database> cleanup_db = Database::Create(prefix).MoveValue();
