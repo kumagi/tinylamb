@@ -428,6 +428,13 @@ class PageManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   [[nodiscard]] size_t EvictedPageCount() const noexcept {
     return evicted_page_count_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] bool IsPageEvicted(page_id_t pid) const noexcept {
+    if (evicted_page_count_.load(std::memory_order_relaxed) == 0) {
+      return false;
+    }
+    std::scoped_lock lk(blocks_meta_mu_);
+    return evicted_pages_.Contains(pid);
+  }
   [[nodiscard]] size_t EvictedDirBytes() const noexcept {
     std::scoped_lock lk(blocks_meta_mu_);
     return evicted_pages_.Bytes();

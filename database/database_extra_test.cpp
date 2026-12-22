@@ -4632,7 +4632,7 @@ TEST_F(DatabaseExtraTest, StatsV8HeapRoundTripAndSubkeyLifecycle) {
         std::vector<Value> cells;
         cells.reserve(20);
         for (int c = 0; c < 20; ++c) {
-          const size_t len = (c == 0) ? 140U : 120U;
+          const size_t len = (c == 0) ? 280U : 120U;
           cells.emplace_back(
               std::string(len, static_cast<char>('a' + ((r + c) % 26))));
         }
