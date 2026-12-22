@@ -424,9 +424,10 @@ struct CompiledPlan {
     // a stale LayoutGeneration (docs/ir/74-lambir.md §4.12).
     struct CeFeedbackSpec {
       uint8_t root_op{0};
-      // Sorted/deduped by canon_rels[i], aligned 1:1 with phys_tables[i] so
-      // replay re-reads each table's current LayoutGeneration.
-      std::vector<std::string> canon_rels;
+      // Query-local alias and canonical physical table name, aligned 1:1 so
+      // replay re-reads each table's current LayoutGeneration and calls
+      // feedback::BuildCanonicalFeedbackKey.
+      std::vector<std::string> aliases;
       std::vector<std::string> phys_tables;
       // Already-rewritten non-const-true conjuncts (may hold ParameterSlots
       // rebound via frame->bind on replay; never mutated in place).
@@ -482,7 +483,7 @@ using CompiledPlanPtr = std::shared_ptr<const CompiledPlan>;
     }
     if (s.ce_feedback.has_value()) {
       const auto& fb = *s.ce_feedback;
-      for (const std::string& r : fb.canon_rels) {
+      for (const std::string& r : fb.aliases) {
         bytes += sizeof(std::string) + r.size();
       }
       for (const std::string& t : fb.phys_tables) {

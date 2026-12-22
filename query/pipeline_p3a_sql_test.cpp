@@ -1026,21 +1026,25 @@ TEST(PipelineRuntimeFactsSqlTest,
   ctx = db->BeginContext();
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tf, ctx.GetTable("fb_f"));
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, td, ctx.GetTable("fb_d"));
-  const std::vector<std::string> d_rels{"fb_d"};
-  const std::vector<std::string> f_rels{"fb_f"};
-  const uint64_t d_gen =
-      feedback::MixHash64(0, std::hash<uint64_t>{}(td->LayoutGeneration()));
-  const uint64_t f_gen =
-      feedback::MixHash64(0, std::hash<uint64_t>{}(tf->LayoutGeneration()));
-  const feedback::FeedbackKey d_key{
-      feedback::MakePlanFeedbackSignature(
-          static_cast<uint8_t>(cascades::LogicalOperator::kScan), d_rels,
-          "(fb_d.tag = 1)"),
-      d_gen};
-  const feedback::FeedbackKey f_key{
-      feedback::MakePlanFeedbackSignature(
-          static_cast<uint8_t>(cascades::LogicalOperator::kScan), f_rels, ""),
-      f_gen};
+  const std::vector<feedback::RelationInstance> d_inst{
+      {.alias = "fb_d",
+       .physical_table = "fb_d",
+       .layout_generation = td->LayoutGeneration()}};
+  const std::vector<feedback::RelationInstance> f_inst{
+      {.alias = "fb_f",
+       .physical_table = "fb_f",
+       .layout_generation = tf->LayoutGeneration()}};
+  const std::vector<Expression> d_preds{
+      BinaryExpressionExp(ColumnValueExp("fb_d.tag"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})))};
+  const auto d_key_opt = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(cascades::LogicalOperator::kScan), d_inst, d_preds);
+  const auto f_key_opt = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(cascades::LogicalOperator::kScan), f_inst, {});
+  ASSERT_TRUE(d_key_opt.has_value());
+  ASSERT_TRUE(f_key_opt.has_value());
+  const feedback::FeedbackKey d_key = *d_key_opt;
+  const feedback::FeedbackKey f_key = *f_key_opt;
 
   const auto explain_full_rows = exec_all(
       "EXPLAIN ANALYZE SELECT fb_f.id, fb_d.tag FROM fb_f "
@@ -1155,37 +1159,52 @@ TEST(PipelineRuntimeFactsSqlTest,
       "EXPLAIN SELECT ec_a.p FROM ec_a, ec_c WHERE ec_a.p + ec_c.q > 3"));
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("ec_a"));
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, ctx.GetTable("ec_c"));
-  const std::vector<std::string> a_rels{"ec_a"};
-  const std::vector<std::string> c_rels{"ec_c"};
-  const std::vector<std::string> ac_rels{"ec_a", "ec_c"};
-  const uint64_t a_gen =
-      feedback::MixHash64(0, std::hash<uint64_t>{}(ta->LayoutGeneration()));
-  const uint64_t c_gen =
-      feedback::MixHash64(0, std::hash<uint64_t>{}(tc->LayoutGeneration()));
-  const uint64_t ac_gen =
-      feedback::MixHash64(a_gen, std::hash<uint64_t>{}(tc->LayoutGeneration()));
-  const feedback::FeedbackKey a_key{
-      feedback::MakePlanFeedbackSignature(
-          static_cast<uint8_t>(cascades::LogicalOperator::kScan), a_rels, ""),
-      a_gen};
-  const feedback::FeedbackKey c_key{
-      feedback::MakePlanFeedbackSignature(
-          static_cast<uint8_t>(cascades::LogicalOperator::kScan), c_rels, ""),
-      c_gen};
-  const feedback::FeedbackKey ac_key{
-      feedback::MakePlanFeedbackSignature(
-          static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_rels,
-          "((ec_a.p + ec_c.q) > 3)"),
-      ac_gen};
-  const feedback::FeedbackKey ac_cross_key{
-      feedback::MakePlanFeedbackSignature(
-          static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_rels, ""),
-      ac_gen};
-  const feedback::FeedbackKey ac_eq_key{
-      feedback::MakePlanFeedbackSignature(
-          static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_rels,
-          "((ec_a.p + ec_c.q) > 3)\x1f(ec_a.x = ec_c.z)"),
-      ac_gen};
+  const std::vector<feedback::RelationInstance> a_inst{
+      {.alias = "ec_a",
+       .physical_table = "ec_a",
+       .layout_generation = ta->LayoutGeneration()}};
+  const std::vector<feedback::RelationInstance> c_inst{
+      {.alias = "ec_c",
+       .physical_table = "ec_c",
+       .layout_generation = tc->LayoutGeneration()}};
+  const std::vector<feedback::RelationInstance> ac_inst{
+      {.alias = "ec_a",
+       .physical_table = "ec_a",
+       .layout_generation = ta->LayoutGeneration()},
+      {.alias = "ec_c",
+       .physical_table = "ec_c",
+       .layout_generation = tc->LayoutGeneration()}};
+  const Expression sum_gt_3 = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("ec_a.p"), BinaryOperation::kAdd,
+                          ColumnValueExp("ec_c.q")),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{3})));
+  const Expression eq_xz =
+      BinaryExpressionExp(ColumnValueExp("ec_a.x"), BinaryOperation::kEquals,
+                          ColumnValueExp("ec_c.z"));
+  const std::vector<Expression> ac_preds{sum_gt_3};
+  const std::vector<Expression> ac_eq_preds{sum_gt_3, eq_xz};
+  const auto a_key_opt = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(cascades::LogicalOperator::kScan), a_inst, {});
+  const auto c_key_opt = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(cascades::LogicalOperator::kScan), c_inst, {});
+  const auto ac_key_opt = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_inst,
+      ac_preds);
+  const auto ac_cross_key_opt = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_inst, {});
+  const auto ac_eq_key_opt = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(cascades::LogicalOperator::kJoin), ac_inst,
+      ac_eq_preds);
+  ASSERT_TRUE(a_key_opt.has_value());
+  ASSERT_TRUE(c_key_opt.has_value());
+  ASSERT_TRUE(ac_key_opt.has_value());
+  ASSERT_TRUE(ac_cross_key_opt.has_value());
+  ASSERT_TRUE(ac_eq_key_opt.has_value());
+  const feedback::FeedbackKey a_key = *a_key_opt;
+  const feedback::FeedbackKey c_key = *c_key_opt;
+  const feedback::FeedbackKey ac_key = *ac_key_opt;
+  const feedback::FeedbackKey ac_cross_key = *ac_cross_key_opt;
+  const feedback::FeedbackKey ac_eq_key = *ac_eq_key_opt;
   const auto ac_obs = engine.CeFeedback().Peek(ac_key);
   const auto ac_cross_obs = engine.CeFeedback().Peek(ac_cross_key);
   // Drop entries referencing ec_b (including the 3-table root); only the

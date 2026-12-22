@@ -3905,66 +3905,38 @@ std::optional<double> LookupExternalCardinalityOverride(
   if (!has_scan && !has_join && sels.empty()) {
     return std::nullopt;
   }
-  std::vector<std::pair<std::string, uint64_t>> rel_gens;
-  rel_gens.reserve(mg.relations.size());
+  std::vector<feedback::RelationInstance> instances;
+  instances.reserve(mg.relations.size());
   for (const std::string& rel : mg.relations) {
     const auto tit = ctx.tables.find(rel);
     if (tit == ctx.tables.end() || tit->second == nullptr) {
       return std::nullopt;
     }
-    const std::string_view phys = tit->second->GetSchema().Name();
-    std::string canon =
-        IdentifierEquals(rel, phys) ? rel : (rel + "=" + std::string(phys));
-    rel_gens.emplace_back(std::move(canon), tit->second->LayoutGeneration());
+    instances.push_back(feedback::RelationInstance{
+        .alias = rel,
+        .physical_table = std::string(tit->second->GetSchema().Name()),
+        .layout_generation = tit->second->LayoutGeneration(),
+    });
   }
-  rg::sort(rel_gens, {}, &std::pair<std::string, uint64_t>::first);
-  const auto [uf, ul] =
-      rg::unique(rel_gens, {}, &std::pair<std::string, uint64_t>::first);
-  rel_gens.erase(uf, ul);
-  std::vector<std::string> canon_rels;
-  canon_rels.reserve(rel_gens.size());
-  uint64_t layout_hash = 0;
-  for (const auto& [cr, gen] : rel_gens) {
-    canon_rels.push_back(cr);
-    layout_hash = feedback::MixHash64(layout_hash, std::hash<uint64_t>{}(gen));
-  }
-  const auto format_preds = [](const std::vector<Expr>& preds) {
-    std::vector<std::string> conj_texts;
+  const auto lookup =
+      [&](LO op, const std::vector<Expr>& preds) -> std::optional<double> {
+    std::vector<Expr> conjs;
     for (const Expr& p : preds) {
       if (!p) {
         continue;
       }
       for (const Expr& c : SplitConjuncts(p)) {
-        if (!c) {
-          continue;
+        if (c) {
+          conjs.push_back(c);
         }
-        if (c->Type() == TT::kConstantValue && !ContainsParameterSlot(c)) {
-          const Value& v = c->AsConstantValue().GetValue();
-          if (!v.IsNull() && v.Truthy()) {
-            continue;
-          }
-        }
-        conj_texts.push_back(c->ToString());
       }
     }
-    rg::sort(conj_texts);
-    const auto [cf, cl] = rg::unique(conj_texts);
-    conj_texts.erase(cf, cl);
-    std::string pred_text;
-    for (size_t ci = 0; ci < conj_texts.size(); ++ci) {
-      if (ci > 0) {
-        pred_text.push_back('\x1f');
-      }
-      pred_text.append(conj_texts[ci]);
+    const auto key = feedback::BuildCanonicalFeedbackKey(
+        static_cast<uint8_t>(op), instances, conjs);
+    if (!key.has_value()) {
+      return std::nullopt;
     }
-    return pred_text;
-  };
-  const auto lookup =
-      [&](LO op, const std::string& pred_text) -> std::optional<double> {
-    const uint64_t sig = feedback::MakePlanFeedbackSignature(
-        static_cast<uint8_t>(op), canon_rels, pred_text);
-    if (const auto obs =
-            ctx.ce_feedback->Lookup(feedback::FeedbackKey{sig, layout_hash});
+    if (const auto obs = ctx.ce_feedback->Lookup(*key);
         obs.has_value() && std::isfinite(obs->observed_rows) &&
         obs->observed_rows >= 0.0) {
       return obs->observed_rows;
@@ -3972,33 +3944,44 @@ std::optional<double> LookupExternalCardinalityOverride(
     return std::nullopt;
   };
   if (has_scan) {
-    if (const auto hit = lookup(LO::kScan, format_preds({mg.filter}))) {
+    if (const auto hit = lookup(LO::kScan, {mg.filter})) {
       return hit;
     }
   }
   if (has_join) {
-    if (const auto hit = lookup(
-            LO::kJoin, format_preds(memo.ConjunctsWithin(mg.rel_bits)))) {
+    if (const auto hit = lookup(LO::kJoin, memo.ConjunctsWithin(mg.rel_bits))) {
       return hit;
     }
   }
   if (!sels.empty()) {
-    std::vector<std::string> sel_keys;
-    sel_keys.reserve(sels.size());
+    std::vector<std::pair<feedback::FeedbackKey, double>> sel_hits;
     for (const LE* se : sels) {
       std::vector<Expr> ps;
       if (se->predicate.has_value()) {
         ps.push_back(*se->predicate);
       }
-      sel_keys.push_back(format_preds(ps));
-    }
-    rg::sort(sel_keys);
-    const auto [sf, sl] = rg::unique(sel_keys);
-    sel_keys.erase(sf, sl);
-    for (const std::string& sk : sel_keys) {
-      if (const auto hit = lookup(LO::kSelection, sk)) {
-        return hit;
+      std::vector<Expr> conjs;
+      for (const Expr& p : ps) {
+        if (!p) continue;
+        for (const Expr& c : SplitConjuncts(p)) {
+          if (c) conjs.push_back(c);
+        }
       }
+      const auto key = feedback::BuildCanonicalFeedbackKey(
+          static_cast<uint8_t>(LO::kSelection), instances, conjs);
+      if (key.has_value()) {
+        if (const auto obs = ctx.ce_feedback->Lookup(*key);
+            obs.has_value() && std::isfinite(obs->observed_rows) &&
+            obs->observed_rows >= 0.0) {
+          sel_hits.emplace_back(*key, obs->observed_rows);
+        }
+      }
+    }
+    if (!sel_hits.empty()) {
+      rg::sort(sel_hits, [](const auto& a, const auto& b) {
+        return a.first.plan_signature < b.first.plan_signature;
+      });
+      return sel_hits.front().second;
     }
   }
   return std::nullopt;

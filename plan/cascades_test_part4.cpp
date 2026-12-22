@@ -5199,21 +5199,22 @@ TEST(CascadesTest, CardinalityOracleAndCeFeedbackAffectLocalCostAndExplain) {
   ASSERT_TRUE(with_oracle->plan->ExplainInfo().estimated_rows.has_value());
   EXPECT_DOUBLE_EQ(*with_oracle->plan->ExplainInfo().estimated_rows, 50000.0);
 
-  // CeFeedbackCache canonical key: aliased `it=Items`, MixHash64 layout_gen.
+  // CeFeedbackCache canonical key: aliased `it=Items` -> `items#0`.
   feedback::CeFeedbackCache cache;
-  const std::vector<std::string> canon_rels{"it=Items"};
-  const uint64_t lgen =
-      feedback::MixHash64(0, std::hash<uint64_t>{}(tbl->LayoutGeneration()));
-  const uint64_t scan_sig = feedback::MakePlanFeedbackSignature(
-      static_cast<uint8_t>(LogicalOperator::kScan), canon_rels, "");
-  cache.Record({.plan_signature = scan_sig, .layout_generation = lgen}, 10.0,
-               40000.0);
+  const std::vector<feedback::RelationInstance> single_inst{
+      {.alias = "it",
+       .physical_table = "Items",
+       .layout_generation = tbl->LayoutGeneration()}};
+  const auto scan_key = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), single_inst, {});
+  ASSERT_TRUE(scan_key.has_value());
+  cache.Record(*scan_key, 10.0, 40000.0);
   const Expression filt = EqExp("it.k", Value(int64_t{3}));
-  const uint64_t fscan_sig = feedback::MakePlanFeedbackSignature(
-      static_cast<uint8_t>(LogicalOperator::kScan), canon_rels,
-      filt->ToString());
-  cache.Record({.plan_signature = fscan_sig, .layout_generation = lgen}, 1.0,
-               1234.0);
+  const std::vector<Expression> filt_vec{filt};
+  const auto fscan_key = feedback::BuildCanonicalFeedbackKey(
+      static_cast<uint8_t>(LogicalOperator::kScan), single_inst, filt_vec);
+  ASSERT_TRUE(fscan_key.has_value());
+  cache.Record(*fscan_key, 1.0, 1234.0);
 
   RuleContext fb_rc = base_rc;
   fb_rc.ce_feedback = &cache;
@@ -5229,12 +5230,13 @@ TEST(CascadesTest, CardinalityOracleAndCeFeedbackAffectLocalCostAndExplain) {
   // kSelection hits CeFeedbackCache unless sample_barrier is set on the group.
   {
     const Expression spred = EqExp("it.v", Value(int64_t{5}));
-    const uint64_t ssig = feedback::MakePlanFeedbackSignature(
-        static_cast<uint8_t>(LogicalOperator::kSelection), canon_rels,
-        spred->ToString());
+    const std::vector<Expression> spred_vec{spred};
+    const auto skey = feedback::BuildCanonicalFeedbackKey(
+        static_cast<uint8_t>(LogicalOperator::kSelection), single_inst,
+        spred_vec);
+    ASSERT_TRUE(skey.has_value());
     feedback::CeFeedbackCache sel_cache;
-    sel_cache.Record({.plan_signature = ssig, .layout_generation = lgen}, 1.0,
-                     3210.0);
+    sel_cache.Record(*skey, 1.0, 3210.0);
     RuleContext src = base_rc;
     src.ce_feedback = &sel_cache;
     auto run_sel = [&](bool barrier) {
@@ -5264,19 +5266,22 @@ TEST(CascadesTest, CardinalityOracleAndCeFeedbackAffectLocalCostAndExplain) {
         ColumnValueExp("a.k"), BinaryOperation::kEquals, ColumnValueExp("b.k"));
     const Expression c2 = BinaryExpressionExp(
         ColumnValueExp("a.v"), BinaryOperation::kEquals, ColumnValueExp("b.v"));
-    std::vector<std::string> jpreds{c1->ToString(), c2->ToString()};
-    std::ranges::sort(jpreds);
-    const std::string joined = jpreds[0] + "\x1f" + jpreds[1];
-    const std::vector<std::string> jrels{"a=Items", "b=Items"};
-    uint64_t jgen = 0;
-    jgen = feedback::MixHash64(jgen,
-                               std::hash<uint64_t>{}(tbl->LayoutGeneration()));
-    jgen = feedback::MixHash64(jgen,
-                               std::hash<uint64_t>{}(tbl->LayoutGeneration()));
-    const uint64_t jsig = feedback::MakePlanFeedbackSignature(
-        static_cast<uint8_t>(LogicalOperator::kJoin), jrels, joined);
-    cache.Record({.plan_signature = jsig, .layout_generation = jgen}, 10.0,
-                 7777.0);
+    const std::vector<feedback::RelationInstance> jinst{
+        {.alias = "x",
+         .physical_table = "Items",
+         .layout_generation = tbl->LayoutGeneration()},
+        {.alias = "y",
+         .physical_table = "Items",
+         .layout_generation = tbl->LayoutGeneration()}};
+    const std::vector<Expression> jconjs{
+        BinaryExpressionExp(ColumnValueExp("y.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("x.k")),
+        BinaryExpressionExp(ColumnValueExp("x.v"), BinaryOperation::kEquals,
+                            ColumnValueExp("y.v"))};
+    const auto jkey = feedback::BuildCanonicalFeedbackKey(
+        static_cast<uint8_t>(LogicalOperator::kJoin), jinst, jconjs);
+    ASSERT_TRUE(jkey.has_value());
+    cache.Record(*jkey, 10.0, 7777.0);
     RuleContext jrc;
     jrc.transaction = &ctx;
     jrc.tables = {{"a", tbl}, {"b", tbl}};

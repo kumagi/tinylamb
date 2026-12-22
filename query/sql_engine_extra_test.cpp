@@ -4967,13 +4967,117 @@ TEST_F(SqlEngineExtraTest, CeFeedbackLruRefreshAndCanonicalSignature) {
   EXPECT_EQ(cache.Size(), 0U);
 
   // Relation-order independence and relation/predicate domain separation.
-  const std::vector<std::string> ab{"a", "b"};
-  const std::vector<std::string> ba{"b", "a"};
-  const std::vector<std::string> a_only{"a"};
-  EXPECT_EQ(feedback::MakePlanFeedbackSignature(1, ab, "a.x = b.x"),
-            feedback::MakePlanFeedbackSignature(1, ba, "a.x = b.x"));
-  EXPECT_NE(feedback::MakePlanFeedbackSignature(1, ab, ""),
-            feedback::MakePlanFeedbackSignature(1, a_only, "b"));
+  const std::vector<feedback::RelationInstance> ab{{"a", "a", 1},
+                                                   {"b", "b", 2}};
+  const std::vector<feedback::RelationInstance> ba{{"b", "b", 2},
+                                                   {"a", "a", 1}};
+  const std::vector<feedback::RelationInstance> a_only{{"a", "a", 1}};
+  const std::vector<Expression> join_eq{BinaryExpressionExp(
+      ColumnValueExp("a.x"), BinaryOperation::kEquals, ColumnValueExp("b.x"))};
+  EXPECT_EQ(feedback::BuildCanonicalFeedbackKey(1, ab, join_eq),
+            feedback::BuildCanonicalFeedbackKey(1, ba, join_eq));
+  EXPECT_NE(feedback::BuildCanonicalFeedbackKey(1, ab, {}),
+            feedback::BuildCanonicalFeedbackKey(1, a_only, join_eq));
+
+  // Alias canonicalization (phys#k), self-join safety, and typed value hashing.
+  const auto eq = [](const char* col, Value v) {
+    return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                               ConstantValueExp(std::move(v)));
+  };
+  const std::vector<feedback::RelationInstance> fg{{"f", "Fact", 10},
+                                                   {"d", "Dim", 20}};
+  const std::vector<feedback::RelationInstance> xy{{"x", "fact", 10},
+                                                   {"y", "dim", 20}};
+  const std::vector<Expression> fg_pred{
+      BinaryExpressionExp(ColumnValueExp("f.did"), BinaryOperation::kEquals,
+                          ColumnValueExp("d.id")),
+      eq("d.k", Value(int64_t{7}))};
+  const std::vector<Expression> xy_pred{
+      eq("y.k", Value(int64_t{7})),
+      BinaryExpressionExp(ColumnValueExp("y.id"), BinaryOperation::kEquals,
+                          ColumnValueExp("x.did"))};
+  EXPECT_EQ(feedback::BuildCanonicalFeedbackKey(2, fg, fg_pred),
+            feedback::BuildCanonicalFeedbackKey(2, xy, xy_pred));
+
+  // Self-join with swapped aliases matches; distinct predicate does not.
+  const std::vector<feedback::RelationInstance> sj1{{"d1", "date_dim", 5},
+                                                    {"d2", "date_dim", 5}};
+  const std::vector<feedback::RelationInstance> sj2{{"x2", "date_dim", 5},
+                                                    {"x1", "date_dim", 5}};
+  const std::vector<Expression> sj1_pred{eq("d1.yr", Value(int64_t{2001})),
+                                         eq("d2.yr", Value(int64_t{2002}))};
+  const std::vector<Expression> sj2_pred{eq("x1.yr", Value(int64_t{2001})),
+                                         eq("x2.yr", Value(int64_t{2002}))};
+  const std::vector<Expression> sj3_pred{eq("d1.yr", Value(int64_t{2001})),
+                                         eq("d2.yr", Value(int64_t{2003}))};
+  EXPECT_EQ(feedback::BuildCanonicalFeedbackKey(2, sj1, sj1_pred),
+            feedback::BuildCanonicalFeedbackKey(2, sj2, sj2_pred));
+  EXPECT_NE(feedback::BuildCanonicalFeedbackKey(2, sj1, sj1_pred),
+            feedback::BuildCanonicalFeedbackKey(2, sj1, sj3_pred));
+
+  // -0.0 matches +0.0; INT64 vs UINT64 vs DOUBLE vs STRING stay distinct;
+  // und:ci folds case while binary does not; NUMERIC scale is preserved.
+  const std::vector<feedback::RelationInstance> one{{"t", "T", 3}};
+  const auto key1 = [&](const char* col, Value v) {
+    const std::vector<Expression> ps{eq(col, std::move(v))};
+    return feedback::BuildCanonicalFeedbackKey(1, one, ps);
+  };
+  EXPECT_EQ(key1("t.f", Value(-0.0)), key1("t.f", Value(0.0)));
+  EXPECT_NE(key1("t.k", Value(int64_t{1})),
+            key1("t.k", Value(int64_t{1}).WithUnsigned()));
+  EXPECT_NE(key1("t.k", Value(int64_t{1})), key1("t.k", Value(1.0)));
+  const uint8_t ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  EXPECT_EQ(key1("t.s", Value("ABC").WithCollation(ci)),
+            key1("t.s", Value("abc").WithCollation(ci)));
+  EXPECT_NE(key1("t.s", Value("ABC")), key1("t.s", Value("abc")));
+  EXPECT_NE(key1("t.n", Value::Numeric(Numeric128::FromInt64(1, 1))),
+            key1("t.n", Value::Numeric(Numeric128::FromInt64(1, 2))));
+
+  // Optimizer-injected IS NOT NULL implied by a strict equality is stripped,
+  // while standalone IS NOT NULL stays distinct.
+  const std::vector<Expression> eq_only{eq("t.k", Value(int64_t{1}))};
+  const std::vector<Expression> eq_plus_nn{
+      eq("t.k", Value(int64_t{1})),
+      UnaryExpressionExp(ColumnValueExp("t.k"), UnaryOperation::kIsNotNull)};
+  const std::vector<Expression> nn_only{
+      UnaryExpressionExp(ColumnValueExp("t.k"), UnaryOperation::kIsNotNull)};
+  EXPECT_EQ(feedback::BuildCanonicalFeedbackKey(1, one, eq_only),
+            feedback::BuildCanonicalFeedbackKey(1, one, eq_plus_nn));
+  EXPECT_NE(feedback::BuildCanonicalFeedbackKey(1, one, {}),
+            feedback::BuildCanonicalFeedbackKey(1, one, nn_only));
+
+  // Default CeFeedbackCache capacity is 4096.
+  feedback::CeFeedbackCache default_cache;
+  for (uint64_t i = 0; i < 4200; ++i) {
+    default_cache.Record({i + 1, 1}, 1.0, 1.0);
+  }
+  EXPECT_EQ(default_cache.Size(), 4096U);
+}
+
+TEST_F(SqlEngineExtraTest,
+       ExplainJsonEmitsResourceIdAndRankingWindowNotPreserving) {
+  {
+    auto ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx, "CREATE TABLE ew_t (k INT64, v INT64)");
+    RunSql(engine_.get(), &ctx,
+           "INSERT INTO ew_t VALUES (1, 10), (2, 20), (3, 30), (4, 40)");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  auto ctx = database_->BeginReadOnlyContext();
+  const auto json_rows =
+      RunSql(engine_.get(), &ctx,
+             "EXPLAIN (ANALYZE, FORMAT JSON) SELECT k, "
+             "ROW_NUMBER() OVER (ORDER BY k) AS rn FROM ew_t QUALIFY rn <= 2");
+  ASSERT_FALSE(json_rows.empty());
+  const std::string json(json_rows[0][0].AsStringView());
+  EXPECT_NE(json.find("\"resource_id\":"), std::string::npos) << json;
+  EXPECT_NE(json.find("\"actual_rows\":2"), std::string::npos) << json;
+  const size_t scan_pos = json.find("\"operator\":\"FullScan\"");
+  ASSERT_NE(scan_pos, std::string::npos) << json;
+  EXPECT_NE(json.find("\"actual_rows\":4", scan_pos), std::string::npos)
+      << json;
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 }
 
 TEST_F(SqlEngineExtraTest, ExplainPipelinePrintsRealPipelineOnPlainSelect) {

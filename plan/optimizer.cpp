@@ -3968,7 +3968,7 @@ namespace {
 
 struct DphypCeConj {
   plan_ir::RelBitSet bits;
-  Str text;  // Non-empty only when ce_feedback is enabled and not const-true.
+  Expr expr;  // Non-null only when ce_feedback is enabled and not const-true.
   bool is_col_eq{false};
   bool has_measured{false};
   double sel{0.33};
@@ -3977,7 +3977,7 @@ struct DphypCeConj {
 
 struct DphypCeContext {
   std::vector<Str> idx_to_rel;
-  std::vector<Opt<std::pair<Str, uint64_t>>> idx_canon_gen;
+  std::vector<Opt<feedback::RelationInstance>> idx_instances;
   std::vector<DphypCeConj> conjs;
   std::function<Opt<double>(const Strs&)> cardinality_oracle;
   const feedback::CeFeedbackCache* ce_feedback{nullptr};
@@ -4006,17 +4006,17 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
     if (*bit >= ctx->idx_to_rel.size()) {
       ctx->idx_to_rel.resize(*bit + 1);
       if (want_fb) {
-        ctx->idx_canon_gen.resize(*bit + 1);
+        ctx->idx_instances.resize(*bit + 1);
       }
     }
     ctx->idx_to_rel[*bit] = rel;
     if (want_fb) {
       if (const auto tit = rctx.tables.find(rel);
           tit != rctx.tables.end() && tit->second != nullptr) {
-        const std::string_view phys = tit->second->GetSchema().Name();
-        Str canon = IdentifierEquals(rel, phys) ? rel : (rel + "=" + Str(phys));
-        ctx->idx_canon_gen[*bit] = std::pair<Str, uint64_t>{
-            std::move(canon), tit->second->LayoutGeneration()};
+        ctx->idx_instances[*bit] = feedback::RelationInstance{
+            .alias = rel,
+            .physical_table = Str(tit->second->GetSchema().Name()),
+            .layout_generation = tit->second->LayoutGeneration()};
       }
     }
   }
@@ -4168,7 +4168,7 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
           skip_text = !v.IsNull() && v.Truthy();
         }
         if (!skip_text) {
-          dc.text = part->ToString();
+          dc.expr = part;
         }
       }
       size_t ec_node = std::numeric_limits<size_t>::max();
@@ -4267,52 +4267,30 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
       }
     } else if (all_known && ctx->ce_feedback != nullptr && !ctx->has_samples &&
                in.kind == JoinKind::kInner && ctx->ce_feedback->Size() > 0) {
-      std::vector<std::pair<Str, uint64_t>> rel_gens;
-      rel_gens.reserve(all.PopCount());
+      std::vector<feedback::RelationInstance> instances;
+      instances.reserve(all.PopCount());
       bool all_tables = true;
       all.ForEachBit([&](size_t b) {
-        if (b >= ctx->idx_canon_gen.size() || !ctx->idx_canon_gen[b]) {
+        if (b >= ctx->idx_instances.size() || !ctx->idx_instances[b]) {
           all_tables = false;
           return;
         }
-        rel_gens.push_back(*ctx->idx_canon_gen[b]);
+        instances.push_back(*ctx->idx_instances[b]);
       });
       if (all_tables) {
-        rg::sort(rel_gens, {}, &std::pair<Str, uint64_t>::first);
-        const auto [uf, ul] =
-            rg::unique(rel_gens, {}, &std::pair<Str, uint64_t>::first);
-        rel_gens.erase(uf, ul);
-        Strs canon_rels;
-        canon_rels.reserve(rel_gens.size());
-        uint64_t layout_hash = 0;
-        for (const auto& [cr, gen] : rel_gens) {
-          canon_rels.push_back(cr);
-          layout_hash =
-              feedback::MixHash64(layout_hash, std::hash<uint64_t>{}(gen));
-        }
-        Strs conj_texts;
+        std::vector<Expr> conjs;
         for (const DphypCeConj& dc : ctx->conjs) {
-          if (!dc.text.empty() && dc.bits.IsSubsetOf(all)) {
-            conj_texts.push_back(dc.text);
+          if (dc.expr && dc.bits.IsSubsetOf(all)) {
+            conjs.push_back(dc.expr);
           }
         }
-        rg::sort(conj_texts);
-        const auto [cf, cl] = rg::unique(conj_texts);
-        conj_texts.erase(cf, cl);
-        Str pred_text;
-        for (size_t i = 0; i < conj_texts.size(); ++i) {
-          if (i > 0) {
-            pred_text.push_back('\x1f');
+        if (const auto key = feedback::BuildCanonicalFeedbackKey(
+                static_cast<uint8_t>(Op::kJoin), instances, conjs)) {
+          if (const auto obs = ctx->ce_feedback->Lookup(*key);
+              obs.has_value() && std::isfinite(obs->observed_rows) &&
+              obs->observed_rows >= 0.0) {
+            return obs->observed_rows;
           }
-          pred_text.append(conj_texts[i]);
-        }
-        const uint64_t sig = feedback::MakePlanFeedbackSignature(
-            static_cast<uint8_t>(Op::kJoin), canon_rels, pred_text);
-        if (const auto obs = ctx->ce_feedback->Lookup(
-                feedback::FeedbackKey{sig, layout_hash});
-            obs.has_value() && std::isfinite(obs->observed_rows) &&
-            obs->observed_rows >= 0.0) {
-          return obs->observed_rows;
         }
       }
     }

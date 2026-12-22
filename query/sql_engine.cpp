@@ -1156,13 +1156,8 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
   if (query.from_.empty()) {
     return nullopt;
   }
-  struct RelEntry {
-    string canon;
-    string phys;
-    uint64_t gen{0};
-  };
-  vector<RelEntry> rel_gens;
-  rel_gens.reserve(query.from_.size());
+  vector<feedback::RelationInstance> instances;
+  instances.reserve(query.from_.size());
   Schema in_sc;
   for (const string& rel : query.from_) {
     const auto ait = query.aliases_.find(rel);
@@ -1177,31 +1172,14 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
     }
     const Table& tbl = *tbl_or.Value();
     const string tbl_name(tbl.GetSchema().Name());
-    string canon =
-        IdentifierEquals(rel, tbl_name) ? rel : (rel + "=" + tbl_name);
-    rel_gens.push_back({std::move(canon), tbl_name, tbl.LayoutGeneration()});
+    instances.push_back(feedback::RelationInstance{
+        .alias = rel,
+        .physical_table = tbl_name,
+        .layout_generation = tbl.LayoutGeneration(),
+    });
     in_sc = in_sc + rd::QualifySchema(tbl.GetSchema(), rel);
   }
-  rg::sort(rel_gens,
-           [](const auto& a, const auto& b) { return a.canon < b.canon; });
-  rel_gens.erase(std::unique(rel_gens.begin(), rel_gens.end(),
-                             [](const auto& a, const auto& b) {
-                               return a.canon == b.canon;
-                             }),
-                 rel_gens.end());
-  vector<string> canon_rels;
-  vector<string> phys_tables;
-  canon_rels.reserve(rel_gens.size());
-  phys_tables.reserve(rel_gens.size());
-  uint64_t layout_hash = 0;
-  for (const auto& re : rel_gens) {
-    canon_rels.push_back(re.canon);
-    phys_tables.push_back(re.phys);
-    layout_hash =
-        feedback::MixHash64(layout_hash, std::hash<uint64_t>{}(re.gen));
-  }
 
-  string pred_text;
   vector<Expr> kept_conjuncts;
   bool slots_preserved = true;
   if (query.where_) {
@@ -1241,7 +1219,6 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
     if (!rewritten) {
       return nullopt;
     }
-    vector<string> parts;
     for (const Expr& c : SplitConjuncts(rewritten)) {
       if (!c) {
         continue;
@@ -1256,10 +1233,7 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
       if (c->TouchedColumns().empty()) {
         return nullopt;
       }
-      parts.push_back(c->ToString());
-      if (spec_out != nullptr) {
-        kept_conjuncts.push_back(c);
-      }
+      kept_conjuncts.push_back(c);
     }
     if (spec_out != nullptr) {
       auto collect_slots = [](const Expr& e, unordered_set<size_t>* out) {
@@ -1280,29 +1254,33 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
       // ParameterSlot was folded away into a fill-time literal.
       slots_preserved = (raw_slots == kept_slots);
     }
-    rg::sort(parts);
-    parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
-    for (size_t i = 0; i < parts.size(); ++i) {
-      if (i > 0) {
-        pred_text.push_back('\x1f');
-      }
-      pred_text += parts[i];
-    }
   }
   const uint8_t root_op = static_cast<uint8_t>(
-      canon_rels.size() == 1 ? cascades::LogicalOperator::kScan
-                             : cascades::LogicalOperator::kJoin);
-  const feedback::FeedbackKey key{
-      feedback::MakePlanFeedbackSignature(root_op, canon_rels, pred_text),
-      layout_hash};
+      instances.size() == 1 ? cascades::LogicalOperator::kScan
+                            : cascades::LogicalOperator::kJoin);
+  vector<string> canon_phys_tables;
+  const optional<feedback::FeedbackKey> key =
+      feedback::BuildCanonicalFeedbackKey(root_op, instances, kept_conjuncts,
+                                          &canon_phys_tables);
+  if (!key.has_value()) {
+    return nullopt;
+  }
   if (phys_tables_out != nullptr) {
-    *phys_tables_out = phys_tables;
+    *phys_tables_out = std::move(canon_phys_tables);
   }
   if (spec_out != nullptr && slots_preserved) {
+    vector<string> spec_aliases;
+    vector<string> spec_phys;
+    spec_aliases.reserve(instances.size());
+    spec_phys.reserve(instances.size());
+    for (const auto& inst : instances) {
+      spec_aliases.push_back(inst.alias);
+      spec_phys.push_back(inst.physical_table);
+    }
     *spec_out = CompiledPlan::SelectShape::CeFeedbackSpec{
         .root_op = root_op,
-        .canon_rels = std::move(canon_rels),
-        .phys_tables = std::move(phys_tables),
+        .aliases = std::move(spec_aliases),
+        .phys_tables = std::move(spec_phys),
         .conjuncts = std::move(kept_conjuncts),
         .estimated_rows = 0.0,
     };
@@ -1313,21 +1291,24 @@ optional<feedback::FeedbackKey> TryBuildCeFeedbackKey(
 optional<feedback::FeedbackKey> TryBuildReplayedCeFeedbackKey(
     const CompiledPlan::SelectShape::CeFeedbackSpec& spec, TxnCtx& ctx,
     const optional<LambExecutionFrame>& frame, size_t param_count) {
-  if (spec.canon_rels.empty() ||
-      spec.canon_rels.size() != spec.phys_tables.size()) {
+  if (spec.aliases.empty() || spec.aliases.size() != spec.phys_tables.size()) {
     return nullopt;
   }
-  uint64_t layout_hash = 0;
-  for (const string& phys : spec.phys_tables) {
-    auto tbl_or = ctx.GetTable(phys);
+  vector<feedback::RelationInstance> instances;
+  instances.reserve(spec.aliases.size());
+  for (size_t i = 0; i < spec.aliases.size(); ++i) {
+    auto tbl_or = ctx.GetTable(spec.phys_tables[i]);
     if (!tbl_or.HasValue() || !tbl_or.Value()) {
       return nullopt;
     }
-    layout_hash = feedback::MixHash64(
-        layout_hash, std::hash<uint64_t>{}(tbl_or.Value()->LayoutGeneration()));
+    instances.push_back(feedback::RelationInstance{
+        .alias = spec.aliases[i],
+        .physical_table = spec.phys_tables[i],
+        .layout_generation = tbl_or.Value()->LayoutGeneration(),
+    });
   }
-  vector<string> parts;
-  parts.reserve(spec.conjuncts.size());
+  vector<Expr> bound_conjuncts;
+  bound_conjuncts.reserve(spec.conjuncts.size());
   for (const Expr& c : spec.conjuncts) {
     if (!c) {
       return nullopt;
@@ -1352,20 +1333,10 @@ optional<feedback::FeedbackKey> TryBuildReplayedCeFeedbackKey(
     if (has_prepared) {
       return nullopt;
     }
-    parts.push_back(bound->ToString());
+    bound_conjuncts.push_back(bound);
   }
-  rg::sort(parts);
-  parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
-  string pred_text;
-  for (size_t i = 0; i < parts.size(); ++i) {
-    if (i > 0) {
-      pred_text.push_back('\x1f');
-    }
-    pred_text += parts[i];
-  }
-  return feedback::FeedbackKey{feedback::MakePlanFeedbackSignature(
-                                   spec.root_op, spec.canon_rels, pred_text),
-                               layout_hash};
+  return feedback::BuildCanonicalFeedbackKey(spec.root_op, instances,
+                                             bound_conjuncts);
 }
 
 struct CeFeedbackRelEntry {
@@ -1374,60 +1345,34 @@ struct CeFeedbackRelEntry {
   uint64_t layout_generation{0};
 };
 
-// Isolated key builder for intermediate RuntimeFacts targets; kept separate
-// from TryBuildCeFeedbackKey so swapping to BuildCanonicalFeedbackKey post-G1
-// is a single-function edit.
-feedback::FeedbackKey BuildCeFeedbackKeyFromParts(
+// Canonical key builder for intermediate RuntimeFacts targets; delegates to
+// BuildCanonicalFeedbackKey so intermediate observations match optimizer lookup
+// and root observations.
+optional<feedback::FeedbackKey> BuildCeFeedbackKeyFromParts(
     uint8_t op_tag, std::span<const CeFeedbackRelEntry> rels,
     std::span<const Expr> conjuncts, vector<string>* lower_tables_out) {
-  struct CanonRel {
-    string canon;
-    string phys;
-    uint64_t gen{0};
-  };
-  vector<CanonRel> sorted;
-  sorted.reserve(rels.size());
+  vector<feedback::RelationInstance> instances;
+  instances.reserve(rels.size());
   for (const CeFeedbackRelEntry& r : rels) {
-    string canon =
-        IdentifierEquals(r.alias, r.phys) ? r.alias : (r.alias + "=" + r.phys);
-    sorted.push_back({std::move(canon), r.phys, r.layout_generation});
+    instances.push_back(
+        feedback::RelationInstance{.alias = r.alias,
+                                   .physical_table = r.phys,
+                                   .layout_generation = r.layout_generation});
   }
-  rg::sort(sorted, {}, &CanonRel::canon);
-  sorted.erase(std::unique(sorted.begin(), sorted.end(),
-                           [](const CanonRel& a, const CanonRel& b) {
-                             return a.canon == b.canon;
-                           }),
-               sorted.end());
-  vector<string> canon_rels;
-  canon_rels.reserve(sorted.size());
-  uint64_t layout_hash = 0;
-  if (lower_tables_out != nullptr) lower_tables_out->clear();
-  for (const CanonRel& cr : sorted) {
-    canon_rels.push_back(cr.canon);
-    layout_hash =
-        feedback::MixHash64(layout_hash, std::hash<uint64_t>{}(cr.gen));
-    if (lower_tables_out != nullptr) {
-      string lower = AsciiToLower(cr.phys);
-      if (rg::find(*lower_tables_out, lower) == lower_tables_out->end()) {
-        lower_tables_out->push_back(std::move(lower));
-      }
+  vector<string> canon_phys;
+  auto key = feedback::BuildCanonicalFeedbackKey(op_tag, instances, conjuncts,
+                                                 &canon_phys);
+  if (!key.has_value()) {
+    return nullopt;
+  }
+  if (lower_tables_out != nullptr) {
+    lower_tables_out->clear();
+    lower_tables_out->reserve(canon_phys.size());
+    for (const string& t : canon_phys) {
+      lower_tables_out->push_back(AsciiToLower(t));
     }
   }
-  vector<string> parts;
-  parts.reserve(conjuncts.size());
-  for (const Expr& c : conjuncts) {
-    if (c) parts.push_back(c->ToString());
-  }
-  rg::sort(parts);
-  parts.erase(std::unique(parts.begin(), parts.end()), parts.end());
-  string pred_text;
-  for (size_t i = 0; i < parts.size(); ++i) {
-    if (i > 0) pred_text.push_back('\x1f');
-    pred_text += parts[i];
-  }
-  return feedback::FeedbackKey{
-      feedback::MakePlanFeedbackSignature(op_tag, canon_rels, pred_text),
-      layout_hash};
+  return key;
 }
 
 vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
@@ -1681,12 +1626,12 @@ vector<CeFeedbackNodeTarget> CollectIntermediateCeFeedbackTargets(
         sub_rels.size() == 1 ? cascades::LogicalOperator::kScan
                              : cascades::LogicalOperator::kJoin);
     vector<string> lower_tbls;
-    const feedback::FeedbackKey key =
+    const optional<feedback::FeedbackKey> key =
         BuildCeFeedbackKeyFromParts(op_tag, sub_rels, exp_exprs, &lower_tbls);
-    if (seen_keys.insert(key).second) {
+    if (key.has_value() && seen_keys.insert(*key).second) {
       targets.push_back(CeFeedbackNodeTarget{
           .resource_id = p.ResourceId(),
-          .key = key,
+          .key = *key,
           .estimated_rows = node_est_rows(p),
           .tables = std::move(lower_tbls),
       });
