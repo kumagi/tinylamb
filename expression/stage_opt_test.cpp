@@ -2122,5 +2122,20 @@ TEST(StageOptTest, E6InputColumnsAndTrailingDerivedFrameAndS1Diamond) {
   EXPECT_TRUE(clusters.gated_heavy_ids.empty());
 }
 
+TEST(StageOptTest, StageProgramRejectsDuplicateErrorBarrier) {
+  const LambScalar proj{{{Kind::kInput, 0}}};
+  const LambScalar* projs[] = {&proj};
+  StageProgram sp = StageProgram::Build(nullptr, projs);
+  ASSERT_TRUE(sp.Valid());
+  ASSERT_TRUE(sp.ValidFor(nullptr, projs));
+
+  StageProgram::Op extra = sp.ops.back();
+  extra.aux = static_cast<uint32_t>(StageProgram::BarrierMode::kPerLane);
+  sp.ops.push_back(extra);
+
+  EXPECT_FALSE(sp.Valid());
+  EXPECT_FALSE(sp.ValidFor(nullptr, projs));
+}
+
 }  // namespace
 }  // namespace tinylamb

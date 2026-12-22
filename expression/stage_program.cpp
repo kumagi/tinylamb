@@ -233,8 +233,8 @@ bool StageProgram::Valid() const noexcept {
           return false;
         break;
       case OpKind::kErrorBarrier:
-        if (op.domain_in != cur_domain || op.domain_out != cur_domain ||
-            op.scalar_id != 0 ||
+        if (saw_barrier || op.domain_in != cur_domain ||
+            op.domain_out != cur_domain || op.scalar_id != 0 ||
             (op.aux != static_cast<uint32_t>(BarrierMode::kPerLane) &&
              op.aux != static_cast<uint32_t>(BarrierMode::kPostLoop)))
           return false;
@@ -298,6 +298,7 @@ bool StageProgram::ValidFor(
 
   const uint32_t frame_base = filter != nullptr ? 1U : 0U;
   bool saw_filter = false;
+  bool any_post_loop = false;
   size_t proj_idx = 0;
   for (const Op& op : ops) {
     if (op.regime != ErrorRegime::kStrict) return false;
@@ -310,12 +311,15 @@ bool StageProgram::ValidFor(
           op.aux != RootCount(*projections[proj_idx]))
         return false;
       ++proj_idx;
+    } else if (op.kind == OpKind::kErrorBarrier &&
+               op.aux == static_cast<uint32_t>(BarrierMode::kPostLoop)) {
+      any_post_loop = true;
     }
   }
   if (saw_filter != (filter != nullptr) || proj_idx != projections.size())
     return false;
 
-  if (CanSinkErrors()) {
+  if (any_post_loop || CanSinkErrors()) {
     if (filter != nullptr && !filter->CanSinkErrors()) return false;
     for (const LambScalar* proj : projections)
       if (!proj->CanSinkErrors()) return false;
