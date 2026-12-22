@@ -2246,4 +2246,55 @@ TEST(PlanExtraTest, WindowPlanRankingLimitMetadataAndFingerprint) {
   EXPECT_NE(bounded.ToString().find("ranking_limit=3"), std::string::npos);
 }
 
+TEST(PlanExtraTest, IndexScanPointRangesMustBeStrictlyAscendingForOrder) {
+  const std::string db_name = "plan_extra_pts_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  TransactionContext ctx = db->BeginContext();
+  const Schema sc("t_pts", {Column("x", ValueType::kInt64),
+                            Column("y", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+  (void)tbl;
+  ASSERT_SUCCESS(db->CreateIndex(ctx, "t_pts", IndexSchema("idx_x", {0})));
+  ASSERT_SUCCESS(ctx.PreCommit());
+  TransactionContext rctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fresh, rctx.GetTable("t_pts"));
+  const Index& idx = fresh->GetIndex(0);
+  const TableStatistics stats(sc);
+  using KeyRange = std::pair<std::vector<Value>, std::vector<Value>>;
+  const std::vector<KeyRange> asc_pts = {
+      {{Value(int64_t{1})}, {Value(int64_t{1})}},
+      {{Value(int64_t{2})}, {Value(int64_t{2})}},
+      {{Value(int64_t{3})}, {Value(int64_t{3})}},
+  };
+  const std::vector<KeyRange> desc_pts = {
+      {{Value(int64_t{3})}, {Value(int64_t{3})}},
+      {{Value(int64_t{2})}, {Value(int64_t{2})}},
+      {{Value(int64_t{1})}, {Value(int64_t{1})}},
+  };
+  const std::vector<KeyRange> dup_pts = {
+      {{Value(int64_t{1})}, {Value(int64_t{1})}},
+      {{Value(int64_t{1})}, {Value(int64_t{1})}},
+  };
+  const std::vector<ColumnName> prov = {ColumnName("t_pts", "x")};
+  const std::vector<Expression> ord = {
+      ColumnValueExp(ColumnName("t_pts", "x"))};
+
+  const IndexScanPlan fwd(*fresh, idx, stats, asc_pts, /*ascending=*/true,
+                          nullptr, prov);
+  const IndexScanPlan rev(*fresh, idx, stats, asc_pts, /*ascending=*/false,
+                          nullptr, prov);
+  const IndexScanPlan bad_desc(*fresh, idx, stats, desc_pts,
+                               /*ascending=*/false, nullptr, prov);
+  const IndexScanPlan bad_dup(*fresh, idx, stats, dup_pts, /*ascending=*/true,
+                              nullptr, prov);
+
+  EXPECT_TRUE(fwd.IsOrderedBy(ord, {true}));
+  EXPECT_FALSE(fwd.IsOrderedBy(ord, {false}));
+  EXPECT_TRUE(rev.IsOrderedBy(ord, {false}));
+  EXPECT_FALSE(rev.IsOrderedBy(ord, {true}));
+  EXPECT_FALSE(bad_desc.IsOrderedBy(ord, {false}));
+  EXPECT_FALSE(bad_dup.IsOrderedBy(ord, {true}));
+}
+
 }  // namespace tinylamb

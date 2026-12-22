@@ -772,8 +772,22 @@ std::optional<std::vector<Vals>> DisjunctiveIndexPrefixes(const Expr& filter,
     common = pref.size();
     prefixes.push_back(std::move(pref));
   }
-  rg::sort(prefixes);
-  prefixes.erase(rg::unique(prefixes).begin(), prefixes.end());
+  const auto cmp_prefix = [](const Vals& a, const Vals& b) {
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+      if (const int c = CompareForOrderBy(a[i], b[i]); c != 0) {
+        return c;
+      }
+    }
+    return a.size() < b.size() ? -1 : (a.size() > b.size() ? 1 : 0);
+  };
+  rg::sort(prefixes,
+           [&](const Vals& a, const Vals& b) { return cmp_prefix(a, b) < 0; });
+  prefixes.erase(
+      rg::unique(prefixes, [&](const Vals& a,
+                               const Vals& b) { return cmp_prefix(a, b) == 0; })
+          .begin(),
+      prefixes.end());
   return prefixes.size() == disjs.size() ? std::optional(std::move(prefixes))
                                          : std::nullopt;
 }

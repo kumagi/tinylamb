@@ -62,6 +62,36 @@ bool AllUniquePts(const Index& idx, const std::vector<KeyRange>& rs) {
          });
 }
 
+int CompareKeyVec(const Vals& a, const Vals& b) {
+  const size_t n = std::min(a.size(), b.size());
+  for (size_t i = 0; i < n; ++i) {
+    if (const int c = CompareForOrderBy(a[i], b[i]); c != 0) {
+      return c;
+    }
+  }
+  return a.size() < b.size() ? -1 : (a.size() > b.size() ? 1 : 0);
+}
+
+bool PointRangesStrictlyAscending(const std::vector<KeyRange>& rs) {
+  if (rs.size() <= 1) {
+    return true;
+  }
+  const size_t key_len = rs.front().first.size();
+  if (key_len == 0) {
+    return false;
+  }
+  for (size_t i = 0; i < rs.size(); ++i) {
+    if (rs[i].first.size() != key_len || rs[i].second.size() != key_len ||
+        CompareKeyVec(rs[i].first, rs[i].second) > 0) {
+      return false;
+    }
+    if (i > 0 && CompareKeyVec(rs[i - 1].second, rs[i].first) >= 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool AffineCol(const Expr& e, const CN& tgt, int64_t* mult) {
   if (IsCol(e)) {
     if (mult != nullptr) {
@@ -703,7 +733,8 @@ bool IndexScanPlan::IsOrderedBy(const Exprs& expressions,
                           : 0;
   const size_t rem = expressions.size() - skip;
   return rem == 0 ||
-         (OrderMatches(provided_order_, ascending_, expressions, ascending,
+         (PointRangesStrictlyAscending(point_ranges_) &&
+          OrderMatches(provided_order_, ascending_, expressions, ascending,
                        nulls_first, skip, sc) &&
           DoubleKeyOrderIsSound() && VarCharKeyOrderIsSound(rem) &&
           rg::none_of(std::views::iota(size_t{0}, rem), [&](size_t i) {

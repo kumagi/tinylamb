@@ -57,6 +57,9 @@ class IndexScanPlan final : public PlanBase {
   // never a cap on visited rows: residual predicates can reject any prefix.
   [[nodiscard]] const auto& BeginKey() const { return begin_key_; }
   [[nodiscard]] const auto& EndKey() const { return end_key_; }
+  // Multi-range seek bounds stored in strictly ascending CompareForOrderBy
+  // order (regardless of IsAscending()); IndexScan reverses once when
+  // !IsAscending() so literal and rebound parameterized scans share one rule.
   [[nodiscard]] const auto& PointRanges() const { return point_ranges_; }
   [[nodiscard]] bool IsAscending() const { return ascending_; }
   [[nodiscard]] bool LockRows() const { return lock_rows_; }
