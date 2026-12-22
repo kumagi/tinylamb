@@ -6656,4 +6656,114 @@ TEST_F(SqlEngineExtraTest, SetOpUnifiesDeclaredTypedNullsAcrossBranches) {
   EXPECT_EQ(dbl_rows.size(), 3U);
 }
 
+TEST_F(SqlEngineExtraTest,
+       CteInOrderByGuardDmlSubqueryStatsSnapshotAndStalePspMetaErase) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  const ScopeExit cleanup([] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+  });
+
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup, "CREATE TABLE ci_a (id INT64, k INT64)");
+    RunSql(engine_.get(), &setup, "CREATE TABLE ci_b (k INT64, v INT64)");
+    RunSql(engine_.get(), &setup, "INSERT INTO ci_a VALUES (1, 10), (2, 20)");
+    RunSql(engine_.get(), &setup, "INSERT INTO ci_b VALUES (10, 1), (30, 2)");
+    RunSql(engine_.get(), &setup, "ANALYZE ci_a");
+    RunSql(engine_.get(), &setup, "ANALYZE ci_b");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  // 1. rewrite_cte_in_where must not silently drop invalid/throwing ORDER BY.
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    auto bad_col = engine_->Execute(
+        ro,
+        "WITH c AS (SELECT k, COUNT(*) AS cnt FROM ci_b GROUP BY k) "
+        "SELECT a.id FROM ci_a a JOIN c c2 ON a.k = c2.k "
+        "WHERE a.k IN (SELECT k FROM c ORDER BY no_such_col)");
+    if (bad_col.HasValue()) {
+      (void)bad_col.Value().Collect();
+      EXPECT_NE(bad_col.Value().GetStatus(), Status::kSuccess);
+    }
+    auto bad_ord = engine_->Execute(
+        ro,
+        "WITH c AS (SELECT k, COUNT(*) AS cnt FROM ci_b GROUP BY k) "
+        "SELECT a.id FROM ci_a a JOIN c c2 ON a.k = c2.k "
+        "WHERE a.k IN (SELECT k FROM c ORDER BY 99)");
+    if (bad_ord.HasValue()) {
+      (void)bad_ord.Value().Collect();
+      EXPECT_NE(bad_ord.Value().GetStatus(), Status::kSuccess);
+    }
+    const auto ok_rows =
+        RunSql(engine_.get(), &ro,
+               "WITH c AS (SELECT k, COUNT(*) AS cnt FROM ci_b GROUP BY k) "
+               "SELECT a.id FROM ci_a a JOIN c c2 ON a.k = c2.k "
+               "WHERE a.k IN (SELECT k FROM c ORDER BY k)");
+    EXPECT_EQ(ok_rows, (std::vector<Row>{Row({Value(int64_t{1})})}));
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+
+  // 2. DML with a decorrelatable subquery snapshots the subquery table's stats
+  // epoch before planning (even when absent from ctx.tables_) and invalidates
+  // when that subquery table is re-ANALYZEd.
+  const std::string del_sql =
+      "DELETE FROM ci_a WHERE EXISTS "
+      "(SELECT 1 FROM ci_b WHERE ci_b.k = ci_a.k AND ci_b.v = 999)";
+  {
+    TransactionContext d1 = database_->BeginContext();
+    (void)RunSql(engine_.get(), &d1, del_sql);
+    ASSERT_EQ(d1.PreCommit(), Status::kSuccess);
+  }
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  {
+    TransactionContext d2 = database_->BeginContext();
+    (void)RunSql(engine_.get(), &d2, del_sql);
+    ASSERT_EQ(d2.PreCommit(), Status::kSuccess);
+  }
+  const uint64_t replays_after_replay = PlanCacheStats().replays.load();
+  EXPECT_GT(replays_after_replay, replays_before);
+  {
+    TransactionContext an = database_->BeginContext();
+    RunSql(engine_.get(), &an, "ANALYZE ci_b");
+    ASSERT_EQ(an.PreCommit(), Status::kSuccess);
+  }
+  const uint64_t inv_before = PlanCacheStats().epoch_invalidations.load();
+  {
+    TransactionContext d3 = database_->BeginContext();
+    (void)RunSql(engine_.get(), &d3, del_sql);
+    ASSERT_EQ(d3.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_after_replay);
+  EXPECT_GT(PlanCacheStats().epoch_invalidations.load(), inv_before);
+
+  // 3. Stale PspTemplateMeta is erased on fill even when the new binding has
+  // no PSP bucket (non-sargable predicate k + 1 = 11 yields !psp_bucket).
+  const std::string psp_sql = "SELECT id FROM ci_a WHERE k + 1 = 11";
+  const SqlTemplate tpl = ExtractSqlTemplate(psp_sql);
+  ASSERT_TRUE(tpl.templatable);
+  const std::string meta_key =
+      PlanCacheKeyWithSettings(tpl.fingerprint, CurrentPlanOptToggleBits(),
+                               PlanMemorySettings::Current());
+  PspTemplateMeta stale;
+  stale.database = database_.get();
+  stale.catalog_instance_id = database_->CatalogInstanceId();
+  stale.schema_epoch = database_->SchemaEpoch();
+  // Empty table_stats_epochs passes ServeFromPlanCache's all_of check, while
+  // empty predicates makes ComputePspBucketKey return nullopt, sending the
+  // query straight to the fill path with !meta_valid.
+  ASSERT_FALSE(CurrentCompiledPlans().empty());
+  CurrentPspTemplates().Put(meta_key, std::move(stale));
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    EXPECT_EQ(RunSql(engine_.get(), &ro, psp_sql).size(), 1U);
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_EQ(CurrentPspTemplates().Find(meta_key), nullptr);
+}
+
 }  // namespace tinylamb

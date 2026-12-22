@@ -10729,6 +10729,27 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             sub_ok = false;
           }
         }
+        // derived_stmt drops sub.OrderBy() (no LIMIT/OFFSET), so only hoist
+        // when every ORDER BY term is inner-only, pure, non-throwing, and not
+        // an out-of-range integer ordinal (SelectList size is 1).
+        for (const auto& term : sub.OrderBy()) {
+          if (!sub_ok) {
+            break;
+          }
+          if (!term.expression || rd::ContainsQuery(term.expression) ||
+              !all_cols_inner(term.expression) ||
+              !SafeToReduceEvaluationCount(term.expression)) {
+            sub_ok = false;
+            break;
+          }
+          if (term.expression->Type() == TT::kConstantValue &&
+              !ContainsParameterSlot(term.expression) &&
+              AsConst(term.expression).type == VT::kInt64 &&
+              !AsConst(term.expression).IsNull() &&
+              AsConst(term.expression).value.int_value != 1) {
+            sub_ok = false;
+          }
+        }
         const Expr sel_col = sub.SelectList()[0].expression;
         optional<Column> rhs_col =
             sub_ok ? resolve_source_col(inner_rels, AsCol(sel_col)) : nullopt;
@@ -12697,18 +12718,20 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           store_thread_plan = false;
         }
       } else {
+        if (meta != nullptr) {
+          for (uint8_t b : meta->variant_buckets) {
+            ForgetThreadCompiledPlan(
+                PlanCacheKeyWithPspBucket(plan_cache_fingerprint_, b),
+                compiled->opt_bits, mem);
+          }
+          psp_reg.Erase(meta_key);
+          meta = nullptr;
+        }
         vector<PspPredicateInfo> psp_preds =
             ExtractPspPredicates(query, ctx, plan_cache_parameters_);
         psp_bucket =
             ComputePspBucketKey(ctx, psp_preds, plan_cache_parameters_);
         if (psp_bucket.has_value()) {
-          if (meta != nullptr) {
-            for (uint8_t b : meta->variant_buckets) {
-              ForgetThreadCompiledPlan(
-                  PlanCacheKeyWithPspBucket(plan_cache_fingerprint_, b),
-                  compiled->opt_bits, mem);
-            }
-          }
           PspTemplateMeta fresh;
           fresh.database = database_;
           fresh.catalog_instance_id = fill_catalog_id;

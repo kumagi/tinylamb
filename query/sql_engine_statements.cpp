@@ -61,6 +61,7 @@
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
 #include "query/sql_engine_internal.hpp"
+#include "query/sql_normalizer.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/interval.hpp"
@@ -1673,10 +1674,29 @@ ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
     }
   };
   const bool where_has_subq = ContainsQuery(where);
+  auto has_stats_epoch = [&](SV name) {
+    const Str lower = AsciiToLower(name);
+    return rg::any_of(fill_stats_epochs,
+                      [&](const auto& kv) { return kv.first == lower; });
+  };
   if (cache_ok && db != nullptr) {
     record_stats_epoch(table ? SV(table->GetSchema().Name()) : SV(tname));
     record_stats_epoch(tname);
     if (where_has_subq) {
+      std::unordered_map<Str, size_t> subq_tables;
+      select_rewrite_detail::VisitExpressionQueryNodes(
+          where, [&](const SelectStatement* q) {
+            if (q != nullptr) {
+              rd::CountStatementTables(*q, &subq_tables);
+            }
+          });
+      for (const auto& [st_name, _] : subq_tables) {
+        if (auto st_tbl = ctx.GetTable(st_name);
+            st_tbl.HasValue() && st_tbl.Value() != nullptr) {
+          record_stats_epoch(st_tbl.Value()->GetSchema().Name());
+          record_stats_epoch(st_name);
+        }
+      }
       for (const auto& [k, v] : ctx.tables_) {
         record_stats_epoch(v ? SV(v->GetSchema().Name()) : SV(k));
       }
@@ -1688,12 +1708,16 @@ ExecOr BuildDmlSource(Txn& ctx, const Database* db, const TablePtr& table,
   if (cache_ok && !plan->SearchIncomplete() && !plan->OrderIsMeasured() &&
       !plan->DependsOnClusteredOrder() && !plan->DependsOnSnapshotProof()) {
     auto slots = fp.empty() ? vector<Expr>{} : InstallPlanSlots(plan, params);
-    if (db->SchemaEpoch() == epoch) {
-      if (where_has_subq) {
-        for (const auto& [k, v] : ctx.tables_) {
-          record_stats_epoch(v ? SV(v->GetSchema().Name()) : SV(k));
-        }
-      }
+    // Refuse to cache if planning resolved a subquery table whose stats epoch
+    // was not already snapshotted before OptimizeDmlSource (closes the
+    // concurrent-ANALYZE window).
+    const bool subq_epochs_complete =
+        !where_has_subq || rg::all_of(ctx.tables_, [&](const auto& kv) {
+          const SV nm =
+              kv.second ? SV(kv.second->GetSchema().Name()) : SV(kv.first);
+          return has_stats_epoch(nm);
+        });
+    if (db->SchemaEpoch() == epoch && subq_epochs_complete) {
       rg::sort(fill_stats_epochs,
                [](const auto& a, const auto& b) { return a.first < b.first; });
       *cached = RememberSpecializedPlan(fp, epoch, params, kind, plan, table,
