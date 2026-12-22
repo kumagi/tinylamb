@@ -1549,12 +1549,13 @@ class OocWindowSink final : public PipelineSink {
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
+  [[nodiscard]] bool IsTileNative() const noexcept override { return true; }
   [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override {
     return size_t{256} << 10;
   }
   Status Init(PipelineContext* ctx, size_t worker_count) override;
-  Status Consume(PipelineContext* ctx, size_t worker_id,
-                 const DataChunk& input) override;
+  Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                     const TileView& input) override;
   Status Combine(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx) override;
   Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
@@ -1601,7 +1602,7 @@ class OocWindowSink final : public PipelineSink {
       const std::shared_ptr<std::atomic<bool>>& runtime_spilled);
   static Status ConsumeRankingTopKState(
       PipelineContext* ctx, const Schema& input_schema, size_t num_outputs,
-      const SpecGroup& grp, const DataChunk& input, bool always_spill,
+      const SpecGroup& grp, const TileView& input, bool always_spill,
       RankingTopKState* st, uint64_t* next_seq, uint64_t seq_step,
       size_t* buffered_bytes, size_t in_mem_budget,
       std::optional<QueryMemoryGrant::LocalBatchCache>* grant_cache,
@@ -1609,13 +1610,13 @@ class OocWindowSink final : public PipelineSink {
       const std::function<ExternalSorter*()>& get_sorter,
       const std::shared_ptr<std::atomic<bool>>& runtime_spilled,
       bool* worker_spilled);
-  Status ConsumeRankingTopK(PipelineContext* ctx, const DataChunk& input,
+  Status ConsumeRankingTopK(PipelineContext* ctx, const TileView& input,
                             bool always_spill);
   StatusOr<std::shared_ptr<PipelineSource>> FinalizeRankingTopK(
       PipelineContext* ctx);
   Status TransitionToOoc(PipelineContext* ctx);
   Status FlushCurrentStreamPartition(PipelineContext* ctx);
-  void MaterializeTuplesToRows();
+  [[nodiscard]] Status MaterializeTuplesToRows();
   StatusOr<std::shared_ptr<PipelineSource>> TryFinalizeTupleWindow(
       PipelineContext* ctx, bool* handled);
   Schema input_schema_;
