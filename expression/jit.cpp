@@ -767,6 +767,133 @@ SharedOrcJitEngine& SharedOrcJitEngine::Global() {
   }();
   return *instance;
 }
+struct SharedOrcJitEngine::CompilerPool {
+  static constexpr size_t kMaxPerTier = 4;
+  struct Entry {
+    // Declaration order matters: mpm/AMs reference pb and tm, so tm dies last.
+    std::unique_ptr<llvm::TargetMachine> tm;
+    std::unique_ptr<llvm::PassBuilder> pb;
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+    llvm::ModulePassManager mpm;
+    bool pipeline_ready{false};
+
+    bool EnsurePipeline(JitCompileTier tier) {
+      if (pipeline_ready) return true;
+      pb = std::make_unique<llvm::PassBuilder>(tm.get());
+      llvm::PassBuilder* pb_ptr = pb.get();
+      if (tier == JitCompileTier::kTierA) {
+        fam.registerPass([pb_ptr] { return pb_ptr->buildDefaultAAPipeline(); });
+      }
+      pb->registerModuleAnalyses(mam);
+      pb->registerCGSCCAnalyses(cgam);
+      pb->registerFunctionAnalyses(fam);
+      pb->registerLoopAnalyses(lam);
+      pb->crossRegisterProxies(lam, fam, cgam, mam);
+      if (tier != JitCompileTier::kTierB) {
+        const llvm::StringRef pipeline =
+            tier == JitCompileTier::kTierA ? kTierAPipeline : kTierDPipeline;
+        if (llvm::Error err = pb->parsePassPipeline(mpm, pipeline)) {
+          llvm::consumeError(std::move(err));
+          return false;
+        }
+      }
+      pipeline_ready = true;
+      return true;
+    }
+
+    void RunPipeline(JitCompileTier tier, llvm::Module& module) {
+      if (tier == JitCompileTier::kTierB) {
+        // LLVM's ModuleInlinerWrapperPass inside the default O2 pipeline is
+        // single-use (mutates/moves its internal CGSCCPassManager on run()),
+        // so construct a fresh MPM while reusing tm, pb, and registered AMs.
+        pb->buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2)
+            .run(module, mam);
+      } else {
+        mpm.run(module, mam);
+      }
+      ClearAnalyses();
+    }
+
+    void ClearAnalyses() {
+      // Clear cached IR results (retaining registered analysis passes) while
+      // the Module/LLVMContext are still alive so no ValueHandle dangles.
+      mam.clear();
+      cgam.clear();
+      fam.clear();
+      lam.clear();
+    }
+  };
+
+  static constexpr size_t CapFor(JitCompileTier tier) noexcept {
+    return tier == JitCompileTier::kTierD ? 1U : kMaxPerTier;
+  }
+
+  std::unique_ptr<Entry> Acquire(
+      JitCompileTier tier, const llvm::orc::JITTargetMachineBuilder& jtmb) {
+    const auto idx = static_cast<size_t>(tier);
+    {
+      std::scoped_lock lk(mu_);
+      auto& slot = idle_[idx];
+      if (slot.count > 0) {
+        return std::move(slot.items[--slot.count]);
+      }
+    }
+    llvm::orc::JITTargetMachineBuilder local_jtmb(jtmb);
+    if (tier == JitCompileTier::kTierD) {
+      SetCodeGenOptLevel(local_jtmb, tier);
+    }
+    auto machine = local_jtmb.createTargetMachine();
+    if (!OkOrConsume(machine)) return nullptr;
+    auto entry = std::make_unique<Entry>();
+    entry->tm = std::move(*machine);
+    return entry;
+  }
+
+  void Release(JitCompileTier tier, std::unique_ptr<Entry> entry) noexcept {
+    if (!entry || IsJitProcessExiting()) return;
+    const auto idx = static_cast<size_t>(tier);
+    const size_t cap = CapFor(tier);
+    {
+      std::scoped_lock lk(mu_);
+      auto& slot = idle_[idx];
+      if (slot.count < cap) {
+        slot.items[slot.count++] = std::move(entry);
+        return;
+      }
+    }
+    // `entry` is destroyed outside mu_.
+  }
+
+  void ClearIdle() noexcept {
+    std::array<std::array<std::unique_ptr<Entry>, kMaxPerTier>,
+               kJitCompileTierCount>
+        victims{};
+    {
+      std::unique_lock lk(mu_, std::try_to_lock);
+      if (!lk.owns_lock()) return;
+      for (size_t i = 0; i < kJitCompileTierCount; ++i) {
+        for (size_t j = 0; j < idle_[i].count; ++j) {
+          victims[i][j] = std::move(idle_[i].items[j]);
+        }
+        idle_[i].count = 0;
+      }
+    }
+  }
+
+ private:
+  struct TierSlot {
+    std::array<std::unique_ptr<Entry>, kMaxPerTier> items{};
+    size_t count{0};
+  };
+  alignas(64) std::mutex mu_;
+  std::array<TierSlot, kJitCompileTierCount> idle_{};
+};
+
+SharedOrcJitEngine::~SharedOrcJitEngine() = default;
+
 bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit);
 SharedOrcJitEngine::SharedOrcJitEngine() {
   static std::once_flag init_flag;
@@ -795,6 +922,18 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
   }
   jtmb_ =
       std::make_unique<llvm::orc::JITTargetMachineBuilder>(std::move(*target));
+  compiler_pool_ = std::make_unique<CompilerPool>();
+  {
+    auto seed = std::make_unique<CompilerPool::Entry>();
+    seed->tm = std::move(*tm);
+    compiler_pool_->Release(JitCompileTier::kTierB, std::move(seed));
+  }
+  JitCacheRegistry::Global().RegisterCache(
+      [pool = compiler_pool_.get()](size_t,
+                                    JitCacheRegistry::Mode mode) -> size_t {
+        if (mode == JitCacheRegistry::Mode::kReleaseCode) pool->ClearIdle();
+        return 0;
+      });
   jit_ = std::move(*jit);
 }
 std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
@@ -819,17 +958,17 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   if (static_cast<size_t>(tier) >= kJitCompileTierCount) {
     return nullptr;
   }
-  auto machine = [&] {
-    if (tier != JitCompileTier::kTierD) {
-      return jtmb_->createTargetMachine();
-    }
-    llvm::orc::JITTargetMachineBuilder diag_jtmb(*jtmb_);
-    SetCodeGenOptLevel(diag_jtmb, tier);
-    return diag_jtmb.createTargetMachine();
-  }();
-  if (!OkOrConsume(machine)) {
+  auto acquired = compiler_pool_->Acquire(tier, *jtmb_);
+  if (!acquired) {
     return nullptr;
   }
+  auto return_to_pool = [this, tier](CompilerPool::Entry* p) noexcept {
+    if (p != nullptr) {
+      compiler_pool_->Release(tier, std::unique_ptr<CompilerPool::Entry>(p));
+    }
+  };
+  std::unique_ptr<CompilerPool::Entry, decltype(return_to_pool)> compiler(
+      acquired.release(), return_to_pool);
   module->setDataLayout(data_layout_);
   module->setTargetTriple(jtmb_->getTargetTriple());
   for (auto& fn : *module) {
@@ -871,32 +1010,12 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   };
   dump_ir(".pre.ll");
   if (!g_disable_jit_opt_env.Get()) {
-    llvm::LoopAnalysisManager lam;
-    llvm::FunctionAnalysisManager fam;
-    llvm::CGSCCAnalysisManager cgam;
-    llvm::ModuleAnalysisManager mam;
-    llvm::PassBuilder pb(machine->get());
-    if (tier == JitCompileTier::kTierA) {
-      fam.registerPass([&] { return pb.buildDefaultAAPipeline(); });
+    if (!compiler->EnsurePipeline(tier)) {
+      // Discard a partially initialized entry instead of returning it.
+      std::unique_ptr<CompilerPool::Entry> discard(compiler.release());
+      return nullptr;
     }
-    pb.registerModuleAnalyses(mam);
-    pb.registerCGSCCAnalyses(cgam);
-    pb.registerFunctionAnalyses(fam);
-    pb.registerLoopAnalyses(lam);
-    pb.crossRegisterProxies(lam, fam, cgam, mam);
-    if (tier == JitCompileTier::kTierB) {
-      pb.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2)
-          .run(*module, mam);
-    } else {
-      llvm::ModulePassManager mpm;
-      const llvm::StringRef pipeline =
-          tier == JitCompileTier::kTierA ? kTierAPipeline : kTierDPipeline;
-      if (llvm::Error err = pb.parsePassPipeline(mpm, pipeline)) {
-        llvm::consumeError(std::move(err));
-        return nullptr;
-      }
-      mpm.run(*module, mam);
-    }
+    compiler->RunPipeline(tier, *module);
     if (llvm::verifyModule(*module, &llvm::errs())) return nullptr;
   }
   dump_ir(".ll");
@@ -919,12 +1038,14 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   {
     llvm::raw_svector_ostream obj_os(obj_vec);
     llvm::legacy::PassManager cg_pm;
-    if ((*machine)->addPassesToEmitFile(cg_pm, obj_os, nullptr,
-                                        llvm::CodeGenFileType::ObjectFile)) {
+    if (compiler->tm->addPassesToEmitFile(cg_pm, obj_os, nullptr,
+                                          llvm::CodeGenFileType::ObjectFile)) {
       return nullptr;
     }
     cg_pm.run(*module);
   }
+  // Return the pooled TargetMachine/PassManager before budget reclaim & link.
+  compiler.reset();
   if (obj_vec.empty()) {
     return nullptr;
   }

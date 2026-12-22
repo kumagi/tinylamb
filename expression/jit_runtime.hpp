@@ -476,9 +476,12 @@ class SharedOrcJitEngine {
   }
 
  private:
+  struct CompilerPool;
   SharedOrcJitEngine();
+  ~SharedOrcJitEngine();
   std::unique_ptr<llvm::orc::LLJIT> jit_;
   std::unique_ptr<llvm::orc::JITTargetMachineBuilder> jtmb_;
+  std::unique_ptr<CompilerPool> compiler_pool_;
   llvm::DataLayout data_layout_{""};
   std::string cpu_, features_;
   alignas(64) std::mutex link_mu_;
