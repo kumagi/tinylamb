@@ -3399,7 +3399,7 @@ Status ParallelTableScanSource::AppendLSTableBlockGather(
 std::span<const slot_t> ParallelTableScanSource::CompressedFilterColumns()
     const {
   const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
-  if (!predicate || !predicate->slot_count || HasRuntimeFilters()) return {};
+  if (!predicate || !predicate->slot_count) return {};
   return std::span(predicate->slots).first(predicate->slot_count);
 }
 
@@ -5009,14 +5009,35 @@ StatusOr<bool> ParallelTableScanSource::NextBatchLSTableFast(
         static_cast<size_t>(w.lstable_row_end - w.lstable_row_cursor);
     size_t direct_take = std::min({avail, remaining, chunk_cap});
     bool direct = false;
-    if (const auto cols = CompressedFilterColumns(); !cols.empty()) {
+    const bool has_double_rf = std::ranges::any_of(
+        runtime_filters_, [](const IntRuntimeFilterEntry& rf) {
+          return rf.type == ValueType::kDouble;
+        });
+    const bool can_packed_with_rf = varchar_runtime_filters_.empty() &&
+                                    composite_runtime_filters_.empty() &&
+                                    !has_double_rf;
+    if (const auto cols = CompressedFilterColumns();
+        !cols.empty() && can_packed_with_rf) {
       std::array<const LSTableColumnBlock*, kMaxJitCols> keys;
       for (size_t i = 0; i < cols.size(); ++i) keys[i] = &blk.columns[cols[i]];
       ASSIGN_OR_RETURN(bool, compressed,
                        TryFilterPackedColumns(
                            ctx, std::span(keys).first(cols.size()),
                            w.lstable_row_cursor, direct_take, &w.filter_sel));
-      direct = compressed;
+      if (compressed && !runtime_filters_.empty() && !w.filter_sel.empty()) {
+        // Apply INT64/DATE/TIME runtime filters to the packed-JIT survivors
+        // after row_filter_ so scan-filter error order is preserved.
+        bool rf_first = false;
+        direct = EvalLSTableBlockFilter(
+            blk, w.lstable_row_cursor, direct_take, output_schema_,
+            [this](slot_t c) noexcept { return TableColumnSlot(c); },
+            peek_compares_, base_peek_compare_count_, /*row_filter=*/nullptr,
+            runtime_filters_, /*exact_only=*/true,
+            /*apply_runtime_filters=*/true, /*apply_uncovered_peeks=*/false,
+            rf_first, &w.filter_sel);
+      } else {
+        direct = compressed;
+      }
     }
     if (!direct) {
       direct_take = std::min(avail, chunk_cap);

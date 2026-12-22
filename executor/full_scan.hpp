@@ -86,9 +86,15 @@ class FullScan : public ExecutorBase {
   mutable std::mutex state_mutex_;
   bool started_{false};
   // Owns the group so the iterator's raw pointer stays valid for its lifetime.
+  struct IntRuntimeFilterEntry {
+    std::shared_ptr<const RuntimeFilterGroup> group;
+    slot_t table_col{0};
+    ValueType type{ValueType::kNull};
+  };
   std::shared_ptr<const RuntimeFilterGroup> runtime_filter_;
   slot_t runtime_filter_column_{0};
-  std::vector<std::shared_ptr<const RuntimeFilterGroup>> extra_runtime_filters_;
+  ValueType runtime_filter_type_{ValueType::kNull};
+  std::vector<IntRuntimeFilterEntry> extra_runtime_filters_;
   std::vector<VarcharRuntimeFilterEntry> varchar_runtime_filters_;
   std::vector<CompositeRuntimeFilterEntry> composite_runtime_filters_;
   // Owned copy of the schema the projected iterator yields (the table schema

@@ -272,6 +272,14 @@ void FullScan::UseRowIterator() {
     TableScanOptions options;
     options.projection = projection_;
     iter_ = table_->BeginFullScan(*txn_, options);
+    if (runtime_filter_ != nullptr) {
+      iter_.SetRuntimeFilter(runtime_filter_.get(), runtime_filter_column_,
+                             runtime_filter_type_);
+    }
+    for (const auto& extra : extra_runtime_filters_) {
+      iter_.AddExtraRuntimeFilter(extra.group.get(), extra.table_col,
+                                  extra.type);
+    }
     typed_batch_scan_ = false;
   }
 }
@@ -321,17 +329,20 @@ bool FullScan::AttachRuntimeFilter(
       return false;
     }
     if (runtime_filter_ == nullptr) {
-      UseRowIterator();
+      // FullScanIterator::DecodeNextTypedBatch enforces INT64/DATE primary and
+      // extra runtime filters directly, so keep the typed batch scan active.
       runtime_filter_ = group;
       runtime_filter_column_ = table_column;
+      runtime_filter_type_ = type;
       iter_.SetRuntimeFilter(runtime_filter_.get(), runtime_filter_column_,
                              type);
     } else {
       if (extra_runtime_filters_.size() >= 7) {
         return false;
       }
-      extra_runtime_filters_.push_back(group);
-      iter_.AddExtraRuntimeFilter(extra_runtime_filters_.back().get(),
+      extra_runtime_filters_.push_back(IntRuntimeFilterEntry{
+          .group = group, .table_col = table_column, .type = type});
+      iter_.AddExtraRuntimeFilter(extra_runtime_filters_.back().group.get(),
                                   table_column, type);
     }
   }
