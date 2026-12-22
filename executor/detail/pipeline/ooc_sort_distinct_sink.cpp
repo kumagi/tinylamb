@@ -510,32 +510,39 @@ uint64_t HashCellForDistinct(const Value& v) {
              : std::hash<Value>()(v);
 }
 
-uint64_t HashRowKeyDirect(const Row& row, const SlotVec& key_cols) {
+uint64_t HashRowKeyDirect(const Row& row, const SlotVec& key_cols,
+                          size_t key_width = kMaxSize) {
   uint64_t h = kHashSeed;
   if (key_cols.empty()) {
-    for (const Value& v : row.values_) {
-      h = HashCombine64(h, HashCellForDistinct(v));
+    const size_t n = std::min(row.Count(), key_width);
+    for (size_t i = 0; i < n; ++i) {
+      h = HashCombine64(h, HashCellForDistinct(row[i]));
     }
     return h;
   }
   static const Value kNull;
   for (const slot_t c : key_cols) {
-    h = HashCombine64(h, HashCellForDistinct(c < row.Count() ? row[c] : kNull));
+    const bool valid = c < row.Count() && c < key_width;
+    h = HashCombine64(h, HashCellForDistinct(valid ? row[c] : kNull));
   }
   return h;
 }
 
-bool RowKeyDirectEqual(const Row& lhs, const Row& rhs,
-                       const SlotVec& key_cols) {
+bool RowKeyDirectEqual(const Row& lhs, const Row& rhs, const SlotVec& key_cols,
+                       size_t key_width = kMaxSize) {
   if (key_cols.empty()) {
-    return lhs.Count() == rhs.Count() &&
-           std::equal(lhs.values_.begin(), lhs.values_.end(),
+    const size_t ln = std::min(lhs.Count(), key_width);
+    const size_t rn = std::min(rhs.Count(), key_width);
+    return ln == rn &&
+           std::equal(lhs.values_.begin(),
+                      lhs.values_.begin() + static_cast<std::ptrdiff_t>(ln),
                       rhs.values_.begin(), DistinctCellEqual);
   }
   static const Value kNull;
   return std::ranges::all_of(key_cols, [&](slot_t c) {
-    return DistinctCellEqual(c < lhs.Count() ? lhs[c] : kNull,
-                             c < rhs.Count() ? rhs[c] : kNull);
+    const bool lv = c < lhs.Count() && c < key_width;
+    const bool rv = c < rhs.Count() && c < key_width;
+    return DistinctCellEqual(lv ? lhs[c] : kNull, rv ? rhs[c] : kNull);
   });
 }
 
@@ -585,19 +592,25 @@ StatusOr<Row> ExtractDistinctKey(const Row& row, const DistinctKeySpec& spec,
 }
 
 template <typename EqFn>
-bool DistinctFlatContains(const FlatIndex& index, uint64_t hash, EqFn&& eq) {
+std::optional<uint32_t> DistinctFlatFind(const FlatIndex& index, uint64_t hash,
+                                         EqFn&& eq) {
   if (index.slots.empty()) {
-    return false;
+    return std::nullopt;
   }
   const size_t mask = index.slots.size() - 1;
   for (size_t pos = static_cast<size_t>(hash) & mask;
        index.slots[pos] != FlatIndex::kEmpty; pos = (pos + 1) & mask) {
     const uint32_t idx = index.slots[pos];
     if (index.row_hashes[idx] == hash && eq(idx)) {
-      return true;
+      return idx;
     }
   }
-  return false;
+  return std::nullopt;
+}
+
+template <typename EqFn>
+bool DistinctFlatContains(const FlatIndex& index, uint64_t hash, EqFn&& eq) {
+  return DistinctFlatFind(index, hash, std::forward<EqFn>(eq)).has_value();
 }
 
 size_t FindEmptySlot(const std::vector<uint32_t>& slots,
@@ -612,43 +625,20 @@ size_t FindEmptySlot(const std::vector<uint32_t>& slots,
 
 enum class DistinctInsertOutcome : uint8_t { kDuplicate, kInserted, kOverflow };
 
-StatusOr<DistinctInsertOutcome> TryInsertDistinctRow(
+StatusOr<DistinctInsertOutcome> InsertNewDistinctRow(
     FlatIndex* index, std::vector<Row>* rows, Row* row,
-    const DistinctKeySpec& spec, size_t strip_width, size_t budget,
-    OptCache* opt_cache, size_t* mem_bytes) {
-  std::optional<Row> ckey;
-  uint64_t hash = 0;
-  if (!spec.exprs.empty()) {
-    ASSIGN_OR_RETURN(Row, key, ExtractDistinctKey(*row, spec, false, false));
-    hash = HashCanonicalRow(key);
-    if (DistinctFlatContains(*index, hash, [&](uint32_t i) {
-          return relational_detail::GroupKeyEqual{}(key,
-                                                    index->computed_keys[i]);
-        })) {
-      return DistinctInsertOutcome::kDuplicate;
-    }
-    ckey.emplace(std::move(key));
-  } else {
-    hash = HashRowKeyDirect(*row, spec.cols);
-    if (DistinctFlatContains(*index, hash, [&](uint32_t i) {
-          return RowKeyDirectEqual(*row, (*rows)[i], spec.cols);
-        })) {
-      return DistinctInsertOutcome::kDuplicate;
-    }
-  }
-  if (row->Count() > strip_width) {
-    row->values_.resize(strip_width);
-  }
+    std::optional<Row>* ckey, uint64_t hash, size_t budget, OptCache* opt_cache,
+    size_t* mem_bytes) {
   const size_t cur_cap = index->slots.size();
   const size_t new_cap =
       (cur_cap == 0 || (rows->size() + 1) * 10 >= cur_cap * 7)
           ? std::max<size_t>(16, cur_cap * 2)
           : cur_cap;
-  const bool track_key = ckey.has_value();
+  const bool track_key = ckey != nullptr && ckey->has_value();
   const size_t add = EstimateRowMemoryBytes(*row) +
                      ((new_cap - cur_cap) * sizeof(uint32_t)) +
                      VecGrowthBytes(*rows) + VecGrowthBytes(index->row_hashes) +
-                     (track_key ? EstimateRowMemoryBytes(*ckey) +
+                     (track_key ? EstimateRowMemoryBytes(**ckey) +
                                       VecGrowthBytes(index->computed_keys)
                                 : 0);
   BatchCache* cache =
@@ -679,7 +669,7 @@ StatusOr<DistinctInsertOutcome> TryInsertDistinctRow(
         ReserveGeometric(index->row_hashes, 1);
         if (track_key) {
           ReserveGeometric(index->computed_keys, 1);
-          index->computed_keys.push_back(std::move(*ckey));
+          index->computed_keys.push_back(std::move(**ckey));
         }
         rows->push_back(std::move(*row));
         index->row_hashes.push_back(hash);
@@ -700,6 +690,37 @@ StatusOr<DistinctInsertOutcome> TryInsertDistinctRow(
       "distinct in-memory buffer is too large"));
   *mem_bytes += add;
   return DistinctInsertOutcome::kInserted;
+}
+
+StatusOr<DistinctInsertOutcome> TryInsertDistinctRow(
+    FlatIndex* index, std::vector<Row>* rows, Row* row,
+    const DistinctKeySpec& spec, size_t strip_width, size_t budget,
+    OptCache* opt_cache, size_t* mem_bytes) {
+  std::optional<Row> ckey;
+  uint64_t hash = 0;
+  if (!spec.exprs.empty()) {
+    ASSIGN_OR_RETURN(Row, key, ExtractDistinctKey(*row, spec, false, false));
+    hash = HashCanonicalRow(key);
+    if (DistinctFlatContains(*index, hash, [&](uint32_t i) {
+          return relational_detail::GroupKeyEqual{}(key,
+                                                    index->computed_keys[i]);
+        })) {
+      return DistinctInsertOutcome::kDuplicate;
+    }
+    ckey.emplace(std::move(key));
+  } else {
+    hash = HashRowKeyDirect(*row, spec.cols);
+    if (DistinctFlatContains(*index, hash, [&](uint32_t i) {
+          return RowKeyDirectEqual(*row, (*rows)[i], spec.cols);
+        })) {
+      return DistinctInsertOutcome::kDuplicate;
+    }
+  }
+  if (row->Count() > strip_width) {
+    row->values_.resize(strip_width);
+  }
+  return InsertNewDistinctRow(index, rows, row, &ckey, hash, budget, opt_cache,
+                              mem_bytes);
 }
 
 class DistinctOutputSource final : public PipelineSource {
@@ -857,6 +878,107 @@ class DistinctOutputSource final : public PipelineSource {
     return false;
   }
 
+  // R8b: Reduce an ordered DISTINCT ON leaf via a grant-billed per-key Top1
+  // (minimum seq) hash table instead of sorting every duplicate row. Always
+  // evaluates ExtractKey(r) and CheckOrderSequence(r) on every row to preserve
+  // the trailing-row error contract, and excludes the trailing seq column from
+  // key hashing/equality when key_cols_ is empty. Falls back to BuildSkewSorter
+  // on overflow, skew leaves, or always-spill mode.
+  StatusOr<bool> TryReduceOrderedLeafHash(PipelineContext* ctx,
+                                          const PartitionLeaf& leaf,
+                                          size_t open_budget,
+                                          ExternalSorter* order_sorter) {
+    if (leaf.skew_fallback || AlwaysSpill()) {
+      return false;
+    }
+    OptCache cache;
+    if (grant_ != nullptr) {
+      cache.emplace(grant_,
+                    ComputeOocGrantRefillBytes(open_budget, kMinWorkerBudget));
+    }
+    FlatIndex seen;
+    std::vector<Row> unique;
+    size_t mem_used = 0;
+    ScopeExit cleanup(
+        [&]() { ClearDistinctMem(seen, unique, mem_used, cache); });
+    bool overflowed = false;
+    size_t iter = 0;
+    const size_t strip_w = payload_width_ + 1;
+    const bool has_exprs = !distinct_on_exprs_.empty();
+    RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+        store_, leaf, [&](Row&& r) -> Status {
+          if (overflowed) {
+            return Status::kSuccess;
+          }
+          RETURN_IF_FAIL(PollCancel(ctx, iter));
+          RETURN_IF_FAIL(CheckOrderSequence(r));
+          const int64_t new_seq = r[payload_width_].value.int_value;
+          std::optional<Row> ckey;
+          uint64_t hash = 0;
+          std::optional<uint32_t> existing;
+          if (has_exprs) {
+            ASSIGN_OR_RETURN(Row, key, ExtractKey(r));
+            hash = HashCanonicalRow(key);
+            existing = DistinctFlatFind(seen, hash, [&](uint32_t i) {
+              return relational_detail::GroupKeyEqual{}(key,
+                                                        seen.computed_keys[i]);
+            });
+            if (!existing.has_value()) {
+              ckey.emplace(std::move(key));
+            }
+          } else {
+            hash = HashRowKeyDirect(r, key_cols_, payload_width_);
+            existing = DistinctFlatFind(seen, hash, [&](uint32_t i) {
+              return RowKeyDirectEqual(r, unique[i], key_cols_, payload_width_);
+            });
+          }
+          if (r.Count() > strip_w) {
+            r.values_.resize(strip_w);
+          }
+          if (existing.has_value()) {
+            const uint32_t idx = *existing;
+            const int64_t old_seq = unique[idx][payload_width_].value.int_value;
+            if (new_seq < old_seq) {
+              const size_t new_bytes = EstimateRowMemoryBytes(r);
+              const size_t old_bytes = EstimateRowMemoryBytes(unique[idx]);
+              if (new_bytes > old_bytes) {
+                const size_t delta = new_bytes - old_bytes;
+                if (WillAddExceed(mem_used, delta, open_budget) ||
+                    (cache.has_value() && !cache->Reserve(delta))) {
+                  overflowed = true;
+                  return Status::kSuccess;
+                }
+                mem_used += delta;
+              }
+              unique[idx] = std::move(r);
+              if (old_bytes > new_bytes) {
+                const size_t saved = old_bytes - new_bytes;
+                mem_used = mem_used >= saved ? mem_used - saved : 0;
+                if (cache.has_value()) {
+                  cache->Release(saved);
+                }
+              }
+            }
+            return Status::kSuccess;
+          }
+          ASSIGN_OR_RETURN(
+              DistinctInsertOutcome, res,
+              InsertNewDistinctRow(&seen, &unique, &r, &ckey, hash, open_budget,
+                                   &cache, &mem_used));
+          overflowed = res == DistinctInsertOutcome::kOverflow;
+          return Status::kSuccess;
+        }));
+    if (overflowed) {
+      return false;
+    }
+    seen.Reset();
+    for (Row& winner : unique) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
+      RETURN_IF_FAIL(order_sorter->AddRow(std::move(winner)));
+    }
+    return true;
+  }
+
   Status OpenOrdered(PipelineContext* ctx) {
     const size_t open_budget =
         std::max<size_t>(kMinWorkerBudget, budget_bytes_ / 2);
@@ -869,17 +991,23 @@ class DistinctOutputSource final : public PipelineSource {
         std::move(order_keys), std::nullopt, true));
     for (size_t li = 0; li < leaves_.leaves.size(); ++li) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
-      ASSIGN_OR_RETURN(SorterPtr, sk,
-                       BuildSkewSorter(ctx, leaves_.leaves[li], open_budget));
-      Row prev_key;
-      bool have_prev = false;
-      RETURN_IF_FAIL(DrainUniqueSorted(
-                         ctx, sk.get(), kMaxSize, true, &prev_key, &have_prev,
-                         [&](Row&& row) {
-                           row.values_.resize(payload_width_ + 1);
-                           return order_sorter->AddRow(std::move(row));
-                         })
-                         .GetStatus());
+      ASSIGN_OR_RETURN(
+          bool, reduced_in_mem,
+          TryReduceOrderedLeafHash(ctx, leaves_.leaves[li], open_budget,
+                                   order_sorter.get()));
+      if (!reduced_in_mem) {
+        ASSIGN_OR_RETURN(SorterPtr, sk,
+                         BuildSkewSorter(ctx, leaves_.leaves[li], open_budget));
+        Row prev_key;
+        bool have_prev = false;
+        RETURN_IF_FAIL(DrainUniqueSorted(
+                           ctx, sk.get(), kMaxSize, true, &prev_key, &have_prev,
+                           [&](Row&& row) {
+                             row.values_.resize(payload_width_ + 1);
+                             return order_sorter->AddRow(std::move(row));
+                           })
+                           .GetStatus());
+      }
       leaves_.DropLeaf(li);
     }
     RETURN_IF_FAIL(order_sorter->Finish());

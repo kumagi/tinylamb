@@ -14781,5 +14781,204 @@ TEST(PipelineP3bTest, SharedSnapshotScanBoundsQueueFallsBackAndDetaches) {
   }
 }
 
+TEST(PipelineP3bTest,
+     DistinctOnToTop1OrderedLeafPreservesFirstSeenNullsAndErrors) {
+  auto db_or = Database::Create("r8b_distinct_top1_" + RandomString());
+  ASSERT_EQ(db_or.GetStatus(), Status::kSuccess);
+  auto db = db_or.MoveValue();
+
+  auto expect_same_bits = [](const Value& actual, const Value& expected) {
+    if (expected.IsNull()) {
+      EXPECT_TRUE(actual.IsNull());
+      return;
+    }
+    EXPECT_EQ(actual.type, expected.type);
+    if (expected.type == ValueType::kDouble) {
+      if (std::isnan(expected.AsDouble())) {
+        EXPECT_TRUE(std::isnan(actual.AsDouble()));
+      } else {
+        EXPECT_EQ(actual.AsDouble(), expected.AsDouble());
+      }
+      return;
+    }
+    EXPECT_EQ(actual, expected);
+  };
+
+  // 1. Spilled ordered DISTINCT ON with NULL, -0.0/+0.0, NaN, and und:ci keys:
+  //    always_spill=false exercises TryReduceOrderedLeafHash and must match
+  //    always_spill=true (BuildSkewSorter fallback) in winner row & order.
+  {
+    const Schema s(
+        "r8b",
+        {Column("kd", ValueType::kDouble), Column("ks", ValueType::kVarChar),
+         Column("id", ValueType::kInt64), Column("pad", ValueType::kVarChar)});
+    const uint8_t ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+    const std::string pad(4000, 'p');
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<Row> rows;
+    rows.reserve(160);
+    for (int64_t i = 0; i < 160; ++i) {
+      Value kd;
+      switch (i % 5) {
+        case 0:
+          kd = Value();
+          break;
+        case 1:
+          kd = Value((i % 2 == 0) ? -0.0 : 0.0);
+          break;
+        case 2:
+          kd = Value(qnan);
+          break;
+        case 3:
+          kd = Value(1.5);
+          break;
+        default:
+          kd = Value(2.5);
+          break;
+      }
+      const Value ks =
+          (i % 3 == 0) ? Value()
+                       : Value(std::string((i % 2 == 0) ? "alpha" : "ALPHA"))
+                             .WithCollation(ci);
+      rows.push_back(Row({kd, ks, Value(i), Value(pad + std::to_string(i))}));
+    }
+
+    const std::vector<Row> expected_winners{rows[0], rows[1], rows[2], rows[3],
+                                            rows[4], rows[5], rows[6], rows[8],
+                                            rows[9], rows[12]};
+
+    auto run_case = [&](bool always_spill, bool use_exprs) {
+      const TestKnobsGuard guard(size_t{32} << 10, always_spill);
+      TransactionContext txn = db->BeginContext();
+      std::vector<slot_t> key_cols =
+          use_exprs ? std::vector<slot_t>{} : std::vector<slot_t>{0, 1};
+      std::vector<Expression> exprs =
+          use_exprs ? std::vector<Expression>{ColumnValueExp("kd"),
+                                              ColumnValueExp("ks")}
+                    : std::vector<Expression>{};
+      auto sink = std::make_shared<OocDistinctSink>(
+          s, std::move(key_cols), "R8bTop1", std::move(exprs),
+          /*preserve_input_order=*/true);
+      Status st;
+      PipelineExecutionMetrics metrics;
+      std::vector<Row> out = ExecuteSink(s, rows, sink, &st, &metrics, &txn);
+      EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
+      EXPECT_EQ(st, Status::kSuccess) << st.GetMessage();
+      EXPECT_GT(metrics.ooc.spill_bytes, 0U);
+      ASSERT_EQ(out.size(), expected_winners.size());
+      for (size_t i = 0; i < expected_winners.size(); ++i) {
+        ASSERT_EQ(out[i].Count(), s.ColumnCount());
+        expect_same_bits(out[i][0], expected_winners[i][0]);
+        expect_same_bits(out[i][2], expected_winners[i][2]);
+      }
+    };
+
+    run_case(/*always_spill=*/false, /*use_exprs=*/false);
+    run_case(/*always_spill=*/true, /*use_exprs=*/false);
+    run_case(/*always_spill=*/false, /*use_exprs=*/true);
+    run_case(/*always_spill=*/true, /*use_exprs=*/true);
+  }
+
+  // 2. Empty key_cols with preserve_input_order=true must exclude the internal
+  //    seq column when hashing/comparing rows inside TryReduceOrderedLeafHash.
+  {
+    const Schema s("r8b_all", {Column("k", ValueType::kInt64),
+                               Column("pad", ValueType::kVarChar)});
+    const std::string pad(1200, 'q');
+    std::vector<Row> rows;
+    rows.reserve(140);
+    for (int64_t i = 0; i < 140; ++i) {
+      rows.push_back(Row({Value(i % 40), Value(std::string(pad))}));
+    }
+    const TestKnobsGuard guard(size_t{32} << 10, /*always_spill=*/false);
+    TransactionContext txn = db->BeginContext();
+    auto sink = std::make_shared<OocDistinctSink>(
+        s, std::vector<slot_t>{}, "R8bAllCols", std::vector<Expression>{},
+        /*preserve_input_order=*/true);
+    Status st;
+    PipelineExecutionMetrics metrics;
+    std::vector<Row> out =
+        ExecuteSink(s, std::move(rows), sink, &st, &metrics, &txn);
+    EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
+    ASSERT_EQ(st, Status::kSuccess) << st.GetMessage();
+    EXPECT_GT(metrics.ooc.spill_bytes, 0U);
+    ASSERT_EQ(out.size(), 40U);
+    for (int64_t i = 0; i < 40; ++i) {
+      EXPECT_EQ(out[static_cast<size_t>(i)][0], Value(i));
+    }
+  }
+
+  // 3. Trailing-row error contract: a throwing DISTINCT ON expression on a
+  //    later duplicate row must still fail under spilled Top1 reduction.
+  {
+    const Schema s("r8b_err", {Column("k", ValueType::kInt64),
+                               Column("id", ValueType::kInt64),
+                               Column("pad", ValueType::kVarChar)});
+    const std::string pad(1200, 'e');
+    std::vector<Row> rows;
+    rows.reserve(120);
+    for (int64_t i = 0; i < 120; ++i) {
+      rows.push_back(Row({Value(i % 40), Value(i), Value(std::string(pad))}));
+    }
+    Expression div_expr = BinaryExpressionExp(
+        ColumnValueExp("k"), BinaryOperation::kAdd,
+        BinaryExpressionExp(
+            ConstantValueExp(Value(int64_t{1})), BinaryOperation::kDivide,
+            BinaryExpressionExp(ColumnValueExp("id"),
+                                BinaryOperation::kSubtract,
+                                ConstantValueExp(Value(int64_t{99})))));
+    const TestKnobsGuard guard(size_t{32} << 10, /*always_spill=*/false);
+    TransactionContext txn = db->BeginContext();
+    auto sink = std::make_shared<OocDistinctSink>(
+        s, std::vector<slot_t>{}, "R8bErr", std::vector<Expression>{div_expr},
+        /*preserve_input_order=*/true);
+    Status st;
+    (void)ExecuteSink(s, std::move(rows), sink, &st, nullptr, &txn);
+    EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
+    EXPECT_FALSE(st.ok());
+  }
+
+  // 4. Grant accounting returns to 0 after draining and dropping the source.
+  {
+    const Schema s("r8b_grant", {Column("k", ValueType::kInt64),
+                                 Column("pad", ValueType::kVarChar)});
+    const std::string pad(1200, 'g');
+    const TestKnobsGuard guard(size_t{32} << 10, /*always_spill=*/false);
+    TransactionContext txn = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              size_t{32} << 10, size_t{16} << 10));
+    PipelineContext ctx(&txn, std::move(grant));
+    auto sink = std::make_shared<OocDistinctSink>(
+        s, std::vector<slot_t>{0}, "R8bGrant", std::vector<Expression>{},
+        /*preserve_input_order=*/true);
+    ASSERT_SUCCESS(sink->Init(&ctx, 1));
+    DataChunk in;
+    in.Initialize(s, 140);
+    for (int64_t i = 0; i < 140; ++i) {
+      in.Append(Row({Value(i % 40), Value(std::string(pad))}));
+    }
+    ASSERT_SUCCESS(sink->Consume(&ctx, 0, in));
+    ASSERT_SUCCESS(sink->Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink->Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    DataChunk out;
+    size_t count = 0;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, has, src->NextBatch(&ctx, &out, 64));
+      if (!has) break;
+      count += out.Size();
+      out.Reset();
+    }
+    src.reset();
+    sink.reset();
+    EXPECT_EQ(count, 40U);
+    EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(txn.txn_.Abort(), Status::kSuccess);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
