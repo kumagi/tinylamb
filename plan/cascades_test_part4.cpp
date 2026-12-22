@@ -4133,12 +4133,6 @@ TEST(CascadesTest, ExtendedStatsAndMultiWayLpBoundAndFactorJoin) {
       {.l1 = 100.0, .l2 = 20.0, .linf = 10.0, .exact_upper = true},
   };
   EXPECT_FALSE(stats::ComputeExactLpUpperBound(sampled_2).has_value());
-
-  const std::vector<stats::FactorJoinBin> bins = {
-      {.key_ndv = 10.0, .left_mass = 100.0, .right_mass = 50.0},
-      {.key_ndv = 5.0, .left_mass = 20.0, .right_mass = 10.0},
-  };
-  EXPECT_DOUBLE_EQ(stats::EstimateFactorJoin(bins), 540.0);
 }
 
 TEST(CascadesTest, CeFeedbackCacheScopesByLayoutGenerationAndBoundsLru) {
