@@ -1605,7 +1605,7 @@ bool LambOp::HasProbeFilter() const {
   }
   const JoinKind k = Join()->kind;
   const bool build_left = Join()->build_left;
-  return k == JoinKind::kInner || (k == JoinKind::kSemi && !build_left) ||
+  return k == JoinKind::kInner || k == JoinKind::kSemi ||
          (k == JoinKind::kLeftOuter && build_left) ||
          (k == JoinKind::kRightOuter && !build_left);
 }
