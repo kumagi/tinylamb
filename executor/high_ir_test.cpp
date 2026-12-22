@@ -12086,6 +12086,7 @@ TEST(HighProgramTest, JoinWorkingSetFloorsOnlyUnreliableSmallBuilds) {
     hs->table = &rtbl;
     hs->schema = r_sc;
     hs->stats_rows = stats_rows;
+    hs->stats_measured = stats_rows > 0;
     hs->generation = gen;
     LambOp op;
     op.op = HighOp::kScan;

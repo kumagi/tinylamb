@@ -1759,6 +1759,14 @@ using Mask = HighProgram::Mask;
 // True when a small (<= 16) join build estimate may come from unknown,
 // unmeasured, or stale scan statistics, or from a fixed-multiplier operator
 // (recursive CTE, UNNEST, APPLY, DELTA), rather than a fresh measurement.
+bool IsFreshMeasuredEmptyScan(const LambOp& op) {
+  if (op.op != HighOp::kScan) return false;
+  const auto& scan = op.Scan();
+  return scan && scan->table && scan->stats_measured && scan->stats_rows == 0 &&
+         scan->generation != 0 &&
+         scan->generation == scan->table->LayoutGeneration();
+}
+
 bool HasUnreliableBuildCardinality(const HighProgram& high, size_t root) {
   using Basis = LambCardinality::Basis;
   const auto code = high.Instructions();
@@ -1771,8 +1779,9 @@ bool HasUnreliableBuildCardinality(const HighProgram& high, size_t root) {
     const auto& c = high.Cardinality(cur);
     if (c.basis == Basis::kExact || (c.upper_bound && *c.upper_bound <= 16))
       continue;
-    if (c.basis == Basis::kUnknown || !c.rows) return true;
     const auto& op = code[cur];
+    if (IsFreshMeasuredEmptyScan(op)) continue;
+    if (c.basis == Basis::kUnknown || !c.rows) return true;
     switch (op.op) {
       case HighOp::kDelta:
       case HighOp::kRecursiveCte:
@@ -1781,9 +1790,21 @@ bool HasUnreliableBuildCardinality(const HighProgram& high, size_t root) {
         return true;
       case HighOp::kScan: {
         const auto& scan = op.Scan();
-        if (!scan || !scan->table || scan->stats_rows == 0 ||
+        if (!scan || !scan->table || !scan->stats_measured ||
             scan->generation == 0 ||
             scan->generation != scan->table->LayoutGeneration()) {
+          return true;
+        }
+        break;
+      }
+      case HighOp::kIndexScan:
+      case HighOp::kIndexOnlyScan: {
+        // Derived index-range stats intentionally zero layout_generation_;
+        // require measured stats and check generation only when preserved.
+        const auto& scan = op.Scan();
+        if (!scan || !scan->table || !scan->stats_measured ||
+            (scan->generation != 0 &&
+             scan->generation != scan->table->LayoutGeneration())) {
           return true;
         }
         break;
@@ -1826,8 +1847,21 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
     return total;
   }
   if (n.op == HighOp::kRecursiveCte) return floor(id, bytes(id, 32));
-  if (n.op == HighOp::kBitmapScan || n.op == HighOp::kMultiIndexCoveringScan)
-    return EstimateRowSetMemoryBytes(out.rows.value_or(0), 1);
+  if (n.op == HighOp::kBitmapScan || n.op == HighOp::kMultiIndexCoveringScan) {
+    // OocBitmapScanSource divides OperatorBudgetBytes() evenly across
+    // ranges.size() ExternalSorters, each storing 3-column encoded
+    // RowPosition keys (plus covered payload columns for covering scans).
+    // Size from the sum of scanned index rows (access_rows), not output-only.
+    const size_t scanned =
+        std::max(out.rows.value_or(0), out.access_rows.value_or(0));
+    const size_t range_count =
+        n.Scan() ? std::clamp<size_t>(n.Scan()->ranges.size(), 1, 16) : 1;
+    const size_t entry_cols = n.op == HighOp::kMultiIndexCoveringScan
+                                  ? SaturatingAdd(3, n.schema.ColumnCount())
+                                  : 3;
+    const size_t base = EstimateRowSetMemoryBytes(scanned, entry_cols);
+    return SaturatingMul(base, SaturatingMul(range_count, 2));
+  }
   if (n.op == HighOp::kApply)
     return n.inputs.empty() ? floor(id, bytes(id))
                             : floor(n.inputs.front().producer, bytes(id));
@@ -1838,9 +1872,15 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
   const size_t rows = in.rows.value_or(0);
   switch (n.op) {
     case HighOp::kOrder:
-    case HighOp::kWindow:
     case HighOp::kIncrementalSort:
       return floor(src, bytes(src));
+    case HighOp::kWindow: {
+      // OocWindowSink spills at B_op / 2 and buffers input plus window output
+      // columns (with sort/materialization and chained-stage headroom).
+      const size_t win_cols = std::max<size_t>(cols, n.schema.ColumnCount());
+      const size_t base = EstimateRowSetMemoryBytes(rows, win_cols, 64);
+      return floor(src, SaturatingMul(base, 4));
+    }
     case HighOp::kTopN: {
       const auto& top = *n.TopN();
       if (top.with_ties) return floor(src, bytes(src));
@@ -1863,7 +1903,9 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
           equi && n.Join()->build_left ? src : n.inputs[1].producer;
       const auto& build = high.Cardinality(side);
       const size_t extra = equi ? 32 : 0;
-      size_t est = floor(side, bytes(side, extra));
+      size_t est = IsFreshMeasuredEmptyScan(code[side])
+                       ? 0
+                       : floor(side, bytes(side, extra));
       if (build.upper_bound && *build.upper_bound <= 16) {
         est = EstimateRowSetMemoryBytes(*build.upper_bound,
                                         code[side].schema.ColumnCount(), extra);
@@ -1915,10 +1957,24 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
       }
       for (size_t k = 0; k < std::min(spec.groups.size(), width); ++k) {
         if (n.schema.GetColumn(k).Type() != ValueType::kVarChar) continue;
-        size_t row_bytes = std::max<size_t>(128, SaturatingMul(cols, 48));
-        est = std::max(est, SaturatingMul(access, row_bytes));
-        if (!in.KnownEmpty() && (!access || !rows || access >= 4096))
-          est = std::max(est, size_t{256} << 20);
+        const size_t row_bytes = std::max<size_t>(128, SaturatingMul(cols, 48));
+        const size_t est_groups = std::max(groups, spec.group_domain);
+        const bool reliable_ndv =
+            out.basis != LambCardinality::Basis::kUnknown && est_groups > 0 &&
+            rows > 0 && !HasUnreliableBuildCardinality(high, src);
+        if (reliable_ndv) {
+          const size_t row_cap = std::max(rows, access);
+          const size_t bounded_groups =
+              row_cap > 0 ? std::min(est_groups, row_cap) : est_groups;
+          // 4x covers string arena, hash table load factor, and B_op / 2 spill
+          // headroom without reserving 256 MiB for low-NDV VARCHAR keys.
+          est = std::max(
+              est, SaturatingMul(bounded_groups, SaturatingMul(row_bytes, 4)));
+        } else {
+          est = std::max(est, SaturatingMul(access, row_bytes));
+          if (!in.KnownEmpty() && (!access || !rows || access >= 4096))
+            est = std::max(est, kUnknownCardinalityGrantFloor);
+        }
         break;
       }
       return floor(src, est);
