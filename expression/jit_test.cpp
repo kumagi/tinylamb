@@ -23,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -14464,6 +14465,161 @@ TEST(JitTest, Q14bPreferVectorWidthCacheIsolation) {
     EXPECT_NE(joined.find("\"prefer-vector-width\"=\"512\""),
               std::string::npos);
   }
+}
+
+TEST(JitTest, TwoPhaseGroupAggRejectionIsAtomic) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  static_assert(!std::is_copy_constructible_v<CompiledInConstantSet>);
+  static_assert(!std::is_copy_assignable_v<CompiledInConstantSet>);
+  static_assert(!std::is_move_constructible_v<CompiledInConstantSet>);
+  static_assert(!std::is_move_assignable_v<CompiledInConstantSet>);
+  using Agg = JitStageAggKind;
+  auto bits = [](double d) { return std::bit_cast<int64_t>(d); };
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const JitGroupAggSpec specs[] = {
+      {.kind = Agg::kCountStar},
+      {.kind = Agg::kSumInt64, .meta_kind_byte = 1, .nullable = true},
+      {.kind = Agg::kMinDouble, .meta_kind_byte = 3, .nullable = true},
+      {.kind = Agg::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true},
+  };
+  const auto kernel = JitGroupAggKernel::Compile(specs);
+  ASSERT_TRUE(kernel);
+
+  // Case 1: COUNT(*) overflow on row 1 leaves group 0's row-1 updates untouched
+  // (row 0 succeeds on group 1).
+  {
+    AggStateBuf st(kernel->Layout(), 2);
+    st.SetCount(0, 0, std::numeric_limits<int64_t>::max());
+    const uint32_t gids[] = {1, 0, 1};
+    const int64_t sums[] = {10, 20, 30};
+    const int64_t mins[] = {bits(5.0), bits(2.0), bits(1.0)};
+    const int64_t dsums[] = {bits(1.0), bits(2.0), bits(3.0)};
+    const int64_t* vals[] = {nullptr, sums, mins, dsums};
+    const uint64_t zero_bm = 0;
+    const uint64_t* nulls[] = {nullptr, &zero_bm, &zero_bm, &zero_bm};
+
+    EXPECT_EQ(kernel->Execute(gids, 3, vals, nulls, st.data()), 1U);
+
+    EXPECT_EQ(st.Count(1, 0), 1);
+    EXPECT_EQ(st.Value(1, 1), 10);
+    EXPECT_EQ(st.Count(0, 0), std::numeric_limits<int64_t>::max());
+    EXPECT_EQ(st.Count(0, 1), 0);
+    EXPECT_FALSE(st.NonEmpty(0, 2));
+    EXPECT_FALSE(st.NonEmpty(0, 3));
+  }
+
+  // Case 2: NaN MIN(double) on row 1 rejects atomically with no partial update.
+  {
+    AggStateBuf st(kernel->Layout(), 2);
+    const uint32_t gids[] = {0, 0};
+    const int64_t sums[] = {7, 99};
+    const int64_t mins[] = {bits(4.0), bits(nan)};
+    const int64_t dsums[] = {bits(2.0), bits(8.0)};
+    const int64_t* vals[] = {nullptr, sums, mins, dsums};
+    const uint64_t zero_bm = 0;
+    const uint64_t* nulls[] = {nullptr, &zero_bm, &zero_bm, &zero_bm};
+
+    EXPECT_EQ(kernel->Execute(gids, 2, vals, nulls, st.data()), 1U);
+
+    EXPECT_EQ(st.Count(0, 0), 1);
+    EXPECT_EQ(st.Value(0, 1), 7);
+    EXPECT_EQ(st.Value(0, 2), bits(4.0));
+    EXPECT_EQ(st.Value(0, 3), bits(2.0));
+  }
+
+  // Case 3: inexact lazy SUM(double) on row 1 (0.1 + 0.2) rejects atomically.
+  {
+    AggStateBuf st(kernel->Layout(), 2);
+    const uint32_t gids[] = {0, 0};
+    const int64_t sums[] = {3, 50};
+    const int64_t mins[] = {bits(9.0), bits(1.0)};
+    const int64_t dsums[] = {bits(0.1), bits(0.2)};
+    const int64_t* vals[] = {nullptr, sums, mins, dsums};
+    const uint64_t zero_bm = 0;
+    const uint64_t* nulls[] = {nullptr, &zero_bm, &zero_bm, &zero_bm};
+
+    EXPECT_EQ(kernel->Execute(gids, 2, vals, nulls, st.data()), 1U);
+
+    EXPECT_EQ(st.Count(0, 0), 1);
+    EXPECT_EQ(st.Value(0, 1), 3);
+    EXPECT_EQ(st.Value(0, 2), bits(9.0));
+    EXPECT_EQ(st.Value(0, 3), bits(0.1));
+  }
+}
+
+TEST(JitTest, MultiVarCharCompareUsesCompareTextHelperAndLicmHint) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using VT = ValueType;
+  const LambScalar prog({{kInput, 0, 0, {}, VT::kVarChar},
+                         {kInput, 1, 0, {}, VT::kVarChar},
+                         {kInput, 2, 0, {}, VT::kVarChar},
+                         {kBinary, 0, 1, Op::kEquals, VT::kInt64},
+                         {kBinary, 1, 2, Op::kLessThan, VT::kInt64},
+                         {kBinary, 0, 2, Op::kNotEquals, VT::kInt64}},
+                        {3, 4, 5});
+  ASSERT_TRUE(prog.Valid());
+  IrDumpCapture dump;
+  auto kernel = JitInt64Kernels::CompileStage(prog);
+  ASSERT_TRUE(WarmStage(kernel, /*variant=*/1));
+  const auto pres = dump.ReadMatching("tinylamb_scalar_stage_warm-", ".pre.ll");
+  ASSERT_EQ(pres.size(), 1U);
+  EXPECT_NE(pres[0].find("@TinylambCompareText("), std::string::npos);
+  EXPECT_NE(pres[0].find("llvm.licm.disable"), std::string::npos);
+  EXPECT_EQ(pres[0].find("llvm.loop.licm.disable"), std::string::npos);
+
+  const std::string long_a = "alpha_long_string_value_01";
+  const std::string long_b = "beta_long_string_value_02";
+  const StringSlice c0[] = {
+      StringSlice::MakeInline("aa"),
+      StringSlice::MakePointer(long_a.data(),
+                               static_cast<uint32_t>(long_a.size())),
+      StringSlice::MakeInline("zz"),
+      StringSlice::MakeInline(""),
+  };
+  const StringSlice c1[] = {
+      StringSlice::MakeInline("aa"),
+      StringSlice::MakePointer(long_b.data(),
+                               static_cast<uint32_t>(long_b.size())),
+      StringSlice::MakeInline("mm"),
+      StringSlice::MakeInline("aa"),
+  };
+  const StringSlice c2[] = {
+      StringSlice::MakeInline("bb"),
+      StringSlice::MakePointer(long_b.data(),
+                               static_cast<uint32_t>(long_b.size())),
+      StringSlice::MakeInline("aa"),
+      StringSlice::MakeInline("aa"),
+  };
+  const uint64_t n0 = uint64_t{1} << 3U;
+  const LambScalar::Input in[] = {{c0, &n0}, {c1, nullptr}, {c2, nullptr}};
+  std::array<std::array<int64_t, 4>, 3> out{};
+  std::array<uint64_t, 3> onf{};
+  const LambScalar::Output outs[] = {
+      {in, nullptr, out[0].data(), &onf[0]},
+      {nullptr, nullptr, out[1].data(), &onf[1]},
+      {nullptr, nullptr, out[2].data(), &onf[2]},
+  };
+
+  ASSERT_EQ(kernel->RunStage(outs, nullptr, 4), 4U);
+
+  EXPECT_EQ(out[0][0], 1);
+  EXPECT_EQ(out[1][0], 1);
+  EXPECT_EQ(out[2][0], 1);
+  EXPECT_EQ(out[0][1], 0);
+  EXPECT_EQ(out[1][1], 0);
+  EXPECT_EQ(out[2][1], 1);
+  EXPECT_EQ(out[0][2], 0);
+  EXPECT_EQ(out[1][2], 0);
+  EXPECT_EQ(out[2][2], 1);
+  EXPECT_EQ((onf[0] >> 3U) & 1ULL, 1ULL);
+  EXPECT_EQ((onf[1] >> 3U) & 1ULL, 0ULL);
+  EXPECT_EQ(out[1][3], 0);
+  EXPECT_EQ((onf[2] >> 3U) & 1ULL, 1ULL);
 }
 
 }  // namespace tinylamb

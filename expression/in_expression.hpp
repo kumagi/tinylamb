@@ -102,7 +102,14 @@ struct CompiledInConstantSet {
       string_set;
   // Precomputed flat view populated once when the set is constructed so JIT
   // stages can read physical tiers without copying into a per-batch alloca.
+  // Holds interior pointers into `bitset`/`hash_keys`, so the set is immovable.
   CompiledInPhysicalView physical_view{};
+
+  CompiledInConstantSet() = default;
+  CompiledInConstantSet(const CompiledInConstantSet&) = delete;
+  CompiledInConstantSet& operator=(const CompiledInConstantSet&) = delete;
+  CompiledInConstantSet(CompiledInConstantSet&&) = delete;
+  CompiledInConstantSet& operator=(CompiledInConstantSet&&) = delete;
 
   // A materialized subquery's grant follows the shared index. An empty
   // result declines indexing; the original values remain authoritative.

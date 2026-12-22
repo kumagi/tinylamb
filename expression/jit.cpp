@@ -712,12 +712,15 @@ CachedEnvPreferVectorWidth g_prefer_vector_width_env;
 inline constexpr llvm::StringLiteral kTierAPipeline =
     "function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>,"
     "simplifycfg,loop(loop-rotate),loop-mssa(licm),adce,simplifycfg)";
-// Lean no-LICM pipeline used when high-pressure call-containing loops would
-// otherwise hoist >12 invariant descriptors into the preheader and spill them
-// into `(%rsp)`; backend MachineLICM still hoists up to target GPR capacity.
-inline constexpr llvm::StringLiteral kNoLicmPipeline =
-    "function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>,"
-    "simplifycfg,loop(loop-rotate),adce,simplifycfg)";
+// Per-function no-LICM/no-GVN-PRE pipeline for high-pressure loops: LLVM 23's
+// `default<O2>` honors `llvm.licm.disable` in LICM, but GVN load-PRE still
+// hoists `%.pre` loads into loop preheaders (15 in sql@64, 68 in tpcds@64),
+// pushing hot-fn `(%rsp)` above 5% (sql 5.44%, tpcds 5.24%). Applying this
+// pipeline per-function lets sibling functions (e.g. group-agg `_single`) keep
+// full `O2` while backend MachineLICM hoists within GPR capacity.
+inline constexpr llvm::StringLiteral kNoLicmFnPipeline =
+    "sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>,"
+    "simplifycfg,loop(loop-rotate),adce,simplifycfg";
 inline constexpr llvm::StringLiteral kTierDPipeline = "function(mem2reg)";
 
 void DisableLoopVectorization(llvm::Function& fn) {
@@ -768,8 +771,8 @@ void DisableLoopLicm(llvm::Function& fn) {
   llvm::FindFunctionBackedges(fn, backedges);
   if (backedges.empty()) return;
   auto& ctx = fn.getContext();
-  auto* no_licm = llvm::MDNode::get(
-      ctx, {llvm::MDString::get(ctx, "llvm.loop.licm.disable")});
+  auto* no_licm =
+      llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "llvm.licm.disable")});
   std::unordered_map<const llvm::BasicBlock*, const llvm::BasicBlock*>
       latch_to_header;
   std::unordered_map<const llvm::BasicBlock*, llvm::MDNode*> loop_ids;
@@ -798,11 +801,9 @@ void DisableLoopLicm(llvm::Function& fn) {
       term->setMetadata(llvm::LLVMContext::MD_loop, loop_ids[it->second]);
     }
   }
-  if (auto* mod = fn.getParent();
-      mod != nullptr && mod->getModuleFlag("tinylamb.no_licm") == nullptr) {
-    mod->addModuleFlag(llvm::Module::ModFlagBehavior::Override,
-                       "tinylamb.no_licm", 1U);
-  }
+  // Per-function marker consumed by CompilerPool::RunPipeline so only this
+  // function skips GVN load-PRE; sibling functions keep full O2.
+  fn.addFnAttr("tinylamb.no_licm");
 }
 
 void StripForDiagnosticTier(llvm::Module& module) {
@@ -1064,7 +1065,7 @@ struct SharedOrcJitEngine::CompilerPool {
     llvm::CGSCCAnalysisManager cgam;
     llvm::ModuleAnalysisManager mam;
     llvm::ModulePassManager mpm;
-    llvm::ModulePassManager mpm_no_licm;
+    llvm::FunctionPassManager fpm_no_licm;
     bool pipeline_ready{false};
 
     bool EnsurePipeline(JitCompileTier tier) {
@@ -1086,28 +1087,40 @@ struct SharedOrcJitEngine::CompilerPool {
           llvm::consumeError(std::move(err));
           return false;
         }
-      }
-      if (tier != JitCompileTier::kTierD) {
-        if (llvm::Error err =
-                pb->parsePassPipeline(mpm_no_licm, kNoLicmPipeline)) {
-          llvm::consumeError(std::move(err));
-          return false;
-        }
+      } else if (llvm::Error err =
+                     pb->parsePassPipeline(fpm_no_licm, kNoLicmFnPipeline)) {
+        llvm::consumeError(std::move(err));
+        return false;
       }
       pipeline_ready = true;
       return true;
     }
 
     void RunPipeline(JitCompileTier tier, llvm::Module& module) {
-      if (tier != JitCompileTier::kTierD &&
-          module.getModuleFlag("tinylamb.no_licm") != nullptr) {
-        mpm_no_licm.run(module, mam);
-      } else if (tier == JitCompileTier::kTierB) {
-        // LLVM's ModuleInlinerWrapperPass inside the default O2 pipeline is
-        // single-use (mutates/moves its internal CGSCCPassManager on run()),
-        // so construct a fresh MPM while reusing tm, pb, and registered AMs.
-        pb->buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2)
-            .run(module, mam);
+      if (tier == JitCompileTier::kTierB) {
+        const bool any_no_licm =
+            std::ranges::any_of(module, [](const llvm::Function& f) {
+              return !f.isDeclaration() && f.hasFnAttribute("tinylamb.no_licm");
+            });
+        if (!any_no_licm) {
+          // LLVM's ModuleInlinerWrapperPass inside the default O2 pipeline is
+          // single-use (mutates/moves its internal CGSCCPassManager on run()),
+          // so construct a fresh MPM while reusing tm, pb, and registered AMs.
+          pb->buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2)
+              .run(module, mam);
+        } else {
+          auto fpm_o2 = pb->buildFunctionSimplificationPipeline(
+              llvm::OptimizationLevel::O2, llvm::ThinOrFullLTOPhase::None);
+          for (llvm::Function& f : module) {
+            if (f.isDeclaration()) continue;
+            if (f.hasFnAttribute("tinylamb.no_licm")) {
+              fpm_no_licm.run(f, fam);
+              f.removeFnAttr("tinylamb.no_licm");
+            } else {
+              fpm_o2.run(f, fam);
+            }
+          }
+        }
       } else {
         mpm.run(module, mam);
       }
@@ -6031,7 +6044,7 @@ void CodegenBuilder::EmitStage(
   const size_t output_count = StageOutputCount(programs);
   // Defer output descriptor pointer loads when a scalar stage has enough
   // outputs to spill them into `(%rsp)` if hoisted in `entry`; combined with
-  // `llvm.loop.licm.disable`, backend MachineLICM hoists only what fits.
+  // `llvm.licm.disable`, backend MachineLICM hoists only what fits.
   const bool defer_out_ptrs = !fused_sum_double && !packed && simd_width == 0 &&
                               output_count >= 2U &&
                               (any_call || output_count >= 4U);
@@ -8198,7 +8211,9 @@ void CodegenBuilder::EmitStage(
             }
             // EmitStage only binds Collation::kNone, non-JSON, non-interval
             // VARCHAR slices (enforced by BindStageInputs / high_program).
-            // Only LIKE/NOT LIKE still calls TinylambCompareText.
+            // LIKE/NOT LIKE and stages with >= 3 VARCHAR comparisons (which set
+            // `inline_str_cmp = false` to bound CFG/register pressure) call
+            // TinylambCompareText.
             const bool direct_slice_cmp =
                 program.code[inst.lhs].type == ValueType::kBytes ||
                 (inline_str_cmp && !LambScalar::IsLike(compare));
