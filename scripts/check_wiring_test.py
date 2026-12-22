@@ -540,6 +540,89 @@ class CheckWiringTest(unittest.TestCase):
       )
       self.assertTrue(any("mod/missing_p1.hpp" in e and "missing" in e for e in errs_p1))
 
+  def test_baseline_exemptions_and_strict_total_shrink(self):
+    self.assertEqual(
+        cw.validate_baseline_exemptions(
+            cw.DEFAULT_BASELINE_EXEMPTIONS, cw.DEFAULT_ALLOWLIST
+        ),
+        [],
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      _write(root, "mod/a.hpp", "namespace tinylamb { void P2(); void Unmasked(); }\n")
+      spec = cw.HeaderSpec(path="mod/a.hpp", owner_files=("mod/a.hpp",))
+      baseline = root / "base.json"
+      baseline.write_text(
+          json.dumps({
+              "allowlist": [
+                  {"header": "mod/a.hpp", "symbol": "Old1", "category": "zero_caller", "due_phase": 1},
+                  {"header": "mod/a.hpp", "symbol": "Old2", "category": "zero_caller", "due_phase": 1},
+                  {"header": "mod/a.hpp", "symbol": "P2", "category": "zero_caller", "due_phase": 2},
+              ]
+          }),
+          encoding="utf-8",
+      )
+      k_p2 = ("mod/a.hpp", "P2", "zero_caller")
+      k_un = ("mod/a.hpp", "Unmasked", "zero_caller")
+      allow_shrink = {
+          k_p2: cw.AllowEntry(2, "wire", "p2"),
+          k_un: cw.AllowEntry(2, "wire", "unmasked sibling"),
+      }
+      ex_ok = {
+          k_un: cw.BaselineExemption(1, "unmasked_preexisting", "lexical collision removed"),
+      }
+      ex_dangling = {
+          **ex_ok,
+          ("mod/a.hpp", "Removed", "zero_caller"): cw.BaselineExemption(1, "new_header", "gone"),
+      }
+      ex_in_base = {
+          **ex_ok,
+          k_p2: cw.BaselineExemption(1, "unmasked_preexisting", "now in base"),
+      }
+      ex_bad_due = {
+          k_un: cw.BaselineExemption(2, "unmasked_preexisting", "due not > phase"),
+      }
+      baseline_tie = root / "base_tie.json"
+      baseline_tie.write_text(
+          json.dumps({
+              "allowlist": [
+                  {"header": "mod/a.hpp", "symbol": "Old1", "category": "zero_caller", "due_phase": 1},
+                  {"header": "mod/a.hpp", "symbol": "P2", "category": "zero_caller", "due_phase": 2},
+              ]
+          }),
+          encoding="utf-8",
+      )
+
+      errs_ok, _, _, _ = cw.check_repo(
+          root, allow_shrink, specs=(spec,), strict_stale=True, phase=1,
+          baseline_path=baseline, baseline_exemptions=ex_ok,
+      )
+      errs_no_ex, _, _, _ = cw.check_repo(
+          root, allow_shrink, specs=(spec,), baseline_path=baseline,
+      )
+      errs_tie, _, _, _ = cw.check_repo(
+          root, allow_shrink, specs=(spec,), baseline_path=baseline_tie,
+          baseline_exemptions=ex_ok,
+      )
+      errs_dang, _, _, _ = cw.check_repo(
+          root, allow_shrink, specs=(spec,), baseline_exemptions=ex_dangling,
+      )
+      errs_base, _, _, _ = cw.check_repo(
+          root, allow_shrink, specs=(spec,), baseline_path=baseline,
+          baseline_exemptions=ex_in_base,
+      )
+      errs_due, _, _, _ = cw.check_repo(
+          root, allow_shrink, specs=(spec,), baseline_exemptions=ex_bad_due,
+      )
+
+      self.assertEqual(errs_ok, [])
+      self.assertTrue(any("allowlist grew" in e and "Unmasked" in e for e in errs_no_ex))
+      self.assertTrue(any("strictly < baseline" in e for e in errs_tie))
+      self.assertTrue(any("stale baseline exemption" in e and "Removed" in e for e in errs_dang))
+      self.assertTrue(any("already present in baseline" in e and "P2" in e for e in errs_base))
+      self.assertTrue(any("must be > exemption phase" in e for e in errs_due))
+
 
 if __name__ == "__main__":
   unittest.main()

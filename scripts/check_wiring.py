@@ -468,12 +468,38 @@ GOVERNED_HEADERS: tuple[HeaderSpec, ...] = (
 )
 
 
+VALID_EXEMPTION_KINDS = ("unmasked_preexisting", "new_header")
+
+
 @dataclasses.dataclass(frozen=True)
 class AllowEntry:
   """Phase-expiring allowlist entry. Must be resolved by gate G<due_phase>."""
 
   due_phase: int  # 0..4 (fails when --phase >= due_phase)
   action: str  # "delete" or "wire"
+  reason: str
+
+
+@dataclasses.dataclass(frozen=True)
+class BaselineExemption:
+  """Audited exemption from the prior-gate strict key-subset baseline check.
+
+  Only two narrow, coordinator-approved categories are permitted:
+    - `unmasked_preexisting`: a symbol/field that already existed at the
+      baseline gate and was only masked by a lexical collision (e.g. an
+      unrelated struct's identically named field was deleted, or
+      `require_owner_type_in_file=True` tightened a governed header).
+    - `new_header`: a minimal locked structural contract field/factory on a
+      newly-governed header added at `phase` whose consumer lands in a later
+      phase (`due_phase > phase`).
+
+  Exemptions never relax `due_phase` or `--strict-stale`, and whenever any
+  exemption is exercised the total allowlist count MUST remain strictly less
+  than `len(baseline_allowlist)`.
+  """
+
+  phase: int  # 1..MAX_DUE_PHASE - 1
+  kind: str  # "unmasked_preexisting" or "new_header"
   reason: str
 
 
@@ -686,6 +712,13 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("table/tlcs_file.hpp", "TlcsFile::StreamBlockCacheLimitBytes", "zero_caller"): AllowEntry(3, "delete", "3-J TLCS cleanup (wire or rename *ForTest)"),
     ("table/tlcs_file.hpp", "TlcsFile::SummarizeBlockAllVisible", "zero_caller"): AllowEntry(3, "wire", "3-J C5 TLCS block summary"),
 }
+
+# Explicit, coordinator-approved exemptions from the prior-gate strict
+# key-subset baseline check (see `BaselineExemption`). Dangling keys (removed
+# from `DEFAULT_ALLOWLIST`) and keys already present in `--baseline` fail
+# closed, and whenever any exemption is exercised `len(DEFAULT_ALLOWLIST)` MUST
+# stay strictly less than `len(baseline_allowlist)`.
+DEFAULT_BASELINE_EXEMPTIONS: dict[tuple[str, str, str], BaselineExemption] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -1716,9 +1749,45 @@ def validate_allowlist(
   return errs
 
 
+def validate_baseline_exemptions(
+    exemptions: dict[tuple[str, str, str], BaselineExemption],
+    allowlist: dict[tuple[str, str, str], AllowEntry],
+) -> list[str]:
+  """Validate audited baseline-exemption entries and reject dangling keys."""
+  errs: list[str] = []
+  for key, ex in sorted(exemptions.items()):
+    hdr, sym, cat = key
+    if not (1 <= ex.phase < MAX_DUE_PHASE):
+      errs.append(
+          f"invalid baseline exemption phase={ex.phase} for {hdr}:{sym} ({cat}); "
+          f"must be in 1..{MAX_DUE_PHASE - 1}"
+      )
+    if ex.kind not in VALID_EXEMPTION_KINDS:
+      errs.append(
+          f"invalid baseline exemption kind={ex.kind!r} for {hdr}:{sym} ({cat}); "
+          f"must be one of {', '.join(VALID_EXEMPTION_KINDS)}"
+      )
+    if not ex.reason.strip():
+      errs.append(f"empty baseline exemption reason for {hdr}:{sym} ({cat})")
+    entry = allowlist.get(key)
+    if entry is None:
+      errs.append(
+          f"stale baseline exemption {hdr}:{sym} ({cat}, {ex.kind}, G{ex.phase}) "
+          "— no longer in DEFAULT_ALLOWLIST; remove it"
+      )
+    elif entry.due_phase <= ex.phase:
+      errs.append(
+          f"invalid baseline exemption {hdr}:{sym} ({cat}): allowlist due_phase="
+          f"G{entry.due_phase} must be > exemption phase G{ex.phase}"
+      )
+  return errs
+
+
 def check_monotonic_against_baseline(
     allowlist: dict[tuple[str, str, str], AllowEntry],
     baseline_path: Path,
+    *,
+    exemptions: dict[tuple[str, str, str], BaselineExemption] | None = None,
 ) -> list[str]:
   """Ensure `allowlist` is strictly non-growing vs a prior JSON snapshot."""
   data = json.loads(baseline_path.read_text(encoding="utf-8"))
@@ -1726,9 +1795,20 @@ def check_monotonic_against_baseline(
   for item in data.get("allowlist", []):
     key = (item["header"], item["symbol"], item["category"])
     base_entries[key] = int(item["due_phase"])
+  ex_map = exemptions or {}
   errs: list[str] = []
+  exercised = 0
+  for key, ex in sorted(ex_map.items()):
+    if key in base_entries:
+      errs.append(
+          f"stale baseline exemption {key[0]}:{key[1]} ({key[2]}, {ex.kind}): "
+          "already present in baseline — remove it"
+      )
   for key, entry in sorted(allowlist.items()):
     if key not in base_entries:
+      if key in ex_map:
+        exercised += 1
+        continue
       errs.append(
           f"allowlist grew: new entry {key[0]}:{key[1]} ({key[2]}) not in baseline"
       )
@@ -1737,6 +1817,11 @@ def check_monotonic_against_baseline(
           f"allowlist relaxed: {key[0]}:{key[1]} ({key[2]}) due_phase "
           f"{base_entries[key]} -> {entry.due_phase}"
       )
+  if exercised > 0 and len(allowlist) >= len(base_entries):
+    errs.append(
+        f"allowlist total={len(allowlist)} must be strictly < baseline "
+        f"total={len(base_entries)} when {exercised} baseline exemption(s) are used"
+    )
   return errs
 
 
@@ -1750,14 +1835,23 @@ def check_repo(
     forbid_pipeline_datachunk: bool = False,
     datachunk_adapters: frozenset[str] = DEFAULT_DATACHUNK_ADAPTER_FILES,
     baseline_path: Path | None = None,
+    baseline_exemptions: dict[tuple[str, str, str], BaselineExemption] | None = None,
 ) -> tuple[list[str], list[str], list[Finding], dict[str, int]]:
   """Run wiring checks and return `(errors, stale_notes, findings, stats)`."""
+  using_default = allowlist is None
   if allowlist is None:
     allowlist = DEFAULT_ALLOWLIST
+  if baseline_exemptions is None:
+    baseline_exemptions = DEFAULT_BASELINE_EXEMPTIONS if using_default else {}
 
   errors: list[str] = validate_allowlist(allowlist)
+  errors.extend(validate_baseline_exemptions(baseline_exemptions, allowlist))
   if baseline_path is not None:
-    errors.extend(check_monotonic_against_baseline(allowlist, baseline_path))
+    errors.extend(
+        check_monotonic_against_baseline(
+            allowlist, baseline_path, exemptions=baseline_exemptions
+        )
+    )
 
   spec_list = tuple(specs)
   active_specs = tuple(
@@ -1949,6 +2043,17 @@ def main(argv: list[str] | None = None) -> int:
         },
         "findings": [dataclasses.asdict(f) for f in findings],
         "allowlist": _allowlist_to_json(DEFAULT_ALLOWLIST),
+        "baseline_exemptions": [
+            {
+                "header": hdr,
+                "symbol": sym,
+                "category": cat,
+                "phase": ex.phase,
+                "kind": ex.kind,
+                "reason": ex.reason,
+            }
+            for (hdr, sym, cat), ex in sorted(DEFAULT_BASELINE_EXEMPTIONS.items())
+        ],
         "stale": stale,
         "errors": errors,
     }
