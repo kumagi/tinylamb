@@ -1457,12 +1457,12 @@ TEST(StatsV8QualityTest, FunctionalDependencyDetectionAndDistinctRows) {
   }
 
   const std::string encoded = c.FinishEncoded();
-  const auto bundle = DecodeTlcsStats(encoded, sc.ColumnCount());
-  ASSERT_TRUE(bundle.has_value());
-  ASSERT_NE(bundle->functional_deps, nullptr);
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, bundle,
+                        DecodeTlcsStatsV9(encoded, sc.ColumnCount()));
+  ASSERT_NE(bundle.functional_deps, nullptr);
 
   bool saw_a400_to_b = false;
-  for (const auto& fd : *bundle->functional_deps) {
+  for (const auto& fd : *bundle.functional_deps) {
     for (size_t d : fd.determinant_cols) {
       EXPECT_NE(d, 0U) << "single-col PK must be skipped";
       EXPECT_NE(d, 1U) << "singleton col must be skipped";
@@ -1479,8 +1479,8 @@ TEST(StatsV8QualityTest, FunctionalDependencyDetectionAndDistinctRows) {
   EXPECT_TRUE(saw_a400_to_b);
 
   TableStatistics ts(sc);
-  ts.Assign(1600, bundle->columns, 1, true, bundle->row_sample,
-            bundle->functional_deps);
+  ts.Assign(1600, bundle.columns, 1, true, bundle.row_sample,
+            bundle.functional_deps);
   EXPECT_NEAR(ts.EstimateDistinctRows({2, 3}), ts.EstimateDistinctRows({2}),
               1.0);
 
@@ -2439,11 +2439,11 @@ TEST(StatsV8NativeTemporalTest, AllFourTypesHllWidthPositionCoerceAndCodecs) {
   bundle.row_sample = std::make_shared<RowSampleData>(sample);
   bundle.is_measured = true;
   ASSIGN_OR_ASSERT_FAIL(std::string, tlcs_blob, EncodeTlcsStats(bundle));
-  const auto decoded_bundle = DecodeTlcsStats(tlcs_blob, 4);
-  ASSERT_TRUE(decoded_bundle.has_value());
-  EXPECT_EQ(decoded_bundle->columns, native_cols);
-  ASSERT_NE(decoded_bundle->row_sample, nullptr);
-  EXPECT_EQ(*decoded_bundle->row_sample, sample);
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, decoded_bundle,
+                        DecodeTlcsStatsV9(tlcs_blob, 4));
+  EXPECT_EQ(decoded_bundle.columns, native_cols);
+  ASSERT_NE(decoded_bundle.row_sample, nullptr);
+  EXPECT_EQ(*decoded_bundle.row_sample, sample);
 
   // StreamingStatsCollector::AddTimestamp (and AddInt for kTime).
   const Schema stream_sc("ss", {Column("tm", ValueType::kTime),
@@ -2464,17 +2464,17 @@ TEST(StatsV8NativeTemporalTest, AllFourTypesHllWidthPositionCoerceAndCodecs) {
     collector.EndRow();
   }
   const std::string stream_enc = collector.FinishEncoded();
-  const auto stream_dec = DecodeTlcsStats(stream_enc, 3);
-  ASSERT_TRUE(stream_dec.has_value());
-  ASSERT_EQ(stream_dec->columns.size(), 3U);
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, stream_dec,
+                        DecodeTlcsStatsV9(stream_enc, 3));
+  ASSERT_EQ(stream_dec.columns.size(), 3U);
   for (size_t c = 0; c < 3; ++c) {
-    EXPECT_EQ(stream_dec->columns[c].NonNullCount(), 9U);
-    EXPECT_EQ(stream_dec->columns[c].NullCount(), 1U);
-    EXPECT_EQ(stream_dec->columns[c].Distinct(), 9U);
+    EXPECT_EQ(stream_dec.columns[c].NonNullCount(), 9U);
+    EXPECT_EQ(stream_dec.columns[c].NullCount(), 1U);
+    EXPECT_EQ(stream_dec.columns[c].Distinct(), 9U);
   }
-  EXPECT_EQ(stream_dec->columns[0].Type(), ValueType::kTime);
-  EXPECT_EQ(stream_dec->columns[1].Type(), ValueType::kTimestamp);
-  EXPECT_EQ(stream_dec->columns[2].Type(), ValueType::kDatetime);
+  EXPECT_EQ(stream_dec.columns[0].Type(), ValueType::kTime);
+  EXPECT_EQ(stream_dec.columns[1].Type(), ValueType::kTimestamp);
+  EXPECT_EQ(stream_dec.columns[2].Type(), ValueType::kDatetime);
 }
 
 TEST(StatsV8SelectivityTest, InListDedupKeepsFirstOccurrenceOrderAndSemantics) {

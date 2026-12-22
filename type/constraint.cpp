@@ -1,7 +1,6 @@
 /** Copyright 2023 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "type/constraint.hpp"
 
-#include <algorithm>
 #include <array>
 #include <functional>
 #include <ostream>
@@ -12,48 +11,9 @@
 namespace tinylamb {
 namespace {
 
-constexpr auto kNpos = std::string_view::npos;
-
 constexpr bool HasValue(Constraint::ConstraintType t) noexcept {
   return t == Constraint::kDefault || t == Constraint::kForeign ||
          t == Constraint::kCheck;
-}
-
-bool ParseFkIdent(std::string_view ref, size_t* pos, std::string_view delims,
-                  bool trim_ws, std::string* out) {
-  auto skip_ws = [&]() {
-    *pos = std::min(ref.find_first_not_of(" \t", *pos), ref.size());
-  };
-  if (trim_ws) {
-    skip_ws();
-  }
-  if (*pos >= ref.size()) {
-    return false;
-  }
-  if (ref[*pos] == '"') {
-    out->clear();
-    for (size_t i = *pos + 1; i < ref.size(); ++i) {
-      if (ref[i] == '"' && (i + 1 >= ref.size() || ref[i + 1] != '"')) {
-        *pos = i + 1;
-        if (trim_ws) {
-          skip_ws();
-        }
-        return !out->empty() &&
-               (*pos == ref.size() || delims.find(ref[*pos]) != kNpos);
-      }
-      out->push_back(ref[i]);
-      i += (ref[i] == '"') ? 1U : 0U;
-    }
-    return false;
-  }
-  const size_t start = *pos;
-  *pos = std::min(ref.find_first_of(delims, start), ref.size());
-  std::string_view tok = ref.substr(start, *pos - start);
-  if (trim_ws && !tok.empty()) {
-    tok = tok.substr(0, tok.find_last_not_of(" \t") + 1);
-  }
-  out->assign(tok);
-  return !out->empty();
 }
 
 }  // namespace
@@ -81,40 +41,6 @@ std::ostream& operator<<(std::ostream& o, const Constraint& c) {
     }
   }
   return o;
-}
-
-bool ParseForeignKeyReference(const Constraint& constraint, std::string* table,
-                              std::vector<std::string>* columns) {
-  if (constraint.ctype != Constraint::kForeign || table == nullptr ||
-      columns == nullptr) {
-    return false;
-  }
-  const std::string ref =
-      constraint.value.type == ValueType::kVarChar
-          ? std::string(constraint.value.value.varchar_value)
-          : constraint.value.AsString();
-  size_t pos = 0;
-  std::string table_part;
-  if (!ParseFkIdent(ref, &pos, "(", false, &table_part)) {
-    return false;
-  }
-  std::vector<std::string> parsed;
-  if (pos < ref.size()) {
-    ++pos;
-    do {
-      std::string col;
-      if (!ParseFkIdent(ref, &pos, ",)", true, &col) || pos >= ref.size()) {
-        return false;
-      }
-      parsed.push_back(std::move(col));
-    } while (ref[pos++] == ',');
-    if (pos != ref.size()) {
-      return false;
-    }
-  }
-  *table = std::move(table_part);
-  *columns = std::move(parsed);
-  return true;
 }
 
 Encoder& operator<<(Encoder& a, const Constraint& c) {

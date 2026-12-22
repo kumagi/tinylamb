@@ -7275,13 +7275,13 @@ TEST(TlcsFileTest, TlcsV4StatsSectionZstdFramedRoundTripAndFailsClosed) {
   ASSERT_FALSE(comp_stats.empty());
   ASSERT_FALSE(raw_stats.empty());
   for (const std::string* s : {&comp_stats, &raw_stats}) {
-    const auto bundle = DecodeTlcsStats(*s, schema.ColumnCount());
-    ASSERT_TRUE(bundle.has_value());
-    ASSERT_EQ(bundle->columns.size(), 3U);
-    EXPECT_EQ(bundle->columns[0].NonNullCount(), static_cast<size_t>(kRows));
-    EXPECT_GE(bundle->columns[1].Distinct(), 9U);
-    EXPECT_LE(bundle->columns[1].Distinct(), 11U);
-    EXPECT_NE(bundle->row_sample, nullptr);
+    ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, bundle,
+                          DecodeTlcsStatsV9(*s, schema.ColumnCount()));
+    ASSERT_EQ(bundle.columns.size(), 3U);
+    EXPECT_EQ(bundle.columns[0].NonNullCount(), static_cast<size_t>(kRows));
+    EXPECT_GE(bundle.columns[1].Distinct(), 9U);
+    EXPECT_LE(bundle.columns[1].Distinct(), 11U);
+    EXPECT_NE(bundle.row_sample, nullptr);
   }
 
   // Raw file: [codec=kRaw][u32 len][TLCSST09 bytes] right before synopses.

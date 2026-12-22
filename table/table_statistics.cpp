@@ -8966,15 +8966,6 @@ StatusOr<TlcsStatsBundle> DecodeTlcsStatsV9(std::string_view encoded,
   }
 }
 
-std::optional<TlcsStatsBundle> DecodeTlcsStats(std::string_view encoded,
-                                               size_t column_count) {
-  auto res = DecodeTlcsStatsV9(encoded, column_count);
-  if (!res.HasValue()) {
-    return std::nullopt;
-  }
-  return res.MoveValue();
-}
-
 namespace {
 std::atomic<uint64_t> g_stats_full_scan_count{0};
 

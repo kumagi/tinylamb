@@ -324,13 +324,13 @@ TEST(TableStatisticsSerializationTest,
 
   // ADR-0011 / stats v9: pre-v9 payloads (including v8) fail closed.
   EXPECT_FALSE(Decode<ColumnStats>(legacy).HasValue());
-  EXPECT_FALSE(DecodeTlcsStats(legacy, 1).has_value());
+  EXPECT_FALSE(DecodeTlcsStatsV9(legacy, 1).HasValue());
 
   std::stringstream v7_stream;
   Encoder v7_enc(v7_stream);
   v7_enc << uint64_t{0x544C535441545302ULL} << uint64_t{7} << uint64_t{0};
   EXPECT_FALSE(Decode<ColumnStats>(v7_stream.str()).HasValue());
-  EXPECT_FALSE(DecodeTlcsStats(v7_stream.str(), 1).has_value());
+  EXPECT_FALSE(DecodeTlcsStatsV9(v7_stream.str(), 1).HasValue());
 
   std::string v8_col;
   Encoder v8_col_enc(v8_col);
@@ -707,11 +707,11 @@ TEST_F(TableStatisticsTest, LayoutGeneration_PreProofPayloadsDecodeAsUnknown) {
   bundle.row_sample = statistics.RowSampleDataPtr();
   bundle.functional_deps = statistics.FunctionalDepsPtr();
   ASSIGN_OR_ASSERT_FAIL(std::string, encoded, EncodeTlcsStats(bundle));
-  const auto decoded =
-      DecodeTlcsStats(encoded, table.GetSchema().ColumnCount());
-  ASSERT_TRUE(decoded.has_value());
-  EXPECT_EQ(decoded->columns, bundle.columns);
-  EXPECT_EQ(decoded->is_measured, bundle.is_measured);
+  ASSIGN_OR_ASSERT_FAIL(
+      TlcsStatsBundle, decoded,
+      DecodeTlcsStatsV9(encoded, table.GetSchema().ColumnCount()));
+  EXPECT_EQ(decoded.columns, bundle.columns);
+  EXPECT_EQ(decoded.is_measured, bundle.is_measured);
 
   // ADR-0011 / stats v8: older TLSTATS payloads (v5, v7) fail closed.
   for (uint64_t ver : {uint64_t{5}, uint64_t{7}}) {
@@ -720,7 +720,7 @@ TEST_F(TableStatisticsTest, LayoutGeneration_PreProofPayloadsDecodeAsUnknown) {
     const std::vector<ColumnStats> columns{statistics.Column(0)};
     encoder << uint64_t{0x544C535441545302ULL} << ver
             << static_cast<uint64_t>(statistics.Rows()) << columns;
-    EXPECT_FALSE(DecodeTlcsStats(stream.str(), 1).has_value());
+    EXPECT_FALSE(DecodeTlcsStatsV9(stream.str(), 1).HasValue());
     EXPECT_FALSE(Decode<ColumnStats>(stream.str()).HasValue());
   }
   ASSERT_SUCCESS(context.PreCommit());
@@ -947,13 +947,13 @@ TEST(TableStatisticsSerializationTest,
                  : ColumnStats(ValueType::kInt64));
 
     ASSIGN_OR_ASSERT_FAIL(std::string, encoded, EncodeTlcsStats(original));
-    const auto decoded = DecodeTlcsStats(encoded, 1);
+    ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, decoded,
+                          DecodeTlcsStatsV9(encoded, 1));
 
-    ASSERT_TRUE(decoded.has_value());
-    EXPECT_EQ(decoded->is_measured, measured);
-    ASSERT_EQ(decoded->columns.size(), 1U);
-    EXPECT_EQ(decoded->columns[0], original.columns[0]);
-    EXPECT_EQ(decoded->columns[0].Type(), ValueType::kInt64);
+    EXPECT_EQ(decoded.is_measured, measured);
+    ASSERT_EQ(decoded.columns.size(), 1U);
+    EXPECT_EQ(decoded.columns[0], original.columns[0]);
+    EXPECT_EQ(decoded.columns[0].Type(), ValueType::kInt64);
   }
 }
 
@@ -966,7 +966,7 @@ TEST(TableStatisticsSerializationTest,
     encoder << uint64_t{1} << vt << uint64_t{7} << uint64_t{6};
     // ADR-0011 / stats v8: legacy unversioned payloads fail closed.
     EXPECT_FALSE(Decode<ColumnStats>(stream.str()).HasValue());
-    EXPECT_FALSE(DecodeTlcsStats(stream.str(), 1).has_value());
+    EXPECT_FALSE(DecodeTlcsStatsV9(stream.str(), 1).HasValue());
   }
 }
 
@@ -977,7 +977,7 @@ TEST(TableStatisticsSerializationTest,
   encoder << uint64_t{1} << ValueType::kNull;
 
   EXPECT_FALSE(Decode<ColumnStats>(stream.str()).HasValue());
-  EXPECT_FALSE(DecodeTlcsStats(stream.str(), 1).has_value());
+  EXPECT_FALSE(DecodeTlcsStatsV9(stream.str(), 1).HasValue());
 }
 
 TEST(TableStatisticsSerializationTest,
@@ -988,7 +988,7 @@ TEST(TableStatisticsSerializationTest,
     encoder << uint64_t{0x544C535441545302ULL} << ver;
 
     EXPECT_FALSE(Decode<ColumnStats>(stream.str()).HasValue());
-    EXPECT_FALSE(DecodeTlcsStats(stream.str(), 1).has_value());
+    EXPECT_FALSE(DecodeTlcsStatsV9(stream.str(), 1).HasValue());
   }
 }
 
@@ -1650,12 +1650,12 @@ TEST_F(TableStatisticsTest, OversizedBytesValuesCompactAndSerialize) {
   bundle.functional_deps = stats.FunctionalDepsPtr();
   bundle.is_measured = stats.IsMeasured();
   ASSIGN_OR_ASSERT_FAIL(std::string, encoded, EncodeTlcsStats(bundle));
-  const auto decoded_bundle = DecodeTlcsStats(encoded, 2);
-  ASSERT_TRUE(decoded_bundle.has_value());
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, decoded_bundle,
+                        DecodeTlcsStatsV9(encoded, 2));
   TableStatistics decoded(table.GetSchema());
-  decoded.Assign(stats.Rows(), decoded_bundle->columns,
-                 stats.LayoutGeneration(), decoded_bundle->is_measured,
-                 decoded_bundle->row_sample, decoded_bundle->functional_deps);
+  decoded.Assign(stats.Rows(), decoded_bundle.columns, stats.LayoutGeneration(),
+                 decoded_bundle.is_measured, decoded_bundle.row_sample,
+                 decoded_bundle.functional_deps);
 
   EXPECT_EQ(decoded.Rows(), 2U);
   EXPECT_EQ(decoded.Column(1).NonNullCount(), 2U);
@@ -2235,9 +2235,10 @@ TEST_F(TableStatisticsTest,
 
   EXPECT_TRUE(weak_tlcs.expired());
   EXPECT_EQ(resident->serialized_column_stats, expected_stats);
-  const auto decoded = DecodeTlcsStats(resident->serialized_column_stats, 3);
-  ASSERT_TRUE(decoded.has_value());
-  EXPECT_EQ(decoded->columns.size(), 3U);
+  ASSIGN_OR_ASSERT_FAIL(
+      TlcsStatsBundle, decoded,
+      DecodeTlcsStatsV9(resident->serialized_column_stats, 3));
+  EXPECT_EQ(decoded.columns.size(), 3U);
 }
 
 TEST(StatsHashV9Test, GoldenHexVectorsAndCanonicalValueFolding) {

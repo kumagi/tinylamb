@@ -44,11 +44,6 @@ struct Constraint {
   Value value{};
 };
 
-// Legacy kForeign value parser; retained solely for
-// plan/normalize/rbo_passes.cpp until Memo carries EnforcedForeignKeys().
-bool ParseForeignKeyReference(const Constraint& constraint, std::string* table,
-                              std::vector<std::string>* columns);
-
 }  // namespace tinylamb
 
 template <>

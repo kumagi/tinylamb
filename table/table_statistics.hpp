@@ -1058,13 +1058,10 @@ DecodeFunctionalDepsV9(std::string_view encoded, size_t column_count,
 // Encode/decode the TLCSST09 stats blob stored in the TLCS directory.
 // EncodeTlcsStats forbids sampled bundles (returns kInvalidArgument).
 // DecodeTlcsStatsV9 verifies trailing CRC32C + exact EOF and fails closed with
-// Status::kCorrupt. DecodeTlcsStats is a thin compatibility wrapper kept until
-// plan/optimizer.cpp migrates to DecodeTlcsStatsV9.
+// Status::kCorrupt.
 [[nodiscard]] StatusOr<std::string> EncodeTlcsStats(
     const TlcsStatsBundle& bundle);
 [[nodiscard]] StatusOr<TlcsStatsBundle> DecodeTlcsStatsV9(
-    std::string_view encoded, size_t column_count);
-[[nodiscard]] std::optional<TlcsStatsBundle> DecodeTlcsStats(
     std::string_view encoded, size_t column_count);
 
 }  // namespace tinylamb
