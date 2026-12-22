@@ -30,6 +30,7 @@
 #include "plan/join_order/cdc.hpp"
 #include "plan/join_order/dphyp.hpp"
 #include "plan/plan.hpp"
+#include "plan/search/order_fsm.hpp"
 #include "table/table.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
@@ -1131,8 +1132,7 @@ class SearchEngine {
   [[nodiscard]] size_t EffectiveStepBudget() const {
     return effective_step_budget_ != 0 ? effective_step_budget_ : step_budget_;
   }
-  [[nodiscard]] size_t ConsumedSteps() const { return steps_; }
-  [[nodiscard]] size_t QueryComplexityScore() const {
+  [[nodiscard]] size_t QueryComplexityScoreForTest() const {
     return query_complexity_score_;
   }
   [[nodiscard]] std::string TruncationReason() const;
@@ -1140,7 +1140,7 @@ class SearchEngine {
   [[nodiscard]] bool ExploreLimitReached() const {
     return explore_limit_reached_;
   }
-  void SetOptimizeStepLimit(size_t limit) {
+  void SetOptimizeStepLimitForTest(size_t limit) {
     optimize_step_limit_ = limit;
     explicit_optimize_limit_ = (limit != 0);
   }
@@ -1150,8 +1150,10 @@ class SearchEngine {
   void SetBranchAndBoundForTest(bool enabled) {
     branch_and_bound_override_ = enabled;
   }
-  [[nodiscard]] size_t PrunedBranches() const { return pruned_branches_; }
-  [[nodiscard]] size_t OptimizeSteps() const { return optimize_steps_; }
+  [[nodiscard]] size_t PrunedBranchesForTest() const {
+    return pruned_branches_;
+  }
+  [[nodiscard]] size_t OptimizeStepsForTest() const { return optimize_steps_; }
   [[nodiscard]] size_t RuleFailureCount() const { return rule_failure_count_; }
   [[nodiscard]] std::optional<GroupCardinality> CachedGroupCardinalityForTest(
       GroupId group) const {
@@ -1179,6 +1181,38 @@ class SearchEngine {
       const LogicalExpression& expression, const PhysicalProperties& required);
 
  private:
+  struct GroupPropKey {
+    GroupId group{kInvalidGroup};
+    uint32_t order_state{OrderDfsa::kAnyOrder};
+    uint32_t extra_key_id{0};
+    uint32_t flags{0};
+    size_t limit_hint{std::numeric_limits<size_t>::max()};
+    size_t distribution_key{0};
+
+    constexpr bool operator==(const GroupPropKey&) const noexcept = default;
+  };
+
+  struct GroupPropKeyHash {
+    size_t operator()(const GroupPropKey& k) const noexcept {
+      uint64_t h = SplitMix64((static_cast<uint64_t>(k.group) << 32U) |
+                              static_cast<uint64_t>(k.order_state));
+      h = HashCombine64(
+          h, SplitMix64((static_cast<uint64_t>(k.extra_key_id) << 32U) |
+                        static_cast<uint64_t>(k.flags)));
+      h = HashCombine64(h, SplitMix64(static_cast<uint64_t>(k.limit_hint)));
+      h = HashCombine64(h,
+                        SplitMix64(static_cast<uint64_t>(k.distribution_key)));
+      return static_cast<size_t>(h);
+    }
+  };
+
+  struct CachedGroupOrderCtx {
+    uint64_t filter_version{0};
+    size_t revision{0};
+    bool populated{false};
+    OrderDfsa::GroupContext ctx{};
+  };
+
   struct MemoizedBest {
     bool exact{false};
     double failed_lower_bound{0.0};
@@ -1193,16 +1227,35 @@ class SearchEngine {
   [[nodiscard]] std::optional<GroupCardinality> LookupCachedGroupCardinality(
       GroupId group) const;
   void StoreGroupCardinality(GroupId group, GroupCardinality card);
+  OrderDfsa::GroupContext& EnsureGroupOrderContext(GroupId group);
+  [[nodiscard]] uint32_t InternExtraPropKey(
+      const PhysicalProperties& properties);
+  [[nodiscard]] GroupPropKey MakeGroupPropKey(
+      GroupId group, const PhysicalProperties& properties,
+      uint32_t* raw_order_state = nullptr,
+      uint32_t* reduced_order_state = nullptr);
+  [[nodiscard]] bool OrderSatisfiedByPlanCached(
+      GroupId group, const Plan& plan, const PhysicalProperties& props,
+      const std::vector<Expression>& req_ord, const std::vector<bool>& req_asc,
+      uint32_t req_state);
+  [[nodiscard]] size_t LongestSatisfiedPrefixCached(
+      GroupId group, const Plan& plan, const PhysicalProperties& props,
+      const std::vector<Expression>& req_ord, const std::vector<bool>& req_asc,
+      uint32_t req_state);
+  void InvalidateGroupCaches(GroupId group);
 
   Memo memo_;
   const RuleSet* rules_;
   std::unordered_map<GroupId, size_t> next_expression_;
   std::unordered_map<GroupId, std::unordered_set<GroupId>> dirty_children_;
-  std::unordered_map<std::string, MemoizedBest> best_;
+  FlatHashMap<GroupPropKey, MemoizedBest, GroupPropKeyHash> best_;
   std::vector<std::optional<GroupCardinality>> group_card_;
   size_t group_card_revision_{0};
+  OrderDfsa order_dfsa_;
+  std::vector<CachedGroupOrderCtx> group_order_ctx_;
+  FlatHashMap<std::string, uint32_t> extra_prop_keys_;
   std::unordered_set<std::string> applied_rules_;
-  std::unordered_set<std::string> optimizing_;
+  FlatHashMap<GroupPropKey, uint8_t, GroupPropKeyHash> optimizing_;
   std::unordered_map<std::string, size_t> rule_attempt_counts_;
   std::unordered_map<std::string, uint64_t> rule_attempt_nanos_;
   bool rule_stats_{false};

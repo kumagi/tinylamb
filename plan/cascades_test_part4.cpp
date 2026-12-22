@@ -3260,8 +3260,8 @@ TEST(CascadesTest, BranchAndBoundMatchesExhaustiveCostAndPrunesBranches) {
     const auto best = search.Optimize(
         root, PhysicalProperties{}, tinylamb::DefaultImplementationRules(), rc);
     EXPECT_TRUE(best.has_value());
-    *pruned_out = search.PrunedBranches();
-    *steps_out = search.OptimizeSteps();
+    *pruned_out = search.PrunedBranchesForTest();
+    *steps_out = search.OptimizeStepsForTest();
     return best ? best->cost : -1.0;
   };
 
@@ -3491,7 +3491,7 @@ TEST(CascadesTest, UniqueNotNullAndRequiredOrderingEnforcerAndLimitOverrideBB) {
     ASSERT_TRUE(best.has_value());
     EXPECT_EQ(best->plan->NodeKind(), PlanKind::kSort);
     EXPECT_GT(best->cost, 10.0);
-    EXPECT_GT(engine.QueryComplexityScore(), 0U);
+    EXPECT_GT(engine.QueryComplexityScoreForTest(), 0U);
   }
 
   // 3. Composite NOT NULL UNIQUE key registered via SetTableUniqueKeys.

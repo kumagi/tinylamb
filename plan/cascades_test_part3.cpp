@@ -3154,7 +3154,7 @@ TEST(CascadesTest, OptimizeStepLimitBoundsCyclicMemo) {
 
   RuleSet empty_rules;
   SearchEngine search(std::move(memo), empty_rules);
-  search.SetOptimizeStepLimit(1);
+  search.SetOptimizeStepLimitForTest(1);
   auto result = search.Optimize(
       a, PhysicalProperties{},
       [](GroupId, const Memo&, const LogicalExpression&,
