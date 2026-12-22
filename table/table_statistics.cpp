@@ -5213,6 +5213,7 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
     size_t col{0};
     double sel{1.0};
     bool is_eq_or_in{false};
+    std::optional<Value> eq_val;
   };
   std::vector<ColSelEntry> non_pk_col_sels;
   non_pk_col_sels.reserve(col_groups.size());
@@ -5399,10 +5400,17 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
       pk_schema = c.Name().schema;
       pk_eq_sel = std::min(pk_eq_sel, s);
     } else {
+      std::optional<Value> eq_val;
+      if (in_exprs.empty() && atoms.size() == 1 &&
+          atoms[0].atom.operation == BinaryOperation::kEquals &&
+          !atoms[0].atom.value.IsNull()) {
+        eq_val = atoms[0].atom.value;
+      }
       non_pk_col_sels.push_back(ColSelEntry{
           .col = static_cast<size_t>(col),
           .sel = s,
           .is_eq_or_in = is_eq_or_in,
+          .eq_val = std::move(eq_val),
       });
     }
   }
@@ -5412,10 +5420,174 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
     // must not cascade into sub-row underestimation when non-contradictory.
     total = pk_eq_sel;
   } else {
-    // Combine functionally dependent columns using ExtendedStats (restricted
-    // to equality/IN predicates, where FD semantics apply) before multiplying
-    // remaining independent selectivities.
+    // Combine correlated/dependent columns using user-declared kMultiColStats
+    // (MCV first, then dependencies) before auto-detected FunctionalDeps.
     std::vector<bool> absorbed(non_pk_col_sels.size(), false);
+    if (single_table_schema && table.ExtendedStats() != nullptr &&
+        !table.ExtendedStats()->empty() && non_pk_col_sels.size() >= 2 &&
+        table.Rows() > 0) {
+      const double total_rows = Dbl(table.Rows());
+      for (;;) {
+        const ExtendedStatEntry* best_entry = nullptr;
+        const MultiColStats* best_mc = nullptr;
+        std::vector<std::pair<size_t, size_t>> best_match;  // (entry_j, sel_i)
+        for (const ExtendedStatEntry& entry : *table.ExtendedStats()) {
+          const auto* mc = std::get_if<MultiColStats>(&entry.payload);
+          if (mc == nullptr || !mc->has_mcv || mc->mcv.empty()) {
+            continue;
+          }
+          std::vector<std::pair<size_t, size_t>> match;
+          for (size_t j = 0; j < entry.cols.size(); ++j) {
+            const uint16_t col = entry.cols[j];
+            for (size_t i = 0; i < non_pk_col_sels.size(); ++i) {
+              if (!absorbed[i] && non_pk_col_sels[i].col == col &&
+                  non_pk_col_sels[i].eq_val.has_value()) {
+                match.emplace_back(j, i);
+                break;
+              }
+            }
+          }
+          if (match.size() < 2) {
+            continue;
+          }
+          if (match.size() > best_match.size()) {
+            best_entry = &entry;
+            best_mc = mc;
+            best_match = std::move(match);
+          }
+        }
+        if (best_entry == nullptr) {
+          break;
+        }
+        bool any_trunc_on_matched = false;
+        double mcv_match_sel = 0.0;
+        double mcv_base_match_sel = 0.0;
+        double mcv_total_sel = 0.0;
+        for (const MultiColMcvItem& item : best_mc->mcv) {
+          const double item_sel =
+              ClampProbability(Dbl(item.count) / total_rows);
+          mcv_total_sel += item_sel;
+          bool eq_all = true;
+          for (const auto& [j, sel_i] : best_match) {
+            if ((item.trunc_col_mask & (uint16_t{1} << j)) != 0) {
+              any_trunc_on_matched = true;
+              eq_all = false;
+              break;
+            }
+            const Value& mv = item.values[j];
+            if (mv.IsNull()) {
+              eq_all = false;
+              break;
+            }
+            const Collation coll = CollationOf(
+                table.Column(non_pk_col_sels[sel_i].col).CollationId());
+            if (CompareUnderCollation(mv, *non_pk_col_sels[sel_i].eq_val,
+                                      coll) != 0) {
+              eq_all = false;
+              break;
+            }
+          }
+          if (any_trunc_on_matched) {
+            break;
+          }
+          if (eq_all) {
+            mcv_match_sel += item_sel;
+            mcv_base_match_sel += item.base_freq;
+          }
+        }
+        if (any_trunc_on_matched) {
+          break;
+        }
+        double simple_sel = 1.0;
+        for (const auto& [j, sel_i] : best_match) {
+          simple_sel *= non_pk_col_sels[sel_i].sel;
+        }
+        const bool full_tuple = best_match.size() == best_entry->cols.size();
+        const double min_floor =
+            (!best_entry->is_sampled && mcv_total_sel >= 1.0 - 1e-9)
+                ? 0.0
+                : std::min(1.0, 1.0 / total_rows);
+        double combined = 0.0;
+        if (full_tuple && mcv_match_sel > 0.0) {
+          combined = ClampProbability(mcv_match_sel);
+        } else if (full_tuple) {
+          const double rem = std::max(0.0, 1.0 - mcv_total_sel);
+          combined =
+              ClampProbability(std::max(min_floor, std::min(simple_sel, rem)));
+        } else {
+          const double residual =
+              std::max(0.0, simple_sel - mcv_base_match_sel);
+          combined = ClampProbability(
+              std::max(mcv_match_sel > 0.0 ? mcv_match_sel : min_floor,
+                       mcv_match_sel + residual));
+        }
+        const size_t anchor = best_match[0].second;
+        non_pk_col_sels[anchor].sel = combined;
+        non_pk_col_sels[anchor].eq_val.reset();
+        for (size_t k = 1; k < best_match.size(); ++k) {
+          absorbed[best_match[k].second] = true;
+        }
+      }
+      for (const ExtendedStatEntry& entry : *table.ExtendedStats()) {
+        const auto* mc = std::get_if<MultiColStats>(&entry.payload);
+        if (mc == nullptr || !mc->has_deps) {
+          continue;
+        }
+        for (const MultiColDep& dep : mc->deps) {
+          if (dep.degree <= 0.0 || dep.det_mask == 0 ||
+              dep.dep_idx >= entry.cols.size()) {
+            continue;
+          }
+          const uint16_t dep_c = entry.cols[dep.dep_idx];
+          size_t dep_idx = non_pk_col_sels.size();
+          for (size_t i = 0; i < non_pk_col_sels.size(); ++i) {
+            if (!absorbed[i] && non_pk_col_sels[i].is_eq_or_in &&
+                non_pk_col_sels[i].col == dep_c) {
+              dep_idx = i;
+              break;
+            }
+          }
+          if (dep_idx >= non_pk_col_sels.size()) {
+            continue;
+          }
+          std::vector<size_t> det_indices;
+          bool all_det = true;
+          for (size_t j = 0; j < entry.cols.size(); ++j) {
+            if ((dep.det_mask & (uint16_t{1} << j)) == 0) {
+              continue;
+            }
+            const uint16_t dc = entry.cols[j];
+            size_t found = non_pk_col_sels.size();
+            for (size_t i = 0; i < non_pk_col_sels.size(); ++i) {
+              if (!absorbed[i] && i != dep_idx &&
+                  non_pk_col_sels[i].is_eq_or_in &&
+                  non_pk_col_sels[i].col == dc) {
+                found = i;
+                break;
+              }
+            }
+            if (found >= non_pk_col_sels.size()) {
+              all_det = false;
+              break;
+            }
+            det_indices.push_back(found);
+          }
+          if (all_det && !det_indices.empty()) {
+            double det_sel = 1.0;
+            for (const size_t di : det_indices) {
+              det_sel *= non_pk_col_sels[di].sel;
+            }
+            const double combined = stats::ExtendedStats::CombineWithDependency(
+                det_sel, non_pk_col_sels[dep_idx].sel, dep.degree);
+            const double ratio =
+                det_sel > 0.0 ? std::clamp(combined / det_sel, 0.0, 1.0) : 1.0;
+            non_pk_col_sels[det_indices[0]].sel =
+                ClampProbability(non_pk_col_sels[det_indices[0]].sel * ratio);
+            absorbed[dep_idx] = true;
+          }
+        }
+      }
+    }
     if (single_table_schema && table.FunctionalDeps() != nullptr &&
         !table.FunctionalDeps()->empty() && non_pk_col_sels.size() >= 2) {
       for (const auto& fd : *table.FunctionalDeps()) {
@@ -7789,15 +7961,101 @@ double TableStatistics::EstimateDistinctRows(
   // caller key order.
   std::ranges::sort(seen);
   std::vector<bool> dropped(seen.size(), false);
-  if (functional_deps_ != nullptr && seen.size() >= 2) {
-    auto is_active = [&](size_t col) -> bool {
-      for (size_t i = 0; i < seen.size(); ++i) {
-        if (!dropped[i] && seen[i] == col) {
-          return true;
+  auto is_active = [&](size_t col) -> bool {
+    for (size_t i = 0; i < seen.size(); ++i) {
+      if (!dropped[i] && seen[i] == col) {
+        return true;
+      }
+    }
+    return false;
+  };
+  std::vector<double> counts;
+  counts.reserve(seen.size() + out_of_range);
+  if (extended_stats_ != nullptr && seen.size() >= 2) {
+    // Prefer exact/largest user-declared kMultiColStats::ndv subsets first.
+    for (;;) {
+      std::vector<size_t> best_indices;
+      double best_ndv = 0.0;
+      for (const ExtendedStatEntry& entry : *extended_stats_) {
+        const auto* mc = std::get_if<MultiColStats>(&entry.payload);
+        if (mc == nullptr || !mc->has_ndv) {
+          continue;
+        }
+        for (const MultiColNdvSubset& sub : mc->ndv_subsets) {
+          if (sub.ndv == 0) {
+            continue;
+          }
+          std::vector<size_t> idxs;
+          bool ok = true;
+          for (size_t j = 0; j < entry.cols.size(); ++j) {
+            if ((sub.col_mask & (uint16_t{1} << j)) == 0) {
+              continue;
+            }
+            const uint16_t c = entry.cols[j];
+            size_t found = seen.size();
+            for (size_t i = 0; i < seen.size(); ++i) {
+              if (!dropped[i] && seen[i] == c) {
+                found = i;
+                break;
+              }
+            }
+            if (found >= seen.size()) {
+              ok = false;
+              break;
+            }
+            idxs.push_back(found);
+          }
+          if (ok && idxs.size() >= 2 && idxs.size() > best_indices.size()) {
+            best_indices = std::move(idxs);
+            best_ndv = std::clamp(Dbl(sub.ndv), 1.0, rows);
+          }
         }
       }
-      return false;
-    };
+      if (best_indices.empty()) {
+        break;
+      }
+      for (const size_t i : best_indices) {
+        dropped[i] = true;
+      }
+      counts.push_back(best_ndv);
+    }
+    if (out_of_range == 0 && counts.size() == 1 &&
+        std::ranges::all_of(dropped, [](bool d) { return d; })) {
+      return counts[0];
+    }
+    // User-declared kMultiColStats::has_deps take precedence over auto-FDs.
+    for (const ExtendedStatEntry& entry : *extended_stats_) {
+      const auto* mc = std::get_if<MultiColStats>(&entry.payload);
+      if (mc == nullptr || !mc->has_deps) {
+        continue;
+      }
+      for (const MultiColDep& dep : mc->deps) {
+        if (dep.degree < 0.99 || dep.det_mask == 0 ||
+            dep.dep_idx >= entry.cols.size()) {
+          continue;
+        }
+        bool all_det = true;
+        for (size_t j = 0; j < entry.cols.size(); ++j) {
+          if ((dep.det_mask & (uint16_t{1} << j)) != 0 &&
+              !is_active(entry.cols[j])) {
+            all_det = false;
+            break;
+          }
+        }
+        if (!all_det) {
+          continue;
+        }
+        const uint16_t dep_c = entry.cols[dep.dep_idx];
+        for (size_t i = 0; i < seen.size(); ++i) {
+          if (!dropped[i] && seen[i] == dep_c) {
+            dropped[i] = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  if (functional_deps_ != nullptr && seen.size() >= 2) {
     for (const auto& fd : *functional_deps_) {
       if (fd.degree < 0.99 || fd.determinant_cols.empty()) {
         continue;
@@ -7815,7 +8073,7 @@ double TableStatistics::EstimateDistinctRows(
       }
     }
   }
-  bool any_measured = false;
+  bool any_measured = !counts.empty();
   for (size_t i = 0; i < seen.size(); ++i) {
     if (!dropped[i] && !(*stats_)[seen[i]].Unmeasured()) {
       any_measured = true;
@@ -7827,8 +8085,6 @@ double TableStatistics::EstimateDistinctRows(
   }
   const double unknown_prior =
       std::clamp(std::sqrt(rows), 1.0, std::min(rows, 200.0));
-  std::vector<double> counts;
-  counts.reserve(seen.size() + out_of_range);
   for (size_t i = 0; i < seen.size(); ++i) {
     if (dropped[i]) {
       continue;
@@ -9651,10 +9907,359 @@ Status PopulatePhysicalIndexAndSynopsisStats(
   return Status::kSuccess;
 }
 
+std::shared_ptr<const std::vector<ExtendedStatEntry>> BuildMultiColStatsEntries(
+    const Schema& schema, const std::vector<ColumnStats>& cols,
+    const RowSampleData* sample, size_t row_count, bool block_sampled,
+    const std::vector<ExtendedStatDefinition>& defs) {
+  if (defs.empty() || sample == nullptr || sample->rows.empty() ||
+      row_count == 0 || cols.size() != schema.ColumnCount()) {
+    return nullptr;
+  }
+  const size_t nrows = sample->rows.size();
+  const size_t col_count = cols.size();
+  const bool any_cell_trunc = sample->HasAnyCellTruncated();
+  const double scale = Dbl(row_count) / Dbl(nrows);
+  std::vector<ExtendedStatEntry> entries;
+  entries.reserve(std::min(defs.size(), kMaxUserExtendedStatsPerTable));
+  for (const ExtendedStatDefinition& def : defs) {
+    if (entries.size() >= kMaxExtendedStatsEntries ||
+        def.col_names.size() < 2 || def.col_names.size() > 16 ||
+        def.kinds_mask == 0 || def.stat_name.empty() ||
+        def.stat_name.size() > 256) {
+      continue;
+    }
+    std::vector<uint16_t> mapped;
+    mapped.reserve(def.col_names.size());
+    bool ok = true;
+    for (const std::string& cn : def.col_names) {
+      const int off = schema.Offset(ColumnName("", cn));
+      if (off < 0 || static_cast<size_t>(off) >= col_count ||
+          schema.GetColumn(static_cast<size_t>(off)).IsVector()) {
+        ok = false;
+        break;
+      }
+      mapped.push_back(static_cast<uint16_t>(off));
+    }
+    if (!ok) {
+      continue;
+    }
+    std::ranges::sort(mapped);
+    mapped.erase(std::ranges::unique(mapped).begin(), mapped.end());
+    if (mapped.size() < 2) {
+      continue;
+    }
+    const size_t k = mapped.size();
+    std::vector<uint8_t> colls(k, 0);
+    std::vector<uint8_t> elided(k, 0);
+    for (size_t j = 0; j < k; ++j) {
+      colls[j] = cols[mapped[j]].CollationId();
+      if (sample->IsColumnElided(mapped[j])) {
+        elided[j] = 1;
+      }
+    }
+    // Precompute per-row, per-column canonical hashes for this stat's columns.
+    constexpr uint64_t kNullHash = 0x9E3779B97F4A7C15ULL;
+    std::vector<uint64_t> cell_hash(nrows * k, kNullHash);
+    std::vector<uint8_t> cell_null(nrows * k, 1);
+    std::vector<uint8_t> cell_trunc(nrows * k, 0);
+    for (size_t r = 0; r < nrows; ++r) {
+      const Row& row = sample->rows[r];
+      for (size_t j = 0; j < k; ++j) {
+        const size_t c = mapped[j];
+        if (elided[j] != 0) {
+          cell_trunc[(r * k) + j] = 1;
+          continue;
+        }
+        if (any_cell_trunc && sample->IsCellTruncated(r, c, col_count)) {
+          cell_trunc[(r * k) + j] = 1;
+        }
+        if (c < row.Count() && !row[c].IsNull()) {
+          cell_null[(r * k) + j] = 0;
+          cell_hash[(r * k) + j] =
+              StatsHashValueV9(row[c], colls[j], kMultiColTupleHashSeed);
+        }
+      }
+    }
+    MultiColStats mc;
+    if ((def.kinds_mask & kExtStatKindNdv) != 0) {
+      std::vector<uint16_t> masks;
+      if (k <= 8) {
+        const uint16_t full = static_cast<uint16_t>((1U << k) - 1U);
+        for (uint16_t m = 1; m <= full; ++m) {
+          if (std::popcount(m) >= 2) {
+            masks.push_back(m);
+          }
+        }
+      } else {
+        for (size_t i = 0; i < k; ++i) {
+          for (size_t j = i + 1; j < k; ++j) {
+            masks.push_back(static_cast<uint16_t>((1U << i) | (1U << j)));
+          }
+        }
+        masks.push_back(static_cast<uint16_t>((1U << k) - 1U));
+      }
+      std::ranges::sort(masks);
+      std::vector<uint64_t> all_h;
+      std::vector<uint64_t> nn_h;
+      all_h.reserve(nrows);
+      nn_h.reserve(nrows);
+      auto est_ndv = [&](std::vector<uint64_t>& h, uint64_t cap) -> uint64_t {
+        if (h.empty() || cap == 0) {
+          return 0;
+        }
+        std::ranges::sort(h);
+        size_t distinct = 0, singletons = 0, repeats = 0;
+        for (size_t i = 0; i < h.size();) {
+          size_t j = i + 1;
+          while (j < h.size() && h[j] == h[i]) ++j;
+          ++distinct;
+          if (j - i == 1)
+            ++singletons;
+          else
+            ++repeats;
+          i = j;
+        }
+        if (h.size() >= row_count) {
+          return std::min<uint64_t>(distinct, cap);
+        }
+        const double ps = Dbl(cap) / Dbl(h.size());
+        return std::min<uint64_t>(
+            cap, U64(EstimateBlockSampledGeeNdv(
+                     h.size(), static_cast<size_t>(cap), ps, distinct, h.size(),
+                     distinct, singletons, repeats)));
+      };
+      for (const uint16_t mask : masks) {
+        all_h.clear();
+        nn_h.clear();
+        for (size_t r = 0; r < nrows; ++r) {
+          uint64_t h = kMultiColTupleHashSeed ^ mask;
+          bool skip = false;
+          bool any_n = false;
+          for (size_t j = 0; j < k; ++j) {
+            if ((mask & (uint16_t{1} << j)) == 0) continue;
+            if (cell_trunc[(r * k) + j] != 0) {
+              skip = true;
+              break;
+            }
+            if (cell_null[(r * k) + j] != 0) any_n = true;
+            h = HashCombine64(h, cell_hash[(r * k) + j]);
+          }
+          if (!skip) {
+            const uint64_t fh = SplitMix64Finalizer(h);
+            all_h.push_back(fh);
+            if (!any_n) nn_h.push_back(fh);
+          }
+        }
+        const uint64_t ndv = est_ndv(all_h, U64(row_count));
+        const uint64_t nn_ndv = std::min(est_ndv(nn_h, ndv), ndv);
+        mc.ndv_subsets.push_back(MultiColNdvSubset{
+            .col_mask = mask, .ndv = ndv, .all_nn_ndv = nn_ndv});
+      }
+      if (!mc.ndv_subsets.empty()) {
+        mc.has_ndv = true;
+      }
+    }
+    const bool any_elided =
+        std::ranges::any_of(elided, [](uint8_t e) { return e != 0; });
+    if ((def.kinds_mask & kExtStatKindMcv) != 0 && !any_elided) {
+      struct TupleBucket {
+        size_t first_row{0};
+        uint64_t count{0};
+        uint64_t full_hash{0};
+      };
+      FlatHashMap<uint64_t, TupleBucket> counts;
+      counts.reserve(std::min<size_t>(nrows, 512));
+      for (size_t r = 0; r < nrows; ++r) {
+        uint64_t h = kMultiColTupleHashSeed;
+        for (size_t j = 0; j < k; ++j) {
+          h = HashCombine64(h, cell_hash[(r * k) + j]);
+        }
+        h = SplitMix64Finalizer(h);
+        auto [it, ins] = counts.try_emplace(
+            h, TupleBucket{.first_row = r, .count = 0, .full_hash = h});
+        ++it->second.count;
+      }
+      std::vector<TupleBucket> ranked;
+      for (const auto& [hk, tb] : counts) {
+        if (tb.count >= 2) {
+          ranked.push_back(tb);
+        }
+      }
+      std::ranges::sort(ranked, [](const TupleBucket& a, const TupleBucket& b) {
+        return a.count != b.count ? a.count > b.count
+                                  : a.full_hash < b.full_hash;
+      });
+      if (ranked.size() > kMaxMultiColMcvCount) {
+        ranked.resize(kMaxMultiColMcvCount);
+      }
+      // Marginal sample frequencies for PG-style base_freq.
+      std::vector<FlatHashMap<uint64_t, uint32_t>> marg(k);
+      for (size_t j = 0; j < k; ++j) {
+        for (size_t r = 0; r < nrows; ++r) {
+          ++marg[j][cell_hash[(r * k) + j]];
+        }
+      }
+      size_t approx_bytes = 2;
+      for (const TupleBucket& tb : ranked) {
+        MultiColMcvItem item;
+        item.count = std::max<uint64_t>(
+            1, static_cast<uint64_t>(std::llround(Dbl(tb.count) * scale)));
+        double bf = 1.0;
+        item.values.reserve(k);
+        const Row& row = sample->rows[tb.first_row];
+        bool valid_row = true;
+        size_t item_bytes = 17;
+        for (size_t j = 0; j < k; ++j) {
+          const size_t c = mapped[j];
+          const auto mit = marg[j].find(cell_hash[(tb.first_row * k) + j]);
+          bf *= mit != marg[j].end() ? Dbl(mit->second) / Dbl(nrows) : 0.0;
+          Value v = c < row.Count() ? row[c] : Value();
+          if (cell_trunc[(tb.first_row * k) + j] != 0) {
+            item.trunc_col_mask |= static_cast<uint16_t>(1U << j);
+          }
+          if (!v.IsNull() && !ValueWithinCellCap(v, kMaxMultiColMcvCellBytes)) {
+            if (v.type == ValueType::kVarChar || v.type == ValueType::kBytes) {
+              std::string s(v.value.varchar_value);
+              size_t cut = kMaxMultiColMcvCellBytes;
+              if (v.type == ValueType::kVarChar && !v.IsJson()) {
+                while (cut > 0 &&
+                       (static_cast<uint8_t>(s[cut]) & 0xC0U) == 0x80U) {
+                  --cut;
+                }
+              }
+              s.resize(cut);
+              Value tv = v.type == ValueType::kBytes ? Value::Bytes(s)
+                                                     : Value(std::move(s));
+              if (v.IsJson()) tv.SetJson();
+              v = std::move(tv);
+              item.trunc_col_mask |= static_cast<uint16_t>(1U << j);
+            } else {
+              valid_row = false;
+              break;
+            }
+          }
+          item_bytes += v.IsNull() ? 2 : std::max<size_t>(16, v.Size() + 8);
+          item.values.push_back(std::move(v));
+        }
+        if (!valid_row) {
+          continue;
+        }
+        if (item.trunc_col_mask != 0) {
+          item.tuple_hash = tb.full_hash;
+          item_bytes += 10;
+        }
+        item.base_freq = std::clamp(bf, 0.0, 1.0);
+        if (approx_bytes + item_bytes > (kMaxMultiColMcvBytes - 1024)) {
+          break;
+        }
+        approx_bytes += item_bytes;
+        mc.mcv.push_back(std::move(item));
+      }
+      mc.has_mcv = true;
+    }
+    if ((def.kinds_mask & kExtStatKindDeps) != 0 && k <= 8) {
+      const int max_det = k <= 4 ? static_cast<int>(k - 1) : 2;
+      const uint16_t full = static_cast<uint16_t>((1U << k) - 1U);
+      std::vector<std::pair<uint64_t, uint64_t>> pairs;
+      pairs.reserve(nrows);
+      for (uint16_t dm = 1; dm < full; ++dm) {
+        if (std::popcount(dm) > max_det) continue;
+        for (size_t dep = 0; dep < k; ++dep) {
+          if ((dm & (uint16_t{1} << dep)) != 0) continue;
+          pairs.clear();
+          for (size_t r = 0; r < nrows; ++r) {
+            if (cell_null[(r * k) + dep] != 0 ||
+                cell_trunc[(r * k) + dep] != 0) {
+              continue;
+            }
+            uint64_t dh = kMultiColTupleHashSeed ^ dm;
+            bool skip = false;
+            for (size_t j = 0; j < k; ++j) {
+              if ((dm & (uint16_t{1} << j)) == 0) continue;
+              if (cell_null[(r * k) + j] != 0 || cell_trunc[(r * k) + j] != 0) {
+                skip = true;
+                break;
+              }
+              dh = HashCombine64(dh, cell_hash[(r * k) + j]);
+            }
+            if (!skip) {
+              pairs.emplace_back(SplitMix64Finalizer(dh),
+                                 cell_hash[(r * k) + dep]);
+            }
+          }
+          const size_t vr = pairs.size();
+          if (vr < 8) continue;
+          std::ranges::sort(pairs);
+          size_t multi_g = 0, sup = 0, num = 0, den = 0;
+          for (size_t i = 0; i < vr;) {
+            size_t j = i + 1;
+            while (j < vr && pairs[j].first == pairs[i].first) ++j;
+            const size_t g = j - i;
+            if (g >= 2) {
+              ++multi_g;
+              sup += g;
+              size_t max_c = 1, run = 1;
+              for (size_t m = i + 1; m < j; ++m) {
+                if (pairs[m].second == pairs[m - 1].second) {
+                  ++run;
+                  max_c = std::max(max_c, run);
+                } else {
+                  run = 1;
+                }
+              }
+              num += max_c - 1;
+              den += g - 1;
+            }
+            i = j;
+          }
+          if (multi_g >= 2 && sup >= 8 && den > 0) {
+            const double deg = std::clamp(Dbl(num) / Dbl(den), 0.0, 1.0);
+            if (deg >= 0.01) {
+              mc.deps.push_back(MultiColDep{
+                  .det_mask = dm,
+                  .dep_idx = static_cast<uint8_t>(dep),
+                  .degree = deg,
+                  .support_rows = static_cast<uint32_t>(std::clamp<size_t>(
+                      sup, 1, std::numeric_limits<uint32_t>::max())),
+              });
+            }
+          }
+        }
+      }
+      std::ranges::sort(mc.deps,
+                        [](const MultiColDep& a, const MultiColDep& b) {
+                          if (a.degree != b.degree) return a.degree > b.degree;
+                          if (a.det_mask != b.det_mask)
+                            return a.det_mask < b.det_mask;
+                          return a.dep_idx < b.dep_idx;
+                        });
+      if (mc.deps.size() > kMaxMultiColDepCount) {
+        mc.deps.resize(kMaxMultiColDepCount);
+      }
+      mc.has_deps = true;
+    }
+    if (!mc.has_ndv && !mc.has_mcv && !mc.has_deps) {
+      continue;
+    }
+    entries.push_back(ExtendedStatEntry{
+        .user_declared = true,
+        .is_sampled = block_sampled,
+        .stat_name = AsciiToLower(def.stat_name),
+        .cols = std::move(mapped),
+        .payload = std::move(mc),
+    });
+  }
+  if (entries.empty()) {
+    return nullptr;
+  }
+  return std::make_shared<std::vector<ExtendedStatEntry>>(std::move(entries));
+}
+
 }  // namespace
 
 Status TableStatistics::Update(Transaction& txn, const Table& target,
-                               QueryMemoryGrant* grant) {
+                               QueryMemoryGrant* grant,
+                               const AnalyzeOptions& options) {
   QueryMemoryGrant* effective_grant = ResolveStatsGrant(grant);
   const Schema& schema = target.GetSchema();
   const uint64_t generation = target.LayoutGeneration();
@@ -9697,8 +10302,16 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     stats_ =
         std::make_shared<std::vector<ColumnStats>>(std::move(decoded.columns));
     row_sample_ = std::move(decoded.row_sample);
-    functional_deps_ = std::move(decoded.functional_deps);
     extended_stats_ = std::move(decoded.extended_stats);
+    if (!options.ext_stats_defs.empty() && row_sample_ != nullptr) {
+      auto built_ext = BuildMultiColStatsEntries(
+          schema, *stats_, row_sample_.get(), static_cast<size_t>(total_rows),
+          /*block_sampled=*/false, options.ext_stats_defs);
+      if (built_ext != nullptr) {
+        extended_stats_ = std::move(built_ext);
+      }
+    }
+    functional_deps_ = std::move(decoded.functional_deps);
     SetPhysicalStats(std::move(phys));
     SetIndexStats(std::move(idx_stats));
     is_measured_ = decoded.is_measured;
@@ -10305,9 +10918,19 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       }
     }
   }
+  for (const ExtendedStatDefinition& def : options.ext_stats_defs) {
+    for (const std::string& cn : def.col_names) {
+      const int off = schema.Offset(ColumnName("", cn));
+      if (off >= 0 && static_cast<size_t>(off) < col_count) {
+        fd_priority[static_cast<size_t>(off)] = 1;
+      }
+    }
+  }
   const bool fd_exact = !block_sampled && row_sample_ != nullptr &&
                         row_sample_->rows.size() == row_count_;
-  extended_stats_.reset();
+  extended_stats_ =
+      BuildMultiColStatsEntries(schema, *stats_, row_sample_.get(), row_count_,
+                                block_sampled, options.ext_stats_defs);
   functional_deps_ = DetectFunctionalDependencies(
       schema, *stats_, row_sample_.get(), fd_exact, row_count_, &fd_priority,
       extended_stats_.get());

@@ -120,6 +120,10 @@ class Database final : public CatalogReader {
 
   static constexpr std::string_view kViewKeyPrefix = "__view\x1e";
   static constexpr std::string_view kViewIndexKey = "__view_index\x1e";
+  static constexpr std::string_view kExtStatKeyPrefix = "__tinylamb_extstat__:";
+  static constexpr std::string_view kForeignKeyPrefix = "__tinylamb_fk__:";
+  static constexpr std::string_view kCheckConstraintPrefix =
+      "__tinylamb_chk__:";
   Status PutViewDefinition(TransactionContext& ctx, std::string_view name,
                            std::string_view query_text,
                            bool replace_existing = false);
@@ -154,7 +158,17 @@ class Database final : public CatalogReader {
   Status UpdateStatistics(TransactionContext& ctx, std::string_view schema_name,
                           const TableStatistics& ts);
   Status RefreshStatistics(TransactionContext& ctx,
-                           std::string_view schema_name);
+                           std::string_view schema_name,
+                           const AnalyzeOptions& options = {});
+
+  Status CreateExtendedStatistics(TransactionContext& ctx,
+                                  const ExtendedStatDefinition& def,
+                                  bool if_not_exists = false);
+  StatusOr<std::string> DropExtendedStatistics(TransactionContext& ctx,
+                                               std::string_view stat_name,
+                                               bool if_exists = false);
+  StatusOr<std::vector<ExtendedStatDefinition>> ListExtendedStatisticsForTable(
+      TransactionContext& ctx, std::string_view table_name);
 
   // 3B statistics freshness tracking & coalesced Auto-ANALYZE.
   void RecordTableDmlCommitted(std::string_view table_name,
@@ -451,7 +465,24 @@ class Database final : public CatalogReader {
   void MarkTableStatsPublished(std::string_view canonical_name,
                                page_id_t first_pid, uint64_t layout_generation,
                                uint64_t rows);
+  void MarkTableStatsMetaChanged(std::string_view canonical_name,
+                                 bool mark_needs_auto_analyze);
   void FlushPendingStatsModificationCounts();
+
+  Status DeleteExtendedStatisticsForTableLocked(TransactionContext& ctx,
+                                                std::string_view canonical,
+                                                bool* any_mutated = nullptr);
+  Status RenameExtendedStatisticsTableLocked(TransactionContext& ctx,
+                                             std::string_view old_canonical,
+                                             std::string_view new_canonical);
+  Status RenameExtendedStatisticsColumnLocked(TransactionContext& ctx,
+                                              std::string_view canonical,
+                                              std::string_view old_column,
+                                              std::string_view new_column);
+
+  mutable std::mutex temp_meta_mu_;
+  // Keyed by "<scope>:<lower_stat_name>" for TEMP tables (never persisted).
+  std::unordered_map<std::string, ExtendedStatDefinition> temp_ext_stats_;
 
   mutable std::mutex stats_freshness_mu_;
   std::condition_variable stats_freshness_cv_;

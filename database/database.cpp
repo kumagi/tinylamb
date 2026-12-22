@@ -1598,6 +1598,87 @@ std::string MaterializedViewKey(std::string_view name) {
 std::string ViewKey(std::string_view name) {
   return PrefixedLowerKey(Database::kViewKeyPrefix, name);
 }
+std::string ExtStatKey(std::string_view name) {
+  return PrefixedLowerKey(Database::kExtStatKeyPrefix, name);
+}
+std::string TempExtStatMapKey(uint64_t scope, std::string_view name) {
+  return std::to_string(scope) + ":" + AsciiToLower(name);
+}
+
+constexpr std::string_view kFunctionOverloadKeyPrefix = "__tinylamb_fn__:";
+
+bool IsReservedFunctionsCatalogKey(std::string_view key) noexcept {
+  return key.starts_with(kFunctionOverloadKeyPrefix) ||
+         key.starts_with(Database::kMaterializedViewKeyPrefix) ||
+         key.starts_with(Database::kViewKeyPrefix) ||
+         key == Database::kViewIndexKey ||
+         key.starts_with(Database::kExtStatKeyPrefix) ||
+         key.starts_with(Database::kForeignKeyPrefix) ||
+         key.starts_with(Database::kCheckConstraintPrefix);
+}
+
+StatusOr<std::string> EncodeExtendedStatDefV1(
+    const ExtendedStatDefinition& def) {
+  if (def.stat_name.empty() || def.stat_name.size() > 256 ||
+      def.table_canonical.empty() || def.kinds_mask == 0 ||
+      (def.kinds_mask & ~kExtStatKindAll) != 0 || def.col_names.size() < 2 ||
+      def.col_names.size() > 16) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid extended statistics definition");
+  }
+  std::string out;
+  Encoder enc(out);
+  enc << kExtStatDefMagicV1 << std::string_view(def.stat_name)
+      << std::string_view(def.table_canonical) << def.kinds_mask
+      << static_cast<slot_t>(def.col_names.size());
+  for (const std::string& c : def.col_names) {
+    if (c.empty()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "empty column name in extended statistics");
+    }
+    enc << std::string_view(c);
+  }
+  RETURN_IF_FAIL(enc.GetStatus());
+  return out;
+}
+
+StatusOr<ExtendedStatDefinition> DecodeExtendedStatDefV1(
+    std::string_view encoded) {
+  try {
+    detail::StringViewBuffer buf(encoded);
+    std::istream ss(&buf);
+    Decoder dec(ss);
+    uint64_t magic = 0;
+    ExtendedStatDefinition def;
+    slot_t count = 0;
+    dec >> magic >> def.stat_name >> def.table_canonical >> def.kinds_mask >>
+        count;
+    if (ss.fail() || dec.Failed() || magic != kExtStatDefMagicV1 ||
+        def.stat_name.empty() || def.stat_name.size() > 256 ||
+        def.table_canonical.empty() || def.kinds_mask == 0 ||
+        (def.kinds_mask & ~kExtStatKindAll) != 0 || count < 2 || count > 16) {
+      return StatusError(StatusCode::kCorrupt,
+                         "corrupt TLESDEF1 extended statistics definition");
+    }
+    def.col_names.reserve(count);
+    for (slot_t i = 0; i < count; ++i) {
+      std::string col;
+      dec >> col;
+      if (ss.fail() || dec.Failed() || col.empty()) {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt TLESDEF1 column list");
+      }
+      def.col_names.push_back(std::move(col));
+    }
+    if (ss.fail() || dec.Failed() || !dec.AtEnd()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "TLESDEF1 trailing or truncated bytes");
+    }
+    return def;
+  } catch (...) {
+    return StatusFromCurrentException("DecodeExtendedStatDefV1 failed");
+  }
+}
 
 void RunTestHook(std::mutex& mu, const std::function<void()>& hook_member) {
   std::function<void()> hook;
@@ -2274,6 +2355,11 @@ Status Database::DropTable(TransactionContext& ctx,
         !st.ok()) {
       return fail_drop(st);
     }
+    if (const Status st = DeleteExtendedStatisticsForTableLocked(
+            ctx, canonical, &any_destructive_mutation);
+        !st.ok()) {
+      return fail_drop(st);
+    }
     if (const Status cst = catalog_.Delete(ctx.txn_, canonical);
         cst != Status::kSuccess) {
       return fail_drop(cst);
@@ -2615,6 +2701,12 @@ Status Database::RenameTable(TransactionContext& ctx,
       !st.ok()) {
     return unwind_rename(st);
   }
+  if (const Status st =
+          RenameExtendedStatisticsTableLocked(ctx, canonical, target);
+      !st.ok()) {
+    ctx.txn_.MarkFailed();
+    return unwind_rename(st);
+  }
   std::shared_ptr<TableIncarnation> renamed_incarnation;
   {
     std::shared_lock incarnation_lock(table_incarnations_mu_);
@@ -2725,6 +2817,14 @@ Status Database::RenameColumn(TransactionContext& ctx,
       static_cast<size_t>(offset), new_column);
   ASSIGN_OR_RETURN(std::string, encoded, TryEncode(renamed));
   RETURN_IF_FAIL(catalog_.Update(ctx.txn_, canonical, encoded));
+  if (!IdentifierEquals(old_column, new_column)) {
+    if (const Status st = RenameExtendedStatisticsColumnLocked(
+            ctx, canonical, old_column, new_column);
+        !st.ok()) {
+      ctx.txn_.MarkFailed();
+      return st;
+    }
+  }
   ctx.EraseCachedRelation(canonical);
   MarkCatalogMutated(ctx);
   return Status::kSuccess;
@@ -3042,8 +3142,7 @@ StatusOr<Function> Database::GetOrAddFunction(TransactionContext& ctx,
   };
   std::scoped_lock lock(catalog_mu_);
   const std::string canonical_name = AsciiToLower(function_name);
-  constexpr std::string_view kFunctionOverloadPrefix = "__tinylamb_fn__:";
-  const std::string overload_key = std::string(kFunctionOverloadPrefix) +
+  const std::string overload_key = std::string(kFunctionOverloadKeyPrefix) +
                                    std::to_string(canonical_name.size()) + ":" +
                                    canonical_name + ":" +
                                    std::to_string(argument_count);
@@ -3055,9 +3154,7 @@ StatusOr<Function> Database::GetOrAddFunction(TransactionContext& ctx,
       BPlusTreeIterator iter = functions_.Begin(ctx.txn_);
       for (; iter.IsValid(); ++iter) {
         const std::string& key = iter.Key();
-        if (key.starts_with(kFunctionOverloadPrefix) ||
-            key.starts_with(kMaterializedViewKeyPrefix) ||
-            key.starts_with(kViewKeyPrefix) || key == kViewIndexKey) {
+        if (IsReservedFunctionsCatalogKey(key)) {
           continue;
         }
         if (IdentifierEquals(key, canonical_name)) {
@@ -3711,12 +3808,13 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
 }
 
 Status Database::RefreshStatistics(TransactionContext& ctx,
-                                   std::string_view schema_name) {
+                                   std::string_view schema_name,
+                                   const AnalyzeOptions& options) {
   ASSIGN_OR_RETURN(Table, tbl,
                    GetTableWithNotFoundMsg(*this, ctx, schema_name));
   const std::string canonical(tbl.GetSchema().Name());
   const std::string key = AsciiToLower(canonical);
-  if (ctx.txn_.WriteSetEmpty()) {
+  if (ctx.txn_.WriteSetEmpty() && options.ext_stats_defs.empty()) {
     bool coalesced = false;
     {
       std::unique_lock lock(stats_freshness_mu_);
@@ -3744,9 +3842,432 @@ Status Database::RefreshStatistics(TransactionContext& ctx,
       return Status::kSuccess;
     }
   }
+  AnalyzeOptions effective = options;
+  if (effective.ext_stats_defs.empty()) {
+    ASSIGN_OR_RETURN(std::vector<ExtendedStatDefinition>, defs,
+                     ListExtendedStatisticsForTable(ctx, canonical));
+    effective.ext_stats_defs = std::move(defs);
+  }
   TableStatistics stats(tbl.GetSchema());
-  RETURN_IF_FAIL(stats.Update(ctx.txn_, tbl));
+  RETURN_IF_FAIL(stats.Update(ctx.txn_, tbl, nullptr, effective));
   return UpdateStatistics(ctx, schema_name, stats);
+}
+
+void Database::MarkTableStatsMetaChanged(std::string_view canonical_name,
+                                         bool mark_needs_auto_analyze) {
+  const std::string key = AsciiToLower(canonical_name);
+  std::scoped_lock lock(stats_freshness_mu_);
+  auto& entry = stats_freshness_[key];
+  ++entry.analyze_generation;
+  if (mark_needs_auto_analyze && !entry.needs_auto_analyze) {
+    entry.needs_auto_analyze = true;
+    pending_auto_analyze_hint_.fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+Status Database::CreateExtendedStatistics(TransactionContext& ctx,
+                                          const ExtendedStatDefinition& def,
+                                          bool if_not_exists) {
+  std::scoped_lock lock(catalog_mu_);
+  if (def.stat_name.empty() || def.stat_name.size() > 256) {
+    return Err(StatusCode::kInvalidArgument, "invalid statistics name");
+  }
+  if (def.kinds_mask == 0 || (def.kinds_mask & ~kExtStatKindAll) != 0) {
+    return Err(StatusCode::kInvalidArgument, "invalid statistics kind");
+  }
+  if (def.col_names.size() < 2 || def.col_names.size() > 16) {
+    return Err(StatusCode::kInvalidArgument,
+               "CREATE STATISTICS requires between 2 and 16 columns");
+  }
+  ASSIGN_OR_RETURN(Table, tbl,
+                   GetTableWithNotFoundMsg(*this, ctx, def.table_canonical));
+  const Schema& schema = tbl.GetSchema();
+  const std::string canonical(schema.Name());
+  ExtendedStatDefinition normalized;
+  normalized.stat_name = AsciiToLower(def.stat_name);
+  normalized.table_canonical = canonical;
+  normalized.kinds_mask = def.kinds_mask;
+  normalized.col_names.reserve(def.col_names.size());
+  for (const std::string& cn : def.col_names) {
+    const int off = schema.Offset(ColumnName("", cn));
+    if (off < 0) {
+      return Err(StatusCode::kNotExists,
+                 "column " + cn + " not found in " + canonical);
+    }
+    const Column& col = schema.GetColumn(static_cast<size_t>(off));
+    if (col.IsVector()) {
+      return Err(StatusCode::kInvalidArgument,
+                 "CREATE STATISTICS does not support VECTOR column " + cn);
+    }
+    const std::string col_canon(col.Name().name);
+    if (std::ranges::any_of(normalized.col_names, [&](const std::string& prev) {
+          return IdentifierEquals(prev, col_canon);
+        })) {
+      return Err(StatusCode::kInvalidArgument,
+                 "duplicate column " + cn + " in CREATE STATISTICS");
+    }
+    normalized.col_names.push_back(col_canon);
+  }
+  if (IsTempTablePhysicalName(canonical)) {
+    const uint64_t scope = ctx.TempSessionScope();
+    const std::string mkey = TempExtStatMapKey(scope, normalized.stat_name);
+    const std::string scope_prefix = std::to_string(scope) + ":";
+    std::scoped_lock tlock(temp_meta_mu_);
+    if (temp_ext_stats_.contains(mkey)) {
+      return if_not_exists
+                 ? Status::kSuccess
+                 : Err(StatusCode::kAlreadyExists,
+                       "statistics " + def.stat_name + " already exists");
+    }
+    size_t table_count = 0;
+    for (const auto& [k, v] : temp_ext_stats_) {
+      if (k.starts_with(scope_prefix) &&
+          IdentifierEquals(v.table_canonical, canonical)) {
+        ++table_count;
+      }
+    }
+    if (table_count >= kMaxUserExtendedStatsPerTable) {
+      return Err(StatusCode::kInvalidArgument,
+                 "too many extended statistics objects on table " + canonical);
+    }
+    temp_ext_stats_.emplace(mkey, normalized);
+    ctx.txn_.AddFinishHook(
+        MakeFinishHook([this, mkey, canonical](TransactionStatus status) {
+          if (status == TransactionStatus::kCommitted) {
+            MarkTableStatsMetaChanged(canonical,
+                                      /*mark_needs_auto_analyze=*/true);
+          } else {
+            std::scoped_lock tl(temp_meta_mu_);
+            temp_ext_stats_.erase(mkey);
+          }
+        }));
+    ctx.txn_.MarkStatsDirty(AsciiToLower(canonical));
+    return Status::kSuccess;
+  }
+  const std::string key = ExtStatKey(normalized.stat_name);
+  const auto existing = functions_.ReadVisible(ctx.txn_, key);
+  if (existing.HasValue()) {
+    return if_not_exists
+               ? Status::kSuccess
+               : Err(StatusCode::kAlreadyExists,
+                     "statistics " + def.stat_name + " already exists");
+  }
+  if (existing.GetStatus() != Status::kNotExists) {
+    return existing.GetStatus();
+  }
+  size_t table_count = 0;
+  BPlusTreeIterator iter = functions_.Begin(ctx.txn_);
+  for (; iter.IsValid(); ++iter) {
+    const std::string& k = iter.Key();
+    if (!k.starts_with(kExtStatKeyPrefix)) continue;
+    ASSIGN_OR_RETURN(ExtendedStatDefinition, cur,
+                     DecodeExtendedStatDefV1(iter.Value()));
+    if (IdentifierEquals(cur.table_canonical, canonical)) {
+      ++table_count;
+    }
+  }
+  RETURN_IF_FAIL(iter.GetStatus());
+  if (table_count >= kMaxUserExtendedStatsPerTable) {
+    return Err(StatusCode::kInvalidArgument,
+               "too many extended statistics objects on table " + canonical);
+  }
+  ASSIGN_OR_RETURN(std::string, encoded, EncodeExtendedStatDefV1(normalized));
+  RETURN_IF_FAIL(functions_.Insert(ctx.txn_, key, encoded));
+  ctx.txn_.MarkStatsDirty(AsciiToLower(canonical));
+  ctx.txn_.AddFinishHook(
+      MakeFinishHook([this, canonical](TransactionStatus status) {
+        if (status == TransactionStatus::kCommitted) {
+          MarkTableStatsMetaChanged(canonical,
+                                    /*mark_needs_auto_analyze=*/true);
+        }
+      }));
+  return Status::kSuccess;
+}
+
+StatusOr<std::string> Database::DropExtendedStatistics(
+    TransactionContext& ctx, std::string_view stat_name, bool if_exists) {
+  std::scoped_lock lock(catalog_mu_);
+  if (stat_name.empty()) {
+    return Err(StatusCode::kInvalidArgument, "invalid statistics name");
+  }
+  const std::string lower_name = AsciiToLower(stat_name);
+  std::string table_canonical;
+  const uint64_t scope = ctx.TempSessionScope();
+  const std::string temp_key = TempExtStatMapKey(scope, lower_name);
+  bool found_temp = false;
+  ExtendedStatDefinition prev_temp;
+  {
+    std::scoped_lock tlock(temp_meta_mu_);
+    if (auto it = temp_ext_stats_.find(temp_key); it != temp_ext_stats_.end()) {
+      found_temp = true;
+      prev_temp = std::move(it->second);
+      table_canonical = prev_temp.table_canonical;
+      temp_ext_stats_.erase(it);
+    }
+  }
+  if (!found_temp) {
+    const std::string key = ExtStatKey(lower_name);
+    const auto existing = functions_.ReadVisible(ctx.txn_, key);
+    if (existing.GetStatus() == Status::kNotExists) {
+      if (if_exists) {
+        return std::string();
+      }
+      return Err(StatusCode::kNotExists,
+                 "statistics " + std::string(stat_name) + " does not exist");
+    }
+    if (!existing.HasValue()) {
+      return existing.GetStatus();
+    }
+    ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
+                     DecodeExtendedStatDefV1(existing.Value()));
+    table_canonical = def.table_canonical;
+    RETURN_IF_FAIL(functions_.Delete(ctx.txn_, key));
+  }
+  // Remove matching TLSTEXT9 entry if statistics currently exist for the table.
+  auto tbl_or = GetTable(ctx, table_canonical);
+  if (tbl_or.HasValue()) {
+    auto st_or = GetStatistics(ctx, table_canonical);
+    if (st_or.HasValue() && st_or.Value().ExtendedStats() != nullptr) {
+      TableStatistics updated = st_or.MoveValue();
+      std::vector<ExtendedStatEntry> kept;
+      bool removed = false;
+      for (const ExtendedStatEntry& e : *updated.ExtendedStats()) {
+        if (e.user_declared && IdentifierEquals(e.stat_name, lower_name)) {
+          removed = true;
+        } else {
+          kept.push_back(e);
+        }
+      }
+      if (removed) {
+        updated.SetExtendedStats(std::move(kept));
+        bool any_written = false;
+        const Status wst = WriteSplitStatistics(
+            statistics_, ctx.txn_, table_canonical, updated, &any_written);
+        if (!wst.ok()) {
+          if (found_temp) {
+            std::scoped_lock tlock(temp_meta_mu_);
+            temp_ext_stats_.emplace(temp_key, std::move(prev_temp));
+          }
+          if (any_written) ctx.txn_.MarkFailed();
+          return wst;
+        }
+      }
+    }
+  }
+  ctx.EraseCachedRelation(table_canonical);
+  ctx.txn_.MarkStatsDirty(AsciiToLower(table_canonical));
+  if (found_temp) {
+    ctx.txn_.AddFinishHook(
+        MakeFinishHook([this, temp_key, prev_temp = std::move(prev_temp),
+                        table_canonical](TransactionStatus status) {
+          if (status == TransactionStatus::kCommitted) {
+            MarkTableStatsMetaChanged(table_canonical,
+                                      /*mark_needs_auto_analyze=*/false);
+          } else {
+            std::scoped_lock tl(temp_meta_mu_);
+            temp_ext_stats_.emplace(temp_key, prev_temp);
+          }
+        }));
+  } else {
+    ctx.txn_.AddFinishHook(
+        MakeFinishHook([this, table_canonical](TransactionStatus status) {
+          if (status == TransactionStatus::kCommitted) {
+            MarkTableStatsMetaChanged(table_canonical,
+                                      /*mark_needs_auto_analyze=*/false);
+          }
+        }));
+  }
+  return table_canonical;
+}
+
+StatusOr<std::vector<ExtendedStatDefinition>>
+Database::ListExtendedStatisticsForTable(TransactionContext& ctx,
+                                         std::string_view table_name) {
+  std::vector<ExtendedStatDefinition> out;
+  if (IsTempTablePhysicalName(table_name)) {
+    const std::string scope_prefix =
+        std::to_string(ctx.TempSessionScope()) + ":";
+    std::scoped_lock tlock(temp_meta_mu_);
+    for (const auto& [k, v] : temp_ext_stats_) {
+      if (k.starts_with(scope_prefix) &&
+          IdentifierEquals(v.table_canonical, table_name)) {
+        out.push_back(v);
+      }
+    }
+    std::ranges::sort(out, {}, &ExtendedStatDefinition::stat_name);
+    return out;
+  }
+  BPlusTreeIterator iter = functions_.Begin(ctx.txn_);
+  for (; iter.IsValid(); ++iter) {
+    const std::string& k = iter.Key();
+    if (!k.starts_with(kExtStatKeyPrefix)) continue;
+    auto vis = functions_.ReadVisible(ctx.txn_, k);
+    if (vis.GetStatus() == Status::kNotExists) continue;
+    if (!vis.HasValue()) return vis.GetStatus();
+    ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
+                     DecodeExtendedStatDefV1(vis.Value()));
+    if (IdentifierEquals(def.table_canonical, table_name)) {
+      out.push_back(std::move(def));
+    }
+  }
+  RETURN_IF_FAIL(iter.GetStatus());
+  std::ranges::sort(out, {}, &ExtendedStatDefinition::stat_name);
+  return out;
+}
+
+Status Database::DeleteExtendedStatisticsForTableLocked(
+    TransactionContext& ctx, std::string_view canonical, bool* any_mutated) {
+  if (IsTempTablePhysicalName(canonical)) {
+    std::vector<std::pair<std::string, ExtendedStatDefinition>> removed;
+    {
+      std::scoped_lock tlock(temp_meta_mu_);
+      for (auto it = temp_ext_stats_.begin(); it != temp_ext_stats_.end();) {
+        if (IdentifierEquals(it->second.table_canonical, canonical)) {
+          removed.emplace_back(it->first, std::move(it->second));
+          it = temp_ext_stats_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    if (!removed.empty()) {
+      ctx.txn_.AddFinishHook(MakeFinishHook(
+          [this, removed = std::move(removed)](TransactionStatus status) {
+            if (status != TransactionStatus::kCommitted) {
+              std::scoped_lock tl(temp_meta_mu_);
+              for (const auto& [k, v] : removed) {
+                temp_ext_stats_.try_emplace(k, v);
+              }
+            }
+          }));
+    }
+    return Status::kSuccess;
+  }
+  std::vector<std::string> keys;
+  BPlusTreeIterator iter = functions_.Begin(ctx.txn_);
+  for (; iter.IsValid(); ++iter) {
+    const std::string& k = iter.Key();
+    if (!k.starts_with(kExtStatKeyPrefix)) continue;
+    ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
+                     DecodeExtendedStatDefV1(iter.Value()));
+    if (IdentifierEquals(def.table_canonical, canonical)) {
+      keys.push_back(k);
+    }
+  }
+  RETURN_IF_FAIL(iter.GetStatus());
+  for (const std::string& k : keys) {
+    RETURN_IF_FAIL(DeleteTreeKeyIfPresent(functions_, ctx.txn_, k));
+    if (any_mutated != nullptr) *any_mutated = true;
+  }
+  return Status::kSuccess;
+}
+
+Status Database::RenameExtendedStatisticsTableLocked(
+    TransactionContext& ctx, std::string_view old_canonical,
+    std::string_view new_canonical) {
+  if (IsTempTablePhysicalName(old_canonical)) {
+    std::vector<std::string> keys;
+    {
+      std::scoped_lock tlock(temp_meta_mu_);
+      for (auto& [k, v] : temp_ext_stats_) {
+        if (IdentifierEquals(v.table_canonical, old_canonical)) {
+          v.table_canonical = std::string(new_canonical);
+          keys.push_back(k);
+        }
+      }
+    }
+    if (!keys.empty()) {
+      ctx.txn_.AddFinishHook(MakeFinishHook(
+          [this, keys = std::move(keys),
+           old_name = std::string(old_canonical)](TransactionStatus status) {
+            if (status != TransactionStatus::kCommitted) {
+              std::scoped_lock tl(temp_meta_mu_);
+              for (const std::string& k : keys) {
+                if (auto it = temp_ext_stats_.find(k);
+                    it != temp_ext_stats_.end()) {
+                  it->second.table_canonical = old_name;
+                }
+              }
+            }
+          }));
+    }
+    return Status::kSuccess;
+  }
+  std::vector<std::pair<std::string, ExtendedStatDefinition>> to_update;
+  BPlusTreeIterator iter = functions_.Begin(ctx.txn_);
+  for (; iter.IsValid(); ++iter) {
+    const std::string& k = iter.Key();
+    if (!k.starts_with(kExtStatKeyPrefix)) continue;
+    ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
+                     DecodeExtendedStatDefV1(iter.Value()));
+    if (IdentifierEquals(def.table_canonical, old_canonical)) {
+      def.table_canonical = std::string(new_canonical);
+      to_update.emplace_back(k, std::move(def));
+    }
+  }
+  RETURN_IF_FAIL(iter.GetStatus());
+  for (const auto& [k, def] : to_update) {
+    ASSIGN_OR_RETURN(std::string, enc, EncodeExtendedStatDefV1(def));
+    RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, k, enc));
+  }
+  return Status::kSuccess;
+}
+
+Status Database::RenameExtendedStatisticsColumnLocked(
+    TransactionContext& ctx, std::string_view canonical,
+    std::string_view old_column, std::string_view new_column) {
+  auto rewrite = [&](ExtendedStatDefinition& def) -> bool {
+    bool changed = false;
+    for (std::string& cn : def.col_names) {
+      if (IdentifierEquals(cn, old_column)) {
+        cn = std::string(new_column);
+        changed = true;
+      }
+    }
+    return changed;
+  };
+  if (IsTempTablePhysicalName(canonical)) {
+    std::vector<std::pair<std::string, ExtendedStatDefinition>> prevs;
+    {
+      std::scoped_lock tlock(temp_meta_mu_);
+      for (auto& [k, v] : temp_ext_stats_) {
+        if (!IdentifierEquals(v.table_canonical, canonical)) continue;
+        ExtendedStatDefinition copy = v;
+        if (rewrite(v)) {
+          prevs.emplace_back(k, std::move(copy));
+        }
+      }
+    }
+    if (!prevs.empty()) {
+      ctx.txn_.AddFinishHook(MakeFinishHook(
+          [this, prevs = std::move(prevs)](TransactionStatus status) {
+            if (status != TransactionStatus::kCommitted) {
+              std::scoped_lock tl(temp_meta_mu_);
+              for (const auto& [k, v] : prevs) {
+                temp_ext_stats_.insert_or_assign(k, v);
+              }
+            }
+          }));
+    }
+    return Status::kSuccess;
+  }
+  std::vector<std::pair<std::string, ExtendedStatDefinition>> to_update;
+  BPlusTreeIterator iter = functions_.Begin(ctx.txn_);
+  for (; iter.IsValid(); ++iter) {
+    const std::string& k = iter.Key();
+    if (!k.starts_with(kExtStatKeyPrefix)) continue;
+    ASSIGN_OR_RETURN(ExtendedStatDefinition, def,
+                     DecodeExtendedStatDefV1(iter.Value()));
+    if (IdentifierEquals(def.table_canonical, canonical) && rewrite(def)) {
+      to_update.emplace_back(k, std::move(def));
+    }
+  }
+  RETURN_IF_FAIL(iter.GetStatus());
+  for (const auto& [k, def] : to_update) {
+    ASSIGN_OR_RETURN(std::string, enc, EncodeExtendedStatDefV1(def));
+    RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, k, enc));
+  }
+  return Status::kSuccess;
 }
 
 void Database::MarkTableStatsPublished(std::string_view canonical_name,

@@ -5124,6 +5124,33 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
   }
   const auto explain_planning_start = SteadyClock::now();
   if (!explain) {
+    if (const auto ext_stat = ParseCreateDropStatistics(sql)) {
+      if (select_only_) return reject_command();
+      if (!ext_stat->error.empty()) {
+        return finish(
+            Fail(&last_error_, SC::kInvalidArgument, ext_stat->error));
+      }
+      last_statement_type_ = ST::kAnalyze;
+      result_column_names_ = {"command", "statistics"};
+      result_column_types_ = {VT::kVarChar, VT::kVarChar};
+      result_columns_.clear();
+      return run_guarded([&] {
+        string affected;
+        auto executed =
+            PipelineGraph::ExecuteCommand({ST::kAnalyze}, ctx, [&](ST) {
+              return ExecuteCreateDropStatistics(*database_, ctx, *ext_stat,
+                                                 &affected);
+            });
+        if (ce_feedback_ != nullptr && !affected.empty()) {
+          const string lower = AsciiToLower(affected);
+          (void)ce_feedback_->InvalidateTable(lower);
+          ctx.txn_.AddFinishHook(make_shared<CeFeedbackAbortClearHook>(
+              ce_feedback_, vector<string>{lower}));
+          analyze_invalidation_handled = true;
+        }
+        return executed;
+      });
+    }
     if (const auto analyze = ParseAnalyze(sql)) {
       if (select_only_) return reject_command();
       last_statement_type_ = ST::kAnalyze;

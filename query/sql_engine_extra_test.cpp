@@ -7226,4 +7226,121 @@ TEST_F(SqlEngineExtraTest, InsertReturningEarlyStopRecordsFullBufferedCount) {
   EXPECT_EQ(database_->TablePendingMutations("ire_t"), 1205U);
 }
 
+TEST_F(SqlEngineExtraTest,
+       CreateDropExtendedStatisticsEndToEndAndDdlMaintenance) {
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx,
+           "CREATE TABLE es_t (a INT64, b INT64, c INT64)");
+    RunSql(engine_.get(), &ctx, "CREATE TABLE es_other (x INT64)");
+    for (int64_t i = 0; i < 200; ++i) {
+      const int64_t a = i < 120 ? 1 : (i % 10);
+      const int64_t b = a * 10;
+      RunSql(engine_.get(), &ctx,
+             "INSERT INTO es_t VALUES (" + std::to_string(a) + ", " +
+                 std::to_string(b) + ", " + std::to_string(i % 5) + ")");
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  const uint64_t schema_before = database_->SchemaEpoch();
+  const uint64_t stats_ep_before = database_->TableStatsEpoch("es_t");
+  const uint64_t other_ep_before = database_->TableStatsEpoch("es_other");
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx,
+           "CREATE STATISTICS s_ab (ndistinct, dependencies, mcv) "
+           "ON a, b FROM es_t;");
+    RunSql(engine_.get(), &ctx,
+           "CREATE STATISTICS IF NOT EXISTS s_ab ON a, b FROM es_t;");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  EXPECT_EQ(database_->SchemaEpoch(), schema_before);
+  EXPECT_GT(database_->TableStatsEpoch("es_t"), stats_ep_before);
+  EXPECT_EQ(database_->TableStatsEpoch("es_other"), other_ep_before);
+
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx, "ANALYZE es_t;");
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("es_t"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          database_->GetStatistics(ctx, "es_t"));
+    ASSERT_NE(st.ExtendedStats(), nullptr);
+    ASSERT_EQ(st.ExtendedStats()->size(), 1U);
+    const auto& entry = (*st.ExtendedStats())[0];
+    EXPECT_TRUE(entry.user_declared);
+    EXPECT_EQ(entry.stat_name, "s_ab");
+    const auto* mc = std::get_if<MultiColStats>(&entry.payload);
+    ASSERT_NE(mc, nullptr);
+    EXPECT_TRUE(mc->has_ndv);
+    EXPECT_TRUE(mc->has_mcv);
+    EXPECT_TRUE(mc->has_deps);
+    EXPECT_NEAR(st.EstimateDistinctRows({0, 1}), 10.0, 1.0);
+    const Expression eq_ab = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("es_t", "a")),
+                            BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1}))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("es_t", "b")),
+                            BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{10}))));
+    EXPECT_NEAR(st.EstimateSelectivity(tbl->GetSchema(), eq_ab), 128.0 / 200.0,
+                0.08);
+    // Auto-FD skips (0 -> 1) when covered by user-declared kMultiColStats.
+    if (st.FunctionalDeps() != nullptr) {
+      for (const auto& fd : *st.FunctionalDeps()) {
+        EXPECT_FALSE(fd.determinant_cols == std::vector<size_t>{0} &&
+                     fd.dependent_col == 1);
+      }
+    }
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+
+  // RENAME COLUMN + RENAME TABLE keep the definition valid; DROP removes it.
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx, "ALTER TABLE es_t RENAME COLUMN b TO b2");
+    RunSql(engine_.get(), &ctx, "ALTER TABLE es_t RENAME TO es_t2");
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<ExtendedStatDefinition>, defs,
+        database_->ListExtendedStatisticsForTable(ctx, "es_t2"));
+    ASSERT_EQ(defs.size(), 1U);
+    EXPECT_EQ(defs[0].col_names, (std::vector<std::string>{"a", "b2"}));
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  const uint64_t ep_before_drop = database_->TableStatsEpoch("es_t2");
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx, "DROP STATISTICS s_ab;");
+    RunSql(engine_.get(), &ctx, "DROP STATISTICS IF EXISTS s_ab;");
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<ExtendedStatDefinition>, defs,
+        database_->ListExtendedStatisticsForTable(ctx, "es_t2"));
+    EXPECT_TRUE(defs.empty());
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          database_->GetStatistics(ctx, "es_t2"));
+    EXPECT_TRUE(st.ExtendedStats() == nullptr || st.ExtendedStats()->empty());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_GT(database_->TableStatsEpoch("es_t2"), ep_before_drop);
+
+  // TEMP table extended statistics stay session-local (and rollback on abort).
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx, "CREATE TEMP TABLE es_tmp (p INT64, q INT64)");
+    RunSql(engine_.get(), &ctx, "CREATE STATISTICS s_tmp ON p, q FROM es_tmp");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx, "DROP STATISTICS s_tmp");
+    ASSERT_EQ(ctx.Abort(), Status::kSuccess);
+  }
+  {
+    TransactionContext ctx = database_->BeginContext();
+    RunSql(engine_.get(), &ctx, "DROP TABLE es_tmp");
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+}
+
 }  // namespace tinylamb

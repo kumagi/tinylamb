@@ -764,6 +764,27 @@ class ColumnStats {
   std::shared_ptr<const CompositeColumnStats> composite_stats_;
 };
 
+inline constexpr uint64_t kExtStatDefMagicV1 = 0x544C455344454631ULL;
+inline constexpr uint8_t kExtStatKindNdv = 1U << 0U;
+inline constexpr uint8_t kExtStatKindMcv = 1U << 1U;
+inline constexpr uint8_t kExtStatKindDeps = 1U << 2U;
+inline constexpr uint8_t kExtStatKindAll =
+    kExtStatKindNdv | kExtStatKindMcv | kExtStatKindDeps;
+inline constexpr size_t kMaxUserExtendedStatsPerTable = 32;
+
+struct ExtendedStatDefinition {
+  std::string stat_name;
+  std::string table_canonical;
+  uint8_t kinds_mask{kExtStatKindAll};
+  std::vector<std::string> col_names;
+
+  bool operator==(const ExtendedStatDefinition&) const = default;
+};
+
+struct AnalyzeOptions {
+  std::vector<ExtendedStatDefinition> ext_stats_defs;
+};
+
 class TableStatistics {
  public:
   explicit TableStatistics(const Schema& schema);
@@ -775,7 +796,8 @@ class TableStatistics {
   ~TableStatistics() = default;
 
   Status Update(Transaction& txn, const Table& target,
-                QueryMemoryGrant* grant = nullptr);
+                QueryMemoryGrant* grant = nullptr,
+                const AnalyzeOptions& options = {});
 
   // Inverse selectivity kept for the existing Plan API. A return value of 10
   // means that approximately one tenth of the input rows survive.

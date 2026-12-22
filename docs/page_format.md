@@ -387,3 +387,13 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   with `Status::kInvalidArgument`; `DecodeTlcsStatsV9` rejects embedded
   `TLSTEXT9` entries with `ext_flags.is_sampled`, CRC32C mismatches, or
   trailing bytes with `Status::kCorrupt`.
+- **Extended statistics definitions (`functions_` key
+  `__tinylamb_extstat__:<lower_stat_name>`, `TLESDEF1`,
+  `0x544C455344454631`)**:
+  `magic` (`u64`), `stat_name` (`string`, `1..256 B`), `table_canonical`
+  (`string`), `kinds_mask` (`u8`: bit 0 `ndistinct`, bit 1 `mcv`, bit 2
+  `dependencies`; `!= 0`, bits 3–7 = 0), `col_count` (`u16`, `2..16`),
+  `col_names` (`string[col_count]`). Stored in `functions_` separately from
+  `statistics_` so `ANALYZE` preserves definitions; guarded by
+  `IsReservedFunctionsCatalogKey`. Session `TEMP` table definitions stay
+  strictly in memory and are never persisted.

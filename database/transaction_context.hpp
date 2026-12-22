@@ -225,6 +225,9 @@ class TransactionContext {
     });
   }
   [[nodiscard]] bool IsFinished() const { return txn_.IsFinished(); }
+  [[nodiscard]] uint64_t TempSessionScope() const noexcept {
+    return temp_session_scope_;
+  }
   [[nodiscard]] bool HasUncommittedStatsUpdate() const noexcept {
     return !txn_.IsFinished() && txn_.IsStatsDirty();
   }

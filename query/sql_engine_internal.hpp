@@ -107,6 +107,23 @@ struct AnalyzeRequest {
 std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql);
 StatusOr<Executor> ExecuteAnalyze(Database& database, TransactionContext& ctx,
                                   const AnalyzeRequest& request);
+
+struct CreateDropStatisticsRequest {
+  bool is_drop{false};
+  bool if_exists_or_not_exists{false};
+  std::string stat_name;
+  uint8_t kinds_mask{kExtStatKindAll};
+  std::vector<std::string> columns;
+  std::string table;
+  std::string error;
+};
+
+std::optional<CreateDropStatisticsRequest> ParseCreateDropStatistics(
+    std::string_view sql);
+StatusOr<Executor> ExecuteCreateDropStatistics(
+    Database& database, TransactionContext& ctx,
+    const CreateDropStatisticsRequest& request,
+    std::string* affected_table_out = nullptr);
 bool CanDecorrelateWhereClause(
     const Expression& where_clause,
     const std::unordered_set<std::string>& outer_names,

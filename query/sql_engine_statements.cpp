@@ -2554,6 +2554,233 @@ vector<Row> ExplainRows(SV plan) {
   }
   return rows;
 }
+namespace {
+
+SV StripTrailingCommentsAndSemicolons(SV rem) {
+  for (;;) {
+    rem = TrimSql(rem);
+    char quote = '\0';
+    size_t line_comment = kNpos;
+    for (size_t i = 0; i < rem.size(); ++i) {
+      const char c = rem[i], next = i + 1 < rem.size() ? rem[i + 1] : '\0';
+      if (quote != '\0') {
+        if (c == '\\') {
+          ++i;
+        } else if (c == quote) {
+          quote = '\0';
+        }
+      } else if (In(c, '\'', '"', '`')) {
+        quote = c;
+      } else if (c == '/' && next == '*') {
+        const size_t end = rem.find("*/", i + 2);
+        if (end == kNpos) {
+          break;
+        }
+        i = end + 1;
+      } else if ((c == '-' && next == '-') || c == '#') {
+        const size_t nl = rem.find_first_of("\r\n", i + 1);
+        if (nl == kNpos) {
+          line_comment = i;
+          break;
+        }
+        i = nl - 1;
+      }
+    }
+    if (line_comment != kNpos) {
+      rem.remove_suffix(rem.size() - line_comment);
+    } else if (rem.ends_with("*/")) {
+      const size_t open = rem.rfind("/*", rem.size() - 2);
+      if (open == kNpos) {
+        break;
+      }
+      rem.remove_suffix(rem.size() - open);
+    } else if (rem.ends_with(';')) {
+      rem.remove_suffix(1);
+    } else {
+      break;
+    }
+  }
+  return TrimSql(rem);
+}
+
+optional<Str> ReadSqlIdentToken(SV* rem) {
+  *rem = TrimSql(*rem);
+  if (rem->empty()) {
+    return nullopt;
+  }
+  if (rem->front() == '`') {
+    size_t pos = 1;
+    Str unquoted;
+    bool closed = false;
+    while (pos < rem->size()) {
+      const char ch = (*rem)[pos++];
+      if (ch == '`') {
+        closed = true;
+        break;
+      }
+      unquoted.push_back(ch == '\\' && pos < rem->size() ? (*rem)[pos++] : ch);
+    }
+    if (!closed || unquoted.empty()) {
+      return nullopt;
+    }
+    rem->remove_prefix(pos);
+    return unquoted;
+  }
+  if (std::isalpha(U8(rem->front())) == 0 && rem->front() != '_') {
+    return nullopt;
+  }
+  return Str(ReadWord(rem));
+}
+
+}  // namespace
+
+optional<CreateDropStatisticsRequest> ParseCreateDropStatistics(SV sql) {
+  SV rem = sql;
+  bool is_drop = false;
+  if (ConsumeKeyword(&rem, "CREATE")) {
+    is_drop = false;
+  } else if (ConsumeKeyword(&rem, "DROP")) {
+    is_drop = true;
+  } else {
+    return nullopt;
+  }
+  if (!ConsumeKeyword(&rem, "STATISTICS")) {
+    return nullopt;
+  }
+  CreateDropStatisticsRequest req;
+  req.is_drop = is_drop;
+  rem = StripTrailingCommentsAndSemicolons(rem);
+  auto fail = [&](Str msg) {
+    req.error = std::move(msg);
+    return req;
+  };
+  if (is_drop) {
+    if (ConsumeKeyword(&rem, "IF")) {
+      if (!ConsumeKeyword(&rem, "EXISTS")) {
+        return fail("expected EXISTS after IF in DROP STATISTICS");
+      }
+      req.if_exists_or_not_exists = true;
+    }
+    auto name = ReadSqlIdentToken(&rem);
+    if (!name.has_value()) {
+      return fail("expected statistics name in DROP STATISTICS");
+    }
+    req.stat_name = std::move(*name);
+    if (!TrimSql(rem).empty()) {
+      return fail("unexpected trailing tokens in DROP STATISTICS");
+    }
+    return req;
+  }
+  if (ConsumeKeyword(&rem, "IF")) {
+    if (!ConsumeKeyword(&rem, "NOT") || !ConsumeKeyword(&rem, "EXISTS")) {
+      return fail("expected NOT EXISTS after IF in CREATE STATISTICS");
+    }
+    req.if_exists_or_not_exists = true;
+  }
+  auto name = ReadSqlIdentToken(&rem);
+  if (!name.has_value()) {
+    return fail("expected statistics name in CREATE STATISTICS");
+  }
+  req.stat_name = std::move(*name);
+  rem = TrimSql(rem);
+  if (!rem.empty() && rem.front() == '(') {
+    rem.remove_prefix(1);
+    uint8_t mask = 0;
+    for (;;) {
+      auto kind = ReadSqlIdentToken(&rem);
+      if (!kind.has_value()) {
+        return fail("expected statistics kind inside ()");
+      }
+      const Str lk = Low(*kind);
+      if (lk == "ndistinct") {
+        mask |= kExtStatKindNdv;
+      } else if (lk == "dependencies") {
+        mask |= kExtStatKindDeps;
+      } else if (lk == "mcv") {
+        mask |= kExtStatKindMcv;
+      } else {
+        return fail("unknown statistics kind: " + *kind);
+      }
+      rem = TrimSql(rem);
+      if (!rem.empty() && rem.front() == ',') {
+        rem.remove_prefix(1);
+        continue;
+      }
+      if (!rem.empty() && rem.front() == ')') {
+        rem.remove_prefix(1);
+        break;
+      }
+      return fail("expected ',' or ')' in CREATE STATISTICS kind list");
+    }
+    req.kinds_mask = mask;
+  } else {
+    req.kinds_mask = kExtStatKindAll;
+  }
+  if (!ConsumeKeyword(&rem, "ON")) {
+    return fail("expected ON in CREATE STATISTICS");
+  }
+  for (;;) {
+    auto col = ReadSqlIdentToken(&rem);
+    if (!col.has_value()) {
+      return fail("expected column name in CREATE STATISTICS ON list");
+    }
+    req.columns.push_back(std::move(*col));
+    rem = TrimSql(rem);
+    if (!rem.empty() && rem.front() == ',') {
+      rem.remove_prefix(1);
+      continue;
+    }
+    break;
+  }
+  if (!ConsumeKeyword(&rem, "FROM")) {
+    return fail("expected FROM in CREATE STATISTICS");
+  }
+  auto tbl = ReadSqlIdentToken(&rem);
+  if (!tbl.has_value()) {
+    return fail("expected table name in CREATE STATISTICS");
+  }
+  req.table = std::move(*tbl);
+  if (!TrimSql(rem).empty()) {
+    return fail("unexpected trailing tokens in CREATE STATISTICS");
+  }
+  return req;
+}
+
+ExecOr ExecuteCreateDropStatistics(Database& database, Txn& ctx,
+                                   const CreateDropStatisticsRequest& request,
+                                   Str* affected_table_out) {
+  if (!request.error.empty()) {
+    return StatusError(SC::kInvalidArgument, request.error);
+  }
+  if (request.is_drop) {
+    ASSIGN_OR_RETURN(
+        Str, affected,
+        database.DropExtendedStatistics(ctx, request.stat_name,
+                                        request.if_exists_or_not_exists));
+    if (affected_table_out != nullptr) {
+      *affected_table_out = affected;
+    }
+    return Executor(make_shared<ConstantExecutor>(vector<Row>{
+        Row({Value(Str("DROP STATISTICS")), Value(Str(request.stat_name))})}));
+  }
+  const auto tp =
+      ResolveSessionTempTable(database.CatalogInstanceId(), request.table);
+  const Str phys = tp ? *tp : request.table;
+  ExtendedStatDefinition def{
+      .stat_name = request.stat_name,
+      .table_canonical = phys,
+      .kinds_mask = request.kinds_mask,
+      .col_names = request.columns,
+  };
+  RETURN_IF_FAIL(database.CreateExtendedStatistics(
+      ctx, def, request.if_exists_or_not_exists));
+  if (affected_table_out != nullptr) {
+    *affected_table_out = phys;
+  }
+  return Executor(make_shared<ConstantExecutor>(vector<Row>{
+      Row({Value(Str("CREATE STATISTICS")), Value(Str(request.stat_name))})}));
+}
+
 optional<AnalyzeRequest> ParseAnalyze(SV sql) {
   SV rem = sql;
   if (!ConsumeKeyword(&rem, "ANALYZE")) {
