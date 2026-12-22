@@ -37,7 +37,9 @@
 #include "plan/distinct_plan.hpp"
 #include "plan/empty_plan.hpp"
 #include "plan/implementation_rules.hpp"
+#include "plan/incremental_sort_plan.hpp"
 #include "plan/limit_plan.hpp"
+#include "plan/merge_join_plan.hpp"
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/normalize/pass_manager.hpp"
 #include "plan/normalize/rbo_passes.hpp"
@@ -47,6 +49,7 @@
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
+#include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "table/lstable_bridge.hpp"
@@ -4092,6 +4095,198 @@ void MaybeLoadFreshTlcsStats(const Table& tbl,
     }
   }
 }
+
+// Collects all FROM aliases appearing on a null-supplying side of any outer
+// join in `q`. Returns false when a join descriptor is malformed so callers
+// fail closed and keep `trust_not_null = false`.
+bool CollectOuterNullableRelations(const QueryData& q, StrSet* out) {
+  out->clear();
+  for (const auto& edge : q.outer_joins_) {
+    if (edge.right_index >= q.from_.size() || edge.join_kind > 2) {
+      return false;
+    }
+    if (edge.join_kind == 0 || edge.join_kind == 2) {
+      out->insert(q.from_[edge.right_index]);
+    }
+    if (edge.join_kind == 1 || edge.join_kind == 2) {
+      for (size_t i = 0; i < edge.right_index; ++i) {
+        out->insert(q.from_[i]);
+      }
+    }
+  }
+  if (q.join_tree_ != nullptr) {
+    bool ok = true;
+    const auto mark_all = [&](auto& self,
+                              const QueryData::JoinTreeNode& n) -> void {
+      if (!n.left && !n.right) {
+        if (n.from_index >= q.from_.size()) {
+          ok = false;
+        } else {
+          out->insert(q.from_[n.from_index]);
+        }
+        return;
+      }
+      if (!n.left || !n.right) {
+        ok = false;
+        return;
+      }
+      self(self, *n.left);
+      self(self, *n.right);
+    };
+    const auto walk = [&](auto& self,
+                          const QueryData::JoinTreeNode& n) -> void {
+      if (!n.left && !n.right) {
+        if (n.from_index >= q.from_.size()) {
+          ok = false;
+        }
+        return;
+      }
+      if (!n.left || !n.right || n.join_kind > 4) {
+        ok = false;
+        return;
+      }
+      if (n.join_kind == 0 || n.join_kind == 2) {
+        mark_all(mark_all, *n.right);
+      }
+      if (n.join_kind == 1 || n.join_kind == 2) {
+        mark_all(mark_all, *n.left);
+      }
+      self(self, *n.left);
+      self(self, *n.right);
+    };
+    walk(walk, *q.join_tree_);
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true when a derived Plan subtree may expose unvalidated NOT NULL bits
+// (e.g. a ValuesPlan or RecursiveCtePlan, including when wrapped in
+// RelationRename/Selection/Projection/Sort/Limit/TopN/Window/Distinct/Agg/Join,
+// or an opaque DerivedInputPlan/Apply/Unnest/MinMaxIndex). Unwraps explicitly
+// by PlanKind because not all PlanBase subclasses override PlanChildren() yet.
+bool DerivedPlanMayCarryUnvalidatedNotNull(const PlanBase* root) {
+  if (root == nullptr) {
+    return false;
+  }
+  std::vector<const PlanBase*> stack{root};
+  std::unordered_set<const PlanBase*> seen;
+  const auto push = [&](const PlanBase* c) {
+    if (c != nullptr) {
+      stack.push_back(c);
+    }
+  };
+  while (!stack.empty()) {
+    const PlanBase* cur = stack.back();
+    stack.pop_back();
+    if (!seen.insert(cur).second) {
+      continue;
+    }
+    switch (cur->NodeKind()) {
+      case PlanKind::kValues:
+      case PlanKind::kRecursiveCte:
+      case PlanKind::kDerivedInput:
+      case PlanKind::kUnnest:
+      case PlanKind::kApply:
+      case PlanKind::kMinMaxIndex:
+      case PlanKind::kOther:
+        return true;
+      case PlanKind::kFullScan:
+      case PlanKind::kIndexScan:
+      case PlanKind::kIndexOnlyScan:
+      case PlanKind::kBitmapScan:
+      case PlanKind::kMultiIndexCoveringScan:
+      case PlanKind::kSkipScanDistinct:
+      case PlanKind::kDummyScan:
+      case PlanKind::kEmpty:
+      case PlanKind::kSetOperation:
+        break;
+      case PlanKind::kProduct: {
+        const auto& n = static_cast<const ProductPlan&>(*cur);
+        push(n.Left().get());
+        push(n.Right().get());
+        break;
+      }
+      case PlanKind::kMergeJoin: {
+        const auto& n = static_cast<const MergeJoinPlan&>(*cur);
+        push(n.Left().get());
+        push(n.Right().get());
+        break;
+      }
+      case PlanKind::kSelection:
+        push(static_cast<const SelectionPlan&>(*cur).Src().get());
+        break;
+      case PlanKind::kProjection:
+        push(static_cast<const ProjectionPlan&>(*cur).GetSource().get());
+        break;
+      case PlanKind::kRelationRename:
+        push(static_cast<const RelationRenamePlan&>(*cur).GetSource().get());
+        break;
+      case PlanKind::kLimit:
+        push(static_cast<const LimitPlan&>(*cur).Src().get());
+        break;
+      case PlanKind::kSort:
+        push(static_cast<const SortPlan&>(*cur).Child().get());
+        break;
+      case PlanKind::kIncrementalSort:
+        push(static_cast<const IncrementalSortPlan&>(*cur).Child().get());
+        break;
+      case PlanKind::kTopN:
+        push(static_cast<const TopNPlan&>(*cur).Child().get());
+        break;
+      case PlanKind::kDistinct:
+      case PlanKind::kSortDistinct:
+      case PlanKind::kAggregation:
+      case PlanKind::kWindow:
+      case PlanKind::kBandJoin:
+      case PlanKind::kLateMaterializationJoin:
+      case PlanKind::kSample:
+      case PlanKind::kGroupBy:
+        for (const PlanBase* c : cur->PlanChildren()) {
+          push(c);
+        }
+        break;
+    }
+  }
+  return false;
+}
+
+Schema BuildOptimizerInputSchema(const QueryData& cur, const Tables& tables,
+                                 bool* trust_not_null_out) {
+  StrSet outer_nullable;
+  const bool trust_nn = CollectOuterNullableRelations(cur, &outer_nullable);
+  Schema base_sc, lifted_sc;
+  for (const Str& rel : cur.from_) {
+    const bool is_nullable = outer_nullable.contains(rel);
+    const Schema* ls = nullptr;
+    Plan der;
+    if (LookupNonTableSchema(cur, rel, &ls, &der)) {
+      if (der != nullptr) {
+        const bool strip =
+            is_nullable || DerivedPlanMayCarryUnvalidatedNotNull(der.get());
+        lifted_sc = lifted_sc +
+                    (strip ? plan_detail::MakeNullableSchema(der->GetSchema())
+                           : der->GetSchema());
+      } else if (ls != nullptr) {
+        // Recursive CTE terms may introduce NULLs beyond the anchor schema.
+        lifted_sc = lifted_sc + plan_detail::MakeNullableSchema(
+                                    BuildRelSchema(*ls, rel, false, &cur));
+      }
+      continue;
+    }
+    if (const auto it = tables.find(rel); it != tables.end()) {
+      Schema rsc = BuildRelSchema(it->second->GetSchema(), rel, true, &cur);
+      if (is_nullable) {
+        rsc = plan_detail::MakeNullableSchema(rsc);
+      }
+      base_sc = base_sc + rsc;
+    }
+  }
+  *trust_not_null_out = trust_nn;
+  return base_sc + lifted_sc;
+}
 }  // namespace
 
 StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
@@ -4303,31 +4498,24 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   ApplyOptimizerOptionsToRuleContext(opts, blocking_ops, &rctx);
 
   std::set<Str> rel_ids;
-  Schema in_sc, lifted_sc;
   for (const Str& rel : input_query.from_) {
     if (!rel_ids.insert(rel).second) {
       return StatusError(StatusCode::kAmbiguousQuery,
                          "duplicate relation identity: " + rel);
     }
     const Schema* ls = nullptr;
-    Plan der;
-    if (LookupNonTableSchema(input_query, rel, &ls, &der)) {
-      if (der != nullptr) {
-        lifted_sc = lifted_sc + der->GetSchema();
-      } else if (ls != nullptr) {
-        lifted_sc = lifted_sc + BuildRelSchema(*ls, rel, false, &input_query);
-      }
+    if (LookupNonTableSchema(input_query, rel, &ls, nullptr)) {
       continue;
     }
     const Str& phys = PhysName(input_query.aliases_, rel);
     ASSIGN_OR_RETURN(std::shared_ptr<Table>, tbl, ctx.GetTable(phys));
     ASSIGN_OR_RETURN(std::shared_ptr<TableStatistics>, st, ctx.GetStats(phys));
     MaybeLoadFreshTlcsStats(*tbl, &st);
-    in_sc = in_sc + BuildRelSchema(tbl->GetSchema(), rel, true, &input_query);
     rctx.tables.emplace(rel, std::move(tbl));
     rctx.statistics.emplace(rel, std::move(st));
   }
-  in_sc = in_sc + lifted_sc;
+  bool trust_nn = false;
+  Schema in_sc = BuildOptimizerInputSchema(input_query, rctx.tables, &trust_nn);
 
   // Strip filter-only NOT NULL inference from value contexts (SELECT/ORDER BY).
   Opt<ExpressionRuleSet> custom_vr;
@@ -4341,7 +4529,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     vr = &*custom_vr;
   }
   ExpressionRewriter val_rw(*vr);
-  val_rw.set_schema(&in_sc);
+  val_rw.set_schema(&in_sc, trust_nn);
 
   const bool prof =
       ::tinylamb::platform::GetEnv("TINYLAMB_PLAN_PROFILE") != nullptr;
@@ -4393,25 +4581,18 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                   [&](const auto& kv) { return !live.contains(kv.first); });
     std::erase_if(rctx.statistics,
                   [&](const auto& kv) { return !live.contains(kv.first); });
-    Schema next_sc;
-    for (const Str& rel : cur.from_) {
-      if (const auto it = rctx.tables.find(rel); it != rctx.tables.end()) {
-        next_sc =
-            next_sc + BuildRelSchema(it->second->GetSchema(), rel, true, &cur);
-      }
-    }
-    in_sc = next_sc + lifted_sc;
-    val_rw.set_schema(&in_sc);
+    in_sc = BuildOptimizerInputSchema(cur, rctx.tables, &trust_nn);
+    val_rw.set_schema(&in_sc, trust_nn);
   };
   const auto rw_bool = [&](const Expr& raw, bool simp) -> StatusOr<Expr> {
     if (!raw || rd::TreeContainsWindowCall(raw)) {
       return raw;
     }
-    const ScopedActiveRewriteSchema guard(&in_sc);
+    const ScopedActiveRewriteSchema guard(&in_sc, trust_nn);
     ExpressionRewriter rewriter(ContainsNotOfOrderedDoubleComparison(raw, in_sc)
                                     ? NotComparisonFreeRules()
                                     : opts.expression_rules);
-    rewriter.set_schema(&in_sc);
+    rewriter.set_schema(&in_sc, trust_nn);
     ASSIGN_OR_RETURN(Expr, rw,
                      (rewriter.TryRewrite(raw, RewriteContext::kPredicate)));
     return simp ? SimplifyFilter(RewriteTypedArithmetic(rw, in_sc), in_sc) : rw;
@@ -4437,7 +4618,12 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   {
     normalize::PassManager<Stage1aState> pm;
     pm.AddPass("outer_join_reduce", [&](Stage1aState& st) -> StatusOr<size_t> {
-      return ReduceOuterJoins(st.Get(), rctx.tables, in_sc, &st.owned);
+      const size_t n =
+          ReduceOuterJoins(st.Get(), rctx.tables, in_sc, &st.owned);
+      if (n > 0) {
+        rebuild_in_sc(st.Get());
+      }
+      return n;
     });
     pm.AddPass("unused_join_elim", [&](Stage1aState& st) -> StatusOr<size_t> {
       size_t rewrites = 0;
@@ -4648,7 +4834,7 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                : OptimizeNoFrom(q, exp_sel, opts);
   }
 
-  const ScopedActiveRewriteSchema schema_guard(&in_sc);
+  const ScopedActiveRewriteSchema schema_guard(&in_sc, trust_nn);
   for (Named& sel : exp_sel) {
     sel.expression = RewriteTypedArithmetic(sel.expression, in_sc);
   }

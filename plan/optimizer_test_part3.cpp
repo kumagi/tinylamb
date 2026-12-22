@@ -5109,4 +5109,111 @@ TEST_F(OptimizerTest, DecorrelatedSingleTableScanLoadsFreshTlcsStats) {
       << explain;
 }
 
+TEST_F(OptimizerTest, TrustNotNullSimplifiesPkAndPreservesOuterJoinNulls) {
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, lt,
+        rs_->CreateTable(
+            ctx, Schema("TnnL", {Column("id", ValueType::kInt64,
+                                        Constraint(Constraint::kPrimaryKey)),
+                                 Column("v", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, rt,
+        rs_->CreateTable(
+            ctx, Schema("TnnR", {Column("id", ValueType::kInt64,
+                                        Constraint(Constraint::kPrimaryKey)),
+                                 Column("w", ValueType::kInt64,
+                                        Constraint(Constraint::kNotNull))})));
+    ASSERT_SUCCESS(lt.Insert(ctx.txn_, Row({Value(1), Value(10)})).GetStatus());
+    ASSERT_SUCCESS(lt.Insert(ctx.txn_, Row({Value(2), Value(20)})).GetStatus());
+    ASSERT_SUCCESS(rt.Insert(ctx.txn_, Row({Value(1), Value(99)})).GetStatus());
+    ASSERT_SUCCESS(rt.Insert(ctx.txn_, Row({Value(3), Value(77)})).GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Base-table PK IS NOT NULL is eliminated.
+  {
+    const auto rows =
+        ExecSqlRows(*rs_, "EXPLAIN SELECT id FROM TnnL WHERE id IS NOT NULL");
+    std::string explain;
+    for (const Row& r : rows) {
+      explain.append(r[0].value.varchar_value);
+      explain.push_back('\n');
+    }
+    EXPECT_EQ(explain.find("IS NOT NULL"), std::string::npos) << explain;
+  }
+
+  // LEFT JOIN null-supplying PK/NOT NULL must NOT be folded away.
+  {
+    const auto rows = ExecSqlRows(
+        *rs_,
+        "SELECT l.id, COALESCE(r.w, -1) FROM TnnL l LEFT JOIN TnnR r "
+        "ON l.id = r.id WHERE r.id IS NULL ORDER BY l.id");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{2}));
+    EXPECT_EQ(rows[0][1], Value(int64_t{-1}));
+  }
+
+  // RIGHT JOIN and FULL JOIN null-supplying PKs must also stay nullable.
+  {
+    const auto rrows = ExecSqlRows(
+        *rs_,
+        "SELECT COALESCE(l.id, -1), r.id FROM TnnL l RIGHT JOIN TnnR r "
+        "ON l.id = r.id WHERE l.id IS NULL");
+    ASSERT_EQ(rrows.size(), 1U);
+    EXPECT_EQ(rrows[0][0], Value(int64_t{-1}));
+    EXPECT_EQ(rrows[0][1], Value(int64_t{3}));
+
+    const auto frows =
+        ExecSqlRows(*rs_,
+                    "SELECT COALESCE(l.id, -1), COALESCE(r.id, -2) FROM TnnL l "
+                    "FULL OUTER JOIN TnnR r ON l.id = r.id "
+                    "WHERE l.id IS NULL OR r.id IS NULL ORDER BY 1, 2");
+    ASSERT_EQ(frows.size(), 2U);
+    EXPECT_EQ(frows[0][0], Value(int64_t{-1}));
+    EXPECT_EQ(frows[0][1], Value(int64_t{3}));
+    EXPECT_EQ(frows[1][0], Value(int64_t{2}));
+    EXPECT_EQ(frows[1][1], Value(int64_t{-2}));
+  }
+
+  // LEFT JOIN with WHERE r.id IS NOT NULL still reduces to INNER JOIN and
+  // keeps only matching row id=1 (never returns unmatched id=2).
+  {
+    const auto rows =
+        ExecSqlRows(*rs_,
+                    "SELECT l.id FROM TnnL l LEFT JOIN TnnR r ON l.id = r.id "
+                    "WHERE r.id IS NOT NULL");
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+  }
+
+  // A wrapped ValuesPlan (e.g. Limit(Projection(Values))) carrying an
+  // unvalidated NOT NULL schema bit must not fold `v.x IS NULL` away to empty.
+  {
+    const Schema vsc("v", {Column("x", ValueType::kInt64,
+                                  Constraint(Constraint::kNotNull))});
+    Plan vals = std::make_shared<ValuesPlan>(
+        vsc, std::vector<Row>{Row({Value()}), Row({Value(int64_t{7})})});
+    Plan wrapped = std::make_shared<LimitPlan>(
+        std::make_shared<ProjectionPlan>(
+            std::move(vals), std::vector<NamedExpression>{NamedExpression(
+                                 "", ColumnValueExp(ColumnName("v", "x")))}),
+        size_t{2}, size_t{0});
+    const Expression vx = ColumnValueExp(ColumnName("v", "x"));
+    QueryData q{{"v"},
+                UnaryExpressionExp(vx, UnaryOperation::kIsNull),
+                {NamedExpression("x", vx)}};
+    q.derived_plans_.emplace("v", std::move(wrapped));
+    TransactionContext ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(q.Rewrite(ctx));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+    EXPECT_NE(plan->NodeKind(), PlanKind::kEmpty);
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    EXPECT_NE(dump.str().find("IS NULL"), std::string::npos) << dump.str();
+  }
+}
+
 }  // namespace tinylamb
