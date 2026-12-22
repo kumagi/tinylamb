@@ -5989,4 +5989,98 @@ TEST_F(SqlEngineExtraTest,
   ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       SubqueryHoistingRejectsJoinConditionCorrelationAndShortCircuit) {
+  TransactionContext setup = database_->BeginContext();
+  RunSql(engine_.get(), &setup, "CREATE TABLE sh_o (id INT64, v INT64)");
+  RunSql(engine_.get(), &setup, "CREATE TABLE sh_a (id INT64, k INT64)");
+  RunSql(engine_.get(), &setup,
+         "CREATE TABLE sh_b (id INT64, o_id INT64, v INT64)");
+  RunSql(engine_.get(), &setup,
+         "INSERT INTO sh_o VALUES (1, 10), (2, 10), (3, 100)");
+  RunSql(engine_.get(), &setup, "INSERT INTO sh_a VALUES (1, 1), (2, 2)");
+  RunSql(engine_.get(), &setup,
+         "INSERT INTO sh_b VALUES (1, 1, 5), (2, 2, 50), (1, 3, 200)");
+  ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+
+  auto explain_str = [&](TransactionContext& c, const std::string& sql) {
+    std::string out;
+    for (const Row& r : RunSql(engine_.get(), &c, "EXPLAIN " + sql)) {
+      out += r[0].AsString();
+      out.push_back('\n');
+    }
+    return out;
+  };
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  // Scalar-agg subquery correlated only through ON (ss.join_condition).
+  const std::string q_sc_on =
+      "SELECT o.id FROM sh_o o WHERE o.v > ("
+      "  SELECT COALESCE(MAX(b.v), 0) FROM sh_a a "
+      "  LEFT JOIN sh_b b ON a.id = b.id AND b.o_id = o.id"
+      ") ORDER BY o.id";
+  EXPECT_EQ(explain_str(ro, q_sc_on).find("__tinylamb_scalar_"),
+            std::string::npos);
+  EXPECT_EQ(RunSql(engine_.get(), &ro, q_sc_on),
+            std::vector<Row>({Row({Value(int64_t{1})})}));
+
+  // Scalar-agg subquery correlated through a derived table inside FROM.
+  const std::string q_sc_der =
+      "SELECT o.id FROM sh_o o WHERE o.v > ("
+      "  SELECT MAX(d.v) FROM (SELECT b.v FROM sh_b b WHERE b.o_id = o.id) d"
+      ") ORDER BY o.id";
+  EXPECT_EQ(explain_str(ro, q_sc_der).find("__tinylamb_scalar_"),
+            std::string::npos);
+  EXPECT_EQ(RunSql(engine_.get(), &ro, q_sc_der),
+            std::vector<Row>({Row({Value(int64_t{1})})}));
+
+  // Scalar-agg subquery inside short-circuit CASE / OR / COALESCE / IF must
+  // not be hoisted into an unconditional CROSS JOIN.
+  for (const std::string& q : {
+           std::string("SELECT o.id FROM sh_o o WHERE o.id > 0 OR o.v > "
+                       "(SELECT SUM(DIV(1, a.k - a.k)) FROM sh_a a) "
+                       "ORDER BY o.id"),
+           std::string("SELECT o.id FROM sh_o o WHERE CASE WHEN o.id > 0 "
+                       "THEN 1 ELSE (SELECT SUM(DIV(1, a.k - a.k)) FROM sh_a a)"
+                       " END = 1 ORDER BY o.id"),
+           std::string("SELECT o.id FROM sh_o o WHERE COALESCE(o.id, "
+                       "(SELECT SUM(DIV(1, a.k - a.k)) FROM sh_a a)) > 0 "
+                       "ORDER BY o.id"),
+           std::string("SELECT o.id FROM sh_o o WHERE IF(o.id > 0, 1, "
+                       "(SELECT SUM(DIV(1, a.k - a.k)) FROM sh_a a)) = 1 "
+                       "ORDER BY o.id"),
+       }) {
+    SCOPED_TRACE(q);
+    EXPECT_EQ(explain_str(ro, q).find("__tinylamb_scalar_"), std::string::npos);
+    EXPECT_EQ(RunSql(engine_.get(), &ro, q).size(), 3U);
+  }
+
+  // IN subquery correlated only through ON (ss.join_condition) and through a
+  // derived source's ON (ds.join_condition).
+  const std::string q_in_on =
+      "SELECT o.id FROM sh_o o WHERE o.id IN ("
+      "  SELECT b.id FROM sh_a a "
+      "  LEFT JOIN sh_b b ON a.id = b.id AND b.o_id = o.id"
+      ") ORDER BY o.id";
+  EXPECT_EQ(explain_str(ro, q_in_on).find("__tinylamb_in_sub_"),
+            std::string::npos);
+  EXPECT_EQ(
+      RunSql(engine_.get(), &ro, q_in_on),
+      (std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})})}));
+
+  const std::string q_in_der_on =
+      "SELECT o.id FROM sh_o o WHERE o.id IN ("
+      "  SELECT d.id FROM ("
+      "    SELECT b.id FROM sh_a a "
+      "    LEFT JOIN sh_b b ON a.id = b.id AND b.o_id = o.id"
+      "  ) d"
+      ") ORDER BY o.id";
+  EXPECT_EQ(explain_str(ro, q_in_der_on).find("__tinylamb_in_sub_"),
+            std::string::npos);
+  EXPECT_EQ(
+      RunSql(engine_.get(), &ro, q_in_der_on),
+      (std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})})}));
+  ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
