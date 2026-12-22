@@ -3936,4 +3936,57 @@ TEST(CascadesTest, SemiJoinInnerJoinReorderDoesNotPingPongOrTruncate) {
   }
 }
 
+TEST(CascadesTest, PushProjectionThroughJoinDeduplicatesDerivedGroups) {
+  Memo memo;
+  const std::vector<std::string> rels{"t1", "t2", "t3", "t4", "t5", "t6"};
+  std::unordered_map<std::string, Schema> schemas;
+  std::vector<ConjunctInfo> conjs;
+  std::vector<NamedExpression> targets;
+  for (size_t i = 0; i < rels.size(); ++i) {
+    schemas.emplace(rels[i],
+                    Schema(rels[i], {Column("k", ValueType::kInt64),
+                                     Column("v", ValueType::kInt64),
+                                     Column("u1", ValueType::kInt64),
+                                     Column("u2", ValueType::kInt64)}));
+    targets.emplace_back("v" + std::to_string(i),
+                         ColumnValueExp(ColumnName(rels[i], "v")));
+    for (size_t j = i + 1; j < rels.size(); ++j) {
+      conjs.push_back(
+          {BinaryExpressionExp(ColumnValueExp(ColumnName(rels[i], "k")),
+                               BinaryOperation::kEquals,
+                               ColumnValueExp(ColumnName(rels[j], "k"))),
+           {rels[i], rels[j]}});
+    }
+  }
+  memo.SetTableSchemas(std::move(schemas));
+  const GroupId join_root = memo.Build(rels, conjs);
+  const GroupId proj = memo.EnsureDerivedGroup(rels, "proj_clique");
+  ASSERT_TRUE(memo.AddExpression(
+      proj, LogicalExpression{.operation = LogicalOperator::kProjection,
+                              .children = {join_root},
+                              .target_list = std::move(targets)}));
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.Explore(proj);
+
+  const Memo& out = search.GetMemo();
+  size_t side_groups = 0;
+  size_t join_groups = 0;
+  for (GroupId gid = 0; gid < out.GroupCount(); ++gid) {
+    const std::string& tag = out.Get(gid).tag;
+    if (tag.starts_with("join-project-side:")) {
+      ++side_groups;
+    } else if (tag.starts_with("join-project-join:")) {
+      ++join_groups;
+    }
+  }
+  EXPECT_GT(side_groups, 0U);
+  EXPECT_GT(join_groups, 0U);
+  // 6-table clique has 62 proper non-empty subsets and 57 multi-table subsets;
+  // each subset shares one side projection and one projected-join group.
+  EXPECT_LE(side_groups, 62U);
+  EXPECT_LE(join_groups, 57U);
+  EXPECT_EQ(out.PatternMatchTruncations(), 0U);
+}
+
 }  // namespace tinylamb::cascades

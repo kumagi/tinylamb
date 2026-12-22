@@ -3668,7 +3668,8 @@ void RuleSemiLeftRotate(const Bindings& b, Memo& m, GroupId g, const LE& e) {
 
 void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
                              const LE& e) {
-  const Group& in = m.Get(b.at("input"));
+  const GroupId in_id = b.at("input");
+  const Group& in = m.Get(in_id);
   if (in.tag.starts_with("join-project-join:")) {
     return;
   }
@@ -3676,8 +3677,8 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
   for (const LE& j : in.expressions) {
     if (j.operation == LO::kJoin && j.join_type == 0 &&
         j.children.size() == 2 &&
-        !m.Get(j.children[0]).tag.starts_with("join-project-left:") &&
-        !m.Get(j.children[1]).tag.starts_with("join-project-right:")) {
+        !m.Get(j.children[0]).tag.starts_with("join-project-side:") &&
+        !m.Get(j.children[1]).tag.starts_with("join-project-side:")) {
       join_cands.push_back(j);
     }
   }
@@ -3722,20 +3723,62 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
     if (!p_ok || req[0].empty() || req[1].empty()) {
       continue;
     }
-    std::string sig;
-    sig.reserve((req[0].size() + req[1].size()) * 24 + 16);
-    for (const auto& cols : req) {
-      sig.push_back('|');
-      AppendInteger(sig, cols.size());
-      sig.push_back(':');
+    const auto col_less = [](const Col& lhs, const Col& rhs) {
+      return lhs.schema != rhs.schema ? lhs.schema < rhs.schema
+                                      : lhs.name < rhs.name;
+    };
+    rg::sort(req[0], col_less);
+    rg::sort(req[1], col_less);
+    const auto cols_sig = [](const std::vector<Col>& cols) {
+      std::string s;
+      s.reserve(cols.size() * 24 + 8);
+      s.push_back('|');
+      AppendInteger(s, cols.size());
+      s.push_back(':');
       for (const Col& c : cols) {
-        AppendLen(sig, c.ToString());
+        AppendLen(s, c.ToString());
       }
-    }
-    const auto side = [&](size_t s, const StrVec& rels, const char* pfx) {
+      return s;
+    };
+    // Key each side projection solely on (child group, sorted required columns
+    // of that side) so equivalent projections are shared across left/right
+    // positions, partner subsets, and column-order permutations.
+    const auto side = [&](size_t s, const StrVec& rels) -> GroupId {
       const GroupId cid = j.children[s];
-      const GroupId pg =
-          m.EnsureDerivedGroup(rels, pfx + GroupIdsTag({cid}) + sig);
+      const Group& cg = m.Get(cid);
+      if (cg.tag.empty() && !rels.empty()) {
+        size_t known_cols = 0;
+        bool all_known = true;
+        const auto& tschemas = m.GetTableSchemas();
+        for (const std::string& r : rels) {
+          const auto it = tschemas.find(r);
+          if (it == tschemas.end() || it->second.ColumnCount() == 0) {
+            all_known = false;
+            break;
+          }
+          known_cols += it->second.ColumnCount();
+        }
+        if (all_known && req[s].size() == known_cols) {
+          bool covers_all = true;
+          for (const std::string& r : rels) {
+            const Schema& rsc = tschemas.at(r);
+            for (size_t ci = 0; ci < rsc.ColumnCount() && covers_all; ++ci) {
+              const std::string& cname = rsc.GetColumn(ci).Name().name;
+              covers_all = rg::any_of(req[s], [&](const Col& rc) {
+                return rc.schema == r && IdentifierEquals(rc.name, cname);
+              });
+            }
+          }
+          if (covers_all) {
+            return cid;
+          }
+        }
+      }
+      const GroupId pg = m.EnsureDerivedGroup(
+          rels, "join-project-side:" + GroupIdsTag({cid}) + cols_sig(req[s]));
+      if (pg == kInvalidGroup) {
+        return kInvalidGroup;
+      }
       if (pg != cid && m.Get(pg).expressions.empty()) {
         std::vector<NE> tl;
         tl.reserve(req[s].size());
@@ -3746,13 +3789,22 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
       }
       return pg;
     };
-    const GroupId pl = side(0, lr, "join-project-left:");
-    const GroupId pr = side(1, rr, "join-project-right:");
+    const GroupId pl = side(0, lr);
+    const GroupId pr = side(1, rr);
+    if (pl == kInvalidGroup || pr == kInvalidGroup ||
+        (pl == j.children[0] && pr == j.children[1])) {
+      continue;
+    }
+    // Share one projected-join group per (input join group, sorted surviving
+    // column set) instead of cloning a separate group per bipartition.
+    std::vector<Col> union_cols;
+    union_cols.reserve(req[0].size() + req[1].size());
+    std::merge(req[0].begin(), req[0].end(), req[1].begin(), req[1].end(),
+               std::back_inserter(union_cols), col_less);
     const bool in_base_card = in.HasBaseCardinality();
     const GroupId pj = bld.Derive(
         in.relations,
-        "join-project-join:" + GroupIdsTag({j.children[0], j.children[1]}) +
-            PredicateTag(j.predicate) + sig,
+        "join-project-join:" + GroupIdsTag({in_id}) + cols_sig(union_cols),
         WithKids(j, {pl, pr}));
     if (pj != kInvalidGroup && in_base_card && !m.Get(pj).branch_local &&
         !m.Get(pj).sample_barrier) {
