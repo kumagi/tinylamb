@@ -7486,9 +7486,9 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
     size_t* matched_out) {
   *handled = false;
   *matched_out = 0;
+  // InitSingleWorker folds TINYLAMB_DISABLE_STAGE_JIT into batch_threshold_.
   if (!compact_active_ || compact_ == nullptr || compact_->ng != 0 ||
-      !JitInt64Kernels::Available() || batch_threshold_ == SIZE_MAX ||
-      platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+      !JitInt64Kernels::Available() || batch_threshold_ == SIZE_MAX) {
     return Status::kSuccess;
   }
   const size_t n = input.Size();
@@ -7507,6 +7507,17 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
   }
   if (child_stages_ && child_stages_->has_numeric) {
     return Status::kSuccess;
+  }
+  for (size_t a = 0; a < aggregates_.size(); ++a) {
+    if (aggregates_[a] == nullptr) continue;
+    const PartialAggMode pmode = aggregates_[a]->GetPartialMode();
+    if (pmode == PartialAggMode::kNone) continue;
+    const size_t st_idx =
+        a < compact_->layout.states.size() ? compact_->layout.states[a] : width;
+    if (pmode != PartialAggMode::kPartial || st_idx >= width ||
+        !sl.fields[st_idx].has_count) {
+      return Status::kSuccess;
+    }
   }
   for (size_t s = 0; s < width; ++s) {
     const size_t u = updates[s];
@@ -7660,8 +7671,13 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
                              ? static_cast<uint32_t>(ep.code.size() - 1U)
                              : ep.outputs[ridx];
     const ValueType vt = ep.code[rid].type;
-    if ((f.kind == kSumInt64 || f.kind == kMinInt64 || f.kind == kMaxInt64) &&
-        vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime) {
+    if (f.kind == kSumInt64 &&
+        (vt != VT::kInt64 || f.static_kind != CompactState::kKindInt64)) {
+      return Status::kSuccess;
+    }
+    if ((f.kind == kMinInt64 || f.kind == kMaxInt64) &&
+        ((vt != VT::kInt64 && vt != VT::kDate && vt != VT::kTime) ||
+         f.static_kind != CompactState::IntExtremeKind(vt))) {
       return Status::kSuccess;
     }
     if ((f.kind == kSumDouble || f.kind == kMinDouble ||
@@ -7678,23 +7694,38 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
     bindings[s] = {.spec = spec, .expr_index = eidx, .root_index = ridx};
   }
   const bool was_empty = compact_->Empty();
+  if (!was_empty) {
+    // RunReduceStage bails out on a prior MIN/MAX(DOUBLE) NaN bit; check
+    // before CompileReduceStage so we never compile an unexecuted kernel.
+    const uint8_t* prev = compact_->GroupPtr(0);
+    for (size_t s = 0; s < width; ++s) {
+      const AggFieldLayout& f = sl.fields[s];
+      if (f.has_nan_bit &&
+          AggStateLayout::TestBit(prev, sl.nan_offset, f.nan_bit)) {
+        return Status::kSuccess;
+      }
+    }
+  }
+  const size_t gc = was_empty
+                        ? (compact_->GroupCostBytes() +
+                           SumStorage(aggregates_, compact_->agg_expected_types,
+                                      compact_->layout.updates))
+                        : 0;
   size_t reserved_gc = 0;
   ScopeExit release_gc([&]() noexcept {
     if (reserved_gc > 0 && grant_cache_) {
       grant_cache_->Release(reserved_gc);
     }
   });
-  if (was_empty) {
-    const size_t gc = compact_->GroupCostBytes() +
-                      SumStorage(aggregates_, compact_->agg_expected_types,
-                                 compact_->layout.updates);
-    if (grant_cache_) {
-      if (!grant_cache_->Reserve(gc)) {
-        return DemoteCompactToAggTable();
-      }
-      reserved_gc = gc;
-    }
-  }
+  // Defer reserving group 0 until we are actually about to compile or run a
+  // resident kernel so sub-threshold cache-miss batches do not demote early,
+  // while still avoiding a dead compile on an exhausted grant.
+  auto ensure_group_grant = [&]() -> bool {
+    if (!was_empty || !grant_cache_ || reserved_gc > 0 || gc == 0) return true;
+    if (!grant_cache_->Reserve(gc)) return false;
+    reserved_gc = gc;
+    return true;
+  };
   const auto binding_span =
       std::span<const StageAggBinding>(bindings.data(), width);
   const bool has_filter = filter_prog != nullptr;
@@ -7716,6 +7747,9 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
     const bool reached =
         R4bGate::ObserveRows(*reduce_stage_rows_, n, batch_threshold_);
     if (reached) {
+      if (!ensure_group_grant()) {
+        return DemoteCompactToAggTable();
+      }
       reduce_stage_attempted_ = true;
       reduce_stage_jit_ = JitInt64Kernels::CompileReduceStage(
           binding_span, expr_progs, filter_prog);
@@ -7731,6 +7765,9 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
   }
   if (!reduce_stage_jit_) {
     return Status::kSuccess;
+  }
+  if (!ensure_group_grant()) {
+    return DemoteCompactToAggTable();
   }
   alignas(8) std::array<uint64_t, 128> local_state{};
   std::array<uint8_t, kMaxReduceStageAggs> prior_kinds{};
@@ -7790,52 +7827,56 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
       }
     };
     std::array<ExactF64Sum*, kMaxReduceStageAggs> committed_sums{};
-    // Merge all kSumDouble updates BEFORE copying `local_state` into `rec` or
-    // growing `compact_`, so Wide OOM during merge leaves group 0's count and
-    // non_empty bits intact for retry.
+    std::array<bool, kMaxReduceStageAggs> merge_into_wide{};
+    // Phase 1 (fallible, zero mutation of existing live ExactF64Sum or `rec`):
+    // stage newly created and non-wide existing sums inside `local_sums[s]`.
+    // Already-wide destinations cannot allocate or fail in Merge (Phase 2),
+    // avoiding a second Wide allocation under a tight grant.
     for (size_t s = 0; s < width; ++s) {
       if (!local_sums[s].has_value() || !local_sums[s]->Seen()) continue;
       const AggFieldLayout& f = sl.fields[s];
       const uint8_t kind = prior_kinds[s];
-      const bool created = kind != CompactState::kKindExact;
-      ExactF64Sum* dst = created ? nullptr : CompactState::LoadExact(rec, f);
-      if (created) {
-        try {
-          dst = &compact_->sums.emplace_back();
-          ++newly_created_sums;
-        } catch (const std::bad_alloc&) {
-          rollback_sums();
-          return Status::kMemoryLimitExceeded;
-        }
+      if (kind != CompactState::kKindExact) {
         if (kind == CompactState::kKindDouble &&
             ExactF64Sum::TryAddBits(
-                dst,
+                &*local_sums[s],
                 static_cast<uint64_t>(
                     AggStateLayout::LoadI64(rec, f.value_offset)),
                 1) == 0) {
           rollback_sums();
           return Status::kMemoryLimitExceeded;
         }
+        try {
+          committed_sums[s] = &compact_->sums.emplace_back();
+          ++newly_created_sums;
+        } catch (const std::bad_alloc&) {
+          rollback_sums();
+          return Status::kMemoryLimitExceeded;
+        }
+      } else {
+        ExactF64Sum* dst = CompactState::LoadExact(rec, f);
+        if (dst->IsWide()) {
+          merge_into_wide[s] = true;
+        } else if (!local_sums[s]->TryAddScaled(*dst, 1)) {
+          rollback_sums();
+          return Status::kMemoryLimitExceeded;
+        }
+        committed_sums[s] = dst;
       }
-      try {
-        dst->Merge(*local_sums[s]);
-      } catch (const std::bad_alloc&) {
-        rollback_sums();
-        return Status::kMemoryLimitExceeded;
-      }
-      committed_sums[s] = dst;
     }
     if (was_empty) {
-      const size_t gc = compact_->GroupCostBytes() +
-                        SumStorage(aggregates_, compact_->agg_expected_types,
-                                   compact_->layout.updates);
+      const Status resize_st = RunAllocSafe([&] { compact_->ResizeGroups(1); });
+      if (!resize_st.ok()) {
+        rollback_sums();
+        return resize_st;
+      }
       release_gc.Release();
       reserved_gc = 0;
       ChargeMemBytes(gc);
-      compact_->ResizeGroups(1);
       compact_->num_groups = 1;
       rec = compact_->GroupPtr(0);
     }
+    // Phase 2 (infallible): commit `local_state` and staged ExactF64Sum slots.
     std::memcpy(rec, local_state.data(), sl.record_bytes);
     for (size_t s = 0; s < width; ++s) {
       const size_t u = updates[s];
@@ -7847,6 +7888,11 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
         compact_->agg_expected_types[u] = expected_types[s];
       }
       if (committed_sums[s] != nullptr) {
+        if (merge_into_wide[s]) {
+          committed_sums[s]->Merge(*local_sums[s]);
+        } else {
+          *committed_sums[s] = std::move(*local_sums[s]);
+        }
         CompactState::StoreExact(rec, f, committed_sums[s]);
         compact_->SetKind(rec, f, CompactState::kKindExact);
       }
@@ -9767,13 +9813,11 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     RETURN_IF_FAIL(TryRunUngroupedReduceStage(
         ctx, input, input_filter_program_->Stage(), &fused_handled, &matched));
     if (fused_handled) {
+      const size_t prev_seen = total_input_rows_ + filtered_input_rows_;
+      const size_t next_seen = prev_seen + input.Size();
       filtered_input_rows_ += (input.Size() - matched);
-      const size_t prev_bucket = total_input_rows_ >> 12;
-      const bool check_timeout =
-          total_input_rows_ == 0 ||
-          ((total_input_rows_ + matched) >> 12) != prev_bucket;
       total_input_rows_ += matched;
-      if (check_timeout) {
+      if (prev_seen == 0 || (next_seen >> 12) != (prev_seen >> 12)) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
       }
       return Status::kSuccess;

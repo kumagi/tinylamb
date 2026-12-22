@@ -17295,7 +17295,6 @@ TEST(PipelineP3bTest, PartialAggGroupElisionAndUniqueReduceGuards) {
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
-
 TEST(PipelineP3bTest, UngroupedReduceStageMultiAggFilterAndNullMix) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
@@ -17416,6 +17415,242 @@ TEST(PipelineP3bTest, UngroupedReduceStageMultiAggFilterAndNullMix) {
   ASSERT_EQ(res.Size(), 1U);
   EXPECT_DOUBLE_EQ(res.RowAt(0)[0].AsDouble(), 0.0);
   EXPECT_TRUE(std::signbit(res.RowAt(0)[0].AsDouble()));
+}
+
+TEST(PipelineP3bTest, UngroupedReduceStageAtomicOomPriorNanPartialAndCancel) {
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
+  const bool jit_on = BytecodeEnabled() && JitInt64Kernels::Available() &&
+                      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+  auto finalize_one = [](OocGroupAggSink& sink,
+                         PipelineContext& ctx) -> StatusOr<Row> {
+    RETURN_IF_FAIL(sink.Combine(&ctx));
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, src, sink.Finalize(&ctx));
+    RETURN_IF_FAIL(src->Open(&ctx));
+    DataChunk out;
+    ASSIGN_OR_RETURN(bool, got, TestNextChunk(*src, &ctx, &out, 8));
+    if (!got || out.Size() != 1U) {
+      return StatusError(StatusCode::kRuntimeError, "expected 1 output row");
+    }
+    return out.RowAt(0);
+  };
+  auto consume_external = [](OocGroupAggSink& sink, PipelineContext& ctx,
+                             const DataChunk& chunk) -> Status {
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    RETURN_IF_FAIL(TileViewFromDataChunk(chunk, arena, &tile));
+    return sink.ConsumeTile(&ctx, 0, tile);
+  };
+
+  // 1. kPartial SUM/AVG (INT64 + DOUBLE) with mixed NULLs and all-NULLs.
+  {
+    auto make_agg = [](AggregationType at, const char* col,
+                       PartialAggMode mode) {
+      auto expr = std::make_shared<AggregateExpression>(at, ColumnValueExp(col),
+                                                        /*distinct=*/false);
+      expr->SetPartialMode(mode);
+      return Expression(std::move(expr));
+    };
+    const Schema raw_sc("r", {Column("xi", ValueType::kInt64),
+                              Column("xd", ValueType::kDouble)});
+    const Schema part_sc(
+        "p",
+        {Column("si", ValueType::kBytes), Column("ai", ValueType::kBytes),
+         Column("sd", ValueType::kBytes), Column("ad", ValueType::kBytes)});
+    const Schema fin_sc(
+        "f",
+        {Column("si", ValueType::kInt64), Column("ai", ValueType::kDouble),
+         Column("sd", ValueType::kDouble), Column("ad", ValueType::kDouble)});
+    const std::vector<Expression> p_aggs{
+        make_agg(AggregationType::kSum, "xi", PartialAggMode::kPartial),
+        make_agg(AggregationType::kAvg, "xi", PartialAggMode::kPartial),
+        make_agg(AggregationType::kSum, "xd", PartialAggMode::kPartial),
+        make_agg(AggregationType::kAvg, "xd", PartialAggMode::kPartial),
+    };
+    const std::vector<Expression> f_aggs{
+        make_agg(AggregationType::kSum, "si", PartialAggMode::kFinal),
+        make_agg(AggregationType::kAvg, "ai", PartialAggMode::kFinal),
+        make_agg(AggregationType::kSum, "sd", PartialAggMode::kFinal),
+        make_agg(AggregationType::kAvg, "ad", PartialAggMode::kFinal),
+    };
+    for (bool all_null : {false, true}) {
+      DataChunk in(raw_sc, 128);
+      for (int i = 0; i < 128; ++i) {
+        if (all_null || (i % 2 == 1)) {
+          in.Append(Row({Value(), Value()}));
+        } else {
+          in.Append(Row({Value(int64_t{10}), Value(2.5)}));
+        }
+      }
+      PipelineContext pctx(nullptr, QueryMemoryGrant{}, 1);
+      OocGroupAggSink psink(raw_sc, {}, p_aggs, part_sc);
+      ASSERT_SUCCESS(psink.Init(&pctx, 1));
+      ASSERT_SUCCESS(consume_external(psink, pctx, in));
+      ASSIGN_OR_ASSERT_FAIL(Row, prow, finalize_one(psink, pctx));
+      if (jit_on && !all_null) {
+        EXPECT_GE(pctx.lamb_agg_fused_batches.load(), 1U);
+      }
+
+      DataChunk pchunk(part_sc, 1);
+      pchunk.Append(prow);
+      PipelineContext fctx(nullptr, QueryMemoryGrant{}, 1);
+      OocGroupAggSink fsink(part_sc, {}, f_aggs, fin_sc);
+      ASSERT_SUCCESS(fsink.Init(&fctx, 1));
+      ASSERT_SUCCESS(consume_external(fsink, fctx, pchunk));
+      ASSIGN_OR_ASSERT_FAIL(Row, frow, finalize_one(fsink, fctx));
+
+      if (all_null) {
+        for (size_t c = 0; c < 4; ++c) EXPECT_TRUE(frow[c].IsNull());
+      } else {
+        EXPECT_EQ(frow[0], Value(int64_t{640}));
+        EXPECT_DOUBLE_EQ(frow[1].AsDouble(), 10.0);
+        EXPECT_DOUBLE_EQ(frow[2].AsDouble(), 160.0);
+        EXPECT_DOUBLE_EQ(frow[3].AsDouble(), 2.5);
+      }
+    }
+  }
+
+  // 2. Multi-SUM(DOUBLE) atomic commit on Wide OOM (non-wide and already-wide
+  //    first slot): when s=1 fails Wide promotion during merge, s=0 and
+  //    COUNT(*) must remain untouched.
+  if (jit_on) {
+    const Schema sc("d", {Column("a", ValueType::kDouble),
+                          Column("b", ValueType::kDouble)});
+    const Schema out_sc("o", {Column("sa", ValueType::kDouble),
+                              Column("sb", ValueType::kDouble),
+                              Column("cnt", ValueType::kInt64)});
+    const std::vector<Expression> aggs{
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("a")),
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("b")),
+        AggregateExpressionExp(AggregationType::kCount, nullptr),
+    };
+    for (bool dst0_wide : {false, true}) {
+      QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+      ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                            coord.AcquireGrant(1U << 20));
+      ASSERT_FALSE(grant.Unlimited());
+      PipelineContext ctx(nullptr, std::move(grant), 1);
+      OocQueryMetrics metrics;
+      OocQueryScope scope(&metrics, &ctx.grant);
+      OocGroupAggSink sink(sc, {}, aggs, out_sc);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+      DataChunk b1(sc, 64);
+      for (int i = 0; i < 64; ++i) {
+        double a = 1.0;
+        if (dst0_wide && i == 0) a = 1e100;
+        if (dst0_wide && i == 1) a = -1e100;
+        b1.Append(Row({Value(a), Value(1.0)}));
+      }
+      ASSERT_SUCCESS(consume_external(sink, ctx, b1));
+
+      // All b=1e200 rows fit in one inline window inside local_sums[1], so
+      // RunReduceStage succeeds and Wide OOM hits only when merging s=1 into
+      // the existing [1.0] ExactF64Sum after s=0 has already been staged.
+      DataChunk b2(sc, 64);
+      for (int i = 0; i < 64; ++i) {
+        b2.Append(Row({Value(2.0), Value(1e200)}));
+      }
+      QueryMemoryGrant::LocalBatchCache blocker(&ctx.grant, 0);
+      const size_t rem = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+      ASSERT_TRUE(blocker.Reserve(rem));
+      const Status oom_st = consume_external(sink, ctx, b2);
+      EXPECT_EQ(oom_st.GetCode(), StatusCode::kMemoryLimitExceeded);
+
+      // An in-window batch succeeds with 0 free grant bytes even when dst0 is
+      // already wide (no second Wide allocation).
+      DataChunk b3(sc, 64);
+      for (int i = 0; i < 64; ++i) {
+        b3.Append(Row({Value(2.0), Value(3.0)}));
+      }
+      ASSERT_SUCCESS(consume_external(sink, ctx, b3));
+      blocker.Release(rem);
+
+      ASSIGN_OR_ASSERT_FAIL(Row, row, finalize_one(sink, ctx));
+      EXPECT_DOUBLE_EQ(row[0].AsDouble(), (dst0_wide ? 62.0 : 64.0) + 128.0);
+      EXPECT_DOUBLE_EQ(row[1].AsDouble(), 64.0 + 192.0);
+      EXPECT_EQ(row[2].AsInt64(), 128);
+    }
+  }
+
+  // 3. Prior MIN(DOUBLE) NaN bit skips CompileReduceStage (no dead compile).
+  if (jit_on) {
+    const auto dump_dir = std::filesystem::temp_directory_path() /
+                          ("tl_jit_prior_nan_" + RandomString());
+    const ScopeExit rm_dir([&] {
+      std::error_code ec;
+      std::filesystem::remove_all(dump_dir, ec);
+    });
+    const ScopedEnvVar dump("TINYLAMB_JIT_DUMP_DIR", dump_dir.string().c_str());
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+    const Schema sc("d", {Column("x", ValueType::kDouble)});
+    const Schema out_sc("o", {Column("mn", ValueType::kDouble),
+                              Column("s", ValueType::kDouble)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink sink(
+        sc, {},
+        {AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("x")),
+         AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"))},
+        out_sc);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+    DataChunk b1(sc, 4);
+    for (int i = 0; i < 4; ++i) {
+      b1.Append(Row({Value(std::numeric_limits<double>::quiet_NaN())}));
+    }
+    DataChunk b2(sc, 128);
+    for (int i = 0; i < 128; ++i) b2.Append(Row({Value(5.0)}));
+    ASSERT_SUCCESS(consume_external(sink, ctx, b1));
+    ASSERT_SUCCESS(consume_external(sink, ctx, b2));
+    ASSIGN_OR_ASSERT_FAIL(Row, row, finalize_one(sink, ctx));
+
+    size_t reduce_dumps = 0;
+    std::error_code ec;
+    if (std::filesystem::exists(dump_dir, ec)) {
+      for (const auto& entry :
+           std::filesystem::directory_iterator(dump_dir, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.ends_with(".ll") && !name.ends_with(".pre.ll") &&
+            name.find("tinylamb_reduce_stage") != std::string::npos) {
+          ++reduce_dumps;
+        }
+      }
+    }
+    EXPECT_EQ(reduce_dumps, 0U);
+    EXPECT_EQ(ctx.lamb_agg_jit_attempts.load(), 0U);
+    EXPECT_TRUE(std::isnan(row[0].AsDouble()));
+    EXPECT_TRUE(std::isnan(row[1].AsDouble()));
+  }
+
+  // 4. Fused filter rejecting 100% of rows still polls cancellation once
+  //    total_input_rows_ > 0.
+  {
+    const Schema sc("d", {Column("x", ValueType::kDouble)});
+    const Schema out_sc("o", {Column("s", ValueType::kDouble)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocGroupAggSink sink(
+        sc, {},
+        {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"))},
+        out_sc);
+    sink.SetInputFilter(BinaryExpressionExp(ColumnValueExp("x"),
+                                            BinaryOperation::kGreaterThan,
+                                            ConstantValueExp(Value(0.0))));
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+    DataChunk warm(sc, 64);
+    for (int i = 0; i < 64; ++i) warm.Append(Row({Value(1.0)}));
+    ASSERT_SUCCESS(consume_external(sink, ctx, warm));
+
+    DataChunk rejected(sc, 1024);
+    for (int i = 0; i < 1024; ++i) rejected.Append(Row({Value(-1.0)}));
+    Transaction::ScopedThreadStatementDeadline expired(1);
+    Status last = Status::kSuccess;
+    for (int b = 0; b < 6 && last.ok(); ++b) {
+      last = consume_external(sink, ctx, rejected);
+    }
+
+    EXPECT_EQ(last.GetCode(), StatusCode::kQueryCanceled);
+  }
 }
 
 }  // namespace
