@@ -623,6 +623,46 @@ class CheckWiringTest(unittest.TestCase):
       self.assertTrue(any("already present in baseline" in e and "P2" in e for e in errs_base))
       self.assertTrue(any("must be > exemption phase" in e for e in errs_due))
 
+  def test_nested_type_requires_qualified_name_when_guarded(self):
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      _write(
+          root,
+          "table/f.hpp",
+          "namespace tinylamb { struct File { struct Pin {}; }; }\n",
+      )
+      _write(
+          root,
+          "expr/u.cpp",
+          '#include "table/f.hpp"\nstruct Pin {}; void U(Pin) {}\n',
+      )
+      _write(
+          root,
+          "expr/q.cpp",
+          '#include "table/f.hpp"\nvoid Q(tinylamb::File::Pin) {}\n',
+      )
+      spec = cw.HeaderSpec(
+          path="table/f.hpp",
+          owner_files=("table/f.hpp",),
+          check_type_names=frozenset({"File::Pin"}),
+          require_owner_type_in_file=True,
+      )
+
+      (root / "expr/q.cpp").unlink()
+      findings_unqual, _, _ = cw.scan_repo(root, specs=(spec,))
+      _write(
+          root,
+          "expr/q.cpp",
+          '#include "table/f.hpp"\nvoid Q(tinylamb::File::Pin) {}\n',
+      )
+      findings_qual, _, _ = cw.scan_repo(root, specs=(spec,))
+
+      self.assertEqual(
+          [(f.symbol, f.category) for f in findings_unqual],
+          [("File::Pin", "zero_caller")],
+      )
+      self.assertEqual(findings_qual, [])
+
 
 if __name__ == "__main__":
   unittest.main()

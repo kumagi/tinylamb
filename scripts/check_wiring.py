@@ -154,7 +154,9 @@ class HeaderSpec:
   skip_method_types: frozenset[str] = frozenset()
   # If True, only count field reads/writes in candidate files whose stripped
   # source also names the field's enclosing type (avoids collisions with
-  # identically named fields on unrelated structs, e.g. `passes_.partition_chains`).
+  # identically named fields on unrelated structs, e.g. `passes_.partition_chains`),
+  # and require the qualified name (`Outer::Inner`) when matching nested
+  # `type`/`alias` entries (e.g. `TlcsFile::BufferPin` vs `tinylamb::BufferPin`).
   require_owner_type_in_file: bool = False
   # If non-empty, restrict emitted symbols to these exact `qual_name`s (used to
   # track specific hooks in large headers without pulling in unrelated APIs).
@@ -1633,12 +1635,17 @@ def scan_repo(
           ))
 
       elif sym.kind in ("type", "alias"):
-        name_re = re.compile(rf"\b{re.escape(sym.short_name)}\b")
+        match_tok = (
+            sym.qual_name
+            if (spec.require_owner_type_in_file and "::" in sym.qual_name)
+            else sym.short_name
+        )
+        name_re = re.compile(rf"\b{re.escape(match_tok)}\b")
         ext_refs = 0
         for rel in candidates:
           if rel in owners:
             continue
-          if sym.short_name not in raw_by_file[rel]:
+          if match_tok not in raw_by_file[rel]:
             continue
           txt = get_stripped(rel)
           if name_re.search(txt):
