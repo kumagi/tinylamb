@@ -264,19 +264,58 @@ Next 全体の弱公平性だけでは特定 worker の飢餓を排除できな�
    キャッシュ容量の閾値と距離は性能実験で決める。
 7. LLVM の診断用設定（Tier D）では生成側が追加する未証明の別名・範囲・非溢れの仮定を最適化前に禁止する。
    LLVM 自身が推論して最適化後に追加したフラグは区別する。通常の生成設定（Tier A・B）と診断用設定の実行結果を参照評価と照合する。
+8. 2026-12-22 改訂（Phase 0 `0-G`）以降、上記 1–7 の構造検査と「死にコンパイル禁止」は [scripts/check_jit_ir_gate.py](../../scripts/check_jit_ir_gate.py) で自動ゲート化する（`TINYLAMB_JIT_DUMP_DIR` の `.pre.ll` / `.ll` / `.o` + `jit_stats-<pid>.json` + `llvm-objdump-23`、補助 `llvm-mca-23`）。`verifyModule` は最適化前後で常時実行し、Phase 1（`L18` 版分離＋プール化）後も `Tier A` の `compile_ms` の **20% 超かつ `> 0.3 ms`** を占める場合のみ `Debug` / `Tier D` / CI / 環境変数限定への緩和を検討する（Q13b）。
+
+### 5.1 Phase 別 LLVM-IR / 機械語ゲート閾値（`check_jit_ir_gate.py`）
+
+各 Phase 末ゲート `G0–G5`（[79](79-lambir-roadmap.md)）では、`jit_test` と代表 SQL スイート（[scripts/representative_sql_suite.sql](../../scripts/representative_sql_suite.sql)、`const_div`、`tpcds`）に対して下表の閾値を機械的に強制する。1 項目でも違反したら FAIL とし、閾値緩和・allowlist 追加・default-OFF 退避は禁止する。`G1` 以降は `.o` ファイルが 0 件の場合も fail-closed で FAIL とする。
+
+| 指標 | 基準（`cc70ee27` / `wave-f-base`） | `G0` | `G1` | `G2` | `G3–G5` |
+|---|---:|---:|---:|---:|---:|
+| `jit_test` `scalar_stage` `vec_files` | 1.7% | `≥ 30%` | `≥ 50%` | 単調非減少 | 単調非減少 |
+| `compiled > 0 && executed == 0` | あり | **0** | **0** | **0** | **0** |
+| `fast/reassoc/contract/nsz` | 0 | **0** | **0** | **0** | **0** |
+| `inttoptr`（`.pre.ll` / `.ll`） | 0 / 6+ | 0 / 単調減 | **0 / 0** | **0 / 0** | **0 / 0** |
+| `bm.scan` / `null_rmw`（`hot`、非 `group_agg`） | 4,389 / 多数 | **0 / 0** | **0 / 0** | **0 / 0** | **0 / 0** |
+| `dereferenceable` インライン後消失 | 100% | 記録 | **0** | **0** | **0** |
+| `.ltext` / `movabs` 再配置（`R_X86_64_64`） | 全件 | 試験記録 | **0** | **0** | **0** |
+| ホット関数 `(%rsp)` 比率 | 20–32%（`jit_test` 15.5%） | 単調減 | **`< 5%`** | **`< 5%`** | **`< 5%`** |
+| 定数除算/`Pow2` 剰余の `idiv` | 22（Q3） | 単調減 | **0** | **0** | **0** |
+| `vpcompress`（AVX-512 フィルタ） | 0 | — | **発行必須** | **発行必須** | **発行必須** |
+| `tpcds` `group_agg` SIMD 保有 | 0 / 24 | 記録 | 記録 | **主要問で > 0** | 単調非減少 |
+| `MemoryEffects::unknown`（本番 C++ 走査） | 17 箇所（`jit.cpp` 16, `jit_runtime.hpp` 1） | 単調減 | **0**（正当な外部除く） | **0** | **0** |
+
+注記:
+- `null_rmw` は `tinylamb_group_agg*` の集約状態 `state_buf` `non_empty_bit` 更新（出力 NULL ビットマップ RMW ではない）を除外する。`bm.scan` は `.pre.ll` と `.ll` の双方で 0 を要求する。
+- `compiled > 0 && executed == 0` は実 SQL コーパスで厳格に 0 を要求する（`jit_test` のコンパイル専用単体テストは `--check-dead-in-jit-test` 指定時のみ強制、`jit_stats*.json[l]` 欠落時は fail-closed）。
+- `G1+` のホット関数 `(%rsp)` 比率 `< 5%` は診断用 `Tier D`（`O0`）モジュールを `jit_stats-<pid>.json` の `tier` で分離し、`Tier D` は参考値として別掲する。
+- `movabs` は 64-bit 即値ロードとシンボル再配置（`R_X86_64_64`）を区別し、後者を `G1+` で 0 とする。
 
 ## 6. 実装と性能の合格条件
 
-- AST を基準に式の差分テストを行う。W2 で VM を撤去する際は撤去前に三者比較を記録し、撤去後も AST と JIT の比較を維持する。
+### 6.1 4 者差分パリティと縦割り E2E 完了定義（DoD）
+
+- **4 者差分（意味保存）**: `AST`（意味論の正本）vs `Tier C0`（ベクトル化 C++ 実行器；Phase 3 の `BytecodeProgram` 撤去までは VM も含めて照合）vs `Tier D`（診断 `O0`・属性除去・ポインタ非重複検査）vs `Tier A/B`（本番 JIT）の 4 者で、値・型・重複度・要求順序・`NULL`・`±0.0`・`NaN`・照合順序（`und:ci`）・`INT64_MIN / -1`・`DATE -719,163`・`ISERROR`/`IFERROR`・最初のエラー（種別とメッセージ）・確定済み範囲を比較する。行数一致だけでは合格にしない。
+- **縦割り E2E スライスの DoD**: 1 つの規則・機能は「実 SQL → Plan/IR 直接書換え（`U4a`）→ `EXPLAIN` 発火カウンタ `> 0` → `.ll`/`.o` 期待命令確認（JIT 対象時）→ 4 者差分一致 → 置換対象の旧コード削除」を同一スライスで満たして完了とする。人工 Memo や合成 `kImm` の単体テストのみでは完了としない。
+- **常設 10 チェック（既存 7 ＋ 新設 3）**: [scripts/verify_all.sh](../../scripts/verify_all.sh) に組み込まれた以下の検査を毎回通す。
+  - **既存 7**: `check_layering.py`、`check_ooc_invariants.py --strict-stale`、`check_perf_antipatterns.py --strict-stale`、`check_code_budget.py --strict-stale`、`check_docs_links.py`、`check_lean_refs.py`、`check_tlaplus.py`（allowlist 増加・上限引上げ禁止）。
+  - **新設 1 — [scripts/check_wiring.py](../../scripts/check_wiring.py)**: 17 管理ヘッダ（`stage_opt.hpp`、`jit.hpp`、`stage_program.hpp`、`lamb_facts.hpp`、`pax_chunk.hpp`、`tlcs_file.hpp`、`plan/` 主要公開 API、`cost_model.hpp`、`rpt_transfer_graph.hpp`、および Wave F 対象フック）の非テスト参照を走査し、0-caller / write-only / unused-field / never-written を FAIL とする。一時 allowlist は**期限 Phase 付き（`due_phase ∈ 0..4`）・単調減少**（`--strict-stale --phase <N> --baseline <json>`、`G4` で 0 件）。`--forbid-pipeline-datachunk`（`--phase >= 1` で自動有効）により、`executor/detail/pipeline/` 内の `DataChunk` 参照を境界 2 アダプタ以下に制限する。
+  - **新設 2 — [scripts/check_jit_ir_gate.py](../../scripts/check_jit_ir_gate.py)**: §5.1 の Phase 別 LLVM-IR / 機械語 / `jit_stats` / `MemoryEffects::unknown` ゲートおよび 6 段 `compile_ms` 内訳（`tm` / `ir_build` / `verify` / `middle_end` / `backend` / `jitlink`）と Q13b 判定指標を出力・検査する。
+  - **新設 3 — [scripts/check_rule_reachability.py](../../scripts/check_rule_reachability.py)**: 既定 `RuleSet` の実 SQL スイート（[scripts/representative_sql_suite.sql](../../scripts/representative_sql_suite.sql)、人工 Memo 除外）を `EXPLAIN (ANALYZE, IR)`（または `EXPLAIN ANALYZE`）で実行し、Cascades CBO / Stage 1b RBO / 物理 / 式 / LambIR 127 規則の発火カウンタと `ImportHigh` の想定外 `downgrade=<op>:<reason>` を集計する。`--check-doc` で [77](77-optimization-rules.md) の `実態` 列（`実SQL発火済` / `部分` / `未接続` / `未着手`）との乖離および永久予約親 ID の誤出力を FAIL とする。`--baseline <json>` では既発火規則の `>0 → 0` 退行を検出し、既定スタックで意図的に影になる規則のみ理由・定義元・期限 Phase 付きの `EXPECTED_SHADOWED_RULES`（`fcba82a3`、現状 `cbo:join_associativity_{left,right}` のみ、`due G3`、包括免除禁止）で許容する。`--strict-stale --phase <N>` により、再発火・定義元ソースからの削除・期限切れ（`N >= due_phase`）を FAIL とする。
+- **オフライン強化レーン（Q21a=A）**: 既存の [scripts/roadmap_bench.py](../../scripts/roadmap_bench.py) + [scripts/bench_gate.py](../../scripts/bench_gate.py) に加え、① [scripts/optimizer_probes.py](../../scripts/optimizer_probes.py)（49+4 プローブ、`ANALYZE` 後の別プロセス再オープン、正答・q-error・spill・`granted`・ステージ数・`EXPLAIN ANALYZE` ノード観測率）、② [scripts/ce_bench.py](../../scripts/ce_bench.py)（`4k` / `40k` / `200k` / `reopen` / `oor_append` / opt-in `block_sample` `>32,768` ページ）、③ [benchmark/tpcds_benchmark.cpp](../../benchmark/tpcds_benchmark.cpp)（`--scale 10/30`、opt-in `--numeric` `NUMERIC(18, 2)`、`--reopen`、`--audit` の `pipelines`/`stages`/`granted_bytes`/`spill_bytes`/`materialized_bytes`）、④ [benchmark/cardinality_oracle_benchmark.cpp](../../benchmark/cardinality_oracle_benchmark.cpp)（`OptimizerOptions::cardinality_oracle` による CE / 探索空間 / コストモデル 3 分解）を運用する。Phase 5 ではダイヤモンド・非巡回・巡回・スキュー・MV・`VECTOR_SEARCH` の専用合成スイートを追加する。
+- **ゲート運用と自己修復（Q2=C）**: 各 Phase 末ゲート `G0–G5` は静穏時（他ビルド・テスト 0）に `wave-f-base`・直前 Phase・`539194fc0` とペア A/B する。FAIL 時は免除せず原因を修正して再検証し（同一失敗につき最大 3 サイクル）、未解消時はエスカレーションする。
+
+### 6.2 既存の式差分・テスト・性能基準
+
+- AST を基準に式の差分テストを行う。Phase 3（W2.3）で `BytecodeProgram`（VM）を撤去する際は撤去前に AST / `Tier C0` / VM / JIT の比較を記録し、撤去後も AST / `Tier C0` / `Tier D` / `Tier A-B` の 4 者比較を維持する。
   SQL では型、値、重複度、順序の指定、NULL、照合順序、エラーと確定済み範囲を比較する。
 - 動的 IN は [DynamicInStopsOnlyOnTrueAndChecksEmptyProbe と DynamicInComparesMixedNumbersAndNullableDates](../../executor/high_ir_test.cpp) で AST と照合する。先行一致・NULL 左辺・空リストでのエラーの扱い、混合数値、DATE、再束縛、重複選択を検査する。左辺の参照を同じ型の候補に差し替えた不正なプログラムは検証で拒否する。
 - 文字列では [DynamicStringInKeepsProbeAcrossNullableCandidates と DynamicStringInRebindsProbeAndDefersCollationConflict](../../executor/high_ir_test.cpp) で、入力列・埋め込み NUL を含む長い定数・計算済みの左辺を照合する。旧フレーム破棄後の再束縛、実行時の照合衝突による LLVM 適用の見送り、先行一致による衝突の抑止を検査する。
 - BYTES は [BytesComparisonAndNullIfObserveEveryByte と DynamicBytesInReusesRawLiteralAfterUnknown](../../executor/high_ir_test.cpp) で比較・NULLIF・動的 IN を AST と照合する。空、長さだけの違い、埋め込み NUL、上位ビット、日付形式、NULL の後の一致、先行一致で回避できるエラーを含める。
 
-- 同じ層の単体テスト、並列 CTest、リポジトリの 6 検査を通す。最適化・実行系の変更は SQL と式の oracle、OOC fuzz を実施する。
+- 同じ層の単体テスト、並列 CTest（LLVM ON/OFF、`-LE scale`、`TIMEOUT 60` 据え置き）、§6.1 の常設 10 検査を通す。最適化・実行系の変更は `rule_fuzzer`・`expr_oracle`・`sql_oracle`・`sql_ooc_fuzz`（強制スピル、`miss_buf`/`overflow_buf` 境界、Phase 4 以降は非同期昇格タイミング切替を含む）を実施する。
   OOC 関連変更では別プロセスで 30 分以上実行し、再現入力を回帰テストに残す。
-- Q9 の方針により構造変更中も本番 C++ の総行数と増減を記録し、総量 250K–300K の合否判定を最終段階に置く。
-  個別上限、禁止パターン、既存の検査設定は維持し、検査失敗の内訳を明記する。
+- 固定の全体 LOC 上限は設けない（Q5=A）。代わりに重複・死コードを即時削減し、新旧置換は同一 Phase で旧経路を削除して本番 C++ の総行数と純増減を各 Phase 前後に記録する（`check_code_budget.py` の個別上限・禁止パターン・既存 7 lint の設定は維持する）。
 - 性能変更は EXPLAIN ANALYZE とプロファイルで原因を確認し、同一条件の変更前後で
   `scripts/roadmap_bench.py` の run と compare、`scripts/bench_gate.py` を実行する。
   SF=1 の 12 スイートで DuckDB と比較し、ウォーム時の純粋な `exec_ms` を主指標とする。
