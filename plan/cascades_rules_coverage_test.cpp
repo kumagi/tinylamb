@@ -37,6 +37,7 @@
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
+#include "table/tlcs_file.hpp"
 #include "type/column.hpp"
 #include "type/constraint.hpp"
 #include "type/row.hpp"
@@ -1810,6 +1811,58 @@ TEST_F(CascadesRulesCoverageTest,
         optimize_dump(wrap_exists(make_mid(wrap_exists(std::move(inner)))));
     EXPECT_EQ(dump.find("Semi Join"), std::string::npos) << dump;
   }
+}
+
+TEST_F(CascadesRulesCoverageTest,
+       OptimizerPrefersFreshTlcsStatsOverStaleCatalogGeneration) {
+  ASSERT_SUCCESS(context_->PreCommit());
+  const Schema s("TlcsStaleT", {Column("id", ValueType::kInt64,
+                                       Constraint(Constraint::kPrimaryKey)),
+                                Column("val", ValueType::kInt64)});
+  {
+    TransactionContext wtx = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, database_->CreateTable(wtx, s));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(wtx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+    }
+    ASSERT_SUCCESS(wtx.PreCommit());
+  }
+  {
+    TransactionContext stx = database_->BeginContext();
+    ASSERT_SUCCESS(database_->RefreshStatistics(stx, "TlcsStaleT"));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+  {
+    TransactionContext ctx = database_->BeginContext();
+    ASSERT_SUCCESS(database_->CompactTableToTlcs(ctx, "TlcsStaleT"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                        context_->GetTable("TlcsStaleT"));
+  ASSERT_NE(tbl->LayoutGeneration(), 0U);
+  ASSERT_NE(tbl->GetBackingTlcsStore(), nullptr);
+  ASSERT_FALSE(tbl->GetBackingTlcsStore()->SerializedColumnStats().empty());
+  auto stale = std::make_shared<TableStatistics>(s);
+  stale->Assign(5,
+                {ColumnStats::FromRawParts(ValueType::kInt64, 5, 0, 5, {}, {},
+                                           {}, {}, 0.0),
+                 ColumnStats::FromRawParts(ValueType::kInt64, 5, 0, 5, {}, {},
+                                           {}, {}, 0.0)},
+                tbl->LayoutGeneration() + 999U, /*is_measured=*/true);
+  context_->stats_["tlcsstalet"] = std::move(stale);
+  QueryData q{
+      {"TlcsStaleT"},
+      nullptr,
+      {NamedExpression("id", ColumnValueExp(ColumnName("TlcsStaleT", "id"))),
+       NamedExpression("val",
+                       ColumnValueExp(ColumnName("TlcsStaleT", "val")))}};
+  ASSERT_SUCCESS(q.Rewrite(*context_));
+
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, *context_));
+
+  EXPECT_EQ(plan->GetStats().Rows(), 200U);
 }
 
 }  // namespace tinylamb

@@ -4152,9 +4152,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     const Str& phys = PhysName(input_query.aliases_, rel);
     ASSIGN_OR_RETURN(std::shared_ptr<Table>, tbl, ctx.GetTable(phys));
     ASSIGN_OR_RETURN(std::shared_ptr<TableStatistics>, st, ctx.GetStats(phys));
-    if (!st->IsMeasured()) {
+    const uint64_t gen = tbl->LayoutGeneration();
+    if (!st->IsMeasured() || (gen != 0 && st->LayoutGeneration() != gen)) {
       const Schema& tsc = tbl->GetSchema();
-      const uint64_t gen = tbl->LayoutGeneration();
       const auto try_load_tlcs = [&](std::string_view encoded,
                                      uint64_t total_rows) -> bool {
         if (encoded.empty() || gen == 0 || tbl->RowsRewrittenInPlace()) {
