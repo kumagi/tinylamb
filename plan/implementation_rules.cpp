@@ -203,6 +203,134 @@ bool IsRedundantEquiJoinConj(const Plan& plan, const Schema& psc,
         col1.GetCollation() == col2.GetCollation()));
   return safe_type && PredEnforcedByEquiJoin(plan, psc, o1, o2);
 }
+// Estimates per-row evaluation cost of `expr` in sequential-row-scan units
+// (scaled by `cost_model::kDefaultWeights.expr_eval_unit`).
+double EstimateExprEvalCost(const Expr& expr) {
+  if (!expr) {
+    return 0.0;
+  }
+  const double unit = cost_model::kDefaultWeights.expr_eval_unit;
+  double units = 0.0;
+  std::vector<Expr> stack{expr};
+  while (!stack.empty()) {
+    Expr cur = std::move(stack.back());
+    stack.pop_back();
+    if (!cur) {
+      continue;
+    }
+    switch (cur->Type()) {
+      case TT::kConstantValue:
+      case TT::kColumnValue:
+        break;
+      case TT::kUnaryExp:
+        units += 1.0;
+        break;
+      case TT::kBinaryExp: {
+        const BO op = cur->AsBinaryExpression().Op();
+        if (op == BO::kLike || op == BO::kNotLike) {
+          units += 8.0;
+        } else if (op == BO::kDivide || op == BO::kModulo) {
+          units += 3.0;
+        } else {
+          units += 1.0;
+        }
+        break;
+      }
+      case TT::kInExp:
+        units += 2.0 + std::log2(std::max<double>(
+                           2.0, ToD(cur->AsInExpression().list_.size())));
+        break;
+      case TT::kCastExp:
+        units += 2.0;
+        break;
+      case TT::kCaseExp:
+        units += 3.0;
+        break;
+      case TT::kFunctionCallExp:
+        units += 6.0;
+        break;
+      case TT::kQueryExp:
+        // Un-decorrelated subquery is dramatically costlier than a scalar op.
+        units += 200.0;
+        continue;
+      case TT::kAggregateExp:
+      case TT::kWindowFunctionExp:
+        units += 4.0;
+        break;
+      default:
+        units += 2.0;
+        break;
+    }
+    // Avoid copying shared_ptrs beyond a bounded AST walk.
+    if (units >= 1e5) {
+      break;
+    }
+    for (Expr& ch : ExpressionChildren(cur)) {
+      if (ch) {
+        stack.push_back(std::move(ch));
+      }
+    }
+  }
+  return units * unit;
+}
+
+// Reorders contiguous pure, non-throwing, parameter-slot-free conjunct runs by
+// Hellerstein-Stonebraker `cost_model::PredicateRank(eval_cost, selectivity)`
+// (lower rank first) when measured statistics are available. Preserves
+// short-circuit error guards, volatile order, and parameter-slot bind order.
+bool OrderConjunctsByPredicateRank(Exprs* conjs, const Schema& sc,
+                                   const TS& st) {
+  if (conjs == nullptr || conjs->size() < 2 || !st.IsMeasured() ||
+      st.Rows() == 0) {
+    return false;
+  }
+  const auto safe = [&](const Expr& c) {
+    return c && !ContainsParameterSlot(c) &&
+           SafeToReduceEvaluationCountWithSchema(c, sc);
+  };
+  bool changed = false;
+  for (size_t i = 0; i < conjs->size();) {
+    if (!safe((*conjs)[i])) {
+      ++i;
+      continue;
+    }
+    size_t j = i + 1;
+    while (j < conjs->size() && safe((*conjs)[j])) {
+      ++j;
+    }
+    if (j - i > 1) {
+      struct Ranked {
+        double rank;
+        size_t orig;
+        Expr expr;
+      };
+      std::vector<Ranked> run;
+      run.reserve(j - i);
+      for (size_t k = i; k < j; ++k) {
+        const double ec = std::max(cost_model::kDefaultWeights.expr_eval_unit,
+                                   EstimateExprEvalCost((*conjs)[k]));
+        const double raw_sel = st.EstimateSelectivity(sc, (*conjs)[k]);
+        const double sel =
+            std::isfinite(raw_sel) ? std::clamp(raw_sel, 0.0, 1.0) : 0.5;
+        run.push_back(Ranked{.rank = cost_model::PredicateRank(ec, sel),
+                             .orig = k,
+                             .expr = (*conjs)[k]});
+      }
+      std::stable_sort(
+          run.begin(), run.end(),
+          [](const Ranked& a, const Ranked& b) { return a.rank < b.rank; });
+      for (size_t k = 0; k < run.size(); ++k) {
+        if (run[k].orig != i + k) {
+          changed = true;
+        }
+        (*conjs)[i + k] = std::move(run[k].expr);
+      }
+    }
+    i = j;
+  }
+  return changed;
+}
+
 Plan WrapSel(Plan p, const Expr& pred) {
   Expr eff_pred = pred;
   if (p && pred && !ContainsVolatileCall(pred)) {
@@ -218,7 +346,9 @@ Plan WrapSel(Plan p, const Expr& pred) {
     if (kept.empty()) {
       return p;
     }
-    if (kept.size() < conjs.size()) {
+    const bool reordered =
+        OrderConjunctsByPredicateRank(&kept, psc, p->GetStats());
+    if (kept.size() < conjs.size() || reordered) {
       eff_pred = CombineConjuncts(kept);
     }
   }
@@ -594,10 +724,52 @@ Expr CanonicalizeFilterColumns(const Expr& e, const Schema& sc) {
 
 bool SameFilterIgnoringQualifier(const Expr& l, const Expr& r,
                                  const Schema& lsc, const Schema& rsc) {
-  return (!l || !r) ? (!l && !r)
-                    : (l->ToString() == r->ToString() ||
-                       CanonicalizeFilterColumns(l, lsc)->ToString() ==
-                           CanonicalizeFilterColumns(r, rsc)->ToString());
+  if (!l || !r) {
+    return !l && !r;
+  }
+  if (l->ToString() == r->ToString()) {
+    return true;
+  }
+  const Expr cl = CanonicalizeFilterColumns(l, lsc);
+  const Expr cr = CanonicalizeFilterColumns(r, rsc);
+  if (cl->ToString() == cr->ToString()) {
+    return true;
+  }
+  // WrapSel may reorder contiguous pure, non-throwing, parameter-slot-free
+  // conjunct runs by PredicateRank; test safety on the raw conjuncts (before
+  // CanonicalizeFilterColumns rewrites columns to `#<slot>`) and compare
+  // canonicalized texts ignoring order inside each safe run.
+  const Exprs lc = SplitConjuncts(l);
+  const Exprs rc = SplitConjuncts(r);
+  if (lc.size() != rc.size() || lc.size() < 2) {
+    return false;
+  }
+  const auto canon_runs = [](const Exprs& cs, const Schema& sc) {
+    const auto is_safe = [&](const Expr& e) {
+      return e && !ContainsParameterSlot(e) &&
+             SafeToReduceEvaluationCountWithSchema(e, sc);
+    };
+    const auto canon_text = [&](const Expr& e) {
+      return e ? CanonicalizeFilterColumns(e, sc)->ToString() : std::string{};
+    };
+    std::vector<std::string> out;
+    out.reserve(cs.size());
+    for (size_t i = 0; i < cs.size();) {
+      if (!is_safe(cs[i])) {
+        out.push_back(canon_text(cs[i]));
+        ++i;
+        continue;
+      }
+      const size_t start = out.size();
+      while (i < cs.size() && is_safe(cs[i])) {
+        out.push_back(canon_text(cs[i]));
+        ++i;
+      }
+      std::sort(out.begin() + static_cast<std::ptrdiff_t>(start), out.end());
+    }
+    return out;
+  };
+  return canon_runs(lc, lsc) == canon_runs(rc, rsc);
 }
 
 Plan RenameToRelation(Plan p, const std::string& rel, std::string_view phys) {

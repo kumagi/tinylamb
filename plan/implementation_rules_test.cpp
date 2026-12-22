@@ -1768,5 +1768,86 @@ TEST_F(ImplementationRulesTest,
   EXPECT_GE(fin[0].local_cost, plain[0].local_cost * 3.0);
 }
 
+TEST_F(ImplementationRulesTest,
+       SelectionOrdersSafeConjunctsByPredicateRankAndRespectsThrowBarrier) {
+  const Schema sc(
+      "pr_t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(100);
+  for (int64_t i = 0; i < 100; ++i) {
+    rows.emplace_back(std::vector<Value>{Value(i), Value(i % 2)});
+  }
+  const Plan src = std::make_shared<ValuesPlan>(sc, std::move(rows));
+  ASSERT_TRUE(src->GetStats().IsMeasured());
+  const Expression broad = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("pr_t", "b")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{0})));
+  const Expression narrow = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("pr_t", "a")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{42})));
+  const Expression throwing = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{10})),
+                          BinaryOperation::kDivide,
+                          ColumnValueExp(ColumnName("pr_t", "b"))),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{1})));
+  Memo m;
+  const GroupId g = m.Build({"pr_t"});
+  const BestPlan ch{.plan = src, .cost = 100.0, .estimated_rows = 100.0};
+
+  {
+    const LogicalExpression le{
+        .operation = LogicalOperator::kSelection,
+        .children = {g},
+        .predicate = BinaryExpressionExp(broad, BinaryOperation::kAnd, narrow)};
+    const auto alts =
+        FindRule("selection")
+            .Apply(m, g, le, {ch}, PhysicalProperties{}, RuleContext::Empty());
+
+    ASSERT_EQ(alts.size(), 1U);
+    const auto* sel = dynamic_cast<const SelectionPlan*>(alts[0].plan.get());
+    ASSERT_NE(sel, nullptr);
+    const std::string text = sel->Predicate()->ToString();
+    const size_t pos_a = text.find("42");
+    const size_t pos_b = text.find("= 0");
+    ASSERT_NE(pos_a, std::string::npos) << text;
+    ASSERT_NE(pos_b, std::string::npos) << text;
+    EXPECT_LT(pos_a, pos_b) << text;
+
+    const BestPlan sel_bp{
+        .plan = alts[0].plan, .cost = 100.0, .estimated_rows = 1.0};
+    const auto dup = FindRule("selection")
+                         .Apply(m, g, le, {sel_bp}, PhysicalProperties{},
+                                RuleContext::Empty());
+    ASSERT_EQ(dup.size(), 1U);
+    EXPECT_EQ(dup[0].plan.get(), alts[0].plan.get());
+    EXPECT_DOUBLE_EQ(dup[0].local_cost, 0.0);
+  }
+
+  {
+    const LogicalExpression le{
+        .operation = LogicalOperator::kSelection,
+        .children = {g},
+        .predicate = BinaryExpressionExp(
+            BinaryExpressionExp(broad, BinaryOperation::kAnd, throwing),
+            BinaryOperation::kAnd, narrow)};
+    const auto alts =
+        FindRule("selection")
+            .Apply(m, g, le, {ch}, PhysicalProperties{}, RuleContext::Empty());
+
+    ASSERT_EQ(alts.size(), 1U);
+    const auto* sel = dynamic_cast<const SelectionPlan*>(alts[0].plan.get());
+    ASSERT_NE(sel, nullptr);
+    const std::string text = sel->Predicate()->ToString();
+    const size_t pos_b = text.find("= 0");
+    const size_t pos_div = text.find("10 /");
+    const size_t pos_a = text.find("42");
+    ASSERT_NE(pos_b, std::string::npos) << text;
+    ASSERT_NE(pos_div, std::string::npos) << text;
+    ASSERT_NE(pos_a, std::string::npos) << text;
+    EXPECT_LT(pos_b, pos_div) << text;
+    EXPECT_LT(pos_div, pos_a) << text;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
