@@ -109,10 +109,11 @@ ARRAY<STRUCT<customer_id INT64, region_id INT64>>[
 ==
 
 # M6: the null-rejecting WHERE collapses the LEFT join to an inner join
-# (statement-level reduction), and Cascades plans the reduced join as a
-# LookupJoin probing opt_customers PK on the 2-row filtered opt_orders outer.
+# (statement-level reduction). On this 4x6-row table, once EstimateSortPlanCost
+# includes mem_bw for the full-sort enforcer (d36b6095), MergeJoin over
+# opt_customers PK slightly beats LookupJoin + Sort for the ORDER BY.
 [mode=explain]
-[plan_contains=LookupJoin]
+[plan_contains=MergeJoin]
 [plan_not_contains=type=left]
 [plan_not_contains=LeftHashJoin]
 [name=null_rejecting_where_reduces_left_join_to_inner]
