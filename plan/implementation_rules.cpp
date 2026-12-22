@@ -111,14 +111,13 @@ using VT = ValueType;
 constexpr size_t kNoLimit = std::numeric_limits<size_t>::max();
 constexpr double kIndexRangeClusteringPenalty = 2.0;
 constexpr double kCoveringIndexCostFactor = 0.5;
-constexpr double kIndexHeapFetchCost = 4.0;
 double CalibratedHeapFetchCost(const c::RuleContext& ctx, const Schema& sc) {
+  const double base = cost_model::kDefaultWeights.random_heap_fetch;
   const size_t row_bytes = c::EffectiveEstimatedRowBytes(ctx, sc, 64);
   if (row_bytes <= 256) {
-    return kIndexHeapFetchCost;
+    return base;
   }
-  return kIndexHeapFetchCost *
-         std::min(4.0, static_cast<double>(row_bytes) / 256.0);
+  return base * std::min(4.0, static_cast<double>(row_bytes) / 256.0);
 }
 constexpr double kOrderedLookupProbeFactor = 0.75;
 constexpr double kDynamicFilterBuildRowCost = 0.5;
@@ -1243,6 +1242,9 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
         no_limit_discount ? cost : std::clamp(chosen.startup, 0.0, cost);
     alt.has_startup_cost = true;
   }
+  alt.cost_breakdown = chosen;
+  alt.cost_breakdown.startup = alt.has_startup_cost ? alt.startup_cost : 0.0;
+  alt.cost_breakdown.total = cost;
   return alt;
 }
 
@@ -1378,7 +1380,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         const double base_rows =
             (!filter && card_ov.has_value()) ? *card_ov : ToD(st.Rows());
         double cost =
-            base_rows * (cov ? kCoveringIndexCostFactor : kIndexHeapFetchCost);
+            base_rows * (cov ? kCoveringIndexCostFactor
+                             : cost_model::kDefaultWeights.random_heap_fetch);
         if (cov && !ks.empty()) {
           // Calibrated LSM distinct-key navigation cost (1.5N total for
           // unfiltered distinct IndexOnlyScan, down from 4.5N).
@@ -4131,10 +4134,10 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
                      : equi_rows;
     auto join = make_shared<ProductPlan>(lchild, eq.lcols, *rtbl, idx, rphys,
                                          *rst, decl_out, irows);
-    bool adopted = false;
+    size_t adopted_count = 0;
     for (const auto& r : lranges) {
       if (join->SetLookupRange(plen, r.left_col, r.right_phys, r.op)) {
-        adopted = true;
+        ++adopted_count;
         enforced.insert(r.conj->ToString());
       }
     }
@@ -4155,18 +4158,39 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
         idx.sc_.key_.begin() + static_cast<ptrdiff_t>(plen));
     const bool has_stats = rst->Rows() > 0;
     const double doms = std::max(1.0, rst->EstimateDistinctRows(pslots));
-    const double per =
+    const double base_per =
         (pt && idx.StoresSingleValue())
             ? 1.0
             : (has_stats ? std::max(1.0, ToD(rst->Rows()) / doms) : 16.0);
-    const double crows = std::max(equi_est, std::max(1.0, l_rows) * per);
+    const double heap_fetch = CalibratedHeapFetchCost(ctx, rtbl->GetSchema());
     constexpr double kIndexProbeCost = 1.5;
-    double cost = 12.0 + (l_rows * pfac * kIndexProbeCost) +
-                  (crows * CalibratedHeapFetchCost(ctx, rtbl->GetSchema()));
-    cost = adopted ? std::max(1.0, cost * RangeClusteringPenalty(*rst, rslot))
-                   : cost;
+    const double probe_cpu = 12.0 + (l_rows * pfac * kIndexProbeCost);
+    const double base_crows =
+        std::max(equi_est, std::max(1.0, l_rows) * base_per);
+    const double unadopted_fetch = base_crows * heap_fetch;
+    const double unadopted_cost = probe_cpu + unadopted_fetch;
+    double fetch_cost = unadopted_fetch;
+    double cost = unadopted_cost;
+    if (adopted_count > 0) {
+      const double range_sel =
+          std::pow(1.0 / 3.0, static_cast<double>(adopted_count));
+      const double per = std::max(1.0, base_per * range_sel);
+      const double crows =
+          std::max(equi_est * range_sel, std::max(1.0, l_rows) * per);
+      const double adopted_fetch =
+          crows * heap_fetch * RangeClusteringPenalty(*rst, rslot);
+      // Adopting a trailing lookup range narrows the scanned slice and must
+      // never make the same index costlier than leaving it as a residual.
+      if (probe_cpu + adopted_fetch < unadopted_cost) {
+        fetch_cost = adopted_fetch;
+        cost = probe_cpu + adopted_fetch;
+      }
+    }
     const double orows = ToD(lp->EmitRowCount());
-    out->push_back(MkAlt(std::move(lp), cost, orows, left.cost));
+    Alt alt = MkAlt(std::move(lp), cost, orows, left.cost);
+    alt.cost_breakdown = {
+        .total = cost, .cpu = probe_cpu, .rand_io = fetch_cost};
+    out->push_back(std::move(alt));
   }
 }
 
@@ -4408,13 +4432,13 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     }
     c::MemoryBudget budget;
     const bool pref_h = ShouldUseHybridHashJoinForPlan(br, bsc, ctx, &budget);
+    double hspill = 0.0;
     double hover = 0.0;
     if (pref_h) {
       // Price both build-side spill and the proportional probe-side spill
       // using serialized row widths (kSortEstimatedRowBytes) against the exact
       // effective memory limit returned by ShouldUseHybridHashJoinForPlan.
-      const double hspill =
-          EstimateHashJoinSpillCost(br, bsc, pr, psc, ctx, budget);
+      hspill = EstimateHashJoinSpillCost(br, bsc, pr, psc, ctx, budget);
       hover = hspill + (br * 0.05);
     }
     pp->SetJoinNotes(eq.null_safe, residual);
@@ -4437,6 +4461,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     // rejects hybrid builds), so it may flip a spilling build to the other,
     // fitting side; the HashJoinMode follows the final build side.
     bool df_flipped = false;
+    double df_flip_spill = 0.0;
     if ((df_can_build_left || df_can_build_right) && !any_ns && df_key_ok) {
       const bool l_hyb =
           bl ? pref_h
@@ -4468,6 +4493,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           const double new_spill = EstimateHashJoinSpillCost(
               b_r, bp->GetSchema(), q_r, qp->GetSchema(), ctx, new_b);
           flip_delta = ((b_r - br) * 0.5 * hj_dfac) + new_spill;
+          df_flip_spill = new_spill;
           df_flipped = true;
         }
         const double df_build_work =
@@ -4539,6 +4565,27 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     }
     c::PlanAlternative hj_alt = MkAlt(std::move(p), cost, est);
     if (std::isfinite(cost) && cost >= 0.0) {
+      const double fbr = final_bl ? lr : rr;
+      const double fpr = final_bl ? rr : lr;
+      const double fb_rb = (final_bl == bl) ? build_row_bytes : probe_row_bytes;
+      const double fp_rb = (final_bl == bl) ? probe_row_bytes : build_row_bytes;
+      const double raw_spill =
+          mode == HashJoinMode::kHybrid ? hspill : df_flip_spill;
+      const double final_spill =
+          std::isfinite(raw_spill) ? std::clamp(raw_spill, 0.0, cost) : 0.0;
+      const double final_rem = std::max(0.0, cost - final_spill);
+      const double width_bw =
+          ((fbr * cost_model::kDefaultWeights.hash_build_row *
+            (std::sqrt(std::max(1.0, fb_rb / 128.0)) - 1.0)) +
+           (fpr * cost_model::kDefaultWeights.hash_probe_row *
+            (std::sqrt(std::max(1.0, fp_rb / 128.0)) - 1.0))) *
+          hj_dfac;
+      const double final_mem_bw =
+          std::isfinite(width_bw) ? std::clamp(width_bw, 0.0, final_rem) : 0.0;
+      hj_alt.cost_breakdown = {.total = cost,
+                               .cpu = final_rem - final_mem_bw,
+                               .mem_bw = final_mem_bw,
+                               .spill_io = final_spill};
       const double total = left.cost + right.cost + cost;
       if (std::isfinite(total) && total >= 0.0) {
         const BP& build_bp = final_bl ? left : right;
@@ -4576,12 +4623,11 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                              std::sqrt(std::max(1.0, l_rb / 128.0));
       const double lp_work = rr * cost_model::kDefaultWeights.hash_probe_row *
                              std::sqrt(std::max(1.0, r_rb / 128.0));
-      const double lspill =
-          l_hyb
-              ? (EstimateHashJoinSpillCost(lr, lchild->GetSchema(), rr,
-                                           rchild->GetSchema(), ctx, lbudget) +
-                 (lr * 0.05))
-              : 0.0;
+      const double l_hspill =
+          l_hyb ? EstimateHashJoinSpillCost(lr, lchild->GetSchema(), rr,
+                                            rchild->GetSchema(), ctx, lbudget)
+                : 0.0;
+      const double lspill = l_hyb ? (l_hspill + (lr * 0.05)) : 0.0;
       double lcost = ((lb_work + lp_work) * hj_dfac) + lspill;
       if (kind == JK::kSemi && !l_hyb && df_key_ok &&
           CanAcceptDynamicFilterProbe(memo, right)) {
@@ -4597,6 +4643,22 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       }
       c::PlanAlternative lb_alt = MkAlt(Plan(std::move(rpp)), lcost, est);
       if (std::isfinite(lcost) && lcost >= 0.0) {
+        const double lb_spill =
+            std::isfinite(l_hspill) ? std::clamp(l_hspill, 0.0, lcost) : 0.0;
+        const double lb_rem = std::max(0.0, lcost - lb_spill);
+        const double lb_width_bw =
+            ((lr * cost_model::kDefaultWeights.hash_build_row *
+              (std::sqrt(std::max(1.0, l_rb / 128.0)) - 1.0)) +
+             (rr * cost_model::kDefaultWeights.hash_probe_row *
+              (std::sqrt(std::max(1.0, r_rb / 128.0)) - 1.0))) *
+            hj_dfac;
+        const double lb_mem_bw = std::isfinite(lb_width_bw)
+                                     ? std::clamp(lb_width_bw, 0.0, lb_rem)
+                                     : 0.0;
+        lb_alt.cost_breakdown = {.total = lcost,
+                                 .cpu = lb_rem - lb_mem_bw,
+                                 .mem_bw = lb_mem_bw,
+                                 .spill_io = lb_spill};
         const double ltotal = left.cost + right.cost + lcost;
         if (std::isfinite(ltotal) && ltotal >= 0.0) {
           const double l_build_local =
@@ -4760,10 +4822,15 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
         (inf && right.estimated_rows > 0.0)
             ? std::max(1.0, ToD(rst->Rows()) / right.estimated_rows)
             : 1.0;
-    const double cands = std::max(
+    double cands = std::max(
         est,
         JoinCardinality(left, right, probe_eqs, nullptr, nullptr, &ctx, &memo) *
             probe_scale);
+    if (inf && right.estimated_rows <= 0.0 && rst->Rows() > 0 && lr > 0.0) {
+      // An unmeasured or 0-row filtered right side still forces the index
+      // probe to inspect matching base-table entries before applying `inf`.
+      cands = std::max(cands, lr * per);
+    }
     Plan late = make_shared<LateMaterializationJoinPlan>(
         left.plan, probe->left_columns, *rtbl, idx, probe->right_columns, *rst,
         eff, decl, rproj, uniq, RowEstimate(est));
@@ -4771,21 +4838,30 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
     // keys or bypasses an inner filter.
     const bool selective_point_probe =
         (uniq || per <= 2.0) && !inf && cands <= std::max(est * 1.5, lr);
+    // LateMaterializationJoin re-reads surviving rows via Table::Read (heap
+    // RowPage, or TlcsFile on columnar-stub tables), never LSTableStore.
+    const bool columnar_right = rtbl->GetBackingTlcsStore() != nullptr;
     const double payload_ratio =
-        std::clamp(ToD(rsc.ColumnCount() - probe->right_columns.size()) /
-                       std::max(1.0, ToD(rtbl->GetSchema().ColumnCount())),
-                   0.1, 1.0);
-    const double reread_cost =
-        est * payload_ratio * CalibratedHeapFetchCost(ctx, rtbl->GetSchema());
+        columnar_right
+            ? std::clamp(
+                  ToD(rsc.ColumnCount() - probe->right_columns.size()) /
+                      std::max(1.0, ToD(rtbl->GetSchema().ColumnCount())),
+                  0.1, 1.0)
+            : 1.0;
+    const double heap_fetch = CalibratedHeapFetchCost(ctx, rtbl->GetSchema());
+    const double reread_cost = est * payload_ratio * heap_fetch;
     // When !selective_point_probe, cands * CalibratedHeapFetchCost already
     // prices a full heap fetch for every candidate row; only the index-only
     // selective_point_probe branch needs reread_cost for surviving payloads.
-    double cost =
-        selective_point_probe
-            ? (lr * 0.5) + (cands * 0.5) + reread_cost
-            : 12.0 + lr +
-                  (cands * CalibratedHeapFetchCost(ctx, rtbl->GetSchema()));
-    alts.push_back(MkAlt(std::move(late), cost, est, left.cost));
+    const double cpu_cost =
+        selective_point_probe ? ((lr * 0.5) + (cands * 0.5)) : (12.0 + lr);
+    const double rand_io_cost =
+        selective_point_probe ? reread_cost : (cands * heap_fetch);
+    const double cost = cpu_cost + rand_io_cost;
+    Alt alt = MkAlt(std::move(late), cost, est, left.cost);
+    alt.cost_breakdown = {
+        .total = cost, .cpu = cpu_cost, .rand_io = rand_io_cost};
+    alts.push_back(std::move(alt));
   }
   return alts;
 }
@@ -5062,8 +5138,15 @@ Alts ImplementSort(const LE& le, const BPs& ch, const PP& req, const RC& ctx) {
   const cost_model::PlanCost sc =
       SortPlanCost(prep->rows, prep->child->GetSchema(), ctx, m);
   const double cost = std::max(kSortStartupCost, sc.total);
-  return One(MakeSortPlan(prep->child, prep->keys, prep->rows, m), cost,
-             prep->rows);
+  Alt alt = MkAlt(MakeSortPlan(prep->child, prep->keys, prep->rows, m), cost,
+                  prep->rows);
+  alt.cost_breakdown = sc;
+  if (cost > sc.total && std::isfinite(sc.total)) {
+    alt.cost_breakdown.cpu += cost - sc.total;
+  }
+  alt.cost_breakdown.startup = cost;
+  alt.cost_breakdown.total = cost;
+  return {std::move(alt)};
 }
 
 Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
@@ -5522,7 +5605,12 @@ Alts ImplSelection(const RuleArgs& a) {
   }
   const double out = a.ctx.cardinality_override.value_or(
       a.ctx.group_rows.value_or(ToD(s->EmitRowCount())));
-  return One(std::move(s), ch.estimated_rows, out);
+  const double per_row = std::max(cost_model::kDefaultWeights.expr_eval_unit,
+                                  EstimateExprEvalCost(pred));
+  const double cost = ch.estimated_rows * per_row;
+  Alt alt = MkAlt(std::move(s), cost, out);
+  alt.cost_breakdown = {.total = cost, .cpu = cost};
+  return {std::move(alt)};
 }
 Alts ImplProjection(const RuleArgs& a) {
   const BP& ch = a.ch[0];
@@ -5540,8 +5628,32 @@ Alts ImplProjection(const RuleArgs& a) {
     return {};
   }
   Plan in = TryNarrowScanForProjection(ch.plan, targets);
-  return One(RemoveIdentityProjection(std::move(in), targets),
-             ch.estimated_rows, ch.estimated_rows);
+  const PlanBase* in_raw = in.get();
+  Plan out = RemoveIdentityProjection(std::move(in), targets);
+  if (out.get() == in_raw && in_raw != ch.plan.get() &&
+      out->NodeKind() == PlanKind::kFullScan) {
+    // The projection folded completely into a narrowed FullScanPlan leaf;
+    // carry the replaced scan's cost as local_cost (child_cost_override = 0)
+    // so EXPLAIN reports cost=C/C rather than cost=0/C while keeping total and
+    // startup cost unchanged.
+    Alt alt = MkAlt(std::move(out), ch.cost, ch.estimated_rows, 0.0);
+    alt.startup_cost = ch.startup_cost;
+    alt.has_startup_cost = true;
+    alt.cost_breakdown = ch.cost_breakdown;
+    return {std::move(alt)};
+  }
+  double cost = 0.0;
+  if (out.get() != in_raw) {
+    double expr_sum = 0.0;
+    for (const auto& t : targets) {
+      expr_sum += EstimateExprEvalCost(t.expression);
+    }
+    cost = ch.estimated_rows *
+           std::max(cost_model::kDefaultWeights.expr_eval_unit, expr_sum);
+  }
+  Alt alt = MkAlt(std::move(out), cost, ch.estimated_rows);
+  alt.cost_breakdown = {.total = cost, .cpu = cost};
+  return {std::move(alt)};
 }
 // Mirrors pipeline_lowering.cpp CanStreamCombineAggregates (plus rejecting
 // compound non-group-key target expressions that lower through finalizers) so
@@ -5656,20 +5768,24 @@ Alts ImplAggregation(const RuleArgs& a) {
   const size_t agg_dop = EffectivePlannerDop(a.ctx, rows, rows >= 1024.0);
   const double agg_dfac =
       agg_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(agg_dop, 0.85));
-  const double hcost =
-      (((rows * row_unit) + state_codec) * agg_dfac) +
+  const double agg_spill =
       SpillCost(c::OperatorCostKind::kHashJoin, orows, pl.memory);
+  const double agg_cpu = (((rows * row_unit) + state_codec) * agg_dfac) + carg;
+  const double hcost = agg_cpu + agg_spill;
   auto hash_plan = make_shared<HashAggregatePlan>(in, pl);
   const double emit_rows =
       pl.having != nullptr ? ToD(hash_plan->EmitRowCount()) : orows;
-  Alts alts{
-      MkAlt(std::move(hash_plan), hcost + carg, emit_rows),
-  };
+  Alt halt = MkAlt(std::move(hash_plan), hcost, emit_rows);
+  halt.cost_breakdown = {
+      .startup = hcost, .total = hcost, .cpu = agg_cpu, .spill_io = agg_spill};
+  Alts alts{std::move(halt)};
   if (gkeys.empty() || (ChildDeliversGroupKeyOrder(ch, gkeys) &&
                         CanStreamCombineTargets(targets, gkeys, csc))) {
-    alts.push_back(MkAlt(make_shared<StreamAggregatePlan>(in, pl),
-                         (rows * 0.8 * row_unit) + state_codec + carg,
-                         emit_rows));
+    const double scost = (rows * 0.8 * row_unit) + state_codec + carg;
+    Alt salt =
+        MkAlt(make_shared<StreamAggregatePlan>(in, pl), scost, emit_rows);
+    salt.cost_breakdown = {.total = scost, .cpu = scost};
+    alts.push_back(std::move(salt));
   }
   return alts;
 }
@@ -5754,10 +5870,21 @@ Alts ImplSkipScanDistinct(const RuleArgs& a) {
   NEs items{NE(name, ColumnValueExp(dcol))};
   double rows = ios->GetStats().EstimateDistinctRows({0});
   rows = (!std::isfinite(rows) || rows < 0.0) ? 0.0 : rows;
-  return One(make_shared<SkipScanDistinctPlan>(
-                 *tbl, idx, ios->GetStats(), ios->IsAscending(),
-                 std::move(items), proj != nullptr ? proj->GetSchema() : sc),
-             rows, rows);
+  const double total_rows = ToD(ios->GetStats().Rows());
+  const double cost =
+      rows <= 0.0
+          ? 0.0
+          : rows * (1.0 +
+                    std::log2(std::max(2.0, total_rows / std::max(1.0, rows))));
+  // SkipScanDistinct replaces the child IndexOnlyScan rather than reading its
+  // full output, so override the child cost to 0.0.
+  Alt alt =
+      MkAlt(make_shared<SkipScanDistinctPlan>(
+                *tbl, idx, ios->GetStats(), ios->IsAscending(),
+                std::move(items), proj != nullptr ? proj->GetSchema() : sc),
+            cost, rows, 0.0);
+  alt.cost_breakdown = {.total = cost, .rand_io = cost};
+  return {std::move(alt)};
 }
 Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   if (a.ch.size() < 2) {
@@ -6200,7 +6327,11 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       if (!a.ch.empty() || !dp) {
         return {};
       }
-      const double access = ToD(std::max<size_t>(1, dp->AccessRowCount()));
+      const auto& cum = dp->ExplainInfo().cumulative_cost;
+      const double access =
+          (cum.has_value() && std::isfinite(*cum) && *cum >= 0.0)
+              ? *cum
+              : ToD(std::max<size_t>(1, dp->AccessRowCount()));
       double emit = ToD(dp->EmitRowCount());
       const bool is_shared_cte =
           dp->NodeKind() == PlanKind::kRelationRename &&

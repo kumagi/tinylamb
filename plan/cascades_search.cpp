@@ -3652,10 +3652,14 @@ std::optional<BestPlan> SearchEngine::Optimize(GroupId root,
                  "plan from the explored subset";
   }
   if (prof) {
+    const cost_model::PlanCost bd =
+        res ? res->cost_breakdown : cost_model::PlanCost{};
     LOG(INFO) << "plan-profile: explore=" << exp_ms
               << "ms lower=" << MsSince(t1)
               << "ms groups=" << memo_.GroupCount()
-              << " pruned=" << pruned_branches_;
+              << " pruned=" << pruned_branches_ << " cpu=" << bd.cpu
+              << " seq_io=" << bd.seq_io << " rand_io=" << bd.rand_io
+              << " mem_bw=" << bd.mem_bw << " spill_io=" << bd.spill_io;
   }
   return res;
 }
@@ -4270,6 +4274,7 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
     std::vector<bool> req_asc{};
     std::optional<BestPlan> best{};
     std::optional<PlanAlternative> best_alt{};
+    bool best_alt_passthrough{false};
     double best_score{kInf};
     std::optional<BestPlan> over_ub_best{};
     double over_ub_score{kInf};
@@ -4565,28 +4570,29 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
         const TaskItem& task = f.tasks[f.task_idx];
         const LE& e = mg.expressions[task.expr_idx];
         const bool is_empty = e.operation == LO::kEmpty;
-        const bool right_child_may_override = [&]() -> bool {
-          if (e.operation != LO::kJoin || e.join_type != 0 ||
-              e.children.size() != 2) {
+        const auto is_single_indexed_group = [&](GroupId gid) -> bool {
+          if (gid >= memo_.GroupCount()) {
             return false;
           }
-          // Custom callbacks without catalog metadata may emit
-          // child_cost_override on synthetic joins.
-          if (ctx.implementation_rules == nullptr) {
-            return true;
-          }
-          const GroupId rg_id = e.children[1];
-          if (rg_id >= memo_.GroupCount()) {
+          const Group& grp = memo_.Get(gid);
+          if (grp.relations.size() != 1) {
             return false;
           }
-          const Group& rg_grp = memo_.Get(rg_id);
-          if (rg_grp.relations.size() != 1) {
-            return false;
-          }
-          const auto tit = ctx.tables.find(rg_grp.relations[0]);
+          const auto tit = ctx.tables.find(grp.relations[0]);
           return tit != ctx.tables.end() && tit->second != nullptr &&
                  tit->second->IndexCount() > 0;
-        }();
+        };
+        const bool right_child_may_override =
+            e.operation == LO::kJoin && e.join_type == 0 &&
+            e.children.size() == 2 &&
+            // Custom callbacks without catalog metadata may emit
+            // child_cost_override on synthetic joins.
+            (ctx.implementation_rules == nullptr ||
+             is_single_indexed_group(e.children[1]));
+        const bool distinct_child_may_override =
+            e.operation == LO::kDistinct && e.children.size() == 1 &&
+            (ctx.implementation_rules == nullptr ||
+             is_single_indexed_group(e.children[0]));
         if (is_empty && f.child_idx == 0 && f.kids.empty() &&
             e.children.size() == 1 && ctx.implementation_rules != nullptr) {
           std::optional<Schema> empty_sc;
@@ -4622,11 +4628,13 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
             }
             // Narrowed to true cost-overriding ops only:
             // IndexJoin/LateMaterializationJoin (single-table indexed inner
-            // join right child) and Limit / non-ties TopN (child 0, which may
+            // join right child), SkipScanDistinct (single-table indexed
+            // distinct child 0), and Limit / non-ties TopN (child 0, which may
             // replace Sort->TopN or discount streaming run cost via
             // ScoreForLimit).
             const bool child_cost_may_be_overridden =
                 (right_child_may_override && f.child_idx == 1) ||
+                (distinct_child_may_override && f.child_idx == 0) ||
                 (f.child_idx == 0 &&
                  (e.operation == LO::kLimit ||
                   (e.operation == LO::kTopN && !e.with_ties)));
@@ -4652,6 +4660,7 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
         }
         const double min_cc =
             right_child_may_override && !f.kids.empty() ? f.kids[0].cost
+            : distinct_child_may_override               ? 0.0
             : (e.operation == LO::kLimit && f.kids.size() == 1)
                 ? std::min(f.kids[0].children_cost, f.kids[0].startup_cost)
             : (e.operation == LO::kTopN && !e.with_ties && f.kids.size() == 1)
@@ -4746,6 +4755,26 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                 double cost = acc + alt.local_cost;
                 double startup_cost =
                     ComputeCombinedStartup(e, alt, f.kids, cost);
+                cost_model::PlanCost combined_bd = alt.cost_breakdown;
+                if (!is_empty) {
+                  if (!alt.child_cost_override.has_value()) {
+                    for (const BestPlan& kp : f.kids) {
+                      combined_bd += kp.cost_breakdown;
+                    }
+                  } else if (e.operation == LO::kJoin && f.kids.size() == 2) {
+                    // IndexJoin / LateMaterializationJoin replaces the right
+                    // child scan while keeping the left child's work.
+                    combined_bd += f.kids[0].cost_breakdown;
+                  }
+                }
+                combined_bd.startup = startup_cost;
+                combined_bd.total = cost;
+                const double bd_sum = combined_bd.cpu + combined_bd.seq_io +
+                                      combined_bd.rand_io + combined_bd.mem_bw +
+                                      combined_bd.spill_io;
+                if (!combined_bd.IsFinite() || !std::isfinite(bd_sum)) {
+                  continue;
+                }
                 double score = ScoreForLimitProps(cost, startup_cost,
                                                   alt.estimated_rows, f.props);
                 const bool order_satisfied =
@@ -4807,7 +4836,8 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                                  .children_cost = acc,
                                  .group = f.g,
                                  .expression_index = task.expr_idx,
-                                 .startup_cost = startup_cost};
+                                 .startup_cost = startup_cost,
+                                 .cost_breakdown = combined_bd};
                     record_node_explain();
                   }
                   continue;
@@ -4821,11 +4851,14 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                                     .children_cost = acc,
                                     .group = f.g,
                                     .expression_index = task.expr_idx,
-                                    .startup_cost = startup_cost};
+                                    .startup_cost = startup_cost,
+                                    .cost_breakdown = combined_bd};
                   if (!f.is_root) {
                     record_node_explain();
                   }
                   if (f.is_root) {
+                    f.best_alt_passthrough =
+                        is_passthrough && alt.local_cost == 0.0;
                     f.best_alt = std::move(alt);
                   }
                 }
@@ -4871,8 +4904,10 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                                 .children_cost = base_bp.children_cost,
                                 .group = f.g,
                                 .expression_index = base_bp.expression_index,
-                                .startup_cost = base_bp.startup_cost};
+                                .startup_cost = base_bp.startup_cost,
+                                .cost_breakdown = base_bp.cost_breakdown};
               if (f.is_root) {
+                f.best_alt_passthrough = true;
                 f.best_alt =
                     PlanAlternative{.plan = base_bp.plan,
                                     .local_cost = 0.0,
@@ -4897,6 +4932,7 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
           std::vector<SortKey> enforcer_keys =
               BuildEnforcerKeys(f.req_ord, f.req_asc, f.props);
           Plan wrapped;
+          cost_model::PlanCost sort_bd{};
           double sort_cost = 0.0;
           double enforcer_startup = 0.0;
           bool is_inc_sort = false;
@@ -4914,6 +4950,7 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
             const double groups = std::max(1.0, rows / group_est);
             sort_cost = rows * std::log2(std::max(2.0, group_est)) *
                         cost_model::kDefaultWeights.sort_compare;
+            sort_bd = {.total = sort_cost, .cpu = sort_cost};
             const double base_run =
                 std::max(0.0, base_bp.cost - base_bp.startup_cost);
             enforcer_startup = base_bp.startup_cost + (base_run / groups) +
@@ -4923,9 +4960,9 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                 base_bp.plan, std::move(pfx_keys), std::move(sfx_keys));
             rule_name = "incremental_sort_enforcer";
           } else {
-            sort_cost =
-                EstimateSortPlanCost(rows, base_bp.plan->GetSchema(), ctx, sb)
-                    .total;
+            sort_bd =
+                EstimateSortPlanCost(rows, base_bp.plan->GetSchema(), ctx, sb);
+            sort_cost = sort_bd.total;
             SortMemoryPolicy mp;
             mp.memory_budget_bytes =
                 EffectiveOperatorMemoryBudgetBytes(ctx, def_mem);
@@ -4942,6 +4979,12 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
             enforcer_startup = total_cost;
           } else {
             enforcer_startup = std::clamp(enforcer_startup, 0.0, total_cost);
+          }
+          cost_model::PlanCost enf_bd = base_bp.cost_breakdown + sort_bd;
+          enf_bd.startup = enforcer_startup;
+          enf_bd.total = total_cost;
+          if (!enf_bd.IsFinite()) {
+            return;
           }
           const double enforcer_score = ScoreForLimitProps(
               total_cost, enforcer_startup, base_bp.estimated_rows, f.props);
@@ -4975,15 +5018,18 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
                               .children_cost = base_bp.cost,
                               .group = f.g,
                               .expression_index = base_bp.expression_index,
-                              .startup_cost = enforcer_startup};
+                              .startup_cost = enforcer_startup,
+                              .cost_breakdown = enf_bd};
             if (f.is_root) {
+              f.best_alt_passthrough = false;
               f.best_alt =
                   PlanAlternative{.plan = std::move(wrapped),
                                   .local_cost = sort_cost,
                                   .estimated_rows = base_bp.estimated_rows,
                                   .rule_name = rule_name,
                                   .startup_cost = enforcer_startup,
-                                  .has_startup_cost = true};
+                                  .has_startup_cost = true,
+                                  .cost_breakdown = sort_bd};
             }
           }
         };
@@ -5046,10 +5092,18 @@ std::optional<BestPlan> SearchEngine::OptimizeGroup(
       case Stage::kFinalize: {
         OptFrame& f = stack[cur_idx];
         if (f.is_root && f.best_alt) {
+          const std::optional<double> prev_local =
+              (f.best && f.best->plan) ? f.best->plan->ExplainInfo().local_cost
+                                       : std::nullopt;
           AttachPlanExplainInfo(*f.best_alt, f.props, ctx);
           if (f.best && f.best->plan) {
             PlanExplainInfo info = f.best->plan->ExplainInfo();
-            info.local_cost = f.best_alt->local_cost;
+            // Preserve the underlying physical node's local_cost when the root
+            // rule is a zero-cost passthrough (e.g. an elided identity
+            // projection returning the child FullScanPlan directly).
+            info.local_cost = (f.best_alt_passthrough && prev_local.has_value())
+                                  ? *prev_local
+                                  : f.best_alt->local_cost;
             info.cumulative_cost = f.best->cost;
             info.estimated_rows = f.best->estimated_rows;
             info.memo_groups = memo_.GroupCount();

@@ -33,8 +33,9 @@ Wave 10, resolving V4 layering debt).
   index.
   `PlanBase::OrderIsMeasured()` keeps that claim out of costing: an order
   measured from the layout still paid for a whole chain, so it neither wins
-  the ordered-candidate preference nor the `ApplyLimitHint` early-stop
-  discount (projection/selection/limit forward it).
+  the ordered-candidate preference nor the `ScoreForLimitProps` early-stop
+  discount (`BuildFullScanAlt` sets `startup_cost = cost`;
+  projection/selection/limit forward it).
 - `collation_property` contract: `SortKey`/`TopNKey` carry the collation
   their expression resolves to (`expression/collation.hpp`) and override
   `PlanBase::OrderCollation()` / `OrderCollationAt()` (`FullScanPlan`,
@@ -104,8 +105,20 @@ Wave 10, resolving V4 layering debt).
   `cascades.cpp` and `cascades_predicate_rules.cpp` support `ValueType::kBytes`
   and native temporal (`kTimestamp`/`kDatetime`/`kTime`/`kInterval`)
   constant/predicate rules and propagate errors cleanly
-  via `StatusOr` (no `CHECK_MSG` abort). `PlanAlternative::child_cost_override` +
-  `BestPlan::children_cost` allow `IndexJoin`, `LateMaterializationJoin`, and
+  via `StatusOr` (no `CHECK_MSG` abort). `Memo` bills estimated memory in
+  64 KiB batches against `ProcessMemoryBudget` (`kQuery`) and wires
+  `SetJoinCardinalityCallback` / `SetJoinCostBudget` into `RelDpHypSolver`.
+  `SearchEngine::Optimize` honors thread cancellation plus
+  `RuleContext::transaction` cancellation and deadline, and
+  `cascades::EstimateSortPlanCost` (with `EffectivePlannerDop`) is the single
+  sort-cost formula across `ImplementSort`, `EnsureOrderedInput`, `TopN`
+  `WITH TIES`, `ImplSetOp`, `ImplSortDistinct`, and sort enforcers (keeping
+  `spill_io` unscaled by DOP). `PlanAlternative::cost_breakdown` and
+  `BestPlan::cost_breakdown` propagate `cost_model::PlanCost` components
+  (`cpu`, `seq_io`, `rand_io`, `mem_bw`, `spill_io`, validated via
+  `PlanCost::IsFinite()` and logged under `TINYLAMB_PLAN_PROFILE`).
+  `PlanAlternative::child_cost_override` + `BestPlan::children_cost` allow
+  `IndexJoin`, `LateMaterializationJoin`, `SkipScanDistinct` (`0.0`), and
   `Limit(Sort->TopN)` to price local work without double-counting child costs.
   `SearchEngine` caches one canonical `GroupCardinality` per
   `(GroupId, filter_version)` (invalidated on `Memo::Revision()` / `Explore()`):
@@ -113,11 +126,14 @@ Wave 10, resolving V4 layering debt).
   `Group::HasBaseCardinality()`) → `GroupId`-independent canonical logical
   estimate (`EstimateLogicalLeafCardinality` / `EstimateLogicalJoinCardinality`)
   → `max_1_row` clamp, exposed via `RuleContext::group_rows` and applied to
-  every alternative's `estimated_rows` and sort-enforcer penalty
-  (`ApplyLimitHint` adjusts `local_cost` only).
+  every alternative's `estimated_rows` and sort-enforcer penalty; LIMIT
+  early-stop scoring runs solely through `ScoreForLimitProps` over
+  `(startup_cost, total_cost)` (former `ApplyLimitHint` is deleted).
 - `output_statistics.hpp` — shared `plan_detail::{ProjectedStats, GroupedStats,
   JoinedStats}` (defined in `projection_plan.cpp`, `aggregation_plan.cpp`,
-  `product_plan.cpp`). `JoinedStats` is shared by `ProductPlan`,
+  `product_plan.cpp`) plus inline `EstimateColumnBytes` /
+  `EstimatePlanRowBytes` (shared by `ProductPlan::BuildLeft()` and
+  `cascades_search.cpp`). `JoinedStats` is shared by `ProductPlan`,
   `MergeJoinPlan`, `BandJoinPlan`, and `LateMaterializationJoinPlan` (equi-key
   NDV clamp, `[min, max]` intersection, non-null-safe NULL clearing, outer-join
   unmatched NULL padding, layout-proof clearing). `LpBound` in
@@ -197,8 +213,9 @@ Wave 10, resolving V4 layering debt).
   Dynamic join filters: the hash-join implementation rule decides
   `ProductPlan::PreferDynamicFilter` directly via symmetric
   `CanAcceptDynamicFilterProbe(memo, probe)` (accepting scans, inner /
-  `!BuildLeft()` semi joins, and grouped/union-all probes; rejecting
-  `sample_barrier` and shared CTEs). The former `dynamic_filter_pushdown_join`
+  semi joins including left-built `kSemi` via `PreferBuildLeft()`, and
+  grouped/union-all probes; rejecting `sample_barrier` and shared CTEs). The
+  former `dynamic_filter_pushdown_join`
   logical rule and write-only `Group::dynamic_filter_keys` field have been
   removed. Hash semi reduction is decided directly by the
   hash-join implementation rule via `SemiReductionProfitable` (calling
@@ -209,8 +226,10 @@ Wave 10, resolving V4 layering debt).
   layer names a filter or reduction shape — that is an executor decision.
 - `optimizer.{hpp,cpp}` (`Optimizer/OptimizerOptions`) — entry point; reads
   `plan/query_data.{hpp,cpp}` (moved from `query/` in Wave 10) and
-  `expression/statement.hpp` for decorrelation analysis. Execution stays in
-  `subquery_runtime`.
+  `expression/statement.hpp` for decorrelation analysis;
+  `trust_not_null` enables `NOT NULL`-based simplifications only after
+  outer-join null-supplying sides have `NOT NULL`/`PRIMARY KEY` cleared.
+  Execution stays in `subquery_runtime`.
 
 ## Normative doc
 

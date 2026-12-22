@@ -3,8 +3,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -19,6 +21,7 @@
 #include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
@@ -28,6 +31,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/rewrite.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "index/index_schema.hpp"
@@ -38,6 +42,7 @@
 #include "plan/full_scan_plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
+#include "plan/late_materialization_join_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/plan.hpp"
@@ -45,6 +50,7 @@
 #include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
+#include "plan/skip_scan_distinct_plan.hpp"
 #include "plan/sort_distinct_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
@@ -1847,6 +1853,613 @@ TEST_F(ImplementationRulesTest,
     EXPECT_LT(pos_b, pos_div) << text;
     EXPECT_LT(pos_div, pos_a) << text;
   }
+}
+
+TEST_F(ImplementationRulesTest,
+       EstimateSortPlanCostScalesCpuAndMemBwByDopButNotSpillIo) {
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  cascades::MemoryBudget budget;
+  budget.max_memory_bytes = 64.0 * 1024.0;
+  budget.row_size_bytes = 64.0;
+  RuleContext ctx1;
+  ctx1.effective_dop = 1;
+  RuleContext ctx8;
+  ctx8.effective_dop = 8;
+
+  const cost_model::PlanCost c1 =
+      cascades::EstimateSortPlanCost(10000.0, sc, ctx1, budget);
+  const cost_model::PlanCost c8 =
+      cascades::EstimateSortPlanCost(10000.0, sc, ctx8, budget);
+
+  EXPECT_TRUE(c1.IsFinite());
+  EXPECT_TRUE(c8.IsFinite());
+  EXPECT_GT(c1.spill_io, 0.0);
+  EXPECT_DOUBLE_EQ(c1.spill_io, c8.spill_io);
+  EXPECT_LT(c8.cpu, c1.cpu);
+  EXPECT_LT(c8.mem_bw, c1.mem_bw);
+  EXPECT_DOUBLE_EQ(c1.total, c1.cpu + c1.mem_bw + c1.spill_io);
+  EXPECT_DOUBLE_EQ(c8.total, c8.cpu + c8.mem_bw + c8.spill_io);
+}
+
+TEST_F(ImplementationRulesTest,
+       SortDistinctStreamsWhenPresortedAndBlocksWhenInsertingSort) {
+  const Plan unord = MakeValuesLeaf("t");
+  const std::vector<SortKey> keys{
+      SortKey{ColumnValueExp(ColumnName("t", "k")), true, std::nullopt},
+      SortKey{ColumnValueExp(ColumnName("t", "v")), true, std::nullopt}};
+  const Plan ord = MakeSortPlan(unord, keys, 1000.0, SortMemoryPolicy{});
+  Memo m;
+  const GroupId g = m.Build({"t"});
+  const LogicalExpression le{.operation = LogicalOperator::kDistinct,
+                             .children = {g}};
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+  const BestPlan unord_bp{.plan = unord,
+                          .cost = 100.0,
+                          .estimated_rows = 1000.0,
+                          .startup_cost = 5.0};
+  const BestPlan ord_bp{.plan = ord,
+                        .cost = 100.0,
+                        .estimated_rows = 1000.0,
+                        .startup_cost = 5.0};
+
+  const auto unord_alts =
+      FindRule("sort_distinct")
+          .Apply(m, g, le, {unord_bp}, PhysicalProperties{}, rctx);
+  const auto ord_alts =
+      FindRule("sort_distinct")
+          .Apply(m, g, le, {ord_bp}, PhysicalProperties{}, rctx);
+
+  ASSERT_EQ(unord_alts.size(), 1U);
+  ASSERT_EQ(ord_alts.size(), 1U);
+  EXPECT_TRUE(unord_alts[0].has_startup_cost);
+  EXPECT_GT(unord_alts[0].startup_cost, unord_bp.cost);
+  EXPECT_TRUE(ord_alts[0].has_startup_cost);
+  EXPECT_DOUBLE_EQ(ord_alts[0].startup_cost, ord_bp.startup_cost);
+}
+
+TEST_F(ImplementationRulesTest,
+       MergeJoinSkipsUnknownSortFloorForMeasuredEmptyInput) {
+  const Schema sc("empty_mj", {Column("k", ValueType::kInt64),
+                               Column("v", ValueType::kInt64)});
+  {
+    TransactionContext w = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, t, db_->CreateTable(w, sc));
+    (void)t;
+    ASSERT_SUCCESS(db_->RefreshStatistics(w, "empty_mj"));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  TransactionContext ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("empty_mj"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, meas_st,
+                        ctx.GetStats("empty_mj"));
+  const TableStatistics unmeas_st(sc);
+  ASSERT_TRUE(meas_st->IsMeasured());
+  ASSERT_FALSE(unmeas_st.IsMeasured());
+  const Plan meas_plan = std::make_shared<FullScanPlan>(*tbl, *meas_st);
+  const Plan unmeas_plan = std::make_shared<FullScanPlan>(*tbl, unmeas_st);
+  const Plan rhs = MakeValuesLeaf("r");
+  Memo m;
+  const GroupId root = m.Build({"empty_mj", "r"});
+  const GroupId gl = m.EnsureGroup({"empty_mj"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const LogicalExpression le{.operation = LogicalOperator::kJoin,
+                             .children = {gl, gr},
+                             .predicate = MakeEq("empty_mj", "k", "r", "k")};
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+  const BestPlan r_bp{.plan = rhs, .cost = 10.0, .estimated_rows = 10.0};
+
+  const auto meas_alts =
+      FindRule("merge_join")
+          .Apply(m, root, le,
+                 {BestPlan{.plan = meas_plan, .estimated_rows = 0.0}, r_bp},
+                 PhysicalProperties{}, rctx);
+  const auto unmeas_alts =
+      FindRule("merge_join")
+          .Apply(m, root, le,
+                 {BestPlan{.plan = unmeas_plan, .estimated_rows = 0.0}, r_bp},
+                 PhysicalProperties{}, rctx);
+
+  ASSERT_EQ(meas_alts.size(), 1U);
+  ASSERT_EQ(unmeas_alts.size(), 1U);
+  EXPECT_LT(meas_alts[0].local_cost, unmeas_alts[0].local_cost);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(ImplementationRulesTest,
+       HashJoinPricesProbeSpillRightSemiDopRightAntiStartupAndSemiLeftDf) {
+  const Plan lp = MakeValuesLeaf("l");
+  const Plan rp = MakeValuesLeaf("r");
+  Memo m;
+  const GroupId root = m.Build({"l", "r"});
+  const GroupId gl = m.EnsureGroup({"l"});
+  const GroupId gr = m.EnsureGroup({"r"});
+  const Expression eq = MakeEq("l", "k", "r", "k");
+
+  {
+    const LogicalExpression le{.operation = LogicalOperator::kJoin,
+                               .children = {gl, gr},
+                               .predicate = eq};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = 64 * 1024;
+    const BestPlan build_bp{
+        .plan = rp, .cost = 100.0, .estimated_rows = 2000.0};
+    const auto small_probe =
+        FindRule("hash_join")
+            .Apply(
+                m, root, le,
+                {BestPlan{.plan = lp, .cost = 100.0, .estimated_rows = 2000.0},
+                 build_bp},
+                PhysicalProperties{}, rctx);
+    const auto large_probe =
+        FindRule("hash_join")
+            .Apply(
+                m, root, le,
+                {BestPlan{.plan = lp, .cost = 100.0, .estimated_rows = 20000.0},
+                 build_bp},
+                PhysicalProperties{}, rctx);
+
+    ASSERT_FALSE(small_probe.empty());
+    ASSERT_FALSE(large_probe.empty());
+    EXPECT_GT(small_probe[0].cost_breakdown.spill_io, 0.0);
+    EXPECT_GT(large_probe[0].cost_breakdown.spill_io,
+              small_probe[0].cost_breakdown.spill_io);
+  }
+
+  const auto find_left_build =
+      [](const std::vector<PlanAlternative>& alts) -> const PlanAlternative* {
+    for (const auto& alt : alts) {
+      const auto* pp = dynamic_cast<const ProductPlan*>(alt.plan.get());
+      if (pp != nullptr && pp->BuildLeft()) {
+        return &alt;
+      }
+    }
+    return nullptr;
+  };
+  {
+    const BestPlan l_bp{
+        .plan = lp, .cost = 50.0, .estimated_rows = 50.0, .startup_cost = 0.0};
+    const BestPlan r_bp{.plan = rp,
+                        .cost = 4000.0,
+                        .estimated_rows = 4000.0,
+                        .startup_cost = 0.0};
+    RuleContext ctx1;
+    ctx1.effective_dop = 1;
+    ctx1.operator_memory_budget_bytes = size_t{64} << 20;
+    RuleContext ctx8 = ctx1;
+    ctx8.effective_dop = 8;
+    const LogicalExpression semi_le{.operation = LogicalOperator::kSemiJoin,
+                                    .children = {gl, gr},
+                                    .predicate = eq};
+    const LogicalExpression anti_le{.operation = LogicalOperator::kAntiJoin,
+                                    .children = {gl, gr},
+                                    .predicate = eq};
+
+    const auto semi1 =
+        FindRule("semi_hash_join")
+            .Apply(m, root, semi_le, {l_bp, r_bp}, PhysicalProperties{}, ctx1);
+    const auto semi8 =
+        FindRule("semi_hash_join")
+            .Apply(m, root, semi_le, {l_bp, r_bp}, PhysicalProperties{}, ctx8);
+    const auto anti1 =
+        FindRule("anti_hash_join")
+            .Apply(m, root, anti_le, {l_bp, r_bp}, PhysicalProperties{}, ctx1);
+
+    const PlanAlternative* s1 = find_left_build(semi1);
+    const PlanAlternative* s8 = find_left_build(semi8);
+    const PlanAlternative* a1 = find_left_build(anti1);
+    ASSERT_NE(s1, nullptr);
+    ASSERT_NE(s8, nullptr);
+    ASSERT_NE(a1, nullptr);
+    EXPECT_LT(s8->local_cost, s1->local_cost);
+    EXPECT_TRUE(s1->has_startup_cost);
+    EXPECT_LT(s1->startup_cost, l_bp.cost + r_bp.cost + s1->local_cost);
+    EXPECT_TRUE(a1->has_startup_cost);
+    EXPECT_DOUBLE_EQ(a1->startup_cost, l_bp.cost + r_bp.cost + a1->local_cost);
+  }
+
+  {
+    {
+      TransactionContext w = db_->BeginContext();
+      ASSERT_SUCCESS(db_->RefreshStatistics(w, "dim"));
+      ASSERT_SUCCESS(db_->RefreshStatistics(w, "fact"));
+      ASSERT_SUCCESS(w.PreCommit());
+    }
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dim_t, ctx.GetTable("dim"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_t, ctx.GetTable("fact"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, dim_st,
+                          ctx.GetStats("dim"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, fact_st,
+                          ctx.GetStats("fact"));
+    Memo sm;
+    const GroupId sroot = sm.Build({"dim", "fact"});
+    const GroupId gd = sm.EnsureGroup({"dim"});
+    const GroupId gf = sm.EnsureGroup({"fact"});
+    const LogicalExpression semi_le{
+        .operation = LogicalOperator::kSemiJoin,
+        .children = {gd, gf},
+        .predicate = MakeEq("dim", "k", "fact", "k")};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    rctx.tables = {{"dim", dim_t}, {"fact", fact_t}};
+    rctx.statistics = {{"dim", dim_st}, {"fact", fact_st}};
+    const BestPlan d_bp{.plan = std::make_shared<FullScanPlan>(*dim_t, *dim_st),
+                        .cost = 5.0,
+                        .estimated_rows = 5.0,
+                        .group = gd};
+    const BestPlan f_bp{
+        .plan = std::make_shared<FullScanPlan>(*fact_t, *fact_st),
+        .cost = 1000.0,
+        .estimated_rows = 1000.0,
+        .group = gf};
+
+    const auto alts = FindRule("semi_hash_join")
+                          .Apply(sm, sroot, semi_le, {d_bp, f_bp},
+                                 PhysicalProperties{}, rctx);
+
+    bool saw_left_df = false;
+    for (const auto& alt : alts) {
+      const auto* pp = dynamic_cast<const ProductPlan*>(alt.plan.get());
+      if (pp != nullptr && pp->BuildLeft() && pp->PrefersDynamicFilter() &&
+          pp->DynamicFilterBuildsLeft()) {
+        saw_left_df = true;
+      }
+    }
+    EXPECT_TRUE(saw_left_df);
+    ASSERT_SUCCESS(ctx.Abort());
+  }
+}
+
+TEST_F(ImplementationRulesTest,
+       IndexJoinAdoptedTrailingRangeNeverExceedsUnadoptedCost) {
+  {
+    TransactionContext w = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, ru,
+        db_->CreateTable(w, Schema("rng_u", {Column("k", ValueType::kInt64),
+                                             Column("v", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(ru.Insert(w.txn_, Row({Value(i), Value((i * 37) % 200)}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(db_->CreateIndex(
+        w, "rng_u",
+        IndexSchema("idx_rng_u_kv", {0, 1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db_->RefreshStatistics(w, "dim"));
+    ASSERT_SUCCESS(db_->RefreshStatistics(w, "rng_u"));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  TransactionContext ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dim_t, ctx.GetTable("dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ru_t, ctx.GetTable("rng_u"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, dim_st,
+                        ctx.GetStats("dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, ru_st,
+                        ctx.GetStats("rng_u"));
+  Memo m;
+  const GroupId root = m.Build({"dim", "rng_u"});
+  const GroupId gd = m.EnsureGroup({"dim"});
+  const GroupId gr = m.EnsureGroup({"rng_u"});
+  RuleContext rctx;
+  rctx.tables = {{"dim", dim_t}, {"rng_u", ru_t}};
+  rctx.statistics = {{"dim", dim_st}, {"rng_u", ru_st}};
+  const std::vector<BestPlan> kids{
+      BestPlan{.plan = std::make_shared<FullScanPlan>(*dim_t, *dim_st),
+               .cost = 5.0,
+               .estimated_rows = 5.0,
+               .group = gd},
+      BestPlan{.plan = std::make_shared<FullScanPlan>(*ru_t, *ru_st),
+               .cost = 200.0,
+               .estimated_rows = 200.0,
+               .group = gr}};
+  const Expression eq = MakeEq("dim", "k", "rng_u", "k");
+  const Expression eq_and_rng = BinaryExpressionExp(
+      eq, BinaryOperation::kAnd,
+      MakeEq("dim", "v", "rng_u", "v", BinaryOperation::kLessThan));
+
+  const auto plain =
+      FindRule("index_join")
+          .Apply(m, root,
+                 LogicalExpression{.operation = LogicalOperator::kJoin,
+                                   .children = {gd, gr},
+                                   .predicate = eq},
+                 kids, PhysicalProperties{}, rctx);
+  const auto ranged =
+      FindRule("index_join")
+          .Apply(m, root,
+                 LogicalExpression{.operation = LogicalOperator::kJoin,
+                                   .children = {gd, gr},
+                                   .predicate = eq_and_rng},
+                 kids, PhysicalProperties{}, rctx);
+
+  ASSERT_EQ(plain.size(), 1U);
+  ASSERT_EQ(ranged.size(), 1U);
+  EXPECT_LE(ranged[0].local_cost, plain[0].local_cost);
+  EXPECT_GT(ranged[0].cost_breakdown.cpu, 0.0);
+  EXPECT_GT(ranged[0].cost_breakdown.rand_io, 0.0);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(ImplementationRulesTest,
+       LateMaterializationUsesFullHeapPayloadRatioAndFloorsZeroRowFilter) {
+  {
+    TransactionContext w = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, wide,
+        db_->CreateTable(w,
+                         Schema("wide_h", {Column("k", ValueType::kInt64),
+                                           Column("c1", ValueType::kInt64),
+                                           Column("c2", ValueType::kInt64),
+                                           Column("c3", ValueType::kInt64),
+                                           Column("c4", ValueType::kInt64),
+                                           Column("c5", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(wide.Insert(w.txn_, Row({Value(i), Value(i), Value(i),
+                                              Value(i), Value(i), Value(i)}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(db_->CreateIndex(
+        w, "wide_h",
+        IndexSchema("idx_wide_h_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db_->RefreshStatistics(w, "dim"));
+    ASSERT_SUCCESS(db_->RefreshStatistics(w, "wide_h"));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  TransactionContext ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dim_t, ctx.GetTable("dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, wide_t, ctx.GetTable("wide_h"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, dim_st,
+                        ctx.GetStats("dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, wide_st,
+                        ctx.GetStats("wide_h"));
+  ASSERT_EQ(wide_t->GetBackingTlcsStore(), nullptr);
+  auto wide_full = std::make_shared<FullScanPlan>(*wide_t, *wide_st);
+  auto wide_narrow =
+      std::make_shared<FullScanPlan>(*wide_full, std::vector<slot_t>{0, 1});
+  Memo m;
+  const GroupId root = m.Build({"dim", "wide_h"});
+  const GroupId gd = m.EnsureGroup({"dim"});
+  const GroupId gw = m.EnsureGroup({"wide_h"});
+  RuleContext rctx;
+  rctx.tables = {{"dim", dim_t}, {"wide_h", wide_t}};
+  rctx.statistics = {{"dim", dim_st}, {"wide_h", wide_st}};
+  const Schema join_sc = dim_t->GetSchema() + wide_t->GetSchema();
+  const ScopedActiveRewriteSchema schema_guard(&join_sc);
+  const BestPlan d_bp{.plan = std::make_shared<FullScanPlan>(*dim_t, *dim_st),
+                      .cost = 5.0,
+                      .estimated_rows = 5.0,
+                      .group = gd};
+  const LogicalExpression le{.operation = LogicalOperator::kJoin,
+                             .children = {gd, gw},
+                             .predicate = MakeEq("dim", "k", "wide_h", "k")};
+
+  const auto full_alts = FindRule("late_materialization_join")
+                             .Apply(m, root, le,
+                                    {d_bp, BestPlan{.plan = wide_full,
+                                                    .cost = 200.0,
+                                                    .estimated_rows = 200.0,
+                                                    .group = gw}},
+                                    PhysicalProperties{}, rctx);
+  const auto narrow_alts = FindRule("late_materialization_join")
+                               .Apply(m, root, le,
+                                      {d_bp, BestPlan{.plan = wide_narrow,
+                                                      .cost = 200.0,
+                                                      .estimated_rows = 200.0,
+                                                      .group = gw}},
+                                      PhysicalProperties{}, rctx);
+
+  ASSERT_EQ(full_alts.size(), 1U);
+  ASSERT_EQ(narrow_alts.size(), 1U);
+  EXPECT_DOUBLE_EQ(narrow_alts[0].cost_breakdown.rand_io,
+                   full_alts[0].cost_breakdown.rand_io);
+  EXPECT_DOUBLE_EQ(narrow_alts[0].local_cost, full_alts[0].local_cost);
+
+  m.Get(gw).filter = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("wide_h", "c1")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{999999})));
+  const BestPlan d50_bp{
+      .plan = d_bp.plan, .cost = 50.0, .estimated_rows = 50.0, .group = gd};
+  const auto zero_alts = FindRule("late_materialization_join")
+                             .Apply(m, root, le,
+                                    {d50_bp, BestPlan{.plan = wide_full,
+                                                      .cost = 200.0,
+                                                      .estimated_rows = 0.0,
+                                                      .group = gw}},
+                                    PhysicalProperties{}, rctx);
+
+  ASSERT_EQ(zero_alts.size(), 1U);
+  EXPECT_GE(zero_alts[0].cost_breakdown.rand_io,
+            50.0 * cost_model::kDefaultWeights.random_heap_fetch);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(
+    ImplementationRulesTest,
+    SkipScanDistinctOverridesChildCostAndDerivedPlanPreservesCumulativeCost) {
+  {
+    TransactionContext w = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, ss,
+        db_->CreateTable(w, Schema("ss_t", {Column("k", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          ss.Insert(w.txn_, Row({Value(i % 4), Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->CreateIndex(
+        w, "ss_t", IndexSchema("idx_ss_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(db_->RefreshStatistics(w, "ss_t"));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  TransactionContext ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ss_t, ctx.GetTable("ss_t"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, ss_st,
+                        ctx.GetStats("ss_t"));
+  const Plan ios = std::make_shared<IndexOnlyScanPlan>(
+      *ss_t, ss_t->GetIndex(0), *ss_st, std::vector<Value>{},
+      std::vector<Value>{}, true, nullptr);
+  Memo m;
+  const GroupId g = m.Build({"ss_t"});
+  const LogicalExpression dle{.operation = LogicalOperator::kDistinct,
+                              .children = {g}};
+
+  const auto ss_alts =
+      FindRule("skip_scan_distinct")
+          .Apply(
+              m, g, dle,
+              {BestPlan{.plan = ios, .cost = 104.0, .estimated_rows = 200.0}},
+              PhysicalProperties{}, RuleContext::Empty());
+
+  ASSERT_EQ(ss_alts.size(), 1U);
+  ASSERT_TRUE(ss_alts[0].child_cost_override.has_value());
+  EXPECT_DOUBLE_EQ(*ss_alts[0].child_cost_override, 0.0);
+  EXPECT_GT(ss_alts[0].local_cost, ss_alts[0].estimated_rows);
+  EXPECT_LT(ss_alts[0].local_cost, 104.0);
+  EXPECT_DOUBLE_EQ(ss_alts[0].cost_breakdown.rand_io, ss_alts[0].local_cost);
+
+  Plan dp = MakeValuesLeaf("dp");
+  PlanExplainInfo info;
+  info.cumulative_cost = 432.5;
+  dp->SetExplainInfo(info);
+  const auto dp_ok =
+      FindRule("derived_plan")
+          .Apply(m, g,
+                 LogicalExpression{.operation = LogicalOperator::kDerivedPlan,
+                                   .derived_plan = dp},
+                 {}, PhysicalProperties{}, RuleContext::Empty());
+  info.cumulative_cost = std::numeric_limits<double>::quiet_NaN();
+  dp->SetExplainInfo(info);
+  const auto dp_nan =
+      FindRule("derived_plan")
+          .Apply(m, g,
+                 LogicalExpression{.operation = LogicalOperator::kDerivedPlan,
+                                   .derived_plan = dp},
+                 {}, PhysicalProperties{}, RuleContext::Empty());
+  info.cumulative_cost = -5.0;
+  dp->SetExplainInfo(info);
+  const auto dp_neg =
+      FindRule("derived_plan")
+          .Apply(m, g,
+                 LogicalExpression{.operation = LogicalOperator::kDerivedPlan,
+                                   .derived_plan = dp},
+                 {}, PhysicalProperties{}, RuleContext::Empty());
+
+  ASSERT_EQ(dp_ok.size(), 1U);
+  ASSERT_EQ(dp_nan.size(), 1U);
+  ASSERT_EQ(dp_neg.size(), 1U);
+  EXPECT_DOUBLE_EQ(dp_ok[0].local_cost, 432.5);
+  EXPECT_DOUBLE_EQ(dp_nan[0].local_cost, 2.0);
+  EXPECT_DOUBLE_EQ(dp_neg[0].local_cost, 2.0);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(ImplementationRulesTest,
+       SelectionAndProjectionPriceExpressionsAndSearchPropagatesPlanCost) {
+  const Plan leaf = MakeValuesLeaf("t");
+  const BestPlan ch{.plan = leaf, .cost = 100.0, .estimated_rows = 1000.0};
+  Memo m;
+  const GroupId g = m.Build({"t"});
+  const Expression k = ColumnValueExp(ColumnName("t", "k"));
+  const Expression v = ColumnValueExp(ColumnName("t", "v"));
+  const Expression cheap_pred = BinaryExpressionExp(
+      k, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+  const Expression heavy_pred = BinaryExpressionExp(
+      BinaryExpressionExp(k, BinaryOperation::kDivide,
+                          ConstantValueExp(Value(int64_t{3}))),
+      BinaryOperation::kEquals,
+      BinaryExpressionExp(v, BinaryOperation::kModulo,
+                          ConstantValueExp(Value(int64_t{5}))));
+
+  const auto sel_cheap =
+      FindRule("selection")
+          .Apply(m, g,
+                 LogicalExpression{.operation = LogicalOperator::kSelection,
+                                   .children = {g},
+                                   .predicate = cheap_pred},
+                 {ch}, PhysicalProperties{}, RuleContext::Empty());
+  const auto sel_heavy =
+      FindRule("selection")
+          .Apply(m, g,
+                 LogicalExpression{.operation = LogicalOperator::kSelection,
+                                   .children = {g},
+                                   .predicate = heavy_pred},
+                 {ch}, PhysicalProperties{}, RuleContext::Empty());
+  const auto proj_id =
+      FindRule("projection")
+          .Apply(m, g,
+                 LogicalExpression{.operation = LogicalOperator::kProjection,
+                                   .children = {g},
+                                   .target_list = {NamedExpression("", k),
+                                                   NamedExpression("", v)}},
+                 {ch}, PhysicalProperties{}, RuleContext::Empty());
+  const auto proj_expr =
+      FindRule("projection")
+          .Apply(m, g,
+                 LogicalExpression{
+                     .operation = LogicalOperator::kProjection,
+                     .children = {g},
+                     .target_list = {NamedExpression(
+                         "q", BinaryExpressionExp(
+                                  k, BinaryOperation::kDivide,
+                                  ConstantValueExp(Value(int64_t{2}))))}},
+                 {ch}, PhysicalProperties{}, RuleContext::Empty());
+
+  ASSERT_EQ(sel_cheap.size(), 1U);
+  ASSERT_EQ(sel_heavy.size(), 1U);
+  EXPECT_DOUBLE_EQ(sel_cheap[0].local_cost,
+                   1000.0 * cost_model::kDefaultWeights.expr_eval_unit);
+  EXPECT_GT(sel_heavy[0].local_cost, sel_cheap[0].local_cost);
+  EXPECT_DOUBLE_EQ(sel_heavy[0].cost_breakdown.cpu, sel_heavy[0].local_cost);
+  ASSERT_EQ(proj_id.size(), 1U);
+  EXPECT_EQ(proj_id[0].plan.get(), leaf.get());
+  EXPECT_DOUBLE_EQ(proj_id[0].local_cost, 0.0);
+  ASSERT_EQ(proj_expr.size(), 1U);
+  EXPECT_GT(proj_expr[0].local_cost, 0.0);
+  EXPECT_DOUBLE_EQ(proj_expr[0].cost_breakdown.cpu, proj_expr[0].local_cost);
+
+  {
+    TransactionContext w = db_->BeginContext();
+    ASSERT_SUCCESS(db_->RefreshStatistics(w, "other"));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  TransactionContext ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ot, ctx.GetTable("other"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, ost,
+                        ctx.GetStats("other"));
+  Memo sm;
+  const GroupId go = sm.Build({"other"});
+  const GroupId gs = sm.EnsureDerivedGroup({"other"}, "sel_sort");
+  ASSERT_TRUE(sm.AddExpression(
+      gs, LogicalExpression{.operation = LogicalOperator::kSort,
+                            .children = {go},
+                            .target_list = {NamedExpression(
+                                "k", ColumnValueExp(ColumnName("other", "k")))},
+                            .sort_ascending = {true}}));
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+  rctx.tables = {{"other", ot}};
+  rctx.statistics = {{"other", ost}};
+  cascades::RuleSet no_rules;
+  cascades::SearchEngine engine(std::move(sm), no_rules);
+
+  const auto best = engine.Optimize(gs, PhysicalProperties{},
+                                    DefaultImplementationRules(), rctx);
+
+  ASSERT_TRUE(best.has_value());
+  EXPECT_TRUE(best->cost_breakdown.IsFinite());
+  EXPECT_DOUBLE_EQ(best->cost_breakdown.total, best->cost);
+  EXPECT_GT(best->cost_breakdown.seq_io, 0.0);
+  EXPECT_GT(best->cost_breakdown.cpu, 0.0);
+  EXPECT_GT(best->cost_breakdown.mem_bw, 0.0);
+  ASSERT_SUCCESS(ctx.Abort());
 }
 
 }  // namespace

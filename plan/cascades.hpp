@@ -995,6 +995,7 @@ struct PlanAlternative {
   PhysicalProperties provided_properties{};
   double startup_cost{0.0};
   bool has_startup_cost{false};
+  cost_model::PlanCost cost_breakdown{};
 };
 
 void AttachPlanExplainInfo(PlanAlternative& alternative,
@@ -1061,6 +1062,7 @@ struct BestPlan {
   GroupId group{kInvalidGroup};
   size_t expression_index{0};
   double startup_cost{0.0};
+  cost_model::PlanCost cost_breakdown{};
 };
 
 class SearchEngine {
