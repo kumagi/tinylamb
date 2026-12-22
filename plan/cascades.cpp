@@ -1572,21 +1572,8 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
     bool changed = false;
     if (g.relations.size() == 1) {
       if (const Expr ref = ScanFilterFor(g); !SameExpr(g.filter, ref)) {
-        for (const LE& e : g.expressions) {
-          const ExprKey old_ck =
-              MakeCongruenceKey(g, CanonicalExprFingerprint(e));
-          if (auto cit = global_congruence_.find(old_ck);
-              cit != global_congruence_.end() &&
-              FindGroup(cit->second) == g.id) {
-            global_congruence_.erase(cit);
-          }
-        }
         g.filter = ref;
         ++g.filter_version;
-        for (const LE& e : g.expressions) {
-          global_congruence_.try_emplace(
-              MakeCongruenceKey(g, CanonicalExprFingerprint(e)), g.id);
-        }
         changed = true;
       }
     } else if (g.relations.size() > 1) {
@@ -1601,16 +1588,9 @@ StatusOr<GroupId> Memo::TryBuild(const StrVec& relations,
         if (!SameExpr(e.predicate.value_or(Expr{}), ref)) {
           const std::string old_fp = CanonicalExprFingerprint(e);
           expr_table_.erase(MakeGroupExprKey(g.id, old_fp));
-          const ExprKey old_ck = MakeCongruenceKey(g, old_fp);
-          if (auto cit = global_congruence_.find(old_ck);
-              cit != global_congruence_.end() &&
-              FindGroup(cit->second) == g.id) {
-            global_congruence_.erase(cit);
-          }
           e.predicate = ref ? OptExpr(ref) : std::nullopt;
           const std::string new_fp = CanonicalExprFingerprint(e);
           expr_table_.emplace(MakeGroupExprKey(g.id, new_fp));
-          global_congruence_.try_emplace(MakeCongruenceKey(g, new_fp), g.id);
           changed = true;
         }
       }
@@ -1700,21 +1680,8 @@ bool Memo::MergeScanFilter(GroupId group, const Expr& pred) {
   const Expr next = CanonicalizeConjuncts(
       tgt.filter ? BinaryExpressionExp(tgt.filter, BO::kAnd, pred) : pred);
   if (!SameExpr(tgt.filter, next)) {
-    const GroupId cg = FindGroupCompress(group);
-    for (const LE& e : tgt.expressions) {
-      const ExprKey old_ck =
-          MakeCongruenceKey(tgt, CanonicalExprFingerprint(e));
-      if (auto cit = global_congruence_.find(old_ck);
-          cit != global_congruence_.end() && FindGroup(cit->second) == cg) {
-        global_congruence_.erase(cit);
-      }
-    }
     tgt.filter = next;
     ++tgt.filter_version;
-    for (const LE& e : tgt.expressions) {
-      global_congruence_.try_emplace(
-          MakeCongruenceKey(tgt, CanonicalExprFingerprint(e)), cg);
-    }
     tgt.logical_properties_expression_count.reset();
     tgt.logical_properties_stale = true;
     ++revision_;
@@ -1953,7 +1920,8 @@ void Memo::RecordUse(GroupId parent, const std::vector<GroupId>& children) {
   }
 }
 void Memo::RewriteGroupExpressionsForMerge(
-    GroupId raw_parent, std::vector<std::pair<GroupId, GroupId>>* pending) {
+    GroupId raw_parent, CongruenceMap* congruence,
+    std::vector<std::pair<GroupId, GroupId>>* pending) {
   const GroupId p = FindGroupCompress(raw_parent);
   if (p >= groups_.size()) {
     return;
@@ -1967,9 +1935,9 @@ void Memo::RewriteGroupExpressionsForMerge(
     const std::string ofp = oe.Fingerprint();
     expr_table_.erase(MakeGroupExprKey(p, ofp));
     const ExprKey ck = MakeCongruenceKey(pg, ofp);
-    if (auto it = global_congruence_.find(ck);
-        it != global_congruence_.end() && FindGroup(it->second) == p) {
-      global_congruence_.erase(it);
+    if (auto it = congruence->find(ck);
+        it != congruence->end() && FindGroup(it->second) == p) {
+      congruence->erase(it);
     }
   }
   bool changed = false;
@@ -2004,7 +1972,7 @@ void Memo::RewriteGroupExpressionsForMerge(
     expr_table_.emplace(ek);
     RecordUse(p, e.children);
     const ExprKey ck = MakeCongruenceKey(pg, fp);
-    auto [cit, ins] = global_congruence_.emplace(ck, p);
+    auto [cit, ins] = congruence->emplace(ck, p);
     if (!ins) {
       const GroupId other = FindGroupCompress(cit->second);
       cit->second = other;
@@ -2028,8 +1996,23 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
     return raw_keep < groups_.size() ? FindGroupCompress(raw_keep)
                                      : kInvalidGroup;
   }
-  std::vector<std::pair<GroupId, GroupId>> pending{{raw_keep, raw_drop}};
   const GroupId first_keep = FindGroupCompress(raw_keep);
+  if (first_keep == FindGroupCompress(raw_drop)) {
+    return first_keep;
+  }
+  // Build the congruence index lazily for MergeGroups instead of paying
+  // per-expression string/hash overhead on every TryAddExpression/filter edit.
+  CongruenceMap congruence;
+  for (const Group& g : groups_) {
+    if (IsMergedAway(g.id)) {
+      continue;
+    }
+    for (const LE& e : g.expressions) {
+      congruence.try_emplace(MakeCongruenceKey(g, CanonicalExprFingerprint(e)),
+                             g.id);
+    }
+  }
+  std::vector<std::pair<GroupId, GroupId>> pending{{raw_keep, raw_drop}};
   while (!pending.empty()) {
     auto [rk, rd] = pending.back();
     pending.pop_back();
@@ -2043,7 +2026,7 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
     group_parent_[drop] = keep;
     Group& kg = groups_[keep];
     Group& dg = groups_[drop];
-    // Erase `kg`'s old global_congruence_ keys before updating flags/filter
+    // Erase `kg`'s old congruence keys before updating flags/filter
     // so no stale context keys survive in the congruence table.
     const bool new_sample = kg.sample_barrier || dg.sample_barrier;
     const bool new_branch = kg.branch_local || dg.branch_local;
@@ -2067,9 +2050,9 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
       for (const LE& ke : kg.expressions) {
         const ExprKey old_ck =
             MakeCongruenceKey(kg, CanonicalExprFingerprint(ke));
-        if (auto it = global_congruence_.find(old_ck);
-            it != global_congruence_.end() && FindGroup(it->second) == keep) {
-          global_congruence_.erase(it);
+        if (auto it = congruence.find(old_ck);
+            it != congruence.end() && FindGroup(it->second) == keep) {
+          congruence.erase(it);
         }
       }
       kg.sample_barrier = new_sample;
@@ -2082,7 +2065,7 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
       for (const LE& ke : kg.expressions) {
         const ExprKey new_ck =
             MakeCongruenceKey(kg, CanonicalExprFingerprint(ke));
-        auto [cit, ins] = global_congruence_.emplace(new_ck, keep);
+        auto [cit, ins] = congruence.emplace(new_ck, keep);
         if (!ins) {
           const GroupId other = FindGroupCompress(cit->second);
           cit->second = other;
@@ -2101,10 +2084,10 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
       const std::string ofp = oe.Fingerprint();
       expr_table_.erase(MakeGroupExprKey(drop, ofp));
       const ExprKey ock = MakeCongruenceKey(dg, ofp);
-      if (auto it = global_congruence_.find(ock);
-          it != global_congruence_.end() &&
+      if (auto it = congruence.find(ock);
+          it != congruence.end() &&
           (FindGroup(it->second) == drop || FindGroup(it->second) == keep)) {
-        global_congruence_.erase(it);
+        congruence.erase(it);
       }
       bool self_loop = false;
       for (GroupId& ch : oe.children) {
@@ -2130,7 +2113,7 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
       expr_table_.emplace(ek);
       RecordUse(keep, oe.children);
       const ExprKey ck = MakeCongruenceKey(kg, fp);
-      auto [cit, ins] = global_congruence_.emplace(ck, keep);
+      auto [cit, ins] = congruence.emplace(ck, keep);
       if (!ins) {
         const GroupId other = FindGroupCompress(cit->second);
         cit->second = other;
@@ -2157,7 +2140,7 @@ GroupId Memo::MergeGroups(GroupId raw_keep, GroupId raw_drop) {
       if (cp != keep && !Has(use_list_[keep], cp)) {
         use_list_[keep].push_back(cp);
       }
-      RewriteGroupExpressionsForMerge(cp, &pending);
+      RewriteGroupExpressionsForMerge(cp, &congruence, &pending);
     }
     kg.logical_properties_expression_count.reset();
     kg.logical_properties_stale = true;
@@ -2495,7 +2478,6 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
   }
   RecordUse(group, expr.children);
   expr_table_.emplace(ek);
-  global_congruence_.try_emplace(MakeCongruenceKey(tgt, fp), group);
   tgt.expressions.PushBack(std::move(expr));
   ++total_expressions_;
   ++revision_;

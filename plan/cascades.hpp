@@ -512,9 +512,10 @@ class Memo {
                                          std::string_view fp) const;
   [[nodiscard]] ExprKey MakeCongruenceKey(const Group& group,
                                           std::string_view fp) const;
+  using CongruenceMap = FlatHashMap<ExprKey, GroupId, ExprKeyHash>;
   void RecordUse(GroupId parent, const std::vector<GroupId>& children);
   void RewriteGroupExpressionsForMerge(
-      GroupId raw_parent,
+      GroupId raw_parent, CongruenceMap* congruence,
       std::vector<std::pair<GroupId, GroupId>>* pending_merges);
   plan_ir::TableOccId EnsureTableOccurrence(const std::string& rel);
   void RegisterKnownSchemaColumns();
@@ -528,7 +529,6 @@ class Memo {
   std::vector<GroupId> group_parent_;
   std::vector<std::vector<GroupId>> use_list_;
   std::unordered_set<ExprKey, ExprKeyHash> expr_table_;
-  FlatHashMap<ExprKey, GroupId, ExprKeyHash> global_congruence_;
   std::unordered_map<std::string, GroupId> groups_by_key_;
   std::unordered_map<std::string, size_t> relation_index_;
   plan_ir::ColumnRegistry column_registry_;
