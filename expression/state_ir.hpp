@@ -106,7 +106,10 @@ struct K5bWindowHint {
 // `OocGroupAggSink::CompactState` (replaces the fixed 24B `JitGroupAggSlot`
 // plus separate 1B/slot `metas` array):
 //   * Header (8B aligned): optional `non_empty`, `exact_promoted`, `saw_nan`
-//     bitmask word arrays (each omitted if no field needs it).
+//     bitmasks. K4 packs all three into a single 8B word (all offsets 0,
+//     disjoint shifted bit indices, `non_empty_words = 1`, `exact_words =
+//     nan_words = 0`) whenever `ne_bits + ex_bits + nan_bits <= 64` (0B when
+//     none are needed); wider records use separate 8B-aligned word arrays.
 //   * Payload (8B aligned fields):
 //       - COUNT(*) / COUNT(x): 8B count
 //       - MIN / MAX (static):  8B value (+8B if needs_count)
@@ -219,15 +222,38 @@ struct AggStateLayout {
     }
 
     uint32_t off = 0;
-    layout.non_empty_offset = off;
-    layout.non_empty_words = (ne_bits + 63U) / 64U;
-    off += layout.non_empty_words * 8U;
-    layout.exact_offset = off;
-    layout.exact_words = (ex_bits + 63U) / 64U;
-    off += layout.exact_words * 8U;
-    layout.nan_offset = off;
-    layout.nan_words = (nan_bits + 63U) / 64U;
-    off += layout.nan_words * 8U;
+    const uint32_t total_hdr_bits = static_cast<uint32_t>(ne_bits) +
+                                    static_cast<uint32_t>(ex_bits) +
+                                    static_cast<uint32_t>(nan_bits);
+    if (total_hdr_bits <= 64U) {
+      const uint16_t ex_shift = ne_bits;
+      const auto nan_shift = static_cast<uint16_t>(ne_bits + ex_bits);
+      for (auto& f : layout.fields) {
+        if (f.has_exact_bit) {
+          f.exact_bit = static_cast<uint16_t>(f.exact_bit + ex_shift);
+        }
+        if (f.has_nan_bit) {
+          f.nan_bit = static_cast<uint16_t>(f.nan_bit + nan_shift);
+        }
+      }
+      layout.non_empty_offset = 0;
+      layout.exact_offset = 0;
+      layout.nan_offset = 0;
+      layout.non_empty_words = total_hdr_bits > 0U ? 1U : 0U;
+      layout.exact_words = 0;
+      layout.nan_words = 0;
+      off = layout.non_empty_words * 8U;
+    } else {
+      layout.non_empty_offset = off;
+      layout.non_empty_words = (ne_bits + 63U) / 64U;
+      off += layout.non_empty_words * 8U;
+      layout.exact_offset = off;
+      layout.exact_words = (ex_bits + 63U) / 64U;
+      off += layout.exact_words * 8U;
+      layout.nan_offset = off;
+      layout.nan_words = (nan_bits + 63U) / 64U;
+      off += layout.nan_words * 8U;
+    }
 
     for (auto& f : layout.fields) {
       if (!f.has_tag && (f.kind == JitStageAggKind::kCountStar ||

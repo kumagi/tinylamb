@@ -11696,13 +11696,51 @@ TEST(JitTest, AggStateLayoutPackedSizesAndMinCountBounds) {
         {.kind = Agg::kSumDouble, .lazy_exact_f64 = true, .needs_count = true},
         {.kind = Agg::kCountStar},
     };
-    // 8B non_empty + 8B exact_promoted + 4*8B + 3*16B + 8B = 104B.
+    // K4: 8B packed header (4 non_empty + 7 exact_promoted = 11 <= 64 bits) +
+    // 4*8B + 3*16B + 8B = 96B (down from 104B).
     const auto q1 = AggStateLayout::Build(specs);
-    EXPECT_EQ(q1.record_bytes, 104U);
+    EXPECT_EQ(q1.record_bytes, 96U);
     EXPECT_EQ(q1.non_empty_words, 1U);
-    EXPECT_EQ(q1.exact_words, 1U);
+    EXPECT_EQ(q1.exact_words, 0U);
     EXPECT_EQ(q1.nan_words, 0U);
+    EXPECT_EQ(q1.non_empty_offset, 0U);
+    EXPECT_EQ(q1.exact_offset, 0U);
+    EXPECT_EQ(q1.fields[0].exact_bit, 4U);
     EXPECT_FALSE(q1.any_tag);
+  }
+  {
+    // K4: non_empty + exact + nan packed into 1 word (24B -> 8B header) with
+    // strictly disjoint bit indices; > 64 total bits keeps separate arrays.
+    const JitGroupAggSpec specs[] = {
+        {.kind = Agg::kSumDouble, .lazy_exact_f64 = true},
+        {.kind = Agg::kMinDouble},
+        {.kind = Agg::kMaxDouble},
+    };
+    const auto mixed = AggStateLayout::Build(specs);
+    EXPECT_EQ(mixed.record_bytes, 32U);
+    EXPECT_EQ(mixed.non_empty_words, 1U);
+    EXPECT_EQ(mixed.exact_words, 0U);
+    EXPECT_EQ(mixed.nan_words, 0U);
+    uint64_t mask = 0;
+    auto claim = [&](uint16_t b) {
+      ASSERT_LT(b, 64U);
+      EXPECT_EQ(mask & (uint64_t{1} << b), 0ULL);
+      mask |= uint64_t{1} << b;
+    };
+    for (const auto& f : mixed.fields) {
+      if (f.needs_non_empty_bit) claim(f.non_empty_bit);
+      if (f.has_exact_bit) claim(f.exact_bit);
+      if (f.has_nan_bit) claim(f.nan_bit);
+    }
+    EXPECT_EQ(std::popcount(mask), 6);
+
+    std::vector<JitGroupAggSpec> wide_specs(
+        33, {.kind = Agg::kSumDouble, .lazy_exact_f64 = true});
+    const auto wide = AggStateLayout::Build(wide_specs);
+    EXPECT_EQ(wide.non_empty_words, 1U);
+    EXPECT_EQ(wide.exact_words, 1U);
+    EXPECT_EQ(wide.exact_offset, 8U);
+    EXPECT_EQ(wide.fields[0].exact_bit, 0U);
   }
   {
     const JitGroupAggSpec specs[] = {
