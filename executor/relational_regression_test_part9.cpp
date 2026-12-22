@@ -785,7 +785,12 @@ TEST_F(RelationalRegressionTest,
   EXPECT_NE(profile.find("runtime filter: exact_set keys=10"),
             std::string::npos)
       << profile;
-  EXPECT_NE(profile.find("RptTransferBuild"), std::string::npos) << profile;
+  EXPECT_NE(
+      profile.find(
+          "DynamicFilter build_side=right published=scan exact_set keys=10"),
+      std::string::npos)
+      << profile;
+  EXPECT_EQ(profile.find("RptTransferBuild"), std::string::npos) << profile;
 
   // Both k and v are integers. Reusing k's old output slot after dropping
   // the leading payload would silently filter on v instead.
@@ -808,10 +813,15 @@ TEST_F(RelationalRegressionTest,
                                      Value(expected_sum), Value(0)})}));
     const auto ordered_profile =
         ExplainAnalyze(*rs_, ordered_query, /*force_relational=*/true);
-    EXPECT_NE(ordered_profile.find("runtime filter: exact_set"),
+    EXPECT_NE(ordered_profile.find("runtime filter: exact_set keys=10"),
               std::string::npos)
         << ordered_profile;
-    EXPECT_NE(ordered_profile.find("RptTransferBuild"), std::string::npos)
+    EXPECT_NE(
+        ordered_profile.find(
+            "DynamicFilter build_side=right published=scan exact_set keys=10"),
+        std::string::npos)
+        << ordered_profile;
+    EXPECT_EQ(ordered_profile.find("RptTransferBuild"), std::string::npos)
         << ordered_profile;
   }
 }

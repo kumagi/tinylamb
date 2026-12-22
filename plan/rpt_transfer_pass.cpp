@@ -28,6 +28,7 @@ struct ColumnOrigin {
   ValueType type{ValueType::kNull};
   uint8_t collation{0};
   bool is_unsigned{false};
+  bool on_probe_spine{false};
   bool valid{false};
 };
 
@@ -300,12 +301,20 @@ struct TransferAnalysis {
                               ? IsTransferableKeyType(col)
                               : SupportsTransferKeyType(col);
           if (ok) {
+            const bool native_df_col =
+                !col.IsUnsigned() && (col.Type() == ValueType::kInt64 ||
+                                      col.Type() == ValueType::kDate ||
+                                      col.Type() == ValueType::kTime ||
+                                      (col.Type() == ValueType::kVarChar &&
+                                       CollationOf(col.GetCollation()) !=
+                                           Collation::kCaseInsensitive));
             origins[c] = {.leaf_idx = idx,
                           .leaf_slot = static_cast<slot_t>(c),
                           .subtree_slot = static_cast<slot_t>(c),
                           .type = col.Type(),
                           .collation = col.GetCollation(),
                           .is_unsigned = col.IsUnsigned(),
+                          .on_probe_spine = native_df_col,
                           .valid = true};
           }
         }
@@ -365,11 +374,14 @@ struct TransferAnalysis {
         return origins;
       }
       case HighOp::kDistinct:
-      case HighOp::kUniqueAdjacent:
+      case HighOp::kUniqueAdjacent: {
         if (!node.Distinct()->Readers().empty() ||
             !node.Distinct()->KeySlots().empty())
           return boundary();
-        return TraceOrigins(child(), comp, nullptr);
+        auto co = TraceOrigins(child(), comp, nullptr);
+        for (auto& o : co) o.on_probe_spine = false;
+        return co;
+      }
       case HighOp::kMap:
       case HighOp::kReduce: {
         const auto& cols = node.op == HighOp::kReduce
@@ -393,6 +405,9 @@ struct TransferAnalysis {
               high_detail::ResolveColumnExprOffset(input, cols[i].expression);
           if (slot && *slot < co.size()) {
             origins[i] = co[*slot];
+            if (node.op == HighOp::kReduce) {
+              origins[i].on_probe_spine = false;
+            }
             if (node.op == HighOp::kMap && child_leaf && origins[i].valid &&
                 origins[i].leaf_idx == *child_leaf) {
               origins[i].subtree_slot = static_cast<slot_t>(i);
@@ -424,11 +439,18 @@ struct TransferAnalysis {
         const auto& rk = node.inputs[1].keys;
         if (lk.empty() || lk.size() != rk.size()) return boundary();
         std::optional<size_t> ls, rs;
+        const size_t l_begin = comp->leaves.size();
         const auto lo_vec = TraceOrigins(child(), comp, &ls);
+        const size_t l_end = comp->leaves.size();
+        const size_t r_begin = l_end;
         const auto ro_vec = TraceOrigins(node.inputs[1].producer, comp, &rs);
+        const size_t r_end = comp->leaves.size();
         const auto& ns = node.Join()->null_safe;
         const bool bl = node.Join()->build_left;
         const bool df = node.HasProbeFilter();
+        const bool use_semi =
+            node.Join()->semi_reduction && node.Join()->OutputsLeftOnly();
+        const bool single_key_df = df && !use_semi && lk.size() == 1;
         const size_t base = comp->edges.size();
         for (size_t ki = 0; ki < lk.size(); ++ki) {
           if (ki < ns.size() && ns[ki]) continue;
@@ -445,18 +467,25 @@ struct TransferAnalysis {
             ++ei;
           }
           if (ei == comp->edges.size()) {
-            comp->edges.push_back(
-                {lo.leaf_idx,
-                 ro.leaf_idx,
-                 {},
-                 {},
-                 {},
-                 !is_right_outer && ls.has_value() && bl,
-                 !is_left_preserving && rs.has_value() && !bl,
-                 !is_right_outer && df && ls.has_value() && bl,
-                 !is_left_preserving && df && rs.has_value() && !bl,
-                 /*allow_u_to_v=*/!is_right_outer,
-                 /*allow_v_to_u=*/!is_left_preserving});
+            const bool cov_u_to_v =
+                !is_right_outer && df && bl &&
+                (ls.has_value() || (single_key_df && ro.on_probe_spine));
+            const bool cov_v_to_u =
+                !is_left_preserving && df && !bl &&
+                (rs.has_value() || (single_key_df && lo.on_probe_spine));
+            comp->edges.push_back({lo.leaf_idx,
+                                   ro.leaf_idx,
+                                   {},
+                                   {},
+                                   {},
+                                   !is_right_outer && ls.has_value() && bl,
+                                   !is_left_preserving && rs.has_value() && !bl,
+                                   cov_u_to_v,
+                                   cov_v_to_u,
+                                   /*allow_u_to_v=*/!is_right_outer,
+                                   /*allow_v_to_u=*/!is_left_preserving});
+            comp->edges.back().df_build_begin = bl ? l_begin : r_begin;
+            comp->edges.back().df_build_end = bl ? l_end : r_end;
             comp->u_src_slots.emplace_back();
             comp->v_src_slots.emplace_back();
             comp->edge_joins.push_back(&node);
@@ -467,15 +496,26 @@ struct TransferAnalysis {
           comp->v_src_slots[ei].push_back(ro.subtree_slot);
           comp->edges[ei].key_types.push_back(lo.type);
         }
+        const bool keep_probe_spine =
+            !use_semi && (node.Join()->kind == JoinKind::kInner ||
+                          (node.Join()->kind == JoinKind::kSemi && !bl));
         const size_t ln = std::min(lo_vec.size(), origins.size());
         if (!is_right_outer) {
           std::copy_n(lo_vec.begin(), ln, origins.begin());
+          if (!keep_probe_spine || bl) {
+            for (size_t i = 0; i < ln; ++i) origins[i].on_probe_spine = false;
+          }
         }
         if ((node.Join()->kind == JoinKind::kInner || is_right_outer) &&
             ln < origins.size()) {
-          std::copy_n(ro_vec.begin(),
-                      std::min(ro_vec.size(), origins.size() - ln),
+          const size_t rn = std::min(ro_vec.size(), origins.size() - ln);
+          std::copy_n(ro_vec.begin(), rn,
                       origins.begin() + static_cast<ptrdiff_t>(ln));
+          if (!keep_probe_spine || !bl) {
+            for (size_t i = 0; i < rn; ++i) {
+              origins[ln + i].on_probe_spine = false;
+            }
+          }
         }
         return origins;
       }

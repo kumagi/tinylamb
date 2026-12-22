@@ -1553,5 +1553,144 @@ TEST_F(RptTransferPassTest,
   EXPECT_EQ(rpt_known.edges.front().producer_join, 0U);
 }
 
+TEST_F(RptTransferPassTest,
+       BushyBuildNativeDfSuppressesRedundantStandaloneTransfers) {
+  Plan f = std::make_shared<FullScanPlan>(
+      *fact_,
+      MakeMeasuredStats(fact_->GetSchema(), 200'000, {2'000, 25, 200'000}));
+  Plan d1 = std::make_shared<FullScanPlan>(
+      *d1_, MakeMeasuredStats(d1_->GetSchema(), 2'000, {2'000, 25}));
+  Plan d2_scan = std::make_shared<FullScanPlan>(
+      *d2_, MakeMeasuredStats(d2_->GetSchema(), 25, {25, 25}));
+  const Expression d2_pred = BinaryExpressionExp(
+      ColumnValueExp("d2.flag"), BinaryOperation::kLessThanEquals,
+      ConstantValueExp(Value(int64_t{2})));
+  Plan d2 = std::make_shared<SelectionPlan>(
+      d2_scan, d2_pred, MakeMeasuredStats(d2_->GetSchema(), 2, {2, 2}));
+
+  auto make_bushy = [&](bool outer_df, Plan probe_side, ColumnName probe_key,
+                        JoinKind outer_kind = JoinKind::kInner,
+                        bool outer_semi_reduction = false) {
+    auto dim_join = std::make_shared<ProductPlan>(
+        d1, std::vector<ColumnName>{ColumnName("d1", "d2_k")}, d2,
+        std::vector<ColumnName>{ColumnName("d2", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner);
+    dim_join->PreferDynamicFilter(/*build_left=*/false);
+    auto outer = std::make_shared<ProductPlan>(
+        std::move(probe_side), std::vector<ColumnName>{std::move(probe_key)},
+        std::move(dim_join), std::vector<ColumnName>{ColumnName("d1", "k")},
+        HashJoinMode::kInMemory, outer_kind);
+    if (outer_df) outer->PreferDynamicFilter(/*build_left=*/false);
+    if (outer_semi_reduction) outer->PreferSemiReduction();
+    return Plan(std::move(outer));
+  };
+
+  std::unique_ptr<Table> s_tbl;
+  {
+    TransactionContext setup = database_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, st,
+        database_->CreateTable(setup,
+                               Schema("s", {Column("k", ValueType::kInt64)})));
+    s_tbl = std::make_unique<Table>(std::move(st));
+    ASSERT_SUCCESS(
+        d2_->Insert(setup.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        d2_->Insert(setup.txn_, Row({Value(int64_t{9}), Value(int64_t{9})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        d1_->Insert(setup.txn_, Row({Value(int64_t{10}), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        d1_->Insert(setup.txn_, Row({Value(int64_t{20}), Value(int64_t{9})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        fact_
+            ->Insert(setup.txn_, Row({Value(int64_t{10}), Value(int64_t{1}),
+                                      Value(int64_t{42})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        fact_
+            ->Insert(setup.txn_, Row({Value(int64_t{20}), Value(int64_t{9}),
+                                      Value(int64_t{99})}))
+            .GetStatus());
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  Plan s = std::make_shared<FullScanPlan>(
+      *s_tbl, MakeMeasuredStats(s_tbl->GetSchema(), 200'000, {200'000}));
+  auto make_semi_probe = [&](bool semi_reduction) {
+    auto sp = std::make_shared<ProductPlan>(
+        f, std::vector<ColumnName>{ColumnName("fact", "v")}, s,
+        std::vector<ColumnName>{ColumnName("s", "k")}, HashJoinMode::kInMemory,
+        JoinKind::kSemi);
+    sp->PreferDynamicFilter(/*build_left=*/false);
+    if (semi_reduction) sp->PreferSemiReduction();
+    return Plan(std::move(sp));
+  };
+
+  auto left_inner = std::make_shared<ProductPlan>(
+      f, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  left_inner->PreferDynamicFilter(/*build_left=*/false);
+  auto left_deep = std::make_shared<ProductPlan>(
+      std::move(left_inner), std::vector<ColumnName>{ColumnName("d1", "d2_k")},
+      d2, std::vector<ColumnName>{ColumnName("d2", "k")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  left_deep->PreferDynamicFilter(/*build_left=*/false);
+
+  auto grouped_fact = std::make_shared<HashAggregatePlan>(
+      f, AggregatePayload{.group_keys = {{"key", ColumnValueExp("fact.d1_k")}},
+                          .aggregates = {{"m", AggregateExpressionExp(
+                                                   AggregationType::kMin,
+                                                   ColumnValueExp("fact.v"))}},
+                          .estimated_groups = 2'000});
+  const ColumnName grouped_key = grouped_fact->GetSchema().GetColumn(0).Name();
+
+  const Plan bushy_df_plan = make_bushy(true, f, ColumnName("fact", "d1_k"));
+  const auto rpt_bushy_df = ExtractRptForwardPlan(ImportHigh(bushy_df_plan));
+  const auto rpt_bushy_no_df = ExtractRptForwardPlan(
+      ImportHigh(make_bushy(false, f, ColumnName("fact", "d1_k"))));
+  const auto rpt_left_deep = ExtractRptForwardPlan(ImportHigh(left_deep));
+  const auto rpt_grouped_probe = ExtractRptForwardPlan(
+      ImportHigh(make_bushy(true, grouped_fact, grouped_key)));
+  const auto rpt_outer_semi_red = ExtractRptForwardPlan(ImportHigh(
+      make_bushy(true, f, ColumnName("fact", "d1_k"), JoinKind::kSemi,
+                 /*outer_semi_reduction=*/true)));
+  const auto rpt_inner_semi_red = ExtractRptForwardPlan(
+      ImportHigh(make_bushy(true, make_semi_probe(/*semi_reduction=*/true),
+                            ColumnName("fact", "d1_k"))));
+  const auto rpt_inner_semi_plain = ExtractRptForwardPlan(
+      ImportHigh(make_bushy(true, make_semi_probe(/*semi_reduction=*/false),
+                            ColumnName("fact", "d1_k"))));
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  PipelineLoweringOptions opts;
+  opts.requested_dop = 1;
+  opts.capture_explain = true;
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, exec,
+      PipelineLowering::LowerToExecutor(bushy_df_plan, ro, opts));
+  const std::vector<Row> rows = Drain(exec.get());
+  ASSERT_SUCCESS(exec->GetStatus());
+  std::ostringstream dump;
+  exec->Dump(dump, 0);
+  const std::string profile = dump.str();
+  EXPECT_SUCCESS(ro.Abort());
+
+  EXPECT_EQ(rpt_bushy_df.forward_edges, 0U);
+  EXPECT_GE(rpt_bushy_no_df.forward_edges, 1U);
+  EXPECT_GE(rpt_left_deep.forward_edges, 1U);
+  EXPECT_GE(rpt_grouped_probe.forward_edges, 1U);
+  EXPECT_GE(rpt_outer_semi_red.forward_edges, 1U);
+  EXPECT_GE(rpt_inner_semi_red.forward_edges, 1U);
+  EXPECT_EQ(rpt_inner_semi_plain.forward_edges, 0U);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{10}));
+  EXPECT_EQ(profile.find("RptTransferBuild"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("published=scan"), std::string::npos) << profile;
+}
+
 }  // namespace
 }  // namespace tinylamb

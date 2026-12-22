@@ -1174,6 +1174,81 @@ TEST(RptTransferGraphTest, WeightedMstSequentialRowsAndBackwardPiggyback) {
   EXPECT_TRUE(bwd_pb_cycle.edges[0].piggyback);
 }
 
+TEST(RptTransferGraphTest, BushyBuildDfCoversOnlyInSubtreePruningDescendants) {
+  RptGraphSolveOptions no_bwd;
+  no_bwd.enable_backward = false;
+  // 0 = lineitem, 1 = supplier, 2 = nation (filtered 2/25).
+  const std::vector<RptGraphNode> nodes3 = {
+      {.est_rows = 200'000, .has_selective_pred = false},
+      {.est_rows = 2'000, .has_selective_pred = false},
+      {.est_rows = 2, .has_selective_pred = true},
+  };
+  const RptGraphEdge n_to_s{
+      .u = 1,
+      .v = 2,
+      .u_slots = {1},
+      .v_slots = {0},
+      .key_types = {ValueType::kInt64},
+      .can_piggyback_v_to_u = true,
+      .covered_by_existing_df_v_to_u = true,
+      .u_est_ndv = 25,
+      .v_est_ndv = 2,
+      .df_build_begin = 2,
+      .df_build_end = 3,
+  };
+  RptGraphEdge s_to_l_bushy{
+      .u = 0,
+      .v = 1,
+      .u_slots = {0},
+      .v_slots = {0},
+      .key_types = {ValueType::kInt64},
+      .covered_by_existing_df_v_to_u = true,
+      .u_est_ndv = 2'000,
+      .v_est_ndv = 2'000,
+      .df_build_begin = 1,
+      .df_build_end = 3,
+  };
+  RptGraphEdge s_to_l_left_deep = s_to_l_bushy;
+  s_to_l_left_deep.df_build_end = 2;
+
+  // 4-node chain: 3 = region (filtered 1/5) outside supplier⋈nation [1, 3).
+  const std::vector<RptGraphNode> nodes4 = {
+      {.est_rows = 200'000, .has_selective_pred = false},
+      {.est_rows = 2'000, .has_selective_pred = false},
+      {.est_rows = 25, .has_selective_pred = false},
+      {.est_rows = 1, .has_selective_pred = true},
+  };
+  RptGraphEdge n_to_s_full = n_to_s;
+  n_to_s_full.v_est_ndv = 25;
+  const RptGraphEdge r_to_n{
+      .u = 2,
+      .v = 3,
+      .u_slots = {1},
+      .v_slots = {0},
+      .key_types = {ValueType::kInt64},
+      .can_piggyback_v_to_u = true,
+      .covered_by_existing_df_v_to_u = true,
+      .u_est_ndv = 5,
+      .v_est_ndv = 1,
+      .df_build_begin = 3,
+      .df_build_end = 4,
+  };
+
+  const auto bushy =
+      SolveRptTransferGraph(nodes3, {s_to_l_bushy, n_to_s}, no_bwd);
+  const auto left_deep =
+      SolveRptTransferGraph(nodes3, {s_to_l_left_deep, n_to_s}, no_bwd);
+  const auto outside_grandchild = SolveRptTransferGraph(
+      nodes4, {s_to_l_bushy, n_to_s_full, r_to_n}, no_bwd);
+
+  EXPECT_EQ(bushy.forward_edges, 0U);
+  EXPECT_EQ(left_deep.forward_edges, 2U);
+  EXPECT_GE(outside_grandchild.forward_edges, 2U);
+  EXPECT_TRUE(std::ranges::any_of(outside_grandchild.edges, [](const auto& e) {
+    return e.src_node == 1U && e.dst_node == 0U && !e.piggyback;
+  }));
+}
+
 TEST(DetailDirectCoverageTest, NativeTemporalAggregatesSketchesAndTrackers) {
   using relational_detail::AggregateAccumulator;
   using relational_detail::AggregateInput;

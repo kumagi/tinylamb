@@ -42,6 +42,14 @@ struct RptGraphEdge {
   // Optional key-column NDV estimates (0 = unknown; falls back to node NDV).
   size_t u_est_ndv{0};
   size_t v_est_ndv{0};
+  // Optional half-open DFS leaf-index range [begin, end) of the single build
+  // subtree that produces this join's existing native dynamic filter (empty
+  // when begin >= end). Applies only to the direction whose source leaf lies
+  // inside [begin, end), letting the solver skip redundant standalone
+  // transfers when a bushy build side's native DF already incorporates all
+  // transitive forward-pruning descendants of the source leaf.
+  size_t df_build_begin{0};
+  size_t df_build_end{0};
 };
 
 struct RptSolvedEdge {

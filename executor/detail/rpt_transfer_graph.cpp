@@ -431,11 +431,38 @@ RptGraphSolveResult SolveRptTransferGraph(
         sole_fwd_child[p] = u;
         cur_rows[p] = ApplyRowReduction(cur_rows[p], reduction);
       };
-      if (covered_by_df && subtree_depth[u] == 0) {
+      const auto df_covers_subtree = [&]() {
+        if (!covered_by_df) return false;
+        if (subtree_depth[u] == 0) return true;
+        if (ge.df_build_begin >= ge.df_build_end || u < ge.df_build_begin ||
+            u >= ge.df_build_end) {
+          return false;
+        }
+        std::vector<size_t> stack;
+        for (const size_t c : children[u]) {
+          if (fwd_edge_for_child[c].has_value() ||
+              covered_fwd_candidate[c].has_value()) {
+            stack.push_back(c);
+          }
+        }
+        while (!stack.empty()) {
+          const size_t d = stack.back();
+          stack.pop_back();
+          if (d < ge.df_build_begin || d >= ge.df_build_end) return false;
+          for (const size_t gc : children[d]) {
+            if (fwd_edge_for_child[gc].has_value() ||
+                covered_fwd_candidate[gc].has_value()) {
+              stack.push_back(gc);
+            }
+          }
+        }
+        return true;
+      };
+      if (df_covers_subtree()) {
         const double red = EstimateNdvReduction(live_src_rows, src_ndv, dst_ndv,
                                                 options.bloom_budget_bytes);
         covered_fwd_candidate[u] = std::move(solved);
-        mark_pruning(1, red);
+        mark_pruning(subtree_depth[u] + 1, red);
         continue;
       }
       double reduction = 0.0;
