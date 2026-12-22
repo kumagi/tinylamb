@@ -1435,7 +1435,7 @@ StatusOr<std::vector<std::pair<Row, double>>> Table::VectorSearch(
     return true;
   };
   auto read_visible_row = [&](RowPosition pos, Row* row_out) -> bool {
-    StatusOr<Row> row_or = Read(txn, pos);
+    StatusOr<Row> row_or = Read(txn, pos, /*resolve_head=*/false);
     if (!row_or.HasValue()) {
       if (!is_invisible_read_status(row_or.GetStatus(), pos)) {
         read_error = row_or.GetStatus();
@@ -1657,9 +1657,10 @@ StatusOr<bool> Table::TrySplitVectorRangeScan(
   }
   matched_rows->reserve(matched_keys.size());
   for (const auto& [page_id, slot] : matched_keys) {
-    StatusOr<Row> row_or =
-        Read(txn, RowPosition(static_cast<page_id_t>(page_id),
-                              static_cast<slot_t>(slot)));
+    StatusOr<Row> row_or = Read(
+        txn,
+        RowPosition(static_cast<page_id_t>(page_id), static_cast<slot_t>(slot)),
+        /*resolve_head=*/false);
     if (!row_or.HasValue()) {
       if (row_or.GetStatus() == Status::kNotExists) {
         if (is_stale()) {

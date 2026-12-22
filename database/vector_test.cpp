@@ -512,6 +512,68 @@ TEST_F(VectorSqlTest, CreateVectorIndexHnswSearchAndMvccVisibility) {
   }
 }
 
+TEST_F(VectorSqlTest,
+       VectorSearchIgnoresPostSnapshotCommitWithScanOnlyWriteIntent) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE docs_intent (id INT64, v VECTOR(4))").HasValue());
+  const std::string q_payload = MakePayload({1.0F, 0.0F, 0.0F, 0.0F});
+  const std::string other_payload = MakePayload({0.0F, 1.0F, 0.0F, 0.0F});
+  RowPosition pos1;
+  {
+    auto ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(ctx, "docs_intent"));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, p1,
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{1}),
+                                  Value::VectorFromPayload(q_payload)})));
+    pos1 = p1;
+    ASSERT_TRUE(
+        tbl.Insert(ctx.txn_, Row({Value(int64_t{2}),
+                                  Value::VectorFromPayload(other_payload)}))
+            .HasValue());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_TRUE(
+      Exec("CREATE VECTOR INDEX docs_intent_idx ON docs_intent(v)").HasValue());
+  {
+    auto warm = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(warm, "docs_intent"));
+    ASSERT_TRUE(tbl.VectorSearch(warm.txn_, "docs_intent_idx", q_payload, 2, 16)
+                    .HasValue());
+    ASSERT_EQ(warm.PreCommit(), Status::kSuccess);
+  }
+
+  auto t0 = db_->BeginContext();
+  RowPosition pos_new;
+  {
+    auto t1 = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(t1, "docs_intent"));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition, pn,
+        tbl.Insert(t1.txn_, Row({Value(int64_t{999}),
+                                 Value::VectorFromPayload(q_payload)})));
+    pos_new = pn;
+    ASSERT_EQ(tbl.Delete(t1.txn_, pos1), Status::kSuccess);
+    ASSERT_EQ(t1.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_NE(pos_new, pos1);
+  ASSERT_TRUE(t0.txn_.TryAddWriteSet(pos1));
+  ASSERT_TRUE(t0.txn_.TryAddWriteSet(pos_new));
+
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->GetTable(t0, "docs_intent"));
+  HnswSearchStats stats{};
+  auto hits_or = tbl.VectorSearch(t0.txn_, "docs_intent_idx", q_payload, 2, 16,
+                                  {}, &stats);
+
+  ASSERT_TRUE(hits_or.HasValue()) << hits_or.GetStatus();
+  EXPECT_FALSE(stats.used_full_scan_fallback);
+  EXPECT_GE(stats.delta_rows_scanned, 1U);
+  ASSERT_EQ(hits_or.Value().size(), 2U);
+  EXPECT_EQ(hits_or.Value()[0].first[0].value.int_value, 1);
+  EXPECT_EQ(hits_or.Value()[1].first[0].value.int_value, 2);
+  ASSERT_EQ(t0.Abort(), Status::kSuccess);
+}
+
 TEST(SplitVectorBlockTest, Fp32SquaredUnderflowAndExtremeValuesMatchReference) {
   std::string tiny = MakePayload({1e-30F});
   std::vector<std::optional<std::string_view>> rows = {tiny};
