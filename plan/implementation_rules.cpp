@@ -4093,10 +4093,18 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                               std::sqrt(std::max(1.0, build_row_bytes / 128.0));
     const double probe_work = pr * cost_model::kDefaultWeights.hash_probe_row *
                               std::sqrt(std::max(1.0, probe_row_bytes / 128.0));
+    const double est =
+        (kind == JK::kInner && ctx.cardinality_override.has_value())
+            ? *ctx.cardinality_override
+            : ToD(jce.out_rows);
+    const double emit_excess =
+        (std::isfinite(est) && est > lr + rr) ? (est - (lr + rr)) : 0.0;
+    const double emit_work =
+        emit_excess * cost_model::kDefaultWeights.seq_row_scan;
     const size_t hj_dop = EffectivePlannerDop(ctx, br + pr, br + pr >= 1024.0);
     const double hj_dfac =
         hj_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(hj_dop, 0.88));
-    double cost = (build_work + probe_work) * hj_dfac;
+    double cost = (build_work + probe_work + emit_work) * hj_dfac;
     if (kind == JK::kInner) {
       cost += (br * build_row_bytes > pr * probe_row_bytes
                    ? ((br * build_row_bytes) - (pr * probe_row_bytes)) / 128.0
@@ -4161,10 +4169,17 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                                                &new_b);
           const double new_spill = c::EstimateMemorySpillCost(
               c::OperatorCostKind::kHashJoin, b_r, new_b);
-          flip_delta = ((b_r - br) * 0.5) + new_spill;
+          flip_delta = ((b_r - br) * 0.5 * hj_dfac) + new_spill;
           df_flipped = true;
         }
-        cost = std::max(0.0, cost + delta + flip_delta);
+        const double df_build_work =
+            build_l == bl ? build_work
+                          : (b_r * cost_model::kDefaultWeights.hash_build_row *
+                             std::sqrt(std::max(1.0, probe_row_bytes / 128.0)));
+        const double df_floor = std::min(
+            cost, (df_build_work + (q_r * kDynamicFilterProbeMembershipCost)) *
+                      hj_dfac);
+        cost = std::max(df_floor, cost + (delta * hj_dfac) + flip_delta);
         return true;
       };
       if (!(df_can_build_left && !l_hyb &&
@@ -4194,14 +4209,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           lr, rr, JoinKeyDomainEstimate(left.plan, eq.lcols),
           JoinKeyDomainEstimate(right.plan, eq.rcols));
       pp->PreferSemiReduction();
-      cost = std::max(0.0, cost + ((lr * 0.25) + (rr * 0.25) - (rr - kept)));
+      cost = std::max(
+          std::min(cost, build_work * hj_dfac),
+          cost + (((lr * 0.25) + (rr * 0.25) - (rr - kept)) * hj_dfac));
     }
     Plan p =
         wrap_inner_res ? WrapSel(std::move(pp), residual) : Plan(std::move(pp));
-    const double est =
-        (kind == JK::kInner && ctx.cardinality_override.has_value())
-            ? *ctx.cardinality_override
-            : ToD(jce.out_rows);
     if (JoinCardinalityDebug()) {
       std::ostringstream ld, rd;
       lchild->Dump(ld, 0);
@@ -4565,6 +4578,10 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
       (kind == JK::kInner && ctx.cardinality_override.has_value())
           ? *ctx.cardinality_override
           : ToD(jce.out_rows);
+  if (std::isfinite(out) && out > l_cost_rows + r_cost_rows) {
+    cost += (out - (l_cost_rows + r_cost_rows)) *
+            cost_model::kDefaultWeights.seq_row_scan;
+  }
   return One(std::move(m), cost, out);
 }
 

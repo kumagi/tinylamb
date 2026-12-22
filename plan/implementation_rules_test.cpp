@@ -538,7 +538,9 @@ TEST_F(ImplementationRulesTest,
   ASSERT_NE(spill_prod, nullptr);
   EXPECT_EQ(fit_prod->GetHashJoinMode(), HashJoinMode::kInMemory);
   EXPECT_EQ(spill_prod->GetHashJoinMode(), HashJoinMode::kHybrid);
-  EXPECT_DOUBLE_EQ(fit_alts[0].local_cost, 250.0);
+  // 100*1.5 build + 100*1.0 probe + (5000-200)*1.0 excess output emission
+  // (stat-less ValuesPlan defaults to 5000 estimated join rows).
+  EXPECT_DOUBLE_EQ(fit_alts[0].local_cost, 5050.0);
   EXPECT_GT(spill_alts[0].local_cost, fit_alts[0].local_cost);
 
   const std::vector<BestPlan> skew_children{
@@ -1072,6 +1074,63 @@ TEST_F(ImplementationRulesTest, StreamAggregateGuardMatchesLoweringSupport) {
            BinaryExpressionExp(
                AggregateExpressionExp(AggregationType::kSum, vcol),
                BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{1}))))})));
+}
+
+TEST_F(ImplementationRulesTest,
+       DynamicFilterScalesWithDopAndJoinPricesFanoutEmission) {
+  TransactionContext ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dim_tbl, ctx.GetTable("dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl, ctx.GetTable("fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, dim_st,
+                        ctx.GetStats("dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, fact_st,
+                        ctx.GetStats("fact"));
+  const Plan dim_scan = std::make_shared<FullScanPlan>(*dim_tbl, *dim_st);
+  const Plan fact_scan = std::make_shared<FullScanPlan>(*fact_tbl, *fact_st);
+  const ImplementationRule& rule = FindRule("hash_join");
+  Memo memo;
+  const GroupId root = memo.Build({"dim", "fact"});
+  const GroupId gl = memo.EnsureGroup({"dim"});
+  const GroupId gr = memo.EnsureGroup({"fact"});
+  LogicalExpression le = memo.Get(root).expressions.front();
+  le.operation = LogicalOperator::kJoin;
+  le.join_type = 0;
+  le.predicate = MakeEq("dim", "k", "fact", "k");
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = dim_scan, .estimated_rows = 5.0, .group = gl},
+      BestPlan{.plan = fact_scan, .estimated_rows = 40'000.0, .group = gr}};
+
+  RuleContext ctx1;
+  ctx1.operator_memory_budget_bytes = size_t{1} << 30;
+  ctx1.effective_dop = 1;
+  RuleContext ctx8 = ctx1;
+  ctx8.effective_dop = 8;
+  const auto alts1 =
+      rule.Apply(memo, root, le, children, PhysicalProperties{}, ctx1);
+  const auto alts8 =
+      rule.Apply(memo, root, le, children, PhysicalProperties{}, ctx8);
+  ASSERT_EQ(alts1.size(), 1U);
+  ASSERT_EQ(alts8.size(), 1U);
+  const auto prod8 = std::dynamic_pointer_cast<ProductPlan>(alts8[0].plan);
+  ASSERT_NE(prod8, nullptr);
+  EXPECT_TRUE(prod8->PrefersDynamicFilter());
+  EXPECT_GT(alts8[0].local_cost, 0.0);
+  EXPECT_LT(alts8[0].local_cost, alts1[0].local_cost);
+
+  RuleContext ctx_small = ctx8;
+  ctx_small.cardinality_override = 800.0;
+  RuleContext ctx_fanout = ctx8;
+  ctx_fanout.cardinality_override = 2'500'000.0;
+  const std::vector<BestPlan> fan_children{
+      BestPlan{.plan = dim_scan, .estimated_rows = 7'000.0, .group = gl},
+      BestPlan{.plan = fact_scan, .estimated_rows = 10'000.0, .group = gr}};
+  const auto small_alts =
+      rule.Apply(memo, root, le, fan_children, PhysicalProperties{}, ctx_small);
+  const auto fanout_alts = rule.Apply(memo, root, le, fan_children,
+                                      PhysicalProperties{}, ctx_fanout);
+  ASSERT_EQ(small_alts.size(), 1U);
+  ASSERT_EQ(fanout_alts.size(), 1U);
+  EXPECT_GT(fanout_alts[0].local_cost, small_alts[0].local_cost * 10.0);
 }
 
 }  // namespace
