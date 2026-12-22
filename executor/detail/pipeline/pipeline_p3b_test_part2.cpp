@@ -16973,8 +16973,8 @@ TEST(PipelineP3bTest, CompactStatePartialCombineFinalExactAndSpill) {
                          size_t{4} << 20, size_t{64} << 10));
     PipelineContext ctx(nullptr, std::move(grant), dop);
     OocGroupAggSink sink(in_schema, {ColumnValueExp("k")}, aggs, out_schema);
-    EXPECT_TRUE(sink.WillTryCompactMode());
     RETURN_IF_FAIL(sink.Init(&ctx, dop));
+    EXPECT_TRUE(sink.CompactCapableForTest());
     for (size_t i = 0; i < chunks.size(); ++i) {
       RETURN_IF_FAIL(TestConsumeChunk(sink, &ctx, i % dop, chunks[i]));
     }

@@ -54,6 +54,7 @@
 #include "plan/rpt_transfer_pass.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "query/sql_engine.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/schema.hpp"
 
@@ -2632,9 +2633,9 @@ TEST(PipelineP3aTest,
                                   ColumnValueExp(ColumnName("j", "v"))),
            AggregateExpressionExp(AggregationType::kCount, Expression())},
           agg_sc, "K8Agg");
-      EXPECT_FALSE(agg.WillTryCompactMode());
       agg.SetSurrogateDimSource(jc, probe);
       EXPECT_SUCCESS(agg.Init(&ctx, 1));
+      EXPECT_FALSE(agg.CompactCapableForTest());
 
       DataChunk batch(join_sc, 256);
       while (true) {
@@ -2822,9 +2823,9 @@ TEST(PipelineP3aTest,
           {AggregateExpressionExp(AggregationType::kBitOr,
                                   ColumnValueExp(ColumnName("j", "v")))},
           agg_sc, "CompAgg");
-      EXPECT_FALSE(agg.WillTryCompactMode());
       agg.SetSurrogateDimSource(jc, probe);
       ASSERT_SUCCESS(agg.Init(&ctx, 1));
+      EXPECT_FALSE(agg.CompactCapableForTest());
       DataChunk batch(join_sc, 16);
       while (true) {
         auto has = TestNextChunk(*probe, &ctx, &batch, 16);
@@ -2972,20 +2973,21 @@ TEST(PipelineP3aTest,
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
   }
 
-  // 7. Compact-capable SUM/COUNT keeps CompactState instead of activating K8.
-  {
+  // 7. Compact-capable SUM keeps CompactState AND uses K8 surrogate IDs
+  //    (including LEFT OUTER null-pad slot and mid-stream spill release).
+  for (bool spill_mid_stream : {false, true}) {
     OocHashJoinSpec spec;
     spec.left_cols = {0};
     spec.right_cols = {0};
     spec.left_schema = fact_sc;
     spec.right_schema = dim_sc;
-    spec.kind = JoinKind::kInner;
+    spec.kind = JoinKind::kLeftOuter;
     spec.surrogate_dim_spec =
         OocHashJoinSpec::SurrogateDimSpec{.build_cols = {1},
                                           .collations = {Collation::kNone},
                                           .max_distinct = 65536,
                                           .l2_budget_bytes = size_t{256} << 10,
-                                          .allow_null_pad_slot = false};
+                                          .allow_null_pad_slot = true};
     auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
     QueryMemoryCoordinator coord(nullptr);
     ASSIGN_OR_ASSERT_FAIL(
@@ -3004,7 +3006,11 @@ TEST(PipelineP3aTest,
 
       auto probe_src = std::make_shared<RowVectorSource>(
           std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
-                           Row({Value(int64_t{2}), Value(int64_t{20})})},
+                           Row({Value(int64_t{2}), Value(int64_t{20})}),
+                           Row({Value(int64_t{9}), Value(int64_t{5})}),
+                           Row({Value(int64_t{1}), Value(int64_t{7})}),
+                           Row({Value(int64_t{2}), Value(int64_t{3})}),
+                           Row({Value(int64_t{8}), Value(int64_t{11})})},
           "Fact");
       auto probe = std::make_shared<OocAdaptiveHashProbeSource>(
           jc, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{},
@@ -3022,9 +3028,222 @@ TEST(PipelineP3aTest,
           {AggregateExpressionExp(AggregationType::kSum,
                                   ColumnValueExp(ColumnName("j", "v")))},
           agg_sc, "CompactSum");
-      EXPECT_TRUE(agg.WillTryCompactMode());
       agg.SetSurrogateDimSource(jc, probe);
       ASSERT_SUCCESS(agg.Init(&ctx, 1));
+      EXPECT_TRUE(agg.CompactCapableForTest());
+      DataChunk batch(join_sc, 3);
+      size_t batches = 0;
+      while (true) {
+        auto has = TestNextChunk(*probe, &ctx, &batch, 3);
+        ASSERT_TRUE(has.HasValue());
+        if (!has.Value()) break;
+        ASSERT_SUCCESS(TestConsumeChunk(agg, &ctx, 0, batch));
+        batch.Reset();
+        if (spill_mid_stream && ++batches == 1) {
+          ASSERT_SUCCESS(agg.OnSpillRequested(&ctx));
+        }
+      }
+      ASSERT_SUCCESS(agg.Combine(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                            agg.Finalize(&ctx));
+      ASSERT_SUCCESS(out_src->Open(&ctx));
+      std::map<std::optional<std::string>, int64_t> got;
+      DataChunk out_chunk;
+      while (true) {
+        auto has = TestNextChunk(*out_src, &ctx, &out_chunk, 16);
+        ASSERT_TRUE(has.HasValue());
+        if (!has.Value()) break;
+        for (size_t r = 0; r < out_chunk.Size(); ++r) {
+          const Row row = out_chunk.RowAt(r);
+          const std::optional<std::string> key =
+              row[0].IsNull()
+                  ? std::nullopt
+                  : std::optional<std::string>(row[0].value.varchar_value);
+          got[key] = row[1].AsInt64();
+        }
+        out_chunk.Reset();
+      }
+      using Expected = std::map<std::optional<std::string>, int64_t>;
+      EXPECT_EQ(got,
+                (Expected{{std::nullopt, 16}, {"east", 17}, {"west", 23}}));
+      EXPECT_EQ(agg.SurrogateFastRows(), spill_mid_stream ? 3U : 6U);
+      EXPECT_EQ(agg.SurrogateGroupsCreated(), 3U);
+    }
+    jc.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 8. Mid-tile spill_prefix (flushed == true) inside insert_missing_key hands
+  //    [idx + 1, active_rows) cleanly to the L11 loop without losing or
+  //    double-counting rows, and leaks zero grant bytes.
+  {
+    constexpr int64_t kDims = 256;
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = fact_sc;
+    spec.right_schema = dim_sc;
+    spec.kind = JoinKind::kInner;
+    spec.surrogate_dim_spec =
+        OocHashJoinSpec::SurrogateDimSpec{.build_cols = {1},
+                                          .collations = {Collation::kNone},
+                                          .max_distinct = 65536,
+                                          .l2_budget_bytes = size_t{1} << 20,
+                                          .allow_null_pad_slot = false};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, build_grant,
+        coord.AcquireGrant(size_t{8} << 20, size_t{64} << 10));
+    PipelineContext build_ctx(nullptr, std::move(build_grant), 1);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, agg_grant,
+        coord.AcquireGrant(size_t{128} << 10, size_t{128} << 10));
+    PipelineContext agg_ctx(nullptr, std::move(agg_grant), 1);
+    auto make_region = [](int64_t i) {
+      return "r_" + std::to_string(i) + "_" + std::string(1024, 'x');
+    };
+    {
+      OocHashBuildSink build(jc);
+      ASSERT_SUCCESS(build.Init(&build_ctx, 1));
+      DataChunk dchunk(dim_sc, kDims);
+      for (int64_t i = 0; i < kDims; ++i) {
+        dchunk.Append(Row({Value(i), Value(make_region(i))}));
+      }
+      ASSERT_SUCCESS(TestConsumeChunk(build, &build_ctx, 0, dchunk));
+      ASSERT_SUCCESS(build.Combine(&build_ctx));
+      ASSERT_TRUE(build.Finalize(&build_ctx).HasValue());
+      ASSERT_NE(jc->surrogate_dim, nullptr);
+
+      std::vector<Row> frows;
+      frows.reserve(static_cast<size_t>(kDims) * 2);
+      for (int pass = 0; pass < 2; ++pass) {
+        for (int64_t i = 0; i < kDims; ++i) {
+          frows.push_back(Row({Value(i), Value(i + 1 + pass * 10)}));
+        }
+      }
+      auto probe_src =
+          std::make_shared<RowVectorSource>(std::move(frows), "Fact");
+      auto probe = std::make_shared<OocAdaptiveHashProbeSource>(
+          jc, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{},
+          "Probe");
+      probe->EnableSurrogateIdEmission(true);
+      ASSERT_SUCCESS(probe->Open(&build_ctx));
+      const Schema join_sc(
+          "j", {Column("dk", ValueType::kInt64), Column("v", ValueType::kInt64),
+                Column("k", ValueType::kInt64),
+                Column("region", ValueType::kVarChar)});
+      const Schema agg_sc("a", {Column("region", ValueType::kVarChar),
+                                Column("s", ValueType::kInt64)});
+      OocGroupAggSink agg(
+          join_sc, {ColumnValueExp(ColumnName("j", "region"))},
+          {AggregateExpressionExp(AggregationType::kSum,
+                                  ColumnValueExp(ColumnName("j", "v")))},
+          agg_sc, "K8MidTileFlush");
+      agg.SetSurrogateDimSource(jc, probe);
+      ASSERT_SUCCESS(agg.Init(&agg_ctx, 1));
+      EXPECT_TRUE(agg.CompactCapableForTest());
+
+      DataChunk batch(join_sc, 512);
+      size_t batches = 0;
+      while (true) {
+        auto has = TestNextChunk(*probe, &build_ctx, &batch, 512);
+        ASSERT_TRUE(has.HasValue());
+        if (!has.Value()) break;
+        ++batches;
+        ASSERT_SUCCESS(TestConsumeChunk(agg, &agg_ctx, 0, batch));
+        batch.Reset();
+      }
+      ASSERT_SUCCESS(agg.Combine(&agg_ctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                            agg.Finalize(&agg_ctx));
+      ASSERT_SUCCESS(out_src->Open(&agg_ctx));
+      std::map<std::string, int64_t> got;
+      DataChunk out_chunk;
+      while (true) {
+        auto has = TestNextChunk(*out_src, &agg_ctx, &out_chunk, 256);
+        ASSERT_TRUE(has.HasValue());
+        if (!has.Value()) break;
+        for (size_t r = 0; r < out_chunk.Size(); ++r) {
+          const Row row = out_chunk.RowAt(r);
+          got[std::string(row[0].value.varchar_value)] = row[1].AsInt64();
+        }
+        out_chunk.Reset();
+      }
+
+      EXPECT_EQ(batches, 1U);
+      EXPECT_GT(agg.SurrogateFastRows(), 0U);
+      EXPECT_LT(agg.SurrogateFastRows(), static_cast<uint64_t>(kDims * 2));
+      ASSERT_EQ(got.size(), static_cast<size_t>(kDims));
+      for (int64_t i = 0; i < kDims; ++i) {
+        EXPECT_EQ(got[make_region(i)], 2 * (i + 1) + 10);
+      }
+    }
+    jc.reset();
+    EXPECT_EQ(agg_ctx.grant.UsedBytes(), 0U);
+    EXPECT_EQ(build_ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 9. DemoteCompactToAggTable() releases surrogate state cleanly on an
+  //    und:ci VARCHAR key with compact-capable SUM (and zero leaked grant).
+  {
+    Column ci_col("region", ValueType::kVarChar);
+    ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema ci_dim_sc("d", {Column("k", ValueType::kInt64), ci_col});
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = fact_sc;
+    spec.right_schema = ci_dim_sc;
+    spec.kind = JoinKind::kInner;
+    spec.surrogate_dim_spec = OocHashJoinSpec::SurrogateDimSpec{
+        .build_cols = {1},
+        .collations = {Collation::kCaseInsensitive},
+        .max_distinct = 65536,
+        .l2_budget_bytes = size_t{256} << 10,
+        .allow_null_pad_slot = false};
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{8} << 20, size_t{64} << 10));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    {
+      OocHashBuildSink build(jc);
+      ASSERT_SUCCESS(build.Init(&ctx, 1));
+      constexpr uint8_t kCi = static_cast<uint8_t>(Collation::kCaseInsensitive);
+      DataChunk dchunk(ci_dim_sc, 4);
+      dchunk.Append(Row({Value(int64_t{1}), Value("East").WithCollation(kCi)}));
+      dchunk.Append(Row({Value(int64_t{2}), Value("east").WithCollation(kCi)}));
+      dchunk.Append(Row({Value(int64_t{3}), Value("West").WithCollation(kCi)}));
+      ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, dchunk));
+      ASSERT_SUCCESS(build.Combine(&ctx));
+      ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+      ASSERT_NE(jc->surrogate_dim, nullptr);
+
+      auto probe_src = std::make_shared<RowVectorSource>(
+          std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                           Row({Value(int64_t{2}), Value(int64_t{20})}),
+                           Row({Value(int64_t{3}), Value(int64_t{5})})},
+          "Fact");
+      auto probe = std::make_shared<OocAdaptiveHashProbeSource>(
+          jc, probe_src, std::vector<std::shared_ptr<PipelineOperator>>{},
+          "Probe");
+      probe->EnableSurrogateIdEmission(true);
+      ASSERT_SUCCESS(probe->Open(&ctx));
+      const Schema join_sc(
+          "j", {Column("dk", ValueType::kInt64), Column("v", ValueType::kInt64),
+                Column("k", ValueType::kInt64), ci_col});
+      const Schema agg_sc("a", {ci_col, Column("s", ValueType::kInt64)});
+      OocGroupAggSink agg(
+          join_sc, {ColumnValueExp(ColumnName("j", "region"))},
+          {AggregateExpressionExp(AggregationType::kSum,
+                                  ColumnValueExp(ColumnName("j", "v")))},
+          agg_sc, "K8CiDemote");
+      agg.SetSurrogateDimSource(jc, probe);
+      ASSERT_SUCCESS(agg.Init(&ctx, 1));
+      EXPECT_TRUE(agg.CompactCapableForTest());
+
       DataChunk batch(join_sc, 16);
       while (true) {
         auto has = TestNextChunk(*probe, &ctx, &batch, 16);
@@ -3034,11 +3253,104 @@ TEST(PipelineP3aTest,
         batch.Reset();
       }
       ASSERT_SUCCESS(agg.Combine(&ctx));
-      ASSERT_TRUE(agg.Finalize(&ctx).HasValue());
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                            agg.Finalize(&ctx));
+      ASSERT_SUCCESS(out_src->Open(&ctx));
+      std::vector<int64_t> sums;
+      DataChunk out_chunk;
+      while (true) {
+        auto has = TestNextChunk(*out_src, &ctx, &out_chunk, 16);
+        ASSERT_TRUE(has.HasValue());
+        if (!has.Value()) break;
+        for (size_t r = 0; r < out_chunk.Size(); ++r) {
+          sums.push_back(out_chunk.RowAt(r)[1].AsInt64());
+        }
+        out_chunk.Reset();
+      }
+      std::ranges::sort(sums);
+
+      EXPECT_EQ(sums, (std::vector<int64_t>{5, 30}));
       EXPECT_EQ(agg.SurrogateFastRows(), 0U);
     }
     jc.reset();
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 10. Real SQL E2E: compact-capable JOIN ... GROUP BY on a non-unique
+  //     build-side attribute (TryWireGroupJoinFuse declines,
+  //     TryWireSurrogateDim fires) reports surrogate_dim_rows= in
+  //     EXPLAIN ANALYZE and returns exact results.
+  {
+    const std::string prefix = "p3a_k8_sql_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    const ScopeExit cleanup([&]() { db->DeleteAll(); });
+    auto run_sql = [&](TransactionContext& tx,
+                       const std::string& sql) -> StatusOr<std::vector<Row>> {
+      SqlEngine eng(*db);
+      ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+      std::vector<Row> out;
+      Row row;
+      RowPosition pos;
+      while (exec->Next(&row, &pos)) out.push_back(std::move(row));
+      RETURN_IF_FAIL(exec->GetStatus());
+      return out;
+    };
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSERT_SUCCESS(run_sql(tx, "CREATE TABLE k8_dim(k INT64, region STRING);")
+                         .GetStatus());
+      ASSERT_SUCCESS(
+          run_sql(tx, "CREATE TABLE k8_fact(dk INT64, v INT64);").GetStatus());
+      ASSIGN_OR_ASSERT_FAIL(Table, dim, db->GetTable(tx, "k8_dim"));
+      ASSERT_SUCCESS(
+          dim.Insert(tx.txn_, Row({Value(int64_t{1}), Value("east")}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          dim.Insert(tx.txn_, Row({Value(int64_t{2}), Value("east")}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          dim.Insert(tx.txn_, Row({Value(int64_t{3}), Value("west")}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          dim.Insert(tx.txn_, Row({Value(int64_t{4}), Value("north")}))
+              .GetStatus());
+      ASSIGN_OR_ASSERT_FAIL(Table, fact, db->GetTable(tx, "k8_fact"));
+      for (int64_t i = 0; i < 200; ++i) {
+        ASSERT_SUCCESS(
+            fact.Insert(tx.txn_, Row({Value((i % 4) + 1), Value(int64_t{3})}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSERT_SUCCESS(run_sql(tx, "ANALYZE;").GetStatus());
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+
+    const std::string q =
+        "SELECT d.region, SUM(f.v), COUNT(*) FROM k8_fact f "
+        "JOIN k8_dim d ON f.dk = d.k GROUP BY d.region ORDER BY d.region;";
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, ex_rows,
+                          run_sql(ro, "EXPLAIN ANALYZE " + q));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, got, run_sql(ro, q));
+    EXPECT_SUCCESS(ro.Abort());
+    std::string explain;
+    for (const Row& r : ex_rows) {
+      explain += std::string(r[0].AsStringView()) + "\n";
+    }
+
+    EXPECT_NE(explain.find("surrogate_dim_rows=200"), std::string::npos)
+        << explain;
+    ASSERT_EQ(got.size(), 3U);
+    EXPECT_EQ(got[0],
+              Row({Value("east"), Value(int64_t{300}), Value(int64_t{100})}));
+    EXPECT_EQ(got[1],
+              Row({Value("north"), Value(int64_t{150}), Value(int64_t{50})}));
+    EXPECT_EQ(got[2],
+              Row({Value("west"), Value(int64_t{150}), Value(int64_t{50})}));
   }
 }
 

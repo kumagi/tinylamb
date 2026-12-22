@@ -6458,22 +6458,6 @@ void OocGroupAggSink::SetSurrogateDimSource(
   surrogate_active_ = false;
 }
 
-bool OocGroupAggSink::WillTryCompactMode() const noexcept {
-  if (group_keys_.empty() ||
-      group_keys_.size() > CompactState::kMaxCompactKeys) {
-    return false;
-  }
-  for (const AggregateExpression* agg : aggregates_) {
-    if (agg == nullptr) continue;
-    if ((!LambAggregateTraits::SimpleRawInput(*agg) &&
-         !LambAggregateTraits::IsPartialSumAvgInput(*agg)) ||
-        !LambAggregateTraits::CompactKind(agg->GetType())) {
-      return false;
-    }
-  }
-  return true;
-}
-
 void OocGroupAggSink::ReleaseSurrogateState() noexcept {
   surrogate_active_ = false;
   std::vector<uint32_t>().swap(surrogate_slot_to_gid_);
@@ -7631,6 +7615,9 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
   if (!compact_active_) {
     return Status::kSuccess;
   }
+  // Surrogate slots map into CompactState group IDs; drop them before
+  // switching to agg_table_ (whose IDs and int64 index are separate).
+  ReleaseSurrogateState();
   if (compact_ == nullptr || compact_->Empty()) {
     compact_active_ = false;
     compact_.reset();
@@ -7743,6 +7730,9 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
 
 Status OocGroupAggSink::FlushCompactInto(RecursivePartitioner* target) {
   auto release_mem = [&]() {
+    // Release surrogate slot accounting before ResetAllMemBytes/ReleaseAll so
+    // surrogate_slot_bytes_ is never double-released and stale gids are gone.
+    ReleaseSurrogateState();
     ResetAllMemBytes();
     ReleaseCompactMissBuf();
     if (grant_cache_.has_value()) {
@@ -8788,9 +8778,11 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       const ValueType col_type = col.logical_type;
       const bool is_int_like = IsIntLikeType(col_type);
       const bool is_unsigned = (col_type == VT::kInt64 && col.IsUnsigned());
-      const bool is_uncollated_varchar = col_type == VT::kVarChar &&
-                                         col.collation == Collation::kNone &&
-                                         !col.has_mixed_collation;
+      const bool is_uncollated_varchar =
+          col_type == VT::kVarChar && col.collation == Collation::kNone &&
+          !col.has_mixed_collation &&
+          (slot >= input_schema_.ColumnCount() ||
+           input_schema_.GetColumn(slot).GetCollation() == 0);
       const bool is_all_null = col_type == VT::kNull ||
                                col.phys_type.kind == PhysTypeKind::kNull ||
                                col.IsAllNull();
@@ -10110,8 +10102,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   int64_t last_pair_k1 = 0;
   uint8_t last_pair_null = 0;
   uint32_t last_pair_gid = CompactState::kEmptyBucket;
-  const bool use_prefetch_i64 = !use_varchar_keys && ng == 1 &&
-                                !compact_->dense_active &&
+  const bool use_prefetch_i64 = !surrogate_active_ && !use_varchar_keys &&
+                                ng == 1 && !compact_->dense_active &&
                                 compact_->buckets.size() >= 16384 &&
                                 !key_all_null[0] && key_ptrs[0] != nullptr;
   if (use_prefetch_i64) {
@@ -10263,6 +10255,59 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   size_t tile_start = 0;
   size_t tile_probed = 0;
   size_t tile_misses = 0;
+  // K8 on CompactState: map join-emitted surrogate dimension IDs straight to
+  // CompactState group IDs without loading, hashing, or probing group keys on
+  // hits, then feed the normal columnar/JIT apply_aggregates path. On a first
+  // sight of an ID, insert via insert_missing_key so CompactState's own index,
+  // grant accounting, and spill_prefix remain consistent.
+  if (surrogate_active_ && multiplicities.empty() && !group_limit_stop) {
+    const std::span<const uint32_t> batch_ids =
+        surrogate_probe_src_->LastBatchSurrogateIds(surrogate_worker_id_);
+    constexpr uint32_t kEmptySlot = std::numeric_limits<uint32_t>::max();
+    if (batch_ids.size() != n) {
+      ReleaseSurrogateState();
+    } else {
+      size_t idx = 0;
+      for (; idx < active_rows; ++idx) {
+        if ((idx & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        const size_t r = use_selection
+                             ? static_cast<size_t>(input_filter_selected_[idx])
+                             : idx;
+        const uint32_t id = batch_ids[r];
+        if (id >= surrogate_slot_to_gid_.size()) {
+          ReleaseSurrogateState();
+          break;
+        }
+        const uint32_t gid = surrogate_slot_to_gid_[id];
+        if (gid != kEmptySlot) {
+          compact_gids_[idx] = gid;
+          ++surrogate_fast_rows_;
+          continue;
+        }
+        uint16_t null_mask = 0;
+        size_t extra_str_bytes = 0;
+        load_key(rows[idx], &null_mask, &extra_str_bytes);
+        bool flushed = false;
+        bool inserted = false;
+        RETURN_IF_FAIL(insert_missing_key(idx, null_mask, extra_str_bytes,
+                                          &flushed, &inserted));
+        ++surrogate_fast_rows_;
+        if (inserted) {
+          ++surrogate_groups_created_;
+        }
+        if (flushed) {
+          // FlushCompactInto already cleared surrogate_slot_to_gid_; let the
+          // normal L11 loop handle the remaining rows in this tile.
+          ++idx;
+          break;
+        }
+        surrogate_slot_to_gid_[id] = compact_gids_[idx];
+      }
+      tile_start = idx;
+    }
+  }
   while (tile_start < active_rows) {
     tile_probed = active_rows - tile_start;
     tile_misses = 0;
@@ -10704,7 +10749,7 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     const auto& sdim = surrogate_join_ctx_->surrogate_dim;
     const bool safe_side_channel =
         surrogate_probe_src_->HasParallelWorkers() || worker_count_ == 1;
-    if (!compact_capable_ && !partition_.Partitioned() && !always_spill &&
+    if (!group_keys_.empty() && !partition_.Partitioned() && !always_spill &&
         agg_table_->empty() && (!compact_ || compact_->Empty()) &&
         safe_side_channel && !surrogate_join_ctx_->spilled && sdim != nullptr &&
         sdim->DomainSize() > 0 &&
@@ -10713,19 +10758,28 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       const size_t slot_bytes = dom * sizeof(uint32_t);
       if (!WillAddExceed(mem_bytes_, slot_bytes, budget_bytes_) &&
           (!grant_cache_.has_value() || grant_cache_->Reserve(slot_bytes))) {
-        surrogate_slot_to_gid_.assign(dom,
-                                      std::numeric_limits<uint32_t>::max());
-        surrogate_slot_bytes_ = slot_bytes;
-        ChargeMemBytes(slot_bytes);
-        surrogate_dim_holder_ = sdim;
-        surrogate_active_ = true;
-        compact_active_ = false;
-        compact_.reset();
-        int64_key_index_active_ = false;
+        const Status alloc_st = RunAllocSafe([&] {
+          surrogate_slot_to_gid_.assign(dom,
+                                        std::numeric_limits<uint32_t>::max());
+        });
+        if (!alloc_st.ok()) {
+          if (grant_cache_.has_value()) {
+            grant_cache_->Release(slot_bytes);
+          }
+        } else {
+          surrogate_slot_bytes_ = slot_bytes;
+          ChargeMemBytes(slot_bytes);
+          ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+          surrogate_dim_holder_ = sdim;
+          surrogate_active_ = true;
+          if (!compact_active_) {
+            int64_key_index_active_ = false;
+          }
+        }
       }
     }
   }
-  if (compact_active_ && !surrogate_active_) {
+  if (compact_active_) {
     bool handled = false;
     RETURN_IF_FAIL(TryConsumeCompactChunk(ctx, input, active_rows,
                                           use_selection, always_spill, &handled,
@@ -11389,6 +11443,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         RETURN_IF_FAIL(worker->DemoteCompactToAggTable());
   }
   FlushOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+  // Free the surrogate slot table before output-chunk admission in Finalize.
+  ReleaseSurrogateState();
   // Keeps an adopted worker alive (its `input_schema_` / `aggregates_` vectors
   // are referenced by `agg_table_`) until `agg_table_` is explicitly destroyed.
   std::unique_ptr<OocGroupAggSink> adopted_base_worker;

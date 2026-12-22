@@ -420,7 +420,9 @@ class OocGroupAggSink final : public PipelineSink {
   void SetSurrogateDimSource(
       std::shared_ptr<OocHashJoinContext> join_ctx,
       std::shared_ptr<OocAdaptiveHashProbeSource> probe_src);
-  [[nodiscard]] bool WillTryCompactMode() const noexcept;
+  [[nodiscard]] bool CompactCapableForTest() const noexcept {
+    return compact_capable_;
+  }
   [[nodiscard]] uint64_t SurrogateFastRows() const noexcept {
     return surrogate_fast_rows_;
   }
