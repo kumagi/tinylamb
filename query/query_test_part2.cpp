@@ -1211,7 +1211,6 @@ TEST_F(QueryTest, LargeCteAvoidsDiscardedSpeculativeExecution) {
         std::string(bounded ? " ORDER BY k LIMIT 3" : "") +
         ") SELECT x.k,x.v,y.v FROM c x JOIN c y ON x.k=y.k ORDER BY x.k";
     ASSIGN_OR_ASSERT_FAIL(Executor, prepared, engine.Prepare(ctx, sql));
-    EXPECT_EQ(engine.LastCteMaterializationAttempts(), 0U);
     std::ostringstream plan;
     prepared->Dump(plan, 0);
     const auto text = plan.str();

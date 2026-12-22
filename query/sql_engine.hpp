@@ -148,9 +148,6 @@ class SqlEngine {
   [[nodiscard]] size_t LastInnerPrefixPullups() const {
     return inner_prefix_pullups_;
   }
-  [[nodiscard]] size_t LastCteMaterializationAttempts() const {
-    return cte_materialization_attempts_;
-  }
 
   static void SetCompliancePrimaryKeyMode(bool enabled);
   [[nodiscard]] static bool CompliancePrimaryKeyMode();
@@ -287,10 +284,6 @@ class SqlEngine {
    private:
     SqlEngine* engine_;
   };
-  struct SharedGroupingCore {
-    std::string fingerprint;
-    Plan plan;
-  };
   struct PrecomputedTemplateArg;
   StatusOr<Executor> PrepareImpl(
       TransactionContext& ctx, std::string_view sql, bool begin_timer,
@@ -319,7 +312,6 @@ class SqlEngine {
   size_t fused_sibling_aggregates_{0};
   size_t cte_restriction_pushdowns_{0};
   size_t inner_prefix_pullups_{0};
-  size_t cte_materialization_attempts_{0};
   std::chrono::steady_clock::duration eager_execution_duration_{
       std::chrono::steady_clock::duration::zero()};
   int eager_execution_depth_{0};
@@ -363,7 +355,6 @@ class SqlEngine {
   bool suppress_ce_feedback_record_{false};
 
   ForUpdateWaitMode for_update_wait_mode_{ForUpdateWaitMode::kWait};
-  std::vector<SharedGroupingCore> shared_grouping_cores_;
   std::shared_ptr<feedback::CeFeedbackCache> ce_feedback_ =
       std::make_shared<feedback::CeFeedbackCache>(512);
   std::optional<txn_id_t> ce_feedback_abort_hook_txn_;
@@ -377,7 +368,7 @@ class SqlEngine {
                     e.plan_cache_fingerprint_, e.plan_cache_parameters_,
                     e.plan_cache_source_sql_, e.plan_cache_exact_only_,
                     e.fused_sibling_aggregates_, e.cte_restriction_pushdowns_,
-                    e.inner_prefix_pullups_, e.cte_materialization_attempts_);
+                    e.inner_prefix_pullups_);
   }
 
   // Saves/restores per-statement metadata across nested Prepare; ORs fold flag.
@@ -387,7 +378,7 @@ class SqlEngine {
                    std::vector<std::string>, std::vector<ValueType>,
                    std::vector<Column>, std::string, std::optional<size_t>,
                    bool, std::string, std::vector<Value>, std::string_view,
-                   bool, size_t, size_t, size_t, size_t>;
+                   bool, size_t, size_t, size_t>;
     explicit NestedPrepareState(SqlEngine& engine)
         : e_(engine),
           saved_(TieStmtState(engine)),

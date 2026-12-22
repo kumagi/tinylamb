@@ -810,14 +810,14 @@ StatusOr<QueryResult> ExecutePreparedQuery(
     string_view trace_sql, string* last_error,
     optional<StatementType>* last_type, vector<string>* names,
     vector<VT>* types, vector<Column>* cols, size_t* fused, size_t* cte_push,
-    size_t* inner_pull, size_t* cte_mat, PrepareFn&& prepare_fn) {
+    size_t* inner_pull, PrepareFn&& prepare_fn) {
   static const bool kTraceFuzzSql =
       pl::GetEnv("TINYLAMB_FUZZ_TRACE_SQL") != nullptr;
   if (kTraceFuzzSql) {
     std::cerr << "[fuzz-sql] " << trace_sql << "\n" << std::flush;
   }
   ++tls_sql_execution_count;
-  *fused = *cte_push = *inner_pull = *cte_mat = 0;
+  *fused = *cte_push = *inner_pull = 0;
   const auto started = NowIf(PipelineExecutor::ThreadRuntimeProfiling());
   try {
     StatusOr<Executor> prepared = prepare_fn();
@@ -1327,7 +1327,7 @@ StatusOr<QueryResult> SqlEngine::Execute(TxnCtx& ctx, string_view sql) {
       sql, &last_error_, &last_statement_type_, &result_column_names_,
       &result_column_types_, &result_columns_, &fused_sibling_aggregates_,
       &cte_restriction_pushdowns_, &inner_prefix_pullups_,
-      &cte_materialization_attempts_, [&]() { return Prepare(ctx, sql); });
+      [&]() { return Prepare(ctx, sql); });
 }
 
 namespace {
@@ -1854,7 +1854,7 @@ StatusOr<QueryResult> SqlEngine::ExecuteParameterized(
       sql_with_dollar_params, &last_error_, &last_statement_type_,
       &result_column_names_, &result_column_types_, &result_columns_,
       &fused_sibling_aggregates_, &cte_restriction_pushdowns_,
-      &inner_prefix_pullups_, &cte_materialization_attempts_, [&]() {
+      &inner_prefix_pullups_, [&]() {
         return PrepareParameterized(ctx, sql_with_dollar_params, parameters);
       });
 }
@@ -2982,7 +2982,6 @@ Status RewriteQueryData(QueryData* q, TxnCtx& ctx, string* last_error) {
   } else if (st == Status::kNotExists && last_error->empty()) {
     for (const string& rel : q->from_) {
       if (q->derived_plans_.contains(rel) ||
-          q->lifted_ctes_.cells.contains(rel) ||
           q->lifted_ctes_.recursive.contains(rel)) {
         continue;
       }
@@ -3042,10 +3041,6 @@ const Schema* ResolveSourceSchema(
     }
   }
   if (lifted != nullptr) {
-    if (auto it = lifted->cells.find(source.table);
-        it != lifted->cells.end() && it->second) {
-      return &it->second->schema;
-    }
     if (auto it = lifted->recursive.find(source.table);
         it != lifted->recursive.end()) {
       return &it->second.output_schema;
@@ -4412,12 +4407,9 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
                    last_query_is_literal_constant_, result_column_names_,
                    result_column_types_, result_columns_);
   last_dml_has_returning_ = false;
-  // Sibling aggregates may share their physical input during planning only.
-  ScopeExit release_cores([this] { shared_grouping_cores_.clear(); });
   fused_sibling_aggregates_ = 0;
   cte_restriction_pushdowns_ = 0;
   inner_prefix_pullups_ = 0;
-  cte_materialization_attempts_ = 0;
   if (begin_timer) {
     ctx.txn_.BeginStatementTimer();
   }
@@ -5432,67 +5424,6 @@ SearchReuse SearchReuseFor(const Plan& plan, string_view source_sql) {
                                                     : SearchReuse::kNever;
 }
 
-// Fingerprint of the grouped FROM+WHERE core, excluding the projection.
-// Empty means "do not share" (lifted CTE rows are data, not a plan key).
-string GroupingCoreFingerprint(const QueryData& core) {
-  if (!core.lifted_ctes_.cells.empty() ||
-      !core.lifted_ctes_.recursive.empty() || !core.derived_plans_.empty() ||
-      !core.order_expressions_.empty()) {
-    return {};
-  }
-  std::ostringstream out;
-  out << "pos=" << core.require_row_position_ << '\n';
-  for (const string& r : core.from_) {
-    out << r << '\n';
-  }
-  vector<pair<string, string>> aliases(core.aliases_.begin(),
-                                       core.aliases_.end());
-  rg::sort(aliases);
-  for (const auto& [a, t] : aliases) {
-    out << a << '=' << t << '\n';
-  }
-  out << (core.where_ ? core.where_->ToString() : "") << '\n';
-  if (core.qualify_) {
-    out << core.qualify_->ToString() << '\n';
-  }
-  for (const auto& e : core.outer_joins_) {
-    out << e.right_index << ',' << static_cast<int>(e.join_kind) << ','
-        << (e.on_condition ? e.on_condition->ToString() : "") << '\n';
-  }
-  return out.str();
-}
-
-bool SchemaHasColumn(const Schema& schema, const CN& name) {
-  if (name.name.empty() || name.name == "*") {
-    return true;
-  }
-  int bare_matches = 0;
-  for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-    const CN& c = schema.GetColumn(i).Name();
-    if (!name.schema.empty()) {
-      if (EqCi(c.schema, name.schema) && EqCi(c.name, name.name)) {
-        return true;
-      }
-    } else if (EqCi(c.name, name.name)) {
-      ++bare_matches;
-    }
-  }
-  return name.schema.empty() && bare_matches == 1;
-}
-
-bool GroupingCoreCovers(const Schema& schema, const vector<NamedExpr>& select) {
-  if (schema.ColumnCount() == 0 || select.empty()) {
-    return false;
-  }
-  return rg::all_of(select, [&](const NamedExpr& item) {
-    if (!item.expression || item.expression->Type() == TT::kConstantValue) {
-      return true;
-    }
-    return item.expression->Type() == TT::kColumnValue &&
-           SchemaHasColumn(schema, AsCol(item.expression));
-  });
-}
-
 bool IsUniqueNotNullKey(const Column& col) {
   const Constraint::ConstraintType ctype = col.GetConstraint().ctype;
   return ctype == Constraint::kPrimaryKey ||
@@ -6093,17 +6024,6 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   }
   auto statement = make_shared<SelStmt>(select);
   vector<Column> output_columns = MakeNullColumns(result_column_names_);
-  const string core_fingerprint = GroupingCoreFingerprint(core);
-  Plan shared_core;
-  if (!core_fingerprint.empty()) {
-    for (const SharedGroupingCore& cached : shared_grouping_cores_) {
-      if (cached.fingerprint == core_fingerprint &&
-          GroupingCoreCovers(cached.plan->GetSchema(), core.select_)) {
-        shared_core = cached.plan;
-        break;
-      }
-    }
-  }
   const bool grouped_pipeline_enabled = !GroupedPipelineDisabled();
   const optional<size_t> finite_limit = FiniteLimit(select);
   const uint64_t core_fill_catalog_id =
@@ -6135,19 +6055,10 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
   optional<StatusOr<Plan>> cached_core_plan;
   const auto optimize_core_once = [&]() -> const StatusOr<Plan>& {
     if (!cached_core_plan.has_value()) {
-      StatusOr<Plan> res =
-          shared_core ? StatusOr<Plan>(shared_core)
-                      : Optimizer::Optimize(core, ctx, core_opt_options);
+      StatusOr<Plan> res = Optimizer::Optimize(core, ctx, core_opt_options);
       if (!res.HasValue()) {
         WarnOnUnexpectedOptimizerFailure(res.GetStatus(),
                                          "Optimizer::Optimize");
-      } else {
-        if (!shared_core && !core_fingerprint.empty() &&
-            shared_grouping_cores_.size() < 8 &&
-            GroupingCoreCovers(res.Value()->GetSchema(), core.select_)) {
-          shared_grouping_cores_.push_back(SharedGroupingCore{
-              .fingerprint = core_fingerprint, .plan = res.Value()});
-        }
       }
       cached_core_plan.emplace(std::move(res));
     }
@@ -6443,8 +6354,8 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     if (!plan_cache_fingerprint_.empty() && !dml_fold_applied_ &&
         allow_snapshot_proof_scans_ && database_ != nullptr &&
         IsCatalogClean(ctx, *database_) && !HasSessionLocalDefinitions() &&
-        inherited_shared_ctes_.empty() && core.lifted_ctes_.cells.empty() &&
-        core.lifted_ctes_.recursive.empty() && !select.ForUpdate() &&
+        inherited_shared_ctes_.empty() && core.lifted_ctes_.recursive.empty() &&
+        !select.ForUpdate() &&
         (select.WithQueries().empty() || !has_post_core_subquery(select)) &&
         plan != nullptr && !capture_pipeline_explain_ &&
         reuse != SearchReuse::kNever && !plan->OrderIsMeasured() &&
@@ -10400,9 +10311,8 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       }
     }
   } shared_cte_guard{&inherited_shared_ctes_, {}, false};
-  if (!sel.WithQueries().empty() && !lifted.fully_covered &&
-      lifted.cells.empty() && !HasSetOps(sel) && !has_table_sample &&
-      !for_update && database_ != nullptr) {
+  if (!sel.WithQueries().empty() && !lifted.fully_covered && !HasSetOps(sel) &&
+      !has_table_sample && !for_update && database_ != nullptr) {
     bool can_lazy_share = true;
     unordered_set<string> cte_names;
     vector<string> ordered_names;
@@ -12005,10 +11915,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           matched_relation = true;
           expanded.push_back(item);
           continue;
-        } else if (const auto cell = lifted.cells.find(relation);
-                   cell != lifted.cells.end() && cell->second) {
-          src_schema = &cell->second->schema;
-          is_leaf = true;
         } else if (const auto rec = lifted.recursive.find(relation);
                    rec != lifted.recursive.end()) {
           src_schema = &rec->second.output_schema;
@@ -12440,7 +12346,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       !rd::HasWindowFunctions(sel) && !query.from_.empty() &&
       query.samples_.empty() && query.outer_joins_.empty() &&
       query.join_tree_ == nullptr && query.derived_plans_.empty() &&
-      query.lifted_ctes_.cells.empty() &&
       query.lifted_ctes_.recursive.empty() &&
       rg::all_of(sel.Sources(), [](const SelSrc& s) {
         return !s.table.empty() && !s.query && !s.unnest && !s.is_lateral &&
@@ -12498,8 +12403,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       !derived_plan_out && !plan_cache_fingerprint_.empty() &&
       reuse != SearchReuse::kNever && !plan->OrderIsMeasured() &&
       !plan->DependsOnClusteredOrder() && !plan->DependsOnSnapshotProof() &&
-      inherited_shared_ctes_.empty() && query.lifted_ctes_.cells.empty() &&
-      query.lifted_ctes_.recursive.empty() &&
+      inherited_shared_ctes_.empty() && query.lifted_ctes_.recursive.empty() &&
       (!exact_only_select_cache ||
        (!dml_fold_applied_ && allow_snapshot_proof_scans_ &&
         distinct_on_exprs.empty() && !wrap_as_struct &&

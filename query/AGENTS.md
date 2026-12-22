@@ -41,7 +41,7 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
   EXPLAIN never participates; non-templatable SQL with literals is parsed
   verbatim, while literal-free SELECTs may replay audited immutable artifacts
   from the compiled-plan cache. Plans based on measured
-  clustered order (`AnyResolvedTableHasClusteredOrder`) must not be cached:
+  clustered order (`PlanBase::DependsOnClusteredOrder()`) must not be cached:
   row mutation can invalidate the order proof and any folded LIMIT/sort.
 - `../plan/query_data.{hpp,cpp}` — optimizer input, moved from `query/` into
   `plan/` (`tinylamb_executor`) in Wave 10. `join_reduction.*` simplifies joins.
