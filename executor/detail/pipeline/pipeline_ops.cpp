@@ -2077,9 +2077,40 @@ const JitInt64Kernels* BindSelectionKernel(LambSelectionKernel& binding,
                            std::move(lookup), std::move(compile));
 }
 
+[[nodiscard]] StageProgram BuildPlannedStage(
+    const LambScalar* filter, std::span<const LambScalar* const> projections,
+    std::span<const size_t> in_cols = {},
+    std::span<const size_t> out_slots = {},
+    std::span<const StageProgram::Passthrough> passthrough = {},
+    std::optional<Estimate<double>> filter_selectivity = std::nullopt) {
+  StageProgram sp =
+      StageProgram::Build(filter, projections, in_cols, out_slots, passthrough);
+  std::vector<const LambScalar*> frames;
+  frames.reserve((filter ? 1U : 0U) + projections.size());
+  if (filter) frames.push_back(filter);
+  frames.insert(frames.end(), projections.begin(), projections.end());
+  StagePlanOptions opts;
+  opts.filter_selectivity = filter_selectivity;
+  PlanStageRegions(sp, frames, opts);
+  return sp;
+}
+
+[[nodiscard]] StageProgram BuildSinglePlannedStage(
+    const LambProjectionStage::Item& item) {
+  std::vector<size_t> in_cols;
+  in_cols.reserve(item.inputs.size());
+  for (const size_t c : item.inputs) {
+    if (std::ranges::find(in_cols, c) == in_cols.end()) in_cols.push_back(c);
+  }
+  const LambScalar* prog = &item.program;
+  return BuildPlannedStage(
+      nullptr, std::span<const LambScalar* const>(&prog, 1), in_cols);
+}
+
 void CompileBoundStage(LambProjectionStage::Bound& bound,
                        const Schema& schema) {
   bound.kernel_decimals.clear();
+  const StageProgram sp = BuildSinglePlannedStage(bound.stage);
   if (HasNumericStageInput(bound.stage.program)) {
     std::vector<LambScalar::DecimalInput> decimals;
     const bool packed =
@@ -2088,15 +2119,16 @@ void CompileBoundStage(LambProjectionStage::Bound& bound,
     const LambScalar::DecimalInputs frames =
         packed ? LambScalar::DecimalInputs(&frame, 1)
                : LambScalar::DecimalInputs{};
-    bound.kernel =
-        JitInt64Kernels::CompileStage(bound.stage.program, nullptr, frames);
+    bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program, nullptr,
+                                                 frames, &sp);
     if (bound.kernel) {
       if (packed) bound.kernel_decimals = std::move(decimals);
       bound.decimal_kernels = std::make_shared<LambDecimalKernelCache>();
     }
     return;
   }
-  bound.kernel = JitInt64Kernels::CompileStage(bound.stage.program);
+  bound.kernel =
+      JitInt64Kernels::CompileStage(bound.stage.program, nullptr, {}, &sp);
 }
 
 }  // namespace
@@ -5758,24 +5790,6 @@ namespace {
   return Estimate<double>(std::clamp(ratio, 0.0, 1.0));
 }
 
-[[nodiscard]] StageProgram BuildPlannedStage(
-    const LambScalar* filter, std::span<const LambScalar* const> projections,
-    std::span<const size_t> in_cols = {},
-    std::span<const size_t> out_slots = {},
-    std::span<const StageProgram::Passthrough> passthrough = {},
-    std::optional<Estimate<double>> filter_selectivity = std::nullopt) {
-  StageProgram sp =
-      StageProgram::Build(filter, projections, in_cols, out_slots, passthrough);
-  std::vector<const LambScalar*> frames;
-  frames.reserve((filter ? 1U : 0U) + projections.size());
-  if (filter) frames.push_back(filter);
-  frames.insert(frames.end(), projections.begin(), projections.end());
-  StagePlanOptions opts;
-  opts.filter_selectivity = filter_selectivity;
-  PlanStageRegions(sp, frames, opts);
-  return sp;
-}
-
 }  // namespace
 
 // The ABI stores one word per lane. Write directly into the destination
@@ -6751,7 +6765,9 @@ StatusOr<ColumnVector> LambProjectionStage::Bound::Evaluate(
         const LambScalar::DecimalInputs frames =
             decimals.empty() ? LambScalar::DecimalInputs{}
                              : LambScalar::DecimalInputs(&frame, 1);
-        return JitInt64Kernels::CompileStage(stage.program, nullptr, frames);
+        const StageProgram sp = BuildSinglePlannedStage(stage);
+        return JitInt64Kernels::CompileStage(stage.program, nullptr, frames,
+                                             &sp);
       };
       if (decimal_kernels) {
         active = decimal_kernels->GetOrCompile(decimals, compile);

@@ -1,9 +1,12 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "executor/detail/batch_expression.hpp"
 
+#include <algorithm>
 #include <cstdint>
+#include <vector>
 
 #include "common/platform/process.hpp"
+#include "expression/stage_opt.hpp"
 
 namespace tinylamb {
 
@@ -86,22 +89,37 @@ StatusOr<ColumnVector> BatchExpression::Evaluate(const DataChunk& input,
         stage->decimal_kernels = std::make_shared<LambDecimalKernelCache>();
       return true;
     };
+    auto build_stage_program = [&]() {
+      std::vector<size_t> in_cols;
+      in_cols.reserve(stage->stage.inputs.size());
+      for (const size_t c : stage->stage.inputs) {
+        if (std::ranges::find(in_cols, c) == in_cols.end())
+          in_cols.push_back(c);
+      }
+      const LambScalar* prog = &stage->stage.program;
+      const std::span<const LambScalar* const> projs(&prog, 1);
+      StageProgram sp = StageProgram::Build(nullptr, projs, in_cols);
+      PlanStageRegions(sp, projs);
+      return sp;
+    };
     if (rows_seen_ >= threshold ||
         (rows_seen_ >= early_threshold && input.Size() >= kDefaultVectorSize)) {
       attempted_ = true;
       if (stage) {
+        const StageProgram sp = build_stage_program();
         (void)bind_stage([&](LambScalar::DecimalInputs frames) {
           return JitInt64Kernels::CompileStage(stage->stage.program, nullptr,
-                                               frames);
+                                               frames, &sp);
         });
       }
     } else if (stage && !input.Empty() && threshold != SIZE_MAX &&
                !cache_checked_) {
       cache_checked_ = true;
       if (!platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+        const StageProgram sp = build_stage_program();
         if (bind_stage([&](LambScalar::DecimalInputs frames) {
               return JitInt64Kernels::LookupStage(stage->stage.program, nullptr,
-                                                  frames);
+                                                  frames, &sp);
             })) {
           attempted_ = true;
         }
