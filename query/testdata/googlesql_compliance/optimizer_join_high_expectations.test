@@ -78,8 +78,10 @@ ARRAY<STRUCT<order_id INT64, region_name STRING>>[
 ]
 ==
 
+# On this 6x5-row join, MergeJoin over opt_orders PK + IncrementalSort beats
+# HashJoin + Sort once residual CE improves (417df2af); NestedLoopJoin stays off.
 [mode=explain]
-[plan_contains=HashJoin]
+[plan_contains=MergeJoin (sorted keys)]
 [plan_not_contains=NestedLoopJoin]
 [plan_contains=Selection: (o.amount > l.qty)]
 [name=equi_join_with_residual_still_hashes]

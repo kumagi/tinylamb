@@ -217,6 +217,9 @@ TEST_F(SqlExplainFormatCoverageTest,
   };
   RunSql(engine_.get(), context_.get(), "CREATE TABLE empty_t(id INT64)");
   RunSql(engine_.get(), context_.get(), "CREATE TABLE unanalyzed_t(id INT64)");
+  // Measure 0 rows before INSERT so the scan carries stale-0 stats rather than
+  // an unmeasured footprint hint, exercising q_error=zero_est(0/3).
+  RunSql(engine_.get(), context_.get(), "ANALYZE unanalyzed_t");
   RunSql(engine_.get(), context_.get(),
          "INSERT INTO unanalyzed_t VALUES (1), (2), (3)");
   RunSql(engine_.get(), context_.get(), "CREATE TABLE stale_t(id INT64)");

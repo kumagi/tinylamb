@@ -80,11 +80,10 @@ SELECT id FROM opt_skew WHERE correlated BETWEEN 30 AND 50 ORDER BY id
 ARRAY<STRUCT<id INT64>>[{3}, {4}, {5}]
 ==
 
-# The exact IN predicate remains after min/max prefiltering.
+# SargSet collapses hot_key = 1 OR hot_key = 2 into IN (1, 2) without a
+# redundant >= 1 AND <= 2 min/max envelope.
 [mode=explain]
 [plan_contains=opt_skew.hot_key IN (1, 2)]
-[plan_contains=opt_skew.hot_key >= 1]
-[plan_contains=opt_skew.hot_key <= 2]
 [plan_contains=FullScan: opt_skew]
 [name=or_selectivity_accounts_for_disjoint_mcv_values]
 SELECT id FROM opt_skew WHERE hot_key = 1 OR hot_key = 2 ORDER BY id

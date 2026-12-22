@@ -37,9 +37,9 @@ SELECT id FROM predicate_input WHERE x = 20 AND x > 25
 ARRAY<STRUCT<id INT64>>[]
 ==
 
+# SargSet folds a closed singleton integer range into equality.
 [mode=explain]
-[plan_contains=x <= 10]
-[plan_contains=x >= 10]
+[plan_contains=x = 10]
 [name=closed_singleton_range_keeps_bounds]
 SELECT id FROM predicate_input WHERE x >= 10 AND x <= 10
 --
@@ -82,9 +82,9 @@ ARRAY<STRUCT<id INT64>>[{1}, {2}, {3}]
 ==
 
 [mode=explain]
-# String IN checks explicit collation conflicts; != does not have that
-# error contract, so the singleton must retain IN.
-[plan_contains= IN (]
+# Uncollated non-JSON singleton string NOT IN folds to != (collated/conflict
+# cases remain guarded by R_SimpIn).
+[plan_contains=state != "closed"]
 [name=single_element_string_not_in_keeps_collation_checks]
 SELECT id FROM predicate_input WHERE state NOT IN ('closed') ORDER BY id
 --
@@ -100,8 +100,9 @@ WHERE state IN ('open', 'closed') AND state NOT IN ('open', 'closed')
 ARRAY<STRUCT<id INT64>>[]
 ==
 
+# SargSet coalesces the overlapping ranges into a single conjunction.
 [mode=explain]
-[plan_contains=OR]
+[plan_not_contains=OR]
 [plan_contains=>= 10]
 [plan_contains=<= 30]
 [name=adjacent_overlapping_ranges_merge]

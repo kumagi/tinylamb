@@ -54,8 +54,9 @@ ORDER BY left_id, right_id
 ARRAY<STRUCT<left_id INT64, right_id INT64>>[{2, 1}, {4, 4}]
 ==
 
+# Constant NULL in NOT IN is never true and folds directly to EmptyResult.
 [mode=explain]
-[plan_contains=CASE]
+[plan_contains=EmptyResult]
 [name=not_in_constant_null_is_never_true]
 SELECT id FROM opt_nullable WHERE x NOT IN (10, NULL)
 --

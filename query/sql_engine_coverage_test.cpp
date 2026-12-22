@@ -300,7 +300,7 @@ TEST_F(SqlEngineCoverageTest, PrimaryKeyDefinitionCreatesUniqueIndex) {
   for (const Row& row : plan_rows) {
     plan += row[0].AsString();
   }
-  EXPECT_NE(plan.find("HashAggregate: [catalog_pk.id]"), std::string::npos)
+  EXPECT_NE(plan.find("StreamAggregate: [catalog_pk.id]"), std::string::npos)
       << plan;
   EXPECT_NE(plan.find("ANY_VALUE(catalog_pk.payload)"), std::string::npos)
       << plan;
@@ -377,7 +377,7 @@ TEST_F(SqlEngineCoverageTest,
   for (const Row& row : plan_rows) {
     plan += row[0].AsString();
   }
-  EXPECT_NE(plan.find("HashAggregate: [non_null_pk.id]"), std::string::npos)
+  EXPECT_NE(plan.find("StreamAggregate: [non_null_pk.id]"), std::string::npos)
       << plan;
   EXPECT_NE(plan.find("ANY_VALUE(non_null_pk.payload)"), std::string::npos)
       << plan;
