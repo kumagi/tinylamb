@@ -66,19 +66,17 @@ if (children.size() == 1) {
 
 ## 実装の詳細
 
-コストおよび推定行数の算出は以下のとおりです。
+> 注記: Phase 2 `p2/plan-ce-derived` で `ApplyPlan::RowsPerOuterRowEstimate` は廃止され、`ApplyPlan::EstimateOutputRows(outer_rows, kind, inner_rows, inner_measured, ...)` へ置き換えられました。
+
+コストおよび推定行数の算出は以下のとおりです（現行 `plan/implementation_rules.cpp` 準拠）。
 
 ```cpp
-const double rows = children[0].estimated_rows *
-                    ApplyPlan::RowsPerOuterRowEstimate(kind);
-return std::vector<PlanAlternative>{
-    PlanAlternative{.plan = std::move(plan),
-                    .local_cost = children[0].estimated_rows * 2.0,
-                    .estimated_rows = rows}};
+const double out_rows = ToD(ApplyPlan::EstimateOutputRows(
+    RowEstimate(r), k, inner_rows, inner_measured,
+    /*inner_known_empty=*/...));
 ```
 
-- **局所コスト**: `children[0].estimated_rows * 2.0`。外側の 1 行ごとに内側の実行を開始する基本オーバーヘッドを定式化しています。
-- **推定出力行数**: `children[0].estimated_rows * ApplyPlan::RowsPerOuterRowEstimate(kind)`。SEMI/ANTI は外側行ごとに最大 1 行、その他は保守的に 10 行を見積もります。
+- **推定出力行数**: `ApplyPlan::EstimateOutputRows` が `outer_rows`・結合種別 `kind`・内側推定行数 `inner_rows`・実測有無 `inner_measured` から算出します（`SEMI`/`ANTI` は `[1, outer_rows]` に収まる 0.5 係数、空の内側が既知なら `SEMI` は 0 / `ANTI` は `outer_rows`）。
 
 1 子形の `ApplyPlan` は、実行時において `ApplyPlan::EmitExecutor` により `SelectStatement` からサブパイプラインを起動します。この際、外側の同一パラメータに対するサブクエリ評価結果をキャッシュする相関キャッシュ機構が働き、冗長な再計算を防止します。
 
