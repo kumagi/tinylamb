@@ -128,7 +128,7 @@ inline bool GroupHasLimitWithDifferentChild(const Memo& memo,
 // Shared memo shape for the TopN-over-1:1-join tests: fact(dim_id) JOIN
 // dim(id) with TopN(fact.id, 5) directly above the join (i.e. the state
 // after topn_push_through_projection). The caller decides the proof:
-// - fk=true: fact.dim_id carries Constraint::kForeign -> "dim".
+// - fk=true: fact.dim_id carries an enforced TableForeignKey -> "dim".
 // - mark=true: memo.MarkProvenOneToOne("fact", "dim") (snapshot path).
 // dim.id is always PRIMARY KEY so the <=1-match side is proven.
 struct TopNProvenJoinFixture {
@@ -143,16 +143,29 @@ struct TopNProvenJoinFixture {
                         bool other_side_filter = false) {
     std::vector<Column> fact_columns = {
         Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
-        Column("dim_id", ValueType::kInt64,
-               fk ? Constraint(Constraint::kForeign,
-                               Value(std::move(fk_reference)))
-                  : Constraint(Constraint::kNothing)),
+        Column("dim_id", ValueType::kInt64),
         Column("payload", ValueType::kInt64)};
     const Schema fact_schema("fact", std::move(fact_columns));
     const Schema dim_schema("dim", {Column("id", ValueType::kInt64,
                                            Constraint(Constraint::kPrimaryKey)),
                                     Column("val", ValueType::kInt64)});
     memo.SetTableSchemas({{"fact", fact_schema}, {"dim", dim_schema}});
+    if (fk) {
+      std::string parent_tbl = fk_reference;
+      std::string parent_col = "id";
+      if (const size_t lp = fk_reference.find('(');
+          lp != std::string::npos && fk_reference.back() == ')') {
+        parent_tbl = fk_reference.substr(0, lp);
+        parent_col = fk_reference.substr(lp + 1, fk_reference.size() - lp - 2);
+      }
+      memo.SetTableForeignKeys(
+          {{"fact",
+            {TableForeignKey{.name = "",
+                             .child_columns = {"dim_id"},
+                             .parent_table = std::move(parent_tbl),
+                             .parent_columns = {std::move(parent_col)},
+                             .enforced = true}}}});
+    }
     (void)memo.Build({"fact", "dim"});
     if (mark) {
       memo.MarkProvenOneToOne("fact", "dim");

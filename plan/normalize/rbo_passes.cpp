@@ -2986,31 +2986,48 @@ bool IsProvenOneToOneSide(const Memo& m, PropCache& props,
   if (o_phys.empty()) {
     return false;
   }
-  const Schema* psc = pnode.expr.output_schema.ColumnCount() > 0
-                          ? &pnode.expr.output_schema
-                          : nullptr;
-  if (psc == nullptr &&
-      rd::OneOf(pnode.expr.operation, LO::kScan, LO::kSelection)) {
-    if (const auto it = m.GetTableSchemas().find(prel);
-        it != m.GetTableSchemas().end()) {
-      psc = &it->second;
-    }
+  if (conjs.size() != 1) {
+    return false;
   }
-  if (psc == nullptr || conjs.size() != 1) {
+  // Base-table FK metadata holds only while column values come directly from
+  // `prel`'s scan; stop before any operator that can redefine or synthesize
+  // columns (e.g. kProjection, kAggregation, kWindow, kUnnest).
+  const LogicalNode* base = &pnode;
+  while (rd::OneOf(base->expr.operation, LO::kSelection, LO::kSort,
+                   LO::kDistinct) &&
+         base->kids.size() == 1 && base->kids[0] != nullptr) {
+    base = base->kids[0].get();
+  }
+  if (base->expr.operation != LO::kScan || base->relations.size() != 1 ||
+      base->relations[0] != prel) {
+    return false;
+  }
+  const auto fk_it = m.GetTableForeignKeys().find(prel);
+  if (fk_it == m.GetTableForeignKeys().end()) {
     return false;
   }
   const LP& plp = props.Get(pnode);
-  for (size_t i = 0; i < psc->ColumnCount(); ++i) {
-    const Column& col = psc->GetColumn(i);
-    Str rt;
-    StrVec rcs;
-    if ((pcols.contains(col.Name().ToString()) ||
-         pcols.contains(col.Name().name)) &&
-        col.GetConstraint().ctype == Constraint::kForeign &&
-        ParseForeignKeyReference(col.GetConstraint(), &rt, &rcs) &&
-        rt == o_phys && rcs.size() == 1 && ocols.contains(rcs[0])) {
-      return plp.IsNotNull(col.Name().ToString()) ||
-             plp.IsNotNull(col.Name().name);
+  for (const TableForeignKey& fk : fk_it->second) {
+    if (!fk.enforced || fk.child_columns.size() != 1 ||
+        fk.parent_columns.size() != 1 ||
+        !IdentifierEquals(fk.parent_table, o_phys)) {
+      continue;
+    }
+    const Str& ccol = fk.child_columns[0];
+    const Str& pcol = fk.parent_columns[0];
+    const bool child_matches = pcols.contains(ccol) ||
+                               pcols.contains(prel + "." + ccol) ||
+                               rg::any_of(pcols, [&](const Str& pc) {
+                                 return IdentifierEquals(pc, ccol) ||
+                                        IdentifierEquals(pc, prel + "." + ccol);
+                               });
+    const bool parent_matches =
+        ocols.contains(pcol) || rg::any_of(ocols, [&](const Str& oc) {
+          return IdentifierEquals(oc, pcol);
+        });
+    if (child_matches && parent_matches &&
+        (plp.IsNotNull(prel + "." + ccol) || plp.IsNotNull(ccol))) {
+      return true;
     }
   }
   return false;

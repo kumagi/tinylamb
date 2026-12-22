@@ -7067,15 +7067,19 @@ TEST(CascadesTest, Stage1bRboApplyAndCompositeFkRegressions) {
     Memo m;
     (void)m.Build({"p", "o"});
     m.SetTableSchemas({
-        {"p", Schema("p", {Column("a", ValueType::kInt64,
-                                  Constraint(Constraint::kForeign,
-                                             Value(std::string("o(x,y)")))),
+        {"p", Schema("p", {Column("a", ValueType::kInt64),
                            Column("b", ValueType::kInt64)})},
         {"o", Schema("o", {Column("x", ValueType::kInt64,
                                   Constraint(Constraint::kPrimaryKey)),
                            Column("y", ValueType::kInt64,
                                   Constraint(Constraint::kNotNull))})},
     });
+    m.SetTableForeignKeys({{"p",
+                            {TableForeignKey{.name = "",
+                                             .child_columns = {"a", "b"},
+                                             .parent_table = "o",
+                                             .parent_columns = {"x", "y"},
+                                             .enforced = true}}}});
     const GroupId gp = m.EnsureGroup({"p"});
     m.MergeScanFilter(gp, UnaryExpressionExp(ColumnValueExp("p.a"),
                                              UnaryOperation::kIsNotNull));
@@ -7097,6 +7101,67 @@ TEST(CascadesTest, Stage1bRboApplyAndCompositeFkRegressions) {
     const auto norm = normalize::NormalizeMemoRoot(m, topn);
     ASSERT_EQ(norm.GetStatus(), Status::kSuccess);
     EXPECT_FALSE(RboPassFired(norm.Value(), "push_limit_topn_through_join"));
+  }
+
+  // Item 6: NOT ENFORCED FK and computed kProjection (even under kSelection)
+  // must not inherit base-table FK proof for TopN pushdown through inner join.
+  for (const int mode : {0, 1, 2, 3}) {
+    Memo m;
+    (void)m.Build({"p", "o"});
+    const Schema p_sc("p", {Column("a", ValueType::kInt64,
+                                   Constraint(Constraint::kNotNull))});
+    const Schema o_sc("o", {Column("x", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))});
+    m.SetTableSchemas({{"p", p_sc}, {"o", o_sc}});
+    m.SetTableForeignKeys({{"p",
+                            {TableForeignKey{.name = "",
+                                             .child_columns = {"a"},
+                                             .parent_table = "o",
+                                             .parent_columns = {"x"},
+                                             .enforced = (mode != 1)}}}});
+    GroupId left = m.EnsureGroup({"p"});
+    if (mode == 2 || mode == 3) {
+      const GroupId pg = m.EnsureDerivedGroup({"p"}, "redef_proj");
+      const Expression shifted =
+          BinaryExpressionExp(ColumnValueExp("p.a"), BinaryOperation::kAdd,
+                              ConstantValueExp(Value(int64_t{1})));
+      m.AddExpression(pg, {.operation = LogicalOperator::kProjection,
+                           .children = {left},
+                           .target_list = {NamedExpression("a", shifted)},
+                           .output_schema = p_sc});
+      left = pg;
+    }
+    if (mode == 0 || mode == 3) {
+      const GroupId sg = m.EnsureDerivedGroup({"p"}, "sel_p");
+      m.AddExpression(sg,
+                      {.operation = LogicalOperator::kSelection,
+                       .children = {left},
+                       .predicate = BinaryExpressionExp(
+                           ColumnValueExp("p.a"), BinaryOperation::kGreaterThan,
+                           ConstantValueExp(Value(int64_t{0})))});
+      left = sg;
+    }
+    const GroupId go = m.EnsureGroup({"o"});
+    const GroupId jg = m.EnsureDerivedGroup({"p", "o"}, "fk_join");
+    m.AddExpression(jg, {.operation = LogicalOperator::kJoin,
+                         .children = {left, go},
+                         .predicate = col_eq("p.a", "o.x")});
+    const GroupId topn = m.EnsureDerivedGroup({"p", "o"}, "topn");
+    m.AddExpression(
+        topn, {.operation = LogicalOperator::kTopN,
+               .children = {jg},
+               .target_list = {NamedExpression("", ColumnValueExp("p.a"))},
+               .sort_ascending = {true},
+               .limit_count = 1});
+    normalize::RboOptions opts;
+    opts.disabled_passes = {"push_filter_to_scan", "push_filter_through_ops"};
+
+    const auto norm = normalize::NormalizeMemoRoot(m, topn, opts);
+
+    ASSERT_EQ(norm.GetStatus(), Status::kSuccess) << "mode=" << mode;
+    EXPECT_EQ(RboPassFired(norm.Value(), "push_limit_topn_through_join"),
+              mode == 0)
+        << "mode=" << mode;
   }
 
   // NB1: limit_push_through_sort must keep prior_limit_offset != 0 intact.

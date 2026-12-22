@@ -464,6 +464,9 @@ ComputeLogicalTreeProperties(const LogicalNode& root,
   if (!ctx_memo.GetTableUniqueKeys().empty()) {
     scratch.SetTableUniqueKeys(ctx_memo.GetTableUniqueKeys());
   }
+  if (!ctx_memo.GetTableForeignKeys().empty()) {
+    scratch.SetTableForeignKeys(ctx_memo.GetTableForeignKeys());
+  }
   std::unordered_map<const LogicalNode*, GId> node_to_gid;
   const std::unordered_map<std::string, size_t> empty_counts;
   size_t seq = 0;

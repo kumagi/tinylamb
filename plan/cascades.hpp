@@ -30,6 +30,7 @@
 #include "plan/join_order/cdc.hpp"
 #include "plan/join_order/dphyp.hpp"
 #include "plan/plan.hpp"
+#include "table/table.hpp"
 #include "type/column_name.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -429,6 +430,11 @@ class Memo {
     table_unique_keys_ = std::move(unique_keys);
     RefreshLogicalProperties();
   }
+  void SetTableForeignKeys(
+      std::unordered_map<std::string, std::vector<TableForeignKey>>
+          foreign_keys) {
+    table_foreign_keys_ = std::move(foreign_keys);
+  }
   [[nodiscard]] const std::unordered_map<std::string, Schema>& GetTableSchemas()
       const {
     return table_schemas_;
@@ -437,6 +443,11 @@ class Memo {
                                          std::vector<std::vector<std::string>>>&
   GetTableUniqueKeys() const {
     return table_unique_keys_;
+  }
+  [[nodiscard]] const std::unordered_map<std::string,
+                                         std::vector<TableForeignKey>>&
+  GetTableForeignKeys() const {
+    return table_foreign_keys_;
   }
   void SetRelationRows(std::unordered_map<std::string, double> rows) {
     relation_rows_ = std::move(rows);
@@ -564,6 +575,8 @@ class Memo {
   std::unordered_map<std::string, Schema> table_schemas_;
   std::unordered_map<std::string, std::vector<std::vector<std::string>>>
       table_unique_keys_;
+  std::unordered_map<std::string, std::vector<TableForeignKey>>
+      table_foreign_keys_;
   std::unordered_set<std::string> proven_one_to_one_;
   bool has_snapshot_proof_{false};
   std::unordered_map<std::string, double> relation_rows_;

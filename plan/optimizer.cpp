@@ -5329,9 +5329,13 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   // DOUBLE/DATE without restoring `rels.size() == 1` to `need_root_sel`.
   std::unordered_map<Str, Schema> schemas;
   std::unordered_map<Str, std::vector<std::vector<Str>>> unique_keys;
+  std::unordered_map<Str, std::vector<TableForeignKey>> foreign_keys;
   for (const auto& [rel, tbl] : rctx.tables) {
     const Schema& tsc = tbl->GetSchema();
     schemas.emplace(rel, tsc);
+    if (!tbl->EnforcedForeignKeys().empty()) {
+      foreign_keys.emplace(rel, tbl->EnforcedForeignKeys());
+    }
     std::vector<std::vector<Str>> ukeys;
     for (size_t ii = 0; ii < tbl->IndexCount(); ++ii) {
       const Index& idx = tbl->GetIndex(ii);
@@ -5554,6 +5558,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   }
   if (!unique_keys.empty()) {
     memo.SetTableUniqueKeys(std::move(unique_keys));
+  }
+  if (!foreign_keys.empty()) {
+    memo.SetTableForeignKeys(std::move(foreign_keys));
   }
   if (!is_outer && q.from_.size() >= 2) {
     if (auto cb = BuildDphypCardinalityCallback(memo, q.from_, conjs, rctx,
