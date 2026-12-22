@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_UPDATE_HPP
 #define TINYLAMB_UPDATE_HPP
 
+#include "executor/detail/check_constraint_codec.hpp"
 #include "executor_base.hpp"
 #include "foreign_key.hpp"
 
@@ -26,14 +27,16 @@ class Update : public ExecutorBase {
   Update(Transaction& txn, Table* target, Executor src,
          int64_t assert_rows_modified, bool enforce_primary_key,
          std::vector<ForeignKeyCheck> fk_checks = {},
-         std::vector<ReferencedByCheck> ref_checks = {})
+         std::vector<ReferencedByCheck> ref_checks = {},
+         std::vector<CheckConstraintCheck> check_constraints = {})
       : txn_(&txn),
         target_(target),
         src_(std::move(src)),
         assert_rows_modified_(assert_rows_modified),
         enforce_primary_key_(enforce_primary_key),
         fk_checks_(std::move(fk_checks)),
-        ref_checks_(std::move(ref_checks)) {}
+        ref_checks_(std::move(ref_checks)),
+        check_constraints_(std::move(check_constraints)) {}
 
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
@@ -48,6 +51,7 @@ class Update : public ExecutorBase {
   bool enforce_primary_key_{false};
   std::vector<ForeignKeyCheck> fk_checks_;
   std::vector<ReferencedByCheck> ref_checks_;
+  std::vector<CheckConstraintCheck> check_constraints_;
   bool finished_{false};
 };
 }  // namespace tinylamb

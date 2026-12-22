@@ -14,6 +14,7 @@
 #include "common/status_or.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/check_constraint_codec.hpp"
 #include "executor/executor_base.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/sql_engine.hpp"
@@ -661,6 +662,119 @@ TEST_F(ForeignKeyTest,
       });
   ASSERT_EQ(ignored_all.GetStatus(), Status::kSuccess);
   EXPECT_FALSE(ignored_all.Value().has_value());
+}
+
+TEST_F(ForeignKeyTest, CheckConstraintsEndToEndDdlDmlAndCorruptFailClosed) {
+  auto expect_check_fail = [&](const std::string& sql) {
+    const std::string err = ExpectThrow(engine_.get(), context_.get(), sql);
+    EXPECT_NE(err.find("CHECK constraint"), std::string::npos)
+        << sql << " :: " << err;
+  };
+
+  ExpectOk(engine_.get(), context_.get(),
+           "CREATE TABLE ck_t ("
+           "id INT64 PRIMARY KEY, "
+           "v INT64, "
+           "tag STRING, "
+           "CHECK (v > 0), "
+           "CONSTRAINT ck_tag CHECK (tag IN ('a', 'b') OR "
+           "CASE WHEN v = 42 THEN TRUE ELSE FALSE END), "
+           "CONSTRAINT ck_abs CHECK (ABS(v) <= CAST(100 AS INT64)), "
+           "CONSTRAINT ck_ne CHECK (v > 1000) NOT ENFORCED)");
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                        context_->GetTable("ck_t"));
+  EXPECT_EQ(tbl->EnforcedCheckConstraints().size(), 3U);
+
+  // TRUE and SQL UNKNOWN (NULL) pass; FALSE fails on INSERT.
+  ExpectOk(engine_.get(), context_.get(),
+           "INSERT INTO ck_t VALUES (1, 10, 'a'), (2, NULL, NULL), "
+           "(3, 42, 'z')");
+  expect_check_fail("INSERT INTO ck_t VALUES (4, 0, 'a')");
+  expect_check_fail("INSERT INTO ck_t VALUES (5, 10, 'z')");
+  expect_check_fail("INSERT INTO ck_t VALUES (6, 101, 'a')");
+
+  // UPDATE (including repeated cached-plan UPDATE) enforces CHECK.
+  ExpectOk(engine_.get(), context_.get(),
+           "UPDATE ck_t SET v = 20 WHERE id = 1");
+  expect_check_fail("UPDATE ck_t SET v = -5 WHERE id = 1");
+  ExpectOk(engine_.get(), context_.get(),
+           "UPDATE ck_t SET v = NULL WHERE id = 1");
+
+  // ON CONFLICT DO UPDATE enforces CHECK on the updated row.
+  expect_check_fail(
+      "INSERT INTO ck_t VALUES (2, 5, 'a') "
+      "ON CONFLICT (id) DO UPDATE SET v = -1");
+  ExpectOk(engine_.get(), context_.get(),
+           "INSERT INTO ck_t VALUES (2, 5, 'a') "
+           "ON CONFLICT (id) DO UPDATE SET v = 50");
+
+  // MERGE enforces CHECK on both UPDATE and INSERT actions.
+  expect_check_fail(
+      "MERGE ck_t t USING (SELECT 2 AS id, -9 AS v) s ON t.id = s.id "
+      "WHEN MATCHED THEN UPDATE SET v = s.v");
+  expect_check_fail(
+      "MERGE ck_t t USING (SELECT 99 AS id, 0 AS v) s ON t.id = s.id "
+      "WHEN NOT MATCHED THEN INSERT (id, v, tag) VALUES (s.id, s.v, 'a')");
+
+  // RENAME COLUMN preserves slot-encoded CHECK constraints; RENAME TABLE moves
+  // them.
+  ExpectOk(engine_.get(), context_.get(),
+           "ALTER TABLE ck_t RENAME COLUMN v TO val");
+  expect_check_fail("INSERT INTO ck_t VALUES (7, -2, 'a')");
+  ExpectOk(engine_.get(), context_.get(), "ALTER TABLE ck_t RENAME TO ck_t2");
+  expect_check_fail("INSERT INTO ck_t2 VALUES (7, -2, 'a')");
+  ExpectOk(engine_.get(), context_.get(),
+           "INSERT INTO ck_t2 VALUES (7, 7, 'b')");
+
+  // TEMP TABLE CHECK is enforced in-session and never persisted.
+  ExpectOk(engine_.get(), context_.get(),
+           "CREATE TEMP TABLE ck_tmp (x INT64, CHECK (x > 0))");
+  expect_check_fail("INSERT INTO ck_tmp VALUES (0)");
+  ExpectOk(engine_.get(), context_.get(), "INSERT INTO ck_tmp VALUES (1)");
+
+  // Subquery, volatile function, and unknown column are rejected at DDL time.
+  EXPECT_FALSE(ExpectThrow(engine_.get(), context_.get(),
+                           "CREATE TABLE ck_bad1 (x INT64, "
+                           "CHECK (x IN (SELECT 1)))")
+                   .empty());
+  EXPECT_FALSE(ExpectThrow(engine_.get(), context_.get(),
+                           "CREATE TABLE ck_bad2 (x INT64, CHECK (RAND() > 0))")
+                   .empty());
+  EXPECT_FALSE(ExpectThrow(engine_.get(), context_.get(),
+                           "CREATE TABLE ck_bad3 (x INT64, CHECK (nope > 0))")
+                   .empty());
+
+  // Close/Open round-trip persistence.
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  engine_.reset();
+  context_.reset();
+  database_.reset();
+  database_ = Database::Create(db_name_).MoveValue();
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  engine_ = std::make_unique<SqlEngine>(*database_);
+
+  expect_check_fail("INSERT INTO ck_t2 VALUES (8, -3, 'a')");
+  ExpectOk(engine_.get(), context_.get(),
+           "INSERT INTO ck_t2 VALUES (8, 8, 'a')");
+
+  // Corrupt expr_blob fails closed with kCorrupt.
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, reopened,
+                        context_->GetTable("ck_t2"));
+  EXPECT_EQ(DecodeCheckExpression("not-a-valid-blob", reopened->GetSchema())
+                .GetStatus(),
+            StatusCode::kCorrupt);
+  ASSERT_FALSE(reopened->EnforcedCheckConstraints().empty());
+  const std::string& valid_blob =
+      reopened->EnforcedCheckConstraints()[0].expr_blob;
+  EXPECT_EQ(DecodeCheckExpression(valid_blob + "x", reopened->GetSchema())
+                .GetStatus(),
+            StatusCode::kCorrupt);
+  EXPECT_EQ(DecodeCheckExpression(
+                std::string_view(valid_blob).substr(0, valid_blob.size() - 1),
+                reopened->GetSchema())
+                .GetStatus(),
+            StatusCode::kCorrupt);
 }
 
 }  // namespace tinylamb

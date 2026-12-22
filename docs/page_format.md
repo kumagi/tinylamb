@@ -411,3 +411,16 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   Legacy column-level `Constraint::kForeign` is retired (ADR-0011):
   `CreateTable` rejects it with `kInvalidArgument`, and catalog `Table`
   deserialization fails closed with `kCorrupt` if any column carries it.
+- **Table-level enforced `CHECK` constraints (`functions_` key
+  `__tinylamb_chk__:<lower_table>`, `TLCHKDF1`, `0x544C43484B444631`)**:
+  `magic` (`u64`), `count` (`u16`, `1..64`), per entry: `name` (`string`,
+  `<= 256` bytes), `expr_sql` (`string`, `1..8192` bytes), `expr_blob`
+  (`string`, `1..65536` bytes), `flags` (`u8`, reserved `0`; non-zero rejected
+  with `kCorrupt`). `expr_blob` encodes a deterministic, immutable,
+  subquery-free AST (`TLCHKAST`, `0x544C43484B415354`, version `u8 = 1`, depth
+  `<= 32`, nodes `<= 1024`) with column references stored as physical `slot_t`
+  so `ALTER TABLE RENAME COLUMN` preserves validity without rewriting blobs.
+  Guarded by `IsReservedFunctionsCatalogKey`; `TEMP` table constraints stay
+  strictly in memory. `NOT ENFORCED` `CHECK` constraints are validated at DDL
+  time as declarative-only and are not persisted or exposed. `Table` exposes
+  only `EnforcedCheckConstraints()` (`Proven`-safe).

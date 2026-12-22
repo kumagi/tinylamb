@@ -156,6 +156,12 @@ Status CheckAssertRows(bool has, int64_t expected, int64_t actual) {
 // Preserve storage/MVCC status codes (retryable conflicts, no-space).
 Status UpdateRowOrErr(Table* t, Transaction& txn, const RowPosition& pos,
                       const Row& row) {
+  if (!t->EnforcedCheckConstraints().empty()) {
+    ASSIGN_OR_RETURN(vector<CheckConstraintCheck>, checks,
+                     DecodeTableCheckConstraints(*t));
+    RETURN_IF_FAIL(EvaluateCheckConstraints(checks, row, t->GetSchema(),
+                                            t->GetSchema().Name()));
+  }
   Status st = t->Update(txn, pos, row).GetStatus();
   return st == kOk ? st
                    : StatusError(st.GetCode(), "update failed on table " +
@@ -2161,6 +2167,8 @@ struct DerivedTableInput {
 
   Status InsertInto(Table& table, Transaction& txn, bool skip_null, Str* err) {
     const Schema& sc = table.GetSchema();
+    ASSIGN_OR_RETURN(vector<CheckConstraintCheck>, checks,
+                     DecodeTableCheckConstraints(table));
     DataChunk batch;
     while (source->NextBatch(&batch)) {
       for (size_t r = 0; r < batch.Size(); ++r) {
@@ -2172,6 +2180,9 @@ struct DerivedTableInput {
             continue;
           if (Status st = CoerceColValue(col, &row[i], false, err); st != kOk)
             return st;
+        }
+        if (!checks.empty()) {
+          RETURN_IF_FAIL(EvaluateCheckConstraints(checks, row, sc, sc.Name()));
         }
         RETURN_IF_FAIL(table.Insert(txn, row).GetStatus());
         ++rows;
@@ -3116,16 +3127,18 @@ optional<Executor> ServeCompiledInsert(Txn& ctx, const CompiledPlan& compiled,
     rows.emplace_back(std::move(eval));
   }
   auto fks = ResolveForeignKeyChecks(ctx, *shape.table);
-  if (!fks) {
+  auto checks = DecodeTableCheckConstraints(*shape.table);
+  if (!fks || !checks) {
     return nullopt;
   }
   auto input = PipelineLowering::LowerToExecutor(
       make_shared<ValuesPlan>(shape.schema, std::move(rows)), ctx, {});
   if (!input.HasValue()) return nullopt;
-  return Executor(make_shared<Insert>(ctx.txn_, shape.table.get(),
-                                      input.MoveValue(),
-                                      InsertExecutionMode::kDefault, false,
-                                      vector<size_t>{}, -1, fks.MoveValue()));
+  return Executor(make_shared<Insert>(
+      ctx.txn_, shape.table.get(), input.MoveValue(),
+      InsertExecutionMode::kDefault, false, vector<size_t>{}, -1,
+      fks.MoveValue(), vector<RefFK>{}, OnConflictConfig{}, vector<NE>{},
+      checks.MoveValue()));
 }
 vector<Expr> InstallPlanSlots(const Plan& plan,
                               const vector<Value>& parameters) {
@@ -3753,6 +3766,8 @@ ExecOr SqlEngine::ExecuteMerge(
     }
   }
   ASSIGN_OR_RETURN(vector<FK>, fk_checks, ResolveForeignKeyChecks(ctx, *table));
+  ASSIGN_OR_RETURN(vector<CheckConstraintCheck>, check_checks,
+                   DecodeTableCheckConstraints(*table));
   vector<ForeignKeyCounts> fk_counts(fk_checks.size());
   auto seed_fks = [&](bool self_only) -> Status {
     for (size_t c = 0; c < fk_checks.size(); ++c) {
@@ -3825,6 +3840,10 @@ ExecOr SqlEngine::ExecuteMerge(
       }
     }
     for (auto& [pos, upd] : pending_upd) {
+      if (!check_checks.empty()) {
+        RETURN_IF_FAIL(
+            EvaluateCheckConstraints(check_checks, upd, schema, schema.Name()));
+      }
       RETURN_IF_FAIL(check_child_fks("MERGE UPDATE", upd, false));
       if (auto res = table->Update(ctx.txn_, pos, upd); !res) {
         return MergeOpError("MERGE UPDATE", schema.Name(), res.GetStatus());
@@ -3834,6 +3853,10 @@ ExecOr SqlEngine::ExecuteMerge(
     RETURN_IF_FAIL(seed_fks(true));
   }
   for (const Row& ins : pending_ins) {
+    if (!check_checks.empty()) {
+      RETURN_IF_FAIL(
+          EvaluateCheckConstraints(check_checks, ins, schema, schema.Name()));
+    }
     RETURN_IF_FAIL(check_child_fks("MERGE INSERT", ins, true));
     RETURN_IF_FAIL(table->Insert(ctx.txn_, ins).GetStatus());
     ++modified;
@@ -4022,6 +4045,34 @@ ExecOr SqlEngine::ExecuteCreateTable(
       }
     }
   }
+  vector<TableCheckConstraint> resolved_checks;
+  if (!create.CheckConstraints().empty()) {
+    const Schema preview_schema(create.TableName(), columns);
+    resolved_checks.reserve(create.CheckConstraints().size());
+    for (const CheckConstraintDef& ck : create.CheckConstraints()) {
+      if (ck.name.size() > 256 || ck.expr_sql.empty() ||
+          ck.expr_sql.size() > 8192) {
+        return FailInvCode(&last_error_, "invalid CHECK constraint on table " +
+                                             create.TableName());
+      }
+      StatusOr<Str> blob = EncodeCheckExpression(ck.expr, preview_schema);
+      if (!blob) {
+        last_error_ = Str(blob.GetStatus().GetMessage());
+        return blob.GetStatus();
+      }
+      if (ck.enforced) {
+        resolved_checks.push_back(TableCheckConstraint{
+            .name = ck.name,
+            .expr_sql = ck.expr_sql,
+            .expr_blob = blob.MoveValue(),
+        });
+      }
+    }
+    if (resolved_checks.size() > kMaxCheckConstraintsPerTable) {
+      return FailInvCode(&last_error_, "too many CHECK constraints on table " +
+                                           create.TableName());
+    }
+  }
   if (drop_existing) {
     RETURN_IF_FAIL(drop_target(true));
   }
@@ -4050,6 +4101,11 @@ ExecOr SqlEngine::ExecuteCreateTable(
       last_error_ = Str(st.GetMessage());
       return st;
     }
+  }
+  if (!resolved_checks.empty()) {
+    RETURN_IF_FAIL(
+        database_->SetTableCheckConstraints(ctx, target, resolved_checks));
+    table.SetEnforcedCheckConstraints(std::move(resolved_checks));
   }
   if (create.IsAsSelect()) {
     RETURN_IF_FAIL(input.InsertInto(table, ctx.txn_, true, &last_error_));
@@ -4412,6 +4468,8 @@ ExecOr SqlEngine::ExecuteInsert(
     }
   }
   ASSIGN_OR_RETURN(vector<FK>, fks, ResolveForeignKeyChecks(ctx, *table));
+  ASSIGN_OR_RETURN(vector<CheckConstraintCheck>, checks,
+                   DecodeTableCheckConstraints(*table));
   vector<RefFK> refs;
   if (In(exec_mode, InsertExecutionMode::kUpsert,
          InsertExecutionMode::kReplace) ||
@@ -4427,10 +4485,11 @@ ExecOr SqlEngine::ExecuteInsert(
             make_shared<ValuesPlan>(schema, std::move(rows)), ctx, {}));
     input = std::move(values);
   }
-  auto ins = make_shared<Insert>(
-      ctx.txn_, table.get(), std::move(input), exec_mode,
-      CompliancePrimaryKeyMode(), offsets, insert.AssertRowsModified(),
-      std::move(fks), std::move(refs), std::move(oc_cfg), std::move(returning));
+  auto ins = make_shared<Insert>(ctx.txn_, table.get(), std::move(input),
+                                 exec_mode, CompliancePrimaryKeyMode(), offsets,
+                                 insert.AssertRowsModified(), std::move(fks),
+                                 std::move(refs), std::move(oc_cfg),
+                                 std::move(returning), std::move(checks));
   if (last_dml_has_returning_) {
     last_dml_returning_insert_ = ins;
   }
@@ -4566,6 +4625,8 @@ ExecOr SqlEngine::ExecuteUpdate(
   ASSIGN_OR_RETURN(vector<FK>, fks, ResolveForeignKeyChecks(ctx, *table));
   ASSIGN_OR_RETURN(vector<RefFK>, refs,
                    ResolveReferencedByChecks(database_, ctx, *table));
+  ASSIGN_OR_RETURN(vector<CheckConstraintCheck>, checks,
+                   DecodeTableCheckConstraints(*table));
   CompiledPlanPtr cached;
   // A subquery carries a statement-local lexical environment.
   ASSIGN_OR_RETURN(
@@ -4579,9 +4640,9 @@ ExecOr SqlEngine::ExecuteUpdate(
                      plan_cache_parameters_, CompiledPlan::Kind::kUpdate,
                      &cached, &last_error_, BuildOptimizerOptions(),
                      ce_feedback_.get()));
-  Executor exec = make_shared<Update>(ctx.txn_, table.get(), std::move(src),
-                                      update.AssertRowsModified(), touches_pk,
-                                      std::move(fks), std::move(refs));
+  Executor exec = make_shared<Update>(
+      ctx.txn_, table.get(), std::move(src), update.AssertRowsModified(),
+      touches_pk, std::move(fks), std::move(refs), std::move(checks));
   return cached ? RetainCompiledPlan(std::move(exec), cached) : exec;
 }
 

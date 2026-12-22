@@ -14125,7 +14125,8 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
           auto fk = ResolveForeignKeyChecks(ctx, *compiled->table);
           auto ref =
               ResolveReferencedByChecks(database_, ctx, *compiled->table);
-          if (!fk.HasValue() || !ref.HasValue()) {
+          auto checks = DecodeTableCheckConstraints(*compiled->table);
+          if (!fk.HasValue() || !ref.HasValue() || !checks.HasValue()) {
             return nullopt;
           }
           auto input =
@@ -14133,7 +14134,7 @@ optional<Executor> SqlEngine::ServeFromPlanCache(
           if (!input.HasValue()) return nullopt;
           return finish_replay(make_shared<Update>(
               ctx.txn_, compiled->table.get(), input.MoveValue(), -1, false,
-              fk.MoveValue(), ref.MoveValue()));
+              fk.MoveValue(), ref.MoveValue(), checks.MoveValue()));
         });
       case CompiledPlan::Kind::kDelete:
         return replay(ST::kDelete, [&]() -> optional<Executor> {

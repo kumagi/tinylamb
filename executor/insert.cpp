@@ -579,6 +579,7 @@ class InsertRunner {
                const std::vector<size_t>& upsert_offsets_in,
                const OnConflictConfig& on_conflict_in,
                const std::vector<NamedExpression>& returning_projs_in,
+               const std::vector<CheckConstraintCheck>& check_constraints_in,
                std::vector<Row>& returning_rows_in)
       : target(target_in),
         txn(txn_in),
@@ -589,6 +590,7 @@ class InsertRunner {
         upsert_offsets(upsert_offsets_in),
         on_conflict(on_conflict_in),
         returning_projs(returning_projs_in),
+        check_constraints(check_constraints_in),
         returning_rows(returning_rows_in),
         mode(mode_in),
         enforce_pk(enforce_pk_in) {}
@@ -602,6 +604,7 @@ class InsertRunner {
   const std::vector<size_t>& upsert_offsets;
   const OnConflictConfig& on_conflict;
   const std::vector<NamedExpression>& returning_projs;
+  const std::vector<CheckConstraintCheck>& check_constraints;
   std::vector<Row>& returning_rows;
 
   QueryMemoryCharge pk_charge;
@@ -631,7 +634,11 @@ class InsertRunner {
     return IsSelfRef(target, target_name, other);
   }
 
-  Status CheckChild(const auto& row) const {
+  Status CheckChild(const Row& row) const {
+    if (!check_constraints.empty()) {
+      RETURN_IF_FAIL(EvaluateCheckConstraints(
+          check_constraints, row, target->GetSchema(), target_name));
+    }
     return CheckChildRowFk(target, target_name, fk_checks, fk_counts, row);
   }
 
@@ -1368,9 +1375,10 @@ class InsertRunner {
     } else {
       const bool allow_par = mode == InsertExecutionMode::kDefault &&
                              !has_on_conflict && !has_self_ref_fk &&
-                             returning_projs.empty();
+                             returning_projs.empty() &&
+                             check_constraints.empty();
       const bool par_fk =
-          !fk_checks.empty() &&
+          !fk_checks.empty() && check_constraints.empty() &&
           std::ranges::all_of(fk_counts, [](const ForeignKeyCounts& fc) {
             return fc.IsThreadSafeReadOnly();
           });
@@ -1412,7 +1420,8 @@ class InsertRunner {
               }
               part.end = i + 1;
               if (par_fk) {
-                part.last_fk = CheckChild(row);
+                part.last_fk = CheckChildRowFk(target, target_name, fk_checks,
+                                               fk_counts, row);
                 if (!part.last_fk.ok()) break;
               }
             }
@@ -1465,7 +1474,7 @@ bool Insert::Execute(Row* dst, RowPosition* rp) {
   InsertRunner runner(target_, txn_, src_.get(), mode_, enforce_primary_key_,
                       assert_rows_modified_, fk_checks_, ref_checks_,
                       upsert_offsets_, on_conflict_, returning_projections_,
-                      returning_rows_);
+                      check_constraints_, returning_rows_);
   if (const Status st = runner.Run(); st != Status::kSuccess) {
     if (runner.wrote_any) {
       txn_->MarkFailed();

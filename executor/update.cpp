@@ -154,6 +154,10 @@ bool Update::Execute(Row* dst, RowPosition* rp) {
             RETURN_IF_FAIL(col.ValidateAndCoerceValue(&updated_row.values_[c]));
           }
         }
+        if (!check_constraints_.empty()) {
+          RETURN_IF_FAIL(EvaluateCheckConstraints(
+              check_constraints_, updated_row, target_schema, target_name));
+        }
         RETURN_IF_FAIL(pending.PushBack(std::move(updated_row), pos));
       }
       RETURN_IF_FAIL(CheckTimeoutStep(*txn_, &pull_steps));

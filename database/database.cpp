@@ -1610,6 +1610,9 @@ std::string ExtStatKey(std::string_view name) {
 std::string ForeignKeyCatalogKey(std::string_view table_name) {
   return PrefixedLowerKey(Database::kForeignKeyPrefix, table_name);
 }
+std::string CheckConstraintCatalogKey(std::string_view table_name) {
+  return PrefixedLowerKey(Database::kCheckConstraintPrefix, table_name);
+}
 std::string TempExtStatMapKey(uint64_t scope, std::string_view name) {
   return std::to_string(scope) + ":" + AsciiToLower(name);
 }
@@ -1798,6 +1801,75 @@ StatusOr<std::vector<TableForeignKey>> DecodeForeignKeysV1(
     return out;
   } catch (...) {
     return StatusFromCurrentException("DecodeForeignKeysV1 failed");
+  }
+}
+
+constexpr size_t kMaxCheckConstraintNameBytes = 256;
+constexpr size_t kMaxCheckConstraintSqlBytes = 8192;
+
+StatusOr<std::string> EncodeCheckConstraintsV1(
+    const std::vector<TableCheckConstraint>& checks) {
+  if (checks.empty() || checks.size() > kMaxCheckConstraintsPerTable) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid table CHECK constraint count");
+  }
+  std::string out;
+  Encoder enc(out);
+  enc << kCheckConstraintDefMagicV1 << static_cast<slot_t>(checks.size());
+  for (const TableCheckConstraint& ck : checks) {
+    if (ck.name.size() > kMaxCheckConstraintNameBytes || ck.expr_sql.empty() ||
+        ck.expr_sql.size() > kMaxCheckConstraintSqlBytes ||
+        ck.expr_blob.empty() ||
+        ck.expr_blob.size() > kMaxCheckConstraintBlobBytes) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "invalid TLCHKDF1 CHECK constraint entry");
+    }
+    const uint8_t reserved_flags = 0;
+    enc << std::string_view(ck.name) << std::string_view(ck.expr_sql)
+        << std::string_view(ck.expr_blob) << reserved_flags;
+  }
+  RETURN_IF_FAIL(enc.GetStatus());
+  return out;
+}
+
+StatusOr<std::vector<TableCheckConstraint>> DecodeCheckConstraintsV1(
+    std::string_view encoded) {
+  try {
+    detail::StringViewBuffer buf(encoded);
+    std::istream ss(&buf);
+    Decoder dec(ss);
+    uint64_t magic = 0;
+    slot_t count = 0;
+    dec >> magic >> count;
+    if (ss.fail() || dec.Failed() || magic != kCheckConstraintDefMagicV1 ||
+        count == 0 || count > kMaxCheckConstraintsPerTable) {
+      return StatusError(StatusCode::kCorrupt,
+                         "corrupt TLCHKDF1 CHECK constraint header");
+    }
+    std::vector<TableCheckConstraint> out;
+    out.reserve(count);
+    for (slot_t i = 0; i < count; ++i) {
+      TableCheckConstraint ck;
+      uint8_t flags = 0;
+      dec >> ck.name >> ck.expr_sql >> ck.expr_blob >> flags;
+      if (ss.fail() || dec.Failed() ||
+          ck.name.size() > kMaxCheckConstraintNameBytes ||
+          ck.expr_sql.empty() ||
+          ck.expr_sql.size() > kMaxCheckConstraintSqlBytes ||
+          ck.expr_blob.empty() ||
+          ck.expr_blob.size() > kMaxCheckConstraintBlobBytes || flags != 0) {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt TLCHKDF1 CHECK constraint entry");
+      }
+      out.push_back(std::move(ck));
+    }
+    if (ss.fail() || dec.Failed() || !dec.AtEnd()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "TLCHKDF1 trailing or truncated bytes");
+    }
+    return out;
+  } catch (...) {
+    return StatusFromCurrentException("DecodeCheckConstraintsV1 failed");
   }
 }
 
@@ -2451,6 +2523,11 @@ Status Database::DropTable(TransactionContext& ctx,
         !st.ok()) {
       return fail_drop(st);
     }
+    if (const Status st = DeleteCheckConstraintsForTableLocked(
+            ctx, canonical, &any_destructive_mutation);
+        !st.ok()) {
+      return fail_drop(st);
+    }
     if (const Status cst = catalog_.Delete(ctx.txn_, canonical);
         cst != Status::kSuccess) {
       return fail_drop(cst);
@@ -2799,6 +2876,12 @@ Status Database::RenameTable(TransactionContext& ctx,
     return unwind_rename(st);
   }
   if (const Status st = RenameForeignKeysTableLocked(ctx, canonical, target);
+      !st.ok()) {
+    ctx.txn_.MarkFailed();
+    return unwind_rename(st);
+  }
+  if (const Status st =
+          RenameCheckConstraintsTableLocked(ctx, canonical, target);
       !st.ok()) {
     ctx.txn_.MarkFailed();
     return unwind_rename(st);
@@ -3432,6 +3515,7 @@ StatusOr<Table> Database::GetTable(TransactionContext& ctx,
   }
   RETURN_IF_FAIL(BindTableIncarnation(table));
   RETURN_IF_FAIL(LoadTableForeignKeys(ctx.txn_, &table));
+  RETURN_IF_FAIL(LoadTableCheckConstraints(ctx.txn_, &table));
   if (cache_eligible &&
       (table.IncarnationState() == nullptr ||
        table.IncarnationState()->IsLive()) &&
@@ -4807,6 +4891,179 @@ Status Database::RenameForeignKeysColumnLocked(TransactionContext& ctx,
             for (const auto& [k, v] : temp_prev) {
               temp_foreign_keys_.insert_or_assign(k, v);
             }
+          }
+        }));
+  }
+  return Status::kSuccess;
+}
+
+Status Database::LoadTableCheckConstraints(Transaction& txn,
+                                           Table* table) const {
+  if (table == nullptr) {
+    return Status::kSuccess;
+  }
+  const std::string canonical(table->GetSchema().Name());
+  if (IsTempTablePhysicalName(canonical)) {
+    const std::string lkey = AsciiToLower(canonical);
+    std::vector<TableCheckConstraint> loaded;
+    {
+      std::scoped_lock tlock(temp_meta_mu_);
+      if (auto it = temp_check_constraints_.find(lkey);
+          it != temp_check_constraints_.end()) {
+        loaded = it->second;
+      }
+    }
+    table->SetEnforcedCheckConstraints(std::move(loaded));
+    return Status::kSuccess;
+  }
+  const auto vis = const_cast<BPlusTree&>(functions_)
+                       .ReadVisible(txn, CheckConstraintCatalogKey(canonical));
+  if (vis.GetStatus() == Status::kNotExists) {
+    table->SetEnforcedCheckConstraints({});
+    return Status::kSuccess;
+  }
+  if (!vis.HasValue()) {
+    return vis.GetStatus();
+  }
+  ASSIGN_OR_RETURN(std::vector<TableCheckConstraint>, checks,
+                   DecodeCheckConstraintsV1(vis.Value()));
+  table->SetEnforcedCheckConstraints(std::move(checks));
+  return Status::kSuccess;
+}
+
+Status Database::SetTableCheckConstraints(
+    TransactionContext& ctx, std::string_view table_name,
+    std::vector<TableCheckConstraint> checks) {
+  std::scoped_lock lock(catalog_mu_);
+  ASSIGN_OR_RETURN(Table, tbl, GetTableWithNotFoundMsg(*this, ctx, table_name));
+  const std::string canonical(tbl.GetSchema().Name());
+  if (checks.size() > kMaxCheckConstraintsPerTable) {
+    return Err(StatusCode::kInvalidArgument,
+               "too many CHECK constraints on table " + canonical);
+  }
+  for (const TableCheckConstraint& ck : checks) {
+    if (ck.name.size() > kMaxCheckConstraintNameBytes || ck.expr_sql.empty() ||
+        ck.expr_sql.size() > kMaxCheckConstraintSqlBytes ||
+        ck.expr_blob.empty() ||
+        ck.expr_blob.size() > kMaxCheckConstraintBlobBytes) {
+      return Err(StatusCode::kInvalidArgument,
+                 "invalid CHECK constraint definition on " + canonical);
+    }
+  }
+  if (IsTempTablePhysicalName(canonical)) {
+    const std::string lkey = AsciiToLower(canonical);
+    std::optional<std::vector<TableCheckConstraint>> prev;
+    {
+      std::scoped_lock tlock(temp_meta_mu_);
+      if (auto it = temp_check_constraints_.find(lkey);
+          it != temp_check_constraints_.end()) {
+        prev = std::move(it->second);
+      }
+      if (checks.empty()) {
+        temp_check_constraints_.erase(lkey);
+      } else {
+        temp_check_constraints_.insert_or_assign(lkey, std::move(checks));
+      }
+    }
+    ctx.txn_.AddFinishHook(MakeFinishHook(
+        [this, lkey, prev = std::move(prev)](TransactionStatus status) {
+          if (status != TransactionStatus::kCommitted) {
+            std::scoped_lock tl(temp_meta_mu_);
+            if (prev.has_value()) {
+              temp_check_constraints_.insert_or_assign(lkey, *prev);
+            } else {
+              temp_check_constraints_.erase(lkey);
+            }
+          }
+        }));
+  } else {
+    const std::string key = CheckConstraintCatalogKey(canonical);
+    if (checks.empty()) {
+      RETURN_IF_FAIL(DeleteTreeKeyIfPresent(functions_, ctx.txn_, key));
+    } else {
+      ASSIGN_OR_RETURN(std::string, enc, EncodeCheckConstraintsV1(checks));
+      RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, key, enc));
+    }
+  }
+  ctx.EraseCachedRelation(canonical);
+  MarkCatalogMutated(ctx);
+  return Status::kSuccess;
+}
+
+Status Database::DeleteCheckConstraintsForTableLocked(
+    TransactionContext& ctx, std::string_view canonical, bool* any_mutated) {
+  if (!IsTempTablePhysicalName(canonical)) {
+    const Status st =
+        functions_.Delete(ctx.txn_, CheckConstraintCatalogKey(canonical));
+    if (st == Status::kSuccess) {
+      if (any_mutated != nullptr) *any_mutated = true;
+    } else if (st != Status::kNotExists) {
+      return st;
+    }
+    return Status::kSuccess;
+  }
+  const std::string lcanon = AsciiToLower(canonical);
+  std::optional<std::vector<TableCheckConstraint>> prev;
+  {
+    std::scoped_lock tlock(temp_meta_mu_);
+    if (auto it = temp_check_constraints_.find(lcanon);
+        it != temp_check_constraints_.end()) {
+      prev = std::move(it->second);
+      temp_check_constraints_.erase(it);
+    }
+  }
+  if (prev.has_value()) {
+    ctx.txn_.AddFinishHook(MakeFinishHook(
+        [this, lcanon, prev = std::move(*prev)](TransactionStatus status) {
+          if (status != TransactionStatus::kCommitted) {
+            std::scoped_lock tl(temp_meta_mu_);
+            temp_check_constraints_.insert_or_assign(lcanon, prev);
+          }
+        }));
+  }
+  return Status::kSuccess;
+}
+
+Status Database::RenameCheckConstraintsTableLocked(
+    TransactionContext& ctx, std::string_view old_canonical,
+    std::string_view new_canonical) {
+  const std::string lold = AsciiToLower(old_canonical);
+  const std::string lnew = AsciiToLower(new_canonical);
+  if (lold == lnew) {
+    return Status::kSuccess;
+  }
+  if (!IsTempTablePhysicalName(old_canonical)) {
+    const std::string old_k = CheckConstraintCatalogKey(old_canonical);
+    const std::string new_k = CheckConstraintCatalogKey(new_canonical);
+    auto cur = functions_.ReadVisible(ctx.txn_, old_k);
+    if (cur.HasValue()) {
+      RETURN_IF_FAIL(DecodeCheckConstraintsV1(cur.Value()).GetStatus());
+      RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_, new_k, cur.Value()));
+      RETURN_IF_FAIL(DeleteTreeKeyIfPresent(functions_, ctx.txn_, old_k));
+    } else if (cur.GetStatus() != Status::kNotExists) {
+      return cur.GetStatus();
+    }
+    return Status::kSuccess;
+  }
+  std::optional<std::vector<TableCheckConstraint>> moved_prev;
+  {
+    std::scoped_lock tlock(temp_meta_mu_);
+    if (auto it = temp_check_constraints_.find(lold);
+        it != temp_check_constraints_.end()) {
+      moved_prev = it->second;
+      auto moved = std::move(it->second);
+      temp_check_constraints_.erase(it);
+      temp_check_constraints_.insert_or_assign(lnew, std::move(moved));
+    }
+  }
+  if (moved_prev.has_value()) {
+    ctx.txn_.AddFinishHook(
+        MakeFinishHook([this, lold, lnew, prev = std::move(*moved_prev)](
+                           TransactionStatus status) {
+          if (status != TransactionStatus::kCommitted) {
+            std::scoped_lock tl(temp_meta_mu_);
+            temp_check_constraints_.erase(lnew);
+            temp_check_constraints_.insert_or_assign(lold, prev);
           }
         }));
   }

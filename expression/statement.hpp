@@ -219,6 +219,13 @@ struct ForeignKeyDef {
   bool enforced{true};
 };
 
+struct CheckConstraintDef {
+  std::string name;
+  std::string expr_sql;
+  Expression expr;
+  bool enforced{true};
+};
+
 class AlterTableStatement : public Statement {
  public:
   AlterTableStatement(std::string table_name, AlterTableAction action)
@@ -365,6 +372,13 @@ class CreateTableStatement : public Statement {
   [[nodiscard]] const std::vector<std::string>& PrimaryKeyColumns() const {
     return primary_key_columns_;
   }
+  void SetCheckConstraints(std::vector<CheckConstraintDef> checks) {
+    check_constraints_ = std::move(checks);
+  }
+  [[nodiscard]] const std::vector<CheckConstraintDef>& CheckConstraints()
+      const {
+    return check_constraints_;
+  }
   void Dump(std::ostream& o) const override {
     o << "table=" << table_name_ << (is_temp_ ? " temp" : "")
       << (if_not_exists_ ? " if_not_exists" : "")
@@ -390,6 +404,15 @@ class CreateTableStatement : public Statement {
         o << " NOT ENFORCED";
       }
     }
+    for (const CheckConstraintDef& ck : check_constraints_) {
+      if (!ck.name.empty()) {
+        o << " CONSTRAINT " << ck.name;
+      }
+      o << " CHECK (" << ck.expr_sql << ')';
+      if (!ck.enforced) {
+        o << " NOT ENFORCED";
+      }
+    }
     o << (as_query_ ? " AS SELECT" : "");
   }
 
@@ -403,6 +426,7 @@ class CreateTableStatement : public Statement {
   bool is_temp_{false};
   std::string engine_;
   std::vector<std::string> primary_key_columns_;
+  std::vector<CheckConstraintDef> check_constraints_;
 };
 
 class CreateMaterializedViewStatement : public Statement {

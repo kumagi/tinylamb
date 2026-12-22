@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "executor/detail/check_constraint_codec.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/foreign_key.hpp"
 #include "expression/expression.hpp"
@@ -67,7 +68,8 @@ class Insert : public ExecutorBase {
          std::vector<ForeignKeyCheck> fk_checks = {},
          std::vector<ReferencedByCheck> ref_checks = {},
          OnConflictConfig on_conflict = {},
-         std::vector<NamedExpression> returning_projections = {})
+         std::vector<NamedExpression> returning_projections = {},
+         std::vector<CheckConstraintCheck> check_constraints = {})
       : txn_(&txn),
         target_(target),
         src_(std::move(src)),
@@ -78,7 +80,8 @@ class Insert : public ExecutorBase {
         fk_checks_(std::move(fk_checks)),
         ref_checks_(std::move(ref_checks)),
         on_conflict_(std::move(on_conflict)),
-        returning_projections_(std::move(returning_projections)) {}
+        returning_projections_(std::move(returning_projections)),
+        check_constraints_(std::move(check_constraints)) {}
   ~Insert() override = default;
   size_t NextBatch(DataChunk* destination,
                    size_t max_rows = kDefaultVectorSize) override;
@@ -104,6 +107,7 @@ class Insert : public ExecutorBase {
   std::vector<ReferencedByCheck> ref_checks_;
   OnConflictConfig on_conflict_;
   std::vector<NamedExpression> returning_projections_;
+  std::vector<CheckConstraintCheck> check_constraints_;
   std::vector<Row> returning_rows_;
   size_t returning_cursor_{0};
   bool finished_{false};

@@ -1034,11 +1034,13 @@ TEST(GoogleSqlAstTest, UnsupportedConstructsThrow) {
 }
 
 TEST(GoogleSqlAstTest, UnsupportedCreateConstraintsThrow) {
-  // The parser accepts these but the catalog cannot enforce them: skipping
-  // them would create a table that silently accepts rows the DDL forbids.
-  EXPECT_THROW(
-      VisitSqlOrThrow("CREATE TABLE t (k INT64, v INT64, CHECK (v > 0));"),
-      std::runtime_error);
+  auto stmt =
+      VisitSqlOrThrow("CREATE TABLE t (k INT64, v INT64, CHECK (v > 0));");
+  const auto& create = dynamic_cast<const CreateTableStatement&>(*stmt);
+  ASSERT_EQ(create.CheckConstraints().size(), 1U);
+  EXPECT_TRUE(create.CheckConstraints()[0].enforced);
+
+  // Column OPTIONS are still unsupported and must be rejected.
   EXPECT_THROW(
       VisitSqlOrThrow("CREATE TABLE t (k INT64, v INT64 OPTIONS (description = "
                       "'x'));"),

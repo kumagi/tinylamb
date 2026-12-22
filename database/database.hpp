@@ -149,6 +149,9 @@ class Database final : public CatalogReader {
   Status SetTableForeignKeys(TransactionContext& ctx,
                              std::string_view table_name,
                              std::vector<TableForeignKey> fks);
+  Status SetTableCheckConstraints(TransactionContext& ctx,
+                                  std::string_view table_name,
+                                  std::vector<TableCheckConstraint> checks);
 
   StatusOr<Function> GetOrAddFunction(TransactionContext& ctx,
                                       std::string_view function_name,
@@ -496,12 +499,22 @@ class Database final : public CatalogReader {
                                        std::string_view old_column,
                                        std::string_view new_column);
 
+  Status LoadTableCheckConstraints(Transaction& txn, Table* table) const;
+  Status DeleteCheckConstraintsForTableLocked(TransactionContext& ctx,
+                                              std::string_view canonical,
+                                              bool* any_mutated = nullptr);
+  Status RenameCheckConstraintsTableLocked(TransactionContext& ctx,
+                                           std::string_view old_canonical,
+                                           std::string_view new_canonical);
+
   mutable std::mutex temp_meta_mu_;
   // Keyed by "<scope>:<lower_stat_name>" for TEMP tables (never persisted).
   std::unordered_map<std::string, ExtendedStatDefinition> temp_ext_stats_;
   // Keyed by lower physical TEMP table name (never persisted).
   std::unordered_map<std::string, std::vector<TableForeignKey>>
       temp_foreign_keys_;
+  std::unordered_map<std::string, std::vector<TableCheckConstraint>>
+      temp_check_constraints_;
 
   mutable std::mutex stats_freshness_mu_;
   std::condition_variable stats_freshness_cv_;

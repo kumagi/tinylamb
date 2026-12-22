@@ -2497,7 +2497,8 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
   }
 
   for (const auto& el : elems->children) {
-    if (!In(el->kind, {"ColumnDefinition", "PrimaryKey", "ForeignKey"})) {
+    if (!In(el->kind, {"ColumnDefinition", "PrimaryKey", "ForeignKey",
+                       "CheckConstraint"})) {
       return AstErr("CREATE TABLE " + el->kind + " is not supported");
     }
   }
@@ -2714,6 +2715,41 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
     }
   }
 
+  std::vector<CheckConstraintDef> checks;
+  for (const Node* cc : elems->Children("CheckConstraint")) {
+    if (cc->Child("OptionsList") != nullptr) {
+      return AstErr("CHECK constraint OPTIONS are not supported");
+    }
+    string cname;
+    bool saw_name = false;
+    const Node* expr_node = nullptr;
+    for (const auto& child : cc->children) {
+      if (child->kind == "Identifier") {
+        if (saw_name) {
+          return AstErr("CHECK constraint has multiple names");
+        }
+        saw_name = true;
+        ASSIGN_OR_RETURN(string, parsed_name, Identifier(*child));
+        cname = std::move(parsed_name);
+        continue;
+      }
+      if (expr_node != nullptr) {
+        return AstErr("CHECK constraint must contain a single expression");
+      }
+      expr_node = child.get();
+    }
+    if (expr_node == nullptr) {
+      return AstErr("bad CHECK constraint");
+    }
+    ASSIGN_OR_RETURN(Expression, expr, VisitExpression(*expr_node));
+    CheckConstraintDef def;
+    def.name = std::move(cname);
+    def.expr_sql = expr->ToString();
+    def.expr = std::move(expr);
+    def.enforced = !HasDetail(*cc, "NOT ENFORCED");
+    checks.push_back(std::move(def));
+  }
+
   StrSet seen;
   for (const Column& col : cols) {
     if (!seen.insert(Lower(col.Name().name)).second) {
@@ -2731,6 +2767,9 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
   stmt->SetEngine(std::move(engine));
   if (!comp_pk.empty()) {
     stmt->SetPrimaryKeyColumns(std::move(comp_pk));
+  }
+  if (!checks.empty()) {
+    stmt->SetCheckConstraints(std::move(checks));
   }
   return stmt;
 }

@@ -61,6 +61,9 @@ struct TablePageDirectory {
 
 inline constexpr uint64_t kForeignKeyDefMagicV1 = 0x544C464B44454631ULL;
 inline constexpr size_t kMaxForeignKeysPerTable = 64;
+inline constexpr uint64_t kCheckConstraintDefMagicV1 = 0x544C43484B444631ULL;
+inline constexpr size_t kMaxCheckConstraintsPerTable = 64;
+inline constexpr size_t kMaxCheckConstraintBlobBytes = 65536;
 
 struct TableForeignKey {
   std::string name;
@@ -70,6 +73,14 @@ struct TableForeignKey {
   bool enforced{true};
 
   bool operator==(const TableForeignKey&) const = default;
+};
+
+struct TableCheckConstraint {
+  std::string name;
+  std::string expr_sql;
+  std::string expr_blob;
+
+  bool operator==(const TableCheckConstraint&) const = default;
 };
 
 struct VectorIndexEntry {
@@ -379,6 +390,16 @@ class Table {
       }
     }
   }
+  // Enforced CHECK constraints only (Proven-safe: DML enforcement and
+  // optimizer contradiction/implication proofs). NOT ENFORCED CHECK
+  // constraints are never exposed here.
+  [[nodiscard]] const std::vector<TableCheckConstraint>&
+  EnforcedCheckConstraints() const noexcept {
+    return enforced_check_constraints_;
+  }
+  void SetEnforcedCheckConstraints(std::vector<TableCheckConstraint> checks) {
+    enforced_check_constraints_ = std::move(checks);
+  }
   [[nodiscard]] Status ReadEncodedFromStub(RowPosition pos,
                                            std::string* out) const;
 
@@ -507,6 +528,7 @@ class Table {
   std::vector<VectorIndexEntry> vector_indexes_{};
   std::vector<TableForeignKey> all_foreign_keys_{};
   std::vector<TableForeignKey> enforced_foreign_keys_{};
+  std::vector<TableCheckConstraint> enforced_check_constraints_{};
   std::shared_ptr<TableIncarnation> incarnation_state_;
 };
 
