@@ -2970,4 +2970,90 @@ TEST(PlanExtraTest, PlanChildrenAndResourceIdsCoverAllWrappers) {
   }
 }
 
+TEST(PlanExtraTest, WindowPlanDerivesStatsAndHonorsRankingLimit) {
+  const Schema sc(
+      "t", {Column("p", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  Table tbl(sc, 1);
+  TableStatistics st(sc);
+  const ColumnStats p_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, 10000, 0, 10, {},
+      {ValueFrequency{Value(int64_t{1}), 1000, false}},
+      {ValueFrequency{Value(int64_t{10}), 1000, false}}, {}, 0.0, 3162.3,
+      1000.0, 8.0, 0, /*norms_exact_upper=*/true, /*is_measured=*/true,
+      /*is_non_decreasing=*/true);
+  const ColumnStats v_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, 10000, 0, 10000,
+      {HistogramBucket{Value(int64_t{1}), Value(int64_t{10000}), 10000, 10000,
+                       1}},
+      {ValueFrequency{Value(int64_t{1}), 1, false}},
+      {ValueFrequency{Value(int64_t{10000}), 1, false}}, {}, 0.0, 100.0, 1.0,
+      8.0, 0, /*norms_exact_upper=*/true, /*is_measured=*/true);
+  st.Assign(10000, {p_cs, v_cs}, 1, true);
+  const Plan src = std::make_shared<FullScanPlan>(tbl, st);
+  const Expression p = ColumnValueExp(ColumnName("t", "p"));
+  const Expression v = ColumnValueExp(ColumnName("t", "v"));
+  const auto mk_rn = [&](std::string fn, std::vector<Expression> part,
+                         std::vector<Expression> args = {},
+                         bool ordered = true) {
+    auto w = std::make_shared<WindowFunctionCallExpression>();
+    w->function = std::move(fn);
+    w->partition_by = std::move(part);
+    w->args = std::move(args);
+    if (ordered) {
+      w->order_by = {WindowOrderTerm{.expression = v, .ascending = true}};
+    }
+    return Expression(std::move(w));
+  };
+
+  // Q15-style unpartitioned ROW_NUMBER() <= 5 without ranking_limit: 5 / 10000.
+  const auto win_full = std::make_shared<WindowPlan>(
+      src, std::vector<NamedExpression>{
+               NamedExpression("rn", mk_rn("row_number", {}))});
+  EXPECT_EQ(win_full->EmitRowCount(), 10000U);
+  EXPECT_TRUE(win_full->GetStats().Column(2).IsMeasured());
+  EXPECT_NEAR(win_full->GetStats().Column(2).EstimateRange(
+                  std::nullopt, false, Value(int64_t{5}), true),
+              5.0, 1e-6);
+
+  // With ranking_limit = 5: EmitRowCount == 5 and rn <= 5 has selectivity 1.0
+  // (no double-discount when SelectionPlan sits above WindowPlan).
+  const auto win_lim = std::make_shared<WindowPlan>(
+      src,
+      std::vector<NamedExpression>{
+          NamedExpression("rn", mk_rn("ROW_NUMBER", {}))},
+      WindowMemoryPolicy{}, std::optional<size_t>{5});
+  EXPECT_EQ(win_lim->EmitRowCount(), 5U);
+  EXPECT_EQ(win_lim->GetStats().Rows(), 5U);
+  EXPECT_TRUE(win_lim->GetStats().Column(0).NormsExactUpper());
+  EXPECT_FALSE(win_lim->GetStats().Column(0).IsNonDecreasing());
+  EXPECT_NEAR(win_lim->GetStats().Column(2).EstimateRange(
+                  std::nullopt, false, Value(int64_t{5}), true),
+              5.0, 1e-6);
+
+  // Partitioned ROW_NUMBER with 10 partitions and ranking_limit = 3 -> 30 rows.
+  const WindowPlan win_part(src,
+                            {NamedExpression("rn", mk_rn("ROW_NUMBER", {p}))},
+                            WindowMemoryPolicy{}, std::optional<size_t>{3});
+  EXPECT_EQ(win_part.EmitRowCount(), 30U);
+
+  // NTILE, PERCENT_RANK, LAG (adds partitions * offset = 20 NULLs), AVG, SUM.
+  const WindowPlan win_misc(
+      src,
+      {NamedExpression(
+           "nt", mk_rn("NTILE", {p}, {ConstantValueExp(Value(int64_t{4}))})),
+       NamedExpression("pr", mk_rn("PERCENT_RANK", {p})),
+       NamedExpression(
+           "lg", mk_rn("LAG", {p}, {v, ConstantValueExp(Value(int64_t{2}))})),
+       NamedExpression("av", mk_rn("AVG", {p}, {v}, /*ordered=*/false)),
+       NamedExpression("sm", mk_rn("SUM", {p}, {v}, /*ordered=*/false))});
+  EXPECT_EQ(win_misc.GetStats().Column(2).Distinct(), 4U);
+  EXPECT_NEAR(win_misc.GetStats().Column(3).EstimateRange(Value(0.0), true,
+                                                          Value(0.5), true),
+              5000.0, 20.0);
+  EXPECT_EQ(win_misc.GetStats().Column(4).NullCount(), 20U);
+  EXPECT_EQ(win_misc.GetStats().Column(4).NonNullCount(), 9980U);
+  EXPECT_TRUE(win_misc.GetStats().Column(5).IsMeasured());
+  EXPECT_TRUE(win_misc.GetStats().Column(6).IsMeasured());
+}
+
 }  // namespace tinylamb

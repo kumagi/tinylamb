@@ -82,9 +82,12 @@ class WindowPlan final : public PlanBase {
   [[nodiscard]] size_t AccessRowCount() const override {
     return child_ != nullptr ? child_->AccessRowCount() : 0;
   }
-  [[nodiscard]] size_t EmitRowCount() const override {
-    return child_ != nullptr ? child_->EmitRowCount() : 0;
-  }
+  [[nodiscard]] size_t EmitRowCount() const override { return stats_.Rows(); }
+  [[nodiscard]] static size_t EstimateOutputRows(
+      size_t in_rows, const TableStatistics* child_stats,
+      const Schema* child_schema,
+      const std::vector<NamedExpression>& window_outputs,
+      std::optional<size_t> ranking_limit);
   // Spill-capable windows emit one spill partition at a time (unordered).
   [[nodiscard]] bool IsOrderedBy(
       const std::vector<Expression>& expressions,
