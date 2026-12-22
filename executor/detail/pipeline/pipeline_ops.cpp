@@ -2016,19 +2016,16 @@ ParallelTableScanSource::ScanPredicate::ScanPredicate(
     }
     input_columns[inst.lhs] = static_cast<uint8_t>(index);
   }
-  std::array<CodecDesc, kMaxJitCols> init_codecs{};
+  if (!item.program.Valid()) return;
   for (size_t i = 0; i < count; ++i) {
     const Column& col = scan.table_->GetSchema().GetColumn(slots[i]);
     const PaxChunk::Scheme init_scheme = col.Type() == ValueType::kNull
                                              ? PaxChunk::Scheme::kConst
                                              : PaxChunk::Scheme::kPlain;
-    init_codecs[i] = BindPaxCodecDesc(
+    const CodecDesc cd = BindPaxCodecDesc(
         init_scheme, col.Type(), BlockVisibility::kBitmask, col.IsUnsigned(),
         /*has_null=*/false, /*width_bits=*/64, col.GetCollation());
-  }
-  if (!PlanCodecStage(item.program, std::span(init_codecs).first(count))
-           .boundary_ok) {
-    return;
+    if (!CodecBoundaryValid(cd)) return;
   }
   slot_count = count;
 }
@@ -3566,7 +3563,7 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
   }
   // Leave purely flat predicates to the flat stage and its promotion budget.
   if (!has_runs && !has_dict && !has_for) return false;
-  // PlanCodecStage (incl. program.Valid()) ran once in ScanPredicate's ctor;
+  // program.Valid() ran once in ScanPredicate's ctor;
   // only run allocation-free per-block codec boundary/collation checks here.
   std::array<bool, kMaxJitCols> run_level{};
   for (size_t i = 0; i < columns.size(); ++i) {
