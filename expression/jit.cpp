@@ -60,17 +60,27 @@
 #include "type/schema.hpp"
 #include "type/value.hpp"
 #ifdef TINYLAMB_HAS_LLVM
+#include <sys/mman.h>
+#include <unistd.h>
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wcpp"
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/CFG.h>
+#include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
+#include <llvm/ExecutionEngine/Orc/Shared/AllocationActions.h>
+#include <llvm/ExecutionEngine/Orc/Shared/MemoryFlags.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/CodeGen.h>
 #include <llvm/Support/Error.h>
+#include <llvm/Support/MathExtras.h>
+#include <llvm/Support/Memory.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/SmallVectorMemoryBuffer.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Support/raw_ostream.h>
@@ -1022,6 +1032,572 @@ struct SharedOrcJitEngine::CompilerPool {
   std::array<TierSlot, kJitCompileTierCount> idle_{};
 };
 
+// M10: single <2 GiB PROT_NONE MAP_NORESERVE virtual-address slab backing
+// JITLink under CodeModel::Small + Reloc::PIC_. Every intra-slab offset
+// (including per-object $__GOT / $__STUBS for >2 GiB external absoluteSymbols)
+// fits in a signed 32-bit PC-relative displacement.
+//
+// Invariants:
+// - Zero RSS until pages are committed with mprotect(PROT_READ | PROT_WRITE).
+// - Strict W^X: RWX segments are rejected before allocation; pages transition
+//   RW -> final MemProt in finalize() and never hold WRITE and EXEC together.
+// - Deallocate / abandon releases physical pages via madvise(MADV_DONTNEED) +
+//   mprotect(PROT_NONE) and coalesces adjacent spans in a sorted free-list.
+//   Free-list capacity is pre-reserved to live_spans_ + 2 during allocation so
+//   returning a span never allocates (strictly noexcept).
+// - Exact committed page bytes are billed to ProcessMemoryBudget (kColumnar).
+//   `mu_` is a leaf lock strictly below `SharedOrcJitEngine::link_mu_`; it
+//   never calls TryReserveWithReclaim, mprotect, madvise, or LLJIT.
+class SlabJitLinkMemoryManager final
+    : public llvm::jitlink::JITLinkMemoryManager {
+ public:
+  static constexpr size_t kDefaultSlabBytes =
+      (size_t{2} << 30) - (size_t{64} << 20);  // 2 GiB - 64 MiB (< INT32_MAX)
+
+  struct LinkBudgetScope {
+    // Points directly at CompileModule's `pre_reserved` counter so `pre_guard`
+    // always observes the exact unconsumed remainder even if linking unwinds.
+    size_t* pre_reserved{nullptr};
+    size_t committed_standard{0};
+    size_t shortfall{0};
+    size_t slab_needed{0};
+    bool slab_exhausted{false};
+  };
+
+  class ScopedLinkBudget {
+   public:
+    ScopedLinkBudget(SlabJitLinkMemoryManager& mm,
+                     LinkBudgetScope* scope) noexcept
+        : mm_(mm) {
+      std::scoped_lock lk(mm_.mu_);
+      prev_ = mm_.active_scope_;
+      mm_.active_scope_ = scope;
+    }
+    ScopedLinkBudget(const ScopedLinkBudget&) = delete;
+    ScopedLinkBudget& operator=(const ScopedLinkBudget&) = delete;
+    ~ScopedLinkBudget() noexcept {
+      std::scoped_lock lk(mm_.mu_);
+      mm_.active_scope_ = prev_;
+    }
+
+   private:
+    SlabJitLinkMemoryManager& mm_;
+    LinkBudgetScope* prev_{nullptr};
+  };
+
+  static std::unique_ptr<SlabJitLinkMemoryManager> Create() noexcept {
+    const long raw_page = ::sysconf(_SC_PAGESIZE);
+    if (raw_page <= 0) return nullptr;
+    const auto page_size = static_cast<size_t>(raw_page);
+    if (!std::has_single_bit(page_size)) return nullptr;
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+#ifdef MAP_NORESERVE
+    flags |= MAP_NORESERVE;
+#endif
+    // Fallback ladder keeps JIT usable under tight RLIMIT_AS containers while
+    // staying strictly < 2 GiB and >= 2x kDefaultGlobalBudgetBytes (64 MiB).
+    constexpr std::array<size_t, 3> kCandidates{
+        kDefaultSlabBytes, size_t{512} << 20, size_t{128} << 20};
+    for (const size_t cand : kCandidates) {
+      const size_t cap = cand & ~(page_size - 1U);
+      if (cap == 0) continue;
+      void* ptr = ::mmap(nullptr, cap, PROT_NONE, flags, -1, 0);
+      if (ptr != MAP_FAILED) {
+        try {
+          auto* mm = new (std::nothrow) SlabJitLinkMemoryManager(
+              static_cast<uint8_t*>(ptr), cap, page_size);
+          if (mm == nullptr) {
+            (void)::munmap(ptr, cap);
+            return nullptr;
+          }
+          return std::unique_ptr<SlabJitLinkMemoryManager>(mm);
+        } catch (const std::bad_alloc&) {
+          (void)::munmap(ptr, cap);
+          return nullptr;
+        }
+      }
+    }
+    return nullptr;
+  }
+
+  ~SlabJitLinkMemoryManager() override {
+    if (base_ != nullptr) {
+      (void)::munmap(base_, capacity_);
+      base_ = nullptr;
+    }
+    if (committed_bytes_ > 0 && !IsJitProcessExiting()) {
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                            committed_bytes_);
+      committed_bytes_ = 0;
+    }
+  }
+
+  [[nodiscard]] size_t PageSize() const noexcept { return page_size_; }
+
+  [[nodiscard]] JitSlabStatsForTest Stats() const noexcept {
+    std::scoped_lock lk(mu_);
+    return JitSlabStatsForTest{
+        .base = reinterpret_cast<uintptr_t>(base_),
+        .capacity_bytes = capacity_,
+        .page_size = page_size_,
+        .committed_bytes = committed_bytes_,
+        .free_span_count = free_list_.size(),
+        .live_span_count = live_spans_,
+        .total_allocs = total_allocs_,
+        .total_frees = total_frees_,
+        .exhaustion_count = exhaustion_count_,
+    };
+  }
+
+  [[nodiscard]] size_t SetMaxCommittedForTest(size_t cap) noexcept {
+    std::scoped_lock lk(mu_);
+    const size_t prev = max_committed_bytes_;
+    max_committed_bytes_ = std::min(cap, capacity_);
+    return prev;
+  }
+
+  using JITLinkMemoryManager::allocate;
+  using JITLinkMemoryManager::deallocate;
+
+  void allocate(const llvm::jitlink::JITLinkDylib*, llvm::jitlink::LinkGraph& g,
+                OnAllocatedFunction on_allocated) override {
+    using llvm::orc::MemLifetime;
+    using llvm::orc::MemProt;
+    llvm::jitlink::BasicLayout bl(g);
+    auto sizes = bl.getContiguousPageBasedLayoutSizes(page_size_);
+    if (!sizes) {
+      on_allocated(sizes.takeError());
+      return;
+    }
+    for (const auto& [ag, seg] : bl.segments()) {
+      (void)seg;
+      if (ag.getMemLifetime() == MemLifetime::NoAlloc) continue;
+      const auto prot_bits = static_cast<unsigned>(ag.getMemProt());
+      if ((prot_bits & static_cast<unsigned>(MemProt::Write)) != 0U &&
+          (prot_bits & static_cast<unsigned>(MemProt::Exec)) != 0U) {
+        on_allocated(llvm::make_error<llvm::StringError>(
+            "JITLink slab rejected RWX segment (W^X)",
+            llvm::inconvertibleErrorCode()));
+        return;
+      }
+    }
+    constexpr uint64_t kMaxSize = std::numeric_limits<size_t>::max();
+    if (sizes->StandardSegs > kMaxSize || sizes->FinalizeSegs > kMaxSize ||
+        sizes->StandardSegs > kMaxSize - sizes->FinalizeSegs) {
+      on_allocated(llvm::make_error<llvm::StringError>(
+          "JITLink segment size overflow", llvm::inconvertibleErrorCode()));
+      return;
+    }
+    const auto std_bytes = static_cast<size_t>(sizes->StandardSegs);
+    const auto fin_bytes = static_cast<size_t>(sizes->FinalizeSegs);
+    const size_t total_bytes = std_bytes + fin_bytes;
+
+    Span std_span{}, fin_span{};
+    if (total_bytes > 0) {
+      if (!AllocSpans(std_bytes, fin_bytes, &std_span, &fin_span)) {
+        on_allocated(llvm::make_error<llvm::StringError>(
+            "JITLink 2 GiB slab exhausted", llvm::inconvertibleErrorCode()));
+        return;
+      }
+      if (!TryChargeBudget(total_bytes)) {
+        ReturnUncommittedSpan(fin_span);
+        ReturnUncommittedSpan(std_span);
+        on_allocated(llvm::make_error<llvm::StringError>(
+            "JITLink kColumnar memory budget exhausted",
+            llvm::inconvertibleErrorCode()));
+        return;
+      }
+      if (std_span.bytes > 0 &&
+          ::mprotect(base_ + std_span.offset, std_span.bytes,
+                     PROT_READ | PROT_WRITE) != 0) {
+        const int err = errno;
+        ReturnUncommittedSpan(fin_span);
+        ReturnUncommittedSpan(std_span);
+        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                              total_bytes);
+        on_allocated(llvm::errorCodeToError(
+            std::error_code(err, std::generic_category())));
+        return;
+      }
+      if (fin_span.bytes > 0 &&
+          ::mprotect(base_ + fin_span.offset, fin_span.bytes,
+                     PROT_READ | PROT_WRITE) != 0) {
+        const int err = errno;
+        ReturnUncommittedSpan(fin_span);
+        ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                              fin_bytes);
+        FreeSpan(std_span);
+        on_allocated(llvm::errorCodeToError(
+            std::error_code(err, std::generic_category())));
+        return;
+      }
+    }
+
+    auto fail_committed = [&](llvm::Error err) {
+      FreeSpan(fin_span);
+      FreeSpan(std_span);
+      on_allocated(std::move(err));
+    };
+
+    uint8_t* next_std = std_span.bytes > 0 ? base_ + std_span.offset : nullptr;
+    uint8_t* next_fin = fin_span.bytes > 0 ? base_ + fin_span.offset : nullptr;
+    size_t rem_std = std_span.bytes;
+    size_t rem_fin = fin_span.bytes;
+    for (auto& [ag, seg] : bl.segments()) {
+      if (ag.getMemLifetime() == MemLifetime::NoAlloc) continue;
+      const uint64_t raw_sz =
+          static_cast<uint64_t>(seg.ContentSize) + seg.ZeroFillSize;
+      const uint64_t aligned_sz = llvm::alignTo(raw_sz, page_size_);
+      if (aligned_sz == 0) continue;
+      const bool is_fin = ag.getMemLifetime() == MemLifetime::Finalize;
+      uint8_t*& cur = is_fin ? next_fin : next_std;
+      size_t& rem = is_fin ? rem_fin : rem_std;
+      if (cur == nullptr || aligned_sz > rem) {
+        fail_committed(llvm::make_error<llvm::StringError>(
+            "JITLink segment layout exceeded reserved span",
+            llvm::inconvertibleErrorCode()));
+        return;
+      }
+      seg.WorkingMem = reinterpret_cast<char*>(cur);
+      seg.Addr = llvm::orc::ExecutorAddr::fromPtr(cur);
+      cur += static_cast<size_t>(aligned_sz);
+      rem -= static_cast<size_t>(aligned_sz);
+    }
+
+    if (llvm::Error err = bl.apply()) {
+      fail_committed(std::move(err));
+      return;
+    }
+
+    auto* raw_alloc = new (std::nothrow)
+        SlabInFlightAlloc(*this, std::move(bl), std_span, fin_span);
+    if (raw_alloc == nullptr) {
+      fail_committed(llvm::make_error<llvm::StringError>(
+          "JITLink InFlightAlloc allocation failed",
+          llvm::inconvertibleErrorCode()));
+      return;
+    }
+    on_allocated(std::unique_ptr<InFlightAlloc>(raw_alloc));
+  }
+
+  void deallocate(std::vector<FinalizedAlloc> allocs,
+                  OnDeallocatedFunction on_deallocated) override {
+    llvm::Error err = llvm::Error::success();
+    for (auto& fa : llvm::reverse(allocs)) {
+      if (!fa) continue;
+      auto* info = fa.release().toPtr<FinalizedAllocInfo*>();
+      if (!info->dealloc_actions.empty()) {
+        err = llvm::joinErrors(
+            std::move(err),
+            llvm::orc::shared::runDeallocActions(info->dealloc_actions));
+      }
+      FreeSpan(info->std_span);
+      delete info;
+    }
+    on_deallocated(std::move(err));
+  }
+
+ private:
+  struct Span {
+    size_t offset{0};
+    size_t bytes{0};
+  };
+
+  struct FinalizedAllocInfo {
+    Span std_span{};
+    std::vector<llvm::orc::shared::WrapperFunctionCall> dealloc_actions;
+  };
+
+  class SlabInFlightAlloc final : public InFlightAlloc {
+   public:
+    SlabInFlightAlloc(SlabJitLinkMemoryManager& owner,
+                      llvm::jitlink::BasicLayout bl, Span std_span,
+                      Span fin_span) noexcept
+        : owner_(owner),
+          bl_(std::move(bl)),
+          std_span_(std_span),
+          fin_span_(fin_span) {}
+
+    ~SlabInFlightAlloc() override { ReleaseAll(); }
+
+    void abandon(OnAbandonedFunction on_abandoned) override {
+      ReleaseAll();
+      on_abandoned(llvm::Error::success());
+    }
+
+    void finalize(OnFinalizedFunction on_finalized) override {
+      using llvm::orc::MemLifetime;
+      using llvm::orc::MemProt;
+      const size_t page_sz = owner_.page_size_;
+      for (const auto& [ag, seg] : bl_.segments()) {
+        if (ag.getMemLifetime() == MemLifetime::NoAlloc) continue;
+        const uint64_t raw_sz =
+            static_cast<uint64_t>(seg.ContentSize) + seg.ZeroFillSize;
+        const auto seg_bytes =
+            static_cast<size_t>(llvm::alignTo(raw_sz, page_sz));
+        if (seg_bytes == 0) continue;
+        if (seg.ZeroFillSize > 0) {
+          std::memset(seg.WorkingMem + seg.ContentSize, 0,
+                      static_cast<size_t>(seg.ZeroFillSize));
+        }
+        const auto prot_bits = static_cast<unsigned>(ag.getMemProt());
+        const bool has_r =
+            (prot_bits & static_cast<unsigned>(MemProt::Read)) != 0U;
+        const bool has_w =
+            (prot_bits & static_cast<unsigned>(MemProt::Write)) != 0U;
+        const bool has_x =
+            (prot_bits & static_cast<unsigned>(MemProt::Exec)) != 0U;
+        if (has_w && has_x) {
+          ReleaseAll();
+          on_finalized(llvm::make_error<llvm::StringError>(
+              "JITLink slab rejected RWX segment (W^X)",
+              llvm::inconvertibleErrorCode()));
+          return;
+        }
+        int posix_prot = PROT_NONE;
+        if (has_r) posix_prot |= PROT_READ;
+        if (has_w) posix_prot |= PROT_WRITE;
+        if (has_x) posix_prot |= PROT_EXEC;
+        if (has_x && !has_r) {
+          llvm::sys::Memory::InvalidateInstructionCache(seg.WorkingMem,
+                                                        seg_bytes);
+        }
+        if (::mprotect(seg.WorkingMem, seg_bytes, posix_prot) != 0) {
+          const int err = errno;
+          ReleaseAll();
+          on_finalized(llvm::errorCodeToError(
+              std::error_code(err, std::generic_category())));
+          return;
+        }
+        if (has_x && has_r) {
+          llvm::sys::Memory::InvalidateInstructionCache(seg.WorkingMem,
+                                                        seg_bytes);
+        }
+      }
+
+      auto dealloc_actions =
+          llvm::orc::shared::runFinalizeActions(bl_.graphAllocActions());
+      // Finalize-lifetime segments are released immediately after finalize
+      // actions complete (whether they succeeded or failed).
+      owner_.FreeSpan(std::exchange(fin_span_, Span{}));
+      if (!dealloc_actions) {
+        owner_.FreeSpan(std::exchange(std_span_, Span{}));
+        on_finalized(dealloc_actions.takeError());
+        return;
+      }
+
+      const Span std_span = std::exchange(std_span_, Span{});
+      if (std_span.bytes == 0 && dealloc_actions->empty()) {
+        on_finalized(FinalizedAlloc());
+        return;
+      }
+      auto* info = new (std::nothrow) FinalizedAllocInfo();
+      if (info == nullptr) {
+        llvm::Error err =
+            llvm::orc::shared::runDeallocActions(*dealloc_actions);
+        owner_.FreeSpan(std_span);
+        on_finalized(
+            llvm::joinErrors(llvm::make_error<llvm::StringError>(
+                                 "JITLink FinalizedAllocInfo allocation failed",
+                                 llvm::inconvertibleErrorCode()),
+                             std::move(err)));
+        return;
+      }
+      info->std_span = std_span;
+      info->dealloc_actions = std::move(*dealloc_actions);
+      owner_.RecordCommittedStandard(std_span.bytes);
+      on_finalized(FinalizedAlloc(llvm::orc::ExecutorAddr::fromPtr(info)));
+    }
+
+   private:
+    void ReleaseAll() noexcept {
+      owner_.FreeSpan(std::exchange(fin_span_, Span{}));
+      owner_.FreeSpan(std::exchange(std_span_, Span{}));
+    }
+
+    SlabJitLinkMemoryManager& owner_;
+    llvm::jitlink::BasicLayout bl_;
+    Span std_span_{};
+    Span fin_span_{};
+  };
+
+  SlabJitLinkMemoryManager(uint8_t* base, size_t capacity, size_t page_size)
+      : base_(base),
+        capacity_(capacity),
+        page_size_(page_size),
+        max_committed_bytes_(capacity) {
+    free_list_.reserve(16);
+    free_list_.push_back(Span{0, capacity});
+  }
+
+  bool AllocOneLocked(size_t bytes, Span* out) noexcept {
+    if (bytes == 0) {
+      *out = Span{};
+      return true;
+    }
+    if (bytes > max_committed_bytes_ ||
+        committed_bytes_ > max_committed_bytes_ - bytes) {
+      return false;
+    }
+    // N live spans induce at most N + 1 disjoint free spans; grow
+    // geometrically here so ReturnOneLocked never allocates.
+    if (free_list_.capacity() < live_spans_ + 2U) {
+      try {
+        free_list_.reserve(std::max<size_t>(16U, free_list_.capacity() * 2U));
+      } catch (const std::bad_alloc&) {
+        return false;
+      }
+    }
+    for (size_t i = 0; i < free_list_.size(); ++i) {
+      Span& s = free_list_[i];
+      if (s.bytes < bytes) continue;
+      *out = Span{s.offset, bytes};
+      if (s.bytes == bytes) {
+        free_list_.erase(free_list_.begin() + static_cast<ptrdiff_t>(i));
+      } else {
+        s.offset += bytes;
+        s.bytes -= bytes;
+      }
+      committed_bytes_ += bytes;
+      ++live_spans_;
+      ++total_allocs_;
+      return true;
+    }
+    return false;
+  }
+
+  void ReturnOneLocked(Span span) noexcept {
+    if (span.bytes == 0) return;
+    const auto it = std::lower_bound(
+        free_list_.begin(), free_list_.end(), span.offset,
+        [](const Span& a, size_t off) noexcept { return a.offset < off; });
+    const bool merge_prev =
+        it != free_list_.begin() &&
+        (std::prev(it)->offset + std::prev(it)->bytes == span.offset);
+    const bool merge_next =
+        it != free_list_.end() && (span.offset + span.bytes == it->offset);
+    if (merge_prev && merge_next) {
+      std::prev(it)->bytes += span.bytes + it->bytes;
+      free_list_.erase(it);
+    } else if (merge_prev) {
+      std::prev(it)->bytes += span.bytes;
+    } else if (merge_next) {
+      it->offset = span.offset;
+      it->bytes += span.bytes;
+    } else {
+      free_list_.insert(it, span);
+    }
+    committed_bytes_ -= span.bytes;
+    --live_spans_;
+    ++total_frees_;
+  }
+
+  bool AllocSpans(size_t std_bytes, size_t fin_bytes, Span* std_out,
+                  Span* fin_out) noexcept {
+    std::scoped_lock lk(mu_);
+    *std_out = Span{};
+    *fin_out = Span{};
+    if (AllocOneLocked(std_bytes, std_out)) {
+      if (AllocOneLocked(fin_bytes, fin_out)) {
+        return true;
+      }
+      ReturnOneLocked(*std_out);
+      *std_out = Span{};
+    }
+    ++exhaustion_count_;
+    if (active_scope_ != nullptr) {
+      active_scope_->slab_exhausted = true;
+      active_scope_->slab_needed =
+          std::max(active_scope_->slab_needed, std_bytes + fin_bytes);
+    }
+    return false;
+  }
+
+  void ReturnUncommittedSpan(Span span) noexcept {
+    if (span.bytes == 0) return;
+    std::scoped_lock lk(mu_);
+    ReturnOneLocked(span);
+  }
+
+  bool TryChargeBudget(size_t bytes) noexcept {
+    if (bytes == 0) return true;
+    size_t from_pre = 0;
+    {
+      std::scoped_lock lk(mu_);
+      if (active_scope_ != nullptr && active_scope_->pre_reserved != nullptr &&
+          *active_scope_->pre_reserved > 0) {
+        from_pre = std::min(bytes, *active_scope_->pre_reserved);
+        *active_scope_->pre_reserved -= from_pre;
+      }
+    }
+    const size_t rem = bytes - from_pre;
+    if (rem == 0) return true;
+    // Strictly non-reclaiming: allocate() runs under link_mu_, and reclaim can
+    // call RemoveTracker() which acquires link_mu_.
+    if (ProcessMemoryBudget::Global().TryReserve(MemoryPoolKind::kColumnar,
+                                                 rem)) {
+      return true;
+    }
+    size_t refund_outside = 0;
+    {
+      std::scoped_lock lk(mu_);
+      if (active_scope_ != nullptr) {
+        active_scope_->shortfall = std::max(active_scope_->shortfall, rem);
+        if (active_scope_->pre_reserved != nullptr) {
+          *active_scope_->pre_reserved += from_pre;
+        } else {
+          refund_outside = from_pre;
+        }
+      } else {
+        refund_outside = from_pre;
+      }
+    }
+    if (refund_outside > 0) {
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                            refund_outside);
+    }
+    return false;
+  }
+
+  void RecordCommittedStandard(size_t bytes) noexcept {
+    if (bytes == 0) return;
+    std::scoped_lock lk(mu_);
+    if (active_scope_ != nullptr) {
+      active_scope_->committed_standard += bytes;
+    }
+  }
+
+  void FreeSpan(Span span) noexcept {
+    if (span.bytes == 0) return;
+    uint8_t* ptr = base_ + span.offset;
+    // Release backing pages and revert to PROT_NONE before returning the span
+    // to the free-list so no concurrent allocator can observe stale pages.
+    (void)::madvise(ptr, span.bytes, MADV_DONTNEED);
+    (void)::mprotect(ptr, span.bytes, PROT_NONE);
+    {
+      std::scoped_lock lk(mu_);
+      ReturnOneLocked(span);
+    }
+    if (!IsJitProcessExiting()) {
+      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar,
+                                            span.bytes);
+    }
+  }
+
+  uint8_t* base_{nullptr};
+  size_t capacity_{0};
+  size_t page_size_{0};
+  mutable std::mutex mu_;
+  std::vector<Span> free_list_;
+  size_t committed_bytes_{0};
+  size_t max_committed_bytes_{0};
+  size_t live_spans_{0};
+  uint64_t total_allocs_{0};
+  uint64_t total_frees_{0};
+  uint64_t exhaustion_count_{0};
+  LinkBudgetScope* active_scope_{nullptr};
+};
+
 SharedOrcJitEngine::~SharedOrcJitEngine() = default;
 
 bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit);
@@ -1039,6 +1615,11 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
   if (!OkOrConsume(target)) {
     return;
   }
+  // M10: Small code model + PIC eliminates .ltext and 64-bit movabs
+  // relocations; SlabJitLinkMemoryManager keeps all JIT code/data and
+  // per-object GOT/PLT stubs within one <2 GiB virtual-address slab.
+  target->setCodeModel(llvm::CodeModel::Small);
+  target->setRelocationModel(llvm::Reloc::PIC_);
   SetCodeGenOptLevel(*target, JitCompileTier::kTierB);
   auto tm = target->createTargetMachine();
   if (!OkOrConsume(tm)) {
@@ -1047,9 +1628,17 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
   data_layout_ = (*tm)->createDataLayout();
   cpu_ = target->getCPU();
   features_ = target->getFeatures().getString();
-  auto jit =
-      llvm::orc::LLJITBuilder().setJITTargetMachineBuilder(*target).create();
-  if (!OkOrConsume(jit) || !RegisterJitRuntimeSymbols(**jit)) {
+  SlabJitLinkMemoryManager* raw_slab = nullptr;
+  llvm::orc::LLJITBuilder builder;
+  builder.setJITTargetMachineBuilder(*target);
+  if (!ConfigureJitLinkObjectLayer(builder, owned_slab_mm_, raw_slab)) {
+    return;
+  }
+  auto jit = builder.create();
+  const bool jit_ok = OkOrConsume(jit);
+  if (!jit_ok || raw_slab == nullptr || !RegisterJitRuntimeSymbols(**jit)) {
+    if (jit_ok) jit->reset();
+    owned_slab_mm_.reset();
     return;
   }
   jtmb_ =
@@ -1066,6 +1655,7 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
         if (mode == JitCacheRegistry::Mode::kReleaseCode) pool->ClearIdle();
         return 0;
       });
+  slab_mm_ = raw_slab;
   jit_ = std::move(*jit);
 }
 std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
@@ -1074,7 +1664,7 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
   // All exits must destroy the module before its context, independent of
   // the compiler's parameter destruction order.
   auto module = std::move(input);
-  if (!jit_ || !jtmb_ || !module || !context) {
+  if (!jit_ || !slab_mm_ || !jtmb_ || !module || !context) {
     return nullptr;
   }
   // Cache hits never reach this point. If the entire pool cannot hold
@@ -1203,40 +1793,130 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     std::ofstream(dump_prefix + ".o", std::ios::binary)
         .write(obj_vec.data(), static_cast<std::streamsize>(obj_vec.size()));
   }
-  const size_t charge = std::max<size_t>(2048, obj_vec.size() + 1024);
   module.reset();
   context.reset();
-  if (!ProcessMemoryBudget::Global().TryReserveWithReclaim(
-          MemoryPoolKind::kColumnar, charge)) {
-    return nullptr;
+  // Pre-reserve an estimated page budget via TryReserveWithReclaim outside
+  // link_mu_ (docs/lock_order.md §9). SlabJitLinkMemoryManager draws the exact
+  // committed page bytes from `pre_reserved` (or non-reclaiming TryReserve) and
+  // owns their release on deallocate()/abandon(); any unused remainder is
+  // released immediately below.
+  auto& mem_budget = ProcessMemoryBudget::Global();
+  const size_t page_sz = slab_mm_->PageSize();
+  const size_t obj_aligned =
+      obj_vec.size() <= std::numeric_limits<size_t>::max() - (page_sz - 1U)
+          ? ((obj_vec.size() + page_sz - 1U) & ~(page_sz - 1U))
+          : obj_vec.size();
+  const size_t initial_est =
+      obj_aligned <= std::numeric_limits<size_t>::max() - 4U * page_sz
+          ? obj_aligned + 4U * page_sz
+          : obj_aligned;
+  size_t pre_reserved = 0;
+  if (mem_budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar,
+                                       initial_est)) {
+    pre_reserved = initial_est;
   }
-  auto obj_buf = make_unique<llvm::SmallVectorMemoryBuffer>(
-      std::move(obj_vec), "tl_jit_obj_" + std::to_string(seq), false);
+  auto release_unused_pre = [&mem_budget](size_t* rem) noexcept {
+    if (rem != nullptr && *rem > 0) {
+      mem_budget.Release(MemoryPoolKind::kColumnar, *rem);
+      *rem = 0;
+    }
+  };
+  std::unique_ptr<size_t, decltype(release_unused_pre)> pre_guard(
+      &pre_reserved, release_unused_pre);
+
+  const string buf_name = "tl_jit_obj_" + std::to_string(seq);
   llvm::orc::ResourceTrackerSP rt;
   vector<pair<string, void*>> resolved;
   resolved.reserve(exported.size());
-  {
-    const auto t_link = SteadyClock::now();
-    std::scoped_lock lk(link_mu_);
-    rt = jit_->getMainJITDylib().createResourceTracker();
-    auto fail = [&](llvm::Error err) {
-      llvm::consumeError(std::move(err));
-      llvm::consumeError(rt->remove());
-      ProcessMemoryBudget::Global().Release(MemoryPoolKind::kColumnar, charge);
-      return nullptr;
-    };
-    if (llvm::Error err = jit_->addObjectFile(rt, std::move(obj_buf))) {
-      return fail(std::move(err));
-    }
-    for (const auto& [orig, mangled] : exported) {
-      auto sym = jit_->lookup(mangled);
-      if (!sym) {
-        return fail(sym.takeError());
-      }
-      resolved.emplace_back(orig, sym->toPtr<void*>());
-    }
-    compile_us.jitlink = ElapsedUs(t_link);
+  for (const auto& [orig, mangled] : exported) {
+    (void)mangled;
+    resolved.emplace_back(orig, nullptr);
   }
+  size_t charge = 0;
+  bool linked = false;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    std::unique_ptr<llvm::MemoryBuffer> obj_buf;
+    if (attempt == 0) {
+      obj_buf = llvm::MemoryBuffer::getMemBufferCopy(
+          llvm::StringRef(obj_vec.data(), obj_vec.size()), buf_name);
+    } else {
+      obj_buf = make_unique<llvm::SmallVectorMemoryBuffer>(std::move(obj_vec),
+                                                           buf_name, false);
+    }
+    SlabJitLinkMemoryManager::LinkBudgetScope scope{.pre_reserved =
+                                                        &pre_reserved};
+    bool ok = true;
+    {
+      const auto t_link = SteadyClock::now();
+      std::scoped_lock lk(link_mu_);
+      SlabJitLinkMemoryManager::ScopedLinkBudget scope_guard(*slab_mm_, &scope);
+      try {
+        rt = jit_->getMainJITDylib().createResourceTracker();
+        auto fail = [&](llvm::Error err) {
+          llvm::consumeError(std::move(err));
+          llvm::consumeError(rt->remove());
+          rt.reset();
+          ok = false;
+        };
+        if (llvm::Error err = jit_->addObjectFile(rt, std::move(obj_buf))) {
+          fail(std::move(err));
+        } else {
+          for (size_t i = 0; i < exported.size(); ++i) {
+            auto sym = jit_->lookup(exported[i].second);
+            if (!sym) {
+              fail(sym.takeError());
+              break;
+            }
+            resolved[i].second = sym->toPtr<void*>();
+          }
+        }
+      } catch (...) {
+        if (rt) {
+          llvm::consumeError(rt->remove());
+          rt.reset();
+        }
+        throw;
+      }
+      compile_us.jitlink += ElapsedUs(t_link);
+    }
+    if (ok) {
+      charge = scope.committed_standard;
+      linked = true;
+      break;
+    }
+    if (attempt == 1) break;
+    // Retry once outside link_mu_ if linking failed due to reclaimable slab
+    // space or a kColumnar shortfall beyond the initial estimate.
+    if (scope.slab_exhausted) {
+      const size_t want = std::max(scope.slab_needed, page_sz);
+      if (JitCacheRegistry::Global().Reclaim(
+              want, JitCacheRegistry::Mode::kReleaseCode) == 0) {
+        break;
+      }
+      continue;
+    }
+    if (scope.shortfall > 0) {
+      if (!mem_budget.TryReserveWithReclaim(MemoryPoolKind::kColumnar,
+                                            scope.shortfall)) {
+        break;
+      }
+      pre_reserved += scope.shortfall;
+      continue;
+    }
+    break;
+  }
+  pre_guard.reset();
+  if (!linked) {
+    return nullptr;
+  }
+  auto release_rt = [this](llvm::orc::ResourceTrackerSP* p) noexcept {
+    if (p != nullptr && *p) {
+      RemoveTracker(*p);
+      p->reset();
+    }
+  };
+  std::unique_ptr<llvm::orc::ResourceTrackerSP, decltype(release_rt)> rt_guard(
+      &rt, release_rt);
   compile_us.total = compile_us.tm + compile_us.ir_build + compile_us.verify +
                      compile_us.middle_end + compile_us.backend +
                      compile_us.jitlink;
@@ -1248,12 +1928,17 @@ std::shared_ptr<const CompiledModuleHandle> SharedOrcJitEngine::CompileModule(
     stats_entry->seq = seq;
     stats_entry->tier = tier;
     stats_entry->compile_us = compile_us;
-    JitStatsRegistry::Global().Add(stats_entry);
+  }
+  auto handle = std::make_shared<CompiledModuleHandle>(
+      std::move(rt), std::move(resolved), charge, /*charged_to_budget=*/false,
+      stats_entry);
+  (void)rt_guard.release();
+  if (stats_entry) {
+    JitStatsRegistry::Global().Add(std::move(stats_entry));
   }
   total_compiles_.fetch_add(1, kRelaxed);
   compiles_by_tier_[static_cast<size_t>(tier)].fetch_add(1, kRelaxed);
-  return std::make_shared<CompiledModuleHandle>(
-      std::move(rt), std::move(resolved), charge, true, std::move(stats_entry));
+  return handle;
 }
 void SharedOrcJitEngine::RemoveTracker(
     const llvm::orc::ResourceTrackerSP& tracker) noexcept {
@@ -1312,6 +1997,47 @@ uint64_t TotalJitOverlapViolationsForTest() noexcept {
 void FlushJitStatsForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
   JitStatsRegistry::Global().Flush();
+#endif
+}
+#ifdef TINYLAMB_HAS_LLVM
+JitSlabStatsForTest SharedOrcJitEngine::SlabStatsForTest() const noexcept {
+  return slab_mm_ ? slab_mm_->Stats() : JitSlabStatsForTest{};
+}
+size_t SharedOrcJitEngine::SetSlabCapForTest(
+    size_t max_committed_bytes) noexcept {
+  return slab_mm_ ? slab_mm_->SetMaxCommittedForTest(max_committed_bytes) : 0;
+}
+#endif
+JitSlabStatsForTest GetJitSlabStatsForTest() noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  const auto* engine = g_jit_engine_instance.load(std::memory_order_acquire);
+  return engine ? engine->SlabStatsForTest() : JitSlabStatsForTest{};
+#else
+  return {};
+#endif
+}
+ScopedJitSlabCapForTest::ScopedJitSlabCapForTest(
+    size_t max_committed_bytes) noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  auto& engine = SharedOrcJitEngine::Global();
+  if (engine.Available()) {
+    prev_ = engine.SetSlabCapForTest(max_committed_bytes);
+    active_ = true;
+  }
+#else
+  (void)max_committed_bytes;
+  (void)prev_;
+  (void)active_;
+#endif
+}
+ScopedJitSlabCapForTest::~ScopedJitSlabCapForTest() noexcept {
+#ifdef TINYLAMB_HAS_LLVM
+  if (active_ && !IsJitProcessExiting()) {
+    (void)SharedOrcJitEngine::Global().SetSlabCapForTest(prev_);
+  }
+#else
+  (void)prev_;
+  (void)active_;
 #endif
 }
 }  // namespace jit_detail

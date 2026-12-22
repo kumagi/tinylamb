@@ -31,8 +31,13 @@
 #if __has_include(<llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>)
 #include <llvm/ExecutionEngine/Orc/AbsoluteSymbols.h>
 #endif
+#include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
 #include <llvm/ExecutionEngine/Orc/Core.h>
+#if LLVM_VERSION_MAJOR >= 23
+#include <llvm/ExecutionEngine/Orc/EHFrameRegistrationPlugin.h>
+#endif
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
+#include <llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
@@ -52,6 +57,7 @@
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/Error.h>
 #include <llvm/Support/ModRef.h>
 #pragma GCC diagnostic pop
 #endif
@@ -173,6 +179,38 @@ class ScopedJitCompileTierForTest {
 // still-existing `TINYLAMB_JIT_DUMP_DIR` captured at compile time (also run
 // automatically at process exit). No-op when LLVM is disabled.
 void FlushJitStatsForTest() noexcept;
+
+// Snapshot of the global <2 GiB JITLink slab memory manager (M10). All fields
+// are zero when LLVM is disabled or before the JIT engine is initialized.
+struct JitSlabStatsForTest {
+  uintptr_t base{0};
+  size_t capacity_bytes{0};
+  size_t page_size{0};
+  size_t committed_bytes{0};
+  size_t free_span_count{0};
+  size_t live_span_count{0};
+  uint64_t total_allocs{0};
+  uint64_t total_frees{0};
+  uint64_t exhaustion_count{0};
+};
+[[nodiscard]] JitSlabStatsForTest GetJitSlabStatsForTest() noexcept;
+
+// Temporarily caps committed bytes in the global JITLink slab to exercise
+// graceful exhaustion/reclaim without reserving 2 GiB of RSS. `SIZE_MAX`
+// restores full slab capacity. No-op when LLVM is disabled.
+class ScopedJitSlabCapForTest {
+ public:
+  explicit ScopedJitSlabCapForTest(size_t max_committed_bytes) noexcept;
+  ScopedJitSlabCapForTest(const ScopedJitSlabCapForTest&) = delete;
+  ScopedJitSlabCapForTest& operator=(const ScopedJitSlabCapForTest&) = delete;
+  ScopedJitSlabCapForTest(ScopedJitSlabCapForTest&&) = delete;
+  ScopedJitSlabCapForTest& operator=(ScopedJitSlabCapForTest&&) = delete;
+  ~ScopedJitSlabCapForTest() noexcept;
+
+ private:
+  size_t prev_{0};
+  bool active_{false};
+};
 
 // Keyed singleflight + bounded LRU cache; compile_fn and eviction dtors run
 // outside mu_, and ReclaimTryLock uses try_to_lock to avoid lock inversions.
@@ -480,6 +518,63 @@ class CompiledModuleHandle {
   std::shared_ptr<JitKernelStatsEntry> stats_;
 };
 
+class SlabJitLinkMemoryManager;
+
+// Wires an explicit JITLink `ObjectLinkingLayer` backed by `SlabMm::Create()`
+// into `builder`, isolating the LLVM 23 `LLJITBuilder` ownership/signature
+// change in one place. On LLVM >= 23 `LLJIT` owns the memory manager
+// (`owned_slab_mm` stays null); on LLVM 21/22 `owned_slab_mm` owns it and must
+// outlive `LLJIT`. `raw_slab` is populated before `builder.create()` returns
+// (so `raw_slab` must outlive `builder.create()`).
+template <typename SlabMm>
+bool ConfigureJitLinkObjectLayer(llvm::orc::LLJITBuilder& builder,
+                                 std::unique_ptr<SlabMm>& owned_slab_mm,
+                                 SlabMm*& raw_slab) {
+#if LLVM_VERSION_MAJOR >= 23
+  (void)owned_slab_mm;
+  builder.setMemoryManagerCreator(
+      [&raw_slab](llvm::orc::ExecutionSession&)
+          -> llvm::Expected<
+              std::unique_ptr<llvm::jitlink::JITLinkMemoryManager>> {
+        auto mm = SlabMm::Create();
+        if (!mm) {
+          return llvm::make_error<llvm::StringError>(
+              "failed to reserve JITLink slab", llvm::inconvertibleErrorCode());
+        }
+        raw_slab = mm.get();
+        return std::unique_ptr<llvm::jitlink::JITLinkMemoryManager>(
+            std::move(mm));
+      });
+  builder.setObjectLinkingLayerCreator(
+      [](llvm::orc::ExecutionSession& es,
+         llvm::jitlink::JITLinkMemoryManager& mm)
+          -> llvm::Expected<std::unique_ptr<llvm::orc::ObjectLayer>> {
+        auto oll = std::make_unique<llvm::orc::ObjectLinkingLayer>(es, mm);
+        if (auto eh = llvm::orc::EHFrameRegistrationPlugin::Create(es)) {
+          oll->addPlugin(std::move(*eh));
+        } else {
+          llvm::consumeError(eh.takeError());
+        }
+        return oll;
+      });
+  return true;
+#else
+  owned_slab_mm = SlabMm::Create();
+  if (!owned_slab_mm) return false;
+  raw_slab = owned_slab_mm.get();
+  // LLVM 21/22 ObjectLinkingLayerCreator takes (ExecutionSession&) (the Triple
+  // parameter was removed in LLVM 21; JITLinkMemoryManager& was added in 23).
+  // EHFrameRegistrationPlugin::Create(es) is omitted here because all emitted
+  // JIT entry points are `nounwind` and its factory signature changed in 23.
+  builder.setObjectLinkingLayerCreator(
+      [raw_slab](llvm::orc::ExecutionSession& es)
+          -> llvm::Expected<std::unique_ptr<llvm::orc::ObjectLayer>> {
+        return std::make_unique<llvm::orc::ObjectLinkingLayer>(es, *raw_slab);
+      });
+  return true;
+#endif
+}
+
 // Shared host LLJIT: parallel tiered IR/MC codegen, locked link per
 // ResourceTracker.
 // NOLINTNEXTLINE(clang-analyzer-optin.performance.Padding)
@@ -512,12 +607,18 @@ class SharedOrcJitEngine {
   [[nodiscard]] uint64_t TotalRemovalsForTest() const noexcept {
     return total_removals_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] JitSlabStatsForTest SlabStatsForTest() const noexcept;
+  [[nodiscard]] size_t SetSlabCapForTest(size_t max_committed_bytes) noexcept;
 
  private:
   struct CompilerPool;
   SharedOrcJitEngine();
   ~SharedOrcJitEngine();
+  // Owned only on LLVM 21/22 (null on LLVM >= 23, where LLJIT owns the slab).
+  // Declared before `jit_` so LLJIT tears down ObjectLinkingLayer first.
+  std::unique_ptr<SlabJitLinkMemoryManager> owned_slab_mm_;
   std::unique_ptr<llvm::orc::LLJIT> jit_;
+  SlabJitLinkMemoryManager* slab_mm_{nullptr};
   std::unique_ptr<llvm::orc::JITTargetMachineBuilder> jtmb_;
   std::unique_ptr<CompilerPool> compiler_pool_;
   llvm::DataLayout data_layout_{""};

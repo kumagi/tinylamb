@@ -632,10 +632,10 @@ if(LLVM_FOUND AND TINYLAMB_ENABLE_LLVM_JIT)
             ${LLVM_INCLUDE_DIRS})
     if(LLVM_LINK_LLVM_DYLIB AND TARGET LLVM)
         llvm_config(tinylamb_expression USE_SHARED
-                Core OrcJIT ExecutionEngine RuntimeDyld Support Passes native)
+                Core OrcJIT JITLink ExecutionEngine RuntimeDyld Support Passes native)
     else()
         llvm_map_components_to_libnames(TINYLAMB_LLVM_LIBS
-                Core OrcJIT ExecutionEngine RuntimeDyld Support Passes native)
+                Core OrcJIT JITLink ExecutionEngine RuntimeDyld Support Passes native)
         target_link_libraries(tinylamb_expression PUBLIC ${TINYLAMB_LLVM_LIBS})
     endif()
 endif()

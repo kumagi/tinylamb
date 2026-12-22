@@ -167,6 +167,13 @@ waiting on an outer one.
      run **outside** `link_mu_` (error paths inside `CompileModule` only call
      non-blocking `Release(kColumnar, ...)`). Never acquires storage, page,
      transaction, or catalog locks.
+   - `SlabJitLinkMemoryManager::mu_` (`expression/jit.cpp`): leaf lock strictly
+     below `SharedOrcJitEngine::link_mu_`, guarding the `<2 GiB` slab's
+     coalescing free-list, live-span table, and active `LinkBudgetScope`
+     pointer. Never calls `TryReserveWithReclaim`, `mprotect`, `madvise`,
+     `LLJIT`, or any other lock while held (`allocate()` under `link_mu_` uses
+     only non-reclaiming `TryReserve(kColumnar, ...)` outside `mu_`; budget
+     reclaim and 1-shot retry run strictly outside `link_mu_`).
    - `RegistryMutex()` (`std::shared_mutex` in `expression/sql_udf.cpp`) is a
      leaf lock; it never calls into storage/page/transaction layers or
      `TryReserveWithReclaim` while held.
