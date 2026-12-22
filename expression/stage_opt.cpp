@@ -1054,6 +1054,23 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           f.int_range = IntRange::Bounded(0, 1);
           f.range_strength = FactStrength::kProven;
         }
+        // G6: propagate strict nullability from the canonical OpTraits table.
+        // `null_strict && !non_null_on_non_null` (e.g. SAFE_*) may only
+        // propagate kAlwaysNull, never kNotNull.
+        const OpTraits traits = GetScalarFunctionTraits(inst.builtin);
+        if (traits.null_strict && inst.arity >= 1) {
+          const auto& f0 = result.facts[program.CallArg(i, 0)];
+          NullState ns = f0.null_state;
+          FactStrength ns_s = f0.null_strength;
+          for (uint8_t a = 1; a < inst.arity; ++a) {
+            const auto& af = result.facts[program.CallArg(i, a)];
+            std::tie(ns, ns_s) = StrictNullWithStrength(ns, ns_s, af.null_state,
+                                                        af.null_strength);
+          }
+          if (traits.non_null_on_non_null || ns == NullState::kAlwaysNull) {
+            set_null(f, ns, ns_s);
+          }
+        }
         using enum ScalarFunctionId;
         const bool is_safe_arith =
             inst.builtin == kSafeAdd || inst.builtin == kSafeSubtract ||
