@@ -8586,6 +8586,8 @@ void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
   using L = ExactF64Sum::Layout;
   auto* start = u.BB(fn, "exact.valid");
   auto* update = u.BB(fn, "exact.add");
+  auto* zero_chk = u.BB(fn, "exact.zchk");
+  auto* zero_bb = u.BB(fn, "exact.zero");
   auto* runtime = u.BB(fn, "exact.maintain");
   auto* fail = u.BB(fn, "allocation_failed");
   auto* next = u.BB(fn, "continue_commit");
@@ -8602,7 +8604,7 @@ void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
   // window has base 255 so cannot pass this check.
   auto* regular =
       u.And(u.Ult(shift, u.I64(2046)), u.Ult(count, u.I32(L::carry - 1)));
-  CBr(u, u.And(inside, regular), update, runtime, u.LikelyWeights());
+  CBr(u, u.And(inside, regular), update, zero_chk, u.LikelyWeights());
   SetIP(u, update);
   auto* wide = u.Load(u.ptr, at(L::wide));
   auto* digits =
@@ -8621,6 +8623,17 @@ void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
   u.Store(u.Add(count, u.I32(1)), at(L::pending));
   auto* flags = at(L::flags);
   u.Store(u.Or(u.Load(u.i8, flags), I8(u, L::finite)), flags);
+  Br(u, next);
+  SetIP(u, zero_chk);
+  // Handle ±0.0 inline (matches ExactF64Sum::TryAddBits) without calling
+  // TinylambExactAddBits; normal in-window values still take only 1 branch.
+  CBr(u, u.Eq(u.Shl(bits, u.I64(1)), u.I64(0)), zero_bb, runtime);
+  SetIP(u, zero_bb);
+  auto* zflag =
+      u.Sel(u.Slt(bits, u.I64(0)), I8(u, ExactF64Sum::kFlagSeen),
+            I8(u, ExactF64Sum::kFlagSeen | ExactF64Sum::kFlagNonNegativeZero));
+  auto* zflags = at(L::flags);
+  u.Store(u.Or(u.Load(u.i8, zflags), zflag), zflags);
   Br(u, next);
   SetIP(u, runtime);
   // EmitExactAdd reads/writes dst->wide_->digits in IR, so Other stays ModRef
@@ -8655,7 +8668,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   auto* it = outer->arg_begin();
   Val *gids = it++, *count = it++, *values = it++, *nulls = it++,
       *state_buf = it++, *mapping = it++, *offset = it++, *weights = it++,
-      *packed = it++;
+      *flags_arg = it++;
   u.Entry(outer);
   // Hoist per-aggregate column descriptors once outside the row loop, loading
   // only slots actually referenced so callers may pass null for unused arrays.
@@ -8678,7 +8691,7 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   inner_args.Add(&mapping, false, true, false, true);
   inner_args.Add(&offset);
   inner_args.Add(&weights, false, true, false, true);
-  inner_args.Add(&packed);
+  inner_args.Add(&flags_arg);
   for (size_t a = 0; a < specs.size(); ++a) {
     inner_args.Add(&col_vals[a], false, true, false, true);
     inner_args.Add(&col_nulls[a], false, true, false, true);
@@ -8695,15 +8708,15 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   }
   BB *single_check = u.BB(fn, "single.check"),
      *single_entry = u.BB(fn, "single.entry"),
-     *gen_entry = u.BB(fn, "gen.entry"), *loop = u.BB(fn, "loop"),
-     *body = u.BB(fn, "body"), *store = u.BB(fn, "commit"),
-     *error = u.BB(fn, "reject"), *done = u.BB(fn, "done");
+     *gen_entry = u.BB(fn, "gen.entry"), *done = u.BB(fn, "done");
+  auto* packed = u.And(flags_arg, u.I64(1));
+  auto* enable_pf = u.Ne(u.And(flags_arg, u.I64(2)), u.I64(0));
   auto* is_single = u.b.CreateIsNull(gids);
   auto* unit_weight = u.b.CreateIsNull(weights);
   auto* dense = u.b.CreateIsNull(mapping);
   constexpr uint64_t kGroupAggPrefetchDistance = 8;
   auto* prefetch_fn = u.Intrinsic(Intr::prefetch, {u.ptr});
-  Val* can_pf = u.And(u.Not(is_single), unit_weight);
+  Val* can_pf = u.And(u.Not(is_single), enable_pf);
   Val* pf_dist = u.I64(kGroupAggPrefetchDistance);
   auto* f64 = u.b.getDoubleTy();
   auto* wide = u.b.getInt128Ty();
@@ -8811,12 +8824,14 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   // hot loop; replays uncommitted tile via TinylambExactAddBits on oow).
   bool emitted_k5b = false;
   if (simd_width >= 2U && specs.size() == 1 &&
-      specs[0].kind == Agg::kSumDouble && !specs[0].lazy_exact_f64) {
+      specs[0].kind == Agg::kSumDouble) {
     emitted_k5b = true;
     const auto& f0 = layout.fields[0];
     BB* k5b_go = u.BB(fn, "ga.k5b.go");
     BB* k5b_fb = u.BB(fn, "ga.k5b.fb");
-    CBr(u, dense, k5b_go, k5b_fb);
+    Val* k5b_cond =
+        specs[0].lazy_exact_f64 ? u.And(dense, init_is_exact[0]) : dense;
+    CBr(u, k5b_cond, k5b_go, k5b_fb);
     SetIP(u, k5b_go);
     Val* dst = u.Load(u.ptr, byte_at(rec0, f0.value_offset));
     Val* w0 = u.I64(31);
@@ -9355,212 +9370,241 @@ bool CodegenBuilder::EmitGroupAgg(span<const JitGroupAggSpec> specs,
   gen_start->addIncoming(u.I64(0), single_check);
   gen_start->addIncoming(u.I64(0), single_reject);
   gen_start->addIncoming(tile_start, commit_end);
-  Br(u, loop);
-  SetIP(u, loop);
-  auto* i = u.b.CreatePHI(u.i64, 2, "logical_row");
-  i->addIncoming(gen_start, gen_entry);
-  CBr(u, u.Ult(i, count), body, done);
-  SetIP(u, body);
-  auto* logical = u.Add(i, offset);
-  auto* physical = u.IfElse(
-      dense, "row", [&] { return logical; },
-      [&] { return PhysicalRow(mapping, logical); });
-  auto* weight = u.IfElse(
-      unit_weight, "weight", [&]() -> Val* { return u.I64(1); },
-      [&] { return u.Z64(u.LoadAt(u.i32, weights, i)); });
-  auto* step = u.Sel(u.Eq(packed, u.I64(0)), weight, u.I64(1));
-  auto* failed = u.Or(u.Eq(weight, u.I64(0)), u.Ult(u.Sub(count, i), step));
-  auto* gid = u.IfElse(
-      is_single, "gid", [&]() -> Val* { return u.I64(0); },
-      [&] { return u.Z64(u.LoadAt(u.i32, gids, i)); });
-  Val* rec = rec_ptr(gid);
-  // Software-prefetch the upcoming group's packed record ahead of `gids`.
-  // Guarded on `gids != nullptr && weights == nullptr && i + dist < count`
-  // so weighted non-head entries and single-group runs are never read.
-  BB* pf_bb = u.BB(fn, "ga.pf");
-  BB* pf_cont = u.BB(fn, "ga.pf.cont");
-  CBr(u, u.And(can_pf, u.Ult(pf_dist, u.Sub(count, i))), pf_bb, pf_cont);
-  SetIP(u, pf_bb);
-  Val* pf_gid = u.Z64(u.LoadAt(u.i32, gids, u.Add(i, pf_dist)));
-  Val* pf_rec = rec_ptr(pf_gid);
-  u.b.CreateCall(prefetch_fn, {pf_rec, u.I32(1), u.I32(3), u.I32(1)});
-  if (layout.record_bytes > 64) {
-    u.b.CreateCall(prefetch_fn, {byte_at(pf_rec, layout.record_bytes - 1),
-                                 u.I32(1), u.I32(3), u.I32(1)});
-  }
-  Br(u, pf_cont);
-  SetIP(u, pf_cont);
-
-  // Append stores to a separate block chain. Its only incoming edge is
-  // emitted after the last fallible transition has been checked.
-  BB* tail = store;
-  auto commit = [&](auto write) {
-    auto* check = u.b.GetInsertBlock();
-    SetIP(u, tail);
-    write();
-    tail = u.b.GetInsertBlock();
-    SetIP(u, check);
-  };
-  for (size_t a = 0; a < specs.size(); ++a) {
-    const auto& spec = specs[a];
-    const auto& f = layout.fields[a];
-    auto* row = spec.logical ? logical : physical;
-    Val* valid = BTrue(u);
-    if (spec.nullable && spec.kind != Agg::kCountStar)
-      valid = u.Not(IsNull(col_nulls[a], row));
-    Val* cnt = nullptr;
-    if (f.has_count) {
-      Val* c_addr = byte_at(rec, f.count_offset);
-      cnt = u.Load(u.i64, c_addr);
-      auto [updated, overflow] = EmitOvf(u, Intr::sadd_with_overflow, cnt,
-                                         u.Sel(valid, weight, u.I64(0)));
-      failed = u.Or(failed, overflow);
-      commit([&] { u.Store(updated, c_addr); });
+  // Unswitch `unit_weight` once at gen.entry so the common unweighted loop
+  // drops the per-row weight load, run-straddle check, i128 multiply in
+  // kSumInt64, and weight == 1 guard in kSumDouble.
+  BB* unit_loop = u.BB(fn, "loop");
+  BB* weighted_loop = u.BB(fn, "loop.w");
+  CBr(u, unit_weight, unit_loop, weighted_loop, u.LikelyWeights());
+  auto emit_gen_loop = [&](bool is_unit_weight, BB* loop) -> bool {
+    BB* body = u.BB(fn, is_unit_weight ? "body" : "body.w");
+    BB* store = u.BB(fn, is_unit_weight ? "commit" : "commit.w");
+    BB* error = u.BB(fn, is_unit_weight ? "reject" : "reject.w");
+    SetIP(u, loop);
+    auto* i = u.b.CreatePHI(u.i64, 2, "logical_row");
+    i->addIncoming(gen_start, gen_entry);
+    CBr(u, u.Ult(i, count), body, done);
+    SetIP(u, body);
+    auto* logical = u.Add(i, offset);
+    auto* physical = u.IfElse(
+        dense, "row", [&] { return logical; },
+        [&] { return PhysicalRow(mapping, logical); });
+    Val* weight = is_unit_weight ? static_cast<Val*>(u.I64(1))
+                                 : u.Z64(u.LoadAt(u.i32, weights, i));
+    Val* step = is_unit_weight
+                    ? static_cast<Val*>(u.I64(1))
+                    : u.Sel(u.Eq(packed, u.I64(0)), weight, u.I64(1));
+    Val* failed = is_unit_weight ? static_cast<Val*>(BFalse(u))
+                                 : u.Or(u.Eq(weight, u.I64(0)),
+                                        u.Ult(u.Sub(count, i), step));
+    auto* gid = u.IfElse(
+        is_single, "gid", [&]() -> Val* { return u.I64(0); },
+        [&] { return u.Z64(u.LoadAt(u.i32, gids, i)); });
+    Val* rec = rec_ptr(gid);
+    if (is_unit_weight) {
+      // Software-prefetch the upcoming group's packed record ahead of `gids`
+      // only when `state_bytes > L2` (`enable_pf`), `gids != nullptr`, and
+      // `i + dist < count` (never on weighted runs or L2-resident tables).
+      BB* pf_bb = u.BB(fn, "ga.pf");
+      BB* pf_cont = u.BB(fn, "ga.pf.cont");
+      CBr(u, u.And(can_pf, u.Ult(pf_dist, u.Sub(count, i))), pf_bb, pf_cont);
+      SetIP(u, pf_bb);
+      Val* pf_gid = u.Z64(u.LoadAt(u.i32, gids, u.Add(i, pf_dist)));
+      Val* pf_rec = rec_ptr(pf_gid);
+      u.b.CreateCall(prefetch_fn, {pf_rec, u.I32(1), u.I32(3), u.I32(1)});
+      if (layout.record_bytes > 64) {
+        u.b.CreateCall(prefetch_fn, {byte_at(pf_rec, layout.record_bytes - 1),
+                                     u.I32(1), u.I32(3), u.I32(1)});
+      }
+      Br(u, pf_cont);
+      SetIP(u, pf_cont);
     }
-    if (spec.kind == Agg::kCountStar || spec.kind == Agg::kCountExpr) continue;
 
-    auto* raw = u.LoadAt(u.i64, col_vals[a], row);
-    Val* v_addr = byte_at(rec, f.value_offset);
-    // Load ExactF64Sum* directly as ptr (never via i64 + inttoptr) to keep
-    // pointer provenance intact and avoid GVN forwarding i64 into ptr.
-    Val* old = spec.kind == Agg::kSumDouble ? nullptr : u.Load(u.i64, v_addr);
-    Val* tag_val =
-        f.has_tag ? u.Load(u.i8, byte_at(rec, f.tag_offset)) : nullptr;
-    Val* first =
-        f.has_tag ? u.Eq(u.And(tag_val, I8(u, 7)), I8(u, 0))
-                  : (f.has_count ? u.Eq(cnt, u.I64(0))
-                                 : u.Not(test_bit(rec, layout.non_empty_offset,
-                                                  f.non_empty_bit)));
-    auto reject = [&](Val* bad) { failed = u.Or(failed, u.And(valid, bad)); };
-    Val* candidate = nullptr;
-    switch (spec.kind) {
-      case Agg::kSumInt64: {
-        // The checked count bounds the magnitude by INT64_MAX * 2^63.
-        // Preserve both words across batches, including weighted updates.
-        Val* h_addr = byte_at(rec, f.high_offset);
-        auto* high = u.Load(u.i64, h_addr);
-        auto* prior = u.Or(u.b.CreateShl(u.b.CreateZExt(high, wide), 64),
-                           u.b.CreateZExt(old, wide));
-        auto* scaled = u.b.CreateMul(u.b.CreateSExt(raw, wide),
-                                     u.b.CreateZExt(weight, wide));
-        auto* total = u.b.CreateAdd(
-            u.Sel(first, llvm::ConstantInt::get(wide, 0), prior), scaled);
-        candidate = u.Sel(valid, u.b.CreateTrunc(total, u.i64), old);
-        auto* next_high = u.Sel(
-            valid, u.b.CreateTrunc(u.b.CreateLShr(total, 64), u.i64), high);
-        commit([&] { u.Store(next_high, h_addr); });
-        break;
+    // Append stores to a separate block chain. Its only incoming edge is
+    // emitted after the last fallible transition has been checked.
+    BB* tail = store;
+    auto commit = [&](auto write) {
+      auto* check = u.b.GetInsertBlock();
+      SetIP(u, tail);
+      write();
+      tail = u.b.GetInsertBlock();
+      SetIP(u, check);
+    };
+    for (size_t a = 0; a < specs.size(); ++a) {
+      const auto& spec = specs[a];
+      const auto& f = layout.fields[a];
+      auto* row = spec.logical ? logical : physical;
+      Val* valid = BTrue(u);
+      if (spec.nullable && spec.kind != Agg::kCountStar)
+        valid = u.Not(IsNull(col_nulls[a], row));
+      Val* cnt = nullptr;
+      if (f.has_count) {
+        Val* c_addr = byte_at(rec, f.count_offset);
+        cnt = u.Load(u.i64, c_addr);
+        auto [updated, overflow] = EmitOvf(u, Intr::sadd_with_overflow, cnt,
+                                           u.Sel(valid, weight, u.I64(0)));
+        failed = u.Or(failed, overflow);
+        commit([&] { u.Store(updated, c_addr); });
       }
-      case Agg::kMinInt64:
-      case Agg::kMaxInt64:
-      case Agg::kMinDouble:
-      case Agg::kMaxDouble: {
-        Val* better;
-        if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64) {
-          better =
-              spec.kind == Agg::kMinInt64 ? u.Slt(raw, old) : u.Sgt(raw, old);
-        } else {
-          auto* val = u.b.CreateBitCast(raw, f64);
-          auto* prev = u.b.CreateBitCast(old, f64);
-          Val* prior_nan =
-              f.has_nan_bit
-                  ? test_bit(rec, layout.nan_offset, f.nan_bit)
-                  : (f.has_tag ? u.Eq(u.And(tag_val, I8(u, 7)), I8(u, 4))
-                               : static_cast<Val*>(BFalse(u)));
-          reject(u.Or(u.b.CreateFCmpUNO(val, val), prior_nan));
-          better = spec.kind == Agg::kMinDouble ? u.b.CreateFCmpOLT(val, prev)
-                                                : u.b.CreateFCmpOGT(val, prev);
-        }
-        candidate = u.Sel(u.And(valid, u.Or(first, better)), raw, old);
-        break;
-      }
-      case Agg::kSumDouble: {
-        // Never scale an exact sum or treat a promoted pointer as a double.
-        failed = u.Or(failed, u.Not(u.Eq(weight, u.I64(1))));
-        if (!spec.lazy_exact_f64) {
-          commit([&] {
-            EmitExactAdd(u, fn, u.Load(u.ptr, v_addr), raw, valid);
-            if (f.needs_non_empty_bit) {
-              set_bit_if(rec, layout.non_empty_offset, f.non_empty_bit, valid);
-            }
-          });
+      if (spec.kind == Agg::kCountStar || spec.kind == Agg::kCountExpr)
+        continue;
+
+      auto* raw = u.LoadAt(u.i64, col_vals[a], row);
+      Val* v_addr = byte_at(rec, f.value_offset);
+      // Load ExactF64Sum* directly as ptr (never via i64 + inttoptr) to keep
+      // pointer provenance intact and avoid GVN forwarding i64 into ptr.
+      Val* old = spec.kind == Agg::kSumDouble ? nullptr : u.Load(u.i64, v_addr);
+      Val* tag_val =
+          f.has_tag ? u.Load(u.i8, byte_at(rec, f.tag_offset)) : nullptr;
+      Val* first =
+          f.has_tag
+              ? u.Eq(u.And(tag_val, I8(u, 7)), I8(u, 0))
+              : (f.has_count ? u.Eq(cnt, u.I64(0))
+                             : u.Not(test_bit(rec, layout.non_empty_offset,
+                                              f.non_empty_bit)));
+      auto reject = [&](Val* bad) { failed = u.Or(failed, u.And(valid, bad)); };
+      Val* candidate = nullptr;
+      switch (spec.kind) {
+        case Agg::kSumInt64: {
+          // The checked count bounds the magnitude by INT64_MAX * 2^63.
+          // Preserve both words across batches, including weighted updates.
+          Val* h_addr = byte_at(rec, f.high_offset);
+          auto* high = u.Load(u.i64, h_addr);
+          auto* prior = u.Or(u.b.CreateShl(u.b.CreateZExt(high, wide), 64),
+                             u.b.CreateZExt(old, wide));
+          auto* scaled = is_unit_weight
+                             ? u.b.CreateSExt(raw, wide)
+                             : u.b.CreateMul(u.b.CreateSExt(raw, wide),
+                                             u.b.CreateZExt(weight, wide));
+          auto* total = u.b.CreateAdd(
+              u.Sel(first, llvm::ConstantInt::get(wide, 0), prior), scaled);
+          candidate = u.Sel(valid, u.b.CreateTrunc(total, u.i64), old);
+          auto* next_high = u.Sel(
+              valid, u.b.CreateTrunc(u.b.CreateLShr(total, 64), u.i64), high);
+          commit([&] { u.Store(next_high, h_addr); });
           break;
         }
-        auto* is_exact = f.has_tag
-                             ? u.Eq(u.And(tag_val, I8(u, 7)), I8(u, 5))
-                             : test_bit(rec, layout.exact_offset, f.exact_bit);
-        auto* is_empty = first;
-        auto* check_bb = u.BB(fn, "twosum.check");
-        auto* merge_bb = u.BB(fn, "twosum.merge");
-        auto* cur_bb = u.b.GetInsertBlock();
-        CBr(u, is_exact, merge_bb, check_bb);
-        SetIP(u, check_bb);
-        auto* x_f = u.b.CreateBitCast(raw, f64);
-        auto* cur_f = u.b.CreateBitCast(u.Load(u.i64, v_addr), f64);
-        auto* sum_f = u.b.CreateFAdd(cur_f, x_f);
-        auto* bb_f = u.b.CreateFSub(sum_f, cur_f);
-        auto* err_f =
-            u.b.CreateFAdd(u.b.CreateFSub(cur_f, u.b.CreateFSub(sum_f, bb_f)),
-                           u.b.CreateFSub(x_f, bb_f));
-        auto* sum_bits = u.b.CreateBitCast(sum_f, u.i64);
-        auto* cand_bits = u.Sel(is_empty, raw, sum_bits);
-        auto* cand_finite = EmitIsFiniteBits(u, cand_bits);
-        auto* zero_err =
-            u.b.CreateFCmpOEQ(err_f, llvm::ConstantFP::get(f64, 0.0));
-        auto* inline_ok = u.And(cand_finite, u.Or(is_empty, zero_err));
-        auto* need_promote = u.And(valid, u.Not(inline_ok));
-        auto* next_failed = u.Or(failed, need_promote);
-        Br(u, merge_bb);
-        SetIP(u, merge_bb);
-        auto* phi_cand = u.b.CreatePHI(u.i64, 2, "twosum.cand");
-        phi_cand->addIncoming(u.I64(0), cur_bb);
-        phi_cand->addIncoming(cand_bits, check_bb);
-        auto* phi_failed = u.b.CreatePHI(u.i1, 2, "twosum.fail");
-        phi_failed->addIncoming(failed, cur_bb);
-        phi_failed->addIncoming(next_failed, check_bb);
-        failed = phi_failed;
-        commit([&] {
-          auto* valid_bb = u.BB(fn, "lazy.valid");
-          auto* inline_bb = u.BB(fn, "lazy.inline");
-          auto* exact_bb = u.BB(fn, "lazy.exact");
-          auto* done_bb = u.BB(fn, "lazy.done");
-          CBr(u, valid, valid_bb, done_bb);
-          SetIP(u, valid_bb);
-          CBr(u, is_exact, exact_bb, inline_bb);
-          SetIP(u, inline_bb);
-          u.Store(phi_cand, v_addr);
-          if (f.has_tag) {
-            u.Store(I8(u, 3), byte_at(rec, f.tag_offset));
-          } else if (f.needs_non_empty_bit) {
-            set_bit_if(rec, layout.non_empty_offset, f.non_empty_bit, BTrue(u));
+        case Agg::kMinInt64:
+        case Agg::kMaxInt64:
+        case Agg::kMinDouble:
+        case Agg::kMaxDouble: {
+          Val* better;
+          if (spec.kind == Agg::kMinInt64 || spec.kind == Agg::kMaxInt64) {
+            better =
+                spec.kind == Agg::kMinInt64 ? u.Slt(raw, old) : u.Sgt(raw, old);
+          } else {
+            auto* val = u.b.CreateBitCast(raw, f64);
+            auto* prev = u.b.CreateBitCast(old, f64);
+            Val* prior_nan =
+                f.has_nan_bit
+                    ? test_bit(rec, layout.nan_offset, f.nan_bit)
+                    : (f.has_tag ? u.Eq(u.And(tag_val, I8(u, 7)), I8(u, 4))
+                                 : static_cast<Val*>(BFalse(u)));
+            reject(u.Or(u.b.CreateFCmpUNO(val, val), prior_nan));
+            better = spec.kind == Agg::kMinDouble
+                         ? u.b.CreateFCmpOLT(val, prev)
+                         : u.b.CreateFCmpOGT(val, prev);
           }
-          Br(u, done_bb);
-          SetIP(u, exact_bb);
-          EmitExactAdd(u, fn, u.Load(u.ptr, v_addr), raw, BTrue(u));
-          Br(u, done_bb);
-          SetIP(u, done_bb);
-        });
-        continue;
+          candidate = u.Sel(u.And(valid, u.Or(first, better)), raw, old);
+          break;
+        }
+        case Agg::kSumDouble: {
+          // Never scale an exact sum or treat a promoted pointer as a double.
+          if (!is_unit_weight)
+            failed = u.Or(failed, u.Not(u.Eq(weight, u.I64(1))));
+          if (!spec.lazy_exact_f64) {
+            commit([&] {
+              EmitExactAdd(u, fn, u.Load(u.ptr, v_addr), raw, valid);
+              if (f.needs_non_empty_bit) {
+                set_bit_if(rec, layout.non_empty_offset, f.non_empty_bit,
+                           valid);
+              }
+            });
+            break;
+          }
+          auto* is_exact =
+              f.has_tag ? u.Eq(u.And(tag_val, I8(u, 7)), I8(u, 5))
+                        : test_bit(rec, layout.exact_offset, f.exact_bit);
+          auto* is_empty = first;
+          auto* check_bb = u.BB(fn, "twosum.check");
+          auto* merge_bb = u.BB(fn, "twosum.merge");
+          auto* cur_bb = u.b.GetInsertBlock();
+          CBr(u, is_exact, merge_bb, check_bb);
+          SetIP(u, check_bb);
+          auto* x_f = u.b.CreateBitCast(raw, f64);
+          auto* cur_f = u.b.CreateBitCast(u.Load(u.i64, v_addr), f64);
+          auto* sum_f = u.b.CreateFAdd(cur_f, x_f);
+          auto* bb_f = u.b.CreateFSub(sum_f, cur_f);
+          auto* err_f =
+              u.b.CreateFAdd(u.b.CreateFSub(cur_f, u.b.CreateFSub(sum_f, bb_f)),
+                             u.b.CreateFSub(x_f, bb_f));
+          auto* sum_bits = u.b.CreateBitCast(sum_f, u.i64);
+          auto* cand_bits = u.Sel(is_empty, raw, sum_bits);
+          auto* cand_finite = EmitIsFiniteBits(u, cand_bits);
+          auto* zero_err =
+              u.b.CreateFCmpOEQ(err_f, llvm::ConstantFP::get(f64, 0.0));
+          auto* inline_ok = u.And(cand_finite, u.Or(is_empty, zero_err));
+          auto* need_promote = u.And(valid, u.Not(inline_ok));
+          auto* next_failed = u.Or(failed, need_promote);
+          Br(u, merge_bb);
+          SetIP(u, merge_bb);
+          auto* phi_cand = u.b.CreatePHI(u.i64, 2, "twosum.cand");
+          phi_cand->addIncoming(u.I64(0), cur_bb);
+          phi_cand->addIncoming(cand_bits, check_bb);
+          auto* phi_failed = u.b.CreatePHI(u.i1, 2, "twosum.fail");
+          phi_failed->addIncoming(failed, cur_bb);
+          phi_failed->addIncoming(next_failed, check_bb);
+          failed = phi_failed;
+          commit([&] {
+            auto* valid_bb = u.BB(fn, "lazy.valid");
+            auto* inline_bb = u.BB(fn, "lazy.inline");
+            auto* exact_bb = u.BB(fn, "lazy.exact");
+            auto* done_bb = u.BB(fn, "lazy.done");
+            CBr(u, valid, valid_bb, done_bb);
+            SetIP(u, valid_bb);
+            CBr(u, is_exact, exact_bb, inline_bb);
+            SetIP(u, inline_bb);
+            u.Store(phi_cand, v_addr);
+            if (f.has_tag) {
+              u.Store(I8(u, 3), byte_at(rec, f.tag_offset));
+            } else if (f.needs_non_empty_bit) {
+              set_bit_if(rec, layout.non_empty_offset, f.non_empty_bit,
+                         BTrue(u));
+            }
+            Br(u, done_bb);
+            SetIP(u, exact_bb);
+            EmitExactAdd(u, fn, u.Load(u.ptr, v_addr), raw, BTrue(u));
+            Br(u, done_bb);
+            SetIP(u, done_bb);
+          });
+          continue;
+        }
+        default:
+          return false;
       }
-      default:
-        return false;
+      commit([&] {
+        if (candidate) u.Store(candidate, v_addr);
+        if (f.has_tag && spec.meta_kind_byte != 0) {
+          u.Store(
+              u.Sel(u.And(valid, first), I8(u, spec.meta_kind_byte), tag_val),
+              byte_at(rec, f.tag_offset));
+        } else if (f.needs_non_empty_bit) {
+          set_bit_if(rec, layout.non_empty_offset, f.non_empty_bit, valid);
+        }
+      });
     }
-    commit([&] {
-      if (candidate) u.Store(candidate, v_addr);
-      if (f.has_tag && spec.meta_kind_byte != 0) {
-        u.Store(u.Sel(u.And(valid, first), I8(u, spec.meta_kind_byte), tag_val),
-                byte_at(rec, f.tag_offset));
-      } else if (f.needs_non_empty_bit) {
-        set_bit_if(rec, layout.non_empty_offset, f.non_empty_bit, valid);
-      }
-    });
+    CBr(u, failed, error, store, u.UnlikelyWeights());
+    SetIP(u, tail);
+    i->addIncoming(u.Add(i, step), tail);
+    Br(u, loop);
+    SetIP(u, error);
+    Ret(u, i);
+    return true;
+  };
+  if (!emit_gen_loop(/*is_unit_weight=*/true, unit_loop) ||
+      !emit_gen_loop(/*is_unit_weight=*/false, weighted_loop)) {
+    return false;
   }
-  CBr(u, failed, error, store, u.UnlikelyWeights());
-  SetIP(u, tail);
-  i->addIncoming(u.Add(i, step), tail);
-  Br(u, loop);
-  SetIP(u, error);
-  Ret(u, i);
   SetIP(u, done);
   Ret(u, count);
   if (emitted_k5b) jit_detail::DisableFnLoopVectorization(*fn);
@@ -9645,7 +9689,7 @@ optional<JitGroupAggKernel> JitGroupAggKernel::Compile(
         IrUnit u("tinylamb_group_agg");
         unsigned ga_simd_w = 0;
         if (tier != jit_detail::JitCompileTier::kTierD && specs.size() == 1 &&
-            specs[0].kind == Agg::kSumDouble && !specs[0].lazy_exact_f64) {
+            specs[0].kind == Agg::kSumDouble) {
           if (const auto feats = jit_detail::TryGetHostTargetFeaturesLE())
             ga_simd_w = jit_detail::SimdLaneWidth64(*feats);
         }
@@ -9684,7 +9728,8 @@ size_t JitGroupAggKernel::Execute(const uint32_t* gids, size_t count,
                                   const uint64_t* const* col_nulls,
                                   uint8_t* state_buf, const uint32_t* mapping,
                                   size_t offset, const uint32_t* multiplicities,
-                                  Encoding encoding) const noexcept {
+                                  Encoding encoding,
+                                  size_t state_bytes) const noexcept {
   if (!impl_ || impl_->fn == nullptr || count == 0) {
     return count;
   }
@@ -9698,9 +9743,12 @@ size_t JitGroupAggKernel::Execute(const uint32_t* gids, size_t count,
                              offset, multiplicities, encoding)) {
     return 0;
   }
-  return static_cast<size_t>(CallJit(
-      impl_->fn, gids, U64(count), col_vals, col_nulls, state_buf, mapping,
-      U64(offset), multiplicities, static_cast<uint64_t>(encoding)));
+  const uint64_t pf_flag =
+      state_bytes > TileSizingOptions::kDefaultL2PerCoreBytes ? 2ULL : 0ULL;
+  const uint64_t flags = static_cast<uint64_t>(encoding) | pf_flag;
+  return static_cast<size_t>(CallJit(impl_->fn, gids, U64(count), col_vals,
+                                     col_nulls, state_buf, mapping, U64(offset),
+                                     multiplicities, flags));
 }
 
 const AggStateLayout& JitGroupAggKernel::Layout() const noexcept {

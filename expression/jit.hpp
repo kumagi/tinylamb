@@ -242,12 +242,18 @@ class JitGroupAggKernel {
   // position carries the entire weight. Return offsets always index input
   // positions, independently of how many logical rows they represent.
   enum class Encoding : uint8_t { kExpanded, kRepresentatives };
-  [[nodiscard]] size_t Execute(
-      const uint32_t* gids, size_t count, const int64_t* const* col_vals,
-      const uint64_t* const* col_nulls, uint8_t* state_buf,
-      const uint32_t* mapping = nullptr, size_t offset = 0,
-      const uint32_t* multiplicities = nullptr,
-      Encoding encoding = Encoding::kExpanded) const noexcept;
+  // `state_bytes` (when > 0) gives the live `state_buf` footprint; software
+  // prefetching is emitted only when `state_bytes` exceeds the default L2
+  // per-core budget (256 KiB).
+  [[nodiscard]] size_t Execute(const uint32_t* gids, size_t count,
+                               const int64_t* const* col_vals,
+                               const uint64_t* const* col_nulls,
+                               uint8_t* state_buf,
+                               const uint32_t* mapping = nullptr,
+                               size_t offset = 0,
+                               const uint32_t* multiplicities = nullptr,
+                               Encoding encoding = Encoding::kExpanded,
+                               size_t state_bytes = 0) const noexcept;
 
   [[nodiscard]] const AggStateLayout& Layout() const noexcept;
   [[nodiscard]] size_t RecordBytes() const noexcept;
