@@ -2501,7 +2501,6 @@ ExecOr ExecuteAnalyze(Database& database, Txn& ctx,
   }
   vector<Row> rows;
   rows.reserve(tables.size());
-  bool compacted = false;
   {
     optional<QueryMemoryGrant> owned_grant;
     OocQueryMetrics ooc_metrics;
@@ -2542,8 +2541,10 @@ ExecOr ExecuteAnalyze(Database& database, Txn& ctx,
       const auto tp =
           ResolveSessionTempTable(database.CatalogInstanceId(), table);
       const Str& phys = tp ? *tp : table;
-      if (!tp && database.AutoCompactTableForAnalyze(ctx, phys)) {
-        compacted = true;
+      // AutoCompactTableForAnalyze already checkpoints via
+      // CompactTableImpl(..., write_checkpoint=true) before dropping backups.
+      if (!tp) {
+        (void)database.AutoCompactTableForAnalyze(ctx, phys);
       }
       if (const Status st = database.RefreshStatistics(ctx, phys); st != kOk) {
         return (st == SC::kNotExists && st.GetMessage().empty())
@@ -2561,9 +2562,6 @@ ExecOr ExecuteAnalyze(Database& database, Txn& ctx,
           vector<Value>{Value(Str("ANALYZE")), Value(Str(table)),
                         Value(static_cast<int64_t>(stats->Rows()))});
     }
-  }
-  if (compacted) {
-    RETURN_IF_FAIL(database.WriteCheckpoint().GetStatus());
   }
   return Executor(make_shared<ConstantExecutor>(std::move(rows)));
 }

@@ -5797,4 +5797,52 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       AnalyzeAutoCompactsOnlyTargetWithoutSecondCheckpoint) {
+  const std::string prefix = "analyze_single_ckpt_" + RandomString(12);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    SqlEngine eng(*db);
+    {
+      TransactionContext setup = db->BeginContext();
+      RunSql(&eng, &setup, "CREATE TABLE an_a (id INT64, v INT64)");
+      RunSql(&eng, &setup, "CREATE TABLE an_b (id INT64, v INT64)");
+      RunSql(&eng, &setup, "INSERT INTO an_a VALUES (1, 10), (2, 20), (3, 30)");
+      RunSql(&eng, &setup, "INSERT INTO an_b VALUES (1, 100), (2, 200)");
+      ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+    }
+
+    {
+      TransactionContext an = db->BeginContext();
+      const auto res = RunSql(&eng, &an, "ANALYZE an_a");
+      ASSERT_EQ(res.size(), 1U);
+      EXPECT_EQ(res[0][2], Value(int64_t{3}));
+      ASSERT_EQ(an.PreCommit(), Status::kSuccess);
+    }
+
+    TransactionContext check = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(check, "an_a"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(check, "an_b"));
+    EXPECT_NE(ta.GetBackingTlcsStore(), nullptr);
+    // A redundant Database::WriteCheckpoint(allow_auto_compaction=true) inside
+    // ExecuteAnalyze would have swept and auto-compacted unrelated `an_b` too.
+    EXPECT_EQ(tb.GetBackingTlcsStore(), nullptr);
+    ASSERT_EQ(check.PreCommit(), Status::kSuccess);
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(prefix));
+  SqlEngine eng(*reopened);
+  TransactionContext ro = reopened->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, ta, reopened->GetTable(ro, "an_a"));
+  ASSIGN_OR_ASSERT_FAIL(TableStatistics, sa,
+                        reopened->GetStatistics(ro, "an_a"));
+  EXPECT_EQ(sa.Rows(), 3U);
+  EXPECT_EQ(sa.LayoutGeneration(), ta.LayoutGeneration());
+  EXPECT_EQ(RunSql(&eng, &ro, "SELECT id, v FROM an_a ORDER BY id").size(), 3U);
+  ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  reopened->DeleteAll();
+}
+
 }  // namespace tinylamb
