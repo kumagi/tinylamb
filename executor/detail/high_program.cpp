@@ -4908,11 +4908,9 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         dk = DomainKind::kBase;
         eligible = true;
       } else if (n.op == HighOp::kReduce) {
-        if (const auto r = n.Reduction();
-            r && r->spec && r->spec->groups.empty()) {
-          dk = DomainKind::kWeighted;
-          eligible = true;
-        }
+        // Even an ungrouped kReduce is a blocking aggregation boundary, not a
+        // multiplicity-weighted scalar pipeline domain.
+        dk = DomainKind::kGroup;
       } else if (n.op == HighOp::kUnnest) {
         dk = DomainKind::kExpand;
       }
@@ -5560,9 +5558,9 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
           break;
         }
         // Strictly left-to-right within AND: only proven total/non-volatile
-        // conjuncts populate `prior` for subsequent `kImplied` drops.
-        // Contradictions (`kDisjoint`) check upstream guarantees only so
-        // sibling-AND contradictions stay intact.
+        // conjuncts populate `prior` for subsequent `kImplied` drops and
+        // `kDisjoint` contradictions (including same-AND sibling
+        // contradictions, folded to FALSE only when `whole_safe` holds).
         auto safe_filter_conjunct = [&](const Expression& c) -> Expression {
           if (auto e = ReusableSlotExpr(c, n.schema)) return e;
           if (!c || ContainsParameterSlot(c)) return nullptr;
@@ -5600,17 +5598,16 @@ void LambEditor::AnalyzeFilters(ShrinkPlan& plan) {
           if (fact == Fact::kNew && !n.predicate_enforced) {
             const auto rel_prior = cur.Constrain(
                 n.schema, c, &prior, extract_col_lit_cmp, extract_len_cmp);
-            PredMap probe_src = guaranteed[src];
-            const auto rel_src =
-                probe_src.Constrain(n.schema, c, &guaranteed[src],
-                                    extract_col_lit_cmp, extract_len_cmp);
             prior.Constrain(n.schema, c, nullptr, extract_col_lit_cmp,
                             extract_len_cmp);
             if (rel_prior == Rel::kImplied) {
               dropped_any = true;
               continue;
             }
-            contradiction |= rel_src == Rel::kDisjoint;
+            // whole_safe below guarantees no throwing or volatile sibling
+            // conjunct can be suppressed when folding a same-AND contradiction
+            // to FALSE.
+            contradiction |= rel_prior == Rel::kDisjoint;
           }
           kept.push_back(c);
         }

@@ -10015,7 +10015,15 @@ TEST(HighProgramTest, BoundFollowsOnlyDirectMapOutputsAndGroupKeys) {
       source, BinaryExpressionExp(BinaryExpressionExp(key, kGreaterThan, one),
                                   kAnd, impossible)));
   ASSERT_SUCCESS(siblings.GetStatus());
-  EXPECT_FALSE(siblings.Instructions().back().reduced_filter);
+  EXPECT_TRUE(siblings.Instructions().back().reduced_filter);
+  const auto throwing_siblings = ImportHigh(select(
+      source,
+      BinaryExpressionExp(
+          BinaryExpressionExp(BinaryExpressionExp(key, kGreaterThan, one), kAnd,
+                              impossible),
+          kAnd, error)));
+  ASSERT_SUCCESS(throwing_siblings.GetStatus());
+  EXPECT_FALSE(throwing_siblings.Instructions().back().reduced_filter);
 }
 
 TEST(HighProgramTest, RewiringSortInputInvalidatesPredicateAndPrefixProofs) {
