@@ -21,6 +21,7 @@
 
 #include "common/flat_hash_map.hpp"
 #include "common/hash.hpp"
+#include "common/incarnation.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
@@ -762,6 +763,7 @@ bool CanonicalizeProjection(const std::vector<slot_t>& projection,
 
 LSTableColumnDictionary MakeDictionaryView(const LSTableColumnDictionary& src) {
   LSTableColumnDictionary out;
+  out.dict_id = src.dict_id;
   out.active = src.active;
   out.wide_code_bytes = src.wide_code_bytes;
   out.packed_code_bits = src.packed_code_bits;
@@ -2310,6 +2312,12 @@ static std::shared_ptr<const LSTableStore> BuildLSTableStoreImpl(
         note_full_cap_rejection();
         return nullptr;
       }
+    }
+  }
+
+  for (LSTableColumnDictionary& dict : store->dictionaries) {
+    if ((dict.active || dict.wide_code_bytes > 0) && dict.dict_id == 0) {
+      dict.dict_id = NextDictionaryId();
     }
   }
 

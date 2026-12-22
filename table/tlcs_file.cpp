@@ -29,6 +29,7 @@
 
 #include "common/crc32c.hpp"
 #include "common/hash.hpp"
+#include "common/incarnation.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
@@ -490,6 +491,7 @@ class OnlineColumnDict {
     }
     *kind = overflowed_ ? TlcsDictKind::kPartialFrozen
                         : TlcsDictKind::kCompleteNarrow;
+    d->dict_id = NextDictionaryId();
     d->value_type = type_;
     d->active = !overflowed_;
     if (IsIntLikeType(type_)) {
@@ -2796,6 +2798,7 @@ struct TlcsFile::Helper {
         d.value_type = f->col_types_[c];
         continue;
       }
+      d.dict_id = NextDictionaryId();
       RETURN_IF_FAIL(Require(d.value_type == f->col_types_[c] &&
                                  !IsTimestampType(d.value_type) &&
                                  d.value_type != ValueType::kNumeric &&

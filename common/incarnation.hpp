@@ -793,5 +793,14 @@ class TableLease {
   txn_id_t owner_{kInvalidOwner};
 };
 
+// Process-wide monotonic dictionary identity counter (0 reserved for
+// unidentified/ephemeral dictionaries). Lives in common/ so storage (TlcsFile,
+// LSTableStore) and execution layers share one non-colliding ID space without
+// violating the layer DAG.
+[[nodiscard]] inline uint64_t NextDictionaryId() noexcept {
+  static std::atomic<uint64_t> next_id{1};
+  return next_id.fetch_add(1, std::memory_order_relaxed);
+}
+
 }  // namespace tinylamb
 #endif  // TINYLAMB_INCARNATION_HPP

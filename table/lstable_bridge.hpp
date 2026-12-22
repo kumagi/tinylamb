@@ -44,6 +44,9 @@ class Transaction;
 struct LSTableColumnDictionary {
   static constexpr uint8_t kNullCode = 0xFFU;
   static constexpr size_t kMaxEntries = 254;
+  // Process-wide unique identity minted once per immutable dictionary instance
+  // via NextDictionaryId() (0 = none/unidentified). Preserved across views.
+  uint64_t dict_id{0};
   bool active{false};
   // Wide dictionaries keep active false: 8-bit kernels use 256-entry masks.
   uint8_t wide_code_bytes{0};

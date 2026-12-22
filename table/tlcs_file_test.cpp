@@ -7421,6 +7421,95 @@ TEST(TlcsFileTest, TlcsV4StatsSectionZstdFramedRoundTripAndFailsClosed) {
   cleanup(raw);
 }
 
+TEST(TlcsFileTest,
+     DictionaryIdsAreNonZeroStableAndDistinctAcrossOpensAndViews) {
+  const Schema schema("dict_id_t", {Column("id", ValueType::kInt64),
+                                    Column("cat_a", ValueType::kVarChar),
+                                    Column("cat_b", ValueType::kVarChar)});
+  const std::string prefix = "tlcs_dict_id_" + RandomString();
+  page_id_t first_pid = 0;
+  {
+    std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+      first_pid = tbl.FirstPageId();
+      // > 254 unique ints on col 0 (no narrow dict), low-card strings on 1 & 2.
+      for (int64_t i = 0; i < 300; ++i) {
+        ASSERT_TRUE(
+            tbl.Insert(ctx.txn_,
+                       Row({Value(i), Value("a_" + std::to_string(i % 5)),
+                            Value("b_" + std::to_string(i % 7))}))
+                .HasValue());
+      }
+      ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "dict_id_t"));
+      const std::vector<slot_t> proj_a = {1};
+      const auto view_a = GetOrBuildLSTableStore(
+          ro.txn_, tbl, /*allow_lazy_build=*/true, &proj_a);
+      const std::vector<slot_t> proj_ab = {1, 2};
+      const auto view_ab = GetOrBuildLSTableStore(
+          ro.txn_, tbl, /*allow_lazy_build=*/true, &proj_ab);
+      ASSERT_NE(view_a, nullptr);
+      ASSERT_NE(view_ab, nullptr);
+      ASSERT_TRUE(view_a->dictionaries[1].active);
+      ASSERT_TRUE(view_ab->dictionaries[1].active);
+      ASSERT_TRUE(view_ab->dictionaries[2].active);
+      EXPECT_NE(view_a->dictionaries[1].dict_id, 0U);
+      EXPECT_EQ(view_ab->dictionaries[1].dict_id,
+                view_a->dictionaries[1].dict_id);
+      EXPECT_NE(view_ab->dictionaries[2].dict_id, 0U);
+      EXPECT_NE(view_ab->dictionaries[1].dict_id,
+                view_ab->dictionaries[2].dict_id);
+      ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+    }
+    {
+      TransactionContext comp = db->BeginContext();
+      ASSERT_EQ(db->CompactTableToTlcs(comp, "dict_id_t"), Status::kSuccess);
+      ASSERT_EQ(comp.PreCommit(), Status::kSuccess);
+    }
+    ASSERT_TRUE(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).HasValue());
+  }
+  const std::string path = prefix + ".db.tlcs." + std::to_string(first_pid);
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs1,
+                        TlcsFile::Open(path, schema));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, tlcs2,
+                        TlcsFile::Open(path, schema));
+
+  EXPECT_EQ(tlcs1->DictionaryKind(0), TlcsDictKind::kNone);
+  EXPECT_EQ(tlcs1->Dictionary(0).dict_id, 0U);
+  ASSERT_NE(tlcs1->DictionaryKind(1), TlcsDictKind::kNone);
+  ASSERT_NE(tlcs1->DictionaryKind(2), TlcsDictKind::kNone);
+  const uint64_t id1_a = tlcs1->Dictionary(1).dict_id;
+  const uint64_t id1_b = tlcs1->Dictionary(2).dict_id;
+  EXPECT_NE(id1_a, 0U);
+  EXPECT_NE(id1_b, 0U);
+  EXPECT_NE(id1_a, id1_b);
+  if (const auto res = tlcs1->ResidentStore(); res != nullptr) {
+    EXPECT_EQ(res->dictionaries[1].dict_id, id1_a);
+    EXPECT_EQ(res->dictionaries[2].dict_id, id1_b);
+  }
+  ASSIGN_OR_ASSERT_FAIL(TlcsFile::BufferPin, pin,
+                        tlcs1->PinBlockColumn(0, 1, schema));
+  ASSERT_NE(pin.Chunk()->dict, nullptr);
+  EXPECT_EQ(pin.Chunk()->dict->dict_id, id1_a);
+  EXPECT_NE(tlcs2->Dictionary(1).dict_id, 0U);
+  EXPECT_NE(tlcs2->Dictionary(1).dict_id, id1_a);
+  EXPECT_NE(tlcs2->Dictionary(2).dict_id, 0U);
+  EXPECT_NE(tlcs2->Dictionary(2).dict_id, id1_b);
+
+  pin = {};
+  tlcs1.reset();
+  tlcs2.reset();
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  db->DeleteAll();
+}
+
 TEST(TlcsFileTest, C6BufferPinSurvivesCacheEvictionAndC5SummaryGuards) {
   const Schema schema("pin_t", {Column("id", ValueType::kInt64),
                                 Column("tag", ValueType::kVarChar),
