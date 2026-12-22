@@ -65,13 +65,21 @@ waiting on an outer one.
    any block-table mutex)
 2a. Layout-commit gate (`TransactionManager::layout_commit_mu_`): acquired at
    the top of `PreCommit` (unique lock for DDL layout-generation checks such
-   as `CREATE INDEX`, shared lock for DML commits that mutate table
-   incarnations) and held across `RemoveWaitForEdgesOf` (7), `chain_mu_` (8),
-   `Logger::AddLog` (5), `CommitVersions()` (3, 6, 6a, transaction table lock),
-   and layout-generation bumps; released before `Abort()` and before
-   `WaitForWalDurable()`. Never acquire `layout_commit_mu_` while holding any
-   index gate, logger latch, version shard mutex, wait-for graph mutex,
-   transaction table lock, or `chain_mu_`.
+   as `CREATE INDEX` and for `kTableLayoutMeta` `stats_reset`/`created`/
+   `dropped` commits; shared lock for DML commits that mutate table
+   incarnations or record `mutation_delta`) and held across
+   `RemoveWaitForEdgesOf` (7), `chain_mu_` (8), `Logger::AddLog` (5),
+   `CommitVersions()` (3, 6, 6a, transaction table lock), layout-generation
+   bumps, and `PageManager::ApplyTableLayoutMeta` (`table_layout_meta_mu_`,
+   4b);
+   released before `Abort()` and before `WaitForWalDurable()`.
+   `CheckpointManager::WriteCheckpoint` also briefly acquires it exclusively
+   via `AcquireLayoutCommitBarrier()` below `checkpoint_mu_` (8) to capture
+   `PageManager::SnapshotTableLayoutMeta()` and `Logger::BufferedLSN()`,
+   releasing it before `WaitForDurable` and `WriteFuzzyCheckpoint`. Never
+   acquire `layout_commit_mu_` while holding any index gate, logger latch,
+   version shard mutex, wait-for graph mutex, transaction table lock,
+   `chain_mu_`, or `table_layout_meta_mu_`.
 3. Index mutation gate(s) (`TransactionManager::AcquireIndexReadGuard` /
    `AcquireIndexWriteGuard`) → `PageManager` `trees_mu_` →
    `PageManager::lsm_append_mu_` (serializes SSTable append streams during
@@ -85,6 +93,12 @@ waiting on an outer one.
     and is never nested with `dir_mu_` or held across open/close/read/write/
     fsync syscalls. Neither is ever held across page latches, WAL durability
     waits, segment file I/O, or memory budget reclamation.
+4b. Persistent table layout metadata mutex (`PageManager::table_layout_meta_mu_`,
+    strict leaf lock): guards `table_layout_meta_` for short in-memory
+    lookup/apply/advance/snapshot/clear operations. May be acquired below
+    `CheckpointManager::checkpoint_mu_` (8), `PageManager::stub_install_mu_`
+    (2), and `TransactionManager::layout_commit_mu_` (2a); never acquire any
+    other lock or perform I/O while holding it.
 5. Logger enqueue latch → Logger work mutex (D1, see below); `sync_hook_mutex`
    (`recovery/logger.cpp`) guards diagnostic/test `SyncHook` registration and
    invocation around `SyncSegment`.
@@ -121,7 +135,10 @@ waiting on an outer one.
    (guards transaction finish-hook registration/drain in `ForgetTransaction`)
    never acquire `VersionShard::mutex`, `wait_for_mu_`, or storage/page locks.
 8. `CheckpointManager::checkpoint_mu_` (outermost checkpoint serializer) →
-   transaction table lock → per-transaction `Transaction::chain_mu_` (the
+   `TransactionManager::layout_commit_mu_` (2a, briefly via
+   `AcquireLayoutCommitBarrier()` and released before `WaitForDurable` /
+   `WriteFuzzyCheckpoint`) and → transaction table lock → per-transaction
+   `Transaction::chain_mu_` (the
    checkpoint's active-transaction snapshot iterates the registry under
    `checkpoint_mu_` and takes each transaction's chain mutex below the table
    lock). WAL chain maintenance (`AppendLog`, `PreCommit`'s commit record,

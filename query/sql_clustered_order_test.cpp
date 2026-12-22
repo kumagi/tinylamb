@@ -599,4 +599,70 @@ TEST_F(SqlClusteredOrderTest, DisjunctivePrefixScanKeepsKeyOrderUnderLimit) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(SqlClusteredOrderTest, ClusteredOrderSurvivesReopenAndRevokesOnInsert) {
+  const std::string prefix = "sql_clustered_reopen-" + RandomString();
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext setup = db->BeginContext();
+    RunSql(setup, *db,
+           "CREATE TABLE clustered (id INT64 PRIMARY KEY, tag STRING(MAX));");
+    RunSql(setup, *db, InsertRows("clustered", 10, 30));
+    ASSERT_SUCCESS(setup.PreCommit());
+    TransactionContext an = db->BeginContext();
+    RunSql(an, *db, "ANALYZE clustered;");
+    ASSERT_SUCCESS(an.PreCommit());
+  }
+
+  {
+    // Reopen via WAL replay (no explicit checkpoint).
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    const std::string plan =
+        Explain(ctx, *db, "EXPLAIN " + std::string(kScan) + ";");
+    EXPECT_NE(plan.find("clustered order: id ASC"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("Sort"), std::string::npos) << plan;
+    ASSERT_SUCCESS(ctx.PreCommit());
+    ASSERT_SUCCESS(db->WriteCheckpoint().GetStatus());
+  }
+
+  {
+    // Reopen from fuzzy checkpoint v7, then insert out-of-order row.
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    {
+      TransactionContext ctx = db->BeginReadOnlyContext();
+      const std::string plan =
+          Explain(ctx, *db, "EXPLAIN " + std::string(kScan) + ";");
+      EXPECT_NE(plan.find("clustered order: id ASC"), std::string::npos)
+          << plan;
+      EXPECT_EQ(plan.find("Sort"), std::string::npos) << plan;
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    TransactionContext ins = db->BeginContext();
+    RunSql(ins, *db, "INSERT INTO clustered (id, tag) VALUES (1, 'tag1');");
+    ASSERT_SUCCESS(ins.PreCommit());
+  }
+
+  {
+    // Reopen after mutation: persisted layout_epoch must revoke clustered
+    // order.
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ctx = db->BeginReadOnlyContext();
+    const std::string plan =
+        Explain(ctx, *db, "EXPLAIN " + std::string(kScan) + ";");
+    EXPECT_EQ(plan.find("clustered order"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("Sort"), std::string::npos) << plan;
+    const std::vector<int64_t> ids =
+        IntColumn(RunSql(ctx, *db, std::string(kScan) + ";"), 0);
+    EXPECT_EQ(ids.size(), 21U);
+    EXPECT_TRUE(IsAscending(ids));
+    EXPECT_EQ(ids.front(), 1);
+    ASSERT_SUCCESS(ctx.PreCommit());
+    db->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb

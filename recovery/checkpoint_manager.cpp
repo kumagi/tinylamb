@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <utility>
+#include <vector>
 
 #include "common/exception_status.hpp"
 #include "common/log_message.hpp"
@@ -218,8 +220,18 @@ StatusOr<lsn_t> CheckpointManager::WriteCheckpoint(
     return lsn_t{0};
   }
   const lsn_t replay_lsn = std::min(snap_lsn, oldest_first);
-  RETURN_IF_FAIL(log.WaitForDurable(snap_lsn));
-  RETURN_IF_FAIL(pm_->WriteFuzzyCheckpoint(replay_lsn));
+  std::vector<std::pair<page_id_t, PageManager::TableLayoutMeta>> layout_meta;
+  lsn_t durable_target = snap_lsn;
+  {
+    // Quiesce in-flight PreCommit layout-meta append/apply windows so the
+    // snapshot never includes a higher-LSN kTableLayoutMeta without an earlier
+    // concurrent one (checkpoint_mu_ -> layout_commit_mu_ -> leaf lock).
+    auto barrier = tm_->AcquireLayoutCommitBarrier();
+    layout_meta = pm_->SnapshotTableLayoutMeta();
+    durable_target = std::max(durable_target, log.BufferedLSN());
+  }
+  RETURN_IF_FAIL(log.WaitForDurable(durable_target));
+  RETURN_IF_FAIL(pm_->WriteFuzzyCheckpoint(replay_lsn, &layout_meta));
   try {
     log.RecycleUpTo(replay_lsn, [rm = tm_->recovery_](lsn_t retained) {
       if (rm) rm->RetireReadSegments(retained);

@@ -33,11 +33,11 @@ class TableIncarnation {
   enum class State : uint8_t { kLive, kDropPending, kRetired };
   using RawPtr = std::shared_ptr<const void>;
 
-  static constexpr uint64_t kLayoutGenerationStride = 1ULL << 32;
   static constexpr size_t kMaxVectorDeltaEntries = 8192;
   static constexpr uint64_t kAutoColumnarRowGroupThreshold = 16384;
 
-  TableIncarnation() {
+  explicit TableIncarnation(uint64_t initial_layout_gen = 1)
+      : layout_gen_(initial_layout_gen == 0 ? 1ULL : initial_layout_gen) {
     std::weak_ptr<Cache> weak = cache_;
     reclaim_hook_ = ScopedReclaimHook(
         ReclaimStage::kColumnar,
@@ -716,24 +716,13 @@ class TableIncarnation {
     return Budget::ThreadColumnarReleasedBytes() - before;
   }
 
-  static uint64_t NextLayoutGenerationSeed() noexcept {
-    static std::atomic<uint64_t> seed = []() -> uint64_t {
-      const auto now = static_cast<uint64_t>(
-          std::chrono::system_clock::now().time_since_epoch().count());
-      const auto pid = static_cast<uint64_t>(platform::GetPid());
-      const uint64_t mixed = (now ^ SplitMix64(pid)) << 32;
-      return (mixed == 0 ? kLayoutGenerationStride : mixed) | 1ULL;
-    }();
-    return seed.fetch_add(kLayoutGenerationStride, std::memory_order_acq_rel);
-  }
-
   mutable std::mutex mu_;
   std::condition_variable quiescent_;
   State state_{State::kLive};
   txn_id_t drop_owner_{0};
   size_t active_leases_{0};
   std::unordered_map<txn_id_t, size_t> owner_leases_;
-  std::atomic<uint64_t> layout_gen_{NextLayoutGenerationSeed()};
+  std::atomic<uint64_t> layout_gen_{1};
   std::atomic<bool> rewritten_in_place_{false};
   std::atomic<uint64_t> pending_columnar_rows_{0};
   std::atomic<bool> tlcs_probed_{false};

@@ -37,9 +37,11 @@ enum class LogType : uint8_t {
   // One row's empty-valued LSM keys (search postings) expanded via
   // ExpandLsmPutBatch.
   kLsmPutBatch,
-  kValueChunk,  // key=16B value_id, pid=chunk_no, redo_data=chunk payload
-  kValueSeal,   // key=16B value_id, redo_data=20B {len:u64, csz:u32, cnt:u32,
-                // crc:u32}
+  kValueChunk,       // key=16B value_id, pid=chunk_no, redo_data=chunk payload
+  kValueSeal,        // key=16B value_id, redo_data=20B {len:u64, csz:u32,
+                     // cnt:u32, crc:u32}
+  kTableLayoutMeta,  // pid=first_pid, redo_pid=layout_epoch,
+                     // undo_pid=mutation_delta, slot=TableLayoutMetaFlags
 };
 
 // Corrupt values render "kInvalid" (never the numeric value).
@@ -48,9 +50,18 @@ enum class LogType : uint8_t {
 // Logical LSM & block mutation record for WAL persistence and fuzzy recovery.
 struct LogRecord {
   static constexpr uint16_t kLogRecordMagic = 0x4C53;  // "LS"
-  static constexpr uint16_t kCurrentVersion = 10;
+  static constexpr uint16_t kCurrentVersion = 11;
   // Upper bound on keys in one kLsmPutBatch record; writers split above it.
   static constexpr size_t kMaxLsmBatchKeys = 4096;
+
+  // Bitmask carried in `slot` for LogType::kTableLayoutMeta (WAL v11).
+  static constexpr uint16_t kLayoutMetaResetMutations = 1U << 0U;
+  static constexpr uint16_t kLayoutMetaMutate = 1U << 1U;
+  static constexpr uint16_t kLayoutMetaDrop = 1U << 2U;
+  static constexpr uint16_t kLayoutMetaCreate = 1U << 3U;
+  static constexpr uint16_t kLayoutMetaValidMask =
+      kLayoutMetaResetMutations | kLayoutMetaMutate | kLayoutMetaDrop |
+      kLayoutMetaCreate;
 
   LogRecord() = default;
   LogRecord(lsn_t prev, txn_id_t txn, LogType log_type);
@@ -124,6 +135,12 @@ struct LogRecord {
                                      uint32_t* chunk_size,
                                      uint32_t* chunk_count,
                                      uint32_t* whole_crc32c) const;
+  [[nodiscard]] static LogRecord TableLayoutMetaLogRecord(
+      lsn_t prev, txn_id_t txn, page_id_t first_pid, uint64_t layout_epoch,
+      uint64_t mutation_delta, uint16_t meta_flags);
+  [[nodiscard]] static bool IsValidTableLayoutMeta(
+      page_id_t first_pid, uint64_t layout_epoch, uint64_t mutation_delta,
+      uint16_t meta_flags) noexcept;
 
   [[nodiscard]] size_t Size() const;
   [[nodiscard]] std::string Serialize() const;

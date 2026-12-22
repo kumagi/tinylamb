@@ -36,18 +36,19 @@ void ReadPods(const char* src, size_t* off, Ts*... outs) {
 
 constexpr uint8_t P = 1, L = 2, S = 4, K = 8, R = 16, U = 32;
 static_assert(static_cast<uint8_t>(LogType::kValueSeal) == 19);
-constexpr std::array<uint8_t, 20> kMasks = {
+static_assert(static_cast<uint8_t>(LogType::kTableLayoutMeta) == 20);
+constexpr std::array<uint8_t, 21> kMasks = {
     0,     0, P | S | R, P | S | R | U, P | S | U, P | S | R, P | L,
     P | L, P, P,         P | K | R | U, P | K | U, P,         0,
-    0,     0, 0,         P | K | R,     P | K | R, K | R};
-constexpr std::array<const char*, 20> kNames = {
+    0,     0, 0,         P | K | R,     P | K | R, K | R,     P | L | S};
+constexpr std::array<const char*, 21> kNames = {
     "kUnknown",           "kBegin",          "kInsertRow",
     "kUpdateRow",         "kDeleteRow",      "kCompensateUpdate",
     "kSetRowPageNext",    "kSetRowPagePrev", "kSystemAllocPage",
     "kSystemDestroyPage", "kLsmPut",         "kLsmDelete",
     "kLsmDestroy",        "kCommit",         "kAbort",
     "kBeginCheckpoint",   "kEndCheckpoint",  "kLsmPutBatch",
-    "kValueChunk",        "kValueSeal"};
+    "kValueChunk",        "kValueSeal",      "kTableLayoutMeta"};
 
 constexpr uint8_t LayoutMask(LogType t) noexcept {
   const auto i = static_cast<size_t>(t);
@@ -316,6 +317,36 @@ bool LogRecord::DecodeValueSeal(uint64_t* total_length, uint32_t* chunk_size,
   return true;
 }
 
+bool LogRecord::IsValidTableLayoutMeta(page_id_t first_pid,
+                                       uint64_t layout_epoch,
+                                       uint64_t mutation_delta,
+                                       uint16_t meta_flags) noexcept {
+  if (first_pid == 0 || first_pid == std::numeric_limits<page_id_t>::max()) {
+    return false;
+  }
+  if ((meta_flags & ~kLayoutMetaValidMask) != 0) {
+    return false;
+  }
+  if ((meta_flags & kLayoutMetaDrop) != 0) {
+    return meta_flags == kLayoutMetaDrop && layout_epoch == 0 &&
+           mutation_delta == 0;
+  }
+  return layout_epoch != 0;
+}
+
+LogRecord LogRecord::TableLayoutMetaLogRecord(lsn_t prev, txn_id_t txn,
+                                              page_id_t first_pid,
+                                              uint64_t layout_epoch,
+                                              uint64_t mutation_delta,
+                                              uint16_t meta_flags) {
+  LogRecord rec(prev, txn, LogType::kTableLayoutMeta);
+  rec.pid = first_pid;
+  rec.redo_pid = layout_epoch;
+  rec.undo_pid = mutation_delta;
+  rec.slot = meta_flags;
+  return rec;
+}
+
 size_t LogRecord::Size() const {
   const uint8_t m = LayoutMask(type);
   return kHeaderBytes + FixedFieldBytes(m) +
@@ -395,7 +426,8 @@ size_t LogRecord::Deserialize(const char* src, size_t max_bytes) {
   ReadPods(src, &off, &raw_type, &flags);
   lsm_had_prev = (flags & 1U) != 0;
   const uint8_t raw_page_type = flags >> 1U;
-  if (raw_type == 0 || raw_type > static_cast<uint8_t>(LogType::kValueSeal) ||
+  if (raw_type == 0 ||
+      raw_type > static_cast<uint8_t>(LogType::kTableLayoutMeta) ||
       raw_page_type > static_cast<uint8_t>(PageType::kRowPage)) {
     return fail();
   }
@@ -426,7 +458,10 @@ size_t LogRecord::Deserialize(const char* src, size_t max_bytes) {
         !VisitBatchPrefixes(redo_data, key, [](std::string_view) {}))) ||
       (type == LogType::kValueChunk && key.size() != kValueIdBytes) ||
       (type == LogType::kValueSeal &&
-       (key.size() != kValueIdBytes || redo_data.size() != kSealBytes))) {
+       (key.size() != kValueIdBytes || redo_data.size() != kSealBytes)) ||
+      (type == LogType::kTableLayoutMeta &&
+       (lsm_had_prev || allocated_page_type != PageType::kUnknown ||
+        !IsValidTableLayoutMeta(pid, redo_pid, undo_pid, slot)))) {
     return fail();
   }
   return total;

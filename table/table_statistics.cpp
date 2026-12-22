@@ -5933,8 +5933,13 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     }
   }
   scan_lease.reset();
-  const bool stable = !block_sampled && generation != 0 &&
-                      target.LayoutGeneration() == generation;
+  // Do not stamp a live LayoutGeneration if this transaction reads from an
+  // older snapshot while MVCC version chains exist: a post-snapshot commit may
+  // be invisible here, and after restart RowsRewrittenInPlace() resets.
+  const bool stable =
+      !block_sampled && generation != 0 &&
+      target.LayoutGeneration() == generation &&
+      !(txn.HasCommitsAfterSnapshot() && txn.HasAnyPageVersionChains());
   row_count_ = block_sampled ? ScaleCount(workers[0].scanned_rows, block_scale)
                              : workers[0].scanned_rows;
   is_measured_ = true;

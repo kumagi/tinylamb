@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -99,8 +100,9 @@ TEST(LogRecordBatchTest, RejectsMalformedBatches) {
 }
 
 TEST(LogRecordBatchTest, RejectsTheOldVersion) {
-  EXPECT_EQ(LogRecord::kCurrentVersion, 10U);
-  for (const uint16_t old_version : {uint16_t{7}, uint16_t{8}, uint16_t{9}}) {
+  EXPECT_EQ(LogRecord::kCurrentVersion, 11U);
+  for (const uint16_t old_version :
+       {uint16_t{7}, uint16_t{8}, uint16_t{9}, uint16_t{10}}) {
     std::string bytes = Batch({"a"}).Serialize();
     std::memcpy(bytes.data() + 2, &old_version, sizeof(old_version));
     const uint32_t crc = Crc32C(bytes.data(), bytes.size() - sizeof(uint32_t));
@@ -111,6 +113,53 @@ TEST(LogRecordBatchTest, RejectsTheOldVersion) {
     EXPECT_EQ(decoded.Deserialize(bytes.data(), bytes.size()), 0U)
         << old_version;
   }
+}
+
+TEST(LogRecordBatchTest, TableLayoutMetaRoundTripAndValidation) {
+  const LogRecord valid = LogRecord::TableLayoutMetaLogRecord(
+      /*prev=*/128, /*txn=*/7, /*first_pid=*/11, /*layout_epoch=*/42,
+      /*mutation_delta=*/9,
+      LogRecord::kLayoutMetaMutate | LogRecord::kLayoutMetaResetMutations);
+  const std::string wire = valid.Serialize();
+  EXPECT_EQ(wire.size(), 56U);
+
+  LogRecord decoded;
+  EXPECT_EQ(decoded.Deserialize(wire.data(), wire.size()), wire.size());
+  EXPECT_EQ(decoded, valid);
+  EXPECT_STREQ(LogTypeName(LogType::kTableLayoutMeta), "kTableLayoutMeta");
+
+  const LogRecord drop = LogRecord::TableLayoutMetaLogRecord(
+      0, 8, 11, 0, 0, LogRecord::kLayoutMetaDrop);
+  const std::string drop_wire = drop.Serialize();
+  LogRecord drop_decoded;
+  EXPECT_EQ(drop_decoded.Deserialize(drop_wire.data(), drop_wire.size()),
+            drop_wire.size());
+  EXPECT_EQ(drop_decoded, drop);
+
+  const auto is_rejected = [](LogRecord rec) {
+    const std::string bytes = rec.Serialize();
+    LogRecord out;
+    return out.Deserialize(bytes.data(), bytes.size()) == 0U;
+  };
+  EXPECT_TRUE(is_rejected(LogRecord::TableLayoutMetaLogRecord(
+      0, 1, 0, 1, 0, LogRecord::kLayoutMetaCreate)));
+  EXPECT_TRUE(is_rejected(LogRecord::TableLayoutMetaLogRecord(
+      0, 1, std::numeric_limits<page_id_t>::max(), 1, 0,
+      LogRecord::kLayoutMetaCreate)));
+  EXPECT_TRUE(is_rejected(LogRecord::TableLayoutMetaLogRecord(
+      0, 1, 11, 0, 0, LogRecord::kLayoutMetaMutate)));
+  EXPECT_TRUE(is_rejected(
+      LogRecord::TableLayoutMetaLogRecord(0, 1, 11, 1, 0, uint16_t{0x10})));
+  EXPECT_TRUE(is_rejected(LogRecord::TableLayoutMetaLogRecord(
+      0, 1, 11, 1, 0, LogRecord::kLayoutMetaDrop)));
+  EXPECT_TRUE(is_rejected(LogRecord::TableLayoutMetaLogRecord(
+      0, 1, 11, 0, 5, LogRecord::kLayoutMetaDrop)));
+  EXPECT_TRUE(is_rejected(LogRecord::TableLayoutMetaLogRecord(
+      0, 1, 11, 0, 0,
+      LogRecord::kLayoutMetaDrop | LogRecord::kLayoutMetaMutate)));
+  LogRecord bad_flag = valid;
+  bad_flag.lsm_had_prev = true;
+  EXPECT_TRUE(is_rejected(bad_flag));
 }
 
 }  // namespace

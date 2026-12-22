@@ -1916,7 +1916,7 @@ void Table::NoteRowMutationStart(Transaction& txn,
   }
   incarnation_state_->BumpLayoutGeneration();
   txn.AdvanceOwnLayoutGenerationCheck(incarnation_state_, 1);
-  txn.NoteMutatedTableIncarnation(incarnation_state_);
+  txn.NoteMutatedTableIncarnation(incarnation_state_, first_pid_);
   if (rewrites_in_place) {
     incarnation_state_->LatchRowRewrite();
   }

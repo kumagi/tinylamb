@@ -35,7 +35,7 @@ snapshot and recycling no WAL) when the WAL is empty (`snap_lsn == 0`).
 Otherwise it chooses `min(buffered_end_at_capture, oldest_active_first_lsn)`,
 waits for WAL durability, and persists committed row/LSM state with that replay
 anchor in `<db>.db`.
-The snapshot magic is `TLSMCKP1`, version 6 (includes the out-of-line blob store directory and native temporal `ValueType` tags `9..12`). Incremental LSM checkpointing tracks per-tree dirty state since the last checkpoint so unmodified LSM trees reuse their existing disk runs without rewriting unchanged SSTables while preserving the same `TLSMCKP1` v6 format and replay-anchor invariant. It has no DPT/ATT and no checkpoint
+The snapshot magic is `TLSMCKP1`, version 7 (includes the out-of-line blob store directory, native temporal `ValueType` tags `9..12`, and the persistent per-table `layout_epoch` / `committed_mutations` table). Incremental LSM checkpointing tracks per-tree dirty state since the last checkpoint so unmodified LSM trees reuse their existing disk runs without rewriting unchanged SSTables while preserving the same `TLSMCKP1` v7 format and replay-anchor invariant. It has no DPT/ATT and no checkpoint
 WAL records or `.last_checkpoint` sidecar are emitted. Successful publication
 allows whole WAL segments below the anchor to be recycled. After recycling,
 the recovery reader drops its cached descriptors below the actual retained
@@ -45,20 +45,22 @@ full-page-image geometry requirement or full-page-image retention term.
 See [recovery invariants](recovery_invariants.md) and
 [page format](page_format.md).
 
-## Record version 10
+## Record version 11
 
-Only `LogRecord::kCurrentVersion = 10` is accepted (v10 bumps the format for
-native temporal `ValueType` tags `kTimestamp=9`, `kDatetime=10`, `kTime=11`,
-and `kInterval=12` in persisted row/catalog/key payloads; v9 added `kValueChunk`
-and `kValueSeal` for out-of-line BYTES/VARCHAR values; v8 added `kLsmPutBatch`).
-Versions 1–9 from earlier storage implementations are rejected, not
-transparently upgraded; an older binary fails its version check on a version-10
-record instead of decoding it (ADR 0011: reload the database).
+Only `LogRecord::kCurrentVersion = 11` is accepted (v11 adds
+`kTableLayoutMeta` to persist per-table `layout_epoch` and
+`committed_mutations` across clean shutdown and crash recovery; v10 bumped the
+format for native temporal `ValueType` tags `kTimestamp=9`, `kDatetime=10`,
+`kTime=11`, and `kInterval=12` in persisted row/catalog/key payloads; v9 added
+`kValueChunk` and `kValueSeal` for out-of-line BYTES/VARCHAR values; v8 added
+`kLsmPutBatch`). Versions 1–10 from earlier storage implementations are
+rejected, not transparently upgraded; an older binary fails its version check
+on a version-11 record instead of decoding it (ADR 0011: reload the database).
 
 | Offset | Field | Bytes | Encoding |
 |---:|---|---:|---|
 | 0 | magic | 2 | native-endian integer `0x4C53` |
-| 2 | version | 2 | native-endian integer 10 |
+| 2 | version | 2 | native-endian integer 11 |
 | 4 | total length, including CRC | 4 | native-endian unsigned |
 | 8 | previous transaction-record LSN | 8 | big-endian |
 | 16 | owner transaction ID | 8 | big-endian |
@@ -69,7 +71,7 @@ record instead of decoding it (ADR 0011: reload the database).
 
 The minimum record length is 30 bytes. Page IDs and slots use the big-endian
 serdes helpers. Strings use a native-endian uint32 length followed by bytes.
-Thus version 10 is **not an architecture-independent interchange format**: its
+Thus version 11 is **not an architecture-independent interchange format**: its
 header, string lengths, `kValueSeal` body, and CRC retain host byte order. Do
 not copy WAL between hosts of different endianness. A portable encoding needs a
 new version and an explicit migration; changing readers alone would reinterpret
@@ -94,6 +96,7 @@ returns zero consumed bytes and is handled by recovery's tail policy.
 | `kLsmPutBatch` | tree ID, common key suffix, packed key prefixes |
 | `kValueChunk` | chunk number (stored in `page_id` field), 16-byte value ID, chunk payload |
 | `kValueSeal` | 16-byte value ID, 20-byte seal metadata |
+| `kTableLayoutMeta` | `first_pid` (8B BE), `layout_epoch` (8B BE), `mutation_delta` (8B BE), `meta_flags` (2B BE) |
 
 `kLsmPutBatch` (type 17) stands for one `kLsmPut` with an empty new value and
 no old value (`lsm_had_prev` must be clear) per key, all carrying the record's
@@ -126,6 +129,38 @@ BYTES/VARCHAR payloads:
   packed `{uint64_t total_length, uint32_t chunk_size, uint32_t chunk_count,
   uint32_t whole_crc32c}`; decoding rejects any key length other than 16 or
   body length other than 20).
+
+`kTableLayoutMeta` (type 20, fixed 56-byte record) is emitted at most once per
+touched table immediately before `kCommit` inside `TransactionManager::PreCommit`
+(under `layout_commit_mu_`; exclusive for `kCreate`/`kResetMutations`/`kDrop`,
+shared for DML-only updates) so per-table `layout_epoch` and
+`committed_mutations` survive both normal shutdown and crash recovery without a
+checkpoint:
+
+- `first_pid` (`pid`, 8-byte big-endian): table head page ID (`0` and
+  `UINT64_MAX` are rejected).
+- `layout_epoch` (`redo_pid`, 8-byte big-endian): post-commit layout generation
+  (`0` iff `kLayoutMetaDrop` is set).
+- `mutation_delta` (`undo_pid`, 8-byte big-endian): committed DML row delta
+  (or replacement count when `kLayoutMetaResetMutations` / `kLayoutMetaCreate`
+  is set; must be `0` when `kLayoutMetaDrop` is set).
+- `meta_flags` (`slot`, 2-byte big-endian bitmask): bit 0
+  `kLayoutMetaResetMutations` (`1`), bit 1 `kLayoutMetaMutate` (`2`, advances
+  `layout_epoch = max(cur + 1, rec.layout_epoch)`), bit 2 `kLayoutMetaDrop`
+  (`4`, must not be combined with other bits; erases `first_pid`), bit 3
+  `kLayoutMetaCreate` (`8`, initializes a fresh entry for `first_pid`,
+  replacing any stale entry on PID reuse). Unknown bits, `lsm_had_prev != 0`,
+  or non-`kUnknown` `allocated_page_type` are rejected on decode.
+
+`kTableLayoutMeta` is excluded from `Transaction::IsWalPayloadType` (applied
+directly at `PreCommit` after `CommitVersions` and
+`BumpMutatedTableLayoutGenerations`, so WAL re-read commit/abort scans never
+double-apply it). During recovery, `PageManager::ReplayCommittedRecord` applies
+only committed owners' records in LSN order and skips any record with
+`lsn <= entry.last_lsn` already captured in the v7 checkpoint snapshot (whose
+capture in `CheckpointManager::WriteCheckpoint` briefly acquires
+`TransactionManager::AcquireLayoutCommitBarrier()` so no concurrent
+`PreCommit` is split between WAL append and in-memory apply).
 
 `kUnknown` is not a valid decoded type. Checkpoint enumerators remain but the
 current checkpoint writer does not emit them. `kCompensateUpdate` is the only

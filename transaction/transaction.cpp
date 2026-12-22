@@ -1016,6 +1016,7 @@ void Transaction::MoveStateFrom(Transaction&& o) noexcept {
   recycled_page_allocations_ = std::move(o.recycled_page_allocations_);
   mutated_index_roots_ = std::move(o.mutated_index_roots_);
   mutated_incarnations_ = std::move(o.mutated_incarnations_);
+  pending_table_layout_meta_ = std::move(o.pending_table_layout_meta_);
   layout_generation_checks_ = std::move(o.layout_generation_checks_);
   live_incarnation_checks_ = std::move(o.live_incarnation_checks_);
   staged_records_ = std::move(o.staged_records_);
@@ -1665,14 +1666,106 @@ void Transaction::RecordPublishedCommitDurabilityDependence() const {
   }
 }
 
+Transaction::PendingTableLayoutMeta&
+Transaction::GetOrAddPendingTableLayoutMeta(page_id_t first_pid) {
+  for (auto& entry : pending_table_layout_meta_) {
+    if (entry.first_pid == first_pid) {
+      return entry;
+    }
+  }
+  pending_table_layout_meta_.push_back(
+      PendingTableLayoutMeta{.first_pid = first_pid, .incarnation = {}});
+  return pending_table_layout_meta_.back();
+}
+
 void Transaction::NoteMutatedTableIncarnation(
-    const std::shared_ptr<TableIncarnation>& inc) {
+    const std::shared_ptr<TableIncarnation>& inc, page_id_t first_pid) {
   if (inc != nullptr &&
       std::ranges::none_of(mutated_incarnations_, [&](const auto& w) {
         return w.lock().get() == inc.get();
       })) {
     mutated_incarnations_.emplace_back(inc);
   }
+  if (first_pid != 0 && first_pid != std::numeric_limits<page_id_t>::max()) {
+    auto& entry = GetOrAddPendingTableLayoutMeta(first_pid);
+    if (!entry.dropped) {
+      entry.mutated = true;
+      if (inc != nullptr) {
+        entry.incarnation = inc;
+      }
+    }
+  }
+}
+
+void Transaction::NoteTableMutationDelta(page_id_t first_pid, uint64_t delta) {
+  if (delta == 0 || first_pid == 0 ||
+      first_pid == std::numeric_limits<page_id_t>::max()) {
+    return;
+  }
+  auto& entry = GetOrAddPendingTableLayoutMeta(first_pid);
+  if (entry.dropped) {
+    return;
+  }
+  entry.mutation_delta =
+      entry.mutation_delta > std::numeric_limits<uint64_t>::max() - delta
+          ? std::numeric_limits<uint64_t>::max()
+          : entry.mutation_delta + delta;
+}
+
+void Transaction::NoteTableStatsReset(
+    page_id_t first_pid, const std::shared_ptr<TableIncarnation>& inc,
+    uint64_t stats_gen, uint64_t initial_mutations) {
+  if (first_pid == 0 || first_pid == std::numeric_limits<page_id_t>::max()) {
+    return;
+  }
+  auto& entry = GetOrAddPendingTableLayoutMeta(first_pid);
+  if (entry.dropped) {
+    return;
+  }
+  entry.stats_reset = true;
+  entry.stats_gen = std::max(entry.stats_gen, stats_gen);
+  entry.mutation_delta = initial_mutations;
+  if (inc != nullptr) {
+    entry.incarnation = inc;
+  }
+}
+
+void Transaction::NoteTableCreated(
+    page_id_t first_pid, const std::shared_ptr<TableIncarnation>& inc) {
+  if (first_pid == 0 || first_pid == std::numeric_limits<page_id_t>::max()) {
+    return;
+  }
+  auto& entry = GetOrAddPendingTableLayoutMeta(first_pid);
+  entry = PendingTableLayoutMeta{
+      .first_pid = first_pid,
+      .incarnation = inc,
+      .created = true,
+  };
+}
+
+void Transaction::NoteTableDropped(page_id_t first_pid) {
+  if (first_pid == 0 || first_pid == std::numeric_limits<page_id_t>::max()) {
+    return;
+  }
+  auto& entry = GetOrAddPendingTableLayoutMeta(first_pid);
+  entry = PendingTableLayoutMeta{
+      .first_pid = first_pid,
+      .incarnation = {},
+      .dropped = true,
+  };
+}
+
+bool Transaction::HasDurableTableLayoutMeta() const noexcept {
+  return std::ranges::any_of(pending_table_layout_meta_, [](const auto& e) {
+    return e.first_pid != 0 &&
+           (e.mutation_delta > 0 || e.stats_reset || e.created || e.dropped);
+  });
+}
+
+bool Transaction::NeedsExclusiveLayoutCommit() const noexcept {
+  return std::ranges::any_of(pending_table_layout_meta_, [](const auto& e) {
+    return e.first_pid != 0 && (e.stats_reset || e.created || e.dropped);
+  });
 }
 
 void Transaction::AdvanceOwnLayoutGenerationCheck(

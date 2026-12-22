@@ -611,10 +611,6 @@ TEST_F(TableStatisticsTest, DerivedStatisticsDropTheLayoutGeneration) {
 }
 
 TEST_F(TableStatisticsTest, LayoutGeneration_SurvivesTheCatalogRoundTrip) {
-  // The stamp lives in the per-table statistics meta record, so a reopened
-  // database still knows which chain the measurement describes -- and a
-  // reopened database's fresh incarnations never reproduce an old value, so a
-  // persisted stamp can only match after a new measurement.
   uint64_t before_restart = 0;
   {
     TransactionContext context = db_->BeginContext();
@@ -624,22 +620,35 @@ TEST_F(TableStatisticsTest, LayoutGeneration_SurvivesTheCatalogRoundTrip) {
     ASSERT_NE(before_restart, 0U);
     ASSERT_SUCCESS(context.PreCommit());
   }
+
   Recover();
+
   {
     TransactionContext context = db_->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(context, "Sc1"));
     ASSIGN_OR_ASSERT_FAIL(TableStatistics, statistics,
                           db_->GetStatistics(context, "Sc1"));
     EXPECT_EQ(statistics.LayoutGeneration(), before_restart);
-    // The reopened table's generation comes from a process-global counter, so
-    // the persisted stamp describes a chain this incarnation never saw: stale
-    // until the next measurement.
-    EXPECT_NE(statistics.LayoutGeneration(), table.LayoutGeneration());
+    EXPECT_EQ(statistics.LayoutGeneration(), table.LayoutGeneration());
+    ASSERT_SUCCESS(table
+                       .Insert(context.txn_, Row({Value(int64_t{999999}),
+                                                  Value("late"), Value(1.5)}))
+                       .GetStatus());
+    ASSERT_SUCCESS(context.PreCommit());
+  }
+
+  Recover();
+
+  {
+    TransactionContext context = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db_->GetTable(context, "Sc1"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, statistics,
+                          db_->GetStatistics(context, "Sc1"));
+    EXPECT_EQ(statistics.LayoutGeneration(), before_restart);
+    EXPECT_GT(table.LayoutGeneration(), before_restart);
     ASSERT_SUCCESS(db_->RefreshStatistics(context, "Sc1"));
     ASSERT_SUCCESS(context.PreCommit());
   }
-  // The fresh stamp round-trips through the catalog: the meta record carries
-  // it, so the next session recognizes the chain it describes.
   {
     TransactionContext context = db_->BeginContext();
     ASSIGN_OR_ASSERT_FAIL_CONST(Table, table, db_->GetTable(context, "Sc1"));

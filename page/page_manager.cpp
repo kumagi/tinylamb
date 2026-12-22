@@ -4147,6 +4147,7 @@ Status PageManager::ApplyTransactionCommitRecord(
   switch (r.type) {
     case LogType::kValueChunk:
     case LogType::kValueSeal:
+    case LogType::kTableLayoutMeta:
       return kOk;
     case LogType::kSystemAllocPage: {
       LockedPageGuard g;
@@ -4376,6 +4377,7 @@ Status PageManager::ApplyTransactionAbortRecord(txn_id_t txn_id,
   switch (r.type) {
     case LogType::kValueChunk:
     case LogType::kValueSeal:
+    case LogType::kTableLayoutMeta:
       return kOk;
     case LogType::kInsertRow:
     case LogType::kUpdateRow:
@@ -5682,7 +5684,10 @@ void PageManager::InstallCheckpointLsmAndBlocks(CheckpointContext* ctx,
   }
 }
 
-Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
+Status PageManager::WriteFuzzyCheckpoint(
+    lsn_t replay_start_lsn,
+    const std::vector<std::pair<page_id_t, TableLayoutMeta>>*
+        layout_meta_override) {
   std::shared_lock<std::shared_mutex> stub_install_lk(stub_install_mu_);
   const size_t prior_unpersisted_ops =
       unpersisted_committed_ops_.exchange(0, kRel);
@@ -5797,6 +5802,22 @@ Status PageManager::WriteFuzzyCheckpoint(lsn_t replay_start_lsn) {
   std::string ool_dir;
   RETURN_IF_FAIL(ool_store_.SerializeDirectory(&ool_dir));
   writer.AppendString(ool_dir);
+  std::vector<std::pair<page_id_t, TableLayoutMeta>> owned_layout_meta;
+  const auto* layout_meta = layout_meta_override;
+  if (layout_meta == nullptr) {
+    owned_layout_meta = SnapshotTableLayoutMeta();
+    layout_meta = &owned_layout_meta;
+    RETURN_IF_FAIL(WaitForDurableLSN(ReflectedCommitDurableTarget()));
+  }
+  if (layout_meta->size() > kMaxU32) {
+    return StatusError(SC::kTooBigData,
+                       "checkpoint table layout metadata count overflows u32");
+  }
+  writer.Write(static_cast<uint32_t>(layout_meta->size()));
+  for (const auto& [first_pid, meta] : *layout_meta) {
+    writer.Write(first_pid, meta.layout_epoch, meta.committed_mutations,
+                 meta.last_lsn);
+  }
   RETURN_IF_FAIL(writer.Finalize());
   RETURN_IF_FAIL(DataSyncChecked(ctx.tmp_fd, "checkpoint"));
 
@@ -5862,6 +5883,10 @@ void PageManager::ClearTransientStateForCheckpointLoadLocked(
   lsm_trees_.clear();
   ReleaseAllTreeMemoryLocked();
   free_ids_.Clear();
+  {
+    std::scoped_lock meta_lk(table_layout_meta_mu_);
+    table_layout_meta_.clear();
+  }
 }
 
 Status PageManager::LoadCheckpointChunk(CheckpointReader* reader,
@@ -6201,10 +6226,35 @@ Status PageManager::LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
   RETURN_IF_FAIL(LoadCheckpointTrees(&reader, has_lsm_file != 0, ckpt_lsm_gen,
                                      &lsm_gen_sizes, &loaded_lsm_gens));
   std::string ool_dir;
-  if (!reader.ReadString(&ool_dir) || reader.Remaining() != 0) {
+  uint32_t layout_meta_count = 0;
+  constexpr size_t kLayoutMetaEntryBytes = sizeof(uint64_t) * 4;
+  if (!reader.ReadString(&ool_dir) || !reader.Read(&layout_meta_count) ||
+      layout_meta_count > reader.Remaining() / kLayoutMetaEntryBytes) {
+    return Status::kCorrupt;
+  }
+  std::unordered_map<page_id_t, TableLayoutMeta> loaded_layout_meta;
+  loaded_layout_meta.reserve(layout_meta_count);
+  page_id_t prev_meta_pid = 0;
+  for (uint32_t i = 0; i < layout_meta_count; ++i) {
+    page_id_t first_pid = 0;
+    TableLayoutMeta meta;
+    if (!reader.Read(&first_pid, &meta.layout_epoch, &meta.committed_mutations,
+                     &meta.last_lsn) ||
+        first_pid == 0 || first_pid == kMaxPid || first_pid <= prev_meta_pid ||
+        meta.layout_epoch == 0) {
+      return Status::kCorrupt;
+    }
+    prev_meta_pid = first_pid;
+    loaded_layout_meta.emplace(first_pid, meta);
+  }
+  if (reader.Remaining() != 0) {
     return Status::kCorrupt;
   }
   RETURN_IF_FAIL(ool_store_.LoadDirectory(ool_dir));
+  {
+    std::scoped_lock meta_lk(table_layout_meta_mu_);
+    table_layout_meta_ = std::move(loaded_layout_meta);
+  }
   load_committed = true;
   CleanupStaleBlocksFiles(has_blocks_file != 0 ? ckpt_blocks_gen : kMaxU64);
   if (has_lsm_file != 0) {
@@ -6301,6 +6351,14 @@ Status PageManager::ReplayCommittedRecord(lsn_t lsn, const LogRecord& r) {
       return ool_store_.SealRecoveryValue(r.owner, id, total_len, chunk_size,
                                           chunk_count, whole_crc);
     }
+    case LogType::kTableLayoutMeta:
+      if (!LogRecord::IsValidTableLayoutMeta(r.pid, r.redo_pid, r.undo_pid,
+                                             r.slot)) {
+        return Status::kCorrupt;
+      }
+      ApplyTableLayoutMeta(r.pid, r.redo_pid, r.undo_pid, r.slot, lsn, 0,
+                           /*is_replay=*/true);
+      break;
     case LogType::kSystemAllocPage:
       RETURN_IF_FAIL(with_recovery_page(r.pid, false, true, true, [&](Page& p) {
         InitCommittedAllocPageLocked(p, lsn, false);
@@ -6796,6 +6854,108 @@ void PageManager::ForgetTableTail(page_id_t first_page) {
 void PageManager::NotifyTableTailWaiters() {
   std::scoped_lock lock(table_tails_mu_);
   table_tails_cv_.notify_all();
+}
+
+void PageManager::ApplyTableLayoutMeta(page_id_t first_pid,
+                                       uint64_t layout_epoch,
+                                       uint64_t mutation_delta,
+                                       uint16_t meta_flags, lsn_t record_lsn,
+                                       lsn_t commit_end_lsn, bool is_replay) {
+  if (first_pid == 0 || first_pid == kMaxPid) {
+    return;
+  }
+  if (!is_replay && commit_end_lsn > 0) {
+    NoteCommitReflected(commit_end_lsn);
+  }
+  constexpr lsn_t kNoLsn = LogRecord::kUnknownRecordLsn;
+  const auto merge_lsn = [](lsn_t cur, lsn_t incoming) noexcept -> lsn_t {
+    if (incoming == kNoLsn) {
+      return cur;
+    }
+    return cur == kNoLsn ? incoming : std::max(cur, incoming);
+  };
+  const auto sat_add = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+    return a > kMaxU64 - b ? kMaxU64 : a + b;
+  };
+  std::scoped_lock lock(table_layout_meta_mu_);
+  auto it = table_layout_meta_.find(first_pid);
+  if (is_replay && it != table_layout_meta_.end() &&
+      it->second.last_lsn != kNoLsn && record_lsn != kNoLsn &&
+      record_lsn <= it->second.last_lsn) {
+    return;
+  }
+  if ((meta_flags & LogRecord::kLayoutMetaDrop) != 0) {
+    if (it != table_layout_meta_.end()) {
+      table_layout_meta_.erase(it);
+    }
+    return;
+  }
+  if ((meta_flags & LogRecord::kLayoutMetaCreate) != 0) {
+    table_layout_meta_[first_pid] = TableLayoutMeta{
+        .layout_epoch = std::max<uint64_t>(1, layout_epoch),
+        .committed_mutations = mutation_delta,
+        .last_lsn = record_lsn,
+    };
+    return;
+  }
+  TableLayoutMeta& entry =
+      it != table_layout_meta_.end()
+          ? it->second
+          : table_layout_meta_.emplace(first_pid, TableLayoutMeta{})
+                .first->second;
+  if ((meta_flags & LogRecord::kLayoutMetaMutate) != 0) {
+    const uint64_t bumped =
+        entry.layout_epoch < kMaxU64 ? entry.layout_epoch + 1 : kMaxU64;
+    entry.layout_epoch = std::max({uint64_t{1}, bumped, layout_epoch});
+  } else {
+    entry.layout_epoch =
+        std::max({uint64_t{1}, entry.layout_epoch, layout_epoch});
+  }
+  if ((meta_flags & LogRecord::kLayoutMetaResetMutations) != 0) {
+    entry.committed_mutations = mutation_delta;
+  } else {
+    entry.committed_mutations =
+        sat_add(entry.committed_mutations, mutation_delta);
+  }
+  entry.last_lsn = merge_lsn(entry.last_lsn, record_lsn);
+}
+
+void PageManager::AdvanceTableLayoutEpoch(page_id_t first_pid,
+                                          uint64_t layout_epoch) {
+  if (first_pid == 0 || first_pid == kMaxPid || layout_epoch == 0) {
+    return;
+  }
+  std::scoped_lock lock(table_layout_meta_mu_);
+  TableLayoutMeta& entry = table_layout_meta_[first_pid];
+  entry.layout_epoch = std::max(entry.layout_epoch, layout_epoch);
+}
+
+std::optional<PageManager::TableLayoutMeta> PageManager::GetTableLayoutMeta(
+    page_id_t first_pid) const {
+  if (first_pid == 0 || first_pid == kMaxPid) {
+    return std::nullopt;
+  }
+  std::scoped_lock lock(table_layout_meta_mu_);
+  const auto it = table_layout_meta_.find(first_pid);
+  if (it == table_layout_meta_.end()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
+std::vector<std::pair<page_id_t, PageManager::TableLayoutMeta>>
+PageManager::SnapshotTableLayoutMeta() const {
+  std::vector<std::pair<page_id_t, TableLayoutMeta>> out;
+  {
+    std::scoped_lock lock(table_layout_meta_mu_);
+    out.reserve(table_layout_meta_.size());
+    for (const auto& kv : table_layout_meta_) {
+      out.push_back(kv);
+    }
+  }
+  std::ranges::sort(
+      out, [](const auto& a, const auto& b) { return a.first < b.first; });
+  return out;
 }
 
 }  // namespace tinylamb

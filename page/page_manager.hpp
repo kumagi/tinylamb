@@ -192,7 +192,16 @@ struct LsmTreeState {
 // along with fuzzy checkpointing and commit-filtered fuzzy recovery.
 class PageManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
  public:
-  static constexpr uint32_t kFuzzyCheckpointVersion = 6;
+  static constexpr uint32_t kFuzzyCheckpointVersion = 7;
+
+  // Durable per-table layout epoch and committed DML mutation counter
+  // (keyed by table first_pid; persisted in snapshot v7 and WAL v11).
+  struct TableLayoutMeta {
+    uint64_t layout_epoch{1};
+    uint64_t committed_mutations{0};
+    lsn_t last_lsn{std::numeric_limits<lsn_t>::max()};
+    bool operator==(const TableLayoutMeta&) const = default;
+  };
 
   static StatusOr<std::unique_ptr<PageManager>> Create(
       std::string_view db_name, size_t capacity = 0,
@@ -359,11 +368,26 @@ class PageManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
                                const std::vector<LogRecord>& records);
 
   // Fuzzy checkpoint & fuzzy crash recovery.
-  Status WriteFuzzyCheckpoint(lsn_t replay_start_lsn);
+  Status WriteFuzzyCheckpoint(
+      lsn_t replay_start_lsn,
+      const std::vector<std::pair<page_id_t, TableLayoutMeta>>*
+          layout_meta_override = nullptr);
   // Requires quiescence (returns kConflicts if any PageRef is still live).
   Status LoadFuzzyCheckpoint(lsn_t* replay_start_lsn_out,
                              bool* loaded_out = nullptr);
   Status ReplayCommittedRecord(lsn_t lsn, const LogRecord& record);
+
+  // Per-table persistent layout epoch & committed mutation tracking (strict
+  // leaf lock `table_layout_meta_mu_`).
+  void ApplyTableLayoutMeta(page_id_t first_pid, uint64_t layout_epoch,
+                            uint64_t mutation_delta, uint16_t meta_flags,
+                            lsn_t record_lsn, lsn_t commit_end_lsn,
+                            bool is_replay);
+  void AdvanceTableLayoutEpoch(page_id_t first_pid, uint64_t layout_epoch);
+  [[nodiscard]] std::optional<TableLayoutMeta> GetTableLayoutMeta(
+      page_id_t first_pid) const;
+  [[nodiscard]] std::vector<std::pair<page_id_t, TableLayoutMeta>>
+  SnapshotTableLayoutMeta() const;
   void SetCompactionCallback(std::function<void()> callback);
   void SetDurableWaiter(std::function<Status(lsn_t)> waiter);
   using ColumnarStubHydrator =
@@ -854,6 +878,10 @@ class PageManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   std::unordered_map<page_id_t, PendingTailLink> unpublished_tail_pages_;
   std::atomic<uint64_t> tail_wait_count_{0};
   std::atomic<uint64_t> tail_wait_ns_{0};
+  // Strict leaf lock guarding durable per-table layout_epoch and
+  // committed_mutations (never acquires any other lock).
+  mutable std::mutex table_layout_meta_mu_;
+  std::unordered_map<page_id_t, TableLayoutMeta> table_layout_meta_;
   OutOfLineStore ool_store_;
 };
 

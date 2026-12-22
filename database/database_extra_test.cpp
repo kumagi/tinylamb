@@ -5738,4 +5738,218 @@ TEST_F(DatabaseExtraTest, UncommittedStatsUpdateBlocksConcurrentCompaction) {
   }
 }
 
+TEST(DatabaseLayoutEpochPersistenceTest,
+     HeapLayoutEpochAndMutationsSurviveReopenAndCrashWithoutCheckpoint) {
+  const std::string prefix = "layout_epoch_heap_" + RandomString(12);
+  const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+  uint64_t analyzed_gen = 0;
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, tbl,
+          db->CreateTable(
+              ctx, Schema("h", {Column("id", ValueType::kInt64,
+                                       Constraint(Constraint::kPrimaryKey))})));
+      for (int64_t i = 1; i <= 10; ++i) {
+        ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+      }
+      db->RecordTableDmlOnCommit(ctx, "h", 10);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    // Aborted insert bumps in-memory layout_gen before ANALYZE; reopen must
+    // still match the analyzed generation with no ABA collision.
+    {
+      TransactionContext aborted = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(aborted, "h"));
+      ASSERT_SUCCESS(
+          tbl.Insert(aborted.txn_, Row({Value(int64_t{99})})).GetStatus());
+      db->RecordTableDmlOnCommit(aborted, "h", 1);
+      ASSERT_SUCCESS(aborted.Abort());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "h"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ctx, "h"));
+      analyzed_gen = st.LayoutGeneration();
+      ASSERT_NE(analyzed_gen, 0U);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    db->EmulateCrash();
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "h"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "h"));
+      EXPECT_EQ(tbl.LayoutGeneration(), analyzed_gen);
+      EXPECT_EQ(st.LayoutGeneration(), analyzed_gen);
+      EXPECT_TRUE(st.Column(0).IsNonDecreasing());
+      EXPECT_EQ(db->TablePendingMutations("h"), 0U);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    // Commit DML with NO checkpoint, then crash.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "h"));
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(int64_t{-5})})).GetStatus());
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(int64_t{-4})})).GetStatus());
+      db->RecordTableDmlOnCommit(ctx, "h", 2);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    db->EmulateCrash();
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "h"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "h"));
+    EXPECT_EQ(st.LayoutGeneration(), analyzed_gen);
+    EXPECT_GT(tbl.LayoutGeneration(), analyzed_gen);
+    EXPECT_EQ(db->TablePendingMutations("h"), 2U);
+    ASSERT_SUCCESS(ro.PreCommit());
+
+    // Fuzzy checkpoint while another transaction is active must persist
+    // committed_mutations without double-counting on WAL replay.
+    TransactionContext active = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, active_tbl, db->GetTable(active, "h"));
+    ASSERT_SUCCESS(
+        active_tbl.Insert(active.txn_, Row({Value(int64_t{500})})).GetStatus());
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+    ASSERT_SUCCESS(active.Abort());
+    db->EmulateCrash();
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    EXPECT_EQ(db->TablePendingMutations("h"), 2U);
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "h"));
+    EXPECT_GT(tbl.LayoutGeneration(), analyzed_gen);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+TEST(DatabaseLayoutEpochPersistenceTest,
+     TlcsAnalyzedTablePreservesMatchingGenerationAcrossReopenAndCrash) {
+  const std::string prefix = "layout_epoch_tlcs_" + RandomString(12);
+  const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+  uint64_t analyzed_gen = 0;
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, tbl,
+          db->CreateTable(
+              ctx, Schema("c", {Column("id", ValueType::kInt64,
+                                       Constraint(Constraint::kPrimaryKey)),
+                                Column("v", ValueType::kInt64)})));
+      for (int64_t i = 0; i < 64; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(ctx.txn_, Row({Value(i), Value(i * 10)})).GetStatus());
+      }
+      db->RecordTableDmlOnCommit(ctx, "c", 64);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "c", /*write_checkpoint=*/true,
+                                            /*refresh_statistics=*/true));
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "c"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ctx, "c"));
+      analyzed_gen = tbl.LayoutGeneration();
+      ASSERT_NE(analyzed_gen, 0U);
+      ASSERT_EQ(st.LayoutGeneration(), analyzed_gen);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "c"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "c"));
+      ASSERT_NE(tbl.GetBackingTlcsStore(), nullptr);
+      EXPECT_EQ(tbl.LayoutGeneration(), analyzed_gen);
+      EXPECT_EQ(st.LayoutGeneration(), analyzed_gen);
+      EXPECT_EQ(tbl.GetBackingTlcsStore()->LayoutGeneration(), analyzed_gen);
+      EXPECT_EQ(db->TablePendingMutations("c"), 0U);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "c"));
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(int64_t{1000}), Value(int64_t{1})}))
+              .GetStatus());
+      db->RecordTableDmlOnCommit(ctx, "c", 1);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    db->EmulateCrash();
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(prefix));
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "c"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "c"));
+    EXPECT_GT(tbl.LayoutGeneration(), analyzed_gen);
+    EXPECT_EQ(st.LayoutGeneration(), analyzed_gen);
+    EXPECT_EQ(db->TablePendingMutations("c"), 1U);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
+TEST(DatabaseLayoutEpochPersistenceTest,
+     StaleSnapshotAnalyzeDoesNotStampPostCommitLayoutGeneration) {
+  const std::string prefix = "layout_epoch_stale_snap_" + RandomString(12);
+  const UnwindGuard cleanup([&] { RemoveStandaloneDbFiles(prefix); });
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db->CreateTable(
+            ctx, Schema("s", {Column("id", ValueType::kInt64,
+                                     Constraint(Constraint::kPrimaryKey))})));
+    ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(int64_t{10})})).GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext old_ctx = db->BeginContext();
+  {
+    TransactionContext writer = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(writer, "s"));
+    ASSERT_SUCCESS(
+        tbl.Insert(writer.txn_, Row({Value(int64_t{1})})).GetStatus());
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+  ASSIGN_OR_ASSERT_FAIL(Table, old_tbl, db->GetTable(old_ctx, "s"));
+  TableStatistics st(old_tbl.GetSchema());
+  ASSERT_SUCCESS(st.Update(old_ctx.txn_, old_tbl));
+
+  EXPECT_EQ(st.LayoutGeneration(), 0U);
+  EXPECT_FALSE(st.Column(0).IsNonDecreasing());
+  ASSERT_SUCCESS(old_ctx.Abort());
+}
+
 }  // namespace tinylamb

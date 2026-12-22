@@ -211,6 +211,12 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   using CatalogCommitCallback = std::function<void(uint64_t commit_ts)>;
   void SetCatalogCommitCallback(CatalogCommitCallback cb);
   void SetStatsCommitCallback(CatalogCommitCallback cb);
+  // Briefly quiesces in-flight PreCommit layout-meta WAL append/apply windows
+  // (used by CheckpointManager before snapshotting PageManager layout meta).
+  [[nodiscard]] std::unique_lock<std::shared_mutex>
+  AcquireLayoutCommitBarrier() {
+    return std::unique_lock<std::shared_mutex>(layout_commit_mu_);
+  }
   // Returns nullopt when caller's physical page image is authoritative.
   StatusOr<std::optional<std::string>> ReadVersion(
       const Transaction& txn, const RowPosition& rp,

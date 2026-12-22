@@ -279,8 +279,17 @@ class Transaction final {
     }
   }
   void RecordPublishedCommitDurabilityDependence() const;
-  void NoteMutatedTableIncarnation(
-      const std::shared_ptr<TableIncarnation>& inc);
+  void NoteMutatedTableIncarnation(const std::shared_ptr<TableIncarnation>& inc,
+                                   page_id_t first_pid = 0);
+  void NoteTableMutationDelta(page_id_t first_pid, uint64_t delta);
+  void NoteTableStatsReset(page_id_t first_pid,
+                           const std::shared_ptr<TableIncarnation>& inc,
+                           uint64_t stats_gen, uint64_t initial_mutations);
+  void NoteTableCreated(page_id_t first_pid,
+                        const std::shared_ptr<TableIncarnation>& inc);
+  void NoteTableDropped(page_id_t first_pid);
+  [[nodiscard]] bool HasDurableTableLayoutMeta() const noexcept;
+  [[nodiscard]] bool NeedsExclusiveLayoutCommit() const noexcept;
   void AddLayoutGenerationCheck(std::shared_ptr<TableIncarnation> inc,
                                 uint64_t expected_generation) {
     if (inc != nullptr) {
@@ -603,7 +612,7 @@ class Transaction final {
     return type != LogType::kBegin && type != LogType::kCommit &&
            type != LogType::kAbort && type != LogType::kBeginCheckpoint &&
            type != LogType::kEndCheckpoint && type != LogType::kValueChunk &&
-           type != LogType::kValueSeal;
+           type != LogType::kValueSeal && type != LogType::kTableLayoutMeta;
   }
   static uint64_t HashPendingLsmKey(page_id_t root,
                                     std::string_view key) noexcept;
@@ -625,7 +634,19 @@ class Transaction final {
     std::shared_ptr<TableIncarnation> incarnation;
     uint64_t expected_generation{0};
   };
+  struct PendingTableLayoutMeta {
+    page_id_t first_pid{0};
+    std::weak_ptr<TableIncarnation> incarnation;
+    uint64_t mutation_delta{0};
+    uint64_t stats_gen{0};
+    bool mutated{false};
+    bool stats_reset{false};
+    bool created{false};
+    bool dropped{false};
+  };
+  PendingTableLayoutMeta& GetOrAddPendingTableLayoutMeta(page_id_t first_pid);
   std::vector<std::weak_ptr<TableIncarnation>> mutated_incarnations_;
+  std::vector<PendingTableLayoutMeta> pending_table_layout_meta_;
   std::vector<LayoutGenerationCheck> layout_generation_checks_;
   std::vector<std::shared_ptr<TableIncarnation>> live_incarnation_checks_;
   std::unordered_map<std::thread::id, std::unique_ptr<VersionCacheShard>>

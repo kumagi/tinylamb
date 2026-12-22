@@ -913,6 +913,7 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
   if (!persisted_tables.empty()) {
     struct PersistedFreshness {
       std::string key;
+      page_id_t first_pid{0};
       uint64_t rows{0};
       uint64_t mods{0};
       int64_t analyzed_at_ms{0};
@@ -925,6 +926,20 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
       // strict leaf lock (docs/lock_order.md).
       TransactionContext stats_ctx = database->BeginReadOnlyContext();
       for (const std::string& tname : persisted_tables) {
+        page_id_t first_pid = 0;
+        uint64_t pm_mods = 0;
+        if (auto tbl_or = database->GetTable(stats_ctx, tname);
+            tbl_or.HasValue()) {
+          first_pid = tbl_or.Value().FirstPageId();
+          if (database->storage_ != nullptr &&
+              database->storage_->pm_ != nullptr) {
+            if (const auto meta =
+                    database->storage_->pm_->GetTableLayoutMeta(first_pid);
+                meta.has_value()) {
+              pm_mods = meta->committed_mutations;
+            }
+          }
+        }
         auto st_or = database->GetStatistics(stats_ctx, tname);
         if (!st_or.HasValue()) {
           continue;
@@ -932,8 +947,9 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
         const TableStatistics& st = st_or.Value();
         loaded.push_back(PersistedFreshness{
             .key = AsciiToLower(tname),
+            .first_pid = first_pid,
             .rows = st.Rows(),
-            .mods = st.ModificationCount(),
+            .mods = std::max(st.ModificationCount(), pm_mods),
             .analyzed_at_ms = st.AnalyzedAtMs(),
             .layout_generation = st.LayoutGeneration(),
         });
@@ -945,6 +961,7 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
     for (const PersistedFreshness& s : loaded) {
       auto& entry = database->stats_freshness_[s.key];
       const bool was_dirty = entry.committed_mutations > 0;
+      entry.first_pid = s.first_pid;
       entry.analyzed_rows = s.rows;
       entry.committed_mutations = s.mods;
       if (!was_dirty && s.mods > 0) {
@@ -2036,6 +2053,8 @@ StatusOr<Table> Database::CreateTable(TransactionContext& ctx,
     new_table.incarnation_state_->SetSplitVectorBuiltGen(
         std::numeric_limits<uint64_t>::max());
   }
+  ctx.txn_.NoteTableCreated(new_table.FirstPageId(),
+                            new_table.incarnation_state_);
   BindPendingIncarnation(ctx.txn_, schema.Name(), new_table.incarnation_state_);
   MarkCatalogMutated(ctx);
   return new_table;
@@ -2205,6 +2224,7 @@ Status Database::DropTable(TransactionContext& ctx,
       any_destructive_mutation = true;
     }
   }
+  ctx.txn_.NoteTableDropped(first_pid);
   ctx.EraseCachedRelation(canonical);
   rollback->Dismiss();
   return Status::kSuccess;
@@ -3040,7 +3060,15 @@ Status Database::BindTableIncarnation(Table& table) {
     }
   }
   if (state == nullptr) {
-    auto fresh = std::make_shared<TableIncarnation>();
+    uint64_t initial_layout_gen = 1;
+    if (storage_ != nullptr && storage_->pm_ != nullptr) {
+      if (const auto meta =
+              storage_->pm_->GetTableLayoutMeta(table.FirstPageId());
+          meta.has_value() && meta->layout_epoch != 0) {
+        initial_layout_gen = meta->layout_epoch;
+      }
+    }
+    auto fresh = std::make_shared<TableIncarnation>(initial_layout_gen);
     fresh->SetSplitVectorBuiltGen(std::numeric_limits<uint64_t>::max());
     if (!vsplit_prefix.empty()) {
       fresh->SetSplitVectorPrefix(vsplit_prefix);
@@ -3408,6 +3436,8 @@ Status Database::UpdateStatistics(TransactionContext& ctx,
     // dirty rather than calling MarkCatalogMutated so global SchemaEpoch stays
     // stable for unrelated tables while stats caches remain MVCC-isolated.
     ctx.txn_.MarkStatsDirty();
+    ctx.txn_.NoteTableStatsReset(tbl.FirstPageId(), tbl.IncarnationState(),
+                                 ts.LayoutGeneration(), ts.ModificationCount());
     ctx.EraseCachedRelation(canonical);
     if (schema_name != canonical) {
       ctx.EraseCachedRelation(schema_name);
@@ -3532,6 +3562,11 @@ void Database::RecordTableDmlOnCommit(TransactionContext& ctx,
                                       uint64_t mutated_rows) {
   if (mutated_rows == 0 || table_name.empty()) {
     return;
+  }
+  if (auto tbl_or = ctx.GetTable(table_name);
+      tbl_or.HasValue() && tbl_or.Value() != nullptr) {
+    ctx.txn_.NoteTableMutationDelta(tbl_or.Value()->FirstPageId(),
+                                    mutated_rows);
   }
   std::string name = AsciiToLower(table_name);
   ctx.txn_.AddFinishHook(MakeFinishHook(
@@ -3977,6 +4012,7 @@ size_t Database::MaybeTriggerAutoAnalyzeIfIdle(size_t max_tables) {
 Database::~Database() {
   if (storage_ != nullptr && storage_->tm_ != nullptr) {
     storage_->tm_->SetCatalogCommitCallback({});
+    storage_->tm_->SetStatsCommitCallback({});
   }
   std::vector<std::shared_ptr<TableIncarnation>> incarnations;
   {
@@ -5453,6 +5489,10 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
   }
   compact_guard.Dismiss();
   incarnation->BumpLayoutGeneration();
+  if (storage_ != nullptr && storage_->pm_ != nullptr) {
+    storage_->pm_->AdvanceTableLayoutEpoch(tbl.FirstPageId(),
+                                           incarnation->LayoutGeneration());
+  }
   incarnation->ResetPendingColumnarRows();
   tbl.SetBackingTLCSStore(nullptr);
   existing_tlcs.reset();

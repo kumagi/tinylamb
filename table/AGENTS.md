@@ -100,11 +100,12 @@ and removed).
   the sticky `RowsRewrittenInPlace()` latch set by UPDATE/DELETE (an in-place
   rewrite leaves a pre-image an older snapshot can resolve, and MVCC versions
   are in-memory only, so no measurement of current images speaks for it).
-  Generations are seeded from a process-global counter with a $2^{32}$ stride
-  whose initial value is mixed from `system_clock::now() ^ pid` (see
-  `NextLayoutGenerationSeed` in `common/incarnation.hpp`); this reduces
-  collisions across restarts, though the process does not persist stamps from
-  previous processes so no cross-process guarantee of uniqueness is made.
+  Generations start at `1` on table creation and are persisted per `first_pid`
+  (alongside `committed_mutations`) via WAL v11 `kTableLayoutMeta` records and
+  `<db>.db` snapshot v7 (`PageManager::TableLayoutMeta`), so `Database` restores
+  each table's `LayoutGeneration()` across clean shutdown and crash recovery
+  without per-startup re-seeding (preserving `TLSTMET8`, TLCS, clustered-order,
+  and `LpBound` proofs while advancing past any committed mutation).
 
 ## Layering notes (allowlisted edges)
 

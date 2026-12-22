@@ -1018,9 +1018,11 @@ Status TransactionManager::PreCommit(Transaction& txn,
   SharedULock ddl;
   SharedSLock dml;
   if (!txn.layout_generation_checks_.empty() ||
-      !txn.live_incarnation_checks_.empty()) {
+      !txn.live_incarnation_checks_.empty() ||
+      txn.NeedsExclusiveLayoutCommit()) {
     ddl = SharedULock(layout_commit_mu_);
-  } else if (!txn.mutated_incarnations_.empty()) {
+  } else if (!txn.mutated_incarnations_.empty() ||
+             !txn.pending_table_layout_meta_.empty()) {
     dml = SharedSLock(layout_commit_mu_);
   }
   auto unlock = [&] {
@@ -1053,9 +1055,18 @@ Status TransactionManager::PreCommit(Transaction& txn,
   const bool needs_commit =
       !txn.IsReadOnly() && (txn.HasLogRecord() || !txn.write_set_.empty() ||
                             !txn.mutated_index_roots_.empty() ||
-                            !txn.recycled_page_allocations_.empty());
+                            !txn.recycled_page_allocations_.empty() ||
+                            txn.HasDurableTableLayoutMeta());
   lsn_t own_end = 0;
   if (needs_commit) {
+    struct LoggedLayoutMeta {
+      page_id_t first_pid{0};
+      uint64_t layout_epoch{0};
+      uint64_t mutation_delta{0};
+      uint16_t flags{0};
+      lsn_t lsn{0};
+    };
+    std::vector<LoggedLayoutMeta> logged_layout_meta;
     lsn_t commit_start = 0;
     bool conflict = false;
     Status append_st = Status::kSuccess;
@@ -1067,9 +1078,63 @@ Status TransactionManager::PreCommit(Transaction& txn,
         append_st = StatusError(SC::kIOError, "no WAL configured for commit");
         txn.SetStatus(TS::kAborted);
       } else {
-        append_st = AppendTerminatorLogLocked(
-            txn, LogRecord(txn.prev_lsn_, txn.txn_id_, LogType::kCommit),
-            &commit_start, &own_end);
+        if (!txn.pending_table_layout_meta_.empty()) {
+          logged_layout_meta.reserve(txn.pending_table_layout_meta_.size());
+          for (const auto& entry : txn.pending_table_layout_meta_) {
+            if (entry.first_pid == 0) {
+              continue;
+            }
+            uint16_t flags = 0;
+            uint64_t epoch = 0;
+            uint64_t delta = 0;
+            if (entry.dropped) {
+              flags = LogRecord::kLayoutMetaDrop;
+            } else {
+              if (entry.created) {
+                flags |= LogRecord::kLayoutMetaCreate;
+              }
+              if (entry.stats_reset) {
+                flags |= LogRecord::kLayoutMetaResetMutations;
+              }
+              if (entry.mutated) {
+                flags |= LogRecord::kLayoutMetaMutate;
+              }
+              uint64_t cur_gen = 1;
+              if (auto inc = entry.incarnation.lock()) {
+                cur_gen = inc->LayoutGeneration();
+              }
+              const uint64_t post_gen =
+                  (entry.mutated &&
+                   cur_gen < std::numeric_limits<uint64_t>::max())
+                      ? cur_gen + 1
+                      : cur_gen;
+              epoch = std::max({uint64_t{1}, post_gen, entry.stats_gen});
+              delta = entry.mutation_delta;
+            }
+            lsn_t meta_lsn = 0;
+            append_st = AppendTerminatorLogLocked(
+                txn,
+                LogRecord::TableLayoutMetaLogRecord(txn.prev_lsn_, txn.txn_id_,
+                                                    entry.first_pid, epoch,
+                                                    delta, flags),
+                &meta_lsn, nullptr);
+            if (!append_st.ok()) {
+              break;
+            }
+            logged_layout_meta.push_back(LoggedLayoutMeta{
+                .first_pid = entry.first_pid,
+                .layout_epoch = epoch,
+                .mutation_delta = delta,
+                .flags = flags,
+                .lsn = meta_lsn,
+            });
+          }
+        }
+        if (append_st.ok()) {
+          append_st = AppendTerminatorLogLocked(
+              txn, LogRecord(txn.prev_lsn_, txn.txn_id_, LogType::kCommit),
+              &commit_start, &own_end);
+        }
         if (append_st.ok()) {
           txn.prev_end_lsn_ = own_end;
           txn.SetStatus(TS::kCommitted);
@@ -1120,6 +1185,14 @@ Status TransactionManager::PreCommit(Transaction& txn,
         return pub;
       }
       txn.BumpMutatedTableLayoutGenerations();
+      if (page_manager_ != nullptr) {
+        for (const LoggedLayoutMeta& m : logged_layout_meta) {
+          page_manager_->ApplyTableLayoutMeta(m.first_pid, m.layout_epoch,
+                                              m.mutation_delta, m.flags, m.lsn,
+                                              own_end, /*is_replay=*/false);
+        }
+      }
+      txn.pending_table_layout_meta_.clear();
       unlock();
     } catch (...) {
       const Status err =

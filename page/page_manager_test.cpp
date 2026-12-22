@@ -1458,7 +1458,7 @@ TEST_F(PageManagerTest, CompactNonResidentDirectoryAndRejectsV3Checkpoint) {
   {
     uint32_t ver = 0;
     std::memcpy(&ver, ckpt_bytes.data() + ver_pos, sizeof(ver));
-    ASSERT_EQ(ver, 6U);
+    ASSERT_EQ(ver, PageManager::kFuzzyCheckpointVersion);
   }
   const std::string bad_path = prefix_ + ".db.v3";
   const uint32_t v3 = 3;
@@ -2553,7 +2553,7 @@ TEST_F(PageManagerTest,
 
   EXPECT_EQ(status, Status::kCorrupt);
   EXPECT_EQ(status.GetMessage(),
-            "unsupported checkpoint format version 4 (expected 6)");
+            "unsupported checkpoint format version 4 (expected 7)");
   EXPECT_FALSE(loaded);
   EXPECT_EQ(replay_start, 0U);
   legacy_pm.reset();
@@ -2578,11 +2578,131 @@ TEST_F(PageManagerTest,
   const Status v5_status = v5_pm->LoadFuzzyCheckpoint(&replay_start, &loaded);
   EXPECT_EQ(v5_status, Status::kCorrupt);
   EXPECT_EQ(v5_status.GetMessage(),
-            "unsupported checkpoint format version 5 (expected 6)");
+            "unsupported checkpoint format version 5 (expected 7)");
   EXPECT_FALSE(loaded);
   EXPECT_EQ(replay_start, 0U);
   v5_pm.reset();
   std::ignore = std::remove(v5_path.c_str());
+
+  // Also reject v6 (immediately prior to persistent TableLayoutMeta).
+  const std::string v6_path = prefix_ + ".v6.db";
+  const uint32_t v6 = 6U;
+  std::memcpy(bytes.data() + 8, &v6, sizeof(v6));
+  const uint32_t v6_crc = Crc32C(bytes.data(), bytes.size() - sizeof(uint32_t));
+  std::memcpy(bytes.data() + bytes.size() - sizeof(uint32_t), &v6_crc,
+              sizeof(v6_crc));
+  {
+    std::ofstream out(v6_path, std::ios::binary | std::ios::trunc);
+    out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    ASSERT_TRUE(out.good());
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<PageManager>, v6_pm,
+                        PageManager::Create(v6_path, 64, true));
+  replay_start = 42;
+  loaded = true;
+  const Status v6_status = v6_pm->LoadFuzzyCheckpoint(&replay_start, &loaded);
+  EXPECT_EQ(v6_status, Status::kCorrupt);
+  EXPECT_EQ(v6_status.GetMessage(),
+            "unsupported checkpoint format version 6 (expected 7)");
+  EXPECT_FALSE(loaded);
+  EXPECT_EQ(replay_start, 0U);
+  v6_pm.reset();
+  std::ignore = std::remove(v6_path.c_str());
+}
+
+TEST_F(PageManagerTest,
+       TableLayoutMetaCheckpointRoundTripReplayIdempotencyAndValidation) {
+  pm_->ApplyTableLayoutMeta(11, 1, 0, LogRecord::kLayoutMetaCreate, 0, 0,
+                            /*is_replay=*/false);
+  pm_->ApplyTableLayoutMeta(11, 4, 5, LogRecord::kLayoutMetaMutate, 100, 0,
+                            /*is_replay=*/false);
+  pm_->ApplyTableLayoutMeta(22, 9, 3, LogRecord::kLayoutMetaCreate, 200, 0,
+                            /*is_replay=*/false);
+  pm_->AdvanceTableLayoutEpoch(22, 10);
+
+  ASSERT_SUCCESS(pm_->WriteFuzzyCheckpoint(50));
+  ASSERT_SUCCESS(pm_->LoadFuzzyCheckpoint(nullptr));
+
+  const auto m11 = pm_->GetTableLayoutMeta(11);
+  ASSERT_TRUE(m11.has_value());
+  EXPECT_EQ(m11->layout_epoch, 4U);
+  EXPECT_EQ(m11->committed_mutations, 5U);
+  EXPECT_EQ(m11->last_lsn, 100U);
+  const auto m22 = pm_->GetTableLayoutMeta(22);
+  ASSERT_TRUE(m22.has_value());
+  EXPECT_EQ(m22->layout_epoch, 10U);
+  EXPECT_EQ(m22->committed_mutations, 3U);
+
+  ASSERT_SUCCESS(pm_->ReplayCommittedRecord(
+      100, LogRecord::TableLayoutMetaLogRecord(0, 1, 11, 4, 5,
+                                               LogRecord::kLayoutMetaMutate)));
+  EXPECT_EQ(pm_->GetTableLayoutMeta(11)->committed_mutations, 5U);
+  EXPECT_EQ(pm_->GetTableLayoutMeta(11)->layout_epoch, 4U);
+
+  ASSERT_SUCCESS(pm_->ReplayCommittedRecord(
+      300, LogRecord::TableLayoutMetaLogRecord(0, 2, 11, 4, 2,
+                                               LogRecord::kLayoutMetaMutate)));
+  EXPECT_EQ(pm_->GetTableLayoutMeta(11)->layout_epoch, 5U);
+  EXPECT_EQ(pm_->GetTableLayoutMeta(11)->committed_mutations, 7U);
+
+  for (int mode = 0; mode < 4; ++mode) {
+    std::string bytes("TLSMCKP1", 8);
+    const auto append = [&]<typename T>(T v) {
+      bytes.append(reinterpret_cast<const char*>(&v), sizeof(v));
+    };
+    append(PageManager::kFuzzyCheckpointVersion);
+    append(uint64_t{0});
+    append(uint64_t{0});
+    append(uint32_t{0});
+    append(uint64_t{0});
+    append(uint32_t{0});
+    append(uint64_t{0});
+    append(uint64_t{20});
+    append(uint32_t{0});
+    append(uint32_t{0});
+    append(uint32_t{0});
+    append(uint32_t{0});
+    if (mode == 0) {
+      append(uint32_t{1});
+      append(uint64_t{0});
+      append(uint64_t{1});
+      append(uint64_t{0});
+      append(uint64_t{0});
+    } else if (mode == 1) {
+      append(uint32_t{1});
+      append(uint64_t{11});
+      append(uint64_t{0});
+      append(uint64_t{0});
+      append(uint64_t{0});
+    } else if (mode == 2) {
+      append(uint32_t{2});
+      for (const uint64_t pid : {uint64_t{12}, uint64_t{11}}) {
+        append(pid);
+        append(uint64_t{1});
+        append(uint64_t{0});
+        append(uint64_t{0});
+      }
+    } else {
+      append(uint32_t{0xFFFFFFFFU});
+    }
+    append(Crc32C(bytes.data(), bytes.size()));
+    const std::string bad_path =
+        prefix_ + ".bad_meta." + std::to_string(mode) + ".db";
+    {
+      std::ofstream out(bad_path, std::ios::binary | std::ios::trunc);
+      out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+      ASSERT_TRUE(out.good());
+    }
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<PageManager>, bad_pm,
+                          PageManager::Create(bad_path, 64, false));
+    bool loaded_bad = true;
+    EXPECT_EQ(bad_pm->LoadFuzzyCheckpoint(nullptr, &loaded_bad),
+              Status::kCorrupt)
+        << mode;
+    EXPECT_FALSE(loaded_bad) << mode;
+    bad_pm.reset();
+    std::ignore = std::remove(bad_path.c_str());
+  }
 }
 
 TEST_F(PageManagerTest,
@@ -2786,6 +2906,7 @@ TEST_F(PageManagerTest, LoadFuzzyCheckpointReportsMissingCompanionFilePath) {
     append(uint32_t{0});                             // chunk_count
     append(uint32_t{0});                             // num_trees
     append(uint32_t{0});                             // ool_dir size
+    append(uint32_t{0});                             // layout_meta_count
     append(Crc32C(bytes.data(), bytes.size()));
 
     const std::string bad_path =

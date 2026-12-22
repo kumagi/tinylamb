@@ -14,7 +14,10 @@ Unbounded row blocks + LSM-Tree engines (`tinylamb_page`, shared with
   with uncommitted overlays (`TUPO`) so dirty uncommitted pages can still evict,
   transaction commit baseline promotion (`ApplyTransactionCommit`), in-memory
   abort rollback (`ApplyTransactionAbort`), lock-free fuzzy checkpoints
-  (`kFuzzyCheckpointVersion = 6`, `WriteFuzzyCheckpoint` / `LoadFuzzyCheckpoint`),
+  (`kFuzzyCheckpointVersion = 7`, `WriteFuzzyCheckpoint` / `LoadFuzzyCheckpoint`,
+  including persistent per-table `TableLayoutMeta` `{layout_epoch,
+  committed_mutations, last_lsn}` guarded by leaf lock
+  `table_layout_meta_mu_`),
   and commit-filtered fuzzy crash recovery (`ReplayCommittedRecord`).
 - `page_lsm_store.{hpp,cpp}` — OOC page/LSM primitives: `EvictedPageTable`
   (16-byte sparse two-level chunk descriptor), `BoundedFreeIdSet`
