@@ -2224,21 +2224,80 @@ struct LpShape {
   bool layout_fresh{false};
   const Table* base_table{nullptr};
   const TS* base_stats{nullptr};
+  std::vector<Expr> filter_conjs;
 };
 
+void CollectFilterConjuncts(const Expr& pred, std::vector<Expr>* out) {
+  if (!pred || IsConstTrue(pred)) {
+    return;
+  }
+  for (const Expr& c : SplitConjuncts(pred)) {
+    if (c && !IsConstTrue(c)) {
+      out->push_back(c);
+    }
+  }
+}
+
 LpShape AnalyzeLpSubtree(const BP& side, const RC* ctx, const Memo* memo) {
+  std::vector<Expr> filters;
+  bool saw_proj_or_agg = false;
   for (Plan cur = side.plan; cur != nullptr;) {
     const PlanKind k = cur->NodeKind();
+    if (k == PlanKind::kSelection && !saw_proj_or_agg) {
+      CollectFilterConjuncts(
+          static_cast<const SelectionPlan&>(*cur).Predicate(), &filters);
+      cur = static_cast<const SelectionPlan&>(*cur).Src();
+      continue;
+    }
+    if (k == PlanKind::kProjection || k == PlanKind::kDistinct ||
+        k == PlanKind::kSortDistinct) {
+      saw_proj_or_agg = true;
+    }
+    if (k == PlanKind::kRelationRename && !saw_proj_or_agg) {
+      const Plan& rsrc =
+          static_cast<const RelationRenamePlan&>(*cur).GetSource();
+      if (!rsrc ||
+          rsrc->GetSchema().ColumnCount() != cur->GetSchema().ColumnCount()) {
+        saw_proj_or_agg = true;
+      } else {
+        for (size_t i = 0; i < cur->GetSchema().ColumnCount(); ++i) {
+          if (cur->GetSchema().GetColumn(i).Name().name !=
+              rsrc->GetSchema().GetColumn(i).Name().name) {
+            saw_proj_or_agg = true;
+            break;
+          }
+        }
+      }
+    }
     if (k == PlanKind::kAggregation) {
       const auto& agg = static_cast<const AggregationPlan&>(*cur);
       if (agg.GroupKeys().size() != 1) {
-        return {.unexpanded = false};
+        return LpShape{};
       }
+      saw_proj_or_agg = true;
       cur = agg.Child();
       continue;
     }
     if (IsBaseScanKind(k)) {
       const Table* tbl = cur->ScanSource();
+      if (k == PlanKind::kIndexScan) {
+        CollectFilterConjuncts(
+            static_cast<const IndexScanPlan&>(*cur).ScanPredicate(), &filters);
+      } else if (k == PlanKind::kIndexOnlyScan) {
+        CollectFilterConjuncts(
+            static_cast<const IndexOnlyScanPlan&>(*cur).ScanPredicate(),
+            &filters);
+      } else if (k == PlanKind::kBitmapScan) {
+        CollectFilterConjuncts(static_cast<const BitmapScanPlan&>(*cur).Where(),
+                               &filters);
+      }
+      if (!saw_proj_or_agg && memo != nullptr &&
+          side.group != c::kInvalidGroup && side.group < memo->GroupCount()) {
+        const auto& grp = memo->Get(side.group);
+        if (grp.tag.empty() && grp.relations.size() == 1 && grp.filter) {
+          CollectFilterConjuncts(grp.filter, &filters);
+        }
+      }
       const TS* bst = LookupBaseTableStats(ctx, tbl, memo, side.group);
       if (bst == nullptr && k == PlanKind::kFullScan && tbl != nullptr &&
           !static_cast<const FullScanPlan&>(*cur).Projection().has_value() &&
@@ -2253,20 +2312,25 @@ LpShape AnalyzeLpSubtree(const BP& side, const RC* ctx, const Memo* memo) {
       return {.unexpanded = true,
               .layout_fresh = fresh,
               .base_table = tbl,
-              .base_stats = bst};
+              .base_stats = bst,
+              .filter_conjs = std::move(filters)};
     }
     cur = UnwrapUnaryChild(cur);
   }
-  return {.unexpanded = false};
+  return LpShape{};
 }
 
 // Resolves a join key on an unexpanded subtree to its unfiltered base-table
 // ColumnStats (only when layout_fresh) and checks whether the key is provably
 // unique (single-key GROUP BY / DISTINCT or declared single-column UNIQUE/PK).
 void ResolveLpKey(const BP& side, const LpShape& sh, const CN& col,
-                  const ColumnStats** out_base_col, bool* out_proven_unique) {
+                  const ColumnStats** out_base_col, bool* out_proven_unique,
+                  std::optional<uint16_t>* out_base_slot = nullptr) {
   *out_base_col = nullptr;
   *out_proven_unique = false;
+  if (out_base_slot != nullptr) {
+    out_base_slot->reset();
+  }
   if (!sh.unexpanded || sh.base_table == nullptr) {
     return;
   }
@@ -2359,6 +2423,9 @@ void ResolveLpKey(const BP& side, const LpShape& sh, const CN& col,
           ToSz(slot) < sh.base_stats->Columns() &&
           sh.base_stats->Column(ToSz(slot)).IsMeasured()) {
         *out_base_col = &sh.base_stats->Column(ToSz(slot));
+        if (out_base_slot != nullptr) {
+          *out_base_slot = static_cast<uint16_t>(slot);
+        }
       }
       return;
     }
@@ -2403,6 +2470,256 @@ double SoundL2Upper(const ColumnStats& base_col, double base_l1,
     }
   }
   return best;
+}
+
+double SoundL4Upper(const ColumnStats& base_col, double base_l1,
+                    const LpShape& sh, bool proven_unique) {
+  if (!sh.unexpanded || !sh.layout_fresh || base_l1 <= 0.0) {
+    return 0.0;
+  }
+  double best = proven_unique ? std::sqrt(std::sqrt(base_l1)) : 0.0;
+  if (best > 0.0) {
+    const auto b_ld = static_cast<long double>(best);
+    if ((b_ld * b_ld) * (b_ld * b_ld) < static_cast<long double>(base_l1)) {
+      best = std::nextafter(best, std::numeric_limits<double>::infinity());
+    }
+  }
+  if (base_col.NormsExactUpper()) {
+    if (const double l4 = base_col.DegreeL4Norm();
+        std::isfinite(l4) && l4 > 0.0) {
+      const double clamped = std::min(l4, base_l1);
+      best = best > 0.0 ? std::min(best, clamped) : clamped;
+    }
+  }
+  return best;
+}
+
+// Tightens non-null-key sound L_p norms (l1, l2, l4, linf) using Stats v9
+// TLSTEXT9 ConditionalLpNorms entries whose `exact_flags != 0` and whose
+// conditioning predicate is implied by `filter_conjs` (equality or IS NULL).
+// Caller MUST guarantee `bst` matches a fresh, un-rewritten, unsampled layout
+// of `tbl` and the join key is non-null-safe (`=`).
+void TightenNormsFromConditionalLp(const Table& tbl, const TS& bst,
+                                   uint16_t key_slot,
+                                   const std::vector<Expr>& filter_conjs,
+                                   double* l1, double* l2, double* l4,
+                                   double* linf, bool* norms_exact,
+                                   bool* linf_exact) {
+  if (filter_conjs.empty() || bst.ExtendedStats() == nullptr ||
+      bst.ExtendedStats()->empty() || bst.IsSampled() ||
+      bst.LayoutGeneration() == 0 ||
+      bst.LayoutGeneration() != tbl.LayoutGeneration() ||
+      tbl.RowsRewrittenInPlace()) {
+    return;
+  }
+  const Schema& phys = tbl.GetSchema();
+  auto min_pos = [](double* dst, double v) {
+    if (!std::isfinite(v) || v < 0.0) {
+      return;
+    }
+    if (*dst <= 0.0 || v < *dst) {
+      *dst = v;
+    }
+  };
+  auto apply_bucket = [&](const ConditionalLpBucket& b) {
+    if (b.exact_flags == 0 || !std::isfinite(b.l1) || b.l1 < 0.0) {
+      return;
+    }
+    if (b.l1 == 0.0) {
+      *l1 = 0.0;
+      *l2 = 0.0;
+      *l4 = 0.0;
+      *linf = 0.0;
+      *norms_exact = true;
+      *linf_exact = true;
+      return;
+    }
+    if (b.l1 < *l1) {
+      *l1 = b.l1;
+      if (*l2 > *l1) *l2 = *l1;
+      if (*l4 > *l1) *l4 = *l1;
+      if (*linf > *l1) *linf = *l1;
+    }
+    if ((b.exact_flags & 0x01U) != 0) {
+      min_pos(l2, b.l2);
+      min_pos(l4, b.l4);
+      min_pos(linf, b.linf);
+      *norms_exact = true;
+      *linf_exact = true;
+    } else if ((b.exact_flags & 0x02U) != 0) {
+      min_pos(linf, b.linf);
+      *linf_exact = true;
+    }
+  };
+  for (const ExtendedStatEntry& entry : *bst.ExtendedStats()) {
+    if (entry.is_sampled || entry.cols.size() != 1 ||
+        entry.cols[0] != key_slot) {
+      continue;
+    }
+    const auto* lp = std::get_if<ConditionalLpNorms>(&entry.payload);
+    if (lp == nullptr || lp->cond_col == kUnconditionalLpCondCol ||
+        lp->cond_col >= phys.ColumnCount() || lp->buckets.empty()) {
+      continue;
+    }
+    const Column& ccol = phys.GetColumn(lp->cond_col);
+    const Collation coll = CollationOf(ccol.GetCollation());
+    const ConditionalLpBucket* residual = nullptr;
+    const ConditionalLpBucket* null_b = nullptr;
+    for (const ConditionalLpBucket& b : lp->buckets) {
+      if (b.cond_kind == 2 && b.exact_flags != 0) {
+        residual = &b;
+      } else if (b.cond_kind == 3 && b.exact_flags != 0) {
+        null_b = &b;
+      }
+    }
+    for (const Expr& conj : filter_conjs) {
+      if (!conj) {
+        continue;
+      }
+      if (conj->Type() == TT::kUnaryExp) {
+        const auto& u = conj->AsUnaryExpression();
+        if (u.Op() == UnaryOperation::kIsNull && u.Child() &&
+            u.Child()->Type() == TT::kColumnValue && null_b != nullptr) {
+          const int off = ResolveResidualCol(
+              phys, u.Child()->AsColumnValue().GetColumnName());
+          if (off == static_cast<int>(lp->cond_col)) {
+            apply_bucket(*null_b);
+          }
+        }
+        continue;
+      }
+      if (conj->Type() != TT::kBinaryExp) {
+        continue;
+      }
+      const auto& bin = conj->AsBinaryExpression();
+      if (bin.Op() != BO::kEquals) {
+        continue;
+      }
+      const Expr* col_e = nullptr;
+      const Expr* lit_e = nullptr;
+      if (bin.Left() && bin.Right() && bin.Left()->Type() == TT::kColumnValue &&
+          bin.Right()->Type() == TT::kConstantValue &&
+          !ContainsParameterSlot(bin.Right())) {
+        col_e = &bin.Left();
+        lit_e = &bin.Right();
+      } else if (bin.Left() && bin.Right() &&
+                 bin.Right()->Type() == TT::kColumnValue &&
+                 bin.Left()->Type() == TT::kConstantValue &&
+                 !ContainsParameterSlot(bin.Left())) {
+        col_e = &bin.Right();
+        lit_e = &bin.Left();
+      } else {
+        continue;
+      }
+      const int off =
+          ResolveResidualCol(phys, (*col_e)->AsColumnValue().GetColumnName());
+      if (off != static_cast<int>(lp->cond_col)) {
+        continue;
+      }
+      const Value& lv = (*lit_e)->AsConstantValue().GetValue();
+      if (lv.IsNull() || lv.type != ccol.Type() ||
+          (lv.type == VT::kDouble && std::isnan(lv.value.double_value)) ||
+          (lv.type == VT::kInt64 && lv.IsUnsigned() != ccol.IsUnsigned())) {
+        continue;
+      }
+      const ConditionalLpBucket* matched = nullptr;
+      for (const ConditionalLpBucket& b : lp->buckets) {
+        if (b.cond_kind == 0 && b.exact_flags != 0 &&
+            (b.bucket_flags & 0x04U) == 0 &&
+            CompareUnderCollation(b.val_lo, lv, coll) == 0) {
+          matched = &b;
+          break;
+        }
+      }
+      if (matched != nullptr) {
+        apply_bucket(*matched);
+      } else if (residual != nullptr) {
+        apply_bucket(*residual);
+      }
+    }
+  }
+}
+
+bool LookupCompositeLpNorms(const Table& tbl, const TS& bst,
+                            const std::vector<uint16_t>& sorted_slots,
+                            stats::JoinKeyNorms* out) {
+  if (sorted_slots.size() < 2 || bst.IsSampled() ||
+      bst.LayoutGeneration() == 0 ||
+      bst.LayoutGeneration() != tbl.LayoutGeneration() ||
+      tbl.RowsRewrittenInPlace()) {
+    return false;
+  }
+  const Schema& phys = tbl.GetSchema();
+  bool found = false;
+  stats::JoinKeyNorms best;
+  best.l1 = ToD(bst.Rows());
+  for (const uint16_t s : sorted_slots) {
+    if (s < bst.Columns() && bst.Column(s).IsMeasured()) {
+      best.l1 = std::min(best.l1, ToD(bst.Column(s).NonNullCount()));
+    }
+  }
+  if (bst.ExtendedStats() != nullptr) {
+    for (const ExtendedStatEntry& entry : *bst.ExtendedStats()) {
+      if (entry.is_sampled || entry.cols != sorted_slots) {
+        continue;
+      }
+      const auto* lp = std::get_if<ConditionalLpNorms>(&entry.payload);
+      if (lp == nullptr || lp->cond_col != kUnconditionalLpCondCol ||
+          lp->buckets.size() != 1 || lp->buckets[0].cond_kind != 4 ||
+          lp->buckets[0].exact_flags == 0) {
+        continue;
+      }
+      const ConditionalLpBucket& b = lp->buckets[0];
+      best.l1 = std::min(best.l1, b.l1);
+      if ((b.exact_flags & 0x01U) != 0) {
+        best.l2 = best.l2 > 0.0 ? std::min(best.l2, b.l2) : b.l2;
+        best.l4 = best.l4 > 0.0 ? std::min(best.l4, b.l4) : b.l4;
+        best.linf = best.linf > 0.0 ? std::min(best.linf, b.linf) : b.linf;
+        best.exact_upper = true;
+        best.linf_exact_upper = true;
+        found = true;
+      } else if ((b.exact_flags & 0x02U) != 0) {
+        best.linf = best.linf > 0.0 ? std::min(best.linf, b.linf) : b.linf;
+        best.linf_exact_upper = true;
+        found = true;
+      }
+    }
+  }
+  // Enforced unique composite index (without DOUBLE NaN duplicates) gives
+  // linf == 1 on all-non-null key tuples.
+  bool any_double = false;
+  for (const uint16_t s : sorted_slots) {
+    if (s < phys.ColumnCount() && phys.GetColumn(s).Type() == VT::kDouble) {
+      any_double = true;
+    }
+  }
+  if (!any_double) {
+    for (size_t i = 0; i < tbl.IndexCount(); ++i) {
+      const Index& idx = tbl.GetIndex(i);
+      if (!idx.IsUnique() || idx.sc_.key_.size() < 2 ||
+          idx.sc_.key_.size() > sorted_slots.size()) {
+        continue;
+      }
+      const bool covered = rg::all_of(idx.sc_.key_, [&](slot_t ks) {
+        return rg::binary_search(sorted_slots, static_cast<uint16_t>(ks));
+      });
+      if (covered) {
+        best.linf = best.l1 > 0.0 ? 1.0 : 0.0;
+        const double u_l2 = std::sqrt(best.l1);
+        const double u_l4 = std::sqrt(u_l2);
+        best.l2 = best.l2 > 0.0 ? std::min(best.l2, u_l2) : u_l2;
+        best.l4 = best.l4 > 0.0 ? std::min(best.l4, u_l4) : u_l4;
+        best.exact_upper = true;
+        best.linf_exact_upper = true;
+        found = true;
+        break;
+      }
+    }
+  }
+  if (found) {
+    *out = best;
+  }
+  return found;
 }
 
 bool EnvFlagEnabled(const char* name) noexcept {
@@ -4328,20 +4645,24 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
       est = std::min(est, right.estimated_rows);
     }
   }
-  // LpBound: cap with sound per-key Holder upper bounds using ONLY unfiltered
-  // base-table counts from a fresh LayoutGeneration (no in-place rewrite) and
-  // exact-upper degree norms (or declared/operator single-key uniqueness).
+  // LpBound: cap with sound per-key Holder upper bounds using base-table counts
+  // from a fresh LayoutGeneration (no in-place rewrite), exact-upper degree
+  // norms (p = 1, 2, 4, inf), Stats v9 ConditionalLpNorms (equality/IS NULL),
+  // and composite-key norms / declared uniqueness.
   if (!EnvFlagEnabled("TINYLAMB_DISABLE_LPBOUND") && !eqs.empty()) {
     const LpShape ls = AnalyzeLpSubtree(left, ctx, memo);
     const LpShape rs = AnalyzeLpSubtree(right, ctx, memo);
     double lp = cross;
+    std::vector<std::pair<uint16_t, uint16_t>> compat_slot_pairs;
     for (size_t k = 0; k < eqs.size(); ++k) {
       const ColumnStats* lb = nullptr;
       const ColumnStats* rb = nullptr;
       bool l_uniq = false;
       bool r_uniq = false;
-      ResolveLpKey(left, ls, eqs[k].first, &lb, &l_uniq);
-      ResolveLpKey(right, rs, eqs[k].second, &rb, &r_uniq);
+      std::optional<uint16_t> lslot;
+      std::optional<uint16_t> rslot;
+      ResolveLpKey(left, ls, eqs[k].first, &lb, &l_uniq, &lslot);
+      ResolveLpKey(right, rs, eqs[k].second, &rb, &r_uniq, &rslot);
       const bool l_exact =
           ls.unexpanded && ls.layout_fresh && lb != nullptr && lb->IsMeasured();
       const bool r_exact =
@@ -4350,8 +4671,8 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
       if (ns && (!l_exact || !r_exact)) {
         continue;
       }
-      const double l1l = l_exact ? ToD(lb->NonNullCount()) : 0.0;
-      const double l1r = r_exact ? ToD(rb->NonNullCount()) : 0.0;
+      double l1l = l_exact ? ToD(lb->NonNullCount()) : 0.0;
+      double l1r = r_exact ? ToD(rb->NonNullCount()) : 0.0;
       if (!ns && ((l_exact && l1l == 0.0) || (r_exact && l1r == 0.0))) {
         lp = 0.0;
         continue;
@@ -4363,19 +4684,68 @@ double JoinCardinality(const BP& left, const BP& right, const ColPairs& eqs,
                                         eqs[k].second)) {
         continue;
       }
-      const double lil = l_exact ? SoundLinfUpper(*lb, l1l, ls, l_uniq) : 0.0;
-      const double lir = r_exact ? SoundLinfUpper(*rb, l1r, rs, r_uniq) : 0.0;
-      const double l2l = l_exact ? SoundL2Upper(*lb, l1l, ls, l_uniq) : 0.0;
-      const double l2r = r_exact ? SoundL2Upper(*rb, l1r, rs, r_uniq) : 0.0;
+      double lil = SoundLinfUpper(*lb, l1l, ls, l_uniq);
+      double lir = SoundLinfUpper(*rb, l1r, rs, r_uniq);
+      double l2l = SoundL2Upper(*lb, l1l, ls, l_uniq);
+      double l2r = SoundL2Upper(*rb, l1r, rs, r_uniq);
+      double l4l = SoundL4Upper(*lb, l1l, ls, l_uniq);
+      double l4r = SoundL4Upper(*rb, l1r, rs, r_uniq);
+      bool l_ne = lb->NormsExactUpper() || l_uniq;
+      bool r_ne = rb->NormsExactUpper() || r_uniq;
+      bool l_le = l_ne || lb->LinfExactUpper();
+      bool r_le = r_ne || rb->LinfExactUpper();
+      if (!ns && lslot.has_value() && ls.base_table != nullptr &&
+          ls.base_stats != nullptr) {
+        TightenNormsFromConditionalLp(*ls.base_table, *ls.base_stats, *lslot,
+                                      ls.filter_conjs, &l1l, &l2l, &l4l, &lil,
+                                      &l_ne, &l_le);
+      }
+      if (!ns && rslot.has_value() && rs.base_table != nullptr &&
+          rs.base_stats != nullptr) {
+        TightenNormsFromConditionalLp(*rs.base_table, *rs.base_stats, *rslot,
+                                      rs.filter_conjs, &l1r, &l2r, &l4r, &lir,
+                                      &r_ne, &r_le);
+      }
+      if (!ns && lslot.has_value() && rslot.has_value()) {
+        compat_slot_pairs.emplace_back(*lslot, *rslot);
+      }
       const std::array<stats::JoinKeyNorms, 2> norms = {
-          stats::JoinKeyNorms{l1l, l2l, lil, l_exact},
-          stats::JoinKeyNorms{l1r, l2r, lir, r_exact},
+          stats::JoinKeyNorms{l1l, l2l, lil, l_ne, l4l, l_le},
+          stats::JoinKeyNorms{l1r, l2r, lir, r_ne, l4r, r_le},
       };
       if (const auto bound = stats::ComputeExactLpUpperBound(norms);
           bound.has_value()) {
         const double np =
             ns ? (ToD(lb->NullCount()) * ToD(rb->NullCount())) : 0.0;
         lp = std::min(lp, *bound + np);
+      }
+    }
+    if (compat_slot_pairs.size() >= 2 && ls.layout_fresh && rs.layout_fresh &&
+        ls.base_table != nullptr && rs.base_table != nullptr &&
+        ls.base_stats != nullptr && rs.base_stats != nullptr) {
+      std::vector<uint16_t> lslots, rslots;
+      for (const auto& [a, b] : compat_slot_pairs) {
+        lslots.push_back(a);
+        rslots.push_back(b);
+      }
+      rg::sort(lslots);
+      lslots.erase(rg::unique(lslots).begin(), lslots.end());
+      rg::sort(rslots);
+      rslots.erase(rg::unique(rslots).begin(), rslots.end());
+      stats::JoinKeyNorms lcn, rcn;
+      if (lslots.size() >= 2 && rslots.size() >= 2 &&
+          lslots.size() == rslots.size() &&
+          LookupCompositeLpNorms(*ls.base_table, *ls.base_stats, lslots,
+                                 &lcn) &&
+          LookupCompositeLpNorms(*rs.base_table, *rs.base_stats, rslots,
+                                 &rcn)) {
+        // Sound whenever every pair (l_i, r_i) is a bijection of (lslots,
+        // rslots) — both sides share the exact same key-tuple multiset domain.
+        if (const auto cb = stats::ComputeExactLpUpperBound(
+                std::array<stats::JoinKeyNorms, 2>{lcn, rcn});
+            cb.has_value()) {
+          lp = std::min(lp, *cb);
+        }
       }
     }
     est = std::min(est, lp);
@@ -8870,9 +9240,436 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
   const JoinCardEstimate jce =
       EstimateJoinOutput(kind, left, right, eq.pairs, CombineOrNull(card_res),
                          &eq.null_safe, &context, &memo);
-  return c::GroupCardinality{.rows = ToD(jce.out_rows),
-                             .filter_version = memo.Get(group).filter_version,
+  double out_rows = ToD(jce.out_rows);
+  const auto& mg = memo.Get(group);
+  if (kind == JK::kInner && !EnvFlagEnabled("TINYLAMB_DISABLE_LPBOUND") &&
+      (expr.operation == LO::kCrossJoin ||
+       (expr.operation == LO::kJoin && expr.join_type == 0)) &&
+      mg.HasBaseCardinality() && !mg.sample_barrier &&
+      mg.relations.size() >= 2 &&
+      mg.relations.size() <= stats::kMaxLpQueryRels) {
+    // Verify the logical subtree contains only pure inner/cross joins over
+    // base scans (so empty outer/anti-join sides cannot make an inner-join
+    // LpBound unsound) and collect both explicit join predicates and memo
+    // conjuncts for untagged base groups.
+    Exprs lp_preds = memo.ConjunctsWithin(mg.rel_bits);
+    if (pred) {
+      lp_preds.push_back(pred);
+    }
+    auto is_pure_inner = [&](auto&& self, GroupId g, int depth) -> bool {
+      if (g == c::kInvalidGroup || g >= memo.GroupCount() || depth > 24) {
+        return false;
+      }
+      const auto& grp = memo.Get(g);
+      if (!grp.HasBaseCardinality()) {
+        return false;
+      }
+      if (grp.relations.size() == 1) {
+        return grp.tag.empty() && rg::any_of(grp.expressions, [](const LE& e) {
+                 return e.operation == LO::kScan;
+               });
+      }
+      const LE* chosen = nullptr;
+      for (const LE& e : grp.expressions) {
+        if (e.operation == LO::kOuterJoin || e.operation == LO::kSemiJoin ||
+            e.operation == LO::kAntiJoin || e.operation == LO::kApply ||
+            e.operation == LO::kUnion || e.operation == LO::kUnionAll ||
+            e.operation == LO::kIntersect || e.operation == LO::kIntersectAll ||
+            e.operation == LO::kExcept || e.operation == LO::kExceptAll ||
+            e.operation == LO::kAggregation || e.operation == LO::kWindow) {
+          return false;
+        }
+        if (chosen == nullptr && e.children.size() == 2 &&
+            (e.operation == LO::kCrossJoin ||
+             (e.operation == LO::kJoin && e.join_type == 0))) {
+          chosen = &e;
+        }
+      }
+      if (chosen == nullptr) {
+        return false;
+      }
+      if (chosen->predicate && *chosen->predicate) {
+        lp_preds.push_back(*chosen->predicate);
+      }
+      return self(self, chosen->children[0], depth + 1) &&
+             self(self, chosen->children[1], depth + 1);
+    };
+    if (is_pure_inner(is_pure_inner, left.group, 0) &&
+        is_pure_inner(is_pure_inner, right.group, 0)) {
+      if (const auto snap =
+              BuildLpBoundSnapshot(memo, mg.relations, lp_preds, context)) {
+        if (const auto ub = EvalLpBoundSnapshotSubset(*snap, mg.rel_bits);
+            ub.has_value() && std::isfinite(*ub) && *ub >= 0.0) {
+          out_rows = std::min(out_rows, *ub);
+        }
+      }
+    }
+  }
+  return c::GroupCardinality{.rows = out_rows,
+                             .filter_version = mg.filter_version,
                              .overridden = false};
+}
+
+std::optional<LpBoundSnapshot> BuildLpBoundSnapshot(
+    const cascades::Memo& memo, const std::vector<std::string>& rels,
+    const std::vector<Expression>& conj_exprs,
+    const cascades::RuleContext& context) {
+  if (rels.size() < 2 || rels.size() > stats::kMaxLpQueryRels) {
+    return std::nullopt;
+  }
+  LpBoundSnapshot snap;
+  snap.rels.reserve(rels.size());
+  std::unordered_map<std::string, uint8_t> rel_to_idx;
+  rel_to_idx.reserve(rels.size() * 2);
+  std::vector<const Table*> tbls(rels.size(), nullptr);
+  std::vector<const TS*> sts(rels.size(), nullptr);
+  std::vector<std::vector<Expr>> rel_filters(rels.size());
+  for (const std::string& rel : rels) {
+    if (!memo.ContainsRelation({rel})) {
+      return std::nullopt;
+    }
+    const GroupId sg = memo.FindGroup({rel});
+    if (sg == c::kInvalidGroup || sg >= memo.GroupCount()) {
+      return std::nullopt;
+    }
+    const auto bit = memo.RelBits({rel}).MinBit();
+    if (!bit.has_value()) {
+      return std::nullopt;
+    }
+    const auto idx = static_cast<uint8_t>(snap.rels.size());
+    rel_to_idx.emplace(rel, idx);
+    LpBoundRelSnap rs;
+    rs.rel_bit = *bit;
+    const auto& sgrp = memo.Get(sg);
+    const bool is_base_scan =
+        sgrp.tag.empty() && !sgrp.sample_barrier && !sgrp.branch_local &&
+        rg::any_of(sgrp.expressions,
+                   [](const LE& e) { return e.operation == LO::kScan; });
+    const auto tit = context.tables.find(rel);
+    const auto sit = context.statistics.find(rel);
+    if (is_base_scan && tit != context.tables.end() && tit->second != nullptr &&
+        sit != context.statistics.end() && sit->second != nullptr) {
+      const Table& tbl = *tit->second;
+      const TS& bst = *sit->second;
+      const uint64_t gen = bst.LayoutGeneration();
+      if (bst.IsMeasured() && !bst.IsSampled() && gen != 0 &&
+          gen == tbl.LayoutGeneration() && !tbl.RowsRewrittenInPlace()) {
+        rs.valid = true;
+        rs.base_rows = ToD(bst.Rows());
+        tbls[idx] = &tbl;
+        sts[idx] = &bst;
+        if (sgrp.filter) {
+          CollectFilterConjuncts(sgrp.filter, &rel_filters[idx]);
+        }
+      }
+    }
+    snap.rels.push_back(std::move(rs));
+  }
+  auto resolve_col = [&](const Expr& e, uint8_t* out_r,
+                         uint16_t* out_c) -> bool {
+    if (!e || e->Type() != TT::kColumnValue) {
+      return false;
+    }
+    const CN& cn = e->AsColumnValue().GetColumnName();
+    if (cn.name.empty() || cn.name == "*") {
+      return false;
+    }
+    if (!cn.schema.empty()) {
+      const auto it = rel_to_idx.find(cn.schema);
+      if (it == rel_to_idx.end() || tbls[it->second] == nullptr) {
+        return false;
+      }
+      const int off = tbls[it->second]->GetSchema().Offset(CN("", cn.name));
+      if (off < 0) {
+        return false;
+      }
+      *out_r = it->second;
+      *out_c = static_cast<uint16_t>(off);
+      return true;
+    }
+    bool found = false;
+    for (uint8_t i = 0; i < snap.rels.size(); ++i) {
+      if (tbls[i] == nullptr) {
+        continue;
+      }
+      const int off = tbls[i]->GetSchema().Offset(CN("", cn.name));
+      if (off >= 0) {
+        if (found) {
+          return false;
+        }
+        *out_r = i;
+        *out_c = static_cast<uint16_t>(off);
+        found = true;
+      }
+    }
+    return found;
+  };
+  for (const Expr& raw : conj_exprs) {
+    if (!raw) {
+      continue;
+    }
+    for (const Expr& c : SplitConjuncts(raw)) {
+      if (!c || c->Type() != TT::kBinaryExp) {
+        continue;
+      }
+      const auto& bin = c->AsBinaryExpression();
+      if (bin.Op() != BO::kEquals) {
+        continue;
+      }
+      uint8_t r1 = 0;
+      uint8_t r2 = 0;
+      uint16_t c1 = 0;
+      uint16_t c2 = 0;
+      if (!resolve_col(bin.Left(), &r1, &c1) ||
+          !resolve_col(bin.Right(), &r2, &c2) || r1 == r2) {
+        continue;
+      }
+      const Column& m1 = tbls[r1]->GetSchema().GetColumn(c1);
+      const Column& m2 = tbls[r2]->GetSchema().GetColumn(c2);
+      if (m1.Type() != m2.Type() ||
+          (m1.Type() == VT::kInt64 && m1.IsUnsigned() != m2.IsUnsigned()) ||
+          CollationOf(m1.GetCollation()) != CollationOf(m2.GetCollation())) {
+        continue;
+      }
+      snap.eqs.push_back(LpBoundEqSnap{.r1 = r1, .c1 = c1, .r2 = r2, .c2 = c2});
+    }
+  }
+  if (snap.eqs.empty()) {
+    return snap;
+  }
+  // Populate per-relation single-column and composite norms for referenced
+  // cols.
+  for (uint8_t i = 0; i < snap.rels.size(); ++i) {
+    if (!snap.rels[i].valid || tbls[i] == nullptr || sts[i] == nullptr) {
+      continue;
+    }
+    const Table& tbl = *tbls[i];
+    const TS& bst = *sts[i];
+    const Schema& phys = tbl.GetSchema();
+    std::vector<uint16_t> used_slots;
+    for (const LpBoundEqSnap& eq : snap.eqs) {
+      if (eq.r1 == i) used_slots.push_back(eq.c1);
+      if (eq.r2 == i) used_slots.push_back(eq.c2);
+    }
+    rg::sort(used_slots);
+    used_slots.erase(rg::unique(used_slots).begin(), used_slots.end());
+    const LpShape sh{.unexpanded = true,
+                     .layout_fresh = true,
+                     .base_table = &tbl,
+                     .base_stats = &bst,
+                     .filter_conjs = {}};
+    for (const uint16_t slot : used_slots) {
+      if (slot >= bst.Columns() || !bst.Column(slot).IsMeasured()) {
+        continue;
+      }
+      const ColumnStats& cs = bst.Column(slot);
+      bool uniq = phys.GetColumn(slot).GetConstraint().IsUnique() &&
+                  phys.GetColumn(slot).Type() != VT::kDouble;
+      if (!uniq && phys.GetColumn(slot).Type() != VT::kDouble) {
+        for (size_t ii = 0; ii < tbl.IndexCount(); ++ii) {
+          const Index& idx = tbl.GetIndex(ii);
+          if (idx.IsUnique() && idx.sc_.key_.size() == 1 &&
+              idx.sc_.key_.front() == slot) {
+            uniq = true;
+            break;
+          }
+        }
+      }
+      double l1 = ToD(cs.NonNullCount());
+      double l2 = SoundL2Upper(cs, l1, sh, uniq);
+      double l4 = SoundL4Upper(cs, l1, sh, uniq);
+      double linf = SoundLinfUpper(cs, l1, sh, uniq);
+      bool ne = cs.NormsExactUpper() || uniq;
+      bool le = ne || cs.LinfExactUpper();
+      TightenNormsFromConditionalLp(tbl, bst, slot, rel_filters[i], &l1, &l2,
+                                    &l4, &linf, &ne, &le);
+      snap.rels[i].cols.push_back(
+          LpBoundRelSnap::ColNorm{.slot = slot,
+                                  .l1 = l1,
+                                  .l2 = l2,
+                                  .l4 = l4,
+                                  .linf = linf,
+                                  .exact_upper = ne,
+                                  .linf_exact_upper = le});
+    }
+    if (used_slots.size() >= 2) {
+      stats::JoinKeyNorms cn;
+      if (LookupCompositeLpNorms(tbl, bst, used_slots, &cn)) {
+        snap.rels[i].comps.push_back(
+            LpBoundRelSnap::CompNorm{.slots = used_slots,
+                                     .l1 = cn.l1,
+                                     .l2 = cn.l2,
+                                     .l4 = cn.l4,
+                                     .linf = cn.linf,
+                                     .exact_upper = cn.exact_upper,
+                                     .linf_exact_upper = cn.linf_exact_upper});
+      }
+      if (bst.ExtendedStats() != nullptr) {
+        for (const ExtendedStatEntry& entry : *bst.ExtendedStats()) {
+          if (entry.is_sampled || entry.cols.size() < 2 ||
+              entry.cols == used_slots ||
+              !rg::all_of(entry.cols, [&](uint16_t s) {
+                return rg::binary_search(used_slots, s);
+              })) {
+            continue;
+          }
+          if (LookupCompositeLpNorms(tbl, bst, entry.cols, &cn)) {
+            snap.rels[i].comps.push_back(LpBoundRelSnap::CompNorm{
+                .slots = entry.cols,
+                .l1 = cn.l1,
+                .l2 = cn.l2,
+                .l4 = cn.l4,
+                .linf = cn.linf,
+                .exact_upper = cn.exact_upper,
+                .linf_exact_upper = cn.linf_exact_upper});
+          }
+        }
+      }
+    }
+  }
+  return snap;
+}
+
+std::optional<double> EvalLpBoundSnapshotSubset(
+    const LpBoundSnapshot& snap, const plan_ir::RelBitSet& subset_bits) {
+  std::array<uint8_t, stats::kMaxLpQueryRels> snap_to_sub{};
+  snap_to_sub.fill(stats::kMaxLpQueryRels);
+  std::array<uint8_t, stats::kMaxLpQueryRels> sub_to_snap{};
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < snap.rels.size(); ++i) {
+    if (!subset_bits.Test(snap.rels[i].rel_bit)) {
+      continue;
+    }
+    if (!snap.rels[i].valid || n >= stats::kMaxLpQueryRels) {
+      return std::nullopt;
+    }
+    snap_to_sub[i] = n;
+    sub_to_snap[n] = i;
+    ++n;
+  }
+  if (n < 2) {
+    return std::nullopt;
+  }
+  // Build (sub_rel, slot) equivalence classes strictly from subset-internal
+  // eqs.
+  std::vector<uint32_t> node_keys;
+  node_keys.reserve(snap.eqs.size() * 2);
+  auto encode_rc = [](uint8_t r, uint16_t c) noexcept -> uint32_t {
+    return (static_cast<uint32_t>(r) << 16U) | c;
+  };
+  for (const LpBoundEqSnap& eq : snap.eqs) {
+    if (eq.r1 >= snap.rels.size() || eq.r2 >= snap.rels.size() ||
+        snap_to_sub[eq.r1] >= n || snap_to_sub[eq.r2] >= n) {
+      continue;
+    }
+    node_keys.push_back(encode_rc(snap_to_sub[eq.r1], eq.c1));
+    node_keys.push_back(encode_rc(snap_to_sub[eq.r2], eq.c2));
+  }
+  if (node_keys.empty()) {
+    return std::nullopt;
+  }
+  rg::sort(node_keys);
+  node_keys.erase(rg::unique(node_keys).begin(), node_keys.end());
+  auto find_node = [&](uint8_t r, uint16_t c) -> size_t {
+    const uint32_t k = encode_rc(r, c);
+    const auto it = rg::lower_bound(node_keys, k);
+    return (it != node_keys.end() && *it == k)
+               ? static_cast<size_t>(it - node_keys.begin())
+               : node_keys.size();
+  };
+  std::vector<size_t> parent(node_keys.size());
+  for (size_t i = 0; i < parent.size(); ++i) {
+    parent[i] = i;
+  }
+  auto dsu_find = [&](size_t x) -> size_t {
+    while (parent[x] != x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  for (const LpBoundEqSnap& eq : snap.eqs) {
+    if (eq.r1 >= snap.rels.size() || eq.r2 >= snap.rels.size() ||
+        snap_to_sub[eq.r1] >= n || snap_to_sub[eq.r2] >= n) {
+      continue;
+    }
+    const size_t a = dsu_find(find_node(snap_to_sub[eq.r1], eq.c1));
+    const size_t b = dsu_find(find_node(snap_to_sub[eq.r2], eq.c2));
+    if (a != b) {
+      parent[b] = a;
+    }
+  }
+  std::vector<uint8_t> root_to_var(node_keys.size(), stats::kMaxLpQueryVars);
+  uint8_t num_vars = 0;
+  for (size_t i = 0; i < node_keys.size(); ++i) {
+    const size_t rt = dsu_find(i);
+    if (root_to_var[rt] == stats::kMaxLpQueryVars &&
+        num_vars < stats::kMaxLpQueryVars) {
+      root_to_var[rt] = num_vars++;
+    }
+  }
+
+  stats::LpBoundQuery q;
+  q.num_vars = num_vars;
+  q.num_rels = n;
+  for (uint8_t i = 0; i < n; ++i) {
+    const LpBoundRelSnap& rs = snap.rels[sub_to_snap[i]];
+    q.rel_l1[i] = rs.base_rows;
+    q.rel_key_masks[i] = 0;
+    for (const LpBoundRelSnap::ColNorm& cn : rs.cols) {
+      const size_t ni = find_node(i, cn.slot);
+      if (ni >= node_keys.size()) {
+        continue;
+      }
+      q.rel_l1[i] = std::min(q.rel_l1[i], cn.l1);
+      const uint8_t vid = root_to_var[dsu_find(ni)];
+      if (vid >= num_vars) {
+        continue;
+      }
+      const uint32_t vbit = uint32_t{1} << vid;
+      q.rel_key_masks[i] |= vbit;
+      if ((cn.exact_upper || cn.linf_exact_upper) && cn.linf > 0.0) {
+        q.constraints.push_back({i, vbit, 0, cn.linf});
+      }
+      if (cn.exact_upper && cn.l4 > 0.0) {
+        q.constraints.push_back({i, vbit, 1, cn.l4});
+      }
+      if (cn.exact_upper && cn.l2 > 0.0) {
+        q.constraints.push_back({i, vbit, 2, cn.l2});
+      }
+    }
+    for (const LpBoundRelSnap::CompNorm& cm : rs.comps) {
+      uint32_t mask = 0;
+      bool all_in = true;
+      for (const uint16_t s : cm.slots) {
+        const size_t ni = find_node(i, s);
+        if (ni >= node_keys.size()) {
+          all_in = false;
+          break;
+        }
+        const uint8_t vid = root_to_var[dsu_find(ni)];
+        if (vid >= num_vars) {
+          all_in = false;
+          break;
+        }
+        mask |= uint32_t{1} << vid;
+      }
+      if (!all_in || mask == 0) {
+        continue;
+      }
+      q.rel_l1[i] = std::min(q.rel_l1[i], cm.l1);
+      if ((cm.exact_upper || cm.linf_exact_upper) && cm.linf > 0.0) {
+        q.constraints.push_back({i, mask, 0, cm.linf});
+      }
+      if (cm.exact_upper && cm.l4 > 0.0) {
+        q.constraints.push_back({i, mask, 1, cm.l4});
+      }
+      if (cm.exact_upper && cm.l2 > 0.0) {
+        q.constraints.push_back({i, mask, 2, cm.l2});
+      }
+    }
+  }
+  return stats::ComputeLpBoundQueryUpperBound(q);
 }
 
 }  // namespace tinylamb

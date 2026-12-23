@@ -9,6 +9,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -53,6 +54,7 @@
 #include "plan/window_plan.hpp"
 #include "table/lstable_bridge.hpp"
 #include "table/scan_options.hpp"
+#include "table/stats/lp_bound.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_file.hpp"
@@ -3982,6 +3984,9 @@ struct DphypCeContext {
   std::vector<DphypCeConj> conjs;
   std::function<Opt<double>(const Strs&)> cardinality_oracle;
   const feedback::CeFeedbackCache* ce_feedback{nullptr};
+  Opt<LpBoundSnapshot> lp_snap;
+  mutable std::mutex lp_mu;
+  mutable std::unordered_map<uint16_t, double> lp_cache;
   bool has_samples{false};
 };
 
@@ -3995,6 +4000,21 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
   ctx->has_samples = has_samples;
   const bool want_fb = ctx->ce_feedback != nullptr && !has_samples &&
                        !static_cast<bool>(ctx->cardinality_oracle);
+  if (!has_samples && !static_cast<bool>(ctx->cardinality_oracle) &&
+      !platform::EnvTruthy("TINYLAMB_DISABLE_LPBOUND") &&
+      from_rels.size() >= 2 && from_rels.size() <= stats::kMaxLpQueryRels) {
+    Exprs lp_exprs;
+    lp_exprs.reserve(conjs.size());
+    for (const auto& ci : conjs) {
+      if (ci.conjunct) {
+        lp_exprs.push_back(ci.conjunct);
+      }
+    }
+    ctx->lp_snap = BuildLpBoundSnapshot(memo, from_rels, lp_exprs, rctx);
+    if (ctx->lp_snap && ctx->lp_snap->eqs.empty()) {
+      ctx->lp_snap.reset();
+    }
+  }
 
   for (const Str& rel : from_rels) {
     if (!memo.ContainsRelation({rel})) {
@@ -4232,7 +4252,8 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
     }
   }
 
-  if (!ctx->cardinality_oracle && !want_fb && !any_measured_conj) {
+  if (!ctx->cardinality_oracle && !want_fb && !any_measured_conj &&
+      !ctx->lp_snap) {
     return {};
   }
 
@@ -4334,9 +4355,48 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
     const double log_l = std::log(std::max(1.0, in.lhs_rows));
     const double log_r = std::log(std::max(1.0, in.rhs_rows));
     const double log_s = sel > 0.0 ? std::log(sel) : -1e9;
-    return std::max(1.0, join_order::detail::SafeExp(
-                             join_order::detail::EstimateJoinLogRows(
-                                 log_l, log_r, log_s, in.kind)));
+    double est = std::max(1.0, join_order::detail::SafeExp(
+                                   join_order::detail::EstimateJoinLogRows(
+                                       log_l, log_r, log_s, in.kind)));
+    if (all_known && in.kind == JoinKind::kInner && ctx->lp_snap) {
+      uint16_t smask = 0;
+      uint8_t scnt = 0;
+      bool svalid = true;
+      for (size_t i = 0; i < ctx->lp_snap->rels.size(); ++i) {
+        if (all.Test(ctx->lp_snap->rels[i].rel_bit)) {
+          if (!ctx->lp_snap->rels[i].valid) {
+            svalid = false;
+            break;
+          }
+          smask |= static_cast<uint16_t>(uint16_t{1} << i);
+          ++scnt;
+        }
+      }
+      if (svalid && scnt >= 2 && scnt == all.PopCount()) {
+        double cached = std::numeric_limits<double>::quiet_NaN();
+        bool hit = false;
+        {
+          std::lock_guard<std::mutex> lk(ctx->lp_mu);
+          if (const auto it = ctx->lp_cache.find(smask);
+              it != ctx->lp_cache.end()) {
+            cached = it->second;
+            hit = true;
+          }
+        }
+        if (!hit) {
+          if (const auto ub = EvalLpBoundSnapshotSubset(*ctx->lp_snap, all);
+              ub.has_value() && std::isfinite(*ub) && *ub >= 0.0) {
+            cached = *ub;
+          }
+          std::lock_guard<std::mutex> lk(ctx->lp_mu);
+          ctx->lp_cache.emplace(smask, cached);
+        }
+        if (std::isfinite(cached)) {
+          est = std::min(est, std::max(1.0, cached));
+        }
+      }
+    }
+    return est;
   };
 }
 

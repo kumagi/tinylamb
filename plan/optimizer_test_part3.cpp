@@ -8697,4 +8697,108 @@ TEST_F(OptimizerTest,
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST_F(OptimizerTest, ConditionalAndCyclicLpBoundTightensJoinEstimate) {
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    Schema sc_fact("lpf", {Column("k", ValueType::kInt64)});
+    Schema sc_dim("lpd", {Column("k", ValueType::kInt64),
+                          Column("cat", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tf, rs_->CreateTable(ctx, sc_fact));
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "lpf", IndexSchema("idx_lpf_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tf2, rs_->GetTable(ctx, "lpf"));
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_SUCCESS(tf2.Insert(ctx.txn_, Row({Value(i % 10)})).GetStatus());
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, td, rs_->CreateTable(ctx, sc_dim));
+    ASSERT_SUCCESS(rs_->CreateIndex(
+        ctx, "lpd", IndexSchema("idx_lpd_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, td2, rs_->GetTable(ctx, "lpd"));
+    // cat=1 has 5 rows (unique keys 0..4), while cat=2 has 395 duplicate rows
+    // on key=0. Filtered join lpf ⋈ lpd WHERE lpd.cat=1 is strictly <=
+    // 5*40=200.
+    for (int64_t i = 0; i < 5; ++i) {
+      ASSERT_SUCCESS(
+          td2.Insert(ctx.txn_, Row({Value(i), Value(int64_t{1})})).GetStatus());
+    }
+    for (int64_t i = 0; i < 395; ++i) {
+      ASSERT_SUCCESS(
+          td2.Insert(ctx.txn_, Row({Value(int64_t{0}), Value(int64_t{2})}))
+              .GetStatus());
+    }
+    // Triangle R(a,b), S(b,c), T(a,c) with composite unique index, n=100.
+    for (const char* tname : {"lpr", "lps", "lpt"}) {
+      Schema sct(tname, {Column("x", ValueType::kInt64),
+                         Column("y", ValueType::kInt64)});
+      ASSERT_SUCCESS(rs_->CreateTable(ctx, sct).GetStatus());
+      ASSERT_SUCCESS(
+          rs_->CreateIndex(ctx, tname,
+                           IndexSchema(std::string("ux_") + tname, {0, 1}, {},
+                                       IndexMode::kUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, tt, rs_->GetTable(ctx, tname));
+      for (int64_t i = 0; i < 10; ++i) {
+        for (int64_t j = 0; j < 10; ++j) {
+          ASSERT_SUCCESS(
+              tt.Insert(ctx.txn_, Row({Value(i), Value(j)})).GetStatus());
+        }
+      }
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = rs_->BeginContext();
+    for (const char* tname : {"lpf", "lpd", "lpr", "lps", "lpt"}) {
+      ASSERT_SUCCESS(rs_->RefreshStatistics(ctx, tname));
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ctx = rs_->BeginReadOnlyContext();
+  // 1. Conditional LpBound tightens filtered estimate vs unfiltered/disabled.
+  QueryData qf;
+  qf.from_ = {"lpf", "lpd"};
+  qf.select_ = {NamedExpression("k", ColumnValueExp("lpf.k"))};
+  qf.where_ = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("lpf.k"), BinaryOperation::kEquals,
+                          ColumnValueExp("lpd.k")),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("lpd.cat"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))));
+  ASSIGN_OR_ASSERT_FAIL(Plan, pf, Optimizer::Optimize(qf, ctx));
+  EXPECT_LE(pf->EmitRowCount(), 205U);
+  EXPECT_GE(pf->EmitRowCount(), 1U);
+
+  // Non-existent category (lpd has only 2 categories, so empty residual bucket
+  // is emitted with l1 = 0) clamps the filtered join to <= 1.
+  QueryData qm = qf;
+  qm.where_ = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("lpf.k"), BinaryOperation::kEquals,
+                          ColumnValueExp("lpd.k")),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("lpd.cat"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{999}))));
+  ASSIGN_OR_ASSERT_FAIL(Plan, pm, Optimizer::Optimize(qm, ctx));
+  EXPECT_LE(pm->EmitRowCount(), 1U);
+
+  // 2. Cyclic unique triangle (true size = 1000) is bounded to <= 1001 by
+  // LpBound (never over-estimated above AGM bound n^1.5 = 1000).
+  QueryData qt;
+  qt.from_ = {"lpr", "lps", "lpt"};
+  qt.select_ = {NamedExpression("a", ColumnValueExp("lpr.x"))};
+  qt.where_ = BinaryExpressionExp(
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp("lpr.y"), BinaryOperation::kEquals,
+                              ColumnValueExp("lps.x")),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(ColumnValueExp("lps.y"), BinaryOperation::kEquals,
+                              ColumnValueExp("lpt.y"))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("lpr.x"), BinaryOperation::kEquals,
+                          ColumnValueExp("lpt.x")));
+  ASSIGN_OR_ASSERT_FAIL(Plan, pt, Optimizer::Optimize(qt, ctx));
+  EXPECT_LE(pt->EmitRowCount(), 1001U);
+  EXPECT_GE(pt->EmitRowCount(), 1U);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb

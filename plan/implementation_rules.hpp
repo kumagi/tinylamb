@@ -2,7 +2,10 @@
 #ifndef TINYLAMB_PLAN_IMPLEMENTATION_RULES_HPP
 #define TINYLAMB_PLAN_IMPLEMENTATION_RULES_HPP
 
+#include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "common/status_or.hpp"
@@ -37,6 +40,56 @@ EstimateLogicalOperatorCardinality(
     const cascades::LogicalExpression& expr,
     const std::vector<cascades::BestPlan>& children,
     const cascades::RuleContext& context);
+
+// Pre-extracted per-relation sound L_p metadata for subset LpBound queries
+// (used by both Cascades GroupCardinality and DPhyp's cardinality callback).
+struct LpBoundRelSnap {
+  size_t rel_bit{0};
+  double base_rows{0.0};
+  bool valid{false};
+  // Single-column sound norms (keyed by physical column slot).
+  struct ColNorm {
+    uint16_t slot{0};
+    double l1{0.0};
+    double l2{0.0};
+    double l4{0.0};
+    double linf{0.0};
+    bool exact_upper{false};
+    bool linf_exact_upper{false};
+  };
+  // Composite-key sound norms (strictly sorted physical column slots).
+  struct CompNorm {
+    std::vector<uint16_t> slots;
+    double l1{0.0};
+    double l2{0.0};
+    double l4{0.0};
+    double linf{0.0};
+    bool exact_upper{false};
+    bool linf_exact_upper{false};
+  };
+  std::vector<ColNorm> cols;
+  std::vector<CompNorm> comps;
+};
+
+struct LpBoundEqSnap {
+  uint8_t r1{0};
+  uint16_t c1{0};
+  uint8_t r2{0};
+  uint16_t c2{0};
+};
+
+struct LpBoundSnapshot {
+  std::vector<LpBoundRelSnap> rels;
+  std::vector<LpBoundEqSnap> eqs;
+};
+
+[[nodiscard]] std::optional<LpBoundSnapshot> BuildLpBoundSnapshot(
+    const cascades::Memo& memo, const std::vector<std::string>& rels,
+    const std::vector<Expression>& conj_exprs,
+    const cascades::RuleContext& context);
+
+[[nodiscard]] std::optional<double> EvalLpBoundSnapshotSubset(
+    const LpBoundSnapshot& snap, const plan_ir::RelBitSet& subset_bits);
 
 }  // namespace tinylamb
 
