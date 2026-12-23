@@ -100,14 +100,7 @@ Status SpillableStore::FlushStagingChunk() {
   return Status::kSuccess;
 }
 
-Status SpillableStore::SpillChunk(const DataChunk& chunk) {
-  if (writer_ == nullptr) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "SpillableStore missing SpillSegmentWriter");
-  }
-  const uint64_t before = writer_->BytesWritten();
-  Status st = WriteDataChunk(writer_.get(), chunk, &scratch_codec_,
-                             StagingFlushBytes());
+Status SpillableStore::FinishSpillWrite(uint64_t before, Status st) {
   if (st != Status::kSuccess) {
     ReleaseCodecScratch();
     writer_->Abort();
@@ -130,6 +123,28 @@ Status SpillableStore::SpillChunk(const DataChunk& chunk) {
   TrimCodecScratch();
   spilled_bytes_ += writer_->BytesWritten() - before;
   return Status::kSuccess;
+}
+
+Status SpillableStore::SpillChunk(const DataChunk& chunk) {
+  if (writer_ == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "SpillableStore missing SpillSegmentWriter");
+  }
+  const uint64_t before = writer_->BytesWritten();
+  const Status st = WriteDataChunk(writer_.get(), chunk, &scratch_codec_,
+                                   StagingFlushBytes());
+  return FinishSpillWrite(before, st);
+}
+
+Status SpillableStore::SpillTile(const TileView& tile) {
+  if (writer_ == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "SpillableStore missing SpillSegmentWriter");
+  }
+  const uint64_t before = writer_->BytesWritten();
+  const Status st =
+      WriteTile(writer_.get(), tile, &scratch_codec_, StagingFlushBytes());
+  return FinishSpillWrite(before, st);
 }
 
 void SpillableStore::ReleaseCodecScratch() noexcept {
@@ -372,9 +387,41 @@ Status SpillableStore::AppendTile(const TileView& tile) {
   if (tile.Empty()) {
     return Status::kSuccess;
   }
+  RETURN_IF_FAIL(FlushStagingChunk());
+  if (spilled_ && writer_ != nullptr) {
+    const size_t tile_rows = tile.Size();
+    RETURN_IF_FAIL(SpillTile(tile));
+    total_rows_ += tile_rows;
+    return Status::kSuccess;
+  }
+  if (options_.spill_store != nullptr) {
+    const size_t tile_bytes = EstimateTileMemoryBytes(tile);
+    const size_t budget = EffectiveBudgetBytes();
+    const bool arbiter_spill =
+        options_.grant != nullptr && options_.grant->SpillRequested();
+    const size_t resident_limit =
+        budget == 0 ? std::numeric_limits<size_t>::max() : budget;
+    const bool need_spill =
+        options_.force_spill ||
+        ProcessMemoryBudget::Global().AlwaysSpillEnabled() || arbiter_spill ||
+        (tile_bytes > resident_limit - std::min(mem_bytes_, resident_limit));
+    if (need_spill) {
+      RETURN_IF_FAIL(TransitionToSpill());
+      const size_t tile_rows = tile.Size();
+      RETURN_IF_FAIL(SpillTile(tile));
+      if (grant_cache_.has_value()) {
+        grant_cache_->FlushUnusedCache();
+      }
+      if (arbiter_spill) {
+        (void)options_.grant->ReleaseUnusedGrantForReclaim();
+      }
+      total_rows_ += tile_rows;
+      return Status::kSuccess;
+    }
+  }
   DataChunk chunk;
   RETURN_IF_FAIL(MaterializeTileToDataChunk(tile, &chunk));
-  return AppendChunk(std::move(chunk));
+  return AppendReadyChunk(std::move(chunk), 0);
 }
 
 Status SpillableStore::AppendRow(const Row& row, RowPosition pos) {
@@ -570,9 +617,43 @@ StatusOr<bool> SpillableStore::NextChunkView(const DataChunk** chunk_out,
 }
 
 StatusOr<bool> SpillableStore::NextTile(TileArena& arena, TileView* tile_out) {
+  if (failure_status_ != Status::kSuccess) {
+    if (tile_out != nullptr) tile_out->Reset();
+    return failure_status_;
+  }
+  if (draining_) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "cannot read a draining store");
+  }
   if (tile_out == nullptr) {
     return StatusError(StatusCode::kInvalidArgument,
                        "null tile_out in SpillableStore::NextTile");
+  }
+  if (!sealed_) {
+    RETURN_IF_FAIL(ResetCursor());
+  }
+  if (spilled_) {
+    if (reader_ == nullptr) {
+      RETURN_IF_FAIL(ResetCursor());
+      if (reader_ == nullptr) {
+        tile_out->Reset();
+        return false;
+      }
+    }
+    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+    const StatusOr<bool> got =
+        ReadTile(reader_.get(), arena, tile_out, &scratch_codec_);
+    TrimCodecScratch();
+    if (!got.HasValue()) {
+      tile_out->Reset();
+      failure_status_ = got.GetStatus();
+      return got.GetStatus();
+    }
+    if (!got.Value()) {
+      tile_out->Reset();
+      return false;
+    }
+    return true;
   }
   const DataChunk* view = nullptr;
   DataChunk spill_scratch;
@@ -588,11 +669,7 @@ StatusOr<bool> SpillableStore::NextTile(TileArena& arena, TileView* tile_out) {
   opts.preserve_selection = false;
   const Status st = TileViewFromDataChunk(*view, arena, tile_out, opts);
   if (!st.ok()) {
-    if (!spilled_) {
-      --mem_cursor_idx_;
-    } else {
-      failure_status_ = st;
-    }
+    --mem_cursor_idx_;
     tile_out->Reset();
     return st;
   }

@@ -157,6 +157,19 @@ void FuzzChunkCodecCorrupt(const uint8_t* data, size_t size) {
       (void)row.Size();
     }
   }
+  std::string_view tsv = orig;
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tout;
+  const Status tst = DecodeTile(&tsv, arena, &tout);
+  if (tst != Status::kSuccess) {
+    assert(tsv.data() == orig.data() && tsv.size() == orig.size());
+    assert(tout.Empty());
+    assert(arena.UsedBytes() == 0);
+  } else {
+    assert(tsv.size() <= orig.size());
+    assert(tout.Valid());
+    (void)EstimateTileMemoryBytes(tout);
+  }
 }
 
 void FuzzChunkCodecRoundTrip(FuzzedDataProvider& fdp) {
@@ -227,6 +240,29 @@ void FuzzChunkCodecRoundTrip(FuzzedDataProvider& fdp) {
             static_cast<int>(rows[r][c].type), rows[r][c].IsNull() ? 1 : 0,
             static_cast<long long>(rows[r][c].value.int_value));
         assert(false);
+      }
+    }
+  }
+
+  // 1b. Direct EncodeTile / DecodeTile wire parity and round-trip.
+  {
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    assert(TileViewFromDataChunk(chunk, arena, &tile) == Status::kSuccess);
+    std::string tile_buf;
+    assert(EncodeTile(tile, &tile_buf) == Status::kSuccess);
+    assert(tile_buf == buf);
+    std::string_view tsv(tile_buf);
+    TileView tdecoded;
+    assert(DecodeTile(&tsv, arena, &tdecoded) == Status::kSuccess);
+    assert(tsv.empty());
+    assert(tdecoded.Valid());
+    assert(tdecoded.Size() == rows.size());
+    for (size_t r = 0; r < rows.size(); ++r) {
+      Row got = tdecoded.RowAt(static_cast<uint32_t>(r));
+      assert(got.values_.size() == rows[r].values_.size());
+      for (size_t c = 0; c < rows[r].values_.size(); ++c) {
+        assert(SameValue(got[c], rows[r][c]));
       }
     }
   }

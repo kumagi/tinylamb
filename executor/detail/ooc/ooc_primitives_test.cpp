@@ -4799,6 +4799,268 @@ TEST(OocTilePrimitivesTest, TileCodecAndSpillableStoreRoundTrip) {
   }
 }
 
+TEST(OocTilePrimitivesTest,
+     DirectTileCodecWireParityEncodingsAndErrorRollback) {
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  const Schema schema("w", {
+                               Column("i_flat", ValueType::kInt64),
+                               Column("i_const", ValueType::kInt64),
+                               Column("i_dict", ValueType::kInt64),
+                               Column("i_forbp", ValueType::kInt64),
+                               Column("i_rle", ValueType::kInt64),
+                               Column("u", ValueType::kInt64),
+                               Column("d", ValueType::kDouble),
+                               Column("dt", ValueType::kDate),
+                               Column("tm", ValueType::kTime),
+                               Column("ts", ValueType::kTimestamp),
+                               Column("s_flat", ValueType::kVarChar),
+                               Column("s_const", ValueType::kVarChar),
+                               Column("s_dict", ValueType::kVarChar),
+                               Column("s_rle", ValueType::kVarChar),
+                               Column("s_ci", ValueType::kVarChar),
+                               Column("b", ValueType::kBytes),
+                               MakeNumericTestCol("n64", 12, 2),
+                               MakeNumericTestCol("n128", 30, 2),
+                               Column("nmix", ValueType::kNumeric),
+                               Column("iv", ValueType::kInterval),
+                               Column("arr", ValueType::kArray),
+                               Column("nl", ValueType::kNull),
+                           });
+  const uint8_t ci = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  std::vector<Row> rows;
+  std::vector<RowPosition> positions;
+  for (int i = 0; i < 65; ++i) {
+    const bool nul = (i % 13 == 0);
+    TimestampValue ts{.seconds = 1700000000 + i, .nanos = i * 1000};
+    IntervalValue iv{.months = i, .days = 1, .nanos = 50};
+    Value dv;
+    if (!nul) {
+      if (i == 1) {
+        dv = Value(-0.0);
+      } else if (i == 2) {
+        dv = Value(std::numeric_limits<double>::quiet_NaN());
+      } else {
+        dv = Value(static_cast<double>(i) * 0.5);
+      }
+    }
+    const std::string long_s =
+        "payload_string_longer_than_twelve_bytes_" + std::to_string(i);
+    const std::string dict_s = (i % 2 == 0) ? "dict_entry_long_alpha_0001"
+                                            : "dict_entry_long_beta_0002";
+    const std::string rle_s =
+        (i < 32) ? "run_alpha_long_payload_1234" : "run_beta_long_payload_5678";
+    rows.push_back(Row({
+        nul ? Value()
+            : Value(static_cast<int64_t>(static_cast<uint64_t>(i) *
+                                         0x9e3779b97f4a7c15ULL)),
+        nul ? Value() : Value(int64_t{777}),
+        nul ? Value()
+            : Value((i % 3 == 0) ? int64_t{-1000000000000LL}
+                                 : int64_t{9000000000000LL}),
+        nul ? Value() : Value(int64_t{1000 + (i % 17)}),
+        nul ? Value()
+            : Value((i < 32) ? int64_t{-5000000000000LL}
+                             : int64_t{5000000000000LL}),
+        nul ? Value()
+            : Value(static_cast<int64_t>(uint64_t{1} << 63) + i).WithUnsigned(),
+        dv,
+        nul ? Value() : Value::DateFromDays(19000 + i),
+        nul ? Value() : Value::TimeFromNanos(int64_t{i} * 1000000LL),
+        nul ? Value() : Value::Timestamp(ts),
+        nul ? Value() : Value(std::string(long_s)),
+        nul ? Value() : Value(std::string("const_long_string_value_0001")),
+        nul ? Value() : Value(std::string(dict_s)),
+        nul ? Value() : Value(std::string(rle_s)),
+        nul ? Value()
+            : Value(std::string(i % 2 == 0 ? "Alpha" : "alpha"))
+                  .WithCollation(ci),
+        nul ? Value() : Value::Bytes(std::string_view("\x00\x01\x02", 3)),
+        nul ? Value() : Value::Numeric(Numeric128::FromRaw(0, i * 100, 2)),
+        nul ? Value() : Value::Numeric(Numeric128::FromRaw(1, i, 2)),
+        (i % 2 == 0) ? Value::Numeric(Numeric128::FromRaw(0, 10, 1))
+                     : Value::Numeric(Numeric128::FromRaw(0, 100, 2)),
+        nul ? Value() : Value::Interval(iv),
+        nul ? Value() : Value::Array({Value(int64_t{i})}, "INT64"),
+        Value{},
+    }));
+    positions.emplace_back(static_cast<page_id_t>(5), static_cast<slot_t>(i));
+  }
+  TileView tile;
+  ASSERT_SUCCESS(PackRowSpanToTile(schema, rows, arena, &tile, positions));
+  DataChunk ref_chunk;
+  ASSERT_SUCCESS(MaterializeTileToDataChunk(tile, &ref_chunk, &schema));
+
+  std::string chunk_bytes;
+  std::string tile_bytes;
+  ASSERT_SUCCESS(EncodeDataChunk(ref_chunk, &chunk_bytes));
+  ASSERT_SUCCESS(EncodeTile(tile, &tile_bytes));
+
+  EXPECT_EQ(tile_bytes, chunk_bytes);
+
+  // Overwrite source buffer after DecodeTile to confirm string ownership.
+  TileView decoded;
+  {
+    std::string owned_buf = tile_bytes;
+    std::string_view sv(owned_buf);
+    ASSERT_SUCCESS(DecodeTile(&sv, arena, &decoded,
+                              ChunkDecodeOptions{.populate_zone_maps = true}));
+    EXPECT_TRUE(sv.empty());
+    std::fill(owned_buf.begin(), owned_buf.end(), '\x5A');
+  }
+  ASSERT_TRUE(decoded.Valid());
+  ASSERT_EQ(decoded.Size(), 65U);
+  for (uint32_t r = 0; r < 65U; ++r) {
+    EXPECT_EQ(decoded.PositionAt(r), positions[r]);
+    for (size_t c = 0; c < schema.ColumnCount(); ++c) {
+      const Value got = decoded.ValueAt(c, r);
+      const Value want = rows[r][c];
+      if (want.type == ValueType::kDouble && !want.IsNull() &&
+          std::isnan(want.value.double_value)) {
+        EXPECT_TRUE(std::isnan(got.value.double_value)) << "r=" << r;
+      } else {
+        EXPECT_EQ(got, want) << "r=" << r << " c=" << c;
+      }
+    }
+  }
+  EXPECT_NE(decoded.ZoneMapAt(0), nullptr);
+  EXPECT_EQ(decoded.Col(14).phys_type.kind, PhysTypeKind::kSlice16);
+  EXPECT_EQ(decoded.Col(14).collation, Collation::kCaseInsensitive);
+  EXPECT_EQ(decoded.Col(19).phys_type.kind, PhysTypeKind::kInterval24);
+
+  {
+    std::string_view sv(tile_bytes);
+    TileView no_zm;
+    ASSERT_SUCCESS(DecodeTile(&sv, arena, &no_zm,
+                              ChunkDecodeOptions{.populate_zone_maps = false}));
+    EXPECT_EQ(no_zm.ZoneMapAt(0), nullptr);
+  }
+
+  // Zero-column non-empty tile and JSON boxed column.
+  TileView zero_col;
+  zero_col.SetColumns(7, {});
+  std::string zero_enc;
+  ASSERT_SUCCESS(EncodeTile(zero_col, &zero_enc));
+  std::string_view zsv(zero_enc);
+  TileView zero_dec;
+  ASSERT_SUCCESS(DecodeTile(&zsv, arena, &zero_dec));
+  EXPECT_EQ(zero_dec.ColumnCount(), 0U);
+  EXPECT_EQ(zero_dec.Size(), 7U);
+
+  TileView json_tile;
+  ASSERT_SUCCESS(PackRowSpanToTile(
+      Schema("j", {Column("j", ValueType::kVarChar)}),
+      std::array<Row, 1>{Row({Value(std::string("{\"k\":1}")).WithJson()})},
+      arena, &json_tile));
+  std::string json_enc;
+  ASSERT_SUCCESS(EncodeTile(json_tile, &json_enc));
+  std::string_view jsv(json_enc);
+  TileView json_dec;
+  ASSERT_SUCCESS(DecodeTile(&jsv, arena, &json_dec));
+  EXPECT_TRUE(json_dec.ValueAt(0, 0).IsJson());
+  EXPECT_EQ(json_dec.ValueAt(0, 0).RawBytesView(), "{\"k\":1}");
+
+  // kConst and empty selection.
+  ASSIGN_OR_ASSERT_FAIL(TileColumnView, ccol,
+                        TileColumnView::MakeConstValue(
+                            Value(std::string("hello_const")), 8, arena));
+  TileView ctile;
+  ctile.SetColumns(8, {ccol});
+  std::string cenc;
+  ASSERT_SUCCESS(EncodeTile(ctile, &cenc));
+  std::string_view csv(cenc);
+  TileView cdec;
+  ASSERT_SUCCESS(DecodeTile(&csv, arena, &cdec));
+  ASSERT_EQ(cdec.Size(), 8U);
+  EXPECT_EQ(cdec.ValueAt(0, 7).AsStringView(), "hello_const");
+
+  ctile.SetEmptySelection();
+  std::string eenc;
+  ASSERT_SUCCESS(EncodeTile(ctile, &eenc));
+  std::string_view esv(eenc);
+  TileView edec;
+  ASSERT_SUCCESS(DecodeTile(&esv, arena, &edec));
+  EXPECT_EQ(edec.Size(), 0U);
+  EXPECT_EQ(edec.ColumnCount(), 1U);
+
+  // kRowRef rejected without mutating dst.
+  uint32_t refs[2] = {0, 1};
+  TileColumnView rcol;
+  rcol.data = refs;
+  rcol.phys_rows = 2;
+  rcol.logical_type = ValueType::kInt64;
+  rcol.phys_type = PhysType{.kind = PhysTypeKind::kRowRef, .byte_width = 4};
+  rcol.encoding = TileEncoding::kRowRef;
+  rcol.meta.row_ref = TileRowRefMeta{.owner_id = 1, .ref_bytes = 4};
+  TileView rtile;
+  rtile.SetColumns(2, {rcol});
+  std::string prefix = "keep";
+  EXPECT_EQ(EncodeTile(rtile, &prefix).GetCode(), StatusCode::kInvalidArgument);
+  EXPECT_EQ(prefix, "keep");
+
+  // Error rollback on max_decoded_bytes, charge limit, and arena rewind.
+  TileArena rb_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  {
+    std::string_view sv(tile_bytes);
+    TileView out;
+    EXPECT_EQ(DecodeTile(&sv, rb_arena, &out,
+                         ChunkDecodeOptions{.max_decoded_bytes = 64})
+                  .GetCode(),
+              StatusCode::kMemoryLimitExceeded);
+    EXPECT_EQ(sv.size(), tile_bytes.size());
+    EXPECT_TRUE(out.Empty());
+    EXPECT_EQ(rb_arena.UsedBytes(), 0U);
+  }
+  {
+    TileBudgetResetGuard budget_guard(size_t{64} << 10);
+    QueryMemoryCoordinator coord(&budget_guard.budget);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tight_grant,
+                          coord.AcquireGrant(256, 256, 50));
+    TileArena tight_arena(&tight_grant, TileArenaBilling::kGrantOrGlobal, 256);
+    std::string_view sv(tile_bytes);
+    TileView out;
+    EXPECT_EQ(DecodeTile(&sv, tight_arena, &out).GetCode(),
+              StatusCode::kMemoryLimitExceeded);
+    EXPECT_EQ(sv.size(), tile_bytes.size());
+    EXPECT_TRUE(out.Empty());
+    EXPECT_EQ(tight_arena.UsedBytes(), 0U);
+  }
+
+  // SpillableStore direct AppendTile/NextTile transition and error latching.
+  SpillStore spill_store;
+  SpillableStore store(SpillableStore::Options{
+      .spill_store = &spill_store,
+      .memory_budget_bytes = 2048,
+      .force_spill = false,
+  });
+  ASSERT_SUCCESS(store.AppendTile(tile));
+  EXPECT_TRUE(store.Spilled());
+  ASSERT_SUCCESS(store.AppendTile(tile));
+  ASSERT_SUCCESS(store.Seal());
+  uint64_t read_rows = 0;
+  for (;;) {
+    TileView batch;
+    ASSIGN_OR_ASSERT_FAIL(bool, got, store.NextTile(arena, &batch));
+    if (!got) break;
+    read_rows += batch.Size();
+  }
+  EXPECT_EQ(read_rows, 130U);
+
+  ASSERT_SUCCESS(store.ResetCursor());
+  {
+    TileBudgetResetGuard budget_guard(size_t{64} << 10);
+    QueryMemoryCoordinator coord(&budget_guard.budget);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tight_grant,
+                          coord.AcquireGrant(128, 128, 50));
+    TileArena tight_arena(&tight_grant, TileArenaBilling::kGrantOrGlobal, 128);
+    TileView batch;
+    const auto fail_res = store.NextTile(tight_arena, &batch);
+    EXPECT_FALSE(fail_res.HasValue());
+    const auto retry_res = store.NextTile(arena, &batch);
+    EXPECT_FALSE(retry_res.HasValue());
+    EXPECT_EQ(retry_res.GetStatus().GetCode(), fail_res.GetStatus().GetCode());
+  }
+}
+
 TEST(OocTilePrimitivesTest, ExternalSorterAddTileAndShouldSkipTopKTileRow) {
   SpillStore spill_store;
   TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);

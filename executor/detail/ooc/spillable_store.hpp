@@ -54,8 +54,9 @@ class SpillableStore {
   [[nodiscard]] StatusOr<bool> NextChunkView(const DataChunk** chunk_out,
                                              DataChunk* spill_scratch);
   // Reads the next batch into `tile_out` backed by caller-owned `arena`
-  // (in-memory batches borrow via `NextChunkView` without an intermediate
-  // DataChunk copy). Returns `false` and resets `tile_out` at EOF.
+  // (in-memory batches borrow via `NextChunkView` and spilled batches decode
+  // directly via `ReadTile` without an intermediate DataChunk copy). Returns
+  // `false` and resets `tile_out` at EOF.
   [[nodiscard]] StatusOr<bool> NextTile(TileArena& arena, TileView* tile_out);
   // Single-consumer cursor. Releases each batch as it is delivered and
   // resets the store after the last row. Cannot mix with rewindable reads.
@@ -90,7 +91,9 @@ class SpillableStore {
   [[nodiscard]] size_t StagingFlushBytes() const noexcept;
   [[nodiscard]] Status FlushStagingChunk();
   [[nodiscard]] Status TransitionToSpill();
+  [[nodiscard]] Status FinishSpillWrite(uint64_t before, Status st);
   [[nodiscard]] Status SpillChunk(const DataChunk& chunk);
+  [[nodiscard]] Status SpillTile(const TileView& tile);
   void TrimCodecScratch();
   void SyncCodecScratchCharge() noexcept;
   void ReleaseCodecScratch() noexcept;
