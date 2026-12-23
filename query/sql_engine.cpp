@@ -11631,8 +11631,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   };
   if (sel.WithQueries().empty() && !HasSetOps(sel) && !has_table_sample &&
       !for_update && !sel.GroupBy().empty() && rd::HasWindowFunctions(sel) &&
-      !sel.Qualify() && !sel.HasDistinctOn() && !sel.AsStruct() &&
-      !sel.IsGroupByAll() && !sel.Distinct() && !sel.Sources().empty() &&
+      !ShouldDeferGroupedWindowAstSplit(sel) && !sel.Qualify() &&
+      !sel.HasDistinctOn() && !sel.AsStruct() && !sel.IsGroupByAll() &&
+      !sel.Distinct() && !sel.Sources().empty() &&
       (!sel.Having() || !expr_has_window(expr_has_window, sel.Having())) &&
       rg::none_of(sel.SelectList(), [](const NamedExpr& i) {
         return !i.expression || i.star_modifiers != nullptr ||
@@ -13166,6 +13167,32 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   {
     const bool has_grouping =
         !sel.GroupBy().empty() || sel.Having() || select_has_agg;
+    if (has_grouping && has_windows && !has_table_sample && !for_update &&
+        sel.WithQueries().empty() && !HasSetOps(sel) &&
+        sources_effectively_plain && outer_bridge_slice_eff &&
+        !has_star_modifiers && database_ != nullptr) {
+      auto gw_plan_or = TryOptimizeGroupedWindowSelect(
+          sel, derived_plans, database_, ce_feedback_.get(), ctx,
+          BuildOptimizerOptions());
+      if (gw_plan_or.HasValue() && gw_plan_or.Value() != nullptr) {
+        clear_plan_cache_candidate();
+        Plan gw_plan = gw_plan_or.MoveValue();
+        if (derived_plan_out != nullptr) {
+          *derived_plan_out = std::move(gw_plan);
+          return Executor{};
+        }
+        return LowerAndWrap(std::move(gw_plan), ctx, capture_pipeline_explain_,
+                            MakeSubqueryExecutor(), &result_column_types_,
+                            &result_columns_);
+      }
+      if (!gw_plan_or.HasValue()) {
+        const SC code = gw_plan_or.GetStatus().GetCode();
+        if (code == SC::kQueryCanceled || code == SC::kMemoryLimitExceeded ||
+            code == SC::kNoSpace) {
+          return gw_plan_or.GetStatus();
+        }
+      }
+    }
     if (has_grouping && has_windows && !has_table_sample &&
         sel.WithQueries().empty() && sources_effectively_plain &&
         outer_bridge_slice_eff && !has_star_modifiers && database_ != nullptr) {

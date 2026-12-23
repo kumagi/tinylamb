@@ -6,12 +6,14 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "common/join_kind.hpp"
 #include "common/set_operation.hpp"
 #include "common/status_or.hpp"
+#include "executor/detail/ce_feedback.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/statement.hpp"
@@ -22,6 +24,8 @@
 #include "type/schema.hpp"
 
 namespace tinylamb {
+
+class Database;
 
 using LogicalNodePtr = std::unique_ptr<normalize::LogicalNode>;
 
@@ -66,6 +70,10 @@ class LogicalPlanBuilder {
   [[nodiscard]] LogicalNodePtr CrossJoin(LogicalNodePtr left,
                                          LogicalNodePtr right);
 
+  [[nodiscard]] LogicalNodePtr Join(LogicalNodePtr left, LogicalNodePtr right,
+                                    cascades::LogicalOperator op,
+                                    uint8_t join_type, Expression predicate);
+
   [[nodiscard]] LogicalNodePtr Select(LogicalNodePtr child,
                                       Expression predicate,
                                       std::string tag_hint = {});
@@ -73,6 +81,16 @@ class LogicalPlanBuilder {
   [[nodiscard]] LogicalNodePtr Project(LogicalNodePtr child,
                                        std::vector<NamedExpression> targets,
                                        std::string tag_hint = {});
+
+  [[nodiscard]] LogicalNodePtr Aggregate(LogicalNodePtr child,
+                                         std::vector<Expression> group_keys,
+                                         std::vector<NamedExpression> targets,
+                                         std::string tag_hint = {});
+
+  [[nodiscard]] LogicalNodePtr Window(LogicalNodePtr child,
+                                      std::vector<NamedExpression> targets,
+                                      std::vector<Expression> partition_by,
+                                      std::string tag_hint = {});
 
   [[nodiscard]] LogicalNodePtr Distinct(LogicalNodePtr child,
                                         std::string tag_hint = {});
@@ -125,6 +143,21 @@ struct SetOpTailSpec {
 [[nodiscard]] StatusOr<Plan> TryOptimizeSetOperationPlan(
     const Plan& root_plan, const SetOpTailSpec& tail, TransactionContext& ctx,
     const OptimizerOptions& opts);
+
+// Lightweight syntactic check used to bypass the AST-level __tinylamb_wg split
+// so eligible GROUP BY + WINDOW queries reach TryOptimizeGroupedWindowSelect.
+[[nodiscard]] bool ShouldDeferGroupedWindowAstSplit(
+    const SelectStatement& select);
+
+// Plans a GROUP BY (+ optional HAVING) + WINDOW (+ optional QUALIFY, DISTINCT,
+// ORDER BY, LIMIT/OFFSET/WITH TIES) statement inside a single Cascades Memo via
+// Optimizer::OptimizeLogical without spawning a child SqlEngine. Returns
+// kNotImplemented for shapes that must fall back to the legacy split path.
+[[nodiscard]] StatusOr<Plan> TryOptimizeGroupedWindowSelect(
+    const SelectStatement& select,
+    const std::unordered_map<std::string, Plan>& derived_plans,
+    const Database* database, feedback::CeFeedbackCache* ce_feedback,
+    TransactionContext& ctx, const OptimizerOptions& opts);
 
 }  // namespace tinylamb
 
