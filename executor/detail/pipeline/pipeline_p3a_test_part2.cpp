@@ -55,6 +55,7 @@
 #include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "query/sql_engine.hpp"
+#include "table/lstable_bridge.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/schema.hpp"
 
@@ -4568,6 +4569,96 @@ TEST(PipelineP3aTest, SelectiveTypedScanStagesColumnarWithZeroRowConversions) {
   EXPECT_EQ(metrics.row_conversions.load(), 0U);
   EXPECT_EQ(got, expected);
   ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3aTest, LSTableSimpleFilterVarcharRfDictBoundsAndConstCode) {
+  const std::string db_name = "b4_lstable_rf_bounds_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() { db->DeleteAll(); });
+  const Schema schema("b4_t", {Column("k", ValueType::kVarChar)});
+  TransactionContext tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(tx, schema));
+
+  ParallelTableScanSource scan(&table, schema);
+  StringRuntimeFilterBuilder sb(/*case_insensitive=*/false);
+  sb.Observe("east");
+  const auto rf = sb.Build(/*allow_reject_all=*/true);
+  ASSERT_NE(rf, nullptr);
+  ASSERT_TRUE(scan.AttachRuntimeFilter(rf, 0, ValueType::kVarChar));
+
+  LSTableColumnDictionary narrow_dict;
+  narrow_dict.active = true;
+  narrow_dict.entries = {"east", "west", "north"};
+  const std::array<uint8_t, 4> codes{0, 1, 0, 2};
+  std::vector<uint32_t> sel;
+
+  // 1. Valid narrow-dict block selects exact matching rows.
+  {
+    LSTablePageBlock blk;
+    blk.columns.resize(1);
+    LSTableColumnBlock& cb = blk.columns[0];
+    cb.type = ValueType::kVarChar;
+    cb.dict = &narrow_dict;
+    cb.dict_codes = codes;
+
+    EXPECT_TRUE(scan.TryFilterLSTableBlockSimpleForTest(blk, 0, 4, &sel));
+    EXPECT_EQ(sel, (std::vector<uint32_t>{0, 2}));
+  }
+
+  // 2. Short narrow-dict buffer fails closed even if varchar_ends is populated.
+  {
+    LSTablePageBlock blk;
+    blk.columns.resize(1);
+    LSTableColumnBlock& cb = blk.columns[0];
+    cb.type = ValueType::kVarChar;
+    cb.dict = &narrow_dict;
+    cb.dict_codes = std::span<const uint8_t>(codes.data(), 2);
+    cb.varchar_bytes = {'e', 'a', 's', 't'};
+    cb.varchar_ends = {1, 2, 3, 4};
+
+    EXPECT_FALSE(scan.TryFilterLSTableBlockSimpleForTest(blk, 0, 4, &sel));
+  }
+
+  // 3. Short wide-dict block fails closed when both dict_codes and
+  //    wide_code_count are smaller than r0 + take.
+  {
+    LSTableColumnDictionary wide_dict;
+    wide_dict.active = false;
+    wide_dict.wide_code_bytes = 2;
+    wide_dict.entries = {"east", "west"};
+    wide_dict.wide_codes = {0, 0, 1, 0};
+
+    LSTablePageBlock blk;
+    blk.columns.resize(1);
+    LSTableColumnBlock& cb = blk.columns[0];
+    cb.type = ValueType::kVarChar;
+    cb.dict = &wide_dict;
+    cb.wide_code_begin = 0;
+    cb.wide_code_count = 2;
+
+    EXPECT_FALSE(scan.TryFilterLSTableBlockSimpleForTest(blk, 0, 4, &sel));
+  }
+
+  // 4. Valid is_const_code narrow-dict block succeeds without dict_codes.
+  {
+    LSTablePageBlock blk;
+    blk.columns.resize(1);
+    LSTableColumnBlock& cb = blk.columns[0];
+    cb.type = ValueType::kVarChar;
+    cb.dict = &narrow_dict;
+    cb.is_const_code = true;
+    cb.const_code = 0;
+
+    EXPECT_TRUE(scan.TryFilterLSTableBlockSimpleForTest(blk, 0, 3, &sel));
+    EXPECT_EQ(sel, (std::vector<uint32_t>{0, 1, 2}));
+
+    cb.const_code = 1;
+    EXPECT_TRUE(scan.TryFilterLSTableBlockSimpleForTest(blk, 0, 3, &sel));
+    EXPECT_TRUE(sel.empty());
+  }
+
+  ASSERT_SUCCESS(tx.Abort());
 }
 
 }  // namespace

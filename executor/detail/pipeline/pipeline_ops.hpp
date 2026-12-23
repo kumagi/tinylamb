@@ -359,6 +359,11 @@ class ParallelTableScanSource final : public PipelineSource {
       const noexcept {
     return projection_;
   }
+  [[nodiscard]] bool TryFilterLSTableBlockSimpleForTest(
+      const LSTablePageBlock& block, uint32_t r0, size_t take,
+      std::vector<uint32_t>* out_sel) const {
+    return TryFilterLSTableBlockSimple(block, r0, take, out_sel);
+  }
 
  private:
   struct IntRuntimeFilterEntry {
@@ -547,6 +552,7 @@ class ParallelTableScanSource final : public PipelineSource {
 
   std::optional<TableLease> table_lease_;
   std::shared_ptr<const LSTableStore> lstable_store_;
+  std::vector<uint64_t> lstable_dict_ids_;
   // Pin the page directory used for scheduling even when Open refreshes the
   // projected scan store. Only the row-chain fallback needs explicit lists.
   std::shared_ptr<const LSTableStore> morsel_store_;
