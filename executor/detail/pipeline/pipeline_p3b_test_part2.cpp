@@ -18618,5 +18618,69 @@ TEST(PipelineP3bTest, RetryPullSafetyInMergeAppendMinMaxIndexAndIncSort) {
   }
 }
 
+TEST(PipelineP3bTest, L12PartitionChainRealSqlWindowAndReduce) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("l12_sql_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  {
+    auto wctx = db->BeginContext();
+    auto exec_ddl = [&](const std::string& stmt) {
+      auto r = eng.Execute(wctx, stmt);
+      ASSERT_TRUE(r.HasValue()) << stmt << ": " << eng.LastError();
+      (void)r.Value().Collect();
+      ASSERT_SUCCESS(r.Value().GetStatus()) << stmt;
+    };
+    exec_ddl("CREATE TABLE t (k INT64, v INT64, s STRING);");
+    std::string sql = "INSERT INTO t VALUES ";
+    for (int i = 0; i < 200; ++i) {
+      if (i > 0) sql += ",";
+      if (i % 40 == 0) {
+        sql += "(NULL," + std::to_string(i) + ",'n')";
+      } else {
+        sql += "(" + std::to_string(i % 25) + "," + std::to_string(i * 2 - 50) +
+               ",'" + ((i % 2 == 0) ? "A" : "a") + "')";
+      }
+    }
+    sql += ";";
+    exec_ddl(sql);
+    ASSERT_SUCCESS(wctx.PreCommit());
+  }
+
+  auto rctx = db->BeginReadOnlyContext();
+  const char* q =
+      "SELECT k, SUM(v) AS sv, MAX(rn) AS mrn "
+      "FROM (SELECT k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v) AS rn "
+      "FROM t) GROUP BY k ORDER BY k NULLS FIRST;";
+  auto res = eng.Execute(rctx, q);
+  ASSERT_TRUE(res.HasValue()) << eng.LastError();
+  const std::vector<Row> rows = res.Value().Collect();
+  ASSERT_SUCCESS(res.Value().GetStatus());
+  ASSERT_EQ(rows.size(), 26U);
+  int64_t total_rows = 0;
+  for (const Row& r : rows) total_rows += r[2].value.int_value;
+  EXPECT_EQ(total_rows, 200);
+  ASSERT_SUCCESS(rctx.Abort());
+
+  auto ectx = db->BeginReadOnlyContext();
+  auto eres = eng.Execute(ectx, std::string("EXPLAIN ANALYZE ") + q);
+  ASSERT_TRUE(eres.HasValue()) << eng.LastError();
+  std::string explain_text;
+  for (const Row& r : eres.Value().Collect()) {
+    explain_text += r.ToString();
+    explain_text += "\n";
+  }
+  ASSERT_SUCCESS(eres.Value().GetStatus());
+  ASSERT_SUCCESS(ectx.Abort());
+  EXPECT_NE(explain_text.find("l12_chain=0[0/2](keys=1)"), std::string::npos)
+      << explain_text;
+  EXPECT_NE(explain_text.find("l12_chain=0[1/2](keys=1)"), std::string::npos)
+      << explain_text;
+  if (ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+    EXPECT_NE(explain_text.find("PartitionWiseChain("), std::string::npos)
+        << explain_text;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

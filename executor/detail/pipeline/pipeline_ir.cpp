@@ -2260,6 +2260,33 @@ namespace {
   return h;
 }
 
+[[nodiscard]] bool ShouldRunPartitionChain(
+    const PipelinePartitionChain& chain, const PipelineContext& ctx) noexcept {
+  if (!chain.only_when_constrained || chain.force_spill ||
+      chain.partition_budget_bytes > 0) {
+    return true;
+  }
+  if (ctx.grant.SpillRequested() ||
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
+    return true;
+  }
+  const size_t budget = ctx.OperatorBudgetBytes();
+  return !ctx.grant.Unlimited() && budget > 0 &&
+         chain.estimated_working_set_bytes > budget;
+}
+
+[[nodiscard]] bool IsInActivePartitionChain(
+    std::span<const std::shared_ptr<const PipelinePartitionChain>> chains,
+    const PipelineContext& ctx, size_t stage_id) noexcept {
+  for (const auto& chain : chains) {
+    if (chain && stage_id >= chain->stage_begin &&
+        stage_id < chain->stage_end && ShouldRunPartitionChain(*chain, ctx)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 [[nodiscard]] const PipelinePartitionChain* FindPartitionChain(
     std::span<const std::shared_ptr<const PipelinePartitionChain>> chains,
     size_t stage_begin) noexcept {
@@ -2269,23 +2296,65 @@ namespace {
   return nullptr;
 }
 
+[[nodiscard]] bool IsAllowedChainStageOp(const PipelineOperator* op) noexcept {
+  if (op == nullptr) return false;
+  if (op->IsPassThrough()) return true;
+  if (!op->IsRowPreserving() || !op->IsParallelSafe()) return false;
+  return dynamic_cast<const ProjectOp*>(op) != nullptr ||
+         dynamic_cast<const RenameOp*>(op) != nullptr;
+}
+
+[[nodiscard]] Status ApplyChainStageOps(
+    PipelineContext* ctx,
+    std::span<const std::shared_ptr<PipelineOperator>> ops, TileArena& arena,
+    TileView* batch, TileView* scratch, const TileView** cur_out,
+    bool* exhausted) {
+  const TileView* cur = batch;
+  for (size_t i = 0; i < ops.size(); ++i) {
+    TileView* dst = (cur == batch) ? scratch : batch;
+    bool passed = false;
+    RETURN_IF_FAIL(ops[i]->ProcessTilePassThrough(ctx, *cur, arena, dst,
+                                                  exhausted, &passed));
+    if (!passed) cur = dst;
+    ops[i]->RecordObservedRows(cur->Size());
+    if (*exhausted || cur->Empty()) break;
+  }
+  *cur_out = cur;
+  return Status::kSuccess;
+}
+
 // L12 PartitionWiseStageChain runtime source. Seals the partitioned input
 // stream via RecursivePartitioner (with recursive skew splitting and fallback)
 // before running each non-empty partition through every chained stage in
 // sequence and releasing partition p via R10 before opening partition p + 1.
 class PartitionWiseChainSource final : public PipelineSource {
  public:
-  PartitionWiseChainSource(std::shared_ptr<const PipelinePartitionChain> chain,
-                           std::shared_ptr<PipelineSource> input_source,
-                           std::vector<std::shared_ptr<PipelineOperator>> ops)
+  PartitionWiseChainSource(
+      std::shared_ptr<const PipelinePartitionChain> chain,
+      std::shared_ptr<PipelineSource> input_source,
+      std::vector<std::shared_ptr<PipelineOperator>> ops,
+      std::vector<std::vector<std::shared_ptr<PipelineOperator>>> stage_ops =
+          {})
       : chain_(std::move(chain)),
         input_source_(std::move(input_source)),
-        input_ops_(std::move(ops)) {}
+        input_ops_(std::move(ops)),
+        stage_ops_(std::move(stage_ops)) {}
 
   ~PartitionWiseChainSource() override { ReleaseAll(); }
 
   Status Open(PipelineContext* ctx) override {
+    if (!fatal_error_.ok()) return fatal_error_;
     if (opened_) return Status::kSuccess;
+    const Status st = OpenImpl(ctx);
+    if (!st.ok()) {
+      fatal_error_ = st;
+      ReleaseAll();
+    }
+    return st;
+  }
+
+ private:
+  Status OpenImpl(PipelineContext* ctx) {
     if (!chain_ || !ctx || !input_source_) {
       return StatusError(StatusCode::kInvalidArgument,
                          "invalid PartitionWiseChainSource state");
@@ -2299,10 +2368,11 @@ class PartitionWiseChainSource final : public PipelineSource {
                          "L12 partition chain cannot satisfy global order");
     }
     RETURN_IF_FAIL(ctx->CheckCancelled());
+    const size_t op_budget = ctx->OperatorBudgetBytes();
     const size_t budget =
         chain_->partition_budget_bytes > 0
             ? chain_->partition_budget_bytes
-            : std::max<size_t>(size_t{64} << 10, ctx->OperatorBudgetBytes());
+            : (op_budget > 0 ? op_budget : (size_t{64} << 10));
     RecursivePartitioner::Options opts{
         .spill_store = &ctx->spill_store,
         .memory_budget_bytes = budget,
@@ -2318,6 +2388,16 @@ class PartitionWiseChainSource final : public PipelineSource {
     RETURN_IF_FAIL(input_source_->Open(ctx));
     for (const auto& op : input_ops_) {
       RETURN_IF_FAIL(op->Open(ctx));
+    }
+    for (const auto& ops : stage_ops_) {
+      for (const auto& op : ops) {
+        if (!IsAllowedChainStageOp(op.get())) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "L12 partition chain disallowed stage operator");
+        }
+        RETURN_IF_FAIL(op->Open(ctx));
+        op->MarkObservedStarted();
+      }
     }
     auto add_tile = [&](const TileView& tile) -> Status {
       for (uint32_t r = 0; r < tile.Size(); ++r) {
@@ -2354,15 +2434,8 @@ class PartitionWiseChainSource final : public PipelineSource {
         continue;
       }
       const TileView* cur = &batch;
-      for (size_t i = 0; i < input_ops_.size(); ++i) {
-        TileView* dst = (cur == &batch) ? &scratch : &batch;
-        bool passed = false;
-        RETURN_IF_FAIL(input_ops_[i]->ProcessTilePassThrough(
-            ctx, *cur, pull_arena, dst, &exhausted, &passed));
-        if (!passed) cur = dst;
-        input_ops_[i]->RecordObservedRows(cur->Size());
-        if (exhausted || cur->Empty()) break;
-      }
+      RETURN_IF_FAIL(ApplyChainStageOps(ctx, input_ops_, pull_arena, &batch,
+                                        &scratch, &cur, &exhausted));
       if (!cur->Empty()) RETURN_IF_FAIL(add_tile(*cur));
     }
     if (!exhausted) {
@@ -2398,8 +2471,13 @@ class PartitionWiseChainSource final : public PipelineSource {
     return Status::kSuccess;
   }
 
+ public:
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override {
+    if (!fatal_error_.ok()) {
+      out->Reset();
+      return fatal_error_;
+    }
     if (!opened_) {
       return StatusError(StatusCode::kInvalidArgument,
                          "PartitionWiseChainSource used before Open");
@@ -2409,16 +2487,25 @@ class PartitionWiseChainSource final : public PipelineSource {
       if (!active_source_) {
         const Status open_st = OpenNextPartition(ctx);
         if (!open_st.ok()) {
+          fatal_error_ = open_st;
           ReleaseAll();
+          out->Reset();
           return open_st;
         }
         if (!active_source_) return false;
       }
-      RETURN_IF_FAIL(ctx->CheckCancelled());
+      if (const Status cancel_st = ctx->CheckCancelled(); !cancel_st.ok()) {
+        fatal_error_ = cancel_st;
+        ReleaseAll();
+        out->Reset();
+        return cancel_st;
+      }
       StatusOr<bool> more = active_source_->NextTile(ctx, arena, out, max_rows);
       if (!more.HasValue()) {
+        fatal_error_ = more.GetStatus();
         ReleaseAll();
-        return more.GetStatus();
+        out->Reset();
+        return fatal_error_;
       }
       if (!more.Value()) {
         ReleaseActivePartition();
@@ -2470,8 +2557,15 @@ class PartitionWiseChainSource final : public PipelineSource {
 
   void ReleaseAll() noexcept {
     ReleaseActivePartition();
+    live_partitions_ = 0;
     leaves_.DropAll();
     input_ops_.clear();
+    for (auto& ops : stage_ops_) {
+      for (auto& op : ops) {
+        if (op) op->ReleaseScratch();
+      }
+    }
+    stage_ops_.clear();
     input_source_.reset();
   }
 
@@ -2479,8 +2573,10 @@ class PartitionWiseChainSource final : public PipelineSource {
     while (next_leaf_ < leaves_.leaves.size()) {
       RETURN_IF_FAIL(ctx->CheckCancelled());
       const size_t leaf_idx = next_leaf_++;
-      const PartitionLeaf leaf = leaves_.leaves[leaf_idx];
-      if (leaf.row_count == 0) {
+      const uint64_t leaf_rows = leaves_.leaves[leaf_idx].row_count;
+      const uint64_t leaf_bytes = leaves_.leaves[leaf_idx].estimated_bytes;
+      const bool skew_fallback = leaves_.leaves[leaf_idx].skew_fallback;
+      if (leaf_rows == 0) {
         leaves_.DropLeaf(leaf_idx);
         continue;
       }
@@ -2489,22 +2585,20 @@ class PartitionWiseChainSource final : public PipelineSource {
             1, std::memory_order_relaxed);
         ++live_partitions_;
         UpdateMax(chain_->telemetry->peak_live_partitions, live_partitions_);
-        UpdateMax(chain_->telemetry->peak_partition_bytes,
-                  leaf.estimated_bytes);
+        UpdateMax(chain_->telemetry->peak_partition_bytes, leaf_bytes);
       }
 
       const size_t num_stages = chain_->stage_sinks.size();
       std::shared_ptr<PipelineSource> stage_src;
       for (size_t s = 0; s < num_stages; ++s) {
-        ASSIGN_OR_RETURN(
-            std::shared_ptr<PipelineSink>, sink,
-            chain_->stage_sinks[s](ctx, leaf_idx, leaf.skew_fallback));
+        ASSIGN_OR_RETURN(std::shared_ptr<PipelineSink>, sink,
+                         chain_->stage_sinks[s](ctx, leaf_idx, skew_fallback));
         if (!sink) {
           return StatusError(StatusCode::kInvalidArgument,
                              "L12 stage sink factory returned null");
         }
         RETURN_IF_FAIL(sink->Init(ctx, 1));
-        if (leaf.skew_fallback) {
+        if (skew_fallback) {
           RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
         }
         if (s == 0) {
@@ -2528,7 +2622,8 @@ class PartitionWiseChainSource final : public PipelineSource {
             return Status::kSuccess;
           };
           const Status feed_st = RecursivePartitioner::ReadLeafRows(
-              &ctx->spill_store, leaf, [&](Row&& row) -> Status {
+              &ctx->spill_store, leaves_.leaves[leaf_idx],
+              [&](Row&& row) -> Status {
                 RETURN_IF_FAIL(ctx->CheckCancelled());
                 if (!builder.Active()) {
                   builder.Reset(feed_arena, chain_->input_schema,
@@ -2556,24 +2651,39 @@ class PartitionWiseChainSource final : public PipelineSource {
         } else {
           TileArena feed_arena = MakePipelineWireArena();
           TileView batch;
-          for (;;) {
+          TileView scratch;
+          std::span<const std::shared_ptr<PipelineOperator>> ops;
+          if (s < stage_ops_.size()) ops = stage_ops_[s];
+          bool exhausted = false;
+          while (!exhausted) {
             RETURN_IF_FAIL(ctx->CheckCancelled());
             batch.Reset();
+            scratch.Reset();
             feed_arena.Reset();
             ASSIGN_OR_RETURN(bool, more,
                              stage_src->NextTile(ctx, feed_arena, &batch,
                                                  kDefaultVectorSize));
             if (!more) break;
             if (batch.Empty()) continue;
-            RETURN_IF_FAIL(sink->ConsumeTile(ctx, 0, batch));
+            const TileView* cur = &batch;
+            if (!ops.empty()) {
+              RETURN_IF_FAIL(ApplyChainStageOps(ctx, ops, feed_arena, &batch,
+                                                &scratch, &cur, &exhausted));
+            }
+            if (!cur->Empty()) {
+              RETURN_IF_FAIL(sink->ConsumeTile(ctx, 0, *cur));
+            }
             if (ctx->grant.SpillRequested()) {
               batch.Reset();
+              scratch.Reset();
               feed_arena.ReleaseAll();
               RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
             }
           }
           batch.Reset();
+          scratch.Reset();
           feed_arena.ReleaseAll();
+          for (const auto& op : ops) op->ReleaseScratch();
           // R10: release stage s - 1's finalized source before combining s.
           stage_src.reset();
         }
@@ -2601,9 +2711,11 @@ class PartitionWiseChainSource final : public PipelineSource {
   std::shared_ptr<const PipelinePartitionChain> chain_;
   std::shared_ptr<PipelineSource> input_source_;
   std::vector<std::shared_ptr<PipelineOperator>> input_ops_;
+  std::vector<std::vector<std::shared_ptr<PipelineOperator>>> stage_ops_;
   PartitionLeafSet leaves_;
   size_t next_leaf_{0};
   bool opened_{false};
+  Status fatal_error_{Status::kSuccess};
   uint64_t live_partitions_{0};
   std::shared_ptr<PipelineSource> active_source_;
 };
@@ -2680,17 +2792,37 @@ Status PipelineGraph::Verify() const {
             "non-root L12 partition chain requires output_binding");
       }
       for (size_t k = chain->stage_begin; k < chain->stage_end; ++k) {
-        if (k > chain->stage_begin && !stages[k].operators.empty()) {
-          return StatusError(
-              StatusCode::kInvalidArgument,
-              "L12 partition chain intermediate/final stages must not carry "
-              "operators");
+        if (k > chain->stage_begin) {
+          for (const auto& op : stages[k].operators) {
+            if (!IsAllowedChainStageOp(op.get())) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "L12 partition chain intermediate/final stage carries "
+                  "unsupported operator");
+            }
+          }
         }
-        if (stages[k].ready_after &&
-            *stages[k].ready_after > chain->stage_begin)
+        const size_t max_ready =
+            (k == chain->stage_begin) ? chain->stage_begin : k;
+        if (stages[k].ready_after && *stages[k].ready_after > max_ready)
           return StatusError(
               StatusCode::kInvalidArgument,
               "L12 partition chain stage depends on unsealed stage");
+        if (k > chain->stage_begin) {
+          if (!stages[k - 1].output_binding ||
+              stages[k].source != stages[k - 1].output_binding) {
+            return StatusError(
+                StatusCode::kInvalidArgument,
+                "L12 partition chain stage source must match predecessor");
+          }
+          for (const auto& pub : stages[k].publications) {
+            if (pub.writer >= chain->stage_begin && pub.writer != k - 1) {
+              return StatusError(
+                  StatusCode::kInvalidArgument,
+                  "L12 partition chain stage depends on unsealed stage");
+            }
+          }
+        }
         if (k + 1 < chain->stage_end && stages[k].output_binding) {
           for (size_t j = 0; j < stages.size(); ++j) {
             if (j >= chain->stage_begin && j < chain->stage_end) continue;
@@ -2963,6 +3095,7 @@ Status PipelineRunner::Initialize() {
       for (size_t i = 0; i < stages_.size(); ++i) {
         auto* src = stages_[i].source.get();
         if (src == nullptr || rf_targets.contains(src) ||
+            IsInActivePartitionChain(graph_.partition_chains, *ctx_, i) ||
             src->HasRuntimeFilterDependency() ||
             (stages_[i].layout != nullptr &&
              !stages_[i].layout->publications.empty()) ||
@@ -3031,13 +3164,20 @@ Status PipelineRunner::Initialize() {
   for (size_t i = 0; i + 1 < stages_.size();) {
     if (const PipelinePartitionChain* chain =
             FindPartitionChain(graph_.partition_chains, i);
-        chain != nullptr) {
+        chain != nullptr && ShouldRunPartitionChain(*chain, *ctx_)) {
       const auto chain_it = std::ranges::find_if(
           graph_.partition_chains,
           [chain](const auto& p) { return p.get() == chain; });
+      std::vector<std::vector<std::shared_ptr<PipelineOperator>>> stage_ops;
+      const size_t chain_len = chain->stage_end - chain->stage_begin;
+      stage_ops.resize(chain_len);
+      for (size_t s = 1; s < chain_len; ++s) {
+        stage_ops[s] = stages_[i + s].operators;
+      }
       std::shared_ptr<PipelineSource> chain_src =
           std::make_shared<PartitionWiseChainSource>(
-              *chain_it, stages_[i].source, stages_[i].operators);
+              *chain_it, stages_[i].source, stages_[i].operators,
+              std::move(stage_ops));
       if (chain->stage_end < stages_.size()) {
         auto& out_stage = stages_[chain->stage_end - 1];
         if (!out_stage.output_binding || !out_stage.layout) {
@@ -3069,9 +3209,15 @@ Status PipelineRunner::Initialize() {
     const size_t initial_end = ctx_->permitted_dop > 1
                                    ? StageWaveEnd(graph_.stages, i, stages_)
                                    : i + 1;
-    const size_t end = ctx_->permitted_dop > 1 && !frame_
-                           ? ExtendBuildGroup(stages_, i, initial_end, *ctx_)
-                           : initial_end;
+    size_t end = ctx_->permitted_dop > 1 && !frame_
+                     ? ExtendBuildGroup(stages_, i, initial_end, *ctx_)
+                     : initial_end;
+    for (const auto& chain : graph_.partition_chains) {
+      if (chain && chain->stage_begin > i && chain->stage_begin < end &&
+          ShouldRunPartitionChain(*chain, *ctx_)) {
+        end = chain->stage_begin;
+      }
+    }
     ctx_->BeginWave(std::span(stages_).subspan(i, end - i));
     RETURN_IF_FAIL(
         ExecuteBlockingStages(std::span(stages_).subspan(i, end - i)));
@@ -3099,7 +3245,9 @@ Status PipelineRunner::Initialize() {
     return StatusError(StatusCode::kRuntimeError,
                        "pipeline root stage has null source");
   }
-  const size_t root_dop = root.sink ? 1 : ComputeStageDop(ctx_.get(), root);
+  const size_t root_dop = (handled_root_by_chain || root.sink)
+                              ? 1
+                              : ComputeStageDop(ctx_.get(), root);
   if (root_dop > 1) {
     RETURN_IF_FAIL(root_source_->OpenParallel(ctx_.get(), root_dop));
     ASSIGN_OR_RETURN(std::vector<OpVec>, wops,

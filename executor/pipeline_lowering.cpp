@@ -85,6 +85,16 @@ using std::string;
 using std::vector;
 inline Status Err(SC c, const char* msg) { return StatusError(c, msg); }
 struct RptLoweringTracker;
+struct PendingPartitionChainStage {
+  uint32_t chain_id{0};
+  uint32_t stage_index{0};
+  size_t stage_id{0};
+  Schema input_schema;
+  vector<PartitionKeyColumn> in_keys;
+  vector<PartitionKeyColumn> out_keys;
+  size_t working_set_bytes{0};
+  PipelinePartitionChain::SinkFactory factory;
+};
 // All references are scoped to one lowering call. Nested bodies start
 // with their own bindings and never register leaves in the caller.
 struct LowerCtx {
@@ -94,6 +104,7 @@ struct LowerCtx {
   RptLoweringTracker* rpt{};
   const LambOp* consumer{};
   const LambExecutionFrame* frame{};
+  vector<PendingPartitionChainStage>* chain_stages{};
   Status Output(LoweredStream* out) const;
   Status Emit(size_t id, LoweredStream* out,
               vector<size_t>* output_slots = nullptr) const;
@@ -1437,27 +1448,27 @@ bool TryWireGroupJoinFuse(PipelineGraph* graph, const LoweredStream& stream,
   return true;
 }
 
-void TryWireSurrogateDim(PipelineGraph* graph, const LoweredStream& stream,
+bool TryWireSurrogateDim(PipelineGraph* graph, const LoweredStream& stream,
                          const LambReduceSpec& spec,
                          const shared_ptr<OocGroupAggSink>& sink) {
   if (spec.groups.empty() || spec.stream_aggregate ||
       stream.source == nullptr || !stream.operators.empty()) {
-    return;
+    return false;
   }
   auto* probe = Dyn<OocAdaptiveHashProbeSource>(stream.source.get());
   if (probe == nullptr) {
-    return;
+    return false;
   }
   auto probe_sp =
       std::static_pointer_cast<OocAdaptiveHashProbeSource>(stream.source);
   auto jc = probe->MutableState();
   if (!jc || jc->spec.surrogate_dim_spec.has_value()) {
-    return;
+    return false;
   }
   const JK kind = jc->spec.kind;
   if (kind != JK::kInner && kind != JK::kLeftOuter && kind != JK::kRightOuter &&
       kind != JK::kFullOuter) {
-    return;
+    return false;
   }
   const size_t lw = jc->spec.left_schema.ColumnCount();
   const auto& layout = jc->output_layout.slots;
@@ -1468,34 +1479,34 @@ void TryWireSurrogateDim(PipelineGraph* graph, const LoweredStream& stream,
   for (const auto& ne : spec.groups) {
     const auto slot = ResolveColumnExprOffset(stream.schema, ne.expression);
     if (!slot.has_value()) {
-      return;
+      return false;
     }
     const size_t raw_slot =
         layout.empty() ? *slot
                        : (*slot < layout.size() ? layout[*slot] : SIZE_MAX);
     if (raw_slot == SIZE_MAX) {
-      return;
+      return false;
     }
     const bool in_left = raw_slot < lw;
     if (in_left != jc->spec.build_left) {
-      return;
+      return false;
     }
     const size_t bcol = in_left ? raw_slot : (raw_slot - lw);
     const Schema& bschema =
         jc->spec.build_left ? jc->spec.left_schema : jc->spec.right_schema;
     if (bcol >= bschema.ColumnCount()) {
-      return;
+      return false;
     }
     const Column& cdef = bschema.GetColumn(bcol);
     const ValueType vt = cdef.Type();
     if (vt == VT::kArray || vt == VT::kStruct) {
-      return;
+      return false;
     }
     const Collation expr_coll =
         CollationOfExpression(ne.expression, stream.schema);
     const Collation build_coll = CollationOf(cdef.GetCollation());
     if (expr_coll != build_coll) {
-      return;
+      return false;
     }
     build_cols.push_back(static_cast<slot_t>(bcol));
     collations.push_back(build_coll);
@@ -1524,40 +1535,294 @@ void TryWireSurrogateDim(PipelineGraph* graph, const LoweredStream& stream,
   jc->spec.surrogate_dim_spec = std::move(sspec);
   probe_sp->EnableSurrogateIdEmission(true);
   sink->SetSurrogateDimSource(std::move(jc), std::move(probe_sp));
+  return true;
 }
 
-shared_ptr<OocGroupAggSink> MakeAggSink(PipelineGraph* graph, const LambOp& agg,
-                                        const Schema& input_schema,
-                                        vector<Expression> group_key_exprs,
-                                        vector<Expression> agg_owners,
-                                        const Schema& agg_schema,
-                                        vector<size_t> input_slots,
-                                        bool compound = false) {
+bool TryBuildIdentityChainKeys(const LambPartitionChain& chain,
+                               const vector<size_t>* in_layout,
+                               const Schema& in_schema,
+                               const Schema& out_schema,
+                               vector<PartitionKeyColumn>* in_keys,
+                               vector<PartitionKeyColumn>* out_keys) {
+  if (chain.spec.keys.empty()) return false;
+  in_keys->clear();
+  out_keys->clear();
+  in_keys->reserve(chain.spec.keys.size());
+  out_keys->reserve(chain.spec.keys.size());
+  for (const auto& key : chain.spec.keys) {
+    const auto phys = PhysicalSlot(key.slot, in_layout);
+    if (!phys.HasValue()) return false;
+    const slot_t p = phys.Value();
+    if (p >= in_schema.ColumnCount() || p >= out_schema.ColumnCount()) {
+      return false;
+    }
+    const Column& ic = in_schema.GetColumn(p);
+    const Column& oc = out_schema.GetColumn(p);
+    if (ic.Type() != key.type || ic.IsUnsigned() != key.is_unsigned ||
+        oc.Type() != key.type || oc.IsUnsigned() != key.is_unsigned) {
+      return false;
+    }
+    const PartitionKeyColumn col{p, key.type, key.is_unsigned, key.collation};
+    in_keys->push_back(col);
+    out_keys->push_back(col);
+  }
+  return true;
+}
+
+bool TryBuildReduceChainKeys(const LambPartitionChain& chain,
+                             const LambReduceSpec& spec,
+                             const vector<size_t>& input_slots,
+                             const Schema& in_schema, const Schema& out_schema,
+                             bool compound, vector<PartitionKeyColumn>* in_keys,
+                             vector<PartitionKeyColumn>* out_keys) {
+  if (spec.groups.empty() || chain.spec.keys.size() != spec.groups.size() ||
+      out_schema.ColumnCount() < spec.groups.size() ||
+      (!compound &&
+       out_schema.ColumnCount() != spec.groups.size() + spec.outputs.size())) {
+    return false;
+  }
+  in_keys->clear();
+  out_keys->clear();
+  in_keys->reserve(spec.groups.size());
+  out_keys->reserve(spec.groups.size());
+  const vector<size_t>* layout = input_slots.empty() ? nullptr : &input_slots;
+  for (size_t k = 0; k < spec.groups.size(); ++k) {
+    const auto& key = chain.spec.keys[k];
+    const auto in_phys = PhysicalSlot(key.slot, layout);
+    if (!in_phys.HasValue()) return false;
+    const slot_t p = in_phys.Value();
+    if (p >= in_schema.ColumnCount()) {
+      return false;
+    }
+    const Column& ic = in_schema.GetColumn(p);
+    const Column& oc = out_schema.GetColumn(k);
+    if (ic.Type() != key.type || ic.IsUnsigned() != key.is_unsigned ||
+        oc.Type() != key.type || oc.IsUnsigned() != key.is_unsigned) {
+      return false;
+    }
+    in_keys->push_back(
+        PartitionKeyColumn{p, key.type, key.is_unsigned, key.collation});
+    out_keys->push_back(PartitionKeyColumn{static_cast<slot_t>(k), key.type,
+                                           key.is_unsigned, key.collation});
+  }
+  return true;
+}
+
+size_t CountExternalDeferredReaders(const PipelineGraph& graph,
+                                    const DeferredPipelineSource* target,
+                                    size_t range_begin, size_t range_end) {
+  size_t count = 0;
+  for (size_t u = 0; u < graph.stages.size(); ++u) {
+    if (u >= range_begin && u < range_end) continue;
+    const PipelineSource* src = graph.stages[u].source.get();
+    while (src != nullptr) {
+      if (src == target) ++count;
+      const auto* probe = Dyn<const OocAdaptiveHashProbeSource>(src);
+      src = probe ? probe->ProbeInput() : nullptr;
+    }
+  }
+  return count;
+}
+
+bool MapKeysBackwardThroughOps(std::span<const OpPtr> ops,
+                               std::span<const PartitionKeyColumn> in_keys,
+                               std::span<const PartitionKeyColumn> expected) {
+  if (in_keys.size() != expected.size()) return false;
+  vector<PartitionKeyColumn> cur(in_keys.begin(), in_keys.end());
+  for (size_t oi = ops.size(); oi > 0; --oi) {
+    const PipelineOperator* op = ops[oi - 1].get();
+    if (op == nullptr) return false;
+    if (op->IsPassThrough() || Dyn<const RenameOp>(op) != nullptr) continue;
+    const auto* proj = Dyn<const ProjectOp>(op);
+    if (proj == nullptr || !proj->IsParallelSafe()) return false;
+    const auto& exprs = proj->Expressions();
+    const Schema& in_schema = proj->InputSchema();
+    for (PartitionKeyColumn& key : cur) {
+      if (key.slot >= exprs.size()) return false;
+      const Expression& expr = exprs[key.slot].expression;
+      if (!expr || expr->Type() != TT::kColumnValue) return false;
+      const auto resolved = ResolveColumnExprOffset(in_schema, expr);
+      if (!resolved || *resolved >= in_schema.ColumnCount()) return false;
+      const Column& col = in_schema.GetColumn(*resolved);
+      if (col.Type() != key.type || col.IsUnsigned() != key.is_unsigned) {
+        return false;
+      }
+      key.slot = static_cast<slot_t>(*resolved);
+    }
+  }
+  return rg::equal(cur, expected);
+}
+
+void FinalizePartitionChains(
+    PipelineGraph* graph, const vector<PendingPartitionChainStage>& pending) {
+  if (graph == nullptr || graph->state_plan || pending.size() < 2) return;
+  vector<const PendingPartitionChainStage*> ordered;
+  ordered.reserve(pending.size());
+  for (const auto& entry : pending) ordered.push_back(&entry);
+  rg::sort(ordered, [](const PendingPartitionChainStage* a,
+                       const PendingPartitionChainStage* b) {
+    if (a->chain_id != b->chain_id) return a->chain_id < b->chain_id;
+    if (a->stage_index != b->stage_index)
+      return a->stage_index < b->stage_index;
+    return a->stage_id < b->stage_id;
+  });
+
+  vector<std::pair<size_t, size_t>> used;
+  for (const auto& existing : graph->partition_chains) {
+    if (existing) used.emplace_back(existing->stage_begin, existing->stage_end);
+  }
+  auto overlaps = [&](size_t begin, size_t end) {
+    return rg::any_of(
+        used, [&](const auto& r) { return begin < r.second && r.first < end; });
+  };
+
+  size_t g_begin = 0;
+  while (g_begin < ordered.size()) {
+    const uint32_t cid = ordered[g_begin]->chain_id;
+    size_t g_end = g_begin + 1;
+    bool dup_index = false;
+    while (g_end < ordered.size() && ordered[g_end]->chain_id == cid) {
+      if (ordered[g_end]->stage_index == ordered[g_end - 1]->stage_index) {
+        dup_index = true;
+      }
+      ++g_end;
+    }
+    if (dup_index || g_end - g_begin < 2) {
+      g_begin = g_end;
+      continue;
+    }
+    size_t r = g_begin;
+    while (r < g_end) {
+      size_t r_end = r + 1;
+      while (r_end < g_end) {
+        const auto& prev = *ordered[r_end - 1];
+        const auto& cur = *ordered[r_end];
+        if (cur.stage_index != prev.stage_index + 1 ||
+            cur.stage_id != prev.stage_id + 1 ||
+            cur.stage_id >= graph->stages.size() ||
+            !MapKeysBackwardThroughOps(graph->stages[cur.stage_id].operators,
+                                       cur.in_keys, prev.out_keys) ||
+            !graph->stages[prev.stage_id].output_binding ||
+            graph->stages[cur.stage_id].source !=
+                graph->stages[prev.stage_id].output_binding) {
+          break;
+        }
+        ++r_end;
+      }
+      if (r_end - r >= 2) {
+        const size_t first_sid = ordered[r]->stage_id;
+        const size_t last_sid = ordered[r_end - 1]->stage_id;
+        const size_t stage_end = last_sid + 1;
+        bool ok = first_sid < graph->stages.size() &&
+                  stage_end <= graph->stages.size() &&
+                  !overlaps(first_sid, stage_end) &&
+                  !ordered[r]->in_keys.empty() &&
+                  ordered[r]->input_schema.ColumnCount() > 0 &&
+                  graph->stages[first_sid].source != nullptr;
+        if (ok) {
+          const auto* d = Dyn<const DeferredPipelineSource>(
+              graph->stages[first_sid].source.get());
+          if ((d && d->OnDemand()) ||
+              (graph->stages[first_sid].ready_after &&
+               *graph->stages[first_sid].ready_after > first_sid)) {
+            ok = false;
+          }
+        }
+        for (size_t j = r; ok && j < r_end; ++j) {
+          if (!ordered[j]->factory) {
+            ok = false;
+            break;
+          }
+          const size_t sid = ordered[j]->stage_id;
+          const auto& st = graph->stages[sid];
+          if (sid > first_sid) {
+            if (st.ready_after && *st.ready_after > sid) {
+              ok = false;
+              break;
+            }
+            for (const auto& pub : st.publications) {
+              if (pub.writer >= first_sid && pub.writer != sid - 1) {
+                ok = false;
+                break;
+              }
+            }
+          }
+          if (sid < last_sid) {
+            if (!st.output_binding || st.output_binding->OnDemand() ||
+                CountExternalDeferredReaders(*graph, st.output_binding.get(),
+                                             first_sid, stage_end) != 0) {
+              ok = false;
+            }
+          }
+        }
+        if (ok && stage_end < graph->stages.size()) {
+          const auto& out_b = graph->stages[last_sid].output_binding;
+          if (!out_b || out_b->OnDemand() ||
+              CountExternalDeferredReaders(*graph, out_b.get(), first_sid,
+                                           stage_end) > 1) {
+            ok = false;
+          }
+        }
+        if (ok) {
+          auto chain = make_shared<PipelinePartitionChain>();
+          chain->stage_begin = first_sid;
+          chain->stage_end = stage_end;
+          chain->input_schema = ordered[r]->input_schema;
+          chain->key_spec = ordered[r]->in_keys;
+          chain->only_when_constrained = true;
+          chain->telemetry = make_shared<PipelinePartitionChain::Telemetry>();
+          chain->stage_sinks.reserve(r_end - r);
+          for (size_t j = r; j < r_end; ++j) {
+            chain->estimated_working_set_bytes =
+                SaturatingAdd(chain->estimated_working_set_bytes,
+                              ordered[j]->working_set_bytes);
+            chain->stage_sinks.push_back(ordered[j]->factory);
+          }
+          graph->partition_chains.push_back(std::move(chain));
+          used.emplace_back(first_sid, stage_end);
+        }
+      }
+      r = r_end;
+    }
+    g_begin = g_end;
+  }
+}
+
+shared_ptr<OocGroupAggSink> MakeAggSink(
+    PipelineGraph* graph, const LambOp& agg, const Schema& input_schema,
+    vector<Expression> group_key_exprs, vector<Expression> agg_owners,
+    const Schema& agg_schema, vector<size_t> input_slots, bool compound = false,
+    PipelinePartitionChain::SinkFactory* factory_out = nullptr) {
   const auto reduce = agg.Reduction();
   const auto bindings = reduce->bindings;
-  return BuildState(
-      graph,
-      [input_schema, agg_schema, label = agg.label,
-       domain = reduce->spec->group_domain, rows = reduce->input_rows,
-       explain = reduce->spec->explain, row_map = agg.inputs.front().Rows(),
-       weight = agg.inputs.front().Multiplicity(bindings->use), bindings,
-       children = reduce->child_stages, keys = reduce->key_stages,
-       input_slots = std::move(input_slots),
-       hint = reduce->topk_hint](vector<Expression> groups,
-                                 vector<Expression> owners, Expression having) {
-        auto sink =
-            make_shared<OocGroupAggSink>(input_schema, std::move(groups),
-                                         std::move(owners), agg_schema, label);
-        sink->BindReduction(row_map, weight, bindings, children, input_slots,
-                            keys);
-        sink->SetGroupEstimate(domain, rows);
-        if (hint) sink->SetTopKHint(*hint);
-        sink->SetExplainHeader(explain);
-        if (having) sink->SetHavingPredicate(std::move(having));
-        return sink;
-      },
-      std::move(group_key_exprs), std::move(agg_owners),
-      compound ? Expression{} : reduce->spec->having);
+  Expression having = compound ? Expression{} : reduce->spec->having;
+  auto build = [input_schema, agg_schema, label = agg.label,
+                domain = reduce->spec->group_domain, rows = reduce->input_rows,
+                explain = reduce->spec->explain,
+                row_map = agg.inputs.front().Rows(),
+                weight = agg.inputs.front().Multiplicity(bindings->use),
+                bindings, children = reduce->child_stages,
+                keys = reduce->key_stages, input_slots = std::move(input_slots),
+                hint = reduce->topk_hint](vector<Expression> groups,
+                                          vector<Expression> owners,
+                                          Expression having_expr) {
+    auto sink = make_shared<OocGroupAggSink>(
+        input_schema, std::move(groups), std::move(owners), agg_schema, label);
+    sink->BindReduction(row_map, weight, bindings, children, input_slots, keys);
+    sink->SetGroupEstimate(domain, rows);
+    if (hint) sink->SetTopKHint(*hint);
+    sink->SetExplainHeader(explain);
+    if (having_expr) sink->SetHavingPredicate(std::move(having_expr));
+    return sink;
+  };
+  if (factory_out != nullptr && !graph->state_plan) {
+    *factory_out = [build, group_key_exprs, agg_owners, having](
+                       PipelineContext*, size_t, bool) -> StatusOr<SinkPtr> {
+      return SinkPtr(build(group_key_exprs, agg_owners, having));
+    };
+  }
+  return BuildState(graph, std::move(build), std::move(group_key_exprs),
+                    std::move(agg_owners), std::move(having));
 }
 
 Status AppendAggOrderSortIfNeeded(PipelineGraph* graph, LoweredStream* out,
@@ -2634,7 +2899,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                        .high = high,
                        .rpt = rpt,
                        .consumer = &ins,
-                       .frame = frame};
+                       .frame = frame,
+                       .chain_stages = chain_stages};
 
   if (kind == HighOp::kAlias) {
     const auto& rename = ins.Source();
@@ -3171,11 +3437,38 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     const auto& distinct = *ins.Distinct();
     const string label =
         distinct.KeySlots().empty() ? "Distinct" : "DistinctOn";
+    const Schema distinct_in_schema = out->schema;
     auto sink =
         MakeState<OocDistinctSink>(graph, out->schema, distinct.KeySlots(),
                                    label, distinct.Readers(), distinct.ordered);
-    return HighLowering::BreakWithSink(graph, out, std::move(sink), label,
-                                       ins.schema, false, ins.Completion(id));
+    RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
+                                               label, ins.schema, false,
+                                               ins.Completion(id)));
+    vector<PartitionKeyColumn> in_keys;
+    vector<PartitionKeyColumn> out_keys;
+    if (!graph->state_plan && lower.chain_stages != nullptr &&
+        ins.partition_chain.has_value() && !distinct.ordered &&
+        !distinct.KeySlots().empty() &&
+        TryBuildIdentityChainKeys(*ins.partition_chain, nullptr,
+                                  distinct_in_schema, ins.schema, &in_keys,
+                                  &out_keys)) {
+      lower.chain_stages->push_back(PendingPartitionChainStage{
+          .chain_id = ins.partition_chain->chain_id,
+          .stage_index = ins.partition_chain->stage_index,
+          .stage_id = graph->stages.size() - 1,
+          .input_schema = distinct_in_schema,
+          .in_keys = std::move(in_keys),
+          .out_keys = std::move(out_keys),
+          .working_set_bytes = ins.working_set_bytes,
+          .factory = [distinct_in_schema, keys = distinct.KeySlots(), label,
+                      readers = distinct.Readers()](PipelineContext*, size_t,
+                                                    bool) -> StatusOr<SinkPtr> {
+            return SinkPtr(make_shared<OocDistinctSink>(
+                distinct_in_schema, keys, label, readers, false));
+          },
+      });
+    }
+    return Status::kSuccess;
   }
   if (kind == HighOp::kReduce) {
     const auto reduce = ins.Reduction();
@@ -3266,15 +3559,38 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
           graph->column_flow +=
               "Downgrade: downgrade=StreamAgg:has_finalizers\n";
         }
+        const Schema agg_in_schema = out->schema;
+        vector<PartitionKeyColumn> in_keys;
+        vector<PartitionKeyColumn> out_keys;
+        const bool want_chain =
+            !graph->state_plan && lower.chain_stages != nullptr &&
+            ins.partition_chain.has_value() && !spec.ordered &&
+            !reduce->topk_hint &&
+            TryBuildReduceChainKeys(*ins.partition_chain, spec, input_slots,
+                                    agg_in_schema, raw_schema,
+                                    /*compound=*/true, &in_keys, &out_keys);
+        PipelinePartitionChain::SinkFactory chain_factory;
         auto sink = MakeAggSink(
             graph, ins, out->schema, std::move(group_key_exprs),
-            std::move(agg_owners), raw_schema, std::move(input_slots), true);
-        if (!TryWireGroupJoinFuse(graph, *out, spec, sink)) {
-          TryWireSurrogateDim(graph, *out, spec, sink);
-        }
+            std::move(agg_owners), raw_schema, std::move(input_slots), true,
+            want_chain ? &chain_factory : nullptr);
+        const bool fused = TryWireGroupJoinFuse(graph, *out, spec, sink) ||
+                           TryWireSurrogateDim(graph, *out, spec, sink);
         RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                    ins.label, raw_schema, false,
                                                    ins.Completion(id)));
+        if (want_chain && !fused && chain_factory) {
+          lower.chain_stages->push_back(PendingPartitionChainStage{
+              .chain_id = ins.partition_chain->chain_id,
+              .stage_index = ins.partition_chain->stage_index,
+              .stage_id = graph->stages.size() - 1,
+              .input_schema = agg_in_schema,
+              .in_keys = std::move(in_keys),
+              .out_keys = std::move(out_keys),
+              .working_set_bytes = ins.working_set_bytes,
+              .factory = std::move(chain_factory),
+          });
+        }
         RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, raw_schema));
       }
       if (rewritten_having) {
@@ -3372,16 +3688,39 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         !group_key_exprs.empty()) {
       graph->column_flow += "Downgrade: downgrade=StreamAgg:unsupported_agg\n";
     }
+    const Schema agg_in_schema = out->schema;
+    vector<PartitionKeyColumn> in_keys;
+    vector<PartitionKeyColumn> out_keys;
+    const bool want_chain =
+        !graph->state_plan && lower.chain_stages != nullptr &&
+        ins.partition_chain.has_value() && !spec.ordered &&
+        !reduce->topk_hint &&
+        TryBuildReduceChainKeys(*ins.partition_chain, spec, input_slots,
+                                agg_in_schema, agg_schema,
+                                /*compound=*/false, &in_keys, &out_keys);
+    PipelinePartitionChain::SinkFactory chain_factory;
     auto sink =
         MakeAggSink(graph, ins, out->schema, std::move(group_key_exprs),
-                    std::move(agg_owners), agg_schema, std::move(input_slots));
-    if (!TryWireGroupJoinFuse(graph, *out, spec, sink)) {
-      TryWireSurrogateDim(graph, *out, spec, sink);
-    }
+                    std::move(agg_owners), agg_schema, std::move(input_slots),
+                    false, want_chain ? &chain_factory : nullptr);
+    const bool fused = TryWireGroupJoinFuse(graph, *out, spec, sink) ||
+                       TryWireSurrogateDim(graph, *out, spec, sink);
     const auto label = sink->Describe();
     RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
                                                label, agg_schema, false,
                                                ins.Completion(id)));
+    if (want_chain && !fused && chain_factory) {
+      lower.chain_stages->push_back(PendingPartitionChainStage{
+          .chain_id = ins.partition_chain->chain_id,
+          .stage_index = ins.partition_chain->stage_index,
+          .stage_id = graph->stages.size() - 1,
+          .input_schema = agg_in_schema,
+          .in_keys = std::move(in_keys),
+          .out_keys = std::move(out_keys),
+          .working_set_bytes = ins.working_set_bytes,
+          .factory = std::move(chain_factory),
+      });
+    }
     RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, agg_schema));
     out->schema = agg_schema;
     out->scan_origin = std::move(group_key_origin);
@@ -3815,6 +4154,11 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
   }
   if (kind == HighOp::kWindow) {
     RETURN_IF_FAIL(lower.Input(out, output_slots));
+    const optional<vector<size_t>> in_layout =
+        (output_slots && !output_slots->empty())
+            ? optional<vector<size_t>>(*output_slots)
+            : nullopt;
+    const Schema window_in_schema = out->schema;
     if (output_slots && !output_slots->empty()) {
       for (size_t i = input_schema().ColumnCount();
            i < ins.schema.ColumnCount(); ++i)
@@ -3833,9 +4177,40 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                        (void)state.TryEnableRankingLimit(hint.slot, hint.limit);
                      });
     }
-    return HighLowering::BreakWithSink(graph, out, std::move(sink), "Window",
-                                       window_schema, false,
-                                       ins.Completion(id));
+    RETURN_IF_FAIL(HighLowering::BreakWithSink(graph, out, std::move(sink),
+                                               "Window", window_schema, false,
+                                               ins.Completion(id)));
+    vector<PartitionKeyColumn> in_keys;
+    vector<PartitionKeyColumn> out_keys;
+    if (!graph->state_plan && lower.chain_stages != nullptr &&
+        ins.partition_chain.has_value() && !window.ordered &&
+        TryBuildIdentityChainKeys(
+            *ins.partition_chain, in_layout ? &*in_layout : nullptr,
+            window_in_schema, window_schema, &in_keys, &out_keys)) {
+      lower.chain_stages->push_back(PendingPartitionChainStage{
+          .chain_id = ins.partition_chain->chain_id,
+          .stage_index = ins.partition_chain->stage_index,
+          .stage_id = graph->stages.size() - 1,
+          .input_schema = window_in_schema,
+          .in_keys = std::move(in_keys),
+          .out_keys = std::move(out_keys),
+          .working_set_bytes = ins.working_set_bytes,
+          .factory = [window_in_schema, window_schema, spec = window.spec,
+                      partition_ordered = window.partition_ordered,
+                      ranking_limit = window.ranking_limit](
+                         PipelineContext*, size_t, bool) -> StatusOr<SinkPtr> {
+            auto s = make_shared<OocWindowSink>(
+                window_in_schema, window_schema, spec->outputs, false,
+                spec->spill_capable, spec->budget, partition_ordered);
+            if (ranking_limit) {
+              (void)s->TryEnableRankingLimit(ranking_limit->slot,
+                                             ranking_limit->limit);
+            }
+            return SinkPtr(std::move(s));
+          },
+      });
+    }
+    return Status::kSuccess;
   }
   if (kind == HighOp::kIncrementalSort) {
     RETURN_IF_FAIL(lower.Input(out, output_slots));
@@ -4666,9 +5041,14 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
               sink);
     standalone_sinks.emplace_back(std::move(sink), &edge);
   }
-  const LowerCtx main{ctx,     graph,
-                      high,    query.transfers.empty() ? nullptr : &tracker,
-                      nullptr, frame};
+  vector<PendingPartitionChainStage> chain_stages;
+  const LowerCtx main{ctx,
+                      graph,
+                      high,
+                      query.transfers.empty() ? nullptr : &tracker,
+                      nullptr,
+                      frame,
+                      graph->state_plan ? nullptr : &chain_stages};
   RETURN_IF_FAIL(main.Output(&output));
   if (graph->runtime_facts) {
     graph->runtime_facts->FinishLowering();
@@ -4736,6 +5116,7 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
   PushStage(graph, "Output", std::move(output.source),
             std::move(output.operators), nullptr);
   graph->output_schema = std::move(output.schema);
+  FinalizePartitionChains(graph, chain_stages);
   FinalizeGraphPasses(query.memory, graph);
   // Re-evaluate the scalar grant exception against each new activation.
   // Pure ungrouped scalar aggregates without DISTINCT/collection state hold

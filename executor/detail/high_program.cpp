@@ -2622,7 +2622,12 @@ struct PartitionKeyInfo {
   PartitionKeyInfo info;
   if (n.op == HighOp::kReduce) {
     const auto r = n.Reduction();
-    if (!r || !r->spec || r->spec->groups.empty() || r->spec->outputs.empty())
+    // LambReduceSpec::outputs holds only aggregate outputs; lowered kReduce
+    // schemas lay out [groups[0..ng-1], outputs[0..no-1]] so group key k lives
+    // at output slot k.
+    if (!r || !r->spec || r->spec->groups.empty() ||
+        r->spec->groups.size() + r->spec->outputs.size() !=
+            n.schema.ColumnCount())
       return std::nullopt;
     for (size_t k = 0; k < r->spec->groups.size(); ++k) {
       const auto& expr = r->spec->groups[k].expression;
@@ -2632,25 +2637,10 @@ struct PartitionKeyInfo {
       const auto in_slot =
           high_detail::ResolveColumnExprOffset(in_schema, expr);
       if (!in_slot) return std::nullopt;
-      std::optional<size_t> out_slot;
-      size_t matches = 0;
-      for (size_t out_i = 0; out_i < r->spec->outputs.size(); ++out_i) {
-        const auto& out_expr = r->spec->outputs[out_i].expression;
-        if (!out_expr || out_expr->Type() != TypeTag::kColumnValue ||
-            ContainsParameterSlot(out_expr))
-          continue;
-        const auto resolved =
-            high_detail::ResolveColumnExprOffset(in_schema, out_expr);
-        if (resolved && *resolved == *in_slot) {
-          out_slot = out_i;
-          ++matches;
-        }
-      }
-      if (matches != 1U || !out_slot) return std::nullopt;
       const bool ci =
           r->spec->case_insensitive ||
           CollationOfExpression(expr) == Collation::kCaseInsensitive;
-      if (!push_key(info, *in_slot, *out_slot, ci)) return std::nullopt;
+      if (!push_key(info, *in_slot, k, ci)) return std::nullopt;
     }
     return info;
   }
@@ -2693,6 +2683,72 @@ struct PartitionKeyInfo {
   // Fail closed on kJoin until PipelinePartitionChain models build-side
   // inputs (inputs[1]), left/right key collations, and outer/mark/single
   // left-key output slot identity.
+  return std::nullopt;
+}
+
+struct PartitionChainLink {
+  size_t producer{0};
+  std::vector<size_t> mapped_in_slots;
+};
+
+// Walks backward from blocking node `idx` across zero or more single-user,
+// side-effect-free `kAlias` or pure column-reference `kMap` nodes, translating
+// `in_slots` into the predecessor blocking node's output schema.
+[[nodiscard]] std::optional<PartitionChainLink> FindPartitionChainPrev(
+    std::span<const LambOp> code, size_t idx,
+    const std::function<size_t(size_t)>& user_count,
+    std::span<const size_t> in_slots) {
+  if (idx >= code.size() || code[idx].inputs.empty()) return std::nullopt;
+  std::vector<size_t> slots(in_slots.begin(), in_slots.end());
+  size_t cur = code[idx].inputs[0].producer;
+  while (cur < idx) {
+    if (user_count(cur) != 1U) return std::nullopt;
+    const LambOp& node = code[cur];
+    if (node.shared_cte != 0 || !node.regions.empty() ||
+        node.ContainsParameterSlots()) {
+      return std::nullopt;
+    }
+    if (node.op == HighOp::kAlias && node.inputs.size() == 1U) {
+      const size_t next = node.inputs[0].producer;
+      if (next >= cur ||
+          code[next].schema.ColumnCount() != node.schema.ColumnCount()) {
+        return std::nullopt;
+      }
+      cur = next;
+      continue;
+    }
+    if (node.op == HighOp::kMap && node.inputs.size() == 1U) {
+      const size_t next = node.inputs[0].producer;
+      if (next >= cur) return std::nullopt;
+      const Schema& child_schema = code[next].schema;
+      for (size_t& s : slots) {
+        if (s >= node.columns.size() || s >= node.schema.ColumnCount()) {
+          return std::nullopt;
+        }
+        const Expression& expr = node.columns[s].expression;
+        if (!expr || expr->Type() != TypeTag::kColumnValue ||
+            ContainsParameterSlot(expr)) {
+          return std::nullopt;
+        }
+        const auto resolved =
+            high_detail::ResolveColumnExprOffset(child_schema, expr);
+        if (!resolved || *resolved >= child_schema.ColumnCount()) {
+          return std::nullopt;
+        }
+        const Column& src_col = child_schema.GetColumn(*resolved);
+        const Column& dst_col = node.schema.GetColumn(s);
+        if (src_col.Type() != dst_col.Type() ||
+            src_col.IsUnsigned() != dst_col.IsUnsigned() ||
+            src_col.GetCollation() != dst_col.GetCollation()) {
+          return std::nullopt;
+        }
+        s = *resolved;
+      }
+      cur = next;
+      continue;
+    }
+    return PartitionChainLink{cur, std::move(slots)};
+  }
   return std::nullopt;
 }
 }  // namespace
@@ -2897,24 +2953,27 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         return invalid("duplicate L12 partition chain stage_index");
       entry.second.push_back(pc.stage_index);
       if (pc.stage_index > 0) {
-        const size_t prev_idx = n.inputs[0].producer;
-        const auto& prev = code[prev_idx];
-        const auto prev_info = ExtractPartitionKeys(code, prev_idx);
+        auto count_uses = [&](size_t target) {
+          size_t uses = output.producer == target ? 1U : 0U;
+          for (const auto& consumer : code) {
+            for (const auto& edge : consumer.inputs) {
+              if (edge.producer == target) ++uses;
+            }
+          }
+          return uses;
+        };
+        const auto link =
+            FindPartitionChainPrev(code, i, count_uses, info->in_slots);
+        if (!link) return invalid("L12 partition chain producer invalid");
+        const auto& prev = code[link->producer];
+        const auto prev_info = ExtractPartitionKeys(code, link->producer);
         if (!prev.partition_chain ||
             prev.partition_chain->chain_id != pc.chain_id ||
             prev.partition_chain->chain_length != pc.chain_length ||
             prev.partition_chain->stage_index + 1U != pc.stage_index ||
             !prev_info || !prev_info->spec.CompatibleWith(info->spec) ||
-            prev_info->out_slots != info->in_slots)
+            prev_info->out_slots != link->mapped_in_slots)
           return invalid("invalid L12 partition chain link");
-        size_t prev_uses = output.producer == prev_idx ? 1U : 0U;
-        for (const auto& consumer : code) {
-          for (const auto& edge : consumer.inputs) {
-            if (edge.producer == prev_idx) ++prev_uses;
-          }
-        }
-        if (prev_uses != 1U)
-          return invalid("L12 partition chain producer must have one user");
       }
     }
     if (n.op == HighOp::kReduce) {
@@ -4799,14 +4858,18 @@ void HighProgram::BindPartitionChains() {
 
   std::vector<std::optional<PartitionKeyInfo>> key_info(nodes_.size());
   std::vector<std::vector<size_t>> chains;
+  auto user_count = [&](size_t idx) { return users[idx]; };
   for (size_t i = 0; i < nodes_.size(); ++i) {
     nodes_[i].partition_chain.reset();
     key_info[i] = ExtractPartitionKeys(nodes_, i);
     if (!key_info[i] || nodes_[i].inputs.empty()) continue;
-    const size_t prev = nodes_[i].inputs[0].producer;
-    if (prev >= i || users[prev] != 1 || !key_info[prev]) continue;
+    const auto link =
+        FindPartitionChainPrev(nodes_, i, user_count, key_info[i]->in_slots);
+    if (!link) continue;
+    const size_t prev = link->producer;
+    if (prev >= i || !key_info[prev]) continue;
     if (!key_info[prev]->spec.CompatibleWith(key_info[i]->spec) ||
-        key_info[prev]->out_slots != key_info[i]->in_slots)
+        key_info[prev]->out_slots != link->mapped_in_slots)
       continue;
     if (!nodes_[prev].partition_chain) {
       const auto cid = static_cast<uint32_t>(chains.size());

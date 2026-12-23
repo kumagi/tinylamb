@@ -17795,7 +17795,6 @@ TEST(HighProgramTest, L12PartitionChainBindsVerifiesAndExplains) {
         "r", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
     auto spec = std::make_shared<LambReduceSpec>();
     spec->groups.emplace_back("k", ColumnValueExp("k"));
-    spec->outputs.emplace_back("k", ColumnValueExp("k"));
     spec->outputs.emplace_back(
         "s",
         AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")));
@@ -17910,12 +17909,12 @@ TEST(HighProgramTest, L12PartitionChainBindsVerifiesAndExplains) {
     EXPECT_FALSE(shared_high.Instructions()[1].partition_chain.has_value());
     EXPECT_FALSE(shared_high.Instructions()[2].partition_chain.has_value());
   }
-  // Reordered kReduce outputs [s, k] resolve k at actual slot 1 (never slot 0);
-  // omitted group key k does NOT chain.
+  // Malformed kReduce schemas (groups.size() + outputs.size() != column count)
+  // fail closed, while key-only GROUP BY (empty outputs) chains normally.
   {
-    LambOp reordered;
-    reordered.op = HighOp::kReduce;
-    reordered.schema = Schema(
+    LambOp mismatched;
+    mismatched.op = HighOp::kReduce;
+    mismatched.schema = Schema(
         "rr", {Column("s", ValueType::kInt64), Column("k", ValueType::kInt64)});
     auto rspec = std::make_shared<LambReduceSpec>();
     rspec->groups.emplace_back("k", ColumnValueExp("k"));
@@ -17923,16 +17922,23 @@ TEST(HighProgramTest, L12PartitionChainBindsVerifiesAndExplains) {
         "s",
         AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")));
     rspec->outputs.emplace_back("k", ColumnValueExp("k"));
-    reordered.attrs = std::move(rspec);
-    auto wrong_slot = ImportHigh(
-        values, {reordered, make_distinct(reordered.schema, false, 0)});
-    ASSERT_SUCCESS(wrong_slot.GetStatus());
-    EXPECT_FALSE(wrong_slot.Instructions()[1].partition_chain.has_value());
-    auto right_slot = ImportHigh(
-        values, {reordered, make_distinct(reordered.schema, false, 1)});
-    ASSERT_SUCCESS(right_slot.GetStatus());
-    ASSERT_TRUE(right_slot.Instructions()[1].partition_chain.has_value());
-    EXPECT_TRUE(right_slot.Instructions()[2].partition_chain.has_value());
+    mismatched.attrs = std::move(rspec);
+    auto bad_width = ImportHigh(
+        values, {mismatched, make_distinct(mismatched.schema, false, 1)});
+    ASSERT_SUCCESS(bad_width.GetStatus());
+    EXPECT_FALSE(bad_width.Instructions()[1].partition_chain.has_value());
+
+    LambOp key_only;
+    key_only.op = HighOp::kReduce;
+    key_only.schema = Schema("rk", {Column("k", ValueType::kInt64)});
+    auto kspec = std::make_shared<LambReduceSpec>();
+    kspec->groups.emplace_back("k", ColumnValueExp("k"));
+    key_only.attrs = std::move(kspec);
+    auto key_only_high = ImportHigh(
+        values, {key_only, make_distinct(key_only.schema, false, 0)});
+    ASSERT_SUCCESS(key_only_high.GetStatus());
+    ASSERT_TRUE(key_only_high.Instructions()[1].partition_chain.has_value());
+    EXPECT_TRUE(key_only_high.Instructions()[2].partition_chain.has_value());
 
     LambOp omitted;
     omitted.op = HighOp::kReduce;
@@ -18246,7 +18252,363 @@ TEST(HighProgramTest,
       s2.source = bad_ext.stages[0].output_binding;
       EXPECT_FALSE(bad_ext.Verify().ok());
     }
+    {
+      auto ok_ready = make_graph();
+      ok_ready.stages[0].ready_after = 0;
+      ok_ready.stages[1].ready_after = 1;
+      EXPECT_TRUE(ok_ready.Verify().ok());
+
+      auto bad_ready0 = make_graph();
+      bad_ready0.stages[0].ready_after = 1;
+      EXPECT_FALSE(bad_ready0.Verify().ok());
+
+      auto bad_ready1 = make_graph();
+      bad_ready1.stages[1].ready_after = 2;
+      EXPECT_FALSE(bad_ready1.Verify().ok());
+
+      auto bad_src = make_graph();
+      bad_src.stages[1].source =
+          std::make_shared<RowVectorSource>(std::vector<Row>{});
+      EXPECT_FALSE(bad_src.Verify().ok());
+
+      auto bad_null_src = make_graph();
+      bad_null_src.stages[0].output_binding.reset();
+      bad_null_src.stages[1].source.reset();
+      EXPECT_FALSE(bad_null_src.Verify().ok());
+    }
   }
+}
+
+TEST(HighProgramTest, L12PartitionChainLowersAndActivatesUnderTightGrant) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("high_l12_lower_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+
+  const Schema base(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  std::vector<Row> rows;
+  rows.reserve(600);
+  for (int64_t i = 0; i < 600; ++i) {
+    const Value k = (i % 75 == 0) ? Value() : Value(i % 40);
+    rows.push_back(Row({k, Value(i * 3 - 500)}));
+  }
+  const auto values = std::make_shared<ValuesPlan>(base, rows);
+
+  auto make_window_node = [&](const Schema& in_schema, const char* col_name,
+                              bool asc, const char* order_col = "v") {
+    LambOp w;
+    w.op = HighOp::kWindow;
+    w.schema = in_schema + Schema("w", {Column(col_name, ValueType::kInt64)});
+    auto call = std::make_shared<WindowFunctionCallExpression>();
+    call->function = "ROW_NUMBER";
+    call->partition_by.push_back(ColumnValueExp("k"));
+    call->order_by.push_back(
+        WindowOrderTerm{ColumnValueExp(order_col), asc, std::nullopt});
+    auto spec = std::make_shared<LambWindow::Spec>();
+    spec->outputs.emplace_back(col_name, call);
+    auto& lw = w.attrs.emplace<LambWindow>();
+    lw.spec = std::move(spec);
+    return w;
+  };
+  auto w1 = make_window_node(base, "rn_asc", true);
+  LambOp agg;
+  agg.op = HighOp::kReduce;
+  agg.schema = Schema(
+      "r", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64),
+            Column("max_rn", ValueType::kInt64)});
+  auto rspec = std::make_shared<LambReduceSpec>();
+  rspec->groups.emplace_back("k", ColumnValueExp("k"));
+  rspec->outputs.emplace_back(
+      "s", AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")));
+  rspec->outputs.emplace_back(
+      "max_rn",
+      AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("rn_asc")));
+  agg.attrs = std::move(rspec);
+
+  auto high = ImportHigh(values, {w1, agg});
+  ASSERT_SUCCESS(high.GetStatus());
+  HighQuery query{std::move(high), {}, {}};
+
+  auto sorted_strings = [](const std::vector<Row>& in) {
+    std::vector<std::string> out;
+    out.reserve(in.size());
+    for (const Row& r : in) out.push_back(r.ToString());
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+
+  auto run_with_grant =
+      [&](std::optional<QueryMemoryGrant> grant,
+          std::shared_ptr<PipelinePartitionChain::Telemetry>* tel_out,
+          std::string* explain_out) -> StatusOr<std::vector<Row>> {
+    PipelineGraph g;
+    RETURN_IF_FAIL(PipelineLowering::LowerHigh(query, ctx, &g));
+    RETURN_IF_FAIL(g.Verify());
+    if (g.partition_chains.size() != 1) {
+      return StatusError(StatusCode::kRuntimeError,
+                         "expected 1 lowered L12 partition chain");
+    }
+    const auto& chain = g.partition_chains[0];
+    if (!chain->only_when_constrained || chain->stage_begin != 0 ||
+        chain->stage_end != 2 || chain->key_spec.size() != 1 ||
+        chain->estimated_working_set_bytes == 0) {
+      return StatusError(StatusCode::kRuntimeError,
+                         "unexpected lowered L12 chain metadata");
+    }
+    *tel_out = chain->telemetry;
+    PipelineExecutor exec(&ctx, std::move(g), std::move(grant));
+    DataChunk batch;
+    std::vector<Row> out;
+    while (exec.NextBatch(&batch) > 0) {
+      for (size_t r = 0; r < batch.Size(); ++r) out.push_back(batch.RowAt(r));
+    }
+    RETURN_IF_FAIL(exec.GetStatus());
+    if (explain_out) {
+      *explain_out = exec.ExplainPipeline();
+    }
+    return out;
+  };
+
+  std::shared_ptr<PipelinePartitionChain::Telemetry> generous_tel;
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, generous_grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{64} << 20, size_t{64} << 10));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, baseline,
+      run_with_grant(std::move(generous_grant), &generous_tel, nullptr));
+
+  EXPECT_EQ(generous_tel->partitions_executed.load(), 0U);
+
+  PipelineGraph probe_g;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &probe_g));
+  ASSERT_EQ(probe_g.partition_chains.size(), 1U);
+  const size_t tight_bytes = std::max<size_t>(
+      size_t{16} << 10,
+      probe_g.partition_chains[0]->estimated_working_set_bytes / 2);
+  std::shared_ptr<PipelinePartitionChain::Telemetry> tight_tel;
+  std::string tight_explain;
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, tight_grant,
+      QueryMemoryCoordinator::Global().AcquireGrant(tight_bytes, 0));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, constrained,
+      run_with_grant(std::move(tight_grant), &tight_tel, &tight_explain));
+
+  EXPECT_EQ(sorted_strings(constrained), sorted_strings(baseline));
+  EXPECT_GE(tight_tel->partitions_executed.load(), 1U);
+  EXPECT_EQ(tight_tel->partitions_released.load(),
+            tight_tel->partitions_executed.load());
+  EXPECT_EQ(tight_tel->peak_live_partitions.load(), 1U);
+  EXPECT_NE(tight_explain.find("PartitionWiseChain(stages=[0,2),keys=1"),
+            std::string::npos);
+
+  PipelineGraph empty_g;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(query, ctx, &empty_g));
+  ASSERT_EQ(empty_g.partition_chains.size(), 1U);
+  empty_g.stages[0].source =
+      std::make_shared<RowVectorSource>(std::vector<Row>{});
+  auto forced_empty =
+      std::make_shared<PipelinePartitionChain>(*empty_g.partition_chains[0]);
+  forced_empty->force_spill = true;
+  empty_g.partition_chains[0] = forced_empty;
+  ASSERT_SUCCESS(empty_g.Verify());
+  PipelineExecutor empty_exec(&ctx, std::move(empty_g));
+  DataChunk empty_batch;
+  EXPECT_EQ(empty_exec.NextBatch(&empty_batch), 0U);
+  EXPECT_SUCCESS(empty_exec.GetStatus());
+  EXPECT_EQ(forced_empty->telemetry->partitions_executed.load(), 0U);
+
+  const Schema dbl_base(
+      "td", {Column("k", ValueType::kDouble), Column("v", ValueType::kInt64)});
+  std::vector<Row> dbl_rows = {
+      Row({Value(-0.0), Value(int64_t{10})}),
+      Row({Value(0.0), Value(int64_t{20})}),
+      Row({Value(std::numeric_limits<double>::quiet_NaN()), Value(int64_t{3})}),
+      Row({Value(-std::numeric_limits<double>::quiet_NaN()),
+           Value(int64_t{4})}),
+      Row({Value(), Value(int64_t{7})}),
+      Row({Value(), Value(int64_t{8})}),
+      Row({Value(1.5), Value(int64_t{100})}),
+  };
+  auto dbl_values = std::make_shared<ValuesPlan>(dbl_base, dbl_rows);
+  auto dbl_w = make_window_node(dbl_base, "rn_asc", true);
+  LambOp dbl_agg;
+  dbl_agg.op = HighOp::kReduce;
+  dbl_agg.schema = Schema(
+      "rd", {Column("k", ValueType::kDouble), Column("s", ValueType::kInt64)});
+  auto drspec = std::make_shared<LambReduceSpec>();
+  drspec->groups.emplace_back("k", ColumnValueExp("k"));
+  drspec->outputs.emplace_back(
+      "s", AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")));
+  dbl_agg.attrs = std::move(drspec);
+  auto dbl_high = ImportHigh(dbl_values, {dbl_w, dbl_agg});
+  ASSERT_SUCCESS(dbl_high.GetStatus());
+  HighQuery dbl_q{std::move(dbl_high), {}, {}};
+
+  PipelineGraph dbl_ref_g;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(dbl_q, ctx, &dbl_ref_g));
+  dbl_ref_g.partition_chains.clear();
+  PipelineExecutor dbl_ref_exec(&ctx, std::move(dbl_ref_g));
+  std::vector<Row> dbl_ref;
+  DataChunk dbl_chunk;
+  while (dbl_ref_exec.NextBatch(&dbl_chunk) > 0) {
+    for (size_t r = 0; r < dbl_chunk.Size(); ++r)
+      dbl_ref.push_back(dbl_chunk.RowAt(r));
+  }
+  ASSERT_SUCCESS(dbl_ref_exec.GetStatus());
+
+  PipelineGraph dbl_chain_g;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(dbl_q, ctx, &dbl_chain_g));
+  ASSERT_EQ(dbl_chain_g.partition_chains.size(), 1U);
+  auto forced_dbl = std::make_shared<PipelinePartitionChain>(
+      *dbl_chain_g.partition_chains[0]);
+  forced_dbl->only_when_constrained = false;
+  forced_dbl->force_spill = true;
+  forced_dbl->partition_budget_bytes = 256;
+  dbl_chain_g.partition_chains[0] = forced_dbl;
+  PipelineExecutor dbl_chain_exec(&ctx, std::move(dbl_chain_g));
+  std::vector<Row> dbl_got;
+  while (dbl_chain_exec.NextBatch(&dbl_chunk) > 0) {
+    for (size_t r = 0; r < dbl_chunk.Size(); ++r)
+      dbl_got.push_back(dbl_chunk.RowAt(r));
+  }
+  ASSERT_SUCCESS(dbl_chain_exec.GetStatus());
+
+  EXPECT_EQ(sorted_strings(dbl_got), sorted_strings(dbl_ref));
+  EXPECT_EQ(forced_dbl->telemetry->partitions_released.load(),
+            forced_dbl->telemetry->partitions_executed.load());
+
+  Column ci_col("k", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema ci_base("tci", {ci_col, Column("v", ValueType::kInt64)});
+  auto make_ci = [](const char* s) {
+    Value v{std::string(s)};
+    v.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    return v;
+  };
+  const std::vector<Row> ci_rows = {
+      Row({make_ci("Alpha"), Value(int64_t{1})}),
+      Row({make_ci("alpha"), Value(int64_t{2})}),
+      Row({make_ci("ALPHA"), Value(int64_t{3})}),
+      Row({make_ci("Beta"), Value(int64_t{10})}),
+      Row({make_ci("beta"), Value(int64_t{20})}),
+      Row({Value(), Value(int64_t{5})}),
+  };
+  const auto ci_values = std::make_shared<ValuesPlan>(ci_base, ci_rows);
+  LambOp ci_r;
+  ci_r.op = HighOp::kReduce;
+  ci_r.schema = Schema("rci", {ci_col, Column("s", ValueType::kInt64)});
+  auto ci_rspec = std::make_shared<LambReduceSpec>();
+  ci_rspec->groups.emplace_back("k", ColumnValueExp("k"));
+  ci_rspec->outputs.emplace_back(
+      "s", AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")));
+  ci_rspec->case_insensitive = true;
+  ci_r.attrs = std::move(ci_rspec);
+  auto ci_w = make_window_node(ci_r.schema, "rn", true, "s");
+  LambOp ci_d;
+  ci_d.op = HighOp::kDistinct;
+  ci_d.schema = ci_w.schema;
+  auto& ci_ld = ci_d.attrs.emplace<LambDistinct>();
+  ci_ld.keys = LambDistinct::Slots{0};
+  auto ci_high = ImportHigh(ci_values, {ci_r, ci_w, ci_d});
+  ASSERT_SUCCESS(ci_high.GetStatus());
+  HighQuery ci_q{std::move(ci_high), {}, {}};
+
+  PipelineGraph ci_g;
+  ASSERT_SUCCESS(PipelineLowering::LowerHigh(ci_q, ctx, &ci_g));
+  ASSERT_SUCCESS(ci_g.Verify());
+  ASSERT_EQ(ci_g.partition_chains.size(), 1U);
+  EXPECT_EQ(ci_g.partition_chains[0]->stage_begin, 0U);
+  EXPECT_EQ(ci_g.partition_chains[0]->stage_end, 3U);
+  EXPECT_EQ(ci_g.partition_chains[0]->key_spec[0].collation,
+            Collation::kCaseInsensitive);
+  auto forced_ci =
+      std::make_shared<PipelinePartitionChain>(*ci_g.partition_chains[0]);
+  forced_ci->only_when_constrained = false;
+  forced_ci->force_spill = true;
+  forced_ci->partition_budget_bytes = 256;
+  ci_g.partition_chains[0] = forced_ci;
+  PipelineExecutor ci_exec(&ctx, std::move(ci_g));
+  std::vector<int64_t> ci_sums;
+  DataChunk ci_chunk;
+  while (ci_exec.NextBatch(&ci_chunk) > 0) {
+    for (size_t r = 0; r < ci_chunk.Size(); ++r) {
+      ci_sums.push_back(ci_chunk.RowAt(r)[1].value.int_value);
+    }
+  }
+  ASSERT_SUCCESS(ci_exec.GetStatus());
+  std::sort(ci_sums.begin(), ci_sums.end());
+  EXPECT_EQ(ci_sums, (std::vector<int64_t>{5, 6, 30}));
+
+  PipelineGraph wave_g;
+  wave_g.output_schema = base;
+  wave_g.requested_dop = 2;
+  auto noop_sink = std::make_shared<OocGroupAggSink>(
+      base, std::vector<Expression>{ColumnValueExp("k")},
+      std::vector<Expression>{},
+      Schema("nk", {Column("k", ValueType::kInt64)}));
+  auto& ws0 = wave_g.stages.emplace_back();
+  ws0.id = 0;
+  ws0.ready_after = 0;
+  ws0.source = std::make_shared<RowVectorSource>(std::vector<Row>{});
+  ws0.sink = noop_sink;
+  auto ws1_out = std::make_shared<DeferredPipelineSource>("ws1");
+  auto ws2_out = std::make_shared<DeferredPipelineSource>("ws2");
+  auto& ws1 = wave_g.stages.emplace_back();
+  ws1.id = 1;
+  ws1.ready_after = 0;
+  ws1.source = std::make_shared<RowVectorSource>(rows);
+  ws1.output_binding = ws1_out;
+  auto& ws2 = wave_g.stages.emplace_back();
+  ws2.id = 2;
+  ws2.ready_after = 2;
+  ws2.source = ws1_out;
+  ws2.output_binding = ws2_out;
+  auto& ws3 = wave_g.stages.emplace_back();
+  ws3.id = 3;
+  ws3.source = ws2_out;
+  auto wave_tel = std::make_shared<PipelinePartitionChain::Telemetry>();
+  auto wave_chain = std::make_shared<PipelinePartitionChain>();
+  wave_chain->stage_begin = 1;
+  wave_chain->stage_end = 3;
+  wave_chain->input_schema = base;
+  wave_chain->key_spec = {
+      PartitionKeyColumn{0, ValueType::kInt64, false, Collation::kNone}};
+  wave_chain->partition_budget_bytes = 2048;
+  wave_chain->force_spill = true;
+  wave_chain->telemetry = wave_tel;
+  const Schema agg_sc(
+      "wa", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  wave_chain->stage_sinks = {
+      [&](PipelineContext*, size_t,
+          bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+        return std::shared_ptr<PipelineSink>(std::make_shared<OocGroupAggSink>(
+            base, std::vector<Expression>{ColumnValueExp("k")},
+            std::vector<Expression>{AggregateExpressionExp(
+                AggregationType::kSum, ColumnValueExp("v"))},
+            agg_sc));
+      },
+      [&](PipelineContext*, size_t,
+          bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+        return std::shared_ptr<PipelineSink>(std::make_shared<OocGroupAggSink>(
+            agg_sc, std::vector<Expression>{ColumnValueExp("k")},
+            std::vector<Expression>{AggregateExpressionExp(
+                AggregationType::kSum, ColumnValueExp("s"))},
+            agg_sc));
+      },
+  };
+  wave_g.partition_chains.push_back(wave_chain);
+  ASSERT_SUCCESS(wave_g.Verify());
+  PipelineExecutor wave_exec(&ctx, std::move(wave_g));
+  size_t wave_rows = 0;
+  DataChunk wave_chunk;
+  while (wave_exec.NextBatch(&wave_chunk) > 0) wave_rows += wave_chunk.Size();
+  ASSERT_SUCCESS(wave_exec.GetStatus());
+  EXPECT_EQ(wave_rows, 41U);
+  EXPECT_GE(wave_tel->partitions_executed.load(), 2U);
+  EXPECT_EQ(wave_tel->partitions_released.load(),
+            wave_tel->partitions_executed.load());
 }
 
 TEST(HighProgramTest, LimitZeroAndOffsetOnlyPreserveSemantics) {

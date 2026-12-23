@@ -518,8 +518,6 @@ class Finding:
 #   0 = Phase 0 (G0), 1 = Phase 1 (G1), 2 = Phase 2 (G2),
 #   3 = Phase 3 (G3), 4 = Phase 4 (G4, target 0 remaining).
 DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
-    # --- Wave F targeted hooks ---
-    ("executor/detail/pipeline/pipeline_ir.hpp", "PipelineGraph::partition_chains", "never_written"): AllowEntry(4, "wire", "4-J L12 PartitionWiseStageChain producer in pipeline_lowering"),
     # --- executor/detail/cost_model.hpp ---
     ("executor/detail/cost_model.hpp", "PlanCost::net_io", "unused_field"): AllowEntry(4, "wire", "4-C/5-4 distributed cost model (wire or drop by G4)"),
     ("executor/detail/cost_model.hpp", "Weights::network_byte_factor", "unused_field"): AllowEntry(4, "wire", "4-C/5-4 distributed cost model (wire or drop by G4)"),

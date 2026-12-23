@@ -1096,6 +1096,12 @@ struct PipelinePartitionChain {
   size_t partition_budget_bytes{0};
   uint32_t max_depth{8};
   bool force_spill{false};
+  // When true, execute partition-wise only under memory pressure (estimated
+  // working set exceeds the operator budget, or spill is already requested),
+  // avoiding extra partitioning/materialization on small or parallel in-memory
+  // queries.
+  bool only_when_constrained{false};
+  size_t estimated_working_set_bytes{0};
 
   using SinkFactory = std::function<StatusOr<std::shared_ptr<PipelineSink>>(
       PipelineContext* ctx, size_t partition_id, bool skew_fallback)>;
