@@ -224,22 +224,48 @@ class FrontierBenchTest(unittest.TestCase):
         "name": "mv_spjg",
         "gate": "G5",
         "status": "ok",
+        "is_mv_lifecycle": True,
         "marker_fired": False,
         "unsupported_features": ["REFRESH MATERIALIZED VIEW"],
         "refresh_status": "unsupported",
         "mv": {
+            "mv_rollup_ok": True,
+            "stale_leak": False,
             "stale_used_mv": False,
             "refresh_status": "unsupported",
             "post_refresh_marker_fired": None,
             "mv_rollup_rewritten": False,
+            "drop_status": "ok",
         },
         "exec_ms_median": 2.0,
+    }
+    g5_mv_missing = {
+        "name": "mv_spjg",
+        "gate": "G5",
+        "status": "ok",
+        "is_mv_lifecycle": True,
+        "marker_fired": True,
+        "exec_ms_median": 2.0,
+    }
+    g5_mv_bad_lifecycle = {
+        **g5_mv_missing,
+        "mv": {
+            "mv_rollup_ok": False,
+            "stale_leak": True,
+            "stale_used_mv": None,
+            "refresh_status": "ok",
+            "post_refresh_marker_fired": True,
+            "mv_rollup_rewritten": True,
+            "drop_status": "error",
+        },
     }
 
     f_none, summary = fb.evaluate_gate([g4_ok, g5_mv_unsup])
     f_g4, _ = fb.evaluate_gate([g4_ok, g5_mv_unsup], gate="G4")
     f_req, _ = fb.evaluate_gate([g4_ok, g5_mv_unsup], require_supported=True)
     f_g5, _ = fb.evaluate_gate([g4_ok, g5_mv_unsup], gate="G5")
+    f_g5_mv_miss, _ = fb.evaluate_gate([g5_mv_missing], gate="G5")
+    f_g5_mv_bad, _ = fb.evaluate_gate([g5_mv_bad_lifecycle], gate="G5")
     f_g4_only_g5, _ = fb.evaluate_gate([g5_mv_unsup], gate="G4")
     g5_uncompacted = {
         "name": "parachute_fk",
@@ -257,6 +283,10 @@ class FrontierBenchTest(unittest.TestCase):
     self.assertEqual(f_g4, [])
     self.assertEqual(len(f_req), 1)
     self.assertGreaterEqual(len(f_g5), 2)
+    self.assertTrue(any("missing MV lifecycle" in m for m in f_g5_mv_miss))
+    self.assertTrue(any("mv_rollup_ok" in m for m in f_g5_mv_bad))
+    self.assertTrue(any("stale MV" in m for m in f_g5_mv_bad))
+    self.assertTrue(any("drop_status" in m for m in f_g5_mv_bad))
     self.assertTrue(any("0 cases applicable to G4" in m for m in f_g4_only_g5))
     self.assertTrue(any("TLCS compaction" in m for m in f_g5_uncomp))
 

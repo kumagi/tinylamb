@@ -42,7 +42,11 @@ per-query process startup.
 
 Note: `marker_pattern` / `forbid_pattern` encode the expected Phase 4/5
 `EXPLAIN ANALYZE` tokens and are intended to be tightened in lockstep when each
-`4-C` / `5-*` slice lands.
+`4-C` / `5-*` slice lands. For Phase 5 (`--gate G5`), this suite covers the
+6 CLI-executable families (7 cases; `mv_spjg` reopens across separate processes
+to exercise WAL-replay crash-recovery durability after `INSERT` and `REFRESH`).
+The 7th Phase 5 area (`5-4` `plan/distribution.cpp` planner) is gated by
+`ctest` because `cloud/flock` gRPC runtime requires Thunder.
 """
 
 from __future__ import annotations
@@ -1752,6 +1756,7 @@ def run_suite(
           "compacted": compacted,
           "require_spill": case.require_spill,
           "compare_sync_env": case.compare_sync_env,
+          "is_mv_lifecycle": case.is_mv_lifecycle,
           "status": "error",
           "error": None,
           "mismatch": None,
@@ -2198,9 +2203,19 @@ def evaluate_gate(
                 f" TINYLAMB_JIT_SYNC=1 at {gate} (got {s_sub})"
             )
     mv = r.get("mv")
-    if isinstance(mv, dict):
-      if mv.get("stale_used_mv"):
-        failures.append(f"{name}: stale MV referenced in post-INSERT plan")
+    if r.get("is_mv_lifecycle") and not isinstance(mv, dict):
+      failures.append(f"{name}: missing MV lifecycle telemetry at {gate}")
+    elif isinstance(mv, dict):
+      if mv.get("mv_rollup_ok") is not True:
+        failures.append(
+            f"{name}: mv_rollup_ok={mv.get('mv_rollup_ok')!r} != True"
+        )
+      if mv.get("stale_leak") or mv.get("stale_used_mv") is not False:
+        failures.append(
+            f"{name}: stale MV referenced or unverified in post-INSERT plan "
+            f"(stale_leak={mv.get('stale_leak')!r}, "
+            f"stale_used_mv={mv.get('stale_used_mv')!r})"
+        )
       if mv.get("refresh_status") != "ok":
         if "REFRESH MATERIALIZED VIEW" not in unsup:
           failures.append(
@@ -2210,6 +2225,10 @@ def evaluate_gate(
         failures.append(f"{name}: MV rewrite did not re-fire after REFRESH")
       if not mv.get("mv_rollup_rewritten"):
         failures.append(f"{name}: MV rollup rewrite did not fire")
+      if mv.get("drop_status") != "ok":
+        failures.append(
+            f"{name}: drop_status={mv.get('drop_status')!r} != 'ok'"
+        )
 
   if gate_num is not None:
     gated_count = sum(
