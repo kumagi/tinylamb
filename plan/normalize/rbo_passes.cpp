@@ -2528,10 +2528,73 @@ Expr TranslateConsumerExprToProducer(const Memo& m, const Expr& expr,
   return ok ? translated : nullptr;
 }
 
+// Folds pure, column-free, parameter-free scalar subexpressions on the sides
+// of a comparison (e.g. `DATE '2000-08-26' + INTERVAL 30 day` or `1999 + 1` in
+// OptimizeLogical) when TryEvaluate succeeds without error so
+// SafePlannerExpression and scan-range extraction see a plain constant.
+Expr FoldPureConstCmpOperands(const Expr& expr) {  // NOLINT(misc-no-recursion)
+  if (!expr) {
+    return expr;
+  }
+  if (expr->Type() != TT::kBinaryExp) {
+    return expr;
+  }
+  const auto& bin = expr->AsBinaryExpression();
+  const BO op = bin.Op();
+  if (op == BO::kAnd) {
+    const Expr nl = FoldPureConstCmpOperands(bin.Left());
+    const Expr nr = FoldPureConstCmpOperands(bin.Right());
+    return (nl.get() == bin.Left().get() && nr.get() == bin.Right().get())
+               ? expr
+               : BinaryExpressionExp(nl, op, nr);
+  }
+  if (!rd::OneOf(op, BO::kEquals, BO::kNotEquals, BO::kLessThan,
+                 BO::kLessThanEquals, BO::kGreaterThan, BO::kGreaterThanEquals,
+                 BO::kIsDistinctFrom, BO::kIsNotDistinctFrom)) {
+    return expr;
+  }
+  auto fold_side = [](const Expr& side) -> Expr {
+    if (!side || side->Type() == TT::kConstantValue ||
+        side->Type() == TT::kColumnValue ||
+        !rd::OneOf(side->Type(), TT::kBinaryExp, TT::kCastExp, TT::kUnaryExp)) {
+      return side;
+    }
+    if (!side->TouchedColumns().empty() || ContainsParameterSlot(side)) {
+      return side;
+    }
+    const EffectSummary eff = SummarizeEffects(side);
+    if (eff.volatility != Volatility::kImmutable || eff.has_query ||
+        eff.has_aggregate || eff.has_window || eff.has_lambda ||
+        eff.has_param_slot) {
+      return side;
+    }
+    const StatusOr<Value> ev = side->TryEvaluate(Row{}, Schema{});
+    if (!ev.HasValue()) {
+      return side;
+    }
+    const Value& v = ev.Value();
+    if (!v.IsNull() && !rd::OneOf(v.type, VT::kInt64, VT::kDouble, VT::kNumeric,
+                                  VT::kDate, VT::kTimestamp, VT::kDatetime,
+                                  VT::kTime, VT::kVarChar, VT::kBytes)) {
+      return side;
+    }
+    return ConstantValueExp(v);
+  };
+  const Expr nl = fold_side(bin.Left());
+  const Expr nr = fold_side(bin.Right());
+  return (nl.get() == bin.Left().get() && nr.get() == bin.Right().get())
+             ? expr
+             : BinaryExpressionExp(nl, op, nr);
+}
+
 bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
   if (!node || node->expr.operation != LO::kSelection ||
       node->kids.size() != 1 || !rd::HasPred(node->expr)) {
     return false;
+  }
+  const Expr folded_pred = FoldPureConstCmpOperands(*node->expr.predicate);
+  if (folded_pred.get() != node->expr.predicate->get()) {
+    node->expr.predicate = folded_pred;
   }
   const Expr pred = *node->expr.predicate;
   const bool bl = node->branch_local;
@@ -2835,6 +2898,73 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
     setop->is_base_group = false;
     PropagateFlags(*setop, bl, node->sample_barrier);
     node = std::move(setop);
+    return true;
+  }
+
+  // push_filter_through_inner_join: when PushFilterToScanRec cannot flatten an
+  // inner kJoin because a descendant blocks scan pushdown (e.g., kOuterJoin in
+  // TPC-DS q49/q80), push safe single-side conjuncts below the join so they
+  // reach base scans and let OuterJoinReduceRec demote outer joins on
+  // null-rejecting predicates.
+  if (cop == LO::kJoin && child.expr.join_type == 0 && child.kids.size() == 2 &&
+      !child.sample_barrier && SubtreeBlocksScanPush(child) &&
+      node->expr.target_list.empty() &&
+      node->expr.output_schema.ColumnCount() == 0 &&
+      (!child.expr.demand_guard || !*child.expr.demand_guard)) {
+    if (!rd::SafePlannerExpression(m, pred) ||
+        (rd::HasPred(child.expr) &&
+         !rd::SafePlannerExpression(m, *child.expr.predicate))) {
+      return false;
+    }
+    const StrSet lset = rd::RelSet(child.kids[0]->relations);
+    const StrSet rset = rd::RelSet(child.kids[1]->relations);
+    const bool disjoint =
+        !lset.empty() && !rset.empty() &&
+        rg::none_of(lset, [&](const Str& r) { return rset.contains(r); });
+    if (!disjoint) {
+      return false;
+    }
+    std::vector<Expr> lpush, rpush, jpred, rem;
+    for (const Expr& raw : SplitConjuncts(pred)) {
+      if (!raw) {
+        continue;
+      }
+      const Expr c = QualifyConjunct(m, child.relations, raw);
+      if (!c) {
+        rem.push_back(raw);
+        continue;
+      }
+      ClassifyInnerJoinConjuncts(c, lset, rset, &lpush, &rpush, &jpred, &rem);
+    }
+    if (lpush.empty() && rpush.empty() && jpred.empty()) {
+      return false;
+    }
+    if (!lpush.empty()) {
+      child.kids[0] =
+          MakeSelNode(std::move(child.kids[0]), CombineConjuncts(lpush),
+                      "inner-join-filter:", bl);
+    }
+    if (!rpush.empty()) {
+      child.kids[1] =
+          MakeSelNode(std::move(child.kids[1]), CombineConjuncts(rpush),
+                      "inner-join-filter:", bl);
+    }
+    if (!jpred.empty()) {
+      if (rd::HasPred(child.expr)) {
+        jpred.insert(jpred.begin(), *child.expr.predicate);
+      }
+      child.expr.predicate = CombineConjuncts(jpred);
+    }
+    child.is_base_group = false;
+    child.tag_hint = "inner-join-filtered:";
+    if (rem.empty()) {
+      const bool sb = node->sample_barrier;
+      node = std::move(node->kids[0]);
+      PropagateFlags(*node, bl, sb);
+    } else {
+      node->expr.predicate = CombineConjuncts(rem);
+      node->is_base_group = false;
+    }
     return true;
   }
 

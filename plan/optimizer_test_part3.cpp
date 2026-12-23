@@ -8908,4 +8908,122 @@ TEST_F(OptimizerTest, OptimizeLogicalFactorsCommonAndFromOrWithSchema) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST_F(OptimizerTest, PushFilterThroughInnerJoinOverOuterJoinDemotesAndPushes) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, ta,
+        rs_->CreateTable(setup,
+                         Schema("pij_a", {Column("k", ValueType::kInt64),
+                                          Column("v", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tb,
+        rs_->CreateTable(setup,
+                         Schema("pij_b", {Column("k", ValueType::kInt64),
+                                          Column("v", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tc,
+        rs_->CreateTable(setup,
+                         Schema("pij_c", {Column("k", ValueType::kInt64),
+                                          Column("w", ValueType::kInt64),
+                                          Column("d", ValueType::kDate)})));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          ta.Insert(setup.txn_, Row({Value(i), Value(i)})).GetStatus());
+      if (i % 2 == 0) {
+        ASSERT_SUCCESS(
+            tb.Insert(setup.txn_, Row({Value(i), Value(i)})).GetStatus());
+      }
+      ASSERT_SUCCESS(
+          tc.Insert(setup.txn_, Row({Value(i), Value(i % 5),
+                                     Value::DateFromDays(11190 + i)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "pij_a"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "pij_b"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "pij_c"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  auto eq = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BinaryOperation::kEquals,
+                               std::move(b));
+  };
+  auto gt = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BinaryOperation::kGreaterThan,
+                               std::move(b));
+  };
+  auto land = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BinaryOperation::kAnd,
+                               std::move(b));
+  };
+  auto make_scan = [](std::string rel) {
+    return normalize::MakeLogicalNode(
+        cascades::LogicalExpression{.operation =
+                                        cascades::LogicalOperator::kScan},
+        {}, {std::move(rel)});
+  };
+  std::vector<std::unique_ptr<normalize::LogicalNode>> oj_kids;
+  oj_kids.push_back(make_scan("pij_a"));
+  oj_kids.push_back(make_scan("pij_b"));
+  auto oj = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kOuterJoin,
+          .predicate = eq(ColumnValueExp(ColumnName("pij_a", "k")),
+                          ColumnValueExp(ColumnName("pij_b", "k"))),
+          .join_type = 0},
+      std::move(oj_kids), {"pij_a", "pij_b"});
+  std::vector<std::unique_ptr<normalize::LogicalNode>> ij_kids;
+  ij_kids.push_back(std::move(oj));
+  ij_kids.push_back(make_scan("pij_c"));
+  auto ij = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kJoin,
+          .predicate = eq(ColumnValueExp(ColumnName("pij_a", "k")),
+                          ColumnValueExp(ColumnName("pij_c", "k"))),
+          .join_type = 0},
+      std::move(ij_kids), {"pij_a", "pij_b", "pij_c"});
+  ASSIGN_OR_ASSERT_FAIL(IntervalValue, iv30,
+                        IntervalValue::TryFromInteger(30, "day"));
+  Expression top_pred =
+      land(land(gt(ColumnValueExp(ColumnName("pij_b", "v")),
+                   ConstantValueExp(Value(int64_t{5}))),
+                eq(ColumnValueExp(ColumnName("pij_c", "w")),
+                   ConstantValueExp(Value(int64_t{2})))),
+           BinaryExpressionExp(
+               ColumnValueExp(ColumnName("pij_c", "d")),
+               BinaryOperation::kLessThanEquals,
+               BinaryExpressionExp(ConstantValueExp(Value::DateFromDays(11195)),
+                                   BinaryOperation::kAdd,
+                                   ConstantValueExp(Value::Interval(iv30)))));
+  auto sel = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kSelection,
+          .predicate = std::move(top_pred)},
+      std::move(ij));
+  LogicalQuery lq;
+  lq.tree.root = std::move(sel);
+  lq.base_tables = {{"pij_a", "pij_a"}, {"pij_b", "pij_b"}, {"pij_c", "pij_c"}};
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                        Optimizer::OptimizeLogical(std::move(lq), ctx));
+  std::ostringstream dump;
+  res.plan->Dump(dump, 0);
+  const std::string s = dump.str();
+  EXPECT_EQ(s.find("Left Join"), std::string::npos) << s;
+  EXPECT_EQ(s.find("LeftOuter"), std::string::npos) << s;
+  EXPECT_NE(s.find("pij_c.w = 2"), std::string::npos) << s;
+  EXPECT_NE(s.find("pij_c.d <= 2000-09-25"), std::string::npos) << s;
+  EXPECT_NE(s.find("pij_b.v > 5"), std::string::npos) << s;
+  EXPECT_EQ(s.find("INTERVAL"), std::string::npos) << s;
+  EXPECT_EQ(s.find("((pij_b.v > 5) AND (pij_c.w = 2))"), std::string::npos)
+      << s;
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb
