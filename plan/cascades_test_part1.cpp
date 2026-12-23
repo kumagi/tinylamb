@@ -317,6 +317,276 @@ TEST(CascadesTest, DistributedGatherAndReplicationAreDistinctMemoRequirements) {
   EXPECT_FALSE(OptimizeDistributedJoin(job).HasValue());
 }
 
+TEST(CascadesTest, DistributedSupportsCompositeCyclicNonInnerAndReplicated) {
+  // 1. Composite keys + K14 HashSpec (permutation-invariant signature).
+  DistributedStage comp;
+  comp.ranks = 4;
+  comp.inputs = {{"a", "k1", Distribution::kPartitioned, 10000, 16, 144},
+                 {"b", "k1", Distribution::kPartitioned, 10000, 16, 144}};
+  comp.edges = {{0, 1, "k1", "k1", 1000, 1000, 0, {"k2"}, {"k2"}}};
+  auto comp_res = OptimizeDistributedTree(comp);
+  ASSERT_TRUE(comp_res.HasValue());
+  const auto& cs = comp_res.Value().steps.front().exchange;
+  EXPECT_EQ(cs.rule, "shuffle");
+  EXPECT_TRUE(cs.hash_spec.signature != 0);
+  EXPECT_EQ(cs.hash_spec.radix_bits, HashSpec::kRadixBits);
+  EXPECT_EQ(cs.hash_spec.PartitionForHash(0xABCD000000000000ULL),
+            HashSpec::Radix(0xABCD000000000000ULL, HashSpec::kRadixBits) %
+                comp.partition_count);
+
+  DistributedStage comp_perm = comp;
+  comp_perm.edges = {{0, 1, "k2", "k2", 1000, 1000, 0, {"k1"}, {"k1"}}};
+  auto comp_perm_res = OptimizeDistributedTree(comp_perm);
+  ASSERT_TRUE(comp_perm_res.HasValue());
+  EXPECT_TRUE(cs.hash_spec.CompatibleWith(
+      comp_perm_res.Value().steps.front().exchange.hash_spec));
+
+  // 2. Cyclic triangle (3 tables, 3 edges) covers all 3 edges across 2 cuts.
+  DistributedStage tri;
+  tri.ranks = 4;
+  tri.inputs = {{"a", "x", Distribution::kPartitioned, 10000, 8, 136},
+                {"b", "x", Distribution::kPartitioned, 10000, 8, 136},
+                {"c", "y", Distribution::kPartitioned, 10000, 8, 136}};
+  tri.edges = {{0, 1, "x", "x", 1000, 1000},
+               {1, 2, "y", "y", 1000, 1000},
+               {0, 2, "z", "z", 1000, 1000}};
+  auto tri_res = OptimizeDistributedTree(tri);
+  ASSERT_TRUE(tri_res.HasValue());
+  size_t tri_covered = 0;
+  for (const auto& st : tri_res.Value().steps) {
+    tri_covered += 1 + st.extra_edges.size();
+  }
+  EXPECT_EQ(tri_covered, 3U);
+
+  // 3. Non-inner join placement restrictions.
+  DistributedStage lo;
+  lo.ranks = 4;
+  lo.broadcast_budget = 1U << 20;
+  lo.inputs = {{"small_l", "k", Distribution::kPartitioned, 100, 8, 136},
+               {"big_r", "k", Distribution::kPartitioned, 100000, 8, 136}};
+  lo.edges = {{0, 1, "k", "k", 100, 10000, 0, {}, {}, JoinKind::kLeftOuter}};
+  auto lo_res = OptimizeDistributedJoin(lo);
+  ASSERT_TRUE(lo_res.HasValue());
+  EXPECT_NE(lo_res.Value().motion[0], Motion::kBroadcast);
+  EXPECT_EQ(lo_res.Value().kind, JoinKind::kLeftOuter);
+
+  DistributedStage ro = lo;
+  std::swap(ro.inputs[0], ro.inputs[1]);
+  ro.edges = {{0, 1, "k", "k", 10000, 100, 0, {}, {}, JoinKind::kRightOuter}};
+  auto ro_res = OptimizeDistributedJoin(ro);
+  ASSERT_TRUE(ro_res.HasValue());
+  EXPECT_NE(ro_res.Value().motion[1], Motion::kBroadcast);
+
+  DistributedStage fo = lo;
+  fo.broadcast_budget = 10000;
+  fo.inputs[1].rows = 1000;
+  fo.edges = {{0, 1, "k", "k", 100, 1000, 0, {}, {}, JoinKind::kFullOuter}};
+  auto fo_res = OptimizeDistributedJoin(fo);
+  ASSERT_TRUE(fo_res.HasValue());
+  EXPECT_FALSE((fo_res.Value().motion[0] == Motion::kBroadcast) ^
+               (fo_res.Value().motion[1] == Motion::kBroadcast));
+
+  DistributedStage semi = lo;
+  semi.edges = {{0, 1, "k", "k", 100, 10000, 0, {}, {}, JoinKind::kSemi}};
+  auto semi_res = OptimizeDistributedJoin(semi);
+  ASSERT_TRUE(semi_res.HasValue());
+  EXPECT_NE(semi_res.Value().motion[0], Motion::kBroadcast);
+
+  DistributedStage xjoin;
+  xjoin.ranks = 4;
+  xjoin.broadcast_budget = 1U << 20;
+  xjoin.inputs = {{"a", "k", Distribution::kPartitioned, 1000, 8, 136},
+                  {"b", "k", Distribution::kPartitioned, 10, 8, 136}};
+  xjoin.edges = {{0, 1, "", "", 0, 0, 0, {}, {}, JoinKind::kInner}};
+  auto x_res = OptimizeDistributedJoin(xjoin);
+  ASSERT_TRUE(x_res.HasValue());
+  EXPECT_NE(x_res.Value().rule, "shuffle");
+
+  // 4. Replicated x Replicated stays local with 0 network bytes.
+  DistributedStage rr;
+  rr.ranks = 4;
+  rr.inputs = {{"r1", "k", Distribution::kReplicated, 500, 8, 136},
+               {"r2", "k", Distribution::kReplicated, 500, 8, 136}};
+  rr.edges = {{0, 1, "k", "k", 500, 500, 0, {}, {}, JoinKind::kFullOuter}};
+  auto rr_res = OptimizeDistributedJoin(rr);
+  ASSERT_TRUE(rr_res.HasValue());
+  EXPECT_EQ(rr_res.Value().output, Distribution::kReplicated);
+  EXPECT_DOUBLE_EQ(rr_res.Value().network_bytes, 0.0);
+  EXPECT_EQ(rr_res.Value().motion[0], Motion::kLocal);
+  EXPECT_EQ(rr_res.Value().motion[1], Motion::kLocal);
+}
+
+TEST(CascadesTest, DistributedNetworkByteFactorAndMainMemoAndOver64Tables) {
+  // 1. network_byte_factor scales byte cost while keeping raw bytes unscaled.
+  DistributedStage s;
+  s.ranks = 4;
+  s.inputs = {{"a", "k", Distribution::kPartitioned, 10000, 8, 136},
+              {"b", "k", Distribution::kPartitioned, 10000, 8, 136}};
+  auto f1 = OptimizeDistributedJoin(s);
+  s.network_byte_factor = 4.0;
+  auto f4 = OptimizeDistributedJoin(s);
+  ASSERT_TRUE(f1.HasValue());
+  ASSERT_TRUE(f4.HasValue());
+  EXPECT_DOUBLE_EQ(f1.Value().network_bytes, f4.Value().network_bytes);
+  EXPECT_GT(f4.Value().cost, f1.Value().cost);
+  s.network_byte_factor = -1.0;
+  EXPECT_FALSE(OptimizeDistributedJoin(s).HasValue());
+
+  // 2. Main-Memo integration via OptimizeDistributedInMemo.
+  Memo memo;
+  auto eq = BinaryExpressionExp(ColumnValueExp(ColumnName("a", "k")),
+                                BinaryOperation::kEquals,
+                                ColumnValueExp(ColumnName("b", "k")));
+  ASSIGN_OR_ASSERT_FAIL(GroupId, root,
+                        memo.TryBuild({"a", "b"}, {{eq, {"a", "b"}}}));
+  DistributedStage in_memo;
+  in_memo.ranks = 4;
+  in_memo.inputs = {{"a", "k", Distribution::kHash, 5000, 8, 136},
+                    {"b", "k", Distribution::kHash, 5000, 8, 136}};
+  in_memo.edges = {{0, 1, "k", "k", 1000, 1000}};
+  auto im_res = OptimizeDistributedInMemo(std::move(memo), root, in_memo, {});
+  ASSERT_TRUE(im_res.HasValue());
+  EXPECT_EQ(im_res.Value().steps.size(), 1U);
+  EXPECT_EQ(im_res.Value().steps.front().exchange.rule, "colocated");
+
+  // 3. >64 tables (no 64-table cap).
+  constexpr size_t kTables = 70;
+  DistributedStage large;
+  large.ranks = 4;
+  large.inputs.reserve(kTables);
+  large.edges.reserve(kTables - 1);
+  for (size_t i = 0; i < kTables; ++i) {
+    large.inputs.push_back(
+        {"t" + std::to_string(i), "k", Distribution::kHash, 1000, 8, 136});
+    if (i > 0) {
+      large.edges.push_back({i - 1, i, "k", "k", 100, 100});
+    }
+  }
+  auto large_res = OptimizeDistributedTree(large);
+  ASSERT_TRUE(large_res.HasValue());
+  EXPECT_EQ(large_res.Value().steps.size(), kTables - 1);
+
+  // 4. Empty extra keys rejected.
+  DistributedStage bad_comp;
+  bad_comp.ranks = 4;
+  bad_comp.inputs = {{"a", "k1", Distribution::kPartitioned, 100, 8, 136},
+                     {"b", "k1", Distribution::kPartitioned, 100, 8, 136}};
+  bad_comp.edges = {{0, 1, "k1", "k1", 10, 10, 0, {""}, {"k2"}}};
+  EXPECT_FALSE(OptimizeDistributedTree(bad_comp).HasValue());
+  bad_comp.edges = {{0, 1, "", "", 0, 0, 0, {"k2"}, {"k2"}}};
+  EXPECT_FALSE(OptimizeDistributedTree(bad_comp).HasValue());
+
+  // 5. OptimizeDistributedInMemo handles canonical non-inner LogicalOperators
+  //    (kOuterJoin, kSemiJoin, kCrossJoin) and commuted LEFT OUTER cuts.
+  {
+    Memo om;
+    ASSERT_TRUE(om.RegisterBaseRelation("l"));
+    ASSERT_TRUE(om.RegisterBaseRelation("r"));
+    ASSIGN_OR_ASSERT_FAIL(GroupId, lg, om.TryEnsureGroup({"l"}));
+    ASSIGN_OR_ASSERT_FAIL(GroupId, rg, om.TryEnsureGroup({"r"}));
+    GroupId jg = om.EnsureDerivedGroup({"l", "r"}, "outer");
+    auto pred = BinaryExpressionExp(ColumnValueExp(ColumnName("l", "k")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("r", "k")));
+    ASSERT_TRUE(
+        om.TryAddExpression(
+              jg, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                                    .children = {lg, rg},
+                                    .predicate = pred,
+                                    .join_type = 0})
+            .Value());
+    DistributedStage os;
+    os.ranks = 4;
+    os.inputs = {{"l", "k", Distribution::kPartitioned, 10000, 8, 136},
+                 {"r", "k", Distribution::kPartitioned, 100, 8, 136}};
+    os.edges = {{0, 1, "k", "k", 1000, 100, 0, {}, {}, JoinKind::kLeftOuter}};
+    auto ores = OptimizeDistributedInMemo(std::move(om), jg, os, {});
+    ASSERT_TRUE(ores.HasValue());
+    EXPECT_EQ(ores.Value().steps.front().exchange.kind, JoinKind::kLeftOuter);
+    EXPECT_NE(ores.Value().steps.front().exchange.motion[0],
+              Motion::kBroadcast);
+  }
+  {
+    // Commuted LEFT OUTER cut (children in Memo ordered (r, l), edge is l->r).
+    Memo cm;
+    ASSERT_TRUE(cm.RegisterBaseRelation("l"));
+    ASSERT_TRUE(cm.RegisterBaseRelation("r"));
+    ASSIGN_OR_ASSERT_FAIL(GroupId, lg, cm.TryEnsureGroup({"l"}));
+    ASSIGN_OR_ASSERT_FAIL(GroupId, rg, cm.TryEnsureGroup({"r"}));
+    GroupId jg = cm.EnsureDerivedGroup({"l", "r"}, "rev_outer");
+    auto pred = BinaryExpressionExp(ColumnValueExp(ColumnName("l", "k")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("r", "k")));
+    ASSERT_TRUE(
+        cm.TryAddExpression(
+              jg, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                                    .children = {rg, lg},
+                                    .predicate = pred,
+                                    .join_type = 1})
+            .Value());
+    DistributedStage cs;
+    cs.ranks = 4;
+    cs.broadcast_budget = 1U << 20;
+    cs.inputs = {{"l", "k", Distribution::kPartitioned, 10000, 8, 136},
+                 {"r", "k", Distribution::kPartitioned, 100, 8, 136}};
+    cs.edges = {{0, 1, "k", "k", 10000, 100, 0, {}, {}, JoinKind::kLeftOuter}};
+    auto cres = OptimizeDistributedInMemo(std::move(cm), jg, cs, {});
+    ASSERT_TRUE(cres.HasValue());
+    EXPECT_EQ(cres.Value().steps.front().exchange.kind, JoinKind::kLeftOuter);
+    EXPECT_EQ(cres.Value().steps.front().exchange.motion[1],
+              Motion::kBroadcast);
+    EXPECT_NE(cres.Value().steps.front().exchange.motion[0],
+              Motion::kBroadcast);
+  }
+  {
+    Memo sm;
+    ASSERT_TRUE(sm.RegisterBaseRelation("l"));
+    ASSERT_TRUE(sm.RegisterBaseRelation("r"));
+    ASSIGN_OR_ASSERT_FAIL(GroupId, lg, sm.TryEnsureGroup({"l"}));
+    ASSIGN_OR_ASSERT_FAIL(GroupId, rg, sm.TryEnsureGroup({"r"}));
+    GroupId jg = sm.EnsureDerivedGroup({"l", "r"}, "semi");
+    auto pred = BinaryExpressionExp(ColumnValueExp(ColumnName("l", "k")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("r", "k")));
+    ASSERT_TRUE(
+        sm.TryAddExpression(
+              jg, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                    .children = {lg, rg},
+                                    .predicate = pred})
+            .Value());
+    DistributedStage ss;
+    ss.ranks = 4;
+    ss.inputs = {{"l", "k", Distribution::kPartitioned, 1000, 8, 136},
+                 {"r", "k", Distribution::kPartitioned, 1000, 8, 136}};
+    ss.edges = {{0, 1, "k", "k", 100, 100, 0, {}, {}, JoinKind::kSemi}};
+    auto sres = OptimizeDistributedInMemo(std::move(sm), jg, ss, {});
+    ASSERT_TRUE(sres.HasValue());
+    EXPECT_EQ(sres.Value().steps.front().exchange.kind, JoinKind::kSemi);
+  }
+  {
+    Memo xm;
+    ASSERT_TRUE(xm.RegisterBaseRelation("l"));
+    ASSERT_TRUE(xm.RegisterBaseRelation("r"));
+    ASSIGN_OR_ASSERT_FAIL(GroupId, lg, xm.TryEnsureGroup({"l"}));
+    ASSIGN_OR_ASSERT_FAIL(GroupId, rg, xm.TryEnsureGroup({"r"}));
+    GroupId jg = xm.EnsureDerivedGroup({"l", "r"}, "cross");
+    ASSERT_TRUE(
+        xm.TryAddExpression(
+              jg, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                                    .children = {lg, rg}})
+            .Value());
+    DistributedStage xs;
+    xs.ranks = 4;
+    xs.broadcast_budget = 1U << 20;
+    xs.inputs = {{"l", "k", Distribution::kPartitioned, 1000, 8, 136},
+                 {"r", "k", Distribution::kPartitioned, 10, 8, 136}};
+    xs.edges = {{0, 1, "", "", 0, 0, 0, {}, {}, JoinKind::kInner}};
+    auto xres = OptimizeDistributedInMemo(std::move(xm), jg, xs, {});
+    ASSERT_TRUE(xres.HasValue());
+    EXPECT_NE(xres.Value().steps.front().exchange.rule, "shuffle");
+  }
+}
+
 TEST(CascadesTest, ReconsidersParentAfterChildAlternativeAppears) {
   Memo memo;
   const auto leaf = memo.Build({"t"});

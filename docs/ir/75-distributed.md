@@ -492,3 +492,12 @@ AWS の目安では、S3 はプレフィックスごとに毎秒 5,500 回の GE
 - SF10000 での行数、1 行のバイト数、キーの偏り、処理時間。
 - 日付順に置いた場合の Q23 と Q51 の送信量。
 - D0 で測った帯域と CPU の係数による、分類の再計算。
+
+## 付録 B. 実装状況（Phase 5 `5-4` プランナ統合）
+
+`plan/distribution.{hpp,cpp}` は以下のとおりメイン `Memo` に統合済み（単機ビルドでは `RuleContext::distribution == nullptr` のまま追加オーバーヘッド 0。gRPC ランタイム E2E は Thunder で実施予定）:
+
+- **メイン `Memo` 統合・`Exchange` エンフォーサ**: 分離していた 3 ルールのミニ `Memo`（`kDistributedRules`）を廃止し、`OptimizeDistributedInMemo` / `InstallDistributedRules` を通じて正準 `RuleSet::Default()` を直接使用する。`Delivery.motion != Motion::kLocal` の境界には明示的な `Exchange` ノード（`DistributedExchangePlan`）を挿入する。
+- **K14 `HashSpec` 共有**: `common/hash.hpp` の `HashSpec`（`kRadixBits` / `HashSpec::Radix`）と互換な `DistributionHashSpec` を導入し、等価クラス Union-Find により辺の順序や左右向きに依らない正規化済み 64-bit `signature` を割り当てる。
+- **複合キー・巡回・非内部結合・`kReplicated ⋈ kReplicated`**: 1 カット上の複数交差辺（巡回）と複合キーを 1 つの `DistributionHashSpec` に統合。`kLeftOuter`/`kRightOuter`/`kFullOuter`/`kSemi`/`kAnti`/`kNullAwareAnti`/`kMark`/`kSingle` およびクロス結合（キーなし `kInner`）で保存側の誤ブロードキャストを禁止し、2 つの複製入力は `D::kReplicated` のまま通信 0 バイトで結合する。
+- **`network_byte_factor` と 64 表超**: `DistributedStage::network_byte_factor` でバイト費用係数のみをスケールし、観測用の生 `network_bytes` は保持する。木サイズ・辺数の 64 表上限なし（`RelBitSet` の動的拡張と連結グラフ検査で 70 表超も計画可能）。

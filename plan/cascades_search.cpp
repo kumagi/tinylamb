@@ -595,7 +595,10 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
     d.forced_inline_ctes = props.forced_inline_ctes;
     return {{std::move(d)}};
   }
-  if (ctx.distribution && e.operation == LO::kJoin && base.size() == 2) {
+  if (ctx.distribution &&
+      OneOf(e.operation, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin,
+            LO::kSemiJoin, LO::kAntiJoin) &&
+      base.size() == 2) {
     auto dsets = DistributedJoinRequirements(m, e, props, *ctx.distribution);
     if (!props.forced_inline_ctes.empty()) {
       for (auto& ds : dsets) {

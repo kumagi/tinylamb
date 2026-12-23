@@ -7,12 +7,19 @@
 #include <string>
 #include <vector>
 
+#include "common/hash.hpp"
+#include "common/join_kind.hpp"
 #include "common/status_or.hpp"
 #include "common/value_type.hpp"
 #include "expression/named_expression.hpp"
 #include "type/column_name.hpp"
 
 namespace tinylamb::cascades {
+
+class ImplementationRuleSet;
+class Memo;
+struct PhysicalProperties;
+using GroupId = size_t;
 
 // Hash means partitioned by this edge's equality key with the same hash
 // function, rank numbering and fanout. Partitioned alone makes no key claim.
@@ -68,11 +75,38 @@ struct DistributedInput {
   double selectivity{1};
 };
 
+// K14-aligned distributed partition spec shared with local radix partitioning
+// (common/hash.hpp `HashSpec`). `signature` is a canonical 64-bit hash over
+// equivalence-class key IDs and `seed`, invariant to edge/column permutation.
+struct DistributionHashSpec {
+  std::vector<std::string> canonical_keys{};
+  uint64_t seed{0};
+  unsigned radix_bits{HashSpec::kRadixBits};
+  uint32_t partition_count{256};
+  uint64_t signature{0};
+
+  [[nodiscard]] bool CompatibleWith(
+      const DistributionHashSpec& other) const noexcept {
+    return signature != 0 && signature == other.signature &&
+           seed == other.seed && radix_bits == other.radix_bits &&
+           partition_count == other.partition_count;
+  }
+  [[nodiscard]] uint32_t PartitionForHash(uint64_t hash) const noexcept {
+    const uint32_t count = partition_count == 0 ? 1U : partition_count;
+    return HashSpec::Radix(hash, radix_bits) % count;
+  }
+  bool operator==(const DistributionHashSpec&) const = default;
+};
+
 struct DistributedEdge {
   size_t left, right;
   std::string left_key, right_key;
   double left_ndv{}, right_ndv{};
-  size_t domain{};  // Assigned from equality classes inside the search.
+  size_t domain{};  // Assigned from equality classes / K14 HashSpec in search.
+  std::vector<std::string> extra_left_keys{};
+  std::vector<std::string> extra_right_keys{};
+  JoinKind kind{JoinKind::kInner};
+  DistributionHashSpec hash_spec{};
 };
 
 struct TransferEstimate {
@@ -105,6 +139,11 @@ struct DistributedStage {
   // Absent when a consumer observes individual rows. An empty list means
   // the consumer observes only multiplicity.
   std::optional<std::vector<AggregateOperand>> aggregate_operands{};
+  // Multiplier applied to network-byte cost terms (raw `network_bytes`
+  // stays unscaled for telemetry and assertions).
+  double network_byte_factor{1.0};
+  uint32_t partition_count{256};
+  uint64_t hash_seed{0};
 };
 
 struct ExchangeChoice {
@@ -119,11 +158,14 @@ struct ExchangeChoice {
   std::array<std::vector<ColumnName>, 2> group_by{};
   std::array<std::vector<AggregateOperand>, 2> folds{};
   TransferMode transfer{TransferMode::kOff};
+  DistributionHashSpec hash_spec{};
+  JoinKind kind{JoinKind::kInner};
 };
 
 struct DistributedStep {
   size_t edge;
   ExchangeChoice exchange;
+  std::vector<size_t> extra_edges{};
 };
 
 struct DistributedTree {
@@ -132,6 +174,21 @@ struct DistributedTree {
   std::vector<std::string> scan_keys;
   double cost{};
 };
+
+// Registers distributed scan/join/reduction implementation rules (with the
+// explicit Exchange enforcer) into an existing Cascades ImplementationRuleSet.
+void InstallDistributedRules(ImplementationRuleSet* rules,
+                             bool include_reduction = false,
+                             bool reduction_project = false,
+                             bool reduction_top = false);
+
+// Runs distributed exchange planning directly inside an existing main `Memo`
+// using the canonical `RuleSet::Default()` (zero overhead when
+// `RuleContext::distribution == nullptr`).
+[[nodiscard]] StatusOr<DistributedTree> OptimizeDistributedInMemo(
+    Memo memo, GroupId root, DistributedStage stage,
+    const PhysicalProperties& required,
+    const std::vector<NamedExpression>* group_targets = nullptr);
 
 [[nodiscard]] StatusOr<DistributedTree> OptimizeDistributedTree(
     DistributedStage stage);
