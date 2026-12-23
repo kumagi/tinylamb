@@ -134,7 +134,9 @@ class ScalarEditor {
   };
 
   void PinFrameSlot(uint32_t slot);
+  void RecordDivMagicSlot(uint32_t slot);
   [[nodiscard]] bool IsPinnedSlot(uint32_t slot) const noexcept;
+  [[nodiscard]] bool IsDivMagicOnlySlot(uint32_t slot) const noexcept;
   [[nodiscard]] uint64_t HashNode(const LambScalar::Inst& inst,
                                   std::span<const uint32_t> extra,
                                   uint32_t mask_id) const noexcept;
@@ -150,6 +152,7 @@ class ScalarEditor {
   std::vector<int64_t> imm_words_;
   mutable std::vector<uint32_t> fwd_;
   std::vector<uint32_t> pinned_slots_;
+  std::vector<uint32_t> div_magic_slots_;
   std::vector<uint32_t> outputs_;
   std::unordered_map<uint64_t, std::vector<uint32_t>> table_;
   uint32_t num_inputs_{0};

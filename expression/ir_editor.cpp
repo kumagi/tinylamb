@@ -87,7 +87,10 @@ std::optional<ScalarEditor> ScalarEditor::FromProgram(
 
   if (program.num_derived > 0) {
     for (const Inst& inst : program.code) {
-      if (inst.kind == Kind::kDerivedFrame) {
+      if (inst.kind != Kind::kDerivedFrame) continue;
+      if (inst.GetDerivedKind() == DerivedKind::kDivMagicI64) {
+        ed.div_magic_slots_.push_back(inst.rhs);
+      } else {
         ed.pinned_slots_.push_back(inst.rhs);
       }
     }
@@ -95,6 +98,10 @@ std::optional<ScalarEditor> ScalarEditor::FromProgram(
     ed.pinned_slots_.erase(
         std::unique(ed.pinned_slots_.begin(), ed.pinned_slots_.end()),
         ed.pinned_slots_.end());
+    std::sort(ed.div_magic_slots_.begin(), ed.div_magic_slots_.end());
+    ed.div_magic_slots_.erase(
+        std::unique(ed.div_magic_slots_.begin(), ed.div_magic_slots_.end()),
+        ed.div_magic_slots_.end());
   }
 
   ed.nodes_.reserve(n);
@@ -217,8 +224,22 @@ void ScalarEditor::PinFrameSlot(uint32_t slot) {
   }
 }
 
+void ScalarEditor::RecordDivMagicSlot(uint32_t slot) {
+  const auto it =
+      std::lower_bound(div_magic_slots_.begin(), div_magic_slots_.end(), slot);
+  if (it == div_magic_slots_.end() || *it != slot) {
+    div_magic_slots_.insert(it, slot);
+  }
+}
+
 bool ScalarEditor::IsPinnedSlot(uint32_t slot) const noexcept {
   return std::binary_search(pinned_slots_.begin(), pinned_slots_.end(), slot);
+}
+
+bool ScalarEditor::IsDivMagicOnlySlot(uint32_t slot) const noexcept {
+  return !IsPinnedSlot(slot) &&
+         std::binary_search(div_magic_slots_.begin(), div_magic_slots_.end(),
+                            slot);
 }
 
 std::string_view ScalarEditor::SliceImm(const Inst& inst) const noexcept {
@@ -274,6 +295,8 @@ uint64_t ScalarEditor::HashNode(const Inst& inst,
         h = HashCombine64(h, SplitMix64Finalizer(inst.rhs));
         if (IsPinnedSlot(inst.lhs)) {
           h = HashCombine64(h, SplitMix64Finalizer(uint64_t{inst.lhs} + 1ULL));
+        } else if (IsDivMagicOnlySlot(inst.lhs)) {
+          h = HashCombine64(h, SplitMix64Finalizer(0xD1F0ULL));
         }
       }
       break;
@@ -364,7 +387,8 @@ bool ScalarEditor::SameNode(uint32_t cand_id, const Inst& inst,
       const bool cp = IsPinnedSlot(ci.lhs);
       const bool ip = IsPinnedSlot(inst.lhs);
       if (cp != ip) return false;
-      return !cp || ci.lhs == inst.lhs;
+      if (cp) return ci.lhs == inst.lhs;
+      return IsDivMagicOnlySlot(ci.lhs) == IsDivMagicOnlySlot(inst.lhs);
     }
     case Kind::kImm:
       if (LambScalar::SliceInput(inst.type)) {
@@ -455,7 +479,11 @@ uint32_t ScalarEditor::Emit(Inst inst, std::span<const uint32_t> extra,
       if (inst.rhs < UINT32_MAX) {
         num_frame_slots_ = std::max(num_frame_slots_, inst.rhs + 1U);
       }
-      PinFrameSlot(inst.rhs);
+      if (inst.GetDerivedKind() == DerivedKind::kDivMagicI64) {
+        RecordDivMagicSlot(inst.rhs);
+      } else {
+        PinFrameSlot(inst.rhs);
+      }
       break;
     case Kind::kImm:
     case Kind::kNull:

@@ -3178,5 +3178,65 @@ TEST(StageOptTest, E15ScalarAlgebraAndE16LcaHoistAndC13ShapeClass) {
   EXPECT_EQ(ClassifySliceLen(17), SliceLenClass::kLong);
 }
 
+TEST(StageOptTest, DivMagicSlotHashConsMergesEqualGroupAndKeepsMixedPinned) {
+  using DK = LambScalar::DerivedKind;
+  using SF = ScalarFunctionId;
+  const auto make_mod = [](uint32_t in_id, uint32_t slot_id) {
+    return LambScalar::Inst{Kind::kCallBuiltin, in_id, slot_id,  {},
+                            VT::kInt64,         {},    SF::kMod, 2};
+  };
+  const LambScalar merge_prog(
+      {LambScalar::Inst::MakeDerived(DK::kDivMagicI64, 0, 1, VT::kInt64),
+       LambScalar::Inst::MakeDerived(DK::kDivMagicI64, 1, 2, VT::kInt64),
+       LambScalar::Inst::MakeDerived(DK::kDivMagicI64, 2, 3, VT::kInt64),
+       {Kind::kInput, 0},
+       {Kind::kFrameSlot, 1, 1, {}, VT::kInt64},
+       {Kind::kFrameSlot, 2, 1, {}, VT::kInt64},
+       {Kind::kFrameSlot, 3, 3, {}, VT::kInt64},
+       {Kind::kFrameSlot, 4, 1, {}, VT::kInt64},
+       make_mod(3, 4),
+       make_mod(3, 5),
+       make_mod(3, 6),
+       {Kind::kBinary, 3, 7, Op::kAdd}},
+      {8, 9, 10, 11});
+  const auto ed_merge = ScalarEditor::FromProgram(merge_prog);
+  ASSERT_TRUE(ed_merge.has_value());
+  ScalarEditor ed_mixed(ScalarEditor::Options{.hash_cons = true});
+  ed_mixed.Emit(
+      LambScalar::Inst::MakeDerived(DK::kDivMagicI64, 0, 1, VT::kInt64), {},
+      LambScalar::kRootMask, false, false);
+  ed_mixed.Emit(LambScalar::Inst::MakeDerived(DK::kInSetDesc, 1, 1, VT::kInt64),
+                {}, LambScalar::kRootMask, false, false);
+  ed_mixed.Emit(
+      LambScalar::Inst::MakeDerived(DK::kDivMagicI64, 2, 2, VT::kInt64), {},
+      LambScalar::kRootMask, false, false);
+  const uint32_t m_s1 = ed_mixed.Emit({Kind::kFrameSlot, 1, 1, {}, VT::kInt64});
+  const uint32_t m_s2 = ed_mixed.Emit({Kind::kFrameSlot, 2, 1, {}, VT::kInt64});
+
+  const auto out_merge = ScalarEditor(*ed_merge).Commit();
+
+  ASSERT_TRUE(out_merge.has_value());
+  ASSERT_TRUE(out_merge->Valid());
+  size_t merge_dm = 0;
+  size_t merge_mod = 0;
+  for (const auto& inst : out_merge->code) {
+    if (inst.kind == Kind::kDerivedFrame &&
+        inst.GetDerivedKind() == DK::kDivMagicI64) {
+      ++merge_dm;
+    }
+    if (inst.kind == Kind::kBinary && inst.op == Op::kModulo) {
+      ++merge_mod;
+    }
+  }
+  EXPECT_EQ(merge_dm, 2U);
+  EXPECT_EQ(merge_mod, 2U);
+  EXPECT_EQ(out_merge->outputs[0], out_merge->outputs[1]);
+  EXPECT_NE(out_merge->outputs[0], out_merge->outputs[2]);
+  EXPECT_EQ(out_merge->code[out_merge->outputs[3]].kind, Kind::kBinary);
+  EXPECT_NE(out_merge->code[out_merge->code[out_merge->outputs[3]].rhs].lhs,
+            1U);
+  EXPECT_NE(m_s1, m_s2);
+}
+
 }  // namespace
 }  // namespace tinylamb
