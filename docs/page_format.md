@@ -227,8 +227,22 @@ it):
   gm.body_size))`) or `[offset, offset + length)` outside `[0, meta_dir_offset)`,
   overlapping non-empty payload ranges, and any trailing bytes after the table.
   Tag `0x50524348` (`"PRCH"`, `TlcsFile::kAuxTagParachute`) is reserved for
-  out-of-line Parachute metadata; payload `crc32c` is standard `Crc32C`
-  verified on lazy payload read.
+  out-of-line Parachute metadata (`flags = 0`, optional); payload `crc32c` is
+  standard `Crc32C` verified on lazy payload read.
+  The `"PRCH"` payload format (`PCH1`, LE, `table/parachute.{hpp,cpp}`) is a
+  16-byte header `(magic: u32 = 0x31484350, version: u32 = 1, block_count: u32,
+  entry_count: u32 <= 32)` followed by `entry_count` entries, each consisting
+  of a 56-byte header `(child_fk_col: u16, parent_pk_col: u16,
+  parent_attr_col: u16, encoding: u8 [0=kExactU8, 1=kOrderBinU8],
+  is_unsigned: u8 [0/1], parent_first_pid: u64, parent_layout_generation: u64,
+  global_min: i64, global_max: i64, global_flags: u8, has_row_codes: u8 [0/1],
+  fk_is_unsigned: u8 [0/1], pad: u8[5] = 0, total_rows: u64)`, per-block arrays
+  `(block_min: i64[B], block_max: i64[B], block_flags: u8[B],
+  block_bloom64: u64[B])`, and optional `row_codes: u8[total_rows]` (when
+  `has_row_codes == 1`; `0..253` exact/order-preserving bins, `254 = NULL`,
+  `255 = UNKNOWN` pass-through). Total payload is capped at `64 MiB`; any
+  reserved flag bit, non-zero pad, inconsistent range, or `kParachuteBloomValid`
+  paired with `kParachuteHasUnknown` fails closed with `StatusCode::kCorrupt`.
 
 For narrow TLCS dictionaries, every non-NULL row must reference an existing
 entry. The NULL bitmap permits a sentinel code on a NULL row. PAX Dict and

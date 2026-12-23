@@ -561,6 +561,7 @@ tinylamb_add_layer(tinylamb_table
         table/fastlanes_bitpack.cpp
         table/tlcs_compression.cpp
         table/tlcs_file.cpp
+        table/parachute.cpp
         table/table_statistics.cpp
         table/vector_statistics.cpp
         index/index_scan_iterator.cpp
@@ -1472,6 +1473,7 @@ add_simple_test(plan/full_scan_plan_test.cpp)
 add_simple_test(plan/late_materialization_join_plan_test.cpp)
 add_simple_test(plan/plan_memo_oracle_test.cpp LIBS tinylamb::fuzz_lib)
 add_simple_test(table/table_statistics_test.cpp)
+add_simple_test(table/parachute_test.cpp)
 add_simple_test(table/fastlanes_bitpack_test.cpp)
 add_simple_test(table/tlcs_compression_test.cpp)
 add_simple_test(table/tlcs_file_test.cpp)
