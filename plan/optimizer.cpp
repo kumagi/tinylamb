@@ -6211,6 +6211,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     if (win_qual) {
       wrap("qualify", {.operation = Op::kSelection, .predicate = win_qual});
     }
+    if (!has_agg && q.having_) {
+      wrap("having", {.operation = Op::kSelection, .predicate = q.having_});
+    }
     wrap(has_agg ? "aggregation" : "projection",
          has_agg ? LE{.operation = Op::kAggregation,
                       .target_list = proj_items,
