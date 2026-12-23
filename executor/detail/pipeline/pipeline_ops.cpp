@@ -4395,9 +4395,7 @@ std::optional<PaxPackedView> ScanPackedView(const LSTableColumnBlock& cb,
   const bool floating = cb.type == ValueType::kDouble;
   if (!floating && !cb.pax_native_bytes.empty()) {
     const auto sub = FindPaxPackedView(cb.pax_native_bytes, r0);
-    // Guard transposed FastLanes 1024-value tiles until the paired 3-J commit
-    // adds JitPackedLayout::fastlanes and forwards view.fastlanes below.
-    if (!sub || sub->fastlanes) return std::nullopt;
+    if (!sub) return std::nullopt;
     view = *sub;
   } else if (!floating && cb.dict && cb.dict->active &&
              !cb.dict_codes.empty()) {
@@ -4451,7 +4449,8 @@ struct RunBoundaries {
 
   bool Intersect(const LSTableColumnBlock& column, uint32_t r0) {
     auto view = ScanPackedView(column, r0, length);
-    if (!view || view->bits || !view->dictionary.empty()) return false;
+    if (!view || view->bits || !view->dictionary.empty() || view->fastlanes)
+      return false;
     const uint32_t offset = r0 - view->start_row;
     if (offset >= view->row_count) return false;
     length = std::min<size_t>(length, view->row_count - offset);
@@ -4520,7 +4519,7 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     n = std::min<size_t>(n, view.row_count - offset);
     const bool dict = !view.dictionary.empty();
     const bool floating = cb.type == ValueType::kDouble;
-    layouts[i] = {view.bits, view.msb_first, dict, floating};
+    layouts[i] = {view.bits, view.msb_first, dict, floating, view.fastlanes};
     inputs[i] = {view.deltas, offset,
                  cb.has_null ? cb.Nulls().data() + r0 : nullptr, view.base,
                  view.dictionary};

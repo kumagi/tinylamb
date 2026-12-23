@@ -5833,5 +5833,115 @@ TEST(PipelineP3aTest, DictGroupByOneAndTwoKeyCrossTileNullsSpillAndSqlE2E) {
   }
 }
 
+TEST(PipelineP3aTest, FastLanesPackedScanFilterAlignedUnalignedTailAndSqlE2E) {
+  ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
+  ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", "FOR_BP");
+  ScopedEnvVar mapping("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "16777216");
+  const std::string db_name = "fastlanes_scan_e2e_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() {
+    if (db != nullptr) db->DeleteAll();
+  });
+  const Schema schema(
+      "fl_t", {Column("k", ValueType::kInt64), Column("b", ValueType::kInt64),
+               Column("v", ValueType::kInt64)});
+  // 2 full 1024-value FastLanes tiles + 452-row scalar tail, mixing pow2 and
+  // non-pow2 FOR_BP bit widths plus NULLs.
+  constexpr int64_t kRows = 2500;
+  std::vector<Row> heap_filtered;
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      const bool k_null = (i % 61 == 0);
+      const bool b_null = (i % 97 == 0);
+      const int64_t k = 1000 + ((i * 73) % 500);
+      const int64_t b = -200 + ((i * 37) % 1000);
+      const Row row({k_null ? Value() : Value(k), b_null ? Value() : Value(b),
+                     Value(i + 1)});
+      ASSERT_SUCCESS(table.Insert(tx.txn_, row).GetStatus());
+      if (!k_null && !b_null && (k + b) > 1400) {
+        heap_filtered.push_back(row);
+      }
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "fl_t"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+  db.reset();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(db_name));
+  db = std::move(reopened);
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(reader, "fl_t"));
+  const auto store =
+      GetOrBuildLSTableStore(reader.txn_, table, true, nullptr, false);
+  ASSERT_NE(store, nullptr);
+  ASSERT_EQ(store->blocks.size(), 1U);
+  const auto& kcol = store->blocks[0].columns[0];
+  const auto& bcol = store->blocks[0].columns[1];
+  const auto v0 = FindPaxPackedView(kcol.pax_native_bytes, 0);
+  const auto v1 = FindPaxPackedView(kcol.pax_native_bytes, 1024);
+  const auto v2 = FindPaxPackedView(kcol.pax_native_bytes, 2048);
+  const auto bv0 = FindPaxPackedView(bcol.pax_native_bytes, 0);
+  ASSERT_TRUE(v0 && v1 && v2 && bv0);
+  EXPECT_TRUE(v0->fastlanes);
+  EXPECT_TRUE(v1->fastlanes);
+  EXPECT_FALSE(v2->fastlanes);
+  EXPECT_TRUE(bv0->fastlanes);
+
+  using enum BinaryOperation;
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("k"), kAdd, ColumnValueExp("b")),
+      kGreaterThan, ConstantValueExp(Value(int64_t{1400})));
+
+  for (const size_t batch_rows : {size_t{37}, size_t{1024}}) {
+    auto filter = relational_detail::CompileScanFilter(
+        {pred}, schema, nullptr, /*compile_residual=*/false);
+    PipelineContext ctx(&reader, QueryMemoryGrant{});
+    ParallelTableScanSource scan(&table, schema);
+    scan.SetRowFilter({pred}, std::move(filter), {});
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    std::vector<Row> got;
+    DataChunk batch;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more,
+                            TestNextChunk(scan, &ctx, &batch, batch_rows));
+      if (!more) break;
+      for (size_t r = 0; r < batch.Size(); ++r) {
+        got.push_back(batch.RowAt(r));
+      }
+    }
+
+    EXPECT_EQ(got, heap_filtered) << "batch_rows=" << batch_rows;
+    if (BytecodeEnabled() && JitInt64Kernels::Available()) {
+      EXPECT_GT(ctx.lamb_for_jit_batches.load(), 0U)
+          << "batch_rows=" << batch_rows;
+    }
+  }
+
+  // Real-SQL E2E through SqlEngine on the compacted v5 FastLanes TLCS table.
+  int64_t expected_sum = 0;
+  for (const Row& r : heap_filtered) {
+    expected_sum += r[2].AsInt64();
+  }
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, res,
+      SqlEngine(*db).Execute(
+          reader, "SELECT COUNT(*), SUM(v) FROM fl_t WHERE k + b > 1400;"));
+  const std::vector<Row> sql_rows = res.Collect();
+  ASSERT_SUCCESS(res.GetStatus());
+  ASSERT_SUCCESS(reader.Abort());
+
+  ASSERT_EQ(sql_rows.size(), 1U);
+  EXPECT_EQ(sql_rows[0][0], Value(static_cast<int64_t>(heap_filtered.size())));
+  EXPECT_EQ(sql_rows[0][1], Value(expected_sum));
+}
+
 }  // namespace
 }  // namespace tinylamb
