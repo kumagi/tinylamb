@@ -526,9 +526,7 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     # --- executor/detail/rpt_transfer_graph.hpp ---
     ("executor/detail/rpt_transfer_graph.hpp", "RptGraphSolveResult::components_solved", "write_only"): AllowEntry(4, "wire", "4-C RPT+ EXPLAIN/telemetry or drop"),
     ("executor/detail/rpt_transfer_graph.hpp", "RptGraphSolveResult::root_node", "write_only"): AllowEntry(4, "wire", "4-C RPT+ EXPLAIN/telemetry or drop"),
-    # --- expression/op_traits.hpp (locked 1-S G6 contract; promoted at G1) ---
-    ("expression/op_traits.hpp", "OpTraits::injective", "write_only"): AllowEntry(3, "wire", "3-J C4 dict-functor injectivity contract"),
-    ("expression/op_traits.hpp", "OpTraits::monotonicity", "write_only"): AllowEntry(3, "wire", "3-J C4 dict-functor monotonicity contract"),
+    # --- expression/op_traits.hpp (all entries cleared at 3-J) ---
     # --- expression/phys_type.hpp (locked Q10=B/U4 contract; promoted at G1) ---
     ("expression/phys_type.hpp", "PhysType::RowRef", "zero_caller"): AllowEntry(3, "wire", "3-J/4-J R9 RowRef physical type (wire or prune by G3)"),
     # --- expression/stage_opt.hpp ---
@@ -536,34 +534,9 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("expression/stage_opt.hpp", "CodecAggPlan::can_push_summary", "write_only"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
     ("expression/stage_opt.hpp", "CodecAggPlan::dict_two_stage_local", "write_only"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
     ("expression/stage_opt.hpp", "CodecAggPlan::weighted_const_or_rle", "write_only"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
-    ("expression/stage_opt.hpp", "CodecPredPlan::empty_only", "write_only"): AllowEntry(3, "wire", "3-J C3 codec predicate pushdown"),
-    ("expression/stage_opt.hpp", "CodecPredPlan::requires_exception_patches", "write_only"): AllowEntry(3, "wire", "3-J C3 codec predicate pushdown"),
-    ("expression/stage_opt.hpp", "CodecStagePlan::boundary_ok", "write_only"): AllowEntry(3, "wire", "3-J C1-C7 StageProgram integration (dummy caller removed in 0-J2)"),
-    ("expression/stage_opt.hpp", "CodecStagePlan::dict_functors", "write_only"): AllowEntry(3, "wire", "3-J C1-C7 StageProgram integration"),
-    ("expression/stage_opt.hpp", "CodecStagePlan::hoist", "write_only"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
-    ("expression/stage_opt.hpp", "CodecStagePlan::pin_plan", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
-    ("expression/stage_opt.hpp", "CodecStagePlan::pred_plans", "write_only"): AllowEntry(3, "wire", "3-J C3 codec predicate pushdown"),
-    ("expression/stage_opt.hpp", "CodecStagePlan::remat_recommended", "write_only"): AllowEntry(3, "wire", "3-J C1-C7/L14 integration"),
-    ("expression/stage_opt.hpp", "DictFunctorPlan::invalidates_order", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
-    ("expression/stage_opt.hpp", "DictFunctorPlan::invalidates_uniqueness", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
-    ("expression/stage_opt.hpp", "DictFunctorPlan::monotonicity", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
-    ("expression/stage_opt.hpp", "DictFunctorPlan::observe_err_on_referenced_only", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
-    ("expression/stage_opt.hpp", "DictFunctorPlan::simd_shuffle_16", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
-    ("expression/stage_opt.hpp", "DictFunctorPlan::u64_bitset_pred", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
-    ("expression/stage_opt.hpp", "ScopeHoistPlan::observe_err_on_active_only", "write_only"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
-    ("expression/stage_opt.hpp", "ScopeHoistPlan::scopes", "write_only"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
-    ("expression/stage_opt.hpp", "SinkPinPlan::coalesce_gather", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
-    ("expression/stage_opt.hpp", "SinkPinPlan::late_mask_id", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
-    ("expression/stage_opt.hpp", "SinkPinPlan::owns_copy_before_spill", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
-    ("expression/stage_opt.hpp", "SinkPinPlan::requires_buffer_pin", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
     ("expression/stage_opt.hpp", "CanPushCodecAggregate", "zero_caller"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
-    ("expression/stage_opt.hpp", "PlanCodecStage", "zero_caller"): AllowEntry(3, "wire", "3-J C1-C7 StageProgram integration (dummy caller removed in 0-J2)"),
-    ("expression/stage_opt.hpp", "PlanDictFunctorLut", "zero_caller"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
-    ("expression/stage_opt.hpp", "PlanScopeHoist", "zero_caller"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
-    ("expression/stage_opt.hpp", "PlanSinkGcmLateAndPin", "zero_caller"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
     # --- expression/tier_c0.hpp (all 4 P1->P2 carry-over entries cleared in 2-J Slice D) ---
-    # --- expression/tile_view.hpp (locked Q10=B metadata; promoted at G1) ---
-    ("expression/tile_view.hpp", "TileRleMeta::run_id", "unused_field"): AllowEntry(3, "wire", "3-J C1/C5 RLE run-identity metadata"),
+    # --- expression/tile_view.hpp (all entries cleared at 3-J) ---
     # --- plan/cascades.hpp ---
     ("plan/cascades.hpp", "Memo::MutableColumns", "zero_caller"): AllowEntry(3, "wire", "3-C ColumnId synthetic registration"),
     # --- plan/ir/column_id.hpp ---
