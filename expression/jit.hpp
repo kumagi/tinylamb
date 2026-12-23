@@ -59,9 +59,13 @@ static_assert(kMaxJitCols <= UINT8_MAX);
 struct JitPackedInput {
   std::span<const uint8_t> codes;
   uint32_t first_row{};
-  const uint8_t* nulls{};
+  // Optional LSB-first NULL bitmap: bit `null_offset + i` is 1 iff row `i` is
+  // NULL. Caller owns at least `ceil((null_offset + count) / 64)` 64-bit words.
+  // `nullptr` means all rows in the slice are non-NULL.
+  const uint64_t* nulls{};
   int64_t base{};
   std::span<const uint8_t> dictionary{};
+  uint32_t null_offset{};
 };
 
 // Populates all kDerivedFrame 2-word descriptors in `words` (at

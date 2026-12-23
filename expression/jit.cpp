@@ -2661,9 +2661,13 @@ bool CheckPackedSelectionDisjoint(span<const JitPackedInput> columns,
     const uint64_t code_bytes =
         layout.fastlanes ? (uint64_t{128} * layout.bits)
                          : (((col.first_row + count) * layout.bits + 7) / 8);
+    const uint64_t null_words =
+        col.nulls != nullptr
+            ? ((static_cast<uint64_t>(col.null_offset) + count + 63ULL) / 64ULL)
+            : 0ULL;
     if (!MakeByteSpan(col.codes.data(), 0, code_bytes, 1, &sp) ||
         ByteSpansOverlap(out_sp, sp) ||
-        !MakeByteSpan(col.nulls, 0, count, sizeof(uint8_t), &sp) ||
+        !MakeByteSpan(col.nulls, 0, null_words, sizeof(uint64_t), &sp) ||
         ByteSpansOverlap(out_sp, sp)) {
       return FailOverlap();
     }
@@ -3007,9 +3011,13 @@ struct JitInt64Kernels::Impl {
                                uint64_t, const LambScalar::Input*,
                                const int64_t*, uint32_t*, LambStageArena*);
   struct PackedColumn {
-    const uint8_t *codes, *nulls, *entries;
+    const uint8_t* codes;
+    const uint64_t* nulls;
+    const uint8_t* entries;
     int64_t base;
-    uint64_t first, bytes;
+    uint32_t first;
+    uint32_t null_offset;
+    uint64_t bytes;
   };
   using PackedFn = uint64_t (*)(const PackedColumn*, const int64_t*, uint64_t,
                                 uint32_t*);
@@ -5304,7 +5312,8 @@ uint64_t JitInt64Kernels::RunPackedSelection(span<const JitPackedInput> columns,
     return UINT64_MAX;
   array<Impl::PackedColumn, kMaxJitCols> args;
   for (size_t i = 0; i < columns.size(); ++i) {
-    const auto& [codes, first_row, nulls, base, dictionary] = columns[i];
+    const auto& [codes, first_row, nulls, base, dictionary, null_offset] =
+        columns[i];
     const auto& layout = impl_->layouts[i];
     uint64_t bytes = 0;
     if (layout.fastlanes) {
@@ -5321,7 +5330,8 @@ uint64_t JitInt64Kernels::RunPackedSelection(span<const JitPackedInput> columns,
         return UINT64_MAX;
     }
     auto& arg = args[i];
-    arg = {codes.data(), nulls, dictionary.data(), base, first_row, bytes};
+    arg = {codes.data(), nulls, dictionary.data(), base, first_row,
+           null_offset,  bytes};
     if (layout.dictionary) {
       if (dictionary.size() % sizeof(int64_t)) return UINT64_MAX;
       arg.base = static_cast<int64_t>(dictionary.size() / sizeof(int64_t));
@@ -8131,9 +8141,11 @@ void CodegenBuilder::EmitStage(
   static_assert(sizeof(Column) == 48 && offsetof(Column, nulls) == 8 &&
                 offsetof(Column, entries) == 16 &&
                 offsetof(Column, base) == 24 && offsetof(Column, first) == 32 &&
+                offsetof(Column, null_offset) == 36 &&
                 offsetof(Column, bytes) == 40);
   struct PackedBinding {
-    Val *codes{}, *nulls{}, *entries{}, *base{}, *first{}, *bytes{};
+    Val *codes{}, *nulls{}, *entries{}, *base{}, *first{}, *null_offset{},
+        *bytes{};
   };
   // Wide packed selections (>4 columns, up to 32) read descriptors lazily from
   // `outer->getArg(0)` inside the loop instead of hoisting up to 192 fields
@@ -8148,10 +8160,13 @@ void CodegenBuilder::EmitStage(
     PackedBinding col{};
     if (layout.bits > 0) {
       col.codes = field(u.ptr, 0);
-      col.first = field(u.i64, 4);
+      col.first = u.b.CreateZExt(
+          u.LoadAt(u.i32, outer->getArg(0), u.I64(12 * i + 8)), u.i64);
       col.bytes = field(u.i64, 5);
     }
     col.nulls = field(u.ptr, 1);
+    col.null_offset = u.b.CreateZExt(
+        u.LoadAt(u.i32, outer->getArg(0), u.I64(12 * i + 9)), u.i64);
     if (layout.dictionary) col.entries = field(u.ptr, 2);
     if (layout.dictionary || !layout.raw_double) col.base = field(u.i64, 3);
     return col;
@@ -11478,7 +11493,14 @@ void CodegenBuilder::EmitStage(
                                       bounds_checked, layout.fastlanes);
           auto* missing = u.IfElse(
               u.b.CreateIsNull(col.nulls), "nulls", [&] { return BFalse(u); },
-              [&] { return u.Ne(u.LoadAt(u.i8, col.nulls, lane), I8(u, 0)); });
+              [&] {
+                Val* bit_idx = u.Add(col.null_offset, lane);
+                Val* word = load_in(u.i64, col.nulls, u.LShr(bit_idx, u.I64(6)),
+                                    /*inbounds=*/true);
+                return u.Ne(
+                    u.And(u.LShr(word, u.And(bit_idx, u.I64(63))), u.I64(1)),
+                    u.I64(0));
+              });
           if (layout.dictionary) {
             if (!invalid_code) invalid_code = BFalse(u);
             decoded[i] =
@@ -14374,12 +14396,26 @@ void CodegenBuilder::EmitStage(
               u.b.CreateIsNull(col.nulls), "pkn",
               [&]() -> Val* { return vi1(false); },
               [&]() -> Val* {
-                Ty* v8 = llvm::FixedVectorType::get(u.i8, W);
-                auto* nld = u.b.CreateLoad(
-                    v8, u.b.CreateInBoundsGEP(u.i8, col.nulls, lane));
-                nld->setAlignment(llvm::Align(1));
-                TagAlias(nld, in_scope_md, in_noalias_md);
-                return u.b.CreateICmpNE(nld, llvm::Constant::getNullValue(v8));
+                Val* bit_idx = u.Add(col.null_offset, lane);
+                Val* word_idx = u.LShr(bit_idx, u.I64(6));
+                Val* rem = u.And(bit_idx, u.I64(63));
+                Val* lo = load_in(u.i64, col.nulls, word_idx,
+                                  /*inbounds=*/true);
+                Val* straddle = u.b.CreateICmpUGT(rem, u.I64(64U - W));
+                Val* bits = u.IfElse(
+                    straddle, "pkn.straddle",
+                    [&]() -> Val* {
+                      // rem is strictly in [65 - W, 63] and lane + W <= count,
+                      // so word_idx + 1 is in-bounds and (64 - rem) in [1, 63].
+                      Val* hi =
+                          load_in(u.i64, col.nulls, u.Add(word_idx, u.I64(1)),
+                                  /*inbounds=*/true);
+                      return u.Or(u.LShr(lo, rem),
+                                  u.Shl(hi, u.Sub(u.I64(64), rem)));
+                    },
+                    [&]() -> Val* { return u.LShr(lo, rem); });
+                return u.b.CreateBitCast(u.b.CreateTrunc(bits, mask_int_ty),
+                                         v1);
               });
           if (layout.dictionary) {
             Val* oob =

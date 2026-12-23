@@ -2189,9 +2189,9 @@ TEST(JitTest, PackedSelectionKeepsRawDoubleSemanticsAcrossSlices) {
                           -inf,  inf, std::numeric_limits<double>::quiet_NaN(),
                           -0.25, 0.5, 7.};
   const uint8_t codes[] = {1, 1, 0, 2, 0, 0, 1, 2};
-  const uint8_t nulls[] = {0, 0, 0, 0, 0, 0, 0, 1};
+  const uint64_t nulls = uint64_t{1} << 7;
   JitPackedInput inputs[] = {
-      {{reinterpret_cast<const uint8_t*>(words), sizeof(words)}, 1, nulls, 0},
+      {{reinterpret_cast<const uint8_t*>(words), sizeof(words)}, 1, &nulls, 0},
       {codes, 0, nullptr, -1}};
   uint32_t rows[8]{};
 
@@ -2223,7 +2223,7 @@ TEST(JitTest, PackedSelectionSharesPredicateButSeparatesWidthsAndFlatAbi) {
   auto flat = JitInt64Kernels::CompileSelection(predicate);
   ASSERT_TRUE(flat);
   const int64_t threshold = 0;
-  const uint8_t nulls[] = {0, 0, 255, 0};
+  const uint64_t nulls = uint64_t{1} << 2;
   uint32_t rows[5]{0, 0, 0, 0, UINT32_MAX};
 
   for (uint8_t width : {0, 1, 2, 4}) {
@@ -2237,7 +2237,7 @@ TEST(JitTest, PackedSelectionSharesPredicateButSeparatesWidthsAndFlatAbi) {
     std::memset(bytes + 1 + width, 255, 2 * width);
     const std::span<const uint8_t> deltas(bytes + 1, 4U * width);
     const auto n = kernel->RunPackedSelection(
-        std::array{JitPackedInput{deltas, 0, nulls, -1}}, 4, &threshold, rows);
+        std::array{JitPackedInput{deltas, 0, &nulls, -1}}, 4, &threshold, rows);
 
     ASSERT_EQ(n, width ? 1U : 0U);
     if (n) EXPECT_EQ(rows[0], 1U);
@@ -2283,12 +2283,12 @@ TEST(JitTest, PackedSelectionRepeatedColumnChecksOnlyLiveArithmetic) {
     return;
   }
   const uint8_t deltas[] = {0, 1, 0};
-  const uint8_t nulls[] = {0, 1, 0};
+  const uint64_t nulls = uint64_t{1} << 1;
   int64_t limit = INT64_MAX - 2;
   uint32_t rows[3]{};
   constexpr int64_t base = INT64_MAX / 2;
 
-  JitPackedInput inputs[] = {{deltas, 0, nulls, base}};
+  JitPackedInput inputs[] = {{deltas, 0, &nulls, base}};
   ASSERT_EQ(kernel->RunPackedSelection(inputs, 3, &limit, rows), 2U);
   EXPECT_EQ(rows[0], 0U);
   EXPECT_EQ(rows[1], 2U);
@@ -2883,7 +2883,7 @@ TEST(JitTest, PackedDateSelectionMatchesFlatAndClampsSignedDays) {
     nulls[i] = (null_mask >> i) & 1;
   }
   const auto bytes = PackUnsignedCodes(codes, 64, true);
-  JitPackedInput columns[] = {{bytes, 1, nulls.data(), INT64_MIN}};
+  JitPackedInput columns[] = {{bytes, 1, &null_mask, INT64_MIN}};
   uint32_t rows[n], reference[n];
 
   for (int64_t cutoff : days) {
@@ -2934,8 +2934,8 @@ TEST(JitTest, PackedDateGuardMasksOnlySkippedArithmeticOverflow) {
   EXPECT_EQ(kernel->RunPackedSelection(columns, 1, literals, rows), 0U);
   columns[0].base = -1;
   EXPECT_EQ(kernel->RunPackedSelection(columns, 1, literals, rows), UINT64_MAX);
-  const uint8_t nulls[] = {1};
-  columns[0].nulls = nulls;
+  const uint64_t nulls = 1ULL;
+  columns[0].nulls = &nulls;
   EXPECT_EQ(kernel->RunPackedSelection(columns, 1, literals, rows), UINT64_MAX);
 }
 
@@ -2978,11 +2978,11 @@ TEST(JitTest, PackedSelectionRespectsPhysicalColumnBudgetAndLastLayout) {
 
   std::array<JitPackedInput, kMaxJitCols> inputs{};
   const uint8_t codes[] = {0b11'01'00};
-  const uint8_t nulls[] = {0, 0, 1};
+  const uint64_t nulls = uint64_t{1} << 2;
   const int64_t values[] = {1, -1};
   uint8_t entries[sizeof(values)];
   std::memcpy(entries, values, sizeof(values));
-  inputs.back() = {codes, 0, nulls, 0};
+  inputs.back() = {codes, 0, &nulls, 0};
   const int64_t cutoff = 0;
   uint32_t rows[3]{};
   ASSERT_EQ(direct->RunPackedSelection(inputs, 3, &cutoff, rows), 1U);
@@ -3043,12 +3043,12 @@ TEST(JitTest, PackedSelectionSeparatesLayoutsAndOperandMappings) {
       std::array<uint64_t, 7>{31, 7, 10, 6, 8, 12, 3}, 5, true);
   const auto b =
       PackUnsignedCodes(std::array<uint64_t, 8>{7, 7, 0, 1, 1, 7, 2, 0}, 3);
-  const uint8_t null_a[] = {0, 1, 0, 0, 0, 0};
-  const uint8_t null_b[] = {0, 0, 0, 1, 0, 0};
+  const uint64_t null_a = uint64_t{1} << 1;
+  const uint64_t null_b = uint64_t{1} << 3;
   const int64_t values[] = {1, 4, 7};
   uint8_t dict[sizeof(values)];
   std::memcpy(dict, values, sizeof(values));
-  JitPackedInput inputs[] = {{a, 1, null_a, -5}, {b, 2, null_b, 0, dict}};
+  JitPackedInput inputs[] = {{a, 1, &null_a, -5}, {b, 2, &null_b, 0, dict}};
   uint32_t rows[7]{0, 0, 0, 0, 0, 0, UINT32_MAX};
 
   ASSERT_EQ(forward->RunPackedSelection(inputs, 6, nullptr, rows), 1U);
@@ -3078,7 +3078,7 @@ TEST(JitTest, PackedSelectionSeparatesLayoutsAndOperandMappings) {
   // and truncate the dictionary so the valid index 2 is out of range.
   inputs[1].nulls = nullptr;
   EXPECT_EQ(forward->RunPackedSelection(inputs, 6, nullptr, rows), UINT64_MAX);
-  inputs[1].nulls = null_b;
+  inputs[1].nulls = &null_b;
   inputs[1].dictionary = std::span(dict).first(16);
   EXPECT_EQ(forward->RunPackedSelection(inputs, 6, nullptr, rows), UINT64_MAX);
   inputs[1].dictionary = dict;
@@ -3129,12 +3129,12 @@ TEST(JitTest, PackedSelectionSlicesRespectBitOrderAndRegionEnd) {
                       n, &literal, rows),
                   UINT64_MAX);
       }
-      const uint8_t nulls[] = {0, 1};
+      const uint64_t nulls = uint64_t{1} << 1;
       const auto last =
           std::bit_cast<int64_t>(static_cast<uint64_t>(base) + codes.back());
       EXPECT_EQ(kernel->RunPackedSelection(
                     std::array{JitPackedInput{
-                        packed, static_cast<uint32_t>(codes.size() - 2), nulls,
+                        packed, static_cast<uint32_t>(codes.size() - 2), &nulls,
                         base}},
                     2, &last, rows),
                 0U);
@@ -3146,7 +3146,7 @@ TEST(JitTest, PackedSelectionReadsUnalignedDictionaryAndValidatesLiveCodes) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   const auto predicate = PredicateStage(BinaryOperation::kEquals);
   constexpr int64_t target = -0x102030405060708LL;
-  const uint8_t nulls[] = {0, 0, 255, 0, 0};
+  const uint64_t nulls = uint64_t{1} << 2;
   const std::array<uint64_t, 6> indices{7, 1, 2, 7, 0, 1};
   uint32_t rows[5]{};
 
@@ -3172,16 +3172,16 @@ TEST(JitTest, PackedSelectionReadsUnalignedDictionaryAndValidatesLiveCodes) {
     set(1, target);
     set(2, 1);
 
-    JitPackedInput inputs[] = {{codes, 1, nulls, 0}};
+    JitPackedInput inputs[] = {{codes, 1, &nulls, 0}};
     EXPECT_EQ(direct->RunPackedSelection(inputs, 5, &target, rows), 0U);
-    inputs[0] = {codes, 1, nulls, 9, entries};
+    inputs[0] = {codes, 1, &nulls, 9, entries};
     ASSERT_EQ(indirect->RunPackedSelection(inputs, 5, &target, rows), 2U);
     EXPECT_EQ(rows[0], 0U);
     EXPECT_EQ(rows[1], 4U);
     inputs[0] = {codes, 1, nullptr, 0, entries};
     EXPECT_EQ(indirect->RunPackedSelection(inputs, 5, &target, rows),
               UINT64_MAX);
-    inputs[0].nulls = nulls;
+    inputs[0].nulls = &nulls;
     for (size_t bytes : {23U, 16U}) {
       inputs[0].dictionary = entries.first(bytes);
       EXPECT_EQ(indirect->RunPackedSelection(inputs, 5, &target, rows),
@@ -3206,10 +3206,10 @@ TEST(JitTest, PackedSelectionZeroBitDictionaryAllowsEmptyNullSlices) {
       predicate, std::array{JitPackedLayout{0, true, true}},
       kSinglePackedColumn);
   ASSERT_TRUE(kernel);
-  const uint8_t nulls[] = {1, 1, 0};
+  const uint64_t nulls = 0b11ULL;
   uint32_t rows[3]{};
 
-  JitPackedInput inputs[] = {{{}, 7, nulls, 0}};
+  JitPackedInput inputs[] = {{{}, 7, &nulls, 0}};
   ASSERT_EQ(kernel->RunPackedSelection(inputs, 2, nullptr, rows), 2U);
   EXPECT_EQ(rows[0], 0U);
   EXPECT_EQ(rows[1], 1U);
@@ -6177,7 +6177,7 @@ TEST(JitTest, M5ParityAcrossAstTierATierBAndTierD) {
     const LambScalar::Input d_zero[] = {{da.data(), na.data()},
                                         {db_zero.data(), nb.data()}};
     const JitPackedInput p_in{
-        .codes = codes, .first_row = 0, .nulls = na_b.data(), .base = 0};
+        .codes = codes, .first_row = 0, .nulls = na.data(), .base = 0};
 
     std::array<std::vector<int64_t>, 3> safe_v, iferr_v;
     std::array<std::vector<uint64_t>, 3> safe_n, iferr_n;
@@ -6524,7 +6524,7 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
 
   // RunPackedSelection.
   alignas(8) std::array<uint8_t, 16> p_codes{0, 1, 0, 1};
-  alignas(8) std::array<uint8_t, 16> p_nulls{};
+  std::array<uint64_t, 2> p_nulls{};
   alignas(8) std::array<int64_t, 2> p_dict{5, 20};
   const std::span<const uint8_t> dict_bytes(
       reinterpret_cast<const uint8_t*>(p_dict.data()), sizeof(p_dict));
@@ -6548,6 +6548,21 @@ TEST(JitTest, M5TierDDetectsRuntimePointerOverlap) {
                   UINT64_MAX);
       },
       "packed logical==nulls");
+  {
+    const JitPackedInput p_off{.codes = p_codes,
+                               .first_row = 0,
+                               .nulls = p_nulls.data(),
+                               .dictionary = dict_bytes,
+                               .null_offset = 64};
+    expect_violation(
+        [&] {
+          EXPECT_EQ(k_packed->RunPackedSelection(
+                        std::span(&p_off, 1), 4, lits.data(),
+                        reinterpret_cast<uint32_t*>(p_nulls.data() + 1)),
+                    UINT64_MAX);
+        },
+        "packed logical==nulls+word1");
+  }
   expect_violation(
       [&] {
         EXPECT_EQ(k_packed->RunPackedSelection(
@@ -17166,7 +17181,7 @@ TEST(JitTest, FastLanesPackedSelectionSimdScalarAndValidation) {
     const uint64_t mask =
         bw == 64U ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1ULL);
     std::array<uint64_t, fastlanes::kTileSize> deltas{};
-    std::array<uint8_t, fastlanes::kTileSize> nulls{};
+    std::array<uint64_t, fastlanes::kTileSize / 64U> null_bm{};
     for (size_t i = 0; i < fastlanes::kTileSize; ++i) {
       const uint64_t raw =
           (i == 0)    ? 0ULL
@@ -17177,7 +17192,9 @@ TEST(JitTest, FastLanesPackedSelectionSimdScalarAndValidation) {
               ? mask
               : ((uint64_t{i} * 0x9e3779b97f4a7c15ULL) ^ (uint64_t{i} << 17));
       deltas[i] = raw & mask;
-      nulls[i] = (i % 19U == 0U) ? 1U : 0U;
+      if (i % 19U == 0U) {
+        null_bm[i >> 6U] |= uint64_t{1} << (i & 63U);
+      }
     }
     const auto tile = pack_fl(deltas, bw);
     const JitPackedLayout layout{.bits = bw, .fastlanes = true};
@@ -17240,11 +17257,8 @@ TEST(JitTest, FastLanesPackedSelectionSimdScalarAndValidation) {
       for (const uint32_t count : counts) {
         for (const bool with_nulls : {false, true}) {
           const JitPackedInput col{
-              tile,
-              first,
-              with_nulls ? (nulls.data() + first) : nullptr,
-              base,
-              {}};
+              tile, first, with_nulls ? null_bm.data() : nullptr,
+              base, {},    with_nulls ? first : 0U};
           std::vector<uint32_t> out(std::max<size_t>(count, 1U), 0xdeadbeefU);
 
           const uint64_t got = kernel->RunPackedSelection(
@@ -17252,7 +17266,10 @@ TEST(JitTest, FastLanesPackedSelectionSimdScalarAndValidation) {
 
           std::vector<uint32_t> want;
           for (uint32_t i = 0; i < count; ++i) {
-            if (with_nulls && nulls[first + i] != 0U) continue;
+            const uint32_t r = first + i;
+            if (with_nulls && ((null_bm[r >> 6U] >> (r & 63U)) & 1ULL) != 0U) {
+              continue;
+            }
             const auto decoded = static_cast<int64_t>(
                 static_cast<uint64_t>(base) + deltas[first + i]);
             if (decoded >= thresh) want.push_back(i);
@@ -18129,6 +18146,70 @@ TEST(JitTest, E12NaryConcatNAndNaryGreatestLeastScalarAndSimd) {
   EXPECT_EQ(std::bit_cast<const StringSlice*>(co1[0])->View(), "hi:-:world");
   EXPECT_EQ(std::bit_cast<const StringSlice*>(co1[1])->View(),
             "longer_prefix_13b:_:tail_segment_here");
+}
+
+TEST(JitTest, PackedSelectionNullBitmapOffsetsAndWordStraddle) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const LambScalar pred = PredicateStage(BinaryOperation::kGreaterThan);
+  const int64_t thresh = 50;
+  constexpr uint32_t kTotalRows = 256;
+  std::vector<uint8_t> seq_codes(kTotalRows);
+  for (uint32_t i = 0; i < kTotalRows; ++i) {
+    seq_codes[i] = static_cast<uint8_t>((i * 37U + 11U) & 0x7FU);
+  }
+  const std::array<JitPackedLayout, 2> layouts = {
+      JitPackedLayout{.bits = 8},
+      JitPackedLayout{.bits = 0},
+  };
+  const std::array<const char*, 3> tiers = {"a", "b", "d"};
+
+  for (const char* tier : tiers) {
+    const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier);
+    for (const JitPackedLayout& layout : layouts) {
+      auto kernel = JitInt64Kernels::CompilePackedSelection(
+          pred, std::span(&layout, 1), kSinglePackedColumn);
+      ASSERT_TRUE(kernel) << "tier=" << tier << " bits=" << int(layout.bits);
+      const int64_t base = layout.bits == 0 ? 100 : 0;
+      for (const uint32_t null_off : {0U, 1U, 7U, 57U, 61U, 63U, 64U, 65U}) {
+        for (const uint32_t count : {1U, 4U, 7U, 8U, 9U, 16U, 64U, 130U}) {
+          const size_t nwords = (null_off + count + 63U) / 64U;
+          std::vector<uint64_t> null_bm(nwords, 0ULL);
+          std::vector<uint32_t> want;
+          for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t bit = null_off + i;
+            const bool is_null = (bit % 5U == 0U) || (bit == 63U) ||
+                                 (bit == 64U) || (bit == 127U);
+            if (is_null) {
+              null_bm[bit >> 6U] |= uint64_t{1} << (bit & 63U);
+              continue;
+            }
+            const int64_t val =
+                layout.bits == 0 ? base : static_cast<int64_t>(seq_codes[i]);
+            if (val > thresh) want.push_back(i);
+          }
+          const JitPackedInput col{
+              .codes = layout.bits == 0 ? std::span<const uint8_t>{}
+                                        : std::span<const uint8_t>(seq_codes),
+              .first_row = 0,
+              .nulls = null_bm.data(),
+              .base = base,
+              .null_offset = null_off,
+          };
+          std::vector<uint32_t> out(count, 0xdeadbeefU);
+
+          const uint64_t got = kernel->RunPackedSelection(
+              std::span(&col, 1), count, &thresh, out.data());
+
+          ASSERT_EQ(got, want.size())
+              << "tier=" << tier << " bits=" << int(layout.bits)
+              << " off=" << null_off << " n=" << count;
+          for (size_t k = 0; k < want.size(); ++k) {
+            EXPECT_EQ(out[k], want[k]);
+          }
+        }
+      }
+    }
+  }
 }
 
 }  // namespace tinylamb

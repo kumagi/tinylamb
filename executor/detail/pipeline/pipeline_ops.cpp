@@ -4673,6 +4673,26 @@ struct RunBoundaries {
     return n < length ? n : 0;
   }
 };
+
+[[nodiscard]] size_t CountSameNullBits(const uint64_t* bm, uint32_t off,
+                                       size_t max_len) noexcept {
+  if (max_len == 0) return 0;
+  const bool is_null = ((bm[off >> 6U] >> (off & 63U)) & 1ULL) != 0ULL;
+  size_t run = 0;
+  uint32_t pos = off;
+  while (run < max_len) {
+    const uint32_t bit = pos & 63U;
+    const size_t avail = std::min<size_t>(max_len - run, 64U - bit);
+    uint64_t w = bm[pos >> 6U] >> bit;
+    if (is_null) w = ~w;
+    if (avail < 64U) w |= (~uint64_t{0} << avail);
+    const unsigned same = static_cast<unsigned>(std::countr_zero(w));
+    run += same;
+    if (same < avail) break;
+    pos += static_cast<uint32_t>(avail);
+  }
+  return run;
+}
 }  // namespace
 
 StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
@@ -4704,9 +4724,7 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     const bool dict = !view.dictionary.empty();
     const bool floating = cb.type == ValueType::kDouble;
     layouts[i] = {view.bits, view.msb_first, dict, floating, view.fastlanes};
-    inputs[i] = {view.deltas, offset,
-                 cb.has_null ? cb.Nulls().data() + r0 : nullptr, view.base,
-                 view.dictionary};
+    inputs[i] = {view.deltas, offset, nullptr, view.base, view.dictionary, 0U};
     PaxChunk::Scheme scheme = PaxChunk::Scheme::kPlain;
     if (!view.runs.empty()) {
       has_runs = true;
@@ -4751,6 +4769,41 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
                             ctx ? ctx->JitSink() : JitCompileSink{});
   if (!kernel) return false;
   RETURN_IF_FAIL(ctx->CheckCancelled());
+  constexpr size_t kInlineNullWords = (kDefaultVectorSize + 63U) / 64U;
+  std::array<std::array<uint64_t, kInlineNullWords>, kMaxJitCols>
+      inline_null_words;
+  std::array<std::vector<uint64_t>, kMaxJitCols> overflow_null_words;
+  const size_t null_words = (n + 63U) / 64U;
+  for (size_t i = 0; i < columns.size(); ++i) {
+    const auto& cb = *columns[i];
+    if (!cb.has_null) continue;
+    const std::span<const uint8_t> src = cb.Nulls();
+    if (src.size() < r0 + n) return false;
+    uint64_t* dst = nullptr;
+    if (null_words <= kInlineNullWords) {
+      dst = inline_null_words[i].data();
+    } else {
+      RETURN_IF_FAIL(
+          RunAllocSafe([&] { overflow_null_words[i].resize(null_words); },
+                       "packed filter null bitmap alloc failed"));
+      dst = overflow_null_words[i].data();
+    }
+    uint64_t any_null = 0ULL;
+    for (size_t w = 0; w < null_words; ++w) {
+      const size_t base = w * 64U;
+      const size_t len = std::min<size_t>(64U, n - base);
+      uint64_t word = 0ULL;
+      for (size_t b = 0; b < len; ++b) {
+        word |= static_cast<uint64_t>(src[r0 + base + b] != 0U) << b;
+      }
+      dst[w] = word;
+      any_null |= word;
+    }
+    if (any_null != 0ULL) {
+      inputs[i].nulls = dst;
+      inputs[i].null_offset = 0U;
+    }
+  }
   out_sel->resize(n);
   // A run is a constant (width zero). Each cursor advances independently
   // in its own subregion; split at the earliest run end across all keys.
@@ -4781,15 +4834,9 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
       while (sub_done < part) {
         size_t sub = part - sub_done;
         for (size_t i = 0; i < columns.size(); ++i) {
-          const uint8_t* nulls = inputs[i].nulls;
+          const uint64_t* nulls = inputs[i].nulls;
           if (!nulls) continue;
-          const uint8_t n0 = nulls[0];
-          for (size_t k = 1; k < sub; ++k) {
-            if (nulls[k] != n0) {
-              sub = k;
-              break;
-            }
-          }
+          sub = CountSameNullBits(nulls, inputs[i].null_offset, sub);
         }
         uint32_t one_kept = 0;
         const auto kept = kernel->RunPackedSelection(
@@ -4808,7 +4855,7 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
         sub_done += sub;
         for (auto& input : std::span(inputs).first(columns.size())) {
           input.first_row += static_cast<uint32_t>(sub);
-          if (input.nulls) input.nulls += sub;
+          if (input.nulls) input.null_offset += static_cast<uint32_t>(sub);
         }
       }
       done += part;
@@ -4831,7 +4878,7 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     if (done != n)
       for (auto& input : std::span(inputs).first(columns.size())) {
         input.first_row += static_cast<uint32_t>(part);
-        if (input.nulls) input.nulls += part;
+        if (input.nulls) input.null_offset += static_cast<uint32_t>(part);
       }
   }
   RETURN_IF_FAIL(ctx->CheckCancelled());
