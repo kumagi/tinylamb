@@ -92,6 +92,18 @@ struct TierC0Result {
     std::span<const JitSortKeySpec> keys, const uint8_t* lhs,
     const uint8_t* rhs) noexcept;
 
+// K6: SIMD (AVX2 / NEON-symmetric with portable fallback) partition/peer
+// boundary mask over `order[0..n)`. Compares the leading `cmp_width` bytes of
+// row `order[i]` against row `order[i - 1]` at byte stride `stride` (e.g.
+// `part_key_width` or `full_key_width` with `stride = sort_layout.key_width`).
+// Writes `out_mask[0] = 1` when `n > 0`, and for `i > 0` writes `1` if key `i`
+// differs from key `i - 1`, else `0`. `cmp_width == 0` marks only row 0 as a
+// boundary. When `order == nullptr`, treats `order[i] == i`. Safe when
+// `n == 0`, or when `keys == nullptr && cmp_width == 0`.
+void ComputeIndexedKeyBoundaryMask(const uint8_t* keys, const uint32_t* order,
+                                   size_t n, size_t stride, size_t cmp_width,
+                                   uint8_t* out_mask) noexcept;
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXPRESSION_TIER_C0_HPP

@@ -3032,5 +3032,84 @@ TEST(TierC0Test, NeriSchneiderDateAndTimeExtractParity) {
   }
 }
 
+TEST(TierC0Test, K6KeyBoundaryMaskContiguousIndexedAndAllWidths) {
+  auto ref_mask = [](const uint8_t* keys, const uint32_t* order, size_t n,
+                     size_t stride, size_t cmp_width) {
+    std::vector<uint8_t> out(n, 0xAA);
+    if (n == 0) return out;
+    out[0] = 1U;
+    for (size_t i = 1; i < n; ++i) {
+      if (cmp_width == 0) {
+        out[i] = 0U;
+        continue;
+      }
+      const size_t ia = order ? order[i - 1] : i - 1;
+      const size_t ib = order ? order[i] : i;
+      out[i] =
+          std::memcmp(keys + ia * stride, keys + ib * stride, cmp_width) != 0
+              ? 1U
+              : 0U;
+    }
+    return out;
+  };
+  ComputeIndexedKeyBoundaryMask(nullptr, nullptr, 0, 8, 8, nullptr);
+  std::vector<uint8_t> zmask(5, 0xFF);
+  ComputeIndexedKeyBoundaryMask(nullptr, nullptr, zmask.size(), 8, 0,
+                                zmask.data());
+  EXPECT_EQ(zmask, (std::vector<uint8_t>{1, 0, 0, 0, 0}));
+
+  const std::array<size_t, 14> widths = {1,  4,  7,  8,  9,  15, 16,
+                                         17, 24, 31, 32, 33, 64, 73};
+  const std::array<size_t, 8> counts = {1, 2, 3, 4, 5, 6, 7, 19};
+  for (size_t w : widths) {
+    for (size_t n : counts) {
+      // Shift by +1 byte to exercise unaligned AVX2/NEON loads under UBSan.
+      std::vector<uint8_t> backing(1U + n * w, 0x33);
+      uint8_t* keys = backing.data() + 1U;
+      for (size_t i = 0; i < n; ++i) {
+        const uint8_t grp = static_cast<uint8_t>((i / 2U) ^ (i == 5 ? 1U : 0U));
+        std::memset(keys + i * w, grp, w);
+        if (i > 0 && (i % 3U == 0U)) {
+          // Flip only the last byte to catch partial-width bugs.
+          keys[i * w + (w - 1U)] ^= 0x01U;
+        }
+      }
+      std::vector<uint8_t> got(n, 0xEE);
+      ComputeIndexedKeyBoundaryMask(keys, nullptr, n, w, w, got.data());
+      const std::vector<uint8_t> want = ref_mask(keys, nullptr, n, w, w);
+      EXPECT_EQ(got, want) << "width=" << w << " n=" << n;
+    }
+  }
+
+  // Indexed prefix vs full-key masks matching SortKeyLayout.
+  const std::array<JitSortKeySpec, 2> specs{{
+      {.kind = JitSortKeyKind::kInt64, .ascending = true, .nullable = false},
+      {.kind = JitSortKeyKind::kInt64, .ascending = true, .nullable = false},
+  }};
+  const SortKeyLayout layout = SortKeyLayout::Build(specs);
+  ASSERT_TRUE(layout.Valid());
+  ASSERT_EQ(layout.key_width, 16U);
+  const std::array<int64_t, 6> p_vals = {1, 2, 1, 2, 1, 2};
+  const std::array<int64_t, 6> o_vals = {10, 20, 10, 20, 30, 20};
+  const void* cvals[2] = {p_vals.data(), o_vals.data()};
+  const uint64_t* cnulls[2] = {nullptr, nullptr};
+  std::vector<uint8_t> enc(6 * layout.key_width, 0);
+  ASSERT_TRUE(EncodeSortKeysColumnsTierC0(specs, {.col_vals = cvals,
+                                                  .col_nulls = cnulls,
+                                                  .count = 6,
+                                                  .out_keys = enc.data()}));
+  const std::array<uint32_t, 6> order = {0, 2, 4, 1, 3, 5};
+  std::vector<uint8_t> part_mask(6, 0xEE);
+  std::vector<uint8_t> peer_mask(6, 0xEE);
+
+  ComputeIndexedKeyBoundaryMask(enc.data(), order.data(), 6, layout.key_width,
+                                layout.offsets[1], part_mask.data());
+  ComputeIndexedKeyBoundaryMask(enc.data(), order.data(), 6, layout.key_width,
+                                layout.key_width, peer_mask.data());
+
+  EXPECT_EQ(part_mask, (std::vector<uint8_t>{1, 0, 0, 1, 0, 0}));
+  EXPECT_EQ(peer_mask, (std::vector<uint8_t>{1, 0, 1, 1, 0, 0}));
+}
+
 }  // namespace
 }  // namespace tinylamb

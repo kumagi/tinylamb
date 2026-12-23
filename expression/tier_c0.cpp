@@ -19,6 +19,12 @@
 #include <utility>
 #include <vector>
 
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#endif
+
 #include "common/platform/endian.hpp"
 #include "common/string_util.hpp"
 #include "expression/binary_expression.hpp"
@@ -5142,6 +5148,151 @@ int32_t CompareSortRowsTierC0(std::span<const JitSortKeySpec> keys,
     }
   }
   return 0;
+}
+
+namespace {
+
+#if (defined(__x86_64__) || defined(__i386__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+#define TINYLAMB_K6_AVX2_TARGET __attribute__((target("avx2")))
+[[nodiscard]] bool HasAvx2K6() noexcept {
+#ifdef __AVX2__
+  return true;
+#else
+  static const bool ok = __builtin_cpu_supports("avx2");
+  return ok;
+#endif
+}
+
+[[nodiscard]] TINYLAMB_K6_AVX2_TARGET bool KeysNotEqualAvx2(
+    const uint8_t* a, const uint8_t* b, size_t len) noexcept {
+  size_t off = 0;
+  while (off + 32U <= len) {
+    const __m256i va =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + off));
+    const __m256i vb =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + off));
+    if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) != -1) {
+      return true;
+    }
+    off += 32U;
+  }
+  if (off + 16U <= len) {
+    const __m128i va =
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + off));
+    const __m128i vb =
+        _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + off));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)) != 0xFFFF) {
+      return true;
+    }
+    off += 16U;
+  }
+  if (off + 8U <= len) {
+    uint64_t wa = 0;
+    uint64_t wb = 0;
+    std::memcpy(&wa, a + off, sizeof(wa));
+    std::memcpy(&wb, b + off, sizeof(wb));
+    if (wa != wb) return true;
+    off += 8U;
+  }
+  if (off + 4U <= len) {
+    uint32_t wa = 0;
+    uint32_t wb = 0;
+    std::memcpy(&wa, a + off, sizeof(wa));
+    std::memcpy(&wb, b + off, sizeof(wb));
+    if (wa != wb) return true;
+    off += 4U;
+  }
+  for (; off < len; ++off) {
+    if (a[off] != b[off]) return true;
+  }
+  return false;
+}
+
+TINYLAMB_K6_AVX2_TARGET void ComputeIndexedKeyBoundaryMaskAvx2(
+    const uint8_t* keys, const uint32_t* order, size_t n, size_t stride,
+    size_t cmp_width, uint8_t* out_mask) noexcept {
+  out_mask[0] = 1U;
+  const uint8_t* prev = keys + (order ? size_t{order[0]} : size_t{0}) * stride;
+  for (size_t i = 1U; i < n; ++i) {
+    const uint8_t* cur = keys + (order ? size_t{order[i]} : i) * stride;
+    out_mask[i] = KeysNotEqualAvx2(prev, cur, cmp_width) ? 1U : 0U;
+    prev = cur;
+  }
+}
+#undef TINYLAMB_K6_AVX2_TARGET
+#elif defined(__ARM_NEON) || defined(__ARM_NEON__)
+[[nodiscard]] bool KeysNotEqualNeon(const uint8_t* a, const uint8_t* b,
+                                    size_t len) noexcept {
+  size_t off = 0;
+  while (off + 16U <= len) {
+    const uint8x16_t va = vld1q_u8(a + off);
+    const uint8x16_t vb = vld1q_u8(b + off);
+    if (vminvq_u8(vceqq_u8(va, vb)) == 0U) {
+      return true;
+    }
+    off += 16U;
+  }
+  if (off + 8U <= len) {
+    uint64_t wa = 0;
+    uint64_t wb = 0;
+    std::memcpy(&wa, a + off, sizeof(wa));
+    std::memcpy(&wb, b + off, sizeof(wb));
+    if (wa != wb) return true;
+    off += 8U;
+  }
+  if (off + 4U <= len) {
+    uint32_t wa = 0;
+    uint32_t wb = 0;
+    std::memcpy(&wa, a + off, sizeof(wa));
+    std::memcpy(&wb, b + off, sizeof(wb));
+    if (wa != wb) return true;
+    off += 4U;
+  }
+  for (; off < len; ++off) {
+    if (a[off] != b[off]) return true;
+  }
+  return false;
+}
+#endif
+
+}  // namespace
+
+void ComputeIndexedKeyBoundaryMask(const uint8_t* keys, const uint32_t* order,
+                                   size_t n, size_t stride, size_t cmp_width,
+                                   uint8_t* out_mask) noexcept {
+  if (n == 0 || out_mask == nullptr) {
+    return;
+  }
+  if (cmp_width == 0) {
+    out_mask[0] = 1U;
+    if (n > 1U) {
+      std::memset(out_mask + 1, 0, n - 1U);
+    }
+    return;
+  }
+  if (keys == nullptr || stride < cmp_width) {
+    return;
+  }
+#if (defined(__x86_64__) || defined(__i386__)) && \
+    (defined(__GNUC__) || defined(__clang__))
+  if (HasAvx2K6()) {
+    ComputeIndexedKeyBoundaryMaskAvx2(keys, order, n, stride, cmp_width,
+                                      out_mask);
+    return;
+  }
+#endif
+  out_mask[0] = 1U;
+  const uint8_t* prev = keys + (order ? size_t{order[0]} : size_t{0}) * stride;
+  for (size_t i = 1U; i < n; ++i) {
+    const uint8_t* cur = keys + (order ? size_t{order[i]} : i) * stride;
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+    out_mask[i] = KeysNotEqualNeon(prev, cur, cmp_width) ? 1U : 0U;
+#else
+    out_mask[i] = std::memcmp(prev, cur, cmp_width) != 0 ? 1U : 0U;
+#endif
+    prev = cur;
+  }
 }
 
 }  // namespace tinylamb
