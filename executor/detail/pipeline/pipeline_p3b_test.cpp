@@ -3395,6 +3395,7 @@ TEST(PipelineP3bTest, TopNK15SkipsSyncCompileBelowMinRows) {
   std::string explain;
   std::vector<Row> rows;
   {
+    const ScopedEnvVar single_thread("TINYLAMB_MAX_THREADS", "1");
     const ScopedEnvVar enable_jit("TINYLAMB_DISABLE_STAGE_JIT", nullptr);
     TransactionContext ro = db->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(QueryResult, er,
