@@ -14,6 +14,7 @@
 #include "executor/detail/ce_feedback.hpp"
 #include "expression/rewrite.hpp"
 #include "plan/cascades.hpp"
+#include "plan/ir/matview_candidate.hpp"
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/query_data.hpp"
 #include "type/column.hpp"
@@ -49,6 +50,9 @@ struct OptimizerOptions {
   // Independent LayoutGeneration-scoped LRU cardinality feedback cache
   // (Phase 7B, docs/ir/74-lambir.md §4.12).
   const feedback::CeFeedbackCache* ce_feedback{nullptr};
+  // Pre-normalized SPJG signatures for fresh materialized views (Goldstein &
+  // Larson 2001). Empty when the DB has no fresh candidate MVs.
+  std::vector<plan_ir::MatViewCandidate> matview_candidates{};
 
   [[nodiscard]] static const OptimizerOptions& Default() {
     static const OptimizerOptions options = [] {

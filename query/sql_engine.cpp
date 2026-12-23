@@ -7239,6 +7239,383 @@ OptimizerOptions SqlEngine::BuildOptimizerOptions() const {
   return opts;
 }
 
+void SqlEngine::PopulateMatViewCandidates(TxnCtx& ctx,
+                                          const vector<string>& physical_tables,
+                                          OptimizerOptions* opts,
+                                          bool* has_any_mv_out) const {
+  if (has_any_mv_out != nullptr) {
+    *has_any_mv_out = false;
+  }
+  if (database_ == nullptr || opts == nullptr ||
+      !database_->HasAnyMaterializedViews()) {
+    return;
+  }
+  StatusOr<vector<string>> mv_names =
+      database_->ListMaterializedViewDefinitions(ctx);
+  if (!mv_names.HasValue() || mv_names.Value().empty()) {
+    return;
+  }
+  // Mark before the empty-FROM early return so 0-FROM outer queries with
+  // MV-rewritten scalar subqueries never retain a stale plan-cache candidate
+  // across NestedPrepareState save/restore.
+  if (has_any_mv_out != nullptr) {
+    *has_any_mv_out = true;
+  }
+  if (physical_tables.empty()) {
+    return;
+  }
+  std::unordered_set<string> q_tables;
+  for (const string& t : physical_tables) {
+    q_tables.insert(AsciiToLower(t));
+  }
+  auto split_and = [](const Expr& e, vector<Expr>* out) {
+    vector<Expr> st;
+    if (e) st.push_back(e);
+    while (!st.empty()) {
+      Expr cur = std::move(st.back());
+      st.pop_back();
+      if (!cur) continue;
+      if (cur->Type() == TT::kBinaryExp &&
+          cur->AsBinaryExpression().Op() == BO::kAnd) {
+        st.push_back(cur->AsBinaryExpression().Right());
+        st.push_back(cur->AsBinaryExpression().Left());
+      } else {
+        out->push_back(std::move(cur));
+      }
+    }
+  };
+  using TableSharedPtr = std::shared_ptr<Table>;
+  auto resolve_mv_col =
+      [](const CN& raw, const vector<pair<string, TableSharedPtr>>& alias_tbls)
+      -> optional<CN> {
+    if (raw.name.empty() || raw.name == "*") return nullopt;
+    if (!raw.schema.empty()) {
+      const string ls = AsciiToLower(raw.schema);
+      for (const auto& [al, _] : alias_tbls) {
+        if (al == ls) return CN(ls, AsciiToLower(raw.name));
+      }
+      return nullopt;
+    }
+    optional<CN> hit;
+    for (const auto& [al, tbl] : alias_tbls) {
+      if (tbl != nullptr && tbl->GetSchema().Offset(CN("", raw.name)) >= 0) {
+        if (hit.has_value()) return nullopt;
+        hit = CN(al, AsciiToLower(raw.name));
+      }
+    }
+    return hit;
+  };
+  auto canonicalize_expr =
+      [&](const Expr& expr,
+          const vector<pair<string, TableSharedPtr>>& alias_tbls,
+          bool* ok) -> Expr {
+    auto walk = [&](auto&& self, const Expr& e) -> Expr {
+      if (!e || !*ok) return e;
+      if (e->Type() == TT::kColumnValue) {
+        auto r = resolve_mv_col(e->AsColumnValue().GetColumnName(), alias_tbls);
+        if (!r.has_value()) {
+          *ok = false;
+          return e;
+        }
+        return ColumnValueExp(*r);
+      }
+      vector<Expr> kids = ExpressionChildren(e);
+      bool changed = false;
+      for (Expr& k : kids) {
+        Expr nk = self(self, k);
+        if (!*ok) return e;
+        if (nk != k) {
+          k = std::move(nk);
+          changed = true;
+        }
+      }
+      return changed ? WithExpressionChildren(e, std::move(kids)) : e;
+    };
+    return walk(walk, expr);
+  };
+
+  for (const string& mv_name : mv_names.Value()) {
+    const string mv_low = AsciiToLower(mv_name);
+    if (q_tables.contains(mv_low) ||
+        ctx.ResolveTempTableName(mv_name).has_value()) {
+      continue;
+    }
+    Database::MaterializedViewMeta meta;
+    StatusOr<bool> fresh_or =
+        database_->IsMaterializedViewFresh(ctx, mv_name, &meta);
+    if (!fresh_or.HasValue() || !fresh_or.Value()) {
+      continue;
+    }
+    std::unordered_map<string, page_id_t> dep_pids;
+    bool overlaps = false;
+    for (const auto& dep : meta.base_deps) {
+      dep_pids.emplace(dep.table_name, dep.first_pid);
+      if (q_tables.contains(dep.table_name)) {
+        overlaps = true;
+      }
+    }
+    if (!overlaps) {
+      continue;
+    }
+    StatusOr<string> def_or =
+        database_->GetMaterializedViewDefinition(ctx, mv_name);
+    if (!def_or.HasValue()) {
+      continue;
+    }
+    const auto parsed = GoogleSqlFrontend::Parse(def_or.Value());
+    if (!parsed.ok) {
+      continue;
+    }
+    auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+    if (!ast.HasValue() || !ast.Value()) {
+      continue;
+    }
+    auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), def_or.Value());
+    if (!visited.HasValue() || !visited.Value() ||
+        visited.Value()->Type() != ST::kSelect) {
+      continue;
+    }
+    const auto& mv_sel = dynamic_cast<const SelectStatement&>(*visited.Value());
+    if (!mv_sel.WithQueries().empty() || !mv_sel.UnionAll().empty() ||
+        mv_sel.UnionDistinct() || mv_sel.GetSetOperationTree() != nullptr ||
+        mv_sel.Distinct() || mv_sel.HasDistinctOn() ||
+        mv_sel.Having() != nullptr || mv_sel.Qualify() != nullptr ||
+        !mv_sel.OrderBy().empty() || mv_sel.HasLimit() ||
+        mv_sel.Offset() != 0 || mv_sel.WithTies() || mv_sel.IsGroupAll() ||
+        mv_sel.IsGroupByAll() || !mv_sel.GroupByOrdinals().empty() ||
+        !mv_sel.GroupingSets().empty() || !mv_sel.GroupingSetKeys().empty() ||
+        mv_sel.Sources().empty()) {
+      continue;
+    }
+    StatusOr<TableSharedPtr> mv_tbl_or = ctx.GetTable(mv_name);
+    if (!mv_tbl_or.HasValue() || mv_tbl_or.Value() == nullptr ||
+        mv_tbl_or.Value()->FirstPageId() != meta.self_first_pid) {
+      continue;
+    }
+    const Schema& mv_schema = mv_tbl_or.Value()->GetSchema();
+    if (mv_schema.ColumnCount() != mv_sel.SelectList().size()) {
+      continue;
+    }
+    {
+      std::unordered_set<string> seen_out_cols;
+      bool dup_out = false;
+      for (size_t i = 0; i < mv_schema.ColumnCount(); ++i) {
+        if (!seen_out_cols
+                 .insert(AsciiToLower(mv_schema.GetColumn(i).Name().name))
+                 .second) {
+          dup_out = true;
+          break;
+        }
+      }
+      if (dup_out) {
+        continue;
+      }
+    }
+    plan_ir::MatViewCandidate cand;
+    cand.mv_name = mv_low;
+    cand.mv_schema = mv_schema;
+    vector<pair<string, TableSharedPtr>> alias_tbls;
+    std::unordered_set<string> seen_aliases;
+    vector<Expr> raw_conj;
+    bool valid = true;
+    for (const SelectSource& ss : mv_sel.Sources()) {
+      if (ss.query != nullptr || ss.sample.has_value() ||
+          ss.unnest != nullptr || ss.table.empty() ||
+          !ss.using_columns.empty() || ss.from_nested_join ||
+          !ss.nested_sources.empty() || ss.is_lateral ||
+          ss.vector_search.has_value() || !ss.offset_alias.empty() ||
+          ctx.ResolveTempTableName(ss.table).has_value() ||
+          (ss.join_type != JoinType::kInner &&
+           ss.join_type != JoinType::kCross)) {
+        valid = false;
+        break;
+      }
+      StatusOr<TableSharedPtr> bt_or = ctx.GetTable(ss.table);
+      if (!bt_or.HasValue() || bt_or.Value() == nullptr) {
+        valid = false;
+        break;
+      }
+      const string al = AsciiToLower(ss.alias.empty() ? ss.table : ss.alias);
+      if (!seen_aliases.insert(al).second) {
+        valid = false;
+        break;
+      }
+      const string phys = AsciiToLower(bt_or.Value()->GetSchema().Name());
+      const auto dep_it = dep_pids.find(phys);
+      if (dep_it == dep_pids.end() ||
+          dep_it->second != bt_or.Value()->FirstPageId()) {
+        valid = false;
+        break;
+      }
+      cand.base_tables.emplace_back(al, phys);
+      alias_tbls.emplace_back(al, bt_or.Value());
+      split_and(ss.join_condition, &raw_conj);
+    }
+    if (!valid) {
+      continue;
+    }
+    auto lookup_mv_col_meta = [&](const CN& canon) -> const Column* {
+      for (const auto& [al, tbl] : alias_tbls) {
+        if (al != canon.schema || tbl == nullptr) continue;
+        const int off = tbl->GetSchema().Offset(CN("", canon.name));
+        if (off >= 0 &&
+            static_cast<size_t>(off) < tbl->GetSchema().ColumnCount()) {
+          return &tbl->GetSchema().GetColumn(static_cast<size_t>(off));
+        }
+      }
+      return nullptr;
+    };
+    split_and(mv_sel.WhereClause(), &raw_conj);
+    for (const Expr& raw_p : raw_conj) {
+      const EffectSummary eff = SummarizeEffects(raw_p);
+      if (eff.volatility != Volatility::kImmutable || eff.has_query ||
+          eff.has_lambda || eff.has_window || eff.has_param_slot ||
+          rd::ContainsQuery(raw_p)) {
+        valid = false;
+        break;
+      }
+      bool ok = true;
+      Expr norm = canonicalize_expr(raw_p, alias_tbls, &ok);
+      if (!ok) {
+        valid = false;
+        break;
+      }
+      bool is_equi = false;
+      if (norm && norm->Type() == TT::kBinaryExp &&
+          norm->AsBinaryExpression().Op() == BO::kEquals &&
+          norm->AsBinaryExpression().Left() &&
+          norm->AsBinaryExpression().Right() &&
+          norm->AsBinaryExpression().Left()->Type() == TT::kColumnValue &&
+          norm->AsBinaryExpression().Right()->Type() == TT::kColumnValue) {
+        const CN& lc =
+            norm->AsBinaryExpression().Left()->AsColumnValue().GetColumnName();
+        const CN& rc =
+            norm->AsBinaryExpression().Right()->AsColumnValue().GetColumnName();
+        const Column* lm = lookup_mv_col_meta(lc);
+        const Column* rm = lookup_mv_col_meta(rc);
+        if (lc != rc && lm != nullptr && rm != nullptr &&
+            lm->Type() == rm->Type() && lm->IsUnsigned() == rm->IsUnsigned() &&
+            lm->IsBool() == rm->IsBool() &&
+            lm->GetCollation() == rm->GetCollation() &&
+            lm->GetCollation() == static_cast<uint8_t>(Collation::kNone) &&
+            lm->NumericPrecision() == rm->NumericPrecision() &&
+            lm->NumericScale() == rm->NumericScale() &&
+            lm->Type() != VT::kDouble) {
+          is_equi = true;
+        }
+      }
+      if (is_equi) {
+        cand.equi_join_preds.push_back(std::move(norm));
+      } else {
+        cand.residual_preds.push_back(std::move(norm));
+      }
+    }
+    if (!valid) {
+      continue;
+    }
+    std::unordered_map<string, size_t> gb_key_to_idx;
+    for (const Expr& g : mv_sel.GroupBy()) {
+      if (!g || g->Type() != TT::kColumnValue) {
+        valid = false;
+        break;
+      }
+      auto rc = resolve_mv_col(g->AsColumnValue().GetColumnName(), alias_tbls);
+      if (!rc.has_value()) {
+        valid = false;
+        break;
+      }
+      const string gkey = rc->schema + "." + rc->name;
+      if (!gb_key_to_idx.contains(gkey)) {
+        gb_key_to_idx.emplace(gkey, cand.group_by_cols.size());
+        cand.group_by_cols.push_back(*rc);
+        cand.group_by_output_cols.emplace_back();
+      }
+    }
+    if (!valid) {
+      continue;
+    }
+    bool saw_agg = false;
+    for (size_t i = 0; i < mv_sel.SelectList().size(); ++i) {
+      const Expr& e = mv_sel.SelectList()[i].expression;
+      const string out_col = mv_schema.GetColumn(i).Name().name;
+      if (!e) {
+        valid = false;
+        break;
+      }
+      const EffectSummary eff = SummarizeEffects(e);
+      if (eff.volatility != Volatility::kImmutable || eff.has_query ||
+          eff.has_lambda || eff.has_window || eff.has_param_slot ||
+          rd::ContainsQuery(e)) {
+        valid = false;
+        break;
+      }
+      if (e->Type() == TT::kColumnValue) {
+        auto rc =
+            resolve_mv_col(e->AsColumnValue().GetColumnName(), alias_tbls);
+        if (!rc.has_value()) {
+          valid = false;
+          break;
+        }
+        const auto git = gb_key_to_idx.find(rc->schema + "." + rc->name);
+        if (git == gb_key_to_idx.end()) {
+          valid = false;
+          break;
+        }
+        cand.group_by_output_cols[git->second] = out_col;
+      } else if (e->Type() == TT::kAggregateExp) {
+        const auto& a = e->AsAggregateExpression();
+        if (a.Distinct() || a.NeedsGroupContext() || a.HasWhereFilter() ||
+            a.HasInnerGroupBy() ||
+            a.GetPartialMode() != PartialAggMode::kNone || a.IgnoreNulls() ||
+            a.RespectNulls() ||
+            (a.GetType() != AggregationType::kSum &&
+             a.GetType() != AggregationType::kCount &&
+             a.GetType() != AggregationType::kMin &&
+             a.GetType() != AggregationType::kMax)) {
+          valid = false;
+          break;
+        }
+        saw_agg = true;
+        const bool is_star =
+            a.GetType() == AggregationType::kCount &&
+            (!a.Child() ||
+             (a.Child()->Type() == TT::kColumnValue &&
+              a.Child()->AsColumnValue().GetColumnName().name == "*"));
+        Expr arg_norm;
+        if (!is_star) {
+          bool ok = true;
+          arg_norm = canonicalize_expr(a.Child(), alias_tbls, &ok);
+          if (!ok || !arg_norm) {
+            valid = false;
+            break;
+          }
+        }
+        cand.agg_outputs.push_back({.agg_type = a.GetType(),
+                                    .is_star = is_star,
+                                    .input_expr = std::move(arg_norm),
+                                    .output_col = out_col});
+      } else {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid || (!saw_agg && cand.group_by_cols.empty())) {
+      continue;
+    }
+    for (const string& go : cand.group_by_output_cols) {
+      if (go.empty()) {
+        valid = false;
+        break;
+      }
+    }
+    if (!valid) {
+      continue;
+    }
+    cand.is_grouped = true;
+    opts->matview_candidates.push_back(std::move(cand));
+  }
+}
+
 StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
     const SelStmt& raw_select, TxnCtx& ctx, const LiftedCtes* lifted,
     const unordered_map<string, Plan>* derived_plans, Plan* derived_plan_out) {
@@ -7483,6 +7860,19 @@ StatusOr<Executor> SqlEngine::ExecuteGroupedSelect(
       database_ != nullptr ? SnapshotTableStatsEpochs(*database_, core, ctx)
                            : vector<pair<string, uint64_t>>{};
   OptimizerOptions core_opt_options = BuildOptimizerOptions();
+  {
+    vector<string> q_phys;
+    q_phys.reserve(core.from_.size());
+    for (const string& rel : core.from_) {
+      const auto ait = core.aliases_.find(rel);
+      q_phys.push_back(ait != core.aliases_.end() ? ait->second : rel);
+    }
+    bool has_any_mv = false;
+    PopulateMatViewCandidates(ctx, q_phys, &core_opt_options, &has_any_mv);
+    if (has_any_mv) {
+      clear_plan_cache_candidate();
+    }
+  }
   if (ce_feedback_ != nullptr && database_ != nullptr &&
       !ctx.HasUncommittedStatsUpdate()) {
     for (const auto& [tbl, ep] : core_fill_stats_epochs) {
@@ -8146,6 +8536,19 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
 
   const auto optimize_logical = [&]() -> StatusOr<Plan> {
     OptimizerOptions opt_options = BuildOptimizerOptions();
+    {
+      vector<string> q_phys;
+      q_phys.reserve(builder.BaseTables().size());
+      for (const auto& [rel, phys] : builder.BaseTables()) {
+        (void)rel;
+        q_phys.push_back(phys);
+      }
+      bool has_any_mv = false;
+      PopulateMatViewCandidates(ctx, q_phys, &opt_options, &has_any_mv);
+      if (has_any_mv) {
+        clear_plan_cache_candidate();
+      }
+    }
     // All callers may wrap the resulting plan in enclosing Projection/GroupBy/
     // Window/QUALIFY/DISTINCT ON outside the Memo; disable outer_to_anti
     // because AncestorsAllowAntiJoin treats empty ancestors as allowing it.
@@ -13033,6 +13436,19 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
                            : vector<pair<string, uint64_t>>{};
   // Clustered order is a revocable proof; never cache plans that rely on it.
   OptimizerOptions opt_options = BuildOptimizerOptions();
+  {
+    vector<string> q_phys;
+    q_phys.reserve(query.from_.size());
+    for (const string& rel : query.from_) {
+      const auto ait = query.aliases_.find(rel);
+      q_phys.push_back(ait != query.aliases_.end() ? ait->second : rel);
+    }
+    bool has_any_mv = false;
+    PopulateMatViewCandidates(ctx, q_phys, &opt_options, &has_any_mv);
+    if (has_any_mv) {
+      clear_plan_cache_candidate();
+    }
+  }
   if (ce_feedback_ != nullptr && database_ != nullptr &&
       !ctx.HasUncommittedStatsUpdate()) {
     for (const auto& [tbl, ep] : fill_stats_epochs) {

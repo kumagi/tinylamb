@@ -233,6 +233,8 @@ class TransactionContext {
   [[nodiscard]] bool HasUncommittedStatsUpdate() const noexcept {
     return !txn_.IsFinished() && txn_.IsStatsDirty();
   }
+  [[nodiscard]] std::optional<std::string> ResolveTempTableName(
+      std::string_view logical_name) const;
 
   void set_evaluation_context(EvaluationContext* context) {
     evaluation_context_ = context;
@@ -351,8 +353,6 @@ class TransactionContext {
       catalog_->BumpCatalogEpoch();
     }
   }
-  std::optional<std::string> ResolveTempTableName(
-      std::string_view logical_name) const;
   std::string_view ResolvePhysicalName(
       std::string_view name, std::optional<std::string>* storage) const;
   static bool LookupThreadRuntimeOverride(

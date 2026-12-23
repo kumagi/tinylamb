@@ -230,6 +230,9 @@ class SqlEngine {
 
   // Implemented in query/sql_engine.cpp.
   [[nodiscard]] OptimizerOptions BuildOptimizerOptions() const;
+  void PopulateMatViewCandidates(
+      TransactionContext& ctx, const std::vector<std::string>& physical_tables,
+      OptimizerOptions* opts, bool* has_any_mv_out) const;
   StatusOr<Executor> ExecuteSelect(TransactionContext& ctx,
                                    std::unique_ptr<SelectStatement> select);
   StatusOr<Executor> ExecuteSelectImpl(TransactionContext& ctx,

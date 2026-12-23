@@ -534,4 +534,208 @@ TEST_F(MaterializedViewTest, RenameRoundTripViewAndVolatilityStayStale) {
             false);
 }
 
+TEST_F(MaterializedViewTest, SpjgMatchingRollupStaleFallbackAndRefresh) {
+  Run("CREATE TABLE mvm_dim (id INT64 PRIMARY KEY, region INT64 NOT NULL);");
+  Run("CREATE TABLE mvm_fact (id INT64 PRIMARY KEY, d_id INT64 NOT NULL, "
+      "cat INT64 NOT NULL, amt INT64 NOT NULL);");
+  for (int i = 0; i < 8; ++i) {
+    Run("INSERT INTO mvm_dim VALUES (" + std::to_string(i) + ", " +
+        std::to_string(i % 4) + ");");
+  }
+  for (int i = 0; i < 200; ++i) {
+    Run("INSERT INTO mvm_fact VALUES (" + std::to_string(i) + ", " +
+        std::to_string(i % 8) + ", " + std::to_string(i % 3) + ", " +
+        std::to_string((i % 10) + 1) + ");");
+  }
+  Run("ANALYZE TABLE mvm_dim;");
+  Run("ANALYZE TABLE mvm_fact;");
+  Run("CREATE MATERIALIZED VIEW mvm_sales AS "
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt, COUNT(*) AS cnt "
+      "FROM mvm_fact f JOIN mvm_dim d ON f.d_id = d.id "
+      "GROUP BY d.region, f.cat;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  auto explain_of = [&](const std::string& sql) {
+    auto ex = engine_->Execute(*context_, "EXPLAIN " + sql);
+    EXPECT_TRUE(ex.HasValue()) << sql << ": " << last_error_;
+    std::string text;
+    Row r;
+    while (ex.HasValue() && ex.Value().Next(&r)) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        text.append(r[0].value.varchar_value);
+        text.push_back('\n');
+      }
+    }
+    return text;
+  };
+  const std::string exact_sql =
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt, COUNT(*) AS cnt "
+      "FROM mvm_fact f JOIN mvm_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 1 GROUP BY d.region, f.cat ORDER BY d.region, f.cat";
+  const std::string rollup_sql =
+      "SELECT d.region, SUM(f.amt) AS total_amt, COUNT(*) AS cnt "
+      "FROM mvm_fact f JOIN mvm_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 1 GROUP BY d.region ORDER BY d.region";
+  const std::string empty_global_sql =
+      "SELECT SUM(f.amt) AS total_amt, COUNT(*) AS cnt "
+      "FROM mvm_fact f JOIN mvm_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 99";
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  const std::string ex_exact = explain_of(exact_sql);
+  EXPECT_NE(ex_exact.find("mvm_sales"), std::string::npos) << ex_exact;
+  EXPECT_EQ(ex_exact.find("FullScan: mvm_fact"), std::string::npos) << ex_exact;
+  EXPECT_EQ(ex_exact.find("IndexScan: mvm_fact"), std::string::npos)
+      << ex_exact;
+  const std::string ex_rollup = explain_of(rollup_sql);
+  EXPECT_NE(ex_rollup.find("mvm_sales"), std::string::npos) << ex_rollup;
+  EXPECT_EQ(ex_rollup.find("FullScan: mvm_fact"), std::string::npos)
+      << ex_rollup;
+  const auto exact_fresh = Run(exact_sql);
+  EXPECT_EQ(exact_fresh.size(), 9U);
+  const auto rollup_fresh = Run(rollup_sql);
+  EXPECT_EQ(rollup_fresh.size(), 3U);
+  EXPECT_EQ(Run(empty_global_sql),
+            (std::vector<Row>{Row({Value(), Value(int64_t{0})})}));
+  // Direct self-query must never self-rewrite into a cycle.
+  const auto self_rows =
+      Run("SELECT region, SUM(cnt) FROM mvm_sales GROUP BY region ORDER BY "
+          "region");
+  EXPECT_EQ(self_rows.size(), 4U);
+
+  // Uncommitted DML immediately invalidates MV rewrite inside same txn.
+  Run("INSERT INTO mvm_fact VALUES (200, 1, 0, 1000);");
+  const std::string ex_stale = explain_of(exact_sql);
+  EXPECT_EQ(ex_stale.find("mvm_sales"), std::string::npos) << ex_stale;
+  const auto exact_stale = Run(exact_sql);
+  EXPECT_NE(exact_stale, exact_fresh);
+
+  // Refresh restores freshness and re-enables MV rewrite with updated rows.
+  ASSERT_FALSE(Fails("REFRESH MATERIALIZED VIEW mvm_sales;")) << last_error_;
+  const std::string ex_refreshed = explain_of(exact_sql);
+  EXPECT_NE(ex_refreshed.find("mvm_sales"), std::string::npos) << ex_refreshed;
+  EXPECT_EQ(Run(exact_sql), exact_stale);
+}
+
+TEST_F(MaterializedViewTest, SpjgSoundnessGuardsAndEdgeCases) {
+  auto explain_of = [&](const std::string& sql) {
+    auto ex = engine_->Execute(*context_, "EXPLAIN " + sql);
+    EXPECT_TRUE(ex.HasValue()) << sql << ": " << last_error_;
+    std::string text;
+    Row r;
+    while (ex.HasValue() && ex.Value().Next(&r)) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        text.append(r[0].value.varchar_value);
+        text.push_back('\n');
+      }
+    }
+    return text;
+  };
+
+  Run("CREATE TABLE mvg_dim (id INT64 PRIMARY KEY, region INT64);");
+  Run("CREATE TABLE mvg_fact (id INT64 PRIMARY KEY, d_id INT64, "
+      "cat INT64, amt INT64);");
+  Run("INSERT INTO mvg_dim VALUES (1, 1), (2, 2), (3, NULL);");
+  Run("INSERT INTO mvg_fact VALUES (1, 1, 10, 5), (2, 2, 10, NULL), "
+      "(3, 3, 20, 7);");
+  Run("CREATE MATERIALIZED VIEW mvg_sales AS "
+      "SELECT d.region, f.cat, SUM(f.amt) AS s, COUNT(*) AS cnt, "
+      "COUNT(f.amt) AS cnt_amt FROM mvg_fact f JOIN mvg_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 1 GROUP BY d.region, f.cat;");
+  Run("CREATE MATERIALIZED VIEW mvg_global AS "
+      "SELECT SUM(amt) AS s, COUNT(*) AS cnt FROM mvg_fact;");
+  Run("CREATE MATERIALIZED VIEW mvg_using AS "
+      "SELECT d.region, COUNT(*) AS cnt "
+      "FROM mvg_fact f JOIN mvg_dim d USING (id) GROUP BY d.region;");
+  Run("CREATE MATERIALIZED VIEW mvg_selfeq AS "
+      "SELECT region, COUNT(*) AS cnt FROM mvg_dim "
+      "WHERE region = region GROUP BY region;");
+  Run("CREATE TABLE mvg_u (id INT64 PRIMARY KEY, u UINT64 NOT NULL, v INT64);");
+  Run("INSERT INTO mvg_u VALUES (1, 10, 1), (2, 200, 2);");
+  Run("CREATE MATERIALIZED VIEW mvg_u_mv AS "
+      "SELECT u, SUM(v) AS s FROM mvg_u WHERE u >= 100 GROUP BY u;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  // Range subsumption hit (d.region >= 2 implies d.region >= 1) +
+  // COUNT(nullable) vs COUNT(*).
+  const std::string sub_hit =
+      "SELECT d.region, SUM(f.amt) AS s, COUNT(*) AS cnt, "
+      "COUNT(f.amt) AS cnt_amt FROM mvg_fact f JOIN mvg_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 2 GROUP BY d.region ORDER BY d.region";
+  EXPECT_NE(explain_of(sub_hit).find("mvg_sales"), std::string::npos);
+  EXPECT_EQ(Run(sub_hit),
+            (std::vector<Row>{Row({Value(int64_t{2}), Value(),
+                                   Value(int64_t{1}), Value(int64_t{0})})}));
+  // Range subsumption miss (d.region >= 0 does not imply d.region >= 1).
+  const std::string sub_miss =
+      "SELECT d.region, SUM(f.amt) AS s FROM mvg_fact f "
+      "JOIN mvg_dim d ON f.d_id = d.id WHERE d.region >= 0 GROUP BY d.region";
+  EXPECT_EQ(explain_of(sub_miss).find("mvg_sales"), std::string::npos);
+  // Global ungrouped MV + false compensating filter must return 1 row (NULL,0).
+  EXPECT_EQ(Run("SELECT SUM(amt) AS s, COUNT(*) AS cnt FROM mvg_fact "
+                "WHERE 1 = 2;"),
+            (std::vector<Row>{Row({Value(), Value(int64_t{0})})}));
+  // JOIN ... USING must never be treated as CROSS JOIN.
+  const std::string using_q =
+      "SELECT d.region, COUNT(*) AS cnt FROM mvg_fact f "
+      "JOIN mvg_dim d ON f.id = d.id GROUP BY d.region";
+  const std::string using_cross_q =
+      "SELECT d.region, COUNT(*) AS cnt FROM mvg_fact f CROSS JOIN mvg_dim d "
+      "GROUP BY d.region";
+  EXPECT_EQ(explain_of(using_cross_q).find("mvg_using"), std::string::npos);
+  EXPECT_EQ(Run(using_q).size(), 3U);
+  // Self-equality WHERE region = region must not drop NULLs on unfiltered
+  // query.
+  const std::string selfeq_q =
+      "SELECT region, COUNT(*) AS cnt FROM mvg_dim GROUP BY region "
+      "ORDER BY region";
+  EXPECT_EQ(explain_of(selfeq_q).find("mvg_selfeq"), std::string::npos);
+  EXPECT_EQ(Run(selfeq_q).size(), 3U);
+  // Signed/unsigned range bound must not falsely subsume u >= 100 from u >= -1.
+  const std::string u_q =
+      "SELECT u, SUM(v) AS s FROM mvg_u WHERE u >= -1 GROUP BY u ORDER BY u";
+  EXPECT_EQ(explain_of(u_q).find("mvg_u_mv"), std::string::npos);
+  EXPECT_EQ(Run(u_q).size(), 2U);
+
+  // Self-join bijection.
+  Run("CREATE TABLE mvg_e (a INT64 NOT NULL, b INT64 NOT NULL);");
+  Run("INSERT INTO mvg_e VALUES (1, 2), (2, 3), (1, 3);");
+  Run("CREATE MATERIALIZED VIEW mvg_p2 AS "
+      "SELECT x.a, y.b, COUNT(*) AS cnt "
+      "FROM mvg_e x JOIN mvg_e y ON x.b = y.a GROUP BY x.a, y.b;");
+  const std::string p2_q =
+      "SELECT e2.a, e1.b, COUNT(*) AS cnt "
+      "FROM mvg_e e2 JOIN mvg_e e1 ON e2.b = e1.a GROUP BY e2.a, e1.b";
+  EXPECT_NE(explain_of(p2_q).find("mvg_p2"), std::string::npos);
+  EXPECT_EQ(Run(p2_q),
+            (std::vector<Row>{Row(
+                {Value(int64_t{1}), Value(int64_t{3}), Value(int64_t{1})})}));
+
+  // 0-FROM outer query with MV-rewritten scalar subquery invalidates after DML.
+  const std::string scalar_q = "SELECT (SELECT SUM(amt) FROM mvg_fact) AS s;";
+  EXPECT_EQ(Run(scalar_q), (std::vector<Row>{Row({Value(int64_t{12})})}));
+  Run("INSERT INTO mvg_fact VALUES (4, 1, 10, 8);");
+  EXPECT_EQ(Run(scalar_q), (std::vector<Row>{Row({Value(int64_t{20})})}));
+  ASSERT_EQ(context_->txn_.Abort(), Status::kSuccess);
+
+  // TEMP TABLE shadowing persistent MV must not scan the temp table.
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  Run("CREATE TEMP TABLE mvg_global (s INT64, cnt INT64);");
+  Run("INSERT INTO mvg_global VALUES (999, 999);");
+  EXPECT_EQ(explain_of("SELECT SUM(amt) AS s, COUNT(*) AS cnt FROM mvg_fact;")
+                .find("mvg_global"),
+            std::string::npos);
+  EXPECT_EQ(Run("SELECT SUM(amt) AS s, COUNT(*) AS cnt FROM mvg_fact;"),
+            (std::vector<Row>{Row({Value(int64_t{12}), Value(int64_t{3})})}));
+
+  // TEMP TABLE shadowing persistent base table must not rewrite to persistent
+  // MV.
+  Run("CREATE TEMP TABLE mvg_fact (id INT64, d_id INT64, cat INT64, "
+      "amt INT64);");
+  Run("INSERT INTO mvg_fact VALUES (1, 1, 10, 777);");
+  EXPECT_EQ(Run("SELECT SUM(amt) AS s, COUNT(*) AS cnt FROM mvg_fact;"),
+            (std::vector<Row>{Row({Value(int64_t{777}), Value(int64_t{1})})}));
+}
+
 }  // namespace tinylamb

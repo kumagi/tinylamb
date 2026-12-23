@@ -39,6 +39,7 @@
 #include "plan/empty_plan.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/limit_plan.hpp"
+#include "plan/matview_match.hpp"
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/normalize/pass_manager.hpp"
 #include "plan/normalize/rbo_passes.hpp"
@@ -6730,6 +6731,9 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
 
   ASSIGN_OR_RETURN(GroupId, root,
                    normalize::ImportLogicalTreeIntoMemo(query.tree, memo));
+  if (!opts.matview_candidates.empty() && !req.require_row_position) {
+    (void)InjectMatViewAlternatives(memo, root, opts.matview_candidates, rctx);
+  }
 
   const cascades::ImplementationRuleSet* impl = &DefaultImplementationRules();
   cascades::ImplementationRuleSet custom_impl;
@@ -8198,6 +8202,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   ASSIGN_OR_RETURN(GroupId, imported_root,
                    normalize::ImportLogicalTreeIntoMemo(ltree, memo));
   root = imported_root;
+  if (!opts.matview_candidates.empty() && !q.require_row_position_) {
+    (void)InjectMatViewAlternatives(memo, root, opts.matview_candidates, rctx);
+  }
 
   cascades::PhysicalProperties props;
   props.require_row_position = q.require_row_position_;

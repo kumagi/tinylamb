@@ -716,6 +716,7 @@ tinylamb_add_layer(tinylamb_executor
         plan/distribution.cpp
         executor/detail/rpt_transfer_graph.cpp
         plan/rpt_transfer_pass.cpp
+        plan/matview_match.cpp
         plan/limit_plan.cpp
         plan/sample_plan.cpp
         plan/group_by_plan.cpp

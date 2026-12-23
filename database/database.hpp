@@ -136,6 +136,9 @@ class Database final : public CatalogReader {
                                        page_id_t first_pid);
   Status BumpTableDataEpochInTxn(TransactionContext& ctx, page_id_t first_pid);
   [[nodiscard]] bool IsMvWatchedTable(page_id_t first_pid) const;
+  [[nodiscard]] bool HasAnyMaterializedViews() const noexcept {
+    return has_mv_watches_.load(std::memory_order_acquire);
+  }
   StatusOr<bool> IsMaterializedViewFresh(
       TransactionContext& ctx, std::string_view name,
       MaterializedViewMeta* meta_out = nullptr);
