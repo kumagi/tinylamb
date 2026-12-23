@@ -439,14 +439,6 @@ struct PhysType {
             .aux = col_id};
   }
 
-  [[nodiscard]] static constexpr PhysType RowRef(uint8_t ref_bytes,
-                                                 uint32_t owner_id) noexcept {
-    return {.kind = PhysTypeKind::kRowRef,
-            .is_unsigned = true,
-            .byte_width = ref_bytes,
-            .aux = owner_id};
-  }
-
   constexpr bool operator==(const PhysType&) const noexcept = default;
 };
 static_assert(sizeof(PhysType) == 8);

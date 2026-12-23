@@ -527,8 +527,7 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("executor/detail/rpt_transfer_graph.hpp", "RptGraphSolveResult::components_solved", "write_only"): AllowEntry(4, "wire", "4-C RPT+ EXPLAIN/telemetry or drop"),
     ("executor/detail/rpt_transfer_graph.hpp", "RptGraphSolveResult::root_node", "write_only"): AllowEntry(4, "wire", "4-C RPT+ EXPLAIN/telemetry or drop"),
     # --- expression/op_traits.hpp (all entries cleared at 3-J) ---
-    # --- expression/phys_type.hpp (locked Q10=B/U4 contract; promoted at G1) ---
-    ("expression/phys_type.hpp", "PhysType::RowRef", "zero_caller"): AllowEntry(3, "wire", "3-J/4-J R9 RowRef physical type (wire or prune by G3)"),
+    # --- expression/phys_type.hpp (all entries cleared at 3-J) ---
     # --- expression/stage_opt.hpp (all entries cleared at 3-J) ---
     # --- expression/tier_c0.hpp (all 4 P1->P2 carry-over entries cleared in 2-J Slice D) ---
     # --- expression/tile_view.hpp (all entries cleared at 3-J) ---

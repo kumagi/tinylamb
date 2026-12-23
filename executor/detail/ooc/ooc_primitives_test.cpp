@@ -4613,7 +4613,10 @@ TEST(OocTilePrimitivesTest, TileBuilderGatherAndJoinedGatherAllEncodings) {
   c_ref.data = refs;
   c_ref.phys_rows = 1;
   c_ref.logical_type = ValueType::kInt64;
-  c_ref.phys_type = PhysType::RowRef(4, 1);
+  c_ref.phys_type = {.kind = PhysTypeKind::kRowRef,
+                     .is_unsigned = true,
+                     .byte_width = 4,
+                     .aux = 1};
   c_ref.encoding = TileEncoding::kRowRef;
   c_ref.repr = {.alignment = 64, .tail_padding_bytes = 64};
   c_ref.meta.row_ref = {.owner_id = 1, .ref_bytes = 4};

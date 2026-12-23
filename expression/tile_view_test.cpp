@@ -578,14 +578,20 @@ TEST(TileViewTest, RowRefEncodingU32U64AndRejectedAtBoundary) {
   TileColumnView c32;
   c32.data = refs32.data();
   c32.phys_rows = 2;
-  c32.phys_type = PhysType::RowRef(4, 3);
+  c32.phys_type = {.kind = PhysTypeKind::kRowRef,
+                   .is_unsigned = true,
+                   .byte_width = 4,
+                   .aux = 3};
   c32.encoding = TileEncoding::kRowRef;
   c32.meta.row_ref = TileRowRefMeta{.owner_id = 3, .ref_bytes = 4};
 
   TileColumnView c64;
   c64.data = refs64.data();
   c64.phys_rows = 2;
-  c64.phys_type = PhysType::RowRef(8, 4);
+  c64.phys_type = {.kind = PhysTypeKind::kRowRef,
+                   .is_unsigned = true,
+                   .byte_width = 8,
+                   .aux = 4};
   c64.encoding = TileEncoding::kRowRef;
   c64.meta.row_ref = TileRowRefMeta{.owner_id = 4, .ref_bytes = 8};
 
@@ -1129,7 +1135,10 @@ TEST(TileViewTest, ZoneMapNullRowIndexRleBitmapMismatchAndNarrowForBp) {
   TileColumnView rr;
   rr.data = &ref_val;
   rr.phys_rows = 1;
-  rr.phys_type = PhysType::RowRef(4, 9);
+  rr.phys_type = {.kind = PhysTypeKind::kRowRef,
+                  .is_unsigned = true,
+                  .byte_width = 4,
+                  .aux = 9};
   rr.encoding = TileEncoding::kRowRef;
   rr.meta.row_ref = TileRowRefMeta{.owner_id = 9, .ref_bytes = 4};
   EXPECT_TRUE(rr.Valid());
