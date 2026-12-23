@@ -5798,18 +5798,18 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
         jit_detail::TotalJitCompilesByTierForTest(Tier::kTierD)};
   };
   const auto stage = AffineStage();
-  const LambScalar str_eq(
+  const LambScalar str_like(
       {{LambScalar::Kind::kInput, 0, 0, {}, ValueType::kVarChar},
        {LambScalar::Kind::kInput, 1, 0, {}, ValueType::kVarChar},
-       {LambScalar::Kind::kBinary, 0, 1, BinaryOperation::kEquals}});
+       {LambScalar::Kind::kBinary, 0, 1, BinaryOperation::kLike}});
   const JitGroupAggSpec ga_specs[] = {
       {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
 
-  // Pure fixed-width stages (explicit SIMD) and group-agg default to Tier A;
-  // non-SIMD stages (e.g. string equality) default to Tier B (O2).
+  // Pure fixed-width/StringSlice stages (explicit SIMD) and group-agg default
+  // to Tier A; non-SIMD stages (e.g. LIKE) default to Tier B (O2).
   const auto c1 = counts();
   ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
-  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(str_eq)));
+  ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(str_like)));
   ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
   const auto c2 = counts();
   EXPECT_EQ(c2[0] - c1[0], 2U);
@@ -5836,7 +5836,7 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
 
   // TINYLAMB_JIT_TIER=b forces Tier B onto both stage and group-agg;
   // TINYLAMB_JIT_TIER=a hits the default Tier A stage and forces Tier A onto
-  // the string (non-SIMD) stage.
+  // the LIKE (non-SIMD) stage.
   {
     const ScopedEnvVar env_b("TINYLAMB_JIT_TIER", "b");
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
@@ -5846,7 +5846,7 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   {
     const ScopedEnvVar env_a("TINYLAMB_JIT_TIER", "a");
     EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
-    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(str_eq)));
+    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(str_like)));
   }
   const auto c4 = counts();
   EXPECT_EQ(c4[0] - c3[0], 1U);
@@ -7547,10 +7547,15 @@ TEST(JitTest, U3VarCharDirectSliceCompareIrAvoidsCompareTextHelper) {
     ExpectCommonIrInvariants(opt_files[i], "vc.ll." + std::to_string(i));
     EXPECT_EQ(pre_files[i].find("TinylambCompareText"), std::string::npos) << i;
     EXPECT_EQ(opt_files[i].find("TinylambCompareText"), std::string::npos) << i;
-    saw_eq_head |= pre_files[i].find("slice.eq.head") != std::string::npos;
-    saw_ord_pfx |= pre_files[i].find("slice.ord.pfx") != std::string::npos;
-    saw_bswap |= pre_files[i].find("llvm.bswap.i32") != std::string::npos &&
-                 pre_files[i].find("llvm.bswap.i64") != std::string::npos;
+    saw_eq_head |= pre_files[i].find("slice.eq.head") != std::string::npos ||
+                   pre_files[i].find("sl.eq.long") != std::string::npos;
+    saw_ord_pfx |= pre_files[i].find("slice.ord.pfx") != std::string::npos ||
+                   pre_files[i].find("sl.ord.long") != std::string::npos;
+    saw_bswap |= (pre_files[i].find("llvm.bswap.i32") != std::string::npos &&
+                  pre_files[i].find("llvm.bswap.i64") != std::string::npos) ||
+                 (pre_files[i].find("llvm.bswap.v") != std::string::npos &&
+                  pre_files[i].find("i32(") != std::string::npos &&
+                  pre_files[i].find("i64(") != std::string::npos);
     saw_memcmp |= pre_files[i].find("@TinylambMemcmp(") != std::string::npos ||
                   pre_files[i].find("@memcmp(") != std::string::npos;
   }
@@ -8951,8 +8956,14 @@ TEST(JitTest, B3DerivedFrameLikeInSetSliceHeaderAndDeferredErrors) {
     bool saw_ord_pfx = false;
     for (const auto& ir : pres) {
       ExpectCommonIrInvariants(ir, "slice_hdr.pre");
-      if (ir.find("slice.eq.head") != std::string::npos) saw_eq_head = true;
-      if (ir.find("slice.ord.pfx") != std::string::npos) saw_ord_pfx = true;
+      if (ir.find("slice.eq.head") != std::string::npos ||
+          ir.find("sl.eq.long") != std::string::npos) {
+        saw_eq_head = true;
+      }
+      if (ir.find("slice.ord.pfx") != std::string::npos ||
+          ir.find("sl.ord.long") != std::string::npos) {
+        saw_ord_pfx = true;
+      }
     }
     for (const auto& ir : opts) {
       ExpectCommonIrInvariants(ir, "slice_hdr.ll");
@@ -17666,6 +17677,298 @@ TEST(JitTest, NeriSchneiderSimdDateAndTimeExtractZeroDivisions) {
   const LambScalar::Output oob_bind[1] = {
       {&oob_in, nullptr, dfu_out.data(), dfu_nulls.data()}};
   EXPECT_EQ(dfuk->RunStage(oob_bind, nullptr, kRows), UINT64_MAX);
+}
+
+TEST(JitTest, E18StringSliceSimdAndAsciiSwarDeopt) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Op = BinaryOperation;
+  using SF = ScalarFunctionId;
+  using VT = ValueType;
+  constexpr size_t kRows = 130;
+  const bool forced_non_simd = [] {
+    const char* t = platform::GetEnv("TINYLAMB_JIT_TIER");
+    return t != nullptr && (t[0] == 'd' || t[0] == 'D');
+  }();
+
+  // Backing storage for >12B strings and embedded-NUL BYTES.
+  std::vector<std::string> storage_a(kRows);
+  std::vector<std::string> storage_b(kRows);
+  const std::vector<std::string> samples_a = {
+      "",
+      "a",
+      "ASIA",
+      "asia",
+      "Asia",
+      "123456789012",
+      "123456789013",
+      "pref_same_long_alpha_001",
+      "pref_same_long_alpha_002",
+      "pref_diff_long_beta__001",
+      std::string("ab\0c", 4),
+      std::string("ab\0d", 4),
+      std::string("ab\0c\0\0\0\0\0\0\0\0", 12),
+      std::string("pref\0long_bytes_001", 19),
+      std::string("pref\0long_bytes_002", 19),
+  };
+  const std::vector<std::string> samples_b = {
+      "",
+      "b",
+      "ASIA",
+      "EUROPE",
+      "asia",
+      "123456789012",
+      "1234567890123",
+      "pref_same_long_alpha_001",
+      "pref_same_long_alpha_003",
+      "pref_same_long_alpha_001",
+      std::string("ab\0c", 4),
+      std::string("ab\0c", 4),
+      std::string("ab\0c\0\0\0\0\0\0\0\0", 12),
+      std::string("pref\0long_bytes_001", 19),
+      std::string("pref\0long_bytes_001", 19),
+  };
+  std::vector<StringSlice> slices_a(kRows);
+  std::vector<StringSlice> slices_b(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    storage_a[i] = samples_a[i % samples_a.size()];
+    storage_b[i] = samples_b[i % samples_b.size()];
+    auto to_slice = [](const std::string& s) {
+      return s.size() <= StringSlice::kInlineLimit
+                 ? StringSlice::MakeInline(s)
+                 : StringSlice::MakePointer(s.data(),
+                                            static_cast<uint32_t>(s.size()));
+    };
+    slices_a[i] = to_slice(storage_a[i]);
+    slices_b[i] = to_slice(storage_b[i]);
+  }
+  std::array<uint64_t, 3> nulls_a{uint64_t{1} << 5U, uint64_t{1} << 9U, 0ULL};
+  std::array<uint64_t, 3> nulls_b{uint64_t{1} << 5U | uint64_t{1} << 12U, 0ULL,
+                                  0ULL};
+
+  auto push_imm_str = [](LambScalar& p, std::string_view sv, VT ty) {
+    const uint32_t off = static_cast<uint32_t>(p.imm_words.size());
+    const size_t nwords = (sv.size() + 7U) / 8U;
+    p.imm_words.resize(p.imm_words.size() + nwords, 0);
+    if (!sv.empty()) {
+      std::memcpy(p.imm_words.data() + off, sv.data(), sv.size());
+    }
+    const uint32_t id = static_cast<uint32_t>(p.code.size());
+    p.code.push_back({kImm, off, static_cast<uint32_t>(sv.size()), {}, ty});
+    return id;
+  };
+
+  // 1. <=12B kImm equality + BYTE_LENGTH: pure SIMD, zero
+  // TinylambMemcmp/CompareText.
+  {
+    LambScalar prog;
+    prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    const uint32_t lit_asia = push_imm_str(prog, "ASIA", VT::kVarChar);
+    const uint32_t lit_12 = push_imm_str(prog, "123456789012", VT::kVarChar);
+    prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+    prog.code.push_back({kBinary, 0, lit_asia, Op::kEquals});
+    prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+    prog.code.push_back({kBinary, 0, lit_12, Op::kNotEquals});
+    prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+    prog.code.push_back({kBinary, 0, lit_asia, Op::kIsNotDistinctFrom});
+    prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+    prog.code.push_back(
+        {kCallBuiltin, 0, 0, {}, VT::kInt64, {}, SF::kByteLength, 1});
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+
+    IrDumpCapture dump;
+    auto k = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(WarmStage(k));
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    ASSERT_FALSE(pres.empty());
+    for (const auto& ir : pres) {
+      ExpectCommonIrInvariants(ir, "e18_inline_eq.pre");
+      EXPECT_EQ(ir.find("@TinylambCompareText("), std::string::npos);
+      EXPECT_EQ(ir.find("@TinylambMemcmp("), std::string::npos);
+      if (!forced_non_simd) {
+        EXPECT_NE(ir.find("shufflevector"), std::string::npos);
+      }
+    }
+
+    const LambScalar::Input in{slices_a.data(), nulls_a.data()};
+    std::array<std::vector<int64_t>, 4> outs;
+    std::array<std::array<uint64_t, 3>, 4> out_n{};
+    std::array<LambScalar::Output, 4> binds{};
+    for (size_t o = 0; o < 4; ++o) {
+      outs[o].assign(kRows, -1);
+      binds[o] = {o == 0 ? &in : nullptr, nullptr, outs[o].data(),
+                  out_n[o].data()};
+    }
+    ASSERT_EQ(k->RunStage(binds, nullptr, kRows), kRows);
+    for (size_t r = 0; r < kRows; ++r) {
+      const bool n = ((nulls_a[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+      EXPECT_EQ(((out_n[0][r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL, n);
+      EXPECT_EQ(((out_n[2][r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL, false);
+      EXPECT_EQ(outs[2][r], (!n && storage_a[r] == "ASIA") ? 1 : 0);
+      if (!n) {
+        EXPECT_EQ(outs[0][r], storage_a[r] == "ASIA" ? 1 : 0);
+        EXPECT_EQ(outs[1][r], storage_a[r] != "123456789012" ? 1 : 0);
+        EXPECT_EQ(outs[3][r], static_cast<int64_t>(storage_a[r].size()));
+      }
+    }
+  }
+
+  // 2. All 8 col-vs-col comparisons on BYTES (incl. embedded NULs & >12B).
+  const std::array<Op, 8> all_ops = {
+      Op::kEquals,         Op::kNotEquals,         Op::kLessThan,
+      Op::kLessThanEquals, Op::kGreaterThan,       Op::kGreaterThanEquals,
+      Op::kIsDistinctFrom, Op::kIsNotDistinctFrom,
+  };
+  for (Op op : all_ops) {
+    const LambScalar prog{{{kInput, 0, 0, {}, VT::kBytes},
+                           {kInput, 1, 0, {}, VT::kBytes},
+                           {kBinary, 0, 1, op}}};
+    ASSERT_TRUE(prog.Valid());
+    auto k = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(WarmStage(k));
+
+    const LambScalar::Input ins[2] = {{slices_a.data(), nulls_a.data()},
+                                      {slices_b.data(), nulls_b.data()}};
+    std::vector<int64_t> out(kRows, -1);
+    std::array<uint64_t, 3> out_n{};
+    const LambScalar::Output bind[1] = {
+        {ins, nullptr, out.data(), out_n.data()}};
+    ASSERT_EQ(k->RunStage(bind, nullptr, kRows), kRows);
+
+    for (size_t r = 0; r < kRows; ++r) {
+      const bool na = ((nulls_a[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+      const bool nb = ((nulls_b[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+      const bool got_n = ((out_n[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+      if (op == Op::kIsDistinctFrom || op == Op::kIsNotDistinctFrom) {
+        EXPECT_FALSE(got_n);
+        const bool eq =
+            (na && nb) || (!na && !nb && storage_a[r] == storage_b[r]);
+        EXPECT_EQ(out[r], (op == Op::kIsNotDistinctFrom ? eq : !eq) ? 1 : 0)
+            << "row=" << r;
+      } else {
+        EXPECT_EQ(got_n, na || nb);
+        if (!na && !nb) {
+          const int cmp = storage_a[r].compare(storage_b[r]);
+          const bool exp = op == Op::kEquals           ? cmp == 0
+                           : op == Op::kNotEquals      ? cmp != 0
+                           : op == Op::kLessThan       ? cmp < 0
+                           : op == Op::kLessThanEquals ? cmp <= 0
+                           : op == Op::kGreaterThan    ? cmp > 0
+                                                       : cmp >= 0;
+          EXPECT_EQ(out[r], exp ? 1 : 0)
+              << "op=" << static_cast<int>(op) << " row=" << r;
+        }
+      }
+    }
+  }
+
+  // 3. LOWER/UPPER ASCII SWAR SIMD (zero arena alloc on <=12B ASCII) +
+  //    transparent Tier C0 deopt on >12B or non-ASCII UTF-8.
+  {
+    LambScalar prog;
+    prog.code.push_back({kInput, 0, 0, {}, VT::kVarChar});
+    prog.code.push_back(
+        {kCallBuiltin, 0, 0, {}, VT::kVarChar, {}, SF::kLower, 1});
+    const uint32_t lit_asia = push_imm_str(prog, "asia", VT::kVarChar);
+    prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+    prog.code.push_back({kBinary, 1, lit_asia, Op::kEquals});
+    prog.code.push_back(
+        {kCallBuiltin, 0, 0, {}, VT::kVarChar, {}, SF::kUpper, 1});
+    const uint32_t lit_m = push_imm_str(prog, "M", VT::kVarChar);
+    prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+    prog.code.push_back({kBinary, 4, lit_m, Op::kLessThan});
+    prog.SyncSlotCounts();
+    ASSERT_TRUE(prog.Valid());
+
+    IrDumpCapture dump;
+    auto k = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(WarmStage(k));
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    ASSERT_FALSE(pres.empty());
+    for (const auto& ir : pres) {
+      ExpectCommonIrInvariants(ir, "e18_ascii_swar.pre");
+      if (!forced_non_simd) {
+        EXPECT_EQ(ir.find("@TinylambTextResult("), std::string::npos);
+        EXPECT_NE(ir.find("simd.deopt"), std::string::npos);
+      }
+    }
+
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(1 << 20));
+    LambStageArena arena(&grant);
+
+    // 3a. Pure ASCII <=12B batch (128 rows = 2 full 64-row SIMD blocks): runs
+    //     entirely in SIMD with 0 arena bytes and 0 deopt!
+    constexpr size_t kSimdRows = 128;
+    std::vector<StringSlice> ascii_in(kSimdRows);
+    const std::array<std::string_view, 5> ascii_pool = {"ASIA", "Asia", "asia",
+                                                        "EUROPE", "zz"};
+    for (size_t i = 0; i < kSimdRows; ++i) {
+      ascii_in[i] = StringSlice::MakeInline(ascii_pool[i % ascii_pool.size()]);
+    }
+    const LambScalar::Input in_asc{ascii_in.data(), nulls_a.data()};
+    std::vector<int64_t> o0(kRows, -1), o1(kRows, -1);
+    std::array<uint64_t, 3> n0{}, n1{};
+    const LambScalar::Output b_asc[2] = {
+        {&in_asc, nullptr, o0.data(), n0.data()},
+        {nullptr, nullptr, o1.data(), n1.data()}};
+    ASSERT_EQ(k->RunStage(b_asc, nullptr, kSimdRows, nullptr, nullptr, nullptr,
+                          &arena),
+              kSimdRows);
+    if (!forced_non_simd) {
+      EXPECT_EQ(grant.UsedBytes(), 0U);
+    }
+    for (size_t r = 0; r < kSimdRows; ++r) {
+      const bool n = ((nulls_a[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+      if (!n) {
+        const auto sv = ascii_pool[r % ascii_pool.size()];
+        EXPECT_EQ(o0[r],
+                  (sv == "ASIA" || sv == "Asia" || sv == "asia") ? 1 : 0);
+        EXPECT_EQ(o1[r], (sv != "zz") ? 1 : 0);
+      }
+    }
+
+    // 3b. Non-ASCII UTF-8 ("Éclair" / "é") and >12B trigger transparent deopt
+    //     to Tier C0 and match AST ExecuteFunction exactly.
+    std::vector<std::string> mixed_str(kRows);
+    std::vector<StringSlice> mixed_in(kRows);
+    for (size_t i = 0; i < kRows; ++i) {
+      if (i == 17) {
+        mixed_str[i] =
+            "\xC3\x89"
+            "clair";  // Éclair (non-ASCII UTF-8)
+      } else if (i == 73) {
+        mixed_str[i] = "ASIA_LONGER_THAN_12_BYTES";
+      } else {
+        mixed_str[i] = std::string(ascii_pool[i % ascii_pool.size()]);
+      }
+      mixed_in[i] = mixed_str[i].size() <= StringSlice::kInlineLimit
+                        ? StringSlice::MakeInline(mixed_str[i])
+                        : StringSlice::MakePointer(
+                              mixed_str[i].data(),
+                              static_cast<uint32_t>(mixed_str[i].size()));
+    }
+    const LambScalar::Input in_mix{mixed_in.data(), nulls_a.data()};
+    const LambScalar::Output b_mix[2] = {
+        {&in_mix, nullptr, o0.data(), n0.data()},
+        {nullptr, nullptr, o1.data(), n1.data()}};
+    ASSERT_EQ(
+        k->RunStage(b_mix, nullptr, kRows, nullptr, nullptr, nullptr, &arena),
+        kRows);
+    for (size_t r = 0; r < kRows; ++r) {
+      const bool n = ((nulls_a[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+      if (!n) {
+        auto lo = ExecuteFunction("LOWER", {Value(std::string(mixed_str[r]))});
+        auto up = ExecuteFunction("UPPER", {Value(std::string(mixed_str[r]))});
+        ASSERT_TRUE(lo.HasValue() && up.HasValue());
+        EXPECT_EQ(o0[r], lo.Value().value.varchar_value == "asia" ? 1 : 0)
+            << "row=" << r;
+        EXPECT_EQ(o1[r], up.Value().value.varchar_value < "M" ? 1 : 0)
+            << "row=" << r;
+      }
+    }
+  }
 }
 
 }  // namespace tinylamb
