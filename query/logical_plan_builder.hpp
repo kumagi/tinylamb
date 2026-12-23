@@ -1,0 +1,102 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#ifndef TINYLAMB_QUERY_LOGICAL_PLAN_BUILDER_HPP
+#define TINYLAMB_QUERY_LOGICAL_PLAN_BUILDER_HPP
+
+#include <cstddef>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "common/join_kind.hpp"
+#include "expression/expression.hpp"
+#include "expression/named_expression.hpp"
+#include "expression/statement.hpp"
+#include "plan/cascades.hpp"
+#include "plan/normalize/logical_tree.hpp"
+#include "plan/optimizer.hpp"
+#include "plan/plan.hpp"
+#include "type/schema.hpp"
+
+namespace tinylamb {
+
+using LogicalNodePtr = std::unique_ptr<normalize::LogicalNode>;
+
+// Incremental builder assembling a normalize::LogicalTree and its companion
+// LogicalQuery metadata for Optimizer::OptimizeLogical.
+class LogicalPlanBuilder {
+ public:
+  LogicalPlanBuilder() = default;
+
+  [[nodiscard]] const std::vector<std::pair<std::string, std::string>>&
+  BaseTables() const noexcept {
+    return query_.base_tables;
+  }
+
+  [[nodiscard]] LogicalNodePtr Scan(std::string alias, std::string physical);
+
+  // Registers an external derived Plan boundary (or lifts a
+  // non-snapshot-dependent ValuesPlan into a kValues leaf so Stage 1b RBO
+  // passes can inspect it directly).
+  [[nodiscard]] LogicalNodePtr Derived(std::string alias, Plan plan,
+                                       std::string tag_hint = {});
+
+  [[nodiscard]] LogicalNodePtr DummyScan();
+
+  [[nodiscard]] LogicalNodePtr RecursiveCte(
+      std::string alias, std::string cte_name,
+      std::shared_ptr<const SelectStatement> body, Schema output_schema,
+      std::optional<RecursiveDepthSpec> depth_spec, std::string tag_hint = {});
+
+  [[nodiscard]] LogicalNodePtr Unnest(LogicalNodePtr child,
+                                      Expression array_expr, bool left_outer,
+                                      std::string alias,
+                                      std::string offset_alias,
+                                      Schema output_schema,
+                                      std::string tag_hint = {});
+
+  [[nodiscard]] LogicalNodePtr Apply(
+      LogicalNodePtr left, std::string alias, JoinKind kind,
+      Expression predicate, std::shared_ptr<const SelectStatement> statement,
+      Schema output_schema, std::string tag_hint = {});
+
+  [[nodiscard]] LogicalNodePtr CrossJoin(LogicalNodePtr left,
+                                         LogicalNodePtr right);
+
+  [[nodiscard]] LogicalNodePtr Select(LogicalNodePtr child,
+                                      Expression predicate,
+                                      std::string tag_hint = {});
+
+  [[nodiscard]] LogicalNodePtr Project(LogicalNodePtr child,
+                                       std::vector<NamedExpression> targets,
+                                       std::string tag_hint = {});
+
+  [[nodiscard]] LogicalNodePtr Distinct(LogicalNodePtr child,
+                                        std::string tag_hint = {});
+
+  [[nodiscard]] LogicalNodePtr Sort(
+      LogicalNodePtr child, std::vector<NamedExpression> keys,
+      std::vector<bool> ascending, std::vector<std::optional<bool>> nulls_first,
+      std::string tag_hint = {});
+
+  [[nodiscard]] LogicalNodePtr TopN(
+      LogicalNodePtr child, std::vector<NamedExpression> keys,
+      std::vector<bool> ascending, std::vector<std::optional<bool>> nulls_first,
+      size_t limit_count, size_t limit_offset, bool with_ties,
+      std::string tag_hint = {});
+
+  [[nodiscard]] LogicalNodePtr Limit(LogicalNodePtr child,
+                                     std::optional<size_t> limit_count,
+                                     size_t limit_offset,
+                                     std::string tag_hint = {});
+
+  [[nodiscard]] LogicalQuery Finish(LogicalNodePtr root);
+
+ private:
+  LogicalQuery query_{};
+};
+
+}  // namespace tinylamb
+
+#endif  // TINYLAMB_QUERY_LOGICAL_PLAN_BUILDER_HPP

@@ -787,6 +787,7 @@ add_library(tinylamb_sql
         query/sql_engine.cpp
         query/sql_engine_statements.cpp
         query/grouped_pipeline_lowering.cpp
+        query/logical_plan_builder.cpp
         query/sql_normalizer.cpp
         query/join_reduction.cpp
 )

@@ -77,18 +77,15 @@
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/aggregation_plan.hpp"
-#include "plan/cascades.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/empty_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/group_by_plan.hpp"
-#include "plan/implementation_rules.hpp"
 #include "plan/incremental_sort_plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
-#include "plan/normalize/rbo_passes.hpp"
 #include "plan/optimizer.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
@@ -109,6 +106,7 @@
 #include "query/googlesql_frontend.hpp"
 #include "query/grouped_pipeline_lowering.hpp"
 #include "query/join_reduction.hpp"
+#include "query/logical_plan_builder.hpp"
 #include "query/plan_cache.hpp"
 #include "query/sql_engine_internal.hpp"
 #include "query/sql_normalizer.hpp"
@@ -130,7 +128,6 @@ thread_local std::unordered_map<std::string, CompiledPlanPtr>
     thread_compiled_plans;
 
 namespace {
-namespace cas = cascades;
 namespace pl = ::tinylamb::platform;
 namespace rd = relational_detail;
 namespace rg = std::ranges;
@@ -152,8 +149,6 @@ using CN = ColumnName;
 using Expr = Expression;
 using JT = JoinType;
 using KeySpec = OocSortSink::KeySpec;
-using LE = cas::LogicalExpression;
-using LO = cas::LogicalOperator;
 using NamedExpr = NamedExpression;
 using POpts = PipelineLoweringOptions;
 using SC = StatusCode;
@@ -7964,36 +7959,31 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
     }
   }
 
-  cas::Memo memo;
-  cas::GroupId current_group = cas::kInvalidGroup;
-  vector<string> current_relations;
-  if (!table_relations.empty()) {
-    current_relations = table_relations;
-    ASSIGN_OR_RETURN(cas::GroupId, built_group, memo.TryBuild(table_relations));
-    current_group = built_group;
-    for (const string& rel : table_relations) {
-      const auto ait = table_aliases.find(rel);
-      const string& phys = ait == table_aliases.end() ? rel : ait->second;
-      if (const auto cit = inherited_shared_ctes_.find(phys);
-          cit != inherited_shared_ctes_.end() && cit->second) {
-        memo.AddExpression(memo.EnsureGroup({rel}),
-                           LE{.operation = LO::kDerivedPlan,
-                              .table = rel,
-                              .derived_plan = make_shared<RelationRenamePlan>(
-                                  cit->second, rel, "")});
-      }
+  LogicalPlanBuilder builder;
+  LogicalNodePtr current;
+  unordered_set<string> seen_relations;
+  for (const string& rel : table_relations) {
+    if (!seen_relations.insert(rel).second) {
+      return StatusError(SC::kAmbiguousQuery,
+                         "duplicate relation identity: " + rel);
     }
+    const auto ait = table_aliases.find(rel);
+    const string& phys = ait == table_aliases.end() ? rel : ait->second;
+    LogicalNodePtr leaf;
+    if (const auto cit = inherited_shared_ctes_.find(phys);
+        cit != inherited_shared_ctes_.end() && cit->second) {
+      leaf = builder.Derived(
+          rel, make_shared<RelationRenamePlan>(cit->second, rel, ""));
+    } else {
+      leaf = builder.Scan(rel, phys);
+    }
+    current = current ? builder.CrossJoin(std::move(current), std::move(leaf))
+                      : std::move(leaf);
   }
   const auto ensure_dummy = [&] {
-    if (current_group != cas::kInvalidGroup) {
-      return;
+    if (!current) {
+      current = builder.DummyScan();
     }
-    current_group = memo.EnsureDerivedGroup({}, "dummy");
-    memo.AddExpression(current_group, LE{.operation = LO::kDummyScan});
-  };
-  const auto push_node = [&](const string& tag, LE expr) {
-    current_group = memo.EnsureDerivedGroup(current_relations, tag);
-    memo.AddExpression(current_group, std::move(expr));
   };
 
   size_t unnest_idx = 0, apply_idx = 0, rec_cte_idx = 0;
@@ -8012,21 +8002,11 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
                            "relational route");
       }
       ensure_dummy();
-      LE logical{
-          .operation = LO::kUnnest,
-          .children = {current_group},
-          .predicate = src.unnest,
-          .join_type = static_cast<uint8_t>(src.join_type == JT::kLeft
-                                                ? JoinKind::kLeftOuter
-                                                : JoinKind::kInner),
-          .unnest_alias = src.alias.empty() ? "unnest" : src.alias,
-          .offset_alias = src.offset_alias,
-      };
-      if (Schema out = InferUnnestOutputSchema(src, ctx);
-          out.ColumnCount() > 0) {
-        logical.output_schema = std::move(out);
-      }
-      push_node("unnest_" + to_string(unnest_idx++), std::move(logical));
+      current = builder.Unnest(
+          std::move(current), src.unnest, src.join_type == JT::kLeft,
+          src.alias.empty() ? "unnest" : src.alias, src.offset_alias,
+          InferUnnestOutputSchema(src, ctx),
+          "unnest_" + to_string(unnest_idx++));
     } else if (src.query) {
       if (src.from_nested_join || !src.using_columns.empty()) {
         return StatusError(SC::kNotImplemented,
@@ -8045,17 +8025,10 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
                           : src.join_type == JT::kFull  ? JoinKind::kFullOuter
                                                         : JoinKind::kInner;
       const string alias = src.alias.empty() ? "subquery" : src.alias;
-      push_node("apply_" + to_string(apply_idx++),
-                LE{
-                    .operation = LO::kApply,
-                    .children = {current_group},
-                    .table = alias,
-                    .predicate = src.join_condition,
-                    .join_type = static_cast<uint8_t>(jk),
-                    .relational_statement = src.query,
-                    .output_schema =
-                        MakeQualifiedNullSchema(alias, src.query->SelectList()),
-                });
+      current = builder.Apply(
+          std::move(current), alias, jk, src.join_condition, src.query,
+          MakeQualifiedNullSchema(alias, src.query->SelectList()),
+          "apply_" + to_string(apply_idx++));
     } else if (select.IsRecursiveWith(src.table)) {
       const string& cte_name = src.table;
       const string alias = SourceEffectiveName(src);
@@ -8068,30 +8041,20 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
                            "recursive CTE " + cte_name +
                                " needs the dependency-ordered route");
       }
-      if (current_group != cas::kInvalidGroup) {
+      if (current != nullptr) {
         return StatusError(SC::kNotImplemented,
                            "recursive CTE " + cte_name +
                                " joined with other sources needs the "
                                "relational route");
       }
       const RecursiveDepthSpec* depth = select.RecursiveDepthOf(cte_name);
-      push_node("rec_cte_" + to_string(rec_cte_idx++),
-                LE{
-                    .operation = LO::kRecursiveCte,
-                    .children = {},
-                    .table = alias,
-                    .relational_statement = it->second,
-                    .output_schema = InferRecursiveCteAnchorSchema(
-                        ctx, cte_name, alias, *it->second, depth,
-                        inherited_shared_ctes_, &select.WithQueries(), &select),
-                    .cte_name = cte_name,
-                    .depth_limit = (depth != nullptr) && depth->upper > 0
-                                       ? static_cast<size_t>(depth->upper)
-                                       : 0,
-                    .depth_spec = (depth != nullptr)
-                                      ? optional<RecursiveDepthSpec>(*depth)
-                                      : nullopt,
-                });
+      current = builder.RecursiveCte(
+          alias, cte_name, it->second,
+          InferRecursiveCteAnchorSchema(ctx, cte_name, alias, *it->second,
+                                        depth, inherited_shared_ctes_,
+                                        &select.WithQueries(), &select),
+          depth != nullptr ? optional<RecursiveDepthSpec>(*depth) : nullopt,
+          "rec_cte_" + to_string(rec_cte_idx++));
     }
   }
   ensure_dummy();
@@ -8105,142 +8068,44 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
     }
   }
   if (filter_pred) {
-    push_node("selection", LE{.operation = LO::kSelection,
-                              .children = {current_group},
-                              .predicate = filter_pred});
+    current =
+        builder.Select(std::move(current), std::move(filter_pred), "selection");
   }
 
-  const auto optimize_memo = [&]() -> StatusOr<cas::BestPlan> {
-    const OptimizerOptions opt_options = BuildOptimizerOptions();
-    memo.SetGroupCap(opt_options.max_memo_groups);
-    memo.SetTotalExpressionCap(opt_options.max_memo_exprs);
-    normalize::RboOptions rbo_opts;
-    rbo_opts.disabled_passes = opt_options.disabled_rbo_passes;
-    // All callers wrap `best.plan` in enclosing Projection/GroupBy/Window/
-    // QUALIFY/DISTINCT ON outside `memo`; disable outer_to_anti because
-    // AncestorsAllowAntiJoin treats empty ancestors as allowing anti-join.
-    rbo_opts.disabled_passes.insert("outer_to_anti");
-    auto normalized =
-        normalize::NormalizeMemoRoot(memo, current_group, rbo_opts);
-    if (!normalized.HasValue()) {
-      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-      RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
-      const Status& st = normalized.GetStatus();
-      if (st.GetCode() == SC::kQueryCanceled ||
-          st.GetCode() == SC::kMemoryLimitExceeded ||
-          st.GetCode() == SC::kNoSpace) {
-        return st;
-      }
-      LOG(WARN) << "NormalizeMemoRoot failed: " << ToString(st);
-      return Status::kNotImplemented;
-    }
-    current_group = normalized.Value().root;
-    cas::RuleContext rc;
-    rc.transaction = &ctx;
-    const size_t blocking_ops = std::max<size_t>(
-        1, (table_relations.size() > 1 ? table_relations.size() - 1 : 0) +
-               (!select.GroupBy().empty() ? 1U : 0U) +
-               (!select.OrderBy().empty() ? 1U : 0U) +
-               (select.Distinct() ? 1U : 0U));
-    rc.concurrent_blocking_ops = blocking_ops;
-    if (opt_options.operator_memory_budget_bytes > 0) {
-      rc.operator_memory_budget_bytes =
-          opt_options.operator_memory_budget_bytes;
-    } else if (opt_options.query_memory_budget_bytes > 0) {
-      const auto& pb = ProcessMemoryBudget::Global();
-      const size_t ov = pb.OpMemoryOverrideBytes();
-      const size_t split = std::max<size_t>(
-          size_t{256} << 10,
-          opt_options.query_memory_budget_bytes / blocking_ops);
-      if (pb.AlwaysSpillEnabled()) {
-        constexpr size_t kSpill = size_t{256} << 10;
-        rc.operator_memory_budget_bytes =
-            ov > 0 ? std::min({ov, kSpill, split}) : std::min(kSpill, split);
-      } else {
-        rc.operator_memory_budget_bytes = ov > 0 ? std::min(ov, split) : split;
-      }
-    } else {
-      rc.operator_memory_budget_bytes =
-          cas::DefaultPlannerOperatorMemoryBudgetBytes(blocking_ops);
-    }
-    rc.effective_dop = opt_options.effective_dop;
-    rc.cardinality_oracle = opt_options.cardinality_oracle;
-    rc.ce_feedback = opt_options.ce_feedback;
-    const bool sync_fb = ce_feedback_ != nullptr && database_ != nullptr &&
-                         !ctx.HasUncommittedStatsUpdate();
-    for (const string& rel : table_relations) {
-      const auto it = table_aliases.find(rel);
-      const string& phys = it == table_aliases.end() ? rel : it->second;
-      if (auto t = ctx.GetTable(phys); t.HasValue()) {
-        if (sync_fb && t.Value() != nullptr) {
+  const auto optimize_logical = [&]() -> StatusOr<Plan> {
+    OptimizerOptions opt_options = BuildOptimizerOptions();
+    // All callers may wrap the resulting plan in enclosing Projection/GroupBy/
+    // Window/QUALIFY/DISTINCT ON outside the Memo; disable outer_to_anti
+    // because AncestorsAllowAntiJoin treats empty ancestors as allowing it.
+    opt_options.disabled_rbo_passes.insert("outer_to_anti");
+    if (ce_feedback_ != nullptr && database_ != nullptr &&
+        !ctx.HasUncommittedStatsUpdate()) {
+      for (const auto& [rel, phys] : builder.BaseTables()) {
+        (void)rel;
+        if (auto t = ctx.GetTable(phys); t.HasValue() && t.Value() != nullptr) {
           const string lower = AsciiToLower(t.Value()->GetSchema().Name());
           (void)ce_feedback_->SyncTableStatsEpoch(
               lower, database_->TableStatsEpoch(lower));
         }
-        rc.tables.emplace(rel, t.Value());
-      }
-      if (auto s = ctx.GetStats(phys); s.HasValue()) {
-        rc.statistics.emplace(rel, s.Value());
       }
     }
-    const cas::ImplementationRuleSet* impl = &DefaultImplementationRules();
-    cas::ImplementationRuleSet custom_impl;
-    if (!opt_options.disabled_implementation_rules.empty() ||
-        !opt_options.extra_implementation_rules.empty()) {
-      custom_impl = DefaultImplementationRules();
-      for (const string& dis : opt_options.disabled_implementation_rules) {
-        custom_impl.Remove(dis);
+    LogicalQuery lq = builder.Finish(std::move(current));
+    lq.root_required.access_method = opt_options.access_method;
+    auto res = Optimizer::OptimizeLogical(std::move(lq), ctx, opt_options);
+    if (!res.HasValue()) {
+      RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+      RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+      const Status& st = res.GetStatus();
+      if (st.GetCode() == SC::kQueryCanceled ||
+          st.GetCode() == SC::kMemoryLimitExceeded ||
+          st.GetCode() == SC::kNoSpace || st.GetCode() == SC::kNotExists ||
+          st.GetCode() == SC::kAmbiguousQuery) {
+        return st;
       }
-      for (const auto& extra : opt_options.extra_implementation_rules) {
-        custom_impl.Add(extra);
-      }
-      impl = &custom_impl;
-    }
-    rc.implementation_rules = impl;
-    cas::PhysicalProperties req;
-    req.access_method = opt_options.access_method;
-    cas::SearchEngine search(std::move(memo), opt_options.relational_rules);
-    search.SetStepBudget(opt_options.search_step_budget);
-    optional<cas::BestPlan> best =
-        search.Optimize(current_group, req, *impl, rc);
-    // A deadline or cancel can stop Cascades before it finds an implementation.
-    RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
-    RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
-    if (!best || !best->plan) {
+      LOG(WARN) << "OptimizeLogical (unnest) failed: " << ToString(st);
       return Status::kNotImplemented;
     }
-    vector<string> names;
-    PlanExplainInfo info = best->plan->ExplainInfo();
-    if (!info.applied_rules.empty()) {
-      size_t pos = 0;
-      while (pos < info.applied_rules.size()) {
-        const size_t comma = info.applied_rules.find(',', pos);
-        const size_t end = comma == kNpos ? info.applied_rules.size() : comma;
-        if (end > pos) {
-          names.push_back(info.applied_rules.substr(pos, end - pos));
-        }
-        if (comma == kNpos) {
-          break;
-        }
-        pos = comma + 1;
-      }
-    }
-    for (const auto& ps : normalized.Value().stats) {
-      if (ps.rewrites > 0) {
-        names.push_back("rbo:" + ps.name);
-      }
-    }
-    if (!names.empty()) {
-      rg::sort(names);
-      const auto dup = rg::unique(names);
-      names.erase(dup.begin(), dup.end());
-      info.applied_rules.clear();
-      for (size_t i = 0; i < names.size(); ++i) {
-        info.applied_rules += (i > 0 ? "," : "") + names[i];
-      }
-      best->plan->SetExplainInfo(std::move(info));
-    }
-    return std::move(*best);
+    return std::move(res.Value().plan);
   };
   const auto fail_optimize = [&](const Status& st, const char* fallback_msg) {
     if (st.GetCode() != SC::kNotImplemented) {
@@ -8252,12 +8117,12 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
 
   if (rd::HasWindowFunctions(select) || select.Qualify() != nullptr ||
       select.HasDistinctOn()) {
-    const StatusOr<cas::BestPlan> best_or = optimize_memo();
-    if (!best_or.HasValue()) {
-      return fail_optimize(best_or.GetStatus(),
+    const StatusOr<Plan> core_plan_or = optimize_logical();
+    if (!core_plan_or.HasValue()) {
+      return fail_optimize(core_plan_or.GetStatus(),
                            "cascades unnest core optimization failed");
     }
-    const cas::BestPlan& best = best_or.Value();
+    const Plan& core_plan = core_plan_or.Value();
     const string core_alias =
         select.Sources().size() == 1
             ? (select.Sources()[0].alias.empty()
@@ -8274,7 +8139,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
     outer.SetSources({std::move(core_src)});
     auto prev_ctes = inherited_shared_ctes_;
     inherited_shared_ctes_[core_alias] =
-        make_shared<RelationRenamePlan>(best.plan, core_alias, "");
+        make_shared<RelationRenamePlan>(core_plan, core_alias, "");
     StatusOr<Executor> res = ExecuteSelectImpl(
         ctx, make_unique<SelStmt>(std::move(outer)), derived_plan_out);
     inherited_shared_ctes_ = std::move(prev_ctes);
@@ -8283,13 +8148,13 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
 
   if (!select.GroupBy().empty() || HasAnySelectAggregate(select) ||
       rd::ContainsAggregate(select.Having())) {
-    const StatusOr<cas::BestPlan> best_or = optimize_memo();
-    if (!best_or.HasValue()) {
-      return fail_optimize(best_or.GetStatus(),
+    const StatusOr<Plan> core_plan_or = optimize_logical();
+    if (!core_plan_or.HasValue()) {
+      return fail_optimize(core_plan_or.GetStatus(),
                            "cascades unnest core optimization failed");
     }
-    const cas::BestPlan& best = best_or.Value();
-    const Schema& core_sc = best.plan->GetSchema();
+    const Plan& core_plan = core_plan_or.Value();
+    const Schema& core_sc = core_plan->GetSchema();
     SelStmt gb_stmt(select);
     bool expanded_star = false;
     vector<NamedExpr> gb_sel;
@@ -8324,7 +8189,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
                                              : item.name);
       }
     }
-    const Schema& bsc = best.plan->GetSchema();
+    const Schema& bsc = core_plan->GetSchema();
     vector<Column> gb_cols;
     gb_cols.reserve(gb_names.size());
     for (size_t i = 0; i < gb_names.size(); ++i) {
@@ -8350,10 +8215,10 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
       gb_cols.push_back(std::move(col));
     }
     Plan finish = make_shared<GroupByPlan>(
-        best.plan, make_shared<SelStmt>(std::move(gb_stmt)),
+        core_plan, make_shared<SelStmt>(std::move(gb_stmt)),
         Schema("", std::move(gb_cols)), !select.GroupBy().empty(),
         FiniteLimit(select));
-    finish->SetExplainInfo(best.plan->ExplainInfo());
+    finish->SetExplainInfo(core_plan->ExplainInfo());
     if (derived_plan_out != nullptr) {
       *derived_plan_out = std::move(finish);
       return Executor{};
@@ -8557,12 +8422,9 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
     }
   }
 
-  push_node("projection", LE{.operation = LO::kProjection,
-                             .children = {current_group},
-                             .target_list = projection_items});
+  current = builder.Project(std::move(current), projection_items, "projection");
   if (select.Distinct() && !distinct_over_hidden_order) {
-    push_node("distinct",
-              LE{.operation = LO::kDistinct, .children = {current_group}});
+    current = builder.Distinct(std::move(current), "distinct");
   }
   vector<TopNKey> hidden_topn_keys;
   if (!select.OrderBy().empty()) {
@@ -8591,27 +8453,24 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
         });
       }
     }
-    LE node{
-        .operation = use_topn ? LO::kTopN : LO::kSort,
-        .children = {current_group},
-        .target_list = std::move(sort_keys),
-        .sort_ascending = std::move(sort_ascending),
-        .sort_nulls_first = std::move(sort_nulls_first),
-    };
     if (use_topn) {
-      node.limit_count = select.Limit();
-      node.limit_offset = select.Offset();
-      node.with_ties = select.WithTies();
+      current = builder.TopN(std::move(current), std::move(sort_keys),
+                             std::move(sort_ascending),
+                             std::move(sort_nulls_first), select.Limit(),
+                             select.Offset(), select.WithTies(), "topn");
+    } else {
+      current = builder.Sort(std::move(current), std::move(sort_keys),
+                             std::move(sort_ascending),
+                             std::move(sort_nulls_first), "sort");
     }
-    push_node(use_topn ? "topn" : "sort", std::move(node));
   }
   if (select.HasLimit() && select.Limit() == 0) {
-    const StatusOr<cas::BestPlan> best_or = optimize_memo();
-    if (!best_or.HasValue()) {
-      return fail_optimize(best_or.GetStatus(),
+    const StatusOr<Plan> base_plan_or = optimize_logical();
+    if (!base_plan_or.HasValue()) {
+      return fail_optimize(base_plan_or.GetStatus(),
                            "cascades unnest optimization failed");
     }
-    Plan base_plan = best_or.Value().plan;
+    Plan base_plan = base_plan_or.Value();
     if (distinct_over_hidden_order) {
       vector<NamedExpr> vis;
       vis.reserve(visible_columns);
@@ -8637,22 +8496,19 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
   if (!distinct_over_hidden_order &&
       (select.HasLimit() || select.Offset() != 0) &&
       (!select.HasLimit() || select.OrderBy().empty())) {
-    push_node("limit",
-              LE{.operation = LO::kLimit,
-                 .children = {current_group},
-                 .limit_count = select.HasLimit()
-                                    ? std::optional<size_t>(select.Limit())
-                                    : std::nullopt,
-                 .limit_offset = select.Offset()});
+    current = builder.Limit(
+        std::move(current),
+        select.HasLimit() ? std::optional<size_t>(select.Limit()) : nullopt,
+        select.Offset(), "limit");
   }
 
-  const StatusOr<cas::BestPlan> best_or = optimize_memo();
-  if (!best_or.HasValue()) {
-    return fail_optimize(best_or.GetStatus(),
+  const StatusOr<Plan> opt_plan_or = optimize_logical();
+  if (!opt_plan_or.HasValue()) {
+    return fail_optimize(opt_plan_or.GetStatus(),
                          "cascades unnest optimization failed");
   }
-  const cas::BestPlan& best = best_or.Value();
-  Plan explain_plan = best.plan;
+  const Plan opt_plan = opt_plan_or.Value();
+  Plan explain_plan = opt_plan;
   if (distinct_over_hidden_order) {
     // Apply DISTINCT on the visible columns while hidden order columns are
     // still present so HighProgram::AnalyzeOrder preserves sort order, then
@@ -8698,7 +8554,7 @@ StatusOr<Executor> SqlEngine::ExecuteUnnestSelect(const SelStmt& select,
   auto opts = MakePipeOpts(POpts::kAutoDop, capture_pipeline_explain_,
                            MakeSubqueryExecutor());
   if (needs_hidden_order_columns) {
-    AppendVisiblePostProjection(&opts, best.plan->GetSchema(), visible_columns);
+    AppendVisiblePostProjection(&opts, opt_plan->GetSchema(), visible_columns);
   }
   ASSIGN_OR_RETURN(Executor, executor,
                    PipelineLowering::LowerToExecutor(explain_plan, ctx, opts));
