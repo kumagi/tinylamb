@@ -89,6 +89,33 @@ class ShadowedRule:
 # `--phase N` fails once `N >= due_phase`.
 EXPECTED_SHADOWED_RULES: dict[str, ShadowedRule] = {}
 
+
+@dataclasses.dataclass(frozen=True)
+class MovedRule:
+  """Rule moved/renamed to a canonical target; baseline passes only if target fires."""
+
+  target: str
+  old_source_file: str
+  target_source_file: str
+  reason: str
+
+
+# Explicit moved-rule mappings for baseline monotonic checks. Zero relaxation:
+# a baseline drop on the old key passes ONLY when `target` fires > 0x, and
+# `--strict-stale` fails if the old key re-fires, still exists in
+# `old_source_file`, or `target` is missing from `target_source_file`.
+MOVED_RULES: dict[str, MovedRule] = {
+    "cbo:right_to_left_outer_join": MovedRule(
+        target="rbo:normalize_right_outer_join",
+        old_source_file="plan/cascades.cpp",
+        target_source_file="plan/normalize/rbo_passes.cpp",
+        reason=(
+            "3-C.7 moved RIGHT->LEFT normalization from Cascades CBO "
+            "to Stage 1b RBO (6db837af)"
+        ),
+    ),
+}
+
 _CPP_COMMENT_OR_STR_RE = re.compile(
     r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|(?<![0-9A-Za-z_])'(?:\\.|[^'\\\n])'""",
     re.S,
@@ -614,6 +641,7 @@ def evaluate_reachability(
     required_rules: Iterable[str] = (),
     baseline: dict[str, Any] | None = None,
     expected_shadowed: dict[str, ShadowedRule] | None = None,
+    moved_rules: dict[str, MovedRule] | None = None,
     strict_stale: bool = False,
     phase: int | None = None,
     root: Path | None = ROOT,
@@ -744,10 +772,13 @@ def evaluate_reachability(
   shadowed_map = (
       EXPECTED_SHADOWED_RULES if expected_shadowed is None else expected_shadowed
   )
+  moved_map = MOVED_RULES if moved_rules is None else moved_rules
 
   # Monotonic check against baseline (only explicit, unexpired
-  # EXPECTED_SHADOWED_RULES entries may drop from >0 to 0).
+  # EXPECTED_SHADOWED_RULES entries, or MOVED_RULES whose target fires > 0,
+  # may drop from >0 to 0).
   shadowed_suppressed: list[dict[str, Any]] = []
+  moved_verified: list[dict[str, Any]] = []
   if baseline is not None:
     base_counts = baseline.get("counts", {})
     for cat in CATEGORIES:
@@ -755,7 +786,31 @@ def evaluate_reachability(
         if bcnt > 0 and totals[cat].get(rname, 0) == 0:
           key = f"{cat}:{rname}"
           entry = shadowed_map.get(key)
-          if entry is not None and (phase is None or phase < entry.due_phase):
+          moved = moved_map.get(key)
+          if moved is not None:
+            if ":" in moved.target:
+              tcat, trname = moved.target.split(":", 1)
+            else:
+              tcat, trname = "", ""
+            tcnt = totals[tcat].get(trname, 0) if tcat in totals and trname else 0
+            if tcnt > 0:
+              moved_verified.append({
+                  "from": key,
+                  "to": moved.target,
+                  "baseline_count": bcnt,
+                  "target_count": tcnt,
+                  "reason": moved.reason,
+              })
+              notes.append(
+                  f"moved rule verified: {key} ({bcnt} -> 0) -> "
+                  f"{moved.target} ({tcnt}x): {moved.reason}"
+              )
+            else:
+              failures.append(
+                  f"rule reachability regressed: {key} ({bcnt} -> 0) "
+                  f"moved to {moved.target} which also fired 0x"
+              )
+          elif entry is not None and (phase is None or phase < entry.due_phase):
             shadowed_suppressed.append({
                 "rule": key,
                 "baseline_count": bcnt,
@@ -813,6 +868,55 @@ def evaluate_reachability(
       else:
         notes.append(msg)
 
+  # Staleness and integrity checks for MOVED_RULES.
+  stale_moved: list[str] = []
+  for key, moved in sorted(moved_map.items()):
+    if ":" not in key or ":" not in moved.target:
+      failures.append(f"invalid MOVED_RULES mapping: {key!r} -> {moved.target!r}")
+      continue
+    cat, rname = key.split(":", 1)
+    tcat, trname = moved.target.split(":", 1)
+    if cat not in totals or not rname or tcat not in totals or not trname:
+      failures.append(f"invalid MOVED_RULES mapping: {key!r} -> {moved.target!r}")
+      continue
+    if key in shadowed_map:
+      failures.append(f"MOVED_RULES entry {key!r} also in EXPECTED_SHADOWED_RULES")
+    cur_cnt = totals[cat].get(rname, 0)
+    if cur_cnt > 0:
+      stale_moved.append(key)
+      msg = (
+          f"stale MOVED_RULES entry: {key} re-fired {cur_cnt}x "
+          "(remove from MOVED_RULES)"
+      )
+      if strict_stale:
+        failures.append(msg)
+      else:
+        notes.append(msg)
+    elif root is not None and _rule_defined_in_source(
+        root, moved.old_source_file, rname
+    ):
+      stale_moved.append(key)
+      msg = (
+          f"stale MOVED_RULES entry: {key} still defined in "
+          f"{moved.old_source_file}"
+      )
+      if strict_stale:
+        failures.append(msg)
+      else:
+        notes.append(msg)
+    elif root is not None and not _rule_defined_in_source(
+        root, moved.target_source_file, trname
+    ):
+      stale_moved.append(key)
+      msg = (
+          f"stale MOVED_RULES target: {moved.target} not found in "
+          f"{moved.target_source_file}"
+      )
+      if strict_stale:
+        failures.append(msg)
+      else:
+        notes.append(msg)
+
   return {
       "schema": 1,
       "ok": not failures,
@@ -826,6 +930,8 @@ def evaluate_reachability(
       "shadowed_suppressed": shadowed_suppressed,
       "stale_shadowed": stale_shadowed,
       "expired_shadowed": expired_shadowed,
+      "moved_verified": moved_verified,
+      "stale_moved": stale_moved,
       "legacy_markers": dict(sorted(legacy_markers.items())),
       "doc_check": doc_summary,
       "notes": notes,

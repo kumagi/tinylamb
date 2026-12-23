@@ -216,6 +216,7 @@ class CheckRuleReachabilityTest(unittest.TestCase):
           blocks_ok,
           baseline=base,
           expected_shadowed=shadowed,
+          moved_rules={},
           strict_stale=True,
           phase=0,
           root=root,
@@ -224,6 +225,7 @@ class CheckRuleReachabilityTest(unittest.TestCase):
           blocks_ok,
           baseline=base_unlisted,
           expected_shadowed=shadowed,
+          moved_rules={},
           strict_stale=True,
           phase=0,
           root=root,
@@ -232,6 +234,7 @@ class CheckRuleReachabilityTest(unittest.TestCase):
           blocks_refired,
           baseline=base,
           expected_shadowed=shadowed,
+          moved_rules={},
           strict_stale=False,
           root=root,
       )
@@ -239,6 +242,7 @@ class CheckRuleReachabilityTest(unittest.TestCase):
           blocks_refired,
           baseline=base,
           expected_shadowed=shadowed,
+          moved_rules={},
           strict_stale=True,
           root=root,
       )
@@ -246,6 +250,7 @@ class CheckRuleReachabilityTest(unittest.TestCase):
           blocks_ok,
           baseline=base,
           expected_shadowed=shadowed,
+          moved_rules={},
           strict_stale=True,
           phase=3,
           root=root,
@@ -259,6 +264,7 @@ class CheckRuleReachabilityTest(unittest.TestCase):
           blocks_ok,
           baseline=base,
           expected_shadowed=shadowed,
+          moved_rules={},
           strict_stale=True,
           phase=0,
           root=root,
@@ -267,6 +273,7 @@ class CheckRuleReachabilityTest(unittest.TestCase):
       rep_missing_file = rr.evaluate_reachability(
           blocks_ok,
           expected_shadowed=shadowed,
+          moved_rules={},
           strict_stale=True,
           root=root,
       )
@@ -326,6 +333,97 @@ class CheckRuleReachabilityTest(unittest.TestCase):
       self.assertTrue(rname)
       self.assertTrue(entry.reason.strip())
       self.assertTrue(0 <= entry.due_phase <= 5)
+
+  def test_moved_rules_require_target_firing_and_detect_stale(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      root = Path(tmp)
+      old_src = root / "old.cpp"
+      new_src = root / "new.cpp"
+      old_src.write_text("// old_rule deleted\n", encoding="utf-8")
+      new_src.write_text('add("new_rule", []{});\n', encoding="utf-8")
+      moved = {
+          "cbo:old_rule": rr.MovedRule(
+              target="rbo:new_rule",
+              old_source_file="old.cpp",
+              target_source_file="new.cpp",
+              reason="moved to stage 1b",
+          )
+      }
+      base = {"counts": {"cbo": {"old_rule": 1}}}
+
+      rep_ok = rr.evaluate_reachability(
+          {"q1": "Applied rules: rbo:new_rule\n"},
+          baseline=base,
+          expected_shadowed={},
+          moved_rules=moved,
+          strict_stale=True,
+          root=root,
+      )
+      rep_target_zero = rr.evaluate_reachability(
+          {"q1": "Applied rules: join_enumeration\n"},
+          baseline=base,
+          expected_shadowed={},
+          moved_rules=moved,
+          strict_stale=True,
+          root=root,
+      )
+      rep_refired = rr.evaluate_reachability(
+          {"q1": "Applied rules: cbo:old_rule, rbo:new_rule\n"},
+          baseline=base,
+          expected_shadowed={},
+          moved_rules=moved,
+          strict_stale=True,
+          root=root,
+      )
+      old_src.write_text('add("old_rule", []{});\n', encoding="utf-8")
+      rep_old_present = rr.evaluate_reachability(
+          {"q1": "Applied rules: rbo:new_rule\n"},
+          baseline=base,
+          expected_shadowed={},
+          moved_rules=moved,
+          strict_stale=True,
+          root=root,
+      )
+      old_src.write_text("// deleted\n", encoding="utf-8")
+      new_src.write_text("// missing\n", encoding="utf-8")
+      rep_target_missing = rr.evaluate_reachability(
+          {"q1": "Applied rules: rbo:new_rule\n"},
+          baseline=base,
+          expected_shadowed={},
+          moved_rules=moved,
+          strict_stale=True,
+          root=root,
+      )
+
+    self.assertTrue(rep_ok["ok"], rep_ok["failures"])
+    self.assertEqual(len(rep_ok["moved_verified"]), 1)
+    self.assertEqual(rep_ok["moved_verified"][0]["to"], "rbo:new_rule")
+    self.assertEqual(rep_ok["stale_moved"], [])
+
+    self.assertFalse(rep_target_zero["ok"])
+    self.assertTrue(any("also fired 0x" in f for f in rep_target_zero["failures"]))
+
+    self.assertFalse(rep_refired["ok"])
+    self.assertEqual(rep_refired["stale_moved"], ["cbo:old_rule"])
+
+    self.assertFalse(rep_old_present["ok"])
+    self.assertTrue(any("still defined" in f for f in rep_old_present["failures"]))
+
+    self.assertFalse(rep_target_missing["ok"])
+    self.assertTrue(any("not found" in f for f in rep_target_missing["failures"]))
+
+  def test_live_moved_rules_are_valid_against_repo(self):
+    rep = rr.evaluate_reachability(
+        {"q1": "Applied rules: rbo:normalize_right_outer_join\n"},
+        baseline={"counts": {"cbo": {"right_to_left_outer_join": 1}}},
+        strict_stale=True,
+        phase=3,
+        root=rr.ROOT,
+    )
+
+    self.assertTrue(rep["ok"], rep["failures"])
+    self.assertEqual(rep["stale_moved"], [])
+    self.assertEqual(len(rep["moved_verified"]), len(rr.MOVED_RULES))
 
 
 if __name__ == "__main__":
