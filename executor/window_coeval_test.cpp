@@ -1378,5 +1378,441 @@ TEST_F(WindowCoEvalTest, WindowSortAndBoundShareMergesCompatibleAndGuardsTies) {
   }
 }
 
+TEST_F(WindowCoEvalTest, K6TwoStackDabaSegmentTreeGroupsAndLagLeadParity) {
+  auto make_nav = [](const std::string& fn, const std::string& col,
+                     std::optional<int64_t> off, std::optional<Value> def) {
+    auto w = MakeWindow(fn, col, true, false);
+    if (off.has_value()) {
+      w->args.push_back(ConstantValueExp(Value(*off)));
+      if (def.has_value()) {
+        w->args.push_back(ConstantValueExp(*def));
+      }
+    }
+    return w;
+  };
+  const Schema input_schema(
+      "k6", {Column("id", ValueType::kInt64), Column("g", ValueType::kInt64),
+             Column("ts", ValueType::kInt64), Column("v", ValueType::kInt64),
+             Column("d", ValueType::kDouble)});
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const int64_t max_i = std::numeric_limits<int64_t>::max();
+
+  auto build_rows = [&](size_t n, int64_t num_parts, bool include_nan) {
+    std::vector<Row> rows;
+    rows.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+      const int64_t g =
+          static_cast<int64_t>(i % static_cast<size_t>(num_parts));
+      const int64_t ts = static_cast<int64_t>((i * 7) % 13);
+      Value v = (i % 11 == 0)
+                    ? Value()
+                    : Value(static_cast<int64_t>((i % 23) - 11) * 100);
+      Value d;
+      if (i % 97 == 3) {
+        d = Value(1e16);
+      } else if (i % 97 == 4) {
+        d = Value(1.0);
+      } else if (i % 97 == 5) {
+        d = Value(-1e16);
+      } else if (i % 97 == 10) {
+        d = Value(-0.0);
+      } else if (i % 97 == 11) {
+        d = Value(+0.0);
+      } else if (i % 97 == 20) {
+        d = Value(inf);
+      } else if (i % 97 == 21) {
+        d = Value(-inf);
+      } else if (include_nan && i == 17) {
+        d = Value(nan);
+      } else if (i % 13 == 0) {
+        d = Value();
+      } else {
+        d = Value(static_cast<double>(static_cast<int64_t>(i % 19) - 9) * 0.25);
+      }
+      rows.emplace_back(
+          Row({Value(static_cast<int64_t>(i)), Value(g), Value(ts), v, d}));
+    }
+    return rows;
+  };
+
+  using WFU = WindowFrameUnit;
+  using WFB = WindowFrameBoundType;
+  using WFE = WindowFrameExclusion;
+  const std::vector<NamedExpression> outputs{
+      {"cnt_star_rows",
+       MakeFramedWindow("COUNT", "", WFU::kRows, WFB::kOffsetPreceding, 5,
+                        WFB::kOffsetFollowing, 3)},
+      {"cnt_v_rows",
+       MakeFramedWindow("COUNT", "v", WFU::kRows, WFB::kOffsetPreceding, 5,
+                        WFB::kOffsetFollowing, 3)},
+      {"sum_v_daba",
+       MakeFramedWindow("SUM", "v", WFU::kRows, WFB::kOffsetPreceding, 5,
+                        WFB::kOffsetFollowing, 3)},
+      {"avg_v_daba",
+       MakeFramedWindow("AVG", "v", WFU::kRows, WFB::kOffsetPreceding, 5,
+                        WFB::kOffsetFollowing, 3)},
+      {"sum_d_daba",
+       MakeFramedWindow("SUM", "d", WFU::kRows, WFB::kOffsetPreceding, 5,
+                        WFB::kOffsetFollowing, 3)},
+      {"avg_d_daba",
+       MakeFramedWindow("AVG", "d", WFU::kRows, WFB::kOffsetPreceding, 5,
+                        WFB::kOffsetFollowing, 3)},
+      {"min_v_daba",
+       MakeFramedWindow("MIN", "v", WFU::kRows, WFB::kOffsetPreceding, 4,
+                        WFB::kOffsetFollowing, 2)},
+      {"max_d_daba",
+       MakeFramedWindow("MAX", "d", WFU::kRows, WFB::kOffsetPreceding, 4,
+                        WFB::kOffsetFollowing, 2)},
+      {"sum_v_past",
+       MakeFramedWindow("SUM", "v", WFU::kRows, WFB::kOffsetPreceding, 4,
+                        WFB::kOffsetPreceding, 2)},
+      {"min_d_future",
+       MakeFramedWindow("MIN", "d", WFU::kRows, WFB::kOffsetFollowing, 2,
+                        WFB::kOffsetFollowing, 4)},
+      {"cnt_empty_inv",
+       MakeFramedWindow("COUNT", "", WFU::kRows, WFB::kOffsetPreceding, 2,
+                        WFB::kOffsetPreceding, 5)},
+      {"sum_empty_inv",
+       MakeFramedWindow("SUM", "v", WFU::kRows, WFB::kOffsetPreceding, 2,
+                        WFB::kOffsetPreceding, 5)},
+      {"sum_v_pref",
+       MakeFramedWindow("SUM", "v", WFU::kRows, WFB::kUnboundedPreceding,
+                        std::nullopt, WFB::kOffsetPreceding, 2)},
+      {"min_d_suff",
+       MakeFramedWindow("MIN", "d", WFU::kRows, WFB::kOffsetPreceding, 2,
+                        WFB::kUnboundedFollowing, std::nullopt)},
+      {"sum_v_huge_off",
+       MakeFramedWindow("SUM", "v", WFU::kRows, WFB::kOffsetFollowing, max_i,
+                        WFB::kUnboundedFollowing, std::nullopt)},
+      {"sum_d_excl_cur",
+       MakeFramedWindow("SUM", "d", WFU::kRows, WFB::kOffsetPreceding, 4,
+                        WFB::kOffsetFollowing, 4, WFE::kCurrentRow)},
+      {"min_d_excl_ties",
+       MakeFramedWindow("MIN", "d", WFU::kRange, WFB::kUnboundedPreceding,
+                        std::nullopt, WFB::kCurrentRow, std::nullopt,
+                        WFE::kTies)},
+      {"max_d_excl_grp",
+       MakeFramedWindow("MAX", "d", WFU::kRange, WFB::kUnboundedPreceding,
+                        std::nullopt, WFB::kUnboundedFollowing, std::nullopt,
+                        WFE::kGroup)},
+      {"cnt_grp",
+       MakeFramedWindow("COUNT", "", WFU::kGroups, WFB::kOffsetPreceding, 1,
+                        WFB::kOffsetFollowing, 1)},
+      {"sum_v_grp_excl",
+       MakeFramedWindow("SUM", "v", WFU::kGroups, WFB::kOffsetPreceding, 1,
+                        WFB::kOffsetFollowing, 1, WFE::kGroup)},
+      {"min_d_grp_ties",
+       MakeFramedWindow("MIN", "d", WFU::kGroups, WFB::kOffsetPreceding, 1,
+                        WFB::kOffsetFollowing, 1, WFE::kTies)},
+      {"lag_v", make_nav("LAG", "v", std::nullopt, std::nullopt)},
+      {"lag_v_0", make_nav("LAG", "v", 0, Value(int64_t{-1}))},
+      {"lag_v_3_def", make_nav("LAG", "v", 3, Value(int64_t{-999}))},
+      {"lead_d_2_def", make_nav("LEAD", "d", 2, Value(42.5))},
+      {"lead_v_max", make_nav("LEAD", "v", max_i, Value(int64_t{77}))},
+  };
+  Schema output_schema = input_schema;
+  std::vector<const WindowFunctionCallExpression*> ptrs;
+  for (const auto& out : outputs) {
+    ptrs.push_back(&out.expression->AsWindowFunctionCallExpression());
+    const bool is_dbl = out.name.find("_d_") != std::string::npos ||
+                        out.name.find("avg_") == 0 ||
+                        out.name.find("lead_d") == 0;
+    output_schema = output_schema +
+                    Schema("", {Column(out.name, is_dbl ? ValueType::kDouble
+                                                        : ValueType::kInt64)});
+  }
+
+  for (const int64_t num_parts : {int64_t{8}, int64_t{1}}) {
+    const size_t n = num_parts == 1 ? 2048 : 4096;
+    std::vector<Row> rows = build_rows(n, num_parts, false);
+    std::vector<std::vector<Value>> ref_cols;
+    ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+        *context_, ptrs, rows, input_schema, nullptr, {}, &ref_cols, true));
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, actual,
+        RunOocWindowSink(*context_, input_schema, output_schema, outputs, rows,
+                         /*dop=*/4, size_t{64} << 20, /*always_spill=*/false));
+    ASSERT_EQ(actual.size(), n);
+    for (size_t wi = 0; wi < outputs.size(); ++wi) {
+      for (size_t r = 0; r < n; ++r) {
+        ExpectValueBitExact(actual[r][5 + wi], ref_cols[wi][r],
+                            "parts=" + std::to_string(num_parts) + " " +
+                                outputs[wi].name + " r=" + std::to_string(r));
+      }
+    }
+  }
+
+  // NaN in MIN/MAX(DOUBLE) falls back cleanly with bit-exact parity.
+  std::vector<Row> nan_rows = build_rows(256, 2, true);
+  std::vector<std::vector<Value>> nan_ref;
+  ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+      *context_, ptrs, nan_rows, input_schema, nullptr, {}, &nan_ref, true));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, nan_actual,
+      RunOocWindowSink(*context_, input_schema, output_schema, outputs,
+                       nan_rows, /*dop=*/2, size_t{64} << 20, false));
+  ASSERT_EQ(nan_actual.size(), nan_rows.size());
+  for (size_t wi = 0; wi < outputs.size(); ++wi) {
+    for (size_t r = 0; r < nan_rows.size(); ++r) {
+      ExpectValueBitExact(
+          nan_actual[r][5 + wi], nan_ref[wi][r],
+          "nan " + outputs[wi].name + " r=" + std::to_string(r));
+    }
+  }
+
+  // Visible sliding frame INT64 SUM overflow reports kIsInfinity even when
+  // adjacent rows outside that frame cancel the total.
+  std::vector<Row> ovf_rows{
+      Row({Value(int64_t{0}), Value(int64_t{1}), Value(int64_t{0}),
+           Value(max_i), Value(0.0)}),
+      Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{1}),
+           Value(max_i), Value(0.0)}),
+      Row({Value(int64_t{2}), Value(int64_t{1}), Value(int64_t{2}),
+           Value(-max_i), Value(0.0)}),
+      Row({Value(int64_t{3}), Value(int64_t{1}), Value(int64_t{3}),
+           Value(-max_i), Value(0.0)}),
+  };
+  const std::vector<NamedExpression> ovf_outputs{
+      {"sum_v_ovf",
+       MakeFramedWindow("SUM", "v", WFU::kRows, WFB::kOffsetPreceding, 1,
+                        WFB::kCurrentRow, std::nullopt)}};
+  const Schema ovf_schema =
+      input_schema + Schema("", {Column("sum_v_ovf", ValueType::kInt64)});
+  const auto ovf_res =
+      RunOocWindowSink(*context_, input_schema, ovf_schema, ovf_outputs,
+                       ovf_rows, /*dop=*/1, size_t{64} << 20, false);
+  EXPECT_EQ(ovf_res.GetStatus().GetCode(), StatusCode::kIsInfinity);
+}
+
+TEST_F(WindowCoEvalTest, K6BoundaryMaskLongVarCharAndEmbeddedNul) {
+  const Schema input_schema(
+      "k6s",
+      {Column("id", ValueType::kInt64), Column("g", ValueType::kVarChar),
+       Column("ts", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+  const std::string p_base = "ABCDEFGHIJKL";  // 12B colliding prefix
+  const std::vector<std::string> parts{p_base + "_alpha", p_base + "_beta",
+                                       p_base + std::string("\0x", 2),
+                                       p_base + std::string("\0y", 2), ""};
+  const std::vector<std::string> keys{"123456789012a", "123456789012b",
+                                      std::string("a\0b", 3),
+                                      std::string("a\0c", 3), "a"};
+  std::vector<Row> rows;
+  constexpr size_t kRows = 2048;
+  rows.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    Value g =
+        (i % 17 == 0) ? Value() : Value(std::string(parts[i % parts.size()]));
+    Value ts = (i % 19 == 0) ? Value()
+                             : Value(std::string(keys[(i * 3) % keys.size()]));
+    rows.emplace_back(Row({Value(static_cast<int64_t>(i)), std::move(g),
+                           std::move(ts), Value(static_cast<int64_t>(i % 7))}));
+  }
+  const std::vector<NamedExpression> outputs{
+      {"rn", MakeWindow("ROW_NUMBER", "", true, false)},
+      {"rk", MakeWindow("RANK", "", true, false)},
+      {"drk", MakeWindow("DENSE_RANK", "", true, false)},
+      {"cnt_rng", MakeWindow("COUNT", "", true, false)},
+      {"sum_grp_excl",
+       MakeFramedWindow("SUM", "v", WindowFrameUnit::kGroups,
+                        WindowFrameBoundType::kOffsetPreceding, 1,
+                        WindowFrameBoundType::kOffsetFollowing, 1,
+                        WindowFrameExclusion::kGroup)},
+      {"lag_v",
+       [&] {
+         auto w = MakeWindow("LAG", "v", true, false);
+         w->args.push_back(ConstantValueExp(Value(int64_t{2})));
+         w->args.push_back(ConstantValueExp(Value(int64_t{-1})));
+         return w;
+       }()},
+  };
+  const Schema output_schema =
+      input_schema + Schema("", {Column("rn", ValueType::kInt64),
+                                 Column("rk", ValueType::kInt64),
+                                 Column("drk", ValueType::kInt64),
+                                 Column("cnt_rng", ValueType::kInt64),
+                                 Column("sum_grp_excl", ValueType::kInt64),
+                                 Column("lag_v", ValueType::kInt64)});
+  std::vector<const WindowFunctionCallExpression*> ptrs;
+  for (const auto& out : outputs) {
+    ptrs.push_back(&out.expression->AsWindowFunctionCallExpression());
+  }
+  std::vector<std::vector<Value>> ref_cols;
+  ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+      *context_, ptrs, rows, input_schema, nullptr, {}, &ref_cols, true));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, actual,
+      RunOocWindowSink(*context_, input_schema, output_schema, outputs, rows,
+                       /*dop=*/4, size_t{64} << 20, false));
+  ASSERT_EQ(actual.size(), kRows);
+  for (size_t wi = 0; wi < outputs.size(); ++wi) {
+    for (size_t r = 0; r < kRows; ++r) {
+      ExpectValueBitExact(actual[r][4 + wi], ref_cols[wi][r],
+                          outputs[wi].name + " r=" + std::to_string(r));
+    }
+  }
+}
+
+TEST_F(WindowCoEvalTest, K6NullSchemaOutputTypeInference) {
+  // Plan::WindowColumnType leaves SUM(INT64), MIN/MAX(INT64), and LAG/LEAD
+  // output columns typed as kNull; verify TryFinalizeTupleWindow infers the
+  // concrete output type cleanly and preserves exact results.
+  const Schema input_schema(
+      "k6n", {Column("id", ValueType::kInt64), Column("g", ValueType::kInt64),
+              Column("ts", ValueType::kInt64), Column("v", ValueType::kInt64),
+              Column("d", ValueType::kDouble)});
+  std::vector<Row> rows;
+  constexpr size_t kRows = 512;
+  rows.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    rows.emplace_back(
+        Row({Value(static_cast<int64_t>(i)), Value(static_cast<int64_t>(i % 4)),
+             Value(static_cast<int64_t>((i * 5) % 31)),
+             (i % 7 == 0) ? Value() : Value(static_cast<int64_t>(i % 19) - 9),
+             (i % 11 == 0) ? Value() : Value(static_cast<double>(i % 13))}));
+  }
+  using WFU = WindowFrameUnit;
+  using WFB = WindowFrameBoundType;
+  auto make_nav = [](const std::string& fn, const std::string& col, int64_t off,
+                     Value def) {
+    auto w = MakeWindow(fn, col, true, false);
+    w->args.push_back(ConstantValueExp(Value(off)));
+    w->args.push_back(ConstantValueExp(std::move(def)));
+    return w;
+  };
+  const std::vector<NamedExpression> outputs{
+      {"sum_v", MakeFramedWindow("SUM", "v", WFU::kRows, WFB::kOffsetPreceding,
+                                 3, WFB::kOffsetFollowing, 3)},
+      {"avg_v", MakeFramedWindow("AVG", "v", WFU::kRows, WFB::kOffsetPreceding,
+                                 3, WFB::kOffsetFollowing, 3)},
+      {"min_v", MakeFramedWindow("MIN", "v", WFU::kRows, WFB::kOffsetPreceding,
+                                 3, WFB::kOffsetFollowing, 3)},
+      {"max_v", MakeFramedWindow("MAX", "v", WFU::kRows, WFB::kOffsetPreceding,
+                                 3, WFB::kOffsetFollowing, 3)},
+      {"lag_v", make_nav("LAG", "v", 1, Value(int64_t{-1}))},
+      {"lead_d", make_nav("LEAD", "d", 2, Value(0.5))},
+  };
+  Schema output_schema = input_schema;
+  std::vector<const WindowFunctionCallExpression*> ptrs;
+  for (const auto& out : outputs) {
+    ptrs.push_back(&out.expression->AsWindowFunctionCallExpression());
+    output_schema =
+        output_schema + Schema("", {Column(out.name, ValueType::kNull)});
+  }
+
+  std::vector<std::vector<Value>> ref_cols;
+  ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+      *context_, ptrs, rows, input_schema, nullptr, {}, &ref_cols, true));
+  ASSIGN_OR_ASSERT_FAIL(
+      std::vector<Row>, actual,
+      RunOocWindowSink(*context_, input_schema, output_schema, outputs, rows,
+                       /*dop=*/2, size_t{64} << 20, /*always_spill=*/false));
+
+  ASSERT_EQ(actual.size(), kRows);
+  for (size_t wi = 0; wi < outputs.size(); ++wi) {
+    for (size_t r = 0; r < kRows; ++r) {
+      ExpectValueBitExact(actual[r][5 + wi], ref_cols[wi][r],
+                          outputs[wi].name + " r=" + std::to_string(r));
+    }
+  }
+}
+
+TEST_F(WindowCoEvalTest, K6LagLeadSinglePartitionParallelAndGroupsValidation) {
+  constexpr size_t kRows = 2048;
+  const Schema input_schema(
+      "k6p", {Column("id", ValueType::kInt64), Column("g", ValueType::kInt64),
+              Column("ts", ValueType::kInt64), Column("v", ValueType::kInt64),
+              Column("d", ValueType::kDouble)});
+  std::vector<Row> rows;
+  rows.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    rows.emplace_back(
+        Row({Value(static_cast<int64_t>(i)), Value(int64_t{1}),
+             Value(static_cast<int64_t>((i * 3) % 41)),
+             (i % 9 == 0) ? Value() : Value(static_cast<int64_t>(i) - 500),
+             (i % 13 == 0) ? Value() : Value(static_cast<double>(i) * 0.5)}));
+  }
+  auto make_nav = [](const std::string& fn, const std::string& col, int64_t off,
+                     Value def) {
+    auto w = MakeWindow(fn, col, true, false);
+    w->args.push_back(ConstantValueExp(Value(off)));
+    w->args.push_back(ConstantValueExp(std::move(def)));
+    return w;
+  };
+  auto check_parity = [&](const std::string& label,
+                          const std::vector<NamedExpression>& outputs,
+                          const Schema& out_schema) {
+    std::vector<const WindowFunctionCallExpression*> ptrs;
+    for (const auto& out : outputs) {
+      ptrs.push_back(&out.expression->AsWindowFunctionCallExpression());
+    }
+    std::vector<std::vector<Value>> ref_cols;
+    ASSERT_SUCCESS(relational_detail::ComputeWindowColumns(
+        *context_, ptrs, rows, input_schema, nullptr, {}, &ref_cols, true));
+    ASSIGN_OR_ASSERT_FAIL(
+        std::vector<Row>, actual,
+        RunOocWindowSink(*context_, input_schema, out_schema, outputs, rows,
+                         /*dop=*/4, size_t{64} << 20, /*always_spill=*/false));
+    ASSERT_EQ(actual.size(), kRows) << label;
+    for (size_t wi = 0; wi < outputs.size(); ++wi) {
+      for (size_t r = 0; r < kRows; ++r) {
+        ExpectValueBitExact(
+            actual[r][5 + wi], ref_cols[wi][r],
+            label + " " + outputs[wi].name + " r=" + std::to_string(r));
+      }
+    }
+  };
+
+  // Exercises `split` parallel path for {LAG, LEAD, ROW_NUMBER}.
+  const std::vector<NamedExpression> split_outputs{
+      {"lag_v", make_nav("LAG", "v", 3, Value(int64_t{-77}))},
+      {"lead_d", make_nav("LEAD", "d", 5, Value(12.5))},
+      {"rn", MakeWindow("ROW_NUMBER", "", true, false)},
+  };
+  const Schema split_schema =
+      input_schema + Schema("", {Column("lag_v", ValueType::kInt64),
+                                 Column("lead_d", ValueType::kDouble),
+                                 Column("rn", ValueType::kInt64)});
+  check_parity("split", split_outputs, split_schema);
+
+  // Exercises `run_single_huge_parallel` phase 3 for {LAG, LEAD, whole SUM}.
+  const std::vector<NamedExpression> huge_outputs{
+      {"lag_v", make_nav("LAG", "v", 2, Value(int64_t{-11}))},
+      {"lead_d", make_nav("LEAD", "d", 4, Value(-2.25))},
+      {"sum_v_whole",
+       MakeFramedWindow("SUM", "v", WindowFrameUnit::kRows,
+                        WindowFrameBoundType::kUnboundedPreceding, std::nullopt,
+                        WindowFrameBoundType::kUnboundedFollowing,
+                        std::nullopt)},
+  };
+  const Schema huge_schema =
+      input_schema + Schema("", {Column("lag_v", ValueType::kInt64),
+                                 Column("lead_d", ValueType::kDouble),
+                                 Column("sum_v_whole", ValueType::kInt64)});
+  check_parity("huge", huge_outputs, huge_schema);
+
+  // GROUPS frame without ORDER BY must fail with InvalidArg even for
+  // UNBOUNDED PRECEDING .. UNBOUNDED FOLLOWING (with or without EXCLUDE).
+  for (const auto excl :
+       {WindowFrameExclusion::kNone, WindowFrameExclusion::kCurrentRow}) {
+    auto w_bad = std::make_shared<WindowFunctionCallExpression>();
+    w_bad->function = "SUM";
+    w_bad->args = {ColumnValueExp("v")};
+    w_bad->partition_by = {ColumnValueExp("g")};
+    w_bad->has_frame = true;
+    w_bad->frame_unit = WindowFrameUnit::kGroups;
+    w_bad->frame_start.type = WindowFrameBoundType::kUnboundedPreceding;
+    w_bad->frame_end.type = WindowFrameBoundType::kUnboundedFollowing;
+    w_bad->exclusion = excl;
+    const std::vector<NamedExpression> bad_outputs{{"bad", w_bad}};
+    const Schema bad_schema =
+        input_schema + Schema("", {Column("bad", ValueType::kInt64)});
+    const auto bad_res =
+        RunOocWindowSink(*context_, input_schema, bad_schema, bad_outputs, rows,
+                         /*dop=*/1, size_t{64} << 20, /*always_spill=*/false);
+    EXPECT_EQ(bad_res.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
