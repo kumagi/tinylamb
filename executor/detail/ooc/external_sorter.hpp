@@ -16,12 +16,15 @@
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/state_ir.hpp"
 #include "expression/tile_view.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
 #include "type/row_block_codec.hpp"
 
 namespace tinylamb {
+
+class JitInt64Kernels;
 
 struct OocSortKey {
   slot_t column_index{0};
@@ -99,7 +102,28 @@ class ExternalSorter {
   [[nodiscard]] bool ShouldSkipTopKTileRow(const TileView& tile,
                                            uint32_t row_idx,
                                            size_t sql_key_count) const noexcept;
+  // Returns true when either the shared Top-K fence or an in-memory limit heap
+  // with an ascending tie-breaker is currently active for `sql_key_count`.
+  [[nodiscard]] bool HasActiveTopKFence(size_t sql_key_count) const noexcept;
+  // Extracts K15 `JitSortKeySpec`s for `tile` if all `sql_key_count` key
+  // columns match the K15 fence contract (`kFlat`/`kConst`, `Collation::kNone`,
+  // supported physical types). Does not compile or allocate.
+  [[nodiscard]] bool ExtractTopKFenceSortSpecs(
+      const TileView& tile, size_t sql_key_count,
+      std::array<JitSortKeySpec, kMaxSortStageKeys>* specs_out) const noexcept;
+  // Batch K15 Top-N fence filter over `tile`. Returns `true` and fills
+  // `surviving_rows_out` with 0-based logical row indices that must NOT be
+  // rejected when the fence is active and keys fit K15; returns `false`
+  // otherwise (caller falls back to `ShouldSkipTopKTileRow`). Uses `sort_jit`
+  // only when non-null and matching the extracted specs/layout; otherwise uses
+  // Tier C0.
+  [[nodiscard]] StatusOr<bool> FilterTopKTile(
+      const TileView& tile, size_t sql_key_count,
+      std::vector<uint32_t>* surviving_rows_out,
+      const JitInt64Kernels* sort_jit = nullptr,
+      std::span<const JitSortKeySpec> sort_jit_keys = {});
   void RecordSkippedRow() noexcept { ++total_rows_; }
+  void RecordSkippedRows(size_t count) noexcept { total_rows_ += count; }
   void SetSharedTopKFence(std::shared_ptr<SharedTopKFence> fence) noexcept;
   void RefreshSharedTopKFence() noexcept;
   void PublishSharedTopKFence() noexcept;
@@ -140,6 +164,7 @@ class ExternalSorter {
   };
 
   struct LoserMerge;
+  struct SortStageCache;
 
   [[nodiscard]] size_t EffectiveBudgetBytes() const noexcept;
   [[nodiscard]] int CompareRows(const Row& lhs, const Row& rhs) const noexcept;
@@ -191,6 +216,7 @@ class ExternalSorter {
   std::vector<SpillSegmentId> run_segments_;
   std::vector<MergeStream> final_streams_;
   std::unique_ptr<LoserMerge> final_merge_;  // stream-idx loser tree
+  std::unique_ptr<SortStageCache> sort_stage_cache_;
   std::vector<Value> key_refresh_cells_;
   std::vector<uint8_t> key_refresh_present_;
 

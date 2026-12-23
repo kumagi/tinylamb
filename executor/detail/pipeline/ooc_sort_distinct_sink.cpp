@@ -1279,6 +1279,12 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
   spilled_ = combined_ = finalized_ = false;
   worker_count_ = std::max<size_t>(1, worker_count);
   next_seq_.store(0, std::memory_order_relaxed);
+  const bool stage_disabled = platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+  sort_jit_threshold_ = stage_disabled ? SIZE_MAX : JitDefaultThresholdRows();
+  sort_jit_early_threshold_ =
+      stage_disabled ? SIZE_MAX : JitEarlyPromotionRows();
+  sort_jit_rows_.store(0, std::memory_order_relaxed);
+  batch_fence_skipped_rows_.store(0, std::memory_order_relaxed);
   columnar_batches_.clear();
   columnar_memory_.reset();
   if (worker_count_ == 1 &&
@@ -1551,26 +1557,83 @@ Status OocSortSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                     ? next_seq_.fetch_add(static_cast<int64_t>(input.Size()),
                                           std::memory_order_relaxed)
                     : 0;
-  for (uint32_t r = 0; r < input.Size(); ++r) {
-    if (can_fast_skip_topk &&
-        w.sorter->ShouldSkipTopKTileRow(input, r, sql_key_count)) {
-      ++seq;
-      w.sorter->RecordSkippedRow();
-      continue;
+  const JitInt64Kernels* sort_jit = nullptr;
+  std::span<const JitSortKeySpec> sort_jit_keys_span;
+  if (can_fast_skip_topk && input.Size() > 0 &&
+      sort_jit_threshold_ != SIZE_MAX &&
+      w.sorter->HasActiveTopKFence(sql_key_count)) {
+    std::array<JitSortKeySpec, kMaxSortStageKeys> specs_buf{};
+    if (w.sorter->ExtractTopKFenceSortSpecs(input, sql_key_count, &specs_buf)) {
+      const std::span<const JitSortKeySpec> tile_specs(specs_buf.data(),
+                                                       sql_key_count);
+      const bool has_null_kind =
+          std::ranges::any_of(tile_specs, [](const JitSortKeySpec& s) {
+            return s.kind == JitSortKeyKind::kNull;
+          });
+      if (!has_null_kind) {
+        std::call_once(sort_jit_spec_once_, [&] {
+          std::copy(tile_specs.begin(), tile_specs.end(),
+                    sort_jit_keys_.begin());
+          sort_jit_key_count_.store(sql_key_count, std::memory_order_release);
+        });
+        const size_t bound_count =
+            sort_jit_key_count_.load(std::memory_order_acquire);
+        const std::span<const JitSortKeySpec> bound_keys(sort_jit_keys_.data(),
+                                                         bound_count);
+        if (bound_count == sql_key_count &&
+            std::equal(tile_specs.begin(), tile_specs.end(),
+                       bound_keys.begin())) {
+          sort_jit = R4bGate::Resolve(
+              sort_jit_rows_, sort_jit_slot_, input.Size(), sort_jit_threshold_,
+              [&] { return JitInt64Kernels::LookupSortStage(bound_keys); },
+              [&] { return JitInt64Kernels::CompileSortStage(bound_keys); },
+              ctx->JitSink(), sort_jit_early_threshold_);
+          sort_jit_keys_span = bound_keys;
+        }
+      }
     }
-    Row row = input.RowAt(r);
-    row.values_.reserve(row.Count() + computed_key_indices_.size() +
-                        (limit_.has_value() ? 1U : 0U));
-    for (const size_t kidx : computed_key_indices_) {
-      ASSIGN_OR_RETURN(
-          Value, kv,
-          EvalRowExpression(keys_[kidx].expression, input_schema_, row));
-      row.values_.push_back(std::move(kv));
+  }
+  bool used_batch_fence = false;
+  if (can_fast_skip_topk && input.Size() > 0) {
+    ASSIGN_OR_RETURN(
+        bool, got_batch_fence,
+        w.sorter->FilterTopKTile(input, sql_key_count, &w.surviving_rows,
+                                 sort_jit, sort_jit_keys_span));
+    used_batch_fence = got_batch_fence;
+  }
+  if (used_batch_fence) {
+    const size_t skipped = input.Size() - w.surviving_rows.size();
+    w.sorter->RecordSkippedRows(skipped);
+    batch_fence_skipped_rows_.fetch_add(skipped, std::memory_order_relaxed);
+    const int64_t base_seq = seq;
+    for (const uint32_t r : w.surviving_rows) {
+      Row row = input.RowAt(r);
+      row.values_.reserve(row.Count() + 1U);
+      row.values_.emplace_back(base_seq + static_cast<int64_t>(r));
+      RETURN_IF_FAIL(w.sorter->AddRow(std::move(row)));
     }
-    if (limit_.has_value()) {
-      row.values_.emplace_back(seq++);
+  } else {
+    for (uint32_t r = 0; r < input.Size(); ++r) {
+      if (can_fast_skip_topk &&
+          w.sorter->ShouldSkipTopKTileRow(input, r, sql_key_count)) {
+        ++seq;
+        w.sorter->RecordSkippedRow();
+        continue;
+      }
+      Row row = input.RowAt(r);
+      row.values_.reserve(row.Count() + computed_key_indices_.size() +
+                          (limit_.has_value() ? 1U : 0U));
+      for (const size_t kidx : computed_key_indices_) {
+        ASSIGN_OR_RETURN(
+            Value, kv,
+            EvalRowExpression(keys_[kidx].expression, input_schema_, row));
+        row.values_.push_back(std::move(kv));
+      }
+      if (limit_.has_value()) {
+        row.values_.emplace_back(seq++);
+      }
+      RETURN_IF_FAIL(w.sorter->AddRow(std::move(row)));
     }
-    RETURN_IF_FAIL(w.sorter->AddRow(std::move(row)));
   }
   if (limit_.has_value()) {
     w.sorter->PublishSharedTopKFence();
@@ -1661,7 +1724,8 @@ void OocSortSink::DumpExplain(std::ostream& out, int indent) const {
   if (finalized_ && limit_.has_value()) {
     out << Pad(indent) << "TopN heap_capacity=" << *limit_
         << " input_rows=" << input_rows_ << " output_rows=" << output_rows_
-        << "\n";
+        << " fence_skipped="
+        << batch_fence_skipped_rows_.load(std::memory_order_relaxed) << "\n";
   }
 }
 

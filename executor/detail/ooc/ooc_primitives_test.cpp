@@ -29,6 +29,7 @@
 #include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/jit.hpp"
 #include "expression/tile_view.hpp"
 #include "transaction/transaction.hpp"
 #include "type/interval.hpp"
@@ -5474,6 +5475,355 @@ TEST(OocTilePrimitivesTest,
           }));
     }
     EXPECT_EQ(total, 200U);
+  }
+}
+
+TEST(OocTilePrimitivesTest, K15BuildSortSpecsAndDiffMaskRadixSort) {
+  const Schema schema("s", {
+                               Column("i64", ValueType::kInt64),
+                               Column("d", ValueType::kDouble),
+                               Column("s", ValueType::kVarChar),
+                               MakeNumericTestCol("n64", 12, 2),
+                               MakeNumericTestCol("n128", 30, 2),
+                               Column("ts", ValueType::kTimestamp),
+                               Column("iv", ValueType::kInterval),
+                           });
+  ASSERT_TRUE(ooc::TupleRowLayout::CanRepresent(schema));
+  ooc::TupleRowLayout layout;
+  ASSERT_TRUE(layout.Initialize(schema));
+
+  std::vector<JitSortKeySpec> specs;
+  const std::vector<ooc::RadixSortKeySpec> ok_keys{
+      {.col_idx = 0, .ascending = true, .nulls_first = true},
+      {.col_idx = 1, .ascending = false, .nulls_first = false},
+      {.col_idx = 2, .ascending = true, .nulls_first = false},
+      {.col_idx = 3, .ascending = true, .nulls_first = true},
+      {.col_idx = 5, .ascending = false, .nulls_first = true},
+      {.col_idx = 6, .ascending = true, .nulls_first = false},
+  };
+  ASSERT_TRUE(ooc::BuildJitSortKeySpecs(layout, ok_keys, &specs));
+  ASSERT_EQ(specs.size(), ok_keys.size());
+  EXPECT_EQ(specs[0].kind, JitSortKeyKind::kInt64);
+  EXPECT_EQ(specs[1].kind, JitSortKeyKind::kDouble);
+  EXPECT_EQ(specs[2].kind, JitSortKeyKind::kVarChar);
+  EXPECT_EQ(specs[3].kind, JitSortKeyKind::kDec64);
+  EXPECT_EQ(specs[4].kind, JitSortKeyKind::kTimestamp);
+  EXPECT_EQ(specs[5].kind, JitSortKeyKind::kInterval);
+
+  const std::vector<ooc::RadixSortKeySpec> dec128_key{
+      {.col_idx = 4, .ascending = true, .nulls_first = true},
+  };
+  EXPECT_FALSE(ooc::BuildJitSortKeySpecs(layout, dec128_key, &specs));
+  EXPECT_FALSE(ooc::BuildJitSortKeySpecs(layout, ok_keys, &specs,
+                                         kMaxSortStrPrefixLen + 1));
+
+  std::vector<ooc::RadixSortKeySpec> too_many(kMaxSortStageKeys + 1,
+                                              ok_keys[0]);
+  EXPECT_FALSE(ooc::BuildJitSortKeySpecs(layout, too_many, &specs));
+
+  constexpr size_t kRows = 5000;
+  constexpr size_t kWidth = 8;
+  std::vector<uint8_t> keys(kRows * kWidth, 0x42);
+  for (size_t i = 0; i < kRows; ++i) {
+    const uint16_t low = static_cast<uint16_t>((i * 7919U) % 1009U);
+    keys[i * kWidth + 6] = static_cast<uint8_t>(low >> 8U);
+    keys[i * kWidth + 7] = static_cast<uint8_t>(low & 0xFFU);
+  }
+  std::vector<uint8_t> diff_mask(kWidth, 0);
+  ComputeSortDiffMask(keys.data(), kRows, kWidth, diff_mask.data());
+  for (size_t b = 0; b < 6; ++b) {
+    EXPECT_EQ(diff_mask[b], 0U);
+  }
+
+  std::vector<uint32_t> order_full;
+  std::vector<uint32_t> order_masked;
+  ooc::RadixSortRowIndices(keys.data(), kRows, kWidth, &order_full);
+  ooc::RadixSortRowIndices(keys.data(), kRows, kWidth, &order_masked,
+                           diff_mask.data());
+  EXPECT_EQ(order_masked, order_full);
+
+  std::vector<uint8_t> const_keys(kRows * kWidth, 0x11);
+  std::vector<uint8_t> zero_mask(kWidth, 0);
+  std::vector<uint32_t> order_const;
+  ooc::RadixSortRowIndices(const_keys.data(), kRows, kWidth, &order_const,
+                           zero_mask.data());
+  ASSERT_EQ(order_const.size(), kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(order_const[i], static_cast<uint32_t>(i));
+  }
+}
+
+TEST(OocTilePrimitivesTest, ExternalSorterFilterTopKTileSemanticsAndFallbacks) {
+  SpillStore spill_store;
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+
+  // Heap fence (allow_equal_skip=true) + shared fence (allow_equal_skip=false)
+  // composed with selection vector and kNullRowIndex, exercising both Tier C0
+  // (`sort_jit == nullptr`) and an explicit compiled K15 kernel.
+  {
+    const Schema schema("k", {Column("k", ValueType::kInt64),
+                              Column("seq", ValueType::kInt64)});
+    const std::vector<Row> seed{
+        Row({Value(int64_t{30}), Value(int64_t{0})}),
+        Row({Value(int64_t{10}), Value(int64_t{1})}),
+        Row({Value(int64_t{20}), Value(int64_t{2})}),
+    };
+    TileView seed_tile;
+    ASSERT_SUCCESS(PackRowSpanToTile(schema, seed, arena, &seed_tile));
+
+    const std::vector<OocSortKey> keys{
+        {.column_index = 0, .ascending = true, .nulls_first = false},
+        {.column_index = 1, .ascending = true, .nulls_first = false},
+    };
+    auto shared = std::make_shared<SharedTopKFence>(keys, 1, 2, false);
+    shared->MaybeTighten(Row({Value(int64_t{15}), Value(int64_t{99})}));
+
+    ExternalSorter::Options opts;
+    opts.spill_store = &spill_store;
+    opts.keys = keys;
+    opts.limit = 2;
+    ExternalSorter sorter(opts);
+    sorter.SetSharedTopKFence(shared);
+    sorter.RefreshSharedTopKFence();
+    ASSERT_SUCCESS(sorter.AddTile(seed_tile));
+
+    std::vector<Row> probe_rows;
+    probe_rows.reserve(1200);
+    for (int64_t i = 0; i < 1200; ++i) {
+      probe_rows.push_back(Row({Value(i % 25), Value(i + 10)}));
+    }
+    TileView probe;
+    ASSERT_SUCCESS(PackRowSpanToTile(schema, probe_rows, arena, &probe));
+    std::vector<uint32_t> sel;
+    sel.reserve(1202);
+    sel.push_back(kNullRowIndex);
+    for (uint32_t i = 0; i < 1200; ++i) {
+      sel.push_back(i);
+    }
+    sel.push_back(15);
+    probe.SetSelection(sel.data(), static_cast<uint32_t>(sel.size()));
+
+    std::vector<uint32_t> surviving_c0;
+    ASSIGN_OR_ASSERT_FAIL(bool, used_c0,
+                          sorter.FilterTopKTile(probe, 1, &surviving_c0));
+    ASSERT_TRUE(used_c0);
+
+    std::vector<uint32_t> expected;
+    for (uint32_t i = 0; i < probe.Size(); ++i) {
+      if (!sorter.ShouldSkipTopKTileRow(probe, i, 1)) {
+        expected.push_back(i);
+      }
+    }
+    EXPECT_EQ(surviving_c0, expected);
+
+    std::array<JitSortKeySpec, kMaxSortStageKeys> spec_buf{};
+    ASSERT_TRUE(sorter.ExtractTopKFenceSortSpecs(probe, 1, &spec_buf));
+    const std::span<const JitSortKeySpec> spec_span(spec_buf.data(), 1);
+    if (JitInt64Kernels::Available()) {
+      const auto jit_kernel = JitInt64Kernels::CompileSortStage(spec_span);
+      ASSERT_TRUE(jit_kernel.has_value());
+      std::vector<uint32_t> surviving_jit;
+      ASSIGN_OR_ASSERT_FAIL(bool, used_jit,
+                            sorter.FilterTopKTile(probe, 1, &surviving_jit,
+                                                  &*jit_kernel, spec_span));
+      ASSERT_TRUE(used_jit);
+      EXPECT_EQ(surviving_jit, expected);
+    }
+  }
+
+  const bool always_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  // kConst column with kNullRowIndex (heap fence inactive under ALWAYS_SPILL).
+  {
+    const Schema schema("c", {Column("k", ValueType::kInt64),
+                              Column("seq", ValueType::kInt64)});
+    const std::vector<Row> seed{
+        Row({Value(int64_t{10}), Value(int64_t{0})}),
+        Row({Value(int64_t{20}), Value(int64_t{1})}),
+        Row({Value(int64_t{30}), Value(int64_t{2})}),
+    };
+    TileView seed_tile;
+    ASSERT_SUCCESS(PackRowSpanToTile(schema, seed, arena, &seed_tile));
+
+    ExternalSorter::Options opts;
+    opts.spill_store = &spill_store;
+    opts.keys = {
+        {.column_index = 0, .ascending = true, .nulls_first = true},
+        {.column_index = 1, .ascending = true, .nulls_first = false},
+    };
+    opts.limit = 2;
+    ExternalSorter sorter(opts);
+    ASSERT_SUCCESS(sorter.AddTile(seed_tile));
+
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnView, c_eq,
+        TileColumnView::MakeConstValue(Value(int64_t{20}), 4, arena));
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnView, c_seq,
+        TileColumnView::MakeConstValue(Value(int64_t{5}), 4, arena));
+    TileView ctile;
+    ctile.SetColumns(4, {c_eq, c_seq});
+    const std::array<uint32_t, 3> csel{0, kNullRowIndex, 2};
+    ctile.SetSelection(csel.data(), 3);
+
+    std::vector<uint32_t> surviving;
+    ASSIGN_OR_ASSERT_FAIL(bool, used,
+                          sorter.FilterTopKTile(ctile, 1, &surviving));
+    if (always_spill) {
+      EXPECT_FALSE(used);
+    } else {
+      ASSERT_TRUE(used);
+      EXPECT_EQ(surviving, (std::vector<uint32_t>{1}));
+    }
+  }
+
+  // kVarChar > 16B with shared prefix and embedded '\0' keeps equal-prefix rows
+  // and rejects strictly worse prefix rows (ASC and DESC).
+  for (const bool asc : {true, false}) {
+    const Schema schema("s", {Column("k", ValueType::kVarChar),
+                              Column("seq", ValueType::kInt64)});
+    const std::vector<OocSortKey> keys{
+        {.column_index = 0, .ascending = asc, .nulls_first = false},
+        {.column_index = 1, .ascending = true, .nulls_first = false},
+    };
+    const std::string p16 = "0123456789abcdef";
+    auto shared = std::make_shared<SharedTopKFence>(keys, 1, 1, false);
+    shared->MaybeTighten(Row({Value(p16 + "_mid"), Value(int64_t{0})}));
+
+    ExternalSorter::Options opts;
+    opts.spill_store = &spill_store;
+    opts.keys = keys;
+    opts.limit = 1;
+    ExternalSorter sorter(opts);
+    sorter.SetSharedTopKFence(shared);
+    sorter.RefreshSharedTopKFence();
+
+    const std::vector<Row> probe_rows{
+        Row({Value(std::string("0123456789abcde0_lo")), Value(int64_t{1})}),
+        Row({Value(p16 + "_aaa"), Value(int64_t{2})}),
+        Row({Value(p16 + "_zzz"), Value(int64_t{3})}),
+        Row({Value(std::string("0123456789abcdeg_hi")), Value(int64_t{4})}),
+        Row({Value(std::string("0123456789abcde\0x", 17)), Value(int64_t{5})}),
+    };
+    TileView probe;
+    ASSERT_SUCCESS(PackRowSpanToTile(schema, probe_rows, arena, &probe));
+
+    std::vector<uint32_t> surviving;
+    ASSIGN_OR_ASSERT_FAIL(bool, used,
+                          sorter.FilterTopKTile(probe, 1, &surviving));
+    ASSERT_TRUE(used);
+    if (asc) {
+      EXPECT_EQ(surviving, (std::vector<uint32_t>{0, 1, 2, 4}));
+    } else {
+      EXPECT_EQ(surviving, (std::vector<uint32_t>{1, 2, 3}));
+    }
+  }
+
+  // kDouble NaN / -0.0 / +0.0 / -Inf / +Inf / NULL parity.
+  {
+    const Schema schema("d", {Column("k", ValueType::kDouble),
+                              Column("seq", ValueType::kInt64)});
+    const std::vector<Row> seed{
+        Row({Value(0.0), Value(int64_t{0})}),
+        Row({Value(-std::numeric_limits<double>::infinity()),
+             Value(int64_t{1})}),
+        Row({Value(5.0), Value(int64_t{2})}),
+    };
+    TileView seed_tile;
+    ASSERT_SUCCESS(PackRowSpanToTile(schema, seed, arena, &seed_tile));
+
+    ExternalSorter::Options opts;
+    opts.spill_store = &spill_store;
+    opts.keys = {
+        {.column_index = 0, .ascending = true, .nulls_first = true},
+        {.column_index = 1, .ascending = true, .nulls_first = false},
+    };
+    opts.limit = 2;
+    ExternalSorter sorter(opts);
+    ASSERT_SUCCESS(sorter.AddTile(seed_tile));
+
+    const std::vector<Row> probe_rows{
+        Row({Value{}, Value(int64_t{2})}),
+        Row({Value(std::numeric_limits<double>::quiet_NaN()),
+             Value(int64_t{3})}),
+        Row({Value(-std::numeric_limits<double>::infinity()),
+             Value(int64_t{4})}),
+        Row({Value(-0.0), Value(int64_t{5})}),
+        Row({Value(0.0), Value(int64_t{6})}),
+        Row({Value(1.0), Value(int64_t{7})}),
+        Row({Value(std::numeric_limits<double>::infinity()),
+             Value(int64_t{8})}),
+    };
+    TileView probe;
+    ASSERT_SUCCESS(PackRowSpanToTile(schema, probe_rows, arena, &probe));
+
+    std::vector<uint32_t> surviving;
+    ASSIGN_OR_ASSERT_FAIL(bool, used,
+                          sorter.FilterTopKTile(probe, 1, &surviving));
+    if (always_spill) {
+      EXPECT_FALSE(used);
+    } else {
+      ASSERT_TRUE(used);
+      std::vector<uint32_t> expected;
+      for (uint32_t i = 0; i < probe.Size(); ++i) {
+        if (!sorter.ShouldSkipTopKTileRow(probe, i, 1)) {
+          expected.push_back(i);
+        }
+      }
+      EXPECT_EQ(surviving, expected);
+    }
+  }
+
+  // Fallback cases: kNull column vs non-null fence, collated column,
+  // heterogeneous column.
+  {
+    const Schema schema("f", {Column("k", ValueType::kVarChar),
+                              Column("seq", ValueType::kInt64)});
+    const std::vector<OocSortKey> keys{
+        {.column_index = 0, .ascending = true, .nulls_first = false},
+        {.column_index = 1, .ascending = true, .nulls_first = false},
+    };
+    auto shared = std::make_shared<SharedTopKFence>(keys, 1, 1, false);
+    shared->MaybeTighten(Row({Value(std::string("m")), Value(int64_t{0})}));
+
+    ExternalSorter::Options opts;
+    opts.spill_store = &spill_store;
+    opts.keys = keys;
+    opts.limit = 1;
+    ExternalSorter sorter(opts);
+    sorter.SetSharedTopKFence(shared);
+    sorter.RefreshSharedTopKFence();
+
+    const std::vector<Row> rows{
+        Row({Value(std::string("a")), Value(int64_t{1})})};
+    TileView tile;
+    ASSERT_SUCCESS(PackRowSpanToTile(schema, rows, arena, &tile));
+
+    TileColumnView ci_col = tile.Col(0);
+    ci_col.collation = Collation::kCaseInsensitive;
+    TileView ci_tile;
+    ci_tile.SetColumns(1, {ci_col, tile.Col(1)});
+    std::vector<uint32_t> surviving;
+    ASSIGN_OR_ASSERT_FAIL(bool, used_ci,
+                          sorter.FilterTopKTile(ci_tile, 1, &surviving));
+    EXPECT_FALSE(used_ci);
+
+    TileColumnView het_col = tile.Col(0);
+    het_col.is_heterogeneous = true;
+    TileView het_tile;
+    het_tile.SetColumns(1, {het_col, tile.Col(1)});
+    ASSIGN_OR_ASSERT_FAIL(bool, used_het,
+                          sorter.FilterTopKTile(het_tile, 1, &surviving));
+    EXPECT_FALSE(used_het);
+
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnView, null_col,
+        TileColumnView::MakeConstNull(
+            ValueType::kNull, PhysType{.kind = PhysTypeKind::kNull}, 1, arena));
+    TileView null_tile;
+    null_tile.SetColumns(1, {null_col, tile.Col(1)});
+    ASSIGN_OR_ASSERT_FAIL(bool, used_null,
+                          sorter.FilterTopKTile(null_tile, 1, &surviving));
+    EXPECT_FALSE(used_null);
   }
 }
 

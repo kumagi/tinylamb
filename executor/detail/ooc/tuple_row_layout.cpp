@@ -1835,8 +1835,91 @@ void EncodeNormalizedSortKeys(const TupleRowLayout& layout,
   }
 }
 
+bool BuildJitSortKeySpecs(const TupleRowLayout& layout,
+                          std::span<const RadixSortKeySpec> keys,
+                          std::vector<JitSortKeySpec>* out,
+                          size_t str_prefix_len) noexcept {
+  if (out == nullptr || keys.empty() || keys.size() > kMaxSortStageKeys ||
+      str_prefix_len > kMaxSortStrPrefixLen) {
+    return false;
+  }
+  std::vector<JitSortKeySpec> specs;
+  try {
+    specs.reserve(keys.size());
+  } catch (const std::bad_alloc&) {
+    return false;
+  }
+  for (const auto& k : keys) {
+    if (k.col_idx >= layout.ColumnCount() || k.col_idx > UINT16_MAX) {
+      return false;
+    }
+    const ValueType vt = layout.TypeAt(k.col_idx);
+    JitSortKeyKind kind = JitSortKeyKind::kNull;
+    switch (vt) {
+      case ValueType::kNull:
+        kind = JitSortKeyKind::kNull;
+        break;
+      case ValueType::kInt64:
+        kind = layout.IsUnsignedAt(k.col_idx) ? JitSortKeyKind::kUint64
+                                              : JitSortKeyKind::kInt64;
+        break;
+      case ValueType::kDate:
+        kind = JitSortKeyKind::kDate;
+        break;
+      case ValueType::kTime:
+        kind = JitSortKeyKind::kTime;
+        break;
+      case ValueType::kDouble:
+        kind = JitSortKeyKind::kDouble;
+        break;
+      case ValueType::kNumeric:
+        if (layout.DecimalLayoutAt(k.col_idx) != DecimalLayout::kDec64) {
+          return false;
+        }
+        kind = JitSortKeyKind::kDec64;
+        break;
+      case ValueType::kTimestamp:
+        kind = JitSortKeyKind::kTimestamp;
+        break;
+      case ValueType::kDatetime:
+        kind = JitSortKeyKind::kDatetime;
+        break;
+      case ValueType::kInterval:
+        kind = JitSortKeyKind::kInterval;
+        break;
+      case ValueType::kVarChar:
+        kind = JitSortKeyKind::kVarChar;
+        break;
+      case ValueType::kBytes:
+        kind = JitSortKeyKind::kBytes;
+        break;
+      default:
+        return false;
+    }
+    const size_t off = layout.OffsetAt(k.col_idx);
+    if (off > UINT32_MAX) {
+      return false;
+    }
+    specs.push_back(JitSortKeySpec{
+        .kind = kind,
+        .ascending = k.ascending,
+        .nulls_first = k.nulls_first,
+        .nullable = true,
+        .str_prefix_len = static_cast<uint8_t>(str_prefix_len),
+        .null_bit_index = static_cast<uint16_t>(k.col_idx),
+        .row_byte_offset = static_cast<uint32_t>(off),
+    });
+  }
+  if (!SortKeyLayout::Build(specs).Valid()) {
+    return false;
+  }
+  *out = std::move(specs);
+  return true;
+}
+
 void RadixSortRowIndices(const uint8_t* norm_keys, size_t count,
-                         size_t key_width, std::vector<uint32_t>* out_order) {
+                         size_t key_width, std::vector<uint32_t>* out_order,
+                         const uint8_t* diff_mask) {
   out_order->resize(count);
   std::iota(out_order->begin(), out_order->end(), uint32_t{0});
   if (count <= 1 || key_width == 0) {
@@ -1851,6 +1934,9 @@ void RadixSortRowIndices(const uint8_t* norm_keys, size_t count,
   if (workers <= 1) {
     std::array<size_t, 256> counts{};
     for (size_t pass = key_width; pass-- > 0;) {
+      if (diff_mask != nullptr && diff_mask[pass] == 0) {
+        continue;
+      }
       counts.fill(0);
       for (size_t i = 0; i < count; ++i) {
         ++counts[norm_keys[static_cast<size_t>(src[i]) * key_width + pass]];
@@ -1883,6 +1969,9 @@ void RadixSortRowIndices(const uint8_t* norm_keys, size_t count,
     const bool use_swc = SwcPolicy::TryReserve(
         workers, 256, scope != nullptr ? scope->Grant() : nullptr, &swc_cache);
     for (size_t pass = key_width; pass-- > 0;) {
+      if (diff_mask != nullptr && diff_mask[pass] == 0) {
+        continue;
+      }
       RunParallelTasks(workers, [&](size_t t) {
         auto& local = worker_counts[t];
         local.fill(0);

@@ -54,6 +54,8 @@
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/interval_expression.hpp"
+#include "expression/jit.hpp"
+#include "expression/tier_c0.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "page/row_position.hpp"
@@ -8132,14 +8134,23 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     calls.push_back(call);
   }
 
+  std::vector<JitSortKeySpec> jit_keys;
+  SortKeyLayout sort_layout{};
+  if (!key_specs.empty()) {
+    if (!ooc::BuildJitSortKeySpecs(in_layout, key_specs, &jit_keys)) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    sort_layout = SortKeyLayout::Build(jit_keys);
+    if (!sort_layout.Valid()) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+  }
+  const size_t full_key_width = sort_layout.key_width;
   const size_t part_key_width =
-      part_key_count > 0
-          ? ooc::ComputeNormalizedKeyWidth(
-                in_layout, std::span(key_specs).first(part_key_count))
-          : 0;
-  const size_t full_key_width =
-      !key_specs.empty() ? ooc::ComputeNormalizedKeyWidth(in_layout, key_specs)
-                         : 0;
+      part_key_count == 0 ? 0
+                          : (part_key_count == jit_keys.size()
+                                 ? full_key_width
+                                 : sort_layout.offsets[part_key_count]);
 
   // Input and result vectors survive publication. Index and radix workspace
   // are released before the next stage starts pulling.
@@ -8167,72 +8178,64 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   std::vector<const uint8_t*> row_ptrs;
   in_mem_tuples_->BuildRowIndex(&row_ptrs);
   std::vector<uint8_t> norm_keys;
+  std::vector<uint8_t> diff_mask;
   std::vector<uint32_t> order;
   if (full_key_width > 0) {
+    const bool stage_disabled =
+        platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+    const size_t sort_threshold =
+        stage_disabled ? SIZE_MAX : JitDefaultThresholdRows();
+    const size_t sort_early_threshold =
+        stage_disabled ? SIZE_MAX : JitEarlyPromotionRows();
+    const JitInt64Kernels* sort_jit = R4bGate::Resolve(
+        sort_jit_rows_, sort_jit_slot_, n, sort_threshold,
+        [&] { return JitInt64Kernels::LookupSortStage(jit_keys); },
+        [&] { return JitInt64Kernels::CompileSortStage(jit_keys); },
+        ctx->JitSink(), sort_early_threshold);
+    assert(sort_jit == nullptr || sort_jit->SortLayout() == sort_layout);
+    uint8_t needs_tiebreak = any_varchar_key ? 1 : 0;
     norm_keys.resize(n * full_key_width);
-    ooc::EncodeNormalizedSortKeys(in_layout, row_ptrs, key_specs,
-                                  full_key_width, norm_keys.data());
-    ooc::RadixSortRowIndices(norm_keys.data(), n, full_key_width, &order);
-    if (any_varchar_key && n > 1) {
+    diff_mask.assign(full_key_width, 0);
+    const SortRowArgs args{
+        .row_ptrs = row_ptrs.data(),
+        .count = n,
+        .out_keys = norm_keys.data(),
+        .out_diff_mask = diff_mask.data(),
+        .out_needs_tiebreak = &needs_tiebreak,
+    };
+    const bool ok = sort_jit != nullptr
+                        ? sort_jit->EncodeSortKeysRows(args)
+                        : EncodeSortKeysRowsTierC0(jit_keys, args);
+    if (!ok) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    ooc::RadixSortRowIndices(norm_keys.data(), n, full_key_width, &order,
+                             diff_mask.data());
+    if (any_varchar_key && needs_tiebreak != 0 && n > 1) {
       // Exact tie-breaking for colliding 12-byte VARCHAR key prefixes.
       // Any keys before the first VARCHAR key are exact fixed-width keys,
       // so runs are delimited by the normalized prefix up to and including
-      // the first VARCHAR key; within a run that contains any string > 12B,
-      // compare all keys from first_varchar_idx onward (exact StringSlice
-      // for VARCHAR, normalized key bytes for fixed-width keys).
-      std::vector<size_t> key_norm_off(key_specs.size(), 0);
-      std::vector<size_t> key_norm_len(key_specs.size(), 0);
-      size_t first_varchar_idx = key_specs.size();
-      size_t cur_off = 0;
-      for (size_t k = 0; k < key_specs.size(); ++k) {
-        const size_t next_off = ooc::ComputeNormalizedKeyWidth(
-            in_layout,
-            std::span<const ooc::RadixSortKeySpec>(key_specs.data(), k + 1));
-        key_norm_off[k] = cur_off;
-        key_norm_len[k] = next_off - cur_off;
-        if (first_varchar_idx == key_specs.size() &&
-            in_layout.TypeAt(key_specs[k].col_idx) == ValueType::kVarChar) {
+      // the first VARCHAR key; within a run that contains any string > 12B or
+      // embedded '\0', compare full rows via K15 CompareSortRows.
+      size_t first_varchar_idx = jit_keys.size();
+      for (size_t k = 0; k < jit_keys.size(); ++k) {
+        if (jit_keys[k].kind == JitSortKeyKind::kVarChar) {
           first_varchar_idx = k;
+          break;
         }
-        cur_off = next_off;
       }
       const size_t tie_prefix_width =
-          key_norm_off[first_varchar_idx] + key_norm_len[first_varchar_idx];
+          first_varchar_idx + 1 == jit_keys.size()
+              ? full_key_width
+              : sort_layout.offsets[first_varchar_idx + 1];
       auto cmp_from_first_varchar = [&](uint32_t ia,
                                         uint32_t ib) noexcept -> bool {
         const uint8_t* ra = row_ptrs[ia];
         const uint8_t* rb = row_ptrs[ib];
-        const uint8_t* ka =
-            norm_keys.data() + static_cast<size_t>(ia) * full_key_width;
-        const uint8_t* kb =
-            norm_keys.data() + static_cast<size_t>(ib) * full_key_width;
-        for (size_t k = first_varchar_idx; k < key_specs.size(); ++k) {
-          const ooc::RadixSortKeySpec& ks = key_specs[k];
-          if (in_layout.TypeAt(ks.col_idx) == ValueType::kVarChar) {
-            const bool na = ooc::TupleRowLayout::IsNullBit(ra, ks.col_idx);
-            const bool nb = ooc::TupleRowLayout::IsNullBit(rb, ks.col_idx);
-            if (na != nb) {
-              return ks.nulls_first ? na : nb;
-            }
-            if (!na) {
-              const size_t off = in_layout.OffsetAt(ks.col_idx);
-              StringSlice sa, sb;
-              std::memcpy(&sa, ra + off, sizeof(StringSlice));
-              std::memcpy(&sb, rb + off, sizeof(StringSlice));
-              const int c = sa.View().compare(sb.View());
-              if (c != 0) {
-                return ks.ascending ? (c < 0) : (c > 0);
-              }
-            }
-          } else {
-            const int c = std::memcmp(ka + key_norm_off[k],
-                                      kb + key_norm_off[k], key_norm_len[k]);
-            if (c != 0) {
-              return c < 0;
-            }
-          }
-        }
-        return false;
+        const int32_t c = sort_jit != nullptr
+                              ? sort_jit->CompareSortRows(ra, rb)
+                              : CompareSortRowsTierC0(jit_keys, ra, rb);
+        return c < 0;
       };
       size_t run_lo = 0;
       while (run_lo + 1 < n) {

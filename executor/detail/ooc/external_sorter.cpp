@@ -19,6 +19,8 @@
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
+#include "expression/jit.hpp"
+#include "expression/tier_c0.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 #include "type/row_block_codec.hpp"
@@ -378,6 +380,12 @@ void SharedTopKFence::MaybeTighten(const Row& candidate) noexcept {
   has_fence_ = true;
   version_.fetch_add(1, std::memory_order_release);
 }
+
+struct ExternalSorter::SortStageCache {
+  std::vector<uint8_t> fence_buf;
+  std::vector<uint32_t> tmp_rows;
+  std::vector<uint32_t> tmp_sel;
+};
 
 struct ExternalSorter::LoserMerge {
   size_t K{0};
@@ -1263,6 +1271,392 @@ bool ExternalSorter::ShouldSkipTopKTileRow(
   return false;
 }
 
+bool ExternalSorter::HasActiveTopKFence(size_t sql_key_count) const noexcept {
+  const bool have_shared = local_fence_has_ && shared_fence_ != nullptr;
+  const bool have_heap = in_limit_heap_ && !spilled_ && !run_rows_.empty() &&
+                         !options_.force_spill &&
+                         !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+                         sql_key_count < key_orders_.size() &&
+                         key_orders_[sql_key_count].Ascending();
+  return (have_heap || have_shared) && sql_key_count > 0 &&
+         sql_key_count <= key_orders_.size() &&
+         sql_key_count <= options_.keys.size() &&
+         sql_key_count <= kMaxSortStageKeys;
+}
+
+namespace {
+
+bool BuildTopKFenceColumnInputs(
+    const TileView& tile, std::span<const OocSortKey> keys,
+    std::span<const SortKeyOrder> key_orders, size_t sql_key_count,
+    std::array<JitSortKeySpec, kMaxSortStageKeys>* specs_out,
+    std::array<const void*, kMaxSortStageKeys>* col_vals_out,
+    std::array<const uint64_t*, kMaxSortStageKeys>* col_nulls_out,
+    uint32_t* const_mask_out, uint32_t* const_null_mask_out) noexcept {
+  if (sql_key_count == 0 || sql_key_count > key_orders.size() ||
+      sql_key_count > keys.size() || sql_key_count > kMaxSortStageKeys ||
+      specs_out == nullptr) {
+    return false;
+  }
+  uint32_t col_const_mask = 0;
+  uint32_t col_const_null_mask = 0;
+  for (size_t i = 0; i < sql_key_count; ++i) {
+    const OocSortKey& key = keys[i];
+    if (key.collation != Collation::kNone || key.fold_ci_values) {
+      return false;
+    }
+    const size_t col_idx = key.column_index;
+    if (col_idx >= tile.ColumnCount()) {
+      return false;
+    }
+    const TileColumnView& col = tile.Col(col_idx);
+    if ((col.encoding != TileEncoding::kFlat &&
+         col.encoding != TileEncoding::kConst) ||
+        col.is_heterogeneous || col.has_mixed_collation || col.is_json ||
+        col.collation != Collation::kNone) {
+      return false;
+    }
+    JitSortKeyKind kind = JitSortKeyKind::kNull;
+    uint8_t prefix_len = 0;
+    switch (col.logical_type) {
+      case ValueType::kNull:
+        if (col.phys_type.kind != PhysTypeKind::kNull) return false;
+        kind = JitSortKeyKind::kNull;
+        break;
+      case ValueType::kInt64:
+        if (col.phys_type.kind != PhysTypeKind::kI64) return false;
+        kind =
+            col.IsUnsigned() ? JitSortKeyKind::kUint64 : JitSortKeyKind::kInt64;
+        break;
+      case ValueType::kDate:
+        if (col.phys_type.kind != PhysTypeKind::kI64) return false;
+        kind = JitSortKeyKind::kDate;
+        break;
+      case ValueType::kTime:
+        if (col.phys_type.kind != PhysTypeKind::kI64) return false;
+        kind = JitSortKeyKind::kTime;
+        break;
+      case ValueType::kNumeric:
+        if (col.phys_type.kind != PhysTypeKind::kDec64) return false;
+        kind = JitSortKeyKind::kDec64;
+        break;
+      case ValueType::kDouble:
+        if (col.phys_type.kind != PhysTypeKind::kF64) return false;
+        kind = JitSortKeyKind::kDouble;
+        break;
+      case ValueType::kTimestamp:
+        if (col.phys_type.kind != PhysTypeKind::kTs128) return false;
+        kind = JitSortKeyKind::kTimestamp;
+        break;
+      case ValueType::kDatetime:
+        if (col.phys_type.kind != PhysTypeKind::kTs128) return false;
+        kind = JitSortKeyKind::kDatetime;
+        break;
+      case ValueType::kInterval:
+        if (col.phys_type.kind != PhysTypeKind::kInterval24) return false;
+        kind = JitSortKeyKind::kInterval;
+        break;
+      case ValueType::kVarChar:
+        if (col.phys_type.kind != PhysTypeKind::kSlice16) return false;
+        kind = JitSortKeyKind::kVarChar;
+        prefix_len = static_cast<uint8_t>(kMaxSortStrPrefixLen);
+        break;
+      case ValueType::kBytes:
+        if (col.phys_type.kind != PhysTypeKind::kSlice16) return false;
+        kind = JitSortKeyKind::kBytes;
+        prefix_len = static_cast<uint8_t>(kMaxSortStrPrefixLen);
+        break;
+      default:
+        return false;
+    }
+    const SortKeyOrder& order = key_orders[i];
+    (*specs_out)[i] = JitSortKeySpec{
+        .kind = kind,
+        .ascending = order.Ascending(),
+        .nulls_first = order.NullsFirst(),
+        .nullable = true,
+        .str_prefix_len = prefix_len,
+    };
+    const uint32_t bit = uint32_t{1} << i;
+    if (kind == JitSortKeyKind::kNull || col.IsAllNull() ||
+        (col.encoding == TileEncoding::kConst && col.const_is_null)) {
+      col_const_mask |= bit;
+      col_const_null_mask |= bit;
+      if (col_vals_out != nullptr) (*col_vals_out)[i] = nullptr;
+      if (col_nulls_out != nullptr) (*col_nulls_out)[i] = nullptr;
+    } else if (col.encoding == TileEncoding::kConst) {
+      if (col.data == nullptr) return false;
+      col_const_mask |= bit;
+      if (col_vals_out != nullptr) (*col_vals_out)[i] = col.data;
+      if (col_nulls_out != nullptr) (*col_nulls_out)[i] = nullptr;
+    } else {
+      if (col.data == nullptr) return false;
+      if (col_vals_out != nullptr) (*col_vals_out)[i] = col.data;
+      if (col_nulls_out != nullptr) (*col_nulls_out)[i] = col.null_bm;
+    }
+  }
+  if (const_mask_out != nullptr) *const_mask_out = col_const_mask;
+  if (const_null_mask_out != nullptr) {
+    *const_null_mask_out = col_const_null_mask;
+  }
+  return SortKeyLayout::Build(
+             std::span<const JitSortKeySpec>(specs_out->data(), sql_key_count))
+      .Valid();
+}
+
+}  // namespace
+
+bool ExternalSorter::ExtractTopKFenceSortSpecs(
+    const TileView& tile, size_t sql_key_count,
+    std::array<JitSortKeySpec, kMaxSortStageKeys>* specs_out) const noexcept {
+  return BuildTopKFenceColumnInputs(tile, options_.keys, key_orders_,
+                                    sql_key_count, specs_out, nullptr, nullptr,
+                                    nullptr, nullptr);
+}
+
+StatusOr<bool> ExternalSorter::FilterTopKTile(
+    const TileView& tile, size_t sql_key_count,
+    std::vector<uint32_t>* surviving_rows_out, const JitInt64Kernels* sort_jit,
+    std::span<const JitSortKeySpec> sort_jit_keys) {
+  const bool have_shared = local_fence_has_ && shared_fence_ != nullptr;
+  const bool have_heap = in_limit_heap_ && !spilled_ && !run_rows_.empty() &&
+                         !options_.force_spill &&
+                         !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+                         sql_key_count < key_orders_.size() &&
+                         key_orders_[sql_key_count].Ascending();
+  if ((!have_heap && !have_shared) || sql_key_count == 0 ||
+      sql_key_count > key_orders_.size() ||
+      sql_key_count > options_.keys.size() ||
+      sql_key_count > kMaxSortStageKeys || tile.Size() == 0 ||
+      surviving_rows_out == nullptr) {
+    return false;
+  }
+
+  std::array<JitSortKeySpec, kMaxSortStageKeys> specs_buf{};
+  std::array<const void*, kMaxSortStageKeys> col_vals{};
+  std::array<const uint64_t*, kMaxSortStageKeys> col_nulls{};
+  uint32_t col_const_mask = 0;
+  uint32_t col_const_null_mask = 0;
+  if (!BuildTopKFenceColumnInputs(
+          tile, options_.keys, key_orders_, sql_key_count, &specs_buf,
+          &col_vals, &col_nulls, &col_const_mask, &col_const_null_mask)) {
+    return false;
+  }
+  const std::span<const JitSortKeySpec> specs(specs_buf.data(), sql_key_count);
+  const SortKeyLayout layout = SortKeyLayout::Build(specs);
+  if (!layout.Valid()) {
+    return false;
+  }
+  const bool use_jit =
+      sort_jit != nullptr && sort_jit_keys.size() == sql_key_count &&
+      std::equal(specs.begin(), specs.end(), sort_jit_keys.begin()) &&
+      sort_jit->SortLayout() == layout;
+
+  // Validate active fence values against tile column types before touching the
+  // cache or filtering.
+  auto encode_fence = [&](const auto& get_rhs,
+                          SortStageCache& cache) noexcept -> bool {
+    std::array<const void*, kMaxSortStageKeys> rhs_vals{};
+    std::array<int64_t, kMaxSortStageKeys> rhs_i64{};
+    std::array<uint64_t, kMaxSortStageKeys> rhs_u64{};
+    std::array<double, kMaxSortStageKeys> rhs_f64{};
+    std::array<TimestampValue, kMaxSortStageKeys> rhs_ts{};
+    std::array<IntervalValue, kMaxSortStageKeys> rhs_iv{};
+    std::array<StringSlice, kMaxSortStageKeys> rhs_slices{};
+    uint32_t rhs_const_mask = 0;
+    uint32_t rhs_const_null_mask = 0;
+    for (size_t i = 0; i < sql_key_count; ++i) {
+      const uint32_t bit = uint32_t{1} << i;
+      rhs_const_mask |= bit;
+      const OocSortKey& key = options_.keys[i];
+      const TileColumnView& col = tile.Col(key.column_index);
+      const Value* rhs_ptr = get_rhs(i, key.column_index);
+      if (rhs_ptr == nullptr || rhs_ptr->IsNull()) {
+        rhs_const_null_mask |= bit;
+        rhs_vals[i] = nullptr;
+        continue;
+      }
+      if (specs[i].kind == JitSortKeyKind::kNull ||
+          rhs_ptr->type != col.logical_type) {
+        return false;
+      }
+      switch (specs[i].kind) {
+        case JitSortKeyKind::kNull:
+          return false;
+        case JitSortKeyKind::kInt64:
+          if (rhs_ptr->IsUnsigned()) return false;
+          rhs_i64[i] = rhs_ptr->value.int_value;
+          rhs_vals[i] = &rhs_i64[i];
+          break;
+        case JitSortKeyKind::kUint64:
+          if (!rhs_ptr->IsUnsigned()) return false;
+          rhs_u64[i] = static_cast<uint64_t>(rhs_ptr->value.int_value);
+          rhs_vals[i] = &rhs_u64[i];
+          break;
+        case JitSortKeyKind::kDate:
+        case JitSortKeyKind::kTime:
+          rhs_i64[i] = rhs_ptr->value.int_value;
+          rhs_vals[i] = &rhs_i64[i];
+          break;
+        case JitSortKeyKind::kDec64: {
+          const Numeric128 num = rhs_ptr->AsNumeric();
+          const auto unscaled = static_cast<int64_t>(num.RawLo());
+          if (num.Scale() != col.Scale() ||
+              num.RawHi() != (unscaled < 0 ? int64_t{-1} : int64_t{0}) ||
+              !IsValidDecimal64Unscaled(unscaled)) {
+            return false;
+          }
+          rhs_i64[i] = unscaled;
+          rhs_vals[i] = &rhs_i64[i];
+          break;
+        }
+        case JitSortKeyKind::kDouble:
+          rhs_f64[i] = rhs_ptr->value.double_value;
+          rhs_vals[i] = &rhs_f64[i];
+          break;
+        case JitSortKeyKind::kTimestamp:
+          rhs_ts[i] = rhs_ptr->AsTimestamp();
+          rhs_vals[i] = &rhs_ts[i];
+          break;
+        case JitSortKeyKind::kDatetime:
+          rhs_ts[i] = rhs_ptr->AsDatetime();
+          rhs_vals[i] = &rhs_ts[i];
+          break;
+        case JitSortKeyKind::kInterval:
+          rhs_iv[i] = rhs_ptr->AsInterval();
+          rhs_vals[i] = &rhs_iv[i];
+          break;
+        case JitSortKeyKind::kVarChar: {
+          if (!key.ignore_collation_tags &&
+              CollationOf(*rhs_ptr) != Collation::kNone) {
+            return false;
+          }
+          const std::string_view sv = rhs_ptr->RawBytesView();
+          if (sv.size() > UINT32_MAX) return false;
+          rhs_slices[i] =
+              sv.size() <= StringSlice::kInlineLimit
+                  ? StringSlice::MakeInline(sv)
+                  : StringSlice::MakePointer(sv.data(),
+                                             static_cast<uint32_t>(sv.size()));
+          rhs_vals[i] = &rhs_slices[i];
+          break;
+        }
+        case JitSortKeyKind::kBytes: {
+          const std::string_view sv = rhs_ptr->RawBytesView();
+          if (sv.size() > UINT32_MAX) return false;
+          rhs_slices[i] =
+              sv.size() <= StringSlice::kInlineLimit
+                  ? StringSlice::MakeInline(sv)
+                  : StringSlice::MakePointer(sv.data(),
+                                             static_cast<uint32_t>(sv.size()));
+          rhs_vals[i] = &rhs_slices[i];
+          break;
+        }
+      }
+    }
+    const SortColumnArgs enc_args{
+        .col_vals = rhs_vals.data(),
+        .col_nulls = nullptr,
+        .selection = nullptr,
+        .const_mask = rhs_const_mask,
+        .const_null_mask = rhs_const_null_mask,
+        .count = 1,
+        .out_keys = cache.fence_buf.data(),
+    };
+    return use_jit ? sort_jit->EncodeSortKeysColumns(enc_args)
+                   : EncodeSortKeysColumnsTierC0(specs, enc_args);
+  };
+
+  auto get_shared_rhs = [&](size_t i, size_t) -> const Value* {
+    return i < local_fence_values_.size() ? &local_fence_values_[i] : nullptr;
+  };
+  auto get_heap_rhs = [&](size_t, size_t col_idx) -> const Value* {
+    const Row& heap_root = run_rows_.front();
+    return col_idx < heap_root.Count() ? &heap_root[col_idx] : nullptr;
+  };
+
+  bool filtered = false;
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() -> Status {
+        if (!sort_stage_cache_) {
+          sort_stage_cache_ = std::make_unique<SortStageCache>();
+        }
+        SortStageCache& cache = *sort_stage_cache_;
+        cache.fence_buf.resize(layout.key_width);
+        surviving_rows_out->resize(tile.Size());
+
+        auto run_fence = [&](const auto& get_rhs, bool allow_eq_skip,
+                             const uint32_t* in_sel, size_t in_count,
+                             uint32_t* out_rows) -> size_t {
+          if (!encode_fence(get_rhs, cache)) {
+            return SIZE_MAX;
+          }
+          const SortFenceArgs fence_args{
+              .col_vals = col_vals.data(),
+              .col_nulls = col_nulls.data(),
+              .selection = in_sel,
+              .const_mask = col_const_mask,
+              .const_null_mask = col_const_null_mask,
+              .count = in_count,
+              .fence_key = cache.fence_buf.data(),
+              .allow_equal_skip = allow_eq_skip,
+              .out_rows = out_rows,
+          };
+          return use_jit ? sort_jit->FilterTopNFenceColumns(fence_args)
+                         : FilterTopNFenceColumnsTierC0(specs, fence_args);
+        };
+
+        if (have_shared) {
+          const size_t n1 = run_fence(get_shared_rhs, /*allow_eq_skip=*/false,
+                                      tile.SelectionData(), tile.Size(),
+                                      surviving_rows_out->data());
+          if (n1 == SIZE_MAX) {
+            surviving_rows_out->clear();
+            return Status::kSuccess;
+          }
+          surviving_rows_out->resize(n1);
+          if (have_heap && n1 > 0) {
+            const uint32_t* heap_sel = surviving_rows_out->data();
+            if (tile.HasSelection()) {
+              cache.tmp_sel.resize(n1);
+              const uint32_t* tile_sel = tile.SelectionData();
+              for (size_t i = 0; i < n1; ++i) {
+                cache.tmp_sel[i] = tile_sel[(*surviving_rows_out)[i]];
+              }
+              heap_sel = cache.tmp_sel.data();
+            }
+            cache.tmp_rows.resize(n1);
+            const size_t n2 = run_fence(get_heap_rhs, /*allow_eq_skip=*/true,
+                                        heap_sel, n1, cache.tmp_rows.data());
+            if (n2 != SIZE_MAX) {
+              for (size_t i = 0; i < n2; ++i) {
+                (*surviving_rows_out)[i] =
+                    (*surviving_rows_out)[cache.tmp_rows[i]];
+              }
+              surviving_rows_out->resize(n2);
+            }
+          }
+          filtered = true;
+          return Status::kSuccess;
+        }
+
+        const size_t n = run_fence(get_heap_rhs, /*allow_eq_skip=*/true,
+                                   tile.SelectionData(), tile.Size(),
+                                   surviving_rows_out->data());
+        if (n == SIZE_MAX) {
+          surviving_rows_out->clear();
+          return Status::kSuccess;
+        }
+        surviving_rows_out->resize(n);
+        filtered = true;
+        return Status::kSuccess;
+      },
+      "ExternalSorter K15 top-K fence filter out of memory",
+      StatusCode::kMemoryLimitExceeded,
+      "ExternalSorter K15 top-K fence filter too large"));
+  return filtered;
+}
+
 void ExternalSorter::ObservePeakMemory(size_t bytes) noexcept {
   if (bytes > peak_mem_bytes_) {
     peak_mem_bytes_ = bytes;
@@ -1295,6 +1689,7 @@ void ExternalSorter::Reset() noexcept {
   }
   final_merge_.reset();
   final_streams_.clear();
+  sort_stage_cache_.reset();
   ClearAndRelease(&key_refresh_cells_);
   ClearAndRelease(&key_refresh_present_);
   DropRunSegments();

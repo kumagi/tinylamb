@@ -12,6 +12,7 @@
 #include "common/status_or.hpp"
 #include "common/value_type.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/state_ir.hpp"
 #include "expression/tile_view.hpp"
 #include "type/schema.hpp"
 
@@ -243,10 +244,21 @@ void EncodeNormalizedSortKeys(const TupleRowLayout& layout,
                               size_t key_width, uint8_t* out_keys,
                               size_t str_prefix_len = 12) noexcept;
 
+// Builds K15 `JitSortKeySpec`s matching `layout` for `EncodeSortKeysRows` /
+// `CompareSortRows`. Returns `false` if `keys` exceeds `kMaxSortStageKeys`,
+// `str_prefix_len > kMaxSortStrPrefixLen`, or any column is unsupported.
+[[nodiscard]] bool BuildJitSortKeySpecs(const TupleRowLayout& layout,
+                                        std::span<const RadixSortKeySpec> keys,
+                                        std::vector<JitSortKeySpec>* out,
+                                        size_t str_prefix_len = 12) noexcept;
+
 // In-place LSD Radix Sort over `(normalized_key[key_width], row_index)` pairs.
-// Stable; O(N * key_width) time with zero comparison callbacks.
+// Stable; O(N * key_width) time with zero comparison callbacks. When
+// `diff_mask` (`[key_width]`) is non-null, byte positions with `diff_mask[b] ==
+// 0` are skipped in O(1).
 void RadixSortRowIndices(const uint8_t* norm_keys, size_t count,
-                         size_t key_width, std::vector<uint32_t>* out_order);
+                         size_t key_width, std::vector<uint32_t>* out_order,
+                         const uint8_t* diff_mask = nullptr);
 
 }  // namespace tinylamb::ooc
 

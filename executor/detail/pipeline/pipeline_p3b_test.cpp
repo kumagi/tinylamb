@@ -3152,5 +3152,295 @@ TEST(PipelineP3bTest, GroupedAggStageOnePassDenseMissBufDemoteSpillAndSqlE2E) {
   }
 }
 
+TEST(PipelineP3bTest, WindowK15SortTieBreakLongVarCharAndTrailingKey) {
+  const std::string prefix = "p3b_k15_win_tb_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  TransactionContext txn = db->BeginContext();
+  ASSERT_EQ(eng.Execute(txn,
+                        "CREATE TABLE t (id INT64, p INT64, s STRING, "
+                        "tie INT64);")
+                .GetStatus(),
+            Status::kSuccess);
+
+  const std::string shared_14 = "shared_prefix_";
+  std::string values_sql = "INSERT INTO t VALUES ";
+  struct InputItem {
+    int64_t id;
+    int64_t p;
+    std::string s;
+    int64_t tie;
+  };
+  std::vector<InputItem> items;
+  items.reserve(1200);
+  for (int i = 0; i < 1200; ++i) {
+    const int64_t p = i % 2;
+    const int bucket = (i * 37) % 10;
+    const std::string s = shared_14 + std::to_string(bucket / 2);
+    const int64_t tie = 100 - (i % 13);
+    items.push_back({i, p, s, tie});
+    if (i > 0) values_sql += ", ";
+    values_sql += "(" + std::to_string(i) + ", " + std::to_string(p) + ", '" +
+                  s + "', " + std::to_string(tie) + ")";
+  }
+  values_sql += ";";
+  ASSIGN_OR_ASSERT_FAIL(QueryResult, ins_res, eng.Execute(txn, values_sql));
+  EXPECT_EQ(ins_res.AffectedRows(), 1200) << eng.LastError();
+  ASSERT_EQ(ins_res.GetStatus(), Status::kSuccess) << eng.LastError();
+  ASSERT_EQ(txn.PreCommit(), Status::kSuccess);
+
+  auto parse_metric = [](const std::string& explain,
+                         const char* key) -> int64_t {
+    const size_t pos = explain.find(key);
+    if (pos == std::string::npos) return -1;
+    const char* start = explain.c_str() + pos + std::strlen(key);
+    char* end = nullptr;
+    const long long val = std::strtoll(start, &end, 10);
+    return end == start ? -1 : static_cast<int64_t>(val);
+  };
+  const std::string query =
+      "SELECT id, p, s, tie, "
+      "ROW_NUMBER() OVER (PARTITION BY p ORDER BY s ASC, tie DESC, id ASC) "
+      "AS rn FROM t ORDER BY p ASC, rn ASC;";
+
+  std::vector<Row> jit_rows;
+  std::string jit_explain;
+  {
+    const ScopedEnvVar enable_jit("TINYLAMB_DISABLE_STAGE_JIT", nullptr);
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, er,
+                          eng.Execute(ro, "EXPLAIN ANALYZE " + query));
+    for (const Row& line : er.Collect()) {
+      jit_explain += std::string(line[0].value.varchar_value) + "\n";
+    }
+    ASSERT_EQ(er.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res, eng.Execute(ro, query));
+    jit_rows = res.Collect();
+    ASSERT_EQ(res.GetStatus(), Status::kSuccess) << eng.LastError();
+    EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  std::vector<Row> c0_rows;
+  std::string c0_explain;
+  {
+    const ScopedEnvVar disable_jit("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, er,
+                          eng.Execute(ro, "EXPLAIN ANALYZE " + query));
+    for (const Row& line : er.Collect()) {
+      c0_explain += std::string(line[0].value.varchar_value) + "\n";
+    }
+    ASSERT_EQ(er.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res, eng.Execute(ro, query));
+    c0_rows = res.Collect();
+    ASSERT_EQ(res.GetStatus(), Status::kSuccess) << eng.LastError();
+    EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+
+  std::sort(items.begin(), items.end(),
+            [](const InputItem& a, const InputItem& b) {
+              if (a.p != b.p) return a.p < b.p;
+              if (a.s != b.s) return a.s < b.s;
+              if (a.tie != b.tie) return a.tie > b.tie;
+              return a.id < b.id;
+            });
+
+  ASSERT_EQ(jit_rows.size(), items.size());
+  EXPECT_EQ(jit_rows, c0_rows);
+  if (JitInt64Kernels::Available()) {
+    EXPECT_GT(parse_metric(jit_explain, "jit_compiles="), 0) << jit_explain;
+  }
+  EXPECT_EQ(parse_metric(c0_explain, "jit_compiles="), 0) << c0_explain;
+  int64_t expected_rn = 1;
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (i > 0 && items[i].p != items[i - 1].p) {
+      expected_rn = 1;
+    }
+    EXPECT_EQ(jit_rows[i][0].AsInt64(), items[i].id);
+    EXPECT_EQ(jit_rows[i][1].AsInt64(), items[i].p);
+    EXPECT_EQ(jit_rows[i][2].AsStringView(), items[i].s);
+    EXPECT_EQ(jit_rows[i][3].AsInt64(), items[i].tie);
+    EXPECT_EQ(jit_rows[i][4].AsInt64(), expected_rn);
+    ++expected_rn;
+  }
+}
+
+TEST(PipelineP3bTest, TopNK15SharedFenceJitAndDisableParity) {
+  const std::string prefix = "p3b_k15_topn_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  TransactionContext txn = db->BeginContext();
+  ASSERT_EQ(eng.Execute(txn, "CREATE TABLE t (id INT64, k INT64, p INT64);")
+                .GetStatus(),
+            Status::kSuccess);
+  constexpr int kTotalRows = 16384;
+  for (int base = 0; base < kTotalRows; base += 1024) {
+    std::string sql = "INSERT INTO t VALUES ";
+    for (int i = 0; i < 1024; ++i) {
+      const int id = base + i;
+      const int64_t k = (id * 7919) % 5000;
+      const int64_t p = (id * 31) % 17;
+      if (i > 0) sql += ", ";
+      sql += "(" + std::to_string(id) + ", " + std::to_string(k) + ", " +
+             std::to_string(p) + ")";
+    }
+    sql += ";";
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, ins, eng.Execute(txn, sql));
+    ASSERT_EQ(ins.AffectedRows(), 1024) << eng.LastError();
+    ASSERT_EQ(ins.GetStatus(), Status::kSuccess) << eng.LastError();
+  }
+  ASSERT_EQ(txn.PreCommit(), Status::kSuccess);
+
+  auto parse_metric = [](const std::string& explain,
+                         const char* key) -> int64_t {
+    const size_t pos = explain.find(key);
+    if (pos == std::string::npos) return -1;
+    const char* start = explain.c_str() + pos + std::strlen(key);
+    char* end = nullptr;
+    const long long val = std::strtoll(start, &end, 10);
+    return end == start ? -1 : static_cast<int64_t>(val);
+  };
+  const std::string query =
+      "SELECT id, k, p FROM t ORDER BY k ASC, p DESC, id ASC LIMIT 25;";
+
+  std::vector<Row> jit_rows;
+  std::string jit_explain;
+  {
+    const ScopedEnvVar enable_jit("TINYLAMB_DISABLE_STAGE_JIT", nullptr);
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, er,
+                          eng.Execute(ro, "EXPLAIN ANALYZE " + query));
+    for (const Row& line : er.Collect()) {
+      jit_explain += std::string(line[0].value.varchar_value) + "\n";
+    }
+    ASSERT_EQ(er.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res, eng.Execute(ro, query));
+    jit_rows = res.Collect();
+    ASSERT_EQ(res.GetStatus(), Status::kSuccess) << eng.LastError();
+    EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+  std::vector<Row> c0_rows;
+  std::string c0_explain;
+  {
+    const ScopedEnvVar disable_jit("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, er,
+                          eng.Execute(ro, "EXPLAIN ANALYZE " + query));
+    for (const Row& line : er.Collect()) {
+      c0_explain += std::string(line[0].value.varchar_value) + "\n";
+    }
+    ASSERT_EQ(er.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res, eng.Execute(ro, query));
+    c0_rows = res.Collect();
+    ASSERT_EQ(res.GetStatus(), Status::kSuccess) << eng.LastError();
+    EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+
+  ASSERT_EQ(jit_rows.size(), 25U);
+  EXPECT_EQ(jit_rows, c0_rows);
+  EXPECT_GT(parse_metric(jit_explain, "fence_skipped="), 0) << jit_explain;
+  EXPECT_GT(parse_metric(c0_explain, "fence_skipped="), 0) << c0_explain;
+  if (JitInt64Kernels::Available()) {
+    EXPECT_GT(parse_metric(jit_explain, "jit_compiles="), 0) << jit_explain;
+  }
+  EXPECT_EQ(parse_metric(c0_explain, "jit_compiles="), 0) << c0_explain;
+}
+
+TEST(PipelineP3bTest, TopNK15OracleAllKeyTypesAndEmbeddedNul) {
+  const std::string prefix = "p3b_k15_oracle_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  TransactionContext txn = db->BeginContext();
+  ASSERT_EQ(eng.Execute(txn,
+                        "CREATE TABLE t (id INT64, s STRING, d DOUBLE, "
+                        "dec NUMERIC(12, 2));")
+                .GetStatus(),
+            Status::kSuccess);
+  const std::array<std::string, 8> strs{
+      "NULL",
+      "CONCAT('0123456789abcdef', CODE_POINTS_TO_STRING([0]), 'a')",
+      "CONCAT('0123456789abcdef', CODE_POINTS_TO_STRING([0]), 'z')",
+      "'0123456789abcdef_a'",
+      "'0123456789abcdef_z'",
+      "'0123456789abcde0_x'",
+      "'0123456789abcdeg_x'",
+      "''",
+  };
+  const std::array<std::string, 7> dbls{
+      "NULL", "IEEE_DIVIDE(0.0, 0.0)", "IEEE_DIVIDE(-1.0, 0.0)", "-0.0", "0.0",
+      "1.5",  "IEEE_DIVIDE(1.0, 0.0)",
+  };
+  const std::array<std::string, 5> decs{
+      "NULL", "-123.45", "-0.01", "0.00", "999.99",
+  };
+  constexpr int kRows = 1200;
+  for (int base = 0; base < kRows; base += 400) {
+    std::string sql = "INSERT INTO t VALUES ";
+    for (int i = 0; i < 400; ++i) {
+      const int id = base + i;
+      if (i > 0) sql += ", ";
+      sql += "(" + std::to_string(id) + ", " + strs[(id * 5) % strs.size()] +
+             ", " + dbls[(id * 3) % dbls.size()] + ", " +
+             decs[(id * 7) % decs.size()] + ")";
+    }
+    sql += ";";
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, ins, eng.Execute(txn, sql));
+    ASSERT_EQ(ins.AffectedRows(), 400) << eng.LastError();
+    ASSERT_EQ(ins.GetStatus(), Status::kSuccess) << eng.LastError();
+  }
+  ASSERT_EQ(txn.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = db->BeginContext();
+  const std::vector<std::string> order_clauses{
+      "ORDER BY s ASC NULLS FIRST, d DESC NULLS LAST, dec ASC NULLS LAST, "
+      "id ASC",
+      "ORDER BY s DESC NULLS LAST, d ASC NULLS FIRST, dec DESC NULLS FIRST, "
+      "id ASC",
+      "ORDER BY d ASC NULLS FIRST, s ASC NULLS LAST, id ASC",
+      "ORDER BY dec DESC NULLS LAST, s DESC NULLS FIRST, id ASC",
+  };
+  for (const std::string& oc : order_clauses) {
+    const std::string full_sql = "SELECT id, s, d, dec FROM t " + oc + ";";
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, full_res, eng.Execute(ro, full_sql));
+    const std::vector<Row> full_rows = full_res.Collect();
+    ASSERT_EQ(full_res.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSERT_EQ(full_rows.size(), static_cast<size_t>(kRows));
+    for (const size_t lim : {size_t{1}, size_t{7}, size_t{20}}) {
+      const std::string lim_sql = "SELECT id, s, d, dec FROM t " + oc +
+                                  " LIMIT " + std::to_string(lim) + ";";
+      ASSIGN_OR_ASSERT_FAIL(QueryResult, lim_res, eng.Execute(ro, lim_sql));
+      const std::vector<Row> lim_rows = lim_res.Collect();
+      ASSERT_EQ(lim_res.GetStatus(), Status::kSuccess) << eng.LastError();
+      ASSERT_EQ(lim_rows.size(), lim) << oc << " limit=" << lim;
+      for (size_t i = 0; i < lim; ++i) {
+        EXPECT_EQ(lim_rows[i][0], full_rows[i][0])
+            << oc << " limit=" << lim << " row=" << i;
+        EXPECT_EQ(lim_rows[i][1], full_rows[i][1])
+            << oc << " limit=" << lim << " row=" << i;
+        EXPECT_EQ(lim_rows[i][3], full_rows[i][3])
+            << oc << " limit=" << lim << " row=" << i;
+        const Value& ld = lim_rows[i][2];
+        const Value& fd = full_rows[i][2];
+        if (ld.IsNull() || fd.IsNull()) {
+          EXPECT_EQ(ld.IsNull(), fd.IsNull())
+              << oc << " limit=" << lim << " row=" << i;
+        } else if (std::isnan(ld.AsDouble()) || std::isnan(fd.AsDouble())) {
+          EXPECT_EQ(std::isnan(ld.AsDouble()), std::isnan(fd.AsDouble()))
+              << oc << " limit=" << lim << " row=" << i;
+        } else {
+          EXPECT_DOUBLE_EQ(ld.AsDouble(), fd.AsDouble())
+              << oc << " limit=" << lim << " row=" << i;
+        }
+      }
+    }
+  }
+  EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+}
+
 }  // namespace
 }  // namespace tinylamb

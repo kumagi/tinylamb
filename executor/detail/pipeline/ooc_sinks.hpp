@@ -39,6 +39,7 @@
 #include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
+#include "executor/detail/r4b_gate.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
@@ -127,6 +128,7 @@ class OocSortSink final : public PipelineSink {
   struct alignas(64) WorkerState {
     std::unique_ptr<ExternalSorter> sorter;
     std::vector<OocSortKey> sorter_keys;
+    std::vector<uint32_t> surviving_rows;
     size_t payload_cols{0};
     size_t input_rows{0};
   };
@@ -159,6 +161,14 @@ class OocSortSink final : public PipelineSink {
   std::vector<TileView> columnar_batches_;
   std::optional<QueryMemoryGrant::LocalBatchCache> columnar_memory_;
   std::shared_ptr<SharedTopKFence> shared_fence_;
+  size_t sort_jit_threshold_{SIZE_MAX};
+  size_t sort_jit_early_threshold_{SIZE_MAX};
+  std::atomic<size_t> sort_jit_rows_{0};
+  std::once_flag sort_jit_spec_once_;
+  std::array<JitSortKeySpec, kMaxSortStageKeys> sort_jit_keys_{};
+  std::atomic<size_t> sort_jit_key_count_{0};
+  R4bSlot<JitInt64Kernels> sort_jit_slot_;
+  std::atomic<uint64_t> batch_fence_skipped_rows_{0};
 };
 
 class OocDistinctSink final : public PipelineSink {
@@ -1778,6 +1788,8 @@ class OocWindowSink final : public PipelineSink {
       std::make_shared<std::atomic<size_t>>(0)};
   std::shared_ptr<std::atomic<uint64_t>> runtime_streamed_partitions_{
       std::make_shared<std::atomic<uint64_t>>(0)};
+  std::atomic<size_t> sort_jit_rows_{0};
+  R4bSlot<JitInt64Kernels> sort_jit_slot_;
 };
 
 struct OocSetOpInputStream {
