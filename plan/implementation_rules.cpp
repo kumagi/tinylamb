@@ -7035,13 +7035,23 @@ Alts ImplAggregation(const RuleArgs& a) {
   pl.memory = MakeAggMem(csc, a.ctx);
   double carg = 0.0;
   bool has_partial_mode = false;
+  bool has_distinct_agg = false;
   size_t partial_state_aggs = 0;
+  double distinct_state_rows = 0.0;
   for (const auto& t : targets) {
     if (t.expression && t.expression->Type() == TT::kAggregateExp) {
       const auto& ag = t.expression->AsAggregateExpression();
       carg += (ag.GetType() == AggregationType::kCount && ag.Child())
                   ? rows * 0.1
                   : 0.0;
+      if (ag.Distinct()) {
+        has_distinct_agg = true;
+        if (ag.Child()) {
+          Exprs gx = gkeys;
+          gx.push_back(ag.Child());
+          distinct_state_rows += EstimateDistinctRows(ch.plan, gx);
+        }
+      }
       if (ag.GetPartialMode() != PartialAggMode::kNone) {
         has_partial_mode = true;
         if (ag.GetPartialMode() == PartialAggMode::kPartial ||
@@ -7051,22 +7061,41 @@ Alts ImplAggregation(const RuleArgs& a) {
       }
     }
   }
-  // LambAggregateTraits::Simple rejects PartialAggMode != kNone, routing the
-  // entire aggregate off the columnar/JIT ooc_group_agg_sink paths into
-  // row-based AggregateAccumulator plus kBytes state serialization/decoding.
-  // Price that overhead so two-phase SUM/AVG is chosen when it avoids
-  // expanding or spilling joins rather than cheap 1:1 FK-PK probes.
-  const double row_unit = has_partial_mode ? 4.0 : 1.0;
-  const double state_codec = ToD(partial_state_aggs) * orows * 0.5;
   Plan in = (gkeys.empty() && rows >= kParallelScanMinRows &&
              a.req.access_method == c::AccessMethod::kAny)
                 ? MaybeCountStarHeapScan(ch.plan, pl.aggregates, a.ctx)
                 : ch.plan;
+  // Preserve `IndexOnlyScan::TryEnableKeyDeduplication()` (`distinct-keys`)
+  // for global `COUNT(DISTINCT key)` directly over a 1-column non-unique
+  // covering index scan without residual filter (O(NDV) index skip-scan).
+  const auto* ios = dynamic_cast<const IndexOnlyScanPlan*>(in.get());
+  const bool index_distinct_keys_eligible =
+      gkeys.empty() && targets.size() == 1 && ios != nullptr &&
+      ios->GetIndex().sc_.mode_ == IndexMode::kNonUnique &&
+      ios->GetIndex().sc_.key_.size() == 1 &&
+      ios->GetIndex().sc_.include_.empty() && csc.ColumnCount() == 1 &&
+      (!ios->ScanPredicate() || IsConstTrue(ios->ScanPredicate())) &&
+      targets[0].expression &&
+      targets[0].expression->Type() == TT::kAggregateExp &&
+      targets[0].expression->AsAggregateExpression().GetType() ==
+          AggregationType::kCount &&
+      targets[0].expression->AsAggregateExpression().Distinct() &&
+      ColOff(targets[0].expression->AsAggregateExpression().Child(), csc) == 0;
+  // LambAggregateTraits::Simple rejects PartialAggMode != kNone and
+  // AggregateExpression::Distinct(), routing the aggregate off the
+  // columnar/JIT ooc_group_agg_sink paths into row-based AggregateAccumulator
+  // (plus kBytes state serialization or per-group distinct hash sets).
+  const double row_unit =
+      (has_partial_mode || (has_distinct_agg && !index_distinct_keys_eligible))
+          ? 4.0
+          : 1.0;
+  const double state_codec = ToD(partial_state_aggs) * orows * 0.5;
   const size_t agg_dop = EffectivePlannerDop(a.ctx, rows, rows >= 1024.0);
   const double agg_dfac =
       agg_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(agg_dop, 0.85));
   const double agg_spill =
-      SpillCost(c::OperatorCostKind::kHashJoin, orows, pl.memory);
+      SpillCost(c::OperatorCostKind::kHashJoin,
+                std::max(orows, distinct_state_rows), pl.memory);
   const double agg_cpu = (((rows * row_unit) + state_codec) * agg_dfac) + carg;
   const double hcost = agg_cpu + agg_spill;
   auto hash_plan = make_shared<HashAggregatePlan>(in, pl);
@@ -7084,6 +7113,203 @@ Alts ImplAggregation(const RuleArgs& a) {
         MkAlt(make_shared<StreamAggregatePlan>(in, pl), scost, emit_rows);
     salt.cost_breakdown = {.total = scost, .cpu = scost};
     alts.push_back(std::move(salt));
+  }
+  // Cost-based two-phase DISTINCT aggregate:
+  //   Agg(G, [COUNT/SUM/AVG/MIN/MAX(DISTINCT x)])
+  //   -> Agg(G, [COUNT/SUM/AVG/MIN/MAX(x)]) over HashDistinct(Project(G, x)).
+  // Preserves SQL NULL semantics (NULL x survives Stage 1 as one group tuple
+  // so COUNT(x)=0 and SUM/AVG(x)=NULL on all-NULL groups, and empty input
+  // produces 1 global row when G is empty) while enabling parallel OOC
+  // HashDistinct + columnar/JIT Stage 2 aggregation.
+  if (has_distinct_agg && !index_distinct_keys_eligible && !has_partial_mode &&
+      !targets.empty()) {
+    bool tp_ok = true;
+    bool has_non_count = false;
+    std::optional<CN> distinct_col;
+    for (const NE& t : targets) {
+      if (!t.expression || t.expression->Type() != TT::kAggregateExp) {
+        tp_ok = false;
+        break;
+      }
+      const auto& ag = t.expression->AsAggregateExpression();
+      const AggregationType at = ag.GetType();
+      const bool kind_ok =
+          (at == AggregationType::kCount && ag.Distinct()) ||
+          ((at == AggregationType::kSum || at == AggregationType::kAvg) &&
+           ag.Distinct()) ||
+          at == AggregationType::kMin || at == AggregationType::kMax;
+      if (!kind_ok || ag.NeedsGroupContext() || ag.HasWhereFilter() ||
+          ag.HasInnerGroupBy() ||
+          ag.GetPartialMode() != PartialAggMode::kNone ||
+          ag.GetNullHandling() != NullHandling::kDefault || !ag.Child() ||
+          !IsCol(ag.Child())) {
+        tp_ok = false;
+        break;
+      }
+      if (at != AggregationType::kCount) {
+        has_non_count = true;
+      }
+      const CN& xc = AsCol(ag.Child());
+      if (!distinct_col.has_value()) {
+        distinct_col = xc;
+      } else if (!IdentifierEquals(distinct_col->schema, xc.schema) ||
+                 !IdentifierEquals(distinct_col->name, xc.name)) {
+        tp_ok = false;
+        break;
+      }
+    }
+    if (tp_ok && distinct_col.has_value()) {
+      const int x_off = ColOff(ColumnValueExp(*distinct_col), csc);
+      if (x_off < 0 || !std::cmp_less(x_off, csc.ColumnCount())) {
+        tp_ok = false;
+      } else {
+        const Column& xcol = csc.GetColumn(static_cast<size_t>(x_off));
+        const Collation xcoll =
+            CollationOfExpression(ColumnValueExp(*distinct_col), csc);
+        if ((xcoll != Collation::kNone && xcoll != Collation::kBinary) ||
+            (has_non_count && xcol.Type() == ValueType::kDouble)) {
+          tp_ok = false;
+        }
+      }
+    }
+    if (tp_ok && distinct_col.has_value()) {
+      for (const Expr& k : gkeys) {
+        if (k == nullptr || HasExplicitCollation(k.get()) ||
+            ContainsVolatileCall(k) || (pl.having != nullptr && !IsCol(k))) {
+          tp_ok = false;
+          break;
+        }
+        const Collation kcoll =
+            ResolveCollation(CollationOfExpression(k, csc),
+                             ImplicitSchemaCollation(k.get(), csc));
+        if (kcoll != Collation::kNone && kcoll != Collation::kBinary) {
+          tp_ok = false;
+          break;
+        }
+      }
+    }
+    if (tp_ok && distinct_col.has_value()) {
+      NEs proj_items;
+      proj_items.reserve(gkeys.size() + 1);
+      AggregatePayload pl2 = pl;
+      pl2.group_keys.clear();
+      pl2.group_keys.reserve(gkeys.size());
+      std::vector<CN> emitted_cols;
+      emitted_cols.reserve(gkeys.size() + 1);
+      const auto same_col = [](const CN& a_col, const CN& b_col) {
+        return IdentifierEquals(a_col.schema, b_col.schema) &&
+               IdentifierEquals(a_col.name, b_col.name);
+      };
+      std::vector<size_t> gk_slots;
+      gk_slots.reserve(gkeys.size());
+      for (size_t i = 0; i < gkeys.size(); ++i) {
+        const Expr& k = gkeys[i];
+        if (IsCol(k)) {
+          const CN& gc = AsCol(k);
+          size_t slot = proj_items.size();
+          for (size_t j = 0; j < emitted_cols.size(); ++j) {
+            if (same_col(emitted_cols[j], gc)) {
+              slot = j;
+              break;
+            }
+          }
+          if (slot == proj_items.size()) {
+            proj_items.emplace_back("", ColumnValueExp(gc));
+            emitted_cols.push_back(gc);
+          }
+          gk_slots.push_back(slot);
+          pl2.group_keys.emplace_back(gc.name, ColumnValueExp(gc));
+        } else {
+          const std::string kname = "group_key_" + std::to_string(i);
+          gk_slots.push_back(proj_items.size());
+          proj_items.emplace_back(kname, k);
+          emitted_cols.emplace_back("", kname);
+          pl2.group_keys.emplace_back(kname, ColumnValueExp(CN("", kname)));
+        }
+      }
+      const CN& xc = *distinct_col;
+      size_t x_slot = proj_items.size();
+      for (size_t j = 0; j < emitted_cols.size(); ++j) {
+        if (same_col(emitted_cols[j], xc)) {
+          x_slot = j;
+          break;
+        }
+      }
+      const bool x_already_in_proj = x_slot < proj_items.size();
+      if (!x_already_in_proj) {
+        proj_items.emplace_back("", ColumnValueExp(xc));
+      }
+      Plan s1_proj = RemoveIdentityProjection(in, proj_items);
+      const Schema& s1_sc = s1_proj->GetSchema();
+      bool schema_ok = s1_sc.ColumnCount() == proj_items.size() &&
+                       s1_sc.Offset(xc) == static_cast<int>(x_slot);
+      for (size_t i = 0; schema_ok && i < pl2.group_keys.size(); ++i) {
+        const NE& gk = pl2.group_keys[i];
+        if (!IsCol(gk.expression) || s1_sc.Offset(AsCol(gk.expression)) !=
+                                         static_cast<int>(gk_slots[i])) {
+          schema_ok = false;
+        }
+      }
+      if (schema_ok) {
+        Plan s1_dist = make_shared<DistinctPlan>(std::move(s1_proj));
+        pl2.aggregates.clear();
+        pl2.aggregates.reserve(targets.size());
+        size_t s2_count_aggs = 0;
+        for (const NE& t : targets) {
+          const auto& ag = t.expression->AsAggregateExpression();
+          if (ag.GetType() == AggregationType::kCount) {
+            ++s2_count_aggs;
+          }
+          pl2.aggregates.emplace_back(
+              t.name, AggregateExpressionExp(ag.GetType(), ColumnValueExp(xc),
+                                             /*distinct=*/false));
+        }
+        pl2.memory = MakeAggMem(s1_dist->GetSchema(), a.ctx);
+        Exprs gx_keys = gkeys;
+        if (!x_already_in_proj) {
+          gx_keys.push_back(ColumnValueExp(xc));
+        }
+        const double d_rows = EstimateDistinctRows(ch.plan, gx_keys);
+        const auto s1_mem = MakeAggMem(s1_dist->GetSchema(), a.ctx);
+        const double s1_spill =
+            SpillCost(c::OperatorCostKind::kHashJoin, d_rows, s1_mem);
+        const double s1_cpu = rows * agg_dfac;
+        const size_t s2_dop =
+            EffectivePlannerDop(a.ctx, d_rows, d_rows >= 1024.0);
+        const double s2_dfac =
+            s2_dop <= 1 ? 1.0
+                        : (1.0 / cost_model::ParallelSpeedup(s2_dop, 0.85));
+        const double s2_carg = ToD(s2_count_aggs) * d_rows * 0.1;
+        if (gkeys.empty()) {
+          const double s2_cpu = (d_rows * 0.8) + s2_carg;
+          const double tp_cpu = s1_cpu + s2_cpu;
+          const double tp_cost = tp_cpu + s1_spill;
+          Alt tp_alt =
+              MkAlt(make_shared<StreamAggregatePlan>(std::move(s1_dist), pl2),
+                    tp_cost, emit_rows);
+          tp_alt.cost_breakdown = {.startup = s1_cpu + s1_spill,
+                                   .total = tp_cost,
+                                   .cpu = tp_cpu,
+                                   .spill_io = s1_spill};
+          alts.push_back(std::move(tp_alt));
+        } else {
+          const double s2_spill =
+              SpillCost(c::OperatorCostKind::kHashJoin, orows, pl2.memory);
+          const double s2_cpu = (d_rows * s2_dfac) + s2_carg;
+          const double tp_cpu = s1_cpu + s2_cpu;
+          const double tp_spill = s1_spill + s2_spill;
+          const double tp_cost = tp_cpu + tp_spill;
+          Alt tp_alt =
+              MkAlt(make_shared<HashAggregatePlan>(std::move(s1_dist), pl2),
+                    tp_cost, emit_rows);
+          tp_alt.cost_breakdown = {.startup = tp_cost,
+                                   .total = tp_cost,
+                                   .cpu = tp_cpu,
+                                   .spill_io = tp_spill};
+          alts.push_back(std::move(tp_alt));
+        }
+      }
+    }
   }
   return alts;
 }

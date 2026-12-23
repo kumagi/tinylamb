@@ -1909,6 +1909,7 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
   double dom_rows = options.domain_rows_hint;
   double in_rows = options.inner_rows_hint;
   double in_cost = options.inner_cost_hint;
+  double in_ndv = options.inner_ndv_hint;
   if (dom_rows <= 0.0 && in_rows <= 0.0 && in_cost <= 0.0 &&
       ctx_memo != nullptr) {
     const auto o_est = EstimateSubtreeRows(*node->kids[0], ctx_memo);
@@ -1920,10 +1921,36 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
       in_cost = in_rows * (w.seq_row_scan + w.hash_build_row) * 2.5;
     }
   }
+  if (in_ndv <= 0.0 && in_rows > 0.0 && ctx_memo != nullptr) {
+    StrSet eq_inner_rels;
+    for (const CorrEq& eq : eqs) {
+      if (eq.inner_expr) {
+        for (const Col& c : eq.inner_expr->TouchedColumns()) {
+          if (!c.schema.empty()) {
+            eq_inner_rels.insert(c.schema);
+          }
+        }
+      }
+    }
+    if (!eq_inner_rels.empty()) {
+      double key_rel_rows = 1.0;
+      bool all_known = true;
+      for (const Str& r : eq_inner_rels) {
+        const auto rr = ctx_memo->TryRelationRows(r);
+        if (!rr.has_value() || !std::isfinite(*rr) || *rr <= 0.0) {
+          all_known = false;
+          break;
+        }
+        key_rel_rows = std::min(1e12, key_rel_rows * std::max(1.0, *rr));
+      }
+      if (all_known) {
+        in_ndv = std::min(in_rows, key_rel_rows);
+      }
+    }
+  }
   const bool use_magic_cost =
       options.enable_cost_based_magic_sets &&
-      ShouldUseMagicSetDomain(dom_rows, in_rows, in_cost, inner_vol,
-                              options.inner_ndv_hint);
+      ShouldUseMagicSetDomain(dom_rows, in_rows, in_cost, inner_vol, in_ndv);
   const bool can_magic = CanCloneForMagicDomain(*node->kids[0]) &&
                          DemandGuardSafeToDuplicate(options.demand_guard);
   const bool use_magic =
