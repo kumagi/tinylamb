@@ -63,7 +63,8 @@ class ProductPlan final : public PlanBase {
               const Table& right_tbl, const Index& idx,
               std::vector<ColumnName> right_cols,
               const TableStatistics& right_ts, Schema declared_output,
-              std::optional<size_t> estimated_rows = std::nullopt);
+              std::optional<size_t> estimated_rows = std::nullopt,
+              JoinKind kind = JoinKind{});
   ProductPlan(Plan left_src, Plan right_src);
   ProductPlan(Plan left_src, Plan right_src, JoinKind kind,
               std::optional<size_t> estimated_rows = std::nullopt);

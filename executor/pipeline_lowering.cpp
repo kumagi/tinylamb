@@ -4098,6 +4098,13 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
           if (!ridx->sc_.name_.empty()) {
             header += " index=" + ridx->sc_.name_;
           }
+          if (ins.Join()->kind == JK::kLeftOuter) {
+            header += " kind=LEFT";
+          } else if (ins.Join()->kind == JK::kSemi) {
+            header += " kind=SEMI";
+          } else if (ins.Join()->kind == JK::kAnti) {
+            header += " kind=ANTI";
+          }
           auto lsrc = std::move(left_stream.source);
           auto lops = std::move(left_stream.operators);
           auto explain_lsrc = lsrc;
@@ -4111,6 +4118,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                    left_schema = input_schema(),
                    probe_left = std::move(probe_left), rtbl, ridx,
                    probe_right = std::move(probe_right), seek, second_range_col,
+                   lookup_residual = ins.predicate,
                    explain = MakeWrappedExplain(std::move(header),
                                                 std::move(explain_lsrc),
                                                 std::move(explain_lops))](
@@ -4162,7 +4170,9 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                               probe_left, *rtbl, *ridx, probe_right,
                               seek.range_position, seek.range_operation,
                               second_range_col, seek.second_range_operation,
-                              std::move(guard)));
+                              std::move(guard), kind, lookup_residual,
+                              lookup_residual ? left_schema + rtbl->GetSchema()
+                                              : Schema()));
                         },
                         "LookupJoin", explain);
                   },

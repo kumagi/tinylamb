@@ -4731,5 +4731,93 @@ TEST_F(ImplementationRulesTest, SetOpRuleEmitsSortedMergeForPreOrderedInputs) {
   }
 }
 
+TEST_F(ImplementationRulesTest,
+       IndexJoinRuleSupportsLeftSemiAndAntiAndRejectsRightFull) {
+  const std::string path = "idx_join_kinds_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema lsc(
+      "l", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  Column rk("k", ValueType::kInt64);
+  rk.SetNotNull(true);
+  rk = rk.WithConstraint(Constraint(Constraint::kPrimaryKey));
+  Column rw("w", ValueType::kInt64);
+  rw.SetNotNull(true);
+  const Schema rsc("r", {rk, rw});
+  {
+    auto ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateTable(ctx, lsc).GetStatus());
+    ASSERT_SUCCESS(db->CreateTable(ctx, rsc).GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    auto ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "r", IndexSchema("idx_rk", {0}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  auto ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ltbl, ctx.GetTable("l"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, rtbl, ctx.GetTable("r"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, lstats,
+                        ctx.GetStats("l"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, rstats,
+                        ctx.GetStats("r"));
+  const Plan lplan = std::make_shared<FullScanPlan>(*ltbl, *lstats);
+  const Plan rplan = std::make_shared<FullScanPlan>(*rtbl, *rstats);
+  const std::vector<BestPlan> ch{
+      BestPlan{.plan = lplan, .cost = 10.0, .estimated_rows = 50.0},
+      BestPlan{.plan = rplan, .cost = 10.0, .estimated_rows = 50.0}};
+  RuleContext rctx;
+  rctx.tables = {{"l", ltbl}, {"r", rtbl}};
+  rctx.statistics = {{"l", lstats}, {"r", rstats}};
+  const ImplementationRule& rule = FindRule("index_join");
+  Memo m;
+  const GroupId g = m.Build({"l", "r"});
+  const Expression pred = BinaryExpressionExp(
+      MakeEq("l", "k", "r", "k"), BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("l", "v")),
+                          BinaryOperation::kGreaterThan,
+                          ColumnValueExp(ColumnName("r", "w"))));
+
+  for (const auto& [op, jt, want_kind] :
+       std::vector<std::tuple<LogicalOperator, uint8_t, JoinKind>>{
+           {LogicalOperator::kOuterJoin, 0, JoinKind::kLeftOuter},
+           {LogicalOperator::kSemiJoin, 0, JoinKind::kSemi},
+           {LogicalOperator::kAntiJoin, 0, JoinKind::kAnti}}) {
+    const LogicalExpression le{.operation = op,
+                               .children = {0, 1},
+                               .predicate = pred,
+                               .join_type = jt};
+    const auto alts = rule.Apply(m, g, le, ch, PhysicalProperties{}, rctx);
+    ASSERT_FALSE(alts.empty()) << static_cast<int>(want_kind);
+    const auto prod = std::dynamic_pointer_cast<ProductPlan>(alts.front().plan);
+    ASSERT_NE(prod, nullptr) << "non-INNER LookupJoin must not wrap Selection";
+    EXPECT_EQ(prod->Kind(), want_kind);
+    EXPECT_NE(prod->RightIndex(), nullptr);
+    EXPECT_NE(prod->ResidualNote(), nullptr);
+    if (want_kind == JoinKind::kLeftOuter) {
+      ASSERT_EQ(prod->GetSchema().ColumnCount(), 4U);
+      EXPECT_FALSE(prod->GetSchema().GetColumn(2).IsNotNull());
+      EXPECT_FALSE(prod->GetSchema().GetColumn(3).IsNotNull());
+    } else {
+      EXPECT_EQ(prod->GetSchema().ColumnCount(), 2U);
+    }
+  }
+
+  for (const auto& [op, jt] : std::vector<std::pair<LogicalOperator, uint8_t>>{
+           {LogicalOperator::kOuterJoin, 1},
+           {LogicalOperator::kOuterJoin, 2},
+           {LogicalOperator::kAntiJoin,
+            static_cast<uint8_t>(JoinKind::kNullAwareAnti)}}) {
+    const LogicalExpression le{.operation = op,
+                               .children = {0, 1},
+                               .predicate = pred,
+                               .join_type = jt};
+    EXPECT_TRUE(rule.Apply(m, g, le, ch, PhysicalProperties{}, rctx).empty());
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

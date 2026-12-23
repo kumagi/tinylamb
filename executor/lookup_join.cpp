@@ -65,7 +65,9 @@ LookupJoin::LookupJoin(Transaction& txn, Executor left,
                        BinaryOperation range_operation,
                        std::optional<slot_t> second_range_column,
                        std::optional<BinaryOperation> second_range_operation,
-                       TransactionManager::IndexReadGuard index_read_guard)
+                       TransactionManager::IndexReadGuard index_read_guard,
+                       JoinKind kind, Expression residual,
+                       Schema residual_schema)
     : txn_(txn),
       left_(std::move(left)),
       left_cols_(std::move(left_cols)),
@@ -78,7 +80,15 @@ LookupJoin::LookupJoin(Transaction& txn, Executor left,
       range_position_(range_position),
       range_operation_(range_operation),
       second_range_column_(second_range_column),
-      second_range_operation_(second_range_operation) {
+      second_range_operation_(second_range_operation),
+      kind_(kind),
+      residual_(std::move(residual)),
+      residual_schema_(std::move(residual_schema)) {
+  const bool kind_supported =
+      kind_ == JoinKind::kInner || kind_ == JoinKind::kLeftOuter ||
+      kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti;
+  CHECK_MSG(kind_supported,
+            "LookupJoin supports only INNER, LEFT OUTER, SEMI, and ANTI joins");
   for (size_t i = 0; i < right_cols_.size(); ++i) {
     CHECK_MSG(i < right_idx_.sc_.key_.size(),
               "LookupJoin: probe columns exceed the index key prefix");
@@ -178,10 +188,23 @@ bool LookupJoin::Matches(const Row& left_key, const Row& right_row) const {
   return true;
 }
 
+bool LookupJoin::EmitUnmatchedLeft(Row* dst) {
+  if (kind_ == JoinKind::kLeftOuter) {
+    *dst =
+        hold_left_ + Row(std::vector<Value>(right_.GetSchema().ColumnCount()));
+  } else {
+    *dst = std::move(hold_left_);
+  }
+  hold_left_.Clear();
+  return true;
+}
+
 bool LookupJoin::Load() {
   if (GetStatus() != Status::kSuccess) {
     return false;
   }
+  const bool emit_unmatched =
+      kind_ == JoinKind::kLeftOuter || kind_ == JoinKind::kAnti;
   size_t steps = 0;
   for (;;) {
     if ((steps++ & 255U) == 0) {
@@ -213,15 +236,20 @@ bool LookupJoin::Load() {
     const Row& left_key = hold_left_key_;
     // SQL's `NULL = NULL` is UNKNOWN, so a NULL equality key can never match;
     // a NaN key has no stable position in the memcomparable order. Both are
-    // skipped before any seek, exactly as the residual predicate would.
+    // skipped before any seek (or emitted unmatched for LEFT/ANTI).
     if (std::ranges::any_of(left_key.values_, [](const Value& value) {
           return value.IsNull() || JoinKeyUnmatchable(value);
         })) {
+      if (emit_unmatched) {
+        left_matched_ = false;
+        pending_unmatched_ = true;
+        return true;
+      }
       continue;
     }
     // The interval probe's second bound never rides in the extracted key: a
     // NULL / NaN bound can never compare TRUE either, so the left row has no
-    // matches at all (the same skip the key check above applies).
+    // matches at all (the same skip/unmatched path as above).
     if (second_range_operation_) {
       std::optional<Value> bound = SecondRangeBound();
       if (!bound) {
@@ -231,6 +259,11 @@ bool LookupJoin::Load() {
         return false;
       }
       if (bound->IsNull() || JoinKeyUnmatchable(*bound)) {
+        if (emit_unmatched) {
+          left_matched_ = false;
+          pending_unmatched_ = true;
+          return true;
+        }
         continue;
       }
     }
@@ -239,11 +272,18 @@ bool LookupJoin::Load() {
                                                     begin_key_, end_key_, true,
                                                     false, &index_read_guard_);
     if (right_it_->IsValid()) {
+      left_matched_ = false;
+      pending_unmatched_ = false;
       return true;
     }
     if (right_it_->GetStatus() != Status::kSuccess) {
       FailWith(right_it_->GetStatus());
       return false;
+    }
+    if (emit_unmatched) {
+      left_matched_ = false;
+      pending_unmatched_ = true;
+      return true;
     }
   }
 }
@@ -252,10 +292,19 @@ bool LookupJoin::NextRow(Row* dst) {
   if (!hold_left_.IsValid() && !Load()) {
     return false;
   }
+  const bool emit_unmatched =
+      kind_ == JoinKind::kLeftOuter || kind_ == JoinKind::kAnti;
   for (;;) {
+    if (pending_unmatched_) {
+      pending_unmatched_ = false;
+      return EmitUnmatchedLeft(dst);
+    }
     if (!right_it_->IsValid()) {
       if (right_it_->GetStatus() != Status::kSuccess) {
         return FailWith(right_it_->GetStatus());
+      }
+      if (!left_matched_ && emit_unmatched) {
+        return EmitUnmatchedLeft(dst);
       }
       hold_left_.Clear();
       if (!Load()) {
@@ -268,12 +317,35 @@ bool LookupJoin::NextRow(Row* dst) {
       ++*right_it_;
       continue;
     }
-    const bool matched = Matches(hold_left_key_, right_row);
-    // Only a MATCH short-circuits so widened fallback bounds still scan.
-    if (at_most_one_ && matched) {
-      *dst = hold_left_ + right_row;
-      hold_left_.Clear();
-      return true;
+    bool matched = Matches(hold_left_key_, right_row);
+    if (matched && residual_) {
+      auto eval =
+          residual_->TryEvaluate(hold_left_ + right_row, residual_schema_);
+      if (!eval.HasValue()) {
+        return FailWith(eval.GetStatus());
+      }
+      matched = !eval.Value().IsNull() && eval.Value().Truthy();
+    }
+    if (matched) {
+      left_matched_ = true;
+      if (kind_ == JoinKind::kSemi) {
+        *dst = std::move(hold_left_);
+        hold_left_.Clear();
+        return true;
+      }
+      if (kind_ == JoinKind::kAnti) {
+        hold_left_.Clear();
+        if (!Load()) {
+          return false;
+        }
+        continue;
+      }
+      // Only a MATCH short-circuits so widened fallback bounds still scan.
+      if (at_most_one_) {
+        *dst = hold_left_ + right_row;
+        hold_left_.Clear();
+        return true;
+      }
     }
     ++*right_it_;
     if (!right_it_->IsValid() && right_it_->GetStatus() != Status::kSuccess) {
@@ -330,6 +402,13 @@ void LookupJoin::Dump(std::ostream& o, int indent) const {
     // key, so the cursor steps the outer side on the first match instead of
     // walking on.
     ss << " at-most-one";
+  }
+  if (kind_ == JoinKind::kLeftOuter) {
+    ss << " kind=LEFT";
+  } else if (kind_ == JoinKind::kSemi) {
+    ss << " kind=SEMI";
+  } else if (kind_ == JoinKind::kAnti) {
+    ss << " kind=ANTI";
   }
   o << "LookupJoin: " << ss.str() << "\n"
     << Indent(static_cast<size_t>(indent) + 2);

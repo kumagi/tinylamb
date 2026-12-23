@@ -7,7 +7,9 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/join_kind.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/expression.hpp"
 #include "index/index.hpp"
 #include "index/index_scan_iterator.hpp"
 
@@ -29,7 +31,9 @@ class LookupJoin : public ExecutorBase {
       BinaryOperation range_operation = BinaryOperation::kLessThan,
       std::optional<slot_t> second_range_column = std::nullopt,
       std::optional<BinaryOperation> second_range_operation = std::nullopt,
-      TransactionManager::IndexReadGuard index_read_guard = {});
+      TransactionManager::IndexReadGuard index_read_guard = {},
+      JoinKind kind = JoinKind::kInner, Expression residual = Expression(),
+      Schema residual_schema = Schema());
   LookupJoin(const LookupJoin&) = delete;
   LookupJoin(LookupJoin&&) = delete;
   LookupJoin& operator=(const LookupJoin&) = delete;
@@ -45,6 +49,7 @@ class LookupJoin : public ExecutorBase {
 
  private:
   bool NextRow(Row* dst);
+  bool EmitUnmatchedLeft(Row* dst);
   bool Load();
   void BuildSeekRange(const Row& left_key);
   [[nodiscard]] bool Matches(const Row& left_key, const Row& right_row) const;
@@ -70,6 +75,11 @@ class LookupJoin : public ExecutorBase {
   std::vector<Value> begin_key_;
   std::vector<Value> end_key_;
   bool at_most_one_{false};
+  JoinKind kind_{JoinKind::kInner};
+  Expression residual_;
+  Schema residual_schema_;
+  bool left_matched_{false};
+  bool pending_unmatched_{false};
 };
 }  // namespace tinylamb
 

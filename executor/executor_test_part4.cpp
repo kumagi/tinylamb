@@ -189,6 +189,94 @@ TEST_F(ExecutorTest, LookupJoinRejectsNonAllowlistedRangeTypes) {
                                        BinaryOperation::kLessThan));
 }
 
+TEST_F(ExecutorTest, LookupJoinLeftSemiAndAntiWithResidualsAndNulls) {
+  TransactionContext ctx = rs_->BeginContext();
+  const Schema lsc(
+      "LjL", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema rsc(
+      "LjR", {Column("k", ValueType::kInt64), Column("w", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, ltbl, rs_->CreateTable(ctx, lsc));
+  ASSIGN_OR_ASSERT_FAIL(Table, rtbl, rs_->CreateTable(ctx, rsc));
+  for (const Row& r : {Row({Value(), Value(int64_t{10})}),
+                       Row({Value(int64_t{1}), Value(int64_t{5})}),
+                       Row({Value(int64_t{2}), Value(int64_t{10})}),
+                       Row({Value(int64_t{3}), Value(int64_t{20})}),
+                       Row({Value(int64_t{4}), Value(int64_t{30})})}) {
+    ASSERT_SUCCESS(ltbl.Insert(ctx.txn_, r).GetStatus());
+  }
+  for (const Row& r : {Row({Value(int64_t{1}), Value(int64_t{20})}),
+                       Row({Value(int64_t{2}), Value(int64_t{5})}),
+                       Row({Value(int64_t{2}), Value(int64_t{15})}),
+                       Row({Value(int64_t{4}), Value(int64_t{10})})}) {
+    ASSERT_SUCCESS(rtbl.Insert(ctx.txn_, r).GetStatus());
+  }
+  ASSERT_SUCCESS(rs_->CreateIndex(
+      ctx, "LjR", IndexSchema("LjRK", {0}, {}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, r_ptr, ctx.GetTable("LjR"));
+  const Expression res = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("LjL", "v")), BinaryOperation::kGreaterThan,
+      ColumnValueExp(ColumnName("LjR", "w")));
+  const Schema combined = lsc + rsc;
+
+  auto run = [&](JoinKind kind, Expression pred) {
+    LookupJoin lj(ctx.txn_, std::make_shared<FullScan>(ctx.txn_, ltbl), {0},
+                  *r_ptr, r_ptr->GetIndex(0), {0}, std::nullopt,
+                  BinaryOperation::kLessThan, std::nullopt, std::nullopt, {},
+                  kind, std::move(pred), combined);
+    std::ostringstream dump;
+    lj.Dump(dump, 0);
+    const std::vector<Row> rows = Drain(lj);
+    EXPECT_EQ(lj.GetStatus(), Status::kSuccess);
+    return std::pair{rows, dump.str()};
+  };
+
+  {
+    const auto [rows, dump] = run(JoinKind::kLeftOuter, res);
+    EXPECT_NE(dump.find("kind=LEFT"), std::string::npos);
+    ASSERT_EQ(rows.size(), 5U);
+    EXPECT_TRUE(rows[0][2].IsNull());
+    EXPECT_EQ(rows[1][0], Value(int64_t{1}));
+    EXPECT_TRUE(rows[1][2].IsNull());
+    EXPECT_EQ(rows[2], Row({Value(int64_t{2}), Value(int64_t{10}),
+                            Value(int64_t{2}), Value(int64_t{5})}));
+    EXPECT_EQ(rows[3][0], Value(int64_t{3}));
+    EXPECT_TRUE(rows[3][2].IsNull());
+    EXPECT_EQ(rows[4], Row({Value(int64_t{4}), Value(int64_t{30}),
+                            Value(int64_t{4}), Value(int64_t{10})}));
+  }
+  {
+    const auto [rows, dump] = run(JoinKind::kSemi, res);
+    EXPECT_NE(dump.find("kind=SEMI"), std::string::npos);
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0], Row({Value(int64_t{2}), Value(int64_t{10})}));
+    EXPECT_EQ(rows[1], Row({Value(int64_t{4}), Value(int64_t{30})}));
+  }
+  {
+    const auto [rows, dump] = run(JoinKind::kAnti, res);
+    EXPECT_NE(dump.find("kind=ANTI"), std::string::npos);
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[0][1], Value(int64_t{10}));
+    EXPECT_EQ(rows[1][0], Value(int64_t{1}));
+    EXPECT_EQ(rows[2][0], Value(int64_t{3}));
+  }
+  // Residual evaluation error fails closed instead of treating as unmatched.
+  {
+    const Expression div0 = BinaryExpressionExp(
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                            BinaryOperation::kDivide,
+                            ConstantValueExp(Value(int64_t{0}))),
+        BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{0})));
+    LookupJoin lj(ctx.txn_, std::make_shared<FullScan>(ctx.txn_, ltbl), {0},
+                  *r_ptr, r_ptr->GetIndex(0), {0}, std::nullopt,
+                  BinaryOperation::kLessThan, std::nullopt, std::nullopt, {},
+                  JoinKind::kLeftOuter, div0, combined);
+    DataChunk chunk;
+    while (lj.NextBatch(&chunk) > 0) {
+    }
+    EXPECT_NE(lj.GetStatus(), Status::kSuccess);
+  }
+}
+
 TEST_F(ExecutorTest, Insert) {
   // Arrange
   TransactionContext ctx = rs_->BeginContext();

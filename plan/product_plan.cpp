@@ -897,7 +897,8 @@ ProductPlan::ProductPlan(const Plan& left_src, Cols left_cols,
 ProductPlan::ProductPlan(Plan left_src, Cols left_cols, const Table& right_tbl,
                          const Index& idx, Cols right_cols,
                          const TableStatistics& right_ts,
-                         Schema declared_output, OptSize estimated_rows)
+                         Schema declared_output, OptSize estimated_rows,
+                         JoinKind kind)
     : left_src_(std::move(left_src)),
       left_cols_(std::move(left_cols)),
       right_cols_(std::move(right_cols)),
@@ -905,6 +906,7 @@ ProductPlan::ProductPlan(Plan left_src, Cols left_cols, const Table& right_tbl,
       right_idx_(&idx),
       right_ts_(&right_ts),
       hash_mode_(HashJoinMode::kInMemory),
+      kind_(kind),
       right_unique_on_keys_(
           IndexKeysCovered(idx, right_tbl.GetSchema(), right_cols_)),
       output_schema_(std::move(declared_output)),

@@ -5768,8 +5768,12 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
                       const BP& left, const BP& right, const Plan& lchild,
                       const EquiSplit& eq, const Exprs& lpushed,
                       const Exprs& rpushed, double equi_est,
-                      std::optional<size_t> equi_rows, const RC& ctx,
-                      Alts* out) {
+                      std::optional<size_t> equi_rows, const RC& ctx, Alts* out,
+                      JK kind = JK::kInner) {
+  if (kind != JK::kInner && kind != JK::kLeftOuter && kind != JK::kSemi &&
+      kind != JK::kAnti) {
+    return;
+  }
   const Table* rtbl = right.plan->ScanSource();
   auto [rrel, rst] = ResolveRightScanStats(ctx, rtbl, memo.Get(rgrp));
   if (rst == nullptr) {
@@ -5790,7 +5794,8 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
     col.Name() = CN(rrel, col.Name().name);
     renamed.push_back(std::move(col));
   }
-  const Schema decl_out = lsc + Schema("", std::move(renamed));
+  const Schema decl_out = plan_detail::BuildJoinOutputSchema(
+      lsc, Schema("", std::move(renamed)), kind);
   Cols rphys;
   for (const CN& col : eq.rcols) {
     rphys.push_back(to_phys(col));
@@ -5849,11 +5854,19 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
       lranges = FindLookupRanges(all_conj, lsc, rsc, CN(rrel, kp.name), kp);
     }
     const bool pt = lranges.empty() && plen == idx.sc_.key_.size();
-    auto irows = (pt && idx.IsUnique() && equi_rows)
-                     ? std::optional(std::min(*equi_rows, RowEstimate(l_rows)))
-                     : equi_rows;
+    std::optional<JoinCardEstimate> non_inner_jce;
+    if (kind != JK::kInner) {
+      non_inner_jce = EstimateJoinOutput(kind, left, right, eq.pairs, nullptr,
+                                         nullptr, &ctx, &memo);
+    }
+    auto irows =
+        non_inner_jce.has_value()
+            ? std::optional<size_t>(non_inner_jce->out_rows)
+            : ((pt && idx.IsUnique() && equi_rows)
+                   ? std::optional(std::min(*equi_rows, RowEstimate(l_rows)))
+                   : equi_rows);
     auto join = make_shared<ProductPlan>(lchild, eq.lcols, *rtbl, idx, rphys,
-                                         *rst, decl_out, irows);
+                                         *rst, decl_out, irows, kind);
     size_t adopted_count = 0;
     for (const auto& r : lranges) {
       if (join->SetLookupRange(plen, r.left_col, r.right_phys, r.op)) {
@@ -5868,8 +5881,39 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
         lres.push_back(conj);
       }
     }
-    Plan lp = lres.empty() ? Plan(std::move(join))
-                           : WrapSel(std::move(join), CombineConjuncts(lres));
+    if (kind != JK::kInner) {
+      if (rg::any_of(lres, ExpressionContainsQuery)) {
+        continue;
+      }
+      if (!lres.empty()) {
+        bool collides = false;
+        for (size_t ci = 0; ci < phys.ColumnCount(); ++ci) {
+          if (lsc.Offset(phys.GetColumn(ci).Name()) >= 0) {
+            collides = true;
+            break;
+          }
+        }
+        if (collides) {
+          continue;
+        }
+        Exprs rewritten_lres;
+        rewritten_lres.reserve(lres.size());
+        for (const Expr& conj : lres) {
+          rewritten_lres.push_back(RewriteQualifiers(conj, rrel, phys.Name()));
+        }
+        join->SetJoinNotes({}, CombineConjuncts(rewritten_lres));
+      }
+      non_inner_jce =
+          EstimateJoinOutput(kind, left, right, eq.pairs, CombineOrNull(lres),
+                             nullptr, &ctx, &memo);
+      join->ApplyJoinCardinality(
+          non_inner_jce->out_rows, non_inner_jce->unmatched_left,
+          non_inner_jce->unmatched_right, non_inner_jce->left_unique,
+          non_inner_jce->right_unique);
+    }
+    Plan lp = (kind != JK::kInner || lres.empty())
+                  ? Plan(std::move(join))
+                  : WrapSel(std::move(join), CombineConjuncts(lres));
     const double pfac = DeliversProbeOrder(left.plan, probe->left_columns)
                             ? kOrderedLookupProbeFactor
                             : 1.0;
@@ -5879,7 +5923,8 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
     const bool has_stats = rst->Rows() > 0;
     const double doms = std::max(1.0, rst->EstimateDistinctRows(pslots));
     const double base_per =
-        (pt && idx.StoresSingleValue())
+        ((pt && idx.StoresSingleValue()) ||
+         ((kind == JK::kSemi || kind == JK::kAnti) && lres.empty()))
             ? 1.0
             : (has_stats ? std::max(1.0, ToD(rst->Rows()) / doms) : 16.0);
     const double heap_fetch = CalibratedHeapFetchCost(ctx, rtbl->GetSchema());
@@ -6445,7 +6490,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
   }
   if (index_eligible && !any_ns) {
     AddIndexJoinAlts(memo, rgrp, pred, left, right, lchild, eq, lpushed,
-                     rpushed, equi_est, equi_rows, ctx, &out);
+                     rpushed, equi_est, equi_rows, ctx, &out, kind);
   }
   return out;
 }
@@ -9140,13 +9185,44 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
               return {};
           }
         });
-    addj("index_join", d::Join(), [is_mark_or_single](const RA& a) {
-      if (is_mark_or_single(a.le)) {
-        return Alts{};
-      }
-      return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
-                              a.ch[1], a.ctx, false, true, false, JK::kInner);
-    });
+    addj_ops(
+        "index_join", {LO::kJoin, LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin},
+        [is_mark_or_single, outer_kind](const RA& a) -> Alts {
+          if (a.req.require_row_position) {
+            return {};
+          }
+          switch (a.le.operation) {
+            case LO::kJoin:
+              if (is_mark_or_single(a.le)) {
+                return {};
+              }
+              return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
+                                      a.ch[0], a.ch[1], a.ctx, false, true,
+                                      false, JK::kInner);
+            case LO::kOuterJoin: {
+              const JK ok = outer_kind(a.le);
+              if (ok != JK::kLeftOuter) {
+                return {};
+              }
+              return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
+                                      a.ch[0], a.ch[1], a.ctx, false, true,
+                                      false, ok, true);
+            }
+            case LO::kSemiJoin:
+              return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
+                                      a.ch[0], a.ch[1], a.ctx, false, true,
+                                      false, JK::kSemi, true);
+            case LO::kAntiJoin:
+              if (a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)) {
+                return {};
+              }
+              return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
+                                      a.ch[0], a.ch[1], a.ctx, false, true,
+                                      false, JK::kAnti, true);
+            default:
+              return {};
+          }
+        });
     addj("late_materialization_join", d::Join(),
          [is_mark_or_single](const RA& a) {
            if (is_mark_or_single(a.le)) {

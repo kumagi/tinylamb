@@ -9231,4 +9231,69 @@ TEST_F(SqlEngineExtraTest, SortedSetOpSqlE2eMatchesExactRows) {
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest, LookupJoinLeftSemiAntiSqlE2eMatchesExactRows) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE lj_l (id INT64 PRIMARY KEY, k INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE lj_r (id INT64 PRIMARY KEY, k INT64, w INT64)");
+  RunSql(engine_.get(), context_.get(), "CREATE INDEX idx_lj_r_k ON lj_r (k)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO lj_l VALUES (1, NULL, 10), (2, 1, 5), (3, 2, 10), "
+         "(4, 3, 20), (5, 4, 30)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO lj_r VALUES (1, NULL, 1), (2, 1, 20), (3, 2, 5), "
+         "(4, 2, 15), (5, 4, 10)");
+  RunSql(engine_.get(), context_.get(), "ANALYZE TABLE lj_l");
+  RunSql(engine_.get(), context_.get(), "ANALYZE TABLE lj_r");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_.reset();
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  auto run_all = [&](const std::string& sql) {
+    auto res = engine_->Execute(ro, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << " -> " << res.GetStatus();
+    std::vector<Row> rows;
+    if (res.HasValue()) {
+      Row r;
+      while (res.Value().Next(&r)) {
+        rows.push_back(std::move(r));
+        r = Row();
+      }
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    return rows;
+  };
+  // Matching pairs for ON l.k = r.k AND l.v > r.w:
+  // (1,NULL,10): unmatched
+  // (2,1,5): r(1,20) fails 5 > 20 -> unmatched
+  // (3,2,10): r(2,5) matches, r(2,15) fails -> 1 match
+  // (4,3,20): unmatched
+  // (5,4,30): r(4,10) matches -> 1 match
+  const auto left_rows = run_all(
+      "SELECT l.id, r.w FROM lj_l l LEFT JOIN lj_r r "
+      "ON l.k = r.k AND l.v > r.w ORDER BY l.id");
+  ASSERT_EQ(left_rows.size(), 5U);
+  EXPECT_TRUE(left_rows[0][1].IsNull());
+  EXPECT_TRUE(left_rows[1][1].IsNull());
+  EXPECT_EQ(left_rows[2][1].value.int_value, 5);
+  EXPECT_TRUE(left_rows[3][1].IsNull());
+  EXPECT_EQ(left_rows[4][1].value.int_value, 10);
+
+  const auto semi_rows = run_all(
+      "SELECT l.id FROM lj_l l WHERE EXISTS ("
+      "SELECT 1 FROM lj_r r WHERE l.k = r.k AND l.v > r.w) ORDER BY l.id");
+  ASSERT_EQ(semi_rows.size(), 2U);
+  EXPECT_EQ(semi_rows[0][0].value.int_value, 3);
+  EXPECT_EQ(semi_rows[1][0].value.int_value, 5);
+
+  const auto anti_rows = run_all(
+      "SELECT l.id FROM lj_l l WHERE NOT EXISTS ("
+      "SELECT 1 FROM lj_r r WHERE l.k = r.k AND l.v > r.w) ORDER BY l.id");
+  ASSERT_EQ(anti_rows.size(), 3U);
+  EXPECT_EQ(anti_rows[0][0].value.int_value, 1);
+  EXPECT_EQ(anti_rows[1][0].value.int_value, 2);
+  EXPECT_EQ(anti_rows[2][0].value.int_value, 4);
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
