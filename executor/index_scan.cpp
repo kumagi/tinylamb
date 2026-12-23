@@ -413,6 +413,8 @@ bool IndexScan::AdvanceSkipScanPrefix() {
       IndexSchema::EncodeKeyValue(v0, index_.sc_.KeyCollation(0));
   next_pfx.push_back(static_cast<char>(0xFF));
   if (skip_last_prefix_key_.has_value() && *skip_last_prefix_key_ >= next_pfx) {
+    FailWith(
+        StatusError(StatusCode::kCorrupt, "skip scan prefix did not advance"));
     skip_next_prefix_begin_.reset();
     iter_.reset();
     return false;
