@@ -2218,7 +2218,7 @@ Status BuildDictCodeJoinIndex(PipelineContext* ctx, OocHashJoinContext& jc,
     return Status::kSuccess;
   }
 
-  auto read_build_key = [&](size_t bi, bool* is_null,
+  auto read_build_key = [&](size_t bi, bool* is_null, StringSlice* slice_buf,
                             std::string_view* sv_out) -> bool {
     *is_null = false;
     if (use_tuples) {
@@ -2227,9 +2227,11 @@ Status BuildDictCodeJoinIndex(PipelineContext* ctx, OocHashJoinContext& jc,
         *is_null = true;
         return true;
       }
-      StringSlice slice;
-      std::memcpy(&slice, ptr + bl->OffsetAt(bcol), sizeof(slice));
-      *sv_out = slice.View();
+      // Copy into caller-owned `slice_buf` so inlined slices (<= 12 bytes)
+      // remain valid after returning `sv_out`, while keeping unaligned access
+      // free of UB.
+      std::memcpy(slice_buf, ptr + bl->OffsetAt(bcol), sizeof(*slice_buf));
+      *sv_out = slice_buf->View();
       return true;
     }
     const Row& row = jc.build_rows[bi];
@@ -2353,8 +2355,9 @@ Status BuildDictCodeJoinIndex(PipelineContext* ctx, OocHashJoinContext& jc,
             }
           }
           bool is_null = false;
+          StringSlice slice_buf{};
           std::string_view sv;
-          if (!read_build_key(bi, &is_null, &sv)) {
+          if (!read_build_key(bi, &is_null, &slice_buf, &sv)) {
             return Status::kInvalidArgument;
           }
           if (is_null) {
