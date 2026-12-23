@@ -4537,6 +4537,52 @@ bool ExprAllPureNoThrow(const Expr& e, const Schema& sc) {
   return eff.is_deterministic && !eff.has_param_slot && !eff.may_throw;
 }
 
+bool ExprHasOrNoSubquery(const Expr& e) {  // NOLINT(misc-no-recursion)
+  if (!e || e->Type() == TT::kQueryExp) {
+    return false;
+  }
+  if (IsBin(e, BO::kOr)) {
+    return true;
+  }
+  return rg::any_of(ExpressionChildren(e), ExprHasOrNoSubquery);
+}
+
+ExpressionRuleSet BuildFactorOrRuleSet(const ExpressionRuleSet& base) {
+  ExpressionRuleSet out;
+  for (const ExpressionRule& r : base.Rules()) {
+    if (r.Name() == "factor_or_common_and") {
+      out.Add(r);
+      break;
+    }
+  }
+  return out;
+}
+
+void FactorDisjunctivePredicatesInTree(
+    normalize::LogicalNode* node,  // NOLINT(misc-no-recursion)
+    const ExpressionRewriter& rw) {
+  if (!node || node->sample_barrier) {
+    return;
+  }
+  if (node->expr.operation == Op::kSelection && node->expr.predicate &&
+      *node->expr.predicate && ExprHasOrNoSubquery(*node->expr.predicate)) {
+    auto rw_or =
+        rw.TryRewrite(*node->expr.predicate, RewriteContext::kPredicate);
+    if (rw_or.HasValue() && rw_or.Value() != nullptr) {
+      node->expr.predicate = rw_or.MoveValue();
+    }
+  }
+  if (node->scan_filter && ExprHasOrNoSubquery(node->scan_filter)) {
+    auto rw_or = rw.TryRewrite(node->scan_filter, RewriteContext::kPredicate);
+    if (rw_or.HasValue() && rw_or.Value() != nullptr) {
+      node->scan_filter = rw_or.MoveValue();
+    }
+  }
+  for (auto& kid : node->kids) {
+    FactorDisjunctivePredicatesInTree(kid.get(), rw);
+  }
+}
+
 StatusOr<size_t>
 FoldCheckConstraintContradictions(  // NOLINT(misc-no-recursion)
     std::unique_ptr<normalize::LogicalNode>* node_ptr,
@@ -6403,6 +6449,16 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
   query.tree.allow_strengthen_base_scans =
       query.allow_strengthen_base_scans && !has_samples;
 
+  if (search_sc.ColumnCount() > 0 &&
+      opts.expression_rules.Contains("factor_or_common_and")) {
+    const ExpressionRuleSet factor_rules =
+        BuildFactorOrRuleSet(opts.expression_rules);
+    if (!factor_rules.Rules().empty()) {
+      ExpressionRewriter factor_rw(factor_rules);
+      factor_rw.set_schema(&search_sc, /*trust_not_null=*/false);
+      FactorDisjunctivePredicatesInTree(query.tree.root.get(), factor_rw);
+    }
+  }
   std::vector<normalize::PassStats> rbo_stats;
   {
     Opt<ScopedActiveRewriteSchema> rbo_schema_guard;

@@ -8801,4 +8801,111 @@ TEST_F(OptimizerTest, ConditionalAndCyclicLpBoundTightensJoinEstimate) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST_F(OptimizerTest, OptimizeLogicalFactorsCommonAndFromOrWithSchema) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, t,
+        rs_->CreateTable(
+            setup,
+            Schema("fac_item", {Column("i_manufact", ValueType::kVarChar),
+                                Column("i_cat", ValueType::kInt64),
+                                Column("i_size", ValueType::kInt64)})));
+    for (int64_t i = 0; i < 40; ++i) {
+      ASSERT_SUCCESS(
+          t.Insert(setup.txn_, Row({Value("m" + std::to_string(i % 8)),
+                                    Value(i % 2), Value(i % 3)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "fac_item"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  auto make_query = []() {
+    auto eq = [](Expression a, Expression b) {
+      return BinaryExpressionExp(std::move(a), BinaryOperation::kEquals,
+                                 std::move(b));
+    };
+    auto land = [](Expression a, Expression b) {
+      return BinaryExpressionExp(std::move(a), BinaryOperation::kAnd,
+                                 std::move(b));
+    };
+    auto lor = [](Expression a, Expression b) {
+      return BinaryExpressionExp(std::move(a), BinaryOperation::kOr,
+                                 std::move(b));
+    };
+    auto make_scan = [](std::string rel) {
+      return normalize::MakeLogicalNode(
+          cascades::LogicalExpression{.operation =
+                                          cascades::LogicalOperator::kScan},
+          {}, {std::move(rel)});
+    };
+    Expression m_eq = eq(ColumnValueExp(ColumnName("i2", "i_manufact")),
+                         ColumnValueExp(ColumnName("i1", "i_manufact")));
+    Expression pred =
+        lor(land(m_eq, eq(ColumnValueExp(ColumnName("i2", "i_cat")),
+                          ConstantValueExp(Value(int64_t{0})))),
+            land(m_eq, eq(ColumnValueExp(ColumnName("i2", "i_size")),
+                          ConstantValueExp(Value(int64_t{1})))));
+    auto sel = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = std::move(pred)},
+        make_scan("i2"));
+    auto agg = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kAggregation,
+            .target_list = {NamedExpression(
+                "cnt",
+                AggregateExpressionExp(AggregationType::kCount,
+                                       ConstantValueExp(Value(int64_t{1}))))}},
+        std::move(sel));
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {
+                NamedExpression("sq", ColumnValueExp(ColumnName("", "cnt")))}},
+        std::move(agg));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> akids;
+    akids.push_back(make_scan("i1"));
+    akids.push_back(std::move(proj));
+    auto apply = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kApply,
+            .join_type = static_cast<uint8_t>(JoinKind::kSingle)},
+        std::move(akids), {"i1", "i2"});
+    LogicalQuery lq;
+    lq.tree.root = std::move(apply);
+    lq.base_tables = {{"i1", "fac_item"}, {"i2", "fac_item"}};
+    return lq;
+  };
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, factored,
+                        Optimizer::OptimizeLogical(make_query(), ctx));
+  std::ostringstream factored_dump;
+  factored.plan->Dump(factored_dump, 0);
+  EXPECT_NE(factored_dump.str().find("i2.i_manufact"), std::string::npos)
+      << factored_dump.str();
+  EXPECT_EQ(factored_dump.str().find("$djoin_"), std::string::npos)
+      << factored_dump.str();
+  EXPECT_EQ(factored_dump.str().find("BatchNestedLoopJoin"), std::string::npos)
+      << factored_dump.str();
+
+  OptimizerOptions no_factor = OptimizerOptions::Default();
+  no_factor.expression_rules.Remove("factor_or_common_and");
+  ASSIGN_OR_ASSERT_FAIL(
+      LogicalOptimizeResult, unfactored,
+      Optimizer::OptimizeLogical(make_query(), ctx, no_factor));
+  std::ostringstream unfactored_dump;
+  unfactored.plan->Dump(unfactored_dump, 0);
+  EXPECT_NE(unfactored_dump.str().find("$djoin_"), std::string::npos)
+      << unfactored_dump.str();
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb
