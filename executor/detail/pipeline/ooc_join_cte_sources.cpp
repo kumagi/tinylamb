@@ -1935,7 +1935,7 @@ StatusOr<bool> OocBandJoinSource::NextTile(PipelineContext* ctx,
     }
     return EmitMatchedPair(kind_, &out_b, cur_left_row_, cur_left_pos_, rr,
                            &cur_left_matched_, &cur_left_matches_,
-                           "BandJoin single join matched more than once");
+                           "BandJoin single join matched more than one row");
   };
   while (out_b.Size() < out_b.Cap()) {
     if (flushing_right_outer_) {
@@ -3021,7 +3021,7 @@ StatusOr<bool> OocIEJoinSource::NextTile(PipelineContext* ctx, TileArena& arena,
             if (kind_ == JoinKind::kSingle &&
                 cur_left_idx_ / 64 < left_matched_bits_.size() &&
                 GetBit(left_matched_bits_, cur_left_idx_)) {
-              return InvalidArg("IEJoin single join matched more than once");
+              return InvalidArg("IEJoin single join matched more than one row");
             }
             RETURN_IF_FAIL(EnsureLeftMatchedBit(cur_left_idx_));
             SetBit(&left_matched_bits_, cur_left_idx_);
@@ -3034,7 +3034,7 @@ StatusOr<bool> OocIEJoinSource::NextTile(PipelineContext* ctx, TileArena& arena,
               bool, sc,
               EmitMatchedPair(kind_, &out_b, cur_left_row_, RowPosition{}, rr,
                               &cur_left_matched_, &cur_left_matches_,
-                              "IEJoin single join matched more than once"));
+                              "IEJoin single join matched more than one row"));
           if (sc) {
             cur_short_circuited_ = true;
           }
@@ -3055,7 +3055,7 @@ StatusOr<bool> OocIEJoinSource::NextTile(PipelineContext* ctx, TileArena& arena,
             if (kind_ == JoinKind::kSingle &&
                 cur_left_idx_ / 64 < left_matched_bits_.size() &&
                 GetBit(left_matched_bits_, cur_left_idx_)) {
-              return InvalidArg("IEJoin single join matched more than once");
+              return InvalidArg("IEJoin single join matched more than one row");
             }
             RETURN_IF_FAIL(EnsureLeftMatchedBit(cur_left_idx_));
             SetBit(&left_matched_bits_, cur_left_idx_);
@@ -3064,7 +3064,7 @@ StatusOr<bool> OocIEJoinSource::NextTile(PipelineContext* ctx, TileArena& arena,
               bool, sc,
               EmitMatchedPair(kind_, &out_b, cur_left_row_, RowPosition{}, er,
                               &cur_left_matched_, &cur_left_matches_,
-                              "IEJoin single join matched more than once"));
+                              "IEJoin single join matched more than one row"));
           if (sc) {
             cur_short_circuited_ = true;
           }
@@ -3186,7 +3186,7 @@ StatusOr<bool> OocIEJoinSource::NextTile(PipelineContext* ctx, TileArena& arena,
             bool, sc,
             EmitMatchedPair(kind_, &out_b, cur_err_left_row_, RowPosition{}, rr,
                             &cur_err_left_matched_, &cur_err_left_matches_,
-                            "IEJoin single join matched more than once"));
+                            "IEJoin single join matched more than one row"));
         if (sc) {
           has_cur_err_left_ = false;
         }
@@ -3760,7 +3760,7 @@ StatusOr<bool> OocCrossJoinProbeSource::NextTile(PipelineContext* ctx,
       return Status::kSuccess;
     }
     if (kind == JoinKind::kSingle && ++le.matches > 1) {
-      return InvalidArg("single join matched more than once");
+      return InvalidArg("single join matched more than one row");
     }
     le.matched = true;
     if (right_outer) {
@@ -4303,7 +4303,7 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTile(PipelineContext* ctx,
       return EmitMatchedPair(cross_ctx_->kind, &out_b, cur_left_row_,
                              cur_left_pos_, rr, &cur_left_matched_,
                              &cur_left_matches_,
-                             "single join matched more than once");
+                             "single join matched more than one row");
     }
     std::optional<bool> match;
     bool replay = false;
@@ -4337,7 +4337,7 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTile(PipelineContext* ctx,
     return EmitMatchedPair(cross_ctx_->kind, &out_b, cur_left_row_,
                            cur_left_pos_, rr, &cur_left_matched_,
                            &cur_left_matches_,
-                           "single join matched more than once");
+                           "single join matched more than one row");
   };
   while (out_b.Size() < out_b.Cap()) {
     RETURN_IF_FAIL(CheckOocCancel(ctx));

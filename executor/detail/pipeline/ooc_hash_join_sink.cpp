@@ -1155,7 +1155,7 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
         (state->matched_any ||
          (chunked_skew_mode && TestBit(probe_matched_bits, state->gidx)))) {
       return StatusError(StatusCode::kInvalidArgument,
-                         "HashJoin single join matched more than once");
+                         "HashJoin single join matched more than one row");
     }
     state->matched_any = true;
     if (build_matched != nullptr && !build_matched->empty()) {
