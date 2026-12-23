@@ -2481,11 +2481,13 @@ TEST(StageOptTest, U4aSingleExplicitOutputAndNaryBuiltinsAndHeapFallback) {
   EXPECT_TRUE(concat_ok);
   EXPECT_TRUE(greatest_ok);
   EXPECT_TRUE(least_ok);
-  EXPECT_FALSE(greatest4.IsInlineBuiltin(4));
-  EXPECT_FALSE(least4.IsInlineBuiltin(4));
-  EXPECT_FALSE(JitInt64Kernels::CompileStage(concat4).has_value());
-  EXPECT_FALSE(JitInt64Kernels::CompileStage(greatest4).has_value());
-  EXPECT_FALSE(JitInt64Kernels::CompileStage(least4).has_value());
+  EXPECT_TRUE(greatest4.IsInlineBuiltin(4));
+  EXPECT_TRUE(least4.IsInlineBuiltin(4));
+  if (JitInt64Kernels::Available()) {
+    EXPECT_TRUE(JitInt64Kernels::CompileStage(concat4).has_value());
+    EXPECT_TRUE(JitInt64Kernels::CompileStage(greatest4).has_value());
+    EXPECT_TRUE(JitInt64Kernels::CompileStage(least4).has_value());
+  }
   EXPECT_TRUE(big_ok);
   EXPECT_TRUE(derived_ok);
   EXPECT_FALSE(dead_slice_ok);

@@ -3971,7 +3971,7 @@ bool CanEmitSimdProgram(const LambScalar& program,
              b == SF::kCeiling || b == SF::kTrunc || b == SF::kTruncate) &&
             inst.arity == 1;
         const bool ok_minmax =
-            (b == SF::kGreatest || b == SF::kLeast) && inst.arity == 2;
+            (b == SF::kGreatest || b == SF::kLeast) && inst.arity >= 1;
         const bool ok_date_part =
             inst.arity == 1 &&
             ((IsIntegerDatePart(b) &&
@@ -4490,10 +4490,10 @@ OptK JitInt64Kernels::Impl::Compile(
   auto has_unsupported_variadic = [](const LambScalar& p) noexcept {
     for (const auto& inst : p.code) {
       if (inst.kind != LambScalar::Kind::kCallBuiltin) continue;
-      if (inst.arity > 3) return true;
-      if (inst.arity == 3 && (inst.builtin == ScalarFunctionId::kConcat ||
-                              inst.builtin == ScalarFunctionId::kGreatest ||
-                              inst.builtin == ScalarFunctionId::kLeast)) {
+      if (inst.arity <= 3) continue;
+      if (inst.builtin != ScalarFunctionId::kConcat &&
+          inst.builtin != ScalarFunctionId::kGreatest &&
+          inst.builtin != ScalarFunctionId::kLeast) {
         return true;
       }
     }
@@ -6443,6 +6443,39 @@ TinylambConcat3(LambStageArena* arena, uint32_t flags, const void* a,
         StageTextView(c, flags & 4U),
     };
     const StringSlice* out = arena->ConcatMany(parts);
+    if (!out) {
+      const auto& status = arena->GetStatus();
+      if (!MustAbortEvaluation(status) &&
+          status.GetCode() != StatusCode::kCorrupt)
+        return {nullptr, 1};
+      return {nullptr, 2};
+    }
+    return {out, 0};
+  } catch (const std::bad_alloc&) {
+    arena->RecordFailure(StatusCode::kMemoryLimitExceeded);
+    return {nullptr, 2};
+  } catch (...) {
+    return {nullptr, 2};
+  }
+}
+
+// E12: N-ary CONCAT (arity >= 4) with single-pass length sum + 1 arena alloc +
+// direct writes via LambStageArena::ConcatMany (preserving kTooBigData).
+extern "C" TINYLAMB_JIT_HELPER_CC JitPtrResult
+TinylambConcatN(LambStageArena* arena, uint32_t arity, const uint8_t* lit_flags,
+                const void* const* ptrs) noexcept {
+  try {
+    std::array<std::string_view, 16> small_parts;
+    std::vector<std::string_view> big_parts;
+    std::string_view* dst = small_parts.data();
+    if (arity > small_parts.size()) {
+      big_parts.resize(arity);
+      dst = big_parts.data();
+    }
+    for (uint32_t i = 0; i < arity; ++i) {
+      dst[i] = StageTextView(ptrs[i], lit_flags[i] != 0U);
+    }
+    const StringSlice* out = arena->ConcatMany({dst, arity});
     if (!out) {
       const auto& status = arena->GetStatus();
       if (!MustAbortEvaluation(status) &&
@@ -10078,6 +10111,91 @@ void CodegenBuilder::EmitStage(
                      absent3};
             break;
           }
+          // E12: direct N-ary CONCAT (arity >= 3) via TinylambConcat3 (0
+          // allocas) or TinylambConcatN (single entry-block ptr array).
+          if (inst.builtin == ScalarFunctionId::kConcat && inst.arity >= 3) {
+            Val* miss_n = arg.value.is_null;
+            Val* fail_n = arg.failed;
+            for (uint8_t k = 1; k < inst.arity; ++k) {
+              const auto& ak = values[program.CallArg(id, k)];
+              miss_n = u.Or(miss_n, ak.value.is_null);
+              fail_n = u.Or(fail_n, ak.failed);
+            }
+            auto* act_n = call_active(miss_n, fail_n);
+            mark_arena_dirty(act_n);
+            auto* res_n = u.IfElse(
+                act_n, "concat_n",
+                [&]() -> Val* {
+                  if (inst.arity == 3) {
+                    const unsigned flags3 = (raw_literal(inst.lhs) ? 1U : 0U) |
+                                            (raw_literal(arg1_id) ? 2U : 0U) |
+                                            (raw_literal(arg2_id) ? 4U : 0U);
+                    auto* callee = u.DeclareHelper(
+                        "TinylambConcat3", ptr_res_ty,
+                        {u.ptr, u.i32, u.ptr, u.ptr, u.ptr}, arena_alloc_mem,
+                        {2, 3, 4}, {0}, false, true);
+                    auto* call = u.b.CreateCall(
+                        callee, {arena_val, u.I32(flags3), arg.value.bits,
+                                 values[arg1_id].value.bits,
+                                 values[arg2_id].value.bits});
+                    TagAlias(call, nullptr, all_out_md);
+                    return call;
+                  }
+                  vector<uint8_t> lf(inst.arity, 0U);
+                  for (uint8_t k = 0; k < inst.arity; ++k) {
+                    lf[k] = raw_literal(program.CallArg(id, k)) ? 1U : 0U;
+                  }
+                  auto* lf_init = llvm::ConstantDataArray::get(*u.ctx, lf);
+                  auto* lf_gv = new llvm::GlobalVariable(
+                      *fn->getParent(), lf_init->getType(), /*isConstant=*/true,
+                      llvm::GlobalValue::PrivateLinkage, lf_init,
+                      "lamb.concat.lf");
+                  lf_gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+                  auto* arr_ty = llvm::ArrayType::get(u.ptr, inst.arity);
+                  llvm::IRBuilder<> eb(&fn->getEntryBlock(),
+                                       fn->getEntryBlock().begin());
+                  auto* ptr_buf = eb.CreateAlloca(arr_ty);
+                  ptr_buf->setAlignment(llvm::Align(alignof(void*)));
+                  for (uint8_t k = 0; k < inst.arity; ++k) {
+                    const uint32_t aid = program.CallArg(id, k);
+                    u.StoreAt(u.ptr, values[aid].value.bits, ptr_buf, u.I64(k),
+                              alignof(void*), /*inbounds=*/true);
+                  }
+                  auto* callee = u.DeclareHelper("TinylambConcatN", ptr_res_ty,
+                                                 {u.ptr, u.i32, u.ptr, u.ptr},
+                                                 arena_alloc_mem, {2, 3},
+                                                 {0, 2, 3}, false, true);
+                  auto* call = u.b.CreateCall(
+                      callee, {arena_val, u.I32(inst.arity), lf_gv, ptr_buf});
+                  TagAlias(call, nullptr, all_out_md);
+                  return call;
+                },
+                [&] { return ptr_res_const(3); });
+            auto* code_n = u.b.CreateExtractValue(res_n, 1);
+            runtime_failure = u.Or(runtime_failure, u.Eq(code_n, u.I64(2)));
+            failed = u.Or(fail_n, u.Eq(code_n, u.I64(1)));
+            auto* absent_n = u.Ne(code_n, u.I64(0));
+            value = {
+                u.Sel(absent_n, null_ptr, u.b.CreateExtractValue(res_n, 0)),
+                absent_n};
+            break;
+          }
+          if (inst.builtin == ScalarFunctionId::kGreatest ||
+              inst.builtin == ScalarFunctionId::kLeast) {
+            const bool flt_mm = inst.type == ValueType::kDouble;
+            Val* mm_fail = arg.failed;
+            SsaLane acc = *EmitNumericBuiltin(u, inst.builtin, arg.value,
+                                              nullptr, flt_mm, &failed);
+            for (uint8_t k = 1; k < inst.arity; ++k) {
+              const auto& rk = values[program.CallArg(id, k)];
+              mm_fail = u.Or(mm_fail, rk.failed);
+              acc = *EmitNumericBuiltin(u, inst.builtin, acc, &rk.value, flt_mm,
+                                        &failed);
+            }
+            value = acc;
+            failed = mm_fail;
+            break;
+          }
           auto* missing_arg = arg.value.is_null;
           auto* child_failed = arg.failed;
           if (inst.arity >= 2) {
@@ -13426,22 +13544,33 @@ void CodegenBuilder::EmitStage(
               }
             } else if (inst.builtin == SF::kGreatest ||
                        inst.builtin == SF::kLeast) {
-              Val* en = u.b.CreateOr(a.value.is_null, b->value.is_null);
               const bool is_gt = inst.builtin == SF::kGreatest;
+              Val* en = a.value.is_null;
               if (!flt_ty) {
-                Val* take = is_gt ? u.b.CreateICmpSGT(b->value.v, a.value.v)
-                                  : u.b.CreateICmpSLT(b->value.v, a.value.v);
-                value = {u.b.CreateSelect(take, b->value.v, a.value.v), en,
-                         false};
+                Val* acc = a.value.v;
+                for (uint8_t k = 1; k < inst.arity; ++k) {
+                  const auto& rk = vals[program.CallArg(id, k)];
+                  if (k >= 2) child_f = u.b.CreateOr(child_f, rk.failed);
+                  en = u.b.CreateOr(en, rk.value.is_null);
+                  Val* take = is_gt ? u.b.CreateICmpSGT(rk.value.v, acc)
+                                    : u.b.CreateICmpSLT(rk.value.v, acc);
+                  acc = u.b.CreateSelect(take, rk.value.v, acc);
+                }
+                value = {acc, en, false};
               } else {
-                Val* lf = to_vf64(a.value);
-                Val* rf = to_vf64(b->value);
-                Val* take = is_gt ? u.b.CreateFCmpOGT(rf, lf)
-                                  : u.b.CreateFCmpOLT(rf, lf);
-                Val* chosen = u.b.CreateSelect(take, rf, lf);
-                value = {
-                    u.b.CreateSelect(u.b.CreateFCmpUNO(lf, rf), vf_nan, chosen),
-                    en, true};
+                Val* acc = to_vf64(a.value);
+                Val* any_nan = is_nan_f(acc);
+                for (uint8_t k = 1; k < inst.arity; ++k) {
+                  const auto& rk = vals[program.CallArg(id, k)];
+                  if (k >= 2) child_f = u.b.CreateOr(child_f, rk.failed);
+                  en = u.b.CreateOr(en, rk.value.is_null);
+                  Val* rf = to_vf64(rk.value);
+                  any_nan = u.b.CreateOr(any_nan, is_nan_f(rf));
+                  Val* take = is_gt ? u.b.CreateFCmpOGT(rf, acc)
+                                    : u.b.CreateFCmpOLT(rf, acc);
+                  acc = u.b.CreateSelect(take, rf, acc);
+                }
+                value = {u.b.CreateSelect(any_nan, vf_nan, acc), en, true};
               }
             } else if (inst.builtin == SF::kRound ||
                        inst.builtin == SF::kTrunc ||
@@ -18249,6 +18378,7 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambFinishLane", &TinylambFinishLane);
   add("TinylambTextResult", &TinylambTextResult);
   add("TinylambConcat3", &TinylambConcat3);
+  add("TinylambConcatN", &TinylambConcatN);
   add("TinylambCompareText", &TinylambCompareText);
   add("TinylambCastScalarText", &TinylambCastScalarText);
   add("TinylambReadNumericLeaf", &TinylambReadNumericLeaf);

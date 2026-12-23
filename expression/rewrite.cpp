@@ -492,63 +492,365 @@ bool JsonNestingExceedsDepth(SV text, int max_depth) {
   return false;
 }
 
+// Single-pass RFC 8259 validating JSONPath extractor (E11/E13): validates the
+// entire JSON document to EOF with bounded depth (256, matching
+// json_text::Validator) while capturing the exact target value span without
+// allocating JVal nodes for skipped sibling subtrees.
+class StreamingJsonPathMatcher {
+ public:
+  using Kind = json_doc::JVal::Type;
+
+  StreamingJsonPathMatcher(SV text, std::span<const json_doc::PathSegment> segs)
+      : text_(text), segs_(segs) {}
+
+  [[nodiscard]] bool Run() {
+    if (!IsValidUtf8Text(text_)) {
+      return false;
+    }
+    pos_ = 0;
+    depth_ = 0;
+    found_ = false;
+    target_has_escape_ = false;
+    SkipSpace();
+    if (!ParseValue(/*active=*/true, /*seg_idx=*/0)) {
+      return false;
+    }
+    SkipSpace();
+    return pos_ == text_.size();
+  }
+
+  [[nodiscard]] bool Found() const noexcept { return found_; }
+  [[nodiscard]] Kind TargetKind() const noexcept { return target_kind_; }
+  [[nodiscard]] SV TargetSpan() const noexcept { return target_span_; }
+  [[nodiscard]] bool TargetHasEscape() const noexcept {
+    return target_has_escape_;
+  }
+
+ private:
+  static constexpr int kMaxDepth = 256;
+
+  void SkipSpace() noexcept {
+    while (pos_ < text_.size() && json_text::IsJsonSpace(text_[pos_])) {
+      ++pos_;
+    }
+  }
+
+  [[nodiscard]] bool Take(char c) noexcept {
+    if (pos_ < text_.size() && text_[pos_] == c) {
+      ++pos_;
+      return true;
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool Literal(SV word) noexcept {
+    if (text_.substr(pos_, word.size()) != word) {
+      return false;
+    }
+    pos_ += word.size();
+    return true;
+  }
+
+  [[nodiscard]] bool ConsumeHex4(uint32_t* out) noexcept {
+    SV tail = text_.substr(pos_);
+    if (!json_text::ConsumeHex(tail, 4, out)) {
+      return false;
+    }
+    pos_ += 4;
+    return true;
+  }
+
+  [[nodiscard]] bool ConsumeDigits() noexcept {
+    const size_t start = pos_;
+    while (pos_ < text_.size() &&
+           std::isdigit(static_cast<unsigned char>(text_[pos_])) != 0) {
+      ++pos_;
+    }
+    return pos_ > start;
+  }
+
+  [[nodiscard]] bool ParseString(bool* has_escape = nullptr) noexcept {
+    bool esc_seen = false;
+    ++pos_;  // opening quote
+    while (pos_ < text_.size()) {
+      const char c = text_[pos_];
+      if (c == '"') {
+        ++pos_;
+        if (has_escape != nullptr) {
+          *has_escape = esc_seen;
+        }
+        return true;
+      }
+      if (static_cast<unsigned char>(c) < 0x20) {
+        return false;
+      }
+      if (c != '\\') {
+        ++pos_;
+        continue;
+      }
+      esc_seen = true;
+      if (++pos_ >= text_.size()) {
+        return false;
+      }
+      const char esc = text_[pos_++];
+      if (SV("\"\\/bfnrt").find(esc) != SV::npos) {
+        continue;
+      }
+      if (esc != 'u') {
+        return false;
+      }
+      uint32_t code = 0;
+      if (!ConsumeHex4(&code)) {
+        return false;
+      }
+      if (code >= 0xD800 && code <= 0xDBFF) {
+        uint32_t low = 0;
+        if (!Literal("\\u") || !ConsumeHex4(&low) || low < 0xDC00 ||
+            low > 0xDFFF) {
+          return false;
+        }
+      } else if (code >= 0xDC00 && code <= 0xDFFF) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool ParseNumber() noexcept {
+    const size_t start = pos_;
+    (void)Take('-');
+    if (pos_ >= text_.size() ||
+        std::isdigit(static_cast<unsigned char>(text_[pos_])) == 0) {
+      return false;
+    }
+    if (!Take('0') && !ConsumeDigits()) {
+      return false;
+    }
+    if (Take('.') && !ConsumeDigits()) {
+      return false;
+    }
+    if (Take('e') || Take('E')) {
+      (void)(Take('+') || Take('-'));
+      if (!ConsumeDigits()) {
+        return false;
+      }
+    }
+    return pos_ > start;
+  }
+
+  [[nodiscard]] bool KeyEquals(SV raw_quoted, bool has_escape,
+                               SV expected) const {
+    if (!has_escape) {
+      return raw_quoted.substr(1, raw_quoted.size() - 2) == expected;
+    }
+    SV tmp = raw_quoted;
+    return json_doc::ParseJsonStringToken(tmp) == expected;
+  }
+
+  [[nodiscard]] bool ParseObject(bool active,
+                                 size_t seg_idx) {  // NOLINT(misc-no-recursion)
+    ++pos_;
+    SkipSpace();
+    if (Take('}')) {
+      return true;
+    }
+    const bool match_here =
+        active && seg_idx < segs_.size() && !segs_[seg_idx].is_index;
+    bool matched_first_key = false;
+    while (pos_ < text_.size()) {
+      SkipSpace();
+      if (pos_ >= text_.size() || text_[pos_] != '"') {
+        return false;
+      }
+      const size_t key_start = pos_;
+      bool key_has_esc = false;
+      if (!ParseString(&key_has_esc)) {
+        return false;
+      }
+      const SV raw_key = text_.substr(key_start, pos_ - key_start);
+      SkipSpace();
+      if (!Take(':')) {
+        return false;
+      }
+      SkipSpace();
+      bool child_active = false;
+      if (match_here && !matched_first_key &&
+          KeyEquals(raw_key, key_has_esc, segs_[seg_idx].key)) {
+        matched_first_key = true;
+        child_active = true;
+      }
+      if (!ParseValue(child_active, child_active ? (seg_idx + 1U) : seg_idx)) {
+        return false;
+      }
+      SkipSpace();
+      if (Take('}')) {
+        return true;
+      }
+      if (!Take(',')) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool ParseArray(bool active,
+                                size_t seg_idx) {  // NOLINT(misc-no-recursion)
+    ++pos_;
+    SkipSpace();
+    if (Take(']')) {
+      return true;
+    }
+    const bool match_here =
+        active && seg_idx < segs_.size() && segs_[seg_idx].is_index;
+    const int64_t want_idx = match_here ? segs_[seg_idx].index : -1;
+    int64_t elem_idx = 0;
+    while (pos_ < text_.size()) {
+      SkipSpace();
+      const bool child_active = match_here && elem_idx == want_idx;
+      if (!ParseValue(child_active, child_active ? (seg_idx + 1U) : seg_idx)) {
+        return false;
+      }
+      ++elem_idx;
+      SkipSpace();
+      if (Take(']')) {
+        return true;
+      }
+      if (!Take(',')) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool ParseValue(bool active,
+                                size_t seg_idx) {  // NOLINT(misc-no-recursion)
+    if (depth_ >= kMaxDepth) {
+      return false;
+    }
+    ++depth_;
+    const size_t start = pos_;
+    const bool capture = active && seg_idx == segs_.size();
+    bool ok = false;
+    Kind kind = Kind::kNull;
+    bool str_esc = false;
+    if (pos_ < text_.size()) {
+      const char c = text_[pos_];
+      if (c == '{') {
+        kind = Kind::kObj;
+        ok = ParseObject(active && !capture, seg_idx);
+      } else if (c == '[') {
+        kind = Kind::kArr;
+        ok = ParseArray(active && !capture, seg_idx);
+      } else if (c == '"') {
+        kind = Kind::kStr;
+        ok = ParseString(&str_esc);
+      } else if (c == 't') {
+        kind = Kind::kBool;
+        ok = Literal("true");
+      } else if (c == 'f') {
+        kind = Kind::kBool;
+        ok = Literal("false");
+      } else if (c == 'n') {
+        kind = Kind::kNull;
+        ok = Literal("null");
+      } else {
+        kind = Kind::kNum;
+        ok = ParseNumber();
+      }
+    }
+    --depth_;
+    if (ok && capture) {
+      found_ = true;
+      target_kind_ = kind;
+      target_span_ = text_.substr(start, pos_ - start);
+      target_has_escape_ = str_esc;
+    }
+    return ok;
+  }
+
+  SV text_;
+  std::span<const json_doc::PathSegment> segs_;
+  size_t pos_{0};
+  int depth_{0};
+  bool found_{false};
+  Kind target_kind_{Kind::kNull};
+  SV target_span_{};
+  bool target_has_escape_{false};
+};
+
 }  // namespace
 
 SOV EvaluateJsonFunctionCall(SV func_name, SV json_str, SV path_str,
                              bool is_json_input) {
   using JV = json_doc::JVal;
   const std::string name = AsciiToLower(func_name);
-  if (!json_doc::ParsePathSegments(path_str)) {
+  const auto segments = json_doc::ParsePathSegments(path_str);
+  if (!segments) {
     return StatusError(StatusCode::kInvalidArgument,
                        "Invalid JSONPath: " + std::string(path_str));
   }
-  if (!json_text::IsValid(json_str)) {
+  StreamingJsonPathMatcher matcher(json_str, *segments);
+  if (!matcher.Run()) {
     return JsonNestingExceedsDepth(json_str, 256)
                ? SOV(StatusError(
                      StatusCode::kInvalidArgument,
                      "JSON parsing failed due to deeply nested array/object"))
                : SOV(Value{});
   }
-  const JV root = json_doc::ParseJsonSimple(json_str);
-  const JV* cur = json_doc::NavigateJsonPath(root, path_str);
   if (name == "json_exists") {
-    return Value(cur != nullptr);
+    return Value(matcher.Found());
   }
-  if (cur == nullptr) {
+  if (!matcher.Found()) {
     return Value{};
   }
-  const auto jstr = [](const JV* v) {
-    return std::string(v->type == JV::kStr ? v->str : v->raw);
-  };
+  const JV::Type kind = matcher.TargetKind();
+  const SV span = matcher.TargetSpan();
   if (WordIn(" json_extract_array json_query_array json_value_array "
              "json_extract_string_array ",
              name)) {
-    if (cur->type != JV::kArr) {
+    if (kind != JV::kArr) {
       return Value{};
     }
+    SV sub = span;
+    const JV arr_val = json_doc::ParseJsonSimple(sub);
     const bool scalar =
         name == "json_value_array" || name == "json_extract_string_array";
     std::vector<Value> elems;
-    elems.reserve(cur->arr.size());
-    for (const auto& it : cur->arr) {
+    elems.reserve(arr_val.arr.size());
+    for (const auto& it : arr_val.arr) {
       if (it) {
         elems.push_back(!scalar ? Value(std::string(it->canonical()))
                         : it->type == JV::kNull ? Value{}
-                                                : Value(jstr(it.get())));
+                        : it->type == JV::kStr  ? Value(std::string(it->str))
+                                                : Value(std::string(it->raw)));
       }
     }
     return Value::Array(std::move(elems), "STRING");
   }
   if (name == "json_value" || name == "json_extract_scalar") {
-    return (cur->type == JV::kNull || cur->type == JV::kArr ||
-            cur->type == JV::kObj)
-               ? Value{}
-               : Value(jstr(cur));
+    if (kind == JV::kNull || kind == JV::kArr || kind == JV::kObj) {
+      return Value{};
+    }
+    if (kind == JV::kStr) {
+      if (!matcher.TargetHasEscape()) {
+        return Value(std::string(span.substr(1, span.size() - 2)));
+      }
+      SV sub = span;
+      return Value(json_doc::ParseJsonStringToken(sub));
+    }
+    return Value(std::string(span));
   }
-  if (!is_json_input && cur->type == JV::kNull) {
+  if (!is_json_input && kind == JV::kNull) {
     return Value{};
   }
-  Value out(std::string(cur->canonical()));
+  if (kind == JV::kNull || kind == JV::kBool || kind == JV::kNum ||
+      (kind == JV::kStr && !matcher.TargetHasEscape())) {
+    Value out{std::string(span)};
+    return is_json_input ? out.WithJson() : out;
+  }
+  SV sub = span;
+  const JV parsed = json_doc::ParseJsonSimple(sub);
+  Value out(std::string(parsed.canonical()));
   return is_json_input ? out.WithJson() : out;
 }
 

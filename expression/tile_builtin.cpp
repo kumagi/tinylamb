@@ -1074,6 +1074,20 @@ uint32_t TryExecuteTypedBuiltinTile(ScalarFunctionId id,
                   std::popcount(static_cast<uint64_t>(v)));
             });
       }
+      if (id == kSafeNegate && IsUnsignedInt64Out(out)) {
+        *handled = true;
+        return RunUnaryFallible<int64_t, int64_t>(
+            a0, active_mask, count, out, arena, first_error,
+            [&](uint32_t row, int64_t v, int64_t* dst,
+                bool& /*recorded*/) -> uint32_t {
+              if (v != 0) {
+                WriteNullLane(out, row);
+              } else {
+                dst[row] = 0;
+              }
+              return kTileBuiltinOk;
+            });
+      }
     }
 
     if (a0.encoding == TileColEncoding::kDecimal64 &&
@@ -1148,6 +1162,167 @@ uint32_t TryExecuteTypedBuiltinTile(ScalarFunctionId id,
               dst[row] = tv.seconds * 1'000'000LL + (tv.nanos / 1'000);
             }
             return kTileBuiltinOk;
+          });
+    }
+
+    // E17: zero-boxing UTC/civil TIMESTAMP & DATETIME EXTRACT (all 16 integer
+    // parts + DATE + TIME) using division-free Neri-Schneider mulhi.
+    if (a0.encoding == TileColEncoding::kTimestamp &&
+        (a0.type == ValueType::kTimestamp || a0.type == ValueType::kDatetime)) {
+      const auto extract_ts_date_part =
+          [](int64_t days, ScalarFunctionId part) noexcept -> int64_t {
+        auto civil = [](int64_t d) noexcept {
+          const uint32_t r0 = static_cast<uint32_t>(d + 11238452LL);
+          const uint32_t n1 = 4U * r0 + 3U;
+          const uint32_t q1 = static_cast<uint32_t>(
+              (static_cast<uint64_t>(n1) * 963315389ULL) >> 47U);
+          const uint32_t r1 = n1 - q1 * 146097U;
+          const uint32_t n2 = r1 | 3U;
+          const uint32_t q2 = static_cast<uint32_t>(
+              (static_cast<uint64_t>(n2) * 2939745ULL) >> 32U);
+          const uint32_t r2 = n2 - q2 * 1461U;
+          const uint32_t doy_mar = r2 >> 2U;
+          const uint32_t n3 = doy_mar * 2141U + 197913U;
+          const uint32_t m_mar = n3 >> 16U;
+          const uint32_t day = (((n3 & 0xFFFFU) * 31345U) >> 26U) + 1U;
+          const uint32_t jf = doy_mar >= 306U ? 1U : 0U;
+          const int64_t y = static_cast<int64_t>(q1 * 100U + q2 + jf) - 28800LL;
+          const uint32_t m = m_mar - (jf != 0U ? 12U : 0U);
+          const uint32_t leap =
+              ((q2 & 3U) == 0U && (q2 != 0U || (q1 & 3U) == 0U)) ? 1U : 0U;
+          const uint32_t ord =
+              jf != 0U ? (doy_mar - 306U) : (doy_mar + 59U + leap);
+          struct Parts {
+            int64_t y;
+            uint32_t m, d, ord;
+          };
+          return Parts{y, m, day, ord};
+        };
+        auto wd = [](int64_t d, uint32_t epoch) noexcept -> uint32_t {
+          constexpr uint32_t kWeekShift =
+              static_cast<uint32_t>(((-kDateMinDays + 6) / 7) * 7);
+          const uint32_t x = static_cast<uint32_t>(d) + kWeekShift + epoch;
+          const uint32_t q = static_cast<uint32_t>(
+              (static_cast<uint64_t>(x) * 613566757ULL) >> 32U);
+          return x - q * 7U;
+        };
+        if (part == kExtractIsoyear || part == kExtractIsoweek) {
+          const int64_t iso_d = days + 3LL - static_cast<int64_t>(wd(days, 3U));
+          const auto p = civil(iso_d);
+          return part == kExtractIsoyear
+                     ? p.y
+                     : static_cast<int64_t>(((p.ord * 9363U) >> 16U) + 1U);
+        }
+        const auto p = civil(days);
+        switch (part) {
+          case kExtractYear:
+            return p.y;
+          case kExtractMonth:
+            return static_cast<int64_t>(p.m);
+          case kExtractDay:
+            return static_cast<int64_t>(p.d);
+          case kExtractQuarter:
+            return static_cast<int64_t>(((p.m + 2U) * 11U) >> 5U);
+          case kExtractDayofyear:
+            return static_cast<int64_t>(p.ord + 1U);
+          case kExtractDayofweek:
+            return static_cast<int64_t>(wd(days, 4U) + 1U);
+          case kExtractWeekday:
+            return static_cast<int64_t>(wd(days, 3U) + 1U);
+          default:
+            return static_cast<int64_t>(((p.ord + 7U - wd(days, 4U)) * 9363U) >>
+                                        16U);
+        }
+      };
+      const bool is_int_extract =
+          IsPlainInt64Out(out) &&
+          (id == kExtractYear || id == kExtractMonth || id == kExtractDay ||
+           id == kExtractQuarter || id == kExtractDayofyear ||
+           id == kExtractDayofweek || id == kExtractWeekday ||
+           id == kExtractWeek || id == kExtractIsoyear ||
+           id == kExtractIsoweek || id == kExtractHour ||
+           id == kExtractMinute || id == kExtractSecond ||
+           id == kExtractMillisecond || id == kExtractMicrosecond ||
+           id == kExtractNanosecond);
+      if (is_int_extract || (id == kExtractDate && IsPlainDateOut(out)) ||
+          (id == kExtractTime && out.encoding == TileColEncoding::kInt64 &&
+           out.type == ValueType::kTime)) {
+        *handled = true;
+        return RunUnaryFallible<TimestampValue, int64_t>(
+            a0, active_mask, count, out, arena, first_error,
+            [&](uint32_t row, const TimestampValue& tv, int64_t* dst,
+                bool& /*recorded*/) -> uint32_t {
+              if (!tv.IsValid()) {
+                WriteNullLane(out, row);
+                return FailFatal(
+                    StatusError(StatusCode::kCorrupt,
+                                "tile input timestamp value is invalid"),
+                    arena, first_error);
+              }
+              const uint64_t shifted =
+                  static_cast<uint64_t>(tv.seconds - kTimestampMinSeconds);
+              const uint64_t day_off = shifted / 86400ULL;
+              const uint32_t sec =
+                  static_cast<uint32_t>(shifted - day_off * 86400ULL);
+              const int64_t days = static_cast<int64_t>(day_off) + kDateMinDays;
+              if (id == kExtractDate) {
+                dst[row] = days;
+              } else if (id == kExtractTime) {
+                dst[row] = static_cast<int64_t>(sec) * kNanosPerSecond +
+                           static_cast<int64_t>(tv.nanos);
+              } else if (id == kExtractNanosecond) {
+                dst[row] = static_cast<int64_t>(tv.nanos);
+              } else if (id == kExtractMicrosecond) {
+                dst[row] = static_cast<int64_t>(tv.nanos / 1'000);
+              } else if (id == kExtractMillisecond) {
+                dst[row] = static_cast<int64_t>(tv.nanos / 1'000'000);
+              } else if (id == kExtractHour) {
+                dst[row] = static_cast<int64_t>(sec / 3600U);
+              } else if (id == kExtractMinute) {
+                dst[row] = static_cast<int64_t>((sec % 3600U) / 60U);
+              } else if (id == kExtractSecond) {
+                dst[row] = static_cast<int64_t>(sec % 60U);
+              } else {
+                dst[row] = extract_ts_date_part(days, id);
+              }
+              return kTileBuiltinOk;
+            });
+      }
+    }
+
+    // E17: zero-boxing INTERVAL EXTRACT (all 9 integer parts).
+    if (a0.encoding == TileColEncoding::kInterval &&
+        a0.type == ValueType::kInterval && IsPlainInt64Out(out) &&
+        (id == kExtractYear || id == kExtractMonth || id == kExtractDay ||
+         id == kExtractHour || id == kExtractMinute || id == kExtractSecond ||
+         id == kExtractMillisecond || id == kExtractMicrosecond ||
+         id == kExtractNanosecond)) {
+      *handled = true;
+      return RunUnaryInfallible<IntervalValue, int64_t>(
+          a0, active_mask, count, out, arena, first_error,
+          [id](const IntervalValue& iv) noexcept -> int64_t {
+            const int64_t secs = iv.nanos / int64_t{kNanosPerSecond};
+            const int64_t frac = iv.nanos % int64_t{kNanosPerSecond};
+            switch (id) {
+              case kExtractYear:
+                return iv.months / 12;
+              case kExtractMonth:
+                return iv.months % 12;
+              case kExtractDay:
+                return iv.days;
+              case kExtractHour:
+                return secs / 3600;
+              case kExtractMinute:
+                return (secs % 3600) / 60;
+              case kExtractSecond:
+                return secs % 60;
+              case kExtractMillisecond:
+                return frac / 1'000'000LL;
+              case kExtractMicrosecond:
+                return frac / 1'000LL;
+              default:
+                return frac;
+            }
           });
     }
 
@@ -1615,6 +1790,114 @@ uint32_t TryExecuteTypedBuiltinTile(ScalarFunctionId id,
       }
     }
 
+    // UINT64 zero-boxing binary kernels (DIV, MOD,
+    // SAFE_{ADD,SUBTRACT,MULTIPLY}, bitwise AND/OR/XOR and shifts).
+    if (IsUnsignedInt64(a0) && IsUnsignedInt64(a1) && IsUnsignedInt64Out(out)) {
+      switch (id) {
+        case kDiv:
+        case kMod: {
+          *handled = true;
+          const bool is_div = id == kDiv;
+          return RunBinaryFallible<int64_t, int64_t, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, int64_t l, int64_t r, int64_t* dst,
+                  bool& recorded) -> uint32_t {
+                const auto ul = static_cast<uint64_t>(l);
+                const auto ur = static_cast<uint64_t>(r);
+                if (ur == 0ULL) {
+                  RecordRowError(
+                      row,
+                      StatusError(StatusCode::kIsInfinity,
+                                  is_div ? "division by zero in DIV"
+                                         : "division by zero in MOD"),
+                      out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                dst[row] = static_cast<int64_t>(is_div ? (ul / ur) : (ul % ur));
+                return kTileBuiltinOk;
+              });
+        }
+        case kSafeAdd:
+        case kSafeSubtract:
+        case kSafeMultiply:
+          *handled = true;
+          return RunBinaryFallible<int64_t, int64_t, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, int64_t l, int64_t r, int64_t* dst,
+                  bool& /*recorded*/) -> uint32_t {
+                uint64_t res = 0;
+                const auto ul = static_cast<uint64_t>(l);
+                const auto ur = static_cast<uint64_t>(r);
+                const bool ovf =
+                    id == kSafeAdd
+                        ? __builtin_add_overflow(ul, ur, &res)
+                        : (id == kSafeSubtract
+                               ? __builtin_sub_overflow(ul, ur, &res)
+                               : __builtin_mul_overflow(ul, ur, &res));
+                if (ovf) {
+                  WriteNullLane(out, row);
+                } else {
+                  dst[row] = static_cast<int64_t>(res);
+                }
+                return kTileBuiltinOk;
+              });
+        case kInternalBitAnd:
+          *handled = true;
+          return RunBinaryInfallible<int64_t, int64_t, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [](int64_t l, int64_t r) noexcept { return l & r; });
+        case kInternalBitOr:
+          *handled = true;
+          return RunBinaryInfallible<int64_t, int64_t, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [](int64_t l, int64_t r) noexcept { return l | r; });
+        case kInternalBitXor:
+          *handled = true;
+          return RunBinaryInfallible<int64_t, int64_t, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [](int64_t l, int64_t r) noexcept { return l ^ r; });
+        case kInternalShiftLeft:
+        case kInternalShiftRight: {
+          *handled = true;
+          const bool left = id == kInternalShiftLeft;
+          return RunBinaryInfallible<int64_t, int64_t, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [left](int64_t l, int64_t r) noexcept {
+                const auto ul = static_cast<uint64_t>(l);
+                const auto sh = static_cast<uint64_t>(r);
+                return sh >= 64ULL ? int64_t{0}
+                                   : static_cast<int64_t>(left ? (ul << sh)
+                                                               : (ul >> sh));
+              });
+        }
+        default:
+          break;
+      }
+    }
+    if (IsUnsignedInt64(a0) && IsPlainInt64(a1) && IsUnsignedInt64Out(out) &&
+        (id == kInternalShiftLeft || id == kInternalShiftRight)) {
+      *handled = true;
+      const bool left = id == kInternalShiftLeft;
+      return RunBinaryFallible<int64_t, int64_t, int64_t>(
+          a0, a1, active_mask, count, out, arena, first_error,
+          [&](uint32_t row, int64_t l, int64_t r, int64_t* dst,
+              bool& recorded) -> uint32_t {
+            if (r < 0) {
+              RecordRowError(row,
+                             StatusError(StatusCode::kInvalidArgument,
+                                         "Bitwise shift by negative offset."),
+                             out, err_mask, first_error, &recorded);
+              return kTileBuiltinOk;
+            }
+            const auto ul = static_cast<uint64_t>(l);
+            const auto sh = static_cast<uint64_t>(r);
+            dst[row] = sh >= 64ULL ? int64_t{0}
+                                   : static_cast<int64_t>(left ? (ul << sh)
+                                                               : (ul >> sh));
+            return kTileBuiltinOk;
+          });
+    }
+
     if (IsPlainDouble(a0) && IsPlainInt64(a1) && IsPlainDoubleOut(out) &&
         (id == kRound || id == kTrunc || id == kTruncate)) {
       *handled = true;
@@ -1845,6 +2128,61 @@ uint32_t TryExecuteTypedBuiltinTile(ScalarFunctionId id,
                 row, SubstringView(s.View(), is_bytes, sub_id, start, len),
                 recorded);
           });
+    }
+  }
+
+  // --- N-ary UINT64 GREATEST / LEAST ---
+  if ((id == kGreatest || id == kLeast) && arity >= 1U &&
+      IsUnsignedInt64Out(out)) {
+    bool all_u64 = true;
+    for (uint32_t a = 0; a < arity; ++a) {
+      if (!IsUnsignedInt64(args[a])) {
+        all_u64 = false;
+        break;
+      }
+    }
+    if (all_u64) {
+      *handled = true;
+      const bool is_gt = id == kGreatest;
+      auto* dst = static_cast<int64_t*>(out.data);
+      const size_t nwords = BitmapWords(count);
+      const uint32_t full_words = count >> kWordsShift;
+      for (size_t w = 0; w < nwords; ++w) {
+        const uint32_t base = static_cast<uint32_t>(w << kWordsShift);
+        const uint64_t valid =
+            (w < full_words) ? ~uint64_t{0}
+                             : ((count & 63U) == 0U
+                                    ? 0ULL
+                                    : ((uint64_t{1} << (count & 63U)) - 1ULL));
+        const uint64_t word =
+            active_mask != nullptr ? (active_mask[w] & valid) : valid;
+        ScrubMaskedLanes(out, base, valid & ~word);
+        if (word == 0ULL) continue;
+        uint64_t any_null = 0ULL;
+        for (uint32_t a = 0; a < arity; ++a) {
+          any_null |= InputNullWord(args[a], w, word);
+        }
+        ScrubMaskedLanes(out, base, any_null);
+        uint64_t live = word & ~any_null;
+        if (live == 0ULL) continue;
+        auto load_u64 = [&](uint32_t a, uint32_t row) noexcept -> uint64_t {
+          const bool c = (args[a].flags & kTileColFlagConstant) != 0U;
+          return static_cast<uint64_t>(
+              static_cast<const int64_t*>(args[a].data)[c ? 0U : row]);
+        };
+        while (live != 0ULL) {
+          const uint32_t row =
+              base + static_cast<uint32_t>(std::countr_zero(live));
+          live &= live - 1ULL;
+          uint64_t best = load_u64(0U, row);
+          for (uint32_t a = 1; a < arity; ++a) {
+            const uint64_t cand = load_u64(a, row);
+            if (is_gt ? (cand > best) : (cand < best)) best = cand;
+          }
+          dst[row] = static_cast<int64_t>(best);
+        }
+      }
+      return kTileBuiltinOk;
     }
   }
 

@@ -4952,14 +4952,26 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
        {kBinary, 0, 1, BinaryOperation::kEquals, ValueType::kInt64},
        {kBinary, 0, 1, BinaryOperation::kAdd, ValueType::kNumeric}},
       {2, 3}};
+  const LambScalar bytes_nullif{
+      {{kInput, 0, 0, {}, ValueType::kBytes},
+       {kInput, 1, 0, {}, ValueType::kBytes},
+       {kNullIf, 0, 1, BinaryOperation::kEquals, ValueType::kBytes}}};
+  const LambScalar concat4(
+      {{kInput, 0, 0, {}, ValueType::kVarChar},
+       {kInput, 1, 0, {}, ValueType::kVarChar},
+       {kInput, 2, 0, {}, ValueType::kVarChar},
+       {kInput, 3, 0, {}, ValueType::kVarChar},
+       {kCallBuiltin, 0, 0, {}, ValueType::kVarChar, {}, SF::kConcat, 4}},
+      {}, {}, {1, 2, 3});
   const LambScalar num_div{
       {{kInput, 0, 0, {}, ValueType::kNumeric},
        {kInput, 1, 0, {}, ValueType::kNumeric},
        {kBinary, 0, 1, BinaryOperation::kDivide, ValueType::kNumeric}}};
 
-  for (const auto* p : {&bytes_lt, &text_like, &in_set, &cast_int, &cast_num,
-                        &len_upper, &concat3, &lit_coalesce, &num_add,
-                        &num_cmp_and_add, &num_div, &ln_dbl}) {
+  for (const auto* p :
+       {&bytes_lt, &bytes_nullif, &text_like, &in_set, &cast_int, &cast_num,
+        &len_upper, &concat3, &concat4, &lit_coalesce, &num_add,
+        &num_cmp_and_add, &num_div, &ln_dbl}) {
     ASSERT_TRUE(p->Valid());
     ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(*p)));
   }
@@ -5013,6 +5025,11 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
   };
 
   check_decl("TinylambMemcmp", "i32 @TinylambMemcmp(", true);
+  if (const char* t = platform::GetEnv("TINYLAMB_JIT_TIER");
+      t == nullptr || (t[0] != 'd' && t[0] != 'D')) {
+    check_decl("TinylambCompareSliceMask", "i64 @TinylambCompareSliceMask(",
+               true);
+  }
   EXPECT_EQ(all_pre.find("@TinylambBindLike"), std::string::npos);
   EXPECT_EQ(all_pre.find("@TinylambBindIn"), std::string::npos);
   check_decl("TinylambProbeIn", "i64 @TinylambProbeIn(", true);
@@ -5025,11 +5042,13 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
              true, "memory(readwrite");
   check_decl("TinylambConcat3", "{ ptr, i64 } @TinylambConcat3(", true,
              "memory(readwrite");
+  check_decl("TinylambConcatN", "{ ptr, i64 } @TinylambConcatN(", true,
+             "memory(readwrite");
   // B1: all arena-allocating helper declarations must allow Other=ModRef
   // (never narrow `other: read` or `other: none`).
   for (std::string_view alloc_sym :
        {"TinylambStoreNumericParts", "TinylambLiteralSlice", "TinylambConcat3",
-        "TinylambTextResult", "TinylambNumericOp"}) {
+        "TinylambConcatN", "TinylambTextResult", "TinylambNumericOp"}) {
     const auto decl = ExtractIrDeclare(all_pre, alloc_sym);
     ASSERT_FALSE(decl.empty()) << alloc_sym;
     for (const auto& pre :
@@ -17969,6 +17988,145 @@ TEST(JitTest, E18StringSliceSimdAndAsciiSwarDeopt) {
       }
     }
   }
+}
+
+TEST(JitTest, E12NaryConcatNAndNaryGreatestLeastScalarAndSimd) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using SF = ScalarFunctionId;
+  using VT = ValueType;
+  constexpr size_t kRows = 130;
+
+  // 1. 4-way INT64 and 4-way DOUBLE GREATEST/LEAST (incl. NULL and NaN) compile
+  //    to SIMD and match Tier C0 / AST across all 130 rows.
+  std::vector<int64_t> i0(kRows), i1(kRows), i2(kRows), i3(kRows);
+  std::vector<double> d0(kRows), d1(kRows), d2(kRows), d3(kRows);
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  for (size_t r = 0; r < kRows; ++r) {
+    i0[r] = static_cast<int64_t>(r) * 3 - 100;
+    i1[r] = static_cast<int64_t>(kRows - r) * 2 - 80;
+    i2[r] = (r % 3 == 0) ? 500 : -500;
+    i3[r] = static_cast<int64_t>((r * 37) % 200) - 50;
+    d0[r] = static_cast<double>(i0[r]) * 0.5;
+    d1[r] = (r == 71) ? qnan : static_cast<double>(i1[r]) * 0.25;
+    d2[r] = static_cast<double>(i2[r]) * 0.1;
+    d3[r] = static_cast<double>(i3[r]) * 0.75;
+  }
+  std::array<uint64_t, 3> ni2{uint64_t{1} << 11U, uint64_t{1} << 4U, 0ULL};
+  LambScalar mm_prog;
+  mm_prog.code = {
+      {kInput, 0, 0, {}, VT::kInt64},
+      {kInput, 1, 0, {}, VT::kInt64},
+      {kInput, 2, 0, {}, VT::kInt64},
+      {kInput, 3, 0, {}, VT::kInt64},
+      {kInput, 4, 0, {}, VT::kDouble},
+      {kInput, 5, 0, {}, VT::kDouble},
+      {kInput, 6, 0, {}, VT::kDouble},
+      {kInput, 7, 0, {}, VT::kDouble},
+      {kCallBuiltin, 0, 0, {}, VT::kInt64, {}, SF::kGreatest, 4},
+      {kCallBuiltin, 0, 0, {}, VT::kInt64, {}, SF::kLeast, 4},
+      {kCallBuiltin, 4, 3, {}, VT::kDouble, {}, SF::kGreatest, 4},
+      {kCallBuiltin, 4, 3, {}, VT::kDouble, {}, SF::kLeast, 4},
+  };
+  mm_prog.extra_operands = {1, 2, 3, 5, 6, 7};
+  mm_prog.outputs = {8, 9, 10, 11};
+  mm_prog.SyncSlotCounts();
+  ASSERT_TRUE(mm_prog.Valid());
+
+  auto mmk = JitInt64Kernels::CompileStage(mm_prog);
+  ASSERT_TRUE(WarmStage(mmk));
+  const LambScalar::Input mm_ins[8] = {
+      {i0.data(), nullptr},    {i1.data(), nullptr}, {i2.data(), ni2.data()},
+      {i3.data(), nullptr},    {d0.data(), nullptr}, {d1.data(), nullptr},
+      {d2.data(), ni2.data()}, {d3.data(), nullptr},
+  };
+  std::array<std::vector<int64_t>, 4> mm_outs;
+  std::array<std::array<uint64_t, 3>, 4> mm_nulls{};
+  std::array<LambScalar::Output, 4> mm_binds{};
+  for (size_t o = 0; o < 4; ++o) {
+    mm_outs[o].assign(kRows, 0);
+    mm_binds[o] = {o == 0 ? mm_ins : nullptr, nullptr, mm_outs[o].data(),
+                   mm_nulls[o].data()};
+  }
+  ASSERT_EQ(mmk->RunStage(mm_binds, nullptr, kRows), kRows);
+  for (size_t r = 0; r < kRows; ++r) {
+    const bool n = ((ni2[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+    for (size_t o = 0; o < 4; ++o) {
+      EXPECT_EQ(((mm_nulls[o][r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL, n);
+    }
+    if (!n) {
+      EXPECT_EQ(mm_outs[0][r], std::max({i0[r], i1[r], i2[r], i3[r]}));
+      EXPECT_EQ(mm_outs[1][r], std::min({i0[r], i1[r], i2[r], i3[r]}));
+      const double g = std::bit_cast<double>(mm_outs[2][r]);
+      const double l = std::bit_cast<double>(mm_outs[3][r]);
+      if (r == 71) {
+        EXPECT_TRUE(std::isnan(g));
+        EXPECT_TRUE(std::isnan(l));
+      } else {
+        EXPECT_EQ(g, std::max({d0[r], d1[r], d2[r], d3[r]}));
+        EXPECT_EQ(l, std::min({d0[r], d1[r], d2[r], d3[r]}));
+      }
+    }
+  }
+
+  // 2. Direct 3-way (TinylambConcat3) and 5-way (TinylambConcatN) CONCAT.
+  const std::vector<std::string> a_s = {"hi", "longer_prefix_13b", "x"};
+  const std::vector<std::string> b_s = {"-", "_", ""};
+  const std::vector<std::string> c_s = {"world", "tail_segment_here", "z"};
+  std::array<StringSlice, 3> sa{}, sb{}, sc{};
+  auto mk = [](const std::string& s) {
+    return s.size() <= StringSlice::kInlineLimit
+               ? StringSlice::MakeInline(s)
+               : StringSlice::MakePointer(s.data(),
+                                          static_cast<uint32_t>(s.size()));
+  };
+  for (size_t r = 0; r < 3; ++r) {
+    sa[r] = mk(a_s[r]);
+    sb[r] = mk(b_s[r]);
+    sc[r] = mk(c_s[r]);
+  }
+  uint64_t null_b = uint64_t{1} << 2U;
+  LambScalar cat_prog;
+  cat_prog.code = {
+      {kInput, 0, 0, {}, VT::kVarChar},
+      {kInput, 1, 0, {}, VT::kVarChar},
+      {kInput, 2, 0, {}, VT::kVarChar},
+      {kImm, 0, 1, {}, VT::kVarChar},
+      {kCallBuiltin, 0, 0, {}, VT::kVarChar, {}, SF::kConcat, 3},
+      {kCallBuiltin, 0, 2, {}, VT::kVarChar, {}, SF::kConcat, 5},
+  };
+  int64_t colon_w = 0;
+  std::memcpy(&colon_w, ":", 1);
+  cat_prog.imm_words = {colon_w};
+  cat_prog.extra_operands = {1, 2, 3, 1, 3, 2};
+  cat_prog.outputs = {4, 5};
+  cat_prog.SyncSlotCounts();
+  ASSERT_TRUE(cat_prog.Valid());
+
+  auto ck = JitInt64Kernels::CompileStage(cat_prog);
+  ASSERT_TRUE(WarmStage(ck));
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coord.AcquireGrant(1 << 20));
+  LambStageArena arena(&grant);
+  const LambScalar::Input cat_ins[3] = {
+      {sa.data(), nullptr}, {sb.data(), &null_b}, {sc.data(), nullptr}};
+  std::array<int64_t, 3> co0{}, co1{};
+  uint64_t cn0 = 0, cn1 = 0;
+  const LambScalar::Output cat_binds[2] = {
+      {cat_ins, nullptr, co0.data(), &cn0},
+      {nullptr, nullptr, co1.data(), &cn1},
+  };
+  ASSERT_EQ(
+      ck->RunStage(cat_binds, nullptr, 3, nullptr, nullptr, nullptr, &arena),
+      3U);
+  EXPECT_EQ(cn0, null_b);
+  EXPECT_EQ(cn1, null_b);
+  EXPECT_EQ(std::bit_cast<const StringSlice*>(co0[0])->View(), "hi-world");
+  EXPECT_EQ(std::bit_cast<const StringSlice*>(co0[1])->View(),
+            "longer_prefix_13b_tail_segment_here");
+  EXPECT_EQ(std::bit_cast<const StringSlice*>(co1[0])->View(), "hi:-:world");
+  EXPECT_EQ(std::bit_cast<const StringSlice*>(co1[1])->View(),
+            "longer_prefix_13b:_:tail_segment_here");
 }
 
 }  // namespace tinylamb

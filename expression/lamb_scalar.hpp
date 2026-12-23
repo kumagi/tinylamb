@@ -593,7 +593,7 @@ struct LambScalar {
     switch (inst.builtin) {
       case kGreatest:
       case kLeast:
-        return inst.arity <= 2;
+        return true;
       case kSafeAdd:
       case kSafeSubtract:
       case kSafeMultiply:

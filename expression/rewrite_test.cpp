@@ -7440,4 +7440,89 @@ TEST(ExpressionRewriteTest, IsTruePredicateContextAndSargabilityRewrites) {
   }
 }
 
+TEST(ExpressionRewriteTest, StreamingJsonFunctionCallParityAndEdgeCases) {
+  // Trailing malformed sibling after matched key MUST fail validation -> NULL.
+  auto trailing_bad = EvaluateJsonFunctionCall(
+      "json_value", R"({"a": "ok", "b": [1, 2, invalid]})", "$.a", false);
+  ASSERT_TRUE(trailing_bad.HasValue());
+  EXPECT_TRUE(trailing_bad.Value().IsNull());
+
+  // RFC 8259 §8.1 UTF-8 validation parity with json_text::IsValid: invalid
+  // UTF-8 in either the matched value or an unvisited sibling MUST return NULL.
+  const std::string bad_utf8_matched = "{\"a\": \"\xFF\"}";
+  const std::string bad_utf8_sibling_overlong =
+      "{\"a\": \"ok\", \"b\": \"\xC0\xAF\"}";
+  const std::string bad_utf8_sibling_surrogate =
+      "{\"a\": \"ok\", \"b\": \"\xED\xA0\x80\"}";
+  const std::string bad_utf8_sibling_trunc =
+      "{\"a\": \"ok\", \"b\": \"\xE2\x82\"}";
+  for (const std::string& bad :
+       {bad_utf8_matched, bad_utf8_sibling_overlong, bad_utf8_sibling_surrogate,
+        bad_utf8_sibling_trunc}) {
+    for (const char* fn : {"json_value", "json_extract", "json_exists"}) {
+      auto res = EvaluateJsonFunctionCall(fn, bad, "$.a", false);
+      ASSERT_TRUE(res.HasValue()) << fn;
+      EXPECT_TRUE(res.Value().IsNull()) << fn;
+    }
+  }
+
+  // Valid multi-byte UTF-8 in matched value and skipped sibling succeeds.
+  const std::string valid_utf8 =
+      "{\"a\": \"caf\xC3\xA9\", \"b\": "
+      "\"\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E\"}";
+  EXPECT_EQ(EvaluateJsonFunctionCall("json_value", valid_utf8, "$.a", false)
+                .MoveValue(),
+            Value("caf\xC3\xA9"));
+  EXPECT_EQ(EvaluateJsonFunctionCall("json_exists", valid_utf8, "$.b", false)
+                .MoveValue(),
+            Value(true));
+
+  // Duplicate keys (including unicode escape matching bare key): first wins!
+  auto dup_esc = EvaluateJsonFunctionCall(
+      "json_value", R"({"\u0061": {"c": 1}, "a": {"b": 2}})", "$.a.b", false);
+  ASSERT_TRUE(dup_esc.HasValue());
+  EXPECT_TRUE(dup_esc.Value().IsNull());
+
+  auto dup_first = EvaluateJsonFunctionCall(
+      "json_value", R"({"\u0061": "first\nline", "a": "second"})", "$.a",
+      false);
+  ASSERT_TRUE(dup_first.HasValue());
+  EXPECT_EQ(dup_first.Value(), Value("first\nline"));
+
+  // Deep sibling skipping + array / exists / scalar / JSON input modes.
+  const std::string doc =
+      R"({"skip": {"x": [1,2,3,{"y":"ignored"}]}, "hit": {"arr": [10, null, "hi"], "n": 123456789012345678901234567890, "b": true, "z": null}})";
+  EXPECT_EQ(EvaluateJsonFunctionCall("json_exists", doc, "$.hit.z", false)
+                .MoveValue(),
+            Value(true));
+  EXPECT_EQ(EvaluateJsonFunctionCall("json_exists", doc, "$.hit.missing", false)
+                .MoveValue(),
+            Value(false));
+  EXPECT_EQ(
+      EvaluateJsonFunctionCall("json_value", doc, "$.hit.n", false).MoveValue(),
+      Value("123456789012345678901234567890"));
+  EXPECT_EQ(
+      EvaluateJsonFunctionCall("json_value", doc, "$.hit.b", false).MoveValue(),
+      Value("true"));
+  EXPECT_TRUE(EvaluateJsonFunctionCall("json_extract", doc, "$.hit.z", false)
+                  .MoveValue()
+                  .IsNull());
+  auto json_null =
+      EvaluateJsonFunctionCall("json_extract", doc, "$.hit.z", true)
+          .MoveValue();
+  EXPECT_EQ(json_null, Value("null").WithJson());
+  EXPECT_TRUE(json_null.IsJson());
+  EXPECT_EQ(EvaluateJsonFunctionCall("json_value", doc, "$.hit.arr[2]", false)
+                .MoveValue(),
+            Value("hi"));
+  auto arr_res =
+      EvaluateJsonFunctionCall("json_value_array", doc, "$.hit.arr", false)
+          .MoveValue();
+  ASSERT_EQ(arr_res.type, ValueType::kArray);
+  ASSERT_EQ(arr_res.ArrayElements().size(), 3U);
+  EXPECT_EQ(arr_res.ArrayElements()[0], Value("10"));
+  EXPECT_TRUE(arr_res.ArrayElements()[1].IsNull());
+  EXPECT_EQ(arr_res.ArrayElements()[2], Value("hi"));
+}
+
 }  // namespace tinylamb
