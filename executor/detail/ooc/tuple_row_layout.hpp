@@ -230,20 +230,6 @@ struct RadixSortKeySpec {
   bool nulls_first{false};
 };
 
-// Encodes fixed-width big-endian normalized sort keys (for LSD/MSD Radix Sort)
-// for every row in `row_ptrs`. Returns bytes per key (> 0) if all key columns
-// are int64/double/date or fixed-prefix varchar (up to `str_prefix_len`
-// bytes), or 0 if not representable.
-size_t ComputeNormalizedKeyWidth(const TupleRowLayout& layout,
-                                 std::span<const RadixSortKeySpec> keys,
-                                 size_t str_prefix_len = 12) noexcept;
-
-void EncodeNormalizedSortKeys(const TupleRowLayout& layout,
-                              std::span<const uint8_t* const> row_ptrs,
-                              std::span<const RadixSortKeySpec> keys,
-                              size_t key_width, uint8_t* out_keys,
-                              size_t str_prefix_len = 12) noexcept;
-
 // Builds K15 `JitSortKeySpec`s matching `layout` for `EncodeSortKeysRows` /
 // `CompareSortRows`. Returns `false` if `keys` exceeds `kMaxSortStageKeys`,
 // `str_prefix_len > kMaxSortStrPrefixLen`, or any column is unsupported.

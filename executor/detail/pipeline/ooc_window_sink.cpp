@@ -8192,7 +8192,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
         [&] { return JitInt64Kernels::LookupSortStage(jit_keys); },
         [&] { return JitInt64Kernels::CompileSortStage(jit_keys); },
         ctx->JitSink(), sort_early_threshold);
-    assert(sort_jit == nullptr || sort_jit->SortLayout() == sort_layout);
+    if (sort_jit != nullptr && sort_jit->SortLayout() != sort_layout) {
+      sort_jit = nullptr;
+    }
     uint8_t needs_tiebreak = any_varchar_key ? 1 : 0;
     norm_keys.resize(n * full_key_width);
     diff_mask.assign(full_key_width, 0);

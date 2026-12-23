@@ -30,6 +30,7 @@
 #include "executor/detail/query_memory.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/jit.hpp"
+#include "expression/tier_c0.hpp"
 #include "expression/tile_view.hpp"
 #include "transaction/transaction.hpp"
 #include "type/interval.hpp"
@@ -263,7 +264,8 @@ TEST(TupleRowLayoutTest, NumericKeysRespectScaleSelectionAndChunkCodec) {
   EXPECT_TRUE(
       ooc::TupleRowKeysEqual(layout, rows[1], input, 1, keys, keys, true));
   const ooc::RadixSortKeySpec spec[] = {{.col_idx = 0}};
-  EXPECT_EQ(ooc::ComputeNormalizedKeyWidth(layout, spec), 0U);
+  std::vector<JitSortKeySpec> jit_specs;
+  EXPECT_FALSE(ooc::BuildJitSortKeySpecs(layout, spec, &jit_specs));
 
   rows.push_back(nullptr);
   DataChunk gathered, decoded;
@@ -2988,9 +2990,13 @@ TEST(TupleRowLayoutTest, FloatingRadixKeysKeepNullNanAndZeroPeers) {
   for (bool asc : {false, true}) {
     std::array<ooc::RadixSortKeySpec, 1> keys = {ooc::RadixSortKeySpec{
         .col_idx = 0, .ascending = asc, .nulls_first = false}};
-    const size_t width = ooc::ComputeNormalizedKeyWidth(layout, keys);
+    std::vector<JitSortKeySpec> jit_keys;
+    ASSERT_TRUE(ooc::BuildJitSortKeySpecs(layout, keys, &jit_keys));
+    const size_t width = SortKeyLayout::Build(jit_keys).key_width;
     std::vector<uint8_t> bytes(width * ptrs.size());
-    ooc::EncodeNormalizedSortKeys(layout, ptrs, keys, width, bytes.data());
+    ASSERT_TRUE(EncodeSortKeysRowsTierC0(jit_keys, {.row_ptrs = ptrs.data(),
+                                                    .count = ptrs.size(),
+                                                    .out_keys = bytes.data()}));
     std::vector<uint32_t> order;
     ooc::RadixSortRowIndices(bytes.data(), ptrs.size(), width, &order);
 
@@ -3042,10 +3048,14 @@ TEST(TupleRowLayoutTest, AppendAdoptGatherHashEqualAndRadixSort) {
           .col_idx = 0, .ascending = true, .nulls_first = false},
       ooc::RadixSortKeySpec{
           .col_idx = 1, .ascending = false, .nulls_first = false}};
-  const size_t kw = ooc::ComputeNormalizedKeyWidth(layout, sort_specs);
+  std::vector<JitSortKeySpec> jit_specs;
+  ASSERT_TRUE(ooc::BuildJitSortKeySpecs(layout, sort_specs, &jit_specs));
+  const size_t kw = SortKeyLayout::Build(jit_specs).key_width;
   ASSERT_GT(kw, 0U);
   std::vector<uint8_t> norm(ptrs.size() * kw);
-  ooc::EncodeNormalizedSortKeys(layout, ptrs, sort_specs, kw, norm.data());
+  ASSERT_TRUE(EncodeSortKeysRowsTierC0(jit_specs, {.row_ptrs = ptrs.data(),
+                                                   .count = ptrs.size(),
+                                                   .out_keys = norm.data()}));
   std::vector<uint32_t> order;
   ooc::RadixSortRowIndices(norm.data(), ptrs.size(), kw, &order);
 
@@ -3508,8 +3518,13 @@ TEST(TupleRowLayoutTest, PackedDecimal64And128WidthKeysAndAtomicReject) {
   EXPECT_FALSE(ooc::TupleRowKeysEqual(packed, ptrs[2], batch1, 0, k1, k1));
   EXPECT_FALSE(ooc::TupleRowKeysEqual(packed, ptrs[1], probe, 1, k0, k0));
   EXPECT_TRUE(ooc::TupleRowKeysEqual(packed, ptrs[1], probe, 1, k0, k0, true));
-  const ooc::RadixSortKeySpec spec[] = {{.col_idx = 0}};
-  EXPECT_EQ(ooc::ComputeNormalizedKeyWidth(packed, spec), 0U);
+  const ooc::RadixSortKeySpec spec64[] = {{.col_idx = 0}};
+  const ooc::RadixSortKeySpec spec128[] = {{.col_idx = 1}};
+  std::vector<JitSortKeySpec> jit_specs;
+  EXPECT_TRUE(ooc::BuildJitSortKeySpecs(packed, spec64, &jit_specs));
+  ASSERT_EQ(jit_specs.size(), 1U);
+  EXPECT_EQ(jit_specs[0].kind, JitSortKeyKind::kDec64);
+  EXPECT_FALSE(ooc::BuildJitSortKeySpecs(packed, spec128, &jit_specs));
 
   ptrs.push_back(nullptr);
   DataChunk gathered;
@@ -3889,11 +3904,15 @@ TEST(TupleRowLayoutTest, NativeTemporalLayoutHashEqualGatherAndRadixSort) {
       for (bool nf : {true, false}) {
         const ooc::RadixSortKeySpec spec{
             .col_idx = c, .ascending = asc, .nulls_first = nf};
-        const size_t kw = ooc::ComputeNormalizedKeyWidth(layout, {&spec, 1});
+        std::vector<JitSortKeySpec> jit_specs;
+        ASSERT_TRUE(ooc::BuildJitSortKeySpecs(layout, {&spec, 1}, &jit_specs));
+        const size_t kw = SortKeyLayout::Build(jit_specs).key_width;
         ASSERT_EQ(kw, expected_widths[c]);
         std::vector<uint8_t> norm(rows.size() * kw);
-        ooc::EncodeNormalizedSortKeys(layout, base_ptrs, {&spec, 1}, kw,
-                                      norm.data());
+        ASSERT_TRUE(
+            EncodeSortKeysRowsTierC0(jit_specs, {.row_ptrs = base_ptrs.data(),
+                                                 .count = base_ptrs.size(),
+                                                 .out_keys = norm.data()}));
         std::vector<uint32_t> order;
         ooc::RadixSortRowIndices(norm.data(), rows.size(), kw, &order);
         const SortKeyOrder ref(asc, nf);

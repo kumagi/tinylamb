@@ -18964,18 +18964,6 @@ TEST(JitTest, K15SortStageLayoutValidationCacheAndAllKeyTypesParity) {
         }};
         const SortKeyLayout layout = SortKeyLayout::Build(specs);
         ASSERT_TRUE(layout.Valid());
-        std::vector<ooc::RadixSortKeySpec> ooc_keys(specs.size());
-        for (size_t k = 0; k < specs.size(); ++k) {
-          ooc_keys[k] = {.col_idx = k,
-                         .ascending = specs[k].ascending,
-                         .nulls_first = specs[k].nulls_first};
-        }
-        const size_t ooc_w =
-            ooc::ComputeNormalizedKeyWidth(row_layout, ooc_keys, pfx);
-        ASSERT_EQ(layout.key_width, ooc_w);
-        std::vector<uint8_t> ooc_out(n * ooc_w, 0xaa);
-        ooc::EncodeNormalizedSortKeys(row_layout, row_ptrs, ooc_keys, ooc_w,
-                                      ooc_out.data(), pfx);
 
         std::vector<uint8_t> c0_col(n * layout.key_width, 0xbb);
         std::vector<uint8_t> c0_row(n * layout.key_width, 0xcc);
@@ -18995,8 +18983,7 @@ TEST(JitTest, K15SortStageLayoutValidationCacheAndAllKeyTypesParity) {
                     .out_keys = c0_row.data(),
                     .out_diff_mask = c0_rdiff.data(),
                     .out_needs_tiebreak = &c0_tb_row}));
-        EXPECT_EQ(c0_col, ooc_out);
-        EXPECT_EQ(c0_row, ooc_out);
+        EXPECT_EQ(c0_row, c0_col);
         EXPECT_EQ(c0_rdiff, c0_diff);
         EXPECT_EQ(c0_tb_col, 1U);
         EXPECT_EQ(c0_tb_row, 1U);
@@ -19026,8 +19013,8 @@ TEST(JitTest, K15SortStageLayoutValidationCacheAndAllKeyTypesParity) {
                                           .out_keys = j_row.data(),
                                           .out_diff_mask = j_rdiff.data(),
                                           .out_needs_tiebreak = &j_tb_row}));
-          EXPECT_EQ(j_col, ooc_out) << t;
-          EXPECT_EQ(j_row, ooc_out) << t;
+          EXPECT_EQ(j_col, c0_col) << t;
+          EXPECT_EQ(j_row, c0_col) << t;
           EXPECT_EQ(j_diff, c0_diff) << t;
           EXPECT_EQ(j_rdiff, c0_diff) << t;
           EXPECT_EQ(j_tb_col, 1U) << t;

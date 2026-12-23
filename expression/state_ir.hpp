@@ -543,9 +543,8 @@ enum class JitSortKeyKind : uint8_t {
 // Compile-time specification of one sort key column.
 // When `nullable` is true, encoded keys emit a leading 1-byte null tag
 // (`0` = NULLS FIRST, `1` = non-null, `2` = NULLS LAST) followed by the
-// big-endian order-preserving payload (byte-identical to
-// `ooc::EncodeNormalizedSortKeys`: all-zero payload for numeric/temporal NULL,
-// `ascending ? 0x00 : 0xff` for `kVarChar`/`kBytes` NULL).
+// big-endian order-preserving payload (all-zero payload for numeric/temporal
+// NULL, `ascending ? 0x00 : 0xff` for `kVarChar`/`kBytes` NULL).
 // When `nullable` is false, the 1-byte null tag is omitted.
 struct JitSortKeySpec {
   JitSortKeyKind kind{JitSortKeyKind::kInt64};
