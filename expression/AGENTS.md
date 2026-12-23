@@ -88,6 +88,26 @@ after clearing null-supplying columns via `Column::Projected`.
     **Tier D** (diagnostic) strips optional attrs/metadata/poison flags,
     disables loop vectorization, runs `mem2reg` + `CodeGenOptLevel::None`, and
     adds entry-point pointer-disjointness checks.
+  - **M12 async Tier-up**: `CompileStage` returns a recipe-only handle and
+    `RunStage` compiles missing lazy variants asynchronously on
+    `TrySubmitBackgroundTask` (1..2 workers, 64-slot bounded ring,
+    `common/parallel_work.hpp`) with per-variant single-flight `atomic<bool>`
+    guards (checked before `CanRunAsyncJit()` on pending batches) and
+    `release`/`acquire` publication of `variant_fns` after `variant_jits`.
+    While compiling (or on queue backpressure), `RunStage` executes `Tier C0`
+    and picks up the native pointer atomically at the next batch/morsel
+    boundary. (`CompileReduceStage`/`RunReduceStage` remain synchronous until
+    `OocGroupAggSink` supports atomic non-JIT fallback rollback and a
+    pending-state bypass without triggering synchronous
+    `CompileGroupedAggStage`.) Set
+    `TINYLAMB_JIT_SYNC=1` (or run with `ParallelWorkerCount(2) <= 1` or a
+    non-empty `TINYLAMB_JIT_DUMP_DIR`) for
+    synchronous compilation; a main-thread TLS shutdown guard drains/stops the
+    background pool before any static/`__cxa_atexit` destructor (including
+    `libLLVM` function-local statics), and `atexit` repeats the idempotent stop
+    before flushing `JitStatsRegistry`. `PlanCache` keeps immutable `StageProgram`s via
+    `CompiledPlan::program` (`HighQuery`) and re-binds JIT kernels via `Lookup*`
+    (no pinned `WeakHandle`). Formal protocol model: `tlaplus/JitAsyncTierUp.tla`.
   - **Strict FP, helpers, & observability**: `fast`/`reassoc`/`contract`/`nsz`
     are strictly forbidden (`ExactF64Sum` is bit-exact, `±0.0` handled inline).
     Runtime helpers are registered via ORC `absoluteSymbols` (no `inttoptr`

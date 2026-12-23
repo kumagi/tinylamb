@@ -155,8 +155,9 @@ subtrees; LLVM masks errors in inactive arms and replays the batch in order
 if a live operation fails. Expressions that do not lower to LambIR stages
 fall back to the AST evaluator (both the legacy `JitBranchlessProgram` and the
 `BytecodeProgram` stack VM were retired in W2.3).
-Diagnostic env vars `TINYLAMB_JIT_DISABLE_OPT`, `TINYLAMB_JIT_TIER`, and
-`TINYLAMB_JIT_DUMP_DIR` control LLVM optimization, tier selection (`a|b|d|ast`),
+Diagnostic env vars `TINYLAMB_JIT_DISABLE_OPT`, `TINYLAMB_JIT_SYNC`,
+`TINYLAMB_JIT_TIER`, and `TINYLAMB_JIT_DUMP_DIR` control LLVM optimization,
+synchronous vs asynchronous M12 tier-up, tier selection (`a|b|d|ast`),
 and IR/object dumps (see `docs/jit_profile.md` and
 `docs/environment_variables.md`). Coverage lives in
 `differential_test.cpp` (`Evaluate_LogicalShortCircuitErrors_MatchAcrossPaths`).
@@ -306,8 +307,16 @@ severe cache pressure. The module must be destroyed before its LLVM
 context on every exit, including rejected compilations.
 
 Promotion rules (default: `JitDefaultThresholdRows()` = 1,024 rows, or early promotion at `JitEarlyPromotionRows()` = 1,024 rows on a full 1,024-row batch, overridable via `TINYLAMB_JIT_THRESHOLD_ROWS` / `TINYLAMB_JIT_EARLY_PROMOTION_ROWS`) live in executor
-code and `docs/jit_profile.md`. **New JIT shapes must lower through the
-canonical LambIR `StageProgram` (`Tier C0` parity)**, not ad-hoc AST rewrites.
+code and `docs/jit_profile.md`. When `ParallelWorkerCount(2) > 1`,
+`TINYLAMB_JIT_DUMP_DIR` is unset/empty, and `TINYLAMB_JIT_SYNC` is unset/falsy
+(M12), lazy stage variants (`RunStage`) compile asynchronously via a
+single-flight job on the bounded `TrySubmitBackgroundTask` pool while the
+calling thread immediately executes `Tier C0` and swaps to the compiled function
+atomically at the next batch/morsel boundary. (`CompileReduceStage` and
+`RunReduceStage` remain synchronous until `OocGroupAggSink` supports atomic
+non-JIT fallback rollback and pending-state bypass.) **New JIT shapes must lower
+through the canonical LambIR `StageProgram` (`Tier C0` parity)**, not ad-hoc AST
+rewrites.
 
 ## Three execution tiers (one semantic contract)
 

@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
@@ -94,6 +95,7 @@ TEST(JitTest, DumpPairsStageAndGroupIRBeforeAndAfterOptimization) {
     std::error_code ignored;
     fs::remove_all(dir, ignored);
   });
+  DrainBackgroundTasksForTest();
   const ScopedEnvVar dump("TINYLAMB_JIT_DUMP_DIR", dir.string().c_str());
   (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   const JitGroupAggSpec specs[] = {
@@ -424,6 +426,7 @@ TEST(JitTest, NumericArenaFailureCannotBeCaughtByIsError) {
   ASSERT_TRUE(program.NeedsArena());
   auto kernel = JitInt64Kernels::CompileStage(program);
   ASSERT_TRUE(kernel);
+  ASSERT_TRUE(WarmStage(kernel, /*variant=*/1));
   QueryMemoryCoordinator coordinator(nullptr);
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant, coordinator.AcquireGrant(1));
   LambStageArena arena(&grant);
@@ -2360,6 +2363,7 @@ TEST(JitTest, BatchSelectionBranchesAndRebindsFrames) {
   };
   const std::array inputs{K::Input::kPassThrough, K::Input::kSelection,
                           K::Input::kDense};
+  DrainBackgroundTasksForTest();
   const uint64_t compiles_before = jit_detail::TotalJitCompilesForTest();
   const size_t cached_before =
       jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
@@ -4420,6 +4424,7 @@ struct IrDumpCapture {
   ScopedEnvVar tier_env;
 
   static std::filesystem::path MakeDir() {
+    DrainBackgroundTasksForTest();
     auto p = std::filesystem::temp_directory_path() /
              ("lamb-ir-step0-" + RandomString());
     std::filesystem::create_directories(p);
@@ -4435,6 +4440,7 @@ struct IrDumpCapture {
   }
 
   ~IrDumpCapture() {
+    DrainBackgroundTasksForTest();
     std::error_code ignored;
     std::filesystem::remove_all(dir, ignored);
   }
@@ -5540,6 +5546,7 @@ TEST(JitTest, Step0LookupNeverCompilesAndCacheHoldsOver64Kernels) {
   const JitPackedLayout layout{.bits = 7};
   const uint8_t col_map[] = {0};
 
+  DrainBackgroundTasksForTest();
   const uint64_t before = jit_detail::TotalJitCompilesForTest();
   EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
   EXPECT_FALSE(JitInt64Kernels::LookupStage(progs, &pred).has_value());
@@ -12721,6 +12728,7 @@ TEST(JitTest, DisableOptEnvIsolatesJitCaches) {
   };
   ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
   ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
+  DrainBackgroundTasksForTest();
   const uint64_t before = jit_detail::TotalJitCompilesForTest();
 
   {
@@ -13509,6 +13517,7 @@ TEST(JitTest, M10SlabMemoryManagerWxCoalesceExhaustionAndSmallPic) {
   using enum LambScalar::Kind;
   auto& cache = jit_detail::JitCacheRegistry::Global();
   auto& budget = ProcessMemoryBudget::Global();
+  DrainBackgroundTasksForTest();
   (void)cache.Reclaim(SIZE_MAX);
 
   // Warm the singleton engine before recording baseline, then clear cache.
@@ -13893,6 +13902,7 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
     return;
   }
 
+  DrainBackgroundTasksForTest();
   (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   const uint64_t c0 = jit_detail::TotalJitCompilesForTest();
 
@@ -14018,6 +14028,7 @@ TEST(JitTest, K12FlatAoS16ProbeAndSwissGroup16) {
 }
 
 TEST(JitTest, ProbeFlatAoS16BatchDirectAndPrefetchRingZeroLlvm) {
+  DrainBackgroundTasksForTest();
   const uint64_t compiles_before = jit_detail::TotalJitCompilesForTest();
   // count == 0 must never dereference any pointer.
   ProbeFlatAoS16Batch(nullptr, 0, nullptr, nullptr, 0, 0, 0, nullptr);
@@ -14121,6 +14132,7 @@ TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
   zm_small.Add(Value(int64_t{10}));
   const Guard<const ZoneMap*> g_small[] = {Guard<const ZoneMap*>{&zm_small}};
   const StageInputGuards sig_small{.zone_maps = g_small};
+  DrainBackgroundTasksForTest();
   const uint64_t c0 = jit_detail::TotalJitCompilesForTest();
   auto kc_base = JitInt64Kernels::CompileStage(cmp_prog);
   ASSERT_TRUE(WarmStage(kc_base));
@@ -14159,6 +14171,7 @@ TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
     };
   };
 
+  DrainBackgroundTasksForTest();
   const uint64_t b0 = jit_detail::TotalJitCompilesForTest();
   auto k_ung = JitInt64Kernels::CompileStage(add4);
   ASSERT_TRUE(WarmStage(k_ung));
@@ -15017,6 +15030,8 @@ TEST(JitTest, E20DoubleOptCoalescingAndEdgeCases) {
 TEST(JitTest, L18LazyVariantsTierC0TailAndSlabFallback) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  DrainBackgroundTasksForTest();
   (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   const LambScalar prog(
       {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {}, {},
@@ -15099,6 +15114,7 @@ TEST(JitTest, L18ConcurrentFirstVariantAndCancelFallback) {
       {}, {733107});
   auto kr = JitInt64Kernels::CompileStage(race_prog);
   ASSERT_TRUE(kr);
+  DrainBackgroundTasksForTest();
   const uint64_t before = jit_detail::TotalJitCompilesForTest();
   std::atomic<size_t> mismatches{0};
 
@@ -15118,6 +15134,16 @@ TEST(JitTest, L18ConcurrentFirstVariantAndCancelFallback) {
     }
   });
   ASSERT_EQ(st, Status::kSuccess);
+  DrainBackgroundTasksForTest();
+  {
+    std::vector<int64_t> px(kN), pout(kN, 0);
+    std::array<uint64_t, 2> pnf{~0ULL, ~0ULL};
+    for (size_t i = 0; i < kN; ++i) px[i] = static_cast<int64_t>(i);
+    const LambScalar::Input pin{px.data(), nullptr};
+    ASSERT_EQ(kr->RunStage(&pin, nullptr, nullptr, kN, pout.data(), pnf.data()),
+              kN);
+    for (size_t i = 0; i < kN; ++i) EXPECT_EQ(pout[i], px[i] + 733107);
+  }
 
   EXPECT_EQ(mismatches.load(), 0U);
   EXPECT_LE(jit_detail::TotalJitCompilesForTest() - before, 1U);
@@ -15127,6 +15153,7 @@ TEST(JitTest, L18ConcurrentFirstVariantAndCancelFallback) {
       {}, {733109});
   auto kc = JitInt64Kernels::CompileStage(cancel_prog);
   ASSERT_TRUE(kc);
+  DrainBackgroundTasksForTest();
   const uint64_t c_before = jit_detail::TotalJitCompilesForTest();
   std::vector<int64_t> x(kN), out(kN, 0);
   std::array<uint64_t, 2> nf{0, 0};
@@ -15144,6 +15171,7 @@ TEST(JitTest, L18ConcurrentFirstVariantAndCancelFallback) {
               kN);
   }
 
+  DrainBackgroundTasksForTest();
   EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), c_before);
   for (size_t i = 0; i < kN; ++i) ASSERT_EQ(out[i], x[i] + 733109);
 }
@@ -15152,6 +15180,7 @@ TEST(JitTest, M12ContextPoolReuseAndReleaseCode) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;
   using Mode = jit_detail::JitCacheRegistry::Mode;
+  DrainBackgroundTasksForTest();
   (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX,
                                                        Mode::kReleaseCode);
   EXPECT_EQ(jit_detail::IdleJitContextsForTest(), 0U);
@@ -18402,6 +18431,211 @@ TEST(JitTest, PackedSelectionMixedFastLanesAndSequentialHeadPeel) {
       }
     }
   }
+}
+
+TEST(JitTest, M12AsyncTierUpPromotionTimingParityAndSingleFlight) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  if (ParallelWorkerCount(2) <= 1) GTEST_SKIP();
+  const ScopedEnvVar no_dump("TINYLAMB_JIT_DUMP_DIR", nullptr);
+  const ScopeExit drain_before_restore([] { DrainBackgroundTasksForTest(); });
+  using enum LambScalar::Kind;
+  constexpr size_t kMorsels = 10;
+  constexpr size_t kRows = 128;
+  constexpr size_t kWords = (kRows + 63U) / 64U;
+  auto next_u64 = [](uint64_t& s) noexcept {
+    s += 0x9e3779b97f4a7c15ULL;
+    uint64_t z = s;
+    z = (z ^ (z >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27U)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31U);
+  };
+  auto run_all =
+      [&](const JitInt64Kernels* k, const LambScalar& prog, bool with_nulls,
+          bool with_sel, const std::vector<int64_t>& xs,
+          const std::vector<uint64_t>& nbm, const std::vector<uint32_t>& sel,
+          size_t release_at, std::vector<int64_t>* out_vals,
+          std::vector<uint64_t>* out_nulls, std::vector<uint64_t>* out_counts) {
+        out_vals->assign(kMorsels * kRows, 0);
+        out_nulls->assign(kMorsels * kWords, ~0ULL);
+        out_counts->assign(kMorsels, 0);
+        std::atomic<bool> release{release_at == 0};
+        const auto safety =
+            std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        const ScopeExit unblock([&] {
+          release.store(true, std::memory_order_release);
+          DrainBackgroundTasksForTest();
+        });
+        if (release_at > 0) {
+          DrainBackgroundTasksForTest();
+          for (size_t b = 0; b < 2; ++b) {
+            (void)TrySubmitBackgroundTask([&] {
+              while (!release.load(std::memory_order_acquire) &&
+                     std::chrono::steady_clock::now() < safety) {
+                std::this_thread::yield();
+              }
+            });
+          }
+        }
+        const LambScalar* progs[] = {&prog};
+        for (size_t m = 0; m < kMorsels; ++m) {
+          if (release_at > 0 && m == release_at) {
+            release.store(true, std::memory_order_release);
+            DrainBackgroundTasksForTest();
+          }
+          const int64_t* mx = xs.data() + m * kRows;
+          const uint64_t* mnb =
+              with_nulls ? (nbm.data() + m * kWords) : nullptr;
+          const uint32_t* msel = with_sel ? (sel.data() + m * kRows) : nullptr;
+          int64_t* mo = out_vals->data() + m * kRows;
+          uint64_t* mno = out_nulls->data() + m * kWords;
+          const LambScalar::Input in{mx, mnb};
+          if (k != nullptr) {
+            (*out_counts)[m] = k->RunStage(&in, nullptr, msel, kRows, mo, mno);
+          } else {
+            const LambScalar::Output out_spec{&in, nullptr, mo, mno};
+            (*out_counts)[m] =
+                RunStageTierC0(progs, nullptr, std::span(&out_spec, 1), msel, 0,
+                               kRows, nullptr, nullptr, nullptr, nullptr);
+          }
+        }
+      };
+  constexpr std::array<size_t, 5> kCutoffs{0, 1, 2, 4, 8};
+  size_t stage_diffs = 0;
+  size_t stage_compile_violations = 0;
+  size_t stage_compile_missing = 0;
+  uint64_t sync_first_compiles = 0;
+  uint64_t sync_first_ret = 0;
+
+  {
+    const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+    DrainBackgroundTasksForTest();
+    const LambScalar sp(
+        {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {},
+        {}, {}, {9911700});
+    auto sk = JitInt64Kernels::CompileStage(sp);
+    ASSERT_TRUE(sk);
+    const uint64_t c0 = jit_detail::TotalJitCompilesForTest();
+    std::vector<int64_t> sx(kRows, 7), so(kRows, 0);
+    std::array<uint64_t, kWords> sn{};
+    const LambScalar::Input sin{sx.data(), nullptr};
+    sync_first_ret =
+        sk->RunStage(&sin, nullptr, nullptr, kRows, so.data(), sn.data());
+    sync_first_compiles = jit_detail::TotalJitCompilesForTest() - c0;
+  }
+  for (size_t mode = 0; mode < 3; ++mode) {
+    const bool with_nulls = mode >= 1;
+    const bool with_sel = mode == 2;
+    for (size_t ci = 0; ci < kCutoffs.size(); ++ci) {
+      const size_t cutoff = kCutoffs[ci];
+      const int64_t imm = 9911710 + static_cast<int64_t>(mode * 16 + ci);
+      const LambScalar prog(
+          {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {},
+          {}, {}, {imm});
+      uint64_t seed = 0x12345678ULL ^ (mode * 131U + cutoff * 17U);
+      std::vector<int64_t> xs(kMorsels * kRows);
+      std::vector<uint64_t> nbm(kMorsels * kWords, 0);
+      std::vector<uint32_t> sel(kMorsels * kRows);
+      for (size_t i = 0; i < xs.size(); ++i) {
+        xs[i] = static_cast<int64_t>(next_u64(seed) % 200001ULL) - 100000;
+      }
+      for (size_t w = 0; w < nbm.size(); ++w) {
+        nbm[w] = next_u64(seed) & next_u64(seed);
+      }
+      for (size_t m = 0; m < kMorsels; ++m) {
+        for (size_t i = 0; i < kRows; ++i) {
+          sel[m * kRows + i] = static_cast<uint32_t>(kRows - 1U - i);
+        }
+      }
+      std::vector<int64_t> c0_vals, sync_vals, async_vals;
+      std::vector<uint64_t> c0_nulls, sync_nulls, async_nulls;
+      std::vector<uint64_t> c0_cnt, sync_cnt, async_cnt;
+      run_all(nullptr, prog, with_nulls, with_sel, xs, nbm, sel, 0, &c0_vals,
+              &c0_nulls, &c0_cnt);
+      {
+        const ScopedEnvVar async_env("TINYLAMB_JIT_SYNC",
+                                     cutoff == 0 ? "1" : "0");
+        DrainBackgroundTasksForTest();
+        auto ak = JitInt64Kernels::CompileStage(prog);
+        ASSERT_TRUE(ak);
+        const uint64_t before = jit_detail::TotalJitCompilesForTest();
+        run_all(&*ak, prog, with_nulls, with_sel, xs, nbm, sel, cutoff,
+                &async_vals, &async_nulls, &async_cnt);
+        DrainBackgroundTasksForTest();
+        const uint64_t delta = jit_detail::TotalJitCompilesForTest() - before;
+        if (delta > 1U) ++stage_compile_violations;
+        if (delta == 0U && cutoff == 0U) ++stage_compile_missing;
+      }
+      {
+        const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+        auto sk = JitInt64Kernels::CompileStage(prog);
+        ASSERT_TRUE(sk);
+        run_all(&*sk, prog, with_nulls, with_sel, xs, nbm, sel, 0, &sync_vals,
+                &sync_nulls, &sync_cnt);
+      }
+      bool diff = (async_nulls != c0_nulls || async_cnt != c0_cnt ||
+                   async_nulls != sync_nulls || async_cnt != sync_cnt);
+      for (size_t m = 0; !diff && m < kMorsels; ++m) {
+        const uint64_t* nb = async_nulls.data() + m * kWords;
+        for (size_t i = 0; i < kRows; ++i) {
+          if (((nb[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL) continue;
+          const size_t idx = m * kRows + i;
+          if (async_vals[idx] != c0_vals[idx] ||
+              async_vals[idx] != sync_vals[idx]) {
+            diff = true;
+            break;
+          }
+        }
+      }
+      if (diff) ++stage_diffs;
+    }
+  }
+  std::atomic<size_t> sf_diffs{0};
+  uint64_t sf_compiles = 0;
+  {
+    const ScopedEnvVar async_env("TINYLAMB_JIT_SYNC", "0");
+    const LambScalar sf_prog(
+        {{kInput, 0}, {kImm, 0}, {kBinary, 0, 1, BinaryOperation::kAdd}}, {},
+        {}, {}, {9911779});
+    auto sfk = JitInt64Kernels::CompileStage(sf_prog);
+    ASSERT_TRUE(sfk);
+    DrainBackgroundTasksForTest();
+    const uint64_t b0 = jit_detail::TotalJitCompilesForTest();
+    const Status st = RunParallelTasks(8, [&](size_t w) {
+      std::vector<int64_t> x(kRows), o(kRows, 0);
+      std::array<uint64_t, kWords> nf{~0ULL, ~0ULL};
+      for (size_t i = 0; i < kRows; ++i)
+        x[i] = static_cast<int64_t>(w * 200 + i);
+      const LambScalar::Input in{x.data(), nullptr};
+      if (sfk->RunStage(&in, nullptr, nullptr, kRows, o.data(), nf.data()) !=
+          kRows) {
+        sf_diffs.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
+      for (size_t i = 0; i < kRows; ++i) {
+        if (o[i] != x[i] + 9911779) {
+          sf_diffs.fetch_add(1, std::memory_order_relaxed);
+        }
+      }
+    });
+    ASSERT_EQ(st, Status::kSuccess);
+    DrainBackgroundTasksForTest();
+    sf_compiles = jit_detail::TotalJitCompilesForTest() - b0;
+    std::vector<int64_t> x(kRows, 1), o(kRows, 0);
+    std::array<uint64_t, kWords> nf{~0ULL, ~0ULL};
+    const LambScalar::Input in{x.data(), nullptr};
+    if (sfk->RunStage(&in, nullptr, nullptr, kRows, o.data(), nf.data()) !=
+        kRows) {
+      sf_diffs.fetch_add(1, std::memory_order_relaxed);
+    }
+  }
+
+  EXPECT_EQ(sync_first_ret, kRows);
+  EXPECT_EQ(sync_first_compiles, 1U);
+  EXPECT_EQ(stage_diffs, 0U);
+  EXPECT_EQ(stage_compile_violations, 0U);
+  EXPECT_EQ(stage_compile_missing, 0U);
+  EXPECT_EQ(sf_diffs.load(), 0U);
+  EXPECT_EQ(sf_compiles, 1U);
 }
 
 }  // namespace tinylamb

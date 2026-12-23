@@ -152,7 +152,8 @@ class JitInt64Kernels {
       const uint32_t* selection, uint64_t count, uint32_t* logical_rows,
       LambStageArena* arena = nullptr) const noexcept;
   // Codes start at row zero of the packed region, even for a slice.
-  // The optional byte null map and returned ordinals are slice-relative.
+  // The optional LSB-first uint64_t null bitmap (offset by `null_offset`) and
+  // returned ordinals are slice-relative.
   // Dictionary mode ignores base and takes unaligned INT64 entries
   // in big-endian order for MSB-first codes and native order otherwise.
   [[nodiscard]] uint64_t RunPackedSelection(

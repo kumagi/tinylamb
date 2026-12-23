@@ -33,6 +33,7 @@
 #include "common/literal_like_pattern.hpp"
 #include "common/log_message.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/int128_conversion.hpp"
 #include "common/platform/process.hpp"
 #include "common/regex_guard.hpp"
@@ -596,6 +597,7 @@ struct CachedEnvBool {
 };
 #ifdef TINYLAMB_HAS_LLVM
 CachedEnvBool g_disable_jit_opt_env{"TINYLAMB_JIT_DISABLE_OPT"};
+CachedEnvBool g_jit_sync_env{"TINYLAMB_JIT_SYNC"};
 template <typename T>
 bool OkOrConsume(llvm::Expected<T>& exp) {
   if (exp) {
@@ -1881,8 +1883,9 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
     (void)std::atexit([] {
-      JitStatsRegistry::Global().Flush();
       JitProcessExitingFlag().store(true, std::memory_order_release);
+      StopBackgroundTasksForShutdown();
+      JitStatsRegistry::Global().Flush();
     });
   });
   auto target = llvm::orc::JITTargetMachineBuilder::detectHost();
@@ -2284,6 +2287,18 @@ void DisableFnLoopVectorization(llvm::Function& fn) {
 }
 void DisableFnLoopLicm(llvm::Function& fn) { DisableLoopLicm(fn); }
 bool IsJitOptDisabled() noexcept { return g_disable_jit_opt_env.Get(); }
+bool CanRunAsyncJit() noexcept {
+  if (g_jit_sync_env.Get() || IsJitProcessExiting()) return false;
+  if (const char* dump_dir = platform::GetEnv("TINYLAMB_JIT_DUMP_DIR");
+      dump_dir != nullptr && *dump_dir != '\0') {
+    return false;
+  }
+  try {
+    return ParallelWorkerCount(2) > 1;
+  } catch (...) {
+    return false;
+  }
+}
 #endif
 uint64_t TotalJitRemovalsForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
@@ -2344,6 +2359,7 @@ JitSlabStatsForTest GetJitSlabStatsForTest() noexcept {
 ScopedJitSlabCapForTest::ScopedJitSlabCapForTest(
     size_t max_committed_bytes) noexcept {
 #ifdef TINYLAMB_HAS_LLVM
+  DrainBackgroundTasksForTest();
   auto& engine = SharedOrcJitEngine::Global();
   if (engine.Available()) {
     prev_ = engine.SetSlabCapForTest(max_committed_bytes);
@@ -2357,6 +2373,7 @@ ScopedJitSlabCapForTest::ScopedJitSlabCapForTest(
 }
 ScopedJitSlabCapForTest::~ScopedJitSlabCapForTest() noexcept {
 #ifdef TINYLAMB_HAS_LLVM
+  DrainBackgroundTasksForTest();
   if (active_ && !IsJitProcessExiting()) {
     (void)SharedOrcJitEngine::Global().SetSlabCapForTest(prev_);
     g_jit_reclaim_epoch.fetch_add(1, std::memory_order_release);
@@ -2917,7 +2934,7 @@ bool CheckGroupAggDenseDisjoint(
   return true;
 }
 }  // namespace
-struct JitInt64Kernels::Impl {
+struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   static OptK Wrap(shared_ptr<Impl> p, bool cache_hit) {
     return p ? OptK(JitInt64Kernels(std::move(p), cache_hit)) : std::nullopt;
   }
@@ -3058,8 +3075,9 @@ struct JitInt64Kernels::Impl {
   StageFn CompileVariantUnlocked(
       Variant v, shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
       bool* permanent_error) const;
-  StageFn EnsureVariant(Variant v) noexcept;
+  StageFn EnsureVariant(Variant v, bool block_if_busy = false) noexcept;
   ReduceFn EnsureReduceFn(bool two_limb) noexcept;
+  void ScheduleVariantAsync(Variant v) noexcept;
 #endif
   struct SameFrameAlias {
     uint32_t frame{};
@@ -3070,6 +3088,7 @@ struct JitInt64Kernels::Impl {
   // 0 = never failed; UINT64_MAX = permanent failure; otherwise the reclaim
   // epoch observed when a transient slab/kColumnar compile shortfall occurred.
   array<std::atomic<uint64_t>, kVariantCount> variant_failed_epoch{};
+  array<std::atomic<bool>, kVariantCount> variant_in_flight{};
   std::mutex variant_mu_;
   string cache_key;
   std::unique_ptr<StageRecipe> recipe;
@@ -3458,7 +3477,7 @@ bool JitInt64Kernels::WarmStageVariantForTest(uint8_t variant) const noexcept {
   if (impl_->variant_fns[vidx].load(std::memory_order_acquire) != nullptr) {
     return true;
   }
-  return impl_->EnsureVariant(v) != nullptr;
+  return impl_->EnsureVariant(v, /*block_if_busy=*/true) != nullptr;
 #else
   (void)variant;
   return false;
@@ -5579,7 +5598,14 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   const auto vidx = static_cast<size_t>(v);
   Impl::StageFn fn = impl_->variant_fns[vidx].load(std::memory_order_acquire);
   if (fn == nullptr) {
-    fn = impl_->EnsureVariant(v);
+    if (impl_->variant_in_flight[vidx].load(std::memory_order_acquire)) {
+      return run_c0(0ULL, 0ULL);
+    }
+    if (jit_detail::CanRunAsyncJit()) {
+      impl_->ScheduleVariantAsync(v);
+    } else {
+      fn = impl_->EnsureVariant(v);
+    }
     if (fn == nullptr) return run_c0(0ULL, 0ULL);
   }
   const uint64_t exec_rows = simd_dense ? (count & ~uint64_t{63}) : count;
@@ -18444,9 +18470,11 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
 }
 
 JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::EnsureVariant(
-    Variant v) noexcept {
+    Variant v, bool block_if_busy) noexcept {
   const auto vidx = static_cast<size_t>(v);
-  if (vidx >= kVariantCount) return nullptr;
+  if (vidx >= kVariantCount || jit_detail::IsJitProcessExiting()) {
+    return nullptr;
+  }
   const auto failed_is_suppressed = [&](uint64_t failed_ep) noexcept {
     return failed_ep == UINT64_MAX ||
            (failed_ep != 0 && failed_ep == jit_detail::g_jit_reclaim_epoch.load(
@@ -18476,8 +18504,13 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::EnsureVariant(
               .count() >= deadline_ns) {
     return nullptr;
   }
-  std::unique_lock lk(variant_mu_, std::try_to_lock);
-  if (!lk.owns_lock()) return nullptr;
+  std::unique_lock lk(variant_mu_, std::defer_lock);
+  if (block_if_busy) {
+    lk.lock();
+  } else if (!lk.try_lock()) {
+    return nullptr;
+  }
+  if (jit_detail::IsJitProcessExiting()) return nullptr;
   if (StageFn existing = variant_fns[vidx].load(std::memory_order_relaxed)) {
     return existing;
   }
@@ -18509,13 +18542,76 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::EnsureVariant(
     return nullptr;
   }
   lk.unlock();
-  if (charged_bytes > 0 && !cache_key.empty()) {
+  if (charged_bytes > 0 && !cache_key.empty() &&
+      !jit_detail::IsJitProcessExiting()) {
     try {
       (void)Int64KernelsCache().AddEntryBytes(cache_key, this, charged_bytes);
     } catch (...) {
     }
   }
   return fn;
+}
+
+void JitInt64Kernels::Impl::ScheduleVariantAsync(Variant v) noexcept {
+  const auto vidx = static_cast<size_t>(v);
+  if (vidx >= kVariantCount || jit_detail::IsJitProcessExiting() ||
+      variant_fns[vidx].load(std::memory_order_acquire) != nullptr) {
+    return;
+  }
+  const uint64_t failed_ep =
+      variant_failed_epoch[vidx].load(std::memory_order_acquire);
+  if (failed_ep == UINT64_MAX ||
+      (failed_ep != 0 && failed_ep == jit_detail::g_jit_reclaim_epoch.load(
+                                          std::memory_order_acquire))) {
+    return;
+  }
+  const auto& mem_budget = ProcessMemoryBudget::Global();
+  const size_t col_limit = mem_budget.ColumnarPoolLimit();
+  if ((col_limit != 0 &&
+       col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
+      (mem_budget.Limit() != 0 &&
+       mem_budget.Limit() <
+           jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
+    return;
+  }
+  const auto* cancel_flag = ThreadStatementCancelFlag();
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+    return;
+  }
+  const int64_t deadline_ns = ThreadStatementDeadlineNs();
+  if (deadline_ns != 0 &&
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+              .count() >= deadline_ns) {
+    return;
+  }
+  if (variant_in_flight[vidx].exchange(true, std::memory_order_acq_rel)) {
+    return;
+  }
+  if (variant_fns[vidx].load(std::memory_order_acquire) != nullptr) {
+    variant_in_flight[vidx].store(false, std::memory_order_release);
+    return;
+  }
+  shared_ptr<Impl> self = weak_from_this().lock();
+  if (!self) {
+    variant_in_flight[vidx].store(false, std::memory_order_release);
+    return;
+  }
+  bool submitted = false;
+  try {
+    submitted =
+        TrySubmitBackgroundTask([self = std::move(self), v, vidx]() noexcept {
+          if (!jit_detail::IsJitProcessExiting()) {
+            (void)self->EnsureVariant(v, /*block_if_busy=*/true);
+          }
+          self->variant_in_flight[vidx].store(false, std::memory_order_release);
+        });
+  } catch (...) {
+    submitted = false;
+  }
+  if (!submitted) {
+    variant_in_flight[vidx].store(false, std::memory_order_release);
+  }
 }
 
 JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
