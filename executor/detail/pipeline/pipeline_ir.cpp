@@ -2243,28 +2243,13 @@ void PipelineGraph::RequirePublication(size_t writer,
 
 namespace {
 
-[[nodiscard]] bool IsAsciiBytes(std::string_view sv) noexcept {
-  for (unsigned char ch : sv) {
-    if (ch >= 0x80U) return false;
-  }
-  return true;
-}
-
 [[nodiscard]] uint64_t HashStringPartitionKey(std::string_view sv,
                                               Collation key_coll,
                                               Collation val_coll,
                                               bool is_json) {
   const bool ci = !is_json && (key_coll == Collation::kCaseInsensitive ||
                                val_coll == Collation::kCaseInsensitive);
-  if (!ci) {
-    return HashBytes64(sv);
-  }
-  if (IsAsciiBytes(sv)) {
-    return HashBytes64AsciiCi(sv);
-  }
-  const Value folded =
-      ApplyCollation(Value(std::string(sv)), Collation::kCaseInsensitive);
-  return HashBytes64(folded.RawBytesView());
+  return ci ? HashBytes64AsciiCi(sv) : HashBytes64(sv);
 }
 
 [[nodiscard]] uint64_t HashCanonicalPartitionValue(const Value& v,

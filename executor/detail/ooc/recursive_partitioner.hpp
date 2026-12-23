@@ -163,6 +163,7 @@ class RecursivePartitioner {
                                         bool flush_writer_if_unreserved);
   [[nodiscard]] Status TransitionToSpill();
   [[nodiscard]] Status TransitionTilesToSpill();
+  [[nodiscard]] StatusOr<bool> TryBufferTileInMemory(const TileView& tile);
   // hash_fn_ / tile_hash_fn_ may throw; translate exceptions at the Status
   // boundary.
   [[nodiscard]] StatusOr<uint64_t> HashRow(const Row& row);

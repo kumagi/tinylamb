@@ -5422,6 +5422,59 @@ TEST(OocTilePrimitivesTest,
     }
     EXPECT_EQ(total, 300U);
   }
+
+  // Direct AddTile(tile, hashes) under a zero-free-bytes grant uses the
+  // stack-chunk scatter fallback without escaping bad_alloc or failing.
+  {
+    SpillStore spill_store;
+    TileArena src_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView src = build_batch(src_arena, 0, 200, false);
+    std::vector<uint64_t> hashes(src.Size());
+    hash_tile(src, hashes.data());
+    TileBudgetResetGuard budget_guard(size_t{64} << 10);
+    QueryMemoryCoordinator coord(&budget_guard.budget);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(16384, 16384, 50));
+    RecursivePartitioner part(
+        RecursivePartitioner::Options{
+            .spill_store = &spill_store,
+            .memory_budget_bytes = 2048,
+            .grant = &grant,
+            .force_spill = true,
+        },
+        RecursivePartitioner::TileHashFn(hash_tile));
+    QueryMemoryGrant::LocalBatchCache blocker(&grant, 0);
+    ASSERT_TRUE(blocker.Reserve(grant.GrantedBytes() - grant.UsedBytes()));
+    ASSERT_SUCCESS(part.AddTile(src, hashes));
+    PartitionLeafSet leaves(&spill_store);
+    const Status fin_st = part.Finalize(&leaves);
+    blocker.ReleaseAll();
+    ASSERT_EQ(fin_st.GetCode(), StatusCode::kMemoryLimitExceeded);
+
+    // Re-run with blocker released before Finalize so split succeeds.
+    RecursivePartitioner part2(
+        RecursivePartitioner::Options{
+            .spill_store = &spill_store,
+            .memory_budget_bytes = 2048,
+            .grant = &grant,
+            .force_spill = true,
+        },
+        RecursivePartitioner::TileHashFn(hash_tile));
+    ASSERT_TRUE(blocker.Reserve(grant.GrantedBytes() - grant.UsedBytes()));
+    ASSERT_SUCCESS(part2.AddTile(src, hashes));
+    blocker.ReleaseAll();
+    PartitionLeafSet leaves2(&spill_store);
+    ASSERT_SUCCESS(part2.Finalize(&leaves2));
+    uint64_t total = 0;
+    for (const PartitionLeaf& leaf : leaves2.leaves) {
+      ASSERT_SUCCESS(RecursivePartitioner::ReadLeafTiles(
+          &spill_store, leaf, [&](TileView&& t) -> Status {
+            total += t.Size();
+            return Status::kSuccess;
+          }));
+    }
+    EXPECT_EQ(total, 200U);
+  }
 }
 
 }  // namespace
