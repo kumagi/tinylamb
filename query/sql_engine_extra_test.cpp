@@ -8801,4 +8801,145 @@ TEST_F(SqlEngineExtraTest,
   }
 }
 
+TEST_F(SqlEngineExtraTest,
+       LogicalBuilderHandlesOuterJoinsGroupByExprAndKeyOnlyGroupBy) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE lb_a (id INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE lb_b (id INT64, w INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE lb_c (id INT64, z INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO lb_a VALUES (1, 10), (2, 20), (2, 25)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO lb_b VALUES (2, 200), (3, 300)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO lb_c VALUES (2, 2000), (4, 4000)");
+  RunSql(engine_.get(), context_.get(), "CREATE INDEX lb_c_id_idx ON lb_c(id)");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_.reset();
+
+  TransactionContext rctx = database_->BeginReadOnlyContext();
+  const std::string right_sql =
+      "WITH wa AS (SELECT id, v FROM lb_a) "
+      "SELECT wa.id, lb_b.id, lb_b.w FROM wa "
+      "RIGHT JOIN lb_b ON wa.id = lb_b.id "
+      "ORDER BY lb_b.id, wa.v";
+  const std::string full_sql =
+      "WITH wa AS (SELECT id, v FROM lb_a) "
+      "SELECT wa.id, wa.v, lb_b.id, lb_b.w FROM wa "
+      "FULL JOIN lb_b ON wa.id = lb_b.id "
+      "ORDER BY COALESCE(wa.id, lb_b.id), wa.v";
+  const std::string right_where_sql =
+      "WITH wa AS (SELECT id, v FROM lb_a) "
+      "SELECT wa.id, wa.v, lb_b.id, lb_c.id FROM wa "
+      "JOIN lb_b ON wa.id = lb_b.id "
+      "RIGHT JOIN lb_c ON lb_b.id = lb_c.id "
+      "WHERE wa.v < lb_b.w "
+      "ORDER BY lb_c.id, wa.v";
+  const std::string full_where_sql =
+      "WITH wa AS (SELECT id, v FROM lb_a) "
+      "SELECT wa.id, wa.v, lb_b.id, lb_c.id FROM wa "
+      "JOIN lb_b ON wa.id = lb_b.id "
+      "FULL JOIN lb_c ON lb_b.id = lb_c.id "
+      "WHERE wa.v < lb_b.w "
+      "ORDER BY lb_c.id, wa.v";
+  const std::string gb_expr_sql =
+      "WITH wa AS (SELECT id, v FROM lb_a) "
+      "SELECT id + 1 AS k, COUNT(*) AS c FROM wa "
+      "GROUP BY id + 1 HAVING id + 1 > 2 ORDER BY 1";
+  const std::string key_only_join_sql =
+      "WITH wa AS (SELECT id, v FROM lb_a) "
+      "SELECT wa.id AS aid, lb_b.id AS bid FROM wa "
+      "JOIN lb_b ON wa.id = lb_b.id "
+      "GROUP BY wa.id, lb_b.id HAVING wa.id > 0 ORDER BY 1, 2";
+  const std::string key_only_expr_sql =
+      "WITH wa AS (SELECT id, v FROM lb_a) "
+      "SELECT id + 1 AS k FROM wa "
+      "GROUP BY id + 1 HAVING id + 1 >= 2 ORDER BY 1";
+  const std::string key_only_win_sql =
+      "WITH wa AS (SELECT id, v FROM lb_a) "
+      "SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM wa "
+      "GROUP BY id ORDER BY id";
+
+  EXPECT_EQ(
+      RunSql(engine_.get(), &rctx, right_sql),
+      (std::vector<Row>{
+          Row({Value(int64_t{2}), Value(int64_t{2}), Value(int64_t{200})}),
+          Row({Value(int64_t{2}), Value(int64_t{2}), Value(int64_t{200})}),
+          Row({Value(), Value(int64_t{3}), Value(int64_t{300})})}));
+  EXPECT_EQ(
+      RunSql(engine_.get(), &rctx, full_sql),
+      (std::vector<Row>{
+          Row({Value(int64_t{1}), Value(int64_t{10}), Value(), Value()}),
+          Row({Value(int64_t{2}), Value(int64_t{20}), Value(int64_t{2}),
+               Value(int64_t{200})}),
+          Row({Value(int64_t{2}), Value(int64_t{25}), Value(int64_t{2}),
+               Value(int64_t{200})}),
+          Row({Value(), Value(), Value(int64_t{3}), Value(int64_t{300})})}));
+  const std::vector<Row> expected_outer_where{
+      Row({Value(int64_t{2}), Value(int64_t{20}), Value(int64_t{2}),
+           Value(int64_t{2})}),
+      Row({Value(int64_t{2}), Value(int64_t{25}), Value(int64_t{2}),
+           Value(int64_t{2})})};
+  EXPECT_EQ(RunSql(engine_.get(), &rctx, right_where_sql),
+            expected_outer_where);
+  EXPECT_EQ(RunSql(engine_.get(), &rctx, full_where_sql), expected_outer_where);
+  EXPECT_EQ(RunSql(engine_.get(), &rctx, gb_expr_sql),
+            (std::vector<Row>{Row({Value(int64_t{3}), Value(int64_t{2})})}));
+  EXPECT_EQ(RunSql(engine_.get(), &rctx, key_only_join_sql),
+            (std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{2})})}));
+  EXPECT_EQ(
+      RunSql(engine_.get(), &rctx, key_only_expr_sql),
+      (std::vector<Row>{Row({Value(int64_t{2})}), Row({Value(int64_t{3})})}));
+  EXPECT_EQ(RunSql(engine_.get(), &rctx, key_only_win_sql),
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{1})}),
+                              Row({Value(int64_t{2}), Value(int64_t{2})})}));
+
+  auto explain_dml = [&](const std::string& sql) {
+    auto res = engine_->Prepare(rctx, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << ": " << engine_->LastError();
+    std::string out;
+    if (res.HasValue()) {
+      Row r;
+      while (res.Value()->Next(&r, nullptr)) {
+        out.append(r[0].type == ValueType::kVarChar ? r[0].AsStringView()
+                                                    : r[0].AsString());
+        out.push_back('\n');
+        r = Row();
+      }
+    }
+    return out;
+  };
+  const std::string explain_del =
+      explain_dml("EXPLAIN DELETE FROM lb_c WHERE id = 2");
+  const std::string explain_upd =
+      explain_dml("EXPLAIN UPDATE lb_c SET z = 1 WHERE id = 2");
+  EXPECT_EQ(explain_del.find("IndexOnlyScan"), std::string::npos)
+      << explain_del;
+  EXPECT_EQ(explain_upd.find("IndexOnlyScan"), std::string::npos)
+      << explain_upd;
+  EXPECT_TRUE(explain_del.find("IndexScan") != std::string::npos ||
+              explain_del.find("FullScan") != std::string::npos)
+      << explain_del;
+  EXPECT_TRUE(explain_upd.find("IndexScan") != std::string::npos ||
+              explain_upd.find("FullScan") != std::string::npos)
+      << explain_upd;
+
+  TransactionContext w1 = database_->BeginContext();
+  RunSql(engine_.get(), &w1, "UPDATE lb_c SET z = 2001 WHERE id = 2");
+  TransactionContext w2 = database_->BeginContext();
+  auto del_conflict = engine_->Execute(w2, "DELETE FROM lb_c WHERE id = 2");
+  Status del_status = Status::kSuccess;
+  if (del_conflict.HasValue()) {
+    del_conflict.Value().Drain();
+    del_status = del_conflict.Value().GetStatus();
+  } else {
+    del_status = del_conflict.GetStatus();
+  }
+  EXPECT_EQ(del_status.GetCode(), StatusCode::kConflicts);
+  EXPECT_EQ(w2.txn_.Abort(), Status::kSuccess);
+  EXPECT_EQ(w1.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
