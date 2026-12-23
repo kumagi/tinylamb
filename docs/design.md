@@ -305,7 +305,7 @@ join実行基盤、D5〜D7は最適化経路の意味論、D9〜D11は形式・�
   を追加し、AND/ORを短絡評価する。NULLを含む三値論理の分岐表をASTと一致させる。
 - 理由: AST、Bytecode、JITでエラー発生条件と結果を一致させ、評価不要な右辺の
   除算ゼロやvolatile処理を実行しない。
-- 実装範囲: `expression/bytecode.cpp` / `expression/bytecode.hpp`、bytecode serialization、batch evaluator、
+- 実装範囲: 旧 `bytecode.cpp` / `bytecode.hpp`（W2.3 で廃止・撤去済み）、bytecode serialization、batch evaluator、
   JITとの境界、differential test。
 
 ### 守る不変条件

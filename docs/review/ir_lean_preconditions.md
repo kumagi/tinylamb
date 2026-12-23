@@ -10,7 +10,7 @@ Lean が検査したのはモデル上の定理である。C++ との対応は�
 ### [GuaranteedPredicates](../../lean/TinylambOpt/Optimizer/GuaranteedPredicates.lean)
 
 [HighProgram::EliminateRedundantFilters](../../executor/detail/high_program.cpp) と
-[ScalarExpressionCacheKey](../../expression/bytecode.cpp) を照合した。
+[ScalarExpressionCacheKey](../../expression/scalar_utils.cpp) を照合した。
 
 - `RemoveGoal` は入力で既に TRUE と判明した連言だけを取り除く。NULL や単にエラーが出なかった式は根拠にしない。
 - `DuplicateGoal` は同じ行で同じ値かエラーを返すことが条件。連言を分解し、最初の出現と他の項の評価順を保ち、揮発性の式を除外する。

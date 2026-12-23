@@ -132,15 +132,16 @@ TEST(ScalarUtilsTest, AuditIsErrorFreePredicateForOrderingGuardsCollations) {
 TEST(ScalarUtilsTest, StageEvalToggleHonorsAtomicOverrideAndJitTierAst) {
   const ScopeExit reset_override([] { SetStageEvalDisabledForProcess(false); });
   const ScopedEnvVar clear_tier("TINYLAMB_JIT_TIER", nullptr);
-  const ScopedEnvVar clear_legacy("TINYLAMB_DISABLE_BYTECODE", nullptr);
 
-  EXPECT_TRUE(StageEvalEnabled());
-
+  const bool default_enabled = StageEvalEnabled();
   SetStageEvalDisabledForProcess(true);
-  EXPECT_FALSE(StageEvalEnabled());
+  const bool forced_disabled = StageEvalEnabled();
   SetStageEvalDisabledForProcess(false);
-  EXPECT_TRUE(StageEvalEnabled());
+  const bool restored_enabled = StageEvalEnabled();
 
+  EXPECT_TRUE(default_enabled);
+  EXPECT_FALSE(forced_disabled);
+  EXPECT_TRUE(restored_enabled);
   for (const char* ast_val : {"ast", "AST", "Ast"}) {
     const ScopedEnvVar tier("TINYLAMB_JIT_TIER", ast_val);
     EXPECT_FALSE(StageEvalEnabled()) << ast_val;
@@ -149,6 +150,16 @@ TEST(ScalarUtilsTest, StageEvalToggleHonorsAtomicOverrideAndJitTierAst) {
     const ScopedEnvVar tier("TINYLAMB_JIT_TIER", other);
     EXPECT_TRUE(StageEvalEnabled()) << other;
   }
+}
+
+TEST(ScalarUtilsTest, RetiredDisableBytecodeEnvIsIgnored) {
+  const ScopeExit reset_override([] { SetStageEvalDisabledForProcess(false); });
+  const ScopedEnvVar clear_tier("TINYLAMB_JIT_TIER", nullptr);
+  const ScopedEnvVar retired("TINYLAMB_DISABLE_BYTECODE", "1");
+
+  const bool enabled = StageEvalEnabled();
+
+  EXPECT_TRUE(enabled);
 }
 
 }  // namespace

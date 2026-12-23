@@ -23,7 +23,7 @@
 3 箇所です。
 
 1. `plan/optimizer.cpp` の `Optimizer::Optimize` 冒頭（第 1 章 1-5 節（1））: ORDER BY キー、SELECT 式、WHERE 述語、外部結合の ON 条件の正規化。
-2. `expression/bytecode.cpp` の `BytecodeCompiler::Compile`: バイトコード生成直前の簡約。
+2. 旧 `bytecode.cpp` の `BytecodeCompiler::Compile`: バイトコード生成直前の簡約（W2.3 で `BytecodeProgram` とともに撤去済み）。
 3. `executor/detail/scan_filter.cpp` の `TryCompileSimpleCompare`: スキャン事前フィルタの構築。
 
 SELECT 句と ORDER BY キーには、`inner_join_not_null_inference` を除外した

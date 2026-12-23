@@ -65,7 +65,7 @@ Statement IR ─→ Cascades（memo、コストで候補を探す）
 | Plan が取り込みの後も残る | RPT、順序の伝播、並列度の初期値は命令から求める。EXPLAIN は説明用の値を保存する。通常・集約 SELECT の再実行は HighQuery を使う。集約入力の Plan は同じ文の計画中に限って共用する | 必要な情報を取り込み時に写し、SELECT の再実行は最適化済み Program から始める（4.8、4.9） |
 | 上位 IR が 2 つある | master の `HighProgram`（関係の命令。PipelineGraph へ下ろす）と、ブランチの `RelProgram`（`ir/rel_program.hpp`。ステージの命令。インタプリタ・JIT で動かす） | `HighProgram` を LambIR の土台にする。`RelProgram` の命令はステージの命令の種類として LambIR に移す（6 章） |
 | High と Low、圧縮列の層とパイプラインの層を別の IR として設計している | [00](00-index.md)、[40](40-high-spec-v0.1.md)、[50](50-pipeline-layer.md)、[70](70-pipeline-ir-v0.1.md) | 圧縮列とパイプラインは LambIR の命令の種類にする。汎用 Low IR の構築と解釈は移植せず、LLVM IR を直接生成する |
-| 式の実行表現が二つ残る | `AST`（意味の基準）の下に、スタック VM の [`BytecodeProgram`](../../expression/bytecode.hpp) と LambIR のステージ命令が並立している | `AST`（意味の基準・定数畳み込み・差分試験オラクル）から LambIR のステージ SSA 命令へ一本化し、未対応式をなくす。全式対応と短命クエリの通常実行速度を確認した後に `BytecodeProgram` を廃止する（6.5） |
+| 式の実行表現が二つ残る（W2.3 で解消済） | 旧来は `AST`（意味の基準）の下に、スタック VM の `BytecodeProgram` と LambIR のステージ命令が並立していた | `AST`（意味の基準・定数畳み込み・差分試験オラクル）から LambIR のステージ SSA 命令へ一本化し、W2.3 で `BytecodeProgram` を完全廃止（6.5） |
 
 master は [73](73-execution-contract.md) で「別ブランチの SQL ビルダー、インタプリタ、JIT への切り替えは設けない」と決めている。AGENTS.md の「一つの正規経路」もある。ブランチの実行経路を master に並べて置くことはしない。
 
@@ -1120,9 +1120,9 @@ LLVM は命令の並べ方、レジスタ割り当て、命令選択、定数の
 **LambIR のステージと JIT から「未対応のスカラー式」をなくし、式の中間表現をステージの SSA 命令に一本化する。** 1 列でも非対応の式があるためにステージ全体の JIT 融合を諦めたり、別評価器へフォールバックしたりする経路を残さない。
 
 1. **ステージ SSA への一本化（`BytecodeProgram` の段階的廃止）。**
-   意味の基準、定数畳み込み、差分試験のオラクルは `AST`（`Expression::Evaluate`）に残す。実行用の式表現は `AST` から直接下ろす LambIR のステージ SSA 命令に統一する。JIT しない短命ステージはステージ命令のベクタ単位の通常実行で処理し、JIT 対象ステージは同じ命令列から `CodegenBuilder` で LLVM IR を生成する。全式のカバーと短命クエリの起動・実行速度を確認した段階で、スタック VM の [`BytecodeProgram`](../../expression/bytecode.hpp) を廃止する。
+   意味の基準、定数畳み込み、差分試験のオラクルは `AST`（`Expression::Evaluate`）に残す。実行用の式表現は `AST` から直接下ろす LambIR のステージ SSA 命令に統一する。JIT しない短命ステージはステージ命令のベクタ単位の通常実行で処理し、JIT 対象ステージは同じ命令列から `CodegenBuilder` で LLVM IR を生成する。全式のカバーを確認したため、W2.3 でスタック VM の `BytecodeProgram`（`expression/bytecode.{hpp,cpp}`）を完全廃止した。
 
-   旧 `JitBranchlessProgram`（および内部の `LowProgram` / `CodegenBuilder::EmitScalar`）は廃止済み。残余 152 組込み関数は `LambTileCall` / `StageProgram::OpKind::kCallTile`（`cd3c1eb9`）および `ProjectOp` の `TinylambCallBuiltinTileWithSpec` 実行（`974ff207`）へ接続済みで、未移行の式のみ `BytecodeProgram::TryEvaluateBatch` または AST で評価する。
+   旧 `JitBranchlessProgram`（および内部の `LowProgram` / `CodegenBuilder::EmitScalar`）と `BytecodeProgram` はいずれも廃止済み。残余 152 組込み関数は `LambTileCall` / `StageProgram::OpKind::kCallTile`（`cd3c1eb9`）および `ProjectOp` の `TinylambCallBuiltinTileWithSpec` 実行（`974ff207`）へ接続済みで、未移行の式のみ AST で評価する。
 2. **組込み関数の 2 層構成（Tier 1 直接生成と Tier 2 `call_builtin`）。**
    [`function_registry.hpp`](../../expression/function_registry.hpp) の全組込みスカラー関数（`ScalarFunctionId`）を次の 2 層で覆う。
    - **Tier 1（直接 LLVM IR 生成）**: 算術（検査付き・マスク付き）、比較、3 値論理、ビット演算、`CASE`、`COALESCE`、`IN`、基本型の `CAST` / `SAFE_CAST`、`ABS` / `GREATEST` / `LEAST`、日付・時刻の基本演算（`EXTRACT` など）、文字列の長さ・等値・前方一致など、SIMD マスク化・レジスタ保持・ループ融合の効果が大きい演算はすべて `CodegenBuilder` で直接 LLVM IR を発行する。

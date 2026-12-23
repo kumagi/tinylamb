@@ -1,7 +1,8 @@
-# `expression/` — Layer 7 three-tier evaluation (AST / Bytecode / JIT)
+# `expression/` — Layer 7 expression evaluation (AST / LambIR Tier C0 / JIT)
 
-`Expression::Evaluate` on the AST is the **semantic reference**. Bytecode and
-JIT are fast paths only — never introduce divergent behavior.
+`Expression::Evaluate` on the AST is the **semantic reference**. LambIR
+`StageProgram` (`Tier C0` and LLVM JIT) are fast paths only — never introduce
+divergent behavior.
 `differential_test.cpp` pins parity over operators × NULL combinations ×
 edge cases (div-by-zero, `INT64_MIN/-1`, overflow, type mismatch).
 
@@ -16,10 +17,10 @@ non-throwing boolean so `NULL -> FALSE` cannot mask an RHS error), searched
 `CASE` `WHEN` conditions, and `Aggregate`/`Window` `WHERE` filters, and `IS [NOT] TRUE` (which observes
 only `TRUE` vs `{FALSE, NULL}` while still propagating non-BOOL/child errors),
 and resets to `kValue` under `NOT`, `IS [NOT] NULL/FALSE`, `XOR`, comparisons,
-`CASE` `THEN`/`ELSE`, and all other nodes. `bytecode.cpp` shares
+`CASE` `THEN`/`ELSE`, and all other nodes. Value-context callers share
 `ExpressionRuleSet::DefaultValueContext()` / `FilterValueContext()` directly
-(the manual `MakeValueRules` removal list is retired), keeping bytecode values
-identical to AST values. `set_schema(schema, trust_not_null)` and
+(the manual `MakeValueRules` removal list is retired), keeping simplified
+values identical to AST values. `set_schema(schema, trust_not_null)` and
 `ScopedActiveRewriteSchema` default `trust_not_null` to `false` because
 `Schema::operator+` copies `NOT NULL` / `PRIMARY KEY` constraints verbatim onto
 null-supplying outer-join columns; only pass `true` on base-table schemas or
@@ -38,12 +39,14 @@ after clearing null-supplying columns via `Column::Projected`.
   bitset sparsity guard) and `sql_udf.{hpp,cpp}` (`FindSqlScalarFunction` /
   `TryEvaluateSqlScalarFunction` stubs; runtime UDF registry was retired in
   Wave 9c).
-- `bytecode.{hpp,cpp}` — stack VM (`kLoadColumn/kLoadConstant/
-  kBinaryInt64/Double/Varchar/Date/Numeric/Temporal/kUnary…/kInInt64Set/kJumpIfFalse/
-  kJumpIfTrue/kJump`).
-  Short-circuit jumps preserve three-valued AND/OR + error conditions;
-  unsupported shapes return `nullopt`/false and fall back to AST
-  (env var `TINYLAMB_DISABLE_BYTECODE` to disable).
+- `scalar_utils.{hpp,cpp}` — pure-AST expression helpers extracted from the
+  retired `bytecode.{hpp,cpp}` stack VM (deleted in W2.3 along with
+  `BytecodeProgram`, `BytecodeCompiler`, `BytecodeOp`, and
+  `TINYLAMB_DISABLE_BYTECODE`): `ScalarExpressionCacheKey`,
+  `FreezeScalarBindings`, `AuditIsErrorFreePredicateForOrdering`, and
+  `StageEvalEnabled()` / `SetStageEvalDisabledForProcess()` (controlled by
+  `TINYLAMB_JIT_TIER=ast`, case-insensitive, participating in
+  `query/plan_cache.hpp` bit 8).
 - `jit.{hpp,cpp}` — optional LLVM ORC (`TINYLAMB_HAS_LLVM`, **LLVM ≥ 21**;
   `CMakeLists.txt` rejects `LLVM_VERSION_MAJOR < 21` and `jit_runtime.hpp`
   enforces `#error`, isolating only `LLVM_VERSION_MAJOR >= 23` differences).
@@ -53,8 +56,8 @@ after clearing null-supplying columns via `Column::Projected`.
   families, `PhysType`, `TileView`) → single lane-width-parameterized
   `EmitRegion<W>`** (`W ∈ {1, 2, 4, 8, 16, 32, 64}`), paired with the
   vectorized C++ `Tier C0` executor over the same `StageProgram` (serving
-  LLVM-OFF, short-lived OLTP, `replay`, and async tier-up wait; `BytecodeProgram`
-  remains active until `Tier C0` completes and is retired in Phase 3).
+  LLVM-OFF, short-lived OLTP, `replay`, and async tier-up wait; the legacy
+  `BytecodeProgram` stack VM was retired and deleted in W2.3).
   Standalone `JitProbe` / `EmitProbe` / `EmitProbeBatch` LLVM codegen is
   **deleted** (replaced in Phase 1 by zero-LLVM `Tier C0` AOT C++
   `ProbeFlatAoS16Batch` over `FlatAoS16Slot` in `state_ir.hpp`, replacing
@@ -68,8 +71,10 @@ after clearing null-supplying columns via `Column::Projected`.
   `JitBranchlessProgram` / `BranchlessCache` / `TINYLAMB_DISABLE_FAST_COMPOSE`
   are already retired, and `JitBatchKernel` in `jit_batch.hpp` is a thin C++
   control loop with no LLVM codegen.
-  - **Tiered `M5` pipeline & compiler pool**: `TINYLAMB_JIT_TIER=a|b|d`
-    overrides (`tier` is part of all JIT cache keys; pre/post `verifyModule`
+  - **Tiered `M5` pipeline & compiler pool**: `TINYLAMB_JIT_TIER=a|b|d|ast`
+    overrides (`a|b|d` are part of all JIT cache keys; `ast` disables stage
+    evaluation via `StageEvalEnabled()` in `scalar_utils.cpp` and sets
+    `query/plan_cache.hpp` bit 8; pre/post `verifyModule`
     stays enabled unless Q13b's post-`L18` threshold of `>20%` and `>0.3 ms` on
     Tier A is met). `CompilerPool` reuses `TargetMachine` / `PassBuilder` /
     analysis managers across compiles (and stateless `ModulePassManager` for
@@ -164,12 +169,11 @@ after clearing null-supplying columns via `Column::Projected`.
 ## Rules for new operators
 
 AST first (`Expression::Evaluate` is the semantic reference), then the
-canonical `StageProgram` / `Tier C0` path (and `BytecodeProgram` only while it
-remains active prior to Phase 3 retirement), then `EmitRegion<W>` in `jit.cpp`
+canonical `StageProgram` / `Tier C0` path, then `EmitRegion<W>` in `jit.cpp`
 (general `StageProgram` ops only — never a standalone per-operator or
 query-shape JIT kernel; keep AVX2/NEON symmetry and 4-way parity across AST /
 `Tier C0` / `Tier D` / `Tier A-B`). Run `differential_test`, `stage_opt_test`,
-`bytecode_test`, `jit_test`, `rewrite_test`, `expression_test`,
+`scalar_utils_test`, `jit_test`, `rewrite_test`, `expression_test`,
 `function_call_test` (and `executor/data_chunk_test.cpp` for `DataChunk` /
 `SelectionVector` / `ZoneMap`), plus `scripts/check_wiring.py --strict-stale`
 and (for JIT edits) `scripts/check_jit_ir_gate.py`.

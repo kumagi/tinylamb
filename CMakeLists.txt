@@ -615,7 +615,6 @@ tinylamb_add_layer(tinylamb_expression
         expression/selection_vector.cpp
         expression/zone_map.cpp
 
-        expression/bytecode.cpp
         expression/exact_sum.cpp
         expression/ir_editor.cpp
         expression/jit.cpp
@@ -1390,7 +1389,6 @@ add_simple_test(expression/in_expression_test.cpp)
 add_simple_test(expression/differential_test.cpp)
 add_simple_test(expression/rewrite_test.cpp)
 add_simple_test(expression/sarg_set_test.cpp)
-add_simple_test(expression/bytecode_test.cpp)
 add_simple_test(expression/scalar_utils_test.cpp)
 add_simple_test(expression/jit_test.cpp)
 add_simple_test(expression/parameter_slot_test.cpp)

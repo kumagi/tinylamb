@@ -85,7 +85,7 @@ CREATE VECTOR INDEX samples_v ON samples(v);
 
 BYTES の追加は型の通り道を確認する手掛かりになる。VECTOR 用のタグと次元を明示し、BYTES の生バイト比較や文字列照合を継承しない。次元を失いやすい経路として CAST、定数、投影の出力列、サブクエリ、型付き NULL、prepared statement の結果記述を試験する。型として許可する操作はバインダと実行側で一致させる。[DDL の型解決](../query/googlesql_ast_visitor_dml.cpp)・[式の束縛](../query/googlesql_ast_visitor_expr.cpp)・[PG プロトコル](../server/postgres_protocol.cpp)
 
-AST の組み込み距離関数を参照入口とする。Bytecode とチャンク評価は同じスカラー距離カーネルを呼べるようにし、専用 SIMD カーネルは同じ述語結果になることを確認してから有効にする。JIT 非対応型は既存のフォールバックを通す。値の破損・不正な次元・ユーザーの変換エラーを Status 境界で区別する。[AST](../expression/function_call_expression.cpp)・[Bytecode](../expression/bytecode.cpp)・[チャンクでの関数評価](../executor/detail/function_eval.cpp)
+AST の組み込み距離関数を参照入口とする。LambIR ステージ（`Tier C0`）とチャンク評価は同じスカラー距離カーネルを呼べるようにし、専用 SIMD カーネルは同じ述語結果になることを確認してから有効にする。JIT 非対応型は既存のフォールバックを通す。値の破損・不正な次元・ユーザーの変換エラーを Status 境界で区別する。[AST](../expression/function_call_expression.cpp)・[Tier C0](../expression/tier_c0.cpp)・[チャンクでの関数評価](../executor/detail/function_eval.cpp)
 
 ### 行外格納の利用
 

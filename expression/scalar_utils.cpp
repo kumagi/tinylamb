@@ -487,12 +487,13 @@ struct CachedStageEvalEnv {
       if ((snap >> 1U) == tag) {
         return (snap & 1ULL) != 0ULL;
       }
-      // Transition-only (W2.3 Step 1 -> Step 3): honor
-      // TINYLAMB_DISABLE_BYTECODE alongside TINYLAMB_JIT_TIER=ast until all
-      // callers migrate in Step 2.
-      const bool disabled =
-          IsAstTierString(::tinylamb::platform::GetEnv("TINYLAMB_JIT_TIER")) ||
-          ::tinylamb::platform::EnvTruthy("TINYLAMB_DISABLE_BYTECODE");
+      bool disabled = false;
+      try {
+        disabled =
+            IsAstTierString(::tinylamb::platform::GetEnv("TINYLAMB_JIT_TIER"));
+      } catch (...) {
+        return false;
+      }
       if (const uint64_t post = ::tinylamb::platform::EnvGeneration();
           post != gen) {
         gen = post;

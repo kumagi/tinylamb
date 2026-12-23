@@ -161,4 +161,4 @@ end TinylambOpt.FilterEvalOrder
 
 -- C++ references to this model or its proof.
 -- executor/detail/scan_filter.cpp
--- expression/bytecode.cpp
+-- expression/scalar_utils.cpp

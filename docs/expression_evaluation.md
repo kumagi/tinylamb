@@ -105,42 +105,30 @@ Row predicates use the same scalar binding as batches. Worker-local
 `RowEvaluator` objects hold temporary values and refer to immutable bindings.
 The index-only scan binds its predicates once per open. Scan filter caching
 owns the frozen literals and the residual predicate. There is no separate
-thread-local cache of row bytecode. An untyped NULL result or a COALESCE
+thread-local cache of row bytecode (the legacy `BytecodeProgram` stack VM was
+retired and deleted in W2.3). An untyped NULL result or a COALESCE
 with incompatible physical types can fall back to AST evaluation without
 assuming a homogeneous result column.
 
-For remaining supported expressions the binding uses `BytecodeCompiler`.
+When `StageEvalEnabled()` is true (not disabled by `TINYLAMB_JIT_TIER=ast`),
+eligible expressions lower into immutable LambIR `StageProgram` / `LambScalar`
+bindings (`LambProjectionStage::Bound` or `LambFilterStage`) and execute on
+`Tier C0` (`expression/tier_c0.cpp`, plus `TinylambCallBuiltinTileWithSpec` for
+typed tile builtins) or LLVM JIT (`EmitRegion<W>` in `expression/jit.cpp`).
+Before lowering, `ExpressionRewriter` (`DefaultValueContext()`) constant-folds
+where possible: boolean absorption, factoring, and distribution preserve BOOL
+validation errors even when the operand itself evaluates successfully, and
+folding `IS [NOT] DISTINCT FROM` self-comparisons requires both references to
+resolve uniquely to the same scalar column of a supported type.
 
-1. `ExpressionRewriter` constant-folds where possible. Boolean absorption,
-   factoring and distribution must preserve BOOL validation errors even
-   when the operand itself evaluates successfully. Check both its type
-   and its evaluation before moving it across a short circuit.
-   Folding a self-comparison with `IS [NOT] DISTINCT FROM` removes both
-   evaluations. The rule requires both references to resolve uniquely to the
-   same scalar column of a supported type. An unbound expression can still
-   fail, even when both sides print identically.
-2. Supported nodes become a stack program (`BytecodeOp` + typed operands).
-3. `BytecodeProgram::TryEvaluateBatch` evaluates every row using
-   **`TryEvaluateBinary` and `TryEvaluateUnary`** (plus typed fast kernels) —
-   matching the `StatusOr<Value>` AST ground-truth helpers. (`EvaluateBatch`
-   is a thin compatibility wrapper.)
-
-The batch evaluator probes compiled string and integer IN sets in logical
-row order. A null input or a miss against a nonempty set containing NULL
-produces an unknown result. Short or dynamic lists can reuse the operand
-through the same stack duplication and removal instructions as the row VM.
-For uncollated text with no interval metadata, vector comparisons defer
-to the row VM when both operands have timestamp syntax. Ordinary labels
-with a numeric prefix and spaces remain byte-comparable.
-
-If bytecode compilation fails, the executor falls back to per-row
-`Expression::Evaluate`.
+If stage lowering fails (or `TINYLAMB_JIT_TIER=ast` is set), the executor falls
+back to per-row `Expression::Evaluate` on the AST.
 
 ### Predicates on joined chunks
 
-The lazy nested-loop join uses `BytecodeProgram::TryMatchPair` for a single
-compiled predicate. The VM loads referenced numeric columns at the two
-logical row positions, respecting both selection vectors. A false or NULL
+Join residual predicates use `BatchExpression` (`std::variant<std::monostate,
+LambProjectionStage::Bound>`), evaluating matching rows in `Tier C0` / LLVM JIT
+while respecting both selection vectors. A false or NULL
 result rejects the pair before collecting the right payload. Inner and
 semi joins can defer collecting the left payload until the first match.
 Other joins retain the left row for unmatched output.
@@ -153,32 +141,25 @@ or a spill.
 
 ### Short-circuit AND/OR (D7, `docs/design.md`)
 
-`AND` and `OR` compile to control flow, not an eager binary op, so the VM
-skips the right operand exactly when the AST evaluator does and the three
-evaluation paths (AST / Bytecode / JIT) keep identical truth tables **and
-identical error behaviour**:
+`AND` and `OR` preserve explicit-mask / short-circuit control flow, so
+`Tier C0` and LLVM JIT skip or mask the right operand exactly when the AST
+evaluator does and the evaluation paths (AST / `Tier C0` / `Tier D` / `Tier A-B`)
+keep identical truth tables **and identical error behaviour**.
 
-```
-AND:  <left>  JumpIfFalse -> end  <right>  BinaryInt64(AND)   end:
-OR :  <left>  JumpIfTrue  -> end  <right>  BinaryInt64(OR)    end:
-```
-
-The jump peeks the stack (does not pop), so every path reaches `end` with one
-value. NULL never jumps (three-valued logic evaluates the right operand
+NULL never short-circuits (three-valued logic evaluates the right operand
 through `EvaluateBinary`). Consequently `FALSE AND rhs` and `TRUE OR rhs`
 never evaluate `rhs`, so a division-by-zero or other error in `rhs` is
-suppressed on exactly the rows the AST suppresses it on. The VM runs under a
-program counter to support these jumps. LambIR numeric stages encode
-short-circuit edges in postorder. Their ordinary interpreter skips inactive
-subtrees. LLVM masks errors in inactive arms and replays the batch in order
-if a live operation fails. Remaining bytecode expressions that do not lower to
-LambIR stages execute directly on the Bytecode VM (`BytecodeProgram::TryEvaluateBatch`)
-or fall back to the AST evaluator; the legacy `JitBranchlessProgram` has been retired.
-Diagnostic env vars `TINYLAMB_JIT_DISABLE_OPT` and `TINYLAMB_JIT_DUMP_DIR`
-control LLVM O2 middle-end optimization and IR/object dumps (see
-`docs/jit_profile.md` and `docs/environment_variables.md`). Coverage lives in
-`differential_test.cpp` (`Evaluate_LogicalShortCircuitErrors_MatchAcrossPaths`)
-and `bytecode_test.cpp` (`D7_*`).
+suppressed on exactly the rows the AST suppresses it on. LambIR numeric stages
+encode explicit masks and short-circuit edges. `Tier C0` skips inactive
+subtrees; LLVM masks errors in inactive arms and replays the batch in order
+if a live operation fails. Expressions that do not lower to LambIR stages
+fall back to the AST evaluator (both the legacy `JitBranchlessProgram` and the
+`BytecodeProgram` stack VM were retired in W2.3).
+Diagnostic env vars `TINYLAMB_JIT_DISABLE_OPT`, `TINYLAMB_JIT_TIER`, and
+`TINYLAMB_JIT_DUMP_DIR` control LLVM optimization, tier selection (`a|b|d|ast`),
+and IR/object dumps (see `docs/jit_profile.md` and
+`docs/environment_variables.md`). Coverage lives in
+`differential_test.cpp` (`Evaluate_LogicalShortCircuitErrors_MatchAcrossPaths`).
 
 ### Searched CASE (and kPop)
 
@@ -255,7 +236,8 @@ last reader releases the reservation. While spill is requested, a dense
 bitmap with at most 64 KiB of payload may still use available grant space.
 Sparse hash construction is skipped under that pressure.
 
-**Bytecode is the authoritative description of what a batch kernel may assume**
+**The lowered LambIR `StageProgram` is the authoritative description of what a
+batch kernel may assume**
 about an expression (column slots, constants, operators, result type).
 
 ## Predicate-context semantics (WHERE / JOIN ON)
@@ -289,7 +271,8 @@ division-by-zero propagation case (no rejecting sibling → error).
 
 ## Native expression and pipeline kernels
 
-The AST defines scalar semantics. The expression JIT compiles verified bytecode.
+The AST defines scalar semantics. Both `Tier C0` and the LLVM JIT execute
+verified LambIR `StageProgram`s.
 The pipeline also binds typed LambIR operations to specialized LLVM kernels.
 Both paths preserve the same NULL, evaluation order and error rules.
 
@@ -301,9 +284,9 @@ Both paths preserve the same NULL, evaluation order and error rules.
 | LambIR bitwise operations | Signed INT64 operands | AND, OR and XOR operate on all 64 bits. Shift builtins share the LLVM emitter with binary shifts. Right shifts zero-fill. A NULL operand yields NULL. Otherwise a negative count raises an error and a count of at least 64 yields zero. The LLVM shift amount is always masked to prevent poison on speculative lanes. |
 | LambIR numeric projection | signed INT64 and DOUBLE columns, literals and ordered add/subtract/multiply/divide instructions. Division always produces DOUBLE, even for two integers. Either signed zero as a non-NULL divisor triggers ordered replay for a non-NULL dividend | `Projection` and `ProjectOp` evaluate the same LambIR SSA. Complete eager arithmetic maps share definitions in the DAG. Other supported common expressions use dense hidden columns in logical selection order. |
 | LambIR selection and projection | INT64 and DOUBLE comparison of arithmetic expressions, optionally followed by multiple scalar outputs | `CompileSelection` and `CompileStage` check each live operation separately on passing rows, including child operations whose parent returns NULL. On overflow the caller discards temporary output and resumes at the filter. |
-| Aggregation | group keys and aggregate arguments | `OocGroupAggSink` binds matching LambReduction argument stages to the pruned input schema (writing `uint64_t` null bitmaps directly via `LambScalar::Output::nulls`), evaluates remaining eligible expressions via `BytecodeProgram::TryEvaluateBatch`, and uses `JitInt64Kernels::{Compile,Run}ReduceStage` (`ng == 0`) or `JitInt64Kernels::{Compile,Run}GroupedAggStage` (`ng > 0`, incl. 1-pass `K2` `DenseArray` + `L11` `miss_rows`) for supported updates. The preceding filter remains an independent operation. |
+| Aggregation | group keys and aggregate arguments | `OocGroupAggSink` binds matching LambReduction argument stages to the pruned input schema (writing `uint64_t` null bitmaps directly via `LambScalar::Output::nulls`), evaluates remaining expressions via AST fallback, and uses `JitInt64Kernels::{Compile,Run}ReduceStage` (`ng == 0`) or `JitInt64Kernels::{Compile,Run}GroupedAggStage` (`ng > 0`, incl. 1-pass `K2` `DenseArray` + `L11` `miss_rows`) for supported updates. The preceding filter remains an independent operation. |
 
-[Pipeline control](ir/73-execution-contract.md) emits the batch loop directly from operator input requirements, independently of expression promotion thresholds. The executor runs stage barriers in C++. The production scalar JIT validates the SQL type domain before emitting numeric instructions and writes output nullability directly into `uint64_t*` bitmaps (`LambScalar::Output::nulls`, zero-clearing trailing bits). The legacy `JitBranchlessProgram` and `CodegenBuilder::EmitScalar` have been retired; the bytecode VM and the AST fallback remain available for expressions not yet lowered to LambIR stages. In particular, integer opcodes cannot implicitly reinterpret dates and a FLOAT32 cast must preserve narrowing and overflow checks.
+[Pipeline control](ir/73-execution-contract.md) emits the batch loop directly from operator input requirements, independently of expression promotion thresholds. The executor runs stage barriers in C++. The production scalar JIT validates the SQL type domain before emitting numeric instructions and writes output nullability directly into `uint64_t*` bitmaps (`LambScalar::Output::nulls`, zero-clearing trailing bits). The legacy `JitBranchlessProgram`, `CodegenBuilder::EmitScalar`, and the `BytecodeProgram` stack VM have been retired; expressions not lowered to LambIR stages fall back directly to the AST evaluator. In particular, integer opcodes cannot implicitly reinterpret dates and a FLOAT32 cast must preserve narrowing and overflow checks.
 
 Dictionary comparisons use a lookup table for the comparison result. Its source
 bitmap records NULL strings in the column. The generated comparison also checks
@@ -323,32 +306,32 @@ severe cache pressure. The module must be destroyed before its LLVM
 context on every exit, including rejected compilations.
 
 Promotion rules (default: `JitDefaultThresholdRows()` = 1,024 rows, or early promotion at `JitEarlyPromotionRows()` = 1,024 rows on a full 1,024-row batch, overridable via `TINYLAMB_JIT_THRESHOLD_ROWS` / `TINYLAMB_JIT_EARLY_PROMOTION_ROWS`) live in executor
-code and `docs/jit_profile.md`. **New JIT shapes must be justified against an
-existing bytecode program**, not against ad-hoc AST rewrites.
+code and `docs/jit_profile.md`. **New JIT shapes must lower through the
+canonical LambIR `StageProgram` (`Tier C0` parity)**, not ad-hoc AST rewrites.
 
-## Three paths today (intentional, not three semantics)
+## Three execution tiers (one semantic contract)
 
 | Path | Role |
 | --- | --- |
-| AST `Evaluate` | General scalar evaluation; relational executor, joins, uncached plans |
-| Bytecode interpreter | Default batch path; defines JIT-eligible shapes |
-| LLVM JIT | Native execution of selected bytecode programs and verified pipeline operations |
+| AST `Evaluate` | Semantic reference; general scalar evaluation and unsupported-shape fallback (`TINYLAMB_JIT_TIER=ast`) |
+| LambIR `Tier C0` | Default vectorized C++ `StageProgram` executor (`expression/tier_c0.cpp`, LLVM-OFF, tails, replay) |
+| LLVM JIT (`EmitRegion<W>`) | Native execution of hot verified LambIR `StageProgram`s (`Tier A`/`B`, diagnostic `Tier D`) |
 
 **Do not add a fourth interpretation.** When extending comparisons, dates, or
-NULL rules, update `EvaluateBinary` first, then bytecode opcodes, then JIT only
-if a matching bytecode pattern exists.
+NULL rules, update `EvaluateBinary` / AST first, then `StageProgram` / `Tier C0`,
+then LLVM JIT only for general `StageProgram` ops.
 
 ## Testing
 
-`BytecodeTest.EvaluateBatch_WithInt64Comparisons_MatchesAstAndJitSemantics`
-checks AST, bytecode, and JIT filter kernels agree on simple INT64
-column-vs-constant compares (non-NULL rows for JIT). Add similar tests when
-new bytecode→JIT mappings are introduced.
+`differential_test.cpp` checks AST, `Tier C0`, and LLVM JIT (`Tier A`/`B`/`D`)
+agree across operators, NULL combinations, and edge cases; add regression cases
+there and in `jit_test.cpp` whenever extending `StageProgram` lowering or
+codegen.
 
 ## DATE の暦要素（2026-11-11 監査修正）
 
 `extract_year` / `extract_month` / `extract_day` は DATE の日数から暦要素を求める。
-負の年と 5 桁の年も省略せず、AST・Bytecode・高速 VM は同じ値を返す。
+負の年と 5 桁の年も省略せず、AST・`Tier C0`・LLVM JIT は同じ値を返す。
 文字列を固定位置で切り出す既存の互換処理は VARCHAR 入力だけに適用する。
 回帰: `DifferentialTest.AuditDateExtractKeepsSignedAndWideYears`。
 

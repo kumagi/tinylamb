@@ -30,7 +30,7 @@ table                 table/           (Table, FullScanIterator, 統計,
   ↓
 database              database/        (カタログ, Database, TransactionContext)
   ↓
-expression            expression/      (式 AST, bytecode, JIT, statement IR,
+expression            expression/      (式 AST, LambIR Tier C0, JIT, statement IR,
                                         DataChunk, ZoneMap, SelectionVector)
   ↓
 relational            executor/detail/ (物理中間表現, scan filter, subquery,
@@ -74,7 +74,7 @@ tools                 tools/           (distcomp / regression utilities)
 | index | `index/` | `lsm_index.hpp`, `hnsw_index.hpp`, `index.hpp`, `index_schema.hpp`, `index_scan_iterator.hpp` | LSM-Tree インデックス (`BPlusTree` は `LsmIndex` の互換エイリアス), HNSW ベクトル索引 |
 | table | `table/` | `table.hpp`, `full_scan_iterator.hpp`, `table_statistics.hpp`, `lstable_bridge.hpp`, `tlcs_file.hpp`, `pax_chunk/pax_chunk.hpp` | 行データアクセス, PAX ブロック符号化 (`pax_chunk/`)・永続 TLCS, 統計 |
 | database | `database/` | `database.hpp`, `catalog_reader.hpp`, `transaction_context.hpp` | カタログ, DDL, トランザクション文脈 |
-| expression | `expression/` | `expression.hpp`, `statement.hpp`, `data_chunk.hpp`, `bytecode.hpp`, `jit.hpp` | 式評価 (AST 正本・bytecode・JIT), Statement IR, DataChunk/ZoneMap |
+| expression | `expression/` | `expression.hpp`, `statement.hpp`, `data_chunk.hpp`, `scalar_utils.hpp`, `tier_c0.hpp`, `jit.hpp` | 式評価 (AST 正本・LambIR `StageProgram` Tier C0・JIT), Statement IR, DataChunk/ZoneMap |
 | relational | `executor/detail/` | `relation.hpp`, `scan_filter.hpp`, `subquery_runtime.hpp`, `query_memory.hpp`, `ooc/`, `pipeline/` | 物理中間表現, OOC プリミティブ, パイプライン IR と OOC シンク, 作業メモリ/スピル |
 | plan | `plan/` | `optimizer.hpp`, `cascades.hpp`, `plan.hpp`, `query_data.hpp` | 論理→物理計画, rule sets, QueryData |
 | executor | `executor/` | `pipeline_lowering.hpp`, `full_scan.hpp`, `lookup_join.hpp`, `insert.hpp` | パイプライン低下・ストリーミング走査/結合/DML・物理演算子 |
@@ -89,8 +89,8 @@ tools                 tools/           (distcomp / regression utilities)
 |---|---|---|---|
 | 新しい物理演算子 (join/agg 変種) | executor (+relational 部品) | expression, type, table, … | 対応する Plan ノードと implementation rule も必要 |
 | join 順序・pushdown 等の計画判断 | plan | relational, expression, … | executor ヘッダ直参照は禁止（旧 V4 は Wave 10 で解消済み、`plan -> executor` 許容エッジ 0。共有型は `executor/detail/` 以下へ置く） |
-| 式の意味論・演算子追加 | expression | type, … | **AST 直評価を先に**更新し bytecode 経路も揃える (differential test) |
-| JIT 生成コードの変更 | expression (`jit.cpp`) | 同上 | AST を正本・bytecode を IR として両方に揃えること |
+| 式の意味論・演算子追加 | expression | type, … | **AST 直評価を先に**更新し LambIR `StageProgram` / `Tier C0` 経路も揃える (differential test) |
+| JIT 生成コードの変更 | expression (`jit.cpp`) | 同上 | AST を正本・`StageProgram` / `Tier C0` を IR として両方に揃えること |
 | ページフォーマット変更 | storage(`page`) | type, common | docs/page_format.md 更新, magic+version 要検討 |
 | WAL レコード/リカバリ手続き | storage(`recovery`) | page, type, common | docs/wal_format.md, docs/recovery_invariants.md |
 | ロック/分離レベル | storage(`transaction`) | page, type, common | docs/lock_order.md のロック順序を守る |

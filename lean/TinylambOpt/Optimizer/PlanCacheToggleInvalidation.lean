@@ -3,8 +3,9 @@ import Std
 /-!
 # Plan cache invalidation with optimizer-toggle bitmask
 
-Models `PreparedPlanCache` / `CurrentCompiledPlans` (`query/plan_cache.hpp`) and
-`BytecodeOptToggleBits` (`expression/bytecode.cpp`). Keying cached plans by
+Models `PreparedPlanCache` / `CurrentCompiledPlans` and
+`ComputePlanOptToggleBits` (`query/plan_cache.hpp`, reading
+`StageEvalEnabled()` from `expression/scalar_utils.hpp`). Keying cached plans by
 `(sqlId, schemaGen, optBits)` always reproduces the uncached plan and execution
 result without ever recompiling an already-seen `(sqlId, schemaGen, optBits)` triple.
 In the C++ realization (`PlanCacheKeyWithSettings`, `FindThreadCompiledPlan`,
@@ -86,8 +87,8 @@ def expectedRecompiles (initCfg : OptCfg) (ops : List Op) : List Bool :=
     | _ => none
 
 /-- Plan cache invalidation with optimizer-toggle bitmask (`query/plan_cache.hpp`
-    `PreparedPlanCache` / `CurrentCompiledPlans`, `expression/bytecode.cpp`
-    `BytecodeOptToggleBits`): keying cached plans by `(sqlId, schemaGen, optBits)`
+    `PreparedPlanCache` / `CurrentCompiledPlans` / `ComputePlanOptToggleBits`):
+    keying cached plans by `(sqlId, schemaGen, optBits)`
     always produces the uncached plan and execution result without ever
     recompiling an already-seen `(sqlId, schemaGen, optBits)` triple. -/
 def Goal : Prop :=
@@ -520,6 +521,6 @@ theorem sound : Goal := by
 end TinylambOpt.Optimizer.PlanCacheToggleInvalidation
 
 -- C++ references to this model or its proof.
--- expression/bytecode.cpp
+-- expression/scalar_utils.hpp
 -- query/plan_cache.hpp
 -- query/plan_cache_unit_test.cpp

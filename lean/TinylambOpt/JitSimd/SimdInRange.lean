@@ -122,6 +122,4 @@ theorem int64_range_lowering (lo hi x : BitVec 64) (ordered : lo.sle hi = true) 
 end TinylambOpt.SimdInRange
 
 -- C++ references to this model or its proof.
--- expression/bytecode.cpp
--- expression/bytecode.hpp
 -- expression/jit.cpp

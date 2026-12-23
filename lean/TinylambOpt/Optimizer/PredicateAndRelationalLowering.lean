@@ -2309,8 +2309,6 @@ end TinylambOpt
 -- executor/relational_ordered_limits.cpp
 -- executor/relational_quotient_set_counts.cpp
 -- executor/relational_scalar_counts.cpp
--- expression/bytecode.cpp
--- expression/bytecode.hpp
 -- expression/rewrite.cpp
 -- query/select_grouped_rewrites.cpp
 -- query/select_rewrites.hpp

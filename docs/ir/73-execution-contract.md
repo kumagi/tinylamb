@@ -381,7 +381,7 @@ EXPLAIN の記録または実行時プロファイルを有効にすると、実
 
 同じ実行のワーカー間で対象行数を累計し、入力形式ごとに閾値に達したら一度だけコンパイルを試みる。生成コードは共有し、入力ポインタ、出力行番号、一時領域は呼び出しごとに束縛する。可変長の一時領域は通常評価と LLVM の両方で実行中のクエリに課金する。生成コードの評価が失敗したら出力を破棄して論理順に再評価し、同じ行の別の条件が偽または NULL なら抑制できる算術エラーを確認する。メモリ上限やキャンセルは抑制しない。
 
-[BytecodeProgram](../../expression/bytecode.cpp) は物理列の長さを PhysicalSize で検証し、計算結果を論理行順で返す（旧 `BytecodeColumnView` / `BytecodeColumnSink` / `TryEvaluateColumnarBatch` と `EvaluateRow` は `dcd23751` で撤去済み）。選択があるときはロード命令が参照する列だけを UnifiedVectorFormat から読む。定数はスカラーとして扱い、辞書文字列は入力が存続する間だけスライスから参照する。行評価にも同じ行番号対応を適用する。計算と列参照が混在する射影では、計算列と同じ順番で直接参照列のコードと行位置を集める。
+旧 `BytecodeProgram` スタック VM（`expression/bytecode.{hpp,cpp}`）は W2.3 で廃止・撤去済み（旧 `BytecodeColumnView` / `BytecodeColumnSink` / `TryEvaluateColumnarBatch` と `EvaluateRow` は `dcd23751` で先行撤去済み）。生存した純 AST ユーティリティ（`ScalarExpressionCacheKey`・`FreezeScalarBindings`・`AuditIsErrorFreePredicateForOrdering`・`StageEvalEnabled`）は [scalar_utils.cpp](../../expression/scalar_utils.cpp) に移設した。ステージ式は `Tier C0`（[tier_c0.cpp](../../expression/tier_c0.cpp)）または LLVM JIT で評価し、未対応式は AST へフォールバックする。
 
 [DataChunk::AppendSlice](../../expression/data_chunk.cpp) の開始位置と行数は論理行単位である。順序、重複、NULL、行位置を保ち、部分範囲にはその範囲だけの統計を付ける。退避時もこの処理を使う。選択行のサイズを見積もってからフレームを切り、その範囲だけを連続化する。メモリ見積もりは物理列と選択インデックスの両方を数え、定数や辞書は展開しない。
 
@@ -668,17 +668,15 @@ AND・OR を含む式では、旧来の後順連続木制約（`NeedsPostorder`�
 
 [通常実行](../../executor/detail/pipeline/pipeline_ops.cpp) と [CodegenBuilder::EmitStage](../../expression/jit.cpp) はこの命令列を直接読む。JIT は平坦な列と選択ベクトルをバッチごとに再束縛し、比較フィルタ単独では通過した論理行番号を返し、射影と融合した場合は通過した論理行だけで射影を評価する。キャッシュキーは演算、オペランド ID、比較の有無と種類を区別する。中間結果のオーバーフローは親演算の NULL で消さない。失敗時は仮出力を破棄し、入力を移動する前に通常実行で SQL エラーを再現する。
 
-並列スキャンの連言全体とタプル結合の残余条件も `BatchExpression::Bind` に渡す。スキャンで一部の条件だけを束縛する場合、SSA の候補だけを作り、部分的なバイトコードで行を確定しない。結合では参照列の射影後の列番号で束縛し、ON のエラーを呼び出し元へ伝える。両者とも SSA への移行前の式は不変のプログラムで評価する。
+並列スキャンの連言全体とタプル結合の残余条件も `BatchExpression::Bind` に渡す。スキャンで一部の条件だけを束縛する場合、SSA の候補だけを作り、未対応の連言は AST で再評価する。結合では参照列の射影後の列番号で束縛し、ON のエラーを呼び出し元へ伝える。
 
-ステージに移行していない式では、選択と射影が [BatchExpression::Bytecode](../../executor/detail/batch_expression.cpp) で JIT の生成とバッチ評価を共有する。ワーカー複製時は不変のプログラムだけを共有し、昇格判定とカーネルはワーカーごとに持つ。射影全体の入力レイアウトを確認済みの `ProjectOp` は束縛済みのカーネルも共有できる。選択ベクトルやレイアウト不一致で JIT を適用できない場合はバイトコードで評価する。
-
-上記のステージに移行していない式のうち、残余組込み関数（`LambProjectionStage::tile_calls`、`cd3c1eb9`）は `ProjectOp` が `TinylambCallBuiltinTileWithSpec`（`974ff207`）で直接実行する。それ以外の未移行式では [BatchExpression::Bytecode](../../executor/detail/batch_expression.cpp) で `BytecodeProgram::TryEvaluateBatch` を共有し（旧 `JitBranchlessProgram` および `CodegenBuilder::EmitScalar` は廃止済み）、対象外の式と実行時の退避は [式評価契約](../expression_evaluation.md) に従う。
+選択・射影・残余条件は [BatchExpression](../../executor/detail/batch_expression.cpp)（`std::variant<std::monostate, LambProjectionStage::Bound>`）で LambIR ステージの束縛と評価を共有する。残余組込み関数（`LambProjectionStage::tile_calls`、`cd3c1eb9`）は `ProjectOp` が `TinylambCallBuiltinTileWithSpec`（`974ff207`）で直接実行する。旧 `BatchExpression::Bytecode` / `BytecodeProgram::TryEvaluateBatch`（および旧 `JitBranchlessProgram`・`CodegenBuilder::EmitScalar`）は W2.3 で廃止済みであり、ステージに下ろせない式（または `TINYLAMB_JIT_TIER=ast` 指定時）と実行時の退避は AST 評価へ戻る（[式評価契約](../expression_evaluation.md)）。
 
 式とステージの JIT は各式の結果型をキャッシュキーに含める。合流で数値型を昇格した後の非 NULL レーンの型と宣言された結果型が一致しない場合、またはバイトコード 1 命令につき最大 3 語を確保する定数プールの添字が 32 ビットに収まると保証できない場合は JIT の適用を見送る。辞書比較でコンパイル結果に保持するパターンは長さと全バイトを区別する。フィルタは `Value::Truthy()` に従い、NULL と浮動小数点の正負のゼロを落とす。NaN と非 NULL の DATE は内部値にかかわらず残す。
 
 式の遅延コンパイルでは型、NULL の有無、オーバーフロー検査などに応じて実行コードを選ぶ。メモリ不足などでコードの生成に失敗した場合は、同じバリアントの生成をバッチごとに繰り返さず、式評価をバイトコードなどに戻す。新たにプログラムを束縛したときは再試行できる。成功済みのバリアントは引き続き利用できる。
 
-クロス結合の決定的な残余条件は結合ごとに一度だけ束縛する。単一ペアは通常の射影と同じ SSA 命令評価を使い、左右の選択ベクトルを独立に参照する。評価中の値は各 pull 内で再利用する。SSA 非対応の式では Bytecode と行評価を使う。
+クロス結合の決定的な残余条件は結合ごとに一度だけ束縛する。単一ペアは通常の射影と同じ SSA 命令評価を使い、左右の選択ベクトルを独立に参照する。評価中の値は各 pull 内で再利用する。SSA 非対応の式では AST 行評価を使う。
 
 並列の遅延クロス結合では、左側を共有し、各ワーカーが右チャンク内の未処理の組と残余条件の `BatchExpression` を保持する。要求行数まで組を作り、次回はその続きから評価する。決定的な AND のスカラーエラーは候補の組を順に再評価し、逐次実行と同じ FALSE・NULL による抑制を適用する。資源不足と取消はそのまま伝える。揮発性の式は逐次処理に渡す。実行計画には残余条件の JIT 呼び出し数を `jit_residual_batches` で示す。
 
