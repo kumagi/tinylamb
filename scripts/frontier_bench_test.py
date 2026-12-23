@@ -193,6 +193,11 @@ class FrontierBenchTest(unittest.TestCase):
             'SQL error: ERROR: INVALID_ARGUMENT: Syntax error: Unexpected identifier "REFRESH"'
         )
     )
+    self.assertFalse(
+        fb.is_unsupported_error(
+            "SQL error: ERROR: INVALID_ARGUMENT: unsupported column cast in runtime"
+        )
+    )
 
   def test_evaluate_gate_g4_g5_and_empty_fail_closed(self):
     empty_fail, _ = fb.evaluate_gate([], gate="G4")
@@ -226,6 +231,16 @@ class FrontierBenchTest(unittest.TestCase):
     f_req, _ = fb.evaluate_gate([g4_ok, g5_mv_unsup], require_supported=True)
     f_g5, _ = fb.evaluate_gate([g4_ok, g5_mv_unsup], gate="G5")
     f_g4_only_g5, _ = fb.evaluate_gate([g5_mv_unsup], gate="G4")
+    g5_uncompacted = {
+        "name": "parachute_fk",
+        "gate": "G5",
+        "status": "ok",
+        "marker_fired": True,
+        "needs_compact": True,
+        "compacted": False,
+        "exec_ms_median": 1.0,
+    }
+    f_g5_uncomp, _ = fb.evaluate_gate([g5_uncompacted], gate="G5")
 
     self.assertEqual(f_none, [])
     self.assertEqual(summary["unsupported_count"], 1)
@@ -233,6 +248,7 @@ class FrontierBenchTest(unittest.TestCase):
     self.assertEqual(len(f_req), 1)
     self.assertGreaterEqual(len(f_g5), 2)
     self.assertTrue(any("0 cases applicable to G4" in m for m in f_g4_only_g5))
+    self.assertTrue(any("TLCS compaction" in m for m in f_g5_uncomp))
 
   def test_compare_reports_metrics_diffs_and_scale_mismatch(self):
     def _case(name, ms, digest="aaa", rows=1, fired=False, approx=False, recall=None):
@@ -287,8 +303,17 @@ class FrontierBenchTest(unittest.TestCase):
         "cases": [_case("c1", 2.5, digest="bbb"), _case("c2", 10.0), _case("c3", 5.0, approx=True, recall=1.0)],
     }
     bad_scale = {"scale": 2, "cases": cand["cases"]}
+    missing_recall = {
+        "scale": 1,
+        "cases": [
+            _case("c1", 2.5, fired=True),
+            _case("c2", 10.0),
+            _case("c3", 5.0, fired=True, approx=True, digest="d2", recall=None),
+        ],
+    }
     self.assertFalse(fb.compare_reports(base, bad_digest)["ok"])
     self.assertFalse(fb.compare_reports(base, bad_scale)["ok"])
+    self.assertFalse(fb.compare_reports(base, missing_recall)["ok"])
 
     with tempfile.TemporaryDirectory() as tmp:
       bp = Path(tmp) / "b.json"

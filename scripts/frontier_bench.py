@@ -81,8 +81,10 @@ _STAGES_KV_RE = re.compile(r"\bstages=(\d+)\b")
 _STAGE_ITEM_RE = re.compile(r"\bStage\s+\d+\s*\(")
 _SQL_ERR_RE = re.compile(r"^\s*(?:SQL error:|Error:|ERROR:)\s", re.M)
 _UNSUPPORTED_RE = re.compile(
-    r"(?:Syntax error:.*Unexpected identifier\s+\"REFRESH\""
-    r"|unsupported|not implemented|not supported)",
+    r'(?:Syntax error:.*Unexpected identifier\s+"REFRESH"'
+    r'|(?:MATERIALIZED VIEW|VECTOR_SEARCH|CREATE VECTOR INDEX).*'
+    r'(?:unsupported|not supported|not implemented)'
+    r'|unsupported feature|not implemented yet)',
     re.I,
 )
 _SENTINEL_BEGIN_RE = re.compile(r"__FB_(RES|EA)_BEGIN__([A-Za-z0-9_]+?)(?:__(\d+))?__")
@@ -1529,6 +1531,7 @@ def run_suite(
           "family": case.family,
           "gate": case.gate,
           "approximate": case.approximate,
+          "needs_compact": case.needs_compact,
           "compacted": compacted,
           "status": "error",
           "error": None,
@@ -1579,12 +1582,14 @@ def run_suite(
           db,
           script,
           env=env,
-          timeout_s=timeout_s * max(1, warmup + runs),
+          timeout_s=timeout_s * max(1, 1 + warmup + runs),
       )
       raw_blocks.append(f"=== {case.name} (rc={rc}) ===\n{out}")
       combined = f"{out}\n{err}"
       if timed_out:
-        base_rec["error"] = f"timed out after {timeout_s * max(1, warmup + runs):.1f}s"
+        base_rec["error"] = (
+            f"timed out after {timeout_s * max(1, 1 + warmup + runs):.1f}s"
+        )
         results.append(base_rec)
         continue
       if rc != 0 or _SQL_ERR_RE.search(combined):
@@ -1813,6 +1818,10 @@ def evaluate_gate(
         failures.append(
             f"{name}: recall@k={recall} < required {min_rec} at {gate}"
         )
+    if gate_num >= 5 and r.get("needs_compact") and not r.get("compacted"):
+      failures.append(
+          f"{name}: requires TLCS compaction (--compact-bin) at {gate}"
+      )
     mv = r.get("mv")
     if isinstance(mv, dict):
       if mv.get("stale_used_mv"):
@@ -1886,11 +1895,13 @@ def compare_reports(
         )
     else:
       c_rec = c.get("recall_at_k")
+      b_rec = b.get("recall_at_k")
       min_rec = c.get("min_recall", DEFAULT_MIN_ANN_RECALL)
       if (c.get("predicate_violations") or 0) > 0:
         diff_reason = f"ANN predicate_violations={c.get('predicate_violations')}"
+      elif b_rec is not None and c_rec is None:
+        diff_reason = f"ANN recall missing ({b_rec} -> None)"
       elif c_rec is not None and min_rec is not None and c_rec < min_rec:
-        b_rec = b.get("recall_at_k")
         if b_rec is not None and c_rec < b_rec:
           diff_reason = f"ANN recall regressed {b_rec} -> {c_rec} (< {min_rec})"
 
