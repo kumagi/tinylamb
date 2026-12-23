@@ -115,8 +115,37 @@ void ExpectL22Tile(const TileView& tile) {
     if (col.phys_rows > 0U && col.data != nullptr) {
       EXPECT_EQ(reinterpret_cast<uintptr_t>(col.data) % kTileAlignBytes, 0U);
       if (col.phys_type.IsTrivial()) {
-        ExpectAlignedAndZeroTail(col.data, static_cast<size_t>(col.phys_rows) *
-                                               col.phys_type.ElementBytes());
+        size_t payload_bytes = 0;
+        switch (col.encoding) {
+          case TileEncoding::kFlat:
+            payload_bytes = static_cast<size_t>(col.phys_rows) *
+                            col.phys_type.ElementBytes();
+            break;
+          case TileEncoding::kConst:
+            payload_bytes = col.phys_type.ElementBytes();
+            break;
+          case TileEncoding::kDict:
+            payload_bytes =
+                static_cast<size_t>(col.phys_rows) * col.meta.dict.code_bytes;
+            if (col.meta.dict.values != nullptr &&
+                col.meta.dict.dict_size > 0U) {
+              ExpectAlignedAndZeroTail(
+                  col.meta.dict.values,
+                  static_cast<size_t>(col.meta.dict.dict_size) *
+                      col.phys_type.ElementBytes());
+            }
+            break;
+          case TileEncoding::kRle:
+            payload_bytes = static_cast<size_t>(col.meta.rle.run_count) *
+                            col.phys_type.ElementBytes();
+            break;
+          case TileEncoding::kForBp:
+          case TileEncoding::kRowRef:
+            break;
+        }
+        if (payload_bytes > 0U) {
+          ExpectAlignedAndZeroTail(col.data, payload_bytes);
+        }
       }
       if (col.phys_type.kind == PhysTypeKind::kSlice16) {
         const auto* slices = col.As<StringSlice>();
