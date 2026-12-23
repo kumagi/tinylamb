@@ -24,6 +24,7 @@
 #include "common/value_type.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -683,6 +684,11 @@ struct AntiAncestor {
   const LogicalNode* node{nullptr};
   size_t child_idx{0};
 };
+
+bool HasAnyKey(const LP& lp) {
+  return lp.max_1_row || lp.is_empty || !lp.candidate_keys.empty() ||
+         !lp.nullable_candidate_keys.empty();
+}
 
 bool ExprRefsMarkCol(const Expr& e, SV mk_name) {
   if (!e || mk_name.empty()) {
@@ -2723,15 +2729,184 @@ bool ScalarExtremumDom(VT t) {
                    VT::kDatetime, VT::kTime, VT::kInterval);
 }
 
+// Resolves a column reference to its canonical `rel.col` key string for
+// LogicalProperties uniqueness / FD queries when its equality semantics match
+// exact binary equality (excludes kDouble -0.0/NaN and und:ci collation).
+std::optional<Str> ResolveStrictKeyCol(const Memo& m, const LogicalNode& child,
+                                       const Expr& e) {
+  if (!rd::IsCol(e) || CollationOfExpression(e) != Collation::kNone) {
+    return std::nullopt;
+  }
+  Col col = rd::ColOf(e);
+  if (col.name.empty() || col.name == "*") {
+    return std::nullopt;
+  }
+  if (col.schema.empty()) {
+    if (child.relations.size() != 1) {
+      return std::nullopt;
+    }
+    col.schema = child.relations[0];
+  }
+  const Column* meta = rd::LookupMemoCol(m, col);
+  if (meta == nullptr || meta->Type() == VT::kDouble ||
+      meta->GetCollation() ==
+          static_cast<uint8_t>(Collation::kCaseInsensitive)) {
+    return std::nullopt;
+  }
+  return col.ToString();
+}
+
+bool SameColCI(Col c, const Col& target_col, const Str& child_single_rel) {
+  if (c.schema.empty() && !child_single_rel.empty()) {
+    c.schema = child_single_rel;
+  }
+  return IdentifierEquals(c.schema, target_col.schema) &&
+         IdentifierEquals(c.name, target_col.name);
+}
+
+Expr ReplaceColInExpr(const Expr& e,  // NOLINT(misc-no-recursion)
+                      const Col& target_col, const Str& child_single_rel,
+                      const Expr& replacement) {
+  if (!e) {
+    return e;
+  }
+  if (rd::IsCol(e)) {
+    if (SameColCI(rd::ColOf(e), target_col, child_single_rel)) {
+      return replacement;
+    }
+    return e;
+  }
+  auto kids = ExpressionChildren(e);
+  if (kids.empty()) {
+    return e;
+  }
+  bool changed = false;
+  for (Expr& ch : kids) {
+    Expr rw = ReplaceColInExpr(ch, target_col, child_single_rel, replacement);
+    if (rw.get() != ch.get()) {
+      changed = true;
+    }
+    ch = std::move(rw);
+  }
+  return changed ? WithExpressionChildren(e, std::move(kids)) : e;
+}
+
+bool ExprRefsTargetCol(const Expr& e, const Col& target_col,
+                       const Str& child_single_rel) {
+  if (!e) {
+    return false;
+  }
+  for (const Col& c : e->TouchedColumns()) {
+    if (c.name == "*" || SameColCI(c, target_col, child_single_rel)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ExprHasBareColName(const Expr& e, SV col_name) {
+  if (!e) {
+    return false;
+  }
+  return rg::any_of(e->TouchedColumns(), [&](const Col& c) {
+    return c.name == "*" ||
+           (c.schema.empty() && IdentifierEquals(c.name, col_name));
+  });
+}
+
+bool ExprRefsColOutsideAgg(const Expr& e,  // NOLINT(misc-no-recursion)
+                           const Col& target_col, const Str& child_single_rel) {
+  if (!e || e->Type() == TT::kAggregateExp) {
+    return false;
+  }
+  if (rd::IsCol(e)) {
+    const Col& c = rd::ColOf(e);
+    if (c.name == "*") {
+      return true;
+    }
+    if (child_single_rel.empty() && c.schema.empty() &&
+        IdentifierEquals(c.name, target_col.name)) {
+      return true;
+    }
+    return SameColCI(c, target_col, child_single_rel);
+  }
+  auto kids = ExpressionChildren(e);
+  if (kids.empty() && ExpressionContainsQuery(e)) {
+    return true;
+  }
+  return rg::any_of(kids, [&](const Expr& ch) {
+    return ExprRefsColOutsideAgg(ch, target_col, child_single_rel);
+  });
+}
+
+std::optional<Expr> FoldSingleRowAggregate(const Memo& m,
+                                           const LogicalNode& child,
+                                           const LP& lp,
+                                           const AggregateExpression& a) {
+  if (!rd::SimpleAgg(a) || a.GetNullHandling() != NullHandling::kDefault ||
+      !a.ArrayElementSqlType().empty()) {
+    return std::nullopt;
+  }
+  const Expr& arg = a.Child();
+  if (arg && (ContainsVolatileCall(arg) || ExpressionContainsQuery(arg))) {
+    return std::nullopt;
+  }
+  switch (a.GetType()) {
+    case AT::kMin:
+    case AT::kMax:
+    case AT::kAnyValue:
+      return arg ? std::optional<Expr>(arg) : std::nullopt;
+    case AT::kSum: {
+      if (!arg || !rd::IsCol(arg)) {
+        return std::nullopt;
+      }
+      Col c = rd::ColOf(arg);
+      if (c.schema.empty() && child.relations.size() == 1) {
+        c.schema = child.relations[0];
+      }
+      const Column* meta = rd::LookupMemoCol(m, c);
+      if (meta == nullptr) {
+        return std::nullopt;
+      }
+      const bool exact_sum_type =
+          (meta->Type() == VT::kInt64 && meta->IntegerBits() == 64 &&
+           !meta->IsBool()) ||
+          (meta->Type() == VT::kDouble && !meta->IsFloat32()) ||
+          (meta->Type() == VT::kNumeric &&
+           meta->GetDeclaredNumericKind() != DeclaredNumericKind::kBigNumeric);
+      return exact_sum_type ? std::optional<Expr>(arg) : std::nullopt;
+    }
+    case AT::kCount: {
+      if (!arg) {
+        return ConstantValueExp(Value(int64_t{1}));
+      }
+      if (rd::IsCol(arg)) {
+        Col c = rd::ColOf(arg);
+        if (c.schema.empty() && child.relations.size() == 1) {
+          c.schema = child.relations[0];
+        }
+        if (lp.IsNotNull(c.ToString())) {
+          return ConstantValueExp(Value(int64_t{1}));
+        }
+      }
+      return CaseExpressionExp({{UnaryExpressionExp(arg, UO::kIsNull),
+                                 ConstantValueExp(Value(int64_t{0}))}},
+                               ConstantValueExp(Value(int64_t{1})));
+    }
+    default:
+      return std::nullopt;
+  }
+}
+
 size_t SimplifyAggregatesRec(const Memo& m,
                              PropCache& props,  // NOLINT(misc-no-recursion)
-                             NodePtr& node) {
+                             NodePtr& node, bool is_root) {
   if (!node || node->expr.operation == LO::kEmpty) {
     return 0;
   }
   size_t rw = 0;
   for (auto& kid : node->kids) {
-    rw += SimplifyAggregatesRec(m, props, kid);
+    rw += SimplifyAggregatesRec(m, props, kid, /*is_root=*/false);
   }
 
   if (node->expr.operation == LO::kAggregation && node->kids.size() == 1 &&
@@ -2749,6 +2924,72 @@ size_t SimplifyAggregatesRec(const Memo& m,
       node->is_base_group = false;
       ++rw;
       props.Invalidate();
+    }
+
+    // unique_key_distinct_agg_strip: strip DISTINCT inside an aggregate when
+    // (group_keys U {arg}) is already unique on child (using NOT-NULL group
+    // keys + ignores_nulls_default so COUNT/SUM/AVG/STRING_AGG(DISTINCT x) can
+    // rely on null-rejection only for arg, while nullable group keys or
+    // ARRAY_AGG(DISTINCT x) require non-null uniqueness).
+    const bool has_distinct_agg =
+        rg::any_of(node->expr.target_list, [](const NE& t) {
+          return t.expression && t.expression->Type() == TT::kAggregateExp &&
+                 t.expression->AsAggregateExpression().Distinct();
+        });
+    if (has_distinct_agg) {
+      const LP& lp = props.Get(*node->kids[0]);
+      if (HasAnyKey(lp)) {
+        const auto& gkeys = node->expr.grouping_sets.empty()
+                                ? node->expr.partition_by
+                                : node->expr.grouping_sets;
+        StrSet gcols;
+        StrSet nn_gcols;
+        for (const Expr& k : gkeys) {
+          if (const auto ks = ResolveStrictKeyCol(m, *node->kids[0], k)) {
+            gcols.insert(*ks);
+            if (lp.IsNotNull(*ks)) {
+              nn_gcols.insert(*ks);
+            }
+          }
+        }
+        bool uchanged = false;
+        for (NE& t : node->expr.target_list) {
+          if (!t.expression || t.expression->Type() != TT::kAggregateExp) {
+            continue;
+          }
+          const auto& a = t.expression->AsAggregateExpression();
+          if (!a.Distinct() || !a.Child() || !rd::SimpleAgg(a) ||
+              a.GetNullHandling() != NullHandling::kDefault ||
+              !a.ArrayElementSqlType().empty()) {
+            continue;
+          }
+          const auto arg_col =
+              ResolveStrictKeyCol(m, *node->kids[0], a.Child());
+          if (!arg_col) {
+            continue;
+          }
+          StrSet combined = gcols;
+          combined.insert(*arg_col);
+          const bool ignores_nulls =
+              GetAggregateTraits(a.GetType()).ignores_nulls_default;
+          bool can_strip = lp.IsUniqueOn(combined, /*null_rejecting=*/false);
+          if (!can_strip && ignores_nulls) {
+            StrSet nn_combined = nn_gcols;
+            nn_combined.insert(*arg_col);
+            can_strip = lp.IsUniqueOn(nn_combined, /*null_rejecting=*/true);
+          }
+          if (can_strip) {
+            t.expression = AggregateExpressionExp(a.GetType(), a.Child(),
+                                                  /*distinct=*/false);
+            uchanged = true;
+          }
+        }
+        if (uchanged) {
+          node->is_base_group = false;
+          ++rw;
+          props.Invalidate();
+        }
+      }
     }
 
     // count_star_rewrite_on_not_null
@@ -2781,6 +3022,265 @@ size_t SimplifyAggregatesRec(const Memo& m,
         node->is_base_group = false;
         ++rw;
         props.Invalidate();
+      }
+    }
+
+    // UniqueAggElim: when non-empty grouping keys cover a proven NOT-NULL
+    // binary candidate key of child, every group has exact size 1; fold simple
+    // single-row aggregates and replace kAggregation with kProjection
+    // preserving AggregationPlan's exact [group_keys..., target_list...]
+    // schema.
+    const auto& gkeys = node->expr.grouping_sets.empty()
+                            ? node->expr.partition_by
+                            : node->expr.grouping_sets;
+    const bool has_any_agg =
+        rg::any_of(node->expr.target_list, [](const NE& t) {
+          return t.expression && rd::ContainsAggregate(t.expression);
+        });
+    if (!gkeys.empty() && has_any_agg && !rd::HasPred(node->expr) &&
+        node->expr.output_schema.ColumnCount() == 0) {
+      const LP& lp = props.Get(*node->kids[0]);
+      if (HasAnyKey(lp)) {
+        StrSet key_cols;
+        for (const Expr& k : gkeys) {
+          if (const auto ks = ResolveStrictKeyCol(m, *node->kids[0], k)) {
+            key_cols.insert(*ks);
+          }
+        }
+        if (!key_cols.empty() &&
+            lp.IsUniqueOn(key_cols, /*null_rejecting=*/false)) {
+          TVec proj_targets;
+          proj_targets.reserve(gkeys.size() + node->expr.target_list.size());
+          bool all_ok = true;
+          for (size_t i = 0; i < gkeys.size(); ++i) {
+            const Expr& k = gkeys[i];
+            if (!k) {
+              all_ok = false;
+              break;
+            }
+            if (rd::IsCol(k)) {
+              proj_targets.emplace_back("", k);
+            } else {
+              proj_targets.emplace_back("group_key_" + std::to_string(i), k);
+            }
+          }
+          for (const NE& t : node->expr.target_list) {
+            if (!all_ok || !t.expression) {
+              all_ok = false;
+              break;
+            }
+            if (!rd::ContainsAggregate(t.expression)) {
+              if (t.name.empty()) {
+                all_ok = false;
+                break;
+              }
+              proj_targets.push_back(t);
+              continue;
+            }
+            if (t.name.empty() || t.expression->Type() != TT::kAggregateExp) {
+              all_ok = false;
+              break;
+            }
+            auto folded = FoldSingleRowAggregate(
+                m, *node->kids[0], lp, t.expression->AsAggregateExpression());
+            if (!folded) {
+              all_ok = false;
+              break;
+            }
+            proj_targets.emplace_back(t.name, std::move(*folded));
+          }
+          if (all_ok) {
+            node->expr.operation = LO::kProjection;
+            node->expr.grouping_sets.clear();
+            node->expr.partition_by.clear();
+            node->expr.target_list = std::move(proj_targets);
+            node->tag_hint = "unique_agg_elim:";
+            node->is_base_group = false;
+            props.Invalidate();
+            return rw + 1;
+          }
+        }
+      }
+    }
+  }
+
+  // fd_group_by_key_pruning: under an enclosing kProjection (optionally with a
+  // kSelection HAVING between them), drop grouping keys functionally
+  // determined by the remaining NOT-NULL grouping keys via
+  // LogicalProperties::Determines, replacing any parent references with
+  // ANY_VALUE(k) while preserving exact enclosing Projection output schema.
+  if (node->expr.operation == LO::kProjection && node->kids.size() == 1 &&
+      !node->expr.target_list.empty() &&
+      node->expr.output_schema.ColumnCount() == 0) {
+    LogicalNode* having_node = nullptr;
+    LogicalNode* agg_node = node->kids[0].get();
+    if (agg_node->expr.operation == LO::kSelection &&
+        agg_node->kids.size() == 1 && rd::HasPred(agg_node->expr)) {
+      if (agg_node->expr.target_list.empty() &&
+          agg_node->expr.output_schema.ColumnCount() == 0) {
+        having_node = agg_node;
+        agg_node = agg_node->kids[0].get();
+      } else {
+        agg_node = nullptr;
+      }
+    }
+    const auto has_star_or_query = [](const Expr& e) {
+      return e && (ExpressionContainsQuery(e) ||
+                   rg::any_of(e->TouchedColumns(),
+                              [](const Col& c) { return c.name == "*"; }));
+    };
+    const bool unsafe_above =
+        (having_node != nullptr &&
+         has_star_or_query(*having_node->expr.predicate)) ||
+        rg::any_of(node->expr.target_list, [&](const NE& t) {
+          return has_star_or_query(t.expression);
+        });
+    if (!unsafe_above && agg_node != nullptr &&
+        agg_node->expr.operation == LO::kAggregation &&
+        agg_node->kids.size() == 1 && !agg_node->expr.target_list.empty() &&
+        !rd::HasPred(agg_node->expr)) {
+      const bool use_part = agg_node->expr.grouping_sets.empty() &&
+                            !agg_node->expr.partition_by.empty();
+      auto& gkeys =
+          use_part ? agg_node->expr.partition_by : agg_node->expr.grouping_sets;
+      const bool has_any_agg =
+          rg::any_of(agg_node->expr.target_list, [](const NE& t) {
+            return t.expression && rd::ContainsAggregate(t.expression);
+          });
+      if (gkeys.size() >= 2 && has_any_agg) {
+        const LP& lp = props.Get(*agg_node->kids[0]);
+        const Str single_rel = agg_node->kids[0]->relations.size() == 1
+                                   ? agg_node->kids[0]->relations[0]
+                                   : Str{};
+        StrSet used_aliases;
+        for (const NE& t : agg_node->expr.target_list) {
+          if (!t.name.empty()) {
+            used_aliases.insert(AsciiToLower(t.name));
+          }
+        }
+        for (size_t k = 0; k < gkeys.size(); ++k) {
+          used_aliases.insert("group_key_" + std::to_string(k));
+          if (rd::IsCol(gkeys[k])) {
+            const Col& gc = rd::ColOf(gkeys[k]);
+            used_aliases.insert(AsciiToLower(gc.name));
+            used_aliases.insert(AsciiToLower(gc.ToString()));
+          }
+        }
+        const Schema& child_sc = agg_node->kids[0]->expr.output_schema;
+        for (size_t c = 0; c < child_sc.ColumnCount(); ++c) {
+          used_aliases.insert(AsciiToLower(child_sc.GetColumn(c).Name().name));
+        }
+        for (const Str& rel : agg_node->kids[0]->relations) {
+          if (const auto it = m.GetTableSchemas().find(rel);
+              it != m.GetTableSchemas().end()) {
+            for (size_t c = 0; c < it->second.ColumnCount(); ++c) {
+              used_aliases.insert(
+                  AsciiToLower(it->second.GetColumn(c).Name().name));
+            }
+          }
+        }
+        bool fd_changed = false;
+        for (size_t idx = gkeys.size(); idx > 0 && gkeys.size() >= 2; --idx) {
+          const size_t i = idx - 1;
+          const auto ki_str =
+              ResolveStrictKeyCol(m, *agg_node->kids[0], gkeys[i]);
+          if (!ki_str) {
+            continue;
+          }
+          StrSet det;
+          for (size_t j = 0; j < gkeys.size(); ++j) {
+            if (j == i) {
+              continue;
+            }
+            if (const auto kj =
+                    ResolveStrictKeyCol(m, *agg_node->kids[0], gkeys[j]);
+                kj && lp.IsNotNull(*kj)) {
+              det.insert(*kj);
+            }
+          }
+          if (det.empty() || !lp.Determines(det, {*ki_str})) {
+            continue;
+          }
+          Col target_col = rd::ColOf(gkeys[i]);
+          if (target_col.schema.empty() && !single_rel.empty()) {
+            target_col.schema = single_rel;
+          }
+          const bool shadowed_by_agg_alias =
+              rg::any_of(agg_node->expr.target_list, [&](const NE& t) {
+                return !t.name.empty() &&
+                       IdentifierEquals(t.name, target_col.name);
+              });
+          if (shadowed_by_agg_alias) {
+            continue;
+          }
+          if (single_rel.empty() &&
+              ((having_node != nullptr &&
+                ExprHasBareColName(*having_node->expr.predicate,
+                                   target_col.name)) ||
+               rg::any_of(node->expr.target_list, [&](const NE& t) {
+                 return ExprHasBareColName(t.expression, target_col.name);
+               }))) {
+            continue;
+          }
+          const bool used_in_agg_outside =
+              rg::any_of(agg_node->expr.target_list, [&](const NE& t) {
+                return t.expression &&
+                       ExprRefsColOutsideAgg(t.expression, target_col,
+                                             single_rel);
+              });
+          if (used_in_agg_outside) {
+            continue;
+          }
+          const bool used_above =
+              (having_node != nullptr &&
+               ExprRefsTargetCol(*having_node->expr.predicate, target_col,
+                                 single_rel)) ||
+              rg::any_of(node->expr.target_list, [&](const NE& t) {
+                return ExprRefsTargetCol(t.expression, target_col, single_rel);
+              });
+          if (!is_root && used_above &&
+              rg::any_of(node->expr.target_list, [&](const NE& pt) {
+                return pt.name.empty() && rd::IsCol(pt.expression) &&
+                       !rd::ColOf(pt.expression).schema.empty() &&
+                       ExprRefsTargetCol(pt.expression, target_col, single_rel);
+              })) {
+            continue;
+          }
+          if (used_above) {
+            Str alias = "$fd_any_" + target_col.name;
+            size_t suffix = 0;
+            while (used_aliases.contains(AsciiToLower(alias))) {
+              alias =
+                  "$fd_any_" + target_col.name + "_" + std::to_string(++suffix);
+            }
+            used_aliases.insert(AsciiToLower(alias));
+            const Expr repl = ColumnValueExp(Col("", alias));
+            agg_node->expr.target_list.emplace_back(
+                alias, AggregateExpressionExp(AT::kAnyValue, gkeys[i], false));
+            if (having_node != nullptr) {
+              having_node->expr.predicate = ReplaceColInExpr(
+                  *having_node->expr.predicate, target_col, single_rel, repl);
+              having_node->is_base_group = false;
+            }
+            for (NE& pt : node->expr.target_list) {
+              if (pt.name.empty() && rd::IsCol(pt.expression) &&
+                  ExprRefsTargetCol(pt.expression, target_col, single_rel)) {
+                pt.name = rd::ColOf(pt.expression).name;
+              }
+              pt.expression =
+                  ReplaceColInExpr(pt.expression, target_col, single_rel, repl);
+            }
+            node->is_base_group = false;
+          }
+          gkeys.erase(gkeys.begin() + static_cast<std::ptrdiff_t>(i));
+          agg_node->expr.output_schema = Schema{};
+          agg_node->is_base_group = false;
+          fd_changed = true;
+        }
+        if (fd_changed) {
+          ++rw;
+          props.Invalidate();
+        }
       }
     }
   }
@@ -4673,7 +5173,7 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
   add("simplify_aggregates", [](LogicalTree& t) -> StatusOr<size_t> {
     const Memo& m = ContextMemo(t);
     PropCache props(t, m);
-    return SimplifyAggregatesRec(m, props, t.root);
+    return SimplifyAggregatesRec(m, props, t.root, /*is_root=*/true);
   });
   add("eliminate_redundant_distinct", [](LogicalTree& t) -> StatusOr<size_t> {
     const Memo& m = ContextMemo(t);
