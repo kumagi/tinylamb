@@ -8353,6 +8353,135 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
     // Also offer unsorted UNION ALL so Cascades can compare MergeAppend vs
     // downstream Sort/TopN.
     alts.push_back(make_unsorted_alt(std::move(raw_plans)));
+  } else if (op != SO::kUnionAll && first_sc.ColumnCount() > 0) {
+    const size_t width = first_sc.ColumnCount();
+    const auto same_set_domain = [](const Column& src, const Column& dst) {
+      return src.Type() != VT::kNull && src.Projected({}) == dst.Projected({});
+    };
+    bool domains_ok = true;
+    for (size_t c = 0; c < width && domains_ok; ++c) {
+      const Column& fc = first_sc.GetColumn(c);
+      if (first_sc.Offset(fc.Name()) != static_cast<int>(c)) {
+        domains_ok = false;
+        break;
+      }
+      for (size_t bi = 1; bi < a.ch.size(); ++bi) {
+        const Schema& csc = a.ch[bi].plan->GetSchema();
+        if (csc.ColumnCount() != width ||
+            !same_set_domain(csc.GetColumn(c), fc)) {
+          domains_ok = false;
+          break;
+        }
+      }
+    }
+    if (domains_ok) {
+      struct CandOrder {
+        std::vector<size_t> slots;
+        Bools asc;
+        std::vector<std::optional<bool>> nf;
+      };
+      std::vector<CandOrder> cands;
+      auto push_unique_cand = [&](CandOrder co) {
+        for (const auto& existing : cands) {
+          if (existing.slots == co.slots && existing.asc == co.asc &&
+              existing.nf == co.nf) {
+            return;
+          }
+        }
+        cands.push_back(std::move(co));
+      };
+      if (a.req.ordering.size() == width) {
+        CandOrder req_co;
+        req_co.slots.reserve(width);
+        req_co.asc.reserve(width);
+        req_co.nf.reserve(width);
+        std::vector<bool> seen(width, false);
+        bool perm_ok = true;
+        for (size_t i = 0; i < width; ++i) {
+          const int off = first_sc.Offset(a.req.ordering[i]);
+          if (off < 0 || static_cast<size_t>(off) >= width || seen[off]) {
+            perm_ok = false;
+            break;
+          }
+          seen[off] = true;
+          const bool asc_i =
+              i < a.req.sort_ascending.size() ? a.req.sort_ascending[i] : true;
+          const std::optional<bool> nf_i = i < a.req.sort_nulls_first.size()
+                                               ? a.req.sort_nulls_first[i]
+                                               : std::optional<bool>(asc_i);
+          const Collation want_coll =
+              i < a.req.sort_collations.size()
+                  ? CollationFromName(a.req.sort_collations[i])
+                  : CollationFromName(a.req.collation);
+          const Collation col_coll =
+              static_cast<Collation>(first_sc.GetColumn(off).GetCollation());
+          if ((want_coll == Collation::kCaseInsensitive) !=
+              (col_coll == Collation::kCaseInsensitive)) {
+            perm_ok = false;
+            break;
+          }
+          req_co.slots.push_back(static_cast<size_t>(off));
+          req_co.asc.push_back(asc_i);
+          req_co.nf.push_back(nf_i);
+        }
+        if (perm_ok) {
+          push_unique_cand(std::move(req_co));
+        }
+      }
+      for (bool dir : {true, false}) {
+        CandOrder nat;
+        nat.slots.reserve(width);
+        for (size_t c = 0; c < width; ++c) {
+          nat.slots.push_back(c);
+        }
+        nat.asc.assign(width, dir);
+        nat.nf.assign(width, dir);
+        push_unique_cand(std::move(nat));
+      }
+      for (const CandOrder& co : cands) {
+        std::vector<SortKey> mkeys;
+        mkeys.reserve(width);
+        for (size_t i = 0; i < width; ++i) {
+          const Column& col = first_sc.GetColumn(co.slots[i]);
+          mkeys.push_back({ColumnValueExp(col.Name()), co.asc[i], co.nf[i],
+                           static_cast<Collation>(col.GetCollation())});
+        }
+        bool all_preordered = true;
+        double merge_st = 0.0;
+        for (const BP& ch : a.ch) {
+          const Schema& csc = ch.plan->GetSchema();
+          Exprs cexprs;
+          std::vector<Collation> ccolls;
+          cexprs.reserve(width);
+          ccolls.reserve(width);
+          for (size_t i = 0; i < width; ++i) {
+            const Column& col = csc.GetColumn(co.slots[i]);
+            if (csc.Offset(col.Name()) != static_cast<int>(co.slots[i])) {
+              all_preordered = false;
+              break;
+            }
+            cexprs.push_back(ColumnValueExp(col.Name()));
+            ccolls.push_back(static_cast<Collation>(col.GetCollation()));
+          }
+          if (!all_preordered ||
+              !SatisfiesExprsCollation(ch.plan, cexprs, &ccolls) ||
+              !ch.plan->IsOrderedBy(cexprs, co.asc, co.nf)) {
+            all_preordered = false;
+            break;
+          }
+          merge_st = std::max(merge_st, ch.startup_cost);
+        }
+        if (all_preordered) {
+          Alt malt = MkAlt(
+              make_shared<SetOperationPlan>(raw_plans, op, std::move(mkeys)),
+              in_rows, out_rows);
+          malt.startup_cost = merge_st;
+          malt.has_startup_cost = true;
+          alts.push_back(std::move(malt));
+          break;
+        }
+      }
+    }
   }
   return alts;
 }

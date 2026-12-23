@@ -56,6 +56,7 @@
 #include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
+#include "plan/set_operation_plan.hpp"
 #include "plan/skip_scan_distinct_plan.hpp"
 #include "plan/sort_distinct_plan.hpp"
 #include "plan/sort_plan.hpp"
@@ -4668,6 +4669,66 @@ TEST_F(ImplementationRulesTest, MergeJoinRuleSupportsDescAndIsNotDistinctFrom) {
     }
   }
   EXPECT_TRUE(found_requested_desc);
+}
+
+TEST_F(ImplementationRulesTest, SetOpRuleEmitsSortedMergeForPreOrderedInputs) {
+  const Schema lsc(
+      "l", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Plan l_raw = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{});
+  const Plan r_raw = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  const Plan l_desc = std::make_shared<SortPlan>(
+      l_raw, std::vector<SortKey>{
+                 {ColumnValueExp(ColumnName("l", "a")), false, false},
+                 {ColumnValueExp(ColumnName("l", "b")), false, false}});
+  const Plan r_desc = std::make_shared<SortPlan>(
+      r_raw, std::vector<SortKey>{
+                 {ColumnValueExp(ColumnName("r", "a")), false, false},
+                 {ColumnValueExp(ColumnName("r", "b")), false, false}});
+  const auto bp = [](const Plan& p) {
+    BestPlan b;
+    b.plan = p;
+    b.cost = 10.0;
+    b.estimated_rows = 100.0;
+    return b;
+  };
+  const auto find_rule =
+      [](std::string_view name) -> const ImplementationRule& {
+    for (const auto& rule : DefaultImplementationRules().Rules()) {
+      if (rule.Name() == name) return rule;
+    }
+    ADD_FAILURE() << "rule not found: " << name;
+    std::abort();
+  };
+  Memo m;
+  const GroupId g = m.Build({"l", "r"});
+  const LogicalExpression le{.operation = LogicalOperator::kIntersect,
+                             .children = {0, 1}};
+  const auto alts = find_rule("set_operation")
+                        .Apply(m, g, le, {bp(l_desc), bp(r_desc)},
+                               PhysicalProperties{}, RuleContext::Empty());
+  bool found_merge = false;
+  for (const auto& alt : alts) {
+    const auto* sp = dynamic_cast<const SetOperationPlan*>(alt.plan.get());
+    if (sp != nullptr && sp->OrderKeys().size() == 2U &&
+        !sp->OrderKeys()[0].ascending && !sp->OrderKeys()[1].ascending) {
+      EXPECT_EQ(sp->ToString(), "MergeIntersect");
+      found_merge = true;
+    }
+  }
+  EXPECT_TRUE(found_merge);
+
+  const auto unsorted_alts =
+      find_rule("set_operation")
+          .Apply(m, g, le, {bp(l_raw), bp(r_raw)}, PhysicalProperties{},
+                 RuleContext::Empty());
+  for (const auto& alt : unsorted_alts) {
+    const auto* sp = dynamic_cast<const SetOperationPlan*>(alt.plan.get());
+    if (sp != nullptr) {
+      EXPECT_TRUE(sp->OrderKeys().empty());
+    }
+  }
 }
 
 }  // namespace

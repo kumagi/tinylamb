@@ -1831,14 +1831,18 @@ class OocConcatSource final : public PipelineSource {
 
 class OocMergeAppendSource final : public PipelineSource {
  public:
-  OocMergeAppendSource(std::vector<OocSetOpInputStream> inputs,
-                       std::vector<OocSortSink::KeySpec> order_keys,
-                       Schema output_schema,
-                       const std::vector<ValueType>& common_types = {});
+  OocMergeAppendSource(
+      std::vector<OocSetOpInputStream> inputs,
+      std::vector<OocSortSink::KeySpec> order_keys, Schema output_schema,
+      const std::vector<ValueType>& common_types = {},
+      SetOperationKind operation = SetOperationKind::kUnionAll);
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
-  [[nodiscard]] std::string Describe() const override { return "MergeAppend"; }
+  [[nodiscard]] std::string Describe() const override {
+    return operation_ == SetOperationKind::kUnionAll ? "MergeAppend"
+                                                     : "MergeSetOp";
+  }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
 
@@ -1851,6 +1855,8 @@ class OocMergeAppendSource final : public PipelineSource {
     bool eof{false};
     std::vector<Value> cached_keys;
   };
+  [[nodiscard]] int CompareKeyVecs(const std::vector<Value>& lk,
+                                   const std::vector<Value>& rk) const;
   [[nodiscard]] int CompareHeads(size_t lhs_idx, size_t rhs_idx) const;
   std::vector<Cursor> cursors_;
   std::vector<size_t> heap_;
@@ -1858,6 +1864,13 @@ class OocMergeAppendSource final : public PipelineSource {
   std::vector<SortKeyOrder> key_orders_;
   Schema output_schema_;
   std::vector<ValueType> common_types_;
+  SetOperationKind operation_{SetOperationKind::kUnionAll};
+  bool collecting_group_{false};
+  Row group_row_;
+  std::vector<Value> group_keys_;
+  std::vector<uint64_t> group_counts_;
+  Row pending_emit_row_;
+  uint64_t pending_emit_count_{0};
   Status common_type_status_{Status::kSuccess};
   std::optional<size_t> pending_refill_;
   Status fatal_error_{Status::kSuccess};

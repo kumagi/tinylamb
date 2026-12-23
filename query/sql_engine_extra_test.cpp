@@ -9181,4 +9181,54 @@ TEST_F(SqlEngineExtraTest, MergeJoinDescAndNullSafeSqlE2e) {
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest, SortedSetOpSqlE2eMatchesExactRows) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE so_l (id INT64 PRIMARY KEY, k INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE so_r (id INT64 PRIMARY KEY, k INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO so_l VALUES (1, 10), (2, NULL), (3, 20), (4, 30)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO so_r VALUES (2, NULL), (3, 20), (5, 40)");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_.reset();
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  auto run_all = [&](const std::string& sql) {
+    auto res = engine_->Execute(ro, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << " -> " << res.GetStatus();
+    std::vector<Row> rows;
+    if (res.HasValue()) {
+      Row r;
+      while (res.Value().Next(&r)) {
+        rows.push_back(std::move(r));
+        r = Row();
+      }
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    return rows;
+  };
+  EXPECT_EQ(run_all("SELECT id, k FROM so_l UNION DISTINCT "
+                    "SELECT id, k FROM so_r ORDER BY id, k")
+                .size(),
+            5U);
+  EXPECT_EQ(run_all("SELECT id, k FROM so_l INTERSECT DISTINCT "
+                    "SELECT id, k FROM so_r ORDER BY id, k")
+                .size(),
+            2U);
+  EXPECT_EQ(run_all("SELECT id, k FROM so_l INTERSECT ALL "
+                    "SELECT id, k FROM so_r ORDER BY id, k")
+                .size(),
+            2U);
+  EXPECT_EQ(run_all("SELECT id, k FROM so_l EXCEPT DISTINCT "
+                    "SELECT id, k FROM so_r ORDER BY id, k")
+                .size(),
+            2U);
+  EXPECT_EQ(run_all("SELECT id, k FROM so_l EXCEPT ALL "
+                    "SELECT id, k FROM so_r ORDER BY id, k")
+                .size(),
+            2U);
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

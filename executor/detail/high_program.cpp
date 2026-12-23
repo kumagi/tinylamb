@@ -7024,6 +7024,46 @@ bool CoversPartition(const LambOp& window, const LambOp& input) {
 }
 }  // namespace
 
+bool SortedSetOpLowerable(const LambOp& node, std::span<const LambOp> code) {
+  const auto* set = node.Set();
+  if (!set || set->operation == SetOperationKind::kUnionAll ||
+      node.shared_cte || node.inputs.empty()) {
+    return false;
+  }
+  const auto terms = node.OrderKeys();
+  const size_t width = node.schema.ColumnCount();
+  if (width == 0 || terms.size() != width) {
+    return false;
+  }
+  std::vector<bool> seen(width, false);
+  for (const auto& term : terms) {
+    if (!term.column_slot || *term.column_slot >= width ||
+        seen[*term.column_slot]) {
+      return false;
+    }
+    seen[*term.column_slot] = true;
+  }
+  for (const auto& edge : node.inputs) {
+    if (edge.producer >= code.size()) {
+      return false;
+    }
+    const LambOp& child = code[edge.producer];
+    if (child.shared_cte || child.schema.ColumnCount() != width) {
+      return false;
+    }
+    for (size_t c = 0; c < width; ++c) {
+      if (!high_detail::SameSetDomain(child.schema.GetColumn(c),
+                                      node.schema.GetColumn(c))) {
+        return false;
+      }
+    }
+    if (!ProvidesPrefix(child, terms)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void HighProgram::AnalyzeOrder() {
   for (auto& n : nodes_) {
     if (n.inputs.empty()) continue;
@@ -7175,15 +7215,27 @@ void HighProgram::AnalyzeOrder() {
         break;
       }
       case HighOp::kSet: {
-        // Only UNION ALL with OrderKeys lowers to serial OocMergeAppendSource.
-        // Its min-heap preserves a leading key prefix only when every branch
-        // is already ordered by that prefix without order-changing coercion.
+        // Non-UNION-ALL kSet takes OocMergeAppendSource only when
+        // SortedSetOpLowerable holds (full-width permutation, SameSetDomain,
+        // and every branch provides the full ordering). Otherwise it lowers to
+        // the unordered hash path, so claim order all-or-nothing.
         const auto* set = n.Set();
-        if (!set || set->operation != SetOperationKind::kUnionAll ||
-            set->keys.empty() || n.shared_cte) {
+        if (!set || set->keys.empty() || n.shared_cte) {
           break;
         }
         const auto terms = n.OrderKeys();
+        if (set->operation != SetOperationKind::kUnionAll) {
+          if (SortedSetOpLowerable(n, nodes_)) {
+            for (const auto& term : terms) {
+              order.push_back({*term.column_slot, term.ascending,
+                               term.nulls_first, term.collation});
+            }
+          }
+          break;
+        }
+        // UNION ALL with OrderKeys lowers to serial OocMergeAppendSource.
+        // Its min-heap preserves a leading key prefix only when every branch
+        // is already ordered by that prefix without order-changing coercion.
         for (size_t i = 0; i < terms.size(); ++i) {
           const auto& term = terms[i];
           if (!term.column_slot ||

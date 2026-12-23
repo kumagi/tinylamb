@@ -1184,6 +1184,8 @@ class LambEditor {
 [[nodiscard]] Status VerifyLamb(std::span<const LambOp> code,
                                 const HighInput& output);
 
+bool SortedSetOpLowerable(const LambOp& node, std::span<const LambOp> code);
+
 // Only the binder owns lexical CTE plans. Child scopes expire before lowering.
 struct HighRegionScope {
   HighProgram::RegionBinder bind;

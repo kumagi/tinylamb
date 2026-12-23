@@ -723,8 +723,21 @@ void SetOperationPlan::Dump(std::ostream& output, int indent) const {
 }
 
 std::string SetOperationPlan::ToString() const {
-  if (operation_ == SetOperationKind::kUnionAll && !order_keys_.empty()) {
-    return "MergeAppend";
+  if (!order_keys_.empty()) {
+    switch (operation_) {
+      case SetOperationKind::kUnion:
+        return "MergeUnion";
+      case SetOperationKind::kUnionAll:
+        return "MergeAppend";
+      case SetOperationKind::kIntersect:
+        return "MergeIntersect";
+      case SetOperationKind::kIntersectAll:
+        return "MergeIntersectAll";
+      case SetOperationKind::kExcept:
+        return "MergeExcept";
+      case SetOperationKind::kExceptAll:
+        return "MergeExceptAll";
+    }
   }
   switch (operation_) {
     case SetOperationKind::kUnion:

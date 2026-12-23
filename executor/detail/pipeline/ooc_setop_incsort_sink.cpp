@@ -1217,10 +1217,11 @@ StatusOr<bool> RefillMergeCursor(PipelineContext* ctx, Cursor& c,
 OocMergeAppendSource::OocMergeAppendSource(
     std::vector<OocSetOpInputStream> inputs,
     std::vector<OocSortSink::KeySpec> order_keys, Schema output_schema,
-    const std::vector<ValueType>& common_types)
+    const std::vector<ValueType>& common_types, SetOperationKind operation)
     : order_keys_(std::move(order_keys)),
       output_schema_(std::move(output_schema)),
-      common_types_(common_types) {
+      common_types_(common_types),
+      operation_(operation) {
   common_type_status_ = InferCommonTypes(
       inputs.size(),
       [&](size_t i) -> const Schema& { return inputs[i].schema; },
@@ -1238,6 +1239,12 @@ Status OocMergeAppendSource::Open(PipelineContext* ctx) {
   pending_refill_.reset();
   fatal_error_ = Status::kSuccess;
   pending_out_.Release();
+  collecting_group_ = false;
+  group_row_ = Row();
+  group_keys_.clear();
+  group_counts_.assign(cursors_.size(), 0);
+  pending_emit_row_ = Row();
+  pending_emit_count_ = 0;
   heap_.clear();
   heap_.reserve(cursors_.size());
   for (size_t i = 0; i < cursors_.size(); ++i) {
@@ -1261,9 +1268,8 @@ Status OocMergeAppendSource::Open(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
-int OocMergeAppendSource::CompareHeads(size_t lhs_idx, size_t rhs_idx) const {
-  const auto& lk = cursors_[lhs_idx].cached_keys;
-  const auto& rk = cursors_[rhs_idx].cached_keys;
+int OocMergeAppendSource::CompareKeyVecs(const std::vector<Value>& lk,
+                                         const std::vector<Value>& rk) const {
   static const Value kNullVal;
   for (size_t i = 0; i < key_orders_.size(); ++i) {
     const Value& lv = i < lk.size() ? lk[i] : kNullVal;
@@ -1274,6 +1280,11 @@ int OocMergeAppendSource::CompareHeads(size_t lhs_idx, size_t rhs_idx) const {
     }
   }
   return 0;
+}
+
+int OocMergeAppendSource::CompareHeads(size_t lhs_idx, size_t rhs_idx) const {
+  return CompareKeyVecs(cursors_[lhs_idx].cached_keys,
+                        cursors_[rhs_idx].cached_keys);
 }
 
 StatusOr<bool> OocMergeAppendSource::NextTile(PipelineContext* ctx,
@@ -1318,26 +1329,87 @@ StatusOr<bool> OocMergeAppendSource::NextTile(PipelineContext* ctx,
   if (pending_refill_.has_value()) {
     RETURN_IF_FAIL(refill_cursor(*pending_refill_));
   }
-  if (heap_.empty()) {
+  if (operation_ == SetOperationKind::kUnionAll) {
+    if (heap_.empty()) {
+      pending_out_.Release();
+      return false;
+    }
+    const uint32_t cap = ClampTileRows(max_rows);
+    RETURN_IF_FAIL(pending_out_.Reserve(cap));
+    size_t iter = 0;
+    while (out_b.Size() < cap && !heap_.empty()) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
+      std::pop_heap(heap_.begin(), heap_.end(), heap_worse);
+      const size_t best = heap_.back();
+      heap_.pop_back();
+      Cursor& c = cursors_[best];
+      if (const Status st = out_b.Append(c.tile.RowAt(c.row_idx),
+                                         c.tile.PositionAt(c.row_idx));
+          !st.ok()) {
+        heap_.push_back(best);
+        std::push_heap(heap_.begin(), heap_.end(), heap_worse);
+        return st;
+      }
+      ++c.row_idx;
+      RETURN_IF_FAIL(refill_cursor(best));
+    }
+    return out_b.Finish(out);
+  }
+  if (heap_.empty() && !collecting_group_ && pending_emit_count_ == 0) {
     pending_out_.Release();
     return false;
   }
   const uint32_t cap = ClampTileRows(max_rows);
   RETURN_IF_FAIL(pending_out_.Reserve(cap));
   size_t iter = 0;
-  while (out_b.Size() < cap && !heap_.empty()) {
+  constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+  while (out_b.Size() < cap) {
     RETURN_IF_FAIL(PollCancel(ctx, iter));
+    if (pending_emit_count_ > 0) {
+      RETURN_IF_FAIL(out_b.Append(pending_emit_row_, RowPosition()));
+      --pending_emit_count_;
+      if (pending_emit_count_ == 0) {
+        pending_emit_row_ = Row();
+      }
+      continue;
+    }
+    if (collecting_group_) {
+      if (!heap_.empty() &&
+          CompareKeyVecs(group_keys_, cursors_[heap_.front()].cached_keys) ==
+              0) {
+        std::pop_heap(heap_.begin(), heap_.end(), heap_worse);
+        const size_t best = heap_.back();
+        heap_.pop_back();
+        if (group_counts_[best] < kMaxU64) {
+          ++group_counts_[best];
+        }
+        ++cursors_[best].row_idx;
+        RETURN_IF_FAIL(refill_cursor(best));
+        continue;
+      }
+      const uint64_t emit = ComputeSetOpEmitCount(operation_, group_counts_);
+      collecting_group_ = false;
+      group_keys_.clear();
+      if (emit > 0) {
+        pending_emit_row_ = std::move(group_row_);
+        pending_emit_count_ = emit;
+      } else {
+        group_row_ = Row();
+      }
+      continue;
+    }
+    if (heap_.empty()) {
+      break;
+    }
     std::pop_heap(heap_.begin(), heap_.end(), heap_worse);
     const size_t best = heap_.back();
     heap_.pop_back();
     Cursor& c = cursors_[best];
-    if (const Status st =
-            out_b.Append(c.tile.RowAt(c.row_idx), c.tile.PositionAt(c.row_idx));
-        !st.ok()) {
-      heap_.push_back(best);
-      std::push_heap(heap_.begin(), heap_.end(), heap_worse);
-      return st;
-    }
+    group_row_ = c.tile.RowAt(c.row_idx);
+    group_keys_ = c.cached_keys;
+    group_counts_.assign(cursors_.size(), 0);
+    group_counts_[best] = 1;
+    collecting_group_ = true;
     ++c.row_idx;
     RETURN_IF_FAIL(refill_cursor(best));
   }
@@ -1349,7 +1421,10 @@ void OocMergeAppendSource::Explain(std::ostream& out, int indent) const {
 }
 
 void OocMergeAppendSource::DumpExplain(std::ostream& out, int indent) const {
-  out << Pad(indent) << "MergeAppend\n";
+  out << Pad(indent)
+      << (operation_ == SetOperationKind::kUnionAll ? "MergeAppend"
+                                                    : "MergeSetOp")
+      << "\n";
   for (const auto& c : cursors_) {
     DumpStreamChain(out, indent + 2, true, c.stream.source, c.stream.operators);
   }

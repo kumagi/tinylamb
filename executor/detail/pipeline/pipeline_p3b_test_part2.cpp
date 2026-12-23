@@ -18901,5 +18901,119 @@ TEST(PipelineP3bTest, OocMergeJoinDescAndNullSafeAllKindsAndSpill) {
   run_case(lrows, rrows, {0, 1}, {false, false}, {true, true});
 }
 
+TEST(PipelineP3bTest,
+     OocMergeSetOpAllKindsIncludingNullNanNegZeroAndMultiTile) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Schema sc(
+      "s", {Column("k1", ValueType::kDouble), Column("k2", ValueType::kInt64)});
+  auto cmp_key = [](const Value& a, const Value& b, bool asc) {
+    if (a.IsNull() || b.IsNull()) {
+      if (a.IsNull() == b.IsNull()) return 0;
+      return (a.IsNull() == asc) ? -1 : 1;
+    }
+    const int c = CompareForOrderBy(a, b);
+    return asc ? c : -c;
+  };
+  for (bool asc : {true, false}) {
+    const std::vector<Row> s0_raw{
+        Row({Value(), Value(int64_t{1})}),
+        Row({Value(), Value(int64_t{1})}),
+        Row({Value(nan), Value(int64_t{2})}),
+        Row({Value(-0.0), Value(int64_t{3})}),
+        Row({Value(0.0), Value(int64_t{3})}),
+        Row({Value(0.0), Value(int64_t{3})}),
+        Row({Value(2.0), Value(int64_t{4})}),
+        Row({Value(2.0), Value(int64_t{4})}),
+        Row({Value(5.0), Value(int64_t{5})}),
+    };
+    const std::vector<Row> s1_raw{
+        Row({Value(), Value(int64_t{1})}),
+        Row({Value(nan), Value(int64_t{2})}),
+        Row({Value(nan), Value(int64_t{2})}),
+        Row({Value(0.0), Value(int64_t{3})}),
+        Row({Value(0.0), Value(int64_t{3})}),
+        Row({Value(2.0), Value(int64_t{4})}),
+        Row({Value(7.0), Value(int64_t{6})}),
+    };
+    const std::vector<Row> s2_raw{
+        Row({Value(), Value(int64_t{1})}),
+        Row({Value(0.0), Value(int64_t{3})}),
+        Row({Value(2.0), Value(int64_t{4})}),
+    };
+    auto sort_rows = [&](std::vector<Row> rows) {
+      std::stable_sort(rows.begin(), rows.end(),
+                       [&](const Row& a, const Row& b) {
+                         const int c0 = cmp_key(a[0], b[0], asc);
+                         if (c0 != 0) return c0 < 0;
+                         return cmp_key(a[1], b[1], asc) < 0;
+                       });
+      return rows;
+    };
+    const std::vector<std::vector<Row>> inputs{
+        sort_rows(s0_raw), sort_rows(s1_raw), sort_rows(s2_raw)};
+    const std::vector<OocSortSink::KeySpec> keys{
+        {.column_slot = 0, .ascending = asc, .nulls_first = asc},
+        {.column_slot = 1, .ascending = asc, .nulls_first = asc}};
+    // Distinct canonical keys in order:
+    // (NULL,1): [2,1,1], (NaN,2): [1,2,0], (0.0,3): [3,2,1],
+    // (2.0,4): [2,1,1], (5.0,5): [1,0,0], (7.0,6): [0,1,0].
+    for (SetOperationKind op :
+         {SetOperationKind::kUnion, SetOperationKind::kIntersect,
+          SetOperationKind::kIntersectAll, SetOperationKind::kExcept,
+          SetOperationKind::kExceptAll}) {
+      std::vector<OocSetOpInputStream> streams;
+      for (const auto& rows : inputs) {
+        streams.push_back(OocSetOpInputStream{
+            .source = std::make_shared<RowVectorSource>(rows),
+            .operators = {},
+            .schema = sc});
+      }
+      auto src = std::make_shared<OocMergeAppendSource>(
+          std::move(streams), keys, sc, std::vector<ValueType>{}, op);
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      ASSERT_SUCCESS(src->Open(&ctx));
+      TileArena arena = MakePipelineWireArena();
+      TileView tile;
+      std::vector<Row> got;
+      while (true) {
+        arena.Reset();
+        ASSIGN_OR_ASSERT_FAIL(bool, ok, src->NextTile(&ctx, arena, &tile, 1));
+        if (!ok) break;
+        for (uint32_t i = 0; i < tile.Size(); ++i) {
+          got.push_back(tile.RowAt(i));
+        }
+      }
+      size_t expected = 0;
+      switch (op) {
+        case SetOperationKind::kUnion:
+          expected = 6;
+          break;
+        case SetOperationKind::kIntersect:
+        case SetOperationKind::kIntersectAll:
+          // min counts across [s0,s1,s2]: (NULL,1)->1, (0.0,3)->1, (2.0,4)->1
+          expected = 3;
+          break;
+        case SetOperationKind::kExcept:
+          // present in s0 and absent from s1,s2: (5.0,5)
+          expected = 1;
+          break;
+        case SetOperationKind::kExceptAll:
+          // s0 - (s1+s2): (NaN,2)->0, (5.0,5)->1
+          expected = 1;
+          break;
+        default:
+          FAIL();
+      }
+      EXPECT_EQ(got.size(), expected)
+          << "asc=" << asc << " op=" << static_cast<int>(op);
+      for (size_t i = 1; i < got.size(); ++i) {
+        const int c0 = cmp_key(got[i - 1][0], got[i][0], asc);
+        const int c = c0 != 0 ? c0 : cmp_key(got[i - 1][1], got[i][1], asc);
+        EXPECT_LE(c, 0);
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

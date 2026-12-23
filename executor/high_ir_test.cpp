@@ -13940,6 +13940,104 @@ TEST(HighProgramTest, AnalyzeOrderPropagatesOnlyVerifiedOperatorOrders) {
             .Finish();
     ASSERT_SUCCESS(coerced.GetStatus());
     EXPECT_TRUE(coerced.Instructions()[4].provided_order.empty());
+
+    // Non-kUnionAll kSet (INTERSECT) claims order and lowers to MergeSetOp
+    // only when SortedSetOpLowerable holds (full-width permutation,
+    // SameSetDomain, and every branch provides the full order).
+    const HighOrderKey lx_asc{ColumnValueExp("l.x"), true, true,
+                              Collation::kNone};
+    const std::vector<Row> s0_rows{
+        Row({Value(int64_t{2}), Value(int64_t{10})}),
+        Row({Value(int64_t{1}), Value(int64_t{20})}),
+        Row({Value(int64_t{1}), Value(int64_t{30})}),
+        Row({Value(int64_t{2}), Value(int64_t{10})}),
+    };
+    const std::vector<Row> s1_rows{
+        Row({Value(int64_t{2}), Value(int64_t{10})}),
+        Row({Value(int64_t{1}), Value(int64_t{30})}),
+        Row({Value(int64_t{3}), Value(int64_t{99})}),
+    };
+    const HighProgram sorted_inter =
+        LambEditor({make_values(l_schema, s0_rows),
+                    make_order(0, l_schema, {k_desc_nf, lx_asc}),
+                    make_values(l_schema, s1_rows),
+                    make_order(2, l_schema, {k_desc_nf, lx_asc}),
+                    make_set(SetOperationKind::kIntersect, l_schema,
+                             {k_desc_nf, lx_asc}, 1, 3),
+                    make_order(4, l_schema, {k_desc_nf, lx_asc})})
+            .Finish();
+    ASSERT_SUCCESS(sorted_inter.GetStatus());
+    EXPECT_TRUE(SortedSetOpLowerable(sorted_inter.Instructions()[4],
+                                     sorted_inter.Instructions()));
+    EXPECT_EQ(sorted_inter.Instructions()[4].provided_order.size(), 2U);
+
+    // One branch providing only a prefix must NOT claim order, must keep the
+    // parent HighOp::kOrder, must lower to the hash path, and must return
+    // exact rows in requested order.
+    const HighProgram prefix_only =
+        LambEditor({make_values(l_schema, s0_rows),
+                    make_order(0, l_schema, {k_desc_nf, lx_asc}),
+                    make_values(l_schema, s1_rows),
+                    make_order(2, l_schema, {k_desc_nf}),
+                    make_set(SetOperationKind::kIntersect, l_schema,
+                             {k_desc_nf, lx_asc}, 1, 3),
+                    make_order(4, l_schema, {k_desc_nf, lx_asc})})
+            .Finish();
+    ASSERT_SUCCESS(prefix_only.GetStatus());
+    EXPECT_FALSE(SortedSetOpLowerable(prefix_only.Instructions()[4],
+                                      prefix_only.Instructions()));
+    EXPECT_TRUE(prefix_only.Instructions()[4].provided_order.empty());
+    ASSERT_EQ(prefix_only.Instructions()[5].op, HighOp::kOrder);
+
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create("setop_prefix_" + RandomString()));
+    const ScopeExit cleanup([&] { db->DeleteAll(); });
+    auto ctx = db->BeginReadOnlyContext();
+    auto explain_of = [&](const PipelineGraph& g) {
+      std::ostringstream exp;
+      for (const auto& st : g.stages) {
+        if (st.source) st.source->DumpExplain(exp, 0);
+        if (st.sink) st.sink->DumpExplain(exp, 0);
+      }
+      return exp.str();
+    };
+    {
+      HighQuery sq{sorted_inter, {}, {}};
+      PipelineGraph sgraph;
+      ASSERT_SUCCESS(PipelineLowering::LowerHigh(sq, ctx, &sgraph));
+      const std::string sexp = explain_of(sgraph);
+      EXPECT_NE(sexp.find("MergeSetOp"), std::string::npos) << sexp;
+      EXPECT_EQ(sexp.find("SetOperation"), std::string::npos) << sexp;
+      PipelineExecutor sexec(&ctx, std::move(sgraph));
+      std::vector<Row> sgot;
+      DataChunk schunk;
+      while (sexec.NextBatch(&schunk) > 0) {
+        for (size_t i = 0; i < schunk.Size(); ++i)
+          sgot.push_back(schunk.RowAt(i));
+      }
+      ASSERT_SUCCESS(sexec.GetStatus());
+      ASSERT_EQ(sgot.size(), 2U);
+      EXPECT_EQ(sgot[0], Row({Value(int64_t{2}), Value(int64_t{10})}));
+      EXPECT_EQ(sgot[1], Row({Value(int64_t{1}), Value(int64_t{30})}));
+    }
+    {
+      HighQuery pq{prefix_only, {}, {}};
+      PipelineGraph graph;
+      ASSERT_SUCCESS(PipelineLowering::LowerHigh(pq, ctx, &graph));
+      const std::string exp = explain_of(graph);
+      EXPECT_EQ(exp.find("MergeSetOp"), std::string::npos) << exp;
+      EXPECT_NE(exp.find("SetOperation"), std::string::npos) << exp;
+      PipelineExecutor exec(&ctx, std::move(graph));
+      std::vector<Row> got;
+      DataChunk chunk;
+      while (exec.NextBatch(&chunk) > 0) {
+        for (size_t i = 0; i < chunk.Size(); ++i) got.push_back(chunk.RowAt(i));
+      }
+      ASSERT_SUCCESS(exec.GetStatus());
+      ASSERT_EQ(got.size(), 2U);
+      EXPECT_EQ(got[0], Row({Value(int64_t{2}), Value(int64_t{10})}));
+      EXPECT_EQ(got[1], Row({Value(int64_t{1}), Value(int64_t{30})}));
+    }
   }
 }
 

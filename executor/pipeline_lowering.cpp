@@ -4351,6 +4351,22 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
       out->scan_origin = std::move(origin);
       return Status::kSuccess;
     }
+    if (SortedSetOpLowerable(ins, code)) {
+      vector<InStream> streams;
+      streams.reserve(children.size());
+      for (size_t i = 0; i < children.size(); ++i) {
+        LoweredStream cs;
+        RETURN_IF_FAIL(lower.Input(&cs, nullptr, i));
+        streams.push_back(ToInputStream(std::move(cs)));
+      }
+      SetStreamSource(
+          out,
+          MakeState<OocMergeAppendSource>(
+              graph, std::move(streams), std::move(keys), ins.schema,
+              vector<ValueType>{}, ins.Set()->operation),
+          ins.schema);
+      return Status::kSuccess;
+    }
     vector<Schema> child_schemas;
     child_schemas.reserve(children.size());
     for (const auto& child : children) {
