@@ -792,46 +792,85 @@ inline void CopySlotLanes(Slot& dst, ValueType dst_type, const Slot& src,
 [[nodiscard]] inline int64_t ExtractDatePart(ScalarFunctionId part,
                                              int64_t safe_days) noexcept {
   using enum ScalarFunctionId;
-  if (part == kExtractHour || part == kExtractMinute ||
-      part == kExtractSecond || part == kExtractMillisecond ||
-      part == kExtractMicrosecond || part == kExtractNanosecond) {
+  if (LambScalar::IsTimeClockPart(part)) {
     return 0;
   }
-  constexpr int64_t kWeekShift = ((-kDateMinDays + 6) / 7) * 7;
-  auto weekday = [safe_days](int64_t epoch) noexcept -> int64_t {
-    return static_cast<int64_t>(
-        static_cast<uint64_t>(safe_days + kWeekShift + epoch) % 7ULL);
+  constexpr uint32_t kWeekShift =
+      static_cast<uint32_t>(((-kDateMinDays + 6) / 7) * 7);
+  auto weekday = [safe_days](uint32_t epoch) noexcept -> uint32_t {
+    const uint32_t x = static_cast<uint32_t>(safe_days) + kWeekShift + epoch;
+    const uint32_t q =
+        static_cast<uint32_t>((uint64_t{x} * 613566757ULL) >> 32U);
+    return x - q * 7U;
   };
   if (part == kExtractDayofweek || part == kExtractWeekday) {
-    return weekday(part == kExtractDayofweek ? 4 : 3) + 1;
+    return static_cast<int64_t>(weekday(part == kExtractDayofweek ? 4U : 3U) +
+                                1U);
   }
   const bool iso = part == kExtractIsoyear || part == kExtractIsoweek;
-  const int64_t days = iso ? (safe_days + 3 - weekday(3)) : safe_days;
-  const int64_t z = days + 719468;
-  const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
-  const auto doe = static_cast<uint64_t>(z - era * 146097);
-  const uint64_t yoe =
-      (doe - doe / 1460ULL + doe / 36524ULL - doe / 146096ULL) / 365ULL;
-  const int64_t y = static_cast<int64_t>(yoe) + era * 400;
-  const uint64_t doy = doe - (365ULL * yoe + yoe / 4ULL - yoe / 100ULL);
-  const uint64_t mp = (5ULL * doy + 2ULL) / 153ULL;
-  const uint64_t d = doy - (153ULL * mp + 2ULL) / 5ULL + 1ULL;
-  const uint64_t m = mp < 10ULL ? (mp + 3ULL) : (mp - 9ULL);
+  const int64_t days =
+      iso ? (safe_days + 3 - static_cast<int64_t>(weekday(3U))) : safe_days;
+  // Neri-Schneider (2022) u32 mulhi civil_from_days: zero divisions across
+  // [kDateMinDays - 3, kDateMaxDays + 3].
+  const uint32_t r0 = static_cast<uint32_t>(days) + 11238452U;
+  const uint32_t n1 = (r0 << 2U) + 3U;
+  const uint32_t q1 =
+      static_cast<uint32_t>((uint64_t{n1} * 963315389ULL) >> 47U);
+  const uint32_t r1 = n1 - q1 * 146097U;
+  const uint32_t n2 = r1 | 3U;
+  const uint32_t q2 = static_cast<uint32_t>((uint64_t{n2} * 2939745ULL) >> 32U);
+  const uint32_t r2 = n2 - q2 * 1461U;
+  const uint32_t doy_mar = r2 >> 2U;
+  const uint32_t n3 = doy_mar * 2141U + 197913U;
+  const uint32_t m_mar = n3 >> 16U;
+  const uint32_t d = (((n3 & 0xFFFFU) * 31345U) >> 26U) + 1U;
+  const bool jan_feb = doy_mar >= 306U;
+  const uint32_t m = jan_feb ? (m_mar - 12U) : m_mar;
   if (part == kExtractMonth) return static_cast<int64_t>(m);
   if (part == kExtractDay) return static_cast<int64_t>(d);
-  if (part == kExtractQuarter) return static_cast<int64_t>((m + 2ULL) / 3ULL);
-  const bool jan_feb = m <= 2ULL;
-  const int64_t year = y + (jan_feb ? 1 : 0);
-  if (part == kExtractYear || part == kExtractIsoyear) return year;
-  const bool leap = (year % 4 == 0) && ((year % 100 != 0) || (year % 400 == 0));
-  const uint64_t ordinal =
-      jan_feb ? (doy - 306ULL) : (doy + 59ULL + (leap ? 1ULL : 0ULL));
-  if (part == kExtractDayofyear) return static_cast<int64_t>(ordinal + 1ULL);
-  if (part == kExtractIsoweek) {
-    return static_cast<int64_t>(ordinal / 7ULL + 1ULL);
+  if (part == kExtractQuarter) {
+    return static_cast<int64_t>(((m + 2U) * 11U) >> 5U);
   }
-  return static_cast<int64_t>(
-      (ordinal + 7ULL - static_cast<uint64_t>(weekday(4))) / 7ULL);
+  const int64_t year =
+      static_cast<int64_t>(q1 * 100U + q2 + (jan_feb ? 1U : 0U)) - 28800;
+  if (part == kExtractYear || part == kExtractIsoyear) return year;
+  const bool leap = ((q2 & 3U) == 0U) && ((q2 != 0U) || ((q1 & 3U) == 0U));
+  const uint32_t ordinal =
+      jan_feb ? (doy_mar - 306U) : (doy_mar + 59U + (leap ? 1U : 0U));
+  if (part == kExtractDayofyear) return static_cast<int64_t>(ordinal + 1U);
+  if (part == kExtractIsoweek) {
+    return static_cast<int64_t>(((ordinal * 9363U) >> 16U) + 1U);
+  }
+  return static_cast<int64_t>((((ordinal + 7U - weekday(4U)) * 9363U) >> 16U));
+}
+
+[[nodiscard]] inline int64_t ExtractTimePart(ScalarFunctionId part,
+                                             int64_t safe_ns) noexcept {
+  using enum ScalarFunctionId;
+  const uint64_t ns = static_cast<uint64_t>(safe_ns);
+  const uint64_t x = ns >> 9U;
+  const uint64_t q0 = ((x >> 16U) * 144115188ULL) >> 32U;
+  const uint64_t rem = x - q0 * 1953125ULL;
+  const uint32_t sec =
+      static_cast<uint32_t>(q0 + (rem >= 1953125ULL ? 1ULL : 0ULL));
+  if (part == kExtractHour || part == kExtractMinute ||
+      part == kExtractSecond) {
+    const uint32_t hr =
+        static_cast<uint32_t>((uint64_t{sec} * 1193047ULL) >> 32U);
+    if (part == kExtractHour) return static_cast<int64_t>(hr);
+    const uint32_t rem_s = sec - hr * 3600U;
+    const uint32_t mn =
+        static_cast<uint32_t>((uint64_t{rem_s} * 71582789ULL) >> 32U);
+    if (part == kExtractMinute) return static_cast<int64_t>(mn);
+    return static_cast<int64_t>(rem_s - mn * 60U);
+  }
+  const uint32_t sub_ns =
+      static_cast<uint32_t>(ns - uint64_t{sec} * 1000000000ULL);
+  if (part == kExtractNanosecond) return static_cast<int64_t>(sub_ns);
+  if (part == kExtractMillisecond) {
+    return static_cast<int64_t>((uint64_t{sub_ns >> 6U} * 17592187ULL) >> 38U);
+  }
+  return static_cast<int64_t>((uint64_t{sub_ns >> 3U} * 137438954ULL) >> 34U);
 }
 
 // Writes a StatusOr<Value> produced by a scalar helper into `dst[lane]`,
@@ -2150,13 +2189,49 @@ inline void EvalGreatestLeastN(const LambScalar& program, size_t id,
         if (IsIntegerDatePart(inst.builtin)) {
           const int64_t* sv = a0.I64();
           int64_t* out = dst.I64();
+          if (t0 == ValueType::kTime) {
+            ForEachBit(nn, [&](uint32_t l) noexcept {
+              const int64_t ns = sv[l];
+              if (!IsValidTimeNanos(ns)) {
+                err |= (uint64_t{1} << l);
+                return;
+              }
+              out[l] = ExtractTimePart(inst.builtin, ns);
+            });
+          } else {
+            ForEachBit(nn, [&](uint32_t l) noexcept {
+              const int64_t days = sv[l];
+              if (days < kDateMinDays || days > kDateMaxDays) {
+                err |= (uint64_t{1} << l);
+                return;
+              }
+              out[l] = ExtractDatePart(inst.builtin, days);
+            });
+          }
+          dst.null_mask = missing;
+          dst.err_mask = err;
+          break;
+        }
+
+        if (inst.builtin == kUnixDate && t0 == ValueType::kDate) {
+          const int64_t* sv = a0.I64();
+          int64_t* out = dst.I64();
+          ForEachBit(nn, [&](uint32_t l) noexcept { out[l] = sv[l]; });
+          dst.null_mask = missing;
+          dst.err_mask = 0ULL;
+          break;
+        }
+
+        if (inst.builtin == kDateFromUnixDate && t0 == ValueType::kInt64) {
+          const int64_t* sv = a0.I64();
+          int64_t* out = dst.I64();
           ForEachBit(nn, [&](uint32_t l) noexcept {
             const int64_t days = sv[l];
             if (days < kDateMinDays || days > kDateMaxDays) {
               err |= (uint64_t{1} << l);
               return;
             }
-            out[l] = ExtractDatePart(inst.builtin, days);
+            out[l] = days;
           });
           dst.null_mask = missing;
           dst.err_mask = err;

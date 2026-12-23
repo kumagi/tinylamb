@@ -2897,6 +2897,28 @@ TEST(TierC0Test, CodecStageDictLutOrderPreservationAndLazyErrorObservation) {
       ASSERT_TRUE(ExecuteStageTierC0(st_copy, nullptr, copy_projs, pinned_in,
                                      f_s0, out_arena_copy, &res_copy)
                       .ok());
+
+      // #681 nit (1): scalar-only projection over pinned TLCS slice must NOT
+      // retain input BufferPins on the scalar output tile.
+      const LambScalar p_str_len{{{Kind::kInput, 0, 0, {}, VT::kVarChar},
+                                  {Kind::kCallBuiltin,
+                                   0,
+                                   0,
+                                   {},
+                                   VT::kInt64,
+                                   {},
+                                   ScalarFunctionId::kLength,
+                                   1}}};
+      const LambScalar* len_projs[] = {&p_str_len};
+      const StageProgram st_len = StageProgram::Build(nullptr, len_projs);
+      TileArena out_arena_len;
+      TierC0Result res_len;
+      ASSERT_TRUE(ExecuteStageTierC0(st_len, nullptr, len_projs, pinned_in,
+                                     f_s0, out_arena_len, &res_len)
+                      .ok());
+      EXPECT_TRUE(res_len.tile.Pins().empty());
+      EXPECT_EQ(res_len.tile.ValueAt(0, 0).AsInt64(),
+                static_cast<int64_t>(long_a.size()));
     }  // `pinned_in` and `src_arena` are now destroyed.
 
     ExpectL22Tile(res_fwd.tile);
@@ -2914,6 +2936,67 @@ TEST(TierC0Test, CodecStageDictLutOrderPreservationAndLazyErrorObservation) {
     EXPECT_NE(copy_slices[0].Data(), ptr_a);
     EXPECT_EQ(copy_slices[0].View(),
               "PINNED_LONG_SLICE_PAYLOAD_ALPHA_0123456789");
+  }
+}
+
+TEST(TierC0Test, NeriSchneiderDateAndTimeExtractParity) {
+  constexpr size_t kRows = 70;
+  std::vector<int64_t> dates(kRows);
+  std::vector<int64_t> times(kRows);
+  const std::array<int64_t, 8> edge_dates = {
+      kDateMinDays, -719161, -365, -1, 0, 10957, 19782, kDateMaxDays};
+  for (size_t i = 0; i < kRows; ++i) {
+    dates[i] = i < edge_dates.size() ? edge_dates[i]
+                                     : (static_cast<int64_t>(i) * 521 - 20000);
+    times[i] = i == 0   ? kTimeMinNanos
+               : i == 1 ? kTimeMaxNanos
+                        : (static_cast<int64_t>(i) * 987'654'321'123LL) %
+                              (kTimeMaxNanos + 1);
+  }
+  const uint64_t nulls[2] = {1ULL << 9U, 1ULL << 2U};
+
+  LambScalar prog;
+  prog.code.push_back({Kind::kInput, 0, 0, {}, VT::kDate});
+  prog.code.push_back({Kind::kInput, 1, 0, {}, VT::kTime});
+  const std::array<SF, 11> date_parts = {
+      SF::kExtractYear,    SF::kExtractMonth,     SF::kExtractDay,
+      SF::kExtractQuarter, SF::kExtractDayofyear, SF::kExtractDayofweek,
+      SF::kExtractWeekday, SF::kExtractWeek,      SF::kExtractIsoyear,
+      SF::kExtractIsoweek, SF::kUnixDate,
+  };
+  const std::array<SF, 6> time_parts = {
+      SF::kExtractHour,        SF::kExtractMinute,      SF::kExtractSecond,
+      SF::kExtractMillisecond, SF::kExtractMicrosecond, SF::kExtractNanosecond,
+  };
+  for (SF part : date_parts) {
+    prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+    prog.code.push_back(
+        {Kind::kCallBuiltin, 0, 0, {}, VT::kInt64, {}, part, 1});
+  }
+  for (SF part : time_parts) {
+    prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+    prog.code.push_back(
+        {Kind::kCallBuiltin, 1, 0, {}, VT::kInt64, {}, part, 1});
+  }
+  prog.outputs.push_back(static_cast<uint32_t>(prog.code.size()));
+  prog.code.push_back(
+      {Kind::kCallBuiltin, 12, 0, {}, VT::kDate, {}, SF::kDateFromUnixDate, 1});
+  prog.SyncSlotCounts();
+  ASSERT_TRUE(prog.Valid());
+
+  const LambScalar::Input ins[] = {{dates.data(), nulls},
+                                   {times.data(), nulls}};
+  const FrameRaw pf[] = {{ins, nullptr}};
+  const LambScalar* ps[] = {&prog};
+
+  const auto r = RunAndCompareJit(ps, nullptr, pf, {}, nullptr, kRows);
+
+  ASSERT_EQ(r.count, kRows);
+  for (size_t row = 0; row < kRows; ++row) {
+    if (!GetBit(nulls, row)) {
+      EXPECT_EQ(r.values[10][row], dates[row]);
+      EXPECT_EQ(r.values[17][row], dates[row]);
+    }
   }
 }
 

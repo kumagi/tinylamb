@@ -3860,14 +3860,24 @@ bool CanEmitSimdProgram(
             inst.arity == 1;
         const bool ok_minmax =
             (b == SF::kGreatest || b == SF::kLeast) && inst.arity == 2;
-        if (!ok_round && !ok_minmax && b != SF::kSqrt && b != SF::kIeeeDivide &&
-            b != SF::kBitCount && b != SF::kDiv && b != SF::kMod &&
-            b != SF::kAbs && b != SF::kSign && b != SF::kIsInf &&
-            b != SF::kIsNan && b != SF::kSafeAdd && b != SF::kSafeSubtract &&
-            b != SF::kSafeMultiply && b != SF::kSafeDivide &&
-            b != SF::kSafeNegate && b != SF::kInternalBitAnd &&
-            b != SF::kInternalBitOr && b != SF::kInternalBitXor &&
-            b != SF::kInternalShiftLeft && b != SF::kInternalShiftRight)
+        const bool ok_date_part =
+            inst.arity == 1 &&
+            ((IsIntegerDatePart(b) &&
+              (program.code[inst.lhs].type == VT::kDate ||
+               (program.code[inst.lhs].type == VT::kTime &&
+                LambScalar::IsTimeClockPart(b)))) ||
+             (b == SF::kUnixDate && program.code[inst.lhs].type == VT::kDate) ||
+             (b == SF::kDateFromUnixDate &&
+              program.code[inst.lhs].type == VT::kInt64));
+        if (!ok_round && !ok_minmax && !ok_date_part && b != SF::kSqrt &&
+            b != SF::kIeeeDivide && b != SF::kBitCount && b != SF::kDiv &&
+            b != SF::kMod && b != SF::kAbs && b != SF::kSign &&
+            b != SF::kIsInf && b != SF::kIsNan && b != SF::kSafeAdd &&
+            b != SF::kSafeSubtract && b != SF::kSafeMultiply &&
+            b != SF::kSafeDivide && b != SF::kSafeNegate &&
+            b != SF::kInternalBitAnd && b != SF::kInternalBitOr &&
+            b != SF::kInternalBitXor && b != SF::kInternalShiftLeft &&
+            b != SF::kInternalShiftRight)
           return false;
         break;
       }
@@ -7215,6 +7225,25 @@ TinylambFixedBuiltin(uint64_t tag_and_sig, uint64_t lhs, uint64_t rhs,
   });
 }
 
+struct CivilPartsIr {
+  Val* y{nullptr};
+  Val* m{nullptr};
+  Val* d{nullptr};
+  Val* q{nullptr};
+  Val* ord{nullptr};  // 0-based day-of-year (0..365).
+};
+
+// Neri-Schneider (2022) Euclidean Affine Functions civil_from_days over
+// safe_days in [kDateMinDays - 3, kDateMaxDays + 3]. Works for scalar
+// (vec_width == 0) and SIMD <W x i32>/<W x i64> with zero sdiv/udiv/srem/urem.
+[[nodiscard]] CivilPartsIr EmitNeriSchneiderCivil(IrUnit& u, Val* safe_i64,
+                                                  unsigned vec_width);
+[[nodiscard]] Val* EmitWeekdayMulhi(IrUnit& u, Val* safe_i64,
+                                    uint32_t epoch_offset, unsigned vec_width);
+[[nodiscard]] Val* EmitDiv7Small(IrUnit& u, Val* v_i64, unsigned vec_width);
+[[nodiscard]] Val* EmitTimePartMulhi(IrUnit& u, Val* safe_ns_i64,
+                                     ScalarFunctionId part, unsigned vec_width);
+
 Val* EmitLaneToF64(IrUnit& u, const SsaLane& lane);
 SsaLane EmitExtractDatePartSsa(IrUnit& u, ScalarFunctionId part,
                                const SsaLane& c, Val** err);
@@ -9694,8 +9723,20 @@ void CodegenBuilder::EmitStage(
         case kCallBuiltin: {
           const auto& arg = values[inst.lhs];
           if (IsIntegerDatePart(inst.builtin)) {
-            // E13: reuse cached civil_from_days across multiple EXTRACTs on
-            // the same DATE SSA value within the same mask.
+            if (program.code[inst.lhs].type == ValueType::kTime) {
+              Val* nn = u.Not(arg.value.is_null);
+              Val* oob = u.Or(u.Slt(arg.value.bits, u.I64(U64(kTimeMinNanos))),
+                              u.Sgt(arg.value.bits, u.I64(U64(kTimeMaxNanos))));
+              Val* safe_ns =
+                  u.Sel(u.Or(arg.value.is_null, oob), u.I64(0), arg.value.bits);
+              value = {
+                  EmitTimePartMulhi(u, safe_ns, inst.builtin, /*vec_width=*/0),
+                  arg.value.is_null, false};
+              failed = u.Or(arg.failed, u.And(nn, oob));
+              break;
+            }
+            // E13 + E17: reuse cached Neri-Schneider civil_from_days across
+            // multiple EXTRACTs on the same DATE SSA value within one mask.
             using enum ScalarFunctionId;
             const bool cacheable =
                 inst.builtin == kExtractYear || inst.builtin == kExtractMonth ||
@@ -9714,45 +9755,12 @@ void CodegenBuilder::EmitStage(
                          u.Sgt(arg.value.bits, u.I64(U64(kDateMaxDays))));
                 Val* safe = u.Sel(u.Or(arg.value.is_null, oob), u.I64(0),
                                   arg.value.bits);
-                constexpr uint64_t shift = ((-kDateMinDays + 6) / 7) * 7;
-                Val* wd4 =
-                    u.b.CreateURem(u.Add(safe, u.I64(shift + 4)), u.I64(7));
-                Val* wd3 =
-                    u.b.CreateURem(u.Add(safe, u.I64(shift + 3)), u.I64(7));
-                Val* z = u.Add(safe, u.I64(719468));
-                Val* z_adj =
-                    u.Sel(u.Slt(z, u.I64(0)), u.Sub(z, u.I64(146096)), z);
-                Val* era = u.b.CreateSDiv(z_adj, u.I64(146097));
-                Val* doe = u.Sub(z, u.Mul(era, u.I64(146097)));
-                Val* yoe = u.b.CreateUDiv(
-                    u.Sub(u.Add(u.Sub(doe, u.b.CreateUDiv(doe, u.I64(1460))),
-                                u.b.CreateUDiv(doe, u.I64(36524))),
-                          u.b.CreateUDiv(doe, u.I64(146096))),
-                    u.I64(365));
-                Val* y = u.Add(yoe, u.Mul(era, u.I64(400)));
-                Val* doy =
-                    u.Sub(doe, u.Sub(u.Add(u.Mul(u.I64(365), yoe),
-                                           u.b.CreateUDiv(yoe, u.I64(4))),
-                                     u.b.CreateUDiv(yoe, u.I64(100))));
-                Val* mp = u.b.CreateUDiv(u.Add(u.Mul(u.I64(5), doy), u.I64(2)),
-                                         u.I64(153));
-                Val* d = u.Add(
-                    u.Sub(doy,
-                          u.b.CreateUDiv(u.Add(u.Mul(u.I64(153), mp), u.I64(2)),
-                                         u.I64(5))),
-                    u.I64(1));
-                Val* m = u.Add(mp, u.Sel(u.Ult(mp, u.I64(10)), u.I64(3),
-                                         u.I64(U64(static_cast<int64_t>(-9)))));
-                Val* jan_feb = u.Ule(m, u.I64(2));
-                Val* year = u.Add(y, u.Z64(jan_feb));
-                auto div0 = [&](uint64_t n) {
-                  return u.Eq(u.b.CreateSRem(year, u.I64(n)), u.I64(0));
-                };
-                Val* leap = u.And(div0(4), u.Or(u.Not(div0(100)), div0(400)));
-                Val* ord = u.Sel(jan_feb, u.Sub(doy, u.I64(306)),
-                                 u.Add(doy, u.Add(u.I64(59), u.Z64(leap))));
-                Val* q = u.b.CreateUDiv(u.Add(m, u.I64(2)), u.I64(3));
-                it->second = CivilDateIr{oob, year, m, d, q, ord, wd3, wd4};
+                const CivilPartsIr cp =
+                    EmitNeriSchneiderCivil(u, safe, /*vec_width=*/0);
+                Val* wd3 = EmitWeekdayMulhi(u, safe, 3U, /*vec_width=*/0);
+                Val* wd4 = EmitWeekdayMulhi(u, safe, 4U, /*vec_width=*/0);
+                it->second =
+                    CivilDateIr{oob, cp.y, cp.m, cp.d, cp.q, cp.ord, wd3, wd4};
               }
               const CivilDateIr& cv = it->second;
               failed =
@@ -9781,17 +9789,34 @@ void CodegenBuilder::EmitStage(
                   out_v = u.Add(cv.weekday3, u.I64(1));
                   break;
                 default:
-                  out_v = u.b.CreateUDiv(
-                      u.Sub(u.Add(cv.doy, u.I64(7)), cv.weekday4), u.I64(7));
+                  out_v = EmitDiv7Small(
+                      u, u.Sub(u.Add(cv.doy, u.I64(7)), cv.weekday4),
+                      /*vec_width=*/0);
                   break;
               }
               value = {out_v, arg.value.is_null, false};
               break;
             }
-            // Pure integer arithmetic on safe day counts. As for unary
-            // operations, enclosing control flow masks inactive failures.
+            // Pure integer mulhi arithmetic on safe day counts.
             value = EmitExtractDatePartSsa(u, inst.builtin, arg.value, &failed);
             failed = u.Or(arg.failed, failed);
+            break;
+          }
+          if (inst.builtin == ScalarFunctionId::kUnixDate &&
+              program.code[inst.lhs].type == ValueType::kDate) {
+            value = {arg.value.bits, arg.value.is_null, false};
+            failed = arg.failed;
+            break;
+          }
+          if (inst.builtin == ScalarFunctionId::kDateFromUnixDate &&
+              program.code[inst.lhs].type == ValueType::kInt64) {
+            Val* nn = u.Not(arg.value.is_null);
+            Val* oob = u.Or(u.Slt(arg.value.bits, u.I64(U64(kDateMinDays))),
+                            u.Sgt(arg.value.bits, u.I64(U64(kDateMaxDays))));
+            Val* safe =
+                u.Sel(u.Or(arg.value.is_null, oob), u.I64(0), arg.value.bits);
+            value = {safe, arg.value.is_null, false};
+            failed = u.Or(arg.failed, u.And(nn, oob));
             break;
           }
           const uint32_t arg1_id =
@@ -12048,6 +12073,13 @@ void CodegenBuilder::EmitStage(
 
       vector<VecChecked> vals;
       vals.reserve(n);
+      struct VecCivilCache {
+        Val* oob{nullptr};
+        CivilPartsIr cp{};
+        Val* wd3{nullptr};
+        Val* wd4{nullptr};
+      };
+      std::unordered_map<uint64_t, VecCivilCache> vec_civil_cache;
       vector<Val*> masks(program.masks.empty() ? 0 : n, nullptr);
       auto mask_of = [&](size_t id) -> Val* {
         const uint32_t m = program.MaskOf(id);
@@ -12707,7 +12739,120 @@ void CodegenBuilder::EmitStage(
             const auto* b = inst.arity >= 2 ? &vals[rhs_id] : nullptr;
             Val* child_f = b ? u.b.CreateOr(a.failed, b->failed) : a.failed;
             Val* e = vi1(false);
-            if (inst.builtin == SF::kSqrt) {
+            if (IsIntegerDatePart(inst.builtin)) {
+              const ScalarInstFacts* sf = fact_at(id);
+              const bool skip_oob =
+                  sf != nullptr && sf->unchecked != FactStrength::kNone;
+              if (program.code[inst.lhs].type == ValueType::kTime) {
+                Val* oob = skip_oob
+                               ? vi1(false)
+                               : u.b.CreateOr(
+                                     u.b.CreateICmpSLT(
+                                         a.value.v, vi64(U64(kTimeMinNanos))),
+                                     u.b.CreateICmpSGT(
+                                         a.value.v, vi64(U64(kTimeMaxNanos))));
+                e = u.b.CreateAnd(u.b.CreateNot(a.value.is_null), oob);
+                Val* safe = u.b.CreateSelect(u.b.CreateOr(a.value.is_null, oob),
+                                             vi64(0), a.value.v);
+                value = {EmitTimePartMulhi(u, safe, inst.builtin, W),
+                         a.value.is_null, false};
+              } else if (LambScalar::IsTimeClockPart(inst.builtin)) {
+                Val* oob =
+                    skip_oob
+                        ? vi1(false)
+                        : u.b.CreateOr(u.b.CreateICmpSLT(
+                                           a.value.v, vi64(U64(kDateMinDays))),
+                                       u.b.CreateICmpSGT(
+                                           a.value.v, vi64(U64(kDateMaxDays))));
+                e = u.b.CreateAnd(u.b.CreateNot(a.value.is_null), oob);
+                value = {vi64(0), a.value.is_null, false};
+              } else {
+                const bool iso = inst.builtin == SF::kExtractIsoyear ||
+                                 inst.builtin == SF::kExtractIsoweek;
+                Val* oob =
+                    skip_oob
+                        ? vi1(false)
+                        : u.b.CreateOr(u.b.CreateICmpSLT(
+                                           a.value.v, vi64(U64(kDateMinDays))),
+                                       u.b.CreateICmpSGT(
+                                           a.value.v, vi64(U64(kDateMaxDays))));
+                e = u.b.CreateAnd(u.b.CreateNot(a.value.is_null), oob);
+                Val* safe = u.b.CreateSelect(u.b.CreateOr(a.value.is_null, oob),
+                                             vi64(0), a.value.v);
+                if (iso) {
+                  Val* wd3 = EmitWeekdayMulhi(u, safe, 3U, W);
+                  Val* iso_days =
+                      u.b.CreateSub(u.b.CreateAdd(safe, vi64(3)), wd3);
+                  const CivilPartsIr cp =
+                      EmitNeriSchneiderCivil(u, iso_days, W);
+                  Val* out_v =
+                      inst.builtin == SF::kExtractIsoyear
+                          ? cp.y
+                          : u.b.CreateAdd(EmitDiv7Small(u, cp.ord, W), vi64(1));
+                  value = {out_v, a.value.is_null, false};
+                } else {
+                  const uint64_t ckey =
+                      (static_cast<uint64_t>(program.MaskOf(id)) << 32U) |
+                      inst.lhs;
+                  auto [it, fresh] = vec_civil_cache.try_emplace(ckey);
+                  if (fresh) {
+                    const CivilPartsIr cp = EmitNeriSchneiderCivil(u, safe, W);
+                    Val* wd3 = EmitWeekdayMulhi(u, safe, 3U, W);
+                    Val* wd4 = EmitWeekdayMulhi(u, safe, 4U, W);
+                    it->second = VecCivilCache{oob, cp, wd3, wd4};
+                  }
+                  const VecCivilCache& cv = it->second;
+                  e = u.b.CreateAnd(u.b.CreateNot(a.value.is_null), cv.oob);
+                  Val* out_v = nullptr;
+                  switch (inst.builtin) {
+                    case SF::kExtractYear:
+                      out_v = cv.cp.y;
+                      break;
+                    case SF::kExtractMonth:
+                      out_v = cv.cp.m;
+                      break;
+                    case SF::kExtractDay:
+                      out_v = cv.cp.d;
+                      break;
+                    case SF::kExtractQuarter:
+                      out_v = cv.cp.q;
+                      break;
+                    case SF::kExtractDayofyear:
+                      out_v = u.b.CreateAdd(cv.cp.ord, vi64(1));
+                      break;
+                    case SF::kExtractDayofweek:
+                      out_v = u.b.CreateAdd(cv.wd4, vi64(1));
+                      break;
+                    case SF::kExtractWeekday:
+                      out_v = u.b.CreateAdd(cv.wd3, vi64(1));
+                      break;
+                    default:
+                      out_v = EmitDiv7Small(
+                          u,
+                          u.b.CreateSub(u.b.CreateAdd(cv.cp.ord, vi64(7)),
+                                        cv.wd4),
+                          W);
+                      break;
+                  }
+                  value = {out_v, a.value.is_null, false};
+                }
+              }
+            } else if (inst.builtin == SF::kUnixDate) {
+              value = {a.value.v, a.value.is_null, false};
+            } else if (inst.builtin == SF::kDateFromUnixDate) {
+              const ScalarInstFacts* sf = fact_at(id);
+              Val* oob =
+                  (sf != nullptr && sf->unchecked != FactStrength::kNone)
+                      ? vi1(false)
+                      : u.b.CreateOr(u.b.CreateICmpSLT(a.value.v,
+                                                       vi64(U64(kDateMinDays))),
+                                     u.b.CreateICmpSGT(
+                                         a.value.v, vi64(U64(kDateMaxDays))));
+              e = u.b.CreateAnd(u.b.CreateNot(a.value.is_null), oob);
+              Val* safe = u.b.CreateSelect(u.b.CreateOr(a.value.is_null, oob),
+                                           vi64(0), a.value.v);
+              value = {safe, a.value.is_null, false};
+            } else if (inst.builtin == SF::kSqrt) {
               Val* x = to_vf64(a.value);
               Val* z = vf(0.0);
               Val* neg = u.b.CreateFCmpOLT(x, z);
@@ -15521,6 +15666,183 @@ SsaLane EmitBinaryDoubleSsa(IrUnit& u, BO op, const SsaLane& l,
   *err = u.And(nn, u.Or(div_zero, ovf));
   return {db, en, true};
 }
+CivilPartsIr EmitNeriSchneiderCivil(IrUnit& u, Val* safe_i64,
+                                    unsigned vec_width) {
+  auto* t32 = vec_width > 0 ? static_cast<llvm::Type*>(
+                                  llvm::FixedVectorType::get(u.i32, vec_width))
+                            : static_cast<llvm::Type*>(u.i32);
+  auto* t64 = vec_width > 0 ? static_cast<llvm::Type*>(
+                                  llvm::FixedVectorType::get(u.i64, vec_width))
+                            : static_cast<llvm::Type*>(u.i64);
+  auto c32 = [&](uint32_t v) -> Val* {
+    auto* s = u.I32(v);
+    return vec_width > 0 ? llvm::ConstantVector::getSplat(
+                               llvm::ElementCount::getFixed(vec_width), s)
+                         : static_cast<Val*>(s);
+  };
+  auto c64 = [&](uint64_t v) -> Val* {
+    auto* s = u.I64(v);
+    return vec_width > 0 ? llvm::ConstantVector::getSplat(
+                               llvm::ElementCount::getFixed(vec_width), s)
+                         : static_cast<Val*>(s);
+  };
+  // Shift by 719468 + 72 * 146097 = 11,238,452 so r0 in [238449, 22238455].
+  Val* r0 = u.b.CreateAdd(u.b.CreateTrunc(safe_i64, t32), c32(11238452U));
+  Val* n1 = u.b.CreateAdd(u.b.CreateShl(r0, c32(2U)), c32(3U));
+  Val* q1 = u.b.CreateTrunc(
+      u.b.CreateLShr(u.b.CreateMul(u.b.CreateZExt(n1, t64), c64(963315389ULL)),
+                     c64(47U)),
+      t32);
+  Val* r1 = u.b.CreateSub(n1, u.b.CreateMul(q1, c32(146097U)));
+  Val* n2 = u.b.CreateOr(r1, c32(3U));
+  Val* q2 = u.b.CreateTrunc(
+      u.b.CreateLShr(u.b.CreateMul(u.b.CreateZExt(n2, t64), c64(2939745ULL)),
+                     c64(32U)),
+      t32);
+  Val* r2 = u.b.CreateSub(n2, u.b.CreateMul(q2, c32(1461U)));
+  Val* doy_mar = u.b.CreateLShr(r2, c32(2U));
+  Val* n3 = u.b.CreateAdd(u.b.CreateMul(doy_mar, c32(2141U)), c32(197913U));
+  Val* m_mar = u.b.CreateLShr(n3, c32(16U));
+  Val* day = u.b.CreateAdd(
+      u.b.CreateLShr(
+          u.b.CreateMul(u.b.CreateAnd(n3, c32(0xFFFFU)), c32(31345U)),
+          c32(26U)),
+      c32(1U));
+  Val* jan_feb = u.b.CreateICmpUGE(doy_mar, c32(306U));
+  Val* m = u.b.CreateSelect(jan_feb, u.b.CreateSub(m_mar, c32(12U)), m_mar);
+  Val* y_mar = u.b.CreateAdd(u.b.CreateMul(q1, c32(100U)), q2);
+  Val* y = u.b.CreateSub(u.b.CreateAdd(y_mar, u.b.CreateZExt(jan_feb, t32)),
+                         c32(28800U));
+  Val* q = u.b.CreateLShr(u.b.CreateMul(u.b.CreateAdd(m, c32(2U)), c32(11U)),
+                          c32(5U));
+  Val* q2_div4 = u.b.CreateICmpEQ(u.b.CreateAnd(q2, c32(3U)), c32(0U));
+  Val* q2_nz = u.b.CreateICmpNE(q2, c32(0U));
+  Val* q1_div4 = u.b.CreateICmpEQ(u.b.CreateAnd(q1, c32(3U)), c32(0U));
+  Val* leap = u.b.CreateAnd(q2_div4, u.b.CreateOr(q2_nz, q1_div4));
+  Val* ord = u.b.CreateSelect(
+      jan_feb, u.b.CreateSub(doy_mar, c32(306U)),
+      u.b.CreateAdd(doy_mar,
+                    u.b.CreateAdd(c32(59U), u.b.CreateZExt(leap, t32))));
+  return CivilPartsIr{
+      .y = u.b.CreateSExt(y, t64),
+      .m = u.b.CreateZExt(m, t64),
+      .d = u.b.CreateZExt(day, t64),
+      .q = u.b.CreateZExt(q, t64),
+      .ord = u.b.CreateZExt(ord, t64),
+  };
+}
+
+Val* EmitWeekdayMulhi(IrUnit& u, Val* safe_i64, uint32_t epoch_offset,
+                      unsigned vec_width) {
+  constexpr uint32_t kShift7 =
+      static_cast<uint32_t>(((-kDateMinDays + 6) / 7) * 7);
+  auto* t32 = vec_width > 0 ? static_cast<llvm::Type*>(
+                                  llvm::FixedVectorType::get(u.i32, vec_width))
+                            : static_cast<llvm::Type*>(u.i32);
+  auto* t64 = vec_width > 0 ? static_cast<llvm::Type*>(
+                                  llvm::FixedVectorType::get(u.i64, vec_width))
+                            : static_cast<llvm::Type*>(u.i64);
+  auto c32 = [&](uint32_t v) -> Val* {
+    auto* s = u.I32(v);
+    return vec_width > 0 ? llvm::ConstantVector::getSplat(
+                               llvm::ElementCount::getFixed(vec_width), s)
+                         : static_cast<Val*>(s);
+  };
+  auto c64 = [&](uint64_t v) -> Val* {
+    auto* s = u.I64(v);
+    return vec_width > 0 ? llvm::ConstantVector::getSplat(
+                               llvm::ElementCount::getFixed(vec_width), s)
+                         : static_cast<Val*>(s);
+  };
+  Val* x = u.b.CreateAdd(u.b.CreateTrunc(safe_i64, t32),
+                         c32(kShift7 + epoch_offset));
+  Val* q = u.b.CreateTrunc(
+      u.b.CreateLShr(u.b.CreateMul(u.b.CreateZExt(x, t64), c64(613566757ULL)),
+                     c64(32U)),
+      t32);
+  return u.b.CreateZExt(u.b.CreateSub(x, u.b.CreateMul(q, c32(7U))), t64);
+}
+
+Val* EmitDiv7Small(IrUnit& u, Val* v_i64, unsigned vec_width) {
+  auto* t32 = vec_width > 0 ? static_cast<llvm::Type*>(
+                                  llvm::FixedVectorType::get(u.i32, vec_width))
+                            : static_cast<llvm::Type*>(u.i32);
+  auto* t64 = vec_width > 0 ? static_cast<llvm::Type*>(
+                                  llvm::FixedVectorType::get(u.i64, vec_width))
+                            : static_cast<llvm::Type*>(u.i64);
+  auto c32 = [&](uint32_t v) -> Val* {
+    auto* s = u.I32(v);
+    return vec_width > 0 ? llvm::ConstantVector::getSplat(
+                               llvm::ElementCount::getFixed(vec_width), s)
+                         : static_cast<Val*>(s);
+  };
+  Val* v32 = u.b.CreateTrunc(v_i64, t32);
+  return u.b.CreateZExt(
+      u.b.CreateLShr(u.b.CreateMul(v32, c32(9363U)), c32(16U)), t64);
+}
+
+Val* EmitTimePartMulhi(IrUnit& u, Val* safe_ns_i64, ScalarFunctionId part,
+                       unsigned vec_width) {
+  using enum ScalarFunctionId;
+  auto* t32 = vec_width > 0 ? static_cast<llvm::Type*>(
+                                  llvm::FixedVectorType::get(u.i32, vec_width))
+                            : static_cast<llvm::Type*>(u.i32);
+  auto* t64 = vec_width > 0 ? static_cast<llvm::Type*>(
+                                  llvm::FixedVectorType::get(u.i64, vec_width))
+                            : static_cast<llvm::Type*>(u.i64);
+  auto c32 = [&](uint32_t v) -> Val* {
+    auto* s = u.I32(v);
+    return vec_width > 0 ? llvm::ConstantVector::getSplat(
+                               llvm::ElementCount::getFixed(vec_width), s)
+                         : static_cast<Val*>(s);
+  };
+  auto c64 = [&](uint64_t v) -> Val* {
+    auto* s = u.I64(v);
+    return vec_width > 0 ? llvm::ConstantVector::getSplat(
+                               llvm::ElementCount::getFixed(vec_width), s)
+                         : static_cast<Val*>(s);
+  };
+  // Exact 1-step mulhi division by 10^9 = 2^9 * 1,953,125 over [0, 86400e9-1].
+  Val* x = u.b.CreateLShr(safe_ns_i64, c64(9U));
+  Val* q0 = u.b.CreateLShr(
+      u.b.CreateMul(u.b.CreateLShr(x, c64(16U)), c64(144115188ULL)), c64(32U));
+  Val* rem = u.b.CreateSub(x, u.b.CreateMul(q0, c64(1953125ULL)));
+  Val* corr = u.b.CreateZExt(u.b.CreateICmpUGE(rem, c64(1953125ULL)), t64);
+  Val* sec64 = u.b.CreateAdd(q0, corr);
+  Val* sec = u.b.CreateTrunc(sec64, t32);
+  if (part == kExtractHour || part == kExtractMinute ||
+      part == kExtractSecond) {
+    Val* hr = u.b.CreateTrunc(
+        u.b.CreateLShr(u.b.CreateMul(u.b.CreateZExt(sec, t64), c64(1193047ULL)),
+                       c64(32U)),
+        t32);
+    if (part == kExtractHour) return u.b.CreateZExt(hr, t64);
+    Val* rem_s = u.b.CreateSub(sec, u.b.CreateMul(hr, c32(3600U)));
+    Val* mn = u.b.CreateTrunc(
+        u.b.CreateLShr(
+            u.b.CreateMul(u.b.CreateZExt(rem_s, t64), c64(71582789ULL)),
+            c64(32U)),
+        t32);
+    if (part == kExtractMinute) return u.b.CreateZExt(mn, t64);
+    return u.b.CreateZExt(u.b.CreateSub(rem_s, u.b.CreateMul(mn, c32(60U))),
+                          t64);
+  }
+  Val* sub_ns = u.b.CreateTrunc(
+      u.b.CreateSub(safe_ns_i64, u.b.CreateMul(sec64, c64(1000000000ULL))),
+      t32);
+  if (part == kExtractNanosecond) return u.b.CreateZExt(sub_ns, t64);
+  if (part == kExtractMillisecond) {
+    return u.b.CreateLShr(
+        u.b.CreateMul(u.b.CreateZExt(u.b.CreateLShr(sub_ns, c32(6U)), t64),
+                      c64(17592187ULL)),
+        c64(38U));
+  }
+  return u.b.CreateLShr(
+      u.b.CreateMul(u.b.CreateZExt(u.b.CreateLShr(sub_ns, c32(3U)), t64),
+                    c64(137438954ULL)),
+      c64(34U));
+}
+
 SsaLane EmitExtractDatePartSsa(IrUnit& u, ScalarFunctionId part,
                                const SsaLane& c, Val** err) {
   Val* nn = u.Not(c.is_null);
@@ -15530,71 +15852,33 @@ SsaLane EmitExtractDatePartSsa(IrUnit& u, ScalarFunctionId part,
   Val* safe = u.Sel(u.Or(c.is_null, oob), u.I64(0), c.bits);
   using enum ScalarFunctionId;
   // DATE has midnight clock fields. Keep the input NULL and failure masks.
-  if (part == kExtractHour || part == kExtractMinute ||
-      part == kExtractSecond || part == kExtractMillisecond ||
-      part == kExtractMicrosecond || part == kExtractNanosecond)
-    return {u.I64(0), c.is_null, false};
+  if (LambScalar::IsTimeClockPart(part)) return {u.I64(0), c.is_null, false};
 
-  // The epoch was Thursday. Shift by whole weeks before unsigned division
-  // so that dates before the epoch also have a non-negative remainder.
-  auto weekday = [&](uint64_t epoch) {
-    constexpr uint64_t shift = ((-kDateMinDays + 6) / 7) * 7;
-    return u.b.CreateURem(u.Add(safe, u.I64(shift + epoch)), u.I64(7));
-  };
-  if (part == kExtractDayofweek || part == kExtractWeekday)
-    return {u.Add(weekday(part == kExtractDayofweek ? 4 : 3), u.I64(1)),
-            c.is_null, false};
+  if (part == kExtractDayofweek || part == kExtractWeekday) {
+    Val* wd = EmitWeekdayMulhi(u, safe, part == kExtractDayofweek ? 4U : 3U,
+                               /*vec_width=*/0);
+    return {u.Add(wd, u.I64(1)), c.is_null, false};
+  }
 
-  // Use the Thursday of this ISO week to select both its calendar year
-  // and its ordinal among the Thursdays of that year.
   const bool iso = part == kExtractIsoyear || part == kExtractIsoweek;
-  Val* days = iso ? u.Sub(u.Add(safe, u.I64(3)), weekday(3)) : safe;
-  Val* z = u.Add(days, u.I64(719468));
-  Val* neg = u.Slt(z, u.I64(0));
-  Val* z_adj = u.Sel(neg, u.Sub(z, u.I64(146096)), z);
-  Val* era = u.b.CreateSDiv(z_adj, u.I64(146097));
-  Val* doe = u.Sub(z, u.Mul(era, u.I64(146097)));
-  Val* doe_1460 = u.b.CreateUDiv(doe, u.I64(1460));
-  Val* doe_36524 = u.b.CreateUDiv(doe, u.I64(36524));
-  Val* doe_146096 = u.b.CreateUDiv(doe, u.I64(146096));
-  Val* yoe = u.b.CreateUDiv(
-      u.Sub(u.Add(u.Sub(doe, doe_1460), doe_36524), doe_146096), u.I64(365));
-  Val* y = u.Add(yoe, u.Mul(era, u.I64(400)));
-  Val* doy = u.Sub(
-      doe, u.Sub(u.Add(u.Mul(u.I64(365), yoe), u.b.CreateUDiv(yoe, u.I64(4))),
-                 u.b.CreateUDiv(yoe, u.I64(100))));
-  Val* mp = u.b.CreateUDiv(u.Add(u.Mul(u.I64(5), doy), u.I64(2)), u.I64(153));
-  Val* d = u.Add(
-      u.Sub(doy,
-            u.b.CreateUDiv(u.Add(u.Mul(u.I64(153), mp), u.I64(2)), u.I64(5))),
-      u.I64(1));
-  Val* m = u.Add(mp, u.Sel(u.Ult(mp, u.I64(10)), u.I64(3),
-                           u.I64(U64(static_cast<int64_t>(-9)))));
-  if (part == kExtractMonth) return {m, c.is_null, false};
-  if (part == kExtractDay) return {d, c.is_null, false};
-  if (part == kExtractQuarter)
-    return {u.b.CreateUDiv(u.Add(m, u.I64(2)), u.I64(3)), c.is_null, false};
-  auto* jan_feb = u.Ule(m, u.I64(2));
-  auto* year = u.Add(y, u.Z64(jan_feb));
+  Val* days =
+      iso ? u.Sub(u.Add(safe, u.I64(3)), EmitWeekdayMulhi(u, safe, 3U, 0))
+          : safe;
+  const CivilPartsIr cp = EmitNeriSchneiderCivil(u, days, /*vec_width=*/0);
+  if (part == kExtractMonth) return {cp.m, c.is_null, false};
+  if (part == kExtractDay) return {cp.d, c.is_null, false};
+  if (part == kExtractQuarter) return {cp.q, c.is_null, false};
   if (part == kExtractYear || part == kExtractIsoyear)
-    return {year, c.is_null, false};
-
-  // doy starts at zero on March 1. January starts at index 306 and
-  // March starts 59 or 60 days into the calendar year.
-  auto divisible = [&](uint64_t n) {
-    return u.Eq(u.b.CreateSRem(year, u.I64(n)), u.I64(0));
-  };
-  auto* leap = u.And(divisible(4), u.Or(u.Not(divisible(100)), divisible(400)));
-  auto* ordinal = u.Sel(jan_feb, u.Sub(doy, u.I64(306)),
-                        u.Add(doy, u.Add(u.I64(59), u.Z64(leap))));
+    return {cp.y, c.is_null, false};
   if (part == kExtractDayofyear)
-    return {u.Add(ordinal, u.I64(1)), c.is_null, false};
-  if (part == kExtractIsoweek)
-    return {u.Add(u.b.CreateUDiv(ordinal, u.I64(7)), u.I64(1)), c.is_null,
-            false};
-  // WEEK counts Sundays, including today. Days before the first use week 0.
-  return {u.b.CreateUDiv(u.Sub(u.Add(ordinal, u.I64(7)), weekday(4)), u.I64(7)),
-          c.is_null, false};
+    return {u.Add(cp.ord, u.I64(1)), c.is_null, false};
+  if (part == kExtractIsoweek) {
+    return {u.Add(EmitDiv7Small(u, cp.ord, /*vec_width=*/0), u.I64(1)),
+            c.is_null, false};
+  }
+  Val* wd4 = EmitWeekdayMulhi(u, safe, 4U, /*vec_width=*/0);
+  return {EmitDiv7Small(u, u.Sub(u.Add(cp.ord, u.I64(7)), wd4), 0), c.is_null,
+          false};
 }
 }  // namespace
 #endif  // TINYLAMB_HAS_LLVM

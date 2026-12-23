@@ -48,6 +48,10 @@ struct TierC0Result {
 // selections (including kNullRowIndex). Rejects unresolved kRowRef, invalid
 // stages/bindings, and CutReason::kExpand regions with kInvalidArgument.
 // Rewinds `out_arena` to its entry watermark on any error.
+// Pin contract: when `!input.Pins().empty()`, direct kInput slice passthroughs
+// may forward `input.Pins()` zero-copy onto `out->tile`; chained callers must
+// freeze `input`'s backing arena via `FreezeToPin()` (matching `ProjectOp`'s
+// tile-level pin contract) before dropping it while keeping `out->tile`.
 [[nodiscard]] Status ExecuteStageTierC0(
     const StageProgram& stage, const LambScalar* filter,
     std::span<const LambScalar* const> projections, const TileView& input,

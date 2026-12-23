@@ -562,6 +562,14 @@ struct LambScalar {
     return (static_cast<uint64_t>(dk) << 32U) | source_frame_slot;
   }
 
+  [[nodiscard]] static constexpr bool IsTimeClockPart(
+      ScalarFunctionId id) noexcept {
+    using enum ScalarFunctionId;
+    return id == kExtractHour || id == kExtractMinute || id == kExtractSecond ||
+           id == kExtractMillisecond || id == kExtractMicrosecond ||
+           id == kExtractNanosecond;
+  }
+
   // Returns true iff EmitStage lowers kCallBuiltin `id` inline without calling
   // an external runtime helper that can report a fatal failure or touch
   // LambStageArena. Single source of truth shared with JIT and StageProgram.
@@ -573,6 +581,8 @@ struct LambScalar {
         (inst.arity >= 2 && code[CallArg(id, 1)].type == ValueType::kNumeric))
       return false;
     using enum ScalarFunctionId;
+    if (inst.builtin == kUnixDate || inst.builtin == kDateFromUnixDate)
+      return true;
     if (SliceInput(source)) {
       if (SliceInput(inst.type)) return false;
       return ByteLength(inst.builtin, source) || inst.builtin == kLength ||
@@ -680,6 +690,7 @@ struct LambScalar {
                    (inst.builtin == kAscii && src == ValueType::kBytes));
         }
         switch (inst.builtin) {
+          case kUnixDate:
           case kGreatest:
           case kLeast:
           case kSafeAdd:
@@ -1280,6 +1291,10 @@ struct LambScalar {
         return ValueType::kDate;
       if (second == ValueType::kDate && builtin == kMonthsBetween)
         return ValueType::kDouble;
+      return {};
+    }
+    if (input == ValueType::kTime) {
+      if (!second && IsTimeClockPart(builtin)) return ValueType::kInt64;
       return {};
     }
     if (!second && input == ValueType::kInt64 &&

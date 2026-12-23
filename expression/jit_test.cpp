@@ -50,6 +50,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/function_registry.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/jit_batch.hpp"
@@ -17483,6 +17484,188 @@ TEST(JitTest, FastLanesPackedSelectionSimdScalarAndValidation) {
         k->RunPackedSelection(std::span(&col, 1), 1, &thresh, overlap_out),
         UINT64_MAX);
   }
+}
+
+TEST(JitTest, NeriSchneiderSimdDateAndTimeExtractZeroDivisions) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP();
+  }
+  using enum LambScalar::Kind;
+  using SF = ScalarFunctionId;
+  using VT = ValueType;
+
+  constexpr size_t kRows = 130;
+  std::vector<int64_t> dates(kRows);
+  const std::array<int64_t, 12> special_dates = {
+      kDateMinDays, -719468, -36524, -1,    0,     1,
+      -25508,       -25507,  11016,  19782, 19814, kDateMaxDays,
+  };
+  for (size_t i = 0; i < kRows; ++i) {
+    dates[i] = i < special_dates.size()
+                   ? special_dates[i]
+                   : (static_cast<int64_t>(i) * 401 - 25000);
+  }
+  std::array<uint64_t, 3> dnulls{uint64_t{1} << 15U, uint64_t{1} << 3U, 0ULL};
+
+  const std::array<SF, 11> date_parts = {
+      SF::kExtractYear,    SF::kExtractMonth,     SF::kExtractDay,
+      SF::kExtractQuarter, SF::kExtractDayofyear, SF::kExtractDayofweek,
+      SF::kExtractWeekday, SF::kExtractWeek,      SF::kExtractIsoyear,
+      SF::kExtractIsoweek, SF::kUnixDate,
+  };
+  LambScalar date_prog;
+  date_prog.code.push_back({kInput, 0, 0, {}, VT::kDate});
+  for (SF part : date_parts) {
+    date_prog.outputs.push_back(static_cast<uint32_t>(date_prog.code.size()));
+    date_prog.code.push_back({kCallBuiltin, 0, 0, {}, VT::kInt64, {}, part, 1});
+  }
+  date_prog.SyncSlotCounts();
+  ASSERT_TRUE(date_prog.Valid());
+
+  IrDumpCapture dump;
+  auto dk = JitInt64Kernels::CompileStage(date_prog);
+  ASSERT_TRUE(WarmStage(dk));
+
+  const LambScalar::Input din{dates.data(), dnulls.data()};
+  std::array<std::vector<int64_t>, 11> douts;
+  std::array<std::array<uint64_t, 3>, 11> dout_nulls{};
+  std::array<LambScalar::Output, 11> dbindings{};
+  for (size_t p = 0; p < date_parts.size(); ++p) {
+    douts[p].assign(kRows, -1);
+    dbindings[p] = {p == 0 ? &din : nullptr, nullptr, douts[p].data(),
+                    dout_nulls[p].data()};
+  }
+
+  ASSERT_EQ(dk->RunStage(dbindings, nullptr, kRows), kRows);
+
+  for (size_t p = 0; p < date_parts.size(); ++p) {
+    const std::string fn(ScalarFunctionName(date_parts[p]));
+    for (size_t r = 0; r < kRows; ++r) {
+      const bool is_n = ((dnulls[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+      const bool out_n = ((dout_nulls[p][r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+      EXPECT_EQ(out_n, is_n) << fn << " row=" << r;
+      if (!is_n) {
+        auto ast = ExecuteFunction(fn, {Value::DateFromDays(dates[r])});
+        ASSERT_TRUE(ast.HasValue()) << fn << " row=" << r;
+        EXPECT_EQ(douts[p][r], ast.Value().value.int_value)
+            << fn << " row=" << r << " days=" << dates[r];
+      }
+    }
+  }
+
+  // Verify zero sdiv/udiv/srem/urem in the generated DATE EXTRACT IR.
+  const bool forced_non_simd = [] {
+    const char* t = platform::GetEnv("TINYLAMB_JIT_TIER");
+    return t != nullptr && (t[0] == 'd' || t[0] == 'D');
+  }();
+  const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+  ASSERT_FALSE(pres.empty());
+  for (const auto& ir : pres) {
+    ExpectCommonIrInvariants(ir, "e17_date.pre");
+    EXPECT_EQ(ir.find(" sdiv "), std::string::npos);
+    EXPECT_EQ(ir.find(" udiv "), std::string::npos);
+    EXPECT_EQ(ir.find(" srem "), std::string::npos);
+    EXPECT_EQ(ir.find(" urem "), std::string::npos);
+    if (!forced_non_simd) {
+      EXPECT_NE(ir.find(" x i32>"), std::string::npos);
+    }
+  }
+
+  // TIME EXTRACT (all 6 clock parts) + DATE_FROM_UNIX_DATE (incl. OOB error).
+  std::vector<int64_t> times(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    times[i] = i == 0   ? kTimeMinNanos
+               : i == 1 ? kTimeMaxNanos
+               : i == 2 ? (12LL * 3600 + 34 * 60 + 56) * 1'000'000'000LL +
+                              789'012'345LL
+                        : (static_cast<int64_t>(i) * 654'321'987'654LL) %
+                              (kTimeMaxNanos + 1);
+  }
+  const std::array<SF, 6> time_parts = {
+      SF::kExtractHour,        SF::kExtractMinute,      SF::kExtractSecond,
+      SF::kExtractMillisecond, SF::kExtractMicrosecond, SF::kExtractNanosecond,
+  };
+  LambScalar time_prog;
+  time_prog.code.push_back({kInput, 0, 0, {}, VT::kTime});
+  for (SF part : time_parts) {
+    time_prog.outputs.push_back(static_cast<uint32_t>(time_prog.code.size()));
+    time_prog.code.push_back({kCallBuiltin, 0, 0, {}, VT::kInt64, {}, part, 1});
+  }
+  time_prog.SyncSlotCounts();
+  ASSERT_TRUE(time_prog.Valid());
+
+  IrDumpCapture tdump;
+  auto tk = JitInt64Kernels::CompileStage(time_prog);
+  ASSERT_TRUE(WarmStage(tk));
+  const LambScalar::Input tin{times.data(), dnulls.data()};
+  std::array<std::vector<int64_t>, 6> touts;
+  std::array<std::array<uint64_t, 3>, 6> tout_nulls{};
+  std::array<LambScalar::Output, 6> tbindings{};
+  for (size_t p = 0; p < time_parts.size(); ++p) {
+    touts[p].assign(kRows, -1);
+    tbindings[p] = {p == 0 ? &tin : nullptr, nullptr, touts[p].data(),
+                    tout_nulls[p].data()};
+  }
+
+  ASSERT_EQ(tk->RunStage(tbindings, nullptr, kRows), kRows);
+
+  for (size_t p = 0; p < time_parts.size(); ++p) {
+    const std::string fn(ScalarFunctionName(time_parts[p]));
+    for (size_t r = 0; r < kRows; ++r) {
+      const bool is_n = ((dnulls[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+      const bool out_n = ((tout_nulls[p][r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL;
+      EXPECT_EQ(out_n, is_n) << fn << " row=" << r;
+      if (!is_n) {
+        auto ast = ExecuteFunction(fn, {Value::TimeFromNanos(times[r])});
+        ASSERT_TRUE(ast.HasValue()) << fn << " row=" << r;
+        EXPECT_EQ(touts[p][r], ast.Value().value.int_value)
+            << fn << " row=" << r << " ns=" << times[r];
+      }
+    }
+  }
+  const auto tpres = tdump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+  ASSERT_FALSE(tpres.empty());
+  for (const auto& ir : tpres) {
+    ExpectCommonIrInvariants(ir, "e17_time.pre");
+    EXPECT_EQ(ir.find(" sdiv "), std::string::npos);
+    EXPECT_EQ(ir.find(" udiv "), std::string::npos);
+    EXPECT_EQ(ir.find(" srem "), std::string::npos);
+    EXPECT_EQ(ir.find(" urem "), std::string::npos);
+    if (!forced_non_simd) {
+      EXPECT_NE(ir.find(" x i64>"), std::string::npos);
+    }
+  }
+
+  // OOB TIME fails closed with UINT64_MAX; DATE_FROM_UNIX_DATE checks bounds.
+  std::vector<int64_t> bad_times(kRows, 0);
+  bad_times[70] = kTimeMaxNanos + 1;
+  const LambScalar::Input bad_tin{bad_times.data(), nullptr};
+  tbindings[0].inputs = &bad_tin;
+  EXPECT_EQ(tk->RunStage(tbindings, nullptr, kRows), UINT64_MAX);
+
+  const LambScalar dfu_prog{
+      {{kInput, 0, 0, {}, VT::kInt64},
+       {kCallBuiltin, 0, 0, {}, VT::kDate, {}, SF::kDateFromUnixDate, 1}}};
+  ASSERT_TRUE(dfu_prog.Valid());
+  auto dfuk = JitInt64Kernels::CompileStage(dfu_prog);
+  ASSERT_TRUE(WarmStage(dfuk));
+  std::vector<int64_t> dfu_out(kRows, 0);
+  std::array<uint64_t, 3> dfu_nulls{};
+  const LambScalar::Input dfu_in{dates.data(), dnulls.data()};
+  const LambScalar::Output dfu_bind[1] = {
+      {&dfu_in, nullptr, dfu_out.data(), dfu_nulls.data()}};
+  ASSERT_EQ(dfuk->RunStage(dfu_bind, nullptr, kRows), kRows);
+  for (size_t r = 0; r < kRows; ++r) {
+    if (((dnulls[r >> 6U] >> (r & 63U)) & 1ULL) == 0ULL) {
+      EXPECT_EQ(dfu_out[r], dates[r]);
+    }
+  }
+  std::vector<int64_t> oob_days(kRows, 0);
+  oob_days[75] = kDateMaxDays + 1;
+  const LambScalar::Input oob_in{oob_days.data(), nullptr};
+  const LambScalar::Output oob_bind[1] = {
+      {&oob_in, nullptr, dfu_out.data(), dfu_nulls.data()}};
+  EXPECT_EQ(dfuk->RunStage(oob_bind, nullptr, kRows), UINT64_MAX);
 }
 
 }  // namespace tinylamb

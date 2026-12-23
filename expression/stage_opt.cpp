@@ -4276,11 +4276,15 @@ namespace {
     plan.owns_copy_before_spill = true;
     return plan;
   }
-  // Zero-copy pin forwarding is sound iff every slice output root reads
-  // directly from a pinned TLCS slice input (never kImm/kFrameSlot/arena).
+  // Zero-copy pin forwarding is sound iff the stage produces at least one
+  // slice output and every slice output root reads directly from a pinned TLCS
+  // slice input (never kImm/kFrameSlot/arena, and never retaining pins on
+  // scalar-only / emit_dict_output projections).
+  bool any_slice_output = false;
   auto is_direct_pinned_slice_input = [&](uint32_t rid) noexcept -> bool {
     const Inst& inst = program.code[rid];
     if (!LambScalar::SliceInput(inst.type)) return true;
+    any_slice_output = true;
     if (inst.kind != Kind::kInput || inst.lhs >= input_codecs.size()) {
       return false;
     }
@@ -4288,19 +4292,19 @@ namespace {
     return cd.source_kind == CodecSourceKind::kTlcs &&
            LambScalar::SliceInput(cd.value_type);
   };
-  bool can_forward = true;
+  bool all_slice_direct = true;
   if (program.outputs.empty()) {
-    can_forward = is_direct_pinned_slice_input(
+    all_slice_direct = is_direct_pinned_slice_input(
         static_cast<uint32_t>(program.code.size() - 1U));
   } else {
     for (uint32_t rid : program.outputs) {
       if (!is_direct_pinned_slice_input(rid)) {
-        can_forward = false;
+        all_slice_direct = false;
         break;
       }
     }
   }
-  plan.owns_copy_before_spill = !can_forward;
+  plan.owns_copy_before_spill = !(any_slice_output && all_slice_direct);
   return plan;
 }
 
