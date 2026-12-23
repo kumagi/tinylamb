@@ -417,21 +417,6 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // 2. num_tbl (200k rows) for SimdInRange & ReciprocalDivMod.
-  if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
-        ExecOrDie(engine, ctx, "CREATE TABLE num_tbl (id INT64, a INT64);");
-        BulkInsert(engine, ctx, "num_tbl", 200000, 1000,
-                   [](std::string& sql, size_t i) {
-                     sql += '(';
-                     sql += std::to_string(i);
-                     sql += ',';
-                     sql += std::to_string((i * 17) % 1000);
-                     sql += ')';
-                   });
-      })) {
-    return 1;
-  }
-
   // 6. halo_tbl (100k rows shuffled) for WindowHalo.
   if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
         ExecOrDie(engine, ctx, "CREATE TABLE halo_tbl (id INT64, val INT64);");
@@ -512,24 +497,6 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // 11. rowin_tbl (200k rows) for RowInMask.
-  if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
-        ExecOrDie(engine, ctx,
-                  "CREATE TABLE rowin_tbl (id INT64, a INT64, b INT64);");
-        BulkInsert(engine, ctx, "rowin_tbl", 200000, 1000,
-                   [](std::string& sql, size_t i) {
-                     sql += '(';
-                     sql += std::to_string(i);
-                     sql += ',';
-                     sql += std::to_string(i % 200);
-                     sql += ',';
-                     sql += std::to_string((i % 200) * 11);
-                     sql += ')';
-                   });
-      })) {
-    return 1;
-  }
-
   // 12. wnth_tbl (30k rows, sparse non-NULL) for NthNonNullFrame.
   if (!with_write_tx([&](SqlEngine& engine, TransactionContext& ctx) {
         ExecOrDie(engine, ctx,
@@ -588,20 +555,10 @@ int main(int argc, char** argv) {
   {
     SqlEngine engine(*db);
     for (const std::string t :
-         {"text_tbl", "like_tbl", "num_tbl", "halo_tbl", "don_tbl", "oft_l",
-          "oft_r", "q_bench", "rowin_tbl", "wnth_tbl", "wrd_tbl",
-          "sort2_bench"}) {
+         {"text_tbl", "like_tbl", "halo_tbl", "don_tbl", "oft_l", "oft_r",
+          "q_bench", "wnth_tbl", "wrd_tbl", "sort2_bench"}) {
       CompactAndAnalyze(*db, engine, t);
     }
-  }
-
-  std::string rowin_list;
-  rowin_list.reserve(1024);
-  for (int i = 1; i <= 80; ++i) {
-    if (i > 1) {
-      rowin_list += ',';
-    }
-    rowin_list += '(' + std::to_string(i) + ',' + std::to_string(i * 11) + ')';
   }
 
   const std::vector<WorkloadSpec> workloads = {
@@ -629,13 +586,6 @@ int main(int argc, char** argv) {
        "SELECT COUNT(*) FROM text_tbl WHERE REGEXP_CONTAINS(payload, "
        "'(aa|bb)[0-9]+[xy]?');",
        false},
-      {"SimdInRange", "SimdInRange.lean", "TINYLAMB_DISABLE_SIMD_IN_RANGE",
-       "SELECT COUNT(*) FROM num_tbl WHERE ((a >= 100 AND a <= 163) OR a = "
-       "-1);",
-       true},
-      {"ReciprocalDivMod", "ResearchProofs/ReciprocalDivMod.lean",
-       "TINYLAMB_DISABLE_RECIPROCAL_DIVMOD",
-       "SELECT SUM(DIV(a, 7) + MOD(a, 13)) FROM num_tbl;", false},
       {"FilterEvalOrder", "FilterEvalOrder.lean",
        "TINYLAMB_DISABLE_FILTER_ORDER",
        "SELECT COUNT(*) FROM like_tbl WHERE REGEXP_CONTAINS(body, "
@@ -665,10 +615,6 @@ int main(int argc, char** argv) {
        "ORDER BY SUM(val) DESC, item) AS rn FROM q_bench GROUP BY dept, item "
        "QUALIFY dept = 7 AND rn <= 5 ORDER BY item;",
        true},
-      {"RowInMask", "ResearchProofs/RowInMask.lean",
-       "TINYLAMB_DISABLE_ROW_IN_MASK",
-       "SELECT COUNT(*) FROM rowin_tbl WHERE (a, b) IN (" + rowin_list + ");",
-       false},
       {"NthNonNullFrame", "ResearchProofs/NthNonNullFrame.lean",
        "TINYLAMB_DISABLE_NTH_NON_NULL_FRAME",
        "SELECT SUM(fv) FROM (SELECT FIRST_VALUE(v IGNORE NULLS) OVER "
