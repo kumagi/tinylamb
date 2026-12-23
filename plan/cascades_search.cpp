@@ -2285,7 +2285,8 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
                         vit != cp.constant_value_keys.end() ? vit->second : "");
         }
       }
-      if (!computed.empty() && !cols.empty()) {
+      if (!cols.empty() &&
+          (!computed.empty() || !cp.functional_dependencies.empty())) {
         const auto bare_lower = [](std::string_view s) {
           const size_t dot = s.rfind('.');
           if (dot != std::string_view::npos) {
@@ -2294,9 +2295,9 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
           return AsciiToLower(s);
         };
         // Until projection outputs receive distinct synthetic ColumnIds,
-        // skip computed FDs whose alias matches any base column (including
-        // other Memo tables, since copy_fds re-resolves empty *_ids in parent
-        // joins).
+        // skip computed/renamed FDs whose alias matches any base column
+        // (including other Memo tables, since copy_fds re-resolves empty *_ids
+        // in parent joins).
         const auto shadows_base_col = [&](const std::string& name,
                                           std::string_view bare) {
           if (resolve_col_id(name).has_value()) {
@@ -2333,6 +2334,52 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
             ++out_counts[bare_lower(out)];
           }
         }
+        const auto safe_passthrough_col =
+            [&](const std::pair<std::string, std::string>& c) {
+              const std::string dst_bare = bare_lower(c.second);
+              if (out_counts[dst_bare] != 1) {
+                return false;
+              }
+              if (c.second == c.first) {
+                return true;
+              }
+              const auto dst_id = resolve_col_id(c.second);
+              if (dst_id.has_value() && dst_id != resolve_col_id(c.first)) {
+                return false;
+              }
+              return dst_bare == bare_lower(c.first) ||
+                     !shadows_base_col(c.second, dst_bare);
+            };
+        for (const auto& fd : cp.functional_dependencies) {
+          StrSet mapped_det;
+          bool det_ok = !fd.determinant.empty();
+          for (const auto& d : fd.determinant) {
+            const auto it = rg::find_if(cols, [&](const auto& c) {
+              return cp.AreEqual(d, c.first) && safe_passthrough_col(c);
+            });
+            if (it == cols.end()) {
+              det_ok = false;
+              break;
+            }
+            mapped_det.insert(it->second);
+          }
+          if (!det_ok || mapped_det.empty()) {
+            continue;
+          }
+          StrSet mapped_dep;
+          for (const auto& dep : fd.dependent) {
+            for (const auto& c : cols) {
+              if (cp.AreEqual(dep, c.first) && safe_passthrough_col(c) &&
+                  !mapped_det.contains(c.second)) {
+                mapped_dep.insert(c.second);
+              }
+            }
+          }
+          if (!mapped_dep.empty()) {
+            push_fd(FunctionalDependency{.determinant = std::move(mapped_det),
+                                         .dependent = std::move(mapped_dep)});
+          }
+        }
         for (const auto& [ti, out] : computed) {
           const Expr& te = e.target_list[ti].expression;
           const std::string out_bare = bare_lower(out);
@@ -2360,16 +2407,7 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
             }
             const std::string tname = tc.ToString();
             const auto it = rg::find_if(cols, [&](const auto& c) {
-              const std::string dst_bare = bare_lower(c.second);
-              if (!cp.AreEqual(tname, c.first) || out_counts[dst_bare] != 1) {
-                return false;
-              }
-              const auto dst_id = resolve_col_id(c.second);
-              if (dst_id.has_value() && dst_id != resolve_col_id(c.first)) {
-                return false;
-              }
-              return dst_bare == bare_lower(c.first) ||
-                     !shadows_base_col(c.second, dst_bare);
+              return cp.AreEqual(tname, c.first) && safe_passthrough_col(c);
             });
             if (it == cols.end() || bare_lower(it->second) == out_bare) {
               ok = false;
