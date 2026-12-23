@@ -567,8 +567,7 @@ class ParallelTableScanSource final : public PipelineSource {
                                       size_t rows,
                                       JitCompileSink jit_sink = {}) const;
   };
-  std::variant<std::monostate, ScanPredicate, BatchExpression::Bytecode>
-      row_filter_batch_;
+  std::optional<ScanPredicate> row_filter_batch_;
   std::unique_ptr<relational_detail::CompiledScanFilter> row_filter_;
   std::unique_ptr<relational_detail::WorkerScanFilterPrograms>
       row_filter_programs_;
@@ -655,7 +654,7 @@ ColumnVector StageResult(ValueType type, const int64_t* bits,
 
 class ProjectOp;
 
-// Reuses tinylamb's battle-tested SIMD/JIT/Bytecode/CSE Selection evaluator on
+// Reuses tinylamb's SIMD/JIT/Tier-C0/AST Selection evaluator on pipeline tiles.
 // a pull-pushed per-chunk adapter without buffering across chunks.
 class FilterOp final : public PipelineOperator {
  public:
@@ -769,8 +768,9 @@ class FilterOp final : public PipelineOperator {
   size_t empty_batches_{0};
 };
 
-// Reuses tinylamb's SIMD/JIT/Bytecode/CSE Projection evaluator on a
-// single-chunk adapter without materializing upstream or downstream batches.
+// Reuses tinylamb's SIMD/JIT/Tier-C0/CSE Projection evaluator on pipeline
+// tiles. single-chunk adapter without materializing upstream or downstream
+// batches.
 class ProjectOp final : public PipelineOperator {
  public:
   ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
@@ -841,8 +841,7 @@ class ProjectOp final : public PipelineOperator {
     std::vector<LambTileCall> owned_tile_calls;
     StageProgram stage_program;
     using Output =
-        std::variant<size_t, Root, TileCall, LambProjectionStage::Bound,
-                     BatchExpression::Bytecode>;
+        std::variant<size_t, Root, TileCall, LambProjectionStage::Bound>;
     std::vector<Output> outputs;
     size_t bound_count{};
     bool wide{};

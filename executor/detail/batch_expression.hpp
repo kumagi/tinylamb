@@ -25,22 +25,10 @@ class BatchExpression {
   }
   // Bind once against the physical ordinals. Stage formation and promotion
   // are caller decisions, independent of the choice of scalar evaluator.
-  struct Bytecode {
-    std::shared_ptr<const BytecodeProgram> program;
-
-    [[nodiscard]] StatusOr<ColumnVector> Evaluate(
-        const DataChunk& input, bool layout_matches,
-        size_t* jit_batches = nullptr) const;
-    [[nodiscard]] StatusOr<ColumnVector> Evaluate(
-        const TileView& input, bool layout_matches = false,
-        size_t* jit_batches = nullptr) const;
-  };
-  using Binding =
-      std::variant<std::monostate, LambProjectionStage::Bound, Bytecode>;
+  using Binding = std::variant<std::monostate, LambProjectionStage::Bound>;
   [[nodiscard]] static Binding Bind(const Expression& expression,
                                     const Schema& schema,
-                                    std::optional<size_t> output,
-                                    bool allow_fallback = true);
+                                    std::optional<size_t> output);
   BatchExpression(const Expression& expression, const Schema& schema,
                   std::optional<size_t> output = std::nullopt);
   [[nodiscard]] BatchExpression CloneForWorker() const;

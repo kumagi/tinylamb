@@ -54,9 +54,9 @@ struct ExecutorChunkScratch {
     TileView* out, size_t max_rows, const char* null_err,
     ExecutorChunkScratch* scratch = nullptr);
 
-// Temporary unmatched-expression fallback bridges (until Phase 3 3-J removes
-// BytecodeProgram). Returned selection indices are logical positions in
-// `[0, input.Size())`, owned by `selection` until its next call.
+// Unmatched-expression AST fallback bridges. Returned selection indices are
+// logical positions in `[0, input.Size())`, owned by `selection` until its next
+// call.
 [[nodiscard]] StatusOr<std::span<const uint32_t>> EvalSelectionOnTile(
     Selection& selection, const TileView& input, const Schema& input_schema,
     ExecutorChunkScratch* scratch = nullptr);
@@ -66,8 +66,7 @@ struct ExecutorChunkScratch {
     TileArena& arena, TileView* output,
     ExecutorChunkScratch* scratch = nullptr);
 
-// Temporary ColumnVector -> TileColumnView adapter for Bound::Evaluate and
-// Bytecode::Evaluate outputs (until Phase 3 3-J retires BytecodeProgram).
+// ColumnVector -> TileColumnView adapter for Bound::Evaluate outputs.
 // Appends any backing BufferPins (e.g. kDict8 string tables) to `pins`.
 [[nodiscard]] StatusOr<TileColumnView> TileColumnFromColumnVector(
     ColumnVector&& cv, TileArena& arena, std::vector<BufferPin>* pins);

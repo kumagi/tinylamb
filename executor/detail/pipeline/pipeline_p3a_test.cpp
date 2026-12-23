@@ -3055,7 +3055,7 @@ TEST(PipelineP3aTest,
       EXPECT_FALSE(filter.residual_program);
     } else {
       programs = relational_detail::CompileWorkerFilter(filter, schema);
-      ASSERT_TRUE(programs.complete);
+      EXPECT_FALSE(programs.complete);
     }
     scan.SetRowFilter(std::move(clauses), std::move(filter),
                       std::move(programs));

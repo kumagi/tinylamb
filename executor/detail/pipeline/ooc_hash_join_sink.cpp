@@ -1890,23 +1890,22 @@ Status ProbeTupleBatch(
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     const auto* stage =
         std::get_if<LambProjectionStage::Bound>(&residual->program);
+    if (!stage) return Status::kCorrupt;
     BatchCache scratch;
-    bool replay = false;
-    if (stage) {
-      // Charge numeric gather, selection, and interpreter scratch for the
-      // actual candidates, including the checked-kernel error path.
-      const auto rows = psel->size();
-      const auto per_column = 2 * (sizeof(TileColumnView) + sizeof(ZoneMap)) +
-                              sizeof(ValueType) + sizeof(uint64_t) +
-                              rows * (sizeof(int64_t) + sizeof(uint8_t));
-      const auto bytes = residual->layout.slots.size() * per_column +
-                         rows * (3 * sizeof(RowPosition) + sizeof(uint32_t)) +
-                         stage->stage.program.code.size() *
-                             (sizeof(Value) + sizeof(uint32_t)) +
-                         stage->stage.inputs.size() * sizeof(LambScalar::Input);
-      if (ctx) scratch = BatchCache(&ctx->grant, 0);
-      replay = !ctx || ctx->grant.SpillRequested() || !scratch.Reserve(bytes);
-    }
+    // Charge numeric gather, selection, and interpreter scratch for the
+    // actual candidates, including the checked-kernel error path.
+    const auto rows = psel->size();
+    const auto per_column = 2 * (sizeof(TileColumnView) + sizeof(ZoneMap)) +
+                            sizeof(ValueType) + sizeof(uint64_t) +
+                            rows * (sizeof(int64_t) + sizeof(uint8_t));
+    const auto bytes =
+        residual->layout.slots.size() * per_column +
+        rows * (3 * sizeof(RowPosition) + sizeof(uint32_t)) +
+        stage->stage.program.code.size() * (sizeof(Value) + sizeof(uint32_t)) +
+        stage->stage.inputs.size() * sizeof(LambScalar::Input);
+    if (ctx) scratch = BatchCache(&ctx->grant, 0);
+    const bool replay =
+        !ctx || ctx->grant.SpillRequested() || !scratch.Reserve(bytes);
     size_t dst = 0;
     auto retain = [&](size_t src) {
       (*psel)[dst] = (*psel)[src];
@@ -1940,24 +1939,14 @@ Status ProbeTupleBatch(
       RETURN_IF_FAIL(GatherTuplePairs(jc, probe_chunk, *psel, *bptrs_out,
                                       &residual->layout, res_arena, &inputs,
                                       /*copy_probe_strings=*/false));
-      if (stage) {
-        // Gather order fixes the integer-slot mapping. Only compact after
-        // every candidate has passed strict ON evaluation.
-        std::vector<uint32_t> selected;
-        const auto result =
-            SelectStageRows(ctx, inputs, residual->schema, *stage,
-                            residual->selection, residual->threshold, selected);
-        if (!result.HasValue()) return result.GetStatus();
-        for (auto src : selected) retain(src);
-      } else {
-        const auto keep_or =
-            std::get<BatchExpression::Bytecode>(residual->program)
-                .Evaluate(inputs, /*layout_matches=*/false);
-        if (!keep_or.HasValue()) return keep_or.GetStatus();
-        for (size_t src = 0; src < psel->size(); ++src)
-          if (relational_detail::Truthy(keep_or.Value().ValueAt(src)))
-            retain(src);
-      }
+      // Gather order fixes the integer-slot mapping. Only compact after
+      // every candidate has passed strict ON evaluation.
+      std::vector<uint32_t> selected;
+      const auto result =
+          SelectStageRows(ctx, inputs, residual->schema, *stage,
+                          residual->selection, residual->threshold, selected);
+      if (!result.HasValue()) return result.GetStatus();
+      for (auto src : selected) retain(src);
     }
     psel->resize(dst);
     bptrs_out->resize(dst);

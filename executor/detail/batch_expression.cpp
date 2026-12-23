@@ -20,55 +20,31 @@ BatchExpression::BatchExpression(const Expression& expression,
 
 BatchExpression::Binding BatchExpression::Bind(const Expression& expression,
                                                const Schema& schema,
-                                               std::optional<size_t> output,
-                                               bool allow_fallback) {
+                                               std::optional<size_t> output) {
   if (!expression || !BytecodeEnabled()) return {};
   LambLiteralFrame literals;
   if (auto item =
           LambProjectionStage::Match(output, expression, schema, &literals))
     return LambProjectionStage::Bound{std::move(*item), std::move(literals),
                                       std::nullopt};
-  if (!allow_fallback) return {};
-  using Context = BytecodeCompiler::Context;
-  if (auto bc = BytecodeCompiler::Compile(
-          expression, schema, output ? Context::kValue : Context::kFilter))
-    return Bytecode{std::make_shared<const BytecodeProgram>(std::move(*bc))};
   return {};
 }
 
 BatchExpression BatchExpression::CloneForWorker() const {
-  // Share immutable bytecode and the R4b row counter; each worker owns its
-  // own JIT handle.
+  // Share immutable stage metadata and the R4b row counter; each worker owns
+  // its own JIT handle.
   BatchExpression copy(predicate_);
   copy.rows_seen_ = rows_seen_;
   if (auto* stage = std::get_if<LambProjectionStage::Bound>(&code_))
     copy.code_.emplace<LambProjectionStage::Bound>(
         stage->stage, stage->literals, std::nullopt);
-  else if (auto* bc = std::get_if<Bytecode>(&code_))
-    copy.code_ = Bytecode{bc->program};
   return copy;
 }
 
 ValueType BatchExpression::ResultType() const {
   if (auto* stage = std::get_if<LambProjectionStage::Bound>(&code_))
     return stage->stage.program.code.back().type;
-  if (auto* bc = std::get_if<Bytecode>(&code_))
-    return bc->program->ResultType();
   return ValueType::kNull;
-}
-
-StatusOr<ColumnVector> BatchExpression::Bytecode::Evaluate(
-    const DataChunk& input, bool, size_t*) const {
-  return program->TryEvaluateBatch(input);
-}
-
-StatusOr<ColumnVector> BatchExpression::Bytecode::Evaluate(
-    const TileView& input, bool, size_t*) const {
-  // Temporary bridge until Phase 3 (3-J) retires BytecodeProgram.
-  DataChunk chunk;
-  RETURN_IF_FAIL(MaterializeTileToDataChunk(input, &chunk, nullptr,
-                                            /*populate_zone_maps=*/false));
-  return program->TryEvaluateBatch(chunk);
 }
 
 namespace {
@@ -152,36 +128,32 @@ void MaybePromoteStage(LambProjectionStage::Bound* stage, size_t rows,
 StatusOr<ColumnVector> BatchExpression::Evaluate(
     const DataChunk& input, const Schema& schema, size_t threshold,
     size_t early_threshold, size_t& jit_batches, JitCompileSink jit_sink) {
-  if (Empty()) return Status::kInvalidArgument;
-  if (std::holds_alternative<LambProjectionStage::Bound>(code_)) {
-    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
-    TileView tile;
-    RETURN_IF_FAIL(TileViewFromDataChunk(input, arena, &tile));
-    const bool allow_jit = !predicate_ || input.HasNamedLayout(schema);
-    if (allow_jit) {
-      return Evaluate(tile, schema, threshold, early_threshold, jit_batches,
-                      jit_sink);
-    }
-    // Preserve predicate named-layout guard on DataChunk callers without
-    // keeping a separate DataChunk Bound::Evaluate path.
-    auto* stage = std::get_if<LambProjectionStage::Bound>(&code_);
-    if (!rows_seen_) rows_seen_ = std::make_shared<std::atomic<size_t>>(0);
-    (void)R4bGate::ObserveRows(*rows_seen_, input.Size(), threshold,
-                               early_threshold, kDefaultVectorSize);
-    bool attempted = false;
-    LambProjectionStage::Bound interp{stage->stage, stage->literals,
-                                      std::nullopt};
-    return interp.Evaluate(tile, schema, &attempted, nullptr, {});
+  auto* stage = std::get_if<LambProjectionStage::Bound>(&code_);
+  if (!stage) return Status::kInvalidArgument;
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  RETURN_IF_FAIL(TileViewFromDataChunk(input, arena, &tile));
+  const bool allow_jit = !predicate_ || input.HasNamedLayout(schema);
+  if (allow_jit) {
+    return Evaluate(tile, schema, threshold, early_threshold, jit_batches,
+                    jit_sink);
   }
-  return std::get<Bytecode>(code_).Evaluate(input, false, &jit_batches);
+  // Preserve predicate named-layout guard on DataChunk callers without
+  // keeping a separate DataChunk Bound::Evaluate path.
+  if (!rows_seen_) rows_seen_ = std::make_shared<std::atomic<size_t>>(0);
+  (void)R4bGate::ObserveRows(*rows_seen_, input.Size(), threshold,
+                             early_threshold, kDefaultVectorSize);
+  bool attempted = false;
+  LambProjectionStage::Bound interp{stage->stage, stage->literals,
+                                    std::nullopt};
+  return interp.Evaluate(tile, schema, &attempted, nullptr, {});
 }
 
 StatusOr<ColumnVector> BatchExpression::Evaluate(
     const TileView& input, const Schema& schema, size_t threshold,
     size_t early_threshold, size_t& jit_batches, JitCompileSink jit_sink) {
-  if (Empty()) return Status::kInvalidArgument;
   auto* stage = std::get_if<LambProjectionStage::Bound>(&code_);
-  auto* bytecode = std::get_if<Bytecode>(&code_);
+  if (!stage) return Status::kInvalidArgument;
   if (!rows_seen_) rows_seen_ = std::make_shared<std::atomic<size_t>>(0);
   const bool reached =
       R4bGate::ObserveRows(*rows_seen_, input.Size(), threshold,
@@ -197,13 +169,10 @@ StatusOr<ColumnVector> BatchExpression::Evaluate(
                       std::vector<LambScalar::Input> views;
                       return BindStageInputs(input, item, views, decimals);
                     });
-  if (stage) {
-    bool attempted = false;
-    auto result = stage->Evaluate(input, schema, &attempted, nullptr, jit_sink);
-    if (attempted) ++jit_batches;
-    return result;
-  }
-  return bytecode->Evaluate(input, false, &jit_batches);
+  bool attempted = false;
+  auto result = stage->Evaluate(input, schema, &attempted, nullptr, jit_sink);
+  if (attempted) ++jit_batches;
+  return result;
 }
 
 }  // namespace tinylamb

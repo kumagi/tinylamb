@@ -1427,36 +1427,6 @@ bool TryFilterTypedTileSimple(
   return true;
 }
 
-void AppendTruthyIndices(const ColumnVector& col, size_t n,
-                         std::vector<uint32_t>* sel) {
-  sel->clear();
-  sel->reserve(n);
-  if (col.Type() == ValueType::kInt64 && !col.IsHeterogeneous() &&
-      col.IntegerData().size() == n) {
-    const int64_t* bits = col.IntegerData().data();
-    if (col.NullBitmap().empty()) {
-      for (size_t i = 0; i < n; ++i) {
-        if (bits[i] != 0) {
-          sel->push_back(static_cast<uint32_t>(i));
-        }
-      }
-    } else {
-      for (size_t i = 0; i < n; ++i) {
-        if (!col.IsNull(i) && bits[i] != 0) {
-          sel->push_back(static_cast<uint32_t>(i));
-        }
-      }
-    }
-    return;
-  }
-  for (size_t i = 0; i < n; ++i) {
-    const Value v = col.ValueAt(i);
-    if (!v.IsNull() && v.Truthy()) {
-      sel->push_back(static_cast<uint32_t>(i));
-    }
-  }
-}
-
 bool FinishParallelWorker(bool* finished, std::atomic<size_t>* count,
                           size_t total) noexcept {
   if (*finished) {
@@ -2362,14 +2332,10 @@ void ParallelTableScanSource::SetRowFilter(
       }
     }
     if (combined) {
-      auto binding = BatchExpression::Bind(combined, output_schema_,
-                                           std::nullopt, programs.complete);
+      auto binding =
+          BatchExpression::Bind(combined, output_schema_, std::nullopt);
       if (auto* stage = std::get_if<LambProjectionStage::Bound>(&binding)) {
-        row_filter_batch_.emplace<ScanPredicate>(std::move(*stage), *this);
-      } else if (auto* fallback =
-                     std::get_if<BatchExpression::Bytecode>(&binding)) {
-        row_filter_batch_.emplace<BatchExpression::Bytecode>(
-            std::move(*fallback));
+        row_filter_batch_.emplace(std::move(*stage), *this);
       }
     }
   }
@@ -2392,7 +2358,7 @@ void ParallelTableScanSource::ClearRowFilter() noexcept {
   }
   varchar_peek_compares_.clear();
   row_filter_conjuncts_.clear();
-  row_filter_batch_.emplace<std::monostate>();
+  row_filter_batch_.reset();
   row_filter_.reset();
   row_filter_programs_.reset();
 }
@@ -4262,7 +4228,8 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
     apply_int_runtime_filters();
     return Status::kSuccess;
   }
-  if (const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_)) {
+  if (row_filter_batch_.has_value()) {
+    const ScanPredicate* predicate = &*row_filter_batch_;
     if (TileHasLayout(tile, output_schema_)) {
       const StageProgram* sp = predicate->stage_program.ops.empty()
                                    ? nullptr
@@ -4278,19 +4245,6 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
         apply_int_runtime_filters();
         return Status::kSuccess;
       }
-    }
-  } else if (const auto* fallback =
-                 std::get_if<BatchExpression::Bytecode>(&row_filter_batch_);
-             fallback && tile.ColumnCount() == output_schema_.ColumnCount()) {
-    // Only ScanPredicate promotes across workers. The fallback stays immutable.
-    auto flags = fallback->Evaluate(tile, /*layout_matches=*/false);
-    RETURN_IF_FAIL(ctx->CheckCancelled());
-    if (!flags.HasValue() && BatchExpression::MustAbort(flags.GetStatus()))
-      return flags.GetStatus();
-    if (flags.HasValue()) {
-      AppendTruthyIndices(flags.Value(), n, &w->filter_sel);
-      apply_int_runtime_filters();
-      return Status::kSuccess;
     }
   }
   // Re-evaluate the original conjuncts in scan order. A false or NULL
@@ -4603,9 +4557,9 @@ Status ParallelTableScanSource::AppendLSTableBlockGather(
 
 std::span<const slot_t> ParallelTableScanSource::CompressedFilterColumns()
     const {
-  const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
-  if (!predicate || !predicate->slot_count) return {};
-  return std::span(predicate->slots).first(predicate->slot_count);
+  if (!row_filter_batch_ || !row_filter_batch_->slot_count) return {};
+  return std::span(row_filter_batch_->slots)
+      .first(row_filter_batch_->slot_count);
 }
 
 namespace {
@@ -4724,10 +4678,10 @@ struct RunBoundaries {
 StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
     PipelineContext* ctx, std::span<const LSTableColumnBlock* const> columns,
     uint32_t r0, size_t& take, std::vector<uint32_t>* out_sel) const {
-  const auto* predicate = std::get_if<ScanPredicate>(&row_filter_batch_);
-  if (!predicate || !take || take > UINT32_MAX - r0 || columns.empty() ||
-      columns.size() != predicate->slot_count)
+  if (!row_filter_batch_ || !take || take > UINT32_MAX - r0 ||
+      columns.empty() || columns.size() != row_filter_batch_->slot_count)
     return false;
+  const ScanPredicate* predicate = &*row_filter_batch_;
   std::array<PaxPackedView, kMaxJitCols> views{};
   std::array<JitPackedLayout, kMaxJitCols> layouts{};
   std::array<JitPackedInput, kMaxJitCols> inputs{};
@@ -9200,10 +9154,6 @@ BatchExpression::RowEvaluator::RowEvaluator(const BatchExpression* predicate)
         has_err_.resize(stage.program.code.size());
         errs_.resize(stage.program.code.size());
       }
-    } else if (auto* bc = std::get_if<Bytecode>(binding_)) {
-      for (const auto& inst : bc->program->Instructions())
-        if (inst.opcode == BytecodeOp::kLoadColumn)
-          required_width_ = std::max(required_width_, size_t{inst.operand} + 1);
     }
   }
 }
@@ -9221,22 +9171,6 @@ StatusOr<std::optional<bool>> BatchExpression::RowEvaluator::Match(
           return ScalarCell{.value = &value};
         }));
     return values_.back().Truthy();
-  }
-  if (auto* bc = std::get_if<Bytecode>(binding_)) {
-    if (!right) {
-      ASSIGN_OR_RETURN(Value, result, TryEvaluateRowAuto(*bc->program, left));
-      return result.Truthy();
-    }
-    Value value;
-    Status error;
-    switch (bc->program->TryEvaluateRowFast(left, &value, &error, right)) {
-      case BytecodeProgram::FastEval::kDone:
-        return value.Truthy();
-      case BytecodeProgram::FastEval::kError:
-        return error;
-      case BytecodeProgram::FastEval::kUnsupported:
-        break;
-    }
   }
   return std::nullopt;
 }
@@ -9261,11 +9195,6 @@ StatusOr<std::optional<bool>> BatchExpression::RowEvaluator::Match(
                             .tile_col = &right.Col(slot - left.ColumnCount())};
         }));
     return values_.back().Truthy();
-  }
-  if (std::holds_alternative<Bytecode>(*binding_)) {
-    const Row lr = left.RowAt(lhs);
-    const Row rr = right.RowAt(rhs);
-    return Match(lr, &rr);
   }
   return std::nullopt;
 }
@@ -11173,14 +11102,10 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
             continue;
           }
         }
-        auto* bc = std::get_if<BatchExpression::Bytecode>(&binding);
-        if (!bc) {
-          outputs.clear();
-          compiled->tile_stage.reset();
-          compiled->owned_tile_calls.clear();
-          break;
-        }
-        outputs.emplace_back(std::move(*bc));
+        outputs.clear();
+        compiled->tile_stage.reset();
+        compiled->owned_tile_calls.clear();
+        break;
       }
       // Route complete single- and multi-output scalar maps through
       // TryRunStage so single-frame projections also reach E2b
@@ -11350,18 +11275,13 @@ Status ProjectOp::ProcessTile(PipelineContext* ctx, const TileView& input,
     bool attempted = false;
     auto* stage = std::get_if<LambProjectionStage::Bound>(&guard);
     const JitCompileSink sink = ctx ? ctx->JitSink() : JitCompileSink{};
-    const JitInt64Kernels* guard_kernel = nullptr;
-    if (stage) {
-      const bool reached = R4bGate::ObserveRows(
-          compiled_->rows_seen, input.Size(), compiled_->threshold);
-      guard_kernel = ResolveBoundStageKernel(*stage, input, input_schema_,
-                                             compiled_->call_guard_jit, reached,
-                                             compiled_->threshold, sink);
-    }
-    auto left = stage ? stage->Evaluate(input, input_schema_, &attempted,
-                                        guard_kernel, sink)
-                      : std::get<BatchExpression::Bytecode>(guard).Evaluate(
-                            input, /*layout_matches=*/true);
+    const bool reached = R4bGate::ObserveRows(
+        compiled_->rows_seen, input.Size(), compiled_->threshold);
+    const JitInt64Kernels* guard_kernel = ResolveBoundStageKernel(
+        *stage, input, input_schema_, compiled_->call_guard_jit, reached,
+        compiled_->threshold, sink);
+    auto left =
+        stage->Evaluate(input, input_schema_, &attempted, guard_kernel, sink);
     if (attempted && ctx)
       ctx->lamb_project_jit_batches.fetch_add(1, std::memory_order_relaxed);
     // Guard failures must go through the original row order. No call has run
@@ -11697,14 +11617,6 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const TileView& input,
       }
       continue;
     }
-    // ProcessTile already checked the entire input layout.
-    const auto& fallback = std::get<BatchExpression::Bytecode>(binding);
-    ASSIGN_OR_RETURN(ColumnVector, col,
-                     fallback.Evaluate(input, /*layout_matches=*/true));
-    ASSIGN_OR_RETURN(
-        TileColumnView, tv_col,
-        TileColumnFromColumnVector(std::move(col), out_arena, &extra_pins));
-    cols[i] = tv_col;
   }
   if (compiled_->dag) {
     if (root_ids.empty()) {

@@ -8595,9 +8595,8 @@ TEST(PipelineP3bTest, FilterScalarAggEndToEndEmptyOverflowAndParallel) {
                           ConstantValueExp(Value(int64_t{5})));
   auto sum_arg = BinaryExpressionExp(ColumnValueExp("x"), BinaryOperation::kAdd,
                                      ColumnValueExp("y"));
-  ASSERT_TRUE(BytecodeCompiler::Compile(pred_expr, schema,
-                                        BytecodeCompiler::Context::kFilter));
-  ASSERT_TRUE(BytecodeCompiler::Compile(sum_arg, schema));
+  ASSERT_TRUE(LambProjectionStage::Match(std::nullopt, pred_expr, schema));
+  ASSERT_TRUE(LambProjectionStage::Match(0, sum_arg, schema));
   {
     const Schema out_schema(
         "out",
