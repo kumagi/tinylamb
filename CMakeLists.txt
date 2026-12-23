@@ -722,6 +722,7 @@ tinylamb_add_layer(tinylamb_executor
         plan/topn_plan.cpp
         plan/relation_rename_plan.cpp
         plan/implementation_rules.cpp
+        plan/join_ce.cpp
         plan/index_only_scan_plan.cpp
         plan/multi_index_covering_scan_plan.cpp
         plan/late_materialization_join_plan.cpp

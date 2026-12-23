@@ -9310,84 +9310,9 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
         is_pure_inner(is_pure_inner, right.group, 0)) {
       const bool want_ce = card_res.empty() && !any_null_safe &&
                            !static_cast<bool>(context.cardinality_oracle);
-      JoinCeOutcome outcome;
-      bool used_cache = false;
-      if (context.ce_cache != nullptr && mg.tag.empty()) {
-        std::lock_guard<std::mutex> lk(context.ce_cache->mu);
-        JoinCeCache& cc = *context.ce_cache;
-        bool covers = cc.primed && cc.memo_revision == memo.Revision() &&
-                      cc.rels.size() == cc.filter_versions.size() &&
-                      cc.rels.size() >= mg.relations.size() &&
-                      cc.want_lp == want_lp;
-        if (covers) {
-          for (const std::string& r : mg.relations) {
-            if (rg::find(cc.rels, r) == cc.rels.end()) {
-              covers = false;
-              break;
-            }
-          }
-        }
-        if (covers) {
-          for (size_t i = 0; i < cc.rels.size(); ++i) {
-            const GroupId sg = memo.FindGroup({cc.rels[i]});
-            if (sg == c::kInvalidGroup || sg >= memo.GroupCount() ||
-                memo.Get(sg).filter_version != cc.filter_versions[i]) {
-              covers = false;
-              break;
-            }
-          }
-        }
-        if (covers) {
-          outcome = plan_detail::EvalSnapshotCeAndLpLocked(&cc, mg.rel_bits,
-                                                           want_ce, want_lp);
-          used_cache = true;
-        }
-      }
-      if (!used_cache && context.ce_cache != nullptr && mg.tag.empty() &&
-          (want_ce || want_lp)) {
-        std::vector<std::string> refresh_rels;
-        std::vector<Expression> refresh_conjs;
-        bool can_refresh = false;
-        {
-          std::lock_guard<std::mutex> lk(context.ce_cache->mu);
-          if (context.ce_cache->primed &&
-              context.ce_cache->rels.size() >= mg.relations.size() &&
-              rg::all_of(mg.relations, [&](const std::string& r) {
-                return rg::find(context.ce_cache->rels, r) !=
-                       context.ce_cache->rels.end();
-              })) {
-            refresh_rels = context.ce_cache->rels;
-            refresh_conjs = context.ce_cache->primed_conjs;
-            can_refresh = true;
-          }
-        }
-        if (can_refresh &&
-            PrimeJoinCeCache(*context.ce_cache, memo, refresh_rels,
-                             refresh_conjs, context, want_lp)) {
-          outcome = EvalCachedJoinCeAndLpBound(*context.ce_cache, mg.rel_bits,
-                                               want_ce, want_lp);
-          used_cache = true;
-        }
-      }
-      if (!used_cache && (want_ce || want_lp)) {
-        JoinCeCache local;
-        local.memo_revision = memo.Revision();
-        local.rels = mg.relations;
-        local.want_lp = want_lp;
-        if (want_ce) {
-          local.ce_snap = plan_detail::BuildJoinCeSnapshot(
-              memo, mg.relations, lp_preds, context, nullptr);
-        }
-        if (want_lp) {
-          if (auto ls =
-                  BuildLpBoundSnapshot(memo, mg.relations, lp_preds, context)) {
-            local.lp_snap = std::make_shared<LpBoundSnapshot>(std::move(*ls));
-          }
-        }
-        local.primed = true;
-        outcome = plan_detail::EvalSnapshotCeAndLpLocked(&local, mg.rel_bits,
-                                                         want_ce, want_lp);
-      }
+      const JoinCeOutcome outcome = TryEvalCachedOrLocalJoinCeAndLpBound(
+          context.ce_cache, memo, mg.relations, lp_preds, mg.rel_bits,
+          mg.tag.empty(), want_ce, want_lp, context);
       if (want_ce && outcome.ce.source != JoinCeSource::kNone &&
           std::isfinite(outcome.ce.rows) && outcome.ce.rows >= 0.0) {
         out_rows = outcome.ce.rows;
@@ -9401,71 +9326,6 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
   return c::GroupCardinality{.rows = out_rows,
                              .filter_version = mg.filter_version,
                              .overridden = false};
-}
-
-std::shared_ptr<JoinCeCache> MakeJoinCeCache() {
-  return std::make_shared<JoinCeCache>();
-}
-
-bool PrimeJoinCeCache(JoinCeCache& cache, const cascades::Memo& memo,
-                      const std::vector<std::string>& rels,
-                      const std::vector<Expression>& conj_exprs,
-                      const cascades::RuleContext& context, bool want_lp) {
-  if (rels.size() < 2 || rels.size() > stats::kMaxLpQueryRels) {
-    return false;
-  }
-  std::lock_guard<std::mutex> lk(cache.mu);
-  std::vector<uint64_t> fvs;
-  fvs.reserve(rels.size());
-  for (const std::string& r : rels) {
-    if (!memo.ContainsRelation({r})) {
-      return false;
-    }
-    const GroupId sg = memo.FindGroup({r});
-    if (sg == c::kInvalidGroup || sg >= memo.GroupCount()) {
-      return false;
-    }
-    fvs.push_back(memo.Get(sg).filter_version);
-  }
-  if (cache.primed && cache.memo_revision == memo.Revision() &&
-      cache.rels == rels && cache.filter_versions == fvs &&
-      cache.want_lp == want_lp &&
-      cache.primed_conjs.size() == conj_exprs.size()) {
-    return cache.ce_snap != nullptr || cache.lp_snap != nullptr;
-  }
-  cache.memo_revision = memo.Revision();
-  cache.rels = rels;
-  cache.primed_conjs = conj_exprs;
-  cache.filter_versions = std::move(fvs);
-  cache.want_lp = want_lp;
-  cache.lp_cache.clear();
-  cache.ce_cache.clear();
-  cache.ce_snap = plan_detail::BuildJoinCeSnapshot(memo, rels, conj_exprs,
-                                                   context, nullptr);
-  if (want_lp) {
-    if (auto ls = BuildLpBoundSnapshot(memo, rels, conj_exprs, context)) {
-      cache.lp_snap = std::make_shared<LpBoundSnapshot>(std::move(*ls));
-    } else {
-      cache.lp_snap.reset();
-    }
-    ++cache.lp_build_count;
-  } else {
-    cache.lp_snap.reset();
-  }
-  cache.primed = true;
-  return (cache.ce_snap != nullptr && !cache.ce_snap->eqs.empty()) ||
-         (cache.lp_snap != nullptr && !cache.lp_snap->eqs.empty());
-}
-
-JoinCeOutcome EvalCachedJoinCeAndLpBound(JoinCeCache& cache,
-                                         const plan_ir::RelBitSet& subset_bits,
-                                         bool want_ce, bool want_lp) {
-  std::lock_guard<std::mutex> lk(cache.mu);
-  if (!cache.primed) {
-    return {};
-  }
-  return plan_detail::EvalSnapshotCeAndLpLocked(&cache, subset_bits, want_ce,
-                                                want_lp);
 }
 
 std::optional<LpBoundSnapshot> BuildLpBoundSnapshot(
