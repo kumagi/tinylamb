@@ -406,6 +406,19 @@ TEST(BandJoinTest, IeJoinPlanRuleHandlesTwoAttrBandResidualAndRejectsUnsafe) {
                           ColumnValueExp(ColumnName("r", "s2"))));
   EXPECT_TRUE(apply_rule(pred_uns, lp, up).empty());
 
+  // INNER join with a 3rd conjunct over the 2-conjunct band shape still yields
+  // IEJoin.
+  const Expression pred_band_3conj = BinaryExpressionExp(
+      pred_band, BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("l", "v")),
+                          BinaryOperation::kGreaterThan,
+                          ColumnValueExp(ColumnName("r", "w"))));
+  const auto alts_band_3 = apply_rule(pred_band_3conj, lp, rp);
+  ASSERT_EQ(alts_band_3.size(), 1U);
+  const auto ie3 = std::dynamic_pointer_cast<BandJoinPlan>(alts_band_3[0].plan);
+  ASSERT_NE(ie3, nullptr);
+  EXPECT_TRUE(ie3->IsIeJoin());
+
   // Non-INNER join with a third conjunct must not produce IEJoin.
   {
     cascades::Memo memo;

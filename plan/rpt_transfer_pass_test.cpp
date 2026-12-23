@@ -1761,8 +1761,8 @@ TEST_F(RptTransferPassTest, MergeJoinEmitsStandaloneTransferAndGuardsOrder) {
       JoinKind::kInner);
   EXPECT_TRUE(ExtractRptForwardPlan(ImportHigh(throwing_mj)).empty());
 
-  // Negative: kOrder with offset > 0 blocks RPT targeting dim's leaf and
-  // preserves exact rows vs RPT-off.
+  // Negative: LimitPlan(max, 3) over SortPlan blocks RPT targeting dim's leaf
+  // and preserves exact rows vs RPT-off.
   Plan d1_off3 = std::make_shared<LimitPlan>(
       sorted_d1, /*limit=*/std::numeric_limits<size_t>::max(), /*offset=*/3);
   Plan offset_join = std::make_shared<ProductPlan>(
@@ -1773,6 +1773,36 @@ TEST_F(RptTransferPassTest, MergeJoinEmitsStandaloneTransferAndGuardsOrder) {
       ExtractRptForwardPlan(ImportHigh(offset_join));
   for (const auto& e : offset_rpt.edges) {
     EXPECT_NE(e.dst_leaf, d1_scan->ResourceId());
+  }
+
+  // Directly exercise the HighOp::kOrder{offset=3} guard (independent of
+  // whether LimitPlan imports as kSlice over kOrder).
+  {
+    LambOp order_off3;
+    order_off3.op = HighOp::kOrder;
+    order_off3.schema = d1_scan->GetSchema();
+    order_off3.attrs =
+        LambOrdering{.keys = {HighOrderKey{
+                         .expression = ColumnValueExp(ColumnName("d1", "k")),
+                         .ascending = true,
+                         .nulls_first = true,
+                         .collation = Collation::kBinary}},
+                     .offset = 3};
+    Plan d1_bound_off3 = BindHighInput(d1_scan, {std::move(order_off3)});
+    Plan direct_off_mj = std::make_shared<MergeJoinPlan>(
+        sorted_fact, std::vector<ColumnName>{ColumnName("fact", "d1_k")},
+        d1_bound_off3, std::vector<ColumnName>{ColumnName("d1", "k")},
+        JoinKind::kInner);
+    const HighProgram direct_off_high = ImportHigh(direct_off_mj);
+    bool saw_order_off3 = false;
+    for (const LambOp& op : direct_off_high.Instructions()) {
+      if (op.op == HighOp::kOrder && op.Ordering() != nullptr &&
+          op.Ordering()->offset == 3U) {
+        saw_order_off3 = true;
+      }
+    }
+    EXPECT_TRUE(saw_order_off3);
+    EXPECT_TRUE(ExtractRptForwardPlan(direct_off_high).empty());
   }
 
   auto run_plan = [&](const Plan& plan, bool disable_rpt,
