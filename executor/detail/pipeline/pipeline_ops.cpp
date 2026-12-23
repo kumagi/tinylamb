@@ -3102,6 +3102,10 @@ struct ParallelTableScanSource::ScanTileWriter {
     uint64_t dict_id{0};
     uint64_t dict_gen{0};
     bool dict_ordered{false};
+    int64_t* rle_vals{nullptr};
+    uint32_t* rle_ends{nullptr};
+    uint32_t rle_count{0};
+    uint64_t rle_run_id{0};
   };
 
   void Init(TileArena& arena, const Schema& schema, uint32_t cap,
@@ -3167,6 +3171,20 @@ struct ParallelTableScanSource::ScanTileWriter {
       c.dict_null_bm = nullptr;
       c.dict_slices = nullptr;
       c.dict_size = 0;
+    } else if (c.rle_count > 0) {
+      int64_t* dst = w.DataAs<int64_t>();
+      uint32_t prev = 0;
+      for (uint32_t i = 0; i < c.rle_count; ++i) {
+        const uint32_t end = std::min(c.rle_ends[i], rows_);
+        if (end > prev) {
+          std::fill(dst + prev, dst + end, c.rle_vals[i]);
+          prev = end;
+        }
+      }
+      c.rle_vals = nullptr;
+      c.rle_ends = nullptr;
+      c.rle_count = 0;
+      c.rle_run_id = 0;
     } else if (rows_ > 0) {
       tile_detail::SetNullBitRange(w.NullBitmap(), 0, rows_);
       if (c.phys_type.kind == PhysTypeKind::kI64 ||
@@ -3204,6 +3222,9 @@ struct ParallelTableScanSource::ScanTileWriter {
     }
     Col& c = cols_[dc];
     const auto n = static_cast<uint32_t>(count);
+    if (c.rle_count > 0) {
+      RETURN_IF_FAIL(EnsureWriter(c));
+    }
     if (c.dict != nullptr) {
       if (c.dict_null_bm == nullptr) {
         ASSIGN_OR_RETURN(uint64_t*, bm,
@@ -3256,6 +3277,75 @@ struct ParallelTableScanSource::ScanTileWriter {
       RETURN_IF_FAIL(EnsureZone(c));
       UpdateIntZoneMap(c.zone, c.type, is_unsigned || c.is_unsigned, values,
                        nulls, count);
+    }
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] Status AppendRleInts(size_t dc, const int64_t* run_vals,
+                                     const uint32_t* run_lens, size_t run_count,
+                                     size_t total_rows, uint64_t run_id) {
+    if (total_rows == 0 || run_count == 0) {
+      return Status::kSuccess;
+    }
+    Col& c = cols_[dc];
+    if (!c.writer.Active() && (c.rle_count > 0 || rows_ == 0) &&
+        !c.is_unsigned && !c.is_bool &&
+        static_cast<size_t>(c.rle_count) + run_count <= cap_) {
+      if (c.rle_vals == nullptr) {
+        ASSIGN_OR_RETURN(int64_t*, vals,
+                         arena_->AllocTypedPadded<int64_t>(cap_, false));
+        ASSIGN_OR_RETURN(uint32_t*, ends,
+                         arena_->AllocTypedPadded<uint32_t>(cap_, false));
+        c.rle_vals = vals;
+        c.rle_ends = ends;
+      }
+      uint32_t acc = rows_;
+      int64_t mn = run_vals[0];
+      int64_t mx = run_vals[0];
+      for (size_t i = 0; i < run_count; ++i) {
+        acc += run_lens[i];
+        mn = std::min(mn, run_vals[i]);
+        mx = std::max(mx, run_vals[i]);
+        if (c.rle_count > 0 && c.rle_vals[c.rle_count - 1] == run_vals[i]) {
+          c.rle_ends[c.rle_count - 1] = acc;
+        } else {
+          c.rle_vals[c.rle_count] = run_vals[i];
+          c.rle_ends[c.rle_count] = acc;
+          ++c.rle_count;
+        }
+      }
+      if (acc != rows_ + static_cast<uint32_t>(total_rows)) {
+        return Status::kCorrupt;
+      }
+      c.rle_run_id = c.rle_run_id == 0 ? run_id : NextTileDictId();
+      if (c.want_zone) {
+        RETURN_IF_FAIL(EnsureZone(c));
+        if (c.type == ValueType::kDate) {
+          c.zone->AddDateRange(mn, mx, total_rows);
+        } else {
+          c.zone->AddIntRange(mn, mx, total_rows);
+        }
+      }
+      return Status::kSuccess;
+    }
+    RETURN_IF_FAIL(EnsureWriter(c));
+    int64_t* dst = c.writer.DataAs<int64_t>() + rows_;
+    size_t pos = 0;
+    int64_t mn = run_vals[0];
+    int64_t mx = run_vals[0];
+    for (size_t i = 0; i < run_count; ++i) {
+      std::fill(dst + pos, dst + pos + run_lens[i], run_vals[i]);
+      pos += run_lens[i];
+      mn = std::min(mn, run_vals[i]);
+      mx = std::max(mx, run_vals[i]);
+    }
+    if (c.want_zone) {
+      RETURN_IF_FAIL(EnsureZone(c));
+      if (c.type == ValueType::kDate) {
+        c.zone->AddDateRange(mn, mx, total_rows);
+      } else {
+        c.zone->AddIntRange(mn, mx, total_rows);
+      }
     }
     return Status::kSuccess;
   }
@@ -3556,6 +3646,30 @@ struct ParallelTableScanSource::ScanTileWriter {
             .ordered = c.dict_ordered,
             .dict_id = c.dict_id,
             .gen = c.dict_gen,
+        };
+        out_cols.push_back(cv);
+      } else if (c.rle_count > 0) {
+        TileColumnView cv;
+        cv.data = c.rle_vals;
+        cv.null_bm = nullptr;
+        cv.phys_rows = rows_;
+        cv.null_count = 0;
+        cv.logical_type = c.type;
+        cv.phys_type = c.phys_type;
+        cv.encoding = TileEncoding::kRle;
+        cv.collation = c.collation;
+        cv.is_bool = c.is_bool;
+        cv.repr = ReprFacts{
+            .alias_set = ReprFacts::kUnknownAliasSet,
+            .alignment = static_cast<uint32_t>(kTileAlignBytes),
+            .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+            .slice_zero_padded = true,
+        };
+        cv.meta.rle = TileRleMeta{
+            .run_ends = c.rle_ends,
+            .run_null_bm = nullptr,
+            .run_count = c.rle_count,
+            .run_id = c.rle_run_id,
         };
         out_cols.push_back(cv);
       } else if (!c.writer.Active()) {
@@ -4308,6 +4422,57 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
       }
       RETURN_IF_FAIL(dst->AppendDoubles(dc, doubles.data(), null_ptr, count));
     } else {
+      if constexpr (!IsGather) {
+        if (null_ptr == nullptr && !cb.is_unsigned &&
+            !cb.pax_native_bytes.empty() &&
+            cb.pax_scheme == PaxChunk::Scheme::kRle &&
+            (col_type == ValueType::kInt64 || col_type == ValueType::kDate ||
+             col_type == ValueType::kTime)) {
+          if (auto pv = FindPaxPackedView(cb.pax_native_bytes, r0);
+              pv.has_value() && !pv->runs.empty() && r0 >= pv->start_row &&
+              (pv->row_count - (r0 - pv->start_row)) >= count) {
+            const uint32_t off = r0 - pv->start_row;
+            const uint32_t end_off = off + static_cast<uint32_t>(count);
+            std::array<int64_t, kDefaultVectorSize / 4> rvals{};
+            std::array<uint32_t, kDefaultVectorSize / 4> rlens{};
+            size_t rcnt = 0;
+            uint32_t pos = 0;
+            bool rle_ok = true;
+            while (pos < end_off) {
+              int64_t rv = 0;
+              uint32_t rlen = 0;
+              if (!pv->NextRun(&rv, &rlen) || rlen == 0 ||
+                  rlen > pv->row_count - pos) {
+                rle_ok = false;
+                break;
+              }
+              const uint32_t r_end = pos + rlen;
+              if (r_end > off) {
+                const uint32_t ov_b = std::max(pos, off);
+                const uint32_t ov_e = std::min(r_end, end_off);
+                const uint32_t ov_len = ov_e - ov_b;
+                if (rcnt > 0 && rvals[rcnt - 1] == rv) {
+                  rlens[rcnt - 1] += ov_len;
+                } else if (rcnt < rvals.size() && (rcnt + 1) * 4 <= count) {
+                  rvals[rcnt] = rv;
+                  rlens[rcnt] = ov_len;
+                  ++rcnt;
+                } else {
+                  rle_ok = false;
+                  break;
+                }
+              }
+              pos = r_end;
+            }
+            if (rle_ok && rcnt > 0) {
+              const uint64_t run_id = NextTileDictId();
+              RETURN_IF_FAIL(dst->AppendRleInts(dc, rvals.data(), rlens.data(),
+                                                rcnt, count, run_id));
+              continue;
+            }
+          }
+        }
+      }
       const bool has_for_storage =
           cb.dict == nullptr &&
           ((cb.for_width == 0 && cb.has_min_max && cb.min_int == cb.max_int &&
@@ -4560,8 +4725,9 @@ StatusOr<bool> ParallelTableScanSource::TryFilterPackedColumns(
         table_->GetSchema().GetColumn(predicate->slots[i]).GetCollation();
     const CodecPredPlan pred_plan =
         CanPushCodecPredicate(codec_descs[i], req_coll);
-    if (codec_descs[i].canonical_repr != CanonicalRepr::kFlat &&
-        !pred_plan.can_push) {
+    if ((codec_descs[i].canonical_repr != CanonicalRepr::kFlat &&
+         !pred_plan.can_push) ||
+        pred_plan.empty_only || pred_plan.requires_exception_patches) {
       return false;
     }
     run_level[i] = pred_plan.run_level;
@@ -4931,6 +5097,15 @@ template <typename Fn>
   }
   const auto pax_op = ToPaxPredOp(op);
   if (!pax_op.has_value()) return false;
+  const CodecDesc desc = BindPaxCodecDesc(PaxChunk::Scheme::kAlp, cb.type,
+                                          BlockVisibility::kBitmask,
+                                          /*is_unsigned=*/false, cb.has_null);
+  const CodecPredPlan pred_plan = CanPushCodecPredicate(
+      desc, /*required_collation=*/0, /*is_empty_check=*/false,
+      /*has_exception_patch_path=*/true);
+  if (!pred_plan.can_push || !pred_plan.requires_exception_patches) {
+    return false;
+  }
   std::vector<uint8_t> sub_match;
   return ForEachPaxSubRegion(cb, r0, take, [&](const PaxSubRegionSlice& sub) {
     if (sub.scheme != PaxChunk::Scheme::kAlp) return false;
@@ -4953,6 +5128,15 @@ template <typename Fn>
                                             uint8_t* out_mask) {
   if (take > kDefaultVectorSize ||
       (cb.pax_native == nullptr && cb.pax_native_bytes.empty())) {
+    return false;
+  }
+  const CodecDesc desc = BindPaxCodecDesc(
+      PaxChunk::Scheme::kFsst, ValueType::kVarChar, BlockVisibility::kBitmask,
+      /*is_unsigned=*/false, cb.has_null);
+  const CodecPredPlan pred_plan = CanPushCodecPredicate(
+      desc, /*required_collation=*/0, /*is_empty_check=*/true,
+      /*has_exception_patch_path=*/false);
+  if (!pred_plan.can_push || !pred_plan.empty_only) {
     return false;
   }
   std::vector<uint8_t> sub_empty;

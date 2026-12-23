@@ -6033,5 +6033,266 @@ TEST(PipelineP3aTest, SelfJoinCompactTlcsFiresDirectDictCodeCompare) {
   }
 }
 
+TEST(PipelineP3aTest,
+     PaxRleScanEmitsTileRleWithRunIdAndOocGroupAggConsumesRuns) {
+  ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", "RLE");
+  ScopedEnvVar mapping("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "16777216");
+  const std::string db_name = "c3_rle_runid_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() {
+    if (db != nullptr) db->DeleteAll();
+  });
+  const Schema schema(
+      "rle_t", {Column("x", ValueType::kInt64), Column("d", ValueType::kDate)});
+  constexpr int64_t kRows = 1024;
+  int64_t expected_sum = 0;
+  int64_t expected_min = std::numeric_limits<int64_t>::max();
+  int64_t expected_max = std::numeric_limits<int64_t>::min();
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      const int64_t v = (i / 128) * 100 - 200;
+      const int64_t dt = 18000 + (i / 256);
+      ASSERT_SUCCESS(
+          table.Insert(tx.txn_, Row({Value(v), Value::DateFromDays(dt)}))
+              .GetStatus());
+      expected_sum += v;
+      expected_min = std::min(expected_min, v);
+      expected_max = std::max(expected_max, v);
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "rle_t"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+  db.reset();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(db_name));
+  db = std::move(reopened);
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(reader, "rle_t"));
+  PipelineContext ctx(&reader, QueryMemoryGrant{});
+  ParallelTableScanSource scan(&table, schema);
+  ASSERT_SUCCESS(scan.Open(&ctx));
+
+  const Schema out_sc(
+      "out", {Column("cnt", ValueType::kInt64), Column("s", ValueType::kInt64),
+              Column("mn", ValueType::kInt64), Column("mx", ValueType::kInt64),
+              Column("dmx", ValueType::kDate)});
+  auto cnt_e =
+      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("x"));
+  auto sum_e =
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"));
+  auto min_e =
+      AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("x"));
+  auto max_e =
+      AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("x"));
+  auto dmax_e =
+      AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("d"));
+  OocGroupAggSink agg(
+      schema, {},
+      {&cnt_e->AsAggregateExpression(), &sum_e->AsAggregateExpression(),
+       &min_e->AsAggregateExpression(), &max_e->AsAggregateExpression(),
+       &dmax_e->AsAggregateExpression()},
+      out_sc);
+  ASSERT_SUCCESS(agg.Init(&ctx, 1));
+
+  TileArena arena = MakePipelineWireArena();
+  TileView tile;
+  bool saw_rle_with_run_id = false;
+  while (true) {
+    arena.Reset();
+    tile.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextTile(&ctx, arena, &tile, 512));
+    if (!more) break;
+    if (tile.Col(0).encoding == TileEncoding::kRle) {
+      EXPECT_NE(tile.Col(0).meta.rle.run_id, 0U);
+      EXPECT_LE(tile.Col(0).meta.rle.run_count, 8U);
+      saw_rle_with_run_id = true;
+    }
+    ASSERT_SUCCESS(agg.ConsumeTile(&ctx, 0, tile));
+  }
+  ASSERT_SUCCESS(agg.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                        agg.Finalize(&ctx));
+  ASSERT_SUCCESS(out_src->Open(&ctx));
+  DataChunk batch;
+  ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*out_src, &ctx, &batch, 8));
+  ASSERT_SUCCESS(reader.Abort());
+
+  EXPECT_TRUE(saw_rle_with_run_id);
+  ASSERT_TRUE(got);
+  ASSERT_EQ(batch.Size(), 1U);
+  const Row res = batch.RowAt(0);
+  EXPECT_EQ(res[0], Value(kRows));
+  EXPECT_EQ(res[1], Value(expected_sum));
+  EXPECT_EQ(res[2], Value(expected_min));
+  EXPECT_EQ(res[3], Value(expected_max));
+  EXPECT_EQ(res[4], Value::DateFromDays(18003));
+}
+
+TEST(PipelineP3aTest,
+     RleRunIdDistinctAcrossSlicesAndCacheValidatesNullBitmapAndPhysRows) {
+  ScopedEnvVar encoding("TINYLAMB_FORCE_SCHEME", "RLE");
+  ScopedEnvVar mapping("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "16777216");
+  const std::string db_name = "c3_rle_slices_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() {
+    if (db != nullptr) db->DeleteAll();
+  });
+  const Schema schema("rle_s", {Column("x", ValueType::kInt64)});
+  // Two 1024-row slices with identical run_count==2 but distinct run lengths:
+  // [0, 1024): 100x(10) + 924x(20)
+  // [1024, 2048): 900x(10) + 124x(20)
+  constexpr int64_t kRows = 2048;
+  int64_t expected_sum = 0;
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      const int64_t v =
+          (i < 100 || (i >= 1024 && i < 1924)) ? int64_t{10} : int64_t{20};
+      expected_sum += v;
+      ASSERT_SUCCESS(table.Insert(tx.txn_, Row({Value(v)})).GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "rle_s"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+  db.reset();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(db_name));
+  db = std::move(reopened);
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(reader, "rle_s"));
+  PipelineContext ctx(&reader, QueryMemoryGrant{});
+  ParallelTableScanSource scan(&table, schema);
+  ASSERT_SUCCESS(scan.Open(&ctx));
+  const Schema out_schema("out", {Column("cnt", ValueType::kInt64),
+                                  Column("s", ValueType::kInt64)});
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kCount,
+                             ColumnValueExp(ColumnName("rle_s", "x"))),
+      AggregateExpressionExp(AggregationType::kSum,
+                             ColumnValueExp(ColumnName("rle_s", "x")))};
+  OocGroupAggSink agg(schema, {}, aggs, out_schema);
+  ASSERT_SUCCESS(agg.Init(&ctx, 1));
+  TileArena arena = MakePipelineWireArena();
+  TileView tile;
+  std::vector<uint64_t> run_ids;
+  while (true) {
+    arena.Reset();
+    tile.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextTile(&ctx, arena, &tile, 1024));
+    if (!more) break;
+    if (tile.Col(0).encoding == TileEncoding::kRle) {
+      EXPECT_NE(tile.Col(0).meta.rle.run_id, 0U);
+      run_ids.push_back(tile.Col(0).meta.rle.run_id);
+    }
+    ASSERT_SUCCESS(agg.ConsumeTile(&ctx, 0, tile));
+  }
+  ASSERT_SUCCESS(agg.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                        agg.Finalize(&ctx));
+  ASSERT_SUCCESS(out_src->Open(&ctx));
+  DataChunk batch;
+  ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*out_src, &ctx, &batch, 8));
+
+  ASSERT_GE(run_ids.size(), 2U);
+  for (size_t i = 0; i < run_ids.size(); ++i) {
+    for (size_t j = i + 1; j < run_ids.size(); ++j) {
+      EXPECT_NE(run_ids[i], run_ids[j]);
+    }
+  }
+  ASSERT_TRUE(got);
+  ASSERT_EQ(batch.Size(), 1U);
+  EXPECT_EQ(batch.RowAt(0)[0], Value(kRows));
+  EXPECT_EQ(batch.RowAt(0)[1], Value(expected_sum));
+
+  // Direct cache-key validation: two hand-crafted RLE tiles sharing the SAME
+  // run_id, run_count, and even the same run_null_bm pointer address, but
+  // differing in run_null_bm contents / phys_rows must never reuse stale lens
+  // or non_null_rows.
+  OocGroupAggSink null_agg(schema, {}, aggs, out_schema);
+  ASSERT_SUCCESS(null_agg.Init(&ctx, 1));
+  alignas(64) std::array<int64_t, 2> vals1{10, 20};
+  alignas(64) std::array<uint32_t, 2> ends1{3, 10};
+  alignas(64) std::array<uint64_t, 1> run_null_bm{0ULL};
+  alignas(64) std::array<uint64_t, 1> row_null_bm{0ULL};
+  auto make_rle_tile = [&](uint32_t phys_rows, const uint32_t* ends_ptr,
+                           const uint64_t* run_null_ptr) -> TileView {
+    uint32_t null_rows = 0;
+    row_null_bm[0] = 0ULL;
+    if (run_null_ptr != nullptr) {
+      uint32_t prev = 0;
+      for (uint32_t r = 0; r < 2; ++r) {
+        if (((run_null_ptr[0] >> r) & 1ULL) != 0ULL) {
+          for (uint32_t row = prev; row < ends_ptr[r]; ++row) {
+            row_null_bm[0] |= (uint64_t{1} << row);
+          }
+          null_rows += ends_ptr[r] - prev;
+        }
+        prev = ends_ptr[r];
+      }
+    }
+    TileColumnView cv;
+    cv.data = vals1.data();
+    cv.null_bm = null_rows > 0 ? row_null_bm.data() : nullptr;
+    cv.phys_rows = phys_rows;
+    cv.null_count = null_rows;
+    cv.logical_type = ValueType::kInt64;
+    cv.phys_type = PhysType::FromLogical(ValueType::kInt64, false);
+    cv.encoding = TileEncoding::kRle;
+    cv.repr = {.alias_set = ReprFacts::kUnknownAliasSet,
+               .alignment = 64,
+               .tail_padding_bytes = 0,
+               .slice_zero_padded = false};
+    cv.meta.rle = {.run_ends = ends_ptr,
+                   .run_null_bm = null_rows > 0 ? run_null_ptr : nullptr,
+                   .run_count = 2,
+                   .run_id = 99999ULL};
+    TileView tv;
+    tv.SetColumns(phys_rows, {cv});
+    EXPECT_TRUE(tv.Valid());
+    return tv;
+  };
+  // Tile 1: 10 rows, run 0 (3x10), run 1 (7x20) -> count=10, sum=170.
+  ASSERT_SUCCESS(
+      null_agg.ConsumeTile(&ctx, 0, make_rle_tile(10, ends1.data(), nullptr)));
+  // Tile 2: same run_id=99999, same ends1, run 1 now NULL -> count+=3, sum+=30.
+  run_null_bm[0] = uint64_t{1} << 1U;
+  ASSERT_SUCCESS(null_agg.ConsumeTile(
+      &ctx, 0, make_rle_tile(10, ends1.data(), run_null_bm.data())));
+  // Tile 3: same run_id=99999, same run_null_bm pointer mutated to run 0 NULL,
+  // different phys_rows=12 (ends={5, 12}) -> count+=7, sum+=140.
+  ends1 = {5, 12};
+  run_null_bm[0] = uint64_t{1} << 0U;
+  ASSERT_SUCCESS(null_agg.ConsumeTile(
+      &ctx, 0, make_rle_tile(12, ends1.data(), run_null_bm.data())));
+  ASSERT_SUCCESS(null_agg.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, null_out,
+                        null_agg.Finalize(&ctx));
+  ASSERT_SUCCESS(null_out->Open(&ctx));
+  DataChunk null_batch;
+  ASSIGN_OR_ASSERT_FAIL(bool, got_null,
+                        TestNextChunk(*null_out, &ctx, &null_batch, 8));
+  ASSERT_SUCCESS(reader.Abort());
+
+  ASSERT_TRUE(got_null);
+  ASSERT_EQ(null_batch.Size(), 1U);
+  EXPECT_EQ(null_batch.RowAt(0)[0], Value(int64_t{10 + 3 + 7}));
+  EXPECT_EQ(null_batch.RowAt(0)[1], Value(int64_t{170 + 30 + 140}));
+}
+
 }  // namespace
 }  // namespace tinylamb

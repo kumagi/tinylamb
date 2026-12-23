@@ -1313,10 +1313,162 @@ StatusOr<bool> TryBulkAccumulateColumn(
   }
 }
 
+struct RleRunLenCache {
+  uint64_t run_id{0};
+  uint32_t run_count{0};
+  uint32_t phys_rows{0};
+  const uint32_t* run_ends{nullptr};
+  const uint64_t* run_null_bm{nullptr};
+  uint64_t run_null_hash{0};
+  uint64_t non_null_rows{0};
+  std::vector<uint32_t> lens;
+};
+
+[[nodiscard]] uint64_t HashRunNullBitmap(const uint64_t* nbm,
+                                         uint32_t rcnt) noexcept {
+  if (nbm == nullptr || rcnt == 0) {
+    return 0;
+  }
+  const size_t words = TileNullWords(rcnt);
+  return HashBytes64(std::string_view(reinterpret_cast<const char*>(nbm),
+                                      words * sizeof(uint64_t)));
+}
+
+StatusOr<bool> TryBulkAccumulateUngroupedRleInt(const AggregateExpression* agg,
+                                                AggAcc* state,
+                                                const TileColumnView& col,
+                                                RleRunLenCache* rle_cache) {
+  if (col.encoding != TileEncoding::kRle || col.meta.rle.run_count == 0 ||
+      col.meta.rle.run_ends == nullptr ||
+      col.phys_type.kind != PhysTypeKind::kI64 ||
+      !IsIntLikeType(col.logical_type) || col.IsUnsigned()) {
+    return false;
+  }
+  const AT agg_type = agg->GetType();
+  if (agg_type != AT::kCount && agg_type != AT::kSum && agg_type != AT::kAvg &&
+      agg_type != AT::kMin && agg_type != AT::kMax) {
+    return false;
+  }
+  if (agg_type != AT::kCount && col.data == nullptr) {
+    return false;
+  }
+  if ((agg_type == AT::kSum || agg_type == AT::kAvg) &&
+      (col.logical_type != VT::kInt64 || state->sum_is_uint64 ||
+       (agg_type == AT::kSum && state->total_is_double) ||
+       state->total_is_numeric)) {
+    return false;
+  }
+  const uint32_t rcnt = col.meta.rle.run_count;
+  const uint64_t rid = col.meta.rle.run_id;
+  const uint32_t* ends = col.meta.rle.run_ends;
+  const uint64_t* nbm = col.meta.rle.run_null_bm;
+  const uint64_t null_hash = HashRunNullBitmap(nbm, rcnt);
+  const bool cache_hit =
+      rle_cache != nullptr && rid != 0 && rle_cache->run_id == rid &&
+      rle_cache->run_count == rcnt && rle_cache->phys_rows == col.phys_rows &&
+      rle_cache->run_ends == ends && rle_cache->run_null_bm == nbm &&
+      rle_cache->run_null_hash == null_hash && rle_cache->lens.size() == rcnt;
+  std::vector<uint32_t> local_lens;
+  std::vector<uint32_t>* lens = &local_lens;
+  uint64_t non_null_rows = 0;
+  if (cache_hit) {
+    lens = &rle_cache->lens;
+    non_null_rows = rle_cache->non_null_rows;
+  } else {
+    if (rle_cache != nullptr && rid != 0) {
+      lens = &rle_cache->lens;
+    }
+    if (!RunAllocSafe([&]() { lens->resize(rcnt); },
+                      "rle run-len cache alloc failed")
+             .ok()) {
+      if (rle_cache != nullptr && lens == &rle_cache->lens) {
+        rle_cache->run_id = 0;
+      }
+      return false;
+    }
+    uint32_t prev = 0;
+    for (uint32_t i = 0; i < rcnt; ++i) {
+      const uint32_t e = ends[i];
+      if (e <= prev || e > col.phys_rows) {
+        if (rle_cache != nullptr && lens == &rle_cache->lens) {
+          rle_cache->run_id = 0;
+        }
+        return Status::kCorrupt;
+      }
+      const uint32_t len = (nbm != nullptr && tile_detail::TestNullBit(nbm, i))
+                               ? 0U
+                               : (e - prev);
+      (*lens)[i] = len;
+      non_null_rows += len;
+      prev = e;
+    }
+    if (prev != col.phys_rows) {
+      if (rle_cache != nullptr && lens == &rle_cache->lens) {
+        rle_cache->run_id = 0;
+      }
+      return Status::kCorrupt;
+    }
+    if (rle_cache != nullptr && rid != 0) {
+      rle_cache->run_id = rid;
+      rle_cache->run_count = rcnt;
+      rle_cache->phys_rows = col.phys_rows;
+      rle_cache->run_ends = ends;
+      rle_cache->run_null_bm = nbm;
+      rle_cache->run_null_hash = null_hash;
+      rle_cache->non_null_rows = non_null_rows;
+    }
+  }
+  if (agg_type == AT::kCount) {
+    state->count += static_cast<int64_t>(non_null_rows);
+    return true;
+  }
+  if (non_null_rows == 0) {
+    return true;
+  }
+  const auto* vals = col.As<int64_t>();
+  if (agg_type == AT::kSum || agg_type == AT::kAvg) {
+    platform::Int128 subtotal = 0;
+    for (uint32_t i = 0; i < rcnt; ++i) {
+      const uint32_t len = (*lens)[i];
+      if (len == 0) continue;
+      subtotal += static_cast<platform::Int128>(vals[i]) *
+                  static_cast<platform::Int128>(len);
+    }
+    RETURN_IF_FAIL(
+        state->AddSignedSum(subtotal, static_cast<int64_t>(non_null_rows)));
+    if (state->total_is_double && state->int_total == 0) {
+      state->Floating().Add(0.0);
+    }
+    return true;
+  }
+  const bool is_min = (agg_type == AT::kMin);
+  bool have = false;
+  int64_t best = 0;
+  for (uint32_t i = 0; i < rcnt; ++i) {
+    if ((*lens)[i] == 0) continue;
+    const int64_t v = vals[i];
+    if (!have || (is_min ? (v < best) : (v > best))) {
+      best = v;
+      have = true;
+    }
+  }
+  if (!have) {
+    return true;
+  }
+  Value out_val =
+      col.logical_type == VT::kDate
+          ? Value::DateFromDays(best)
+          : (col.logical_type == VT::kTime ? Value::TimeFromNanos(best)
+                                           : Value(best));
+  RETURN_IF_FAIL(state->Add(std::move(out_val)));
+  return true;
+}
+
 StatusOr<bool> TryBulkAccumulateUngroupedColumn(
     const AggregateExpression* agg, AggAcc* state, const TileView& input,
     const Schema& input_schema, TileArena& scratch,
-    std::span<const uint32_t> selected = {}) {
+    std::span<const uint32_t> selected = {},
+    RleRunLenCache* rle_cache = nullptr) {
   if (agg == nullptr || state == nullptr ||
       !LambAggregateTraits::Simple(*agg)) {
     return false;
@@ -1349,6 +1501,14 @@ StatusOr<bool> TryBulkAccumulateUngroupedColumn(
       col.phys_type.kind == PhysTypeKind::kNull || col.IsAllNull()) {
     const AggregateInputView null_view{VT::kNull, col.phys_rows, {}};
     return TryBulkAccumulateColumn(agg, state, null_view, n, selected);
+  }
+  if (selected.empty() && col.encoding == TileEncoding::kRle) {
+    ASSIGN_OR_RETURN(
+        bool, rle_done,
+        TryBulkAccumulateUngroupedRleInt(agg, state, col, rle_cache));
+    if (rle_done) {
+      return true;
+    }
   }
   scratch.Reset();
   ASSIGN_OR_RETURN(
@@ -11301,6 +11461,7 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     size_t handled_count = 0;
     bool tile_used_cond = false;
     TileArena bulk_scratch = MakePipelineWireArena();
+    RleRunLenCache rle_cache;
     for (size_t a = 0; a < aggregates_.size(); ++a) {
       if (aggregates_[a] == nullptr) {
         handled_mask[a] = 1;
@@ -11309,10 +11470,10 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       }
       ASSIGN_OR_RETURN(AggAcc*, state, agg_table_->StateFor(0, a));
       if (!use_selection) {
-        ASSIGN_OR_RETURN(
-            bool, handled,
-            TryBulkAccumulateUngroupedColumn(aggregates_[a], state, input,
-                                             input_schema_, bulk_scratch));
+        ASSIGN_OR_RETURN(bool, handled,
+                         TryBulkAccumulateUngroupedColumn(
+                             aggregates_[a], state, input, input_schema_,
+                             bulk_scratch, {}, &rle_cache));
         if (!handled && !state->IsDone() &&
             !agg_direct_slots_[a].volatile_child &&
             LambAggregateTraits::Simple(*aggregates_[a]) && child_stages_ &&
