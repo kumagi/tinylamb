@@ -38,13 +38,6 @@ EstimateLogicalOperatorCardinality(
     const std::vector<cascades::BestPlan>& children,
     const cascades::RuleContext& context);
 
-// Exact one-entry MIN/MAX optimization. All other single-table statements
-// participate in the same logical and physical rule search as joins.
-StatusOr<Plan> OptimizeMinMaxIndex(
-    const QueryData& query, const Expression& predicate,
-    const std::vector<NamedExpression>& projection_items,
-    const cascades::RuleContext& context);
-
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_PLAN_IMPLEMENTATION_RULES_HPP

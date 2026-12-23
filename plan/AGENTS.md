@@ -220,8 +220,9 @@ Wave 10, resolving V4 layering debt).
   single `sort` [emits `BufferedSortPlan` or `ExternalMergeSortPlan`, see
   `sort_plan.hpp`], `sort_incremental`,
   multi-index covering scan candidates (see
-  `multi_index_covering_scan_plan.hpp`); normal single-table queries use
-  Memo, with only `OptimizeMinMaxIndex` retaining exact endpoint lookup).
+  `multi_index_covering_scan_plan.hpp`); all single-table queries, including
+  exact `MIN`/`MAX` endpoint lookup (`MinMaxIndexPlan` inside
+  `ImplAggregation`), participate in Memo).
   Index nested-loop costing discounts the **probe half** of its per-left-row
   cost (`kOrderedLookupProbeFactor`) when the outer plan already delivers the
   probe key order (`DeliversProbeOrder` over `probe->left_columns`): sorted

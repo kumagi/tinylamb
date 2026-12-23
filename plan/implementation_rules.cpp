@@ -6514,61 +6514,6 @@ bool ChildDeliversGroupKeyOrder(const BP& child, const Exprs& keys) {
                                  OptBools(keys.size(), true));
 }
 
-}  // namespace
-
-StatusOr<Plan> OptimizeMinMaxIndex(const QueryData& query,
-                                   const Expression& predicate,
-                                   const NEs& projection_items,
-                                   const cascades::RuleContext& context) {
-  if (query.from_.size() != 1 || projection_items.size() != 1 ||
-      query.distinct_ || query.require_row_position_ || query.having_ ||
-      !query.grouping_keys_.empty() || (predicate && !IsConstTrue(predicate))) {
-    return Status::kNotImplemented;
-  }
-  const std::string& rel = query.from_.front();
-  const auto ti = context.tables.find(rel);
-  const auto si = context.statistics.find(rel);
-  const NE& out = projection_items.front();
-  if (ti == context.tables.end() || si == context.statistics.end() ||
-      !out.expression || out.expression->Type() != TT::kAggregateExp) {
-    return Status::kNotImplemented;
-  }
-  const auto& agg = out.expression->AsAggregateExpression();
-  const bool is_min = agg.GetType() == AggregationType::kMin;
-  const bool is_max = agg.GetType() == AggregationType::kMax;
-  if ((!is_min && !is_max) || agg.Distinct() || agg.NeedsGroupContext() ||
-      agg.HasWhereFilter() || agg.HasInnerGroupBy() || agg.IgnoreNulls()) {
-    return Status::kNotImplemented;
-  }
-  const Table& tbl = *ti->second;
-  const int slot = ColOff(agg.Child(), tbl.GetSchema());
-  const Column* tc =
-      slot >= 0 ? &tbl.GetSchema().GetColumn(ToSz(slot)) : nullptr;
-  // Memcomparable key order matches Value order for every accepted type;
-  // INTERVAL keys (tag 7) are field-wise (months, days, nanos) like
-  // IntervalValue::operator<=> and decode back to native kInterval.
-  if (tc == nullptr || !tc->IsNotNull() || tc->IsUnsigned() ||
-      (tc->Type() != VT::kDate && tc->Type() != VT::kInt64 &&
-       tc->Type() != VT::kTimestamp && tc->Type() != VT::kDatetime &&
-       tc->Type() != VT::kTime && tc->Type() != VT::kInterval)) {
-    return Status::kNotImplemented;
-  }
-  for (size_t i = 0; i < tbl.IndexCount(); ++i) {
-    const Index& idx = tbl.GetIndex(i);
-    if (idx.sc_.key_.size() == 1 && idx.sc_.key_.front() == ToSlot(slot) &&
-        !idx.RetainsDeletedEntries()) {
-      Plan scan = make_shared<IndexOnlyScanPlan>(
-          tbl, idx, *si->second, Vals{}, Vals{}, is_min,
-          ConstantValueExp(Value(true)), Cols{tc->Name()});
-      return Plan(
-          make_shared<MinMaxIndexPlan>(std::move(scan), out, 0, is_max));
-    }
-  }
-  return Status::kNotImplemented;
-}
-
-namespace {
-
 std::string SqlTypeNameForNullCast(VT t) {
   switch (t) {
     case VT::kInt64:
@@ -7113,6 +7058,130 @@ Alts ImplAggregation(const RuleArgs& a) {
         MkAlt(make_shared<StreamAggregatePlan>(in, pl), scost, emit_rows);
     salt.cost_breakdown = {.total = scost, .cpu = scost};
     alts.push_back(std::move(salt));
+  }
+  // Exact one-entry MIN/MAX index endpoint probe inside Cascades (absorbs
+  // legacy OptimizeMinMaxIndex side exit). Applies to unfiltered global
+  // MIN(c)/MAX(c) directly over a single-table base scan with a 1-key index
+  // on a NOT NULL signed scalar/temporal/interval column.
+  if (gkeys.empty() && targets.size() == 1 && pl.having == nullptr &&
+      a.le.children.size() == 1 && targets[0].expression &&
+      targets[0].expression->Type() == TT::kAggregateExp) {
+    const auto& mm_agg = targets[0].expression->AsAggregateExpression();
+    const bool is_min = mm_agg.GetType() == AggregationType::kMin;
+    const bool is_max = mm_agg.GetType() == AggregationType::kMax;
+    const auto pure_no_rename_cols = [](const NEs& cols) {
+      return !cols.empty() && rg::all_of(cols, [](const NE& item) {
+        return item.expression && IsCol(item.expression) &&
+               (item.name.empty() ||
+                IdentifierEquals(item.name, AsCol(item.expression).name));
+      });
+    };
+    GroupId scan_gid = a.m.FindGroup(a.le.children[0]);
+    const auto& cg0 = a.m.Get(scan_gid);
+    if (cg0.relations.size() == 1 && !cg0.sample_barrier &&
+        (!cg0.filter || IsConstTrue(cg0.filter))) {
+      for (const LE& ce : cg0.expressions) {
+        if (ce.operation == LO::kProjection && ce.children.size() == 1 &&
+            pure_no_rename_cols(ce.target_list)) {
+          scan_gid = a.m.FindGroup(ce.children[0]);
+          break;
+        }
+      }
+    }
+    const auto& cg = a.m.Get(scan_gid);
+    const bool group_unfiltered_scan =
+        cg.relations.size() == 1 && !cg.sample_barrier &&
+        (!cg.filter || IsConstTrue(cg.filter)) &&
+        rg::any_of(cg.expressions, [](const LE& ce) {
+          return ce.operation == LO::kScan && !ce.predicate && !ce.demand_guard;
+        });
+    const auto unwrap_rename = [](const PlanBase* p) -> const PlanBase* {
+      if (p != nullptr && p->NodeKind() == PlanKind::kRelationRename) {
+        const auto* rr = static_cast<const RelationRenamePlan*>(p);
+        return rr->IsSharedCte() ? nullptr : rr->GetSource().get();
+      }
+      return p;
+    };
+    const PlanBase* raw_in = unwrap_rename(ch.plan.get());
+    if (raw_in != nullptr && raw_in->NodeKind() == PlanKind::kProjection) {
+      const auto* pr = static_cast<const ProjectionPlan*>(raw_in);
+      raw_in = pure_no_rename_cols(pr->Columns())
+                   ? unwrap_rename(pr->GetSource().get())
+                   : nullptr;
+    }
+    bool scan_unfiltered = false;
+    if (raw_in != nullptr) {
+      if (raw_in->NodeKind() == PlanKind::kFullScan) {
+        const auto* fsp = static_cast<const FullScanPlan*>(raw_in);
+        scan_unfiltered = fsp->MaxRows() == kNoLimit &&
+                          fsp->PeekCompares().empty() &&
+                          !fsp->SearchIndex().has_value();
+      } else if (raw_in->NodeKind() == PlanKind::kIndexScan) {
+        const auto* isp = static_cast<const IndexScanPlan*>(raw_in);
+        scan_unfiltered =
+            isp->BeginKey().empty() && isp->EndKey().empty() &&
+            isp->PointRanges().empty() &&
+            (!isp->ScanPredicate() || IsConstTrue(isp->ScanPredicate()));
+      } else if (raw_in->NodeKind() == PlanKind::kIndexOnlyScan) {
+        const auto* iosp = static_cast<const IndexOnlyScanPlan*>(raw_in);
+        scan_unfiltered =
+            iosp->BeginKey().empty() && iosp->EndKey().empty() &&
+            (!iosp->ScanPredicate() || IsConstTrue(iosp->ScanPredicate()));
+      }
+    }
+    if ((is_min || is_max) && !mm_agg.Distinct() &&
+        !mm_agg.NeedsGroupContext() && !mm_agg.HasWhereFilter() &&
+        !mm_agg.HasInnerGroupBy() && !mm_agg.IgnoreNulls() &&
+        mm_agg.GetPartialMode() == PartialAggMode::kNone && mm_agg.Child() &&
+        IsCol(mm_agg.Child()) && group_unfiltered_scan && scan_unfiltered &&
+        ColOff(mm_agg.Child(), csc) >= 0) {
+      const std::string& rel = cg.relations.front();
+      const auto ti = a.ctx.tables.find(rel);
+      const auto si = a.ctx.statistics.find(rel);
+      if (ti != a.ctx.tables.end() && ti->second != nullptr &&
+          si != a.ctx.statistics.end() && si->second != nullptr &&
+          raw_in->ScanSource() == ti->second.get()) {
+        const Table& tbl = *ti->second;
+        const int slot =
+            tbl.GetSchema().Offset(CN("", AsCol(mm_agg.Child()).name));
+        const Column* tc =
+            slot >= 0 ? &tbl.GetSchema().GetColumn(ToSz(slot)) : nullptr;
+        // Memcomparable key order matches Value order for every accepted type;
+        // INTERVAL keys (tag 7) are field-wise (months, days, nanos) like
+        // IntervalValue::operator<=> and decode back to native kInterval.
+        if (tc != nullptr && tc->IsNotNull() && !tc->IsUnsigned() &&
+            (tc->Type() == VT::kDate || tc->Type() == VT::kInt64 ||
+             tc->Type() == VT::kTimestamp || tc->Type() == VT::kDatetime ||
+             tc->Type() == VT::kTime || tc->Type() == VT::kInterval)) {
+          for (size_t i = 0; i < tbl.IndexCount(); ++i) {
+            const Index& idx = tbl.GetIndex(i);
+            if (idx.sc_.key_.size() == 1 &&
+                idx.sc_.key_.front() == ToSlot(slot) &&
+                !idx.RetainsDeletedEntries()) {
+              Plan scan = make_shared<IndexOnlyScanPlan>(
+                  tbl, idx, *si->second, Vals{}, Vals{}, is_min,
+                  ConstantValueExp(Value(true)), Cols{tc->Name()});
+              NE mm_out(targets[0].name,
+                        AggregateExpressionExp(mm_agg.GetType(),
+                                               ColumnValueExp(tc->Name()),
+                                               /*distinct=*/false));
+              auto mm_plan = make_shared<MinMaxIndexPlan>(
+                  std::move(scan), std::move(mm_out), 0, is_max);
+              if (ch.plan->DependsOnSnapshotProof()) {
+                mm_plan->MarkDependsOnSnapshotProof();
+              }
+              const double mm_cost =
+                  0.25 + (0.1 * std::log2(std::max(2.0, rows)));
+              Alt malt = MkAlt(std::move(mm_plan), mm_cost, 1.0, 0.0);
+              malt.cost_breakdown = {
+                  .startup = mm_cost, .total = mm_cost, .rand_io = mm_cost};
+              alts.push_back(std::move(malt));
+              break;
+            }
+          }
+        }
+      }
+    }
   }
   // Cost-based two-phase DISTINCT aggregate:
   //   Agg(G, [COUNT/SUM/AVG/MIN/MAX(DISTINCT x)])

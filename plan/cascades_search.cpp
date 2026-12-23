@@ -6079,9 +6079,16 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             e.operation == LO::kDistinct && e.children.size() == 1 &&
             (ctx.implementation_rules == nullptr ||
              is_single_indexed_group(e.children[0]));
+        const bool agg_child_may_override =
+            e.operation == LO::kAggregation && e.children.size() == 1 &&
+            e.grouping_sets.empty() && e.partition_by.empty() && !e.predicate &&
+            e.target_list.size() == 1 &&
+            (ctx.implementation_rules == nullptr ||
+             is_single_indexed_group(e.children[0]));
         const auto child_may_override = [&](size_t t) -> bool {
           return (right_child_may_override && t == 1) ||
-                 (distinct_child_may_override && t == 0) ||
+                 ((distinct_child_may_override || agg_child_may_override) &&
+                  t == 0) ||
                  (t == 0 && (e.operation == LO::kLimit ||
                              (e.operation == LO::kTopN && !e.with_ties)));
         };
@@ -6225,7 +6232,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         }
         const double min_cc =
             right_child_may_override && !f.kids.empty() ? f.kids[0].cost
-            : distinct_child_may_override               ? 0.0
+            : (distinct_child_may_override || agg_child_may_override) ? 0.0
             : (e.operation == LO::kLimit && f.kids.size() == 1)
                 ? std::min(f.kids[0].children_cost, f.kids[0].startup_cost)
             : (e.operation == LO::kTopN && !e.with_ties && f.kids.size() == 1)

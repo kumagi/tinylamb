@@ -6352,19 +6352,6 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                                   : q.limit_offset_ + *q.limit_count_);
   }
 
-  if (has_agg && q.grouping_keys_.empty() && !q.having_ && !q.distinct_ &&
-      !q.limit_count_.has_value() && q.limit_offset_ == 0 &&
-      q.samples_.empty() && decorrs.empty() &&
-      opts.disabled_implementation_rules.empty() &&
-      opts.extra_implementation_rules.empty()) {
-    if (auto mm = OptimizeMinMaxIndex(q, eff_pred, proj_items, rctx);
-        mm.HasValue()) {
-      if (mm.Value() != nullptr && s1a.used_snapshot_proof) {
-        mm.Value()->MarkDependsOnSnapshotProof();
-      }
-      return mm;
-    }
-  }
   log_prof("memo.Build");
   const cascades::ImplementationRuleSet* impl = &DefaultImplementationRules();
   cascades::ImplementationRuleSet custom_impl;

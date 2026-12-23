@@ -3943,24 +3943,18 @@ TEST_F(OptimizerTest, NativeTemporalDomainGuardsSelfComparisonsAndMinMaxIndex) {
   EXPECT_FALSE(has_empty_node(iv_str_plan)) << dump_plan(iv_str_plan);
   EXPECT_TRUE(has_empty_node(iv_nat_plan)) << dump_plan(iv_nat_plan);
 
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("TempT"));
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
-                        ctx.GetStats("TempT"));
-  cascades::RuleContext rctx;
-  rctx.tables = {{"TempT", tbl}};
-  rctx.statistics = {{"TempT", st}};
-  const QueryData mm_q{{"TempT"}, nullptr, {}};
   for (const auto& [name, vt] : std::vector<std::pair<const char*, ValueType>>{
            {"ts", ValueType::kTimestamp},
            {"dt", ValueType::kDatetime},
            {"tm", ValueType::kTime},
            {"iv", ValueType::kInterval}}) {
-    const std::vector<NamedExpression> items{NamedExpression(
-        "m",
-        AggregateExpressionExp(AggregationType::kMin,
-                               ColumnValueExp(ColumnName("TempT", name))))};
-    ASSIGN_OR_ASSERT_FAIL(Plan, mm,
-                          OptimizeMinMaxIndex(mm_q, nullptr, items, rctx));
+    const QueryData mm_q{
+        {"TempT"},
+        nullptr,
+        {NamedExpression("m", AggregateExpressionExp(
+                                  AggregationType::kMin,
+                                  ColumnValueExp(ColumnName("TempT", name))))}};
+    ASSIGN_OR_ASSERT_FAIL(Plan, mm, Optimizer::Optimize(mm_q, ctx));
     EXPECT_EQ(mm->NodeKind(), PlanKind::kMinMaxIndex);
     EXPECT_EQ(mm->GetSchema().GetColumn(0).Type(), vt);
   }
