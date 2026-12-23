@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <bit>
 #include <cassert>
 #include <cstddef>
@@ -19,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/incarnation.hpp"
 #include "common/platform/endian.hpp"
 #include "expression/data_chunk.hpp"
 #include "table/fastlanes_bitpack.hpp"
@@ -2497,9 +2497,6 @@ Status MaterializeTileToDataChunk(const TileView& tile, DataChunk* out,
   }
 }
 
-uint64_t NextTileDictId() noexcept {
-  static std::atomic<uint64_t> next_tile_dict_id{1};
-  return next_tile_dict_id.fetch_add(1, std::memory_order_relaxed);
-}
+uint64_t NextTileDictId() noexcept { return NextDictionaryId(); }
 
 }  // namespace tinylamb

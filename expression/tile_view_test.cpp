@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/incarnation.hpp"
 #include "common/memory_budget.hpp"
 #include "common/platform/endian.hpp"
 #include "common/query_grant.hpp"
@@ -1289,6 +1290,18 @@ TEST(TileViewTest, ForBpFastLanesAndStride) {
     c.phys_rows = 0;
     c.meta.for_bp.first_row = 1025;
   });
+}
+
+TEST(TileViewTest, NextTileDictIdSharesGlobalNextDictionaryIdSpace) {
+  const uint64_t a = NextDictionaryId();
+  const uint64_t b = NextTileDictId();
+  const uint64_t c = NextDictionaryId();
+  const uint64_t d = NextTileDictId();
+
+  EXPECT_GT(a, 0ULL);
+  EXPECT_LT(a, b);
+  EXPECT_LT(b, c);
+  EXPECT_LT(c, d);
 }
 
 }  // namespace
