@@ -420,14 +420,6 @@ GOVERNED_HEADERS: tuple[HeaderSpec, ...] = (
         field_structs=frozenset(),
         only_symbols=frozenset({"AggregateAccumulator::MergeScaled"}),
     ),
-    HeaderSpec(
-        path="expression/exact_sum.hpp",
-        owner_files=("expression/exact_sum.hpp", "expression/exact_sum.cpp"),
-        only_types=frozenset({"ExactF64Sum"}),
-        check_free_funcs=False,
-        field_structs=frozenset(),
-        only_symbols=frozenset({"ExactF64Sum::AddScaled"}),
-    ),
     # --- Phase 1 governed headers (promoted to always-on in G1 wiring sync) ---
     HeaderSpec(
         path="expression/op_traits.hpp",
@@ -550,7 +542,6 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("expression/op_traits.hpp", "OpTraits::injective", "write_only"): AllowEntry(3, "wire", "3-J C4 dict-functor injectivity contract"),
     ("expression/op_traits.hpp", "OpTraits::monotonicity", "write_only"): AllowEntry(3, "wire", "3-J C4 dict-functor monotonicity contract"),
     # --- expression/phys_type.hpp (locked Q10=B/U4 contract; promoted at G1) ---
-    ("expression/phys_type.hpp", "PhysType::DictCode", "zero_caller"): AllowEntry(3, "wire", "3-J C1/C7 dict-code join physical type"),
     ("expression/phys_type.hpp", "PhysType::RowRef", "zero_caller"): AllowEntry(3, "wire", "3-J/4-J R9 RowRef physical type (wire or prune by G3)"),
     # --- expression/stage_opt.hpp ---
     ("expression/stage_opt.hpp", "CodecAggPlan::allow_int_sum", "write_only"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
@@ -571,27 +562,20 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("expression/stage_opt.hpp", "DictFunctorPlan::observe_err_on_referenced_only", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
     ("expression/stage_opt.hpp", "DictFunctorPlan::simd_shuffle_16", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
     ("expression/stage_opt.hpp", "DictFunctorPlan::u64_bitset_pred", "write_only"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
-    ("expression/stage_opt.hpp", "DictJoinPlan::check_partial_frozen_exceptions", "write_only"): AllowEntry(3, "wire", "3-J C7 dict-code join"),
-    ("expression/stage_opt.hpp", "DictJoinPlan::many_to_one", "write_only"): AllowEntry(3, "wire", "3-J C7 dict-code join"),
-    ("expression/stage_opt.hpp", "DictJoinPlan::strategy", "write_only"): AllowEntry(3, "wire", "3-J C7 dict-code join"),
     ("expression/stage_opt.hpp", "ScopeHoistPlan::observe_err_on_active_only", "write_only"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
     ("expression/stage_opt.hpp", "ScopeHoistPlan::scopes", "write_only"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
     ("expression/stage_opt.hpp", "SinkPinPlan::coalesce_gather", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
     ("expression/stage_opt.hpp", "SinkPinPlan::late_mask_id", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
     ("expression/stage_opt.hpp", "SinkPinPlan::owns_copy_before_spill", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
     ("expression/stage_opt.hpp", "SinkPinPlan::requires_buffer_pin", "write_only"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
-    ("expression/stage_opt.hpp", "BindTlcsCodecDesc", "zero_caller"): AllowEntry(3, "wire", "3-J C1 TLCS codec binding"),
     ("expression/stage_opt.hpp", "CanPushCodecAggregate", "zero_caller"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
     ("expression/stage_opt.hpp", "PlanCodecStage", "zero_caller"): AllowEntry(3, "wire", "3-J C1-C7 StageProgram integration (dummy caller removed in 0-J2)"),
-    ("expression/stage_opt.hpp", "PlanDictCodeJoin", "zero_caller"): AllowEntry(3, "wire", "3-J C7 dict-code join"),
     ("expression/stage_opt.hpp", "PlanDictFunctorLut", "zero_caller"): AllowEntry(3, "wire", "3-J C4 dict functor LUT"),
     ("expression/stage_opt.hpp", "PlanScopeHoist", "zero_caller"): AllowEntry(3, "wire", "3-J C2 GCM hoist"),
     ("expression/stage_opt.hpp", "PlanSinkGcmLateAndPin", "zero_caller"): AllowEntry(3, "wire", "3-J C6 GCM late & BufferPin"),
     # --- expression/tier_c0.hpp (all 4 P1->P2 carry-over entries cleared in 2-J Slice D) ---
     # --- expression/tile_view.hpp (locked Q10=B metadata; promoted at G1) ---
     ("expression/tile_view.hpp", "TileRleMeta::run_id", "unused_field"): AllowEntry(3, "wire", "3-J C1/C5 RLE run-identity metadata"),
-    ("expression/tile_view.hpp", "TileDictMeta::dict_id", "write_only"): AllowEntry(3, "wire", "3-J C1/C4/C7 dictionary-identity metadata"),
-    ("expression/tile_view.hpp", "TileDictMeta::gen", "write_only"): AllowEntry(3, "wire", "3-J C1/C4/C7 dictionary-generation metadata (unmasked by sq-autoanalyze-psp)"),
     # --- plan/cascades.hpp ---
     ("plan/cascades.hpp", "ExpressionRejectsNullsOnColumn", "zero_caller"): AllowEntry(3, "delete", "3-C Memo/rule cleanup (wire or delete)"),
     ("plan/cascades.hpp", "LogicalProperties::Determines", "zero_caller"): AllowEntry(3, "wire", "3-C FD-based rewrite/order DFSA or delete"),
@@ -604,7 +588,6 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::dbl_min", "write_only"): AllowEntry(3, "wire", "3-J C5 DOUBLE min/max summary"),
     ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::has_dbl_min_max", "write_only"): AllowEntry(3, "wire", "3-J C5 DOUBLE min/max summary"),
     ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::has_exact_int_sum", "write_only"): AllowEntry(3, "wire", "3-J C5 exact INT sum summary"),
-    ("table/pax_chunk/pax_chunk.hpp", "BuildPaxDictCodeRemap", "zero_caller"): AllowEntry(3, "wire", "3-J C7 dict-code join remap"),
     ("table/pax_chunk/pax_chunk.hpp", "GetPaxNativeSchemeHistogram", "zero_caller"): AllowEntry(3, "delete", "3-J PAX cleanup (wire or rename *ForTest)"),
     ("table/pax_chunk/pax_chunk.hpp", "ResetPaxNativeSchemeHistogram", "zero_caller"): AllowEntry(3, "delete", "3-J PAX cleanup (wire or rename *ForTest)"),
     # --- table/tlcs_file.hpp ---
