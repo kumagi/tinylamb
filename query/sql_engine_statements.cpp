@@ -61,6 +61,7 @@
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_ast_visitor_internal.hpp"
 #include "query/googlesql_frontend.hpp"
+#include "query/logical_plan_builder.hpp"
 #include "query/sql_engine.hpp"
 #include "query/sql_engine_internal.hpp"
 #include "query/sql_normalizer.hpp"
@@ -466,7 +467,26 @@ StatusOr<Plan> OptimizeDmlSource(Txn& ctx, const Str& table, Expr where,
     }
     return st;
   }
-  return Optimizer::Optimize(q, ctx, opt_options);
+  if (ContainsQuery(q.where_)) {
+    return Optimizer::Optimize(q, ctx, opt_options);
+  }
+  LogicalPlanBuilder builder;
+  LogicalNodePtr root = builder.Scan(table, table);
+  if (q.where_ != nullptr) {
+    root = builder.Select(std::move(root), std::move(q.where_), "dml_where");
+  }
+  if (!q.select_.empty()) {
+    root =
+        builder.Project(std::move(root), std::move(q.select_), "dml_project");
+  }
+  auto& req = builder.MutableRootRequired();
+  req.require_row_position = require_pos;
+  req.wait_for_write_intent = wait;
+  req.access_method = opt_options.access_method;
+  ASSIGN_OR_RETURN(LogicalOptimizeResult, res,
+                   Optimizer::OptimizeLogical(builder.Finish(std::move(root)),
+                                              ctx, opt_options));
+  return std::move(res.plan);
 }
 std::shared_ptr<CompiledPlan> MakeCompiledPlan(CompiledPlan::Kind kind,
                                                const Database* db,
