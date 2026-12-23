@@ -287,6 +287,27 @@ class JitInt64Kernels {
       const GroupedAggStageArgs& args) const noexcept;
   [[nodiscard]] const AggStateLayout& AggLayout() const noexcept;
 
+  // K15: compiles / looks up a unified sort & Top-N `StageProgram` kernel
+  // (`kKeyNorm` + `kTopnFence`, `1 <= keys.size() <= kMaxSortStageKeys`) over
+  // fixed-width normalized keys (`SortKeyLayout`) and `TupleRowLayout` rows.
+  // Returns `std::nullopt` when LLVM is disabled or `keys` is invalid (use the
+  // `*TierC0` helpers in `expression/tier_c0.hpp` as the LLVM-OFF fallback).
+  [[nodiscard]] static std::optional<JitInt64Kernels> CompileSortStage(
+      std::span<const JitSortKeySpec> keys);
+  [[nodiscard]] static std::optional<JitInt64Kernels> LookupSortStage(
+      std::span<const JitSortKeySpec> keys);
+  [[nodiscard]] const SortKeyLayout& SortLayout() const noexcept;
+  [[nodiscard]] bool EncodeSortKeysColumns(
+      const SortColumnArgs& args) const noexcept;
+  [[nodiscard]] bool EncodeSortKeysRows(const SortRowArgs& args) const noexcept;
+  // Returns surviving row count in `[0, args.count]`, or `SIZE_MAX` on invalid
+  // arguments.
+  [[nodiscard]] size_t FilterTopNFenceColumns(
+      const SortFenceArgs& args) const noexcept;
+  // Full `TupleRowLayout` tie-break comparator (`-1`, `0`, or `+1`).
+  [[nodiscard]] int32_t CompareSortRows(const uint8_t* lhs,
+                                        const uint8_t* rhs) const noexcept;
+
   JitInt64Kernels(JitInt64Kernels&&) noexcept;
   JitInt64Kernels& operator=(JitInt64Kernels&&) noexcept;
   ~JitInt64Kernels();

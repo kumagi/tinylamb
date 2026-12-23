@@ -46,6 +46,7 @@
 #include "common/scope_exit.hpp"
 #include "common/statement_deadline.hpp"
 #include "common/test_util.hpp"
+#include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/exact_sum.hpp"
@@ -18770,6 +18771,527 @@ TEST(JitTest, M12AsyncReduceStagePendingParityAndSingleFlight) {
   EXPECT_EQ(async_submits.load(), 1U);
   EXPECT_DOUBLE_EQ(final_sum, 96.0);
   EXPECT_EQ(final_cnt, 64);
+}
+
+TEST(JitTest, K15SortStageLayoutValidationCacheAndAllKeyTypesParity) {
+  using K = JitSortKeyKind;
+  auto sign = [](int32_t v) { return v < 0 ? -1 : (v > 0 ? 1 : 0); };
+  const std::vector<JitSortKeySpec> empty_keys;
+  const std::vector<JitSortKeySpec> too_many(kMaxSortStageKeys + 1U);
+  const std::array<JitSortKeySpec, 1> bad_pfx{
+      {{.kind = K::kVarChar, .str_prefix_len = kMaxSortStrPrefixLen + 1U}}};
+  const std::array<JitSortKeySpec, 1> zero_width{
+      {{.kind = K::kNull, .nullable = false}}};
+  const std::array<JitSortKeySpec, 1> bad_kind{{{.kind = static_cast<K>(99)}}};
+  const std::array<JitSortKeySpec, 1> nonnull_i64{
+      {{.kind = K::kInt64, .nullable = false}}};
+  const std::array<JitSortKeySpec, 1> null_i64{
+      {{.kind = K::kInt64, .nullable = true}}};
+
+  const bool invalid_ok = !SortKeyLayout::Build(empty_keys).Valid() &&
+                          !SortKeyLayout::Build(too_many).Valid() &&
+                          !SortKeyLayout::Build(bad_pfx).Valid() &&
+                          !SortKeyLayout::Build(zero_width).Valid() &&
+                          !SortKeyLayout::Build(bad_kind).Valid();
+  const size_t nn_width = SortKeyLayout::Build(nonnull_i64).key_width;
+  const size_t nb_width = SortKeyLayout::Build(null_i64).key_width;
+
+  EXPECT_TRUE(invalid_ok);
+  EXPECT_EQ(nn_width, 8U);
+  EXPECT_EQ(nb_width, 9U);
+
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double snan = std::bit_cast<double>(uint64_t{0x7ff0000000000001ULL});
+  const double neg_qnan =
+      std::bit_cast<double>(uint64_t{0xfff8000000000000ULL});
+  const double inf = std::numeric_limits<double>::infinity();
+  const std::vector<double> dvals = {
+      qnan,
+      snan,
+      neg_qnan,
+      -inf,
+      -std::numeric_limits<double>::max(),
+      -1.0,
+      -std::numeric_limits<double>::denorm_min(),
+      -0.0,
+      +0.0,
+      std::numeric_limits<double>::denorm_min(),
+      1.0,
+      std::numeric_limits<double>::max(),
+      inf,
+  };
+  const std::vector<int64_t> ivals = {std::numeric_limits<int64_t>::min(),
+                                      -100,
+                                      -1,
+                                      0,
+                                      1,
+                                      42,
+                                      std::numeric_limits<int64_t>::max(),
+                                      7,
+                                      -7,
+                                      9,
+                                      0,
+                                      1,
+                                      2};
+  const std::vector<uint64_t> uvals = {
+      0, 1, 2, 7, 100, uint64_t{1} << 63U, UINT64_MAX, 3, 4, 5, 6, 8, 9};
+  const std::vector<TimestampValue> tsvals = {
+      {-100, 0, 0}, {-100, 5, 0}, {0, 0, 0}, {0, 999999999, 0}, {100, 1, 0},
+      {100, 2, 0},  {200, 0, 0},  {1, 1, 0}, {-1, 0, 0},        {-1, 99, 0},
+      {5, 0, 0},    {5, 1, 0},    {6, 0, 0}};
+  const std::vector<IntervalValue> intv = {
+      {-1, 0, 0}, {0, -1, 0}, {0, 0, -1}, {0, 0, 0}, {0, 0, 1},
+      {0, 1, 0},  {1, 0, 0},  {1, 2, 3},  {1, 2, 4}, {2, 0, 0},
+      {3, 0, 0},  {3, 0, 1},  {4, 0, 0}};
+  const std::vector<std::string> str_backing = {
+      "",
+      std::string("a\0", 2),
+      "a",
+      "ab",
+      std::string("a\0\0\0xxxxxxxxx", 13),
+      "abcd",
+      "abcdefghijkl",
+      "abcdefghijklm",
+      "abcdefghijklm0001",
+      "abcdefghijklm0002",
+      "abcdefghijklm00029",
+      "z",
+      "zz"};
+  const std::vector<std::string> bytes_backing = {
+      "",
+      std::string("\x00\xff", 2),
+      std::string("\x7f\x80", 2),
+      std::string("\x80\x00", 2),
+      std::string("\xff", 1),
+      std::string("\xff\x00", 2),
+      std::string("\xff\xfe\xfd\xfc\xfb\xfa\xf9\xf8\xf7\xf6\xf5\xf4", 12),
+      std::string("\xff\xfe\xfd\xfc\xfb\xfa\xf9\xf8\xf7\xf6\xf5\xf4\x01", 13),
+      std::string("\xff\xfe\xfd\xfc\xfb\xfa\xf9\xf8\xf7\xf6\xf5\xf4\x02", 13),
+      std::string("raw01", 5),
+      std::string("raw02", 5),
+      std::string("raw03", 5),
+      std::string("\xff\xff", 2)};
+  std::vector<StringSlice> slices;
+  std::vector<StringSlice> bslices;
+  slices.reserve(str_backing.size());
+  bslices.reserve(bytes_backing.size());
+  for (const auto& s : str_backing) {
+    slices.push_back(s.size() <= StringSlice::kInlineLimit
+                         ? StringSlice::MakeInline(s)
+                         : StringSlice::MakePointer(
+                               s.data(), static_cast<uint32_t>(s.size())));
+  }
+  for (const auto& s : bytes_backing) {
+    bslices.push_back(s.size() <= StringSlice::kInlineLimit
+                          ? StringSlice::MakeInline(s)
+                          : StringSlice::MakePointer(
+                                s.data(), static_cast<uint32_t>(s.size())));
+  }
+  const size_t n = dvals.size();
+  const uint64_t bm_a = (uint64_t{1} << 2U) | (uint64_t{1} << 11U);
+  const uint64_t bm_b = (uint64_t{1} << 0U) | (uint64_t{1} << 7U);
+
+  std::vector<ValueType> lay_types = {
+      ValueType::kInt64,    ValueType::kInt64,    ValueType::kDate,
+      ValueType::kTime,     ValueType::kDouble,   ValueType::kTimestamp,
+      ValueType::kDatetime, ValueType::kInterval, ValueType::kVarChar,
+      ValueType::kBytes,    ValueType::kInt64,    ValueType::kNull};
+  std::vector<uint8_t> lay_uns = {0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  ooc::TupleRowLayout row_layout;
+  ASSERT_TRUE(row_layout.Initialize(lay_types, lay_uns));
+  std::vector<uint8_t> row_buf(n * row_layout.RowWidth(), 0);
+  std::vector<const uint8_t*> row_ptrs(n, nullptr);
+  for (size_t i = 0; i < n; ++i) {
+    uint8_t* r = row_buf.data() + i * row_layout.RowWidth();
+    row_ptrs[i] = r;
+    const bool na = ((bm_a >> i) & 1ULL) != 0ULL;
+    const bool nb = ((bm_b >> i) & 1ULL) != 0ULL;
+    if (na) ooc::TupleRowLayout::SetNullBit(r, 0);
+    std::memcpy(r + row_layout.OffsetAt(0), &ivals[i], 8);
+    std::memcpy(r + row_layout.OffsetAt(1), &uvals[i], 8);
+    std::memcpy(r + row_layout.OffsetAt(2), &ivals[i], 8);
+    std::memcpy(r + row_layout.OffsetAt(3), &ivals[i], 8);
+    if (nb) ooc::TupleRowLayout::SetNullBit(r, 4);
+    std::memcpy(r + row_layout.OffsetAt(4), &dvals[i], 8);
+    std::memcpy(r + row_layout.OffsetAt(5), &tsvals[i], sizeof(TimestampValue));
+    if (nb) ooc::TupleRowLayout::SetNullBit(r, 6);
+    std::memcpy(r + row_layout.OffsetAt(6), &tsvals[i], sizeof(TimestampValue));
+    std::memcpy(r + row_layout.OffsetAt(7), &intv[i], sizeof(IntervalValue));
+    if (na) ooc::TupleRowLayout::SetNullBit(r, 8);
+    std::memcpy(r + row_layout.OffsetAt(8), &slices[i], sizeof(StringSlice));
+    if (nb) ooc::TupleRowLayout::SetNullBit(r, 9);
+    std::memcpy(r + row_layout.OffsetAt(9), &bslices[i], sizeof(StringSlice));
+    std::memcpy(r + row_layout.OffsetAt(10), &ivals[i], 8);
+    ooc::TupleRowLayout::SetNullBit(r, 11);
+  }
+  const std::array<const void*, 12> col_vals{
+      ivals.data(),  uvals.data(),   ivals.data(),  ivals.data(),
+      dvals.data(),  tsvals.data(),  tsvals.data(), intv.data(),
+      slices.data(), bslices.data(), ivals.data(),  nullptr};
+  const std::array<const uint64_t*, 12> col_nulls{
+      &bm_a, nullptr, nullptr, nullptr, &bm_b,   nullptr,
+      &bm_b, nullptr, &bm_a,   &bm_b,   nullptr, nullptr};
+  const std::array<const char*, 3> tiers{"a", "b", "d"};
+
+  for (bool asc : {true, false}) {
+    for (bool nf : {true, false}) {
+      for (uint8_t pfx : {uint8_t{0}, uint8_t{8}, uint8_t{12}, uint8_t{16}}) {
+        std::array<JitSortKeySpec, 12> specs{{
+            {K::kInt64, asc, nf, true, 0, 0,
+             static_cast<uint32_t>(row_layout.OffsetAt(0))},
+            {K::kUint64, !asc, nf, true, 0, 1,
+             static_cast<uint32_t>(row_layout.OffsetAt(1))},
+            {K::kDate, asc, !nf, true, 0, 2,
+             static_cast<uint32_t>(row_layout.OffsetAt(2))},
+            {K::kTime, !asc, !nf, true, 0, 3,
+             static_cast<uint32_t>(row_layout.OffsetAt(3))},
+            {K::kDouble, asc, nf, true, 0, 4,
+             static_cast<uint32_t>(row_layout.OffsetAt(4))},
+            {K::kTimestamp, asc, nf, true, 0, 5,
+             static_cast<uint32_t>(row_layout.OffsetAt(5))},
+            {K::kDatetime, !asc, !nf, true, 0, 6,
+             static_cast<uint32_t>(row_layout.OffsetAt(6))},
+            {K::kInterval, !asc, nf, true, 0, 7,
+             static_cast<uint32_t>(row_layout.OffsetAt(7))},
+            {K::kVarChar, asc, nf, true, pfx, 8,
+             static_cast<uint32_t>(row_layout.OffsetAt(8))},
+            {K::kBytes, !asc, nf, true, pfx, 9,
+             static_cast<uint32_t>(row_layout.OffsetAt(9))},
+            {K::kDec64, asc, nf, true, 0, 10,
+             static_cast<uint32_t>(row_layout.OffsetAt(10))},
+            {K::kNull, asc, nf, true, 0, 11,
+             static_cast<uint32_t>(row_layout.OffsetAt(11))},
+        }};
+        const SortKeyLayout layout = SortKeyLayout::Build(specs);
+        ASSERT_TRUE(layout.Valid());
+        std::vector<ooc::RadixSortKeySpec> ooc_keys(specs.size());
+        for (size_t k = 0; k < specs.size(); ++k) {
+          ooc_keys[k] = {.col_idx = k,
+                         .ascending = specs[k].ascending,
+                         .nulls_first = specs[k].nulls_first};
+        }
+        const size_t ooc_w =
+            ooc::ComputeNormalizedKeyWidth(row_layout, ooc_keys, pfx);
+        ASSERT_EQ(layout.key_width, ooc_w);
+        std::vector<uint8_t> ooc_out(n * ooc_w, 0xaa);
+        ooc::EncodeNormalizedSortKeys(row_layout, row_ptrs, ooc_keys, ooc_w,
+                                      ooc_out.data(), pfx);
+
+        std::vector<uint8_t> c0_col(n * layout.key_width, 0xbb);
+        std::vector<uint8_t> c0_row(n * layout.key_width, 0xcc);
+        std::vector<uint8_t> c0_diff(layout.key_width, 0xff);
+        std::vector<uint8_t> c0_rdiff(layout.key_width, 0xff);
+        uint8_t c0_tb_col = 0, c0_tb_row = 0;
+        ASSERT_TRUE(EncodeSortKeysColumnsTierC0(
+            specs, {.col_vals = col_vals.data(),
+                    .col_nulls = col_nulls.data(),
+                    .count = n,
+                    .out_keys = c0_col.data(),
+                    .out_diff_mask = c0_diff.data(),
+                    .out_needs_tiebreak = &c0_tb_col}));
+        ASSERT_TRUE(EncodeSortKeysRowsTierC0(
+            specs, {.row_ptrs = row_ptrs.data(),
+                    .count = n,
+                    .out_keys = c0_row.data(),
+                    .out_diff_mask = c0_rdiff.data(),
+                    .out_needs_tiebreak = &c0_tb_row}));
+        EXPECT_EQ(c0_col, ooc_out);
+        EXPECT_EQ(c0_row, ooc_out);
+        EXPECT_EQ(c0_rdiff, c0_diff);
+        EXPECT_EQ(c0_tb_col, 1U);
+        EXPECT_EQ(c0_tb_row, 1U);
+
+        if (!JitInt64Kernels::Available()) continue;
+        for (const char* t : tiers) {
+          if (pfx != 12 && std::string_view(t) == "b") continue;
+          const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", t);
+          auto kernel = JitInt64Kernels::CompileSortStage(specs);
+          ASSERT_TRUE(kernel) << t;
+          EXPECT_EQ(kernel->SortLayout(), layout);
+          std::vector<uint8_t> j_col(n * layout.key_width, 0xdd);
+          std::vector<uint8_t> j_row(n * layout.key_width, 0xee);
+          std::vector<uint8_t> j_diff(layout.key_width, 0xff);
+          std::vector<uint8_t> j_rdiff(layout.key_width, 0xff);
+          uint8_t j_tb_col = 0, j_tb_row = 0;
+          ASSERT_TRUE(
+              kernel->EncodeSortKeysColumns({.col_vals = col_vals.data(),
+                                             .col_nulls = col_nulls.data(),
+                                             .count = n,
+                                             .out_keys = j_col.data(),
+                                             .out_diff_mask = j_diff.data(),
+                                             .out_needs_tiebreak = &j_tb_col}));
+          ASSERT_TRUE(
+              kernel->EncodeSortKeysRows({.row_ptrs = row_ptrs.data(),
+                                          .count = n,
+                                          .out_keys = j_row.data(),
+                                          .out_diff_mask = j_rdiff.data(),
+                                          .out_needs_tiebreak = &j_tb_row}));
+          EXPECT_EQ(j_col, ooc_out) << t;
+          EXPECT_EQ(j_row, ooc_out) << t;
+          EXPECT_EQ(j_diff, c0_diff) << t;
+          EXPECT_EQ(j_rdiff, c0_diff) << t;
+          EXPECT_EQ(j_tb_col, 1U) << t;
+          EXPECT_EQ(j_tb_row, 1U) << t;
+          for (size_t a = 0; a < n; ++a) {
+            for (size_t b = 0; b < n; ++b) {
+              const int32_t ref =
+                  CompareSortRowsTierC0(specs, row_ptrs[a], row_ptrs[b]);
+              const int32_t got =
+                  kernel->CompareSortRows(row_ptrs[a], row_ptrs[b]);
+              ASSERT_EQ(sign(got), sign(ref)) << t << " a=" << a << " b=" << b;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+TEST(JitTest, K15SortStageFenceSelectionConstDiffMaskAndStringTiebreak) {
+  using K = JitSortKeyKind;
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  // 1. Single-key nullable DOUBLE ordering (NaN == NaN < -Inf < -0 == +0 <
+  // +Inf)
+  //    plus non-nullable INT64 diff_mask (upper bytes constant == 0).
+  const std::array<JitSortKeySpec, 1> d_spec{
+      {{.kind = K::kDouble, .ascending = true, .nullable = false}}};
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double snan = std::bit_cast<double>(uint64_t{0x7ff0000000000001ULL});
+  const double inf = std::numeric_limits<double>::infinity();
+  EXPECT_EQ(DoubleToSortableU64(qnan), DoubleToSortableU64(snan));
+  EXPECT_LT(DoubleToSortableU64(qnan), DoubleToSortableU64(-inf));
+  EXPECT_EQ(DoubleToSortableU64(-0.0), DoubleToSortableU64(+0.0));
+  EXPECT_LT(DoubleToSortableU64(-0.0), DoubleToSortableU64(inf));
+  auto dk = JitInt64Kernels::CompileSortStage(d_spec);
+  ASSERT_TRUE(dk);
+  const std::array<double, 4> ds{qnan, -inf, -0.0, +0.0};
+  const void* dptrs[] = {ds.data()};
+  std::vector<uint8_t> dout(4 * 8, 0);
+  ASSERT_TRUE(dk->EncodeSortKeysColumns(
+      {.col_vals = dptrs, .count = 4, .out_keys = dout.data()}));
+
+  const std::array<JitSortKeySpec, 2> i_spec{
+      {{.kind = K::kInt64, .ascending = true, .nullable = false},
+       {.kind = K::kInt64,
+        .ascending = false,
+        .nulls_first = true,
+        .nullable = true}}};
+  EXPECT_FALSE(JitInt64Kernels::LookupSortStage(i_spec).has_value());
+  auto ik = JitInt64Kernels::CompileSortStage(i_spec);
+  ASSERT_TRUE(ik);
+  EXPECT_FALSE(ik->WasCacheHit());
+  auto ik_hit = JitInt64Kernels::LookupSortStage(i_spec);
+  ASSERT_TRUE(ik_hit);
+  EXPECT_TRUE(ik_hit->WasCacheHit());
+  const SortKeyLayout ilay = ik->SortLayout();
+  ASSERT_EQ(ilay.key_width, 17U);
+
+  const std::array<int64_t, 5> c0{10, 10, 10, 20, 5};
+  const std::array<int64_t, 1> c1_const{42};
+  const std::array<uint32_t, 6> sel{0, 1, kNullRowIndex, 3, 4, 2};
+  const void* iptrs[] = {c0.data(), c1_const.data()};
+  std::vector<uint8_t> iout(6 * ilay.key_width, 0);
+  std::vector<uint8_t> c0_iout(6 * ilay.key_width, 0);
+  std::vector<uint8_t> idiff(ilay.key_width, 0xff);
+  ASSERT_TRUE(
+      EncodeSortKeysColumnsTierC0(i_spec, {.col_vals = iptrs,
+                                           .selection = sel.data(),
+                                           .const_mask = 2U,
+                                           .const_null_mask = 0U,
+                                           .count = sel.size(),
+                                           .out_keys = c0_iout.data()}));
+  ASSERT_TRUE(ik->EncodeSortKeysColumns({.col_vals = iptrs,
+                                         .selection = sel.data(),
+                                         .const_mask = 2U,
+                                         .const_null_mask = 0U,
+                                         .count = sel.size(),
+                                         .out_keys = iout.data(),
+                                         .out_diff_mask = idiff.data()}));
+  EXPECT_EQ(iout, c0_iout);
+  // Non-null values {5, 10, 20} have sign-flipped MSB 0x80, while sel[2] ==
+  // kNullRowIndex zero-fills payload to 0x00, so byte 0 differs by 0x80.
+  EXPECT_EQ(idiff[0], 0x80U);
+  for (size_t b = 1; b < 7; ++b) EXPECT_EQ(idiff[b], 0U) << b;
+  EXPECT_NE(idiff[7], 0U);
+  // Dense non-null selection has all 7 upper bytes identical (diff == 0), and
+  // constant-null column 1 matches Tier C0 (with null col_vals[1] allowed).
+  const std::array<uint32_t, 4> sel_nn{0, 1, 3, 4};
+  std::vector<uint8_t> iout_nn(sel_nn.size() * ilay.key_width, 0);
+  std::vector<uint8_t> c0_nn(sel_nn.size() * ilay.key_width, 0);
+  std::vector<uint8_t> idiff_nn(ilay.key_width, 0xff);
+  const void* iptrs_cn[] = {c0.data(), nullptr};
+  ASSERT_TRUE(EncodeSortKeysColumnsTierC0(i_spec, {.col_vals = iptrs_cn,
+                                                   .selection = sel_nn.data(),
+                                                   .const_mask = 2U,
+                                                   .const_null_mask = 2U,
+                                                   .count = sel_nn.size(),
+                                                   .out_keys = c0_nn.data()}));
+  ASSERT_TRUE(ik->EncodeSortKeysColumns({.col_vals = iptrs_cn,
+                                         .selection = sel_nn.data(),
+                                         .const_mask = 2U,
+                                         .const_null_mask = 2U,
+                                         .count = sel_nn.size(),
+                                         .out_keys = iout_nn.data(),
+                                         .out_diff_mask = idiff_nn.data()}));
+  EXPECT_EQ(iout_nn, c0_nn);
+  for (size_t b = 0; b < 7; ++b) EXPECT_EQ(idiff_nn[b], 0U) << b;
+  EXPECT_NE(idiff_nn[7], 0U);
+  // count == 0 and count == 1 produce all-zero diff_mask.
+  uint8_t dummy_tb = 9;
+  ASSERT_TRUE(ik->EncodeSortKeysColumns({.count = 0,
+                                         .out_diff_mask = idiff.data(),
+                                         .out_needs_tiebreak = &dummy_tb}));
+  EXPECT_EQ(dummy_tb, 0U);
+  EXPECT_TRUE(std::ranges::all_of(idiff, [](uint8_t b) { return b == 0; }));
+  std::ranges::fill(idiff, uint8_t{0xff});
+  std::vector<uint8_t> one_out(ilay.key_width, 0);
+  ASSERT_TRUE(ik->EncodeSortKeysColumns({.col_vals = iptrs_cn,
+                                         .const_mask = 2U,
+                                         .const_null_mask = 2U,
+                                         .count = 1,
+                                         .out_keys = one_out.data(),
+                                         .out_diff_mask = idiff.data()}));
+  EXPECT_TRUE(std::ranges::all_of(idiff, [](uint8_t b) { return b == 0; }));
+
+  // 2. Fence filtering: strict (<) vs non-strict (<=), with and without
+  // out_keys,
+  //    plus variable-length rejected-row tiebreak isolation and conservative
+  //    <=.
+  const std::array<uint8_t, 17> fence = [&] {
+    std::array<uint8_t, 17> f{};
+    std::memcpy(f.data(), c0_iout.data(), 17);  // row 0: (10, 42)
+    return f;
+  }();
+  for (bool allow_eq : {false, true}) {
+    for (bool write_keys : {false, true}) {
+      std::vector<uint32_t> jr(6, 99), cr(6, 99);
+      std::vector<uint8_t> jk(6 * 17, 0), ck(6 * 17, 0);
+      const size_t cn = FilterTopNFenceColumnsTierC0(
+          i_spec, {.col_vals = iptrs,
+                   .selection = sel.data(),
+                   .const_mask = 2U,
+                   .count = 6,
+                   .fence_key = fence.data(),
+                   .allow_equal_skip = allow_eq,
+                   .out_rows = cr.data(),
+                   .out_keys = write_keys ? ck.data() : nullptr});
+      const size_t jn = ik->FilterTopNFenceColumns(
+          {.col_vals = iptrs,
+           .selection = sel.data(),
+           .const_mask = 2U,
+           .count = 6,
+           .fence_key = fence.data(),
+           .allow_equal_skip = allow_eq,
+           .out_rows = jr.data(),
+           .out_keys = write_keys ? jk.data() : nullptr});
+      ASSERT_EQ(jn, cn);
+      cr.resize(cn);
+      jr.resize(jn);
+      EXPECT_EQ(jr, cr);
+      if (write_keys) {
+        ck.resize(cn * 17);
+        jk.resize(jn * 17);
+        EXPECT_EQ(jk, ck);
+      }
+    }
+  }
+
+  // 3. String tiebreak & fence isolation: rejected row has len > 4, surviving
+  //    rows fit cleanly -> out_needs_tiebreak == 0.
+  const std::array<JitSortKeySpec, 2> s_spec{{{.kind = K::kInt64,
+                                               .ascending = true,
+                                               .nullable = false,
+                                               .row_byte_offset = 0},
+                                              {.kind = K::kVarChar,
+                                               .ascending = true,
+                                               .nullable = false,
+                                               .str_prefix_len = 4,
+                                               .row_byte_offset = 8}}};
+  auto sk = JitInt64Kernels::CompileSortStage(s_spec);
+  ASSERT_TRUE(sk);
+  const std::string long_str = "zzzz_very_long_string_22";
+  const std::array<int64_t, 3> keys0{1, 1, 99};
+  const std::array<StringSlice, 3> strs{
+      StringSlice::MakeInline("ab"), StringSlice::MakeInline("ab"),
+      StringSlice::MakePointer(long_str.data(),
+                               static_cast<uint32_t>(long_str.size()))};
+  const void* sptrs[] = {keys0.data(), strs.data()};
+  std::vector<uint8_t> sfence(12, 0);
+  ASSERT_TRUE(EncodeSortKeysColumnsTierC0(
+      s_spec, {.col_vals = sptrs, .count = 1, .out_keys = sfence.data()}));
+  std::vector<uint32_t> srows(3, 99);
+  uint8_t stb = 1;
+  // allow_equal_skip=true must be ignored because has_variable_len is true.
+  const size_t sn = sk->FilterTopNFenceColumns({.col_vals = sptrs,
+                                                .count = 3,
+                                                .fence_key = sfence.data(),
+                                                .allow_equal_skip = true,
+                                                .out_rows = srows.data(),
+                                                .out_needs_tiebreak = &stb});
+  EXPECT_EQ(sn, 2U);
+  EXPECT_EQ(srows[0], 0U);
+  EXPECT_EQ(srows[1], 1U);
+  EXPECT_EQ(stb, 0U);
+
+  // Rejected row with embedded NUL keeps stb == 0; surviving row strictly less
+  // on key 0 with embedded NUL in key 1 still sets stb == 1 when out_keys == 0.
+  const std::string z_nul("z\0", 2);
+  const std::string a_nul("a\0", 2);
+  const std::array<int64_t, 2> nkeys{0, 99};
+  const std::array<StringSlice, 2> nstrs_rej{StringSlice::MakeInline("ab"),
+                                             StringSlice::MakeInline(z_nul)};
+  const std::array<StringSlice, 2> nstrs_acc{StringSlice::MakeInline(a_nul),
+                                             StringSlice::MakeInline("zz")};
+  const void* nptrs_rej[] = {nkeys.data(), nstrs_rej.data()};
+  const void* nptrs_acc[] = {nkeys.data(), nstrs_acc.data()};
+  uint8_t ntb_rej = 1;
+  uint8_t ntb_acc = 0;
+  std::vector<uint32_t> nrows(2, 99);
+  EXPECT_EQ(sk->FilterTopNFenceColumns({.col_vals = nptrs_rej,
+                                        .count = 2,
+                                        .fence_key = sfence.data(),
+                                        .out_rows = nrows.data(),
+                                        .out_needs_tiebreak = &ntb_rej}),
+            1U);
+  EXPECT_EQ(ntb_rej, 0U);
+  EXPECT_EQ(sk->FilterTopNFenceColumns({.col_vals = nptrs_acc,
+                                        .count = 2,
+                                        .fence_key = sfence.data(),
+                                        .out_rows = nrows.data(),
+                                        .out_needs_tiebreak = &ntb_acc}),
+            1U);
+  EXPECT_EQ(ntb_acc, 1U);
+
+  // Full CompareSortRows with "a" (len 1) vs "a\0\0\0xxxxxxxxx" (len 13).
+  const std::array<JitSortKeySpec, 1> cmp_spec{{{.kind = K::kVarChar,
+                                                 .ascending = true,
+                                                 .nullable = false,
+                                                 .row_byte_offset = 0}}};
+  auto ck = JitInt64Kernels::CompileSortStage(cmp_spec);
+  ASSERT_TRUE(ck);
+  const std::string nul_long("a\0\0\0xxxxxxxxx", 13);
+  const std::string nul_short("a\0", 2);
+  const std::array<StringSlice, 4> cs{
+      StringSlice::MakeInline(""), StringSlice::MakeInline("a"),
+      StringSlice::MakeInline(nul_short),
+      StringSlice::MakePointer(nul_long.data(),
+                               static_cast<uint32_t>(nul_long.size()))};
+  for (size_t a = 0; a < cs.size(); ++a) {
+    for (size_t b = 0; b < cs.size(); ++b) {
+      const auto* pa = reinterpret_cast<const uint8_t*>(&cs[a]);
+      const auto* pb = reinterpret_cast<const uint8_t*>(&cs[b]);
+      const int32_t exp = a < b ? -1 : (a > b ? 1 : 0);
+      EXPECT_EQ(ck->CompareSortRows(pa, pb), exp) << a << "," << b;
+    }
+  }
+  // Null row_ptrs[i] fails cleanly.
+  const std::array<const uint8_t*, 2> bad_rows{
+      reinterpret_cast<const uint8_t*>(&cs[0]), nullptr};
+  std::vector<uint8_t> tmp(24, 0);
+  EXPECT_FALSE(ck->EncodeSortKeysRows(
+      {.row_ptrs = bad_rows.data(), .count = 2, .out_keys = tmp.data()}));
 }
 
 }  // namespace tinylamb

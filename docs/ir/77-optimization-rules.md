@@ -244,7 +244,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `K12` | 新規 | `ColocatedBucketLayout` | P3 | 部分（P2接続済） | 16/32/64 B AoS スロット（`FlatAoS16` / 16-bit salt / SwissTable）で `head + key (+ 小 state)` を共配置し、探索を 1 キャッシュミス化する。 | 整列・`QueryMemoryGrant` 課金・可変長キーの溢れ/退避・`K1b` 同値性を保存する。 |
 | `K13` | 新規 | `MultiAggAndTieredExactF64` | P3 | 部分（P2接続済） | 任意 `N` 混在 SIMD 集約（`ctpop` `COUNT`）、`±0.0` インライン、適応 `w0`（2/3-limb）、窓外レーンのみ `miss_buf`、低 NDV インライン 3-limb、高 NDV `TwoSum`+`miss_buf` を構成する。 | `ExactF64Sum` ビット厳密（`±0.0`・`NaN`・`±Inf`・非正規数・相殺）と `Int128` 整数和を維持する。fast-math 厳禁。 |
 | `K14` | 新規 | `UnifiedSimdHashSpec` | P3 | 部分（P2接続済） | 単一 `HashSpec`（互いに素な bucket/radix/salt ビット）、SIMD `<W x i64>`、`wyhash`/`rapidhash`（1 B `Fnv1a64` 廃止済、`74d9131b`）、SIMD Split-Block Bloom、OOC ハッシュ保持へ統一する。 | AVX2/AVX-512/NEON/スカラーで**同一ハッシュ値**を返す。`±0.0`・`NaN`・NULL・照合正規化を統一する。 |
-| `K15` | 新規 | `CompiledSortAndTopNKernel` | P3 | 未着手（P4） | JIT `key.norm`＋タイブレーク比較器、インライン `topn.fence`、定数バイトスキップ RadixSort、列 `(norm_key, row_ref)` TopN を生成する。 | `ASC`/`DESC`・`NULLS FIRST/LAST`・照合・`WITH TIES`・切詰め接頭辞の完全比較・OOC 外部マージ互換を保存する。 |
+| `K15` | 新規 | `CompiledSortAndTopNKernel` | P3 | 部分（カウンタ未配線・P4 JIT契約/カーネル実装済） | JIT `key.norm`（列/行・`out_diff_mask` 付）＋タイブレーク比較器（`CompareSortRows`）、インライン `topn.fence`（`FilterTopNFenceColumns`）および `Tier C0` 同値参照を `CompileSortStage` として生成する（`4P-5` で `ExternalSorter`/`OocSortSink` へ接続）。 | `ASC`/`DESC`・`NULLS FIRST/LAST`・`nullable` タグ省略・照合（v1 `kNone`）・`WITH TIES`・切詰め接頭辞および組込 NUL の完全比較・OOC 外部マージ互換を保存する。 |
 
 ### 4.4 軸 4 — Control, Mask & Speculation（順序・分岐/マスク・エラー確定・11 規則）
 

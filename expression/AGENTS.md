@@ -111,6 +111,15 @@ after clearing null-supplying columns via `Column::Projected`.
     before flushing `JitStatsRegistry`. `PlanCache` keeps immutable `StageProgram`s via
     `CompiledPlan::program` (`HighQuery`) and re-binds JIT kernels via `Lookup*`
     (no pinned `WeakHandle`). Formal protocol model: `tlaplus/JitAsyncTierUp.tla`.
+  - **K15 sort & Top-N stage kernels**: `JitInt64Kernels::{Compile,Lookup}SortStage`
+    compiles a single cached `StageProgram` (`kKeyNorm` + `kTopnFence`, `1..32`
+    keys, `Collation::kNone`) over `JitSortKeySpec`/`SortKeyLayout`
+    (`expression/state_ir.hpp`, sharing `DoubleToSortableU64` and
+    `ComputeSortDiffMask`) into `EncodeSortKeysColumns`, `EncodeSortKeysRows`,
+    `FilterTopNFenceColumns`, and `CompareSortRows` (`Tier A`, `CallJit`
+    boundary, `TinylambMemcmp` for `>12B` `StringSlice` tails). LLVM-OFF /
+    reference implementations live in `expression/tier_c0.{hpp,cpp}`
+    (`*TierC0`).
   - **Strict FP, helpers, & observability**: `fast`/`reassoc`/`contract`/`nsz`
     are strictly forbidden (`ExactF64Sum` is bit-exact, `±0.0` handled inline).
     Runtime helpers are registered via ORC `absoluteSymbols` (no `inttoptr`
