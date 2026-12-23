@@ -6,6 +6,78 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-23 — Phase 2 (G2) final gate (`539194fc0` / `7c4cde52` / `52f57cf6` / `4b5f5a8f` → `9294b6c9`, offline `koguma`)
+
+Quiet 5-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
+with AVX-512, 117.91 GiB RAM) comparing `539194fc0` (baseline), `7c4cde52` (`wave-f-base`),
+`52f57cf6` (`g0-base`), and `4b5f5a8f` (`g1-base`, code `64139cd1`) against `e90da458` (Phase 2:
+`2-C` `RuntimeFacts` observability + ADR-0011 ② Stats v9 + CE derived stats/`SargSet`/`CHECK` +
+DDL composite/unenforced FK + Auto-Analyze + multi-table/`GROUP BY`/`BETWEEN` PSP + `UNION` typing,
+`2-J` unified `ReduceStage` [`ng==0`] + `GroupedAggStage` [`ng>0`] + `K4`/`K2`/`K8`/`K9`/`E7b`/
+`K12`/`K14`/`R13–R15`/`P1`/fusion/`TierC0`/zero-copy probe + retired `CompileFusedSumDouble`/
+`JitGroupAggKernel`/`ProbeInlineInt64Batch` + `p2/gates-wiring-sync`; **88 commits** over `g1-base`,
+**226** over `g0-base`, **340** over `wave-f-base`). G2 repair cycle 2 (`9294b6c9`, **+1 commit**)
+fixed a `sql_ooc_fuzz` `seed 200` OOC window spill row-loss bug (`SkewCallStream` failed-pull retry
+in `executor/detail/pipeline/ooc_window_sink.cpp`; zero non-spill hot-path changes, verified via
+quick `ooc_spill` A/B sanity check + full Stage 1 + full Stage 3). Toolchain/flags identical to
+G0/G1 (`RelWithDebInfo` `-O2 -g -DNDEBUG`, Debian `clang-23`, `LLVM 23.1.6`, `ld.bfd`,
+`TINYLAMB_ALLOCATOR=system`, `TINYLAMB_ENABLE_GOOGLESQL=ON`); fresh DB files per binary (Stats v8→v9).
+
+- **Production C/C++ LOC** (strict, excl. `tools/`, `cloud/`, `fuzz`, tests/bench): `512 files,
+  425,537 physical / 407,572 non-blank` at `9294b6c9` vs `509 / 397,110 / 379,786` at `g1-base`
+  (`+3 / +28,427 / +27,786`; `git diff --shortstat g1-base..9294b6c9`: `196 files, +50,053 / -6,773`).
+- **`check_wiring.py --strict-stale --phase 2 --forbid-pipeline-datachunk --baseline g1-base`**:
+  PASS (`105` allowlisted across 23 headers / 1,049 symbols, down from `153`; `0` `due <= G2`,
+  `due: G3=100, G4=5`; all 25 stale G1 baseline exemptions retired; `TileDictMeta::gen` approved).
+
+### Binary SHA-256 prefixes (12 hex)
+
+| Binary | `g1-base` (`64139cd1`) | `9294b6c9` (G2) |
+|---|---|---|
+| `tinylamb` | `3fba4071f469` | `4c7a20db8a71` |
+| `tinylamb_server` | `266a0c6f8867` | `bb49ad85c4d1` |
+| `tinylamb_tpcds_compare` | `dea80358a4e2` | `7ba64484f6d5` |
+| `tinylamb_tpcds_benchmark` | `4181b01c4673` | `52ba5a097884` |
+| `tinylamb_tpcc_benchmark` | `1c508b42739d` | `f4de6697807b` |
+| `tinylamb_ooc_baseline_measure` | `59fc56e40fa2` | `0c7f993bb288` |
+| `tinylamb_expression_jit_benchmark` | `9205b2093cc1` | `33dcef81abac` |
+| `jit_test` | `c18d17043522` | `a0bde97d148a` |
+
+### Paired `roadmap_bench.py` A/B (`e90da458`, `< 1.000x` is faster, 0 row/digest diffs)
+
+| Lane | vs `539194fc0` | vs `wave-f-base` | vs `g0-base` | vs `g1-base` |
+|---|---|---|---|---|
+| `sql_session@1T` (500k) | **`0.745x`** (geo `0.797x`) | **`0.724x`** (geo `0.746x`) | **`0.742x`** (geo `0.773x`) | **`0.734x`** (geo `0.750x`) |
+| `sql_session@8T` (500k) | **`0.816x`** (geo `0.795x`) | **`0.737x`** (geo `0.742x`) | **`0.774x`** (geo `0.781x`) | **`0.750x`** (geo `0.767x`) |
+| `sql_micro@1T` / `@8T` | `0.984x` / `1.012x` | `0.908x` / `0.929x` | `0.905x` / `0.885x` | `1.007x` / `1.011x` |
+| `ooc_sql@1G` / `@512M` | `0.965x` / `0.939x` | `0.881x` / `0.874x` | `0.872x` / `0.847x` | `1.031x` / `1.002x` |
+| `ooc_spill@32M/8M` / `@64M/8M` | `1.044x` / `1.048x` | `0.956x` / `0.963x` | `1.013x` / `1.026x` | `1.019x` / `1.026x` |
+| `tpcds@1T` total | **`0.528x`** (`1622.6 ms`) | **`0.782x`** | `0.963x` | `1.108x` |
+| `tpcds@1T` exec | **`0.683x`** (`697.5 ms`) | **`0.710x`** (`982.9→697.5`) | **`0.880x`** | **`0.937x`** (geo `0.980x`) |
+| `tpcds@1T` plan | `0.450x` (`923.9 ms`) | `0.845x` | `1.034x` | `1.282x` (pre-`3-C`) |
+| `tpcds@8T` total | **`0.554x`** (`1604.6 ms`) | **`0.776x`** | `0.880x` | `1.109x` |
+| `tpcds@8T` exec | **`0.778x`** (`643.7 ms`) | **`0.713x`** (`902.8→643.7`) | **`0.803x`** | **`0.958x`** (geo `1.018x`) |
+| `tpcds` peak RSS MiB (1T / 8T) | `397.2 / 457.0 → 316.7 / 366.9` | `429.4 / 483.9 → 316.7 / 366.9` | `299.0 / 358.5 → 316.7 / 366.9` | `300.4 / 354.6 → 316.7 / 366.9` |
+
+- **`scripts/bench_gate.py --threshold-pct 10` — 4/4 PASS (12/12 aggregate metrics each)**:
+  vs `539194fc0` `geomean_ratio=0.8689x` (`median=0.8678x`); vs `wave-f-base` `0.8188x` (`0.8117x`);
+  vs `g0-base` `0.8807x` (`0.8843x`); vs `g1-base` `0.9527x` (`1.0023x`).
+- **G2 headline highlights**:
+  - `sql_session` `join_star_4way`: `1T` `64.44 (F) / 61.83 (G1) → 21.16 ms` (**`0.33x/F`, `0.34x/G1`**), `8T` `14.45 (F) / 10.05 (G1) → 3.85 ms` (**`0.27x/F`, `0.38x/G1`**).
+  - `sql_session` `groupby_low_card`: `1T` `13.22 → 8.89 ms` (`0.67x/G1`, `0.83x/F`); `8T` `2.07 → 1.51 ms` (`0.73x/G1`, `0.86x/F`).
+  - `sql_session` `scan_filter_agg`: `1T` `8.54 (F) / 7.76 (G1) → 6.31 ms` (`0.74x/F`, `0.81x/G1`).
+  - `tpcds` `q22`: `1T` `23.0 → 7.8 ms` (`0.34x/G1`), `8T` `16.9 → 6.7 ms` (`0.40x/G1`); `q70` `10.9 → 8.3`, `q86` `4.7 → 3.7`, `q48` `3.1 → 2.3`.
+  - `probe_s10` `q7_tpch`: `1T` `5.30 → 4.34 ms` (`0.82x/G1`), `8T` `2.89 → 2.59 ms` (`0.90x/G1`).
+  - `Q6` real SQL (100k, warm median): `1T` `1.243 (F) / 1.039 (G1) → 0.948 ms`; `8T` `0.500 (G1) → 0.459 ms`.
+  - `expression_jit_benchmark` (CPU 0, 5-run median): `100k` `0.0767 ms` (`3.58x/b`, `1.75x/F`); `1M` `0.8232 ms` (`3.57x/b`, `1.94x/F`).
+  - `ce_bench` vs `g1-base`: `oor_append` geomean `89.79 → 14.36` (**`0.160x`**, median `500 → 1.0`); `200k` geomean `1.71 → 1.47` (`0.862x`), p90 `2.15 → 1.33` (`0.618x`), p99 `764.6 → 374.0` (`0.489x`), max `1036 → 374` (`0.361x`).
+  - `optimizer_probes --gate G2 --include-scale-joins`: **PASS** `53/53`, `errors=0`, `wrong=0`, **`obs=96.12% (248/258)`**, `q_geo=1.1992`, `q_max=9.9891`, `scale_joins=2/2`.
+- **Cycle 2 (`9294b6c9`) verification**:
+  - `BUILD_OK` (`non_c2y_warnings=0`), 8/8 lints + python unittests PASS, CTest `-LE scale`: **`7,815/7,815` (1 skipped, 0 failed)** in `356s`, Tier A/D PASS, LLVM-OFF 12/12 PASS, ASan/UBSan 8/8 PASS, `check_rule_reachability --phase 2 --check-doc` PASS (`127` rules, `0` mismatches), `check_jit_ir_gate --gate G2 --require-vpcompress` PASS (`MemoryEffects::unknown=0`, `rsp 3.5–4.8%`, `ga_simd=3/16`), `tpcds --audit --reopen` & `--numeric --audit` 94/94 (`failed=0`).
+  - Quick `ooc_spill` sanity check (`9294b6c9`): `vs g1-base` `1.01x` sum (`0.97–0.99x` RSS); `vs wave-f-base` `1.03–1.05x` sum (`0.96–0.97x` RSS).
+  - Fuzzers: `seed 200` `minimized.test` + full `seed-200.test` replay **OK**; `rule_fuzzer` (131s), `sql_oracle` (189s), `expr_oracle` (181s), `griffin` (182s) **0 findings**; 30m `sql_ooc_fuzz` **458 sessions / 181,037 stmts / `pure_pipeline=2,066/2,066` / `10.23 GiB spill` / 972 crashes / 707 reopens / `ignored_findings=0` — no findings**.
+- **Watch items carried to P3/P4**: `tpcds_plan` `+24–28%` vs G1 (pre-`3-C` `MExpr`/`OrderDfsa`/`Columbia`); `K8` compact joins (`q83` `4.0→5.8`, `q98` `1.4→1.9`, `q12` `1.3→1.7`, `q20` `1.4→1.7`, `q2` `25.3→30.4` vs G0); cold JIT compile (`Q6 first 23.6→48.3 ms`, pre-`M12`); `scan_filter_agg`/`groupby_low_card`/`Q6` stretch target (pre-`3-J` FastLanes `kForBp`).
+
 ## 2026-12-22 — Phase 1 (G1) final gate (`539194fc0` / `7c4cde52` / `52f57cf6` → `64139cd1`, offline `koguma`)
 
 Quiet 4-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
