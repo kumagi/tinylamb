@@ -1490,6 +1490,61 @@ struct CteOutMapping {
 };
 using CteOutMap = std::unordered_map<Str, CteOutMapping>;
 
+bool ResolveCteSourceCol(const vector<Src>& srcs, const CN& c, Txn& ctx,
+                         Str* out_qual, Str* out_tbl, const Column** out_col) {
+  const Src* owner = nullptr;
+  const Column* found_col = nullptr;
+  for (const auto& is : srcs) {
+    if (is.query || is.table.empty()) {
+      return false;
+    }
+    const Str eff = SourceEffectiveName(is);
+    if (!c.schema.empty() && !IdEq(c.schema, eff) &&
+        !IdEq(c.schema, is.table)) {
+      continue;
+    }
+    auto t = ctx.GetTable(is.table);
+    if (!t.HasValue() || !t.Value()) {
+      return false;
+    }
+    const auto& sc = t.Value()->GetSchema();
+    const int off = sc.Offset(CN("", c.name));
+    if (off < 0) {
+      continue;
+    }
+    if (owner != nullptr) {
+      return false;
+    }
+    owner = &is;
+    found_col = &sc.GetColumn(static_cast<slot_t>(off));
+  }
+  if (owner == nullptr || found_col == nullptr) {
+    return false;
+  }
+  *out_qual = (srcs.size() > 1) ? SourceEffectiveName(*owner) : c.schema;
+  *out_tbl = owner->table;
+  *out_col = found_col;
+  return true;
+}
+
+bool MatchesCteGroupKey(const ExprVec& group_by, const CN& c,
+                        const Str& out_name) {
+  for (const auto& g : group_by) {
+    if (!IsCol(g)) {
+      continue;
+    }
+    const auto& gc = Col(g);
+    if (IdEq(gc.name, c.name) &&
+        (gc.schema.empty() || c.schema.empty() || IdEq(gc.schema, c.schema))) {
+      return true;
+    }
+    if (gc.schema.empty() && !out_name.empty() && IdEq(gc.name, out_name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool CteBodyTakesRestriction(Stmt& body, Txn& ctx, vector<Stmt*>* targets,
                              CteOutMap* outputs, vector<Str>* tables_out) {
   if (body.Sources().empty() || !IsSimpleBlock(body, true)) {
@@ -1514,56 +1569,11 @@ bool CteBodyTakesRestriction(Stmt& body, Txn& ctx, vector<Stmt*>* targets,
   auto resolve_src_col = [&](const vector<Src>& srcs, const CN& c,
                              Str* out_qual, Str* out_tbl,
                              const Column** out_col) -> bool {
-    const Src* owner = nullptr;
-    const Column* found_col = nullptr;
-    for (const auto& is : srcs) {
-      if (is.query || is.table.empty()) {
-        return false;
-      }
-      const Str eff = SourceEffectiveName(is);
-      if (!c.schema.empty() && !IdEq(c.schema, eff) &&
-          !IdEq(c.schema, is.table)) {
-        continue;
-      }
-      auto t = ctx.GetTable(is.table);
-      if (!t.HasValue() || !t.Value()) {
-        return false;
-      }
-      const auto& sc = t.Value()->GetSchema();
-      const int off = sc.Offset(CN("", c.name));
-      if (off < 0) {
-        continue;
-      }
-      if (owner != nullptr) {
-        return false;
-      }
-      owner = &is;
-      found_col = &sc.GetColumn(static_cast<slot_t>(off));
-    }
-    if (owner == nullptr || found_col == nullptr) {
-      return false;
-    }
-    *out_qual = (srcs.size() > 1) ? SourceEffectiveName(*owner) : c.schema;
-    *out_tbl = owner->table;
-    *out_col = found_col;
-    return true;
+    return ResolveCteSourceCol(srcs, c, ctx, out_qual, out_tbl, out_col);
   };
   auto matches_group_key = [&](const ExprVec& group_by, const CN& c,
                                const Str& out_name) -> bool {
-    for (const auto& g : group_by) {
-      if (!IsCol(g)) {
-        continue;
-      }
-      const auto& gc = Col(g);
-      if (IdEq(gc.name, c.name) && (gc.schema.empty() || c.schema.empty() ||
-                                    IdEq(gc.schema, c.schema))) {
-        return true;
-      }
-      if (gc.schema.empty() && !out_name.empty() && IdEq(gc.name, out_name)) {
-        return true;
-      }
-    }
-    return false;
+    return MatchesCteGroupKey(group_by, c, out_name);
   };
 
   if (body.Sources().size() == 1 && body.Sources().front().query) {
@@ -2261,6 +2271,345 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
     return true;
   };
 
+  auto is_safe_and_selective = [&](const Expr& disj, const vector<Str>& tbls,
+                                   size_t target_count,
+                                   const Stmt* single_target) -> bool {
+    const auto touched = disj->TouchedColumns();
+    if (touched.empty()) {
+      return false;
+    }
+    if (tbls.size() == 1) {
+      const Str& chosen = tbls.front();
+      auto tbl = ctx.GetTable(chosen);
+      if (tbl.HasValue() && tbl.Value()) {
+        Expr stripped = MapExpression(
+            disj, [](const Expr&) { return true; },
+            [](const Expr& e) -> Expr {
+              return IsCol(e) ? ColExp("", Col(e).name) : e;
+            });
+        if (SafeToReduceEvaluationCountWithSchema(stripped,
+                                                  tbl.Value()->GetSchema())) {
+          auto stats = ctx.GetStats(chosen);
+          if (stats.HasValue() && stats.Value() && stats.Value()->Rows() > 0) {
+            return stats.Value()->EstimateSelectivity(tbl.Value()->GetSchema(),
+                                                      stripped) < 1.0;
+          }
+          if (target_count > 1) {
+            return true;
+          }
+        }
+      }
+      return false;
+    }
+    Str chosen;
+    size_t matches = 0;
+    for (const auto& tn : tbls) {
+      auto t = ctx.GetTable(tn);
+      if (!t.HasValue() || !t.Value()) {
+        matches = 0;
+        break;
+      }
+      const auto& sc = t.Value()->GetSchema();
+      const size_t hit = rg::count_if(
+          touched, [&](const CN& c) { return sc.Offset(CN("", c.name)) >= 0; });
+      if (hit == 0) {
+        continue;
+      }
+      if (hit != touched.size()) {
+        matches = 2;
+        break;
+      }
+      chosen = tn;
+      ++matches;
+    }
+    if (matches == 1) {
+      auto tbl = ctx.GetTable(chosen);
+      Expr stripped = MapExpression(
+          disj, [](const Expr&) { return true; },
+          [](const Expr& e) -> Expr {
+            return IsCol(e) ? ColExp("", Col(e).name) : e;
+          });
+      if (tbl.HasValue() && tbl.Value() &&
+          SafeToReduceEvaluationCountWithSchema(stripped,
+                                                tbl.Value()->GetSchema())) {
+        auto stats = ctx.GetStats(chosen);
+        if (stats.HasValue() && stats.Value() && stats.Value()->Rows() > 0) {
+          return stats.Value()->EstimateSelectivity(tbl.Value()->GetSchema(),
+                                                    stripped) < 1.0;
+        }
+        if (target_count > 1) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (single_target != nullptr) {
+      vector<Column> combined_cols;
+      bool schema_ok = true;
+      for (const auto& src : single_target->Sources()) {
+        auto t = ctx.GetTable(src.table);
+        if (!t.HasValue() || !t.Value()) {
+          schema_ok = false;
+          break;
+        }
+        const Str qual = SourceEffectiveName(src);
+        const auto& sc = t.Value()->GetSchema();
+        for (slot_t ci = 0; ci < sc.ColumnCount(); ++ci) {
+          combined_cols.push_back(sc.GetColumn(ci).Projected(
+              CN(qual, sc.GetColumn(ci).Name().name)));
+        }
+      }
+      if (schema_ok) {
+        const Schema combined_sc("", std::move(combined_cols));
+        if (SafeToReduceEvaluationCountWithSchema(disj, combined_sc)) {
+          bool all_selective = true;
+          for (const auto& branch_d : rd::SplitDisjuncts(disj)) {
+            const auto bt = branch_d->TouchedColumns();
+            bool branch_sel = false;
+            for (const auto& src : single_target->Sources()) {
+              const Str qual = SourceEffectiveName(src);
+              if (bt.empty() || !rg::all_of(bt, [&](const CN& c) {
+                    return IdEq(c.schema, qual) || IdEq(c.schema, src.table);
+                  })) {
+                continue;
+              }
+              auto t = ctx.GetTable(src.table);
+              auto st = ctx.GetStats(src.table);
+              if (!t.HasValue() || !t.Value() || !st.HasValue() ||
+                  !st.Value() || st.Value()->Rows() == 0) {
+                continue;
+              }
+              Expr bs = MapExpression(
+                  branch_d, [](const Expr&) { return true; },
+                  [](const Expr& e) -> Expr {
+                    return IsCol(e) ? ColExp("", Col(e).name) : e;
+                  });
+              if (st.Value()->EstimateSelectivity(t.Value()->GetSchema(), bs) <
+                  1.0) {
+                branch_sel = true;
+                break;
+              }
+            }
+            if (!branch_sel) {
+              all_selective = false;
+              break;
+            }
+          }
+          return all_selective;
+        }
+      }
+    }
+    return false;
+  };
+
+  auto try_push_union_branch_restrictions =
+      [&](Stmt& body, const vector<CteRefSite>& sites) -> bool {
+    if (!body.WithQueries().empty() || body.UnionByName() ||
+        !body.OrderBy().empty() || body.HasLimit() || body.Offset() != 0 ||
+        !body.DistinctOn().empty() || body.Qualify() || !IsSetOp(body) ||
+        rg::any_of(body.Matches(), [](const SetOperationMatch& m) {
+          return m.corresponding || m.by_name || !m.columns.empty();
+        })) {
+      return false;
+    }
+    const auto& tree = body.GetSetOperationTree();
+    const bool use_tree = tree && tree->grouped;
+    if (!use_tree && tree && tree->first && IsSetOp(*tree->first)) {
+      return false;
+    }
+    const auto& kinds = use_tree ? tree->kinds : body.SetOperationKinds();
+    const auto& rest = use_tree ? tree->branches : body.UnionAll();
+    Stmt* first = use_tree ? tree->first.get() : &body;
+    if (first == nullptr || rest.empty() || kinds.size() != rest.size() ||
+        rg::any_of(kinds,
+                   [](SetOperationKind k) {
+                     return k != SetOperationKind::kUnionAll &&
+                            k != SetOperationKind::kUnion;
+                   }) ||
+        rg::any_of(rest, [](const auto& b) { return !b; })) {
+      return false;
+    }
+    vector<Stmt*> branches{first};
+    for (const auto& b : rest) {
+      branches.push_back(b.get());
+    }
+    const size_t ncols = first->SelectList().size();
+    if (ncols == 0) {
+      return false;
+    }
+    vector<vector<Str>> branch_tables(branches.size());
+    for (size_t bi = 0; bi < branches.size(); ++bi) {
+      Stmt* br = branches[bi];
+      const bool allow_self_setop = (!use_tree && bi == 0);
+      if (br->Sources().empty() || br->IsGroupAll() ||
+          !br->GroupingSets().empty() || !br->GroupingSetKeys().empty() ||
+          br->SelectList().size() != ncols ||
+          !IsSimpleBlock(*br, true, false, false, allow_self_setop)) {
+        return false;
+      }
+      if (br->GroupBy().empty() &&
+          rg::any_of(br->SelectList(), [](const NE& it) {
+            return rd::ContainsAggregate(it.expression);
+          })) {
+        return false;
+      }
+      for (size_t si = 0; si < br->Sources().size(); ++si) {
+        const auto& is = br->Sources()[si];
+        if (!IsPlainTableSource(is) || is.table.empty() ||
+            is.join_type == JT::kFull || (si == 0 && is.join_condition)) {
+          return false;
+        }
+        branch_tables[bi].push_back(is.table);
+      }
+    }
+    struct BranchCol {
+      bool is_const{false};
+      Value const_val{};
+      CteOutMapping mapping{};
+    };
+    vector<std::unordered_map<Str, BranchCol>> branch_outs(branches.size());
+    StrSet seen_names;
+    for (size_t ci = 0; ci < ncols; ++ci) {
+      const Str out_name = OutName(first->SelectList()[ci]);
+      if (out_name.empty()) {
+        continue;
+      }
+      const Str key = Low(out_name);
+      if (!seen_names.insert(key).second) {
+        for (auto& bo : branch_outs) {
+          bo.erase(key);
+        }
+        continue;
+      }
+      vector<BranchCol> per_branch;
+      per_branch.reserve(branches.size());
+      bool col_ok = true;
+      for (size_t bi = 0; bi < branches.size(); ++bi) {
+        const auto& item = branches[bi]->SelectList()[ci];
+        if (IsCol(item.expression)) {
+          const CN& c = Col(item.expression);
+          Str q, tname;
+          const Column* col = nullptr;
+          if (ResolveCteSourceCol(branches[bi]->Sources(), c, ctx, &q, &tname,
+                                  &col) &&
+              col->GetCollation() == 0 &&
+              (branches[bi]->GroupBy().empty() ||
+               MatchesCteGroupKey(branches[bi]->GroupBy(), c, OutName(item)))) {
+            per_branch.push_back(BranchCol{
+                .is_const = false,
+                .mapping =
+                    CteOutMapping{std::move(q), std::move(tname), c.name}});
+            continue;
+          }
+        } else if (IsNonParamConstant(item.expression)) {
+          per_branch.push_back(BranchCol{
+              .is_const = true,
+              .const_val = item.expression->AsConstantValue().GetValue()});
+          continue;
+        }
+        col_ok = false;
+        break;
+      }
+      if (!col_ok) {
+        continue;
+      }
+      for (size_t bi = 0; bi < branches.size(); ++bi) {
+        branch_outs[bi].emplace(key, std::move(per_branch[bi]));
+      }
+    }
+    vector<ExprVec> site_locals;
+    site_locals.reserve(sites.size());
+    for (const auto& site : sites) {
+      const Expr root = site.on_only ? site.on_expr : site.owner->WhereClause();
+      ExprVec local;
+      for (const auto& conj : SplitConjuncts(root)) {
+        if (!conj || !ReferencesOnly(conj, {site.alias}) ||
+            ContainsQueryExpression(conj) ||
+            !DerivedExpressionIsImmutable(conj) || ContainsVolatileCall(conj) ||
+            ContainsParameterSlot(conj)) {
+          continue;
+        }
+        local.push_back(conj);
+      }
+      if (local.empty()) {
+        return false;
+      }
+      site_locals.push_back(std::move(local));
+    }
+    bool any_pushed = false;
+    for (size_t bi = 0; bi < branches.size(); ++bi) {
+      Expr disj;
+      StrSet seen_terms;
+      bool branch_ok = true;
+      for (size_t si = 0; si < sites.size(); ++si) {
+        const auto& site = sites[si];
+        ExprVec terms;
+        bool site_false = false;
+        for (const auto& conj : site_locals[si]) {
+          bool all_mapped = true;
+          Expr rewritten = FoldClosedConstants(MapExpression(
+              conj, [](const Expr& e) { return e->Type() != TT::kQueryExp; },
+              [&](const Expr& e) -> Expr {
+                if (!IsCol(e)) {
+                  return e;
+                }
+                const auto& c = Col(e);
+                if (!IdEq(c.schema, site.alias)) {
+                  all_mapped = false;
+                  return e;
+                }
+                const auto oit = branch_outs[bi].find(Low(c.name));
+                if (oit == branch_outs[bi].end()) {
+                  all_mapped = false;
+                  return e;
+                }
+                if (oit->second.is_const) {
+                  return ConstantValueExp(oit->second.const_val);
+                }
+                return ColExp(oit->second.mapping.source_qual,
+                              oit->second.mapping.source_col);
+              }));
+          if (!all_mapped) {
+            continue;
+          }
+          if (IsNonParamConstant(rewritten)) {
+            const Value& v = rewritten->AsConstantValue().GetValue();
+            if (v.IsNull() || !v.Truthy()) {
+              site_false = true;
+              break;
+            }
+            continue;
+          }
+          terms.push_back(std::move(rewritten));
+        }
+        if (site_false) {
+          continue;
+        }
+        if (terms.empty()) {
+          branch_ok = false;
+          break;
+        }
+        Expr r = CombineConjuncts(terms);
+        if (seen_terms.insert(r->ToString()).second) {
+          disj = disj ? BinExp(disj, BO::kOr, r) : r;
+        }
+      }
+      if (!branch_ok || !disj) {
+        continue;
+      }
+      if (is_safe_and_selective(disj, branch_tables[bi], branches.size(),
+                                branches[bi])) {
+        branches[bi]->SetWhereClause(
+            AndExpr(branches[bi]->WhereClause(), disj));
+        if (!use_tree && bi == 0 && tree != nullptr && tree->first != nullptr) {
+          tree->first->SetWhereClause(branches[bi]->WhereClause());
+        }
+        any_pushed = true;
+      }
+    }
+    return any_pushed;
+  };
+
   size_t pushed = 0;
   size_t restriction_pushed = 0;
   for (const auto& name : entries) {
@@ -2299,7 +2648,7 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
                   return e;
                 }
                 const auto& c = Col(e);
-                if (c.schema != site.alias) {
+                if (!IdEq(c.schema, site.alias)) {
                   all_mapped = false;
                   return e;
                 }
@@ -2323,147 +2672,22 @@ size_t PushSharedCteRestrictions(Stmt* outer, Txn& ctx,
         Expr r = CombineConjuncts(local);
         disj = disj ? BinExp(disj, BO::kOr, r) : r;
       }
-      if (pred_ok && disj) {
-        const auto touched = disj->TouchedColumns();
-        bool safe_and_selective = false;
-        if (!touched.empty()) {
-          if (target_tables.size() == 1) {
-            const Str& chosen = target_tables.front();
-            auto tbl = ctx.GetTable(chosen);
-            if (tbl.HasValue() && tbl.Value()) {
-              Expr stripped = MapExpression(
-                  disj, [](const Expr&) { return true; },
-                  [](const Expr& e) -> Expr {
-                    return IsCol(e) ? ColExp("", Col(e).name) : e;
-                  });
-              if (SafeToReduceEvaluationCountWithSchema(
-                      stripped, tbl.Value()->GetSchema())) {
-                auto stats = ctx.GetStats(chosen);
-                if (stats.HasValue() && stats.Value() &&
-                    stats.Value()->Rows() > 0) {
-                  safe_and_selective =
-                      stats.Value()->EstimateSelectivity(
-                          tbl.Value()->GetSchema(), stripped) < 1.0;
-                } else if (targets.size() > 1) {
-                  safe_and_selective = true;
-                }
-              }
-            }
-          } else {
-            // Multi-table CTE: check whether all touched columns belong to one
-            // table, otherwise validate safety against the combined schema.
-            Str chosen;
-            size_t matches = 0;
-            for (const auto& tn : target_tables) {
-              auto t = ctx.GetTable(tn);
-              if (!t.HasValue() || !t.Value()) {
-                matches = 0;
-                break;
-              }
-              const auto& sc = t.Value()->GetSchema();
-              const size_t hit = rg::count_if(touched, [&](const CN& c) {
-                return sc.Offset(CN("", c.name)) >= 0;
-              });
-              if (hit == 0) {
-                continue;
-              }
-              if (hit != touched.size()) {
-                matches = 2;
-                break;
-              }
-              chosen = tn;
-              ++matches;
-            }
-            if (matches == 1) {
-              auto tbl = ctx.GetTable(chosen);
-              Expr stripped = MapExpression(
-                  disj, [](const Expr&) { return true; },
-                  [](const Expr& e) -> Expr {
-                    return IsCol(e) ? ColExp("", Col(e).name) : e;
-                  });
-              if (tbl.HasValue() && tbl.Value() &&
-                  SafeToReduceEvaluationCountWithSchema(
-                      stripped, tbl.Value()->GetSchema())) {
-                auto stats = ctx.GetStats(chosen);
-                if (stats.HasValue() && stats.Value() &&
-                    stats.Value()->Rows() > 0) {
-                  safe_and_selective =
-                      stats.Value()->EstimateSelectivity(
-                          tbl.Value()->GetSchema(), stripped) < 1.0;
-                } else if (targets.size() > 1) {
-                  safe_and_selective = true;
-                }
-              }
-            } else if (targets.size() == 1) {
-              vector<Column> combined_cols;
-              bool schema_ok = true;
-              for (const auto& src : targets[0]->Sources()) {
-                auto t = ctx.GetTable(src.table);
-                if (!t.HasValue() || !t.Value()) {
-                  schema_ok = false;
-                  break;
-                }
-                const Str qual = SourceEffectiveName(src);
-                const auto& sc = t.Value()->GetSchema();
-                for (slot_t ci = 0; ci < sc.ColumnCount(); ++ci) {
-                  combined_cols.push_back(sc.GetColumn(ci).Projected(
-                      CN(qual, sc.GetColumn(ci).Name().name)));
-                }
-              }
-              if (schema_ok) {
-                const Schema combined_sc("", std::move(combined_cols));
-                if (SafeToReduceEvaluationCountWithSchema(disj, combined_sc)) {
-                  bool all_selective = true;
-                  for (const auto& branch_d : rd::SplitDisjuncts(disj)) {
-                    const auto bt = branch_d->TouchedColumns();
-                    bool branch_sel = false;
-                    for (const auto& src : targets[0]->Sources()) {
-                      const Str qual = SourceEffectiveName(src);
-                      if (bt.empty() || !rg::all_of(bt, [&](const CN& c) {
-                            return IdEq(c.schema, qual) ||
-                                   IdEq(c.schema, src.table);
-                          })) {
-                        continue;
-                      }
-                      auto t = ctx.GetTable(src.table);
-                      auto st = ctx.GetStats(src.table);
-                      if (!t.HasValue() || !t.Value() || !st.HasValue() ||
-                          !st.Value() || st.Value()->Rows() == 0) {
-                        continue;
-                      }
-                      Expr bs = MapExpression(
-                          branch_d, [](const Expr&) { return true; },
-                          [](const Expr& e) -> Expr {
-                            return IsCol(e) ? ColExp("", Col(e).name) : e;
-                          });
-                      if (st.Value()->EstimateSelectivity(
-                              t.Value()->GetSchema(), bs) < 1.0) {
-                        branch_sel = true;
-                        break;
-                      }
-                    }
-                    if (!branch_sel) {
-                      all_selective = false;
-                      break;
-                    }
-                  }
-                  safe_and_selective = all_selective;
-                }
-              }
-            }
-          }
+      if (pred_ok && disj &&
+          is_safe_and_selective(disj, target_tables, targets.size(),
+                                targets.size() == 1 ? targets[0] : nullptr)) {
+        for (auto* t : targets) {
+          t->SetWhereClause(AndExpr(t->WhereClause(), disj));
         }
-        if (safe_and_selective) {
-          for (auto* t : targets) {
-            t->SetWhereClause(AndExpr(t->WhereClause(), disj));
-          }
-          ++restriction_pushed;
-          cte_changed = true;
-        }
+        ++restriction_pushed;
+        cte_changed = true;
       }
       if (try_push_max_limit(body, outputs, sites)) {
         cte_changed = true;
       }
+    } else if (IsSetOp(body) &&
+               try_push_union_branch_restrictions(body, sites)) {
+      ++restriction_pushed;
+      cte_changed = true;
     }
     if (try_prune_unused_columns(name, body, sites)) {
       cte_changed = true;

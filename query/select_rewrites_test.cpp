@@ -1772,6 +1772,8 @@ TEST_F(SelectRewritesTest, PushSharedCteRestrictionsThroughUnionGroupBy) {
   auto exec_stmt = [&](const std::string& q) {
     auto res = engine.Execute(*ctx_, q);
     ASSERT_TRUE(res.HasValue()) << q << " -> " << res.GetStatus();
+    res.Value().Drain();
+    ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << q;
   };
   exec_stmt("CREATE TABLE u_date (d_sk INT64, d_year INT64);");
   exec_stmt("CREATE TABLE u_s1 (s_d INT64, s_k INT64, s_v INT64);");
@@ -1825,6 +1827,190 @@ TEST_F(SelectRewritesTest, PushSharedCteRestrictionsThroughUnionGroupBy) {
     EXPECT_NE(br->WhereClause()->ToString().find("2002"), std::string::npos);
     EXPECT_NE(br->WhereClause()->ToString().find("2001"), std::string::npos);
   }
+}
+
+TEST_F(SelectRewritesTest,
+       PushSharedCteRestrictionsThroughDirectUnionAllGroupBy) {
+  SqlEngine engine(*db_);
+  auto exec_stmt = [&](const std::string& q) {
+    auto res = engine.Execute(*ctx_, q);
+    ASSERT_TRUE(res.HasValue()) << q << " -> " << res.GetStatus();
+    res.Value().Drain();
+    ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess) << q;
+  };
+  exec_stmt("CREATE TABLE du_date (d_sk INT64, d_year INT64);");
+  exec_stmt("CREATE TABLE du_s (s_d INT64, s_k INT64, s_v INT64);");
+  exec_stmt("CREATE TABLE du_w (w_d INT64, w_k INT64, w_v INT64);");
+  exec_stmt("INSERT INTO du_date VALUES (1, 2000), (2, 2001), (3, 2002);");
+  exec_stmt(
+      "INSERT INTO du_s VALUES (1, 1, 90), (2, 1, 10), (3, 1, 20), (3, 2, 5);");
+  exec_stmt(
+      "INSERT INTO du_w VALUES (1, 1, 80), (2, 1, 30), (3, 1, 40), (3, 2, 7);");
+  ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
+  ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+
+  const std::string sql =
+      "WITH year_total AS ("
+      "  SELECT s_k AS k, d_year AS dyear, SUM(s_v) AS total, 's' AS sale_type "
+      "  FROM du_s, du_date WHERE s_d = d_sk GROUP BY s_k, d_year "
+      "  UNION ALL "
+      "  SELECT w_k AS k, d_year AS dyear, SUM(w_v) AS total, 'w' AS sale_type "
+      "  FROM du_w, du_date WHERE w_d = d_sk GROUP BY w_k, d_year"
+      ") "
+      "SELECT s1.k, s1.total, s2.total, w1.total, w2.total "
+      "FROM year_total s1, year_total s2, year_total w1, year_total w2 "
+      "WHERE s1.k = s2.k AND s1.k = w1.k AND s1.k = w2.k "
+      "  AND s1.sale_type = 's' AND s2.sale_type = 's' "
+      "  AND w1.sale_type = 'w' AND w2.sale_type = 'w' "
+      "  AND s1.dyear = 2001 AND s2.dyear = 2002 "
+      "  AND w1.dyear = 2001 AND w2.dyear = 2002 "
+      "ORDER BY s1.k";
+  auto stmt = ParseSelect(sql);
+  ASSERT_NE(stmt, nullptr);
+
+  const size_t pushed = PushSharedCteRestrictions(stmt.get(), *ctx_);
+
+  EXPECT_EQ(pushed, 1U);
+  const SelectStatement& body = *stmt->WithQueries().at("year_total");
+  std::vector<const SelectStatement*> branches;
+  if (const auto& tree = body.GetSetOperationTree(); tree != nullptr) {
+    branches.push_back(tree->first.get());
+    for (const auto& b : tree->branches) {
+      branches.push_back(b.get());
+    }
+  } else {
+    branches.push_back(&body);
+    for (const auto& b : body.UnionAll()) {
+      branches.push_back(b.get());
+    }
+  }
+  ASSERT_EQ(branches.size(), 2U);
+  for (const SelectStatement* br : branches) {
+    ASSERT_NE(br->WhereClause(), nullptr);
+    const std::string pred = br->WhereClause()->ToString();
+    EXPECT_NE(pred.find("2001"), std::string::npos) << pred;
+    EXPECT_NE(pred.find("2002"), std::string::npos) << pred;
+    EXPECT_EQ(pred.find("'s'"), std::string::npos) << pred;
+    EXPECT_EQ(pred.find("'w'"), std::string::npos) << pred;
+  }
+
+  auto res = engine.Execute(*ctx_, sql);
+  ASSERT_TRUE(res.HasValue()) << res.GetStatus();
+  std::vector<Row> rows;
+  Row row;
+  while (res.Value().Next(&row)) {
+    rows.push_back(std::move(row));
+    row = Row();
+  }
+  EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0],
+            Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{20}),
+                 Value(int64_t{30}), Value(int64_t{40})}));
+
+  const std::string unconstrained_sql =
+      "WITH year_total AS ("
+      "  SELECT s_k AS k, d_year AS dyear, SUM(s_v) AS total, 's' AS sale_type "
+      "  FROM du_s, du_date WHERE s_d = d_sk GROUP BY s_k, d_year "
+      "  UNION ALL "
+      "  SELECT w_k AS k, d_year AS dyear, SUM(w_v) AS total, 'w' AS sale_type "
+      "  FROM du_w, du_date WHERE w_d = d_sk GROUP BY w_k, d_year"
+      ") "
+      "SELECT s1.k FROM year_total s1, year_total s2 "
+      "WHERE s1.k = s2.k AND s1.dyear = 2001";
+  auto unconst_stmt = ParseSelect(unconstrained_sql);
+  ASSERT_NE(unconst_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(unconst_stmt.get(), *ctx_), 0U);
+
+  const std::string having_sql =
+      "WITH year_total AS ("
+      "  SELECT s_k AS k, d_year AS dyear, SUM(s_v) AS total, 's' AS sale_type "
+      "  FROM du_s, du_date WHERE s_d = d_sk GROUP BY s_k, d_year HAVING "
+      "  SUM(s_v) > 0 "
+      "  UNION ALL "
+      "  SELECT w_k AS k, d_year AS dyear, SUM(w_v) AS total, 'w' AS sale_type "
+      "  FROM du_w, du_date WHERE w_d = d_sk GROUP BY w_k, d_year"
+      ") "
+      "SELECT s1.k FROM year_total s1, year_total s2 "
+      "WHERE s1.k = s2.k AND s1.dyear = 2001 AND s2.dyear = 2002";
+  auto having_stmt = ParseSelect(having_sql);
+  ASSERT_NE(having_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(having_stmt.get(), *ctx_), 0U);
+
+  const std::string except_sql =
+      "WITH year_total AS ("
+      "  SELECT s_k AS k, d_year AS dyear FROM du_s, du_date WHERE s_d = d_sk "
+      "  EXCEPT DISTINCT "
+      "  SELECT w_k AS k, d_year AS dyear FROM du_w, du_date WHERE w_d = d_sk"
+      ") "
+      "SELECT s1.k FROM year_total s1, year_total s2 "
+      "WHERE s1.k = s2.k AND s1.dyear = 2001 AND s2.dyear = 2002";
+  auto except_stmt = ParseSelect(except_sql);
+  ASSERT_NE(except_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(except_stmt.get(), *ctx_), 0U);
+
+  const std::string alias_mismatch_sql =
+      "WITH year_total AS ("
+      "  SELECT s_k AS k, d_year AS dyear, SUM(s_v) AS total "
+      "  FROM du_s, du_date WHERE s_d = d_sk GROUP BY s_k, d_year "
+      "  UNION ALL "
+      "  SELECT w_k AS x, d_year AS k, SUM(w_v) AS total "
+      "  FROM du_w, du_date WHERE w_d = d_sk GROUP BY k"
+      ") "
+      "SELECT s1.k FROM year_total s1, year_total s2 "
+      "WHERE s1.k = 1 AND s2.k = 2";
+  auto alias_mismatch_stmt = ParseSelect(alias_mismatch_sql);
+  ASSERT_NE(alias_mismatch_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(alias_mismatch_stmt.get(), *ctx_), 0U);
+
+  const std::string shadow_dup_sql =
+      "WITH year_total AS ("
+      "  SELECT SUM(s_v) AS k, s_k AS k FROM du_s GROUP BY s_k "
+      "  UNION ALL "
+      "  SELECT SUM(w_v) AS k, w_k AS k FROM du_w GROUP BY w_k"
+      ") "
+      "SELECT s1.k FROM year_total s1, year_total s2 "
+      "WHERE s1.k = 10 AND s2.k = 20";
+  auto shadow_dup_stmt = ParseSelect(shadow_dup_sql);
+  ASSERT_NE(shadow_dup_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(shadow_dup_stmt.get(), *ctx_), 0U);
+
+  const std::string rollup_sql =
+      "WITH year_total AS ("
+      "  SELECT s_k AS k, d_year AS dyear, SUM(s_v) AS total "
+      "  FROM du_s, du_date WHERE s_d = d_sk GROUP BY ROLLUP(s_k, d_year) "
+      "  UNION ALL "
+      "  SELECT w_k AS k, d_year AS dyear, SUM(w_v) AS total "
+      "  FROM du_w, du_date WHERE w_d = d_sk GROUP BY w_k, d_year"
+      ") "
+      "SELECT s1.k FROM year_total s1, year_total s2 "
+      "WHERE s1.k = s2.k AND s1.dyear = 2001 AND s2.dyear = 2002";
+  auto rollup_stmt = ParseSelect(rollup_sql);
+  ASSERT_NE(rollup_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(rollup_stmt.get(), *ctx_), 0U);
+
+  const std::string branch_alias_sql =
+      "WITH year_total AS ("
+      "  SELECT s_k AS k, d_year AS dyear, SUM(s_v) AS total "
+      "  FROM du_s, du_date WHERE s_d = d_sk GROUP BY s_k, d_year "
+      "  UNION ALL "
+      "  SELECT w_k AS wk, d_year AS my_yr, SUM(w_v) AS total "
+      "  FROM du_w, du_date WHERE w_d = d_sk GROUP BY wk, my_yr"
+      ") "
+      "SELECT s1.k FROM year_total s1, year_total s2 "
+      "WHERE s1.k = s2.k AND s1.dyear = 2001 AND s2.dyear = 2002";
+  auto branch_alias_stmt = ParseSelect(branch_alias_sql);
+  ASSERT_NE(branch_alias_stmt, nullptr);
+  EXPECT_EQ(PushSharedCteRestrictions(branch_alias_stmt.get(), *ctx_), 1U);
+  const SelectStatement& ba_body =
+      *branch_alias_stmt->WithQueries().at("year_total");
+  const SelectStatement* ba_b1 =
+      ba_body.GetSetOperationTree() != nullptr
+          ? ba_body.GetSetOperationTree()->branches[0].get()
+          : ba_body.UnionAll()[0].get();
+  ASSERT_NE(ba_b1->WhereClause(), nullptr);
+  EXPECT_NE(ba_b1->WhereClause()->ToString().find("2001"), std::string::npos);
+  EXPECT_NE(ba_b1->WhereClause()->ToString().find("2002"), std::string::npos);
 }
 
 TEST_F(SelectRewritesTest,
