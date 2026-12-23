@@ -1036,6 +1036,104 @@ bool SubtreeSafeToDrop(const Memo& m,
   });
 }
 
+bool ExprRefsBareNames(const Expr& e, const StrSet& names) {
+  if (!e || names.empty()) {
+    return false;
+  }
+  return rg::any_of(e->TouchedColumns(), [&](const Col& c) {
+    return c.schema.empty() && !c.name.empty() &&
+           names.contains(AsciiToLower(c.name));
+  });
+}
+
+void CollectBareOutputNames(const LogicalNode& n,  // NOLINT(misc-no-recursion)
+                            StrSet* out, size_t depth = 0) {
+  if (depth > 64) {
+    return;
+  }
+  const LE& e = n.expr;
+  if (e.operation == LO::kJoin &&
+      e.join_type == static_cast<uint8_t>(JoinKind::kMark) &&
+      e.mark_column.schema.empty() && !e.mark_column.name.empty()) {
+    out->insert(AsciiToLower(e.mark_column.name));
+  }
+  if (rd::OneOf(e.operation, LO::kProjection, LO::kAggregation, LO::kWindow,
+                LO::kDistinct)) {
+    for (const NE& ne : e.target_list) {
+      if (!ne.name.empty()) {
+        out->insert(AsciiToLower(ne.name));
+      }
+    }
+  }
+  for (size_t i = 0; i < e.output_schema.ColumnCount(); ++i) {
+    const Col& c = e.output_schema.GetColumn(i).Name();
+    if (c.schema.empty() && !c.name.empty()) {
+      out->insert(AsciiToLower(c.name));
+    }
+  }
+  for (const auto& k : n.kids) {
+    if (k != nullptr) {
+      CollectBareOutputNames(*k, out, depth + 1);
+    }
+  }
+}
+
+bool NodeSubtreeRefsBareNames(
+    const LogicalNode& n,  // NOLINT(misc-no-recursion)
+    const StrSet& names, size_t depth = 0) {
+  if (depth > 64 || names.empty()) {
+    return false;
+  }
+  const LE& e = n.expr;
+  if (ExprRefsBareNames(n.scan_filter, names) ||
+      (rd::HasPred(e) && ExprRefsBareNames(*e.predicate, names)) ||
+      (e.demand_guard && ExprRefsBareNames(*e.demand_guard, names)) ||
+      rg::any_of(e.target_list,
+                 [&](const NE& t) {
+                   return ExprRefsBareNames(t.expression, names);
+                 }) ||
+      rg::any_of(e.grouping_sets,
+                 [&](const Expr& x) { return ExprRefsBareNames(x, names); }) ||
+      rg::any_of(e.partition_by,
+                 [&](const Expr& x) { return ExprRefsBareNames(x, names); })) {
+    return true;
+  }
+  return rg::any_of(n.kids, [&](const NodePtr& k) {
+    return k != nullptr && NodeSubtreeRefsBareNames(*k, names, depth + 1);
+  });
+}
+
+bool AncestorsRefBareNames(const std::vector<AntiAncestor>& ancestors,
+                           const StrSet& names) {
+  if (names.empty()) {
+    return false;
+  }
+  for (const AntiAncestor& anc : ancestors) {
+    const LogicalNode& an = *anc.node;
+    const LE& ae = an.expr;
+    if ((rd::HasPred(ae) && ExprRefsBareNames(*ae.predicate, names)) ||
+        (ae.demand_guard && ExprRefsBareNames(*ae.demand_guard, names)) ||
+        rg::any_of(ae.target_list,
+                   [&](const NE& t) {
+                     return ExprRefsBareNames(t.expression, names);
+                   }) ||
+        rg::any_of(
+            ae.grouping_sets,
+            [&](const Expr& x) { return ExprRefsBareNames(x, names); }) ||
+        rg::any_of(ae.partition_by, [&](const Expr& x) {
+          return ExprRefsBareNames(x, names);
+        })) {
+      return true;
+    }
+    if (ae.operation == LO::kApply && anc.child_idx == 0 &&
+        an.kids.size() == 2 && an.kids[1] != nullptr &&
+        NodeSubtreeRefsBareNames(*an.kids[1], names)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool AncestorsDropRelations(const Memo& m,
                             const std::vector<AntiAncestor>& ancestors,
                             const StrSet& dropped_rels) {
@@ -1566,8 +1664,11 @@ size_t SimplifySelAndJoinsRec(const Memo& m, PropCache& props,
       const StrSet krels = rd::RelSet(kept.relations);
       const bool rels_disjoint =
           rg::none_of(drels, [&](const Str& r) { return krels.contains(r); });
+      StrSet drop_bare;
+      CollectBareOutputNames(drop, &drop_bare);
       if (rels_disjoint && SubtreeSafeToDrop(m, drop) &&
-          AncestorsDropRelations(m, ancestors, drels)) {
+          AncestorsDropRelations(m, ancestors, drels) &&
+          !AncestorsRefBareNames(ancestors, drop_bare)) {
         const LP& dp = props.Get(drop);
         bool drop_at_most_one = dp.max_1_row || dp.is_empty;
         if (!drop_at_most_one && rd::HasPred(node->expr)) {

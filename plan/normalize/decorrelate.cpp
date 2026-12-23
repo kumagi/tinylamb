@@ -1627,11 +1627,15 @@ bool TryDecorrelateSelection(NodePtr& node, JoinKind kind,
                              const cascades::Memo* ctx_memo,
                              const DecorrelateOptions& options,
                              const StrSet& outer_bare_synth) {
+  if (kind == JoinKind::kNullAwareAnti) {
+    return false;
+  }
   const StrSet outer_set(node->kids[0]->relations.begin(),
                          node->kids[0]->relations.end());
   NodePtr& inner = node->kids[1];
   if (inner->expr.operation != LO::kSelection || inner->kids.size() != 1 ||
-      !rd::HasPred(inner->expr) || inner->sample_barrier) {
+      !rd::HasPred(inner->expr) || inner->sample_barrier ||
+      SubtreeHasVolatileOrSample(*inner)) {
     return false;
   }
   if (NodeRefsScope(*inner->kids[0], outer_set, outer_bare_synth)) {
@@ -1731,13 +1735,14 @@ bool TryDecorrelateProjectionOverSelection(NodePtr& node, JoinKind kind,
                                            const cascades::Memo* ctx_memo,
                                            const DecorrelateOptions& options,
                                            const StrSet& outer_bare_synth) {
-  if (options.demand_guard) {
+  if (options.demand_guard || kind == JoinKind::kNullAwareAnti) {
     return false;
   }
   const StrSet outer_set(node->kids[0]->relations.begin(),
                          node->kids[0]->relations.end());
   NodePtr& inner = node->kids[1];
   if (inner->expr.operation != LO::kProjection || inner->kids.size() != 1 ||
+      SubtreeHasVolatileOrSample(*inner) ||
       TargetsTouchScope(inner->expr.target_list, outer_set, outer_bare_synth)) {
     return false;
   }
@@ -1760,7 +1765,9 @@ bool TryDecorrelateProjectionOverSelection(NodePtr& node, JoinKind kind,
   for (const NamedExpression& ne : inner->expr.target_list) {
     if (ne.expression && ne.expression->Type() == TT::kColumnValue) {
       const Col c = ne.expression->AsColumnValue().GetColumnName();
-      projected_cols.insert(c.ToString());
+      if (ne.name.empty() || IdentifierEquals(ne.name, c.name)) {
+        projected_cols.insert(c.ToString());
+      }
     }
   }
   for (const Expr& cc : corr_conjs) {

@@ -531,13 +531,20 @@ Expr BuildEqualityOnAllColumns(const Memo& memo, const LE& expr, GroupId lid,
     }
     return !c.schema.empty() || g.relations.size() <= 1;
   };
+  const auto col_matches_output = [](const NE& ne) {
+    if (!IsCol(ne.expression)) {
+      return false;
+    }
+    return ne.name.empty() ||
+           IdentifierEquals(ne.name, ColOf(ne.expression).name);
+  };
   const auto resolve = [&](const Group& g, size_t i, Col col,
                            const std::string& rel) -> std::optional<Col> {
     const auto it = rg::find_if(
         g.expressions, [](const LE& e) { return !e.target_list.empty(); });
     if (it != g.expressions.end()) {
       if (i >= it->target_list.size() ||
-          !IsCol(it->target_list[i].expression)) {
+          !col_matches_output(it->target_list[i])) {
         return std::nullopt;
       }
       col = ColOf(it->target_list[i].expression);
@@ -595,7 +602,7 @@ Expr BuildEqualityOnAllColumns(const Memo& memo, const LE& expr, GroupId lid,
     auto [rs, rt] = meta(rg_);
     if (!lt.empty() && lt.size() == rt.size()) {
       for (size_t i = 0; i < lt.size(); ++i) {
-        if (!IsCol(lt[i].expression) || !IsCol(rt[i].expression) ||
+        if (!col_matches_output(lt[i]) || !col_matches_output(rt[i]) ||
             !push(ColOf(lt[i].expression), ColOf(rt[i].expression),
                   std::nullopt, std::nullopt)) {
           return {};
