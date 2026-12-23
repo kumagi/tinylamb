@@ -17,12 +17,14 @@
 """frontier_bench: offline Phase 4-5 synthetic benchmark suite (plan §7.3 ⑤).
 
 Deterministic, stdlib-only harness over a built `tinylamb` CLI binary covering
-all 9 Phase 4-5 frontier areas (12 cases):
+all 11 Phase 4-5 frontier areas (14 cases):
   - G4 `skip_scan_q32`       (IndexSkipScan on non-leading composite index col)
   - G4 `iejoin_q46`          (IEJoin on 2-attribute 2-inequality join)
   - G4 `vector_search_pre`   (VECTOR_SEARCH HNSW CBO, 1% selective pre-filter)
   - G4 `vector_search_post`  (VECTOR_SEARCH HNSW CBO, 80% post-filter)
   - G4 `vector_search_exact` (exact ORDER BY COSINE_DISTANCE, no implicit ANN)
+  - G4 `merge_forced_spill`  (MERGE INTO under forced OOC spill + 8 MiB cap)
+  - G4 `async_tier_up_parity` (M12 async Tier-up vs TINYLAMB_JIT_SYNC=1 parity + cold/warm timing)
   - G5 `dhj_diamond`         (Diamond Hardened Joins, N:M diamond)
   - G5 `yannakakis_acyclic`  (Yannakakis+ 5-table acyclic chain, dangling fanout)
   - G5 `parachute_fk`        (Parachute 1-pass SIP on enforced REFERENCES FKs)
@@ -131,6 +133,11 @@ class CaseSpec:
   approximate: bool = False
   needs_compact: bool = False
   is_mv_lifecycle: bool = False
+  is_dml: bool = False
+  verify_sql: str | None = None
+  require_spill: bool = False
+  env_overrides: tuple[tuple[str, str], ...] = ()
+  compare_sync_env: bool = False
   build_setup: Callable[[int], Iterator[str]] = lambda _: iter(())
   build_oracle: Callable[[int], CaseOracle] = lambda _: CaseOracle()
 
@@ -759,8 +766,81 @@ def _oracle_mv_spjg(scale: int) -> CaseOracle:
   )
 
 
+def _setup_merge_forced_spill(scale: int) -> Iterator[str]:
+  n = 2_000 * scale
+  tgt_pad = "t" * 256
+  src_pad = "s" * 256
+  yield (
+      "CREATE TABLE mg_tgt (id INT64 PRIMARY KEY, k INT64 NOT NULL, "
+      "v INT64 NOT NULL, pad STRING NOT NULL);"
+  )
+  yield (
+      "CREATE TABLE mg_src (id INT64 PRIMARY KEY, k INT64 NOT NULL, "
+      "nv INT64 NOT NULL, pad STRING NOT NULL);"
+  )
+  yield from _iter_insert_stmts(
+      "mg_tgt",
+      (f"({i},{i},{(i % 100) + 1},'{tgt_pad}')" for i in range(n)),
+      batch_size=200,
+  )
+  yield from _iter_insert_stmts(
+      "mg_src",
+      (f"({n + j},{j + n // 2},{(j % 50) + 1000},'{src_pad}')" for j in range(n)),
+      batch_size=200,
+  )
+  yield "ANALYZE TABLE mg_tgt;"
+  yield "ANALYZE TABLE mg_src;"
+
+
+def _oracle_merge_forced_spill(scale: int) -> CaseOracle:
+  n = 2_000 * scale
+  half = n // 2
+  kept_sum = sum((i % 100) + 1 for i in range(half))
+  src_sum = sum((j % 50) + 1000 for j in range(n))
+  return CaseOracle(
+      expected_rows=1,
+      expected_output=(f"[{n + half}, {kept_sum + src_sum}]",),
+      ordered=True,
+  )
+
+
+def _setup_async_tier_up(scale: int) -> Iterator[str]:
+  n = 20_000 * scale
+  yield (
+      "CREATE TABLE at_fact (id INT64 PRIMARY KEY, a INT64 NOT NULL, "
+      "b INT64 NOT NULL, v INT64 NOT NULL);"
+  )
+  yield from _iter_insert_stmts(
+      "at_fact",
+      (f"({i},{i % 100},{(i * 7) % 100},{(i % 41) + 1})" for i in range(n)),
+  )
+  yield "ANALYZE TABLE at_fact;"
+
+
+def _oracle_async_tier_up(scale: int) -> CaseOracle:
+  n = 20_000 * scale
+  cnt = 0
+  s1 = 0
+  s2 = 0
+  for i in range(n):
+    a = i % 100
+    b = (i * 7) % 100
+    if a + b < 100:
+      continue
+    v = (i % 41) + 1
+    cnt += 1
+    s1 += a * 3 + b * 7 + v
+    if a % 5 == 0:
+      s2 += v
+  return CaseOracle(
+      expected_rows=1,
+      expected_output=(f"[{cnt}, {s1}, {s2}]",),
+      ordered=True,
+  )
+
+
 def build_cases() -> tuple[CaseSpec, ...]:
-  """Return the canonical 12-case Phase 4-5 frontier benchmark catalog."""
+  """Return the canonical 14-case Phase 4-5 frontier benchmark catalog."""
   return (
       CaseSpec(
           name="skip_scan_q32",
@@ -838,6 +918,49 @@ def build_cases() -> tuple[CaseSpec, ...]:
           forbid_pattern=r"\b(?:VectorIndexScan|HnswScan|approx=true)\b",
           build_setup=_setup_vs_docs,
           build_oracle=_oracle_vs_exact,
+      ),
+      CaseSpec(
+          name="merge_forced_spill",
+          family="MERGE",
+          gate="G4",
+          description="MERGE INTO (matched UPDATE + unmatched INSERT) under forced OOC spill",
+          fixture_group="merge_spill",
+          sql=(
+              "MERGE INTO mg_tgt t USING mg_src s ON t.k = s.k "
+              "WHEN MATCHED THEN UPDATE SET v = s.nv "
+              "WHEN NOT MATCHED THEN INSERT (id, k, v, pad) "
+              "VALUES (s.id, s.k, s.nv, s.pad)"
+          ),
+          verify_sql="SELECT COUNT(*), SUM(v) FROM mg_tgt",
+          marker_pattern=r"\bMerge\b",
+          is_dml=True,
+          require_spill=True,
+          env_overrides=(
+              ("TINYLAMB_ALWAYS_SPILL", "1"),
+              ("TINYLAMB_QUERY_MEMORY_BYTES", str(8 * 1024 * 1024)),
+          ),
+          build_setup=_setup_merge_forced_spill,
+          build_oracle=_oracle_merge_forced_spill,
+      ),
+      CaseSpec(
+          name="async_tier_up_parity",
+          family="M12AsyncTierUp",
+          gate="G4",
+          description="M12 async Tier-up vs TINYLAMB_JIT_SYNC=1 parity and cold/warm latency",
+          fixture_group="async_tier_up",
+          sql=(
+              "SELECT COUNT(*), SUM(a * 3 + b * 7 + v), "
+              "SUM(CASE WHEN MOD(a, 5) = 0 THEN v ELSE 0 END) "
+              "FROM at_fact WHERE a + b >= 100"
+          ),
+          marker_pattern=(
+              r"(?i)(?:lamb_(?:agg_fused|for_jit|fused_jit|stage|dict_jit"
+              r"|rle_jit|select_jit|project_jit|group_jit)_batches"
+              r"|llvm_stages|jit_compiles)=[1-9]\d*|async_tier"
+          ),
+          compare_sync_env=True,
+          build_setup=_setup_async_tier_up,
+          build_oracle=_oracle_async_tier_up,
       ),
       CaseSpec(
           name="dhj_diamond",
@@ -1035,20 +1158,106 @@ def build_session_script(
     warmup: int,
     runs: int,
     include_result: bool = True,
+    result_last: bool = False,
 ) -> str:
   """Build a single read-only warm-session script with sentinel markers."""
   stmt = sql.strip().rstrip(";")
   lines = ["BEGIN READ ONLY;"]
-  if include_result:
-    lines.append(f"SELECT '__FB_RES_BEGIN__{name}__';")
-    lines.append(f"{stmt};")
-    lines.append(f"SELECT '__FB_RES_END__{name}__';")
+  res_block = [
+      f"SELECT '__FB_RES_BEGIN__{name}__';",
+      f"{stmt};",
+      f"SELECT '__FB_RES_END__{name}__';",
+  ]
+  if include_result and not result_last:
+    lines.extend(res_block)
   for rep in range(warmup + runs):
     lines.append(f"SELECT '__FB_EA_BEGIN__{name}__{rep}__';")
     lines.append(f"EXPLAIN ANALYZE {stmt};")
     lines.append(f"SELECT '__FB_EA_END__{name}__{rep}__';")
+  if include_result and result_last:
+    lines.extend(res_block)
   lines.append("COMMIT;")
   return "\n".join(lines) + "\n"
+
+
+def _copy_db_files(src_db: Path, dst_db: Path) -> None:
+  """Copy all sidecar files belonging to `src_db` (exact name or `<name>.*`)."""
+  prefix = f"{src_db.name}."
+  dst_db.parent.mkdir(parents=True, exist_ok=True)
+  for entry in src_db.parent.iterdir():
+    if entry.name == src_db.name or entry.name.startswith(prefix):
+      suffix = entry.name[len(src_db.name) :]
+      target = dst_db.parent / f"{dst_db.name}{suffix}"
+      if entry.is_dir():
+        shutil.copytree(entry, target)
+      else:
+        shutil.copy2(entry, target)
+
+
+def _run_dml_case_sessions(
+    binary: Path,
+    src_db: Path,
+    work_dir: Path,
+    case: CaseSpec,
+    *,
+    env: dict[str, str],
+    warmup: int,
+    runs: int,
+    timeout_s: float,
+) -> tuple[int, str, str, bool]:
+  """Run DML verification and each EXPLAIN ANALYZE rep on a fresh DB copy.
+
+  `main.cpp` clears `pending_output` on `ROLLBACK`, so cloning the fixture DB
+  per autocommit invocation preserves identical base state while returning rows.
+  """
+  assert case.verify_sql is not None
+  stmt = case.sql.strip().rstrip(";")
+  vstmt = case.verify_sql.strip().rstrip(";")
+  steps: list[tuple[str, str]] = [
+      (
+          "res",
+          "\n".join([
+              f"{stmt};",
+              f"SELECT '__FB_RES_BEGIN__{case.name}__';",
+              f"{vstmt};",
+              f"SELECT '__FB_RES_END__{case.name}__';",
+          ])
+          + "\n",
+      ),
+  ]
+  for rep in range(warmup + runs):
+    steps.append((
+        f"rep{rep}",
+        "\n".join([
+            f"SELECT '__FB_EA_BEGIN__{case.name}__{rep}__';",
+            f"EXPLAIN ANALYZE {stmt};",
+            f"SELECT '__FB_EA_END__{case.name}__{rep}__';",
+        ])
+        + "\n",
+    ))
+
+  outs: list[str] = []
+  errs: list[str] = []
+  for tag, script in steps:
+    step_dir = work_dir / f"dml_{case.name}_{tag}"
+    dst_db = step_dir / src_db.name
+    _copy_db_files(src_db, dst_db)
+    try:
+      rc, out, err, timed_out = _run_cli(
+          binary,
+          dst_db,
+          script,
+          env=env,
+          timeout_s=timeout_s,
+      )
+      outs.append(out)
+      if err:
+        errs.append(err)
+      if timed_out or rc != 0 or _SQL_ERR_RE.search(f"{out}\n{err}"):
+        return rc, "\n".join(outs), "\n".join(errs), timed_out
+    finally:
+      shutil.rmtree(step_dir, ignore_errors=True)
+  return 0, "\n".join(outs), "\n".join(errs), False
 
 
 def parse_session_sections(stdout: str) -> dict[str, list[str]]:
@@ -1533,6 +1742,8 @@ def run_suite(
           "approximate": case.approximate,
           "needs_compact": case.needs_compact,
           "compacted": compacted,
+          "require_spill": case.require_spill,
+          "compare_sync_env": case.compare_sync_env,
           "status": "error",
           "error": None,
           "mismatch": None,
@@ -1574,16 +1785,39 @@ def run_suite(
       if oracle.ann_top_k is not None:
         base_rec["min_recall"] = oracle.ann_min_recall
 
-      script = build_session_script(
-          case.name, case.sql, warmup=warmup, runs=runs, include_result=True
-      )
-      rc, out, err, timed_out = _run_cli(
-          binary,
-          db,
-          script,
-          env=env,
-          timeout_s=timeout_s * max(1, 1 + warmup + runs),
-      )
+      case_env = env
+      if case.env_overrides:
+        case_env = env.copy()
+        for k, v in case.env_overrides:
+          case_env[k] = v
+
+      if case.is_dml:
+        rc, out, err, timed_out = _run_dml_case_sessions(
+            binary,
+            db,
+            work,
+            case,
+            env=case_env,
+            warmup=warmup,
+            runs=runs,
+            timeout_s=timeout_s,
+        )
+      else:
+        script = build_session_script(
+            case.name,
+            case.sql,
+            warmup=warmup,
+            runs=runs,
+            include_result=True,
+            result_last=case.compare_sync_env,
+        )
+        rc, out, err, timed_out = _run_cli(
+            binary,
+            db,
+            script,
+            env=case_env,
+            timeout_s=timeout_s * max(1, 1 + warmup + runs),
+        )
       raw_blocks.append(f"=== {case.name} (rc={rc}) ===\n{out}")
       combined = f"{out}\n{err}"
       if timed_out:
@@ -1624,6 +1858,11 @@ def run_suite(
       max_rss: int | None = None
       missing_rep: str | None = None
 
+      cold_ea = (
+          parse_explain_block(sections[f"EA:{case.name}:0"])
+          if f"EA:{case.name}:0" in sections
+          else None
+      )
       for rep in range(warmup, warmup + runs):
         ea_key = f"EA:{case.name}:{rep}"
         if ea_key not in sections:
@@ -1635,6 +1874,7 @@ def run_suite(
           break
         if (
             not case.approximate
+            and not case.is_dml
             and ea["actual_rows"] is not None
             and ea["actual_rows"] != ver["row_count"]
         ):
@@ -1693,6 +1933,85 @@ def run_suite(
         continue
 
       base_rec["status"] = "ok"
+      if case.compare_sync_env:
+        sync_env = case_env.copy()
+        sync_env["TINYLAMB_JIT_SYNC"] = "1"
+        s_script = build_session_script(
+            case.name,
+            case.sql,
+            warmup=warmup,
+            runs=runs,
+            include_result=True,
+            result_last=True,
+        )
+        s_rc, s_out, s_err, s_to = _run_cli(
+            binary,
+            db,
+            s_script,
+            env=sync_env,
+            timeout_s=timeout_s * max(1, 1 + warmup + runs),
+        )
+        raw_blocks.append(f"=== {case.name}:sync (rc={s_rc}) ===\n{s_out}")
+        if s_to or s_rc != 0 or _SQL_ERR_RE.search(f"{s_out}\n{s_err}"):
+          base_rec["status"] = "error"
+          base_rec["error"] = (
+              f"TINYLAMB_JIT_SYNC=1 run failed (rc={s_rc}): "
+              f"{(s_err or s_out).strip()[:400]}"
+          )
+          results.append(base_rec)
+          continue
+        s_secs = parse_session_sections(s_out)
+        if res_key not in s_secs:
+          base_rec["status"] = "error"
+          base_rec["error"] = f"sync run missing result sentinel {res_key}"
+          results.append(base_rec)
+          continue
+        s_ver = verify_case_rows(s_secs[res_key], oracle)
+        s_cold = (
+            parse_explain_block(s_secs[f"EA:{case.name}:0"])["exec_ms"]
+            if f"EA:{case.name}:0" in s_secs
+            else None
+        )
+        s_warm_samples: list[float] = []
+        for rep in range(warmup, warmup + runs):
+          ek = f"EA:{case.name}:{rep}"
+          if ek in s_secs:
+            ms = parse_explain_block(s_secs[ek])["exec_ms"]
+            if ms is not None:
+              s_warm_samples.append(ms)
+        a_cold = cold_ea["exec_ms"] if cold_ea is not None else None
+        digest_match = s_ver["result_digest"] == ver["result_digest"]
+        base_rec["async_tier_up"] = {
+            "async_cold_ms": a_cold,
+            "sync_cold_ms": s_cold,
+            "cold_ratio": (
+                round(a_cold / s_cold, 4)
+                if (_is_pos(a_cold) and _is_pos(s_cold))
+                else None
+            ),
+            "async_warm_ms": base_rec["exec_ms_median"],
+            "sync_warm_ms": (
+                round(statistics.median(s_warm_samples), 6)
+                if s_warm_samples
+                else None
+            ),
+            "sync_digest": s_ver["result_digest"],
+            "digest_match": digest_match,
+        }
+        if not s_ver["ok"]:
+          base_rec["status"] = "mismatch"
+          base_rec["mismatch"] = f"sync run mismatch: {s_ver['mismatch']}"
+          results.append(base_rec)
+          continue
+        if not digest_match:
+          base_rec["status"] = "mismatch"
+          base_rec["mismatch"] = (
+              "async vs TINYLAMB_JIT_SYNC=1 digest mismatch: "
+              f"async={str(ver['result_digest'])[:12]} "
+              f"sync={str(s_ver['result_digest'])[:12]}"
+          )
+          results.append(base_rec)
+          continue
       if case.is_mv_lifecycle:
         mv_info = _run_mv_lifecycle_tail(
             binary,
@@ -1822,6 +2141,23 @@ def evaluate_gate(
       failures.append(
           f"{name}: requires TLCS compaction (--compact-bin) at {gate}"
       )
+    if r.get("require_spill") and int(r.get("spill_bytes") or 0) <= 0:
+      failures.append(
+          f"{name}: expected spill_bytes > 0 under forced spill at {gate}"
+      )
+    if r.get("compare_sync_env"):
+      at = r.get("async_tier_up")
+      if not isinstance(at, dict):
+        failures.append(f"{name}: missing async_tier_up telemetry at {gate}")
+      else:
+        if not at.get("digest_match"):
+          failures.append(
+              f"{name}: async vs TINYLAMB_JIT_SYNC=1 digest mismatch at {gate}"
+          )
+        if at.get("async_cold_ms") is None or at.get("sync_cold_ms") is None:
+          failures.append(
+              f"{name}: missing cold execution timing telemetry at {gate}"
+          )
     mv = r.get("mv")
     if isinstance(mv, dict):
       if mv.get("stale_used_mv"):
@@ -2027,6 +2363,11 @@ def format_run_markdown(report: dict[str, Any]) -> str:
       notes.append(f"refresh={r['refresh_status']}")
     if r.get("compacted"):
       notes.append("tlcs")
+    if isinstance(at := r.get("async_tier_up"), dict):
+      notes.append(
+          f"cold={_fmt_num(at.get('async_cold_ms'), '.2f')}/"
+          f"{_fmt_num(at.get('sync_cold_ms'), '.2f')}ms"
+      )
     if r.get("mismatch"):
       notes.append(str(r["mismatch"])[:80])
     elif r.get("error"):
@@ -2166,7 +2507,7 @@ def build_parser() -> argparse.ArgumentParser:
   ap = argparse.ArgumentParser(description=__doc__)
   sub = ap.add_subparsers(dest="command", required=True)
 
-  lp = sub.add_parser("list-cases", help="Print the 12 synthetic frontier cases")
+  lp = sub.add_parser("list-cases", help="Print the 14 synthetic frontier cases")
   lp.set_defaults(func=_cmd_list_cases)
 
   rp = sub.add_parser("run", help="Run synthetic frontier cases against tinylamb")

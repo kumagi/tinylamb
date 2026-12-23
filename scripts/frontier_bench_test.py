@@ -38,7 +38,7 @@ class FrontierBenchTest(unittest.TestCase):
     names = [c.name for c in cases]
     families = {c.family for c in cases}
 
-    self.assertEqual(len(cases), 12)
+    self.assertEqual(len(cases), 14)
     self.assertEqual(len(names), len(set(names)))
     self.assertEqual(
         families,
@@ -46,6 +46,8 @@ class FrontierBenchTest(unittest.TestCase):
             "IndexSkipScan",
             "IEJoin",
             "VECTOR_SEARCH",
+            "MERGE",
+            "M12AsyncTierUp",
             "DHJ",
             "Yannakakis+",
             "Parachute",
@@ -95,6 +97,14 @@ class FrontierBenchTest(unittest.TestCase):
     self.assertEqual(mv.expected_rows, 15)
     self.assertEqual(len(mv.mv_rollup_output), 3)
     self.assertNotEqual(mv.expected_output, mv.mv_post_mutate_output)
+
+    mg = by_name["merge_forced_spill"].build_oracle(1)
+    self.assertEqual(mg.expected_rows, 1)
+    self.assertEqual(mg.expected_output, ("[3000, 2099500]",))
+
+    at = by_name["async_tier_up_parity"].build_oracle(1)
+    self.assertEqual(at.expected_rows, 1)
+    self.assertTrue(at.expected_output[0].startswith("["))
 
   def test_chunk_sql_statements_respects_byte_budget(self):
     stmts = [f"INSERT INTO t VALUES ({i}, '{'x' * 40}');" for i in range(10)]
@@ -333,7 +343,82 @@ class FrontierBenchTest(unittest.TestCase):
     with contextlib.redirect_stdout(buf):
       rc = fb.main(["list-cases"])
     self.assertEqual(rc, 0)
-    self.assertEqual(len(buf.getvalue().strip().splitlines()), 12)
+    self.assertEqual(len(buf.getvalue().strip().splitlines()), 14)
+
+  def test_dml_copy_result_last_and_g4_gates(self):
+    with tempfile.TemporaryDirectory() as td:
+      src = Path(td) / "src" / "db_mg"
+      src.parent.mkdir()
+      for fname in ("db_mg", "db_mg.db", "db_mg.log", "db_mg2.db"):
+        (src.parent / fname).write_text(fname)
+      dst = Path(td) / "dst" / "db_mg"
+
+      fb._copy_db_files(src, dst)
+
+      copied = sorted(p.name for p in dst.parent.iterdir())
+      self.assertEqual(copied, ["db_mg", "db_mg.db", "db_mg.log"])
+
+    default_script = fb.build_session_script("q", "SELECT 1", warmup=0, runs=1)
+    cold_first = fb.build_session_script(
+        "q", "SELECT 1", warmup=0, runs=1, result_last=True
+    )
+    self.assertLess(
+        default_script.index("FB_RES_BEGIN"),
+        default_script.index("FB_EA_BEGIN"),
+    )
+    self.assertLess(
+        cold_first.index("FB_EA_BEGIN"),
+        cold_first.index("FB_RES_BEGIN"),
+    )
+
+    at_case = {c.name: c for c in fb.build_cases()}["async_tier_up_parity"]
+    self.assertRegex("lamb_agg_fused_batches=20", at_case.marker_pattern)
+    self.assertRegex("jit_compiles=1", at_case.marker_pattern)
+    self.assertNotRegex(
+        "lamb_agg_fused_batches=0 jit_compiles=0", at_case.marker_pattern
+    )
+
+    no_spill = {
+        "name": "merge_forced_spill",
+        "gate": "G4",
+        "status": "ok",
+        "marker_fired": True,
+        "require_spill": True,
+        "spill_bytes": 0,
+        "exec_ms_median": 5.0,
+    }
+    bad_async = {
+        "name": "async_tier_up_parity",
+        "gate": "G4",
+        "status": "ok",
+        "marker_fired": True,
+        "compare_sync_env": True,
+        "async_tier_up": {
+            "async_cold_ms": 1.0,
+            "sync_cold_ms": None,
+            "digest_match": False,
+        },
+        "exec_ms_median": 1.0,
+    }
+    good_g4 = [
+        {**no_spill, "spill_bytes": 65536},
+        {
+            **bad_async,
+            "async_tier_up": {
+                "async_cold_ms": 1.2,
+                "sync_cold_ms": 8.5,
+                "digest_match": True,
+            },
+        },
+    ]
+
+    f_bad, _ = fb.evaluate_gate([no_spill, bad_async], gate="G4")
+    f_good, _ = fb.evaluate_gate(good_g4, gate="G4")
+
+    self.assertTrue(any("spill_bytes > 0" in m for m in f_bad))
+    self.assertTrue(any("digest mismatch" in m for m in f_bad))
+    self.assertTrue(any("cold execution timing" in m for m in f_bad))
+    self.assertEqual(f_good, [])
 
 
 if __name__ == "__main__":

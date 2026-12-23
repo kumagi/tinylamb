@@ -131,10 +131,12 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
 - `frontier_bench.py` — opt-in offline Phase 4–5 synthetic benchmark suite
   (`list-cases` / `run` / `compare`, stdlib-only, chunked `<16 MiB` stdin,
   reopened warm-session `EXPLAIN ANALYZE` + exact/ANN oracle verification)
-  covering 12 deterministic cases across `IndexSkipScan`, `IEJoin`,
-  `VECTOR_SEARCH` (pre/post/exact), `DHJ`, `Yannakakis+`, `Parachute` (optional
-  `--compact-bin`), `FreeJoin` (triangle/4-clique), `L1a`, and `MV` SPJG
-  (match, rollup, DML stale invalidation, `REFRESH`/`DROP`); supports
+  covering 14 deterministic cases across `IndexSkipScan`, `IEJoin`,
+  `VECTOR_SEARCH` (pre/post/exact), `MERGE` (forced spill), `M12AsyncTierUp`
+  (async vs `TINYLAMB_JIT_SYNC=1` parity + cold/warm timing), `DHJ`,
+  `Yannakakis+`, `Parachute` (optional `--compact-bin`), `FreeJoin`
+  (triangle/4-clique), `L1a`, and `MV` SPJG (match, rollup, DML stale
+  invalidation, `REFRESH`/`DROP`); supports
   `--gate G4|G5`, `--require-supported`, `--scale`, `--only`, `--json`,
   `--markdown`, `--save-raw`, and `compare` (`--fail-on-diff` default on).
 - `compliance_summary.py` — runs the `googlesql_compliance_test` binary and
