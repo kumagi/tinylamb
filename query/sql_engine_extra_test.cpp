@@ -8056,6 +8056,15 @@ TEST_F(SqlEngineExtraTest,
     RunSql(engine_.get(), &setup,
            "CREATE TABLE lpb_hav (a INT64 NOT NULL, b INT64 NOT NULL)");
     RunSql(engine_.get(), &setup,
+           "CREATE TABLE lpb_struct AS "
+           "SELECT 1 AS id, "
+           "STRUCT(STRUCT([10, 20] AS arr) AS inner_s) AS s, "
+           "99 AS extra "
+           "UNION ALL "
+           "SELECT 2 AS id, "
+           "STRUCT(STRUCT([30] AS arr) AS inner_s) AS s, "
+           "88 AS extra");
+    RunSql(engine_.get(), &setup,
            "INSERT INTO lpb_cust VALUES "
            "(1, 'east', 'a'), (2, 'west', 'a'), (3, 'north', 'b'), "
            "(4, 'south', 'b')");
@@ -8100,6 +8109,14 @@ TEST_F(SqlEngineExtraTest,
       RunSql(engine_.get(), &ctx,
              "SELECT lpb_u.id, t FROM lpb_u, UNNEST(lpb_u.tags) AS t "
              "ORDER BY lpb_u.id LIMIT 0");
+  const auto unnest_dotted_qual =
+      RunSql(engine_.get(), &ctx,
+             "SELECT id, e FROM lpb_struct t, t.s.inner_s.arr e "
+             "WHERE id = 1 ORDER BY id, e");
+  const auto unnest_dotted_unqual =
+      RunSql(engine_.get(), &ctx,
+             "SELECT id, e FROM lpb_struct, s.inner_s.arr e "
+             "WHERE id = 1 ORDER BY id, e");
   auto dup_alias = engine_->Execute(
       ctx, "SELECT t FROM lpb_u, lpb_u, UNNEST(lpb_u.tags) AS t");
 
@@ -8219,6 +8236,12 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(unnest_rows, (std::vector<Row>{Row({Value(int64_t{30})}),
                                            Row({Value(int64_t{20})})}));
   EXPECT_TRUE(unnest_empty.empty());
+  EXPECT_EQ(unnest_dotted_qual,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                              Row({Value(int64_t{1}), Value(int64_t{20})})}));
+  EXPECT_EQ(unnest_dotted_unqual,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                              Row({Value(int64_t{1}), Value(int64_t{20})})}));
   EXPECT_FALSE(dup_alias.HasValue());
 
   EXPECT_NE(union_plan.find("Applied rules:"), std::string::npos) << union_plan;

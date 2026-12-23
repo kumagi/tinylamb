@@ -5167,6 +5167,22 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
         return;
       }
       touched.insert(c);
+      if (const size_t dot = c.name.find('.'); dot != Str::npos) {
+        touched.insert(Col(c.schema, c.name.substr(0, dot)));
+      }
+      if (const size_t dot = c.schema.find('.'); dot != Str::npos) {
+        // Dotted proto/struct path (e.g. `t.a.b.field` -> `(t, a)` and
+        // unqualified `a.b.field` -> `("", a)`).
+        const Str head = c.schema.substr(0, dot);
+        const Str rest = c.schema.substr(dot + 1);
+        const size_t dot2 = rest.find('.');
+        touched.insert(
+            Col(head, dot2 == Str::npos ? rest : rest.substr(0, dot2)));
+        touched.insert(Col("", head));
+      } else if (!c.schema.empty() && !tables.contains(c.schema)) {
+        // Unqualified `struct_col.field` stores the column name in `schema`.
+        touched.insert(Col("", c.schema));
+      }
     }
   };
   auto walk = [&](auto& self, const normalize::LogicalNode& n,
