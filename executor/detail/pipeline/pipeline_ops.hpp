@@ -873,6 +873,10 @@ class ProjectOp final : public PipelineOperator {
   ProjectOp(std::vector<NamedExpression> expressions, Schema input_schema,
             std::shared_ptr<const SharedCompiledProject> compiled);
   Projection* EnsureProjection();
+  StatusOr<bool> TryRunStageTierC0(PipelineContext* ctx, const TileView& input,
+                                   TileArena& out_arena, TileView* output,
+                                   FilterOp* filter,
+                                   bool* stop_fallback = nullptr);
   StatusOr<bool> TryRunStage(PipelineContext* ctx, const TileView& input,
                              TileArena& out_arena, TileView* output,
                              FilterOp* filter, bool native = true,

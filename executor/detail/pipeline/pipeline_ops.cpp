@@ -9493,6 +9493,239 @@ struct ProjectOp::StageScratch {
   }
 };
 
+StatusOr<bool> ProjectOp::TryRunStageTierC0(PipelineContext* ctx,
+                                            const TileView& input,
+                                            TileArena& out_arena,
+                                            TileView* output, FilterOp* filter,
+                                            bool* stop_fallback) {
+  if (stop_fallback != nullptr) *stop_fallback = false;
+  if (!output || &input == output) return false;
+  const size_t n = input.Size();
+  if (!n || n > kDefaultVectorSize || !TileHasLayout(input, input_schema_)) {
+    return false;
+  }
+  if (input.HasSelection() &&
+      std::ranges::any_of(input.Selection(), [&](uint32_t i) {
+        return i == kNullRowIndex || i >= input.PhysicalSize();
+      })) {
+    return false;
+  }
+  const auto* filter_stage = filter ? &*filter->compiled_->stage : nullptr;
+  const auto& projection = *compiled_;
+  const size_t maps = projection.bound_count;
+  if (maps == 0) return false;
+
+  std::vector<const LambScalar*> programs;
+  std::vector<TierC0FrameBinding> frames;
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() {
+        const size_t prog_cap = projection.dag ? 1U : maps;
+        programs.reserve(prog_cap);
+        frames.reserve((filter_stage ? 1U : 0U) + prog_cap);
+        if (filter_stage) {
+          frames.push_back(TierC0FrameBinding{
+              .input_slots = filter_stage->stage.inputs,
+              .literals = filter_stage->literals.data(),
+          });
+        }
+        if (projection.dag) {
+          programs.push_back(&projection.dag->stage.program);
+          frames.push_back(TierC0FrameBinding{
+              .input_slots = projection.dag->stage.inputs,
+              .literals = projection.dag->literals.data(),
+          });
+        } else {
+          for (const auto& binding : projection.outputs) {
+            if (const auto* item =
+                    std::get_if<LambProjectionStage::Bound>(&binding)) {
+              programs.push_back(&item->stage.program);
+              frames.push_back(TierC0FrameBinding{
+                  .input_slots = item->stage.inputs,
+                  .literals = item->literals.data(),
+              });
+            }
+          }
+        }
+      },
+      "tier c0 stage frame alloc failed"));
+  if (programs.empty()) return false;
+
+  const LambScalar* filter_prog =
+      filter_stage ? &filter_stage->stage.program : nullptr;
+  std::optional<QueryMemoryGrant::LocalBatchCache> c0_charge;
+  if (ctx != nullptr) {
+    if (filter_stage != nullptr && ctx->grant.SpillRequested()) {
+      if (stop_fallback != nullptr) *stop_fallback = true;
+      return false;
+    }
+    size_t max_insts = filter_prog != nullptr ? filter_prog->code.size() : 0U;
+    for (const LambScalar* p : programs) {
+      max_insts = std::max(max_insts, p->code.size());
+    }
+    const size_t lane_cap = std::min<size_t>(n, 64U);
+    const size_t bytes_per_inst = sizeof(int64_t) * 4U + lane_cap * 16U;
+    if (max_insts > SIZE_MAX / bytes_per_inst) {
+      if (stop_fallback != nullptr) *stop_fallback = true;
+      return false;
+    }
+    const size_t est_bytes = std::max<size_t>(lane_cap * sizeof(int64_t),
+                                              max_insts * bytes_per_inst);
+    c0_charge.emplace(&ctx->grant, 0);
+    if (!c0_charge->Reserve(est_bytes)) {
+      if (stop_fallback != nullptr) *stop_fallback = true;
+      return false;
+    }
+  }
+  StageProgram fallback_sp;
+  const StageProgram* sp_ptr = nullptr;
+  if (filter_stage != nullptr) {
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() {
+          fallback_sp = BuildPlannedStage(
+              filter_prog, programs, {}, {}, {},
+              FilterSelectivityEstimate(filter->compiled_->estimate));
+        },
+        "tier c0 fused stage plan alloc failed"));
+    sp_ptr = &fallback_sp;
+  } else if (!projection.stage_program.ops.empty() &&
+             projection.stage_program.ValidFor(nullptr, programs)) {
+    sp_ptr = &projection.stage_program;
+  } else {
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() { fallback_sp = StageProgram::Build(nullptr, programs); },
+        "tier c0 stage plan alloc failed"));
+    sp_ptr = &fallback_sp;
+  }
+
+  const TileArena::Watermark out_mark = out_arena.Mark();
+  bool out_committed = false;
+  const ScopeExit rollback_out([&]() noexcept {
+    if (!out_committed) out_arena.Rewind(out_mark);
+  });
+
+  const TierC0Options opts{
+      .dop = ctx ? ctx->permitted_dop : 1U,
+      .grant_bytes = ctx ? ctx->OperatorBudgetBytes() : 0U,
+      .eval_ctx = ActiveThreadEvaluationContext(),
+  };
+  TierC0Result c0_result;
+  const Status c0_st = ExecuteStageTierC0(*sp_ptr, filter_prog, programs, input,
+                                          frames, out_arena, &c0_result, opts);
+  if (!c0_st.ok()) {
+    if (c0_st.GetCode() == StatusCode::kQueryCanceled) {
+      return c0_st;
+    }
+    if (c0_result.error_row < n) {
+      if (stop_fallback != nullptr) *stop_fallback = true;
+      return false;
+    }
+    if (c0_st.GetCode() == StatusCode::kInvalidArgument ||
+        c0_st.GetCode() == StatusCode::kNotImplemented ||
+        c0_st.GetCode() == StatusCode::kMemoryLimitExceeded) {
+      return false;
+    }
+    return c0_st;
+  }
+  if (c0_result.tile.ColumnCount() != maps) {
+    return false;
+  }
+  const uint32_t count_u32 = filter_stage != nullptr ? c0_result.selected_count
+                                                     : static_cast<uint32_t>(n);
+  if (c0_result.tile.Size() != count_u32 || count_u32 > n) {
+    return false;
+  }
+  if (filter_stage != nullptr && count_u32 > 0 &&
+      c0_result.selected_rows == nullptr) {
+    return false;
+  }
+
+  std::array<uint32_t, kDefaultVectorSize> physical;
+  const bool need_physical =
+      (filter_stage != nullptr || input.HasSelection()) && count_u32 > 0;
+  if (need_physical) {
+    for (uint32_t i = 0; i < count_u32; ++i) {
+      const uint32_t lr =
+          filter_stage != nullptr ? c0_result.selected_rows[i] : i;
+      if (lr >= n) return Status::kInvalidArgument;
+      physical[i] = input.MapRow(lr);
+    }
+  }
+
+  std::vector<TileColumnView> cols;
+  RETURN_IF_FAIL(
+      RunAllocSafe([&]() { cols.reserve(projection.outputs.size()); },
+                   "tier c0 output cols alloc failed"));
+  bool keep_input_pins = false;
+  size_t c0_idx = 0;
+  for (const auto& binding : projection.outputs) {
+    if (const auto* slot = std::get_if<size_t>(&binding)) {
+      if (*slot >= input.ColumnCount() ||
+          input.Col(*slot).phys_rows != input.PhysicalSize()) {
+        return false;
+      }
+      const TileColumnView& src = input.Col(*slot);
+      if (filter_stage == nullptr && !input.HasSelection()) {
+        cols.push_back(src);
+        keep_input_pins = true;
+        continue;
+      }
+      ASSIGN_OR_RETURN(
+          TileColumnView, flat,
+          GatherPassthroughColumn(src, physical.data(), count_u32, out_arena));
+      cols.push_back(flat);
+      keep_input_pins = true;
+    } else {
+      cols.push_back(c0_result.tile.Col(c0_idx++));
+    }
+  }
+
+  const RowPosition* out_pos = nullptr;
+  if (input.HasPositions() && count_u32 > 0) {
+    if (filter_stage == nullptr && !input.HasSelection()) {
+      out_pos = input.Positions();
+      keep_input_pins = true;
+    } else {
+      ASSIGN_OR_RETURN(
+          RowPosition*, pos,
+          out_arena.AllocTypedPadded<RowPosition>(count_u32, false));
+      for (uint32_t i = 0; i < count_u32; ++i) {
+        const uint32_t lr =
+            filter_stage != nullptr ? c0_result.selected_rows[i] : i;
+        pos[i] = input.PositionAt(lr);
+      }
+      out_pos = pos;
+    }
+  }
+
+  const Status check_st =
+      ctx ? ctx->CheckCancelled() : Transaction::CheckThreadStatementTimeout();
+  RETURN_IF_FAIL(check_st);
+
+  TileView batch;
+  const Status build_st = RunAllocSafe(
+      [&]() {
+        batch.SetColumns(count_u32, std::move(cols));
+        if (out_pos != nullptr) {
+          batch.SetPositions(out_pos);
+        }
+        for (const BufferPin& pin : c0_result.tile.Pins()) {
+          batch.AddPin(pin);
+        }
+        if (keep_input_pins) {
+          for (const BufferPin& pin : input.Pins()) {
+            batch.AddPin(pin);
+          }
+        }
+      },
+      "tier c0 output tile alloc failed");
+  if (!build_st.ok()) {
+    return build_st;
+  }
+  out_committed = true;
+  *output = std::move(batch);
+  return true;
+}
+
 StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
                                       const TileView& input,
                                       TileArena& out_arena, TileView* output,
@@ -9645,7 +9878,14 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       }
     }
   }
-  if (!native && (!ctx || !stage)) return false;
+  if (!native) {
+    bool stop_fallback = false;
+    ASSIGN_OR_RETURN(bool, c0_ran,
+                     TryRunStageTierC0(ctx, input, out_arena, output, filter,
+                                       &stop_fallback));
+    if (c0_ran) return true;
+    if (stop_fallback || !ctx || !stage) return false;
+  }
   if (ctx && ctx->grant.SpillRequested()) ReleaseScratch();
   const size_t view_slots = slots - pred_slots;
   // The fixed single-result scratch fits on the stack. For wider maps (or
@@ -9693,8 +9933,12 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
   auto& views = use_resident ? stage_scratch_->views : local_views;
   auto& results = use_resident ? stage_scratch_->results : local_results;
   if (stage) {
-    if (!BindStageInputs(input, stage->stage, predicates, decimals_out))
+    if (!BindStageInputs(input, stage->stage, predicates, decimals_out)) {
+      if (native) {
+        return TryRunStageTierC0(ctx, input, out_arena, output, filter);
+      }
       return false;
+    }
   }
   // Repeated physical indices are distinct logical rows, in selection order.
   if (input.HasSelection() &&
@@ -9715,8 +9959,12 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
                            ? (results.empty() ? &*projection.dag : nullptr)
                            : &std::get<LambProjectionStage::Bound>(binding);
     const auto base = views.size();
-    if (item && !BindStageInputs(input, item->stage, views, decimals_out))
+    if (item && !BindStageInputs(input, item->stage, views, decimals_out)) {
+      if (native) {
+        return TryRunStageTierC0(ctx, input, out_arena, output, filter);
+      }
       return false;
+    }
     auto& scratch = results.empty() ? first : extra[results.size() - 1];
     results.push_back(
         {item && views.size() != base ? views.data() + base : nullptr,
@@ -9945,7 +10193,9 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
                                               compile, sink);
       }
     }
-    if (!kernel) return false;
+    if (!kernel) {
+      return TryRunStageTierC0(ctx, input, out_arena, output, filter);
+    }
     RETURN_IF_FAIL(check());
     if (needs_arena) {
       if (ctx)
