@@ -1167,10 +1167,106 @@ bool RelationValuesDirectFromBaseScan(
   return false;
 }
 
+bool HasPredicateLessCrossJoin(  // NOLINT(misc-no-recursion)
+    const LogicalNode& n) {
+  const LO op = n.expr.operation;
+  if (op == LO::kCrossJoin && n.kids.size() == 2 && !rd::HasPred(n.expr)) {
+    return true;
+  }
+  if (op == LO::kJoin && n.expr.join_type == 0 && !n.is_base_group &&
+      n.kids.size() == 2) {
+    return (n.kids[0] && HasPredicateLessCrossJoin(*n.kids[0])) ||
+           (n.kids[1] && HasPredicateLessCrossJoin(*n.kids[1]));
+  }
+  if (op == LO::kOuterJoin && n.kids.size() == 2) {
+    if (n.expr.join_type == 0 && n.kids[0]) {
+      return HasPredicateLessCrossJoin(*n.kids[0]);
+    }
+    if (n.expr.join_type == 1 && n.kids[1]) {
+      return HasPredicateLessCrossJoin(*n.kids[1]);
+    }
+  }
+  if (op == LO::kSelection && n.kids.size() == 1 && n.kids[0]) {
+    return HasPredicateLessCrossJoin(*n.kids[0]);
+  }
+  return false;
+}
+
+bool SpansMultipleRelations(const Expr& c) {
+  Str first;
+  for (const Col& col : c->TouchedColumns()) {
+    if (col.schema.empty()) {
+      return false;
+    }
+    if (first.empty()) {
+      first = col.schema;
+    } else if (col.schema != first) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ClassifyInnerJoinConjuncts(const Expr& expr, const StrSet& lset,
+                                const StrSet& rset, std::vector<Expr>* lpush,
+                                std::vector<Expr>* rpush,
+                                std::vector<Expr>* jpred,
+                                std::vector<Expr>* unknown_dst) {
+  for (const Expr& c : SplitConjuncts(expr)) {
+    if (!c) {
+      continue;
+    }
+    bool in_l = false;
+    bool in_r = false;
+    bool unknown = false;
+    for (const Col& col : c->TouchedColumns()) {
+      const bool hl = !col.schema.empty() && lset.contains(col.schema);
+      const bool hr = !col.schema.empty() && rset.contains(col.schema);
+      if (hl == hr) {
+        unknown = true;
+        break;
+      }
+      in_l |= hl;
+      in_r |= hr;
+    }
+    if (unknown || (!in_l && !in_r)) {
+      unknown_dst->push_back(c);
+    } else if (in_l && !in_r) {
+      lpush->push_back(c);
+    } else if (in_r && !in_l) {
+      rpush->push_back(c);
+    } else {
+      jpred->push_back(c);
+    }
+  }
+}
+
+bool ShouldDeferCrossToInnerForPushdown(const Memo& m, const LogicalNode& cj,
+                                        const Expr& pred) {
+  if (cj.expr.operation != LO::kCrossJoin || cj.kids.size() != 2 ||
+      rd::HasPred(cj.expr) || !rd::SafePlannerExpression(m, pred)) {
+    return false;
+  }
+  const bool l_cross = cj.kids[0] && HasPredicateLessCrossJoin(*cj.kids[0]);
+  const bool r_cross = cj.kids[1] && HasPredicateLessCrossJoin(*cj.kids[1]);
+  if (!l_cross && !r_cross) {
+    return false;
+  }
+  const StrSet lset = rd::RelSet(cj.kids[0]->relations);
+  const StrSet rset = rd::RelSet(cj.kids[1]->relations);
+  if (lset.empty() || rset.empty()) {
+    return false;
+  }
+  std::vector<Expr> lpush, rpush, jpred, rem;
+  ClassifyInnerJoinConjuncts(pred, lset, rset, &lpush, &rpush, &jpred, &rem);
+  return (l_cross && !lpush.empty()) || (r_cross && !rpush.empty());
+}
+
 size_t SimplifySelAndJoinsRec(const Memo& m, PropCache& props,
                               NodePtr& node,  // NOLINT(misc-no-recursion)
                               bool sample_safe,
                               std::vector<AntiAncestor>& ancestors,
+                              bool defer_cross_for_pushdown = false,
                               const LogicalNode* enclosing_fold = nullptr) {
   if (!node || node->expr.operation == LO::kEmpty) {
     return 0;
@@ -1182,8 +1278,9 @@ size_t SimplifySelAndJoinsRec(const Memo& m, PropCache& props,
   size_t rw = 0;
   for (size_t i = 0; i < node->kids.size(); ++i) {
     ancestors.push_back(AntiAncestor{.node = node.get(), .child_idx = i});
-    rw += SimplifySelAndJoinsRec(m, props, node->kids[i], sample_safe,
-                                 ancestors, child_fold);
+    rw +=
+        SimplifySelAndJoinsRec(m, props, node->kids[i], sample_safe, ancestors,
+                               defer_cross_for_pushdown, child_fold);
     ancestors.pop_back();
   }
   if (rw > 0) {
@@ -1221,9 +1318,15 @@ size_t SimplifySelAndJoinsRec(const Memo& m, PropCache& props,
       props.Invalidate();
       return rw + 1;
     }
-    // cross_to_inner_with_predicate
+    // cross_to_inner_with_predicate: defer when a child still contains a
+    // predicate-less kCrossJoin and `pred` has a single-side conjunct heading
+    // into it, so push_filter_through_ops splits the chain top-down before
+    // folding (e.g. (A LOJ B), C, D with WHERE join predicates).
     if (node->kids[0]->expr.operation == LO::kCrossJoin &&
-        node->kids[0]->kids.size() == 2 && rd::HasPred(node->expr)) {
+        node->kids[0]->kids.size() == 2 && rd::HasPred(node->expr) &&
+        !(defer_cross_for_pushdown &&
+          ShouldDeferCrossToInnerForPushdown(m, *node->kids[0],
+                                             *node->expr.predicate))) {
       NodePtr cj = std::move(node->kids[0]);
       cj->expr.operation = LO::kJoin;
       cj->expr.join_type = 0;
@@ -2625,10 +2728,19 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
   }
 
   // push_filter_through_cross_join: push single-side conjuncts below the join
-  // and promote spanning conjuncts onto an inner kJoin (#717).
-  if (cop == LO::kCrossJoin && child.kids.size() == 2 &&
-      !rd::HasPred(child.expr)) {
-    if (!rd::SafePlannerExpression(m, pred)) {
+  // and promote spanning conjuncts onto an inner kJoin (#717). Also push
+  // multi-relation single-side conjuncts past an explicit non-base inner kJoin
+  // when a child still holds a predicate-less kCrossJoin.
+  const bool is_bare_cross = cop == LO::kCrossJoin && !rd::HasPred(child.expr);
+  const bool is_join_over_cross =
+      cop == LO::kJoin && child.expr.join_type == 0 && !child.is_base_group &&
+      node->expr.target_list.empty() &&
+      node->expr.output_schema.ColumnCount() == 0 &&
+      HasPredicateLessCrossJoin(child);
+  if (is_bare_cross || is_join_over_cross) {
+    if (child.kids.size() != 2 || !rd::SafePlannerExpression(m, pred) ||
+        (rd::HasPred(child.expr) &&
+         !rd::SafePlannerExpression(m, *child.expr.predicate))) {
       return false;
     }
     const StrSet lset = rd::RelSet(child.kids[0]->relations);
@@ -2637,34 +2749,32 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
       return false;
     }
     std::vector<Expr> lpush, rpush, jpred, rem;
-    for (const Expr& c : SplitConjuncts(pred)) {
-      if (!c) {
-        continue;
-      }
-      bool in_l = false;
-      bool in_r = false;
-      bool unknown = false;
-      for (const Col& col : c->TouchedColumns()) {
-        const bool hl = !col.schema.empty() && lset.contains(col.schema);
-        const bool hr = !col.schema.empty() && rset.contains(col.schema);
-        if (hl == hr) {
-          unknown = true;
-          break;
+    ClassifyInnerJoinConjuncts(pred, lset, rset, &lpush, &rpush, &jpred, &rem);
+    if (is_join_over_cross) {
+      const bool l_cross =
+          child.kids[0] && HasPredicateLessCrossJoin(*child.kids[0]);
+      const bool r_cross =
+          child.kids[1] && HasPredicateLessCrossJoin(*child.kids[1]);
+      auto filter_side = [&](std::vector<Expr>* side, bool allow) {
+        std::vector<Expr> keep;
+        for (Expr& c : *side) {
+          if (allow && SpansMultipleRelations(c)) {
+            keep.push_back(std::move(c));
+          } else {
+            rem.push_back(std::move(c));
+          }
         }
-        in_l |= hl;
-        in_r |= hr;
+        *side = std::move(keep);
+      };
+      filter_side(&lpush, l_cross);
+      filter_side(&rpush, r_cross);
+      if (lpush.empty() && rpush.empty()) {
+        return false;
       }
-      if (unknown || (!in_l && !in_r)) {
-        rem.push_back(c);
-      } else if (in_l && !in_r) {
-        lpush.push_back(c);
-      } else if (in_r && !in_l) {
-        rpush.push_back(c);
-      } else {
-        jpred.push_back(c);
+      if (rd::HasPred(child.expr)) {
+        jpred.insert(jpred.begin(), *child.expr.predicate);
       }
-    }
-    if (lpush.empty() && rpush.empty() && jpred.empty()) {
+    } else if (lpush.empty() && rpush.empty() && jpred.empty()) {
       return false;
     }
     if (!lpush.empty()) {
@@ -7240,12 +7350,16 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
   add("apply_decorrelate", [](LogicalTree& t) -> StatusOr<size_t> {
     return DecorrelateTree(t.root, &ContextMemo(t));
   });
+  const bool defer_cross_for_pushdown =
+      !options.disabled_passes.contains("push_filter_through_ops");
   add("simplify_selections_and_joins",
-      [sample_safe](LogicalTree& t) -> StatusOr<size_t> {
+      [sample_safe,
+       defer_cross_for_pushdown](LogicalTree& t) -> StatusOr<size_t> {
         const Memo& m = ContextMemo(t);
         PropCache props(t, m);
         std::vector<AntiAncestor> ancestors;
-        return SimplifySelAndJoinsRec(m, props, t.root, sample_safe, ancestors);
+        return SimplifySelAndJoinsRec(m, props, t.root, sample_safe, ancestors,
+                                      defer_cross_for_pushdown);
       });
   add("outer_join_reduce_tree", [](LogicalTree& t) -> StatusOr<size_t> {
     return OuterJoinReduceRec(ContextMemo(t), t.root);

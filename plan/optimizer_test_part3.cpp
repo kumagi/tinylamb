@@ -8587,4 +8587,114 @@ TEST_F(OptimizerTest,
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(OptimizerTest,
+       LeftOuterFollowedByCommaJoinsAvoidsCrossJoinWithoutPullup) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    auto make_tbl = [&](std::string name, std::vector<std::string> cols) {
+      std::vector<Column> cs;
+      for (auto& c : cols) {
+        cs.emplace_back(std::move(c), ValueType::kInt64);
+      }
+      auto t = rs_->CreateTable(setup, Schema(std::move(name), std::move(cs)));
+      EXPECT_TRUE(t.HasValue()) << ToString(t.GetStatus());
+      return t.MoveValue();
+    };
+    Table cs = make_tbl("q40_cs", {"ord", "item_sk", "w_sk", "d_sk"});
+    Table cr = make_tbl("q40_cr", {"ord", "item_sk"});
+    Table w = make_tbl("q40_w", {"w_sk"});
+    Table it = make_tbl("q40_i", {"item_sk", "price"});
+    Table dd = make_tbl("q40_d", {"d_sk", "day"});
+    for (int64_t i = 1; i <= 40; ++i) {
+      ASSERT_SUCCESS(cs.Insert(setup.txn_, Row({Value(i), Value(i),
+                                                Value(int64_t{1}), Value(i)}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(
+        cr.Insert(setup.txn_, Row({Value(int64_t{1}), Value(int64_t{1})}))
+            .GetStatus());
+    ASSERT_SUCCESS(w.Insert(setup.txn_, Row({Value(int64_t{1})})).GetStatus());
+    for (const auto& [sk, pr] :
+         std::vector<std::pair<int64_t, int64_t>>{{1, 10}, {2, 10}, {3, 99}}) {
+      ASSERT_SUCCESS(
+          it.Insert(setup.txn_, Row({Value(sk), Value(pr)})).GetStatus());
+    }
+    for (const auto& [sk, dy] :
+         std::vector<std::pair<int64_t, int64_t>>{{1, 5}, {2, 5}, {3, 50}}) {
+      ASSERT_SUCCESS(
+          dd.Insert(setup.txn_, Row({Value(sk), Value(dy)})).GetStatus());
+    }
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    for (const char* t : {"q40_cs", "q40_cr", "q40_w", "q40_i", "q40_d"}) {
+      ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, t));
+    }
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+  TransactionContext ctx = rs_->BeginContext();
+
+  auto col = [](std::string_view r, std::string_view c) {
+    return ColumnValueExp(ColumnName(r, c));
+  };
+  auto eq = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BinaryOperation::kEquals,
+                               std::move(b));
+  };
+  auto land = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BinaryOperation::kAnd,
+                               std::move(b));
+  };
+  QueryData q;
+  q.from_ = {"q40_cs", "q40_cr", "q40_w", "q40_i", "q40_d"};
+  q.outer_joins_.push_back(QueryData::OuterJoinEdge{
+      .right_index = 1,
+      .join_kind = 0,
+      .on_condition =
+          land(eq(col("q40_cs", "ord"), col("q40_cr", "ord")),
+               eq(col("q40_cs", "item_sk"), col("q40_cr", "item_sk")))});
+  q.where_ = land(
+      land(eq(col("q40_i", "item_sk"), col("q40_cs", "item_sk")),
+           eq(col("q40_cs", "w_sk"), col("q40_w", "w_sk"))),
+      land(eq(col("q40_cs", "d_sk"), col("q40_d", "d_sk")),
+           land(eq(col("q40_i", "price"), ConstantValueExp(Value(int64_t{10}))),
+                eq(col("q40_d", "day"), ConstantValueExp(Value(int64_t{5}))))));
+  q.select_ = {NamedExpression("ord", col("q40_cs", "ord")),
+               NamedExpression("cr_ord", col("q40_cr", "ord"))};
+
+  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(q, ctx));
+  std::ostringstream oss;
+  plan->Dump(oss, 0);
+  const std::string dump = oss.str();
+  auto rows = DrainLogicalPlan(plan, ctx);
+  std::ranges::sort(rows, [](const Row& a, const Row& b) {
+    return a[0].value.int_value < b[0].value.int_value;
+  });
+  bool has_empty_key_product = false;
+  auto walk_plan = [&](auto& self, const PlanBase* p) -> void {
+    if (p == nullptr) {
+      return;
+    }
+    if (p->NodeKind() == PlanKind::kProduct) {
+      const auto* pp = static_cast<const ProductPlan*>(p);
+      if (pp->LeftKeys().empty() && pp->RightKeys().empty() &&
+          pp->Kind() == JoinKind::kInner) {
+        has_empty_key_product = true;
+      }
+    }
+    for (const PlanBase* ch : p->PlanChildren()) {
+      self(self, ch);
+    }
+  };
+  walk_plan(walk_plan, plan.get());
+
+  EXPECT_EQ(dump.find("CrossJoin"), std::string::npos) << dump;
+  EXPECT_FALSE(has_empty_key_product) << dump;
+  ASSERT_EQ(rows.size(), 2U) << dump;
+  EXPECT_EQ(rows[0], Row({Value(int64_t{1}), Value(int64_t{1})})) << dump;
+  EXPECT_EQ(rows[1], Row({Value(int64_t{2}), Value()})) << dump;
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb
