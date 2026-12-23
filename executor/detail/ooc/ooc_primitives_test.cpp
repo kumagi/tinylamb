@@ -4035,6 +4035,81 @@ TEST(ExternalSorterTest, NativeTemporalRadixAndForcedSpillSort) {
   }
 }
 
+TEST(ExternalSorterTest, TiledK15RadixCrossTileDiffMaskAndSpilledBudget) {
+  TempDirGuard dir("ooc_sorter_tiled_k15");
+  SpillStoreOptions store_opts;
+  store_opts.temp_dir = dir.path;
+  store_opts.temp_dir_set = true;
+  SpillStore store(store_opts);
+
+  // Tile 0 [0..1024) has constant lo_key=2; tile 1 [1024..2048) has lo_key=1;
+  // tile 2 [2048..2500) mixes lo_key=0, NULL, and >12B shared-prefix strings.
+  constexpr size_t kRows = 2500;
+  std::vector<Row> input;
+  input.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    Value lo = i < 1024
+                   ? Value(int64_t{2})
+                   : (i < 2048 ? Value(int64_t{1})
+                               : (i % 5 == 0 ? Value() : Value(int64_t{0})));
+    const std::string pfx = "common_prefix_";
+    const std::string suffix = std::to_string((kRows - i) % 17);
+    Value payload = (i % 13 == 0) ? Value() : Value(pfx + suffix);
+    input.push_back(Row({lo, payload, Value(static_cast<int64_t>(i))}));
+  }
+
+  std::vector<Row> expected = input;
+  const SortKeyOrder o0(true, true);
+  const SortKeyOrder o1(false, false);
+  const SortKeyOrder o2(true, true);
+  std::stable_sort(expected.begin(), expected.end(),
+                   [&](const Row& a, const Row& b) {
+                     if (const int c = o0.Compare(a[0], b[0]); c != 0)
+                       return c < 0;
+                     if (const int c = o1.Compare(a[1], b[1]); c != 0)
+                       return c < 0;
+                     return o2.Compare(a[2], b[2]) < 0;
+                   });
+
+  for (const size_t grant_bytes : {size_t{2} << 20, size_t{256} << 10}) {
+    SCOPED_TRACE(grant_bytes);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        QueryMemoryCoordinator::Global().AcquireGrant(grant_bytes, 0));
+    ExternalSorter::Options opts;
+    opts.spill_store = &store;
+    opts.memory_budget_bytes = size_t{256} << 10;
+    opts.grant = &grant;
+    opts.keys = {
+        OocSortKey{.column_index = 0, .ascending = true, .nulls_first = true},
+        OocSortKey{.column_index = 1, .ascending = false, .nulls_first = false},
+        OocSortKey{.column_index = 2, .ascending = true, .nulls_first = true},
+    };
+    ExternalSorter sorter(std::move(opts));
+    for (const Row& r : input) {
+      ASSERT_SUCCESS(sorter.AddRow(r));
+    }
+    ASSERT_SUCCESS(sorter.Finish());
+    EXPECT_TRUE(sorter.Spilled());
+
+    std::vector<Row> actual;
+    actual.reserve(kRows);
+    while (true) {
+      Row out;
+      ASSIGN_OR_ASSERT_FAIL(bool, got, sorter.NextRow(&out));
+      if (!got) break;
+      actual.push_back(std::move(out));
+    }
+
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t i = 0; i < kRows; ++i) {
+      EXPECT_EQ(actual[i][2].AsInt64(), expected[i][2].AsInt64())
+          << "mismatch at row " << i;
+    }
+    EXPECT_EQ(grant.UsedBytes(), 0U);
+  }
+}
+
 TEST(ExternalSorterTest, DoubleRadixSortRanksNaNBeforeNegInf) {
   TempDirGuard dir("ooc_sorter_double_nan");
   SpillStoreOptions store_opts;

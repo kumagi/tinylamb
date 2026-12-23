@@ -795,7 +795,9 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
       }
       const SortKeyLayout layout = SortKeyLayout::Build(jit_keys);
       if (radix_ok && layout.Valid() && layout.key_width > 0) {
-        const size_t nwords = (n + 63U) / 64U;
+        constexpr size_t kEncodeTile = 1024;
+        const size_t tile_rows = std::min(n, kEncodeTile);
+        const size_t tile_words = (tile_rows + 63U) / 64U;
         size_t scratch_bytes = 0;
         bool size_ok = true;
         auto add_bytes = [&](size_t count, size_t elem) noexcept {
@@ -812,30 +814,32 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
           scratch_bytes += b;
         };
         for (size_t k = 0; k < rk && size_ok; ++k) {
-          if (any_null[k]) add_bytes(nwords, sizeof(uint64_t));
+          if (any_null[k]) add_bytes(tile_words, sizeof(uint64_t));
           const JitSortKeyKind kind = jit_keys[k].kind;
           if (kind == JitSortKeyKind::kInt64 ||
               kind == JitSortKeyKind::kUint64 ||
               kind == JitSortKeyKind::kDate || kind == JitSortKeyKind::kTime) {
-            add_bytes(n, sizeof(int64_t));
+            add_bytes(tile_rows, sizeof(int64_t));
           } else if (kind == JitSortKeyKind::kDouble) {
-            add_bytes(n, sizeof(double));
+            add_bytes(tile_rows, sizeof(double));
           } else if (kind == JitSortKeyKind::kTimestamp ||
                      kind == JitSortKeyKind::kDatetime) {
-            add_bytes(n, sizeof(TimestampValue));
+            add_bytes(tile_rows, sizeof(TimestampValue));
           } else if (kind == JitSortKeyKind::kInterval) {
-            add_bytes(n, sizeof(IntervalValue));
+            add_bytes(tile_rows, sizeof(IntervalValue));
           } else if (kind == JitSortKeyKind::kVarChar) {
-            add_bytes(n, sizeof(StringSlice));
+            add_bytes(tile_rows, sizeof(StringSlice));
           }
         }
         add_bytes(n, layout.key_width);
-        add_bytes(layout.key_width, sizeof(uint8_t));
+        add_bytes(layout.key_width, 2 * sizeof(uint8_t));
         add_bytes(n, 2 * sizeof(uint32_t));
+        // When flushing a spilled run, run_bytes_ is already ~budget, so gate
+        // scratch against budget itself and let QueryMemoryGrant enforce total
+        // query/operator headroom instead of checking budget - run_bytes_.
         const size_t budget = EffectiveBudgetBytes();
         const bool within_budget =
-            size_ok && (budget == 0 || (run_bytes_ <= budget &&
-                                        scratch_bytes <= budget - run_bytes_));
+            size_ok && (budget == 0 || scratch_bytes <= budget);
         std::optional<QueryMemoryGrant::LocalBatchCache> scratch_charge;
         bool grant_ok = within_budget;
         if (grant_ok && options_.grant != nullptr && scratch_bytes > 0) {
@@ -856,14 +860,14 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
           std::array<const uint64_t*, kMaxSortStageKeys> col_nulls{};
           std::vector<uint8_t> norm;
           std::vector<uint8_t> diff_mask;
+          std::vector<uint8_t> tile_diff;
           const Status alloc_st = RunAllocSafe(
               [&]() -> Status {
                 bufs.resize(rk);
                 for (size_t k = 0; k < rk; ++k) {
-                  const size_t col = options_.keys[k].column_index;
                   KeyColBuf& b = bufs[k];
                   if (any_null[k]) {
-                    b.nulls.assign(nwords, 0);
+                    b.nulls.assign(tile_words, 0);
                     col_nulls[k] = b.nulls.data();
                   }
                   const JitSortKeyKind kind = jit_keys[k].kind;
@@ -875,79 +879,125 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
                       kind == JitSortKeyKind::kUint64 ||
                       kind == JitSortKeyKind::kDate ||
                       kind == JitSortKeyKind::kTime) {
-                    b.i64.resize(n, 0);
-                    for (size_t i = 0; i < n; ++i) {
-                      if (col >= rows[i].Count() || rows[i][col].IsNull()) {
-                        b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
-                      } else {
-                        b.i64[i] = rows[i][col].value.int_value;
-                      }
-                    }
+                    b.i64.resize(tile_rows, 0);
                     col_vals[k] = b.i64.data();
                   } else if (kind == JitSortKeyKind::kDouble) {
-                    b.f64.resize(n, 0.0);
-                    for (size_t i = 0; i < n; ++i) {
-                      if (col >= rows[i].Count() || rows[i][col].IsNull()) {
-                        b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
-                      } else {
-                        b.f64[i] = rows[i][col].value.double_value;
-                      }
-                    }
+                    b.f64.resize(tile_rows, 0.0);
                     col_vals[k] = b.f64.data();
                   } else if (kind == JitSortKeyKind::kTimestamp ||
                              kind == JitSortKeyKind::kDatetime) {
-                    b.ts.resize(n);
-                    for (size_t i = 0; i < n; ++i) {
-                      if (col >= rows[i].Count() || rows[i][col].IsNull()) {
-                        b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
-                      } else {
-                        b.ts[i] = rows[i][col].value.timestamp_value;
-                      }
-                    }
+                    b.ts.resize(tile_rows);
                     col_vals[k] = b.ts.data();
                   } else if (kind == JitSortKeyKind::kInterval) {
-                    b.iv.resize(n);
-                    for (size_t i = 0; i < n; ++i) {
-                      if (col >= rows[i].Count() || rows[i][col].IsNull()) {
-                        b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
-                      } else {
-                        b.iv[i] = rows[i][col].AsInterval();
-                      }
-                    }
+                    b.iv.resize(tile_rows);
                     col_vals[k] = b.iv.data();
                   } else if (kind == JitSortKeyKind::kVarChar) {
-                    b.sl.resize(n);
-                    for (size_t i = 0; i < n; ++i) {
-                      if (col >= rows[i].Count() || rows[i][col].IsNull()) {
-                        b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
-                      } else {
-                        const std::string_view s =
-                            rows[i][col].value.varchar_value;
-                        b.sl[i] = s.size() <= StringSlice::kInlineLimit
-                                      ? StringSlice::MakeInline(s)
-                                      : StringSlice::MakePointer(
-                                            s.data(),
-                                            static_cast<uint32_t>(s.size()));
-                      }
-                    }
+                    b.sl.resize(tile_rows);
                     col_vals[k] = b.sl.data();
                   }
                 }
                 norm.assign(n * layout.key_width, 0);
                 diff_mask.assign(layout.key_width, 0);
+                tile_diff.assign(layout.key_width, 0);
                 return Status::kSuccess;
               },
               "external sorter K15 scratch allocation failed",
               StatusCode::kMemoryLimitExceeded);
           if (alloc_st.ok()) {
-            const SortColumnArgs args{
-                .col_vals = col_vals.data(),
-                .col_nulls = col_nulls.data(),
-                .count = n,
-                .out_keys = norm.data(),
-                .out_diff_mask = diff_mask.data(),
-            };
-            if (EncodeSortKeysColumnsTierC0(jit_keys, args)) {
+            bool encoded_ok = true;
+            for (size_t off = 0; off < n; off += kEncodeTile) {
+              const size_t len = std::min(kEncodeTile, n - off);
+              const size_t words = (len + 63U) / 64U;
+              for (size_t k = 0; k < rk; ++k) {
+                const size_t col = options_.keys[k].column_index;
+                KeyColBuf& b = bufs[k];
+                if (any_null[k]) {
+                  std::fill_n(b.nulls.data(), words, uint64_t{0});
+                }
+                const JitSortKeyKind kind = jit_keys[k].kind;
+                if (kind == JitSortKeyKind::kNull) {
+                  continue;
+                }
+                if (kind == JitSortKeyKind::kInt64 ||
+                    kind == JitSortKeyKind::kUint64 ||
+                    kind == JitSortKeyKind::kDate ||
+                    kind == JitSortKeyKind::kTime) {
+                  for (size_t i = 0; i < len; ++i) {
+                    const Row& row = rows[off + i];
+                    if (col >= row.Count() || row[col].IsNull()) {
+                      b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+                    } else {
+                      b.i64[i] = row[col].value.int_value;
+                    }
+                  }
+                } else if (kind == JitSortKeyKind::kDouble) {
+                  for (size_t i = 0; i < len; ++i) {
+                    const Row& row = rows[off + i];
+                    if (col >= row.Count() || row[col].IsNull()) {
+                      b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+                    } else {
+                      b.f64[i] = row[col].value.double_value;
+                    }
+                  }
+                } else if (kind == JitSortKeyKind::kTimestamp ||
+                           kind == JitSortKeyKind::kDatetime) {
+                  for (size_t i = 0; i < len; ++i) {
+                    const Row& row = rows[off + i];
+                    if (col >= row.Count() || row[col].IsNull()) {
+                      b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+                    } else {
+                      b.ts[i] = row[col].value.timestamp_value;
+                    }
+                  }
+                } else if (kind == JitSortKeyKind::kInterval) {
+                  for (size_t i = 0; i < len; ++i) {
+                    const Row& row = rows[off + i];
+                    if (col >= row.Count() || row[col].IsNull()) {
+                      b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+                    } else {
+                      b.iv[i] = row[col].AsInterval();
+                    }
+                  }
+                } else if (kind == JitSortKeyKind::kVarChar) {
+                  for (size_t i = 0; i < len; ++i) {
+                    const Row& row = rows[off + i];
+                    if (col >= row.Count() || row[col].IsNull()) {
+                      b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+                    } else {
+                      const std::string_view s = row[col].value.varchar_value;
+                      b.sl[i] =
+                          s.size() <= StringSlice::kInlineLimit
+                              ? StringSlice::MakeInline(s)
+                              : StringSlice::MakePointer(
+                                    s.data(), static_cast<uint32_t>(s.size()));
+                    }
+                  }
+                }
+              }
+              uint8_t* tile_out = norm.data() + off * layout.key_width;
+              const SortColumnArgs args{
+                  .col_vals = col_vals.data(),
+                  .col_nulls = col_nulls.data(),
+                  .count = len,
+                  .out_keys = tile_out,
+                  .out_diff_mask = tile_diff.data(),
+              };
+              if (!EncodeSortKeysColumnsTierC0(jit_keys, args)) {
+                encoded_ok = false;
+                break;
+              }
+              if (off == 0) {
+                std::memcpy(diff_mask.data(), tile_diff.data(),
+                            layout.key_width);
+              } else {
+                const uint8_t* first = norm.data();
+                for (size_t b = 0; b < layout.key_width; ++b) {
+                  diff_mask[b] |= static_cast<uint8_t>(
+                      tile_diff[b] | (tile_out[b] ^ first[b]));
+                }
+              }
+            }
+            if (encoded_ok) {
               ooc::RadixSortRowIndices(norm.data(), n, layout.key_width,
                                        order_out, diff_mask.data());
               if (has_varchar && need_str_tiebreak) {
