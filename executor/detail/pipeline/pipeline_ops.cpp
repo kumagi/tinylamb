@@ -9360,6 +9360,515 @@ bool SchemasHaveCompatibleStageLayout(const Schema& a, const Schema& b) {
   }
   return true;
 }
+
+struct TileCallConstSlot {
+  int64_t i64{0};
+  double f64{0.0};
+  StringSlice slice{};
+  TimestampValue ts{};
+  IntervalValue iv{};
+  Value val{};
+};
+
+[[nodiscard]] constexpr bool IsPlainInt64TileArg(
+    const TileColView& col) noexcept {
+  return col.encoding == TileColEncoding::kInt64 &&
+         col.type == ValueType::kInt64 &&
+         (col.flags & (kTileColFlagUnsigned | kTileColFlagBoolTag)) == 0U &&
+         col.collation == 0U;
+}
+
+[[nodiscard]] constexpr bool IsUnsignedInt64TileArg(
+    const TileColView& col) noexcept {
+  return col.encoding == TileColEncoding::kInt64 &&
+         col.type == ValueType::kInt64 &&
+         ((col.flags & kTileColFlagUnsigned) != 0U || col.collation == 3U) &&
+         (col.flags & kTileColFlagBoolTag) == 0U && col.collation != 4U;
+}
+
+[[nodiscard]] constexpr bool IsPlainDateTileArg(
+    const TileColView& col) noexcept {
+  return col.encoding == TileColEncoding::kInt64 &&
+         col.type == ValueType::kDate;
+}
+
+[[nodiscard]] constexpr bool IsPlainDoubleTileArg(
+    const TileColView& col) noexcept {
+  return col.encoding == TileColEncoding::kDouble &&
+         col.type == ValueType::kDouble;
+}
+
+[[nodiscard]] constexpr bool IsPlainTextTileArg(
+    const TileColView& col) noexcept {
+  return col.encoding == TileColEncoding::kStringSlice &&
+         (col.type == ValueType::kBytes ||
+          (col.type == ValueType::kVarChar && col.collation == 0U &&
+           (col.flags & kTileColFlagJson) == 0U));
+}
+
+struct TypedTileOutSpec {
+  ValueType logical_type{ValueType::kNull};
+  TileColEncoding encoding{TileColEncoding::kValue};
+  bool is_unsigned{false};
+  uint8_t decimal_scale{kUnspecifiedDecimalScale};
+};
+
+// Matches the exact direct zero-boxing kernels in TryExecuteTypedBuiltinTile
+// (expression/tile_builtin.cpp). Returns std::nullopt for any polymorphic,
+// collated, JSON, NULL-constant, temporal-interval, or AST-fallback call.
+[[nodiscard]] std::optional<TypedTileOutSpec> InferTypedBuiltinOutput(
+    ScalarFunctionId id, std::span<const TileColView> args) noexcept {
+  using enum ScalarFunctionId;
+  if (DescribeTileBuiltin(id).kind != TileBuiltinKind::kDirect) {
+    return std::nullopt;
+  }
+  const size_t arity = args.size();
+  if (arity == 1U) {
+    const TileColView& a0 = args[0];
+    if (IsPlainInt64TileArg(a0)) {
+      switch (id) {
+        case kAbs:
+        case kSign:
+        case kBitCount:
+        case kCeil:
+        case kCeiling:
+        case kFloor:
+        case kRound:
+        case kTrunc:
+        case kTruncate:
+        case kSafeNegate:
+          return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64};
+        case kDateFromUnixDate:
+          return TypedTileOutSpec{ValueType::kDate, TileColEncoding::kInt64};
+        default:
+          return std::nullopt;
+      }
+    }
+    if (IsUnsignedInt64TileArg(a0)) {
+      if (id == kAbs) {
+        return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64,
+                                /*is_unsigned=*/true};
+      }
+      if (id == kSign || id == kBitCount) {
+        return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64};
+      }
+      return std::nullopt;
+    }
+    if (a0.encoding == TileColEncoding::kDecimal64 &&
+        a0.type == ValueType::kNumeric &&
+        a0.decimal_scale <= Numeric128::kMaxNumericScale &&
+        (id == kAbs || id == kSafeNegate)) {
+      return TypedTileOutSpec{ValueType::kNumeric, TileColEncoding::kDecimal64,
+                              /*is_unsigned=*/false, a0.decimal_scale};
+    }
+    if (IsPlainDateTileArg(a0) && id == kUnixDate) {
+      return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64};
+    }
+    if (a0.encoding == TileColEncoding::kTimestamp &&
+        a0.type == ValueType::kTimestamp &&
+        (id == kUnixSeconds || id == kUnixMillis || id == kUnixMicros)) {
+      return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64};
+    }
+    if (IsPlainDoubleTileArg(a0)) {
+      if (id == kIsNan || id == kIsInf) {
+        return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64};
+      }
+      switch (id) {
+        case kAbs:
+        case kSign:
+        case kCeil:
+        case kCeiling:
+        case kFloor:
+        case kSafeNegate:
+        case kCbrt:
+        case kSin:
+        case kCos:
+        case kTan:
+        case kAtan:
+        case kTanh:
+        case kRadians:
+        case kDegrees:
+        case kRound:
+        case kTrunc:
+        case kTruncate:
+        case kSqrt:
+        case kLn:
+        case kLog:
+        case kLog10:
+        case kExp:
+        case kCosh:
+        case kSinh:
+        case kAsin:
+        case kAcos:
+          return TypedTileOutSpec{ValueType::kDouble, TileColEncoding::kDouble};
+        default:
+          return std::nullopt;
+      }
+    }
+    if (IsPlainTextTileArg(a0)) {
+      switch (id) {
+        case kByteLength:
+        case kOctetLength:
+        case kLength:
+        case kCharLength:
+        case kCharacterLength:
+        case kAscii:
+          return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64};
+        case kUpper:
+        case kLower:
+        case kTrim:
+        case kLtrim:
+        case kRtrim:
+          return TypedTileOutSpec{a0.type, TileColEncoding::kStringSlice};
+        default:
+          return std::nullopt;
+      }
+    }
+    return std::nullopt;
+  }
+
+  if (arity == 2U) {
+    const TileColView& a0 = args[0];
+    const TileColView& a1 = args[1];
+    if (IsPlainInt64TileArg(a0) && IsPlainInt64TileArg(a1)) {
+      switch (id) {
+        case kDiv:
+        case kMod:
+        case kInternalBitAnd:
+        case kInternalBitOr:
+        case kInternalBitXor:
+        case kInternalShiftLeft:
+        case kInternalShiftRight:
+        case kSafeAdd:
+        case kSafeSubtract:
+        case kSafeMultiply:
+        case kRound:
+        case kTrunc:
+        case kTruncate:
+          return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64};
+        default:
+          return std::nullopt;
+      }
+    }
+    if (IsPlainDoubleTileArg(a0) && IsPlainInt64TileArg(a1) &&
+        (id == kRound || id == kTrunc || id == kTruncate)) {
+      return TypedTileOutSpec{ValueType::kDouble, TileColEncoding::kDouble};
+    }
+    if (IsPlainDoubleTileArg(a0) && IsPlainDoubleTileArg(a1)) {
+      switch (id) {
+        case kIeeeDivide:
+        case kSafeDivide:
+        case kSafeAdd:
+        case kSafeSubtract:
+        case kSafeMultiply:
+        case kPow:
+        case kPower:
+        case kAtan2:
+          return TypedTileOutSpec{ValueType::kDouble, TileColEncoding::kDouble};
+        default:
+          return std::nullopt;
+      }
+    }
+    if (IsPlainTextTileArg(a0) && IsPlainTextTileArg(a1) &&
+        a0.type == a1.type) {
+      const bool is_bytes = a0.type == ValueType::kBytes;
+      if (id == kStartsWith || id == kEndsWith || id == kStrpos ||
+          (id == kByteStrpos && is_bytes)) {
+        return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64};
+      }
+      if (id == kTrim || id == kLtrim || id == kRtrim) {
+        return TypedTileOutSpec{a0.type, TileColEncoding::kStringSlice};
+      }
+    }
+    if (IsPlainTextTileArg(a0) && IsPlainInt64TileArg(a1)) {
+      const bool is_bytes = a0.type == ValueType::kBytes;
+      if (id == kSubstr || id == kSubstring ||
+          (id == kByteSubstr && is_bytes) || id == kLeft || id == kRight ||
+          ((id == kByteLeft || id == kByteRight) && is_bytes) ||
+          ((id == kUtf8Left || id == kUtf8Right) && !is_bytes)) {
+        return TypedTileOutSpec{a0.type, TileColEncoding::kStringSlice};
+      }
+    }
+    return std::nullopt;
+  }
+
+  if (arity == 3U && IsPlainTextTileArg(args[0]) &&
+      IsPlainInt64TileArg(args[1]) && IsPlainInt64TileArg(args[2])) {
+    const bool is_bytes = args[0].type == ValueType::kBytes;
+    if (id == kSubstr || id == kSubstring || (id == kByteSubstr && is_bytes)) {
+      return TypedTileOutSpec{args[0].type, TileColEncoding::kStringSlice};
+    }
+    return std::nullopt;
+  }
+
+  if (id == kConcat && arity >= 1U && IsPlainTextTileArg(args[0])) {
+    const ValueType first_type = args[0].type;
+    bool all_match = true;
+    for (size_t a = 1; a < arity; ++a) {
+      if (!IsPlainTextTileArg(args[a]) || args[a].type != first_type) {
+        all_match = false;
+        break;
+      }
+    }
+    if (all_match) {
+      return TypedTileOutSpec{first_type, TileColEncoding::kStringSlice};
+    }
+  }
+  return std::nullopt;
+}
+
+[[nodiscard]] StatusOr<TileColView> BuildTypedConstTileColView(
+    const Expression& arg, TileCallConstSlot* slot) {
+  if (arg->Type() == TypeTag::kIntervalExp) {
+    slot->iv = arg->AsIntervalExpression().GetIntervalValue();
+    return TileColView{.data = &slot->iv,
+                       .null_bitmap = nullptr,
+                       .type = ValueType::kInterval,
+                       .encoding = TileColEncoding::kInterval,
+                       .flags = kTileColFlagConstant};
+  }
+  const Value& v = arg->AsConstantValue().GetValue();
+  if (v.IsNull()) {
+    return TileColView{.encoding = TileColEncoding::kNull,
+                       .flags = kTileColFlagConstant};
+  }
+  switch (v.type) {
+    case ValueType::kInt64: {
+      slot->i64 = v.value.int_value;
+      uint32_t flags = kTileColFlagConstant;
+      uint8_t coll = 0U;
+      if (v.Collation() == 4U) {
+        flags |= kTileColFlagBoolTag;
+        coll = 4U;
+      } else if (v.IsUnsigned()) {
+        flags |= kTileColFlagUnsigned;
+        coll = 3U;
+      }
+      return TileColView{.data = &slot->i64,
+                         .null_bitmap = nullptr,
+                         .type = ValueType::kInt64,
+                         .encoding = TileColEncoding::kInt64,
+                         .collation = coll,
+                         .flags = flags};
+    }
+    case ValueType::kDate:
+      slot->i64 = v.AsDateDays();
+      return TileColView{.data = &slot->i64,
+                         .null_bitmap = nullptr,
+                         .type = ValueType::kDate,
+                         .encoding = TileColEncoding::kInt64,
+                         .flags = kTileColFlagConstant};
+    case ValueType::kTime:
+      slot->i64 = v.AsTimeNanos();
+      return TileColView{.data = &slot->i64,
+                         .null_bitmap = nullptr,
+                         .type = ValueType::kTime,
+                         .encoding = TileColEncoding::kInt64,
+                         .flags = kTileColFlagConstant};
+    case ValueType::kDouble:
+      slot->f64 = v.value.double_value;
+      return TileColView{.data = &slot->f64,
+                         .null_bitmap = nullptr,
+                         .type = ValueType::kDouble,
+                         .encoding = TileColEncoding::kDouble,
+                         .flags = kTileColFlagConstant};
+    case ValueType::kVarChar:
+    case ValueType::kBytes: {
+      const bool plain =
+          v.type == ValueType::kBytes || (!v.IsJson() && v.Collation() == 0U);
+      const std::string_view sv(v.value.varchar_value);
+      if (plain && sv.size() <= UINT32_MAX) {
+        slot->slice = sv.size() <= StringSlice::kInlineLimit
+                          ? StringSlice::MakeInline(sv)
+                          : StringSlice::MakePointer(
+                                sv.data(), static_cast<uint32_t>(sv.size()));
+        return TileColView{.data = &slot->slice,
+                           .null_bitmap = nullptr,
+                           .type = v.type,
+                           .encoding = TileColEncoding::kStringSlice,
+                           .flags = kTileColFlagConstant};
+      }
+      break;
+    }
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime:
+      slot->ts = v.AsTimestamp();
+      return TileColView{.data = &slot->ts,
+                         .null_bitmap = nullptr,
+                         .type = v.type,
+                         .encoding = TileColEncoding::kTimestamp,
+                         .flags = kTileColFlagConstant};
+    case ValueType::kInterval:
+      slot->iv = v.AsInterval();
+      return TileColView{.data = &slot->iv,
+                         .null_bitmap = nullptr,
+                         .type = ValueType::kInterval,
+                         .encoding = TileColEncoding::kInterval,
+                         .flags = kTileColFlagConstant};
+    default:
+      break;
+  }
+  RETURN_IF_FAIL(
+      RunAllocSafe([&]() { slot->val = v; }, "tile call const value alloc"));
+  return TileColView{.data = &slot->val,
+                     .null_bitmap = nullptr,
+                     .type = slot->val.type,
+                     .encoding = TileColEncoding::kValue,
+                     .flags = kTileColFlagConstant};
+}
+
+[[nodiscard]] StatusOr<TileColView> BuildTypedColumnTileColView(
+    const TileView& input, size_t col_slot, uint32_t n, QueryMemoryGrant* grant,
+    std::optional<TileArena>& flat_arena,
+    std::vector<std::vector<Value>>& boxed_cols) {
+  const TileColumnView& src = input.Col(col_slot);
+  if (src.IsAllNull() ||
+      (src.encoding == TileEncoding::kConst && src.const_is_null)) {
+    return TileColView{.encoding = TileColEncoding::kNull,
+                       .flags = kTileColFlagConstant};
+  }
+
+  auto try_direct_encoding = [](const TileColumnView& col,
+                                TileColEncoding* enc_out, uint8_t* scale_out,
+                                uint8_t* coll_out,
+                                uint32_t* flags_out) noexcept -> bool {
+    if (col.is_heterogeneous || col.has_mixed_collation || col.is_json ||
+        col.is_bool || col.encoding == TileEncoding::kRowRef ||
+        col.phys_type.kind == PhysTypeKind::kBoxedValue) {
+      return false;
+    }
+    if (col.logical_type == ValueType::kVarChar &&
+        col.collation != Collation::kNone) {
+      return false;
+    }
+    *scale_out = kUnspecifiedDecimalScale;
+    *coll_out = 0U;
+    *flags_out = kTileColFlagNone;
+    switch (col.logical_type) {
+      case ValueType::kInt64:
+        if (col.phys_type.kind != PhysTypeKind::kI64 ||
+            col.collation != Collation::kNone) {
+          return false;
+        }
+        *enc_out = TileColEncoding::kInt64;
+        if (col.IsUnsigned()) {
+          *coll_out = 3U;
+          *flags_out = kTileColFlagUnsigned;
+        }
+        return true;
+      case ValueType::kDate:
+      case ValueType::kTime:
+        if (col.phys_type.kind != PhysTypeKind::kI64) return false;
+        *enc_out = TileColEncoding::kInt64;
+        return true;
+      case ValueType::kDouble:
+        if (col.phys_type.kind != PhysTypeKind::kF64) return false;
+        *enc_out = TileColEncoding::kDouble;
+        return true;
+      case ValueType::kVarChar:
+      case ValueType::kBytes:
+        if (col.phys_type.kind != PhysTypeKind::kSlice16) return false;
+        *enc_out = TileColEncoding::kStringSlice;
+        return true;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        if (col.phys_type.kind != PhysTypeKind::kTs128) return false;
+        *enc_out = TileColEncoding::kTimestamp;
+        return true;
+      case ValueType::kInterval:
+        if (col.phys_type.kind != PhysTypeKind::kInterval24) return false;
+        *enc_out = TileColEncoding::kInterval;
+        return true;
+      case ValueType::kNumeric:
+        if (col.phys_type.kind == PhysTypeKind::kDec64 &&
+            col.Scale() <= Numeric128::kMaxNumericScale) {
+          *enc_out = TileColEncoding::kDecimal64;
+          *scale_out = col.Scale();
+          return true;
+        }
+        if (col.phys_type.kind == PhysTypeKind::kDec128 &&
+            col.Scale() <= Numeric128::kMaxNumericScale) {
+          *enc_out = TileColEncoding::kDecimal128;
+          *scale_out = col.Scale();
+          return true;
+        }
+        if (col.phys_type.kind == PhysTypeKind::kI128) {
+          const uint8_t s = col.Scale() == kUnspecifiedDecimalScale
+                                ? uint8_t{0}
+                                : col.Scale();
+          if (s <= Numeric128::kMaxNumericScale) {
+            *enc_out = TileColEncoding::kDecimal128;
+            *scale_out = s;
+            return true;
+          }
+          return false;
+        }
+        return false;
+      default:
+        return false;
+    }
+  };
+
+  TileColEncoding enc = TileColEncoding::kValue;
+  uint8_t dec_scale = kUnspecifiedDecimalScale;
+  uint8_t coll = 0U;
+  uint32_t flags = kTileColFlagNone;
+  if (try_direct_encoding(src, &enc, &dec_scale, &coll, &flags)) {
+    if (!input.HasSelection()) {
+      if (src.encoding == TileEncoding::kConst) {
+        return TileColView{.data = src.data,
+                           .null_bitmap = nullptr,
+                           .type = src.logical_type,
+                           .encoding = enc,
+                           .decimal_scale = dec_scale,
+                           .collation = coll,
+                           .flags = flags | kTileColFlagConstant};
+      }
+      if (src.encoding == TileEncoding::kFlat) {
+        return TileColView{.data = src.data,
+                           .null_bitmap = src.null_bm,
+                           .type = src.logical_type,
+                           .encoding = enc,
+                           .decimal_scale = dec_scale,
+                           .collation = coll,
+                           .flags = flags};
+      }
+    }
+    if (!flat_arena.has_value()) {
+      flat_arena.emplace(grant, TileArenaBilling::kGrantOrGlobal);
+    }
+    ASSIGN_OR_RETURN(
+        TileColumnView, flat,
+        TileView::FlattenColumn(src, input.SelectionData(), n, *flat_arena,
+                                /*copy_strings=*/false));
+    if (flat.IsAllNull()) {
+      return TileColView{.encoding = TileColEncoding::kNull,
+                         .flags = kTileColFlagConstant};
+    }
+    return TileColView{.data = flat.data,
+                       .null_bitmap = flat.null_bm,
+                       .type = flat.logical_type,
+                       .encoding = enc,
+                       .decimal_scale = dec_scale,
+                       .collation = coll,
+                       .flags = flags};
+  }
+
+  std::vector<Value>* buf = nullptr;
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() {
+        buf = &boxed_cols.emplace_back();
+        buf->reserve(n);
+        for (uint32_t r = 0; r < n; ++r) {
+          buf->push_back(input.ValueAt(col_slot, r));
+        }
+      },
+      "tile call boxed column alloc failed"));
+  return TileColView{.data = buf->data(),
+                     .null_bitmap = nullptr,
+                     .type = src.logical_type,
+                     .encoding = TileColEncoding::kValue};
+}
 }  // namespace
 
 bool ProjectOp::CanFuseFilter(const FilterOp& filter) const {
@@ -10562,15 +11071,26 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
                 LambProjectionStage::MatchTileCall(i, expr, input_schema_);
             if (matched_tc && *matched_tc == stage->tile_calls[tc_idx]) {
               compiled->tile_stage = stage;
-              outputs.emplace_back(SharedCompiledProject::TileCall{tc_idx});
+              outputs.emplace_back(
+                  SharedCompiledProject::TileCall{tc_idx, /*owned=*/false});
               continue;
             }
+          }
+        } else if (!stage) {
+          if (auto matched_tc =
+                  LambProjectionStage::MatchTileCall(i, expr, input_schema_)) {
+            const size_t owned_idx = compiled->owned_tile_calls.size();
+            compiled->owned_tile_calls.push_back(std::move(*matched_tc));
+            outputs.emplace_back(
+                SharedCompiledProject::TileCall{owned_idx, /*owned=*/true});
+            continue;
           }
         }
         auto* bc = std::get_if<BatchExpression::Bytecode>(&binding);
         if (!bc) {
           outputs.clear();
           compiled->tile_stage.reset();
+          compiled->owned_tile_calls.clear();
           break;
         }
         outputs.emplace_back(std::move(*bc));
@@ -10669,6 +11189,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
       if (!compiled->explain_projection->CseUseCounts().empty()) {
         compiled->outputs.clear();
         compiled->tile_stage.reset();
+        compiled->owned_tile_calls.clear();
         compiled->bound_count = 0;
         compiled->wide = false;
         compiled->fused_stage = false;
@@ -10873,14 +11394,21 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const TileView& input,
     }
     if (const auto* tc_ref =
             std::get_if<SharedCompiledProject::TileCall>(&binding)) {
-      if (!compiled_->tile_stage ||
-          tc_ref->index >= compiled_->tile_stage->tile_calls.size() ||
-          !expressions_[i].expression ||
+      const LambTileCall* tc_ptr = nullptr;
+      if (tc_ref->owned) {
+        if (tc_ref->index < compiled_->owned_tile_calls.size()) {
+          tc_ptr = &compiled_->owned_tile_calls[tc_ref->index];
+        }
+      } else if (compiled_->tile_stage &&
+                 tc_ref->index < compiled_->tile_stage->tile_calls.size()) {
+        tc_ptr = &compiled_->tile_stage->tile_calls[tc_ref->index];
+      }
+      if (tc_ptr == nullptr || !expressions_[i].expression ||
           expressions_[i].expression->Type() != TypeTag::kFunctionCallExp) {
         return StatusError(StatusCode::kCorrupt,
                            "invalid compiled tile call descriptor");
       }
-      const LambTileCall& tc = compiled_->tile_stage->tile_calls[tc_ref->index];
+      const LambTileCall& tc = *tc_ptr;
       const auto& expr_args =
           expressions_[i].expression->AsFunctionCallExpression().Args();
       TileBuiltinSpec spec{};
@@ -10896,35 +11424,49 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const TileView& input,
           spec.flags = kTileSpecConstInterval;
         }
       }
-      std::vector<std::vector<Value>> col_bufs;
-      std::vector<Value> const_bufs;
-      std::vector<TileColView> args;
-      col_bufs.reserve(expr_args.size());
-      const_bufs.reserve(expr_args.size());
-      args.reserve(tc.arity);
+
+      constexpr size_t kInlineArgCap = 8U;
+      std::array<TileColView, kInlineArgCap> args_stack{};
+      std::vector<TileColView> args_heap;
+      std::array<TileCallConstSlot, kInlineArgCap> const_stack{};
+      std::vector<TileCallConstSlot> const_heap;
+      std::vector<std::vector<Value>> boxed_cols;
+      std::optional<TileArena> flat_arena;
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() {
+            if (tc.arity > kInlineArgCap) {
+              args_heap.resize(tc.arity);
+            }
+            if (expr_args.size() > kInlineArgCap) {
+              const_heap.resize(expr_args.size());
+            }
+            boxed_cols.reserve(expr_args.size());
+          },
+          "tile call arg storage alloc failed"));
+      TileColView* args_ptr =
+          tc.arity <= kInlineArgCap ? args_stack.data() : args_heap.data();
+      TileCallConstSlot* const_ptr = expr_args.size() <= kInlineArgCap
+                                         ? const_stack.data()
+                                         : const_heap.data();
+
+      uint32_t arg_idx = 0;
+      size_t const_idx = 0;
+      QueryMemoryGrant* grant = ctx ? &ctx->grant : nullptr;
       for (size_t a = 0; a < expr_args.size(); ++a) {
         if (tc.const_interval && a == 1) {
           continue;
         }
+        if (arg_idx >= tc.arity) {
+          return StatusError(StatusCode::kCorrupt,
+                             "tile call argument count mismatch");
+        }
         const Expression& arg = expr_args[a];
         if (arg->Type() == TypeTag::kConstantValue ||
             arg->Type() == TypeTag::kIntervalExp) {
-          Value v = arg->Type() == TypeTag::kIntervalExp
-                        ? Value::Interval(
-                              arg->AsIntervalExpression().GetIntervalValue())
-                        : arg->AsConstantValue().GetValue();
-          if (v.IsNull()) {
-            args.push_back(TileColView{.encoding = TileColEncoding::kNull,
-                                       .flags = kTileColFlagConstant});
-          } else {
-            const_bufs.push_back(std::move(v));
-            const Value& cv = const_bufs.back();
-            args.push_back(TileColView{.data = &cv,
-                                       .null_bitmap = nullptr,
-                                       .type = cv.type,
-                                       .encoding = TileColEncoding::kValue,
-                                       .flags = kTileColFlagConstant});
-          }
+          ASSIGN_OR_RETURN(
+              TileColView, cv,
+              BuildTypedConstTileColView(arg, &const_ptr[const_idx++]));
+          args_ptr[arg_idx++] = cv;
           continue;
         }
         if (arg->Type() != TypeTag::kColumnValue) {
@@ -10937,40 +11479,116 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const TileView& input,
           return StatusError(StatusCode::kInvalidArgument,
                              "tile call input column not found");
         }
-        const auto s = static_cast<size_t>(slot);
-        auto& buf = col_bufs.emplace_back();
-        buf.reserve(n);
-        for (uint32_t r = 0; r < n; ++r) {
-          buf.push_back(input.ValueAt(s, r));
-        }
-        args.push_back(TileColView{.data = buf.data(),
-                                   .null_bitmap = nullptr,
-                                   .type = input.Col(s).logical_type,
-                                   .encoding = TileColEncoding::kValue});
+        ASSIGN_OR_RETURN(
+            TileColView, cv,
+            BuildTypedColumnTileColView(input, static_cast<size_t>(slot), n,
+                                        grant, flat_arena, boxed_cols));
+        args_ptr[arg_idx++] = cv;
       }
-      if (args.size() != tc.arity) {
+      if (arg_idx != tc.arity) {
         return StatusError(StatusCode::kCorrupt,
                            "tile call argument count mismatch");
       }
+
       const size_t words = TileNullWords(n);
-      std::vector<Value> out_vals(n);
-      std::vector<uint64_t> out_null(words, 0);
-      std::vector<uint64_t> err_mask(words, 0);
+      constexpr size_t kInlineWordCap = (kDefaultVectorSize + 63U) / 64U;
+      std::array<uint64_t, kInlineWordCap> err_mask_stack{};
+      std::vector<uint64_t> err_mask_heap;
+      if (words > kInlineWordCap) {
+        RETURN_IF_FAIL(
+            RunAllocSafe([&]() { err_mask_heap.assign(words, 0ULL); },
+                         "tile call err_mask alloc failed"));
+      }
+      uint64_t* err_mask_ptr = words <= kInlineWordCap ? err_mask_stack.data()
+                                                       : err_mask_heap.data();
+      std::optional<LambStageArena> stage_arena;
+      if (ctx) {
+        stage_arena.emplace(&ctx->grant);
+      } else {
+        stage_arena.emplace();
+      }
+      Status first_err = Status::kSuccess;
+
+      const std::optional<TypedTileOutSpec> typed_out = InferTypedBuiltinOutput(
+          tc.id, std::span<const TileColView>(args_ptr, tc.arity));
+      if (typed_out.has_value()) {
+        const PhysType out_pt =
+            typed_out->encoding == TileColEncoding::kDecimal64
+                ? PhysType::FromLogical(ValueType::kNumeric,
+                                        /*is_unsigned=*/false,
+                                        DecimalLayout::kDec64,
+                                        typed_out->decimal_scale)
+                : PhysType::FromLogical(typed_out->logical_type,
+                                        typed_out->is_unsigned);
+        TileColumnWriter::Options wopts;
+        wopts.zero_null_bitmap = false;
+        ASSIGN_OR_RETURN(TileColumnWriter, writer,
+                         TileColumnWriter::BeginFlat(
+                             out_arena, typed_out->logical_type, out_pt, n,
+                             /*may_have_nulls=*/true, wopts));
+        const ScopeExit abort_writer([&]() noexcept {
+          if (writer.Active()) writer.Abort();
+        });
+        TileColOut out_desc{
+            .data = writer.Data(),
+            .null_bitmap = writer.NullBitmap(),
+            .type = typed_out->logical_type,
+            .encoding = typed_out->encoding,
+            .decimal_scale = typed_out->decimal_scale,
+            .collation = typed_out->is_unsigned ? uint8_t{3} : uint8_t{0},
+            .flags = typed_out->is_unsigned ? kTileColFlagUnsigned
+                                            : kTileColFlagNone,
+        };
+        const uint32_t rc = TinylambCallBuiltinTileWithSpec(
+            tc.id, &spec, args_ptr, tc.arity, /*active_mask=*/nullptr, n,
+            &out_desc, err_mask_ptr, &*stage_arena,
+            ActiveThreadEvaluationContext(), &first_err);
+        if (rc != kTileBuiltinOk) {
+          return !first_err.ok() ? first_err
+                                 : Status(TileResultToStatusCode(rc));
+        }
+        for (size_t w = 0; w < words; ++w) {
+          if (err_mask_ptr[w] != 0ULL) {
+            return first_err.ok() ? Status(StatusCode::kRuntimeError)
+                                  : first_err;
+          }
+        }
+        if (typed_out->encoding == TileColEncoding::kStringSlice) {
+          auto* slices = writer.DataAs<StringSlice>();
+          const uint64_t* nbm = writer.NullBitmap();
+          for (uint32_t r = 0; r < n; ++r) {
+            if (((nbm[r >> 6U] >> (r & 63U)) & 1ULL) != 0ULL) continue;
+            if (slices[r].IsInlined()) continue;
+            ASSIGN_OR_RETURN(StringSlice, owned,
+                             out_arena.StoreSlice(slices[r].View()));
+            slices[r] = owned;
+          }
+        }
+        cols[i] = writer.Commit(n);
+        continue;
+      }
+
+      std::vector<Value> out_vals;
+      std::vector<uint64_t> out_null;
+      RETURN_IF_FAIL(RunAllocSafe(
+          [&]() {
+            out_vals.resize(n);
+            out_null.assign(words, 0ULL);
+          },
+          "tile call value output alloc failed"));
       TileColOut out_desc{.data = out_vals.data(),
                           .null_bitmap = out_null.data(),
                           .type = ValueType::kNull,
                           .encoding = TileColEncoding::kValue};
-      LambStageArena stage_arena;
-      Status first_err = Status::kSuccess;
       const uint32_t rc = TinylambCallBuiltinTileWithSpec(
-          tc.id, &spec, args.data(), tc.arity, /*active_mask=*/nullptr, n,
-          &out_desc, err_mask.data(), &stage_arena,
+          tc.id, &spec, args_ptr, tc.arity, /*active_mask=*/nullptr, n,
+          &out_desc, err_mask_ptr, &*stage_arena,
           ActiveThreadEvaluationContext(), &first_err);
       if (rc != kTileBuiltinOk) {
         return !first_err.ok() ? first_err : Status(TileResultToStatusCode(rc));
       }
-      for (const uint64_t w : err_mask) {
-        if (w != 0) {
+      for (size_t w = 0; w < words; ++w) {
+        if (err_mask_ptr[w] != 0ULL) {
           return first_err.ok() ? Status(StatusCode::kRuntimeError) : first_err;
         }
       }
@@ -10978,7 +11596,8 @@ Status ProjectOp::EvaluateColumns(PipelineContext* ctx, const TileView& input,
       tb.ResetUntyped(out_arena, 1, n, /*keep_positions=*/false,
                       /*exact_capacity=*/true);
       Row one;
-      one.values_.resize(1);
+      RETURN_IF_FAIL(RunAllocSafe([&]() { one.values_.resize(1); },
+                                  "tile call row scratch alloc failed"));
       for (Value& v : out_vals) {
         one.values_[0] = std::move(v);
         RETURN_IF_FAIL(tb.AppendRow(one));
@@ -11125,11 +11744,15 @@ void ProjectOp::DumpExplain(std::ostream& out, int indent) const {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
         << "lamb_masked_call_batches="
         << compiled_->masked_batches.load(std::memory_order_relaxed) << "\n";
-  if (compiled_ && compiled_->tile_stage &&
-      !compiled_->tile_stage->tile_calls.empty())
-    out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
-        << "lamb_tile_calls=" << compiled_->tile_stage->tile_calls.size()
-        << "\n";
+  if (compiled_) {
+    const size_t tc_count = compiled_->tile_stage
+                                ? compiled_->tile_stage->tile_calls.size()
+                                : compiled_->owned_tile_calls.size();
+    if (tc_count > 0) {
+      out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
+          << "lamb_tile_calls=" << tc_count << "\n";
+    }
+  }
   if (compiled_ != nullptr && compiled_->explain_projection != nullptr) {
     compiled_->explain_projection->DumpHeader(out, indent,
                                               /*leading_indent=*/true);

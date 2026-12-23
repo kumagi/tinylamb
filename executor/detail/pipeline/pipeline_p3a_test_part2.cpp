@@ -42,6 +42,7 @@
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/function_call_expression.hpp"
+#include "expression/interval_expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/query_expression.hpp"
@@ -7080,6 +7081,326 @@ TEST(PipelineP3aTest,
     (void)div0.Value().Collect();
     EXPECT_FALSE(div0.Value().GetStatus().ok());
   }
+  ASSERT_SUCCESS(rtx.Abort());
+}
+
+TEST(PipelineP3aTest,
+     ProjectOpTypedTileBuiltinStandaloneAndSelectionCollationJsonBytesAndSql) {
+  const Schema schema(
+      "b", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble),
+            Column("s", ValueType::kVarChar), Column("raw", ValueType::kBytes),
+            Column("dt", ValueType::kDate)});
+  const auto i_col = ColumnValueExp(ColumnName("b", "i"));
+  const auto d_col = ColumnValueExp(ColumnName("b", "d"));
+  const auto s_col = ColumnValueExp(ColumnName("b", "s"));
+  const auto raw_col = ColumnValueExp(ColumnName("b", "raw"));
+  const auto dt_col = ColumnValueExp(ColumnName("b", "dt"));
+
+  const std::vector<NamedExpression> exprs{
+      {"bc", FunctionCallExp("bit_count", {i_col})},
+      {"sg", FunctionCallExp("sign", {i_col})},
+      {"sadd", FunctionCallExp("safe_add",
+                               {i_col, ConstantValueExp(Value(int64_t{5}))})},
+      {"cb", FunctionCallExp("cbrt", {d_col})},
+      {"pw",
+       FunctionCallExp("pow", {d_col, ConstantValueExp(Value(double{2.0}))})},
+      {"cat3",
+       FunctionCallExp(
+           "concat",
+           {s_col, ConstantValueExp(Value(std::string("-"))),
+            ConstantValueExp(Value(std::string("long_suffix_past_inline")))})},
+      {"blen", FunctionCallExp("byte_length", {s_col})},
+      {"bup", FunctionCallExp("upper", {raw_col})},
+      {"bsub", FunctionCallExp("byte_substr",
+                               {raw_col, ConstantValueExp(Value(int64_t{2})),
+                                ConstantValueExp(Value(int64_t{4}))})},
+      {"udt", FunctionCallExp("unix_date", {dt_col})},
+      {"dadd", FunctionCallExp(
+                   "date_add",
+                   {dt_col, std::make_shared<IntervalExpression>(3, "day")})},
+  };
+
+  // Standalone ProjectOp (stage == nullptr) binds TileCalls via MatchTileCall.
+  ProjectOp proj(exprs, schema);
+  std::ostringstream explain;
+  proj.DumpExplain(explain, 0);
+  EXPECT_NE(explain.str().find("lamb_tile_calls="), std::string::npos)
+      << explain.str();
+
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  ASSERT_SUCCESS(proj.Open(&ctx));
+
+  const std::vector<Row> src_rows{
+      Row({Value(int64_t{-7}), Value(8.0), Value("alpha_over_12_bytes"),
+           Value::Bytes("abCDefGH"), Value::DateFromDays(100)}),
+      Row({Value(), Value(), Value(), Value(), Value()}),
+      Row({Value(std::numeric_limits<int64_t>::max()), Value(27.0), Value("hi"),
+           Value::Bytes("0123456789abcdef"), Value::DateFromDays(200)}),
+      Row({Value(int64_t{0}), Value(-8.0), Value("prefix_long_string_value"),
+           Value::Bytes("xy"), Value::DateFromDays(300)}),
+  };
+  DataChunk dc(schema);
+  for (const Row& r : src_rows) dc.Append(r);
+  TileArena in_arena = MakePipelineWireArena();
+  TileView in_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(dc, in_arena, &in_tile));
+
+  TileArena out_arena = MakePipelineWireArena();
+  TileView out_tile;
+  bool exhausted = false;
+  ASSERT_SUCCESS(
+      proj.ProcessTile(&ctx, in_tile, out_arena, &out_tile, &exhausted));
+  EXPECT_FALSE(exhausted);
+  ASSERT_EQ(out_tile.Size(), src_rows.size());
+  for (size_t c = 0; c < exprs.size(); ++c) {
+    EXPECT_EQ(out_tile.Col(c).encoding, TileEncoding::kFlat) << "col=" << c;
+    if (c < 10U) {
+      EXPECT_NE(out_tile.Col(c).phys_type.kind, PhysTypeKind::kBoxedValue)
+          << "col=" << c;
+    }
+  }
+  for (size_t r = 0; r < src_rows.size(); ++r) {
+    for (size_t c = 0; c < exprs.size(); ++c) {
+      ASSIGN_OR_ASSERT_FAIL(
+          Value, want, exprs[c].expression->TryEvaluate(src_rows[r], schema));
+      EXPECT_EQ(out_tile.ValueAt(c, static_cast<uint32_t>(r)), want)
+          << "row=" << r << " col=" << c;
+    }
+  }
+
+  // Selected input tile with kNullRowIndex exercises FlattenColumn + NULLs.
+  TileView sel_in = in_tile;
+  const std::array<uint32_t, 3> sel_idx{3U, kNullRowIndex, 0U};
+  sel_in.SetSelection(sel_idx.data(), static_cast<uint32_t>(sel_idx.size()));
+  TileArena sel_arena = MakePipelineWireArena();
+  TileView sel_out;
+  ASSERT_SUCCESS(
+      proj.ProcessTile(&ctx, sel_in, sel_arena, &sel_out, &exhausted));
+  ASSERT_EQ(sel_out.Size(), 3U);
+  for (size_t c = 0; c < exprs.size(); ++c) {
+    EXPECT_TRUE(sel_out.IsNull(c, 1U)) << "col=" << c;
+    ASSIGN_OR_ASSERT_FAIL(
+        Value, w0, exprs[c].expression->TryEvaluate(src_rows[3], schema));
+    ASSIGN_OR_ASSERT_FAIL(
+        Value, w2, exprs[c].expression->TryEvaluate(src_rows[0], schema));
+    EXPECT_EQ(sel_out.ValueAt(c, 0U), w0) << "col=" << c;
+    EXPECT_EQ(sel_out.ValueAt(c, 2U), w2) << "col=" << c;
+  }
+
+  // Collated und:ci string column falls back cleanly with exact AST parity.
+  Column ci_col("cs", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema ci_schema("ci", {ci_col});
+  DataChunk ci_dc(ci_schema);
+  Value ci_v("HelloWorldLongString");
+  ci_v.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Row ci_row({ci_v});
+  ci_dc.Append(ci_row);
+  TileArena ci_in_arena = MakePipelineWireArena();
+  TileView ci_in;
+  ASSERT_SUCCESS(TileViewFromDataChunk(ci_dc, ci_in_arena, &ci_in));
+  const Expression ci_sw =
+      FunctionCallExp("starts_with", {ColumnValueExp(ColumnName("ci", "cs")),
+                                      ConstantValueExp(Value("hello"))});
+  const Expression ci_cat = FunctionCallExp(
+      "concat", {ColumnValueExp(ColumnName("ci", "cs")),
+                 ConstantValueExp(Value("_")), ConstantValueExp(Value("end"))});
+  ProjectOp ci_proj({{"sw", ci_sw}, {"cc", ci_cat}}, ci_schema);
+  ASSERT_SUCCESS(ci_proj.Open(&ctx));
+  TileArena ci_out_arena = MakePipelineWireArena();
+  TileView ci_out;
+  ASSERT_SUCCESS(
+      ci_proj.ProcessTile(&ctx, ci_in, ci_out_arena, &ci_out, &exhausted));
+  ASSERT_EQ(ci_out.Size(), 1U);
+  ASSIGN_OR_ASSERT_FAIL(Value, want_sw, ci_sw->TryEvaluate(ci_row, ci_schema));
+  ASSIGN_OR_ASSERT_FAIL(Value, want_cc, ci_cat->TryEvaluate(ci_row, ci_schema));
+  EXPECT_EQ(ci_out.ValueAt(0, 0), want_sw);
+  EXPECT_EQ(ci_out.ValueAt(1, 0), want_cc);
+  EXPECT_EQ(ci_out.ValueAt(1, 0).Collation(), want_cc.Collation());
+
+  // JSON-tagged VARCHAR column must NOT strip its JSON tag into a plain
+  // kStringSlice: TO_JSON_STRING(JSON) emits raw JSON (not a quoted string),
+  // and JSON_TYPE(JSON) returns "object".
+  const Schema js_schema("js", {Column("j", ValueType::kVarChar)});
+  DataChunk js_dc(js_schema);
+  Value jv(std::string("{\"a\":1}"));
+  jv.SetJson();
+  js_dc.Append(Row({jv}));
+  TileArena js_in_arena = MakePipelineWireArena();
+  TileView js_in;
+  ASSERT_SUCCESS(TileViewFromDataChunk(js_dc, js_in_arena, &js_in));
+  ProjectOp js_proj(
+      {{"tjs", FunctionCallExp("to_json_string",
+                               {ColumnValueExp(ColumnName("js", "j"))})},
+       {"jt",
+        FunctionCallExp("json_type", {ColumnValueExp(ColumnName("js", "j"))})}},
+      js_schema);
+  ASSERT_SUCCESS(js_proj.Open(&ctx));
+  TileArena js_out_arena = MakePipelineWireArena();
+  TileView js_out;
+  ASSERT_SUCCESS(
+      js_proj.ProcessTile(&ctx, js_in, js_out_arena, &js_out, &exhausted));
+  ASSERT_EQ(js_out.Size(), 1U);
+  EXPECT_EQ(js_out.ValueAt(0, 0), Value("{\"a\":1}"));
+  EXPECT_EQ(js_out.ValueAt(1, 0), Value("object"));
+
+  // kConst non-null input tile column exercises zero-copy constant binding.
+  const Schema const_schema("cs_t", {Column("s", ValueType::kVarChar)});
+  TileArena const_in_arena = MakePipelineWireArena();
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnView, const_col,
+      TileColumnView::MakeConstValue(Value("constant_string_past_inline_12b"),
+                                     8U, const_in_arena));
+  TileView const_tile;
+  const_tile.SetColumns(8U, {const_col});
+  ProjectOp const_proj(
+      {{"bl", FunctionCallExp("byte_length",
+                              {ColumnValueExp(ColumnName("cs_t", "s"))})},
+       {"cc",
+        FunctionCallExp("concat", {ColumnValueExp(ColumnName("cs_t", "s")),
+                                   ConstantValueExp(Value("_ok")),
+                                   ConstantValueExp(Value("_123"))})}},
+      const_schema);
+  ASSERT_SUCCESS(const_proj.Open(&ctx));
+  TileArena const_out_arena = MakePipelineWireArena();
+  TileView const_out;
+  ASSERT_SUCCESS(const_proj.ProcessTile(&ctx, const_tile, const_out_arena,
+                                        &const_out, &exhausted));
+  ASSERT_EQ(const_out.Size(), 8U);
+  for (uint32_t r = 0; r < 8U; ++r) {
+    EXPECT_EQ(const_out.ValueAt(0, r), Value(int64_t{31}));
+    EXPECT_EQ(const_out.ValueAt(1, r),
+              Value("constant_string_past_inline_12b_ok_123"));
+  }
+
+  // kNumeric / PhysTypeKind::kI128 columns store 16B Decimal128Bits (not 24B
+  // Numeric128). Verify scale <= 9 (kDecimal128), unspecified scale (0), and
+  // scale > 9 (kValue fallback) across multiple rows including NULLs.
+  const Schema num_schema("num_t", {Column("n2", ValueType::kNumeric),
+                                    Column("n0", ValueType::kNumeric),
+                                    Column("n12", ValueType::kNumeric)});
+  TileArena num_in_arena = MakePipelineWireArena();
+  constexpr uint32_t kNumRows = 4U;
+  auto make_i128_col = [&](uint8_t scale,
+                           const std::array<int64_t, kNumRows>& unscaled,
+                           uint64_t null_mask) -> StatusOr<TileColumnView> {
+    const PhysType pt{.kind = PhysTypeKind::kI128, .scale = scale};
+    TileColumnWriter::Options wopts;
+    wopts.zero_null_bitmap = true;
+    ASSIGN_OR_RETURN(
+        TileColumnWriter, w,
+        TileColumnWriter::BeginFlat(num_in_arena, ValueType::kNumeric, pt,
+                                    kNumRows, /*may_have_nulls=*/true, wopts));
+    auto* dst = w.DataAs<Decimal128Bits>();
+    for (uint32_t r = 0; r < kNumRows; ++r) {
+      dst[r] = Decimal128Bits::FromInt64(unscaled[r]);
+    }
+    w.NullBitmap()[0] = null_mask;
+    return w.Commit(kNumRows);
+  };
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnView, n2_col,
+      make_i128_col(2U, {-12345, 0, 67890, -50}, uint64_t{1} << 1U));
+  ASSIGN_OR_ASSERT_FAIL(TileColumnView, n0_col,
+                        make_i128_col(kUnspecifiedDecimalScale, {42, -7, 0, 99},
+                                      uint64_t{1} << 2U));
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnView, n12_col,
+      make_i128_col(12U, {-500000000000LL, 250000000000LL, 0, 1000000000000LL},
+                    uint64_t{1} << 2U));
+  TileView num_tile;
+  num_tile.SetColumns(kNumRows, {n2_col, n0_col, n12_col});
+  ASSERT_TRUE(num_tile.Valid());
+  const std::vector<NamedExpression> num_exprs{
+      {"j2", FunctionCallExp("to_json_string",
+                             {ColumnValueExp(ColumnName("num_t", "n2"))})},
+      {"j0", FunctionCallExp("to_json_string",
+                             {ColumnValueExp(ColumnName("num_t", "n0"))})},
+      {"j12", FunctionCallExp("to_json_string",
+                              {ColumnValueExp(ColumnName("num_t", "n12"))})},
+  };
+  ProjectOp num_proj(num_exprs, num_schema);
+  std::ostringstream num_explain;
+  num_proj.DumpExplain(num_explain, 0);
+  EXPECT_NE(num_explain.str().find("lamb_tile_calls=3"), std::string::npos)
+      << num_explain.str();
+  ASSERT_SUCCESS(num_proj.Open(&ctx));
+  TileArena num_out_arena = MakePipelineWireArena();
+  TileView num_out;
+  ASSERT_SUCCESS(num_proj.ProcessTile(&ctx, num_tile, num_out_arena, &num_out,
+                                      &exhausted));
+  ASSERT_EQ(num_out.Size(), kNumRows);
+  for (uint32_t r = 0; r < kNumRows; ++r) {
+    const Row row = num_tile.RowAt(r);
+    for (size_t c = 0; c < num_exprs.size(); ++c) {
+      ASSIGN_OR_ASSERT_FAIL(
+          Value, want, num_exprs[c].expression->TryEvaluate(row, num_schema));
+      EXPECT_EQ(num_out.ValueAt(c, r), want) << "row=" << r << " col=" << c;
+    }
+  }
+
+  // Row-level SQL error propagation (DIV by zero).
+  ProjectOp div_proj(
+      {{"dv",
+        FunctionCallExp("div", {ConstantValueExp(Value(int64_t{10})), i_col})}},
+      schema);
+  ASSERT_SUCCESS(div_proj.Open(&ctx));
+  TileArena err_arena = MakePipelineWireArena();
+  TileView err_out;
+  const Status div_st =
+      div_proj.ProcessTile(&ctx, in_tile, err_arena, &err_out, &exhausted);
+  EXPECT_FALSE(div_st.ok());
+
+  // Real-SQL E2E covering typed TileCall builtins over a compacted TLCS table.
+  const std::string db_name = "typed_tilecall_e2e_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() {
+    if (db != nullptr) db->DeleteAll();
+  });
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        db->CreateTable(tx,
+                        Schema("tb_t", {Column("i", ValueType::kInt64),
+                                        Column("s", ValueType::kVarChar)})));
+    ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value(int64_t{15}),
+                                            Value("hello_world_12345")}))
+                       .GetStatus());
+    ASSERT_SUCCESS(
+        tbl.Insert(tx.txn_, Row({Value(int64_t{-3}), Value()})).GetStatus());
+    ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value(int64_t{0}), Value("abc")}))
+                       .GetStatus());
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "tb_t"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+  TransactionContext rtx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, res,
+      SqlEngine(*db).Execute(
+          rtx,
+          "SELECT BIT_COUNT(i), SIGN(i), CONCAT(s, '-', 'tail_over_12_bytes'), "
+          "BYTE_LENGTH(s) FROM tb_t ORDER BY i;"));
+  const std::vector<Row> rows = res.Collect();
+  ASSERT_SUCCESS(res.GetStatus());
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{63}));
+  EXPECT_EQ(rows[0][1], Value(int64_t{-1}));
+  EXPECT_TRUE(rows[0][2].IsNull());
+  EXPECT_TRUE(rows[0][3].IsNull());
+  EXPECT_EQ(rows[1][0], Value(int64_t{0}));
+  EXPECT_EQ(rows[1][1], Value(int64_t{0}));
+  EXPECT_EQ(rows[1][2], Value("abc-tail_over_12_bytes"));
+  EXPECT_EQ(rows[1][3], Value(int64_t{3}));
+  EXPECT_EQ(rows[2][0], Value(int64_t{4}));
+  EXPECT_EQ(rows[2][1], Value(int64_t{1}));
+  EXPECT_EQ(rows[2][2], Value("hello_world_12345-tail_over_12_bytes"));
+  EXPECT_EQ(rows[2][3], Value(int64_t{17}));
   ASSERT_SUCCESS(rtx.Abort());
 }
 

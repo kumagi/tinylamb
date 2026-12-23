@@ -834,9 +834,11 @@ class ProjectOp final : public PipelineOperator {
     };
     struct TileCall {
       size_t index;
+      bool owned{false};
     };
     std::optional<LambProjectionStage::Bound> dag;
     std::shared_ptr<const LambProjectionStage> tile_stage;
+    std::vector<LambTileCall> owned_tile_calls;
     StageProgram stage_program;
     using Output =
         std::variant<size_t, Root, TileCall, LambProjectionStage::Bound,
