@@ -36,7 +36,6 @@
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/normalize/rbo_passes.hpp"
 #include "plan/product_plan.hpp"
-#include "plan/search/cte_dag.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -330,23 +329,6 @@ TEST(DecorrelateTest, CostBasedMagicSetsSelectivityGate) {
   EXPECT_TRUE(ShouldUseMagicSetDomain(10.0, 10000.0, 50000.0, false));
   EXPECT_FALSE(ShouldUseMagicSetDomain(8000.0, 10000.0, 50000.0, false));
   EXPECT_FALSE(ShouldUseMagicSetDomain(10.0, 10000.0, 50000.0, true));
-
-  cascades::CteCostProfile volatile_cte{
-      .name = "vol_cte",
-      .ref_count = 1,
-      .is_volatile = true,
-      .base_compute_cost = 100.0,
-      .output_rows = 100.0,
-  };
-  EXPECT_TRUE(cascades::DecideCteMaterialization(volatile_cte).materialize);
-  cascades::CteCostProfile selective_cte{
-      .name = "sel_cte",
-      .ref_count = 2,
-      .base_compute_cost = 100.0,
-      .output_rows = 100.0,
-      .per_ref_pushdown_sel = {0.1, 0.1},
-  };
-  EXPECT_FALSE(cascades::DecideCteMaterialization(selective_cte).materialize);
 }
 
 TEST(DecorrelateTest, Stage1bApplyDecorrelateInvokesNeumannKemperPass) {

@@ -164,7 +164,7 @@ Wave 10, resolving V4 layering debt).
   right-side NULL elimination CE for `kNullAwareAnti`.
 - `ir/{column_id,cte_registry}.hpp`,
   `normalize/{pass_manager,logical_tree,decorrelate,rbo_passes}.*`,
-  `join_order/{dphyp,ikkbz_lindp}.hpp`, `search/{order_fsm,cte_dag}.hpp` —
+  `join_order/{dphyp,ikkbz_lindp}.hpp`, `search/order_fsm.hpp` —
   modular optimizer building blocks: integer `ColumnId`/`TableOccId`/`CteId`,
   `CteRegistry` (Orca `kCteAnchor`/`kCteProducer`/`kCteConsumer` with
   reverse-topological dead pruning, mandatory 1-ref inlining, column pruning,
@@ -178,8 +178,7 @@ Wave 10, resolving V4 layering debt).
   Magic Sets, `OocHashJoinSink`-compatible 3VL `kMark` / `kNullAwareAnti`
   lowering, and `Memo::RegisterAuxTableAlias` on import), bottom-up
   `RelDpHypSolver` + CD-C conflict rules + Neumann–Radke `LinDP` (arbitrary
-  $N > 63$), Neumann–Moerkotte `ColumnOrderingEquivalenceSet`, and legacy
-  `DecideCteMaterialization` (kept for `query/sql_engine.cpp` until `3c-7`).
+  $N > 63$), and Neumann–Moerkotte `ColumnOrderingEquivalenceSet`.
   Test: `./build/decorrelate_test`, `./build/optimizer_test`.
 - `rpt_transfer_pass.{hpp,cpp}` — RPT semi-join transfer pass dispatches over
   `PlanBase::NodeKind()` across all 33 `PlanKind`s, rejects `Interval` and

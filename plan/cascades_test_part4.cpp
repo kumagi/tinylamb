@@ -25,7 +25,6 @@
 #include "plan/normalize/pass_manager.hpp"
 #include "plan/normalize/rbo_passes.hpp"
 #include "plan/product_plan.hpp"
-#include "plan/search/cte_dag.hpp"
 #include "plan/search/order_fsm.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
@@ -4186,34 +4185,6 @@ TEST(CascadesTest, DpHypFindsOptimalJoinOrderAndRespectsConflictRules) {
   count_fn(huge_root);
   EXPECT_EQ(leaf_count, 100U);
   EXPECT_TRUE(std::isfinite(huge_root->cost));
-}
-
-TEST(CascadesTest, CteDagDecidesMaterializeVsInlineByCost) {
-  CteCostProfile expensive_shared{
-      .name = "shared_agg",
-      .ref_count = 3,
-      .base_compute_cost = 100000.0,
-      .output_rows = 500.0,
-      .per_ref_pushdown_sel = {1.0, 1.0, 1.0},
-  };
-  EXPECT_TRUE(DecideCteMaterialization(expensive_shared).materialize);
-
-  CteCostProfile selective_pushdown{
-      .name = "filterable",
-      .ref_count = 2,
-      .base_compute_cost = 10000.0,
-      .output_rows = 50000.0,
-      .per_ref_pushdown_sel = {0.02, 0.02},
-  };
-  EXPECT_FALSE(DecideCteMaterialization(selective_pushdown).materialize);
-
-  CteCostProfile single_ref{
-      .name = "once",
-      .ref_count = 1,
-      .base_compute_cost = 100000.0,
-      .output_rows = 10.0,
-  };
-  EXPECT_FALSE(DecideCteMaterialization(single_ref).materialize);
 }
 
 TEST(CascadesTest, ExtendedStatsAndMultiWayLpBoundAndFactorJoin) {
