@@ -3349,6 +3349,71 @@ TEST(PipelineP3bTest, TopNK15SharedFenceJitAndDisableParity) {
   EXPECT_EQ(parse_metric(c0_explain, "jit_compiles="), 0) << c0_explain;
 }
 
+TEST(PipelineP3bTest, TopNK15SkipsSyncCompileBelowMinRows) {
+  const std::string prefix = "p3b_k15_topn_min_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  TransactionContext txn = db->BeginContext();
+  ASSERT_EQ(eng.Execute(txn,
+                        "CREATE TABLE t (id INT64, k1 INT64, k2 INT64, "
+                        "k3 INT64);")
+                .GetStatus(),
+            Status::kSuccess);
+  constexpr int kTotalRows = 3072;
+  for (int base = 0; base < kTotalRows; base += 1024) {
+    std::string sql = "INSERT INTO t VALUES ";
+    for (int i = 0; i < 1024; ++i) {
+      const int id = base + i;
+      const int64_t k1 = (id * 7919) % 500;
+      const int64_t k2 = (id * 31) % 17;
+      const int64_t k3 = (id * 13) % 11;
+      if (i > 0) sql += ", ";
+      sql += "(" + std::to_string(id) + ", " + std::to_string(k1) + ", " +
+             std::to_string(k2) + ", " + std::to_string(k3) + ")";
+    }
+    sql += ";";
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, ins, eng.Execute(txn, sql));
+    ASSERT_EQ(ins.AffectedRows(), 1024) << eng.LastError();
+    ASSERT_EQ(ins.GetStatus(), Status::kSuccess) << eng.LastError();
+  }
+  ASSERT_EQ(txn.PreCommit(), Status::kSuccess);
+  auto parse_metric = [](const std::string& explain,
+                         const char* key) -> int64_t {
+    const size_t pos = explain.find(key);
+    if (pos == std::string::npos) return -1;
+    const char* start = explain.c_str() + pos + std::strlen(key);
+    char* end = nullptr;
+    const long long val = std::strtoll(start, &end, 10);
+    return end == start ? -1 : static_cast<int64_t>(val);
+  };
+  const std::string query =
+      "SELECT id, k1, k2, k3 FROM t "
+      "ORDER BY k1 ASC, k2 DESC, k3 ASC, id ASC LIMIT 25;";
+
+  std::string explain;
+  std::vector<Row> rows;
+  {
+    const ScopedEnvVar enable_jit("TINYLAMB_DISABLE_STAGE_JIT", nullptr);
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, er,
+                          eng.Execute(ro, "EXPLAIN ANALYZE " + query));
+    for (const Row& line : er.Collect()) {
+      explain += std::string(line[0].value.varchar_value) + "\n";
+    }
+    ASSERT_EQ(er.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res, eng.Execute(ro, query));
+    rows = res.Collect();
+    ASSERT_EQ(res.GetStatus(), Status::kSuccess) << eng.LastError();
+    EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+  }
+
+  ASSERT_EQ(rows.size(), 25U);
+  EXPECT_GT(parse_metric(explain, "fence_skipped="), 0) << explain;
+  EXPECT_EQ(parse_metric(explain, "jit_compiles="), 0) << explain;
+}
+
 TEST(PipelineP3bTest, TopNK15OracleAllKeyTypesAndEmbeddedNul) {
   const std::string prefix = "p3b_k15_oracle_" + RandomString();
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,

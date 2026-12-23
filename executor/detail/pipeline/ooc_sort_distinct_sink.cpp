@@ -1598,11 +1598,22 @@ Status OocSortSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
         if (bound_count == sql_key_count &&
             std::equal(tile_specs.begin(), tile_specs.end(),
                        bound_keys.begin())) {
+          // Synchronous CompileSortStage costs ~13-35 ms (vs <0.2 ms for Tier
+          // C0 on ~1.6K rows), so require at least 8K fenced rows before
+          // compiling while still reusing cached kernels via LookupSortStage.
+          constexpr size_t kTopNFenceSortJitMinRows = 8192;
+          const size_t fence_threshold =
+              std::max(sort_jit_threshold_, kTopNFenceSortJitMinRows);
+          const size_t fence_early_threshold =
+              sort_jit_early_threshold_ == SIZE_MAX
+                  ? SIZE_MAX
+                  : std::max(sort_jit_early_threshold_,
+                             kTopNFenceSortJitMinRows);
           sort_jit = R4bGate::Resolve(
-              sort_jit_rows_, sort_jit_slot_, input.Size(), sort_jit_threshold_,
+              sort_jit_rows_, sort_jit_slot_, input.Size(), fence_threshold,
               [&] { return JitInt64Kernels::LookupSortStage(bound_keys); },
               [&] { return JitInt64Kernels::CompileSortStage(bound_keys); },
-              ctx->JitSink(), sort_jit_early_threshold_);
+              ctx->JitSink(), fence_early_threshold);
           sort_jit_keys_span = bound_keys;
         }
       }
