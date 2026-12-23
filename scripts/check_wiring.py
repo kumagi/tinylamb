@@ -532,11 +532,8 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     # --- expression/stage_opt.hpp (all entries cleared at 3-J) ---
     # --- expression/tier_c0.hpp (all 4 P1->P2 carry-over entries cleared in 2-J Slice D) ---
     # --- expression/tile_view.hpp (all entries cleared at 3-J) ---
-    # --- plan/cascades.hpp ---
-    ("plan/cascades.hpp", "Memo::MutableColumns", "zero_caller"): AllowEntry(3, "wire", "3-C ColumnId synthetic registration"),
-    # --- plan/ir/column_id.hpp ---
-    ("plan/ir/column_id.hpp", "ColumnRegistry::FindTableByAlias", "zero_caller"): AllowEntry(3, "wire", "3-C ColumnId full migration"),
-    ("plan/ir/column_id.hpp", "ColumnRegistry::RegisterSynthetic", "zero_caller"): AllowEntry(3, "wire", "3-C ColumnId synthetic columns"),
+    # --- plan/cascades.hpp (all entries cleared at 3-C) ---
+    # --- plan/ir/column_id.hpp (all entries cleared at 3-C) ---
     # --- table/pax_chunk/pax_chunk.hpp (all entries cleared at 3-J) ---
     # --- table/tlcs_file.hpp (all entries cleared at 3-J) ---
 }
