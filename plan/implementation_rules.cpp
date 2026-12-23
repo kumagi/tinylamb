@@ -7891,6 +7891,153 @@ Alts ImplSortDistinct(const RuleArgs& a) {
   return {std::move(alt)};
 }
 
+size_t CountSharedCteUses(const Plan& root, const PlanBase* producer) {
+  if (!root || producer == nullptr) {
+    return 0;
+  }
+  size_t uses = 0;
+  std::vector<const PlanBase*> stack{root.get()};
+  std::unordered_set<const PlanBase*> seen_non_rename;
+  while (!stack.empty()) {
+    const PlanBase* cur = stack.back();
+    stack.pop_back();
+    if (cur == nullptr) {
+      continue;
+    }
+    if (cur->NodeKind() == PlanKind::kRelationRename) {
+      const auto* rn = static_cast<const RelationRenamePlan*>(cur);
+      if (rn->IsSharedCte() && rn->GetSource().get() == producer) {
+        ++uses;
+        continue;
+      }
+    }
+    if (!seen_non_rename.insert(cur).second) {
+      continue;
+    }
+    for (const PlanBase* kid : cur->PlanChildren()) {
+      stack.push_back(kid);
+    }
+  }
+  return uses;
+}
+
+Alts ImplCteProducer(const RuleArgs& a) {
+  if (a.ch.size() != 1 || !a.ch[0].plan) {
+    return {};
+  }
+  c::PlanAlternative alt;
+  alt.plan = a.ch[0].plan;
+  alt.local_cost = 0.0;
+  alt.estimated_rows = a.ch[0].estimated_rows;
+  alt.rule_name = "cte_producer";
+  return {std::move(alt)};
+}
+
+Alts ImplCteConsumer(const RuleArgs& a) {
+  const auto& grp = a.m.Get(a.g);
+  const std::string alias =
+      !a.le.table.empty()
+          ? a.le.table
+          : (grp.relations.size() == 1 ? grp.relations[0] : a.le.cte_name);
+  if (a.ch.size() == 1) {
+    if (!a.ch[0].plan) {
+      return {};
+    }
+    auto rn = make_shared<RelationRenamePlan>(a.ch[0].plan, alias, "");
+    rn->SetSharedCte(false);
+    c::PlanAlternative alt;
+    alt.plan = std::move(rn);
+    alt.local_cost = 0.0;
+    alt.estimated_rows = a.ch[0].estimated_rows;
+    alt.rule_name = "cte_consumer_inline";
+    return {std::move(alt)};
+  }
+  if (!a.ch.empty() || a.ctx.active_ctes == nullptr ||
+      rg::binary_search(a.req.forced_inline_ctes, a.le.cte_id)) {
+    return {};
+  }
+  const auto it = a.ctx.active_ctes->find(a.le.cte_id);
+  if (it == a.ctx.active_ctes->end() || !it->second.producer_plan) {
+    return {};
+  }
+  const c::ActiveCteState& st = it->second;
+  auto rn = make_shared<RelationRenamePlan>(st.producer_plan, alias, "");
+  rn->SetSharedCte(true);
+  Plan dp = std::move(rn);
+  double emit = st.producer_rows;
+  double local = st.spool_read_cost;
+  if (const Expr& gf = grp.filter;
+      gf && !IsConstTrue(gf) && !relational_detail::ContainsQuery(gf)) {
+    const TableStatistics stats = dp->GetStats();
+    dp = make_shared<SelectionPlan>(std::move(dp), gf, stats);
+    emit = emit > 0.0 ? std::max(1.0, emit * 0.25) : 0.0;
+    local += std::max(0.0, st.producer_rows) * 0.01;
+  }
+  if (a.ctx.cardinality_override.has_value()) {
+    emit = *a.ctx.cardinality_override;
+  }
+  if (!std::isfinite(local) || local < 0.0) {
+    local = 0.0;
+  }
+  c::PlanAlternative alt;
+  alt.plan = std::move(dp);
+  alt.local_cost = local;
+  alt.estimated_rows = emit;
+  alt.rule_name = "cte_consumer_shared";
+  alt.cost_breakdown = cost_model::PlanCost{
+      .startup = 0.0,
+      .total = local,
+      .cpu = std::max(0.0, st.producer_rows) * 0.02,
+      .mem_bw = std::max(0.0, local - std::max(0.0, st.producer_rows) * 0.02)};
+  alt.startup_cost = 0.0;
+  alt.has_startup_cost = true;
+  return {std::move(alt)};
+}
+
+Alts ImplCteAnchor(const RuleArgs& a) {
+  if (a.ch.size() != 2 || !a.ch[1].plan) {
+    return {};
+  }
+  if (!a.ch[0].plan) {
+    c::PlanAlternative alt;
+    alt.plan = a.ch[1].plan;
+    alt.local_cost = 0.0;
+    alt.estimated_rows = a.ch[1].estimated_rows;
+    alt.child_cost_override = a.ch[1].cost;
+    alt.rule_name = "cte_anchor_inline";
+    return {std::move(alt)};
+  }
+  const size_t uses = CountSharedCteUses(a.ch[1].plan, a.ch[0].plan.get());
+  if (uses == 0) {
+    c::PlanAlternative alt;
+    alt.plan = a.ch[1].plan;
+    alt.local_cost = 0.0;
+    alt.estimated_rows = a.ch[1].estimated_rows;
+    alt.child_cost_override = a.ch[1].cost;
+    alt.rule_name = "cte_anchor_inline";
+    return {std::move(alt)};
+  }
+  double write_cost = 0.0;
+  cost_model::PlanCost write_bd{};
+  if (a.ctx.active_ctes != nullptr) {
+    if (const auto it = a.ctx.active_ctes->find(a.le.cte_id);
+        it != a.ctx.active_ctes->end()) {
+      write_cost = it->second.spool_write_cost;
+      write_bd = it->second.spool_write_bd;
+    }
+  }
+  c::PlanAlternative alt;
+  alt.plan = a.ch[1].plan;
+  alt.local_cost = write_cost;
+  alt.estimated_rows = a.ch[1].estimated_rows;
+  alt.child_cost_override = a.ch[1].cost + a.ch[0].cost;
+  alt.rule_name = "cte_anchor_shared";
+  alt.cost_breakdown = write_bd;
+  alt.startup_cost = a.ch[0].cost + write_cost + a.ch[1].startup_cost;
+  alt.has_startup_cost = true;
+  return {std::move(alt)};
+}
+
 }  // namespace
 
 const cascades::ImplementationRuleSet& DefaultImplementationRules() {
@@ -8007,6 +8154,9 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     });
     add0("apply", LO::kApply, ImplApply);
     add0("recursive_cte", LO::kRecursiveCte, ImplRecCte);
+    add0("cte_anchor", LO::kCteAnchor, ImplCteAnchor);
+    add0("cte_producer", LO::kCteProducer, ImplCteProducer);
+    add0("cte_consumer", LO::kCteConsumer, ImplCteConsumer);
     add("index_scan", d::Scan(), [](const RA& a) {
       return ScanAlternatives(a.m, a.g, a.le, a.req, a.ctx, true, false);
     });
@@ -8218,6 +8368,31 @@ std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
       return c::GroupCardinality{.rows = 1.0,
                                  .filter_version = grp.filter_version,
                                  .overridden = false};
+    case LO::kCteConsumer: {
+      if (!expr.children.empty() || context.active_ctes == nullptr) {
+        return std::nullopt;
+      }
+      // Defer to an inlined 1-child kCteConsumer in the same group when
+      // present so GroupCardinality uses exact base-table statistics.
+      if (rg::any_of(grp.expressions, [](const LE& other) {
+            return other.operation == LO::kCteConsumer &&
+                   other.children.size() == 1;
+          })) {
+        return std::nullopt;
+      }
+      const auto it = context.active_ctes->find(expr.cte_id);
+      if (it == context.active_ctes->end()) {
+        return std::nullopt;
+      }
+      double emit = it->second.producer_rows;
+      if (grp.filter && !IsConstTrue(grp.filter) &&
+          !relational_detail::ContainsQuery(grp.filter)) {
+        emit = emit > 0.0 ? std::max(1.0, emit * 0.25) : 0.0;
+      }
+      return c::GroupCardinality{.rows = emit,
+                                 .filter_version = grp.filter_version,
+                                 .overridden = false};
+    }
     case LO::kDerivedPlan: {
       const Plan& dp = expr.derived_plan;
       if (!dp) {
@@ -8290,6 +8465,21 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
     case LO::kValues:
     case LO::kDummyScan:
     case LO::kDerivedPlan:
+      return EstimateLogicalLeafCardinality(memo, group, expr, context);
+    case LO::kCteAnchor:
+      if (children.size() != 2) {
+        return std::nullopt;
+      }
+      return make_gc(children[1].estimated_rows);
+    case LO::kCteProducer:
+      if (children.size() != 1) {
+        return std::nullopt;
+      }
+      return make_gc(children[0].estimated_rows);
+    case LO::kCteConsumer:
+      if (children.size() == 1) {
+        return make_gc(children[0].estimated_rows);
+      }
       return EstimateLogicalLeafCardinality(memo, group, expr, context);
     case LO::kEmpty:
       return make_gc(0.0);

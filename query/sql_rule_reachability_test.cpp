@@ -287,6 +287,7 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
 
   const std::set<std::string> kPendingWaveDSingleMemo = {
       "self_join_agg_to_window",
+      "cte_inline_consumer",
   };
   // ExecuteSetOperation now routes set-operation trees through OptimizeLogical,
   // making union_to_union_all_plus_distinct and setop_to_existence_join live.
@@ -306,12 +307,12 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       "outer_join_associativity", "semi_join_inner_join_reorder",
       "semi_join_commutativity",
   };
-  ASSERT_EQ(kPendingWaveDSingleMemo.size(), 1U);
+  ASSERT_EQ(kPendingWaveDSingleMemo.size(), 2U);
   ASSERT_EQ(kPendingWaveDUnionAgg.size(), 1U);
   ASSERT_EQ(kShadowedByJoinEnumeration.size(), 5U);
 
   const auto cbo_names = cascades::RuleSet::Default().Names();
-  ASSERT_EQ(cbo_names.size(), 21U);
+  ASSERT_EQ(cbo_names.size(), 22U);
   std::vector<std::string> missing_cbo;
   for (const std::string& name : cbo_names) {
     if (kPendingWaveDSingleMemo.contains(name) ||

@@ -1591,9 +1591,10 @@ TEST(CascadesTest, RemovedDeadAndDuplicateLogicalRulesAreAbsent) {
   EXPECT_TRUE(rules.Contains("semi_join_inner_join_reorder"));
   EXPECT_TRUE(rules.Contains("eager_distinct_below_join"));
   EXPECT_TRUE(rules.Contains("aggregate_union_transpose"));
+  EXPECT_TRUE(rules.Contains("cte_inline_consumer"));
   EXPECT_FALSE(rules.Contains("count_star_rewrite_on_not_null"));
   EXPECT_FALSE(rules.Contains("dynamic_filter_pushdown_join"));
-  EXPECT_EQ(rules.Rules().size(), 21U);
+  EXPECT_EQ(rules.Rules().size(), 22U);
 }
 
 TEST(CascadesTest, JoinPredicateTransitivity) {

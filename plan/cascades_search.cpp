@@ -534,6 +534,22 @@ size_t GroupMaxOrderPrefix(  // NOLINT(misc-no-recursion)
                  ge.children.size() == 1 && ge.children[0] != cg && depth < 4) {
         best = std::max(
             best, GroupMaxOrderPrefix(m, ge.children[0], cols, ctx, depth + 1));
+      } else if (ge.operation == LO::kCteAnchor && ge.children.size() == 2 &&
+                 ge.children[1] != cg && depth < 4) {
+        best = std::max(
+            best, GroupMaxOrderPrefix(m, ge.children[1], cols, ctx, depth + 1));
+      } else if (ge.operation == LO::kCteConsumer && ge.children.size() == 1 &&
+                 ge.children[0] != cg && depth < 4) {
+        std::vector<Col> mapped = cols;
+        if (!ge.table.empty()) {
+          for (Col& mc : mapped) {
+            if (IdentifierEquals(mc.schema, ge.table)) {
+              mc.schema.clear();
+            }
+          }
+        }
+        best = std::max(best, GroupMaxOrderPrefix(m, ge.children[0], mapped,
+                                                  ctx, depth + 1));
       }
       if (best == cols.size()) {
         break;
@@ -549,10 +565,43 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
                                                  const RuleContext& ctx,
                                                  const PP& props) {
   if (ctx.distribution && OneOf(e.operation, LO::kAggregation, LO::kTopN) &&
-      base.size() == 1)
-    return {{PP{}}};
+      base.size() == 1) {
+    PP d;
+    d.forced_inline_ctes = props.forced_inline_ctes;
+    return {{std::move(d)}};
+  }
   if (ctx.distribution && e.operation == LO::kJoin && base.size() == 2) {
-    return DistributedJoinRequirements(m, e, props, *ctx.distribution);
+    auto dsets = DistributedJoinRequirements(m, e, props, *ctx.distribution);
+    if (!props.forced_inline_ctes.empty()) {
+      for (auto& ds : dsets) {
+        for (PP& dp : ds) {
+          dp.forced_inline_ctes = props.forced_inline_ctes;
+        }
+      }
+    }
+    return dsets;
+  }
+  if (e.operation == LO::kCteAnchor && base.size() == 2 &&
+      e.cte_id != plan_ir::kInvalidCteId) {
+    constexpr size_t kMaxActiveCteChoices = 6;
+    std::vector<std::vector<PP>> cte_sets;
+    cte_sets.push_back(base);
+    const auto* meta = m.Ctes().Find(e.cte_id);
+    const bool can_inline =
+        (meta != nullptr && meta->CanInline()) &&
+        static_cast<bool>(m.CteInlineCallback()) &&
+        !rg::binary_search(props.forced_inline_ctes, e.cte_id) &&
+        props.forced_inline_ctes.size() < kMaxActiveCteChoices;
+    if (can_inline) {
+      std::vector<PP> inl = base;
+      auto& scope_forced = inl[1].forced_inline_ctes;
+      auto pos = rg::lower_bound(scope_forced, e.cte_id);
+      if (pos == scope_forced.end() || *pos != e.cte_id) {
+        scope_forced.insert(pos, e.cte_id);
+      }
+      cte_sets.push_back(std::move(inl));
+    }
+    return cte_sets;
   }
   const auto fill_coll = [&](GroupId cg, PP& p) {
     auto inferred = MemoColsCollations(m, cg, p.ordering);
@@ -3816,6 +3865,7 @@ void SearchEngine::ResetSearchState() {
   order_dfsa_.Clear();
   group_order_ctx_.clear();
   extra_prop_keys_.clear();
+  cte_prop_keys_.clear();
   optimizing_.clear();
   next_expression_.clear();
   dirty_children_.clear();
@@ -4089,11 +4139,33 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
     PP c;
     c.wait_for_write_intent = req.wait_for_write_intent;
     c.access_method = req.access_method;
+    c.forced_inline_ctes = req.forced_inline_ctes;
     return c;
   };
   if (OneOf(op, LO::kScan, LO::kValues, LO::kDummyScan, LO::kDerivedPlan) ||
-      (op == LO::kRecursiveCte && e.children.empty())) {
+      (op == LO::kRecursiveCte && e.children.empty()) ||
+      (op == LO::kCteConsumer && e.children.empty())) {
     return {};
+  }
+  if (op == LO::kCteAnchor) {
+    return e.children.size() == 2 ? std::vector<PP>{base_child(), req}
+                                  : std::vector<PP>{};
+  }
+  if (op == LO::kCteProducer) {
+    return e.children.size() == 1 ? std::vector<PP>{base_child()}
+                                  : std::vector<PP>{};
+  }
+  if (op == LO::kCteConsumer && e.children.size() == 1) {
+    PP c = req;
+    const std::string& alias = e.table;
+    if (!alias.empty()) {
+      for (Col& col : c.ordering) {
+        if (IdentifierEquals(col.schema, alias)) {
+          col.schema.clear();
+        }
+      }
+    }
+    return {std::move(c)};
   }
   if (OneOf(op, LO::kSemiJoin, LO::kAntiJoin, LO::kApply)) {
     if (e.children.size() == 1) {
@@ -4186,6 +4258,7 @@ std::vector<PP> SearchEngine::RequiredChildProperties(const LE& e,
     c.require_row_position = req.require_row_position;
     c.wait_for_write_intent = req.wait_for_write_intent;
     c.access_method = req.access_method;
+    c.forced_inline_ctes = req.forced_inline_ctes;
     if (!e.target_list.empty() &&
         e.target_list.size() == e.sort_ascending.size()) {
       Collation res = Collation::kNone;
@@ -4374,6 +4447,11 @@ int CanonicalExprRank(const LE& e) noexcept {
       return 1;
     case LO::kScan:
       return 2;
+    case LO::kCteConsumer:
+      return e.children.size() == 1 ? 2 : 3;
+    case LO::kCteProducer:
+    case LO::kCteAnchor:
+      return 3;
     case LO::kDerivedPlan:
       return 3;
     case LO::kJoin:
@@ -4702,6 +4780,27 @@ uint32_t SearchEngine::InternExtraPropKey(const PP& properties) {
   return next_id;
 }
 
+uint32_t SearchEngine::InternCtePropKey(
+    const std::vector<plan_ir::CteId>& forced_inline_ctes) {
+  if (forced_inline_ctes.empty()) {
+    return 0;
+  }
+  std::string raw;
+  raw.reserve(forced_inline_ctes.size() * 6U);
+  for (size_t i = 0; i < forced_inline_ctes.size(); ++i) {
+    if (i > 0) {
+      raw.push_back(',');
+    }
+    AppendInteger(raw, forced_inline_ctes[i]);
+  }
+  if (const auto it = cte_prop_keys_.find(raw); it != cte_prop_keys_.end()) {
+    return it->second;
+  }
+  const uint32_t next_id = static_cast<uint32_t>(cte_prop_keys_.size() + 1U);
+  cte_prop_keys_.emplace(std::move(raw), next_id);
+  return next_id;
+}
+
 SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
     GroupId group, const PP& props, uint32_t* raw_order_state,
     uint32_t* reduced_order_state) {
@@ -4726,6 +4825,7 @@ SearchEngine::GroupPropKey SearchEngine::MakeGroupPropKey(
       .order_state = OrderDfsa::kAnyOrder,
       .extra_key_id = 0,
       .flags = flags,
+      .cte_key_id = InternCtePropKey(props.forced_inline_ctes),
       .limit_hint = props.limit_hint,
       .distribution_key = props.distribution_key,
   };
@@ -4929,6 +5029,18 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                                impl_ptr != nullptr && context_ptr != nullptr;
   RuleContext ctx =
       context_ptr != nullptr ? *context_ptr : RuleContext::Empty();
+  std::unordered_map<plan_ir::CteId, ActiveCteState> active_ctes;
+  if (ctx.active_ctes != nullptr) {
+    active_ctes = *ctx.active_ctes;
+  }
+  ctx.active_ctes = &active_ctes;
+  struct
+      ScopedMemoRuleCtx {  // NOLINT(cppcoreguidelines-special-member-functions)
+    Memo& m;
+    RuleContext* prev;
+    ~ScopedMemoRuleCtx() { m.SetActiveRuleContext(prev); }
+  } scoped_memo_rc{memo_, memo_.ActiveRuleContext()};
+  memo_.SetActiveRuleContext(&ctx);
   const int64_t deadline_ns = ThreadStatementDeadlineNs();
 
   const auto& all_rules = rules_->Rules();
@@ -5022,6 +5134,9 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
     double cstartup_non_overridden{0.0};
     bool has_child_res{false};
     OptResult last_child_res{};
+    bool cte_bound{false};
+    plan_ir::CteId bound_cte_id{plan_ir::kInvalidCteId};
+    std::optional<ActiveCteState> prev_cte_state{};
   };
 
   auto try_reduce_order_props = [&](GroupId g, const PP& src,
@@ -5074,6 +5189,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
            !p.require_row_position && p.access_method == AccessMethod::kAny &&
            p.distribution == Distribution::kAny &&
            p.transfer == TransferMode::kOff && p.bag == BagForm::kRows &&
+           p.forced_inline_ctes.empty() &&
            (p.collation.empty() ||
             CollationOfSpec(p.collation) == Collation::kBinary);
   };
@@ -5134,7 +5250,10 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         return {1, 0};
       case LO::kScan:
       case LO::kDerivedPlan:
+      case LO::kCteConsumer:
         return {req.access_method == AccessMethod::kPreferIndex ? 1 : 2, 0};
+      case LO::kCteAnchor:
+      case LO::kCteProducer:
       case LO::kLimit:
       case LO::kTopN:
       case LO::kSelection:
@@ -5215,7 +5334,22 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
     }
   };
 
+  auto unbind_frame_cte = [&](OptFrame& fr) {
+    if (!fr.cte_bound) {
+      return;
+    }
+    if (fr.prev_cte_state.has_value()) {
+      active_ctes[fr.bound_cte_id] = std::move(*fr.prev_cte_state);
+    } else {
+      active_ctes.erase(fr.bound_cte_id);
+    }
+    fr.cte_bound = false;
+    fr.prev_cte_state.reset();
+    fr.bound_cte_id = plan_ir::kInvalidCteId;
+  };
+
   auto deliver_and_pop = [&](OptResult res) {
+    unbind_frame_cte(frames.back());
     const size_t pidx = frames.back().parent_idx;
     frames.pop_back();
     if (pidx == kNoParent) {
@@ -6133,10 +6267,16 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             e.target_list.size() == 1 &&
             (ctx.implementation_rules == nullptr ||
              is_single_indexed_group(e.children[0]));
+        const bool is_cte_anchor =
+            e.operation == LO::kCteAnchor && e.children.size() == 2;
+        const bool cte_anchor_force_inline =
+            is_cte_anchor &&
+            rg::binary_search(item.child_props[1].forced_inline_ctes, e.cte_id);
         const auto child_may_override = [&](size_t t) -> bool {
           return (right_child_may_override && t == 1) ||
                  ((distinct_child_may_override || agg_child_may_override) &&
                   t == 0) ||
+                 (is_cte_anchor && t == 0) ||
                  (t == 0 && (e.operation == LO::kLimit ||
                              (e.operation == LO::kTopN && !e.with_ties)));
         };
@@ -6173,6 +6313,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             f.min_skipped_lb = std::min(f.min_skipped_lb, tlb);
           }
           if (!f.last_child_res.best) {
+            unbind_frame_cte(f);
             ++f.task_idx;
             f.stage = Stage::kNextTask;
             task_stack.push_back(
@@ -6186,6 +6327,67 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           }
           f.kids.push_back(std::move(*f.last_child_res.best));
           ++f.child_idx;
+          if (is_cte_anchor && !cte_anchor_force_inline && f.child_idx == 1 &&
+              f.kids.size() == 1 && f.kids[0].plan != nullptr) {
+            const BestPlan& prod = f.kids[0];
+            const double prows = std::isfinite(prod.estimated_rows)
+                                     ? std::max(0.0, prod.estimated_rows)
+                                     : 0.0;
+            const Schema& psc = prod.plan->GetSchema();
+            const size_t rbytes =
+                std::max<size_t>(16, EstimateSchemaRowBytes(psc, 0));
+            const double wf = std::max(1.0, static_cast<double>(rbytes) / 64.0);
+            const MemoryBudget mb =
+                EffectiveMemoryBudget(ctx, psc,
+                                      DefaultPlannerOperatorMemoryBudgetBytes(
+                                          ctx.concurrent_blocking_ops),
+                                      64);
+            const double raw_spill =
+                EstimateMemorySpillCost(OperatorCostKind::kSort, prows, mb);
+            const double spill_c =
+                (std::isfinite(raw_spill) && raw_spill > 0.0) ? raw_spill : 0.0;
+            const double raw_write = prows * 0.5 * wf;
+            const double write_mem =
+                (std::isfinite(raw_write) && raw_write > 0.0) ? raw_write : 0.0;
+            const double write_total = write_mem + spill_c;
+            const double raw_read = prows * 0.25 * wf;
+            const double read_total =
+                (std::isfinite(raw_read) && raw_read > 0.0) ? raw_read : 0.0;
+            ActiveCteState st;
+            st.producer_plan = prod.plan;
+            st.producer_cost = std::isfinite(prod.cost) ? prod.cost : 0.0;
+            st.spool_write_cost =
+                std::isfinite(write_total) ? write_total : 0.0;
+            st.spool_read_cost = std::isfinite(read_total) ? read_total : 0.0;
+            st.producer_rows = prows;
+            st.producer_bd = prod.cost_breakdown;
+            st.spool_write_bd =
+                cost_model::PlanCost{.startup = st.spool_write_cost,
+                                     .total = st.spool_write_cost,
+                                     .cpu = prows * 0.05,
+                                     .mem_bw = prows * 0.45 * wf,
+                                     .spill_io = spill_c};
+            if (!st.spool_write_bd.IsFinite()) {
+              st.spool_write_bd = cost_model::PlanCost{};
+            }
+            if (const auto ait = active_ctes.find(e.cte_id);
+                ait != active_ctes.end()) {
+              f.prev_cte_state = ait->second;
+            } else {
+              f.prev_cte_state.reset();
+            }
+            active_ctes[e.cte_id] = std::move(st);
+            f.cte_bound = true;
+            f.bound_cte_id = e.cte_id;
+          }
+        }
+        if (is_cte_anchor && cte_anchor_force_inline && f.child_idx == 0 &&
+            f.kids.empty()) {
+          f.kids.push_back(BestPlan{.plan = nullptr,
+                                    .cost = 0.0,
+                                    .estimated_rows = 0.0,
+                                    .group = e.children[0]});
+          f.child_idx = 1;
         }
         if (is_empty && f.child_idx == 0 && f.kids.empty() &&
             e.children.size() == 1 && ctx.implementation_rules != nullptr) {
@@ -6229,6 +6431,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                 f.any_pruned = true;
                 f.min_pruned_lb = std::min(f.min_pruned_lb, lb_now);
                 f.min_skipped_lb = std::min(f.min_skipped_lb, lb_now);
+                unbind_frame_cte(f);
                 ++f.task_idx;
                 f.stage = Stage::kNextTask;
                 task_stack.push_back(SearchTask{.kind = TaskKind::kOptimizeExpr,
@@ -6256,6 +6459,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                 f.any_pruned = true;
                 f.min_pruned_lb = std::min(f.min_pruned_lb, slb);
                 f.min_skipped_lb = std::min(f.min_skipped_lb, slb);
+                unbind_frame_cte(f);
                 ++f.task_idx;
                 f.stage = Stage::kNextTask;
                 task_stack.push_back(SearchTask{.kind = TaskKind::kOptimizeExpr,
@@ -6272,6 +6476,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         }
         const double ccost = is_empty ? 0.0 : f.ccost;
         if (!std::isfinite(ccost)) {
+          unbind_frame_cte(f);
           ++f.task_idx;
           f.stage = Stage::kNextTask;
           task_stack.push_back(
@@ -6281,6 +6486,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         const double min_cc =
             right_child_may_override && !f.kids.empty() ? f.kids[0].cost
             : (distinct_child_may_override || agg_child_may_override) ? 0.0
+            : (is_cte_anchor && f.kids.size() == 2) ? f.kids[1].cost
             : (e.operation == LO::kLimit && f.kids.size() == 1)
                 ? std::min(f.kids[0].children_cost, f.kids[0].startup_cost)
             : (e.operation == LO::kTopN && !e.with_ties && f.kids.size() == 1)
@@ -6293,6 +6499,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           f.any_pruned = true;
           f.min_pruned_lb = std::min(f.min_pruned_lb, min_cc);
           f.min_skipped_lb = std::min(f.min_skipped_lb, min_cc);
+          unbind_frame_cte(f);
           ++f.task_idx;
           f.stage = Stage::kNextTask;
           task_stack.push_back(
@@ -6308,6 +6515,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               std::min(f.min_pruned_lb, f.cstartup_non_overridden);
           f.min_skipped_lb =
               std::min(f.min_skipped_lb, f.cstartup_non_overridden);
+          unbind_frame_cte(f);
           ++f.task_idx;
           f.stage = Stage::kNextTask;
           task_stack.push_back(
@@ -6393,6 +6601,14 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                     }
                   } else if (e.operation == LO::kJoin && f.kids.size() == 2) {
                     combined_bd += f.kids[0].cost_breakdown;
+                  } else if (e.operation == LO::kCteAnchor &&
+                             f.kids.size() == 2) {
+                    combined_bd += f.kids[1].cost_breakdown;
+                    if (alt.local_cost > 0.0 ||
+                        alt.child_cost_override.value_or(0.0) >
+                            f.kids[1].cost) {
+                      combined_bd += f.kids[0].cost_breakdown;
+                    }
                   }
                 }
                 combined_bd.startup = startup_cost;
@@ -6495,6 +6711,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             f.best->plan->NodeKind() == PlanKind::kEmpty) {
           f.short_circuit_empty = true;
         }
+        unbind_frame_cte(f);
         ++f.task_idx;
         f.stage = Stage::kNextTask;
         task_stack.push_back(

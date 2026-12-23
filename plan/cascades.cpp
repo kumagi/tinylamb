@@ -5079,9 +5079,30 @@ void SolveAndEmitDphypCuts(
     };
   }
 
+  const std::vector<StrVec>* cb_leaf_rels = leaf_rels;
+  if (cb_leaf_rels != nullptr && leaf_groups != nullptr &&
+      leaf_groups->size() == cb_leaf_rels->size()) {
+    for (GroupId raw_lg : *leaf_groups) {
+      const GroupId lg = m.FindGroup(raw_lg);
+      if (lg >= m.GroupCount()) {
+        cb_leaf_rels = nullptr;
+        break;
+      }
+      const Group& lgrp = m.Get(lg);
+      const bool is_base_scan_leaf =
+          !lgrp.sample_barrier && !lgrp.branch_local &&
+          lgrp.relations.size() == 1 && !lgrp.expressions.empty() &&
+          rg::all_of(lgrp.expressions,
+                     [](const LE& ex) { return ex.operation == LO::kScan; });
+      if (!is_base_scan_leaf) {
+        cb_leaf_rels = nullptr;
+        break;
+      }
+    }
+  }
   const join_order::RelDpHypResult res =
       m.SolveJoinOrder(rels, max_pairs, cdc_edges, &hg, std::move(emit_fn),
-                       leaf_payload_bytes, leaf_rels);
+                       leaf_payload_bytes, cb_leaf_rels);
   if (res.truncated || res.deadline_exceeded) {
     m.MarkJoinEnumerationDegraded();
   }
@@ -6395,6 +6416,19 @@ const RuleSet& RuleSet::Default() {
             RuleSemiJoinInnerJoinReorder, {LO::kJoin, LO::kSemiJoin});
     add("semi_join_commutativity", SemiJoin(Any("inner_semi"), Any("t")),
         RuleSemiLeftRotate<LO::kSemiJoin, false>);
+    add("cte_inline_consumer", CteConsumer(),
+        [](const Bindings&, Memo& m, GroupId g, const LE& e) {
+          if (!e.children.empty() || e.cte_id == plan_ir::kInvalidCteId) {
+            return;
+          }
+          if (const auto* meta = m.Ctes().Find(e.cte_id);
+              meta == nullptr || !meta->CanInline()) {
+            return;
+          }
+          if (const auto& cb = m.CteInlineCallback()) {
+            cb(m, g, e);
+          }
+        });
 
     rule_detail::RegisterPredicateAndJoinRules(built);
     rule_detail::RegisterAggregateAndDistinctRules(built);

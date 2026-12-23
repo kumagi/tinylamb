@@ -171,11 +171,11 @@ class ImplementationRulesTest : public ::testing::Test {
 TEST_F(ImplementationRulesTest, DefaultRuleSetHas44ConsolidatedRules) {
   const ImplementationRuleSet& rules = DefaultImplementationRules();
 
-  EXPECT_EQ(rules.Rules().size(), 44U);
+  EXPECT_EQ(rules.Rules().size(), 47U);
   for (const std::string_view present :
        {"sort", "outer_hash_join", "outer_merge_join", "nested_loop_join",
         "outer_nested_loop", "semi_nested_loop", "anti_nested_loop",
-        "mark_single_join"}) {
+        "mark_single_join", "cte_anchor", "cte_producer", "cte_consumer"}) {
     EXPECT_TRUE(rules.Contains(present)) << present;
   }
   for (const std::string_view removed :

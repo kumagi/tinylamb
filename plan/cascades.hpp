@@ -42,6 +42,9 @@ class TransactionContext;
 class Table;
 class TableStatistics;
 struct QueryData;
+namespace cascades {
+struct RuleContext;
+}  // namespace cascades
 }  // namespace tinylamb
 
 namespace tinylamb::cascades {
@@ -514,6 +517,12 @@ class Memo {
   [[nodiscard]] const CteInlineFn& CteInlineCallback() const noexcept {
     return cte_inline_fn_;
   }
+  void SetActiveRuleContext(RuleContext* ctx) noexcept {
+    active_rule_ctx_ = ctx;
+  }
+  [[nodiscard]] RuleContext* ActiveRuleContext() const noexcept {
+    return active_rule_ctx_;
+  }
   // Registers a fresh base relation alias `dst` cloning schema, keys, FKs,
   // row estimates, and ColumnRegistry entries from `src`.
   [[nodiscard]] bool CloneBaseRelationMeta(const std::string& src,
@@ -663,6 +672,7 @@ class Memo {
   join_order::JoinCardinalityFn join_cardinality_fn_{};
   plan_ir::CteRegistry ctes_{};
   CteInlineFn cte_inline_fn_{};
+  RuleContext* active_rule_ctx_{nullptr};
   size_t join_cost_mem_bytes_{0};
   size_t join_cost_dop_{0};
   mutable size_t dphyp_pairs_evaluated_{0};
@@ -1250,6 +1260,7 @@ class SearchEngine {
     uint32_t order_state{OrderDfsa::kAnyOrder};
     uint32_t extra_key_id{0};
     uint32_t flags{0};
+    uint32_t cte_key_id{0};
     size_t limit_hint{std::numeric_limits<size_t>::max()};
     size_t distribution_key{0};
 
@@ -1263,6 +1274,7 @@ class SearchEngine {
       h = HashCombine64(
           h, SplitMix64((static_cast<uint64_t>(k.extra_key_id) << 32U) |
                         static_cast<uint64_t>(k.flags)));
+      h = HashCombine64(h, SplitMix64(static_cast<uint64_t>(k.cte_key_id)));
       h = HashCombine64(h, SplitMix64(static_cast<uint64_t>(k.limit_hint)));
       h = HashCombine64(h,
                         SplitMix64(static_cast<uint64_t>(k.distribution_key)));
@@ -1293,6 +1305,8 @@ class SearchEngine {
   OrderDfsa::GroupContext& EnsureGroupOrderContext(GroupId group);
   [[nodiscard]] uint32_t InternExtraPropKey(
       const PhysicalProperties& properties);
+  [[nodiscard]] uint32_t InternCtePropKey(
+      const std::vector<plan_ir::CteId>& forced_inline_ctes);
   [[nodiscard]] GroupPropKey MakeGroupPropKey(
       GroupId group, const PhysicalProperties& properties,
       uint32_t* raw_order_state = nullptr,
@@ -1320,6 +1334,7 @@ class SearchEngine {
   OrderDfsa order_dfsa_;
   std::vector<CachedGroupOrderCtx> group_order_ctx_;
   FlatHashMap<std::string, uint32_t> extra_prop_keys_;
+  FlatHashMap<std::string, uint32_t> cte_prop_keys_;
   std::unordered_set<std::string> applied_rules_;
   FlatHashMap<GroupPropKey, uint8_t, GroupPropKeyHash> optimizing_;
   std::unordered_map<std::string, size_t> rule_attempt_counts_;
