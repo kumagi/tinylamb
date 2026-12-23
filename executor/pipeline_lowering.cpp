@@ -4921,6 +4921,57 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
             input_schema(1).ColumnCount(), ins.schema),
         ins.schema);
   }
+  if (kind == HighOp::kFreeJoin) {
+    const auto& fj = *ins.FreeJoin();
+    OocFreeJoinSpec spec;
+    spec.num_vars = fj.num_vars;
+    spec.atoms.reserve(fj.atoms.size());
+    for (size_t a = 0; a < fj.atoms.size(); ++a) {
+      const Schema& aschema = input_schema(a);
+      OocFreeJoinSpec::Atom sa;
+      sa.schema = aschema;
+      sa.key_vars = fj.atoms[a].key_vars;
+      sa.key_slots.reserve(fj.atoms[a].key_cols.size());
+      for (const ColumnName& col_name : fj.atoms[a].key_cols) {
+        const int off = aschema.Offset(col_name);
+        if (off < 0) {
+          return Err(SC::kInvalidArgument,
+                     "FreeJoin key column not found in atom schema");
+        }
+        sa.key_slots.push_back(static_cast<slot_t>(off));
+      }
+      spec.atoms.push_back(std::move(sa));
+    }
+    spec.levels.reserve(fj.levels.size());
+    for (const auto& lvl : fj.levels) {
+      spec.levels.push_back(OocFreeJoinSpec::Level{
+          .vars = lvl.vars,
+          .cover_atom = lvl.cover_atom,
+          .probe_atoms = lvl.probe_atoms,
+      });
+    }
+    spec.output_map.reserve(fj.output_map.size());
+    for (const auto& ref : fj.output_map) {
+      spec.output_map.push_back(
+          OocFreeJoinSpec::OutputRef{.atom = ref.atom, .col = ref.col});
+    }
+    auto state = MakeState<OocFreeJoinState>(graph, spec);
+    for (size_t a = 0; a < fj.atoms.size(); ++a) {
+      LoweredStream astream;
+      RETURN_IF_FAIL(lower.Input(&astream, nullptr, a));
+      auto sink = MakeState<OocFreeJoinAtomSink>(
+          graph, state, a, "FreeJoinBuild[" + std::to_string(a) + "]");
+      PushStage(graph, "FreeJoinBuild", std::move(astream.source),
+                std::move(astream.operators), std::move(sink));
+    }
+    SrcPtr fj_src = MakeState<OocFreeJoinSource>(graph, state, "FreeJoin");
+    RETURN_IF_FAIL(ReturnSource(out, std::move(fj_src), ins.schema));
+    if (ins.predicate) {
+      out->operators.push_back(
+          MakeState<FilterOp>(graph, ins.predicate, ins.schema));
+    }
+    return Status::kSuccess;
+  }
   if (kind == HighOp::kRecursiveCte) {
     const auto& terms = ins.Loop()->terms;
     const auto& calls = graph->subquery_executor.calls;

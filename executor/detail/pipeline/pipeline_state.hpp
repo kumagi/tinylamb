@@ -17,7 +17,8 @@ struct PipelineStatePlan {
       std::monostate, std::shared_ptr<PipelineSource>,
       std::shared_ptr<PipelineOperator>, std::shared_ptr<PipelineSink>,
       std::shared_ptr<OocHashJoinContext>, std::shared_ptr<OocCrossJoinContext>,
-      std::shared_ptr<OocSetOpCoordinator>, std::shared_ptr<OocSharedCteState>>;
+      std::shared_ptr<OocSetOpCoordinator>, std::shared_ptr<OocSharedCteState>,
+      std::shared_ptr<OocFreeJoinState>>;
   struct Stage {
     size_t source{}, sink{}, output{};
     std::vector<size_t> operators;

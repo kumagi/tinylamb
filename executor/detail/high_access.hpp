@@ -92,6 +92,25 @@ struct HighJoin {
   LateMaterializationRowIdBinding row_id{};
   std::vector<slot_t> projection;
 };
+struct HighFreeJoin {
+  struct Atom {
+    std::vector<size_t> key_vars;
+    std::vector<ColumnName> key_cols;
+  };
+  struct Level {
+    std::vector<size_t> vars;
+    size_t cover_atom{0};
+    std::vector<size_t> probe_atoms;
+  };
+  struct OutputRef {
+    size_t atom{0};
+    size_t col{0};
+  };
+  std::vector<Atom> atoms;
+  std::vector<Level> levels;
+  std::vector<OutputRef> output_map;
+  size_t num_vars{0};
+};
 struct LambLoop {
   std::string name;
   std::shared_ptr<const SelectStatement> query;

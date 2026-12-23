@@ -23,6 +23,7 @@
 #include "plan/bitmap_scan_plan.hpp"
 #include "plan/derived_input_plan.hpp"
 #include "plan/distinct_plan.hpp"
+#include "plan/free_join_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/group_by_plan.hpp"
 #include "plan/implementation_rules.hpp"
@@ -474,6 +475,8 @@ HighOp ImportOp(PlanKind kind) {
       return HighOp::kBandJoin;
     case Kind::kLateMaterializationJoin:
       return HighOp::kLateMaterializationJoin;
+    case Kind::kFreeJoin:
+      return HighOp::kFreeJoin;
     case Kind::kSetOperation:
       return HighOp::kSet;
     case Kind::kSample:
@@ -906,6 +909,38 @@ size_t Importer::Add(const Plan& binding) {
       node.attrs = std::move(join);
       node.label = ins.ToString();
       input(ins.Left());
+      break;
+    }
+    case Kind::kFreeJoin: {
+      const auto& ins = *static_cast<const FreeJoinPlan*>(p);
+      auto fj = std::make_shared<HighFreeJoin>();
+      fj->num_vars = ins.NumVars();
+      fj->atoms.reserve(ins.Atoms().size());
+      for (const auto& atom : ins.Atoms()) {
+        HighFreeJoin::Atom ha;
+        ha.key_vars = atom.key_vars;
+        ha.key_cols = atom.key_cols;
+        fj->atoms.push_back(std::move(ha));
+      }
+      fj->levels.reserve(ins.Levels().size());
+      for (const auto& lvl : ins.Levels()) {
+        fj->levels.push_back(HighFreeJoin::Level{
+            .vars = lvl.vars,
+            .cover_atom = lvl.cover_atom,
+            .probe_atoms = lvl.probe_atoms,
+        });
+      }
+      fj->output_map.reserve(ins.OutputMap().size());
+      for (const auto& ref : ins.OutputMap()) {
+        fj->output_map.push_back(
+            HighFreeJoin::OutputRef{.atom = ref.atom, .col = ref.col});
+      }
+      node.predicate = ins.Residual();
+      node.attrs = std::move(fj);
+      node.label = ins.ToString();
+      for (const auto& atom : ins.Atoms()) {
+        input(atom.input);
+      }
       break;
     }
     case Kind::kApply: {

@@ -1841,6 +1841,12 @@ size_t HighQuery::EstimatedBytes() const noexcept {
         }
       }
     }
+    if (const auto& fj = n.FreeJoin()) {
+      add(1, sizeof(HighFreeJoin));
+      add(fj->atoms.capacity(), sizeof(HighFreeJoin::Atom));
+      add(fj->levels.capacity(), sizeof(HighFreeJoin::Level));
+      add(fj->output_map.capacity(), sizeof(HighFreeJoin::OutputRef));
+    }
     if (n.Source()) add(1, sizeof(HighSource));
     if (n.Apply()) {
       add(1, sizeof(LambApply));
@@ -2039,6 +2045,15 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
           floor(n.inputs[1].producer, bytes(n.inputs[1].producer, 32)));
       return SaturatingMul(total, 4);
     }
+    case HighOp::kFreeJoin: {
+      if (!n.FreeJoin() || n.inputs.size() < 3) return 0;
+      size_t total = 0;
+      for (const auto& edge : n.inputs) {
+        total = SaturatingAdd(total,
+                              floor(edge.producer, bytes(edge.producer, 32)));
+      }
+      return std::max(SaturatingMul(total, 4), size_t{4} << 20);
+    }
     case HighOp::kReduce: {
       const auto& spec = *n.ReduceSpec();
       const Schema& in_schema = code[src].schema;
@@ -2163,6 +2178,8 @@ const char* OpName(HighOp op) {
       return "bandjoin";
     case HighOp::kLateMaterializationJoin:
       return "latematerializationjoin";
+    case HighOp::kFreeJoin:
+      return "freejoin";
     case HighOp::kSet:
       return "set";
     case HighOp::kSample:
@@ -2405,6 +2422,10 @@ bool ValidOperands(const LambOp& n) {
       return arity == 2 && n.Join();
     case HighOp::kLateMaterializationJoin:
       return arity == 1 && n.Join() && n.Join()->kind == JoinKind::kInner;
+    case HighOp::kFreeJoin:
+      return arity >= 3 && n.FreeJoin() &&
+             n.FreeJoin()->atoms.size() == arity &&
+             !n.FreeJoin()->levels.empty();
     case HighOp::kAlias:
       return arity == 1 && n.Source();
     case HighOp::kSample:
@@ -2513,6 +2534,28 @@ Status VerifyShape(std::span<const LambOp> code, size_t index) {
       }
     }
   }
+  if (n.op == HighOp::kFreeJoin) {
+    const auto& fj = n.FreeJoin();
+    if (!fj) return invalid("missing free join metadata");
+    const size_t arity = n.inputs.size();
+    if (fj->atoms.size() != arity)
+      return invalid("free join atom count differs from inputs");
+    for (const auto& lvl : fj->levels) {
+      if (lvl.vars.empty() || lvl.cover_atom >= arity)
+        return invalid("invalid free join level");
+      for (size_t pa : lvl.probe_atoms) {
+        if (pa >= arity) return invalid("free join probe atom out of range");
+      }
+    }
+    if (fj->output_map.size() != n.schema.ColumnCount())
+      return invalid("free join output width mismatch");
+    for (const auto& ref : fj->output_map) {
+      if (ref.atom >= arity ||
+          ref.col >= code[n.inputs[ref.atom].producer].schema.ColumnCount()) {
+        return invalid("free join output reference out of range");
+      }
+    }
+  }
   if (n.op == HighOp::kWindow) {
     if (n.schema.ColumnCount() !=
         input.ColumnCount() + n.Window()->spec->outputs.size())
@@ -2600,6 +2643,7 @@ struct PartitionKeyInfo {
     case HighOp::kIncrementalSort:
     case HighOp::kMergeJoin:
     case HighOp::kBandJoin:
+    case HighOp::kFreeJoin:
     case HighOp::kSlice:
       return true;
     case HighOp::kReduce: {
@@ -4283,6 +4327,12 @@ StatusOr<size_t> LambEditor::FoldEmptyBranches() {
               fold = le && re;
               break;
           }
+          break;
+        }
+        case HighOp::kFreeJoin: {
+          fold = std::ranges::any_of(n.inputs, [&](const auto& in) {
+            return is_empty[in.producer] != 0;
+          });
           break;
         }
         case HighOp::kSet: {

@@ -20835,5 +20835,496 @@ TEST(PipelineP3bTest, DhjPerTileFallbackAndBuildTileSelectionGuards) {
   }
 }
 
+namespace {
+
+OocFreeJoinSpec MakeTriangleFreeJoinSpec(const Schema& edge_schema,
+                                         Schema* out_schema) {
+  OocFreeJoinSpec spec;
+  spec.num_vars = 3;
+  spec.atoms.push_back(OocFreeJoinSpec::Atom{
+      .schema = edge_schema, .key_slots = {0, 1}, .key_vars = {0, 1}});
+  spec.atoms.push_back(OocFreeJoinSpec::Atom{
+      .schema = edge_schema, .key_slots = {0, 1}, .key_vars = {1, 2}});
+  spec.atoms.push_back(OocFreeJoinSpec::Atom{
+      .schema = edge_schema, .key_slots = {1, 0}, .key_vars = {0, 2}});
+  spec.levels.push_back(
+      OocFreeJoinSpec::Level{.vars = {0}, .cover_atom = 0, .probe_atoms = {2}});
+  spec.levels.push_back(
+      OocFreeJoinSpec::Level{.vars = {1}, .cover_atom = 0, .probe_atoms = {1}});
+  spec.levels.push_back(
+      OocFreeJoinSpec::Level{.vars = {2}, .cover_atom = 1, .probe_atoms = {2}});
+  spec.output_map = {{0, 0}, {0, 1}, {1, 1}, {0, 2}, {1, 2}, {2, 2}};
+  if (out_schema != nullptr) {
+    *out_schema = Schema("tri", {Column("a", edge_schema.GetColumn(0).Type()),
+                                 Column("b", edge_schema.GetColumn(1).Type()),
+                                 Column("c", edge_schema.GetColumn(1).Type()),
+                                 Column("w0", ValueType::kInt64),
+                                 Column("w1", ValueType::kInt64),
+                                 Column("w2", ValueType::kInt64)});
+  }
+  return spec;
+}
+
+}  // namespace
+
+TEST(PipelineP3bTest, FreeJoinResidentTrieDuplicatesNullsStringsAndMultiTile) {
+  const Schema edge_schema("e", {Column("src", ValueType::kVarChar),
+                                 Column("dst", ValueType::kVarChar),
+                                 Column("w", ValueType::kInt64)});
+  const std::string s_nul("a\0b", 3);
+  std::vector<Row> edges;
+  // Hub with 12 duplicates per edge triggers sub-level hash table (> 8) and
+  // > 1024 output rows (12^3 = 1728) to exercise multi-tile pause/resume.
+  for (int64_t i = 0; i < 12; ++i) {
+    edges.emplace_back(std::vector<Value>{Value(std::string("")),
+                                          Value(std::string(s_nul)), Value(i)});
+    edges.emplace_back(std::vector<Value>{Value(std::string(s_nul)),
+                                          Value(std::string("c")), Value(i)});
+    edges.emplace_back(std::vector<Value>{Value(std::string("c")),
+                                          Value(std::string("")), Value(i)});
+  }
+  edges.emplace_back(
+      std::vector<Value>{Value(), Value(std::string("c")), Value(int64_t{99})});
+  edges.emplace_back(std::vector<Value>{Value(std::string("c")), Value(),
+                                        Value(int64_t{100})});
+  Schema out_schema;
+  OocFreeJoinSpec spec = MakeTriangleFreeJoinSpec(edge_schema, &out_schema);
+  auto state = std::make_shared<OocFreeJoinState>(spec);
+  PipelineGraph g;
+  g.output_schema = out_schema;
+  g.requested_dop = 1;
+  for (size_t a = 0; a < 3; ++a) {
+    g.stages.push_back(
+        PipelineStage{.id = a,
+                      .name = "FjBuild",
+                      .source = std::make_shared<RowVectorSource>(edges),
+                      .operators = {},
+                      .sink = std::make_shared<OocFreeJoinAtomSink>(state, a),
+                      .output_binding = nullptr});
+  }
+  g.stages.push_back(PipelineStage{
+      .id = 3,
+      .name = "FjProbe",
+      .source = std::make_shared<OocFreeJoinSource>(state, "FreeJoin"),
+      .operators = {},
+      .sink = nullptr,
+      .output_binding = nullptr});
+
+  PipelineExecutor exec(nullptr, std::move(g));
+  const std::vector<Row> actual = DrainExecutor(&exec);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  EXPECT_FALSE(state->used_fallback.load());
+  // All 3 rotations of the directed 3-cycle match symmetrically (3 * 12^3).
+  ASSERT_EQ(actual.size(), 5184U);
+  int64_t rot0 = 0;
+  int64_t rot1 = 0;
+  int64_t rot2 = 0;
+  int64_t sum_w = 0;
+  for (const Row& r : actual) {
+    const std::string_view a = r[0].AsStringView();
+    const std::string_view b = r[1].AsStringView();
+    const std::string_view c = r[2].AsStringView();
+    if (a == "" && b == s_nul && c == "c") {
+      ++rot0;
+    } else if (a == s_nul && b == "c" && c == "") {
+      ++rot1;
+    } else if (a == "c" && b == "" && c == s_nul) {
+      ++rot2;
+    } else {
+      ADD_FAILURE() << "unexpected cycle rotation";
+    }
+    sum_w += r[3].AsInt64() + r[4].AsInt64() + r[5].AsInt64();
+  }
+  EXPECT_EQ(rot0, 1728);
+  EXPECT_EQ(rot1, 1728);
+  EXPECT_EQ(rot2, 1728);
+  EXPECT_EQ(sum_w, 5184 * 3 * 11 / 2);
+}
+
+TEST(PipelineP3bTest, FreeJoinForcedSpillFallbackAndEmptyAtom) {
+  const Schema edge_schema(
+      "e", {Column("src", ValueType::kInt64), Column("dst", ValueType::kInt64),
+            Column("w", ValueType::kInt64)});
+  std::vector<Row> edges;
+  for (int64_t i = 0; i < 4; ++i) {
+    edges.emplace_back(
+        std::vector<Value>{Value(int64_t{0}), Value(int64_t{1}), Value(i)});
+    edges.emplace_back(
+        std::vector<Value>{Value(int64_t{1}), Value(int64_t{2}), Value(i)});
+    edges.emplace_back(
+        std::vector<Value>{Value(int64_t{2}), Value(int64_t{0}), Value(i)});
+  }
+  edges.emplace_back(
+      std::vector<Value>{Value(), Value(int64_t{1}), Value(int64_t{99})});
+
+  // Subcase 1: forced spill routes seamlessly through OocAdaptiveHashProbe.
+  {
+    const TestKnobsGuard knobs(8ULL << 10, /*force_spill=*/true);
+    Schema out_schema;
+    OocFreeJoinSpec spec = MakeTriangleFreeJoinSpec(edge_schema, &out_schema);
+    auto state = std::make_shared<OocFreeJoinState>(spec);
+    PipelineGraph g;
+    g.output_schema = out_schema;
+    g.requested_dop = 1;
+    for (size_t a = 0; a < 3; ++a) {
+      g.stages.push_back(
+          PipelineStage{.id = a,
+                        .name = "FjBuild",
+                        .source = std::make_shared<RowVectorSource>(edges),
+                        .operators = {},
+                        .sink = std::make_shared<OocFreeJoinAtomSink>(state, a),
+                        .output_binding = nullptr});
+    }
+    g.stages.push_back(PipelineStage{
+        .id = 3,
+        .name = "FjProbe",
+        .source = std::make_shared<OocFreeJoinSource>(state, "FreeJoin"),
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr});
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> actual = DrainExecutor(&exec);
+
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(state->used_fallback.load());
+    // All 3 rotations of the directed 3-cycle match symmetrically (3 * 4^3).
+    ASSERT_EQ(actual.size(), 192U);
+    int64_t rot0 = 0;
+    int64_t rot1 = 0;
+    int64_t rot2 = 0;
+    int64_t sum_w = 0;
+    for (const Row& r : actual) {
+      const int64_t a = r[0].AsInt64();
+      const int64_t b = r[1].AsInt64();
+      const int64_t c = r[2].AsInt64();
+      if (a == 0 && b == 1 && c == 2) {
+        ++rot0;
+      } else if (a == 1 && b == 2 && c == 0) {
+        ++rot1;
+      } else if (a == 2 && b == 0 && c == 1) {
+        ++rot2;
+      } else {
+        ADD_FAILURE() << "unexpected cycle rotation: (" << a << "," << b << ","
+                      << c << ")";
+      }
+      sum_w += r[3].AsInt64() + r[4].AsInt64() + r[5].AsInt64();
+    }
+    EXPECT_EQ(rot0, 64);
+    EXPECT_EQ(rot1, 64);
+    EXPECT_EQ(rot2, 64);
+    EXPECT_EQ(sum_w, 192 * 3 * 3 / 2);
+  }
+
+  // Subcase 2: empty atom short-circuits cleanly.
+  {
+    Schema out_schema;
+    OocFreeJoinSpec spec = MakeTriangleFreeJoinSpec(edge_schema, &out_schema);
+    auto state = std::make_shared<OocFreeJoinState>(spec);
+    PipelineGraph g;
+    g.output_schema = out_schema;
+    g.requested_dop = 1;
+    for (size_t a = 0; a < 3; ++a) {
+      g.stages.push_back(
+          PipelineStage{.id = a,
+                        .name = "FjBuild",
+                        .source = std::make_shared<RowVectorSource>(
+                            a == 1 ? std::vector<Row>{} : edges),
+                        .operators = {},
+                        .sink = std::make_shared<OocFreeJoinAtomSink>(state, a),
+                        .output_binding = nullptr});
+    }
+    g.stages.push_back(PipelineStage{
+        .id = 3,
+        .name = "FjProbe",
+        .source = std::make_shared<OocFreeJoinSource>(state, "FreeJoin"),
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr});
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> actual = DrainExecutor(&exec);
+
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(actual.empty());
+    EXPECT_TRUE(state->released.load());
+  }
+}
+
+TEST(PipelineP3bTest, FreeJoinSqlEndToEndTriangleAnd4Clique) {
+  const std::string db_name = "p5_fj_sql_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit db_cleanup([&db] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  auto run = [&](const std::string& sql) {
+    TransactionContext tx = db->BeginContext();
+    auto exec_or = eng.Prepare(tx, sql);
+    ASSERT_TRUE(exec_or.HasValue()) << sql << ": " << exec_or.GetStatus();
+    (void)DrainExecutor(exec_or.Value().get());
+    ASSERT_EQ(exec_or.Value()->GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess) << sql;
+  };
+  run("CREATE TABLE fj_e (id INT64 PRIMARY KEY, src INT64 NOT NULL, "
+      "dst INT64 NOT NULL, w INT64 NOT NULL)");
+  constexpr int kH = 200;
+  constexpr int kT = 100;
+  constexpr int kK = 10;
+  int eid = 0;
+  std::ostringstream ins;
+  ins << "INSERT INTO fj_e VALUES ";
+  auto emit = [&](int s, int d, int w) {
+    if (eid > 0) ins << ",";
+    ins << "(" << eid++ << "," << s << "," << d << "," << w << ")";
+  };
+  for (int i = 0; i < kH; ++i) {
+    emit(10000 + i, 0, 1);
+    emit(0, 20000 + i, 1);
+  }
+  int64_t expected_cnt = 0;
+  int64_t expected_sum = 0;
+  for (int i = 0; i < kT; ++i) {
+    const int u = 3 * i + 1;
+    const int v = 3 * i + 2;
+    const int w = 3 * i + 3;
+    const int w0 = (i % 7) + 1;
+    const int w1 = (i % 11) + 1;
+    const int w2 = (i % 13) + 1;
+    emit(u, v, w0);
+    emit(v, w, w1);
+    emit(w, u, w2);
+    expected_cnt += 3;
+    expected_sum += 3 * (w0 + w1 + w2);
+  }
+  for (int i = 0; i < kK; ++i) {
+    const int u = 3 * kT + 2 * i;
+    const int v = 3 * kT + 2 * i + 1;
+    const int w0 = (i % 5) + 1;
+    const int w1 = (i % 7) + 1;
+    const int w2 = (i % 9) + 1;
+    emit(0, u, w0);
+    emit(u, v, w1);
+    emit(v, 0, w2);
+    expected_cnt += 3;
+    expected_sum += 3 * (w0 + w1 + w2);
+  }
+  run(ins.str());
+  run("ANALYZE TABLE fj_e");
+  const std::string q_tri =
+      "SELECT COUNT(*), COALESCE(SUM(e1.w + e2.w + e3.w), 0) "
+      "FROM fj_e e1 "
+      "JOIN fj_e e2 ON e1.dst = e2.src "
+      "JOIN fj_e e3 ON e2.dst = e3.src AND e3.dst = e1.src";
+
+  TransactionContext tx1 = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec1, eng.Prepare(tx1, q_tri));
+  const std::vector<Row> rows1 = DrainExecutor(exec1.get());
+  ASSERT_EQ(exec1->GetStatus(), Status::kSuccess);
+  ASSERT_EQ(rows1.size(), 1U);
+  EXPECT_EQ(rows1[0][0].AsInt64(), expected_cnt);
+  EXPECT_EQ(rows1[0][1].AsInt64(), expected_sum);
+
+  TransactionContext tx2 = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Executor, ex_exec,
+                        eng.Prepare(tx2, "EXPLAIN ANALYZE " + q_tri));
+  const std::vector<Row> ex_rows = DrainExecutor(ex_exec.get());
+  ASSERT_EQ(ex_exec->GetStatus(), Status::kSuccess);
+  std::string ex_text;
+  for (const Row& r : ex_rows) {
+    ex_text += r[0].AsString();
+    ex_text += '\n';
+  }
+  EXPECT_NE(ex_text.find("FreeJoin (atoms=3, levels=3, mode=trie"),
+            std::string::npos)
+      << ex_text;
+
+  // Oriented 6-edge 4-clique on skewed hub.
+  run("CREATE TABLE fc_e (id INT64 PRIMARY KEY, src INT64 NOT NULL, "
+      "dst INT64 NOT NULL, w INT64 NOT NULL)");
+  int cid = 0;
+  std::ostringstream ins_c;
+  ins_c << "INSERT INTO fc_e VALUES ";
+  auto emit_c = [&](int s, int d, int w) {
+    if (cid > 0) ins_c << ",";
+    ins_c << "(" << cid++ << "," << s << "," << d << "," << w << ")";
+  };
+  constexpr int kC = 40;
+  constexpr int kH4 = 60;
+  constexpr int kK4 = 5;
+  int64_t expected_cc = 0;
+  int64_t expected_cs = 0;
+  for (int i = 0; i < kC; ++i) {
+    const int v[4] = {4 * i + 1, 4 * i + 2, 4 * i + 3, 4 * i + 4};
+    int64_t wsum = 0;
+    for (int a = 0; a < 4; ++a) {
+      for (int b = a + 1; b < 4; ++b) {
+        const int w = ((i + a + b) % 11) + 1;
+        emit_c(v[a], v[b], w);
+        wsum += w;
+      }
+    }
+    ++expected_cc;
+    expected_cs += wsum;
+  }
+  for (int i = 0; i < kH4; ++i) {
+    emit_c(0, 5000 + i, 1);
+    emit_c(5000 + i, 9000 + i, 1);
+  }
+  for (int i = 0; i < kK4; ++i) {
+    const int v[4] = {0, 12000 + 3 * i, 12000 + 3 * i + 1, 12000 + 3 * i + 2};
+    int64_t wsum = 0;
+    for (int a = 0; a < 4; ++a) {
+      for (int b = a + 1; b < 4; ++b) {
+        const int w = ((i + a * 2 + b) % 13) + 1;
+        emit_c(v[a], v[b], w);
+        wsum += w;
+      }
+    }
+    ++expected_cc;
+    expected_cs += wsum;
+  }
+  run(ins_c.str());
+  run("ANALYZE TABLE fc_e");
+  const std::string q_4c =
+      "SELECT COUNT(*), COALESCE(SUM(e12.w + e13.w + e14.w + e23.w + e24.w + "
+      "e34.w), 0) "
+      "FROM fc_e e12 "
+      "JOIN fc_e e13 ON e12.src = e13.src "
+      "JOIN fc_e e14 ON e12.src = e14.src "
+      "JOIN fc_e e23 ON e12.dst = e23.src AND e13.dst = e23.dst "
+      "JOIN fc_e e24 ON e12.dst = e24.src AND e14.dst = e24.dst "
+      "JOIN fc_e e34 ON e13.dst = e34.src AND e14.dst = e34.dst";
+
+  TransactionContext tx3 = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec3, eng.Prepare(tx3, q_4c));
+  const std::vector<Row> rows3 = DrainExecutor(exec3.get());
+  ASSERT_EQ(exec3->GetStatus(), Status::kSuccess);
+  ASSERT_EQ(rows3.size(), 1U);
+  EXPECT_EQ(rows3[0][0].AsInt64(), expected_cc);
+  EXPECT_EQ(rows3[0][1].AsInt64(), expected_cs);
+
+  TransactionContext tx4 = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Executor, ex_exec4,
+                        eng.Prepare(tx4, "EXPLAIN ANALYZE " + q_4c));
+  const std::vector<Row> ex_rows4 = DrainExecutor(ex_exec4.get());
+  ASSERT_EQ(ex_exec4->GetStatus(), Status::kSuccess);
+  std::string ex_text4;
+  for (const Row& r : ex_rows4) {
+    ex_text4 += r[0].AsString();
+    ex_text4 += '\n';
+  }
+  EXPECT_NE(ex_text4.find("FreeJoin (atoms="), std::string::npos) << ex_text4;
+  EXPECT_NE(ex_text4.find(", mode=trie, output_rows="), std::string::npos)
+      << ex_text4;
+}
+
+TEST(PipelineP3bTest, FreeJoinNumericDifferentScalesAndValidationErrors) {
+  // Subcase 1: Numeric128 values with equal mathematical value but different
+  // scales (1.0 vs 1.00) must hash identically and match on the resident trie.
+  {
+    const Schema edge_schema("en", {Column("src", ValueType::kNumeric),
+                                    Column("dst", ValueType::kNumeric),
+                                    Column("w", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Numeric128, n1_s1, Numeric128::Parse("1.0", 18, 1));
+    ASSIGN_OR_ASSERT_FAIL(Numeric128, n1_s2, Numeric128::Parse("1.00", 18, 2));
+    ASSIGN_OR_ASSERT_FAIL(Numeric128, n2_s1, Numeric128::Parse("2.0", 18, 1));
+    ASSIGN_OR_ASSERT_FAIL(Numeric128, n2_s3, Numeric128::Parse("2.000", 18, 3));
+    ASSIGN_OR_ASSERT_FAIL(Numeric128, n3_s0, Numeric128::Parse("3", 18, 0));
+    ASSIGN_OR_ASSERT_FAIL(Numeric128, n3_s2, Numeric128::Parse("3.00", 18, 2));
+    ASSERT_NE(n1_s1.Scale(), n1_s2.Scale());
+    ASSERT_EQ(n1_s1, n1_s2);
+    const std::vector<Row> e0 = {Row(
+        {Value::Numeric(n1_s1), Value::Numeric(n2_s1), Value(int64_t{10})})};
+    const std::vector<Row> e1 = {Row(
+        {Value::Numeric(n2_s3), Value::Numeric(n3_s0), Value(int64_t{20})})};
+    const std::vector<Row> e2 = {Row(
+        {Value::Numeric(n3_s2), Value::Numeric(n1_s2), Value(int64_t{30})})};
+    const std::vector<std::vector<Row>> inputs = {e0, e1, e2};
+    Schema out_schema;
+    OocFreeJoinSpec spec = MakeTriangleFreeJoinSpec(edge_schema, &out_schema);
+    auto state = std::make_shared<OocFreeJoinState>(spec);
+    PipelineGraph g;
+    g.output_schema = out_schema;
+    g.requested_dop = 1;
+    for (size_t a = 0; a < 3; ++a) {
+      g.stages.push_back(
+          PipelineStage{.id = a,
+                        .name = "FjBuild",
+                        .source = std::make_shared<RowVectorSource>(inputs[a]),
+                        .operators = {},
+                        .sink = std::make_shared<OocFreeJoinAtomSink>(state, a),
+                        .output_binding = nullptr});
+    }
+    g.stages.push_back(PipelineStage{
+        .id = 3,
+        .name = "FjProbe",
+        .source = std::make_shared<OocFreeJoinSource>(state, "FreeJoin"),
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr});
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> actual = DrainExecutor(&exec);
+
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    EXPECT_FALSE(state->used_fallback.load());
+    ASSERT_EQ(actual.size(), 1U);
+    EXPECT_EQ(actual[0][3].AsInt64(), 10);
+    EXPECT_EQ(actual[0][4].AsInt64(), 20);
+    EXPECT_EQ(actual[0][5].AsInt64(), 30);
+  }
+
+  const Schema i_schema(
+      "ei", {Column("src", ValueType::kInt64), Column("dst", ValueType::kInt64),
+             Column("w", ValueType::kInt64)});
+  const std::vector<Row> one_row = {
+      Row({Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{3})})};
+  auto run_expect_invalid = [&](OocFreeJoinSpec bad_spec,
+                                const Schema& out_schema) {
+    auto state = std::make_shared<OocFreeJoinState>(std::move(bad_spec));
+    PipelineGraph g;
+    g.output_schema = out_schema;
+    g.requested_dop = 1;
+    for (size_t a = 0; a < 3; ++a) {
+      g.stages.push_back(
+          PipelineStage{.id = a,
+                        .name = "FjBuild",
+                        .source = std::make_shared<RowVectorSource>(one_row),
+                        .operators = {},
+                        .sink = std::make_shared<OocFreeJoinAtomSink>(state, a),
+                        .output_binding = nullptr});
+    }
+    g.stages.push_back(PipelineStage{
+        .id = 3,
+        .name = "FjProbe",
+        .source = std::make_shared<OocFreeJoinSource>(state, "FreeJoin"),
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr});
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    (void)DrainExecutor(&exec);
+
+    EXPECT_EQ(exec.GetStatus().GetCode(), StatusCode::kInvalidArgument);
+  };
+
+  // Subcase 2: OOB output_map column fails closed.
+  {
+    Schema out_schema;
+    OocFreeJoinSpec spec = MakeTriangleFreeJoinSpec(i_schema, &out_schema);
+    spec.output_map[0] = {.atom = 0, .col = 99};
+    run_expect_invalid(std::move(spec), out_schema);
+  }
+
+  // Subcase 3: duplicate key_vars within an atom fails closed.
+  {
+    Schema out_schema;
+    OocFreeJoinSpec spec = MakeTriangleFreeJoinSpec(i_schema, &out_schema);
+    spec.atoms[0].key_vars = {0, 0};
+    run_expect_invalid(std::move(spec), out_schema);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

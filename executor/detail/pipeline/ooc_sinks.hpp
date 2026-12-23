@@ -3136,6 +3136,149 @@ class OocSharedCteSource final : public PipelineSource {
   std::vector<ChunkWorkerCursor> chunk_cursors_;
 };
 
+// Phase 5 (5-2d): Multi-way cyclic Free Join (Wang, Willsey & Suciu,
+// SIGMOD 2023). Builds one K14-hashed level-by-level CSR trie per atom under
+// QueryMemoryGrant; small buckets (<= 8 rows) stay flat without hash tables.
+// When any atom spills, exceeds grant budget, or carries unsupported encodings,
+// seamlessly falls back to a connected OocHashBuildSink +
+// OocAdaptiveHashProbeSource chain over grant-tracked SpillableStores.
+struct OocFreeJoinSpec {
+  struct Atom {
+    Schema schema;
+    std::vector<slot_t> key_slots;
+    std::vector<size_t> key_vars;
+  };
+  struct Level {
+    std::vector<size_t> vars;
+    size_t cover_atom{0};
+    std::vector<size_t> probe_atoms;
+  };
+  struct OutputRef {
+    size_t atom{0};
+    size_t col{0};
+  };
+  std::vector<Atom> atoms;
+  std::vector<Level> levels;
+  std::vector<OutputRef> output_map;
+  size_t num_vars{0};
+};
+
+struct OocFreeJoinState {
+  explicit OocFreeJoinState(OocFreeJoinSpec spec_in);
+  OocFreeJoinState(const OocFreeJoinState&) = delete;
+  OocFreeJoinState& operator=(const OocFreeJoinState&) = delete;
+  ~OocFreeJoinState();
+
+  void ReleaseAll() noexcept;
+
+  struct AtomTrieGroup;
+  struct AtomTrieTable;
+  struct AtomData;
+
+  OocFreeJoinSpec spec;
+  std::vector<std::unique_ptr<AtomData>> atoms;
+  std::mutex mu;
+  std::atomic<bool> force_fallback{false};
+  std::atomic<bool> used_fallback{false};
+  std::atomic<uint64_t> output_rows{0};
+  std::atomic<bool> released{false};
+};
+
+class OocFreeJoinAtomSink final : public PipelineSink {
+ public:
+  OocFreeJoinAtomSink(std::shared_ptr<OocFreeJoinState> state, size_t atom_idx,
+                      std::string label = "FreeJoinBuild");
+
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
+    return false;
+  }
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
+  Status Init(PipelineContext* ctx, size_t worker_count) override;
+  Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                     const TileView& input) override;
+  StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+      PipelineContext* ctx) override;
+  [[nodiscard]] std::string Describe() const override { return label_; }
+  void Explain(std::ostream& out, int indent) const override;
+  void DumpExplain(std::ostream& out, int indent) const override;
+
+ private:
+  std::shared_ptr<OocFreeJoinState> state_;
+  size_t atom_idx_{0};
+  std::string label_;
+  bool initialized_{false};
+  std::vector<uint32_t> keep_sel_;
+};
+
+class OocFreeJoinSource final : public PipelineSource {
+ public:
+  OocFreeJoinSource(std::shared_ptr<OocFreeJoinState> state,
+                    std::string label = "FreeJoin");
+  ~OocFreeJoinSource() override;
+
+  Status Open(PipelineContext* ctx) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
+  [[nodiscard]] std::string Describe() const override { return label_; }
+  void Explain(std::ostream& out, int indent) const override;
+  void DumpExplain(std::ostream& out, int indent) const override;
+
+ private:
+  struct ActiveSlice {
+    static constexpr size_t kLinearThreshold = 8;
+    static constexpr uint32_t kNoTable = UINT32_MAX;
+    bool is_contiguous{true};
+    uint32_t begin{0};
+    uint32_t end{0};
+    uint32_t node_id{kNoTable};
+    uint8_t small_len{0};
+    std::array<uint32_t, kLinearThreshold> small_rows{};
+    [[nodiscard]] uint32_t Count() const noexcept {
+      return is_contiguous ? (end - begin) : small_len;
+    }
+    [[nodiscard]] uint32_t RowAt(uint32_t i) const noexcept {
+      return is_contiguous ? (begin + i) : small_rows[i];
+    }
+  };
+  struct LevelFrame {
+    bool initialized{false};
+    bool use_table{false};
+    size_t iter_atom{0};
+    uint32_t iter_table{ActiveSlice::kNoTable};
+    uint32_t cur_pos{0};
+    uint32_t end_pos{0};
+    std::vector<ActiveSlice> saved_ranges;
+  };
+
+  Status BuildResidentTries(PipelineContext* ctx, bool* ok);
+  Status OpenFallbackChain(PipelineContext* ctx);
+  StatusOr<bool> NextResidentTile(PipelineContext* ctx, TileArena& arena,
+                                  TileView* out, size_t max_rows);
+  bool AdvanceToNextLeaf(PipelineContext* ctx, Status* err);
+  Status EmitBufferedBatch(TileArena& arena, TileView* out, uint32_t count);
+  void RenderTree(std::ostream& out, int indent, bool is_dump) const;
+
+  std::shared_ptr<OocFreeJoinState> state_;
+  std::string label_;
+  bool opened_{false};
+  bool open_failed_{false};
+  bool empty_short_circuit_{false};
+  bool use_fallback_{false};
+  bool have_leaf_{false};
+  bool exhausted_{false};
+  std::vector<bool> atom_referenced_;
+  std::vector<std::vector<size_t>> atom_proj_slots_;
+  std::vector<std::pair<size_t, size_t>> output_atom_col_;
+  std::vector<std::vector<const uint8_t*>> atom_out_ptrs_;
+  std::vector<LevelFrame> frames_;
+  std::vector<ActiveSlice> cur_ranges_;
+  std::vector<uint32_t> leaf_pos_;
+  std::shared_ptr<PipelineSource> fallback_root_;
+  std::vector<size_t> fallback_output_slots_;
+};
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXECUTOR_DETAIL_PIPELINE_OOC_SINKS_HPP

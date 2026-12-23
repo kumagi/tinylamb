@@ -773,6 +773,8 @@ SV PlanNodeExplainLabel(const PlanBase& p) {
       return "BandJoin";
     case PlanKind::kLateMaterializationJoin:
       return "LateMaterializationJoin";
+    case PlanKind::kFreeJoin:
+      return "FreeJoin";
     case PlanKind::kSetOperation:
       return "SetOperation";
     case PlanKind::kSample:

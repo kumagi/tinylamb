@@ -80,6 +80,7 @@ enum class HighOp : uint8_t {
   kMergeJoin,
   kBandJoin,
   kLateMaterializationJoin,
+  kFreeJoin,
   kSet,
   kSample,
   kUnnest,
@@ -603,6 +604,7 @@ struct HighTopKHint {
 };
 struct HighScan;
 struct HighJoin;
+struct HighFreeJoin;
 struct LambApply;
 struct HighSource;
 struct RecursiveTerms;
@@ -714,8 +716,9 @@ struct LambMinMax {
 // cannot coexist on an instruction, including in a copied execution frame.
 using LambAttrs = std::variant<
     std::monostate, HighCommand, std::shared_ptr<const HighScan>,
-    std::shared_ptr<const HighJoin>, std::shared_ptr<const LambApply>,
-    std::shared_ptr<const HighSource>, std::shared_ptr<const OocSharedCteState>,
+    std::shared_ptr<const HighJoin>, std::shared_ptr<const HighFreeJoin>,
+    std::shared_ptr<const LambApply>, std::shared_ptr<const HighSource>,
+    std::shared_ptr<const OocSharedCteState>,
     std::shared_ptr<const std::vector<Row>>,
     std::shared_ptr<const LambReduceSpec>, LambStage,
     std::shared_ptr<const LambLoop>, LambFeedback, LambOrdering, LambWindow,
@@ -881,6 +884,7 @@ struct LambOp {
   [[nodiscard]] LambStage* Stage() { return std::get_if<LambStage>(&attrs); }
   [[nodiscard]] const auto& Scan() const { return Get<HighScan>(); }
   [[nodiscard]] const auto& Join() const { return Get<HighJoin>(); }
+  [[nodiscard]] const auto& FreeJoin() const { return Get<HighFreeJoin>(); }
   [[nodiscard]] const auto& Apply() const { return Get<LambApply>(); }
   [[nodiscard]] const auto& Source() const { return Get<HighSource>(); }
   [[nodiscard]] const auto& Loop() const { return Get<LambLoop>(); }
