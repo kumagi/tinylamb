@@ -18,7 +18,6 @@
 #include "executor/detail/relation.hpp"
 #include "executor/detail/spill_file.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "expression/bytecode.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/schema.hpp"
@@ -159,7 +158,6 @@ Column ProjectionDomainColumn(std::string_view name, const Column& source);
 Column ProjectionExpressionColumn(std::string_view name,
                                   const Expression& expression,
                                   const Schema& schema);
-bool IsScalarBytecodeCompilable(const Expression& node);
 
 StatusOr<Relation> DistinctOf(Relation input,
                               const std::vector<Expression>& distinct_on = {},

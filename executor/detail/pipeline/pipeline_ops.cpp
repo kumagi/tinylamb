@@ -7157,7 +7157,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
       }
       out_cols.push_back(cv);
     }
-    RETURN_IF_FAIL(RunAllocSafe(
+    const Status out_st = RunAllocSafe(
         [&]() {
           out->Reset();
           out->SetColumns(take, std::move(out_cols));
@@ -7165,7 +7165,11 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             out->AddPin(BufferPin::Wrap(w.tlcs_pins[oc]));
           }
         },
-        "tlcs output tile alloc failed"));
+        "tlcs output tile alloc failed");
+    if (!out_st.ok()) {
+      out->Reset();
+      return out_st;
+    }
     rewind_arena.Release();
     w.tlcs_row_cursor = r0 + take;
     if (w.tlcs_row_cursor >= w.tlcs_row_count) {

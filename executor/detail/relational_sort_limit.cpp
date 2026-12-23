@@ -409,24 +409,6 @@ Column ProjectionExpressionColumn(std::string_view name, const Expr& expr,
   return Column(name, VT::kNull);
 }
 
-bool IsScalarBytecodeCompilable(const Expr& node) {
-  if (!node) {
-    return true;
-  }
-  if (node->Type() == TT::kFunctionCallExp) {
-    constexpr std::array<std::string_view, 8> kFns = {
-        "coalesce",  "ifnull",      "round",  "substr",
-        "substring", "byte_length", "length", "char_length"};
-    const auto& fn = node->AsFunctionCallExpression().FuncName();
-    if (!rg::any_of(kFns, [&](std::string_view k) {
-          return IdentifierEquals(fn, k);
-        })) {
-      return false;
-    }
-  }
-  return rg::all_of(ExpressionChildren(node), IsScalarBytecodeCompilable);
-}
-
 size_t EstimateKeyedRowBytes(const KeyedRow& keyed) {
   size_t b = sizeof(KeyedRow) + (keyed.keys.capacity() * 40) +
              EstimateRowBytesFast(keyed.row);
