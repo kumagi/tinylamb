@@ -56,6 +56,7 @@
 #include "page/page_manager.hpp"
 #include "page/page_ref.hpp"
 #include "page/page_type.hpp"
+#include "table/parachute.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_file.hpp"
@@ -7452,9 +7453,181 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
     return Status::kConflicts;
   }
 
-  ASSIGN_OR_RETURN(PendingTlcsCommit, pending,
-                   WriteTlcsTempFile(ctx.txn_, tbl, existing_tlcs.get(),
-                                     temp_path, next, chunks));
+  constexpr size_t kMaxParachuteParentRows = 262144;
+  constexpr size_t kChargeBatchRows = 64;
+  std::optional<ParachuteCollector> parachute_collector;
+  std::vector<ProcessMemoryCharge> parachute_parent_charges;
+  if (!next && chunks == nullptr && !tbl.EnforcedForeignKeys().empty()) {
+    ctx.txn_.SweepCommittedVersionChains();
+    TransactionContext parent_ctx = BeginReadOnlyContext();
+    ScopeExit close_parent_ctx([&] {
+      if (!parent_ctx.txn_.IsFinished()) {
+        std::ignore = parent_ctx.Abort();
+      }
+    });
+    if (!parent_ctx.txn_.HasAnyPageVersionChains()) {
+      ParachuteCollector collector(existing_tlcs ? existing_tlcs->TotalRows()
+                                                 : 0);
+      size_t total_entries = 0;
+      const Schema& child_schema = tbl.GetSchema();
+      for (const TableForeignKey& fk : tbl.EnforcedForeignKeys()) {
+        if (total_entries >= kMaxParachuteEntries) {
+          break;
+        }
+        if (!fk.enforced || fk.child_columns.size() != 1 ||
+            fk.parent_columns.size() != 1) {
+          continue;
+        }
+        const int child_fk_off =
+            child_schema.Offset(ColumnName("", fk.child_columns[0]));
+        if (child_fk_off < 0) {
+          continue;
+        }
+        const Column& child_fk_col =
+            child_schema.GetColumn(static_cast<size_t>(child_fk_off));
+        if (!IsParachuteSupportedType(child_fk_col.Type())) {
+          continue;
+        }
+        StatusOr<Table> parent_or = GetTable(parent_ctx, fk.parent_table);
+        if (!parent_or.HasValue()) {
+          if (parent_or.GetStatus().GetCode() == StatusCode::kQueryCanceled ||
+              parent_or.GetStatus().GetCode() ==
+                  StatusCode::kMemoryLimitExceeded) {
+            return parent_or.GetStatus();
+          }
+          continue;
+        }
+        const Table& parent_tbl = parent_or.Value();
+        if (parent_tbl.FirstPageId() == tbl.FirstPageId()) {
+          continue;
+        }
+        const uint64_t before_pgen = parent_tbl.LayoutGeneration();
+        if (before_pgen == 0 || parent_tbl.RowsRewrittenInPlace() ||
+            parent_ctx.txn_.HasAnyPageVersionChains() ||
+            (parent_tbl.IncarnationState() != nullptr &&
+             !parent_tbl.IncarnationState()->IsLive())) {
+          continue;
+        }
+        const Schema& parent_schema = parent_tbl.GetSchema();
+        const int parent_pk_off =
+            parent_schema.Offset(ColumnName("", fk.parent_columns[0]));
+        if (parent_pk_off < 0) {
+          continue;
+        }
+        const Column& parent_pk_col =
+            parent_schema.GetColumn(static_cast<size_t>(parent_pk_off));
+        if (!IsParachuteSupportedType(parent_pk_col.Type()) ||
+            parent_pk_col.Type() != child_fk_col.Type() ||
+            parent_pk_col.IsBool() != child_fk_col.IsBool() ||
+            parent_pk_col.IsUnsigned() != child_fk_col.IsUnsigned()) {
+          continue;
+        }
+        ParachuteFkGroup group;
+        group.child_fk_col = static_cast<slot_t>(child_fk_off);
+        group.parent_pk_col = static_cast<slot_t>(parent_pk_off);
+        group.parent_first_pid = parent_tbl.FirstPageId();
+        group.parent_layout_generation = before_pgen;
+        group.fk_is_unsigned = child_fk_col.IsUnsigned();
+        group.pk_is_unsigned = parent_pk_col.IsUnsigned();
+        const size_t remaining_entries = kMaxParachuteEntries - total_entries;
+        const size_t max_attrs =
+            std::min(kMaxParachuteAttrsPerFk, remaining_entries);
+        for (slot_t c = 0;
+             c < parent_schema.ColumnCount() && group.attrs.size() < max_attrs;
+             ++c) {
+          if (c == group.parent_pk_col) {
+            continue;
+          }
+          const Column& attr_col = parent_schema.GetColumn(c);
+          if (!IsParachuteSupportedType(attr_col.Type())) {
+            continue;
+          }
+          group.attrs.push_back(
+              {.parent_attr_col = c, .is_unsigned = attr_col.IsUnsigned()});
+        }
+        if (group.attrs.empty()) {
+          continue;
+        }
+        const size_t per_row_bytes =
+            32U + (group.attrs.size() * sizeof(ParachuteAttrValue));
+        ProcessMemoryCharge group_charge(MemoryPoolKind::kColumnar);
+        size_t charged_rows = 0;
+        bool ok = true;
+        size_t parent_rows = 0;
+        std::vector<ParachuteAttrValue> attr_vals(group.attrs.size());
+        Iterator pit = parent_tbl.BeginFullScan(parent_ctx.txn_);
+        for (; pit.IsValid(); ++pit) {
+          if (++parent_rows > kMaxParachuteParentRows) {
+            ok = false;
+            break;
+          }
+          if (parent_rows > charged_rows) {
+            if (!group_charge.TryAdd(kChargeBatchRows * per_row_bytes)) {
+              ok = false;
+              break;
+            }
+            charged_rows += kChargeBatchRows;
+          }
+          const Row& prow = *pit;
+          if (group.parent_pk_col >= prow.Count()) {
+            ok = false;
+            break;
+          }
+          const Value& pk_v = prow[group.parent_pk_col];
+          if (pk_v.IsNull()) {
+            continue;
+          }
+          if (pk_v.type != parent_pk_col.Type()) {
+            ok = false;
+            break;
+          }
+          for (size_t ai = 0; ai < group.attrs.size(); ++ai) {
+            const slot_t ac = group.attrs[ai].parent_attr_col;
+            if (ac >= prow.Count() || prow[ac].IsNull()) {
+              attr_vals[ai] = {.value = 0, .is_null = true};
+            } else if (prow[ac].type != parent_schema.GetColumn(ac).Type()) {
+              ok = false;
+              break;
+            } else {
+              attr_vals[ai] = {.value = prow[ac].value.int_value,
+                               .is_null = false};
+            }
+          }
+          if (!ok || !group.AddParentRow(pk_v.value.int_value, attr_vals)) {
+            ok = false;
+            break;
+          }
+        }
+        const Status scan_st = pit.GetStatus();
+        if (scan_st.GetCode() == StatusCode::kQueryCanceled ||
+            scan_st.GetCode() == StatusCode::kMemoryLimitExceeded) {
+          return scan_st;
+        }
+        if (!ok || !scan_st.ok() ||
+            parent_tbl.LayoutGeneration() != before_pgen ||
+            parent_tbl.RowsRewrittenInPlace() ||
+            parent_ctx.txn_.HasAnyPageVersionChains() ||
+            (parent_tbl.IncarnationState() != nullptr &&
+             !parent_tbl.IncarnationState()->IsLive())) {
+          continue;
+        }
+        const size_t n_attrs = group.attrs.size();
+        if (collector.AddFkGroup(std::move(group))) {
+          parachute_parent_charges.push_back(std::move(group_charge));
+          total_entries += n_attrs;
+        }
+      }
+      if (!collector.Empty()) {
+        parachute_collector.emplace(std::move(collector));
+      }
+    }
+  }
+
+  ASSIGN_OR_RETURN(
+      PendingTlcsCommit, pending,
+      WriteTlcsTempFile(
+          ctx.txn_, tbl, existing_tlcs.get(), temp_path, next, chunks,
+          parachute_collector.has_value() ? &*parachute_collector : nullptr));
 
   if (!incarnation->BeginDrop()) {
     return Status::kConflicts;
@@ -7515,8 +7688,15 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
                              extra_stub_pids.end());
   }
 
-  RETURN_IF_FAIL(
-      FinalizeTlcsTempFile(pending, planned_stub_pids, before_gen + 1));
+  std::vector<TlcsAuxSectionInput> aux_sections;
+  if (parachute_collector.has_value()) {
+    if (auto payload = parachute_collector->Finish(); payload.has_value()) {
+      aux_sections.push_back(
+          {.tag = TlcsFile::kAuxTagParachute, .payload = std::move(*payload)});
+    }
+  }
+  RETURN_IF_FAIL(FinalizeTlcsTempFile(pending, planned_stub_pids,
+                                      before_gen + 1, aux_sections));
 
   std::optional<TransactionContext> compact_ctx;
   auto abort_compact_ctx = [&] {

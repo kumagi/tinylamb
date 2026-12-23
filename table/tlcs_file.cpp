@@ -46,6 +46,7 @@
 #include "page/page_ref.hpp"
 #include "page/row_page.hpp"
 #include "table/full_scan_iterator.hpp"
+#include "table/parachute.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_compression.hpp"
@@ -2885,7 +2886,7 @@ struct TlcsFile::Helper {
                    "tlcs block count sum mismatch");
   }
 
-  static Status ParseDirAuxSections(U8Span dir, size_t* pos, const TlcsFile& f,
+  static Status ParseDirAuxSections(U8Span dir, size_t* pos, TlcsFile* f,
                                     uint64_t dir_off) {
     uint16_t count = 0;
     RETURN_IF_FAIL(
@@ -2896,12 +2897,14 @@ struct TlcsFile::Helper {
       return Status::kSuccess;
     }
     uint64_t min_aux_offset = kTlcsHeaderBytes;
-    for (const auto& gm : f.dir_groups_) {
+    for (const auto& gm : f->dir_groups_) {
       const uint64_t end = gm.group_offset +
                            (uint64_t{gm.block_count} * sizeof(page_id_t)) +
                            gm.body_size;
       min_aux_offset = std::max(min_aux_offset, end);
     }
+    f->aux_sections_.clear();
+    f->aux_sections_.reserve(count);
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     ranges.reserve(count);
     uint32_t prev_tag = 0;
@@ -2917,9 +2920,9 @@ struct TlcsFile::Helper {
       RETURN_IF_FAIL(
           Require((flags & ~TlcsFile::kAuxFlagRequired) == 0 && reserved == 0,
                   "tlcs invalid aux section flags or reserved"));
-      // No aux tags (including reserved kAuxTagParachute) have a reader yet;
-      // unknown required sections fail closed, optional ones are validated
-      // structurally and ignored.
+      // Unknown required sections fail closed; optional ones (including
+      // kAuxTagParachute) are validated structurally here and CRC-checked/
+      // decoded lazily by ReadAuxSection.
       RETURN_IF_FAIL(Require((flags & TlcsFile::kAuxFlagRequired) == 0,
                              "tlcs unknown required aux section"));
       if (length == 0) {
@@ -2931,6 +2934,11 @@ struct TlcsFile::Helper {
             "tlcs invalid aux section bounds"));
         ranges.emplace_back(offset, offset + length);
       }
+      f->aux_sections_.push_back({.tag = tag,
+                                  .flags = flags,
+                                  .offset = offset,
+                                  .length = length,
+                                  .crc32c = crc32c});
     }
     std::sort(ranges.begin(), ranges.end());
     for (size_t i = 1; i < ranges.size(); ++i) {
@@ -5041,7 +5049,9 @@ void FillMetaToColumnBlock(const Meta& m, LSTableColumnBlock* dc,
   }
 }
 
-Status WriteDirectoryBlob(const PendingTlcsCommit& pc, std::string* out) {
+Status WriteDirectoryBlob(const PendingTlcsCommit& pc,
+                          std::span<const TlcsFile::AuxSectionMeta> aux_metas,
+                          std::string* out) {
   out->clear();
   auto b = [](bool v) { return static_cast<uint8_t>(v); };
   const slot_t cc = pc.schema.ColumnCount();
@@ -5103,7 +5113,12 @@ Status WriteDirectoryBlob(const PendingTlcsCommit& pc, std::string* out) {
     AppendAll(*out, b(s.has_null), b(s.is_monotonic), b(s.is_unique_nonnull),
               b(s.is_identity_1_to_n), s.min_int, s.max_int);
   }
-  AppendLe(*out, uint16_t{0});  // v5 aux_section_count (0 entries)
+  RETURN_IF_FAIL(Require(aux_metas.size() <= TlcsFile::kMaxAuxSections,
+                         "tlcs too many aux sections"));
+  AppendLe(*out, static_cast<uint16_t>(aux_metas.size()));
+  for (const auto& m : aux_metas) {
+    AppendAll(*out, m.tag, m.flags, m.offset, m.length, m.crc32c, uint32_t{0});
+  }
   return Status::kSuccess;
 }
 
@@ -6186,12 +6201,53 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
          .max_int = s.max_int};
   }
   f->has_col_synopses_ = true;
-  RETURN_IF_FAIL(Helper::ParseDirAuxSections(dir, &pos, *f, ph.dir_off));
+  RETURN_IF_FAIL(Helper::ParseDirAuxSections(dir, &pos, f.get(), ph.dir_off));
   RETURN_IF_FAIL(Require(pos == dir.size(), "tlcs directory trailing bytes"));
   RETURN_IF_FAIL(
       Helper::InitEagerDir(f.get(), Budget::Global().AlwaysSpillEnabled()));
   Helper::InitReclaimAndMmap(f, expected_schema);
   return f;
+}
+
+bool TlcsFile::HasAuxSection(uint32_t tag) const noexcept {
+  return std::ranges::binary_search(aux_sections_, tag, {},
+                                    &AuxSectionMeta::tag);
+}
+
+StatusOr<std::optional<std::vector<uint8_t>>> TlcsFile::ReadAuxSection(
+    uint32_t tag) const {
+  const auto it =
+      std::ranges::lower_bound(aux_sections_, tag, {}, &AuxSectionMeta::tag);
+  if (it == aux_sections_.end() || it->tag != tag) {
+    return std::optional<std::vector<uint8_t>>(std::nullopt);
+  }
+  if (it->length == 0) {
+    return std::optional<std::vector<uint8_t>>(std::vector<uint8_t>{});
+  }
+  if (it->length > kMaxAuxSectionBytes) {
+    return Corrupt("tlcs aux section exceeds maximum size");
+  }
+  if (!InWindow(it->offset, it->length, file_size_)) {
+    return Corrupt("tlcs aux section out of file bounds");
+  }
+  std::vector<uint8_t> out;
+  try {
+    out.resize(static_cast<size_t>(it->length));
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  }
+  std::shared_ptr<const platform::MemoryMap> pin;
+  if (const platform::MemoryMap* mp = ResolveMmap(nullptr, &pin);
+      mp != nullptr && mp->IsValid() && mp->Data() != nullptr &&
+      InWindow(it->offset, it->length, mp->Size())) {
+    std::memcpy(out.data(), mp->Data() + it->offset, out.size());
+  } else {
+    RETURN_IF_FAIL(PreadAllFd(fd_, out.data(), out.size(), it->offset));
+  }
+  if (Crc32C(out.data(), out.size()) != it->crc32c) {
+    return Corrupt("tlcs aux section crc mismatch");
+  }
+  return std::optional<std::vector<uint8_t>>(std::move(out));
 }
 
 PendingTlcsCommit::PendingTlcsCommit(PendingTlcsCommit&& o) noexcept {
@@ -6241,6 +6297,7 @@ namespace {
 struct WriteAccum {
   PendingTlcsCommit& pc;
   BufferedSeqWriter& w;
+  ParachuteCollector* parachute{nullptr};
   WriteOpts wopt;
   StreamingStatsCollector stats;
   std::vector<WriterColState> states;
@@ -6250,9 +6307,11 @@ struct WriteAccum {
   std::vector<uint8_t> s1, s2;
   uint32_t cur_rows{0};
 
-  WriteAccum(PendingTlcsCommit& p, BufferedSeqWriter& wr)
+  WriteAccum(PendingTlcsCommit& p, BufferedSeqWriter& wr,
+             ParachuteCollector* para = nullptr)
       : pc(p),
         w(wr),
+        parachute(para),
         wopt{.disable_comp = DisableCompressionFromEnv(),
              .disable_pax = DisablePaxNativeFromEnv(),
              .zstd_level = ParseTlcsZstdLevel(
@@ -6278,13 +6337,23 @@ struct WriteAccum {
       return Status::kSuccess;
     }
     const slot_t cc = pc.schema.ColumnCount();
+    const bool collect_parachute = parachute != nullptr && !parachute->Empty();
+    if (collect_parachute) {
+      parachute->BeginBlock(cur_rows);
+    }
     std::vector<Meta> metas(cc);
     bool any_null = false;
     for (slot_t c = 0; c < cc; ++c) {
+      if (collect_parachute && parachute->NeedsChildColumn(c)) {
+        parachute->ObserveBlockColumn(c, cols[c].ints, cols[c].nulls, cur_rows);
+      }
       RETURN_IF_FAIL(EncodeAndWriteColumn(w, cols[c], cur_rows, states[c], wopt,
                                           s1, s2, &metas[c]));
       any_null = any_null || cols[c].has_null;
       cols[c].Reset(states[c].type, states[c].is_unsigned);
+    }
+    if (collect_parachute) {
+      parachute->EndBlock();
     }
     AppendAll(grp_body, cur_rows, static_cast<uint8_t>(any_null ? 1 : 0));
     for (const auto& m : metas) {
@@ -6523,7 +6592,7 @@ StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
     Transaction& txn, const Table& table, const TlcsFile* existing_tlcs,
     const std::string& temp_path,
     const std::function<StatusOr<bool>(Row&)>& import_next,
-    const TlcsImportSource* chunks) {
+    const TlcsImportSource* chunks, ParachuteCollector* parachute) {
   if (txn.IsFailed()) {
     return Status::kConflicts;
   }
@@ -6561,7 +6630,7 @@ StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
   const std::string dummy_hdr(kTlcsHeaderBytes, '\0');
   RETURN_IF_FAIL(WriteAllFd(fd, dummy_hdr.data(), dummy_hdr.size()));
   BufferedSeqWriter w(fd, kTlcsHeaderBytes);
-  WriteAccum ctx(pc, w);
+  WriteAccum ctx(pc, w, parachute);
 
   if (chunks != nullptr || import_next) {
     PageManager* pm = txn.GetPageManager();
@@ -6638,12 +6707,34 @@ StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
 
 Status FinalizeTlcsTempFile(PendingTlcsCommit& pending,
                             const std::vector<page_id_t>& stub_pids,
-                            uint64_t final_layout_generation) {
+                            uint64_t final_layout_generation,
+                            std::span<const TlcsAuxSectionInput> aux_sections) {
   if (pending.fd < 0) {
     return BadArg("tlcs finalized on invalid fd");
   }
   if (pending.block_count > 0 && stub_pids.size() != pending.block_count) {
     return BadArg("tlcs stub_pids size mismatch");
+  }
+  if (aux_sections.size() > TlcsFile::kMaxAuxSections) {
+    return BadArg("tlcs too many aux sections");
+  }
+  std::vector<const TlcsAuxSectionInput*> sorted_aux;
+  sorted_aux.reserve(aux_sections.size());
+  for (const auto& sec : aux_sections) {
+    if (sec.tag == 0) {
+      return BadArg("tlcs aux section tag must be non-zero");
+    }
+    if (sec.payload.size() > TlcsFile::kMaxAuxSectionBytes) {
+      return StatusError(StatusCode::kTooBigData,
+                         "tlcs aux section exceeds maximum size");
+    }
+    sorted_aux.push_back(&sec);
+  }
+  std::ranges::sort(sorted_aux, {}, &TlcsAuxSectionInput::tag);
+  for (size_t i = 1; i < sorted_aux.size(); ++i) {
+    if (sorted_aux[i]->tag == sorted_aux[i - 1]->tag) {
+      return BadArg("tlcs duplicate aux section tag");
+    }
   }
   std::string pbuf;
   size_t bi = 0;
@@ -6658,20 +6749,65 @@ Status FinalizeTlcsTempFile(PendingTlcsCommit& pending,
         PwriteAllFd(pending.fd, pbuf.data(), pbuf.size(), gm.group_offset));
     bi += gm.block_count;
   }
+  uint64_t final_dir_off = pending.directory_offset;
+  std::vector<TlcsFile::AuxSectionMeta> aux_metas;
+  aux_metas.reserve(sorted_aux.size());
+  constexpr uint8_t kZeroPad[8] = {};
+  for (const TlcsAuxSectionInput* sec : sorted_aux) {
+    if (sec->payload.empty()) {
+      aux_metas.push_back(
+          {.tag = sec->tag, .flags = 0, .offset = 0, .length = 0, .crc32c = 0});
+      continue;
+    }
+    const uint64_t pad = (8U - (final_dir_off & 7U)) & 7U;
+    if (pad != 0) {
+      if (final_dir_off > std::numeric_limits<uint64_t>::max() - pad) {
+        return StatusError(StatusCode::kTooBigData, "tlcs offset overflow");
+      }
+      RETURN_IF_FAIL(PwriteAllFd(pending.fd, kZeroPad, pad, final_dir_off));
+      final_dir_off += pad;
+    }
+    const uint64_t len = sec->payload.size();
+    if (final_dir_off > std::numeric_limits<uint64_t>::max() - len) {
+      return StatusError(StatusCode::kTooBigData, "tlcs offset overflow");
+    }
+    RETURN_IF_FAIL(
+        PwriteAllFd(pending.fd, sec->payload.data(), len, final_dir_off));
+    aux_metas.push_back({.tag = sec->tag,
+                         .flags = 0,
+                         .offset = final_dir_off,
+                         .length = len,
+                         .crc32c = Crc32C(sec->payload.data(), len)});
+    final_dir_off += len;
+  }
+  if (!sorted_aux.empty()) {
+    const uint64_t pad = (8U - (final_dir_off & 7U)) & 7U;
+    if (pad != 0) {
+      if (final_dir_off > std::numeric_limits<uint64_t>::max() - pad) {
+        return StatusError(StatusCode::kTooBigData, "tlcs offset overflow");
+      }
+      RETURN_IF_FAIL(PwriteAllFd(pending.fd, kZeroPad, pad, final_dir_off));
+      final_dir_off += pad;
+    }
+  }
   std::string dir_blob;
-  RETURN_IF_FAIL(WriteDirectoryBlob(pending, &dir_blob));
-  RETURN_IF_FAIL(PwriteAllFd(pending.fd, dir_blob.data(), dir_blob.size(),
-                             pending.directory_offset));
-  if (platform::Truncate(pending.fd,
-                         static_cast<int64_t>(pending.directory_offset +
-                                              dir_blob.size())) != 0) {
+  RETURN_IF_FAIL(WriteDirectoryBlob(pending, aux_metas, &dir_blob));
+  RETURN_IF_FAIL(
+      PwriteAllFd(pending.fd, dir_blob.data(), dir_blob.size(), final_dir_off));
+  if (final_dir_off > std::numeric_limits<uint64_t>::max() - dir_blob.size() ||
+      final_dir_off + dir_blob.size() >
+          static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return StatusError(StatusCode::kTooBigData, "tlcs offset overflow");
+  }
+  if (platform::Truncate(
+          pending.fd, static_cast<int64_t>(final_dir_off + dir_blob.size())) !=
+      0) {
     return IoErr("tlcs truncate failed: " + platform::StrError(errno));
   }
   const std::string hdr = SerializeHeader(
       final_layout_generation, pending.first_pid, pending.total_rows,
-      pending.block_count, pending.schema.ColumnCount(),
-      pending.directory_offset, dir_blob.size(),
-      Crc32C(dir_blob.data(), dir_blob.size()));
+      pending.block_count, pending.schema.ColumnCount(), final_dir_off,
+      dir_blob.size(), Crc32C(dir_blob.data(), dir_blob.size()));
   RETURN_IF_FAIL(PwriteAllFd(pending.fd, hdr.data(), hdr.size(), 0));
   if (platform::DataSync(pending.fd) != 0) {
     return IoErr("tlcs datasync failed: " + platform::StrError(errno));

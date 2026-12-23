@@ -34,6 +34,7 @@
 namespace tinylamb {
 
 struct TlcsImportSource;
+class ParachuteCollector;
 class RuntimeFilterGroup;
 class Table;
 class Transaction;
@@ -95,7 +96,16 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   // meta_dir_offset).
   static constexpr uint16_t kMaxAuxSections = 64;
   static constexpr uint32_t kAuxFlagRequired = 1U;
-  static constexpr uint32_t kAuxTagParachute = 0x50524348U;  // "PRCH"
+  static constexpr uint32_t kAuxTagParachute = 0x50524348U;            // "PRCH"
+  static constexpr uint64_t kMaxAuxSectionBytes = uint64_t{64} << 20;  // 64 MiB
+
+  struct AuxSectionMeta {
+    uint32_t tag{0};
+    uint32_t flags{0};
+    uint64_t offset{0};
+    uint64_t length{0};
+    uint32_t crc32c{0};
+  };
   // Decompressed TLCSST09 cap: writers drop larger stats (readers fall back to
   // scanning) and readers reject larger payloads with kCorrupt before
   // allocating (decompression-bomb guard).
@@ -567,6 +577,12 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       page_id_t pid, const Schema& schema,
       const std::function<Status(slot_t slot, const Row& row)>& fn) const;
 
+  [[nodiscard]] bool HasAuxSection(uint32_t tag) const noexcept;
+  // Reads an optional v5 aux section payload (pinned fd/mmap, verifies CRC-32C,
+  // enforces kMaxAuxSectionBytes). Returns nullopt if absent.
+  [[nodiscard]] StatusOr<std::optional<std::vector<uint8_t>>> ReadAuxSection(
+      uint32_t tag) const;
+
   [[nodiscard]] std::shared_ptr<const LSTableStore> BuildProjectedResidentStore(
       const Schema& schema, const std::vector<slot_t>* projection,
       uint64_t effective_max_bytes, bool* capacity_rejected = nullptr) const;
@@ -689,6 +705,7 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   std::vector<LSTableColumnDictionary> dicts_;
   std::vector<TlcsDictKind> dict_kinds_;
   std::vector<DirGroupMeta> dir_groups_;
+  std::vector<AuxSectionMeta> aux_sections_;
   // Lock-free per-group eager directory table populated once in OpenInternal
   // and optionally cleared once by EvictDecodedCacheForReclaim.
 #if defined(__cpp_lib_atomic_shared_ptr) && \
@@ -839,15 +856,22 @@ struct PendingTlcsCommit {
   void Abort() noexcept;
 };
 
+struct TlcsAuxSectionInput {
+  uint32_t tag{0};
+  std::vector<uint8_t> payload;
+};
+
 [[nodiscard]] StatusOr<PendingTlcsCommit> WriteTlcsTempFile(
     Transaction& txn, const Table& table, const TlcsFile* existing_tlcs,
     const std::string& temp_path,
     const std::function<StatusOr<bool>(Row&)>& import_next = {},
-    const TlcsImportSource* chunks = nullptr);
+    const TlcsImportSource* chunks = nullptr,
+    ParachuteCollector* parachute = nullptr);
 
 [[nodiscard]] Status FinalizeTlcsTempFile(
     PendingTlcsCommit& pending, const std::vector<page_id_t>& stub_pids,
-    uint64_t final_layout_generation);
+    uint64_t final_layout_generation,
+    std::span<const TlcsAuxSectionInput> aux_sections = {});
 
 [[nodiscard]] Status RenameFinalizedTlcsTemp(PendingTlcsCommit& pending,
                                              const std::string& final_path);

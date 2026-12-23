@@ -7959,6 +7959,89 @@ TEST(TlcsFileTest, TlcsV5RejectsOtherVersionsAndValidatesAuxSectionTable) {
   cleanup->DeleteAll();
 }
 
+TEST(TlcsFileTest, AuxSectionWriteReadAndCrcVerification) {
+  const std::string prefix = "tlcs_aux_rw_" + RandomString();
+  const Schema schema("aux_rw", {Column("id", ValueType::kInt64),
+                                 Column("k", ValueType::kInt64)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+  ASSERT_EQ(tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{10})}))
+                .GetStatus(),
+            Status::kSuccess);
+  ASSERT_EQ(tbl.Insert(ctx.txn_, Row({Value(int64_t{2}), Value(int64_t{20})}))
+                .GetStatus(),
+            Status::kSuccess);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  const std::string tmp_path = prefix + ".aux.tlcs.tmp";
+  const std::string final_path = prefix + ".aux.tlcs";
+  const std::string bad_path = prefix + ".aux_bad.tlcs";
+  ScopeExit cleanup([&] {
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    std::filesystem::remove(final_path, ec);
+    std::filesystem::remove(bad_path, ec);
+    if (db != nullptr) {
+      db->DeleteAll();
+    }
+  });
+  TransactionContext rctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(PendingTlcsCommit, pending,
+                        WriteTlcsTempFile(rctx.txn_, tbl, nullptr, tmp_path));
+  const std::vector<TlcsAuxSectionInput> aux_inputs = {
+      {.tag = 0x5A5A0002U, .payload = {1, 2, 3, 4, 5}},
+      {.tag = TlcsFile::kAuxTagParachute, .payload = {}},
+      {.tag = 0x11110001U, .payload = {'o', 'k', '!'}},
+  };
+  ASSERT_EQ(FinalizeTlcsTempFile(pending, {tbl.FirstPageId()}, 1, aux_inputs),
+            Status::kSuccess);
+  ASSERT_EQ(RenameFinalizedTlcsTemp(pending, final_path), Status::kSuccess);
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, file,
+                        TlcsFile::Open(final_path, schema));
+  EXPECT_TRUE(file->HasAuxSection(0x11110001U));
+  EXPECT_TRUE(file->HasAuxSection(TlcsFile::kAuxTagParachute));
+  EXPECT_TRUE(file->HasAuxSection(0x5A5A0002U));
+  EXPECT_FALSE(file->HasAuxSection(0x99999999U));
+  ASSIGN_OR_ASSERT_FAIL(std::optional<std::vector<uint8_t>>, p1,
+                        file->ReadAuxSection(0x11110001U));
+  ASSERT_TRUE(p1.has_value());
+  EXPECT_EQ(*p1, (std::vector<uint8_t>{'o', 'k', '!'}));
+  ASSIGN_OR_ASSERT_FAIL(std::optional<std::vector<uint8_t>>, p_empty,
+                        file->ReadAuxSection(TlcsFile::kAuxTagParachute));
+  ASSERT_TRUE(p_empty.has_value());
+  EXPECT_TRUE(p_empty->empty());
+  ASSIGN_OR_ASSERT_FAIL(std::optional<std::vector<uint8_t>>, p2,
+                        file->ReadAuxSection(0x5A5A0002U));
+  ASSERT_TRUE(p2.has_value());
+  EXPECT_EQ(*p2, (std::vector<uint8_t>{1, 2, 3, 4, 5}));
+  ASSIGN_OR_ASSERT_FAIL(std::optional<std::vector<uint8_t>>, missing,
+                        file->ReadAuxSection(0x99999999U));
+  EXPECT_FALSE(missing.has_value());
+
+  std::string raw;
+  {
+    std::ifstream in(final_path, std::ios::binary);
+    ASSERT_TRUE(in.is_open());
+    raw.assign(std::istreambuf_iterator<char>(in),
+               std::istreambuf_iterator<char>());
+  }
+  const size_t pos = raw.find("ok!");
+  ASSERT_NE(pos, std::string::npos);
+  raw[pos] ^= 0xFF;
+  {
+    std::ofstream out(bad_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out.write(raw.data(), static_cast<std::streamsize>(raw.size()));
+    ASSERT_TRUE(out.good());
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, bad_file,
+                        TlcsFile::Open(bad_path, schema));
+  EXPECT_EQ(bad_file->ReadAuxSection(0x11110001U).GetStatus(),
+            Status::kCorrupt);
+}
+
 TEST(TlcsFileTest, TlcsV5FastLanesCloseOpenAndCrashRecoveryRoundTrip) {
   const Schema schema(
       "v5_rt",
