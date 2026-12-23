@@ -13918,7 +13918,8 @@ TEST(HighProgramTest, AnalyzeOrderPropagatesOnlyVerifiedOperatorOrders) {
     EXPECT_TRUE(unsorted_branch.Instructions()[4].provided_order.empty());
     EXPECT_EQ(unsorted_branch.Instructions()[5].op, HighOp::kOrder);
 
-    // UNION DISTINCT (non-kUnionAll) and plain UNION ALL (no keys) drop order.
+    // UNION DISTINCT (non-kUnionAll) with OrderKeys still delivers its full
+    // OrderKeys via OocSortSink on the coordinator fallback.
     const HighProgram union_distinct =
         LambEditor(
             {make_values(l_schema, {}), make_order(0, l_schema, {k_desc_nf}),
@@ -13926,7 +13927,9 @@ TEST(HighProgramTest, AnalyzeOrderPropagatesOnlyVerifiedOperatorOrders) {
              make_set(SetOperationKind::kUnion, l_schema, {k_desc_nf}, 1, 3)})
             .Finish();
     ASSERT_SUCCESS(union_distinct.GetStatus());
-    EXPECT_TRUE(union_distinct.Instructions()[4].provided_order.empty());
+    EXPECT_FALSE(SortedSetOpLowerable(union_distinct.Instructions()[4],
+                                      union_distinct.Instructions()));
+    EXPECT_EQ(union_distinct.Instructions()[4].provided_order.size(), 1U);
 
     // Domain coercion (INT64 -> DOUBLE) drops order so secondary keys cannot
     // be silently inverted by precision loss.
@@ -13971,9 +13974,10 @@ TEST(HighProgramTest, AnalyzeOrderPropagatesOnlyVerifiedOperatorOrders) {
                                      sorted_inter.Instructions()));
     EXPECT_EQ(sorted_inter.Instructions()[4].provided_order.size(), 2U);
 
-    // One branch providing only a prefix must NOT claim order, must keep the
-    // parent HighOp::kOrder, must lower to the hash path, and must return
-    // exact rows in requested order.
+    // One branch providing only a prefix must NOT take MergeSetOp; it lowers
+    // to the hash coordinator + OocSortSink(keys), which still delivers the
+    // full OrderKeys order (eliding the redundant parent HighOp::kOrder) and
+    // returns exact rows in requested order.
     const HighProgram prefix_only =
         LambEditor({make_values(l_schema, s0_rows),
                     make_order(0, l_schema, {k_desc_nf, lx_asc}),
@@ -13986,8 +13990,7 @@ TEST(HighProgramTest, AnalyzeOrderPropagatesOnlyVerifiedOperatorOrders) {
     ASSERT_SUCCESS(prefix_only.GetStatus());
     EXPECT_FALSE(SortedSetOpLowerable(prefix_only.Instructions()[4],
                                       prefix_only.Instructions()));
-    EXPECT_TRUE(prefix_only.Instructions()[4].provided_order.empty());
-    ASSERT_EQ(prefix_only.Instructions()[5].op, HighOp::kOrder);
+    EXPECT_EQ(prefix_only.Instructions()[4].provided_order.size(), 2U);
 
     ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                           Database::Create("setop_prefix_" + RandomString()));

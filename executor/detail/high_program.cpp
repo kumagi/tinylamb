@@ -7215,17 +7215,23 @@ void HighProgram::AnalyzeOrder() {
         break;
       }
       case HighOp::kSet: {
-        // Non-UNION-ALL kSet takes OocMergeAppendSource only when
-        // SortedSetOpLowerable holds (full-width permutation, SameSetDomain,
-        // and every branch provides the full ordering). Otherwise it lowers to
-        // the unordered hash path, so claim order all-or-nothing.
+        // Non-UNION-ALL kSet takes OocMergeAppendSource when
+        // SortedSetOpLowerable holds, and otherwise falls back to
+        // OocSetOpCoordinator followed by OocSortSink(keys) whenever
+        // OrderKeys is non-empty. Either path delivers the full OrderKeys
+        // order (while retaining SortedSetOpLowerable for merge lowering).
         const auto* set = n.Set();
         if (!set || set->keys.empty() || n.shared_cte) {
           break;
         }
         const auto terms = n.OrderKeys();
         if (set->operation != SetOperationKind::kUnionAll) {
-          if (SortedSetOpLowerable(n, nodes_)) {
+          const bool valid_slots =
+              std::ranges::all_of(terms, [&](const HighOrderKey& term) {
+                return term.column_slot &&
+                       *term.column_slot < n.schema.ColumnCount();
+              });
+          if (valid_slots) {
             for (const auto& term : terms) {
               order.push_back({*term.column_slot, term.ascending,
                                term.nulls_first, term.collation});
