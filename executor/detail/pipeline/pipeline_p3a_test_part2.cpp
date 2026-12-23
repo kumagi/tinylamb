@@ -5429,5 +5429,409 @@ TEST(PipelineP3aTest, DictCodeJoinDirectRemapCollationCorruptionAndSqlE2E) {
   }
 }
 
+TEST(PipelineP3aTest, DictGroupByOneAndTwoKeyCrossTileNullsSpillAndSqlE2E) {
+  auto make_dict_col =
+      [](TileArena& arena, const std::vector<std::string>& dict,
+         const std::vector<int>& codes, uint64_t dict_id, uint64_t dict_gen,
+         Collation coll = Collation::kNone) -> TileColumnView {
+    const uint32_t dsz = static_cast<uint32_t>(dict.size());
+    auto* slices = arena.AllocTypedPadded<StringSlice>(dsz, false).Value();
+    for (uint32_t i = 0; i < dsz; ++i) {
+      slices[i] = arena.StoreSlice(dict[i]).Value();
+    }
+    const uint32_t n = static_cast<uint32_t>(codes.size());
+    auto* code_buf = arena.AllocTypedPadded<uint8_t>(n, false).Value();
+    uint64_t* null_bm = nullptr;
+    uint32_t null_cnt = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      if (codes[i] < 0) {
+        if (null_bm == nullptr) {
+          null_bm = arena.AllocNullBitmap(n, true).Value();
+        }
+        tile_detail::SetNullBit(null_bm, i);
+        code_buf[i] = 0;
+        ++null_cnt;
+      } else {
+        code_buf[i] = static_cast<uint8_t>(codes[i]);
+      }
+    }
+    TileColumnView cv;
+    cv.data = code_buf;
+    cv.null_bm = null_bm;
+    cv.phys_rows = n;
+    cv.null_count = null_cnt;
+    cv.logical_type = ValueType::kVarChar;
+    cv.phys_type = PhysType{.kind = PhysTypeKind::kSlice16};
+    cv.encoding = TileEncoding::kDict;
+    cv.collation = coll;
+    cv.meta.dict = TileDictMeta{
+        .values = slices,
+        .dict_size = dsz,
+        .code_bytes = 1,
+        .ordered = false,
+        .dict_id = dict_id,
+        .gen = dict_gen,
+    };
+    return cv;
+  };
+  auto make_i64_col = [](TileArena& arena,
+                         const std::vector<int64_t>& vals) -> TileColumnView {
+    const uint32_t n = static_cast<uint32_t>(vals.size());
+    auto* buf = arena.AllocTypedPadded<int64_t>(n, false).Value();
+    std::memcpy(buf, vals.data(), n * sizeof(int64_t));
+    TileColumnView cv;
+    cv.data = buf;
+    cv.phys_rows = n;
+    cv.logical_type = ValueType::kInt64;
+    cv.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+    cv.encoding = TileEncoding::kFlat;
+    return cv;
+  };
+  auto row_key_str = [](const Row& r) {
+    std::ostringstream oss;
+    for (size_t c = 0; c < r.Count(); ++c) {
+      if (c > 0) oss << "|";
+      oss << r[c];
+    }
+    return oss.str();
+  };
+  auto sort_rows = [&](std::vector<Row> rows) {
+    std::ranges::sort(rows, [&](const Row& a, const Row& b) {
+      return row_key_str(a) < row_key_str(b);
+    });
+    return rows;
+  };
+
+  // 1. 1-key kDict GROUP BY: cross-tile reuse + second dict with duplicate
+  //    entries, >7B arena strings, NULLs, and selection vector.
+  {
+    const Schema in_sc("g1_in", {Column("k", ValueType::kVarChar),
+                                 Column("v", ValueType::kInt64)});
+    const Schema out_sc("g1_out", {Column("k", ValueType::kVarChar),
+                                   Column("cnt", ValueType::kInt64),
+                                   Column("s", ValueType::kInt64)});
+    auto cnt_e = AggregateExpressionExp(AggregationType::kCount, nullptr);
+    auto sum_e =
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"));
+    std::vector<const AggregateExpression*> aggs{
+        &cnt_e->AsAggregateExpression(), &sum_e->AsAggregateExpression()};
+
+    OocGroupAggSink sink(in_sc, {ColumnValueExp("k")}, aggs, out_sc);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+    TileArena a1(nullptr, TileArenaBilling::kExternallyAccounted);
+    const std::vector<std::string> d1{"alpha", "long_arena_string_key_1", "z"};
+    const uint64_t did1 = NextTileDictId();
+    TileView t1;
+    t1.SetColumns(6, {make_dict_col(a1, d1, {0, 1, -1, 0, 2, 1}, did1, 1),
+                      make_i64_col(a1, {10, 20, 30, 40, 50, 60})});
+    TileView t2;
+    t2.SetColumns(4, {make_dict_col(a1, d1, {1, 0, -1, 0}, did1, 1),
+                      make_i64_col(a1, {7, 8, 9, 10})});
+    // Different dict with duplicate entries ("alpha" at 0 and 2) + selection.
+    const std::vector<std::string> d2{"alpha", "long_arena_string_key_1",
+                                      "alpha", "fresh_key_extra_long"};
+    const uint64_t did2 = NextTileDictId();
+    TileView t3;
+    t3.SetColumns(5, {make_dict_col(a1, d2, {2, 3, 0, 1, -1}, did2, 1),
+                      make_i64_col(a1, {100, 200, 300, 400, 500})});
+    std::array<uint32_t, 4> sel{0, 1, 2, 4};  // skips row 3 (code 1, v=400)
+    t3.SetSelection(sel.data(), static_cast<uint32_t>(sel.size()));
+
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, t1));
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, t2));
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, t3));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    std::vector<Row> got;
+    DataChunk batch;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &batch, 64));
+      if (!more) break;
+      for (size_t r = 0; r < batch.Size(); ++r) got.push_back(batch.RowAt(r));
+    }
+    std::ostringstream exp;
+    sink.DumpExplain(exp, 0);
+
+    EXPECT_NE(exp.str().find("dict_groupby_rows=14"), std::string::npos)
+        << exp.str();
+    const std::vector<Row> expected{
+        Row({Value(), Value(int64_t{3}), Value(int64_t{539})}),
+        Row({Value(std::string("alpha")), Value(int64_t{6}),
+             Value(int64_t{468})}),
+        Row({Value(std::string("fresh_key_extra_long")), Value(int64_t{1}),
+             Value(int64_t{200})}),
+        Row({Value(std::string("long_arena_string_key_1")), Value(int64_t{3}),
+             Value(int64_t{87})}),
+        Row({Value(std::string("z")), Value(int64_t{1}), Value(int64_t{50})}),
+    };
+    EXPECT_EQ(sort_rows(got), sort_rows(expected));
+  }
+
+  // 2. 2-key kDict GROUP BY (TPC-H Q1 shape) + NULLs + cross-tile reuse.
+  {
+    const Schema in_sc("g2_in", {Column("flag", ValueType::kVarChar),
+                                 Column("st", ValueType::kVarChar),
+                                 Column("v", ValueType::kInt64)});
+    const Schema out_sc(
+        "g2_out",
+        {Column("flag", ValueType::kVarChar), Column("st", ValueType::kVarChar),
+         Column("cnt", ValueType::kInt64), Column("s", ValueType::kInt64)});
+    auto cnt_e = AggregateExpressionExp(AggregationType::kCount, nullptr);
+    auto sum_e =
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"));
+    std::vector<const AggregateExpression*> aggs{
+        &cnt_e->AsAggregateExpression(), &sum_e->AsAggregateExpression()};
+
+    OocGroupAggSink sink(in_sc, {ColumnValueExp("flag"), ColumnValueExp("st")},
+                         aggs, out_sc);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+    TileArena a(nullptr, TileArenaBilling::kExternallyAccounted);
+    const std::vector<std::string> df{"A", "N", "R"};
+    const std::vector<std::string> ds{"F", "O"};
+    const uint64_t df_id = NextTileDictId();
+    const uint64_t ds_id = NextTileDictId();
+    TileView t1;
+    t1.SetColumns(6, {make_dict_col(a, df, {0, 1, 1, -1, 2, 0}, df_id, 1),
+                      make_dict_col(a, ds, {0, 1, 0, 1, 0, -1}, ds_id, 1),
+                      make_i64_col(a, {1, 2, 3, 4, 5, 6})});
+    TileView t2;
+    t2.SetColumns(3, {make_dict_col(a, df, {0, -1, 1}, df_id, 1),
+                      make_dict_col(a, ds, {0, 1, 1}, ds_id, 1),
+                      make_i64_col(a, {10, 20, 30})});
+
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, t1));
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, t2));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    std::vector<Row> got;
+    DataChunk batch;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &batch, 64));
+      if (!more) break;
+      for (size_t r = 0; r < batch.Size(); ++r) got.push_back(batch.RowAt(r));
+    }
+    std::ostringstream exp;
+    sink.DumpExplain(exp, 0);
+
+    EXPECT_NE(exp.str().find("dict_groupby_rows=9"), std::string::npos)
+        << exp.str();
+    const std::vector<Row> expected{
+        Row({Value(), Value(std::string("O")), Value(int64_t{2}),
+             Value(int64_t{24})}),
+        Row({Value(std::string("A")), Value(), Value(int64_t{1}),
+             Value(int64_t{6})}),
+        Row({Value(std::string("A")), Value(std::string("F")),
+             Value(int64_t{2}), Value(int64_t{11})}),
+        Row({Value(std::string("N")), Value(std::string("F")),
+             Value(int64_t{1}), Value(int64_t{3})}),
+        Row({Value(std::string("N")), Value(std::string("O")),
+             Value(int64_t{2}), Value(int64_t{32})}),
+        Row({Value(std::string("R")), Value(std::string("F")),
+             Value(int64_t{1}), Value(int64_t{5})}),
+    };
+    EXPECT_EQ(sort_rows(got), sort_rows(expected));
+  }
+
+  // 3. Corrupt out-of-range dict code fails closed with kCorrupt.
+  {
+    const Schema in_sc("g_bad_in", {Column("k", ValueType::kVarChar),
+                                    Column("v", ValueType::kInt64)});
+    const Schema out_sc("g_bad_out", {Column("k", ValueType::kVarChar),
+                                      Column("cnt", ValueType::kInt64)});
+    auto cnt_e = AggregateExpressionExp(AggregationType::kCount, nullptr);
+    std::vector<const AggregateExpression*> aggs{
+        &cnt_e->AsAggregateExpression()};
+
+    OocGroupAggSink sink(in_sc, {ColumnValueExp("k")}, aggs, out_sc);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+    TileArena a(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView bad;
+    bad.SetColumns(
+        2, {make_dict_col(a, {"ok0", "ok1"}, {0, 99}, NextTileDictId(), 1),
+            make_i64_col(a, {1, 2})});
+
+    const Status st = sink.ConsumeTile(&ctx, 0, bad);
+
+    EXPECT_EQ(st.GetCode(), StatusCode::kCorrupt);
+  }
+
+  // 4. Forced mid-tile spill invalidates dict cache and stays exact.
+  {
+    const Schema in_sc("g_sp_in", {Column("k", ValueType::kVarChar),
+                                   Column("v", ValueType::kInt64)});
+    const Schema out_sc("g_sp_out", {Column("k", ValueType::kVarChar),
+                                     Column("cnt", ValueType::kInt64),
+                                     Column("s", ValueType::kInt64)});
+    auto cnt_e = AggregateExpressionExp(AggregationType::kCount, nullptr);
+    auto sum_e =
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"));
+    std::vector<const AggregateExpression*> aggs{
+        &cnt_e->AsAggregateExpression(), &sum_e->AsAggregateExpression()};
+
+    const ScopeExit reset_knobs(
+        []() noexcept { ProcessMemoryBudget::Global().ResetTestKnobs(); });
+    ProcessMemoryBudget::Global().SetTestOpMemoryBytes(size_t{4} << 10);
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+
+    OocGroupAggSink sink(in_sc, {ColumnValueExp("k")}, aggs, out_sc);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+
+    TileArena a(nullptr, TileArenaBilling::kExternallyAccounted);
+    std::vector<std::string> dict;
+    dict.reserve(40);
+    for (int i = 0; i < 40; ++i) {
+      dict.push_back("spill_dict_key_padding_" + std::to_string(i));
+    }
+    std::vector<int> codes;
+    std::vector<int64_t> vals;
+    for (int r = 0; r < 200; ++r) {
+      codes.push_back(r % 40);
+      vals.push_back(r + 1);
+    }
+    TileView tile;
+    tile.SetColumns(200, {make_dict_col(a, dict, codes, NextTileDictId(), 1),
+                          make_i64_col(a, vals)});
+
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    std::vector<Row> got;
+    DataChunk batch;
+    while (true) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &batch, 64));
+      if (!more) break;
+      for (size_t r = 0; r < batch.Size(); ++r) got.push_back(batch.RowAt(r));
+    }
+
+    EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+    ASSERT_EQ(got.size(), 40U);
+    int64_t total_cnt = 0;
+    int64_t total_sum = 0;
+    for (const Row& r : got) {
+      EXPECT_EQ(r[1], Value(int64_t{5}));
+      total_cnt += r[1].value.int_value;
+      total_sum += r[2].value.int_value;
+    }
+    EXPECT_EQ(total_cnt, 200);
+    EXPECT_EQ(total_sum, 20100);
+  }
+
+  // 5. Real-SQL E2E over TLCS/LSTableStore: 1-key and 2-key (Q1-shape) GROUP BY
+  //    fire dict_groupby_rows=, and und:ci collation still folds accurately.
+  {
+    const std::string db_name = "c11_dict_gb_sql_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    const ScopeExit cleanup([&] {
+      if (db != nullptr) db->DeleteAll();
+    });
+    auto exec_sql = [&](TransactionContext& tx,
+                        const std::string& sql) -> StatusOr<std::vector<Row>> {
+      ASSIGN_OR_RETURN(QueryResult, res, SqlEngine(*db).Execute(tx, sql));
+      std::vector<Row> rows = res.Collect();
+      RETURN_IF_FAIL(res.GetStatus());
+      return rows;
+    };
+    {
+      TransactionContext tx = db->BeginContext();
+      Column ci_col("ci_tag", ValueType::kVarChar);
+      ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+      const Schema sc("c11_lines", {Column("flag", ValueType::kVarChar),
+                                    Column("status", ValueType::kVarChar),
+                                    ci_col, Column("amt", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, sc));
+      static constexpr std::array<const char*, 3> kFlags{"A", "N", "R"};
+      static constexpr std::array<const char*, 2> kStatuses{"F", "O"};
+      static constexpr std::array<const char*, 4> kCiTags{"Red", "RED", "blue",
+                                                          "BLUE"};
+      for (int i = 0; i < 600; ++i) {
+        Value f = (i % 50 == 0) ? Value() : Value(std::string(kFlags[i % 3]));
+        Value s =
+            (i % 75 == 0) ? Value() : Value(std::string(kStatuses[i % 2]));
+        Value ci = Value(std::string(kCiTags[i % 4]));
+        ASSERT_SUCCESS(
+            tbl.Insert(tx.txn_, Row({std::move(f), std::move(s), std::move(ci),
+                                     Value(int64_t{i + 1})}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+
+    const std::string q1 =
+        "SELECT flag, COUNT(*), SUM(amt) FROM c11_lines GROUP BY flag;";
+    const std::string q2 =
+        "SELECT flag, status, COUNT(*), SUM(amt) FROM c11_lines "
+        "GROUP BY flag, status;";
+    const std::string q_ci =
+        "SELECT LOWER(ci_tag), COUNT(*), SUM(amt) FROM c11_lines "
+        "GROUP BY ci_tag;";
+    std::vector<Row> heap1;
+    std::vector<Row> heap2;
+    std::vector<Row> heap_ci;
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r1, exec_sql(tx, q1));
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r2, exec_sql(tx, q2));
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rci, exec_sql(tx, q_ci));
+      heap1 = std::move(r1);
+      heap2 = std::move(r2);
+      heap_ci = std::move(rci);
+      ASSERT_SUCCESS(tx.Abort());
+    }
+    {
+      TransactionContext c = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(c, "c11_lines"));
+      ASSERT_SUCCESS(c.PreCommit());
+    }
+    db.reset();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(db_name));
+    db = std::move(reopened);
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r1, exec_sql(tx, q1));
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r2, exec_sql(tx, q2));
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, rci, exec_sql(tx, q_ci));
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, e1,
+                            exec_sql(tx, "EXPLAIN ANALYZE " + q1));
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, e2,
+                            exec_sql(tx, "EXPLAIN ANALYZE " + q2));
+      ASSERT_SUCCESS(tx.Abort());
+
+      EXPECT_EQ(sort_rows(r1), sort_rows(heap1));
+      EXPECT_EQ(sort_rows(r2), sort_rows(heap2));
+      EXPECT_EQ(sort_rows(rci), sort_rows(heap_ci));
+      ASSERT_EQ(rci.size(), 2U);
+      auto join_plan = [](const std::vector<Row>& rows) {
+        std::string plan;
+        for (const Row& r : rows) {
+          if (r.Count() > 0 && r[0].type == ValueType::kVarChar) {
+            plan += r[0].value.varchar_value;
+            plan += "\n";
+          }
+        }
+        return plan;
+      };
+      const std::string p1 = join_plan(e1);
+      const std::string p2 = join_plan(e2);
+      EXPECT_NE(p1.find("dict_groupby_rows="), std::string::npos) << p1;
+      EXPECT_NE(p2.find("dict_groupby_rows="), std::string::npos) << p2;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

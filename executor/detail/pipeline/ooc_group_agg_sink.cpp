@@ -4433,6 +4433,18 @@ struct OocGroupAggSink::CompactState {
     dense_span = 0;
     dense_null_gid = kEmptyBucket;
     has_varchar_key = false;
+    dict1_id = 0;
+    dict1_gen = 0;
+    dict1_size = 0;
+    dict1_valid = false;
+    dict2_id0 = 0;
+    dict2_gen0 = 0;
+    dict2_size0 = 0;
+    dict2_id1 = 0;
+    dict2_gen1 = 0;
+    dict2_size1 = 0;
+    dict2_valid = false;
+    std::vector<uint32_t>().swap(dict2_pair_to_gid);
     std::vector<uint32_t>().swap(dense_gids);
     std::vector<int64_t>().swap(keys);
     std::vector<uint16_t>().swap(key_nulls);
@@ -6283,6 +6295,22 @@ struct OocGroupAggSink::CompactState {
   std::vector<ValueType> key_types;
   std::vector<ValueType> agg_expected_types;
   std::vector<size_t> initialized_sums;
+  // C11: direct dictionary-code -> gid lookup tables for 1-key and 2-key
+  // uncollated kDict GROUP BY. Invalidated on Reset()/FlushCompactInto.
+  static constexpr uint32_t kMaxDictPairSlots = 2048;
+  uint64_t dict1_id{0};
+  uint64_t dict1_gen{0};
+  uint32_t dict1_size{0};
+  bool dict1_valid{false};
+  std::array<uint32_t, 257> dict1_code_to_gid{};
+  uint64_t dict2_id0{0};
+  uint64_t dict2_gen0{0};
+  uint32_t dict2_size0{0};
+  uint64_t dict2_id1{0};
+  uint64_t dict2_gen1{0};
+  uint32_t dict2_size1{0};
+  bool dict2_valid{false};
+  std::vector<uint32_t> dict2_pair_to_gid;
 };
 
 // --- OocGroupAggSink ---
@@ -7354,6 +7382,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   group_join_active_ = false;
   group_join_fast_rows_ = 0;
   group_join_groups_emitted_ = 0;
+  dict_groupby_rows_ = 0;
   compact_merge_width_ = 0;
   folded_rows_ = represented_rows_ = representative_rows_ = 0;
   affine_sum_batches_ = 0;
@@ -7546,6 +7575,7 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
     cond_agg_batches_ += workers_[wi]->cond_agg_batches_;
     surrogate_fast_rows_ += workers_[wi]->surrogate_fast_rows_;
     surrogate_groups_created_ += workers_[wi]->surrogate_groups_created_;
+    dict_groupby_rows_ += workers_[wi]->dict_groupby_rows_;
     group_join_fast_rows_ += workers_[wi]->group_join_fast_rows_;
     workers_[wi]->ReleaseSurrogateState();
     if (workers_[wi]->partition_.Partitioned()) {
@@ -8741,6 +8771,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   std::array<const std::vector<std::string>*, CompactState::kMaxCompactKeys>
       key_dict_entries{};
   std::array<uint32_t, CompactState::kMaxCompactKeys> key_dict_sizes{};
+  std::array<uint64_t, CompactState::kMaxCompactKeys> key_dict_ids{};
+  std::array<uint64_t, CompactState::kMaxCompactKeys> key_dict_gens{};
   // Populated lazily per dict-encoded VARCHAR key below to avoid a 32 KiB
   // per-batch zero-initialization on non-dictionary GROUP BY batches.
   std::array<std::array<int64_t, 256>, CompactState::kMaxCompactKeys>
@@ -8830,14 +8862,17 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       } else if (is_uncollated_varchar &&
                  col.phys_type.kind == PhysTypeKind::kSlice16) {
         if (col.encoding == TileEncoding::kDict &&
-            col.meta.dict.code_bytes == 1) {
+            col.meta.dict.code_bytes == 1 && col.meta.dict.values != nullptr &&
+            col.data != nullptr && col.meta.dict.dict_size > 0 &&
+            col.meta.dict.dict_size <= 256U) {
           const auto* dvals =
               static_cast<const StringSlice*>(col.meta.dict.values);
-          const uint32_t dsz =
-              std::min<uint32_t>(col.meta.dict.dict_size, 256U);
+          const uint32_t dsz = col.meta.dict.dict_size;
           key_dict_codes[k] = col.As<uint8_t>();
           key_dict_slices[k] = dvals;
           key_dict_sizes[k] = dsz;
+          key_dict_ids[k] = col.meta.dict.dict_id;
+          key_dict_gens[k] = col.meta.dict.gen;
           key_dict_packed[k].fill(0);
           bool all_in = true;
           for (uint32_t c = 0; c < dsz; ++c) {
@@ -10342,6 +10377,159 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         surrogate_slot_to_gid_[id] = compact_gids_[idx];
       }
       tile_start = idx;
+    }
+  }
+  // C11 (DictGroupBy): map 1-key or small 2-key uncollated kDict VARCHAR codes
+  // directly to CompactState group IDs via an O(1) per-dictionary lookup table,
+  // avoiding per-row string packing/hashing/probing while routing unseen codes
+  // through insert_missing_key so duplicate entries, cross-block dicts, and
+  // mid-tile spills preserve exact canonical group identity.
+  if (tile_start == 0 && !group_limit_stop && multiplicities.empty()) {
+    if (ng == 1 && key_dict_codes[0] != nullptr && !key_all_null[0] &&
+        key_dict_sizes[0] > 0 && key_dict_sizes[0] <= 256U) {
+      const uint64_t did = key_dict_ids[0];
+      const uint64_t dgen = key_dict_gens[0];
+      const uint32_t dsz = key_dict_sizes[0];
+      const bool cross_tile_hit = compact_->dict1_valid && did != 0 &&
+                                  dgen != 0 && compact_->dict1_id == did &&
+                                  compact_->dict1_gen == dgen &&
+                                  compact_->dict1_size == dsz;
+      if (!cross_tile_hit) {
+        compact_->dict1_code_to_gid.fill(CompactState::kEmptyBucket);
+        compact_->dict1_id = did;
+        compact_->dict1_gen = dgen;
+        compact_->dict1_size = dsz;
+        compact_->dict1_valid = (did != 0 && dgen != 0);
+      }
+      const uint8_t* codes = key_dict_codes[0];
+      const bool has_nulls = key_has_nulls[0];
+      uint32_t* code_map = compact_->dict1_code_to_gid.data();
+      size_t idx = 0;
+      for (; idx < active_rows; ++idx) {
+        if ((idx & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        const size_t phys_r = rows[idx];
+        uint32_t slot = 256U;
+        if (!has_nulls || !key_is_null(0, phys_r)) {
+          const uint32_t c = codes[phys_r];
+          if (c >= dsz) {
+            return Status::kCorrupt;
+          }
+          slot = c;
+        }
+        const uint32_t gid = code_map[slot];
+        if (gid != CompactState::kEmptyBucket) {
+          compact_gids_[idx] = gid;
+          continue;
+        }
+        uint16_t null_mask = 0;
+        size_t extra_str_bytes = 0;
+        load_key(phys_r, &null_mask, &extra_str_bytes);
+        bool flushed = false;
+        bool inserted = false;
+        RETURN_IF_FAIL(insert_missing_key(idx, null_mask, extra_str_bytes,
+                                          &flushed, &inserted));
+        if (flushed) {
+          ++idx;
+          break;
+        }
+        code_map[slot] = compact_gids_[idx];
+      }
+      dict_groupby_rows_ += idx;
+      tile_start = idx;
+    } else if (ng == 2 && key_dict_codes[0] != nullptr &&
+               key_dict_codes[1] != nullptr && !key_all_null[0] &&
+               !key_all_null[1] && key_dict_sizes[0] > 0 &&
+               key_dict_sizes[1] > 0 &&
+               (static_cast<size_t>(key_dict_sizes[0]) + 1) *
+                       (static_cast<size_t>(key_dict_sizes[1]) + 1) <=
+                   CompactState::kMaxDictPairSlots) {
+      const uint64_t did0 = key_dict_ids[0];
+      const uint64_t dgen0 = key_dict_gens[0];
+      const uint32_t dsz0 = key_dict_sizes[0];
+      const uint64_t did1 = key_dict_ids[1];
+      const uint64_t dgen1 = key_dict_gens[1];
+      const uint32_t dsz1 = key_dict_sizes[1];
+      const uint32_t stride = dsz1 + 1;
+      const size_t table_size = static_cast<size_t>(dsz0 + 1) * stride;
+      const bool cross_tile_hit =
+          compact_->dict2_valid && did0 != 0 && dgen0 != 0 && did1 != 0 &&
+          dgen1 != 0 && compact_->dict2_id0 == did0 &&
+          compact_->dict2_gen0 == dgen0 && compact_->dict2_size0 == dsz0 &&
+          compact_->dict2_id1 == did1 && compact_->dict2_gen1 == dgen1 &&
+          compact_->dict2_size1 == dsz1 &&
+          compact_->dict2_pair_to_gid.size() == table_size;
+      bool pair_ready = cross_tile_hit;
+      if (!cross_tile_hit) {
+        const Status alloc_st = RunAllocSafe([&]() {
+          compact_->dict2_pair_to_gid.assign(table_size,
+                                             CompactState::kEmptyBucket);
+        });
+        if (alloc_st.ok()) {
+          compact_->dict2_id0 = did0;
+          compact_->dict2_gen0 = dgen0;
+          compact_->dict2_size0 = dsz0;
+          compact_->dict2_id1 = did1;
+          compact_->dict2_gen1 = dgen1;
+          compact_->dict2_size1 = dsz1;
+          compact_->dict2_valid =
+              (did0 != 0 && dgen0 != 0 && did1 != 0 && dgen1 != 0);
+          pair_ready = true;
+        } else {
+          compact_->dict2_valid = false;
+        }
+      }
+      if (pair_ready) {
+        const uint8_t* codes0 = key_dict_codes[0];
+        const uint8_t* codes1 = key_dict_codes[1];
+        const bool has_nulls0 = key_has_nulls[0];
+        const bool has_nulls1 = key_has_nulls[1];
+        uint32_t* pair_map = compact_->dict2_pair_to_gid.data();
+        size_t idx = 0;
+        for (; idx < active_rows; ++idx) {
+          if ((idx & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckOocCancel(ctx));
+          }
+          const size_t phys_r = rows[idx];
+          uint32_t s0 = dsz0;
+          if (!has_nulls0 || !key_is_null(0, phys_r)) {
+            const uint32_t c0 = codes0[phys_r];
+            if (c0 >= dsz0) {
+              return Status::kCorrupt;
+            }
+            s0 = c0;
+          }
+          uint32_t s1 = dsz1;
+          if (!has_nulls1 || !key_is_null(1, phys_r)) {
+            const uint32_t c1 = codes1[phys_r];
+            if (c1 >= dsz1) {
+              return Status::kCorrupt;
+            }
+            s1 = c1;
+          }
+          const size_t slot = static_cast<size_t>(s0) * stride + s1;
+          const uint32_t gid = pair_map[slot];
+          if (gid != CompactState::kEmptyBucket) {
+            compact_gids_[idx] = gid;
+            continue;
+          }
+          uint16_t null_mask = 0;
+          size_t extra_str_bytes = 0;
+          load_key(phys_r, &null_mask, &extra_str_bytes);
+          bool flushed = false;
+          bool inserted = false;
+          RETURN_IF_FAIL(insert_missing_key(idx, null_mask, extra_str_bytes,
+                                            &flushed, &inserted));
+          if (flushed) {
+            ++idx;
+            break;
+          }
+          pair_map[slot] = compact_gids_[idx];
+        }
+        dict_groupby_rows_ += idx;
+        tile_start = idx;
+      }
     }
   }
   while (tile_start < active_rows) {
@@ -13434,6 +13622,8 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     if (surrogate_fast_rows_ > 0)
       out << " [surrogate_dim_rows=" << surrogate_fast_rows_
           << " surrogate_dim_groups=" << surrogate_groups_created_ << "]";
+    if (dict_groupby_rows_ > 0)
+      out << " [dict_groupby_rows=" << dict_groupby_rows_ << "]";
     if (group_join_fast_rows_ > 0)
       out << " [group_join_rows=" << group_join_fast_rows_
           << " group_join_groups=" << group_join_groups_emitted_ << "]";

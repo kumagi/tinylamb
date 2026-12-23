@@ -723,6 +723,7 @@ class OocGroupAggSink final : public PipelineSink {
   bool surrogate_active_{false};
   uint64_t surrogate_fast_rows_{0};
   size_t surrogate_groups_created_{0};
+  uint64_t dict_groupby_rows_{0};
   std::shared_ptr<OocHashJoinContext> group_join_ctx_;
   std::shared_ptr<OocAdaptiveHashProbeSource> group_join_probe_src_;
   size_t group_join_worker_id_{0};
