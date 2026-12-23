@@ -369,6 +369,8 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   void ResetForTest(size_t limit_bytes, size_t storage_limit_bytes = 0,
                     size_t columnar_limit_bytes = 0,
                     bool check_rss_pressure = false) noexcept;
+  template <class T>
+  void ResetForTest(size_t, size_t, size_t, T) = delete;
   void ApplyConfigForTest(const PoolBudgetConfig& cfg,
                           bool check_rss_pressure = false) noexcept;
 
