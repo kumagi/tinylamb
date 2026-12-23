@@ -5614,7 +5614,7 @@ TEST_F(SqlEngineExtraTest,
   const std::vector<Row> wide_rows = RunSql(engine_.get(), &ctx, wide_sql);
   EXPECT_NE(wide_plan.find("cte_inline_consumer"), std::string::npos)
       << wide_plan;
-  EXPECT_NE(wide_plan.find("IndexScan est_rows=1"), std::string::npos)
+  EXPECT_NE(wide_plan.find("IndexOnlyScan est_rows=1"), std::string::npos)
       << wide_plan;
   EXPECT_NE(wide_plan.find("filter_redundant"), std::string::npos) << wide_plan;
   ASSERT_EQ(wide_rows.size(), 1U);
