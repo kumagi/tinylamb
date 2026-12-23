@@ -305,6 +305,7 @@ class Memo {
   // SearchEngine::best_ / group_card_ cleanup. Returns the surviving root.
   GroupId MergeGroups(GroupId keep, GroupId drop);
   [[nodiscard]] bool IsMergedAway(GroupId group) const noexcept;
+  bool RegisterBaseRelation(const std::string& name);
   bool RegisterAuxRelation(const std::string& name);
   // Registers an auxiliary relation alias (e.g. a D-Join cloned scan
   // `$djoin_*`) backed by `source_rel`, cloning schema/unique-key/row metadata
@@ -521,7 +522,8 @@ class Memo {
       const std::vector<join_order::CdcEdge>* cdc_edges = nullptr,
       const join_order::RelHyperGraph* prebuilt_graph = nullptr,
       join_order::EmitPairFn emit_pair_fn = {},
-      const std::vector<double>* leaf_payload_bytes = nullptr) const;
+      const std::vector<double>* leaf_payload_bytes = nullptr,
+      const std::vector<std::vector<std::string>>* leaf_rels = nullptr) const;
 
   [[nodiscard]] std::vector<Expression> ConjunctsWithin(
       const plan_ir::RelBitSet& rel_bits) const {

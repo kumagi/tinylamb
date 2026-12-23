@@ -3220,6 +3220,20 @@ GroupId Memo::EnsureJoinGroup(GroupId left, GroupId right) {
   }
   return FindGroupCompress(id);
 }
+bool Memo::RegisterBaseRelation(const std::string& name) {
+  if (name.empty()) {
+    return false;
+  }
+  if (const auto it = relation_index_.find(name); it != relation_index_.end()) {
+    aux_relation_bits_.Reset(it->second);
+    EnsureTableOccurrence(name);
+    return true;
+  }
+  const size_t idx = relation_index_.size();
+  relation_index_.emplace(name, idx);
+  EnsureTableOccurrence(name);
+  return true;
+}
 bool Memo::RegisterAuxRelation(const std::string& name) {
   if (relation_index_.contains(name)) {
     return true;
@@ -4330,7 +4344,8 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
     const std::vector<join_order::CdcEdge>* cdc_edges,
     const join_order::RelHyperGraph* prebuilt_graph,
     join_order::EmitPairFn emit_pair_fn,
-    const std::vector<double>* leaf_payload_bytes) const {
+    const std::vector<double>* leaf_payload_bytes,
+    const std::vector<StrVec>* leaf_rels) const {
   std::optional<join_order::RelHyperGraph> owned_hg;
   if (prebuilt_graph == nullptr) {
     owned_hg = BuildRelHyperGraph(rels, cdc_edges);
@@ -4341,46 +4356,66 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
   opts.max_pairs = max_pairs;
   opts.max_visits = join_order::RelDpHypSolver::DefaultMaxVisits(max_pairs);
   opts.emit_pair_fn = std::move(emit_pair_fn);
-  if (leaf_payload_bytes == nullptr && rels.size() == hg.num_relations) {
-    if (const auto& cb = JoinCardinalityCallback()) {
-      std::vector<size_t> local_to_global;
-      local_to_global.reserve(rels.size());
-      bool all_mapped = true;
-      for (const std::string& r : rels) {
-        const auto it = relation_index_.find(r);
-        if (it == relation_index_.end()) {
+  if (const auto& cb = JoinCardinalityCallback()) {
+    std::vector<size_t> local_to_global;
+    plan_ir::RelBitSet seen_global;
+    bool all_mapped = false;
+    if (leaf_rels != nullptr && leaf_rels->size() == hg.num_relations) {
+      local_to_global.reserve(leaf_rels->size());
+      all_mapped = true;
+      for (const StrVec& lrs : *leaf_rels) {
+        if (lrs.size() != 1) {
           all_mapped = false;
           break;
         }
+        const auto it = relation_index_.find(lrs[0]);
+        if (it == relation_index_.end() || seen_global.Test(it->second)) {
+          all_mapped = false;
+          break;
+        }
+        seen_global.Set(it->second);
         local_to_global.push_back(it->second);
       }
-      if (all_mapped) {
-        opts.cardinality_fn =
-            [cb, map = std::move(local_to_global)](
-                const join_order::JoinCardinalityInput& in) -> double {
-          plan_ir::RelBitSet gl;
-          plan_ir::RelBitSet gr;
-          in.lhs_rels.ForEachBit([&](size_t b) {
-            if (b < map.size()) {
-              gl.Set(map[b]);
-            }
-          });
-          in.rhs_rels.ForEachBit([&](size_t b) {
-            if (b < map.size()) {
-              gr.Set(map[b]);
-            }
-          });
-          return cb(join_order::JoinCardinalityInput{
-              .lhs_rels = gl,
-              .rhs_rels = gr,
-              .lhs_rows = in.lhs_rows,
-              .rhs_rows = in.rhs_rows,
-              .kind = in.kind,
-              .combined_selectivity = in.combined_selectivity,
-              .edge_indices = in.edge_indices,
-          });
-        };
+    } else if (leaf_payload_bytes == nullptr &&
+               rels.size() == hg.num_relations) {
+      local_to_global.reserve(rels.size());
+      all_mapped = true;
+      for (const std::string& r : rels) {
+        const auto it = relation_index_.find(r);
+        if (it == relation_index_.end() || seen_global.Test(it->second)) {
+          all_mapped = false;
+          break;
+        }
+        seen_global.Set(it->second);
+        local_to_global.push_back(it->second);
       }
+    }
+    if (all_mapped) {
+      opts.cardinality_fn =
+          [cb, map = std::move(local_to_global)](
+              const join_order::JoinCardinalityInput& in) -> double {
+        plan_ir::RelBitSet gl;
+        plan_ir::RelBitSet gr;
+        in.lhs_rels.ForEachBit([&](size_t b) {
+          if (b < map.size()) {
+            gl.Set(map[b]);
+          }
+        });
+        in.rhs_rels.ForEachBit([&](size_t b) {
+          if (b < map.size()) {
+            gr.Set(map[b]);
+          }
+        });
+        return cb(join_order::JoinCardinalityInput{
+            .lhs_rels = gl,
+            .rhs_rels = gr,
+            .lhs_rows = in.lhs_rows,
+            .rhs_rows = in.rhs_rows,
+            .kind = in.kind,
+            .combined_selectivity = in.combined_selectivity,
+            .edge_indices = in.edge_indices,
+        });
+      };
     }
   }
   std::vector<double> rel_payload_bytes;
@@ -4975,8 +5010,9 @@ void SolveAndEmitDphypCuts(
     };
   }
 
-  const join_order::RelDpHypResult res = m.SolveJoinOrder(
-      rels, max_pairs, cdc_edges, &hg, std::move(emit_fn), leaf_payload_bytes);
+  const join_order::RelDpHypResult res =
+      m.SolveJoinOrder(rels, max_pairs, cdc_edges, &hg, std::move(emit_fn),
+                       leaf_payload_bytes, leaf_rels);
   if (res.truncated || res.deadline_exceeded) {
     m.MarkJoinEnumerationDegraded();
   }
@@ -5117,7 +5153,7 @@ void EnumerateMixedJoinGroup(Memo& m, GroupId g, const LE& e) {
   auto blk = ExtractCdcJoinBlock(m, g, &e, /*forced_single_rels=*/nullptr,
                                  /*allow_opaque_leaves=*/true);
   if (!blk.has_value() || !blk->root || blk->leaf_groups.size() < 3 ||
-      !blk->has_non_inner || !blk->has_any_pred) {
+      (!blk->has_non_inner && gg.tag.empty()) || !blk->has_any_pred) {
     return;
   }
   const auto cdc_edges =

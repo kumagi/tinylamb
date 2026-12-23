@@ -5,13 +5,19 @@
 
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "common/status_or.hpp"
 #include "executor/detail/ce_feedback.hpp"
 #include "expression/rewrite.hpp"
 #include "plan/cascades.hpp"
+#include "plan/normalize/logical_tree.hpp"
+#include "plan/query_data.hpp"
+#include "type/column.hpp"
+#include "type/schema.hpp"
 
 namespace tinylamb {
 class ExecutorBase;
@@ -67,9 +73,52 @@ struct GroupingTailSpec {
   bool distinct{false};
 };
 
+// Single-Memo logical query entrypoint consumed by Optimizer::OptimizeLogical.
+// Accepts an arbitrary nested normalize::LogicalTree directly (e.g.
+// kWindow -> kSelection(having) -> kAggregation, kSetOp, kApply, kSample,
+// kRecursiveCte, kValues, kDerivedPlan) without applying QueryData's legacy
+// fixed operator ordering.
+struct LogicalQuery {
+  normalize::LogicalTree tree{};
+  // Optional pre-populated ColumnRegistry merged into Memo::MutableColumns().
+  plan_ir::ColumnRegistry columns{};
+  // Base-table occurrences as (relation_alias, physical_table_name).
+  std::vector<std::pair<std::string, std::string>> base_tables{};
+  // External derived boundaries (VECTOR_SEARCH, MERGE, cloud/flock, or
+  // temporary CTE bridges) keyed by relation alias.
+  std::unordered_map<std::string, Plan> derived_plans{};
+  // Recursive CTE leaves keyed by relation alias.
+  std::unordered_map<std::string, RecursiveCteRef> recursive_ctes{};
+  // Table sample specs keyed by relation alias.
+  std::unordered_map<std::string, TableSampleSpec> samples{};
+  // Auxiliary relation schemas (VALUES / synthetic / CTE) keyed by alias.
+  std::unordered_map<std::string, Schema> aux_relations{};
+  // Root physical requirements (ordering, ordering_required, limit_hint,
+  // access_method, require_row_position, wait_for_write_intent).
+  cascades::PhysicalProperties root_required{};
+  // Allow ImportLogicalTreeIntoMemo to strengthen single-use base scan groups
+  // with newly pushed scan_filter conjuncts.
+  bool allow_strengthen_base_scans{true};
+};
+
+struct LogicalOptimizeResult {
+  Plan plan{};
+  bool depends_on_snapshot_proof{false};
+  bool depends_on_clustered_order{false};
+  bool order_is_measured{false};
+  bool search_incomplete{false};
+  // Sorted, deduplicated physical table names touched across base_tables.
+  std::vector<std::string> physical_tables_touched{};
+  PlanExplainInfo explain_info{};
+};
+
 class Optimizer {
  public:
   explicit Optimizer() = default;
+
+  static StatusOr<LogicalOptimizeResult> OptimizeLogical(
+      LogicalQuery query, TransactionContext& ctx,
+      const OptimizerOptions& opts = OptimizerOptions::Default());
 
   static StatusOr<Plan> Optimize(const QueryData& query,
                                  TransactionContext& ctx);

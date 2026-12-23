@@ -42,6 +42,7 @@
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/normalize/pass_manager.hpp"
 #include "plan/normalize/rbo_passes.hpp"
+#include "plan/output_statistics.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/query_data.hpp"
@@ -4827,7 +4828,816 @@ Schema BuildOptimizerInputSchema(const QueryData& cur, const Tables& tables,
   *trust_not_null_out = trust_nn;
   return base_sc + lifted_sc;
 }
+void PopulateTableCatalogMetadata(
+    const Tables& tables, std::unordered_map<Str, Schema>* schemas,
+    std::unordered_map<Str, std::vector<std::vector<Str>>>* unique_keys,
+    std::unordered_map<Str, std::vector<TableForeignKey>>* foreign_keys) {
+  for (const auto& [rel, tbl] : tables) {
+    if (tbl == nullptr) {
+      continue;
+    }
+    const Schema& tsc = tbl->GetSchema();
+    schemas->emplace(rel, tsc);
+    if (!tbl->EnforcedForeignKeys().empty()) {
+      foreign_keys->emplace(rel, tbl->EnforcedForeignKeys());
+    }
+    std::vector<std::vector<Str>> ukeys;
+    for (size_t ii = 0; ii < tbl->IndexCount(); ++ii) {
+      const Index& idx = tbl->GetIndex(ii);
+      if (!idx.IsUnique()) {
+        continue;
+      }
+      std::vector<Str> cols;
+      bool all_valid = !idx.sc_.key_.empty();
+      for (slot_t s : idx.sc_.key_) {
+        if (s >= tsc.ColumnCount()) {
+          all_valid = false;
+          break;
+        }
+        cols.push_back(tsc.GetColumn(s).Name().name);
+      }
+      if (all_valid && !cols.empty()) {
+        ukeys.push_back(std::move(cols));
+      }
+    }
+    if (!ukeys.empty()) {
+      unique_keys->emplace(rel, std::move(ukeys));
+    }
+  }
+}
+
+void RegisterTreeSyntheticColumns(  // NOLINT(misc-no-recursion)
+    const normalize::LogicalNode* node,
+    const std::unordered_map<Str, Schema>& schemas,
+    plan_ir::ColumnRegistry* col_reg, StrSet* seen_synth) {
+  if (node == nullptr) {
+    return;
+  }
+  for (const auto& kid : node->kids) {
+    RegisterTreeSyntheticColumns(kid.get(), schemas, col_reg, seen_synth);
+  }
+  if (node->expr.operation == Op::kProjection ||
+      node->expr.operation == Op::kAggregation ||
+      node->expr.operation == Op::kWindow) {
+    for (const Named& t : node->expr.target_list) {
+      if (t.name.empty()) {
+        continue;
+      }
+      const Str low = AsciiToLower(t.name);
+      if (seen_synth->contains(low) ||
+          col_reg->FindColumn("", t.name).has_value()) {
+        continue;
+      }
+      const bool matches_base_col = rg::any_of(schemas, [&](const auto& kv) {
+        return kv.second.Offset(Col("", t.name)) >= 0;
+      });
+      if (!matches_base_col) {
+        seen_synth->insert(low);
+        (void)col_reg->RegisterSynthetic(t.name);
+      }
+    }
+  }
+}
+
+void SyncMemoColumnRegistry(cascades::Memo& memo,
+                            const std::unordered_map<Str, Schema>& schemas,
+                            const std::unordered_map<Str, Str>& rel_to_phys,
+                            const normalize::LogicalNode* root,
+                            StrSet* seen_synth) {
+  plan_ir::ColumnRegistry& col_reg = memo.MutableColumns();
+  Strs rels;
+  rels.reserve(schemas.size());
+  for (const auto& [rel, _] : schemas) {
+    rels.push_back(rel);
+  }
+  rg::sort(rels);
+  for (const Str& rel : rels) {
+    const Schema& sc = schemas.at(rel);
+    plan_ir::TableOccId occ = plan_ir::TableOccId::Invalid();
+    if (const auto existing = col_reg.FindTableByAlias(rel);
+        existing.has_value()) {
+      occ = *existing;
+    } else {
+      const auto pit = rel_to_phys.find(rel);
+      const Str phys = (pit != rel_to_phys.end() && !pit->second.empty())
+                           ? pit->second
+                           : (!sc.Name().empty() ? Str(sc.Name()) : rel);
+      occ = col_reg.RegisterTable(phys, rel);
+    }
+    for (size_t ci = 0; ci < sc.ColumnCount(); ++ci) {
+      const Column& col = sc.GetColumn(ci);
+      if (!col.Name().name.empty()) {
+        (void)col_reg.RegisterColumn(occ, col.Name().name, rel,
+                                     plan_ir::ColumnMeta::FromColumn(col));
+      }
+    }
+  }
+  RegisterTreeSyntheticColumns(root, schemas, &col_reg, seen_synth);
+}
+
+void BackfillLeafOutputSchemas(  // NOLINT(misc-no-recursion)
+    normalize::LogicalNode* node,
+    const std::unordered_map<Str, Schema>& schemas) {
+  if (node == nullptr) {
+    return;
+  }
+  if ((node->expr.operation == Op::kValues ||
+       node->expr.operation == Op::kRecursiveCte) &&
+      node->relations.size() == 1 &&
+      node->expr.output_schema.ColumnCount() == 0) {
+    if (const auto sit = schemas.find(node->relations[0]);
+        sit != schemas.end() && sit->second.ColumnCount() > 0) {
+      node->expr.output_schema = sit->second;
+    }
+  }
+  for (auto& kid : node->kids) {
+    BackfillLeafOutputSchemas(kid.get(), schemas);
+  }
+}
+
+void HydrateLogicalTreeLeaves(  // NOLINT(misc-no-recursion)
+    normalize::LogicalNode& node, const LogicalQuery& query,
+    const StrSet& base_rel_set, bool inside_sample, bool* has_samples,
+    size_t* blocking_ops, Strs* seen_rels, StrSet* seen_rel_set,
+    std::unordered_map<Str, Schema>* inferred_schemas) {
+  const Op op = node.expr.operation;
+  if (op == Op::kJoin || op == Op::kCrossJoin || op == Op::kOuterJoin ||
+      op == Op::kSemiJoin || op == Op::kAntiJoin || op == Op::kApply ||
+      op == Op::kAggregation || op == Op::kWindow || op == Op::kSort ||
+      op == Op::kTopN || op == Op::kDistinct || op == Op::kUnion ||
+      op == Op::kUnionAll || op == Op::kIntersect || op == Op::kIntersectAll ||
+      op == Op::kExcept || op == Op::kExceptAll) {
+    ++(*blocking_ops);
+  }
+  if (node.sample_barrier || op == Op::kSample) {
+    *has_samples = true;
+  }
+  for (const Str& rel : node.relations) {
+    if (seen_rel_set->insert(rel).second) {
+      seen_rels->push_back(rel);
+    }
+  }
+  if (op == Op::kSample && node.relations.size() == 1) {
+    if (const auto sit = query.samples.find(node.relations[0]);
+        sit != query.samples.end() && node.expr.sample_size == nullptr) {
+      node.expr.sample_method = sit->second.method;
+      node.expr.sample_unit = sit->second.unit;
+      node.expr.sample_size = sit->second.size;
+      node.expr.sample_seed = sit->second.repeatable_seed;
+      node.expr.sample_with_weight = sit->second.with_weight;
+      node.expr.sample_weight_alias = sit->second.weight_alias;
+      if (node.expr.partition_by.empty()) {
+        node.expr.partition_by = sit->second.partition_by;
+      }
+    }
+    node.sample_barrier = true;
+  } else if (op == Op::kScan && node.relations.size() == 1) {
+    const Str& rel = node.relations[0];
+    if (node.expr.table.empty()) {
+      node.expr.table = rel;
+    }
+    if (inside_sample) {
+      node.is_base_group = false;
+    } else if (base_rel_set.contains(rel) && !node.branch_local &&
+               !node.sample_barrier && !node.expr.predicate &&
+               !node.expr.demand_guard && node.expr.target_list.empty() &&
+               !query.samples.contains(rel)) {
+      node.is_base_group = true;
+    }
+  } else if (op == Op::kDerivedPlan && node.relations.size() == 1) {
+    const Str& rel = node.relations[0];
+    if (node.expr.derived_plan == nullptr) {
+      if (const auto dit = query.derived_plans.find(rel);
+          dit != query.derived_plans.end()) {
+        node.expr.derived_plan = dit->second;
+      }
+    }
+    if (node.expr.derived_plan != nullptr &&
+        node.expr.output_schema.ColumnCount() == 0) {
+      node.expr.output_schema = node.expr.derived_plan->GetSchema();
+    }
+    if (node.expr.output_schema.ColumnCount() > 0) {
+      inferred_schemas->try_emplace(rel, node.expr.output_schema);
+    }
+  } else if (op == Op::kRecursiveCte && node.relations.size() == 1) {
+    const Str& rel = node.relations[0];
+    if (node.expr.cte_name.empty()) {
+      node.expr.cte_name = rel;
+    }
+    if (const auto rit = query.recursive_ctes.find(rel);
+        rit != query.recursive_ctes.end()) {
+      if (node.expr.relational_statement == nullptr) {
+        node.expr.relational_statement = rit->second.body;
+      }
+      if (node.expr.output_schema.ColumnCount() == 0) {
+        node.expr.output_schema = rit->second.output_schema;
+      }
+      if (!node.expr.depth_spec.has_value()) {
+        node.expr.depth_spec = rit->second.depth_spec;
+      }
+    }
+    if (node.expr.output_schema.ColumnCount() > 0) {
+      inferred_schemas->try_emplace(rel, node.expr.output_schema);
+    }
+  } else if (op == Op::kValues && node.relations.size() == 1 &&
+             node.expr.output_schema.ColumnCount() > 0) {
+    inferred_schemas->try_emplace(node.relations[0], node.expr.output_schema);
+  }
+  const bool child_in_sample = inside_sample || op == Op::kSample;
+  for (auto& kid : node.kids) {
+    if (kid != nullptr) {
+      HydrateLogicalTreeLeaves(*kid, query, base_rel_set, child_in_sample,
+                               has_samples, blocking_ops, seen_rels,
+                               seen_rel_set, inferred_schemas);
+    }
+  }
+}
+
+// Collects atomic inner-join/scan conjuncts scoped to their exact referenced
+// base relations. Returns true when the subtree crosses an aggregation, window,
+// or renaming projection boundary (so ancestor kSelections like HAVING/QUALIFY
+// do not leak), and sets `has_non_inner_boundary` on outer/semi/anti/apply/
+// sample/set-op boundaries (disabling the global inner-join CE callback).
+bool CollectLogicalTreeConjuncts(  // NOLINT(misc-no-recursion)
+    const normalize::LogicalNode& node, const Tables& tables,
+    const StrSet& base_rel_set, bool* has_non_inner_boundary,
+    std::vector<cascades::ConjunctInfo>* out) {
+  const Op op = node.expr.operation;
+  if (node.sample_barrier || op == Op::kOuterJoin || op == Op::kSemiJoin ||
+      op == Op::kAntiJoin || op == Op::kApply || op == Op::kSample ||
+      op == Op::kUnion || op == Op::kUnionAll || op == Op::kIntersect ||
+      op == Op::kIntersectAll || op == Op::kExcept || op == Op::kExceptAll) {
+    *has_non_inner_boundary = true;
+    return true;
+  }
+  bool child_boundary = false;
+  for (const auto& kid : node.kids) {
+    if (kid != nullptr) {
+      if (CollectLogicalTreeConjuncts(*kid, tables, base_rel_set,
+                                      has_non_inner_boundary, out)) {
+        child_boundary = true;
+      }
+      if (*has_non_inner_boundary) {
+        return true;
+      }
+    }
+  }
+  if ((op == Op::kJoin || op == Op::kCrossJoin) && child_boundary) {
+    *has_non_inner_boundary = true;
+    return true;
+  }
+  const bool is_renaming_proj =
+      op == Op::kProjection &&
+      rg::any_of(node.expr.target_list, [](const Named& t) {
+        return !t.expression || !IsCol(t.expression) ||
+               (!t.name.empty() &&
+                !IdentifierEquals(t.name, ColOf(t.expression).name));
+      });
+  if (child_boundary || op == Op::kAggregation || op == Op::kWindow ||
+      is_renaming_proj) {
+    return true;
+  }
+  const auto emit_pred = [&](const Expr& pred) {
+    if (!pred) {
+      return;
+    }
+    const StrSet empty_opaque;
+    for (const Expr& c : SplitConjuncts(pred)) {
+      if (!c || (IsConst(c) && ValOf(c).Truthy()) ||
+          ExpressionContainsQuery(c)) {
+        continue;
+      }
+      StrSet crels;
+      if (!ConjunctRels(c, tables, empty_opaque, &crels) || crels.empty() ||
+          !rg::all_of(crels,
+                      [&](const Str& r) { return base_rel_set.contains(r); })) {
+        continue;
+      }
+      Strs rel_vec(crels.begin(), crels.end());
+      rg::sort(rel_vec);
+      out->push_back({c, std::move(rel_vec)});
+    }
+  };
+  if (node.scan_filter) {
+    emit_pred(node.scan_filter);
+  }
+  if (node.expr.predicate && *node.expr.predicate &&
+      (op == Op::kSelection || (op == Op::kJoin && node.expr.join_type == 0))) {
+    emit_pred(*node.expr.predicate);
+  }
+  return false;
+}
+
+void BuildLogicalScanProjections(const normalize::LogicalNode& root,
+                                 const cascades::PhysicalProperties& req,
+                                 const Tables& tables,
+                                 std::unordered_map<Str, Nameds>* out) {
+  if (tables.empty() || req.require_row_position) {
+    return;
+  }
+  // Only narrow scan projections when the root explicitly projects/aggregates
+  // outputs; bare scans/selections/joins implicitly emit full schemas.
+  const normalize::LogicalNode* core = &root;
+  while (core != nullptr && core->kids.size() == 1 &&
+         (core->expr.operation == Op::kSort ||
+          core->expr.operation == Op::kTopN ||
+          core->expr.operation == Op::kLimit ||
+          core->expr.operation == Op::kSelection ||
+          (core->expr.operation == Op::kDistinct &&
+           core->expr.target_list.empty()))) {
+    core = core->kids[0].get();
+  }
+  if (core == nullptr || (core->expr.operation != Op::kProjection &&
+                          core->expr.operation != Op::kAggregation)) {
+    return;
+  }
+  std::unordered_set<Col> touched;
+  bool abort_narrow = false;
+  const auto touch = [&](const Expr& e) {
+    if (!e || abort_narrow) {
+      return;
+    }
+    if (ExpressionContainsQuery(e)) {
+      abort_narrow = true;
+      return;
+    }
+    for (const Col& c : e->TouchedColumns()) {
+      if (c.name == "*") {
+        abort_narrow = true;
+        return;
+      }
+      touched.insert(c);
+    }
+  };
+  auto walk = [&](auto& self, const normalize::LogicalNode& n,
+                  bool below_core) -> void {
+    if (abort_narrow) {
+      return;
+    }
+    const Op op = n.expr.operation;
+    if (op == Op::kApply || op == Op::kSample || op == Op::kUnion ||
+        op == Op::kUnionAll || op == Op::kIntersect ||
+        op == Op::kIntersectAll || op == Op::kExcept || op == Op::kExceptAll ||
+        (below_core && op == Op::kDistinct) ||
+        (n.expr.output_schema.ColumnCount() > 0 && op != Op::kValues &&
+         op != Op::kDerivedPlan && op != Op::kRecursiveCte) ||
+        n.sample_barrier) {
+      abort_narrow = true;
+      return;
+    }
+    touch(n.scan_filter);
+    if (n.expr.predicate) {
+      touch(*n.expr.predicate);
+    }
+    if (n.expr.demand_guard) {
+      touch(*n.expr.demand_guard);
+    }
+    for (const Named& t : n.expr.target_list) {
+      touch(t.expression);
+    }
+    for (const Expr& e : n.expr.grouping_sets) {
+      touch(e);
+    }
+    for (const Expr& e : n.expr.partition_by) {
+      touch(e);
+    }
+    const bool kid_below = below_core || (&n == core);
+    for (const auto& kid : n.kids) {
+      if (kid != nullptr) {
+        self(self, *kid, kid_below);
+      }
+    }
+  };
+  walk(walk, root, /*below_core=*/false);
+  for (const Col& oc : req.ordering) {
+    touched.insert(oc);
+  }
+  if (abort_narrow) {
+    return;
+  }
+  for (const auto& [rel, tbl] : tables) {
+    if (tbl == nullptr) {
+      continue;
+    }
+    const Schema& sc = tbl->GetSchema();
+    const Str phys{sc.Name()};
+    Nameds proj;
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      const Col& tc = sc.GetColumn(i).Name();
+      if (rg::any_of(touched, [&](const Col& c) {
+            return IdentifierEquals(tc.name, c.name) &&
+                   (c.schema.empty() || IdentifierEquals(c.schema, rel) ||
+                    IdentifierEquals(c.schema, phys));
+          })) {
+        proj.emplace_back(tc);
+      }
+    }
+    if (!proj.empty()) {
+      out->emplace(rel, std::move(proj));
+    }
+  }
+}
+
 }  // namespace
+
+StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
+    LogicalQuery query, TransactionContext& ctx, const OptimizerOptions& opts) {
+  if (query.tree.root == nullptr) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "OptimizeLogical: empty LogicalTree");
+  }
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+  RETURN_IF_FAIL(normalize::VerifyLogicalTree(query.tree));
+
+  cascades::RuleContext rctx;
+  rctx.transaction = &ctx;
+
+  Strs base_rels;
+  StrSet base_rel_set;
+  std::unordered_map<Str, Str> rel_to_phys;
+  Strs physical_tables;
+  StrSet physical_table_set;
+  base_rels.reserve(query.base_tables.size());
+  for (const auto& [rel, phys] : query.base_tables) {
+    if (rel.empty() || phys.empty()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "OptimizeLogical: empty base_tables alias or table");
+    }
+    if (!base_rel_set.insert(rel).second) {
+      return StatusError(StatusCode::kAmbiguousQuery,
+                         "duplicate relation identity: " + rel);
+    }
+    ASSIGN_OR_RETURN(std::shared_ptr<Table>, tbl, ctx.GetTable(phys));
+    ASSIGN_OR_RETURN(std::shared_ptr<TableStatistics>, st, ctx.GetStats(phys));
+    RETURN_IF_FAIL(MaybeLoadFreshTlcsStats(*tbl, &st));
+    const Str canon =
+        !tbl->GetSchema().Name().empty() ? Str(tbl->GetSchema().Name()) : phys;
+    base_rels.push_back(rel);
+    rel_to_phys.emplace(rel, canon);
+    if (physical_table_set.insert(canon).second) {
+      physical_tables.push_back(canon);
+    }
+    rctx.tables.emplace(rel, std::move(tbl));
+    rctx.statistics.emplace(rel, std::move(st));
+  }
+  rg::sort(physical_tables);
+
+  bool has_samples = !query.samples.empty();
+  size_t blocking_ops = 0;
+  Strs seen_rels;
+  StrSet seen_rel_set;
+  std::unordered_map<Str, Schema> inferred_schemas;
+  HydrateLogicalTreeLeaves(*query.tree.root, query, base_rel_set,
+                           /*inside_sample=*/false, &has_samples, &blocking_ops,
+                           &seen_rels, &seen_rel_set, &inferred_schemas);
+  ApplyOptimizerOptionsToRuleContext(opts, std::max<size_t>(1, blocking_ops),
+                                     &rctx);
+
+  std::unordered_map<Str, Schema> schemas;
+  std::unordered_map<Str, std::vector<std::vector<Str>>> unique_keys;
+  std::unordered_map<Str, std::vector<TableForeignKey>> foreign_keys;
+  PopulateTableCatalogMetadata(rctx.tables, &schemas, &unique_keys,
+                               &foreign_keys);
+  for (const auto& [rel, der] : query.derived_plans) {
+    if (der != nullptr && der->GetSchema().ColumnCount() > 0) {
+      schemas.try_emplace(rel, der->GetSchema());
+    }
+  }
+  for (const auto& [rel, rref] : query.recursive_ctes) {
+    if (rref.output_schema.ColumnCount() > 0) {
+      schemas.try_emplace(rel, rref.output_schema);
+    }
+  }
+  for (const auto& [rel, sc] : inferred_schemas) {
+    schemas.try_emplace(rel, sc);
+  }
+  for (const auto& [rel, sc] : query.aux_relations) {
+    schemas.insert_or_assign(rel, sc);
+  }
+
+  cascades::Memo memo;
+  memo.SetGroupCap(opts.max_memo_groups);
+  memo.SetTotalExpressionCap(opts.max_memo_exprs);
+  if (query.columns.ColumnCount() > 0 || query.columns.TableCount() > 0) {
+    memo.MutableColumns() = std::move(query.columns);
+    // Reconstruct any missing aux/synthetic relation schema directly from the
+    // caller's ColumnRegistry via ColumnMeta::ToColumn.
+    const plan_ir::ColumnRegistry& reg = memo.Columns();
+    for (const Str& rel : seen_rels) {
+      if (schemas.contains(rel)) {
+        continue;
+      }
+      const auto occ = reg.FindTableByAlias(rel);
+      if (!occ.has_value()) {
+        continue;
+      }
+      std::vector<Column> cols;
+      for (uint32_t ci = 0; ci < reg.ColumnCount(); ++ci) {
+        const auto* info = reg.LookupColumn(plan_ir::ColumnId{ci});
+        if (info != nullptr && info->table_occ == *occ) {
+          cols.push_back(info->meta.ToColumn(info->ToColumnName()));
+        }
+      }
+      if (!cols.empty()) {
+        schemas.emplace(rel, Schema(rel, std::move(cols)));
+      }
+    }
+    BackfillLeafOutputSchemas(query.tree.root.get(), schemas);
+  }
+
+  memo.SetTableSchemas(schemas);
+  for (const Str& rel : base_rels) {
+    if (!memo.RegisterBaseRelation(rel)) {
+      return Status::kNotImplemented;
+    }
+  }
+  for (const Str& rel : seen_rels) {
+    if (!base_rel_set.contains(rel) && !memo.RegisterAuxRelation(rel)) {
+      return Status::kNotImplemented;
+    }
+  }
+  for (const auto& [rel, _] : query.derived_plans) {
+    if (!base_rel_set.contains(rel) && !memo.RegisterAuxRelation(rel)) {
+      return Status::kNotImplemented;
+    }
+  }
+  for (const auto& [rel, _] : query.recursive_ctes) {
+    if (!base_rel_set.contains(rel) && !memo.RegisterAuxRelation(rel)) {
+      return Status::kNotImplemented;
+    }
+  }
+  for (const auto& [rel, _] : query.aux_relations) {
+    if (!base_rel_set.contains(rel) && !memo.RegisterAuxRelation(rel)) {
+      return Status::kNotImplemented;
+    }
+  }
+
+  if (!unique_keys.empty()) {
+    memo.SetTableUniqueKeys(std::move(unique_keys));
+  }
+  if (!foreign_keys.empty()) {
+    memo.SetTableForeignKeys(std::move(foreign_keys));
+  }
+  StrSet seen_synth;
+  SyncMemoColumnRegistry(memo, schemas, rel_to_phys, query.tree.root.get(),
+                         &seen_synth);
+
+  std::unordered_map<Str, double> rel_rows;
+  std::unordered_map<Str, double> unfiltered_rows;
+  for (const auto& [rel, st] : rctx.statistics) {
+    const double base_rows =
+        (st->IsMeasured() || st->Rows() > 0)
+            ? static_cast<double>(st->Rows())
+            : static_cast<double>(plan_detail::EstimateUnmeasuredTableRows(
+                  *rctx.tables.at(rel)));
+    unfiltered_rows.emplace(rel, base_rows);
+    rel_rows.emplace(rel, base_rows);
+  }
+  for (const auto& [rel, der] : query.derived_plans) {
+    if (der != nullptr) {
+      rel_rows.try_emplace(rel, static_cast<double>(der->EmitRowCount()));
+    }
+  }
+  memo.SetRelationRows(std::move(rel_rows));
+  memo.SetUnfilteredRelationRows(std::move(unfiltered_rows));
+  memo.SetJoinCostBudget(rctx.operator_memory_budget_bytes, rctx.effective_dop);
+
+  Schema search_sc;
+  {
+    Strs sorted_rels;
+    sorted_rels.reserve(schemas.size());
+    for (const auto& [rel, _] : schemas) {
+      sorted_rels.push_back(rel);
+    }
+    rg::sort(sorted_rels);
+    for (const Str& rel : sorted_rels) {
+      const Schema& sc = schemas.at(rel);
+      const bool qualify_base = base_rel_set.contains(rel);
+      Schema rel_sc =
+          qualify_base ? BuildRelSchema(sc, rel, true, nullptr) : sc;
+      search_sc = search_sc.ColumnCount() == 0 ? std::move(rel_sc)
+                                               : (search_sc + rel_sc);
+    }
+  }
+
+  query.tree.context_memo = &memo;
+  query.tree.allow_strengthen_base_scans =
+      query.allow_strengthen_base_scans && !has_samples;
+
+  std::vector<normalize::PassStats> rbo_stats;
+  {
+    Opt<ScopedActiveRewriteSchema> rbo_schema_guard;
+    if (search_sc.ColumnCount() > 0) {
+      rbo_schema_guard.emplace(&search_sc);
+    }
+    normalize::RboOptions rbo_opts;
+    rbo_opts.sample_safe = has_samples;
+    rbo_opts.disabled_passes = opts.disabled_rbo_passes;
+    ASSIGN_OR_RETURN(std::vector<normalize::PassStats>, s1b_stats,
+                     normalize::NormalizeLogicalTree(query.tree, rbo_opts));
+    rbo_stats.insert(rbo_stats.end(), s1b_stats.begin(), s1b_stats.end());
+  }
+  if (!rctx.tables.empty()) {
+    std::unordered_map<Str, std::vector<CheckConstraintCheck>> decoded_checks;
+    for (const auto& [rel, tbl] : rctx.tables) {
+      if (tbl != nullptr && !tbl->EnforcedCheckConstraints().empty()) {
+        ASSIGN_OR_RETURN(std::vector<CheckConstraintCheck>, checks,
+                         DecodeTableCheckConstraints(*tbl));
+        if (!checks.empty()) {
+          decoded_checks.emplace(rel, std::move(checks));
+        }
+      }
+    }
+    if (!decoded_checks.empty()) {
+      ASSIGN_OR_RETURN(size_t, folded,
+                       FoldCheckConstraintContradictions(
+                           &query.tree.root, rctx.tables, opts.expression_rules,
+                           decoded_checks));
+      if (folded > 0) {
+        Opt<ScopedActiveRewriteSchema> rbo_schema_guard;
+        if (search_sc.ColumnCount() > 0) {
+          rbo_schema_guard.emplace(&search_sc);
+        }
+        normalize::RboOptions rbo_opts;
+        rbo_opts.sample_safe = has_samples;
+        rbo_opts.disabled_passes = opts.disabled_rbo_passes;
+        ASSIGN_OR_RETURN(std::vector<normalize::PassStats>, s1b_stats,
+                         normalize::NormalizeLogicalTree(query.tree, rbo_opts));
+        rbo_stats.insert(rbo_stats.end(), s1b_stats.begin(), s1b_stats.end());
+      }
+    }
+  }
+
+  // Re-sync synthetic columns created by Stage 1b RBO (e.g. $fd_any_*,
+  // $djoin_*, $magic_d_*).
+  RegisterTreeSyntheticColumns(query.tree.root.get(), schemas,
+                               &memo.MutableColumns(), &seen_synth);
+
+  if (base_rels.size() >= 2) {
+    std::vector<cascades::ConjunctInfo> tree_conjs;
+    bool has_non_inner_boundary = false;
+    (void)CollectLogicalTreeConjuncts(*query.tree.root, rctx.tables,
+                                      base_rel_set, &has_non_inner_boundary,
+                                      &tree_conjs);
+    if (!has_non_inner_boundary) {
+      if (auto cb = BuildDphypCardinalityCallback(memo, base_rels, tree_conjs,
+                                                  rctx, has_samples)) {
+        memo.SetJoinCardinalityCallback(std::move(cb));
+      }
+    }
+  }
+
+  cascades::PhysicalProperties req = std::move(query.root_required);
+  if (req.access_method == cascades::AccessMethod::kAny) {
+    req.access_method = opts.access_method;
+  }
+  BuildLogicalScanProjections(*query.tree.root, req, rctx.tables,
+                              &rctx.scan_projections);
+
+  // Materialize canonical untagged base groups only for base relations that
+  // ImportLogicalTreeIntoMemo will actually reuse (avoiding orphan base
+  // groups on sampled or un-strengthenable filtered scans).
+  {
+    std::unordered_map<Str, size_t> scan_counts;
+    auto count_scans = [&](auto& self,
+                           const normalize::LogicalNode& n) -> void {
+      if (n.expr.operation == Op::kScan && n.relations.size() == 1) {
+        ++scan_counts[n.relations[0]];
+      }
+      for (const auto& kid : n.kids) {
+        if (kid != nullptr) {
+          self(self, *kid);
+        }
+      }
+    };
+    count_scans(count_scans, *query.tree.root);
+    StrSet ensure_base;
+    auto mark_reusable = [&](auto& self,
+                             const normalize::LogicalNode& n) -> void {
+      if (n.expr.operation == Op::kScan && n.relations.size() == 1 &&
+          n.is_base_group && !n.branch_local && !n.sample_barrier) {
+        const Str& rel = n.relations[0];
+        if (base_rel_set.contains(rel) && !query.samples.contains(rel)) {
+          const auto cit = scan_counts.find(rel);
+          const bool single_use = cit != scan_counts.end() && cit->second == 1;
+          if (!n.scan_filter ||
+              (single_use && query.tree.allow_strengthen_base_scans)) {
+            ensure_base.insert(rel);
+          }
+        }
+      }
+      for (const auto& kid : n.kids) {
+        if (kid != nullptr) {
+          self(self, *kid);
+        }
+      }
+    };
+    mark_reusable(mark_reusable, *query.tree.root);
+    for (const Str& rel : base_rels) {
+      if (ensure_base.contains(rel)) {
+        ASSIGN_OR_RETURN(GroupId, bg, memo.TryEnsureGroup({rel}));
+        (void)bg;
+      }
+    }
+  }
+
+  ASSIGN_OR_RETURN(GroupId, root,
+                   normalize::ImportLogicalTreeIntoMemo(query.tree, memo));
+
+  const cascades::ImplementationRuleSet* impl = &DefaultImplementationRules();
+  cascades::ImplementationRuleSet custom_impl;
+  if (!opts.disabled_implementation_rules.empty() ||
+      !opts.extra_implementation_rules.empty()) {
+    custom_impl = DefaultImplementationRules();
+    rg::for_each(opts.disabled_implementation_rules,
+                 [&](const Str& d) { custom_impl.Remove(d); });
+    rg::for_each(opts.extra_implementation_rules,
+                 [&](const auto& ex) { custom_impl.Add(ex); });
+    impl = &custom_impl;
+  }
+  const cascades::RuleSet sample_rules =
+      has_samples ? BuildSampleSafeRuleSet(opts.relational_rules)
+                  : cascades::RuleSet{};
+  cascades::SearchEngine search(
+      std::move(memo), has_samples ? sample_rules : opts.relational_rules);
+  search.SetStepBudget(opts.search_step_budget);
+  rctx.implementation_rules = impl;
+  Opt<ScopedActiveRewriteSchema> search_schema_guard;
+  if (search_sc.ColumnCount() > 0) {
+    search_schema_guard.emplace(&search_sc);
+  }
+  auto best = search.Optimize(root, req, *impl, rctx);
+  RETURN_IF_FAIL(Transaction::CheckThreadStatementTimeout());
+  if (!best || !best->plan) {
+    RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+    return Status::kNotImplemented;
+  }
+  RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+
+  Strs names = SortedAppliedRules(search);
+  for (const auto& ps : rbo_stats) {
+    if (ps.rewrites > 0) {
+      names.push_back("rbo:" + ps.name);
+    }
+  }
+  rg::sort(names);
+  const auto dup = rg::unique(names);
+  names.erase(dup.begin(), dup.end());
+  PlanExplainInfo info = best->plan->ExplainInfo();
+  info.applied_rules.clear();
+  for (size_t i = 0; i < names.size(); ++i) {
+    info.applied_rules += (i > 0 ? "," : "") + names[i];
+  }
+  best->plan->SetExplainInfo(info);
+  auto any_snapshot_proof = [](const Plan& root_plan) {
+    bool found = false;
+    std::vector<const PlanBase*> st;
+    if (root_plan != nullptr) {
+      st.push_back(root_plan.get());
+    }
+    while (!st.empty() && !found) {
+      const PlanBase* cur = st.back();
+      st.pop_back();
+      if (cur->DependsOnSnapshotProof()) {
+        found = true;
+        break;
+      }
+      for (const PlanBase* ch : cur->PlanChildren()) {
+        if (ch != nullptr) {
+          st.push_back(ch);
+        }
+      }
+    }
+    return found;
+  };
+  if (search.GetMemo().HasSnapshotProof() || any_snapshot_proof(best->plan)) {
+    best->plan->MarkDependsOnSnapshotProof();
+  }
+  if (search.BudgetExhausted() || search.ExploreLimitReached()) {
+    best->plan->MarkSearchIncomplete();
+  }
+  if (opts.dump_memo) {
+    std::ostringstream dump;
+    search.GetMemo().Dump(dump);
+    dump << "applied rules:";
+    for (const Str& name : SortedAppliedRules(search)) {
+      dump << ' ' << name;
+    }
+    dump << "\nchosen plan:\n" << *best->plan;
+    LOG(INFO) << "cascades memo (OptimizeLogical):\n" << dump.str();
+  }
+
+  LogicalOptimizeResult out;
+  out.plan = best->plan;
+  out.depends_on_snapshot_proof = best->plan->DependsOnSnapshotProof();
+  out.depends_on_clustered_order = best->plan->DependsOnClusteredOrder();
+  out.order_is_measured = best->plan->OrderIsMeasured();
+  out.search_incomplete = best->plan->SearchIncomplete();
+  out.physical_tables_touched = std::move(physical_tables);
+  out.explain_info = std::move(info);
+  return out;
+}
 
 StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
     const std::vector<Plan>& children,
@@ -4864,7 +5674,7 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
     }
     req_slots.push_back(static_cast<size_t>(off));
   }
-  cascades::Memo memo;
+  LogicalQuery lq;
   std::vector<std::unique_ptr<normalize::LogicalNode>> kid_nodes;
   std::vector<std::string> all_rels;
   kid_nodes.reserve(children.size());
@@ -4886,15 +5696,8 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
       }
     }
     const std::string rel = "$setop_" + std::to_string(ci);
-    if (!memo.RegisterAuxRelation(rel)) {
-      return Status::kNotImplemented;
-    }
     all_rels.push_back(rel);
-    // Lift ValuesPlan leaves off kDerivedPlan so RBO passes (e.g.
-    // values_fold_into_union) can inspect them directly. Pre-built physical
-    // Plans (notably HighProgramPlan from sql_engine.cpp's HighOp::kAlias
-    // branch normalization) remain behind kDerivedPlan until BuildSelectPlan
-    // exposes raw LogicalTree subtrees.
+    lq.aux_relations.emplace(rel, csc);
     const std::string tag = "setop_leaf:" + std::to_string(ci);
     if (children[ci]->NodeKind() == PlanKind::kValues) {
       const auto& vp = static_cast<const ValuesPlan&>(*children[ci]);
@@ -4906,6 +5709,7 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
           },
           {}, {rel}, tag));
     } else {
+      lq.derived_plans.emplace(rel, children[ci]);
       kid_nodes.push_back(normalize::MakeLogicalNode(
           cascades::LogicalExpression{
               .operation = cascades::LogicalOperator::kDerivedPlan,
@@ -4949,79 +5753,20 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
         },
         std::move(top_node), "setop_limit");
   }
-  normalize::LogicalTree ltree;
-  ltree.root = std::move(top_node);
-  ltree.context_memo = &memo;
-  normalize::RboOptions rbo_opts;
-  rbo_opts.disabled_passes = options.disabled_rbo_passes;
-  auto rbo_or = normalize::NormalizeLogicalTree(ltree, rbo_opts);
-  if (!rbo_or.HasValue()) {
-    return Status::kNotImplemented;
-  }
-  auto top_or = normalize::ImportLogicalTreeIntoMemo(ltree, memo);
-  if (!top_or.HasValue()) {
-    return Status::kNotImplemented;
-  }
-  const cascades::GroupId top_group = top_or.Value();
-  cascades::PhysicalProperties req;
-  req.ordering = std::move(req_cols);
-  req.sort_ascending = order_ascending;
-  req.sort_nulls_first = order_nulls_first;
-  req.sort_collations = order_collations;
-  req.ordering_required = !use_topn;
+  lq.tree.root = std::move(top_node);
+  lq.root_required.ordering = std::move(req_cols);
+  lq.root_required.sort_ascending = order_ascending;
+  lq.root_required.sort_nulls_first = order_nulls_first;
+  lq.root_required.sort_collations = order_collations;
+  lq.root_required.ordering_required = !use_topn;
   if (use_topn) {
     constexpr size_t kMax = std::numeric_limits<size_t>::max();
-    req.limit_hint =
+    lq.root_required.limit_hint =
         limit_offset > kMax - limit_count ? kMax : limit_offset + limit_count;
   }
-  cascades::RuleContext rctx;
-  rctx.transaction = &ctx;
-  ApplyOptimizerOptionsToRuleContext(options, /*blocking_ops=*/1, &rctx);
-  req.access_method = options.access_method;
-  memo.SetGroupCap(options.max_memo_groups);
-  memo.SetTotalExpressionCap(options.max_memo_exprs);
-  const cascades::ImplementationRuleSet* impl = &DefaultImplementationRules();
-  Opt<cascades::ImplementationRuleSet> custom_impl;
-  if (!options.extra_implementation_rules.empty() ||
-      !options.disabled_implementation_rules.empty()) {
-    custom_impl = DefaultImplementationRules();
-    for (const Str& dis : options.disabled_implementation_rules) {
-      custom_impl->Remove(dis);
-    }
-    for (const auto& extra : options.extra_implementation_rules) {
-      custom_impl->Add(extra);
-    }
-    impl = &*custom_impl;
-  }
-  rctx.implementation_rules = impl;
-  cascades::SearchEngine eng(std::move(memo), options.relational_rules);
-  eng.SetStepBudget(options.search_step_budget);
-  auto best = eng.Optimize(top_group, req, *impl, rctx);
-  if (!best || !best->plan) {
-    RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
-    return Status::kNotImplemented;
-  }
-  RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
-  {
-    Strs names = SortedAppliedRules(eng);
-    for (const auto& ps : rbo_or.Value()) {
-      if (ps.rewrites > 0) {
-        names.push_back("rbo:" + ps.name);
-      }
-    }
-    if (!names.empty()) {
-      rg::sort(names);
-      const auto dup = rg::unique(names);
-      names.erase(dup.begin(), dup.end());
-      PlanExplainInfo info = best->plan->ExplainInfo();
-      info.applied_rules.clear();
-      for (size_t i = 0; i < names.size(); ++i) {
-        info.applied_rules += (i > 0 ? "," : "") + names[i];
-      }
-      best->plan->SetExplainInfo(std::move(info));
-    }
-  }
-  return best->plan;
+  ASSIGN_OR_RETURN(LogicalOptimizeResult, res,
+                   OptimizeLogical(std::move(lq), ctx, options));
+  return std::move(res.plan);
 }
 
 StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
@@ -5582,35 +6327,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
   std::unordered_map<Str, Schema> schemas;
   std::unordered_map<Str, std::vector<std::vector<Str>>> unique_keys;
   std::unordered_map<Str, std::vector<TableForeignKey>> foreign_keys;
-  for (const auto& [rel, tbl] : rctx.tables) {
-    const Schema& tsc = tbl->GetSchema();
-    schemas.emplace(rel, tsc);
-    if (!tbl->EnforcedForeignKeys().empty()) {
-      foreign_keys.emplace(rel, tbl->EnforcedForeignKeys());
-    }
-    std::vector<std::vector<Str>> ukeys;
-    for (size_t ii = 0; ii < tbl->IndexCount(); ++ii) {
-      const Index& idx = tbl->GetIndex(ii);
-      if (!idx.IsUnique()) {
-        continue;
-      }
-      std::vector<Str> cols;
-      bool all_valid = !idx.sc_.key_.empty();
-      for (slot_t s : idx.sc_.key_) {
-        if (s >= tsc.ColumnCount()) {
-          all_valid = false;
-          break;
-        }
-        cols.push_back(tsc.GetColumn(s).Name().name);
-      }
-      if (all_valid && !cols.empty()) {
-        ukeys.push_back(std::move(cols));
-      }
-    }
-    if (!ukeys.empty()) {
-      unique_keys.emplace(rel, std::move(ukeys));
-    }
-  }
+  PopulateTableCatalogMetadata(rctx.tables, &schemas, &unique_keys,
+                               &foreign_keys);
   for (const auto& [rel, der] : q.derived_plans_) {
     if (der != nullptr && der->NodeKind() == PlanKind::kRelationRename &&
         static_cast<const RelationRenamePlan*>(der.get())->IsSharedCte()) {
