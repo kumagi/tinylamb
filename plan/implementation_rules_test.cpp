@@ -23,11 +23,13 @@
 #include "database/transaction_context.hpp"
 #include "executor/detail/cost_model.hpp"
 #include "executor/detail/hash_join_mode.hpp"
+#include "executor/pipeline_lowering.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
@@ -40,6 +42,7 @@
 #include "plan/aggregation_plan.hpp"
 #include "plan/bitmap_scan_plan.hpp"
 #include "plan/cascades.hpp"
+#include "plan/distinct_plan.hpp"
 #include "plan/empty_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
@@ -3391,6 +3394,224 @@ TEST_F(ImplementationRulesTest,
   const UnnestPlan unnest(scan_arr, ColumnValueExp(ColumnName("arr_t", "tags")),
                           "tag", "", out_arr, false);
   EXPECT_EQ(unnest.EmitRowCount(), 240U);
+}
+
+TEST_F(ImplementationRulesTest,
+       TwoPhaseDistinctAggregateAlternativesAndEndToEndParity) {
+  auto drain = [](const Plan& plan, TransactionContext& tx) {
+    auto exec_or = PipelineLowering::LowerToExecutor(plan, tx);
+    EXPECT_TRUE(exec_or.HasValue()) << ToString(exec_or.GetStatus());
+    std::vector<Row> out;
+    if (!exec_or.HasValue()) {
+      return out;
+    }
+    Executor exec = exec_or.MoveValue();
+    DataChunk chunk;
+    while (exec->NextBatch(&chunk, 128)) {
+      for (size_t i = 0; i < chunk.Size(); ++i) {
+        out.push_back(chunk.RowAt(i));
+      }
+    }
+    return out;
+  };
+  auto is_two_phase = [](const Plan& p) {
+    const auto* agg = dynamic_cast<const AggregationPlan*>(p.get());
+    return agg != nullptr &&
+           dynamic_cast<const DistinctPlan*>(agg->Child().get()) != nullptr;
+  };
+
+  TransactionContext setup = db_->BeginContext();
+  Column s_ci("s", ValueType::kVarChar);
+  s_ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sc(
+      "cd_t", {Column("g", ValueType::kInt64), Column("x", ValueType::kInt64),
+               Column("d", ValueType::kDouble), std::move(s_ci)});
+  ASSERT_SUCCESS(db_->CreateTable(setup, sc).GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, setup.GetTable("cd_t"));
+  const std::vector<Row> input_rows = {
+      Row({Value(int64_t{1}), Value(int64_t{10}), Value(0.0), Value("a")}),
+      Row({Value(int64_t{1}), Value(int64_t{10}), Value(-0.0), Value("A")}),
+      Row({Value(int64_t{1}), Value(int64_t{20}),
+           Value(std::numeric_limits<double>::quiet_NaN()), Value("b")}),
+      Row({Value(int64_t{1}), Value(),
+           Value(std::numeric_limits<double>::quiet_NaN()), Value()}),
+      Row({Value(int64_t{2}), Value(), Value(), Value()}),
+      Row({Value(int64_t{2}), Value(), Value(), Value()}),
+      Row({Value(), Value(int64_t{30}), Value(1.5), Value("c")}),
+      Row({Value(), Value(int64_t{30}), Value(1.5), Value("c")}),
+  };
+  for (const Row& r : input_rows) {
+    ASSERT_SUCCESS(tbl->Insert(setup.txn_, r).GetStatus());
+  }
+  ASSERT_SUCCESS(db_->RefreshStatistics(setup, "cd_t"));
+  ASSERT_SUCCESS(setup.PreCommit());
+
+  TransactionContext tx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                        tx.GetStats("cd_t"));
+  Memo memo;
+  const GroupId g0 = memo.Build({"cd_t"});
+  RuleContext rctx;
+  rctx.transaction = &tx;
+  rctx.tables["cd_t"] = tbl;
+  rctx.statistics["cd_t"] = st;
+  const Plan scan = std::make_shared<FullScanPlan>(*tbl, *st);
+  BestPlan child_bp;
+  child_bp.plan = scan;
+  child_bp.estimated_rows = 10000.0;
+
+  // 1. Grouped COUNT/SUM/AVG(DISTINCT x) emits both single-phase and two-phase
+  //    with identical schemas and identical execution rows (including NULL-only
+  //    group g=2 and NULL group key g=NULL).
+  const LogicalExpression grouped_le{
+      .operation = LogicalOperator::kAggregation,
+      .children = {g0},
+      .target_list = {NamedExpression("cnt", AggregateExpressionExp(
+                                                 AggregationType::kCount,
+                                                 ColumnValueExp("cd_t.x"),
+                                                 /*distinct=*/true)),
+                      NamedExpression("tot", AggregateExpressionExp(
+                                                 AggregationType::kSum,
+                                                 ColumnValueExp("cd_t.x"),
+                                                 /*distinct=*/true)),
+                      NamedExpression("avgv", AggregateExpressionExp(
+                                                  AggregationType::kAvg,
+                                                  ColumnValueExp("cd_t.x"),
+                                                  /*distinct=*/true))},
+      .grouping_sets = {ColumnValueExp("cd_t.g")}};
+  const auto grouped_alts =
+      FindRule("aggregation")
+          .Apply(memo, g0, grouped_le, {child_bp}, PhysicalProperties{}, rctx);
+
+  const PlanAlternative* sp = nullptr;
+  const PlanAlternative* tp = nullptr;
+  for (const auto& alt : grouped_alts) {
+    if (is_two_phase(alt.plan)) {
+      tp = &alt;
+    } else if (dynamic_cast<const HashAggregatePlan*>(alt.plan.get()) !=
+               nullptr) {
+      sp = &alt;
+    }
+  }
+  ASSERT_NE(sp, nullptr);
+  ASSERT_NE(tp, nullptr);
+  EXPECT_LT(tp->local_cost, sp->local_cost);
+  EXPECT_EQ(tp->plan->GetSchema().ColumnCount(),
+            sp->plan->GetSchema().ColumnCount());
+  for (size_t i = 0; i < sp->plan->GetSchema().ColumnCount(); ++i) {
+    EXPECT_EQ(tp->plan->GetSchema().GetColumn(i).Name(),
+              sp->plan->GetSchema().GetColumn(i).Name());
+    EXPECT_EQ(tp->plan->GetSchema().GetColumn(i).Type(),
+              sp->plan->GetSchema().GetColumn(i).Type());
+  }
+  auto sort_rows = [](std::vector<Row> rows) {
+    std::ranges::sort(rows, [](const Row& a, const Row& b) {
+      return a.ToString() < b.ToString();
+    });
+    return rows;
+  };
+  const auto sp_rows = sort_rows(drain(sp->plan, tx));
+  const auto tp_rows = sort_rows(drain(tp->plan, tx));
+  ASSERT_EQ(tp_rows.size(), 3U);
+  EXPECT_EQ(tp_rows, sp_rows);
+
+  // 2. Global COUNT(DISTINCT d) (with -0.0/+0.0/NaN/NULL) emits two-phase
+  //    StreamAggregatePlan(DistinctPlan) matching single-phase exactly.
+  const LogicalExpression global_le{
+      .operation = LogicalOperator::kAggregation,
+      .children = {g0},
+      .target_list = {
+          NamedExpression("cd", AggregateExpressionExp(AggregationType::kCount,
+                                                       ColumnValueExp("cd_t.d"),
+                                                       /*distinct=*/true))}};
+  const auto global_alts =
+      FindRule("aggregation")
+          .Apply(memo, g0, global_le, {child_bp}, PhysicalProperties{}, rctx);
+  const PlanAlternative* g_sp = nullptr;
+  const PlanAlternative* g_tp = nullptr;
+  for (const auto& alt : global_alts) {
+    if (is_two_phase(alt.plan)) {
+      g_tp = &alt;
+    } else if (dynamic_cast<const HashAggregatePlan*>(alt.plan.get()) !=
+               nullptr) {
+      g_sp = &alt;
+    }
+  }
+  ASSERT_NE(g_sp, nullptr);
+  ASSERT_NE(g_tp, nullptr);
+  EXPECT_NE(dynamic_cast<const StreamAggregatePlan*>(g_tp->plan.get()),
+            nullptr);
+  EXPECT_EQ(drain(g_tp->plan, tx), drain(g_sp->plan, tx));
+
+  // 2b. Empty table: global COUNT(DISTINCT x) must still emit 1 row {0}.
+  const Plan empty_scan = std::make_shared<EmptyPlan>(scan);
+  BestPlan empty_bp;
+  empty_bp.plan = empty_scan;
+  empty_bp.estimated_rows = 1000.0;
+  const auto empty_alts =
+      FindRule("aggregation")
+          .Apply(memo, g0, global_le, {empty_bp}, PhysicalProperties{}, rctx);
+  const PlanAlternative* emp_tp = nullptr;
+  for (const auto& alt : empty_alts) {
+    if (is_two_phase(alt.plan)) {
+      emp_tp = &alt;
+      break;
+    }
+  }
+  ASSERT_NE(emp_tp, nullptr);
+  const auto emp_rows = drain(emp_tp->plan, tx);
+  ASSERT_EQ(emp_rows.size(), 1U);
+  EXPECT_EQ(emp_rows[0][0], Value(int64_t{0}));
+
+  // 3. Negative guards: und:ci column and mixed COUNT(*) + COUNT(DISTINCT x)
+  //    must NOT emit two-phase alternatives.
+  const LogicalExpression ci_le{
+      .operation = LogicalOperator::kAggregation,
+      .children = {g0},
+      .target_list = {
+          NamedExpression("cs", AggregateExpressionExp(AggregationType::kCount,
+                                                       ColumnValueExp("cd_t.s"),
+                                                       /*distinct=*/true))}};
+  const auto ci_alts =
+      FindRule("aggregation")
+          .Apply(memo, g0, ci_le, {child_bp}, PhysicalProperties{}, rctx);
+  EXPECT_TRUE(std::ranges::none_of(
+      ci_alts, [&](const PlanAlternative& a) { return is_two_phase(a.plan); }));
+
+  const LogicalExpression mixed_le{
+      .operation = LogicalOperator::kAggregation,
+      .children = {g0},
+      .target_list = {
+          NamedExpression("cstar", AggregateExpressionExp(
+                                       AggregationType::kCount, nullptr)),
+          NamedExpression("cx", AggregateExpressionExp(AggregationType::kCount,
+                                                       ColumnValueExp("cd_t.x"),
+                                                       /*distinct=*/true))}};
+  const auto mixed_alts =
+      FindRule("aggregation")
+          .Apply(memo, g0, mixed_le, {child_bp}, PhysicalProperties{}, rctx);
+  EXPECT_TRUE(std::ranges::none_of(mixed_alts, [&](const PlanAlternative& a) {
+    return is_two_phase(a.plan);
+  }));
+
+  const LogicalExpression expr_ci_key_le{
+      .operation = LogicalOperator::kAggregation,
+      .children = {g0},
+      .target_list = {
+          NamedExpression("cx", AggregateExpressionExp(AggregationType::kCount,
+                                                       ColumnValueExp("cd_t.x"),
+                                                       /*distinct=*/true))},
+      .grouping_sets = {FunctionCallExp(
+          "coalesce",
+          {ColumnValueExp("cd_t.s"), ConstantValueExp(Value("x"))})}};
+  const auto expr_ci_alts = FindRule("aggregation")
+                                .Apply(memo, g0, expr_ci_key_le, {child_bp},
+                                       PhysicalProperties{}, rctx);
+  EXPECT_TRUE(std::ranges::none_of(expr_ci_alts, [&](const PlanAlternative& a) {
+    return is_two_phase(a.plan);
+  }));
+
+  ASSERT_SUCCESS(tx.Abort());
 }
 
 }  // namespace

@@ -938,6 +938,51 @@ TEST(DecorrelateTest, CostBasedMagicSetsNdvAndMemoRelationRows) {
   ASSERT_EQ(DecorrelateTree(t_big.root, &big_outer), 1U);
   EXPECT_SUCCESS(VerifyLogicalTree(t_big));
   EXPECT_FALSE(ContainsOp(*t_big.root, LO::kSemiJoin));
+
+  // Multi-table inner join: outer=40 rows, fact=100k rows, dim=50 rows.
+  // Correlating on dim.k infers inner_ndv=50 (40/50 = 0.8 >= 0.25 -> skips
+  // Magic Set), while correlating on fact.k infers inner_ndv=100k (40/100k <
+  // 0.25 -> enables Magic Set).
+  auto build_join_inner_apply = [&](const char* corr_rel) {
+    std::vector<std::unique_ptr<LogicalNode>> jkids;
+    jkids.push_back(MakeScan("fact"));
+    jkids.push_back(MakeScan("dim"));
+    auto inner_join = MakeLogicalNode(
+        LE{.operation = LO::kJoin, .predicate = EqCol("fact", "d", "dim", "k")},
+        std::move(jkids), {"dim", "fact"}, "j");
+    auto sel =
+        MakeUnaryLogicalNode(LE{.operation = LO::kSelection,
+                                .predicate = EqCol(corr_rel, "k", "o", "k")},
+                             std::move(inner_join));
+    auto agg = MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {NamedExpression(
+               "s", AggregateExpressionExp(
+                        AT::kSum, ColumnValueExp(ColumnName("fact", "v"))))},
+           .grouping_sets = {ColumnValueExp(ColumnName("fact", "c"))}},
+        std::move(sel));
+    return LogicalTree{.root =
+                           MakeApply(MakeScan("o"), std::move(agg),
+                                     static_cast<uint8_t>(JoinKind::kInner))};
+  };
+  cascades::Memo join_memo;
+  const Schema sc_o("o", {Column("k", ValueType::kInt64)});
+  const Schema sc_fact(
+      "fact", {Column("k", ValueType::kInt64), Column("d", ValueType::kInt64),
+               Column("c", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema sc_dim("dim", {Column("k", ValueType::kInt64)});
+  join_memo.SetTableSchemas({{"o", sc_o}, {"fact", sc_fact}, {"dim", sc_dim}});
+  join_memo.SetRelationRows({{"o", 40.0}, {"fact", 100000.0}, {"dim", 50.0}});
+  LogicalTree t_dim = build_join_inner_apply("dim");
+  LogicalTree t_fact = build_join_inner_apply("fact");
+
+  ASSERT_EQ(DecorrelateTree(t_dim.root, &join_memo), 1U);
+  EXPECT_SUCCESS(VerifyLogicalTree(t_dim));
+  EXPECT_FALSE(ContainsOp(*t_dim.root, LO::kSemiJoin));
+
+  ASSERT_EQ(DecorrelateTree(t_fact.root, &join_memo), 1U);
+  EXPECT_SUCCESS(VerifyLogicalTree(t_fact));
+  EXPECT_TRUE(ContainsOp(*t_fact.root, LO::kSemiJoin));
 }
 
 TEST(DecorrelateTest, PostUnnestSingleNullAwareAntiAndMarkReductions) {

@@ -11,9 +11,12 @@
 #include "executor/detail/ce_feedback.hpp"
 #include "executor/detail/cost_model.hpp"
 #include "executor/detail/hash_join_mode.hpp"
+#include "executor/pipeline_lowering.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
 #include "index/index.hpp"
+#include "plan/aggregation_plan.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
 #include "plan/full_scan_plan.hpp"
@@ -30,6 +33,7 @@
 #include "plan/window_plan.hpp"
 #include "table/stats/extended_stats.hpp"
 #include "table/stats/lp_bound.hpp"
+#include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "type/collation.hpp"
 #include "type/constraint.hpp"
@@ -7230,6 +7234,1524 @@ TEST(CascadesTest, Stage1bRboApplyAndCompositeFkRegressions) {
     ASSERT_EQ(norm.GetStatus(), Status::kSuccess);
     EXPECT_FALSE(RboPassFired(norm.Value(), "simplify_sorts_and_limits"));
     EXPECT_FALSE(has_op(m, norm.Value().root, LogicalOperator::kTopN));
+  }
+}
+
+TEST(CascadesTest, Stage1bOrderDemandDropAggAndWindowRules) {
+  const auto has_op = [](const Memo& m, GroupId root, LogicalOperator target) {
+    std::vector<GroupId> stack{root};
+    std::unordered_set<GroupId> seen;
+    while (!stack.empty()) {
+      const GroupId g = stack.back();
+      stack.pop_back();
+      if (!seen.insert(g).second) {
+        continue;
+      }
+      for (const LogicalExpression& e : m.Get(g).expressions) {
+        if (e.operation == target) {
+          return true;
+        }
+        for (GroupId c : e.children) {
+          stack.push_back(c);
+        }
+      }
+    }
+    return false;
+  };
+  const auto make_win_call = [](std::string fn, std::vector<Expression> args,
+                                std::vector<Expression> part_by,
+                                std::vector<WindowOrderTerm> order_by = {}) {
+    auto w = std::make_shared<WindowFunctionCallExpression>();
+    w->function = std::move(fn);
+    w->args = std::move(args);
+    w->partition_by = std::move(part_by);
+    w->order_by = std::move(order_by);
+    return Expression(std::move(w));
+  };
+
+  // 1. OrderDemandDrop: drops safe kSort beneath kJoin, standard kDistinct,
+  //    order-insensitive agg, and mismatched kWindow; preserves throwing kSort,
+  //    DISTINCT ON, order-sensitive agg (ARRAY_AGG), and matching kWindow.
+  {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId sa = m.EnsureDerivedGroup({"a"}, "srt_a");
+    m.AddExpression(
+        sa, {.operation = LogicalOperator::kSort,
+             .children = {ga},
+             .target_list = {NamedExpression("", ColumnValueExp("a.x"))},
+             .sort_ascending = {true}});
+    const GroupId jg = m.EnsureDerivedGroup({"a", "b"}, "join_srt");
+    m.AddExpression(jg, {.operation = LogicalOperator::kJoin,
+                         .children = {sa, gb},
+                         .predicate = BinaryExpressionExp(
+                             ColumnValueExp("a.x"), BinaryOperation::kEquals,
+                             ColumnValueExp("b.x"))});
+
+    const auto norm = normalize::NormalizeMemoRoot(m, jg);
+
+    ASSERT_EQ(norm.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(RboPassFired(norm.Value(), "simplify_sorts_and_limits"));
+    EXPECT_FALSE(has_op(m, norm.Value().root, LogicalOperator::kSort));
+  }
+  {
+    Memo m;
+    (void)m.Build({"a"});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId sa = m.EnsureDerivedGroup({"a"}, "srt_throw");
+    m.AddExpression(
+        sa, {.operation = LogicalOperator::kSort,
+             .children = {ga},
+             .target_list = {NamedExpression(
+                 "", BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                         BinaryOperation::kDivide,
+                                         ColumnValueExp("a.x")))},
+             .sort_ascending = {true}});
+    const GroupId dg = m.EnsureDerivedGroup({"a"}, "dist_std");
+    m.AddExpression(
+        dg, {.operation = LogicalOperator::kDistinct, .children = {sa}});
+
+    const auto norm = normalize::NormalizeMemoRoot(m, dg);
+
+    ASSERT_EQ(norm.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(has_op(m, norm.Value().root, LogicalOperator::kSort));
+  }
+  {
+    Memo m;
+    (void)m.Build({"a"});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId sa = m.EnsureDerivedGroup({"a"}, "srt_a");
+    m.AddExpression(
+        sa, {.operation = LogicalOperator::kSort,
+             .children = {ga},
+             .target_list = {NamedExpression("", ColumnValueExp("a.x"))},
+             .sort_ascending = {true}});
+    const GroupId ag = m.EnsureDerivedGroup({"a"}, "arr_agg");
+    m.AddExpression(
+        ag, {.operation = LogicalOperator::kAggregation,
+             .children = {sa},
+             .target_list = {NamedExpression(
+                 "xs", AggregateExpressionExp(AggregationType::kArrayAgg,
+                                              ColumnValueExp("a.y")))},
+             .grouping_sets = {ColumnValueExp("a.g")}});
+
+    const auto norm = normalize::NormalizeMemoRoot(m, ag);
+
+    ASSERT_EQ(norm.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(has_op(m, norm.Value().root, LogicalOperator::kSort));
+  }
+
+  // 2. UniqueAggElim: GROUP BY PK folds COUNT(*)/COUNT(nn)/COUNT(nullable)/
+  //    SUM(nn)/MIN/MAX/ANY_VALUE into kProjection; refuses nullable/kDouble/
+  //    und:ci/INT32 SUM keys.
+  {
+    Memo m;
+    (void)m.Build({"t"});
+    Column c_pk("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+    Column c_nn("nn", ValueType::kInt64, Constraint(Constraint::kNotNull));
+    Column c_v("v", ValueType::kInt64);
+    Column c_dbl("d", ValueType::kDouble, Constraint(Constraint::kUnique));
+    c_dbl.SetNotNull(true);
+    Column c_ci("s", ValueType::kVarChar, Constraint(Constraint::kUnique));
+    c_ci.SetNotNull(true);
+    c_ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    Column c_i32("i32", ValueType::kInt64, Constraint(Constraint::kNotNull));
+    c_i32.SetIntegerBits(32);
+    const Schema sc("t", {c_pk, c_nn, c_v, c_dbl, c_ci, c_i32});
+    m.SetTableSchemas({{"t", sc}});
+    const GroupId gt = m.EnsureGroup({"t"});
+    const GroupId agg = m.EnsureDerivedGroup({"t"}, "uniq_agg");
+    m.AddExpression(
+        agg,
+        {.operation = LogicalOperator::kAggregation,
+         .children = {gt},
+         .target_list = {
+             NamedExpression("cstar", AggregateExpressionExp(
+                                          AggregationType::kCount, nullptr)),
+             NamedExpression("cnn",
+                             AggregateExpressionExp(AggregationType::kCount,
+                                                    ColumnValueExp("t.nn"))),
+             NamedExpression("cv",
+                             AggregateExpressionExp(AggregationType::kCount,
+                                                    ColumnValueExp("t.v"))),
+             NamedExpression("snn",
+                             AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("t.nn"))),
+             NamedExpression("mv",
+                             AggregateExpressionExp(AggregationType::kMin,
+                                                    ColumnValueExp("t.v")))},
+         .grouping_sets = {ColumnValueExp("t.id")}});
+
+    const auto norm = normalize::NormalizeMemoRoot(m, agg);
+
+    ASSERT_EQ(norm.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(RboPassFired(norm.Value(), "simplify_aggregates"));
+    EXPECT_FALSE(has_op(m, norm.Value().root, LogicalOperator::kAggregation));
+    ASSERT_TRUE(has_op(m, norm.Value().root, LogicalOperator::kProjection));
+    const auto& exprs = m.Get(norm.Value().root).expressions;
+    const auto it = std::ranges::find_if(exprs, [](const LogicalExpression& e) {
+      return e.operation == LogicalOperator::kProjection;
+    });
+    ASSERT_NE(it, exprs.end());
+    ASSERT_EQ(it->target_list.size(), 6U);
+    EXPECT_EQ(it->target_list[0].expression->ToString(), "t.id");
+    EXPECT_EQ(it->target_list[1].expression->ToString(), "1");
+    EXPECT_EQ(it->target_list[2].expression->ToString(), "1");
+    EXPECT_NE(it->target_list[3].expression->ToString().find("CASE"),
+              std::string::npos);
+    EXPECT_EQ(it->target_list[4].expression->ToString(), "t.nn");
+    EXPECT_EQ(it->target_list[5].expression->ToString(), "t.v");
+
+    for (const char* bad_key : {"t.d", "t.s"}) {
+      const GroupId bagg =
+          m.EnsureDerivedGroup({"t"}, std::string("bad_key_") + bad_key);
+      m.AddExpression(
+          bagg,
+          {.operation = LogicalOperator::kAggregation,
+           .children = {gt},
+           .target_list = {NamedExpression(
+               "c", AggregateExpressionExp(AggregationType::kCount, nullptr))},
+           .grouping_sets = {ColumnValueExp(bad_key)}});
+      const auto bn = normalize::NormalizeMemoRoot(m, bagg);
+      ASSERT_EQ(bn.GetStatus(), Status::kSuccess);
+      EXPECT_TRUE(has_op(m, bn.Value().root, LogicalOperator::kAggregation))
+          << bad_key;
+    }
+    const GroupId i32_agg = m.EnsureDerivedGroup({"t"}, "i32_sum");
+    m.AddExpression(
+        i32_agg, {.operation = LogicalOperator::kAggregation,
+                  .children = {gt},
+                  .target_list = {NamedExpression(
+                      "s32", AggregateExpressionExp(AggregationType::kSum,
+                                                    ColumnValueExp("t.i32")))},
+                  .grouping_sets = {ColumnValueExp("t.id")}});
+    const auto i32_n = normalize::NormalizeMemoRoot(m, i32_agg);
+    ASSERT_EQ(i32_n.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(has_op(m, i32_n.Value().root, LogicalOperator::kAggregation));
+  }
+
+  // 3. FD GROUP BY key pruning + unique-key DISTINCT agg stripping.
+  {
+    Memo m;
+    (void)m.Build({"t"});
+    Column c_pk("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+    Column c_v("v", ValueType::kInt64);
+    Column c_g("g", ValueType::kInt64);
+    m.SetTableSchemas({{"t", Schema("t", {c_pk, c_v, c_g})}});
+    m.SetTableUniqueKeys({{"t", {{"g", "v"}}}});
+    const GroupId gt = m.EnsureGroup({"t"});
+    normalize::RboOptions opts;
+    // Test FD GROUP BY pruning directly on non-unique-folded shape using
+    // ARRAY_AGG (not single-row foldable) so kAggregation stays and drops t.v.
+    const GroupId agg2 = m.EnsureDerivedGroup({"t"}, "fd_agg_keep");
+    m.AddExpression(
+        agg2,
+        {.operation = LogicalOperator::kAggregation,
+         .children = {gt},
+         .target_list = {NamedExpression(
+             "xs", AggregateExpressionExp(AggregationType::kArrayAgg,
+                                          ColumnValueExp("t.g")))},
+         .grouping_sets = {ColumnValueExp("t.id"), ColumnValueExp("t.v")}});
+    const GroupId proj2 = m.EnsureDerivedGroup({"t"}, "fd_proj_keep");
+    m.AddExpression(
+        proj2, {.operation = LogicalOperator::kProjection,
+                .children = {agg2},
+                .target_list = {NamedExpression("", ColumnValueExp("t.id")),
+                                NamedExpression("", ColumnValueExp("t.v")),
+                                NamedExpression("xs", ColumnValueExp("xs"))}});
+
+    const auto n2 = normalize::NormalizeMemoRoot(m, proj2, opts);
+
+    ASSERT_EQ(n2.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(RboPassFired(n2.Value(), "simplify_aggregates"));
+    const auto& pexpr = m.Get(n2.Value().root).expressions.front();
+    ASSERT_EQ(pexpr.operation, LogicalOperator::kProjection);
+    EXPECT_EQ(pexpr.target_list[1].name, "v");
+    const auto& aexpr = m.Get(pexpr.children[0]).expressions.front();
+    ASSERT_EQ(aexpr.operation, LogicalOperator::kAggregation);
+    EXPECT_EQ(aexpr.grouping_sets.size(), 1U);
+    EXPECT_EQ(aexpr.target_list.size(), 2U);
+
+    // Unique-key DISTINCT strip:
+    // (a) With nullable group key `g` under UNIQUE(g, v), rows (NULL, 10) and
+    //     (NULL, 10) land in the same group, so BOTH COUNT(DISTINCT v) and
+    //     ARRAY_AGG(DISTINCT v) must KEEP DISTINCT.
+    const GroupId dagg = m.EnsureDerivedGroup({"t"}, "dist_strip_agg");
+    m.AddExpression(
+        dagg,
+        {.operation = LogicalOperator::kAggregation,
+         .children = {gt},
+         .target_list = {NamedExpression("cd", AggregateExpressionExp(
+                                                   AggregationType::kCount,
+                                                   ColumnValueExp("t.v"),
+                                                   /*distinct=*/true)),
+                         NamedExpression("ad", AggregateExpressionExp(
+                                                   AggregationType::kArrayAgg,
+                                                   ColumnValueExp("t.v"),
+                                                   /*distinct=*/true))},
+         .grouping_sets = {ColumnValueExp("t.g")}});
+    const auto dn = normalize::NormalizeMemoRoot(m, dagg);
+
+    ASSERT_EQ(dn.GetStatus(), Status::kSuccess);
+    const auto& da = m.Get(dn.Value().root).expressions.front();
+    ASSERT_EQ(da.operation, LogicalOperator::kAggregation);
+    EXPECT_TRUE(
+        da.target_list[0].expression->AsAggregateExpression().Distinct());
+    EXPECT_TRUE(
+        da.target_list[1].expression->AsAggregateExpression().Distinct());
+
+    // (b) With NOT NULL group key `g` and nullable `v` under UNIQUE(g, v),
+    //     COUNT(DISTINCT v) strips DISTINCT (null-rejected arg only), while
+    //     ARRAY_AGG(DISTINCT v) keeps DISTINCT because `v` is nullable.
+    Memo m_nn;
+    (void)m_nn.Build({"tnn"});
+    Column c_gnn("g", ValueType::kInt64, Constraint(Constraint::kNotNull));
+    Column c_vnull("v", ValueType::kInt64);
+    m_nn.SetTableSchemas({{"tnn", Schema("tnn", {c_gnn, c_vnull})}});
+    m_nn.SetTableUniqueKeys({{"tnn", {{"g", "v"}}}});
+    const GroupId gtnn = m_nn.EnsureGroup({"tnn"});
+    const GroupId dagg_nn = m_nn.EnsureDerivedGroup({"tnn"}, "dist_strip_nn");
+    m_nn.AddExpression(
+        dagg_nn,
+        {.operation = LogicalOperator::kAggregation,
+         .children = {gtnn},
+         .target_list = {NamedExpression("cd", AggregateExpressionExp(
+                                                   AggregationType::kCount,
+                                                   ColumnValueExp("tnn.v"),
+                                                   /*distinct=*/true)),
+                         NamedExpression("ad", AggregateExpressionExp(
+                                                   AggregationType::kArrayAgg,
+                                                   ColumnValueExp("tnn.v"),
+                                                   /*distinct=*/true))},
+         .grouping_sets = {ColumnValueExp("tnn.g")}});
+    const auto dn_nn = normalize::NormalizeMemoRoot(m_nn, dagg_nn);
+
+    ASSERT_EQ(dn_nn.GetStatus(), Status::kSuccess);
+    const auto& da_nn = m_nn.Get(dn_nn.Value().root).expressions.front();
+    ASSERT_EQ(da_nn.operation, LogicalOperator::kAggregation);
+    EXPECT_FALSE(
+        da_nn.target_list[0].expression->AsAggregateExpression().Distinct());
+    EXPECT_TRUE(
+        da_nn.target_list[1].expression->AsAggregateExpression().Distinct());
+  }
+
+  // 4. Window Top-K, 1-row partition fold, PARTITION BY FD normalization, and
+  //    min-sort scheduling.
+  {
+    Memo m;
+    (void)m.Build({"t"});
+    Column c_pk("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey));
+    Column c_a("a", ValueType::kInt64, Constraint(Constraint::kNotNull));
+    Column c_b("b", ValueType::kInt64);
+    m.SetTableSchemas({{"t", Schema("t", {c_pk, c_a, c_b})}});
+    const GroupId gt = m.EnsureGroup({"t"});
+
+    // 4a. Unpartitioned ROW_NUMBER() <= 5 -> ranking_limit=5 + pushed kTopN.
+    const GroupId w1 = m.EnsureDerivedGroup({"t"}, "w_topk");
+    m.AddExpression(
+        w1, {.operation = LogicalOperator::kWindow,
+             .children = {gt},
+             .target_list = {NamedExpression(
+                 "rn", make_win_call("ROW_NUMBER", {}, {},
+                                     {{.expression = ColumnValueExp("t.a"),
+                                       .ascending = true}}))}});
+    const GroupId s1 = m.EnsureDerivedGroup({"t"}, "sel_topk");
+    m.AddExpression(s1,
+                    {.operation = LogicalOperator::kSelection,
+                     .children = {w1},
+                     .predicate = BinaryExpressionExp(
+                         ColumnValueExp("rn"), BinaryOperation::kLessThanEquals,
+                         ConstantValueExp(Value(int64_t{5})))});
+
+    const auto n_topk = normalize::NormalizeMemoRoot(m, s1);
+
+    ASSERT_EQ(n_topk.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(has_op(m, n_topk.Value().root, LogicalOperator::kTopN));
+    const auto& sel_e = m.Get(n_topk.Value().root).expressions.front();
+    const auto& win_e = m.Get(sel_e.children[0]).expressions.front();
+    EXPECT_EQ(win_e.ranking_limit, std::optional<size_t>{5});
+
+    // 4b. Singleton partition fold: PARTITION BY PK folds ROW_NUMBER & SUM(a)
+    //     and eliminates kWindow -> kProjection; mixed unfoldable NTILE stays.
+    const GroupId w_fold = m.EnsureDerivedGroup({"t"}, "w_fold");
+    m.AddExpression(
+        w_fold,
+        {.operation = LogicalOperator::kWindow,
+         .children = {gt},
+         .target_list = {
+             NamedExpression("rn", make_win_call("ROW_NUMBER", {},
+                                                 {ColumnValueExp("t.id")})),
+             NamedExpression("sa", make_win_call("SUM", {ColumnValueExp("t.a")},
+                                                 {ColumnValueExp("t.id")}))},
+         .partition_by = {ColumnValueExp("t.id")}});
+    const auto n_fold = normalize::NormalizeMemoRoot(m, w_fold);
+
+    ASSERT_EQ(n_fold.GetStatus(), Status::kSuccess);
+    EXPECT_FALSE(has_op(m, n_fold.Value().root, LogicalOperator::kWindow));
+    EXPECT_TRUE(has_op(m, n_fold.Value().root, LogicalOperator::kProjection));
+
+    // 4c. PARTITION BY FD + constant + duplicate normalization on non-foldable
+    //     window (NTILE(4) OVER (PARTITION BY t.id, t.b, 42, t.id)).
+    const GroupId w_pb = m.EnsureDerivedGroup({"t"}, "w_pb");
+    m.AddExpression(
+        w_pb,
+        {.operation = LogicalOperator::kWindow,
+         .children = {gt},
+         .target_list = {NamedExpression(
+             "nt", make_win_call("NTILE", {ConstantValueExp(Value(int64_t{4}))},
+                                 {ColumnValueExp("t.id"), ColumnValueExp("t.b"),
+                                  ConstantValueExp(Value(int64_t{42})),
+                                  ColumnValueExp("t.id")}))},
+         .partition_by = {ColumnValueExp("t.id"), ColumnValueExp("t.b"),
+                          ConstantValueExp(Value(int64_t{42})),
+                          ColumnValueExp("t.id")}});
+    const auto n_pb = normalize::NormalizeMemoRoot(m, w_pb);
+
+    ASSERT_EQ(n_pb.GetStatus(), Status::kSuccess);
+    const auto& pb_e = m.Get(n_pb.Value().root).expressions.front();
+    ASSERT_EQ(pb_e.operation, LogicalOperator::kWindow);
+    EXPECT_EQ(pb_e.partition_by.size(), 1U);
+    EXPECT_EQ(pb_e.partition_by[0]->ToString(), "t.id");
+
+    // 4d. Window min-sort scheduling: Projection -> Sort(t.a) -> W2(PB t.b) ->
+    //     W1(PB t.a) swaps W1 above W2 so W1 delivers Sort(t.a).
+    const GroupId wa = m.EnsureDerivedGroup({"t"}, "wa");
+    m.AddExpression(
+        wa, {.operation = LogicalOperator::kWindow,
+             .children = {gt},
+             .target_list = {NamedExpression(
+                 "ra", make_win_call("ROW_NUMBER", {}, {ColumnValueExp("t.a")},
+                                     {{.expression = ColumnValueExp("t.a"),
+                                       .ascending = true}}))},
+             .partition_by = {ColumnValueExp("t.a")}});
+    const GroupId wb = m.EnsureDerivedGroup({"t"}, "wb");
+    m.AddExpression(
+        wb, {.operation = LogicalOperator::kWindow,
+             .children = {wa},
+             .target_list = {NamedExpression(
+                 "rb", make_win_call("ROW_NUMBER", {}, {ColumnValueExp("t.b")},
+                                     {{.expression = ColumnValueExp("t.b"),
+                                       .ascending = true}}))},
+             .partition_by = {ColumnValueExp("t.b")}});
+    const GroupId srt = m.EnsureDerivedGroup({"t"}, "srt_a");
+    m.AddExpression(
+        srt, {.operation = LogicalOperator::kSort,
+              .children = {wb},
+              .target_list = {NamedExpression("", ColumnValueExp("t.a"))},
+              .sort_ascending = {true}});
+    const GroupId pr = m.EnsureDerivedGroup({"t"}, "pr_win");
+    m.AddExpression(
+        pr, {.operation = LogicalOperator::kProjection,
+             .children = {srt},
+             .target_list = {NamedExpression("a", ColumnValueExp("t.a")),
+                             NamedExpression("ra", ColumnValueExp("ra")),
+                             NamedExpression("rb", ColumnValueExp("rb"))}});
+
+    const auto n_sched = normalize::NormalizeMemoRoot(m, pr);
+
+    ASSERT_EQ(n_sched.GetStatus(), Status::kSuccess);
+    const auto& pr_e = m.Get(n_sched.Value().root).expressions.front();
+    const auto& srt_e = m.Get(pr_e.children[0]).expressions.front();
+    const auto& top_w = m.Get(srt_e.children[0]).expressions.front();
+    ASSERT_EQ(top_w.operation, LogicalOperator::kWindow);
+    EXPECT_EQ(top_w.target_list[0].name, "ra");
+    const auto& bot_w = m.Get(top_w.children[0]).expressions.front();
+    ASSERT_EQ(bot_w.operation, LogicalOperator::kWindow);
+    EXPECT_EQ(bot_w.target_list[0].name, "rb");
+  }
+}
+
+TEST(CascadesTest, Stage1bGeneralizedJoinElimAndRecursiveDepthRules) {
+  const auto has_op = [](const Memo& m, GroupId root, LogicalOperator target) {
+    std::vector<GroupId> stack{root};
+    std::unordered_set<GroupId> seen;
+    while (!stack.empty()) {
+      const GroupId g = stack.back();
+      stack.pop_back();
+      if (!seen.insert(g).second) {
+        continue;
+      }
+      for (const LogicalExpression& e : m.Get(g).expressions) {
+        if (e.operation == target) {
+          return true;
+        }
+        for (GroupId c : e.children) {
+          stack.push_back(c);
+        }
+      }
+    }
+    return false;
+  };
+  const auto col_eq = [](const char* l, const char* r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+
+  // 1. 3-table LEFT JOIN elimination (composite PK) + RIGHT JOIN elimination +
+  //    refusal on throwing RHS filter.
+  {
+    Memo m;
+    (void)m.Build({"a", "b", "c"});
+    const Schema sc_a("a", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))});
+    const Schema sc_b(
+        "b", {Column("id", ValueType::kInt64), Column("k1", ValueType::kInt64),
+              Column("k2", ValueType::kInt64)});
+    const Schema sc_c(
+        "c", {Column("k1", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+              Column("k2", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+              Column("v", ValueType::kInt64)});
+    m.SetTableSchemas({{"a", sc_a}, {"b", sc_b}, {"c", sc_c}});
+    m.SetTableUniqueKeys({{"c", {{"k1", "k2"}}}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId jab = m.EnsureDerivedGroup({"a", "b"}, "jab");
+    m.AddExpression(jab, {.operation = LogicalOperator::kJoin,
+                          .children = {ga, gb},
+                          .predicate = col_eq("a.id", "b.id")});
+    const GroupId lj = m.EnsureDerivedGroup({"a", "b", "c"}, "lj_c");
+    m.AddExpression(lj, {.operation = LogicalOperator::kOuterJoin,
+                         .children = {jab, gc},
+                         .predicate = BinaryExpressionExp(
+                             col_eq("b.k1", "c.k1"), BinaryOperation::kAnd,
+                             col_eq("b.k2", "c.k2")),
+                         .join_type = 0});
+    const GroupId proj = m.EnsureDerivedGroup({"a", "b", "c"}, "proj_ab");
+    m.AddExpression(
+        proj, {.operation = LogicalOperator::kProjection,
+               .children = {lj},
+               .target_list = {NamedExpression("id", ColumnValueExp("a.id"))}});
+
+    const auto norm = normalize::NormalizeMemoRoot(m, proj);
+
+    ASSERT_EQ(norm.GetStatus(), Status::kSuccess);
+    EXPECT_FALSE(has_op(m, norm.Value().root, LogicalOperator::kOuterJoin));
+    EXPECT_EQ(m.Get(norm.Value().root).relations,
+              (std::vector<std::string>{"a", "b"}));
+
+    // RIGHT JOIN dropping unused unique LHS (`a` PK) when only `b` is
+    // projected.
+    const GroupId rj = m.EnsureDerivedGroup({"a", "b"}, "rj_ab");
+    m.AddExpression(rj, {.operation = LogicalOperator::kOuterJoin,
+                         .children = {ga, gb},
+                         .predicate = col_eq("a.id", "b.id"),
+                         .join_type = 1});
+    const GroupId proj_b = m.EnsureDerivedGroup({"a", "b"}, "proj_b");
+    m.AddExpression(
+        proj_b,
+        {.operation = LogicalOperator::kProjection,
+         .children = {rj},
+         .target_list = {NamedExpression("id", ColumnValueExp("b.id"))}});
+
+    const auto rn = normalize::NormalizeMemoRoot(m, proj_b);
+
+    ASSERT_EQ(rn.GetStatus(), Status::kSuccess);
+    EXPECT_FALSE(has_op(m, rn.Value().root, LogicalOperator::kOuterJoin));
+    EXPECT_EQ(m.Get(rn.Value().root).relations,
+              (std::vector<std::string>{"b"}));
+  }
+
+  // 2. Generalized INNER JOIN FK elimination (composite enforced FK), plus
+  //    refusals on NOT ENFORCED, nullable child FK, and filtered parent scan.
+  for (const int mode : {0, 1, 2, 3}) {
+    // mode 0: enforced composite NOT NULL FK -> eliminates parent `p`.
+    // mode 1: NOT ENFORCED FK -> must NOT eliminate.
+    // mode 2: nullable second child FK column -> must NOT eliminate.
+    // mode 3: parent scan has filter -> must NOT eliminate.
+    Memo m;
+    (void)m.Build({"c", "p"});
+    const Schema sc_c(
+        "c",
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("fk1", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         mode == 2 ? Column("fk2", ValueType::kInt64)
+                   : Column("fk2", ValueType::kInt64,
+                            Constraint(Constraint::kNotNull))});
+    const Schema sc_p(
+        "p", {Column("k1", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+              Column("k2", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+              Column("active", ValueType::kInt64)});
+    m.SetTableSchemas({{"c", sc_c}, {"p", sc_p}});
+    m.SetTableUniqueKeys({{"p", {{"k1", "k2"}}}});
+    m.SetTableForeignKeys({{"c",
+                            {TableForeignKey{.name = "fk_cp",
+                                             .child_columns = {"fk1", "fk2"},
+                                             .parent_table = "p",
+                                             .parent_columns = {"k1", "k2"},
+                                             .enforced = (mode != 1)}}}});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId gp = m.EnsureGroup({"p"});
+    if (mode == 3) {
+      m.MergeScanFilter(
+          gp, BinaryExpressionExp(ColumnValueExp("p.active"),
+                                  BinaryOperation::kEquals,
+                                  ConstantValueExp(Value(int64_t{1}))));
+    }
+    const GroupId jg = m.EnsureDerivedGroup({"c", "p"}, "fk_inner");
+    m.AddExpression(jg, {.operation = LogicalOperator::kJoin,
+                         .children = {gc, gp},
+                         .predicate = BinaryExpressionExp(
+                             col_eq("c.fk1", "p.k1"), BinaryOperation::kAnd,
+                             col_eq("c.fk2", "p.k2"))});
+    const GroupId proj = m.EnsureDerivedGroup({"c", "p"}, "proj_c");
+    m.AddExpression(
+        proj, {.operation = LogicalOperator::kProjection,
+               .children = {jg},
+               .target_list = {NamedExpression("id", ColumnValueExp("c.id"))}});
+
+    const auto norm = normalize::NormalizeMemoRoot(m, proj);
+
+    ASSERT_EQ(norm.GetStatus(), Status::kSuccess) << "mode=" << mode;
+    EXPECT_EQ(has_op(m, norm.Value().root, LogicalOperator::kJoin), mode != 0)
+        << "mode=" << mode;
+    if (mode == 0) {
+      EXPECT_EQ(m.Get(norm.Value().root).relations,
+                (std::vector<std::string>{"c"}));
+    }
+  }
+
+  // 3. Empty-RHS AntiJoin fold + RIGHT JOIN -> AntiJoin.
+  {
+    Memo m;
+    (void)m.Build({"a", "b"});
+    m.SetTableSchemas(
+        {{"a", Schema("a", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})},
+         {"b", Schema("b", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kNotNull))})}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId eb = m.EnsureDerivedGroup({"b"}, "empty_b");
+    m.AddExpression(eb,
+                    {.operation = LogicalOperator::kEmpty, .children = {gb}});
+    const GroupId aj = m.EnsureDerivedGroup({"a", "b"}, "anti_emp");
+    m.AddExpression(
+        aj, {.operation = LogicalOperator::kAntiJoin,
+             .children = {ga, eb},
+             .predicate = col_eq("a.id", "b.id"),
+             .join_type = static_cast<uint8_t>(JoinKind::kNullAwareAnti)});
+    const GroupId pa = m.EnsureDerivedGroup({"a", "b"}, "proj_a");
+    m.AddExpression(
+        pa, {.operation = LogicalOperator::kProjection,
+             .children = {aj},
+             .target_list = {NamedExpression("id", ColumnValueExp("a.id"))}});
+
+    const auto na = normalize::NormalizeMemoRoot(m, pa);
+
+    ASSERT_EQ(na.GetStatus(), Status::kSuccess);
+    EXPECT_FALSE(has_op(m, na.Value().root, LogicalOperator::kAntiJoin));
+    EXPECT_EQ(m.Get(na.Value().root).relations,
+              (std::vector<std::string>{"a"}));
+
+    // RIGHT JOIN ... WHERE a.id IS NULL -> kAntiJoin(b, a).
+    const GroupId rj = m.EnsureDerivedGroup({"a", "b"}, "rj_anti");
+    m.AddExpression(rj, {.operation = LogicalOperator::kOuterJoin,
+                         .children = {ga, gb},
+                         .predicate = col_eq("a.id", "b.id"),
+                         .join_type = 1});
+    const GroupId sel = m.EnsureDerivedGroup({"a", "b"}, "sel_null_a");
+    m.AddExpression(sel,
+                    {.operation = LogicalOperator::kSelection,
+                     .children = {rj},
+                     .predicate = UnaryExpressionExp(ColumnValueExp("a.id"),
+                                                     UnaryOperation::kIsNull)});
+    const GroupId pb = m.EnsureDerivedGroup({"a", "b"}, "proj_b_anti");
+    m.AddExpression(
+        pb, {.operation = LogicalOperator::kProjection,
+             .children = {sel},
+             .target_list = {NamedExpression("id", ColumnValueExp("b.id"))}});
+
+    const auto nr = normalize::NormalizeMemoRoot(m, pb);
+
+    ASSERT_EQ(nr.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(has_op(m, nr.Value().root, LogicalOperator::kAntiJoin));
+    EXPECT_FALSE(has_op(m, nr.Value().root, LogicalOperator::kOuterJoin));
+  }
+
+  // 4. Recursive CTE depth = K, partial pushdown with safe sibling, and
+  //    contradictory/negative range -> kEmpty (refuses ParameterSlot & throw).
+  {
+    Memo m;
+    (void)m.Build({"r"});
+    m.SetTableSchemas({{"r", Schema("r", {Column("d", ValueType::kInt64),
+                                          Column("v", ValueType::kInt64)})}});
+    const GroupId cte_g = m.EnsureDerivedGroup({"r"}, "rcte_eq");
+    LogicalExpression cte{.operation = LogicalOperator::kRecursiveCte,
+                          .cte_name = "r"};
+    cte.depth_spec =
+        RecursiveDepthSpec{.column = "d", .lower = 0, .upper = 100};
+    m.AddExpression(cte_g, cte);
+
+    // 4a. depth = 3 AND r.v > 10 -> depth_spec [3, 3] + residual r.v > 10.
+    const GroupId sel_eq = m.EnsureDerivedGroup({"r"}, "sel_eq_mix");
+    m.AddExpression(
+        sel_eq, {.operation = LogicalOperator::kSelection,
+                 .children = {cte_g},
+                 .predicate = BinaryExpressionExp(
+                     BinaryExpressionExp(ColumnValueExp("r.d"),
+                                         BinaryOperation::kEquals,
+                                         ConstantValueExp(Value(int64_t{3}))),
+                     BinaryOperation::kAnd,
+                     BinaryExpressionExp(
+                         ColumnValueExp("r.v"), BinaryOperation::kGreaterThan,
+                         ConstantValueExp(Value(int64_t{10}))))});
+    const auto n_eq = normalize::NormalizeMemoRoot(m, sel_eq);
+
+    ASSERT_EQ(n_eq.GetStatus(), Status::kSuccess);
+    const auto& se = m.Get(n_eq.Value().root).expressions.front();
+    ASSERT_EQ(se.operation, LogicalOperator::kSelection);
+    ASSERT_EQ(se.children.size(), 1U);
+    const auto& ce = m.Get(se.children[0]).expressions.front();
+    ASSERT_TRUE(ce.depth_spec.has_value());
+    EXPECT_EQ(ce.depth_spec->lower, 3);
+    EXPECT_EQ(ce.depth_spec->upper, 3);
+
+    // 4b. depth = 3 AND depth = 5 -> empty depth_spec [1, 0] (zero recursive
+    //     steps while keeping depth-0 anchor error semantics).
+    const GroupId sel_contra = m.EnsureDerivedGroup({"r"}, "sel_contra");
+    m.AddExpression(sel_contra,
+                    {.operation = LogicalOperator::kSelection,
+                     .children = {cte_g},
+                     .predicate = BinaryExpressionExp(
+                         BinaryExpressionExp(
+                             ColumnValueExp("r.d"), BinaryOperation::kEquals,
+                             ConstantValueExp(Value(int64_t{3}))),
+                         BinaryOperation::kAnd,
+                         BinaryExpressionExp(
+                             ColumnValueExp("r.d"), BinaryOperation::kEquals,
+                             ConstantValueExp(Value(int64_t{5}))))});
+    const auto n_contra = normalize::NormalizeMemoRoot(m, sel_contra);
+
+    ASSERT_EQ(n_contra.GetStatus(), Status::kSuccess);
+    const auto& contra_e = m.Get(n_contra.Value().root).expressions.front();
+    ASSERT_EQ(contra_e.operation, LogicalOperator::kRecursiveCte);
+    ASSERT_TRUE(contra_e.depth_spec.has_value());
+    EXPECT_GT(contra_e.depth_spec->lower, contra_e.depth_spec->upper);
+
+    // 4c. depth = @param must NOT bake parameter literal into depth_spec.
+    const GroupId sel_param = m.EnsureDerivedGroup({"r"}, "sel_param");
+    m.AddExpression(
+        sel_param,
+        {.operation = LogicalOperator::kSelection,
+         .children = {cte_g},
+         .predicate = BinaryExpressionExp(
+             ColumnValueExp("r.d"), BinaryOperation::kEquals,
+             std::make_shared<ParameterSlot>(0, Value(int64_t{3})))});
+    const auto n_param = normalize::NormalizeMemoRoot(m, sel_param);
+
+    ASSERT_EQ(n_param.GetStatus(), Status::kSuccess);
+    EXPECT_FALSE(RboPassFired(n_param.Value(), "simplify_setops_unnest_cte"));
+
+    // 4d. depth = 3 AND 1 / r.v > 0 must NOT reorder past throwing sibling.
+    const GroupId sel_throw = m.EnsureDerivedGroup({"r"}, "sel_throw");
+    m.AddExpression(
+        sel_throw,
+        {.operation = LogicalOperator::kSelection,
+         .children = {cte_g},
+         .predicate = BinaryExpressionExp(
+             BinaryExpressionExp(ColumnValueExp("r.d"),
+                                 BinaryOperation::kEquals,
+                                 ConstantValueExp(Value(int64_t{3}))),
+             BinaryOperation::kAnd,
+             BinaryExpressionExp(
+                 BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                     BinaryOperation::kDivide,
+                                     ColumnValueExp("r.v")),
+                 BinaryOperation::kGreaterThan,
+                 ConstantValueExp(Value(int64_t{0}))))});
+    const auto n_throw = normalize::NormalizeMemoRoot(m, sel_throw);
+
+    ASSERT_EQ(n_throw.GetStatus(), Status::kSuccess);
+    EXPECT_FALSE(RboPassFired(n_throw.Value(), "simplify_setops_unnest_cte"));
+  }
+}
+
+TEST(CascadesTest, Stage1bRboSoundnessRegressions) {
+  const auto has_op = [](const Memo& m, GroupId root, LogicalOperator target) {
+    std::vector<GroupId> stack{root};
+    std::unordered_set<GroupId> seen;
+    while (!stack.empty()) {
+      const GroupId g = stack.back();
+      stack.pop_back();
+      if (!seen.insert(g).second) {
+        continue;
+      }
+      for (const LogicalExpression& e : m.Get(g).expressions) {
+        if (e.operation == target) {
+          return true;
+        }
+        for (GroupId c : e.children) {
+          stack.push_back(c);
+        }
+      }
+    }
+    return false;
+  };
+  const auto make_win = [](std::string fn, std::vector<Expression> args,
+                           std::vector<Expression> pb = {},
+                           std::vector<WindowOrderTerm> ob = {}) {
+    auto w = std::make_shared<WindowFunctionCallExpression>();
+    w->function = std::move(fn);
+    w->args = std::move(args);
+    w->partition_by = std::move(pb);
+    w->order_by = std::move(ob);
+    return w;
+  };
+
+  // B1: PipelineLowering execution parity for UNIQUE(g, v) with nullable `g`
+  // vs NOT NULL `g`, plus NullHandling/ArrayElementSqlType preservation.
+  {
+    const std::string db_name = "stage1b_b1_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    TransactionContext setup = db->BeginContext();
+    const Schema sc_null("u_null", {Column("g", ValueType::kInt64),
+                                    Column("v", ValueType::kInt64)});
+    ASSERT_SUCCESS(db->CreateTable(setup, sc_null).GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_null,
+                          setup.GetTable("u_null"));
+    ASSERT_SUCCESS(
+        tbl_null->Insert(setup.txn_, Row({Value(), Value(int64_t{10})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tbl_null->Insert(setup.txn_, Row({Value(), Value(int64_t{10})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tbl_null->Insert(setup.txn_, Row({Value(), Value()})).GetStatus());
+    ASSERT_SUCCESS(
+        tbl_null
+            ->Insert(setup.txn_, Row({Value(int64_t{1}), Value(int64_t{10})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tbl_null
+            ->Insert(setup.txn_, Row({Value(int64_t{1}), Value(int64_t{20})}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->RefreshStatistics(setup, "u_null"));
+    ASSERT_SUCCESS(setup.PreCommit());
+
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_null,
+                          tx.GetStats("u_null"));
+
+    Memo m;
+    (void)m.Build({"u_null"});
+    m.SetTableSchemas({{"u_null", sc_null}});
+    m.SetTableUniqueKeys({{"u_null", {{"g", "v"}}}});
+    const GroupId g0 = m.EnsureGroup({"u_null"});
+    const GroupId agg_g = m.EnsureDerivedGroup({"u_null"}, "b1_null_g");
+    m.AddExpression(
+        agg_g,
+        {.operation = LogicalOperator::kAggregation,
+         .children = {g0},
+         .target_list = {NamedExpression("cd", AggregateExpressionExp(
+                                                   AggregationType::kCount,
+                                                   ColumnValueExp("u_null.v"),
+                                                   /*distinct=*/true)),
+                         NamedExpression("sd", AggregateExpressionExp(
+                                                   AggregationType::kSum,
+                                                   ColumnValueExp("u_null.v"),
+                                                   /*distinct=*/true))},
+         .grouping_sets = {ColumnValueExp("u_null.g")}});
+
+    const auto norm = normalize::NormalizeMemoRoot(m, agg_g);
+
+    ASSERT_EQ(norm.GetStatus(), Status::kSuccess);
+    const auto& ae = m.Get(norm.Value().root).expressions.front();
+    ASSERT_EQ(ae.operation, LogicalOperator::kAggregation);
+    EXPECT_TRUE(
+        ae.target_list[0].expression->AsAggregateExpression().Distinct());
+    EXPECT_TRUE(
+        ae.target_list[1].expression->AsAggregateExpression().Distinct());
+
+    const Plan scan = std::make_shared<FullScanPlan>(*tbl_null, *st_null);
+    const Plan plan = std::make_shared<HashAggregatePlan>(
+        scan, AggregatePayload{.group_keys = {NamedExpression(
+                                   "g", ColumnValueExp("u_null.g"))},
+                               .aggregates = ae.target_list});
+    auto drain = [](const Plan& p, TransactionContext& ctx) {
+      auto exec_or = PipelineLowering::LowerToExecutor(p, ctx);
+      EXPECT_TRUE(exec_or.HasValue()) << ToString(exec_or.GetStatus());
+      std::vector<Row> rows;
+      if (!exec_or.HasValue()) {
+        return rows;
+      }
+      Executor exec = exec_or.MoveValue();
+      DataChunk chunk;
+      while (exec->NextBatch(&chunk, 128)) {
+        for (size_t i = 0; i < chunk.Size(); ++i) {
+          rows.push_back(chunk.RowAt(i));
+        }
+      }
+      std::ranges::sort(rows, [](const Row& a, const Row& b) {
+        return a.ToString() < b.ToString();
+      });
+      return rows;
+    };
+    const auto rows = drain(plan, tx);
+    ASSERT_EQ(rows.size(), 2U);
+    bool saw_null_group = false;
+    bool saw_one_group = false;
+    for (const Row& r : rows) {
+      if (r[0].IsNull()) {
+        saw_null_group = true;
+        EXPECT_EQ(r[1], Value(int64_t{1}));
+        EXPECT_EQ(r[2], Value(int64_t{10}));
+      } else if (r[0] == Value(int64_t{1})) {
+        saw_one_group = true;
+        EXPECT_EQ(r[1], Value(int64_t{2}));
+        EXPECT_EQ(r[2], Value(int64_t{30}));
+      }
+    }
+    EXPECT_TRUE(saw_null_group);
+    EXPECT_TRUE(saw_one_group);
+    ASSERT_SUCCESS(tx.Abort());
+
+    // Guard NullHandling::kIgnoreNulls & non-empty ArrayElementSqlType on
+    // NOT NULL UNIQUE(g, v) + UniqueAggElim empty target name / IGNORE NULLS.
+    Memo m_meta;
+    (void)m_meta.Build({"t"});
+    m_meta.SetTableSchemas(
+        {{"t", Schema("t", {Column("g", ValueType::kInt64,
+                                   Constraint(Constraint::kNotNull)),
+                            Column("v", ValueType::kInt64,
+                                   Constraint(Constraint::kNotNull))})}});
+    m_meta.SetTableUniqueKeys({{"t", {{"g", "v"}}}});
+    const GroupId gt = m_meta.EnsureGroup({"t"});
+    auto agg_ign = std::make_shared<AggregateExpression>(
+        AggregationType::kArrayAgg, ColumnValueExp("t.v"), /*distinct=*/true);
+    agg_ign->SetNullHandling(NullHandling::kIgnore);
+    auto agg_elem = std::make_shared<AggregateExpression>(
+        AggregationType::kArrayAgg, ColumnValueExp("t.v"), /*distinct=*/true);
+    agg_elem->SetArrayElementSqlType("INT64");
+    const GroupId am = m_meta.EnsureDerivedGroup({"t"}, "b1_meta_keep");
+    m_meta.AddExpression(am, {.operation = LogicalOperator::kAggregation,
+                              .children = {gt},
+                              .target_list = {NamedExpression("a1", agg_ign),
+                                              NamedExpression("a2", agg_elem)},
+                              .grouping_sets = {ColumnValueExp("t.g")}});
+
+    const auto nm = normalize::NormalizeMemoRoot(m_meta, am);
+
+    ASSERT_EQ(nm.GetStatus(), Status::kSuccess);
+    const auto& ame = m_meta.Get(nm.Value().root).expressions.front();
+    EXPECT_TRUE(
+        ame.target_list[0].expression->AsAggregateExpression().Distinct());
+    EXPECT_EQ(ame.target_list[0]
+                  .expression->AsAggregateExpression()
+                  .GetNullHandling(),
+              NullHandling::kIgnore);
+    EXPECT_TRUE(
+        ame.target_list[1].expression->AsAggregateExpression().Distinct());
+    EXPECT_EQ(ame.target_list[1]
+                  .expression->AsAggregateExpression()
+                  .ArrayElementSqlType(),
+              "INT64");
+
+    // Nit (a): UniqueAggElim refuses unnamed target.
+    Memo m_ua;
+    (void)m_ua.Build({"t"});
+    m_ua.SetTableSchemas(
+        {{"t", Schema("t", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("v", ValueType::kInt64)})}});
+    const GroupId gua = m_ua.EnsureGroup({"t"});
+    const GroupId ua_g = m_ua.EnsureDerivedGroup({"t"}, "ua_unnamed");
+    m_ua.AddExpression(
+        ua_g,
+        {.operation = LogicalOperator::kAggregation,
+         .children = {gua},
+         .target_list = {NamedExpression(
+             "", AggregateExpressionExp(AggregationType::kCount, nullptr))},
+         .grouping_sets = {ColumnValueExp("t.id")}});
+    const auto n_ua = normalize::NormalizeMemoRoot(m_ua, ua_g);
+    ASSERT_EQ(n_ua.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(has_op(m_ua, n_ua.Value().root, LogicalOperator::kAggregation));
+  }
+
+  // B2: fd_group_by_key_pruning guards for multi-table bare cols, mixed
+  // agg+col targets, alias shadowing, and non-root qualifier preservation.
+  {
+    // B2(a): Multi-table bare column `v` above must NOT drop `t1.v`.
+    Memo m;
+    (void)m.Build({"t1", "t2"});
+    m.SetTableSchemas(
+        {{"t1", Schema("t1", {Column("id", ValueType::kInt64,
+                                     Constraint(Constraint::kPrimaryKey)),
+                              Column("v", ValueType::kInt64)})},
+         {"t2", Schema("t2", {Column("id", ValueType::kInt64,
+                                     Constraint(Constraint::kPrimaryKey)),
+                              Column("w", ValueType::kInt64)})}});
+    const GroupId g1 = m.EnsureGroup({"t1"});
+    const GroupId g2 = m.EnsureGroup({"t2"});
+    const GroupId jg = m.EnsureDerivedGroup({"t1", "t2"}, "b2_j");
+    m.AddExpression(jg, {.operation = LogicalOperator::kJoin,
+                         .children = {g1, g2},
+                         .predicate = BinaryExpressionExp(
+                             ColumnValueExp("t1.id"), BinaryOperation::kEquals,
+                             ColumnValueExp("t2.id"))});
+    const GroupId ag = m.EnsureDerivedGroup({"t1", "t2"}, "b2_agg_bare");
+    m.AddExpression(
+        ag,
+        {.operation = LogicalOperator::kAggregation,
+         .children = {jg},
+         .target_list = {NamedExpression(
+             "xs", AggregateExpressionExp(AggregationType::kArrayAgg,
+                                          ColumnValueExp("t2.w")))},
+         .grouping_sets = {ColumnValueExp("t1.id"), ColumnValueExp("t1.v")}});
+    const GroupId pr = m.EnsureDerivedGroup({"t1", "t2"}, "b2_pr_bare");
+    m.AddExpression(
+        pr, {.operation = LogicalOperator::kProjection,
+             .children = {ag},
+             .target_list = {NamedExpression("", ColumnValueExp("t1.id")),
+                             NamedExpression("", ColumnValueExp("v")),
+                             NamedExpression("xs", ColumnValueExp("xs"))}});
+
+    const auto nb = normalize::NormalizeMemoRoot(m, pr);
+
+    ASSERT_EQ(nb.GetStatus(), Status::kSuccess);
+    const auto& pe = m.Get(nb.Value().root).expressions.front();
+    const auto& ae = m.Get(pe.children[0]).expressions.front();
+    EXPECT_EQ(ae.grouping_sets.size(), 2U);
+
+    // B2(b) mixed COUNT(*) + t.v, B2(c) alias shadowing SUM(t.g) AS v, and
+    // B2(c) non-root qualified column preservation.
+    Memo m1;
+    (void)m1.Build({"t"});
+    m1.SetTableSchemas(
+        {{"t", Schema("t", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("v", ValueType::kInt64),
+                            Column("g", ValueType::kInt64)})}});
+    const GroupId gt = m1.EnsureGroup({"t"});
+
+    // Mixed agg + bare key inside target_list.
+    const GroupId ag_mix = m1.EnsureDerivedGroup({"t"}, "b2_mix");
+    m1.AddExpression(
+        ag_mix,
+        {.operation = LogicalOperator::kAggregation,
+         .children = {gt},
+         .target_list = {NamedExpression(
+             "mix",
+             BinaryExpressionExp(
+                 AggregateExpressionExp(AggregationType::kCount, nullptr),
+                 BinaryOperation::kAdd, ColumnValueExp("t.v")))},
+         .grouping_sets = {ColumnValueExp("t.id"), ColumnValueExp("t.v")}});
+    const GroupId pr_mix = m1.EnsureDerivedGroup({"t"}, "b2_pr_mix");
+    m1.AddExpression(
+        pr_mix,
+        {.operation = LogicalOperator::kProjection,
+         .children = {ag_mix},
+         .target_list = {NamedExpression("id", ColumnValueExp("t.id")),
+                         NamedExpression("mix", ColumnValueExp("mix"))}});
+    const auto nmix = normalize::NormalizeMemoRoot(m1, pr_mix);
+    ASSERT_EQ(nmix.GetStatus(), Status::kSuccess);
+    const auto& pm = m1.Get(nmix.Value().root).expressions.front();
+    EXPECT_EQ(m1.Get(pm.children[0]).expressions.front().grouping_sets.size(),
+              2U);
+
+    // Alias shadowing: SUM(t.g) AS v must NOT rewrite bare `v` above.
+    const GroupId ag_sh = m1.EnsureDerivedGroup({"t"}, "b2_shadow");
+    m1.AddExpression(
+        ag_sh,
+        {.operation = LogicalOperator::kAggregation,
+         .children = {gt},
+         .target_list = {NamedExpression(
+             "v", AggregateExpressionExp(AggregationType::kArrayAgg,
+                                         ColumnValueExp("t.g")))},
+         .grouping_sets = {ColumnValueExp("t.id"), ColumnValueExp("t.v")}});
+    const GroupId pr_sh = m1.EnsureDerivedGroup({"t"}, "b2_pr_shadow");
+    m1.AddExpression(
+        pr_sh,
+        {.operation = LogicalOperator::kProjection,
+         .children = {ag_sh},
+         .target_list = {NamedExpression("id", ColumnValueExp("t.id")),
+                         NamedExpression("out_v", ColumnValueExp("v"))}});
+    const auto nsh = normalize::NormalizeMemoRoot(m1, pr_sh);
+    ASSERT_EQ(nsh.GetStatus(), Status::kSuccess);
+    const auto& ps = m1.Get(nsh.Value().root).expressions.front();
+    EXPECT_EQ(m1.Get(ps.children[0]).expressions.front().grouping_sets.size(),
+              2U);
+
+    // Non-root Projection with unnamed qualified `t.v` must NOT strip `t.`.
+    // Use an OR predicate referencing both aggregate output `xs` and `t.v` so
+    // push_filter_through_ops cannot push the Selection below Projection.
+    const GroupId ag_nr = m1.EnsureDerivedGroup({"t"}, "b2_nr_agg");
+    m1.AddExpression(
+        ag_nr,
+        {.operation = LogicalOperator::kAggregation,
+         .children = {gt},
+         .target_list = {NamedExpression(
+             "xs", AggregateExpressionExp(AggregationType::kArrayAgg,
+                                          ColumnValueExp("t.g")))},
+         .grouping_sets = {ColumnValueExp("t.id"), ColumnValueExp("t.v")}});
+    const GroupId pr_nr = m1.EnsureDerivedGroup({"t"}, "b2_nr_pr");
+    m1.AddExpression(
+        pr_nr, {.operation = LogicalOperator::kProjection,
+                .children = {ag_nr},
+                .target_list = {NamedExpression("", ColumnValueExp("t.id")),
+                                NamedExpression("", ColumnValueExp("t.v")),
+                                NamedExpression("xs", ColumnValueExp("xs"))}});
+    const GroupId top_nr = m1.EnsureDerivedGroup({"t"}, "b2_nr_top");
+    m1.AddExpression(
+        top_nr, {.operation = LogicalOperator::kSelection,
+                 .children = {pr_nr},
+                 .predicate = BinaryExpressionExp(
+                     UnaryExpressionExp(ColumnValueExp("xs"),
+                                        UnaryOperation::kIsNotNull),
+                     BinaryOperation::kOr,
+                     BinaryExpressionExp(
+                         ColumnValueExp("t.v"), BinaryOperation::kGreaterThan,
+                         ConstantValueExp(Value(int64_t{0}))))});
+    const auto nnr = normalize::NormalizeMemoRoot(m1, top_nr);
+    ASSERT_EQ(nnr.GetStatus(), Status::kSuccess);
+    const auto& top_e = m1.Get(nnr.Value().root).expressions.front();
+    ASSERT_EQ(top_e.operation, LogicalOperator::kSelection);
+    const auto& mid_p = m1.Get(top_e.children[0]).expressions.front();
+    ASSERT_EQ(mid_p.operation, LogicalOperator::kProjection);
+    const auto& bot_a = m1.Get(mid_p.children[0]).expressions.front();
+    ASSERT_EQ(bot_a.operation, LogicalOperator::kAggregation);
+    EXPECT_EQ(bot_a.grouping_sets.size(), 2U);
+  }
+
+  // B3: OrderDemandDrop must keep kSort under all 5 omitted sketch aggregates
+  // and under aggregates with InnerLimit.
+  for (const AggregationType at :
+       {AggregationType::kHllMergePartial, AggregationType::kKllInitInt64,
+        AggregationType::kKllInitUint64, AggregationType::kKllInitDouble,
+        AggregationType::kKllMergePartial}) {
+    Memo m;
+    (void)m.Build({"a"});
+    m.SetTableSchemas({{"a", Schema("a", {Column("x", ValueType::kInt64),
+                                          Column("y", ValueType::kInt64)})}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId sa = m.EnsureDerivedGroup({"a"}, "b3_srt");
+    m.AddExpression(
+        sa, {.operation = LogicalOperator::kSort,
+             .children = {ga},
+             .target_list = {NamedExpression("", ColumnValueExp("a.x"))},
+             .sort_ascending = {true}});
+    const GroupId ag = m.EnsureDerivedGroup({"a"}, "b3_agg");
+    m.AddExpression(
+        ag, {.operation = LogicalOperator::kAggregation,
+             .children = {sa},
+             .target_list = {NamedExpression(
+                 "sk", AggregateExpressionExp(at, ColumnValueExp("a.y")))}});
+    const auto norm = normalize::NormalizeMemoRoot(m, ag);
+    ASSERT_EQ(norm.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(has_op(m, norm.Value().root, LogicalOperator::kSort));
+  }
+  {
+    Memo m;
+    (void)m.Build({"a"});
+    m.SetTableSchemas({{"a", Schema("a", {Column("x", ValueType::kInt64),
+                                          Column("y", ValueType::kInt64)})}});
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId sa = m.EnsureDerivedGroup({"a"}, "b3_lim_srt");
+    m.AddExpression(
+        sa, {.operation = LogicalOperator::kSort,
+             .children = {ga},
+             .target_list = {NamedExpression("", ColumnValueExp("a.x"))},
+             .sort_ascending = {true}});
+    auto lim_agg = std::make_shared<AggregateExpression>(AggregationType::kSum,
+                                                         ColumnValueExp("a.y"));
+    lim_agg->SetInnerLimit(5);
+    const GroupId ag = m.EnsureDerivedGroup({"a"}, "b3_lim_agg");
+    m.AddExpression(ag, {.operation = LogicalOperator::kAggregation,
+                         .children = {sa},
+                         .target_list = {NamedExpression("s", lim_agg)}});
+    const auto norm = normalize::NormalizeMemoRoot(m, ag);
+    ASSERT_EQ(norm.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(has_op(m, norm.Value().root, LogicalOperator::kSort));
+  }
+
+  // B4: TryFoldSingletonPartitionWindow (throwing PARTITION BY, framed ranking,
+  // LAG typed NULL & 3-arg type/signedness match) + volatile PARTITION BY
+  // dedup.
+  {
+    Memo m;
+    (void)m.Build({"t"});
+    Column c_u("u", ValueType::kInt64);
+    c_u.SetUnsigned(true);
+    m.SetTableSchemas(
+        {{"t", Schema("t", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("a", ValueType::kInt64),
+                            Column("b", ValueType::kInt64),
+                            Column("d", ValueType::kDouble), c_u})}});
+    const GroupId gt = m.EnsureGroup({"t"});
+
+    // B4(a): throwing PARTITION BY expression keeps kWindow.
+    const Expression div_pb =
+        BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                            BinaryOperation::kDivide, ColumnValueExp("t.b"));
+    const GroupId w_throw_pb = m.EnsureDerivedGroup({"t"}, "b4_throw_pb");
+    m.AddExpression(w_throw_pb,
+                    {.operation = LogicalOperator::kWindow,
+                     .children = {gt},
+                     .target_list = {NamedExpression(
+                         "rn", make_win("ROW_NUMBER", {},
+                                        {ColumnValueExp("t.id"), div_pb}))},
+                     .partition_by = {ColumnValueExp("t.id"), div_pb}});
+    const auto n_tpb = normalize::NormalizeMemoRoot(m, w_throw_pb);
+    ASSERT_EQ(n_tpb.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(has_op(m, n_tpb.Value().root, LogicalOperator::kWindow));
+
+    // B4(a): framed ROW_NUMBER() keeps kWindow.
+    auto framed_rn = make_win("ROW_NUMBER", {}, {ColumnValueExp("t.id")});
+    framed_rn->has_frame = true;
+    const GroupId w_frn = m.EnsureDerivedGroup({"t"}, "b4_framed_rn");
+    m.AddExpression(w_frn, {.operation = LogicalOperator::kWindow,
+                            .children = {gt},
+                            .target_list = {NamedExpression("rn", framed_rn)},
+                            .partition_by = {ColumnValueExp("t.id")}});
+    const auto n_frn = normalize::NormalizeMemoRoot(m, w_frn);
+    ASSERT_EQ(n_frn.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(has_op(m, n_frn.Value().root, LogicalOperator::kWindow));
+
+    // B4(b): 2-arg LAG(t.a, 1) emits typed CAST(NULL AS INT64); 3-arg mismatch
+    // LAG(t.d, 1, 0) and LAG(t.u, 1, 0) stay kWindow; matching LAG(t.a, 1, 0)
+    // folds.
+    const GroupId w_lag2 = m.EnsureDerivedGroup({"t"}, "b4_lag2");
+    m.AddExpression(
+        w_lag2,
+        {.operation = LogicalOperator::kWindow,
+         .children = {gt},
+         .target_list = {NamedExpression(
+             "la",
+             make_win(
+                 "LAG",
+                 {ColumnValueExp("t.a"), ConstantValueExp(Value(int64_t{1}))},
+                 {ColumnValueExp("t.id")},
+                 {{.expression = ColumnValueExp("t.a"), .ascending = true}}))},
+         .partition_by = {ColumnValueExp("t.id")}});
+    const auto n_lag2 = normalize::NormalizeMemoRoot(m, w_lag2);
+    ASSERT_EQ(n_lag2.GetStatus(), Status::kSuccess);
+    EXPECT_FALSE(has_op(m, n_lag2.Value().root, LogicalOperator::kWindow));
+    const auto& l2_proj = m.Get(n_lag2.Value().root).expressions.front();
+    ASSERT_EQ(l2_proj.operation, LogicalOperator::kProjection);
+    const Expression& l2_expr = l2_proj.target_list.back().expression;
+    ASSERT_EQ(l2_expr->Type(), TypeTag::kCastExp);
+    EXPECT_EQ(l2_expr->AsCastExpression().TargetValueType(), ValueType::kInt64);
+
+    // Matching 3-arg LAG(t.a, 1, 0) folds cleanly to 0.
+    const GroupId w_lag3 = m.EnsureDerivedGroup({"t"}, "b4_lag3_ok");
+    m.AddExpression(
+        w_lag3,
+        {.operation = LogicalOperator::kWindow,
+         .children = {gt},
+         .target_list = {NamedExpression(
+             "la3",
+             make_win(
+                 "LAG",
+                 {ColumnValueExp("t.a"), ConstantValueExp(Value(int64_t{1})),
+                  ConstantValueExp(Value(int64_t{0}))},
+                 {ColumnValueExp("t.id")},
+                 {{.expression = ColumnValueExp("t.a"), .ascending = true}}))},
+         .partition_by = {ColumnValueExp("t.id")}});
+    const auto n_lag3 = normalize::NormalizeMemoRoot(m, w_lag3);
+    ASSERT_EQ(n_lag3.GetStatus(), Status::kSuccess);
+    EXPECT_FALSE(has_op(m, n_lag3.Value().root, LogicalOperator::kWindow));
+    const auto& l3_proj = m.Get(n_lag3.Value().root).expressions.front();
+    ASSERT_EQ(l3_proj.operation, LogicalOperator::kProjection);
+    EXPECT_EQ(l3_proj.target_list.back().expression->ToString(), "0");
+
+    for (const char* col : {"t.d", "t.u"}) {
+      const GroupId w_mis =
+          m.EnsureDerivedGroup({"t"}, std::string("b4_lag_mis_") + col);
+      m.AddExpression(w_mis,
+                      {.operation = LogicalOperator::kWindow,
+                       .children = {gt},
+                       .target_list = {NamedExpression(
+                           "lm", make_win("LAG",
+                                          {ColumnValueExp(col),
+                                           ConstantValueExp(Value(int64_t{1})),
+                                           ConstantValueExp(Value(int64_t{0}))},
+                                          {ColumnValueExp("t.id")},
+                                          {{.expression = ColumnValueExp("t.a"),
+                                            .ascending = true}}))},
+                       .partition_by = {ColumnValueExp("t.id")}});
+      const auto n_mis = normalize::NormalizeMemoRoot(m, w_mis);
+      ASSERT_EQ(n_mis.GetStatus(), Status::kSuccess);
+      EXPECT_TRUE(has_op(m, n_mis.Value().root, LogicalOperator::kWindow))
+          << col;
+    }
+
+    // B4(c): volatile PARTITION BY RAND(), RAND() must NOT deduplicate.
+    const Expression rnd = FunctionCallExp("RAND", {});
+    const GroupId w_vol = m.EnsureDerivedGroup({"t"}, "b4_vol_pb");
+    m.AddExpression(
+        w_vol,
+        {.operation = LogicalOperator::kWindow,
+         .children = {gt},
+         .target_list = {NamedExpression(
+             "nt", make_win("NTILE", {ConstantValueExp(Value(int64_t{4}))},
+                            {rnd, rnd}))},
+         .partition_by = {rnd, rnd}});
+    const auto n_vol = normalize::NormalizeMemoRoot(m, w_vol);
+    ASSERT_EQ(n_vol.GetStatus(), Status::kSuccess);
+    const auto& vol_e = m.Get(n_vol.Value().root).expressions.front();
+    ASSERT_EQ(vol_e.operation, LogicalOperator::kWindow);
+    EXPECT_EQ(vol_e.partition_by.size(), 2U);
+  }
+
+  // B5: logical_window_topk must NOT push TopN past throwing sibling, EXCLUDE
+  // TIES, or FILTER (WHERE ...).
+  for (const int kind : {0, 1, 2, 3}) {
+    Memo m;
+    (void)m.Build({"t"});
+    m.SetTableSchemas({{"t", Schema("t", {Column("a", ValueType::kInt64),
+                                          Column("b", ValueType::kInt64)})}});
+    const GroupId gt = m.EnsureGroup({"t"});
+    const std::vector<WindowOrderTerm> ob = {
+        {.expression = ColumnValueExp("t.a"), .ascending = true}};
+    auto rn = make_win("ROW_NUMBER", {}, {}, ob);
+    std::shared_ptr<WindowFunctionCallExpression> sib;
+    if (kind == 0) {
+      sib = make_win("SUM",
+                     {BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                          BinaryOperation::kDivide,
+                                          ColumnValueExp("t.b"))},
+                     {}, ob);
+      sib->has_frame = true;
+      sib->frame_unit = WindowFrameUnit::kRows;
+      sib->frame_start.type = WindowFrameBoundType::kUnboundedPreceding;
+      sib->frame_end.type = WindowFrameBoundType::kCurrentRow;
+    } else if (kind == 1) {
+      sib = make_win(
+          "LAG", {ColumnValueExp("t.a"), ConstantValueExp(Value(int64_t{-1}))},
+          {}, ob);
+    } else if (kind == 2) {
+      sib = make_win("COUNT", {ColumnValueExp("t.a")}, {}, ob);
+      sib->has_frame = true;
+      sib->frame_unit = WindowFrameUnit::kRows;
+      sib->frame_start.type = WindowFrameBoundType::kUnboundedPreceding;
+      sib->frame_end.type = WindowFrameBoundType::kCurrentRow;
+      sib->exclusion = WindowFrameExclusion::kTies;
+    } else {
+      sib = make_win("COUNT", {ColumnValueExp("t.a")}, {}, ob);
+      sib->has_frame = true;
+      sib->frame_unit = WindowFrameUnit::kRows;
+      sib->frame_start.type = WindowFrameBoundType::kUnboundedPreceding;
+      sib->frame_end.type = WindowFrameBoundType::kCurrentRow;
+      sib->where_filter = BinaryExpressionExp(
+          ColumnValueExp("t.b"), BinaryOperation::kGreaterThan,
+          ConstantValueExp(Value(int64_t{0})));
+    }
+    const GroupId wg = m.EnsureDerivedGroup({"t"}, "b5_w");
+    m.AddExpression(wg, {.operation = LogicalOperator::kWindow,
+                         .children = {gt},
+                         .target_list = {NamedExpression("rn", rn),
+                                         NamedExpression("sib", sib)}});
+    const GroupId sg = m.EnsureDerivedGroup({"t"}, "b5_s");
+    m.AddExpression(sg,
+                    {.operation = LogicalOperator::kSelection,
+                     .children = {wg},
+                     .predicate = BinaryExpressionExp(
+                         ColumnValueExp("rn"), BinaryOperation::kLessThanEquals,
+                         ConstantValueExp(Value(int64_t{5})))});
+    const auto norm = normalize::NormalizeMemoRoot(m, sg);
+    ASSERT_EQ(norm.GetStatus(), Status::kSuccess) << "kind=" << kind;
+    EXPECT_FALSE(has_op(m, norm.Value().root, LogicalOperator::kTopN))
+        << "kind=" << kind;
+  }
+
+  // B6: window_min_sort_schedule refuses alias collision, empty target name,
+  // w_inner touching w_outer's alias, non-empty srt.output_schema, and unsafe
+  // window targets.
+  for (const int kind : {0, 1, 2, 3, 4}) {
+    Memo m;
+    (void)m.Build({"t"});
+    m.SetTableSchemas({{"t", Schema("t", {Column("a", ValueType::kInt64),
+                                          Column("b", ValueType::kInt64)})}});
+    const GroupId gt = m.EnsureGroup({"t"});
+    auto w1_call =
+        kind == 4
+            ? make_win(
+                  "LAG",
+                  {ColumnValueExp("t.a"), ConstantValueExp(Value(int64_t{-1}))},
+                  {ColumnValueExp("t.a")},
+                  {{.expression = ColumnValueExp("t.a"), .ascending = true}})
+            : make_win(
+                  "ROW_NUMBER", {}, {ColumnValueExp("t.a")},
+                  {{.expression = ColumnValueExp("t.a"), .ascending = true}});
+    auto w2_call =
+        make_win("ROW_NUMBER", {}, {ColumnValueExp("t.b")},
+                 {{.expression = ColumnValueExp("t.b"), .ascending = true}});
+    const std::string inner_name = kind == 1 ? "" : "ra";
+    const std::string outer_name = kind == 0 ? "ra" : (kind == 2 ? "a" : "rb");
+    const GroupId wa = m.EnsureDerivedGroup({"t"}, "b6_wa");
+    m.AddExpression(wa, {.operation = LogicalOperator::kWindow,
+                         .children = {gt},
+                         .target_list = {NamedExpression(inner_name, w1_call)},
+                         .partition_by = {ColumnValueExp("t.a")}});
+    const GroupId wb = m.EnsureDerivedGroup({"t"}, "b6_wb");
+    m.AddExpression(wb, {.operation = LogicalOperator::kWindow,
+                         .children = {wa},
+                         .target_list = {NamedExpression(outer_name, w2_call)},
+                         .partition_by = {ColumnValueExp("t.b")}});
+    const GroupId srt = m.EnsureDerivedGroup({"t"}, "b6_srt");
+    LogicalExpression srt_le{
+        .operation = LogicalOperator::kSort,
+        .children = {wb},
+        .target_list = {NamedExpression("", ColumnValueExp("t.a"))},
+        .sort_ascending = {true}};
+    if (kind == 3) {
+      srt_le.output_schema = Schema("", {Column("a", ValueType::kInt64)});
+    }
+    m.AddExpression(srt, std::move(srt_le));
+    const GroupId pr = m.EnsureDerivedGroup({"t"}, "b6_pr");
+    m.AddExpression(
+        pr, {.operation = LogicalOperator::kProjection,
+             .children = {srt},
+             .target_list = {NamedExpression("a", ColumnValueExp("t.a")),
+                             NamedExpression("r1", ColumnValueExp("ra")),
+                             NamedExpression("r2", ColumnValueExp("rb"))}});
+    const auto norm = normalize::NormalizeMemoRoot(m, pr);
+    ASSERT_EQ(norm.GetStatus(), Status::kSuccess) << "kind=" << kind;
+    const auto& pr_e = m.Get(norm.Value().root).expressions.front();
+    const auto& srt_e = m.Get(pr_e.children[0]).expressions.front();
+    const auto& top_w = m.Get(srt_e.children[0]).expressions.front();
+    ASSERT_EQ(top_w.operation, LogicalOperator::kWindow) << "kind=" << kind;
+    EXPECT_EQ(top_w.target_list[0].name, outer_name) << "kind=" << kind;
+    const auto& bot_w = m.Get(top_w.children[0]).expressions.front();
+    ASSERT_EQ(bot_w.operation, LogicalOperator::kWindow) << "kind=" << kind;
+    EXPECT_EQ(bot_w.target_list[0].name, inner_name) << "kind=" << kind;
+  }
+
+  // B7: Generalized INNER JOIN FK elim must NOT treat a sibling's bare
+  // NOT NULL projection as child's FK column NOT NULL, and must refuse parent
+  // demand_guard.
+  {
+    Memo m;
+    (void)m.Build({"c", "x", "p"});
+    m.SetTableSchemas(
+        {{"c", Schema("c", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("fk1", ValueType::kInt64)})},
+         {"x", Schema("x", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("fk1", ValueType::kInt64,
+                                   Constraint(Constraint::kNotNull))})},
+         {"p", Schema("p", {Column("k1", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    m.SetTableForeignKeys({{"c",
+                            {TableForeignKey{.name = "fk_cp",
+                                             .child_columns = {"fk1"},
+                                             .parent_table = "p",
+                                             .parent_columns = {"k1"},
+                                             .enforced = true}}}});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId gx = m.EnsureGroup({"x"});
+    const GroupId gp = m.EnsureGroup({"p"});
+    const GroupId px = m.EnsureDerivedGroup({"x"}, "b7_px");
+    m.AddExpression(
+        px, {.operation = LogicalOperator::kProjection,
+             .children = {gx},
+             .target_list = {NamedExpression("id", ColumnValueExp("x.id")),
+                             NamedExpression("fk1", ColumnValueExp("x.fk1"))}});
+    const GroupId jcx = m.EnsureDerivedGroup({"c", "x"}, "b7_jcx");
+    m.AddExpression(jcx, {.operation = LogicalOperator::kJoin,
+                          .children = {gc, px},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp("c.id"), BinaryOperation::kEquals,
+                              ColumnValueExp("x.id"))});
+    const GroupId jall = m.EnsureDerivedGroup({"c", "x", "p"}, "b7_jall");
+    m.AddExpression(jall,
+                    {.operation = LogicalOperator::kJoin,
+                     .children = {jcx, gp},
+                     .predicate = BinaryExpressionExp(ColumnValueExp("c.fk1"),
+                                                      BinaryOperation::kEquals,
+                                                      ColumnValueExp("p.k1"))});
+    const GroupId proj = m.EnsureDerivedGroup({"c", "x", "p"}, "b7_proj");
+    m.AddExpression(
+        proj, {.operation = LogicalOperator::kProjection,
+               .children = {jall},
+               .target_list = {NamedExpression("id", ColumnValueExp("c.id"))}});
+
+    const auto norm = normalize::NormalizeMemoRoot(m, proj);
+
+    ASSERT_EQ(norm.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(m.Get(norm.Value().root).relations.size(), 3U);
+
+    // Parent scan with demand_guard must NOT be eliminated.
+    Memo m_dg;
+    (void)m_dg.Build({"c", "p"});
+    m_dg.SetTableSchemas(
+        {{"c", Schema("c", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("fk1", ValueType::kInt64,
+                                   Constraint(Constraint::kNotNull))})},
+         {"p", Schema("p", {Column("k1", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    m_dg.SetTableForeignKeys({{"c",
+                               {TableForeignKey{.name = "fk_cp",
+                                                .child_columns = {"fk1"},
+                                                .parent_table = "p",
+                                                .parent_columns = {"k1"},
+                                                .enforced = true}}}});
+    const GroupId gdc = m_dg.EnsureGroup({"c"});
+    const GroupId gdp = m_dg.EnsureDerivedGroup({"p"}, "b7_p_dg");
+    m_dg.AddExpression(gdp,
+                       {.operation = LogicalOperator::kScan,
+                        .table = "p",
+                        .demand_guard = ConstantValueExp(Value(int64_t{1}))});
+    const GroupId jdg = m_dg.EnsureDerivedGroup({"c", "p"}, "b7_jdg");
+    m_dg.AddExpression(
+        jdg, {.operation = LogicalOperator::kJoin,
+              .children = {gdc, gdp},
+              .predicate = BinaryExpressionExp(ColumnValueExp("c.fk1"),
+                                               BinaryOperation::kEquals,
+                                               ColumnValueExp("p.k1"))});
+    const GroupId pdg = m_dg.EnsureDerivedGroup({"c", "p"}, "b7_pdg");
+    m_dg.AddExpression(
+        pdg, {.operation = LogicalOperator::kProjection,
+              .children = {jdg},
+              .target_list = {NamedExpression("id", ColumnValueExp("c.id"))}});
+
+    const auto ndg = normalize::NormalizeMemoRoot(m_dg, pdg);
+
+    ASSERT_EQ(ndg.GetStatus(), Status::kSuccess);
+    EXPECT_TRUE(has_op(m_dg, ndg.Value().root, LogicalOperator::kJoin));
+
+    // Generalized OUTER JOIN elim must refuse when kept & drop share a rel.
+    Memo m_ov;
+    (void)m_ov.Build({"a"});
+    m_ov.SetTableSchemas(
+        {{"a", Schema("a", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    normalize::LogicalTree ov_tree;
+    ov_tree.context_memo = &m_ov;
+    auto make_scan_a = []() {
+      auto n = std::make_unique<normalize::LogicalNode>();
+      n->expr = {.operation = LogicalOperator::kScan, .table = "a"};
+      n->relations = {"a"};
+      return n;
+    };
+    auto lj_node = std::make_unique<normalize::LogicalNode>();
+    lj_node->expr = {.operation = LogicalOperator::kOuterJoin,
+                     .predicate = BinaryExpressionExp(ColumnValueExp("a.id"),
+                                                      BinaryOperation::kEquals,
+                                                      ColumnValueExp("a.id")),
+                     .join_type = 0};
+    lj_node->relations = {"a"};
+    lj_node->kids.push_back(make_scan_a());
+    lj_node->kids.push_back(make_scan_a());
+    auto pr_node = std::make_unique<normalize::LogicalNode>();
+    pr_node->expr = {.operation = LogicalOperator::kProjection,
+                     .target_list = {NamedExpression(
+                         "c", ConstantValueExp(Value(int64_t{1})))}};
+    pr_node->relations = {"a"};
+    pr_node->kids.push_back(std::move(lj_node));
+    ov_tree.root = std::move(pr_node);
+    const auto nov = normalize::NormalizeLogicalTree(ov_tree);
+    EXPECT_NE(nov.GetStatus(), Status::kSuccess);
+    ASSERT_NE(ov_tree.root, nullptr);
+    ASSERT_EQ(ov_tree.root->kids.size(), 1U);
+    EXPECT_EQ(ov_tree.root->kids[0]->expr.operation,
+              LogicalOperator::kOuterJoin);
   }
 }
 
