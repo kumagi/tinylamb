@@ -803,7 +803,7 @@ TEST(PipelineP3aTest, BufferedIntSortGathersPayloadInStableOrder) {
     }
 
     EXPECT_EQ(actual, expected);
-    EXPECT_EQ(source->Describe().find("columnar INT64") != std::string::npos,
+    EXPECT_EQ(source->Describe().find("tuple K15") != std::string::npos,
               !request_spill);
   }
 }

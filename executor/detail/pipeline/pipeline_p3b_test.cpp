@@ -3586,5 +3586,127 @@ TEST(PipelineP3bTest, R18SkewHotKeySplitAbsorbsHotKeysUnderSpill) {
   EXPECT_EQ(seen_groups, oracle.size() + 1U);
 }
 
+TEST(PipelineP3bTest,
+     OocSortSinkTupleK15MultiKeyVarCharParallelAndSpillFallback) {
+  constexpr size_t kRows = 2048;
+  const Schema schema(
+      "tsort",
+      {Column("id", ValueType::kInt64), Column("k1", ValueType::kInt64),
+       Column("k2", ValueType::kVarChar), Column("k3", ValueType::kDouble)});
+  const std::string p_base = "PREFIX12BYTE";
+  const std::vector<std::string> strs{p_base + "_alpha",
+                                      p_base + "_beta",
+                                      p_base + std::string("\0x", 2),
+                                      p_base + std::string("\0y", 2),
+                                      "short",
+                                      ""};
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<Row> rows;
+  rows.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    Value k1 =
+        (i % 13 == 0) ? Value() : Value(static_cast<int64_t>((i * 7) % 19) - 9);
+    Value k2 = (i % 17 == 0) ? Value()
+                             : Value(std::string(strs[(i * 3) % strs.size()]));
+    Value k3;
+    if (i % 29 == 0) {
+      k3 = Value();
+    } else if (i % 29 == 1) {
+      k3 = Value(nan);
+    } else if (i % 29 == 2) {
+      k3 = Value(-0.0);
+    } else if (i % 29 == 3) {
+      k3 = Value(+0.0);
+    } else if (i % 29 == 4) {
+      k3 = Value(inf);
+    } else if (i % 29 == 5) {
+      k3 = Value(-inf);
+    } else {
+      k3 = Value(static_cast<double>(static_cast<int64_t>(i % 11) - 5) * 0.5);
+    }
+    rows.emplace_back(Row({Value(static_cast<int64_t>(i)), std::move(k1),
+                           std::move(k2), std::move(k3)}));
+  }
+
+  std::vector<OocSortSink::KeySpec> keys{
+      {.expression = ColumnValueExp("k1"),
+       .ascending = true,
+       .nulls_first = true,
+       .column_slot = 1},
+      {.expression = ColumnValueExp("k2"),
+       .ascending = false,
+       .nulls_first = false,
+       .column_slot = 2},
+      {.expression = ColumnValueExp("k3"),
+       .ascending = true,
+       .nulls_first = false,
+       .column_slot = 3},
+      {.expression = ColumnValueExp("id"),
+       .ascending = true,
+       .nulls_first = true,
+       .column_slot = 0},
+  };
+  auto run_sort = [&](size_t dop, size_t budget_bytes, bool force_spill,
+                      std::vector<Row>* out_rows, bool* spilled_out) {
+    const ScopedEnvVar spill_guard("TINYLAMB_ALWAYS_SPILL",
+                                   force_spill ? "1" : nullptr);
+    TestKnobsGuard knobs(std::max<size_t>(budget_bytes, 16ULL << 20));
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(budget_bytes, budget_bytes, 50));
+    PipelineContext ctx(nullptr, std::move(grant));
+    OocSortSink sink(keys, schema, /*limit=*/std::nullopt, /*offset=*/0, "Sort",
+                     /*with_ties=*/false);
+    ASSERT_EQ(sink.Init(&ctx, dop), Status::kSuccess);
+    for (size_t base = 0; base < rows.size(); base += 256) {
+      const size_t end = std::min(rows.size(), base + 256);
+      DataChunk chunk(schema, 256);
+      for (size_t i = base; i < end; ++i) {
+        chunk.Append(rows[i]);
+      }
+      const size_t wid = (base / 256) % dop;
+      ASSERT_EQ(TestConsumeChunk(sink, &ctx, wid, chunk), Status::kSuccess);
+    }
+    ASSERT_EQ(sink.Combine(&ctx), Status::kSuccess);
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_EQ(src->Open(&ctx), Status::kSuccess);
+    *spilled_out = sink.Spilled();
+    out_rows->clear();
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*src, &ctx, &out));
+      if (!got) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        out_rows->push_back(out.RowAt(r));
+      }
+    }
+  };
+
+  std::vector<Row> ref_rows;
+  std::vector<Row> tuple_1t;
+  std::vector<Row> tuple_4t;
+  std::vector<Row> tight_4t;
+  bool ref_spilled = false;
+  bool t1_spilled = false;
+  bool t4_spilled = false;
+  bool tight_spilled = false;
+  run_sort(1, size_t{64} << 20, true, &ref_rows, &ref_spilled);
+  run_sort(1, size_t{64} << 20, false, &tuple_1t, &t1_spilled);
+  run_sort(4, size_t{64} << 20, false, &tuple_4t, &t4_spilled);
+  run_sort(4, size_t{64} << 10, false, &tight_4t, &tight_spilled);
+
+  ASSERT_EQ(ref_rows.size(), kRows);
+  ASSERT_EQ(tuple_1t.size(), kRows);
+  ASSERT_EQ(tuple_4t.size(), kRows);
+  ASSERT_EQ(tight_4t.size(), kRows);
+  EXPECT_FALSE(t1_spilled);
+  EXPECT_FALSE(t4_spilled);
+  EXPECT_EQ(tuple_1t, ref_rows);
+  EXPECT_EQ(tuple_4t, ref_rows);
+  EXPECT_EQ(tight_4t, ref_rows);
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -129,14 +129,20 @@ class OocSortSink final : public PipelineSink {
     std::unique_ptr<ExternalSorter> sorter;
     std::vector<OocSortKey> sorter_keys;
     std::vector<uint32_t> surviving_rows;
+    std::optional<ooc::TupleDataCollection> tuples;
+    std::optional<QueryMemoryGrant::LocalBatchCache> tuple_cache;
+    size_t tuple_bytes{0};
     size_t payload_cols{0};
     size_t input_rows{0};
   };
   [[nodiscard]] Status EnsureWorkerSorter(PipelineContext* ctx,
                                           size_t worker_id,
                                           size_t payload_cols);
-  [[nodiscard]] std::optional<size_t> ColumnarKeySlot() const;
-  [[nodiscard]] Status FallBackToRowSort(PipelineContext* ctx);
+  [[nodiscard]] Status DrainWorkerTuplesToSorter(PipelineContext* ctx,
+                                                 size_t worker_id);
+  [[nodiscard]] Status DrainAllTuplesToSorters(PipelineContext* ctx);
+  [[nodiscard]] StatusOr<std::shared_ptr<PipelineSource>> TryFinalizeTupleSort(
+      PipelineContext* ctx, bool* handled);
   std::vector<KeySpec> keys_;
   Schema input_schema_;
   std::optional<size_t> limit_;
@@ -158,8 +164,13 @@ class OocSortSink final : public PipelineSink {
   std::vector<WorkerState> workers_;
   std::atomic<int64_t> next_seq_{0};
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
-  std::vector<TileView> columnar_batches_;
-  std::optional<QueryMemoryGrant::LocalBatchCache> columnar_memory_;
+  bool tuple_sort_enabled_{false};
+  std::atomic<bool> tuple_sort_aborted_{false};
+  bool tuple_any_varchar_key_{false};
+  ooc::TupleRowLayout tuple_layout_;
+  std::vector<ooc::RadixSortKeySpec> tuple_key_specs_;
+  std::vector<JitSortKeySpec> tuple_jit_keys_;
+  SortKeyLayout tuple_sort_layout_{};
   std::shared_ptr<SharedTopKFence> shared_fence_;
   size_t sort_jit_threshold_{SIZE_MAX};
   size_t sort_jit_early_threshold_{SIZE_MAX};

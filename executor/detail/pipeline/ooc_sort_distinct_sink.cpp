@@ -1,7 +1,10 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <numeric>
 
 #include "common/container_util.hpp"
 #include "common/hash.hpp"
@@ -13,6 +16,7 @@
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "expression/tier_c0.hpp"
 
 namespace tinylamb {
 namespace {
@@ -138,73 +142,28 @@ StatusOr<Value> EvalRowExpression(const Expression& expr, const Schema& schema,
 
 namespace {
 
-struct ColumnarSortPosition {
-  size_t batch_index;
-  uint32_t row_index;
-};
-
 uint32_t ClampTileRows(size_t max_rows) noexcept {
   return static_cast<uint32_t>(
       std::min<size_t>(max_rows, TileBuilder::kMaxRows));
 }
 
-size_t BufferedTileBytes(const TileView& tile) noexcept {
-  const size_t est = EstimateTileMemoryBytes(tile);
-  const size_t pos =
-      static_cast<size_t>(tile.Size()) * sizeof(ColumnarSortPosition);
-  return pos > kMaxSize - est ? kMaxSize : est + pos;
-}
-
-class ColumnarIntSortOutput final : public PipelineSource {
+class TupleSortOutput final : public PipelineSource {
  public:
-  ColumnarIntSortOutput(std::vector<TileView> batches, size_t key_slot,
-                        bool ascending, bool nulls_first,
-                        const std::optional<SlotVec>& output_projection,
-                        std::string label, BatchCache memory)
-      : batches_(std::move(batches)),
+  TupleSortOutput(std::vector<ooc::TupleDataCollection> collections,
+                  std::vector<BatchCache> collection_caches,
+                  std::vector<const uint8_t*> row_ptrs,
+                  std::vector<uint32_t> order,
+                  const std::optional<SlotVec>& output_projection,
+                  std::string label, BatchCache memory)
+      : collections_(std::move(collections)),
+        collection_caches_(std::move(collection_caches)),
+        row_ptrs_(std::move(row_ptrs)),
+        order_(std::move(order)),
         label_(std::move(label)),
         memory_(std::move(memory)) {
     if (output_projection.has_value()) {
       output_projection_.emplace(output_projection->begin(),
                                  output_projection->end());
-    }
-    size_t count = 0;
-    for (const TileView& batch : batches_) {
-      count += batch.Size();
-    }
-    order_.reserve(count);
-    for (size_t batch = 0; batch < batches_.size(); ++batch) {
-      for (uint32_t row = 0; row < batches_[batch].Size(); ++row) {
-        order_.push_back({.batch_index = batch, .row_index = row});
-      }
-    }
-    const auto read_key = [](const TileColumnView& col,
-                             uint32_t row) noexcept -> int64_t {
-      return (col.encoding == TileEncoding::kFlat &&
-              col.phys_type.kind == PhysTypeKind::kI64)
-                 ? col.As<int64_t>()[row]
-                 : tile_detail::ReadIntPhysical(col, row);
-    };
-    const auto less = [&](ColumnarSortPosition a, ColumnarSortPosition b) {
-      const TileColumnView& left = batches_[a.batch_index].Col(key_slot);
-      const TileColumnView& right = batches_[b.batch_index].Col(key_slot);
-      const bool ln = left.IsNullPhysical(a.row_index);
-      const bool rn = right.IsNullPhysical(b.row_index);
-      if (ln != rn) {
-        return ln == nulls_first;
-      }
-      if (!ln) {
-        const int64_t lv = read_key(left, a.row_index);
-        const int64_t rv = read_key(right, b.row_index);
-        if (lv != rv) {
-          return ascending ? lv < rv : rv < lv;
-        }
-      }
-      return a.batch_index != b.batch_index ? a.batch_index < b.batch_index
-                                            : a.row_index < b.row_index;
-    };
-    if (!std::ranges::is_sorted(order_, less)) {
-      std::ranges::sort(order_, less);
     }
   }
 
@@ -214,62 +173,46 @@ class ColumnarIntSortOutput final : public PipelineSource {
     RETURN_IF_FAIL(CheckOocCancel(ctx));
     const size_t count =
         std::min({max_rows, kDefaultVectorSize, order_.size() - cursor_});
-    if (count == 0) {
+    if (count == 0 || collections_.empty()) {
       return false;
     }
-    const TileView& first = batches_[order_[cursor_].batch_index];
-    std::vector<TileColumnView> proj_proto;
-    std::span<const TileColumnView> proto = first.Columns();
-    std::optional<std::span<const size_t>> slots;
+    std::array<const uint8_t*, kDefaultVectorSize> ptrs{};
+    for (size_t i = 0; i < count; ++i) {
+      ptrs[i] = row_ptrs_[order_[cursor_ + i]];
+    }
+    std::optional<std::span<const size_t>> proj_span;
     if (output_projection_.has_value()) {
-      proj_proto.reserve(output_projection_->size());
-      for (const size_t s : *output_projection_) {
-        proj_proto.push_back(first.Col(s));
-      }
-      proto = proj_proto;
-      slots = std::span<const size_t>(*output_projection_);
+      proj_span = std::span<const size_t>(*output_projection_);
     }
-    TileBuilder builder;
-    builder.ResetFromColumns(arena, proto, static_cast<uint32_t>(count),
-                             /*keep_positions=*/false,
-                             /*exact_capacity=*/true);
-    ScopeExit abort_builder([&]() noexcept { builder.Abort(); });
-    size_t pos = cursor_;
-    const size_t end = cursor_ + count;
-    std::array<uint32_t, kDefaultVectorSize> sel{};
-    while (pos < end) {
-      const size_t batch = order_[pos].batch_index;
-      size_t n = 0;
-      do {
-        sel[n++] = order_[pos++].row_index;
-      } while (pos < end && order_[pos].batch_index == batch);
-      RETURN_IF_FAIL(builder.AppendGather(
-          batches_[batch], std::span<const uint32_t>(sel.data(), n), slots,
-          /*copy_strings=*/true));
-    }
-    RETURN_IF_FAIL(builder.Finish(out));
-    abort_builder.Release();
-    out->SetPositions(nullptr);
-    cursor_ = pos;
-    if (cursor_ == order_.size()) {
-      FreeVec(batches_);
-      FreeVec(order_);
-      cursor_ = 0;
-      memory_.ReleaseAll();
-    }
+    // Single-collection output keeps StringArena BufferPins zero-copy;
+    // multi-worker collections copy strings into the caller arena so pins
+    // remain self-contained without cross-collection pin tracking.
+    const bool copy_strings = collections_.size() > 1;
+    RETURN_IF_FAIL(collections_[0].GatherRowsToTile(
+        std::span<const uint8_t* const>(ptrs.data(), count), arena, out,
+        proj_span, copy_strings));
+    cursor_ += count;
     return true;
   }
 
   [[nodiscard]] std::string Describe() const override {
-    return label_ + " (columnar INT64)";
+    return label_ + " (tuple K15)";
+  }
+  void Explain(std::ostream& out, int indent) const override {
+    out << Pad(indent) << label_ << "\n";
+  }
+  void DumpExplain(std::ostream& out, int indent) const override {
+    Explain(out, indent);
   }
 
  private:
-  std::vector<TileView> batches_;
+  std::vector<ooc::TupleDataCollection> collections_;
+  std::vector<BatchCache> collection_caches_;
+  std::vector<const uint8_t*> row_ptrs_;
+  std::vector<uint32_t> order_;
   std::optional<std::vector<size_t>> output_projection_;
   std::string label_;
   BatchCache memory_;
-  std::vector<ColumnarSortPosition> order_;
   size_t cursor_{0};
 };
 
@@ -1247,22 +1190,18 @@ OocSortSink::OocSortSink(std::vector<KeySpec> keys, Schema input_schema,
       with_ties_(with_ties),
       payload_cols_(input_schema_.ColumnCount()) {}
 
-std::optional<size_t> OocSortSink::ColumnarKeySlot() const {
-  if (keys_.size() != 1 || limit_.has_value() || offset_ != 0 ||
-      keys_[0].collation != Collation::kNone) {
-    return std::nullopt;
-  }
-  const std::optional<size_t> slot = ResolveKeySlot(keys_[0], input_schema_);
-  if (!slot.has_value() || *slot >= input_schema_.ColumnCount()) {
-    return std::nullopt;
-  }
-  const Column& col = input_schema_.GetColumn(*slot);
-  return col.Type() == ValueType::kInt64 && !col.IsUnsigned() ? slot
-                                                              : std::nullopt;
-}
-
 size_t OocSortSink::PreferredColumnarGrantBytes() const {
-  return ColumnarKeySlot().has_value() ? size_t{512} << 10 : 0;
+  if (limit_.has_value() || offset_ != 0 || keys_.empty() ||
+      keys_.size() > kMaxSortStageKeys) {
+    return 0;
+  }
+  for (const KeySpec& k : keys_) {
+    if (k.collation != Collation::kNone ||
+        !ResolveKeySlot(k, input_schema_).has_value()) {
+      return 0;
+    }
+  }
+  return size_t{512} << 10;
 }
 
 void OocSortSink::SetOutputProjection(std::vector<slot_t> output_slots,
@@ -1285,13 +1224,6 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
       stage_disabled ? SIZE_MAX : JitEarlyPromotionRows();
   sort_jit_rows_.store(0, std::memory_order_relaxed);
   batch_fence_skipped_rows_.store(0, std::memory_order_relaxed);
-  columnar_batches_.clear();
-  columnar_memory_.reset();
-  if (worker_count_ == 1 &&
-      ProjFits(output_projection_, input_schema_.ColumnCount()) &&
-      ColumnarKeySlot().has_value() && !AlwaysSpill()) {
-    columnar_memory_.emplace(&ctx->grant, kMinWorkerBudget);
-  }
   per_worker_budget_ = PipelineContext::WorkerBudgetBytes(
       ctx->OperatorBudgetBytes(), worker_count_);
   workers_.clear();
@@ -1307,6 +1239,66 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
       return InvalidArg("sort key column slot is out of range");
     }
     direct_slots_[i] = static_cast<slot_t>(*resolved);
+  }
+  tuple_sort_enabled_ = false;
+  tuple_sort_aborted_.store(false, std::memory_order_relaxed);
+  tuple_any_varchar_key_ = false;
+  tuple_key_specs_.clear();
+  tuple_jit_keys_.clear();
+  tuple_sort_layout_ = SortKeyLayout{};
+  if (!limit_.has_value() && offset_ == 0 && computed_key_indices_.empty() &&
+      !keys_.empty() && keys_.size() <= kMaxSortStageKeys && !AlwaysSpill() &&
+      ProjFits(output_projection_, input_schema_.ColumnCount()) &&
+      ooc::TupleRowLayout::CanRepresent(input_schema_) &&
+      tuple_layout_.Initialize(input_schema_)) {
+    bool ok = true;
+    tuple_key_specs_.reserve(keys_.size());
+    for (size_t i = 0; i < keys_.size(); ++i) {
+      if (keys_[i].collation != Collation::kNone ||
+          !direct_slots_[i].has_value() ||
+          *direct_slots_[i] >= tuple_layout_.ColumnCount()) {
+        ok = false;
+        break;
+      }
+      const auto col_idx = static_cast<size_t>(*direct_slots_[i]);
+      const ValueType vt = tuple_layout_.TypeAt(col_idx);
+      if (vt == ValueType::kVarChar) {
+        if (input_schema_.GetColumn(col_idx).GetCollation() != 0 ||
+            UNLIKELY(HasComplianceEnumRanks())) {
+          ok = false;
+          break;
+        }
+        tuple_any_varchar_key_ = true;
+      } else if (vt != ValueType::kInt64 && vt != ValueType::kDate &&
+                 vt != ValueType::kTime && vt != ValueType::kTimestamp &&
+                 vt != ValueType::kDatetime && vt != ValueType::kInterval &&
+                 vt != ValueType::kDouble) {
+        ok = false;
+        break;
+      }
+      const bool nf = keys_[i].nulls_first.value_or(keys_[i].ascending);
+      tuple_key_specs_.push_back(
+          ooc::RadixSortKeySpec{.col_idx = col_idx,
+                                .ascending = keys_[i].ascending,
+                                .nulls_first = nf});
+    }
+    if (ok && ooc::BuildJitSortKeySpecs(tuple_layout_, tuple_key_specs_,
+                                        &tuple_jit_keys_)) {
+      tuple_sort_layout_ = SortKeyLayout::Build(tuple_jit_keys_);
+      if (tuple_sort_layout_.Valid() && tuple_sort_layout_.key_width > 0) {
+        tuple_sort_enabled_ = true;
+        for (WorkerState& w : workers_) {
+          w.tuples.emplace(tuple_layout_);
+          w.tuple_cache.emplace(&ctx->grant, kMinWorkerBudget);
+          w.tuple_bytes = 0;
+        }
+      }
+    }
+    if (!tuple_sort_enabled_) {
+      tuple_key_specs_.clear();
+      tuple_jit_keys_.clear();
+      tuple_sort_layout_ = SortKeyLayout{};
+    }
   }
   // Eagerly construct multi-worker Top-N sorters when the input width is
   // known so all workers share one provisional K-th fence without modifying
@@ -1421,33 +1413,49 @@ Status OocSortSink::EnsureWorkerSorter(PipelineContext* ctx, size_t worker_id,
   return Status::kSuccess;
 }
 
-Status OocSortSink::FallBackToRowSort(PipelineContext* ctx) {
-  if (!columnar_batches_.empty()) {
-    if (!columnar_memory_.has_value()) {
-      return Status::kCorrupt;
-    }
-    RETURN_IF_FAIL(
-        EnsureWorkerSorter(ctx, 0, columnar_batches_.front().ColumnCount()));
-    for (TileView& buffered : columnar_batches_) {
-      RETURN_IF_FAIL(CheckOocCancel(ctx));
-      TileView batch = std::move(buffered);
-      buffered.Reset();
-      if (columnar_memory_.has_value()) {
-        columnar_memory_->Release(BufferedTileBytes(batch));
-        columnar_memory_->FlushUnusedCache();
-      }
-      RETURN_IF_FAIL(workers_[0].sorter->AddTile(batch));
-      workers_[0].input_rows += batch.Size();
-    }
-    FreeVec(columnar_batches_);
+Status OocSortSink::DrainWorkerTuplesToSorter(PipelineContext* ctx,
+                                              size_t worker_id) {
+  if (worker_id >= workers_.size()) {
+    return Status::kSuccess;
   }
-  columnar_memory_.reset();
+  WorkerState& w = workers_[worker_id];
+  if (!w.tuples.has_value()) {
+    ReleaseCache(w.tuple_cache, /*reset=*/true);
+    w.tuple_bytes = 0;
+    return Status::kSuccess;
+  }
+  const size_t ncols = tuple_layout_.ColumnCount();
+  if (w.tuples->RowCount() > 0) {
+    RETURN_IF_FAIL(EnsureWorkerSorter(ctx, worker_id, ncols));
+    TileArena block_arena = MakePipelineWireArena();
+    TileView tile;
+    for (size_t b = 0; b < w.tuples->BlockCount(); ++b) {
+      RETURN_IF_FAIL(CheckOocCancel(ctx));
+      tile.Reset();
+      block_arena.Reset();
+      RETURN_IF_FAIL(w.tuples->ScatterBlockToTile(b, block_arena, &tile));
+      RETURN_IF_FAIL(w.sorter->AddTile(tile));
+    }
+    tile.Reset();
+    block_arena.ReleaseAll();
+  }
+  w.tuples.reset();
+  ReleaseCache(w.tuple_cache, /*reset=*/true);
+  w.tuple_bytes = 0;
+  return Status::kSuccess;
+}
+
+Status OocSortSink::DrainAllTuplesToSorters(PipelineContext* ctx) {
+  tuple_sort_aborted_.store(true, std::memory_order_release);
+  for (size_t wi = 0; wi < workers_.size(); ++wi) {
+    RETURN_IF_FAIL(DrainWorkerTuplesToSorter(ctx, wi));
+  }
   return Status::kSuccess;
 }
 
 Status OocSortSink::OnSpillRequested(PipelineContext* ctx) {
-  if (columnar_memory_.has_value()) {
-    RETURN_IF_FAIL(FallBackToRowSort(ctx));
+  if (tuple_sort_enabled_) {
+    tuple_sort_aborted_.store(true, std::memory_order_release);
   }
   for (size_t i = 0; i < workers_.size(); ++i) {
     RETURN_IF_FAIL(OnSpillRequested(ctx, i));
@@ -1456,8 +1464,9 @@ Status OocSortSink::OnSpillRequested(PipelineContext* ctx) {
 }
 
 Status OocSortSink::OnSpillRequested(PipelineContext* ctx, size_t worker_id) {
-  if (worker_id == 0 && columnar_memory_.has_value()) {
-    RETURN_IF_FAIL(FallBackToRowSort(ctx));
+  if (worker_id < workers_.size() && workers_[worker_id].tuples.has_value()) {
+    tuple_sort_aborted_.store(true, std::memory_order_release);
+    RETURN_IF_FAIL(DrainWorkerTuplesToSorter(ctx, worker_id));
   }
   if (worker_id < workers_.size() && workers_[worker_id].sorter != nullptr) {
     return workers_[worker_id].sorter->ForceSpillCurrentRun();
@@ -1466,9 +1475,17 @@ Status OocSortSink::OnSpillRequested(PipelineContext* ctx, size_t worker_id) {
 }
 
 Status OocSortSink::Combine(PipelineContext* ctx) {
-  if (combined_ || columnar_memory_.has_value()) {
+  if (combined_) {
+    return Status::kSuccess;
+  }
+  if (tuple_sort_enabled_ &&
+      !tuple_sort_aborted_.load(std::memory_order_acquire) && !AlwaysSpill() &&
+      !ctx->grant.SpillRequested()) {
     combined_ = true;
     return Status::kSuccess;
+  }
+  if (tuple_sort_enabled_) {
+    RETURN_IF_FAIL(DrainAllTuplesToSorters(ctx));
   }
   combined_ = true;
   std::vector<size_t> active;
@@ -1492,54 +1509,52 @@ Status OocSortSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     return Status::kSuccess;
   }
   RETURN_IF_FAIL(CheckOocCancel(ctx));
-  if (columnar_memory_.has_value()) {
-    const auto key_slot = direct_slots_.front();
-    if (!key_slot.has_value()) {
-      return Status::kCorrupt;
+  if (tuple_sort_enabled_) {
+    if (worker_id >= workers_.size()) {
+      return InvalidArg("sort worker_id out of range");
     }
-    bool key_ok = false;
-    if (worker_id == 0 && !input.HasSelection() &&
-        TileHasLayout(input, input_schema_) &&
-        *key_slot < input.ColumnCount()) {
-      const TileColumnView& kcol = input.Col(*key_slot);
-      key_ok = kcol.logical_type == ValueType::kInt64 && !kcol.IsUnsigned() &&
-               !kcol.is_heterogeneous &&
-               kcol.encoding != TileEncoding::kRowRef &&
-               (tile_detail::IsIntLikePhysKind(kcol.phys_type.kind) ||
-                kcol.phys_type.kind == PhysTypeKind::kNull);
-    }
-    const size_t bytes = BufferedTileBytes(input);
-    const size_t held = columnar_memory_->HeldBytes();
-    const size_t avail =
-        per_worker_budget_ - std::min(per_worker_budget_, held);
-    if (key_ok && !ctx->grant.SpillRequested() && bytes <= avail &&
-        columnar_memory_->Reserve(bytes)) {
-      TileView pinned;
-      const Status clone_st = CloneTileToPinned(
-          input, &pinned, nullptr, TileArenaBilling::kExternallyAccounted);
-      if (!clone_st.ok()) {
-        columnar_memory_->Release(bytes);
-        return clone_st;
-      }
-      pinned.SetPositions(nullptr);
-      const size_t pinned_bytes = BufferedTileBytes(pinned);
-      bool charge_ok = true;
-      if (pinned_bytes > bytes) {
-        if (pinned_bytes > avail ||
-            !columnar_memory_->Reserve(pinned_bytes - bytes)) {
-          columnar_memory_->Release(bytes);
-          charge_ok = false;
+    WorkerState& w = workers_[worker_id];
+    if (!tuple_sort_aborted_.load(std::memory_order_acquire) &&
+        w.tuples.has_value() && !AlwaysSpill() &&
+        !ctx->grant.SpillRequested()) {
+      const size_t est_bytes = input.Size() * tuple_layout_.RowWidth();
+      if (!WillAddExceedRaw(w.tuple_bytes, est_bytes, per_worker_budget_) &&
+          w.tuple_cache.has_value() && w.tuple_cache->Reserve(est_bytes)) {
+        const size_t before_bytes = w.tuples->MemoryBytes();
+        if (w.tuples->AppendTile(input)) {
+          const size_t actual_delta =
+              w.tuples->MemoryBytes() >= before_bytes
+                  ? (w.tuples->MemoryBytes() - before_bytes)
+                  : 0;
+          bool reserve_ok = true;
+          if (actual_delta > est_bytes) {
+            if (WillAddExceedRaw(w.tuple_bytes, actual_delta,
+                                 per_worker_budget_) ||
+                !w.tuple_cache->Reserve(actual_delta - est_bytes)) {
+              reserve_ok = false;
+            }
+          } else if (est_bytes > actual_delta) {
+            w.tuple_cache->Release(est_bytes - actual_delta);
+          }
+          w.input_rows += input.Size();
+          if (reserve_ok) {
+            w.tuple_bytes += actual_delta;
+            ctx->ooc_metrics.RecordOperatorPeakBytes(w.tuple_bytes);
+            return Status::kSuccess;
+          }
+          // Briefly under-counts actual_delta until DrainWorkerTuplesToSorter
+          // immediately below drains the collection and releases the cache.
+          w.tuple_bytes += est_bytes;
+          tuple_sort_aborted_.store(true, std::memory_order_release);
+          return DrainWorkerTuplesToSorter(ctx, worker_id);
         }
-      } else if (pinned_bytes < bytes) {
-        columnar_memory_->Release(bytes - pinned_bytes);
+        w.tuple_cache->Release(est_bytes);
       }
-      if (charge_ok) {
-        columnar_batches_.push_back(std::move(pinned));
-        ctx->ooc_metrics.RecordOperatorPeakBytes(columnar_memory_->HeldBytes());
-        return Status::kSuccess;
-      }
+      tuple_sort_aborted_.store(true, std::memory_order_release);
     }
-    RETURN_IF_FAIL(FallBackToRowSort(ctx));
+    if (w.tuples.has_value()) {
+      RETURN_IF_FAIL(DrainWorkerTuplesToSorter(ctx, worker_id));
+    }
   }
   RETURN_IF_FAIL(EnsureWorkerSorter(ctx, worker_id, input.ColumnCount()));
   WorkerState& w = workers_[worker_id];
@@ -1641,26 +1656,218 @@ Status OocSortSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   return Status::kSuccess;
 }
 
+StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::TryFinalizeTupleSort(
+    PipelineContext* ctx, bool* handled) {
+  *handled = false;
+  if (!tuple_sort_enabled_ ||
+      tuple_sort_aborted_.load(std::memory_order_acquire) || AlwaysSpill() ||
+      ctx->grant.SpillRequested()) {
+    return std::shared_ptr<PipelineSource>{};
+  }
+  size_t n = 0;
+  size_t total_tuple_bytes = 0;
+  for (const WorkerState& w : workers_) {
+    if (w.sorter != nullptr) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    if (w.tuples.has_value()) {
+      n += w.tuples->RowCount();
+      total_tuple_bytes += w.tuple_bytes;
+    }
+  }
+  if (n == 0) {
+    for (WorkerState& w : workers_) {
+      w.tuples.reset();
+      ReleaseCache(w.tuple_cache, /*reset=*/true);
+      w.tuple_bytes = 0;
+    }
+    workers_.clear();
+    input_rows_ = 0;
+    output_rows_ = 0;
+    finalized_ = true;
+    spilled_ = false;
+    consumer_guard_.reset();
+    *handled = true;
+    return std::shared_ptr<PipelineSource>(std::make_shared<TupleSortOutput>(
+        std::vector<ooc::TupleDataCollection>{}, std::vector<BatchCache>{},
+        std::vector<const uint8_t*>{}, std::vector<uint32_t>{},
+        output_projection_, label_ + "Output", BatchCache(&ctx->grant, 0)));
+  }
+
+  const size_t full_key_width = tuple_sort_layout_.key_width;
+  const size_t per_row =
+      sizeof(const uint8_t*) + full_key_width + 2 * sizeof(uint32_t);
+  const size_t op_budget = ctx->OperatorBudgetBytes();
+  if (n > std::numeric_limits<uint32_t>::max() || n > kMaxSize / per_row) {
+    return std::shared_ptr<PipelineSource>{};
+  }
+  const size_t scratch_bytes = n * per_row;
+  BatchCache scratch(&ctx->grant, 0);
+  if (WillAddExceedRaw(total_tuple_bytes, scratch_bytes, op_budget) ||
+      !scratch.Reserve(scratch_bytes)) {
+    return std::shared_ptr<PipelineSource>{};
+  }
+
+  std::vector<const uint8_t*> row_ptrs;
+  std::vector<uint8_t> norm_keys;
+  std::vector<uint8_t> diff_mask;
+  std::vector<uint32_t> order;
+  const Status alloc_st = RunAllocSafe(
+      [&]() -> Status {
+        row_ptrs.reserve(n);
+        for (const WorkerState& w : workers_) {
+          if (!w.tuples.has_value() || w.tuples->RowCount() == 0) {
+            continue;
+          }
+          std::vector<const uint8_t*> local_ptrs;
+          w.tuples->BuildRowIndex(&local_ptrs);
+          row_ptrs.insert(row_ptrs.end(), local_ptrs.begin(), local_ptrs.end());
+        }
+        norm_keys.resize(n * full_key_width);
+        diff_mask.assign(full_key_width, 0);
+        return Status::kSuccess;
+      },
+      "tuple sort scratch allocation failed", StatusCode::kMemoryLimitExceeded);
+  if (!alloc_st.ok()) {
+    return alloc_st.GetCode() == StatusCode::kMemoryLimitExceeded
+               ? StatusOr<std::shared_ptr<PipelineSource>>(
+                     std::shared_ptr<PipelineSource>{})
+               : StatusOr<std::shared_ptr<PipelineSource>>(alloc_st);
+  }
+
+  const std::span<const JitSortKeySpec> jit_keys(tuple_jit_keys_);
+  const JitInt64Kernels* sort_jit = R4bGate::Resolve(
+      sort_jit_rows_, sort_jit_slot_, n, sort_jit_threshold_,
+      [&] { return JitInt64Kernels::LookupSortStage(jit_keys); },
+      [&] { return JitInt64Kernels::CompileSortStage(jit_keys); },
+      ctx->JitSink(), sort_jit_early_threshold_);
+  if (sort_jit != nullptr && sort_jit->SortLayout() != tuple_sort_layout_) {
+    sort_jit = nullptr;
+  }
+  uint8_t needs_tiebreak = tuple_any_varchar_key_ ? 1 : 0;
+  const SortRowArgs args{
+      .row_ptrs = row_ptrs.data(),
+      .count = n,
+      .out_keys = norm_keys.data(),
+      .out_diff_mask = diff_mask.data(),
+      .out_needs_tiebreak = &needs_tiebreak,
+  };
+  const bool enc_ok = sort_jit != nullptr
+                          ? sort_jit->EncodeSortKeysRows(args)
+                          : EncodeSortKeysRowsTierC0(jit_keys, args);
+  if (!enc_ok) {
+    return std::shared_ptr<PipelineSource>{};
+  }
+  ooc::RadixSortRowIndices(norm_keys.data(), n, full_key_width, &order,
+                           diff_mask.data());
+  RETURN_IF_FAIL(CheckOocCancel(ctx));
+  if (tuple_any_varchar_key_ && needs_tiebreak != 0 && n > 1) {
+    size_t first_varchar_idx = jit_keys.size();
+    for (size_t k = 0; k < jit_keys.size(); ++k) {
+      if (jit_keys[k].kind == JitSortKeyKind::kVarChar) {
+        first_varchar_idx = k;
+        break;
+      }
+    }
+    const size_t tie_prefix_width =
+        first_varchar_idx + 1 == jit_keys.size()
+            ? full_key_width
+            : tuple_sort_layout_.offsets[first_varchar_idx + 1];
+    auto cmp_rows = [&](uint32_t ia, uint32_t ib) noexcept -> bool {
+      const uint8_t* ra = row_ptrs[ia];
+      const uint8_t* rb = row_ptrs[ib];
+      const int32_t c = sort_jit != nullptr
+                            ? sort_jit->CompareSortRows(ra, rb)
+                            : CompareSortRowsTierC0(jit_keys, ra, rb);
+      return c < 0;
+    };
+    size_t run_lo = 0;
+    while (run_lo + 1 < n) {
+      if ((run_lo & 4095U) == 0) {
+        RETURN_IF_FAIL(CheckOocCancel(ctx));
+      }
+      size_t run_hi = run_lo + 1;
+      while (run_hi < n &&
+             std::memcmp(norm_keys.data() + static_cast<size_t>(order[run_lo]) *
+                                                full_key_width,
+                         norm_keys.data() + static_cast<size_t>(order[run_hi]) *
+                                                full_key_width,
+                         tie_prefix_width) == 0) {
+        ++run_hi;
+      }
+      if (run_hi - run_lo > 1) {
+        bool needs_exact_sort = false;
+        for (size_t r = run_lo; r < run_hi && !needs_exact_sort; ++r) {
+          const uint8_t* rp = row_ptrs[order[r]];
+          for (size_t k = first_varchar_idx; k < tuple_key_specs_.size(); ++k) {
+            const size_t col_idx = tuple_key_specs_[k].col_idx;
+            if (tuple_layout_.TypeAt(col_idx) == ValueType::kVarChar &&
+                !ooc::TupleRowLayout::IsNullBit(rp, col_idx)) {
+              StringSlice sl;
+              std::memcpy(&sl, rp + tuple_layout_.OffsetAt(col_idx),
+                          sizeof(StringSlice));
+              if (sl.View().size() > 12 ||
+                  sl.View().find('\0') != std::string_view::npos) {
+                needs_exact_sort = true;
+                break;
+              }
+            }
+          }
+        }
+        if (needs_exact_sort) {
+          std::stable_sort(order.begin() + static_cast<std::ptrdiff_t>(run_lo),
+                           order.begin() + static_cast<std::ptrdiff_t>(run_hi),
+                           cmp_rows);
+        }
+      }
+      run_lo = run_hi;
+    }
+  }
+
+  FreeVec(norm_keys);
+  FreeVec(diff_mask);
+  const size_t keep_bytes = n * (sizeof(const uint8_t*) + sizeof(uint32_t));
+  if (scratch_bytes > keep_bytes) {
+    scratch.Release(scratch_bytes - keep_bytes);
+  }
+  std::vector<ooc::TupleDataCollection> cols;
+  std::vector<BatchCache> col_caches;
+  for (WorkerState& w : workers_) {
+    if (w.tuples.has_value() && w.tuples->RowCount() > 0) {
+      cols.push_back(std::move(*w.tuples));
+      if (w.tuple_cache.has_value()) {
+        col_caches.push_back(std::move(*w.tuple_cache));
+      }
+    } else {
+      ReleaseCache(w.tuple_cache, /*reset=*/true);
+    }
+    w.tuples.reset();
+    w.tuple_cache.reset();
+    w.tuple_bytes = 0;
+  }
+  workers_.clear();
+  input_rows_ = n;
+  output_rows_ = n;
+  finalized_ = true;
+  spilled_ = false;
+  consumer_guard_.reset();
+  *handled = true;
+  return std::shared_ptr<PipelineSource>(std::make_shared<TupleSortOutput>(
+      std::move(cols), std::move(col_caches), std::move(row_ptrs),
+      std::move(order), output_projection_, label_ + "Output",
+      std::move(scratch)));
+}
+
 StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::Finalize(
     PipelineContext* ctx) {
-  if (columnar_memory_.has_value()) {
-    const auto key_slot = direct_slots_.front();
-    if (!key_slot.has_value()) {
-      return Status::kCorrupt;
+  if (tuple_sort_enabled_) {
+    bool handled = false;
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, tuple_src,
+                     TryFinalizeTupleSort(ctx, &handled));
+    if (handled) {
+      return tuple_src;
     }
-    input_rows_ = 0;
-    for (const TileView& batch : columnar_batches_) {
-      input_rows_ += batch.Size();
-    }
-    output_rows_ = input_rows_;
-    finalized_ = true;
-    auto source = std::make_shared<ColumnarIntSortOutput>(
-        std::move(columnar_batches_), *key_slot, keys_[0].ascending,
-        keys_[0].nulls_first.value_or(keys_[0].ascending), output_projection_,
-        label_ + "Output", std::move(*columnar_memory_));
-    columnar_memory_.reset();
-    consumer_guard_.reset();
-    return std::shared_ptr<PipelineSource>(std::move(source));
+    RETURN_IF_FAIL(DrainAllTuplesToSorters(ctx));
   }
   if (!combined_) {
     RETURN_IF_FAIL(Combine(ctx));
