@@ -286,14 +286,14 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
   ASSERT_SUCCESS(ctx.PreCommit());
 
   const std::set<std::string> kPendingWaveDSingleMemo = {
-      "union_to_union_all_plus_distinct",
-      "setop_to_existence_join",
       "self_join_agg_to_window",
   };
-  // Optimizer::Optimize only receives LO::kUnionAll inside
-  // OptimizeUnionAllOrdering (no kAggregation above it) or via or_to_union;
-  // OptimizeGrouping currently falls back to try_build_grouped_pipeline on
-  // LEFT JOIN + OR, leaving or_to_union below the core without kAggregation.
+  // ExecuteSetOperation now routes set-operation trees through OptimizeLogical,
+  // making union_to_union_all_plus_distinct and setop_to_existence_join live.
+  // Optimizer::Optimize only receives LO::kUnionAll via or_to_union (no
+  // kAggregation above it); OptimizeGrouping currently falls back to
+  // try_build_grouped_pipeline on LEFT JOIN + OR, leaving or_to_union below
+  // the core without kAggregation.
   const std::set<std::string> kPendingWaveDUnionAgg = {
       "aggregate_union_transpose",
   };
@@ -306,7 +306,7 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       "outer_join_associativity", "semi_join_inner_join_reorder",
       "semi_join_commutativity",
   };
-  ASSERT_EQ(kPendingWaveDSingleMemo.size(), 3U);
+  ASSERT_EQ(kPendingWaveDSingleMemo.size(), 1U);
   ASSERT_EQ(kPendingWaveDUnionAgg.size(), 1U);
   ASSERT_EQ(kShadowedByJoinEnumeration.size(), 5U);
 

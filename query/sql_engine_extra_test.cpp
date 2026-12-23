@@ -8034,4 +8034,304 @@ TEST_F(SqlEngineExtraTest,
   ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       LogicalPlanBuilderSingleMemoUnnestSetOpAndGroupedWindow) {
+  {
+    auto setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lpb_cust (id INT64 PRIMARY KEY, region STRING NOT "
+           "NULL, tier STRING NOT NULL)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lpb_ord (id INT64 PRIMARY KEY, cust_id INT64 NOT "
+           "NULL, amt INT64 NOT NULL)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lpb_u (id INT64 PRIMARY KEY, tags ARRAY<INT64>)");
+    RunSql(engine_.get(), &setup, "CREATE TABLE lpb_s1 (k INT64)");
+    RunSql(engine_.get(), &setup, "CREATE TABLE lpb_s2 (k INT64)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lpb_gw_col (k INT64, __gw_agg_0 INT64)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lpb_tier (tier STRING PRIMARY KEY, mult INT64 NOT "
+           "NULL)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lpb_hav (a INT64 NOT NULL, b INT64 NOT NULL)");
+    RunSql(engine_.get(), &setup,
+           "INSERT INTO lpb_cust VALUES "
+           "(1, 'east', 'a'), (2, 'west', 'a'), (3, 'north', 'b'), "
+           "(4, 'south', 'b')");
+    RunSql(engine_.get(), &setup,
+           "INSERT INTO lpb_ord VALUES "
+           "(10, 1, 20), (11, 1, 30), (12, 2, 40), (13, 3, 10)");
+    RunSql(engine_.get(), &setup,
+           "INSERT INTO lpb_u VALUES (1, [10, 20]), (2, [20, 30])");
+    RunSql(engine_.get(), &setup,
+           "INSERT INTO lpb_s1 VALUES (1), (2), (2), (NULL)");
+    RunSql(engine_.get(), &setup, "INSERT INTO lpb_s2 VALUES (2), (3), (NULL)");
+    RunSql(engine_.get(), &setup,
+           "INSERT INTO lpb_gw_col VALUES (1, 7), (1, 3), (2, 5)");
+    RunSql(engine_.get(), &setup,
+           "INSERT INTO lpb_tier VALUES ('a', 2), ('b', 3)");
+    RunSql(engine_.get(), &setup,
+           "INSERT INTO lpb_hav VALUES (0, 10), (0, 20), (2, 5)");
+    RunSql(engine_.get(), &setup, "ANALYZE lpb_cust");
+    RunSql(engine_.get(), &setup, "ANALYZE lpb_ord");
+    RunSql(engine_.get(), &setup, "ANALYZE lpb_u");
+    RunSql(engine_.get(), &setup, "ANALYZE lpb_s1");
+    RunSql(engine_.get(), &setup, "ANALYZE lpb_s2");
+    RunSql(engine_.get(), &setup, "ANALYZE lpb_tier");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  auto explain_text = [&](TransactionContext& ctx, const std::string& sql) {
+    std::string out;
+    for (const Row& r : RunSql(engine_.get(), &ctx, "EXPLAIN " + sql)) {
+      out += r[0].AsString();
+      out.push_back('\n');
+    }
+    return out;
+  };
+
+  auto ctx = database_->BeginReadOnlyContext();
+  const auto unnest_rows =
+      RunSql(engine_.get(), &ctx,
+             "SELECT DISTINCT t FROM lpb_u, UNNEST(lpb_u.tags) AS t "
+             "ORDER BY t DESC LIMIT 2");
+  const auto unnest_empty =
+      RunSql(engine_.get(), &ctx,
+             "SELECT lpb_u.id, t FROM lpb_u, UNNEST(lpb_u.tags) AS t "
+             "ORDER BY lpb_u.id LIMIT 0");
+  auto dup_alias = engine_->Execute(
+      ctx, "SELECT t FROM lpb_u, lpb_u, UNNEST(lpb_u.tags) AS t");
+
+  const std::string union_sql =
+      "SELECT k FROM lpb_s1 UNION DISTINCT SELECT k FROM lpb_s2 ORDER BY k";
+  const std::string inter_sql =
+      "SELECT k FROM lpb_s1 INTERSECT DISTINCT SELECT k FROM lpb_s2 ORDER BY k";
+  const std::string except_sql =
+      "SELECT k FROM lpb_s1 EXCEPT DISTINCT SELECT k FROM lpb_s2 ORDER BY k";
+  const std::string self_inter_sql =
+      "SELECT k FROM lpb_s1 INTERSECT DISTINCT SELECT k FROM lpb_s1 ORDER BY k";
+  const std::string ties_sql =
+      "SELECT k FROM lpb_s1 UNION ALL SELECT k FROM lpb_s2 "
+      "WHERE k IS NOT NULL ORDER BY k ASC FETCH FIRST 3 ROWS WITH TIES";
+  const std::string union_plan = explain_text(ctx, union_sql);
+  const std::string inter_plan = explain_text(ctx, inter_sql);
+  const auto union_rows = RunSql(engine_.get(), &ctx, union_sql);
+  const auto inter_rows = RunSql(engine_.get(), &ctx, inter_sql);
+  const auto except_rows = RunSql(engine_.get(), &ctx, except_sql);
+  const auto self_inter_rows = RunSql(engine_.get(), &ctx, self_inter_sql);
+  const auto ties_rows = RunSql(engine_.get(), &ctx, ties_sql);
+  const auto mixed_union =
+      RunSql(engine_.get(), &ctx,
+             "SELECT 1 AS v UNION DISTINCT SELECT 1.5 AS v ORDER BY v");
+  const auto dup_setop_ord_asc =
+      RunSql(engine_.get(), &ctx,
+             "SELECT 2 AS a, 1 AS a UNION DISTINCT SELECT 1, 2 ORDER BY 2 ASC");
+  const auto dup_setop_ord_desc = RunSql(
+      engine_.get(), &ctx,
+      "SELECT 2 AS a, 1 AS a UNION DISTINCT SELECT 1, 2 ORDER BY 2 DESC");
+
+  const std::string gw_sql =
+      "SELECT c.region, c.tier, SUM(o.amt) AS total_amt, "
+      "ROW_NUMBER() OVER (ORDER BY SUM(o.amt) DESC, c.region ASC) AS rn, "
+      "SUM(SUM(o.amt)) OVER (PARTITION BY c.tier) AS tier_sum "
+      "FROM lpb_cust c JOIN lpb_ord o ON c.id = o.cust_id "
+      "GROUP BY c.region, c.tier "
+      "HAVING total_amt >= 10 "
+      "QUALIFY rn <= 2 "
+      "ORDER BY rn ASC";
+  const std::string gw_plan = explain_text(ctx, gw_sql);
+  const auto gw_rows = RunSql(engine_.get(), &ctx, gw_sql);
+  const std::string gw_left_sql =
+      "SELECT c.region, COUNT(o.id) AS cnt, "
+      "RANK() OVER (ORDER BY COUNT(o.id) DESC) AS rnk "
+      "FROM lpb_cust c LEFT JOIN lpb_ord o ON c.id = o.cust_id "
+      "GROUP BY c.region ORDER BY c.region";
+  const std::string gw_left_plan = explain_text(ctx, gw_left_sql);
+  const auto gw_left_rows = RunSql(engine_.get(), &ctx, gw_left_sql);
+  const auto gw_global_rows =
+      RunSql(engine_.get(), &ctx,
+             "SELECT SUM(amt) AS s, ROW_NUMBER() OVER () AS rn FROM lpb_ord");
+  const auto gw_hidden_ord = RunSql(
+      engine_.get(), &ctx,
+      "SELECT c.region FROM lpb_cust c JOIN lpb_ord o ON c.id = o.cust_id "
+      "GROUP BY c.region "
+      "ORDER BY ROW_NUMBER() OVER (ORDER BY SUM(o.amt) DESC) LIMIT 2");
+  const auto gw_col_collision = RunSql(engine_.get(), &ctx,
+                                       "SELECT k, SUM(__gw_agg_0) AS s, "
+                                       "ROW_NUMBER() OVER (ORDER BY k) AS rn "
+                                       "FROM lpb_gw_col GROUP BY k ORDER BY k");
+  const auto gw_count_distinct =
+      RunSql(engine_.get(), &ctx,
+             "SELECT c.tier, COUNT(DISTINCT o.cust_id) AS dc, "
+             "ROW_NUMBER() OVER (ORDER BY c.tier) AS rn "
+             "FROM lpb_cust c JOIN lpb_ord o ON c.id = o.cust_id "
+             "GROUP BY c.tier ORDER BY c.tier");
+  const std::string gw_comma_sql =
+      "SELECT c.region, SUM(o.amt * t.mult) AS wsum, "
+      "ROW_NUMBER() OVER (ORDER BY SUM(o.amt * t.mult) DESC) AS rn "
+      "FROM lpb_tier t, lpb_ord o, lpb_cust c "
+      "WHERE o.cust_id = c.id AND c.tier = t.tier "
+      "GROUP BY c.region ORDER BY rn";
+  const std::string gw_comma_plan = explain_text(ctx, gw_comma_sql);
+  const auto gw_comma_rows = RunSql(engine_.get(), &ctx, gw_comma_sql);
+  const std::string gw_dup_ord_sql =
+      "SELECT c.tier AS x, c.region AS x, SUM(o.amt) AS s, "
+      "ROW_NUMBER() OVER (ORDER BY SUM(o.amt) DESC) AS rn "
+      "FROM lpb_cust c JOIN lpb_ord o ON c.id = o.cust_id "
+      "GROUP BY c.tier, c.region ORDER BY 2 DESC";
+  const std::string gw_dup_ord_plan = explain_text(ctx, gw_dup_ord_sql);
+  const auto gw_dup_ord_rows = RunSql(engine_.get(), &ctx, gw_dup_ord_sql);
+  const std::string gw_dup_hid_sql =
+      "SELECT c.tier AS x, c.region AS x, SUM(o.amt) AS s, "
+      "ROW_NUMBER() OVER (ORDER BY SUM(o.amt) DESC) AS rn "
+      "FROM lpb_cust c JOIN lpb_ord o ON c.id = o.cust_id "
+      "GROUP BY c.tier, c.region ORDER BY SUM(o.amt) + 1 ASC";
+  const std::string gw_dup_hid_plan = explain_text(ctx, gw_dup_hid_sql);
+  const auto gw_dup_hid_rows = RunSql(engine_.get(), &ctx, gw_dup_hid_sql);
+  const auto gw_dollar_alias_rows =
+      RunSql(engine_.get(), &ctx,
+             "SELECT c.tier AS `$gw_vis_0`, SUM(o.amt) AS s, "
+             "ROW_NUMBER() OVER (ORDER BY SUM(o.amt) DESC) AS rn "
+             "FROM lpb_cust c JOIN lpb_ord o ON c.id = o.cust_id "
+             "GROUP BY c.tier ORDER BY SUM(o.amt) + 1 ASC");
+  const auto gw_col0_alias_rows =
+      RunSql(engine_.get(), &ctx,
+             "SELECT c.tier || '', c.region AS `$col0`, SUM(o.amt) AS s, "
+             "ROW_NUMBER() OVER (ORDER BY SUM(o.amt) DESC) AS rn "
+             "FROM lpb_cust c JOIN lpb_ord o ON c.id = o.cust_id "
+             "GROUP BY c.tier, c.region ORDER BY 2 DESC");
+  const std::string gw_hav_shadow_sql =
+      "SELECT a + 1 AS a, SUM(b) AS s, "
+      "ROW_NUMBER() OVER (ORDER BY SUM(b) DESC) AS rn "
+      "FROM lpb_hav GROUP BY a HAVING SUM(a) > 0 ORDER BY rn";
+  const std::string gw_hav_shadow_plan = explain_text(ctx, gw_hav_shadow_sql);
+  const auto gw_hav_shadow_rows =
+      RunSql(engine_.get(), &ctx, gw_hav_shadow_sql);
+  const std::string gw_qual_shadow_sql =
+      "SELECT a + 1 AS a, SUM(b) AS s, "
+      "ROW_NUMBER() OVER (ORDER BY SUM(b) DESC) AS rn "
+      "FROM lpb_hav GROUP BY a QUALIFY SUM(a) > 0 ORDER BY rn";
+  const auto gw_qual_shadow_rows =
+      RunSql(engine_.get(), &ctx, gw_qual_shadow_sql);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  EXPECT_EQ(unnest_rows, (std::vector<Row>{Row({Value(int64_t{30})}),
+                                           Row({Value(int64_t{20})})}));
+  EXPECT_TRUE(unnest_empty.empty());
+  EXPECT_FALSE(dup_alias.HasValue());
+
+  EXPECT_NE(union_plan.find("Applied rules:"), std::string::npos) << union_plan;
+  EXPECT_NE(inter_plan.find("Applied rules:"), std::string::npos) << inter_plan;
+  EXPECT_EQ(
+      union_rows,
+      (std::vector<Row>{Row({Value()}), Row({Value(int64_t{1})}),
+                        Row({Value(int64_t{2})}), Row({Value(int64_t{3})})}));
+  EXPECT_EQ(inter_rows,
+            (std::vector<Row>{Row({Value()}), Row({Value(int64_t{2})})}));
+  EXPECT_EQ(except_rows, (std::vector<Row>{Row({Value(int64_t{1})})}));
+  EXPECT_EQ(self_inter_rows,
+            (std::vector<Row>{Row({Value()}), Row({Value(int64_t{1})}),
+                              Row({Value(int64_t{2})})}));
+  EXPECT_EQ(ties_rows, (std::vector<Row>{
+                           Row({Value()}), Row({Value(int64_t{1})}),
+                           Row({Value(int64_t{2})}), Row({Value(int64_t{2})}),
+                           Row({Value(int64_t{2})})}));
+  EXPECT_EQ(mixed_union,
+            (std::vector<Row>{Row({Value(1.0)}), Row({Value(1.5)})}));
+  EXPECT_EQ(dup_setop_ord_asc,
+            (std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{1})}),
+                              Row({Value(int64_t{1}), Value(int64_t{2})})}));
+  EXPECT_EQ(dup_setop_ord_desc,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{2})}),
+                              Row({Value(int64_t{2}), Value(int64_t{1})})}));
+
+  EXPECT_EQ(gw_plan.find("__tinylamb_agg_win"), std::string::npos) << gw_plan;
+  EXPECT_EQ(gw_plan.find("__tinylamb_wg"), std::string::npos) << gw_plan;
+  EXPECT_NE(gw_plan.find("Window"), std::string::npos) << gw_plan;
+  EXPECT_NE(gw_plan.find("Aggregate"), std::string::npos) << gw_plan;
+  EXPECT_EQ(gw_rows, (std::vector<Row>{
+                         Row({Value("east"), Value("a"), Value(int64_t{50}),
+                              Value(int64_t{1}), Value(int64_t{90})}),
+                         Row({Value("west"), Value("a"), Value(int64_t{40}),
+                              Value(int64_t{2}), Value(int64_t{90})})}));
+  EXPECT_EQ(gw_left_plan.find("__tinylamb_agg_win"), std::string::npos)
+      << gw_left_plan;
+  EXPECT_EQ(gw_left_plan.find("__tinylamb_wg"), std::string::npos)
+      << gw_left_plan;
+  EXPECT_EQ(gw_left_rows,
+            (std::vector<Row>{
+                Row({Value("east"), Value(int64_t{2}), Value(int64_t{1})}),
+                Row({Value("north"), Value(int64_t{1}), Value(int64_t{2})}),
+                Row({Value("south"), Value(int64_t{0}), Value(int64_t{4})}),
+                Row({Value("west"), Value(int64_t{1}), Value(int64_t{2})})}));
+  EXPECT_EQ(gw_global_rows,
+            (std::vector<Row>{Row({Value(int64_t{100}), Value(int64_t{1})})}));
+  EXPECT_EQ(gw_hidden_ord,
+            (std::vector<Row>{Row({Value("east")}), Row({Value("west")})}));
+  EXPECT_EQ(
+      gw_col_collision,
+      (std::vector<Row>{
+          Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{1})}),
+          Row({Value(int64_t{2}), Value(int64_t{5}), Value(int64_t{2})})}));
+  EXPECT_EQ(gw_count_distinct,
+            (std::vector<Row>{
+                Row({Value("a"), Value(int64_t{2}), Value(int64_t{1})}),
+                Row({Value("b"), Value(int64_t{1}), Value(int64_t{2})})}));
+  EXPECT_EQ(gw_comma_plan.find("CrossJoin"), std::string::npos)
+      << gw_comma_plan;
+  EXPECT_EQ(gw_comma_plan.find("NestedLoopJoin"), std::string::npos)
+      << gw_comma_plan;
+  EXPECT_EQ(gw_comma_plan.find("__tinylamb_agg_win"), std::string::npos)
+      << gw_comma_plan;
+  EXPECT_EQ(gw_comma_rows,
+            (std::vector<Row>{
+                Row({Value("east"), Value(int64_t{100}), Value(int64_t{1})}),
+                Row({Value("west"), Value(int64_t{80}), Value(int64_t{2})}),
+                Row({Value("north"), Value(int64_t{30}), Value(int64_t{3})})}));
+  EXPECT_EQ(gw_dup_ord_plan.find("__tinylamb_agg_win"), std::string::npos)
+      << gw_dup_ord_plan;
+  EXPECT_EQ(gw_dup_ord_plan.find("__tinylamb_wg"), std::string::npos)
+      << gw_dup_ord_plan;
+  EXPECT_EQ(gw_dup_ord_rows,
+            (std::vector<Row>{Row({Value("a"), Value("west"),
+                                   Value(int64_t{40}), Value(int64_t{2})}),
+                              Row({Value("b"), Value("north"),
+                                   Value(int64_t{10}), Value(int64_t{3})}),
+                              Row({Value("a"), Value("east"),
+                                   Value(int64_t{50}), Value(int64_t{1})})}));
+  EXPECT_EQ(gw_dup_hid_plan.find("__tinylamb_agg_win"), std::string::npos)
+      << gw_dup_hid_plan;
+  EXPECT_EQ(gw_dup_hid_plan.find("__tinylamb_wg"), std::string::npos)
+      << gw_dup_hid_plan;
+  EXPECT_EQ(gw_dup_hid_rows,
+            (std::vector<Row>{Row({Value("b"), Value("north"),
+                                   Value(int64_t{10}), Value(int64_t{3})}),
+                              Row({Value("a"), Value("west"),
+                                   Value(int64_t{40}), Value(int64_t{2})}),
+                              Row({Value("a"), Value("east"),
+                                   Value(int64_t{50}), Value(int64_t{1})})}));
+  EXPECT_EQ(gw_dollar_alias_rows,
+            (std::vector<Row>{
+                Row({Value("b"), Value(int64_t{10}), Value(int64_t{2})}),
+                Row({Value("a"), Value(int64_t{90}), Value(int64_t{1})})}));
+  EXPECT_EQ(gw_col0_alias_rows,
+            (std::vector<Row>{Row({Value("a"), Value("west"),
+                                   Value(int64_t{40}), Value(int64_t{2})}),
+                              Row({Value("b"), Value("north"),
+                                   Value(int64_t{10}), Value(int64_t{3})}),
+                              Row({Value("a"), Value("east"),
+                                   Value(int64_t{50}), Value(int64_t{1})})}));
+  EXPECT_EQ(gw_hav_shadow_plan.find("__tinylamb_agg_win"), std::string::npos)
+      << gw_hav_shadow_plan;
+  EXPECT_EQ(gw_hav_shadow_plan.find("__tinylamb_wg"), std::string::npos)
+      << gw_hav_shadow_plan;
+  EXPECT_EQ(gw_hav_shadow_rows,
+            (std::vector<Row>{Row(
+                {Value(int64_t{3}), Value(int64_t{5}), Value(int64_t{1})})}));
+  EXPECT_EQ(gw_qual_shadow_rows,
+            (std::vector<Row>{Row(
+                {Value(int64_t{3}), Value(int64_t{5}), Value(int64_t{2})})}));
+}
+
 }  // namespace tinylamb
