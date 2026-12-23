@@ -1471,7 +1471,7 @@ Expr FoldClosedConstants(const Expr& e) {
   static const ExpressionRuleSet kFoldRules = [] {
     ExpressionRuleSet rules;
     for (const auto& rule : ExpressionRuleSet::Default().Rules()) {
-      if (rule.Name() == "fold_binary" || rule.Name() == "fold_unary") {
+      if (rule.Name() == "fold_constant_op") {
         rules.Add(rule);
       }
     }

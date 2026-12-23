@@ -2429,10 +2429,7 @@ E R_MulNeg1(const EB& b) {
   });
   return m1 != nullptr ? Un(*o, UO::kMinus) : E{};
 }
-E R_DblNeg(const EB& b) {
-  const E& c = b.at("child");
-  return (!NonNum(c) && IsDbl(c)) ? c : E{};
-}
+E R_DblNeg(const E& c) { return (c && !NonNum(c) && IsDbl(c)) ? c : E{}; }
 E R_UnifCase(const E& e) {
   return CaseMatchesElse(AsCase(e)) ? AsCase(e).else_clause_ : E{};
 }
@@ -2589,10 +2586,21 @@ E R_CoalNullif(const E& e) {
         break;
       }
     }
-    return args.size() <= 1 ? (args.empty() ? Lit() : args[0])
-           : args.size() != fn.Args().size()
-               ? FnExp("coalesce", std::move(args))
-               : E{};
+    if (args.size() <= 1) {
+      return args.empty() ? Lit() : args[0];
+    }
+    if (args.size() != fn.Args().size()) {
+      return FnExp("coalesce", std::move(args));
+    }
+    // COALESCE/IFNULL always evaluate a[0] first and never compare values, so
+    // collapsing identical pure operands (N -> 1) preserves any error from
+    // a[0].
+    if (fn.Args().size() >= 2 &&
+        AllOf(fn.Args(), [&](const E& x) { return Same(fn.Args()[0], x); }) &&
+        IsPureScalarExpr(fn.Args()[0])) {
+      return fn.Args()[0];
+    }
+    return {};
   }
   return (IdEq(fn.FuncName(), "nullif") && fn.Args().size() == 2)
              ? SimpNullif(e, fn.Args()[0], fn.Args()[1], true)
@@ -3840,32 +3848,6 @@ E R_DateTruncToDateRange(const E& expr) {
       return {};
   }
 }
-E R_DetCse(const E& expr) {
-  if (HasType(expr, TT::kFunctionCallExp)) {
-    const auto& fn = AsFn(expr);
-    const auto& a = fn.Args();
-    const std::string low = AsciiToLower(fn.FuncName());
-    if (GetFunctionVolatility(low) == Volatility::kImmutable && a.size() >= 2) {
-      const bool is_coalesce_like =
-          low == "coalesce" || (low == "ifnull" && a.size() == 2);
-      const bool is_extremum = low == "greatest" || low == "least";
-      // COALESCE/IFNULL always evaluate a[0] first and never compare values, so
-      // collapsing identical pure operands (N -> 1) preserves any error from
-      // a[0]. GREATEST/LEAST may raise on unorderable types, so require
-      // SafeDup (NoThrow).
-      if ((is_coalesce_like || is_extremum) &&
-          AllOf(a, [&](const E& x) { return Same(a[0], x); }) &&
-          (is_coalesce_like ? IsPureScalarExpr(a[0]) : SafeDup(a[0]))) {
-        return a[0];
-      }
-      if (low == "nullif" && a.size() == 2 && !IsConst(a[0]) &&
-          Same(a[0], a[1])) {
-        return SimpNullif(expr, a[0], a[1], false);
-      }
-    }
-  }
-  return {};
-}
 E R_CanonBool(const E& expr) {
   const auto& bin = AsBin(expr);
   if ((bin.Op() != BO::kEquals && bin.Op() != BO::kNotEquals) || !bin.Left() ||
@@ -3950,10 +3932,6 @@ E R_NumId(const E& e) {
   }
   return {};
 }
-template <BO T>
-E LkEq(const EB& b) {
-  return LikeToCmp(BL(b), b.at("pattern"), T);
-}
 E R_NullCheckSimplify(const E& e) {
   const auto& un = AsUn(e);
   const UO op = un.Op();
@@ -4022,8 +4000,12 @@ E R_ReassocAddSub(const E& e) {
                             Lit(f.MoveValue()))
                       : E{};
 }
-E R_Idemp(const EB& b) {
-  const E& x = b.at("x");
+E R_Idemp(const E& e) {
+  const auto& bin = AsBin(e);
+  const E& x = bin.Left();
+  if (!Same(x, bin.Right())) {
+    return {};
+  }
   // Same() matches ParameterSlot by Index(); collapsing 2 -> 1 evaluations of a
   // pure boolean-typed parameterized subtree preserves 3VL and any error.
   return (NonBool(x) || !(SafeDup(x) || (HasParam(x) && IsPureScalarExpr(x))))
@@ -4090,9 +4072,9 @@ E R_CombAdd(const EB& b) {
              ? Bin(l, BO::kMultiply, Lit(Value(2)))
              : E{};
 }
-E R_DblBitNot(const EB& b) {
-  const E& ch = BC(b);
-  return (!NonNum(ch) && !IsDbl(ch) && (AsI64C(ch) || IsI64(ch))) ? ch : E{};
+E R_DblBitNot(const E& ch) {
+  return (ch && !NonNum(ch) && !IsDbl(ch) && (AsI64C(ch) || IsI64(ch))) ? ch
+                                                                        : E{};
 }
 E R_ColCast(const E& e) {
   const auto& o = AsCast(e);
@@ -4128,13 +4110,24 @@ E R_NullEq(const E& e) {
   }
   return {};
 }
-template <bool IsGL>
-E R_FlatFn(const E& e) {
+E R_FlatAssoc(const E& e) {
   const auto& fn = AsFn(e);
-  return (IsGL ? (fn.FuncName() == "greatest" || fn.FuncName() == "least")
-               : (fn.FuncName() == "concat"))
-             ? FlattenFn(fn, IsGL ? 1 : 2)
-             : E{};
+  if (fn.FuncName() == "greatest" || fn.FuncName() == "least") {
+    if (E r = FlattenFn(fn, 1)) {
+      return r;
+    }
+  } else if (fn.FuncName() == "concat") {
+    return FlattenFn(fn, 2);
+  }
+  // GREATEST/LEAST may raise on unorderable types, so require SafeDup
+  // (NoThrow) when collapsing identical operands.
+  const auto& a = fn.Args();
+  if ((IdEq(fn.FuncName(), "greatest") || IdEq(fn.FuncName(), "least")) &&
+      a.size() >= 2 && AllOf(a, [&](const E& x) { return Same(a[0], x); }) &&
+      SafeDup(a[0])) {
+    return a[0];
+  }
+  return {};
 }
 E R_XorExp(const EB& b) {
   const E& l = BL(b);
@@ -5455,7 +5448,7 @@ E R_LikeAndRegexPrefixEnvelope(const E& expr) {
             prefix.push_back(sv[i++]);
           }
         }
-        // Leave wildcard-free patterns to like_equality and pure-ASCII
+        // Leave wildcard-free patterns to like_literal_equality and pure-ASCII
         // unescaped `prefix%` to plan/optimizer.cpp RewritePrefixLike (which
         // replaces the LIKE without keeping a residual).
         const bool pure_prefix_pct = !saw_escape && i + 1 == sv.size() &&
@@ -6391,7 +6384,7 @@ E R_SargSimplify(const E& expr) {
       all_excl &= parsed[idx]->all_excluded;
       total_ivs += parsed[idx]->source_ivs;
     }
-    // Leave pure = / IN disjunctions to or_of_ranges_to_in so literal ordering
+    // Leave pure = / IN disjunctions to or_equalities_to_in so literal ordering
     // and point-set representation stay intact.
     if (!any_non_point) {
       continue;
@@ -7100,10 +7093,6 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
       return p;
     };
     const auto lr = [](BO op) { return Binary(op, Any("left"), Any("right")); };
-    const auto ic = [](const char* k) { return Is(TT::kConstantValue, k); };
-    const auto lc = [&](BO op, const char* k) {
-      return Binary(op, Any("left"), ic(k));
-    };
     const auto uops = [](std::initializer_list<UO> ops) {
       ExpressionPattern p = Is(TT::kUnaryExp);
       p.WithUnaryOps(ops);
@@ -7115,18 +7104,9 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
     };
     const auto fn = [&] { return Is(TT::kFunctionCallExp); };
     const auto in0 = [&] { return Is(TT::kInExp); };
-    const auto cneg = [&](const char* nm, BO f, BO t) {
-      add(nm, lc(f, "right"), [t](const E&, const EB& b) {
-        const E& l = BL(b);
-        const auto v = (!IsConst(l) && !NonNum(l) && !MayUnsigned(l))
-                           ? NegativeInt64Constant(BR(b))
-                           : std::nullopt;
-        return v ? Bin(l, t, Lit(Value(-*v))) : E{};
-      });
-    };
-    a1("fold_binary", AnyBinary(Is(TT::kConstantValue), Is(TT::kConstantValue)),
-       R_FoldClosed);
-    a1("fold_unary", AnyUnary(Is(TT::kConstantValue)), R_FoldClosed);
+    a1("fold_constant_op",
+       ExpressionPattern::AnyOfTypes({TT::kBinaryExp, TT::kUnaryExp}),
+       [](const E& e) { return AllKids(e, IsConst) ? R_FoldClosed(e) : E{}; });
     a1("fold_in", in0(), R_FoldIn);
     a1("fold_function", fn(), R_FoldFn);
     a1("simplify_in_list", in0(), R_SimpIn);
@@ -7139,30 +7119,61 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
         true);
     ab_f("double_negation", u2(UO::kNot), R_DblNot, true, true);
     ab_f("de_morgan", n_(ab("binary")), R_DeMorgan, true, true);
-    a1("simplify_case", Is(TT::kCaseExp), R_SimpCase);
+    a1("simplify_case", Is(TT::kCaseExp), [](const E& e) {
+      if (E r = R_SimpCase(e)) {
+        return r;
+      }
+      return R_UnifCase(e);
+    });
     ab_f("not_comparison", n_(ab("binary")), R_NotCmp, false, true);
     a1("not_predicate_fold", Unary(UO::kNot, Any()), R_NotPredFold, false,
        false, true);
-    ab_f("xor_boolean_identity", lr(BO::kXor), R_XorId, true);
-    ab_f("and_idempotent", Binary(BO::kAnd, Any("x"), Any("x")), R_Idemp, true,
-         true);
-    ab_f("or_idempotent", Binary(BO::kOr, Any("x"), Any("x")), R_Idemp, true,
-         true);
+    ab_f(
+        "simplify_xor", lr(BO::kXor),
+        [](const EB& b) {
+          if (E r = R_XorId(b)) {
+            return r;
+          }
+          return R_XorExp(b);
+        },
+        true);
+    a1("boolean_idempotent", bops({BO::kAnd, BO::kOr}), R_Idemp, false, true,
+       true);
     a1("boolean_absorption", bops({BO::kAnd, BO::kOr}), R_Absorb, false, true);
     a1("numeric_identity",
        bops({BO::kAdd, BO::kSubtract, BO::kMultiply, BO::kDivide}), R_NumId);
-    cneg("canonicalize_add_negative_constant", BO::kAdd, BO::kSubtract);
-    cneg("canonicalize_subtract_negative_constant", BO::kSubtract, BO::kAdd);
+    a1("canonicalize_add_sub_negative_constant",
+       bops({BO::kAdd, BO::kSubtract}), [](const E& e) {
+         const auto& bin = AsBin(e);
+         const E& l = bin.Left();
+         const E& r = bin.Right();
+         const auto v =
+             (!IsConst(l) && IsConst(r) && !NonNum(l) && !MayUnsigned(l))
+                 ? NegativeInt64Constant(r)
+                 : std::nullopt;
+         const BO t = bin.Op() == BO::kAdd ? BO::kSubtract : BO::kAdd;
+         return v ? Bin(l, t, Lit(Value(-*v))) : E{};
+       });
     ab_f("multiply_by_negative_one", lr(BO::kMultiply), R_MulNeg1);
     ab_f("combine_repeated_addend", lr(BO::kAdd), R_CombAdd);
-    ab_f("double_negation_arithmetic", u2(UO::kMinus), R_DblNeg);
-    ab_f("double_bitwise_negation", u2(UO::kBitwiseNot), R_DblBitNot);
+    a1("double_unary_involution", uops({UO::kMinus, UO::kBitwiseNot}),
+       [](const E& e) {
+         const auto& un = AsUn(e);
+         if (!un.Child() || !HasType(un.Child(), TT::kUnaryExp) ||
+             AsUn(un.Child()).Op() != un.Op()) {
+           return E{};
+         }
+         const E& c = AsUn(un.Child()).Child();
+         return un.Op() == UO::kMinus ? R_DblNeg(c) : R_DblBitNot(c);
+       });
     a1("reassociate_add_sub_constants", bops({BO::kAdd, BO::kSubtract}),
        R_ReassocAddSub);
-    a1("uniform_case_result", Is(TT::kCaseExp), R_UnifCase);
-    ab_f("like_equality", lc(BO::kLike, "pattern"), LkEq<BO::kEquals>);
-    ab_f("not_like_equality", lc(BO::kNotLike, "pattern"),
-         LkEq<BO::kNotEquals>);
+    a1("like_literal_equality", bops({BO::kLike, BO::kNotLike}),
+       [](const E& e) {
+         const auto& bin = AsBin(e);
+         return LikeToCmp(bin.Left(), bin.Right(),
+                          bin.Op() == BO::kLike ? BO::kEquals : BO::kNotEquals);
+       });
     a1("null_check_simplify", uops({UO::kIsNull, UO::kIsNotNull}),
        R_NullCheckSimplify);
     a1("factor_or_common_and", bops({BO::kOr}), R_FactorAnd, false, true);
@@ -7172,7 +7183,7 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
              BO::kGreaterThan, BO::kGreaterThanEquals, BO::kLike,
              BO::kNotLike}),
        R_NullEq);
-    a1("greatest_least_fold", fn(), R_FlatFn<true>);
+    a1("flatten_associative_call", fn(), R_FlatAssoc);
     {
       ExpressionPattern p =
           ExpressionPattern::AnyOfTypes({TT::kBinaryExp, TT::kUnaryExp});
@@ -7181,11 +7192,9 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
       a1("sarg_simplify", std::move(p), R_SargSimplify, false, true);
     }
     ab_f("not_in_null_semantics", n_(Is(TT::kInExp, "in")), R_NotInNull);
-    a1("concat_flatten", fn(), R_FlatFn<false>);
     a1("array_flatten_optimization", fn(), R_ArrFlat);
-    ab_f("xor_to_or_and_not", lr(BO::kXor), R_XorExp, true);
-    a1("numeric_widening_cast", Is(TT::kCastExp), R_ColCast);
-    a1("or_of_ranges_to_in", bops({BO::kOr}), R_OrToIn);
+    a1("simplify_cast", Is(TT::kCastExp), R_ColCast);
+    a1("or_equalities_to_in", bops({BO::kOr}), R_OrToIn);
     a1("prune_in_with_compare", bops({BO::kAnd}), R_PruneInWithCompare);
     {
       ExpressionPattern p =
@@ -7213,22 +7222,36 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
        R_IsDistinctSimplify);
     a1("is_not_distinct_from_to_eq", bops({BO::kIsNotDistinctFrom}),
        R_IsNotDistinctFromToEq, false, true);
-    a1("regexp_prefix_extraction", fn(), R_RegexPrefix);
-    a1("starts_with_to_like_prefix", fn(), R_StartsWithToLike);
-    a1("left_or_substr_prefix_to_like", bops({BO::kEquals}),
-       R_LeftOrSubstrPrefixToLike);
     {
+      ExpressionPattern p =
+          ExpressionPattern::AnyOfTypes({TT::kFunctionCallExp, TT::kBinaryExp});
+      p.WithBinaryOps({BO::kEquals});
+      a1("prefix_predicate_to_like", std::move(p), [](const E& e) {
+        if (HasType(e, TT::kBinaryExp)) {
+          return R_LeftOrSubstrPrefixToLike(e);
+        }
+        if (E r = R_RegexPrefix(e)) {
+          return r;
+        }
+        return R_StartsWithToLike(e);
+      });
+    }
+    {
+      // 3VL-exact temporal bucket/range rewrites only;
+      // date_arith_and_extract_sargable stays a separate predicate_only rule so
+      // NULL->FALSE collapses never leak into FilterValueContext().
       ExpressionPattern p =
           ExpressionPattern::AnyOfTypes({TT::kBinaryExp, TT::kInExp});
       p.WithBinaryOps({BO::kEquals, BO::kNotEquals, BO::kLessThan,
                        BO::kLessThanEquals, BO::kGreaterThan,
                        BO::kGreaterThanEquals});
-      a1("extract_year_to_date_range", std::move(p), R_ExtractYearToDateRange);
+      a1("temporal_sargable", std::move(p), [](const E& e) {
+        if (E r = R_ExtractYearToDateRange(e)) {
+          return r;
+        }
+        return HasType(e, TT::kBinaryExp) ? R_DateTruncToDateRange(e) : E{};
+      });
     }
-    a1("date_trunc_to_date_range",
-       bops({BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
-             BO::kGreaterThan, BO::kGreaterThanEquals}),
-       R_DateTruncToDateRange);
     a1("arith_inverse_sargable",
        bops({BO::kEquals, BO::kNotEquals, BO::kLessThan, BO::kLessThanEquals,
              BO::kGreaterThan, BO::kGreaterThanEquals, BO::kAnd}),
@@ -7268,12 +7291,11 @@ const ExpressionRuleSet& ExpressionRuleSet::Default() {
       a1("like_and_regex_prefix_envelope", std::move(p),
          R_LikeAndRegexPrefixEnvelope, true, true);
     }
-    a1("deterministic_function_cse", fn(), R_DetCse);
     a1("abs_of_abs", fn(), R_AbsAbs);
     a1("canonicalize_boolean", bops({BO::kEquals, BO::kNotEquals}),
        R_CanonBool);
     a1("distribute_or_over_and_budgeted", bops({BO::kOr}), R_DistOrAnd);
-    a1("or_varchar_in_envelope", bops({BO::kAnd, BO::kOr}),
+    a1("or_scalar_in_envelope", bops({BO::kAnd, BO::kOr}),
        R_OrVarcharInEnvelope, true, true);
     a1("pow_identities", fn(), R_PowId);
     return built;

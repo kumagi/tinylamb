@@ -97,7 +97,7 @@ TEST(ExpressionRewriteTest, DefaultRulesFoldAndNormalizeRecursively) {
 
 TEST(ExpressionRewriteTest, RuleCanBeRemovedWithoutChangingOtherRules) {
   ExpressionRuleSet rules = ExpressionRuleSet::Default();
-  ASSERT_TRUE(rules.Remove("fold_binary"));
+  ASSERT_TRUE(rules.Remove("fold_constant_op"));
   EXPECT_TRUE(rules.Contains("canonicalize_comparison"));
   Expression expression =
       BinaryExpressionExp(ConstantValueExp(Value(10)),
@@ -6142,7 +6142,7 @@ TEST(ExpressionRewriteTest, DateArithExtractAndTruncSargable) {
       BO::kAnd);
 
   // Mixed-case "Utc" raises invalid timezone in AST; must NOT rewrite in
-  // either date_trunc_to_date_range (boundary / ordered) or
+  // either temporal_sargable (boundary / ordered) or
   // date_arith_and_extract_sargable (non-boundary = / !=).
   for (const Expression& bad_tz : {
            BinaryExpressionExp(FunctionCallExp("timestamp_trunc",
@@ -6727,9 +6727,9 @@ TEST(ExpressionRewriteTest, OrVarcharInEnvelopeConvergesWithPruneIn) {
   ExpectPredParity(or_expr, out, schema, rows);
   ExpectPredParity(with_ne, with_ne_rw, schema, rows);
 
-  // Confirm Default() rule-set counts (66 total) and zero untyped Any() roots.
+  // Confirm Default() rule-set counts (54 total) and zero untyped Any() roots.
   const ExpressionRuleSet& def = ExpressionRuleSet::Default();
-  EXPECT_EQ(def.Rules().size(), 66U);
+  EXPECT_EQ(def.Rules().size(), 54U);
   EXPECT_FALSE(def.Contains("is_null_of_null_check"));
   EXPECT_FALSE(def.Contains("is_not_null_of_null_check"));
   for (const ExpressionRule& r : def.Rules()) {
@@ -7516,6 +7516,127 @@ TEST(ExpressionRewriteTest, StreamingJsonFunctionCallParityAndEdgeCases) {
   EXPECT_EQ(arr_res.ArrayElements()[0], Value("10"));
   EXPECT_TRUE(arr_res.ArrayElements()[1].IsNull());
   EXPECT_EQ(arr_res.ArrayElements()[2], Value("hi"));
+}
+
+TEST(ExpressionRewriteTest, ConsolidatedRuleNamesAndContextFlags) {
+  const ExpressionRuleSet& def = ExpressionRuleSet::Default();
+  const ExpressionRuleSet& val = ExpressionRuleSet::DefaultValueContext();
+  size_t pred_only = 0;
+  size_t root_only = 0;
+  size_t allows_param = 0;
+  for (const ExpressionRule& r : def.Rules()) {
+    pred_only += r.predicate_only() ? 1U : 0U;
+    root_only += r.root_only() ? 1U : 0U;
+    allows_param += r.allows_param() ? 1U : 0U;
+    EXPECT_NE(r.RootTypeMask(), 0U) << r.Name();
+  }
+
+  EXPECT_EQ(def.Rules().size(), 54U);
+  EXPECT_EQ(pred_only, 21U);
+  EXPECT_EQ(val.Rules().size(), 33U);
+  EXPECT_EQ(root_only, 4U);
+  EXPECT_EQ(allows_param, 7U);
+  for (const char* present : {
+           "fold_constant_op",
+           "boolean_idempotent",
+           "canonicalize_add_sub_negative_constant",
+           "simplify_case",
+           "like_literal_equality",
+           "simplify_xor",
+           "flatten_associative_call",
+           "coalesce_and_nullif_simplification",
+           "prefix_predicate_to_like",
+           "temporal_sargable",
+           "date_arith_and_extract_sargable",
+           "double_unary_involution",
+           "simplify_cast",
+           "or_equalities_to_in",
+           "or_scalar_in_envelope",
+       }) {
+    EXPECT_TRUE(def.Contains(present)) << present;
+  }
+  for (const char* retired : {
+           "fold_binary",
+           "fold_unary",
+           "and_idempotent",
+           "or_idempotent",
+           "canonicalize_add_negative_constant",
+           "canonicalize_subtract_negative_constant",
+           "uniform_case_result",
+           "like_equality",
+           "not_like_equality",
+           "xor_boolean_identity",
+           "xor_to_or_and_not",
+           "greatest_least_fold",
+           "concat_flatten",
+           "deterministic_function_cse",
+           "starts_with_to_like_prefix",
+           "left_or_substr_prefix_to_like",
+           "regexp_prefix_extraction",
+           "extract_year_to_date_range",
+           "date_trunc_to_date_range",
+           "double_negation_arithmetic",
+           "double_bitwise_negation",
+           "numeric_widening_cast",
+           "or_of_ranges_to_in",
+           "or_varchar_in_envelope",
+       }) {
+    EXPECT_FALSE(def.Contains(retired)) << retired;
+  }
+  EXPECT_TRUE(val.Contains("temporal_sargable"));
+  EXPECT_FALSE(val.Contains("date_arith_and_extract_sargable"));
+  EXPECT_FALSE(val.Contains("boolean_idempotent"));
+  EXPECT_FALSE(val.Contains("simplify_xor"));
+
+  const Schema schema("t", {Column("d", ValueType::kDate)});
+  const Expression non_boundary = BinaryExpressionExp(
+      FunctionCallExp("date_trunc",
+                      {ColumnValueExp(ColumnName("t", "d")),
+                       ConstantValueExp(Value(std::string("MONTH")))}),
+      BinaryOperation::kEquals, ConstantValueExp(Value::Date("2020-01-02")));
+  ExpressionRewriter rw(def);
+  rw.set_schema(&schema);
+  const Expression in_value = rw.Rewrite(non_boundary, RewriteContext::kValue);
+  const Expression in_pred =
+      rw.Rewrite(non_boundary, RewriteContext::kPredicate);
+  const Expression slot_sum = BinaryExpressionExp(
+      std::make_shared<ParameterSlot>(0, Value(int64_t{1})),
+      BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{2})));
+  const Expression folded_slot = rw.Rewrite(slot_sum, RewriteContext::kValue);
+  const Expression overflow_sum = BinaryExpressionExp(
+      ConstantValueExp(Value(std::numeric_limits<int64_t>::max())),
+      BinaryOperation::kAdd, ConstantValueExp(Value(int64_t{1})));
+  const Expression folded_ovf =
+      rw.Rewrite(overflow_sum, RewriteContext::kValue);
+  const Expression lit_sum = BinaryExpressionExp(
+      ConstantValueExp(Value(int64_t{1})), BinaryOperation::kAdd,
+      ConstantValueExp(Value(int64_t{2})));
+  const Expression lit_neg = UnaryExpressionExp(
+      ConstantValueExp(Value(int64_t{3})), UnaryOperation::kMinus);
+  const Expression col_x = ColumnValueExp(ColumnName("t", "d"));
+  const Expression same_coal = FunctionCallExp("coalesce", {col_x, col_x});
+  const Expression same_great = FunctionCallExp("greatest", {col_x, col_x});
+  const Expression boundary_trunc = BinaryExpressionExp(
+      FunctionCallExp("date_trunc",
+                      {col_x, ConstantValueExp(Value(std::string("MONTH")))}),
+      BinaryOperation::kEquals, ConstantValueExp(Value::Date("2020-01-01")));
+
+  EXPECT_EQ(in_value.get(), non_boundary.get());
+  EXPECT_EQ(in_pred->Type(), TypeTag::kConstantValue);
+  EXPECT_EQ(rw.Rewrite(boundary_trunc, RewriteContext::kValue)->Type(),
+            TypeTag::kBinaryExp);
+  EXPECT_EQ(rw.Rewrite(boundary_trunc, RewriteContext::kValue)
+                ->AsBinaryExpression()
+                .Op(),
+            BinaryOperation::kAnd);
+  EXPECT_EQ(folded_slot.get(), slot_sum.get());
+  EXPECT_EQ(folded_ovf.get(), overflow_sum.get());
+  EXPECT_EQ(rw.Rewrite(lit_sum)->AsConstantValue().GetValue(),
+            Value(int64_t{3}));
+  EXPECT_EQ(rw.Rewrite(lit_neg)->AsConstantValue().GetValue(),
+            Value(int64_t{-3}));
+  EXPECT_EQ(rw.Rewrite(same_coal)->Type(), TypeTag::kColumnValue);
+  EXPECT_EQ(rw.Rewrite(same_great)->Type(), TypeTag::kColumnValue);
 }
 
 }  // namespace tinylamb
