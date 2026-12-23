@@ -4443,5 +4443,155 @@ TEST_F(ImplementationRulesTest,
   db->DeleteAll();
 }
 
+TEST_F(ImplementationRulesTest, IbjsDoesNotDoubleCountInnerKeyOnlyPredicates) {
+  const std::string path = "ibjs_key_pred_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("idim", {Column("id", ValueType::kInt64),
+                                             Column("cat", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "idim", IndexSchema("pk_idim", {0}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("ifact", {Column("id", ValueType::kInt64),
+                                              Column("d_id", ValueType::kInt64),
+                                              Column("v", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "ifact",
+        IndexSchema("idx_ifact_did", {1}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, idim, db->GetTable(ctx, "idim"));
+    ASSIGN_OR_ASSERT_FAIL(Table, ifact, db->GetTable(ctx, "ifact"));
+    for (int64_t i = 1; i <= 100; ++i) {
+      ASSERT_SUCCESS(
+          idim.Insert(ctx.txn_, Row({Value(i), Value(i % 5)})).GetStatus());
+    }
+    int64_t fid = 1;
+    for (int64_t j = 0; j < 200; ++j) {
+      ASSERT_SUCCESS(ifact
+                         .Insert(ctx.txn_, Row({Value(fid++), Value(int64_t{1}),
+                                                Value(j)}))
+                         .GetStatus());
+    }
+    for (int64_t d = 2; d <= 100; ++d) {
+      for (int64_t j = 0; j < 4; ++j) {
+        ASSERT_SUCCESS(
+            ifact.Insert(ctx.txn_, Row({Value(fid++), Value(d), Value(j)}))
+                .GetStatus());
+      }
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "idim"));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "ifact"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, idim, ctx.GetTable("idim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ifact, ctx.GetTable("ifact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sdim,
+                        ctx.GetStats("idim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sfct,
+                        ctx.GetStats("ifact"));
+  // Strip CS2 sketches so all three cases exercise EstimatePairIbjs directly.
+  TableStatistics sdim_no_cs2 = *sdim;
+  sdim_no_cs2.SetExtendedStats({});
+  TableStatistics sfct_no_cs2 = *sfct;
+  sfct_no_cs2.SetExtendedStats({});
+  auto sdim_p = std::make_shared<TableStatistics>(std::move(sdim_no_cs2));
+  auto sfct_p = std::make_shared<TableStatistics>(std::move(sfct_no_cs2));
+  const Expression eq =
+      BinaryExpressionExp(ColumnValueExp("ifact.d_id"),
+                          BinaryOperation::kEquals, ColumnValueExp("idim.id"));
+
+  // Both sides pinned to hot MCV key id=1 (200 rows in ifact, 1 in idim).
+  {
+    const Expression fd =
+        BinaryExpressionExp(ColumnValueExp("idim.id"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1})));
+    const Expression ff = BinaryExpressionExp(
+        ColumnValueExp("ifact.d_id"), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{1})));
+    cascades::Memo m;
+    ASSERT_SUCCESS(
+        m.TryBuild({"idim", "ifact"},
+                   {{eq, {"idim", "ifact"}}, {fd, {"idim"}}, {ff, {"ifact"}}})
+            .GetStatus());
+    cascades::RuleContext rctx;
+    rctx.transaction = &ctx;
+    rctx.tables = {{"idim", idim}, {"ifact", ifact}};
+    rctx.statistics = {{"idim", sdim_p}, {"ifact", sfct_p}};
+    auto cache = MakeJoinCeCache();
+    ASSERT_TRUE(
+        PrimeJoinCeCache(*cache, m, {"idim", "ifact"}, {eq}, rctx, true));
+    const JoinCeOutcome o = EvalCachedJoinCeAndLpBound(
+        *cache, m.RelBits({"idim", "ifact"}), true, true);
+    EXPECT_EQ(o.ce.source, JoinCeSource::kIbjs);
+    EXPECT_NEAR(o.ce.rows, 200.0, 20.0);
+  }
+
+  // Pinned PK id=1 + non-key filter v >= 100 on fact (100 rows actual).
+  {
+    const Expression fd =
+        BinaryExpressionExp(ColumnValueExp("idim.id"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1})));
+    const Expression ff = BinaryExpressionExp(
+        ColumnValueExp("ifact.d_id"), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{1})));
+    const Expression fv = BinaryExpressionExp(
+        ColumnValueExp("ifact.v"), BinaryOperation::kGreaterThanEquals,
+        ConstantValueExp(Value(int64_t{100})));
+    cascades::Memo m;
+    ASSERT_SUCCESS(m.TryBuild({"idim", "ifact"}, {{eq, {"idim", "ifact"}},
+                                                  {fd, {"idim"}},
+                                                  {ff, {"ifact"}},
+                                                  {fv, {"ifact"}}})
+                       .GetStatus());
+    cascades::RuleContext rctx;
+    rctx.transaction = &ctx;
+    rctx.tables = {{"idim", idim}, {"ifact", ifact}};
+    rctx.statistics = {{"idim", sdim_p}, {"ifact", sfct_p}};
+    auto cache = MakeJoinCeCache();
+    ASSERT_TRUE(
+        PrimeJoinCeCache(*cache, m, {"idim", "ifact"}, {eq}, rctx, true));
+    const JoinCeOutcome o = EvalCachedJoinCeAndLpBound(
+        *cache, m.RelBits({"idim", "ifact"}), true, true);
+    EXPECT_EQ(o.ce.source, JoinCeSource::kIbjs);
+    // 200 matching key rows * table-wide Sel(v >= 100) = 100 / 596 = 33.56
+    // (without double-counting d_id = 1, which would collapse to ~11.26).
+    EXPECT_NEAR(o.ce.rows, 200.0 * (100.0 / 596.0), 1.5);
+  }
+
+  // Unfiltered fact joining key-only filtered dim (id=1 -> 200 rows actual).
+  {
+    const Expression fd =
+        BinaryExpressionExp(ColumnValueExp("idim.id"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1})));
+    cascades::Memo m;
+    ASSERT_SUCCESS(
+        m.TryBuild({"idim", "ifact"}, {{eq, {"idim", "ifact"}}, {fd, {"idim"}}})
+            .GetStatus());
+    cascades::RuleContext rctx;
+    rctx.transaction = &ctx;
+    rctx.tables = {{"idim", idim}, {"ifact", ifact}};
+    rctx.statistics = {{"idim", sdim_p}, {"ifact", sfct_p}};
+    auto cache = MakeJoinCeCache();
+    ASSERT_TRUE(
+        PrimeJoinCeCache(*cache, m, {"idim", "ifact"}, {eq}, rctx, true));
+    const JoinCeOutcome o = EvalCachedJoinCeAndLpBound(
+        *cache, m.RelBits({"idim", "ifact"}), true, true);
+    EXPECT_EQ(o.ce.source, JoinCeSource::kIbjs);
+    EXPECT_NEAR(o.ce.rows, 200.0, 20.0);
+  }
+
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

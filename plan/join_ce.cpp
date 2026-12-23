@@ -1022,6 +1022,60 @@ inline std::optional<double> EstimatePairIbjs(
     if (pick == 0) {
       return std::nullopt;
     }
+    // Partition inner conjuncts into pure join-key predicates (evaluated
+    // directly on each probed outer key to avoid double-counting against
+    // outer-side filters) and remaining non-key predicates.
+    const bool key_types_match = std::ranges::all_of(
+        std::views::iota(size_t{0}, outer_key_slots.size()), [&](size_t k) {
+          const uint16_t oc = outer_key_slots[k];
+          const slot_t ic = chosen->sc_.key_[k];
+          if (oc >= outer.eval_schema.ColumnCount() ||
+              ic >= inner.eval_schema.ColumnCount()) {
+            return false;
+          }
+          const Column& ocol = outer.eval_schema.GetColumn(oc);
+          const Column& icol = inner.eval_schema.GetColumn(ic);
+          return ocol.Type() == icol.Type() &&
+                 ocol.IsUnsigned() == icol.IsUnsigned() &&
+                 ocol.GetCollation() == icol.GetCollation() &&
+                 CollationOf(icol.GetCollation()) ==
+                     chosen->sc_.KeyCollation(k);
+        });
+    std::vector<Expression> inner_key_preds;
+    std::vector<Expression> inner_other_preds;
+    if (key_types_match && !inner.filters.empty()) {
+      for (const Expression& f : inner.filters) {
+        if (!f) {
+          continue;
+        }
+        bool key_only = f->IsSafeForSampleEval();
+        if (key_only) {
+          const auto touched = f->TouchedColumns();
+          key_only = !touched.empty();
+          for (const ColumnName& cn : touched) {
+            const int off = ResolveColInSchema(inner.eval_schema, cn);
+            if (off < 0 ||
+                std::ranges::find(chosen->sc_.key_, static_cast<slot_t>(off)) ==
+                    chosen->sc_.key_.end()) {
+              key_only = false;
+              break;
+            }
+          }
+        }
+        if (key_only) {
+          inner_key_preds.push_back(f);
+        } else {
+          inner_other_preds.push_back(f);
+        }
+      }
+      if (inner_key_preds.empty()) {
+        inner_other_preds.clear();
+      }
+    }
+    Row key_row;
+    if (!inner_key_preds.empty()) {
+      key_row = Row(std::vector<Value>(inner.eval_schema.ColumnCount()));
+    }
     const size_t ncols = outer.eval_schema.ColumnCount();
     const bool any_trunc = rsd_ptr->HasAnyCellTruncated();
     const bool single_val = chosen->StoresSingleValue();
@@ -1056,6 +1110,20 @@ inline std::optional<double> EstimatePairIbjs(
       ++evaluated;
       if (has_null) {
         continue;
+      }
+      if (!inner_key_preds.empty()) {
+        for (size_t k = 0; k < outer_key_slots.size(); ++k) {
+          key_row.values_[chosen->sc_.key_[k]] = row[outer_key_slots[k]];
+        }
+        const PredMatch km =
+            EvalPredsOnRow(key_row, inner.eval_schema, inner_key_preds, {},
+                           [](uint16_t) noexcept { return false; });
+        if (km == PredMatch::kUnknown) {
+          return std::nullopt;
+        }
+        if (km == PredMatch::kFalse) {
+          continue;
+        }
       }
       ++(*probes_used);
       ++probed;
@@ -1110,10 +1178,17 @@ inline std::optional<double> EstimatePairIbjs(
       return std::nullopt;
     }
     const double avg_match = sum_matches / static_cast<double>(evaluated);
-    const double inner_sel =
-        inner.base_rows > 0.0
-            ? std::clamp(inner.est_rows / inner.base_rows, 0.0, 1.0)
-            : 1.0;
+    double inner_sel = 1.0;
+    if (!inner_key_preds.empty()) {
+      if (!inner_other_preds.empty()) {
+        inner_sel = std::clamp(
+            inner.stats->EstimateSelectivity(
+                inner.eval_schema, CombineConjuncts(inner_other_preds)),
+            0.0, 1.0);
+      }
+    } else if (inner.base_rows > 0.0) {
+      inner_sel = std::clamp(inner.est_rows / inner.base_rows, 0.0, 1.0);
+    }
     return outer.est_rows * avg_match * inner_sel * outer.unverified_sel;
   };
   const bool a_filt = !snap.rels[ra].filters.empty();
