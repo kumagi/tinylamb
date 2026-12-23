@@ -39,5 +39,30 @@ namespace parallel_work_detail {
 // budget, and statement deadline. Exceptions are translated to Status only
 // after all callbacks have finished.
 Status RunParallelTasks(size_t count, const std::function<void(size_t)>& task);
+
+// Bounded capacity of the background task ring buffer shared by callers such as
+// M12 async JIT tier-up.
+inline constexpr size_t kMaxPendingBackgroundTasks = 64;
+
+// Submit a detached, best-effort background task to a small lazily-started
+// worker pool (1..2 threads, separate from the RunParallelTasks barrier pool so
+// background compiles never starve active query teams or deadlock inside nested
+// parallel tasks). Returns false without invoking `task` when `task` is empty,
+// the pool is shutting down, `TINYLAMB_MAX_THREADS <= 1`, the caller's CPU
+// quota/affinity allows <= 1 CPU, the bounded queue
+// (`kMaxPendingBackgroundTasks`) is full, or worker creation fails. Does NOT
+// inherit stack-scoped caller query state (OocQueryScope, statement
+// deadline/cancel flag); callers must capture all shared lifetimes by
+// value/shared_ptr. Exceptions thrown by `task` are caught and swallowed.
+[[nodiscard]] bool TrySubmitBackgroundTask(std::function<void()> task) noexcept;
+
+// Block until all currently queued and in-flight background tasks finish (and
+// their captured functors are destroyed). No-op if the pool was never started.
+void DrainBackgroundTasksForTest() noexcept;
+
+// Permanently stop the background pool, dropping unstarted queued tasks and
+// joining all active workers before returning. Safe to call repeatedly or when
+// the pool was never started; intended for process shutdown (`atexit`).
+void StopBackgroundTasksForShutdown() noexcept;
 }  // namespace tinylamb
 #endif

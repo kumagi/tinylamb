@@ -7,8 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <semaphore>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -488,6 +490,94 @@ TEST(ParallelWorkTest, ConcurrentBatchesSpreadAcrossDistinctHelpers) {
   distinct.insert(blocker_helpers.begin(), blocker_helpers.end());
   distinct.insert(secondary_helpers.begin(), secondary_helpers.end());
   EXPECT_EQ(distinct.size(), 2U * kHelpers);
+}
+
+TEST(ParallelWorkTest, BackgroundTaskExecutesSwallowsErrorsAndDrains) {
+  if (ParallelWorkerCount(2) < 2) GTEST_SKIP();
+  const auto caller = std::this_thread::get_id();
+  std::atomic<bool> ran{false};
+  std::atomic<bool> ran_on_other{false};
+  std::atomic<int> after_throw{0};
+
+  const bool empty_ok = TrySubmitBackgroundTask({});
+  const bool first_ok = TrySubmitBackgroundTask([&] {
+    ran_on_other.store(std::this_thread::get_id() != caller,
+                       std::memory_order_release);
+    ran.store(true, std::memory_order_release);
+  });
+  const bool throw_ok = TrySubmitBackgroundTask(
+      [] { throw std::runtime_error("ignored background failure"); });
+  const bool follow_ok = TrySubmitBackgroundTask(
+      [&] { after_throw.fetch_add(1, std::memory_order_release); });
+  DrainBackgroundTasksForTest();
+
+  EXPECT_FALSE(empty_ok);
+  EXPECT_TRUE(first_ok);
+  EXPECT_TRUE(throw_ok);
+  EXPECT_TRUE(follow_ok);
+  EXPECT_TRUE(ran.load(std::memory_order_acquire));
+  EXPECT_TRUE(ran_on_other.load(std::memory_order_acquire));
+  EXPECT_EQ(after_throw.load(std::memory_order_acquire), 1);
+}
+
+TEST(ParallelWorkTest, BackgroundTaskRespectsQueueBoundAndMaxThreadsOne) {
+  if (ParallelWorkerCount(2) < 2) GTEST_SKIP();
+  DrainBackgroundTasksForTest();
+  const auto saved = platform::GetEnvString("TINYLAMB_MAX_THREADS");
+  struct EnvGuard {
+    std::optional<std::string> prev;
+    ~EnvGuard() {
+      if (prev) {
+        (void)platform::SetEnv("TINYLAMB_MAX_THREADS", prev->c_str(), 1);
+      } else {
+        (void)platform::UnsetEnv("TINYLAMB_MAX_THREADS");
+      }
+    }
+  } env_guard{saved};
+
+  const int set_one_rc = platform::SetEnv("TINYLAMB_MAX_THREADS", "1", 1);
+  const bool blocked_at_one = TrySubmitBackgroundTask([] {});
+  const int set_two_rc = platform::SetEnv("TINYLAMB_MAX_THREADS", "2", 1);
+  std::atomic<size_t> executed{0};
+  const auto safety_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  std::atomic<bool> release_flag{false};
+  std::atomic<size_t> blockers_running{0};
+  size_t accepted = 0;
+  size_t rejected = 0;
+  for (size_t i = 0; i < 2; ++i) {
+    if (TrySubmitBackgroundTask([&] {
+          blockers_running.fetch_add(1, std::memory_order_release);
+          while (!release_flag.load(std::memory_order_acquire) &&
+                 std::chrono::steady_clock::now() < safety_deadline) {
+            std::this_thread::yield();
+          }
+          executed.fetch_add(1, std::memory_order_release);
+        })) {
+      ++accepted;
+    }
+  }
+  while (blockers_running.load(std::memory_order_acquire) == 0 &&
+         std::chrono::steady_clock::now() < safety_deadline) {
+    std::this_thread::yield();
+  }
+  for (size_t i = 0; i < kMaxPendingBackgroundTasks + 8U; ++i) {
+    if (TrySubmitBackgroundTask(
+            [&] { executed.fetch_add(1, std::memory_order_release); })) {
+      ++accepted;
+    } else {
+      ++rejected;
+    }
+  }
+  release_flag.store(true, std::memory_order_release);
+  DrainBackgroundTasksForTest();
+
+  EXPECT_EQ(set_one_rc, 0);
+  EXPECT_EQ(set_two_rc, 0);
+  EXPECT_FALSE(blocked_at_one);
+  EXPECT_GT(rejected, 0U);
+  EXPECT_LE(accepted, kMaxPendingBackgroundTasks + 2U);
+  EXPECT_EQ(executed.load(std::memory_order_acquire), accepted);
 }
 
 }  // namespace tinylamb

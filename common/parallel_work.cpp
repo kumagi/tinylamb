@@ -599,6 +599,204 @@ class TaskScheduler {
   alignas(64) std::atomic<bool> stopping_{false};
 };
 
+class BackgroundTaskPool {
+ public:
+  static constexpr size_t kMaxWorkers = 2;
+
+  BackgroundTaskPool() {
+    // Ensure ProcessMemoryBudget::Global() is constructed before this pool so
+    // LIFO static teardown always stops and joins background workers first.
+    (void)ProcessMemoryBudget::Global();
+  }
+  BackgroundTaskPool(const BackgroundTaskPool&) = delete;
+  BackgroundTaskPool& operator=(const BackgroundTaskPool&) = delete;
+  BackgroundTaskPool(BackgroundTaskPool&&) = delete;
+  BackgroundTaskPool& operator=(BackgroundTaskPool&&) = delete;
+  ~BackgroundTaskPool() { Stop(); }
+
+  bool TrySubmit(std::function<void()> fn) noexcept {
+    if (!fn || stopping_.load(kAcq)) {
+      return false;
+    }
+    const size_t max_threads = ConfiguredMaxThreads();
+    if (max_threads <= 1) {
+      return false;
+    }
+    std::optional<platform::CpuSet> affinity;
+    try {
+      affinity = platform::CpuSet::CurrentThread();
+    } catch (...) {
+      affinity.reset();
+    }
+    const size_t cpu_cap = EffectiveCpuCap(affinity);
+    if (cpu_cap <= 1) {
+      return false;
+    }
+    const size_t usable = std::min(max_threads, cpu_cap);
+    const size_t target = std::clamp<size_t>(
+        usable / 4U, size_t{1}, std::min(kMaxWorkers, usable - 1U));
+
+    std::unique_lock lk(mu_);
+    if (stopping_.load(kAcq) || count_ >= kMaxPendingBackgroundTasks) {
+      return false;
+    }
+    while (worker_count_ < target) {
+      try {
+        workers_[worker_count_] = std::jthread([this] { Work(); });
+        ++worker_count_;
+      } catch (...) {
+        if (worker_count_ == 0) {
+          return false;
+        }
+        break;
+      }
+    }
+    const size_t slot = (head_ + count_) % kMaxPendingBackgroundTasks;
+    ring_[slot] = Item{std::move(fn), std::move(affinity)};
+    ++count_;
+    lk.unlock();
+    cv_.notify_one();
+    return true;
+  }
+
+  void Drain() noexcept {
+    std::unique_lock lk(mu_);
+    drained_cv_.wait(lk, [&] {
+      return (count_ == 0 && in_flight_ == 0) ||
+             (stopping_.load(kAcq) && in_flight_ == 0);
+    });
+  }
+
+  void Stop() noexcept {
+    std::array<Item, kMaxPendingBackgroundTasks> dropped{};
+    size_t dropped_count = 0;
+    std::array<std::jthread, kMaxWorkers> to_join{};
+    size_t join_count = 0;
+    {
+      std::unique_lock lk(mu_);
+      if (stopping_.exchange(true, kAcqRel)) {
+        stopped_cv_.wait(lk, [&] { return joined_; });
+        return;
+      }
+      for (size_t i = 0; i < count_; ++i) {
+        const size_t slot = (head_ + i) % kMaxPendingBackgroundTasks;
+        dropped[dropped_count++] = std::move(ring_[slot]);
+        ring_[slot] = {};
+      }
+      count_ = 0;
+      head_ = 0;
+      join_count = worker_count_;
+      for (size_t i = 0; i < join_count; ++i) {
+        to_join[i] = std::move(workers_[i]);
+      }
+      worker_count_ = 0;
+    }
+    cv_.notify_all();
+    const auto self_id = std::this_thread::get_id();
+    for (size_t i = 0; i < join_count; ++i) {
+      if (!to_join[i].joinable()) {
+        continue;
+      }
+      if (to_join[i].get_id() != self_id) {
+        to_join[i].join();
+      } else {
+        to_join[i].detach();
+      }
+    }
+    for (size_t i = 0; i < dropped_count; ++i) {
+      try {
+        dropped[i] = {};
+      } catch (...) {
+      }
+    }
+    {
+      std::scoped_lock lk(mu_);
+      joined_ = true;
+    }
+    drained_cv_.notify_all();
+    stopped_cv_.notify_all();
+  }
+
+ private:
+  struct Item {
+    std::function<void()> fn;
+    std::optional<platform::CpuSet> affinity;
+  };
+
+  void Work() noexcept {
+    std::optional<platform::CpuSet> current_affinity;
+    for (;;) {
+      Item item;
+      {
+        std::unique_lock lk(mu_);
+        cv_.wait(lk, [&] { return count_ > 0 || stopping_.load(kAcq); });
+        if (stopping_.load(kAcq)) {
+          return;
+        }
+        item = std::move(ring_[head_]);
+        ring_[head_] = {};
+        head_ = (head_ + 1U) % kMaxPendingBackgroundTasks;
+        --count_;
+        ++in_flight_;
+      }
+      if (item.affinity && item.affinity != current_affinity) {
+        if (item.affinity->ApplyToCurrentThread()) {
+          current_affinity = item.affinity;
+        }
+      }
+      try {
+        item.fn();
+      } catch (...) {
+      }
+      try {
+        item = {};
+      } catch (...) {
+      }
+      std::scoped_lock lk(mu_);
+      if (--in_flight_ == 0 && count_ == 0) {
+        drained_cv_.notify_all();
+      }
+    }
+  }
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::condition_variable drained_cv_;
+  std::condition_variable stopped_cv_;
+  std::array<Item, kMaxPendingBackgroundTasks> ring_{};
+  size_t head_{0};
+  size_t count_{0};
+  size_t in_flight_{0};
+  std::array<std::jthread, kMaxWorkers> workers_{};
+  size_t worker_count_{0};
+  std::atomic<bool> stopping_{false};
+  bool joined_{false};
+};
+
+std::mutex g_bg_pool_init_mu;
+std::atomic<BackgroundTaskPool*> g_bg_pool{nullptr};
+std::atomic<bool> g_bg_pool_stopped{false};
+
+BackgroundTaskPool* TryGetOrCreateBackgroundPool() noexcept {
+  if (g_bg_pool_stopped.load(kAcq)) {
+    return nullptr;
+  }
+  if (BackgroundTaskPool* existing = g_bg_pool.load(kAcq)) {
+    return existing;
+  }
+  std::scoped_lock lk(g_bg_pool_init_mu);
+  if (g_bg_pool_stopped.load(kAcq)) {
+    return nullptr;
+  }
+  try {
+    static BackgroundTaskPool pool;
+    g_bg_pool.store(&pool, kRel);
+    return &pool;
+  } catch (...) {
+    return nullptr;
+  }
+}
+
 }  // namespace
 
 size_t ParallelWorkerCount(size_t tasks) {
@@ -641,5 +839,51 @@ Status RunParallelTasks(size_t count, const std::function<void(size_t)>& task) {
   }
   return error;
 }
+
+bool TrySubmitBackgroundTask(std::function<void()> task) noexcept {
+  if (!task || g_bg_pool_stopped.load(kAcq)) {
+    return false;
+  }
+  if (ConfiguredMaxThreads() <= 1) {
+    return false;
+  }
+  BackgroundTaskPool* pool = TryGetOrCreateBackgroundPool();
+  return pool != nullptr && pool->TrySubmit(std::move(task));
+}
+
+void DrainBackgroundTasksForTest() noexcept {
+  if (BackgroundTaskPool* pool = g_bg_pool.load(kAcq)) {
+    pool->Drain();
+  }
+}
+
+void StopBackgroundTasksForShutdown() noexcept {
+  BackgroundTaskPool* pool = nullptr;
+  {
+    std::scoped_lock lk(g_bg_pool_init_mu);
+    g_bg_pool_stopped.store(true, kRel);
+    pool = g_bg_pool.load(kAcq);
+  }
+  if (pool != nullptr) {
+    pool->Stop();
+  }
+}
+
+namespace {
+struct MainThreadBackgroundPoolShutdown {
+  ~MainThreadBackgroundPoolShutdown() noexcept {
+    StopBackgroundTasksForShutdown();
+  }
+};
+// Construct the TLS guard once on the main thread during dynamic startup so,
+// per C++ [basic.start.term]/2, it runs before any static-duration /
+// __cxa_atexit destructor (including libLLVM function-local statics registered
+// lazily during background compilation). No-op when the pool was never started.
+const bool g_main_thread_bg_shutdown_armed = []() noexcept {
+  static thread_local MainThreadBackgroundPoolShutdown guard;
+  (void)&guard;
+  return true;
+}();
+}  // namespace
 
 }  // namespace tinylamb
