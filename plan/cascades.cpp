@@ -508,13 +508,81 @@ OptExpr RewriteThroughOutputsImpl(  // NOLINT(misc-no-recursion)
 
 Expr BuildEqualityOnAllColumns(const Memo& memo, const LE& expr, GroupId lid,
                                GroupId rid) {
-  if (expr.predicate && *expr.predicate) {
-    return CanonicalizeConjuncts(*expr.predicate);
-  }
   const Group& lg = memo.Get(lid);
   const Group& rg_ = memo.Get(rid);
   const std::string lrel = lg.relations.empty() ? "" : lg.relations.front();
   const std::string rrel = rg_.relations.empty() ? "" : rg_.relations.front();
+  // ResolveOffset matches any qualified column against a neutral-schema
+  // projection column of the same name at slot 0 in EvalJoinPair's combined
+  // schema (e.g. `s1.x <=> s2.x` reads `s1.x` twice). Fail closed on any
+  // case-insensitive name collision when either side emits a neutral column.
+  const auto has_neutral_collision = [&](const Group& a, const Group& b,
+                                         const std::string& brel) {
+    std::vector<std::string> neutral_a;
+    for (const LE& ge : a.expressions) {
+      if (!ge.target_list.empty() && ge.output_schema.Name().empty()) {
+        for (const NE& ne : ge.target_list) {
+          if (!ne.name.empty()) {
+            neutral_a.push_back(ne.name);
+          } else if (IsCol(ne.expression)) {
+            neutral_a.push_back(ColOf(ne.expression).name);
+          }
+        }
+      } else if (ge.output_schema.ColumnCount() > 0 &&
+                 ge.output_schema.Name().empty()) {
+        for (size_t i = 0; i < ge.output_schema.ColumnCount(); ++i) {
+          const Col& cn = ge.output_schema.GetColumn(i).Name();
+          if (cn.schema.empty()) {
+            neutral_a.push_back(cn.name);
+          }
+        }
+      }
+    }
+    if (neutral_a.empty()) {
+      return false;
+    }
+    std::vector<std::string> b_names;
+    bool has_explicit = false;
+    bool has_scan_only = false;
+    for (const LE& ge : b.expressions) {
+      if (!ge.target_list.empty() || ge.output_schema.ColumnCount() > 0) {
+        has_explicit = true;
+      } else if (ge.operation == LO::kScan) {
+        has_scan_only = true;
+      }
+      for (const NE& ne : ge.target_list) {
+        if (!ne.name.empty()) {
+          b_names.push_back(ne.name);
+        } else if (IsCol(ne.expression)) {
+          b_names.push_back(ColOf(ne.expression).name);
+        }
+      }
+      for (size_t i = 0; i < ge.output_schema.ColumnCount(); ++i) {
+        b_names.push_back(ge.output_schema.GetColumn(i).Name().name);
+      }
+    }
+    if ((!has_explicit || has_scan_only) && b.relations.size() == 1 &&
+        !brel.empty()) {
+      if (const auto si = memo.GetTableSchemas().find(brel);
+          si != memo.GetTableSchemas().end()) {
+        for (size_t i = 0; i < si->second.ColumnCount(); ++i) {
+          b_names.push_back(si->second.GetColumn(i).Name().name);
+        }
+      }
+    }
+    return rg::any_of(neutral_a, [&](const std::string& na) {
+      return rg::any_of(b_names, [&](const std::string& nb) {
+        return IdentifierEquals(na, nb);
+      });
+    });
+  };
+  if (has_neutral_collision(lg, rg_, rrel) ||
+      has_neutral_collision(rg_, lg, lrel)) {
+    return {};
+  }
+  if (expr.predicate && *expr.predicate) {
+    return CanonicalizeConjuncts(*expr.predicate);
+  }
   const auto nan_free = [](VT t) {
     return OneOf(t, VT::kInt64, VT::kVarChar, VT::kDate, VT::kBytes,
                  VT::kTimestamp, VT::kDatetime, VT::kTime, VT::kInterval);

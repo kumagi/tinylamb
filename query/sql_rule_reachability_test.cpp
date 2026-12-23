@@ -272,6 +272,7 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       "SELECT id FROM t UNION DISTINCT SELECT id FROM u",
       "SELECT id FROM t UNION ALL SELECT id FROM u",
       "SELECT id FROM t INTERSECT DISTINCT SELECT id FROM u",
+      "SELECT k FROM t INTERSECT DISTINCT SELECT id FROM u",
       "SELECT id FROM t EXCEPT DISTINCT SELECT id FROM u",
       "WITH RECURSIVE r AS ("
       "SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) "

@@ -8283,7 +8283,9 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_FALSE(dup_alias.HasValue());
 
   EXPECT_NE(union_plan.find("Applied rules:"), std::string::npos) << union_plan;
-  EXPECT_NE(inter_plan.find("Applied rules:"), std::string::npos) << inter_plan;
+  // Both branches project neutral column `k`, so setop_to_existence_join fails
+  // closed to avoid ResolveOffset collision in EvalJoinPair.
+  EXPECT_NE(inter_plan.find("SetOperation"), std::string::npos) << inter_plan;
   EXPECT_EQ(
       union_rows,
       (std::vector<Row>{Row({Value()}), Row({Value(int64_t{1})}),

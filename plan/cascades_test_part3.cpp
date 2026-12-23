@@ -608,6 +608,62 @@ TEST(CascadesTest, IntersectWithoutEquatableColumnsDoesNotInventIdJoin) {
   EXPECT_FALSE(found_semi);
 }
 
+TEST(CascadesTest, SetopToExistenceJoinSkipsNeutralProjectionNameCollisions) {
+  for (const bool right_projected : {true, false}) {
+    for (const LogicalOperator op :
+         {LogicalOperator::kIntersect, LogicalOperator::kExcept}) {
+      Memo memo;
+      const Schema s1("s1", {Column("x", ValueType::kInt64)});
+      const Schema s2("s2", {Column("x", ValueType::kInt64)});
+      memo.SetTableSchemas({{"s1", s1}, {"s2", s2}});
+      (void)memo.Build({"s1", "s2"});
+      const GroupId s1_scan = memo.EnsureGroup({"s1"});
+      const GroupId s2_scan = memo.EnsureGroup({"s2"});
+      const GroupId left = memo.EnsureDerivedGroup({"s1"}, "proj_s1");
+      memo.AddExpression(
+          left,
+          LogicalExpression{
+              .operation = LogicalOperator::kProjection,
+              .children = {s1_scan},
+              .target_list = {
+                  NamedExpression("x", ColumnValueExp(ColumnName("s1", "x")))},
+              .output_schema = Schema("", {Column("x", ValueType::kInt64)})});
+      GroupId right = s2_scan;
+      if (right_projected) {
+        right = memo.EnsureDerivedGroup({"s2"}, "proj_s2");
+        memo.AddExpression(
+            right,
+            LogicalExpression{
+                .operation = LogicalOperator::kProjection,
+                .children = {s2_scan},
+                .target_list = {NamedExpression(
+                    "x", ColumnValueExp(ColumnName("s2", "x")))},
+                .output_schema = Schema("", {Column("x", ValueType::kInt64)})});
+      }
+      const GroupId setop = memo.EnsureDerivedGroup({"s1", "s2"}, "setop");
+      memo.AddExpression(
+          setop, LogicalExpression{.operation = op,
+                                   .children = {left, right},
+                                   .output_schema = Schema(
+                                       "", {Column("x", ValueType::kInt64)})});
+      SearchEngine search(std::move(memo), RuleSet::Default());
+
+      search.ExploreForTest(setop);
+
+      bool found_existence_join = false;
+      for (const auto& expr : search.GetMemo().Get(setop).expressions) {
+        if (expr.operation == LogicalOperator::kSemiJoin ||
+            expr.operation == LogicalOperator::kAntiJoin) {
+          found_existence_join = true;
+        }
+      }
+      EXPECT_FALSE(found_existence_join)
+          << "right_projected=" << right_projected
+          << " op=" << static_cast<int>(op);
+    }
+  }
+}
+
 TEST(CascadesTest, GroupLogicalPropertiesPropagation) {
   Memo memo;
   const Schema user_schema(
