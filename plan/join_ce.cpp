@@ -1987,7 +1987,29 @@ JoinCeOutcome TryEvalCachedOrLocalJoinCeAndLpBound(
     }
   }
   local.primed = true;
-  return EvalCachedJoinCeAndLpBound(local, subset_bits, want_ce, want_lp);
+  if (cache == nullptr) {
+    return EvalCachedJoinCeAndLpBound(local, subset_bits, want_ce, want_lp);
+  }
+  size_t shared_budget = 0;
+  {
+    std::lock_guard<std::mutex> lk(cache->mu);
+    if (cache->ibjs_probes_reserved < plan_detail::kMaxIbjsQueryProbes) {
+      shared_budget = std::min(
+          plan_detail::kMaxIbjsKeysPerJoin,
+          plan_detail::kMaxIbjsQueryProbes - cache->ibjs_probes_reserved);
+      cache->ibjs_probes_reserved += shared_budget;
+    }
+    local.ibjs_probes_reserved =
+        plan_detail::kMaxIbjsQueryProbes - shared_budget;
+  }
+  const JoinCeOutcome out =
+      EvalCachedJoinCeAndLpBound(local, subset_bits, want_ce, want_lp);
+  {
+    std::lock_guard<std::mutex> lk(cache->mu);
+    cache->ibjs_probes_reserved -= (shared_budget - local.ibjs_probes_used);
+    cache->ibjs_probes_used += local.ibjs_probes_used;
+  }
+  return out;
 }
 
 }  // namespace tinylamb
