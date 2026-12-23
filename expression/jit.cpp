@@ -5359,6 +5359,105 @@ uint64_t JitInt64Kernels::RunPackedSelection(span<const JitPackedInput> columns,
 #ifdef TINYLAMB_HAS_LLVM
   if (impl_->jit) impl_->jit->RecordExecution(count);
 #endif
+  // Peel a short (1..7 row) unaligned prefix through the same kernel (whose
+  // prologue immediately tail-calls `packed_edge_fn`) when doing so aligns
+  // every sub-word FastLanes column to `simd_width` and every little-endian
+  // nullable column's `null_offset` to a byte boundary. This keeps multi-column
+  // scans with mismatched chunk boundaries or mid-byte RLE-split null offsets
+  // on the SIMD fast path without adding a non-tail call (and caller-saved
+  // spills) to the hot SIMD prologue.
+  const uint32_t simd_w = impl_->simd_width;
+  if (simd_w >= 2U && simd_w <= 8U && impl_->column_count <= 4U &&
+      count >= uint64_t{simd_w} * 2U) {
+    uint32_t null_cand = 0U;
+    uint32_t fl_cand = 0U;
+    uint32_t fl_first0 = 0U;
+    bool has_fl = false;
+    bool fl_same = true;
+    bool all_ok = true;
+    for (size_t i = 0; i < impl_->column_count; ++i) {
+      const auto& layout = impl_->layouts[i];
+      const auto& arg = args[i];
+      if (arg.nulls != nullptr) {
+        if constexpr (std::endian::native == std::endian::little) {
+          if (arg.null_offset != 0U) {
+            all_ok = false;
+            if (null_cand == 0U) null_cand = 8U - arg.null_offset;
+          }
+        } else {
+          all_ok = false;
+          null_cand = 0U;
+          fl_cand = 0U;
+          break;
+        }
+      }
+      if (layout.fastlanes && layout.bits != 32 && layout.bits != 64) {
+        if (!has_fl) {
+          fl_first0 = arg.first;
+          has_fl = true;
+        } else if (arg.first != fl_first0) {
+          fl_same = false;
+        }
+        const uint32_t rem = arg.first & (simd_w - 1U);
+        if (rem != 0U) {
+          all_ok = false;
+          if (fl_cand == 0U) fl_cand = simd_w - rem;
+        }
+      }
+    }
+    // Prefer the mod-8 nullable candidate because 8 is a multiple of every
+    // simd_w in {2, 4, 8}; the verify loop checks all columns together.
+    const uint32_t cand = null_cand != 0U ? null_cand : fl_cand;
+    if (!all_ok && fl_same && cand > 0U && count >= uint64_t{cand} + simd_w) {
+      bool aligns_all = true;
+      for (size_t i = 0; i < impl_->column_count; ++i) {
+        const auto& layout = impl_->layouts[i];
+        const auto& arg = args[i];
+        if (layout.bits > 0 && arg.first > UINT32_MAX - cand) {
+          aligns_all = false;
+          break;
+        }
+        if (layout.fastlanes && layout.bits != 32 && layout.bits != 64 &&
+            ((arg.first + cand) & (simd_w - 1U)) != 0U) {
+          aligns_all = false;
+          break;
+        }
+        if (arg.nulls != nullptr) {
+          if constexpr (std::endian::native == std::endian::little) {
+            if (((arg.null_offset + cand) & 7U) != 0U) {
+              aligns_all = false;
+              break;
+            }
+          } else {
+            aligns_all = false;
+            break;
+          }
+        }
+      }
+      if (aligns_all) {
+        const uint64_t kept1 =
+            impl_->packed_selection(args.data(), literals, cand, logical);
+        if (kept1 == UINT64_MAX) return UINT64_MAX;
+        for (size_t i = 0; i < impl_->column_count; ++i) {
+          if (impl_->layouts[i].bits > 0) args[i].first += cand;
+          if (args[i].nulls != nullptr) {
+            if constexpr (std::endian::native == std::endian::little) {
+              const uint32_t new_off = args[i].null_offset + cand;
+              args[i].nulls += (new_off >> 3U);
+              args[i].null_offset = new_off & 7U;
+            } else {
+              args[i].null_offset += cand;
+            }
+          }
+        }
+        const uint64_t kept2 = impl_->packed_selection(
+            args.data(), literals, count - cand, logical + kept1);
+        if (kept2 == UINT64_MAX) return UINT64_MAX;
+        for (uint64_t k = 0; k < kept2; ++k) logical[kept1 + k] += cand;
+        return kept1 + kept2;
+      }
+    }
+  }
   return impl_->packed_selection(args.data(), literals, count, logical);
 }
 uint64_t JitInt64Kernels::RunSelection(const LambScalar::Input* inputs,
@@ -14273,24 +14372,24 @@ void CodegenBuilder::EmitStage(
       Val* safe_end =
           unaligned_packed_count > 0 ? compute_packed_safe_end() : count_arg;
       Val* vec_end = u.And(safe_end, u.I64(~uint64_t{W - 1U}));
-      // Check once in the prologue that every non-zero-width column shares the
-      // same `first_row` (so `base_row = first0 + lane` and FastLanes
-      // `step`/`lane0` are computed once per tile step instead of once per
-      // column), that FastLanes non-32/64 columns satisfy `first0 % W == 0`,
-      // and (on LE with W <= 8) that every column's pre-shifted
-      // `null_offset & 7 == 0` (RunPackedSelection already sets `null_offset`
-      // to 0 when `nulls == nullptr`). Any mismatched or unaligned call
-      // tail-calls `packed_edge_fn` with zero spills in `packed.simd`.
-      constexpr size_t kNoFirstCol = ~size_t{0};
-      size_t first0_idx = kNoFirstCol;
-      bool any_fl_align = false;
+      // Check once in the prologue that all sub-word FastLanes columns share
+      // the same `first_row` (always `r0 % kRowGroupSize` for PaxChunk's
+      // 1024-row FastLanes row groups) and satisfy `fl_first0 % W == 0`, and
+      // (on LE with W <= 8) that every column's pre-shifted `null_offset & 7
+      // == 0` (RunPackedSelection already sets `null_offset` to 0 when
+      // `nulls == nullptr` and peels compatible 1..7-row prefixes). Sharing
+      // `fl_first0` computes `step`/`lane0` once across FastLanes columns
+      // (avoiding per-column `first*4` IV spills), while non-FastLanes columns
+      // (e.g. multi-row-group kDict/kPlain/kForBp tails) read their own
+      // `first_row` independently so mixed-codec scans stay on the SIMD path.
+      constexpr size_t kNoFlCol = ~size_t{0};
+      size_t fl0_idx = kNoFlCol;
       bool any_fl32 = false;
       bool any_fl64 = false;
       for (size_t i = 0; i < layouts.size(); ++i) {
-        if (layouts[i].bits > 0 && first0_idx == kNoFirstCol) first0_idx = i;
         if (layouts[i].fastlanes && layouts[i].bits != 32 &&
             layouts[i].bits != 64) {
-          any_fl_align = true;
+          if (fl0_idx == kNoFlCol) fl0_idx = i;
           if (layouts[i].bits <= 31) {
             any_fl32 = true;
           } else {
@@ -14302,23 +14401,22 @@ void CodegenBuilder::EmitStage(
         return lazy_packed_cols ? read_packed_u32(i, 8)
                                 : u.b.CreateTrunc(columns[i].first, u.i32);
       };
-      Val* first0_32 =
-          first0_idx != kNoFirstCol ? load_first32(first0_idx) : nullptr;
-      Val* first0 =
-          first0_32 != nullptr ? u.b.CreateZExt(first0_32, u.i64) : u.I64(0);
+      Val* fl_first0_32 = fl0_idx != kNoFlCol ? load_first32(fl0_idx) : nullptr;
+      Val* fl_first0 = fl_first0_32 != nullptr
+                           ? u.b.CreateZExt(fl_first0_32, u.i64)
+                           : u.I64(0);
       Val* bad_or = nullptr;
       auto or_bad = [&](Val* cond_bits) {
         bad_or = bad_or != nullptr ? u.Or(bad_or, cond_bits) : cond_bits;
       };
-      if (first0_32 != nullptr) {
-        for (size_t i = first0_idx + 1U; i < layouts.size(); ++i) {
-          if (layouts[i].bits > 0) {
-            or_bad(u.b.CreateXor(load_first32(i), first0_32));
+      if (fl_first0_32 != nullptr) {
+        for (size_t i = fl0_idx + 1U; i < layouts.size(); ++i) {
+          if (layouts[i].fastlanes && layouts[i].bits != 32 &&
+              layouts[i].bits != 64) {
+            or_bad(u.b.CreateXor(load_first32(i), fl_first0_32));
           }
         }
-        if (any_fl_align) {
-          or_bad(u.And(first0_32, u.b.getInt32(W - 1U)));
-        }
+        or_bad(u.And(fl_first0_32, u.b.getInt32(W - 1U)));
       }
       if constexpr (!native_msb) {
         if (W > 8U) {
@@ -14365,16 +14463,14 @@ void CodegenBuilder::EmitStage(
         // Decode all column payloads straight-line before branching on NULL
         // bitmaps so LLVM does not hoist all columns' unpack address GPRs
         // across interleaved `rbm.0` checks.
-        Val* shared_base_row =
-            first0_idx != kNoFirstCol ? u.Add(first0, lane) : nullptr;
-        Val* fl32_step = any_fl32 ? u.LShr(shared_base_row, u.I64(5)) : nullptr;
+        Val* fl_base_row =
+            fl0_idx != kNoFlCol ? u.Add(fl_first0, lane) : nullptr;
+        Val* fl32_step = any_fl32 ? u.LShr(fl_base_row, u.I64(5)) : nullptr;
         Val* fl32_lane_off =
-            any_fl32 ? u.Shl(u.And(shared_base_row, u.I64(31)), u.I64(2))
-                     : nullptr;
-        Val* fl64_step = any_fl64 ? u.LShr(shared_base_row, u.I64(4)) : nullptr;
+            any_fl32 ? u.Shl(u.And(fl_base_row, u.I64(31)), u.I64(2)) : nullptr;
+        Val* fl64_step = any_fl64 ? u.LShr(fl_base_row, u.I64(4)) : nullptr;
         Val* fl64_lane_off =
-            any_fl64 ? u.Shl(u.And(shared_base_row, u.I64(15)), u.I64(3))
-                     : nullptr;
+            any_fl64 ? u.Shl(u.And(fl_base_row, u.I64(15)), u.I64(3)) : nullptr;
         array<Val*, 4> vcodes{};
         for (size_t i = 0; i < layouts.size(); ++i) {
           const auto& layout = layouts[i];
@@ -14455,7 +14551,11 @@ void CodegenBuilder::EmitStage(
             Ty* et = bw == 8 ? u.i8
                              : (bw == 16 ? u.i16 : (bw == 32 ? u.i32 : u.i64));
             Ty* vt = llvm::FixedVectorType::get(et, W);
-            Val* p = u.b.CreateInBoundsGEP(et, col.codes, shared_base_row);
+            Val* col_first = lazy_packed_cols
+                                 ? u.b.CreateZExt(read_packed_u32(i, 8), u.i64)
+                                 : columns[i].first;
+            Val* p =
+                u.b.CreateInBoundsGEP(et, col.codes, u.Add(col_first, lane));
             auto* ld = u.b.CreateLoad(vt, p);
             ld->setAlignment(llvm::Align(1));
             TagAlias(ld, in_scope_md, in_noalias_md);
@@ -14465,7 +14565,10 @@ void CodegenBuilder::EmitStage(
             }
             vcode = bw == 64 ? v : u.b.CreateZExt(v, v64);
           } else {
-            Val* base_idx = splat64(shared_base_row);
+            Val* col_first = lazy_packed_cols
+                                 ? u.b.CreateZExt(read_packed_u32(i, 8), u.i64)
+                                 : columns[i].first;
+            Val* base_idx = splat64(u.Add(col_first, lane));
             Val* ramp64 = u.b.CreateZExt(ramp32, v64);
             Val* bp = u.b.CreateMul(u.b.CreateAdd(base_idx, ramp64), vi64(bw));
             Val* byte_pos = u.b.CreateLShr(bp, vi64(3));

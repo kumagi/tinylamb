@@ -18296,4 +18296,112 @@ TEST(JitTest, PackedSelectionNullptrOffsetAndMismatchedFirstRow) {
   }
 }
 
+TEST(JitTest, PackedSelectionMixedFastLanesAndSequentialHeadPeel) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  const LambScalar pred{{{kInput, 0},
+                         {kInput, 1},
+                         {kBinary, 0, 1, BinaryOperation::kAdd},
+                         {kInput, 2},
+                         {kBinary, 2, 3, BinaryOperation::kAdd},
+                         {kFrameSlot, 0},
+                         {kBinary, 4, 5, BinaryOperation::kGreaterThan}}};
+  constexpr uint8_t kFlBits = 10U;
+  const std::array<JitPackedLayout, 3> layouts = {{
+      {.bits = kFlBits, .fastlanes = true},
+      {.bits = 8},
+      {.bits = kFlBits, .fastlanes = true},
+  }};
+  const std::array<uint8_t, 3> col_map = {0, 1, 2};
+  std::array<uint64_t, fastlanes::kTileSize> fl0_vals{};
+  std::array<uint64_t, fastlanes::kTileSize> fl2_vals{};
+  for (size_t i = 0; i < fastlanes::kTileSize; ++i) {
+    fl0_vals[i] = (i * 37U + 13U) & ((1U << kFlBits) - 1U);
+    fl2_vals[i] = (i * 53U + 7U) & ((1U << kFlBits) - 1U);
+  }
+  std::vector<uint8_t> fl0(fastlanes::TileByteSize(kFlBits), 0);
+  std::vector<uint8_t> fl2(fastlanes::TileByteSize(kFlBits), 0);
+  fastlanes::PackTile1024U64(fl0_vals.data(), kFlBits, fl0.data());
+  fastlanes::PackTile1024U64(fl2_vals.data(), kFlBits, fl2.data());
+  constexpr uint32_t kSeqRows = 2048U;
+  std::vector<uint8_t> seq1(kSeqRows);
+  for (uint32_t i = 0; i < kSeqRows; ++i) {
+    seq1[i] = static_cast<uint8_t>((i * 29U + 5U) & 0xFFU);
+  }
+  std::array<uint64_t, 16> null_bm{};
+  for (size_t i = 0; i < null_bm.size() * 64U; ++i) {
+    if (i % 13U == 0U || i == 63U || i == 64U || i == 129U) {
+      null_bm[i >> 6U] |= uint64_t{1} << (i & 63U);
+    }
+  }
+  const int64_t thresh = 1100;
+  struct Case {
+    uint32_t f0, f1, f2, n, o0, o1, o2;
+    bool h0, h1, h2;
+  };
+  const std::array<Case, 8> cases = {{
+      {0, 1024, 0, 555, 0, 0, 0, false, false, false},
+      {555, 1579, 555, 469, 0, 0, 0, false, false, false},
+      {789, 283, 789, 235, 0, 0, 0, false, false, false},
+      {3, 1200, 3, 200, 3, 11, 67, true, true, true},
+      {5, 100, 5, 128, 61, 0, 5, true, false, true},
+      {1, 50, 1, 128, 1, 0, 0, true, false, false},
+      {3, 100, 11, 96, 0, 0, 0, false, false, false},
+      {3, 100, 3, 96, 5, 0, 0, true, false, false},
+  }};
+
+  for (const char* tier : {"a", "d"}) {
+    const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier);
+    for (const char* pw : {"256", "512"}) {
+      const ScopedEnvVar pw_env("TINYLAMB_JIT_PREFER_VECTOR_WIDTH", pw);
+      auto kernel =
+          JitInt64Kernels::CompilePackedSelection(pred, layouts, col_map);
+      ASSERT_TRUE(kernel) << "tier=" << tier << " pw=" << pw;
+      for (const Case& tc : cases) {
+        std::vector<uint32_t> want;
+        for (uint32_t i = 0; i < tc.n; ++i) {
+          const bool n0 =
+              tc.h0 && ((null_bm[(tc.o0 + i) >> 6U] >> ((tc.o0 + i) & 63U)) &
+                        1ULL) != 0ULL;
+          const bool n1 =
+              tc.h1 && ((null_bm[(tc.o1 + i) >> 6U] >> ((tc.o1 + i) & 63U)) &
+                        1ULL) != 0ULL;
+          const bool n2 =
+              tc.h2 && ((null_bm[(tc.o2 + i) >> 6U] >> ((tc.o2 + i) & 63U)) &
+                        1ULL) != 0ULL;
+          if (!n0 && !n1 && !n2 &&
+              static_cast<int64_t>(fl0_vals[tc.f0 + i] + seq1[tc.f1 + i] +
+                                   fl2_vals[tc.f2 + i]) > thresh) {
+            want.push_back(i);
+          }
+        }
+        const std::array<JitPackedInput, 3> ins = {{
+            {.codes = fl0,
+             .first_row = tc.f0,
+             .nulls = tc.h0 ? null_bm.data() : nullptr,
+             .null_offset = tc.o0},
+            {.codes = seq1,
+             .first_row = tc.f1,
+             .nulls = tc.h1 ? null_bm.data() : nullptr,
+             .null_offset = tc.o1},
+            {.codes = fl2,
+             .first_row = tc.f2,
+             .nulls = tc.h2 ? null_bm.data() : nullptr,
+             .null_offset = tc.o2},
+        }};
+        std::vector<uint32_t> out(tc.n, 0xdeadbeefU);
+
+        const uint64_t got =
+            kernel->RunPackedSelection(ins, tc.n, &thresh, out.data());
+
+        ASSERT_EQ(got, want.size())
+            << "tier=" << tier << " pw=" << pw << " f0=" << tc.f0
+            << " f1=" << tc.f1 << " f2=" << tc.f2;
+        out.resize(want.size());
+        EXPECT_EQ(out, want) << "tier=" << tier << " pw=" << pw;
+      }
+    }
+  }
+}
+
 }  // namespace tinylamb
