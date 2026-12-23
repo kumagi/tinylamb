@@ -4925,5 +4925,79 @@ TEST_F(ImplementationRulesTest,
   db->DeleteAll();
 }
 
+TEST_F(ImplementationRulesTest, HashJoinAllowBuildSideFlipContract) {
+  auto s_l = Schema(
+      "l", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  auto s_r = Schema(
+      "r", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  auto mk_best = [](const Schema& sc, double rows) {
+    return BestPlan{.plan = std::make_shared<EmptyPlan>(sc),
+                    .cost = rows,
+                    .estimated_rows = rows};
+  };
+  Memo m;
+  const GroupId g = m.Build({"l", "r"});
+  RuleContext rctx;
+  auto rules = DefaultImplementationRules();
+  const ImplementationRule* hj = nullptr;
+  for (const auto& r : rules.Rules()) {
+    if (r.Name() == "hash_join") {
+      hj = &r;
+      break;
+    }
+  }
+  ASSERT_NE(hj, nullptr);
+  const std::vector<BestPlan> ch = {mk_best(s_l, 100.0), mk_best(s_r, 120.0)};
+  const Expression eq = BinaryExpressionExp(
+      ColumnValueExp("l.k"), BinaryOperation::kEquals, ColumnValueExp("r.k"));
+  const Expression ns_eq = BinaryExpressionExp(
+      ColumnValueExp("l.k"), BinaryOperation::kIsNotDistinctFrom,
+      ColumnValueExp("r.k"));
+
+  const auto inner_alts =
+      hj->Apply(m, g,
+                LogicalExpression{.operation = LogicalOperator::kJoin,
+                                  .children = {0, 1},
+                                  .predicate = eq,
+                                  .join_type = 0},
+                ch, PhysicalProperties{}, rctx);
+  ASSERT_FALSE(inner_alts.empty());
+  const auto* inner_pp =
+      dynamic_cast<const ProductPlan*>(inner_alts.front().plan.get());
+  ASSERT_NE(inner_pp, nullptr);
+  EXPECT_TRUE(inner_pp->AllowBuildSideFlip());
+
+  const auto ns_alts =
+      hj->Apply(m, g,
+                LogicalExpression{.operation = LogicalOperator::kJoin,
+                                  .children = {0, 1},
+                                  .predicate = ns_eq,
+                                  .join_type = 0},
+                ch, PhysicalProperties{}, rctx);
+  ASSERT_FALSE(ns_alts.empty());
+  const auto* ns_pp =
+      dynamic_cast<const ProductPlan*>(ns_alts.front().plan.get());
+  ASSERT_NE(ns_pp, nullptr);
+  EXPECT_FALSE(ns_pp->AllowBuildSideFlip());
+
+  for (const auto& [op, jt] : std::vector<std::pair<LogicalOperator, uint8_t>>{
+           {LogicalOperator::kOuterJoin, 0},
+           {LogicalOperator::kOuterJoin, 1},
+           {LogicalOperator::kSemiJoin, 0},
+           {LogicalOperator::kAntiJoin, 0}}) {
+    const auto alts = hj->Apply(m, g,
+                                LogicalExpression{.operation = op,
+                                                  .children = {0, 1},
+                                                  .predicate = eq,
+                                                  .join_type = jt},
+                                ch, PhysicalProperties{}, rctx);
+    for (const auto& alt : alts) {
+      if (const auto* pp = dynamic_cast<const ProductPlan*>(alt.plan.get())) {
+        EXPECT_FALSE(pp->AllowBuildSideFlip());
+      }
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

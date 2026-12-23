@@ -6346,6 +6346,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                                          ((rr - kept) * per_build_row)) *
                                         hj_dfac));
     }
+    const bool allow_build_side_flip =
+        kind == JK::kInner && !eq.lcols.empty() && !any_ns &&
+        (!residual || wrap_inner_res) && !pp->HasExplicitBuildSide() &&
+        !pp->PrefersDynamicFilter() && !pp->PrefersSemiReduction() &&
+        !pp->PrefersBatchNestedLoop();
+    pp->SetAllowBuildSideFlip(allow_build_side_flip);
     Plan p =
         wrap_inner_res ? WrapSel(std::move(pp), residual) : Plan(std::move(pp));
     if (JoinCardinalityDebug()) {

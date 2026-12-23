@@ -157,6 +157,12 @@ class ProductPlan final : public PlanBase {
   void PreferSemiReduction() { semi_reduction_ = true; }
   [[nodiscard]] bool PrefersSemiReduction() const { return semi_reduction_; }
   void PreferBuildLeft() noexcept { prefer_build_left_ = true; }
+  void SetAllowBuildSideFlip(bool allow) noexcept {
+    allow_build_side_flip_ = allow;
+  }
+  [[nodiscard]] bool AllowBuildSideFlip() const noexcept {
+    return allow_build_side_flip_;
+  }
   // Supplies canonical BestPlan child cardinalities (e.g. from
   // cardinality_oracle or ce_feedback) for BuildLeft() without marking an
   // explicit build side.
@@ -199,6 +205,7 @@ class ProductPlan final : public PlanBase {
   bool dynamic_filter_build_left_{false};
   bool semi_reduction_{false};
   bool prefer_build_left_{false};
+  bool allow_build_side_flip_{false};
   std::optional<size_t> left_build_rows_hint_{};
   std::optional<size_t> right_build_rows_hint_{};
   std::optional<LookupSeek> lookup_seek_;
