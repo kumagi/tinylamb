@@ -22,6 +22,7 @@
 #include "common/scope_exit.hpp"
 #include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
 #include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
@@ -2613,8 +2614,14 @@ void ParallelTableScanSource::PrepareLSTableStore(Transaction& txn) {
       !peek_compares_.empty() || !varchar_peek_compares_.empty() ||
       !runtime_filters_.empty() || !composite_runtime_filters_.empty() ||
       (row_filter_ && !HasOnlySimplePredicates(*row_filter_));
-  lstable_store_ = GetOrBuildLSTableStore(
-      txn, *table_, true, projection_ ? &needed : nullptr, allow_block_lazy);
+  const auto backing_tlcs = table_->GetBackingTlcsStore();
+  const bool prefer_tlcs_pin = txn.IsReadOnly() && backing_tlcs != nullptr &&
+                               backing_tlcs->IsPaged() &&
+                               backing_tlcs->ResidentStore() == nullptr &&
+                               CanUseTlcsPinFastPath(*backing_tlcs, txn);
+  lstable_store_ =
+      GetOrBuildLSTableStore(txn, *table_, !prefer_tlcs_pin,
+                             projection_ ? &needed : nullptr, allow_block_lazy);
   if (!lstable_store_) return;
   lstable_snapshot_ = SnapshotOf(*lstable_store_);
   if (lstable_store_->uncommitted_owner_txn != 0 ||
@@ -2865,6 +2872,35 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
   return true;
 }
 
+bool ParallelTableScanSource::CanUseTlcsPinFastPath(
+    const TlcsFile& file, const Transaction& txn) const noexcept {
+  if (table_ == nullptr || file.BlockCount() == 0 || capture_positions_ ||
+      row_filter_ != nullptr || HasRuntimeFilters() ||
+      !peek_compares_.empty() || !varchar_peek_compares_.empty() ||
+      !emit_slots_.empty() ||
+      !relational_detail::ColumnarSnapshotGuard{file.LayoutGeneration(),
+                                                file.FirstPageId()}
+           .AllVisible(*table_, txn)) {
+    return false;
+  }
+  const size_t col_count = output_schema_.ColumnCount();
+  if (col_count == 0) {
+    return false;
+  }
+  for (size_t oc = 0; oc < col_count; ++oc) {
+    const Column& col = output_schema_.GetColumn(oc);
+    const ValueType t = col.Type();
+    if (col.IsUnsigned() || col.IsVector() || col.GetCollation() != 0 ||
+        (t != ValueType::kInt64 && t != ValueType::kDate &&
+         t != ValueType::kTime && t != ValueType::kDouble &&
+         t != ValueType::kVarChar) ||
+        TableColumnSlot(oc) >= file.ColumnCount()) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void ParallelTableScanSource::AttachFiltersToIterator(Iterator* iter) const {
   size_t int_ri = 0;
   for (const auto& rf : runtime_filters_) {
@@ -2902,9 +2938,11 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
   if (rejected_by_membership_) morsels_built_ = false;
   lstable_store_.reset();
   lstable_dict_ids_.clear();
+  tlcs_dict_ids_.clear();
   rejected_by_membership_ = false;
   use_full_scan_tlcs_ = false;
   lstable_fast_path_ = false;
+  tlcs_pin_fast_path_ = false;
   used_search_index_ = false;
   std::vector<RowPosition>().swap(search_positions_);
   search_positions_charge_.reset();
@@ -2988,6 +3026,19 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
   if (!rejected_by_membership_ && CanUseLSTableFastPath(ctx->txn->txn_)) {
     lstable_snapshot_ts_ = ctx->txn->txn_.SnapshotTimestamp();
     lstable_fast_path_ = true;
+  } else if (!rejected_by_membership_ && morsel_tlcs_ != nullptr &&
+             CanUseTlcsPinFastPath(*morsel_tlcs_, ctx->txn->txn_)) {
+    tlcs_pin_fast_path_ = true;
+    const size_t ncols = table_->GetSchema().ColumnCount();
+    RETURN_IF_FAIL(RunAllocSafe([&]() { tlcs_dict_ids_.resize(ncols); },
+                                "tlcs dict ids alloc failed"));
+    for (size_t c = 0; c < ncols; ++c) {
+      const uint64_t persisted =
+          c < morsel_tlcs_->ColumnCount()
+              ? morsel_tlcs_->Dictionary(static_cast<slot_t>(c)).dict_id
+              : 0;
+      tlcs_dict_ids_[c] = persisted != 0 ? persisted : NextTileDictId();
+    }
   }
   opened_ = true;
   return Status::kSuccess;
@@ -3001,6 +3052,7 @@ Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
   morsel_tlcs_.reset();
   lstable_slices_.clear();
   lstable_dict_ids_.clear();
+  tlcs_dict_ids_.clear();
   lstable_store_.reset();
   table_lease_.reset();
   lease_owner_ = TableLease::kInvalidOwner;
@@ -3008,6 +3060,7 @@ Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
   rejected_by_membership_ = false;
   use_full_scan_tlcs_ = false;
   lstable_fast_path_ = false;
+  tlcs_pin_fast_path_ = false;
   used_search_index_ = false;
   std::vector<RowPosition>().swap(search_positions_);
   search_positions_charge_.reset();
@@ -6512,6 +6565,331 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
   }
 }
 
+namespace {
+
+Status BuildValidatedPinnedVarcharSlices(
+    const TlcsFile::DecodedColumnChunk& chunk,
+    const LSTableColumnDictionary* fallback_dict, uint32_t r0, uint32_t take,
+    const uint64_t* null_bm, TileArena& arena, StringSlice** slices_out) {
+  if (slices_out == nullptr) {
+    return Status::kInvalidArgument;
+  }
+  const size_t slice_end = static_cast<size_t>(r0) + take;
+  if (chunk.dict_encoded) {
+    const LSTableColumnDictionary* d =
+        chunk.dict != nullptr ? chunk.dict : fallback_dict;
+    if (d == nullptr || chunk.dict_codes.size() < slice_end) {
+      return Status::kCorrupt;
+    }
+    const size_t entry_count = d->StringEntryCount();
+    ASSIGN_OR_RETURN(StringSlice*, slices,
+                     arena.AllocTypedPadded<StringSlice>(take, false));
+    for (uint32_t i = 0; i < take; ++i) {
+      if (null_bm != nullptr && tile_detail::TestNullBit(null_bm, i)) {
+        slices[i] = StringSlice{};
+        continue;
+      }
+      const uint8_t code = chunk.dict_codes[static_cast<size_t>(r0) + i];
+      if (code >= entry_count) {
+        return Status::kCorrupt;
+      }
+      const std::string_view sv = d->StringEntryAt(code);
+      if (sv.size() > UINT32_MAX) {
+        return Status(StatusCode::kTooBigData);
+      }
+      slices[i] = sv.size() <= StringSlice::kInlineLimit
+                      ? StringSlice::MakeInline(sv)
+                      : StringSlice::MakePointer(
+                            sv.data(), static_cast<uint32_t>(sv.size()));
+    }
+    *slices_out = slices;
+    return Status::kSuccess;
+  }
+  if (chunk.varchar_ends.size() < slice_end) {
+    return Status::kCorrupt;
+  }
+  ASSIGN_OR_RETURN(StringSlice*, slices,
+                   arena.AllocTypedPadded<StringSlice>(take, false));
+  for (uint32_t i = 0; i < take; ++i) {
+    if (null_bm != nullptr && tile_detail::TestNullBit(null_bm, i)) {
+      slices[i] = StringSlice{};
+      continue;
+    }
+    const size_t row_idx = static_cast<size_t>(r0) + i;
+    const uint32_t begin = row_idx == 0 ? 0U : chunk.varchar_ends[row_idx - 1];
+    const uint32_t end = chunk.varchar_ends[row_idx];
+    if (end < begin || end > chunk.varchar_bytes.size()) {
+      return Status::kCorrupt;
+    }
+    const std::string_view sv(
+        reinterpret_cast<const char*>(chunk.varchar_bytes.data()) + begin,
+        end - begin);
+    if (sv.size() > UINT32_MAX) {
+      return Status(StatusCode::kTooBigData);
+    }
+    slices[i] = sv.size() <= StringSlice::kInlineLimit
+                    ? StringSlice::MakeInline(sv)
+                    : StringSlice::MakePointer(
+                          sv.data(), static_cast<uint32_t>(sv.size()));
+  }
+  *slices_out = slices;
+  return Status::kSuccess;
+}
+
+}  // namespace
+
+Status ParallelTableScanSource::BuildPinnedVarcharSlicesForTest(
+    const TlcsFile::DecodedColumnChunk& chunk,
+    const LSTableColumnDictionary* fallback_dict, uint32_t r0, uint32_t take,
+    const uint64_t* null_bm, TileArena& arena, StringSlice** slices_out) {
+  return BuildValidatedPinnedVarcharSlices(chunk, fallback_dict, r0, take,
+                                           null_bm, arena, slices_out);
+}
+
+StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
+    PipelineContext* ctx, size_t worker_id, TileArena& arena, TileView* out,
+    size_t max_rows) {
+  WorkerState& w = workers_[worker_id];
+  Transaction& txn = ctx->txn->txn_;
+  const size_t col_count = output_schema_.ColumnCount();
+  const uint32_t total_blocks = morsel_tlcs_->BlockCount();
+  while (true) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    const bool all_vis =
+        relational_detail::ColumnarSnapshotGuard{
+            morsel_tlcs_->LayoutGeneration(), morsel_tlcs_->FirstPageId()}
+            .AllVisible(*table_, txn);
+    if (!all_vis) {
+      w.tlcs_pins.clear();
+      w.has_tlcs_block = false;
+      if (active_workers_ == 1 && !w.tlcs_started) {
+        Status ms = Status::kSuccess;
+        morsel_tlcs_.reset();
+        morsels_ = table_->BuildScanMorsels(txn, pages_per_morsel_, &ms);
+        RETURN_IF_FAIL(ms);
+        tlcs_pin_fast_path_ = false;
+        w.next_morsel = 0;
+        return NextTileWorker(ctx, worker_id, arena, out, max_rows);
+      }
+      return StatusError(StatusCode::kConflicts,
+                         "table modified concurrently during pinned tlcs scan");
+    }
+    if (!w.has_tlcs_block) {
+      while (w.tlcs_block_next >= w.tlcs_block_end) {
+        const size_t step = std::max<size_t>(1, effective_morsel_pages_);
+        const size_t morsel_count = (total_blocks + step - 1) / step;
+        const size_t morsel_idx = w.next_morsel;
+        if (morsel_idx >= morsel_count) {
+          w.tlcs_pins.clear();
+          w.eof = true;
+          return false;
+        }
+        w.next_morsel = (morsel_count - morsel_idx <= active_workers_)
+                            ? morsel_count
+                            : (morsel_idx + active_workers_);
+        w.tlcs_block_next = static_cast<uint32_t>(morsel_idx * step);
+        w.tlcs_block_end = static_cast<uint32_t>(
+            std::min<size_t>(total_blocks, w.tlcs_block_next + step));
+      }
+      const uint32_t bi = w.tlcs_block_next;
+      std::vector<std::shared_ptr<TlcsFile::BufferPin>> block_pins;
+      RETURN_IF_FAIL(RunAllocSafe([&]() { block_pins.reserve(col_count); },
+                                  "tlcs block pins alloc failed"));
+      uint32_t block_rows = 0;
+      for (size_t oc = 0; oc < col_count; ++oc) {
+        const slot_t tc = TableColumnSlot(oc);
+        ASSIGN_OR_RETURN(TlcsFile::BufferPin, pin,
+                         morsel_tlcs_->PinBlockColumn(
+                             bi, tc, table_->GetSchema(), &w.tlcs_read_ctx));
+        if (!pin.IsPinned() || pin.Chunk() == nullptr) {
+          return Status::kCorrupt;
+        }
+        if (oc == 0) {
+          block_rows = pin.Chunk()->row_count;
+        } else if (pin.Chunk()->row_count != block_rows) {
+          return Status::kCorrupt;
+        }
+        std::shared_ptr<TlcsFile::BufferPin> shared_pin;
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() {
+              shared_pin =
+                  std::make_shared<TlcsFile::BufferPin>(std::move(pin));
+            },
+            "tlcs buffer pin alloc failed"));
+        block_pins.push_back(std::move(shared_pin));
+      }
+      ++w.tlcs_block_next;
+      if (block_rows == 0) {
+        continue;
+      }
+      w.tlcs_pins = std::move(block_pins);
+      w.tlcs_row_cursor = 0;
+      w.tlcs_row_count = block_rows;
+      w.has_tlcs_block = true;
+      w.tlcs_started = true;
+    }
+
+    const uint32_t r0 = w.tlcs_row_cursor;
+    const size_t limit = max_rows == 0 ? kDefaultVectorSize : max_rows;
+    const uint32_t take = static_cast<uint32_t>(
+        std::min<size_t>({limit, kDefaultVectorSize,
+                          static_cast<size_t>(w.tlcs_row_count - r0)}));
+    const TileArena::Watermark mark = arena.Mark();
+    ScopeExit rewind_arena([&]() noexcept { arena.Rewind(mark); });
+    std::vector<TileColumnView> out_cols;
+    RETURN_IF_FAIL(RunAllocSafe([&]() { out_cols.reserve(col_count); },
+                                "tlcs tile cols alloc failed"));
+    for (size_t oc = 0; oc < col_count; ++oc) {
+      const Column& sc = output_schema_.GetColumn(oc);
+      const ValueType col_type = sc.Type();
+      const PhysType phys_type = PhysType::FromLogical(col_type, false);
+      const TlcsFile::DecodedColumnChunk& chunk = *w.tlcs_pins[oc]->Chunk();
+      if (chunk.type == ValueType::kNull) {
+        ASSIGN_OR_RETURN(
+            TileColumnView, null_cv,
+            TileColumnView::MakeConstNull(col_type, phys_type, take, arena));
+        null_cv.is_bool = (col_type == ValueType::kInt64) && sc.IsBool();
+        out_cols.push_back(null_cv);
+        continue;
+      }
+      if (chunk.type != col_type ||
+          (chunk.has_null && chunk.nulls.size() < r0 + take)) {
+        return Status::kCorrupt;
+      }
+      uint64_t* null_bm = nullptr;
+      uint32_t null_count = 0;
+      if (chunk.has_null) {
+        const uint8_t* src_nulls = chunk.nulls.data() + r0;
+        for (uint32_t i = 0; i < take; ++i) {
+          if (src_nulls[i] != 0U) {
+            if (null_bm == nullptr) {
+              ASSIGN_OR_RETURN(uint64_t*, bm,
+                               arena.AllocNullBitmap(take, /*zero_init=*/true));
+              null_bm = bm;
+            }
+            tile_detail::SetNullBit(null_bm, i);
+            ++null_count;
+          }
+        }
+      }
+      TileColumnView cv;
+      cv.null_bm = null_bm;
+      cv.phys_rows = take;
+      cv.null_count = null_count;
+      cv.logical_type = col_type;
+      cv.phys_type = phys_type;
+      cv.is_bool = (col_type == ValueType::kInt64) && sc.IsBool();
+      if (col_type == ValueType::kVarChar) {
+        const slot_t tc = TableColumnSlot(oc);
+        const LSTableColumnDictionary* dict =
+            chunk.dict != nullptr ? chunk.dict : &morsel_tlcs_->Dictionary(tc);
+        if (chunk.dict_encoded && dict != nullptr && dict->active &&
+            dict->bytewise_equality && chunk.dict_codes.size() >= r0 + take &&
+            dict->StringEntryCount() > 0 && dict->StringEntryCount() <= 254) {
+          const size_t dsz = dict->StringEntryCount();
+          const uint8_t* codes = chunk.dict_codes.data() + r0;
+          for (uint32_t i = 0; i < take; ++i) {
+            if ((null_bm == nullptr || !tile_detail::TestNullBit(null_bm, i)) &&
+                codes[i] >= dsz) {
+              return Status::kCorrupt;
+            }
+          }
+          ASSIGN_OR_RETURN(StringSlice*, dict_slices,
+                           arena.AllocTypedPadded<StringSlice>(dsz, false));
+          for (size_t i = 0; i < dsz; ++i) {
+            const std::string_view sv = dict->StringEntryAt(i);
+            if (sv.size() > UINT32_MAX) {
+              return Status(StatusCode::kTooBigData);
+            }
+            dict_slices[i] =
+                sv.size() <= StringSlice::kInlineLimit
+                    ? StringSlice::MakeInline(sv)
+                    : StringSlice::MakePointer(
+                          sv.data(), static_cast<uint32_t>(sv.size()));
+          }
+          cv.data = codes;
+          cv.encoding = TileEncoding::kDict;
+          cv.repr = ReprFacts{
+              .alias_set = ReprFacts::kUnknownAliasSet,
+              .alignment = 1,
+              .tail_padding_bytes = 0,
+              .slice_zero_padded = false,
+          };
+          cv.meta.dict = TileDictMeta{
+              .values = dict_slices,
+              .dict_size = static_cast<uint32_t>(dsz),
+              .code_bytes = 1,
+              .ordered = dict->codes_follow_string_order,
+              .dict_id =
+                  dict->dict_id != 0
+                      ? dict->dict_id
+                      : (tc < tlcs_dict_ids_.size() ? tlcs_dict_ids_[tc] : 0),
+              .gen = std::max<uint64_t>(1, morsel_tlcs_->LayoutGeneration()),
+          };
+        } else {
+          StringSlice* slices = nullptr;
+          RETURN_IF_FAIL(BuildValidatedPinnedVarcharSlices(
+              chunk, &morsel_tlcs_->Dictionary(tc), r0, take, null_bm, arena,
+              &slices));
+          cv.data = slices;
+          cv.encoding = TileEncoding::kFlat;
+          cv.repr = ReprFacts{
+              .alias_set = ReprFacts::kUnknownAliasSet,
+              .alignment = static_cast<uint32_t>(kTileAlignBytes),
+              .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+              .slice_zero_padded = false,
+          };
+        }
+      } else if (col_type == ValueType::kDouble) {
+        if (chunk.int_cells.size() < r0 + take) {
+          return Status::kCorrupt;
+        }
+        ASSIGN_OR_RETURN(double*, dst,
+                         arena.AllocTypedPadded<double>(take, false));
+        std::memcpy(dst, chunk.int_cells.data() + r0,
+                    static_cast<size_t>(take) * sizeof(double));
+        cv.data = dst;
+        cv.encoding = TileEncoding::kFlat;
+        cv.repr = ReprFacts{
+            .alias_set = ReprFacts::kUnknownAliasSet,
+            .alignment = static_cast<uint32_t>(kTileAlignBytes),
+            .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+            .slice_zero_padded = false,
+        };
+      } else {
+        if (chunk.int_cells.size() < r0 + take) {
+          return Status::kCorrupt;
+        }
+        cv.data = chunk.int_cells.data() + r0;
+        cv.encoding = TileEncoding::kFlat;
+        cv.repr = ReprFacts{
+            .alias_set = ReprFacts::kUnknownAliasSet,
+            .alignment = static_cast<uint32_t>(alignof(int64_t)),
+            .tail_padding_bytes = 0,
+            .slice_zero_padded = false,
+        };
+      }
+      out_cols.push_back(cv);
+    }
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() {
+          out->Reset();
+          out->SetColumns(take, std::move(out_cols));
+          for (size_t oc = 0; oc < col_count; ++oc) {
+            out->AddPin(BufferPin::Wrap(w.tlcs_pins[oc]));
+          }
+        },
+        "tlcs output tile alloc failed"));
+    rewind_arena.Release();
+    w.tlcs_row_cursor = r0 + take;
+    if (w.tlcs_row_cursor >= w.tlcs_row_count) {
+      w.tlcs_pins.clear();
+      w.has_tlcs_block = false;
+    }
+    return true;
+  }
+}
+
 Status ParallelTableScanSource::OpenNextMorselIter(Transaction& txn,
                                                    QueryMemoryGrant* grant,
                                                    WorkerState* w) {
@@ -6702,6 +7080,9 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
   if (lstable_fast_path_ && lstable_store_ != nullptr &&
       !w.lstable_mvcc_fallback) {
     return NextTileLSTableFast(ctx, worker_id, arena, out, max_rows, weights);
+  }
+  if (tlcs_pin_fast_path_ && morsel_tlcs_ != nullptr) {
+    return NextTileTlcsPinFast(ctx, worker_id, arena, out, max_rows);
   }
   Transaction& txn = ctx->txn->txn_;
   const bool has_double_rf = std::ranges::any_of(
@@ -7149,6 +7530,9 @@ void ParallelTableScanSource::DumpExplain(std::ostream& out, int indent) const {
     if (morsel_store_) out << " ranges=lstable";
   } else {
     out << pad << "FullScan: " << table_->GetSchema().Name();
+  }
+  if (tlcs_pin_fast_path_) {
+    out << " tlcs_pin=true";
   }
   if (projection_.has_value()) {
     out << " columns=" << projection_->size() << "/"

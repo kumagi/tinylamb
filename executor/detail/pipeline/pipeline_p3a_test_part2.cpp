@@ -6294,5 +6294,179 @@ TEST(PipelineP3aTest,
   EXPECT_EQ(null_batch.RowAt(0)[1], Value(int64_t{170 + 30 + 140}));
 }
 
+TEST(PipelineP3aTest,
+     PagedTlcsScanZeroCopyBufferPinSurvivesCacheEvictionAndSqlE2E) {
+  const std::string db_name = "c6_tlcs_pin_evict_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() {
+    if (db != nullptr) db->DeleteAll();
+  });
+  const Schema schema("c6_t", {Column("id", ValueType::kInt64),
+                               Column("tag", ValueType::kVarChar),
+                               Column("payload", ValueType::kVarChar),
+                               Column("val", ValueType::kDouble)});
+  std::vector<Row> expected;
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < 600; ++i) {
+      Value tag = (i % 23 == 0)
+                      ? Value()
+                      : Value("dict_tag_long_value_" + std::to_string(i % 8));
+      Value payload =
+          (i % 31 == 0) ? Value()
+                        : Value("borrowed_payload_string_over_12_bytes_" +
+                                std::to_string(i) + "_" + std::string(24, 'x'));
+      Value val = (i % 19 == 0) ? Value() : Value(static_cast<double>(i) * 1.5);
+      Row row({Value(i), std::move(tag), std::move(payload), std::move(val)});
+      ASSERT_SUCCESS(table.Insert(tx.txn_, row).GetStatus());
+      expected.push_back(std::move(row));
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "c6_t"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+  db.reset();
+
+  // Force paged TlcsFile mode (above mmap limit) so ParallelTableScanSource
+  // exercises C6 TlcsFile::PinBlockColumn + BufferPin zero-copy lifetime.
+  ScopedEnvVar tiny_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(db_name));
+  db = std::move(reopened);
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(reader, "c6_t"));
+  const auto tlcs = table.GetBackingTlcsStore();
+  ASSERT_NE(tlcs, nullptr);
+  ASSERT_TRUE(tlcs->IsPaged());
+
+  PipelineContext ctx(&reader, QueryMemoryGrant{});
+  ParallelTableScanSource scan(&table, schema);
+  scan.SetCapturePositions(false);
+  ASSERT_SUCCESS(scan.Open(&ctx));
+  std::ostringstream exp;
+  scan.DumpExplain(exp, 0);
+  EXPECT_NE(exp.str().find("tlcs_pin=true"), std::string::npos) << exp.str();
+
+  // Pull tiles, aggressively evict the TLCS decoded cache while holding each
+  // TileView, and verify borrowed strings/dicts/ints remain 100% intact.
+  TileArena arena = MakePipelineWireArena();
+  TileView tile;
+  std::vector<Row> got;
+  size_t tiles_seen = 0;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextTile(&ctx, arena, &tile, 128));
+    if (!more) break;
+    ++tiles_seen;
+    EXPECT_TRUE(tile.Valid());
+    EXPECT_LE(tile.Pins().size(), schema.ColumnCount());
+    (void)tlcs->EvictDecodedCacheForTest(SIZE_MAX);
+    for (uint32_t r = 0; r < tile.Size(); ++r) {
+      got.push_back(tile.RowAt(r));
+    }
+  }
+  EXPECT_GT(tiles_seen, 0U);
+  EXPECT_EQ(got, expected);
+
+  // Real-SQL E2E on the paged TlcsFile.
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, res,
+      SqlEngine(*db).Execute(
+          reader, "SELECT COUNT(*), SUM(id), COUNT(payload) FROM c6_t;"));
+  const std::vector<Row> sql_rows = res.Collect();
+  ASSERT_SUCCESS(res.GetStatus());
+  ASSERT_SUCCESS(reader.Abort());
+
+  ASSERT_EQ(sql_rows.size(), 1U);
+  EXPECT_EQ(sql_rows[0][0], Value(int64_t{600}));
+  EXPECT_EQ(sql_rows[0][1], Value(int64_t{179700}));
+  int64_t non_null_payloads = 0;
+  for (const Row& r : expected) {
+    if (!r[2].IsNull()) ++non_null_payloads;
+  }
+  EXPECT_EQ(sql_rows[0][2], Value(non_null_payloads));
+}
+
+TEST(PipelineP3aTest, PinnedTlcsVarcharRejectsMalformedDictAndFlatBounds) {
+  TileArena arena = MakePipelineWireArena();
+  StringSlice* slices = nullptr;
+
+  // 1) dict_encoded with null dict and null fallback.
+  TlcsFile::DecodedColumnChunk c_nodict;
+  c_nodict.type = ValueType::kVarChar;
+  c_nodict.dict_encoded = true;
+  c_nodict.dict_codes = {0, 0};
+  EXPECT_EQ(ParallelTableScanSource::BuildPinnedVarcharSlicesForTest(
+                c_nodict, nullptr, 0, 2, nullptr, arena, &slices),
+            Status::kCorrupt);
+
+  // 2) dict_encoded with short dict_codes.
+  LSTableColumnDictionary dict;
+  dict.entries = {"alpha", "beta_long_string_over_12"};
+  TlcsFile::DecodedColumnChunk c_short_codes;
+  c_short_codes.type = ValueType::kVarChar;
+  c_short_codes.dict_encoded = true;
+  c_short_codes.dict = &dict;
+  c_short_codes.dict_codes = {0};
+  EXPECT_EQ(ParallelTableScanSource::BuildPinnedVarcharSlicesForTest(
+                c_short_codes, nullptr, 0, 2, nullptr, arena, &slices),
+            Status::kCorrupt);
+
+  // 3) dict_encoded with out-of-range code (fallback dict used when
+  // chunk.dict==nullptr).
+  TlcsFile::DecodedColumnChunk c_oob_code;
+  c_oob_code.type = ValueType::kVarChar;
+  c_oob_code.dict_encoded = true;
+  c_oob_code.dict_codes = {0, 2};
+  EXPECT_EQ(ParallelTableScanSource::BuildPinnedVarcharSlicesForTest(
+                c_oob_code, &dict, 0, 2, nullptr, arena, &slices),
+            Status::kCorrupt);
+
+  // 4) flat VARCHAR with short varchar_ends.
+  TlcsFile::DecodedColumnChunk c_short_ends;
+  c_short_ends.type = ValueType::kVarChar;
+  c_short_ends.varchar_bytes = {'a', 'b', 'c'};
+  c_short_ends.varchar_ends = {1};
+  EXPECT_EQ(ParallelTableScanSource::BuildPinnedVarcharSlicesForTest(
+                c_short_ends, nullptr, 0, 2, nullptr, arena, &slices),
+            Status::kCorrupt);
+
+  // 5) flat VARCHAR with non-monotonic end < begin.
+  TlcsFile::DecodedColumnChunk c_nonmono;
+  c_nonmono.type = ValueType::kVarChar;
+  c_nonmono.varchar_bytes = {'a', 'b', 'c'};
+  c_nonmono.varchar_ends = {3, 1};
+  EXPECT_EQ(ParallelTableScanSource::BuildPinnedVarcharSlicesForTest(
+                c_nonmono, nullptr, 0, 2, nullptr, arena, &slices),
+            Status::kCorrupt);
+
+  // 6) flat VARCHAR with end > varchar_bytes.size().
+  TlcsFile::DecodedColumnChunk c_oob_bytes;
+  c_oob_bytes.type = ValueType::kVarChar;
+  c_oob_bytes.varchar_bytes = {'a', 'b'};
+  c_oob_bytes.varchar_ends = {1, 5};
+  EXPECT_EQ(ParallelTableScanSource::BuildPinnedVarcharSlicesForTest(
+                c_oob_bytes, nullptr, 0, 2, nullptr, arena, &slices),
+            Status::kCorrupt);
+
+  // 7) valid dict fallback (chunk.dict == nullptr, fallback_dict populated).
+  TlcsFile::DecodedColumnChunk c_ok_dict;
+  c_ok_dict.type = ValueType::kVarChar;
+  c_ok_dict.dict_encoded = true;
+  c_ok_dict.dict_codes = {0, 1};
+  arena.Reset();
+  ASSERT_SUCCESS(ParallelTableScanSource::BuildPinnedVarcharSlicesForTest(
+      c_ok_dict, &dict, 0, 2, nullptr, arena, &slices));
+  ASSERT_NE(slices, nullptr);
+  EXPECT_EQ(slices[0].View(), "alpha");
+  EXPECT_EQ(slices[1].View(), "beta_long_string_over_12");
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -33,6 +33,7 @@
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
 #include "table/table.hpp"
+#include "table/tlcs_file.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 
@@ -331,6 +332,10 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] bool HasRowFilter() const noexcept {
     return row_filter_ != nullptr;
   }
+  [[nodiscard]] static Status BuildPinnedVarcharSlicesForTest(
+      const TlcsFile::DecodedColumnChunk& chunk,
+      const LSTableColumnDictionary* fallback_dict, uint32_t r0, uint32_t take,
+      const uint64_t* null_bm, TileArena& arena, StringSlice** slices_out);
   [[nodiscard]] bool ExplainAsParallel() const noexcept {
     return explain_as_parallel_;
   }
@@ -415,6 +420,14 @@ class ParallelTableScanSource final : public PipelineSource {
     StagedRowTileBuffer pending_rows;
     size_t pending_typed_count{0};
     bool pending_typed_project{false};
+    TlcsFile::MmapReadContext tlcs_read_ctx;
+    uint32_t tlcs_block_next{0};
+    uint32_t tlcs_block_end{0};
+    uint32_t tlcs_row_cursor{0};
+    uint32_t tlcs_row_count{0};
+    bool has_tlcs_block{false};
+    bool tlcs_started{false};
+    std::vector<std::shared_ptr<TlcsFile::BufferPin>> tlcs_pins;
     bool eof{false};
   };
 
@@ -445,6 +458,8 @@ class ParallelTableScanSource final : public PipelineSource {
   void PrepareLSTableStore(Transaction& txn);
   [[nodiscard]] bool CanUseLSTableFastPath(
       const Transaction& txn) const noexcept;
+  [[nodiscard]] bool CanUseTlcsPinFastPath(
+      const TlcsFile& file, const Transaction& txn) const noexcept;
   struct ScanTileWriter;
   [[nodiscard]] Status FilterTileRows(PipelineContext* ctx,
                                       const TileView& tile,
@@ -485,6 +500,11 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] StatusOr<bool> NextTileLSTableFast(
       PipelineContext* ctx, size_t worker_id, TileArena& arena, TileView* out,
       size_t max_rows, PipelineWeights* weights);
+  [[nodiscard]] StatusOr<bool> NextTileTlcsPinFast(PipelineContext* ctx,
+                                                   size_t worker_id,
+                                                   TileArena& arena,
+                                                   TileView* out,
+                                                   size_t max_rows);
   [[nodiscard]] StatusOr<bool> NextTileWorker(
       PipelineContext* ctx, size_t worker_id, TileArena& arena, TileView* out,
       size_t max_rows, PipelineWeights* weights = nullptr);
@@ -566,6 +586,8 @@ class ParallelTableScanSource final : public PipelineSource {
   bool rejected_by_membership_{false};
   bool use_full_scan_tlcs_{false};
   bool lstable_fast_path_{false};
+  bool tlcs_pin_fast_path_{false};
+  std::vector<uint64_t> tlcs_dict_ids_;
   size_t effective_morsel_pages_{8};
   std::vector<LSTableSlice> lstable_slices_;
   mutable std::atomic<size_t> next_lstable_block_{0};
