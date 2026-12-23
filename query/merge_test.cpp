@@ -8,8 +8,12 @@
 #include <string>
 #include <vector>
 
+#include "common/memory_budget.hpp"
+#include "common/query_grant.hpp"
 #include "common/random_string.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
+#include "common/test_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/query_memory.hpp"
@@ -758,18 +762,33 @@ TEST_F(MergeTest, SourceMaterializationRejectsQueryMemoryBudgetExhaustion) {
   RunSql(engine_.get(), context_.get(),
          "INSERT INTO big_src SELECT x, REPEAT('a', 64) "
          "FROM UNNEST(GENERATE_ARRAY(1, 64)) AS x;");
-  struct BudgetGuard {
-    size_t prev_limit;
-    explicit BudgetGuard(size_t new_limit)
-        : prev_limit(QueryMemoryBudget::Global().Limit()) {
-      QueryMemoryBudget::Global().ResetForTest(new_limit);
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t used_before = budget.QueryUsed();
+  const size_t qmax = budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  std::vector<QueryMemoryGrant> held;
+  const ScopeExit release_held([&] {
+    for (auto& g : held) {
+      g.ReleaseConsumed(g.UsedBytes());
     }
-    BudgetGuard(const BudgetGuard&) = delete;
-    BudgetGuard& operator=(const BudgetGuard&) = delete;
-    BudgetGuard(BudgetGuard&&) = delete;
-    BudgetGuard& operator=(BudgetGuard&&) = delete;
-    ~BudgetGuard() { QueryMemoryBudget::Global().ResetForTest(prev_limit); }
-  } budget_guard(/*new_limit=*/512);
+    held.clear();
+  });
+  while (true) {
+    const size_t avail = budget.Available();
+    const size_t chunk = std::min<size_t>(avail, qmax / 2);
+    if (chunk < (16ULL << 10)) {
+      break;
+    }
+    auto g = QueryMemoryCoordinator::Global().AcquireGrant(
+        chunk, 16ULL << 10, /*wait_timeout_ms=*/0);
+    if (!g.HasValue()) {
+      break;
+    }
+    ASSERT_TRUE(g.Value().TryConsume(g.Value().GrantedBytes()));
+    held.push_back(g.MoveValue());
+  }
+  ASSERT_FALSE(held.empty());
+  const size_t used_full = budget.QueryUsed();
+  ScopedEnvVar no_wait("TINYLAMB_GRANT_WAIT_TIMEOUT_MS", "0");
 
   const StatusOr<QueryResult> res = engine_->Execute(
       *context_,
@@ -778,12 +797,18 @@ TEST_F(MergeTest, SourceMaterializationRejectsQueryMemoryBudgetExhaustion) {
 
   ASSERT_FALSE(res.HasValue());
   EXPECT_EQ(res.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
-  EXPECT_EQ(QueryMemoryBudget::Global().Used(), 0U);
+  EXPECT_EQ(budget.QueryUsed(), used_full);
+  EXPECT_EQ(OocQueryScope::CurrentScope(), nullptr);
+  for (auto& g : held) {
+    g.ReleaseConsumed(g.UsedBytes());
+  }
+  held.clear();
+  EXPECT_EQ(budget.QueryUsed(), used_before);
   EXPECT_TRUE(
       RunSql(engine_.get(), context_.get(), "SELECT k FROM big_tgt;").empty());
 }
 
-TEST_F(MergeTest, PendingUpdateAndInsertRejectQueryMemoryBudgetExhaustion) {
+TEST_F(MergeTest, PendingUpdateAndInsertSpillUnderTightQueryGrant) {
   RunSql(engine_.get(), context_.get(),
          "CREATE TABLE small_src (k INT64, v STRING);");
   RunSql(engine_.get(), context_.get(),
@@ -791,35 +816,167 @@ TEST_F(MergeTest, PendingUpdateAndInsertRejectQueryMemoryBudgetExhaustion) {
   RunSql(engine_.get(), context_.get(),
          "INSERT INTO small_src VALUES (1, 'x');");
   RunSql(engine_.get(), context_.get(),
-         "INSERT INTO wide_tgt SELECT 1, REPEAT('a', 64) "
-         "FROM UNNEST(GENERATE_ARRAY(1, 64)) AS x;");
-  struct BudgetGuard {
-    size_t prev_limit;
-    explicit BudgetGuard(size_t new_limit)
-        : prev_limit(QueryMemoryBudget::Global().Limit()) {
-      QueryMemoryBudget::Global().ResetForTest(new_limit);
-    }
-    BudgetGuard(const BudgetGuard&) = delete;
-    BudgetGuard& operator=(const BudgetGuard&) = delete;
-    BudgetGuard(BudgetGuard&&) = delete;
-    BudgetGuard& operator=(BudgetGuard&&) = delete;
-    ~BudgetGuard() { QueryMemoryBudget::Global().ResetForTest(prev_limit); }
-  } budget_guard(/*new_limit=*/2048);
+         "INSERT INTO wide_tgt SELECT 1, REPEAT('a', 256) "
+         "FROM UNNEST(GENERATE_ARRAY(1, 192)) AS x;");
+  auto tight_or = QueryMemoryCoordinator::Global().AcquireGrant(64ULL << 10,
+                                                                64ULL << 10, 0);
+  ASSERT_TRUE(tight_or.HasValue()) << tight_or.GetStatus();
+  QueryMemoryGrant tight = tight_or.MoveValue();
+  OocQueryMetrics metrics;
+  OocQueryScope scope(&metrics, &tight);
 
   const StatusOr<QueryResult> upd_res = engine_->Execute(
       *context_,
       "MERGE INTO wide_tgt USING small_src ON wide_tgt.k = small_src.k "
-      "WHEN MATCHED THEN UPDATE SET v = REPEAT('u', 64);");
+      "WHEN MATCHED THEN UPDATE SET v = REPEAT('u', 256);");
   const StatusOr<QueryResult> ins_res = engine_->Execute(
       *context_,
       "MERGE INTO wide_tgt USING small_src ON wide_tgt.k = small_src.k + 99 "
       "WHEN NOT MATCHED THEN INSERT (k, v) VALUES (2, REPEAT('i', 4096));");
 
-  ASSERT_FALSE(upd_res.HasValue());
-  EXPECT_EQ(upd_res.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
-  ASSERT_FALSE(ins_res.HasValue());
-  EXPECT_EQ(ins_res.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  ASSERT_TRUE(upd_res.HasValue()) << upd_res.GetStatus();
+  ASSERT_TRUE(ins_res.HasValue()) << ins_res.GetStatus();
+  EXPECT_GT(metrics.Snapshot().spill_bytes, 0U);
+  EXPECT_EQ(tight.UsedBytes(), 0U);
   EXPECT_EQ(QueryMemoryBudget::Global().Used(), 0U);
+  EXPECT_EQ(
+      RunSql(engine_.get(), context_.get(), "SELECT COUNT(*) FROM wide_tgt;")
+          .at(0)[0]
+          .value.int_value,
+      193);
+}
+
+TEST_F(MergeTest,
+       ForcedSpillMergeAndUpdateFromPreserveSemanticsAndReportSpill) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE sp_tgt (id INT64 PRIMARY KEY, k INT64, v INT64, "
+         "pad STRING);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE sp_src (id INT64 PRIMARY KEY, k INT64, nv INT64, "
+         "pad STRING);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO sp_tgt SELECT x, x, x * 2, REPEAT('t', 256) "
+         "FROM UNNEST(GENERATE_ARRAY(1, 120)) AS x;");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO sp_tgt VALUES (999, NULL, 7, REPEAT('n', 256));");
+  RunSql(
+      engine_.get(), context_.get(),
+      "INSERT INTO sp_src SELECT 1000 + x, x + 60, x + 500, REPEAT('s', 256) "
+      "FROM UNNEST(GENERATE_ARRAY(1, 120)) AS x;");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO sp_src VALUES (2000, NULL, 11, REPEAT('m', 256));");
+  const bool prev_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+  const ScopeExit restore(
+      [&] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill); });
+
+  const std::vector<Row> explain_rows =
+      RunSql(engine_.get(), context_.get(),
+             "EXPLAIN ANALYZE MERGE INTO sp_tgt t USING sp_src s ON t.k = s.k "
+             "WHEN MATCHED THEN UPDATE SET v = s.nv "
+             "WHEN NOT MATCHED THEN INSERT (id, k, v, pad) "
+             "VALUES (s.id, s.k, s.nv, s.pad);");
+  const std::vector<Row> summary = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT COUNT(*), SUM(v), SUM(CASE WHEN k IS NULL THEN 1 ELSE 0 END) "
+      "FROM sp_tgt;");
+  RunSql(engine_.get(), context_.get(),
+         "UPDATE sp_tgt SET v = v + 1 "
+         "FROM (SELECT k FROM sp_src WHERE k BETWEEN 61 AND 70) s "
+         "WHERE sp_tgt.k = s.k;");
+  const std::vector<Row> after_upd =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT COUNT(*), SUM(v) FROM sp_tgt WHERE k BETWEEN 61 AND 70;");
+
+  std::string explain_text;
+  for (const Row& r : explain_rows) {
+    explain_text += CellText(r, 0);
+    explain_text += '\n';
+  }
+  EXPECT_NE(explain_text.find("Merge"), std::string::npos);
+  const size_t ooc_pos = explain_text.find("OOC:");
+  ASSERT_NE(ooc_pos, std::string::npos) << explain_text;
+  const size_t sb_pos = explain_text.find("spill_bytes=", ooc_pos);
+  ASSERT_NE(sb_pos, std::string::npos) << explain_text;
+  const uint64_t spill_bytes = std::stoull(
+      explain_text.substr(sb_pos + std::string("spill_bytes=").size()));
+  EXPECT_GT(spill_bytes, 0U) << explain_text;
+  EXPECT_EQ(QueryMemoryBudget::Global().Used(), 0U);
+  ASSERT_EQ(summary.size(), 1U);
+  EXPECT_EQ(CellText(summary[0], 0), "182");
+  int64_t expected_sum = 7 + 11;
+  for (int64_t x = 1; x <= 60; ++x) {
+    expected_sum += x * 2;
+  }
+  for (int64_t x = 1; x <= 120; ++x) {
+    expected_sum += x + 500;
+  }
+  EXPECT_EQ(CellText(summary[0], 1), std::to_string(expected_sum));
+  EXPECT_EQ(CellText(summary[0], 2), "2");
+  ASSERT_EQ(after_upd.size(), 1U);
+  EXPECT_EQ(CellText(after_upd[0], 0), "10");
+  int64_t expected_upd_sum = 0;
+  for (int64_t x = 1; x <= 10; ++x) {
+    expected_upd_sum += (x + 500) + 1;
+  }
+  EXPECT_EQ(CellText(after_upd[0], 1), std::to_string(expected_upd_sum));
+}
+
+TEST_F(MergeTest, ForcedSpillHandlesDuplicateKeysBySourceAndCollationFallback) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE dm_tgt (k INT64, v INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE dm_src (k INT64, flag BOOL, nv INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO dm_tgt VALUES (1, 10), (2, 20), (3, 30);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO dm_src VALUES (1, false, 100), (1, true, 101), "
+         "(2, true, 200), (2, true, 201), (4, true, 400);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ci_tgt (k STRING, v INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO ci_tgt VALUES ('a', 1), ('b', 2);");
+  const bool prev_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  ProcessMemoryBudget::Global().SetTestAlwaysSpill(true);
+  const ScopeExit restore(
+      [&] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_spill); });
+
+  const StatusOr<QueryResult> dup_err =
+      engine_->Execute(*context_,
+                       "MERGE INTO dm_tgt t USING dm_src s ON t.k = s.k "
+                       "WHEN MATCHED AND s.flag THEN UPDATE SET v = s.nv;");
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO dm_tgt t USING (SELECT k, flag, nv FROM dm_src WHERE k != "
+         "2) s "
+         "ON t.k = s.k "
+         "WHEN MATCHED AND s.flag THEN UPDATE SET v = s.nv "
+         "WHEN NOT MATCHED BY TARGET THEN INSERT (k, v) VALUES (s.k, s.nv) "
+         "WHEN NOT MATCHED BY SOURCE THEN DELETE;");
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO ci_tgt t "
+         "USING (SELECT COLLATE('A', 'und:ci') AS k, 9 AS v "
+         "UNION ALL SELECT 'c', 3) s ON t.k = s.k "
+         "WHEN MATCHED THEN UPDATE SET v = s.v "
+         "WHEN NOT MATCHED BY TARGET THEN INSERT (k, v) VALUES (s.k, s.v) "
+         "WHEN NOT MATCHED BY SOURCE THEN DELETE;");
+  const std::vector<Row> dm_rows = RunSql(
+      engine_.get(), context_.get(), "SELECT k, v FROM dm_tgt ORDER BY k, v;");
+  const std::vector<Row> ci_rows = RunSql(
+      engine_.get(), context_.get(), "SELECT k, v FROM ci_tgt ORDER BY k;");
+
+  ASSERT_FALSE(dup_err.HasValue());
+  EXPECT_NE(dup_err.GetStatus().GetMessage().find("more than once"),
+            std::string::npos);
+  ASSERT_EQ(dm_rows.size(), 2U);
+  EXPECT_EQ(CellText(dm_rows[0], 0), "1");
+  EXPECT_EQ(CellText(dm_rows[0], 1), "101");
+  EXPECT_EQ(CellText(dm_rows[1], 0), "4");
+  EXPECT_EQ(CellText(dm_rows[1], 1), "400");
+  ASSERT_EQ(ci_rows.size(), 2U);
+  EXPECT_EQ(CellText(ci_rows[0], 0), "\"a\"");
+  EXPECT_EQ(CellText(ci_rows[0], 1), "9");
+  EXPECT_EQ(CellText(ci_rows[1], 0), "\"c\"");
+  EXPECT_EQ(CellText(ci_rows[1], 1), "3");
 }
 
 }  // namespace tinylamb

@@ -1,5 +1,6 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -19,6 +20,7 @@
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/scope_exit.hpp"
+#include "common/spill/spill_store.hpp"
 #include "common/string_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
@@ -26,6 +28,7 @@
 #include "executor/delete.hpp"
 #include "executor/detail/ce_feedback.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/ooc/spillable_store.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
@@ -2319,32 +2322,6 @@ Status CheckMergeWhenClauses(const vector<MergeWhenClause>& clauses,
   }
   return kOk;
 }
-template <typename Positions>
-Status ReadRowsAtPositions(Table& table, Transaction& txn,
-                           const Positions& positions, vector<Row>* out,
-                           QueryMemoryCharge* charge = nullptr) {
-  // Skip pre-reserving when budgeted so we do not allocate uncharged Row slots
-  // before charge->TryAdd() accepts each row (EstimateRowBytes covers Row).
-  if (charge == nullptr) {
-    out->reserve(positions.size());
-  }
-  for (const auto& item : positions) {
-    const RowPosition& pos = [&]() -> const RowPosition& {
-      if constexpr (std::is_same_v<std::decay_t<decltype(item)>, RowPosition>) {
-        return item;
-      } else {
-        return item.first;
-      }
-    }();
-    ASSIGN_OR_RETURN(Row, cur, table.Read(txn, pos, /*resolve_head=*/true));
-    if (charge != nullptr && !charge->TryAdd(EstimateRowBytes(cur))) {
-      return StatusError(SC::kMemoryLimitExceeded,
-                         "MERGE exceeds query memory budget");
-    }
-    out->push_back(std::move(cur));
-  }
-  return kOk;
-}
 Expr BindDmlAliasExpr(const Schema& schema, const Str& tname, const Str& alias,
                       Expr expr) {
   const bool single_vt = schema.ColumnCount() == 1 &&
@@ -3286,6 +3263,33 @@ class DmlEvaluationContext final : public EvaluationContext {
   PipelineContext::SubqueryExecuteFn fn_;
 };
 
+Row EncodeDeletePosRow(const RowPosition& pos) {
+  return Row({Value(std::bit_cast<int64_t>(pos.page_id)),
+              Value(static_cast<int64_t>(pos.slot))});
+}
+
+SpillableStore::Options MakeMergeStoreOptions(SpillStore* spill_store,
+                                              QueryMemoryGrant* grant,
+                                              size_t budget_bytes,
+                                              bool force_spill) {
+  return SpillableStore::Options{
+      .spill_store = spill_store,
+      .memory_budget_bytes = budget_bytes,
+      .grant = grant,
+      .io_buffer_bytes = SpillStore::kBlockSize,
+      .force_spill = force_spill,
+      .register_consumer_guard = false,
+  };
+}
+
+Str UniqueInternalColName(Str base, const Schema& tgt_schema,
+                          const Schema& src_schema) {
+  while (FindCol(tgt_schema, base) >= 0 || FindCol(src_schema, base) >= 0) {
+    base.push_back('_');
+  }
+  return base;
+}
+
 ExecOr SqlEngine::ExecuteMerge(
     Txn& ctx, const MergeStatement& merge,
     const PipelineContext::SubqueryExecuteFn& inputs) {
@@ -3300,42 +3304,67 @@ ExecOr SqlEngine::ExecuteMerge(
   ScopedEagerExecutionTimer eager_timer(*this);
   const Str& tgt_qual =
       merge.TargetAlias().empty() ? merge.TargetTable() : merge.TargetAlias();
-  ASSIGN_OR_RETURN(rd::Relation, src_rel,
-                   inputs(ctx, *merge.Source(), nullptr));
-  RETURN_IF_FAIL(src_rel.GetStatus());
+
+  optional<QueryMemoryGrant> owned_grant;
+  OocQueryMetrics ooc_metrics;
+  optional<OocQueryScope> ooc_scope;
+  QueryMemoryGrant* grant = nullptr;
+  if (OocQueryScope* cur = OocQueryScope::CurrentScope();
+      cur != nullptr && cur->Grant() != nullptr) {
+    grant = cur->Grant();
+  } else {
+    constexpr size_t kMergePreferredGrantBytes = size_t{256} << 20;
+    constexpr size_t kMergeMinGrantBytes = size_t{64} << 10;
+    const size_t preferred =
+        PipelineGrantRequestBytes(kMergePreferredGrantBytes);
+    optional<uint64_t> wait_ms;
+    if (const int64_t deadline_ns = ctx.txn_.StatementDeadlineNs();
+        deadline_ns != 0) {
+      const int64_t now_ns =
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count();
+      const uint64_t rem_ns = deadline_ns > now_ns
+                                  ? static_cast<uint64_t>(deadline_ns - now_ns)
+                                  : 0U;
+      const uint64_t rem_ms =
+          rem_ns > 0 ? ((rem_ns - 1U) / 1'000'000U) + 1U : 0U;
+      wait_ms =
+          std::min(rem_ms, QueryMemoryCoordinator::WaitTimeoutMsFromEnv());
+    }
+    auto acquired = QueryMemoryCoordinator::Global().AcquireGrant(
+        preferred, kMergeMinGrantBytes, wait_ms);
+    if (!acquired.HasValue()) {
+      RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+      return Fail(&last_error_, acquired.GetStatus().GetCode(),
+                  acquired.GetStatus().GetMessage());
+    }
+    RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+    owned_grant.emplace(acquired.MoveValue());
+    ooc_scope.emplace(&ooc_metrics, &*owned_grant);
+    grant = &*owned_grant;
+  }
+  const auto consumer_guard = grant->TrackActiveConsumer();
+  const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  const size_t store_budget =
+      std::max<size_t>(size_t{16} << 10, grant->OperatorBudgetBytes() / 4);
+  SpillStore spill_store;
+
+  Plan src_plan;
+  {
+    NestedPrepareState nested(*this);
+    RETURN_IF_FAIL(BuildSelectPlan(
+        ctx, std::make_unique<SelectStatement>(*merge.Source()), &src_plan));
+  }
+  if (src_plan == nullptr) {
+    return StatusError(SC::kInvalidArgument, "MERGE source produced no plan");
+  }
+  const Schema& raw_src_schema = src_plan->GetSchema();
   const Str src_alias = !merge.SourceAlias().empty() ? merge.SourceAlias()
                         : IdEq(tgt_qual, "__merge_source")
                             ? "__merge_source_src"
                             : "__merge_source";
-  const Schema src_schema = rd::QualifySchema(src_rel.schema, src_alias);
-  vector<Row> src_rows;
-  QueryMemoryCharge src_charge;
-  auto oom = [&] {
-    return Fail(&last_error_, SC::kMemoryLimitExceeded,
-                "MERGE source exceeds query memory budget");
-  };
-  if (!src_rel.HasSpill() && !src_rel.shared_rows) {
-    src_rows = std::move(src_rel.rows);
-    src_rel.ResetContents();
-    for (const Row& r : src_rows) {
-      if (!src_charge.TryAdd(EstimateRowBytes(r))) {
-        return oom();
-      }
-    }
-  } else {
-    Status mem_st = kOk;
-    RETURN_IF_FAIL(src_rel.ForEachRowBounded(
-        std::numeric_limits<size_t>::max(), [&](const Row& r) {
-          if (!src_charge.TryAdd(EstimateRowBytes(r))) {
-            mem_st = oom();
-            return false;
-          }
-          src_rows.push_back(r);
-          return true;
-        }));
-    RETURN_IF_FAIL(mem_st);
-    src_rel.ResetContents();
-  }
+  const Schema src_schema = rd::QualifySchema(raw_src_schema, src_alias);
   // Keep source-qualified refs; strip target qualifier; reject ambiguous refs.
   std::function<StatusOr<Expr>(const Expr&)> rebind =
       [&](const Expr& e) -> StatusOr<Expr> {
@@ -3369,9 +3398,14 @@ ExecOr SqlEngine::ExecuteMerge(
   ASSIGN_OR_RETURN(Expr, on_cond, rebind(merge.OnCondition()));
   vector<MergeWhenClause> bound_clauses;
   bound_clauses.reserve(clauses.size());
+  bool has_matched_write = false;
   for (const MergeWhenClause& c : clauses) {
     MergeWhenClause b;
     b.match_type = c.match_type;
+    if (c.match_type == MergeWhenClause::MatchType::kMatched &&
+        In(c.action.kind, MergeActionKind::kUpdate, MergeActionKind::kDelete)) {
+      has_matched_write = true;
+    }
     ASSIGN_OR_RETURN(Expr, bc, rebind(c.condition));
     b.condition = std::move(bc);
     b.action.kind = c.action.kind;
@@ -3398,95 +3432,21 @@ ExecOr SqlEngine::ExecuteMerge(
     }
     bound_clauses.push_back(std::move(b));
   }
-  // Extract compatible equality join keys (target, source) for hash matching.
-  vector<pair<size_t, size_t>> join_keys;
-  for (const Expr& conj : SplitConjuncts(on_cond)) {
-    if (conj->Type() != TT::kBinaryExp) {
-      continue;
-    }
-    const auto& b = conj->AsBinaryExpression();
-    if (b.Op() != BinaryOperation::kEquals ||
-        b.Left()->Type() != TT::kColumnValue ||
-        b.Right()->Type() != TT::kColumnValue) {
-      continue;
-    }
-    auto ti_of = [&](const CN& n) {
-      return n.schema.empty() ? FindCol(schema, n.name) : -1;
-    };
-    auto si_of = [&](const CN& n) {
-      return !n.schema.empty() && IdEq(n.schema, src_alias)
-                 ? FindCol(src_schema, n.name)
-                 : -1;
-    };
-    const auto& lhs_n = b.Left()->AsColumnValue().GetColumnName();
-    const auto& rhs_n = b.Right()->AsColumnValue().GetColumnName();
-    if (const int lt = ti_of(lhs_n), rs = si_of(rhs_n); lt >= 0 && rs >= 0) {
-      join_keys.emplace_back(static_cast<size_t>(lt), static_cast<size_t>(rs));
-    } else if (const int ls = si_of(lhs_n), rt = ti_of(rhs_n);
-               ls >= 0 && rt >= 0) {
-      join_keys.emplace_back(static_cast<size_t>(rt), static_cast<size_t>(ls));
-    }
-  }
-  if (rg::any_of(join_keys, [&](const auto& p) {
-        const Column& tc = schema.GetColumn(p.first);
-        const Column& sc = src_schema.GetColumn(p.second);
-        return tc.Type() != sc.Type() || tc.IsUnsigned() != sc.IsUnsigned() ||
-               tc.GetCollation() != 0 || sc.GetCollation() != 0;
-      })) {
-    join_keys.clear();
-  }
-  // Memcomparable key: 1=valid, 0=contains NULL, -1=incompatible source key.
-  auto encode_key = [&](const Row& r, bool is_src, Str* out) -> int {
-    out->clear();
-    out->reserve(join_keys.size() * 16);
-    bool has_null = false;
-    for (const auto& [ti, si] : join_keys) {
-      const Value& v = r.values_[is_src ? si : ti];
-      if (v.IsNull()) {
-        has_null = true;
-        continue;
-      }
-      if (is_src) {
-        const Column& tc = schema.GetColumn(ti);
-        if (v.type != tc.Type() || v.IsUnsigned() != tc.IsUnsigned() ||
-            (v.type == VT::kVarChar && v.Collation() != 0)) {
-          return -1;
-        }
-      }
-      if (!has_null) {
-        *out += v.EncodeMemcomparableFormat();
-      }
-    }
-    return has_null ? 0 : 1;
-  };
-  std::unordered_map<Str, vector<size_t>> src_index;
-  bool use_hash = !join_keys.empty();
-  Str key_buf;
-  for (size_t ri = 0; use_hash && ri < src_rows.size(); ++ri) {
-    const int rc = encode_key(src_rows[ri], true, &key_buf);
-    if (rc < 0) {
-      src_index.clear();
-      use_hash = false;
-    } else if (rc > 0) {
-      src_index[key_buf].push_back(ri);
-    }
-  }
+
   auto merge_oom = [&] {
     return Fail(&last_error_, SC::kMemoryLimitExceeded,
                 "MERGE exceeds query memory budget");
   };
-  vector<pair<RowPosition, Row>> pending_upd;
-  vector<RowPosition> pending_del;
-  vector<Row> pending_ins;
-  vector<bool> src_matched(src_rows.size(), false);
+  SpillableStore pending_upd(
+      MakeMergeStoreOptions(&spill_store, grant, store_budget, force_spill));
+  SpillableStore pending_del(
+      MakeMergeStoreOptions(&spill_store, grant, store_budget, force_spill));
+  SpillableStore pending_ins(
+      MakeMergeStoreOptions(&spill_store, grant, store_budget, force_spill));
   auto queue_action = [&](const Row& cur, const RowPosition& pos,
                           const MergeAction& act, const Scope& sc) -> Status {
     if (act.kind == MergeActionKind::kDelete) {
-      if (!src_charge.TryAdd(sizeof(RowPosition))) {
-        return merge_oom();
-      }
-      pending_del.push_back(pos);
-      return kOk;
+      return pending_del.AppendRow(EncodeDeletePosRow(pos), pos);
     }
     if (act.kind != MergeActionKind::kUpdate) {
       return kOk;
@@ -3503,11 +3463,7 @@ ExecOr SqlEngine::ExecuteMerge(
       RETURN_IF_FAIL(CoerceColValue(col, &val));
       upd.values_[ti] = std::move(val);
     }
-    if (!src_charge.TryAdd(sizeof(RowPosition) + EstimateRowBytes(upd))) {
-      return merge_oom();
-    }
-    pending_upd.emplace_back(pos, std::move(upd));
-    return kOk;
+    return pending_upd.AppendRow(upd, pos);
   };
   auto build_ins = [&](const MergeAction& act,
                        const Scope& sc) -> StatusOr<Row> {
@@ -3544,263 +3500,233 @@ ExecOr SqlEngine::ExecuteMerge(
     }
     return Row(std::move(vals));
   };
-  vector<size_t> all_cands;
-  if (!use_hash) {
-    all_cands.resize(src_rows.size());
-    std::iota(all_cands.begin(), all_cands.end(), size_t{0});
+  auto queue_insert_if_eligible = [&](const Row& src_row) -> Status {
+    if (ins_clause == nullptr) {
+      return kOk;
+    }
+    const Scope ss = MakeScope(&src_row, &src_schema);
+    ASSIGN_OR_RETURN(bool, ok, EvalCond(ins_clause->condition, ss, ctx));
+    if (!ok) {
+      return kOk;
+    }
+    ASSIGN_OR_RETURN(Row, ins, build_ins(ins_clause->action, ss));
+    return pending_ins.AppendRow(ins);
+  };
+  auto queue_by_source_if_eligible = [&](const Row& tgt_row,
+                                         const RowPosition& pos) -> Status {
+    if (by_src_clause == nullptr) {
+      return kOk;
+    }
+    const Scope ts = MakeScope(&tgt_row, &schema);
+    ASSIGN_OR_RETURN(bool, ok, EvalCond(by_src_clause->condition, ts, ctx));
+    return ok ? queue_action(tgt_row, pos, by_src_clause->action, ts) : kOk;
+  };
+  auto multi_match_err = [&] {
+    return InvArg(
+        merge.DesugaredFromUpdate()
+            ? "UPDATE ... FROM attempted to update the same target row "
+              "more than once (matched multiple source rows)"
+            : "MERGE attempted to UPDATE or DELETE the same target row "
+              "more than once (matched multiple source rows)");
+  };
+
+  // Lower MERGE matching as a canonical join (+ sort by target RowPosition for
+  // multi-match detection) through OptimizeLogical + PipelineLowering.
+  const Str pid_col =
+      UniqueInternalColName("__merge_tgt_pid", schema, raw_src_schema);
+  const Str slot_col =
+      UniqueInternalColName("__merge_tgt_slot", schema, raw_src_schema);
+  const Str src_present_col =
+      UniqueInternalColName("__merge_src_present", schema, raw_src_schema);
+  TableStatistics tgt_stats(schema);
+  if (database_ != nullptr) {
+    if (auto st = database_->GetStatistics(ctx, merge.TargetTable());
+        st.HasValue()) {
+      tgt_stats = st.Value();
+    }
   }
-  ASSIGN_OR_RETURN(Executor, source, ScanDmlTarget(ctx, *table));
-  DataChunk targets_batch;
-  while (source->NextBatch(&targets_batch)) {
-    for (size_t target = 0; target < targets_batch.Size(); ++target) {
-      const Row row = targets_batch.RowAt(target);
-      const RowPosition pos = targets_batch.PositionAt(target);
-      std::span<const size_t> cands = all_cands;
-      if (use_hash && encode_key(row, false, &key_buf) > 0) {
-        if (auto it = src_index.find(key_buf); it != src_index.end()) {
-          cands = it->second;
+  auto tgt_scan = make_shared<FullScanPlan>(
+      *table, std::move(tgt_stats), std::numeric_limits<size_t>::max(),
+      /*lock_rows=*/true, /*wait_for_write_intent=*/true);
+  tgt_scan->SetEmitRowPositionColumns(pid_col, slot_col);
+
+  vector<NE> src_proj;
+  src_proj.reserve(raw_src_schema.ColumnCount() + 1);
+  for (size_t i = 0; i < raw_src_schema.ColumnCount(); ++i) {
+    const CN& col_cn = raw_src_schema.GetColumn(i).Name();
+    src_proj.emplace_back(col_cn.name, ColumnValueExp(col_cn));
+  }
+  src_proj.emplace_back(src_present_col, ConstantValueExp(Value(int64_t{1})));
+  Plan src_with_present =
+      make_shared<ProjectionPlan>(std::move(src_plan), std::move(src_proj));
+
+  std::function<StatusOr<Expr>(const Expr&)> qualify_join =
+      [&](const Expr& e) -> StatusOr<Expr> {
+    if (!e) {
+      return e;
+    }
+    if (e->Type() != TT::kColumnValue) {
+      return TryMapChildren(e, qualify_join);
+    }
+    const CN& n = e->AsColumnValue().GetColumnName();
+    if (n.schema.empty() && !n.name.empty()) {
+      return ColumnValueExp(CN(tgt_qual, n.name));
+    }
+    return e;
+  };
+  ASSIGN_OR_RETURN(Expr, join_on, qualify_join(on_cond));
+  if (!join_on) {
+    join_on = ConstantValueExp(Value(true));
+  }
+
+  const size_t tgt_w = schema.ColumnCount();
+  const size_t src_w = raw_src_schema.ColumnCount();
+  Plan tgt_plan = make_shared<RelationRenamePlan>(std::move(tgt_scan), tgt_qual,
+                                                  Str(schema.Name()));
+  Plan src_named_plan = make_shared<RelationRenamePlan>(
+      std::move(src_with_present), src_alias, Str(raw_src_schema.Name()));
+
+  LogicalPlanBuilder builder;
+  LogicalNodePtr tgt_node = builder.Derived(tgt_qual, std::move(tgt_plan));
+  LogicalNodePtr src_node =
+      builder.Derived(src_alias, std::move(src_named_plan));
+  const bool need_tgt = (ins_clause != nullptr);
+  const bool need_src = (by_src_clause != nullptr);
+  const cascades::LogicalOperator jop =
+      (need_tgt || need_src) ? cascades::LogicalOperator::kOuterJoin
+                             : cascades::LogicalOperator::kJoin;
+  const uint8_t jtype = (need_tgt && need_src) ? 2 : need_tgt ? 1 : 0;
+  LogicalNodePtr root = builder.Join(std::move(tgt_node), std::move(src_node),
+                                     jop, jtype, std::move(join_on));
+  // Fix output column order regardless of join commutativity or
+  // normalize_right_outer_join rewriting RIGHT OUTER to LEFT OUTER.
+  vector<NE> out_proj;
+  out_proj.reserve(tgt_w + 2 + src_w + 1);
+  for (size_t i = 0; i < tgt_w; ++i) {
+    const Str& name = schema.GetColumn(i).Name().name;
+    out_proj.emplace_back(name, ColumnValueExp(CN(tgt_qual, name)));
+  }
+  out_proj.emplace_back(pid_col, ColumnValueExp(CN(tgt_qual, pid_col)));
+  out_proj.emplace_back(slot_col, ColumnValueExp(CN(tgt_qual, slot_col)));
+  for (size_t i = 0; i < src_w; ++i) {
+    const Str& name = raw_src_schema.GetColumn(i).Name().name;
+    out_proj.emplace_back(name, ColumnValueExp(CN(src_alias, name)));
+  }
+  out_proj.emplace_back(src_present_col,
+                        ColumnValueExp(CN(src_alias, src_present_col)));
+  root = builder.Project(std::move(root), std::move(out_proj), "merge_project");
+  if (has_matched_write) {
+    root = builder.Sort(std::move(root),
+                        {{pid_col, ColumnValueExp(CN("", pid_col))},
+                         {slot_col, ColumnValueExp(CN("", slot_col))}},
+                        {true, true}, {false, false});
+  }
+  ASSIGN_OR_RETURN(LogicalOptimizeResult, opt_res,
+                   Optimizer::OptimizeLogical(builder.Finish(std::move(root)),
+                                              ctx, BuildOptimizerOptions()));
+  PipelineLoweringOptions pipe_opts;
+  pipe_opts.requested_dop = PipelineLoweringOptions::kAutoDop;
+  pipe_opts.capture_explain = capture_pipeline_explain_;
+  pipe_opts.subquery_executor = inputs;
+  ASSIGN_OR_RETURN(
+      Executor, join_exec,
+      PipelineLowering::LowerToExecutor(opt_res.plan, ctx, pipe_opts));
+
+  const size_t pid_idx = tgt_w;
+  const size_t slot_idx = tgt_w + 1;
+  const size_t src_start = tgt_w + 2;
+  const size_t src_present_idx = src_start + src_w;
+  const size_t expected_width = src_present_idx + 1;
+  bool has_prev_pos = false;
+  RowPosition prev_pos;
+  bool prev_acted = false;
+  DataChunk batch;
+  while (join_exec->NextBatch(&batch) != 0) {
+    RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+    if (batch.ColumnCount() != expected_width) {
+      return StatusError(SC::kCorrupt, "unexpected MERGE join output width");
+    }
+    for (size_t i = 0; i < batch.Size(); ++i) {
+      Row full = batch.RowAt(i);
+      const bool tgt_present =
+          !full.values_[pid_idx].IsNull() && !full.values_[slot_idx].IsNull();
+      const bool src_present = !full.values_[src_present_idx].IsNull();
+      if (!tgt_present) {
+        vector<Value> svals;
+        svals.reserve(src_w);
+        for (size_t c = 0; c < src_w; ++c) {
+          svals.push_back(std::move(full.values_[src_start + c]));
         }
-      }
-      vector<size_t> matches;
-      matches.reserve(cands.size());
-      for (size_t ri : cands) {
-        const Scope ss = MakeScope(&src_rows[ri], &src_schema);
-        ASSIGN_OR_RETURN(bool, m,
-                         EvalCond(on_cond, MakeScope(&row, &schema, &ss), ctx));
-        if (m) {
-          matches.push_back(ri);
-        }
-      }
-      if (matches.empty()) {
-        if (by_src_clause != nullptr) {
-          const Scope ts = MakeScope(&row, &schema);
-          ASSIGN_OR_RETURN(bool, ok,
-                           EvalCond(by_src_clause->condition, ts, ctx));
-          if (ok) {
-            RETURN_IF_FAIL(queue_action(row, pos, by_src_clause->action, ts));
-          }
-        }
+        RETURN_IF_FAIL(queue_insert_if_eligible(Row(std::move(svals))));
         continue;
       }
-      // Reject multiple source rows triggering UPDATE/DELETE on one target row.
-      const MergeWhenClause* chosen = nullptr;
-      size_t chosen_src = 0;
-      for (size_t ri : matches) {
-        src_matched[ri] = true;
-        const Scope ss = MakeScope(&src_rows[ri], &src_schema);
-        const Scope ts = MakeScope(&row, &schema, &ss);
-        for (const MergeWhenClause& c : bound_clauses) {
-          if (c.match_type != MergeWhenClause::MatchType::kMatched) {
-            continue;
-          }
-          ASSIGN_OR_RETURN(bool, ok, EvalCond(c.condition, ts, ctx));
-          if (!ok) {
-            continue;
-          }
-          if (In(c.action.kind, MergeActionKind::kUpdate,
-                 MergeActionKind::kDelete)) {
-            if (chosen != nullptr) {
-              return InvArg(
-                  merge.DesugaredFromUpdate()
-                      ? "UPDATE ... FROM attempted to update the same target "
-                        "row "
-                        "more than once (matched multiple source rows)"
-                      : "MERGE attempted to UPDATE or DELETE the same target "
-                        "row "
-                        "more than once (matched multiple source rows)");
-            }
-            chosen = &c;
-            chosen_src = ri;
-          }
-          break;
-        }
+      const RowPosition pos(
+          std::bit_cast<uint64_t>(full.values_[pid_idx].value.int_value),
+          static_cast<slot_t>(full.values_[slot_idx].value.int_value));
+      vector<Value> tvals;
+      tvals.reserve(tgt_w);
+      for (size_t c = 0; c < tgt_w; ++c) {
+        tvals.push_back(std::move(full.values_[c]));
       }
-      if (chosen != nullptr) {
-        const Scope ss = MakeScope(&src_rows[chosen_src], &src_schema);
-        RETURN_IF_FAIL(queue_action(row, pos, chosen->action,
-                                    MakeScope(&row, &schema, &ss)));
+      const Row tgt_row(std::move(tvals));
+      if (!src_present) {
+        RETURN_IF_FAIL(queue_by_source_if_eligible(tgt_row, pos));
+        continue;
+      }
+      if (!has_prev_pos || pos != prev_pos) {
+        has_prev_pos = true;
+        prev_pos = pos;
+        prev_acted = false;
+      }
+      vector<Value> svals;
+      svals.reserve(src_w);
+      for (size_t c = 0; c < src_w; ++c) {
+        svals.push_back(std::move(full.values_[src_start + c]));
+      }
+      const Row src_row(std::move(svals));
+      const Scope ss = MakeScope(&src_row, &src_schema);
+      const Scope ts = MakeScope(&tgt_row, &schema, &ss);
+      for (const MergeWhenClause& c : bound_clauses) {
+        if (c.match_type != MergeWhenClause::MatchType::kMatched) {
+          continue;
+        }
+        ASSIGN_OR_RETURN(bool, ok, EvalCond(c.condition, ts, ctx));
+        if (!ok) {
+          continue;
+        }
+        if (In(c.action.kind, MergeActionKind::kUpdate,
+               MergeActionKind::kDelete)) {
+          if (prev_acted) {
+            return multi_match_err();
+          }
+          prev_acted = true;
+          RETURN_IF_FAIL(queue_action(tgt_row, pos, c.action, ts));
+        }
+        break;
       }
     }
   }
-  RETURN_IF_FAIL(source->GetStatus());
-  if (ins_clause != nullptr) {
-    for (size_t ri = 0; ri < src_rows.size(); ++ri) {
-      if (src_matched[ri]) {
-        continue;
-      }
-      const Scope ss = MakeScope(&src_rows[ri], &src_schema);
-      ASSIGN_OR_RETURN(bool, ok, EvalCond(ins_clause->condition, ss, ctx));
-      if (!ok) {
-        continue;
-      }
-      ASSIGN_OR_RETURN(Row, ins, build_ins(ins_clause->action, ss));
-      if (!src_charge.TryAdd(EstimateRowBytes(ins))) {
-        return merge_oom();
-      }
-      pending_ins.push_back(std::move(ins));
-    }
-  }
+  RETURN_IF_FAIL(join_exec->GetStatus());
+
+  RETURN_IF_FAIL(pending_del.Seal());
+  RETURN_IF_FAIL(pending_upd.Seal());
+  RETURN_IF_FAIL(pending_ins.Seal());
+
   // Apply deletes, then updates, then inserts, enforcing FK NO ACTION edges.
   ASSIGN_OR_RETURN(vector<RefFK>, ref_checks,
                    ResolveReferencedByChecks(database_, ctx, *table));
+  ASSIGN_OR_RETURN(vector<FK>, fk_checks, ResolveForeignKeyChecks(ctx, *table));
+  ASSIGN_OR_RETURN(vector<CheckConstraintCheck>, check_checks,
+                   DecodeTableCheckConstraints(*table));
   const Str tgt_lower = Low(schema.Name());
   auto is_self = [&](const Table* o) {
     return o != nullptr &&
            (o == table.get() || Low(o->GetSchema().Name()) == tgt_lower);
   };
-  vector<Row> upd_pre;
-  if (Status st = ReadRowsAtPositions(*table, ctx.txn_, pending_upd, &upd_pre,
-                                      &src_charge);
-      !st.ok()) {
-    return st.GetCode() == SC::kMemoryLimitExceeded ? merge_oom() : st;
-  }
-  auto check_rev_fk = [&](SV op, bool is_del,
-                          const vector<Row>& pre) -> Status {
-    for (const RefFK& chk : ref_checks) {
-      const auto poffs =
-          EffectiveFkOffsets(chk.parent_offset, chk.parent_offsets);
-      const auto coffs =
-          EffectiveFkOffsets(chk.child_offset, chk.child_offsets);
-      std::unordered_set<Str> supplied;
-      std::unordered_map<Str, int64_t> vacated;
-      auto record_keys = [&](const auto& rows, bool supply) {
-        for (const auto& item : rows) {
-          const Row& r = [&]() -> const Row& {
-            if constexpr (std::is_same_v<std::decay_t<decltype(item)>, Row>) {
-              return item;
-            } else {
-              return item.second;
-            }
-          }();
-          if (FkOffsetsInRange(poffs, r.Count())) {
-            const Value k = ForeignKeyTupleValue(r, poffs);
-            if (!k.IsNull()) {
-              if (supply) {
-                supplied.insert(ForeignKeyString(k));
-              } else {
-                ++vacated[ForeignKeyString(k)];
-              }
-            }
-          }
-        }
-      };
-      if (is_del) {
-        record_keys(pre, false);
-      }
-      record_keys(pending_upd, true);
-      if (!is_del) {
-        for (size_t i = 0; i < pending_upd.size(); ++i) {
-          const Row& upd = pending_upd[i].second;
-          if (FkOffsetsInRange(poffs, upd.Count()) &&
-              FkOffsetsInRange(poffs, pre[i].Count())) {
-            const Value ok = ForeignKeyTupleValue(pre[i], poffs);
-            if (!ok.IsNull() && !(ForeignKeyTupleValue(upd, poffs) == ok)) {
-              ++vacated[ForeignKeyString(ok)];
-            }
-          }
-        }
-      }
-      record_keys(pending_ins, true);
-      std::erase_if(
-          vacated, [&](const auto& kv) { return supplied.contains(kv.first); });
-      if (vacated.empty()) {
-        continue;
-      }
-      if (!FkOffsetsInRange(poffs, schema.ColumnCount())) {
-        return StatusError(SC::kCorrupt,
-                           "referenced key offset exceeds target schema width");
-      }
-      if (!ParentKeyIsUnique(*table, poffs)) {
-        if (is_del) {
-          for (const Row& r : upd_pre) {
-            if (FkOffsetsInRange(poffs, r.Count())) {
-              const Value k = ForeignKeyTupleValue(r, poffs);
-              if (!k.IsNull()) {
-                if (auto it = vacated.find(ForeignKeyString(k));
-                    it != vacated.end()) {
-                  ++it->second;
-                }
-              }
-            }
-          }
-        }
-        RETURN_IF_FAIL(
-            CancelVacatedKeysByTableScan(*table, ctx.txn_, poffs, &vacated));
-        if (vacated.empty()) {
-          continue;
-        }
-      }
-      const bool self_ref = is_self(chk.child);
-      ASSIGN_OR_RETURN(
-          optional<Str>, ref,
-          FindReferencedParentKey(
-              *chk.child, ctx.txn_, coffs,
-              [&](const auto& emit) -> Status {
-                for (size_t i = 0; i < pre.size(); ++i) {
-                  if (!is_del &&
-                      !FkOffsetsInRange(poffs, pending_upd[i].second.Count())) {
-                    continue;
-                  }
-                  if (FkOffsetsInRange(poffs, pre[i].Count())) {
-                    const Value k = ForeignKeyTupleValue(pre[i], poffs);
-                    if (!k.IsNull() && vacated.contains(ForeignKeyString(k))) {
-                      RETURN_IF_FAIL(emit(k));
-                    }
-                  }
-                }
-                return kOk;
-              },
-              [&](const auto& emit) -> Status {
-                if (is_del) {
-                  for (const RowPosition& p : pending_del) {
-                    RETURN_IF_FAIL(emit(p));
-                  }
-                }
-                if (self_ref) {
-                  for (const auto& [p, u] : pending_upd) {
-                    RETURN_IF_FAIL(emit(p));
-                  }
-                }
-                return kOk;
-              }));
-      auto hits = [&](const Row& r) {
-        if (!FkOffsetsInRange(coffs, r.Count())) {
-          return false;
-        }
-        const Value ck = ForeignKeyTupleValue(r, coffs);
-        return !ck.IsNull() && vacated.contains(ForeignKeyString(ck));
-      };
-      if (ref || (self_ref &&
-                  (rg::any_of(pending_upd,
-                              [&](const auto& p) { return hits(p.second); }) ||
-                   (is_del && rg::any_of(pending_ins, hits))))) {
-        return MergeFkError(op, schema.Name(), "referenced by",
-                            chk.child->GetSchema().Name());
-      }
-    }
-    return kOk;
-  };
-  int64_t modified = 0;
-  if (!pending_del.empty()) {
-    if (!ref_checks.empty()) {
-      vector<Row> del_pre;
-      if (Status st = ReadRowsAtPositions(*table, ctx.txn_, pending_del,
-                                          &del_pre, &src_charge);
-          !st.ok()) {
-        return st.GetCode() == SC::kMemoryLimitExceeded ? merge_oom() : st;
-      }
-      RETURN_IF_FAIL(check_rev_fk("MERGE DELETE", true, del_pre));
-    }
-    for (const RowPosition& pos : pending_del) {
-      if (Status st = table->Delete(ctx.txn_, pos); st != kOk) {
-        return MergeOpError("MERGE DELETE", schema.Name(), st);
-      }
-      ++modified;
-    }
-  }
-  ASSIGN_OR_RETURN(vector<FK>, fk_checks, ResolveForeignKeyChecks(ctx, *table));
-  ASSIGN_OR_RETURN(vector<CheckConstraintCheck>, check_checks,
-                   DecodeTableCheckConstraints(*table));
+  const bool has_self_fk =
+      rg::any_of(fk_checks, [&](const FK& chk) { return is_self(chk.parent); });
+  const bool need_pre_images = !ref_checks.empty() || has_self_fk;
+
   vector<ForeignKeyCounts> fk_counts(fk_checks.size());
   auto seed_fks = [&](bool self_only) -> Status {
     for (size_t c = 0; c < fk_checks.size(); ++c) {
@@ -3816,7 +3742,6 @@ ExecOr SqlEngine::ExecuteMerge(
     }
     return kOk;
   };
-  RETURN_IF_FAIL(seed_fks(false));
   auto adjust_fk = [&](size_t c, const Row& r, bool inc) -> Status {
     const auto poffs = EffectiveFkOffsets(fk_checks[c].parent_offset,
                                           fk_checks[c].parent_offsets);
@@ -3855,7 +3780,310 @@ ExecOr SqlEngine::ExecuteMerge(
     }
     return kOk;
   };
-  if (!pending_upd.empty()) {
+
+  int64_t modified = 0;
+  if (!need_pre_images) {
+    DataChunk scratch;
+    if (!pending_del.Empty()) {
+      RETURN_IF_FAIL(pending_del.ResetCursor());
+      while (true) {
+        const DataChunk* chunk = nullptr;
+        ASSIGN_OR_RETURN(bool, got,
+                         pending_del.NextChunkView(&chunk, &scratch));
+        if (!got) {
+          break;
+        }
+        RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+        for (size_t i = 0; i < chunk->Size(); ++i) {
+          if (Status st = table->Delete(ctx.txn_, chunk->PositionAt(i));
+              st != kOk) {
+            return MergeOpError("MERGE DELETE", schema.Name(), st);
+          }
+          ++modified;
+        }
+      }
+      pending_del.Reset();
+    }
+    RETURN_IF_FAIL(seed_fks(false));
+    if (!pending_upd.Empty()) {
+      RETURN_IF_FAIL(pending_upd.ResetCursor());
+      while (true) {
+        const DataChunk* chunk = nullptr;
+        ASSIGN_OR_RETURN(bool, got,
+                         pending_upd.NextChunkView(&chunk, &scratch));
+        if (!got) {
+          break;
+        }
+        RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+        for (size_t i = 0; i < chunk->Size(); ++i) {
+          const Row upd = chunk->RowAt(i);
+          if (!check_checks.empty()) {
+            RETURN_IF_FAIL(EvaluateCheckConstraints(check_checks, upd, schema,
+                                                    schema.Name()));
+          }
+          RETURN_IF_FAIL(check_child_fks("MERGE UPDATE", upd, false));
+          if (auto res = table->Update(ctx.txn_, chunk->PositionAt(i), upd);
+              !res) {
+            return MergeOpError("MERGE UPDATE", schema.Name(), res.GetStatus());
+          }
+          ++modified;
+        }
+      }
+      pending_upd.Reset();
+    }
+    if (!pending_ins.Empty()) {
+      RETURN_IF_FAIL(pending_ins.ResetCursor());
+      while (true) {
+        const DataChunk* chunk = nullptr;
+        ASSIGN_OR_RETURN(bool, got,
+                         pending_ins.NextChunkView(&chunk, &scratch));
+        if (!got) {
+          break;
+        }
+        RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+        for (size_t i = 0; i < chunk->Size(); ++i) {
+          const Row ins = chunk->RowAt(i);
+          if (!check_checks.empty()) {
+            RETURN_IF_FAIL(EvaluateCheckConstraints(check_checks, ins, schema,
+                                                    schema.Name()));
+          }
+          RETURN_IF_FAIL(check_child_fks("MERGE INSERT", ins, true));
+          RETURN_IF_FAIL(table->Insert(ctx.txn_, ins).GetStatus());
+          ++modified;
+        }
+      }
+      pending_ins.Reset();
+    }
+    return TagResult(merge.DesugaredFromUpdate() ? "Update Rows" : "Merge Rows",
+                     modified);
+  }
+
+  QueryMemoryGrant::LocalBatchCache fk_charge(
+      grant,
+      std::min<size_t>(QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
+                       std::max<size_t>(size_t{64} << 10, store_budget)));
+  vector<RowPosition> del_vec;
+  vector<pair<RowPosition, Row>> upd_vec;
+  vector<Row> ins_vec;
+  DataChunk fk_scratch;
+  if (!pending_del.Empty()) {
+    RETURN_IF_FAIL(pending_del.ResetCursor());
+    while (true) {
+      const DataChunk* chunk = nullptr;
+      ASSIGN_OR_RETURN(bool, got,
+                       pending_del.NextChunkView(&chunk, &fk_scratch));
+      if (!got) {
+        break;
+      }
+      for (size_t i = 0; i < chunk->Size(); ++i) {
+        if (!fk_charge.Reserve(sizeof(RowPosition))) {
+          return merge_oom();
+        }
+        del_vec.push_back(chunk->PositionAt(i));
+      }
+    }
+    pending_del.Reset();
+  }
+  if (!pending_upd.Empty()) {
+    RETURN_IF_FAIL(pending_upd.ResetCursor());
+    while (true) {
+      const DataChunk* chunk = nullptr;
+      ASSIGN_OR_RETURN(bool, got,
+                       pending_upd.NextChunkView(&chunk, &fk_scratch));
+      if (!got) {
+        break;
+      }
+      for (size_t i = 0; i < chunk->Size(); ++i) {
+        Row upd = chunk->RowAt(i);
+        if (!fk_charge.Reserve(sizeof(RowPosition) + EstimateRowBytes(upd))) {
+          return merge_oom();
+        }
+        upd_vec.emplace_back(chunk->PositionAt(i), std::move(upd));
+      }
+    }
+    pending_upd.Reset();
+  }
+  if (!pending_ins.Empty()) {
+    RETURN_IF_FAIL(pending_ins.ResetCursor());
+    while (true) {
+      const DataChunk* chunk = nullptr;
+      ASSIGN_OR_RETURN(bool, got,
+                       pending_ins.NextChunkView(&chunk, &fk_scratch));
+      if (!got) {
+        break;
+      }
+      for (size_t i = 0; i < chunk->Size(); ++i) {
+        Row ins = chunk->RowAt(i);
+        if (!fk_charge.Reserve(EstimateRowBytes(ins))) {
+          return merge_oom();
+        }
+        ins_vec.push_back(std::move(ins));
+      }
+    }
+    pending_ins.Reset();
+  }
+
+  auto read_pre_rows = [&](const auto& positions, vector<Row>* out) -> Status {
+    for (const auto& item : positions) {
+      const RowPosition& pos = [&]() -> const RowPosition& {
+        if constexpr (std::is_same_v<std::decay_t<decltype(item)>,
+                                     RowPosition>) {
+          return item;
+        } else {
+          return item.first;
+        }
+      }();
+      ASSIGN_OR_RETURN(Row, cur, table->Read(ctx.txn_, pos, true));
+      if (!fk_charge.Reserve(EstimateRowBytes(cur))) {
+        return merge_oom();
+      }
+      out->push_back(std::move(cur));
+    }
+    return kOk;
+  };
+  vector<Row> upd_pre;
+  RETURN_IF_FAIL(read_pre_rows(upd_vec, &upd_pre));
+  auto check_rev_fk = [&](SV op, bool is_del,
+                          const vector<Row>& pre) -> Status {
+    for (const RefFK& chk : ref_checks) {
+      const auto poffs =
+          EffectiveFkOffsets(chk.parent_offset, chk.parent_offsets);
+      const auto coffs =
+          EffectiveFkOffsets(chk.child_offset, chk.child_offsets);
+      std::unordered_set<Str> supplied;
+      std::unordered_map<Str, int64_t> vacated;
+      auto record_keys = [&](const auto& rows, bool supply) {
+        for (const auto& item : rows) {
+          const Row& r = [&]() -> const Row& {
+            if constexpr (std::is_same_v<std::decay_t<decltype(item)>, Row>) {
+              return item;
+            } else {
+              return item.second;
+            }
+          }();
+          if (FkOffsetsInRange(poffs, r.Count())) {
+            const Value k = ForeignKeyTupleValue(r, poffs);
+            if (!k.IsNull()) {
+              if (supply) {
+                supplied.insert(ForeignKeyString(k));
+              } else {
+                ++vacated[ForeignKeyString(k)];
+              }
+            }
+          }
+        }
+      };
+      if (is_del) {
+        record_keys(pre, false);
+      }
+      record_keys(upd_vec, true);
+      if (!is_del) {
+        for (size_t i = 0; i < upd_vec.size(); ++i) {
+          const Row& upd = upd_vec[i].second;
+          if (FkOffsetsInRange(poffs, upd.Count()) &&
+              FkOffsetsInRange(poffs, pre[i].Count())) {
+            const Value ok = ForeignKeyTupleValue(pre[i], poffs);
+            if (!ok.IsNull() && !(ForeignKeyTupleValue(upd, poffs) == ok)) {
+              ++vacated[ForeignKeyString(ok)];
+            }
+          }
+        }
+      }
+      record_keys(ins_vec, true);
+      std::erase_if(
+          vacated, [&](const auto& kv) { return supplied.contains(kv.first); });
+      if (vacated.empty()) {
+        continue;
+      }
+      if (!FkOffsetsInRange(poffs, schema.ColumnCount())) {
+        return StatusError(SC::kCorrupt,
+                           "referenced key offset exceeds target schema width");
+      }
+      if (!ParentKeyIsUnique(*table, poffs)) {
+        if (is_del) {
+          for (const Row& r : upd_pre) {
+            if (FkOffsetsInRange(poffs, r.Count())) {
+              const Value k = ForeignKeyTupleValue(r, poffs);
+              if (!k.IsNull()) {
+                if (auto it = vacated.find(ForeignKeyString(k));
+                    it != vacated.end()) {
+                  ++it->second;
+                }
+              }
+            }
+          }
+        }
+        RETURN_IF_FAIL(
+            CancelVacatedKeysByTableScan(*table, ctx.txn_, poffs, &vacated));
+        if (vacated.empty()) {
+          continue;
+        }
+      }
+      const bool self_ref = is_self(chk.child);
+      ASSIGN_OR_RETURN(
+          optional<Str>, ref,
+          FindReferencedParentKey(
+              *chk.child, ctx.txn_, coffs,
+              [&](const auto& emit) -> Status {
+                for (size_t i = 0; i < pre.size(); ++i) {
+                  if (!is_del &&
+                      !FkOffsetsInRange(poffs, upd_vec[i].second.Count())) {
+                    continue;
+                  }
+                  if (FkOffsetsInRange(poffs, pre[i].Count())) {
+                    const Value k = ForeignKeyTupleValue(pre[i], poffs);
+                    if (!k.IsNull() && vacated.contains(ForeignKeyString(k))) {
+                      RETURN_IF_FAIL(emit(k));
+                    }
+                  }
+                }
+                return kOk;
+              },
+              [&](const auto& emit) -> Status {
+                if (is_del) {
+                  for (const RowPosition& p : del_vec) {
+                    RETURN_IF_FAIL(emit(p));
+                  }
+                }
+                if (self_ref) {
+                  for (const auto& [p, u] : upd_vec) {
+                    RETURN_IF_FAIL(emit(p));
+                  }
+                }
+                return kOk;
+              }));
+      auto hits = [&](const Row& r) {
+        if (!FkOffsetsInRange(coffs, r.Count())) {
+          return false;
+        }
+        const Value ck = ForeignKeyTupleValue(r, coffs);
+        return !ck.IsNull() && vacated.contains(ForeignKeyString(ck));
+      };
+      if (ref || (self_ref &&
+                  (rg::any_of(upd_vec,
+                              [&](const auto& p) { return hits(p.second); }) ||
+                   (is_del && rg::any_of(ins_vec, hits))))) {
+        return MergeFkError(op, schema.Name(), "referenced by",
+                            chk.child->GetSchema().Name());
+      }
+    }
+    return kOk;
+  };
+  if (!del_vec.empty()) {
+    if (!ref_checks.empty()) {
+      vector<Row> del_pre;
+      RETURN_IF_FAIL(read_pre_rows(del_vec, &del_pre));
+      RETURN_IF_FAIL(check_rev_fk("MERGE DELETE", true, del_pre));
+    }
+    for (const RowPosition& pos : del_vec) {
+      if (Status st = table->Delete(ctx.txn_, pos); st != kOk) {
+        return MergeOpError("MERGE DELETE", schema.Name(), st);
+      }
+      ++modified;
+    }
+  }
+  RETURN_IF_FAIL(seed_fks(false));
+  if (!upd_vec.empty()) {
     if (!ref_checks.empty()) {
       RETURN_IF_FAIL(check_rev_fk("MERGE UPDATE", false, upd_pre));
     }
@@ -3864,15 +4092,15 @@ ExecOr SqlEngine::ExecuteMerge(
       if (!is_self(fk_checks[c].parent)) {
         continue;
       }
-      for (size_t i = 0; i < pending_upd.size(); ++i) {
+      for (size_t i = 0; i < upd_vec.size(); ++i) {
         RETURN_IF_FAIL(adjust_fk(c, upd_pre[i], false));
-        RETURN_IF_FAIL(adjust_fk(c, pending_upd[i].second, true));
+        RETURN_IF_FAIL(adjust_fk(c, upd_vec[i].second, true));
       }
-      for (const Row& ins : pending_ins) {
+      for (const Row& ins : ins_vec) {
         RETURN_IF_FAIL(adjust_fk(c, ins, true));
       }
     }
-    for (auto& [pos, upd] : pending_upd) {
+    for (auto& [pos, upd] : upd_vec) {
       if (!check_checks.empty()) {
         RETURN_IF_FAIL(
             EvaluateCheckConstraints(check_checks, upd, schema, schema.Name()));
@@ -3885,7 +4113,7 @@ ExecOr SqlEngine::ExecuteMerge(
     }
     RETURN_IF_FAIL(seed_fks(true));
   }
-  for (const Row& ins : pending_ins) {
+  for (const Row& ins : ins_vec) {
     if (!check_checks.empty()) {
       RETURN_IF_FAIL(
           EvaluateCheckConstraints(check_checks, ins, schema, schema.Name()));

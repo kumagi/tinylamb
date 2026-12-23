@@ -115,13 +115,20 @@ in `expression/rewrite.cpp` or `plan/cascades*.cpp` per root
   fails with `kDuplicates`). `sql_dml_paths_coverage_test` pins this contract.
   Compliance mode can additionally tag the first column as a key for optimizer
   rules.
-- MERGE materializes its source, classifies WHEN actions, then applies deletes,
-  updates and inserts. An extracted ON equality key hashes the source;
-  otherwise it uses linear matching. Multiple source matches for target
-  UPDATE/DELETE are rejected. At most one NOT MATCHED BY TARGET and one BY
-  SOURCE clause is supported. Ambiguous bare names fail, NULL keys do not
-  match, and FK NO ACTION edges are enforced. MATCHED may read source columns;
-  BY SOURCE may read only target columns. Tests: `query/merge_test.cpp`.
+- MERGE runs under a `QueryMemoryGrant` / `OocQueryScope` backed by a lazy
+  `SpillStore`. It lowers `target [INNER|LEFT|RIGHT|FULL] JOIN source ON <cond>`
+  (with `FullScanPlan::SetEmitRowPositionColumns` on the locked target scan and
+  a `1` sentinel column on the source, plus `Sort` by target position when a
+  `WHEN MATCHED` `UPDATE`/`DELETE` clause is present) through
+  `Optimizer::OptimizeLogical` and `PipelineLowering`, then streams the joined
+  rows into `SpillableStore`-backed pending deletes/updates/inserts (streaming
+  straight to the table when no reverse/self FK pre-images are required;
+  charging pre-images via `QueryMemoryGrant::LocalBatchCache` otherwise).
+  Multiple source matches for target UPDATE/DELETE are rejected. At most one
+  NOT MATCHED BY TARGET and one BY SOURCE clause is supported. Ambiguous bare
+  names fail, NULL keys do not match, and FK NO ACTION edges are enforced.
+  MATCHED may read source columns; BY SOURCE may read only target columns.
+  `UPDATE ... FROM` desugars into `MERGE`. Tests: `query/merge_test.cpp`.
 - TRUNCATE TABLE lowers to unconditional DELETE, retaining MVCC/WAL behavior.
   A dedicated physical chain reset is future work.
   Test: `MergeTest.TruncateTableDropsRowsAndKeepsSchema`.
