@@ -7539,5 +7539,98 @@ TEST(PipelineP3aTest, ProjectOpTryRunStageTierC0FallbackCommitsOutArena) {
   EXPECT_EQ(fidx, fused_chunk.Size());
 }
 
+TEST(PipelineP3aTest, ProjectOpTypedTileBuiltinUint64AndTemporalExtract) {
+  auto make_u64 = [](uint64_t v) {
+    return Value(static_cast<int64_t>(v)).WithUnsigned();
+  };
+  Column u_col("u", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  Column u2_col("u2", ValueType::kInt64);
+  u2_col.SetUnsigned(true);
+  const Schema schema("ut", {u_col, u2_col, Column("sh", ValueType::kInt64),
+                             Column("ts", ValueType::kTimestamp),
+                             Column("dt", ValueType::kDatetime),
+                             Column("iv", ValueType::kInterval)});
+  const auto u = ColumnValueExp(ColumnName("ut", "u"));
+  const auto u2 = ColumnValueExp(ColumnName("ut", "u2"));
+  const auto sh = ColumnValueExp(ColumnName("ut", "sh"));
+  const auto ts = ColumnValueExp(ColumnName("ut", "ts"));
+  const auto dt = ColumnValueExp(ColumnName("ut", "dt"));
+  const auto iv = ColumnValueExp(ColumnName("ut", "iv"));
+
+  const std::vector<NamedExpression> exprs{
+      {"sn", FunctionCallExp("safe_negate", {u})},
+      {"udiv", FunctionCallExp("div", {u, u2})},
+      {"umod", FunctionCallExp("mod", {u, u2})},
+      {"usadd", FunctionCallExp("safe_add", {u, u2})},
+      {"ushl", FunctionCallExp("__shift_left", {u, sh})},
+      {"ugr",
+       FunctionCallExp("greatest",
+                       {u, u2, ConstantValueExp(make_u64(uint64_t{100}))})},
+      {"ulst", FunctionCallExp("least", {u, u2})},
+      {"ts_yr", FunctionCallExp("extract_year", {ts})},
+      {"ts_d", FunctionCallExp("extract_date", {ts})},
+      {"ts_t", FunctionCallExp("extract_time", {ts})},
+      {"dt_hr", FunctionCallExp("extract_hour", {dt})},
+      {"dt_us", FunctionCallExp("extract_microsecond", {dt})},
+      {"iv_mo", FunctionCallExp("extract_month", {iv})},
+      {"iv_dy", FunctionCallExp("extract_day", {iv})},
+      {"iv_ns", FunctionCallExp("extract_nanosecond", {iv})},
+  };
+
+  ProjectOp proj(exprs, schema);
+  std::ostringstream explain;
+  proj.DumpExplain(explain, 0);
+  EXPECT_NE(explain.str().find("lamb_tile_calls=15"), std::string::npos)
+      << explain.str();
+
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  ASSERT_SUCCESS(proj.Open(&ctx));
+
+  const TimestampValue tv1{1700000000LL, 123456789};
+  const TimestampValue tv2{-86400LL, 500000000};
+  const IntervalValue iv1{14, 5, 3661'000'000'123LL};
+  const IntervalValue iv2{-25, -3, -7200'500'000'000LL};
+  const std::vector<Row> rows{
+      Row({make_u64(0), make_u64(3), Value(int64_t{2}), Value::Timestamp(tv1),
+           Value::Datetime(tv1), Value::Interval(iv1)}),
+      Row({make_u64(std::numeric_limits<uint64_t>::max()), make_u64(10),
+           Value(int64_t{4}), Value::Timestamp(tv2), Value::Datetime(tv2),
+           Value::Interval(iv2)}),
+      Row({Value(), Value(), Value(), Value(), Value(), Value()}),
+      Row({make_u64(42), make_u64(7), Value(int64_t{64}), Value::Timestamp(tv1),
+           Value::Datetime(tv2), Value::Interval(iv1)}),
+  };
+  DataChunk dc(schema);
+  for (const Row& r : rows) dc.Append(r);
+  TileArena in_arena = MakePipelineWireArena();
+  TileView in_tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(dc, in_arena, &in_tile));
+
+  TileArena out_arena = MakePipelineWireArena();
+  TileView out_tile;
+  bool exhausted = false;
+  ASSERT_SUCCESS(
+      proj.ProcessTile(&ctx, in_tile, out_arena, &out_tile, &exhausted));
+  EXPECT_FALSE(exhausted);
+  ASSERT_EQ(out_tile.Size(), rows.size());
+  for (size_t c = 0; c < exprs.size(); ++c) {
+    EXPECT_EQ(out_tile.Col(c).encoding, TileEncoding::kFlat) << "col=" << c;
+    EXPECT_NE(out_tile.Col(c).phys_type.kind, PhysTypeKind::kBoxedValue)
+        << "col=" << c;
+    if (c < 7U) {
+      EXPECT_TRUE(out_tile.Col(c).IsUnsigned()) << "col=" << c;
+    }
+  }
+  for (size_t r = 0; r < rows.size(); ++r) {
+    for (size_t c = 0; c < exprs.size(); ++c) {
+      ASSIGN_OR_ASSERT_FAIL(Value, want,
+                            exprs[c].expression->TryEvaluate(rows[r], schema));
+      EXPECT_EQ(out_tile.ValueAt(c, static_cast<uint32_t>(r)), want)
+          << "row=" << r << " col=" << c;
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

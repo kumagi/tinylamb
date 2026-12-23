@@ -9445,7 +9445,7 @@ struct TypedTileOutSpec {
       }
     }
     if (IsUnsignedInt64TileArg(a0)) {
-      if (id == kAbs) {
+      if (id == kAbs || id == kSafeNegate) {
         return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64,
                                 /*is_unsigned=*/true};
       }
@@ -9468,6 +9468,51 @@ struct TypedTileOutSpec {
         a0.type == ValueType::kTimestamp &&
         (id == kUnixSeconds || id == kUnixMillis || id == kUnixMicros)) {
       return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64};
+    }
+    if (a0.encoding == TileColEncoding::kTimestamp &&
+        (a0.type == ValueType::kTimestamp || a0.type == ValueType::kDatetime)) {
+      switch (id) {
+        case kExtractYear:
+        case kExtractMonth:
+        case kExtractDay:
+        case kExtractQuarter:
+        case kExtractDayofyear:
+        case kExtractDayofweek:
+        case kExtractWeekday:
+        case kExtractWeek:
+        case kExtractIsoyear:
+        case kExtractIsoweek:
+        case kExtractHour:
+        case kExtractMinute:
+        case kExtractSecond:
+        case kExtractMillisecond:
+        case kExtractMicrosecond:
+        case kExtractNanosecond:
+          return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64};
+        case kExtractDate:
+          return TypedTileOutSpec{ValueType::kDate, TileColEncoding::kInt64};
+        case kExtractTime:
+          return TypedTileOutSpec{ValueType::kTime, TileColEncoding::kInt64};
+        default:
+          return std::nullopt;
+      }
+    }
+    if (a0.encoding == TileColEncoding::kInterval &&
+        a0.type == ValueType::kInterval) {
+      switch (id) {
+        case kExtractYear:
+        case kExtractMonth:
+        case kExtractDay:
+        case kExtractHour:
+        case kExtractMinute:
+        case kExtractSecond:
+        case kExtractMillisecond:
+        case kExtractMicrosecond:
+        case kExtractNanosecond:
+          return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64};
+        default:
+          return std::nullopt;
+      }
     }
     if (IsPlainDoubleTileArg(a0)) {
       if (id == kIsNan || id == kIsInf) {
@@ -9550,6 +9595,29 @@ struct TypedTileOutSpec {
           return std::nullopt;
       }
     }
+    if (IsUnsignedInt64TileArg(a0) && IsUnsignedInt64TileArg(a1)) {
+      switch (id) {
+        case kDiv:
+        case kMod:
+        case kSafeAdd:
+        case kSafeSubtract:
+        case kSafeMultiply:
+        case kInternalBitAnd:
+        case kInternalBitOr:
+        case kInternalBitXor:
+        case kInternalShiftLeft:
+        case kInternalShiftRight:
+          return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64,
+                                  /*is_unsigned=*/true};
+        default:
+          return std::nullopt;
+      }
+    }
+    if (IsUnsignedInt64TileArg(a0) && IsPlainInt64TileArg(a1) &&
+        (id == kInternalShiftLeft || id == kInternalShiftRight)) {
+      return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64,
+                              /*is_unsigned=*/true};
+    }
     if (IsPlainDoubleTileArg(a0) && IsPlainInt64TileArg(a1) &&
         (id == kRound || id == kTrunc || id == kTruncate)) {
       return TypedTileOutSpec{ValueType::kDouble, TileColEncoding::kDouble};
@@ -9599,6 +9667,21 @@ struct TypedTileOutSpec {
       return TypedTileOutSpec{args[0].type, TileColEncoding::kStringSlice};
     }
     return std::nullopt;
+  }
+
+  if ((id == kGreatest || id == kLeast) && arity >= 1U &&
+      IsUnsignedInt64TileArg(args[0])) {
+    bool all_u64 = true;
+    for (size_t a = 1; a < arity; ++a) {
+      if (!IsUnsignedInt64TileArg(args[a])) {
+        all_u64 = false;
+        break;
+      }
+    }
+    if (all_u64) {
+      return TypedTileOutSpec{ValueType::kInt64, TileColEncoding::kInt64,
+                              /*is_unsigned=*/true};
+    }
   }
 
   if (id == kConcat && arity >= 1U && IsPlainTextTileArg(args[0])) {
