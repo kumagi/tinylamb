@@ -2660,7 +2660,9 @@ bool CheckPackedSelectionDisjoint(span<const JitPackedInput> columns,
   for (size_t i = 0; i < columns.size(); ++i) {
     const auto& col = columns[i];
     const auto& layout = layouts[i];
-    const uint64_t code_bytes = ((col.first_row + count) * layout.bits + 7) / 8;
+    const uint64_t code_bytes =
+        layout.fastlanes ? (uint64_t{128} * layout.bits)
+                         : (((col.first_row + count) * layout.bits + 7) / 8);
     if (!MakeByteSpan(col.codes.data(), 0, code_bytes, 1, &sp) ||
         ByteSpansOverlap(out_sp, sp) ||
         !MakeByteSpan(col.nulls, 0, count, sizeof(uint8_t), &sp) ||
@@ -3493,7 +3495,10 @@ bool ValidatePackedSelection(const LambScalar& predicate,
     return false;
   for (const auto& layout : layouts)
     if (layout.bits > 64 ||
-        (layout.raw_double && (layout.bits != 64 || layout.dictionary)))
+        (layout.raw_double && (layout.bits != 64 || layout.dictionary)) ||
+        (layout.fastlanes &&
+         (layout.bits == 0 || layout.bits > 64 || layout.msb_first ||
+          layout.dictionary || layout.raw_double)))
       return false;
   for (const auto col : input_columns)
     if (col >= layouts.size()) return false;
@@ -4578,7 +4583,7 @@ OptK JitInt64Kernels::Impl::Compile(
       return std::nullopt;
     }
   }
-  constexpr uint8_t kStageAbiVersion = 13;
+  constexpr uint8_t kStageAbiVersion = 14;
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
@@ -4610,6 +4615,7 @@ OptK JitInt64Kernels::Impl::Compile(
     key.push_back(static_cast<char>(layout.msb_first));
     key.push_back(static_cast<char>(layout.dictionary));
     key.push_back(static_cast<char>(layout.raw_double));
+    key.push_back(static_cast<char>(layout.fastlanes));
   }
   // Length-prefix the optional filter, input_columns map, and each projection
   // in order. The full key determines the output count but excludes bindings.
@@ -5159,10 +5165,20 @@ uint64_t JitInt64Kernels::RunPackedSelection(span<const JitPackedInput> columns,
   for (size_t i = 0; i < columns.size(); ++i) {
     const auto& [codes, first_row, nulls, base, dictionary] = columns[i];
     const auto& layout = impl_->layouts[i];
-    // Two 32-bit row counts and a width <= 64 fit in uint64_t.
-    const uint64_t bytes = ((first_row + count) * layout.bits + 7) / 8;
-    if (bytes > codes.size() || (layout.raw_double && base != 0))
-      return UINT64_MAX;
+    uint64_t bytes = 0;
+    if (layout.fastlanes) {
+      // FastLanes packs one 1024-value tile in `128 * bits` bytes.
+      if (first_row > 1024ULL || count > 1024ULL - first_row) {
+        return UINT64_MAX;
+      }
+      bytes = uint64_t{128} * layout.bits;
+      if (codes.size() < bytes) return UINT64_MAX;
+    } else {
+      // Two 32-bit row counts and a width <= 64 fit in uint64_t.
+      bytes = ((first_row + count) * layout.bits + 7) / 8;
+      if (bytes > codes.size() || (layout.raw_double && base != 0))
+        return UINT64_MAX;
+    }
     auto& arg = args[i];
     arg = {codes.data(), nulls, dictionary.data(), base, first_row, bytes};
     if (layout.dictionary) {
@@ -5839,20 +5855,73 @@ inline uint8_t BitUnpackSafeBytes(uint8_t w) noexcept {
 // `byte_pos + BitUnpackSafeBytes(w) <= total_bytes` (peeled safe body, L5b).
 Val* EmitBitUnpackCode(IrUnit& u, Val* packed, Val* idx, Val* total, Val* last,
                        uint8_t w, bool msb_first = false,
-                       bool bounds_checked = true) {
+                       bool bounds_checked = true, bool fastlanes = false) {
   if (w == 0) {
     return u.I64(0);
+  }
+  constexpr bool native_msb = std::endian::native == std::endian::big;
+  if (fastlanes && w != 32 && w != 64) {
+    // VLDB'25 FastLanes 1024-value transposed LE bit-packing:
+    //   bw in [1, 31]: 32 lanes x 32 steps of LE u32 (128 * bw bytes/tile)
+    //   bw in [33, 63]: 16 lanes x 64 steps of LE u64 (128 * bw bytes/tile)
+    // Caller guarantees `idx < 1024` and `packed` has >= `128 * bw` bytes.
+    if (w <= 31) {
+      Val* step = u.LShr(idx, u.I64(5));
+      Val* lane = u.And(idx, u.I64(31));
+      Val* bp = (w == 1) ? step : u.Mul(step, u.I64(w));
+      Val* word_idx = u.LShr(bp, u.I64(5));
+      Val* off64 = u.And(bp, u.I64(31));
+      Val* off32 = u.b.CreateTrunc(off64, u.i32);
+      Val* byte_off = u.Or(u.Shl(word_idx, u.I64(7)), u.Shl(lane, u.I64(2)));
+      Val* w0 = u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, packed, byte_off), 1);
+      if constexpr (native_msb) {
+        w0 = u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {u.i32}), {w0});
+      }
+      Val* q = nullptr;
+      if ((32U % w) == 0U) {
+        q = u.b.CreateLShr(w0, off32);
+      } else {
+        Val* cross = u.Ult(u.I64(32U - w), off64);
+        Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
+        Val* w1 = u.Load(u.i32, u.b.CreateInBoundsGEP(u.i8, packed, off1), 1);
+        if constexpr (native_msb) {
+          w1 = u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {u.i32}),
+                              {w1});
+        }
+        q = u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::fshr, {u.i32}),
+                           {w1, w0, off32});
+      }
+      return u.Z64(u.b.CreateAnd(q, u.I32((uint32_t{1} << w) - 1U)));
+    }
+    Val* step = u.LShr(idx, u.I64(4));
+    Val* lane = u.And(idx, u.I64(15));
+    Val* bp = u.Mul(step, u.I64(w));
+    Val* word_idx = u.LShr(bp, u.I64(6));
+    Val* off = u.And(bp, u.I64(63));
+    Val* byte_off = u.Or(u.Shl(word_idx, u.I64(7)), u.Shl(lane, u.I64(3)));
+    Val* w0 = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, packed, byte_off), 1);
+    if constexpr (native_msb) {
+      w0 = u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {u.i64}), {w0});
+    }
+    Val* cross = u.Ult(u.I64(64U - w), off);
+    Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
+    Val* w1 = u.Load(u.i64, u.b.CreateInBoundsGEP(u.i8, packed, off1), 1);
+    if constexpr (native_msb) {
+      w1 = u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {u.i64}), {w1});
+    }
+    Val* q = u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::fshr, {u.i64}),
+                            {w1, w0, off});
+    return u.And(q, u.I64((uint64_t{1} << w) - 1ULL));
   }
   if (IsByteAlignedWidth(w)) {
     Ty* ty = w == 8 ? u.i8 : (w == 16 ? u.i16 : (w == 32 ? u.i32 : u.i64));
     Val* v = u.LoadAt(ty, packed, idx, 1);
-    if (w > 8 && msb_first != (std::endian::native == std::endian::big))
+    if (w > 8 && msb_first != native_msb)
       v = u.b.CreateCall(u.Intrinsic(llvm::Intrinsic::bswap, {ty}), {v});
     return w == 64 ? v : u.Z64(v);
   }
   Val* bp = u.Mul(idx, u.I64(w));
   Val *byte_pos = u.LShr(bp, u.I64(3)), *bit_off = u.And(bp, u.I64(7));
-  constexpr bool native_msb = std::endian::native == std::endian::big;
   Val* word = nullptr;
   Val* carry = nullptr;
   if (!bounds_checked) {
@@ -10766,10 +10835,10 @@ void CodegenBuilder::EmitStage(
   size_t single_unaligned_col = 0;
   for (size_t i = 0; i < layouts.size(); ++i) {
     if (layouts[i].bits > 0) {
-      if (!lazy_packed_cols) {
+      if (!lazy_packed_cols && !layouts[i].fastlanes) {
         packed_last[i] = u.Sub(columns[i].bytes, u.I64(1));
       }
-      if (!IsByteAlignedWidth(layouts[i].bits)) {
+      if (!layouts[i].fastlanes && !IsByteAlignedWidth(layouts[i].bits)) {
         single_unaligned_col = i;
         ++unaligned_packed_count;
       }
@@ -10779,7 +10848,7 @@ void CodegenBuilder::EmitStage(
     Val* safe_end = count_arg;
     for (size_t i = 0; i < layouts.size(); ++i) {
       const uint8_t w = layouts[i].bits;
-      if (w == 0 || IsByteAlignedWidth(w)) continue;
+      if (w == 0 || layouts[i].fastlanes || IsByteAlignedWidth(w)) continue;
       const uint64_t sb = BitUnpackSafeBytes(w);
       const auto& col = columns[i];
       Val* has_room = u.Ule(u.I64(sb), col.bytes);
@@ -11038,16 +11107,17 @@ void CodegenBuilder::EmitStage(
               lazy_packed_cols ? read_packed_col(i) : columns[i];
           const auto& layout = layouts[i];
           Val* last = nullptr;
-          if (bounds_checked && layout.bits > 0) {
+          if (bounds_checked && layout.bits > 0 && !layout.fastlanes) {
             last =
                 lazy_packed_cols ? u.Sub(col.bytes, u.I64(1)) : packed_last[i];
           }
-          Val* code = layout.bits == 0
-                          ? u.I64(0)
-                          : EmitBitUnpackCode(
-                                u, col.codes, u.Add(col.first, lane),
-                                bounds_checked ? col.bytes : nullptr, last,
-                                layout.bits, layout.msb_first, bounds_checked);
+          Val* code =
+              layout.bits == 0
+                  ? u.I64(0)
+                  : EmitBitUnpackCode(u, col.codes, u.Add(col.first, lane),
+                                      bounds_checked ? col.bytes : nullptr,
+                                      last, layout.bits, layout.msb_first,
+                                      bounds_checked, layout.fastlanes);
           auto* missing = u.IfElse(
               u.b.CreateIsNull(col.nulls), "nulls", [&] { return BFalse(u); },
               [&] { return u.Ne(u.LoadAt(u.i8, col.nulls, lane), I8(u, 0)); });
@@ -13240,6 +13310,22 @@ void CodegenBuilder::EmitStage(
       Val* safe_end =
           unaligned_packed_count > 0 ? compute_packed_safe_end() : count_arg;
       Val* vec_end = u.And(safe_end, u.I64(~uint64_t{W - 1U}));
+      Val* all_fl_aligned = BTrue(u);
+      for (size_t i = 0; i < layouts.size(); ++i) {
+        if (layouts[i].fastlanes && layouts[i].bits != 32 &&
+            layouts[i].bits != 64) {
+          // L21: FastLanes contiguous <W x i32/i64> unpack requires
+          // `(first_row + lane) % W == 0` (W in {2, 4, 8} divides both 16 and
+          // 32). Unaligned mid-tile slices tail-call `packed_edge_fn` with zero
+          // non-tail calls or prologue spills in the hot SIMD function.
+          all_fl_aligned =
+              u.And(all_fl_aligned,
+                    u.Eq(u.And(columns[i].first, u.I64(W - 1U)), u.I64(0)));
+        }
+      }
+      if (all_fl_aligned != BTrue(u)) {
+        vec_end = u.Sel(all_fl_aligned, vec_end, u.I64(0));
+      }
       const bool any_dict =
           std::any_of(layouts.begin(), layouts.end(),
                       [](const JitPackedLayout& l) { return l.dictionary; });
@@ -13256,6 +13342,75 @@ void CodegenBuilder::EmitStage(
           Val* vcode = nullptr;
           if (bw == 0) {
             vcode = vi64(0);
+          } else if (layout.fastlanes && bw != 32 && bw != 64) {
+            // L21: FastLanes contiguous <W x i32/i64> unpack (zero gathers).
+            Val* base_row = u.Add(col.first, lane);
+            if (bw <= 31) {
+              Val* step = u.LShr(base_row, u.I64(5));
+              Val* lane0 = u.And(base_row, u.I64(31));
+              Val* bp = (bw == 1) ? step : u.Mul(step, u.I64(bw));
+              Val* word_idx = u.LShr(bp, u.I64(5));
+              Val* off64 = u.And(bp, u.I64(31));
+              Val* byte_off =
+                  u.Or(u.Shl(word_idx, u.I64(7)), u.Shl(lane0, u.I64(2)));
+              auto* ld0 = u.b.CreateLoad(
+                  v32, u.b.CreateInBoundsGEP(u.i8, col.codes, byte_off));
+              ld0->setAlignment(llvm::Align(1));
+              TagAlias(ld0, in_scope_md, in_noalias_md);
+              Val* w0 = ld0;
+              if constexpr (native_msb) {
+                w0 = u.b.CreateCall(u.Intrinsic(Intr::bswap, {v32}), {w0});
+              }
+              Val* voff = splat32(u.b.CreateTrunc(off64, u.i32));
+              Val* q = nullptr;
+              if ((32U % bw) == 0U) {
+                q = u.b.CreateLShr(w0, voff);
+              } else {
+                Val* cross = u.Ult(u.I64(32U - bw), off64);
+                Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
+                auto* ld1 = u.b.CreateLoad(
+                    v32, u.b.CreateInBoundsGEP(u.i8, col.codes, off1));
+                ld1->setAlignment(llvm::Align(1));
+                TagAlias(ld1, in_scope_md, in_noalias_md);
+                Val* w1 = ld1;
+                if constexpr (native_msb) {
+                  w1 = u.b.CreateCall(u.Intrinsic(Intr::bswap, {v32}), {w1});
+                }
+                q = u.b.CreateCall(u.Intrinsic(Intr::fshr, {v32}),
+                                   {w1, w0, voff});
+              }
+              vcode = u.b.CreateZExt(
+                  u.b.CreateAnd(q, vi32((uint32_t{1} << bw) - 1U)), v64);
+            } else {
+              Val* step = u.LShr(base_row, u.I64(4));
+              Val* lane0 = u.And(base_row, u.I64(15));
+              Val* bp = u.Mul(step, u.I64(bw));
+              Val* word_idx = u.LShr(bp, u.I64(6));
+              Val* off = u.And(bp, u.I64(63));
+              Val* byte_off =
+                  u.Or(u.Shl(word_idx, u.I64(7)), u.Shl(lane0, u.I64(3)));
+              auto* ld0 = u.b.CreateLoad(
+                  v64, u.b.CreateInBoundsGEP(u.i8, col.codes, byte_off));
+              ld0->setAlignment(llvm::Align(1));
+              TagAlias(ld0, in_scope_md, in_noalias_md);
+              Val* w0 = ld0;
+              if constexpr (native_msb) {
+                w0 = u.b.CreateCall(u.Intrinsic(Intr::bswap, {v64}), {w0});
+              }
+              Val* cross = u.Ult(u.I64(64U - bw), off);
+              Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
+              auto* ld1 = u.b.CreateLoad(
+                  v64, u.b.CreateInBoundsGEP(u.i8, col.codes, off1));
+              ld1->setAlignment(llvm::Align(1));
+              TagAlias(ld1, in_scope_md, in_noalias_md);
+              Val* w1 = ld1;
+              if constexpr (native_msb) {
+                w1 = u.b.CreateCall(u.Intrinsic(Intr::bswap, {v64}), {w1});
+              }
+              Val* q = u.b.CreateCall(u.Intrinsic(Intr::fshr, {v64}),
+                                      {w1, w0, splat64(off)});
+              vcode = u.b.CreateAnd(q, vi64((uint64_t{1} << bw) - 1ULL));
+            }
           } else if (IsByteAlignedWidth(bw)) {
             Ty* et = bw == 8 ? u.i8
                              : (bw == 16 ? u.i16 : (bw == 32 ? u.i32 : u.i64));

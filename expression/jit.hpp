@@ -45,6 +45,9 @@ struct JitPackedLayout {
   bool dictionary{};
   // A raw IEEE word can accompany encoded keys. No integer reconstruction.
   bool raw_double{};
+  // VLDB'25 FastLanes 1024-value transposed little-endian bit-packing (128 *
+  // bits bytes/tile; bits in [1, 64], !msb_first, !dictionary, !raw_double).
+  bool fastlanes{};
   bool operator==(const JitPackedLayout&) const = default;
 };
 

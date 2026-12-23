@@ -37,6 +37,7 @@
 #include "common/literal_like_pattern.hpp"
 #include "common/memory_budget.hpp"
 #include "common/parallel_work.hpp"
+#include "common/platform/endian.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
@@ -60,6 +61,7 @@
 #include "expression/unary_expression.hpp"
 #include "expression/zone_map.hpp"
 #include "gtest/gtest.h"
+#include "table/fastlanes_bitpack.hpp"
 #include "type/date.hpp"
 
 namespace tinylamb {
@@ -17062,6 +17064,426 @@ TEST(JitTest, E10StaticScaleRegisterOpsAndDec64SimdParityAcrossTiers) {
       EXPECT_EQ(tiny_arena.GetStatus().GetCode(), StatusCode::kCorrupt);
       tiny_arena.Reset();
     }
+  }
+}
+
+TEST(JitTest, FastLanesPackedSelectionSimdScalarAndValidation) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using enum BinaryOperation;
+  using VT = ValueType;
+
+  auto pack_fl = [](std::span<const uint64_t, fastlanes::kTileSize> deltas,
+                    uint8_t bw) -> std::vector<uint8_t> {
+    std::vector<uint8_t> buf(fastlanes::TileByteSize(bw), 0);
+    if (bw == 64U) {
+      for (size_t i = 0; i < fastlanes::kTileSize; ++i) {
+        const uint64_t le = htole64(deltas[i]);
+        std::memcpy(buf.data() + (i * 8U), &le, sizeof(le));
+      }
+    } else {
+      fastlanes::PackTile1024U64(deltas.data(), bw, buf.data());
+    }
+    return buf;
+  };
+  auto pack_seq_le = [](std::span<const uint64_t> vals,
+                        uint8_t w) -> std::vector<uint8_t> {
+    std::vector<uint8_t> buf((vals.size() * w + 7U) / 8U, 0);
+    for (size_t i = 0; i < vals.size(); ++i) {
+      for (uint8_t b = 0; b < w; ++b) {
+        if (((vals[i] >> b) & 1ULL) != 0ULL) {
+          const size_t bit = i * w + b;
+          buf[bit / 8U] |= static_cast<uint8_t>(1U << (bit % 8U));
+        }
+      }
+    }
+    return buf;
+  };
+
+  const LambScalar pred(
+      {{kInput, 0}, {kFrameSlot, 0}, {kBinary, 0, 1, kGreaterThanEquals}});
+  const uint8_t col0[] = {0};
+
+  // Validation rejects invalid FastLanes layout combinations.
+  for (const JitPackedLayout bad : {
+           JitPackedLayout{.bits = 0, .fastlanes = true},
+           JitPackedLayout{.bits = 65, .fastlanes = true},
+           JitPackedLayout{.bits = 10, .msb_first = true, .fastlanes = true},
+           JitPackedLayout{.bits = 8, .dictionary = true, .fastlanes = true},
+           JitPackedLayout{.bits = 64, .raw_double = true, .fastlanes = true},
+       }) {
+    EXPECT_FALSE(JitInt64Kernels::CompilePackedSelection(
+        pred, std::span(&bad, 1), col0));
+  }
+
+  // Sweep widths across power-of-two u32, non-pow2 u32, exact u32, u64, and
+  // exact u64, checking both IR invariants and bit-exact runtime output across
+  // aligned/unaligned `first_row`, partial/full `count`, NULLs, and wraparound.
+  constexpr std::array<uint8_t, 21> kWidths = {
+      1,  2,  3,  4,  5,  7,  8,  10, 12, 14, 16,
+      17, 24, 31, 32, 33, 40, 48, 53, 63, 64,
+  };
+  constexpr std::array<uint8_t, 8> kIrCheckWidths = {
+      1, 8, 10, 16, 31, 32, 40, 64,
+  };
+  const bool forced_non_simd =
+      jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA) ==
+      jit_detail::JitCompileTier::kTierD;
+  for (const uint8_t bw : kWidths) {
+    const uint64_t mask =
+        bw == 64U ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1ULL);
+    std::array<uint64_t, fastlanes::kTileSize> deltas{};
+    std::array<uint8_t, fastlanes::kTileSize> nulls{};
+    for (size_t i = 0; i < fastlanes::kTileSize; ++i) {
+      const uint64_t raw =
+          (i == 0)    ? 0ULL
+          : (i == 1)  ? mask
+          : (i == 31) ? (mask ^ 1ULL)
+          : (i == 32) ? (mask >> 1U)
+          : (i == 1023)
+              ? mask
+              : ((uint64_t{i} * 0x9e3779b97f4a7c15ULL) ^ (uint64_t{i} << 17));
+      deltas[i] = raw & mask;
+      nulls[i] = (i % 19U == 0U) ? 1U : 0U;
+    }
+    const auto tile = pack_fl(deltas, bw);
+    const JitPackedLayout layout{.bits = bw, .fastlanes = true};
+
+    const bool check_ir =
+        !forced_non_simd &&
+        std::find(kIrCheckWidths.begin(), kIrCheckWidths.end(), bw) !=
+            kIrCheckWidths.end();
+    std::optional<IrDumpCapture> dump;
+    if (check_ir) dump.emplace();
+
+    auto kernel = JitInt64Kernels::CompilePackedSelection(
+        pred, std::span(&layout, 1), col0);
+    ASSERT_TRUE(kernel) << "bw=" << int(bw);
+
+    if (check_ir) {
+      const auto pres = dump->ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+      if (!pres.empty()) {
+        ExpectCommonIrInvariants(pres[0], "fastlanes.pre");
+        bool saw_simd = false;
+        for (const auto& blk : ParseIrBlocks(pres[0])) {
+          if (blk.label == "packed.simd.b") {
+            saw_simd = true;
+            EXPECT_EQ(blk.body.find("llvm.masked.gather"), std::string::npos)
+                << "bw=" << int(bw) << "\n"
+                << blk.body;
+            EXPECT_NE(blk.body.find("load <"), std::string::npos)
+                << "bw=" << int(bw) << "\n"
+                << blk.body;
+            const bool need_fshr =
+                (bw < 32U && (32U % bw) != 0U) || (bw > 32U && bw < 64U);
+            if (need_fshr) {
+              EXPECT_NE(blk.body.find("llvm.fshr.v"), std::string::npos)
+                  << "bw=" << int(bw) << "\n"
+                  << blk.body;
+            } else {
+              EXPECT_EQ(blk.body.find("llvm.fshr"), std::string::npos)
+                  << "bw=" << int(bw) << "\n"
+                  << blk.body;
+            }
+          }
+        }
+        EXPECT_TRUE(saw_simd) << "bw=" << int(bw);
+      }
+    }
+
+    const int64_t base = (bw == 64U) ? INT64_MIN : -50000;
+    const int64_t thresh =
+        (bw == 64U) ? 0 : (base + static_cast<int64_t>(mask / 2U));
+    constexpr std::array<uint32_t, 7> kFirsts = {0, 1, 3, 7, 16, 37, 1000};
+    for (const uint32_t first : kFirsts) {
+      const uint32_t max_n = fastlanes::kTileSize - first;
+      const std::array<uint32_t, 6> counts = {
+          0U,
+          1U,
+          std::min<uint32_t>(7U, max_n),
+          std::min<uint32_t>(33U, max_n),
+          std::min<uint32_t>(100U, max_n),
+          max_n,
+      };
+      for (const uint32_t count : counts) {
+        for (const bool with_nulls : {false, true}) {
+          const JitPackedInput col{
+              tile,
+              first,
+              with_nulls ? (nulls.data() + first) : nullptr,
+              base,
+              {}};
+          std::vector<uint32_t> out(std::max<size_t>(count, 1U), 0xdeadbeefU);
+
+          const uint64_t got = kernel->RunPackedSelection(
+              std::span(&col, 1), count, &thresh, out.data());
+
+          std::vector<uint32_t> want;
+          for (uint32_t i = 0; i < count; ++i) {
+            if (with_nulls && nulls[first + i] != 0U) continue;
+            const auto decoded = static_cast<int64_t>(
+                static_cast<uint64_t>(base) + deltas[first + i]);
+            if (decoded >= thresh) want.push_back(i);
+          }
+          ASSERT_EQ(got, want.size())
+              << "bw=" << int(bw) << " first=" << first << " count=" << count
+              << " nulls=" << with_nulls;
+          for (size_t k = 0; k < want.size(); ++k) {
+            EXPECT_EQ(out[k], want[k]);
+          }
+        }
+      }
+    }
+
+    // Runtime bounds rejections on FastLanes tiles.
+    std::array<uint32_t, 32> scratch{};
+    const JitPackedInput short_buf{
+        std::span<const uint8_t>(tile.data(), tile.size() - 1U),
+        0,
+        nullptr,
+        base,
+        {}};
+    EXPECT_EQ(kernel->RunPackedSelection(std::span(&short_buf, 1), 1, &thresh,
+                                         scratch.data()),
+              UINT64_MAX);
+    const JitPackedInput oob_first{tile, 1025, nullptr, base, {}};
+    EXPECT_EQ(kernel->RunPackedSelection(std::span(&oob_first, 1), 1, &thresh,
+                                         scratch.data()),
+              UINT64_MAX);
+    const JitPackedInput oob_span{tile, 1000, nullptr, base, {}};
+    EXPECT_EQ(kernel->RunPackedSelection(std::span(&oob_span, 1), 25, &thresh,
+                                         scratch.data()),
+              UINT64_MAX);
+  }
+
+  // Cache key separates `fastlanes = false` vs `fastlanes = true`.
+  {
+    std::array<uint64_t, fastlanes::kTileSize> vals{};
+    for (size_t i = 0; i < fastlanes::kTileSize; ++i)
+      vals[i] = (i * 7U) & 1023U;
+    const auto fl_buf = pack_fl(vals, 10);
+    const auto seq_buf = pack_seq_le(vals, 10);
+    const JitPackedLayout fl_l{.bits = 10, .fastlanes = true};
+    const JitPackedLayout seq_l{.bits = 10, .fastlanes = false};
+    auto k_seq = JitInt64Kernels::CompilePackedSelection(
+        pred, std::span(&seq_l, 1), col0);
+    auto k_fl = JitInt64Kernels::CompilePackedSelection(
+        pred, std::span(&fl_l, 1), col0);
+    ASSERT_TRUE(k_seq);
+    ASSERT_TRUE(k_fl);
+    const int64_t thresh = 500;
+    const JitPackedInput in_seq{seq_buf, 0, nullptr, 0, {}};
+    const JitPackedInput in_fl{fl_buf, 0, nullptr, 0, {}};
+    std::vector<uint32_t> o_seq(fastlanes::kTileSize),
+        o_fl(fastlanes::kTileSize);
+
+    const uint64_t n_seq = k_seq->RunPackedSelection(
+        std::span(&in_seq, 1), fastlanes::kTileSize, &thresh, o_seq.data());
+    const uint64_t n_fl = k_fl->RunPackedSelection(
+        std::span(&in_fl, 1), fastlanes::kTileSize, &thresh, o_fl.data());
+
+    ASSERT_EQ(n_fl, n_seq);
+    EXPECT_EQ(std::span(o_fl.data(), n_fl).size(), n_seq);
+    for (size_t i = 0; i < n_seq; ++i) EXPECT_EQ(o_fl[i], o_seq[i]);
+  }
+
+  // Multi-column: 2 FastLanes cols (shared unaligned peel + mismatched
+  // `first_row` fallback), mixed 4-col (FastLanes + seq + dict + raw_double),
+  // and 5-col FastLanes (>4 cols forces scalar EmitBitUnpackCode path).
+  {
+    std::array<uint64_t, fastlanes::kTileSize> d10{}, d40{};
+    for (size_t i = 0; i < fastlanes::kTileSize; ++i) {
+      d10[i] = (i * 13U + 5U) & 1023U;
+      d40[i] = ((uint64_t{i} * 97U) + 11U) & ((uint64_t{1} << 40) - 1ULL);
+    }
+    const auto t10 = pack_fl(d10, 10);
+    const auto t40 = pack_fl(d40, 40);
+    const LambScalar p2({{kInput, 0}, {kInput, 1}, {kBinary, 0, 1, kLessThan}});
+    const JitPackedLayout l2[] = {
+        {.bits = 10, .fastlanes = true},
+        {.bits = 40, .fastlanes = true},
+    };
+    const uint8_t m2[] = {0, 1};
+    auto k2 = JitInt64Kernels::CompilePackedSelection(p2, l2, m2);
+    ASSERT_TRUE(k2);
+    for (const auto [f0, f1, n] :
+         std::array<std::tuple<uint32_t, uint32_t, uint32_t>, 3>{
+             {{3U, 3U, 130U}, {1U, 2U, 130U}, {5U, 13U, 64U}}}) {
+      const JitPackedInput cols[] = {
+          {t10, f0, nullptr, 1000, {}},
+          {t40, f1, nullptr, 0, {}},
+      };
+      std::vector<uint32_t> out(n);
+
+      const uint64_t got = k2->RunPackedSelection(cols, n, nullptr, out.data());
+
+      std::vector<uint32_t> want;
+      for (uint32_t i = 0; i < n; ++i) {
+        if (1000 + static_cast<int64_t>(d10[f0 + i]) <
+            static_cast<int64_t>(d40[f1 + i])) {
+          want.push_back(i);
+        }
+      }
+      ASSERT_EQ(got, want.size());
+      for (size_t k = 0; k < want.size(); ++k) EXPECT_EQ(out[k], want[k]);
+    }
+
+    // Mixed 4-column SIMD: FastLanes (bw=10) + sequential (bw=5) + dict (bw=3)
+    // + raw_double (bw=64).
+    const LambScalar p4({{kInput, 0, 0, {}, VT::kInt64},
+                         {kInput, 1, 0, {}, VT::kInt64},
+                         {kBinary, 0, 1, kAdd, VT::kInt64},
+                         {kInput, 2, 0, {}, VT::kInt64},
+                         {kBinary, 2, 3, kGreaterThan, VT::kInt64},
+                         {kInput, 3, 0, {}, VT::kDouble},
+                         {kImm, 0, 0, {}, VT::kDouble},
+                         {kBinary, 5, 6, kGreaterThan, VT::kInt64},
+                         {kBinary, 4, 7, kAnd, VT::kInt64}},
+                        {}, {}, {}, {std::bit_cast<int64_t>(0.5)});
+    const JitPackedLayout l4[] = {
+        {.bits = 10, .fastlanes = true},
+        {.bits = 5, .fastlanes = false},
+        {.bits = 3, .dictionary = true},
+        {.bits = 64,
+         .msb_first = std::endian::native == std::endian::big,
+         .raw_double = true},
+    };
+    const uint8_t m4[] = {0, 1, 2, 3};
+    auto k4 = JitInt64Kernels::CompilePackedSelection(p4, l4, m4);
+    ASSERT_TRUE(k4);
+    constexpr uint32_t kMixN = 96;
+    std::vector<uint64_t> seq5(kMixN + 3), dcodes(kMixN + 3);
+    std::vector<double> dbls(kMixN + 3);
+    std::array<int64_t, 5> dict_vals = {10, 50, 200, 600, 900};
+    for (size_t i = 0; i < seq5.size(); ++i) {
+      seq5[i] = i % 31U;
+      dcodes[i] = i % dict_vals.size();
+      dbls[i] = (i % 3U == 0U) ? 0.25 : 1.75;
+    }
+    const auto p_seq5 = pack_seq_le(seq5, 5);
+    const auto p_dcodes = pack_seq_le(dcodes, 3);
+    const std::span<const uint8_t> raw_dbl(
+        reinterpret_cast<const uint8_t*>(dbls.data()),
+        dbls.size() * sizeof(double));
+    const std::span<const uint8_t> dict_bytes(
+        reinterpret_cast<const uint8_t*>(dict_vals.data()),
+        dict_vals.size() * sizeof(int64_t));
+    const JitPackedInput mix_in[] = {
+        {t10, 3, nullptr, 0, {}},
+        {p_seq5, 3, nullptr, 0, {}},
+        {p_dcodes, 3, nullptr, 0, dict_bytes},
+        {raw_dbl, 3, nullptr, 0, {}},
+    };
+    std::vector<uint32_t> out4(kMixN);
+
+    const uint64_t got4 =
+        k4->RunPackedSelection(mix_in, kMixN, nullptr, out4.data());
+
+    std::vector<uint32_t> want4;
+    for (uint32_t i = 0; i < kMixN; ++i) {
+      const int64_t sum =
+          static_cast<int64_t>(d10[3 + i]) + static_cast<int64_t>(seq5[3 + i]);
+      if (sum > dict_vals[dcodes[3 + i]] && dbls[3 + i] > 0.5) {
+        want4.push_back(i);
+      }
+    }
+    ASSERT_EQ(got4, want4.size());
+    for (size_t k = 0; k < want4.size(); ++k) EXPECT_EQ(out4[k], want4[k]);
+
+    // 5-column FastLanes (>4 columns -> scalar EmitBitUnpackCode path).
+    const LambScalar p5({{kInput, 0},
+                         {kInput, 1},
+                         {kBinary, 0, 1, kAdd},
+                         {kInput, 2},
+                         {kBinary, 2, 3, kAdd},
+                         {kInput, 3},
+                         {kBinary, 4, 5, kAdd},
+                         {kInput, 4},
+                         {kBinary, 6, 7, kGreaterThan}});
+    const JitPackedLayout l5[] = {
+        {.bits = 1, .fastlanes = true},  {.bits = 8, .fastlanes = true},
+        {.bits = 10, .fastlanes = true}, {.bits = 32, .fastlanes = true},
+        {.bits = 40, .fastlanes = true},
+    };
+    const uint8_t m5[] = {0, 1, 2, 3, 4};
+    auto k5 = JitInt64Kernels::CompilePackedSelection(p5, l5, m5);
+    ASSERT_TRUE(k5);
+    std::array<uint64_t, fastlanes::kTileSize> d1{}, d8{}, d32{};
+    for (size_t i = 0; i < fastlanes::kTileSize; ++i) {
+      d1[i] = i & 1U;
+      d8[i] = (i * 5U) & 255U;
+      d32[i] = (i * 19U) & 0xFFFFU;
+    }
+    const auto t1 = pack_fl(d1, 1);
+    const auto t8 = pack_fl(d8, 8);
+    const auto t32 = pack_fl(d32, 32);
+    const JitPackedInput in5[] = {
+        {t1, 7, nullptr, 0, {}},  {t8, 7, nullptr, 0, {}},
+        {t10, 7, nullptr, 0, {}}, {t32, 7, nullptr, 0, {}},
+        {t40, 7, nullptr, 0, {}},
+    };
+    constexpr uint32_t kN5 = 200;
+    std::vector<uint32_t> out5(kN5);
+
+    const uint64_t got5 =
+        k5->RunPackedSelection(in5, kN5, nullptr, out5.data());
+
+    std::vector<uint32_t> want5;
+    for (uint32_t i = 0; i < kN5; ++i) {
+      const uint32_t r = 7U + i;
+      const int64_t lhs = static_cast<int64_t>(d1[r] + d8[r] + d10[r] + d32[r]);
+      if (lhs > static_cast<int64_t>(d40[r])) want5.push_back(i);
+    }
+    ASSERT_EQ(got5, want5.size());
+    for (size_t k = 0; k < want5.size(); ++k) EXPECT_EQ(out5[k], want5[k]);
+  }
+
+  // Runtime modulo-by-zero in SIMD body, SIMD tail, and unaligned fallback all
+  // return UINT64_MAX.
+  {
+    const LambScalar div_pred({{kImm, 0},
+                               {kInput, 0},
+                               {kBinary, 0, 1, kModulo},
+                               {kImm, 1},
+                               {kBinary, 2, 3, kGreaterThan}},
+                              {}, {}, {}, {100, 0});
+    const JitPackedLayout layout{.bits = 10, .fastlanes = true};
+    auto kdiv = JitInt64Kernels::CompilePackedSelection(
+        div_pred, std::span(&layout, 1), col0);
+    ASSERT_TRUE(kdiv);
+    for (const uint32_t first : {0U, 3U}) {
+      for (const uint32_t zero_lane : {0U, 15U, 34U}) {
+        std::array<uint64_t, fastlanes::kTileSize> d{};
+        d.fill(5);
+        d[first + zero_lane] = 0;
+        const auto tile = pack_fl(d, 10);
+        const JitPackedInput col{tile, first, nullptr, 0, {}};
+        std::array<uint32_t, 36> out{};
+
+        EXPECT_EQ(kdiv->RunPackedSelection(std::span(&col, 1), 36, nullptr,
+                                           out.data()),
+                  UINT64_MAX)
+            << "first=" << first << " zero_lane=" << zero_lane;
+      }
+    }
+  }
+
+  // Tier D disjointness check covers the entire `128 * bits` FastLanes tile
+  // even when `count` is small.
+  if (forced_non_simd) {
+    alignas(4) std::array<uint8_t, fastlanes::TileByteSize(10)> tile{};
+    const JitPackedLayout layout{.bits = 10, .fastlanes = true};
+    auto k = JitInt64Kernels::CompilePackedSelection(
+        pred, std::span(&layout, 1), col0);
+    ASSERT_TRUE(k);
+    const int64_t thresh = 0;
+    const JitPackedInput col{tile, 0, nullptr, 0, {}};
+    auto* overlap_out =
+        reinterpret_cast<uint32_t*>(tile.data() + tile.size() - 4U);
+
+    EXPECT_EQ(
+        k->RunPackedSelection(std::span(&col, 1), 1, &thresh, overlap_out),
+        UINT64_MAX);
   }
 }
 
