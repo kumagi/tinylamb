@@ -2622,6 +2622,8 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   OocLazyCrossJoinSource& operator=(OocLazyCrossJoinSource&&) = delete;
   Status Open(PipelineContext* ctx) override;
   [[nodiscard]] bool SupportsParallelPull() const noexcept override;
+  [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+      PipelineContext* ctx) override;
   Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
@@ -2640,6 +2642,14 @@ class OocLazyCrossJoinSource final : public PipelineSource {
     kReplayCache = 1,
     kStreamRight = 2,
   };
+  enum class SingleBroadcastState : uint8_t {
+    kUnchecked = 0,
+    kReady = 1,
+    kError = 2,
+  };
+  void ResetState(PipelineContext* ctx);
+  [[nodiscard]] bool CanParallelLeftSingle() const noexcept;
+  [[nodiscard]] Status EnsureSingleBroadcastRight(PipelineContext* ctx);
   [[nodiscard]] Status EnsureRightOpened(PipelineContext* ctx);
   [[nodiscard]] Status PullNextLeftRow(PipelineContext* ctx);
   std::shared_ptr<OocCrossJoinContext> cross_ctx_;
@@ -2660,6 +2670,17 @@ class OocLazyCrossJoinSource final : public PipelineSource {
   bool right_opened_{false};
   bool right_stream_eof_{false};
   RightScanPhase right_phase_{RightScanPhase::kIdle};
+  bool serial_single_broadcast_{false};
+  bool parallel_left_single_{false};
+  std::atomic<SingleBroadcastState> single_broadcast_state_{
+      SingleBroadcastState::kUnchecked};
+  std::mutex single_broadcast_mu_;
+  Status single_broadcast_error_{Status::kSuccess};
+  uint8_t single_right_rows_{0};
+  Row single_right_row_;
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> single_grant_guard_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> single_grant_cache_;
+  size_t single_right_bytes_{0};
   struct ParallelRightWorker {
     std::vector<std::shared_ptr<PipelineOperator>> ops;
     std::optional<BatchExpression> residual;
