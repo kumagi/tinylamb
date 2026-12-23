@@ -1544,9 +1544,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                 : ToD(st.Rows());
         const double base_rows =
             (!filter && card_ov.has_value()) ? *card_ov : unmeasured_rows;
-        double cost =
-            base_rows * (cov ? kCoveringIndexCostFactor
-                             : cost_model::kDefaultWeights.random_heap_fetch);
+        double cost = base_rows * (cov ? kCoveringIndexCostFactor
+                                       : CalibratedHeapFetchCost(ctx, sc));
         if (cov && !ks.empty()) {
           // Calibrated LSM distinct-key navigation cost (1.5N total for
           // unfiltered distinct IndexOnlyScan, down from 4.5N).
@@ -5855,13 +5854,16 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           lr, rr, JoinKeyDomainEstimate(left.plan, eq.lcols),
           JoinKeyDomainEstimate(right.plan, eq.rcols));
       pp->PreferSemiReduction();
-      const double sr_floor = std::min(
-          cost,
-          ((lr * 0.25) + (kept * cost_model::kDefaultWeights.hash_build_row)) *
-              hj_dfac);
-      cost = std::max(
-          sr_floor,
-          cost + (((lr * 0.25) + (rr * 0.25) - (rr - kept)) * hj_dfac));
+      const double sr_row_bytes =
+          df_flipped ? probe_row_bytes : build_row_bytes;
+      const double per_build_row =
+          cost_model::kDefaultWeights.hash_build_row *
+          std::sqrt(std::max(1.0, sr_row_bytes / 128.0));
+      const double sr_floor =
+          std::min(cost, ((lr * 0.25) + (kept * per_build_row)) * hj_dfac);
+      cost = std::max(sr_floor, cost + (((lr * 0.25) + (rr * 0.25) -
+                                         ((rr - kept) * per_build_row)) *
+                                        hj_dfac));
     }
     Plan p =
         wrap_inner_res ? WrapSel(std::move(pp), residual) : Plan(std::move(pp));

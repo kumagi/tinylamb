@@ -3837,5 +3837,120 @@ TEST_F(ImplementationRulesTest,
   EXPECT_DOUBLE_EQ(hj_alts[0].estimated_rows, 42.0);
 }
 
+TEST_F(ImplementationRulesTest,
+       UnboundedIndexScanAndSemiReductionScaleWithRowWidth) {
+  std::vector<Column> wide_cols{Column("k", ValueType::kInt64),
+                                Column("v", ValueType::kInt64)};
+  for (int i = 0; i < 16; ++i) {
+    wide_cols.emplace_back("s" + std::to_string(i), ValueType::kVarChar);
+  }
+  {
+    TransactionContext w = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, small,
+        db_->CreateTable(w,
+                         Schema("sr_small", {Column("k", ValueType::kInt64),
+                                             Column("v", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(Table, wide,
+                          db_->CreateTable(w, Schema("sr_wide", wide_cols)));
+    for (int64_t i = 0; i < 200; ++i) {
+      std::vector<Value> vals{Value(i), Value(i)};
+      for (int c = 0; c < 16; ++c) {
+        vals.emplace_back(std::string(40, static_cast<char>('a' + c)));
+      }
+      ASSERT_SUCCESS(wide.Insert(w.txn_, Row(vals)).GetStatus());
+    }
+    for (int64_t i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(
+          small.Insert(w.txn_, Row({Value(i), Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->CreateIndex(
+        w, "sr_wide",
+        IndexSchema("idx_sr_wide_k", {0}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(db_->RefreshStatistics(w, "sr_small"));
+    ASSERT_SUCCESS(db_->RefreshStatistics(w, "sr_wide"));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  TransactionContext ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, small_t,
+                        ctx.GetTable("sr_small"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, wide_t,
+                        ctx.GetTable("sr_wide"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, small_st,
+                        ctx.GetStats("sr_small"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, wide_st,
+                        ctx.GetStats("sr_wide"));
+  Memo memo;
+  (void)memo.Build({"sr_small", "sr_wide"});
+  const GroupId gw = memo.EnsureGroup({"sr_wide"});
+  const LogicalExpression scan_le{.operation = LogicalOperator::kScan,
+                                  .table = "sr_wide"};
+  RuleContext rctx;
+  rctx.transaction = &ctx;
+  rctx.tables = {{"sr_small", small_t}, {"sr_wide", wide_t}};
+  rctx.statistics = {{"sr_small", small_st}, {"sr_wide", wide_st}};
+
+  const auto scan_alts =
+      FindRule("scan").Apply(memo, gw, scan_le, {}, PhysicalProperties{}, rctx);
+  const PlanAlternative* fs_alt = nullptr;
+  const PlanAlternative* is_alt = nullptr;
+  for (const auto& alt : scan_alts) {
+    if (LeafScanKind(alt.plan.get()) == PlanKind::kFullScan) {
+      fs_alt = &alt;
+    } else if (LeafScanKind(alt.plan.get()) == PlanKind::kIndexScan) {
+      is_alt = &alt;
+    }
+  }
+
+  ASSERT_NE(fs_alt, nullptr);
+  ASSERT_NE(is_alt, nullptr);
+  EXPECT_GT(is_alt->local_cost,
+            200.0 * cost_model::kDefaultWeights.random_heap_fetch);
+  EXPECT_LT(fs_alt->local_cost, is_alt->local_cost);
+
+  const GroupId gs = memo.EnsureGroup({"sr_small"});
+  const GroupId gj = memo.EnsureDerivedGroup({"sr_small", "sr_wide"}, "sj");
+  const LogicalExpression semi_le{
+      .operation = LogicalOperator::kSemiJoin,
+      .children = {gs, gw},
+      .predicate = BinaryExpressionExp(MakeEq("sr_small", "k", "sr_wide", "k"),
+                                       BinaryOperation::kAnd,
+                                       MakeEq("sr_small", "v", "sr_wide", "v",
+                                              BinaryOperation::kNotEquals))};
+  const Plan ps = std::make_shared<FullScanPlan>(*small_t, *small_st);
+  const Plan pw = std::make_shared<FullScanPlan>(*wide_t, *wide_st);
+  const auto find_sr = [](const std::vector<PlanAlternative>& alts) {
+    for (const auto& alt : alts) {
+      if (const auto* pp = dynamic_cast<const ProductPlan*>(alt.plan.get());
+          pp != nullptr && !pp->BuildLeft()) {
+        return alt.local_cost;
+      }
+    }
+    return std::numeric_limits<double>::infinity();
+  };
+
+  ASSERT_TRUE(SemiReductionProfitable(ps, {ColumnName("sr_small", "k")}, pw,
+                                      {ColumnName("sr_wide", "k")}));
+
+  const double tiny_left_cost = find_sr(
+      FindRule("hash_join")
+          .Apply(memo, gj, semi_le,
+                 {BestPlan{.plan = ps, .estimated_rows = 10.0, .group = gs},
+                  BestPlan{.plan = pw, .estimated_rows = 200.0, .group = gw}},
+                 PhysicalProperties{}, rctx));
+  const auto full_st = small_st->ScaleCardinality(200);
+  const Plan pf = std::make_shared<FullScanPlan>(*small_t, full_st);
+  const double full_left_cost = find_sr(
+      FindRule("hash_join")
+          .Apply(memo, gj, semi_le,
+                 {BestPlan{.plan = pf, .estimated_rows = 200.0, .group = gs},
+                  BestPlan{.plan = pw, .estimated_rows = 200.0, .group = gw}},
+                 PhysicalProperties{}, rctx));
+
+  EXPECT_TRUE(std::isfinite(tiny_left_cost));
+  EXPECT_LT(tiny_left_cost * 3.0, full_left_cost);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

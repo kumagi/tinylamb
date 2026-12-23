@@ -8474,4 +8474,117 @@ TEST_F(OptimizerTest, OrcaCteNestedImplicitCseScaleAndNits) {
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(OptimizerTest,
+       OptimizeLogicalNarrowsScansAcrossProjectedCteAndSkipsBareProducer) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    const Schema sc(
+        "cte_proj_t",
+        {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+         Column("c", ValueType::kInt64), Column("d", ValueType::kInt64),
+         Column("e", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(setup, sc));
+    for (int64_t i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(setup.txn_, Row({Value(i), Value(i + 1), Value(i + 2),
+                                      Value(i + 3), Value(i + 4)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "cte_proj_t"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+  auto max_scan_cols = [](const Plan& root) {
+    size_t max_cols = 0;
+    auto walk = [&](auto& self, const PlanBase* node) -> void {
+      if (node == nullptr) {
+        return;
+      }
+      if (const auto* fs = dynamic_cast<const FullScanPlan*>(node)) {
+        max_cols = std::max(max_cols,
+                            static_cast<size_t>(fs->GetSchema().ColumnCount()));
+      }
+      for (const PlanBase* ch : node->PlanChildren()) {
+        self(self, ch);
+      }
+    };
+    walk(walk, root.get());
+    return max_cols;
+  };
+  TransactionContext ctx = rs_->BeginContext();
+
+  {
+    const Schema prod_sc(
+        "", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+    auto prod = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("a", ColumnValueExp("p.a")),
+                            NamedExpression("b", ColumnValueExp("p.b"))},
+            .output_schema = prod_sc},
+        MakeScanNode("p"));
+    LogicalQuery lq;
+    const plan_ir::CteId cid = lq.ctes.Register(
+        plan_ir::CteMeta{.name = "cp", .output_schema = prod_sc});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(MakeCteConsNode(cid, "cp", "c1"));
+    jkids.push_back(MakeScanNode("u"));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c1.a"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("u.a"))},
+        std::move(jkids), {"c1", "u"});
+    auto top = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("a", ColumnValueExp("c1.a")),
+                            NamedExpression("d", ColumnValueExp("u.d"))}},
+        std::move(join));
+    lq.tree.root =
+        MakeCteAnchorNode(cid, "cp", std::move(prod), std::move(top));
+    lq.base_tables = {{"p", "cte_proj_t"}, {"u", "cte_proj_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+
+    EXPECT_LE(max_scan_cols(res.plan), 2U);
+  }
+
+  {
+    LogicalQuery lq;
+    const plan_ir::CteId cid = lq.ctes.Register(plan_ir::CteMeta{.name = "cb"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(MakeCteConsNode(cid, "cb", "c1"));
+    jkids.push_back(MakeScanNode("u"));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c1.a"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("u.a"))},
+        std::move(jkids), {"c1", "u"});
+    auto top = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("a", ColumnValueExp("c1.a")),
+                            NamedExpression("d", ColumnValueExp("u.d"))}},
+        std::move(join));
+    lq.tree.root =
+        MakeCteAnchorNode(cid, "cb", MakeScanNode("p"), std::move(top));
+    lq.base_tables = {{"p", "cte_proj_t"}, {"u", "cte_proj_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+
+    EXPECT_EQ(max_scan_cols(res.plan), 5U);
+  }
+
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace tinylamb

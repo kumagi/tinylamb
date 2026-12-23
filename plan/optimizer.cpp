@@ -5146,18 +5146,31 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
   }
   // Only narrow scan projections when the root explicitly projects/aggregates
   // outputs; bare scans/selections/joins implicitly emit full schemas.
-  const normalize::LogicalNode* core = &root;
-  while (core != nullptr && core->kids.size() == 1 &&
-         (core->expr.operation == Op::kSort ||
-          core->expr.operation == Op::kTopN ||
-          core->expr.operation == Op::kLimit ||
-          core->expr.operation == Op::kSelection ||
-          (core->expr.operation == Op::kDistinct &&
-           core->expr.target_list.empty()))) {
-    core = core->kids[0].get();
-  }
-  if (core == nullptr || (core->expr.operation != Op::kProjection &&
-                          core->expr.operation != Op::kAggregation)) {
+  auto unwrap_to_proj_or_agg =
+      [](const normalize::LogicalNode* n) -> const normalize::LogicalNode* {
+    while (n != nullptr) {
+      if (n->expr.operation == Op::kCteAnchor && n->kids.size() == 2) {
+        n = n->kids[1].get();
+        continue;
+      }
+      if (n->kids.size() == 1 &&
+          (n->expr.operation == Op::kSort || n->expr.operation == Op::kTopN ||
+           n->expr.operation == Op::kLimit ||
+           n->expr.operation == Op::kSelection ||
+           (n->expr.operation == Op::kDistinct &&
+            n->expr.target_list.empty()))) {
+        n = n->kids[0].get();
+        continue;
+      }
+      break;
+    }
+    return (n != nullptr && (n->expr.operation == Op::kProjection ||
+                             n->expr.operation == Op::kAggregation))
+               ? n
+               : nullptr;
+  };
+  const normalize::LogicalNode* core = unwrap_to_proj_or_agg(&root);
+  if (core == nullptr) {
     return;
   }
   std::unordered_set<Col> touched;
@@ -5195,6 +5208,7 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
     }
   };
   auto walk = [&](auto& self, const normalize::LogicalNode& n,
+                  const normalize::LogicalNode* scope_core,
                   bool below_core) -> void {
     if (abort_narrow) {
       return;
@@ -5203,12 +5217,24 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
     if (op == Op::kApply || op == Op::kSample || op == Op::kUnion ||
         op == Op::kUnionAll || op == Op::kIntersect ||
         op == Op::kIntersectAll || op == Op::kExcept || op == Op::kExceptAll ||
-        op == Op::kCteAnchor || op == Op::kCteProducer ||
-        op == Op::kCteConsumer || (below_core && op == Op::kDistinct) ||
+        (below_core && op == Op::kDistinct) ||
         (n.expr.output_schema.ColumnCount() > 0 && op != Op::kValues &&
-         op != Op::kDerivedPlan && op != Op::kRecursiveCte) ||
+         op != Op::kDerivedPlan && op != Op::kRecursiveCte &&
+         op != Op::kCteProducer && op != Op::kCteConsumer &&
+         !(op == Op::kProjection && !n.expr.target_list.empty())) ||
         n.sample_barrier) {
       abort_narrow = true;
+      return;
+    }
+    if (op == Op::kCteProducer ||
+        (op == Op::kCteConsumer && n.kids.size() == 1)) {
+      const normalize::LogicalNode* prod_core =
+          n.kids.size() == 1 ? unwrap_to_proj_or_agg(n.kids[0].get()) : nullptr;
+      if (prod_core == nullptr) {
+        abort_narrow = true;
+        return;
+      }
+      self(self, *n.kids[0], prod_core, /*below_core=*/false);
       return;
     }
     touch(n.scan_filter);
@@ -5227,14 +5253,14 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
     for (const Expr& e : n.expr.partition_by) {
       touch(e);
     }
-    const bool kid_below = below_core || (&n == core);
+    const bool kid_below = below_core || (&n == scope_core);
     for (const auto& kid : n.kids) {
       if (kid != nullptr) {
-        self(self, *kid, kid_below);
+        self(self, *kid, scope_core, kid_below);
       }
     }
   };
-  walk(walk, root, /*below_core=*/false);
+  walk(walk, root, core, /*below_core=*/false);
   for (const Col& oc : req.ordering) {
     touched.insert(oc);
   }
