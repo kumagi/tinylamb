@@ -1091,19 +1091,6 @@ namespace {
 constexpr u32 kProbeInterval = 32;
 constexpr u8 kWireVer = kPaxNativeWireVersion;
 constexpr u32 kRgRows = As<u32>(PaxChunk::kRowGroupSize);
-struct alignas(64) AlignedSchemeCounter {
-  std::atomic<u64> count{0};
-};
-alignas(64) std::atomic<bool> g_hist_enabled{false};
-Arr<AlignedSchemeCounter, kPaxSchemeCount> g_hist_counts{};
-void RecordScheme(Scheme s) noexcept {
-  if (g_hist_enabled.load(std::memory_order_relaxed)) [[unlikely]] {
-    if (As<size_t>(s) < kPaxSchemeCount) {
-      g_hist_counts[As<size_t>(s)].count.fetch_add(1,
-                                                   std::memory_order_relaxed);
-    }
-  }
-}
 template <class T, class U>
 inline void SetOpt(T* p, U v) noexcept {
   if (p != nullptr) {
@@ -1425,7 +1412,6 @@ PaxNativeBlock BuildPaxNativeBlock(ValueType pt, u32 total, Fn&& enc_fn) {
   for (u32 base = 0; base < total; base += kRgRows) {
     const u32 cn = std::min(kRgRows, total - base);
     EncodedCol enc = enc_fn(base, cn, env);
-    RecordScheme(enc.scheme);
     out.subs.push_back({.scheme = enc.scheme,
                         .param = enc.param,
                         .row_count = cn,
@@ -1940,18 +1926,5 @@ bool GatherPaxSubRegionNumeric(const char* region, size_t region_len,
     });
   }
   return false;
-}
-Arr<u64, kPaxSchemeCount> GetPaxNativeSchemeHistogram() noexcept {
-  Arr<u64, kPaxSchemeCount> snap{};
-  for (size_t i = 0; i < kPaxSchemeCount; ++i) {
-    snap[i] = g_hist_counts[i].count.load(std::memory_order_relaxed);
-  }
-  return snap;
-}
-void ResetPaxNativeSchemeHistogram() noexcept {
-  g_hist_enabled.store(true, std::memory_order_release);
-  for (auto& c : g_hist_counts) {
-    c.count.store(0, std::memory_order_relaxed);
-  }
 }
 }  // namespace tinylamb

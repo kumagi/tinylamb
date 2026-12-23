@@ -224,11 +224,6 @@ inline constexpr uint32_t kPaxDictCodeMiss = UINT32_MAX;
     std::span<const std::string_view> dst_entries, bool case_insensitive,
     std::vector<uint32_t>* remap_out, bool* injective_out);
 
-[[nodiscard]] std::array<uint64_t, kPaxSchemeCount>
-GetPaxNativeSchemeHistogram() noexcept;
-
-void ResetPaxNativeSchemeHistogram() noexcept;
-
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_PAX_CHUNK_HPP
