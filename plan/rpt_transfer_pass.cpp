@@ -373,6 +373,37 @@ struct TransferAnalysis {
         }
         return origins;
       }
+      case HighOp::kOrder:
+      case HighOp::kIncrementalSort: {
+        // LambOp::Evaluation does not handle kOrder/kIncrementalSort, so
+        // inspect the sort keys directly against the child schema.
+        const auto keys_discardable = [&](const auto& keys) {
+          const Schema& input = code[child()].schema;
+          for (const auto& term : keys) {
+            if (!term.expression) {
+              if (!term.column_slot ||
+                  *term.column_slot >= input.ColumnCount()) {
+                return false;
+              }
+              continue;
+            }
+            if (!LambEvaluation::Scalar(term.expression, input)
+                     .CanDiscard(LambEvaluation::Scope::kRow)) {
+              return false;
+            }
+          }
+          return true;
+        };
+        if (node.op == HighOp::kOrder &&
+            (!node.Ordering() || node.Ordering()->offset != 0)) {
+          return boundary();
+        }
+        if (!keys_discardable(node.OrderKeys()) ||
+            !keys_discardable(node.SuffixKeys())) {
+          return boundary();
+        }
+        return TraceOrigins(child(), comp, nullptr);
+      }
       case HighOp::kDistinct:
       case HighOp::kUniqueAdjacent: {
         if (!node.Distinct()->Readers().empty() ||
@@ -422,9 +453,12 @@ struct TransferAnalysis {
         }
         return origins;
       }
-      case HighOp::kJoin: {
-        if (!node.Join() || node.inputs.size() != 2 || !node.resource_id ||
-            node.Join()->lookup || node.Join()->nested_loop ||
+      case HighOp::kJoin:
+      case HighOp::kMergeJoin: {
+        const bool is_merge = node.op == HighOp::kMergeJoin;
+        if (!node.Join() || node.inputs.size() != 2 ||
+            (!is_merge && !node.resource_id) || node.Join()->lookup ||
+            node.Join()->nested_loop ||
             (node.Join()->kind != JoinKind::kInner &&
              node.Join()->kind != JoinKind::kSemi &&
              node.Join()->kind != JoinKind::kAnti &&
@@ -446,10 +480,10 @@ struct TransferAnalysis {
         const auto ro_vec = TraceOrigins(node.inputs[1].producer, comp, &rs);
         const size_t r_end = comp->leaves.size();
         const auto& ns = node.Join()->null_safe;
-        const bool bl = node.Join()->build_left;
-        const bool df = node.HasProbeFilter();
-        const bool use_semi =
-            node.Join()->semi_reduction && node.Join()->OutputsLeftOnly();
+        const bool bl = !is_merge && node.Join()->build_left;
+        const bool df = !is_merge && node.HasProbeFilter();
+        const bool use_semi = !is_merge && node.Join()->semi_reduction &&
+                              node.Join()->OutputsLeftOnly();
         const bool single_key_df = df && !use_semi && lk.size() == 1;
         const size_t base = comp->edges.size();
         for (size_t ki = 0; ki < lk.size(); ++ki) {
@@ -473,17 +507,18 @@ struct TransferAnalysis {
             const bool cov_v_to_u =
                 !is_left_preserving && df && !bl &&
                 (rs.has_value() || (single_key_df && lo.on_probe_spine));
-            comp->edges.push_back({lo.leaf_idx,
-                                   ro.leaf_idx,
-                                   {},
-                                   {},
-                                   {},
-                                   !is_right_outer && ls.has_value() && bl,
-                                   !is_left_preserving && rs.has_value() && !bl,
-                                   cov_u_to_v,
-                                   cov_v_to_u,
-                                   /*allow_u_to_v=*/!is_right_outer,
-                                   /*allow_v_to_u=*/!is_left_preserving});
+            comp->edges.push_back(
+                {lo.leaf_idx,
+                 ro.leaf_idx,
+                 {},
+                 {},
+                 {},
+                 !is_merge && !is_right_outer && ls.has_value() && bl,
+                 !is_merge && !is_left_preserving && rs.has_value() && !bl,
+                 cov_u_to_v,
+                 cov_v_to_u,
+                 /*allow_u_to_v=*/!is_right_outer,
+                 /*allow_v_to_u=*/!is_left_preserving});
             comp->edges.back().df_build_begin = bl ? l_begin : r_begin;
             comp->edges.back().df_build_end = bl ? l_end : r_end;
             comp->u_src_slots.emplace_back();
@@ -640,7 +675,8 @@ RptTransferPlan ExtractRptForwardPlan(const HighProgram& high,
   const size_t root = high.Output().producer;
   if (std::ranges::none_of(
           high.Instructions().first(root + 1), [](const auto& n) {
-            return n.op == HighOp::kJoin && n.inputs.size() == 2;
+            return (n.op == HighOp::kJoin || n.op == HighOp::kMergeJoin) &&
+                   n.inputs.size() == 2;
           }))
     return result;
   TransferAnalysis analysis{high,   options.allow_extended_key_types,

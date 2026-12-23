@@ -105,7 +105,6 @@ struct RptGraphSolveOptions {
 };
 
 struct RptGraphSolveResult {
-  size_t root_node{0};
   // Ordered per component as [Forward bottom-up..., Backward top-down...,
   // Cycle-closing 2nd pass...] for topological execution.
   std::vector<RptSolvedEdge> edges;
@@ -113,7 +112,6 @@ struct RptGraphSolveResult {
   size_t forward_edges{0};
   size_t backward_edges{0};
   size_t cycle_edges{0};
-  size_t components_solved{0};
 };
 
 // Pure graph-level Robust Predicate Transfer (RPT) solver shared by

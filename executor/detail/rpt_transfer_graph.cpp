@@ -233,7 +233,7 @@ RptGraphSolveResult SolveRptTransferGraph(
     cur_rows[i] = nodes[i].est_rows;
   }
 
-  bool set_primary_root = false;
+  size_t next_cid = 0;
   while (true) {
     // Pick the unvisited node with largest est_rows that participates in at
     // least one valid edge (tie-break by lowest index).
@@ -249,11 +249,7 @@ RptGraphSolveResult SolveRptTransferGraph(
     if (root == kNoNode) {
       break;
     }
-    const size_t cid = out.components_solved++;
-    if (!set_primary_root) {
-      out.root_node = root;
-      set_primary_root = true;
-    }
+    const size_t cid = next_cid++;
 
     // Build a weighted spanning tree rooted at `root` (Prim's algorithm),
     // preferring forward-permitted, low-pass-rate (most selective), and

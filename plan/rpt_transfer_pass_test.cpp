@@ -37,12 +37,14 @@
 #include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
+#include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
+#include "plan/sort_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -1690,6 +1692,118 @@ TEST_F(RptTransferPassTest,
   EXPECT_EQ(rows[0][0], Value(int64_t{10}));
   EXPECT_EQ(profile.find("RptTransferBuild"), std::string::npos) << profile;
   EXPECT_NE(profile.find("published=scan"), std::string::npos) << profile;
+}
+
+TEST_F(RptTransferPassTest, MergeJoinEmitsStandaloneTransferAndGuardsOrder) {
+  {
+    TransactionContext setup = database_->BeginContext();
+    for (int64_t k = 1; k <= 5; ++k) {
+      ASSERT_SUCCESS(
+          d1_->Insert(setup.txn_, Row({Value(k * 10), Value(k)})).GetStatus());
+    }
+    ASSERT_SUCCESS(
+        fact_
+            ->Insert(setup.txn_, Row({Value(int64_t{10}), Value(int64_t{1}),
+                                      Value(int64_t{100})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        fact_
+            ->Insert(setup.txn_, Row({Value(int64_t{40}), Value(int64_t{4}),
+                                      Value(int64_t{400})}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        fact_
+            ->Insert(setup.txn_, Row({Value(int64_t{99}), Value(int64_t{9}),
+                                      Value(int64_t{900})}))
+            .GetStatus());
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  Plan fact_scan = std::make_shared<FullScanPlan>(
+      *fact_, MakeStats(fact_->GetSchema(), 10000));
+  Plan d1_scan =
+      std::make_shared<FullScanPlan>(*d1_, MakeStats(d1_->GetSchema(), 10));
+  auto sort_by = [](Plan p, const Expression& key) -> Plan {
+    return std::make_shared<SortPlan>(
+        std::move(p),
+        std::vector<SortKey>{SortKey{
+            .expression = key, .ascending = true, .nulls_first = true}});
+  };
+  Plan sorted_fact =
+      sort_by(fact_scan, ColumnValueExp(ColumnName("fact", "d1_k")));
+  Plan sorted_d1 = sort_by(d1_scan, ColumnValueExp(ColumnName("d1", "k")));
+  Plan inner_mj = std::make_shared<MergeJoinPlan>(
+      sorted_fact, std::vector<ColumnName>{ColumnName("fact", "d1_k")},
+      sorted_d1, std::vector<ColumnName>{ColumnName("d1", "k")},
+      JoinKind::kInner);
+  Plan left_mj = std::make_shared<MergeJoinPlan>(
+      sorted_fact, std::vector<ColumnName>{ColumnName("fact", "d1_k")},
+      sorted_d1, std::vector<ColumnName>{ColumnName("d1", "k")},
+      JoinKind::kLeftOuter);
+
+  // Positive: offset == 0 with pure sort key passes through for MergeJoin.
+  const RptTransferPlan inner_rpt = ExtractRptForwardPlan(ImportHigh(inner_mj));
+  const RptTransferPlan left_rpt = ExtractRptForwardPlan(ImportHigh(left_mj));
+  EXPECT_EQ(inner_rpt.components_analyzed, 1U);
+  ASSERT_EQ(inner_rpt.edges.size(), 1U);
+  EXPECT_EQ(inner_rpt.edges[0].src_leaf, d1_scan->ResourceId());
+  EXPECT_EQ(inner_rpt.edges[0].dst_leaf, fact_scan->ResourceId());
+  EXPECT_EQ(inner_rpt.edges[0].producer_join, 0U);
+  EXPECT_TRUE(left_rpt.empty());
+
+  // Negative: throwing sort key blocks kOrder pass-through.
+  Plan throwing_d1 = sort_by(
+      d1_scan, BinaryExpressionExp(ColumnValueExp(ColumnName("d1", "k")),
+                                   BinaryOperation::kDivide,
+                                   ConstantValueExp(Value(int64_t{0}))));
+  Plan throwing_mj = std::make_shared<MergeJoinPlan>(
+      sorted_fact, std::vector<ColumnName>{ColumnName("fact", "d1_k")},
+      throwing_d1, std::vector<ColumnName>{ColumnName("d1", "k")},
+      JoinKind::kInner);
+  EXPECT_TRUE(ExtractRptForwardPlan(ImportHigh(throwing_mj)).empty());
+
+  // Negative: kOrder with offset > 0 blocks RPT targeting dim's leaf and
+  // preserves exact rows vs RPT-off.
+  Plan d1_off3 = std::make_shared<LimitPlan>(
+      sorted_d1, /*limit=*/std::numeric_limits<size_t>::max(), /*offset=*/3);
+  Plan offset_join = std::make_shared<ProductPlan>(
+      fact_scan, std::vector<ColumnName>{ColumnName("fact", "d1_k")}, d1_off3,
+      std::vector<ColumnName>{ColumnName("d1", "k")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  const RptTransferPlan offset_rpt =
+      ExtractRptForwardPlan(ImportHigh(offset_join));
+  for (const auto& e : offset_rpt.edges) {
+    EXPECT_NE(e.dst_leaf, d1_scan->ResourceId());
+  }
+
+  auto run_plan = [&](const Plan& plan, bool disable_rpt,
+                      std::string* explain_out = nullptr) {
+    const ScopedEnvVar off("TINYLAMB_DISABLE_RPT", disable_rpt ? "1" : "0");
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    PipelineLoweringOptions opts;
+    opts.requested_dop = 1;
+    opts.capture_explain = explain_out != nullptr;
+    auto exec_or = PipelineLowering::LowerToExecutor(plan, ro, opts);
+    EXPECT_SUCCESS(exec_or.GetStatus());
+    Executor exec = exec_or.MoveValue();
+    std::vector<Row> out = Drain(exec.get());
+    EXPECT_SUCCESS(exec->GetStatus());
+    if (explain_out != nullptr) {
+      std::ostringstream dump;
+      exec->Dump(dump, 0);
+      *explain_out = dump.str();
+    }
+    EXPECT_SUCCESS(ro.Abort());
+    return out;
+  };
+  std::string profile;
+  const std::vector<Row> mj_rows = run_plan(inner_mj, false, &profile);
+  EXPECT_NE(profile.find("RptTransferBuild"), std::string::npos) << profile;
+  EXPECT_EQ(mj_rows.size(), 2U);
+
+  const std::vector<Row> off_on = run_plan(offset_join, false);
+  const std::vector<Row> off_off = run_plan(offset_join, true);
+  EXPECT_EQ(off_on.size(), 1U);
+  EXPECT_EQ(off_on, off_off);
 }
 
 }  // namespace

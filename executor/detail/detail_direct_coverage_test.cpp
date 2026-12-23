@@ -808,7 +808,7 @@ TEST(RptTransferGraphTest, SolvesAllComponentsCyclePassAndBudgetNdvGate) {
   };
   const auto two_comp = SolveRptTransferGraph(two_comp_nodes, two_comp_edges);
 
-  EXPECT_EQ(two_comp.components_solved, 2U);
+  EXPECT_EQ(two_comp.edges.size(), 2U);
   EXPECT_EQ(two_comp.forward_edges, 2U);
 
   // Triangle: 0 (5000) -- 1 (200) -- 2 (20) -- 0 (5000).
