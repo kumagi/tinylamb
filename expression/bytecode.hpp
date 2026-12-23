@@ -15,6 +15,7 @@
 #include "common/status_or.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
+#include "expression/scalar_utils.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
 
@@ -304,13 +305,6 @@ class BytecodeProgram {
   bool fast_interpretable_{false};
 };
 
-// Exact schema/operator/current-literal identity for bounded, context-free
-// scalar caches. Unsupported/context-bearing trees decline. A retained AST
-// must snapshot its literals with FreezeScalarBindings first.
-[[nodiscard]] std::optional<std::string> ScalarExpressionCacheKey(
-    const std::vector<Expression>& expressions, const Schema& schema);
-[[nodiscard]] Expression FreezeScalarBindings(const Expression& expression);
-
 class BytecodeCompiler {
  public:
   // Both contexts keep truthiness-only rules off.
@@ -326,8 +320,6 @@ class BytecodeCompiler {
 void SetBytecodeDisabledForProcess(bool disabled);
 [[nodiscard]] StatusOr<Value> TryEvaluateRowAuto(const BytecodeProgram& program,
                                                  const Row& row);
-[[nodiscard]] bool AuditIsErrorFreePredicateForOrdering(const Expression& expr,
-                                                        const Schema& schema);
 
 }  // namespace tinylamb
 #endif

@@ -1698,11 +1698,6 @@ bool CompileNode(  // NOLINT(misc-no-recursion)
 
 }  // namespace
 
-bool AuditIsErrorFreePredicateForOrdering(const Expression& expr,
-                                          const Schema& schema) {
-  return ErrorFreePred(expr, schema);
-}
-
 namespace {
 
 StatusOr<Value> TryAbsValue(const Value& value) {
@@ -2099,122 +2094,6 @@ bool ProgramIsFastInterpretable(const BytecodeProgram& program) {
 
 namespace {
 
-bool IsCacheableFunctionName(std::string_view name) {
-  return name == "coalesce" || name == "ifnull" || name == "byte_length" ||
-         name == "octet_length" || name == "length" || name == "char_length" ||
-         name == "character_length" || name == "abs" || name == "round" ||
-         name == "trunc" || name == "truncate" || name == "substr" ||
-         name == "substring" || name == "__struct_json__";
-}
-
-bool EncodeCompileTree(const Expression& expression, Encoder* encoder,
-                       size_t* nodes, size_t depth = 0) {
-  if (++*nodes > 2048 || depth > 128) {
-    return false;
-  }
-  *encoder << static_cast<bool>(expression);
-  if (!expression) {
-    return true;
-  }
-  *encoder << static_cast<uint32_t>(expression->Type());
-  const auto child = [&](const Expression& value) {
-    return EncodeCompileTree(value, encoder, nodes, depth + 1);
-  };
-  switch (expression->Type()) {
-    case TT::kColumnValue:
-      *encoder << expression->AsColumnValue().GetColumnName();
-      return true;
-    case TT::kConstantValue: {
-      const Value& value = expression->AsConstantValue().GetValue();
-      if (value.type == VT::kArray || value.type == VT::kStruct ||
-          ((value.type == VT::kVarChar || value.type == VT::kBytes) &&
-           value.value.varchar_value.size() > 16384)) {
-        return false;
-      }
-      const ExpressionBase& expr_base = *expression;
-      if (typeid(expr_base) != typeid(ConstantValue)) {
-        const auto evaluated = expression->TryEvaluate(Row(), Schema());
-        if (!evaluated.HasValue() || evaluated.Value().type != value.type ||
-            evaluated.Value().Collation() != value.Collation()) {
-          return false;
-        }
-        const auto encoded = TryEncode(evaluated.Value());
-        if (!encoded.HasValue() || encoded.Value() != Encode(value)) {
-          return false;
-        }
-      }
-      *encoder << value << value.Collation();
-      return true;
-    }
-    case TT::kBinaryExp: {
-      const auto& binary = expression->AsBinaryExpression();
-      if ((IsComparisonBinaryOp(binary.Op()) ||
-           binary.Op() == BO::kIsDistinctFrom ||
-           binary.Op() == BO::kIsNotDistinctFrom) &&
-          binary.Left() && binary.Right() &&
-          binary.Left()->Type() == TT::kConstantValue &&
-          binary.Right()->Type() == TT::kConstantValue) {
-        const VT lt = binary.Left()->AsConstantValue().GetValue().type;
-        const VT rt = binary.Right()->AsConstantValue().GetValue().type;
-        if ((lt == VT::kTimestamp && rt == VT::kVarChar) ||
-            (lt == VT::kVarChar && rt == VT::kTimestamp)) {
-          return false;
-        }
-      }
-      *encoder << static_cast<uint32_t>(binary.Op());
-      return child(binary.Left()) && child(binary.Right());
-    }
-    case TT::kUnaryExp: {
-      const auto& unary = expression->AsUnaryExpression();
-      *encoder << static_cast<uint32_t>(unary.Op());
-      return child(unary.Child());
-    }
-    case TT::kInExp: {
-      const auto& in = expression->AsInExpression();
-      *encoder << static_cast<uint64_t>(in.list_.size());
-      return child(in.child_) && std::ranges::all_of(in.list_, child);
-    }
-    case TT::kCaseExp: {
-      const auto& conditional = expression->AsCaseExpression();
-      *encoder << conditional.IsFromIf()
-               << static_cast<uint64_t>(conditional.when_clauses_.size());
-      for (const auto& clause : conditional.when_clauses_) {
-        if (!child(clause.first) || !child(clause.second)) {
-          return false;
-        }
-      }
-      return child(conditional.else_clause_);
-    }
-    case TT::kFunctionCallExp: {
-      const auto& call = expression->AsFunctionCallExpression();
-      if (!IsCacheableFunctionName(call.FuncName())) {
-        return false;
-      }
-      *encoder << call.FuncName() << static_cast<uint64_t>(call.Args().size());
-      return std::ranges::all_of(call.Args(), child);
-    }
-    case TT::kCastExp: {
-      const auto& cast = expression->AsCastExpression();
-      std::string upper_target;
-      if (IsTimezoneSensitiveCastType(cast.TargetTypeName(), &upper_target)) {
-        return false;
-      }
-      if (upper_target == "DATE" && cast.Child() &&
-          cast.Child()->Type() == TT::kConstantValue) {
-        const Value& cv = cast.Child()->AsConstantValue().GetValue();
-        if (cv.type == VT::kTimestamp ||
-            (cv.type == VT::kVarChar && cv.value.varchar_value.size() > 10)) {
-          return false;
-        }
-      }
-      *encoder << cast.TargetTypeName() << cast.ReturnNullOnError();
-      return child(cast.Child());
-    }
-    default:
-      return false;
-  }
-}
-
 bool BatchCoalesceTypesSafe(  // NOLINT(misc-no-recursion)
     const Expression& node, const Schema& schema) {
   if (!node) {
@@ -2273,50 +2152,6 @@ bool StringSetSpec::Contains(std::string_view sv) const noexcept {
     pos = (pos + 1U) & mask;
   }
   return false;
-}
-
-std::optional<std::string> ScalarExpressionCacheKey(
-    const std::vector<Expression>& expressions, const Schema& schema) {
-  std::string key;
-  key.reserve(512);
-  Encoder encoder(key);
-  encoder << schema << GetDefaultTimeZone()
-          << static_cast<uint64_t>(expressions.size());
-  size_t nodes = 0;
-  try {
-    for (const auto& expression : expressions) {
-      if (!EncodeCompileTree(expression, &encoder, &nodes)) {
-        return std::nullopt;
-      }
-    }
-  } catch (...) {
-    return std::nullopt;
-  }
-  if (encoder.GetStatus() != Status::kSuccess || key.size() > 16384) {
-    return std::nullopt;
-  }
-  return key;
-}
-
-Expression FreezeScalarBindings(const Expression& expression) {
-  if (!expression) {
-    return nullptr;
-  }
-  if (expression->Type() == TT::kConstantValue) {
-    if (const std::optional<Value> constant = TryReadConstantValue(expression);
-        constant.has_value()) {
-      return ConstantValueExp(*constant);
-    }
-    return expression;
-  }
-  auto children = ExpressionChildren(expression);
-  if (children.empty()) {
-    return expression;
-  }
-  for (auto& child : children) {
-    child = FreezeScalarBindings(child);
-  }
-  return WithExpressionChildren(expression, std::move(children));
 }
 
 std::optional<BytecodeProgram> BytecodeCompiler::Compile(
@@ -5159,33 +4994,16 @@ std::optional<bool> BytecodeProgram::TryMatchPair(const DataChunk& left,
   return result.bits != 0;
 }
 
-// In-process differential harnesses must be able to flip the bytecode switch
-// between two executions of one statement. Mutating the environment with
-// setenv/unsetenv while morsel workers call getenv is a data race (UB); this
-// atomic override gives them a thread-safe channel. The environment variable
-// remains the public, process-external switch.
-namespace {
-std::atomic<bool> g_bytecode_disabled_override{false};
-}  // namespace
-
 // Lean proof: lean/TinylambOpt/Optimizer/PlanCacheToggleInvalidation.lean
 //   (sound)
 uint8_t BytecodeOptToggleBits() noexcept {
   return CachedEnvDisableMask() & 0x0FU;
 }
 
-bool BytecodeEnabled() {
-  if (g_bytecode_disabled_override.load(std::memory_order_acquire)) {
-    return false;
-  }
-  // Uncached so single-threaded test harnesses can toggle via platform::SetEnv
-  // between queries. Concurrent runtime toggling while queries are executing
-  // MUST use SetBytecodeDisabledForProcess() instead of setenv/unsetenv.
-  return !EnvDisabled("TINYLAMB_DISABLE_BYTECODE");
-}
+bool BytecodeEnabled() { return StageEvalEnabled(); }
 
 void SetBytecodeDisabledForProcess(bool disabled) {
-  g_bytecode_disabled_override.store(disabled, std::memory_order_release);
+  SetStageEvalDisabledForProcess(disabled);
 }
 
 StatusOr<Value> TryEvaluateRowAuto(const BytecodeProgram& program,
