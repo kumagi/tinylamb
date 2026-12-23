@@ -529,12 +529,7 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     # --- expression/op_traits.hpp (all entries cleared at 3-J) ---
     # --- expression/phys_type.hpp (locked Q10=B/U4 contract; promoted at G1) ---
     ("expression/phys_type.hpp", "PhysType::RowRef", "zero_caller"): AllowEntry(3, "wire", "3-J/4-J R9 RowRef physical type (wire or prune by G3)"),
-    # --- expression/stage_opt.hpp ---
-    ("expression/stage_opt.hpp", "CodecAggPlan::allow_int_sum", "write_only"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
-    ("expression/stage_opt.hpp", "CodecAggPlan::can_push_summary", "write_only"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
-    ("expression/stage_opt.hpp", "CodecAggPlan::dict_two_stage_local", "write_only"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
-    ("expression/stage_opt.hpp", "CodecAggPlan::weighted_const_or_rle", "write_only"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
-    ("expression/stage_opt.hpp", "CanPushCodecAggregate", "zero_caller"): AllowEntry(3, "wire", "3-J C5 codec aggregate pushdown"),
+    # --- expression/stage_opt.hpp (all entries cleared at 3-J) ---
     # --- expression/tier_c0.hpp (all 4 P1->P2 carry-over entries cleared in 2-J Slice D) ---
     # --- expression/tile_view.hpp (all entries cleared at 3-J) ---
     # --- plan/cascades.hpp ---
@@ -542,33 +537,8 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     # --- plan/ir/column_id.hpp ---
     ("plan/ir/column_id.hpp", "ColumnRegistry::FindTableByAlias", "zero_caller"): AllowEntry(3, "wire", "3-C ColumnId full migration"),
     ("plan/ir/column_id.hpp", "ColumnRegistry::RegisterSynthetic", "zero_caller"): AllowEntry(3, "wire", "3-C ColumnId synthetic columns"),
-    # --- table/pax_chunk/pax_chunk.hpp ---
-    ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::dbl_max", "write_only"): AllowEntry(3, "wire", "3-J C5 DOUBLE min/max summary"),
-    ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::dbl_min", "write_only"): AllowEntry(3, "wire", "3-J C5 DOUBLE min/max summary"),
-    ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::has_dbl_min_max", "write_only"): AllowEntry(3, "wire", "3-J C5 DOUBLE min/max summary"),
-    ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::has_exact_int_sum", "write_only"): AllowEntry(3, "wire", "3-J C5 exact INT sum summary"),
-    # --- table/tlcs_file.hpp ---
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::all_null", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary (unmasked by require_owner_type_in_file)"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::allow_int_sum", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::dbl_max", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::dbl_min", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::dict_kind", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary (unmasked by require_owner_type_in_file)"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::encoding", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::has_dbl_min_max", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::has_int_min_max", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary (unmasked by require_owner_type_in_file)"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::has_nan", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary (unmasked by require_owner_type_in_file)"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::has_null", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary (unmasked by require_owner_type_in_file)"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::int_max", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary (unmasked by require_owner_type_in_file)"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::int_min", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary (unmasked by require_owner_type_in_file)"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::row_count", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary (unmasked by require_owner_type_in_file)"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary", "zero_caller"): AllowEntry(3, "wire", "3-J C5 TLCS block summary"),
-    ("table/tlcs_file.hpp", "TlcsFile::BlockIntBounds", "zero_caller"): AllowEntry(3, "wire", "3-J C3/C14 TLCS block bounds"),
-    ("table/tlcs_file.hpp", "TlcsFile::BufferPin", "zero_caller"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime"),
-    ("table/tlcs_file.hpp", "TlcsFile::BufferPin::Chunk", "zero_caller"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime"),
-    ("table/tlcs_file.hpp", "TlcsFile::BufferPin::IsPinned", "zero_caller"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime"),
-    ("table/tlcs_file.hpp", "TlcsFile::Dictionary", "zero_caller"): AllowEntry(3, "wire", "3-J C1/C7 TLCS dict binding"),
-    ("table/tlcs_file.hpp", "TlcsFile::PinBlockColumn", "zero_caller"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime"),
-    ("table/tlcs_file.hpp", "TlcsFile::SummarizeBlockAllVisible", "zero_caller"): AllowEntry(3, "wire", "3-J C5 TLCS block summary"),
+    # --- table/pax_chunk/pax_chunk.hpp (all entries cleared at 3-J) ---
+    # --- table/tlcs_file.hpp (all entries cleared at 3-J) ---
 }
 
 # Explicit, coordinator-approved exemptions from the prior-gate strict
