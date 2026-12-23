@@ -2243,21 +2243,176 @@ void PipelineGraph::RequirePublication(size_t writer,
 
 namespace {
 
-[[nodiscard]] uint64_t HashPartitionKey(
-    const Row& row, std::span<const PartitionKeyColumn> spec) {
-  uint64_t h = 0x9e3779b97f4a7c15ULL;
-  for (const auto& key : spec) {
-    Value v = row[key.slot];
-    if (key.collation == Collation::kCaseInsensitive && !v.IsNull() &&
-        v.type == ValueType::kVarChar) {
-      v = ApplyCollation(v, Collation::kCaseInsensitive);
-    }
-    const uint64_t ch =
-        static_cast<uint64_t>(relational_detail::DistinctValueHash{}(v));
-    h = SplitMix64Finalizer(h ^
-                            (ch + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2)));
+[[nodiscard]] bool IsAsciiBytes(std::string_view sv) noexcept {
+  for (unsigned char ch : sv) {
+    if (ch >= 0x80U) return false;
   }
-  return h;
+  return true;
+}
+
+[[nodiscard]] uint64_t HashStringPartitionKey(std::string_view sv,
+                                              Collation key_coll,
+                                              Collation val_coll,
+                                              bool is_json) {
+  const bool ci = !is_json && (key_coll == Collation::kCaseInsensitive ||
+                               val_coll == Collation::kCaseInsensitive);
+  if (!ci) {
+    return HashBytes64(sv);
+  }
+  if (IsAsciiBytes(sv)) {
+    return HashBytes64AsciiCi(sv);
+  }
+  const Value folded =
+      ApplyCollation(Value(std::string(sv)), Collation::kCaseInsensitive);
+  return HashBytes64(folded.RawBytesView());
+}
+
+[[nodiscard]] uint64_t HashCanonicalPartitionValue(const Value& v,
+                                                   Collation key_coll) {
+  if (v.IsNull()) {
+    return HashNull64();
+  }
+  uint64_t h = 0;
+  switch (v.type) {
+    case ValueType::kNull:
+      return HashNull64();
+    case ValueType::kInt64:
+    case ValueType::kDate:
+    case ValueType::kTime:
+      h = HashInt64(v.value.int_value);
+      break;
+    case ValueType::kDouble:
+      h = HashDouble64(v.value.double_value);
+      break;
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime: {
+      const TimestampValue ts = v.AsTimestamp();
+      h = HashCombine64(HashInt64(ts.seconds), HashInt64(ts.nanos));
+      break;
+    }
+    case ValueType::kInterval: {
+      const IntervalValue iv = v.AsInterval();
+      h = HashCombine64(HashCombine64(HashInt64(iv.months), HashInt64(iv.days)),
+                        HashInt64(iv.nanos));
+      break;
+    }
+    case ValueType::kNumeric:
+      h = v.value.numeric_value.Hash();
+      break;
+    case ValueType::kVarChar:
+      h = HashStringPartitionKey(v.RawBytesView(), key_coll, CollationOf(v),
+                                 v.IsJson());
+      break;
+    case ValueType::kBytes:
+      h = HashBytes64(v.RawBytesView());
+      break;
+    default:
+      h = static_cast<uint64_t>(relational_detail::DistinctValueHash{}(v));
+      break;
+  }
+  return HashCombine64(static_cast<uint64_t>(v.type), h);
+}
+
+void HashPartitionKeyTile(const TileView& tile,
+                          std::span<const PartitionKeyColumn> spec,
+                          uint64_t* out_hashes) {
+  const uint32_t n = tile.Size();
+  std::fill_n(out_hashes, n, uint64_t{0x9e3779b97f4a7c15ULL});
+  const uint32_t* sel = tile.SelectionData();
+  auto mix = [&](uint32_t r, uint64_t ch) noexcept {
+    const uint64_t h = out_hashes[r];
+    out_hashes[r] = SplitMix64Finalizer(
+        h ^ (ch + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2)));
+  };
+  for (const auto& key : spec) {
+    const TileColumnView& col = tile.Col(key.slot);
+    const bool all_null =
+        col.logical_type == ValueType::kNull ||
+        col.phys_type.kind == PhysTypeKind::kNull ||
+        (col.encoding == TileEncoding::kConst && col.const_is_null);
+    const bool has_nulls = col.HasNulls();
+    auto hash_col = [&](auto per_row) {
+      for (uint32_t r = 0; r < n; ++r) {
+        const uint32_t pr = sel != nullptr ? sel[r] : r;
+        const bool is_null = all_null || pr == kNullRowIndex ||
+                             (has_nulls && col.IsNullPhysical(pr));
+        mix(r, is_null ? HashNull64() : per_row(pr));
+      }
+    };
+    if (all_null) {
+      const uint64_t nh = HashNull64();
+      for (uint32_t r = 0; r < n; ++r) mix(r, nh);
+      continue;
+    }
+    if (col.is_heterogeneous || col.has_mixed_collation || col.is_json ||
+        col.phys_type.kind == PhysTypeKind::kBoxedValue) {
+      hash_col([&](uint32_t pr) {
+        return HashCanonicalPartitionValue(col.ValueAtPhysical(pr),
+                                           key.collation);
+      });
+      continue;
+    }
+    const auto tag = static_cast<uint64_t>(col.logical_type);
+    switch (col.logical_type) {
+      case ValueType::kInt64:
+      case ValueType::kDate:
+      case ValueType::kTime:
+        hash_col([&](uint32_t pr) {
+          return HashCombine64(
+              tag, HashInt64(tile_detail::ReadIntPhysical(col, pr)));
+        });
+        break;
+      case ValueType::kDouble:
+        hash_col([&](uint32_t pr) {
+          return HashCombine64(
+              tag, HashDouble64(tile_detail::ReadDoublePhysical(col, pr)));
+        });
+        break;
+      case ValueType::kTimestamp:
+      case ValueType::kDatetime:
+        hash_col([&](uint32_t pr) {
+          const TimestampValue ts = tile_detail::ReadTimestampPhysical(col, pr);
+          return HashCombine64(
+              tag, HashCombine64(HashInt64(ts.seconds), HashInt64(ts.nanos)));
+        });
+        break;
+      case ValueType::kInterval:
+        hash_col([&](uint32_t pr) {
+          const IntervalValue iv = tile_detail::ReadIntervalPhysical(col, pr);
+          return HashCombine64(
+              tag, HashCombine64(
+                       HashCombine64(HashInt64(iv.months), HashInt64(iv.days)),
+                       HashInt64(iv.nanos)));
+        });
+        break;
+      case ValueType::kNumeric:
+        hash_col([&](uint32_t pr) {
+          return HashCombine64(
+              tag, tile_detail::ReadNumericPhysical(col, pr).Hash());
+        });
+        break;
+      case ValueType::kVarChar:
+        hash_col([&](uint32_t pr) {
+          return HashCombine64(
+              tag, HashStringPartitionKey(
+                       tile_detail::ReadSlicePhysical(col, pr).View(),
+                       key.collation, col.collation, false));
+        });
+        break;
+      case ValueType::kBytes:
+        hash_col([&](uint32_t pr) {
+          return HashCombine64(
+              tag, HashBytes64(tile_detail::ReadSlicePhysical(col, pr).View()));
+        });
+        break;
+      default:
+        hash_col([&](uint32_t pr) {
+          return HashCanonicalPartitionValue(col.ValueAtPhysical(pr),
+                                             key.collation);
+        });
+        break;
+    }
+  }
 }
 
 [[nodiscard]] bool ShouldRunPartitionChain(
@@ -2387,9 +2542,11 @@ class PartitionWiseChainSource final : public PipelineSource {
         .force_spill = chain_->force_spill,
     };
     const auto& key_spec = chain_->key_spec;
-    RecursivePartitioner partitioner(opts, [&key_spec](const Row& row) {
-      return HashPartitionKey(row, key_spec);
-    });
+    RecursivePartitioner partitioner(
+        opts, RecursivePartitioner::TileHashFn(
+                  [&key_spec](const TileView& tile, uint64_t* out_hashes) {
+                    HashPartitionKeyTile(tile, key_spec, out_hashes);
+                  }));
 
     RETURN_IF_FAIL(input_source_->Open(ctx));
     for (const auto& op : input_ops_) {
@@ -2406,17 +2563,13 @@ class PartitionWiseChainSource final : public PipelineSource {
       }
     }
     auto add_tile = [&](const TileView& tile) -> Status {
-      for (uint32_t r = 0; r < tile.Size(); ++r) {
-        Row row = tile.RowAt(r);
-        for (const auto& key : key_spec) {
-          if (key.slot >= row.Count()) {
-            return StatusError(StatusCode::kInvalidArgument,
-                               "L12 partition key slot out of range");
-          }
+      for (const auto& key : key_spec) {
+        if (key.slot >= tile.ColumnCount()) {
+          return StatusError(StatusCode::kInvalidArgument,
+                             "L12 partition key slot out of range");
         }
-        RETURN_IF_FAIL(partitioner.AddRow(std::move(row)));
       }
-      return Status::kSuccess;
+      return partitioner.AddTile(tile);
     };
     TileArena pull_arena = MakePipelineWireArena();
     TileView batch;
@@ -2608,52 +2761,24 @@ class PartitionWiseChainSource final : public PipelineSource {
           RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
         }
         if (s == 0) {
-          TileArena feed_arena = MakePipelineWireArena();
-          TileBuilder builder;
-          builder.Reset(feed_arena, chain_->input_schema, kDefaultVectorSize);
-          auto flush_builder = [&]() -> Status {
-            TileView tile;
-            RETURN_IF_FAIL(builder.Finish(&tile));
-            const Status cst = sink->ConsumeTile(ctx, 0, tile);
-            tile.Reset();
-            if (ctx->grant.SpillRequested()) {
-              feed_arena.ReleaseAll();
-            } else {
-              feed_arena.Reset();
-            }
-            RETURN_IF_FAIL(cst);
-            if (ctx->grant.SpillRequested()) {
-              RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
-            }
-            return Status::kSuccess;
-          };
-          const Status feed_st = RecursivePartitioner::ReadLeafRows(
+          const Status feed_st = RecursivePartitioner::ReadLeafTiles(
               &ctx->spill_store, leaves_.leaves[leaf_idx],
-              [&](Row&& row) -> Status {
+              [&](TileView&& tile) -> Status {
                 RETURN_IF_FAIL(ctx->CheckCancelled());
-                if (!builder.Active()) {
-                  builder.Reset(feed_arena, chain_->input_schema,
-                                kDefaultVectorSize);
-                }
-                RETURN_IF_FAIL(builder.AppendRow(row));
-                if (builder.Full()) {
-                  RETURN_IF_FAIL(flush_builder());
+                if (tile.Empty()) return Status::kSuccess;
+                RETURN_IF_FAIL(sink->ConsumeTile(ctx, 0, tile));
+                if (ctx->grant.SpillRequested()) {
+                  tile.Reset();
+                  RETURN_IF_FAIL(sink->OnSpillRequested(ctx));
                 }
                 return Status::kSuccess;
-              });
-          if (!feed_st.ok()) {
-            builder.Abort();
-            leaves_.DropLeaf(leaf_idx);
-            return feed_st;
-          }
-          if (builder.Active() && !builder.Empty()) {
-            RETURN_IF_FAIL(flush_builder());
-          } else {
-            builder.Abort();
-          }
-          feed_arena.ReleaseAll();
+              },
+              SpillStore::kBlockSize, &ctx->grant);
           // R10: drop input leaf p immediately after stage 0 consumes it.
           leaves_.DropLeaf(leaf_idx);
+          if (!feed_st.ok()) {
+            return feed_st;
+          }
         } else {
           TileArena feed_arena = MakePipelineWireArena();
           TileView batch;
