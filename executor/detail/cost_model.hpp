@@ -19,7 +19,6 @@ struct PlanCost {
   double rand_io{0.0};
   double mem_bw{0.0};
   double spill_io{0.0};
-  double net_io{0.0};
 
   [[nodiscard]] bool IsFinite() const noexcept {
     return std::isfinite(startup) && std::isfinite(total);
@@ -41,7 +40,6 @@ struct PlanCost {
     rand_io += rhs.rand_io;
     mem_bw += rhs.mem_bw;
     spill_io += rhs.spill_io;
-    net_io += rhs.net_io;
     return *this;
   }
 
@@ -100,9 +98,9 @@ struct PlanCost {
 // unit, aligned with docs/ir/75-distributed.md time-equivalent units).
 // Per-row factors (seq_row_scan, tlcs_column_decode, random_heap_fetch,
 // hash_build_row, hash_probe_row, sort_compare, expr_eval_unit) and per-byte
-// factors (spill_byte_factor, network_byte_factor) all convert their respective
-// work counts directly into this same sequential-row-scan unit so CPU, I/O,
-// memory, spill, and network components add without implicit rescaling.
+// factors (spill_byte_factor) all convert their respective work counts
+// directly into this same sequential-row-scan unit so CPU, I/O, memory, and
+// spill components add without implicit rescaling.
 struct Weights {
   double seq_row_scan{1.0};
   double tlcs_column_decode{0.35};
@@ -111,7 +109,6 @@ struct Weights {
   double hash_probe_row{1.0};
   double sort_compare{0.25};
   double spill_byte_factor{0.08};
-  double network_byte_factor{0.15};
   double expr_eval_unit{0.05};
 };
 

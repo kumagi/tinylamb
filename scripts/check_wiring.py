@@ -518,9 +518,7 @@ class Finding:
 #   0 = Phase 0 (G0), 1 = Phase 1 (G1), 2 = Phase 2 (G2),
 #   3 = Phase 3 (G3), 4 = Phase 4 (G4, target 0 remaining).
 DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
-    # --- executor/detail/cost_model.hpp ---
-    ("executor/detail/cost_model.hpp", "PlanCost::net_io", "unused_field"): AllowEntry(4, "wire", "4-C/5-4 distributed cost model (wire or drop by G4)"),
-    ("executor/detail/cost_model.hpp", "Weights::network_byte_factor", "unused_field"): AllowEntry(4, "wire", "4-C/5-4 distributed cost model (wire or drop by G4)"),
+    # --- executor/detail/cost_model.hpp (all entries cleared at 4C-5) ---
     # --- executor/detail/rpt_transfer_graph.hpp (all entries cleared at 4C-4) ---
     # --- expression/op_traits.hpp (all entries cleared at 3-J) ---
     # --- expression/phys_type.hpp (all entries cleared at 3-J) ---
