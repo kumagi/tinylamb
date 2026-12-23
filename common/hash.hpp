@@ -545,29 +545,6 @@ inline void SplitBlockBloomInsert(uint64_t* block, uint32_t lane) noexcept {
 #endif
 }
 
-// Deprecated (K14): 1-byte-at-a-time 64-bit FNV-1a retained only until
-// remaining non-persistent callers migrate to `HashBytes64`.
-constexpr uint64_t Fnv1a64(const void* data, size_t size,
-                           uint64_t seed = 14695981039346656037ULL) noexcept {
-  uint64_t h = seed;
-  const auto* bytes = static_cast<const unsigned char*>(data);
-  for (size_t i = 0; i < size; ++i) {
-    h ^= static_cast<uint64_t>(bytes[i]);
-    h *= 1099511628211ULL;
-  }
-  return h;
-}
-
-constexpr uint64_t Fnv1a64(std::string_view sv,
-                           uint64_t seed = 14695981039346656037ULL) noexcept {
-  uint64_t h = seed;
-  for (unsigned char c : sv) {
-    h ^= static_cast<uint64_t>(c);
-    h *= 1099511628211ULL;
-  }
-  return h;
-}
-
 // 64-bit hash combination (Boost/Wyhash-style golden ratio avalanche fold).
 constexpr uint64_t HashCombine64(uint64_t h1, uint64_t h2) noexcept {
   return h1 ^ (h2 + 0x9E3779B97F4A7C15ULL + (h1 << 6) + (h1 >> 2));

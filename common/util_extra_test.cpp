@@ -166,9 +166,6 @@ TEST(HashUtilTest, ProducesExpectedNonDegenerateHashes) {
   EXPECT_EQ(SplitMix64(42), SplitMix64Finalizer(42ULL + 0x9E3779B97F4A7C15ULL));
 
   EXPECT_NE(Fmix64(1), Fmix64(2));
-  EXPECT_EQ(Fnv1a64(""), 14695981039346656037ULL);
-  EXPECT_EQ(Fnv1a64("abc"), Fnv1a64("abc", 3));
-  EXPECT_NE(Fnv1a64("abc"), Fnv1a64("abd"));
   EXPECT_NE(HashCombine64(10, 20), HashCombine64(20, 10));
 }
 
