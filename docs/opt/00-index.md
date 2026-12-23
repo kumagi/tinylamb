@@ -11,7 +11,7 @@
 - 第2部のファイルパスは `part2-rules/<種別>/<rule-name>.md`(表では種別列で省略)。
 - 分類(A〜K など)は暫定。執筆時に前後してもよい(AGENTS.md §11)。
 
-進捗サマリ: 全 186 ファイル（基礎編 7、第 2 部 177、管理文書 2。2026-12-23 Phase 3 `3-C.7` — `opt/unified-v3@a7f3dbab` 照合）の原稿を保持。現行コードの登録数は **15 論理 CBO**（うち 3 本は Wave D 単一 Memo / UNION+AGG 待ち）**+ Stage 1a RBO 7 パス + Stage 1b RBO 17 パス・25 物理・54 式**ルールです（全件一覧と旧名からの統合対応は[ルール監査](../optimizer_rule_audit.md)を参照）。第 2 部の個別章（`part2-rules/`）は統合・撤去前の設計・解説資料を含みます（`batch_nested_loop{,_outer}.md`・`sort_external_merge.md` および `3-C.7` で統合/撤去された旧登録章は retired / 解説資料として保持）。
+進捗サマリ: 全 186 ファイル（基礎編 7、第 2 部 177、管理文書 2。2026-12-23 Phase 3 `3-C.7` — `opt/unified-v3@a7f3dbab` 照合）の原稿を保持。現行コードの登録数は **15 論理 CBO**（うち 2 本は Wave D 単一 Memo / UNION+AGG 待ち）**+ Stage 1a RBO 7 パス + Stage 1b RBO 17 パス・25 物理・54 式**ルールです（全件一覧と旧名からの統合対応は[ルール監査](../optimizer_rule_audit.md)を参照）。第 2 部の個別章（`part2-rules/`）は統合・撤去前の設計・解説資料を含みます（`batch_nested_loop{,_outer}.md`・`sort_external_merge.md` および `3-C.7` で統合/撤去された旧登録章は retired / 解説資料として保持）。
 2026-09-20 に全原稿の日本語を再点検し、敬体の統一、重複の削除、直訳調・冗長表現の修正を実施した。内容とコード引用のレビュー状況は、以下の表にある各章の状態で管理する。
 
 ## 第1部 基礎編(`part1-foundations/`)
@@ -64,7 +64,7 @@
 | `outer_join_associativity` | A 結合順序 | retired（`3-C.7` 撤去、CD-C `join_enumeration` に包含） |
 | `semi_join_inner_join_reorder` | A 結合順序 | retired（`3-C.7` 撤去、CD-C `join_enumeration` に包含） |
 | `semi_join_commutativity` | A 結合順序 | retired（`3-C.7` 撤去、CD-C `join_enumeration` に包含） |
-| `cte_inline_consumer` | J CTE（`3-C.4` 追加、Wave D 待ち） | 未執筆 |
+| `cte_inline_consumer` | J CTE（`3-C.4` 追加） | 未執筆 |
 | `in_list_to_semi_join` | H 結合種別 | draft |
 | `or_to_union` | 現行登録 | draft |
 | `inner_join_to_semijoin_idempotent_aggs` | F 集約 | draft |

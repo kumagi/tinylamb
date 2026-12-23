@@ -233,7 +233,7 @@ stack trace を有効にしておらず、発生箇所・原因を特定でき�
 5. `setop_to_existence_join`
 6. `unique_semi_to_inner`
 7. `full_outer_join_decomposition`
-8. `cte_inline_consumer` *(Wave D 単一 Memo 待ち)*
+8. `cte_inline_consumer`
 
 `plan/cascades_predicate_rules.cpp`（2 本）:
 

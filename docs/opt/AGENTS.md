@@ -70,7 +70,7 @@ C++ コードの実例つきで解説する書籍の原稿を置く場所であ�
   本体ではない。ファイルへのリンクはリポジトリ相対パス
   (`plan/cascades.cpp` など)で書く。
 
-## 4. 解説対象の全体像: 3 層の Rule セット(2026-12-12 作業ツリー照合)
+## 4. 解説対象の全体像: 3 層の Rule セット(2026-12-23 `opt/unified-v3@f98355af` 照合)
 
 tinylamb の最適化は 3 層の独立した Rule セットで構成される
 (`docs/cascades_optimizer.md` 参照)。Rule はグローバル登録ではなく値であり、
@@ -78,9 +78,9 @@ tinylamb の最適化は 3 層の独立した Rule セットで構成される
 
 | 層 | 定義場所 | 本数 | 役割 |
 |---|---|---|---|
-| 式書き換え `ExpressionRuleSet` | `expression/rewrite.cpp` の `ExpressionRuleSet::Default()` | 62 | 定数畳み込み・比較の正規化・ブール恒等式・SARGable 変換などスカラー式の正規化（`predicate_only` 19、`root_only` 3、`allows_param` 8、値文脈 43） |
-| 論理同値 `cascades::RuleSet` | `plan/cascades.cpp` の `RuleSet::Default()` | 21 CBO | Memo へ同値な論理式を追加(探索; うち 3 本は Wave D 単一 Memo 待ち。Stage 1a RBO 7 パス・Stage 1b `LogicalTree` RBO 16 パスは `plan/optimizer.cpp` / `plan/normalize/rbo_passes.cpp`) |
-| 物理 `cascades::ImplementationRuleSet` | `plan/implementation_rules.cpp` の `DefaultImplementationRules()` | 44 | 論理式を物理プランへ実装(コスト評価の対象) |
+| 式書き換え `ExpressionRuleSet` | `expression/rewrite.cpp` の `ExpressionRuleSet::Default()` | 54 | 定数畳み込み・比較の正規化・ブール恒等式・SARGable 変換などスカラー式の正規化（`predicate_only` 21、`root_only` 4、`allows_param` 7、値文脈 33） |
+| 論理同値 `cascades::RuleSet` | `plan/cascades.cpp` の `RuleSet::Default()` | 15 CBO | Memo へ同値な論理式を追加(探索; うち 2 本は Wave D 単一 Memo / UNION+AGG 待ち。Stage 1a RBO 7 パス・Stage 1b `LogicalTree` RBO 17 パスは `plan/optimizer.cpp` / `plan/normalize/rbo_passes.cpp`) |
+| 物理 `cascades::ImplementationRuleSet` | `plan/implementation_rules.cpp` の `DefaultImplementationRules()` | 25 | 論理式を物理プランへ実装(コスト評価の対象) |
 
 第1部で説明すべきインフラ要素:
 
