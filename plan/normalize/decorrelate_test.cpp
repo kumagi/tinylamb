@@ -230,12 +230,12 @@ TEST(DecorrelateTest, NullAwareAntiWrapsCorrelationInIsTrueAndKeepsEmptyKey) {
   cascades::Memo memo = MakeSchemaMemo();
   ASSERT_EQ(DecorrelateTree(tree.root, &memo), 1U);
   EXPECT_SUCCESS(VerifyLogicalTree(tree));
-  EXPECT_EQ(tree.root->expr.operation, LO::kAntiJoin);
-  EXPECT_EQ(tree.root->expr.join_type,
-            static_cast<uint8_t>(JoinKind::kNullAwareAnti));
-  ASSERT_TRUE(tree.root->expr.predicate.has_value());
-  EXPECT_NE((*tree.root->expr.predicate)->ToString().find("IS TRUE"),
-            std::string::npos);
+  // Correlated kNullAwareAnti bypasses TryDecorrelateSelection (5454fd54) and
+  // lowers through naa_via_mark so 3VL NOT IN semantics remain exact.
+  EXPECT_EQ(tree.root->expr.operation, LO::kProjection);
+  ASSERT_EQ(tree.root->kids.size(), 1U);
+  EXPECT_EQ(tree.root->kids[0]->expr.operation, LO::kSelection);
+  EXPECT_FALSE(ContainsOp(*tree.root, LO::kApply));
 
   LogicalTree empty_key{
       .root = MakeApply(MakeScan("o"), MakeScan("r"),
