@@ -27,13 +27,6 @@ bool ReduceOuterJoins(SelectStatement* statement,
 bool EliminateUnusedOuterJoinsForIdempotentResult(SelectStatement* select,
                                                   TransactionContext& ctx);
 
-// Pulls INNER/CROSS joins ahead of preceding LEFT JOINs when the inner join's
-// ON predicate does not reference the LEFT JOIN's null-supplying relation
-// (Lean: UnionAndJoinRewrites.lean
-// outer_join_intervening_inner_to_antijoin_sound).
-bool PullInnerJoinsBeforeLeftJoins(SelectStatement* select,
-                                   TransactionContext& ctx);
-
 // Factors common conjuncts across OR branches, pushes per-table disjunctive
 // envelopes into preserved prefix sources, and synthesizes INT64 / DOUBLE /
 // DATE bounding-hull predicates across disjunctive branches (Lean:

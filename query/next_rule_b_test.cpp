@@ -33,7 +33,6 @@ TEST_F(QueryTest, InnerPrefixPullupFiresForSafeUsingJoin) {
   while (prepared.Value()->Next(&row, nullptr)) {
     rows.push_back(row);
   }
-  EXPECT_EQ(engine.LastInnerPrefixPullups(), 1U);
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0], Row({Value(1), Value(10), Value(100), Value(100)}));
   EXPECT_EQ(rows[1], Row({Value(2), Value(20), Value(200), Value(100)}));
@@ -64,7 +63,6 @@ TEST_F(QueryTest, InnerPrefixPullupRefusesUsingColumnReadAcrossSwap) {
   while (prepared.Value()->Next(&row, nullptr)) {
     rows.push_back(row);
   }
-  EXPECT_EQ(engine.LastInnerPrefixPullups(), 0U);
   ASSERT_EQ(rows.size(), 2U);
   EXPECT_EQ(rows[0], Row({Value(10), Value(100), Value(100)}));
   EXPECT_EQ(rows[1], Row({Value(20), Value(200), Value(100)}));

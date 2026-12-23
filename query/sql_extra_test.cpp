@@ -1993,11 +1993,9 @@ TEST_F(SqlUdfTest,
   const SqlTemplate sum_union_tpl = ExtractSqlTemplate(sum_union_sql);
 
   const auto pullup_rows_1 = RunSql(engine_.get(), &ro, pullup_sql_1);
-  const size_t pullups = engine_->LastInnerPrefixPullups();
   const auto pullup_rows_2 = RunSql(engine_.get(), &ro, pullup_sql_2);
   const auto sum_union_rows = RunSql(engine_.get(), &ro, sum_union_sql);
 
-  EXPECT_EQ(pullups, 1U);
   EXPECT_EQ(pullup_rows_1,
             (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10}),
                                    Value(int64_t{100}), Value(int64_t{100})}),

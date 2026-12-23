@@ -147,9 +147,6 @@ class SqlEngine {
   [[nodiscard]] size_t LastCteRestrictionPushdowns() const {
     return cte_restriction_pushdowns_;
   }
-  [[nodiscard]] size_t LastInnerPrefixPullups() const {
-    return inner_prefix_pullups_;
-  }
 
   static void SetCompliancePrimaryKeyMode(bool enabled);
   [[nodiscard]] static bool CompliancePrimaryKeyMode();
@@ -319,7 +316,6 @@ class SqlEngine {
   bool plan_cache_exact_only_{false};
   size_t fused_sibling_aggregates_{0};
   size_t cte_restriction_pushdowns_{0};
-  size_t inner_prefix_pullups_{0};
   std::chrono::steady_clock::duration eager_execution_duration_{
       std::chrono::steady_clock::duration::zero()};
   int eager_execution_depth_{0};
@@ -376,8 +372,7 @@ class SqlEngine {
                     e.last_parse_input_offset_, e.last_parse_failure_retryable_,
                     e.plan_cache_fingerprint_, e.plan_cache_parameters_,
                     e.plan_cache_source_sql_, e.plan_cache_exact_only_,
-                    e.fused_sibling_aggregates_, e.cte_restriction_pushdowns_,
-                    e.inner_prefix_pullups_);
+                    e.fused_sibling_aggregates_, e.cte_restriction_pushdowns_);
   }
 
   // Saves/restores per-statement metadata across nested Prepare; ORs fold flag.
@@ -387,7 +382,7 @@ class SqlEngine {
                    std::weak_ptr<const Insert>, std::vector<std::string>,
                    std::vector<ValueType>, std::vector<Column>, std::string,
                    std::optional<size_t>, bool, std::string, std::vector<Value>,
-                   std::string_view, bool, size_t, size_t, size_t>;
+                   std::string_view, bool, size_t, size_t>;
     explicit NestedPrepareState(SqlEngine& engine)
         : e_(engine),
           saved_(TieStmtState(engine)),

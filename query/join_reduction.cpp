@@ -691,82 +691,6 @@ bool HavingRejectsNullsOnPaddedSide(const Stmt& st, const vector<Rel>* rels,
   });
 }
 
-bool PullInnerBeforeLeftOne(Stmt* stmt, Txn& ctx, const CteMap& ctes) {
-  if ((stmt == nullptr) || stmt->Sources().size() < 3 || IsSetOp(*stmt) ||
-      HasStar(*stmt)) {
-    return false;
-  }
-  struct Info {
-    Str alias, table;
-    StrSet cols;
-  };
-  auto srcs = stmt->Sources();
-  vector<Info> infos;
-  for (const Src& s : srcs) {
-    if (s.is_lateral || s.unnest || s.sample || s.from_nested_join ||
-        (!IsInner(s.join_type) && s.join_type != JT::kLeft)) {
-      return false;
-    }
-    Info inf{.alias = SourceEffectiveName(s), .table = s.table, .cols = {}};
-    if (inf.alias.empty()) {
-      return false;
-    }
-    auto ci = s.query ? ctes.end() : ctes.find(s.table);
-    const Stmt* sub = s.query            ? s.query.get()
-                      : ci != ctes.end() ? ci->second.get()
-                                         : nullptr;
-    if (sub != nullptr) {
-      if (HasStar(*sub)) {
-        return false;
-      }
-      for (const auto& it : sub->SelectList()) {
-        Str nm = OutName(it);
-        if (nm.empty()) {
-          return false;
-        }
-        inf.cols.insert(Low(nm));
-      }
-    } else if (auto tbl = ctx.GetTable(s.table); tbl.HasValue()) {
-      AddColsLower(tbl.Value()->GetSchema(), &inf.cols);
-    } else {
-      return false;
-    }
-    infos.push_back(std::move(inf));
-  }
-  auto ureads = [](const vector<Str>& cols, const Info& o) {
-    return rg::any_of(cols, [&](auto& c) { return o.cols.contains(Low(c)); });
-  };
-  bool swapped = false;
-  for (bool prog = true; prog;) {
-    prog = false;
-    for (size_t i = 1; i + 1 < srcs.size(); ++i) {
-      const Src& cs = srcs[i + 1];
-      const Info& b = infos[i];
-      if (srcs[i].join_type != JT::kLeft || !IsInner(cs.join_type) ||
-          ureads(cs.using_columns, b) ||
-          ureads(srcs[i].using_columns, infos[i + 1])) {
-        continue;
-      }
-      if (cs.join_condition &&
-          (!DerivedExpressionIsImmutable(cs.join_condition) ||
-           rg::any_of(cs.join_condition->TouchedColumns(), [&](const CN& c) {
-             return c.name == "*" ||
-                    (c.schema.empty() ? b.cols.contains(Low(c.name))
-                                      : QualOk(c.schema, b.alias, b.table));
-           }))) {
-        continue;
-      }
-      std::swap(srcs[i], srcs[i + 1]);
-      std::swap(infos[i], infos[i + 1]);
-      swapped = prog = true;
-    }
-  }
-  if (swapped) {
-    stmt->SetSources(std::move(srcs));
-  }
-  return swapped;
-}
-
 bool PlainUnionHdr(const Stmt& s) {
   return !s.UnionDistinct() && !s.UnionByName() && !s.HasLimit() &&
          s.Offset() == 0 && s.OrderBy().empty() && s.WithQueries().empty();
@@ -1804,28 +1728,6 @@ bool EliminateUnusedOuterJoinsForIdempotentResult(Stmt* select, Txn& ctx) {
   return true;
 }
 
-// Lean: UnionAndJoinRewrites.lean
-// (outer_join_intervening_inner_to_antijoin_sound,
-// inner_prefix_reorder_and_filter_under_left_joins_sound).
-bool PullInnerJoinsBeforeLeftJoins(Stmt* select, Txn& ctx) {
-  if (select == nullptr) {
-    return false;
-  }
-  const auto& ctes = select->WithQueries();
-  bool ch = false;
-  for (const auto& [nm, body] : ctes) {
-    if (body && !select->IsRecursiveWith(nm)) {
-      ch |= PullInnerBeforeLeftOne(body.get(), ctx, ctes);
-    }
-  }
-  for (const Src& s : select->Sources()) {
-    if (s.query && !s.is_lateral) {
-      ch |= PullInnerBeforeLeftOne(s.query.get(), ctx, ctes);
-    }
-  }
-  ch |= PullInnerBeforeLeftOne(select, ctx, ctes);
-  return ch;
-}
 bool FactorAndEnvelopeDisjunctiveWhere(Stmt* select, Txn& ctx) {
   return WalkCte(select, {}, true, true, ctx, FactorAndEnvelopeOne);
 }

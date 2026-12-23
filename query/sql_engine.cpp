@@ -1230,14 +1230,14 @@ StatusOr<QueryResult> ExecutePreparedQuery(
     string_view trace_sql, string* last_error,
     optional<StatementType>* last_type, vector<string>* names,
     vector<VT>* types, vector<Column>* cols, size_t* fused, size_t* cte_push,
-    size_t* inner_pull, PrepareFn&& prepare_fn) {
+    PrepareFn&& prepare_fn) {
   static const bool kTraceFuzzSql =
       pl::GetEnv("TINYLAMB_FUZZ_TRACE_SQL") != nullptr;
   if (kTraceFuzzSql) {
     std::cerr << "[fuzz-sql] " << trace_sql << "\n" << std::flush;
   }
   ++tls_sql_execution_count;
-  *fused = *cte_push = *inner_pull = 0;
+  *fused = *cte_push = 0;
   const auto started = NowIf(PipelineExecutor::ThreadRuntimeProfiling());
   try {
     StatusOr<Executor> prepared = prepare_fn();
@@ -2260,8 +2260,7 @@ StatusOr<QueryResult> SqlEngine::Execute(TxnCtx& ctx, string_view sql) {
   return ExecutePreparedQuery(
       sql, &last_error_, &last_statement_type_, &result_column_names_,
       &result_column_types_, &result_columns_, &fused_sibling_aggregates_,
-      &cte_restriction_pushdowns_, &inner_prefix_pullups_,
-      [&]() { return Prepare(ctx, sql); });
+      &cte_restriction_pushdowns_, [&]() { return Prepare(ctx, sql); });
 }
 
 namespace {
@@ -2787,8 +2786,7 @@ StatusOr<QueryResult> SqlEngine::ExecuteParameterized(
   return ExecutePreparedQuery(
       sql_with_dollar_params, &last_error_, &last_statement_type_,
       &result_column_names_, &result_column_types_, &result_columns_,
-      &fused_sibling_aggregates_, &cte_restriction_pushdowns_,
-      &inner_prefix_pullups_, [&]() {
+      &fused_sibling_aggregates_, &cte_restriction_pushdowns_, [&]() {
         return PrepareParameterized(ctx, sql_with_dollar_params, parameters);
       });
 }
@@ -5414,7 +5412,6 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
   last_dml_returning_insert_.reset();
   fused_sibling_aggregates_ = 0;
   cte_restriction_pushdowns_ = 0;
-  inner_prefix_pullups_ = 0;
   if (begin_timer) {
     ctx.txn_.BeginStatementTimer();
   }
@@ -9116,11 +9113,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   if ((f & SF::kHasGroupBy) != 0U) {
     structural |= CanonicalizeSelectAliasGroupBy(&sel, ctx);
     structural |= PruneRedundantGroupByKeys(&sel);
-  }
-  if (has_all(f, SF::kHasMultiSource | SF::kHasOuterJoin) &&
-      PullInnerJoinsBeforeLeftJoins(&sel, ctx)) {
-    ++inner_prefix_pullups_;
-    structural = true;
   }
   if (has_all(f, SF::kHasMultiSource | SF::kHasUnion)) {
     vol |= RewriteDistributeJoinOverUnionAll(&sel, ctx);
