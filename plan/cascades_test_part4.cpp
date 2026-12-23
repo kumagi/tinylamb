@@ -4239,6 +4239,142 @@ TEST(CascadesTest, ExtendedStatsAndMultiWayLpBoundAndFactorJoin) {
       {.l1 = 100.0, .l2 = 20.0, .linf = 10.0, .exact_upper = true},
   };
   EXPECT_FALSE(stats::ComputeExactLpUpperBound(sampled_2).has_value());
+
+  // Generalized Holder DP over p in {1, 2, 4, inf}:
+  // K=3 with (2, 4, 4): 1/2 + 1/4 + 1/4 = 1.
+  const std::vector<stats::JoinKeyNorms> h3 = {
+      {.l1 = 1000.0, .l2 = 10.0, .linf = 10.0, .exact_upper = true, .l4 = 5.0},
+      {.l1 = 1000.0, .l2 = 50.0, .linf = 50.0, .exact_upper = true, .l4 = 4.0},
+      {.l1 = 1000.0, .l2 = 50.0, .linf = 50.0, .exact_upper = true, .l4 = 4.0},
+  };
+  const auto b3 = stats::ComputeExactLpUpperBound(h3);
+  ASSERT_TRUE(b3.has_value());
+  EXPECT_GE(*b3, 160.0);
+  EXPECT_LE(*b3, 160.001);
+
+  // K=4 with (4, 4, 4, 4): 4 * (1/4) = 1.
+  const std::vector<stats::JoinKeyNorms> h4(4, {.l1 = 1000.0,
+                                                .l2 = 100.0,
+                                                .linf = 100.0,
+                                                .exact_upper = true,
+                                                .l4 = 3.0});
+  const auto b4 = stats::ComputeExactLpUpperBound(h4);
+  ASSERT_TRUE(b4.has_value());
+  EXPECT_GE(*b4, 81.0);
+  EXPECT_LE(*b4, 81.001);
+
+  // linf_exact_upper alone (without full exact_upper) yields sound L1 * Linf.
+  const std::vector<stats::JoinKeyNorms> linf_only = {
+      {.l1 = 50.0,
+       .l2 = 0.0,
+       .linf = 2.0,
+       .exact_upper = false,
+       .l4 = 0.0,
+       .linf_exact_upper = true},
+      {.l1 = 40.0,
+       .l2 = 0.0,
+       .linf = 3.0,
+       .exact_upper = false,
+       .l4 = 0.0,
+       .linf_exact_upper = true},
+  };
+  const auto bl = stats::ComputeExactLpUpperBound(linf_only);
+  ASSERT_TRUE(bl.has_value());
+  EXPECT_GE(*bl, 80.0);
+  EXPECT_LE(*bl, 80.001);
+}
+
+TEST(CascadesTest, LpBoundQueryCyclicTriangleBagSoundAndPrivateKey) {
+  // Unique triangle R(a,b), S(b,c), T(a,c) of size n=100 -> AGM n^1.5 = 1000.
+  stats::LpBoundQuery tri;
+  tri.num_vars = 3;
+  tri.num_rels = 3;
+  tri.rel_l1 = {100.0, 100.0, 100.0};
+  tri.rel_key_masks = {0b011U, 0b110U, 0b101U};
+  tri.constraints = {
+      {0, 0b011U, 0, 1.0}, {1, 0b110U, 0, 1.0}, {2, 0b101U, 0, 1.0}};
+  const auto tri_b = stats::ComputeLpBoundQueryUpperBound(tri);
+  ASSERT_TRUE(tri_b.has_value());
+  EXPECT_GE(*tri_b, 1000.0);
+  EXPECT_LE(*tri_b, 1001.0);
+
+  // Bag triangle with linf(pair)=2 -> sqrt(100^3 * 2^3) = 2000*sqrt(2) ~=
+  // 2828.43.
+  stats::LpBoundQuery bag2 = tri;
+  bag2.constraints = {
+      {0, 0b011U, 0, 2.0}, {1, 0b110U, 0, 2.0}, {2, 0b101U, 0, 2.0}};
+  const auto bag2_b = stats::ComputeLpBoundQueryUpperBound(bag2);
+  ASSERT_TRUE(bag2_b.has_value());
+  EXPECT_GE(*bag2_b, 2828.4);
+  EXPECT_LE(*bag2_b, 2830.0);
+
+  // Bag-semantics triangle with n duplicate copies of (1,1): bound MUST >= n^3.
+  stats::LpBoundQuery bag_tri;
+  bag_tri.num_vars = 3;
+  bag_tri.num_rels = 3;
+  bag_tri.rel_l1 = {10.0, 10.0, 10.0};
+  bag_tri.rel_key_masks = {0b011U, 0b110U, 0b101U};
+  const auto bag_b = stats::ComputeLpBoundQueryUpperBound(bag_tri);
+  ASSERT_TRUE(bag_b.has_value());
+  EXPECT_GE(*bag_b, 1000.0);
+
+  // Extra private key var: R(a,b,x) has n copies of (1,1,x_i) (so (a,b,x) is
+  // unique, linf(a,b,x)=1, but linf(a,b)=n!). S(b,c) & T(a,c) have n copies of
+  // (1, c_i) unique. True join size = n^2. Bound MUST be >= n^2 (NOT n^1.5!).
+  stats::LpBoundQuery priv;
+  priv.num_vars = 4;
+  priv.num_rels = 3;
+  priv.rel_l1 = {100.0, 100.0, 100.0};
+  priv.rel_key_masks = {0b1011U, 0b0110U, 0b0101U};
+  priv.constraints = {
+      {0, 0b1011U, 0, 1.0}, {1, 0b0110U, 0, 1.0}, {2, 0b0101U, 0, 1.0}};
+  const auto priv_b = stats::ComputeLpBoundQueryUpperBound(priv);
+  ASSERT_TRUE(priv_b.has_value());
+  EXPECT_GE(*priv_b, 10000.0);
+
+  // 4-cycle C4: R(a,b), S(b,c), T(c,d), U(d,a), all unique of size 100 -> n^2.
+  stats::LpBoundQuery c4;
+  c4.num_vars = 4;
+  c4.num_rels = 4;
+  c4.rel_l1 = {100.0, 100.0, 100.0, 100.0};
+  c4.rel_key_masks = {0b0011U, 0b0110U, 0b1100U, 0b1001U};
+  c4.constraints = {{0, 0b0011U, 0, 1.0},
+                    {1, 0b0110U, 0, 1.0},
+                    {2, 0b1100U, 0, 1.0},
+                    {3, 0b1001U, 0, 1.0}};
+  const auto c4_b = stats::ComputeLpBoundQueryUpperBound(c4);
+  ASSERT_TRUE(c4_b.has_value());
+  EXPECT_GE(*c4_b, 10000.0);
+  EXPECT_LE(*c4_b, 10010.0);
+
+  // Cross-joined relation multiplies bound by its l1.
+  stats::LpBoundQuery cross = tri;
+  cross.num_rels = 4;
+  cross.rel_l1[3] = 7.0;
+  cross.rel_key_masks[3] = 0;
+  const auto cross_b = stats::ComputeLpBoundQueryUpperBound(cross);
+  ASSERT_TRUE(cross_b.has_value());
+  EXPECT_GE(*cross_b, 7000.0);
+  EXPECT_LE(*cross_b, 7007.0);
+
+  // Shannon LP beats AGM on triangle with small L_2 degree norm on a single
+  // key: R(a,b), S(b,c), T(a,c) all l1=100, unique, plus linf(R|a)=1,
+  // l2(S|b)=10, linf(T|a,c)=1 -> R ⋈ S <= 100*linf(R|b)=10000, while Shannon LP
+  // uses h(a)+h(b|a) and l2/linf to get <= 1000 (here R|a unique gives 100).
+  stats::LpBoundQuery tight_tri = tri;
+  tight_tri.constraints.push_back({0, 0b001U, 0, 1.0});
+  tight_tri.constraints.push_back({1, 0b010U, 0, 1.0});
+  const auto tt_b = stats::ComputeLpBoundQueryUpperBound(tight_tri);
+  ASSERT_TRUE(tt_b.has_value());
+  EXPECT_GE(*tt_b, 100.0);
+  EXPECT_LE(*tt_b, 100.1);
+
+  // Zero-row relation yields 0.0.
+  stats::LpBoundQuery empty = tri;
+  empty.rel_l1[1] = 0.0;
+  const auto eb = stats::ComputeLpBoundQueryUpperBound(empty);
+  ASSERT_TRUE(eb.has_value());
+  EXPECT_DOUBLE_EQ(*eb, 0.0);
 }
 
 TEST(CascadesTest, CeFeedbackCacheScopesByLayoutGenerationAndBoundsLru) {
