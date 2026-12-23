@@ -25,6 +25,7 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/case_expression.hpp"
+#include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -4329,6 +4330,331 @@ bool WindowTargetSafeToDrop(const Memo& m, const NE& t) {
           (bound_ok(call.frame_start) && bound_ok(call.frame_end)));
 }
 
+std::shared_ptr<WindowFunctionCallExpression> CloneWindowCallWithPartBy(
+    const WindowFunctionCallExpression& w, std::vector<Expr> part_by) {
+  auto cloned = std::make_shared<WindowFunctionCallExpression>();
+  cloned->function = w.function;
+  cloned->args = w.args;
+  cloned->where_filter = w.where_filter;
+  cloned->distinct = w.distinct;
+  cloned->inner_order_by = w.inner_order_by;
+  cloned->inner_limit = w.inner_limit;
+  cloned->partition_by = std::move(part_by);
+  cloned->order_by = w.order_by;
+  cloned->frame_unit = w.frame_unit;
+  cloned->frame_start = w.frame_start;
+  cloned->frame_end = w.frame_end;
+  cloned->has_frame = w.has_frame;
+  cloned->exclusion = w.exclusion;
+  cloned->respect_nulls = w.respect_nulls;
+  cloned->ignore_nulls = w.ignore_nulls;
+  return cloned;
+}
+
+bool FrameIncludesOnlyCurrentRowOnSingleton(
+    const WindowFunctionCallExpression& call) {
+  if (!call.has_frame) {
+    return true;
+  }
+  if (call.exclusion != WindowFrameExclusion::kNone) {
+    return false;
+  }
+  const bool start_ok = rd::OneOf(call.frame_start.type,
+                                  WindowFrameBoundType::kUnboundedPreceding,
+                                  WindowFrameBoundType::kCurrentRow);
+  const bool end_ok =
+      rd::OneOf(call.frame_end.type, WindowFrameBoundType::kCurrentRow,
+                WindowFrameBoundType::kUnboundedFollowing);
+  return start_ok && end_ok;
+}
+
+struct LagLeadScalarType {
+  VT vt{VT::kNull};
+  bool is_unsigned{false};
+  bool is_bool{false};
+  bool is_float32{false};
+  uint8_t int_bits{64};
+  uint8_t collation{0};
+  DeclaredNumericKind numeric_kind{DeclaredNumericKind::kNone};
+  uint8_t numeric_precision{0};
+  uint8_t numeric_scale{0};
+  Str cast_type_name;
+
+  bool operator==(const LagLeadScalarType& o) const {
+    return vt == o.vt && is_unsigned == o.is_unsigned && is_bool == o.is_bool &&
+           is_float32 == o.is_float32 && int_bits == o.int_bits &&
+           collation == o.collation && numeric_kind == o.numeric_kind &&
+           numeric_precision == o.numeric_precision &&
+           numeric_scale == o.numeric_scale;
+  }
+};
+
+std::optional<LagLeadScalarType> ResolveLagLeadScalarType(
+    const Memo& m, const LogicalNode& child, const Expr& e) {
+  if (!e || HasExplicitCollation(e.get())) {
+    return std::nullopt;
+  }
+  const auto scalar_vt_ok = [](VT vt) {
+    return rd::OneOf(vt, VT::kInt64, VT::kDouble, VT::kNumeric, VT::kVarChar,
+                     VT::kBytes, VT::kDate, VT::kTimestamp, VT::kDatetime,
+                     VT::kTime, VT::kInterval);
+  };
+  if (rd::IsCol(e)) {
+    Col c = rd::ColOf(e);
+    if (c.schema.empty() && child.relations.size() == 1) {
+      c.schema = child.relations[0];
+    }
+    const Column* meta = rd::LookupMemoCol(m, c);
+    if (meta == nullptr || !scalar_vt_ok(meta->Type()) || meta->IsBool() ||
+        meta->IsVector() || meta->GetCollation() != 0) {
+      return std::nullopt;
+    }
+    const Str cast_name = meta->CastTargetTypeName();
+    if (cast_name.empty()) {
+      return std::nullopt;
+    }
+    return LagLeadScalarType{
+        .vt = meta->Type(),
+        .is_unsigned = meta->Type() == VT::kInt64 && meta->IsUnsigned(),
+        .is_bool = meta->Type() == VT::kInt64 && meta->IsBool(),
+        .is_float32 = meta->Type() == VT::kDouble && meta->IsFloat32(),
+        .int_bits =
+            meta->Type() == VT::kInt64 ? meta->IntegerBits() : uint8_t{64},
+        .collation = meta->GetCollation(),
+        .numeric_kind = meta->Type() == VT::kNumeric
+                            ? meta->GetDeclaredNumericKind()
+                            : DeclaredNumericKind::kNone,
+        .numeric_precision = meta->Type() == VT::kNumeric
+                                 ? meta->NumericPrecision()
+                                 : uint8_t{0},
+        .numeric_scale =
+            meta->Type() == VT::kNumeric ? meta->NumericScale() : uint8_t{0},
+        .cast_type_name = cast_name,
+    };
+  }
+  if (rd::IsConst(e) && !ContainsParameterSlot(e)) {
+    const Value& v = rd::ValOf(e);
+    if (v.IsNull() || !scalar_vt_ok(v.type) || v.Collation() != 0) {
+      return std::nullopt;
+    }
+    Str cast_name;
+    DeclaredNumericKind nk = DeclaredNumericKind::kNone;
+    uint8_t nscale = 0;
+    switch (v.type) {
+      case VT::kInt64:
+        cast_name = v.IsUnsigned() ? "UINT64" : "INT64";
+        break;
+      case VT::kDouble:
+        cast_name = "FLOAT64";
+        break;
+      case VT::kNumeric:
+        nk = DeclaredNumericKind::kNumeric;
+        nscale = v.AsNumeric().Scale();
+        cast_name = "NUMERIC";
+        break;
+      case VT::kVarChar:
+        cast_name = "STRING";
+        break;
+      case VT::kBytes:
+        cast_name = "BYTES";
+        break;
+      case VT::kDate:
+        cast_name = "DATE";
+        break;
+      case VT::kTimestamp:
+        cast_name = "TIMESTAMP";
+        break;
+      case VT::kDatetime:
+        cast_name = "DATETIME";
+        break;
+      case VT::kTime:
+        cast_name = "TIME";
+        break;
+      case VT::kInterval:
+        cast_name = "INTERVAL";
+        break;
+      default:
+        return std::nullopt;
+    }
+    return LagLeadScalarType{
+        .vt = v.type,
+        .is_unsigned = v.IsUnsigned(),
+        .collation = v.Collation(),
+        .numeric_kind = nk,
+        .numeric_scale = nscale,
+        .cast_type_name = std::move(cast_name),
+    };
+  }
+  return std::nullopt;
+}
+
+// Folds a window function whose PARTITION BY covers a proven NOT-NULL binary
+// candidate key of child (every partition has exact size 1).
+std::optional<Expr> TryFoldSingletonPartitionWindow(
+    const Memo& m, const LogicalNode& child, const LP& lp,
+    const WindowFunctionCallExpression& call) {
+  if (call.partition_by.empty() || !HasAnyKey(lp) || call.where_filter ||
+      !call.inner_order_by.empty() || call.inner_limit || call.ignore_nulls ||
+      call.distinct) {
+    return std::nullopt;
+  }
+  StrSet part_cols;
+  for (const Expr& p : call.partition_by) {
+    if (const auto ps = ResolveStrictKeyCol(m, child, p)) {
+      part_cols.insert(*ps);
+    }
+  }
+  if (part_cols.empty() ||
+      !lp.IsUniqueOn(part_cols, /*null_rejecting=*/false)) {
+    return std::nullopt;
+  }
+  const auto expr_safe = [&](const Expr& e) {
+    return !e || rd::SafePlannerExpression(m, e);
+  };
+  if (!rg::all_of(call.args, expr_safe) ||
+      !rg::all_of(call.partition_by, expr_safe) ||
+      !rg::all_of(call.order_by,
+                  [&](const auto& o) { return expr_safe(o.expression); })) {
+    return std::nullopt;
+  }
+  const Str fn = AsciiToUpper(call.function);
+  if (rd::OneOf(SV(fn), "ROW_NUMBER", "RANK", "DENSE_RANK")) {
+    if (call.has_frame || (fn != "ROW_NUMBER" && call.order_by.empty())) {
+      return std::nullopt;
+    }
+    return ConstantValueExp(Value(int64_t{1}));
+  }
+  if (rd::OneOf(SV(fn), "LAG", "LEAD")) {
+    if (call.has_frame || call.order_by.empty() || call.args.empty() ||
+        call.args.size() > 3) {
+      return std::nullopt;
+    }
+    size_t off = 1;
+    if (call.args.size() >= 2) {
+      const auto parsed = TryNonNegInt64Const(call.args[1]);
+      if (!parsed.has_value()) {
+        return std::nullopt;
+      }
+      off = *parsed;
+    }
+    if (off == 0) {
+      return call.args[0];
+    }
+    const auto arg0_ty = ResolveLagLeadScalarType(m, child, call.args[0]);
+    if (!arg0_ty.has_value()) {
+      return std::nullopt;
+    }
+    if (call.args.size() < 3 ||
+        (rd::IsConst(call.args[2]) && !ContainsParameterSlot(call.args[2]) &&
+         rd::ValOf(call.args[2]).IsNull())) {
+      return std::make_shared<CastExpression>(ConstantValueExp(Value()),
+                                              arg0_ty->cast_type_name);
+    }
+    const auto arg2_ty = ResolveLagLeadScalarType(m, child, call.args[2]);
+    if (!arg2_ty.has_value() || *arg2_ty != *arg0_ty) {
+      return std::nullopt;
+    }
+    return call.args[2];
+  }
+  if (!FrameIncludesOnlyCurrentRowOnSingleton(call)) {
+    return std::nullopt;
+  }
+  if (fn == "COUNT") {
+    if (call.args.empty() ||
+        (call.args.size() == 1 && call.args[0] && rd::IsCol(call.args[0]) &&
+         rd::ColOf(call.args[0]).name == "*")) {
+      return ConstantValueExp(Value(int64_t{1}));
+    }
+    if (call.args.size() != 1 || !call.args[0]) {
+      return std::nullopt;
+    }
+    if (rd::IsCol(call.args[0])) {
+      Col c = rd::ColOf(call.args[0]);
+      if (c.schema.empty() && child.relations.size() == 1) {
+        c.schema = child.relations[0];
+      }
+      if (lp.IsNotNull(c.ToString())) {
+        return ConstantValueExp(Value(int64_t{1}));
+      }
+    }
+    return CaseExpressionExp({{UnaryExpressionExp(call.args[0], UO::kIsNull),
+                               ConstantValueExp(Value(int64_t{0}))}},
+                             ConstantValueExp(Value(int64_t{1})));
+  }
+  if (call.args.size() != 1 || !call.args[0]) {
+    return std::nullopt;
+  }
+  if (rd::OneOf(SV(fn), "MIN", "MAX", "ANY_VALUE", "FIRST_VALUE",
+                "LAST_VALUE")) {
+    return call.args[0];
+  }
+  if (fn == "SUM" && rd::IsCol(call.args[0])) {
+    Col c = rd::ColOf(call.args[0]);
+    if (c.schema.empty() && child.relations.size() == 1) {
+      c.schema = child.relations[0];
+    }
+    const Column* meta = rd::LookupMemoCol(m, c);
+    if (meta != nullptr &&
+        ((meta->Type() == VT::kInt64 && meta->IntegerBits() == 64 &&
+          !meta->IsBool()) ||
+         (meta->Type() == VT::kDouble && !meta->IsFloat32()) ||
+         (meta->Type() == VT::kNumeric &&
+          meta->GetDeclaredNumericKind() !=
+              DeclaredNumericKind::kBigNumeric))) {
+      return call.args[0];
+    }
+  }
+  return std::nullopt;
+}
+
+Str WindowPartitionOrderKey(const WindowFunctionCallExpression& call) {
+  Str key = IntegerToString(call.partition_by.size()) + ':';
+  for (const Expr& p : call.partition_by) {
+    const Str text = rd::ExprText(p);
+    key += IntegerToString(text.size()) + '/' + text + ';';
+  }
+  key += IntegerToString(call.order_by.size()) + ':';
+  for (const auto& t : call.order_by) {
+    const Str text = rd::ExprText(t.expression);
+    key += IntegerToString(text.size()) + '/' + text;
+    key += t.ascending ? "/a1/n" : "/a0/n";
+    key += !t.nulls_first ? "d;" : (*t.nulls_first ? "1;" : "0;");
+  }
+  return key;
+}
+
+size_t WindowSortPrefixOverlap(const WindowFunctionCallExpression& call,
+                               const LE& sort_le) {
+  if (sort_le.target_list.size() != sort_le.sort_ascending.size()) {
+    return 0;
+  }
+  size_t matched = 0;
+  const size_t np = call.partition_by.size();
+  for (size_t i = 0; i < np && matched < sort_le.target_list.size(); ++i) {
+    if (!sort_le.target_list[matched].expression ||
+        sort_le.target_list[matched].expression->ToString() !=
+            rd::ExprText(call.partition_by[i])) {
+      return matched;
+    }
+    ++matched;
+  }
+  for (size_t j = 0;
+       j < call.order_by.size() && matched < sort_le.target_list.size(); ++j) {
+    const auto& wt = call.order_by[j];
+    if (!wt.expression || !sort_le.target_list[matched].expression ||
+        wt.expression->ToString() !=
+            sort_le.target_list[matched].expression->ToString() ||
+        wt.ascending != sort_le.sort_ascending[matched] ||
+        wt.nulls_first.value_or(wt.ascending) !=
+            rd::NullsAt(sort_le.sort_nulls_first, matched)
+                .value_or(sort_le.sort_ascending[matched])) {
+      return matched;
+    }
+    ++matched;
+  }
+  return matched;
+}
+
 size_t SimplifyWindowsRec(const Memo& m,
                           PropCache& props,  // NOLINT(misc-no-recursion)
                           NodePtr& node) {
@@ -4343,6 +4669,151 @@ size_t SimplifyWindowsRec(const Memo& m,
     return rw;
   }
 
+  // logical_window_topk: Selection(rn <= K) over kWindow attaches ranking_limit
+  // for Cascades cost estimation, and pushes TopN(K) beneath unpartitioned
+  // ROW_NUMBER windows so IndexScan can early-stop.
+  if (node->expr.operation == LO::kSelection && rd::HasPred(node->expr) &&
+      node->kids[0]->expr.operation == LO::kWindow &&
+      node->kids[0]->kids.size() == 1 &&
+      !node->kids[0]->expr.target_list.empty()) {
+    LogicalNode& win_node = *node->kids[0];
+    std::optional<size_t> best_cap;
+    const WindowFunctionCallExpression* best_call = nullptr;
+    for (const Expr& conj : SplitConjuncts(*node->expr.predicate)) {
+      if (conj && conj->Type() == TT::kBinaryExp) {
+        const auto& bin = conj->AsBinaryExpression();
+        const bool flipped = rd::IsConst(bin.Left()) && rd::IsCol(bin.Right());
+        const bool normal =
+            !flipped && rd::IsCol(bin.Left()) && rd::IsConst(bin.Right());
+        if (flipped || normal) {
+          const Expr& lit = flipped ? bin.Left() : bin.Right();
+          const Col& col = rd::ColOf(flipped ? bin.Right() : bin.Left());
+          const BO bop = bin.Op();
+          const bool strict =
+              bop == (flipped ? BO::kGreaterThan : BO::kLessThan);
+          const bool cmp_ok =
+              strict || bop == BO::kEquals ||
+              bop == (flipped ? BO::kGreaterThanEquals : BO::kLessThanEquals);
+          if (cmp_ok && !ContainsParameterSlot(lit) && col.schema.empty() &&
+              !col.name.empty()) {
+            const Value& v = rd::ValOf(lit);
+            if (!v.IsNull() && v.type == VT::kInt64 && !v.IsUnsigned()) {
+              const int64_t bound = v.value.int_value;
+              const size_t cap = bound <= 0 ? 0U
+                                            : static_cast<size_t>(bound) -
+                                                  static_cast<size_t>(strict);
+              for (const NE& wt : win_node.expr.target_list) {
+                if (!wt.expression ||
+                    wt.expression->Type() != TT::kWindowFunctionExp ||
+                    !IdentifierEquals(wt.name, col.name)) {
+                  continue;
+                }
+                const auto& call =
+                    wt.expression->AsWindowFunctionCallExpression();
+                const Str fn = AsciiToUpper(call.function);
+                if (!rd::OneOf(SV(fn), "ROW_NUMBER", "RANK", "DENSE_RANK") ||
+                    (fn != "ROW_NUMBER" && call.order_by.empty()) ||
+                    call.where_filter != nullptr || call.distinct ||
+                    call.ignore_nulls) {
+                  continue;
+                }
+                const Str expected_key = WindowPartitionOrderKey(call);
+                const bool all_compat =
+                    rg::all_of(win_node.expr.target_list, [&](const NE& other) {
+                      if (!other.expression ||
+                          other.expression->Type() != TT::kWindowFunctionExp) {
+                        return false;
+                      }
+                      const auto& oc =
+                          other.expression->AsWindowFunctionCallExpression();
+                      if (WindowPartitionOrderKey(oc) != expected_key) {
+                        return false;
+                      }
+                      const Str ofn = AsciiToUpper(oc.function);
+                      if (rd::OneOf(SV(ofn), "ROW_NUMBER", "RANK",
+                                    "DENSE_RANK")) {
+                        return (ofn == "ROW_NUMBER" || !oc.order_by.empty()) &&
+                               oc.where_filter == nullptr && !oc.distinct &&
+                               !oc.ignore_nulls;
+                      }
+                      return WindowStableUnderTrunc(oc);
+                    });
+                if (all_compat && (!best_cap || cap < *best_cap)) {
+                  best_cap = cap;
+                  best_call = &call;
+                }
+              }
+            }
+          }
+        }
+      }
+      // Preserve error short-circuit order: stop scanning later conjuncts if
+      // this conjunct may throw.
+      if (!rd::SafePlannerExpression(m, conj)) {
+        break;
+      }
+    }
+    if (best_cap.has_value() && best_call != nullptr) {
+      if (!win_node.expr.ranking_limit.has_value() ||
+          *best_cap < *win_node.expr.ranking_limit) {
+        win_node.expr.ranking_limit = *best_cap;
+        win_node.is_base_group = false;
+        ++rw;
+        props.Invalidate();
+      }
+      // Unpartitioned ordered ROW_NUMBER() <= K: push TopN(K) below kWindow so
+      // Cascades can choose an ordered IndexScan early stop.
+      const Str fn = AsciiToUpper(best_call->function);
+      if (fn == "ROW_NUMBER" && *best_cap >= 1 &&
+          best_call->partition_by.empty() && !best_call->order_by.empty() &&
+          (win_node.rbo_flags & kRboWindowPrefixPushed) == 0 &&
+          !win_node.tag_hint.starts_with("window-prefix-window:") &&
+          !SubtreeHasWindow(*win_node.kids[0]) &&
+          rg::all_of(win_node.expr.target_list, [&](const NE& t) {
+            if (!t.expression ||
+                t.expression->Type() != TT::kWindowFunctionExp) {
+              return false;
+            }
+            const auto& oc = t.expression->AsWindowFunctionCallExpression();
+            return !oc.where_filter &&
+                   oc.exclusion == WindowFrameExclusion::kNone &&
+                   oc.inner_order_by.empty() && !oc.inner_limit &&
+                   WindowStableUnderTrunc(oc) && WindowTargetSafeToDrop(m, t);
+          })) {
+        TVec topn_keys;
+        std::vector<bool> asc;
+        std::vector<std::optional<bool>> nf;
+        topn_keys.reserve(best_call->order_by.size());
+        asc.reserve(best_call->order_by.size());
+        nf.reserve(best_call->order_by.size());
+        for (const auto& ot : best_call->order_by) {
+          topn_keys.emplace_back("", ot.expression);
+          asc.push_back(ot.ascending);
+          nf.push_back(ot.nulls_first);
+        }
+        LE topn_le{.operation = LO::kTopN,
+                   .target_list = std::move(topn_keys),
+                   .sort_ascending = std::move(asc),
+                   .sort_nulls_first = std::move(nf),
+                   .limit_count = *best_cap,
+                   .limit_offset = 0};
+        NodePtr tn = MakeUnaryLogicalNode(std::move(topn_le),
+                                          std::move(win_node.kids[0]),
+                                          "window-topk-push:");
+        tn->branch_local =
+            tn->branch_local || node->branch_local || win_node.branch_local;
+        win_node.kids[0] = std::move(tn);
+        win_node.tag_hint = "window-prefix-window:";
+        win_node.rbo_flags |= kRboWindowPrefixPushed;
+        win_node.is_base_group = false;
+        ++rw;
+        props.Invalidate();
+      }
+    }
+    return rw;
+  }
+
+  // window_partition_normalize & singleton_partition_fold &
   // no_op_window_elimination (kWindow)
   if (node->expr.operation == LO::kWindow) {
     if (node->expr.target_list.empty()) {
@@ -4352,6 +4823,149 @@ size_t SimplifyWindowsRec(const Memo& m,
       PropagateFlags(*node, bl, sb);
       props.Invalidate();
       return rw + 1;
+    }
+
+    // 1. Fold 1-row partitions only when ALL targets in kWindow fold cleanly
+    //    (so no_op_window_elimination immediately replaces kWindow with
+    //    kProjection, never leaving a mixed scalar+window kWindow node).
+    {
+      const LP& lp = props.Get(*node->kids[0]);
+      bool all_foldable = !node->expr.target_list.empty();
+      size_t folded_win_count = 0;
+      std::vector<Expr> folded_exprs;
+      folded_exprs.reserve(node->expr.target_list.size());
+      for (const NE& t : node->expr.target_list) {
+        if (!t.expression) {
+          all_foldable = false;
+          break;
+        }
+        if (t.expression->Type() != TT::kWindowFunctionExp) {
+          if (rd::TreeContainsWindowCall(t.expression)) {
+            all_foldable = false;
+            break;
+          }
+          folded_exprs.push_back(t.expression);
+          continue;
+        }
+        if (t.name.empty()) {
+          all_foldable = false;
+          break;
+        }
+        auto folded = TryFoldSingletonPartitionWindow(
+            m, *node->kids[0], lp,
+            t.expression->AsWindowFunctionCallExpression());
+        if (!folded) {
+          all_foldable = false;
+          break;
+        }
+        ++folded_win_count;
+        folded_exprs.push_back(std::move(*folded));
+      }
+      const bool can_elim_noop =
+          NodeOutputColumns(m, *node->kids[0]).has_value() ||
+          rd::OneOf(node->expr.output_schema.ColumnCount(), size_t{0},
+                    node->expr.target_list.size());
+      const bool did_fold_all =
+          all_foldable && folded_win_count > 0 && can_elim_noop;
+      bool wchanged = false;
+      if (did_fold_all) {
+        for (size_t i = 0; i < node->expr.target_list.size(); ++i) {
+          node->expr.target_list[i].expression = std::move(folded_exprs[i]);
+        }
+        wchanged = true;
+      }
+      // 2. Normalize PARTITION BY (strip constants/dedup/FD) when kWindow
+      // stays.
+      for (NE& t : node->expr.target_list) {
+        if (did_fold_all || !t.expression ||
+            t.expression->Type() != TT::kWindowFunctionExp) {
+          continue;
+        }
+        const auto& call = t.expression->AsWindowFunctionCallExpression();
+        if (call.partition_by.empty()) {
+          continue;
+        }
+        // Strip constant literals/columns and duplicates from PARTITION BY.
+        std::vector<Expr> norm_pb;
+        StrSet seen_pb;
+        bool pb_changed = false;
+        for (const Expr& p : call.partition_by) {
+          if (!p) {
+            pb_changed = true;
+            continue;
+          }
+          if (rd::IsConst(p) && !ContainsParameterSlot(p)) {
+            pb_changed = true;
+            continue;
+          }
+          if (const auto ps = ResolveStrictKeyCol(m, *node->kids[0], p);
+              ps && lp.IsConstant(*ps)) {
+            pb_changed = true;
+            continue;
+          }
+          if (!ContainsVolatileCall(p) &&
+              !seen_pb.insert(rd::ExprText(p)).second) {
+            pb_changed = true;
+            continue;
+          }
+          norm_pb.push_back(p);
+        }
+        // Drop FD-determined columns from PARTITION BY via Determines().
+        for (size_t idx = norm_pb.size(); idx > 0 && norm_pb.size() >= 2;
+             --idx) {
+          const size_t i = idx - 1;
+          const auto pi = ResolveStrictKeyCol(m, *node->kids[0], norm_pb[i]);
+          if (!pi) {
+            continue;
+          }
+          StrSet det;
+          for (size_t j = 0; j < norm_pb.size(); ++j) {
+            if (j == i) {
+              continue;
+            }
+            if (const auto pj =
+                    ResolveStrictKeyCol(m, *node->kids[0], norm_pb[j]);
+                pj && lp.IsNotNull(*pj)) {
+              det.insert(*pj);
+            }
+          }
+          if (!det.empty() && lp.Determines(det, {*pi})) {
+            norm_pb.erase(norm_pb.begin() + static_cast<std::ptrdiff_t>(i));
+            pb_changed = true;
+          }
+        }
+        if (pb_changed) {
+          t.expression = CloneWindowCallWithPartBy(call, std::move(norm_pb));
+          wchanged = true;
+        }
+      }
+      if (wchanged) {
+        // Keep node->expr.partition_by synced when all remaining window calls
+        // share one partition_by list.
+        std::optional<std::vector<Expr>> shared_pb;
+        bool all_win_same = true;
+        for (const NE& t : node->expr.target_list) {
+          if (!t.expression || t.expression->Type() != TT::kWindowFunctionExp) {
+            all_win_same = false;
+            break;
+          }
+          const auto& pb =
+              t.expression->AsWindowFunctionCallExpression().partition_by;
+          if (!shared_pb) {
+            shared_pb = pb;
+          } else if (!rg::equal(*shared_pb, pb, {}, rd::ExprText,
+                                rd::ExprText)) {
+            all_win_same = false;
+            break;
+          }
+        }
+        if (all_win_same && shared_pb) {
+          node->expr.partition_by = std::move(*shared_pb);
+        }
+        node->is_base_group = false;
+        ++rw;
+        props.Invalidate();
+      }
     }
     if (rg::none_of(node->expr.target_list, [](const NE& t) {
           return t.expression && rd::TreeContainsWindowCall(t.expression);
@@ -4448,9 +5062,108 @@ size_t SimplifyWindowsRec(const Memo& m,
     return rw;
   }
 
-  // no_op_window_elimination (kProjection over unused safe kWindow)
+  // no_op_window_elimination (kProjection over unused safe kWindow) &
+  // window_min_sort_schedule (Projection -> Sort/TopN -> W2 -> W1: swap
+  // independent W1/W2 when W1 aligns better with the enclosing Sort/TopN).
   if (node->expr.operation == LO::kProjection &&
       !node->expr.target_list.empty()) {
+    const bool has_star = rg::any_of(node->expr.target_list, [](const NE& t) {
+      return t.expression &&
+             rg::any_of(t.expression->TouchedColumns(),
+                        [](const Col& c) { return c.name == "*"; });
+    });
+    if (!has_star && node->expr.output_schema.ColumnCount() == 0 &&
+        rd::OneOf(node->kids[0]->expr.operation, LO::kSort, LO::kTopN) &&
+        node->kids[0]->expr.output_schema.ColumnCount() == 0 &&
+        node->kids[0]->kids.size() == 1 &&
+        node->kids[0]->kids[0]->expr.operation == LO::kWindow &&
+        node->kids[0]->kids[0]->kids.size() == 1 &&
+        node->kids[0]->kids[0]->kids[0]->expr.operation == LO::kWindow &&
+        node->kids[0]->kids[0]->kids[0]->kids.size() == 1) {
+      LogicalNode& srt = *node->kids[0];
+      NodePtr& w_outer = srt.kids[0];
+      NodePtr& w_inner = w_outer->kids[0];
+      const auto single_win_call =
+          [](const LE& wle) -> const WindowFunctionCallExpression* {
+        if (wle.target_list.empty() || !wle.target_list[0].expression ||
+            wle.target_list[0].expression->Type() != TT::kWindowFunctionExp) {
+          return nullptr;
+        }
+        const auto& c0 =
+            wle.target_list[0].expression->AsWindowFunctionCallExpression();
+        const Str k0 = WindowPartitionOrderKey(c0);
+        for (const NE& t : wle.target_list) {
+          if (!t.expression || t.expression->Type() != TT::kWindowFunctionExp ||
+              WindowPartitionOrderKey(
+                  t.expression->AsWindowFunctionCallExpression()) != k0) {
+            return nullptr;
+          }
+        }
+        return &c0;
+      };
+      const auto* co = single_win_call(w_outer->expr);
+      const auto* ci = single_win_call(w_inner->expr);
+      if (co != nullptr && ci != nullptr &&
+          !w_outer->expr.ranking_limit.has_value() &&
+          !w_inner->expr.ranking_limit.has_value() &&
+          !w_outer->sample_barrier && !w_inner->sample_barrier) {
+        bool names_and_safe_ok = true;
+        StrSet inner_outs;
+        StrSet outer_outs;
+        for (const NE& t : w_inner->expr.target_list) {
+          if (t.name.empty() || !WindowTargetSafeToDrop(m, t)) {
+            names_and_safe_ok = false;
+            break;
+          }
+          inner_outs.insert(AsciiToLower(t.name));
+        }
+        for (const NE& t : w_outer->expr.target_list) {
+          if (!names_and_safe_ok || t.name.empty() ||
+              !WindowTargetSafeToDrop(m, t)) {
+            names_and_safe_ok = false;
+            break;
+          }
+          const Str low = AsciiToLower(t.name);
+          if (inner_outs.contains(low)) {
+            names_and_safe_ok = false;
+            break;
+          }
+          outer_outs.insert(low);
+        }
+        const auto touches_any = [](const TVec& targets, const StrSet& names) {
+          return rg::any_of(targets, [&](const NE& t) {
+            return t.expression &&
+                   rg::any_of(t.expression->TouchedColumns(),
+                              [&](const Col& c) {
+                                return c.name == "*" ||
+                                       names.contains(AsciiToLower(c.name));
+                              });
+          });
+        };
+        if (names_and_safe_ok &&
+            !touches_any(w_outer->expr.target_list, inner_outs) &&
+            !touches_any(w_inner->expr.target_list, outer_outs) &&
+            WindowSortPrefixOverlap(*ci, srt.expr) >
+                WindowSortPrefixOverlap(*co, srt.expr)) {
+          NodePtr base = std::move(w_inner->kids[0]);
+          NodePtr old_inner = std::move(w_inner);
+          NodePtr old_outer = std::move(w_outer);
+          const bool bl = old_outer->branch_local || old_inner->branch_local;
+          old_outer->kids[0] = std::move(base);
+          old_outer->expr.output_schema = Schema{};
+          old_outer->branch_local = bl;
+          old_outer->is_base_group = false;
+          old_inner->kids[0] = std::move(old_outer);
+          old_inner->expr.output_schema = Schema{};
+          old_inner->branch_local = bl;
+          old_inner->is_base_group = false;
+          srt.kids[0] = std::move(old_inner);
+          srt.is_base_group = false;
+          props.Invalidate();
+          ++rw;
+        }
+      }
+    }
     while (node->kids[0]->expr.operation == LO::kWindow &&
            node->kids[0]->kids.size() == 1) {
       const LE& win = node->kids[0]->expr;
