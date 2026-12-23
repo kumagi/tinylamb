@@ -55,7 +55,12 @@
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "index/index_schema.hpp"
+#include "plan/full_scan_plan.hpp"
+#include "plan/product_plan.hpp"
+#include "plan/projection_plan.hpp"
 #include "plan/recursive_cte_plan.hpp"
+#include "plan/set_operation_plan.hpp"
+#include "plan/values_plan.hpp"
 #include "query/sql_engine.hpp"
 #include "type/collation.hpp"
 #include "type/row.hpp"
@@ -3772,6 +3777,510 @@ TEST(PipelineP3bTest,
   EXPECT_EQ(tuple_1t, ref_rows);
   EXPECT_EQ(tuple_4t, ref_rows);
   EXPECT_EQ(tight_4t, ref_rows);
+}
+
+TEST(PipelineP3bTest, ParachuteFkInnerJoinPrunesReopensAndInvalidatesOnDml) {
+  const std::string prefix = "p3b_parachute_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] {
+    if (db != nullptr) db->DeleteAll();
+  });
+  auto run_exec = [](Database& d, const std::string& sql) {
+    SqlEngine eng(d);
+    TransactionContext txn = d.BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res, eng.Execute(txn, sql));
+    ASSERT_EQ(res.GetStatus(), Status::kSuccess) << eng.LastError();
+    if (sql.starts_with("INSERT") || sql.starts_with("UPDATE") ||
+        sql.starts_with("DELETE")) {
+      (void)res.AffectedRows();
+    } else {
+      (void)res.Collect();
+    }
+    ASSERT_EQ(res.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSERT_EQ(txn.PreCommit(), Status::kSuccess);
+  };
+  auto run_query = [](Database& d, const std::string& sql,
+                      std::vector<Row>* rows_out, std::string* explain_out) {
+    SqlEngine eng(d);
+    TransactionContext ro = d.BeginReadOnlyContext();
+    if (explain_out != nullptr) {
+      explain_out->clear();
+      ASSIGN_OR_ASSERT_FAIL(QueryResult, er,
+                            eng.Execute(ro, "EXPLAIN ANALYZE " + sql));
+      for (const Row& line : er.Collect()) {
+        *explain_out += std::string(line[0].value.varchar_value) + "\n";
+      }
+      ASSERT_EQ(er.GetStatus(), Status::kSuccess) << eng.LastError();
+    }
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res, eng.Execute(ro, sql));
+    *rows_out = res.Collect();
+    ASSERT_EQ(res.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  };
+  auto parse_parachute_rows_skipped =
+      [](const std::string& explain) -> int64_t {
+    const std::string key = "Parachute(";
+    const size_t p = explain.find(key);
+    if (p == std::string::npos) return -1;
+    const std::string rkey = "rows_skipped=";
+    const size_t rp = explain.find(rkey, p);
+    if (rp == std::string::npos) return -1;
+    return std::stoll(explain.substr(rp + rkey.size()));
+  };
+  auto compact_in_order = [](Database& d,
+                             const std::vector<std::string>& tables) {
+    for (const std::string& tbl : tables) {
+      TransactionContext cctx = d.BeginContext();
+      ASSERT_EQ(d.CompactTableToTlcs(cctx, tbl, /*write_checkpoint=*/false,
+                                     /*refresh_statistics=*/false),
+                Status::kSuccess)
+          << tbl;
+      ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+    }
+    ASSERT_EQ(d.WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus(),
+              Status::kSuccess);
+  };
+
+  run_exec(*db,
+           "CREATE TABLE pf_d1 (id INT64 PRIMARY KEY, r1 INT64 NOT NULL, "
+           "v1 INT64 NOT NULL);");
+  run_exec(*db,
+           "CREATE TABLE pf_d2 (id INT64 PRIMARY KEY, r2 INT64 NOT NULL, "
+           "v2 INT64 NOT NULL);");
+  run_exec(*db,
+           "CREATE TABLE pf_fact (id INT64 PRIMARY KEY, "
+           "d1_id INT64 NOT NULL REFERENCES pf_d1(id), "
+           "d2_id INT64 NOT NULL REFERENCES pf_d2(id), "
+           "amt INT64 NOT NULL);");
+  constexpr int kDim = 40;
+  constexpr int kFact = 1600;
+  {
+    std::string sql = "INSERT INTO pf_d1 VALUES ";
+    for (int i = 0; i < kDim; ++i) {
+      if (i > 0) sql += ", ";
+      sql += "(" + std::to_string(i) + "," + std::to_string(i % 20) + "," +
+             std::to_string((i % 17) + 1) + ")";
+    }
+    run_exec(*db, sql + ";");
+  }
+  {
+    std::string sql = "INSERT INTO pf_d2 VALUES ";
+    for (int i = 0; i < kDim; ++i) {
+      if (i > 0) sql += ", ";
+      sql += "(" + std::to_string(i) + "," + std::to_string(i % 20) + "," +
+             std::to_string((i % 23) + 1) + ")";
+    }
+    run_exec(*db, sql + ";");
+  }
+  for (int base = 0; base < kFact; base += 400) {
+    std::string sql = "INSERT INTO pf_fact VALUES ";
+    for (int i = 0; i < 400; ++i) {
+      const int id = base + i;
+      if (i > 0) sql += ", ";
+      sql += "(" + std::to_string(id) + "," + std::to_string((id * 7) % kDim) +
+             "," + std::to_string((id * 11 + id / 20) % kDim) + "," +
+             std::to_string((id % 97) + 1) + ")";
+    }
+    run_exec(*db, sql + ";");
+  }
+  const std::string query =
+      "SELECT COUNT(*), SUM(f.amt + d1.v1 + d2.v2) "
+      "FROM pf_fact f JOIN pf_d1 d1 ON f.d1_id = d1.id "
+      "JOIN pf_d2 d2 ON f.d2_id = d2.id "
+      "WHERE d1.r1 = 0 AND d2.r2 = 0;";
+  const std::string empty_query =
+      "SELECT COUNT(*) FROM pf_fact f JOIN pf_d1 d1 ON f.d1_id = d1.id "
+      "WHERE d1.r1 = 999;";
+
+  std::vector<Row> ref_rows;
+  run_exec(*db, "ANALYZE TABLE pf_d1;");
+  run_exec(*db, "ANALYZE TABLE pf_d2;");
+  run_exec(*db, "ANALYZE TABLE pf_fact;");
+  run_query(*db, query, &ref_rows, nullptr);
+  ASSERT_EQ(ref_rows.size(), 1U);
+  ASSERT_GT(ref_rows[0][0].value.int_value, 0);
+  compact_in_order(*db, {"pf_d1", "pf_d2", "pf_fact"});
+  std::vector<Row> pruned_rows;
+  std::string explain;
+  run_query(*db, query, &pruned_rows, &explain);
+  EXPECT_EQ(pruned_rows, ref_rows);
+  EXPECT_GT(parse_parachute_rows_skipped(explain), 0) << explain;
+
+  std::vector<Row> empty_rows;
+  std::string empty_explain;
+  run_query(*db, empty_query, &empty_rows, &empty_explain);
+  ASSERT_EQ(empty_rows.size(), 1U);
+  EXPECT_EQ(empty_rows[0][0].value.int_value, 0);
+  EXPECT_TRUE(empty_explain.find("EmptyBuildShortCircuit") !=
+                  std::string::npos ||
+              parse_parachute_rows_skipped(empty_explain) == kFact)
+      << empty_explain;
+
+  db.reset();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db2,
+                        Database::Create(prefix));
+  db = std::move(db2);
+  std::vector<Row> reopen_rows;
+  std::string reopen_explain;
+  run_query(*db, query, &reopen_rows, &reopen_explain);
+  EXPECT_EQ(reopen_rows, ref_rows);
+  EXPECT_GT(parse_parachute_rows_skipped(reopen_explain), 0) << reopen_explain;
+
+  run_exec(*db, "INSERT INTO pf_fact VALUES (9999, 0, 0, 100);");
+  std::vector<Row> after_child_ins;
+  std::string child_ins_explain;
+  run_query(*db, query, &after_child_ins, &child_ins_explain);
+  EXPECT_EQ(after_child_ins[0][0].value.int_value,
+            ref_rows[0][0].value.int_value + 1);
+  EXPECT_EQ(parse_parachute_rows_skipped(child_ins_explain), -1)
+      << child_ins_explain;
+
+  compact_in_order(*db, {"pf_fact"});
+  std::vector<Row> recompacted_rows;
+  std::string recompacted_explain;
+  run_query(*db, query, &recompacted_rows, &recompacted_explain);
+  EXPECT_EQ(recompacted_rows, after_child_ins);
+  EXPECT_GT(parse_parachute_rows_skipped(recompacted_explain), 0)
+      << recompacted_explain;
+
+  run_exec(*db, "UPDATE pf_d1 SET r1 = 0 WHERE id = 14;");
+  std::vector<Row> after_parent_upd;
+  std::string parent_upd_explain;
+  run_query(*db, query, &after_parent_upd, &parent_upd_explain);
+  EXPECT_GT(after_parent_upd[0][0].value.int_value,
+            after_child_ins[0][0].value.int_value);
+  EXPECT_EQ(parse_parachute_rows_skipped(parent_upd_explain), 1520)
+      << parent_upd_explain;
+
+  run_exec(*db, "UPDATE pf_d2 SET r2 = 0 WHERE id = 1;");
+  std::vector<Row> after_both_upd;
+  std::string both_upd_explain;
+  run_query(*db, query, &after_both_upd, &both_upd_explain);
+  EXPECT_GE(after_both_upd[0][0].value.int_value,
+            after_parent_upd[0][0].value.int_value);
+  EXPECT_EQ(parse_parachute_rows_skipped(both_upd_explain), -1)
+      << both_upd_explain;
+}
+
+TEST(PipelineP3bTest, ParachuteSkipsOuterAntiAndNonEnforcedFk) {
+  const std::string prefix = "p3b_parachute_neg_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] { db->DeleteAll(); });
+  auto run_exec = [&](const std::string& sql) {
+    SqlEngine eng(*db);
+    TransactionContext txn = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res, eng.Execute(txn, sql));
+    ASSERT_EQ(res.GetStatus(), Status::kSuccess) << eng.LastError();
+    if (sql.starts_with("INSERT") || sql.starts_with("UPDATE") ||
+        sql.starts_with("DELETE")) {
+      (void)res.AffectedRows();
+    } else {
+      (void)res.Collect();
+    }
+    ASSERT_EQ(res.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSERT_EQ(txn.PreCommit(), Status::kSuccess);
+  };
+  auto run_query = [&](const std::string& sql, std::vector<Row>* rows_out,
+                       std::string* explain_out) {
+    SqlEngine eng(*db);
+    TransactionContext ro = db->BeginReadOnlyContext();
+    explain_out->clear();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, er,
+                          eng.Execute(ro, "EXPLAIN ANALYZE " + sql));
+    for (const Row& line : er.Collect()) {
+      *explain_out += std::string(line[0].value.varchar_value) + "\n";
+    }
+    ASSERT_EQ(er.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, res, eng.Execute(ro, sql));
+    *rows_out = res.Collect();
+    ASSERT_EQ(res.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSERT_EQ(ro.PreCommit(), Status::kSuccess);
+  };
+
+  run_exec("CREATE TABLE p (id INT64 PRIMARY KEY, r1 INT64 NOT NULL);");
+  run_exec(
+      "CREATE TABLE c_fk (id INT64 PRIMARY KEY, "
+      "p_id INT64 NOT NULL REFERENCES p(id), amt INT64 NOT NULL);");
+  run_exec(
+      "CREATE TABLE c_nf (id INT64 PRIMARY KEY, "
+      "p_id INT64 NOT NULL, amt INT64 NOT NULL);");
+  for (int i = 0; i < 20; ++i) {
+    run_exec("INSERT INTO p VALUES (" + std::to_string(i) + "," +
+             std::to_string(i % 10) + ");");
+  }
+  {
+    std::string fk_sql = "INSERT INTO c_fk VALUES ";
+    std::string nf_sql = "INSERT INTO c_nf VALUES ";
+    for (int i = 0; i < 200; ++i) {
+      if (i > 0) {
+        fk_sql += ", ";
+        nf_sql += ", ";
+      }
+      const std::string tup = "(" + std::to_string(i) + "," +
+                              std::to_string(i % 20) + "," +
+                              std::to_string(i + 1) + ")";
+      fk_sql += tup;
+      nf_sql += tup;
+    }
+    run_exec(fk_sql + ";");
+    run_exec(nf_sql + ";");
+  }
+  for (const std::string& tbl : {"p", "c_fk", "c_nf"}) {
+    TransactionContext cctx = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(cctx, tbl, /*write_checkpoint=*/false,
+                                     /*refresh_statistics=*/false),
+              Status::kSuccess);
+    ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+  }
+
+  std::vector<Row> left_rows;
+  std::string left_explain;
+  run_query(
+      "SELECT COUNT(*) FROM c_fk LEFT OUTER JOIN p "
+      "ON c_fk.p_id = p.id AND p.r1 = 0;",
+      &left_rows, &left_explain);
+  std::vector<Row> anti_rows;
+  std::string anti_explain;
+  run_query(
+      "SELECT COUNT(*) FROM c_fk WHERE NOT EXISTS "
+      "(SELECT 1 FROM p WHERE p.id = c_fk.p_id AND p.r1 = 0);",
+      &anti_rows, &anti_explain);
+  std::vector<Row> nf_rows;
+  std::string nf_explain;
+  run_query(
+      "SELECT COUNT(*) FROM c_nf JOIN p ON c_nf.p_id = p.id WHERE p.r1 = 0;",
+      &nf_rows, &nf_explain);
+
+  EXPECT_EQ(left_rows[0][0].value.int_value, 200);
+  EXPECT_EQ(left_explain.find("Parachute("), std::string::npos) << left_explain;
+  EXPECT_EQ(anti_rows[0][0].value.int_value, 180);
+  EXPECT_EQ(anti_explain.find("Parachute("), std::string::npos) << anti_explain;
+  EXPECT_EQ(nf_rows[0][0].value.int_value, 20);
+  EXPECT_EQ(nf_explain.find("Parachute("), std::string::npos) << nf_explain;
+}
+
+TEST(PipelineP3bTest, ParachuteTlcsPinFastPathPrunesBlocksAndRows) {
+  const std::string prefix = "p3b_parachute_pin_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] {
+    if (db != nullptr) db->DeleteAll();
+  });
+  {
+    SqlEngine eng(*db);
+    TransactionContext txn = db->BeginContext();
+    ASSERT_EQ(
+        eng.Execute(txn, "CREATE TABLE pin_p (id INT64 PRIMARY KEY, r1 INT64);")
+            .GetStatus(),
+        Status::kSuccess);
+    ASSERT_EQ(eng.Execute(txn,
+                          "CREATE TABLE pin_c (id INT64 PRIMARY KEY, "
+                          "p_id INT64 REFERENCES pin_p(id), amt INT64);")
+                  .GetStatus(),
+              Status::kSuccess);
+    std::string p_sql = "INSERT INTO pin_p VALUES ";
+    for (int i = 0; i < 40; ++i) {
+      if (i > 0) p_sql += ", ";
+      p_sql += "(" + std::to_string(i) + "," + std::to_string(i % 20) + ")";
+    }
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, p_ins, eng.Execute(txn, p_sql + ";"));
+    ASSERT_EQ(p_ins.AffectedRows(), 40) << eng.LastError();
+    ASSERT_EQ(p_ins.GetStatus(), Status::kSuccess) << eng.LastError();
+    std::string c_sql = "INSERT INTO pin_c VALUES ";
+    for (int i = 0; i < 800; ++i) {
+      if (i > 0) c_sql += ", ";
+      c_sql += "(" + std::to_string(i) + "," + std::to_string((i * 7) % 40) +
+               "," + std::to_string(i) + ")";
+    }
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, c_ins, eng.Execute(txn, c_sql + ";"));
+    ASSERT_EQ(c_ins.AffectedRows(), 800) << eng.LastError();
+    ASSERT_EQ(c_ins.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSERT_EQ(txn.PreCommit(), Status::kSuccess);
+  }
+  for (const std::string& tbl : {"pin_p", "pin_c"}) {
+    TransactionContext cctx = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(cctx, tbl, /*write_checkpoint=*/false,
+                                     /*refresh_statistics=*/false),
+              Status::kSuccess);
+    ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_EQ(db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus(),
+            Status::kSuccess);
+  db.reset();
+  const ScopedEnvVar tiny_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db2,
+                        Database::Create(prefix));
+  db = std::move(db2);
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, parent_tbl, db->GetTable(ro, "pin_p"));
+  ASSIGN_OR_ASSERT_FAIL(Table, child_tbl, db->GetTable(ro, "pin_c"));
+  auto backing = child_tbl.GetBackingTlcsStore();
+  ASSERT_NE(backing, nullptr);
+  ASSERT_TRUE(backing->IsPaged());
+  auto run_pin_scan = [&](int64_t r1_target, size_t* seen_out,
+                          std::string* explain_out) {
+    ParallelTableScanSource scan(&child_tbl, child_tbl.GetSchema());
+    scan.SetCapturePositions(false);
+    scan.AddParachuteFilterSpec(ParallelTableScanSource::ParachuteScanSpec{
+        .child_fk_col = 1,
+        .parent_table = &parent_tbl,
+        .parent_first_pid = parent_tbl.FirstPageId(),
+        .parent_pk_col = 0,
+        .parent_attr_col = 1,
+        .fk_is_unsigned = false,
+        .pk_is_unsigned = false,
+        .attr_is_unsigned = false,
+        .predicates = {ParachutePredicate{.kind = ParachutePredKind::kCompare,
+                                          .op = BinaryOperation::kEquals,
+                                          .value = r1_target,
+                                          .is_unsigned = false}},
+    });
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    auto counter = std::make_shared<RuntimeFactCounter>();
+    scan.SetRuntimeFactCounter(counter);
+    ASSERT_EQ(scan.OpenParallel(&ctx, 1), Status::kSuccess);
+    EXPECT_GT(counter->rf_attach_count.load(std::memory_order_acquire), 0U);
+    TileArena arena(nullptr);
+    TileView tile;
+    *seen_out = 0;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, got,
+                            scan.NextTileParallel(&ctx, 0, arena, &tile, 1024));
+      if (!got) break;
+      const auto& ids = tile.Col(0);
+      const auto* id_vals = static_cast<const int64_t*>(ids.data);
+      for (uint32_t i = 0; i < tile.Size(); ++i) {
+        const uint32_t phys = tile.MapRow(i);
+        const int64_t id = id_vals[phys];
+        EXPECT_EQ(((id * 7) % 40) % 20, r1_target);
+        ++(*seen_out);
+      }
+    }
+    std::ostringstream exp;
+    scan.DumpExplain(exp, 0);
+    *explain_out = exp.str();
+  };
+  size_t seen = 0;
+  std::string explain;
+  run_pin_scan(0, &seen, &explain);
+  size_t empty_seen = 0;
+  std::string empty_explain;
+  run_pin_scan(999, &empty_seen, &empty_explain);
+  EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+
+  EXPECT_EQ(seen, 40U);
+  EXPECT_NE(explain.find("tlcs_pin=true"), std::string::npos) << explain;
+  EXPECT_NE(explain.find("rows_skipped=760"), std::string::npos) << explain;
+  EXPECT_EQ(empty_seen, 0U);
+  EXPECT_NE(empty_explain.find("tlcs_pin=true"), std::string::npos)
+      << empty_explain;
+  EXPECT_NE(empty_explain.find("blocks_skipped="), std::string::npos)
+      << empty_explain;
+  EXPECT_NE(empty_explain.find("rows_skipped=800"), std::string::npos)
+      << empty_explain;
+  EXPECT_EQ(empty_explain.find("blocks_skipped=0,"), std::string::npos)
+      << empty_explain;
+}
+
+TEST(PipelineP3bTest, ParachuteRejectsIncompleteUnionAllParentOrigin) {
+  const std::string prefix = "p3b_parachute_union_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] { db->DeleteAll(); });
+  {
+    SqlEngine eng(*db);
+    TransactionContext txn = db->BeginContext();
+    ASSERT_EQ(
+        eng.Execute(txn, "CREATE TABLE u_p (id INT64 PRIMARY KEY, r1 INT64);")
+            .GetStatus(),
+        Status::kSuccess);
+    ASSERT_EQ(eng.Execute(txn,
+                          "CREATE TABLE u_f (id INT64 PRIMARY KEY, "
+                          "p_id INT64 REFERENCES u_p(id), amt INT64);")
+                  .GetStatus(),
+              Status::kSuccess);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, ip,
+        eng.Execute(txn, "INSERT INTO u_p VALUES (0, 0), (1, 1);"));
+    ASSERT_EQ(ip.AffectedRows(), 2) << eng.LastError();
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, ifact,
+        eng.Execute(txn, "INSERT INTO u_f VALUES (0, 0, 10), (1, 1, 20);"));
+    ASSERT_EQ(ifact.AffectedRows(), 2) << eng.LastError();
+    ASSERT_EQ(txn.PreCommit(), Status::kSuccess);
+  }
+  for (const std::string& tbl : {"u_p", "u_f"}) {
+    TransactionContext cctx = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(cctx, tbl, /*write_checkpoint=*/false,
+                                     /*refresh_statistics=*/false),
+              Status::kSuccess);
+    ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, p_tbl, db->GetTable(ro, "u_p"));
+  ASSIGN_OR_ASSERT_FAIL(Table, f_tbl, db->GetTable(ro, "u_f"));
+  Plan p_scan = std::make_shared<FullScanPlan>(
+      p_tbl, TableStatistics(p_tbl.GetSchema()),
+      std::vector<IntegerPeekCompare>{
+          IntegerPeekCompare{1, BinaryOperation::kEquals, 0}});
+  Plan p_val = std::make_shared<ValuesPlan>(
+      p_tbl.GetSchema(), std::vector<Row>{Row({Value(1), Value(0)})});
+  Plan u_plan = std::make_shared<SetOperationPlan>(
+      std::vector<Plan>{p_scan, p_val}, SetOperationKind::kUnionAll);
+  Plan f_scan =
+      std::make_shared<FullScanPlan>(f_tbl, TableStatistics(f_tbl.GetSchema()));
+  Plan join = std::make_shared<ProductPlan>(
+      f_scan, std::vector<ColumnName>{ColumnName("u_f", "p_id")}, u_plan,
+      std::vector<ColumnName>{ColumnName("u_p", "id")});
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(join, ro, opts));
+  DataChunk chunk;
+  std::vector<int64_t> seen_ids;
+  while (exec->NextBatch(&chunk, 64) > 0) {
+    for (size_t r = 0; r < chunk.Size(); ++r) {
+      seen_ids.push_back(chunk.RowAt(r)[0].value.int_value);
+    }
+  }
+  std::ostringstream exp;
+  exec->Dump(exp, 0);
+  EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+
+  std::ranges::sort(seen_ids);
+  EXPECT_EQ(seen_ids, (std::vector<int64_t>{0, 1}));
+  EXPECT_EQ(exp.str().find("Parachute("), std::string::npos) << exp.str();
+
+  Plan p_const = std::make_shared<ProjectionPlan>(
+      std::make_shared<FullScanPlan>(p_tbl, TableStatistics(p_tbl.GetSchema())),
+      std::vector<NamedExpression>{
+          NamedExpression("id", ConstantValueExp(Value(1))),
+          NamedExpression("r1", ConstantValueExp(Value(0)))});
+  Plan u_const_plan = std::make_shared<SetOperationPlan>(
+      std::vector<Plan>{p_scan, p_const}, SetOperationKind::kUnionAll);
+  Plan join_const = std::make_shared<ProductPlan>(
+      f_scan, std::vector<ColumnName>{ColumnName("u_f", "p_id")}, u_const_plan,
+      std::vector<ColumnName>{ColumnName("u_p", "id")});
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, exec_const,
+      PipelineLowering::LowerToExecutor(join_const, ro, opts));
+  std::vector<int64_t> seen_const_ids;
+  while (exec_const->NextBatch(&chunk, 64) > 0) {
+    for (size_t r = 0; r < chunk.Size(); ++r) {
+      seen_const_ids.push_back(chunk.RowAt(r)[0].value.int_value);
+    }
+  }
+  std::ostringstream exp_const;
+  exec_const->Dump(exp_const, 0);
+
+  std::ranges::sort(seen_const_ids);
+  EXPECT_EQ(seen_const_ids, (std::vector<int64_t>{0, 1, 1}));
+  EXPECT_EQ(exp_const.str().find("Parachute("), std::string::npos)
+      << exp_const.str();
 }
 
 }  // namespace

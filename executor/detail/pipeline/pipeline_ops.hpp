@@ -32,6 +32,7 @@
 #include "table/full_scan_iterator.hpp"
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
+#include "table/parachute.hpp"
 #include "table/table.hpp"
 #include "table/tlcs_file.hpp"
 #include "type/row.hpp"
@@ -386,6 +387,32 @@ class ParallelTableScanSource final : public PipelineSource {
     top_k_fence_type_ = type;
     if (top_k_fence_ != nullptr) NoteRuntimeFilterAttached();
   }
+  struct ParachuteScanSpec {
+    slot_t child_fk_col{0};
+    const Table* parent_table{nullptr};
+    page_id_t parent_first_pid{0};
+    slot_t parent_pk_col{0};
+    slot_t parent_attr_col{0};
+    bool fk_is_unsigned{false};
+    bool pk_is_unsigned{false};
+    bool attr_is_unsigned{false};
+    std::vector<ParachutePredicate> predicates;
+  };
+  void AddParachuteFilterSpec(ParachuteScanSpec spec);
+  [[nodiscard]] const std::vector<IntegerPeekCompare>& PeekCompares()
+      const noexcept {
+    return peek_compares_;
+  }
+  [[nodiscard]] const std::vector<Expression>& RowFilterConjuncts()
+      const noexcept {
+    return row_filter_conjuncts_;
+  }
+  [[nodiscard]] const Schema& OutputSchema() const noexcept {
+    return output_schema_;
+  }
+  [[nodiscard]] slot_t OutputToTableSlot(size_t output_col) const noexcept {
+    return TableColumnSlot(output_col);
+  }
   [[nodiscard]] const Table* TablePtr() const noexcept { return table_; }
   [[nodiscard]] const std::optional<std::vector<slot_t>>& ProjectionSlots()
       const noexcept {
@@ -448,6 +475,7 @@ class ParallelTableScanSource final : public PipelineSource {
     size_t pending_typed_count{0};
     bool pending_typed_project{false};
     TlcsFile::MmapReadContext tlcs_read_ctx;
+    uint32_t tlcs_block_idx{0};
     uint32_t tlcs_block_next{0};
     uint32_t tlcs_block_end{0};
     uint32_t tlcs_row_cursor{0};
@@ -455,6 +483,8 @@ class ParallelTableScanSource final : public PipelineSource {
     bool has_tlcs_block{false};
     bool tlcs_started{false};
     std::vector<std::shared_ptr<TlcsFile::BufferPin>> tlcs_pins;
+    std::vector<uint32_t> parachute_sel;
+    std::vector<uint32_t> parachute_intersect;
     bool eof{false};
   };
 
@@ -515,8 +545,17 @@ class ParallelTableScanSource final : public PipelineSource {
   [[nodiscard]] std::optional<size_t> NextLSTableBlockForWorker(
       WorkerState* w, size_t total_blocks) const noexcept;
   enum class BlockState { kReady, kEnd, kUnsafe };
-  [[nodiscard]] BlockState EnsureLSTableBlock(
-      WorkerState* w, const Transaction* check_pages) const;
+  [[nodiscard]] BlockState EnsureLSTableBlock(WorkerState* w,
+                                              const Transaction* check_pages,
+                                              bool use_parachute = false) const;
+  void ClearActiveParachuteState() noexcept;
+  [[nodiscard]] Status PrepareParachute(Transaction& txn);
+  [[nodiscard]] bool ParachuteParentsStillVisible(
+      const Transaction& txn) const noexcept;
+  [[nodiscard]] bool ParachuteRejectsBlock(uint32_t block_idx) const noexcept;
+  [[nodiscard]] bool ValidateParachuteForLSTable() const noexcept;
+  [[nodiscard]] bool ValidateParachuteForTlcs(
+      const TlcsFile& file) const noexcept;
   [[nodiscard]] bool ResolveFilterSlot(slot_t out_col,
                                        slot_t* tcol) const noexcept;
   void AttachFiltersToIterator(Iterator* iter) const;
@@ -629,6 +668,29 @@ class ParallelTableScanSource final : public PipelineSource {
   bool top_k_fence_ascending_{true};
   bool top_k_fence_nulls_first_{true};
   ValueType top_k_fence_type_{ValueType::kNull};
+  struct ActiveParachuteFilter {
+    size_t entry_idx{0};
+    const Table* parent_table{nullptr};
+    page_id_t parent_first_pid{0};
+    uint64_t parent_layout_generation{0};
+    ParachuteCompiledFilter filter;
+  };
+  std::vector<ParachuteScanSpec> parachute_specs_;
+  // Declared before `parachute_index_` / vectors so destruction frees memory
+  // before releasing the kColumnar charge.
+  ProcessMemoryCharge parachute_charge_{MemoryPoolKind::kColumnar};
+  std::shared_ptr<const ParachuteIndex> parachute_index_;
+  std::vector<uint64_t> parachute_block_row_offsets_;
+  std::vector<ActiveParachuteFilter> active_parachute_filters_;
+  std::vector<std::pair<const ParachuteEntry*, const ParachuteCompiledFilter*>>
+      parachute_filter_ptrs_;
+  page_id_t parachute_tlcs_pid_{0};
+  uint64_t parachute_tlcs_gen_{0};
+  uint64_t parachute_total_rows_{0};
+  bool parachute_has_row_codes_{false};
+  bool parachute_active_{false};
+  mutable std::atomic<uint64_t> parachute_blocks_skipped_{0};
+  mutable std::atomic<uint64_t> parachute_rows_skipped_{0};
   bool opened_{false};
   size_t active_workers_{1};
   std::vector<WorkerState> workers_;

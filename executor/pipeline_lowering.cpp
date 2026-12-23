@@ -18,6 +18,7 @@
 #include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
+#include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/constant_executor.hpp"
 #include "executor/detail/cost_model.hpp"
@@ -60,6 +61,7 @@
 #include "expression/scan_access.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/unary_expression.hpp"
+#include "table/parachute.hpp"
 #include "table/table_statistics.hpp"
 #include "type/collation.hpp"
 
@@ -283,6 +285,7 @@ void SetStreamSource(LoweredStream* out, SrcPtr src, Schema schema) {
   out->operators.clear();
   out->schema = std::move(schema);
   out->scan_origin.reset();
+  out->scan_origin_complete = true;
 }
 Status ReturnSource(LoweredStream* out, SrcPtr src, Schema schema) {
   SetStreamSource(out, std::move(src), std::move(schema));
@@ -413,6 +416,280 @@ void AttachJoinDynamicFilter(const LoweredStream& probe_stream,
     }
   }
   SetPrimaryRfBinding(spec, probe_cols.size());
+}
+
+bool FlipParachuteCompareOp(BinaryOperation op, BinaryOperation* out) noexcept {
+  switch (op) {
+    case BinaryOperation::kEquals:
+    case BinaryOperation::kNotEquals:
+      *out = op;
+      return true;
+    case BinaryOperation::kLessThan:
+      *out = BinaryOperation::kGreaterThan;
+      return true;
+    case BinaryOperation::kLessThanEquals:
+      *out = BinaryOperation::kGreaterThanEquals;
+      return true;
+    case BinaryOperation::kGreaterThan:
+      *out = BinaryOperation::kLessThan;
+      return true;
+    case BinaryOperation::kGreaterThanEquals:
+      *out = BinaryOperation::kLessThanEquals;
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool IsParachuteCompareOp(BinaryOperation op) noexcept {
+  BinaryOperation dummy = BinaryOperation::kEquals;
+  return FlipParachuteCompareOp(op, &dummy);
+}
+
+bool HasEnforcedFkEdge(const Table& child_table, slot_t child_fk_col,
+                       const Table& parent_table,
+                       slot_t parent_pk_col) noexcept {
+  const Schema& child_schema = child_table.GetSchema();
+  const Schema& parent_schema = parent_table.GetSchema();
+  if (child_fk_col >= child_schema.ColumnCount() ||
+      parent_pk_col >= parent_schema.ColumnCount() ||
+      child_table.FirstPageId() == parent_table.FirstPageId()) {
+    return false;
+  }
+  const Column& fk_col = child_schema.GetColumn(child_fk_col);
+  const Column& pk_col = parent_schema.GetColumn(parent_pk_col);
+  if (!IsParachuteSupportedType(fk_col.Type()) ||
+      fk_col.Type() != pk_col.Type() || fk_col.IsBool() != pk_col.IsBool() ||
+      fk_col.IsUnsigned() != pk_col.IsUnsigned()) {
+    return false;
+  }
+  const std::string_view parent_name = parent_schema.Name();
+  for (const TableForeignKey& fk : child_table.EnforcedForeignKeys()) {
+    if (!fk.enforced || fk.child_columns.size() != 1 ||
+        fk.parent_columns.size() != 1) {
+      continue;
+    }
+    if (!IdentifierEquals(fk.parent_table, parent_name)) {
+      continue;
+    }
+    if (child_schema.Offset(ColumnName("", fk.child_columns[0])) ==
+            static_cast<int>(child_fk_col) &&
+        parent_schema.Offset(ColumnName("", fk.parent_columns[0])) ==
+            static_cast<int>(parent_pk_col)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ExtractParachutePredFromExpr(const Expression& expr,
+                                  const ParallelTableScanSource& parent_scan,
+                                  const Table& parent_table,
+                                  slot_t* attr_col_out,
+                                  ParachutePredicate* pred_out) {
+  if (!expr) {
+    return false;
+  }
+  const Schema& out_schema = parent_scan.OutputSchema();
+  const Schema& tbl_schema = parent_table.GetSchema();
+  auto resolve_col = [&](const Expression& node, slot_t* tcol_out) -> bool {
+    if (!node || node->Type() != TypeTag::kColumnValue) {
+      return false;
+    }
+    const int off = out_schema.Offset(node->AsColumnValue().GetColumnName());
+    if (off < 0) {
+      return false;
+    }
+    const slot_t tcol = parent_scan.OutputToTableSlot(static_cast<size_t>(off));
+    if (tcol >= tbl_schema.ColumnCount()) {
+      return false;
+    }
+    *tcol_out = tcol;
+    return true;
+  };
+  if (expr->Type() == TypeTag::kUnaryExp) {
+    const auto& unary = expr->AsUnaryExpression();
+    if (unary.Op() != UnaryOperation::kIsNull &&
+        unary.Op() != UnaryOperation::kIsNotNull) {
+      return false;
+    }
+    slot_t tcol = 0;
+    if (!resolve_col(unary.Child(), &tcol)) {
+      return false;
+    }
+    const Column& col = tbl_schema.GetColumn(tcol);
+    if (!IsParachuteSupportedType(col.Type())) {
+      return false;
+    }
+    *attr_col_out = tcol;
+    *pred_out = ParachutePredicate{
+        .kind = unary.Op() == UnaryOperation::kIsNull
+                    ? ParachutePredKind::kIsNull
+                    : ParachutePredKind::kIsNotNull,
+        .op = BinaryOperation::kEquals,
+        .value = 0,
+        .is_unsigned = col.IsUnsigned(),
+    };
+    return true;
+  }
+  if (expr->Type() != TypeTag::kBinaryExp) {
+    return false;
+  }
+  const auto& bin = expr->AsBinaryExpression();
+  if (!IsParachuteCompareOp(bin.Op())) {
+    return false;
+  }
+  slot_t tcol = 0;
+  const Value* lit = nullptr;
+  BinaryOperation op = bin.Op();
+  if (resolve_col(bin.Left(), &tcol) &&
+      bin.Right()->Type() == TypeTag::kConstantValue) {
+    lit = &bin.Right()->AsConstantValue().GetValue();
+  } else if (resolve_col(bin.Right(), &tcol) &&
+             bin.Left()->Type() == TypeTag::kConstantValue &&
+             FlipParachuteCompareOp(bin.Op(), &op)) {
+    lit = &bin.Left()->AsConstantValue().GetValue();
+  } else {
+    return false;
+  }
+  if (lit == nullptr || lit->IsNull()) {
+    return false;
+  }
+  const Column& col = tbl_schema.GetColumn(tcol);
+  if (!IsParachuteSupportedType(col.Type()) || lit->type != col.Type() ||
+      lit->IsUnsigned() != col.IsUnsigned() || col.IsBool()) {
+    return false;
+  }
+  *attr_col_out = tcol;
+  *pred_out = ParachutePredicate{
+      .kind = ParachutePredKind::kCompare,
+      .op = op,
+      .value = lit->value.int_value,
+      .is_unsigned = col.IsUnsigned(),
+  };
+  return true;
+}
+
+void AttachParachuteDirection(const PipelineGraph& graph,
+                              const LoweredStream& target_stream,
+                              const std::vector<slot_t>& target_cols,
+                              const LoweredStream& parent_stream,
+                              const std::vector<slot_t>& parent_cols,
+                              const std::vector<bool>& key_null_safe) {
+  if (!target_stream.scan_origin || !parent_stream.scan_origin ||
+      !parent_stream.scan_origin_complete) {
+    return;
+  }
+  const LoweredStream::ScanOrigin& target_origin = *target_stream.scan_origin;
+  const LoweredStream::ScanOrigin& parent_origin = *parent_stream.scan_origin;
+  const size_t nkeys = std::min(target_cols.size(), parent_cols.size());
+  for (size_t ki = 0; ki < nkeys; ++ki) {
+    if (ki < key_null_safe.size() && key_null_safe[ki]) {
+      continue;
+    }
+    const slot_t tslot = target_cols[ki];
+    const slot_t pslot = parent_cols[ki];
+    if (tslot >= target_origin.size() || pslot >= parent_origin.size() ||
+        target_origin[tslot].size() != 1 || parent_origin[pslot].size() != 1) {
+      continue;
+    }
+    const auto& tleaf = target_origin[tslot].front();
+    const auto& pleaf = parent_origin[pslot].front();
+    auto* target_scan =
+        dynamic_cast<ParallelTableScanSource*>(tleaf.source.get());
+    auto* parent_scan =
+        dynamic_cast<ParallelTableScanSource*>(pleaf.source.get());
+    if (target_scan == nullptr || parent_scan == nullptr ||
+        target_scan->TablePtr() == nullptr ||
+        parent_scan->TablePtr() == nullptr ||
+        parent_scan->TablePtr()->FirstPageId() == 0) {
+      continue;
+    }
+    const Table& target_tbl = *target_scan->TablePtr();
+    const Table& parent_tbl = *parent_scan->TablePtr();
+    if (tleaf.column >= target_scan->OutputSchema().ColumnCount() ||
+        pleaf.column >= parent_scan->OutputSchema().ColumnCount()) {
+      continue;
+    }
+    const slot_t child_fk_col = target_scan->OutputToTableSlot(tleaf.column);
+    const slot_t parent_pk_col = parent_scan->OutputToTableSlot(pleaf.column);
+    if (!HasEnforcedFkEdge(target_tbl, child_fk_col, parent_tbl,
+                           parent_pk_col)) {
+      continue;
+    }
+    const Schema& target_schema = target_tbl.GetSchema();
+    const Schema& parent_schema = parent_tbl.GetSchema();
+    const bool fk_unsigned = target_schema.GetColumn(child_fk_col).IsUnsigned();
+    const bool pk_unsigned =
+        parent_schema.GetColumn(parent_pk_col).IsUnsigned();
+    auto emit_pred = [&](slot_t attr_col, const ParachutePredicate& pred) {
+      if (attr_col == parent_pk_col ||
+          attr_col >= parent_schema.ColumnCount()) {
+        return;
+      }
+      const Column& acol = parent_schema.GetColumn(attr_col);
+      if (!IsParachuteSupportedType(acol.Type())) {
+        return;
+      }
+      auto target_scan_sp =
+          std::static_pointer_cast<ParallelTableScanSource>(tleaf.source);
+      ParallelTableScanSource::ParachuteScanSpec spec{
+          .child_fk_col = child_fk_col,
+          .parent_table = &parent_tbl,
+          .parent_first_pid = parent_tbl.FirstPageId(),
+          .parent_pk_col = parent_pk_col,
+          .parent_attr_col = attr_col,
+          .fk_is_unsigned = fk_unsigned,
+          .pk_is_unsigned = pk_unsigned,
+          .attr_is_unsigned = acol.IsUnsigned(),
+          .predicates = {pred},
+      };
+      ConfigureState(graph, target_scan_sp,
+                     [spec = std::move(spec)](auto& scan) {
+                       scan.AddParachuteFilterSpec(spec);
+                     });
+    };
+    for (const IntegerPeekCompare& peek : parent_scan->PeekCompares()) {
+      if (peek.column >= parent_schema.ColumnCount() ||
+          !IsParachuteCompareOp(peek.op)) {
+        continue;
+      }
+      const Column& acol = parent_schema.GetColumn(peek.column);
+      if (!IsParachuteSupportedType(acol.Type()) || acol.IsUnsigned() ||
+          acol.IsBool()) {
+        continue;
+      }
+      emit_pred(peek.column, ParachutePredicate{
+                                 .kind = ParachutePredKind::kCompare,
+                                 .op = peek.op,
+                                 .value = peek.constant,
+                                 .is_unsigned = false,
+                             });
+    }
+    for (const Expression& conj : parent_scan->RowFilterConjuncts()) {
+      slot_t attr_col = 0;
+      ParachutePredicate pred;
+      if (ExtractParachutePredFromExpr(conj, *parent_scan, parent_tbl,
+                                       &attr_col, &pred)) {
+        emit_pred(attr_col, pred);
+      }
+    }
+  }
+}
+
+void AttachJoinParachuteFilters(const PipelineGraph& graph,
+                                const LoweredStream& left_stream,
+                                const LoweredStream& right_stream,
+                                const OocHashJoinSpec& spec) {
+  if (spec.kind == JK::kInner) {
+    AttachParachuteDirection(graph, left_stream, spec.left_cols, right_stream,
+                             spec.right_cols, spec.key_null_safe);
+    AttachParachuteDirection(graph, right_stream, spec.right_cols, left_stream,
+                             spec.left_cols, spec.key_null_safe);
+  } else if (spec.kind == JK::kSemi) {
+    AttachParachuteDirection(graph, left_stream, spec.left_cols, right_stream,
+                             spec.right_cols, spec.key_null_safe);
+  }
 }
 
 // An empty map means identity. Otherwise each physical slot names its
@@ -3580,6 +3857,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
             [](auto& scan) { scan.SetCapturePositions(false); });
       }
       auto group_key_exprs = ExtractGroupKeyExprs(spec.groups);
+      const bool group_key_origin_complete = out->scan_origin_complete;
       auto group_key_origin = ProjectGroupKeyScanOrigin(
           lower, id, ins, group_key_exprs, final_schema, out->schema,
           out->scan_origin);
@@ -3653,6 +3931,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
           MakeState<ProjectOp>(graph, std::move(post_proj), raw_schema));
       out->schema = final_schema;
       out->scan_origin = std::move(group_key_origin);
+      out->scan_origin_complete =
+          out->scan_origin.has_value() && group_key_origin_complete;
       return Status::kSuccess;
     }
     vector<size_t> input_slots;
@@ -3666,6 +3946,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     }
     auto group_key_exprs = ExtractGroupKeyExprs(spec.groups);
     const Schema& agg_schema = ins.schema;
+    const bool group_key_origin_complete = out->scan_origin_complete;
     auto group_key_origin =
         ProjectGroupKeyScanOrigin(lower, id, ins, group_key_exprs, agg_schema,
                                   out->schema, out->scan_origin);
@@ -3685,6 +3966,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
       }
       out->schema = agg_schema;
       out->scan_origin = std::move(group_key_origin);
+      out->scan_origin_complete =
+          out->scan_origin.has_value() && group_key_origin_complete;
       return Status::kSuccess;
     }
     vector<size_t> unique_group_slots;
@@ -3703,6 +3986,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
             MakeState<FilterOp>(graph, spec.having, agg_schema));
       }
       out->scan_origin = std::move(group_key_origin);
+      out->scan_origin_complete =
+          out->scan_origin.has_value() && group_key_origin_complete;
       return Status::kSuccess;
     }
     if (spec.groups.empty() && spec.outputs.size() == 1 &&
@@ -3734,6 +4019,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
               /*require_ordered_input=*/true),
           agg_schema));
       out->scan_origin = std::move(group_key_origin);
+      out->scan_origin_complete =
+          out->scan_origin.has_value() && group_key_origin_complete;
       return Status::kSuccess;
     }
     if (graph->capture_explain && spec.stream_aggregate &&
@@ -3776,6 +4063,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     RETURN_IF_FAIL(AppendAggOrderSortIfNeeded(graph, out, ins, agg_schema));
     out->schema = agg_schema;
     out->scan_origin = std::move(group_key_origin);
+    out->scan_origin_complete =
+        out->scan_origin.has_value() && group_key_origin_complete;
     return Status::kSuccess;
   }
   if (kind == HighOp::kJoin) {
@@ -3834,6 +4123,9 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
       LoweredStream probe_stream;
       RETURN_IF_FAIL(lower_side(!build_left, &probe_stream, join_ctx->spec));
       AttachJoinDynamicFilter(probe_stream, &join_ctx->spec);
+      AttachJoinParachuteFilters(
+          *graph, build_left ? build_stream : probe_stream,
+          build_left ? probe_stream : build_stream, join_ctx->spec);
       if (!use_semi)
         for (const auto& binding : join_ctx->spec.runtime_filter_bindings)
           graph->RequirePublication(build_stage, binding.probe_target.get());
@@ -3920,8 +4212,14 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
             dest[offset + i] = std::move((*side)[i]);
         };
         merge_side(probe_stream.scan_origin, build_left ? lw : 0);
-        if (ins.Join()->kind == JK::kInner)
+        bool merged_complete = probe_stream.scan_origin_complete;
+        if (ins.Join()->kind == JK::kInner) {
           merge_side(build_stream.scan_origin, build_left ? 0 : lw);
+          merged_complete =
+              merged_complete && build_stream.scan_origin_complete;
+        }
+        out->scan_origin_complete =
+            out->scan_origin.has_value() && merged_complete;
       }
       return Status::kSuccess;
     };
@@ -4298,6 +4596,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     }
     if (ins.Set()->operation == SetOperationKind::kUnionAll) {
       optional<LoweredStream::ScanOrigin> origin;
+      bool origin_complete = (children.size() == 1);
       vector<InStream> streams;
       streams.reserve(children.size());
       for (size_t i = 0; i < children.size(); ++i) {
@@ -4325,6 +4624,10 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
         }
         if (ins.OrderKeys().empty() && CanFilterUnionInput(cs)) {
           if (!origin) origin.emplace(cs.schema.ColumnCount());
+          if (!cs.scan_origin_complete ||
+              origin->size() != cs.scan_origin->size()) {
+            origin_complete = false;
+          }
           if (origin->size() == cs.scan_origin->size()) {
             for (size_t k = 0; k < origin->size(); ++k) {
               auto& dst = (*origin)[k];
@@ -4332,6 +4635,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
               dst.insert(dst.end(), refs.begin(), refs.end());
             }
           }
+        } else {
+          origin_complete = false;
         }
         streams.push_back(ToInputStream(std::move(cs)));
       }
@@ -4367,6 +4672,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                                                 std::move(keys), schema);
       SetStreamSource(out, std::move(src), schema);
       out->scan_origin = std::move(origin);
+      out->scan_origin_complete =
+          out->scan_origin.has_value() && origin_complete;
       return Status::kSuccess;
     }
     if (SortedSetOpLowerable(ins, code)) {

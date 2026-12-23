@@ -2367,7 +2367,8 @@ std::optional<uint64_t> ParallelTableScanSource::TryExactUnfilteredRowCount(
     PipelineContext* ctx) const {
   if (opened_ || row_filter_ != nullptr || HasRuntimeFilters() ||
       !peek_compares_.empty() || !varchar_peek_compares_.empty() ||
-      table_ == nullptr || ctx == nullptr || ctx->txn == nullptr) {
+      !parachute_specs_.empty() || table_ == nullptr || ctx == nullptr ||
+      ctx->txn == nullptr) {
     return std::nullopt;
   }
   return relational_detail::SnapshotRowCount(*table_, ctx->txn->txn_);
@@ -2897,6 +2898,390 @@ void ParallelTableScanSource::AttachFiltersToIterator(Iterator* iter) const {
   }
 }
 
+namespace {
+
+bool HasMatchingEnforcedFk(const Table& child_table, slot_t child_fk_col,
+                           const Table& parent_table,
+                           slot_t parent_pk_col) noexcept {
+  const Schema& child_schema = child_table.GetSchema();
+  const Schema& parent_schema = parent_table.GetSchema();
+  if (child_fk_col >= child_schema.ColumnCount() ||
+      parent_pk_col >= parent_schema.ColumnCount() ||
+      child_table.FirstPageId() == parent_table.FirstPageId()) {
+    return false;
+  }
+  const Column& fk_col = child_schema.GetColumn(child_fk_col);
+  const Column& pk_col = parent_schema.GetColumn(parent_pk_col);
+  if (!IsParachuteSupportedType(fk_col.Type()) ||
+      fk_col.Type() != pk_col.Type() || fk_col.IsBool() != pk_col.IsBool() ||
+      fk_col.IsUnsigned() != pk_col.IsUnsigned()) {
+    return false;
+  }
+  const std::string_view parent_name = parent_schema.Name();
+  for (const TableForeignKey& fk : child_table.EnforcedForeignKeys()) {
+    if (!fk.enforced || fk.child_columns.size() != 1 ||
+        fk.parent_columns.size() != 1) {
+      continue;
+    }
+    if (!IdentifierEquals(fk.parent_table, parent_name)) {
+      continue;
+    }
+    if (child_schema.Offset(ColumnName("", fk.child_columns[0])) ==
+            static_cast<int>(child_fk_col) &&
+        parent_schema.Offset(ColumnName("", fk.parent_columns[0])) ==
+            static_cast<int>(parent_pk_col)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+size_t EstimateParachuteIndexBytes(const ParachuteIndex& index) noexcept {
+  size_t bytes = sizeof(ParachuteIndex);
+  for (const ParachuteEntry& e : index.entries) {
+    bytes += sizeof(ParachuteEntry);
+    bytes += e.block_min.size() * sizeof(int64_t);
+    bytes += e.block_max.size() * sizeof(int64_t);
+    bytes += e.block_flags.size();
+    bytes += e.block_bloom64.size() * sizeof(uint64_t);
+    bytes += e.row_codes.size();
+  }
+  return bytes;
+}
+
+bool FilterMayPruneParachute(const ParachuteCompiledFilter& cf) noexcept {
+  if (cf.impossible || !cf.predicates.empty()) {
+    return true;
+  }
+  for (uint64_t word : cf.allow_codes) {
+    if (word != UINT64_MAX) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool IntersectSortedSelection(std::vector<uint32_t>* a,
+                              const std::vector<uint32_t>& b,
+                              std::vector<uint32_t>* scratch) noexcept {
+  const Status st = RunAllocSafe(
+      [&]() {
+        scratch->clear();
+        scratch->reserve(std::min(a->size(), b.size()));
+        size_t i = 0;
+        size_t j = 0;
+        while (i < a->size() && j < b.size()) {
+          if ((*a)[i] < b[j]) {
+            ++i;
+          } else if (b[j] < (*a)[i]) {
+            ++j;
+          } else {
+            scratch->push_back((*a)[i]);
+            ++i;
+            ++j;
+          }
+        }
+        a->swap(*scratch);
+      },
+      "parachute selection intersect alloc failed");
+  return st.ok();
+}
+
+}  // namespace
+
+void ParallelTableScanSource::AddParachuteFilterSpec(ParachuteScanSpec spec) {
+  if (spec.parent_table == nullptr || spec.parent_first_pid == 0 ||
+      spec.predicates.empty()) {
+    return;
+  }
+  auto append_unique = [](std::vector<ParachutePredicate>* dst,
+                          const std::vector<ParachutePredicate>& src) {
+    for (const ParachutePredicate& p : src) {
+      const bool exists =
+          std::ranges::any_of(*dst, [&](const ParachutePredicate& q) {
+            return q.kind == p.kind && q.op == p.op && q.value == p.value &&
+                   q.is_unsigned == p.is_unsigned;
+          });
+      if (!exists) {
+        dst->push_back(p);
+      }
+    }
+  };
+  for (auto& existing : parachute_specs_) {
+    if (existing.child_fk_col == spec.child_fk_col &&
+        existing.parent_table == spec.parent_table &&
+        existing.parent_first_pid == spec.parent_first_pid &&
+        existing.parent_pk_col == spec.parent_pk_col &&
+        existing.parent_attr_col == spec.parent_attr_col &&
+        existing.fk_is_unsigned == spec.fk_is_unsigned &&
+        existing.pk_is_unsigned == spec.pk_is_unsigned &&
+        existing.attr_is_unsigned == spec.attr_is_unsigned) {
+      append_unique(&existing.predicates, spec.predicates);
+      return;
+    }
+  }
+  std::vector<ParachutePredicate> dedup;
+  append_unique(&dedup, spec.predicates);
+  spec.predicates = std::move(dedup);
+  parachute_specs_.push_back(std::move(spec));
+}
+
+void ParallelTableScanSource::ClearActiveParachuteState() noexcept {
+  parachute_filter_ptrs_.clear();
+  active_parachute_filters_.clear();
+  parachute_block_row_offsets_.clear();
+  parachute_index_.reset();
+  parachute_charge_.ReleaseAll();
+  parachute_tlcs_pid_ = 0;
+  parachute_tlcs_gen_ = 0;
+  parachute_total_rows_ = 0;
+  parachute_has_row_codes_ = false;
+  parachute_active_ = false;
+  parachute_blocks_skipped_.store(0, std::memory_order_relaxed);
+  parachute_rows_skipped_.store(0, std::memory_order_relaxed);
+}
+
+Status ParallelTableScanSource::PrepareParachute(Transaction& txn) {
+  ClearActiveParachuteState();
+  if (parachute_specs_.empty() || table_ == nullptr ||
+      !relational_detail::ColumnarSnapshotGuard::Clean(txn)) {
+    return Status::kSuccess;
+  }
+  if (row_filter_ != nullptr &&
+      !HasNonThrowingResiduals(row_filter_.get(), output_schema_)) {
+    return Status::kSuccess;
+  }
+  const std::shared_ptr<const TlcsFile> tlcs = table_->GetBackingTlcsStore();
+  if (tlcs == nullptr || tlcs->BlockCount() == 0 ||
+      !tlcs->HasAuxSection(TlcsFile::kAuxTagParachute)) {
+    return Status::kSuccess;
+  }
+  const uint64_t tlcs_gen = tlcs->LayoutGeneration();
+  const page_id_t tlcs_pid = tlcs->FirstPageId();
+  if (tlcs_gen == 0 ||
+      !relational_detail::ColumnarSnapshotGuard{tlcs_gen, tlcs_pid}.AllVisible(
+          *table_, txn)) {
+    return Status::kSuccess;
+  }
+  const auto bytes_or = tlcs->ReadAuxSection(TlcsFile::kAuxTagParachute);
+  if (!bytes_or.HasValue()) {
+    if (bytes_or.GetStatus().GetCode() == StatusCode::kQueryCanceled) {
+      return bytes_or.GetStatus();
+    }
+    return Status::kSuccess;
+  }
+  if (!bytes_or.Value().has_value() || bytes_or.Value()->empty()) {
+    return Status::kSuccess;
+  }
+  const uint32_t block_count = tlcs->BlockCount();
+  const uint64_t total_rows = tlcs->TotalRows();
+  auto idx_or =
+      DecodeParachuteIndex(*bytes_or.Value(), block_count, total_rows);
+  if (!idx_or.HasValue()) {
+    return Status::kSuccess;
+  }
+  ParachuteIndex decoded = idx_or.MoveValue();
+  constexpr size_t kMaxOffsetCount =
+      std::numeric_limits<size_t>::max() / sizeof(uint64_t);
+  if (static_cast<size_t>(block_count) >= kMaxOffsetCount) {
+    return Status::kSuccess;
+  }
+  const size_t idx_bytes = EstimateParachuteIndexBytes(decoded);
+  const size_t offset_bytes =
+      (static_cast<size_t>(block_count) + 1) * sizeof(uint64_t);
+  if (idx_bytes > std::numeric_limits<size_t>::max() - offset_bytes) {
+    return Status::kSuccess;
+  }
+  ProcessMemoryCharge charge(MemoryPoolKind::kColumnar);
+  if (!charge.TryAdd(idx_bytes + offset_bytes)) {
+    return Status::kSuccess;
+  }
+  std::vector<uint64_t> offsets;
+  const Status off_st = RunAllocSafe(
+      [&]() {
+        offsets.reserve(static_cast<size_t>(block_count) + 1);
+        offsets.push_back(0);
+      },
+      "parachute block offsets alloc failed");
+  if (!off_st.ok()) {
+    return Status::kSuccess;
+  }
+  uint64_t running = 0;
+  for (uint32_t b = 0; b < block_count; ++b) {
+    const StatusOr<uint32_t> rc_or = tlcs->BlockRowCount(b);
+    if (!rc_or.HasValue() || running > UINT64_MAX - rc_or.Value()) {
+      return Status::kSuccess;
+    }
+    running += rc_or.Value();
+    offsets.push_back(running);
+  }
+  if (running != total_rows) {
+    return Status::kSuccess;
+  }
+  const Schema& child_schema = table_->GetSchema();
+  std::vector<ActiveParachuteFilter> active;
+  for (const ParachuteScanSpec& spec : parachute_specs_) {
+    if (spec.parent_table == nullptr || spec.parent_first_pid == 0 ||
+        spec.predicates.empty()) {
+      continue;
+    }
+    const Schema& parent_schema = spec.parent_table->GetSchema();
+    if (spec.child_fk_col >= child_schema.ColumnCount() ||
+        spec.parent_pk_col >= parent_schema.ColumnCount() ||
+        spec.parent_attr_col >= parent_schema.ColumnCount()) {
+      continue;
+    }
+    if (spec.parent_table->FirstPageId() != spec.parent_first_pid) {
+      continue;
+    }
+    const Column& fk_col = child_schema.GetColumn(spec.child_fk_col);
+    const Column& pk_col = parent_schema.GetColumn(spec.parent_pk_col);
+    const Column& attr_col = parent_schema.GetColumn(spec.parent_attr_col);
+    if (!IsParachuteSupportedType(attr_col.Type()) ||
+        fk_col.IsUnsigned() != spec.fk_is_unsigned ||
+        pk_col.IsUnsigned() != spec.pk_is_unsigned ||
+        attr_col.IsUnsigned() != spec.attr_is_unsigned) {
+      continue;
+    }
+    if (!HasMatchingEnforcedFk(*table_, spec.child_fk_col, *spec.parent_table,
+                               spec.parent_pk_col)) {
+      continue;
+    }
+    const ParachuteEntry* entry =
+        decoded.FindEntry(spec.child_fk_col, spec.parent_first_pid,
+                          spec.parent_pk_col, spec.parent_attr_col);
+    if (entry == nullptr || entry->fk_is_unsigned != spec.fk_is_unsigned ||
+        entry->is_unsigned != spec.attr_is_unsigned ||
+        entry->parent_layout_generation == 0) {
+      continue;
+    }
+    if (!relational_detail::ColumnarSnapshotGuard{
+            entry->parent_layout_generation, entry->parent_first_pid}
+             .AllVisible(*spec.parent_table, txn)) {
+      continue;
+    }
+    ParachuteCompiledFilter cf =
+        ParachuteCompiledFilter::Compile(*entry, spec.predicates);
+    if (!FilterMayPruneParachute(cf)) {
+      continue;
+    }
+    const auto entry_idx = static_cast<size_t>(entry - decoded.entries.data());
+    const Status act_st = RunAllocSafe(
+        [&]() {
+          active.push_back(ActiveParachuteFilter{
+              .entry_idx = entry_idx,
+              .parent_table = spec.parent_table,
+              .parent_first_pid = entry->parent_first_pid,
+              .parent_layout_generation = entry->parent_layout_generation,
+              .filter = std::move(cf),
+          });
+        },
+        "parachute active filter alloc failed");
+    if (!act_st.ok()) {
+      return Status::kSuccess;
+    }
+  }
+  if (active.empty()) {
+    return Status::kSuccess;
+  }
+  std::shared_ptr<const ParachuteIndex> index_ptr;
+  const Status idx_st = RunAllocSafe(
+      [&]() {
+        index_ptr = std::make_shared<const ParachuteIndex>(std::move(decoded));
+      },
+      "parachute index shared_ptr alloc failed");
+  if (!idx_st.ok()) {
+    return Status::kSuccess;
+  }
+  std::vector<std::pair<const ParachuteEntry*, const ParachuteCompiledFilter*>>
+      ptrs;
+  const Status ptr_st = RunAllocSafe(
+      [&]() {
+        ptrs.reserve(active.size());
+        for (const auto& af : active) {
+          const ParachuteEntry& e = index_ptr->entries[af.entry_idx];
+          if (e.has_row_codes) {
+            ptrs.emplace_back(&e, &af.filter);
+          }
+        }
+      },
+      "parachute filter ptrs alloc failed");
+  if (!ptr_st.ok()) {
+    return Status::kSuccess;
+  }
+  parachute_index_ = std::move(index_ptr);
+  parachute_charge_ = std::move(charge);
+  parachute_block_row_offsets_ = std::move(offsets);
+  active_parachute_filters_ = std::move(active);
+  parachute_filter_ptrs_ = std::move(ptrs);
+  parachute_tlcs_pid_ = tlcs_pid;
+  parachute_tlcs_gen_ = tlcs_gen;
+  parachute_total_rows_ = total_rows;
+  parachute_has_row_codes_ = !parachute_filter_ptrs_.empty();
+  parachute_active_ = true;
+  return Status::kSuccess;
+}
+
+bool ParallelTableScanSource::ParachuteParentsStillVisible(
+    const Transaction& txn) const noexcept {
+  if (!parachute_active_) {
+    return false;
+  }
+  for (const ActiveParachuteFilter& af : active_parachute_filters_) {
+    if (af.parent_table == nullptr ||
+        !relational_detail::ColumnarSnapshotGuard{af.parent_layout_generation,
+                                                  af.parent_first_pid}
+             .AllVisible(*af.parent_table, txn)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ParallelTableScanSource::ParachuteRejectsBlock(
+    uint32_t block_idx) const noexcept {
+  if (!parachute_active_ || parachute_index_ == nullptr ||
+      block_idx >= parachute_index_->block_count) {
+    return false;
+  }
+  for (const ActiveParachuteFilter& af : active_parachute_filters_) {
+    const ParachuteEntry& entry = parachute_index_->entries[af.entry_idx];
+    if (!af.filter.MayMatchBlock(entry, block_idx)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ParallelTableScanSource::ValidateParachuteForLSTable() const noexcept {
+  if (!parachute_active_ || parachute_index_ == nullptr ||
+      lstable_store_ == nullptr ||
+      lstable_snapshot_.first_pid != parachute_tlcs_pid_ ||
+      lstable_snapshot_.generation != parachute_tlcs_gen_ ||
+      lstable_store_->blocks.size() != parachute_index_->block_count ||
+      parachute_block_row_offsets_.size() !=
+          lstable_store_->blocks.size() + 1) {
+    return false;
+  }
+  for (size_t b = 0; b < lstable_store_->blocks.size(); ++b) {
+    const uint64_t expected_rows =
+        parachute_block_row_offsets_[b + 1] - parachute_block_row_offsets_[b];
+    if (lstable_store_->blocks[b].row_count != expected_rows) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool ParallelTableScanSource::ValidateParachuteForTlcs(
+    const TlcsFile& file) const noexcept {
+  return parachute_active_ && parachute_index_ != nullptr &&
+         file.FirstPageId() == parachute_tlcs_pid_ &&
+         file.LayoutGeneration() == parachute_tlcs_gen_ &&
+         file.BlockCount() == parachute_index_->block_count &&
+         file.TotalRows() == parachute_total_rows_;
+}
+
 Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
                                              size_t worker_count) {
   // A scheduling probe may have omitted all morsels on a negative lookup.
@@ -2914,6 +3299,10 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
   search_positions_charge_.reset();
   next_lstable_block_.store(0, std::memory_order_relaxed);
   lstable_snapshot_ = {};
+  ClearActiveParachuteState();
+  if (ctx != nullptr && ctx->txn != nullptr && !search_hint_.has_value()) {
+    RETURN_IF_FAIL(PrepareParachute(ctx->txn->txn_));
+  }
   if (search_hint_.has_value() && table_ != nullptr && ctx != nullptr &&
       ctx->txn != nullptr &&
       search_hint_->index_pos < table_->SearchIndexCount() &&
@@ -2959,8 +3348,9 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
       }
     }
   }
-  if (worker_count <= 1 && table_ != nullptr && ctx != nullptr &&
-      ctx->txn != nullptr && table_->GetBackingTlcsStore() != nullptr &&
+  if (!parachute_active_ && worker_count <= 1 && table_ != nullptr &&
+      ctx != nullptr && ctx->txn != nullptr &&
+      table_->GetBackingTlcsStore() != nullptr &&
       (!runtime_filters_.empty() || !composite_runtime_filters_.empty()) &&
       row_filter_ == nullptr) {
     TableScanOptions opts;
@@ -2992,6 +3382,9 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
   if (!rejected_by_membership_ && CanUseLSTableFastPath(ctx->txn->txn_)) {
     lstable_snapshot_ts_ = ctx->txn->txn_.SnapshotTimestamp();
     lstable_fast_path_ = true;
+    if (parachute_active_ && !ValidateParachuteForLSTable()) {
+      ClearActiveParachuteState();
+    }
   } else if (!rejected_by_membership_ && morsel_tlcs_ != nullptr &&
              CanUseTlcsPinFastPath(*morsel_tlcs_, ctx->txn->txn_)) {
     tlcs_pin_fast_path_ = true;
@@ -3005,6 +3398,14 @@ Status ParallelTableScanSource::OpenParallel(PipelineContext* ctx,
               : 0;
       tlcs_dict_ids_[c] = persisted != 0 ? persisted : NextTileDictId();
     }
+    if (parachute_active_ && !ValidateParachuteForTlcs(*morsel_tlcs_)) {
+      ClearActiveParachuteState();
+    }
+  } else if (parachute_active_) {
+    ClearActiveParachuteState();
+  }
+  if (parachute_active_) {
+    NoteRuntimeFilterAttached();
   }
   opened_ = true;
   return Status::kSuccess;
@@ -3032,6 +3433,7 @@ Status ParallelTableScanSource::Reset(PipelineContext* ctx) {
   search_positions_charge_.reset();
   next_lstable_block_.store(0, std::memory_order_relaxed);
   lstable_snapshot_ = {};
+  ClearActiveParachuteState();
   morsel_status_ = Status::kSuccess;
   opened_ = false;
   active_workers_ = 1;
@@ -3992,7 +4394,7 @@ bool ParallelTableScanSource::CanReadRuns() const noexcept {
   if (!opened_ || !lstable_fast_path_ || capture_positions_ || row_filter_ ||
       !emit_slots_.empty() || !peek_compares_.empty() ||
       !varchar_peek_compares_.empty() || HasRuntimeFilters() || search_hint_ ||
-      !OutputColumnCount() ||
+      !parachute_specs_.empty() || parachute_active_ || !OutputColumnCount() ||
       output_schema_.ColumnCount() != OutputColumnCount())
     return false;
   for (size_t i = 0; i < OutputColumnCount(); ++i) {
@@ -5999,8 +6401,9 @@ ParallelTableScanSource::TryExactUnfilteredColumnSummary(
     PipelineContext* ctx, slot_t output_col, CodecAggKind kind) const {
   if (opened_ || row_filter_ != nullptr || HasRuntimeFilters() ||
       !peek_compares_.empty() || !varchar_peek_compares_.empty() ||
-      !emit_slots_.empty() || table_ == nullptr || ctx == nullptr ||
-      ctx->txn == nullptr || output_col >= output_schema_.ColumnCount()) {
+      !emit_slots_.empty() || !parachute_specs_.empty() || table_ == nullptr ||
+      ctx == nullptr || ctx->txn == nullptr ||
+      output_col >= output_schema_.ColumnCount()) {
     return std::nullopt;
   }
   const Column& col = output_schema_.GetColumn(output_col);
@@ -6295,7 +6698,7 @@ std::optional<size_t> ParallelTableScanSource::NextLSTableBlockForWorker(
 }
 
 ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
-    WorkerState* w, const Transaction* check_pages) const {
+    WorkerState* w, const Transaction* check_pages, bool use_parachute) const {
   // A chain on an unrelated table invalidates the global proof. Check each
   // claimed page before pruning or reading it, including a resumed slice.
   // Recheck both generations after the chain lookup. Once verified, the
@@ -6449,8 +6852,20 @@ ParallelTableScanSource::BlockState ParallelTableScanSource::EnsureLSTableBlock(
       return BlockState::kUnsafe;
     }
     const auto& blk = lstable_store_->blocks[w->lstable_block_idx];
-    if (w->lstable_row_cursor >= w->lstable_row_end ||
-        (!peek_compares_.empty() &&
+    if (w->lstable_row_cursor >= w->lstable_row_end) {
+      continue;
+    }
+    if (use_parachute &&
+        ParachuteRejectsBlock(static_cast<uint32_t>(w->lstable_block_idx))) {
+      if (w->lstable_row_cursor == 0 && w->lstable_row_end == blk.row_count) {
+        parachute_blocks_skipped_.fetch_add(1, std::memory_order_relaxed);
+      }
+      parachute_rows_skipped_.fetch_add(
+          static_cast<uint64_t>(w->lstable_row_end - w->lstable_row_cursor),
+          std::memory_order_relaxed);
+      continue;
+    }
+    if ((!peek_compares_.empty() &&
          !blk.MatchesZoneMaps(&peek_compares_, nullptr, std::nullopt)) ||
         block_rejected_by_rf(blk, w->lstable_row_end - w->lstable_row_cursor) ||
         block_rejected_by_top_k(blk)) {
@@ -6534,9 +6949,11 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
     RETURN_IF_FAIL(ctx->CheckCancelled());
     const bool global = lstable_snapshot_.AllVisible(*table_, txn) &&
                         SnapshotOf(*lstable_store_) == lstable_snapshot_;
+    const bool use_parachute =
+        global && parachute_active_ && ParachuteParentsStillVisible(txn);
     BlockState state = BlockState::kUnsafe;
     if (global) {
-      state = EnsureLSTableBlock(&w, nullptr);
+      state = EnsureLSTableBlock(&w, nullptr, use_parachute);
     } else if (w.lstable_started && txn.IsReadOnly() && !txn.IsFailed() &&
                !txn.IsFinished() && txn.IsManagerAttached() &&
                txn.ID() == lease_owner_ &&
@@ -6562,6 +6979,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         morsels_ = table_->BuildScanMorsels(txn, pages_per_morsel_, &ms);
         RETURN_IF_FAIL(ms);
         lstable_fast_path_ = false;
+        ClearActiveParachuteState();
         w.next_morsel = 0;
         out_writer.Abort();
         rollback_slices.Release();
@@ -6602,7 +7020,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
 
     if (row_filter_ == nullptr && emit_slots_.empty() &&
         runtime_filters_.empty() && varchar_runtime_filters_.empty() &&
-        !has_uncovered_peeks) {
+        !has_uncovered_peeks && !(use_parachute && parachute_has_row_codes_)) {
       if (!out_writer.Active()) {
         out_writer.Init(arena, output_schema_, static_cast<uint32_t>(chunk_cap),
                         capture_positions_);
@@ -6662,11 +7080,12 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         runtime_filters_, [](const IntRuntimeFilterEntry& rf) {
           return rf.type == ValueType::kDouble;
         });
+    const bool use_parachute_rows = use_parachute && parachute_has_row_codes_;
     const bool can_packed_with_rf = varchar_runtime_filters_.empty() &&
                                     composite_runtime_filters_.empty() &&
                                     !has_double_rf;
     if (const auto cols = CompressedFilterColumns();
-        !cols.empty() && can_packed_with_rf) {
+        !use_parachute_rows && !cols.empty() && can_packed_with_rf) {
       std::array<const LSTableColumnBlock*, kMaxJitCols> keys;
       for (size_t i = 0; i < cols.size(); ++i) keys[i] = &blk.columns[cols[i]];
       ASSIGN_OR_RETURN(bool, compressed,
@@ -6688,7 +7107,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
         direct = compressed;
       }
     }
-    if (!direct) {
+    if (!use_parachute_rows && !direct) {
       direct_take = std::min(avail, chunk_cap);
       direct = TryFilterLSTableBlockSimple(blk, w.lstable_row_cursor,
                                            direct_take, &w.filter_sel);
@@ -6762,7 +7181,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
           break;
         }
         RETURN_IF_FAIL(ctx->CheckCancelled());
-        if (EnsureLSTableBlock(&w, nullptr) == BlockState::kEnd) {
+        if (EnsureLSTableBlock(&w, nullptr, use_parachute) ==
+            BlockState::kEnd) {
           reached_end = true;
           break;
         }
@@ -6772,7 +7192,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
       const auto cur_avail =
           static_cast<size_t>(w.lstable_row_end - w.lstable_row_cursor);
       const size_t take = std::min(decode_cap - typed_writer.Size(), cur_avail);
-      if (has_uncovered_peeks || can_prefilter_rf || can_prefilter_row) {
+      if (has_uncovered_peeks || use_parachute_rows || can_prefilter_rf ||
+          can_prefilter_row) {
         bool pre_first = true;
         w.filter_sel.clear();
         if (has_uncovered_peeks) {
@@ -6780,6 +7201,32 @@ StatusOr<bool> ParallelTableScanSource::NextTileLSTableFast(
               cur_blk, w.lstable_row_cursor, take, peek_compares_,
               base_peek_compare_count_, row_filter_ != nullptr, &w.filter_sel);
           pre_first = false;
+        }
+        if ((pre_first || !w.filter_sel.empty()) && use_parachute_rows &&
+            w.lstable_block_idx + 1 < parachute_block_row_offsets_.size()) {
+          const uint64_t row_off =
+              parachute_block_row_offsets_[w.lstable_block_idx] +
+              w.lstable_row_cursor;
+          if (row_off + take <=
+                  parachute_block_row_offsets_[w.lstable_block_idx + 1] &&
+              FilterParachuteBlockRows(parachute_filter_ptrs_, row_off,
+                                       static_cast<uint32_t>(take),
+                                       &w.parachute_sel)) {
+            const size_t before_n = pre_first ? take : w.filter_sel.size();
+            bool applied = true;
+            if (pre_first) {
+              w.filter_sel.swap(w.parachute_sel);
+              pre_first = false;
+            } else {
+              applied = IntersectSortedSelection(&w.filter_sel, w.parachute_sel,
+                                                 &w.parachute_intersect);
+            }
+            if (applied && before_n > w.filter_sel.size()) {
+              parachute_rows_skipped_.fetch_add(
+                  static_cast<uint64_t>(before_n - w.filter_sel.size()),
+                  std::memory_order_relaxed);
+            }
+          }
         }
         if ((pre_first || !w.filter_sel.empty()) &&
             (can_prefilter_rf || can_prefilter_row)) {
@@ -6955,12 +7402,15 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
         morsels_ = table_->BuildScanMorsels(txn, pages_per_morsel_, &ms);
         RETURN_IF_FAIL(ms);
         tlcs_pin_fast_path_ = false;
+        ClearActiveParachuteState();
         w.next_morsel = 0;
         return NextTileWorker(ctx, worker_id, arena, out, max_rows);
       }
       return StatusError(StatusCode::kConflicts,
                          "table modified concurrently during pinned tlcs scan");
     }
+    const bool use_parachute =
+        parachute_active_ && ParachuteParentsStillVisible(txn);
     if (!w.has_tlcs_block) {
       while (w.tlcs_block_next >= w.tlcs_block_end) {
         const size_t step = std::max<size_t>(1, effective_morsel_pages_);
@@ -6979,6 +7429,17 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             std::min<size_t>(total_blocks, w.tlcs_block_next + step));
       }
       const uint32_t bi = w.tlcs_block_next;
+      if (use_parachute && ParachuteRejectsBlock(bi)) {
+        if (bi + 1 < parachute_block_row_offsets_.size()) {
+          parachute_rows_skipped_.fetch_add(
+              parachute_block_row_offsets_[bi + 1] -
+                  parachute_block_row_offsets_[bi],
+              std::memory_order_relaxed);
+        }
+        parachute_blocks_skipped_.fetch_add(1, std::memory_order_relaxed);
+        ++w.tlcs_block_next;
+        continue;
+      }
       std::vector<std::shared_ptr<TlcsFile::BufferPin>> block_pins;
       RETURN_IF_FAIL(RunAllocSafe([&]() { block_pins.reserve(col_count); },
                                   "tlcs block pins alloc failed"));
@@ -7010,6 +7471,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
         continue;
       }
       w.tlcs_pins = std::move(block_pins);
+      w.tlcs_block_idx = bi;
       w.tlcs_row_cursor = 0;
       w.tlcs_row_count = block_rows;
       w.has_tlcs_block = true;
@@ -7021,6 +7483,30 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
     const uint32_t take = static_cast<uint32_t>(
         std::min<size_t>({limit, kDefaultVectorSize,
                           static_cast<size_t>(w.tlcs_row_count - r0)}));
+    bool has_parachute_sel = false;
+    if (use_parachute && parachute_has_row_codes_ &&
+        w.tlcs_block_idx + 1 < parachute_block_row_offsets_.size()) {
+      const uint64_t row_off =
+          parachute_block_row_offsets_[w.tlcs_block_idx] + r0;
+      if (row_off + take <=
+              parachute_block_row_offsets_[w.tlcs_block_idx + 1] &&
+          FilterParachuteBlockRows(parachute_filter_ptrs_, row_off, take,
+                                   &w.parachute_sel) &&
+          w.parachute_sel.size() < take) {
+        parachute_rows_skipped_.fetch_add(
+            static_cast<uint64_t>(take - w.parachute_sel.size()),
+            std::memory_order_relaxed);
+        if (w.parachute_sel.empty()) {
+          w.tlcs_row_cursor = r0 + take;
+          if (w.tlcs_row_cursor >= w.tlcs_row_count) {
+            w.tlcs_pins.clear();
+            w.has_tlcs_block = false;
+          }
+          continue;
+        }
+        has_parachute_sel = true;
+      }
+    }
     const TileArena::Watermark mark = arena.Mark();
     ScopeExit rewind_arena([&]() noexcept { arena.Rewind(mark); });
     std::vector<TileColumnView> out_cols;
@@ -7158,10 +7644,23 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
       }
       out_cols.push_back(cv);
     }
+    uint32_t* para_sel_buf = nullptr;
+    if (has_parachute_sel) {
+      ASSIGN_OR_RETURN(
+          uint32_t*, sel_ptr,
+          arena.AllocTypedPadded<uint32_t>(w.parachute_sel.size(), false));
+      std::memcpy(sel_ptr, w.parachute_sel.data(),
+                  w.parachute_sel.size() * sizeof(uint32_t));
+      para_sel_buf = sel_ptr;
+    }
     const Status out_st = RunAllocSafe(
         [&]() {
           out->Reset();
           out->SetColumns(take, std::move(out_cols));
+          if (para_sel_buf != nullptr) {
+            out->SetSelection(para_sel_buf,
+                              static_cast<uint32_t>(w.parachute_sel.size()));
+          }
           for (size_t oc = 0; oc < col_count; ++oc) {
             out->AddPin(BufferPin::Wrap(w.tlcs_pins[oc]));
           }
@@ -7837,6 +8336,12 @@ void ParallelTableScanSource::DumpExplain(std::ostream& out, int indent) const {
   }
   if (used_search_index_) {
     out << " search_index_scans=1";
+  }
+  if (parachute_active_) {
+    out << " Parachute(blocks_skipped="
+        << parachute_blocks_skipped_.load(std::memory_order_relaxed)
+        << ", rows_skipped="
+        << parachute_rows_skipped_.load(std::memory_order_relaxed) << ")";
   }
   if (!runtime_filters_.empty()) {
     out << " (runtime filter: " << runtime_filters_[0].group->Describe()

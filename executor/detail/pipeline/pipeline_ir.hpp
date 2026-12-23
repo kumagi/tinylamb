@@ -1056,6 +1056,10 @@ struct LoweredStream {
   };
   using ScanOrigin = std::vector<std::vector<LeafRef>>;
   std::optional<ScanOrigin> scan_origin;
+  // False when `scan_origin` omits any input branch (e.g. partial UNION ALL).
+  // Predicate lifting (Parachute) must require completeness; downward RF
+  // pushdown may still target the recorded branches.
+  bool scan_origin_complete{true};
 };
 
 // R8d: Bounded-queue shared snapshot scan hub with QueryMemoryGrant accounting,
