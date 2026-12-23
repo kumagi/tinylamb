@@ -3,6 +3,7 @@
 #include "plan/selection_plan.hpp"
 
 #include <cstddef>
+#include <mutex>
 #include <ostream>
 #include <string>
 
@@ -23,7 +24,15 @@ const Schema& SelectionPlan::GetSchema() const { return src_->GetSchema(); }
 
 size_t SelectionPlan::AccessRowCount() const { return src_->AccessRowCount(); }
 
-size_t SelectionPlan::EmitRowCount() const { return stats_.Rows(); }
+const TableStatistics& SelectionPlan::GetStats() const {
+  std::scoped_lock lock(stats_mu_);
+  if (!stats_.has_value()) {
+    stats_.emplace(src_->GetStats().Filter(src_->GetSchema(), exp_));
+  }
+  return *stats_;
+}
+
+size_t SelectionPlan::EmitRowCount() const { return GetStats().Rows(); }
 
 void SelectionPlan::Dump(std::ostream& o, int indent) const {
   o << Indent(indent > 0 ? static_cast<size_t>(indent) : size_t{0})

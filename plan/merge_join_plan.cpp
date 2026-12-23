@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <mutex>
 #include <optional>
 #include <ostream>
 #include <stdexcept>
@@ -46,50 +47,55 @@ MergeJoinPlan::MergeJoinPlan(Plan left, std::vector<ColumnName> left_keys,
       residual_(std::move(residual)),
       schema_(plan_detail::BuildJoinOutputSchema(left_->GetSchema(),
                                                  right_->GetSchema(), kind_)),
-      stats_([&]() {
-        const size_t lr = left_->EmitRowCount();
-        const size_t rr = right_->EmitRowCount();
-        const size_t m = estimated_rows.value_or(plan_detail::SatMul(lr, rr));
-        size_t out_rows =
-            EstimatedJoinRowCount(kind_, lr, rr, estimated_rows,
-                                  left_matched_rows, right_matched_rows);
-        if (IsNullAwareAntiJoinKind(kind_) && right_keys_.size() == 1 &&
-            rr > 0 && !residual_) {
-          const int roff = right_->GetSchema().Offset(right_keys_[0]);
-          const TableStatistics& rst = right_->GetStats();
-          if (roff >= 0 && static_cast<size_t>(roff) < rst.Columns() &&
-              rst.Column(static_cast<size_t>(roff)).IsMeasured() &&
-              rst.Column(static_cast<size_t>(roff)).NullCount() > 0) {
-            out_rows = 0;
-          }
-        }
-        plan_detail::JoinedStatsOptions opts{
-            .left_unique_on_keys = left_unique_on_keys,
-            .right_unique_on_keys = right_unique_on_keys,
-        };
-        if (IsLeftOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_)) {
-          opts.unmatched_left =
-              lr - std::min(lr, left_matched_rows.value_or(m));
-        }
-        if (IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_)) {
-          opts.unmatched_right =
-              rr - std::min(rr, right_matched_rows.value_or(m));
-        }
-        return plan_detail::JoinedStats(left_->GetStats(), left_->GetSchema(),
-                                        right_->GetStats(), right_->GetSchema(),
-                                        kind_, out_rows, left_keys_,
-                                        right_keys_, opts);
-      }()) {
+      left_unique_on_keys_(left_unique_on_keys),
+      right_unique_on_keys_(right_unique_on_keys) {
   const bool keys_valid =
       !left_keys_.empty() && left_keys_.size() == right_keys_.size();
   CHECK_MSG(keys_valid, "MergeJoinPlan requires equally-sized non-empty keys");
+  const size_t lr = left_->EmitRowCount();
+  const size_t rr = right_->EmitRowCount();
+  const size_t m = estimated_rows.value_or(plan_detail::SatMul(lr, rr));
+  out_rows_ = EstimatedJoinRowCount(kind_, lr, rr, estimated_rows,
+                                    left_matched_rows, right_matched_rows);
+  if (IsNullAwareAntiJoinKind(kind_) && right_keys_.size() == 1 && rr > 0 &&
+      !residual_) {
+    const int roff = right_->GetSchema().Offset(right_keys_[0]);
+    const TableStatistics& rst = right_->GetStats();
+    if (roff >= 0 && static_cast<size_t>(roff) < rst.Columns() &&
+        rst.Column(static_cast<size_t>(roff)).IsMeasured() &&
+        rst.Column(static_cast<size_t>(roff)).NullCount() > 0) {
+      out_rows_ = 0;
+    }
+  }
+  if (IsLeftOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_)) {
+    unmatched_left_ = lr - std::min(lr, left_matched_rows.value_or(m));
+  }
+  if (IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_)) {
+    unmatched_right_ = rr - std::min(rr, right_matched_rows.value_or(m));
+  }
+}
+
+const TableStatistics& MergeJoinPlan::GetStats() const {
+  std::scoped_lock lock(stats_mu_);
+  if (!stats_.has_value()) {
+    const plan_detail::JoinedStatsOptions opts{
+        .unmatched_left = unmatched_left_,
+        .unmatched_right = unmatched_right_,
+        .left_unique_on_keys = left_unique_on_keys_,
+        .right_unique_on_keys = right_unique_on_keys_,
+    };
+    stats_.emplace(plan_detail::JoinedStats(
+        left_->GetStats(), left_->GetSchema(), right_->GetStats(),
+        right_->GetSchema(), kind_, out_rows_, left_keys_, right_keys_, opts));
+  }
+  return *stats_;
 }
 
 size_t MergeJoinPlan::AccessRowCount() const {
   return plan_detail::SatAdd(left_->AccessRowCount(), right_->AccessRowCount());
 }
 
-size_t MergeJoinPlan::EmitRowCount() const { return stats_.Rows(); }
+size_t MergeJoinPlan::EmitRowCount() const { return out_rows_; }
 
 bool MergeJoinPlan::IsOrderedBy(const std::vector<Expression>& expressions,
                                 const std::vector<bool>& ascending) const {

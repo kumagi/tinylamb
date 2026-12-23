@@ -3269,4 +3269,95 @@ TEST(PlanExtraTest, TopNValuesUnnestRecursiveCteAndApplyDerivedStats) {
       8U);
 }
 
+TEST(PlanExtraTest, LazyMergeJoinAndSelectionPlanDeferAndCacheStats) {
+  class CountingStatsPlan final : public PlanBase {
+   public:
+    CountingStatsPlan(Schema schema, TableStatistics stats, size_t rows)
+        : schema_(std::move(schema)), stats_(std::move(stats)), rows_(rows) {}
+    [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
+    [[nodiscard]] const TableStatistics& GetStats() const override {
+      ++calls_;
+      return stats_;
+    }
+    [[nodiscard]] const Schema& GetSchema() const override { return schema_; }
+    [[nodiscard]] size_t AccessRowCount() const override { return rows_; }
+    [[nodiscard]] size_t EmitRowCount() const override { return rows_; }
+    void Dump(std::ostream& out, int indent) const override {
+      out << Indent(static_cast<size_t>(indent)) << "Counting\n";
+    }
+    [[nodiscard]] std::string ToString() const override { return "Counting"; }
+    [[nodiscard]] size_t calls() const { return calls_; }
+
+   private:
+    Schema schema_;
+    TableStatistics stats_;
+    size_t rows_{0};
+    mutable size_t calls_{0};
+  };
+
+  const Schema lsc("l", {Column("k", ValueType::kInt64)});
+  const Schema rsc("r", {Column("k", ValueType::kInt64)});
+  TableStatistics lst(lsc);
+  lst.Assign(
+      100,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 50, {}, {}, {}, {},
+                                 1.0, 10.0, 4.0, 8.0, 0, true, true, false)},
+      /*layout_generation=*/1, /*is_measured=*/true);
+  TableStatistics rst(rsc);
+  rst.Assign(
+      40,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 35, 5, 20, {}, {}, {}, {},
+                                 1.0, 8.0, 3.0, 8.0, 0, true, true, false)},
+      /*layout_generation=*/1, /*is_measured=*/true);
+  auto left = std::make_shared<CountingStatsPlan>(lsc, lst, 100);
+  auto right = std::make_shared<CountingStatsPlan>(rsc, rst, 40);
+
+  auto mj = std::make_shared<MergeJoinPlan>(
+      left, std::vector<ColumnName>{ColumnName("l", "k")}, right,
+      std::vector<ColumnName>{ColumnName("r", "k")}, JoinKind::kLeftOuter,
+      Expression(), /*estimated_rows=*/20U, /*left_matched_rows=*/20U,
+      /*right_matched_rows=*/std::nullopt, false, true);
+  const size_t emit_before = mj->EmitRowCount();
+
+  EXPECT_EQ(emit_before, 100U);
+  EXPECT_EQ(left->calls(), 0U);
+  EXPECT_EQ(right->calls(), 0U);
+
+  const TableStatistics& mj_st1 = mj->GetStats();
+  const TableStatistics& mj_st2 = mj->GetStats();
+  const TableStatistics expected_mj = plan_detail::JoinedStats(
+      lst, lsc, rst, rsc, JoinKind::kLeftOuter, 100U, {ColumnName("l", "k")},
+      {ColumnName("r", "k")},
+      {.unmatched_left = 80U, .right_unique_on_keys = true});
+
+  EXPECT_EQ(left->calls(), 1U);
+  EXPECT_EQ(right->calls(), 1U);
+  EXPECT_EQ(&mj_st1, &mj_st2);
+  EXPECT_EQ(mj_st1.Rows(), expected_mj.Rows());
+  EXPECT_EQ(mj_st1.Column(1).NullCount(), expected_mj.Column(1).NullCount());
+  EXPECT_EQ(mj_st1.Column(1).Distinct(), expected_mj.Column(1).Distinct());
+
+  auto na_left = std::make_shared<CountingStatsPlan>(lsc, lst, 100);
+  auto na_right = std::make_shared<CountingStatsPlan>(rsc, rst, 40);
+  const MergeJoinPlan na_mj(na_left, {ColumnName("l", "k")}, na_right,
+                            {ColumnName("r", "k")}, JoinKind::kNullAwareAnti,
+                            Expression(), 25U, 20U);
+
+  EXPECT_EQ(na_mj.EmitRowCount(), 0U);
+  EXPECT_EQ(na_left->calls(), 0U);
+  EXPECT_EQ(na_right->calls(), 1U);
+
+  const Expression pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{7})));
+  auto sel_child = std::make_shared<CountingStatsPlan>(lsc, lst, 100);
+  const SelectionPlan lazy_sel(sel_child, pred);
+  const SelectionPlan eager_sel(sel_child, pred, lst);
+
+  EXPECT_EQ(sel_child->calls(), 0U);
+  EXPECT_EQ(lazy_sel.GetStats().Rows(), eager_sel.GetStats().Rows());
+  EXPECT_EQ(lazy_sel.EmitRowCount(), eager_sel.EmitRowCount());
+  EXPECT_EQ(sel_child->calls(), 1U);
+}
+
 }  // namespace tinylamb

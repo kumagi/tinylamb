@@ -3,6 +3,8 @@
 #ifndef TINYLAMB_SELECTION_PLAN_HPP
 #define TINYLAMB_SELECTION_PLAN_HPP
 
+#include <mutex>
+#include <optional>
 #include <utility>
 
 #include "expression/expression.hpp"
@@ -17,7 +19,9 @@ class SelectionPlan final : public PlanBase {
   SelectionPlan(Plan src, Expression exp, const TableStatistics& stat)
       : src_(std::move(src)),
         exp_(std::move(exp)),
-        stats_(stat.Filter(src_->GetSchema(), exp_)) {}
+        stats_(std::in_place, stat.Filter(src_->GetSchema(), exp_)) {}
+  SelectionPlan(Plan src, Expression exp)
+      : src_(std::move(src)), exp_(std::move(exp)) {}
   SelectionPlan(const SelectionPlan&) = delete;
   SelectionPlan(SelectionPlan&&) = delete;
   SelectionPlan& operator=(const SelectionPlan&) = delete;
@@ -40,9 +44,7 @@ class SelectionPlan final : public PlanBase {
   [[nodiscard]] const Expression& Predicate() const { return exp_; }
   [[nodiscard]] const Plan& Src() const { return src_; }
   [[nodiscard]] const Schema& GetSchema() const override;
-  [[nodiscard]] const TableStatistics& GetStats() const override {
-    return stats_;
-  }
+  [[nodiscard]] const TableStatistics& GetStats() const override;
 
   [[nodiscard]] size_t AccessRowCount() const override;
   [[nodiscard]] size_t EmitRowCount() const override;
@@ -88,7 +90,8 @@ class SelectionPlan final : public PlanBase {
   [[nodiscard]] Expression ChildScanPredicate() const;
   Plan src_;
   Expression exp_;
-  TableStatistics stats_;
+  mutable std::mutex stats_mu_;
+  mutable std::optional<TableStatistics> stats_{};
 };
 
 }  // namespace tinylamb

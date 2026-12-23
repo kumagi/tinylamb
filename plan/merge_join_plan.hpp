@@ -2,6 +2,8 @@
 #ifndef TINYLAMB_MERGE_JOIN_PLAN_HPP
 #define TINYLAMB_MERGE_JOIN_PLAN_HPP
 
+#include <cstddef>
+#include <mutex>
 #include <optional>
 
 #include "expression/expression.hpp"
@@ -32,9 +34,7 @@ class MergeJoinPlan final : public PlanBase {
                              std::vector<Expression>* slots) override;
   [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
   [[nodiscard]] const Schema& GetSchema() const override { return schema_; }
-  [[nodiscard]] const TableStatistics& GetStats() const override {
-    return stats_;
-  }
+  [[nodiscard]] const TableStatistics& GetStats() const override;
   [[nodiscard]] size_t AccessRowCount() const override;
   [[nodiscard]] size_t EmitRowCount() const override;
   [[nodiscard]] bool IsOrderedBy(
@@ -99,7 +99,13 @@ class MergeJoinPlan final : public PlanBase {
   JoinKind kind_{};
   Expression residual_{};
   Schema schema_;
-  TableStatistics stats_;
+  size_t out_rows_{0};
+  std::optional<size_t> unmatched_left_{};
+  std::optional<size_t> unmatched_right_{};
+  bool left_unique_on_keys_{false};
+  bool right_unique_on_keys_{false};
+  mutable std::mutex stats_mu_;
+  mutable std::optional<TableStatistics> stats_{};
 };
 
 }  // namespace tinylamb

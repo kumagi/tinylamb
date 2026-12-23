@@ -415,14 +415,13 @@ Plan WrapSel(Plan p, const Expr& pred) {
     if (kept.empty()) {
       return p;
     }
-    const bool reordered =
-        OrderConjunctsByPredicateRank(&kept, psc, p->GetStats());
+    const bool reordered = kept.size() >= 2 && OrderConjunctsByPredicateRank(
+                                                   &kept, psc, p->GetStats());
     if (kept.size() < conjs.size() || reordered) {
       eff_pred = CombineConjuncts(kept);
     }
   }
-  const TS st = p->GetStats();
-  return make_shared<SelectionPlan>(std::move(p), eff_pred, st);
+  return make_shared<SelectionPlan>(std::move(p), eff_pred);
 }
 bool IsCi(const Column& col) { return col.GetCollation() == kCiByte; }
 bool IsCol(const Expr& e) { return e && e->Type() == TT::kColumnValue; }
@@ -4591,11 +4590,16 @@ JoinCardEstimate EstimateJoinOutput(JK kind, const BP& left, const BP& right,
                                     const Bools* null_safe, const RC* ctx,
                                     const Memo* memo) {
   JoinCardEstimate res;
-  if (kind == JK::kInner && !residual && ctx != nullptr &&
-      ctx->group_rows.has_value() && std::isfinite(*ctx->group_rows)) {
-    res.inner_equi_only = std::max(0.0, *ctx->group_rows);
-    res.inner_full = res.inner_equi_only;
+  if (kind == JK::kInner && ctx != nullptr && ctx->group_rows.has_value() &&
+      std::isfinite(*ctx->group_rows)) {
+    res.inner_full = std::max(0.0, *ctx->group_rows);
     res.out_rows = RowEstimate(res.inner_full);
+    if (!residual || eqs.empty()) {
+      res.inner_equi_only = res.inner_full;
+    } else {
+      res.inner_equi_only =
+          JoinCardinality(left, right, eqs, nullptr, null_safe, ctx, memo);
+    }
     if (!eqs.empty()) {
       res.left_unique =
           IsJoinSideUniqueOnEquiKeys(left, right, eqs, true, null_safe, memo);
@@ -4835,7 +4839,8 @@ bool EnsureOrderedInput(Plan* plan, double rows, const Exprs& ord,
     keys.push_back({ord[i], true, std::nullopt,
                     colls != nullptr ? (*colls)[i] : Collation::kNone});
   }
-  const bool measured_zero = (*plan)->GetStats().IsMeasured() && rows == 0.0;
+  const bool measured_zero = unknown_rows_floor > 0.0 && rows == 0.0 &&
+                             (*plan)->GetStats().IsMeasured();
   const SortMemoryPolicy m = MakeSortMem((*plan)->GetSchema(), ctx);
   *plan = MakeSortPlan(std::move(*plan), std::move(keys), rows, m);
   // Only apply unknown_rows_floor when stats are unmeasured/NaN so a measured

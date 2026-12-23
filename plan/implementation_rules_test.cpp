@@ -3746,5 +3746,96 @@ TEST_F(ImplementationRulesTest,
   ASSERT_SUCCESS(tx.Abort());
 }
 
+TEST_F(ImplementationRulesTest,
+       InnerJoinWithResidualReusesGroupRowsAndKeepsStatsLazy) {
+  class CountingLeaf final : public PlanBase {
+   public:
+    CountingLeaf(std::string rel, size_t rows)
+        : schema_(rel, {Column("k", ValueType::kInt64),
+                        Column("v", ValueType::kInt64)}),
+          stats_(schema_),
+          rows_(rows) {
+      stats_.Assign(rows,
+                    {ColumnStats::FromRawParts(
+                         ValueType::kInt64, rows, 0, rows / 2, {}, {}, {}, {},
+                         1.0, 10.0, 4.0, 8.0, 0, true, true, false),
+                     ColumnStats::FromRawParts(
+                         ValueType::kInt64, rows, 0, rows / 2, {}, {}, {}, {},
+                         1.0, 10.0, 4.0, 8.0, 0, true, true, false)},
+                    /*layout_generation=*/1, /*is_measured=*/true);
+    }
+    [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
+    [[nodiscard]] const TableStatistics& GetStats() const override {
+      ++calls_;
+      return stats_;
+    }
+    [[nodiscard]] const Schema& GetSchema() const override { return schema_; }
+    [[nodiscard]] size_t AccessRowCount() const override { return rows_; }
+    [[nodiscard]] size_t EmitRowCount() const override { return rows_; }
+    void Dump(std::ostream& out, int) const override {
+      out << "CountingLeaf\n";
+    }
+    [[nodiscard]] std::string ToString() const override {
+      return "CountingLeaf";
+    }
+    [[nodiscard]] size_t calls() const { return calls_; }
+
+   private:
+    Schema schema_;
+    TableStatistics stats_;
+    size_t rows_{0};
+    mutable size_t calls_{0};
+  };
+
+  Memo memo;
+  const GroupId root = memo.Build({"l", "r"});
+  auto left = std::make_shared<CountingLeaf>("l", 100);
+  auto right = std::make_shared<CountingLeaf>("r", 80);
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = left, .estimated_rows = 100.0},
+      BestPlan{.plan = right, .estimated_rows = 80.0}};
+  RuleContext ctx;
+  ctx.group_rows = 42.0;
+
+  LogicalExpression nl_le = memo.Get(root).expressions.front();
+  nl_le.operation = LogicalOperator::kJoin;
+  nl_le.join_type = 0;
+  nl_le.predicate = MakeEq("l", "v", "r", "v", BinaryOperation::kLessThan);
+  const auto nl_alts =
+      FindRule("nested_loop_join")
+          .Apply(memo, root, nl_le, children, PhysicalProperties{}, ctx);
+
+  ASSERT_EQ(nl_alts.size(), 1U);
+  EXPECT_DOUBLE_EQ(nl_alts[0].estimated_rows, 42.0);
+  EXPECT_EQ(left->calls(), 0U);
+  EXPECT_EQ(right->calls(), 0U);
+
+  auto mj_left = std::make_shared<CountingLeaf>("l", 100);
+  auto mj_right = std::make_shared<CountingLeaf>("r", 80);
+  const std::vector<BestPlan> mj_children{
+      BestPlan{.plan = mj_left, .estimated_rows = 100.0},
+      BestPlan{.plan = mj_right, .estimated_rows = 80.0}};
+  LogicalExpression eq_le = nl_le;
+  eq_le.predicate = BinaryExpressionExp(
+      MakeEq("l", "k", "r", "k"), BinaryOperation::kAnd,
+      MakeEq("l", "v", "r", "v", BinaryOperation::kLessThan));
+  const auto mj_alts =
+      FindRule("merge_join")
+          .Apply(memo, root, eq_le, mj_children, PhysicalProperties{}, ctx);
+
+  ASSERT_EQ(mj_alts.size(), 1U);
+  EXPECT_DOUBLE_EQ(mj_alts[0].estimated_rows, 42.0);
+  const size_t calls_before = mj_left->calls();
+  EXPECT_GT(mj_alts[0].plan->GetStats().Rows(), 0U);
+  EXPECT_GT(mj_left->calls(), calls_before);
+
+  const auto hj_alts =
+      FindRule("hash_join")
+          .Apply(memo, root, eq_le, mj_children, PhysicalProperties{}, ctx);
+
+  ASSERT_GE(hj_alts.size(), 1U);
+  EXPECT_DOUBLE_EQ(hj_alts[0].estimated_rows, 42.0);
+}
+
 }  // namespace
 }  // namespace tinylamb
