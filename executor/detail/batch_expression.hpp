@@ -9,7 +9,6 @@
 #include <vector>
 
 #include "executor/detail/high_program.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/jit.hpp"
 

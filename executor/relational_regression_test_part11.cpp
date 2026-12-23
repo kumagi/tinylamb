@@ -243,7 +243,7 @@ TEST_F(RelationalRegressionTest,
     }
   }
 
-  // Pin BytecodeProgram ORDER BY + LIMIT Top-N correctness (non-trivial combo
+  // Pin ORDER BY + LIMIT Top-N correctness (non-trivial combo
   // expression must not be mis-sorted by key column 0 inside fast_topn).
   std::vector<ExpRow> combo_expected = all_expected;
   std::ranges::sort(combo_expected, [](const ExpRow& a, const ExpRow& b) {

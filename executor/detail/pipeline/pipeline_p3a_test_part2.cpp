@@ -46,6 +46,7 @@
 #include "expression/jit.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/query_expression.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "plan/aggregation_plan.hpp"
@@ -1160,7 +1161,7 @@ TEST(PipelineP3aTest, ComputedGroupKeysShareLambScalarAndReplaySelections) {
     EXPECT_EQ(counts.at(-1), unit);
     EXPECT_EQ(counts.at(2), unit);
     EXPECT_EQ(counts.at(9), 2 * unit);
-    if (!selected && JitInt64Kernels::Available() && BytecodeEnabled() &&
+    if (!selected && JitInt64Kernels::Available() && StageEvalEnabled() &&
         !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
         JitEarlyPromotionRows() <= batches * kDefaultVectorSize &&
         !ctx.grant.SpillRequested()) {
@@ -4312,7 +4313,7 @@ TEST(PipelineP3aTest,
 
 TEST(PipelineP3aTest,
      ParallelScanPackedJitFilterStaysActiveWithIntRuntimeFilter) {
-  if (!BytecodeEnabled() || !JitInt64Kernels::Available() ||
+  if (!StageEvalEnabled() || !JitInt64Kernels::Available() ||
       platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
     GTEST_SKIP();
   }
@@ -4379,7 +4380,7 @@ TEST(PipelineP3aTest,
 TEST(PipelineP3aTest,
      ProjectOpSingleOutputStageInputGuardsFallbackAndCachedOperatorChain) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema in_schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   const Expression sum = BinaryExpressionExp(
@@ -5920,7 +5921,7 @@ TEST(PipelineP3aTest, FastLanesPackedScanFilterAlignedUnalignedTailAndSqlE2E) {
     }
 
     EXPECT_EQ(got, heap_filtered) << "batch_rows=" << batch_rows;
-    if (BytecodeEnabled() && JitInt64Kernels::Available()) {
+    if (StageEvalEnabled() && JitInt64Kernels::Available()) {
       EXPECT_GT(ctx.lamb_for_jit_batches.load(), 0U)
           << "batch_rows=" << batch_rows;
     }
@@ -7405,7 +7406,7 @@ TEST(PipelineP3aTest,
 }
 
 TEST(PipelineP3aTest, ProjectOpTryRunStageTierC0FallbackCommitsOutArena) {
-  if (!BytecodeEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
+  if (!StageEvalEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
   constexpr uint32_t kRows = 512U;
   const Schema schema(
       "u", {Column("k", ValueType::kInt64), Column("p", ValueType::kInt64),
@@ -7540,6 +7541,7 @@ TEST(PipelineP3aTest, ProjectOpTryRunStageTierC0FallbackCommitsOutArena) {
 }
 
 TEST(PipelineP3aTest, ProjectOpTypedTileBuiltinUint64AndTemporalExtract) {
+  if (!StageEvalEnabled()) GTEST_SKIP();
   auto make_u64 = [](uint64_t v) {
     return Value(static_cast<int64_t>(v)).WithUnsigned();
   };

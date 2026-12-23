@@ -7,6 +7,7 @@
 
 #include "common/platform/process.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/stage_opt.hpp"
 
 namespace tinylamb {
@@ -21,7 +22,7 @@ BatchExpression::BatchExpression(const Expression& expression,
 BatchExpression::Binding BatchExpression::Bind(const Expression& expression,
                                                const Schema& schema,
                                                std::optional<size_t> output) {
-  if (!expression || !BytecodeEnabled()) return {};
+  if (!expression || !StageEvalEnabled()) return {};
   LambLiteralFrame literals;
   if (auto item =
           LambProjectionStage::Match(output, expression, schema, &literals))

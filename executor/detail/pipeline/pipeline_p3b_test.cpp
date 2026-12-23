@@ -51,6 +51,7 @@
 #include "expression/jit_runtime.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "index/index_schema.hpp"
@@ -173,7 +174,7 @@ std::shared_ptr<OocCrossJoinContext> CrossResidual(Expression predicate) {
 }
 
 TEST(PipelineP3bTest, CrossPairsUseIndependentSelectionsAndOrderedReplay) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   using enum BinaryOperation;
   const auto x = ColumnValueExp("x");
   const auto positive =
@@ -220,7 +221,7 @@ TEST(PipelineP3bTest, CrossPairsUseIndependentSelectionsAndOrderedReplay) {
 }
 
 TEST(PipelineP3bTest, CrossPairBindsBareRightColumnAsStage) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   auto cross = CrossResidual(ColumnValueExp("y"));
   ASSERT_TRUE(cross->pair_predicate);
   ASSERT_TRUE(cross->pair_predicate->UsesStage());
@@ -237,7 +238,7 @@ TEST(PipelineP3bTest, CrossPairBindsBareRightColumnAsStage) {
 }
 
 TEST(PipelineP3bTest, LazyCrossResidualPromotesEachWorkerAfterSelection) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const TestKnobsGuard knobs(4ULL << 20);
   auto cross = CrossResidual(
       BinaryExpressionExp(FunctionCallExp("sqrt", {ColumnValueExp("y")}),
@@ -304,7 +305,7 @@ TEST(PipelineP3bTest, LazyCrossResidualPromotesEachWorkerAfterSelection) {
 }
 
 TEST(PipelineP3bTest, LazyCrossResidualReplaysOnlyRequestedPairs) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const TestKnobsGuard knobs(4ULL << 20);
   using enum BinaryOperation;
   const auto x = ColumnValueExp("x");

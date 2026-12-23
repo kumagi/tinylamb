@@ -47,6 +47,7 @@
 #include "expression/expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/jit.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/unary_expression.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
@@ -1233,7 +1234,7 @@ TEST(PipelineP3aTest, BuildMatchFlagsMustFitBeforePublication) {
 }
 
 TEST(PipelineP3aTest, TupleResidualLeavesSliceGatherAfterProbe) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   OocHashJoinSpec spec;
   spec.left_cols = spec.right_cols = {0};
   spec.left_schema = Schema("l", {Column("lk", ValueType::kVarChar),
@@ -1252,7 +1253,7 @@ TEST(PipelineP3aTest, TupleResidualLeavesSliceGatherAfterProbe) {
 }
 
 TEST(PipelineP3aTest, TupleScalarResidualPreservesStrictOnAndGrantReplay) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   using enum BinaryOperation;
   const Schema left("l", {Column("lk", ValueType::kVarChar),
                           Column("payload", ValueType::kInt64),
@@ -2982,7 +2983,7 @@ TEST(PipelineP3aTest, CompactGroupAggHandlesSelectionDenseAndTopKHint) {
 }
 
 TEST(PipelineP3aTest, WorkerScanAcceptsScalarResidualWithoutBytecode) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const ScopedEnvVar parallel("TINYLAMB_DISABLE_PARALLEL_SCAN", nullptr);
   const ScopedEnvVar worker("TINYLAMB_DISABLE_WORKER_SCAN_FILTER", nullptr);
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
@@ -2998,8 +2999,7 @@ TEST(PipelineP3aTest, WorkerScanAcceptsScalarResidualWithoutBytecode) {
   const auto stats = TableStatistics(schema).ScaleToRows(kParallelScanMinRows);
   const auto scan = std::make_shared<FullScanPlan>(table, stats);
   for (bool force_ast : {false, true}) {
-    const ScopedEnvVar ast("TINYLAMB_DISABLE_BYTECODE",
-                           force_ast ? "1" : nullptr);
+    const ScopedEnvVar ast("TINYLAMB_JIT_TIER", force_ast ? "ast" : nullptr);
     for (int limit : {1, 2}) {
       const auto predicate = BinaryExpressionExp(
           FunctionCallExp("sqrt", {ColumnValueExp("k")}),
@@ -3028,7 +3028,7 @@ TEST(PipelineP3aTest, WorkerScanAcceptsScalarResidualWithoutBytecode) {
 
 TEST(PipelineP3aTest,
      WorkerScanPromotesNumericFiltersAndReplaysConjunctErrors) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "4");
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("scan_filter_" + RandomString()));
@@ -3167,7 +3167,7 @@ TEST(PipelineP3aTest,
 
 TEST(PipelineP3aTest,
      SelectionReplayChargesOnlyLiveRowsAndDiscardsFailedPrefix) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("i", ValueType::kInt64)});
   const auto s = ColumnValueExp("s");
@@ -3382,7 +3382,7 @@ void CheckProjectedPackedScan(const char* scheme, bool lazy = false,
     }
 
     EXPECT_EQ(actual, expected);
-    const bool use_jit = keys <= kMaxJitCols && BytecodeEnabled() &&
+    const bool use_jit = keys <= kMaxJitCols && StageEvalEnabled() &&
                          JitInt64Kernels::Available();
     const bool dictionary = std::string_view(scheme) == "narrowdict" ||
                             std::string_view(scheme) == "DICT" ||
@@ -3516,7 +3516,7 @@ TEST(PipelineP3aTest, MixedPackedScanBoundsSpecializationsAndReusesLayouts) {
   // The fifth layout uses ordinary evaluation. All others, including
   // the sixth, count once per participating representation per region.
   const size_t packed =
-      BytecodeEnabled() && JitInt64Kernels::Available() ? regions - 1 : 0;
+      StageEvalEnabled() && JitInt64Kernels::Available() ? regions - 1 : 0;
   EXPECT_EQ(ctx.lamb_for_jit_batches.load(), packed);
   EXPECT_EQ(ctx.lamb_rle_jit_batches.load(), packed);
   EXPECT_EQ(ctx.lamb_dict_jit_batches.load(), packed);
@@ -5287,7 +5287,7 @@ TEST(PipelineP3aTest,
 }
 
 TEST(PipelineP3aTest, R4bCacheHitSkipsWarmupAndRespectsSizeMaxDisable) {
-  if (!BytecodeEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
+  if (!StageEvalEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
   using enum BinaryOperation;
   const std::string kDisable = std::to_string(SIZE_MAX);
   const Schema schema("t", {Column("x", ValueType::kInt64)});
@@ -6530,7 +6530,7 @@ TEST(PipelineP3aTest, UngroupedIntAggRunsSingleGroupKernel) {
 }
 
 TEST(PipelineP3aTest, ScanResidualFusesWithDownstreamProjectAndKeepsSimple) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const ScopedEnvVar parallel("TINYLAMB_DISABLE_PARALLEL_SCAN", nullptr);
   const ScopedEnvVar worker("TINYLAMB_DISABLE_WORKER_SCAN_FILTER", nullptr);
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
@@ -7539,7 +7539,7 @@ TEST(PipelineP3aTest, R13R14R15EmptySingletonDedupAndMarkMask) {
 }
 
 TEST(PipelineP3aTest, LowerBatchFusesFilterProjectAcrossPassThroughAndSpans) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   using enum BinaryOperation;
   ScopedEnvVar threshold_env("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
   ScopedEnvVar stage_env("TINYLAMB_DISABLE_STAGE_JIT", "0");

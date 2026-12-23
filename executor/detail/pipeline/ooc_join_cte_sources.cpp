@@ -20,6 +20,7 @@
 #include "executor/detail/work_table_index.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/statement.hpp"
 
 namespace tinylamb {
@@ -2828,7 +2829,7 @@ Status OocLazyCrossJoinSource::Open(PipelineContext* ctx) {
 bool OocLazyCrossJoinSource::SupportsParallelPull() const noexcept {
   if (cross_ctx_ == nullptr || cross_ctx_->kind != JoinKind::kInner ||
       (cross_ctx_->residual != nullptr &&
-       (!BytecodeEnabled() ||
+       (!StageEvalEnabled() ||
         relational_detail::ContainsQuery(cross_ctx_->residual))) ||
       AlwaysSpill() || left_.source == nullptr || right_.source == nullptr ||
       !right_.source->SupportsParallelPull()) {

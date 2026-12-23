@@ -37,7 +37,6 @@
 #include "executor/detail/window_eval.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
@@ -48,6 +47,7 @@
 #include "expression/parameter_slot.hpp"
 #include "expression/proto_text.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "index/index_scan_iterator.hpp"
@@ -1487,7 +1487,7 @@ CompiledScanFilter CompileScanFilter(const Exprs& predicates,
                                      const Schema& schema,
                                      const FilterCompileEnv* env,
                                      bool compile_residual) {
-  compile_residual = compile_residual && BytecodeEnabled();
+  compile_residual = compile_residual && StageEvalEnabled();
   if (predicates.empty()) {
     return CompileScanFilterUncached(predicates, schema, env, compile_residual);
   }
@@ -1973,7 +1973,7 @@ WorkerScanFilterPrograms CompileWorkerFilter(const CompiledScanFilter& filter,
     programs.complete = true;
     return programs;
   }
-  if (!BytecodeEnabled() || SchemaHasDuplicateNames(schema)) {
+  if (!StageEvalEnabled() || SchemaHasDuplicateNames(schema)) {
     return programs;
   }
   if (!filter.residual.empty()) {

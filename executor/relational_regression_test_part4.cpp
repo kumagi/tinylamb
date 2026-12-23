@@ -20,7 +20,6 @@
 #include "common/test_util.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "executor/relational_regression_test.hpp"
-#include "expression/bytecode.hpp"
 #include "table/tlcs_file.hpp"
 
 namespace tinylamb {

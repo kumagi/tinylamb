@@ -13,7 +13,6 @@
 
 #include "executor/detail/batch_expression.hpp"
 #include "executor_base.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/selection_vector.hpp"

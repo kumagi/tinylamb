@@ -19,7 +19,7 @@ Namespace `relational_detail`. Promotion to a real layer is an open item.
   group, NaN one peer, -0 folds, a case-insensitive key folds), shared by the
   relational grouping loop and the pipeline grouped aggregation sink
   (`OocGroupAggSink` in `pipeline/`) so both agree on "the same group".
-- `scan_filter.{hpp,cpp}` — `CompiledScanFilter` (+ residual bytecode):
+- `scan_filter.{hpp,cpp}` — `CompiledScanFilter` (+ residual stage/AST filter):
   `Match/LoadSource/FilterRelation`. `LoadSource` takes an optional
   `ScanRuntimeFilter` (group + projected column + comparison domain), the
   relational-path form of the dynamic join filter published in

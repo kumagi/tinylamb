@@ -36,6 +36,7 @@
 #include "expression/exact_sum.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/stage_opt.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
@@ -3631,7 +3632,7 @@ void OocGroupAggSink::BindReduction(
   compact_layout_ = std::move(bindings);
   child_stages_.reset();
   affine_guard_cache_.reset();
-  if (!children.empty() && BytecodeEnabled()) {
+  if (!children.empty() && StageEvalEnabled()) {
     auto stages = std::make_shared<ChildStages>();
     stages->outputs.resize(aggregates_.size(), SIZE_MAX);
     stages->keys.resize(aggregates_.size(), SIZE_MAX);
@@ -7478,7 +7479,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
     }
     if (child_stages_ && child_stages_->keys[ai] != SIZE_MAX) continue;
     if ((compact_capable_ || (group_keys_.empty() && all_combinable_)) &&
-        agg->Child() != nullptr && BytecodeEnabled()) {
+        agg->Child() != nullptr && StageEvalEnabled()) {
       agg_direct_slots_[ai].volatile_child = ContainsVolatileCall(agg->Child());
       auto& program = agg_child_programs_[ai];
       if (program.emplace(agg->Child(), input_schema_, ai).Empty()) {

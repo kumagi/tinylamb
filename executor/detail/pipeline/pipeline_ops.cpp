@@ -28,7 +28,6 @@
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/tile_view_adapter.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/constant_value.hpp"
@@ -38,6 +37,7 @@
 #include "expression/interval_expression.hpp"
 #include "expression/lamb_numeric.hpp"
 #include "expression/lamb_stage_arena.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/tier_c0.hpp"
 #include "expression/tile_builtin.hpp"
@@ -2319,7 +2319,7 @@ void ParallelTableScanSource::SetRowFilter(
   varchar_peek_compares_ = relational_detail::BuildVarcharPeeks(
       filter, projection_ ? &*projection_ : nullptr, table_->GetSchema());
   row_filter_conjuncts_ = std::move(conjuncts);
-  if (!row_filter_conjuncts_.empty() && BytecodeEnabled()) {
+  if (!row_filter_conjuncts_.empty() && StageEvalEnabled()) {
     Expression combined = row_filter_conjuncts_[0];
     for (size_t i = 1; i < row_filter_conjuncts_.size(); ++i) {
       if (combined && row_filter_conjuncts_[i]) {
@@ -7825,7 +7825,7 @@ FilterOp::FilterOp(Expression predicate, Schema input_schema,
     } else {
       compiled->always_false = true;
     }
-  } else if (predicate_ && BytecodeEnabled()) {
+  } else if (predicate_ && StageEvalEnabled()) {
     // Projection pruning can change slot ordinals. Require an exact match
     // against the actual physical input before attaching generated code.
     LambLiteralFrame literals;
@@ -11030,7 +11030,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         return ExprContainsQuery(named.expression);
       });
   if (stage && stage->masked_call && compiled->has_query &&
-      expressions_.size() == 1 && BytecodeEnabled()) {
+      expressions_.size() == 1 && StageEvalEnabled()) {
     const auto& expr = expressions_.front().expression;
     if (LambProjectionStage::MatchCall(expr, input_schema_) ==
         stage->masked_call) {
@@ -11050,7 +11050,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
     compiled->is_direct = true;
   } else {
     compiled->direct_cols.clear();
-    if (BytecodeEnabled()) {
+    if (StageEvalEnabled()) {
       auto& outputs = compiled->outputs;
       outputs.reserve(expressions_.size());
       bool matches =
@@ -11183,7 +11183,7 @@ ProjectOp::ProjectOp(std::vector<NamedExpression> expressions,
         compiled->output_jit =
             std::make_unique<LambSelectionKernel[]>(outputs.size());
       }
-      // A stale descriptor or any bytecode fallback invalidates the pair.
+      // A stale descriptor or any scalar fallback invalidates the pair.
       if (matches && !stage->result_slots.empty())
         matches = stage->items.size() == 1 && compiled->dag &&
                   compiled->dag->stage == stage->items.front();

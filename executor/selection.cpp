@@ -19,7 +19,6 @@
 #include "executor/simd_comparison.hpp"
 #include "executor_base.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/data_chunk.hpp"
@@ -27,6 +26,7 @@
 #include "expression/in_expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/unary_expression.hpp"
 #include "page/row_position.hpp"
 #include "transaction/transaction.hpp"
@@ -208,7 +208,7 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
       program_(exp_, schema_),
       jit_threshold_rows_(jit_threshold_rows),
       jit_early_promotion_rows_(JitEarlyPromotionRows()) {
-  if (BytecodeEnabled() && jit_threshold_rows_ > 0 &&
+  if (StageEvalEnabled() && jit_threshold_rows_ > 0 &&
       jit_threshold_rows_ >= jit_early_promotion_rows_ && exp_ &&
       exp_->Type() == TypeTag::kBinaryExp &&
       IsComparison(exp_->AsBinaryExpression().Op())) {
@@ -271,7 +271,7 @@ Selection::Selection(Expression exp, Schema schema, Executor src,
       }
     }
   }
-  if (!BytecodeEnabled() || !program_.Empty()) return;
+  if (!StageEvalEnabled() || !program_.Empty()) return;
   // When the whole predicate cannot compile (a single IS NOT NULL / IN over
   // a function / LIKE conjunct is enough), compile the conjuncts that CAN be
   // lowered so NextBatch evaluates them batch-wise and pays the per-row AST

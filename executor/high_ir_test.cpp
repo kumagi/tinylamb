@@ -43,6 +43,7 @@
 #include "expression/lamb_facts.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/statement.hpp"
 #include "expression/tile_builtin.hpp"
@@ -237,7 +238,7 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
     bool exhausted = false, handled = false;
     ASSERT_SUCCESS(
         ProcessInPlaceSelectionChunk(op, &ctx, &copy, &exhausted, &handled));
-    if (BytecodeEnabled()) {
+    if (StageEvalEnabled()) {
       ASSERT_TRUE(handled);
     }
     if (!handled) {
@@ -252,7 +253,7 @@ TEST(HighProgramTest, SelectionPromotionCountsAllWorkersOfOneActivation) {
   EXPECT_EQ(ctx.lamb_select_jit_batches.load(), 0U);
   run(*b);
   const auto calls =
-      JitInt64Kernels::Available() && BytecodeEnabled() ? 1U : 0U;
+      JitInt64Kernels::Available() && StageEvalEnabled() ? 1U : 0U;
   EXPECT_EQ(ctx.lamb_select_jit_batches.load(), calls);
   EXPECT_FALSE(next.ObservedRows());
   const auto observed = root.ObservedRows();
@@ -630,7 +631,7 @@ TEST(HighProgramTest, FusedSelectionProjectsOnlyPassingLogicalRows) {
     EXPECT_EQ(input.RowAt(i)[0], Value(18));
     EXPECT_EQ(input.PositionAt(i), RowPosition(12, 7));
   }
-  if (BytecodeEnabled() && JitInt64Kernels::Available()) ++calls;
+  if (StageEvalEnabled() && JitInt64Kernels::Available()) ++calls;
   EXPECT_EQ(ctx.lamb_fused_jit_batches.load(), calls);
   DataChunk overflow(schema);
   overflow.Append(Row({Value(1), Value(3)}));
@@ -645,7 +646,7 @@ TEST(HighProgramTest, FilterProjectResumesAtPullBoundariesAndStopsOnce) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("pull_pair_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
-  const bool jit = JitInt64Kernels::Available() && BytecodeEnabled();
+  const bool jit = JitInt64Kernels::Available() && StageEvalEnabled();
   const size_t warm =
       (JitDefaultThresholdRows() / kDefaultVectorSize + 1) * kDefaultVectorSize;
   for (bool overflow : {false, true}) {
@@ -708,7 +709,7 @@ TEST(HighProgramTest, FilterProjectResumesAtPullBoundariesAndStopsOnce) {
 
 TEST(HighProgramTest, SharedDecimalIntermediatesStayInsideOneLane) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   using enum BinaryOperation;
   const Schema schema("t", {Column("n", ValueType::kNumeric)});
   const auto n = ColumnValueExp("t.n");
@@ -936,7 +937,7 @@ TEST(HighProgramTest, DecimalDagRebasesTextAndDecimalBodiesIndependently) {
 
 TEST(HighProgramTest, SharedNumericRootsReplayInProjectionOrder) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   using enum BinaryOperation;
   const Schema schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
@@ -1007,7 +1008,7 @@ TEST(HighProgramTest, SharedNumericRootsReplayInProjectionOrder) {
 
 TEST(HighProgramTest, SharedPredicatesKeepNullsAndEagerBooleanDomains) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   using enum BinaryOperation;
   const Schema schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
@@ -1108,7 +1109,7 @@ TEST(HighProgramTest, SharedPredicatesKeepNullsAndEagerBooleanDomains) {
 
 TEST(HighProgramTest, SharedNumericCastsPreserveRecoveryAndUnaryIdentity) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("d", ValueType::kDouble)});
   auto cast = [](bool safe) {
     return CastExpressionExp(ColumnValueExp("t.d"), "INT64", safe);
@@ -1162,7 +1163,7 @@ TEST(HighProgramTest, SharedNumericCastsPreserveRecoveryAndUnaryIdentity) {
 
 TEST(HighProgramTest, SharedBuiltinCallsKeepFunctionArityAndOperandOrder) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   auto a = ColumnValueExp("t.a"), b = ColumnValueExp("t.b");
@@ -1284,7 +1285,7 @@ TEST(HighProgramTest, SharedScalarDefinitionsKeepQuerySlotsIndependent) {
 }
 
 TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   using enum BinaryOperation;
   const Schema schema(
@@ -1369,7 +1370,7 @@ TEST(HighProgramTest, FilterProductFeedsSharedProjectionRootsOnPassingRows) {
 }
 
 TEST(HighProgramTest, PassingRowsReuseOnlyDemandedShortCircuitOperands) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   using enum BinaryOperation;
   const Schema schema(
@@ -1459,7 +1460,7 @@ TEST(HighProgramTest, PassingRowsReuseOnlyDemandedShortCircuitOperands) {
 }
 
 TEST(HighProgramTest, PassingRowReplayReportsLaterFilterFailureFirst) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   using enum BinaryOperation;
   const Schema schema(
@@ -1574,8 +1575,8 @@ TEST(HighProgramTest, FusedProjectionCommitsMixedOutputsTogether) {
   ASSIGN_OR_ASSERT_FAIL(bool, fused,
                         RunFusedStageChunk(project, &ctx, input, select, &out));
 
-  const bool jit = BytecodeEnabled() && JitInt64Kernels::Available();
-  ASSERT_EQ(fused, BytecodeEnabled());
+  const bool jit = StageEvalEnabled() && JitInt64Kernels::Available();
+  ASSERT_EQ(fused, StageEvalEnabled());
   if (!fused) return;
   ASSERT_EQ(out.Size(), 4U);
   ASSERT_EQ(out.ColumnCount(), outputs.size());
@@ -1667,7 +1668,7 @@ TEST(HighProgramTest, TypedScalarStageBindsMixedInputsBeforeFusion) {
   EXPECT_TRUE(out.RowAt(1)[0].IsNull());
   EXPECT_EQ(out.RowAt(2)[0], Value(1.25));
 
-  if (BytecodeEnabled() && JitInt64Kernels::Available()) {
+  if (StageEvalEnabled() && JitInt64Kernels::Available()) {
     DataChunk warm(schema);
     for (size_t i = 0; i < kDefaultVectorSize; ++i)
       warm.Append(Row({Value(1), Value(2.0)}));
@@ -1790,7 +1791,7 @@ TEST(HighProgramTest, NestedLogicalStagesShortCircuitInSelectionOrder) {
       }
     }
 
-    if (!BytecodeEnabled() || !JitInt64Kernels::Available() ||
+    if (!StageEvalEnabled() || !JitInt64Kernels::Available() ||
         JitDefaultThresholdRows() > 1000000)
       continue;
     const auto increment = BinaryExpressionExp(ColumnValueExp("t.d"), kAdd,
@@ -2529,7 +2530,7 @@ TEST(HighProgramTest, RegexBuiltinsRespectMasksNullsAndRecovery) {
 }
 
 TEST(HighProgramTest, CalendarUnitsPreserveNullDefaultsAndErrors) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   using enum ValueType;
   using Id = ScalarFunctionId;
   const Schema schema(
@@ -2572,7 +2573,7 @@ TEST(HighProgramTest, CalendarUnitsPreserveNullDefaultsAndErrors) {
 }
 
 TEST(HighProgramTest, CalendarThirdArgumentRebindsWithoutRecompilation) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema(
       "t", {Column("a", ValueType::kDate), Column("b", ValueType::kDate)});
   const auto diff = [](const char* unit) {
@@ -3598,7 +3599,7 @@ TEST(HighProgramTest, InSetRebindsDenseAndSparseKeysWithCopiedFrames) {
 
 TEST(HighProgramTest,
      ComputedSlicesSurvivePassingRowsAndDistinctThirdOperands) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("p", ValueType::kVarChar),
@@ -3678,7 +3679,7 @@ TEST(HighProgramTest,
 }
 
 TEST(HighProgramTest, PassingDecimalSumFeedsRetainedAndNullableRoots) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   using enum BinaryOperation;
   const Schema schema("t", {Column("n", ValueType::kNumeric)});
@@ -3759,7 +3760,7 @@ TEST(HighProgramTest, PassingDecimalSumFeedsRetainedAndNullableRoots) {
 }
 
 TEST(HighProgramTest, BorrowedSliceInputsFeedSharedPassingRows) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   ScopedEnvVar threshold("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   const Schema schema(
       "t", {Column("s", ValueType::kVarChar), Column("b", ValueType::kBytes)});
@@ -3834,7 +3835,7 @@ TEST(HighProgramTest, BorrowedSliceInputsFeedSharedPassingRows) {
 
 TEST(HighProgramTest, SharedSliceRootsSurviveLaterLanesAndFixedOutputs) {
   TestTileBindPool tile_bind_pool;
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   for (auto type : {ValueType::kVarChar, ValueType::kBytes}) {
     SCOPED_TRACE(static_cast<int>(type));
     const Schema schema("t", {Column("x", type)});
@@ -5492,7 +5493,7 @@ TEST(HighProgramTest, RepeatStagesPreserveCountErrorsAndShortCircuit) {
 }
 
 TEST(HighProgramTest, PaddingUsesInputUnitsAndPreservesErrorOrder) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   using enum ValueType;
   const Schema schema(
       "t", {Column("s", kVarChar), Column("b", kBytes), Column("n", kInt64),
@@ -5549,7 +5550,7 @@ TEST(HighProgramTest, PaddingUsesInputUnitsAndPreservesErrorOrder) {
 
 TEST(HighProgramTest, ReplaceSharesDynamicArgumentsAndBindsLiteralReplacement) {
   TestTileBindPool tile_bind_pool;
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   for (unsigned mask = 0; mask < 8; ++mask) {
     SCOPED_TRACE(mask);
     auto kind = [mask](unsigned bit) {
@@ -5689,7 +5690,7 @@ TEST(HighProgramTest, TernaryDagValidatesAndTracksTheLengthDependency) {
 
 TEST(HighProgramTest, SharedSubstringUsesTheThirdOperandAcrossRebindings) {
   TestTileBindPool tile_bind_pool;
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   for (auto type : {ValueType::kVarChar, ValueType::kBytes}) {
     SCOPED_TRACE(static_cast<int>(type));
     const Schema schema(
@@ -6944,7 +6945,7 @@ TEST(HighProgramTest, BuiltinStageCatchesCheckedArithmeticWithoutReplay) {
 }
 
 TEST(HighProgramTest, UnaryFilterSkipsInvalidBoolOnlyOnDecisiveLanes) {
-  if (!BytecodeEnabled() || JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  if (!StageEvalEnabled() || JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
   const Schema schema("t", {Column("v", ValueType::kInt64)});
   const auto v = ColumnValueExp("t.v");
   const auto skip = BinaryExpressionExp(v, BinaryOperation::kEquals,
@@ -7073,7 +7074,7 @@ TEST(HighProgramTest, NumericBranchesEvaluateOnlySelectedArms) {
 }
 
 TEST(HighProgramTest, SelectionEvaluatesBothScalarOperandsInLogicalOrder) {
-  if (!BytecodeEnabled() || JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
+  if (!StageEvalEnabled() || JitDefaultThresholdRows() > 1000000) GTEST_SKIP();
   const Schema schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   auto make = [](int c) {
@@ -7196,7 +7197,7 @@ TEST(HighProgramTest,
 }
 
 TEST(HighProgramTest, SelectedFilterTracksLogicalRowsAndKeepsPhysicalIds) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   const auto predicate =
       BinaryExpressionExp(ColumnValueExp("t.k"), BinaryOperation::kLessThan,
@@ -7329,7 +7330,7 @@ TEST(HighProgramTest, ProjectionBindsPhysicalSlotsWithoutAnAttachedStage) {
   EXPECT_TRUE(output.RowAt(1)[0].IsNull());
   EXPECT_EQ(output.RowAt(2)[0], Value(10));
   EXPECT_EQ(ctx.lamb_project_jit_batches.load(),
-            BytecodeEnabled() && JitInt64Kernels::Available() ? 1U : 0U);
+            StageEvalEnabled() && JitInt64Kernels::Available() ? 1U : 0U);
 }
 
 TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
@@ -7345,7 +7346,7 @@ TEST(HighProgramTest, ProjectionRebindsSelectionAndBuffersAfterGuardFailure) {
   PipelineContext ctx(nullptr, QueryMemoryGrant{});
   DataChunk in(schema), out;
   bool exhausted = false;
-  const bool jit = BytecodeEnabled() && JitInt64Kernels::Available();
+  const bool jit = StageEvalEnabled() && JitInt64Kernels::Available();
   in.Append(Row({Value(4)}));
   in.Append(Row({Value(9)}));
   in.SetSelection(std::array<uint32_t, 3>{1, 0, 1});
@@ -7443,7 +7444,7 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   EXPECT_EQ(batch.RowAt(1)[1], Value(2));
   EXPECT_FALSE(exec.NextBatch(&batch));
   ASSERT_SUCCESS(exec.GetStatus());
-  const bool jit = JitInt64Kernels::Available() && BytecodeEnabled();
+  const bool jit = JitInt64Kernels::Available() && StageEvalEnabled();
   EXPECT_EQ(exec.Metrics().lamb_project_jit_batches, jit ? 1U : 0U);
 
   ProjectOp op(columns, schema, stage);
@@ -7468,7 +7469,7 @@ TEST(HighProgramTest, DirectProjectionFromLambChecksOverflowBeforeCommit) {
   bool handled = false;
   ASSERT_SUCCESS(
       ProcessInPlaceSelectionChunk(op, &ctx, &input, &exhausted, &handled));
-  if (BytecodeEnabled()) {
+  if (StageEvalEnabled()) {
     ASSERT_TRUE(handled);
     ASSERT_EQ(input.Size(), 4U);
     EXPECT_TRUE(input.RowAt(0)[0].IsNull());
@@ -7535,7 +7536,7 @@ TEST(HighProgramTest,
     OocQueryMetrics metrics;
     OocQueryScope scope(&metrics, &ctx.grant);
     const bool jit =
-        budget > 1 && BytecodeEnabled() && JitInt64Kernels::Available();
+        budget > 1 && StageEvalEnabled() && JitInt64Kernels::Available();
     input.SetSelection(std::array<uint32_t, 6>{3, 1, 2, 1, 3, 2});
 
     ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &out, &exhausted));
@@ -7554,9 +7555,9 @@ TEST(HighProgramTest,
 
     // The second expression fails on the first logical row. Column-wise
     // replay must still report the earlier expression's overflow. With
-    // bytecode disabled the existing AST evaluator works row by row.
+    // stage evaluation disabled the existing AST evaluator works row by row.
     input.SetSelection(std::array<uint32_t, 3>{4, 1, 0});
-    const auto expected = BytecodeEnabled()
+    const auto expected = StageEvalEnabled()
                               ? inc->TryEvaluate(input.RowAt(2), schema)
                               : ratio->TryEvaluate(input.RowAt(0), schema);
     ASSERT_FALSE(expected.HasValue());
@@ -7676,7 +7677,7 @@ TEST(HighProgramTest, CheckedMultiplyAddPreservesIntermediateOverflow) {
     EXPECT_EQ(actual.GetCode(), expected.GetStatus().GetCode());
     EXPECT_TRUE(out.Empty());
   }
-  const bool jit = JitInt64Kernels::Available() && BytecodeEnabled();
+  const bool jit = JitInt64Kernels::Available() && StageEvalEnabled();
   EXPECT_EQ(ctx.lamb_project_jit_batches.load(), jit ? 3U : 0U);
 }
 
@@ -7754,7 +7755,7 @@ TEST(HighProgramTest, DirectSelectionRunsFromLambThroughPipelineExecutor) {
             std::string::npos);
   EXPECT_EQ(expected, n);
   EXPECT_EQ(exec.Metrics().lamb_select_jit_batches, filter->DirectJitBatches());
-  if (JitInt64Kernels::Available() && BytecodeEnabled() &&
+  if (JitInt64Kernels::Available() && StageEvalEnabled() &&
       JitDefaultThresholdRows() <= n)
     EXPECT_GT(filter->DirectJitBatches(), 0U);
   else
@@ -8104,7 +8105,7 @@ TEST(HighProgramTest, TopKValidatesWideSumsBeforeDiscardingGroups) {
 }
 
 TEST(HighProgramTest, ComputedGroupKeyFeedsOnlyIdenticalBoundTransitions) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   const Schema output(
       "o",
@@ -8262,7 +8263,7 @@ TEST(HighProgramTest, DecimalReductionSurvivesPlanImportAndBinding) {
   EXPECT_EQ(result[0].AsNumeric().Scale(), 4);
   EXPECT_EQ(exec->NextBatch(&out), 0U);
   ASSERT_SUCCESS(exec->GetStatus());
-  if (BytecodeEnabled()) {
+  if (StageEvalEnabled()) {
     std::ostringstream dump;
     exec->Dump(dump, 0);
     const bool jit = JitInt64Kernels::Available() &&
@@ -8327,10 +8328,10 @@ TEST(HighProgramTest, ReductionBindsSparseTypedOperandsThroughLowering) {
   ASSERT_SUCCESS(exec->GetStatus());
   std::ostringstream dump;
   exec->Dump(dump, 0);
-  const bool jit = BytecodeEnabled() && JitInt64Kernels::Available() &&
+  const bool jit = StageEvalEnabled() && JitInt64Kernels::Available() &&
                    !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
   const auto expected = std::string(" lamb_agg_batches=") +
-                        (BytecodeEnabled() ? "1" : "0") +
+                        (StageEvalEnabled() ? "1" : "0") +
                         " lamb_agg_jit_attempts=" + (jit ? "1 " : "0 ");
   EXPECT_NE(dump.str().find(expected), std::string::npos) << dump.str();
 }
@@ -8379,7 +8380,7 @@ TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
     sink.BindReduction(edge.Rows(), edge.Multiplicity(reduce->bindings->use),
                        reduce->bindings, reduce->child_stages);
   };
-  if (BytecodeEnabled()) {
+  if (StageEvalEnabled()) {
     PipelineContext ctx(nullptr, QueryMemoryGrant{}, 3);
     OocGroupAggSink sink(schema, keys, aggs, output);
     bind(sink);
@@ -8425,8 +8426,8 @@ TEST(HighProgramTest, SelectedReductionMixesPhysicalAndComputedOperands) {
       std::ostringstream explain;
       sink.DumpExplain(explain, 0);
       EXPECT_EQ(explain.str().find("lamb_agg_batches=") != std::string::npos,
-                stage && BytecodeEnabled());
-      if (BytecodeEnabled() && JitInt64Kernels::Available() &&
+                stage && StageEvalEnabled());
+      if (StageEvalEnabled() && JitInt64Kernels::Available() &&
           !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
         EXPECT_NE(explain.str().find("jit_group_agg="), std::string::npos);
       }
@@ -9274,10 +9275,10 @@ TEST(HighProgramTest, MaskedCallPreservesSelectionAndFirstError) {
   EXPECT_TRUE(output.RowAt(3)[0].IsNull());
   EXPECT_EQ(output.PositionAt(3), RowPosition(4, 2));
   EXPECT_EQ(ctx.lamb_project_jit_batches.load(),
-            BytecodeEnabled() && JitInt64Kernels::Available() ? 1U : 0U);
+            StageEvalEnabled() && JitInt64Kernels::Available() ? 1U : 0U);
   std::ostringstream explain;
   op.DumpExplain(explain, 0);
-  if (BytecodeEnabled())
+  if (StageEvalEnabled())
     EXPECT_NE(explain.str().find("lamb_masked_call_batches=1"),
               std::string::npos);
   calls.seen.clear();
@@ -11968,7 +11969,7 @@ TEST(HighProgramTest, CommandFailureCannotReplayEffects) {
 }
 
 TEST(HighProgramTest, SelectedBytecodeReadsOnlyLiveRowsAndKeepsCodes) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   Schema schema(
       "t", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
   auto dict = std::make_shared<const std::vector<std::string>>(
@@ -12083,7 +12084,7 @@ TEST(HighProgramTest, ParallelOutputDrainsPartialSelectedBatchesAcrossWaves) {
 }
 
 TEST(HighProgramTest, LastUseDonatesOnlyAfterAllReadersFinish) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   auto source = Input("t");
   auto add = BinaryExpressionExp(ColumnValueExp("t.x"), BinaryOperation::kAdd,
                                  ColumnValueExp("t.k"));
@@ -13543,7 +13544,7 @@ TEST(HighProgramTest, SingleInputRootsFollowTheSelectedRowDomain) {
 }
 
 TEST(HighProgramTest, InputStagePromotionStaysLocalAndReadsSelectedRows) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("k", ValueType::kInt64)});
   const auto column = ColumnValueExp("t.k");
   ASSERT_TRUE(std::holds_alternative<LambProjectionStage::Bound>(
@@ -14108,7 +14109,7 @@ TEST(HighProgramTest, StageScratchIsReusedWhileOpenAndReleasedOnReclaim) {
   ASSERT_SUCCESS(op.Open(&ctx));
   ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &out, &exhausted));
   const size_t first_used = ctx.grant.UsedBytes();
-  const bool jit = BytecodeEnabled() && JitInt64Kernels::Available();
+  const bool jit = StageEvalEnabled() && JitInt64Kernels::Available();
   if (jit) EXPECT_GT(first_used, 0U);
 
   // Subsequent batches reuse the same reservation without growing UsedBytes.
@@ -14190,10 +14191,10 @@ TEST(HighProgramTest, StageScratchIsReusedWhileOpenAndReleasedOnReclaim) {
   EXPECT_EQ(agg_ctx.grant.UsedBytes(), agg_used);
   ASSERT_SUCCESS(sink.OnSpillRequested(&agg_ctx));
   const size_t after_spill = agg_ctx.grant.UsedBytes();
-  if (BytecodeEnabled()) EXPECT_LT(after_spill, agg_used);
+  if (StageEvalEnabled()) EXPECT_LT(after_spill, agg_used);
   ASSERT_SUCCESS(TestConsumeChunk(sink, &agg_ctx, 0, input));
   const size_t after_third = agg_ctx.grant.UsedBytes();
-  if (BytecodeEnabled()) EXPECT_GT(after_third, after_spill);
+  if (StageEvalEnabled()) EXPECT_GT(after_third, after_spill);
   ASSERT_SUCCESS(sink.Combine(&agg_ctx));
   EXPECT_EQ(agg_ctx.grant.UsedBytes(), after_spill);
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
@@ -15590,7 +15591,7 @@ TEST(HighProgramTest, ReduceWorkingSetMatchesBoundedScalarAggregate) {
 }
 
 TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
-  if (!BytecodeEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
+  if (!StageEvalEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
   const ScopedEnvVar clear_disable("TINYLAMB_DISABLE_STAGE_JIT", nullptr);
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
 
@@ -15903,7 +15904,7 @@ TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
 }
 
 TEST(HighProgramTest, B3MergeLiteralCseEqGroupAndRebindGuard) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   using Op = BinaryOperation;
   using Kind = LambScalar::Kind;
   const Schema schema(
@@ -16026,7 +16027,7 @@ TEST(HighProgramTest, B3MergeLiteralCseEqGroupAndRebindGuard) {
 
 TEST(HighProgramTest, B3DerivedFrameMatchMergeAndCopyRelocation) {
   TestTileBindPool tile_bind_pool;
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   ScopedEnvVar fast("TINYLAMB_DISABLE_FAST_IN", "0");
   using Op = BinaryOperation;
   using Kind = LambScalar::Kind;
@@ -16114,7 +16115,7 @@ TEST(HighProgramTest, B3DerivedFrameMatchMergeAndCopyRelocation) {
 }
 
 TEST(HighProgramTest, B3StageProgramWiredAcrossFilterMapAndReduce) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   using Op = BinaryOperation;
   const Schema schema(
       "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
@@ -18791,7 +18792,7 @@ TEST(HighProgramTest, ExplainEmitsRuleCountsDowngradesAndExplainIr) {
 }
 
 TEST(HighProgramTest, FilterPushdownKeepsOnlyResidualSuffixInFilterOp) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("filt_suf_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });

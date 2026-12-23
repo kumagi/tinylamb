@@ -40,7 +40,6 @@
 #include "executor/detail/ooc/tuple_row_layout.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "expression/aggregate_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/named_expression.hpp"

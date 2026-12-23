@@ -68,6 +68,7 @@
 #include "expression/jit_runtime.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/query_expression.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
 #include "page/row_position.hpp"
@@ -178,7 +179,7 @@ TEST(SelectionExecutorTest, RuntimeColumnTypesControlPruning) {
 }
 
 TEST(BatchExpressionTest, IntegerFilterRootsUseNonzeroTruthAndKeepUnknown) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema("s", {Column("x", ValueType::kInt64)});
   const auto x = ColumnValueExp("x");
   DataChunk input(schema);
@@ -211,7 +212,7 @@ TEST(BatchExpressionTest, IntegerFilterRootsUseNonzeroTruthAndKeepUnknown) {
 }
 
 TEST(BatchExpressionTest, LogicalColumnsCheckOnlyDemandedBooleanOperands) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema(
       "s", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   const auto a = ColumnValueExp("a"), b = ColumnValueExp("b");
@@ -308,7 +309,7 @@ TEST(BatchExpressionTest, LogicalColumnsCheckOnlyDemandedBooleanOperands) {
 }
 
 TEST(BatchExpressionTest, PredicateAndProjectedBooleanPromoteIndependently) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
   const Schema schema("s", {Column("x", ValueType::kInt64)});
   const auto expr =
@@ -335,7 +336,7 @@ TEST(BatchExpressionTest, PredicateAndProjectedBooleanPromoteIndependently) {
 }
 
 TEST(BatchExpressionTest, CacheHitSkipsWarmupUnlessStageJitDisabled) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const ScopedEnvVar clear_disable("TINYLAMB_DISABLE_STAGE_JIT", nullptr);
   const Schema schema("s", {Column("x", ValueType::kInt64)});
   const auto expr = BinaryExpressionExp(
@@ -504,7 +505,7 @@ TEST(SelectionExecutorTest, NumericStagePromotesAcrossSelectedBatches) {
 
     ASSERT_EQ(selection.GetStatus(), Status::kSuccess);
     EXPECT_EQ(selection.JitBatches(),
-              BytecodeEnabled() && JitInt64Kernels::Available() ? batch : 0U);
+              StageEvalEnabled() && JitInt64Kernels::Available() ? batch : 0U);
     size_t kept = 0;
     for (size_t i = 0; i < input.Size(); ++i) {
       const auto result = predicate->Evaluate(input.RowAt(i), schema);

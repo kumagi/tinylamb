@@ -44,7 +44,6 @@
 #include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -53,6 +52,7 @@
 #include "expression/interval_expression.hpp"
 #include "expression/jit_runtime.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/state_ir.hpp"
 #include "expression/statement.hpp"
@@ -429,7 +429,7 @@ TEST(PipelineP3bTest, JoinPairMatchesAstOnNullAndArithmeticErrors) {
       BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kAdd,
                           ConstantValueExp(Value(1))));
   ctx.BindResidual(ctx.residual);
-  if (BytecodeEnabled()) ASSERT_TRUE(ctx.pair_predicate);
+  if (StageEvalEnabled()) ASSERT_TRUE(ctx.pair_predicate);
   BatchExpression::RowEvaluator ast(nullptr), bound(ctx.pair_predicate.get());
   const Row left({Value(4)});
 
@@ -5488,14 +5488,14 @@ TEST(PipelineP3bTest, ReductionBorrowsDistinctMasksAndSelectedFloatingLanes) {
                                 Value(8),   Value(229.25), Value(3.5)};
     if (grouped) expected.insert(expected.begin(), Value(9));
     EXPECT_EQ(result.RowAt(0), Row(expected));
-    if (BytecodeEnabled() && JitInt64Kernels::Available() &&
+    if (StageEvalEnabled() && JitInt64Kernels::Available() &&
         !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT"))
       EXPECT_EQ(ctx.lamb_agg_fused_batches.load(), 1U);
   }
 }
 
 TEST(PipelineP3bTest, ReductionSharesDecimalBeforeFixedWidthTransitions) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("x", ValueType::kNumeric)});
   const Schema output(
       "o", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
@@ -5552,7 +5552,7 @@ TEST(PipelineP3bTest, ReductionSharesDecimalBeforeFixedWidthTransitions) {
 TEST(PipelineP3bTest,
      DecimalReductionKeepsSelectedWordsUntilAllTransitionsFinish) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("x", ValueType::kNumeric)});
   const auto x = ColumnValueExp("t.x");
   const auto twice = BinaryExpressionExp(x, BinaryOperation::kAdd, x);
@@ -5638,7 +5638,7 @@ TEST(PipelineP3bTest,
 }
 
 TEST(PipelineP3bTest, DecimalReductionSharesNullableInputsAcrossTransitions) {
-  if (!BytecodeEnabled()) GTEST_SKIP();
+  if (!StageEvalEnabled()) GTEST_SKIP();
   const Schema schema("t", {Column("x", ValueType::kNumeric)});
   const Schema output(
       "o",
@@ -5761,18 +5761,18 @@ TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
     ASSERT_EQ(result.Size(), 1U);
     EXPECT_EQ(result.RowAt(0), Row({Value(36), Value(40), Value(4)}));
     // The two roots share x and x+x, but not their literal slots.
-    const bool jit = BytecodeEnabled() && JitInt64Kernels::Available() &&
+    const bool jit = StageEvalEnabled() && JitInt64Kernels::Available() &&
                      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
     EXPECT_EQ(ctx.lamb_agg_jit_attempts.load(), jit && !full ? 2U : 0U);
     EXPECT_EQ(ctx.lamb_agg_fused_batches.load(),
-              BytecodeEnabled() && !full ? 2U : 0U);
+              StageEvalEnabled() && !full ? 2U : 0U);
     std::ostringstream explain;
     sink.DumpExplain(explain, 0);
     EXPECT_EQ(explain.str().find("lamb_agg_dag_defs=6") != std::string::npos,
-              BytecodeEnabled());
+              StageEvalEnabled());
     EXPECT_EQ(explain.str().find("lamb_agg_fused_batches=2 outputs=2") !=
                   std::string::npos,
-              BytecodeEnabled() && !full);
+              StageEvalEnabled() && !full);
   }
 
   // The second child overflows on physical row zero. A sink filter must
@@ -8140,7 +8140,7 @@ TEST(PipelineP3bTest,
               ColumnValueExp("lk"), BinaryOperation::kEquals,
               BinaryExpressionExp(ColumnValueExp("rk"), BinaryOperation::kAdd,
                                   ConstantValueExp(Value(1)))));
-      if (BytecodeEnabled()) ASSERT_TRUE(context->pair_predicate);
+      if (StageEvalEnabled()) ASSERT_TRUE(context->pair_predicate);
       OocLazyCrossJoinSource join(
           context,
           {.source = std::make_shared<RowVectorSource>(left),
@@ -8445,11 +8445,11 @@ TEST(PipelineP3bTest, FilterProjectEndToEndAndErrorSemantics) {
   }
 
   auto run_query = [&](const char* sql,
-                       bool disable_bytecode) -> std::vector<Row> {
+                       bool disable_stage) -> std::vector<Row> {
     const ScopedEnvVar no_jit("TINYLAMB_DISABLE_STAGE_JIT",
-                              disable_bytecode ? "1" : nullptr);
-    const ScopedEnvVar no_bytecode("TINYLAMB_DISABLE_BYTECODE",
-                                   disable_bytecode ? "1" : nullptr);
+                              disable_stage ? "1" : nullptr);
+    const ScopedEnvVar no_stage("TINYLAMB_JIT_TIER",
+                                disable_stage ? "ast" : nullptr);
     auto ctx = db->BeginReadOnlyContext();
     auto res = eng.Execute(ctx, sql);
     EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
@@ -8537,11 +8537,11 @@ TEST(PipelineP3bTest, FilterScalarAggEndToEndEmptyOverflowAndParallel) {
   }
 
   auto run_query = [&](const char* sql,
-                       bool disable_bytecode) -> std::vector<Row> {
+                       bool disable_stage) -> std::vector<Row> {
     const ScopedEnvVar no_jit("TINYLAMB_DISABLE_STAGE_JIT",
-                              disable_bytecode ? "1" : nullptr);
-    const ScopedEnvVar no_bytecode("TINYLAMB_DISABLE_BYTECODE",
-                                   disable_bytecode ? "1" : nullptr);
+                              disable_stage ? "1" : nullptr);
+    const ScopedEnvVar no_stage("TINYLAMB_JIT_TIER",
+                                disable_stage ? "ast" : nullptr);
     auto ctx = db->BeginReadOnlyContext();
     auto res = eng.Execute(ctx, sql);
     EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
@@ -15080,7 +15080,7 @@ TEST(PipelineP3bTest, UngroupedAggFusedSumDoubleLazyCompileAndMixedSiblingJit) {
     ASSERT_SUCCESS(w.PreCommit());
   }
 
-  const bool jit_on = BytecodeEnabled() && JitInt64Kernels::Available() &&
+  const bool jit_on = StageEvalEnabled() && JitInt64Kernels::Available() &&
                       !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
   auto count_dumps = [](const std::filesystem::path& dir,
                         std::string_view needle) {
@@ -15717,7 +15717,7 @@ TEST(PipelineP3bTest, GroupedJitAggExceedingL2PrefetchThresholdMatchesExact) {
   }
 
   EXPECT_EQ(total_rows, kGroups);
-  if (BytecodeEnabled() && JitInt64Kernels::Available() &&
+  if (StageEvalEnabled() && JitInt64Kernels::Available() &&
       !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
     EXPECT_GE(ctx.lamb_group_jit_batches.load(), 12U);
   }
@@ -15750,7 +15750,7 @@ TEST(PipelineP3bTest, R4bGateZeroAndOneRowNoCompileSharedWorkersAndTelemetry) {
   EXPECT_EQ(compile_ns.load(),
             static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
 
-  const bool jit_on = BytecodeEnabled() && JitInt64Kernels::Available() &&
+  const bool jit_on = StageEvalEnabled() && JitInt64Kernels::Available() &&
                       !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
   const Schema proj_in("t", {Column("x", ValueType::kInt64)});
   const auto make_eq_expr = [] {
@@ -17377,7 +17377,7 @@ TEST(PipelineP3bTest, UngroupedReduceStageMultiAggFilterAndNullMix) {
   EXPECT_EQ(got[0][5], Value(exp_mi));
   EXPECT_DOUBLE_EQ(got[0][6].AsDouble(), 128.0);
   EXPECT_DOUBLE_EQ(got[0][7].AsDouble(), 0.25);
-  if (BytecodeEnabled() && JitInt64Kernels::Available() &&
+  if (StageEvalEnabled() && JitInt64Kernels::Available() &&
       !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
     EXPECT_NE(explain.find("lamb_agg_fused_batches="), std::string::npos)
         << explain;
@@ -17420,7 +17420,7 @@ TEST(PipelineP3bTest, UngroupedReduceStageMultiAggFilterAndNullMix) {
 TEST(PipelineP3bTest, UngroupedReduceStageAtomicOomPriorNanPartialAndCancel) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
-  const bool jit_on = BytecodeEnabled() && JitInt64Kernels::Available() &&
+  const bool jit_on = StageEvalEnabled() && JitInt64Kernels::Available() &&
                       !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
   auto finalize_one = [](OocGroupAggSink& sink,
                          PipelineContext& ctx) -> StatusOr<Row> {
@@ -17724,7 +17724,7 @@ TEST(PipelineP3bTest, UngroupedAffineSumFactoringE7bAndSqlE2E) {
     ASSIGN_OR_ASSERT_FAIL(Row, row, finalize_one(sink, ctx));
 
     EXPECT_EQ(row[0], Value(int64_t{15}));
-    if (BytecodeEnabled()) {
+    if (StageEvalEnabled()) {
       EXPECT_NE(dump_explain(sink).find("affine_sum_batches=1"),
                 std::string::npos)
           << dump_explain(sink);
@@ -17744,7 +17744,7 @@ TEST(PipelineP3bTest, UngroupedAffineSumFactoringE7bAndSqlE2E) {
     ASSIGN_OR_ASSERT_FAIL(Row, row, finalize_one(sink, ctx));
 
     EXPECT_TRUE(row[0].IsNull());
-    if (BytecodeEnabled()) {
+    if (StageEvalEnabled()) {
       EXPECT_NE(dump_explain(sink).find("affine_sum_batches=1"),
                 std::string::npos)
           << dump_explain(sink);
@@ -17796,7 +17796,7 @@ TEST(PipelineP3bTest, UngroupedAffineSumFactoringE7bAndSqlE2E) {
       // Non-null x: {5, 10, 0, 2, -50, 50} -> sum_x=17, cnt=6 -> 2*17+3*6=52.
       EXPECT_EQ(row[0], Value(int64_t{52}));
       EXPECT_DOUBLE_EQ(row[1].AsDouble(), 52.0 / 6.0);
-      if (BytecodeEnabled()) {
+      if (StageEvalEnabled()) {
         EXPECT_NE(dump_explain(sink).find("affine_sum_batches=3"),
                   std::string::npos)
             << dump_explain(sink);
@@ -17864,7 +17864,7 @@ TEST(PipelineP3bTest, UngroupedAffineSumFactoringE7bAndSqlE2E) {
     ASSIGN_OR_ASSERT_FAIL(Row, row, finalize_one(sink, ctx));
 
     EXPECT_EQ(row[0], Value(int64_t{0}));
-    if (BytecodeEnabled()) {
+    if (StageEvalEnabled()) {
       EXPECT_NE(dump_explain(sink).find("affine_sum_batches=2"),
                 std::string::npos)
           << dump_explain(sink);
@@ -17902,7 +17902,7 @@ TEST(PipelineP3bTest, UngroupedAffineSumFactoringE7bAndSqlE2E) {
     ASSERT_SUCCESS(consume_tile(psink, pctx, b, /*with_zm=*/true));
     ASSIGN_OR_ASSERT_FAIL(Row, prow, finalize_one(psink, pctx));
 
-    if (BytecodeEnabled()) {
+    if (StageEvalEnabled()) {
       EXPECT_NE(dump_explain(psink).find("affine_sum_batches=1"),
                 std::string::npos)
           << dump_explain(psink);
@@ -17993,7 +17993,7 @@ TEST(PipelineP3bTest, UngroupedAffineSumFactoringE7bAndSqlE2E) {
     EXPECT_EQ(r2[0][0], Value(exp_sum_x - 7 * exp_cnt_x));
     ASSERT_EQ(r3.size(), 1U);
     EXPECT_TRUE(r3[0][0].IsNull());
-    if (BytecodeEnabled()) {
+    if (StageEvalEnabled()) {
       EXPECT_NE(ex1.find("affine_sum_batches="), std::string::npos) << ex1;
       EXPECT_NE(ex2.find("affine_sum_batches="), std::string::npos) << ex2;
     }
@@ -18060,7 +18060,7 @@ TEST(PipelineP3bTest, UngroupedConditionalAggMaskK9AndSqlE2E) {
 
     EXPECT_EQ(row[0], Value(int64_t{12}));
     EXPECT_EQ(row[1], Value(int64_t{12}));
-    if (BytecodeEnabled()) {
+    if (StageEvalEnabled()) {
       EXPECT_NE(dump_explain(sink).find("cond_agg_batches=1"),
                 std::string::npos)
           << dump_explain(sink);
@@ -18081,7 +18081,7 @@ TEST(PipelineP3bTest, UngroupedConditionalAggMaskK9AndSqlE2E) {
     ASSERT_SUCCESS(TestConsumeChunk(psink, &pctx, 0, b));
     ASSIGN_OR_ASSERT_FAIL(Row, prow, finalize_one(psink, pctx));
 
-    if (BytecodeEnabled()) {
+    if (StageEvalEnabled()) {
       EXPECT_NE(dump_explain(psink).find("cond_agg_batches=1"),
                 std::string::npos)
           << dump_explain(psink);
@@ -18129,7 +18129,7 @@ TEST(PipelineP3bTest, UngroupedConditionalAggMaskK9AndSqlE2E) {
     ASSIGN_OR_ASSERT_FAIL(Row, row, finalize_one(sink, ctx));
 
     EXPECT_EQ(row[0], Value(INT64_MAX));
-    if (BytecodeEnabled()) {
+    if (StageEvalEnabled()) {
       EXPECT_NE(dump_explain(sink).find("cond_agg_batches=2"),
                 std::string::npos)
           << dump_explain(sink);
@@ -18290,7 +18290,7 @@ TEST(PipelineP3bTest, UngroupedConditionalAggMaskK9AndSqlE2E) {
     EXPECT_FALSE(err_sum.HasValue());
     EXPECT_FALSE(err_cif.HasValue());
 
-    if (BytecodeEnabled()) {
+    if (StageEvalEnabled()) {
       EXPECT_NE(ex_mix.find("cond_agg_batches="), std::string::npos) << ex_mix;
       EXPECT_NE(ex_inv.find("cond_agg_batches="), std::string::npos) << ex_inv;
       EXPECT_NE(ex_cif.find("cond_agg_batches="), std::string::npos) << ex_cif;

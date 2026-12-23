@@ -44,7 +44,6 @@
 #include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
@@ -53,6 +52,7 @@
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/scan_access.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/unary_expression.hpp"
@@ -2796,13 +2796,13 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
       } else if (auto* ptss = Dyn<ParallelTableScanSource>(out->source.get());
                  ptss != nullptr && ptss->ExplainAsParallel() &&
                  !EnvOff("TINYLAMB_DISABLE_WORKER_SCAN_FILTER") &&
-                 !ContainsQuery(ins.predicate) && BytecodeEnabled()) {
+                 !ContainsQuery(ins.predicate) && StageEvalEnabled()) {
         // Only LambEditor can prove a redundant filter. An existing worker
         // filter covers its own instruction, never a later residual.
         if (!ptss->HasRowFilter()) {
           auto conjuncts = SplitConjuncts(ins.predicate);
           // A scalar stage covers the whole filter, including residuals that
-          // the bytecode compiler cannot represent. Keep fixed comparisons
+          // scalar-stage lowering cannot represent. Keep fixed comparisons
           // and peeks in both cases. SetRowFilter binds the scan's real slots
           // and literal values separately for each activation.
           const bool scalar =

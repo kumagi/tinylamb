@@ -23,7 +23,6 @@
 #include "common/value_type.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"

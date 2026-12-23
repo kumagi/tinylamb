@@ -209,7 +209,7 @@ TEST_F(RelationalRegressionTest, DerivedCrossJoinStarPreservesFromOrder) {
 }
 
 // Computed GROUP BY keys and aggregate arguments join the parallel fold
-// through bytecode programs (workers cannot run the contextual evaluator;
+// through compiled scalar stages (workers cannot run the contextual evaluator;
 // a program that fails to compile keeps the serial loop).  The row count
 // keeps the fold above kParallelGroupMinRows; a machine below the worker
 // floor declines the parallel path and the serial loop must produce the
