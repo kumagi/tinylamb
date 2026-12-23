@@ -404,7 +404,8 @@ SELECT
 FROM (
   {fact_gen}
 ) nums
-WHERE n < {num_rows};
+WHERE n < {num_rows}
+ORDER BY n;
 
 ANALYZE;
 """

@@ -420,7 +420,7 @@ class SqlSessionLaneTest(_StubGitInfoMixin, unittest.TestCase):
         self.assertIn("d5.x * 100000", script_500k)
         self.assertNotIn("d6.x * 1000000", script_500k)
         self.assertIn("d6.x * 1000000", script_2m)
-        self.assertIn("WHERE n < 2000000;", script_2m)
+        self.assertIn("WHERE n < 2000000\nORDER BY n;", script_2m)
 
     def test_parse_explain_analyze_timing_and_cli_session_output(self):
         queries = rb.SQL_MICRO_QUERIES[:2]
