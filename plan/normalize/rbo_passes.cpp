@@ -7352,4 +7352,11 @@ StatusOr<NormalizedMemoRoot> NormalizeMemoRoot(
   return out;
 }
 
+Expression TranslateCteConsumerExprToProducer(const cascades::Memo& memo,
+                                              const Expression& expr,
+                                              const std::string& cons_alias,
+                                              const LogicalNode& prod_body) {
+  return TranslateConsumerExprToProducer(memo, expr, cons_alias, prod_body);
+}
+
 }  // namespace tinylamb::normalize

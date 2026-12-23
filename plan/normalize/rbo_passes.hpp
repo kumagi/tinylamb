@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "common/status_or.hpp"
+#include "expression/expression.hpp"
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/normalize/pass_manager.hpp"
 
@@ -48,6 +49,14 @@ struct NormalizedMemoRoot {
 [[nodiscard]] StatusOr<NormalizedMemoRoot> NormalizeMemoRoot(
     cascades::Memo& memo, cascades::GroupId root,
     const RboOptions& options = {}, bool allow_strengthen_base_scans = false);
+
+// Translates column references written against a kCteConsumer `cons_alias`
+// (or unambiguous unqualified names) to column references in `prod_body`'s
+// output schema. Returns nullptr if any reference cannot be resolved uniquely
+// or if `expr` contains a subquery or `*`.
+[[nodiscard]] Expression TranslateCteConsumerExprToProducer(
+    const cascades::Memo& memo, const Expression& expr,
+    const std::string& cons_alias, const LogicalNode& prod_body);
 
 }  // namespace tinylamb::normalize
 

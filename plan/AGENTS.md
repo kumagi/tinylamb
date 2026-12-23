@@ -214,23 +214,27 @@ Wave 10, resolving V4 layering debt).
   positionally. Costed like a covering read (`kCoveringIndexCostFactor`).
   Its `EmitExecutor` takes `IndexOnlyScanPlan`'s stale-key gate around a read
   guard for EVERY participant, acquired in one index-root order.
-- Rule families: `ExpressionRuleSet::Default` (62 rules; `RewriteContext`
-  `kValue`/`kPredicate`, folds, De Morgan, comparison canonicalization, SARGable
-  rewrites…) → Stage 1a RBO (`plan/optimizer.cpp`, 7 `PassManager` passes) →
-  Stage 1b RBO (`plan/normalize/rbo_passes.cpp`, 16 `LogicalTree` passes) →
-  `cascades::RuleSet::Default` (22 logical CBO rules, incl.
-  `cte_inline_consumer`, 2 pending Wave D single Memo) →
-  `implementation_rules.{hpp,cpp}` (`DefaultImplementationRules`, 47 physical
-  registrations: range-sliced Index/Bitmap/MinMax, Hash [single `HashJoinMode`
-  candidate]/Merge/`outer_merge_join`/NL/`outer_nested_loop` [LEFT/RIGHT/FULL]/
-  `{semi,anti}_nested_loop`/LookupJoin/LateMaterializationJoin, StreamAgg,
-  `cte_anchor`/`cte_producer`/`cte_consumer`,
-  single `sort` [emits `BufferedSortPlan` or `ExternalMergeSortPlan`, see
-  `sort_plan.hpp`], `sort_incremental`,
-  multi-index covering scan candidates (see
-  `multi_index_covering_scan_plan.hpp`); all single-table queries, including
-  exact `MIN`/`MAX` endpoint lookup (`MinMaxIndexPlan` inside
-  `ImplAggregation`), participate in Memo).
+- Rule families: `ExpressionRuleSet::Default` (54 rules; `RewriteContext`
+  `kValue`/`kPredicate`, `predicate_only=21`, `root_only=4`, `allows_param=7`,
+  `DefaultValueContext()=33`; folds, De Morgan, comparison canonicalization,
+  SARGable rewrites…) → Stage 1a RBO (`plan/optimizer.cpp`, 7 `PassManager`
+  passes) → Stage 1b RBO (`plan/normalize/rbo_passes.cpp`, 17 `LogicalTree`
+  passes, incl. `normalize_right_outer_join`) → `cascades::RuleSet::Default`
+  (15 logical CBO rules, incl. `cte_inline_consumer`, 2 pending Wave D single
+  Memo, 0 shadowed) → `implementation_rules.{hpp,cpp}`
+  (`DefaultImplementationRules`, 25 physical registrations using multi-op
+  `ImplementationRule::target_mask_`: single `scan` [Index/Bitmap/FullScan],
+  `selection`, `sample`, `projection`, `aggregation` [Stream/Hash/MinMaxIndex],
+  single `sort` [incremental + `BufferedSortPlan`/`ExternalMergeSortPlan`, see
+  `sort_plan.hpp`], `window`, `topn`, `empty`, single `distinct`
+  [hash/sort/skip-scan], single `set_operation`, `limit`, single `cte`
+  [anchor/producer/consumer], `hash_join` [inner/outer/semi/anti/mark/single,
+  single `HashJoinMode` candidate], `merge_join` [inner/outer/semi/anti],
+  `band_join`, `index_join`, `late_materialization_join`, `nested_loop_join`
+  [inner/outer/semi/anti/cross], `dummy_scan`, `values`, `derived_plan`,
+  `unnest`, `apply`, `recursive_cte`; all single-table queries, including exact
+  `MIN`/`MAX` endpoint lookup (`MinMaxIndexPlan` inside `ImplAggregation`),
+  participate in Memo).
   Index nested-loop costing discounts the **probe half** of its per-left-row
   cost (`kOrderedLookupProbeFactor`) when the outer plan already delivers the
   probe key order (`DeliversProbeOrder` over `probe->left_columns`): sorted
@@ -297,7 +301,7 @@ alias; without that merge the filter runs twice per row.  Revisit (a fused
 `CalcPlan`) only if profiling shows the Selection→Projection batch copy
 dominating.
 
-Rule reachability audit: `docs/optimizer_rule_audit.md`. There are 44 physical
+Rule reachability audit: `docs/optimizer_rule_audit.md`. There are 25 physical
 registrations. Exploration retries dependent parents after a child changes.
 `OptimizeGrouping` lowers the supported single-table grouped SQL slice into the
 same scan/aggregate memo; `QueryData::grouping_keys_` carries resolved keys.

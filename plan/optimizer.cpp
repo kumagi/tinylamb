@@ -5382,179 +5382,6 @@ void RewriteLogicalNodeAliases(  // NOLINT(misc-no-recursion)
   }
 }
 
-bool CollectInlineProdOutputCols(  // NOLINT(misc-no-recursion)
-    const cascades::Memo& m, const normalize::LogicalNode& prod,
-    std::vector<Col>* out, size_t depth = 0) {
-  if (depth > 64) {
-    return false;
-  }
-  const Op op = prod.expr.operation;
-  if (op == Op::kProjection) {
-    if (prod.expr.target_list.empty()) {
-      return false;
-    }
-    for (const Named& t : prod.expr.target_list) {
-      if (!t.name.empty()) {
-        out->emplace_back("", t.name);
-      } else if (IsCol(t.expression)) {
-        out->push_back(ColOf(t.expression));
-      } else {
-        return false;
-      }
-    }
-    return true;
-  }
-  if (op == Op::kAggregation) {
-    StrSet seen;
-    for (const Named& t : prod.expr.target_list) {
-      Col c;
-      if (!t.name.empty()) {
-        c = Col("", t.name);
-      } else if (IsCol(t.expression)) {
-        c = ColOf(t.expression);
-      } else {
-        continue;
-      }
-      if (seen.insert(AsciiToLower(c.name)).second) {
-        out->push_back(std::move(c));
-      }
-    }
-    for (const Expr& g : prod.expr.grouping_sets) {
-      if (IsCol(g)) {
-        const Col& gc = ColOf(g);
-        if (seen.insert(AsciiToLower(gc.name)).second) {
-          out->push_back(gc);
-        }
-      }
-    }
-    return !out->empty();
-  }
-  if (prod.expr.output_schema.ColumnCount() > 0) {
-    for (size_t i = 0; i < prod.expr.output_schema.ColumnCount(); ++i) {
-      out->push_back(prod.expr.output_schema.GetColumn(i).Name());
-    }
-    return true;
-  }
-  if (op == Op::kScan && prod.relations.size() == 1) {
-    const Str& rel = prod.relations[0];
-    const auto& scs = m.GetTableSchemas();
-    const auto it = scs.find(rel);
-    if (it == scs.end() || it->second.ColumnCount() == 0) {
-      return false;
-    }
-    for (size_t i = 0; i < it->second.ColumnCount(); ++i) {
-      out->emplace_back(rel, it->second.GetColumn(i).Name().name);
-    }
-    return true;
-  }
-  if (op == Op::kCteConsumer && prod.relations.size() == 1) {
-    const Str& rel = prod.relations[0];
-    if (const auto* meta = m.Ctes().Find(prod.expr.cte_id);
-        meta != nullptr && meta->output_schema.ColumnCount() > 0) {
-      for (size_t i = 0; i < meta->output_schema.ColumnCount(); ++i) {
-        out->emplace_back(rel, meta->output_schema.GetColumn(i).Name().name);
-      }
-      return true;
-    }
-    if (prod.kids.size() == 1 && prod.kids[0] != nullptr) {
-      std::vector<Col> inner;
-      if (!CollectInlineProdOutputCols(m, *prod.kids[0], &inner, depth + 1)) {
-        return false;
-      }
-      for (const Col& ic : inner) {
-        out->emplace_back(rel, ic.name);
-      }
-      return true;
-    }
-    return false;
-  }
-  if (op == Op::kCteAnchor && prod.kids.size() == 2 &&
-      prod.kids[1] != nullptr) {
-    return CollectInlineProdOutputCols(m, *prod.kids[1], out, depth + 1);
-  }
-  if ((op == Op::kSelection || op == Op::kSort || op == Op::kTopN ||
-       op == Op::kLimit || op == Op::kDistinct || op == Op::kSample ||
-       op == Op::kCteProducer) &&
-      prod.kids.size() == 1 && prod.kids[0] != nullptr) {
-    return CollectInlineProdOutputCols(m, *prod.kids[0], out, depth + 1);
-  }
-  if ((op == Op::kSemiJoin || op == Op::kAntiJoin) && prod.kids.size() == 2 &&
-      prod.kids[0] != nullptr) {
-    return CollectInlineProdOutputCols(m, *prod.kids[0], out, depth + 1);
-  }
-  if ((op == Op::kJoin || op == Op::kOuterJoin || op == Op::kCrossJoin) &&
-      prod.kids.size() == 2 && prod.kids[0] != nullptr &&
-      prod.kids[1] != nullptr) {
-    return CollectInlineProdOutputCols(m, *prod.kids[0], out, depth + 1) &&
-           CollectInlineProdOutputCols(m, *prod.kids[1], out, depth + 1);
-  }
-  if ((op == Op::kUnion || op == Op::kUnionAll || op == Op::kIntersect ||
-       op == Op::kIntersectAll || op == Op::kExcept || op == Op::kExceptAll) &&
-      !prod.kids.empty() && prod.kids[0] != nullptr) {
-    return CollectInlineProdOutputCols(m, *prod.kids[0], out, depth + 1);
-  }
-  return false;
-}
-
-Expr TranslateConsumerFilterToClonedProducer(
-    const cascades::Memo& m, const Expr& pred, const Str& cons_alias,
-    const normalize::LogicalNode& prod) {
-  if (!pred || cons_alias.empty() || ExpressionContainsQuery(pred)) {
-    return nullptr;
-  }
-  std::vector<Col> prod_cols;
-  if (!CollectInlineProdOutputCols(m, prod, &prod_cols) || prod_cols.empty()) {
-    return nullptr;
-  }
-  bool ok = true;
-  auto rw = [&](auto&& self, const Expr& cur) -> Expr {
-    if (!cur || !ok) {
-      return cur;
-    }
-    if (cur->Type() == TT::kColumnValue) {
-      const Col& c = ColOf(cur);
-      if (c.name == "*" ||
-          (!c.schema.empty() && !IdentifierEquals(c.schema, cons_alias))) {
-        ok = false;
-        return cur;
-      }
-      const Col* match = nullptr;
-      for (const Col& pc : prod_cols) {
-        if (IdentifierEquals(pc.name, c.name)) {
-          if (match != nullptr) {
-            ok = false;
-            return cur;
-          }
-          match = &pc;
-        }
-      }
-      if (match == nullptr) {
-        ok = false;
-        return cur;
-      }
-      return ColumnValueExp(*match);
-    }
-    auto kids = ExpressionChildren(cur);
-    if (kids.empty()) {
-      return cur;
-    }
-    bool changed = false;
-    for (Expr& k : kids) {
-      Expr nk = self(self, k);
-      if (!ok) {
-        return cur;
-      }
-      if (nk != k) {
-        k = std::move(nk);
-        changed = true;
-      }
-    }
-    return changed ? WithExpressionChildren(cur, std::move(kids)) : cur;
-  };
-  Expr tr = rw(rw, pred);
-  return ok ? tr : nullptr;
-}
-
 Schema InferLogicalNodeSchema(  // NOLINT(misc-no-recursion)
     const normalize::LogicalNode& n, const std::unordered_map<Str, Schema>& scs,
     const plan_ir::CteRegistry& ctes, size_t depth = 0) {
@@ -6296,6 +6123,7 @@ void HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
         if (fks.erase(occ->rel) > 0) {
           keys_dirty = true;
         }
+        rctx.statistics.erase(occ->rel);
       }
       *occ->slot = normalize::MakeLogicalNode(LE{.operation = Op::kCteConsumer,
                                                  .table = occ->rel,
@@ -6674,7 +6502,7 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
                   ? e.table
                   : (m.Get(g).relations.size() == 1 ? m.Get(g).relations[0]
                                                     : Str{});
-          const Expr tr = TranslateConsumerFilterToClonedProducer(
+          const Expr tr = normalize::TranslateCteConsumerExprToProducer(
               m, gfilter, cons_alias, *clone);
           if (!tr) {
             return;
