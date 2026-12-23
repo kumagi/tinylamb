@@ -8180,6 +8180,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   std::vector<uint8_t> norm_keys;
   std::vector<uint8_t> diff_mask;
   std::vector<uint32_t> order;
+  uint8_t needs_tiebreak = any_varchar_key ? 1 : 0;
   if (full_key_width > 0) {
     const bool stage_disabled =
         platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
@@ -8195,7 +8196,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     if (sort_jit != nullptr && sort_jit->SortLayout() != sort_layout) {
       sort_jit = nullptr;
     }
-    uint8_t needs_tiebreak = any_varchar_key ? 1 : 0;
     norm_keys.resize(n * full_key_width);
     diff_mask.assign(full_key_width, 0);
     const SortRowArgs args{
@@ -8351,6 +8351,86 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   }
 
   const bool single = !part_key_width || same_partition(0, n - 1);
+  const bool needs_varchar_tiebreak = any_varchar_key && needs_tiebreak != 0;
+  const bool needs_peer_boundary =
+      std::ranges::any_of(calls, [](const auto& c) {
+        return c.kind == TupleWinKind::kRank ||
+               c.kind == TupleWinKind::kDenseRank ||
+               c.frame == TupleFrameKind::kRangeUnboundedToCurrent;
+      });
+  const bool need_part_mask = !single && n > 1 && part_key_width > 0;
+  const bool need_peer_mask =
+      needs_peer_boundary && n > 1 && full_key_width > part_key_width;
+  const size_t mask_bytes = (need_part_mask ? n : 0) + (need_peer_mask ? n : 0);
+  std::vector<uint8_t> part_boundary;
+  std::vector<uint8_t> peer_boundary;
+  size_t reserved_mask_bytes = 0;
+  if (mask_bytes > 0 &&
+      !WillAddExceed(buffered_bytes_, scratch_bytes + result_bytes + mask_bytes,
+                     budget_bytes_) &&
+      scratch.Reserve(mask_bytes)) {
+    reserved_mask_bytes = mask_bytes;
+    if (need_part_mask) {
+      RETURN_IF_FAIL(RunAllocSafe([&]() { part_boundary.resize(n); },
+                                  "window partition boundary allocation failed",
+                                  SC::kMemoryLimitExceeded));
+      ComputeIndexedKeyBoundaryMask(norm_keys.data(), order.data(), n,
+                                    full_key_width, part_key_width,
+                                    part_boundary.data());
+      if (needs_varchar_tiebreak) {
+        for (size_t i = 1; i < n; ++i) {
+          if ((i & 4095U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
+          if (part_boundary[i] == 0 &&
+              !varchar_range_equal(i - 1, i, 0, part_key_count)) {
+            part_boundary[i] = 1;
+          }
+        }
+      }
+    }
+    if (need_peer_mask) {
+      RETURN_IF_FAIL(RunAllocSafe([&]() { peer_boundary.resize(n); },
+                                  "window peer boundary allocation failed",
+                                  SC::kMemoryLimitExceeded));
+      ComputeIndexedKeyBoundaryMask(norm_keys.data(), order.data(), n,
+                                    full_key_width, full_key_width,
+                                    peer_boundary.data());
+      if (needs_varchar_tiebreak) {
+        const size_t k_lo = single ? part_key_count : 0;
+        for (size_t i = 1; i < n; ++i) {
+          if ((i & 4095U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
+          if (peer_boundary[i] == 0) {
+            if (!part_boundary.empty() && part_boundary[i] != 0) {
+              peer_boundary[i] = 1;
+            } else if (!varchar_range_equal(i - 1, i, k_lo, key_specs.size())) {
+              peer_boundary[i] = 1;
+            }
+          }
+        }
+      }
+    }
+  }
+  const ScopeExit release_masks([&]() noexcept {
+    if (reserved_mask_bytes > 0) {
+      scratch.Release(reserved_mask_bytes);
+    }
+  });
+  auto is_part_start = [&](size_t i) noexcept -> bool {
+    if (i == 0) {
+      return true;
+    }
+    return !part_boundary.empty() ? part_boundary[i] != 0
+                                  : !same_partition(i - 1, i);
+  };
+  auto is_peer_start = [&](size_t i) noexcept -> bool {
+    if (i == 0) {
+      return true;
+    }
+    if (full_key_width == part_key_width) {
+      return is_part_start(i);
+    }
+    return !peer_boundary.empty() ? peer_boundary[i] != 0
+                                  : !same_peer(i - 1, i);
+  };
   // These calls depend only on sorted ordinals and peer boundaries. Calls
   // sharing an accumulator still need a complete partition.
   const bool split = single && std::ranges::all_of(calls, [](const auto& c) {
@@ -8369,8 +8449,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   // partition. With one splittable partition every range owns just its rows.
   auto evaluate = [&](size_t p_start, size_t end,
                       Range& range) -> StatusOr<bool> {
-    while (!single && p_start && p_start < end &&
-           same_partition(p_start - 1, p_start)) {
+    while (!single && p_start && p_start < end && !is_part_start(p_start)) {
       if ((p_start & 4095U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
       ++p_start;
     }
@@ -8380,7 +8459,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       }
       const size_t base = single ? 0 : p_start;
       size_t p_end = single ? end : p_start + 1;
-      while (!single && p_end < n && same_partition(p_start, p_end)) {
+      while (!single && p_end < n && !is_part_start(p_end)) {
         if ((p_end & 4095U) == 0) RETURN_IF_FAIL(ctx->CheckCancelled());
         ++p_end;
       }
@@ -8429,11 +8508,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
           size_t pos = p_start;
           while (pos < p_end) {
             const bool continuation =
-                single && pos == p_start && pos && same_peer(pos - 1, pos);
+                single && pos == p_start && pos && !is_peer_start(pos);
             if (!continuation) ++dense;
             const size_t head = continuation ? range.preceding_start : pos;
             size_t peer_end = pos + 1;
-            while (peer_end < p_end && same_peer(pos, peer_end)) {
+            while (peer_end < p_end && !is_peer_start(peer_end)) {
               if ((peer_end & 4095U) == 0)
                 RETURN_IF_FAIL(ctx->CheckCancelled());
               ++peer_end;
@@ -8648,7 +8727,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
           size_t pos = p_start;
           while (pos < p_end) {
             size_t peer_end = pos + 1;
-            while (peer_end < p_end && same_peer(pos, peer_end)) {
+            while (peer_end < p_end && !is_peer_start(peer_end)) {
               ++peer_end;
             }
             for (size_t j = pos; j < peer_end; ++j) {
@@ -8906,7 +8985,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
         continue;
       }
       if (needs_peer_alignment) {
-        while (target < n && same_peer(target - 1, target)) {
+        while (target < n && !is_peer_start(target)) {
           if ((target & 4095U) == 0) {
             RETURN_IF_FAIL(ctx->CheckCancelled());
           }
@@ -8951,7 +9030,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             if ((pos & 4095U) == 0) {
               RETURN_IF_FAIL(ctx->CheckCancelled());
             }
-            if (pos == ch.start || !same_peer(pos - 1, pos)) {
+            if (pos == ch.start || is_peer_start(pos)) {
               ++ch.peer_groups;
             }
           }
@@ -9050,7 +9129,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             while (pos < ch.end) {
               ++dense;
               size_t peer_end = pos + 1;
-              while (peer_end < ch.end && same_peer(pos, peer_end)) {
+              while (peer_end < ch.end && !is_peer_start(peer_end)) {
                 if ((peer_end & 4095U) == 0) {
                   RETURN_IF_FAIL(ctx->CheckCancelled());
                 }
@@ -9095,7 +9174,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             size_t pos = ch.start;
             while (pos < ch.end) {
               size_t peer_end = pos + 1;
-              while (peer_end < ch.end && same_peer(pos, peer_end)) {
+              while (peer_end < ch.end && !is_peer_start(peer_end)) {
                 if ((peer_end & 4095U) == 0) {
                   RETURN_IF_FAIL(ctx->CheckCancelled());
                 }
@@ -9157,7 +9236,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               return;
             }
           }
-          if (j && same_peer(j - 1, j)) continue;
+          if (j && !is_peer_start(j)) continue;
           if (!r.starts) r.first = j;
           r.last = j;
           ++r.starts;
