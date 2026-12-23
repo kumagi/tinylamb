@@ -17510,10 +17510,13 @@ TEST(PipelineP3bTest, UngroupedReduceStageAtomicOomPriorNanPartialAndCancel) {
     }
   }
 
-  // 2. Multi-SUM(DOUBLE) atomic commit on Wide OOM (non-wide and already-wide
-  //    first slot): when s=1 fails Wide promotion during merge, s=0 and
-  //    COUNT(*) must remain untouched.
-  if (jit_on) {
+  // 2. Multi-SUM(DOUBLE) atomic commit on Wide OOM (both JIT ReduceStage and
+  //    non-JIT K5b fallback, non-wide and already-wide first slot): when s=1
+  //    fails Wide promotion during merge, s=0 and COUNT(*) stay untouched.
+  for (const bool disable_jit : {false, true}) {
+    if (!disable_jit && !jit_on) continue;
+    std::optional<ScopedEnvVar> no_jit;
+    if (disable_jit) no_jit.emplace("TINYLAMB_DISABLE_STAGE_JIT", "1");
     const Schema sc("d", {Column("a", ValueType::kDouble),
                           Column("b", ValueType::kDouble)});
     const Schema out_sc("o", {Column("sa", ValueType::kDouble),
@@ -17545,8 +17548,9 @@ TEST(PipelineP3bTest, UngroupedReduceStageAtomicOomPriorNanPartialAndCancel) {
       ASSERT_SUCCESS(consume_external(sink, ctx, b1));
 
       // All b=1e200 rows fit in one inline window inside local_sums[1], so
-      // RunReduceStage succeeds and Wide OOM hits only when merging s=1 into
-      // the existing [1.0] ExactF64Sum after s=0 has already been staged.
+      // RunReduceStage / StageDoubleWindowK5b succeeds and Wide OOM hits only
+      // when merging s=1 into the existing [1.0] ExactF64Sum after s=0 has
+      // already been staged.
       DataChunk b2(sc, 64);
       for (int i = 0; i < 64; ++i) {
         b2.Append(Row({Value(2.0), Value(1e200)}));
@@ -17555,7 +17559,8 @@ TEST(PipelineP3bTest, UngroupedReduceStageAtomicOomPriorNanPartialAndCancel) {
       const size_t rem = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
       ASSERT_TRUE(blocker.Reserve(rem));
       const Status oom_st = consume_external(sink, ctx, b2);
-      EXPECT_EQ(oom_st.GetCode(), StatusCode::kMemoryLimitExceeded);
+      EXPECT_EQ(oom_st.GetCode(), StatusCode::kMemoryLimitExceeded)
+          << "disable_jit=" << disable_jit << " dst0_wide=" << dst0_wide;
 
       // An in-window batch succeeds with 0 free grant bytes even when dst0 is
       // already wide (no second Wide allocation).

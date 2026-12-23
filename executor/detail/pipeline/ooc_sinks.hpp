@@ -680,6 +680,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::shared_ptr<std::atomic<size_t>> reduce_stage_rows_;
   bool reduce_stage_attempted_{false};
   bool reduce_stage_lookup_done_{false};
+  bool reduce_stage_pending_{false};
   std::array<K5bWindowHint, kMaxReduceStageAggs> reduce_window_hints_{};
   size_t folded_rows_{};
   uint64_t represented_rows_{}, representative_rows_{};

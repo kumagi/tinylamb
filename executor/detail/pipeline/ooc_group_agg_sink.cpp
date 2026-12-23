@@ -5086,69 +5086,32 @@ struct OocGroupAggSink::CompactState {
     }
   }
 
-  Status AccumulateDoubleWindowK5b(const AggregateInputView& col, size_t n,
-                                   bool has_nulls,
-                                   std::span<const uint32_t> selected,
-                                   uint8_t* rec, const AggFieldLayout& f) {
+  Status StageDoubleWindowK5b(const AggregateInputView& col, size_t n,
+                              bool has_nulls,
+                              std::span<const uint32_t> selected,
+                              const uint8_t* rec, const AggFieldLayout& f,
+                              ExactF64Sum* local_out,
+                              int64_t* added_len_out) const {
     int window_base = kDefaultK5bWindowBase;
     uint8_t oow_streak = 0;
     bool window_initialized = false;
+    *added_len_out = 0;
+    const int64_t prev_count =
+        f.has_count ? AggStateLayout::LoadI64(rec, f.count_offset) : 0;
     return ForEachDoubleTileK5b(
         col, n, has_nulls, selected,
         [&](size_t len, auto&& get_bits) -> Status {
           if (f.has_count) {
-            RETURN_IF_FAIL(CheckAggregateCount(
-                AggStateLayout::LoadI64(rec, f.count_offset),
-                static_cast<uint32_t>(len)));
+            RETURN_IF_FAIL(CheckAggregateCount(prev_count + *added_len_out,
+                                               static_cast<uint32_t>(len)));
           }
-          const uint8_t kind = GetKind(rec, f);
-          if (kind != kKindExact) {
-            ExactF64Sum* added = nullptr;
-            try {
-              added = &sums.emplace_back();
-            } catch (const std::bad_alloc&) {
-              return Status::kMemoryLimitExceeded;
-            }
-            if (kind == kKindDouble &&
-                ExactF64Sum::TryAddBits(
-                    added,
-                    static_cast<uint64_t>(
-                        AggStateLayout::LoadI64(rec, f.value_offset)),
-                    1) == 0) {
-              sums.pop_back();
-              return Status::kMemoryLimitExceeded;
-            }
-            window_base = InitialK5bWindowBase(*added, len, get_bits);
-            window_initialized = true;
-            const Status st = AccumulateDoubleTileK5b(
-                added, len, get_bits, &window_base, &oow_streak);
-            if (!st.ok()) {
-              sums.pop_back();
-              return st;
-            }
-            StoreExact(rec, f, added);
-            SetKind(rec, f, kKindExact);
-            if (f.has_count) {
-              AggStateLayout::StoreI64(
-                  rec, f.count_offset,
-                  AggStateLayout::LoadI64(rec, f.count_offset) +
-                      static_cast<int64_t>(len));
-            }
-            return Status::kSuccess;
-          }
-          ExactF64Sum* dst = LoadExact(rec, f);
           if (!window_initialized) {
-            window_base = InitialK5bWindowBase(*dst, len, get_bits);
+            window_base = InitialK5bWindowBase(*local_out, len, get_bits);
             window_initialized = true;
           }
-          RETURN_IF_FAIL(AccumulateDoubleTileK5b(dst, len, get_bits,
+          RETURN_IF_FAIL(AccumulateDoubleTileK5b(local_out, len, get_bits,
                                                  &window_base, &oow_streak));
-          if (f.has_count) {
-            AggStateLayout::StoreI64(
-                rec, f.count_offset,
-                AggStateLayout::LoadI64(rec, f.count_offset) +
-                    static_cast<int64_t>(len));
-          }
+          *added_len_out += static_cast<int64_t>(len);
           return Status::kSuccess;
         });
   }
@@ -7596,6 +7559,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
     group_agg_jit_rows_ = std::make_shared<std::atomic<size_t>>(0);
   }
   reduce_stage_jit_.reset();
+  reduce_stage_pending_ = false;
   reduce_stage_bindings_.clear();
   reduce_stage_has_filter_ = false;
   reduce_stage_attempted_ = false;
@@ -8107,6 +8071,7 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
     size_t* matched_out) {
   *handled = false;
   *matched_out = 0;
+  reduce_stage_pending_ = false;
   // InitSingleWorker folds TINYLAMB_DISABLE_STAGE_JIT into batch_threshold_.
   if (!compact_active_ || compact_ == nullptr || compact_->ng != 0 ||
       !JitInt64Kernels::Available() || batch_threshold_ == SIZE_MAX) {
@@ -8355,6 +8320,7 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
     reduce_stage_bindings_.assign(binding_span.begin(), binding_span.end());
     reduce_stage_has_filter_ = has_filter;
     reduce_stage_jit_.reset();
+    reduce_stage_pending_ = false;
     reduce_stage_lookup_done_ = false;
     std::array<JitGroupAggSpec, kMaxReduceStageAggs> specs{};
     for (size_t s = 0; s < width; ++s) specs[s] = bindings[s].spec;
@@ -8433,9 +8399,14 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
   args.window_hints = any_sum_double ? reduce_window_hints_.data() : nullptr;
   args.miss_buf = any_sum_double ? &miss_buf : nullptr;
   args.count = n;
+  constexpr uint64_t kReducePendingSentinel =
+      std::numeric_limits<uint64_t>::max() - 1;
   const uint64_t matched = reduce_stage_jit_->RunReduceStage(args);
   ++lamb_agg_jit_attempts_;
   if (matched > n) {
+    if (matched == kReducePendingSentinel) {
+      reduce_stage_pending_ = true;
+    }
     return Status::kSuccess;
   }
   if (matched > 0) {
@@ -9978,7 +9949,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                   batch_threshold_;
       }
       if (!group_agg_jit_attempted_) {
-        if (reached) {
+        if (reached && !reduce_stage_pending_) {
           group_agg_jit_attempted_ = true;
           group_agg_jit_ = JitInt64Kernels::CompileGroupedAggStage(shape);
           if (ctx) ctx->JitSink().RecordIfFresh(group_agg_jit_);
@@ -10292,6 +10263,36 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           heap_skip.assign(width, 0);
           skip = heap_skip.data();
         }
+        std::vector<std::optional<ExactF64Sum>> staged_sums;
+        std::vector<int64_t> staged_added;
+        std::vector<uint8_t> prior_kinds;
+        std::vector<ExactF64Sum*> committed_sums;
+        std::vector<uint8_t> merge_into_wide;
+        std::array<std::optional<ExactF64Sum>, 32> stack_staged_sums{};
+        std::array<int64_t, 32> stack_staged_added{};
+        std::array<uint8_t, 32> stack_prior_kinds{};
+        std::array<ExactF64Sum*, 32> stack_committed_sums{};
+        std::array<uint8_t, 32> stack_merge_into_wide{};
+        std::optional<ExactF64Sum>* s_sums = stack_staged_sums.data();
+        int64_t* s_added = stack_staged_added.data();
+        uint8_t* s_kinds = stack_prior_kinds.data();
+        ExactF64Sum** s_committed = stack_committed_sums.data();
+        uint8_t* s_wide = stack_merge_into_wide.data();
+        if (width > stack_skip.size()) {
+          RETURN_IF_FAIL(RunAllocSafe([&] {
+            staged_sums.resize(width);
+            staged_added.assign(width, 0);
+            prior_kinds.assign(width, CompactState::kKindEmpty);
+            committed_sums.assign(width, nullptr);
+            merge_into_wide.assign(width, 0);
+            return Status::kSuccess;
+          }));
+          s_sums = staged_sums.data();
+          s_added = staged_added.data();
+          s_kinds = prior_kinds.data();
+          s_committed = committed_sums.data();
+          s_wide = merge_into_wide.data();
+        }
         size_t skipped_count = 0;
         for (size_t a = 0; a < width; ++a) {
           if (aggregates_[updates[a]] == nullptr) continue;
@@ -10304,19 +10305,82 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
               (av.is_physical_col && rows.indices != nullptr)
                   ? std::span<const uint32_t>(rows.indices, active_rows)
                   : std::span<const uint32_t>{};
-          RETURN_IF_FAIL(compact_->AccumulateDoubleWindowK5b(
-              av, active_rows, av.has_nulls, sel, rec0,
-              compact_->state_layout.fields[a]));
+          const AggFieldLayout& f = compact_->state_layout.fields[a];
+          s_kinds[a] = compact_->GetKind(rec0, f);
+          s_sums[a].emplace();
+          RETURN_IF_FAIL(compact_->StageDoubleWindowK5b(
+              av, active_rows, av.has_nulls, sel, rec0, f, &*s_sums[a],
+              &s_added[a]));
           skip[a] = 1;
           ++skipped_count;
         }
-        if (skipped_count == width) {
-          *handled = true;
-          return Status::kSuccess;
-        }
         if (skipped_count > 0) {
-          RETURN_IF_FAIL(apply_aggregates(
-              0, active_rows, std::span<const uint8_t>(skip, width)));
+          // Phase 1 (fallible, zero mutation of live ExactF64Sum or rec0):
+          // validate and stage all K5b slots before committing any slot (#869).
+          size_t newly_created_sums = 0;
+          auto rollback_sums = [&]() noexcept {
+            while (newly_created_sums > 0) {
+              compact_->sums.pop_back();
+              --newly_created_sums;
+            }
+          };
+          for (size_t a = 0; a < width; ++a) {
+            if (!s_sums[a].has_value() || !s_sums[a]->Seen()) continue;
+            const AggFieldLayout& f = compact_->state_layout.fields[a];
+            const uint8_t kind = s_kinds[a];
+            if (kind != CompactState::kKindExact) {
+              if (kind == CompactState::kKindDouble &&
+                  ExactF64Sum::TryAddBits(
+                      &*s_sums[a],
+                      static_cast<uint64_t>(
+                          AggStateLayout::LoadI64(rec0, f.value_offset)),
+                      1) == 0) {
+                rollback_sums();
+                return Status::kMemoryLimitExceeded;
+              }
+              try {
+                s_committed[a] = &compact_->sums.emplace_back();
+                ++newly_created_sums;
+              } catch (const std::bad_alloc&) {
+                rollback_sums();
+                return Status::kMemoryLimitExceeded;
+              }
+            } else {
+              ExactF64Sum* dst = CompactState::LoadExact(rec0, f);
+              if (dst->IsWide()) {
+                s_wide[a] = 1;
+              } else if (!s_sums[a]->TryAddScaled(*dst, 1)) {
+                rollback_sums();
+                return Status::kMemoryLimitExceeded;
+              }
+              s_committed[a] = dst;
+            }
+          }
+          if (skipped_count < width) {
+            const Status rem_st = apply_aggregates(
+                0, active_rows, std::span<const uint8_t>(skip, width));
+            if (!rem_st.ok()) {
+              rollback_sums();
+              return rem_st;
+            }
+          }
+          // Phase 2 (infallible): commit all staged K5b slots.
+          for (size_t a = 0; a < width; ++a) {
+            if (s_committed[a] == nullptr) continue;
+            const AggFieldLayout& f = compact_->state_layout.fields[a];
+            if (s_wide[a] != 0) {
+              s_committed[a]->Merge(*s_sums[a]);
+            } else {
+              *s_committed[a] = std::move(*s_sums[a]);
+            }
+            CompactState::StoreExact(rec0, f, s_committed[a]);
+            compact_->SetKind(rec0, f, CompactState::kKindExact);
+            if (f.has_count) {
+              AggStateLayout::StoreI64(
+                  rec0, f.count_offset,
+                  AggStateLayout::LoadI64(rec0, f.count_offset) + s_added[a]);
+            }
+          }
           *handled = true;
           return Status::kSuccess;
         }
@@ -11362,6 +11426,7 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   if (raw_input.Empty()) {
     return Status::kSuccess;
   }
+  reduce_stage_pending_ = false;
   if (HasUnresolvedRowRef(raw_input)) {
     return StatusError(SC::kInvalidArgument,
                        "OocGroupAggSink cannot consume unresolved kRowRef");
