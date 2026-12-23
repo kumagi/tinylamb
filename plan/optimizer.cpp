@@ -9,7 +9,6 @@
 #include <iterator>
 #include <limits>
 #include <map>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -3984,9 +3983,8 @@ struct DphypCeContext {
   std::vector<DphypCeConj> conjs;
   std::function<Opt<double>(const Strs&)> cardinality_oracle;
   const feedback::CeFeedbackCache* ce_feedback{nullptr};
-  Opt<LpBoundSnapshot> lp_snap;
-  mutable std::mutex lp_mu;
-  mutable std::unordered_map<uint16_t, double> lp_cache;
+  std::shared_ptr<JoinCeCache> ce_cache;
+  bool want_lp{true};
   bool has_samples{false};
 };
 
@@ -3998,10 +3996,10 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
   ctx->cardinality_oracle = rctx.cardinality_oracle;
   ctx->ce_feedback = rctx.ce_feedback;
   ctx->has_samples = has_samples;
+  ctx->want_lp = !platform::EnvTruthy("TINYLAMB_DISABLE_LPBOUND");
   const bool want_fb = ctx->ce_feedback != nullptr && !has_samples &&
                        !static_cast<bool>(ctx->cardinality_oracle);
   if (!has_samples && !static_cast<bool>(ctx->cardinality_oracle) &&
-      !platform::EnvTruthy("TINYLAMB_DISABLE_LPBOUND") &&
       from_rels.size() >= 2 && from_rels.size() <= stats::kMaxLpQueryRels) {
     Exprs lp_exprs;
     lp_exprs.reserve(conjs.size());
@@ -4010,9 +4008,10 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
         lp_exprs.push_back(ci.conjunct);
       }
     }
-    ctx->lp_snap = BuildLpBoundSnapshot(memo, from_rels, lp_exprs, rctx);
-    if (ctx->lp_snap && ctx->lp_snap->eqs.empty()) {
-      ctx->lp_snap.reset();
+    auto cache = rctx.ce_cache != nullptr ? rctx.ce_cache : MakeJoinCeCache();
+    if (PrimeJoinCeCache(*cache, memo, from_rels, lp_exprs, rctx,
+                         ctx->want_lp)) {
+      ctx->ce_cache = std::move(cache);
     }
   }
 
@@ -4253,7 +4252,7 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
   }
 
   if (!ctx->cardinality_oracle && !want_fb && !any_measured_conj &&
-      !ctx->lp_snap) {
+      !ctx->ce_cache) {
     return {};
   }
 
@@ -4358,42 +4357,16 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
     double est = std::max(1.0, join_order::detail::SafeExp(
                                    join_order::detail::EstimateJoinLogRows(
                                        log_l, log_r, log_s, in.kind)));
-    if (all_known && in.kind == JoinKind::kInner && ctx->lp_snap) {
-      uint16_t smask = 0;
-      uint8_t scnt = 0;
-      bool svalid = true;
-      for (size_t i = 0; i < ctx->lp_snap->rels.size(); ++i) {
-        if (all.Test(ctx->lp_snap->rels[i].rel_bit)) {
-          if (!ctx->lp_snap->rels[i].valid) {
-            svalid = false;
-            break;
-          }
-          smask |= static_cast<uint16_t>(uint16_t{1} << i);
-          ++scnt;
-        }
+    if (all_known && in.kind == JoinKind::kInner && ctx->ce_cache != nullptr) {
+      const JoinCeOutcome outcome = EvalCachedJoinCeAndLpBound(
+          *ctx->ce_cache, all, /*want_ce=*/true, ctx->want_lp);
+      if (outcome.ce.source != JoinCeSource::kNone &&
+          std::isfinite(outcome.ce.rows) && outcome.ce.rows >= 0.0) {
+        est = std::max(1.0, outcome.ce.rows);
       }
-      if (svalid && scnt >= 2 && scnt == all.PopCount()) {
-        double cached = std::numeric_limits<double>::quiet_NaN();
-        bool hit = false;
-        {
-          std::lock_guard<std::mutex> lk(ctx->lp_mu);
-          if (const auto it = ctx->lp_cache.find(smask);
-              it != ctx->lp_cache.end()) {
-            cached = it->second;
-            hit = true;
-          }
-        }
-        if (!hit) {
-          if (const auto ub = EvalLpBoundSnapshotSubset(*ctx->lp_snap, all);
-              ub.has_value() && std::isfinite(*ub) && *ub >= 0.0) {
-            cached = *ub;
-          }
-          std::lock_guard<std::mutex> lk(ctx->lp_mu);
-          ctx->lp_cache.emplace(smask, cached);
-        }
-        if (std::isfinite(cached)) {
-          est = std::min(est, std::max(1.0, cached));
-        }
+      if (ctx->want_lp && outcome.lp_bound.has_value() &&
+          std::isfinite(*outcome.lp_bound) && *outcome.lp_bound >= 0.0) {
+        est = std::min(est, std::max(1.0, *outcome.lp_bound));
       }
     }
     return est;
@@ -4426,6 +4399,9 @@ void ApplyOptimizerOptionsToRuleContext(const OptimizerOptions& opts,
   rctx->effective_dop = opts.effective_dop;
   rctx->cardinality_oracle = opts.cardinality_oracle;
   rctx->ce_feedback = opts.ce_feedback;
+  if (!opts.cardinality_oracle && rctx->ce_cache == nullptr) {
+    rctx->ce_cache = MakeJoinCeCache();
+  }
 }
 
 Expr QualifyCheckExprForRel(const Expr& e,  // NOLINT(misc-no-recursion)

@@ -1,0 +1,1856 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#ifndef TINYLAMB_PLAN_JOIN_CE_HPP
+#define TINYLAMB_PLAN_JOIN_CE_HPP
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <ranges>
+#include <span>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "database/transaction_context.hpp"
+#include "expression/binary_expression.hpp"
+#include "expression/collation.hpp"
+#include "expression/column_value.hpp"
+#include "expression/expression.hpp"
+#include "index/index.hpp"
+#include "index/index_schema.hpp"
+#include "index/lsm_index.hpp"
+#include "page/page_lsm_store.hpp"
+#include "page/page_manager.hpp"
+#include "plan/cascades.hpp"
+#include "plan/implementation_rules.hpp"
+#include "plan/ir/column_id.hpp"
+#include "table/stats/lp_bound.hpp"
+#include "table/table.hpp"
+#include "table/table_statistics.hpp"
+#include "transaction/transaction.hpp"
+#include "type/collation.hpp"
+#include "type/row.hpp"
+#include "type/schema.hpp"
+#include "type/value.hpp"
+
+namespace tinylamb {
+namespace plan_detail {
+
+inline constexpr uint64_t kFjBinSeed = 0x544C464A42494E39ULL;
+inline constexpr size_t kMaxFjVars = 12;
+inline constexpr size_t kMaxFjMcvBins = 8;
+inline constexpr size_t kMaxFjRangeBins = 32;
+inline constexpr size_t kMaxFjTotalBins = kMaxFjMcvBins + kMaxFjRangeBins;
+inline constexpr size_t kMaxFjSampleStrideRows = 256;
+inline constexpr size_t kMaxIbjsQueryProbes = 128;
+inline constexpr size_t kMaxIbjsKeysPerJoin = 32;
+inline constexpr size_t kMaxIbjsStepsPerKey = 64;
+inline constexpr size_t kMaxIbjsIndexBytes = size_t{32} << 20;
+inline constexpr size_t kMaxIbjsIndexRuns = 4;
+
+inline void SplitAndConjuncts(const Expression& expr,
+                              std::vector<Expression>* out) {
+  if (!expr) {
+    return;
+  }
+  if (expr->Type() == TypeTag::kBinaryExp &&
+      expr->AsBinaryExpression().Op() == BinaryOperation::kAnd) {
+    SplitAndConjuncts(expr->AsBinaryExpression().Left(), out);
+    SplitAndConjuncts(expr->AsBinaryExpression().Right(), out);
+    return;
+  }
+  out->push_back(expr);
+}
+
+inline Expression CombineAndExprs(const std::vector<Expression>& exprs) {
+  Expression acc;
+  for (const Expression& e : exprs) {
+    if (!e) {
+      continue;
+    }
+    acc = acc ? BinaryExpressionExp(acc, BinaryOperation::kAnd, e) : e;
+  }
+  return acc;
+}
+
+inline int ResolveColInSchema(const Schema& sc, const ColumnName& cn) {
+  const int off = cn.schema.empty() ? -1 : sc.Offset(cn);
+  return off >= 0 ? off : sc.Offset(ColumnName("", cn.name));
+}
+
+inline bool IsMaskBitOn(std::span<const uint8_t> mask, uint64_t bit) noexcept {
+  const size_t byte = static_cast<size_t>(bit >> 3U);
+  return byte < mask.size() &&
+         (mask[byte] & static_cast<uint8_t>(1U << (bit & 7U))) != 0;
+}
+
+inline bool IsNullOrNan(const Value& v) noexcept {
+  return v.IsNull() ||
+         (v.type == ValueType::kDouble && std::isnan(v.value.double_value));
+}
+
+inline std::optional<double> ValueToBinDouble(const Value& v) noexcept {
+  if (v.IsNull()) {
+    return std::nullopt;
+  }
+  switch (v.type) {
+    case ValueType::kInt64:
+      return v.IsUnsigned()
+                 ? static_cast<double>(static_cast<uint64_t>(v.value.int_value))
+                 : static_cast<double>(v.value.int_value);
+    case ValueType::kDate:
+    case ValueType::kTime:
+      return static_cast<double>(v.value.int_value);
+    case ValueType::kDouble:
+      return std::isnan(v.value.double_value)
+                 ? std::nullopt
+                 : std::optional<double>(v.value.double_value);
+    case ValueType::kTimestamp:
+    case ValueType::kDatetime: {
+      const TimestampValue ts = v.value.timestamp_value;
+      return static_cast<double>(ts.seconds) * 1e9 +
+             static_cast<double>(ts.nanos);
+    }
+    default:
+      return std::nullopt;
+  }
+}
+
+inline bool IsIntegralBinType(ValueType vt) noexcept {
+  return vt == ValueType::kInt64 || vt == ValueType::kDate ||
+         vt == ValueType::kTime;
+}
+
+struct JoinCeRelSnap {
+  std::string alias;
+  size_t rel_bit{0};
+  const Table* table{nullptr};
+  const TableStatistics* stats{nullptr};
+  double base_rows{0.0};
+  double est_rows{0.0};
+  std::vector<Expression> filters;
+  Schema eval_schema;
+  std::vector<Expression> eval_preds;
+  std::vector<uint16_t> eval_touched_slots;
+  double unverified_sel{1.0};
+  bool valid{false};
+  bool sample_prepared{false};
+  bool sample_has_filter{false};
+  bool sample_usable{false};
+  std::vector<size_t> surviving_sample_rows;
+  size_t evaluated_sample_rows{0};
+};
+
+struct JoinCeEq {
+  uint8_t r1{0};
+  uint16_t c1{0};
+  uint8_t r2{0};
+  uint16_t c2{0};
+};
+
+struct JoinCeSnapshot {
+  std::vector<JoinCeRelSnap> rels;
+  std::vector<JoinCeEq> eqs;
+  std::vector<uint16_t> non_eq_masks;  // Subset masks of non-equi join conjs.
+  const Transaction* txn{nullptr};
+  const PageManager* pm{nullptr};
+};
+
+enum class PredMatch : uint8_t { kFalse = 0, kTrue = 1, kUnknown = 2 };
+
+template <typename IsTruncFn>
+inline PredMatch EvalPredsOnRow(const Row& row, const Schema& sc,
+                                const std::vector<Expression>& preds,
+                                const std::vector<uint16_t>& touched,
+                                IsTruncFn&& is_trunc) {
+  for (const uint16_t slot : touched) {
+    if (is_trunc(slot)) {
+      return PredMatch::kUnknown;
+    }
+  }
+  for (const Expression& p : preds) {
+    const StatusOr<Value> rv = p->TryEvaluate(row, sc);
+    if (!rv.HasValue() || rv.Value().IsNull() || !rv.Value().Truthy()) {
+      return PredMatch::kFalse;
+    }
+  }
+  return PredMatch::kTrue;
+}
+
+inline void EnsureFilteredRowSample(JoinCeRelSnap* rel) {
+  if (rel->sample_prepared) {
+    return;
+  }
+  rel->sample_prepared = true;
+  if (!rel->valid || rel->stats == nullptr) {
+    return;
+  }
+  const auto& rsd_ptr = rel->stats->RowSampleDataPtr();
+  if (!rsd_ptr || rsd_ptr->rows.empty()) {
+    return;
+  }
+  const RowSampleData& rsd = *rsd_ptr;
+  const size_t ncols = rel->eval_schema.ColumnCount();
+  // Partition filter conjuncts against row_sample elided columns.
+  std::vector<Expression> sample_preds;
+  std::vector<uint16_t> touched;
+  for (const Expression& p : rel->eval_preds) {
+    bool ok = true;
+    for (const ColumnName& cn : p->TouchedColumns()) {
+      const int off = ResolveColInSchema(rel->eval_schema, cn);
+      if (off < 0 || static_cast<size_t>(off) >= ncols ||
+          rsd.IsColumnElided(static_cast<size_t>(off))) {
+        ok = false;
+        break;
+      }
+      touched.push_back(static_cast<uint16_t>(off));
+    }
+    if (ok) {
+      sample_preds.push_back(p);
+    }
+  }
+  std::ranges::sort(touched);
+  touched.erase(std::ranges::unique(touched).begin(), touched.end());
+  rel->sample_has_filter = !sample_preds.empty();
+  const bool any_trunc = rsd.HasAnyCellTruncated();
+  rel->surviving_sample_rows.reserve(std::min<size_t>(rsd.rows.size(), 512));
+  for (size_t ri = 0; ri < rsd.rows.size(); ++ri) {
+    const Row& row = rsd.rows[ri];
+    if (row.Count() != ncols) {
+      continue;
+    }
+    if (sample_preds.empty()) {
+      ++rel->evaluated_sample_rows;
+      rel->surviving_sample_rows.push_back(ri);
+      continue;
+    }
+    const PredMatch pm = EvalPredsOnRow(
+        row, rel->eval_schema, sample_preds, touched, [&](uint16_t s) noexcept {
+          return any_trunc && rsd.IsCellTruncated(ri, s, ncols);
+        });
+    if (pm == PredMatch::kUnknown) {
+      continue;
+    }
+    ++rel->evaluated_sample_rows;
+    if (pm == PredMatch::kTrue) {
+      rel->surviving_sample_rows.push_back(ri);
+    }
+  }
+  rel->sample_usable = rel->evaluated_sample_rows > 0;
+}
+
+inline std::shared_ptr<JoinCeSnapshot> BuildJoinCeSnapshot(
+    const cascades::Memo& memo, const std::vector<std::string>& rels,
+    const std::vector<Expression>& conj_exprs,
+    const cascades::RuleContext& context,
+    std::vector<uint64_t>* out_filter_versions) {
+  if (rels.size() < 2 || rels.size() > stats::kMaxLpQueryRels) {
+    return nullptr;
+  }
+  auto snap = std::make_shared<JoinCeSnapshot>();
+  snap->rels.reserve(rels.size());
+  if (context.transaction != nullptr) {
+    snap->txn = &context.transaction->txn_;
+    snap->pm = context.transaction->txn_.GetPageManager();
+  }
+  std::unordered_map<std::string, uint8_t> rel_to_idx;
+  rel_to_idx.reserve(rels.size() * 2);
+  if (out_filter_versions != nullptr) {
+    out_filter_versions->clear();
+    out_filter_versions->reserve(rels.size());
+  }
+  for (const std::string& rel : rels) {
+    if (!memo.ContainsRelation({rel})) {
+      return nullptr;
+    }
+    const cascades::GroupId sg = memo.FindGroup({rel});
+    if (sg == cascades::kInvalidGroup || sg >= memo.GroupCount()) {
+      return nullptr;
+    }
+    const auto bit = memo.RelBits({rel}).MinBit();
+    if (!bit.has_value()) {
+      return nullptr;
+    }
+    const auto idx = static_cast<uint8_t>(snap->rels.size());
+    rel_to_idx.emplace(rel, idx);
+    const cascades::Group& sgrp = memo.Get(sg);
+    if (out_filter_versions != nullptr) {
+      out_filter_versions->push_back(sgrp.filter_version);
+    }
+    JoinCeRelSnap rs;
+    rs.alias = rel;
+    rs.rel_bit = *bit;
+    const bool is_base_scan =
+        sgrp.tag.empty() && !sgrp.sample_barrier && !sgrp.branch_local &&
+        std::ranges::any_of(
+            sgrp.expressions, [](const cascades::LogicalExpression& e) {
+              return e.operation == cascades::LogicalOperator::kScan;
+            });
+    const auto tit = context.tables.find(rel);
+    const auto sit = context.statistics.find(rel);
+    if (is_base_scan && tit != context.tables.end() && tit->second != nullptr &&
+        sit != context.statistics.end() && sit->second != nullptr &&
+        sit->second->IsMeasured()) {
+      rs.table = tit->second.get();
+      rs.stats = sit->second.get();
+      rs.base_rows = static_cast<double>(rs.stats->Rows());
+      const Schema& phys = rs.table->GetSchema();
+      rs.eval_schema = phys.Name() == rel ? phys : phys.WithName(rel);
+      if (sgrp.filter) {
+        SplitAndConjuncts(sgrp.filter, &rs.filters);
+      }
+      std::vector<Expression> unverified;
+      for (const Expression& f : rs.filters) {
+        if (!f) {
+          continue;
+        }
+        bool ok = f->IsSafeForSampleEval();
+        if (ok) {
+          for (const ColumnName& cn : f->TouchedColumns()) {
+            const int off = ResolveColInSchema(rs.eval_schema, cn);
+            if (off < 0 ||
+                static_cast<size_t>(off) >= rs.eval_schema.ColumnCount()) {
+              ok = false;
+              break;
+            }
+            rs.eval_touched_slots.push_back(static_cast<uint16_t>(off));
+          }
+        }
+        if (ok) {
+          rs.eval_preds.push_back(f);
+        } else {
+          unverified.push_back(f);
+        }
+      }
+      std::ranges::sort(rs.eval_touched_slots);
+      rs.eval_touched_slots.erase(
+          std::ranges::unique(rs.eval_touched_slots).begin(),
+          rs.eval_touched_slots.end());
+      if (!unverified.empty()) {
+        rs.unverified_sel =
+            std::clamp(rs.stats->EstimateSelectivity(
+                           rs.eval_schema, CombineAndExprs(unverified)),
+                       0.0, 1.0);
+      }
+      const double sel =
+          rs.filters.empty()
+              ? 1.0
+              : std::clamp(rs.stats->EstimateSelectivity(
+                               rs.eval_schema, CombineAndExprs(rs.filters)),
+                           0.0, 1.0);
+      rs.est_rows = rs.base_rows * sel;
+      rs.valid = true;
+    }
+    snap->rels.push_back(std::move(rs));
+  }
+
+  auto resolve_col = [&](const Expression& e, uint8_t* out_r,
+                         uint16_t* out_c) -> bool {
+    if (!e || e->Type() != TypeTag::kColumnValue) {
+      return false;
+    }
+    const ColumnName& cn = e->AsColumnValue().GetColumnName();
+    if (cn.name.empty() || cn.name == "*") {
+      return false;
+    }
+    if (!cn.schema.empty()) {
+      const auto it = rel_to_idx.find(cn.schema);
+      if (it == rel_to_idx.end() || !snap->rels[it->second].valid) {
+        return false;
+      }
+      const int off = snap->rels[it->second].table->GetSchema().Offset(
+          ColumnName("", cn.name));
+      if (off < 0) {
+        return false;
+      }
+      *out_r = it->second;
+      *out_c = static_cast<uint16_t>(off);
+      return true;
+    }
+    bool found = false;
+    for (uint8_t i = 0; i < snap->rels.size(); ++i) {
+      if (!snap->rels[i].valid) {
+        continue;
+      }
+      const int off =
+          snap->rels[i].table->GetSchema().Offset(ColumnName("", cn.name));
+      if (off >= 0) {
+        if (found) {
+          return false;
+        }
+        *out_r = i;
+        *out_c = static_cast<uint16_t>(off);
+        found = true;
+      }
+    }
+    return found;
+  };
+
+  auto expr_rel_mask = [&](const Expression& e) -> uint16_t {
+    uint16_t mask = 0;
+    for (const ColumnName& cn : e->TouchedColumns()) {
+      uint8_t r = 0;
+      uint16_t c = 0;
+      if (resolve_col(ColumnValueExp(cn), &r, &c)) {
+        mask |= static_cast<uint16_t>(uint16_t{1} << r);
+      }
+    }
+    return mask;
+  };
+
+  std::vector<Expression> flat;
+  for (const Expression& raw : conj_exprs) {
+    SplitAndConjuncts(raw, &flat);
+  }
+  for (const Expression& c : flat) {
+    if (!c) {
+      continue;
+    }
+    if (c->Type() == TypeTag::kBinaryExp &&
+        c->AsBinaryExpression().Op() == BinaryOperation::kEquals) {
+      uint8_t r1 = 0;
+      uint8_t r2 = 0;
+      uint16_t c1 = 0;
+      uint16_t c2 = 0;
+      if (resolve_col(c->AsBinaryExpression().Left(), &r1, &c1) &&
+          resolve_col(c->AsBinaryExpression().Right(), &r2, &c2) && r1 != r2) {
+        const Column& m1 = snap->rels[r1].table->GetSchema().GetColumn(c1);
+        const Column& m2 = snap->rels[r2].table->GetSchema().GetColumn(c2);
+        if (m1.Type() == m2.Type() &&
+            (m1.Type() != ValueType::kInt64 ||
+             m1.IsUnsigned() == m2.IsUnsigned()) &&
+            CollationOf(m1.GetCollation()) == CollationOf(m2.GetCollation())) {
+          if (r1 > r2) {
+            std::swap(r1, r2);
+            std::swap(c1, c2);
+          }
+          const bool dup =
+              std::ranges::any_of(snap->eqs, [&](const JoinCeEq& p) noexcept {
+                return p.r1 == r1 && p.c1 == c1 && p.r2 == r2 && p.c2 == c2;
+              });
+          if (!dup) {
+            snap->eqs.push_back(JoinCeEq{r1, c1, r2, c2});
+          }
+          continue;
+        }
+      }
+    }
+    const uint16_t mask = expr_rel_mask(c);
+    if (std::popcount(mask) >= 2) {
+      snap->non_eq_masks.push_back(mask);
+    }
+  }
+  return snap;
+}
+
+inline int FindProjPos(const Cs2CorrelatedSample& cs2, uint16_t slot) noexcept {
+  const auto it = std::ranges::lower_bound(cs2.proj_cols, slot);
+  return (it != cs2.proj_cols.end() && *it == slot)
+             ? static_cast<int>(it - cs2.proj_cols.begin())
+             : -1;
+}
+
+struct Cs2RelFilterEval {
+  Schema proj_schema;
+  std::vector<Expression> preds;
+  std::vector<uint16_t> touched_proj;
+  double unverified_sel{1.0};
+  bool usable{true};
+};
+
+inline Cs2RelFilterEval BuildCs2FilterEval(const JoinCeRelSnap& rel,
+                                           const Cs2CorrelatedSample& cs2) {
+  Cs2RelFilterEval out;
+  std::vector<Column> pcols;
+  pcols.reserve(cs2.proj_cols.size());
+  const Schema& phys = rel.table->GetSchema();
+  for (const uint16_t pc : cs2.proj_cols) {
+    if (pc >= phys.ColumnCount()) {
+      out.usable = false;
+      return out;
+    }
+    pcols.push_back(phys.GetColumn(pc));
+  }
+  out.proj_schema = Schema(rel.alias, std::move(pcols));
+  out.unverified_sel = rel.unverified_sel;
+  std::vector<Expression> extra_unverified;
+  const bool has_elided = !cs2.elided_proj_mask.empty();
+  for (const Expression& p : rel.eval_preds) {
+    bool ok = true;
+    for (const ColumnName& cn : p->TouchedColumns()) {
+      const int off = ResolveColInSchema(rel.eval_schema, cn);
+      if (off < 0) {
+        ok = false;
+        break;
+      }
+      const int pp = FindProjPos(cs2, static_cast<uint16_t>(off));
+      if (pp < 0 || (has_elided && IsMaskBitOn(cs2.elided_proj_mask,
+                                               static_cast<uint64_t>(pp)))) {
+        ok = false;
+        break;
+      }
+      out.touched_proj.push_back(static_cast<uint16_t>(pp));
+    }
+    if (ok) {
+      out.preds.push_back(p);
+    } else {
+      extra_unverified.push_back(p);
+    }
+  }
+  std::ranges::sort(out.touched_proj);
+  out.touched_proj.erase(std::ranges::unique(out.touched_proj).begin(),
+                         out.touched_proj.end());
+  if (!extra_unverified.empty()) {
+    out.unverified_sel *=
+        std::clamp(rel.stats->EstimateSelectivity(
+                       rel.eval_schema, CombineAndExprs(extra_unverified)),
+                   0.0, 1.0);
+  }
+  return out;
+}
+
+inline const Cs2CorrelatedSample* FindCs2ForKey(
+    const JoinCeRelSnap& rel, const std::vector<uint16_t>& key_cols) {
+  if (!rel.valid || rel.stats == nullptr || rel.stats->IsSampled() ||
+      rel.stats->ExtendedStats() == nullptr) {
+    return nullptr;
+  }
+  if (rel.stats->ModificationCount() * 4 > rel.stats->Rows() + 16) {
+    return nullptr;
+  }
+  const Cs2CorrelatedSample* best = nullptr;
+  for (const ExtendedStatEntry& e : *rel.stats->ExtendedStats()) {
+    if (e.is_sampled) {
+      continue;
+    }
+    const auto* cs2 = std::get_if<Cs2CorrelatedSample>(&e.payload);
+    if (cs2 == nullptr || cs2->hash_seed != kCs2HashSeed ||
+        cs2->hash_algo != kCs2HashAlgoV1 || cs2->source_nn_rows == 0 ||
+        cs2->key_cols != key_cols) {
+      continue;
+    }
+    bool all_in_proj = true;
+    for (const uint16_t kc : key_cols) {
+      const int pp = FindProjPos(*cs2, kc);
+      if (pp < 0 ||
+          (!cs2->elided_proj_mask.empty() &&
+           IsMaskBitOn(cs2->elided_proj_mask, static_cast<uint64_t>(pp)))) {
+        all_in_proj = false;
+        break;
+      }
+    }
+    if (all_in_proj &&
+        (best == nullptr || cs2->threshold_u64 > best->threshold_u64)) {
+      best = cs2;
+    }
+  }
+  return best;
+}
+
+// Estimates an inner join of 2 relations (or >=3 on a single shared 1-col EC)
+// via Stats v9 CS2 correlated samples. Returns nullopt if unsupported/sparse.
+inline std::optional<double> EstimateSubsetCs2(
+    const JoinCeSnapshot& snap, const std::vector<uint8_t>& sub_rels,
+    const std::vector<JoinCeEq>& sub_eqs) {
+  if (sub_rels.size() != 2 || sub_eqs.empty()) {
+    // Handle multi-way star/clique on one single-col key EC.
+    if (sub_rels.size() < 3 || sub_eqs.empty()) {
+      return std::nullopt;
+    }
+    std::array<int32_t, stats::kMaxLpQueryRels> key_slot{};
+    key_slot.fill(-1);
+    for (const JoinCeEq& eq : sub_eqs) {
+      if (key_slot[eq.r1] != -1 && key_slot[eq.r1] != eq.c1) {
+        return std::nullopt;
+      }
+      if (key_slot[eq.r2] != -1 && key_slot[eq.r2] != eq.c2) {
+        return std::nullopt;
+      }
+      key_slot[eq.r1] = eq.c1;
+      key_slot[eq.r2] = eq.c2;
+    }
+    std::vector<const Cs2CorrelatedSample*> samples;
+    uint64_t thresh = std::numeric_limits<uint64_t>::max();
+    for (const uint8_t r : sub_rels) {
+      if (key_slot[r] < 0) {
+        return std::nullopt;
+      }
+      const Cs2CorrelatedSample* cs2 =
+          FindCs2ForKey(snap.rels[r], {static_cast<uint16_t>(key_slot[r])});
+      if (cs2 == nullptr) {
+        return std::nullopt;
+      }
+      thresh = std::min(thresh, cs2->threshold_u64);
+      samples.push_back(cs2);
+    }
+    const uint8_t r0 = sub_rels[0];
+    const Collation coll = CollationOf(snap.rels[r0]
+                                           .table->GetSchema()
+                                           .GetColumn(key_slot[r0])
+                                           .GetCollation());
+    struct KeyAgg {
+      Value val;
+      long double weight{0.0L};
+    };
+    auto collect_side = [&](size_t idx, long double* scale_out,
+                            size_t* distinct_out)
+        -> std::unordered_map<uint64_t, std::vector<KeyAgg>> {
+      const JoinCeRelSnap& rel = snap.rels[sub_rels[idx]];
+      const Cs2CorrelatedSample& cs2 = *samples[idx];
+      const int kpos =
+          FindProjPos(cs2, static_cast<uint16_t>(key_slot[sub_rels[idx]]));
+      const Cs2RelFilterEval fe = BuildCs2FilterEval(rel, cs2);
+      const bool has_ct = !cs2.cell_trunc_mask.empty();
+      const size_t pc = cs2.proj_cols.size();
+      std::unordered_map<uint64_t, std::vector<KeyAgg>> out;
+      if (!fe.usable || kpos < 0) {
+        *scale_out = -1.0L;
+        return out;
+      }
+      size_t total_t = 0;
+      size_t eval_t = 0;
+      for (size_t ri = 0; ri < cs2.rows.size(); ++ri) {
+        const Cs2SampleRow& sr = cs2.rows[ri];
+        if (sr.key_hash > thresh) {
+          continue;
+        }
+        ++total_t;
+        if (has_ct && IsMaskBitOn(cs2.cell_trunc_mask,
+                                  (static_cast<uint64_t>(ri) * pc) + kpos)) {
+          continue;
+        }
+        const Value& kv = sr.values[static_cast<size_t>(kpos)];
+        if (IsNullOrNan(kv)) {
+          continue;
+        }
+        if (!fe.preds.empty()) {
+          const Row tmp(sr.values);
+          const PredMatch pm = EvalPredsOnRow(
+              tmp, fe.proj_schema, fe.preds, fe.touched_proj,
+              [&](uint16_t s) noexcept {
+                return has_ct &&
+                       IsMaskBitOn(cs2.cell_trunc_mask,
+                                   (static_cast<uint64_t>(ri) * pc) + s);
+              });
+          if (pm == PredMatch::kUnknown) {
+            continue;
+          }
+          ++eval_t;
+          if (pm == PredMatch::kFalse) {
+            continue;
+          }
+        } else {
+          ++eval_t;
+        }
+        auto& vec = out[sr.key_hash];
+        bool merged = false;
+        for (KeyAgg& ka : vec) {
+          if (CompareUnderCollation(ka.val, kv, coll) == 0) {
+            ka.weight += static_cast<long double>(sr.weight);
+            merged = true;
+            break;
+          }
+        }
+        if (!merged) {
+          vec.push_back(KeyAgg{kv, static_cast<long double>(sr.weight)});
+          ++(*distinct_out);
+        }
+      }
+      if (total_t > 0 && eval_t == 0) {
+        *scale_out = -1.0L;
+        return out;
+      }
+      *scale_out = static_cast<long double>(fe.unverified_sel) *
+                   (eval_t > 0 ? static_cast<long double>(total_t) /
+                                     static_cast<long double>(eval_t)
+                               : 1.0L);
+      return out;
+    };
+    long double total_scale = 1.0L;
+    size_t min_dist = std::numeric_limits<size_t>::max();
+    auto acc = collect_side(0, &total_scale, &min_dist);
+    if (total_scale < 0.0L) {
+      return std::nullopt;
+    }
+    for (size_t i = 1; i < sub_rels.size(); ++i) {
+      long double sc = 1.0L;
+      size_t dist = 0;
+      auto cur = collect_side(i, &sc, &dist);
+      if (sc < 0.0L) {
+        return std::nullopt;
+      }
+      total_scale *= sc;
+      min_dist = std::min(min_dist, dist);
+      for (auto it = acc.begin(); it != acc.end();) {
+        const auto cit = cur.find(it->first);
+        if (cit == cur.end()) {
+          it = acc.erase(it);
+          continue;
+        }
+        std::erase_if(it->second, [&](KeyAgg& ka) {
+          for (const KeyAgg& cb : cit->second) {
+            if (CompareUnderCollation(ka.val, cb.val, coll) == 0) {
+              ka.weight *= cb.weight;
+              return false;
+            }
+          }
+          return true;
+        });
+        if (it->second.empty()) {
+          it = acc.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    long double matched_w = 0.0L;
+    size_t matched_keys = 0;
+    for (const auto& [h, vec] : acc) {
+      for (const KeyAgg& ka : vec) {
+        matched_w += ka.weight;
+        ++matched_keys;
+      }
+    }
+    constexpr long double kTwo64 = 18446744073709551616.0L;
+    const long double p = (static_cast<long double>(thresh) + 1.0L) / kTwo64;
+    if (thresh == std::numeric_limits<uint64_t>::max()) {
+      return static_cast<double>(matched_w * total_scale);
+    }
+    if (matched_keys >= 4 || (matched_w > 0.0L && p >= 0.05L) ||
+        (matched_w == 0.0L && p >= 0.25L && min_dist >= 16)) {
+      return static_cast<double>((matched_w / p) * total_scale);
+    }
+    return std::nullopt;
+  }
+
+  // Binary join (r1, r2).
+  const uint8_t ra = sub_rels[0];
+  const uint8_t rb = sub_rels[1];
+  const JoinCeRelSnap& rel_a = snap.rels[ra];
+  const JoinCeRelSnap& rel_b = snap.rels[rb];
+  // Require single or 2-col matching CS2 covering all sub_eqs.
+  if (sub_eqs.size() > 2) {
+    return std::nullopt;
+  }
+  std::vector<uint16_t> ka;
+  std::vector<uint16_t> kb;
+  std::vector<Collation> colls;
+  for (const JoinCeEq& eq : sub_eqs) {
+    if (eq.r1 == ra && eq.r2 == rb) {
+      ka.push_back(eq.c1);
+      kb.push_back(eq.c2);
+    } else if (eq.r1 == rb && eq.r2 == ra) {
+      ka.push_back(eq.c2);
+      kb.push_back(eq.c1);
+    } else {
+      return std::nullopt;
+    }
+    colls.push_back(CollationOf(
+        rel_a.table->GetSchema().GetColumn(ka.back()).GetCollation()));
+  }
+  const Cs2CorrelatedSample* cs2_a = FindCs2ForKey(rel_a, ka);
+  const Cs2CorrelatedSample* cs2_b = FindCs2ForKey(rel_b, kb);
+  if ((cs2_a == nullptr || cs2_b == nullptr) && ka.size() == 2) {
+    std::swap(ka[0], ka[1]);
+    std::swap(kb[0], kb[1]);
+    std::swap(colls[0], colls[1]);
+    cs2_a = FindCs2ForKey(rel_a, ka);
+    cs2_b = FindCs2ForKey(rel_b, kb);
+  }
+  if (cs2_a == nullptr || cs2_b == nullptr) {
+    return std::nullopt;
+  }
+  const uint64_t thresh = std::min(cs2_a->threshold_u64, cs2_b->threshold_u64);
+  const Cs2RelFilterEval fa = BuildCs2FilterEval(rel_a, *cs2_a);
+  const Cs2RelFilterEval fb = BuildCs2FilterEval(rel_b, *cs2_b);
+  if (!fa.usable || !fb.usable) {
+    return std::nullopt;
+  }
+  std::array<int, 2> kpos_a{-1, -1};
+  std::array<int, 2> kpos_b{-1, -1};
+  const size_t klen = ka.size();
+  for (size_t i = 0; i < klen; ++i) {
+    kpos_a[i] = FindProjPos(*cs2_a, ka[i]);
+    kpos_b[i] = FindProjPos(*cs2_b, kb[i]);
+    if (kpos_a[i] < 0 || kpos_b[i] < 0) {
+      return std::nullopt;
+    }
+  }
+  struct BuildEntry {
+    std::array<Value, 2> key;
+    long double weight{0.0L};
+    bool matched{false};
+  };
+  std::unordered_map<uint64_t, std::vector<BuildEntry>> ht;
+  const bool ct_a = !cs2_a->cell_trunc_mask.empty();
+  const size_t pc_a = cs2_a->proj_cols.size();
+  size_t tot_a = 0;
+  size_t ev_a = 0;
+  size_t dist_a = 0;
+  for (size_t ri = 0; ri < cs2_a->rows.size(); ++ri) {
+    const Cs2SampleRow& sr = cs2_a->rows[ri];
+    if (sr.key_hash > thresh) {
+      continue;
+    }
+    ++tot_a;
+    bool key_ok = true;
+    std::array<Value, 2> kv{};
+    for (size_t i = 0; i < klen; ++i) {
+      if (ct_a && IsMaskBitOn(cs2_a->cell_trunc_mask,
+                              (static_cast<uint64_t>(ri) * pc_a) +
+                                  static_cast<uint64_t>(kpos_a[i]))) {
+        key_ok = false;
+        break;
+      }
+      kv[i] = sr.values[static_cast<size_t>(kpos_a[i])];
+      if (IsNullOrNan(kv[i])) {
+        key_ok = false;
+        break;
+      }
+    }
+    if (!key_ok) {
+      continue;
+    }
+    if (!fa.preds.empty()) {
+      const Row tmp(sr.values);
+      const PredMatch pm = EvalPredsOnRow(
+          tmp, fa.proj_schema, fa.preds, fa.touched_proj,
+          [&](uint16_t s) noexcept {
+            return ct_a && IsMaskBitOn(cs2_a->cell_trunc_mask,
+                                       (static_cast<uint64_t>(ri) * pc_a) + s);
+          });
+      if (pm == PredMatch::kUnknown) {
+        continue;
+      }
+      ++ev_a;
+      if (pm == PredMatch::kFalse) {
+        continue;
+      }
+    } else {
+      ++ev_a;
+    }
+    auto& vec = ht[sr.key_hash];
+    bool merged = false;
+    for (BuildEntry& be : vec) {
+      bool eq = true;
+      for (size_t i = 0; i < klen; ++i) {
+        if (CompareUnderCollation(be.key[i], kv[i], colls[i]) != 0) {
+          eq = false;
+          break;
+        }
+      }
+      if (eq) {
+        be.weight += static_cast<long double>(sr.weight);
+        merged = true;
+        break;
+      }
+    }
+    if (!merged) {
+      vec.push_back(BuildEntry{std::move(kv),
+                               static_cast<long double>(sr.weight), false});
+      ++dist_a;
+    }
+  }
+  if (tot_a > 0 && ev_a == 0) {
+    return std::nullopt;
+  }
+  const bool ct_b = !cs2_b->cell_trunc_mask.empty();
+  const size_t pc_b = cs2_b->proj_cols.size();
+  size_t tot_b = 0;
+  size_t ev_b = 0;
+  size_t surv_b = 0;
+  long double matched_w = 0.0L;
+  size_t matched_keys = 0;
+  for (size_t ri = 0; ri < cs2_b->rows.size(); ++ri) {
+    const Cs2SampleRow& sr = cs2_b->rows[ri];
+    if (sr.key_hash > thresh) {
+      continue;
+    }
+    ++tot_b;
+    bool key_ok = true;
+    std::array<Value, 2> kv{};
+    for (size_t i = 0; i < klen; ++i) {
+      if (ct_b && IsMaskBitOn(cs2_b->cell_trunc_mask,
+                              (static_cast<uint64_t>(ri) * pc_b) +
+                                  static_cast<uint64_t>(kpos_b[i]))) {
+        key_ok = false;
+        break;
+      }
+      kv[i] = sr.values[static_cast<size_t>(kpos_b[i])];
+      if (IsNullOrNan(kv[i])) {
+        key_ok = false;
+        break;
+      }
+    }
+    if (!key_ok) {
+      continue;
+    }
+    if (!fb.preds.empty()) {
+      const Row tmp(sr.values);
+      const PredMatch pm = EvalPredsOnRow(
+          tmp, fb.proj_schema, fb.preds, fb.touched_proj,
+          [&](uint16_t s) noexcept {
+            return ct_b && IsMaskBitOn(cs2_b->cell_trunc_mask,
+                                       (static_cast<uint64_t>(ri) * pc_b) + s);
+          });
+      if (pm == PredMatch::kUnknown) {
+        continue;
+      }
+      ++ev_b;
+      if (pm == PredMatch::kFalse) {
+        continue;
+      }
+    } else {
+      ++ev_b;
+    }
+    ++surv_b;
+    const auto it = ht.find(sr.key_hash);
+    if (it == ht.end()) {
+      continue;
+    }
+    for (BuildEntry& be : it->second) {
+      bool eq = true;
+      for (size_t i = 0; i < klen; ++i) {
+        if (CompareUnderCollation(be.key[i], kv[i], colls[i]) != 0) {
+          eq = false;
+          break;
+        }
+      }
+      if (eq) {
+        matched_w += be.weight * static_cast<long double>(sr.weight);
+        if (!be.matched) {
+          be.matched = true;
+          ++matched_keys;
+        }
+      }
+    }
+  }
+  if (tot_b > 0 && ev_b == 0) {
+    return std::nullopt;
+  }
+  const long double scale_a = static_cast<long double>(fa.unverified_sel) *
+                              (ev_a > 0 ? static_cast<long double>(tot_a) /
+                                              static_cast<long double>(ev_a)
+                                        : 1.0L);
+  const long double scale_b = static_cast<long double>(fb.unverified_sel) *
+                              (ev_b > 0 ? static_cast<long double>(tot_b) /
+                                              static_cast<long double>(ev_b)
+                                        : 1.0L);
+  constexpr long double kTwo64 = 18446744073709551616.0L;
+  const long double p = (static_cast<long double>(thresh) + 1.0L) / kTwo64;
+  if (thresh == std::numeric_limits<uint64_t>::max()) {
+    return static_cast<double>(matched_w * scale_a * scale_b);
+  }
+  if (matched_keys >= 4 || (matched_w > 0.0L && p >= 0.05L) ||
+      (matched_w == 0.0L && p >= 0.25L && dist_a >= 16 && surv_b >= 16)) {
+    return static_cast<double>((matched_w / p) * scale_a * scale_b);
+  }
+  return std::nullopt;
+}
+
+// Bounded, deterministic Index-Based Join Sampling (IBJS) for binary joins.
+inline std::optional<double> EstimatePairIbjs(
+    JoinCeSnapshot* snap, uint8_t ra, uint8_t rb,
+    const std::vector<JoinCeEq>& sub_eqs, size_t* probes_used) {
+  if (snap->txn == nullptr || snap->pm == nullptr || probes_used == nullptr ||
+      *probes_used >= kMaxIbjsQueryProbes || sub_eqs.empty()) {
+    return std::nullopt;
+  }
+  auto try_dir = [&](uint8_t outer_i,
+                     uint8_t inner_i) -> std::optional<double> {
+    JoinCeRelSnap& outer = snap->rels[outer_i];
+    const JoinCeRelSnap& inner = snap->rels[inner_i];
+    if (!outer.valid || !inner.valid || outer.table == nullptr ||
+        inner.table == nullptr) {
+      return std::nullopt;
+    }
+    EnsureFilteredRowSample(&outer);
+    const auto& rsd_ptr = outer.stats->RowSampleDataPtr();
+    if (!outer.sample_usable || !rsd_ptr ||
+        outer.surviving_sample_rows.empty()) {
+      return std::nullopt;
+    }
+    const bool full_sample = rsd_ptr->rows.size() == outer.stats->Rows();
+    if (!full_sample && outer.surviving_sample_rows.size() < 4) {
+      return std::nullopt;
+    }
+    // Find a full-key LSM index on inner matching all sub_eqs.
+    const Index* chosen = nullptr;
+    std::vector<uint16_t> outer_key_slots;
+    for (size_t ii = 0; ii < inner.table->IndexCount(); ++ii) {
+      const Index& idx = inner.table->GetIndex(ii);
+      if (idx.IsSearch() || idx.RetainsDeletedEntries() ||
+          (!idx.StoresSingleValue() &&
+           !Table::CompositeNonUniqueIndexWritesEnabled()) ||
+          idx.sc_.key_.size() != sub_eqs.size()) {
+        continue;
+      }
+      std::vector<uint16_t> matched_outer(idx.sc_.key_.size(), 0);
+      std::vector<uint8_t> seen(idx.sc_.key_.size(), 0);
+      bool ok = true;
+      for (const JoinCeEq& eq : sub_eqs) {
+        const uint16_t oc = eq.r1 == outer_i ? eq.c1 : eq.c2;
+        const uint16_t ic = eq.r1 == inner_i ? eq.c1 : eq.c2;
+        if (rsd_ptr->IsColumnElided(oc)) {
+          ok = false;
+          break;
+        }
+        bool found = false;
+        for (size_t k = 0; k < idx.sc_.key_.size(); ++k) {
+          if (idx.sc_.key_[k] == ic && seen[k] == 0) {
+            matched_outer[k] = oc;
+            seen[k] = 1;
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok && std::ranges::all_of(seen, [](uint8_t v) { return v == 1; })) {
+        chosen = &idx;
+        outer_key_slots = std::move(matched_outer);
+        break;
+      }
+    }
+    if (chosen == nullptr) {
+      return std::nullopt;
+    }
+    const auto approx = snap->pm->LsmApproxStats(chosen->Root());
+    if (approx.run_count > kMaxIbjsIndexRuns ||
+        approx.size_bytes > kMaxIbjsIndexBytes ||
+        (approx.run_count == 0 &&
+         approx.tombstone_count * 4 > approx.approximate_entries + 16)) {
+      return std::nullopt;
+    }
+    const size_t avail = kMaxIbjsQueryProbes - *probes_used;
+    const size_t nsurv = outer.surviving_sample_rows.size();
+    const size_t pick = std::min({kMaxIbjsKeysPerJoin, nsurv, avail});
+    if (pick == 0) {
+      return std::nullopt;
+    }
+    const size_t ncols = outer.eval_schema.ColumnCount();
+    const bool any_trunc = rsd_ptr->HasAnyCellTruncated();
+    const bool single_val = chosen->StoresSingleValue();
+    double sum_matches = 0.0;
+    size_t probed = 0;
+    size_t evaluated = 0;
+    for (size_t t = 0; t < pick; ++t) {
+      if (!snap->txn->CheckStatementTimeout().ok()) {
+        return std::nullopt;
+      }
+      const size_t ri = outer.surviving_sample_rows[(t * nsurv) / pick];
+      const Row& row = rsd_ptr->rows[ri];
+      bool has_trunc = false;
+      bool has_null = false;
+      std::string enc;
+      for (size_t k = 0; k < outer_key_slots.size(); ++k) {
+        const uint16_t oc = outer_key_slots[k];
+        if (any_trunc && rsd_ptr->IsCellTruncated(ri, oc, ncols)) {
+          has_trunc = true;
+          break;
+        }
+        const Value& v = row[oc];
+        if (IsNullOrNan(v)) {
+          has_null = true;
+          break;
+        }
+        enc += IndexSchema::EncodeKeyValue(v, chosen->sc_.KeyCollation(k));
+      }
+      if (has_trunc) {
+        continue;
+      }
+      ++evaluated;
+      if (has_null) {
+        continue;
+      }
+      ++(*probes_used);
+      ++probed;
+      size_t cnt = 0;
+      if (single_val) {
+        if (approx.run_count == 0) {
+          cnt = std::min<size_t>(
+              1, snap->pm->LsmEstimateRangeCount(chosen->Root(), enc, enc, 2));
+        } else {
+          auto cur = snap->pm->OpenLsmScanCursor(chosen->Root(), enc, enc,
+                                                 snap->txn, true);
+          std::pair<std::string, std::string> kv;
+          if (!cur) {
+            return std::nullopt;
+          }
+          cnt = cur->Next(&kv) ? 1 : 0;
+          if (!cur->status().ok()) {
+            return std::nullopt;
+          }
+        }
+      } else {
+        std::string lo = enc;
+        lo.push_back(static_cast<char>(LsmIndex::kSqlCompositePosTag));
+        std::string hi = lo;
+        hi.append(RowPosition::Size(), static_cast<char>(0xFF));
+        if (approx.run_count == 0) {
+          cnt = snap->pm->LsmEstimateRangeCount(chosen->Root(), lo, hi,
+                                                kMaxIbjsStepsPerKey + 1);
+          if (cnt > kMaxIbjsStepsPerKey) {
+            cnt = snap->pm->LsmEstimateRangeCount(
+                chosen->Root(), lo, hi,
+                std::max<size_t>(static_cast<size_t>(inner.base_rows) + 1, 1));
+          }
+        } else {
+          auto cur = snap->pm->OpenLsmScanCursor(chosen->Root(), lo, hi,
+                                                 snap->txn, true);
+          if (!cur) {
+            return std::nullopt;
+          }
+          std::pair<std::string, std::string> kv;
+          while (cnt <= kMaxIbjsStepsPerKey && cur->Next(&kv)) {
+            ++cnt;
+          }
+          if (!cur->status().ok() || cnt > kMaxIbjsStepsPerKey) {
+            return std::nullopt;
+          }
+        }
+      }
+      sum_matches += static_cast<double>(cnt);
+    }
+    if (evaluated == 0 || (probed == 0 && !full_sample)) {
+      return std::nullopt;
+    }
+    const double avg_match = sum_matches / static_cast<double>(evaluated);
+    const double inner_sel =
+        inner.base_rows > 0.0
+            ? std::clamp(inner.est_rows / inner.base_rows, 0.0, 1.0)
+            : 1.0;
+    return outer.est_rows * avg_match * inner_sel * outer.unverified_sel;
+  };
+  const bool a_filt = !snap->rels[ra].filters.empty();
+  const bool b_filt = !snap->rels[rb].filters.empty();
+  const uint8_t first =
+      (a_filt != b_filt)
+          ? (a_filt ? ra : rb)
+          : (snap->rels[ra].est_rows <= snap->rels[rb].est_rows ? ra : rb);
+  const uint8_t second = first == ra ? rb : ra;
+  if (auto r = try_dir(first, second)) {
+    return r;
+  }
+  return try_dir(second, first);
+}
+
+struct FjEcDomain {
+  Collation coll{Collation::kBinary};
+  ValueType vtype{ValueType::kNull};
+  bool use_range{false};
+  bool integral{false};
+  double lo{0.0};
+  double hi{0.0};
+  size_t num_mcv{0};
+  size_t num_rest{kMaxFjRangeBins};
+  std::array<Value, kMaxFjMcvBins> mcvs{};
+  std::array<double, kMaxFjTotalBins> bin_ndv{};
+
+  [[nodiscard]] size_t TotalBins() const noexcept { return num_mcv + num_rest; }
+
+  [[nodiscard]] size_t BinOf(const Value& v) const {
+    for (size_t i = 0; i < num_mcv; ++i) {
+      if (CompareUnderCollation(mcvs[i], v, coll) == 0) {
+        return i;
+      }
+    }
+    if (use_range && num_rest > 0) {
+      if (const auto dv = ValueToBinDouble(v)) {
+        if (*dv <= lo) {
+          return num_mcv;
+        }
+        if (*dv >= hi) {
+          return num_mcv + num_rest - 1;
+        }
+        const double frac = (*dv - lo) / (hi - lo);
+        const auto bi = static_cast<size_t>(
+            std::floor(frac * static_cast<double>(num_rest)));
+        return num_mcv + std::min(bi, num_rest - 1);
+      }
+    }
+    const uint64_t h =
+        StatsHashValueV9(v, static_cast<uint8_t>(coll), kFjBinSeed);
+    return num_mcv + static_cast<size_t>(h % std::max<size_t>(1, num_rest));
+  }
+};
+
+// Deterministic FactorJoin (MCV + range/hash bins with sum-product message
+// passing and joint-sample bridge correlation).
+inline std::optional<double> EstimateSubsetFactorJoin(
+    JoinCeSnapshot* snap, const std::vector<uint8_t>& sub_rels,
+    const std::vector<JoinCeEq>& sub_eqs) {
+  const size_t n = sub_rels.size();
+  if (n < 2 || n > stats::kMaxLpQueryRels || sub_eqs.empty()) {
+    return std::nullopt;
+  }
+  std::array<uint8_t, stats::kMaxLpQueryRels> g2s{};
+  g2s.fill(stats::kMaxLpQueryRels);
+  for (size_t i = 0; i < n; ++i) {
+    g2s[sub_rels[i]] = static_cast<uint8_t>(i);
+    if (!snap->rels[sub_rels[i]].valid) {
+      return std::nullopt;
+    }
+  }
+  // Build (sub_rel, slot) equivalence classes.
+  std::vector<uint32_t> nodes;
+  nodes.reserve(sub_eqs.size() * 2);
+  auto enc_rc = [](uint8_t r, uint16_t c) noexcept -> uint32_t {
+    return (static_cast<uint32_t>(r) << 16U) | c;
+  };
+  for (const JoinCeEq& eq : sub_eqs) {
+    nodes.push_back(enc_rc(g2s[eq.r1], eq.c1));
+    nodes.push_back(enc_rc(g2s[eq.r2], eq.c2));
+  }
+  std::ranges::sort(nodes);
+  nodes.erase(std::ranges::unique(nodes).begin(), nodes.end());
+  auto find_n = [&](uint8_t r, uint16_t c) -> size_t {
+    const auto it = std::ranges::lower_bound(nodes, enc_rc(r, c));
+    return (it != nodes.end() && *it == enc_rc(r, c))
+               ? static_cast<size_t>(it - nodes.begin())
+               : nodes.size();
+  };
+  std::vector<size_t> dsu(nodes.size());
+  for (size_t i = 0; i < dsu.size(); ++i) {
+    dsu[i] = i;
+  }
+  auto dfind = [&](size_t x) {
+    while (dsu[x] != x) {
+      dsu[x] = dsu[dsu[x]];
+      x = dsu[x];
+    }
+    return x;
+  };
+  for (const JoinCeEq& eq : sub_eqs) {
+    const size_t a = dfind(find_n(g2s[eq.r1], eq.c1));
+    const size_t b = dfind(find_n(g2s[eq.r2], eq.c2));
+    if (a != b) {
+      dsu[b] = a;
+    }
+  }
+  std::vector<uint8_t> root_ec(nodes.size(), kMaxFjVars);
+  size_t num_ecs = 0;
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const size_t rt = dfind(i);
+    if (root_ec[rt] == kMaxFjVars) {
+      if (num_ecs >= kMaxFjVars) {
+        return std::nullopt;
+      }
+      root_ec[rt] = static_cast<uint8_t>(num_ecs++);
+    }
+  }
+  // Map (sub_rel, ec) -> physical slot (first seen).
+  std::array<std::array<int32_t, kMaxFjVars>, stats::kMaxLpQueryRels>
+      rel_ec_slot{};
+  for (auto& row : rel_ec_slot) {
+    row.fill(-1);
+  }
+  for (size_t i = 0; i < nodes.size(); ++i) {
+    const auto r = static_cast<uint8_t>(nodes[i] >> 16U);
+    const auto c = static_cast<uint16_t>(nodes[i] & 0xFFFFU);
+    const uint8_t ec = root_ec[dfind(i)];
+    if (rel_ec_slot[r][ec] < 0) {
+      rel_ec_slot[r][ec] = c;
+    }
+  }
+  // Build domain partition per EC.
+  std::vector<FjEcDomain> doms(num_ecs);
+  for (size_t ec = 0; ec < num_ecs; ++ec) {
+    FjEcDomain& d = doms[ec];
+    d.bin_ndv.fill(1.0);
+    bool have_meta = false;
+    bool have_mm = false;
+    double glo = 0.0;
+    double ghi = 0.0;
+    std::vector<std::pair<Value, double>> mcv_cands;
+    for (size_t i = 0; i < n; ++i) {
+      const int32_t s = rel_ec_slot[i][ec];
+      if (s < 0) {
+        continue;
+      }
+      const JoinCeRelSnap& rel = snap->rels[sub_rels[i]];
+      const Column& col =
+          rel.table->GetSchema().GetColumn(static_cast<size_t>(s));
+      if (!have_meta) {
+        d.coll = CollationOf(col.GetCollation());
+        d.vtype = col.Type();
+        d.integral = IsIntegralBinType(d.vtype);
+        have_meta = true;
+      }
+      if (static_cast<size_t>(s) >= rel.stats->Columns() ||
+          !rel.stats->Column(static_cast<size_t>(s)).IsMeasured()) {
+        return std::nullopt;
+      }
+      const ColumnStats& cs = rel.stats->Column(static_cast<size_t>(s));
+      if (const auto& mm = cs.MinMax()) {
+        const auto dlo = ValueToBinDouble(mm->min_value);
+        const auto dhi = ValueToBinDouble(mm->max_value);
+        if (dlo && dhi && std::isfinite(*dlo) && std::isfinite(*dhi) &&
+            *dlo <= *dhi) {
+          if (!have_mm) {
+            glo = *dlo;
+            ghi = *dhi;
+            have_mm = true;
+          } else {
+            glo = std::min(glo, *dlo);
+            ghi = std::max(ghi, *dhi);
+          }
+        }
+      }
+      for (const ValueFrequency& vf : cs.MostCommonValues()) {
+        if (IsNullOrNan(vf.value) || vf.count == 0) {
+          continue;
+        }
+        bool merged = false;
+        for (auto& [mv, cnt] : mcv_cands) {
+          if (CompareUnderCollation(mv, vf.value, d.coll) == 0) {
+            cnt = std::max(cnt, static_cast<double>(vf.count));
+            merged = true;
+            break;
+          }
+        }
+        if (!merged) {
+          mcv_cands.emplace_back(vf.value, static_cast<double>(vf.count));
+        }
+      }
+    }
+    if (!have_meta) {
+      return std::nullopt;
+    }
+    std::ranges::sort(mcv_cands, [&](const auto& a, const auto& b) {
+      if (a.second != b.second) {
+        return a.second > b.second;
+      }
+      return CompareUnderCollation(a.first, b.first, d.coll) < 0;
+    });
+    d.num_mcv = std::min(mcv_cands.size(), kMaxFjMcvBins);
+    for (size_t i = 0; i < d.num_mcv; ++i) {
+      d.mcvs[i] = std::move(mcv_cands[i].first);
+    }
+    if (have_mm && ghi > glo) {
+      d.use_range = true;
+      d.lo = glo;
+      d.hi = ghi;
+      if (d.integral &&
+          (ghi - glo) <= static_cast<double>(kMaxFjRangeBins - 1)) {
+        d.num_rest = static_cast<size_t>(ghi - glo) + 1U;
+      } else {
+        d.num_rest = kMaxFjRangeBins;
+      }
+    } else {
+      d.use_range = false;
+      d.num_rest = kMaxFjRangeBins;
+    }
+  }
+
+  // Build per-(rel, ec) frequency vectors and per-(ec, bin) NDV.
+  using BinVec = std::array<double, kMaxFjTotalBins>;
+  std::vector<std::vector<BinVec>> freq(n, std::vector<BinVec>(num_ecs));
+  std::vector<std::vector<double>> freq_sum(n,
+                                            std::vector<double>(num_ecs, 0.0));
+  bool used_sample_signal = false;
+  for (size_t i = 0; i < n; ++i) {
+    JoinCeRelSnap& rel = snap->rels[sub_rels[i]];
+    EnsureFilteredRowSample(&rel);
+    const auto& rsd_ptr = rel.stats->RowSampleDataPtr();
+    const bool has_filt_samp = rel.sample_usable && rel.sample_has_filter &&
+                               rsd_ptr != nullptr &&
+                               !rel.surviving_sample_rows.empty();
+    for (size_t ec = 0; ec < num_ecs; ++ec) {
+      const int32_t s = rel_ec_slot[i][ec];
+      if (s < 0) {
+        continue;
+      }
+      const FjEcDomain& d = doms[ec];
+      const size_t tb = d.TotalBins();
+      BinVec& fv = freq[i][ec];
+      fv.fill(0.0);
+      const ColumnStats& cs = rel.stats->Column(static_cast<size_t>(s));
+      const double base_nn = static_cast<double>(cs.NonNullCount());
+      const double base_ndv = static_cast<double>(cs.Distinct());
+      const double row_scale =
+          rel.base_rows > 0.0 ? (rel.est_rows / rel.base_rows) : 0.0;
+      const size_t ncols = rel.eval_schema.ColumnCount();
+      if (has_filt_samp && !rsd_ptr->IsColumnElided(static_cast<size_t>(s)) &&
+          rel.evaluated_sample_rows >= 8) {
+        const size_t nsurv = rel.surviving_sample_rows.size();
+        const size_t pick = std::min(nsurv, kMaxFjSampleStrideRows);
+        const bool any_trunc = rsd_ptr->HasAnyCellTruncated();
+        size_t valid_cnt = 0;
+        for (size_t t = 0; t < pick; ++t) {
+          const size_t ri = rel.surviving_sample_rows[(t * nsurv) / pick];
+          if (any_trunc &&
+              rsd_ptr->IsCellTruncated(ri, static_cast<size_t>(s), ncols)) {
+            continue;
+          }
+          ++valid_cnt;
+          const Value& kv = rsd_ptr->rows[ri][static_cast<size_t>(s)];
+          if (IsNullOrNan(kv)) {
+            continue;
+          }
+          fv[d.BinOf(kv)] += 1.0;
+        }
+        if (valid_cnt > 0) {
+          const double sf = rel.est_rows / static_cast<double>(valid_cnt);
+          for (size_t b = 0; b < tb; ++b) {
+            fv[b] *= sf;
+            freq_sum[i][ec] += fv[b];
+          }
+          used_sample_signal = true;
+        }
+      }
+      if (freq_sum[i][ec] == 0.0 && base_nn > 0.0 && row_scale > 0.0) {
+        double placed_cnt = 0.0;
+        double placed_ndv = 0.0;
+        for (const ValueFrequency& vf : cs.MostCommonValues()) {
+          if (IsNullOrNan(vf.value) || vf.count == 0) {
+            continue;
+          }
+          const size_t b = d.BinOf(vf.value);
+          fv[b] += static_cast<double>(vf.count);
+          placed_cnt += static_cast<double>(vf.count);
+          placed_ndv += 1.0;
+          if (b >= d.num_mcv) {
+            doms[ec].bin_ndv[b] = std::max(doms[ec].bin_ndv[b], 1.0);
+          }
+        }
+        const double rest_cnt = std::max(0.0, base_nn - placed_cnt);
+        const double rest_ndv = std::max(0.0, base_ndv - placed_ndv);
+        if (rest_cnt > 0.0) {
+          const auto& hist = cs.Histogram();
+          if (d.use_range && !hist.empty() && d.hi > d.lo) {
+            const double bw = (d.hi - d.lo) / static_cast<double>(d.num_rest);
+            for (const HistogramBucket& hb : hist) {
+              if (hb.count == 0) {
+                continue;
+              }
+              const auto hlo = ValueToBinDouble(hb.lower);
+              const auto hhi = ValueToBinDouble(hb.upper);
+              if (!hlo || !hhi) {
+                continue;
+              }
+              const double hc = static_cast<double>(hb.count);
+              const double hd = static_cast<double>(hb.distinct);
+              if (*hhi <= *hlo) {
+                const size_t b = d.BinOf(hb.lower);
+                fv[b] += hc;
+                if (b >= d.num_mcv) {
+                  doms[ec].bin_ndv[b] = std::max(doms[ec].bin_ndv[b], hd);
+                }
+                continue;
+              }
+              const double span = *hhi - *hlo;
+              for (size_t r = 0; r < d.num_rest; ++r) {
+                const double blo = d.lo + (bw * static_cast<double>(r));
+                const double bhi =
+                    (r + 1 == d.num_rest)
+                        ? d.hi
+                        : (d.lo + (bw * static_cast<double>(r + 1)));
+                const double ov = std::min(*hhi, bhi) - std::max(*hlo, blo);
+                if (ov <= 0.0) {
+                  continue;
+                }
+                const double frac = ov / span;
+                const size_t b = d.num_mcv + r;
+                fv[b] += hc * frac;
+              }
+            }
+          } else if (d.num_rest > 0) {
+            const double per_b = rest_cnt / static_cast<double>(d.num_rest);
+            for (size_t r = 0; r < d.num_rest; ++r) {
+              fv[d.num_mcv + r] += per_b;
+            }
+          }
+          if (d.num_rest > 0) {
+            const double ndv_per_b =
+                d.integral &&
+                        (d.hi - d.lo) <= static_cast<double>(d.num_rest - 1)
+                    ? 1.0
+                    : std::max(1.0, rest_ndv / static_cast<double>(d.num_rest));
+            for (size_t r = 0; r < d.num_rest; ++r) {
+              doms[ec].bin_ndv[d.num_mcv + r] =
+                  std::max(doms[ec].bin_ndv[d.num_mcv + r], ndv_per_b);
+            }
+          }
+        }
+        double cur_sum = 0.0;
+        for (size_t b = 0; b < tb; ++b) {
+          cur_sum += fv[b];
+        }
+        if (cur_sum > 0.0) {
+          const double target_nn = base_nn * row_scale;
+          const double norm = target_nn / cur_sum;
+          for (size_t b = 0; b < tb; ++b) {
+            fv[b] *= norm;
+            freq_sum[i][ec] += fv[b];
+          }
+        }
+      } else if (d.num_rest > 0 && base_ndv > 0.0) {
+        const double ndv_per_b =
+            d.integral && d.use_range &&
+                    (d.hi - d.lo) <= static_cast<double>(d.num_rest - 1)
+                ? 1.0
+                : std::max(1.0, base_ndv / static_cast<double>(d.num_rest));
+        for (size_t r = 0; r < d.num_rest; ++r) {
+          doms[ec].bin_ndv[d.num_mcv + r] =
+              std::max(doms[ec].bin_ndv[d.num_mcv + r], ndv_per_b);
+        }
+      }
+    }
+  }
+
+  // Build BFS spanning tree rooted at the node with highest degree (bridge).
+  struct TreeEdge {
+    uint8_t child{0};
+    uint8_t ec{0};
+  };
+  std::vector<std::vector<std::pair<uint8_t, uint8_t>>> adj(n);
+  for (const JoinCeEq& eq : sub_eqs) {
+    const uint8_t u = g2s[eq.r1];
+    const uint8_t v = g2s[eq.r2];
+    const uint8_t ec = root_ec[dfind(find_n(u, eq.c1))];
+    adj[u].emplace_back(v, ec);
+    adj[v].emplace_back(u, ec);
+  }
+  uint8_t root = 0;
+  for (uint8_t i = 1; i < n; ++i) {
+    if (adj[i].size() > adj[root].size()) {
+      root = i;
+    }
+  }
+  std::vector<uint8_t> vis(n, 0);
+  std::vector<uint8_t> order;
+  order.reserve(n);
+  std::vector<std::vector<TreeEdge>> children(n);
+  std::vector<uint8_t> parent_ec(n, kMaxFjVars);
+  std::vector<std::tuple<uint8_t, uint8_t, uint8_t>> extra_edges;
+  std::vector<int8_t> parent(n, -1);
+  vis[root] = 1;
+  order.push_back(root);
+  for (size_t qi = 0; qi < order.size(); ++qi) {
+    const uint8_t u = order[qi];
+    for (const auto& [v, ec] : adj[u]) {
+      if (vis[v] == 0) {
+        vis[v] = 1;
+        parent[v] = static_cast<int8_t>(u);
+        parent_ec[v] = ec;
+        children[u].push_back(TreeEdge{v, ec});
+        order.push_back(v);
+      } else if (parent[u] != static_cast<int8_t>(v) && u < v) {
+        extra_edges.emplace_back(u, v, ec);
+      }
+    }
+  }
+  if (order.size() != n) {
+    return std::nullopt;
+  }
+
+  // Bottom-up sum-product message passing.
+  std::vector<BinVec> msg(n);
+  bool used_bridge_sample = false;
+  double root_total = 0.0;
+  for (size_t oi = n; oi-- > 0;) {
+    const uint8_t u = order[oi];
+    const JoinCeRelSnap& rel = snap->rels[sub_rels[u]];
+    const auto& rsd_ptr = rel.stats->RowSampleDataPtr();
+    const bool is_root = (u == root);
+    const size_t nch = children[u].size();
+    bool try_bridge = n >= 3 && (nch >= 2 || (nch >= 1 && !is_root)) &&
+                      rel.sample_usable && rsd_ptr != nullptr &&
+                      !rel.surviving_sample_rows.empty();
+    if (try_bridge) {
+      if (!is_root && rsd_ptr->IsColumnElided(
+                          static_cast<size_t>(rel_ec_slot[u][parent_ec[u]]))) {
+        try_bridge = false;
+      }
+      for (const TreeEdge& te : children[u]) {
+        if (rsd_ptr->IsColumnElided(
+                static_cast<size_t>(rel_ec_slot[u][te.ec]))) {
+          try_bridge = false;
+          break;
+        }
+      }
+    }
+    BinVec out{};
+    out.fill(0.0);
+    double scalar_sum = 0.0;
+    if (try_bridge) {
+      const size_t nsurv = rel.surviving_sample_rows.size();
+      const size_t pick = std::min(nsurv, kMaxFjSampleStrideRows);
+      const size_t ncols = rel.eval_schema.ColumnCount();
+      const bool any_trunc = rsd_ptr->HasAnyCellTruncated();
+      size_t valid_cnt = 0;
+      for (size_t t = 0; t < pick; ++t) {
+        const size_t ri = rel.surviving_sample_rows[(t * nsurv) / pick];
+        const Row& row = rsd_ptr->rows[ri];
+        bool ok = true;
+        bool has_null = false;
+        size_t pbin = 0;
+        if (!is_root) {
+          const auto ps = static_cast<size_t>(rel_ec_slot[u][parent_ec[u]]);
+          if (any_trunc && rsd_ptr->IsCellTruncated(ri, ps, ncols)) {
+            ok = false;
+          } else if (IsNullOrNan(row[ps])) {
+            has_null = true;
+          } else {
+            pbin = doms[parent_ec[u]].BinOf(row[ps]);
+          }
+        }
+        double prod = 1.0;
+        for (const TreeEdge& te : children[u]) {
+          if (!ok || has_null) {
+            break;
+          }
+          const auto cs = static_cast<size_t>(rel_ec_slot[u][te.ec]);
+          if (any_trunc && rsd_ptr->IsCellTruncated(ri, cs, ncols)) {
+            ok = false;
+            break;
+          }
+          if (IsNullOrNan(row[cs])) {
+            has_null = true;
+            break;
+          }
+          prod *= msg[te.child][doms[te.ec].BinOf(row[cs])];
+        }
+        if (!ok) {
+          continue;
+        }
+        ++valid_cnt;
+        if (has_null) {
+          continue;
+        }
+        if (is_root) {
+          scalar_sum += prod;
+        } else {
+          out[pbin] += prod;
+        }
+      }
+      if (valid_cnt > 0) {
+        const double sf = rel.est_rows / static_cast<double>(valid_cnt);
+        if (is_root) {
+          if (scalar_sum == 0.0 && rsd_ptr->rows.size() < rel.stats->Rows()) {
+            double indep = 1.0;
+            for (const TreeEdge& te : children[u]) {
+              const size_t tb = doms[te.ec].TotalBins();
+              double dot = 0.0;
+              for (size_t b = 0; b < tb; ++b) {
+                dot += freq[u][te.ec][b] * msg[te.child][b];
+              }
+              indep *= dot / std::max(1.0, freq_sum[u][te.ec]);
+            }
+            if (indep * static_cast<double>(valid_cnt) < 4.0) {
+              try_bridge = false;
+            }
+          }
+          if (try_bridge) {
+            scalar_sum *= sf;
+            used_bridge_sample = true;
+          }
+        } else {
+          for (size_t b = 0; b < doms[parent_ec[u]].TotalBins(); ++b) {
+            out[b] *= sf;
+          }
+          used_bridge_sample = true;
+        }
+      } else {
+        try_bridge = false;
+      }
+    }
+    if (!try_bridge) {
+      if (is_root && nch == 1) {
+        const TreeEdge& te = children[u][0];
+        const size_t tb = doms[te.ec].TotalBins();
+        for (size_t b = 0; b < tb; ++b) {
+          scalar_sum += freq[u][te.ec][b] * msg[te.child][b];
+        }
+      } else {
+        double factor = 1.0;
+        for (const TreeEdge& te : children[u]) {
+          const size_t tb = doms[te.ec].TotalBins();
+          double dot = 0.0;
+          for (size_t b = 0; b < tb; ++b) {
+            dot += freq[u][te.ec][b] * msg[te.child][b];
+          }
+          const double denom = std::max(1.0, freq_sum[u][te.ec]);
+          factor *= (dot / denom);
+        }
+        if (is_root) {
+          scalar_sum = rel.est_rows * factor;
+        } else {
+          const size_t tb = doms[parent_ec[u]].TotalBins();
+          for (size_t b = 0; b < tb; ++b) {
+            out[b] = freq[u][parent_ec[u]][b] * factor;
+          }
+        }
+      }
+    }
+    if (is_root) {
+      root_total = scalar_sum;
+    } else {
+      const uint8_t pec = parent_ec[u];
+      const size_t tb = doms[pec].TotalBins();
+      msg[u].fill(0.0);
+      for (size_t b = 0; b < tb; ++b) {
+        msg[u][b] = out[b] / std::max(1.0, doms[pec].bin_ndv[b]);
+      }
+    }
+  }
+  if (!used_sample_signal && !used_bridge_sample) {
+    return std::nullopt;
+  }
+  // Apply cyclic extra edges as selectivity multipliers.
+  for (const auto& [u, v, ec] : extra_edges) {
+    const size_t tb = doms[ec].TotalBins();
+    double dot = 0.0;
+    for (size_t b = 0; b < tb; ++b) {
+      dot += (freq[u][ec][b] * freq[v][ec][b]) /
+             std::max(1.0, doms[ec].bin_ndv[b]);
+    }
+    const double denom = std::max(1.0, freq_sum[u][ec] * freq_sum[v][ec]);
+    root_total *= std::clamp(dot / denom, 0.0, 1.0);
+  }
+  return std::isfinite(root_total) && root_total >= 0.0
+             ? std::optional<double>(root_total)
+             : std::nullopt;
+}
+
+}  // namespace plan_detail
+
+struct JoinCeCache {
+  mutable std::mutex mu;
+  uint64_t memo_revision{std::numeric_limits<uint64_t>::max()};
+  std::vector<std::string> rels;
+  std::vector<Expression> primed_conjs;
+  std::vector<uint64_t> filter_versions;
+  std::shared_ptr<plan_detail::JoinCeSnapshot> ce_snap;
+  std::shared_ptr<LpBoundSnapshot> lp_snap;
+  uint64_t lp_build_count{0};
+  size_t ibjs_probes_used{0};
+  bool primed{false};
+  bool want_lp{true};
+  std::unordered_map<uint16_t, double> lp_cache;
+  std::unordered_map<uint16_t, JoinCeResult> ce_cache;
+};
+
+namespace plan_detail {
+
+inline JoinCeOutcome EvalSnapshotCeAndLpLocked(
+    JoinCeCache* cache, const plan_ir::RelBitSet& subset_bits, bool want_ce,
+    bool want_lp) {
+  JoinCeOutcome out;
+  const bool have_ce = want_ce && cache->ce_snap != nullptr;
+  const bool have_lp = want_lp && cache->lp_snap != nullptr;
+  if (!have_ce && !have_lp) {
+    return out;
+  }
+  if (have_lp) {
+    uint16_t lmask = 0;
+    uint8_t lcnt = 0;
+    bool lvalid = true;
+    for (size_t i = 0; i < cache->lp_snap->rels.size(); ++i) {
+      if (subset_bits.Test(cache->lp_snap->rels[i].rel_bit)) {
+        if (!cache->lp_snap->rels[i].valid) {
+          lvalid = false;
+          break;
+        }
+        lmask |= static_cast<uint16_t>(uint16_t{1} << i);
+        ++lcnt;
+      }
+    }
+    if (lvalid && lcnt >= 2 && lcnt == subset_bits.PopCount()) {
+      if (const auto it = cache->lp_cache.find(lmask);
+          it != cache->lp_cache.end()) {
+        if (std::isfinite(it->second)) {
+          out.lp_bound = it->second;
+        }
+      } else {
+        double val = std::numeric_limits<double>::quiet_NaN();
+        if (const auto ub =
+                EvalLpBoundSnapshotSubset(*cache->lp_snap, subset_bits);
+            ub.has_value() && std::isfinite(*ub) && *ub >= 0.0) {
+          val = *ub;
+          out.lp_bound = *ub;
+        }
+        cache->lp_cache.emplace(lmask, val);
+      }
+    }
+  }
+  if (have_ce) {
+    uint16_t cmask = 0;
+    std::vector<uint8_t> sub_rels;
+    bool cvalid = true;
+    for (size_t i = 0; i < cache->ce_snap->rels.size(); ++i) {
+      if (subset_bits.Test(cache->ce_snap->rels[i].rel_bit)) {
+        if (!cache->ce_snap->rels[i].valid) {
+          cvalid = false;
+          break;
+        }
+        cmask |= static_cast<uint16_t>(uint16_t{1} << i);
+        sub_rels.push_back(static_cast<uint8_t>(i));
+      }
+    }
+    if (cvalid && sub_rels.size() >= 2 &&
+        sub_rels.size() == subset_bits.PopCount()) {
+      if (const auto it = cache->ce_cache.find(cmask);
+          it != cache->ce_cache.end()) {
+        out.ce = it->second;
+        return out;
+      }
+      JoinCeResult res;
+      const bool has_non_eq = std::ranges::any_of(
+          cache->ce_snap->non_eq_masks,
+          [&](uint16_t m) noexcept { return (m & cmask) == m; });
+      if (!has_non_eq) {
+        std::vector<JoinCeEq> sub_eqs;
+        for (const JoinCeEq& eq : cache->ce_snap->eqs) {
+          const uint16_t em = static_cast<uint16_t>((uint16_t{1} << eq.r1) |
+                                                    (uint16_t{1} << eq.r2));
+          if ((em & cmask) == em) {
+            sub_eqs.push_back(eq);
+          }
+        }
+        if (!sub_eqs.empty()) {
+          if (const auto cs2 =
+                  EstimateSubsetCs2(*cache->ce_snap, sub_rels, sub_eqs);
+              cs2.has_value() && std::isfinite(*cs2) && *cs2 >= 0.0) {
+            res = JoinCeResult{*cs2, JoinCeSource::kCs2};
+          } else if (sub_rels.size() == 2) {
+            if (const auto ibjs = EstimatePairIbjs(
+                    cache->ce_snap.get(), sub_rels[0], sub_rels[1], sub_eqs,
+                    &cache->ibjs_probes_used);
+                ibjs.has_value() && std::isfinite(*ibjs) && *ibjs >= 0.0) {
+              res = JoinCeResult{*ibjs, JoinCeSource::kIbjs};
+            }
+          }
+          if (res.source == JoinCeSource::kNone) {
+            if (const auto fj = EstimateSubsetFactorJoin(cache->ce_snap.get(),
+                                                         sub_rels, sub_eqs);
+                fj.has_value() && std::isfinite(*fj) && *fj >= 0.0) {
+              res = JoinCeResult{*fj, JoinCeSource::kFactorJoin};
+            }
+          }
+        }
+      }
+      cache->ce_cache.emplace(cmask, res);
+      out.ce = res;
+    }
+  }
+  return out;
+}
+
+}  // namespace plan_detail
+
+}  // namespace tinylamb
+
+#endif  // TINYLAMB_PLAN_JOIN_CE_HPP

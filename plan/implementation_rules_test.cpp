@@ -47,6 +47,7 @@
 #include "plan/full_scan_plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
+#include "plan/join_ce.hpp"
 #include "plan/late_materialization_join_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
@@ -4023,6 +4024,311 @@ TEST_F(ImplementationRulesTest,
   EXPECT_TRUE(std::isfinite(tiny_left_cost));
   EXPECT_LT(tiny_left_cost * 3.0, full_left_cost);
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(ImplementationRulesTest,
+       ConditionalLpResidualFailsClosedOnRangeOrTruncatedBucket) {
+  const std::string path = "cond_lp_fc_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("a", {Column("k", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("b", {Column("k", ValueType::kInt64),
+                                          Column("cat", ValueType::kInt64)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(ctx, "a"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ctx, "b"));
+    for (int64_t i = 0; i < 100; ++i) {
+      ASSERT_SUCCESS(ta.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+      ASSERT_SUCCESS(
+          tb.Insert(ctx.txn_, Row({Value(i), Value(i % 5)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "a"));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "b"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("a"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ctx.GetTable("b"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sa,
+                        ctx.GetStats("a"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sb,
+                        ctx.GetStats("b"));
+  auto check_case = [&](uint8_t extra_kind, uint8_t extra_flags,
+                        double expect_min_ub) {
+    TableStatistics mod_b = *sb;
+    ConditionalLpNorms lp;
+    lp.cond_col = 1;
+    lp.buckets = {
+        ConditionalLpBucket{
+            .cond_kind = extra_kind,
+            .bucket_flags = extra_flags,
+            .exact_flags = 0x03U,
+            .val_lo = Value(int64_t{1}),
+            .val_hi = extra_kind == 1 ? Value(int64_t{2}) : Value{},
+            .l1 = 50.0,
+            .l2 = 10.0,
+            .l4 = 5.0,
+            .linf = 2.0},
+        ConditionalLpBucket{.cond_kind = 2,
+                            .bucket_flags = 0,
+                            .exact_flags = 0x03U,
+                            .val_lo = {},
+                            .val_hi = {},
+                            .l1 = 0.0,
+                            .l2 = 0.0,
+                            .l4 = 0.0,
+                            .linf = 0.0},
+    };
+    std::vector<ExtendedStatEntry> exts{
+        ExtendedStatEntry{.user_declared = false,
+                          .is_sampled = false,
+                          .stat_name = {},
+                          .cols = {0},
+                          .payload = std::move(lp)}};
+    mod_b.SetExtendedStats(std::move(exts));
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp("a.k"), BinaryOperation::kEquals, ColumnValueExp("b.k"));
+    const Expression filt =
+        BinaryExpressionExp(ColumnValueExp("b.cat"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{2})));
+    cascades::Memo memo;
+    ASSERT_SUCCESS(memo.TryBuild({"a", "b"}, {{eq, {"a", "b"}}, {filt, {"b"}}})
+                       .GetStatus());
+    cascades::RuleContext rctx;
+    rctx.tables = {{"a", ta}, {"b", tb}};
+    rctx.statistics = {{"a", sa},
+                       {"b", std::make_shared<TableStatistics>(mod_b)}};
+    const auto snap = BuildLpBoundSnapshot(memo, {"a", "b"}, {eq}, rctx);
+    ASSERT_TRUE(snap.has_value());
+    const auto ub = EvalLpBoundSnapshotSubset(*snap, memo.RelBits({"a", "b"}));
+    ASSERT_TRUE(ub.has_value());
+    EXPECT_GE(*ub, expect_min_ub);
+  };
+  // Range bucket (cond_kind=1) and truncated eq bucket (bucket_flags=0x04)
+  // must suppress the residual=0 fallback (fail closed to base bound ~100).
+  check_case(/*extra_kind=*/1, /*extra_flags=*/0, /*expect_min_ub=*/99.0);
+  check_case(/*extra_kind=*/0, /*extra_flags=*/0x04U, /*expect_min_ub=*/99.0);
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
+TEST_F(ImplementationRulesTest, JoinCeCs2IbjsFactorJoinPrecedenceAndCache) {
+  const std::string path = "join_ce_4c2b_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    // 1. CS2 indexed pair: r(k, cat) has cat=1 -> k in 100..119 (20 rows),
+    //    cat=2 -> k in 0..19 (20 rows); s(k) has k in 0..9 (2 rows each) +
+    //    k in 100..109 (2 rows each) + k in 200..219 (1 row each).
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("cr", {Column("k", ValueType::kInt64),
+                                           Column("cat", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "cr", IndexSchema("idx_cr_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, cr, db->GetTable(ctx, "cr"));
+    for (int64_t i = 0; i < 20; ++i) {
+      ASSERT_SUCCESS(
+          cr.Insert(ctx.txn_, Row({Value(100 + i), Value(int64_t{1})}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          cr.Insert(ctx.txn_, Row({Value(i), Value(int64_t{2})})).GetStatus());
+      ASSERT_SUCCESS(
+          cr.Insert(ctx.txn_, Row({Value(500 + i), Value(int64_t{3})}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("cs", {Column("k", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "cs", IndexSchema("idx_cs_k", {0}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, cs, db->GetTable(ctx, "cs"));
+    for (int64_t i = 0; i < 10; ++i) {
+      ASSERT_SUCCESS(cs.Insert(ctx.txn_, Row({Value(100 + i)})).GetStatus());
+      ASSERT_SUCCESS(cs.Insert(ctx.txn_, Row({Value(100 + i)})).GetStatus());
+    }
+
+    // 2. FactorJoin unindexed 3-way: d1(k1, c1), f(k1, k2) with k1 == k2,
+    //    d2(k2, c2). c1=1 -> 0..19, c2=2 -> 50..69 -> disjoint!
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("fd1", {Column("k1", ValueType::kInt64),
+                                            Column("c1", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("ff", {Column("k1", ValueType::kInt64),
+                                           Column("k2", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("fd2", {Column("k2", ValueType::kInt64),
+                                            Column("c2", ValueType::kInt64)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, fd1, db->GetTable(ctx, "fd1"));
+    ASSIGN_OR_ASSERT_FAIL(Table, ff, db->GetTable(ctx, "ff"));
+    ASSIGN_OR_ASSERT_FAIL(Table, fd2, db->GetTable(ctx, "fd2"));
+    for (int64_t i = 0; i < 100; ++i) {
+      const int64_t c1 = (i < 20) ? 1 : 2;
+      const int64_t c2 = (i >= 50 && i < 70) ? 2 : 1;
+      ASSERT_SUCCESS(
+          fd1.Insert(ctx.txn_, Row({Value(i), Value(c1)})).GetStatus());
+      ASSERT_SUCCESS(
+          ff.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+      ASSERT_SUCCESS(
+          fd2.Insert(ctx.txn_, Row({Value(i), Value(c2)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    for (const char* tn : {"cr", "cs", "fd1", "ff", "fd2"}) {
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, tn));
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, cr, ctx.GetTable("cr"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, cs, ctx.GetTable("cs"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, scr,
+                        ctx.GetStats("cr"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, scs,
+                        ctx.GetStats("cs"));
+
+  // CS2 exact full-sample (cat=1 overlaps 10 keys x 2 = 20; cat=3 disjoint =
+  // 0).
+  {
+    const Expression eq =
+        BinaryExpressionExp(ColumnValueExp("cr.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("cs.k"));
+    const Expression f1 =
+        BinaryExpressionExp(ColumnValueExp("cr.cat"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1})));
+    cascades::Memo m1;
+    ASSERT_SUCCESS(m1.TryBuild({"cr", "cs"}, {{eq, {"cr", "cs"}}, {f1, {"cr"}}})
+                       .GetStatus());
+    cascades::RuleContext rctx;
+    rctx.transaction = &ctx;
+    rctx.tables = {{"cr", cr}, {"cs", cs}};
+    rctx.statistics = {{"cr", scr}, {"cs", scs}};
+    auto cache = MakeJoinCeCache();
+    ASSERT_TRUE(PrimeJoinCeCache(*cache, m1, {"cr", "cs"}, {eq}, rctx, true));
+    EXPECT_EQ(cache->lp_build_count, 1U);
+    const JoinCeOutcome o1 = EvalCachedJoinCeAndLpBound(
+        *cache, m1.RelBits({"cr", "cs"}), true, true);
+    EXPECT_EQ(o1.ce.source, JoinCeSource::kCs2);
+    EXPECT_DOUBLE_EQ(o1.ce.rows, 20.0);
+    // Repeated prime/eval does not rebuild LpBoundSnapshot (#878 nit 2).
+    ASSERT_TRUE(PrimeJoinCeCache(*cache, m1, {"cr", "cs"}, {eq}, rctx, true));
+    EXPECT_EQ(cache->lp_build_count, 1U);
+  }
+  {
+    const Expression eq =
+        BinaryExpressionExp(ColumnValueExp("cr.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("cs.k"));
+    const Expression f3 =
+        BinaryExpressionExp(ColumnValueExp("cr.cat"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{3})));
+    cascades::Memo m3;
+    ASSERT_SUCCESS(m3.TryBuild({"cr", "cs"}, {{eq, {"cr", "cs"}}, {f3, {"cr"}}})
+                       .GetStatus());
+    cascades::RuleContext rctx;
+    rctx.transaction = &ctx;
+    rctx.tables = {{"cr", cr}, {"cs", cs}};
+    rctx.statistics = {{"cr", scr}, {"cs", scs}};
+    auto cache = MakeJoinCeCache();
+    ASSERT_TRUE(PrimeJoinCeCache(*cache, m3, {"cr", "cs"}, {eq}, rctx, true));
+    const JoinCeOutcome o3 = EvalCachedJoinCeAndLpBound(
+        *cache, m3.RelBits({"cr", "cs"}), true, true);
+    EXPECT_EQ(o3.ce.source, JoinCeSource::kCs2);
+    EXPECT_DOUBLE_EQ(o3.ce.rows, 0.0);
+  }
+
+  // IBJS fallback when CS2 is stripped from outer stats.
+  {
+    TableStatistics no_cs2 = *scr;
+    no_cs2.SetExtendedStats({});
+    const Expression eq =
+        BinaryExpressionExp(ColumnValueExp("cr.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("cs.k"));
+    const Expression f1 =
+        BinaryExpressionExp(ColumnValueExp("cr.cat"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1})));
+    cascades::Memo mi;
+    ASSERT_SUCCESS(mi.TryBuild({"cr", "cs"}, {{eq, {"cr", "cs"}}, {f1, {"cr"}}})
+                       .GetStatus());
+    cascades::RuleContext rctx;
+    rctx.transaction = &ctx;
+    rctx.tables = {{"cr", cr}, {"cs", cs}};
+    rctx.statistics = {{"cr", std::make_shared<TableStatistics>(no_cs2)},
+                       {"cs", scs}};
+    auto cache = MakeJoinCeCache();
+    ASSERT_TRUE(PrimeJoinCeCache(*cache, mi, {"cr", "cs"}, {eq}, rctx, true));
+    const JoinCeOutcome oi = EvalCachedJoinCeAndLpBound(
+        *cache, mi.RelBits({"cr", "cs"}), true, true);
+    EXPECT_EQ(oi.ce.source, JoinCeSource::kIbjs);
+    EXPECT_GT(cache->ibjs_probes_used, 0U);
+    EXPECT_LE(cache->ibjs_probes_used, plan_detail::kMaxIbjsKeysPerJoin);
+    EXPECT_NEAR(oi.ce.rows, 20.0, 2.0);
+  }
+
+  // FactorJoin 3-way correlation (unindexed -> no CS2/IBJS) and determinism.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fd1, ctx.GetTable("fd1"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ff, ctx.GetTable("ff"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fd2, ctx.GetTable("fd2"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sd1,
+                          ctx.GetStats("fd1"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sf,
+                          ctx.GetStats("ff"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sd2,
+                          ctx.GetStats("fd2"));
+    const Expression e1 =
+        BinaryExpressionExp(ColumnValueExp("fd1.k1"), BinaryOperation::kEquals,
+                            ColumnValueExp("ff.k1"));
+    const Expression e2 =
+        BinaryExpressionExp(ColumnValueExp("ff.k2"), BinaryOperation::kEquals,
+                            ColumnValueExp("fd2.k2"));
+    const Expression f1 =
+        BinaryExpressionExp(ColumnValueExp("fd1.c1"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1})));
+    const Expression f2 =
+        BinaryExpressionExp(ColumnValueExp("fd2.c2"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{2})));
+    cascades::Memo mf;
+    ASSERT_SUCCESS(mf.TryBuild({"fd1", "ff", "fd2"}, {{e1, {"fd1", "ff"}},
+                                                      {e2, {"ff", "fd2"}},
+                                                      {f1, {"fd1"}},
+                                                      {f2, {"fd2"}}})
+                       .GetStatus());
+    cascades::RuleContext rctx;
+    rctx.transaction = &ctx;
+    rctx.tables = {{"fd1", fd1}, {"ff", ff}, {"fd2", fd2}};
+    rctx.statistics = {{"fd1", sd1}, {"ff", sf}, {"fd2", sd2}};
+    auto c1 = MakeJoinCeCache();
+    auto c2 = MakeJoinCeCache();
+    ASSERT_TRUE(
+        PrimeJoinCeCache(*c1, mf, {"fd1", "ff", "fd2"}, {e1, e2}, rctx, true));
+    ASSERT_TRUE(
+        PrimeJoinCeCache(*c2, mf, {"fd1", "ff", "fd2"}, {e1, e2}, rctx, true));
+    const auto all_bits = mf.RelBits({"fd1", "ff", "fd2"});
+    const JoinCeOutcome o1 =
+        EvalCachedJoinCeAndLpBound(*c1, all_bits, true, true);
+    const JoinCeOutcome o2 =
+        EvalCachedJoinCeAndLpBound(*c2, all_bits, true, true);
+    EXPECT_EQ(o1.ce.source, JoinCeSource::kFactorJoin);
+    EXPECT_LE(o1.ce.rows, 1.0);
+    EXPECT_DOUBLE_EQ(o1.ce.rows, o2.ce.rows);
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
 }
 
 }  // namespace

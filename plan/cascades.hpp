@@ -47,7 +47,9 @@ struct RuleContext;
 }  // namespace cascades
 }  // namespace tinylamb
 
-namespace tinylamb::cascades {
+namespace tinylamb {
+struct JoinCeCache;
+namespace cascades {
 
 using GroupId = size_t;
 constexpr GroupId kInvalidGroup = static_cast<GroupId>(-1);
@@ -1006,6 +1008,9 @@ struct RuleContext {
   std::function<std::optional<double>(const std::vector<std::string>&)>
       cardinality_oracle;
   const feedback::CeFeedbackCache* ce_feedback{nullptr};
+  // Per-query shared cache for LpBoundSnapshot and CS2/IBJS/FactorJoin subset
+  // cardinality estimates (shared by DPhyp and Cascades search).
+  std::shared_ptr<::tinylamb::JoinCeCache> ce_cache;
   // Per-group/expression output cardinality override resolved from
   // cardinality_oracle or ce_feedback BEFORE invoking implementation rules so
   // local_cost reflects the overridden cardinality.
@@ -1403,6 +1408,7 @@ bool ExpressionRejectsNullsOnRelations(
 bool ExpressionRejectsNullsOnColumn(const Expression& expr,
                                     const std::string& column_name);
 
-}  // namespace tinylamb::cascades
+}  // namespace cascades
+}  // namespace tinylamb
 
 #endif  // TINYLAMB_PLAN_CASCADES_HPP

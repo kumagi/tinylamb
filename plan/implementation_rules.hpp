@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -82,6 +84,41 @@ struct LpBoundSnapshot {
   std::vector<LpBoundRelSnap> rels;
   std::vector<LpBoundEqSnap> eqs;
 };
+
+enum class JoinCeSource : uint8_t {
+  kNone = 0,
+  kCs2 = 1,
+  kIbjs = 2,
+  kFactorJoin = 3,
+};
+
+struct JoinCeResult {
+  double rows{std::numeric_limits<double>::quiet_NaN()};
+  JoinCeSource source{JoinCeSource::kNone};
+};
+
+struct JoinCeOutcome {
+  JoinCeResult ce;
+  std::optional<double> lp_bound;
+};
+
+struct JoinCeCache;
+
+[[nodiscard]] std::shared_ptr<JoinCeCache> MakeJoinCeCache();
+
+// Snapshots base-relation metadata (CS2/IBJS/FactorJoin + optional LpBound) for
+// an inner-join hypergraph into `cache`, replacing prior state if memo revision
+// or base-scan filter versions changed.
+bool PrimeJoinCeCache(JoinCeCache& cache, const cascades::Memo& memo,
+                      const std::vector<std::string>& rels,
+                      const std::vector<Expression>& conj_exprs,
+                      const cascades::RuleContext& context, bool want_lp);
+
+// Evaluates CS2 -> IBJS -> FactorJoin and optional LpBound for `subset_bits`
+// directly from an already-primed `cache` (no Memo rebuild).
+[[nodiscard]] JoinCeOutcome EvalCachedJoinCeAndLpBound(
+    JoinCeCache& cache, const plan_ir::RelBitSet& subset_bits, bool want_ce,
+    bool want_lp);
 
 [[nodiscard]] std::optional<LpBoundSnapshot> BuildLpBoundSnapshot(
     const cascades::Memo& memo, const std::vector<std::string>& rels,
