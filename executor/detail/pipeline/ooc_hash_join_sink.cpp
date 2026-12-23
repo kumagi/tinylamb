@@ -8196,12 +8196,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
 
 OocTransferFilterBuildSink::OocTransferFilterBuildSink(
     std::vector<slot_t> src_key_slots, std::vector<ValueType> key_types,
-    std::string label, std::vector<size_t> key_est_ndv, size_t src_est_rows)
+    std::string label, std::vector<size_t> key_est_ndv, size_t src_est_rows,
+    bool allow_dynamic_bypass)
     : src_key_slots_(std::move(src_key_slots)),
       key_types_(std::move(key_types)),
       label_(std::move(label)),
       key_est_ndv_(std::move(key_est_ndv)),
-      src_est_rows_(src_est_rows) {}
+      src_est_rows_(src_est_rows),
+      allow_dynamic_bypass_(allow_dynamic_bypass) {}
 
 OocTransferFilterBuildSink::~OocTransferFilterBuildSink() {
   for (WorkerState& w : workers_) {
@@ -8999,7 +9001,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocTransferFilterBuildSink::Finalize(
     if (!rf || rf->empty()) {
       continue;
     }
-    if (IsIntOrDate(meta.type) && !rf->RejectsAll() && enable_dynamic_bypass) {
+    if (allow_dynamic_bypass_ && IsIntOrDate(meta.type) && !rf->RejectsAll() &&
+        enable_dynamic_bypass) {
       rf->EnableDynamicBypass();
     }
     attach_all(

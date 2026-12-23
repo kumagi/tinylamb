@@ -359,6 +359,176 @@ RptGraphSolveResult SolveRptTransferGraph(
     std::vector<std::pair<size_t, size_t>> emitted_pairs;
     size_t emitted_in_comp = 0;
 
+    // 2b. Yannakakis+ exact 2-pass full reducer for acyclic multi-hop
+    // components (>= 3 nodes, >= 2 internal nodes, bidirectional eligible
+    // edges, known NDVs) when cost-selected over unreduced binary joins.
+    bool use_full_reducer = false;
+    if (options.enable_full_reducer && options.enable_backward &&
+        bfs_order.size() >= 3 &&
+        2 * (bfs_order.size() - 1) <= options.max_edges_per_component) {
+      size_t comp_edge_count = 0;
+      for (const RptGraphEdge& e : edges) {
+        if (e.u < n && e.v < n && e.u != e.v && !e.key_types.empty() &&
+            comp_of[e.u] == cid && comp_of[e.v] == cid) {
+          ++comp_edge_count;
+        }
+      }
+      size_t internal_nodes = 0;
+      size_t fanout_nodes = 0;
+      std::vector<size_t> max_inc_ndv(n, 0);
+      bool shape_ok = comp_edge_count == bfs_order.size() - 1;
+      for (const size_t v : bfs_order) {
+        if (!shape_ok) break;
+        if (!nodes[v].eligible_src || !nodes[v].eligible_dst ||
+            nodes[v].est_rows == 0) {
+          shape_ok = false;
+          break;
+        }
+        if (!children[v].empty()) {
+          ++internal_nodes;
+        }
+        if (v != root) {
+          const RptGraphEdge& ge = edges[parent_edge[v]];
+          const size_t u_ndv = ResolveEdgeNdv(nodes[ge.u], ge.u_est_ndv);
+          const size_t v_ndv = ResolveEdgeNdv(nodes[ge.v], ge.v_est_ndv);
+          if (!ge.allow_u_to_v || !ge.allow_v_to_u || u_ndv == 0 ||
+              v_ndv == 0) {
+            shape_ok = false;
+            break;
+          }
+          max_inc_ndv[ge.u] = std::max(max_inc_ndv[ge.u], u_ndv);
+          max_inc_ndv[ge.v] = std::max(max_inc_ndv[ge.v], v_ndv);
+        }
+      }
+      if (shape_ok) {
+        for (const size_t v : bfs_order) {
+          if (max_inc_ndv[v] > 0 && nodes[v].est_rows > max_inc_ndv[v]) {
+            ++fanout_nodes;
+          }
+        }
+      }
+      // Require multi-hop dangling fanout (>= 2 fanout relations) so 1-hop
+      // star/piggyback/DF-covered trees stay on zero-extra-scan RPT+.
+      if (shape_ok && internal_nodes >= 2 && fanout_nodes >= 2) {
+        std::vector<size_t> sim_rows(n, 0);
+        std::vector<double> sim_scale(n, 1.0);
+        double base_sum = 0.0;
+        for (const size_t v : bfs_order) {
+          sim_rows[v] = nodes[v].est_rows;
+          base_sum += static_cast<double>(nodes[v].est_rows);
+        }
+        bool sim_ok = true;
+        double fr_scan_rows = 0.0;
+        double fr_keys = 0.0;
+        const auto step_edge = [&](size_t src, size_t dst, size_t ge_idx,
+                                   bool u_is_src) {
+          const RptGraphEdge& ge = edges[ge_idx];
+          const size_t raw_s_ndv = ResolveEdgeNdv(
+              nodes[src], u_is_src ? ge.u_est_ndv : ge.v_est_ndv);
+          const size_t d_ndv = ResolveEdgeNdv(
+              nodes[dst], u_is_src ? ge.v_est_ndv : ge.u_est_ndv);
+          const size_t scaled_s_ndv = static_cast<size_t>(std::max(
+              1.0,
+              std::round(static_cast<double>(raw_s_ndv) * sim_scale[src])));
+          const size_t eff_s_ndv =
+              std::min({raw_s_ndv, scaled_s_ndv, sim_rows[src]});
+          if (options.bloom_budget_bytes > 0 && eff_s_ndv > 0 &&
+              EstimatedSplitBlockBloomFpr(eff_s_ndv,
+                                          options.bloom_budget_bytes) >
+                  options.max_bloom_fpr) {
+            sim_ok = false;
+            return;
+          }
+          const double red = EstimateNdvReduction(
+              sim_rows[src], eff_s_ndv, d_ndv, options.bloom_budget_bytes);
+          fr_scan_rows += static_cast<double>(nodes[src].est_rows);
+          fr_keys += static_cast<double>(eff_s_ndv);
+          sim_rows[dst] = ApplyRowReduction(sim_rows[dst], red);
+          const double min_scale = 1.0 / static_cast<double>(std::max<size_t>(
+                                             1, nodes[dst].est_rows));
+          sim_scale[dst] =
+              std::clamp(sim_scale[dst] * (1.0 - red), min_scale, 1.0);
+        };
+        for (const size_t u : fwd_order) {
+          if (!sim_ok || u == root || parent[u] == kNoNode) continue;
+          step_edge(u, parent[u], parent_edge[u], parent_edge_u_is_child[u]);
+        }
+        for (const size_t p : bfs_order) {
+          if (!sim_ok) break;
+          for (const size_t u : children[p]) {
+            if (!sim_ok) break;
+            step_edge(p, u, parent_edge[u], !parent_edge_u_is_child[u]);
+          }
+        }
+        if (sim_ok) {
+          double red_sum = 0.0;
+          for (const size_t v : bfs_order) {
+            red_sum += static_cast<double>(sim_rows[v]);
+          }
+          if (red_sum < base_sum * 0.85) {
+            double unred_join_sum = 0.0;
+            double red_join_sum = 0.0;
+            for (const size_t u : fwd_order) {
+              if (u == root || parent[u] == kNoNode) continue;
+              const size_t p = parent[u];
+              const RptGraphEdge& ge = edges[parent_edge[u]];
+              const size_t u_ndv = ResolveEdgeNdv(nodes[ge.u], ge.u_est_ndv);
+              const size_t v_ndv = ResolveEdgeNdv(nodes[ge.v], ge.v_est_ndv);
+              const double denom = static_cast<double>(
+                  std::max<size_t>(1, std::max(u_ndv, v_ndv)));
+              unred_join_sum += (static_cast<double>(nodes[u].est_rows) *
+                                 static_cast<double>(nodes[p].est_rows)) /
+                                denom;
+              red_join_sum += (static_cast<double>(sim_rows[u]) *
+                               static_cast<double>(sim_rows[p])) /
+                              denom;
+            }
+            const double saved_joins =
+                std::max(0.0, unred_join_sum - red_join_sum);
+            const double saved_cost =
+                saved_joins * cost_model::kDefaultWeights.hash_probe_row;
+            const double fr_cost =
+                (fr_scan_rows * cost_model::kDefaultWeights.seq_row_scan *
+                 options.standalone_scan_cost_factor) +
+                (fr_keys * kRfBuildCostPerKey);
+            use_full_reducer = saved_cost > fr_cost;
+          }
+        }
+      }
+    }
+    if (use_full_reducer) {
+      ++out.full_reducer_components;
+      for (const size_t u : fwd_order) {
+        if (u == root || parent[u] == kNoNode) continue;
+        const size_t p = parent[u];
+        const size_t ge_idx = parent_edge[u];
+        const bool u_is_src = parent_edge_u_is_child[u];
+        RptSolvedEdge se = MakeSolvedEdge(
+            u, p, ge_idx, u_is_src, edges[ge_idx], nodes[u].est_rows,
+            nodes[p].est_rows, subtree_depth[u] + 1,
+            RptTransferDirection::kForward, /*piggyback=*/false);
+        se.full_reducer = true;
+        subtree_depth[p] = std::max(subtree_depth[p], subtree_depth[u] + 1);
+        out.edges.push_back(std::move(se));
+        ++out.forward_edges;
+      }
+      for (const size_t p : bfs_order) {
+        for (const size_t u : children[p]) {
+          const size_t ge_idx = parent_edge[u];
+          const bool bwd_u_is_src = !parent_edge_u_is_child[u];
+          RptSolvedEdge se = MakeSolvedEdge(
+              p, u, ge_idx, bwd_u_is_src, edges[ge_idx], nodes[p].est_rows,
+              nodes[u].est_rows, bwd_depth[p] + 1,
+              RptTransferDirection::kBackward, /*piggyback=*/false);
+          se.full_reducer = true;
+          bwd_depth[u] = bwd_depth[p] + 1;
+          out.edges.push_back(std::move(se));
+          ++out.backward_edges;
+        }
+      }
+      continue;
+    }
+
     // 3. Forward pass (bottom-up toward component root).
     for (size_t u : fwd_order) {
       if (u == root || parent[u] == kNoNode) {

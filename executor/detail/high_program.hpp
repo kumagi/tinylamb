@@ -1196,7 +1196,7 @@ struct HighRegionScope {
 struct HighTransfer {
   std::optional<size_t> input;
   uint64_t source{}, target{}, build{};
-  bool build_left{}, backward{};
+  bool build_left{}, backward{}, full_reducer{};
   std::vector<slot_t> src_key_slots, dst_key_slots;
   std::vector<ValueType> key_types;
 };

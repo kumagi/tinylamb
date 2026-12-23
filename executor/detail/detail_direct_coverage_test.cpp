@@ -1249,6 +1249,86 @@ TEST(RptTransferGraphTest, BushyBuildDfCoversOnlyInSubtreePruningDescendants) {
   }));
 }
 
+TEST(RptTransferGraphTest, YannakakisFullReducerSelectsAcyclicMultiHopOnly) {
+  const std::vector<RptGraphNode> chain_nodes = {
+      {.est_rows = 100, .has_selective_pred = true, .est_ndv = 100},
+      {.est_rows = 1600, .has_selective_pred = false, .est_ndv = 400},
+      {.est_rows = 1600, .has_selective_pred = false, .est_ndv = 400},
+      {.est_rows = 1600, .has_selective_pred = false, .est_ndv = 400},
+      {.est_rows = 100, .has_selective_pred = true, .est_ndv = 100},
+  };
+  const auto mk_edge = [](size_t u, size_t v, size_t u_ndv, size_t v_ndv) {
+    return RptGraphEdge{.u = u,
+                        .v = v,
+                        .u_slots = {0},
+                        .v_slots = {0},
+                        .key_types = {ValueType::kInt64},
+                        .u_est_ndv = u_ndv,
+                        .v_est_ndv = v_ndv};
+  };
+  const std::vector<RptGraphEdge> chain_edges = {
+      mk_edge(0, 1, 100, 400),
+      mk_edge(1, 2, 400, 400),
+      mk_edge(2, 3, 400, 400),
+      mk_edge(3, 4, 400, 100),
+  };
+
+  const auto fr = SolveRptTransferGraph(chain_nodes, chain_edges);
+  EXPECT_EQ(fr.full_reducer_components, 1U);
+  EXPECT_EQ(fr.forward_edges, 4U);
+  EXPECT_EQ(fr.backward_edges, 4U);
+  EXPECT_EQ(fr.cycle_edges, 0U);
+  EXPECT_TRUE(std::ranges::all_of(fr.edges, [](const RptSolvedEdge& e) {
+    return e.full_reducer && !e.piggyback;
+  }));
+
+  RptGraphSolveOptions no_fr;
+  no_fr.enable_full_reducer = false;
+  EXPECT_EQ(SolveRptTransferGraph(chain_nodes, chain_edges, no_fr)
+                .full_reducer_components,
+            0U);
+
+  RptGraphSolveOptions no_bwd;
+  no_bwd.enable_backward = false;
+  EXPECT_EQ(SolveRptTransferGraph(chain_nodes, chain_edges, no_bwd)
+                .full_reducer_components,
+            0U);
+
+  const std::vector<RptGraphNode> star_nodes = {
+      {.est_rows = 10000, .has_selective_pred = false, .est_ndv = 1000},
+      {.est_rows = 50, .has_selective_pred = true, .est_ndv = 50},
+      {.est_rows = 50, .has_selective_pred = true, .est_ndv = 50},
+  };
+  const std::vector<RptGraphEdge> star_edges = {
+      mk_edge(0, 1, 1000, 50),
+      mk_edge(0, 2, 1000, 50),
+  };
+  EXPECT_EQ(
+      SolveRptTransferGraph(star_nodes, star_edges).full_reducer_components,
+      0U);
+
+  const std::vector<RptGraphNode> unselective_chain = {
+      {.est_rows = 400, .has_selective_pred = false, .est_ndv = 400},
+      {.est_rows = 1600, .has_selective_pred = false, .est_ndv = 400},
+      {.est_rows = 1600, .has_selective_pred = false, .est_ndv = 400},
+      {.est_rows = 400, .has_selective_pred = false, .est_ndv = 400},
+  };
+  const std::vector<RptGraphEdge> unselective_edges = {
+      mk_edge(0, 1, 400, 400),
+      mk_edge(1, 2, 400, 400),
+      mk_edge(2, 3, 400, 400),
+  };
+  EXPECT_EQ(SolveRptTransferGraph(unselective_chain, unselective_edges)
+                .full_reducer_components,
+            0U);
+
+  std::vector<RptGraphEdge> cyclic_edges = chain_edges;
+  cyclic_edges.push_back(mk_edge(0, 4, 100, 100));
+  EXPECT_EQ(
+      SolveRptTransferGraph(chain_nodes, cyclic_edges).full_reducer_components,
+      0U);
+}
+
 TEST(DetailDirectCoverageTest, NativeTemporalAggregatesSketchesAndTrackers) {
   using relational_detail::AggregateAccumulator;
   using relational_detail::AggregateInput;

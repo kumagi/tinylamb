@@ -1364,7 +1364,8 @@ class OocTransferFilterBuildSink final : public PipelineSink {
                              std::vector<ValueType> key_types,
                              std::string label = "RptTransferBuild",
                              std::vector<size_t> key_est_ndv = {},
-                             size_t src_est_rows = 0);
+                             size_t src_est_rows = 0,
+                             bool allow_dynamic_bypass = true);
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
   }
@@ -1467,6 +1468,7 @@ class OocTransferFilterBuildSink final : public PipelineSink {
   std::string label_;
   std::vector<size_t> key_est_ndv_;
   size_t src_est_rows_{0};
+  bool allow_dynamic_bypass_{true};
   struct Target {
     std::shared_ptr<PipelineSource> source;
     std::vector<slot_t> slots;

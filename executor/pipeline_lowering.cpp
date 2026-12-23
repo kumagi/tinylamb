@@ -5121,8 +5121,12 @@ Status HighLowering::LowerHigh(const HighQuery& query, TransactionContext& ctx,
     }
     auto sink = make_shared<OocTransferFilterBuildSink>(
         std::move(src_key_slots), edge.key_types,
-        edge.backward ? "RptTransferBuildBwd" : "RptTransferBuild",
-        std::move(key_est_ndv), src_est_rows);
+        edge.full_reducer ? (edge.backward ? "Yannakakis+ FullReducer (bwd)"
+                                           : "Yannakakis+ FullReducer (fwd)")
+        : edge.backward   ? "RptTransferBuildBwd"
+                          : "RptTransferBuild",
+        std::move(key_est_ndv), src_est_rows,
+        /*allow_dynamic_bypass=*/!edge.full_reducer);
     PushStage(graph, "", std::move(xfer.source), std::move(xfer.operators),
               sink);
     standalone_sinks.emplace_back(std::move(sink), &edge);

@@ -330,6 +330,7 @@ HighQuery PipelineLowering::Bind(
     transfer.dst_key_slots = std::move(edge.dst_key_slots);
     transfer.key_types = std::move(edge.key_types);
     transfer.backward = edge.direction == RptTransferDirection::kBackward;
+    transfer.full_reducer = edge.full_reducer;
     query.transfers.push_back(std::move(transfer));
   }
   return query;

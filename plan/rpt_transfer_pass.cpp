@@ -618,11 +618,13 @@ void EmitTransferEdges(JoinComponent* comp_ptr, const RptTransferOptions& opt,
        .standalone_scan_cost_factor = opt.standalone_scan_cost_factor,
        .enable_cycle_pass = opt.enable_cycle_pass,
        .min_cycle_reduction = opt.min_cycle_reduction,
-       .min_cycle_reduction_ratio = opt.min_cycle_reduction_ratio});
+       .min_cycle_reduction_ratio = opt.min_cycle_reduction_ratio,
+       .enable_full_reducer = opt.enable_full_reducer});
   out->edges_pruned_unselective += solved.edges_pruned_unselective;
   out->forward_edges += solved.forward_edges;
   out->backward_edges += solved.backward_edges;
   out->cycle_edges += solved.cycle_edges;
+  out->full_reducer_components += solved.full_reducer_components;
   for (RptSolvedEdge& se : solved.edges) {
     const auto* join = comp.edge_joins[se.graph_edge_idx];
     const bool piggy = se.piggyback;
@@ -634,7 +636,7 @@ void EmitTransferEdges(JoinComponent* comp_ptr, const RptTransferOptions& opt,
          std::move(src_slots), comp.leaves[se.dst_node].leaf,
          std::move(se.dst_key_slots), std::move(se.key_types),
          piggy ? join->resource_id : 0, piggy && se.u_is_src, se.src_est_rows,
-         se.dst_est_rows, se.hop_depth, se.direction});
+         se.dst_est_rows, se.hop_depth, se.direction, se.full_reducer});
   }
 }
 

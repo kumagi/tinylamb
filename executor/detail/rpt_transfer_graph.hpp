@@ -65,6 +65,7 @@ struct RptSolvedEdge {
   size_t dst_est_rows{0};
   uint32_t hop_depth{1};
   RptTransferDirection direction{RptTransferDirection::kForward};
+  bool full_reducer{false};
 };
 
 struct RptGraphSolveOptions {
@@ -102,6 +103,9 @@ struct RptGraphSolveOptions {
   double min_cycle_reduction{0.25};
   // Minimum dst/src row ratio for a cycle-closing edge when NDV is unknown.
   size_t min_cycle_reduction_ratio{2};
+  // Enable exact 2-pass Yannakakis+ full reducer on acyclic multi-hop
+  // components when cost-selected over standard RPT+ / unreduced binary joins.
+  bool enable_full_reducer{true};
 };
 
 struct RptGraphSolveResult {
@@ -112,6 +116,7 @@ struct RptGraphSolveResult {
   size_t forward_edges{0};
   size_t backward_edges{0};
   size_t cycle_edges{0};
+  size_t full_reducer_components{0};
 };
 
 // Pure graph-level Robust Predicate Transfer (RPT) solver shared by

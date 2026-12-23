@@ -32,6 +32,7 @@ struct RptTransferEdge {
   size_t dst_est_rows{0};
   uint32_t hop_depth{1};
   RptTransferDirection direction{RptTransferDirection::kForward};
+  bool full_reducer{false};
 };
 
 struct RptTransferPlan {
@@ -41,6 +42,7 @@ struct RptTransferPlan {
   size_t forward_edges{0};
   size_t backward_edges{0};
   size_t cycle_edges{0};
+  size_t full_reducer_components{0};
 
   [[nodiscard]] bool empty() const noexcept { return edges.empty(); }
 };
@@ -64,6 +66,7 @@ struct RptTransferOptions {
   // stay gated off by default until `OocTransferFilterBuildSink` supports them
   // in Wave E.2.
   bool allow_extended_key_types{false};
+  bool enable_full_reducer{true};
 };
 
 // Returns true iff `col` is logically eligible for RPT key transfer (INT64,

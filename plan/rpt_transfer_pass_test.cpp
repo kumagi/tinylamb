@@ -1836,5 +1836,118 @@ TEST_F(RptTransferPassTest, MergeJoinEmitsStandaloneTransferAndGuardsOrder) {
   EXPECT_EQ(off_on, off_off);
 }
 
+TEST_F(RptTransferPassTest,
+       YannakakisFullReducerAvoidsDynamicBypassOnSortedKeys) {
+  constexpr int64_t kKeys = 800;
+  constexpr int64_t kFanout = 4;
+  auto make_table = [&](const char* name, const char* c1, const char* c2) {
+    Schema s(name,
+             {Column(c1, ValueType::kInt64), Column(c2, ValueType::kInt64),
+              Column("tag", ValueType::kInt64)});
+    TransactionContext w = database_->BeginContext();
+    auto tbl = database_->CreateTable(w, s);
+    EXPECT_SUCCESS(tbl.GetStatus());
+    EXPECT_SUCCESS(w.txn_.PreCommit());
+    return std::make_shared<Table>(tbl.MoveValue());
+  };
+  std::shared_ptr<Table> y1 = make_table("yk1", "id", "k1");
+  std::shared_ptr<Table> y2 = make_table("yk2", "k1", "k2");
+  std::shared_ptr<Table> y3 = make_table("yk3", "k2", "k3");
+  std::shared_ptr<Table> y4 = make_table("yk4", "k3", "k4");
+  std::shared_ptr<Table> y5 = make_table("yk5", "k4", "id");
+  {
+    TransactionContext w = database_->BeginContext();
+    for (int64_t i = 0; i < kKeys; ++i) {
+      ASSERT_SUCCESS(y1->Insert(w.txn_, Row({Value(i), Value(i),
+                                             Value(int64_t{i < 600 ? 1 : 0})}))
+                         .GetStatus());
+      ASSERT_SUCCESS(
+          y5->Insert(w.txn_,
+                     Row({Value(i), Value(i),
+                          Value(int64_t{(i >= 590 && i < 790) ? 1 : 0})}))
+              .GetStatus());
+      for (int64_t r = 0; r < kFanout; ++r) {
+        ASSERT_SUCCESS(y2->Insert(w.txn_, Row({Value(i), Value(i), Value(r)}))
+                           .GetStatus());
+        ASSERT_SUCCESS(y3->Insert(w.txn_, Row({Value(i), Value(i), Value(r)}))
+                           .GetStatus());
+        ASSERT_SUCCESS(y4->Insert(w.txn_, Row({Value(i), Value(i), Value(r)}))
+                           .GetStatus());
+      }
+    }
+    ASSERT_SUCCESS(w.txn_.PreCommit());
+  }
+
+  Plan s1 = std::make_shared<FullScanPlan>(
+      *y1, MakeMeasuredStats(y1->GetSchema(), kKeys, {kKeys, kKeys, 2}));
+  Plan s2 = std::make_shared<FullScanPlan>(
+      *y2, MakeMeasuredStats(y2->GetSchema(), kKeys * kFanout,
+                             {kKeys, kKeys, kFanout}));
+  Plan s3 = std::make_shared<FullScanPlan>(
+      *y3, MakeMeasuredStats(y3->GetSchema(), kKeys * kFanout,
+                             {kKeys, kKeys, kFanout}));
+  Plan s4 = std::make_shared<FullScanPlan>(
+      *y4, MakeMeasuredStats(y4->GetSchema(), kKeys * kFanout,
+                             {kKeys, kKeys, kFanout}));
+  Plan s5 = std::make_shared<FullScanPlan>(
+      *y5, MakeMeasuredStats(y5->GetSchema(), kKeys, {kKeys, kKeys, 2}));
+  Expression tag1 =
+      BinaryExpressionExp(ColumnValueExp("tag"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1})));
+  Plan f1 = std::make_shared<SelectionPlan>(
+      s1, tag1, MakeMeasuredStats(y1->GetSchema(), 600, {600, 600, 1}));
+  Plan f5 = std::make_shared<SelectionPlan>(
+      s5, tag1, MakeMeasuredStats(y5->GetSchema(), 200, {200, 200, 1}));
+  Plan j45 = std::make_shared<ProductPlan>(
+      s4, std::vector<ColumnName>{ColumnName("yk4", "k4")}, f5,
+      std::vector<ColumnName>{ColumnName("yk5", "k4")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  Plan j345 = std::make_shared<ProductPlan>(
+      s3, std::vector<ColumnName>{ColumnName("yk3", "k3")}, j45,
+      std::vector<ColumnName>{ColumnName("yk4", "k3")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  Plan j21 = std::make_shared<ProductPlan>(
+      s2, std::vector<ColumnName>{ColumnName("yk2", "k1")}, f1,
+      std::vector<ColumnName>{ColumnName("yk1", "k1")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  Plan root = std::make_shared<ProductPlan>(
+      j345, std::vector<ColumnName>{ColumnName("yk3", "k2")}, j21,
+      std::vector<ColumnName>{ColumnName("yk2", "k2")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  PipelineLoweringOptions opts;
+  opts.requested_dop = 1;
+  opts.capture_explain = true;
+  ASSIGN_OR_ASSERT_FAIL(PipelineGraph, graph,
+                        PipelineLowering::Lower(root, ro, opts));
+  size_t fwd_stages = 0;
+  size_t bwd_stages = 0;
+  for (const PipelineStage& st : graph.stages) {
+    if (st.name.starts_with("Yannakakis+ FullReducer (fwd)")) ++fwd_stages;
+    if (st.name.starts_with("Yannakakis+ FullReducer (bwd)")) ++bwd_stages;
+  }
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(root, ro, opts));
+  const std::vector<Row> rows = Drain(exec.get());
+  ASSERT_SUCCESS(exec->GetStatus());
+  std::ostringstream dump;
+  exec->Dump(dump, 0);
+  const std::string explain = dump.str();
+  ASSERT_SUCCESS(ro.Abort());
+
+  EXPECT_EQ(fwd_stages, 4U);
+  EXPECT_EQ(bwd_stages, 4U);
+  EXPECT_EQ(rows.size(), 10U * 64U);
+  // First 2400 (>2048) sorted rows of yk3 match yk2->yk3; full reducer must not
+  // dynamically bypass it (which would leave yk4×yk5 unreduced at 200×800).
+  EXPECT_NE(explain.find("actual_build_rows=10 actual_probe_rows=40"),
+            std::string::npos)
+      << explain;
+  EXPECT_EQ(explain.find("actual_build_rows=200 actual_probe_rows=800"),
+            std::string::npos)
+      << explain;
+}
+
 }  // namespace
 }  // namespace tinylamb
