@@ -174,7 +174,8 @@ ARRAY<STRUCT<customer_id INT64>>[{1}, {2}, {3}, {4}]
 # and EstimateSortPlanCost includes mem_bw (d36b6095), MergeSemiJoin over the
 # opt_customers PK index beats SemiHashJoin plus a final BufferedSort.
 [mode=explain]
-[plan_contains=MergeSemiJoin]
+[plan_contains=MergeJoin (sorted keys)]
+[plan_not_contains=HashJoin]
 [plan_not_contains=Subquery]
 [name=exists_decorrelates_to_semi_join]
 SELECT c.customer_id

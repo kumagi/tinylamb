@@ -379,10 +379,12 @@ TEST_F(SqlEngineExtraTest, SubqueryRegionsUseOneInstructionSpace) {
     EXPECT_EQ(text->find("HighIR %0 ", zero + 1), std::string::npos) << *text;
     EXPECT_EQ(text->find("deferred_error"), std::string::npos) << *text;
   }
-  EXPECT_NE(calls.find("call=%"), std::string::npos) << calls;
-  EXPECT_NE(calls.find("capture=["), std::string::npos) << calls;
+  EXPECT_NE(calls.find("op=join"), std::string::npos) << calls;
+  EXPECT_EQ(calls.find("call=%"), std::string::npos) << calls;
+  EXPECT_EQ(calls.find("capture=["), std::string::npos) << calls;
+  EXPECT_NE(once.find("op=join"), std::string::npos) << once;
   EXPECT_EQ(once.find("capture=["), std::string::npos) << once;
-  EXPECT_NE(once.find("call=%"), std::string::npos) << once;
+  EXPECT_EQ(once.find("call=%"), std::string::npos) << once;
   EXPECT_NE(once.find("op=reduce"), std::string::npos) << once;
   EXPECT_NE(loop.find("anchor=%"), std::string::npos) << loop;
   EXPECT_NE(loop.find("step=%"), std::string::npos) << loop;
@@ -8647,6 +8649,154 @@ TEST_F(SqlEngineExtraTest,
                         Row({Value(int64_t{4})}), Row({Value(int64_t{5})})}));
   EXPECT_NE(safe_plan.find("u.q = 10"), std::string::npos) << safe_plan;
   EXPECT_EQ(null_union_rows.size(), 2U);
+}
+
+TEST_F(SqlEngineExtraTest,
+       LogicalApplyDecorrelatesCorrelatedSubqueriesAndPreservesSemantics) {
+  TransactionContext ctx = database_->BeginContext();
+  RunSql(engine_.get(), &ctx,
+         "CREATE TABLE lap_d2 (id INT64 PRIMARY KEY, region INT64 NOT NULL)");
+  RunSql(engine_.get(), &ctx,
+         "CREATE TABLE lap_d (id INT64 PRIMARY KEY, cat INT64, ts INT64 NOT "
+         "NULL)");
+  RunSql(engine_.get(), &ctx,
+         "CREATE TABLE lap_f (id INT64 PRIMARY KEY, d_id INT64, d2_id INT64, "
+         "v INT64, ts INT64 NOT NULL)");
+  RunSql(engine_.get(), &ctx, "INSERT INTO lap_d2 VALUES (1, 0), (2, 1)");
+  RunSql(engine_.get(), &ctx,
+         "INSERT INTO lap_d VALUES (10, 0, 50), (20, 1, 50), (30, NULL, 50), "
+         "(40, NULL, 50)");
+  RunSql(engine_.get(), &ctx,
+         "INSERT INTO lap_f VALUES "
+         "(1, 10, 1, 995, 10), (2, 10, 1, 100, 20), "
+         "(3, 20, 2, 500, 60), (4, 30, 1, 999, 30), "
+         "(5, NULL, 1, 50, 40)");
+  RunSql(engine_.get(), &ctx, "ANALYZE lap_d2");
+  RunSql(engine_.get(), &ctx, "ANALYZE lap_d");
+  RunSql(engine_.get(), &ctx, "ANALYZE lap_f");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  TransactionContext rctx = database_->BeginReadOnlyContext();
+  auto explain_of = [&](const std::string& sql) {
+    std::string out;
+    for (const Row& r : RunSql(engine_.get(), &rctx, "EXPLAIN " + sql)) {
+      out.append(r[0].type == ValueType::kVarChar ? r[0].AsStringView()
+                                                  : r[0].AsString());
+      out.push_back('\n');
+    }
+    return out;
+  };
+
+  const std::string q19 =
+      "SELECT d.id FROM lap_d d "
+      "WHERE d.cat = 0 OR EXISTS "
+      "(SELECT 1 FROM lap_f f WHERE f.d_id = d.id AND f.v > 990) ORDER BY d.id";
+  const std::string q20 =
+      "SELECT d.id, (SELECT COUNT(*) FROM lap_f f WHERE f.d_id = d.id) AS cnt "
+      "FROM lap_d d ORDER BY d.id";
+  const std::string q21 =
+      "SELECT d.id, (SELECT MAX(f.v) FROM lap_f f "
+      "WHERE f.d_id = d.id AND f.ts < d.ts) AS mv FROM lap_d d ORDER BY d.id";
+  const std::string q23 =
+      "SELECT d.id, (SELECT f.v FROM lap_f f "
+      "WHERE f.d_id = d.id ORDER BY f.ts DESC LIMIT 1) AS lv "
+      "FROM lap_d d ORDER BY d.id";
+  const std::string q47 =
+      "SELECT d2.id FROM lap_d2 d2 WHERE EXISTS ("
+      "  SELECT 1 FROM lap_d d WHERE d.cat = d2.region AND EXISTS ("
+      "    SELECT 1 FROM lap_f f "
+      "    WHERE f.d_id = d.id AND f.d2_id = d2.id AND f.v > 950)) "
+      "ORDER BY d2.id";
+  const std::string not_in_null =
+      "SELECT d.id FROM lap_d d "
+      "WHERE d.id NOT IN (SELECT f.d_id FROM lap_f f WHERE f.ts <= 50) "
+      "ORDER BY d.id";
+  const std::string or_not_in =
+      "SELECT d.id FROM lap_d d "
+      "WHERE d.cat = 0 OR d.id NOT IN "
+      "(SELECT f.d_id FROM lap_f f WHERE f.d_id = d.id AND f.v > 900) "
+      "ORDER BY d.id";
+  const std::string self_corr =
+      "SELECT d.id FROM lap_d d WHERE EXISTS "
+      "(SELECT 1 FROM lap_d d_in WHERE d_in.ts = d.ts AND d_in.id > d.id) "
+      "ORDER BY d.id";
+  const std::string empty_eq =
+      "SELECT id FROM lap_d WHERE id = (SELECT id FROM lap_d WHERE false)";
+  const std::string guard_if =
+      "SELECT d.id, IF(d.id > 0, 1, "
+      "(SELECT 1 / (d.id - d.id) FROM lap_f f WHERE f.d_id = d.id LIMIT 1)) "
+      "FROM lap_d d ORDER BY d.id";
+  const std::string guard_coalesce =
+      "SELECT d.id FROM lap_d d "
+      "WHERE COALESCE(d.id, (SELECT SUM(DIV(1, f.id - f.id)) FROM lap_f f)) > "
+      "0 ORDER BY d.id";
+  const std::string guard_iferror =
+      "SELECT d.id FROM lap_d d "
+      "WHERE IFERROR(d.id = (SELECT f.d_id FROM lap_f f), FALSE) "
+      "ORDER BY d.id";
+
+  for (const std::string* sql : {&q19, &q20, &q21, &q23, &q47, &self_corr}) {
+    const std::string plan = explain_of(*sql);
+    EXPECT_NE(plan.find("rbo:apply_decorrelate"), std::string::npos) << plan;
+    EXPECT_EQ(plan.find("call=%"), std::string::npos) << plan;
+  }
+
+  EXPECT_EQ(
+      RunSql(engine_.get(), &rctx, q19),
+      (std::vector<Row>{Row({Value(int64_t{10})}), Row({Value(int64_t{30})})}));
+  EXPECT_EQ(RunSql(engine_.get(), &rctx, q20),
+            (std::vector<Row>{Row({Value(int64_t{10}), Value(int64_t{2})}),
+                              Row({Value(int64_t{20}), Value(int64_t{1})}),
+                              Row({Value(int64_t{30}), Value(int64_t{1})}),
+                              Row({Value(int64_t{40}), Value(int64_t{0})})}));
+  EXPECT_EQ(RunSql(engine_.get(), &rctx, q21),
+            (std::vector<Row>{Row({Value(int64_t{10}), Value(int64_t{995})}),
+                              Row({Value(int64_t{20}), Value()}),
+                              Row({Value(int64_t{30}), Value(int64_t{999})}),
+                              Row({Value(int64_t{40}), Value()})}));
+  EXPECT_EQ(RunSql(engine_.get(), &rctx, q23),
+            (std::vector<Row>{Row({Value(int64_t{10}), Value(int64_t{100})}),
+                              Row({Value(int64_t{20}), Value(int64_t{500})}),
+                              Row({Value(int64_t{30}), Value(int64_t{999})}),
+                              Row({Value(int64_t{40}), Value()})}));
+  EXPECT_EQ(RunSql(engine_.get(), &rctx, q47),
+            (std::vector<Row>{Row({Value(int64_t{1})})}));
+  EXPECT_TRUE(RunSql(engine_.get(), &rctx, not_in_null).empty());
+  EXPECT_EQ(
+      RunSql(engine_.get(), &rctx, or_not_in),
+      (std::vector<Row>{Row({Value(int64_t{10})}), Row({Value(int64_t{20})}),
+                        Row({Value(int64_t{40})})}));
+  EXPECT_EQ(
+      RunSql(engine_.get(), &rctx, self_corr),
+      (std::vector<Row>{Row({Value(int64_t{10})}), Row({Value(int64_t{20})}),
+                        Row({Value(int64_t{30})})}));
+  EXPECT_TRUE(RunSql(engine_.get(), &rctx, empty_eq).empty());
+  EXPECT_EQ(RunSql(engine_.get(), &rctx, guard_if).size(), 4U);
+  EXPECT_EQ(RunSql(engine_.get(), &rctx, guard_coalesce).size(), 4U);
+  EXPECT_TRUE(RunSql(engine_.get(), &rctx, guard_iferror).empty());
+
+  const std::string and_null_lhs =
+      "SELECT d.id, (d.cat > 0) AND "
+      "((SELECT MAX(f.v) FROM lap_f f WHERE f.d_id = d.id) > 1000) "
+      "FROM lap_d d WHERE d.id = 30";
+  const std::vector<Row> and_null_rows =
+      RunSql(engine_.get(), &rctx, and_null_lhs);
+  ASSERT_EQ(and_null_rows.size(), 1U);
+  EXPECT_FALSE(and_null_rows[0][1].IsNull());
+  EXPECT_FALSE(and_null_rows[0][1].Truthy());
+
+  const std::string and_null_lhs_throw =
+      "SELECT d.id, (d.cat > 0) AND "
+      "((SELECT DIV(1, f.d_id - f.d_id) FROM lap_f f "
+      "WHERE f.d_id = d.id LIMIT 1) > 0) "
+      "FROM lap_d d WHERE d.id = 30";
+  auto throw_res = engine_->Execute(rctx, and_null_lhs_throw);
+  if (throw_res.HasValue()) {
+    throw_res.Value().Drain();
+    EXPECT_FALSE(throw_res.Value().GetStatus().ok());
+  } else {
+    EXPECT_FALSE(throw_res.GetStatus().ok());
+  }
 }
 
 }  // namespace tinylamb

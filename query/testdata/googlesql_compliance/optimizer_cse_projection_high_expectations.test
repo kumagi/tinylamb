@@ -49,8 +49,9 @@ ARRAY<STRUCT<total INT64, decorated INT64>>[{60, 64}]
 ==
 
 [mode=explain]
-[plan_contains=op=map call=%]
+[plan_contains=SharedCteScan]
 [plan_contains=op=reduce]
+[plan_not_contains=call=%]
 [name=duplicate_uncorrelated_scalar_subquery_is_shared]
 SELECT id,
        (SELECT MAX(a) FROM opt_metrics) AS m1,
@@ -63,7 +64,8 @@ ARRAY<STRUCT<id INT64, m1 INT64, m2 INT64>>[
 ==
 
 [mode=explain]
-[plan_contains=SCALAR_SUBQUERY(...) AS peers]
+[plan_contains=rbo:apply_decorrelate]
+[plan_not_contains=SCALAR_SUBQUERY]
 [plan_contains=IndexScan: opt_metrics]
 [name=correlated_subquery_cache_uses_distinct_parameter_tuples]
 SELECT o.id,

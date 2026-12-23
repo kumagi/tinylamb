@@ -13,13 +13,18 @@
 #include "common/string_util.hpp"
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
+#include "executor/detail/subquery_runtime.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/case_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/function_call_expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/aggregation_plan.hpp"
 #include "plan/empty_plan.hpp"
@@ -145,6 +150,31 @@ LogicalNodePtr LogicalPlanBuilder::Apply(
          .join_type = static_cast<uint8_t>(kind),
          .relational_statement = std::move(statement),
          .output_schema = std::move(output_schema)},
+      std::move(kids), std::move(rels), std::move(tag_hint));
+}
+
+LogicalNodePtr LogicalPlanBuilder::Apply(
+    LogicalNodePtr left, LogicalNodePtr right, JoinKind kind,
+    Expression predicate, std::string mark_col, bool mark_null_aware,
+    Expression demand_guard, std::string tag_hint) {
+  std::vector<std::string> rels = ConcatRelations(*left, *right);
+  std::ranges::sort(rels);
+  std::vector<LogicalNodePtr> kids;
+  kids.reserve(2);
+  kids.push_back(std::move(left));
+  kids.push_back(std::move(right));
+  return normalize::MakeLogicalNode(
+      LE{.operation = LO::kApply,
+         .predicate = predicate
+                          ? std::optional<Expression>(std::move(predicate))
+                          : std::nullopt,
+         .join_type = static_cast<uint8_t>(kind),
+         .demand_guard =
+             demand_guard ? std::optional<Expression>(std::move(demand_guard))
+                          : std::nullopt,
+         .mark_column = !mark_col.empty() ? ColumnName("", std::move(mark_col))
+                                          : ColumnName{},
+         .mark_null_aware = mark_null_aware},
       std::move(kids), std::move(rels), std::move(tag_hint));
 }
 
@@ -784,13 +814,14 @@ struct GwSourceSchema {
   std::string user_alias;
   std::string internal_alias;
   Schema schema;
+  bool nullable_side{false};
 };
 
-bool ResolveInputColumn(const std::vector<GwSourceSchema>& sources,
-                        const ColumnName& col, ColumnName* out) {
-  if (col.name.empty() || col.name == "*") {
-    return false;
-  }
+using OuterScopeFrames = std::vector<std::vector<GwSourceSchema>>;
+
+bool ResolveInSourceList(const std::vector<GwSourceSchema>& sources,
+                         const ColumnName& col, ColumnName* out,
+                         bool* ambiguous) {
   size_t matches = 0;
   ColumnName found;
   for (const GwSourceSchema& src : sources) {
@@ -805,16 +836,58 @@ bool ResolveInputColumn(const std::vector<GwSourceSchema>& sources,
       ++matches;
     }
   }
-  if (matches != 1) {
+  if (matches > 1) {
+    *ambiguous = true;
     return false;
   }
-  *out = std::move(found);
-  return true;
+  if (matches == 1) {
+    *out = std::move(found);
+    return true;
+  }
+  return false;
+}
+
+bool ResolveInputColumn(
+    const std::vector<GwSourceSchema>& sources, const ColumnName& col,
+    ColumnName* out, const OuterScopeFrames* outer_frames = nullptr,
+    const std::unordered_set<std::string>* synth_cols = nullptr,
+    bool* used_outer = nullptr) {
+  if (col.name.empty() || col.name == "*") {
+    return false;
+  }
+  if (col.schema.empty() && synth_cols != nullptr &&
+      synth_cols->contains(AsciiToLower(col.name))) {
+    *out = col;
+    return true;
+  }
+  bool ambiguous = false;
+  if (ResolveInSourceList(sources, col, out, &ambiguous)) {
+    return true;
+  }
+  if (ambiguous) {
+    return false;
+  }
+  if (outer_frames != nullptr) {
+    for (auto it = outer_frames->rbegin(); it != outer_frames->rend(); ++it) {
+      if (ResolveInSourceList(*it, col, out, &ambiguous)) {
+        if (used_outer != nullptr) {
+          *used_outer = true;
+        }
+        return true;
+      }
+      if (ambiguous) {
+        return false;
+      }
+    }
+  }
+  return false;
 }
 
 Expression QualifyInputExpr(  // NOLINT(misc-no-recursion)
     const Expression& expr, const std::vector<GwSourceSchema>& sources,
-    bool allow_star, bool* ok) {
+    bool allow_star, bool* ok, const OuterScopeFrames* outer_frames = nullptr,
+    const std::unordered_set<std::string>* synth_cols = nullptr,
+    bool* used_outer = nullptr) {
   if (!*ok || !expr) {
     return expr;
   }
@@ -834,7 +907,8 @@ Expression QualifyInputExpr(  // NOLINT(misc-no-recursion)
       return expr;
     }
     ColumnName resolved;
-    if (!ResolveInputColumn(sources, cn, &resolved)) {
+    if (!ResolveInputColumn(sources, cn, &resolved, outer_frames, synth_cols,
+                            used_outer)) {
       *ok = false;
       return {};
     }
@@ -843,7 +917,8 @@ Expression QualifyInputExpr(  // NOLINT(misc-no-recursion)
   std::vector<Expression> kids = ExpressionChildren(expr);
   bool changed = false;
   for (Expression& k : kids) {
-    Expression nk = QualifyInputExpr(k, sources, allow_star, ok);
+    Expression nk = QualifyInputExpr(k, sources, allow_star, ok, outer_frames,
+                                     synth_cols, used_outer);
     if (!*ok) {
       return {};
     }
@@ -853,6 +928,29 @@ Expression QualifyInputExpr(  // NOLINT(misc-no-recursion)
     }
   }
   return changed ? WithExpressionChildren(expr, std::move(kids)) : expr;
+}
+
+bool PureExistsProjection(const normalize::LogicalNode& node) {
+  if (node.sample_barrier || node.kids.size() != 1) {
+    return false;
+  }
+  if (node.expr.operation == LO::kDistinct) {
+    return true;
+  }
+  if (node.expr.operation != LO::kProjection) {
+    return false;
+  }
+  return std::ranges::all_of(
+      node.expr.target_list, [](const NamedExpression& ne) {
+        if (!ne.expression) {
+          return false;
+        }
+        const TypeTag tt = ne.expression->Type();
+        return (tt == TypeTag::kConstantValue &&
+                dynamic_cast<const ParameterSlot*>(ne.expression.get()) ==
+                    nullptr) ||
+               tt == TypeTag::kColumnValue;
+      });
 }
 
 // Stops at kAggregateExp because aggregate arguments bind to input FROM
@@ -959,10 +1057,12 @@ struct LowerSelectOptions {
   bool allow_star{false};
   bool allow_setop{false};
   bool allow_distinct_agg{false};
+  bool allow_subquery{false};
   bool require_agg_and_window{false};
   bool is_root{false};
   bool compute_output_schema{false};
   const std::unordered_map<std::string, Plan>* derived_plans{nullptr};
+  const OuterScopeFrames* outer_frames{nullptr};
 };
 
 struct LowerSelectState {
@@ -973,6 +1073,7 @@ struct LowerSelectState {
   std::unordered_map<plan_ir::CteId, size_t> cte_ref_counts{};
   size_t rel_seq{0};
   size_t cte_seq{0};
+  size_t sq_seq{0};
 
   std::string AllocateInternalRel(const std::string& preferred) {
     const std::string low = AsciiToLower(preferred);
@@ -1544,7 +1645,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         return Status::kNotImplemented;
       }
     }
-    sources.push_back({alias, internal_alias, std::move(leaf_schema)});
+    sources.push_back({alias, internal_alias, std::move(leaf_schema),
+                       src.join_type == JoinType::kLeft});
     Expression qualified_on;
     if (src.join_condition != nullptr) {
       if (src.join_type == JoinType::kLeft) {
@@ -1586,6 +1688,29 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                           : (combined_schema + part);
   }
 
+  Schema scope_schema = combined_schema;
+  if (lopts.outer_frames != nullptr) {
+    for (const auto& frame : *lopts.outer_frames) {
+      for (const GwSourceSchema& src : frame) {
+        std::vector<Column> qcols;
+        qcols.reserve(src.schema.ColumnCount());
+        for (size_t ci = 0; ci < src.schema.ColumnCount(); ++ci) {
+          Column c = src.schema.GetColumn(ci);
+          if (src.nullable_side) {
+            c = plan_ir::ColumnMeta::FromColumn(c).ToColumn(
+                ColumnName(src.internal_alias, c.Name().name));
+          } else {
+            c.Name() = ColumnName(src.internal_alias, c.Name().name);
+          }
+          qcols.push_back(std::move(c));
+        }
+        Schema part("", std::move(qcols));
+        scope_schema = scope_schema.ColumnCount() == 0 ? std::move(part)
+                                                       : (scope_schema + part);
+      }
+    }
+  }
+
   auto track_safe = [&](const Expression& e, const Schema& sc) {
     if (!e || may_throw) {
       return;
@@ -1596,7 +1721,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
   };
   for (const PreparedGwSource& ps : prepared) {
-    track_safe(ps.qualified_on, combined_schema);
+    track_safe(ps.qualified_on, scope_schema);
   }
 
   struct ScopedConjunct {
@@ -1639,26 +1764,44 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   };
 
   std::vector<ScopedConjunct> where_conjs;
+  std::vector<Expression> subq_where_conjs;
   if (select.WhereClause() != nullptr) {
-    Expression qualified_where = QualifyInputExpr(select.WhereClause(), sources,
-                                                  /*allow_star=*/false, &ok);
-    if (!ok || !qualified_where) {
-      return Status::kNotImplemented;
+    std::vector<Expression> raw_flat;
+    split_and(split_and, select.WhereClause(), &raw_flat);
+    std::vector<Expression> plain_raw;
+    plain_raw.reserve(raw_flat.size());
+    for (Expression& rc : raw_flat) {
+      if (select_rewrite_detail::ContainsQueryExpression(rc)) {
+        if (!lopts.allow_subquery) {
+          return Status::kNotImplemented;
+        }
+        subq_where_conjs.push_back(std::move(rc));
+      } else {
+        plain_raw.push_back(std::move(rc));
+      }
     }
-    ExpressionRewriter pred_rw(opts.expression_rules);
-    pred_rw.set_schema(&combined_schema, !has_left_join);
-    auto rw_or = pred_rw.TryRewrite(qualified_where);
-    if (!rw_or.HasValue() || !rw_or.Value()) {
-      return Status::kNotImplemented;
-    }
-    track_safe(rw_or.Value(), combined_schema);
-    std::vector<Expression> flat;
-    split_and(split_and, rw_or.Value(), &flat);
-    where_conjs.reserve(flat.size());
-    for (Expression& c : flat) {
-      auto rels = collect_rels(c);
-      where_conjs.push_back(
-          ScopedConjunct{.expr = std::move(c), .rels = std::move(rels)});
+    if (!plain_raw.empty()) {
+      const Expression plain_where = combine_and(plain_raw);
+      Expression qualified_where = QualifyInputExpr(
+          plain_where, sources, /*allow_star=*/false, &ok, lopts.outer_frames);
+      if (!ok || !qualified_where) {
+        return Status::kNotImplemented;
+      }
+      ExpressionRewriter pred_rw(opts.expression_rules);
+      pred_rw.set_schema(&scope_schema, !has_left_join);
+      auto rw_or = pred_rw.TryRewrite(qualified_where);
+      if (!rw_or.HasValue() || !rw_or.Value()) {
+        return Status::kNotImplemented;
+      }
+      track_safe(rw_or.Value(), scope_schema);
+      std::vector<Expression> flat;
+      split_and(split_and, rw_or.Value(), &flat);
+      where_conjs.reserve(flat.size());
+      for (Expression& c : flat) {
+        auto rels = collect_rels(c);
+        where_conjs.push_back(
+            ScopedConjunct{.expr = std::move(c), .rels = std::move(rels)});
+      }
     }
   }
 
@@ -1789,6 +1932,283 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                              "selection");
   }
 
+  std::unordered_set<std::string> synth_cols;
+  auto append_synth_col = [&](const std::string& name, const Column& col) {
+    synth_cols.insert(AsciiToLower(name));
+    Column nc =
+        plan_ir::ColumnMeta::FromColumn(col).ToColumn(ColumnName("", name));
+    Schema part("", {std::move(nc)});
+    combined_schema =
+        combined_schema.ColumnCount() == 0 ? part : (combined_schema + part);
+    scope_schema = scope_schema.ColumnCount() == 0 ? std::move(part)
+                                                   : (scope_schema + part);
+  };
+  auto rename_single_output_col = [&](LoweredSelect* sub,
+                                      const std::string& col_name) {
+    sub->node = TrimLoweredSelectNode(builder, sub, "sq_trim");
+    if (sub->node->expr.operation == LO::kProjection &&
+        sub->node->expr.target_list.size() == 1) {
+      sub->node->expr.target_list[0].name = col_name;
+    } else {
+      const ColumnName orig_col = sub->output_schema.GetColumn(0).Name();
+      sub->node = builder.Project(
+          std::move(sub->node),
+          {NamedExpression(col_name, ColumnValueExp(orig_col))}, "sq_rename");
+    }
+  };
+  auto combine_guard = [](const Expression& a, const Expression& b) {
+    if (!a) {
+      return b;
+    }
+    if (!b) {
+      return a;
+    }
+    return BinaryExpressionExp(a, BinaryOperation::kAnd, b);
+  };
+  auto lower_query_expr =
+      [&](const QueryExpression& qe, const Expression& cur_guard,
+          bool in_short_circuit, bool root_where) -> StatusOr<Expression> {
+    if (!lopts.allow_subquery || !qe.Query() || qe.ArrayResult()) {
+      return Status::kNotImplemented;
+    }
+    if (!qe.Exists() && qe.Test() != nullptr &&
+        (qe.Op() != BinaryOperation::kEquals ||
+         qe.Mode() != QuantifierMode::kIn)) {
+      return Status::kNotImplemented;
+    }
+    if (relational_detail::StatementContainsVolatileFunction(*qe.Query())) {
+      return Status::kNotImplemented;
+    }
+    OuterScopeFrames child_frames;
+    if (lopts.outer_frames != nullptr) {
+      child_frames = *lopts.outer_frames;
+    }
+    child_frames.push_back(sources);
+    LowerSelectOptions sq_opts;
+    sq_opts.allow_with = true;
+    sq_opts.allow_inline_derived = true;
+    sq_opts.allow_star = lopts.allow_star;
+    sq_opts.allow_setop = lopts.allow_setop;
+    sq_opts.allow_distinct_agg = lopts.allow_distinct_agg;
+    sq_opts.allow_subquery = true;
+    sq_opts.compute_output_schema = true;
+    sq_opts.outer_frames = &child_frames;
+    ASSIGN_OR_RETURN(LoweredSelect, sub,
+                     LowerSelectToLogicalNode(*qe.Query(), inner_ctes, sq_opts,
+                                              state, depth + 1));
+    if (!sub.node || sub.output_schema.ColumnCount() == 0) {
+      return Status::kNotImplemented;
+    }
+    if (!qe.Exists() && sub.output_schema.ColumnCount() != 1) {
+      return Status::kNotImplemented;
+    }
+    const bool need_guard =
+        (!qe.Exists() && qe.Test() == nullptr) || sub.may_throw;
+    Expression eff_guard;
+    if (need_guard && in_short_circuit) {
+      if (!cur_guard ||
+          !SafeToReduceEvaluationCountWithSchema(cur_guard, scope_schema)) {
+        return Status::kNotImplemented;
+      }
+      eff_guard = cur_guard;
+    }
+    if (sub.may_throw || (!qe.Exists() && !qe.Test())) {
+      may_throw = true;
+    }
+    if (qe.Exists()) {
+      while (!sub.may_throw && sub.node && PureExistsProjection(*sub.node)) {
+        sub.node = std::move(sub.node->kids[0]);
+      }
+      if (root_where) {
+        current = builder.Apply(
+            std::move(current), std::move(sub.node),
+            qe.Negated() ? JoinKind::kAnti : JoinKind::kSemi, nullptr, {},
+            false, {}, qe.Negated() ? "apply_not_exists" : "apply_exists");
+        return Expression{};
+      }
+      const std::string mark_col = "__sq_" + std::to_string(state->sq_seq++);
+      current = builder.Apply(std::move(current), std::move(sub.node),
+                              JoinKind::kMark, nullptr, mark_col,
+                              /*mark_null_aware=*/false, std::move(eff_guard),
+                              "apply_mark_exists");
+      append_synth_col(mark_col,
+                       Column(ColumnName("", mark_col), ValueType::kInt64));
+      Expression ref = ColumnValueExp(ColumnName("", mark_col));
+      return qe.Negated()
+                 ? UnaryExpressionExp(std::move(ref), UnaryOperation::kNot)
+                 : ref;
+    }
+    if (qe.Test() != nullptr) {
+      Expression test_q =
+          QualifyInputExpr(qe.Test(), sources, /*allow_star=*/false, &ok,
+                           lopts.outer_frames, &synth_cols);
+      if (!ok || !test_q) {
+        return Status::kNotImplemented;
+      }
+      track_safe(test_q, scope_schema);
+      const std::string sub_col = "__sq_" + std::to_string(state->sq_seq++);
+      rename_single_output_col(&sub, sub_col);
+      Expression eq =
+          BinaryExpressionExp(std::move(test_q), BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("", sub_col)));
+      if (root_where) {
+        const JoinKind jk =
+            qe.Negated() ? JoinKind::kNullAwareAnti : JoinKind::kSemi;
+        current = builder.Apply(std::move(current), std::move(sub.node), jk,
+                                std::move(eq), {},
+                                /*mark_null_aware=*/qe.Negated(), {},
+                                qe.Negated() ? "apply_not_in" : "apply_in");
+        return Expression{};
+      }
+      const std::string mark_col = "__sq_" + std::to_string(state->sq_seq++);
+      current = builder.Apply(std::move(current), std::move(sub.node),
+                              JoinKind::kMark, std::move(eq), mark_col,
+                              /*mark_null_aware=*/true, std::move(eff_guard),
+                              "apply_mark_in");
+      append_synth_col(mark_col,
+                       Column(ColumnName("", mark_col), ValueType::kInt64));
+      Expression ref = ColumnValueExp(ColumnName("", mark_col));
+      return qe.Negated()
+                 ? UnaryExpressionExp(std::move(ref), UnaryOperation::kNot)
+                 : ref;
+    }
+    const std::string sub_col = "__sq_" + std::to_string(state->sq_seq++);
+    rename_single_output_col(&sub, sub_col);
+    current = builder.Apply(std::move(current), std::move(sub.node),
+                            JoinKind::kSingle, nullptr, {}, false,
+                            std::move(eff_guard), "apply_scalar");
+    append_synth_col(sub_col, sub.output_schema.GetColumn(0));
+    return ColumnValueExp(ColumnName("", sub_col));
+  };
+  auto lower_expr_with_subqueries =
+      [&](auto&& self, const Expression& expr, const Expression& cur_guard,
+          bool in_short_circuit) -> StatusOr<Expression> {
+    if (!expr) {
+      return expr;
+    }
+    const TypeTag tt = expr->Type();
+    if (tt == TypeTag::kAggregateExp || tt == TypeTag::kWindowFunctionExp) {
+      return select_rewrite_detail::ContainsQueryExpression(expr)
+                 ? StatusOr<Expression>(Status::kNotImplemented)
+                 : StatusOr<Expression>(expr);
+    }
+    if (tt == TypeTag::kQueryExp) {
+      return lower_query_expr(expr->AsQueryExpression(), cur_guard,
+                              in_short_circuit, /*root_where=*/false);
+    }
+    if (!select_rewrite_detail::ContainsQueryExpression(expr)) {
+      return QualifyInputExpr(expr, sources, /*allow_star=*/false, &ok,
+                              lopts.outer_frames, &synth_cols);
+    }
+    if (tt == TypeTag::kFunctionCallExp) {
+      const auto& fc = static_cast<const FunctionCallExpression&>(*expr);
+      const ScalarFunctionId fid = fc.FuncId();
+      if (fid == ScalarFunctionId::kUnknown || fid == ScalarFunctionId::kIf ||
+          fid == ScalarFunctionId::kIferror ||
+          fid == ScalarFunctionId::kIfnull ||
+          fid == ScalarFunctionId::kIserror ||
+          fid == ScalarFunctionId::kNulliferror ||
+          fid == ScalarFunctionId::kCoalesce ||
+          AsciiToLower(fc.FuncName()).starts_with("safe_")) {
+        return Status::kNotImplemented;
+      }
+    }
+    if (tt == TypeTag::kBinaryExp) {
+      const auto& b = expr->AsBinaryExpression();
+      if (b.Op() == BinaryOperation::kOr || b.Op() == BinaryOperation::kAnd) {
+        ASSIGN_OR_RETURN(Expression, lhs,
+                         self(self, b.Left(), cur_guard, in_short_circuit));
+        if (!ok || !lhs) {
+          return Status::kNotImplemented;
+        }
+        Expression rhs_guard = cur_guard;
+        bool rhs_sc = in_short_circuit;
+        if (!select_rewrite_detail::ContainsQueryExpression(b.Left())) {
+          rhs_guard = combine_guard(
+              cur_guard,
+              UnaryExpressionExp(lhs, b.Op() == BinaryOperation::kOr
+                                          ? UnaryOperation::kIsNotTrue
+                                          : UnaryOperation::kIsNotFalse));
+          rhs_sc = true;
+        }
+        ASSIGN_OR_RETURN(Expression, rhs,
+                         self(self, b.Right(), rhs_guard, rhs_sc));
+        if (!ok || !rhs) {
+          return Status::kNotImplemented;
+        }
+        return BinaryExpressionExp(std::move(lhs), b.Op(), std::move(rhs));
+      }
+    }
+    if (tt == TypeTag::kCaseExp) {
+      const auto& ce = static_cast<const CaseExpression&>(*expr);
+      Expression prior_false = cur_guard;
+      std::vector<std::pair<Expression, Expression>> new_whens;
+      new_whens.reserve(ce.when_clauses_.size());
+      for (const auto& [cond, res] : ce.when_clauses_) {
+        ASSIGN_OR_RETURN(Expression, nc,
+                         self(self, cond, prior_false,
+                              in_short_circuit || !new_whens.empty()));
+        if (!ok || !nc) {
+          return Status::kNotImplemented;
+        }
+        Expression then_guard = combine_guard(
+            prior_false, UnaryExpressionExp(nc, UnaryOperation::kIsTrue));
+        ASSIGN_OR_RETURN(
+            Expression, nr,
+            self(self, res, then_guard, /*in_short_circuit=*/true));
+        if (!ok || !nr) {
+          return Status::kNotImplemented;
+        }
+        prior_false = combine_guard(
+            prior_false, UnaryExpressionExp(nc, UnaryOperation::kIsNotTrue));
+        new_whens.emplace_back(std::move(nc), std::move(nr));
+      }
+      Expression ne;
+      if (ce.else_clause_) {
+        ASSIGN_OR_RETURN(Expression, lowered_else,
+                         self(self, ce.else_clause_, prior_false,
+                              /*in_short_circuit=*/true));
+        if (!ok || !lowered_else) {
+          return Status::kNotImplemented;
+        }
+        ne = std::move(lowered_else);
+      }
+      return Expression(std::make_shared<CaseExpression>(
+          std::move(new_whens), std::move(ne), ce.IsFromIf()));
+    }
+    std::vector<Expression> kids = ExpressionChildren(expr);
+    for (Expression& k : kids) {
+      ASSIGN_OR_RETURN(Expression, nk,
+                       self(self, k, cur_guard, in_short_circuit));
+      if (!ok) {
+        return Status::kNotImplemented;
+      }
+      k = std::move(nk);
+    }
+    return WithExpressionChildren(expr, std::move(kids));
+  };
+
+  for (const Expression& sc : subq_where_conjs) {
+    if (sc->Type() == TypeTag::kQueryExp) {
+      ASSIGN_OR_RETURN(Expression, unused,
+                       lower_query_expr(sc->AsQueryExpression(), {},
+                                        /*in_short_circuit=*/false,
+                                        /*root_where=*/true));
+      (void)unused;
+      continue;
+    }
+    ASSIGN_OR_RETURN(
+        Expression, rewritten_sc,
+        lower_expr_with_subqueries(lower_expr_with_subqueries, sc, {},
+                                   /*in_short_circuit=*/false));
+    if (!ok || !rewritten_sc) {
+      return Status::kNotImplemented;
+    }
+    track_safe(rewritten_sc, scope_schema);
+    current = builder.Select(std::move(current), std::move(rewritten_sc),
+                             "selection");
+  }
+
   std::vector<NamedExpression> expanded_select;
   expanded_select.reserve(select.SelectList().size());
   for (const NamedExpression& ne : select.SelectList()) {
@@ -1840,6 +2260,29 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       std::ranges::any_of(select.OrderBy(), [](const auto& t) {
         return ExprContainsAggregate(t.expression);
       });
+
+  const bool has_select_subquery =
+      std::ranges::any_of(expanded_select, [](const NamedExpression& ne) {
+        return select_rewrite_detail::ContainsQueryExpression(ne.expression);
+      });
+  if (has_select_subquery) {
+    if (has_agg || !lopts.allow_subquery) {
+      return Status::kNotImplemented;
+    }
+    for (NamedExpression& ne : expanded_select) {
+      if (!select_rewrite_detail::ContainsQueryExpression(ne.expression)) {
+        continue;
+      }
+      ASSIGN_OR_RETURN(
+          Expression, rewritten_ne,
+          lower_expr_with_subqueries(lower_expr_with_subqueries, ne.expression,
+                                     {}, /*in_short_circuit=*/false));
+      if (!ok || !rewritten_ne) {
+        return Status::kNotImplemented;
+      }
+      ne.expression = std::move(rewritten_ne);
+    }
+  }
 
   std::vector<Expression> group_keys;
   std::unordered_set<std::string> group_key_set;
@@ -1938,7 +2381,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         return expr;
       }
       ColumnName resolved;
-      if (!ResolveInputColumn(sources, cn, &resolved) ||
+      if (!ResolveInputColumn(sources, cn, &resolved, lopts.outer_frames,
+                              &synth_cols) ||
           (has_agg && !group_key_set.contains(CanonicalColKey(resolved)))) {
         ok = false;
         return {};
@@ -2427,6 +2871,7 @@ StatusOr<Plan> TryOptimizeLogicalSelect(const SelectStatement& select,
   lopts.allow_star = true;
   lopts.allow_setop = true;
   lopts.allow_distinct_agg = true;
+  lopts.allow_subquery = true;
   lopts.is_root = true;
   ASSIGN_OR_RETURN(
       LoweredSelect, lowered,

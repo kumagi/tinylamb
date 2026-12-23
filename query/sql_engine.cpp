@@ -9982,8 +9982,10 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
        rg::any_of(sel.OrderBy(), [&](const SelStmt::OrderByTerm& t) {
          return expr_has_distinct_agg(t.expression);
        }));
+  const bool has_expr_subquery =
+      (ComputeStatementFeatures(sel) & SF::kHasSubquery) != 0U;
   if (!sel.WithQueries().empty() || has_derived_setop_or_with ||
-      has_distinct_agg) {
+      has_distinct_agg || has_expr_subquery) {
     if (auto res = try_optimize_logical_select(); res.has_value()) {
       return std::move(*res);
     }

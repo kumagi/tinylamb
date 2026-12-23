@@ -68,6 +68,13 @@ class LogicalPlanBuilder {
       Expression predicate, std::shared_ptr<const SelectStatement> statement,
       Schema output_schema, std::string tag_hint = {});
 
+  [[nodiscard]] LogicalNodePtr Apply(LogicalNodePtr left, LogicalNodePtr right,
+                                     JoinKind kind, Expression predicate,
+                                     std::string mark_col = {},
+                                     bool mark_null_aware = false,
+                                     Expression demand_guard = {},
+                                     std::string tag_hint = {});
+
   [[nodiscard]] LogicalNodePtr CrossJoin(LogicalNodePtr left,
                                          LogicalNodePtr right);
 

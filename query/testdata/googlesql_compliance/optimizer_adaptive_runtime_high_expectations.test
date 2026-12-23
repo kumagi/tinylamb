@@ -115,8 +115,9 @@ ARRAY<STRUCT<k INT64, n INT64>>[unknown order:
 ==
 
 [mode=explain_analyze]
-[plan_contains=op=map call=%]
-[plan_contains=correlated_result_cache_hits=7]
+[plan_contains=StreamAggregate (groups=1, input_rows=4)]
+[plan_contains=BatchNestedLoopJoin(block_size=1024, kind=4)]
+[plan_not_contains=call=%]
 [plan_contains=Actual Rows: 8]
 [name=uncorrelated_scalar_subquery_profile_proves_single_execution]
 SELECT id, (SELECT MAX(k) FROM opt_build) AS max_k
@@ -129,7 +130,8 @@ ARRAY<STRUCT<id INT64, max_k INT64>>[
 ==
 
 [mode=explain_analyze]
-[plan_contains=SCALAR_SUBQUERY(...) AS peers]
+[plan_contains=rbo:apply_decorrelate]
+[plan_not_contains=SCALAR_SUBQUERY]
 [plan_contains=Actual Rows: 8]
 [name=correlated_subquery_profile_exposes_parameter_cache]
 SELECT p.id,

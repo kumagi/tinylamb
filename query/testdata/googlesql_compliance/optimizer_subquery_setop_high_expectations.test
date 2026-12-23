@@ -18,9 +18,9 @@ ARRAY<STRUCT<x INT64>>[]
 ==
 
 [mode=explain]
-[plan_contains=op=map call=%]
+[plan_contains=BatchNestedLoopJoin(block_size=1024, kind=4)]
 [plan_contains=op=minmaxindex]
-[plan_contains=captures=0]
+[plan_not_contains=call=%]
 [plan_not_contains=CorrelatedSubquery]
 [name=uncorrelated_scalar_subquery_executes_once]
 SELECT n, (SELECT MAX(n) FROM opt_small) AS ceiling
@@ -65,7 +65,8 @@ ARRAY<STRUCT<n INT64>>[{2}, {4}]
 # Both tables are already ordered by unique PK IndexOnlyScan, so MergeAntiJoin
 # avoids both hash build and final sort (cost=0/23).
 [mode=explain]
-[plan_contains=MergeAntiJoin]
+[plan_contains=MergeJoin (sorted keys)]
+[plan_not_contains=HashJoin]
 [plan_not_contains=Subquery]
 [name=not_exists_becomes_anti_join]
 SELECT o.n FROM opt_numbers o
@@ -233,7 +234,8 @@ ARRAY<STRUCT<kind STRING, total INT64>>[{"even", 6}]
 ==
 
 [mode=explain]
-[plan_contains=SCALAR_SUBQUERY(...) AS same_kind]
+[plan_contains=rbo:apply_decorrelate]
+[plan_not_contains=SCALAR_SUBQUERY]
 [plan_contains=IndexScan: opt_numbers]
 [name=nondecorrelatable_subquery_uses_parameter_cache]
 SELECT o.n,
@@ -246,8 +248,9 @@ ARRAY<STRUCT<n INT64, same_kind INT64>>[
 ==
 
 [mode=explain]
-[plan_contains=op=filter call=%]
+[plan_contains=BatchNestedLoopJoin(block_size=1024, kind=4)]
 [plan_contains=op=empty]
+[plan_not_contains=call=%]
 [name=scalar_subquery_empty_region_yields_null_comparison]
 SELECT n FROM opt_numbers
 WHERE n = (SELECT n FROM opt_small WHERE false)
