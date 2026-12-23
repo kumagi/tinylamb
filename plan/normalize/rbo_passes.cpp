@@ -344,7 +344,8 @@ bool SubtreeBlocksScanPush(
                 LO::kAggregation, LO::kLimit, LO::kTopN, LO::kSample,
                 LO::kUnion, LO::kUnionAll, LO::kIntersect, LO::kIntersectAll,
                 LO::kExcept, LO::kExceptAll, LO::kRecursiveCte, LO::kApply,
-                LO::kUnnest, LO::kEmpty) ||
+                LO::kUnnest, LO::kEmpty, LO::kCteAnchor, LO::kCteProducer) ||
+      (op == LO::kCteConsumer && !node.kids.empty()) ||
       (op == LO::kJoin && node.expr.join_type != 0)) {
     return true;
   }
@@ -365,14 +366,15 @@ bool IsSharedCteDerivedPlan(const LE& e) {
              ->IsSharedCte();
 }
 
-bool IsFilterableLeaf(const LE& e) {
-  return e.operation == LO::kScan || IsSharedCteDerivedPlan(e);
+bool IsFilterableLeaf(const LogicalNode& n) {
+  return n.expr.operation == LO::kScan || IsSharedCteDerivedPlan(n.expr) ||
+         (n.expr.operation == LO::kCteConsumer && n.kids.empty());
 }
 
-// Finds the unique single-relation kScan (or shared-CTE kDerivedPlan) node for
-// `rel` reachable purely through row-preserving/filtering inner operators
-// (never through kProjection or the right side of kSemiJoin). Returns nullptr
-// if absent or ambiguous.
+// Finds the unique single-relation kScan (or shared-CTE kDerivedPlan /
+// kCteConsumer leaf) node for `rel` reachable purely through
+// row-preserving/filtering inner operators (never through kProjection or the
+// right side of kSemiJoin). Returns nullptr if absent or ambiguous.
 void FindScanNodeSlot(NodePtr& node,
                       const Str& rel,  // NOLINT(misc-no-recursion)
                       NodePtr** found, bool* ambiguous) {
@@ -380,7 +382,7 @@ void FindScanNodeSlot(NodePtr& node,
     return;
   }
   const LO op = node->expr.operation;
-  if (IsFilterableLeaf(node->expr)) {
+  if (IsFilterableLeaf(*node)) {
     if (node->relations.size() == 1 && node->relations[0] == rel) {
       if (*found != nullptr) {
         *ambiguous = true;
@@ -421,7 +423,7 @@ enum class MergeScanResult : uint8_t {
 
 MergeScanResult MergeFilterIntoScanSlot(NodePtr& slot, const Expr& pred,
                                         bool branch_local) {
-  if (!slot || !IsFilterableLeaf(slot->expr) || slot->relations.size() != 1 ||
+  if (!slot || !IsFilterableLeaf(*slot) || slot->relations.size() != 1 ||
       slot->sample_barrier || !pred || ExpressionContainsQuery(pred)) {
     return MergeScanResult::kRejected;
   }
@@ -707,7 +709,8 @@ bool AncestorsAllowDropMarkCol(const std::vector<AntiAncestor>& ancestors,
     const LE& ae = an.expr;
     const LO op = ae.operation;
     if (rd::OneOf(op, LO::kDerivedPlan, LO::kApply, LO::kRecursiveCte,
-                  LO::kSample) ||
+                  LO::kSample, LO::kCteAnchor, LO::kCteProducer,
+                  LO::kCteConsumer) ||
         rd::IsSetOp(op)) {
       return false;
     }
@@ -979,7 +982,8 @@ bool SubtreeSafeToDrop(const Memo& m,
     return true;
   }
   if (rd::OneOf(op, LO::kDerivedPlan, LO::kSample, LO::kRecursiveCte,
-                LO::kApply, LO::kWindow, LO::kUnnest)) {
+                LO::kApply, LO::kWindow, LO::kUnnest, LO::kCteAnchor,
+                LO::kCteProducer, LO::kCteConsumer)) {
     return false;
   }
   if (op == LO::kJoin &&
@@ -1043,7 +1047,8 @@ bool AncestorsDropRelations(const Memo& m,
     const LE& ae = an.expr;
     const LO op = ae.operation;
     if (rd::OneOf(op, LO::kDerivedPlan, LO::kSample, LO::kRecursiveCte,
-                  LO::kDistinct) ||
+                  LO::kDistinct, LO::kCteAnchor, LO::kCteProducer,
+                  LO::kCteConsumer) ||
         rd::IsSetOp(op)) {
       return false;
     }
@@ -2119,6 +2124,186 @@ bool ExprHasNonBinaryCollation(const Memo& m, const StrVec& rels,
   });
 }
 
+// Collects the output ColumnNames produced by `prod` (qualified as they appear
+// in `prod`'s output schema) so a predicate written against a kCteConsumer
+// alias can be translated to a kSelection immediately above `prod`.
+bool ResolveCteProducerOutputCols(  // NOLINT(misc-no-recursion)
+    const Memo& m, const LogicalNode& prod, std::vector<Col>* out,
+    size_t depth = 0) {
+  if (depth > 64) {
+    return false;
+  }
+  const LO op = prod.expr.operation;
+  if (op == LO::kProjection) {
+    if (prod.expr.target_list.empty()) {
+      return false;
+    }
+    for (const NE& t : prod.expr.target_list) {
+      if (!t.name.empty()) {
+        out->emplace_back("", t.name);
+      } else if (rd::IsCol(t.expression)) {
+        out->push_back(rd::ColOf(t.expression));
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (op == LO::kAggregation) {
+    StrSet seen;
+    for (const NE& t : prod.expr.target_list) {
+      Col c;
+      if (!t.name.empty()) {
+        c = Col("", t.name);
+      } else if (rd::IsCol(t.expression)) {
+        c = rd::ColOf(t.expression);
+      } else {
+        continue;
+      }
+      if (seen.insert(AsciiToLower(c.name)).second) {
+        out->push_back(std::move(c));
+      }
+    }
+    for (const Expr& g : prod.expr.grouping_sets) {
+      if (rd::IsCol(g)) {
+        const Col& gc = rd::ColOf(g);
+        if (seen.insert(AsciiToLower(gc.name)).second) {
+          out->push_back(gc);
+        }
+      }
+    }
+    return !out->empty();
+  }
+  if (prod.expr.output_schema.ColumnCount() > 0) {
+    for (size_t i = 0; i < prod.expr.output_schema.ColumnCount(); ++i) {
+      out->push_back(prod.expr.output_schema.GetColumn(i).Name());
+    }
+    return true;
+  }
+  if (op == LO::kScan && prod.relations.size() == 1) {
+    const Str& rel = prod.relations[0];
+    const Schema* sc = FindSchemaByKeyOrName(m, rel);
+    if (sc == nullptr || sc->ColumnCount() == 0) {
+      return false;
+    }
+    for (size_t i = 0; i < sc->ColumnCount(); ++i) {
+      out->emplace_back(rel, sc->GetColumn(i).Name().name);
+    }
+    return true;
+  }
+  if (op == LO::kCteConsumer && prod.relations.size() == 1) {
+    const Str& rel = prod.relations[0];
+    if (const auto* meta = m.Ctes().Find(prod.expr.cte_id);
+        meta != nullptr && meta->output_schema.ColumnCount() > 0) {
+      for (size_t i = 0; i < meta->output_schema.ColumnCount(); ++i) {
+        out->emplace_back(rel, meta->output_schema.GetColumn(i).Name().name);
+      }
+      return true;
+    }
+    if (const Schema* sc = FindSchemaByKeyOrName(m, rel);
+        sc != nullptr && sc->ColumnCount() > 0) {
+      for (size_t i = 0; i < sc->ColumnCount(); ++i) {
+        out->emplace_back(rel, sc->GetColumn(i).Name().name);
+      }
+      return true;
+    }
+    if (prod.kids.size() == 1 && prod.kids[0] != nullptr) {
+      std::vector<Col> inner;
+      if (!ResolveCteProducerOutputCols(m, *prod.kids[0], &inner, depth + 1)) {
+        return false;
+      }
+      for (const Col& ic : inner) {
+        out->emplace_back(rel, ic.name);
+      }
+      return true;
+    }
+    return false;
+  }
+  if (op == LO::kCteAnchor && prod.kids.size() == 2 &&
+      prod.kids[1] != nullptr) {
+    return ResolveCteProducerOutputCols(m, *prod.kids[1], out, depth + 1);
+  }
+  if (rd::OneOf(op, LO::kSelection, LO::kSort, LO::kTopN, LO::kLimit,
+                LO::kDistinct, LO::kSample, LO::kCteProducer) &&
+      prod.kids.size() == 1 && prod.kids[0] != nullptr) {
+    return ResolveCteProducerOutputCols(m, *prod.kids[0], out, depth + 1);
+  }
+  if (rd::OneOf(op, LO::kSemiJoin, LO::kAntiJoin) && prod.kids.size() == 2 &&
+      prod.kids[0] != nullptr) {
+    return ResolveCteProducerOutputCols(m, *prod.kids[0], out, depth + 1);
+  }
+  if (rd::OneOf(op, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin) &&
+      prod.kids.size() == 2 && prod.kids[0] != nullptr &&
+      prod.kids[1] != nullptr) {
+    return ResolveCteProducerOutputCols(m, *prod.kids[0], out, depth + 1) &&
+           ResolveCteProducerOutputCols(m, *prod.kids[1], out, depth + 1);
+  }
+  if (rd::IsSetOp(op) && !prod.kids.empty() && prod.kids[0] != nullptr) {
+    return ResolveCteProducerOutputCols(m, *prod.kids[0], out, depth + 1);
+  }
+  return false;
+}
+
+Expr TranslateConsumerExprToProducer(const Memo& m, const Expr& expr,
+                                     const Str& cons_alias,
+                                     const LogicalNode& prod_body) {
+  if (!expr || cons_alias.empty() || ExpressionContainsQuery(expr)) {
+    return nullptr;
+  }
+  std::vector<Col> prod_cols;
+  if (!ResolveCteProducerOutputCols(m, prod_body, &prod_cols) ||
+      prod_cols.empty()) {
+    return nullptr;
+  }
+  bool ok = true;
+  auto rw = [&](auto&& self, const Expr& cur) -> Expr {
+    if (!cur || !ok) {
+      return cur;
+    }
+    if (cur->Type() == TT::kColumnValue) {
+      const Col& c = rd::ColOf(cur);
+      if (c.name == "*" ||
+          (!c.schema.empty() && !IdentifierEquals(c.schema, cons_alias))) {
+        ok = false;
+        return cur;
+      }
+      const Col* match = nullptr;
+      for (const Col& pc : prod_cols) {
+        if (IdentifierEquals(pc.name, c.name)) {
+          if (match != nullptr) {
+            ok = false;
+            return cur;
+          }
+          match = &pc;
+        }
+      }
+      if (match == nullptr) {
+        ok = false;
+        return cur;
+      }
+      return ColumnValueExp(*match);
+    }
+    auto kids = ExpressionChildren(cur);
+    if (kids.empty()) {
+      return cur;
+    }
+    bool changed = false;
+    for (Expr& k : kids) {
+      Expr nk = self(self, k);
+      if (!ok) {
+        return cur;
+      }
+      if (nk != k) {
+        k = std::move(nk);
+        changed = true;
+      }
+    }
+    return changed ? WithExpressionChildren(cur, std::move(kids)) : cur;
+  };
+  Expr translated = rw(rw, expr);
+  return ok ? translated : nullptr;
+}
+
 bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
   if (!node || node->expr.operation != LO::kSelection ||
       node->kids.size() != 1 || !rd::HasPred(node->expr)) {
@@ -2458,6 +2643,33 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
     return true;
   }
 
+  // push_filter_through_cte_anchor
+  if (cop == LO::kCteAnchor && child.kids.size() == 2) {
+    NodePtr anc = std::move(node->kids[0]);
+    anc->kids[1] = MakeSelNode(std::move(anc->kids[1]), pred,
+                               "filter-below-cte-anchor:", bl);
+    anc->is_base_group = false;
+    PropagateFlags(*anc, bl, node->sample_barrier);
+    node = std::move(anc);
+    return true;
+  }
+
+  // push_filter_through_inlined_cte_consumer
+  if (cop == LO::kCteConsumer && child.kids.size() == 1 &&
+      child.relations.size() == 1 && child.kids[0] != nullptr) {
+    const Str& alias = child.relations[0];
+    if (const Expr tr =
+            TranslateConsumerExprToProducer(m, pred, alias, *child.kids[0])) {
+      NodePtr cons = std::move(node->kids[0]);
+      cons->kids[0] =
+          MakeSelNode(std::move(cons->kids[0]), tr, "filter-inlined-cte:", bl);
+      cons->is_base_group = false;
+      PropagateFlags(*cons, bl, node->sample_barrier);
+      node = std::move(cons);
+      return true;
+    }
+  }
+
   // unnest_filter_pushdown
   if (cop == LO::kUnnest && child.kids.size() == 1) {
     if (!rd::SafePlannerExpression(m, pred)) {
@@ -2557,7 +2769,7 @@ size_t PushFilterToScanRec(const Memo& m,
     NodePtr& child = node->kids[0];
 
     // push_selection_into_scan
-    if (IsFilterableLeaf(child->expr) && child->relations.size() == 1 &&
+    if (IsFilterableLeaf(*child) && child->relations.size() == 1 &&
         !child->sample_barrier && !ExpressionContainsQuery(pred)) {
       const Str& rel = child->relations[0];
       const bool within = rg::all_of(pred->TouchedColumns(), [&](const Col& c) {
@@ -6115,6 +6327,444 @@ bool GenerateSeriesWithinThreshold(const FunctionCallExpression& fn,
          (span / abs_st) < static_cast<long double>(limit);
 }
 
+void InspectCteSubtreeBarriers(  // NOLINT(misc-no-recursion)
+    const Memo& m, const LogicalNode& n, bool* is_recursive, bool* is_volatile,
+    bool* has_sample, bool* may_throw) {
+  const LO op = n.expr.operation;
+  if (op == LO::kRecursiveCte) {
+    *is_recursive = true;
+  }
+  if (n.sample_barrier || op == LO::kSample) {
+    *has_sample = true;
+  }
+  const auto check_expr = [&](const Expr& e) {
+    if (!e) {
+      return;
+    }
+    if (ContainsVolatileCall(e)) {
+      *is_volatile = true;
+    }
+    if (ExpressionContainsQuery(e)) {
+      *may_throw = true;
+      return;
+    }
+    if (e->Type() == TT::kAggregateExp) {
+      for (const Expr& child : ExpressionChildren(e)) {
+        if (child != nullptr && !ExpressionCannotThrowForPlanner(child)) {
+          *may_throw = true;
+          break;
+        }
+      }
+      return;
+    }
+    if (!ExpressionCannotThrowForPlanner(e)) {
+      *may_throw = true;
+    }
+  };
+  check_expr(n.scan_filter);
+  if (rd::HasPred(n.expr)) {
+    check_expr(*n.expr.predicate);
+  }
+  if (n.expr.demand_guard && *n.expr.demand_guard) {
+    check_expr(*n.expr.demand_guard);
+  }
+  for (const NE& t : n.expr.target_list) {
+    check_expr(t.expression);
+  }
+  for (const Expr& g : n.expr.grouping_sets) {
+    check_expr(g);
+  }
+  for (const Expr& p : n.expr.partition_by) {
+    check_expr(p);
+  }
+  if (op == LO::kCteConsumer && n.kids.empty()) {
+    if (const auto* cm = m.Ctes().Find(n.expr.cte_id)) {
+      *is_recursive = *is_recursive || cm->is_recursive;
+      *is_volatile = *is_volatile || cm->is_volatile;
+      *has_sample = *has_sample || cm->has_sample;
+      *may_throw = *may_throw || cm->may_throw_must_preserve;
+    }
+  }
+  for (const NodePtr& k : n.kids) {
+    if (k != nullptr) {
+      InspectCteSubtreeBarriers(m, *k, is_recursive, is_volatile, has_sample,
+                                may_throw);
+    }
+  }
+}
+
+void CollectCteConsumerSlots(  // NOLINT(misc-no-recursion)
+    NodePtr& node, plan_ir::CteId target_id, std::vector<NodePtr*>* out) {
+  if (!node) {
+    return;
+  }
+  if (node->expr.operation == LO::kCteConsumer && node->kids.empty() &&
+      node->expr.cte_id == target_id) {
+    out->push_back(&node);
+    return;
+  }
+  for (NodePtr& k : node->kids) {
+    CollectCteConsumerSlots(k, target_id, out);
+  }
+}
+
+bool SubtreeContainsCteConsumer(  // NOLINT(misc-no-recursion)
+    const LogicalNode& node, plan_ir::CteId target_id) {
+  if (node.expr.operation == LO::kCteConsumer && node.kids.empty() &&
+      node.expr.cte_id == target_id) {
+    return true;
+  }
+  return rg::any_of(node.kids, [&](const NodePtr& k) {
+    return k != nullptr && SubtreeContainsCteConsumer(*k, target_id);
+  });
+}
+
+bool RecordCteReferencedCol(const Col& c, const StrSet& consumer_aliases,
+                            bool require_alias, StrSet* used_lower) {
+  if (c.name == "*") {
+    return false;
+  }
+  const auto record_name = [&](const Str& nm) -> bool {
+    const size_t ndot = nm.find('.');
+    const Str lead = ndot == Str::npos ? nm : nm.substr(0, ndot);
+    if (lead.empty() || lead == "*") {
+      return false;
+    }
+    used_lower->insert(AsciiToLower(lead));
+    return true;
+  };
+  if (c.schema.empty()) {
+    return record_name(c.name);
+  }
+  const Str sc_low = AsciiToLower(c.schema);
+  if (const size_t dot = sc_low.find('.'); dot != Str::npos) {
+    const Str head = sc_low.substr(0, dot);
+    const Str rest = sc_low.substr(dot + 1);
+    const size_t dot2 = rest.find('.');
+    const Str top_col = dot2 == Str::npos ? rest : rest.substr(0, dot2);
+    const bool is_alias = consumer_aliases.contains(head);
+    if (!is_alias) {
+      if (head == "*") {
+        return false;
+      }
+      if (!head.empty()) {
+        // Unqualified struct/proto path (e.g. s.a.field): retain `s`.
+        used_lower->insert(head);
+      }
+    }
+    if (!require_alias || is_alias) {
+      if (top_col.empty() || top_col == "*") {
+        return false;
+      }
+      used_lower->insert(top_col);
+    }
+    return true;
+  }
+  const bool is_alias = consumer_aliases.contains(sc_low);
+  if (!is_alias) {
+    if (sc_low == "*") {
+      return false;
+    }
+    // Unqualified struct/proto path (e.g. s.field): retain `s`.
+    used_lower->insert(sc_low);
+  }
+  if (!require_alias || is_alias) {
+    return record_name(c.name);
+  }
+  return true;
+}
+
+// Walks `scope` to collect all column names referenced against any alias in
+// `consumer_aliases` (or unqualified). Returns false (fail closed) if any
+// consumer's full schema is implicitly exposed (root, set-op, bare distinct,
+// unprojected inner CTE producer, `*`, subquery, opaque node).
+bool CollectCteReferencedColumns(  // NOLINT(misc-no-recursion)
+    const LogicalNode& node, plan_ir::CteId target_id,
+    const StrSet& consumer_aliases, bool exposed, StrSet* used_lower) {
+  const LO op = node.expr.operation;
+  if (op == LO::kCteConsumer && node.kids.empty() &&
+      node.expr.cte_id == target_id) {
+    if (exposed) {
+      return false;
+    }
+    if (node.scan_filter) {
+      if (ExpressionContainsQuery(node.scan_filter)) {
+        return false;
+      }
+      for (const Col& c : node.scan_filter->TouchedColumns()) {
+        if (!RecordCteReferencedCol(c, consumer_aliases,
+                                    /*require_alias=*/false, used_lower)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  if (rd::OneOf(op, LO::kDerivedPlan, LO::kApply, LO::kSample,
+                LO::kRecursiveCte)) {
+    return false;
+  }
+  const bool exposes_all_cols =
+      rd::IsSetOp(op) || (op == LO::kDistinct && node.expr.target_list.empty());
+  const bool stops_exposure =
+      (op == LO::kProjection && !node.expr.target_list.empty()) ||
+      op == LO::kAggregation;
+  if (exposed && !stops_exposure && !exposes_all_cols &&
+      !rd::OneOf(op, LO::kSort, LO::kTopN, LO::kLimit, LO::kSelection,
+                 LO::kCteAnchor, LO::kCteProducer, LO::kJoin, LO::kOuterJoin,
+                 LO::kCrossJoin, LO::kSemiJoin, LO::kAntiJoin, LO::kDistinct,
+                 LO::kCteConsumer)) {
+    return false;
+  }
+  const auto scan_expr = [&](const Expr& e) -> bool {
+    if (!e) {
+      return true;
+    }
+    if (ExpressionContainsQuery(e)) {
+      return false;
+    }
+    for (const Col& c : e->TouchedColumns()) {
+      if (!RecordCteReferencedCol(c, consumer_aliases,
+                                  /*require_alias=*/true, used_lower)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!scan_expr(node.scan_filter) ||
+      (rd::HasPred(node.expr) && !scan_expr(*node.expr.predicate)) ||
+      (node.expr.demand_guard && *node.expr.demand_guard &&
+       !scan_expr(*node.expr.demand_guard))) {
+    return false;
+  }
+  for (const NE& t : node.expr.target_list) {
+    if (!scan_expr(t.expression)) {
+      return false;
+    }
+  }
+  for (const Expr& g : node.expr.grouping_sets) {
+    if (!scan_expr(g)) {
+      return false;
+    }
+  }
+  for (const Expr& p : node.expr.partition_by) {
+    if (!scan_expr(p)) {
+      return false;
+    }
+  }
+  const bool pass_exposed = exposes_all_cols || (exposed && !stops_exposure);
+  for (size_t i = 0; i < node.kids.size(); ++i) {
+    if (!node.kids[i]) {
+      continue;
+    }
+    bool kid_exposed = pass_exposed;
+    if (op == LO::kCteAnchor) {
+      kid_exposed = (i == 0)
+                        ? SubtreeContainsCteConsumer(*node.kids[0], target_id)
+                        : pass_exposed;
+    } else if (op == LO::kCteProducer) {
+      kid_exposed = exposed;
+    } else if (rd::OneOf(op, LO::kSemiJoin, LO::kAntiJoin) && i == 1) {
+      kid_exposed = false;
+    }
+    if (!CollectCteReferencedColumns(*node.kids[i], target_id, consumer_aliases,
+                                     kid_exposed, used_lower)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+size_t OptimizeCteAnchorNode(const Memo& m, NodePtr& node) {
+  if (!node || node->expr.operation != LO::kCteAnchor ||
+      node->kids.size() != 2 || !node->kids[0] || !node->kids[1] ||
+      node->kids[0]->expr.operation != LO::kCteProducer ||
+      node->kids[0]->kids.size() != 1 || !node->kids[0]->kids[0]) {
+    return 0;
+  }
+  const plan_ir::CteId cid = node->expr.cte_id;
+  bool is_recursive = false;
+  bool is_volatile = false;
+  bool has_sample = false;
+  bool may_throw = false;
+  bool meta_may_throw = false;
+  if (const auto* meta = m.Ctes().Find(cid)) {
+    is_recursive = meta->is_recursive;
+    is_volatile = meta->is_volatile;
+    has_sample = meta->has_sample;
+    meta_may_throw = meta->may_throw_must_preserve;
+    may_throw = meta_may_throw;
+  }
+  InspectCteSubtreeBarriers(m, *node->kids[0]->kids[0], &is_recursive,
+                            &is_volatile, &has_sample, &may_throw);
+
+  std::vector<NodePtr*> consumers;
+  CollectCteConsumerSlots(node->kids[1], cid, &consumers);
+
+  // 1. Dead CTE pruning (0 references). Pure/non-DML SQL CTEs are lazy in
+  // GoogleSQL and ImplCteAnchor also drops 0-use producers, so Stage 1b and
+  // lowering agree unconditionally when ref_count == 0.
+  if (consumers.empty()) {
+    const bool bl = node->branch_local;
+    const bool sb = node->sample_barrier;
+    node = std::move(node->kids[1]);
+    PropagateFlags(*node, bl, sb);
+    return 1;
+  }
+
+  // 2. Mandatory single-use inlining (ref_count == 1).
+  if (consumers.size() == 1 && !is_recursive && !is_volatile && !has_sample &&
+      !meta_may_throw) {
+    NodePtr* cslot = consumers[0];
+    NodePtr& cons = *cslot;
+    NodePtr prod_body = std::move(node->kids[0]->kids[0]);
+    const Expr cfilter = std::move(cons->scan_filter);
+    cons->scan_filter.reset();
+    cons->is_base_group = false;
+    bool keep_outer_sel = false;
+    if (cfilter) {
+      const Str alias =
+          cons->relations.size() == 1 ? cons->relations[0] : cons->expr.table;
+      if (const Expr tr =
+              TranslateConsumerExprToProducer(m, cfilter, alias, *prod_body)) {
+        prod_body = MakeSelNode(std::move(prod_body), tr,
+                                "cte-1ref-filter:", cons->branch_local);
+      } else {
+        keep_outer_sel = true;
+      }
+    }
+    cons->kids.push_back(std::move(prod_body));
+    if (keep_outer_sel) {
+      const bool cbl = cons->branch_local;
+      cons =
+          MakeSelNode(std::move(cons), cfilter, "cte-1ref-outer-filter:", cbl);
+    }
+    const bool bl = node->branch_local;
+    const bool sb = node->sample_barrier;
+    node = std::move(node->kids[1]);
+    PropagateFlags(*node, bl, sb);
+    return 1;
+  }
+
+  size_t rw = 0;
+
+  // 3. Multi-ref CTE column pruning on a top kProjection producer.
+  if (consumers.size() >= 2 && !(node->rbo_flags & kRboCteColPruned)) {
+    LogicalNode& prod_body = *node->kids[0]->kids[0];
+    if (prod_body.expr.operation == LO::kProjection &&
+        prod_body.expr.target_list.size() >= 2 && !prod_body.sample_barrier) {
+      StrSet aliases;
+      for (NodePtr* cslot : consumers) {
+        if (*cslot && (*cslot)->relations.size() == 1) {
+          aliases.insert(AsciiToLower((*cslot)->relations[0]));
+        }
+      }
+      StrSet used_lower;
+      if (!aliases.empty() &&
+          CollectCteReferencedColumns(*node->kids[1], cid, aliases,
+                                      /*is_scope_root=*/true, &used_lower)) {
+        TVec kept;
+        std::vector<Column> kept_sc;
+        const bool has_sc = prod_body.expr.output_schema.ColumnCount() ==
+                            prod_body.expr.target_list.size();
+        kept.reserve(prod_body.expr.target_list.size());
+        for (size_t i = 0; i < prod_body.expr.target_list.size(); ++i) {
+          const NE& t = prod_body.expr.target_list[i];
+          Str out_name = !t.name.empty() ? t.name
+                                         : (rd::IsCol(t.expression)
+                                                ? rd::ColOf(t.expression).name
+                                                : Str{});
+          const bool needed =
+              out_name.empty() || used_lower.contains(AsciiToLower(out_name)) ||
+              !t.expression || !rd::SafePlannerExpression(m, t.expression);
+          if (needed) {
+            kept.push_back(t);
+            if (has_sc) {
+              kept_sc.push_back(prod_body.expr.output_schema.GetColumn(i));
+            }
+          }
+        }
+        if (kept.empty()) {
+          kept.push_back(prod_body.expr.target_list.front());
+          if (has_sc) {
+            kept_sc.push_back(prod_body.expr.output_schema.GetColumn(0));
+          }
+        }
+        if (kept.size() < prod_body.expr.target_list.size()) {
+          prod_body.expr.target_list = std::move(kept);
+          if (has_sc) {
+            prod_body.expr.output_schema = Schema(
+                Str(prod_body.expr.output_schema.Name()), std::move(kept_sc));
+            node->kids[0]->expr.output_schema = prod_body.expr.output_schema;
+          } else {
+            node->kids[0]->expr.output_schema = Schema{};
+          }
+          prod_body.is_base_group = false;
+          node->kids[0]->is_base_group = false;
+          node->rbo_flags |= kRboCteColPruned;
+          ++rw;
+        }
+      }
+    }
+  }
+
+  // 4. Multi-ref safe disjunctive predicate pushdown (reverse-topological
+  // because SimplifySetopsUnnestCteRec runs post-order on children first).
+  constexpr size_t kMaxDisjConsumers = 16;
+  if (consumers.size() >= 2 && consumers.size() <= kMaxDisjConsumers &&
+      !(node->rbo_flags & kRboCteDisjPushed) && !is_recursive && !has_sample &&
+      !meta_may_throw) {
+    const LogicalNode& prod_body = *node->kids[0]->kids[0];
+    std::vector<Expr> unique_trs;
+    StrSet seen_ids;
+    bool all_pushable = true;
+    for (NodePtr* cslot : consumers) {
+      const LogicalNode& cons = **cslot;
+      if (!cons.scan_filter || cons.sample_barrier ||
+          cons.relations.size() != 1 ||
+          ExpressionContainsQuery(cons.scan_filter) ||
+          ContainsParameterSlot(cons.scan_filter)) {
+        all_pushable = false;
+        break;
+      }
+      const Expr tr = TranslateConsumerExprToProducer(
+          m, cons.scan_filter, cons.relations[0], prod_body);
+      if (!tr || !rd::SafePlannerExpression(m, tr)) {
+        all_pushable = false;
+        break;
+      }
+      if (seen_ids.insert(rd::ExpressionIdentity(tr)).second) {
+        unique_trs.push_back(tr);
+      }
+    }
+    if (all_pushable && !unique_trs.empty()) {
+      Expr disj = unique_trs[0];
+      for (size_t i = 1; i < unique_trs.size(); ++i) {
+        disj = BinaryExpressionExp(std::move(disj), BO::kOr, unique_trs[i]);
+      }
+      ExpressionRewriter rw_or(ExpressionRuleSet::Default());
+      if (auto simp = rw_or.TryRewrite(disj, RewriteContext::kPredicate);
+          simp.HasValue() && simp.Value() != nullptr) {
+        disj = simp.MoveValue();
+      }
+      node->kids[0]->kids[0] = MakeSelNode(std::move(node->kids[0]->kids[0]),
+                                           disj, "cte-disj-push:", false);
+      (void)PushFilterThroughOpsRec(m, node->kids[0]->kids[0]);
+      (void)PushFilterToScanRec(m, node->kids[0]->kids[0]);
+      node->kids[0]->is_base_group = false;
+      node->rbo_flags |= kRboCteDisjPushed;
+      if (unique_trs.size() == 1) {
+        for (NodePtr* cslot : consumers) {
+          (*cslot)->scan_filter.reset();
+        }
+      }
+      ++rw;
+    }
+  }
+
+  return rw;
+}
+
 size_t SimplifySetopsUnnestCteRec(
     const Memo& m, NodePtr& node,
     bool sample_safe) {  // NOLINT(misc-no-recursion)
@@ -6451,6 +7101,12 @@ size_t SimplifySetopsUnnestCteRec(
       node->is_base_group = false;
       return rw + 1;
     }
+  }
+
+  // Reverse-topological Orca CTE RBO (dead prune, 1-ref inline, column prune,
+  // safe disjunctive predicate pushdown).
+  if (node->expr.operation == LO::kCteAnchor) {
+    rw += OptimizeCteAnchorNode(m, node);
   }
   return rw;
 }
