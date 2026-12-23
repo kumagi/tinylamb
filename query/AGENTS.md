@@ -9,12 +9,31 @@ Entry points for CLI, server and benchmarks are `SqlEngine::Execute(ctx, sql)`
 - `sql_engine.{hpp,cpp}` — facade. `QueryResult` unifies `Next`, `ForEach`,
   `Drain`, `Collect`, `AffectedRows` and `Dump`. Routes set operations
   (INTERSECT binds tighter), GROUP BY/HAVING and UNNEST/lateral queries.
-  SELECT execution lowers plans through `executor/pipeline_lowering.hpp` (and
-  `grouped_pipeline_lowering.{hpp,cpp}` or the relational path for grouped
-  queries; `TINYLAMB_EXEC_ENGINE=legacy` was retired in Wave 9b).
+  SELECT execution lowers plans through `executor/pipeline_lowering.hpp`
+  (`TryOptimizeLogicalSelect` in `logical_plan_builder.{hpp,cpp}` handles
+  eligible `WITH` CTEs, derived set-ops/WITHs, `DISTINCT` aggregates,
+  `RIGHT`/`FULL` outer joins, expression and key-only `GROUP BY`, root set
+  operations, and 2-child `kApply` lowering for `EXISTS`/`NOT EXISTS`/
+  `IN`/`NOT IN`/scalar subqueries with `demand_guard` short-circuit safety;
+  `OptimizeDmlSource` in `sql_engine_statements.cpp` routes single-table DML
+  source scans through `Optimizer::OptimizeLogical`, preserving
+  `require_row_position` and `wait_for_write_intent`; `grouped_pipeline_lowering.{hpp,cpp}`
+  lowers grouped SELECT pipelines onto the OOC pipeline runtime;
+  `TINYLAMB_EXEC_ENGINE=legacy` was retired in Wave 9b).
   Exposes `LastError`, `LastStatementType`, `LastDmlTable`,
   `ResultColumnNames`, `ThreadExecutionCount`, `RuntimeStats` and
   `CompliancePrimaryKeyMode`.
+- `logical_plan_builder.{hpp,cpp}` — builds `normalize::LogicalTree` +
+  `LogicalQuery` metadata for `Optimizer::OptimizeLogical` (including 2-child
+  `LogicalPlanBuilder::Apply`, multi-level outer-scope correlation frames,
+  `RIGHT`/`FULL` outer joins, `GROUP BY expr`, and key-only `GROUP BY`).
+  Current fallback boundaries (`Status::kNotImplemented`): `DISTINCT ON`,
+  `AS STRUCT`, `GROUP BY ALL`, `GROUPING SETS`/`ROLLUP`/`CUBE`, `FOR UPDATE`,
+  `WITH RECURSIVE`, `BY NAME`/`CORRESPONDING` set-ops, `TABLESAMPLE`/`UNNEST`/
+  `LATERAL`/`USING`/`VECTOR_SEARCH` sources, `ARRAY(SELECT ...)` and non-`=`
+  quantified subqueries, volatile subqueries/group keys, and short-circuit or
+  error-catching calls (`IF`, `IFERROR`, `IFNULL`, `ISERROR`, `NULLIFERROR`,
+  `COALESCE`, `SAFE_*`) wrapping subqueries.
 - `grouped_pipeline_lowering.{hpp,cpp}` — lowers grouped SELECT pipelines onto
   the OOC pipeline runtime.
 - `googlesql_frontend.{hpp,cpp}` — spawns the pinned external
