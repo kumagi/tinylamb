@@ -77,6 +77,7 @@ _EXEC_MS_RE = re.compile(r"^Execution Time:\s*([0-9.eE+-]+)\s*ms\s*$")
 _GRANTED_RE = re.compile(r"\bgranted=(\d+)B\b")
 _SPILL_BYTES_RE = re.compile(r"\bspill_bytes=(\d+)B\b")
 _SPILL_OPS_RE = re.compile(r"\bspill_ops=(\d+)\b")
+_ASYNC_TIER_SUBMITS_RE = re.compile(r"\basync_tier_submits=(\d+)\b")
 _PEAK_TRACKED_RE = re.compile(r"\bpeak_tracked=(\d+)B\b")
 _RSS_RE = re.compile(r"\brss=(\d+)B\b")
 _STAGES_KV_RE = re.compile(r"\bstages=(\d+)\b")
@@ -1291,6 +1292,7 @@ def parse_explain_block(raw_lines: Sequence[str]) -> dict[str, Any]:
   granted_bytes: int | None = None
   spill_bytes = 0
   spill_ops = 0
+  async_tier_submits: int | None = None
   peak_tracked_bytes: int | None = None
   rss_bytes: int | None = None
   stage_count: int | None = None
@@ -1310,6 +1312,11 @@ def parse_explain_block(raw_lines: Sequence[str]) -> dict[str, Any]:
         granted_bytes = max(granted_bytes or 0, int(gm.group(1)))
       if (sm := _SPILL_BYTES_RE.search(st)):
         spill_bytes = max(spill_bytes, int(sm.group(1)))
+      if (am := _ASYNC_TIER_SUBMITS_RE.search(st)):
+        val = int(am.group(1))
+        async_tier_submits = (
+            val if async_tier_submits is None else async_tier_submits + val
+        )
       if (sk := _STAGES_KV_RE.search(st)):
         stage_count = int(sk.group(1))
       else:
@@ -1342,6 +1349,7 @@ def parse_explain_block(raw_lines: Sequence[str]) -> dict[str, Any]:
       "granted_bytes": granted_bytes,
       "spill_bytes": spill_bytes,
       "spill_ops": spill_ops,
+      "async_tier_submits": async_tier_submits,
       "peak_tracked_bytes": peak_tracked_bytes,
       "rss_bytes": rss_bytes,
       "stage_count": stage_count,
@@ -1973,6 +1981,18 @@ def run_suite(
             else None
         )
         s_warm_samples: list[float] = []
+        async_submits: int | None = None
+        sync_submits: int | None = None
+        for rep in range(warmup + runs):
+          ek = f"EA:{case.name}:{rep}"
+          if ek in sections:
+            av = parse_explain_block(sections[ek])["async_tier_submits"]
+            if av is not None:
+              async_submits = av if async_submits is None else async_submits + av
+          if ek in s_secs:
+            sv = parse_explain_block(s_secs[ek])["async_tier_submits"]
+            if sv is not None:
+              sync_submits = sv if sync_submits is None else sync_submits + sv
         for rep in range(warmup, warmup + runs):
           ek = f"EA:{case.name}:{rep}"
           if ek in s_secs:
@@ -1995,6 +2015,8 @@ def run_suite(
                 if s_warm_samples
                 else None
             ),
+            "async_tier_submits": async_submits,
+            "sync_tier_submits": sync_submits,
             "sync_digest": s_ver["result_digest"],
             "digest_match": digest_match,
         }
@@ -2158,6 +2180,23 @@ def evaluate_gate(
           failures.append(
               f"{name}: missing cold execution timing telemetry at {gate}"
           )
+        a_sub = at.get("async_tier_submits")
+        s_sub = at.get("sync_tier_submits")
+        if a_sub is None or s_sub is None:
+          failures.append(
+              f"{name}: missing async_tier_submits telemetry at {gate}"
+          )
+        else:
+          if int(a_sub) <= 0:
+            failures.append(
+                f"{name}: expected async_tier_submits > 0 in default mode at"
+                f" {gate} (got {a_sub})"
+            )
+          if int(s_sub) != 0:
+            failures.append(
+                f"{name}: expected async_tier_submits == 0 under"
+                f" TINYLAMB_JIT_SYNC=1 at {gate} (got {s_sub})"
+            )
     mv = r.get("mv")
     if isinstance(mv, dict):
       if mv.get("stale_used_mv"):
@@ -2364,10 +2403,19 @@ def format_run_markdown(report: dict[str, Any]) -> str:
     if r.get("compacted"):
       notes.append("tlcs")
     if isinstance(at := r.get("async_tier_up"), dict):
-      notes.append(
+      note = (
           f"cold={_fmt_num(at.get('async_cold_ms'), '.2f')}/"
           f"{_fmt_num(at.get('sync_cold_ms'), '.2f')}ms"
       )
+      if (
+          at.get("async_tier_submits") is not None
+          or at.get("sync_tier_submits") is not None
+      ):
+        note += (
+            f" submits={at.get('async_tier_submits')}/"
+            f"{at.get('sync_tier_submits')}"
+        )
+      notes.append(note)
     if r.get("mismatch"):
       notes.append(str(r["mismatch"])[:80])
     elif r.get("error"):

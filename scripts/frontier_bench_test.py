@@ -378,6 +378,16 @@ class FrontierBenchTest(unittest.TestCase):
         "lamb_agg_fused_batches=0 jit_compiles=0", at_case.marker_pattern
     )
 
+    parsed_sub = fb.parse_explain_block([
+        '["Pipeline: Stage 0 (Output): Scan -> Output jit_compiles=1'
+        ' jit_compile_ms=0.04 async_tier_submits=2"]'
+    ])
+    parsed_no_sub = fb.parse_explain_block([
+        '["Pipeline: Stage 0 (Output): Scan -> Output jit_compiles=0"]'
+    ])
+    self.assertEqual(parsed_sub["async_tier_submits"], 2)
+    self.assertIsNone(parsed_no_sub["async_tier_submits"])
+
     no_spill = {
         "name": "merge_forced_spill",
         "gate": "G4",
@@ -396,9 +406,21 @@ class FrontierBenchTest(unittest.TestCase):
         "async_tier_up": {
             "async_cold_ms": 1.0,
             "sync_cold_ms": None,
+            "async_tier_submits": 0,
+            "sync_tier_submits": 1,
             "digest_match": False,
         },
         "exec_ms_median": 1.0,
+    }
+    missing_sub = {
+        **bad_async,
+        "async_tier_up": {
+            "async_cold_ms": 1.2,
+            "sync_cold_ms": 8.5,
+            "async_tier_submits": None,
+            "sync_tier_submits": None,
+            "digest_match": True,
+        },
     }
     good_g4 = [
         {**no_spill, "spill_bytes": 65536},
@@ -407,17 +429,23 @@ class FrontierBenchTest(unittest.TestCase):
             "async_tier_up": {
                 "async_cold_ms": 1.2,
                 "sync_cold_ms": 8.5,
+                "async_tier_submits": 1,
+                "sync_tier_submits": 0,
                 "digest_match": True,
             },
         },
     ]
 
     f_bad, _ = fb.evaluate_gate([no_spill, bad_async], gate="G4")
+    f_miss, _ = fb.evaluate_gate([missing_sub], gate="G4")
     f_good, _ = fb.evaluate_gate(good_g4, gate="G4")
 
     self.assertTrue(any("spill_bytes > 0" in m for m in f_bad))
     self.assertTrue(any("digest mismatch" in m for m in f_bad))
     self.assertTrue(any("cold execution timing" in m for m in f_bad))
+    self.assertTrue(any("async_tier_submits > 0" in m for m in f_bad))
+    self.assertTrue(any("async_tier_submits == 0" in m for m in f_bad))
+    self.assertTrue(any("missing async_tier_submits" in m for m in f_miss))
     self.assertEqual(f_good, [])
 
 
