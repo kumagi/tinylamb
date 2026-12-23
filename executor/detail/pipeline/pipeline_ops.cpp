@@ -10703,7 +10703,11 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
       }
     }
     if (!kernel) {
-      return TryRunStageTierC0(ctx, input, out_arena, output, filter);
+      ASSIGN_OR_RETURN(
+          bool, c0_ran,
+          TryRunStageTierC0(ctx, input, out_arena, output, filter));
+      if (c0_ran) out_committed = true;
+      return c0_ran;
     }
     RETURN_IF_FAIL(check());
     if (needs_arena) {

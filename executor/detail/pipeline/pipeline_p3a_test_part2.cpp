@@ -7404,5 +7404,140 @@ TEST(PipelineP3aTest,
   ASSERT_SUCCESS(rtx.Abort());
 }
 
+TEST(PipelineP3aTest, ProjectOpTryRunStageTierC0FallbackCommitsOutArena) {
+  if (!BytecodeEnabled() || !JitInt64Kernels::Available()) GTEST_SKIP();
+  constexpr uint32_t kRows = 512U;
+  const Schema schema(
+      "u", {Column("k", ValueType::kInt64), Column("p", ValueType::kInt64),
+            Column("s", ValueType::kVarChar)});
+  const Schema out_schema("o", {Column("p", ValueType::kInt64),
+                                Column("sub", ValueType::kVarChar)});
+  TileArena in_arena = MakePipelineWireArena();
+  TileBuilder tb;
+  tb.Reset(in_arena, schema, kRows, /*keep_positions=*/false,
+           /*exact_capacity=*/true);
+  for (uint32_t i = 0; i < kRows; ++i) {
+    const int64_t kv =
+        (i % 5U == 0U) ? -static_cast<int64_t>(i) - 1 : static_cast<int64_t>(i);
+    Value sv;
+    if (i % 7U != 0U) {
+      std::string payload = "row_payload_prefix_" + std::to_string(i) + "_tail";
+      sv = Value(std::move(payload));
+    }
+    ASSERT_SUCCESS(
+        tb.AppendRow(Row({Value(kv), Value(static_cast<int64_t>(i)), sv})));
+  }
+  TileView in_tile;
+  ASSERT_SUCCESS(tb.Finish(&in_tile));
+  const Expression flt_pred = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("u", "k")), BinaryOperation::kGreaterThan,
+      ConstantValueExp(Value(int64_t{-1})));
+  const Expression sub_expr =
+      FunctionCallExp("substr", {ColumnValueExp(ColumnName("u", "s")),
+                                 ConstantValueExp(Value(int64_t{1})),
+                                 ConstantValueExp(Value(int64_t{20}))});
+  const Expression k_plus_one = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("u", "k")), BinaryOperation::kAdd,
+      ConstantValueExp(Value(int64_t{1})));
+  const auto fstage = LambFilterStage::Match(flt_pred, schema);
+  const auto pitem = LambProjectionStage::Match(1, sub_expr, schema);
+  ASSERT_TRUE(fstage && fstage->predicate && pitem);
+  auto fused_pstage = std::make_shared<LambProjectionStage>();
+  fused_pstage->items = {*pitem};
+  fused_pstage->stage_program =
+      fused_pstage->BuildStageProgram(&*fstage->predicate);
+  std::optional<FilterOp> flt;
+  std::optional<ProjectOp> fused_proj;
+  std::optional<ProjectOp> standalone_proj;
+  {
+    const ScopedEnvVar enable_jit("TINYLAMB_DISABLE_STAGE_JIT", nullptr);
+    const ScopedEnvVar low_thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+    constexpr LambOrigin kOrigin{41, 9};
+    flt.emplace(flt_pred, schema, fstage,
+                FilterOp::Estimate{kOrigin, kRows, kRows});
+    fused_proj.emplace(
+        std::vector<NamedExpression>{
+            NamedExpression("p", ColumnValueExp(ColumnName("u", "p"))),
+            NamedExpression("sub", sub_expr)},
+        schema, fused_pstage);
+    standalone_proj.emplace(
+        std::vector<NamedExpression>{NamedExpression("p", k_plus_one),
+                                     NamedExpression("sub", sub_expr)},
+        schema);
+  }
+  ASSERT_TRUE(fused_proj->CanFuseFilter(*flt));
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  ASSERT_SUCCESS(flt->Open(&ctx));
+  ASSERT_SUCCESS(fused_proj->Open(&ctx));
+  ASSERT_SUCCESS(standalone_proj->Open(&ctx));
+  TileArena fused_arena = MakePipelineWireArena();
+  const TileArena::Watermark fused_before = fused_arena.Mark();
+  TileView fused_out;
+  bool fused_ran = false;
+  TileArena standalone_arena = MakePipelineWireArena();
+  const TileArena::Watermark standalone_before = standalone_arena.Mark();
+  TileView standalone_out;
+  bool exhausted = false;
+
+  {
+    const ScopedEnvVar disable_jit("TINYLAMB_DISABLE_STAGE_JIT", "1");
+    ASSIGN_OR_ASSERT_FAIL(bool, ran,
+                          fused_proj->TryRunFusedStage(
+                              &ctx, in_tile, *flt, fused_arena, &fused_out));
+    fused_ran = ran;
+  }
+  ASSERT_SUCCESS(standalone_proj->ProcessTile(&ctx, in_tile, standalone_arena,
+                                              &standalone_out, &exhausted));
+  const TileArena::Watermark fused_after = fused_arena.Mark();
+  const TileArena::Watermark standalone_after = standalone_arena.Mark();
+  ASSIGN_OR_ASSERT_FAIL(void*, poison_a,
+                        fused_arena.AllocPadded(size_t{64} << 10, false));
+  std::memset(poison_a, 0xA5, size_t{64} << 10);
+  ASSIGN_OR_ASSERT_FAIL(void*, poison_b,
+                        standalone_arena.AllocPadded(size_t{64} << 10, false));
+  std::memset(poison_b, 0x5A, size_t{64} << 10);
+  DataChunk fused_chunk;
+  ASSERT_SUCCESS(
+      MaterializeTileToDataChunk(fused_out, &fused_chunk, &out_schema, false));
+  DataChunk standalone_chunk;
+  ASSERT_SUCCESS(MaterializeTileToDataChunk(standalone_out, &standalone_chunk,
+                                            &out_schema, false));
+
+  ASSERT_TRUE(fused_ran);
+  EXPECT_FALSE(exhausted);
+  EXPECT_EQ(ctx.lamb_fused_jit_batches.load(std::memory_order_relaxed), 0U);
+  EXPECT_TRUE(fused_after.slab_count > fused_before.slab_count ||
+              fused_after.offset > fused_before.offset);
+  EXPECT_TRUE(standalone_after.slab_count > standalone_before.slab_count ||
+              standalone_after.offset > standalone_before.offset);
+  size_t fidx = 0;
+  for (uint32_t i = 0; i < kRows; ++i) {
+    const std::string expected =
+        ("row_payload_prefix_" + std::to_string(i) + "_tail").substr(0, 20);
+    if (i % 5U != 0U) {
+      ASSERT_LT(fidx, fused_chunk.Size());
+      EXPECT_EQ(fused_chunk.ColumnAt(0).ValueAt(fidx),
+                Value(static_cast<int64_t>(i)));
+      if (i % 7U == 0U) {
+        EXPECT_TRUE(fused_chunk.ColumnAt(1).ValueAt(fidx).IsNull());
+      } else {
+        EXPECT_EQ(fused_chunk.ColumnAt(1).ValueAt(fidx),
+                  Value(std::string(expected)));
+      }
+      ++fidx;
+    }
+    const int64_t kv =
+        (i % 5U == 0U) ? -static_cast<int64_t>(i) - 1 : static_cast<int64_t>(i);
+    EXPECT_EQ(standalone_chunk.ColumnAt(0).ValueAt(i), Value(kv + 1));
+    if (i % 7U == 0U) {
+      EXPECT_TRUE(standalone_chunk.ColumnAt(1).ValueAt(i).IsNull());
+    } else {
+      EXPECT_EQ(standalone_chunk.ColumnAt(1).ValueAt(i),
+                Value(std::string(expected)));
+    }
+  }
+  EXPECT_EQ(fidx, fused_chunk.Size());
+}
+
 }  // namespace
 }  // namespace tinylamb
