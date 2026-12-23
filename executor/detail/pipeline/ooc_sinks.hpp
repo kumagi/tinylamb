@@ -2248,6 +2248,157 @@ class OocBandJoinSource final : public PipelineSource {
   StagedRowTileBuffer pending_out_;
 };
 
+// Block-tiled, grant-accounted, OOC-safe 2-inequality IEJoin (VLDB 2015):
+//   left_col1 <op1> right_col1 AND left_expr2 <op2> right_expr2
+// (plus optional extra residual conjuncts in `predicate`).
+// Uses a 2-level hierarchical bitset over R2-sorted right block entries so
+// non-matching right rows are skipped in O(|R|/4096 + matches).
+class OocIEJoinSource final : public PipelineSource {
+ public:
+  OocIEJoinSource(OocSetOpInputStream left, OocSetOpInputStream right,
+                  slot_t left_col1, slot_t right_col1, BinaryOperation op1,
+                  Expression left_expr2, Expression right_expr2,
+                  BinaryOperation op2, Expression predicate, Schema left_schema,
+                  Schema right_schema, Schema residual_schema, JoinKind kind,
+                  size_t left_width, size_t right_width, Schema output_schema,
+                  bool has_extra_residual);
+  ~OocIEJoinSource() override;
+  OocIEJoinSource(const OocIEJoinSource&) = delete;
+  OocIEJoinSource& operator=(const OocIEJoinSource&) = delete;
+  OocIEJoinSource(OocIEJoinSource&&) = delete;
+  OocIEJoinSource& operator=(OocIEJoinSource&&) = delete;
+  Status Open(PipelineContext* ctx) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
+  [[nodiscard]] bool RequiresBufferMemoryGrant() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] std::string Describe() const override { return "IEJoin"; }
+  void DumpExplain(std::ostream& out, int indent) const override;
+
+ private:
+  struct RightEntry {
+    int64_t k1{0};
+    int64_t k2{0};
+    uint32_t r2_pos{0};
+    Row row;
+    size_t charged_bytes{0};
+  };
+  enum class Phase : uint8_t {
+    kDrainNullLeft = 0,
+    kDrainNullRight = 1,
+    kLoadRightBlock = 2,
+    kSweepLeft = 3,
+    kFlushBlockRightOuter = 4,
+    kDrainUnmatchedLeft = 5,
+    kDrainErrLeft = 6,
+    kDrainErrRightUnmatched = 7,
+    kDone = 8,
+  };
+  [[nodiscard]] StatusOr<std::optional<int64_t>> ReadKey1(const Row& r,
+                                                          slot_t col);
+  [[nodiscard]] StatusOr<std::optional<int64_t>> EvalKey2(
+      const Expression& expr, const Schema& sc, const Row& r);
+  [[nodiscard]] StatusOr<bool> PairPasses(const Row& l, const Row& r) const;
+  [[nodiscard]] Status EnsureLeftMatchedBit(uint64_t l_idx);
+  [[nodiscard]] Status EnsureRightBlockBitset(size_t n);
+  void ActivateBit(uint32_t p) noexcept;
+  [[nodiscard]] size_t FindNextSetBit(size_t from) const noexcept;
+  [[nodiscard]] size_t LowerBoundR2(int64_t l2) const noexcept;
+  void ReleaseRightBlock() noexcept;
+  [[nodiscard]] Status LoadNextRightBlock(PipelineContext* ctx);
+  [[nodiscard]] Status PullNextLeftRow(PipelineContext* ctx);
+
+  OocSetOpInputStream left_;
+  OocSetOpInputStream right_;
+  slot_t left_col1_{0};
+  slot_t right_col1_{0};
+  BinaryOperation op1_{BinaryOperation::kGreaterThanEquals};
+  Expression left_expr2_;
+  Expression right_expr2_;
+  BinaryOperation op2_{BinaryOperation::kLessThanEquals};
+  Expression predicate_;
+  std::vector<Expression> predicate_conjuncts_;
+  Schema left_schema_;
+  Schema right_schema_;
+  Schema residual_schema_;
+  JoinKind kind_{JoinKind::kInner};
+  size_t left_width_{0};
+  size_t right_width_{0};
+  Schema output_schema_;
+  bool has_extra_residual_{false};
+  bool k1_asc_{true};
+  bool k2_asc_{true};
+  bool needs_unmatched_left_{false};
+  bool right_outer_{false};
+  size_t budget_bytes_{0};
+  size_t block_budget_bytes_{0};
+  std::optional<ValueType> key1_type_;
+  std::optional<ValueType> key2_type_;
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
+  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
+  std::unique_ptr<ExternalSorter> left_sorter_;
+  std::unique_ptr<ExternalSorter> right_sorter_;
+  std::unique_ptr<OocAppendableChunkStore> left_replay_store_;
+  std::unique_ptr<OocAppendableChunkStore> null_left_store_;
+  std::unique_ptr<OocAppendableChunkStore> null_right_store_;
+  std::unique_ptr<OocAppendableChunkStore> err_left_store_;
+  std::unique_ptr<OocAppendableChunkStore> err_right_store_;
+  std::unique_ptr<OocAppendableChunkStore> right_replay_store_;
+  std::vector<RightEntry> block_r_;
+  std::vector<uint32_t> r2_order_;
+  std::vector<int64_t> r2_keys_;
+  std::vector<uint64_t> words_;
+  std::vector<uint64_t> summary_;
+  std::vector<uint64_t> right_matched_bits_;
+  size_t block_charged_bytes_{0};
+  size_t right_bits_charged_bytes_{0};
+  std::vector<uint64_t> left_matched_bits_;
+  size_t left_bits_charged_bytes_{0};
+  bool right_sorter_eof_{false};
+  bool left_sorter_eof_{false};
+  bool multi_block_{false};
+  bool has_pending_right_{false};
+  Row pending_right_row_;
+  int64_t pending_right_k1_{0};
+  int64_t pending_right_k2_{0};
+  uint64_t block_index_{0};
+  size_t off1_{0};
+  bool has_cur_left_{false};
+  Row cur_left_row_;
+  int64_t cur_left_k1_{0};
+  int64_t cur_left_k2_{0};
+  uint64_t cur_left_idx_{0};
+  bool cur_left_matched_{false};
+  size_t cur_left_matches_{0};
+  size_t cur_r2_pos_{0};
+  bool cur_checking_err_right_{false};
+  bool cur_short_circuited_{false};
+  uint64_t next_left_idx_{0};
+  size_t flush_right_idx_{0};
+  TileArena store_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView store_tile_;
+  size_t store_tile_idx_{0};
+  uint64_t store_global_idx_{0};
+  bool store_cursor_open_{false};
+  bool store_eof_{false};
+  bool err_right_cursor_open_{false};
+  bool err_right_eof_{false};
+  TileArena err_right_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView err_right_tile_;
+  size_t err_right_idx_{0};
+  bool has_cur_null_left_{false};
+  Row cur_null_left_row_;
+  RowPosition cur_null_left_pos_;
+  bool has_cur_err_left_{false};
+  Row cur_err_left_row_;
+  bool cur_err_left_matched_{false};
+  size_t cur_err_left_matches_{0};
+  uint8_t cur_err_left_src_{0};
+  Phase phase_{Phase::kDone};
+  StagedRowTileBuffer pending_out_;
+};
+
 struct OocCrossJoinContext {
   JoinKind kind{JoinKind::kInner};
   size_t left_width{0};

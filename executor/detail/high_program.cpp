@@ -2027,6 +2027,18 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
       // minimum floor on non-empty builds instead of 64 MiB * 4/16.
       return build.KnownEmpty() ? total : std::max(total, size_t{4} << 20);
     }
+    case HighOp::kBandJoin: {
+      if (n.inputs.size() != 2 || !n.Join() ||
+          n.Join()->ie_left_expr2 == nullptr) {
+        return 0;
+      }
+      // OocIEJoinSource splits OperatorBudgetBytes() across left/right
+      // ExternalSorters and the in-memory right block bitset.
+      const size_t total = SaturatingAdd(
+          floor(src, bytes(src, 32)),
+          floor(n.inputs[1].producer, bytes(n.inputs[1].producer, 32)));
+      return SaturatingMul(total, 4);
+    }
     case HighOp::kReduce: {
       const auto& spec = *n.ReduceSpec();
       const Schema& in_schema = code[src].schema;
@@ -2483,6 +2495,23 @@ Status VerifyShape(std::span<const LambOp> code, size_t index) {
       return invalid("different join key counts");
     if (n.op == HighOp::kBandJoin && n.Join()->left_keys.size() != 1)
       return invalid("band join needs one key");
+    if (n.op == HighOp::kBandJoin) {
+      const bool has_cmp2 = n.Join()->comparison2 != BinaryOperation{};
+      const bool has_l2 = n.Join()->ie_left_expr2 != nullptr;
+      const bool has_r2 = n.Join()->ie_right_expr2 != nullptr;
+      if (has_cmp2 != has_l2 || has_l2 != has_r2) {
+        return invalid("incomplete IEJoin secondary inequality");
+      }
+      if (has_cmp2) {
+        const BinaryOperation op2 = n.Join()->comparison2;
+        if (op2 != BinaryOperation::kLessThan &&
+            op2 != BinaryOperation::kLessThanEquals &&
+            op2 != BinaryOperation::kGreaterThan &&
+            op2 != BinaryOperation::kGreaterThanEquals) {
+          return invalid("IEJoin secondary comparison must be ordered");
+        }
+      }
+    }
   }
   if (n.op == HighOp::kWindow) {
     if (n.schema.ColumnCount() !=
@@ -7072,9 +7101,11 @@ void HighProgram::AnalyzeOrder() {
         // all matches (and unmatched left rows) for each left row in exact
         // left arrival order, including when the right run/cache spills.
         // RIGHT/FULL outer joins interleave or append NULL-padded left rows,
-        // breaking left order.
+        // breaking left order. IEJoin re-sorts both inputs by key1.
         const auto& join = n.Join();
-        if (!join || n.shared_cte || input.shared_cte) break;
+        if (!join || n.shared_cte || input.shared_cte ||
+            (n.op == HighOp::kBandJoin && join->ie_left_expr2 != nullptr))
+          break;
         const JoinKind kind = join->kind;
         if (kind != JoinKind::kInner && kind != JoinKind::kLeftOuter &&
             kind != JoinKind::kSemi && kind != JoinKind::kAnti) {

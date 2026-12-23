@@ -6618,12 +6618,177 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
   return alts;
 }
 
+bool IsSignedIntOrDateIeExpr(const Expr& e, const Schema& sc,
+                             const Schema& other_sc) {
+  if (!e || ContainsVolatileCall(e) || ContainsParameterSlot(e)) {
+    return false;
+  }
+  std::vector<Expr> stack{e};
+  bool saw_col = false;
+  while (!stack.empty()) {
+    const Expr cur = std::move(stack.back());
+    stack.pop_back();
+    if (!cur) {
+      return false;
+    }
+    switch (cur->Type()) {
+      case TypeTag::kColumnValue: {
+        const CN& name = AsCol(cur);
+        const int off = sc.Offset(name);
+        if (off < 0 || other_sc.Offset(name) >= 0) {
+          return false;
+        }
+        const Column& col = sc.GetColumn(static_cast<size_t>(off));
+        if (col.IsUnsigned() ||
+            (col.Type() != VT::kInt64 && col.Type() != VT::kDate)) {
+          return false;
+        }
+        saw_col = true;
+        break;
+      }
+      case TypeTag::kConstantValue: {
+        const Value& v = cur->AsConstantValue().GetValue();
+        if (!v.IsNull() &&
+            (v.IsUnsigned() || (v.type != VT::kInt64 && v.type != VT::kDate))) {
+          return false;
+        }
+        break;
+      }
+      case TypeTag::kBinaryExp: {
+        const auto& bin = cur->AsBinaryExpression();
+        if (bin.Op() != BO::kAdd && bin.Op() != BO::kSubtract &&
+            bin.Op() != BO::kMultiply) {
+          return false;
+        }
+        stack.push_back(bin.Left());
+        stack.push_back(bin.Right());
+        break;
+      }
+      default:
+        return false;
+    }
+  }
+  if (!saw_col) {
+    return false;
+  }
+  const TypeTag rt = e->ResultType(sc).GetType();
+  return rt == TypeTag::kBigInt || rt == TypeTag::kDate;
+}
+
+Alts TryIeJoinAlternative(const OptExpr& cond, const Exprs& conjs,
+                          const BP& left, const BP& right, JK kind,
+                          const RC& ctx, const Memo* memo) {
+  // Non-INNER ordered AST evaluates extra residuals on bypass pairs and before
+  // later FALSE key conjuncts, so restrict extra residuals to INNER joins.
+  if (conjs.size() < 2 || (kind != JK::kInner && conjs.size() > 2)) {
+    return {};
+  }
+  const Schema& lsc = left.plan->GetSchema();
+  const Schema& rsc = right.plan->GetSchema();
+  struct IeCand {
+    Expr lexpr;
+    Expr rexpr;
+    BO op;
+    bool bare_cols{false};
+  };
+  std::vector<IeCand> cands;
+  for (const Expr& c : conjs) {
+    if (!IsBin(c)) {
+      continue;
+    }
+    const auto& bin = c->AsBinaryExpression();
+    if (!IsBandCmp(bin.Op())) {
+      continue;
+    }
+    const Expr& a = bin.Left();
+    const Expr& b = bin.Right();
+    bool fwd = IsSignedIntOrDateIeExpr(a, lsc, rsc) &&
+               IsSignedIntOrDateIeExpr(b, rsc, lsc);
+    bool rev = !fwd && IsSignedIntOrDateIeExpr(b, lsc, rsc) &&
+               IsSignedIntOrDateIeExpr(a, rsc, lsc);
+    if (!fwd && !rev) {
+      continue;
+    }
+    Expr le = fwd ? a : b;
+    Expr re = fwd ? b : a;
+    if (le->ResultType(lsc).GetType() != re->ResultType(rsc).GetType()) {
+      continue;
+    }
+    const BO op = rev ? FlipComparison(bin.Op()) : bin.Op();
+    cands.push_back(IeCand{.lexpr = le,
+                           .rexpr = re,
+                           .op = op,
+                           .bare_cols = IsCol(le) && IsCol(re)});
+  }
+  if (cands.size() < 2) {
+    return {};
+  }
+  // Prefer a bare-column pair as primary (op1) so HighJoin::left_keys /
+  // right_keys remain single bare columns and op1 evaluation cannot throw.
+  int i1 = -1;
+  for (size_t i = 0; i < cands.size(); ++i) {
+    if (cands[i].bare_cols) {
+      i1 = static_cast<int>(i);
+      break;
+    }
+  }
+  if (i1 < 0) {
+    return {};
+  }
+  int i2 = -1;
+  for (size_t i = 0; i < cands.size(); ++i) {
+    if (static_cast<int>(i) == i1) {
+      continue;
+    }
+    if (cands[i].bare_cols || i2 < 0) {
+      i2 = static_cast<int>(i);
+      if (cands[i].bare_cols) {
+        break;
+      }
+    }
+  }
+  const IeCand& p1 = cands[static_cast<size_t>(i1)];
+  const IeCand& p2 = cands[static_cast<size_t>(i2)];
+  const CN lc1 = AsCol(p1.lexpr);
+  const CN rc1 = AsCol(p1.rexpr);
+  const double nl = std::max(0.0, left.estimated_rows);
+  const double nr = std::max(0.0, right.estimated_rows);
+  const double l_sort =
+      nl > 1.0 ? nl * std::log2(nl) * cost_model::kDefaultWeights.sort_compare
+               : 0.0;
+  const double r_sort =
+      nr > 1.0 ? nr * std::log2(nr) * cost_model::kDefaultWeights.sort_compare
+               : 0.0;
+  const double probe =
+      nl * std::max(1.0, nr > 1.0 ? std::log2(nr) : 1.0) * 0.05;
+  const size_t out = ctx.cardinality_override.has_value()
+                         ? RowEstimate(*ctx.cardinality_override)
+                         : (ctx.group_rows.has_value()
+                                ? RowEstimate(*ctx.group_rows)
+                                : EstimateJoinOutput(kind, left, right, {},
+                                                     *cond, nullptr, &ctx, memo)
+                                      .out_rows);
+  // Charge sort startup plus O(L log R + out) probe/output; tiny cross
+  // products (e.g. 1x1) still favor BatchNestedLoopJoin.
+  const double cost = nl + nr + l_sort + r_sort + probe + ToD(out);
+  Alt alt = MkAlt(make_shared<BandJoinPlan>(left.plan, Cols{lc1}, right.plan,
+                                            Cols{rc1}, kind, p1.op, p2.lexpr,
+                                            p2.rexpr, p2.op, *cond, out),
+                  cost, ToD(out));
+  alt.startup_cost = left.cost + l_sort + right.cost + r_sort;
+  alt.has_startup_cost = true;
+  return {std::move(alt)};
+}
+
 Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
                          JK kind, const RC& ctx, const Memo* memo = nullptr) {
   if (!cond || !*cond) {
     return {};
   }
   const Exprs conjs = SplitConjuncts(*cond);
+  if (conjs.size() >= 2) {
+    return TryIeJoinAlternative(cond, conjs, left, right, kind, ctx, memo);
+  }
   const Schema& lsc = left.plan->GetSchema();
   const Schema& rsc = right.plan->GetSchema();
   CN lc, rc;

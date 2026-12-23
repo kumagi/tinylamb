@@ -2100,6 +2100,1079 @@ void OocBandJoinSource::DumpExplain(std::ostream& out, int indent) const {
   DumpStreamChain(out, indent + 2, true, right_.source, right_.operators);
 }
 
+// --- 2b. OocIEJoinSource (VLDB 2015 block-tiled hierarchical-bitset IEJoin)
+// ---
+
+namespace {
+
+bool EvalOrdI64(BinaryOperation op, int64_t l, int64_t r) noexcept {
+  switch (op) {
+    case BinaryOperation::kLessThan:
+      return l < r;
+    case BinaryOperation::kLessThanEquals:
+      return l <= r;
+    case BinaryOperation::kGreaterThan:
+      return l > r;
+    case BinaryOperation::kGreaterThanEquals:
+      return l >= r;
+    default:
+      return false;
+  }
+}
+
+bool NeedsUnmatchedLeftForKind(JoinKind kind) noexcept {
+  return kind == JoinKind::kLeftOuter || kind == JoinKind::kFullOuter ||
+         kind == JoinKind::kAnti || kind == JoinKind::kSingle;
+}
+
+bool ReserveCacheBytes(OptCache* cache, size_t bytes) noexcept {
+  if (cache == nullptr || !cache->has_value() || bytes == 0) {
+    return true;
+  }
+  return (*cache)->Reserve(bytes);
+}
+
+}  // namespace
+
+OocIEJoinSource::OocIEJoinSource(OocSetOpInputStream left,
+                                 OocSetOpInputStream right, slot_t left_col1,
+                                 slot_t right_col1, BinaryOperation op1,
+                                 Expression left_expr2, Expression right_expr2,
+                                 BinaryOperation op2, Expression predicate,
+                                 Schema left_schema, Schema right_schema,
+                                 Schema residual_schema, JoinKind kind,
+                                 size_t left_width, size_t right_width,
+                                 Schema output_schema, bool has_extra_residual)
+    : left_(std::move(left)),
+      right_(std::move(right)),
+      left_col1_(left_col1),
+      right_col1_(right_col1),
+      op1_(op1),
+      left_expr2_(std::move(left_expr2)),
+      right_expr2_(std::move(right_expr2)),
+      op2_(op2),
+      predicate_(std::move(predicate)),
+      predicate_conjuncts_(SplitConjuncts(predicate_)),
+      left_schema_(std::move(left_schema)),
+      right_schema_(std::move(right_schema)),
+      residual_schema_(std::move(residual_schema)),
+      kind_(kind),
+      left_width_(left_width),
+      right_width_(right_width),
+      output_schema_(std::move(output_schema)),
+      has_extra_residual_(has_extra_residual),
+      k1_asc_(op1_ == BinaryOperation::kGreaterThan ||
+              op1_ == BinaryOperation::kGreaterThanEquals),
+      k2_asc_(op2_ == BinaryOperation::kLessThan ||
+              op2_ == BinaryOperation::kLessThanEquals),
+      needs_unmatched_left_(NeedsUnmatchedLeftForKind(kind_)),
+      right_outer_(IsRightOuter(kind_)) {}
+
+OocIEJoinSource::~OocIEJoinSource() {
+  ReleaseRightBlock();
+  ReleaseBitsetBudget(&left_matched_bits_, &left_bits_charged_bytes_,
+                      &grant_cache_);
+  left_sorter_.reset();
+  right_sorter_.reset();
+  left_replay_store_.reset();
+  null_left_store_.reset();
+  null_right_store_.reset();
+  err_left_store_.reset();
+  err_right_store_.reset();
+  right_replay_store_.reset();
+  ReleaseCache(grant_cache_, true);
+  consumer_guard_.reset();
+}
+
+StatusOr<std::optional<int64_t>> OocIEJoinSource::ReadKey1(const Row& r,
+                                                           slot_t col) {
+  if (col >= r.Count()) {
+    return Corrupt("IEJoin primary key column is outside the row");
+  }
+  const Value& v = r[col];
+  if (v.IsNull()) {
+    return std::optional<int64_t>{};
+  }
+  if ((v.type != ValueType::kInt64 && v.type != ValueType::kDate) ||
+      v.IsUnsigned()) {
+    return InvalidArg("IEJoin supports only signed INT64 and DATE keys");
+  }
+  if (key1_type_.has_value() && *key1_type_ != v.type) {
+    return InvalidArg("IEJoin primary key columns must have the same type");
+  }
+  key1_type_ = v.type;
+  return v.value.int_value;
+}
+
+StatusOr<std::optional<int64_t>> OocIEJoinSource::EvalKey2(
+    const Expression& expr, const Schema& sc, const Row& r) {
+  ASSIGN_OR_RETURN(Value, v, expr->TryEvaluate(r, sc));
+  if (v.IsNull()) {
+    return std::optional<int64_t>{};
+  }
+  if ((v.type != ValueType::kInt64 && v.type != ValueType::kDate) ||
+      v.IsUnsigned()) {
+    return InvalidArg("IEJoin secondary key supports only signed INT64/DATE");
+  }
+  if (key2_type_.has_value() && *key2_type_ != v.type) {
+    return InvalidArg("IEJoin secondary key operands must have the same type");
+  }
+  key2_type_ = v.type;
+  return v.value.int_value;
+}
+
+StatusOr<bool> OocIEJoinSource::PairPasses(const Row& l, const Row& r) const {
+  return EvalJoinPair(kind_, predicate_, predicate_conjuncts_, residual_schema_,
+                      l, r);
+}
+
+Status OocIEJoinSource::EnsureLeftMatchedBit(uint64_t l_idx) {
+  const uint64_t need_words = (l_idx / 64) + 1;
+  if (need_words <= left_matched_bits_.size()) {
+    return Status::kSuccess;
+  }
+  const size_t new_words =
+      std::max<size_t>(static_cast<size_t>(need_words),
+                       std::max<size_t>(8, left_matched_bits_.size() * 2));
+  const size_t new_bytes = new_words * sizeof(uint64_t);
+  const size_t delta = new_bytes > left_bits_charged_bytes_
+                           ? new_bytes - left_bits_charged_bytes_
+                           : 0;
+  if (!ReserveCacheBytes(&grant_cache_, delta)) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "IEJoin left-matched bitmap exceeds grant");
+  }
+  left_bits_charged_bytes_ += delta;
+  return RunAllocSafeWithRollback(
+      [&]() {
+        left_matched_bits_.resize(new_words, 0);
+        return Status::kSuccess;
+      },
+      [&]() {
+        ReleaseBitsetBudget(&left_matched_bits_, &left_bits_charged_bytes_,
+                            &grant_cache_);
+      },
+      "IEJoin left-matched bitmap allocation failed");
+}
+
+Status OocIEJoinSource::EnsureRightBlockBitset(size_t n) {
+  const size_t n_words = n == 0 ? 0 : ((n - 1) / 64) + 1;
+  const size_t n_sum = n_words == 0 ? 0 : ((n_words - 1) / 64) + 1;
+  const size_t bytes = n * (sizeof(uint32_t) + sizeof(int64_t)) +
+                       (n_words + n_sum) * sizeof(uint64_t);
+  if (!ReserveCacheBytes(&grant_cache_, bytes)) {
+    return StatusError(StatusCode::kMemoryLimitExceeded,
+                       "IEJoin right-block index exceeds grant");
+  }
+  block_charged_bytes_ += bytes;
+  return RunAllocSafeWithRollback(
+      [&]() {
+        r2_order_.resize(n);
+        r2_keys_.resize(n);
+        words_.assign(n_words, 0);
+        summary_.assign(n_sum, 0);
+        return Status::kSuccess;
+      },
+      [&]() {
+        FreeVec(r2_order_);
+        FreeVec(r2_keys_);
+        FreeVec(words_);
+        FreeVec(summary_);
+        ReleaseCacheBytes(grant_cache_, block_charged_bytes_);
+      },
+      "IEJoin right-block index allocation failed");
+}
+
+void OocIEJoinSource::ActivateBit(uint32_t p) noexcept {
+  const size_t w = static_cast<size_t>(p) >> 6;
+  words_[w] |= (uint64_t{1} << (p & 63U));
+  summary_[w >> 6] |= (uint64_t{1} << (w & 63U));
+}
+
+size_t OocIEJoinSource::FindNextSetBit(size_t from) const noexcept {
+  if (from >= block_r_.size()) {
+    return block_r_.size();
+  }
+  size_t w = from >> 6;
+  const uint64_t first_mask = ~uint64_t{0} << (from & 63U);
+  size_t sw = w >> 6;
+  while (sw < summary_.size()) {
+    uint64_t s = summary_[sw] & (~uint64_t{0} << (w & 63U));
+    while (s != 0) {
+      const auto wb = static_cast<size_t>(std::countr_zero(s));
+      const size_t cw = (sw << 6) + wb;
+      const uint64_t word =
+          words_[cw] & (cw == (from >> 6) ? first_mask : ~uint64_t{0});
+      if (word != 0) {
+        return (cw << 6) + static_cast<size_t>(std::countr_zero(word));
+      }
+      s &= (s - 1);
+    }
+    ++sw;
+    w = sw << 6;
+  }
+  return block_r_.size();
+}
+
+size_t OocIEJoinSource::LowerBoundR2(int64_t l2) const noexcept {
+  if (k2_asc_) {
+    const auto it =
+        op2_ == BinaryOperation::kLessThan
+            ? std::upper_bound(r2_keys_.begin(), r2_keys_.end(), l2)
+            : std::lower_bound(r2_keys_.begin(), r2_keys_.end(), l2);
+    return static_cast<size_t>(it - r2_keys_.begin());
+  }
+  const auto it = op2_ == BinaryOperation::kGreaterThan
+                      ? std::upper_bound(r2_keys_.begin(), r2_keys_.end(), l2,
+                                         std::greater<int64_t>{})
+                      : std::lower_bound(r2_keys_.begin(), r2_keys_.end(), l2,
+                                         std::greater<int64_t>{});
+  return static_cast<size_t>(it - r2_keys_.begin());
+}
+
+void OocIEJoinSource::ReleaseRightBlock() noexcept {
+  FreeVec(block_r_);
+  FreeVec(r2_order_);
+  FreeVec(r2_keys_);
+  FreeVec(words_);
+  FreeVec(summary_);
+  ReleaseCacheBytes(grant_cache_, block_charged_bytes_);
+  ReleaseBitsetBudget(&right_matched_bits_, &right_bits_charged_bytes_,
+                      &grant_cache_);
+  off1_ = 0;
+  flush_right_idx_ = 0;
+}
+
+Status OocIEJoinSource::Open(PipelineContext* ctx) {
+  ReleaseRightBlock();
+  ReleaseBitsetBudget(&left_matched_bits_, &left_bits_charged_bytes_,
+                      &grant_cache_);
+  left_sorter_.reset();
+  right_sorter_.reset();
+  left_replay_store_.reset();
+  null_left_store_.reset();
+  null_right_store_.reset();
+  err_left_store_.reset();
+  err_right_store_.reset();
+  right_replay_store_.reset();
+  pending_out_.Release();
+  ResetWireTile(ctx, store_arena_, store_tile_, /*release=*/true);
+  ResetWireTile(ctx, err_right_arena_, err_right_tile_, /*release=*/true);
+  cur_left_row_ = Row();
+  cur_null_left_row_ = Row();
+  cur_null_left_pos_ = RowPosition{};
+  cur_err_left_row_ = Row();
+  pending_right_row_ = Row();
+  key1_type_.reset();
+  key2_type_.reset();
+  right_sorter_eof_ = left_sorter_eof_ = multi_block_ = has_pending_right_ =
+      has_cur_left_ = cur_left_matched_ = cur_checking_err_right_ =
+          cur_short_circuited_ = store_cursor_open_ = store_eof_ =
+              err_right_cursor_open_ = err_right_eof_ = has_cur_null_left_ =
+                  has_cur_err_left_ = cur_err_left_matched_ = false;
+  block_index_ = cur_left_idx_ = next_left_idx_ = store_global_idx_ = 0;
+  off1_ = cur_left_matches_ = cur_r2_pos_ = flush_right_idx_ = store_tile_idx_ =
+      err_right_idx_ = cur_err_left_matches_ = 0;
+  cur_err_left_src_ = 0;
+  phase_ = Phase::kDone;
+
+  budget_bytes_ = JoinBudget(ctx);
+  const size_t sort_budget = std::max<size_t>(4096, budget_bytes_ / 4);
+  block_budget_bytes_ = AlwaysSpill() ? size_t{256} : sort_budget;
+  ResetGrantCache(ctx, consumer_guard_, grant_cache_,
+                  ComputeOocGrantRefillBytes(budget_bytes_));
+  const bool force_spill = AlwaysSpill();
+  auto make_sorter = [&](slot_t col) {
+    return std::make_unique<ExternalSorter>(ExternalSorter::Options{
+        .spill_store = &ctx->spill_store,
+        .memory_budget_bytes = sort_budget,
+        .grant = &ctx->grant,
+        .keys = {OocSortKey{
+            .column_index = col, .ascending = k1_asc_, .nulls_first = true}},
+        .limit = std::nullopt,
+        .force_spill = force_spill,
+        .register_consumer_guard = false});
+  };
+  right_sorter_ = make_sorter(right_col1_);
+  left_sorter_ = make_sorter(left_col1_);
+
+  // 1. Drain right input, routing NULLs to null_right_store_ and secondary
+  //    expression errors to err_right_store_ (for lazy short-circuit eval).
+  RETURN_IF_FAIL(OpenStream(ctx, right_));
+  TileArena pull_arena = MakePipelineWireArena();
+  TileView tile;
+  bool r_eof = false;
+  size_t iter = 0;
+  while (!r_eof) {
+    RETURN_IF_FAIL(PollCancel(ctx, iter, 1023U));
+    ResetWireTile(ctx, pull_arena, tile);
+    ASSIGN_OR_RETURN(
+        bool, got,
+        PullStreamTile(ctx, right_.source.get(), right_.operators, pull_arena,
+                       &tile, kDefaultVectorSize, &r_eof));
+    if (!got || tile.Empty()) {
+      break;
+    }
+    for (uint32_t i = 0; i < tile.Size(); ++i) {
+      Row r = tile.RowAt(i);
+      const RowPosition pos = tile.PositionAt(i);
+      ASSIGN_OR_RETURN(std::optional<int64_t>, k1, ReadKey1(r, right_col1_));
+      // Evaluate secondary expression before NULL-k1 routing: in 3VL AND,
+      // UNKNOWN does not short-circuit errors on the other conjunct.
+      StatusOr<std::optional<int64_t>> k2 =
+          EvalKey2(right_expr2_, right_schema_, r);
+      if (!k2.HasValue()) {
+        if (!err_right_store_) {
+          err_right_store_ = MakeAppendStore(ctx, sort_budget, false);
+        }
+        RETURN_IF_FAIL(err_right_store_->AppendRow(r, pos, std::nullopt));
+        continue;
+      }
+      if (!k1.has_value() || !k2.Value().has_value()) {
+        // Keep bypass rows during Open so any later err_left_store_ row can
+        // pair against them; dropped right after left drain if unused.
+        if (!null_right_store_) {
+          null_right_store_ = MakeAppendStore(ctx, sort_budget, false);
+        }
+        RETURN_IF_FAIL(null_right_store_->AppendRow(r, pos, std::nullopt));
+        continue;
+      }
+      RETURN_IF_FAIL(right_sorter_->AddRow(std::move(r)));
+    }
+  }
+  if (null_right_store_) {
+    RETURN_IF_FAIL(null_right_store_->SealActiveWriter());
+  }
+  if (err_right_store_) {
+    RETURN_IF_FAIL(err_right_store_->SealActiveWriter());
+  }
+  RETURN_IF_FAIL(right_sorter_->Finish());
+  const bool right_has_err = err_right_store_ && !err_right_store_->Empty();
+  const bool right_empty = right_sorter_->TotalRows() == 0 && !right_has_err;
+  const bool right_has_any_row =
+      !right_empty || (null_right_store_ && !null_right_store_->Empty());
+
+  // 2. Drain left input. When right has no rows at all and we only need
+  //    unmatched left rows (LEFT/FULL/ANTI/SINGLE), skip sorting left.
+  if (right_has_any_row || needs_unmatched_left_) {
+    RETURN_IF_FAIL(OpenStream(ctx, left_));
+    bool l_eof = false;
+    while (!l_eof) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter, 1023U));
+      ResetWireTile(ctx, pull_arena, tile);
+      ASSIGN_OR_RETURN(
+          bool, got,
+          PullStreamTile(ctx, left_.source.get(), left_.operators, pull_arena,
+                         &tile, kDefaultVectorSize, &l_eof));
+      if (!got || tile.Empty()) {
+        break;
+      }
+      for (uint32_t i = 0; i < tile.Size(); ++i) {
+        Row l = tile.RowAt(i);
+        const RowPosition pos = tile.PositionAt(i);
+        ASSIGN_OR_RETURN(std::optional<int64_t>, k1, ReadKey1(l, left_col1_));
+        if (!right_has_any_row) {
+          if (needs_unmatched_left_) {
+            if (!null_left_store_) {
+              null_left_store_ = MakeAppendStore(ctx, sort_budget, false);
+            }
+            RETURN_IF_FAIL(null_left_store_->AppendRow(l, pos, std::nullopt));
+          }
+          continue;
+        }
+        // Evaluate secondary expression before NULL-k1 routing: UNKNOWN op1
+        // does not short-circuit errors on op2 for non-INNER joins.
+        StatusOr<std::optional<int64_t>> k2 =
+            EvalKey2(left_expr2_, left_schema_, l);
+        if (!k2.HasValue()) {
+          if (!err_left_store_) {
+            err_left_store_ = MakeAppendStore(ctx, sort_budget, false);
+          }
+          RETURN_IF_FAIL(err_left_store_->AppendRow(l, pos, std::nullopt));
+          continue;
+        }
+        if (right_empty || !k1.has_value() || !k2.Value().has_value()) {
+          if (needs_unmatched_left_ || right_has_err) {
+            if (!null_left_store_) {
+              null_left_store_ = MakeAppendStore(ctx, sort_budget, false);
+            }
+            RETURN_IF_FAIL(null_left_store_->AppendRow(l, pos, std::nullopt));
+          }
+          continue;
+        }
+        RETURN_IF_FAIL(left_sorter_->AddRow(std::move(l)));
+      }
+    }
+    if (null_left_store_) {
+      RETURN_IF_FAIL(null_left_store_->SealActiveWriter());
+    }
+    if (err_left_store_) {
+      RETURN_IF_FAIL(err_left_store_->SealActiveWriter());
+      right_replay_store_ = MakeAppendStore(ctx, sort_budget, false);
+    }
+    if (!right_empty) {
+      RETURN_IF_FAIL(left_sorter_->Finish());
+    }
+  }
+  const bool left_has_err = err_left_store_ && !err_left_store_->Empty();
+  if (!left_has_err && !right_outer_) {
+    null_right_store_.reset();
+  }
+  ResetWireTile(ctx, pull_arena, tile, /*release=*/true);
+
+  if (null_left_store_ && !null_left_store_->Empty()) {
+    phase_ = Phase::kDrainNullLeft;
+  } else if (right_outer_ && null_right_store_ && !null_right_store_->Empty()) {
+    phase_ = Phase::kDrainNullRight;
+  } else if (!right_empty) {
+    phase_ = Phase::kLoadRightBlock;
+  } else if (left_has_err) {
+    phase_ = Phase::kDrainErrLeft;
+  } else if (right_outer_ && right_has_err) {
+    phase_ = Phase::kDrainErrRightUnmatched;
+  } else {
+    phase_ = Phase::kDone;
+  }
+  return Status::kSuccess;
+}
+
+Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
+  ReleaseRightBlock();
+  if (right_sorter_eof_ && !has_pending_right_) {
+    return Status::kSuccess;
+  }
+  size_t iter = 0;
+  size_t used_bytes = 0;
+  auto push_entry = [&](Row r, int64_t k1, int64_t k2) -> Status {
+    const size_t row_bytes = EstimateRowMemoryBytes(r);
+    if (block_r_.size() == block_r_.capacity()) {
+      const size_t old_cap = block_r_.capacity();
+      const size_t new_cap = std::max<size_t>(
+          16, old_cap > SIZE_MAX / 2 ? old_cap + 1 : old_cap * 2);
+      if (new_cap < old_cap ||
+          new_cap - old_cap > SIZE_MAX / sizeof(RightEntry)) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "IEJoin right block capacity overflow");
+      }
+      const size_t cap_delta = (new_cap - old_cap) * sizeof(RightEntry);
+      if (!ReserveCacheBytes(&grant_cache_, cap_delta)) {
+        return StatusError(StatusCode::kMemoryLimitExceeded,
+                           "IEJoin right block exceeds grant");
+      }
+      block_charged_bytes_ += cap_delta;
+      RETURN_IF_FAIL(RunAllocSafeWithRollback(
+          [&]() {
+            block_r_.reserve(new_cap);
+            return Status::kSuccess;
+          },
+          [&]() {
+            size_t release_delta = cap_delta;
+            ReleaseCacheBytes(grant_cache_, release_delta);
+            block_charged_bytes_ -= cap_delta;
+          },
+          "IEJoin right block allocation failed"));
+    }
+    if (!ReserveCacheBytes(&grant_cache_, row_bytes)) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "IEJoin right block exceeds grant");
+    }
+    block_charged_bytes_ += row_bytes;
+    used_bytes += row_bytes + sizeof(RightEntry);
+    if (right_replay_store_) {
+      RETURN_IF_FAIL(right_replay_store_->AppendRow(r, RowPosition{}, k1));
+    }
+    block_r_.push_back(RightEntry{.k1 = k1,
+                                  .k2 = k2,
+                                  .r2_pos = 0,
+                                  .row = std::move(r),
+                                  .charged_bytes = row_bytes});
+    return Status::kSuccess;
+  };
+  if (has_pending_right_) {
+    has_pending_right_ = false;
+    RETURN_IF_FAIL(push_entry(std::move(pending_right_row_), pending_right_k1_,
+                              pending_right_k2_));
+  }
+  while (!right_sorter_eof_) {
+    RETURN_IF_FAIL(PollCancel(ctx, iter, 1023U));
+    Row r;
+    ASSIGN_OR_RETURN(bool, got, right_sorter_->NextRow(&r));
+    if (!got) {
+      right_sorter_eof_ = true;
+      break;
+    }
+    ASSIGN_OR_RETURN(std::optional<int64_t>, k1, ReadKey1(r, right_col1_));
+    ASSIGN_OR_RETURN(std::optional<int64_t>, k2,
+                     EvalKey2(right_expr2_, right_schema_, r));
+    if (!k1.has_value() || !k2.has_value()) {
+      continue;
+    }
+    const size_t est = EstimateRowMemoryBytes(r) + sizeof(RightEntry);
+    if (!block_r_.empty() && used_bytes + est > block_budget_bytes_) {
+      pending_right_row_ = std::move(r);
+      pending_right_k1_ = *k1;
+      pending_right_k2_ = *k2;
+      has_pending_right_ = true;
+      break;
+    }
+    RETURN_IF_FAIL(push_entry(std::move(r), *k1, *k2));
+  }
+  if (block_index_ == 0) {
+    multi_block_ = !right_sorter_eof_ || has_pending_right_;
+    if (multi_block_ && left_sorter_->TotalRows() > 0) {
+      left_replay_store_ = MakeAppendStore(
+          ctx, std::max<size_t>(4096, budget_bytes_ / 4), false);
+    }
+  }
+  if (right_replay_store_ && right_sorter_eof_ && !has_pending_right_) {
+    RETURN_IF_FAIL(right_replay_store_->SealActiveWriter());
+  }
+  if (!block_r_.empty()) {
+    const size_t n = block_r_.size();
+    RETURN_IF_FAIL(EnsureRightBlockBitset(n));
+    for (size_t i = 0; i < n; ++i) {
+      r2_order_[i] = static_cast<uint32_t>(i);
+    }
+    std::sort(r2_order_.begin(), r2_order_.end(), [&](uint32_t a, uint32_t b) {
+      if (block_r_[a].k2 != block_r_[b].k2) {
+        return k2_asc_ ? (block_r_[a].k2 < block_r_[b].k2)
+                       : (block_r_[a].k2 > block_r_[b].k2);
+      }
+      return a < b;
+    });
+    for (size_t p = 0; p < n; ++p) {
+      const uint32_t ri = r2_order_[p];
+      block_r_[ri].r2_pos = static_cast<uint32_t>(p);
+      r2_keys_[p] = block_r_[ri].k2;
+    }
+    if (right_outer_) {
+      RETURN_IF_FAIL(ReserveAndAllocBitset(
+          n, &right_matched_bits_, &right_bits_charged_bytes_, &grant_cache_,
+          "IEJoin right-matched bitmap exceeds grant"));
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status OocIEJoinSource::PullNextLeftRow(PipelineContext* ctx) {
+  while (true) {
+    Row l;
+    if (block_index_ == 0) {
+      if (left_sorter_eof_) {
+        has_cur_left_ = false;
+        return Status::kSuccess;
+      }
+      ASSIGN_OR_RETURN(bool, got, left_sorter_->NextRow(&l));
+      if (!got) {
+        left_sorter_eof_ = true;
+        if (left_replay_store_) {
+          RETURN_IF_FAIL(left_replay_store_->SealActiveWriter());
+        }
+        has_cur_left_ = false;
+        return Status::kSuccess;
+      }
+      ASSIGN_OR_RETURN(std::optional<int64_t>, k1, ReadKey1(l, left_col1_));
+      if (left_replay_store_) {
+        RETURN_IF_FAIL(left_replay_store_->AppendRow(l, RowPosition{}, k1));
+      }
+      ASSIGN_OR_RETURN(std::optional<int64_t>, k2,
+                       EvalKey2(left_expr2_, left_schema_, l));
+      if (!k1.has_value() || !k2.has_value()) {
+        ++next_left_idx_;
+        continue;
+      }
+      cur_left_row_ = std::move(l);
+      cur_left_k1_ = *k1;
+      cur_left_k2_ = *k2;
+    } else {
+      if (!left_replay_store_ || store_eof_) {
+        has_cur_left_ = false;
+        return Status::kSuccess;
+      }
+      if (store_tile_idx_ >= store_tile_.Size()) {
+        ResetWireTile(ctx, store_arena_, store_tile_);
+        store_tile_idx_ = 0;
+        uint64_t start_gidx = 0;
+        ASSIGN_OR_RETURN(bool, got,
+                         left_replay_store_->NextTile(
+                             store_arena_, &store_tile_, &start_gidx));
+        if (!got || store_tile_.Empty()) {
+          store_eof_ = true;
+          has_cur_left_ = false;
+          return Status::kSuccess;
+        }
+      }
+      l = store_tile_.RowAt(static_cast<uint32_t>(store_tile_idx_++));
+      ASSIGN_OR_RETURN(std::optional<int64_t>, k1, ReadKey1(l, left_col1_));
+      ASSIGN_OR_RETURN(std::optional<int64_t>, k2,
+                       EvalKey2(left_expr2_, left_schema_, l));
+      if (!k1.has_value() || !k2.has_value()) {
+        ++next_left_idx_;
+        continue;
+      }
+      cur_left_row_ = std::move(l);
+      cur_left_k1_ = *k1;
+      cur_left_k2_ = *k2;
+    }
+    cur_left_idx_ = next_left_idx_++;
+    cur_left_matched_ = false;
+    cur_left_matches_ = 0;
+    cur_short_circuited_ = false;
+    cur_checking_err_right_ = false;
+    err_right_cursor_open_ = false;
+    err_right_eof_ = false;
+    while (off1_ < block_r_.size() &&
+           EvalOrdI64(op1_, cur_left_k1_, block_r_[off1_].k1)) {
+      ActivateBit(block_r_[off1_].r2_pos);
+      ++off1_;
+    }
+    cur_r2_pos_ = block_r_.empty() ? 0 : LowerBoundR2(cur_left_k2_);
+    has_cur_left_ = true;
+    return Status::kSuccess;
+  }
+}
+
+StatusOr<bool> OocIEJoinSource::NextTile(PipelineContext* ctx, TileArena& arena,
+                                         TileView* out, size_t max_rows) {
+  out->Reset();
+  if (max_rows == 0) {
+    return false;
+  }
+  OutTileBuilder out_b(pending_out_, arena, output_schema_, max_rows);
+  if (!out_b.Empty()) {
+    return out_b.Finish(out);
+  }
+  RETURN_IF_FAIL(out_b.Reserve());
+  const bool has_err_left = err_left_store_ && !err_left_store_->Empty();
+  const bool has_err_right = err_right_store_ && !err_right_store_->Empty();
+  auto next_after_err_left = [&]() {
+    ResetWireTile(ctx, store_arena_, store_tile_, /*release=*/true);
+    ResetWireTile(ctx, err_right_arena_, err_right_tile_, /*release=*/true);
+    store_cursor_open_ = store_eof_ = false;
+    err_right_cursor_open_ = err_right_eof_ = false;
+    phase_ = (right_outer_ && has_err_right) ? Phase::kDrainErrRightUnmatched
+                                             : Phase::kDone;
+  };
+  auto finish_after_null_left = [&]() {
+    ResetWireTile(ctx, store_arena_, store_tile_, /*release=*/true);
+    ResetWireTile(ctx, err_right_arena_, err_right_tile_, /*release=*/true);
+    store_cursor_open_ = store_eof_ = false;
+    err_right_cursor_open_ = err_right_eof_ = false;
+    if (right_outer_ && null_right_store_ && !null_right_store_->Empty()) {
+      phase_ = Phase::kDrainNullRight;
+    } else if (right_sorter_->TotalRows() > 0 || has_err_right) {
+      phase_ = Phase::kLoadRightBlock;
+    } else if (has_err_left) {
+      has_cur_err_left_ = false;
+      phase_ = Phase::kDrainErrLeft;
+    } else if (right_outer_ && has_err_right) {
+      phase_ = Phase::kDrainErrRightUnmatched;
+    } else {
+      phase_ = Phase::kDone;
+    }
+  };
+  auto finish_after_null_right = [&]() {
+    ResetWireTile(ctx, store_arena_, store_tile_, /*release=*/true);
+    store_cursor_open_ = store_eof_ = false;
+    if (right_sorter_->TotalRows() > 0 || has_err_right) {
+      phase_ = Phase::kLoadRightBlock;
+    } else if (has_err_left) {
+      has_cur_err_left_ = false;
+      phase_ = Phase::kDrainErrLeft;
+    } else if (right_outer_ && has_err_right) {
+      phase_ = Phase::kDrainErrRightUnmatched;
+    } else {
+      phase_ = Phase::kDone;
+    }
+  };
+  auto finish_block = [&]() {
+    ReleaseRightBlock();
+    ++block_index_;
+    if (!right_sorter_eof_ || has_pending_right_) {
+      phase_ = Phase::kLoadRightBlock;
+    } else if (multi_block_ && needs_unmatched_left_ && left_replay_store_ &&
+               !left_replay_store_->Empty()) {
+      store_cursor_open_ = store_eof_ = false;
+      store_global_idx_ = 0;
+      phase_ = Phase::kDrainUnmatchedLeft;
+    } else if (has_err_left) {
+      store_cursor_open_ = store_eof_ = false;
+      has_cur_err_left_ = false;
+      phase_ = Phase::kDrainErrLeft;
+    } else if (right_outer_ && has_err_right) {
+      store_cursor_open_ = store_eof_ = false;
+      phase_ = Phase::kDrainErrRightUnmatched;
+    } else {
+      phase_ = Phase::kDone;
+    }
+  };
+  auto drain_store_row = [&](OocAppendableChunkStore& store, Row* row_out,
+                             RowPosition* pos_out) -> StatusOr<bool> {
+    if (!store_cursor_open_) {
+      RETURN_IF_FAIL(store.ResetCursor());
+      ResetWireTile(ctx, store_arena_, store_tile_);
+      store_tile_idx_ = 0;
+      store_eof_ = false;
+      store_cursor_open_ = true;
+    }
+    if (store_eof_) {
+      return false;
+    }
+    if (store_tile_idx_ >= store_tile_.Size()) {
+      ResetWireTile(ctx, store_arena_, store_tile_);
+      store_tile_idx_ = 0;
+      uint64_t gidx = 0;
+      ASSIGN_OR_RETURN(bool, got,
+                       store.NextTile(store_arena_, &store_tile_, &gidx));
+      if (!got || store_tile_.Empty()) {
+        store_eof_ = true;
+        return false;
+      }
+    }
+    const auto idx = static_cast<uint32_t>(store_tile_idx_++);
+    *row_out = store_tile_.RowAt(idx);
+    *pos_out = store_tile_.PositionAt(idx);
+    return true;
+  };
+  auto drain_err_right_row = [&](Row* row_out) -> StatusOr<bool> {
+    if (!err_right_store_ || err_right_store_->Empty()) {
+      return false;
+    }
+    if (!err_right_cursor_open_) {
+      RETURN_IF_FAIL(err_right_store_->ResetCursor());
+      ResetWireTile(ctx, err_right_arena_, err_right_tile_);
+      err_right_idx_ = 0;
+      err_right_eof_ = false;
+      err_right_cursor_open_ = true;
+    }
+    if (err_right_eof_) {
+      return false;
+    }
+    if (err_right_idx_ >= err_right_tile_.Size()) {
+      ResetWireTile(ctx, err_right_arena_, err_right_tile_);
+      err_right_idx_ = 0;
+      uint64_t gidx = 0;
+      ASSIGN_OR_RETURN(bool, got,
+                       err_right_store_->NextTile(err_right_arena_,
+                                                  &err_right_tile_, &gidx));
+      if (!got || err_right_tile_.Empty()) {
+        err_right_eof_ = true;
+        return false;
+      }
+    }
+    *row_out = err_right_tile_.RowAt(static_cast<uint32_t>(err_right_idx_++));
+    return true;
+  };
+
+  size_t iter = 0;
+  while (out_b.Size() < out_b.Cap() && phase_ != Phase::kDone) {
+    RETURN_IF_FAIL(PollCancel(ctx, iter, 1023U));
+    if (phase_ == Phase::kDrainNullLeft) {
+      if (!has_cur_null_left_) {
+        ASSIGN_OR_RETURN(bool, got,
+                         drain_store_row(*null_left_store_, &cur_null_left_row_,
+                                         &cur_null_left_pos_));
+        if (!got) {
+          finish_after_null_left();
+          continue;
+        }
+        has_cur_null_left_ = true;
+        err_right_cursor_open_ = false;
+        err_right_eof_ = false;
+      }
+      if (has_err_right) {
+        Row er;
+        ASSIGN_OR_RETURN(bool, got, drain_err_right_row(&er));
+        if (got) {
+          // Matches EvalJoinPair (INNER tolerates NULL; non-INNER uses AST).
+          ASSIGN_OR_RETURN(bool, pass, PairPasses(cur_null_left_row_, er));
+          (void)pass;
+          continue;
+        }
+      }
+      if (needs_unmatched_left_) {
+        RETURN_IF_FAIL(EmitUnmatchedLeft(kind_, &out_b, cur_null_left_row_,
+                                         cur_null_left_pos_, right_width_,
+                                         cur_null_left_pos_));
+      }
+      has_cur_null_left_ = false;
+      continue;
+    }
+    if (phase_ == Phase::kDrainNullRight) {
+      Row r;
+      RowPosition pos;
+      ASSIGN_OR_RETURN(bool, got,
+                       drain_store_row(*null_right_store_, &r, &pos));
+      if (!got) {
+        finish_after_null_right();
+        continue;
+      }
+      RETURN_IF_FAIL(
+          out_b.AppendNullPadded(r, left_width_, /*null_on_left=*/true, pos));
+      continue;
+    }
+    if (phase_ == Phase::kLoadRightBlock) {
+      RETURN_IF_FAIL(LoadNextRightBlock(ctx));
+      if (block_r_.empty() && (block_index_ > 0 || !err_right_store_ ||
+                               err_right_store_->Empty())) {
+        finish_block();
+        continue;
+      }
+      next_left_idx_ = 0;
+      has_cur_left_ = false;
+      if (block_index_ > 0 && left_replay_store_) {
+        RETURN_IF_FAIL(left_replay_store_->ResetCursor());
+        ResetWireTile(ctx, store_arena_, store_tile_);
+        store_tile_idx_ = 0;
+        store_eof_ = false;
+      }
+      phase_ = Phase::kSweepLeft;
+      continue;
+    }
+    if (phase_ == Phase::kSweepLeft) {
+      if (!has_cur_left_) {
+        RETURN_IF_FAIL(PullNextLeftRow(ctx));
+        if (!has_cur_left_) {
+          if (right_outer_ && !block_r_.empty()) {
+            flush_right_idx_ = 0;
+            phase_ = Phase::kFlushBlockRightOuter;
+          } else {
+            finish_block();
+          }
+          continue;
+        }
+        if (multi_block_ &&
+            (kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti) &&
+            cur_left_idx_ / 64 < left_matched_bits_.size() &&
+            GetBit(left_matched_bits_, cur_left_idx_)) {
+          has_cur_left_ = false;
+          continue;
+        }
+      }
+      if (!cur_short_circuited_ && !cur_checking_err_right_) {
+        const size_t p = FindNextSetBit(cur_r2_pos_);
+        if (p < block_r_.size()) {
+          cur_r2_pos_ = p + 1;
+          const uint32_t ri = r2_order_[p];
+          const Row& rr = block_r_[ri].row;
+          if (has_extra_residual_) {
+            ASSIGN_OR_RETURN(bool, pass, PairPasses(cur_left_row_, rr));
+            if (!pass) {
+              continue;
+            }
+          }
+          if (right_outer_) {
+            SetBit(&right_matched_bits_, ri);
+          }
+          if (multi_block_ && needs_unmatched_left_) {
+            if (kind_ == JoinKind::kSingle &&
+                cur_left_idx_ / 64 < left_matched_bits_.size() &&
+                GetBit(left_matched_bits_, cur_left_idx_)) {
+              return InvalidArg("IEJoin single join matched more than once");
+            }
+            RETURN_IF_FAIL(EnsureLeftMatchedBit(cur_left_idx_));
+            SetBit(&left_matched_bits_, cur_left_idx_);
+          } else if (multi_block_ &&
+                     (kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti)) {
+            RETURN_IF_FAIL(EnsureLeftMatchedBit(cur_left_idx_));
+            SetBit(&left_matched_bits_, cur_left_idx_);
+          }
+          ASSIGN_OR_RETURN(
+              bool, sc,
+              EmitMatchedPair(kind_, &out_b, cur_left_row_, RowPosition{}, rr,
+                              &cur_left_matched_, &cur_left_matches_,
+                              "IEJoin single join matched more than once"));
+          if (sc) {
+            cur_short_circuited_ = true;
+          }
+          continue;
+        }
+        cur_checking_err_right_ = true;
+      }
+      if (!cur_short_circuited_ && cur_checking_err_right_ &&
+          block_index_ == 0 && has_err_right) {
+        Row er;
+        ASSIGN_OR_RETURN(bool, got, drain_err_right_row(&er));
+        if (got) {
+          ASSIGN_OR_RETURN(bool, pass, PairPasses(cur_left_row_, er));
+          if (!pass) {
+            continue;
+          }
+          if (multi_block_ && needs_unmatched_left_) {
+            if (kind_ == JoinKind::kSingle &&
+                cur_left_idx_ / 64 < left_matched_bits_.size() &&
+                GetBit(left_matched_bits_, cur_left_idx_)) {
+              return InvalidArg("IEJoin single join matched more than once");
+            }
+            RETURN_IF_FAIL(EnsureLeftMatchedBit(cur_left_idx_));
+            SetBit(&left_matched_bits_, cur_left_idx_);
+          }
+          ASSIGN_OR_RETURN(
+              bool, sc,
+              EmitMatchedPair(kind_, &out_b, cur_left_row_, RowPosition{}, er,
+                              &cur_left_matched_, &cur_left_matches_,
+                              "IEJoin single join matched more than once"));
+          if (sc) {
+            cur_short_circuited_ = true;
+          }
+          continue;
+        }
+      }
+      if (!multi_block_ && !cur_left_matched_ && needs_unmatched_left_) {
+        RETURN_IF_FAIL(EmitUnmatchedLeft(kind_, &out_b, cur_left_row_,
+                                         RowPosition{}, right_width_,
+                                         RowPosition{}));
+      }
+      has_cur_left_ = false;
+      continue;
+    }
+    if (phase_ == Phase::kFlushBlockRightOuter) {
+      while (flush_right_idx_ < block_r_.size() && out_b.Size() < out_b.Cap()) {
+        const size_t ri = flush_right_idx_++;
+        if (!GetBit(right_matched_bits_, ri)) {
+          RETURN_IF_FAIL(out_b.AppendNullPadded(block_r_[ri].row, left_width_,
+                                                /*null_on_left=*/true,
+                                                RowPosition{}));
+        }
+      }
+      if (flush_right_idx_ >= block_r_.size()) {
+        finish_block();
+      }
+      continue;
+    }
+    if (phase_ == Phase::kDrainUnmatchedLeft) {
+      Row r;
+      RowPosition pos;
+      ASSIGN_OR_RETURN(bool, got,
+                       drain_store_row(*left_replay_store_, &r, &pos));
+      if (!got) {
+        ResetWireTile(ctx, store_arena_, store_tile_, /*release=*/true);
+        store_cursor_open_ = store_eof_ = false;
+        if (has_err_left) {
+          has_cur_err_left_ = false;
+          phase_ = Phase::kDrainErrLeft;
+        } else if (right_outer_ && has_err_right) {
+          phase_ = Phase::kDrainErrRightUnmatched;
+        } else {
+          phase_ = Phase::kDone;
+        }
+        continue;
+      }
+      const uint64_t lidx = store_global_idx_++;
+      const bool matched = lidx / 64 < left_matched_bits_.size() &&
+                           GetBit(left_matched_bits_, lidx);
+      if (!matched) {
+        RETURN_IF_FAIL(
+            EmitUnmatchedLeft(kind_, &out_b, r, pos, right_width_, pos));
+      }
+      continue;
+    }
+    if (phase_ == Phase::kDrainErrLeft) {
+      if (!has_cur_err_left_) {
+        RowPosition pos;
+        ASSIGN_OR_RETURN(
+            bool, got,
+            drain_store_row(*err_left_store_, &cur_err_left_row_, &pos));
+        if (!got) {
+          next_after_err_left();
+          continue;
+        }
+        has_cur_err_left_ = true;
+        cur_err_left_matched_ = false;
+        cur_err_left_matches_ = 0;
+        cur_err_left_src_ = 0;
+        err_right_cursor_open_ = false;
+        err_right_eof_ = false;
+      }
+      // Pair every err-left row against all three right partitions (sorter
+      // replay, NULL bypass, and err-right) using kind-aware EvalJoinPair.
+      OocAppendableChunkStore* rstore =
+          cur_err_left_src_ == 0
+              ? right_replay_store_.get()
+              : (cur_err_left_src_ == 1 ? null_right_store_.get()
+                                        : err_right_store_.get());
+      if (cur_err_left_src_ < 3) {
+        if (rstore == nullptr || rstore->Empty()) {
+          ++cur_err_left_src_;
+          err_right_cursor_open_ = false;
+          err_right_eof_ = false;
+          continue;
+        }
+        if (!err_right_cursor_open_) {
+          RETURN_IF_FAIL(rstore->ResetCursor());
+          ResetWireTile(ctx, err_right_arena_, err_right_tile_);
+          err_right_idx_ = 0;
+          err_right_eof_ = false;
+          err_right_cursor_open_ = true;
+        }
+        if (err_right_eof_) {
+          ++cur_err_left_src_;
+          err_right_cursor_open_ = false;
+          err_right_eof_ = false;
+          continue;
+        }
+        if (err_right_idx_ >= err_right_tile_.Size()) {
+          ResetWireTile(ctx, err_right_arena_, err_right_tile_);
+          err_right_idx_ = 0;
+          uint64_t gidx = 0;
+          ASSIGN_OR_RETURN(
+              bool, got,
+              rstore->NextTile(err_right_arena_, &err_right_tile_, &gidx));
+          if (!got || err_right_tile_.Empty()) {
+            err_right_eof_ = true;
+            continue;
+          }
+        }
+        const Row rr =
+            err_right_tile_.RowAt(static_cast<uint32_t>(err_right_idx_++));
+        ASSIGN_OR_RETURN(bool, pass, PairPasses(cur_err_left_row_, rr));
+        if (!pass) {
+          continue;
+        }
+        ASSIGN_OR_RETURN(
+            bool, sc,
+            EmitMatchedPair(kind_, &out_b, cur_err_left_row_, RowPosition{}, rr,
+                            &cur_err_left_matched_, &cur_err_left_matches_,
+                            "IEJoin single join matched more than once"));
+        if (sc) {
+          has_cur_err_left_ = false;
+        }
+        continue;
+      }
+      if (!cur_err_left_matched_ && needs_unmatched_left_) {
+        RETURN_IF_FAIL(EmitUnmatchedLeft(kind_, &out_b, cur_err_left_row_,
+                                         RowPosition{}, right_width_,
+                                         RowPosition{}));
+      }
+      has_cur_err_left_ = false;
+      continue;
+    }
+    if (phase_ == Phase::kDrainErrRightUnmatched) {
+      Row r;
+      RowPosition pos;
+      ASSIGN_OR_RETURN(bool, got, drain_store_row(*err_right_store_, &r, &pos));
+      if (!got) {
+        ResetWireTile(ctx, store_arena_, store_tile_, /*release=*/true);
+        store_cursor_open_ = store_eof_ = false;
+        phase_ = Phase::kDone;
+        continue;
+      }
+      RETURN_IF_FAIL(
+          out_b.AppendNullPadded(r, left_width_, /*null_on_left=*/true, pos));
+      continue;
+    }
+  }
+  return out_b.Finish(out);
+}
+
+void OocIEJoinSource::DumpExplain(std::ostream& out, int indent) const {
+  out << Pad(indent) << "IEJoin (op1=" << ToString(op1_)
+      << ", op2=" << ToString(op2_) << ", kind=" << static_cast<int>(kind_)
+      << ")\n";
+  DumpStreamChain(out, indent + 2, true, left_.source, left_.operators);
+  DumpStreamChain(out, indent + 2, true, right_.source, right_.operators);
+}
+
 // --- 3. OocCrossJoinBuildSink & OocCrossJoinProbeSource ---
 
 // The materialized-right probe source serves right/full outer joins; the

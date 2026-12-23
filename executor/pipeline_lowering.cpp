@@ -4450,15 +4450,31 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     RETURN_IF_FAIL(lower.Input(&lstream));
     LoweredStream rstream;
     RETURN_IF_FAIL(lower.Input(&rstream, nullptr, 1));
-    return ReturnSource(out,
-                        MakeState<OocBandJoinSource>(
-                            graph, ToInputStream(std::move(lstream)),
-                            ToInputStream(std::move(rstream)), lcols.front(),
-                            rcols.front(), ins.Join()->comparison,
-                            ins.predicate, input_schema() + input_schema(1),
-                            ins.Join()->kind, input_schema().ColumnCount(),
-                            input_schema(1).ColumnCount(), ins.schema),
-                        ins.schema);
+    const auto& j = ins.Join();
+    if (j->ie_left_expr2 != nullptr && j->ie_right_expr2 != nullptr) {
+      const bool has_extra_residual =
+          ins.predicate && SplitConjuncts(ins.predicate).size() > 2;
+      return ReturnSource(
+          out,
+          MakeState<OocIEJoinSource>(
+              graph, ToInputStream(std::move(lstream)),
+              ToInputStream(std::move(rstream)), lcols.front(), rcols.front(),
+              j->comparison, j->ie_left_expr2, j->ie_right_expr2,
+              j->comparison2, ins.predicate, input_schema(), input_schema(1),
+              input_schema() + input_schema(1), j->kind,
+              input_schema().ColumnCount(), input_schema(1).ColumnCount(),
+              ins.schema, has_extra_residual),
+          ins.schema);
+    }
+    return ReturnSource(
+        out,
+        MakeState<OocBandJoinSource>(
+            graph, ToInputStream(std::move(lstream)),
+            ToInputStream(std::move(rstream)), lcols.front(), rcols.front(),
+            j->comparison, ins.predicate, input_schema() + input_schema(1),
+            j->kind, input_schema().ColumnCount(),
+            input_schema(1).ColumnCount(), ins.schema),
+        ins.schema);
   }
   if (kind == HighOp::kRecursiveCte) {
     const auto& terms = ins.Loop()->terms;

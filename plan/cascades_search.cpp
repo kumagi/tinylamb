@@ -1150,9 +1150,10 @@ bool ExtractProvidedOrderingImpl(const Memo& memo, const Group& grp,
     }
     case PlanKind::kBandJoin: {
       const auto& bj = static_cast<const BandJoinPlan&>(plan);
-      if (IsLeftOuterJoinKind(bj.Kind()) || IsRightOuterJoinKind(bj.Kind()) ||
-          IsFullOuterJoinKind(bj.Kind()) || bj.Kind() == JoinKind::kSingle ||
-          bj.LeftKeys().empty() || !bj.Left()) {
+      if (bj.IsIeJoin() || IsLeftOuterJoinKind(bj.Kind()) ||
+          IsRightOuterJoinKind(bj.Kind()) || IsFullOuterJoinKind(bj.Kind()) ||
+          bj.Kind() == JoinKind::kSingle || bj.LeftKeys().empty() ||
+          !bj.Left()) {
         return false;
       }
       std::vector<ColumnOrderKeySpec> left_ord;

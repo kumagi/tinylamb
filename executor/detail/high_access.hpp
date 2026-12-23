@@ -83,6 +83,9 @@ struct HighJoin {
   size_t left_rows{}, right_rows{};
   JoinKind kind{JoinKind::kInner};
   BinaryOperation comparison{};
+  BinaryOperation comparison2{};
+  Expression ie_left_expr2;
+  Expression ie_right_expr2;
   LateMaterializationIdentity identity{};
   LateMaterializationRowIdBinding row_id{};
   std::vector<slot_t> projection;

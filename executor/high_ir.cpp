@@ -878,6 +878,11 @@ size_t Importer::Add(const Plan& binding) {
       node.predicate = ins.Predicate();
       auto join = join_keys(ins, ins.Kind());
       join->comparison = ins.Comparison();
+      if (ins.IsIeJoin()) {
+        join->comparison2 = ins.Comparison2();
+        join->ie_left_expr2 = ins.LeftExpr2();
+        join->ie_right_expr2 = ins.RightExpr2();
+      }
       node.attrs = std::move(join);
       binary(ins);
       break;

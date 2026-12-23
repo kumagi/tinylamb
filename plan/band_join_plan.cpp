@@ -78,6 +78,44 @@ BandJoinPlan::BandJoinPlan(Plan left, std::vector<ColumnName> left_keys,
   CHECK_MSG(!unsupported_kind, "BandJoinPlan does not support this join kind");
 }
 
+BandJoinPlan::BandJoinPlan(Plan left, std::vector<ColumnName> left_keys,
+                           Plan right, std::vector<ColumnName> right_keys,
+                           JoinKind kind, BinaryOperation comparison,
+                           Expression left_expr2, Expression right_expr2,
+                           BinaryOperation comparison2, Expression predicate,
+                           std::optional<size_t> estimated_rows)
+    : left_(RequireChild(std::move(left))),
+      right_(RequireChild(std::move(right))),
+      left_keys_(std::move(left_keys)),
+      right_keys_(std::move(right_keys)),
+      kind_(kind),
+      comparison_(comparison),
+      left_expr2_(std::move(left_expr2)),
+      right_expr2_(std::move(right_expr2)),
+      comparison2_(comparison2),
+      predicate_(std::move(predicate)),
+      schema_(plan_detail::BuildJoinOutputSchema(left_->GetSchema(),
+                                                 right_->GetSchema(), kind_)),
+      stats_(plan_detail::JoinedStats(
+          left_->GetStats(), left_->GetSchema(), right_->GetStats(),
+          right_->GetSchema(), kind_,
+          estimated_rows.value_or(EstimatedJoinRowCount(
+              kind_, left_->GetStats().Rows(), right_->GetStats().Rows(),
+              plan_detail::SatMul(left_->GetStats().Rows(),
+                                  right_->GetStats().Rows()))))) {
+  CHECK_MSG(left_keys_.size() == 1,
+            "BandJoinPlan requires one primary key column per input");
+  CHECK_MSG(right_keys_.size() == 1,
+            "BandJoinPlan requires one primary key column per input");
+  CHECK_MSG(predicate_ != nullptr && IsOrderedComparison(comparison_) &&
+                left_expr2_ != nullptr && right_expr2_ != nullptr &&
+                IsOrderedComparison(comparison2_),
+            "IEJoin requires two ordered comparison predicates");
+  const bool unsupported_kind =
+      kind_ == JoinKind::kMark || kind_ == JoinKind::kNullAwareAnti;
+  CHECK_MSG(!unsupported_kind, "BandJoinPlan does not support this join kind");
+}
+
 size_t BandJoinPlan::AccessRowCount() const {
   return plan_detail::SatAdd(left_->AccessRowCount(), right_->AccessRowCount());
 }
@@ -93,7 +131,7 @@ bool BandJoinPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
-  if (IsLeftOuterJoinKind(kind_) || IsRightOuterJoinKind(kind_) ||
+  if (IsIeJoin() || IsLeftOuterJoinKind(kind_) || IsRightOuterJoinKind(kind_) ||
       IsFullOuterJoinKind(kind_) || kind_ == JoinKind::kSingle ||
       expressions.size() != 1 || ascending.size() != 1 || !ascending.front() ||
       !expressions.front() ||
@@ -113,8 +151,16 @@ void BandJoinPlan::Dump(std::ostream& o, int indent) const {
 }
 
 std::string BandJoinPlan::ToString() const {
-  std::string result = "BandJoin (keys=1, comparison=";
-  result += std::string(tinylamb::ToString(comparison_));
+  std::string result;
+  if (IsIeJoin()) {
+    result = "IEJoin (keys=2, op1=";
+    result += std::string(tinylamb::ToString(comparison_));
+    result += ", op2=";
+    result += std::string(tinylamb::ToString(comparison2_));
+  } else {
+    result = "BandJoin (keys=1, comparison=";
+    result += std::string(tinylamb::ToString(comparison_));
+  }
   if (predicate_) {
     result += ", predicate=" + predicate_->ToString();
   }
@@ -124,6 +170,8 @@ std::string BandJoinPlan::ToString() const {
 
 bool BandJoinPlan::ContainsParameterSlots() const {
   return left_->ContainsParameterSlots() || right_->ContainsParameterSlots() ||
+         ContainsParameterSlot(left_expr2_) ||
+         ContainsParameterSlot(right_expr2_) ||
          ContainsParameterSlot(predicate_);
 }
 
@@ -132,6 +180,8 @@ bool BandJoinPlan::InstallParameterSlots(const std::vector<Value>& parameters,
                                          std::vector<Expression>* slots) {
   return left_->InstallParameterSlots(parameters, cursor, slots) &&
          right_->InstallParameterSlots(parameters, cursor, slots) &&
+         (!left_expr2_ || CollectParameterSlots(&left_expr2_, slots)) &&
+         (!right_expr2_ || CollectParameterSlots(&right_expr2_, slots)) &&
          CollectParameterSlots(&predicate_, slots);
 }
 

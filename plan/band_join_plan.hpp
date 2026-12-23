@@ -19,6 +19,15 @@ class BandJoinPlan final : public PlanBase {
                std::vector<ColumnName> right_keys, JoinKind kind,
                BinaryOperation comparison, Expression predicate,
                std::optional<size_t> estimated_rows = std::nullopt);
+  // 2-inequality IEJoin form: left_keys[0] <comparison> right_keys[0] AND
+  // left_expr2 <comparison2> right_expr2 (plus any extra conjuncts in
+  // `predicate`).
+  BandJoinPlan(Plan left, std::vector<ColumnName> left_keys, Plan right,
+               std::vector<ColumnName> right_keys, JoinKind kind,
+               BinaryOperation comparison, Expression left_expr2,
+               Expression right_expr2, BinaryOperation comparison2,
+               Expression predicate,
+               std::optional<size_t> estimated_rows = std::nullopt);
 
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kBandJoin;
@@ -42,7 +51,7 @@ class BandJoinPlan final : public PlanBase {
       const std::vector<bool>& ascending,
       const std::vector<std::optional<bool>>& nulls_first) const override;
   [[nodiscard]] Collation OrderCollation() const override {
-    if (left_ == nullptr || IsLeftOuterJoinKind(kind_) ||
+    if (IsIeJoin() || left_ == nullptr || IsLeftOuterJoinKind(kind_) ||
         IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_) ||
         kind_ == JoinKind::kSingle) {
       return Collation::kNone;
@@ -50,7 +59,7 @@ class BandJoinPlan final : public PlanBase {
     return left_->OrderCollation();
   }
   [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
-    if (left_ == nullptr || IsLeftOuterJoinKind(kind_) ||
+    if (IsIeJoin() || left_ == nullptr || IsLeftOuterJoinKind(kind_) ||
         IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_) ||
         kind_ == JoinKind::kSingle) {
       return Collation::kNone;
@@ -59,7 +68,7 @@ class BandJoinPlan final : public PlanBase {
   }
   [[nodiscard]] size_t PinnedOrderSkip(
       const std::vector<Expression>& expressions) const override {
-    if (left_ == nullptr || IsLeftOuterJoinKind(kind_) ||
+    if (IsIeJoin() || left_ == nullptr || IsLeftOuterJoinKind(kind_) ||
         IsRightOuterJoinKind(kind_) || IsFullOuterJoinKind(kind_) ||
         kind_ == JoinKind::kSingle) {
       return 0;
@@ -93,6 +102,18 @@ class BandJoinPlan final : public PlanBase {
   }
   [[nodiscard]] JoinKind Kind() const { return kind_; }
   [[nodiscard]] BinaryOperation Comparison() const { return comparison_; }
+  [[nodiscard]] bool IsIeJoin() const noexcept {
+    return left_expr2_ != nullptr && right_expr2_ != nullptr;
+  }
+  [[nodiscard]] BinaryOperation Comparison2() const noexcept {
+    return comparison2_;
+  }
+  [[nodiscard]] const Expression& LeftExpr2() const noexcept {
+    return left_expr2_;
+  }
+  [[nodiscard]] const Expression& RightExpr2() const noexcept {
+    return right_expr2_;
+  }
   [[nodiscard]] const Expression& Predicate() const { return predicate_; }
   [[nodiscard]] const Expression& Residual() const { return predicate_; }
 
@@ -103,6 +124,9 @@ class BandJoinPlan final : public PlanBase {
   std::vector<ColumnName> right_keys_;
   JoinKind kind_{JoinKind::kInner};
   BinaryOperation comparison_{BinaryOperation::kLessThan};
+  Expression left_expr2_;
+  Expression right_expr2_;
+  BinaryOperation comparison2_{};
   Expression predicate_;
   Schema schema_;
   TableStatistics stats_;
