@@ -2999,7 +2999,8 @@ TEST(PipelineP3aTest, WorkerScanAcceptsScalarResidualWithoutBytecode) {
   const auto stats = TableStatistics(schema).ScaleToRows(kParallelScanMinRows);
   const auto scan = std::make_shared<FullScanPlan>(table, stats);
   for (bool force_ast : {false, true}) {
-    const ScopedEnvVar ast("TINYLAMB_JIT_TIER", force_ast ? "ast" : nullptr);
+    std::optional<ScopedEnvVar> ast;
+    if (force_ast) ast.emplace("TINYLAMB_JIT_TIER", "ast");
     for (int limit : {1, 2}) {
       const auto predicate = BinaryExpressionExp(
           FunctionCallExp("sqrt", {ColumnValueExp("k")}),

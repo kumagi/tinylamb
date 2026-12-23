@@ -8448,8 +8448,8 @@ TEST(PipelineP3bTest, FilterProjectEndToEndAndErrorSemantics) {
                        bool disable_stage) -> std::vector<Row> {
     const ScopedEnvVar no_jit("TINYLAMB_DISABLE_STAGE_JIT",
                               disable_stage ? "1" : nullptr);
-    const ScopedEnvVar no_stage("TINYLAMB_JIT_TIER",
-                                disable_stage ? "ast" : nullptr);
+    std::optional<ScopedEnvVar> no_stage;
+    if (disable_stage) no_stage.emplace("TINYLAMB_JIT_TIER", "ast");
     auto ctx = db->BeginReadOnlyContext();
     auto res = eng.Execute(ctx, sql);
     EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();
@@ -8540,8 +8540,8 @@ TEST(PipelineP3bTest, FilterScalarAggEndToEndEmptyOverflowAndParallel) {
                        bool disable_stage) -> std::vector<Row> {
     const ScopedEnvVar no_jit("TINYLAMB_DISABLE_STAGE_JIT",
                               disable_stage ? "1" : nullptr);
-    const ScopedEnvVar no_stage("TINYLAMB_JIT_TIER",
-                                disable_stage ? "ast" : nullptr);
+    std::optional<ScopedEnvVar> no_stage;
+    if (disable_stage) no_stage.emplace("TINYLAMB_JIT_TIER", "ast");
     auto ctx = db->BeginReadOnlyContext();
     auto res = eng.Execute(ctx, sql);
     EXPECT_TRUE(res.HasValue()) << sql << ": " << eng.LastError();

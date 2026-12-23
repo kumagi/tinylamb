@@ -654,8 +654,8 @@ ColumnVector StageResult(ValueType type, const int64_t* bits,
 
 class ProjectOp;
 
-// Reuses tinylamb's SIMD/JIT/Tier-C0/AST Selection evaluator on pipeline tiles.
-// a pull-pushed per-chunk adapter without buffering across chunks.
+// Reuses tinylamb's SIMD/JIT/Tier-C0/AST Selection evaluator on pipeline tiles
+// as a pull-pushed per-chunk adapter without buffering across chunks.
 class FilterOp final : public PipelineOperator {
  public:
   struct Estimate {
@@ -768,8 +768,8 @@ class FilterOp final : public PipelineOperator {
   size_t empty_batches_{0};
 };
 
-// Reuses tinylamb's SIMD/JIT/Tier-C0/CSE Projection evaluator on pipeline
-// tiles. single-chunk adapter without materializing upstream or downstream
+// Reuses tinylamb's SIMD/JIT/Tier-C0/CSE Projection evaluator on pipeline tiles
+// as a single-chunk adapter without materializing upstream or downstream
 // batches.
 class ProjectOp final : public PipelineOperator {
  public:
