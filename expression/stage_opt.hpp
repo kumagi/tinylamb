@@ -485,10 +485,12 @@ struct CodecDesc {
   BlockVisibility visibility{BlockVisibility::kBitmask};
   bool is_unsigned{false};
   bool has_null{false};
+  bool bytewise_equality{true};
   uint8_t width_bits{64};
   uint8_t collation{0};  // Collation tag (0=none, 1=binary, 2=und:ci)
   uint64_t dict_id{0};
   uint64_t dict_gen{0};
+  uint64_t rle_run_id{0};
   uint32_t dict_size{0};
   int64_t for_base{0};
   int64_t for_step{1};
@@ -508,7 +510,7 @@ static_assert(std::is_trivially_copyable_v<CodecDesc>);
     BlockVisibility visibility, bool is_unsigned = false, bool has_null = false,
     uint8_t width_bits = 64, uint8_t collation = 0, uint64_t dict_id = 0,
     uint64_t dict_gen = 0, uint32_t dict_size = 0, int64_t for_base = 0,
-    int64_t for_step = 1) noexcept;
+    int64_t for_step = 1, bool bytewise_equality = true) noexcept;
 
 // C1: re-validates type, width, dict generation, sign, and visibility at each
 // stage boundary.

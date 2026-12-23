@@ -3984,7 +3984,8 @@ CodecDesc BindTlcsCodecDesc(TlcsColumnEncoding encoding, TlcsDictKind dict_kind,
                             bool is_unsigned, bool has_null, uint8_t width_bits,
                             uint8_t collation, uint64_t dict_id,
                             uint64_t dict_gen, uint32_t dict_size,
-                            int64_t for_base, int64_t for_step) noexcept {
+                            int64_t for_base, int64_t for_step,
+                            bool bytewise_equality) noexcept {
   CodecDesc d;
   d.source_kind = CodecSourceKind::kTlcs;
   d.tlcs_encoding = encoding;
@@ -3993,6 +3994,7 @@ CodecDesc BindTlcsCodecDesc(TlcsColumnEncoding encoding, TlcsDictKind dict_kind,
   d.visibility = visibility;
   d.is_unsigned = is_unsigned;
   d.has_null = has_null;
+  d.bytewise_equality = bytewise_equality;
   d.width_bits = width_bits;
   d.collation = collation;
   d.dict_id = dict_id;
@@ -4073,7 +4075,7 @@ ScopeHoistPlan PlanScopeHoist(const LambScalar& program,
       case CanonicalRepr::kConst:
         return FreqScope::Uniform(TemporalRank::kSubRegion);
       case CanonicalRepr::kRle:
-        return FreqScope::Run(slot, /*run_id=*/0, TemporalRank::kSubRegion);
+        return FreqScope::Run(slot, cd.rle_run_id, TemporalRank::kSubRegion);
       case CanonicalRepr::kDictCodes:
         return (cd.dict_id != 0 && cd.dict_gen != 0)
                    ? FreqScope::Dict(slot, cd.dict_id, cd.dict_gen,
@@ -4301,8 +4303,15 @@ DictJoinPlan PlanDictCodeJoin(const CodecDesc& lhs, const CodecDesc& rhs,
       rhs.dict_kind == TlcsDictKind::kPartialFrozen;
   if (lhs.dict_id != 0 && lhs.dict_gen != 0 && lhs.dict_id == rhs.dict_id &&
       lhs.dict_gen == rhs.dict_gen && lhs.collation == rhs.collation &&
+      lhs.bytewise_equality && rhs.bytewise_equality &&
       !out.check_partial_frozen_exceptions && !out.many_to_one) {
     out.strategy = DictJoinStrategy::kDirectCodeCompare;
+    return out;
+  }
+  if (!out.many_to_one &&
+      (lhs.value_type == ValueType::kVarChar ||
+       lhs.value_type == ValueType::kBytes) &&
+      (!lhs.bytewise_equality || !rhs.bytewise_equality)) {
     return out;
   }
   const uint32_t small_dict = std::min(lhs.dict_size, rhs.dict_size);

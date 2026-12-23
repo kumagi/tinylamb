@@ -216,11 +216,12 @@ class TileArena {
 
 // Q10=B / U4b: the 6 canonical TileView column encodings.
 enum class TileEncoding : uint8_t {
-  kFlat = 0,    // data: T[phys_rows]
-  kConst = 1,   // data: T[1] (nullptr when const_is_null)
-  kDict = 2,    // data: codes[phys_rows] (u8/u16/u32); meta.dict.values: T[D]
-  kRle = 3,     // data: run_values T[R]; meta.rle.run_ends: u32[R]
-  kForBp = 4,   // data: packed unsigned deltas; val = base + unpack(first + i)
+  kFlat = 0,   // data: T[phys_rows]
+  kConst = 1,  // data: T[1] (nullptr when const_is_null)
+  kDict = 2,   // data: codes[phys_rows] (u8/u16/u32); meta.dict.values: T[D]
+  kRle = 3,    // data: run_values T[R]; meta.rle.run_ends: u32[R]
+  kForBp = 4,  // data: packed unsigned deltas; val = base + unpack(first + i) *
+               // stride
   kRowRef = 5,  // data: u32[phys_rows] or u64[phys_rows] into owner_id
 };
 

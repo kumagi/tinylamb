@@ -19,7 +19,6 @@
 #include <vector>
 
 #include "common/incarnation.hpp"
-#include "common/platform/endian.hpp"
 #include "expression/data_chunk.hpp"
 #include "table/fastlanes_bitpack.hpp"
 #include "type/schema.hpp"
@@ -1154,14 +1153,7 @@ int64_t TileColumnView::ForBpValueAt(uint32_t phys_row) const noexcept {
   if (meta.for_bp.fastlanes) {
     const uint32_t local_idx = meta.for_bp.first_row + phys_row;
     assert(local_idx < fastlanes::kTileSize);
-    if (bw == 64U) {
-      uint64_t raw = 0;
-      std::memcpy(&raw, bytes + (static_cast<size_t>(local_idx) * 8U),
-                  sizeof(raw));
-      delta = le64toh(raw);
-    } else {
-      delta = fastlanes::UnpackOneFromTile1024(bytes, bw, local_idx);
-    }
+    delta = fastlanes::UnpackOneFromTile1024(bytes, bw, local_idx);
   } else {
     const uint64_t bit_pos =
         (static_cast<uint64_t>(meta.for_bp.first_row) + phys_row) * bw;

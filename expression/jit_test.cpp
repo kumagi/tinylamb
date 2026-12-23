@@ -17162,33 +17162,32 @@ TEST(JitTest, FastLanesPackedSelectionSimdScalarAndValidation) {
 
     if (check_ir) {
       const auto pres = dump->ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
-      if (!pres.empty()) {
-        ExpectCommonIrInvariants(pres[0], "fastlanes.pre");
-        bool saw_simd = false;
-        for (const auto& blk : ParseIrBlocks(pres[0])) {
-          if (blk.label == "packed.simd.b") {
-            saw_simd = true;
-            EXPECT_EQ(blk.body.find("llvm.masked.gather"), std::string::npos)
+      ASSERT_FALSE(pres.empty()) << "bw=" << int(bw);
+      ExpectCommonIrInvariants(pres[0], "fastlanes.pre");
+      bool saw_simd = false;
+      for (const auto& blk : ParseIrBlocks(pres[0])) {
+        if (blk.label == "packed.simd.b") {
+          saw_simd = true;
+          EXPECT_EQ(blk.body.find("llvm.masked.gather"), std::string::npos)
+              << "bw=" << int(bw) << "\n"
+              << blk.body;
+          EXPECT_NE(blk.body.find("load <"), std::string::npos)
+              << "bw=" << int(bw) << "\n"
+              << blk.body;
+          const bool need_fshr =
+              (bw < 32U && (32U % bw) != 0U) || (bw > 32U && bw < 64U);
+          if (need_fshr) {
+            EXPECT_NE(blk.body.find("llvm.fshr.v"), std::string::npos)
                 << "bw=" << int(bw) << "\n"
                 << blk.body;
-            EXPECT_NE(blk.body.find("load <"), std::string::npos)
+          } else {
+            EXPECT_EQ(blk.body.find("llvm.fshr"), std::string::npos)
                 << "bw=" << int(bw) << "\n"
                 << blk.body;
-            const bool need_fshr =
-                (bw < 32U && (32U % bw) != 0U) || (bw > 32U && bw < 64U);
-            if (need_fshr) {
-              EXPECT_NE(blk.body.find("llvm.fshr.v"), std::string::npos)
-                  << "bw=" << int(bw) << "\n"
-                  << blk.body;
-            } else {
-              EXPECT_EQ(blk.body.find("llvm.fshr"), std::string::npos)
-                  << "bw=" << int(bw) << "\n"
-                  << blk.body;
-            }
           }
         }
-        EXPECT_TRUE(saw_simd) << "bw=" << int(bw);
       }
+      EXPECT_TRUE(saw_simd) << "bw=" << int(bw);
     }
 
     const int64_t base = (bw == 64U) ? INT64_MIN : -50000;
@@ -17283,7 +17282,6 @@ TEST(JitTest, FastLanesPackedSelectionSimdScalarAndValidation) {
         std::span(&in_fl, 1), fastlanes::kTileSize, &thresh, o_fl.data());
 
     ASSERT_EQ(n_fl, n_seq);
-    EXPECT_EQ(std::span(o_fl.data(), n_fl).size(), n_seq);
     for (size_t i = 0; i < n_seq; ++i) EXPECT_EQ(o_fl[i], o_seq[i]);
   }
 

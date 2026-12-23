@@ -1772,6 +1772,13 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
       false, false, 64, 0, 0, 0, 8);
   EXPECT_NE(PlanDictCodeJoin(dict_zero_id, dict_zero_id, 1000).strategy,
             DictJoinStrategy::kDirectCodeCompare);
+  const CodecDesc dict_non_bytewise = BindTlcsCodecDesc(
+      TlcsColumnEncoding::kNarrowDict, TlcsDictKind::kCompleteNarrow,
+      ValueType::kVarChar, BlockVisibility::kAllVisible, false, false, 8, 0, 42,
+      1, 8, 0, 1, /*bytewise_equality=*/false);
+  EXPECT_EQ(
+      PlanDictCodeJoin(dict_non_bytewise, dict_non_bytewise, 1000).strategy,
+      DictJoinStrategy::kDecode);
   EXPECT_EQ(
       PlanScopeHoist(two_in, std::array{dict_zero_id, dict_zero_id}).scopes[0],
       FreqScope::Row());
