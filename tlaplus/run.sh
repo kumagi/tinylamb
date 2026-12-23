@@ -39,6 +39,8 @@ declare -A EXPECT=(
   [hashbuild_bug_lost_spill]=fail [hashbuild_bug_cancel]=fail [hashbuild_bug_early_publish]=fail
   [hashbuild_bug_duplicate]=fail [hashbuild_bug_early_read]=fail [hashbuild_bug_stale]=fail
   [flock_design]=pass [flock_bug_no_attempt_fence]=fail [flock_bug_stale_topology]=fail [flock_bug_partial_ack]=fail
+  [jittierup_design]=pass [jittierup_bug_publish_before_handle]=fail [jittierup_bug_duplicate_submit]=fail
+  [jittierup_bug_reenter_before_clear]=fail [jittierup_bug_stale_failure_latch]=fail [jittierup_bug_shutdown_race]=fail
 )
 # Each negative must violate the specified invariant or temporal property.
 declare -A EXPECT_INV=(
@@ -69,6 +71,9 @@ declare -A EXPECT_INV=(
   [hashbuild_bug_cancel]=NoFailedPublication [hashbuild_bug_early_publish]=FinalizedBeforeReady [hashbuild_bug_duplicate]=PublishedOnce
   [hashbuild_bug_early_read]=ReadyBeforeProbe [hashbuild_bug_stale]=SameGeneration
   [flock_bug_no_attempt_fence]=NoAttemptContamination [flock_bug_stale_topology]=TopologyReadyBeforeQuery [flock_bug_partial_ack]=ShuffleConservation
+  [jittierup_bug_publish_before_handle]=HandleBeforeFn [jittierup_bug_duplicate_submit]=SingleFlightQueue
+  [jittierup_bug_reenter_before_clear]=InFlightCoversWork [jittierup_bug_stale_failure_latch]=NoStaleFailureLatch
+  [jittierup_bug_shutdown_race]=QuiescentShutdown
 )
 # config name prefix -> module
 module_for() {
@@ -88,6 +93,7 @@ module_for() {
     walv9_*) echo WalV9.tla ;;
     hashbuild_*) echo LambHashBuild.tla ;;
     flock_*) echo FlockExchange.tla ;;
+    jittierup_*) echo JitAsyncTierUp.tla ;;
     *) echo TxSpill.tla ;;
   esac
 }
@@ -112,7 +118,9 @@ ORDER=(current current_harm bug_record bug_record_harm fixed bug_stale bug_gen b
   hashbuild_design hashbuild_bug_early_done hashbuild_bug_failed_worker
   hashbuild_bug_lost_spill hashbuild_bug_cancel hashbuild_bug_early_publish
   hashbuild_bug_duplicate hashbuild_bug_early_read hashbuild_bug_stale
-  flock_design flock_bug_no_attempt_fence flock_bug_stale_topology flock_bug_partial_ack)
+  flock_design flock_bug_no_attempt_fence flock_bug_stale_topology flock_bug_partial_ack
+  jittierup_design jittierup_bug_publish_before_handle jittierup_bug_duplicate_submit
+  jittierup_bug_reenter_before_clear jittierup_bug_stale_failure_latch jittierup_bug_shutdown_race)
 TARGETS=("${@:-${ORDER[@]}}")
 mkdir -p out || { echo "cannot create output directory: out" >&2; exit 2; }
 run_dir=$(mktemp -d "out/run.XXXXXX") || { echo "cannot create run directory in out" >&2; exit 2; }

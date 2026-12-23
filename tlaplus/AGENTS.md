@@ -7,7 +7,8 @@ and `docs/AGENTS.md` / `tlaplus/README.md`.
 
 - Specifications (`*.tla`): storage & WAL recovery (`TxSpill.tla`, `WalV9.tla`),
   MVCC & OOL blob GC (`MvccGc.tla`, `OolBlobGc.tla`), LambIR hash publication
-  (`LambHashBuild.tla`), distributed Flock shuffle
+  (`LambHashBuild.tla`), M12 async JIT tier-up (`JitAsyncTierUp.tla`),
+  distributed Flock shuffle
   (`FlockExchange.tla`), and Primary+S3 models (`S3Wal.tla`, `ReplyBarrier.tla`,
   `ObjectGc.tla`, `GcRegistry.tla`, `BranchGc.tla`, `GcHandover.tla`,
   `RestoreCutover.tla`, `PageEvict.tla`, `BranchTxn.tla`, `ManifestGc.tla`).
