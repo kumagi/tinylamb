@@ -1994,7 +1994,7 @@ TEST(PipelineP3bTest, CompactRadixMergeReservesBeforePublishingWideSums) {
                            std::vector<Expression>{AggregateExpressionExp(
                                AggregationType::kSum, ColumnValueExp("v"))},
                            schema);
-      // 640 KiB holds two input tables and a subset of the four
+      // 640 KiB holds two input tables and a subset of the 8 (4 * DOP)
       // destinations. Preserve one winner per partition, not per worker.
       if (limited)
         sink.SetTopKHint({.keys = {{.agg_output_slot = 0}}, .keep_count = 1});
@@ -2046,7 +2046,7 @@ TEST(PipelineP3bTest, CompactRadixMergeReservesBeforePublishingWideSums) {
         }
       }
       if (limited) {
-        EXPECT_EQ(rows, 4U);
+        EXPECT_EQ(rows, 8U);
         EXPECT_TRUE(seen[0]);
       } else {
         EXPECT_EQ(rows, groups);

@@ -1353,10 +1353,12 @@ TEST(PipelineP3aTest, ParallelCompactMergePreservesPrivateAndSharedGroups) {
     ctx.grant.ReleaseConsumed(pinned);
     if (interleaved) {
       // A full second table exceeds this grant. Skipping proven singletons
-      // admits all four merge partitions in one wave.
+      // admits all 16 (4 * DOP) merge partitions in one wave.
       std::ostringstream plan;
       sink.DumpExplain(plan, 0);
-      EXPECT_NE(plan.str().find("compact_merge_width=4"), std::string::npos)
+      EXPECT_NE(plan.str().find("compact_merge_width=16"), std::string::npos)
+          << plan.str();
+      EXPECT_NE(plan.str().find("write_plan=reserved_range"), std::string::npos)
           << plan.str();
     }
     if (mode == Keys::kTightPrivate || interleaved) {

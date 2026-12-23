@@ -7256,15 +7256,18 @@ void OocGroupAggSink::SetGroupEstimate(size_t domain, size_t rows) {
 
 namespace {
 
-constexpr size_t kMaxRadixParts = 32;
+constexpr size_t kMaxRadixParts = 64;
 constexpr size_t kRadixMergeMinGroups = 4096;
 constexpr size_t kParallelRadixRangeWords = 16;
 
+// L24 (PartitionOwnedParallelBuild): choose P >= 4 * DOP (power of two,
+// capped at kMaxRadixParts) when each partition retains >= 256 partial groups.
 [[nodiscard]] size_t ComputeRadixPartCount(
     size_t num_active, size_t total_partial_groups) noexcept {
+  const size_t target_parts =
+      num_active > (kMaxRadixParts / 4) ? kMaxRadixParts : (num_active * 4);
   size_t num_parts = 4;
-  const size_t max_parts = std::min(num_active, kMaxRadixParts);
-  while (num_parts * 2 <= max_parts &&
+  while (num_parts * 2 <= target_parts &&
          total_partial_groups / (num_parts * 2) >= 256) {
     num_parts *= 2;
   }
@@ -7595,6 +7598,8 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   dict_groupby_rows_ = 0;
   used_codec_agg_summary_ = false;
   compact_merge_width_ = 0;
+  compact_write_plan_ = CompactWritePlan::kThreadLocal;
+  compact_partition_count_ = 0;
   folded_rows_ = represented_rows_ = representative_rows_ = 0;
   affine_sum_batches_ = 0;
   cond_agg_batches_ = 0;
@@ -12891,6 +12896,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         ASSIGN_OR_RETURN(bool, admitted, prepare_merge());
         if (admitted) {
           compact_merge_width_ = static_cast<uint8_t>(merge_width);
+          compact_partition_count_ = static_cast<uint8_t>(num_parts);
+          compact_write_plan_ = used_disjoint
+                                    ? CompactWritePlan::kReservedRange
+                                    : CompactWritePlan::kPartitionOwned;
           std::vector<std::vector<TileView>> disjoint_out_chunks;
           std::vector<size_t> disjoint_group_counts;
           if (used_disjoint) {
@@ -14172,6 +14181,12 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     if (compact_merge_width_)
       out << " [compact_merge_width="
           << static_cast<unsigned>(compact_merge_width_) << "]";
+    if (compact_write_plan_ == CompactWritePlan::kReservedRange) {
+      out << " [write_plan=reserved_range]";
+    } else if (compact_write_plan_ == CompactWritePlan::kPartitionOwned) {
+      out << " [write_plan=partition_owned(P="
+          << static_cast<unsigned>(compact_partition_count_) << ")]";
+    }
     if (group_agg_jit_batches_)
       out << " [jit_group_agg=" << group_agg_jit_batches_ << "]";
     out << "\n"

@@ -700,6 +700,13 @@ class OocGroupAggSink final : public PipelineSink {
   bool compact_capable_{false};
   bool compact_active_{false};
   uint8_t compact_merge_width_{};
+  enum class CompactWritePlan : uint8_t {
+    kThreadLocal = 0,
+    kPartitionOwned = 1,
+    kReservedRange = 2,
+  };
+  CompactWritePlan compact_write_plan_{CompactWritePlan::kThreadLocal};
+  uint8_t compact_partition_count_{0};
   bool has_collection_agg_{false};
   std::optional<slot_t> single_distinct_child_slot_;
   std::vector<size_t> shared_distinct_agg_indices_;
