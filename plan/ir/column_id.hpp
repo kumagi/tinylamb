@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -376,23 +377,84 @@ class RelBitSet {
 // Dense ID bitset (shared SBO implementation with RelBitSet) for ColumnId sets.
 using IdBitSet = RelBitSet;
 
-// Compact domain metadata cached on ColumnRegistry::ColumnInfo for typed
-// equivalence-class and constant-propagation checks.
+// Domain metadata cached on ColumnRegistry::ColumnInfo preserving full
+// Column fidelity (PGWire OIDs, INT/UINT widths, BOOL, FLOAT32, NUMERIC /
+// BIGNUMERIC precision & scale, STRING/BYTES max_length, VECTOR, and
+// ARRAY/STRUCT nested fields).
 struct ColumnMeta {
   ValueType type{ValueType::kNull};
   uint8_t collation{0};
+  uint8_t integer_bits{64};
+  DeclaredNumericKind numeric_kind{DeclaredNumericKind::kNone};
+  uint8_t numeric_precision{0};
   uint8_t numeric_scale{Column::kUnspecifiedNumericScale};
   bool is_unsigned{false};
+  bool is_bool{false};
+  bool is_vector{false};
+  uint64_t max_length{0};
+  std::shared_ptr<const std::vector<Column>> nested_columns{};
 
-  [[nodiscard]] static ColumnMeta FromColumn(const Column& col) noexcept {
-    return ColumnMeta{
-        .type = col.Type(),
-        .collation = col.GetCollation(),
-        .numeric_scale = col.NumericScale(),
-        .is_unsigned = col.IsUnsigned(),
-    };
+  [[nodiscard]] static ColumnMeta FromColumn(const Column& col) {
+    ColumnMeta m;
+    m.type = col.Type();
+    m.collation = col.GetCollation();
+    m.integer_bits = col.IntegerBits();
+    m.numeric_kind = col.GetDeclaredNumericKind();
+    m.numeric_precision = col.NumericPrecision();
+    m.numeric_scale = col.NumericScale();
+    m.is_unsigned = col.IsUnsigned();
+    m.is_bool = col.IsBool();
+    m.is_vector = col.IsVector();
+    m.max_length = col.MaxLength();
+    if (col.HasNestedType()) {
+      m.nested_columns =
+          std::make_shared<const std::vector<Column>>(col.NestedColumns());
+    }
+    return m;
   }
-  constexpr bool operator==(const ColumnMeta&) const noexcept = default;
+
+  [[nodiscard]] Column ToColumn(ColumnName name) const {
+    Column c(std::move(name), type);
+    c.SetCollation(collation);
+    c.SetIntegerBits(integer_bits);
+    c.SetUnsigned(is_unsigned);
+    c.SetBool(is_bool);
+    if (numeric_kind != DeclaredNumericKind::kNone) {
+      c.SetDeclaredNumericKind(numeric_kind);
+    }
+    if (numeric_precision != 0 ||
+        numeric_scale != Column::kUnspecifiedNumericScale) {
+      c.SetNumericParameters(numeric_precision, numeric_scale);
+    }
+    if (is_vector && max_length > 0 &&
+        max_length <= std::numeric_limits<uint16_t>::max()) {
+      c.SetVectorDimension(static_cast<uint16_t>(max_length));
+    } else if (max_length > 0) {
+      c.SetMaxLength(max_length);
+    }
+    if (nested_columns != nullptr && !nested_columns->empty()) {
+      (void)c.SetNestedColumns(*nested_columns);
+    }
+    return c;
+  }
+
+  [[nodiscard]] bool operator==(const ColumnMeta& o) const {
+    if (type != o.type || collation != o.collation ||
+        integer_bits != o.integer_bits || numeric_kind != o.numeric_kind ||
+        numeric_precision != o.numeric_precision ||
+        numeric_scale != o.numeric_scale || is_unsigned != o.is_unsigned ||
+        is_bool != o.is_bool || is_vector != o.is_vector ||
+        max_length != o.max_length) {
+      return false;
+    }
+    const bool has_a = nested_columns != nullptr && !nested_columns->empty();
+    const bool has_b =
+        o.nested_columns != nullptr && !o.nested_columns->empty();
+    if (has_a != has_b) {
+      return false;
+    }
+    return !has_a || *nested_columns == *o.nested_columns;
+  }
 };
 
 // Memo-scoped registry assigning dense, unambiguous TableOccId / ColumnId
@@ -527,9 +589,7 @@ class ColumnRegistry {
     return FindColumn(cn.schema, cn.name);
   }
 
-  [[nodiscard]] size_t TableCountForTest() const noexcept {
-    return tables_.size();
-  }
+  [[nodiscard]] size_t TableCount() const noexcept { return tables_.size(); }
   [[nodiscard]] size_t ColumnCount() const noexcept { return columns_.size(); }
 
   void Clear() noexcept {

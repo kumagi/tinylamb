@@ -2192,7 +2192,7 @@ TEST(CascadesTest, MemoColumnRegistryRelBitSetLiftAndInMemoJe) {
   EXPECT_TRUE(memo.RegisterAuxRelation("$sub_extra_65"));
 
   // ColumnRegistry handles self-join distinct aliases and dotted aliases.
-  const plan_ir::TableOccId occ_a = memo.Columns().TableCountForTest() > 0
+  const plan_ir::TableOccId occ_a = memo.Columns().TableCount() > 0
                                         ? *memo.TableOccFor("t0")
                                         : plan_ir::TableOccId::Invalid();
   ASSERT_TRUE(occ_a.Valid());

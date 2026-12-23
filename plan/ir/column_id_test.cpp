@@ -100,7 +100,7 @@ TEST(ColumnIdTest, ColumnRegistryHandlesSelfJoinsDottedAliasesAndSynthetics) {
   const TableOccId dotted2 = reg.RegisterTable("raw", "a");
 
   EXPECT_NE(t1, t2);
-  EXPECT_EQ(reg.TableCountForTest(), 4U);
+  EXPECT_EQ(reg.TableCount(), 4U);
   EXPECT_EQ(reg.FindTableByAlias("O1"), t1);
   EXPECT_EQ(reg.FindTableByAlias("o2"), t2);
   EXPECT_EQ(reg.FindTableByAlias("missing"), std::nullopt);
@@ -138,7 +138,7 @@ TEST(ColumnIdTest, ColumnRegistryHandlesSelfJoinsDottedAliasesAndSynthetics) {
   EXPECT_EQ(reg.FindTableByAlias("o1"), std::nullopt);
 
   reg.Clear();
-  EXPECT_EQ(reg.TableCountForTest(), 0U);
+  EXPECT_EQ(reg.TableCount(), 0U);
   EXPECT_EQ(reg.ColumnCount(), 0U);
 }
 
@@ -191,6 +191,42 @@ TEST(ColumnIdTest, IdBitSetOrWithAndColumnMeta) {
   EXPECT_TRUE(reg.LookupColumn(u_id)->meta.is_unsigned);
   EXPECT_EQ(reg.LookupColumn(s_id)->meta.collation, 2U);
   EXPECT_EQ(reg.LookupColumn(n_id)->meta.numeric_scale, 4U);
+  EXPECT_EQ(reg.LookupColumn(n_id)->meta.numeric_precision, 12U);
+  EXPECT_EQ(reg.LookupColumn(n_id)->meta.numeric_kind,
+            DeclaredNumericKind::kNumeric);
+
+  // Full Column domain round-trip via ColumnMeta::FromColumn / ToColumn.
+  Column i32("i32", ValueType::kInt64);
+  i32.SetIntegerBits(32);
+  Column bcol("flag", ValueType::kInt64);
+  bcol.SetBool(true);
+  Column f32("f32", ValueType::kDouble);
+  f32.SetDeclaredNumericKind(DeclaredNumericKind::kFloat32);
+  Column bignum("bn", ValueType::kNumeric);
+  bignum.SetDeclaredNumericKind(DeclaredNumericKind::kBigNumeric);
+  bignum.SetNumericParameters(50, 18);
+  Column str16("s16", ValueType::kVarChar);
+  str16.SetMaxLength(16);
+  str16.SetCollation(2);
+  Column vec8("v8", ValueType::kBytes);
+  vec8.SetVectorDimension(8);
+  Column st_col("st", ValueType::kStruct);
+  ASSERT_EQ(st_col.SetNestedColumns({i32, bcol}), Status::kSuccess);
+  Column arr_col("arr", ValueType::kArray);
+  ASSERT_EQ(arr_col.SetNestedColumns({Column("", ValueType::kStruct)}),
+            Status::kSuccess);
+  ASSERT_EQ(arr_col.SetNestedColumns({st_col.Projected(ColumnName("", ""))}),
+            Status::kSuccess);
+
+  for (const Column& src :
+       {ucol, ncol, i32, bcol, f32, bignum, str16, vec8, st_col, arr_col}) {
+    const ColumnMeta m1 = ColumnMeta::FromColumn(src);
+    const Column rt = m1.ToColumn(src.Name());
+    const ColumnMeta m2 = ColumnMeta::FromColumn(rt);
+
+    EXPECT_EQ(rt, src.Projected(src.Name()));
+    EXPECT_EQ(m1, m2);
+  }
 }
 
 }  // namespace
