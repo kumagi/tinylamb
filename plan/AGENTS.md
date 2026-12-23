@@ -162,18 +162,25 @@ Wave 10, resolving V4 layering debt).
   `rpt_transfer_pass.cpp`, and `pipeline_lowering.cpp`. Supports left-built
   `RightSemi`/`RightAnti` (`PreferBuildLeft()`), `kMark`/`kSingle`, and
   right-side NULL elimination CE for `kNullAwareAnti`.
-- `ir/column_id.hpp`, `normalize/{pass_manager,logical_tree,decorrelate,rbo_passes}.*`,
+- `ir/{column_id,cte_registry}.hpp`,
+  `normalize/{pass_manager,logical_tree,decorrelate,rbo_passes}.*`,
   `join_order/{dphyp,ikkbz_lindp}.hpp`, `search/{order_fsm,cte_dag}.hpp` —
-  modular optimizer building blocks: integer `ColumnId`/`TableOccId` and dynamic
-  `RelBitSet`, deterministic `PassManager<QueryData>`, Stage 1b `LogicalTree`
+  modular optimizer building blocks: integer `ColumnId`/`TableOccId`/`CteId`,
+  `CteRegistry` (Orca `kCteAnchor`/`kCteProducer`/`kCteConsumer` with
+  reverse-topological dead pruning, mandatory 1-ref inlining, column pruning,
+  safe disjunctive predicate pushdown, per-site `cte_inline_consumer` CBO
+  inlining, and implicit CSE lowering through `RelationRenamePlan::SetSharedCte`
+  onto `OocSharedCteSink`/`OocSharedCteSource`), dynamic `RelBitSet`,
+  deterministic `PassManager<QueryData>`, Stage 1b `LogicalTree`
   RBO (`rbo_passes.cpp`, incl. post-unnest `Single→LeftOuter`,
   `NullAwareAnti→Anti`, and `Mark→Semi/Anti/NullAwareAnti` reductions) and
   1-pass top-down Neumann D-Join unnesting (`decorrelate.cpp`, with cost-based
   Magic Sets, `OocHashJoinSink`-compatible 3VL `kMark` / `kNullAwareAnti`
   lowering, and `Memo::RegisterAuxTableAlias` on import), bottom-up
   `RelDpHypSolver` + CD-C conflict rules + Neumann–Radke `LinDP` (arbitrary
-  $N > 63$), Neumann–Moerkotte `ColumnOrderingEquivalenceSet`, and cost-based
-  `DecideCteMaterialization`. Test: `./build/decorrelate_test`.
+  $N > 63$), Neumann–Moerkotte `ColumnOrderingEquivalenceSet`, and legacy
+  `DecideCteMaterialization` (kept for `query/sql_engine.cpp` until `3c-7`).
+  Test: `./build/decorrelate_test`, `./build/optimizer_test`.
 - `rpt_transfer_pass.{hpp,cpp}` — RPT semi-join transfer pass dispatches over
   `PlanBase::NodeKind()` across all 33 `PlanKind`s, rejects `Interval` and
   case-insensitive keys, guards `Collation` compatibility, and uses
@@ -211,12 +218,13 @@ Wave 10, resolving V4 layering debt).
   `kValue`/`kPredicate`, folds, De Morgan, comparison canonicalization, SARGable
   rewrites…) → Stage 1a RBO (`plan/optimizer.cpp`, 7 `PassManager` passes) →
   Stage 1b RBO (`plan/normalize/rbo_passes.cpp`, 16 `LogicalTree` passes) →
-  `cascades::RuleSet::Default` (21 logical CBO rules, 3 pending Wave D single
-  Memo) →
-  `implementation_rules.{hpp,cpp}` (`DefaultImplementationRules`, 44 physical
+  `cascades::RuleSet::Default` (22 logical CBO rules, incl.
+  `cte_inline_consumer`, 2 pending Wave D single Memo) →
+  `implementation_rules.{hpp,cpp}` (`DefaultImplementationRules`, 47 physical
   registrations: range-sliced Index/Bitmap/MinMax, Hash [single `HashJoinMode`
   candidate]/Merge/`outer_merge_join`/NL/`outer_nested_loop` [LEFT/RIGHT/FULL]/
   `{semi,anti}_nested_loop`/LookupJoin/LateMaterializationJoin, StreamAgg,
+  `cte_anchor`/`cte_producer`/`cte_consumer`,
   single `sort` [emits `BufferedSortPlan` or `ExternalMergeSortPlan`, see
   `sort_plan.hpp`], `sort_incremental`,
   multi-index covering scan candidates (see
