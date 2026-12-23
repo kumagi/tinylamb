@@ -7291,6 +7291,21 @@ void OocGroupAggSink::SetGroupEstimate(size_t domain, size_t rows) {
   input_rows_estimate_ = rows;
 }
 
+constexpr size_t kMaxRadixParts = 32;
+constexpr size_t kRadixMergeMinGroups = 4096;
+constexpr size_t kParallelRadixRangeWords = 16;
+
+[[nodiscard]] size_t ComputeRadixPartCount(
+    size_t num_active, size_t total_partial_groups) noexcept {
+  size_t num_parts = 4;
+  const size_t max_parts = std::min(num_active, kMaxRadixParts);
+  while (num_parts * 2 <= max_parts &&
+         total_partial_groups / (num_parts * 2) >= 256) {
+    num_parts *= 2;
+  }
+  return num_parts;
+}
+
 size_t OocGroupAggSink::PreferredGrantBytes(size_t workers) const {
   if (!group_domain_ || !workers || !compact_layout_) return 0;
   // Every worker may see every key, but never more groups than input rows.
@@ -7324,7 +7339,56 @@ size_t OocGroupAggSink::PreferredGrantBytes(size_t workers) const {
                          CompactState::kBucketEntryBytes);
   const size_t total = SaturatingAddBytes(
       resident, QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes);
-  return workers > max / total ? max : workers * total;
+  if (workers > max / total) return max;
+  size_t preferred = workers * total;
+  // Reserve headroom for prepare_merge()'s permutation, output chunks, and at
+  // least one radix merge wave so parallel kReduce does not fall back to
+  // serial merge under its own preferred grant (#833).
+  if (workers > 1 && local <= max / workers) {
+    const size_t total_partial_groups = workers * local;
+    if (total_partial_groups > kRadixMergeMinGroups) {
+      using Wide = platform::UInt128;
+      const size_t num_parts =
+          ComputeRadixPartCount(workers, total_partial_groups);
+      const bool emit_compact_chunks =
+          !having_predicate_ && !output_limit_.has_value() &&
+          group_keys_.size() + aggregates_.size() ==
+              output_schema_.ColumnCount();
+      const bool use_topk_hint =
+          topk_hint_.has_value() && !topk_hint_->keys.empty() &&
+          topk_hint_->keep_count <= 16384 && emit_compact_chunks &&
+          std::ranges::all_of(topk_hint_->keys, [&](const auto& key) {
+            return key.agg_output_slot < output_schema_.ColumnCount();
+          });
+      Wide output = 0;
+      if (emit_compact_chunks) {
+        const size_t out_groups =
+            use_topk_hint ? std::min(total_partial_groups,
+                                     num_parts * topk_hint_->keep_count)
+                          : total_partial_groups;
+        output = CompactState::ChunkOutputBytes(
+            output_schema_, out_groups,
+            use_topk_hint ? num_parts : num_parts + workers);
+      } else {
+        const Wide columns = group_keys_.size() + aggregates_.size();
+        output = (Wide{sizeof(Row)} + columns * sizeof(Value)) *
+                 total_partial_groups;
+      }
+      constexpr size_t kWorkerMetaBytes =
+          2 * kParallelRadixRangeWords * sizeof(uint64_t) +
+          2 * sizeof(int64_t) + 2 * sizeof(uint8_t) +
+          (kMaxRadixParts * 2 + 4) * sizeof(size_t);
+      const Wide perm_and_meta = Wide{workers} * kWorkerMetaBytes +
+                                 Wide{total_partial_groups} * sizeof(uint32_t);
+      const Wide one_wave =
+          (Wide{workers} * resident + (num_parts - 1)) / num_parts;
+      const Wide headroom = output + perm_and_meta + one_wave;
+      preferred = headroom > Wide{max} - preferred
+                      ? max
+                      : static_cast<size_t>(Wide{preferred} + headroom);
+    }
+  }
+  return preferred;
 }
 
 Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
@@ -12311,21 +12375,15 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       workers_.clear();
     };
     auto can_parallel_radix_merge = [&]() -> bool {
-      return !group_keys_.empty() && total_partial_groups > 4096 &&
+      return !group_keys_.empty() &&
+             total_partial_groups > kRadixMergeMinGroups &&
              !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
              (budget_bytes_ == 0 || total_partial_bytes <= budget_bytes_) &&
              (!having_predicate_ ||
               !relational_detail::ContainsQuery(having_predicate_));
     };
-    constexpr size_t kMaxRadixParts = 32;
     auto compute_radix_parts = [&]() -> size_t {
-      size_t num_parts = 4;
-      const size_t max_parts = std::min(active_indices.size(), kMaxRadixParts);
-      while (num_parts * 2 <= max_parts &&
-             total_partial_groups / (num_parts * 2) >= 256) {
-        num_parts *= 2;
-      }
-      return num_parts;
+      return ComputeRadixPartCount(active_indices.size(), total_partial_groups);
     };
     auto ensure_parent_partitioner = [&]() -> Status {
       return EnsurePartitioner(ctx);
@@ -12401,7 +12459,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         const size_t num_parts = compute_radix_parts();
         size_t merge_width = num_parts;
         const size_t num_active = active_indices.size();
-        constexpr size_t kRangeWords = 16;
+        constexpr size_t kRangeWords = kParallelRadixRangeWords;
         QueryMemoryGrant::LocalBatchCache scratch;
         const bool emit_compact_chunks =
             !having_predicate_ && !output_limit_.has_value() &&
