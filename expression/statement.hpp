@@ -151,6 +151,7 @@ enum class StatementType : uint8_t {
   kAlterTable,
   kCreateMaterializedView,
   kDropMaterializedView,
+  kRefreshMaterializedView,
   kCreateView,
   kDropView,
   kCreateIndex,
@@ -167,7 +168,7 @@ struct AlterTableAction {
 };
 
 inline std::string StatementTypeName(StatementType t) {
-  static constexpr std::array<const char*, 17> kNames = {
+  static constexpr std::array<const char*, 18> kNames = {
       "CreateTable",
       "DropTable",
       "Select",
@@ -179,6 +180,7 @@ inline std::string StatementTypeName(StatementType t) {
       "AlterTable",
       "CreateMaterializedView",
       "DropMaterializedView",
+      "RefreshMaterializedView",
       "CreateView",
       "DropView",
       "CreateIndex",
@@ -186,6 +188,8 @@ inline std::string StatementTypeName(StatementType t) {
       "CreateFunction",
       "CreateConstant",
   };
+  static_assert(kNames.size() ==
+                static_cast<size_t>(StatementType::kCreateConstant) + 1);
   const auto idx = static_cast<size_t>(t);
   return idx < kNames.size() ? kNames[idx] : "Unknown";
 }
@@ -549,6 +553,24 @@ class DropMaterializedViewStatement : public stmt_detail::NamedDropBase {
   void Dump(std::ostream& o) const override {
     DumpNamed(o, "view", " [materialized]");
   }
+};
+
+class RefreshMaterializedViewStatement : public Statement {
+ public:
+  explicit RefreshMaterializedViewStatement(std::string view_name,
+                                            bool if_exists = false)
+      : Statement(StatementType::kRefreshMaterializedView),
+        view_name_(std::move(view_name)),
+        if_exists_(if_exists) {}
+  [[nodiscard]] const std::string& ViewName() const { return view_name_; }
+  [[nodiscard]] bool IfExists() const { return if_exists_; }
+  void Dump(std::ostream& o) const override {
+    o << "refresh view=" << view_name_ << (if_exists_ ? " if_exists" : "");
+  }
+
+ private:
+  std::string view_name_;
+  bool if_exists_;
 };
 
 class DropTableStatement : public stmt_detail::NamedDropBase {

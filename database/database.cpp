@@ -1018,6 +1018,19 @@ StatusOr<std::unique_ptr<Database>> Database::Create(std::string_view dbname,
       }
     }
   }
+  {
+    TransactionContext mv_ctx = database->BeginReadOnlyContext();
+    auto mv_names = database->ListMaterializedViewDefinitions(mv_ctx);
+    if (mv_names.HasValue()) {
+      for (const std::string& mv_name : mv_names.Value()) {
+        auto meta = database->GetMaterializedViewMeta(mv_ctx, mv_name);
+        if (meta.HasValue()) {
+          database->AddMvWatchedTables(meta.Value().self_first_pid,
+                                       meta.Value().base_deps);
+        }
+      }
+    }
+  }
   database_files::RegisterCreated(dbname);
   return database;
 }
@@ -1605,6 +1618,13 @@ std::string PrefixedLowerKey(std::string_view prefix, std::string_view name) {
 std::string MaterializedViewKey(std::string_view name) {
   return PrefixedLowerKey(Database::kMaterializedViewKeyPrefix, name);
 }
+std::string MaterializedViewMetaKey(std::string_view name) {
+  return PrefixedLowerKey(Database::kMaterializedViewMetaKeyPrefix, name);
+}
+std::string TableDataEpochKey(page_id_t first_pid) {
+  return std::string(Database::kTableDataEpochKeyPrefix) +
+         std::to_string(first_pid);
+}
 std::string ViewKey(std::string_view name) {
   return PrefixedLowerKey(Database::kViewKeyPrefix, name);
 }
@@ -1622,15 +1642,127 @@ std::string TempExtStatMapKey(uint64_t scope, std::string_view name) {
 }
 
 constexpr std::string_view kFunctionOverloadKeyPrefix = "__tinylamb_fn__:";
+constexpr uint64_t kMatViewMetaMagicV1 = 0x544C4D564D443031ULL;  // TLMVMD01
+constexpr uint8_t kMatViewMetaVersionV1 = 1;
+constexpr uint64_t kTableDataEpochMagicV1 = 0x544C4445504F3031ULL;  // TLDEPO01
 
 bool IsReservedFunctionsCatalogKey(std::string_view key) noexcept {
   return key.starts_with(kFunctionOverloadKeyPrefix) ||
          key.starts_with(Database::kMaterializedViewKeyPrefix) ||
+         key.starts_with(Database::kMaterializedViewMetaKeyPrefix) ||
+         key.starts_with(Database::kTableDataEpochKeyPrefix) ||
          key.starts_with(Database::kViewKeyPrefix) ||
          key == Database::kViewIndexKey ||
          key.starts_with(Database::kExtStatKeyPrefix) ||
          key.starts_with(Database::kForeignKeyPrefix) ||
          key.starts_with(Database::kCheckConstraintPrefix);
+}
+
+StatusOr<std::string> EncodeMaterializedViewMetaV1(
+    const Database::MaterializedViewMeta& meta) {
+  if (meta.self_first_pid == 0 ||
+      meta.base_deps.size() > Database::kMaxMvBaseDeps) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "invalid materialized view metadata");
+  }
+  std::string out;
+  Encoder enc(out);
+  enc << kMatViewMetaMagicV1 << kMatViewMetaVersionV1 << uint8_t{0}
+      << static_cast<uint64_t>(meta.self_first_pid) << meta.self_data_epoch
+      << static_cast<uint16_t>(meta.base_deps.size());
+  std::string prev;
+  for (size_t i = 0; i < meta.base_deps.size(); ++i) {
+    const auto& dep = meta.base_deps[i];
+    if (dep.table_name.empty() || dep.first_pid == 0 ||
+        dep.table_name != AsciiToLower(dep.table_name) ||
+        (i > 0 && dep.table_name <= prev)) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "invalid materialized view base dependency");
+    }
+    prev = dep.table_name;
+    enc << std::string_view(dep.table_name)
+        << static_cast<uint64_t>(dep.first_pid) << dep.data_epoch;
+  }
+  RETURN_IF_FAIL(enc.GetStatus());
+  return out;
+}
+
+StatusOr<Database::MaterializedViewMeta> DecodeMaterializedViewMetaV1(
+    std::string_view encoded) {
+  try {
+    detail::StringViewBuffer buf(encoded);
+    std::istream ss(&buf);
+    Decoder dec(ss);
+    uint64_t magic = 0;
+    uint8_t version = 0;
+    uint8_t flags = 0;
+    uint64_t self_pid = 0;
+    uint16_t count = 0;
+    Database::MaterializedViewMeta meta;
+    dec >> magic >> version >> flags >> self_pid >> meta.self_data_epoch >>
+        count;
+    if (ss.fail() || dec.Failed() || magic != kMatViewMetaMagicV1 ||
+        version != kMatViewMetaVersionV1 || flags != 0 || self_pid == 0 ||
+        count > Database::kMaxMvBaseDeps) {
+      return StatusError(StatusCode::kCorrupt,
+                         "corrupt TLMVMD01 materialized view metadata");
+    }
+    meta.self_first_pid = static_cast<page_id_t>(self_pid);
+    meta.base_deps.reserve(count);
+    std::string prev;
+    for (uint16_t i = 0; i < count; ++i) {
+      Database::MaterializedViewBaseDep dep;
+      uint64_t pid = 0;
+      dec >> dep.table_name >> pid >> dep.data_epoch;
+      if (ss.fail() || dec.Failed() || dep.table_name.empty() || pid == 0 ||
+          dep.table_name != AsciiToLower(dep.table_name) ||
+          (i > 0 && dep.table_name <= prev)) {
+        return StatusError(StatusCode::kCorrupt,
+                           "corrupt TLMVMD01 base dependency list");
+      }
+      prev = dep.table_name;
+      dep.first_pid = static_cast<page_id_t>(pid);
+      meta.base_deps.push_back(std::move(dep));
+    }
+    if (ss.fail() || dec.Failed() || !dec.AtEnd()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "TLMVMD01 trailing or truncated bytes");
+    }
+    return meta;
+  } catch (...) {
+    return StatusFromCurrentException("DecodeMaterializedViewMetaV1 failed");
+  }
+}
+
+StatusOr<std::string> EncodeTableDataEpochV1(uint64_t epoch) {
+  if (epoch == 0) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "table data epoch must be non-zero");
+  }
+  std::string out;
+  Encoder enc(out);
+  enc << kTableDataEpochMagicV1 << epoch;
+  RETURN_IF_FAIL(enc.GetStatus());
+  return out;
+}
+
+StatusOr<uint64_t> DecodeTableDataEpochV1(std::string_view encoded) {
+  try {
+    detail::StringViewBuffer buf(encoded);
+    std::istream ss(&buf);
+    Decoder dec(ss);
+    uint64_t magic = 0;
+    uint64_t epoch = 0;
+    dec >> magic >> epoch;
+    if (ss.fail() || dec.Failed() || magic != kTableDataEpochMagicV1 ||
+        epoch == 0 || !dec.AtEnd()) {
+      return StatusError(StatusCode::kCorrupt,
+                         "corrupt TLDEPO01 table data epoch");
+    }
+    return epoch;
+  } catch (...) {
+    return StatusFromCurrentException("DecodeTableDataEpochV1 failed");
+  }
 }
 
 StatusOr<std::string> EncodeExtendedStatDefV1(
@@ -2648,11 +2780,137 @@ StatusOr<std::string> Database::GetMaterializedViewDefinition(
   return functions_.ReadVisible(ctx.txn_, MaterializedViewKey(name));
 }
 
+void Database::AddMvWatchedTables(
+    page_id_t self_first_pid,
+    const std::vector<MaterializedViewBaseDep>& deps) {
+  std::scoped_lock lock(mv_watch_mu_);
+  if (self_first_pid != 0) {
+    mv_watched_pids_.insert(self_first_pid);
+  }
+  for (const auto& dep : deps) {
+    if (dep.first_pid != 0) {
+      mv_watched_pids_.insert(dep.first_pid);
+    }
+  }
+  if (!mv_watched_pids_.empty()) {
+    has_mv_watches_.store(true, std::memory_order_release);
+  }
+}
+
+bool Database::IsMvWatchedTable(page_id_t first_pid) const {
+  if (first_pid == 0 || !has_mv_watches_.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::scoped_lock lock(mv_watch_mu_);
+  return mv_watched_pids_.contains(first_pid);
+}
+
+Status Database::PutMaterializedViewMeta(TransactionContext& ctx,
+                                         std::string_view name,
+                                         const MaterializedViewMeta& meta) {
+  ASSIGN_OR_RETURN(std::string, encoded, EncodeMaterializedViewMetaV1(meta));
+  {
+    std::scoped_lock lock(catalog_mu_);
+    RETURN_IF_FAIL(ReplaceTreeKey(functions_, ctx.txn_,
+                                  MaterializedViewMetaKey(name), encoded));
+    MarkCatalogMutated(ctx);
+  }
+  AddMvWatchedTables(meta.self_first_pid, meta.base_deps);
+  return Status::kSuccess;
+}
+
+StatusOr<Database::MaterializedViewMeta> Database::GetMaterializedViewMeta(
+    TransactionContext& ctx, std::string_view name) {
+  ASSIGN_OR_RETURN(
+      std::string, encoded,
+      functions_.ReadVisible(ctx.txn_, MaterializedViewMetaKey(name)));
+  return DecodeMaterializedViewMetaV1(encoded);
+}
+
+StatusOr<uint64_t> Database::GetTableDataEpochLocked(TransactionContext& ctx,
+                                                     page_id_t first_pid) {
+  if (first_pid == 0) {
+    return uint64_t{0};
+  }
+  StatusOr<std::string> raw =
+      functions_.ReadVisible(ctx.txn_, TableDataEpochKey(first_pid));
+  if (raw.GetStatus() == Status::kNotExists) {
+    return uint64_t{0};
+  }
+  RETURN_IF_FAIL(raw.GetStatus());
+  return DecodeTableDataEpochV1(raw.Value());
+}
+
+StatusOr<uint64_t> Database::GetTableDataEpoch(TransactionContext& ctx,
+                                               page_id_t first_pid) {
+  return GetTableDataEpochLocked(ctx, first_pid);
+}
+
+Status Database::BumpTableDataEpochInTxn(TransactionContext& ctx,
+                                         page_id_t first_pid) {
+  if (first_pid == 0) {
+    return Status::kSuccess;
+  }
+  std::scoped_lock lock(catalog_mu_);
+  ASSIGN_OR_RETURN(uint64_t, prev, GetTableDataEpochLocked(ctx, first_pid));
+  if (prev == std::numeric_limits<uint64_t>::max()) {
+    return StatusError(StatusCode::kIsInfinity, "table data epoch overflow");
+  }
+  ASSIGN_OR_RETURN(std::string, encoded, EncodeTableDataEpochV1(prev + 1));
+  return ReplaceTreeKey(functions_, ctx.txn_, TableDataEpochKey(first_pid),
+                        encoded);
+}
+
+StatusOr<bool> Database::IsMaterializedViewFresh(
+    TransactionContext& ctx, std::string_view name,
+    MaterializedViewMeta* meta_out) {
+  StatusOr<MaterializedViewMeta> meta_or = GetMaterializedViewMeta(ctx, name);
+  if (meta_or.GetStatus() == Status::kNotExists) {
+    return false;
+  }
+  RETURN_IF_FAIL(meta_or.GetStatus());
+  const MaterializedViewMeta& meta = meta_or.Value();
+  StatusOr<Table> self_tbl = GetTable(ctx, name);
+  if (self_tbl.GetStatus() == Status::kNotExists) {
+    return false;
+  }
+  RETURN_IF_FAIL(self_tbl.GetStatus());
+  if (self_tbl.Value().FirstPageId() != meta.self_first_pid) {
+    return false;
+  }
+  ASSIGN_OR_RETURN(uint64_t, self_epoch,
+                   GetTableDataEpoch(ctx, meta.self_first_pid));
+  if (self_epoch != meta.self_data_epoch) {
+    return false;
+  }
+  for (const auto& dep : meta.base_deps) {
+    StatusOr<Table> bt = GetTable(ctx, dep.table_name);
+    if (bt.GetStatus() == Status::kNotExists) {
+      return false;
+    }
+    RETURN_IF_FAIL(bt.GetStatus());
+    if (bt.Value().FirstPageId() != dep.first_pid) {
+      return false;
+    }
+    ASSIGN_OR_RETURN(uint64_t, cur_epoch,
+                     GetTableDataEpoch(ctx, dep.first_pid));
+    if (cur_epoch != dep.data_epoch) {
+      return false;
+    }
+  }
+  if (meta_out != nullptr) {
+    *meta_out = meta;
+  }
+  return true;
+}
+
 Status Database::DeleteMaterializedViewDefinition(TransactionContext& ctx,
                                                   std::string_view name) {
   std::scoped_lock lock(catalog_mu_);
   RETURN_IF_FAIL(
       DeleteTreeKeyIfPresent(functions_, ctx.txn_, MaterializedViewKey(name)));
+  RETURN_IF_FAIL(DeleteTreeKeyIfPresent(functions_, ctx.txn_,
+                                        MaterializedViewMetaKey(name)));
   MarkCatalogMutated(ctx);
   return Status::kSuccess;
 }
@@ -2793,6 +3051,16 @@ Status Database::RenameTable(TransactionContext& ctx,
   const bool has_mv_definition = mv_definition.HasValue();
   const std::string mv_text =
       has_mv_definition ? std::move(mv_definition.Value()) : std::string();
+  std::optional<std::string> mv_meta_encoded;
+  if (has_mv_definition) {
+    StatusOr<std::string> raw_meta =
+        functions_.ReadVisible(ctx.txn_, MaterializedViewMetaKey(canonical));
+    if (raw_meta.HasValue()) {
+      mv_meta_encoded = std::move(raw_meta.Value());
+    } else if (raw_meta.GetStatus() != Status::kNotExists) {
+      return raw_meta.GetStatus();
+    }
+  }
   ASSIGN_OR_RETURN(std::string, original_encoded, TryEncode(tbl));
   ASSIGN_OR_RETURN(std::string, encoded, TryEncode(renamed));
 
@@ -2800,6 +3068,8 @@ Status Database::RenameTable(TransactionContext& ctx,
   bool catalog_old_deleted = false;
   bool mv_target_inserted = false;
   bool mv_old_deleted = false;
+  bool mv_meta_target_inserted = false;
+  bool mv_meta_old_deleted = false;
   bool stats_target_written = false;
   bool stats_old_mutated = false;
 
@@ -2817,6 +3087,17 @@ Status Database::RenameTable(TransactionContext& ctx,
           DeleteTableStatistics(statistics_, ctx.txn_, target,
                                 static_cast<slot_t>(renamed_stats.Columns()),
                                 nullptr, record_cleanup);
+    }
+    if (mv_meta_old_deleted) {
+      record_cleanup(
+          "restore old mv metadata",
+          functions_.Insert(ctx.txn_, MaterializedViewMetaKey(canonical),
+                            *mv_meta_encoded));
+    }
+    if (mv_meta_target_inserted) {
+      record_cleanup("delete target mv metadata",
+                     DeleteTreeKeyIfPresent(functions_, ctx.txn_,
+                                            MaterializedViewMetaKey(target)));
     }
     if (mv_old_deleted) {
       record_cleanup(
@@ -2859,6 +3140,21 @@ Status Database::RenameTable(TransactionContext& ctx,
       return unwind_rename(removed_mv);
     }
     mv_old_deleted = (removed_mv == Status::kSuccess);
+    if (mv_meta_encoded.has_value()) {
+      if (const Status st = functions_.Insert(
+              ctx.txn_, MaterializedViewMetaKey(target), *mv_meta_encoded);
+          !st.ok()) {
+        return unwind_rename(st);
+      }
+      mv_meta_target_inserted = true;
+      const Status removed_meta =
+          functions_.Delete(ctx.txn_, MaterializedViewMetaKey(canonical));
+      if (removed_meta != Status::kSuccess &&
+          removed_meta != Status::kNotExists) {
+        return unwind_rename(removed_meta);
+      }
+      mv_meta_old_deleted = (removed_meta == Status::kSuccess);
+    }
   }
   if (const Status st =
           WriteSplitStatistics(statistics_, ctx.txn_, target, renamed_stats);

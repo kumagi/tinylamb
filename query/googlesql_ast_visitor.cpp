@@ -2083,6 +2083,15 @@ bool AstReferencesTable(const Node& node, SV lowered_table) {
       .has_value();
 }
 
+std::optional<string> FirstUnshadowedTableRefMatch(
+    const Node& node, const std::function<bool(const string&)>& pred) {
+  if (!pred) {
+    return std::nullopt;
+  }
+  StrSet shadowed_ctes;
+  return FirstUnshadowedTableRef(node, &shadowed_ctes, pred);
+}
+
 void PurgeUdfSessionDefinitions(uint64_t session_id) {
   UdfReg::Erase(session_id);
 }

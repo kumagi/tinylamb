@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -154,6 +155,9 @@ std::optional<std::string> FirstSessionTempTableReference(
     const GoogleSqlAstNode& node, uint64_t db_instance_id);
 bool AstReferencesTable(const GoogleSqlAstNode& node,
                         std::string_view lowered_table);
+std::optional<std::string> FirstUnshadowedTableRefMatch(
+    const GoogleSqlAstNode& node,
+    const std::function<bool(const std::string&)>& pred);
 void PurgeUdfSessionDefinitions(uint64_t session_id);
 bool HasUdfDefinitionsForCurrentScope();
 

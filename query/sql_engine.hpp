@@ -191,6 +191,9 @@ class SqlEngine {
       const PipelineContext::SubqueryExecuteFn& inputs);
   StatusOr<Executor> ExecuteDropMaterializedView(
       TransactionContext& ctx, const DropMaterializedViewStatement& drop);
+  StatusOr<Executor> ExecuteRefreshMaterializedView(
+      TransactionContext& ctx, const RefreshMaterializedViewStatement& refresh,
+      const PipelineContext::SubqueryExecuteFn& inputs);
   StatusOr<Executor> ExecuteCreateView(TransactionContext& ctx,
                                        const CreateViewStatement& create);
   StatusOr<Executor> ExecuteCreateObject(TransactionContext& ctx,

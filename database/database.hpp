@@ -108,11 +108,37 @@ class Database final : public CatalogReader {
 
   static constexpr std::string_view kMaterializedViewKeyPrefix =
       "__matview\x1e";
+  static constexpr std::string_view kMaterializedViewMetaKeyPrefix =
+      "__matview_meta\x1e";
+  static constexpr std::string_view kTableDataEpochKeyPrefix =
+      "__tinylamb_depoch__:";
+  static constexpr size_t kMaxMvBaseDeps = 64;
+  struct MaterializedViewBaseDep {
+    std::string table_name;  // lowercase canonical
+    page_id_t first_pid{0};
+    uint64_t data_epoch{0};
+  };
+  struct MaterializedViewMeta {
+    page_id_t self_first_pid{0};
+    uint64_t self_data_epoch{0};
+    std::vector<MaterializedViewBaseDep> base_deps;
+  };
   Status PutMaterializedViewDefinition(TransactionContext& ctx,
                                        std::string_view name,
                                        std::string_view query_text);
   StatusOr<std::string> GetMaterializedViewDefinition(TransactionContext& ctx,
                                                       std::string_view name);
+  Status PutMaterializedViewMeta(TransactionContext& ctx, std::string_view name,
+                                 const MaterializedViewMeta& meta);
+  StatusOr<MaterializedViewMeta> GetMaterializedViewMeta(
+      TransactionContext& ctx, std::string_view name);
+  StatusOr<uint64_t> GetTableDataEpoch(TransactionContext& ctx,
+                                       page_id_t first_pid);
+  Status BumpTableDataEpochInTxn(TransactionContext& ctx, page_id_t first_pid);
+  [[nodiscard]] bool IsMvWatchedTable(page_id_t first_pid) const;
+  StatusOr<bool> IsMaterializedViewFresh(
+      TransactionContext& ctx, std::string_view name,
+      MaterializedViewMeta* meta_out = nullptr);
   Status DeleteMaterializedViewDefinition(TransactionContext& ctx,
                                           std::string_view name);
   StatusOr<std::vector<std::string>> ListMaterializedViewDefinitions(
@@ -544,6 +570,17 @@ class Database final : public CatalogReader {
   Status RenameCheckConstraintsTableLocked(TransactionContext& ctx,
                                            std::string_view old_canonical,
                                            std::string_view new_canonical);
+
+  void AddMvWatchedTables(page_id_t self_first_pid,
+                          const std::vector<MaterializedViewBaseDep>& deps);
+  StatusOr<uint64_t> GetTableDataEpochLocked(TransactionContext& ctx,
+                                             page_id_t first_pid);
+
+  mutable std::mutex mv_watch_mu_;
+  // Conservative superset of immutable first_pids for MVs and MV base tables;
+  // never shrunk on uncommitted drop/rollback so DML/RENAME never skips bumps.
+  std::unordered_set<page_id_t> mv_watched_pids_;
+  std::atomic<bool> has_mv_watches_{false};
 
   mutable std::mutex temp_meta_mu_;
   // Keyed by "<scope>:<lower_stat_name>" for TEMP tables (never persisted).

@@ -15,6 +15,11 @@ waiting on an outer one.
    holds `catalog_mu_` and takes `tlcs_attach_mu_` in a short nested scope;
    `MaybeAttachBackingTlcs` takes `tlcs_attach_mu_` alone. No path takes
    `tlcs_attach_mu_` before `catalog_mu_`.
+1b'. Database `catalog_mu_` → `mv_watch_mu_` (strict leaf lock in
+   `database/database.hpp`): guards `mv_watched_pids_`, the conservative
+   superset of immutable `first_pid`s watched by any materialized view.
+   Never acquire any lock inside `mv_watch_mu_`, and never acquire
+   `catalog_mu_` while holding `mv_watch_mu_`.
 1c. Database `VsplitCheckpointMutexFor(db_name)` (16-shard static array in
     `database/database.cpp`, serializing `.vsplit` split-vector file
     publication per database during `WriteCheckpoint`),

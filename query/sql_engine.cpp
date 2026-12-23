@@ -5263,6 +5263,9 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
     inner_->Explain(o, indent);
   }
   [[nodiscard]] Status GetStatus() const override {
+    if (!mv_stale_error_.ok()) {
+      return mv_stale_error_;
+    }
     return inner_->GetStatus();
   }
 
@@ -5279,6 +5282,14 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
       if (auto tbl_or = ctx_->GetTable(table_name_);
           tbl_or.HasValue() && tbl_or.Value() != nullptr) {
         first_pid_ = tbl_or.Value()->FirstPageId();
+      }
+    }
+    if (!mv_epoch_bumped_ && first_pid_ != 0 &&
+        db_->IsMvWatchedTable(first_pid_)) {
+      mv_epoch_bumped_ = true;
+      const Status st = db_->BumpTableDataEpochInTxn(*ctx_, first_pid_);
+      if (!st.ok() && mv_stale_error_.ok()) {
+        mv_stale_error_ = st;
       }
     }
     if (first_pid_ != 0) {
@@ -5305,6 +5316,8 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
   std::shared_ptr<std::atomic<uint64_t>> pending_commit_rows_;
   page_id_t first_pid_{0};
   bool resolved_first_pid_{false};
+  bool mv_epoch_bumped_{false};
+  Status mv_stale_error_{Status::kSuccess};
   bool has_returning_{false};
   uint64_t mutated_rows_{0};
   uint64_t recorded_rows_{0};
@@ -5506,6 +5519,20 @@ StatusOr<Executor> SqlEngine::PrepareImpl(
         }
         return executed;
       });
+    }
+    {
+      string refresh_err;
+      if (auto refresh = ParseRefreshMaterializedView(sql, &refresh_err)) {
+        if (select_only_) return reject_command();
+        if (!refresh_err.empty()) {
+          return finish(Fail(&last_error_, SC::kInvalidArgument, refresh_err));
+        }
+        return run_guarded([&] {
+          Transaction::ScopedThreadStatementDeadline deadline_guard(
+              ctx.txn_.StatementDeadlineNs());
+          return finish(PrepareStatement(ctx, std::move(refresh)));
+        });
+      }
     }
     if (const auto analyze = ParseAnalyze(sql)) {
       if (select_only_) return reject_command();
@@ -8668,6 +8695,12 @@ StatusOr<Executor> SqlEngine::PrepareStatement(
             return ExecuteDropMaterializedView(
                 ctx,
                 dynamic_cast<const DropMaterializedViewStatement&>(*statement));
+          case ST::kRefreshMaterializedView:
+            return ExecuteRefreshMaterializedView(
+                ctx,
+                dynamic_cast<const RefreshMaterializedViewStatement&>(
+                    *statement),
+                inputs);
           case ST::kCreateView:
             return ExecuteCreateView(
                 ctx, dynamic_cast<const CreateViewStatement&>(*statement));

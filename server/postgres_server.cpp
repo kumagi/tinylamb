@@ -1314,7 +1314,7 @@ SetTransactionModeResult ParseSetTransactionMode(std::string_view sql) {
 }
 
 std::string CommandTag(StatementType type, int64_t affected_rows) {
-  static constexpr std::array<std::pair<StatementType, std::string_view>, 17>
+  static constexpr std::array<std::pair<StatementType, std::string_view>, 18>
       kTags = {{
           {StatementType::kCreateTable, "CREATE TABLE"},
           {StatementType::kCreateIndex, "CREATE INDEX"},
@@ -1329,6 +1329,8 @@ std::string CommandTag(StatementType type, int64_t affected_rows) {
           {StatementType::kAnalyze, "ANALYZE"},
           {StatementType::kCreateMaterializedView, "CREATE MATERIALIZED VIEW"},
           {StatementType::kDropMaterializedView, "DROP MATERIALIZED VIEW"},
+          {StatementType::kRefreshMaterializedView,
+           "REFRESH MATERIALIZED VIEW"},
           {StatementType::kCreateView, "CREATE VIEW"},
           {StatementType::kDropView, "DROP VIEW"},
           {StatementType::kCreateFunction, "CREATE FUNCTION"},

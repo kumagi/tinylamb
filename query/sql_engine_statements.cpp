@@ -6,12 +6,14 @@
 #include <cstdio>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <shared_mutex>
 #include <span>
 #include <sstream>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 
 #include "common/constants.hpp"
@@ -2833,6 +2835,41 @@ ExecOr ExecuteCreateDropStatistics(Database& database, Txn& ctx,
       Row({Value(Str("CREATE STATISTICS")), Value(Str(request.stat_name))})}));
 }
 
+std::unique_ptr<RefreshMaterializedViewStatement> ParseRefreshMaterializedView(
+    SV sql, Str* error_out) {
+  SV rem = sql;
+  if (!ConsumeKeyword(&rem, "REFRESH")) {
+    return nullptr;
+  }
+  auto fail = [&](Str msg) {
+    if (error_out != nullptr) {
+      *error_out = std::move(msg);
+    }
+    return std::make_unique<RefreshMaterializedViewStatement>("", false);
+  };
+  if (!ConsumeKeyword(&rem, "MATERIALIZED") || !ConsumeKeyword(&rem, "VIEW")) {
+    return fail("expected REFRESH MATERIALIZED VIEW [IF EXISTS] <name>");
+  }
+  rem = StripTrailingCommentsAndSemicolons(rem);
+  bool if_exists = false;
+  if (ConsumeKeyword(&rem, "IF")) {
+    if (!ConsumeKeyword(&rem, "EXISTS")) {
+      return fail("expected EXISTS after IF in REFRESH MATERIALIZED VIEW");
+    }
+    if_exists = true;
+  }
+  auto name = ReadSqlIdentToken(&rem);
+  if (!name.has_value() || name->empty()) {
+    return fail("expected materialized view name");
+  }
+  rem = TrimSql(rem);
+  if (!rem.empty()) {
+    return fail("unexpected trailing tokens in REFRESH MATERIALIZED VIEW");
+  }
+  return std::make_unique<RefreshMaterializedViewStatement>(std::move(*name),
+                                                            if_exists);
+}
+
 optional<AnalyzeRequest> ParseAnalyze(SV sql) {
   SV rem = sql;
   if (!ConsumeKeyword(&rem, "ANALYZE")) {
@@ -4988,6 +5025,174 @@ ExecOr SqlEngine::ExecuteDropTable(Txn& ctx, const DropTableStatement& drop) {
   return TagResult("DROP TABLE");
 }
 
+namespace {
+
+Status CollectMvBaseDeps(Database& db, Txn& ctx, const SelectStatement& root,
+                         const GoogleSqlAstNode* raw_ast,
+                         vector<Database::MaterializedViewBaseDep>* deps_out,
+                         bool* all_persistent_out) {
+  deps_out->clear();
+  *all_persistent_out = true;
+  const uint64_t db_id = db.CatalogInstanceId();
+  if (raw_ast == nullptr) {
+    *all_persistent_out = false;
+    return kOk;
+  }
+  if (av::FirstSessionLocalUdfReference(*raw_ast).has_value() ||
+      av::FirstSessionTempViewReference(*raw_ast).has_value() ||
+      av::FirstSessionTempTableReference(*raw_ast, db_id).has_value()) {
+    *all_persistent_out = false;
+    return kOk;
+  }
+  Status view_check_st = kOk;
+  if (av::FirstUnshadowedTableRefMatch(*raw_ast, [&](const Str& low) {
+        if (HasTempView(low) ||
+            ResolveSessionTempTable(db_id, low).has_value()) {
+          return true;
+        }
+        StatusOr<Str> view_def = db.GetViewDefinition(ctx, low);
+        if (view_def.HasValue()) {
+          return true;
+        }
+        if (view_def.GetStatus() != SC::kNotExists) {
+          view_check_st = view_def.GetStatus();
+          return true;
+        }
+        return false;
+      }).has_value()) {
+    RETURN_IF_FAIL(view_check_st);
+    *all_persistent_out = false;
+    return kOk;
+  }
+  std::map<Str, page_id_t> base_pids;
+  std::unordered_set<const SelectStatement*> visited_stmts;
+  auto walk_stmt = [&](auto&& self, const SelectStatement& st,
+                       const std::unordered_set<Str>& outer_ctes) -> Status {
+    if (!*all_persistent_out || !visited_stmts.insert(&st).second) {
+      return kOk;
+    }
+    std::unordered_set<Str> scope_ctes = outer_ctes;
+    for (const auto& [cte_name, _] : st.WithQueries()) {
+      scope_ctes.insert(Low(cte_name));
+    }
+    for (const auto& [_, body] : st.WithQueries()) {
+      if (body != nullptr) {
+        RETURN_IF_FAIL(self(self, *body, scope_ctes));
+      }
+    }
+    auto walk_expr = [&](const Expr& expr) -> Status {
+      if (!expr || !*all_persistent_out) {
+        return kOk;
+      }
+      if (SummarizeEffects(expr).volatility != Volatility::kImmutable) {
+        *all_persistent_out = false;
+        return kOk;
+      }
+      vector<Expr> stack{expr};
+      while (!stack.empty() && *all_persistent_out) {
+        Expr node = std::move(stack.back());
+        stack.pop_back();
+        if (!node) {
+          continue;
+        }
+        if (node->Type() == TT::kQueryExp &&
+            node->AsQueryExpression().Query()) {
+          RETURN_IF_FAIL(
+              self(self, *node->AsQueryExpression().Query(), scope_ctes));
+        }
+        for (const Expr& child : ExpressionChildren(node)) {
+          if (child) {
+            stack.push_back(child);
+          }
+        }
+      }
+      return kOk;
+    };
+    for (const SelectSource& ss : st.Sources()) {
+      if (ss.sample.has_value()) {
+        *all_persistent_out = false;
+        return kOk;
+      }
+      if (ss.query != nullptr) {
+        RETURN_IF_FAIL(self(self, *ss.query, scope_ctes));
+      } else if (!ss.table.empty()) {
+        const Str low = Low(ss.table);
+        if (!scope_ctes.contains(low)) {
+          if (HasTempView(low) ||
+              ResolveSessionTempTable(db_id, low).has_value()) {
+            *all_persistent_out = false;
+            return kOk;
+          }
+          StatusOr<Str> view_def = db.GetViewDefinition(ctx, low);
+          if (view_def.HasValue()) {
+            // Regular views are not yet tracked for CREATE OR REPLACE VIEW
+            // invalidation; keep MVs referencing them conservatively stale.
+            *all_persistent_out = false;
+            return kOk;
+          } else if (view_def.GetStatus() == SC::kNotExists) {
+            StatusOr<TablePtr> tbl = ctx.GetTable(ss.table);
+            if (!tbl.HasValue() || tbl.Value() == nullptr) {
+              *all_persistent_out = false;
+              return kOk;
+            }
+            const Str canon = Low(tbl.Value()->GetSchema().Name());
+            base_pids.emplace(canon, tbl.Value()->FirstPageId());
+          } else {
+            return view_def.GetStatus();
+          }
+        }
+      }
+      RETURN_IF_FAIL(walk_expr(ss.unnest));
+      RETURN_IF_FAIL(walk_expr(ss.join_condition));
+    }
+    for (const NE& ne : st.SelectList()) {
+      RETURN_IF_FAIL(walk_expr(ne.expression));
+    }
+    RETURN_IF_FAIL(walk_expr(st.WhereClause()));
+    RETURN_IF_FAIL(walk_expr(st.Having()));
+    RETURN_IF_FAIL(walk_expr(st.Qualify()));
+    for (const Expr& g : st.GroupBy()) {
+      RETURN_IF_FAIL(walk_expr(g));
+    }
+    for (const Expr& d : st.DistinctOn()) {
+      RETURN_IF_FAIL(walk_expr(d));
+    }
+    for (const auto& o : st.OrderBy()) {
+      RETURN_IF_FAIL(walk_expr(o.expression));
+    }
+    for (const auto& br : st.UnionAll()) {
+      if (br != nullptr) {
+        RETURN_IF_FAIL(self(self, *br, scope_ctes));
+      }
+    }
+    if (const auto& tree = st.GetSetOperationTree()) {
+      if (tree->first != nullptr) {
+        RETURN_IF_FAIL(self(self, *tree->first, scope_ctes));
+      }
+      for (const auto& br : tree->branches) {
+        if (br != nullptr) {
+          RETURN_IF_FAIL(self(self, *br, scope_ctes));
+        }
+      }
+    }
+    return kOk;
+  };
+  RETURN_IF_FAIL(walk_stmt(walk_stmt, root, {}));
+  if (!*all_persistent_out || base_pids.size() > Database::kMaxMvBaseDeps) {
+    *all_persistent_out = false;
+    return kOk;
+  }
+  deps_out->reserve(base_pids.size());
+  for (const auto& [name, pid] : base_pids) {
+    ASSIGN_OR_RETURN(uint64_t, ep, db.GetTableDataEpoch(ctx, pid));
+    deps_out->push_back(Database::MaterializedViewBaseDep{
+        .table_name = name, .first_pid = pid, .data_epoch = ep});
+  }
+  return kOk;
+}
+
+}  // namespace
+
 ExecOr SqlEngine::ExecuteCreateMaterializedView(
     Txn& ctx, const CreateMaterializedViewStatement& create,
     const PipelineContext::SubqueryExecuteFn& inputs) {
@@ -4999,14 +5204,24 @@ ExecOr SqlEngine::ExecuteCreateMaterializedView(
                      &last_error_, SC::kAlreadyExists,
                      "materialized view " + name + " already exists", false);
   }
+  if (create.Query() == nullptr) {
+    return FailCode(&last_error_, SC::kInvalidArgument,
+                    "CREATE MATERIALIZED VIEW requires a SELECT query");
+  }
+  vector<Database::MaterializedViewBaseDep> base_deps;
+  bool all_persistent = false;
+  std::unique_ptr<GoogleSqlAstNode> raw_ast;
   if (!create.QueryText().empty()) {
-    SqlEngine validator(*database_);
-    if (auto v = validator.PrepareImpl(ctx, create.QueryText(), false); !v) {
-      last_error_ = validator.LastError().empty() ? v.GetStatus().GetMessage()
-                                                  : validator.LastError();
-      return v.GetStatus();
+    const auto parsed = GoogleSqlFrontend::Parse(create.QueryText());
+    if (parsed.ok) {
+      auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+      if (ast.HasValue()) {
+        raw_ast = ast.MoveValue();
+      }
     }
   }
+  RETURN_IF_FAIL(CollectMvBaseDeps(*database_, ctx, *create.Query(),
+                                   raw_ast.get(), &base_deps, &all_persistent));
   DerivedTableInput input;
   RETURN_IF_FAIL(input.Stage(ctx, *create.Query(), inputs, true, &last_error_));
   ASSIGN_OR_RETURN(
@@ -5014,15 +5229,135 @@ ExecOr SqlEngine::ExecuteCreateMaterializedView(
       InferDerivedColumns(input, false, &last_error_, create.Query().get()));
   ASSIGN_OR_RETURN(Table, table,
                    database_->CreateTable(ctx, Schema(name, std::move(cols))));
-  RETURN_IF_FAIL(input.InsertInto(table, ctx.txn_, false, nullptr));
+  RETURN_IF_FAIL(input.InsertInto(table, ctx.txn_, false, &last_error_));
   // Persist defining text last so a failed CREATE leaves the name free.
   RETURN_IF_FAIL(
       database_->PutMaterializedViewDefinition(ctx, name, create.QueryText()));
+  if (all_persistent) {
+    ASSIGN_OR_RETURN(uint64_t, self_epoch,
+                     database_->GetTableDataEpoch(ctx, table.FirstPageId()));
+    Database::MaterializedViewMeta meta{
+        .self_first_pid = table.FirstPageId(),
+        .self_data_epoch = self_epoch,
+        .base_deps = std::move(base_deps),
+    };
+    RETURN_IF_FAIL(database_->PutMaterializedViewMeta(ctx, name, meta));
+  }
   if (input.rows != 0) {
     database_->RecordTableDmlOnCommit(ctx, name,
                                       static_cast<uint64_t>(input.rows));
   }
   return TagResult("CREATE MATERIALIZED VIEW", input.rows);
+}
+
+ExecOr SqlEngine::ExecuteRefreshMaterializedView(
+    Txn& ctx, const RefreshMaterializedViewStatement& refresh,
+    const PipelineContext::SubqueryExecuteFn& inputs) {
+  const Str& name = refresh.ViewName();
+  last_dml_table_ = name;
+  clear_plan_cache_candidate();
+  const auto def = database_->GetMaterializedViewDefinition(ctx, name);
+  if (!def) {
+    return (refresh.IfExists() && def.GetStatus() == SC::kNotExists)
+               ? ExecOr(TagResult("REFRESH MATERIALIZED VIEW"))
+               : ExecOr(PropagateErr(&last_error_, def.GetStatus()));
+  }
+  const auto parsed = GoogleSqlFrontend::Parse(def.Value());
+  if (!parsed.ok) {
+    return FailCode(
+        &last_error_, SC::kCorrupt,
+        "REFRESH MATERIALIZED VIEW: cannot parse definition: " + parsed.error);
+  }
+  auto ast = GoogleSqlAstParser::Parse(parsed.ast);
+  if (!ast || !ast.Value()) {
+    return FailCode(&last_error_, SC::kCorrupt,
+                    "REFRESH MATERIALIZED VIEW: invalid definition AST");
+  }
+  auto visited = GoogleSqlAstVisitor::Visit(*ast.Value(), def.Value());
+  if (!visited || !visited.Value() || visited.Value()->Type() != ST::kSelect) {
+    return FailCode(&last_error_, SC::kCorrupt,
+                    "REFRESH MATERIALIZED VIEW: definition is not a SELECT");
+  }
+  auto select = std::unique_ptr<SelectStatement>(
+      dynamic_cast<SelectStatement*>(visited.MoveValue().release()));
+  ASSIGN_OR_RETURN(Table, table, database_->GetTable(ctx, name));
+  vector<Database::MaterializedViewBaseDep> base_deps;
+  bool all_persistent = false;
+  RETURN_IF_FAIL(CollectMvBaseDeps(*database_, ctx, *select, ast.Value().get(),
+                                   &base_deps, &all_persistent));
+  DerivedTableInput input;
+  RETURN_IF_FAIL(input.Stage(ctx, *select, inputs, true, &last_error_));
+  ASSIGN_OR_RETURN(
+      vector<Column>, cols,
+      InferDerivedColumns(input, false, &last_error_, select.get()));
+  const Schema& existing = table.GetSchema();
+  if (cols.size() != existing.ColumnCount()) {
+    return FailCode(
+        &last_error_, SC::kConflicts,
+        "REFRESH MATERIALIZED VIEW column count changed for " + name);
+  }
+  for (size_t i = 0; i < cols.size(); ++i) {
+    if (i < input.schema.ColumnCount() && i < input.facts.size() &&
+        input.schema.GetColumn(i).Type() == VT::kNull &&
+        input.facts[i].first_nn == VT::kNull) {
+      continue;
+    }
+    const Column& got = cols[i];
+    const Column& want = existing.GetColumn(i);
+    if (got.Type() != want.Type() || got.IsUnsigned() != want.IsUnsigned() ||
+        got.IsBool() != want.IsBool() ||
+        got.GetCollation() != want.GetCollation() ||
+        got.NumericPrecision() != want.NumericPrecision() ||
+        got.NumericScale() != want.NumericScale()) {
+      return FailCode(
+          &last_error_, SC::kConflicts,
+          "REFRESH MATERIALIZED VIEW column type changed for " + name);
+    }
+  }
+  int64_t deleted_rows = 0;
+  {
+    NestedPrepareState nested(*this);
+    ASSIGN_OR_RETURN(Executor, del_exec,
+                     PrepareStatement(ctx, std::make_unique<DeleteStatement>(
+                                               name, nullptr)));
+    DataChunk chunk;
+    while (const size_t n = del_exec->NextBatch(&chunk)) {
+      if (n == 1 && chunk.ColumnCount() == 2 &&
+          chunk.ColumnAt(1).Type() == VT::kInt64) {
+        const Value v = chunk.ColumnAt(1).ValueAt(0);
+        if (!v.IsNull() && v.type == VT::kInt64 && v.value.int_value > 0) {
+          deleted_rows += v.value.int_value;
+        }
+      }
+      chunk.Reset();
+    }
+    RETURN_IF_FAIL(del_exec->GetStatus());
+  }
+  RETURN_IF_FAIL(input.InsertInto(table, ctx.txn_, false, &last_error_));
+  if (database_->IsMvWatchedTable(table.FirstPageId())) {
+    RETURN_IF_FAIL(
+        database_->BumpTableDataEpochInTxn(ctx, table.FirstPageId()));
+  }
+  if (all_persistent) {
+    ASSIGN_OR_RETURN(uint64_t, self_epoch,
+                     database_->GetTableDataEpoch(ctx, table.FirstPageId()));
+    Database::MaterializedViewMeta meta{
+        .self_first_pid = table.FirstPageId(),
+        .self_data_epoch = self_epoch,
+        .base_deps = std::move(base_deps),
+    };
+    RETURN_IF_FAIL(database_->PutMaterializedViewMeta(ctx, name, meta));
+  }
+  const uint64_t total_mutated =
+      static_cast<uint64_t>(deleted_rows) + static_cast<uint64_t>(input.rows);
+  if (total_mutated != 0) {
+    database_->RecordTableDmlOnCommit(ctx, name, total_mutated);
+  }
+  if (ce_feedback_ != nullptr) {
+    ce_feedback_->InvalidateTable(Low(name));
+  }
+  ctx.EraseCachedRelation(name);
+  return TagResult("REFRESH MATERIALIZED VIEW", input.rows);
 }
 
 ExecOr SqlEngine::ExecuteDropMaterializedView(

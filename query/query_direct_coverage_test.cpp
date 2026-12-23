@@ -412,11 +412,19 @@ TEST(QueryDirectCoverageTest,
         StatementType::kSelect, StatementType::kInsert, StatementType::kUpdate,
         StatementType::kDelete, StatementType::kMerge, StatementType::kAnalyze,
         StatementType::kAlterTable, StatementType::kCreateMaterializedView,
-        StatementType::kDropMaterializedView, StatementType::kCreateView,
+        StatementType::kDropMaterializedView,
+        StatementType::kRefreshMaterializedView, StatementType::kCreateView,
         StatementType::kDropView, StatementType::kCreateIndex,
-        StatementType::kCreateFunction, StatementType::kCreateConstant}) {
+        StatementType::kDropIndex, StatementType::kCreateFunction,
+        StatementType::kCreateConstant}) {
+    EXPECT_NE(StatementTypeName(st), "Unknown");
     EXPECT_FALSE(StatementTypeName(st).empty());
   }
+  EXPECT_EQ(StatementTypeName(StatementType::kRefreshMaterializedView),
+            "RefreshMaterializedView");
+  EXPECT_EQ(StatementTypeName(StatementType::kCreateView), "CreateView");
+  EXPECT_EQ(StatementTypeName(StatementType::kCreateConstant),
+            "CreateConstant");
 
   for (InsertMode mode : {InsertMode::kDefault, InsertMode::kIgnore,
                           InsertMode::kUpdate, InsertMode::kReplace}) {

@@ -313,4 +313,225 @@ TEST_F(MaterializedViewTest, DropMaterializedViewBlockedByDependentView) {
   EXPECT_FALSE(Fails("DROP MATERIALIZED VIEW mv_drop_m;")) << last_error_;
 }
 
+TEST_F(MaterializedViewTest,
+       RefreshRebuildsRowsAndTracksFreshnessAcrossDmlAndAnalyze) {
+  Run("CREATE TABLE mv_rf_base (id INT64 PRIMARY KEY, k INT64, v INT64);");
+  Run("INSERT INTO mv_rf_base VALUES (1, 10, 5), (2, 10, 7), (3, 20, 3);");
+  Run("CREATE MATERIALIZED VIEW mv_rf AS "
+      "SELECT k, SUM(v) AS total FROM mv_rf_base GROUP BY k;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_rf").Value(),
+            true);
+  EXPECT_FALSE(Fails("ANALYZE mv_rf_base;")) << last_error_;
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_rf").Value(),
+            true);
+  EXPECT_FALSE(Fails("INSERT INTO mv_rf_base VALUES (4, 10, 8);"))
+      << last_error_;
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_rf").Value(),
+            false);
+  ASSERT_EQ(context_->txn_.Abort(), Status::kSuccess);
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_rf").Value(),
+            true);
+  Run("INSERT INTO mv_rf_base VALUES (4, 10, 8), (5, 30, 9);");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_rf").Value(),
+            false);
+  EXPECT_FALSE(Fails("REFRESH MATERIALIZED VIEW mv_rf;")) << last_error_;
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_rf").Value(),
+            true);
+  const auto rows = Run("SELECT k, total FROM mv_rf ORDER BY k;");
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value(int64_t{10}), Value(int64_t{20})}));
+  EXPECT_EQ(rows[1], Row({Value(int64_t{20}), Value(int64_t{3})}));
+  EXPECT_EQ(rows[2], Row({Value(int64_t{30}), Value(int64_t{9})}));
+  EXPECT_FALSE(Fails("REFRESH MATERIALIZED VIEW IF EXISTS no_such_mv;"))
+      << last_error_;
+  EXPECT_EQ(engine_->Prepare(*context_, "REFRESH MATERIALIZED VIEW no_such_mv;")
+                .GetStatus(),
+            Status::kNotExists);
+  EXPECT_EQ(engine_->Prepare(*context_, "REFRESH MATERIALIZED VIEW mv_rf_base;")
+                .GetStatus(),
+            Status::kNotExists);
+  EXPECT_EQ(
+      engine_->Prepare(*context_, "REFRESH MATERIALIZED VIEW mv_rf extra;")
+          .GetStatus(),
+      Status::kInvalidArgument);
+  EXPECT_EQ(
+      engine_->Prepare(*context_, "EXPLAIN REFRESH MATERIALIZED VIEW mv_rf;")
+          .GetStatus(),
+      Status::kInvalidArgument);
+}
+
+TEST_F(MaterializedViewTest, RefreshFreshnessSurvivesCrashRecovery) {
+  const std::string db_name = "mv_crash_" + RandomString();
+  {
+    auto db = Database::Create(db_name).MoveValue();
+    SqlEngine eng(*db);
+    auto ctx = db->BeginContext();
+    ASSERT_TRUE(
+        eng.Execute(ctx, "CREATE TABLE mvc_b (id INT64 PRIMARY KEY, v INT64);")
+            .HasValue());
+    auto ins = eng.Execute(ctx, "INSERT INTO mvc_b VALUES (1, 10), (2, 20);");
+    ASSERT_TRUE(ins.HasValue());
+    ins.Value().Drain();
+    ASSERT_TRUE(eng.Execute(ctx,
+                            "CREATE MATERIALIZED VIEW mvc_v AS "
+                            "SELECT SUM(v) AS s FROM mvc_b;")
+                    .HasValue());
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    db->EmulateCrash();
+  }
+  {
+    auto db = Database::Create(db_name).MoveValue();
+    SqlEngine eng(*db);
+    auto ctx = db->BeginContext();
+    EXPECT_EQ(db->IsMaterializedViewFresh(ctx, "mvc_v").Value(), true);
+    auto ins = eng.Execute(ctx, "INSERT INTO mvc_b VALUES (3, 15);");
+    ASSERT_TRUE(ins.HasValue());
+    ins.Value().Drain();
+    ASSERT_EQ(ins.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    db->EmulateCrash();
+  }
+  {
+    auto db = Database::Create(db_name).MoveValue();
+    SqlEngine eng(*db);
+    auto ctx = db->BeginContext();
+    EXPECT_EQ(db->IsMaterializedViewFresh(ctx, "mvc_v").Value(), false);
+    auto rf = eng.Execute(ctx, "REFRESH MATERIALIZED VIEW mvc_v;");
+    ASSERT_TRUE(rf.HasValue());
+    rf.Value().Drain();
+    ASSERT_EQ(rf.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+    db->EmulateCrash();
+  }
+  {
+    auto db = Database::Create(db_name).MoveValue();
+    SqlEngine eng(*db);
+    auto ctx = db->BeginContext();
+    EXPECT_EQ(db->IsMaterializedViewFresh(ctx, "mvc_v").Value(), true);
+    auto sel = eng.Execute(ctx, "SELECT s FROM mvc_v;");
+    ASSERT_TRUE(sel.HasValue());
+    Row r;
+    ASSERT_TRUE(sel.Value().Next(&r));
+    EXPECT_EQ(r, Row({Value(int64_t{45})}));
+    EXPECT_FALSE(sel.Value().Next(&r));
+  }
+}
+
+TEST_F(MaterializedViewTest, DirectDmlAbortRenameAndNestedMvInvalidate) {
+  Run("CREATE TABLE mv_n_b (id INT64 PRIMARY KEY, k INT64, v INT64);");
+  Run("INSERT INTO mv_n_b VALUES (1, 1, 10), (2, 1, 20);");
+  Run("CREATE MATERIALIZED VIEW mv_n_in AS "
+      "SELECT k, SUM(v) AS s FROM mv_n_b GROUP BY k;");
+  Run("CREATE MATERIALIZED VIEW mv_n_out AS "
+      "SELECT SUM(s) AS total FROM mv_n_in;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  Run("INSERT INTO mv_n_b VALUES (3, 1, 5);");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_n_in").Value(),
+            false);
+  EXPECT_FALSE(Fails("REFRESH MATERIALIZED VIEW mv_n_in;")) << last_error_;
+  ASSERT_EQ(context_->txn_.Abort(), Status::kSuccess);
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_n_in").Value(),
+            false);
+  EXPECT_EQ(Run("SELECT s FROM mv_n_in;"),
+            (std::vector<Row>{Row({Value(int64_t{30})})}));
+  EXPECT_FALSE(Fails("REFRESH MATERIALIZED VIEW mv_n_in;")) << last_error_;
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_n_in").Value(),
+            true);
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_n_out").Value(),
+            false);
+  EXPECT_EQ(Run("SELECT s FROM mv_n_in;"),
+            (std::vector<Row>{Row({Value(int64_t{35})})}));
+  EXPECT_FALSE(Fails("DELETE FROM mv_n_in;")) << last_error_;
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_n_in").Value(),
+            false);
+  EXPECT_FALSE(Fails("ALTER TABLE mv_n_out RENAME TO mv_n_out2;"))
+      << last_error_;
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_n_out2").Value(),
+            false);
+  EXPECT_FALSE(Fails("REFRESH MATERIALIZED VIEW mv_n_out2;")) << last_error_;
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_n_out2").Value(),
+            true);
+  EXPECT_EQ(Run("SELECT total FROM mv_n_out2;"),
+            (std::vector<Row>{Row({Value()})}));
+}
+
+TEST_F(MaterializedViewTest, RenameRoundTripViewAndVolatilityStayStale) {
+  Run("CREATE TABLE mv_r_b (id INT64 PRIMARY KEY, v INT64);");
+  Run("INSERT INTO mv_r_b VALUES (1, 10);");
+  Run("CREATE MATERIALIZED VIEW mv_r_self AS SELECT id, v FROM mv_r_b;");
+  Run("CREATE VIEW mv_r_view AS SELECT id, v FROM mv_r_b;");
+  Run("CREATE MATERIALIZED VIEW mv_r_from_view AS "
+      "SELECT id, v FROM mv_r_view;");
+  Run("CREATE MATERIALIZED VIEW mv_r_rand AS "
+      "SELECT id, RAND() AS r FROM mv_r_b;");
+  Run("CREATE MATERIALIZED VIEW mv_r_null AS "
+      "SELECT CASE WHEN v > 0 THEN 1 END AS x FROM mv_r_b;");
+
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_r_self").Value(),
+            true);
+  EXPECT_EQ(
+      database_->IsMaterializedViewFresh(*context_, "mv_r_from_view").Value(),
+      false);
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_r_rand").Value(),
+            false);
+
+  EXPECT_FALSE(Fails("DELETE FROM mv_r_self;")) << last_error_;
+  EXPECT_FALSE(Fails("ALTER TABLE mv_r_self RENAME TO mv_r_self2;"))
+      << last_error_;
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_r_self2").Value(),
+            false);
+  EXPECT_FALSE(Fails("REFRESH MATERIALIZED VIEW mv_r_self2;")) << last_error_;
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_r_self2").Value(),
+            true);
+
+  EXPECT_FALSE(Fails("ALTER TABLE mv_r_self2 RENAME TO mv_r_self3;"))
+      << last_error_;
+  EXPECT_FALSE(Fails("DELETE FROM mv_r_self3;")) << last_error_;
+  EXPECT_FALSE(Fails("ALTER TABLE mv_r_self3 RENAME TO mv_r_self2;"))
+      << last_error_;
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_r_self2").Value(),
+            false);
+
+  EXPECT_FALSE(Fails("DELETE FROM mv_r_b;")) << last_error_;
+  EXPECT_FALSE(Fails("REFRESH MATERIALIZED VIEW mv_r_null;")) << last_error_;
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_r_null").Value(),
+            true);
+
+  Run("CREATE TABLE mv_r_base2 (id INT64 PRIMARY KEY, v INT64);");
+  Run("INSERT INTO mv_r_base2 VALUES (1, 2);");
+  Run("CREATE MATERIALIZED VIEW mv_r_b2 AS SELECT id, v FROM mv_r_base2;");
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_r_b2").Value(),
+            true);
+  // Direct base rename is blocked while referenced, and the first_pid-keyed
+  // watch/epoch ensures even a low-level RenameTable round-trip invalidates.
+  ASSERT_TRUE(Fails("ALTER TABLE mv_r_base2 RENAME TO mv_r_base2_tmp;"));
+  const page_id_t base2_pid =
+      database_->GetTable(*context_, "mv_r_base2").Value().FirstPageId();
+  EXPECT_TRUE(database_->IsMvWatchedTable(base2_pid));
+  ASSERT_EQ(database_->BumpTableDataEpochInTxn(*context_, base2_pid),
+            Status::kSuccess);
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_r_b2").Value(),
+            false);
+  // Also verify TEMP view shadowing a persistent table marks MV stale.
+  Run("CREATE TEMP VIEW mv_r_base2 AS SELECT 1 AS id, 2 AS v;");
+  Run("CREATE MATERIALIZED VIEW mv_r_tmpv AS SELECT id, v FROM mv_r_base2;");
+  EXPECT_EQ(database_->IsMaterializedViewFresh(*context_, "mv_r_tmpv").Value(),
+            false);
+}
+
 }  // namespace tinylamb

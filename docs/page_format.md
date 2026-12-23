@@ -486,3 +486,19 @@ Catalog entries for `<table>` use disjoint 1-byte-tagged subkeys under
   strictly in memory. `NOT ENFORCED` `CHECK` constraints are validated at DDL
   time as declarative-only and are not persisted or exposed. `Table` exposes
   only `EnforcedCheckConstraints()` (`Proven`-safe).
+- **Materialized view freshness metadata (`functions_` key
+  `__matview_meta\x1e<lower_mv_name>`, `TLMVMD01`, `0x544C4D564D443031`)**:
+  `magic` (`u64`), `version` (`u8 = 1`), `flags` (`u8 = 0`; non-zero rejected
+  with `kCorrupt`), `self_first_pid` (`u64 != 0`), `self_data_epoch` (`u64`),
+  `base_count` (`u16`, `0..64`), followed by `base_count` strictly sorted
+  unique entries `(table_name: lowercase string, first_pid: u64 != 0,
+  data_epoch: u64)`. Guarded by `IsReservedFunctionsCatalogKey`.
+- **Per-table monotonic MV data epoch (`functions_` key
+  `__tinylamb_depoch__:<first_pid>`, `TLDEPO01`, `0x544C4445504F3031`)**:
+  `magic` (`u64`), `epoch` (`u64 >= 1`; absent reads as `0`). Keyed by
+  immutable `page_id_t first_pid` (decimal string) so `ALTER TABLE RENAME`
+  cannot lose or reset epoch history. Bumped transactionally inside DML on
+  tables watched by at least one materialized view (`IsMvWatchedTable`), so
+  uncommitted same-txn DML, committed cross-txn DML, and WAL-replay/crash
+  recovery all invalidate stale MVs without resetting on `ANALYZE`. Guarded by
+  `IsReservedFunctionsCatalogKey`.

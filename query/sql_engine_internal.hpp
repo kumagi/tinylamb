@@ -118,6 +118,9 @@ std::optional<AnalyzeRequest> ParseAnalyze(std::string_view sql);
 StatusOr<Executor> ExecuteAnalyze(Database& database, TransactionContext& ctx,
                                   const AnalyzeRequest& request);
 
+std::unique_ptr<RefreshMaterializedViewStatement> ParseRefreshMaterializedView(
+    std::string_view sql, std::string* error_out);
+
 struct CreateDropStatisticsRequest {
   bool is_drop{false};
   bool if_exists_or_not_exists{false};
