@@ -528,9 +528,9 @@ class Finding:
     return (self.header, self.symbol, self.category)
 
 
-# Grounded in live `opt/unified-v3` @ `00c779b8` + `p2/jit-2j-slice-b3` @ `b911858f`
-# (105 entries across 23 always-on governed headers; 0 due G0, 0 due G1, 0 due G2;
-# down from 153 at `g1-base`, 174 at `g0-base`, and 191 at `7c4cde52`).
+# Grounded in live `opt/unified-v3` @ `a4f6ddcf` (80 entries across 23 always-on
+# governed headers; 0 due G0, 0 due G1, 0 due G2; G3=75, G4=5; down from 105 at
+# `g2-base`, 153 at `g1-base`, 174 at `g0-base`, and 191 at `7c4cde52`).
 # Strictly monotonic-decreasing: never add entries (outside coordinator-approved
 # `DEFAULT_BASELINE_EXEMPTIONS`) or bump `due_phase`.
 # `due_phase` is the gate by which the item MUST be deleted or wired:
@@ -539,7 +539,6 @@ class Finding:
 DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     # --- Wave F targeted hooks ---
     ("executor/detail/pipeline/pipeline_ir.hpp", "PipelineGraph::partition_chains", "never_written"): AllowEntry(4, "wire", "4-J L12 PartitionWiseStageChain producer in pipeline_lowering"),
-    ("expression/exact_sum.hpp", "ExactF64Sum::AddScaled", "zero_caller"): AllowEntry(3, "delete", "3-J/1-S use TryAddScaled (non-throwing) or delete"),
     # --- executor/detail/cost_model.hpp ---
     ("executor/detail/cost_model.hpp", "PlanCost::net_io", "unused_field"): AllowEntry(4, "wire", "4-C/5-4 distributed cost model (wire or drop by G4)"),
     ("executor/detail/cost_model.hpp", "Weights::network_byte_factor", "unused_field"): AllowEntry(4, "wire", "4-C/5-4 distributed cost model (wire or drop by G4)"),
@@ -596,29 +595,16 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     # --- plan/cascades.hpp ---
     ("plan/cascades.hpp", "ExpressionRejectsNullsOnColumn", "zero_caller"): AllowEntry(3, "delete", "3-C Memo/rule cleanup (wire or delete)"),
     ("plan/cascades.hpp", "LogicalProperties::Determines", "zero_caller"): AllowEntry(3, "wire", "3-C FD-based rewrite/order DFSA or delete"),
-    ("plan/cascades.hpp", "LogicalProperties::HasKey", "zero_caller"): AllowEntry(3, "wire", "3-C UniqueAggElim/Memo refresh or delete"),
-    ("plan/cascades.hpp", "Memo::MergeGroups", "zero_caller"): AllowEntry(3, "wire", "3-C structural-hash Memo Union-Find"),
     ("plan/cascades.hpp", "Memo::MutableColumns", "zero_caller"): AllowEntry(3, "wire", "3-C ColumnId synthetic registration"),
-    ("plan/cascades.hpp", "SearchEngine::ConsumedSteps", "zero_caller"): AllowEntry(3, "delete", "3-C task-stack Cascades (wire EXPLAIN or rename *ForTest)"),
-    ("plan/cascades.hpp", "SearchEngine::OptimizeSteps", "zero_caller"): AllowEntry(3, "delete", "3-C task-stack Cascades (wire EXPLAIN or rename *ForTest)"),
-    ("plan/cascades.hpp", "SearchEngine::PrunedBranches", "zero_caller"): AllowEntry(3, "delete", "3-C task-stack Cascades (wire EXPLAIN or rename *ForTest)"),
-    ("plan/cascades.hpp", "SearchEngine::QueryComplexityScore", "zero_caller"): AllowEntry(3, "delete", "3-C task-stack Cascades (wire EXPLAIN or rename *ForTest)"),
-    ("plan/cascades.hpp", "SearchEngine::SetOptimizeStepLimit", "zero_caller"): AllowEntry(3, "delete", "3-C task-stack Cascades (wire or rename *ForTest)"),
     # --- plan/ir/column_id.hpp ---
     ("plan/ir/column_id.hpp", "ColumnRegistry::FindTableByAlias", "zero_caller"): AllowEntry(3, "wire", "3-C ColumnId full migration"),
     ("plan/ir/column_id.hpp", "ColumnRegistry::RegisterSynthetic", "zero_caller"): AllowEntry(3, "wire", "3-C ColumnId synthetic columns"),
-    ("plan/ir/column_id.hpp", "ColumnRegistry::TableCount", "zero_caller"): AllowEntry(3, "delete", "3-C ColumnId migration (wire or delete)"),
-    ("plan/ir/column_id.hpp", "RelBitSet::IsInline", "zero_caller"): AllowEntry(3, "delete", "3-C rename *ForTest or delete"),
-    # --- plan/search/order_fsm.hpp ---
-    ("plan/search/order_fsm.hpp", "BasicOrderingEquivalenceSet::Equivalent", "zero_caller"): AllowEntry(3, "wire", "3-C order DFSA or delete"),
-    ("plan/search/order_fsm.hpp", "BasicOrderingEquivalenceSet::Find", "zero_caller"): AllowEntry(3, "wire", "3-C order DFSA or delete"),
     # --- table/pax_chunk/pax_chunk.hpp ---
     ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::dbl_max", "write_only"): AllowEntry(3, "wire", "3-J C5 DOUBLE min/max summary"),
     ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::dbl_min", "write_only"): AllowEntry(3, "wire", "3-J C5 DOUBLE min/max summary"),
     ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::has_dbl_min_max", "write_only"): AllowEntry(3, "wire", "3-J C5 DOUBLE min/max summary"),
     ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::has_exact_int_sum", "write_only"): AllowEntry(3, "wire", "3-J C5 exact INT sum summary"),
     ("table/pax_chunk/pax_chunk.hpp", "BuildPaxDictCodeRemap", "zero_caller"): AllowEntry(3, "wire", "3-J C7 dict-code join remap"),
-    ("table/pax_chunk/pax_chunk.hpp", "DeserializePaxNativeBlock", "zero_caller"): AllowEntry(3, "delete", "3-J PAX cleanup (wire or rename *ForTest)"),
     ("table/pax_chunk/pax_chunk.hpp", "GetPaxNativeSchemeHistogram", "zero_caller"): AllowEntry(3, "delete", "3-J PAX cleanup (wire or rename *ForTest)"),
     ("table/pax_chunk/pax_chunk.hpp", "ResetPaxNativeSchemeHistogram", "zero_caller"): AllowEntry(3, "delete", "3-J PAX cleanup (wire or rename *ForTest)"),
     # --- table/tlcs_file.hpp ---
@@ -635,25 +621,13 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::int_max", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary (unmasked by require_owner_type_in_file)"),
     ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::int_min", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary (unmasked by require_owner_type_in_file)"),
     ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::row_count", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary (unmasked by require_owner_type_in_file)"),
-    ("table/tlcs_file.hpp", "TlcsFile::BufferPin::dir_group", "write_only"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime"),
-    ("table/tlcs_file.hpp", "TlcsFile::BufferPin::file", "write_only"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime (unmasked by require_owner_type_in_file)"),
-    ("table/tlcs_file.hpp", "FinalizeTlcsFile", "zero_caller"): AllowEntry(3, "delete", "3-J TLCS v5 cleanup (wire or rename *ForTest)"),
     ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary", "zero_caller"): AllowEntry(3, "wire", "3-J C5 TLCS block summary"),
     ("table/tlcs_file.hpp", "TlcsFile::BlockIntBounds", "zero_caller"): AllowEntry(3, "wire", "3-J C3/C14 TLCS block bounds"),
     ("table/tlcs_file.hpp", "TlcsFile::BufferPin", "zero_caller"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime"),
     ("table/tlcs_file.hpp", "TlcsFile::BufferPin::Chunk", "zero_caller"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime"),
-    ("table/tlcs_file.hpp", "TlcsFile::BufferPin::CopyOwned", "zero_caller"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime"),
     ("table/tlcs_file.hpp", "TlcsFile::BufferPin::IsPinned", "zero_caller"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime"),
-    ("table/tlcs_file.hpp", "TlcsFile::DictKinds", "zero_caller"): AllowEntry(3, "wire", "3-J C1/C7 TLCS dict binding"),
     ("table/tlcs_file.hpp", "TlcsFile::Dictionary", "zero_caller"): AllowEntry(3, "wire", "3-J C1/C7 TLCS dict binding"),
-    ("table/tlcs_file.hpp", "TlcsFile::Dicts", "zero_caller"): AllowEntry(3, "wire", "3-J C1/C7 TLCS dict binding"),
-    ("table/tlcs_file.hpp", "TlcsFile::GetColumnAccessTelemetry", "zero_caller"): AllowEntry(3, "delete", "3-J TLCS cleanup (wire or rename *ForTest)"),
-    ("table/tlcs_file.hpp", "TlcsFile::IsPagedDirectory", "zero_caller"): AllowEntry(3, "delete", "3-J TLCS cleanup (wire or rename *ForTest)"),
-    ("table/tlcs_file.hpp", "TlcsFile::Path", "zero_caller"): AllowEntry(3, "delete", "3-J TLCS cleanup (wire or delete)"),
     ("table/tlcs_file.hpp", "TlcsFile::PinBlockColumn", "zero_caller"): AllowEntry(3, "wire", "3-J C6 BufferPin lifetime"),
-    ("table/tlcs_file.hpp", "TlcsFile::ResetColumnAccessTelemetry", "zero_caller"): AllowEntry(3, "delete", "3-J TLCS cleanup (wire or rename *ForTest)"),
-    ("table/tlcs_file.hpp", "TlcsFile::SetColumnAccessTelemetryEnabled", "zero_caller"): AllowEntry(3, "delete", "3-J TLCS cleanup (wire or rename *ForTest)"),
-    ("table/tlcs_file.hpp", "TlcsFile::StreamBlockCacheLimitBytes", "zero_caller"): AllowEntry(3, "delete", "3-J TLCS cleanup (wire or rename *ForTest)"),
     ("table/tlcs_file.hpp", "TlcsFile::SummarizeBlockAllVisible", "zero_caller"): AllowEntry(3, "wire", "3-J C5 TLCS block summary"),
 }
 
@@ -662,12 +636,7 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
 # from `DEFAULT_ALLOWLIST`) and keys already present in `--baseline` fail
 # closed, and whenever any exemption is exercised `len(DEFAULT_ALLOWLIST)` MUST
 # stay strictly less than `len(baseline_allowlist)`.
-DEFAULT_BASELINE_EXEMPTIONS: dict[tuple[str, str, str], BaselineExemption] = {
-    # Pre-existing g1-base sibling field unmasked when p2/sq-autoanalyze-psp
-    # drops unrelated `re.gen`/`cr.gen` reads in `query/sql_engine.cpp` (#477).
-    # (All 25 G1 exemptions are now present in `g1-base/lints/wiring.json`.)
-    ("expression/tile_view.hpp", "TileDictMeta::gen", "write_only"): BaselineExemption(2, "unmasked_preexisting", "g1-base sibling of TileDictMeta::dict_id; unmasked by dropping re.gen/cr.gen in query/sql_engine.cpp (#477)"),
-}
+DEFAULT_BASELINE_EXEMPTIONS: dict[tuple[str, str, str], BaselineExemption] = {}
 
 
 # ---------------------------------------------------------------------------

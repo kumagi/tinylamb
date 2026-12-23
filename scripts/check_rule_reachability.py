@@ -108,6 +108,36 @@ EXPECTED_SHADOWED_RULES: dict[str, ShadowedRule] = {
             "scheduled for removal in Phase 3 (3-C)."
         ),
     ),
+    "cbo:outer_join_associativity": ShadowedRule(
+        due_phase=3,
+        source_file="plan/cascades.cpp",
+        reason=(
+            "Shadowed by CD-C join_enumeration (#573, claims mixed inner/outer/"
+            "semi/anti join blocks); matches kShadowedByJoinEnumeration in "
+            "query/sql_rule_reachability_test.cpp; scheduled for retirement in "
+            "p3/plan-3c-7-consolidate (#620)."
+        ),
+    ),
+    "cbo:semi_join_inner_join_reorder": ShadowedRule(
+        due_phase=3,
+        source_file="plan/cascades.cpp",
+        reason=(
+            "Shadowed by CD-C join_enumeration (#573, claims mixed inner/outer/"
+            "semi/anti join blocks); matches kShadowedByJoinEnumeration in "
+            "query/sql_rule_reachability_test.cpp; scheduled for retirement in "
+            "p3/plan-3c-7-consolidate (#620)."
+        ),
+    ),
+    "cbo:semi_join_commutativity": ShadowedRule(
+        due_phase=3,
+        source_file="plan/cascades.cpp",
+        reason=(
+            "Shadowed by CD-C join_enumeration (#573, claims mixed inner/outer/"
+            "semi/anti join blocks); matches kShadowedByJoinEnumeration in "
+            "query/sql_rule_reachability_test.cpp; scheduled for retirement in "
+            "p3/plan-3c-7-consolidate (#620)."
+        ),
+    ),
 }
 
 _CPP_COMMENT_OR_STR_RE = re.compile(
