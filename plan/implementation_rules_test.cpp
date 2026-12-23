@@ -506,13 +506,86 @@ TEST_F(ImplementationRulesTest,
   LogicalExpression naa = memo.Get(root).expressions.front();
   naa.operation = LogicalOperator::kAntiJoin;
   naa.join_type = static_cast<uint8_t>(JoinKind::kNullAwareAnti);
-  for (const Expression& pred : {non_equi, equi_subq}) {
+  naa.predicate = equi;
+  EXPECT_TRUE(anti_nl
+                  .Apply(memo, root, naa, children, PhysicalProperties{},
+                         RuleContext::Empty())
+                  .empty());
+  for (const Expression& pred :
+       {non_equi, equi_subq, ConstantValueExp(Value(false)),
+        ConstantValueExp(Value())}) {
     naa.predicate = pred;
-    EXPECT_TRUE(anti_nl
-                    .Apply(memo, root, naa, children, PhysicalProperties{},
-                           RuleContext::Empty())
-                    .empty());
+    const auto alts = anti_nl.Apply(memo, root, naa, children,
+                                    PhysicalProperties{}, RuleContext::Empty());
+    ASSERT_EQ(alts.size(), 1U);
+    const auto prod = std::dynamic_pointer_cast<ProductPlan>(alts[0].plan);
+    ASSERT_NE(prod, nullptr);
+    EXPECT_EQ(prod->Kind(), JoinKind::kNullAwareAnti);
+    EXPECT_TRUE(prod->PrefersBatchNestedLoop());
   }
+
+  const Plan rd_plan = std::make_shared<ValuesPlan>(
+      Schema("r", {Column("k", ValueType::kDouble)}),
+      std::vector<Row>{Row({Value(2.0)})});
+  const std::vector<BestPlan> mixed_children{
+      children[0], BestPlan{.plan = rd_plan, .estimated_rows = 1.0}};
+  naa.predicate = equi;
+  EXPECT_TRUE(FindRule("hash_join")
+                  .Apply(memo, root, naa, mixed_children, PhysicalProperties{},
+                         RuleContext::Empty())
+                  .empty());
+  const auto mixed_alts =
+      anti_nl.Apply(memo, root, naa, mixed_children, PhysicalProperties{},
+                    RuleContext::Empty());
+  ASSERT_EQ(mixed_alts.size(), 1U);
+  const auto mixed_prod =
+      std::dynamic_pointer_cast<ProductPlan>(mixed_alts[0].plan);
+  ASSERT_NE(mixed_prod, nullptr);
+  EXPECT_EQ(mixed_prod->Kind(), JoinKind::kNullAwareAnti);
+  EXPECT_TRUE(mixed_prod->PrefersBatchNestedLoop());
+
+  auto drain_naa = [&](const Plan& l_in, const Plan& r_in,
+                       const Expression& pred) {
+    LogicalExpression e = naa;
+    e.predicate = pred;
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = l_in, .estimated_rows = 4.0},
+        BestPlan{.plan = r_in, .estimated_rows = 4.0}};
+    const auto alts = anti_nl.Apply(memo, root, e, ch, PhysicalProperties{},
+                                    RuleContext::Empty());
+    EXPECT_EQ(alts.size(), 1U);
+    TransactionContext tx = db_->BeginContext();
+    auto exec_or = PipelineLowering::LowerToExecutor(alts[0].plan, tx);
+    EXPECT_TRUE(exec_or.HasValue()) << ToString(exec_or.GetStatus());
+    std::vector<Row> rows;
+    if (exec_or.HasValue()) {
+      Row row;
+      while (exec_or.Value()->Next(&row, nullptr)) {
+        rows.push_back(row);
+      }
+      EXPECT_SUCCESS(exec_or.Value()->GetStatus());
+    }
+    EXPECT_SUCCESS(tx.Abort());
+    return rows;
+  };
+  const Plan l_vals = std::make_shared<ValuesPlan>(
+      Schema("l", {Column("k", ValueType::kInt64)}),
+      std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})}),
+                       Row({Value(int64_t{3})}), Row({Value()})});
+  const Plan r_empty = std::make_shared<ValuesPlan>(
+      Schema("r", {Column("k", ValueType::kDouble)}), std::vector<Row>{});
+  const Plan r_with_null = std::make_shared<ValuesPlan>(
+      Schema("r", {Column("k", ValueType::kDouble)}),
+      std::vector<Row>{Row({Value(2.0)}), Row({Value()})});
+  const Plan r_int_two = std::make_shared<ValuesPlan>(
+      Schema("r", {Column("k", ValueType::kInt64)}),
+      std::vector<Row>{Row({Value(int64_t{2})})});
+  EXPECT_EQ(drain_naa(l_vals, rd_plan, equi).size(), 2U);
+  EXPECT_EQ(drain_naa(l_vals, r_with_null, equi).size(), 0U);
+  EXPECT_EQ(drain_naa(l_vals, r_empty, equi).size(), 4U);
+  EXPECT_EQ(drain_naa(l_vals, r_int_two, non_equi).size(), 2U);
+  EXPECT_EQ(drain_naa(l_vals, r_empty, ConstantValueExp(Value())).size(), 4U);
+  EXPECT_EQ(drain_naa(l_vals, rd_plan, ConstantValueExp(Value())).size(), 0U);
 }
 
 TEST_F(ImplementationRulesTest, NestedLoopJoinMergesPlainCrossAndBatchNonEqui) {

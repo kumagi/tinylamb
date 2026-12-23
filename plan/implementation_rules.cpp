@@ -6337,12 +6337,16 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
   const bool is_outer =
       kind && (*kind == JK::kLeftOuter || *kind == JK::kRightOuter ||
                *kind == JK::kFullOuter);
+  const bool is_null_aware_anti = kind && *kind == JK::kNullAwareAnti;
   // Non-inner hash and merge join rules reject residuals containing subqueries
   // (ExpressionContainsQuery), so let nested loop serve equi+subquery
   // predicates for them.
   const bool skip_equi_gate = allow_equi || (kind && *kind != JK::kInner &&
                                              ExpressionContainsQuery(pred));
-  if ((!wrap_sel && !is_outer && IsConst(pred) &&
+  // kNullAwareAnti with constant FALSE/NULL depends on whether RHS is empty
+  // (empty RHS preserves LHS rows; non-empty RHS rejects all LHS rows on NULL),
+  // so keep the lazy 3VL nested-loop fallback when hash_join cannot run.
+  if ((!wrap_sel && !is_outer && !is_null_aware_anti && IsConst(pred) &&
        (AsConst(pred).IsNull() || !AsConst(pred).Truthy())) ||
       (!skip_equi_gate && HasCompatEquiPair(pred, left.plan, right.plan))) {
     return {};
@@ -8385,12 +8389,15 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
               return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
                                         JK::kSemi, false, &a.ctx, &a.m);
             case LO::kAntiJoin:
-              if (a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti) ||
-                  !a.le.predicate || !*a.le.predicate) {
+              if (!a.le.predicate || !*a.le.predicate) {
                 return {};
               }
-              return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
-                                        JK::kAnti, false, &a.ctx, &a.m);
+              return BatchNestedLoopFor(
+                  a.le.predicate, a.ch[0], a.ch[1],
+                  a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)
+                      ? JK::kNullAwareAnti
+                      : JK::kAnti,
+                  false, &a.ctx, &a.m);
             default:
               return {};
           }
