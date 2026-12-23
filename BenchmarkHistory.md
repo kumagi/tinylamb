@@ -6,6 +6,114 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-23 — Phase 4 (G4) final gate (`539194fc0` / `7c4cde52` / `e7f9b267` → `86fe736b0`, test-only `76864898c`, offline `koguma`)
+
+Quiet 4-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
+with AVX-512, 117.91 GiB RAM) comparing `539194fc0` (baseline), `7c4cde52` (`wave-f-base`), and
+`141c48e7` (`g3-base`, binaries `e7f9b267`) against `86fe736b0` (Phase 4: `4C-1..5` real `LpBound`/
+`CS2`/`IBJS`/`FactorJoin` CE, `IN` `IndexOnlyScan` + `IndexSkipScan`, 2-ineq `IEJoin`, `RPT+`
+`MergeJoin`, `VECTOR_SEARCH` CBO, `LookupJoin` `LEFT`/`SEMI`/`ANTI`, sorted `SetOp`; `4S-1..4`
+`OptimizeLogical` widening, 2-child `kApply`, `MERGE`/`UPDATE...FROM` canonical pipeline, `-3,363`
+LOC AST-rewrite/legacy-`cte_dag` retirement; `4P-1..7` `L12` `PipelinePartitionChain`, `L23`/`L8b`
+columnar OOC spill + NT-store SWC, `L24`/`R18` skew split, `K6` SIMD/DABA/SegTree windows, `K15`
+tiled tuple sort, `K10` 8 KiB `COUNT(DISTINCT)` bitset; `4J-A..C` `M12` async `RunStage`/
+`ReduceStage` tier-up + `JitAsyncTierUp.tla`; **Cycle 3 fixes** for `ExternalSorter` tiled K15
+spilled-run budget, TopN `8K` sync sort threshold, exact-only `TryOptimizeLogicalSelect` plan
+cache, discriminated `UNION ALL` CTE specialization + PK-FD pruning, projection pushdown/pruning
+through `kLeftOuter`/`kSelection`/`kSingle`, and `FactorJoin`/filter-push fixes; **100 commits**
+over `g3-base`, **228** over `g2-base`, **318** over `g1-base`, **456** over `g0-base`, **570**
+over `wave-f-base`). Test-only commits `b35fef5a7` (`sql_engine_extra_test.cpp`) and `76864898c`
+(`pipeline_p3b_test.cpp`, `+1` line `TINYLAMB_MAX_THREADS=1`) follow; production binaries are
+byte-for-byte identical to `86fe736b0`. Toolchain/flags identical to G0–G3 (`RelWithDebInfo`
+`-O2 -g -DNDEBUG`, Debian `clang-23`, `LLVM 23.1.6`, `ld.bfd`, `TINYLAMB_ALLOCATOR=system`,
+`TINYLAMB_ENABLE_LLVM_JIT=ON`, `TINYLAMB_ENABLE_GOOGLESQL=ON`); fresh DB files per binary.
+
+- **Production C/C++ LOC** (strict, excl. `tools/`, `cloud/`, `benchmark/`, `*_test*`, `*_fuzz*`,
+  `*_benchmark*`, `testdata/`): `516 files, 461,813 physical / 442,872 non-blank` at `86fe736b0`
+  vs `515 / 445,090 / 426,577` at `g3-base` (`+1 / +16,723 / +16,295`; prod `.hpp`/`.cpp` shortstat
+  `g3-base..76864898c`: `88 files, +22,418 / -5,695`).
+- **`check_wiring.py --strict-stale --phase 4`**: PASS (**`0` allowlisted** across 21 headers /
+  1,060 symbols; `by_cat: none; due: none`).
+
+### Binary SHA-256 prefixes (12 hex)
+
+| Binary | `g3-base` (`e7f9b267`) | `86fe736b0` (G4) |
+|---|---|---|
+| `tinylamb` | `59c55df48322` | `d87952e10891` |
+| `tinylamb_server` | `b6e50505528d` | `c6786bd0ad0c` |
+| `tinylamb_tpcds_compare` | `51dd47ad9849` | `cdb7a698c9de` |
+| `tinylamb_tpcds_benchmark` | `5555a18e2121` | `a1db4de3b3e4` |
+| `tinylamb_tpcc_benchmark` | `3eb309449a51` | `380c2cb066b0` |
+| `tinylamb_ooc_baseline_measure` | `93b0827a5d7e` | `8814428945f9` |
+| `tinylamb_expression_jit_benchmark` | `199d10d44c06` | `4a47d2e3a3b3` |
+| `jit_test` | `58a62f93f86e` | `057ef719f3d4` |
+
+### Paired `roadmap_bench.py` A/B (`86fe736b0`, `< 1.000x` is faster, 0 row/digest diffs)
+
+| Lane | vs `539194fc0` | vs `wave-f-base` | vs `g3-base` |
+|---|---|---|---|
+| `sql_session@1T` (500k) | **`0.683x`** (geo `0.657x`) | **`0.709x`** (geo `0.696x`) | `0.991x` (geo `0.969x`) |
+| `sql_session@8T` (500k) | **`0.572x`** (geo `0.764x`) | **`0.603x`** (geo `0.756x`) | **`0.839x`** (geo `1.072x`\*) |
+| `sql_micro@1T` / `@8T` | `0.996x` / `0.991x` | `0.970x` / `0.962x` | `1.003x` / `0.998x` |
+| `ooc_sql@1G` / `@512M` | **`0.922x`** / **`0.942x`** | **`0.913x`** / **`0.921x`** | `0.987x` / `1.000x` |
+| `ooc_spill@32M/8M` / `@64M/8M` | `0.965x` / `0.975x` | `0.951x` / `0.947x` | `0.995x` / `0.989x` |
+| `tpcds@1T` total | **`0.404x`** (`1242.8 ms`) | **`0.647x`** | **`0.855x`** (geo `0.85x`) |
+| `tpcds@1T` exec | **`0.635x`** (`647.9 ms`) | **`0.709x`** | **`0.962x`** (geo `0.967x`) |
+| `tpcds@1T` plan | **`0.290x`** (`594.9 ms`) | **`0.592x`** | **`0.762x`** (geo `0.672x`) |
+| `tpcds@8T` total | **`0.449x`** (`1307.1 ms`) | **`0.686x`** | **`0.893x`** (geo `0.90x`) |
+| `tpcds@8T` exec | **`0.785x`** (`651.3 ms`) | **`0.792x`** | `1.009x` (geo `1.037x`) |
+| `tpcds@8T` plan | **`0.315x`** (`655.8 ms`) | **`0.605x`** | **`0.802x`** (geo `0.708x`) |
+| `tpcds` peak RSS MiB (1T / 8T) | `400.0 / 466.5 → 322.2 / 378.3` | `435.0 / 488.9 → 322.2 / 378.3` | `319.9 / 371.3 → 322.2 / 378.3` |
+
+\*`sql_session@8T` `scan_filter_agg` (`0.97 → 2.78 ms`, `2.88x`; compact `3.01x`) reflects M12 async
+JIT compile-in-flight under `warmup=1`: rep 0 is `~80 ms` faster (`228.4 → 148.6 ms`), reps 1–6 run
+Tier C0 during ~18 ms background compile, and rep 7+ snaps to `0.89–0.94 ms` (faster than G3's
+`0.94–1.28 ms`).
+
+- **`scripts/bench_gate.py --threshold-pct 10` — 3/3 PASS (12/12 aggregate metrics each)**:
+  vs `539194fc0` `geomean_ratio=0.8295x` (`median=0.8603x`); vs `wave-f-base` `0.8422x`
+  (`0.8814x`); vs `g3-base` **`0.9989x` (`0.9969x`)**.
+- **G4 headline highlights**:
+  - `tpcds` vs G3: `q6` exec **`0.426x`** (1T) / **`0.556x`** (8T), `q49` **`0.826x`** /
+    **`0.714x`**, `q80` **`0.671x`** (total **`0.06x`** 1T / **`0.05x`** 8T); `q4 41.7`, `q11 23.6`,
+    `q74 23.7 ms` (1T, down from `125.0 / 77.8 / 41.7 ms` in Cycle 2). `tpcds --numeric`: `1T`
+    `1469.7 → 1487.3 ms` (`1.012x`, plan `774.2 → 622.0`), `8T` `1115.8 → 1125.6 ms` (`1.009x`,
+    plan `819.9 → 681.4`).
+  - `ooc_spill` `spill_window_full`: `32M/8M` `1368.9 → 1374.7 ms` (`1.004x/G3`), `64M/8M`
+    `1384.6 → 1366.1 ms` (`0.987x/G3`), recovered from Cycle 2's `1721.6 / 1724.2 ms`.
+  - `sql_micro@8T` `groupby_high_card_topk`: `160.51 → 157.87 ms` (`0.984x/G3`, recovered from
+    `186.1 ms`).
+  - `expression_jit_benchmark` (CPU 0, 5-run median): `100k` `0.0779 ms` (`comp=0.0997,
+    bind=1.5573`); `1M` `0.8234 ms` (`comp=0.0889, bind=1.3074`; vs `base 2.9314`, `wavef 1.5494`).
+  - `Q6` real SQL (100k, cold exec): `8T` `47.68 (G3) → 17.90 ms` (`async_tier_submits=2`,
+    `jit_compile_ms=15.53`); `1T` `45.51 → 46.81 ms`.
+  - `ce_bench` vs `g3-base` (0 row diffs): `4k`/`40k`/`200k`/`reopen` root geo **`0.930–0.934x`**
+    (p90 **`0.739–0.855x`**, `join_3way 0.526–0.554x`, `join_composite 0.591–0.661x`, `200k
+    join_pk_fk 0.899x`); `oor_append 1.000x`.
+  - `cardinality_oracle` (`6/6`, `failed=0`, `row_diffs=0`, `hits=50, misses=0`): `gm_ce=2.168`,
+    `gm_search=1.000`, `gm_cost=1.835`, `gm_total=3.979`, **`gm_qerr=4.45`** (down from G3 `14.92`).
+  - `probe_s10` (0 SHA diffs): `q7_tpch` `1T 4.81 → 5.09 ms`, `8T 2.60 → 2.74 ms`; `q19_tpch`
+    `1T 3.36 → 3.43 ms`, `8T 2.35 → 2.36 ms`.
+- **Cycle 3 (`86fe736b0` + test-only `b35fef5a7`, `76864898c`) verification**:
+  - `BUILD_OK` (`non_c2y_warnings=14`, `0` prod), 8/8 lints + python unittests PASS, CTest `-LE
+    scale`: `7,920/7,921` (`572.81s`) + fixed `1/1` = **`7,921/7,921` (1 skipped, 0 failed)**, Tier
+    A/D PASS, LLVM-OFF & ASan/UBSan (`PipelineP3bTest.TopNK15SkipsSyncCompileBelowMinRows` test-only
+    fix `76864898c` verified default/`4T`/`DISABLE_STAGE_JIT=1`), `check_rule_reachability --phase 4
+    --check-doc` PASS (`59/59`, `0` errors/downgrades), `check_jit_ir_gate --gate G4` PASS
+    (`MemoryEffects::unknown=0`, `rsp 3.4–4.3%`, `ga_simd=3/16`), `optimizer_probes [G4]` **53/53
+    PASS** (`q_geo=1.1129`, `scale_joins=2/2`), `frontier_bench [G4]` **7/7 ok|YES**
+    (`async_tier_up_parity submits=2/0`, `merge_forced_spill spill=223554B`), `tpcds --audit
+    --reopen` `94/94` (`total_spill_bytes=0`) & `--numeric --audit` `94/94`.
+  - Fuzzers (seed `20261224`): `rule_fuzzer` (131s), `sql_oracle` (182s), `expr_oracle` (182s),
+    `griffin` (182s) **0 findings**; 30m `sql_ooc_fuzz` **461 sessions / 177,542 stmts /
+    `pure_pipeline=2,176/2,176` / `1,669` spilled / `10.23 GB` spill / `max_partition_depth=8` /
+    `43,139` injections / `989` crashes / `714` reopens / `ignored_findings=0` — no findings**.
+- **G4 → Phase 5 follow-ups**: narrow Step 2.5 `UNION ALL` CTE specialization exception documented
+  in `plan/ir/cte_registry.hpp`; `f19809f98` held LGTM (`p4/plan-decorrelate-cte`);
+  `p4/pipe-r17-prefix-chain-wip` (`e2e679298`); `q35`/`q10` `kMark build_left`; `q41` DF past
+  `Aggregate`; `q33`/`q60`/`q56` `plan_ms 43–54 ms`; `kNumeric` `CompactState`; `sql_session` async
+  warmup policy.
+
 ## 2026-12-23 — Phase 3 (G3) final gate (`539194fc0` / `7c4cde52` / `9294b6c9` → `e7f9b267`, test-only `0fb5237c`, offline `koguma`)
 
 Quiet 4-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
