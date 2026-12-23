@@ -707,6 +707,7 @@ class OocGroupAggSink final : public PipelineSink {
   };
   CompactWritePlan compact_write_plan_{CompactWritePlan::kThreadLocal};
   uint8_t compact_partition_count_{0};
+  uint64_t skew_hot_key_rows_absorbed_{0};
   bool has_collection_agg_{false};
   std::optional<slot_t> single_distinct_child_slot_;
   std::vector<size_t> shared_distinct_agg_indices_;

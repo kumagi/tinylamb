@@ -3442,5 +3442,149 @@ TEST(PipelineP3bTest, TopNK15OracleAllKeyTypesAndEmbeddedNul) {
   EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
 }
 
+TEST(PipelineP3bTest, L24PartitionOwnedParallelBuildUsesFourXPartitions) {
+  TestKnobsGuard knobs(64ULL << 20);
+  QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(32ULL << 20, 32ULL << 20, 50));
+  PipelineContext ctx(nullptr, std::move(grant));
+  const Schema schema(
+      "in", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "out", {Column("k", ValueType::kInt64), Column("cnt", ValueType::kInt64),
+              Column("s", ValueType::kInt64)});
+  auto cnt = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  auto sum = AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"));
+  OocGroupAggSink sink(schema, {ColumnValueExp("k")},
+                       std::vector<Expression>{cnt, sum}, out_schema);
+  constexpr size_t kWorkers = 4;
+  ASSERT_EQ(sink.Init(&ctx, kWorkers), Status::kSuccess);
+
+  std::unordered_map<int64_t, std::pair<int64_t, int64_t>> oracle;
+  for (size_t w = 0; w < kWorkers; ++w) {
+    DataChunk chunk(schema, 2000);
+    for (int64_t i = 0; i < 2000; ++i) {
+      const int64_t k = (i * 17 + static_cast<int64_t>(w)) % 1500;
+      const int64_t v = (i % 97) - 48;
+      chunk.Append(Row({Value(k), Value(v)}));
+      auto& e = oracle[k];
+      e.first += 1;
+      e.second += v;
+    }
+    ASSERT_EQ(TestConsumeChunk(sink, &ctx, w, chunk), Status::kSuccess);
+  }
+  ASSERT_EQ(sink.Combine(&ctx), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  ASSERT_EQ(src->Open(&ctx), Status::kSuccess);
+
+  std::ostringstream dumped;
+  sink.DumpExplain(dumped, 0);
+  const std::string explain = dumped.str();
+  EXPECT_NE(explain.find("compact_merge_width=16"), std::string::npos)
+      << explain;
+  EXPECT_TRUE(explain.find("write_plan=partition_owned(P=16)") !=
+                  std::string::npos ||
+              explain.find("write_plan=reserved_range") != std::string::npos)
+      << explain;
+
+  size_t seen_groups = 0;
+  DataChunk out;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*src, &ctx, &out));
+    if (!got) break;
+    for (size_t r = 0; r < out.Size(); ++r) {
+      const int64_t k = out.ColumnAt(0).ValueAt(r).AsInt64();
+      ASSERT_TRUE(oracle.contains(k));
+      EXPECT_EQ(out.ColumnAt(1).ValueAt(r).AsInt64(), oracle[k].first);
+      EXPECT_EQ(out.ColumnAt(2).ValueAt(r).AsInt64(), oracle[k].second);
+      ++seen_groups;
+    }
+  }
+  EXPECT_EQ(seen_groups, oracle.size());
+}
+
+TEST(PipelineP3bTest, R18SkewHotKeySplitAbsorbsHotKeysUnderSpill) {
+  TestKnobsGuard knobs(16ULL << 20);
+  QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      coord.AcquireGrant(size_t{256} << 10, size_t{256} << 10, 50));
+  PipelineContext ctx(nullptr, std::move(grant));
+  const Schema schema(
+      "in", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "out", {Column("k", ValueType::kInt64), Column("cnt", ValueType::kInt64),
+              Column("s", ValueType::kInt64)});
+  auto cnt = AggregateExpressionExp(AggregationType::kCount, nullptr);
+  auto sum = AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"));
+  OocGroupAggSink sink(schema, {ColumnValueExp("k")},
+                       std::vector<Expression>{cnt, sum}, out_schema);
+  ASSERT_EQ(sink.Init(&ctx, 1), Status::kSuccess);
+
+  std::unordered_map<int64_t, std::pair<int64_t, int64_t>> oracle;
+  int64_t null_cnt = 0;
+  int64_t null_sum = 0;
+  int64_t next_cold = 1000;
+  for (int t = 0; t < 24; ++t) {
+    DataChunk chunk(schema, 256);
+    for (int i = 0; i < 256; ++i) {
+      const int64_t v = (t * 256 + i) % 31 - 15;
+      if (i % 10 == 0) {
+        if (i % 30 == 0) {
+          chunk.Append(Row({Value{}, Value(v)}));
+          null_cnt += 1;
+          null_sum += v;
+        } else {
+          const int64_t hk = (i % 20 == 0) ? 0 : 1;
+          chunk.Append(Row({Value(hk), Value(v)}));
+          oracle[hk].first += 1;
+          oracle[hk].second += v;
+        }
+      } else {
+        const int64_t ck = next_cold++;
+        chunk.Append(Row({Value(ck), Value(v)}));
+        oracle[ck].first += 1;
+        oracle[ck].second += v;
+      }
+    }
+    ASSERT_EQ(TestConsumeChunk(sink, &ctx, 0, chunk), Status::kSuccess);
+  }
+  ASSERT_EQ(sink.Combine(&ctx), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  ASSERT_EQ(src->Open(&ctx), Status::kSuccess);
+
+  std::ostringstream dumped;
+  sink.DumpExplain(dumped, 0);
+  const std::string explain = dumped.str();
+  EXPECT_NE(explain.find("r18_hot_rows="), std::string::npos) << explain;
+
+  size_t seen_groups = 0;
+  bool seen_null = false;
+  DataChunk out;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*src, &ctx, &out));
+    if (!got) break;
+    for (size_t r = 0; r < out.Size(); ++r) {
+      const Value kv = out.ColumnAt(0).ValueAt(r);
+      if (kv.IsNull()) {
+        EXPECT_FALSE(seen_null);
+        seen_null = true;
+        EXPECT_EQ(out.ColumnAt(1).ValueAt(r).AsInt64(), null_cnt);
+        EXPECT_EQ(out.ColumnAt(2).ValueAt(r).AsInt64(), null_sum);
+      } else {
+        const int64_t k = kv.AsInt64();
+        ASSERT_TRUE(oracle.contains(k));
+        EXPECT_EQ(out.ColumnAt(1).ValueAt(r).AsInt64(), oracle[k].first);
+        EXPECT_EQ(out.ColumnAt(2).ValueAt(r).AsInt64(), oracle[k].second);
+      }
+      ++seen_groups;
+    }
+  }
+  EXPECT_TRUE(seen_null);
+  EXPECT_EQ(seen_groups, oracle.size() + 1U);
+}
+
 }  // namespace
 }  // namespace tinylamb

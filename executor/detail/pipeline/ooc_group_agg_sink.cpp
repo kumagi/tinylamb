@@ -4260,6 +4260,8 @@ struct OocGroupAggSink::CompactState {
   static constexpr size_t kMissSplitMinProbeRows = 64;
   static constexpr uint32_t kPreAggBypassSampleInterval = 16;
   static constexpr size_t kPreAggBypassMinProbeRows = 64;
+  static constexpr size_t kSkewHotKeyMaxGroups = 64;
+  static constexpr uint16_t kSkewHotKeyMinCount = 4;
   static constexpr uint8_t kKindMask = 0x07U;
   static constexpr uint8_t kKindEmpty = 0U;
   static constexpr uint8_t kKindInt64 = 1U;
@@ -7342,10 +7344,10 @@ size_t OocGroupAggSink::PreferredGrantBytes(size_t workers) const {
       const size_t num_parts =
           ComputeRadixPartCount(workers, total_partial_groups);
       const auto [emit_compact_chunks, use_topk_hint] =
-          ComputeRadixMergeChunkPolicy(
-              static_cast<bool>(having_predicate_), output_limit_.has_value(),
-              group_keys_.size(), aggregates_.size(), output_schema_,
-              topk_hint_);
+          ComputeRadixMergeChunkPolicy(static_cast<bool>(having_predicate_),
+                                       output_limit_.has_value(),
+                                       group_keys_.size(), aggregates_.size(),
+                                       output_schema_, topk_hint_);
       Wide output = 0;
       if (emit_compact_chunks) {
         const size_t out_groups =
@@ -7568,6 +7570,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   int64_key_index_active_ = all_combinable_ && group_keys_.size() == 1 &&
                             group_key_slots_[0].has_value();
   int64_fast_key_rows_ = 0;
+  skew_hot_key_rows_absorbed_ = 0;
   flushed_groups_ = 0;
   ResetAllMemBytes();
   last_reported_peak_bytes_ = 0;
@@ -9496,40 +9499,11 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     *extra_str_bytes_out = extra_str_bytes;
   };
 
-  // R12 (AdaptivePreAggBypass): in 2-stage partitioned mode, when prior
-  // tile(s) showed <12.5% HT hit rate (high NDV), bypass the local HT and
-  // stream single-row partial states directly into the same partitioner_.
-  // Re-sample every kPreAggBypassSampleInterval tiles so returning hot-key
-  // skew re-enables pre-aggregation.
   const bool can_bypass_preagg = partition_.Partitioned() &&
                                  partitioner_ != nullptr && ng > 0 &&
                                  multiplicities.empty();
-  if (can_bypass_preagg && compact_->preagg_bypass_tiles_left > 0) {
-    if (!compact_->Empty()) {
-      RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
-      restore_latched_types();
-    }
-    --compact_->preagg_bypass_tiles_left;
-    std::string blob;
-    for (size_t idx = 0; idx < active_rows; ++idx) {
-      if ((idx & 4095U) == 0) {
-        RETURN_IF_FAIL(CheckOocCancel(ctx));
-      }
-      uint16_t null_mask = 0;
-      size_t extra_str_bytes = 0;
-      load_key(rows[idx], &null_mask, &extra_str_bytes);
-      ASSIGN_OR_RETURN(Row, packed,
-                       compact_->PackSingleRowPartial(
-                           kvals.data(), kstrs.data(), null_mask, aggregates_,
-                           compact_agg_views_, rows, idx, &blob));
-      RETURN_IF_FAIL(partitioner_->AddRow(std::move(packed)));
-    }
-    if (ng == 1) {
-      int64_fast_key_rows_ += active_rows;
-    }
-    *handled = true;
-    return Status::kSuccess;
-  }
+  const bool bypass_preagg_now =
+      can_bypass_preagg && compact_->preagg_bypass_tiles_left > 0;
 
   // R7d (GroupByLimitStop): for single-worker, non-partitioned GROUP BY ...
   // LIMIT K without ORDER BY or HAVING, stop admitting new keys once K groups
@@ -9565,10 +9539,10 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   }
 
   if (ng == 1 && !compact_->dense_active && !compact_->has_varchar_key &&
-      chunk_key_types[0] != VT::kVarChar && chunk_key_types[0] != VT::kDouble &&
-      compact_->Empty() && compact_->buckets.empty() &&
-      !partition_.Partitioned() && !always_spill && !key_all_null[0] &&
-      active_rows > 0) {
+      !bypass_preagg_now && chunk_key_types[0] != VT::kVarChar &&
+      chunk_key_types[0] != VT::kDouble && compact_->Empty() &&
+      compact_->buckets.empty() && !partition_.Partitioned() && !always_spill &&
+      !key_all_null[0] && active_rows > 0) {
     std::optional<int64_t> first_valid_key;
     for (size_t idx = 0; idx < active_rows; ++idx) {
       const size_t phys_r = rows[idx];
@@ -10481,6 +10455,150 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     }
     return Status::kSuccess;
   };
+  // R12 (AdaptivePreAggBypass) + R18 (SkewHotKeySplit, dual of R12): in
+  // 2-stage partitioned mode when prior tile(s) showed <12.5% HT hit rate,
+  // bypass cold unique keys straight to partitioner_ while detecting hot keys
+  // via a tiny 128-slot stack frequency sketch and keeping up to
+  // kSkewHotKeyMaxGroups hot keys in L1-resident compact_. Hot runs are
+  // flushed via apply_aggregates before each cold row to preserve exact SQL
+  // error order and avoid duplicate/missing rows.
+  if (bypass_preagg_now) {
+    if (compact_->dense_active ||
+        compact_->Size() > CompactState::kSkewHotKeyMaxGroups) {
+      RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
+      restore_latched_types();
+    }
+    --compact_->preagg_bypass_tiles_left;
+    auto hash_current_key = [&](uint16_t null_mask) noexcept -> uint64_t {
+      return compact_->has_varchar_key
+                 ? CompactState::MixKeyWithStrings(kvals.data(), kstrs.data(),
+                                                   null_mask, ng,
+                                                   compact_->key_types.data())
+                 : CompactState::MixKey(kvals.data(), null_mask, ng);
+    };
+    constexpr size_t kSketchSize = 128;
+    constexpr size_t kSketchMaxSamples = 128;
+    std::array<uint64_t, kSketchSize> sketch_hash{};
+    std::array<uint16_t, kSketchSize> sketch_cnt{};
+    bool any_hot_candidate = !compact_->Empty();
+    const size_t sketch_stride =
+        std::max<size_t>(1, active_rows / kSketchMaxSamples);
+    for (size_t idx = 0; idx < active_rows; idx += sketch_stride) {
+      uint16_t null_mask = 0;
+      size_t extra_str_bytes = 0;
+      load_key(rows[idx], &null_mask, &extra_str_bytes);
+      const uint64_t khash = hash_current_key(null_mask);
+      const size_t slot = khash & (kSketchSize - 1);
+      if (sketch_cnt[slot] == 0) {
+        sketch_hash[slot] = khash;
+        sketch_cnt[slot] = 1;
+      } else if (sketch_hash[slot] == khash) {
+        if (sketch_cnt[slot] < UINT16_MAX) {
+          ++sketch_cnt[slot];
+        }
+        if (sketch_cnt[slot] >= CompactState::kSkewHotKeyMinCount) {
+          any_hot_candidate = true;
+        }
+      } else if (--sketch_cnt[slot] == 0) {
+        sketch_hash[slot] = khash;
+        sketch_cnt[slot] = 1;
+      }
+    }
+    std::string blob;
+    if (!any_hot_candidate) {
+      for (size_t idx = 0; idx < active_rows; ++idx) {
+        if ((idx & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        uint16_t null_mask = 0;
+        size_t extra_str_bytes = 0;
+        load_key(rows[idx], &null_mask, &extra_str_bytes);
+        ASSIGN_OR_RETURN(Row, packed,
+                         compact_->PackSingleRowPartial(
+                             kvals.data(), kstrs.data(), null_mask, aggregates_,
+                             compact_agg_views_, rows, idx, &blob));
+        RETURN_IF_FAIL(partitioner_->AddRow(std::move(packed)));
+      }
+    } else {
+      const auto* strings_ptr =
+          compact_->has_varchar_key ? kstrs.data() : nullptr;
+      size_t hot_run_start = active_rows;
+      for (size_t idx = 0; idx < active_rows; ++idx) {
+        if ((idx & 4095U) == 0) {
+          RETURN_IF_FAIL(CheckOocCancel(ctx));
+        }
+        uint16_t null_mask = 0;
+        size_t extra_str_bytes = 0;
+        load_key(rows[idx], &null_mask, &extra_str_bytes);
+        const uint64_t khash = hash_current_key(null_mask);
+        uint32_t gid = CompactState::kEmptyBucket;
+        if (!compact_->Empty()) {
+          gid =
+              compact_->Locate(kvals.data(), null_mask, khash, strings_ptr).gid;
+        }
+        if (gid == CompactState::kEmptyBucket &&
+            compact_->Size() < CompactState::kSkewHotKeyMaxGroups) {
+          const size_t slot = khash & (kSketchSize - 1);
+          if (sketch_hash[slot] == khash &&
+              sketch_cnt[slot] >= CompactState::kSkewHotKeyMinCount) {
+            const size_t delta = SaturatingAddBytes(
+                SaturatingAddBytes(group_cost,
+                                   compact_->NextRehashDeltaBytes()),
+                extra_str_bytes);
+            const bool grant_ok =
+                !grant_cache_.has_value() || grant_cache_->Reserve(delta);
+            if (grant_ok && !would_exceed_with_delta(delta) &&
+                PipelineGroupTable::FitsGroupIds(compact_->Size(), 1)) {
+              const Status ins_st = RunAllocSafeWithRollback(
+                  [&]() -> Status {
+                    const auto loc = compact_->Locate(kvals.data(), null_mask,
+                                                      khash, strings_ptr);
+                    gid =
+                        compact_->InsertMissing(loc.bucket, kvals.data(),
+                                                null_mask, khash, strings_ptr);
+                    return Status::kSuccess;
+                  },
+                  [&]() {
+                    if (grant_cache_.has_value()) grant_cache_->Release(delta);
+                  });
+              if (!ins_st.ok()) {
+                return ins_st;
+              }
+              ChargeMemBytes(delta);
+            } else if (grant_ok && grant_cache_.has_value()) {
+              grant_cache_->Release(delta);
+            }
+          }
+        }
+        if (gid != CompactState::kEmptyBucket) {
+          compact_gids_[idx] = gid;
+          if (hot_run_start == active_rows) {
+            hot_run_start = idx;
+          }
+          ++skew_hot_key_rows_absorbed_;
+          continue;
+        }
+        if (hot_run_start < idx) {
+          RETURN_IF_FAIL(apply_aggregates(hot_run_start, idx));
+          hot_run_start = active_rows;
+        }
+        ASSIGN_OR_RETURN(Row, packed,
+                         compact_->PackSingleRowPartial(
+                             kvals.data(), kstrs.data(), null_mask, aggregates_,
+                             compact_agg_views_, rows, idx, &blob));
+        RETURN_IF_FAIL(partitioner_->AddRow(std::move(packed)));
+      }
+      if (hot_run_start < active_rows) {
+        RETURN_IF_FAIL(apply_aggregates(hot_run_start, active_rows));
+      }
+    }
+    if (ng == 1) {
+      int64_fast_key_rows_ += active_rows;
+    }
+    *handled = true;
+    return Status::kSuccess;
+  }
+
   int64_t last_i64_key = 0;
   uint8_t last_i64_null = 0;
   uint32_t last_i64_gid = CompactState::kEmptyBucket;
@@ -12389,6 +12507,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       representative_rows_ += w->representative_rows_;
       filtered_input_rows_ += w->filtered_input_rows_;
       int64_fast_key_rows_ += w->int64_fast_key_rows_;
+      skew_hot_key_rows_absorbed_ += w->skew_hot_key_rows_absorbed_;
       partition_merge |= w->partition_.Partitioned();
       const size_t w_groups =
           (w->compact_active_ && w->compact_ != nullptr)
@@ -12551,10 +12670,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         constexpr size_t kRangeWords = kParallelRadixRangeWords;
         QueryMemoryGrant::LocalBatchCache scratch;
         const auto [emit_compact_chunks, use_topk_hint] =
-            ComputeRadixMergeChunkPolicy(
-                static_cast<bool>(having_predicate_), output_limit_.has_value(),
-                group_keys_.size(), aggregates_.size(), output_schema_,
-                topk_hint_);
+            ComputeRadixMergeChunkPolicy(static_cast<bool>(having_predicate_),
+                                         output_limit_.has_value(),
+                                         group_keys_.size(), aggregates_.size(),
+                                         output_schema_, topk_hint_);
 
         size_t output_reservation = 0;
 
@@ -14186,6 +14305,9 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
     } else if (compact_write_plan_ == CompactWritePlan::kPartitionOwned) {
       out << " [write_plan=partition_owned(P="
           << static_cast<unsigned>(compact_partition_count_) << ")]";
+    }
+    if (skew_hot_key_rows_absorbed_ > 0) {
+      out << " [r18_hot_rows=" << skew_hot_key_rows_absorbed_ << "]";
     }
     if (group_agg_jit_batches_)
       out << " [jit_group_agg=" << group_agg_jit_batches_ << "]";
