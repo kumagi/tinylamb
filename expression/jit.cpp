@@ -20805,6 +20805,8 @@ int32_t JitInt64Kernels::CompareSortRows(const uint8_t* lhs,
   if (rhs == nullptr) {
     return 1;
   }
+  assert(impl_ && impl_->sort_cmp_rows_fn != nullptr &&
+         impl_->sort_layout.Valid());
   if (!impl_ || impl_->sort_cmp_rows_fn == nullptr ||
       !impl_->sort_layout.Valid()) {
     return 0;
