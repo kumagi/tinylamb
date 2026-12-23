@@ -696,6 +696,25 @@ bool EqualRowsExact(const Row& a, const Row& b) {
                     IdenticalValue);
 }
 
+struct IEJoinBudgets {
+  size_t main_budget{4096};
+  size_t aux_budget{4096};
+};
+
+// Partition JoinBudget across 4 main residents (right_sorter_, left_sorter_,
+// block_r_, left_replay_store_) and 5 auxiliary bypass/error stores
+// (err_right_, null_right_, null_left_, err_left_, right_replay_) so all 9
+// budgets sum to <= budget_bytes whenever budget_bytes >= 9 * 4096.
+IEJoinBudgets ComputeIEJoinBudgets(size_t budget_bytes) noexcept {
+  constexpr size_t kMainResidents = 4;
+  constexpr size_t kAuxResidents = 5;
+  const size_t aux_budget = std::max<size_t>(4096, budget_bytes / 64);
+  const size_t aux_total = std::min(budget_bytes, kAuxResidents * aux_budget);
+  const size_t main_budget =
+      std::max<size_t>(4096, (budget_bytes - aux_total) / kMainResidents);
+  return {.main_budget = main_budget, .aux_budget = aux_budget};
+}
+
 }  // namespace
 
 // --- 1. OocMergeJoinSource ---
@@ -2381,16 +2400,9 @@ Status OocIEJoinSource::Open(PipelineContext* ctx) {
   phase_ = Phase::kDone;
 
   budget_bytes_ = JoinBudget(ctx);
-  // Partition JoinBudget across 4 main residents (right_sorter_, left_sorter_,
-  // block_r_, left_replay_store_) and 5 auxiliary bypass/error stores
-  // (err_right_, null_right_, null_left_, err_left_, right_replay_) so all 9
-  // budgets sum to <= budget_bytes_ whenever budget_bytes_ >= 9 * 4096.
-  constexpr size_t kMainResidents = 4;
-  constexpr size_t kAuxResidents = 5;
-  const size_t aux_budget = std::max<size_t>(4096, budget_bytes_ / 64);
-  const size_t aux_total = std::min(budget_bytes_, kAuxResidents * aux_budget);
-  const size_t sort_budget =
-      std::max<size_t>(4096, (budget_bytes_ - aux_total) / kMainResidents);
+  const IEJoinBudgets budgets = ComputeIEJoinBudgets(budget_bytes_);
+  const size_t aux_budget = budgets.aux_budget;
+  const size_t sort_budget = budgets.main_budget;
   block_budget_bytes_ = AlwaysSpill() ? size_t{256} : sort_budget;
   ResetGrantCache(ctx, consumer_guard_, grant_cache_,
                   ComputeOocGrantRefillBytes(budget_bytes_));
@@ -2633,13 +2645,8 @@ Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
   if (block_index_ == 0) {
     multi_block_ = !right_sorter_eof_ || has_pending_right_;
     if (multi_block_ && left_sorter_->TotalRows() > 0) {
-      constexpr size_t kMainResidents = 4;
-      constexpr size_t kAuxResidents = 5;
-      const size_t aux_budget = std::max<size_t>(4096, budget_bytes_ / 64);
-      const size_t aux_total =
-          std::min(budget_bytes_, kAuxResidents * aux_budget);
       const size_t main_budget =
-          std::max<size_t>(4096, (budget_bytes_ - aux_total) / kMainResidents);
+          ComputeIEJoinBudgets(budget_bytes_).main_budget;
       left_replay_store_ = MakeAppendStore(ctx, main_budget, false);
     }
   }
