@@ -695,6 +695,83 @@ TEST_F(VectorSqlTest, VectorSearchTvfSqlExplainFilterAndExactSeparation) {
       << exact_plan;
 }
 
+TEST_F(VectorSqlTest, VectorSearchCboChoosesPreFilterAndPostFilter) {
+  ASSERT_TRUE(
+      Exec("CREATE TABLE vs_cbo (id INT64 PRIMARY KEY, cat INT64 NOT NULL, "
+           "v VECTOR(4) NOT NULL)")
+          .HasValue());
+  for (int start = 0; start < 600; start += 100) {
+    std::string sql = "INSERT INTO vs_cbo VALUES ";
+    for (int i = start; i < start + 100; ++i) {
+      if (i > start) {
+        sql += ", ";
+      }
+      const int cat = i % 100;
+      const float x = (cat == 0) ? 1.0F : 0.1F;
+      const float y = (cat == 0) ? static_cast<float>(i) * 0.001F : 1.0F;
+      sql += "(" + std::to_string(i) + ", " + std::to_string(cat) + ", CAST([" +
+             std::to_string(x) + ", " + std::to_string(y) +
+             ", 0.0, 0.0] AS VECTOR(4)))";
+    }
+    ASSERT_TRUE(Exec(sql).HasValue());
+  }
+  ASSERT_TRUE(
+      Exec("CREATE VECTOR INDEX idx_vs_cbo_v ON vs_cbo (v)").HasValue());
+  ASSERT_TRUE(Exec("ANALYZE TABLE vs_cbo").HasValue());
+
+  auto explain_of = [&](const std::string& sql) {
+    auto res = Exec("EXPLAIN " + sql);
+    EXPECT_TRUE(res.HasValue()) << res.GetStatus();
+    std::string out;
+    if (res.HasValue()) {
+      for (const auto& r : res.Value()) {
+        out += r[0].value.varchar_value;
+        out += "\n";
+      }
+    }
+    return out;
+  };
+
+  // Selective 1% predicate lowers onto the canonical exact TopN/FullScan path.
+  const std::string pre_sql =
+      "SELECT id FROM VECTOR_SEARCH(TABLE vs_cbo, 'v', "
+      "CAST([1.0, 0.0, 0.0, 0.0] AS VECTOR(4)), top_k => 2) "
+      "WHERE cat = 0 ORDER BY distance ASC, id ASC";
+  const std::string pre_plan = explain_of(pre_sql);
+  EXPECT_NE(pre_plan.find("strategy=pre"), std::string::npos) << pre_plan;
+  EXPECT_NE(pre_plan.find("approx=false"), std::string::npos) << pre_plan;
+  EXPECT_NE(pre_plan.find("TopN"), std::string::npos) << pre_plan;
+  EXPECT_EQ(pre_plan.find("VectorIndexScan"), std::string::npos) << pre_plan;
+  auto pre_rows = Exec(pre_sql);
+  ASSERT_TRUE(pre_rows.HasValue()) << pre_rows.GetStatus();
+  ASSERT_EQ(pre_rows.Value().size(), 2U);
+  EXPECT_EQ(pre_rows.Value()[0][0].value.int_value, 0);
+  EXPECT_EQ(pre_rows.Value()[1][0].value.int_value, 100);
+
+  // Unselective 80% predicate: HNSW post-filter.
+  const std::string post_sql =
+      "SELECT id FROM VECTOR_SEARCH(TABLE vs_cbo, 'v', "
+      "CAST([1.0, 0.0, 0.0, 0.0] AS VECTOR(4)), top_k => 5) "
+      "WHERE cat < 80 ORDER BY distance ASC, id ASC";
+  const std::string post_plan = explain_of(post_sql);
+  EXPECT_NE(post_plan.find("strategy=post"), std::string::npos) << post_plan;
+  EXPECT_NE(post_plan.find("approx=true"), std::string::npos) << post_plan;
+  auto post_rows = Exec(post_sql);
+  ASSERT_TRUE(post_rows.HasValue()) << post_rows.GetStatus();
+  ASSERT_EQ(post_rows.Value().size(), 5U);
+  for (const auto& r : post_rows.Value()) {
+    EXPECT_LT(r[0].value.int_value % 100, 80);
+  }
+
+  // Exact ORDER BY COSINE_DISTANCE must never substitute VectorIndexScan.
+  const std::string exact_plan = explain_of(
+      "SELECT id FROM vs_cbo ORDER BY COSINE_DISTANCE(v, "
+      "CAST([1.0, 0.0, 0.0, 0.0] AS VECTOR(4))) ASC, id ASC LIMIT 5");
+  EXPECT_EQ(exact_plan.find("VectorIndexScan"), std::string::npos)
+      << exact_plan;
+  EXPECT_EQ(exact_plan.find("approx=true"), std::string::npos) << exact_plan;
+}
+
 TEST_F(VectorSqlTest, PersistentSplitVectorScanMatchesReferenceAfterReopen) {
   constexpr uint16_t kDim = 32;
   ASSERT_TRUE(Exec("CREATE TABLE emb (id INT64, v VECTOR(32))").HasValue());

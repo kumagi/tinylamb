@@ -8884,20 +8884,92 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         /*descend_query=*/false);
     const Expr pushed_where = refs_distance ? Expr{} : sel.WhereClause();
     const Expr post_where = refs_distance ? sel.WhereClause() : Expr{};
-    auto access = make_shared<HighScan>();
-    access->table = &table;
-    access->where = pushed_where;
-    access->vector_search =
-        HighScan::VectorSearch{index_name, std::move(q_val), top_k, ef_search};
-    LambOp leaf;
-    leaf.op = HighOp::kVectorScan;
-    leaf.attrs = std::move(access);
-    leaf.schema = source_schema;
-    leaf.label = "VectorIndexScan(table=" + spec.table +
-                 ", index=" + index_name + ", column=" + spec.column +
-                 ", top_k=" + to_string(top_k) +
-                 ", ef_search=" + to_string(ef_search) + ", approx=true)";
-    Plan root = BindHighInput({}, {std::move(leaf)});
+    // Baked-in query vector, top_k, and literal-selectivity strategy choice
+    // must not be reused across different parameter bindings.
+    plan_cache_exact_only_ = true;
+    shared_ptr<TableStatistics> vs_stats;
+    if (auto st_or = ctx.GetStats(spec.table); st_or.HasValue()) {
+      vs_stats = st_or.MoveValue();
+    }
+    const VectorSearchStrategy vs_strategy = ChooseVectorSearchStrategy(
+        table, vs_stats.get(), index_name, pushed_where, top_k, ef_search);
+    const bool is_pre = vs_strategy == VectorSearchStrategy::kPreFilter;
+    Plan root;
+    string vs_explain_header;
+    if (is_pre) {
+      // Lower selective/low-recall filtered VECTOR_SEARCH onto the canonical
+      // exact pipeline (FullScan -> Selection -> Projection -> TopN) so it
+      // inherits parallel scan, TLCS/zone-map pruning, TopN fence/K15 JIT, and
+      // OOC accounting.
+      const TableStatistics scan_stats =
+          vs_stats ? *vs_stats : TableStatistics(base_schema);
+      Plan scan = make_shared<FullScanPlan>(table, scan_stats);
+      const string scan_rel =
+          src.alias.empty() ? string(base_schema.Name()) : src.alias;
+      if (scan_rel != base_schema.Name()) {
+        scan = make_shared<RelationRenamePlan>(std::move(scan), scan_rel,
+                                               string(base_schema.Name()));
+      }
+      const Expr vec_col_exp =
+          ColumnValueExp(CN(scan_rel, vec_col.Name().name));
+      // Match Table::VectorSearch: exclude NULL vectors before evaluating
+      // pushed_where so predicate errors on NULL-vector rows do not fire.
+      scan = make_shared<SelectionPlan>(
+          std::move(scan),
+          UnaryExpressionExp(vec_col_exp, UnaryOperation::kIsNotNull),
+          scan->GetStats());
+      if (pushed_where) {
+        scan = make_shared<SelectionPlan>(std::move(scan), pushed_where,
+                                          scan->GetStats());
+      }
+      vector<NamedExpr> with_dist;
+      with_dist.reserve(base_schema.ColumnCount() + 1);
+      for (size_t i = 0; i < base_schema.ColumnCount(); ++i) {
+        const string& cname = base_schema.GetColumn(i).Name().name;
+        with_dist.emplace_back(cname, ColumnValueExp(CN(scan_rel, cname)));
+      }
+      with_dist.emplace_back(
+          "distance", FunctionCallExp("cosine_distance",
+                                      {vec_col_exp, ConstantValueExp(q_val)}));
+      root = make_shared<ProjectionPlan>(std::move(scan), std::move(with_dist));
+      // Exclude NULL and NaN (zero-vector) distances, matching
+      // Table::VectorSearch.
+      const Expr dist_col = ColumnValueExp("distance");
+      root = make_shared<SelectionPlan>(
+          std::move(root),
+          BinaryExpressionExp(
+              UnaryExpressionExp(dist_col, UnaryOperation::kIsNotNull),
+              BinaryOperation::kAnd,
+              BinaryExpressionExp(dist_col, BinaryOperation::kEquals,
+                                  dist_col)),
+          root->GetStats());
+      root = make_shared<TopNPlan>(
+          std::move(root),
+          vector<TopNKey>{TopNKey{
+              .expression = dist_col, .ascending = true, .nulls_first = false}},
+          top_k, /*offset=*/size_t{0}, /*with_ties=*/false);
+      vs_explain_header = "VectorSearchFilter(table=" + spec.table +
+                          ", index=" + index_name + ", column=" + spec.column +
+                          ", top_k=" + to_string(top_k) +
+                          ", ef_search=" + to_string(ef_search) +
+                          ", strategy=pre, approx=false)";
+    } else {
+      auto access = make_shared<HighScan>();
+      access->table = &table;
+      access->where = pushed_where;
+      access->vector_search = HighScan::VectorSearch{
+          index_name, std::move(q_val), top_k, ef_search};
+      LambOp leaf;
+      leaf.op = HighOp::kVectorScan;
+      leaf.attrs = std::move(access);
+      leaf.schema = source_schema;
+      leaf.label = "VectorIndexScan(table=" + spec.table +
+                   ", index=" + index_name + ", column=" + spec.column +
+                   ", top_k=" + to_string(top_k) +
+                   ", ef_search=" + to_string(ef_search) +
+                   ", strategy=post, approx=true)";
+      root = BindHighInput({}, {std::move(leaf)});
+    }
     if (post_where)
       root = make_shared<SelectionPlan>(root, post_where, root->GetStats());
     const auto is_star_item = [&](const NamedExpr& item) {
@@ -9029,12 +9101,42 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       *derived_plan_out = std::move(root);
       return Executor{};
     }
-    auto opts = MakePipeOpts(1, capture_pipeline_explain_,
-                             MakeSubqueryExecutor(), MakeGroupedBinder());
+    auto opts =
+        MakePipeOpts(is_pre ? POpts::kAutoDop : 1, capture_pipeline_explain_,
+                     MakeSubqueryExecutor(), MakeGroupedBinder());
     if (sel.HasLimit()) opts.post_limit = sel.Limit();
     opts.post_offset = sel.Offset();
     last_statement_type_ = ST::kSelect;
-    return PipelineLowering::LowerToExecutor(root, ctx, opts);
+    ASSIGN_OR_RETURN(Executor, exec,
+                     PipelineLowering::LowerToExecutor(root, ctx, opts));
+    if (is_pre && capture_pipeline_explain_ && !vs_explain_header.empty()) {
+      class ExplainPrefixExecutor final : public ExecutorBase {
+       public:
+        ExplainPrefixExecutor(Executor inner, string header)
+            : inner_(std::move(inner)), header_(std::move(header)) {}
+        size_t NextBatch(DataChunk* dst, size_t max_rows) override {
+          return inner_->NextBatch(dst, max_rows);
+        }
+        [[nodiscard]] Status GetStatus() const override {
+          return inner_->GetStatus();
+        }
+        void Dump(std::ostream& o, int indent) const override {
+          o << Indent(indent) << header_ << "\n";
+          inner_->Dump(o, indent + 2);
+        }
+        void Explain(std::ostream& o, int indent) const override {
+          o << Indent(indent) << header_ << "\n";
+          inner_->Explain(o, indent + 2);
+        }
+
+       private:
+        Executor inner_;
+        string header_;
+      };
+      return Executor(make_shared<ExplainPrefixExecutor>(
+          std::move(exec), std::move(vs_explain_header)));
+    }
+    return exec;
   }
   if (StmtContainsVectorSearch(sel)) {
     // Keep baked-in query vectors / top_k out of templated plan reuse.

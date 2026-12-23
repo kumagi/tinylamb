@@ -24,7 +24,20 @@
 
 namespace tinylamb {
 
+class Table;
+class TableStatistics;
 class TransactionContext;
+
+enum class VectorSearchStrategy : uint8_t {
+  kPostFilter,  // HNSW graph traversal with post-filtering (approx=true).
+  kPreFilter,   // Canonical FullScan -> Selection -> TopN exact path.
+};
+
+// Cost- and recall-aware filter strategy selection for VECTOR_SEARCH().
+[[nodiscard]] VectorSearchStrategy ChooseVectorSearchStrategy(
+    const Table& table, const TableStatistics* stats,
+    const std::string& index_name, const Expression& pushed_where, size_t top_k,
+    size_t ef_search);
 
 struct PipelineLoweringOptions {
   bool apply_post_distinct{false};

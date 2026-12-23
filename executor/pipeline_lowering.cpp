@@ -1,6 +1,9 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include "executor/pipeline_lowering.hpp"
+
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -17,6 +20,7 @@
 #include "common/scope_exit.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/constant_executor.hpp"
+#include "executor/detail/cost_model.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/high_access.hpp"
 #include "executor/detail/high_utils.hpp"
@@ -2128,6 +2132,41 @@ StatusOr<Executor> OpenVectorScan(const HighScan& scan, const string& label,
 }
 
 }  // namespace
+
+VectorSearchStrategy ChooseVectorSearchStrategy(const Table& table,
+                                                const TableStatistics* stats,
+                                                const std::string& index_name,
+                                                const Expression& pushed_where,
+                                                size_t top_k,
+                                                size_t ef_search) {
+  if (!pushed_where || top_k == 0) {
+    return VectorSearchStrategy::kPostFilter;
+  }
+  const VectorIndexEntry* entry = table.FindVectorIndex(index_name);
+  const size_t base_ef =
+      entry != nullptr ? static_cast<size_t>(entry->params.ef_search) : 32;
+  const size_t eff_ef = std::max({top_k, ef_search, base_ef});
+  if (stats == nullptr || !stats->IsMeasured() || stats->Rows() == 0) {
+    return VectorSearchStrategy::kPostFilter;
+  }
+  const double n = static_cast<double>(stats->Rows());
+  const double sel = std::clamp(
+      stats->EstimateSelectivity(table.GetSchema(), pushed_where), 0.0, 1.0);
+  const double est_matches = n * sel;
+  // Post-filter HNSW collapses recall when expected matches inside the
+  // candidate pool are scarce.
+  if (static_cast<double>(eff_ef) * sel < static_cast<double>(top_k) * 2.0) {
+    return VectorSearchStrategy::kPreFilter;
+  }
+  const double d_cost = 1.0 + cost_model::kDefaultWeights.expr_eval_unit * 8.0;
+  const double post_cost =
+      std::max(1.0, std::log2(std::max(2.0, n))) * static_cast<double>(eff_ef) *
+      (d_cost + cost_model::kDefaultWeights.random_heap_fetch * 0.25);
+  const double pre_cost =
+      n * cost_model::kDefaultWeights.seq_row_scan + est_matches * d_cost;
+  return pre_cost <= post_cost ? VectorSearchStrategy::kPreFilter
+                               : VectorSearchStrategy::kPostFilter;
+}
 
 Status LowerCtx::BindInputColumns(const HighInput& input, LoweredStream& stream,
                                   vector<size_t>& layout,
