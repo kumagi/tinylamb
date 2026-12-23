@@ -12,6 +12,18 @@ UNION ALL SELECT 6, 20, 'd', 50
 UNION ALL SELECT 7, 30, 'e', 300
 UNION ALL SELECT 8, 30, 'e', CAST(NULL AS INT64);
 ANALYZE opt_sales;
+CREATE TABLE opt_sales_by_dept (
+  sale_id INT64 PRIMARY KEY,
+  dept_id INT64 NOT NULL,
+  amount INT64
+);
+CREATE INDEX idx_opt_sales_by_dept_dept_amount
+  ON opt_sales_by_dept (dept_id, amount);
+INSERT INTO opt_sales_by_dept VALUES
+  (1, 10, 100), (2, 10, 50), (3, 10, 75),
+  (4, 20, 200), (5, 20, 100), (6, 20, 50),
+  (7, 30, 300), (8, 30, NULL);
+ANALYZE opt_sales_by_dept;
 --
 ARRAY<STRUCT<x INT64>>[]
 ==
@@ -42,14 +54,28 @@ ARRAY<STRUCT<dept_id INT64, total INT64>>[unknown order:
 ==
 
 [mode=explain]
-[plan_contains=StreamAggregate]
+# UniqueAggElim folds SUM over a primary-key GROUP BY without an aggregate.
+[plan_not_contains=Aggregate]
 [plan_not_contains=Sort]
+[plan_contains=rbo:simplify_aggregates]
 [name=ordered_index_feeds_stream_aggregate]
 SELECT sale_id, SUM(amount) AS total
 FROM opt_sales GROUP BY sale_id ORDER BY sale_id
 --
 ARRAY<STRUCT<sale_id INT64, total INT64>>[
   {1, 100}, {2, 50}, {3, 75}, {4, 200}, {5, 100}, {6, 50}, {7, 300}, {8, NULL}
+]
+==
+
+[mode=explain]
+[plan_contains=StreamAggregate]
+[plan_not_contains=Sort]
+[name=ordered_non_unique_index_feeds_stream_aggregate]
+SELECT dept_id, SUM(amount) AS total
+FROM opt_sales_by_dept GROUP BY dept_id ORDER BY dept_id
+--
+ARRAY<STRUCT<dept_id INT64, total INT64>>[
+  {10, 225}, {20, 350}, {30, 300}
 ]
 ==
 

@@ -300,13 +300,15 @@ TEST_F(SqlEngineCoverageTest, PrimaryKeyDefinitionCreatesUniqueIndex) {
   for (const Row& row : plan_rows) {
     plan += row[0].AsString();
   }
-  EXPECT_NE(plan.find("StreamAggregate: [catalog_pk.id]"), std::string::npos)
-      << plan;
-  EXPECT_NE(plan.find("ANY_VALUE(catalog_pk.payload)"), std::string::npos)
-      << plan;
-  EXPECT_NE(plan.find("catalog_pk.id AS id, $group_aggregate_0 AS payload"),
+  EXPECT_EQ(plan.find("Aggregate"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("GroupedPipeline"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("catalog_pk.id AS id, $group_aggregate_0 AS payload, 1"),
             std::string::npos)
       << plan;
+  EXPECT_NE(plan.find("catalog_pk.payload AS $group_aggregate_0"),
+            std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("rbo:simplify_aggregates"), std::string::npos) << plan;
   RunSql(engine_.get(), context_.get(),
          "INSERT INTO catalog_pk VALUES ('a', 10), ('b', 20);");
   const std::vector<Row> rows = Rows(
@@ -377,13 +379,15 @@ TEST_F(SqlEngineCoverageTest,
   for (const Row& row : plan_rows) {
     plan += row[0].AsString();
   }
-  EXPECT_NE(plan.find("StreamAggregate: [non_null_pk.id]"), std::string::npos)
-      << plan;
-  EXPECT_NE(plan.find("ANY_VALUE(non_null_pk.payload)"), std::string::npos)
-      << plan;
-  EXPECT_NE(plan.find("non_null_pk.id AS id, $group_aggregate_0 AS payload"),
+  EXPECT_EQ(plan.find("Aggregate"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("GroupedPipeline"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("non_null_pk.id AS id, $group_aggregate_0 AS payload, 1"),
             std::string::npos)
       << plan;
+  EXPECT_NE(plan.find("non_null_pk.payload AS $group_aggregate_0"),
+            std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("rbo:simplify_aggregates"), std::string::npos) << plan;
 }
 
 // ------------------------------------------------------------- EXPLAIN ------

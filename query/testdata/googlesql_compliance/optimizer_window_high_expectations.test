@@ -208,10 +208,10 @@ ARRAY<STRUCT<event_id INT64, total INT64, n INT64>>[
 ==
 
 [mode=explain]
-# M-window: singleton-partition elimination is a follow-up (needs a
-# single-row-partition proof); the call evaluates normally for now.
-[plan_contains=WindowExecutor(outputs=1)]
-[plan_contains=$win0 AS rn]
+# M-window: singleton-partition elimination folds ROW_NUMBER() over a unique
+# partition key to the constant 1 without a WindowExecutor.
+[plan_contains=1 AS rn]
+[plan_not_contains=WindowExecutor]
 [name=singleton_partition_row_number_evaluates]
 SELECT event_id,
        ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY amount) AS rn
@@ -223,10 +223,10 @@ ARRAY<STRUCT<event_id INT64, rn INT64>>[
 ==
 
 [mode=explain]
-# M-window: unique-key constant folding is a follow-up; the call
-# evaluates normally for now.
-[plan_contains=WindowExecutor(outputs=1)]
-[plan_contains=$win0 AS rn]
+# M-window: singleton-partition elimination folds ROW_NUMBER() over a unique
+# partition key to the constant 1 without a WindowExecutor.
+[plan_contains=1 AS rn]
+[plan_not_contains=WindowExecutor]
 [name=row_number_over_unique_partition_evaluates]
 SELECT event_id,
        ROW_NUMBER() OVER (PARTITION BY event_id) AS rn

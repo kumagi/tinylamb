@@ -175,14 +175,32 @@ ARRAY<STRUCT<child_id INT64, label STRING>>[
 ==
 
 [mode=explain]
-[plan_contains=StreamAggregate]
-[plan_contains=ANY_VALUE(opt_unique_parent.label)]
+# FD pruning drops label, and UniqueAggElim folds the remaining PK COUNT(*).
+[plan_not_contains=Aggregate]
+[plan_not_contains=GroupedPipeline]
+[plan_contains=1 AS n]
+[plan_contains=rbo:simplify_aggregates]
 [name=functional_dependency_prunes_redundant_group_key]
 SELECT parent_id, label, COUNT(*) AS n
 FROM opt_unique_parent GROUP BY parent_id, label ORDER BY parent_id
 --
 ARRAY<STRUCT<parent_id INT64, label STRING, n INT64>>[
   {10, "ten", 1}, {20, "twenty", 1}, {30, "thirty", 1}
+]
+==
+
+[mode=explain]
+# On a 1:N join parent_id is no longer unique, so FD pruning retains the
+# aggregate and collapses label into ANY_VALUE.
+[plan_contains=ANY_VALUE(p.label)]
+[name=functional_dependency_prunes_redundant_group_key_on_join]
+SELECT p.parent_id, p.label, COUNT(*) AS n
+FROM opt_unique_child c JOIN opt_unique_parent p
+ON c.parent_id = p.parent_id
+GROUP BY p.parent_id, p.label ORDER BY p.parent_id
+--
+ARRAY<STRUCT<parent_id INT64, label STRING, n INT64>>[
+  {10, "ten", 2}, {20, "twenty", 1}
 ]
 ==
 
