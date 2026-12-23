@@ -53,6 +53,7 @@
 #include "multi_index_covering_scan_plan.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/derived_input_plan.hpp"
+#include "plan/free_join_plan.hpp"
 #include "plan/join_ce.hpp"
 #include "plan/output_statistics.hpp"
 #include "plan/product_plan.hpp"
@@ -3672,6 +3673,13 @@ void CollectAppliedFilterConjuncts(
       }
       if (k == JK::kInner || k == JK::kRightOuter) {
         CollectAppliedFilterConjuncts(m.Right(), out, depth + 1);
+      }
+      return;
+    }
+    case PlanKind::kFreeJoin: {
+      const auto& fj = static_cast<const FreeJoinPlan&>(*plan);
+      for (const FreeJoinAtom& a : fj.Atoms()) {
+        CollectAppliedFilterConjuncts(a.input, out, depth + 1);
       }
       return;
     }
@@ -9096,6 +9104,45 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
               }
             });
     add1("limit", d::Limit(), ImplLimit);
+    addj("free_join", d::Join(), [](const RA& a) -> Alts {
+      if (a.ctx.distribution != nullptr || a.req.ordering_required ||
+          a.le.join_type != 0 || a.m.Get(a.g).relations.size() < 3 ||
+          !a.ch[0].plan || !a.ch[1].plan) {
+        return {};
+      }
+      std::optional<double> full_lp_ub;
+      std::optional<double> bin_inter_ub;
+      if (a.ctx.ce_cache != nullptr && a.ctx.ce_cache->lp_snap != nullptr) {
+        const auto& snap = *a.ctx.ce_cache->lp_snap;
+        full_lp_ub = EvalLpBoundSnapshotSubset(snap, a.m.Get(a.g).rel_bits);
+        const auto l_ub =
+            EvalLpBoundSnapshotSubset(snap, a.m.Get(a.le.children[0]).rel_bits);
+        const auto r_ub =
+            EvalLpBoundSnapshotSubset(snap, a.m.Get(a.le.children[1]).rel_bits);
+        if (l_ub.has_value() || r_ub.has_value()) {
+          bin_inter_ub = std::max(l_ub.value_or(0.0), r_ub.value_or(0.0));
+        }
+      }
+      double est_rows = a.ctx.cardinality_override.value_or(
+          std::min(a.ch[0].estimated_rows, a.ch[1].estimated_rows));
+      if (!a.ctx.cardinality_override.has_value() && full_lp_ub.has_value()) {
+        est_rows = std::min(est_rows, *full_lp_ub);
+      }
+      auto built = TryBuildFreeJoinPlan(a.ch[0].plan, a.ch[1].plan,
+                                        a.le.predicate.value_or(nullptr),
+                                        est_rows, full_lp_ub, bin_inter_ub);
+      if (!built.has_value()) {
+        return {};
+      }
+      const double savings =
+          std::max(0.0, built->binary_inter_cost - built->free_join_cost);
+      const double bin_root_local =
+          std::max(1.0, (a.ch[0].estimated_rows + a.ch[1].estimated_rows) *
+                            cost_model::kDefaultWeights.hash_probe_row);
+      return One(std::move(built->plan),
+                 std::max(0.0, bin_root_local - savings),
+                 built->estimated_rows);
+    });
     addj_ops(
         "hash_join", {LO::kJoin, LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin},
         [is_mark_or_single, outer_kind](const RA& a) -> Alts {

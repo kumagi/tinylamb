@@ -44,6 +44,7 @@
 #include "plan/cascades.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/empty_plan.hpp"
+#include "plan/free_join_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
@@ -215,8 +216,9 @@ class ImplementationRulesTest : public ::testing::Test {
 TEST_F(ImplementationRulesTest, DefaultRuleSetHas44ConsolidatedRules) {
   const ImplementationRuleSet& rules = DefaultImplementationRules();
 
-  EXPECT_EQ(rules.Rules().size(), 25U);
+  EXPECT_EQ(rules.Rules().size(), 26U);
   for (const std::string_view present : {"dummy_scan",
+                                         "free_join",
                                          "values",
                                          "derived_plan",
                                          "unnest",
@@ -4996,6 +4998,222 @@ TEST_F(ImplementationRulesTest, HashJoinAllowBuildSideFlipContract) {
         EXPECT_FALSE(pp->AllowBuildSideFlip());
       }
     }
+  }
+}
+
+TEST_F(ImplementationRulesTest,
+       FreeJoinSelectsSkewedCyclicAndRejectsUnsafeOrAcyclic) {
+  struct StatsStubPlan final : public PlanBase {
+    Schema sc;
+    TableStatistics ts;
+    StatsStubPlan(Schema s, TableStatistics t)
+        : sc(std::move(s)), ts(std::move(t)) {}
+    PlanKind NodeKind() const noexcept override { return PlanKind::kValues; }
+    const Table* ScanSource() const override { return nullptr; }
+    const Schema& GetSchema() const override { return sc; }
+    const TableStatistics& GetStats() const override { return ts; }
+    size_t AccessRowCount() const override { return ts.Rows(); }
+    size_t EmitRowCount() const override { return ts.Rows(); }
+    void Dump(std::ostream& o, int) const override { o << sc.Name(); }
+    std::string ToString() const override { return std::string(sc.Name()); }
+  };
+  auto make_edge = [](const char* alias, size_t rows, size_t ndv, size_t linf,
+                      ValueType vt = ValueType::kInt64,
+                      bool is_unsigned = false,
+                      Collation coll = Collation::kBinary) {
+    Column src("src", vt);
+    Column dst("dst", vt);
+    Column w("w", ValueType::kInt64);
+    src.SetUnsigned(is_unsigned);
+    dst.SetUnsigned(is_unsigned);
+    if (vt == ValueType::kVarChar) {
+      src.SetCollation(static_cast<uint8_t>(coll));
+      dst.SetCollation(static_cast<uint8_t>(coll));
+    }
+    Schema sc(alias, {src, dst, w});
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cols;
+    cols.push_back(ColumnStats::FromRawParts(
+        vt, rows, 0, ndv, {}, {}, {}, {}, 0.0, 0.0, static_cast<double>(linf),
+        8.0, static_cast<uint8_t>(coll), /*norms_exact_upper=*/true));
+    cols.push_back(ColumnStats::FromRawParts(
+        vt, rows, 0, ndv, {}, {}, {}, {}, 0.0, 0.0, static_cast<double>(linf),
+        8.0, static_cast<uint8_t>(coll), /*norms_exact_upper=*/true));
+    cols.emplace_back(ValueType::kInt64);
+    ts.Assign(rows, std::move(cols), /*layout_generation=*/1,
+              /*is_measured=*/true);
+    return Plan(std::make_shared<StatsStubPlan>(sc, std::move(ts)));
+  };
+
+  // 1. Skewed-hub directed triangle (|E|=730, linf=210 -> binary pair UB 153K
+  //    >> triangle AGM 19.7K).
+  const Plan e1 = make_edge("e1", 730, 311, 210);
+  const Plan e2 = make_edge("e2", 730, 311, 210);
+  const Plan e3 = make_edge("e3", 730, 311, 210);
+  const auto e12 = std::make_shared<ProductPlan>(
+      e1, std::vector<ColumnName>{ColumnName("e1", "dst")}, e2,
+      std::vector<ColumnName>{ColumnName("e2", "src")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  e12->ApplyJoinCardinality(1713, std::nullopt, std::nullopt, false, false);
+  const Expression tri_root_pred = BinaryExpressionExp(
+      MakeEq("e2", "dst", "e3", "src"), BinaryOperation::kAnd,
+      MakeEq("e3", "dst", "e1", "src"));
+  const auto tri = TryBuildFreeJoinPlan(e12, e3, tri_root_pred, 330.0);
+  ASSERT_TRUE(tri.has_value());
+  const auto* tri_fj = dynamic_cast<const FreeJoinPlan*>(tri->plan.get());
+  ASSERT_NE(tri_fj, nullptr);
+  EXPECT_EQ(tri_fj->NodeKind(), PlanKind::kFreeJoin);
+  EXPECT_EQ(tri_fj->Atoms().size(), 3U);
+  EXPECT_EQ(tri_fj->NumVars(), 3U);
+  EXPECT_EQ(tri_fj->Levels().size(), 3U);
+  EXPECT_EQ(tri_fj->OutputMap().size(), 9U);
+  EXPECT_EQ(tri_fj->Residual(), nullptr);
+  EXPECT_LT(tri->free_join_cost, tri->binary_inter_cost);
+  EXPECT_EQ(tri_fj->ToString().find("FreeJoin"), 0U);
+  // Every atom's key_vars must follow global level binding order.
+  std::vector<size_t> level_pos(tri_fj->NumVars(), 0);
+  for (size_t li = 0; li < tri_fj->Levels().size(); ++li) {
+    for (size_t v : tri_fj->Levels()[li].vars) level_pos[v] = li;
+  }
+  for (const FreeJoinAtom& a : tri_fj->Atoms()) {
+    ASSERT_EQ(a.key_vars.size(), a.key_cols.size());
+    ASSERT_EQ(a.key_vars.size(), a.key_types.size());
+    ASSERT_EQ(a.key_vars.size(), a.key_is_unsigned.size());
+    for (size_t k = 1; k < a.key_vars.size(); ++k) {
+      EXPECT_LT(level_pos[a.key_vars[k - 1]], level_pos[a.key_vars[k]]);
+    }
+  }
+
+  // 2. Skewed-hub 4-clique collapses all 6 atoms into one 4-var FreeJoin.
+  const Plan c12 = make_edge("e12", 390, 200, 65);
+  const Plan c13 = make_edge("e13", 390, 200, 65);
+  const Plan c14 = make_edge("e14", 390, 200, 65);
+  const Plan c23 = make_edge("e23", 390, 200, 65);
+  const Plan c24 = make_edge("e24", 390, 200, 65);
+  const Plan c34 = make_edge("e34", 390, 200, 65);
+  const Plan j12_13 = std::make_shared<ProductPlan>(
+      c12, std::vector<ColumnName>{ColumnName("e12", "src")}, c13,
+      std::vector<ColumnName>{ColumnName("e13", "src")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  const Plan j1234 = std::make_shared<ProductPlan>(
+      j12_13, std::vector<ColumnName>{ColumnName("e12", "src")}, c14,
+      std::vector<ColumnName>{ColumnName("e14", "src")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  const Plan j5 = std::make_shared<ProductPlan>(
+      j1234,
+      std::vector<ColumnName>{ColumnName("e12", "dst"),
+                              ColumnName("e13", "dst")},
+      c23,
+      std::vector<ColumnName>{ColumnName("e23", "src"),
+                              ColumnName("e23", "dst")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  const Plan j6 = std::make_shared<ProductPlan>(
+      j5,
+      std::vector<ColumnName>{ColumnName("e12", "dst"),
+                              ColumnName("e14", "dst")},
+      c24,
+      std::vector<ColumnName>{ColumnName("e24", "src"),
+                              ColumnName("e24", "dst")},
+      HashJoinMode::kInMemory, JoinKind::kInner);
+  const Expression k4_pred = BinaryExpressionExp(
+      MakeEq("e13", "dst", "e34", "src"), BinaryOperation::kAnd,
+      MakeEq("e14", "dst", "e34", "dst"));
+  const auto k4 = TryBuildFreeJoinPlan(j6, c34, k4_pred, 45.0,
+                                       /*external_full_lp_ub=*/152100.0,
+                                       /*external_binary_inter_ub=*/1647750.0);
+  ASSERT_TRUE(k4.has_value());
+  const auto* k4_fj = dynamic_cast<const FreeJoinPlan*>(k4->plan.get());
+  ASSERT_NE(k4_fj, nullptr);
+  EXPECT_EQ(k4_fj->Atoms().size(), 6U);
+  EXPECT_EQ(k4_fj->NumVars(), 4U);
+  EXPECT_EQ(k4_fj->Levels().size(), 4U);
+
+  // 3. Acyclic chain (3 atoms, 2 vars) rejected by GYO cyclicity check.
+  EXPECT_FALSE(
+      TryBuildFreeJoinPlan(e12, e3, MakeEq("e2", "dst", "e3", "src"), 100.0)
+          .has_value());
+
+  // 4. Safety guards: DOUBLE, und:ci, signed/unsigned mismatch, volatile.
+  EXPECT_FALSE(IsFreeJoinHashableKeyType(ValueType::kDouble, Collation::kNone));
+  EXPECT_FALSE(IsFreeJoinHashableKeyType(ValueType::kVarChar,
+                                         Collation::kCaseInsensitive));
+  EXPECT_TRUE(
+      IsFreeJoinHashableKeyType(ValueType::kVarChar, Collation::kBinary));
+  const Plan u1 = make_edge("u1", 730, 311, 210, ValueType::kInt64, true);
+  const Plan u12 = std::make_shared<ProductPlan>(
+      u1, std::vector<ColumnName>{ColumnName("u1", "dst")}, e2,
+      std::vector<ColumnName>{ColumnName("e2", "src")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  EXPECT_FALSE(TryBuildFreeJoinPlan(u12, e3, tri_root_pred, 330.0).has_value());
+  const Expression volatile_pred = BinaryExpressionExp(
+      tri_root_pred, BinaryOperation::kAnd,
+      BinaryExpressionExp(std::make_shared<FunctionCallExpression>(
+                              "RAND", std::vector<Expression>{}),
+                          BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(0.0))));
+  EXPECT_FALSE(TryBuildFreeJoinPlan(e12, e3, volatile_pred, 330.0).has_value());
+
+  // 5. Non-skewed uniform triangle (linf=1 -> binary pair UB 730 << AGM 19.7K)
+  //    stays on binary joins.
+  const Plan s1 = make_edge("s1", 730, 730, 1);
+  const Plan s2 = make_edge("s2", 730, 730, 1);
+  const Plan s3 = make_edge("s3", 730, 730, 1);
+  const auto s12 = std::make_shared<ProductPlan>(
+      s1, std::vector<ColumnName>{ColumnName("s1", "dst")}, s2,
+      std::vector<ColumnName>{ColumnName("s2", "src")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  s12->ApplyJoinCardinality(730, std::nullopt, std::nullopt, true, true);
+  const Expression s_pred = BinaryExpressionExp(
+      MakeEq("s2", "dst", "s3", "src"), BinaryOperation::kAnd,
+      MakeEq("s3", "dst", "s1", "src"));
+  EXPECT_FALSE(TryBuildFreeJoinPlan(s12, s3, s_pred, 100.0).has_value());
+
+  // 6. ProductPlan::ResidualNote() is preserved on FreeJoinPlan::Residual().
+  const auto e12_res = std::make_shared<ProductPlan>(
+      e1, std::vector<ColumnName>{ColumnName("e1", "dst")}, e2,
+      std::vector<ColumnName>{ColumnName("e2", "src")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  e12_res->ApplyJoinCardinality(1713, std::nullopt, std::nullopt, false, false);
+  const Expression res_note = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("e1", "w")), BinaryOperation::kGreaterThan,
+      ColumnValueExp(ColumnName("e2", "w")));
+  e12_res->SetJoinNotes({false}, res_note);
+  const auto tri_res = TryBuildFreeJoinPlan(e12_res, e3, tri_root_pred, 330.0);
+  ASSERT_TRUE(tri_res.has_value());
+  ASSERT_NE(dynamic_cast<const FreeJoinPlan*>(tri_res->plan.get())->Residual(),
+            nullptr);
+
+  // 7. Disconnected 4th atom joined only by non-equi / cross predicate
+  // rejected.
+  const Plan e4 = make_edge("e4", 730, 311, 210);
+  const Expression non_equi = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("e1", "w")), BinaryOperation::kLessThan,
+      ColumnValueExp(ColumnName("e4", "w")));
+  EXPECT_FALSE(
+      TryBuildFreeJoinPlan(tri->plan, e4, non_equi, 100.0).has_value());
+
+  // 8. Duplicate/ambiguous column name inside an atom schema is rejected.
+  {
+    Column d1("src", ValueType::kInt64);
+    Column d2("src", ValueType::kInt64);
+    Column dw("w", ValueType::kInt64);
+    Schema dup_sc("d1", {d1, d2, dw});
+    TableStatistics dup_ts(dup_sc);
+    dup_ts.Assign(
+        730,
+        {ColumnStats::FromRawParts(ValueType::kInt64, 730, 0, 311, {}, {}, {},
+                                   {}, 0.0, 0.0, 210.0, 8.0, 1, true),
+         ColumnStats::FromRawParts(ValueType::kInt64, 730, 0, 311, {}, {}, {},
+                                   {}, 0.0, 0.0, 210.0, 8.0, 1, true),
+         ColumnStats(ValueType::kInt64)},
+        1, true);
+    const Plan d_plan = std::make_shared<StatsStubPlan>(dup_sc, dup_ts);
+    const auto d12 = std::make_shared<ProductPlan>(
+        d_plan, std::vector<ColumnName>{ColumnName("d1", "src")}, e2,
+        std::vector<ColumnName>{ColumnName("e2", "src")},
+        HashJoinMode::kInMemory, JoinKind::kInner);
+    EXPECT_FALSE(
+        TryBuildFreeJoinPlan(d12, e3, tri_root_pred, 330.0).has_value());
   }
 }
 

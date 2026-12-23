@@ -221,7 +221,7 @@ Wave 10, resolving V4 layering debt).
   passes, incl. `normalize_right_outer_join`) → `cascades::RuleSet::Default`
   (15 logical CBO rules, incl. `cte_inline_consumer`, 2 pending Wave D single
   Memo, 0 shadowed) → `implementation_rules.{hpp,cpp}`
-  (`DefaultImplementationRules`, 25 physical registrations using multi-op
+  (`DefaultImplementationRules`, 26 physical registrations using multi-op
   `ImplementationRule::target_mask_`: single `scan` [Index/Bitmap/FullScan],
   `selection`, `sample`, `projection`, `aggregation` [Stream/Hash/MinMaxIndex],
   single `sort` [incremental + `BufferedSortPlan`/`ExternalMergeSortPlan`, see
@@ -300,7 +300,7 @@ alias; without that merge the filter runs twice per row.  Revisit (a fused
 `CalcPlan`) only if profiling shows the Selection→Projection batch copy
 dominating.
 
-Rule reachability audit: `docs/optimizer_rule_audit.md`. There are 25 physical
+Rule reachability audit: `docs/optimizer_rule_audit.md`. There are 26 physical
 registrations. Exploration retries dependent parents after a child changes.
 `OptimizeGrouping` lowers the supported single-table grouped SQL slice into the
 same scan/aggregate memo; `QueryData::grouping_keys_` carries resolved keys.

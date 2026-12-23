@@ -366,7 +366,7 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       << "Missing Stage 1a RBO passes (" << missing_s1a.size()
       << "): " << ::testing::PrintToString(missing_s1a);
 
-  ASSERT_EQ(DefaultImplementationRules().Rules().size(), 25U);
+  ASSERT_EQ(DefaultImplementationRules().Rules().size(), 26U);
   EXPECT_TRUE(DefaultImplementationRules().Contains("scan"));
   EXPECT_TRUE(DefaultImplementationRules().Contains("set_operation"));
   EXPECT_TRUE(DefaultImplementationRules().Contains("cte"));

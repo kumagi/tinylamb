@@ -736,6 +736,7 @@ tinylamb_add_layer(tinylamb_executor
         plan/minmax_index_plan.cpp
         plan/incremental_sort_plan.cpp
         plan/band_join_plan.cpp
+        plan/free_join_plan.cpp
         plan/merge_join_plan.cpp
         plan/set_operation_plan.cpp
         plan/unnest_plan.cpp

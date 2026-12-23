@@ -72,6 +72,7 @@ enum class PlanKind : uint8_t {
   kMergeJoin,
   kBandJoin,
   kLateMaterializationJoin,
+  kFreeJoin,
   kSetOperation,
   kSample,
   kUnnest,

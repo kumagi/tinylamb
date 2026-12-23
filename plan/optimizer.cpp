@@ -4862,6 +4862,7 @@ bool DerivedPlanMayCarryUnvalidatedNotNull(const PlanBase* root) {
       case PlanKind::kAggregation:
       case PlanKind::kWindow:
       case PlanKind::kBandJoin:
+      case PlanKind::kFreeJoin:
       case PlanKind::kLateMaterializationJoin:
       case PlanKind::kSample:
       case PlanKind::kGroupBy:
