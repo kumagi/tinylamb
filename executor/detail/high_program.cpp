@@ -2720,6 +2720,11 @@ struct PartitionChainLink {
     if (node.op == HighOp::kMap && node.inputs.size() == 1U) {
       const size_t next = node.inputs[0].producer;
       if (next >= cur) return std::nullopt;
+      if (std::ranges::any_of(node.columns, [](const NamedExpression& col) {
+            return col.expression && ContainsVolatileCall(col.expression);
+          })) {
+        return std::nullopt;
+      }
       const Schema& child_schema = code[next].schema;
       for (size_t& s : slots) {
         if (s >= node.columns.size() || s >= node.schema.ColumnCount()) {

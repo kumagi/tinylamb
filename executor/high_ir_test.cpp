@@ -18609,6 +18609,167 @@ TEST(HighProgramTest, L12PartitionChainLowersAndActivatesUnderTightGrant) {
   EXPECT_GE(wave_tel->partitions_executed.load(), 2U);
   EXPECT_EQ(wave_tel->partitions_released.load(),
             wave_tel->partitions_executed.load());
+
+  {
+    LambOp vol_map;
+    vol_map.op = HighOp::kMap;
+    vol_map.schema =
+        w1.schema + Schema("vm", {Column("r", ValueType::kDouble)});
+    for (size_t c = 0; c < w1.schema.ColumnCount(); ++c) {
+      const auto& col = w1.schema.GetColumn(c);
+      vol_map.columns.emplace_back(col.Name().name, ColumnValueExp(col.Name()));
+    }
+    vol_map.columns.emplace_back("r", FunctionCallExp("rand", {}));
+    auto vol_high = ImportHigh(values, {w1, vol_map, agg});
+    ASSERT_SUCCESS(vol_high.GetStatus());
+    EXPECT_FALSE(vol_high.Instructions().back().partition_chain.has_value());
+  }
+
+  {
+    struct TripSpillSink final : public PipelineSink {
+      ProcessMemoryBudget* budget;
+      bool* tripped;
+      std::shared_ptr<PipelineSink> inner;
+      Status Init(PipelineContext* pctx, size_t w) override {
+        return inner->Init(pctx, w);
+      }
+      Status ConsumeTile(PipelineContext* pctx, size_t w,
+                         const TileView& in) override {
+        return inner->ConsumeTile(pctx, w, in);
+      }
+      Status Combine(PipelineContext* pctx) override {
+        RETURN_IF_FAIL(inner->Combine(pctx));
+        Status failure;
+        (void)budget->TryReserveWithReclaim(MemoryPoolKind::kQuery, 512U << 10,
+                                            &failure);
+        *tripped = pctx->grant.SpillRequested();
+        return Status::kSuccess;
+      }
+      StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+          PipelineContext* pctx) override {
+        return inner->Finalize(pctx);
+      }
+      [[nodiscard]] std::string Describe() const override {
+        return "TripSpillSink";
+      }
+    };
+
+    auto& budget = ProcessMemoryBudget::Global();
+    budget.ResetForTest(4U << 20, 0, 0, false);
+    const ScopeExit restore_budget([&] {
+      budget.ApplyConfigForTest(ProcessMemoryBudget::ComputeConfigFromEnv(),
+                                true);
+    });
+    QueryMemoryCoordinator coord(&budget);
+    constexpr size_t kGrant = 2U << 20;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(kGrant, kGrant, 50));
+    const size_t rest = budget.SoftLimit() - kGrant;
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, peer,
+                          coord.AcquireGrant(rest, rest, 50));
+    ASSERT_FALSE(grant.SpillRequested());
+
+    struct ResettableRowsSource final : public PipelineSource {
+      std::vector<Row> data;
+      std::unique_ptr<RowVectorSource> inner;
+      explicit ResettableRowsSource(std::vector<Row> d) : data(std::move(d)) {}
+      [[nodiscard]] bool CanReset() const noexcept override { return true; }
+      Status Open(PipelineContext* pctx) override {
+        inner = std::make_unique<RowVectorSource>(data);
+        return inner->Open(pctx);
+      }
+      Status Reset(PipelineContext* pctx) override { return Open(pctx); }
+      StatusOr<bool> NextTile(PipelineContext* pctx, TileArena& arena,
+                              TileView* out, size_t max_rows) override {
+        return inner->NextTile(pctx, arena, out, max_rows);
+      }
+      [[nodiscard]] std::string Describe() const override {
+        return "ResettableRows";
+      }
+    };
+    bool tripped = false;
+    auto shared_src = std::make_shared<ResettableRowsSource>(rows);
+    ASSERT_TRUE(shared_src->CanReset());
+    ASSERT_FALSE(shared_src->SupportsParallelPull());
+    auto make_s1_sink = [&]() {
+      return std::make_shared<OocGroupAggSink>(
+          base, std::vector<Expression>{ColumnValueExp("k")},
+          std::vector<Expression>{AggregateExpressionExp(AggregationType::kSum,
+                                                         ColumnValueExp("v"))},
+          agg_sc);
+    };
+    auto make_s2_sink = [&]() {
+      return std::make_shared<OocGroupAggSink>(
+          agg_sc, std::vector<Expression>{ColumnValueExp("k")},
+          std::vector<Expression>{AggregateExpressionExp(AggregationType::kSum,
+                                                         ColumnValueExp("s"))},
+          agg_sc);
+    };
+
+    PipelineGraph snap_g;
+    snap_g.output_schema = agg_sc;
+    snap_g.requested_dop = 1;
+    auto s0_inner = std::make_shared<OocGroupAggSink>(
+        base, std::vector<Expression>{ColumnValueExp("k")},
+        std::vector<Expression>{},
+        Schema("sk", {Column("k", ValueType::kInt64)}));
+    auto s0_sink = std::make_shared<TripSpillSink>();
+    s0_sink->budget = &budget;
+    s0_sink->tripped = &tripped;
+    s0_sink->inner = std::move(s0_inner);
+    auto& ss0 = snap_g.stages.emplace_back();
+    ss0.id = 0;
+    ss0.source = shared_src;
+    ss0.sink = std::move(s0_sink);
+
+    auto ss1_out = std::make_shared<DeferredPipelineSource>("ss1");
+    auto ss2_out = std::make_shared<DeferredPipelineSource>("ss2");
+    auto& ss1 = snap_g.stages.emplace_back();
+    ss1.id = 1;
+    ss1.source = shared_src;
+    ss1.sink = make_s1_sink();
+    ss1.output_binding = ss1_out;
+    auto& ss2 = snap_g.stages.emplace_back();
+    ss2.id = 2;
+    ss2.source = ss1_out;
+    ss2.sink = make_s2_sink();
+    ss2.output_binding = ss2_out;
+    auto& ss3 = snap_g.stages.emplace_back();
+    ss3.id = 3;
+    ss3.source = ss2_out;
+
+    auto snap_tel = std::make_shared<PipelinePartitionChain::Telemetry>();
+    auto snap_chain = std::make_shared<PipelinePartitionChain>();
+    snap_chain->stage_begin = 1;
+    snap_chain->stage_end = 3;
+    snap_chain->input_schema = base;
+    snap_chain->key_spec = {
+        PartitionKeyColumn{0, ValueType::kInt64, false, Collation::kNone}};
+    snap_chain->only_when_constrained = true;
+    snap_chain->estimated_working_set_bytes = 0;
+    snap_chain->telemetry = snap_tel;
+    snap_chain->stage_sinks = {
+        [&](PipelineContext*, size_t,
+            bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+          return std::shared_ptr<PipelineSink>(make_s1_sink());
+        },
+        [&](PipelineContext*, size_t,
+            bool) -> StatusOr<std::shared_ptr<PipelineSink>> {
+          return std::shared_ptr<PipelineSink>(make_s2_sink());
+        },
+    };
+    snap_g.partition_chains.push_back(snap_chain);
+    ASSERT_SUCCESS(snap_g.Verify());
+
+    PipelineExecutor snap_exec(&ctx, std::move(snap_g), std::move(grant));
+    size_t snap_rows = 0;
+    DataChunk snap_chunk;
+    while (snap_exec.NextBatch(&snap_chunk) > 0) snap_rows += snap_chunk.Size();
+    ASSERT_SUCCESS(snap_exec.GetStatus());
+    EXPECT_TRUE(tripped);
+    EXPECT_EQ(snap_tel->partitions_executed.load(), 0U);
+    EXPECT_EQ(snap_rows, 41U);
+  }
 }
 
 TEST(HighProgramTest, LimitZeroAndOffsetOnlyPreserveSemantics) {

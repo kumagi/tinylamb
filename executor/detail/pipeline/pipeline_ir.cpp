@@ -2277,23 +2277,29 @@ namespace {
 
 [[nodiscard]] bool IsInActivePartitionChain(
     std::span<const std::shared_ptr<const PipelinePartitionChain>> chains,
-    const PipelineContext& ctx, size_t stage_id) noexcept {
-  for (const auto& chain : chains) {
-    if (chain && stage_id >= chain->stage_begin &&
-        stage_id < chain->stage_end && ShouldRunPartitionChain(*chain, ctx)) {
+    std::span<const uint8_t> active, size_t stage_id) noexcept {
+  const size_t n = std::min(chains.size(), active.size());
+  for (size_t idx = 0; idx < n; ++idx) {
+    const auto& chain = chains[idx];
+    if (active[idx] != 0 && chain && stage_id >= chain->stage_begin &&
+        stage_id < chain->stage_end) {
       return true;
     }
   }
   return false;
 }
 
-[[nodiscard]] const PipelinePartitionChain* FindPartitionChain(
+[[nodiscard]] std::optional<size_t> FindActivePartitionChain(
     std::span<const std::shared_ptr<const PipelinePartitionChain>> chains,
-    size_t stage_begin) noexcept {
-  for (const auto& chain : chains) {
-    if (chain && chain->stage_begin == stage_begin) return chain.get();
+    std::span<const uint8_t> active, size_t stage_begin) noexcept {
+  const size_t n = std::min(chains.size(), active.size());
+  for (size_t idx = 0; idx < n; ++idx) {
+    if (active[idx] != 0 && chains[idx] &&
+        chains[idx]->stage_begin == stage_begin) {
+      return idx;
+    }
   }
-  return nullptr;
+  return std::nullopt;
 }
 
 [[nodiscard]] bool IsAllowedChainStageOp(const PipelineOperator* op) noexcept {
@@ -3060,6 +3066,18 @@ Status PipelineRunner::Initialize() {
     }
   }
 
+  // Snapshot L12 activation once before SharedSnapshotScanHub wiring and wave
+  // execution so grant pressure rising during earlier waves cannot flip a
+  // chain mid-Initialize and break the hub's shared-reader contract or wave
+  // capping.
+  std::vector<uint8_t> chain_active(graph_.partition_chains.size(), 0);
+  for (size_t ci = 0; ci < graph_.partition_chains.size(); ++ci) {
+    if (graph_.partition_chains[ci] &&
+        ShouldRunPartitionChain(*graph_.partition_chains[ci], *ctx_)) {
+      chain_active[ci] = 1;
+    }
+  }
+
   // R8d: Share any duplicate top-level PipelineSource across sibling stages
   // via a bounded QueryMemoryGrant-billed SharedSnapshotScanHub with solo-scan
   // fallback so concurrent/sequential readers never race or buffer unboundedly.
@@ -3095,7 +3113,8 @@ Status PipelineRunner::Initialize() {
       for (size_t i = 0; i < stages_.size(); ++i) {
         auto* src = stages_[i].source.get();
         if (src == nullptr || rf_targets.contains(src) ||
-            IsInActivePartitionChain(graph_.partition_chains, *ctx_, i) ||
+            IsInActivePartitionChain(graph_.partition_chains, chain_active,
+                                     i) ||
             src->HasRuntimeFilterDependency() ||
             (stages_[i].layout != nullptr &&
              !stages_[i].layout->publications.empty()) ||
@@ -3162,12 +3181,11 @@ Status PipelineRunner::Initialize() {
   };
   bool handled_root_by_chain = false;
   for (size_t i = 0; i + 1 < stages_.size();) {
-    if (const PipelinePartitionChain* chain =
-            FindPartitionChain(graph_.partition_chains, i);
-        chain != nullptr && ShouldRunPartitionChain(*chain, *ctx_)) {
-      const auto chain_it = std::ranges::find_if(
-          graph_.partition_chains,
-          [chain](const auto& p) { return p.get() == chain; });
+    if (const std::optional<size_t> chain_idx =
+            FindActivePartitionChain(graph_.partition_chains, chain_active, i);
+        chain_idx.has_value()) {
+      const auto& chain_sp = graph_.partition_chains[*chain_idx];
+      const PipelinePartitionChain* chain = chain_sp.get();
       std::vector<std::vector<std::shared_ptr<PipelineOperator>>> stage_ops;
       const size_t chain_len = chain->stage_end - chain->stage_begin;
       stage_ops.resize(chain_len);
@@ -3176,7 +3194,7 @@ Status PipelineRunner::Initialize() {
       }
       std::shared_ptr<PipelineSource> chain_src =
           std::make_shared<PartitionWiseChainSource>(
-              *chain_it, stages_[i].source, stages_[i].operators,
+              chain_sp, stages_[i].source, stages_[i].operators,
               std::move(stage_ops));
       if (chain->stage_end < stages_.size()) {
         auto& out_stage = stages_[chain->stage_end - 1];
@@ -3212,9 +3230,10 @@ Status PipelineRunner::Initialize() {
     size_t end = ctx_->permitted_dop > 1 && !frame_
                      ? ExtendBuildGroup(stages_, i, initial_end, *ctx_)
                      : initial_end;
-    for (const auto& chain : graph_.partition_chains) {
-      if (chain && chain->stage_begin > i && chain->stage_begin < end &&
-          ShouldRunPartitionChain(*chain, *ctx_)) {
+    for (size_t ci = 0; ci < graph_.partition_chains.size(); ++ci) {
+      const auto& chain = graph_.partition_chains[ci];
+      if (chain_active[ci] != 0 && chain && chain->stage_begin > i &&
+          chain->stage_begin < end) {
         end = chain->stage_begin;
       }
     }

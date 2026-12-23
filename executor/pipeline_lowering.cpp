@@ -1636,6 +1636,11 @@ bool MapKeysBackwardThroughOps(std::span<const OpPtr> ops,
     const auto* proj = Dyn<const ProjectOp>(op);
     if (proj == nullptr || !proj->IsParallelSafe()) return false;
     const auto& exprs = proj->Expressions();
+    if (rg::any_of(exprs, [](const NamedExpression& col) {
+          return col.expression && ContainsVolatileCall(col.expression);
+        })) {
+      return false;
+    }
     const Schema& in_schema = proj->InputSchema();
     for (PartitionKeyColumn& key : cur) {
       if (key.slot >= exprs.size()) return false;
