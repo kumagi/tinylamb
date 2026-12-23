@@ -1650,10 +1650,11 @@ TEST_F(CascadesRulesCoverageTest,
   const size_t sc3_join_pos = dump_str.find("$sub_1.e1");
 
   EXPECT_NE(dump_str.find("ExternalMergeSort"), std::string::npos) << dump_str;
-  EXPECT_NE(dump_str.find("Rename: Sc2 AS $sub_0"), std::string::npos)
+  EXPECT_NE(dump_str.find("Product: Semi Join left:{Sc1.c1} right:{Sc2.d1} "
+                          "probe:{Sc2.d1}"),
+            std::string::npos)
       << dump_str;
-  EXPECT_NE(dump_str.find("clustered order: d1 ASC"), std::string::npos)
-      << dump_str;
+  EXPECT_NE(dump_str.find("Index: Sc2|Sc2.d1"), std::string::npos) << dump_str;
   EXPECT_EQ(dump_str.find("ExternalMergeSort: [$sub_0.d1 ASC]"),
             std::string::npos)
       << dump_str;

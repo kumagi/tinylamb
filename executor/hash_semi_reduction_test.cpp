@@ -316,15 +316,17 @@ TEST_F(HashSemiReductionSqlTest, OrderedLimitSurvivesRuntimeMemoryPressure) {
 TEST_F(HashSemiReductionSqlTest, ProfitableShapeEngagesTheReduction) {
   const std::string plan =
       Explain("SELECT p.v FROM probe p WHERE p.k IN (SELECT k FROM build)");
-  EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("RuntimeFilter type=exact_set keys=3"), std::string::npos)
-      << plan;
-  // The build side is 200 rows over 200 distinct keys; the probe side carries
-  // keys 1, 2 and 300, so 198 rows can never join.
-  EXPECT_NE(plan.find("probe_rows_rejected=198"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("Stage 0 (HashBuild): FullScan: probe"),
+  EXPECT_NE(plan.find("SemiHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("DynamicFilter build_side=left published=scan "
+                      "exact_set keys=3"),
             std::string::npos)
       << plan;
+  // The build side is 200 rows over 200 distinct keys; the probe side carries
+  // keys 1, 2 and 300, so 198 rows are filtered straight at the build scan.
+  EXPECT_NE(plan.find("runtime filter: exact_set keys=3"), std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("FullScan est_rows=200"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("actual_rows=2"), std::string::npos) << plan;
 }
 
 TEST_F(HashSemiReductionSqlTest, UnprofitableShapeKeepsThePlainSemiJoin) {
@@ -354,13 +356,18 @@ TEST_F(HashSemiReductionSqlTest, DuplicateBuildKeysAreDedupedNotCountedTwice) {
   EXPECT_EQ(Text(rows), (std::vector<std::string>{"10", "11", "20"}));
   const std::string plan =
       Explain("SELECT p.v FROM probe p WHERE p.k IN (SELECT k FROM build_dup)");
-  EXPECT_NE(plan.find("HashDistinct"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("RuntimeFilter type=exact_set keys=3"), std::string::npos)
+  EXPECT_NE(plan.find("SemiHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("DynamicFilter build_side=left published=scan "
+                      "exact_set keys=3"),
+            std::string::npos)
       << plan;
-  // Dynamic filter pushdown through HashDistinct rejects all 594 non-matching
-  // rows (198 keys * 3 copies) directly at the build_dup scan.
-  EXPECT_NE(plan.find("probe_rows_rejected=594"), std::string::npos) << plan;
+  // Dynamic filter pushed straight to the build_dup scan admits only the 6
+  // matching rows (3 copies each of keys 1 and 2 out of 600).
+  EXPECT_NE(plan.find("FullScan: build_dup columns=1/2 (runtime filter: "
+                      "exact_set keys=3"),
+            std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("actual_rows=6"), std::string::npos) << plan;
 }
 
 TEST_F(HashSemiReductionSqlTest, AntiJoinKeepsTheThreeValuedNotInRules) {
@@ -486,8 +493,16 @@ TEST_F(HashSemiReductionSqlTest, UniqueIntegerProbeKeyReducesToItsOwnRows) {
   EXPECT_EQ(Text(rows), (std::vector<std::string>{"0", "3", "6", "9"}));
   const std::string plan =
       Explain("SELECT u.v FROM uniq u WHERE u.k IN (SELECT k FROM build)");
-  EXPECT_NE(plan.find("LateMaterializationJoin"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("HashDistinct"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("SemiHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("DynamicFilter build_side=left published=scan "
+                      "exact_set keys=4"),
+            std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("IndexScan: uniq|uniq.k"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("FullScan: build columns=1/2 (runtime filter: "
+                      "exact_set keys=4"),
+            std::string::npos)
+      << plan;
   EXPECT_NE(plan.find("Actual Rows: 4"), std::string::npos) << plan;
 }
 
@@ -532,8 +547,17 @@ TEST_F(HashSemiReductionSqlTest,
   // The filter lives in a Selection BELOW the semi join, so it is never traded
   // away for the reduction.
   EXPECT_NE(plan.find("pad"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("RuntimeFilter type=exact_set keys=3"), std::string::npos)
+  EXPECT_NE(plan.find("SemiHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("DynamicFilter build_side=left published=scan "
+                      "exact_set keys=3"),
+            std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("Selection: (build.pad >= 0)"), std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("rows_evaluated=2 rows_selected=2"), std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("FullScan: build (runtime filter: exact_set keys=3"),
+            std::string::npos)
       << plan;
   std::vector<Row> rows;
   ASSERT_SUCCESS(Run(sql, &rows));
@@ -600,11 +624,14 @@ TEST_F(HashSemiReductionSqlTest, ExplainShowsTheRuntimeReductionCounters) {
   // counters are what a plan capture can assert on.
   const std::string plan =
       Explain("SELECT p.v FROM probe p WHERE p.k IN (SELECT k FROM build)");
-  EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("RuntimeFilter type=exact_set keys=3"),  // 1, 2, 300
+  EXPECT_NE(plan.find("SemiHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("DynamicFilter build_side=left published=scan "
+                      "exact_set keys=3"),  // 1, 2, 300
             std::string::npos)
       << plan;
-  EXPECT_NE(plan.find("probe_rows_rejected=198"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("runtime filter: exact_set keys=3"), std::string::npos)
+      << plan;
+  EXPECT_NE(plan.find("actual_rows=2"), std::string::npos) << plan;
 }
 
 // ---------------------------------------------------------------------------
