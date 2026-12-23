@@ -1,9 +1,16 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 #include "query/logical_plan_builder.hpp"
 
+#include <limits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include "common/string_util.hpp"
+#include "expression/collation.hpp"
+#include "expression/column_value.hpp"
+#include "plan/relation_rename_plan.hpp"
+#include "plan/set_operation_plan.hpp"
 #include "plan/values_plan.hpp"
 
 namespace tinylamb {
@@ -196,6 +203,278 @@ LogicalNodePtr LogicalPlanBuilder::Limit(LogicalNodePtr child,
 LogicalQuery LogicalPlanBuilder::Finish(LogicalNodePtr root) {
   query_.tree.root = std::move(root);
   return std::move(query_);
+}
+
+LogicalNodePtr LogicalPlanBuilder::SetOp(SetOperationKind kind,
+                                         std::vector<LogicalNodePtr> children,
+                                         std::string tag_hint) {
+  LO op = LO::kUnionAll;
+  switch (kind) {
+    case SetOperationKind::kUnion:
+      op = LO::kUnion;
+      break;
+    case SetOperationKind::kUnionAll:
+      op = LO::kUnionAll;
+      break;
+    case SetOperationKind::kIntersect:
+      op = LO::kIntersect;
+      break;
+    case SetOperationKind::kIntersectAll:
+      op = LO::kIntersectAll;
+      break;
+    case SetOperationKind::kExcept:
+      op = LO::kExcept;
+      break;
+    case SetOperationKind::kExceptAll:
+      op = LO::kExceptAll;
+      break;
+  }
+  size_t total_rels = 0;
+  for (const auto& ch : children) {
+    total_rels += ch->relations.size();
+  }
+  std::vector<std::string> rels;
+  rels.reserve(total_rels);
+  for (const auto& ch : children) {
+    rels.insert(rels.end(), ch->relations.begin(), ch->relations.end());
+  }
+  return normalize::MakeLogicalNode(LE{.operation = op}, std::move(children),
+                                    std::move(rels), std::move(tag_hint));
+}
+
+namespace {
+
+bool SameSetOpScalarDomain(const Schema& left, const Schema& right) {
+  if (left.ColumnCount() == 0 || left.ColumnCount() != right.ColumnCount()) {
+    return false;
+  }
+  for (size_t i = 0; i < left.ColumnCount(); ++i) {
+    const Column& a = left.GetColumn(i);
+    const Column& b = right.GetColumn(i);
+    if (a.Type() == ValueType::kNull || a.Type() == ValueType::kStruct ||
+        a.Type() == ValueType::kArray || a.Projected({}) != b.Projected({})) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool HasUniqueNonEmptyColumnNames(const Schema& sc) {
+  std::unordered_set<std::string> seen;
+  seen.reserve(sc.ColumnCount());
+  for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+    const std::string& name = sc.GetColumn(i).Name().name;
+    if (name.empty() || !seen.insert(AsciiToLower(name)).second) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string CommonPhysicalQualifier(const Schema& sc) {
+  if (sc.ColumnCount() == 0) {
+    return {};
+  }
+  const std::string& first = sc.GetColumn(0).Name().schema;
+  if (first.empty()) {
+    return {};
+  }
+  for (size_t i = 1; i < sc.ColumnCount(); ++i) {
+    if (sc.GetColumn(i).Name().schema != first) {
+      return {};
+    }
+  }
+  return first;
+}
+
+bool CollectSetOpLogicalNode(  // NOLINT(misc-no-recursion)
+    const Plan& plan, size_t expected_width,
+    const std::vector<size_t>& req_slots,
+    const std::vector<std::string>& order_collations, bool rename_leaf,
+    LogicalPlanBuilder* builder, size_t* leaf_seq, LogicalNodePtr* out,
+    bool* renamed_any) {
+  if (plan == nullptr) {
+    return false;
+  }
+  if (plan->NodeKind() == PlanKind::kSetOperation) {
+    const auto& sop = static_cast<const SetOperationPlan&>(*plan);
+    const auto& kids = sop.Children();
+    if (kids.size() < 2) {
+      return false;
+    }
+    const SetOperationKind kind = sop.Operation();
+    const bool check_domain = kind != SetOperationKind::kUnionAll;
+    const bool child_rename = rename_leaf ||
+                              kind == SetOperationKind::kIntersect ||
+                              kind == SetOperationKind::kExcept;
+    const Schema* first_sc = nullptr;
+    std::vector<LogicalNodePtr> nodes;
+    nodes.reserve(kids.size());
+    for (const Plan& kid : kids) {
+      if (kid == nullptr) {
+        return false;
+      }
+      const Schema& ksc = kid->GetSchema();
+      if (ksc.ColumnCount() != expected_width) {
+        return false;
+      }
+      if (check_domain) {
+        if (first_sc == nullptr) {
+          first_sc = &ksc;
+        } else if (!SameSetOpScalarDomain(*first_sc, ksc)) {
+          return false;
+        }
+      }
+      LogicalNodePtr node;
+      if (!CollectSetOpLogicalNode(kid, expected_width, req_slots,
+                                   order_collations, child_rename, builder,
+                                   leaf_seq, &node, renamed_any)) {
+        return false;
+      }
+      nodes.push_back(std::move(node));
+    }
+    *out = builder->SetOp(kind, std::move(nodes), "setop");
+    return true;
+  }
+  const Schema& csc = plan->GetSchema();
+  if (csc.ColumnCount() != expected_width) {
+    return false;
+  }
+  for (size_t ki = 0; ki < req_slots.size(); ++ki) {
+    const Collation want = CollationFromName(order_collations[ki]);
+    const auto have =
+        static_cast<Collation>(csc.GetColumn(req_slots[ki]).GetCollation());
+    if (want != have) {
+      return false;
+    }
+  }
+  const size_t idx = (*leaf_seq)++;
+  const std::string alias = "$setop_" + std::to_string(idx);
+  const std::string tag = "setop_leaf:" + std::to_string(idx);
+  Plan leaf = plan;
+  if (rename_leaf) {
+    if (!HasUniqueNonEmptyColumnNames(csc)) {
+      return false;
+    }
+    leaf = std::make_shared<RelationRenamePlan>(plan, alias,
+                                                CommonPhysicalQualifier(csc));
+    *renamed_any = true;
+  }
+  *out = builder->Derived(alias, std::move(leaf), tag);
+  return true;
+}
+
+}  // namespace
+
+StatusOr<Plan> TryOptimizeSetOperationPlan(const Plan& root_plan,
+                                           const SetOpTailSpec& tail,
+                                           TransactionContext& ctx,
+                                           const OptimizerOptions& opts) {
+  if (root_plan == nullptr ||
+      root_plan->NodeKind() != PlanKind::kSetOperation) {
+    return Status::kNotImplemented;
+  }
+  if (tail.limit_count.has_value() && *tail.limit_count == 0) {
+    return Status::kNotImplemented;
+  }
+  const bool has_order = !tail.order_expressions.empty();
+  if (tail.with_ties && (!has_order || !tail.limit_count.has_value())) {
+    return Status::kNotImplemented;
+  }
+  if (has_order &&
+      (tail.order_expressions.size() != tail.order_ascending.size() ||
+       tail.order_expressions.size() != tail.order_nulls_first.size() ||
+       tail.order_expressions.size() != tail.order_collations.size())) {
+    return Status::kNotImplemented;
+  }
+  const Schema& root_sc = root_plan->GetSchema();
+  if (root_sc.ColumnCount() == 0) {
+    return Status::kNotImplemented;
+  }
+  std::vector<ColumnName> req_cols;
+  std::vector<size_t> req_slots;
+  if (has_order) {
+    req_cols.reserve(tail.order_expressions.size());
+    req_slots.reserve(tail.order_expressions.size());
+    for (const Expression& e : tail.order_expressions) {
+      if (!e || e->Type() != TypeTag::kColumnValue) {
+        return Status::kNotImplemented;
+      }
+      const ColumnName& cn = e->AsColumnValue().GetColumnName();
+      const int off = root_sc.Offset(cn);
+      if (off < 0) {
+        return Status::kNotImplemented;
+      }
+      req_cols.push_back(cn);
+      req_slots.push_back(static_cast<size_t>(off));
+    }
+  }
+
+  LogicalPlanBuilder builder;
+  size_t leaf_seq = 0;
+  bool renamed_any = false;
+  LogicalNodePtr top;
+  if (!CollectSetOpLogicalNode(root_plan, root_sc.ColumnCount(), req_slots,
+                               tail.order_collations, /*rename_leaf=*/false,
+                               &builder, &leaf_seq, &top, &renamed_any)) {
+    return Status::kNotImplemented;
+  }
+  if (renamed_any && has_order) {
+    // RelationRenamePlan re-qualifies leaf columns under $setop_<i>; strip the
+    // qualifier only when the bare name still resolves to the exact slot.
+    for (size_t ki = 0; ki < req_cols.size(); ++ki) {
+      ColumnName& cn = req_cols[ki];
+      if (!cn.schema.empty()) {
+        if (root_sc.Offset(ColumnName("", cn.name)) !=
+            static_cast<int>(req_slots[ki])) {
+          return Status::kNotImplemented;
+        }
+        cn.schema.clear();
+      }
+    }
+  }
+
+  const bool use_topn = has_order && tail.limit_count.has_value();
+  if (has_order) {
+    std::vector<NamedExpression> ord_targets;
+    ord_targets.reserve(req_cols.size());
+    for (const ColumnName& cn : req_cols) {
+      ord_targets.emplace_back("", ColumnValueExp(cn));
+    }
+    if (use_topn) {
+      top = builder.TopN(std::move(top), std::move(ord_targets),
+                         tail.order_ascending, tail.order_nulls_first,
+                         *tail.limit_count, tail.limit_offset, tail.with_ties,
+                         "setop_topn");
+    } else {
+      top = builder.Sort(std::move(top), std::move(ord_targets),
+                         tail.order_ascending, tail.order_nulls_first,
+                         "setop_sort");
+    }
+  }
+  if (!use_topn && (tail.limit_count.has_value() || tail.limit_offset != 0)) {
+    top = builder.Limit(std::move(top), tail.limit_count, tail.limit_offset,
+                        "setop_limit");
+  }
+
+  auto& req = builder.MutableRootRequired();
+  if (has_order) {
+    req.ordering = std::move(req_cols);
+    req.sort_ascending = tail.order_ascending;
+    req.sort_nulls_first = tail.order_nulls_first;
+    req.sort_collations = tail.order_collations;
+    req.ordering_required = !use_topn;
+  }
+  if (tail.limit_count.has_value()) {
+    constexpr size_t kMax = std::numeric_limits<size_t>::max();
+    req.limit_hint = tail.limit_offset > kMax - *tail.limit_count
+                         ? kMax
+                         : tail.limit_offset + *tail.limit_count;
+  }
+  ASSIGN_OR_RETURN(
+      LogicalOptimizeResult, res,
+      Optimizer::OptimizeLogical(builder.Finish(std::move(top)), ctx, opts));
+  return std::move(res.plan);
 }
 
 }  // namespace tinylamb

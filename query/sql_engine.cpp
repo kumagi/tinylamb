@@ -6341,6 +6341,26 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     }
     opts.post_offset = select.Offset();
   };
+  const auto is_fatal_setop_opt = [](const Status& st) {
+    return st.GetCode() == SC::kQueryCanceled ||
+           st.GetCode() == SC::kMemoryLimitExceeded ||
+           st.GetCode() == SC::kNoSpace;
+  };
+  const auto try_opt_setop_body = [&]() -> StatusOr<bool> {
+    if (ordered_concat || (select.HasLimit() && select.Limit() == 0)) {
+      return false;
+    }
+    auto opt_plan = TryOptimizeSetOperationPlan(root_plan, {}, ctx,
+                                                BuildOptimizerOptions());
+    if (opt_plan.HasValue() && opt_plan.Value() != nullptr) {
+      root_plan = opt_plan.MoveValue();
+      return true;
+    }
+    if (!opt_plan.HasValue() && is_fatal_setop_opt(opt_plan.GetStatus())) {
+      return opt_plan.GetStatus();
+    }
+    return false;
+  };
   if (!select.OrderBy().empty()) {
     const string setop_proto_type =
         resolved_names.size() == 1
@@ -6396,58 +6416,68 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       sort_keys.push_back(MakeSortKeySpec(std::move(key), term.ascending,
                                           term.nulls_first, key_slot));
     }
-    if (select.WithTies()) {
+    const auto try_opt_setop_with_order = [&]() -> StatusOr<bool> {
+      if (ordered_concat || (select.HasLimit() && select.Limit() == 0)) {
+        return false;
+      }
+      if (select.WithTies() && !select.HasLimit()) {
+        return false;
+      }
+      const Schema& sc = root_plan->GetSchema();
+      SetOpTailSpec tail;
+      tail.order_expressions.reserve(sort_keys.size());
+      tail.order_ascending.reserve(sort_keys.size());
+      tail.order_nulls_first.reserve(sort_keys.size());
+      tail.order_collations.reserve(sort_keys.size());
+      for (const KeySpec& ks : sort_keys) {
+        if (!ks.expression || ks.expression->Type() != TT::kColumnValue) {
+          return false;
+        }
+        const CN& cn = ks.expression->AsColumnValue().GetColumnName();
+        const int off = sc.Offset(cn);
+        if (off < 0 || (ks.column_slot.has_value() &&
+                        static_cast<size_t>(off) != *ks.column_slot)) {
+          return false;
+        }
+        tail.order_expressions.push_back(ks.expression);
+        tail.order_ascending.push_back(ks.ascending);
+        tail.order_nulls_first.push_back(ks.nulls_first);
+        tail.order_collations.emplace_back(CollationName(
+            CollationOfExpression(ks.expression) != Collation::kNone
+                ? CollationOfExpression(ks.expression)
+                : CollationOfOrdering({ks.expression}, sc)));
+      }
+      if (select.HasLimit()) {
+        tail.limit_count = select.Limit();
+      }
+      tail.limit_offset = select.Offset();
+      tail.with_ties = select.WithTies();
+      auto opt_plan = TryOptimizeSetOperationPlan(root_plan, tail, ctx,
+                                                  BuildOptimizerOptions());
+      if (opt_plan.HasValue() && opt_plan.Value() != nullptr) {
+        root_plan = opt_plan.MoveValue();
+        return true;
+      }
+      if (!opt_plan.HasValue() && is_fatal_setop_opt(opt_plan.GetStatus())) {
+        return opt_plan.GetStatus();
+      }
+      return false;
+    };
+    ASSIGN_OR_RETURN(bool, order_in_memo, try_opt_setop_with_order());
+    if (order_in_memo) {
+      // Set-op + ORDER BY / LIMIT / WITH TIES planned inside OptimizeLogical.
+    } else if (select.WithTies()) {
+      ASSIGN_OR_RETURN(bool, body_ok, try_opt_setop_body());
+      (void)body_ok;
       const size_t ties_limit = select.HasLimit() ? select.Limit() : kNoLimit;
       root_plan = make_shared<TopNPlan>(std::move(root_plan),
                                         ToTopNKeys(sort_keys), ties_limit,
                                         select.Offset(), /*with_ties=*/true);
     } else if (!ordered_concat) {
-      // Phase 10.1c: optimize set-op + ORDER BY / LIMIT through Cascades Memo
-      // so MergeAppend vs downstream Sort/TopN are cost-compared directly.
-      bool memo_ok = false;
-      if (const auto* sop =
-              dynamic_cast<const SetOperationPlan*>(root_plan.get());
-          sop != nullptr && sop->Operation() == SetOperationKind::kUnionAll &&
-          (!select.HasLimit() || select.Limit() > 0)) {
-        const Schema& sc = sop->GetSchema();
-        vector<Expr> req_exprs;
-        vector<bool> req_asc;
-        vector<optional<bool>> req_nf;
-        vector<string> req_colls;
-        bool cols_ok = true;
-        for (const KeySpec& ks : sort_keys) {
-          if (!ks.expression || ks.expression->Type() != TT::kColumnValue) {
-            cols_ok = false;
-            break;
-          }
-          const CN& cn = ks.expression->AsColumnValue().GetColumnName();
-          if (sc.Offset(cn) < 0) {
-            cols_ok = false;
-            break;
-          }
-          req_exprs.push_back(ks.expression);
-          req_asc.push_back(ks.ascending);
-          req_nf.push_back(ks.nulls_first);
-          req_colls.emplace_back(CollationName(
-              CollationOfExpression(ks.expression) != Collation::kNone
-                  ? CollationOfExpression(ks.expression)
-                  : CollationOfOrdering({ks.expression}, sc)));
-        }
-        if (cols_ok && !req_exprs.empty()) {
-          if (auto opt_plan = Optimizer::OptimizeUnionAllOrdering(
-                  sop->Children(), req_exprs, req_asc, req_nf, req_colls,
-                  select.HasLimit() ? select.Limit() : 0, select.Offset(),
-                  select.WithTies(), ctx, BuildOptimizerOptions());
-              opt_plan.HasValue() && opt_plan.Value() != nullptr) {
-            root_plan = opt_plan.MoveValue();
-            memo_ok = true;
-          }
-        }
-      }
-      if (!memo_ok) {
-        opts.post_sort_keys = std::move(sort_keys);
-        apply_limit();
-      }
+      ASSIGN_OR_RETURN(bool, body_ok, try_opt_setop_body());
+      (void)body_ok;
+      opts.post_sort_keys = std::move(sort_keys);
+      apply_limit();
     } else {
       // A disjoint leading key and ordered inputs prove the concatenated
       // order. A normal slice can stop before opening the remaining inputs.
@@ -6456,8 +6486,27 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
   } else if (select.WithTies()) {
     return StatusError(SC::kInvalidArgument,
                        "FETCH/LIMIT WITH TIES requires an ORDER BY clause");
-  } else if (select.HasLimit() || select.Offset() > 0) {
-    apply_limit();
+  } else {
+    bool memo_ok = false;
+    if (!ordered_concat && (!select.HasLimit() || select.Limit() > 0)) {
+      SetOpTailSpec tail;
+      if (select.HasLimit()) {
+        tail.limit_count = select.Limit();
+      }
+      tail.limit_offset = select.Offset();
+      auto opt_plan = TryOptimizeSetOperationPlan(root_plan, tail, ctx,
+                                                  BuildOptimizerOptions());
+      if (opt_plan.HasValue() && opt_plan.Value() != nullptr) {
+        root_plan = opt_plan.MoveValue();
+        memo_ok = true;
+      } else if (!opt_plan.HasValue() &&
+                 is_fatal_setop_opt(opt_plan.GetStatus())) {
+        return opt_plan.GetStatus();
+      }
+    }
+    if (!memo_ok && (select.HasLimit() || select.Offset() > 0)) {
+      apply_limit();
+    }
   }
 
   result_column_names_ = resolved_names;

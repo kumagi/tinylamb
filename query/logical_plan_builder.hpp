@@ -10,6 +10,8 @@
 #include <vector>
 
 #include "common/join_kind.hpp"
+#include "common/set_operation.hpp"
+#include "common/status_or.hpp"
 #include "expression/expression.hpp"
 #include "expression/named_expression.hpp"
 #include "expression/statement.hpp"
@@ -91,11 +93,38 @@ class LogicalPlanBuilder {
                                      size_t limit_offset,
                                      std::string tag_hint = {});
 
+  [[nodiscard]] LogicalNodePtr SetOp(SetOperationKind kind,
+                                     std::vector<LogicalNodePtr> children,
+                                     std::string tag_hint = {});
+
+  [[nodiscard]] cascades::PhysicalProperties& MutableRootRequired() noexcept {
+    return query_.root_required;
+  }
+
   [[nodiscard]] LogicalQuery Finish(LogicalNodePtr root);
 
  private:
   LogicalQuery query_{};
 };
+
+struct SetOpTailSpec {
+  std::vector<Expression> order_expressions{};
+  std::vector<bool> order_ascending{};
+  std::vector<std::optional<bool>> order_nulls_first{};
+  std::vector<std::string> order_collations{};
+  std::optional<size_t> limit_count{std::nullopt};
+  size_t limit_offset{0};
+  bool with_ties{false};
+};
+
+// Routes a SetOperationPlan tree (with optional ORDER BY / LIMIT / OFFSET /
+// WITH TIES) through Optimizer::OptimizeLogical. Returns kNotImplemented when
+// the tree contains mixed-domain non-UNION-ALL operands, unresolvable/collation
+// -mismatched ORDER BY keys, LIMIT 0, or unbounded WITH TIES so callers can
+// keep the pre-built SetOperationPlan.
+[[nodiscard]] StatusOr<Plan> TryOptimizeSetOperationPlan(
+    const Plan& root_plan, const SetOpTailSpec& tail, TransactionContext& ctx,
+    const OptimizerOptions& opts);
 
 }  // namespace tinylamb
 
