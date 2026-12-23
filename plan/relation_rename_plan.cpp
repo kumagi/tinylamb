@@ -64,6 +64,9 @@ const Schema& RelationRenamePlan::GetSchema() const { return renamed_schema_; }
 
 bool RelationRenamePlan::IsOrderedBy(const std::vector<Expression>& expressions,
                                      const std::vector<bool>& ascending) const {
+  if (shared_cte_) {
+    return false;
+  }
   std::vector<Expression> translated;
   translated.reserve(expressions.size());
   for (const Expression& expression : expressions) {
@@ -77,6 +80,9 @@ bool RelationRenamePlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending,
     const std::vector<std::optional<bool>>& nulls_first) const {
+  if (shared_cte_) {
+    return false;
+  }
   std::vector<Expression> translated;
   translated.reserve(expressions.size());
   for (const Expression& expression : expressions) {
@@ -88,6 +94,9 @@ bool RelationRenamePlan::IsOrderedBy(
 
 size_t RelationRenamePlan::PinnedOrderSkip(
     const std::vector<Expression>& expressions) const {
+  if (shared_cte_) {
+    return 0;
+  }
   std::vector<Expression> translated;
   translated.reserve(expressions.size());
   for (const Expression& expression : expressions) {

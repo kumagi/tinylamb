@@ -1,0 +1,77 @@
+/** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#ifndef TINYLAMB_PLAN_IR_CTE_REGISTRY_HPP
+#define TINYLAMB_PLAN_IR_CTE_REGISTRY_HPP
+
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "plan/ir/column_id.hpp"
+#include "type/schema.hpp"
+
+namespace tinylamb::plan_ir {
+
+using CteId = uint32_t;
+inline constexpr CteId kInvalidCteId = std::numeric_limits<uint32_t>::max();
+
+struct CteMeta {
+  CteId id{kInvalidCteId};
+  std::string name{};
+  bool is_recursive{false};
+  bool is_volatile{false};
+  bool has_sample{false};
+  // Prevents inlining a referenced CTE (ref_count >= 1) and blocks disjunctive
+  // predicate pushdown into its producer so a single materialized evaluation
+  // preserves runtime errors. Unreferenced CTEs (ref_count == 0) are pure/lazy
+  // in GoogleSQL SELECT/WITH and are not executed by Stage 1b or ImplCteAnchor.
+  bool may_throw_must_preserve{false};
+  Schema output_schema{};
+  std::vector<ColumnId> producer_cols{};
+
+  [[nodiscard]] bool CanInline() const noexcept {
+    return !is_recursive && !is_volatile && !has_sample &&
+           !may_throw_must_preserve;
+  }
+};
+
+class CteRegistry {
+ public:
+  CteId Register(CteMeta meta) {
+    if (meta.id == kInvalidCteId) {
+      meta.id = static_cast<CteId>(ctes_.size());
+    }
+    if (meta.id >= ctes_.size()) {
+      ctes_.resize(static_cast<size_t>(meta.id) + 1U);
+    }
+    const CteId id = meta.id;
+    ctes_[id] = std::move(meta);
+    return id;
+  }
+
+  [[nodiscard]] const CteMeta* Find(CteId id) const noexcept {
+    if (id >= ctes_.size() || ctes_[id].id == kInvalidCteId) {
+      return nullptr;
+    }
+    return &ctes_[id];
+  }
+
+  [[nodiscard]] CteMeta* MutableFind(CteId id) noexcept {
+    if (id >= ctes_.size() || ctes_[id].id == kInvalidCteId) {
+      return nullptr;
+    }
+    return &ctes_[id];
+  }
+
+  [[nodiscard]] size_t Count() const noexcept { return ctes_.size(); }
+  [[nodiscard]] bool Empty() const noexcept { return ctes_.empty(); }
+
+ private:
+  std::vector<CteMeta> ctes_{};
+};
+
+}  // namespace tinylamb::plan_ir
+
+#endif  // TINYLAMB_PLAN_IR_CTE_REGISTRY_HPP

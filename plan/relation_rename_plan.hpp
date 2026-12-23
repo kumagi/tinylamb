@@ -61,15 +61,15 @@ class RelationRenamePlan final : public PlanBase {
     return src_->EnforcesDistinct();
   }
   [[nodiscard]] Collation OrderCollation() const override {
-    return src_->OrderCollation();
+    return shared_cte_ ? Collation::kNone : src_->OrderCollation();
   }
   [[nodiscard]] Collation OrderCollationAt(size_t key_index) const override {
-    return src_->OrderCollationAt(key_index);
+    return shared_cte_ ? Collation::kNone : src_->OrderCollationAt(key_index);
   }
   [[nodiscard]] size_t PinnedOrderSkip(
       const std::vector<Expression>& expressions) const override;
   [[nodiscard]] bool OrderIsMeasured() const override {
-    return src_->OrderIsMeasured();
+    return !shared_cte_ && src_->OrderIsMeasured();
   }
   [[nodiscard]] std::vector<const PlanBase*> PlanChildren() const override {
     return src_ != nullptr ? std::vector<const PlanBase*>{src_.get()}

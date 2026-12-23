@@ -136,6 +136,37 @@ Status VerifyNode(const LogicalNode& node, size_t depth) {
     }
     return Status::kSuccess;
   }
+  if (op == LO::kCteAnchor) {
+    if (node.kids.size() != 2 || node.expr.cte_id == plan_ir::kInvalidCteId) {
+      return bad("kCteAnchor LogicalNode needs producer, body, and cte_id");
+    }
+    if (node.kids[0]->expr.operation != LO::kCteProducer ||
+        node.kids[0]->expr.cte_id != node.expr.cte_id) {
+      return bad("kCteAnchor child 0 must be matching kCteProducer");
+    }
+    if (node.kids[1]->relations != node.relations) {
+      return bad("kCteAnchor must inherit consumer scope relations");
+    }
+    return Status::kSuccess;
+  }
+  if (op == LO::kCteProducer) {
+    if (node.kids.size() != 1 || node.expr.cte_id == plan_ir::kInvalidCteId) {
+      return bad("kCteProducer LogicalNode needs one child and valid cte_id");
+    }
+    if (node.kids[0]->relations != node.relations) {
+      return bad("kCteProducer must preserve body relation set");
+    }
+    return Status::kSuccess;
+  }
+  if (op == LO::kCteConsumer) {
+    if (node.expr.cte_id == plan_ir::kInvalidCteId || node.kids.size() > 1) {
+      return bad("kCteConsumer LogicalNode needs cte_id and 0 or 1 child");
+    }
+    if (node.kids.empty() && node.relations.size() != 1) {
+      return bad("kCteConsumer leaf needs exactly one consumer alias");
+    }
+    return Status::kSuccess;
+  }
   if (op == LO::kApply) {
     if (node.kids.size() != 1 && node.kids.size() != 2) {
       return bad("kApply LogicalNode must have one or two children");
@@ -216,7 +247,8 @@ StatusOr<std::unique_ptr<LogicalNode>> ExportNode(
 
 void CountScanRelations(const LogicalNode& node,
                         std::unordered_map<std::string, size_t>* counts) {
-  if ((node.expr.operation == LO::kScan || IsSharedCteDerivedPlan(node.expr)) &&
+  if ((node.expr.operation == LO::kScan || IsSharedCteDerivedPlan(node.expr) ||
+       (node.expr.operation == LO::kCteConsumer && node.kids.empty())) &&
       node.relations.size() == 1) {
     ++(*counts)[node.relations[0]];
   }
@@ -356,7 +388,8 @@ StatusOr<GId> ImportNode(
   memo.Get(dg).branch_local = node.branch_local;
   memo.Get(dg).sample_barrier = node.sample_barrier;
   bool filter_needs_wrapper = false;
-  if (node.scan_filter && (op == LO::kScan || IsSharedCteDerivedPlan(le))) {
+  if (node.scan_filter && (op == LO::kScan || IsSharedCteDerivedPlan(le) ||
+                           (op == LO::kCteConsumer && le.children.empty()))) {
     if (!memo.MergeScanFilter(dg, node.scan_filter)) {
       filter_needs_wrapper = true;
     }

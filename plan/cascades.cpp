@@ -1515,13 +1515,14 @@ std::string OuterJoinTypeName(uint8_t jt) {
 
 std::string LogicalOperatorName(LO op) {
   static constexpr std::array<std::string_view, kLogicalOperatorCount> kN{
-      "scan",          "join",       "outer_join", "cross_join",
-      "semi_join",     "anti_join",  "selection",  "projection",
-      "aggregation",   "sort",       "topn",       "distinct",
-      "union",         "union_all",  "intersect",  "intersect_all",
-      "except",        "except_all", "limit",      "empty",
-      "values",        "dummy_scan", "window",     "unnest",
-      "recursive_cte", "apply",      "sample",     "derived_plan"};
+      "scan",          "join",         "outer_join",  "cross_join",
+      "semi_join",     "anti_join",    "selection",   "projection",
+      "aggregation",   "sort",         "topn",        "distinct",
+      "union",         "union_all",    "intersect",   "intersect_all",
+      "except",        "except_all",   "limit",       "empty",
+      "values",        "dummy_scan",   "window",      "unnest",
+      "recursive_cte", "apply",        "sample",      "derived_plan",
+      "cte_anchor",    "cte_producer", "cte_consumer"};
   const auto i = static_cast<size_t>(op);
   return i < kN.size() ? std::string(kN[i])
                        : "unknown:" + std::to_string(static_cast<unsigned>(op));
@@ -1913,6 +1914,9 @@ std::string LogicalExpression::Fingerprint() const {
   if (!cte_name.empty()) {
     ((out << "#cte:").Str(cte_name) << ':') << depth_limit;
   }
+  if (cte_id != plan_ir::kInvalidCteId) {
+    out << "#cid:" << cte_id;
+  }
   if (depth_spec) {
     (out << "#ds:").Str(depth_spec->column)
         << ':' << depth_spec->lower << ':' << depth_spec->upper;
@@ -2011,6 +2015,7 @@ uint64_t LogicalExpression::StructuralHash() const {
   sh.Str(unnest_alias);
   sh.Str(offset_alias);
   sh.Str(cte_name);
+  sh.U64(cte_id);
   sh.U64(depth_limit);
   sh.Bool(depth_spec.has_value());
   if (depth_spec) {
@@ -2046,7 +2051,7 @@ bool LogicalExpression::StructurallyEquals(const LogicalExpression& o) const {
       sort_nulls_first != o.sort_nulls_first ||
       ranking_limit != o.ranking_limit || unnest_alias != o.unnest_alias ||
       offset_alias != o.offset_alias || cte_name != o.cte_name ||
-      depth_limit != o.depth_limit ||
+      cte_id != o.cte_id || depth_limit != o.depth_limit ||
       output_schema.ColumnCount() != o.output_schema.ColumnCount() ||
       correlated_columns.size() != o.correlated_columns.size() ||
       depth_spec.has_value() != o.depth_spec.has_value() ||
@@ -2732,7 +2737,8 @@ bool Memo::IsCongruenceEligible(const Group& group, const LE& expr) {
   }
   // kScan is excluded until Group::filter moves into ScanOp::filter because
   // callers may invoke MergeScanFilter after AddExpression(g, kScan).
-  if (OneOf(expr.operation, LO::kScan, LO::kSample, LO::kDerivedPlan) ||
+  if (OneOf(expr.operation, LO::kScan, LO::kSample, LO::kDerivedPlan,
+            LO::kCteAnchor, LO::kCteProducer, LO::kCteConsumer) ||
       expr.relational_statement != nullptr) {
     return false;
   }
@@ -3234,6 +3240,39 @@ bool Memo::RegisterBaseRelation(const std::string& name) {
   EnsureTableOccurrence(name);
   return true;
 }
+bool Memo::CloneBaseRelationMeta(const std::string& src,
+                                 const std::string& dst) {
+  if (src.empty() || dst.empty() || !RegisterBaseRelation(dst)) {
+    return false;
+  }
+  if (const auto sit = table_schemas_.find(src); sit != table_schemas_.end()) {
+    table_schemas_.try_emplace(dst, sit->second);
+    const plan_ir::TableOccId occ = EnsureTableOccurrence(dst);
+    for (size_t i = 0; i < sit->second.ColumnCount(); ++i) {
+      const Column& col = sit->second.GetColumn(i);
+      if (!col.Name().name.empty()) {
+        (void)column_registry_.RegisterColumn(
+            occ, col.Name().name, dst, plan_ir::ColumnMeta::FromColumn(col));
+      }
+    }
+  }
+  if (const auto uit = table_unique_keys_.find(src);
+      uit != table_unique_keys_.end()) {
+    table_unique_keys_.try_emplace(dst, uit->second);
+  }
+  if (const auto fit = table_foreign_keys_.find(src);
+      fit != table_foreign_keys_.end()) {
+    table_foreign_keys_.try_emplace(dst, fit->second);
+  }
+  if (const auto rit = relation_rows_.find(src); rit != relation_rows_.end()) {
+    relation_rows_.try_emplace(dst, rit->second);
+  }
+  if (const auto urit = unfiltered_relation_rows_.find(src);
+      urit != unfiltered_relation_rows_.end()) {
+    unfiltered_relation_rows_.try_emplace(dst, urit->second);
+  }
+  return true;
+}
 bool Memo::RegisterAuxRelation(const std::string& name) {
   if (relation_index_.contains(name)) {
     return true;
@@ -3466,6 +3505,36 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
     }
     if (!ok) {
       return bad("set operation children are not equivalent to group");
+    }
+  } else if (op == LO::kCteAnchor) {
+    if (kids.size() != 2 || expr.cte_id == plan_ir::kInvalidCteId) {
+      return bad("cte_anchor needs producer, body, and valid cte_id");
+    }
+    if (!valid(kids[0]) || !valid(kids[1])) {
+      return bad("cte_anchor child group out of range");
+    }
+    if (kids[0] == group || kids[1] == group) {
+      return bad("logical operator references its own group");
+    }
+    if (!same_rels(groups_[kids[1]], tgt)) {
+      return bad("cte_anchor must preserve consumer scope relation set");
+    }
+  } else if (op == LO::kCteProducer) {
+    if (kids.size() != 1 || expr.cte_id == plan_ir::kInvalidCteId) {
+      return bad("cte_producer needs one child and valid cte_id");
+    }
+    if (!valid(kids[0]) || kids[0] == group) {
+      return bad("cte_producer child group invalid");
+    }
+    if (!same_rels(groups_[kids[0]], tgt)) {
+      return bad("cte_producer must preserve body relation set");
+    }
+  } else if (op == LO::kCteConsumer) {
+    if (expr.cte_id == plan_ir::kInvalidCteId || kids.size() > 1) {
+      return bad("cte_consumer needs valid cte_id and 0 or 1 child");
+    }
+    if (kids.size() == 1 && (!valid(kids[0]) || kids[0] == group)) {
+      return bad("cte_consumer inlined child group invalid");
     }
   } else if (OneOf(op, LO::kSelection, LO::kProjection, LO::kAggregation,
                    LO::kSort, LO::kTopN, LO::kDistinct, LO::kLimit, LO::kEmpty,

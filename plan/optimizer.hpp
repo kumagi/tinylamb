@@ -82,6 +82,9 @@ struct LogicalQuery {
   normalize::LogicalTree tree{};
   // Optional pre-populated ColumnRegistry merged into Memo::MutableColumns().
   plan_ir::ColumnRegistry columns{};
+  // Optional CTE metadata registry for kCteAnchor/kCteProducer/kCteConsumer
+  // nodes in `tree` (missing entries are auto-inferred from producer subtrees).
+  plan_ir::CteRegistry ctes{};
   // Base-table occurrences as (relation_alias, physical_table_name).
   std::vector<std::pair<std::string, std::string>> base_tables{};
   // External derived boundaries (VECTOR_SEARCH, MERGE, cloud/flock, or

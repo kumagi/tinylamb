@@ -27,6 +27,7 @@
 #include "expression/statement.hpp"
 #include "plan/distribution.hpp"
 #include "plan/ir/column_id.hpp"
+#include "plan/ir/cte_registry.hpp"
 #include "plan/join_order/cdc.hpp"
 #include "plan/join_order/dphyp.hpp"
 #include "plan/plan.hpp"
@@ -77,10 +78,13 @@ enum class LogicalOperator : uint8_t {
   kApply,
   kSample,
   kDerivedPlan,
+  kCteAnchor,
+  kCteProducer,
+  kCteConsumer,
 };
 
 inline constexpr size_t kLogicalOperatorCount =
-    static_cast<size_t>(LogicalOperator::kDerivedPlan) + 1U;
+    static_cast<size_t>(LogicalOperator::kCteConsumer) + 1U;
 
 struct LogicalExpression {
   LogicalOperator operation{LogicalOperator::kScan};
@@ -107,6 +111,7 @@ struct LogicalExpression {
   std::string unnest_alias{};
   std::string offset_alias{};
   std::string cte_name{};
+  plan_ir::CteId cte_id{plan_ir::kInvalidCteId};
   TableSampleMethod sample_method{TableSampleMethod::kBernoulli};
   TableSampleUnit sample_unit{TableSampleUnit::kPercent};
   Expression sample_size{};
@@ -499,6 +504,20 @@ class Memo {
     join_cost_mem_bytes_ = op_memory_budget_bytes;
     join_cost_dop_ = effective_dop;
   }
+  [[nodiscard]] const plan_ir::CteRegistry& Ctes() const noexcept {
+    return ctes_;
+  }
+  [[nodiscard]] plan_ir::CteRegistry& MutableCtes() noexcept { return ctes_; }
+  using CteInlineFn =
+      std::function<void(Memo&, GroupId, const LogicalExpression&)>;
+  void SetCteInlineCallback(CteInlineFn fn) { cte_inline_fn_ = std::move(fn); }
+  [[nodiscard]] const CteInlineFn& CteInlineCallback() const noexcept {
+    return cte_inline_fn_;
+  }
+  // Registers a fresh base relation alias `dst` cloning schema, keys, FKs,
+  // row estimates, and ColumnRegistry entries from `src`.
+  [[nodiscard]] bool CloneBaseRelationMeta(const std::string& src,
+                                           const std::string& dst);
   // Builds an initial binary CdcNode tree from `root` and runs bottom-up CD-C
   // (SES/TES + edge-local RelConflictRules). Uses
   // ExpressionRejectsNullsOnRelations when `rejects_null` is empty.
@@ -642,6 +661,8 @@ class Memo {
   std::unordered_map<std::string, double> relation_rows_;
   std::unordered_map<std::string, double> unfiltered_relation_rows_;
   join_order::JoinCardinalityFn join_cardinality_fn_{};
+  plan_ir::CteRegistry ctes_{};
+  CteInlineFn cte_inline_fn_{};
   size_t join_cost_mem_bytes_{0};
   size_t join_cost_dop_{0};
   mutable size_t dphyp_pairs_evaluated_{0};
@@ -873,6 +894,9 @@ inline Pattern Apply(Pattern l = Any(), Pattern r = Any(), std::string c = {}) {
   return detail::Op2(detail::LO::kApply, std::move(l), std::move(r),
                      std::move(c));
 }
+inline Pattern CteConsumer(std::string c = {}) {
+  return detail::Op0(detail::LO::kCteConsumer, std::move(c));
+}
 }  // namespace dsl
 
 class Rule {
@@ -948,6 +972,16 @@ struct GroupCardinality {
   bool overridden{false};  // From cardinality_oracle or ce_feedback.
 };
 
+struct ActiveCteState {
+  Plan producer_plan{};
+  double producer_cost{0.0};
+  double spool_write_cost{0.0};
+  double spool_read_cost{0.0};
+  double producer_rows{0.0};
+  cost_model::PlanCost producer_bd{};
+  cost_model::PlanCost spool_write_bd{};
+};
+
 struct RuleContext {
   TransactionContext* transaction{nullptr};
   const QueryData* query{nullptr};
@@ -972,6 +1006,11 @@ struct RuleContext {
   // from cardinality_override so it never distorts scan access-row costing or
   // non-inner join match_rows.
   std::optional<double> group_rows{};
+  // Active materialized CTE producers bound by enclosing kCteAnchor nodes
+  // during Cascades SearchEngine::Optimize (non-owning; managed by SearchEngine
+  // per anchor frame).
+  const std::unordered_map<plan_ir::CteId, ActiveCteState>* active_ctes{
+      nullptr};
 
   static const RuleContext& Empty();
 };
@@ -993,6 +1032,9 @@ struct PhysicalProperties {
   size_t distribution_key{};
   TransferMode transfer{TransferMode::kOff};
   BagForm bag{BagForm::kRows};
+  // Sorted, deduplicated CTE IDs whose materialized SharedCteScan alternative
+  // is disallowed in the current subtree (Orca all-inline candidate).
+  std::vector<plan_ir::CteId> forced_inline_ctes{};
 
   [[nodiscard]] std::string Key() const;
   bool operator==(const PhysicalProperties&) const = default;

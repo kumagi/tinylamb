@@ -387,7 +387,9 @@ bool SubtreeHasVolatileOrSample(
 bool SubtreeHasOpaqueOp(const LogicalNode& node) {  // NOLINT(misc-no-recursion)
   const LE& e = node.expr;
   if (e.operation == LO::kDerivedPlan || e.derived_plan != nullptr ||
-      e.operation == LO::kRecursiveCte || e.relational_statement != nullptr) {
+      e.operation == LO::kRecursiveCte || e.operation == LO::kCteAnchor ||
+      e.operation == LO::kCteProducer || e.operation == LO::kCteConsumer ||
+      e.relational_statement != nullptr) {
     return true;
   }
   return rg::any_of(
@@ -421,7 +423,8 @@ bool SubtreeCannotThrow(const LogicalNode& node,  // NOLINT(misc-no-recursion)
   const LE& e = node.expr;
   if (node.sample_barrier || e.operation == LO::kSample ||
       e.operation == LO::kDerivedPlan || e.derived_plan != nullptr ||
-      e.relational_statement != nullptr) {
+      e.operation == LO::kCteAnchor || e.operation == LO::kCteProducer ||
+      e.operation == LO::kCteConsumer || e.relational_statement != nullptr) {
     return false;
   }
   if (!ExprCannotThrow(ctx_memo, node.scan_filter) ||
@@ -882,7 +885,9 @@ bool CanCloneForMagicDomainImpl(
   if (node.sample_barrier || e.derived_plan != nullptr ||
       e.operation == LO::kDerivedPlan || e.operation == LO::kSample ||
       e.operation == LO::kApply || e.operation == LO::kRecursiveCte ||
-      e.relational_statement != nullptr || !e.correlated_columns.empty()) {
+      e.operation == LO::kCteAnchor || e.operation == LO::kCteProducer ||
+      e.operation == LO::kCteConsumer || e.relational_statement != nullptr ||
+      !e.correlated_columns.empty()) {
     return false;
   }
   if (ExprHasVolatile(node.scan_filter) ||
@@ -2367,7 +2372,8 @@ bool CanPushDependentJoin(const LogicalNode& e,  // NOLINT(misc-no-recursion)
   const LO op = le.operation;
   if (e.sample_barrier || op == LO::kSample || op == LO::kDerivedPlan ||
       le.derived_plan != nullptr || op == LO::kRecursiveCte ||
-      le.relational_statement != nullptr) {
+      op == LO::kCteAnchor || op == LO::kCteProducer ||
+      op == LO::kCteConsumer || le.relational_statement != nullptr) {
     return false;
   }
   if (!NodeRefsAnyCol(e, corr_cols)) {

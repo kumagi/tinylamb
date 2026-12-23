@@ -27,6 +27,8 @@ enum RboFlag : uint32_t {
   kRboWindowHaloPushed = 1U << 7,
   kRboHavingExtremumPushed = 1U << 8,
   kRboProjBelowAggPushed = 1U << 9,
+  kRboCteDisjPushed = 1U << 10,
+  kRboCteColPruned = 1U << 11,
 };
 
 // Lightweight owning tree over cascades::LogicalExpression (no separate IR).

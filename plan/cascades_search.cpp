@@ -2548,6 +2548,45 @@ bool AccumulateLogicalProperties(const Memo& ctx_memo, const StrVec& relations,
           or_bits(props.free_variables, c0.props->free_variables);
         }
       }
+    } else if (op == LO::kCteAnchor) {
+      if (nkids >= 2) {
+        if (const LogicalChildView c1 = child_at(e, 1); valid_child(c1)) {
+          const auto& cp = *c1.props;
+          copy_cks(cp);
+          copy_ec_nn(cp);
+          set_flag(props.max_1_row, cp.max_1_row);
+          set_flag(props.min_1_row, cp.min_1_row);
+          set_flag(props.is_empty, cp.is_empty);
+          or_bits(props.free_variables, cp.free_variables);
+        }
+        if (const LogicalChildView c0 = child_at(e, 0); valid_child(c0)) {
+          or_bits(props.free_variables, c0.props->free_variables);
+        }
+      }
+    } else if (op == LO::kCteProducer) {
+      if (nkids >= 1) {
+        if (const LogicalChildView c0 = child_at(e, 0); valid_child(c0)) {
+          const auto& cp = *c0.props;
+          copy_cks(cp);
+          copy_ec_nn(cp);
+          set_flag(props.max_1_row, cp.max_1_row);
+          set_flag(props.min_1_row, cp.min_1_row);
+          set_flag(props.is_empty, cp.is_empty);
+          or_bits(props.free_variables, cp.free_variables);
+        }
+      }
+    } else if (op == LO::kCteConsumer) {
+      if (nkids == 1) {
+        if (const LogicalChildView c0 = child_at(e, 0); valid_child(c0)) {
+          set_flag(props.max_1_row, c0.props->max_1_row);
+          set_flag(props.min_1_row, c0.props->min_1_row);
+          set_flag(props.is_empty, c0.props->is_empty);
+          or_bits(props.free_variables, c0.props->free_variables);
+        }
+      }
+      if (filter != nullptr) {
+        apply_filter(filter);
+      }
     } else if (op == LO::kRecursiveCte) {
       // Conservative top element across fixpoint recursion.
       for (size_t ci = 0; ci < nkids; ++ci) {
@@ -3262,6 +3301,15 @@ std::string PhysicalProperties::Key() const {
     AppendInteger(k, static_cast<int>(distribution));
     k += "/";
     AppendInteger(k, distribution_key);
+  }
+  if (!forced_inline_ctes.empty()) {
+    k += "|fic:";
+    for (size_t i = 0; i < forced_inline_ctes.size(); ++i) {
+      if (i > 0) {
+        k += ',';
+      }
+      AppendInteger(k, forced_inline_ctes[i]);
+    }
   }
   return k;
 }
