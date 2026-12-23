@@ -2112,7 +2112,9 @@ class OocMergeJoinSource final : public PipelineSource {
                      std::vector<slot_t> left_cols,
                      std::vector<slot_t> right_cols, JoinKind kind,
                      size_t left_width, size_t right_width, Expression residual,
-                     Schema residual_schema, Schema output_schema);
+                     Schema residual_schema, Schema output_schema,
+                     std::vector<bool> key_ascending = {},
+                     std::vector<bool> key_null_safe = {});
   OocMergeJoinSource(const OocMergeJoinSource&) = delete;
   OocMergeJoinSource& operator=(const OocMergeJoinSource&) = delete;
   OocMergeJoinSource(OocMergeJoinSource&&) = delete;
@@ -2142,12 +2144,15 @@ class OocMergeJoinSource final : public PipelineSource {
   [[nodiscard]] int CompareKeys(const Row& l, const Row& r) const;
   [[nodiscard]] int CompareLeftKeys(const Row& a, const Row& b) const;
   [[nodiscard]] static bool KeyCannotMatch(const Row& row,
-                                           const std::vector<slot_t>& cols);
+                                           const std::vector<slot_t>& cols,
+                                           const std::vector<bool>& null_safe);
   [[nodiscard]] StatusOr<bool> PairPasses(const Row& l, const Row& r) const;
   RowCursor left_;
   RowCursor right_;
   std::vector<slot_t> left_cols_;
   std::vector<slot_t> right_cols_;
+  std::vector<bool> key_ascending_;
+  std::vector<bool> key_null_safe_;
   JoinKind kind_{JoinKind::kInner};
   size_t left_width_{0};
   size_t right_width_{0};

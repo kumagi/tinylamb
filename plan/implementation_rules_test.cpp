@@ -337,7 +337,11 @@ TEST_F(ImplementationRulesTest, OuterHashAndOuterMergeAreIndependentRules) {
         std::dynamic_pointer_cast<ProductPlan>(ns_hash.front().plan);
     ASSERT_NE(ns_prod, nullptr);
     EXPECT_EQ(ns_prod->KeyNullSafe(), (std::vector<bool>{true}));
-    EXPECT_TRUE(ns_merge.empty());
+    ASSERT_FALSE(ns_merge.empty());
+    const auto ns_mj =
+        std::dynamic_pointer_cast<MergeJoinPlan>(ns_merge.front().plan);
+    ASSERT_NE(ns_mj, nullptr);
+    EXPECT_EQ(ns_mj->KeyNullSafe(), (std::vector<bool>{true}));
   }
 }
 
@@ -4591,6 +4595,79 @@ TEST_F(ImplementationRulesTest, IbjsDoesNotDoubleCountInnerKeyOnlyPredicates) {
 
   ASSERT_SUCCESS(ctx.Abort());
   db->DeleteAll();
+}
+
+TEST_F(ImplementationRulesTest, MergeJoinRuleSupportsDescAndIsNotDistinctFrom) {
+  const Schema lsc(
+      "l", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Plan l_raw = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{});
+  const Plan r_raw = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  const Expression la = ColumnValueExp(ColumnName("l", "a"));
+  const Expression lb = ColumnValueExp(ColumnName("l", "b"));
+  const Expression ra = ColumnValueExp(ColumnName("r", "a"));
+  const Expression rb = ColumnValueExp(ColumnName("r", "b"));
+  const Plan l_desc = std::make_shared<SortPlan>(
+      l_raw, std::vector<SortKey>{{la, false, false}, {lb, false, false}});
+  const Plan r_desc = std::make_shared<SortPlan>(
+      r_raw, std::vector<SortKey>{{ra, false, false}, {rb, false, false}});
+  const auto bp = [](const Plan& p) {
+    BestPlan b;
+    b.plan = p;
+    b.cost = 10.0;
+    b.estimated_rows = 100.0;
+    return b;
+  };
+  const auto find_merge_rule = []() -> const ImplementationRule& {
+    for (const auto& rule : DefaultImplementationRules().Rules()) {
+      if (rule.Name() == "merge_join") return rule;
+    }
+    ADD_FAILURE() << "merge_join rule not found";
+    std::abort();
+  };
+  Memo m;
+  const GroupId g = m.Build({"l", "r"});
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(la, BinaryOperation::kEquals, ra),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(lb, BinaryOperation::kIsNotDistinctFrom, rb));
+  const LogicalExpression le{.operation = LogicalOperator::kJoin,
+                             .children = {0, 1},
+                             .predicate = pred};
+  PhysicalProperties req;
+  req.ordering = {ColumnName("l", "a"), ColumnName("l", "b")};
+  req.sort_ascending = {false, false};
+  req.sort_nulls_first = {false, false};
+
+  const auto alts = find_merge_rule().Apply(m, g, le, {bp(l_desc), bp(r_desc)},
+                                            req, RuleContext::Empty());
+
+  bool found_desc_no_extra_sort = false;
+  for (const auto& alt : alts) {
+    const auto* mj = dynamic_cast<const MergeJoinPlan*>(alt.plan.get());
+    if (mj == nullptr) continue;
+    if (mj->KeyAscending() == (std::vector<bool>{false, false}) &&
+        mj->KeyNullSafe() == (std::vector<bool>{false, true}) &&
+        mj->Left().get() == l_desc.get() && mj->Right().get() == r_desc.get()) {
+      found_desc_no_extra_sort = true;
+    }
+  }
+  EXPECT_TRUE(found_desc_no_extra_sort);
+
+  // Explicit DESC request over unsorted inputs still emits a DESC MergeJoin.
+  const auto req_alts = find_merge_rule().Apply(
+      m, g, le, {bp(l_raw), bp(r_raw)}, req, RuleContext::Empty());
+  bool found_requested_desc = false;
+  for (const auto& alt : req_alts) {
+    const auto* mj = dynamic_cast<const MergeJoinPlan*>(alt.plan.get());
+    if (mj != nullptr &&
+        mj->KeyAscending() == (std::vector<bool>{false, false}) &&
+        mj->KeyNullSafe() == (std::vector<bool>{false, true})) {
+      found_requested_desc = true;
+    }
+  }
+  EXPECT_TRUE(found_requested_desc);
 }
 
 }  // namespace

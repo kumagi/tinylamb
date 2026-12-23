@@ -79,6 +79,7 @@ struct HighJoin {
   const Index* index{};
   std::optional<LookupSeek> lookup;
   std::vector<bool> null_safe;
+  std::vector<bool> ascending;
   bool build_left{}, dynamic_filter{}, semi_reduction{}, nested_loop{},
       unique{};
   size_t left_rows{}, right_rows{};

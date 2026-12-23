@@ -23,7 +23,9 @@ class MergeJoinPlan final : public PlanBase {
                 std::optional<size_t> left_matched_rows = std::nullopt,
                 std::optional<size_t> right_matched_rows = std::nullopt,
                 bool left_unique_on_keys = false,
-                bool right_unique_on_keys = false);
+                bool right_unique_on_keys = false,
+                std::vector<bool> key_null_safe = {},
+                std::vector<bool> key_ascending = {});
 
   [[nodiscard]] PlanKind NodeKind() const noexcept override {
     return PlanKind::kMergeJoin;
@@ -90,6 +92,15 @@ class MergeJoinPlan final : public PlanBase {
   }
   [[nodiscard]] JoinKind Kind() const { return kind_; }
   [[nodiscard]] const Expression& Residual() const { return residual_; }
+  [[nodiscard]] const std::vector<bool>& KeyNullSafe() const {
+    return key_null_safe_;
+  }
+  [[nodiscard]] const std::vector<bool>& KeyAscending() const {
+    return key_ascending_;
+  }
+  [[nodiscard]] bool IsKeyAscending(size_t i) const {
+    return i >= key_ascending_.size() || key_ascending_[i];
+  }
 
  private:
   Plan left_;
@@ -98,6 +109,8 @@ class MergeJoinPlan final : public PlanBase {
   std::vector<ColumnName> right_keys_;
   JoinKind kind_{};
   Expression residual_{};
+  std::vector<bool> key_null_safe_;
+  std::vector<bool> key_ascending_;
   Schema schema_;
   size_t out_rows_{0};
   std::optional<size_t> unmatched_left_{};

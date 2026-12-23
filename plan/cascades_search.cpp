@@ -984,8 +984,9 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
           continue;
         }
         const auto& b = conj->AsBinaryExpression();
-        if (!OneOf(b.Op(), BinaryOperation::kEquals, BinaryOperation::kLessThan,
-                   BinaryOperation::kLessThanEquals,
+        if (!OneOf(b.Op(), BinaryOperation::kEquals,
+                   BinaryOperation::kIsNotDistinctFrom,
+                   BinaryOperation::kLessThan, BinaryOperation::kLessThanEquals,
                    BinaryOperation::kGreaterThan,
                    BinaryOperation::kGreaterThanEquals) ||
             !IsCol(b.Left()) || !IsCol(b.Right())) {
@@ -1026,20 +1027,37 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
         const bool l_may = group_may_deliver_order(e.children[0], lkeys[0]);
         const bool r_may = group_may_deliver_order(e.children[1], rkeys[0]);
         if (l_may || r_may) {
-          // MergeJoinAlternative / EnsureOrderedInput is ASC-only; avoid
-          // spawning dead DESC merge-join child subproblems.
+          std::vector<bool> asc(lkeys.size(), true);
+          std::vector<std::optional<bool>> nf(lkeys.size(), true);
+          const bool preserves_left =
+              e.operation != LO::kOuterJoin || e.join_type == 0;
+          if (preserves_left && !props.ordering.empty()) {
+            const size_t n = std::min(props.ordering.size(), lkeys.size());
+            bool prefix_match = true;
+            for (size_t i = 0; i < n; ++i) {
+              if (!same_in_group(lg, lkeys[i], props.ordering[i])) {
+                prefix_match = false;
+                break;
+              }
+            }
+            if (prefix_match) {
+              for (size_t i = 0; i < n; ++i) {
+                const bool a = i < props.sort_ascending.size()
+                                   ? props.sort_ascending[i]
+                                   : true;
+                asc[i] = a;
+                nf[i] = a;
+              }
+            }
+          }
           std::vector<PP> mj = base;
           if (l_may) {
-            mj[0] = make_soft_ord(
-                e.children[0], lkeys, std::vector<bool>(lkeys.size(), true),
-                std::vector<std::optional<bool>>(lkeys.size(), true), kcolls,
-                base[0]);
+            mj[0] =
+                make_soft_ord(e.children[0], lkeys, asc, nf, kcolls, base[0]);
           }
           if (r_may) {
-            mj[1] = make_soft_ord(
-                e.children[1], rkeys, std::vector<bool>(rkeys.size(), true),
-                std::vector<std::optional<bool>>(rkeys.size(), true), kcolls,
-                base[1]);
+            mj[1] =
+                make_soft_ord(e.children[1], rkeys, asc, nf, kcolls, base[1]);
           }
           add_cand(std::move(mj));
         }
@@ -1141,7 +1159,7 @@ bool ExtractProvidedOrderingImpl(const Memo& memo, const Group& grp,
       for (size_t i = 0; i < n; ++i) {
         const auto lcid = memo.ResolveColumnId(lkeys[i], &grp.relations);
         if (!lcid.has_value() || left_ord[i].column != *lcid ||
-            !left_ord[i].ascending) {
+            left_ord[i].ascending != mj.IsKeyAscending(i)) {
           break;
         }
         out->push_back(left_ord[i]);

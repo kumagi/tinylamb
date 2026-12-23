@@ -4479,7 +4479,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
             input_schema().ColumnCount(), input_schema(1).ColumnCount(),
             ins.predicate,
             ins.predicate ? input_schema() + input_schema(1) : Schema(),
-            ins.schema),
+            ins.schema, ins.Join()->ascending, ins.Join()->null_safe),
         ins.schema);
   }
   if (kind == HighOp::kBandJoin) {

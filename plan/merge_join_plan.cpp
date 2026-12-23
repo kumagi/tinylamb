@@ -38,13 +38,17 @@ MergeJoinPlan::MergeJoinPlan(Plan left, std::vector<ColumnName> left_keys,
                              std::optional<size_t> left_matched_rows,
                              std::optional<size_t> right_matched_rows,
                              bool left_unique_on_keys,
-                             bool right_unique_on_keys)
+                             bool right_unique_on_keys,
+                             std::vector<bool> key_null_safe,
+                             std::vector<bool> key_ascending)
     : left_(RequireChild(std::move(left))),
       right_(RequireChild(std::move(right))),
       left_keys_(std::move(left_keys)),
       right_keys_(std::move(right_keys)),
       kind_(kind),
       residual_(std::move(residual)),
+      key_null_safe_(std::move(key_null_safe)),
+      key_ascending_(std::move(key_ascending)),
       schema_(plan_detail::BuildJoinOutputSchema(left_->GetSchema(),
                                                  right_->GetSchema(), kind_)),
       left_unique_on_keys_(left_unique_on_keys),
@@ -52,6 +56,18 @@ MergeJoinPlan::MergeJoinPlan(Plan left, std::vector<ColumnName> left_keys,
   const bool keys_valid =
       !left_keys_.empty() && left_keys_.size() == right_keys_.size();
   CHECK_MSG(keys_valid, "MergeJoinPlan requires equally-sized non-empty keys");
+  if (key_null_safe_.empty()) {
+    key_null_safe_.assign(left_keys_.size(), false);
+  } else {
+    CHECK_MSG(key_null_safe_.size() == left_keys_.size(),
+              "MergeJoinPlan key_null_safe must match key count");
+  }
+  if (key_ascending_.empty()) {
+    key_ascending_.assign(left_keys_.size(), true);
+  } else {
+    CHECK_MSG(key_ascending_.size() == left_keys_.size(),
+              "MergeJoinPlan key_ascending must match key count");
+  }
   const size_t lr = left_->EmitRowCount();
   const size_t rr = right_->EmitRowCount();
   const size_t m = estimated_rows.value_or(plan_detail::SatMul(lr, rr));
@@ -118,7 +134,7 @@ bool MergeJoinPlan::IsOrderedBy(
   for (size_t i = 0; i < expressions.size(); ++i) {
     if (!expressions[i] || expressions[i]->Type() != TypeTag::kColumnValue ||
         expressions[i]->AsColumnValue().GetColumnName() != left_keys_[i] ||
-        !ascending[i]) {
+        ascending[i] != IsKeyAscending(i)) {
       return false;
     }
     left_order.push_back(expressions[i]);
@@ -142,6 +158,23 @@ std::string MergeJoinPlan::ToString() const {
                      : IsFullOuterJoinKind(kind_)     ? "MergeFullOuterJoin"
                                                       : "MergeJoin";
   std::string s = name + " (keys=" + std::to_string(left_keys_.size());
+  if (std::ranges::any_of(key_ascending_, [](bool a) { return !a; })) {
+    if (std::ranges::all_of(key_ascending_, [](bool a) { return !a; })) {
+      s += ", desc";
+    } else {
+      s += ", dirs=[";
+      for (size_t i = 0; i < key_ascending_.size(); ++i) {
+        if (i > 0) {
+          s += ",";
+        }
+        s += key_ascending_[i] ? "ASC" : "DESC";
+      }
+      s += "]";
+    }
+  }
+  if (std::ranges::any_of(key_null_safe_, [](bool ns) { return ns; })) {
+    s += ", null_safe";
+  }
   if (residual_) {
     s += ", residual=" + residual_->ToString();
   }

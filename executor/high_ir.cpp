@@ -869,7 +869,10 @@ size_t Importer::Add(const Plan& binding) {
     }
     case Kind::kMergeJoin: {
       const auto& ins = *static_cast<const MergeJoinPlan*>(p);
-      node.attrs = join_keys(ins, ins.Kind());
+      auto join = join_keys(ins, ins.Kind());
+      join->null_safe = ins.KeyNullSafe();
+      join->ascending = ins.KeyAscending();
+      node.attrs = std::move(join);
       node.predicate = ins.Residual();
       binary(ins);
       break;

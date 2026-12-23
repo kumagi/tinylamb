@@ -18771,5 +18771,135 @@ TEST(PipelineP3bTest, L12PartitionChainRealSqlWindowAndReduce) {
   }
 }
 
+TEST(PipelineP3bTest, OocMergeJoinDescAndNullSafeAllKindsAndSpill) {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const Schema sc(
+      "t", {Column("k1", ValueType::kDouble), Column("k2", ValueType::kInt64),
+            Column("v", ValueType::kInt64)});
+  const Schema combined = sc + sc;
+  auto cmp_key = [](const Value& a, const Value& b, bool asc) {
+    if (a.IsNull() || b.IsNull()) {
+      if (a.IsNull() == b.IsNull()) return 0;
+      return (a.IsNull() == asc) ? -1 : 1;
+    }
+    const int c = CompareForOrderBy(a, b);
+    return asc ? c : -c;
+  };
+  auto run_case = [&](std::vector<Row> left_rows, std::vector<Row> right_rows,
+                      const std::vector<slot_t>& cols,
+                      const std::vector<bool>& asc,
+                      const std::vector<bool>& ns) {
+    auto row_lt = [&](const Row& a, const Row& b) {
+      for (size_t i = 0; i < cols.size(); ++i) {
+        const int c = cmp_key(a[cols[i]], b[cols[i]], asc[i]);
+        if (c != 0) return c < 0;
+      }
+      return false;
+    };
+    std::stable_sort(left_rows.begin(), left_rows.end(), row_lt);
+    std::stable_sort(right_rows.begin(), right_rows.end(), row_lt);
+
+    auto keys_match = [&](const Row& l, const Row& r) {
+      for (size_t i = 0; i < cols.size(); ++i) {
+        const Value& lv = l[cols[i]];
+        const Value& rv = r[cols[i]];
+        const auto eq =
+            TryEvaluateBinary(ns[i] ? BinaryOperation::kIsNotDistinctFrom
+                                    : BinaryOperation::kEquals,
+                              lv, rv);
+        if (!eq.HasValue() || eq.Value().IsNull() || !eq.Value().Truthy()) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const TestKnobsGuard budget(16ULL << 10, true);
+    for (JoinKind jk :
+         {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kRightOuter,
+          JoinKind::kFullOuter, JoinKind::kSemi, JoinKind::kAnti}) {
+      const bool left_only = (jk == JoinKind::kSemi || jk == JoinKind::kAnti);
+      const Schema& out_s = left_only ? sc : combined;
+      OocSetOpInputStream ls{
+          .source = std::make_shared<RowVectorSource>(left_rows),
+          .operators = {},
+          .schema = sc};
+      OocSetOpInputStream rs{
+          .source = std::make_shared<RowVectorSource>(right_rows),
+          .operators = {},
+          .schema = sc};
+      auto msrc = std::make_shared<OocMergeJoinSource>(
+          std::move(ls), std::move(rs), cols, cols, jk, 3, 3, nullptr, Schema(),
+          out_s, asc, ns);
+      PipelineGraph g;
+      g.output_schema = out_s;
+      g.stages.push_back(PipelineStage{.id = 0,
+                                       .name = "Merge",
+                                       .source = msrc,
+                                       .operators = {},
+                                       .sink = nullptr,
+                                       .output_binding = nullptr});
+      PipelineExecutor exec(nullptr, std::move(g));
+      const std::vector<Row> got = DrainExecutor(&exec);
+      ASSERT_EQ(exec.GetStatus(), Status::kSuccess)
+          << "join_kind=" << static_cast<int>(jk);
+
+      size_t expected_rows = 0;
+      std::vector<bool> r_matched(right_rows.size(), false);
+      for (const Row& l : left_rows) {
+        size_t matches = 0;
+        for (size_t ri = 0; ri < right_rows.size(); ++ri) {
+          if (keys_match(l, right_rows[ri])) {
+            ++matches;
+            r_matched[ri] = true;
+          }
+        }
+        if (jk == JoinKind::kInner) {
+          expected_rows += matches;
+        } else if (jk == JoinKind::kLeftOuter || jk == JoinKind::kFullOuter) {
+          expected_rows += std::max<size_t>(1, matches);
+        } else if (jk == JoinKind::kRightOuter) {
+          expected_rows += matches;
+        } else if (jk == JoinKind::kSemi) {
+          expected_rows += matches > 0 ? 1 : 0;
+        } else if (jk == JoinKind::kAnti) {
+          expected_rows += matches == 0 ? 1 : 0;
+        }
+      }
+      if (jk == JoinKind::kRightOuter || jk == JoinKind::kFullOuter) {
+        for (bool m : r_matched) {
+          if (!m) ++expected_rows;
+        }
+      }
+      EXPECT_EQ(got.size(), expected_rows)
+          << "join_kind=" << static_cast<int>(jk);
+    }
+  };
+
+  std::vector<Row> lrows{
+      Row({Value(), Value(int64_t{1}), Value(int64_t{10})}),
+      Row({Value(), Value(), Value(int64_t{11})}),
+      Row({Value(nan), Value(int64_t{1}), Value(int64_t{12})}),
+      Row({Value(-0.0), Value(int64_t{2}), Value(int64_t{13})}),
+      Row({Value(2.0), Value(int64_t{1}), Value(int64_t{14})}),
+      Row({Value(2.0), Value(), Value(int64_t{15})}),
+      Row({Value(5.0), Value(int64_t{3}), Value(int64_t{16})}),
+  };
+  std::vector<Row> rrows{
+      Row({Value(), Value(int64_t{1}), Value(int64_t{20})}),
+      Row({Value(), Value(), Value(int64_t{21})}),
+      Row({Value(nan), Value(int64_t{1}), Value(int64_t{22})}),
+      Row({Value(0.0), Value(int64_t{2}), Value(int64_t{23})}),
+      Row({Value(2.0), Value(int64_t{1}), Value(int64_t{24})}),
+      Row({Value(2.0), Value(int64_t{4}), Value(int64_t{25})}),
+      Row({Value(7.0), Value(int64_t{3}), Value(int64_t{26})}),
+  };
+
+  run_case(lrows, rrows, {0}, {false}, {false});
+  run_case(lrows, rrows, {0}, {false}, {true});
+  run_case(lrows, rrows, {0}, {true}, {true});
+  run_case(lrows, rrows, {0, 1}, {false, true}, {true, false});
+  run_case(lrows, rrows, {0, 1}, {false, false}, {true, true});
+}
+
 }  // namespace
 }  // namespace tinylamb

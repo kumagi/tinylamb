@@ -9107,4 +9107,78 @@ TEST_F(SqlEngineExtraTest, NonInnerIeJoinSqlE2eMatchesExactRows) {
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest, MergeJoinDescAndNullSafeSqlE2e) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE mj_l (id INT64 PRIMARY KEY, k INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE mj_r (id INT64 PRIMARY KEY, k INT64, v INT64)");
+  RunSql(engine_.get(), context_.get(), "CREATE INDEX idx_mj_l_k ON mj_l (k)");
+  RunSql(engine_.get(), context_.get(), "CREATE INDEX idx_mj_r_k ON mj_r (k)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO mj_l VALUES (1, NULL, 10), (2, 1, 20), (3, 2, 30), "
+         "(4, 2, 31), (5, 4, 40)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO mj_r VALUES (1, NULL, 100), (2, 2, 200), (3, 2, 201), "
+         "(4, 3, 300), (5, 4, 400)");
+  RunSql(engine_.get(), context_.get(), "ANALYZE TABLE mj_l");
+  RunSql(engine_.get(), context_.get(), "ANALYZE TABLE mj_r");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_.reset();
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  auto run_all = [&](const std::string& sql) {
+    auto res = engine_->Execute(ro, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << " -> " << res.GetStatus();
+    std::vector<Row> rows;
+    if (res.HasValue()) {
+      Row r;
+      while (res.Value().Next(&r)) {
+        rows.push_back(std::move(r));
+        r = Row();
+      }
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    return rows;
+  };
+  auto run_count = [&](const std::string& sql) -> int64_t {
+    const auto rows = run_all(sql);
+    if (rows.size() != 1U) return -1;
+    return rows[0][0].value.int_value;
+  };
+
+  // DESC ORDER BY over indexed join keys returns exact order with NULLs last.
+  const auto desc_rows = run_all(
+      "SELECT l.k, l.v, r.v FROM mj_l l JOIN mj_r r ON l.k = r.k "
+      "ORDER BY l.k DESC, l.v ASC, r.v ASC");
+  ASSERT_EQ(desc_rows.size(), 5U);
+  EXPECT_EQ(desc_rows[0][0].value.int_value, 4);
+  EXPECT_EQ(desc_rows[1][0].value.int_value, 2);
+  EXPECT_EQ(desc_rows[4][0].value.int_value, 2);
+
+  // IS NOT DISTINCT FROM matches NULL-to-NULL across join kinds.
+  // Matches: (NULL,10)-(NULL,100), (2,30)-(2,200/201), (2,31)-(2,200/201),
+  // (4,40)-(4,400) => 6 matched pairs; 4/5 left matched; 4/5 right matched.
+  EXPECT_EQ(run_count("SELECT COUNT(*) FROM mj_l l JOIN mj_r r "
+                      "ON l.k IS NOT DISTINCT FROM r.k"),
+            6);
+  EXPECT_EQ(run_count("SELECT COUNT(*) FROM mj_l l LEFT JOIN mj_r r "
+                      "ON l.k IS NOT DISTINCT FROM r.k"),
+            7);
+  EXPECT_EQ(run_count("SELECT COUNT(*) FROM mj_l l RIGHT JOIN mj_r r "
+                      "ON l.k IS NOT DISTINCT FROM r.k"),
+            7);
+  EXPECT_EQ(run_count("SELECT COUNT(*) FROM mj_l l FULL OUTER JOIN mj_r r "
+                      "ON l.k IS NOT DISTINCT FROM r.k"),
+            8);
+  EXPECT_EQ(
+      run_count("SELECT COUNT(*) FROM mj_l l WHERE EXISTS ("
+                "SELECT 1 FROM mj_r r WHERE l.k IS NOT DISTINCT FROM r.k)"),
+      4);
+  EXPECT_EQ(
+      run_count("SELECT COUNT(*) FROM mj_l l WHERE NOT EXISTS ("
+                "SELECT 1 FROM mj_r r WHERE l.k IS NOT DISTINCT FROM r.k)"),
+      1);
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

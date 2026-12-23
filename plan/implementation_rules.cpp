@@ -5254,17 +5254,24 @@ std::vector<Collation> CollationsOfExprs(const Exprs& exprs, const Schema& sc) {
   return out;
 }
 
-bool EnsureOrderedInput(Plan* plan, double rows, const Exprs& ord,
-                        const std::vector<Collation>* colls, const RC& ctx,
-                        double* cost, double unknown_rows_floor = 0.0) {
+bool EnsureOrderedInput(
+    Plan* plan, double rows, const Exprs& ord,
+    const std::vector<Collation>* colls, const RC& ctx, double* cost,
+    double unknown_rows_floor = 0.0, const Bools* asc = nullptr,
+    const std::vector<std::optional<bool>>* nulls_first = nullptr) {
+  const Bools eff_asc = asc != nullptr ? *asc : Bools(ord.size(), true);
+  const std::vector<std::optional<bool>> eff_nf =
+      nulls_first != nullptr ? *nulls_first
+                             : std::vector<std::optional<bool>>{};
   if (SatisfiesExprsCollation(*plan, ord, colls) &&
-      (*plan)->IsOrderedBy(ord, Bools(ord.size(), true))) {
+      (*plan)->IsOrderedBy(ord, eff_asc, eff_nf)) {
     return true;
   }
   std::vector<SortKey> keys;
   keys.reserve(ord.size());
   for (size_t i = 0; i < ord.size(); ++i) {
-    keys.push_back({ord[i], true, std::nullopt,
+    keys.push_back({ord[i], eff_asc[i],
+                    i < eff_nf.size() ? eff_nf[i] : std::nullopt,
                     colls != nullptr ? (*colls)[i] : Collation::kNone});
   }
   const bool measured_zero = unknown_rows_floor > 0.0 && rows == 0.0 &&
@@ -6835,15 +6842,11 @@ Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
 
 Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
                           const RC& ctx, JK kind = JK::kInner,
-                          const Memo* memo = nullptr) {
+                          const Memo* memo = nullptr, const PP* req = nullptr) {
   const Expr pred = cond.value_or(nullptr);
-  if (AnySpanningBin(pred, left.plan, right.plan,
-                     [](const Schema&, const CN&, const Schema&, const CN&,
-                        BO op) { return op == BO::kIsNotDistinctFrom; })) {
-    return {};
-  }
-  EquiSplit eq = SplitEquiJoin(pred, left.plan->GetSchema(),
-                               right.plan->GetSchema(), false, true);
+  EquiSplit eq =
+      SplitEquiJoin(pred, left.plan->GetSchema(), right.plan->GetSchema(), true,
+                    true, left.plan, right.plan);
   if (eq.equi.empty()) {
     return {};
   }
@@ -6863,7 +6866,53 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
         CollationOfExpression(ord_l[i], left.plan->GetSchema()),
         CollationOfExpression(ord_r[i], right.plan->GetSchema())));
   }
-  Plan lp = left.plan, rp = right.plan;
+  const size_t k = eq.lcols.size();
+  std::vector<Bools> dirs;
+  auto push_unique_dir = [&](Bools dir) {
+    if (rg::find(dirs, dir) == dirs.end()) {
+      dirs.push_back(std::move(dir));
+    }
+  };
+  push_unique_dir(Bools(k, true));
+  const bool preserves_left =
+      !IsRightOuterJoinKind(kind) && !IsFullOuterJoinKind(kind);
+  if (preserves_left && req != nullptr && !req->ordering.empty()) {
+    const Schema& lsc = left.plan->GetSchema();
+    const size_t n = std::min(req->ordering.size(), k);
+    bool match = true;
+    for (size_t i = 0; i < n; ++i) {
+      const int req_off = lsc.Offset(req->ordering[i]);
+      const int key_off = lsc.Offset(eq.lcols[i]);
+      if (req_off < 0 || req_off != key_off) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      Bools req_dir(k, true);
+      bool any_desc = false;
+      for (size_t i = 0; i < n; ++i) {
+        const bool a =
+            i < req->sort_ascending.size() ? req->sort_ascending[i] : true;
+        req_dir[i] = a;
+        any_desc = any_desc || !a;
+      }
+      if (any_desc) {
+        push_unique_dir(std::move(req_dir));
+      }
+    }
+  }
+  {
+    const Bools all_desc(k, false);
+    const std::vector<std::optional<bool>> nf_desc(k, false);
+    const bool l_desc = SatisfiesExprsCollation(left.plan, ord_l, &colls) &&
+                        left.plan->IsOrderedBy(ord_l, all_desc, nf_desc);
+    const bool r_desc = SatisfiesExprsCollation(right.plan, ord_r, &colls) &&
+                        right.plan->IsOrderedBy(ord_r, all_desc, nf_desc);
+    if (l_desc || r_desc) {
+      push_unique_dir(all_desc);
+    }
+  }
   constexpr double kUnknownSortRowsFloor = 1000.0;
   const double l_cost_rows =
       (std::isnan(left.estimated_rows) || left.estimated_rows < 0.0)
@@ -6877,47 +6926,63 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
       RowWidthScale(ctx, left.plan->GetSchema(), kSortEstimatedRowBytes);
   const double r_wscale =
       RowWidthScale(ctx, right.plan->GetSchema(), kSortEstimatedRowBytes);
-  double cost = (l_cost_rows * l_wscale) + (r_cost_rows * r_wscale);
-  const double before_l = cost;
-  const bool lo = EnsureOrderedInput(&lp, left.estimated_rows, ord_l, &colls,
-                                     ctx, &cost, kUnknownSortRowsFloor);
-  const double l_sort_cost = cost - before_l;
-  const double before_r = cost;
-  const bool ro = EnsureOrderedInput(&rp, right.estimated_rows, ord_r, &colls,
-                                     ctx, &cost, kUnknownSortRowsFloor);
-  const double r_sort_cost = cost - before_r;
-  if (lo && ro &&
-      std::max(left.estimated_rows, right.estimated_rows) >= 1024.0) {
-    cost *= 0.8;
-  }
   const Expr card_res = kind == JK::kInner ? CombineOrNull(eq.residuals) : mres;
   const JoinCardEstimate jce = EstimateJoinOutput(
       kind, left, right, eq.pairs, card_res, nullptr, &ctx, memo);
   const bool wrap_inner_res = kind == JK::kInner && !eq.residuals.empty();
+  const Expr inner_res_expr =
+      wrap_inner_res ? CombineConjuncts(eq.residuals) : Expr{};
   const size_t plan_match =
       RowEstimate(wrap_inner_res ? jce.inner_equi_only : jce.inner_full);
-  Plan m = make_shared<MergeJoinPlan>(
-      std::move(lp), eq.lcols, std::move(rp), eq.rcols, kind, std::move(mres),
-      plan_match, jce.left_matched, jce.right_matched, jce.left_unique,
-      jce.right_unique);
-  if (wrap_inner_res) {
-    m = WrapSel(std::move(m), CombineConjuncts(eq.residuals));
-  }
   const double out =
       (kind == JK::kInner && ctx.cardinality_override.has_value())
           ? *ctx.cardinality_override
           : ToD(jce.out_rows);
-  if (std::isfinite(out) && out > l_cost_rows + r_cost_rows) {
-    cost += (out - (l_cost_rows + r_cost_rows)) *
-            cost_model::kDefaultWeights.seq_row_scan;
+  Alts alts;
+  alts.reserve(dirs.size());
+  for (const Bools& dir : dirs) {
+    std::vector<std::optional<bool>> nf_dir;
+    nf_dir.reserve(k);
+    for (bool a : dir) {
+      // Match CompareJoinKeys: ASC NULLS FIRST, DESC NULLS LAST.
+      nf_dir.push_back(a);
+    }
+    Plan lp = left.plan, rp = right.plan;
+    double cost = (l_cost_rows * l_wscale) + (r_cost_rows * r_wscale);
+    const double before_l = cost;
+    const bool lo =
+        EnsureOrderedInput(&lp, left.estimated_rows, ord_l, &colls, ctx, &cost,
+                           kUnknownSortRowsFloor, &dir, &nf_dir);
+    const double l_sort_cost = cost - before_l;
+    const double before_r = cost;
+    const bool ro =
+        EnsureOrderedInput(&rp, right.estimated_rows, ord_r, &colls, ctx, &cost,
+                           kUnknownSortRowsFloor, &dir, &nf_dir);
+    const double r_sort_cost = cost - before_r;
+    if (lo && ro &&
+        std::max(left.estimated_rows, right.estimated_rows) >= 1024.0) {
+      cost *= 0.8;
+    }
+    Plan m = make_shared<MergeJoinPlan>(
+        std::move(lp), eq.lcols, std::move(rp), eq.rcols, kind, mres,
+        plan_match, jce.left_matched, jce.right_matched, jce.left_unique,
+        jce.right_unique, eq.null_safe, dir);
+    if (wrap_inner_res) {
+      m = WrapSel(std::move(m), inner_res_expr);
+    }
+    if (std::isfinite(out) && out > l_cost_rows + r_cost_rows) {
+      cost += (out - (l_cost_rows + r_cost_rows)) *
+              cost_model::kDefaultWeights.seq_row_scan;
+    }
+    Alt alt = MkAlt(std::move(m), cost, out);
+    // Any inline Sort inserted by EnsureOrderedInput blocks until its entire
+    // input is consumed and sorted before the first merged row can be emitted.
+    alt.startup_cost = (lo ? left.startup_cost : (left.cost + l_sort_cost)) +
+                       (ro ? right.startup_cost : (right.cost + r_sort_cost));
+    alt.has_startup_cost = true;
+    alts.push_back(std::move(alt));
   }
-  Alt alt = MkAlt(std::move(m), cost, out);
-  // Any inline Sort inserted by EnsureOrderedInput blocks until its entire
-  // input is consumed and sorted before the first merged row can be emitted.
-  alt.startup_cost = (lo ? left.startup_cost : (left.cost + l_sort_cost)) +
-                     (ro ? right.startup_cost : (right.cost + r_sort_cost));
-  alt.has_startup_cost = true;
-  return {std::move(alt)};
+  return alts;
 }
 
 Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
@@ -8895,23 +8960,24 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                 return {};
               }
               return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
-                                          a.ctx, JK::kInner, &a.m);
+                                          a.ctx, JK::kInner, &a.m, &a.req);
             case LO::kOuterJoin:
               return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
-                                          a.ctx, outer_kind(a.le), &a.m);
+                                          a.ctx, outer_kind(a.le), &a.m,
+                                          &a.req);
             case LO::kSemiJoin:
               if (a.req.require_row_position) {
                 return {};
               }
               return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
-                                          a.ctx, JK::kSemi, &a.m);
+                                          a.ctx, JK::kSemi, &a.m, &a.req);
             case LO::kAntiJoin:
               if (a.req.require_row_position ||
                   a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)) {
                 return {};
               }
               return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
-                                          a.ctx, JK::kAnti, &a.m);
+                                          a.ctx, JK::kAnti, &a.m, &a.req);
             default:
               return {};
           }

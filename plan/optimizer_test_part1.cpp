@@ -2265,11 +2265,15 @@ TEST_F(OptimizerTest, NullSafeOuterJoinUsesOnlySupportedHashLowering) {
               nullptr);
   }
   EXPECT_TRUE(found_hash);
-  EXPECT_TRUE(merge
-                  ->Apply(memo, root, logical, children,
-                          cascades::PhysicalProperties{},
-                          cascades::RuleContext::Empty())
-                  .empty());
+  const auto merge_alternatives = merge->Apply(memo, root, logical, children,
+                                               cascades::PhysicalProperties{},
+                                               cascades::RuleContext::Empty());
+  ASSERT_FALSE(merge_alternatives.empty());
+  const auto merge_plan =
+      std::dynamic_pointer_cast<MergeJoinPlan>(merge_alternatives.front().plan);
+  ASSERT_NE(merge_plan, nullptr);
+  EXPECT_EQ(merge_plan->Kind(), LeftOuterJoinKind());
+  EXPECT_EQ(merge_plan->KeyNullSafe(), (std::vector<bool>{false, true}));
 
   logical.operation = cascades::LogicalOperator::kJoin;
   cascades::RuleContext rule_context;

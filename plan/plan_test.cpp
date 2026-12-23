@@ -1383,6 +1383,50 @@ TEST_F(PlanTest, MergeJoinPlanCarriesSortedKeyContractAndOutputSchema) {
   EXPECT_NE(dump.str().find("keys=1"), std::string::npos);
 }
 
+TEST_F(PlanTest, MergeJoinPlanSupportsDescAndNullSafeContract) {
+  auto ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl1, ctx.GetTable("Sc1"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl2, ctx.GetTable("Sc2"));
+  TableStatistics ts((Schema()));
+  auto left_scan = std::make_shared<FullScanPlan>(*tbl1, ts);
+  auto left_desc = std::make_shared<SortPlan>(
+      left_scan, std::vector<SortKey>{
+                     {ColumnValueExp(ColumnName("Sc1.c1")), false, false}});
+  auto left_mixed = std::make_shared<SortPlan>(
+      left_scan,
+      std::vector<SortKey>{{ColumnValueExp(ColumnName("Sc1.c1")), false, false},
+                           {ColumnValueExp(ColumnName("Sc1.c2")), true, true}});
+  auto right = std::make_shared<FullScanPlan>(*tbl2, ts);
+
+  MergeJoinPlan desc_mj(left_desc, {ColumnName("Sc1.c1")}, right,
+                        {ColumnName("Sc2.d1")}, JoinKind::kInner, Expression(),
+                        std::nullopt, std::nullopt, std::nullopt, false, false,
+                        {true}, {false});
+  MergeJoinPlan mixed_mj(
+      left_mixed, {ColumnName("Sc1.c1"), ColumnName("Sc1.c2")}, right,
+      {ColumnName("Sc2.d1"), ColumnName("Sc2.d3")}, JoinKind::kLeftOuter,
+      Expression(), std::nullopt, std::nullopt, std::nullopt, false, false,
+      {true, false}, {false, true});
+
+  EXPECT_EQ(desc_mj.KeyNullSafe(), (std::vector<bool>{true}));
+  EXPECT_EQ(desc_mj.KeyAscending(), (std::vector<bool>{false}));
+  EXPECT_FALSE(desc_mj.IsKeyAscending(0));
+  EXPECT_TRUE(desc_mj.IsOrderedBy({ColumnValueExp(ColumnName("Sc1.c1"))},
+                                  {false}, {false}));
+  EXPECT_FALSE(desc_mj.IsOrderedBy({ColumnValueExp(ColumnName("Sc1.c1"))},
+                                   {true}, {true}));
+  EXPECT_NE(desc_mj.ToString().find("desc"), std::string::npos);
+  EXPECT_NE(desc_mj.ToString().find("null_safe"), std::string::npos);
+  EXPECT_TRUE(mixed_mj.IsOrderedBy({ColumnValueExp(ColumnName("Sc1.c1")),
+                                    ColumnValueExp(ColumnName("Sc1.c2"))},
+                                   {false, true}, {false, true}));
+  EXPECT_FALSE(mixed_mj.IsOrderedBy({ColumnValueExp(ColumnName("Sc1.c1")),
+                                     ColumnValueExp(ColumnName("Sc1.c2"))},
+                                    {false, false}, {false, false}));
+  EXPECT_NE(mixed_mj.ToString().find("dirs=[DESC,ASC]"), std::string::npos);
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 TEST_F(PlanTest, MergeSemiAndAntiJoinPlansExposeProbeSchema) {
   auto ctx = rs_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, left_table,
