@@ -480,7 +480,12 @@ TEST_F(RelationalRegressionTest, CorrelatedBuildKeepsItsSelectiveDomain) {
   for (const auto& row : RelationalRun(*rs_, "EXPLAIN ANALYZE " + sql)) {
     profile += row[0].AsString();
   }
-  EXPECT_NE(profile.find("SCALAR_SUBQUERY(...)"), std::string::npos) << profile;
+  EXPECT_EQ(profile.find("SCALAR_SUBQUERY(...)"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("rbo:apply_decorrelate"), std::string::npos)
+      << profile;
+  EXPECT_NE(profile.find("peek: [flag = 1]"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("legacy_source_ms=0"), std::string::npos) << profile;
+  EXPECT_NE(profile.find("Pipeline:"), std::string::npos) << profile;
   EXPECT_NE(profile.find("SelectionStats rows_evaluated=4 rows_selected=3"),
             std::string::npos)
       << profile;

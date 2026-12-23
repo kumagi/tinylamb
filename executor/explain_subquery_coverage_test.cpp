@@ -176,7 +176,7 @@ TEST_F(ExplainSubqueryCoverageTest, ExistsConjunctDoesNotSuppressPlainFilter) {
   }
   EXPECT_NE(plan.find("Semi"), std::string::npos) << plan;
   EXPECT_NE(plan.find("amt"), std::string::npos) << plan;
-  EXPECT_NE(plan.find("GroupAgg"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("HashAggregate"), std::string::npos) << plan;
   const auto actual = Query(
       "SELECT cust, COUNT(*) FROM orders WHERE amt > 1.0 AND EXISTS "
       "(SELECT 1 FROM custs WHERE custs.id = orders.cust) GROUP BY cust "
