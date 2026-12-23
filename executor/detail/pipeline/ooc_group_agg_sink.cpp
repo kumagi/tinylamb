@@ -7254,6 +7254,8 @@ void OocGroupAggSink::SetGroupEstimate(size_t domain, size_t rows) {
   input_rows_estimate_ = rows;
 }
 
+namespace {
+
 constexpr size_t kMaxRadixParts = 32;
 constexpr size_t kRadixMergeMinGroups = 4096;
 constexpr size_t kParallelRadixRangeWords = 16;
@@ -7268,6 +7270,29 @@ constexpr size_t kParallelRadixRangeWords = 16;
   }
   return num_parts;
 }
+
+struct RadixMergeChunkPolicy {
+  bool emit_compact_chunks{false};
+  bool use_topk_hint{false};
+};
+
+[[nodiscard]] RadixMergeChunkPolicy ComputeRadixMergeChunkPolicy(
+    bool has_having, bool has_limit, size_t group_key_count, size_t agg_count,
+    const Schema& output_schema,
+    const std::optional<OocGroupAggSink::TopKHint>& topk_hint) noexcept {
+  const bool emit_compact_chunks =
+      !has_having && !has_limit &&
+      group_key_count + agg_count == output_schema.ColumnCount();
+  const bool use_topk_hint =
+      topk_hint.has_value() && !topk_hint->keys.empty() &&
+      topk_hint->keep_count <= 16384 && emit_compact_chunks &&
+      std::ranges::all_of(topk_hint->keys, [&](const auto& key) {
+        return key.agg_output_slot < output_schema.ColumnCount();
+      });
+  return {emit_compact_chunks, use_topk_hint};
+}
+
+}  // namespace
 
 size_t OocGroupAggSink::PreferredGrantBytes(size_t workers) const {
   if (!group_domain_ || !workers || !compact_layout_) return 0;
@@ -7313,16 +7338,11 @@ size_t OocGroupAggSink::PreferredGrantBytes(size_t workers) const {
       using Wide = platform::UInt128;
       const size_t num_parts =
           ComputeRadixPartCount(workers, total_partial_groups);
-      const bool emit_compact_chunks =
-          !having_predicate_ && !output_limit_.has_value() &&
-          group_keys_.size() + aggregates_.size() ==
-              output_schema_.ColumnCount();
-      const bool use_topk_hint =
-          topk_hint_.has_value() && !topk_hint_->keys.empty() &&
-          topk_hint_->keep_count <= 16384 && emit_compact_chunks &&
-          std::ranges::all_of(topk_hint_->keys, [&](const auto& key) {
-            return key.agg_output_slot < output_schema_.ColumnCount();
-          });
+      const auto [emit_compact_chunks, use_topk_hint] =
+          ComputeRadixMergeChunkPolicy(
+              static_cast<bool>(having_predicate_), output_limit_.has_value(),
+              group_keys_.size(), aggregates_.size(), output_schema_,
+              topk_hint_);
       Wide output = 0;
       if (emit_compact_chunks) {
         const size_t out_groups =
@@ -11365,6 +11385,7 @@ StatusOr<bool> OocGroupAggSink::TryConsumeWeightedTile(
                        "OocGroupAggSink selection index out of range");
   }
   if (!all_combinable_ || !AcceptsMultiplicity()) return false;
+  reduce_stage_pending_ = false;
   TileArena null_sel_arena = MakePipelineWireArena();
   TileView compacted_input;
   const bool has_null_sel = SelectionHasNullRow(raw_input);
@@ -12524,18 +12545,13 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         const size_t num_active = active_indices.size();
         constexpr size_t kRangeWords = kParallelRadixRangeWords;
         QueryMemoryGrant::LocalBatchCache scratch;
-        const bool emit_compact_chunks =
-            !having_predicate_ && !output_limit_.has_value() &&
-            group_keys_.size() + aggregates_.size() ==
-                output_schema_.ColumnCount();
+        const auto [emit_compact_chunks, use_topk_hint] =
+            ComputeRadixMergeChunkPolicy(
+                static_cast<bool>(having_predicate_), output_limit_.has_value(),
+                group_keys_.size(), aggregates_.size(), output_schema_,
+                topk_hint_);
 
         size_t output_reservation = 0;
-        const bool use_topk_hint =
-            topk_hint_.has_value() && !topk_hint_->keys.empty() &&
-            topk_hint_->keep_count <= 16384 && emit_compact_chunks &&
-            std::ranges::all_of(topk_hint_->keys, [&](const auto& key) {
-              return key.agg_output_slot < output_schema_.ColumnCount();
-            });
 
         std::vector<RadixGroups> buckets;
         bool used_disjoint = false;
