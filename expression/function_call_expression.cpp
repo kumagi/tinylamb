@@ -5352,6 +5352,10 @@ ValOr ExecuteMathBuiltin(SF id, std::span<const Value> args) {
 ValOr ExecuteFunction(const string& name, const Vals& values) {
   return ExecuteBuiltin(name, values, LookupScalarFunctionId(name));
 }
+ValOr ExecuteFunctionById(SF id, const string& name, const Vals& values,
+                          EvaluationContext* context) {
+  return ExecuteBuiltin(name, values, id, context);
+}
 ValOr EvaluateTemporalIntervalFunction(const FunctionCallExpression& call,
                                        void* eval_ctx, ExprEvalFn eval_fn) {
   const SF id = call.FuncId();

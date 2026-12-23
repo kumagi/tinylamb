@@ -2,20 +2,27 @@
 #include "expression/tile_builtin.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <new>
+#include <numbers>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/math_utils.hpp"
 #include "common/status_or.hpp"
+#include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/data_chunk.hpp"
@@ -427,6 +434,1445 @@ void RecordRowError(uint32_t row, const Status& status, TileColOut& out,
          id == ScalarFunctionId::kTimestampBucket;
 }
 
+class MutableConstantValue final : public ConstantValue {
+ public:
+  MutableConstantValue() : ConstantValue(Value{}) {}
+  void Set(Value v) { ResetValue(std::move(v)); }
+};
+
+[[nodiscard]] constexpr bool IsPlainInt64(const TileColView& col) noexcept {
+  return col.encoding == TileColEncoding::kInt64 &&
+         col.type == ValueType::kInt64 &&
+         (col.flags & (kTileColFlagUnsigned | kTileColFlagBoolTag)) == 0U &&
+         col.collation == 0U;
+}
+
+[[nodiscard]] constexpr bool IsUnsignedInt64(const TileColView& col) noexcept {
+  return col.encoding == TileColEncoding::kInt64 &&
+         col.type == ValueType::kInt64 &&
+         ((col.flags & kTileColFlagUnsigned) != 0U || col.collation == 3U) &&
+         (col.flags & kTileColFlagBoolTag) == 0U && col.collation != 4U;
+}
+
+[[nodiscard]] constexpr bool IsPlainDate(const TileColView& col) noexcept {
+  return col.encoding == TileColEncoding::kInt64 &&
+         col.type == ValueType::kDate;
+}
+
+[[nodiscard]] constexpr bool IsPlainDouble(const TileColView& col) noexcept {
+  return col.encoding == TileColEncoding::kDouble &&
+         col.type == ValueType::kDouble;
+}
+
+[[nodiscard]] constexpr bool IsPlainInt64Out(const TileColOut& out) noexcept {
+  return out.encoding == TileColEncoding::kInt64 &&
+         out.type == ValueType::kInt64 &&
+         (out.flags & (kTileColFlagUnsigned | kTileColFlagBoolTag)) == 0U &&
+         out.collation == 0U;
+}
+
+[[nodiscard]] constexpr bool IsUnsignedInt64Out(
+    const TileColOut& out) noexcept {
+  return out.encoding == TileColEncoding::kInt64 &&
+         out.type == ValueType::kInt64 &&
+         ((out.flags & kTileColFlagUnsigned) != 0U || out.collation == 3U) &&
+         (out.flags & kTileColFlagBoolTag) == 0U && out.collation != 4U;
+}
+
+[[nodiscard]] constexpr bool IsPlainDateOut(const TileColOut& out) noexcept {
+  return out.encoding == TileColEncoding::kInt64 &&
+         out.type == ValueType::kDate;
+}
+
+[[nodiscard]] constexpr bool IsPlainDoubleOut(const TileColOut& out) noexcept {
+  return out.encoding == TileColEncoding::kDouble &&
+         out.type == ValueType::kDouble;
+}
+
+[[nodiscard]] constexpr bool IsPlainStringOut(const TileColOut& out) noexcept {
+  return out.encoding == TileColEncoding::kStringSlice &&
+         out.type == ValueType::kVarChar &&
+         (out.flags & kTileColFlagJson) == 0U && out.collation == 0U;
+}
+
+[[nodiscard]] constexpr bool IsPlainBytesOut(const TileColOut& out) noexcept {
+  return out.encoding == TileColEncoding::kStringSlice &&
+         out.type == ValueType::kBytes;
+}
+
+[[nodiscard]] constexpr bool OutputMatchesTextKind(const TileColOut& out,
+                                                   bool is_bytes) noexcept {
+  return is_bytes ? IsPlainBytesOut(out) : IsPlainStringOut(out);
+}
+
+[[nodiscard]] inline bool IsPureAscii(std::string_view sv) noexcept {
+  const char* p = sv.data();
+  size_t n = sv.size();
+  while (n >= 8U) {
+    uint64_t w = 0;
+    std::memcpy(&w, p, sizeof(w));
+    if ((w & 0x8080808080808080ULL) != 0ULL) return false;
+    p += 8U;
+    n -= 8U;
+  }
+  while (n-- > 0U) {
+    if ((static_cast<unsigned char>(*p++) & 0x80U) != 0U) return false;
+  }
+  return true;
+}
+
+[[nodiscard]] inline uint64_t InputNullWord(const TileColView& col, size_t w,
+                                            uint64_t active_word) noexcept {
+  if (col.encoding == TileColEncoding::kNull) return active_word;
+  if ((col.flags & kTileColFlagConstant) != 0U) {
+    return (col.null_bitmap != nullptr && BitIsSet(col.null_bitmap, 0U))
+               ? active_word
+               : 0ULL;
+  }
+  return col.null_bitmap != nullptr ? (col.null_bitmap[w] & active_word) : 0ULL;
+}
+
+inline void ScrubMaskedLanes(TileColOut& out, uint32_t base,
+                             uint64_t mask) noexcept {
+  if (mask == 0ULL) return;
+  if (out.null_bitmap != nullptr) {
+    out.null_bitmap[base >> kWordsShift] |= mask;
+  }
+  while (mask != 0ULL) {
+    const uint32_t bit = static_cast<uint32_t>(std::countr_zero(mask));
+    ScrubOutLane(out, base + bit);
+    mask &= mask - 1ULL;
+  }
+}
+
+[[nodiscard]] Status StoreStringSliceOut(TileColOut& out, uint32_t row,
+                                         std::string_view sv,
+                                         LambStageArena* arena) {
+  auto* dst = static_cast<StringSlice*>(out.data);
+  if (sv.size() <= StringSlice::kInlineLimit) {
+    dst[row] = StringSlice::MakeInline(sv);
+    return Status::kSuccess;
+  }
+  if (arena == nullptr) {
+    return StatusError(
+        StatusCode::kInvalidArgument,
+        "non-inline string tile output requires a LambStageArena");
+  }
+  const StringSlice* stored = arena->Concat(sv, {});
+  if (stored == nullptr) {
+    const Status st = arena->GetStatus();
+    return st.ok() ? Status(StatusCode::kMemoryLimitExceeded) : st;
+  }
+  dst[row] = *stored;
+  return Status::kSuccess;
+}
+
+template <typename InT, typename OutT, typename Fn>
+uint32_t RunUnaryInfallible(const TileColView& col0,
+                            const uint64_t* active_mask, uint32_t count,
+                            TileColOut& out, LambStageArena* arena,
+                            Status* first_error, Fn&& fn) {
+  const bool c0_const = (col0.flags & kTileColFlagConstant) != 0U;
+  const auto* src0 = static_cast<const InT*>(col0.data);
+  auto* dst = static_cast<OutT*>(out.data);
+  const size_t words = BitmapWords(count);
+
+  for (size_t w = 0; w < words; ++w) {
+    const uint32_t base = static_cast<uint32_t>(w << kWordsShift);
+    const uint32_t len = std::min<uint32_t>(64U, count - base);
+    const uint64_t word_mask =
+        len == 64U ? ~uint64_t{0} : ((uint64_t{1} << len) - 1U);
+    const uint64_t active_word =
+        active_mask != nullptr ? (active_mask[w] & word_mask) : word_mask;
+
+    ScrubMaskedLanes(out, base, (~active_word) & word_mask);
+    if (active_word == 0ULL) continue;
+
+    if (const Status timeout = Transaction::CheckThreadStatementTimeout();
+        !timeout.ok()) {
+      return FailFatal(timeout, arena, first_error);
+    }
+
+    const uint64_t null0 = InputNullWord(col0, w, active_word);
+    ScrubMaskedLanes(out, base, null0);
+    const uint64_t live = active_word & ~null0;
+    if (live == 0ULL) continue;
+    if (src0 == nullptr) {
+      return FailFatal(
+          StatusError(StatusCode::kInvalidArgument,
+                      "tile input column data is null on a non-NULL lane"),
+          arena, first_error);
+    }
+
+    if (live == ~uint64_t{0} && !c0_const) {
+      for (uint32_t i = 0; i < 64U; ++i) {
+        dst[base + i] = fn(src0[base + i]);
+      }
+    } else if (c0_const) {
+      const OutT val = fn(src0[0]);
+      uint64_t pending = live;
+      while (pending != 0ULL) {
+        const uint32_t bit = static_cast<uint32_t>(std::countr_zero(pending));
+        dst[base + bit] = val;
+        pending &= pending - 1ULL;
+      }
+    } else {
+      uint64_t pending = live;
+      while (pending != 0ULL) {
+        const uint32_t bit = static_cast<uint32_t>(std::countr_zero(pending));
+        const uint32_t row = base + bit;
+        dst[row] = fn(src0[row]);
+        pending &= pending - 1ULL;
+      }
+    }
+  }
+  return kTileBuiltinOk;
+}
+
+template <typename InT, typename OutT, typename Fn>
+uint32_t RunUnaryFallible(const TileColView& col0, const uint64_t* active_mask,
+                          uint32_t count, TileColOut& out,
+                          LambStageArena* arena, Status* first_error, Fn&& fn) {
+  const bool c0_const = (col0.flags & kTileColFlagConstant) != 0U;
+  const auto* src0 = static_cast<const InT*>(col0.data);
+  auto* dst = static_cast<OutT*>(out.data);
+  const size_t words = BitmapWords(count);
+  bool recorded_first_error = false;
+
+  for (size_t w = 0; w < words; ++w) {
+    const uint32_t base = static_cast<uint32_t>(w << kWordsShift);
+    const uint32_t len = std::min<uint32_t>(64U, count - base);
+    const uint64_t word_mask =
+        len == 64U ? ~uint64_t{0} : ((uint64_t{1} << len) - 1U);
+    const uint64_t active_word =
+        active_mask != nullptr ? (active_mask[w] & word_mask) : word_mask;
+
+    ScrubMaskedLanes(out, base, (~active_word) & word_mask);
+    if (active_word == 0ULL) continue;
+
+    if (const Status timeout = Transaction::CheckThreadStatementTimeout();
+        !timeout.ok()) {
+      return FailFatal(timeout, arena, first_error);
+    }
+
+    const uint64_t null0 = InputNullWord(col0, w, active_word);
+    ScrubMaskedLanes(out, base, null0);
+    uint64_t pending = active_word & ~null0;
+    if (pending == 0ULL) continue;
+    if (src0 == nullptr) {
+      return FailFatal(
+          StatusError(StatusCode::kInvalidArgument,
+                      "tile input column data is null on a non-NULL lane"),
+          arena, first_error);
+    }
+
+    while (pending != 0ULL) {
+      const uint32_t bit = static_cast<uint32_t>(std::countr_zero(pending));
+      const uint32_t row = base + bit;
+      pending &= pending - 1ULL;
+      const uint32_t rc =
+          fn(row, src0[c0_const ? 0U : row], dst, recorded_first_error);
+      if (rc != kTileBuiltinOk) return rc;
+    }
+  }
+  return kTileBuiltinOk;
+}
+
+template <typename In0, typename In1, typename OutT, typename Fn>
+uint32_t RunBinaryInfallible(const TileColView& col0, const TileColView& col1,
+                             const uint64_t* active_mask, uint32_t count,
+                             TileColOut& out, LambStageArena* arena,
+                             Status* first_error, Fn&& fn) {
+  const bool c0_const = (col0.flags & kTileColFlagConstant) != 0U;
+  const bool c1_const = (col1.flags & kTileColFlagConstant) != 0U;
+  const auto* src0 = static_cast<const In0*>(col0.data);
+  const auto* src1 = static_cast<const In1*>(col1.data);
+  auto* dst = static_cast<OutT*>(out.data);
+  const size_t words = BitmapWords(count);
+
+  for (size_t w = 0; w < words; ++w) {
+    const uint32_t base = static_cast<uint32_t>(w << kWordsShift);
+    const uint32_t len = std::min<uint32_t>(64U, count - base);
+    const uint64_t word_mask =
+        len == 64U ? ~uint64_t{0} : ((uint64_t{1} << len) - 1U);
+    const uint64_t active_word =
+        active_mask != nullptr ? (active_mask[w] & word_mask) : word_mask;
+
+    ScrubMaskedLanes(out, base, (~active_word) & word_mask);
+    if (active_word == 0ULL) continue;
+
+    if (const Status timeout = Transaction::CheckThreadStatementTimeout();
+        !timeout.ok()) {
+      return FailFatal(timeout, arena, first_error);
+    }
+
+    const uint64_t null0 = InputNullWord(col0, w, active_word);
+    const uint64_t null1 = InputNullWord(col1, w, active_word);
+    if (((active_word & ~null0) != 0ULL && src0 == nullptr) ||
+        ((active_word & ~null1) != 0ULL && src1 == nullptr)) {
+      return FailFatal(
+          StatusError(StatusCode::kInvalidArgument,
+                      "tile input column data is null on a non-NULL lane"),
+          arena, first_error);
+    }
+    const uint64_t null_any = null0 | null1;
+    ScrubMaskedLanes(out, base, null_any);
+    const uint64_t live = active_word & ~null_any;
+    if (live == 0ULL) continue;
+
+    if (live == ~uint64_t{0} && !c0_const && !c1_const) {
+      for (uint32_t i = 0; i < 64U; ++i) {
+        dst[base + i] = fn(src0[base + i], src1[base + i]);
+      }
+    } else if (live == ~uint64_t{0} && !c0_const && c1_const) {
+      const In1& v1 = src1[0];
+      for (uint32_t i = 0; i < 64U; ++i) {
+        dst[base + i] = fn(src0[base + i], v1);
+      }
+    } else {
+      uint64_t pending = live;
+      while (pending != 0ULL) {
+        const uint32_t bit = static_cast<uint32_t>(std::countr_zero(pending));
+        const uint32_t row = base + bit;
+        dst[row] = fn(src0[c0_const ? 0U : row], src1[c1_const ? 0U : row]);
+        pending &= pending - 1ULL;
+      }
+    }
+  }
+  return kTileBuiltinOk;
+}
+
+template <typename In0, typename In1, typename OutT, typename Fn>
+uint32_t RunBinaryFallible(const TileColView& col0, const TileColView& col1,
+                           const uint64_t* active_mask, uint32_t count,
+                           TileColOut& out, LambStageArena* arena,
+                           Status* first_error, Fn&& fn) {
+  const bool c0_const = (col0.flags & kTileColFlagConstant) != 0U;
+  const bool c1_const = (col1.flags & kTileColFlagConstant) != 0U;
+  const auto* src0 = static_cast<const In0*>(col0.data);
+  const auto* src1 = static_cast<const In1*>(col1.data);
+  auto* dst = static_cast<OutT*>(out.data);
+  const size_t words = BitmapWords(count);
+  bool recorded_first_error = false;
+
+  for (size_t w = 0; w < words; ++w) {
+    const uint32_t base = static_cast<uint32_t>(w << kWordsShift);
+    const uint32_t len = std::min<uint32_t>(64U, count - base);
+    const uint64_t word_mask =
+        len == 64U ? ~uint64_t{0} : ((uint64_t{1} << len) - 1U);
+    const uint64_t active_word =
+        active_mask != nullptr ? (active_mask[w] & word_mask) : word_mask;
+
+    ScrubMaskedLanes(out, base, (~active_word) & word_mask);
+    if (active_word == 0ULL) continue;
+
+    if (const Status timeout = Transaction::CheckThreadStatementTimeout();
+        !timeout.ok()) {
+      return FailFatal(timeout, arena, first_error);
+    }
+
+    const uint64_t null0 = InputNullWord(col0, w, active_word);
+    const uint64_t null1 = InputNullWord(col1, w, active_word);
+    if (((active_word & ~null0) != 0ULL && src0 == nullptr) ||
+        ((active_word & ~null1) != 0ULL && src1 == nullptr)) {
+      return FailFatal(
+          StatusError(StatusCode::kInvalidArgument,
+                      "tile input column data is null on a non-NULL lane"),
+          arena, first_error);
+    }
+    const uint64_t null_any = null0 | null1;
+    ScrubMaskedLanes(out, base, null_any);
+    uint64_t pending = active_word & ~null_any;
+    if (pending == 0ULL) continue;
+
+    while (pending != 0ULL) {
+      const uint32_t bit = static_cast<uint32_t>(std::countr_zero(pending));
+      const uint32_t row = base + bit;
+      pending &= pending - 1ULL;
+      const uint32_t rc =
+          fn(row, src0[c0_const ? 0U : row], src1[c1_const ? 0U : row], dst,
+             recorded_first_error);
+      if (rc != kTileBuiltinOk) return rc;
+    }
+  }
+  return kTileBuiltinOk;
+}
+
+template <typename In0, typename In1, typename In2, typename OutT, typename Fn>
+uint32_t RunTernaryFallible(const TileColView& col0, const TileColView& col1,
+                            const TileColView& col2,
+                            const uint64_t* active_mask, uint32_t count,
+                            TileColOut& out, LambStageArena* arena,
+                            Status* first_error, Fn&& fn) {
+  const bool c0_const = (col0.flags & kTileColFlagConstant) != 0U;
+  const bool c1_const = (col1.flags & kTileColFlagConstant) != 0U;
+  const bool c2_const = (col2.flags & kTileColFlagConstant) != 0U;
+  const auto* src0 = static_cast<const In0*>(col0.data);
+  const auto* src1 = static_cast<const In1*>(col1.data);
+  const auto* src2 = static_cast<const In2*>(col2.data);
+  auto* dst = static_cast<OutT*>(out.data);
+  const size_t words = BitmapWords(count);
+  bool recorded_first_error = false;
+
+  for (size_t w = 0; w < words; ++w) {
+    const uint32_t base = static_cast<uint32_t>(w << kWordsShift);
+    const uint32_t len = std::min<uint32_t>(64U, count - base);
+    const uint64_t word_mask =
+        len == 64U ? ~uint64_t{0} : ((uint64_t{1} << len) - 1U);
+    const uint64_t active_word =
+        active_mask != nullptr ? (active_mask[w] & word_mask) : word_mask;
+
+    ScrubMaskedLanes(out, base, (~active_word) & word_mask);
+    if (active_word == 0ULL) continue;
+
+    if (const Status timeout = Transaction::CheckThreadStatementTimeout();
+        !timeout.ok()) {
+      return FailFatal(timeout, arena, first_error);
+    }
+
+    const uint64_t null0 = InputNullWord(col0, w, active_word);
+    const uint64_t null1 = InputNullWord(col1, w, active_word);
+    const uint64_t null2 = InputNullWord(col2, w, active_word);
+    if (((active_word & ~null0) != 0ULL && src0 == nullptr) ||
+        ((active_word & ~null1) != 0ULL && src1 == nullptr) ||
+        ((active_word & ~null2) != 0ULL && src2 == nullptr)) {
+      return FailFatal(
+          StatusError(StatusCode::kInvalidArgument,
+                      "tile input column data is null on a non-NULL lane"),
+          arena, first_error);
+    }
+    const uint64_t null_any = null0 | null1 | null2;
+    ScrubMaskedLanes(out, base, null_any);
+    uint64_t pending = active_word & ~null_any;
+    if (pending == 0ULL) continue;
+
+    while (pending != 0ULL) {
+      const uint32_t bit = static_cast<uint32_t>(std::countr_zero(pending));
+      const uint32_t row = base + bit;
+      pending &= pending - 1ULL;
+      const uint32_t rc =
+          fn(row, src0[c0_const ? 0U : row], src1[c1_const ? 0U : row],
+             src2[c2_const ? 0U : row], dst, recorded_first_error);
+      if (rc != kTileBuiltinOk) return rc;
+    }
+  }
+  return kTileBuiltinOk;
+}
+
+uint32_t RunConcatStringTile(const TileColView* args, uint32_t arity,
+                             const uint64_t* active_mask, uint32_t count,
+                             TileColOut& out, LambStageArena* arena,
+                             Status* first_error) {
+  auto* dst = static_cast<StringSlice*>(out.data);
+  const size_t words = BitmapWords(count);
+  std::array<std::string_view, 16> stack_parts{};
+  std::vector<std::string_view> heap_parts;
+  std::string_view* parts = stack_parts.data();
+  if (arity > stack_parts.size()) {
+    heap_parts.resize(arity);
+    parts = heap_parts.data();
+  }
+
+  for (size_t w = 0; w < words; ++w) {
+    const uint32_t base = static_cast<uint32_t>(w << kWordsShift);
+    const uint32_t len = std::min<uint32_t>(64U, count - base);
+    const uint64_t word_mask =
+        len == 64U ? ~uint64_t{0} : ((uint64_t{1} << len) - 1U);
+    const uint64_t active_word =
+        active_mask != nullptr ? (active_mask[w] & word_mask) : word_mask;
+
+    ScrubMaskedLanes(out, base, (~active_word) & word_mask);
+    if (active_word == 0ULL) continue;
+
+    if (const Status timeout = Transaction::CheckThreadStatementTimeout();
+        !timeout.ok()) {
+      return FailFatal(timeout, arena, first_error);
+    }
+
+    uint64_t null_any = 0ULL;
+    for (uint32_t a = 0; a < arity; ++a) {
+      const uint64_t na = InputNullWord(args[a], w, active_word);
+      if ((active_word & ~na) != 0ULL && args[a].data == nullptr) {
+        return FailFatal(
+            StatusError(StatusCode::kInvalidArgument,
+                        "tile input column data is null on a non-NULL lane"),
+            arena, first_error);
+      }
+      null_any |= na;
+    }
+    ScrubMaskedLanes(out, base, null_any);
+    uint64_t pending = active_word & ~null_any;
+    while (pending != 0ULL) {
+      const uint32_t bit = static_cast<uint32_t>(std::countr_zero(pending));
+      const uint32_t row = base + bit;
+      pending &= pending - 1ULL;
+
+      size_t total = 0;
+      for (uint32_t a = 0; a < arity; ++a) {
+        const uint32_t idx =
+            (args[a].flags & kTileColFlagConstant) != 0U ? 0U : row;
+        const std::string_view sv =
+            static_cast<const StringSlice*>(args[a].data)[idx].View();
+        if (sv.size() > UINT32_MAX || total > UINT32_MAX - sv.size()) {
+          WriteNullLane(out, row);
+          return FailFatal(
+              StatusError(StatusCode::kTooBigData, "CONCAT result too large"),
+              arena, first_error);
+        }
+        parts[a] = sv;
+        total += sv.size();
+      }
+      if (total <= StringSlice::kInlineLimit) {
+        char buf[StringSlice::kInlineLimit];
+        size_t off = 0;
+        for (uint32_t a = 0; a < arity; ++a) {
+          if (!parts[a].empty()) {
+            std::memcpy(buf + off, parts[a].data(), parts[a].size());
+            off += parts[a].size();
+          }
+        }
+        dst[row] = StringSlice::MakeInline({buf, total});
+        continue;
+      }
+      if (arena == nullptr) {
+        WriteNullLane(out, row);
+        return FailFatal(
+            StatusError(
+                StatusCode::kInvalidArgument,
+                "non-inline string tile output requires a LambStageArena"),
+            arena, first_error);
+      }
+      const StringSlice* stored =
+          arena->ConcatMany(std::span<const std::string_view>(parts, arity));
+      if (stored == nullptr) {
+        WriteNullLane(out, row);
+        const Status st = arena->GetStatus();
+        return FailFatal(
+            st.ok() ? Status(StatusCode::kMemoryLimitExceeded) : st, arena,
+            first_error);
+      }
+      dst[row] = *stored;
+    }
+  }
+  return kTileBuiltinOk;
+}
+
+uint32_t TryExecuteTypedBuiltinTile(ScalarFunctionId id,
+                                    const TileColView* args, uint32_t arity,
+                                    const uint64_t* active_mask, uint32_t count,
+                                    TileColOut& out, uint64_t* err_mask,
+                                    LambStageArena* arena, Status* first_error,
+                                    bool* handled) {
+  using enum ScalarFunctionId;
+  *handled = false;
+
+  auto handle_slice_view_result = [&](uint32_t row,
+                                      StatusOr<std::string_view> part,
+                                      bool& recorded_first_error) -> uint32_t {
+    if (!part.HasValue()) {
+      const Status& st = part.GetStatus();
+      if (IsFatalTileStatus(st.GetCode()) || MustAbortEvaluation(st)) {
+        WriteNullLane(out, row);
+        return FailFatal(st, arena, first_error);
+      }
+      RecordRowError(row, st, out, err_mask, first_error,
+                     &recorded_first_error);
+      return kTileBuiltinOk;
+    }
+    const Status write_st = StoreStringSliceOut(out, row, part.Value(), arena);
+    if (!write_st.ok()) {
+      WriteNullLane(out, row);
+      return FailFatal(write_st, arena, first_error);
+    }
+    return kTileBuiltinOk;
+  };
+
+  // --- Unary typed kernels ---
+  if (arity == 1U) {
+    const TileColView& a0 = args[0];
+
+    if (IsPlainInt64(a0) && IsPlainInt64Out(out)) {
+      switch (id) {
+        case kAbs:
+          *handled = true;
+          return RunUnaryFallible<int64_t, int64_t>(
+              a0, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, int64_t v, int64_t* dst,
+                  bool& recorded) -> uint32_t {
+                if (v == std::numeric_limits<int64_t>::min()) {
+                  RecordRowError(row,
+                                 StatusError(StatusCode::kIsInfinity,
+                                             "integer overflow in ABS"),
+                                 out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                dst[row] = v < 0 ? -v : v;
+                return kTileBuiltinOk;
+              });
+        case kSign:
+          *handled = true;
+          return RunUnaryInfallible<int64_t, int64_t>(
+              a0, active_mask, count, out, arena, first_error,
+              [](int64_t v) noexcept {
+                return static_cast<int64_t>((v > 0 ? 1 : 0) - (v < 0 ? 1 : 0));
+              });
+        case kBitCount:
+          *handled = true;
+          return RunUnaryInfallible<int64_t, int64_t>(
+              a0, active_mask, count, out, arena, first_error,
+              [](int64_t v) noexcept {
+                return static_cast<int64_t>(
+                    std::popcount(static_cast<uint64_t>(v)));
+              });
+        case kCeil:
+        case kCeiling:
+        case kFloor:
+        case kRound:
+        case kTrunc:
+        case kTruncate:
+          *handled = true;
+          return RunUnaryInfallible<int64_t, int64_t>(
+              a0, active_mask, count, out, arena, first_error,
+              [](int64_t v) noexcept { return v; });
+        case kSafeNegate:
+          *handled = true;
+          return RunUnaryFallible<int64_t, int64_t>(
+              a0, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, int64_t v, int64_t* dst,
+                  bool& /*recorded*/) -> uint32_t {
+                if (v == std::numeric_limits<int64_t>::min()) {
+                  WriteNullLane(out, row);
+                } else {
+                  dst[row] = -v;
+                }
+                return kTileBuiltinOk;
+              });
+        default:
+          break;
+      }
+    }
+
+    if (IsUnsignedInt64(a0)) {
+      if (id == kAbs && IsUnsignedInt64Out(out)) {
+        *handled = true;
+        return RunUnaryInfallible<int64_t, int64_t>(
+            a0, active_mask, count, out, arena, first_error,
+            [](int64_t v) noexcept { return v; });
+      }
+      if (id == kSign && IsPlainInt64Out(out)) {
+        *handled = true;
+        return RunUnaryInfallible<int64_t, int64_t>(
+            a0, active_mask, count, out, arena, first_error,
+            [](int64_t v) noexcept { return int64_t{v != 0 ? 1 : 0}; });
+      }
+      if (id == kBitCount && IsPlainInt64Out(out)) {
+        *handled = true;
+        return RunUnaryInfallible<int64_t, int64_t>(
+            a0, active_mask, count, out, arena, first_error,
+            [](int64_t v) noexcept {
+              return static_cast<int64_t>(
+                  std::popcount(static_cast<uint64_t>(v)));
+            });
+      }
+    }
+
+    if (a0.encoding == TileColEncoding::kDecimal64 &&
+        out.encoding == TileColEncoding::kDecimal64 &&
+        a0.decimal_scale == out.decimal_scale &&
+        (id == kAbs || id == kSafeNegate)) {
+      *handled = true;
+      const bool is_abs = id == kAbs;
+      return RunUnaryFallible<int64_t, int64_t>(
+          a0, active_mask, count, out, arena, first_error,
+          [&](uint32_t row, int64_t v, int64_t* dst,
+              bool& /*recorded*/) -> uint32_t {
+            if (!IsValidDecimal64Unscaled(v)) {
+              WriteNullLane(out, row);
+              return FailFatal(
+                  StatusError(
+                      StatusCode::kCorrupt,
+                      "tile input Decimal64 unscaled value out of range"),
+                  arena, first_error);
+            }
+            dst[row] = is_abs ? (v < 0 ? -v : v) : -v;
+            return kTileBuiltinOk;
+          });
+    }
+
+    if (IsPlainDate(a0) && IsPlainInt64Out(out) && id == kUnixDate) {
+      *handled = true;
+      return RunUnaryInfallible<int64_t, int64_t>(
+          a0, active_mask, count, out, arena, first_error,
+          [](int64_t days) noexcept { return days; });
+    }
+
+    if (IsPlainInt64(a0) && IsPlainDateOut(out) && id == kDateFromUnixDate) {
+      *handled = true;
+      return RunUnaryFallible<int64_t, int64_t>(
+          a0, active_mask, count, out, arena, first_error,
+          [&](uint32_t row, int64_t days, int64_t* dst,
+              bool& recorded) -> uint32_t {
+            if (days < kDateMinDays || days > kDateMaxDays) {
+              RecordRowError(
+                  row,
+                  StatusError(StatusCode::kInvalidArgument,
+                              "DATE_FROM_UNIX_DATE: day count out of range"),
+                  out, err_mask, first_error, &recorded);
+              return kTileBuiltinOk;
+            }
+            dst[row] = days;
+            return kTileBuiltinOk;
+          });
+    }
+
+    if (a0.encoding == TileColEncoding::kTimestamp &&
+        a0.type == ValueType::kTimestamp && IsPlainInt64Out(out) &&
+        (id == kUnixSeconds || id == kUnixMillis || id == kUnixMicros)) {
+      *handled = true;
+      return RunUnaryFallible<TimestampValue, int64_t>(
+          a0, active_mask, count, out, arena, first_error,
+          [&](uint32_t row, const TimestampValue& tv, int64_t* dst,
+              bool& /*recorded*/) -> uint32_t {
+            if (!tv.IsValid()) {
+              WriteNullLane(out, row);
+              return FailFatal(
+                  StatusError(StatusCode::kCorrupt,
+                              "tile input timestamp value is invalid"),
+                  arena, first_error);
+            }
+            if (id == kUnixSeconds) {
+              dst[row] = tv.seconds;
+            } else if (id == kUnixMillis) {
+              dst[row] = tv.seconds * 1'000LL + (tv.nanos / 1'000'000);
+            } else {
+              dst[row] = tv.seconds * 1'000'000LL + (tv.nanos / 1'000);
+            }
+            return kTileBuiltinOk;
+          });
+    }
+
+    if (IsPlainDouble(a0) && IsPlainInt64Out(out)) {
+      if (id == kIsNan) {
+        *handled = true;
+        return RunUnaryInfallible<double, int64_t>(
+            a0, active_mask, count, out, arena, first_error,
+            [](double v) noexcept { return int64_t{std::isnan(v) ? 1 : 0}; });
+      }
+      if (id == kIsInf) {
+        *handled = true;
+        return RunUnaryInfallible<double, int64_t>(
+            a0, active_mask, count, out, arena, first_error,
+            [](double v) noexcept { return int64_t{std::isinf(v) ? 1 : 0}; });
+      }
+    }
+
+    if (IsPlainDouble(a0) && IsPlainDoubleOut(out)) {
+      static constexpr double kDegPerRad = 180.0 / std::numbers::pi;
+      static constexpr double kRadPerDeg = std::numbers::pi / 180.0;
+      switch (id) {
+        case kAbs:
+          *handled = true;
+          return RunUnaryInfallible<double, double>(
+              a0, active_mask, count, out, arena, first_error,
+              [](double v) noexcept { return std::fabs(v); });
+        case kSign:
+          *handled = true;
+          return RunUnaryInfallible<double, double>(
+              a0, active_mask, count, out, arena, first_error,
+              [](double v) noexcept {
+                return std::isnan(v) ? v
+                                     : static_cast<double>((v > 0.0 ? 1 : 0) -
+                                                           (v < 0.0 ? 1 : 0));
+              });
+        case kCeil:
+        case kCeiling:
+          *handled = true;
+          return RunUnaryInfallible<double, double>(
+              a0, active_mask, count, out, arena, first_error,
+              [](double v) noexcept { return std::ceil(v); });
+        case kFloor:
+          *handled = true;
+          return RunUnaryInfallible<double, double>(
+              a0, active_mask, count, out, arena, first_error,
+              [](double v) noexcept { return std::floor(v); });
+        case kSafeNegate:
+          *handled = true;
+          return RunUnaryInfallible<double, double>(
+              a0, active_mask, count, out, arena, first_error,
+              [](double v) noexcept { return -v; });
+        case kCbrt:
+        case kSin:
+        case kCos:
+        case kTan:
+        case kAtan:
+        case kTanh:
+        case kRadians:
+        case kDegrees: {
+          double (*op)(double) = nullptr;
+          if (id == kCbrt) {
+            op = AccurateCbrt;
+          } else if (id == kSin) {
+            op = [](double v) { return std::sin(v); };
+          } else if (id == kCos) {
+            op = [](double v) { return std::cos(v); };
+          } else if (id == kTan) {
+            op = [](double v) { return std::tan(v); };
+          } else if (id == kAtan) {
+            op = [](double v) { return std::atan(v); };
+          } else if (id == kTanh) {
+            op = [](double v) { return std::tanh(v); };
+          } else if (id == kRadians) {
+            op = [](double v) { return v * kRadPerDeg; };
+          } else {
+            op = [](double v) { return v * kDegPerRad; };
+          }
+          *handled = true;
+          return RunUnaryInfallible<double, double>(a0, active_mask, count, out,
+                                                    arena, first_error, op);
+        }
+        case kRound:
+        case kTrunc:
+        case kTruncate: {
+          *handled = true;
+          const bool trunc = id != kRound;
+          return RunUnaryFallible<double, double>(
+              a0, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, double v, double* dst,
+                  bool& recorded) -> uint32_t {
+                if (std::isnan(v)) {
+                  dst[row] = v;
+                  return kTileBuiltinOk;
+                }
+                const auto r = ScaleRoundDouble(v, 0, trunc);
+                if (!r.has_value()) {
+                  RecordRowError(
+                      row,
+                      StatusError(
+                          StatusCode::kIsInfinity,
+                          trunc ? "Floating point overflow in function: TRUNC"
+                                : "Floating point overflow in function: ROUND"),
+                      out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                dst[row] = *r;
+                return kTileBuiltinOk;
+              });
+        }
+        case kSqrt:
+          *handled = true;
+          return RunUnaryFallible<double, double>(
+              a0, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, double v, double* dst,
+                  bool& recorded) -> uint32_t {
+                if (v < 0.0) {
+                  RecordRowError(row,
+                                 StatusError(StatusCode::kInvalidArgument,
+                                             "SQRT of negative number"),
+                                 out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                dst[row] = std::sqrt(v);
+                return kTileBuiltinOk;
+              });
+        case kLn:
+        case kLog:
+        case kLog10: {
+          *handled = true;
+          const bool base10 = id == kLog10;
+          const char* err_msg = base10      ? "LOG10 of non-positive number"
+                                : id == kLn ? "LN of non-positive number"
+                                            : "LOG of non-positive number";
+          return RunUnaryFallible<double, double>(
+              a0, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, double v, double* dst,
+                  bool& recorded) -> uint32_t {
+                if (v <= 0.0) {
+                  RecordRowError(
+                      row, StatusError(StatusCode::kInvalidArgument, err_msg),
+                      out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                dst[row] = base10 ? std::log10(v) : std::log(v);
+                return kTileBuiltinOk;
+              });
+        }
+        case kExp:
+        case kCosh:
+        case kSinh:
+          *handled = true;
+          return RunUnaryFallible<double, double>(
+              a0, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, double v, double* dst,
+                  bool& recorded) -> uint32_t {
+                const double r = id == kExp    ? std::exp(v)
+                                 : id == kCosh ? std::cosh(v)
+                                               : std::sinh(v);
+                if (std::isinf(r) && !std::isinf(v)) {
+                  const char* lbl = id == kExp    ? "EXP"
+                                    : id == kCosh ? "COSH"
+                                                  : "SINH";
+                  RecordRowError(
+                      row,
+                      StatusError(StatusCode::kIsInfinity,
+                                  std::string("Floating point overflow in "
+                                              "function: ") +
+                                      lbl),
+                      out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                dst[row] = r;
+                return kTileBuiltinOk;
+              });
+        case kAsin:
+        case kAcos: {
+          *handled = true;
+          const bool is_acos = id == kAcos;
+          return RunUnaryFallible<double, double>(
+              a0, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, double v, double* dst,
+                  bool& recorded) -> uint32_t {
+                if (v < -1.0 || v > 1.0) {
+                  RecordRowError(
+                      row,
+                      StatusError(StatusCode::kInvalidArgument,
+                                  is_acos
+                                      ? "ACOS argument out of domain [-1, 1]"
+                                      : "ASIN argument out of domain [-1, 1]"),
+                      out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                dst[row] = is_acos ? std::acos(v) : std::asin(v);
+                return kTileBuiltinOk;
+              });
+        }
+        default:
+          break;
+      }
+    }
+
+    if (a0.encoding == TileColEncoding::kStringSlice) {
+      const bool is_bytes = a0.type == ValueType::kBytes;
+      if (IsPlainInt64Out(out)) {
+        switch (id) {
+          case kByteLength:
+          case kOctetLength:
+            *handled = true;
+            return RunUnaryInfallible<StringSlice, int64_t>(
+                a0, active_mask, count, out, arena, first_error,
+                [](const StringSlice& s) noexcept {
+                  return static_cast<int64_t>(s.length);
+                });
+          case kLength:
+          case kCharLength:
+          case kCharacterLength:
+            *handled = true;
+            if (is_bytes) {
+              return RunUnaryInfallible<StringSlice, int64_t>(
+                  a0, active_mask, count, out, arena, first_error,
+                  [](const StringSlice& s) noexcept {
+                    return static_cast<int64_t>(s.length);
+                  });
+            }
+            return RunUnaryInfallible<StringSlice, int64_t>(
+                a0, active_mask, count, out, arena, first_error,
+                [](const StringSlice& s) noexcept {
+                  return Utf8CodePointCountSwar(s.View());
+                });
+          case kAscii:
+            *handled = true;
+            return RunUnaryFallible<StringSlice, int64_t>(
+                a0, active_mask, count, out, arena, first_error,
+                [&](uint32_t row, const StringSlice& s, int64_t* dst,
+                    bool& recorded) -> uint32_t {
+                  const std::string_view sv = s.View();
+                  if (sv.empty()) {
+                    dst[row] = 0;
+                    return kTileBuiltinOk;
+                  }
+                  const unsigned char c = static_cast<unsigned char>(sv[0]);
+                  if (!is_bytes && c > 0x7FU) {
+                    RecordRowError(
+                        row,
+                        StatusError(StatusCode::kInvalidArgument,
+                                    "Argument to ASCII is not a structurally "
+                                    "valid ASCII string"),
+                        out, err_mask, first_error, &recorded);
+                    return kTileBuiltinOk;
+                  }
+                  dst[row] = static_cast<int64_t>(c);
+                  return kTileBuiltinOk;
+                });
+          default:
+            break;
+        }
+      }
+
+      if (OutputMatchesTextKind(out, is_bytes)) {
+        if (id == kUpper || id == kLower) {
+          *handled = true;
+          const bool upper = id == kUpper;
+          return RunUnaryFallible<StringSlice, StringSlice>(
+              a0, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, const StringSlice& s, StringSlice* dst,
+                  bool& /*recorded*/) -> uint32_t {
+                const std::string_view sv = s.View();
+                if (is_bytes || IsPureAscii(sv)) {
+                  if (sv.size() <= StringSlice::kInlineLimit) {
+                    char buf[StringSlice::kInlineLimit];
+                    for (size_t i = 0; i < sv.size(); ++i) {
+                      buf[i] =
+                          upper ? AsciiToUpper(sv[i]) : AsciiToLower(sv[i]);
+                    }
+                    dst[row] = StringSlice::MakeInline({buf, sv.size()});
+                    return kTileBuiltinOk;
+                  }
+                  if (arena == nullptr) {
+                    WriteNullLane(out, row);
+                    return FailFatal(
+                        StatusError(StatusCode::kInvalidArgument,
+                                    "non-inline string tile output requires a "
+                                    "LambStageArena"),
+                        arena, first_error);
+                  }
+                  auto res =
+                      arena->TextResult(id, /*bytes=*/true, sv, std::nullopt, 0,
+                                        std::nullopt, std::nullopt);
+                  if (!res.HasValue()) {
+                    WriteNullLane(out, row);
+                    return FailFatal(res.GetStatus(), arena, first_error);
+                  }
+                  dst[row] = *res.Value();
+                  return kTileBuiltinOk;
+                }
+                const size_t mapped_len = WriteUnicodeCase(sv, upper, {});
+                if (mapped_len <= StringSlice::kInlineLimit) {
+                  char buf[StringSlice::kInlineLimit];
+                  if (WriteUnicodeCase(sv, upper, {buf, mapped_len}) !=
+                      mapped_len) {
+                    WriteNullLane(out, row);
+                    return FailFatal(Status(StatusCode::kCorrupt), arena,
+                                     first_error);
+                  }
+                  dst[row] = StringSlice::MakeInline({buf, mapped_len});
+                  return kTileBuiltinOk;
+                }
+                if (arena == nullptr) {
+                  WriteNullLane(out, row);
+                  return FailFatal(
+                      StatusError(StatusCode::kInvalidArgument,
+                                  "non-inline string tile output requires a "
+                                  "LambStageArena"),
+                      arena, first_error);
+                }
+                auto res =
+                    arena->TextResult(id, /*bytes=*/false, sv, std::nullopt, 0,
+                                      std::nullopt, std::nullopt);
+                if (!res.HasValue()) {
+                  WriteNullLane(out, row);
+                  return FailFatal(res.GetStatus(), arena, first_error);
+                }
+                dst[row] = *res.Value();
+                return kTileBuiltinOk;
+              });
+        }
+        if (id == kTrim || id == kLtrim || id == kRtrim) {
+          *handled = true;
+          return RunUnaryFallible<StringSlice, StringSlice>(
+              a0, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, const StringSlice& s, StringSlice* /*dst*/,
+                  bool& recorded) -> uint32_t {
+                return handle_slice_view_result(
+                    row, TrimView(s.View(), is_bytes, id, std::nullopt),
+                    recorded);
+              });
+        }
+      }
+    }
+  }
+
+  // --- Binary typed kernels ---
+  if (arity == 2U) {
+    const TileColView& a0 = args[0];
+    const TileColView& a1 = args[1];
+
+    if (IsPlainInt64(a0) && IsPlainInt64(a1) && IsPlainInt64Out(out)) {
+      switch (id) {
+        case kDiv:
+        case kMod: {
+          *handled = true;
+          const bool is_div = id == kDiv;
+          return RunBinaryFallible<int64_t, int64_t, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, int64_t l, int64_t r, int64_t* dst,
+                  bool& recorded) -> uint32_t {
+                if (r == 0) {
+                  RecordRowError(
+                      row,
+                      StatusError(StatusCode::kIsInfinity,
+                                  is_div ? "division by zero in DIV"
+                                         : "division by zero in MOD"),
+                      out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                if (l == std::numeric_limits<int64_t>::min() && r == -1) {
+                  RecordRowError(
+                      row,
+                      StatusError(StatusCode::kIsInfinity,
+                                  is_div ? "integer overflow in DIV"
+                                         : "integer overflow on '%'"),
+                      out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                dst[row] = is_div ? (l / r) : (l % r);
+                return kTileBuiltinOk;
+              });
+        }
+        case kInternalBitAnd:
+          *handled = true;
+          return RunBinaryInfallible<int64_t, int64_t, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [](int64_t l, int64_t r) noexcept { return l & r; });
+        case kInternalBitOr:
+          *handled = true;
+          return RunBinaryInfallible<int64_t, int64_t, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [](int64_t l, int64_t r) noexcept { return l | r; });
+        case kInternalBitXor:
+          *handled = true;
+          return RunBinaryInfallible<int64_t, int64_t, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [](int64_t l, int64_t r) noexcept { return l ^ r; });
+        case kInternalShiftLeft:
+        case kInternalShiftRight: {
+          *handled = true;
+          const bool left = id == kInternalShiftLeft;
+          return RunBinaryFallible<int64_t, int64_t, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, int64_t l, int64_t r, int64_t* dst,
+                  bool& recorded) -> uint32_t {
+                if (r < 0) {
+                  RecordRowError(
+                      row,
+                      StatusError(StatusCode::kInvalidArgument,
+                                  "Bitwise shift by negative offset."),
+                      out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                const auto sh = static_cast<uint64_t>(r);
+                const auto ul = static_cast<uint64_t>(l);
+                dst[row] = sh >= 64U ? 0
+                                     : static_cast<int64_t>(left ? (ul << sh)
+                                                                 : (ul >> sh));
+                return kTileBuiltinOk;
+              });
+        }
+        case kSafeAdd:
+        case kSafeSubtract:
+        case kSafeMultiply:
+          *handled = true;
+          return RunBinaryFallible<int64_t, int64_t, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, int64_t l, int64_t r, int64_t* dst,
+                  bool& /*recorded*/) -> uint32_t {
+                int64_t res = 0;
+                const bool ovf =
+                    id == kSafeAdd ? __builtin_add_overflow(l, r, &res)
+                                   : (id == kSafeSubtract
+                                          ? __builtin_sub_overflow(l, r, &res)
+                                          : __builtin_mul_overflow(l, r, &res));
+                if (ovf) {
+                  WriteNullLane(out, row);
+                } else {
+                  dst[row] = res;
+                }
+                return kTileBuiltinOk;
+              });
+        case kRound:
+        case kTrunc:
+        case kTruncate: {
+          *handled = true;
+          const bool trunc = id != kRound;
+          return RunBinaryFallible<int64_t, int64_t, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, int64_t l, int64_t r, int64_t* dst,
+                  bool& recorded) -> uint32_t {
+                int64_t res = 0;
+                if (!TryRoundSignedInt64(l, r, trunc, &res)) {
+                  RecordRowError(
+                      row,
+                      StatusError(StatusCode::kIsInfinity,
+                                  trunc ? "integer overflow in TRUNC"
+                                        : "integer overflow in ROUND"),
+                      out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                dst[row] = res;
+                return kTileBuiltinOk;
+              });
+        }
+        default:
+          break;
+      }
+    }
+
+    if (IsPlainDouble(a0) && IsPlainInt64(a1) && IsPlainDoubleOut(out) &&
+        (id == kRound || id == kTrunc || id == kTruncate)) {
+      *handled = true;
+      const bool trunc = id != kRound;
+      return RunBinaryFallible<double, int64_t, double>(
+          a0, a1, active_mask, count, out, arena, first_error,
+          [&](uint32_t row, double l, int64_t r, double* dst,
+              bool& recorded) -> uint32_t {
+            if (std::isnan(l)) {
+              dst[row] = l;
+              return kTileBuiltinOk;
+            }
+            const auto res = ScaleRoundDouble(l, r, trunc);
+            if (!res.has_value()) {
+              RecordRowError(
+                  row,
+                  StatusError(
+                      StatusCode::kIsInfinity,
+                      trunc ? "Floating point overflow in function: TRUNC"
+                            : "Floating point overflow in function: ROUND"),
+                  out, err_mask, first_error, &recorded);
+              return kTileBuiltinOk;
+            }
+            dst[row] = *res;
+            return kTileBuiltinOk;
+          });
+    }
+
+    if (IsPlainDouble(a0) && IsPlainDouble(a1) && IsPlainDoubleOut(out)) {
+      switch (id) {
+        case kIeeeDivide:
+          *handled = true;
+          return RunBinaryInfallible<double, double, double>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [](double l, double r) noexcept { return l / r; });
+        case kSafeDivide:
+          *handled = true;
+          return RunBinaryFallible<double, double, double>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, double l, double r, double* dst,
+                  bool& /*recorded*/) -> uint32_t {
+                if (r == 0.0) {
+                  WriteNullLane(out, row);
+                  return kTileBuiltinOk;
+                }
+                const double res = l / r;
+                if (!std::isfinite(res) && std::isfinite(l) &&
+                    std::isfinite(r)) {
+                  WriteNullLane(out, row);
+                } else {
+                  dst[row] = res;
+                }
+                return kTileBuiltinOk;
+              });
+        case kSafeAdd:
+        case kSafeSubtract:
+        case kSafeMultiply:
+          *handled = true;
+          return RunBinaryFallible<double, double, double>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, double l, double r, double* dst,
+                  bool& /*recorded*/) -> uint32_t {
+                const double res = id == kSafeAdd        ? (l + r)
+                                   : id == kSafeSubtract ? (l - r)
+                                                         : (l * r);
+                if (std::isfinite(l) && std::isfinite(r) &&
+                    !std::isfinite(res)) {
+                  WriteNullLane(out, row);
+                } else {
+                  dst[row] = res;
+                }
+                return kTileBuiltinOk;
+              });
+        case kPow:
+        case kPower:
+          *handled = true;
+          return RunBinaryFallible<double, double, double>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, double l, double r, double* dst,
+                  bool& recorded) -> uint32_t {
+                if (l < 0.0 && !std::isinf(l) && !std::isnan(r) &&
+                    std::floor(r) != r) {
+                  RecordRowError(row,
+                                 StatusError(StatusCode::kInvalidArgument,
+                                             "Floating point error in "
+                                             "function: POW"),
+                                 out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                if (l == 0.0 && r < 0.0) {
+                  RecordRowError(row,
+                                 StatusError(StatusCode::kIsInfinity,
+                                             "division by zero in POW"),
+                                 out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                const double res = std::pow(l, r);
+                const double chk = std::isinf(l) ? l : r;
+                if (std::isinf(res) && !std::isinf(chk)) {
+                  RecordRowError(
+                      row,
+                      StatusError(StatusCode::kIsInfinity,
+                                  "Floating point overflow in function: POW"),
+                      out, err_mask, first_error, &recorded);
+                  return kTileBuiltinOk;
+                }
+                dst[row] = res;
+                return kTileBuiltinOk;
+              });
+        case kAtan2:
+          *handled = true;
+          return RunBinaryInfallible<double, double, double>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [](double y, double x) noexcept { return std::atan2(y, x); });
+        default:
+          break;
+      }
+    }
+
+    if (a0.encoding == TileColEncoding::kStringSlice &&
+        a1.encoding == TileColEncoding::kStringSlice) {
+      const bool is_bytes = a0.type == ValueType::kBytes;
+      if (IsPlainInt64Out(out)) {
+        if ((id == kStartsWith || id == kEndsWith) && a0.type == a1.type) {
+          *handled = true;
+          const bool starts = id == kStartsWith;
+          return RunBinaryInfallible<StringSlice, StringSlice, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [starts](const StringSlice& hay,
+                       const StringSlice& needle) noexcept {
+                return int64_t{(starts ? hay.View().starts_with(needle.View())
+                                       : hay.View().ends_with(needle.View()))
+                                   ? 1
+                                   : 0};
+              });
+        }
+        if ((id == kStrpos) || (id == kByteStrpos && is_bytes)) {
+          *handled = true;
+          const bool byte_mode = id == kByteStrpos || is_bytes;
+          return RunBinaryInfallible<StringSlice, StringSlice, int64_t>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [byte_mode](const StringSlice& h,
+                          const StringSlice& n) noexcept -> int64_t {
+                const std::string_view hay = h.View();
+                const std::string_view needle = n.View();
+                if (needle.empty()) return 1;
+                size_t pos = hay.find(needle);
+                while (!byte_mode && pos != std::string_view::npos && pos > 0 &&
+                       (static_cast<unsigned char>(hay[pos]) & 0xC0U) ==
+                           0x80U) {
+                  pos = hay.find(needle, pos + 1U);
+                }
+                if (pos == std::string_view::npos) return 0;
+                return (byte_mode
+                            ? static_cast<int64_t>(pos)
+                            : Utf8CodePointCountSwar(hay.substr(0U, pos))) +
+                       1;
+              });
+        }
+      }
+      if ((id == kTrim || id == kLtrim || id == kRtrim) && a0.type == a1.type &&
+          OutputMatchesTextKind(out, is_bytes)) {
+        *handled = true;
+        return RunBinaryFallible<StringSlice, StringSlice, StringSlice>(
+            a0, a1, active_mask, count, out, arena, first_error,
+            [&](uint32_t row, const StringSlice& hay, const StringSlice& cut,
+                StringSlice* /*dst*/, bool& recorded) -> uint32_t {
+              return handle_slice_view_result(
+                  row, TrimView(hay.View(), is_bytes, id, cut.View()),
+                  recorded);
+            });
+      }
+    }
+
+    if (a0.encoding == TileColEncoding::kStringSlice && IsPlainInt64(a1)) {
+      const bool is_bytes = a0.type == ValueType::kBytes;
+      if (OutputMatchesTextKind(out, is_bytes)) {
+        if ((id == kSubstr || id == kSubstring) ||
+            (id == kByteSubstr && is_bytes)) {
+          *handled = true;
+          const ScalarFunctionId sub_id =
+              id == kByteSubstr ? kByteSubstr : kSubstr;
+          return RunBinaryFallible<StringSlice, int64_t, StringSlice>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, const StringSlice& s, int64_t start,
+                  StringSlice* /*dst*/, bool& recorded) -> uint32_t {
+                return handle_slice_view_result(
+                    row,
+                    SubstringView(s.View(), is_bytes, sub_id, start,
+                                  std::nullopt),
+                    recorded);
+              });
+        }
+        const bool lr_ok =
+            (id == kLeft || id == kRight) ||
+            ((id == kByteLeft || id == kByteRight) && is_bytes) ||
+            ((id == kUtf8Left || id == kUtf8Right) && !is_bytes);
+        if (lr_ok) {
+          *handled = true;
+          return RunBinaryFallible<StringSlice, int64_t, StringSlice>(
+              a0, a1, active_mask, count, out, arena, first_error,
+              [&](uint32_t row, const StringSlice& s, int64_t n,
+                  StringSlice* /*dst*/, bool& recorded) -> uint32_t {
+                return handle_slice_view_result(
+                    row, SubstringView(s.View(), is_bytes, id, n, std::nullopt),
+                    recorded);
+              });
+        }
+      }
+    }
+  }
+
+  // --- Ternary typed kernels ---
+  if (arity == 3U && args[0].encoding == TileColEncoding::kStringSlice &&
+      IsPlainInt64(args[1]) && IsPlainInt64(args[2])) {
+    const bool is_bytes = args[0].type == ValueType::kBytes;
+    if (OutputMatchesTextKind(out, is_bytes) &&
+        ((id == kSubstr || id == kSubstring) ||
+         (id == kByteSubstr && is_bytes))) {
+      *handled = true;
+      const ScalarFunctionId sub_id = id == kByteSubstr ? kByteSubstr : kSubstr;
+      return RunTernaryFallible<StringSlice, int64_t, int64_t, StringSlice>(
+          args[0], args[1], args[2], active_mask, count, out, arena,
+          first_error,
+          [&](uint32_t row, const StringSlice& s, int64_t start, int64_t len,
+              StringSlice* /*dst*/, bool& recorded) -> uint32_t {
+            return handle_slice_view_result(
+                row, SubstringView(s.View(), is_bytes, sub_id, start, len),
+                recorded);
+          });
+    }
+  }
+
+  // --- N-ary string/bytes CONCAT ---
+  if (id == kConcat && arity >= 1U) {
+    const ValueType first_type = args[0].type;
+    const bool is_bytes = first_type == ValueType::kBytes;
+    if ((first_type == ValueType::kVarChar || is_bytes) &&
+        OutputMatchesTextKind(out, is_bytes)) {
+      bool all_match = true;
+      for (uint32_t a = 0; a < arity; ++a) {
+        if (args[a].encoding != TileColEncoding::kStringSlice ||
+            args[a].type != first_type) {
+          all_match = false;
+          break;
+        }
+      }
+      if (all_match) {
+        *handled = true;
+        return RunConcatStringTile(args, arity, active_mask, count, out, arena,
+                                   first_error);
+      }
+    }
+  }
+
+  return kTileBuiltinOk;
+}
+
 [[nodiscard]] StatusOr<Expression> MakeIntervalExprChecked(
     int64_t amount, std::string_view unit, const char* raw_amount) {
   try {
@@ -562,6 +2008,17 @@ uint32_t CallBuiltinTileImpl(ScalarFunctionId id, const TileBuiltinSpec* spec,
       std::memset(out->null_bitmap, 0, words * sizeof(uint64_t));
     }
 
+    // Zero-boxing typed tile fast path for hot pure direct builtins.
+    if (info.kind == TileBuiltinKind::kDirect) {
+      bool handled = false;
+      const uint32_t typed_rc =
+          TryExecuteTypedBuiltinTile(id, args, arity, active_mask, count, *out,
+                                     err_mask, arena, first_error, &handled);
+      if (handled) {
+        return typed_rc;
+      }
+    }
+
     std::optional<ScopedThreadEvaluationContext> scoped_ctx;
     if (eval_ctx != nullptr) {
       scoped_ctx.emplace(eval_ctx);
@@ -570,15 +2027,48 @@ uint32_t CallBuiltinTileImpl(ScalarFunctionId id, const TileBuiltinSpec* spec,
     const Schema empty_schema;
     const Row empty_row;
     std::vector<Value> row_args(arity);
-    std::vector<Expression> call_args;
     std::vector<Value> struct_values;
     if (info.kind == TileBuiltinKind::kNeedsRowSchema) {
       struct_values.resize(spec->row_schema->ColumnCount());
     }
+
+    // Hoisted reusable AST nodes so fallback evaluation avoids per-row
+    // ConstantValue / FunctionCallExpression heap allocations.
+    std::shared_ptr<MutableConstantValue> hoisted_arg0;
+    std::shared_ptr<MutableConstantValue> hoisted_arg1;
+    std::shared_ptr<MutableConstantValue> hoisted_origin;
+    std::optional<FunctionCallExpression> hoisted_call;
     // Lazily constructed on the first active row so an all-zero active_mask
     // never parses or fails on a malformed interval literal.
     std::optional<StatusOr<Expression>> cached_const_interval;
+    std::optional<int64_t> cached_dyn_amount;
     bool recorded_first_error = false;
+
+    const bool is_time_add_sub =
+        id == ScalarFunctionId::kTimeAdd || id == ScalarFunctionId::kTimeSub;
+    const bool has_bucket_origin =
+        info.kind == TileBuiltinKind::kNeedsIntervalArg &&
+        IsTemporalBucket(id) && arity > (const_interval ? 1U : 2U);
+
+    if (info.kind == TileBuiltinKind::kNeedsRowSchema) {
+      hoisted_arg0 = std::make_shared<MutableConstantValue>();
+      hoisted_call.emplace(fn_name, std::vector<Expression>{hoisted_arg0});
+    } else if (info.kind == TileBuiltinKind::kNeedsIntervalArg) {
+      hoisted_arg0 = std::make_shared<MutableConstantValue>();
+      if (has_bucket_origin) {
+        hoisted_origin = std::make_shared<MutableConstantValue>();
+      }
+      if (!const_interval && is_time_add_sub) {
+        hoisted_arg1 = std::make_shared<MutableConstantValue>();
+        hoisted_call.emplace(
+            fn_name, std::vector<Expression>{
+                         hoisted_arg0,
+                         FunctionCallExp(
+                             "make_interval",
+                             {hoisted_arg1, ConstantValueExp(Value(std::string(
+                                                spec->interval_unit)))})});
+      }
+    }
 
     for (size_t w = 0; w < words; ++w) {
       const uint32_t base = static_cast<uint32_t>(w << kWordsShift);
@@ -589,13 +2079,7 @@ uint32_t CallBuiltinTileImpl(ScalarFunctionId id, const TileBuiltinSpec* spec,
           active_mask != nullptr ? (active_mask[w] & word_mask) : word_mask;
 
       // Scrub inactive lanes without ever reading input columns or evaluating.
-      uint64_t inactive_word = (~active_word) & word_mask;
-      while (inactive_word != 0U) {
-        const uint32_t bit =
-            static_cast<uint32_t>(std::countr_zero(inactive_word));
-        WriteNullLane(*out, base + bit);
-        inactive_word &= inactive_word - 1U;
-      }
+      ScrubMaskedLanes(*out, base, (~active_word) & word_mask);
       if (active_word == 0U) {
         continue;
       }
@@ -622,72 +2106,85 @@ uint32_t CallBuiltinTileImpl(ScalarFunctionId id, const TileBuiltinSpec* spec,
         StatusOr<Value> result = Status(StatusCode::kRuntimeError);
         try {
           if (info.kind == TileBuiltinKind::kNeedsIntervalArg) {
-            Expression iv_expr;
-            bool short_null = false;
             if (const_interval) {
               if (!cached_const_interval.has_value()) {
                 cached_const_interval = MakeIntervalExprChecked(
                     spec->interval_amount, spec->interval_unit,
                     has_raw_interval ? spec->interval_raw_amount : nullptr);
+                if (cached_const_interval->HasValue()) {
+                  std::vector<Expression> cargs;
+                  cargs.reserve(has_bucket_origin ? 3U : 2U);
+                  cargs.push_back(hoisted_arg0);
+                  cargs.push_back(cached_const_interval->Value());
+                  if (has_bucket_origin) {
+                    cargs.push_back(hoisted_origin);
+                  }
+                  hoisted_call.emplace(fn_name, std::move(cargs));
+                }
               }
               if (!cached_const_interval->HasValue()) {
                 result = cached_const_interval->GetStatus();
-                short_null = true;
               } else {
-                iv_expr = cached_const_interval->Value();
-              }
-            } else {
-              const Value& amt = row_args[1];
-              const bool is_time_add_sub = id == ScalarFunctionId::kTimeAdd ||
-                                           id == ScalarFunctionId::kTimeSub;
-              if (is_time_add_sub) {
-                // Delegate dynamic TIME_ADD/TIME_SUB directly through
-                // make_interval(amt, unit) so AST handles unit validation,
-                // NULL propagation, positive UINT64, and INT128 scaling.
-                call_args.clear();
-                call_args.push_back(ConstantValueExp(row_args[0]));
-                call_args.push_back(FunctionCallExp(
-                    "make_interval",
-                    {ConstantValueExp(amt), ConstantValueExp(Value(std::string(
-                                                spec->interval_unit)))}));
-                FunctionCallExpression call(fn_name, std::move(call_args));
+                hoisted_arg0->Set(std::move(row_args[0]));
+                if (has_bucket_origin) {
+                  hoisted_origin->Set(std::move(row_args[1]));
+                }
                 result =
                     eval_ctx != nullptr
-                        ? call.TryEvaluate(empty_row, empty_schema, *eval_ctx)
-                        : call.TryEvaluate(empty_row, empty_schema);
-                short_null = true;
-              } else if (row_args[0].IsNull() || amt.IsNull()) {
-                result = Value{};
-                short_null = true;
-              } else if (amt.type != ValueType::kInt64 || amt.IsUnsigned()) {
-                result = StatusError(
-                    StatusCode::kInvalidArgument,
-                    fn_name + " dynamic interval amount must be INT64");
-                short_null = true;
-              } else {
-                auto built = MakeIntervalExprChecked(
-                    amt.value.int_value, spec->interval_unit, nullptr);
+                        ? hoisted_call->TryEvaluate(empty_row, empty_schema,
+                                                    *eval_ctx)
+                        : hoisted_call->TryEvaluate(empty_row, empty_schema);
+              }
+            } else if (is_time_add_sub) {
+              // Delegate dynamic TIME_ADD/TIME_SUB through the hoisted
+              // make_interval(amt, unit) AST node so unit validation, NULL
+              // propagation, positive UINT64, and INT128 scaling stay exact.
+              hoisted_arg0->Set(std::move(row_args[0]));
+              hoisted_arg1->Set(std::move(row_args[1]));
+              result = eval_ctx != nullptr
+                           ? hoisted_call->TryEvaluate(empty_row, empty_schema,
+                                                       *eval_ctx)
+                           : hoisted_call->TryEvaluate(empty_row, empty_schema);
+            } else if (row_args[0].IsNull() || row_args[1].IsNull()) {
+              result = Value{};
+            } else if (row_args[1].type != ValueType::kInt64 ||
+                       row_args[1].IsUnsigned()) {
+              result = StatusError(
+                  StatusCode::kInvalidArgument,
+                  fn_name + " dynamic interval amount must be INT64");
+            } else {
+              const int64_t amt = row_args[1].value.int_value;
+              bool iv_ready =
+                  cached_dyn_amount.has_value() && *cached_dyn_amount == amt;
+              if (!iv_ready) {
+                auto built =
+                    MakeIntervalExprChecked(amt, spec->interval_unit, nullptr);
                 if (!built.HasValue()) {
                   result = built.GetStatus();
-                  short_null = true;
                 } else {
-                  iv_expr = built.MoveValue();
+                  std::vector<Expression> cargs;
+                  cargs.reserve(has_bucket_origin ? 3U : 2U);
+                  cargs.push_back(hoisted_arg0);
+                  cargs.push_back(built.MoveValue());
+                  if (has_bucket_origin) {
+                    cargs.push_back(hoisted_origin);
+                  }
+                  hoisted_call.emplace(fn_name, std::move(cargs));
+                  cached_dyn_amount = amt;
+                  iv_ready = true;
                 }
               }
-            }
-            if (!short_null) {
-              call_args.clear();
-              call_args.push_back(ConstantValueExp(row_args[0]));
-              call_args.push_back(std::move(iv_expr));
-              const uint32_t origin_idx = const_interval ? 1U : 2U;
-              if (IsTemporalBucket(id) && arity > origin_idx) {
-                call_args.push_back(ConstantValueExp(row_args[origin_idx]));
+              if (iv_ready) {
+                hoisted_arg0->Set(std::move(row_args[0]));
+                if (has_bucket_origin) {
+                  hoisted_origin->Set(std::move(row_args[2]));
+                }
+                result =
+                    eval_ctx != nullptr
+                        ? hoisted_call->TryEvaluate(empty_row, empty_schema,
+                                                    *eval_ctx)
+                        : hoisted_call->TryEvaluate(empty_row, empty_schema);
               }
-              FunctionCallExpression call(fn_name, std::move(call_args));
-              result =
-                  eval_ctx != nullptr
-                      ? call.TryEvaluate(empty_row, empty_schema, *eval_ctx)
-                      : call.TryEvaluate(empty_row, empty_schema);
             }
           } else if (info.kind == TileBuiltinKind::kNeedsRowSchema) {
             for (size_t c = 0; c < struct_values.size(); ++c) {
@@ -698,23 +2195,14 @@ uint32_t CallBuiltinTileImpl(ScalarFunctionId id, const TileBuiltinSpec* spec,
               struct_values[c] = cell.MoveValue();
             }
             const Row full_row(struct_values);
-            call_args.clear();
-            call_args.push_back(ConstantValueExp(row_args[0]));
-            FunctionCallExpression call(fn_name, std::move(call_args));
+            hoisted_arg0->Set(std::move(row_args[0]));
             result =
                 eval_ctx != nullptr
-                    ? call.TryEvaluate(full_row, *spec->row_schema, *eval_ctx)
-                    : call.TryEvaluate(full_row, *spec->row_schema);
-          } else if (eval_ctx != nullptr) {
-            call_args.clear();
-            call_args.reserve(arity);
-            for (uint32_t a = 0; a < arity; ++a) {
-              call_args.push_back(ConstantValueExp(row_args[a]));
-            }
-            FunctionCallExpression call(fn_name, std::move(call_args));
-            result = call.TryEvaluate(empty_row, empty_schema, *eval_ctx);
+                    ? hoisted_call->TryEvaluate(full_row, *spec->row_schema,
+                                                *eval_ctx)
+                    : hoisted_call->TryEvaluate(full_row, *spec->row_schema);
           } else {
-            result = ExecuteFunction(fn_name, row_args);
+            result = ExecuteFunctionById(id, fn_name, row_args, eval_ctx);
           }
         } catch (const std::bad_alloc&) {
           return FailFatal(Status(StatusCode::kMemoryLimitExceeded), arena,

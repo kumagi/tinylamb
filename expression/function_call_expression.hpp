@@ -86,6 +86,9 @@ class FunctionCallExpression;
 
 [[nodiscard]] StatusOr<Value> ExecuteFunction(const std::string& name,
                                               const std::vector<Value>& values);
+[[nodiscard]] StatusOr<Value> ExecuteFunctionById(
+    ScalarFunctionId id, const std::string& name,
+    const std::vector<Value>& values, EvaluationContext* context = nullptr);
 
 using ExprEvalFn = StatusOr<Value> (*)(void* ctx, const Expression& expr);
 

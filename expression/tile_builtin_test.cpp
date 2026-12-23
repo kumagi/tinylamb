@@ -1362,5 +1362,620 @@ TEST(TileBuiltinTest, SpecBuiltinsAndRemaining152CategoriesMatchAst) {
   ExpectTileMatchesAstValues(kString, {{d}});
 }
 
+TEST(TileBuiltinTest, TypedInt64AndDateKernelsMatchAstAcrossMultiWordTiles) {
+  using enum ScalarFunctionId;
+  LambStageArena arena;
+  constexpr uint32_t kRows = 130;
+  std::vector<int64_t> col_a(kRows);
+  std::vector<int64_t> col_b(kRows);
+  std::vector<uint64_t> null_a(Words(kRows), 0ULL);
+  std::vector<uint64_t> null_b(Words(kRows), 0ULL);
+  std::vector<uint64_t> active(Words(kRows), ~uint64_t{0});
+  for (uint32_t r = 0; r < kRows; ++r) {
+    col_a[r] = static_cast<int64_t>(r) - 65;
+    col_b[r] = static_cast<int64_t>((r % 7U) + 1U);
+  }
+  col_a[70] = std::numeric_limits<int64_t>::min();
+  col_b[70] = -1;
+  col_b[71] = 0;
+  col_b[72] = -3;
+  col_b[73] = 64;
+  col_a[74] = std::numeric_limits<int64_t>::max();
+  col_b[74] = 10;
+  null_a[1] |= uint64_t{1} << 11U;     // row 75
+  null_b[1] |= uint64_t{1} << 12U;     // row 76
+  active[1] &= ~(uint64_t{1} << 13U);  // row 77 inactive
+  col_a[77] = std::numeric_limits<int64_t>::min();
+  col_b[77] = 0;
+
+  auto check_unary = [&](ScalarFunctionId id, const std::vector<int64_t>& in,
+                         const std::vector<uint64_t>& in_null,
+                         ValueType in_type, ValueType out_type,
+                         uint32_t in_flags = 0U, uint32_t out_flags = 0U) {
+    TileColView v{.data = in.data(),
+                  .null_bitmap = in_null.data(),
+                  .type = in_type,
+                  .encoding = TileColEncoding::kInt64,
+                  .flags = in_flags};
+    std::vector<int64_t> out_data(kRows, -777);
+    std::vector<uint64_t> out_null(Words(kRows), ~uint64_t{0});
+    std::vector<uint64_t> err(Words(kRows), ~uint64_t{0});
+    TileColOut out{.data = out_data.data(),
+                   .null_bitmap = out_null.data(),
+                   .type = out_type,
+                   .encoding = TileColEncoding::kInt64,
+                   .flags = out_flags};
+    Status first_err;
+
+    ASSERT_EQ(TinylambCallBuiltinTileWithSpec(id, nullptr, &v, 1, active.data(),
+                                              kRows, &out, err.data(), &arena,
+                                              nullptr, &first_err),
+              kTileBuiltinOk);
+
+    const std::string fn(ScalarFunctionName(id));
+    for (uint32_t r = 0; r < kRows; ++r) {
+      if (!Bit(active, r)) {
+        EXPECT_FALSE(Bit(err, r)) << fn << " row=" << r;
+        EXPECT_TRUE(Bit(out_null, r)) << fn << " row=" << r;
+        EXPECT_EQ(out_data[r], 0) << fn << " row=" << r;
+        continue;
+      }
+      Value arg;
+      if (!Bit(in_null, r)) {
+        if (in_type == ValueType::kDate) {
+          arg = Value::DateFromDays(in[r]);
+        } else {
+          arg = Value(in[r]);
+          if ((in_flags & kTileColFlagUnsigned) != 0U) arg.SetUnsigned();
+        }
+      }
+      auto ast = ExecuteFunction(fn, {arg});
+      if (!ast.HasValue()) {
+        EXPECT_TRUE(Bit(err, r)) << fn << " row=" << r;
+        EXPECT_TRUE(Bit(out_null, r)) << fn << " row=" << r;
+        EXPECT_EQ(out_data[r], 0) << fn << " row=" << r;
+      } else if (ast.Value().IsNull()) {
+        EXPECT_FALSE(Bit(err, r)) << fn << " row=" << r;
+        EXPECT_TRUE(Bit(out_null, r)) << fn << " row=" << r;
+        EXPECT_EQ(out_data[r], 0) << fn << " row=" << r;
+      } else {
+        EXPECT_FALSE(Bit(err, r)) << fn << " row=" << r;
+        EXPECT_FALSE(Bit(out_null, r)) << fn << " row=" << r;
+        const int64_t exp = out_type == ValueType::kDate
+                                ? ast.Value().AsDateDays()
+                                : ast.Value().value.int_value;
+        EXPECT_EQ(out_data[r], exp) << fn << " row=" << r;
+      }
+    }
+  };
+
+  for (ScalarFunctionId id :
+       {kAbs, kSign, kBitCount, kCeil, kFloor, kRound, kTrunc, kSafeNegate}) {
+    check_unary(id, col_a, null_a, ValueType::kInt64, ValueType::kInt64);
+  }
+  check_unary(kAbs, col_a, null_a, ValueType::kInt64, ValueType::kInt64,
+              kTileColFlagUnsigned, kTileColFlagUnsigned);
+  check_unary(kSign, col_a, null_a, ValueType::kInt64, ValueType::kInt64,
+              kTileColFlagUnsigned, 0U);
+  check_unary(kBitCount, col_a, null_a, ValueType::kInt64, ValueType::kInt64,
+              kTileColFlagUnsigned, 0U);
+  check_unary(kUnixDate, col_b, null_b, ValueType::kDate, ValueType::kInt64);
+  check_unary(kDateFromUnixDate, col_a, null_a, ValueType::kInt64,
+              ValueType::kDate);
+
+  auto check_binary = [&](ScalarFunctionId id, bool const_rhs) {
+    std::array<TileColView, 2> views{
+        TileColView{.data = col_a.data(),
+                    .null_bitmap = null_a.data(),
+                    .type = ValueType::kInt64,
+                    .encoding = TileColEncoding::kInt64},
+        TileColView{.data = col_b.data(),
+                    .null_bitmap = null_b.data(),
+                    .type = ValueType::kInt64,
+                    .encoding = TileColEncoding::kInt64,
+                    .flags = const_rhs ? kTileColFlagConstant : 0U},
+    };
+    std::vector<int64_t> out_data(kRows, -777);
+    std::vector<uint64_t> out_null(Words(kRows), ~uint64_t{0});
+    std::vector<uint64_t> err(Words(kRows), ~uint64_t{0});
+    TileColOut out{.data = out_data.data(),
+                   .null_bitmap = out_null.data(),
+                   .type = ValueType::kInt64,
+                   .encoding = TileColEncoding::kInt64};
+
+    ASSERT_EQ(TinylambCallBuiltinTile(id, views.data(), 2, active.data(), kRows,
+                                      &out, err.data(), &arena, nullptr),
+              kTileBuiltinOk);
+
+    const std::string fn(ScalarFunctionName(id));
+    for (uint32_t r = 0; r < kRows; ++r) {
+      if (!Bit(active, r)) {
+        EXPECT_TRUE(Bit(out_null, r)) << fn << " row=" << r;
+        EXPECT_EQ(out_data[r], 0) << fn << " row=" << r;
+        continue;
+      }
+      const uint32_t bi = const_rhs ? 0U : r;
+      const Value va = Bit(null_a, r) ? Value{} : Value(col_a[r]);
+      const Value vb = Bit(null_b, bi) ? Value{} : Value(col_b[bi]);
+      auto ast = ExecuteFunction(fn, {va, vb});
+      if (!ast.HasValue()) {
+        EXPECT_TRUE(Bit(err, r)) << fn << " row=" << r;
+        EXPECT_TRUE(Bit(out_null, r)) << fn << " row=" << r;
+        EXPECT_EQ(out_data[r], 0) << fn << " row=" << r;
+      } else if (ast.Value().IsNull()) {
+        EXPECT_FALSE(Bit(err, r)) << fn << " row=" << r;
+        EXPECT_TRUE(Bit(out_null, r)) << fn << " row=" << r;
+        EXPECT_EQ(out_data[r], 0) << fn << " row=" << r;
+      } else {
+        EXPECT_FALSE(Bit(err, r)) << fn << " row=" << r;
+        EXPECT_FALSE(Bit(out_null, r)) << fn << " row=" << r;
+        EXPECT_EQ(out_data[r], ast.Value().value.int_value)
+            << fn << " row=" << r;
+      }
+    }
+  };
+
+  for (ScalarFunctionId id :
+       {kDiv, kMod, kInternalBitAnd, kInternalBitOr, kInternalBitXor,
+        kInternalShiftLeft, kInternalShiftRight, kSafeAdd, kSafeSubtract,
+        kSafeMultiply, kRound, kTrunc}) {
+    check_binary(id, false);
+    check_binary(id, true);
+  }
+}
+
+TEST(TileBuiltinTest, TypedDoubleAndTimestampKernelsMatchAst) {
+  using enum ScalarFunctionId;
+  LambStageArena arena;
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<double> d0 = {-0.0,   0.0,    -1.5,  2.5,   1e308, -1.0,
+                            0.5,    -2.0,   qnan,  inf,   -inf,  800.0,
+                            -1e308, 123.45, 0.005, -2.675};
+  std::vector<double> d1 = {0.0, 2.0, 0.5,  -1.0, 1e308, 0.5,  2.0,  3.0,
+                            1.0, inf, -2.0, 1.0,  1e308, 10.0, -0.0, 2.0};
+  std::vector<int64_t> digits = {0, 1, 2, -1, 3, 0, 2, 0,
+                                 1, 2, 0, 0,  2, 1, 2, 2};
+  const uint32_t n = static_cast<uint32_t>(d0.size());
+  uint64_t null0 = uint64_t{1} << 15U;
+  uint64_t active = (~uint64_t{0}) & ~(uint64_t{1} << 14U);
+
+  TileColView v0{.data = d0.data(),
+                 .null_bitmap = &null0,
+                 .type = ValueType::kDouble,
+                 .encoding = TileColEncoding::kDouble};
+  TileColView v1{.data = d1.data(),
+                 .type = ValueType::kDouble,
+                 .encoding = TileColEncoding::kDouble};
+  TileColView vd{.data = digits.data(),
+                 .type = ValueType::kInt64,
+                 .encoding = TileColEncoding::kInt64};
+
+  auto check_double_eq = [&](double actual, double expected, const char* fn,
+                             uint32_t r) {
+    if (std::isnan(expected)) {
+      EXPECT_TRUE(std::isnan(actual)) << fn << " row=" << r;
+    } else {
+      EXPECT_EQ(std::bit_cast<uint64_t>(actual),
+                std::bit_cast<uint64_t>(expected))
+          << fn << " row=" << r << " actual=" << actual
+          << " expected=" << expected;
+    }
+  };
+
+  for (ScalarFunctionId id :
+       {kAbs,  kSign, kCeil, kFloor, kSafeNegate, kRound, kTrunc,   kSqrt,
+        kCbrt, kLn,   kLog,  kLog10, kExp,        kCosh,  kSinh,    kSin,
+        kCos,  kTan,  kAtan, kTanh,  kAsin,       kAcos,  kRadians, kDegrees}) {
+    std::vector<double> out_d(n, -99.0);
+    uint64_t out_null = ~uint64_t{0};
+    uint64_t err = ~uint64_t{0};
+    TileColOut out{.data = out_d.data(),
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kDouble,
+                   .encoding = TileColEncoding::kDouble};
+
+    ASSERT_EQ(TinylambCallBuiltinTile(id, &v0, 1, &active, n, &out, &err,
+                                      &arena, nullptr),
+              kTileBuiltinOk);
+
+    const std::string fn(ScalarFunctionName(id));
+    for (uint32_t r = 0; r < n; ++r) {
+      if (((active >> r) & 1U) == 0U) {
+        EXPECT_NE((out_null >> r) & 1U, 0U) << fn << " row=" << r;
+        continue;
+      }
+      const Value arg = ((null0 >> r) & 1U) != 0U ? Value{} : Value(d0[r]);
+      auto ast = ExecuteFunction(fn, {arg});
+      if (!ast.HasValue()) {
+        EXPECT_NE((err >> r) & 1U, 0U) << fn << " row=" << r;
+        EXPECT_NE((out_null >> r) & 1U, 0U) << fn << " row=" << r;
+      } else if (ast.Value().IsNull()) {
+        EXPECT_EQ((err >> r) & 1U, 0U) << fn << " row=" << r;
+        EXPECT_NE((out_null >> r) & 1U, 0U) << fn << " row=" << r;
+      } else {
+        EXPECT_EQ((err >> r) & 1U, 0U) << fn << " row=" << r;
+        EXPECT_EQ((out_null >> r) & 1U, 0U) << fn << " row=" << r;
+        check_double_eq(out_d[r], ast.Value().value.double_value, fn.c_str(),
+                        r);
+      }
+    }
+  }
+
+  for (ScalarFunctionId id : {kIsNan, kIsInf}) {
+    std::vector<int64_t> out_i(n, -1);
+    uint64_t out_null = ~uint64_t{0};
+    uint64_t err = ~uint64_t{0};
+    TileColOut out{.data = out_i.data(),
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kInt64,
+                   .encoding = TileColEncoding::kInt64};
+
+    ASSERT_EQ(TinylambCallBuiltinTile(id, &v0, 1, &active, n, &out, &err,
+                                      &arena, nullptr),
+              kTileBuiltinOk);
+
+    const std::string fn(ScalarFunctionName(id));
+    for (uint32_t r = 0; r < n; ++r) {
+      if (((active >> r) & 1U) == 0U || ((null0 >> r) & 1U) != 0U) {
+        EXPECT_NE((out_null >> r) & 1U, 0U);
+        continue;
+      }
+      auto ast = ExecuteFunction(fn, {Value(d0[r])});
+      ASSERT_TRUE(ast.HasValue());
+      EXPECT_EQ(out_i[r], ast.Value().value.int_value) << fn << " row=" << r;
+    }
+  }
+
+  for (ScalarFunctionId id : {kIeeeDivide, kSafeDivide, kSafeAdd, kSafeSubtract,
+                              kSafeMultiply, kPow, kAtan2}) {
+    std::array<TileColView, 2> views{v0, v1};
+    std::vector<double> out_d(n, -99.0);
+    uint64_t out_null = ~uint64_t{0};
+    uint64_t err = ~uint64_t{0};
+    TileColOut out{.data = out_d.data(),
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kDouble,
+                   .encoding = TileColEncoding::kDouble};
+
+    ASSERT_EQ(TinylambCallBuiltinTile(id, views.data(), 2, &active, n, &out,
+                                      &err, &arena, nullptr),
+              kTileBuiltinOk);
+
+    const std::string fn(ScalarFunctionName(id));
+    for (uint32_t r = 0; r < n; ++r) {
+      if (((active >> r) & 1U) == 0U) {
+        EXPECT_NE((out_null >> r) & 1U, 0U);
+        continue;
+      }
+      const Value a0 = ((null0 >> r) & 1U) != 0U ? Value{} : Value(d0[r]);
+      auto ast = ExecuteFunction(fn, {a0, Value(d1[r])});
+      if (!ast.HasValue()) {
+        EXPECT_NE((err >> r) & 1U, 0U) << fn << " row=" << r;
+        EXPECT_NE((out_null >> r) & 1U, 0U) << fn << " row=" << r;
+      } else if (ast.Value().IsNull()) {
+        EXPECT_EQ((err >> r) & 1U, 0U) << fn << " row=" << r;
+        EXPECT_NE((out_null >> r) & 1U, 0U) << fn << " row=" << r;
+      } else {
+        EXPECT_EQ((err >> r) & 1U, 0U) << fn << " row=" << r;
+        EXPECT_EQ((out_null >> r) & 1U, 0U) << fn << " row=" << r;
+        check_double_eq(out_d[r], ast.Value().value.double_value, fn.c_str(),
+                        r);
+      }
+    }
+  }
+
+  for (ScalarFunctionId id : {kRound, kTrunc}) {
+    std::array<TileColView, 2> views{v0, vd};
+    std::vector<double> out_d(n, -99.0);
+    uint64_t out_null = ~uint64_t{0};
+    uint64_t err = ~uint64_t{0};
+    TileColOut out{.data = out_d.data(),
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kDouble,
+                   .encoding = TileColEncoding::kDouble};
+
+    ASSERT_EQ(TinylambCallBuiltinTile(id, views.data(), 2, &active, n, &out,
+                                      &err, &arena, nullptr),
+              kTileBuiltinOk);
+
+    const std::string fn(ScalarFunctionName(id));
+    for (uint32_t r = 0; r < n; ++r) {
+      if (((active >> r) & 1U) == 0U) continue;
+      const Value a0 = ((null0 >> r) & 1U) != 0U ? Value{} : Value(d0[r]);
+      auto ast = ExecuteFunction(fn, {a0, Value(digits[r])});
+      if (!ast.HasValue()) {
+        EXPECT_NE((err >> r) & 1U, 0U);
+      } else if (ast.Value().IsNull()) {
+        EXPECT_NE((out_null >> r) & 1U, 0U);
+      } else {
+        check_double_eq(out_d[r], ast.Value().value.double_value, fn.c_str(),
+                        r);
+      }
+    }
+  }
+
+  // Pre-epoch negative timestamps with sub-second nanos + invalid timestamp.
+  std::array<TimestampValue, 3> ts{
+      TimestampValue{-1, 500'000'000, 0},
+      TimestampValue{1'700'000'000, 999'999'999, 0},
+      TimestampValue{0, 1'000'000'000, 0},  // invalid nanos
+  };
+  TileColView ts_view{.data = ts.data(),
+                      .type = ValueType::kTimestamp,
+                      .encoding = TileColEncoding::kTimestamp};
+  std::array<int64_t, 3> ts_out{};
+  uint64_t out_null = 0;
+  uint64_t err = 0;
+  TileColOut out_i{.data = ts_out.data(),
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kInt64,
+                   .encoding = TileColEncoding::kInt64};
+  for (ScalarFunctionId id : {kUnixSeconds, kUnixMillis, kUnixMicros}) {
+    ASSERT_EQ(TinylambCallBuiltinTile(id, &ts_view, 1, nullptr, 2, &out_i, &err,
+                                      &arena, nullptr),
+              kTileBuiltinOk);
+    const std::string fn(ScalarFunctionName(id));
+    for (uint32_t r = 0; r < 2; ++r) {
+      auto ast = ExecuteFunction(fn, {Value::Timestamp(ts[r])});
+      ASSERT_TRUE(ast.HasValue());
+      EXPECT_EQ(ts_out[r], ast.Value().value.int_value) << fn << " row=" << r;
+    }
+    EXPECT_EQ(TileResultToStatusCode(TinylambCallBuiltinTile(
+                  id, &ts_view, 1, nullptr, 3, &out_i, &err, &arena, nullptr)),
+              StatusCode::kCorrupt);
+  }
+}
+
+TEST(TileBuiltinTest, TypedStringKernelsAndHoistedFallbacksMatchAst) {
+  using enum ScalarFunctionId;
+  LambStageArena arena;
+  const std::vector<std::string> s0_bufs = {
+      "  Hello World!  ",
+      "short",
+      "caf\xC3\xA9",
+      "prefix_\xE6\x97\xA5\xE6\x9C\xAC_long_utf8_string",
+      "",
+      "MiXeD_LoNg_AsCiI_1234567890",
+  };
+  const std::vector<std::string> s1_bufs = {"  He",         "rt", "f\xC3\xA9",
+                                            "\xE6\x97\xA5", "",   "MiXeD"};
+  const std::vector<int64_t> starts = {3, 2, 1, 8, 1, -4};
+  const std::vector<int64_t> lens = {5, 3, 2, 2, 0, -1};
+  const uint32_t n = static_cast<uint32_t>(s0_bufs.size());
+  std::vector<StringSlice> s0(n);
+  std::vector<StringSlice> s1(n);
+  for (uint32_t i = 0; i < n; ++i) {
+    s0[i] =
+        s0_bufs[i].size() <= StringSlice::kInlineLimit
+            ? StringSlice::MakeInline(s0_bufs[i])
+            : StringSlice::MakePointer(
+                  s0_bufs[i].data(), static_cast<uint32_t>(s0_bufs[i].size()));
+    s1[i] =
+        s1_bufs[i].size() <= StringSlice::kInlineLimit
+            ? StringSlice::MakeInline(s1_bufs[i])
+            : StringSlice::MakePointer(
+                  s1_bufs[i].data(), static_cast<uint32_t>(s1_bufs[i].size()));
+  }
+
+  TileColView v0{.data = s0.data(),
+                 .type = ValueType::kVarChar,
+                 .encoding = TileColEncoding::kStringSlice};
+  TileColView v1{.data = s1.data(),
+                 .type = ValueType::kVarChar,
+                 .encoding = TileColEncoding::kStringSlice};
+  TileColView vst{.data = starts.data(),
+                  .type = ValueType::kInt64,
+                  .encoding = TileColEncoding::kInt64};
+  TileColView vln{.data = lens.data(),
+                  .type = ValueType::kInt64,
+                  .encoding = TileColEncoding::kInt64};
+
+  // Unary STRING -> INT64 (incl. ASCII non-ASCII error).
+  for (ScalarFunctionId id : {kByteLength, kLength, kAscii}) {
+    std::vector<int64_t> out_i(n, -1);
+    uint64_t out_null = ~uint64_t{0};
+    uint64_t err = ~uint64_t{0};
+    TileColOut out{.data = out_i.data(),
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kInt64,
+                   .encoding = TileColEncoding::kInt64};
+    ASSERT_EQ(TinylambCallBuiltinTile(id, &v0, 1, nullptr, n, &out, &err,
+                                      &arena, nullptr),
+              kTileBuiltinOk);
+    const std::string fn(ScalarFunctionName(id));
+    for (uint32_t r = 0; r < n; ++r) {
+      auto ast = ExecuteFunction(fn, {Value(std::string(s0_bufs[r]))});
+      if (!ast.HasValue()) {
+        EXPECT_NE((err >> r) & 1U, 0U) << fn << " row=" << r;
+      } else {
+        EXPECT_EQ((err >> r) & 1U, 0U);
+        EXPECT_EQ(out_i[r], ast.Value().value.int_value) << fn << " row=" << r;
+      }
+    }
+  }
+
+  // Unary STRING -> STRING (UPPER/LOWER ASCII + non-ASCII + TRIM/LTRIM/RTRIM).
+  for (ScalarFunctionId id : {kUpper, kLower, kTrim, kLtrim, kRtrim}) {
+    std::vector<StringSlice> out_s(n);
+    uint64_t out_null = ~uint64_t{0};
+    uint64_t err = ~uint64_t{0};
+    TileColOut out{.data = out_s.data(),
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kVarChar,
+                   .encoding = TileColEncoding::kStringSlice};
+    ASSERT_EQ(TinylambCallBuiltinTile(id, &v0, 1, nullptr, n, &out, &err,
+                                      &arena, nullptr),
+              kTileBuiltinOk);
+    EXPECT_EQ(err, 0U);
+    EXPECT_EQ(out_null, 0U);
+    const std::string fn(ScalarFunctionName(id));
+    for (uint32_t r = 0; r < n; ++r) {
+      auto ast = ExecuteFunction(fn, {Value(std::string(s0_bufs[r]))});
+      ASSERT_TRUE(ast.HasValue());
+      EXPECT_EQ(out_s[r].View(), ast.Value().value.varchar_value)
+          << fn << " row=" << r;
+    }
+  }
+
+  // Non-inline UPPER without arena must fail closed with kInvalidArgument.
+  {
+    StringSlice out_s{};
+    uint64_t out_null = 0;
+    uint64_t err = 0;
+    TileColView big{.data = &s0[5],
+                    .type = ValueType::kVarChar,
+                    .encoding = TileColEncoding::kStringSlice};
+    TileColOut out{.data = &out_s,
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kVarChar,
+                   .encoding = TileColEncoding::kStringSlice};
+    EXPECT_EQ(TileResultToStatusCode(TinylambCallBuiltinTile(
+                  kUpper, &big, 1, nullptr, 1, &out, &err, nullptr, nullptr)),
+              StatusCode::kInvalidArgument);
+  }
+
+  // Binary STRING -> INT64 (STARTS_WITH, ENDS_WITH, STRPOS).
+  for (ScalarFunctionId id : {kStartsWith, kEndsWith, kStrpos}) {
+    std::array<TileColView, 2> views{v0, v1};
+    std::vector<int64_t> out_i(n, -1);
+    uint64_t out_null = ~uint64_t{0};
+    uint64_t err = ~uint64_t{0};
+    TileColOut out{.data = out_i.data(),
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kInt64,
+                   .encoding = TileColEncoding::kInt64};
+    ASSERT_EQ(TinylambCallBuiltinTile(id, views.data(), 2, nullptr, n, &out,
+                                      &err, &arena, nullptr),
+              kTileBuiltinOk);
+    const std::string fn(ScalarFunctionName(id));
+    for (uint32_t r = 0; r < n; ++r) {
+      auto ast = ExecuteFunction(
+          fn, {Value(std::string(s0_bufs[r])), Value(std::string(s1_bufs[r]))});
+      ASSERT_TRUE(ast.HasValue());
+      EXPECT_EQ(out_i[r], ast.Value().value.int_value) << fn << " row=" << r;
+    }
+  }
+
+  // SUBSTR 3-arg (incl. negative length error on row 5) and LEFT/RIGHT.
+  {
+    std::array<TileColView, 3> sub_views{v0, vst, vln};
+    std::vector<StringSlice> out_s(n);
+    uint64_t out_null = ~uint64_t{0};
+    uint64_t err = ~uint64_t{0};
+    TileColOut out{.data = out_s.data(),
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kVarChar,
+                   .encoding = TileColEncoding::kStringSlice};
+    ASSERT_EQ(TinylambCallBuiltinTile(kSubstr, sub_views.data(), 3, nullptr, n,
+                                      &out, &err, &arena, nullptr),
+              kTileBuiltinOk);
+    for (uint32_t r = 0; r < n; ++r) {
+      auto ast = ExecuteFunction("substr", {Value(std::string(s0_bufs[r])),
+                                            Value(starts[r]), Value(lens[r])});
+      if (!ast.HasValue()) {
+        EXPECT_NE((err >> r) & 1U, 0U) << "row=" << r;
+        EXPECT_NE((out_null >> r) & 1U, 0U) << "row=" << r;
+      } else {
+        EXPECT_EQ((err >> r) & 1U, 0U) << "row=" << r;
+        EXPECT_EQ(out_s[r].View(), ast.Value().value.varchar_value)
+            << "row=" << r;
+      }
+    }
+  }
+
+  // 3-arg CONCAT with constant middle separator and NULL propagation.
+  {
+    StringSlice sep = StringSlice::MakeInline("::");
+    uint64_t null1 = uint64_t{1} << 2U;
+    TileColView v1_n = v1;
+    v1_n.null_bitmap = &null1;
+    TileColView vsep{.data = &sep,
+                     .type = ValueType::kVarChar,
+                     .encoding = TileColEncoding::kStringSlice,
+                     .flags = kTileColFlagConstant};
+    std::array<TileColView, 3> cviews{v0, vsep, v1_n};
+    std::vector<StringSlice> out_s(n);
+    uint64_t out_null = ~uint64_t{0};
+    uint64_t err = ~uint64_t{0};
+    TileColOut out{.data = out_s.data(),
+                   .null_bitmap = &out_null,
+                   .type = ValueType::kVarChar,
+                   .encoding = TileColEncoding::kStringSlice};
+    ASSERT_EQ(TinylambCallBuiltinTile(kConcat, cviews.data(), 3, nullptr, n,
+                                      &out, &err, &arena, nullptr),
+              kTileBuiltinOk);
+    EXPECT_EQ(err, 0U);
+    EXPECT_EQ(out_null, null1);
+    for (uint32_t r = 0; r < n; ++r) {
+      if (r == 2U) {
+        EXPECT_EQ(out_s[r].length, 0U);
+        continue;
+      }
+      EXPECT_EQ(out_s[r].View(), s0_bufs[r] + "::" + s1_bufs[r]);
+    }
+  }
+
+  // Hoisted AST fallbacks over multi-row tiles: dynamic DATE_ADD (repeated &
+  // varying amounts) and dynamic TIME_ADD.
+  {
+    StubEvalContext eval_ctx;
+    std::array<int64_t, 4> days{19'723, 19'724, 19'725, 19'726};
+    std::array<int64_t, 4> amts{5, 5, 10, 5};
+    uint64_t dnull = 0b0100ULL;
+    std::array<TileColView, 2> dviews{
+        TileColView{.data = days.data(),
+                    .null_bitmap = &dnull,
+                    .type = ValueType::kDate,
+                    .encoding = TileColEncoding::kInt64},
+        TileColView{.data = amts.data(),
+                    .type = ValueType::kInt64,
+                    .encoding = TileColEncoding::kInt64},
+    };
+    TileBuiltinSpec dspec{.interval_unit = "day"};
+    std::array<int64_t, 4> out_days{};
+    uint64_t out_null = 0;
+    uint64_t err = 0;
+    TileColOut dout{.data = out_days.data(),
+                    .null_bitmap = &out_null,
+                    .type = ValueType::kDate,
+                    .encoding = TileColEncoding::kInt64};
+    ASSERT_EQ(TinylambCallBuiltinTileWithSpec(kDateAdd, &dspec, dviews.data(),
+                                              2, nullptr, 4, &dout, &err,
+                                              &arena, &eval_ctx, nullptr),
+              kTileBuiltinOk);
+    EXPECT_EQ(err, 0U);
+    EXPECT_EQ(out_null, 0b0100ULL);
+    EXPECT_EQ(out_days[0], 19'728);
+    EXPECT_EQ(out_days[1], 19'729);
+    EXPECT_EQ(out_days[3], 19'731);
+
+    std::array<int64_t, 3> times{0, 3'600'000'000'000LL, 7'200'000'000'000LL};
+    std::array<int64_t, 3> t_amts{1, 2, 3};
+    std::array<TileColView, 2> tviews{
+        TileColView{.data = times.data(),
+                    .type = ValueType::kTime,
+                    .encoding = TileColEncoding::kInt64},
+        TileColView{.data = t_amts.data(),
+                    .type = ValueType::kInt64,
+                    .encoding = TileColEncoding::kInt64},
+    };
+    TileBuiltinSpec tspec{.interval_unit = "hour"};
+    std::array<int64_t, 3> out_times{};
+    TileColOut tout{.data = out_times.data(),
+                    .null_bitmap = &out_null,
+                    .type = ValueType::kTime,
+                    .encoding = TileColEncoding::kInt64};
+    ASSERT_EQ(TinylambCallBuiltinTileWithSpec(kTimeAdd, &tspec, tviews.data(),
+                                              2, nullptr, 3, &tout, &err,
+                                              &arena, &eval_ctx, nullptr),
+              kTileBuiltinOk);
+    EXPECT_EQ(err, 0U);
+    EXPECT_EQ(out_times[0], 3'600'000'000'000LL);
+    EXPECT_EQ(out_times[1], 10'800'000'000'000LL);
+    EXPECT_EQ(out_times[2], 18'000'000'000'000LL);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
