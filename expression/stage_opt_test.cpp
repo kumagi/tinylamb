@@ -1619,10 +1619,10 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
       ValueType::kVarChar, BlockVisibility::kAllVisible, false, false, 64, 0, 1,
       1, 16);
   EXPECT_EQ(partial.canonical_repr, CanonicalRepr::kFlat);
-  EXPECT_FALSE(
-      PlanDictFunctorLut(partial, true, Monotonicity::kAsc, false).eligible);
-  EXPECT_TRUE(
-      PlanDictFunctorLut(partial, true, Monotonicity::kAsc, true).eligible);
+  const LambScalar id_str_partial{{{Kind::kInput, 0, 0, {}, VT::kVarChar}}};
+  EXPECT_FALSE(PlanCodecStage(id_str_partial, std::span{&partial, 1})
+                   .dict_functors[0]
+                   .eligible);
 
   // C2: incomparable Dict(col=0, id, gen) vs Run(col=1, 0) joins to a
   // row-varying fiber (never kTile), so it is not hoisted above row level.
@@ -1636,7 +1636,7 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
       BindPaxCodecDesc(PaxChunk::Scheme::kRle, ValueType::kInt64,
                        BlockVisibility::kAllVisible),
   };
-  const auto hoist = PlanScopeHoist(two_in, c2_in);
+  const auto hoist = PlanCodecStage(two_in, c2_in).hoist;
   ASSERT_EQ(hoist.scopes.size(), 3U);
   EXPECT_EQ(hoist.scopes[2].rank, TemporalRank::kSubRegion);
   EXPECT_EQ(hoist.scopes[2].fiber, IndexFiber::Row());
@@ -1660,19 +1660,46 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
   EXPECT_TRUE(CanPushCodecPredicate(dict_ci, 2).can_push);
 
   // C4: <= 16 enables SIMD shuffle; injectivity and monotonicity are separate.
+  const LambScalar str_len{{{Kind::kInput, 0, 0, {}, VT::kVarChar},
+                            {Kind::kCallBuiltin,
+                             0,
+                             0,
+                             {},
+                             VT::kInt64,
+                             {},
+                             ScalarFunctionId::kLength,
+                             1}}};
   const auto f16 =
-      PlanDictFunctorLut(dict_ci, /*injective=*/false, Monotonicity::kNone);
+      PlanCodecStage(str_len, std::span{&dict_ci, 1}).dict_functors[0];
   EXPECT_TRUE(f16.eligible);
   EXPECT_TRUE(f16.simd_shuffle_16);
   EXPECT_TRUE(f16.invalidates_uniqueness);
   EXPECT_TRUE(f16.invalidates_order);
+  const CodecDesc dict_i64_c4 = BindPaxCodecDesc(
+      PaxChunk::Scheme::kDict, ValueType::kInt64, BlockVisibility::kAllVisible,
+      false, false, 64, 0, 1, 1, 12);
+  const LambScalar i64_neg{
+      {{Kind::kInput, 0, 0, {}, VT::kInt64},
+       {Kind::kUnary, 0, 0, {}, VT::kInt64, UnaryOperation::kMinus}}};
   const auto f_neg =
-      PlanDictFunctorLut(dict_ci, /*injective=*/true, Monotonicity::kDesc);
+      PlanCodecStage(i64_neg, std::span{&dict_i64_c4, 1}).dict_functors[0];
   EXPECT_FALSE(f_neg.invalidates_uniqueness);
   EXPECT_TRUE(f_neg.invalidates_order);
   EXPECT_EQ(f_neg.monotonicity, Monotonicity::kDesc);
+  const CodecDesc dict_dbl_c4 = BindPaxCodecDesc(
+      PaxChunk::Scheme::kDict, ValueType::kDouble, BlockVisibility::kAllVisible,
+      false, false, 64, 0, 1, 1, 12);
+  const LambScalar dbl_floor{{{Kind::kInput, 0, 0, {}, VT::kDouble},
+                              {Kind::kCallBuiltin,
+                               0,
+                               0,
+                               {},
+                               VT::kDouble,
+                               {},
+                               ScalarFunctionId::kFloor,
+                               1}}};
   const auto f_div =
-      PlanDictFunctorLut(dict_ci, /*injective=*/false, Monotonicity::kAsc);
+      PlanCodecStage(dbl_floor, std::span{&dict_dbl_c4, 1}).dict_functors[0];
   EXPECT_TRUE(f_div.invalidates_uniqueness);
   EXPECT_FALSE(f_div.invalidates_order);
 
@@ -1712,35 +1739,37 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
   EXPECT_FALSE(CanPushCodecAggregate(dict_ci, CodecAggKind::kMinMax, true)
                    .can_push_summary);
 
-  // C6: TLCS VARCHAR/dict requires BufferPin & owned copy before spill;
-  // multi-output stages combine all output masks (never just outputs.back()).
+  // C6: TLCS VARCHAR/dict requires BufferPin; direct pinned kInput slice
+  // passthroughs can forward pins zero-copy when not spilling, whereas
+  // spilling or arena/non-input slice outputs require an owned copy.
   const CodecDesc tlcs_str = BindTlcsCodecDesc(
       TlcsColumnEncoding::kVarCharFrontDict, TlcsDictKind::kCompleteNarrow,
       ValueType::kVarChar, BlockVisibility::kAllVisible, false, false, 64, 0, 5,
       1, 16);
   const LambScalar id_str{{{Kind::kInput, 0, 0, {}, VT::kVarChar}}};
-  const auto plan = PlanCodecStage(id_str, std::span{&tlcs_str, 1}, true);
-  EXPECT_TRUE(plan.boundary_ok);
-  EXPECT_TRUE(plan.pin_plan.requires_buffer_pin);
-  EXPECT_TRUE(plan.pin_plan.owns_copy_before_spill);
-  EXPECT_TRUE(plan.pin_plan.coalesce_gather);
-  EXPECT_TRUE(plan.remat_recommended);
-  const LambScalar multi_out{
-      {{Kind::kInput, 0},                        // 0: root
-       {Kind::kImm, 0},                          // 1: root
-       {Kind::kBinary, 0, 1, Op::kGreaterThan},  // 2: root
-       Inst::MakeMask(MaskOp::kAndRight, 2),     // 3: mask 4
-       {Kind::kBinary, 0, 1, Op::kAdd},          // 4: mask 4
-       {Kind::kBinary, 4, 1, Op::kGreaterThan},  // 5: mask 4
-       {Kind::kBinary, 2, 5, Op::kAnd}},         // 6: root
-      {0, 6},
-      {0, 0, 0, 0, 4, 4, 0},
-      {},
-      {0},
-  };
-  ASSERT_TRUE(multi_out.Valid());
-  EXPECT_EQ(PlanSinkGcmLateAndPin(multi_out, {}).late_mask_id,
-            LambScalar::kRootMask);
+  const auto plan_fwd =
+      PlanCodecStage(id_str, std::span{&tlcs_str, 1}, /*sink_spills=*/false);
+  EXPECT_TRUE(plan_fwd.boundary_ok);
+  EXPECT_TRUE(plan_fwd.pin_plan.requires_buffer_pin);
+  EXPECT_FALSE(plan_fwd.pin_plan.owns_copy_before_spill);
+  EXPECT_TRUE(plan_fwd.remat_recommended);
+  const auto plan_spill =
+      PlanCodecStage(id_str, std::span{&tlcs_str, 1}, /*sink_spills=*/true);
+  EXPECT_TRUE(plan_spill.pin_plan.requires_buffer_pin);
+  EXPECT_TRUE(plan_spill.pin_plan.owns_copy_before_spill);
+  const LambScalar upper_str{{{Kind::kInput, 0, 0, {}, VT::kVarChar},
+                              {Kind::kCallBuiltin,
+                               0,
+                               0,
+                               {},
+                               VT::kVarChar,
+                               {},
+                               ScalarFunctionId::kUpper,
+                               1}}};
+  const auto plan_arena =
+      PlanCodecStage(upper_str, std::span{&tlcs_str, 1}, /*sink_spills=*/false);
+  EXPECT_TRUE(plan_arena.pin_plan.requires_buffer_pin);
+  EXPECT_TRUE(plan_arena.pin_plan.owns_copy_before_spill);
 
   // C7: same (dict_id, gen, collation) -> direct; different small dict ->
   // remap; mismatched type/sign, DOUBLE, or zero dict_id/dict_gen refuse direct
@@ -1779,9 +1808,9 @@ TEST(StageOptTest, E1CodecAll11PaxAnd14TlcsC1ThroughC7AndL14) {
   EXPECT_EQ(
       PlanDictCodeJoin(dict_non_bytewise, dict_non_bytewise, 1000).strategy,
       DictJoinStrategy::kDecode);
-  EXPECT_EQ(
-      PlanScopeHoist(two_in, std::array{dict_zero_id, dict_zero_id}).scopes[0],
-      FreqScope::Row());
+  EXPECT_EQ(PlanCodecStage(two_in, std::array{dict_zero_id, dict_zero_id})
+                .hoist.scopes[0],
+            FreqScope::Row());
 
   // L14: refuses non-duplicable or unguarded error-bearing expressions.
   EXPECT_FALSE(ShouldRematAcrossCut(false, true, true, 1.0, 4.0, 4.0));
@@ -1847,14 +1876,17 @@ TEST(StageOptTest, FreqScopeProductLatticeAndPlanScopeHoist) {
   ASSERT_TRUE(in_set_prog.Valid());
 
   const auto two_dict =
-      PlanScopeHoist(two_in, std::array{shared_dict, shared_dict});
-  const auto two_rle = PlanScopeHoist(two_in, std::array{rle_col, rle_col});
-  const auto one_dict = PlanScopeHoist(same_dict_add, std::array{shared_dict});
-  const auto masked = PlanScopeHoist(masked_const, std::array{flat_col});
+      PlanCodecStage(two_in, std::array{shared_dict, shared_dict}).hoist;
+  const auto two_rle =
+      PlanCodecStage(two_in, std::array{rle_col, rle_col}).hoist;
+  const auto one_dict =
+      PlanCodecStage(same_dict_add, std::array{shared_dict}).hoist;
+  const auto masked = PlanCodecStage(masked_const, std::array{flat_col}).hoist;
   const auto masked_dict =
-      PlanScopeHoist(masked_const, std::array{shared_dict});
-  const auto fatal = PlanScopeHoist(fatal_const, std::array{const_str});
-  const auto in_set = PlanScopeHoist(in_set_prog, std::array{shared_dict});
+      PlanCodecStage(masked_const, std::array{shared_dict}).hoist;
+  const auto fatal = PlanCodecStage(fatal_const, std::array{const_str}).hoist;
+  const auto in_set =
+      PlanCodecStage(in_set_prog, std::array{shared_dict}).hoist;
 
   EXPECT_EQ(two_dict.scopes[2].fiber, IndexFiber::Row());
   EXPECT_TRUE(two_dict.scopes[2].IsRowVarying());
@@ -2127,12 +2159,72 @@ TEST(StageOptTest, E6InputColumnsAndTrailingDerivedFrameAndS1Diamond) {
   const LambScalar neg_prog{
       {{Kind::kInput, 0}, {Kind::kUnary, 0, 0, {}, VT::kInt64, Unary::kMinus}},
   };
+  const LambScalar abs_prog{
+      {{Kind::kInput, 0},
+       {Kind::kCallBuiltin,
+        0,
+        0,
+        {},
+        VT::kInt64,
+        {},
+        ScalarFunctionId::kAbs,
+        1}},
+  };
   const auto id_plan = PlanCodecStage(id_prog, std::span{&dict_i64, 1});
   const auto neg_plan = PlanCodecStage(neg_prog, std::span{&dict_i64, 1});
+  const auto abs_plan = PlanCodecStage(abs_prog, std::span{&dict_i64, 1});
   EXPECT_FALSE(id_plan.dict_functors[0].invalidates_uniqueness);
   EXPECT_FALSE(id_plan.dict_functors[0].invalidates_order);
-  EXPECT_TRUE(neg_plan.dict_functors[0].invalidates_uniqueness);
+  EXPECT_FALSE(neg_plan.dict_functors[0].invalidates_uniqueness);
   EXPECT_TRUE(neg_plan.dict_functors[0].invalidates_order);
+  EXPECT_EQ(neg_plan.dict_functors[0].monotonicity, Monotonicity::kDesc);
+  EXPECT_TRUE(abs_plan.dict_functors[0].invalidates_uniqueness);
+  EXPECT_TRUE(abs_plan.dict_functors[0].invalidates_order);
+
+  // OpTraits::{injective, monotonicity} propagation through 1-arg builtins:
+  // DATE_FROM_UNIX_DATE (inj=true, kAsc), TO_HEX (inj=true, kNone),
+  // FLOOR (inj=false, kAsc), ACOS (inj=false, kDesc).
+  using SF = ScalarFunctionId;
+  const LambScalar date_fn{{{Kind::kInput, 0, 0, {}, VT::kInt64},
+                            {Kind::kCallBuiltin,
+                             0,
+                             0,
+                             {},
+                             VT::kDate,
+                             {},
+                             SF::kDateFromUnixDate,
+                             1}}};
+  const LambScalar hex_fn{
+      {{Kind::kInput, 0, 0, {}, VT::kBytes},
+       {Kind::kCallBuiltin, 0, 0, {}, VT::kVarChar, {}, SF::kToHex, 1}}};
+  const LambScalar floor_fn{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kCallBuiltin, 0, 0, {}, VT::kDouble, {}, SF::kFloor, 1}}};
+  const LambScalar acos_fn{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kCallBuiltin, 0, 0, {}, VT::kDouble, {}, SF::kAcos, 1}}};
+  const CodecDesc dict_bytes = BindPaxCodecDesc(
+      PaxChunk::Scheme::kDict, VT::kBytes, BlockVisibility::kAllVisible, false,
+      false, 64, 0, 11, 1, 8);
+  const CodecDesc dict_dbl = BindPaxCodecDesc(
+      PaxChunk::Scheme::kDict, VT::kDouble, BlockVisibility::kAllVisible, false,
+      false, 64, 0, 12, 1, 8);
+  const auto date_plan = PlanCodecStage(date_fn, std::span{&dict_i64, 1});
+  const auto hex_plan = PlanCodecStage(hex_fn, std::span{&dict_bytes, 1});
+  const auto floor_plan = PlanCodecStage(floor_fn, std::span{&dict_dbl, 1});
+  const auto acos_plan = PlanCodecStage(acos_fn, std::span{&dict_dbl, 1});
+  EXPECT_FALSE(date_plan.dict_functors[0].invalidates_uniqueness);
+  EXPECT_FALSE(date_plan.dict_functors[0].invalidates_order);
+  EXPECT_EQ(date_plan.dict_functors[0].monotonicity, Monotonicity::kAsc);
+  EXPECT_FALSE(hex_plan.dict_functors[0].invalidates_uniqueness);
+  EXPECT_TRUE(hex_plan.dict_functors[0].invalidates_order);
+  EXPECT_EQ(hex_plan.dict_functors[0].monotonicity, Monotonicity::kNone);
+  EXPECT_TRUE(floor_plan.dict_functors[0].invalidates_uniqueness);
+  EXPECT_FALSE(floor_plan.dict_functors[0].invalidates_order);
+  EXPECT_EQ(floor_plan.dict_functors[0].monotonicity, Monotonicity::kAsc);
+  EXPECT_TRUE(acos_plan.dict_functors[0].invalidates_uniqueness);
+  EXPECT_TRUE(acos_plan.dict_functors[0].invalidates_order);
+  EXPECT_EQ(acos_plan.dict_functors[0].monotonicity, Monotonicity::kDesc);
 
   // Depth-40 diamond of pure ANDs must finish in O(N) (not 2^40).
   LambScalar diamond;

@@ -28,6 +28,7 @@
 #include "expression/lamb_numeric.hpp"
 #include "expression/lamb_stage_arena.hpp"
 #include "expression/numeric_cast.hpp"
+#include "expression/op_traits.hpp"
 #include "expression/phys_type.hpp"
 #include "expression/selection_vector.hpp"
 #include "expression/stage_opt.hpp"
@@ -2938,7 +2939,8 @@ struct FilterClusterSchedule {
 [[nodiscard]] Status StoreRootToTileWriter(
     const Slot& root, ValueType type, uint64_t pass_mask, uint32_t mt_len,
     uint32_t out_pos, TileColumnWriter& writer, uint64_t& pending_nw,
-    uint32_t& null_count, TileArena& out_arena, uint32_t* fail_lane) noexcept {
+    uint32_t& null_count, TileArena& out_arena, uint32_t* fail_lane,
+    bool copy_slices = true) noexcept {
   if (pass_mask == 0ULL) return Status::kSuccess;
   uint64_t* null_bm = writer.NullBitmap();
   if (pass_mask == LowBits(mt_len) && LambScalar::FixedWidth(type)) {
@@ -2985,12 +2987,17 @@ struct FilterClusterSchedule {
                       static_cast<size_t>(pos) * sizeof(int64_t),
                   &root.I64()[l], sizeof(int64_t));
     } else if (LambScalar::SliceInput(type)) {
-      StatusOr<StringSlice> stored = out_arena.StoreSlice(root.Slice()[l].view);
-      if (!stored.HasValue()) {
-        *fail_lane = l;
-        return stored.GetStatus();
+      const SliceLane& sl = root.Slice()[l];
+      if (!copy_slices && sl.desc != nullptr) {
+        writer.DataAs<StringSlice>()[pos] = *sl.desc;
+      } else {
+        StatusOr<StringSlice> stored = out_arena.StoreSlice(sl.view);
+        if (!stored.HasValue()) {
+          *fail_lane = l;
+          return stored.GetStatus();
+        }
+        writer.DataAs<StringSlice>()[pos] = stored.Value();
       }
-      writer.DataAs<StringSlice>()[pos] = stored.Value();
     } else {
       try {
         writer.DataAs<Value>()[pos] = Value::Numeric(root.Num()[l]);
@@ -3001,6 +3008,671 @@ struct FilterClusterSchedule {
     }
     AppendNullBit(null_bm, pending_nw, pos, is_null);
     ++pos;
+  }
+  return Status::kSuccess;
+}
+
+// ============================================================================
+// C1/C2/C4/C6: Codec-aware Tier C0 execution state
+// ============================================================================
+
+[[nodiscard]] bool IsCodecHoistableProgram(const LambScalar& program) noexcept {
+  if (!program.outputs.empty() || program.code.empty()) return false;
+  const auto meta = program.Analyze();
+  for (size_t i = 0; i < program.code.size(); ++i) {
+    if (meta[i].HasFatal()) return false;
+    const auto& inst = program.code[i];
+    if (inst.kind == LambScalar::Kind::kCallBuiltin) {
+      if (GetScalarFunctionTraits(inst.builtin).volatility !=
+          Volatility::kImmutable) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] CodecDesc BuildTileCodecDesc(const TileColumnView& col,
+                                           bool has_pins) noexcept {
+  CodecDesc d;
+  d.value_type = col.logical_type;
+  d.visibility = BlockVisibility::kAllVisible;
+  d.is_unsigned = col.IsUnsigned();
+  d.has_null = col.HasNulls();
+  const size_t elem_bits = col.phys_type.ElementBytes() * 8U;
+  d.width_bits = static_cast<uint8_t>(
+      elem_bits == 0U ? 8U : std::min<size_t>(elem_bits, 64U));
+  const auto ctag = static_cast<uint8_t>(col.collation);
+  d.collation = ctag <= 2U ? ctag : 0U;
+  d.source_kind =
+      (has_pins && col.phys_type.kind != PhysTypeKind::kBoxedValue &&
+       (LambScalar::SliceInput(col.logical_type) ||
+        col.encoding == TileEncoding::kDict))
+          ? CodecSourceKind::kTlcs
+          : CodecSourceKind::kPax;
+  switch (col.encoding) {
+    case TileEncoding::kConst:
+      d.canonical_repr = CanonicalRepr::kConst;
+      d.pax_scheme = PaxChunk::Scheme::kConst;
+      d.tlcs_encoding = TlcsColumnEncoding::kConstNull;
+      break;
+    case TileEncoding::kRle:
+      d.canonical_repr = CanonicalRepr::kRle;
+      d.pax_scheme = PaxChunk::Scheme::kRle;
+      d.rle_run_id = col.meta.rle.run_id;
+      break;
+    case TileEncoding::kDict:
+      d.canonical_repr = CanonicalRepr::kDictCodes;
+      d.pax_scheme = col.meta.dict.ordered ? PaxChunk::Scheme::kOpDict
+                                           : PaxChunk::Scheme::kDict;
+      d.tlcs_encoding = TlcsColumnEncoding::kNarrowDict;
+      d.dict_kind = TlcsDictKind::kCompleteNarrow;
+      d.dict_id = col.meta.dict.dict_id;
+      d.dict_gen = col.meta.dict.gen;
+      d.dict_size = col.meta.dict.dict_size;
+      if (col.meta.dict.code_bytes > 0U) {
+        d.width_bits = static_cast<uint8_t>(
+            std::min<uint32_t>(col.meta.dict.code_bytes * 8U, 64U));
+      }
+      break;
+    case TileEncoding::kForBp:
+      d.canonical_repr = CanonicalRepr::kForBitPack;
+      d.pax_scheme = PaxChunk::Scheme::kForBp;
+      d.tlcs_encoding = TlcsColumnEncoding::kBitPackedFor;
+      d.for_base = col.meta.for_bp.base;
+      d.for_step =
+          (col.meta.for_bp.stride > 0ULL &&
+           col.meta.for_bp.stride <=
+               static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+              ? static_cast<int64_t>(col.meta.for_bp.stride)
+              : 1;
+      if (col.meta.for_bp.bit_width > 0U) {
+        d.width_bits = std::min<uint8_t>(col.meta.for_bp.bit_width, 64U);
+      }
+      break;
+    case TileEncoding::kFlat:
+    case TileEncoding::kRowRef:
+      d.canonical_repr = CanonicalRepr::kFlat;
+      d.pax_scheme = PaxChunk::Scheme::kPlain;
+      d.tlcs_encoding = TlcsColumnEncoding::kVarChar;
+      break;
+  }
+  return d;
+}
+
+struct SingleLaneResult {
+  int64_t bits{0};
+  bool is_null{false};
+  StatusCode err_code{StatusCode::kSuccess};
+  bool fatal{false};
+};
+
+// Evaluates a single-root fixed-width LambScalar on one physical/logical lane
+// `row_idx` of `src`, capturing SQL errors without aborting non-fatal lanes.
+[[nodiscard]] SingleLaneResult EvalSingleLaneFixed(
+    const LambScalar& program, const FrameInputSource& src, uint64_t row_idx,
+    std::byte* scratch_mem, LambStageArena* arena_ptr) noexcept {
+  SingleLaneResult res;
+  const BoundScratch bs = BindFrameScratch(program, 1U, scratch_mem);
+  EvalOutcome outcome;
+  if (!EvalFrame(program, src, bs, row_idx, 1U, 1ULL, arena_ptr, outcome)) {
+    res.fatal = true;
+    res.err_code = outcome.abort_code;
+    if (outcome.arena_dirty && arena_ptr != nullptr) arena_ptr->FinishLane();
+    return res;
+  }
+  const uint64_t err =
+      ComputeFrameRootErrors(program, bs.slots, 1ULL, outcome.replay_mask);
+  const uint32_t rid = RootId(program, 0);
+  const Slot& root = bs.slots[rid];
+  if (err != 0ULL) {
+    res.err_code = (outcome.replay_mask & 1ULL) != 0ULL
+                       ? StatusCode::kRuntimeError
+                       : outcome.sql_err_code;
+    res.is_null = true;
+  } else {
+    res.is_null = (root.null_mask & 1ULL) != 0ULL;
+    res.bits = res.is_null ? 0 : root.I64()[0];
+  }
+  if (outcome.arena_dirty && arena_ptr != nullptr) arena_ptr->FinishLane();
+  return res;
+}
+
+struct FrameCodecExec {
+  enum class Mode : uint8_t {
+    kDirect = 0,
+    kDictLut = 1,
+    kUniform = 2,
+    kRle = 3,
+  };
+
+  Mode mode{Mode::kDirect};
+  size_t tile_col_idx{0};
+  uint64_t run_id{0};
+
+  // C4 Dict Functor / Filter LUT (entries 0..dict_size-1 + entry
+  // dict_size=NULL), populated lazily on active references (or eagerly only for
+  // arena-free unfiltered kDict output emission with fallback to lazy on
+  // error).
+  uint32_t dict_size{0};
+  DictFunctorPlan functor_plan{};
+  TileView dict_tile;
+  TileView dict_null_tile;
+  std::array<int64_t, 65> dict_vals{};
+  std::array<StatusCode, 65> dict_errs{};
+  uint64_t dict_eval_bits{0ULL};
+  uint64_t dict_null_bits{0ULL};
+  uint64_t dict_pass_bits{0ULL};
+  uint64_t dict_err_bits{0ULL};
+  bool dict_null_eval{false};
+  bool dict_null_in_null_out{true};
+  bool dict_null_pass{false};
+  bool emit_dict_output{false};
+  bool is_identity{false};
+
+  // C2 Uniform / RLE per-tile cache.
+  bool cache_valid{false};
+  uint32_t cached_run{UINT32_MAX};
+  SingleLaneResult cached{};
+
+  // C6 Sink BufferPin / zero-copy slice forwarding policy.
+  bool copy_slices_before_spill{true};
+  bool forward_input_pins{false};
+};
+
+// Plans C1/C2/C4/C6 codec acceleration for one filter or projection frame.
+// Never speculatively poisons caller arenas or aborts on unreferenced entries.
+[[nodiscard]] Status InitFrameCodecExec(
+    const LambScalar& program, const TileView& input,
+    const TierC0FrameBinding& binding, bool is_filter, bool has_filter_stage,
+    uint32_t row_count, const uint32_t* in_sel, uint32_t lane_cap,
+    std::byte* scratch_mem, FrameCodecExec* out) {
+  *out = FrameCodecExec{};
+  const bool has_pins = !input.Pins().empty();
+  bool any_encoded_or_pinned = false;
+  for (size_t i = 0; i < program.num_inputs; ++i) {
+    const TileColumnView& col = input.Col(binding.input_slots[i]);
+    if (col.encoding != TileEncoding::kFlat ||
+        (has_pins && col.phys_type.kind != PhysTypeKind::kBoxedValue &&
+         LambScalar::SliceInput(col.logical_type))) {
+      any_encoded_or_pinned = true;
+      break;
+    }
+  }
+  if (!any_encoded_or_pinned &&
+      (program.num_inputs > 0U || !program.outputs.empty())) {
+    return Status::kSuccess;
+  }
+
+  std::vector<CodecDesc> codecs;
+  try {
+    codecs.reserve(program.num_inputs);
+    for (size_t i = 0; i < program.num_inputs; ++i) {
+      codecs.push_back(
+          BuildTileCodecDesc(input.Col(binding.input_slots[i]), has_pins));
+    }
+  } catch (const std::bad_alloc&) {
+    return Status(StatusCode::kMemoryLimitExceeded);
+  }
+
+  CodecStagePlan stage_plan;
+  try {
+    stage_plan = PlanCodecStage(program, codecs, /*sink_spills=*/false);
+  } catch (const std::bad_alloc&) {
+    return Status(StatusCode::kMemoryLimitExceeded);
+  }
+
+  // C6: Forward input BufferPins zero-copy iff PlanCodecStage authorized it
+  // (direct pinned TLCS slice kInput passthrough, non-spilling, arena-free).
+  const SinkPinPlan& pin_plan = stage_plan.pin_plan;
+  out->forward_input_pins = !is_filter && pin_plan.requires_buffer_pin &&
+                            !pin_plan.owns_copy_before_spill && has_pins &&
+                            !program.NeedsArena();
+  out->copy_slices_before_spill = !out->forward_input_pins;
+
+  if (!stage_plan.boundary_ok || !IsCodecHoistableProgram(program)) {
+    return Status::kSuccess;
+  }
+  const uint32_t root_id = RootId(program, 0);
+  const ValueType root_type = program.code[root_id].type;
+  if (!LambScalar::FixedWidth(root_type)) {
+    return Status::kSuccess;
+  }
+
+  // Verify C3 codec predicate safety on filter inputs.
+  if (is_filter) {
+    for (const CodecPredPlan& pp : stage_plan.pred_plans) {
+      if (pp.empty_only || pp.requires_exception_patches) {
+        return Status::kSuccess;
+      }
+    }
+  }
+
+  // C4: Single-dictionary LUT for <= 64-entry kDict columns.
+  if (program.num_inputs == 1U) {
+    const size_t col_idx = binding.input_slots[0];
+    const TileColumnView& col = input.Col(col_idx);
+    if (col.encoding == TileEncoding::kDict &&
+        col.phys_type.kind != PhysTypeKind::kBoxedValue &&
+        col.meta.dict.dict_size > 0U && col.meta.dict.dict_size <= 64U &&
+        !stage_plan.dict_functors.empty()) {
+      const DictFunctorPlan& df = stage_plan.dict_functors[0];
+      const bool worth_lut =
+          !stage_plan.remat_recommended || row_count > col.meta.dict.dict_size;
+      if (df.eligible && df.observe_err_on_referenced_only &&
+          (!is_filter || df.u64_bitset_pred) && worth_lut) {
+        const uint32_t dsz = col.meta.dict.dict_size;
+        TileColumnView dict_flat;
+        dict_flat.data = col.meta.dict.values;
+        dict_flat.phys_rows = dsz;
+        dict_flat.logical_type = col.logical_type;
+        dict_flat.phys_type = col.phys_type;
+        dict_flat.encoding = TileEncoding::kFlat;
+        dict_flat.collation = col.collation;
+        dict_flat.precision = col.precision;
+        dict_flat.is_bool = col.is_bool;
+        dict_flat.is_json = col.is_json;
+        dict_flat.is_heterogeneous = col.is_heterogeneous;
+        dict_flat.has_mixed_collation = col.has_mixed_collation;
+        dict_flat.repr = {.alignment = 1U, .tail_padding_bytes = 0U};
+
+        static constexpr uint64_t kConstOneNullWord = 1ULL;
+        TileColumnView null_col;
+        null_col.null_bm = &kConstOneNullWord;
+        null_col.phys_rows = 1U;
+        null_col.null_count = 1U;
+        null_col.logical_type = col.logical_type;
+        null_col.phys_type = col.phys_type;
+        null_col.encoding = TileEncoding::kConst;
+        null_col.collation = col.collation;
+        null_col.const_is_null = true;
+        null_col.repr = {.alignment = alignof(uint64_t),
+                         .tail_padding_bytes = 0U};
+        try {
+          out->dict_tile.SetColumns(dsz, {dict_flat});
+          out->dict_null_tile.SetColumns(1U, {null_col});
+        } catch (const std::bad_alloc&) {
+          return Status(StatusCode::kMemoryLimitExceeded);
+        }
+
+        out->mode = FrameCodecExec::Mode::kDictLut;
+        out->tile_col_idx = col_idx;
+        out->dict_size = dsz;
+        out->functor_plan = df;
+        out->dict_errs.fill(StatusCode::kSuccess);
+        out->is_identity = program.code.size() == 1U &&
+                           program.code[0].kind == LambScalar::Kind::kInput &&
+                           program.code[0].lhs == 0U;
+
+        // Attempt eager pre-eval ONLY for arena-free unfiltered unselected
+        // 1-byte code projections that can emit a compact TileEncoding::kDict
+        // output. Never poison caller arenas; on any non-cancel entry error,
+        // reset and fall back cleanly to row-order lazy kDictLut evaluation.
+        const bool try_emit_dict = !is_filter && !has_filter_stage &&
+                                   in_sel == nullptr && !program.NeedsArena() &&
+                                   col.meta.dict.code_bytes == 1U &&
+                                   row_count > dsz;
+        if (try_emit_dict) {
+          const size_t slot0 = 0U;
+          const FrameInputSource dsrc{
+              .tile = &out->dict_tile,
+              .tile_slots = std::span<const size_t>(&slot0, 1U),
+              .literals = binding.literals,
+              .selection = nullptr,
+          };
+          bool all_clean = true;
+          if (lane_cap >= dsz) {
+            const BoundScratch bs =
+                BindFrameScratch(program, lane_cap, scratch_mem);
+            EvalOutcome outcome;
+            const uint64_t all_m = LowBits(dsz);
+            if (!EvalFrame(program, dsrc, bs, 0U, dsz, all_m,
+                           /*arena=*/nullptr, outcome)) {
+              if (outcome.abort_code == StatusCode::kQueryCanceled) {
+                return Status(StatusCode::kQueryCanceled);
+              }
+              all_clean = false;
+            } else {
+              const uint64_t errs = ComputeFrameRootErrors(
+                  program, bs.slots, all_m, outcome.replay_mask);
+              const Slot& root = bs.slots[root_id];
+              if (errs != 0ULL || (root.null_mask & all_m) != 0ULL) {
+                all_clean = false;
+              } else {
+                for (uint32_t c = 0; c < dsz; ++c) {
+                  out->dict_vals[c] = root.I64()[c];
+                }
+                out->dict_eval_bits = all_m;
+              }
+            }
+          } else {
+            for (uint32_t c = 0; c < dsz; ++c) {
+              const SingleLaneResult r = EvalSingleLaneFixed(
+                  program, dsrc, c, scratch_mem, /*arena_ptr=*/nullptr);
+              if (r.fatal) {
+                if (r.err_code == StatusCode::kQueryCanceled) {
+                  return Status(StatusCode::kQueryCanceled);
+                }
+                all_clean = false;
+                break;
+              }
+              if (r.err_code != StatusCode::kSuccess || r.is_null) {
+                all_clean = false;
+                break;
+              }
+              out->dict_vals[c] = r.bits;
+            }
+            if (all_clean) out->dict_eval_bits = LowBits(dsz);
+          }
+
+          if (all_clean && col.null_count > 0U) {
+            const FrameInputSource nsrc{
+                .tile = &out->dict_null_tile,
+                .tile_slots = std::span<const size_t>(&slot0, 1U),
+                .literals = binding.literals,
+                .selection = nullptr,
+            };
+            const SingleLaneResult nr = EvalSingleLaneFixed(
+                program, nsrc, 0U, scratch_mem, /*arena_ptr=*/nullptr);
+            if (nr.fatal) {
+              if (nr.err_code == StatusCode::kQueryCanceled) {
+                return Status(StatusCode::kQueryCanceled);
+              }
+              all_clean = false;
+            } else if (nr.err_code != StatusCode::kSuccess || !nr.is_null) {
+              all_clean = false;
+            } else {
+              out->dict_null_eval = true;
+              out->dict_null_in_null_out = true;
+            }
+          }
+
+          if (all_clean) {
+            out->emit_dict_output = true;
+          } else {
+            // Reset eager scratch state so EvalCachedFrame observes only
+            // actively referenced entries in exact ascending row order.
+            out->dict_eval_bits = 0ULL;
+            out->dict_null_eval = false;
+            out->dict_null_bits = 0ULL;
+            out->dict_pass_bits = 0ULL;
+            out->dict_err_bits = 0ULL;
+            out->dict_errs.fill(StatusCode::kSuccess);
+          }
+        }
+        return Status::kSuccess;
+      }
+    }
+  }
+
+  // C2: Uniform (kConst / literal) and RLE run-level hoisting from
+  // `stage_plan.hoist` (honoring `observe_err_on_active_only`).
+  const ScopeHoistPlan& hoist = stage_plan.hoist;
+  if (root_id < hoist.scopes.size() &&
+      root_id < hoist.observe_err_on_active_only.size()) {
+    const FreqScope root_sc = hoist.scopes[root_id];
+    const bool lazy_err = hoist.observe_err_on_active_only[root_id] != 0U;
+    const bool is_uniform = root_sc.rank != TemporalRank::kRow &&
+                            root_sc.fiber.kind == IndexFiberKind::kUniform;
+    if (is_uniform && (!stage_plan.remat_recommended || row_count >= 16U)) {
+      out->mode = FrameCodecExec::Mode::kUniform;
+      if (!lazy_err && !has_filter_stage && in_sel == nullptr &&
+          row_count > 0U && !program.NeedsArena()) {
+        const FrameInputSource usrc{
+            .tile = &input,
+            .tile_slots = binding.input_slots,
+            .literals = binding.literals,
+            .selection = nullptr,
+        };
+        const SingleLaneResult r = EvalSingleLaneFixed(
+            program, usrc, 0U, scratch_mem, /*arena_ptr=*/nullptr);
+        if (!r.fatal) {
+          out->cached = r;
+          out->cache_valid = true;
+        } else if (r.err_code == StatusCode::kQueryCanceled) {
+          return Status(StatusCode::kQueryCanceled);
+        }
+      }
+      return Status::kSuccess;
+    }
+    if (root_sc.rank != TemporalRank::kRow &&
+        root_sc.fiber.kind == IndexFiberKind::kRun &&
+        root_sc.fiber.col_id < program.num_inputs) {
+      const size_t col_idx = binding.input_slots[root_sc.fiber.col_id];
+      const TileColumnView& rcol = input.Col(col_idx);
+      if (rcol.encoding == TileEncoding::kRle &&
+          rcol.meta.rle.run_count < row_count) {
+        out->mode = FrameCodecExec::Mode::kRle;
+        out->tile_col_idx = col_idx;
+        out->run_id = rcol.meta.rle.run_id;
+        return Status::kSuccess;
+      }
+    }
+  }
+  return Status::kSuccess;
+}
+
+// Evaluates a C2/C4 cached frame over `active_mask`, writing either filter
+// (`pass_mask_out` + `f_err_out`) or projection (`dst_slot`) outputs.
+[[nodiscard]] Status EvalCachedFrame(
+    const LambScalar& program, const TileView& input,
+    const FrameInputSource& src, FrameCodecExec& exec, uint32_t mt_begin,
+    uint32_t mt_len, uint64_t active_mask, std::byte* scratch_mem,
+    LambStageArena* arena_ptr, bool is_filter, Slot* dst_slot,
+    uint64_t* pass_mask_out, uint64_t* err_mask_out,
+    StatusCode* first_sql_err_out, uint32_t* abort_lane_out) noexcept {
+  uint64_t pass_m = 0ULL;
+  uint64_t err_m = 0ULL;
+  uint64_t null_m = 0ULL;
+  uint32_t earliest_err = kWordLanes;
+  StatusCode earliest_code = StatusCode::kSuccess;
+  int64_t* dst_i64 = dst_slot != nullptr ? dst_slot->I64() : nullptr;
+  const uint32_t* in_sel = src.selection;
+
+  auto record_lane_err = [&](uint32_t l, StatusCode code) noexcept {
+    err_m |= (1ULL << l);
+    null_m |= (1ULL << l);
+    if (l < earliest_err) {
+      earliest_err = l;
+      earliest_code = code;
+    }
+  };
+
+  if (exec.mode == FrameCodecExec::Mode::kDictLut) {
+    const TileColumnView& col = input.Col(exec.tile_col_idx);
+    const uint32_t dsz = exec.dict_size;
+    // Fast dense 1-byte code path once all <= 16 entries are populated and
+    // proven null-free & error-free.
+    if (!is_filter && exec.functor_plan.simd_shuffle_16 &&
+        exec.dict_eval_bits == LowBits(dsz) && col.meta.dict.code_bytes == 1U &&
+        in_sel == nullptr && col.null_bm == nullptr &&
+        exec.dict_err_bits == 0ULL && exec.dict_null_bits == 0ULL &&
+        active_mask == LowBits(mt_len)) {
+      const auto* codes = static_cast<const uint8_t*>(col.data) + mt_begin;
+      for (uint32_t l = 0; l < mt_len; ++l) {
+        assert(codes[l] < dsz);
+        dst_i64[l] = exec.dict_vals[codes[l]];
+      }
+      dst_slot->null_mask = 0ULL;
+      dst_slot->err_mask = 0ULL;
+      *err_mask_out = 0ULL;
+      return Status::kSuccess;
+    }
+
+    const size_t slot0 = 0U;
+    const FrameInputSource dsrc{
+        .tile = &exec.dict_tile,
+        .tile_slots = std::span<const size_t>(&slot0, 1U),
+        .literals = src.literals,
+        .selection = nullptr,
+    };
+    const FrameInputSource nsrc{
+        .tile = &exec.dict_null_tile,
+        .tile_slots = std::span<const size_t>(&slot0, 1U),
+        .literals = src.literals,
+        .selection = nullptr,
+    };
+
+    uint64_t m = active_mask;
+    while (m != 0ULL) {
+      const auto l = static_cast<uint32_t>(std::countr_zero(m));
+      m &= m - 1ULL;
+      const uint32_t pr =
+          in_sel != nullptr ? in_sel[mt_begin + l] : (mt_begin + l);
+      if (pr == kNullRowIndex || col.IsNullPhysical(pr)) {
+        if (!exec.dict_null_eval) {
+          const SingleLaneResult nr =
+              EvalSingleLaneFixed(program, nsrc, 0U, scratch_mem, arena_ptr);
+          if (nr.fatal) {
+            *abort_lane_out = l;
+            return Status(nr.err_code);
+          }
+          exec.dict_errs[dsz] = nr.err_code;
+          exec.dict_vals[dsz] = nr.is_null ? 0 : nr.bits;
+          exec.dict_null_in_null_out = nr.is_null;
+          exec.dict_null_pass = nr.err_code == StatusCode::kSuccess &&
+                                !nr.is_null && nr.bits != 0;
+          exec.dict_null_eval = true;
+        }
+        if (exec.dict_errs[dsz] != StatusCode::kSuccess) {
+          record_lane_err(l, exec.dict_errs[dsz]);
+        } else if (is_filter) {
+          if (exec.dict_null_pass) pass_m |= (1ULL << l);
+        } else if (exec.dict_null_in_null_out) {
+          null_m |= (1ULL << l);
+          dst_i64[l] = 0;
+        } else {
+          dst_i64[l] = exec.dict_vals[dsz];
+        }
+        continue;
+      }
+      const uint32_t code = col.DictCodeAt(pr);
+      assert(code < dsz);
+      if (((exec.dict_eval_bits >> code) & 1ULL) == 0ULL) {
+        const SingleLaneResult r =
+            EvalSingleLaneFixed(program, dsrc, code, scratch_mem, arena_ptr);
+        if (r.fatal) {
+          *abort_lane_out = l;
+          return Status(r.err_code);
+        }
+        exec.dict_errs[code] = r.err_code;
+        if (r.err_code != StatusCode::kSuccess) {
+          exec.dict_err_bits |= (1ULL << code);
+        } else if (r.is_null) {
+          exec.dict_null_bits |= (1ULL << code);
+        } else {
+          exec.dict_vals[code] = r.bits;
+          if (r.bits != 0) exec.dict_pass_bits |= (1ULL << code);
+        }
+        exec.dict_eval_bits |= (1ULL << code);
+      }
+      if (exec.dict_err_bits != 0ULL &&
+          ((exec.dict_err_bits >> code) & 1ULL) != 0ULL) {
+        record_lane_err(l, exec.dict_errs[code]);
+      } else if (is_filter) {
+        if (((exec.dict_pass_bits >> code) & 1ULL) != 0ULL) {
+          pass_m |= (1ULL << l);
+        }
+      } else if (((exec.dict_null_bits >> code) & 1ULL) != 0ULL) {
+        null_m |= (1ULL << l);
+        dst_i64[l] = 0;
+      } else {
+        dst_i64[l] = exec.dict_vals[code];
+      }
+    }
+  } else if (exec.mode == FrameCodecExec::Mode::kUniform) {
+    uint64_t m = active_mask;
+    while (m != 0ULL) {
+      const auto l = static_cast<uint32_t>(std::countr_zero(m));
+      m &= m - 1ULL;
+      const uint32_t pr =
+          in_sel != nullptr ? in_sel[mt_begin + l] : (mt_begin + l);
+      SingleLaneResult r;
+      if (pr == kNullRowIndex) {
+        r = EvalSingleLaneFixed(program, src, mt_begin + l, scratch_mem,
+                                arena_ptr);
+        if (r.fatal) {
+          *abort_lane_out = l;
+          return Status(r.err_code);
+        }
+      } else {
+        if (!exec.cache_valid) {
+          exec.cached = EvalSingleLaneFixed(program, src, mt_begin + l,
+                                            scratch_mem, arena_ptr);
+          if (exec.cached.fatal) {
+            *abort_lane_out = l;
+            return Status(exec.cached.err_code);
+          }
+          exec.cache_valid = true;
+        }
+        r = exec.cached;
+      }
+      if (r.err_code != StatusCode::kSuccess) {
+        record_lane_err(l, r.err_code);
+      } else if (is_filter) {
+        if (!r.is_null && r.bits != 0) pass_m |= (1ULL << l);
+      } else if (r.is_null) {
+        null_m |= (1ULL << l);
+        dst_i64[l] = 0;
+      } else {
+        dst_i64[l] = r.bits;
+      }
+    }
+  } else {
+    // kRle: evaluate once per distinct active RLE run (matching run_id).
+    const TileColumnView& rcol = input.Col(exec.tile_col_idx);
+    uint64_t m = active_mask;
+    while (m != 0ULL) {
+      const auto l = static_cast<uint32_t>(std::countr_zero(m));
+      m &= m - 1ULL;
+      const uint32_t pr =
+          in_sel != nullptr ? in_sel[mt_begin + l] : (mt_begin + l);
+      SingleLaneResult r;
+      if (pr == kNullRowIndex) {
+        r = EvalSingleLaneFixed(program, src, mt_begin + l, scratch_mem,
+                                arena_ptr);
+        if (r.fatal) {
+          *abort_lane_out = l;
+          return Status(r.err_code);
+        }
+      } else {
+        const uint32_t run_idx = rcol.RleRunIndex(pr);
+        if (!exec.cache_valid || exec.cached_run != run_idx ||
+            exec.run_id != rcol.meta.rle.run_id) {
+          exec.cached = EvalSingleLaneFixed(program, src, mt_begin + l,
+                                            scratch_mem, arena_ptr);
+          if (exec.cached.fatal) {
+            *abort_lane_out = l;
+            return Status(exec.cached.err_code);
+          }
+          exec.cache_valid = true;
+          exec.cached_run = run_idx;
+          exec.run_id = rcol.meta.rle.run_id;
+        }
+        r = exec.cached;
+      }
+      if (r.err_code != StatusCode::kSuccess) {
+        record_lane_err(l, r.err_code);
+      } else if (is_filter) {
+        if (!r.is_null && r.bits != 0) pass_m |= (1ULL << l);
+      } else if (r.is_null) {
+        null_m |= (1ULL << l);
+        dst_i64[l] = 0;
+      } else {
+        dst_i64[l] = r.bits;
+      }
+    }
+  }
+
+  if (is_filter) {
+    *pass_mask_out = pass_m;
+  } else if (dst_slot != nullptr) {
+    dst_slot->null_mask = null_m;
+    dst_slot->err_mask = err_m;
+  }
+  *err_mask_out = err_m;
+  if (err_m != 0ULL && first_sql_err_out != nullptr) {
+    *first_sql_err_out = earliest_code;
   }
   return Status::kSuccess;
 }
@@ -3159,13 +3831,17 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
     sel_out = buf;
   }
 
-  std::vector<TileColumnWriter> writers;
+  std::vector<std::optional<TileColumnWriter>> writers;
   std::vector<uint64_t> pending_nw;
   std::vector<uint32_t> null_counts;
+  std::vector<FrameCodecExec> codec_execs;
+  std::vector<int64_t> dict_col_for_out;
   try {
-    writers.reserve(total_outputs);
+    writers.resize(total_outputs);
     pending_nw.assign(total_outputs, 0ULL);
     null_counts.assign(total_outputs, 0U);
+    codec_execs.resize(expected_frames);
+    dict_col_for_out.assign(total_outputs, -1);
   } catch (const std::bad_alloc&) {
     return Status(StatusCode::kMemoryLimitExceeded);
   }
@@ -3174,22 +3850,13 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
   for (const LambScalar* proj : projections) {
     const size_t rc = RootCount(*proj);
     for (size_t r = 0; r < rc; ++r) {
-      const LambScalar::Inst& root_inst = proj->code[RootId(*proj, r)];
-      any_slice_output |= LambScalar::SliceInput(root_inst.type);
-      // kNumeric uses lossless kBoxedValue (preserves mixed scales/BIGNUMERIC).
-      const PhysType pt = PhysType::FromLogical(root_inst.type);
-      TileColumnWriter::Options wopts;
-      wopts.is_bool = LambScalar::Predicate(root_inst);
-      wopts.zero_null_bitmap = false;
-      ASSIGN_OR_RETURN(
-          TileColumnWriter, w,
-          TileColumnWriter::BeginFlat(out_arena, root_inst.type, pt, row_count,
-                                      /*may_have_nulls=*/true, wopts));
-      writers.push_back(std::move(w));
+      any_slice_output |=
+          LambScalar::SliceInput(proj->code[RootId(*proj, r)].type);
     }
   }
 
   uint32_t out_count = 0U;
+  bool any_forward_pins = false;
   if (row_count > 0U) {
     // Avoid copying a later lane's slice into out_arena (which can OOM)
     // before a subsequent projection frame checks an earlier lane for SQL
@@ -3220,11 +3887,57 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
     }
     LambStageArena* arena_ptr = temp_arena.has_value() ? &*temp_arena : nullptr;
     const uint32_t* in_sel = input.SelectionData();
+
+    // C1/C2/C4/C6: plan codec-aware filter/projection execution before
+    // allocating flat output writers (allowing kDict functor outputs to skip
+    // flat row_count*8 buffers).
+    if (filter != nullptr) {
+      RETURN_IF_FAIL(InitFrameCodecExec(*filter, input, frames[0],
+                                        /*is_filter=*/true,
+                                        /*has_filter_stage=*/true, row_count,
+                                        in_sel, lane_cap, scratch_mem,
+                                        &codec_execs[0]));
+    }
+    size_t out_init_idx = 0U;
+    for (size_t i = 0; i < projections.size(); ++i) {
+      const size_t fid = frame_base + i;
+      RETURN_IF_FAIL(InitFrameCodecExec(*projections[i], input, frames[fid],
+                                        /*is_filter=*/false,
+                                        /*has_filter_stage=*/filter != nullptr,
+                                        row_count, in_sel, lane_cap,
+                                        scratch_mem, &codec_execs[fid]));
+      any_forward_pins |= codec_execs[fid].forward_input_pins;
+      const size_t rc = RootCount(*projections[i]);
+      if (codec_execs[fid].emit_dict_output && rc == 1U) {
+        dict_col_for_out[out_init_idx] = static_cast<int64_t>(fid);
+      }
+      out_init_idx += rc;
+    }
+
+    size_t w_idx = 0U;
+    for (const LambScalar* proj : projections) {
+      const size_t rc = RootCount(*proj);
+      for (size_t r = 0; r < rc; ++r, ++w_idx) {
+        if (dict_col_for_out[w_idx] >= 0) continue;
+        const LambScalar::Inst& root_inst = proj->code[RootId(*proj, r)];
+        const PhysType pt = PhysType::FromLogical(root_inst.type);
+        TileColumnWriter::Options wopts;
+        wopts.is_bool = LambScalar::Predicate(root_inst);
+        wopts.zero_null_bitmap = false;
+        ASSIGN_OR_RETURN(TileColumnWriter, w,
+                         TileColumnWriter::BeginFlat(
+                             out_arena, root_inst.type, pt, row_count,
+                             /*may_have_nulls=*/true, wopts));
+        writers[w_idx].emplace(std::move(w));
+      }
+    }
+
     // Gate on >= kWordLanes (64) so tiny OLTP/subquery tiles skip the
     // per-call AnalyzeLambScalar / PlanPredicateClusters overhead.
     const FilterClusterSchedule filter_sched =
         (filter != nullptr && lane_cap > 1U && !any_boxed_input &&
-         row_count >= kWordLanes)
+         row_count >= kWordLanes &&
+         codec_execs[0].mode == FrameCodecExec::Mode::kDirect)
             ? BuildFilterClusterSchedule(*filter)
             : FilterClusterSchedule{};
 
@@ -3253,32 +3966,49 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
                 // kCallTile is a metadata marker paired with kFilter/kProject.
                 break;
               case StageProgram::OpKind::kFilter: {
-                const BoundScratch bs =
-                    BindFrameScratch(*filter, lane_cap, scratch_mem);
                 const FrameInputSource fsrc{
                     .tile = &input,
                     .tile_slots = frames[0].input_slots,
                     .literals = frames[0].literals,
                     .selection = in_sel,
                 };
-                EvalOutcome outcome;
                 uint64_t f_err = 0ULL;
-                if (!EvalFilterFrame(*filter, filter_sched, fsrc, bs, mt_begin,
-                                     mt_len, active_mask, arena_ptr, outcome,
-                                     &pass_mask, &f_err)) {
-                  out->error_row = mt_begin + outcome.abort_lane;
-                  return Status(outcome.abort_code);
+                StatusCode f_err_code = StatusCode::kSuccess;
+                if (codec_execs[0].mode != FrameCodecExec::Mode::kDirect) {
+                  uint32_t abort_lane = 0U;
+                  const Status cs = EvalCachedFrame(
+                      *filter, input, fsrc, codec_execs[0], mt_begin, mt_len,
+                      active_mask, scratch_mem, arena_ptr, /*is_filter=*/true,
+                      nullptr, &pass_mask, &f_err, &f_err_code, &abort_lane);
+                  if (!cs.ok()) {
+                    out->error_row = mt_begin + abort_lane;
+                    return cs;
+                  }
+                } else {
+                  const BoundScratch bs =
+                      BindFrameScratch(*filter, lane_cap, scratch_mem);
+                  EvalOutcome outcome;
+                  if (!EvalFilterFrame(*filter, filter_sched, fsrc, bs,
+                                       mt_begin, mt_len, active_mask, arena_ptr,
+                                       outcome, &pass_mask, &f_err)) {
+                    out->error_row = mt_begin + outcome.abort_lane;
+                    return Status(outcome.abort_code);
+                  }
+                  lane_dirty |= outcome.arena_dirty;
+                  if (f_err != 0ULL) {
+                    const auto fl =
+                        static_cast<uint32_t>(std::countr_zero(f_err));
+                    f_err_code = ((outcome.replay_mask >> fl) & 1ULL) != 0ULL
+                                     ? StatusCode::kRuntimeError
+                                     : outcome.sql_err_code;
+                  }
                 }
-                lane_dirty |= outcome.arena_dirty;
                 if (f_err != 0ULL) {
                   const auto fl =
                       static_cast<uint32_t>(std::countr_zero(f_err));
                   if (fl < first_err_lane) {
                     first_err_lane = fl;
-                    first_err_code =
-                        ((outcome.replay_mask >> fl) & 1ULL) != 0ULL
-                            ? StatusCode::kRuntimeError
-                            : outcome.sql_err_code;
+                    first_err_code = f_err_code;
                   }
                 }
                 // Keep only passing lanes strictly before any observed error so
@@ -3291,48 +4021,97 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
                 const size_t proj_idx = op.scalar_id - frame_base;
                 const LambScalar& proj = *projections[proj_idx];
                 const size_t rc = RootCount(proj);
+                FrameCodecExec& pexec = codec_execs[op.scalar_id];
+                if (pexec.emit_dict_output) {
+                  // Proven error-free across all dict entries + NULL; emitted
+                  // as a compact TileEncoding::kDict column after commit.
+                  out_col_cursor += rc;
+                  break;
+                }
                 if (active_mask != 0ULL) {
-                  const BoundScratch bs =
-                      BindFrameScratch(proj, lane_cap, scratch_mem);
                   const FrameInputSource psrc{
                       .tile = &input,
                       .tile_slots = frames[op.scalar_id].input_slots,
                       .literals = frames[op.scalar_id].literals,
                       .selection = in_sel,
                   };
-                  EvalOutcome outcome;
-                  if (!EvalFrame(proj, psrc, bs, mt_begin, mt_len, active_mask,
-                                 arena_ptr, outcome)) {
-                    out->error_row = mt_begin + outcome.abort_lane;
-                    return Status(outcome.abort_code);
-                  }
-                  lane_dirty |= outcome.arena_dirty;
-                  const uint64_t p_err = ComputeFrameRootErrors(
-                      proj, bs.slots, active_mask, outcome.replay_mask);
-                  if (p_err != 0ULL) {
-                    const auto pl =
-                        static_cast<uint32_t>(std::countr_zero(p_err));
-                    if (pl < first_err_lane) {
-                      first_err_lane = pl;
-                      first_err_code =
-                          ((outcome.replay_mask >> pl) & 1ULL) != 0ULL
-                              ? StatusCode::kRuntimeError
-                              : outcome.sql_err_code;
+                  uint64_t p_err = 0ULL;
+                  StatusCode p_err_code = StatusCode::kSuccess;
+                  if (pexec.mode != FrameCodecExec::Mode::kDirect) {
+                    alignas(64) int64_t cached_i64[kWordLanes];
+                    Slot cached_slot;
+                    cached_slot.data = cached_i64;
+                    uint32_t abort_lane = 0U;
+                    const Status cs = EvalCachedFrame(
+                        proj, input, psrc, pexec, mt_begin, mt_len, active_mask,
+                        scratch_mem, arena_ptr, /*is_filter=*/false,
+                        &cached_slot, nullptr, &p_err, &p_err_code,
+                        &abort_lane);
+                    if (!cs.ok()) {
+                      out->error_row = mt_begin + abort_lane;
+                      return cs;
                     }
-                    active_mask &= LowBits(first_err_lane);
-                  }
-                  if (first_err_lane == kWordLanes) {
-                    for (size_t r = 0; r < rc; ++r) {
-                      const uint32_t rid = RootId(proj, r);
-                      const size_t col_idx = out_col_cursor + r;
+                    if (p_err != 0ULL) {
+                      const auto pl =
+                          static_cast<uint32_t>(std::countr_zero(p_err));
+                      if (pl < first_err_lane) {
+                        first_err_lane = pl;
+                        first_err_code = p_err_code;
+                      }
+                      active_mask &= LowBits(first_err_lane);
+                    }
+                    if (first_err_lane == kWordLanes) {
                       uint32_t fail_lane = 0U;
                       const Status st = StoreRootToTileWriter(
-                          bs.slots[rid], proj.code[rid].type, pass_mask, mt_len,
-                          out_count, writers[col_idx], pending_nw[col_idx],
-                          null_counts[col_idx], out_arena, &fail_lane);
+                          cached_slot, proj.code[RootId(proj, 0)].type,
+                          pass_mask, mt_len, out_count,
+                          *writers[out_col_cursor], pending_nw[out_col_cursor],
+                          null_counts[out_col_cursor], out_arena, &fail_lane,
+                          pexec.copy_slices_before_spill);
                       if (!st.ok()) {
                         out->error_row = mt_begin + fail_lane;
                         return st;
+                      }
+                    }
+                  } else {
+                    const BoundScratch bs =
+                        BindFrameScratch(proj, lane_cap, scratch_mem);
+                    EvalOutcome outcome;
+                    if (!EvalFrame(proj, psrc, bs, mt_begin, mt_len,
+                                   active_mask, arena_ptr, outcome)) {
+                      out->error_row = mt_begin + outcome.abort_lane;
+                      return Status(outcome.abort_code);
+                    }
+                    lane_dirty |= outcome.arena_dirty;
+                    p_err = ComputeFrameRootErrors(proj, bs.slots, active_mask,
+                                                   outcome.replay_mask);
+                    if (p_err != 0ULL) {
+                      const auto pl =
+                          static_cast<uint32_t>(std::countr_zero(p_err));
+                      if (pl < first_err_lane) {
+                        first_err_lane = pl;
+                        first_err_code =
+                            ((outcome.replay_mask >> pl) & 1ULL) != 0ULL
+                                ? StatusCode::kRuntimeError
+                                : outcome.sql_err_code;
+                      }
+                      active_mask &= LowBits(first_err_lane);
+                    }
+                    if (first_err_lane == kWordLanes) {
+                      for (size_t r = 0; r < rc; ++r) {
+                        const uint32_t rid = RootId(proj, r);
+                        const size_t col_idx = out_col_cursor + r;
+                        uint32_t fail_lane = 0U;
+                        const Status st = StoreRootToTileWriter(
+                            bs.slots[rid], proj.code[rid].type, pass_mask,
+                            mt_len, out_count, *writers[col_idx],
+                            pending_nw[col_idx], null_counts[col_idx],
+                            out_arena, &fail_lane,
+                            pexec.copy_slices_before_spill);
+                        if (!st.ok()) {
+                          out->error_row = mt_begin + fail_lane;
+                          return st;
+                        }
                       }
                     }
                   }
@@ -3368,13 +4147,32 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
       }
       tile_begin = tile_end;
     }
+  } else {
+    size_t w_idx = 0U;
+    for (const LambScalar* proj : projections) {
+      const size_t rc = RootCount(*proj);
+      for (size_t r = 0; r < rc; ++r, ++w_idx) {
+        const LambScalar::Inst& root_inst = proj->code[RootId(*proj, r)];
+        const PhysType pt = PhysType::FromLogical(root_inst.type);
+        TileColumnWriter::Options wopts;
+        wopts.is_bool = LambScalar::Predicate(root_inst);
+        wopts.zero_null_bitmap = false;
+        ASSIGN_OR_RETURN(
+            TileColumnWriter, w,
+            TileColumnWriter::BeginFlat(out_arena, root_inst.type, pt, 0U,
+                                        /*may_have_nulls=*/true, wopts));
+        writers[w_idx].emplace(std::move(w));
+      }
+    }
   }
 
   if ((out_count & 63U) != 0U) {
     const size_t wi = out_count >> 6U;
     const uint64_t tail = LowBits(out_count & 63U);
     for (size_t k = 0; k < total_outputs; ++k) {
-      writers[k].NullBitmap()[wi] = pending_nw[k] & tail;
+      if (writers[k].has_value()) {
+        writers[k]->NullBitmap()[wi] = pending_nw[k] & tail;
+      }
     }
   }
 
@@ -3382,9 +4180,71 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
   try {
     cols.reserve(total_outputs);
     for (size_t k = 0; k < total_outputs; ++k) {
-      cols.push_back(writers[k].Commit(out_count, null_counts[k]));
+      if (dict_col_for_out[k] >= 0) {
+        const auto fid = static_cast<size_t>(dict_col_for_out[k]);
+        const FrameCodecExec& pexec = codec_execs[fid];
+        const LambScalar& proj = *projections[fid - frame_base];
+        const LambScalar::Inst& root_inst = proj.code[RootId(proj, 0)];
+        const TileColumnView& in_col = input.Col(pexec.tile_col_idx);
+        const uint32_t dsz = pexec.dict_size;
+        ASSIGN_OR_RETURN(int64_t*, dict_vals_dst,
+                         out_arena.AllocTypedPadded<int64_t>(dsz, false));
+        std::memcpy(dict_vals_dst, pexec.dict_vals.data(),
+                    static_cast<size_t>(dsz) * sizeof(int64_t));
+        ASSIGN_OR_RETURN(uint8_t*, codes_dst,
+                         out_arena.AllocTypedPadded<uint8_t>(out_count, false));
+        std::memcpy(codes_dst, in_col.data, out_count);
+        const uint64_t* out_null_bm = nullptr;
+        if (in_col.null_count > 0U && in_col.null_bm != nullptr) {
+          ASSIGN_OR_RETURN(uint64_t*, nbm,
+                           out_arena.AllocNullBitmap(out_count, false));
+          const size_t nwords = TileNullWords(out_count);
+          std::memcpy(nbm, in_col.null_bm, nwords * sizeof(uint64_t));
+          if ((out_count & 63U) != 0U) {
+            nbm[nwords - 1U] &= LowBits(out_count & 63U);
+          }
+          for (uint32_t r = 0; r < out_count; ++r) {
+            if (in_col.IsNullPhysical(r)) codes_dst[r] = 0U;
+          }
+          out_null_bm = nbm;
+        }
+        const DictFunctorPlan& df = pexec.functor_plan;
+        const bool reuse_id = pexec.is_identity && !df.invalidates_uniqueness &&
+                              in_col.meta.dict.dict_id != 0ULL &&
+                              in_col.meta.dict.gen != 0ULL;
+        TileColumnView dcol;
+        dcol.data = codes_dst;
+        dcol.null_bm = out_null_bm;
+        dcol.phys_rows = out_count;
+        dcol.null_count = in_col.null_count;
+        dcol.logical_type = root_inst.type;
+        dcol.phys_type = PhysType::FromLogical(root_inst.type);
+        dcol.encoding = TileEncoding::kDict;
+        dcol.is_bool = LambScalar::Predicate(root_inst);
+        dcol.repr = {.alignment = kTileAlignBytes,
+                     .tail_padding_bytes = kTileTailPadBytes,
+                     .slice_zero_padded = true};
+        dcol.meta.dict = TileDictMeta{
+            .values = dict_vals_dst,
+            .dict_size = dsz,
+            .code_bytes = 1U,
+            .ordered = in_col.meta.dict.ordered && !df.invalidates_order &&
+                       !df.invalidates_uniqueness &&
+                       df.monotonicity == Monotonicity::kAsc,
+            .dict_id = reuse_id ? in_col.meta.dict.dict_id : NextTileDictId(),
+            .gen = reuse_id ? in_col.meta.dict.gen : 1ULL,
+        };
+        cols.push_back(dcol);
+      } else {
+        cols.push_back(writers[k]->Commit(out_count, null_counts[k]));
+      }
     }
     out->tile.SetColumns(out_count, std::move(cols));
+    if (any_forward_pins) {
+      for (const BufferPin& pin : input.Pins()) {
+        out->tile.AddPin(pin);
+      }
+    }
   } catch (const std::bad_alloc&) {
     out->tile.Reset();
     return Status(StatusCode::kMemoryLimitExceeded);

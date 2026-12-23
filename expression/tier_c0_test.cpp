@@ -2567,5 +2567,355 @@ TEST(TierC0Test, FastLanesForBpTileFilterAndProjection) {
   }
 }
 
+TEST(TierC0Test, CodecStageDictLutOrderPreservationAndLazyErrorObservation) {
+  constexpr uint32_t kRows = 96;
+  TileArena in_arena;
+
+  // Ordered 4-entry kDict INT64 column; entry 0 == 0 is UNREFERENCED in `codes`
+  // so `100 % col` must NOT error unless an active row references code 0.
+  ASSIGN_OR_ASSERT_FAIL(int64_t*, dvals,
+                        in_arena.AllocTypedPadded<int64_t>(4U));
+  dvals[0] = 0;
+  dvals[1] = 2;
+  dvals[2] = 5;
+  dvals[3] = 10;
+  ASSIGN_OR_ASSERT_FAIL(uint8_t*, codes,
+                        in_arena.AllocTypedPadded<uint8_t>(kRows));
+  for (uint32_t r = 0; r < kRows; ++r) {
+    codes[r] = static_cast<uint8_t>(1U + (r % 3U));
+  }
+  ASSIGN_OR_ASSERT_FAIL(uint64_t*, nbm, in_arena.AllocNullBitmap(kRows, true));
+  nbm[0] = (uint64_t{1} << 4) | (uint64_t{1} << 29);
+  codes[4] = 0U;
+  codes[29] = 0U;
+
+  TileColumnView c_dict;
+  c_dict.data = codes;
+  c_dict.null_bm = nbm;
+  c_dict.phys_rows = kRows;
+  c_dict.null_count = 2U;
+  c_dict.logical_type = VT::kInt64;
+  c_dict.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+  c_dict.encoding = TileEncoding::kDict;
+  c_dict.repr = {.alignment = kTileAlignBytes,
+                 .tail_padding_bytes = kTileTailPadBytes};
+  c_dict.meta.dict = TileDictMeta{
+      .values = dvals,
+      .dict_size = 4U,
+      .code_bytes = 1U,
+      .ordered = true,
+      .dict_id = 77ULL,
+      .gen = 3ULL,
+  };
+
+  // Ordered kRle column with 3 runs (run 0 == 0, run 1 == 3, run 2 == 7).
+  ASSIGN_OR_ASSERT_FAIL(int64_t*, rvals,
+                        in_arena.AllocTypedPadded<int64_t>(3U));
+  rvals[0] = 0;
+  rvals[1] = 3;
+  rvals[2] = 7;
+  ASSIGN_OR_ASSERT_FAIL(uint32_t*, rends,
+                        in_arena.AllocTypedPadded<uint32_t>(3U));
+  rends[0] = 32U;
+  rends[1] = 64U;
+  rends[2] = kRows;
+  TileColumnView c_rle;
+  c_rle.data = rvals;
+  c_rle.phys_rows = kRows;
+  c_rle.logical_type = VT::kInt64;
+  c_rle.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+  c_rle.encoding = TileEncoding::kRle;
+  c_rle.repr = {.alignment = kTileAlignBytes,
+                .tail_padding_bytes = kTileTailPadBytes};
+  c_rle.meta.rle = {.run_ends = rends, .run_count = 3U, .run_id = 42ULL};
+
+  // kConst column equal to 10.
+  ASSIGN_OR_ASSERT_FAIL(int64_t*, cval, in_arena.AllocTypedPadded<int64_t>(1U));
+  cval[0] = 10;
+  TileColumnView c_const;
+  c_const.data = cval;
+  c_const.phys_rows = kRows;
+  c_const.logical_type = VT::kInt64;
+  c_const.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+  c_const.encoding = TileEncoding::kConst;
+  c_const.repr = {.alignment = kTileAlignBytes,
+                  .tail_padding_bytes = kTileTailPadBytes};
+
+  TileView input;
+  input.SetColumns(kRows, {c_dict, c_rle, c_const});
+  ASSERT_TRUE(input.Valid());
+
+  // 1. Unfiltered projections over kDict:
+  //    - DATE_FROM_UNIX_DATE(c_dict): injective + kAsc -> emits ordered kDict!
+  //    - identity(c_dict): injective + kAsc -> emits ordered kDict!
+  //    - -c_dict: non-order-preserving -> emits unordered kDict!
+  //    - c_const * 3: C2 uniform hoist!
+  const LambScalar p_id{{{Kind::kInput, 0, 0, {}, VT::kInt64}}};
+  const LambScalar p_neg{{{Kind::kInput, 0, 0, {}, VT::kInt64},
+                          {Kind::kUnary, 0, 0, {}, VT::kInt64, UO::kMinus}}};
+  const LambScalar p_const{{{Kind::kInput, 0},
+                            {Kind::kImm, 0},
+                            {Kind::kBinary, 0, 1, BO::kMultiply}},
+                           {},
+                           {},
+                           {},
+                           {3}};
+  const LambScalar* projs1[] = {&p_id, &p_neg, &p_const};
+  const size_t s0[] = {0};
+  const size_t s2[] = {2};
+  const TierC0FrameBinding f1[] = {{s0, nullptr}, {s0, nullptr}, {s2, nullptr}};
+  const StageProgram st1 = StageProgram::Build(nullptr, projs1);
+
+  TileArena out_arena1;
+  TierC0Result res1;
+  ASSERT_TRUE(
+      ExecuteStageTierC0(st1, nullptr, projs1, input, f1, out_arena1, &res1)
+          .ok());
+
+  ExpectL22Tile(res1.tile);
+  ASSERT_EQ(res1.tile.Size(), kRows);
+  EXPECT_EQ(res1.tile.Col(0).encoding, TileEncoding::kDict);
+  EXPECT_TRUE(res1.tile.Col(0).meta.dict.ordered);
+  EXPECT_EQ(res1.tile.Col(0).meta.dict.dict_id, 77ULL);
+  EXPECT_EQ(res1.tile.Col(1).encoding, TileEncoding::kDict);
+  EXPECT_FALSE(res1.tile.Col(1).meta.dict.ordered);
+  EXPECT_NE(res1.tile.Col(1).meta.dict.dict_id, 77ULL);
+  for (uint32_t r = 0; r < kRows; ++r) {
+    if (r == 4U || r == 29U) {
+      EXPECT_TRUE(res1.tile.IsNull(0, r));
+      EXPECT_TRUE(res1.tile.IsNull(1, r));
+    } else {
+      const int64_t v = dvals[codes[r]];
+      EXPECT_EQ(res1.tile.ValueAt(0, r).AsInt64(), v);
+      EXPECT_EQ(res1.tile.ValueAt(1, r).AsInt64(), -v);
+    }
+    EXPECT_EQ(res1.tile.ValueAt(2, r).AsInt64(), 30);
+  }
+
+  // 2. C4 dict filter LUT with unreferenced failing entry (code 0 == 0):
+  //    `(100 % c_dict) >= 0` succeeds when code 0 is unreferenced, and reports
+  //    exact `error_row` when an active non-NULL row references code 0.
+  const LambScalar flt_mod{{{Kind::kImm, 0},
+                            {Kind::kInput, 0},
+                            {Kind::kBinary, 0, 1, BO::kModulo},
+                            {Kind::kImm, 1},
+                            {Kind::kBinary, 2, 3, BO::kGreaterThanEquals}},
+                           {},
+                           {},
+                           {},
+                           {100, 0}};
+  const StageProgram st_flt = StageProgram::Build(&flt_mod, {});
+  const TierC0FrameBinding f_flt[] = {{s0, nullptr}};
+  TileArena out_arena2;
+  TierC0Result res2;
+  ASSERT_TRUE(
+      ExecuteStageTierC0(st_flt, &flt_mod, {}, input, f_flt, out_arena2, &res2)
+          .ok());
+  EXPECT_EQ(res2.selected_count, kRows - 2U);
+
+  // Now reference code 0 on active row 17 -> must fail with exact error_row=17.
+  codes[17] = 0U;
+  TileArena out_arena3;
+  TierC0Result res3;
+  EXPECT_FALSE(
+      ExecuteStageTierC0(st_flt, &flt_mod, {}, input, f_flt, out_arena3, &res3)
+          .ok());
+  EXPECT_EQ(res3.error_row, 17U);
+  codes[17] = 2U;
+
+  // 3. C2 RLE run-level hoisting with selection (including kNullRowIndex) that
+  //    skips run 0 (value 0), so `100 % c_rle` must NOT error on skipped run 0!
+  const size_t s1[] = {1};
+  const LambScalar p_rle_mod{
+      {{Kind::kImm, 0}, {Kind::kInput, 0}, {Kind::kBinary, 0, 1, BO::kModulo}},
+      {},
+      {},
+      {},
+      {100}};
+  const LambScalar* projs_rle[] = {&p_rle_mod};
+  const TierC0FrameBinding f_rle[] = {{s1, nullptr}};
+  const StageProgram st_rle = StageProgram::Build(nullptr, projs_rle);
+  const uint32_t sel_skip_run0[] = {32U, kNullRowIndex, 40U, 64U, 95U};
+  input.SetSelection(sel_skip_run0, 5U);
+
+  TileArena out_arena4;
+  TierC0Result res4;
+  ASSERT_TRUE(ExecuteStageTierC0(st_rle, nullptr, projs_rle, input, f_rle,
+                                 out_arena4, &res4)
+                  .ok());
+
+  ExpectL22Tile(res4.tile);
+  ASSERT_EQ(res4.tile.Size(), 5U);
+  EXPECT_EQ(res4.tile.ValueAt(0, 0).AsInt64(), 100 % 3);
+  EXPECT_TRUE(res4.tile.IsNull(0, 1));
+  EXPECT_EQ(res4.tile.ValueAt(0, 2).AsInt64(), 100 % 3);
+  EXPECT_EQ(res4.tile.ValueAt(0, 3).AsInt64(), 100 % 7);
+  EXPECT_EQ(res4.tile.ValueAt(0, 4).AsInt64(), 100 % 7);
+
+  // 4. B4 regression: untracked dict (dict_id != 0, gen == 0) must NOT be
+  //    promoted into (dict_id, 1); identity projection must mint a fresh
+  //    dict_id with gen == 1.
+  {
+    TileColumnView c_untracked = c_dict;
+    c_untracked.meta.dict.dict_id = 77ULL;
+    c_untracked.meta.dict.gen = 0ULL;
+    TileView in_untracked;
+    in_untracked.SetColumns(kRows, {c_untracked});
+    ASSERT_TRUE(in_untracked.Valid());
+    const LambScalar* id_projs[] = {&p_id};
+    const TierC0FrameBinding f_id[] = {{s0, nullptr}};
+    const StageProgram st_id = StageProgram::Build(nullptr, id_projs);
+    TileArena out_arena_u;
+    TierC0Result res_u;
+
+    ASSERT_TRUE(ExecuteStageTierC0(st_id, nullptr, id_projs, in_untracked, f_id,
+                                   out_arena_u, &res_u)
+                    .ok());
+
+    ExpectL22Tile(res_u.tile);
+    EXPECT_EQ(res_u.tile.Col(0).encoding, TileEncoding::kDict);
+    EXPECT_NE(res_u.tile.Col(0).meta.dict.dict_id, 0ULL);
+    EXPECT_NE(res_u.tile.Col(0).meta.dict.dict_id, 77ULL);
+    EXPECT_EQ(res_u.tile.Col(0).meta.dict.gen, 1ULL);
+  }
+
+  // 5. B3 regression: unreferenced fatal/kCorrupt kDict entry must NEVER abort
+  //    ExecuteStageTierC0 speculatively; referencing it on active row 13 must
+  //    report kCorrupt with exact error_row == 13.
+  {
+    // CASE WHEN col == 0 THEN LENGTH($bad_frame_slot_str) ELSE col END
+    // (HasFatal == false because LENGTH only reads view; literals[0] = -1
+    // triggers kCorrupt when evaluated on entry 0).
+    LambScalar p_corrupt_arm;
+    p_corrupt_arm.code = {
+        {Kind::kInput, 0},
+        {Kind::kImm, 0},
+        {Kind::kBinary, 0, 1, BO::kEquals},
+        LambScalar::Inst::MakeMask(LambScalar::MaskOp::kIsTrue, 2),
+        {Kind::kFrameSlot, 0, 0, {}, VT::kVarChar},
+        {Kind::kCallBuiltin,
+         4,
+         0,
+         {},
+         VT::kInt64,
+         {},
+         ScalarFunctionId::kLength,
+         1},
+        {Kind::kSelect, 2, 0},
+    };
+    p_corrupt_arm.masks = {0, 0, 0, 0, 4, 4, 0};
+    p_corrupt_arm.extra_operands = {5, 0};
+    p_corrupt_arm.imm_words = {0};
+    p_corrupt_arm.SyncSlotCounts();
+    ASSERT_TRUE(p_corrupt_arm.Valid());
+
+    const int64_t bad_lits[] = {-1};
+    const LambScalar* projs_b3[] = {&p_corrupt_arm};
+    const TierC0FrameBinding f_b3[] = {{s0, bad_lits}};
+    const StageProgram st_b3 = StageProgram::Build(nullptr, projs_b3);
+    TileView in_b3;
+    in_b3.SetColumns(kRows, {c_dict});
+    ASSERT_TRUE(in_b3.Valid());
+    TileArena out_arena_b3;
+    TierC0Result res_b3;
+
+    ASSERT_TRUE(ExecuteStageTierC0(st_b3, nullptr, projs_b3, in_b3, f_b3,
+                                   out_arena_b3, &res_b3)
+                    .ok());
+
+    ExpectL22Tile(res_b3.tile);
+    for (uint32_t r = 0; r < kRows; ++r) {
+      if (r == 4U || r == 29U) {
+        EXPECT_TRUE(res_b3.tile.IsNull(0, r));
+      } else {
+        EXPECT_EQ(res_b3.tile.ValueAt(0, r).AsInt64(), dvals[codes[r]]);
+      }
+    }
+
+    // Now reference code 0 on active row 13 -> must fail with kCorrupt @ 13.
+    codes[13] = 0U;
+    TileArena out_arena_b3_err;
+    TierC0Result res_b3_err;
+    const Status st = ExecuteStageTierC0(st_b3, nullptr, projs_b3, in_b3, f_b3,
+                                         out_arena_b3_err, &res_b3_err);
+    EXPECT_EQ(st.GetCode(), StatusCode::kCorrupt);
+    EXPECT_EQ(res_b3_err.error_row, 13U);
+    codes[13] = 2U;
+  }
+
+  // 6. B2/C6 regression: direct pinned kInput slice passthrough forwards
+  //    BufferPins zero-copy (surviving input destruction), whereas arena-backed
+  //    slice outputs copy into out_arena without forwarding input pins.
+  {
+    const std::string long_a = "pinned_long_slice_payload_alpha_0123456789";
+    const std::string long_b = "pinned_long_slice_payload_beta__9876543210";
+    const char* ptr_a = nullptr;
+    TileArena out_arena_fwd;
+    TierC0Result res_fwd;
+    TileArena out_arena_copy;
+    TierC0Result res_copy;
+
+    {
+      TileArena src_arena;
+      ASSIGN_OR_ASSERT_FAIL(
+          TileColumnWriter, sw,
+          TileColumnWriter::BeginFlat(src_arena, VT::kVarChar,
+                                      PhysType{.kind = PhysTypeKind::kSlice16},
+                                      2U, /*may_have_nulls=*/false));
+      ASSIGN_OR_ASSERT_FAIL(StringSlice, sa, src_arena.StoreSlice(long_a));
+      ASSIGN_OR_ASSERT_FAIL(StringSlice, sb, src_arena.StoreSlice(long_b));
+      sw.DataAs<StringSlice>()[0] = sa;
+      sw.DataAs<StringSlice>()[1] = sb;
+      ptr_a = sa.Data();
+
+      TileView pinned_in;
+      pinned_in.SetColumns(2U, {sw.Commit(2U, 0U)});
+      ASSIGN_OR_ASSERT_FAIL(BufferPin, src_pin, src_arena.FreezeToPin());
+      pinned_in.AddPin(std::move(src_pin));
+      ASSERT_TRUE(pinned_in.Valid());
+      ASSERT_EQ(pinned_in.Pins().size(), 1U);
+
+      const LambScalar p_str_id{{{Kind::kInput, 0, 0, {}, VT::kVarChar}}};
+      const LambScalar* fwd_projs[] = {&p_str_id};
+      const TierC0FrameBinding f_s0[] = {{s0, nullptr}};
+      const StageProgram st_fwd = StageProgram::Build(nullptr, fwd_projs);
+      ASSERT_TRUE(ExecuteStageTierC0(st_fwd, nullptr, fwd_projs, pinned_in,
+                                     f_s0, out_arena_fwd, &res_fwd)
+                      .ok());
+
+      const LambScalar p_str_upper{{{Kind::kInput, 0, 0, {}, VT::kVarChar},
+                                    {Kind::kCallBuiltin,
+                                     0,
+                                     0,
+                                     {},
+                                     VT::kVarChar,
+                                     {},
+                                     ScalarFunctionId::kUpper,
+                                     1}}};
+      const LambScalar* copy_projs[] = {&p_str_upper};
+      const StageProgram st_copy = StageProgram::Build(nullptr, copy_projs);
+      ASSERT_TRUE(ExecuteStageTierC0(st_copy, nullptr, copy_projs, pinned_in,
+                                     f_s0, out_arena_copy, &res_copy)
+                      .ok());
+    }  // `pinned_in` and `src_arena` are now destroyed.
+
+    ExpectL22Tile(res_fwd.tile);
+    EXPECT_EQ(res_fwd.tile.Pins().size(), 1U);
+    const auto* fwd_slices =
+        static_cast<const StringSlice*>(res_fwd.tile.Col(0).data);
+    EXPECT_EQ(fwd_slices[0].Data(), ptr_a);
+    EXPECT_EQ(fwd_slices[0].View(), long_a);
+    EXPECT_EQ(fwd_slices[1].View(), long_b);
+
+    ExpectL22Tile(res_copy.tile);
+    EXPECT_TRUE(res_copy.tile.Pins().empty());
+    const auto* copy_slices =
+        static_cast<const StringSlice*>(res_copy.tile.Col(0).data);
+    EXPECT_NE(copy_slices[0].Data(), ptr_a);
+    EXPECT_EQ(copy_slices[0].View(),
+              "PINNED_LONG_SLICE_PAYLOAD_ALPHA_0123456789");
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -521,8 +521,6 @@ struct ScopeHoistPlan {
   std::vector<FreqScope> scopes;
   std::vector<uint8_t> observe_err_on_active_only;
 };
-[[nodiscard]] ScopeHoistPlan PlanScopeHoist(
-    const LambScalar& program, std::span<const CodecDesc> input_codecs);
 
 // C3: predicate pushdown eligibility across canonical/encoded columns.
 struct CodecPredPlan {
@@ -546,10 +544,6 @@ struct DictFunctorPlan {
   Monotonicity monotonicity{Monotonicity::kNone};
   bool observe_err_on_referenced_only{true};
 };
-[[nodiscard]] DictFunctorPlan PlanDictFunctorLut(
-    const CodecDesc& desc, bool injective,
-    Monotonicity monotonicity = Monotonicity::kNone,
-    bool has_exception_handler = false) noexcept;
 
 // C5: aggregate pushdown eligibility (AllVisible + pred_holds_all strictly
 // required; ALP/DOUBLE never authorize integer-sum substitution).
@@ -569,16 +563,11 @@ struct CodecAggPlan {
     size_t state_bytes = 16, size_t l2_budget_bytes = size_t{256} << 10,
     size_t grant_bytes = 0) noexcept;
 
-// C6: late-materialize / BufferPin requirements for borrowed slices/dicts.
+// C6: BufferPin / zero-copy slice forwarding policy for borrowed TLCS buffers.
 struct SinkPinPlan {
   bool requires_buffer_pin{false};
   bool owns_copy_before_spill{false};
-  bool coalesce_gather{false};
-  uint32_t late_mask_id{LambScalar::kRootMask};
 };
-[[nodiscard]] SinkPinPlan PlanSinkGcmLateAndPin(
-    const LambScalar& program, std::span<const CodecDesc> input_codecs,
-    bool consecutive_gathers = false);
 
 // C7: dict-code join / remap selection.
 enum class DictJoinStrategy : uint8_t {
@@ -616,7 +605,7 @@ struct CodecStagePlan {
 };
 [[nodiscard]] CodecStagePlan PlanCodecStage(
     const LambScalar& program, std::span<const CodecDesc> input_codecs,
-    bool consecutive_gathers = false);
+    bool sink_spills = false);
 
 }  // namespace tinylamb
 

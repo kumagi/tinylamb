@@ -25,6 +25,7 @@
 #include "expression/exact_sum.hpp"
 #include "expression/function_registry.hpp"
 #include "expression/ir_editor.hpp"
+#include "expression/op_traits.hpp"
 #include "type/date.hpp"
 
 namespace tinylamb {
@@ -4059,8 +4060,10 @@ bool CodecBoundaryValid(const CodecDesc& desc) noexcept {
   return true;
 }
 
-ScopeHoistPlan PlanScopeHoist(const LambScalar& program,
-                              std::span<const CodecDesc> input_codecs) {
+namespace {
+
+[[nodiscard]] ScopeHoistPlan PlanScopeHoistImpl(
+    const LambScalar& program, std::span<const CodecDesc> input_codecs) {
   ScopeHoistPlan plan;
   if (!program.Valid()) return plan;
   const size_t n = program.code.size();
@@ -4135,6 +4138,8 @@ ScopeHoistPlan PlanScopeHoist(const LambScalar& program,
   return plan;
 }
 
+}  // namespace
+
 CodecPredPlan CanPushCodecPredicate(const CodecDesc& desc,
                                     uint8_t required_collation,
                                     bool is_empty_check,
@@ -4179,9 +4184,10 @@ CodecPredPlan CanPushCodecPredicate(const CodecDesc& desc,
   return out;
 }
 
-DictFunctorPlan PlanDictFunctorLut(const CodecDesc& desc, bool injective,
-                                   Monotonicity monotonicity,
-                                   bool has_exception_handler) noexcept {
+namespace {
+
+[[nodiscard]] DictFunctorPlan PlanDictFunctorLutImpl(
+    const CodecDesc& desc, bool injective, Monotonicity monotonicity) noexcept {
   DictFunctorPlan out;
   if (!CodecBoundaryValid(desc)) return out;
   const bool is_dict =
@@ -4190,8 +4196,7 @@ DictFunctorPlan PlanDictFunctorLut(const CodecDesc& desc, bool injective,
        (desc.tlcs_encoding == TlcsColumnEncoding::kNarrowDict ||
         desc.tlcs_encoding == TlcsColumnEncoding::kVarCharFrontDict));
   if (!is_dict || desc.dict_size == 0 || desc.dict_size > 64) return out;
-  if (desc.dict_kind == TlcsDictKind::kPartialFrozen &&
-      !has_exception_handler) {
+  if (desc.dict_kind == TlcsDictKind::kPartialFrozen) {
     return out;
   }
   out.eligible = true;
@@ -4203,6 +4208,8 @@ DictFunctorPlan PlanDictFunctorLut(const CodecDesc& desc, bool injective,
   out.observe_err_on_referenced_only = true;
   return out;
 }
+
+}  // namespace
 
 CodecAggPlan CanPushCodecAggregate(const CodecDesc& desc, CodecAggKind kind,
                                    bool pred_holds_all, size_t state_bytes,
@@ -4249,9 +4256,11 @@ CodecAggPlan CanPushCodecAggregate(const CodecDesc& desc, CodecAggKind kind,
   return out;
 }
 
-SinkPinPlan PlanSinkGcmLateAndPin(const LambScalar& program,
-                                  std::span<const CodecDesc> input_codecs,
-                                  bool consecutive_gathers) {
+namespace {
+
+[[nodiscard]] SinkPinPlan PlanSinkPinImpl(
+    const LambScalar& program, std::span<const CodecDesc> input_codecs,
+    bool sink_spills) noexcept {
   SinkPinPlan plan;
   if (!program.Valid()) return plan;
   for (size_t i = 0; i < input_codecs.size(); ++i) {
@@ -4260,30 +4269,42 @@ SinkPinPlan PlanSinkGcmLateAndPin(const LambScalar& program,
         (LambScalar::SliceInput(cd.value_type) ||
          cd.canonical_repr == CanonicalRepr::kDictCodes)) {
       plan.requires_buffer_pin = true;
-      plan.owns_copy_before_spill = true;
     }
   }
-  plan.coalesce_gather = consecutive_gathers;
-  if (program.outputs.empty()) {
-    plan.late_mask_id =
-        program.MaskOf(static_cast<uint32_t>(program.code.size() - 1));
+  if (!plan.requires_buffer_pin) return plan;
+  if (sink_spills || program.NeedsArena()) {
+    plan.owns_copy_before_spill = true;
     return plan;
   }
-  const auto meta = program.Analyze();
-  uint32_t common = program.MaskOf(program.outputs[0]);
-  for (size_t i = 1; i < program.outputs.size(); ++i) {
-    const uint32_t m = program.MaskOf(program.outputs[i]);
-    if (common == m) continue;
-    if (SafeMaskDominates(program, meta, m, common)) {
-      common = m;
-    } else if (!SafeMaskDominates(program, meta, common, m)) {
-      common = LambScalar::kRootMask;
-      break;
+  // Zero-copy pin forwarding is sound iff every slice output root reads
+  // directly from a pinned TLCS slice input (never kImm/kFrameSlot/arena).
+  auto is_direct_pinned_slice_input = [&](uint32_t rid) noexcept -> bool {
+    const Inst& inst = program.code[rid];
+    if (!LambScalar::SliceInput(inst.type)) return true;
+    if (inst.kind != Kind::kInput || inst.lhs >= input_codecs.size()) {
+      return false;
+    }
+    const CodecDesc& cd = input_codecs[inst.lhs];
+    return cd.source_kind == CodecSourceKind::kTlcs &&
+           LambScalar::SliceInput(cd.value_type);
+  };
+  bool can_forward = true;
+  if (program.outputs.empty()) {
+    can_forward = is_direct_pinned_slice_input(
+        static_cast<uint32_t>(program.code.size() - 1U));
+  } else {
+    for (uint32_t rid : program.outputs) {
+      if (!is_direct_pinned_slice_input(rid)) {
+        can_forward = false;
+        break;
+      }
     }
   }
-  plan.late_mask_id = common;
+  plan.owns_copy_before_spill = !can_forward;
   return plan;
 }
+
+}  // namespace
 
 DictJoinPlan PlanDictCodeJoin(const CodecDesc& lhs, const CodecDesc& rhs,
                               uint64_t est_rows) noexcept {
@@ -4335,29 +4356,75 @@ bool ShouldRematAcrossCut(bool can_duplicate, bool error_free,
   return eval_cost < scratch_write_cost + scratch_read_cost + l1_pressure_cost;
 }
 
+namespace {
+
+[[nodiscard]] constexpr Monotonicity ComposeMonotonicity(
+    Monotonicity inner, Monotonicity outer) noexcept {
+  if (inner == Monotonicity::kNone || outer == Monotonicity::kNone) {
+    return Monotonicity::kNone;
+  }
+  return inner == outer ? Monotonicity::kAsc : Monotonicity::kDesc;
+}
+
+[[nodiscard]] std::pair<bool, Monotonicity> AnalyzeDictFunctorTraits(
+    const LambScalar& program, size_t input_slot) noexcept {
+  if (!program.outputs.empty() || program.code.empty()) {
+    return {false, Monotonicity::kNone};
+  }
+  uint32_t cur = static_cast<uint32_t>(program.code.size() - 1U);
+  bool injective = true;
+  Monotonicity mono = Monotonicity::kAsc;
+  for (size_t hops = 0; hops <= program.code.size(); ++hops) {
+    const Inst& inst = program.code[cur];
+    if (inst.kind == Kind::kInput) {
+      if (inst.lhs == input_slot) return {injective, mono};
+      return {false, Monotonicity::kNone};
+    }
+    if (inst.kind == Kind::kUnary && inst.unary == UnaryOperation::kMinus &&
+        inst.type == ValueType::kInt64 &&
+        program.MaskOf(cur) == LambScalar::kRootMask) {
+      mono = ComposeMonotonicity(mono, Monotonicity::kDesc);
+      cur = inst.lhs;
+      continue;
+    }
+    if (inst.kind == Kind::kCallBuiltin && inst.arity == 1U &&
+        program.MaskOf(cur) == LambScalar::kRootMask) {
+      const OpTraits tr = GetScalarFunctionTraits(inst.builtin);
+      if (tr.volatility != Volatility::kImmutable) {
+        return {false, Monotonicity::kNone};
+      }
+      injective = injective && tr.injective;
+      mono = ComposeMonotonicity(mono, tr.monotonicity);
+      cur = inst.lhs;
+      continue;
+    }
+    return {false, Monotonicity::kNone};
+  }
+  return {false, Monotonicity::kNone};
+}
+
+}  // namespace
+
 CodecStagePlan PlanCodecStage(const LambScalar& program,
                               std::span<const CodecDesc> input_codecs,
-                              bool consecutive_gathers) {
+                              bool sink_spills) {
   CodecStagePlan out;
   out.boundary_ok = program.Valid();
   out.pred_plans.reserve(input_codecs.size());
   out.dict_functors.reserve(input_codecs.size());
-  const bool single_identity = out.boundary_ok && program.outputs.empty() &&
-                               program.code.size() == 1 &&
-                               program.code[0].kind == Kind::kInput;
   for (size_t idx = 0; idx < input_codecs.size(); ++idx) {
     const CodecDesc& cd = input_codecs[idx];
     out.boundary_ok = out.boundary_ok && CodecBoundaryValid(cd);
     out.pred_plans.push_back(CanPushCodecPredicate(cd, cd.collation));
-    const bool is_id = single_identity && program.code[0].lhs == idx;
-    out.dict_functors.push_back(
-        PlanDictFunctorLut(cd, /*injective=*/is_id,
-                           is_id ? Monotonicity::kAsc : Monotonicity::kNone));
+    const auto [inj, mono] =
+        out.boundary_ok
+            ? AnalyzeDictFunctorTraits(program, idx)
+            : std::pair<bool, Monotonicity>{false, Monotonicity::kNone};
+    out.dict_functors.push_back(PlanDictFunctorLutImpl(cd, inj, mono));
   }
   if (!out.boundary_ok) return out;
-  out.hoist = PlanScopeHoist(program, input_codecs);
-  out.pin_plan =
-      PlanSinkGcmLateAndPin(program, input_codecs, consecutive_gathers);
+  out.hoist = PlanScopeHoistImpl(program, input_codecs);
+  out.pin_plan = PlanSinkPinImpl(program, input_codecs, sink_spills);
   const auto analysis = AnalyzeLambScalar(program);
   out.remat_recommended = ShouldRematAcrossCut(
       /*can_duplicate=*/program.code.size() <= 4,
