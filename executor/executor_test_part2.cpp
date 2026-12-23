@@ -918,9 +918,8 @@ TEST_F(ExecutorTest, RelationalCorrelatedAggregatePreservesTypedKeys) {
       << date_plan;
   EXPECT_NE(date_plan.find("rbo:apply_decorrelate"), std::string::npos)
       << date_plan;
-  EXPECT_NE(date_plan.find("PartitionedHashJoin null_safe=true"),
-            std::string::npos)
-      << date_plan;
+  EXPECT_NE(date_plan.find("LeftHashJoin"), std::string::npos) << date_plan;
+  EXPECT_EQ(date_plan.find("$djoin_"), std::string::npos) << date_plan;
   EXPECT_NE(date_plan.find("legacy_source_ms=0"), std::string::npos)
       << date_plan;
   EXPECT_NE(date_plan.find("Pipeline:"), std::string::npos) << date_plan;
@@ -941,9 +940,9 @@ TEST_F(ExecutorTest, RelationalCorrelatedAggregatePreservesTypedKeys) {
       << unsigned_plan;
   EXPECT_NE(unsigned_plan.find("rbo:apply_decorrelate"), std::string::npos)
       << unsigned_plan;
-  EXPECT_NE(unsigned_plan.find("PartitionedHashJoin null_safe=true"),
-            std::string::npos)
+  EXPECT_NE(unsigned_plan.find("LeftHashJoin"), std::string::npos)
       << unsigned_plan;
+  EXPECT_EQ(unsigned_plan.find("$djoin_"), std::string::npos) << unsigned_plan;
   EXPECT_NE(unsigned_plan.find("legacy_source_ms=0"), std::string::npos)
       << unsigned_plan;
   EXPECT_NE(unsigned_plan.find("Pipeline:"), std::string::npos)

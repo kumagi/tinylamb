@@ -1336,7 +1336,7 @@ std::optional<std::vector<NamedExpression>> BuildGlobalAggGuardedOutputs(
   std::vector<NamedExpression> out;
   out.reserve(pass_cols.size() + group_cols.size() + agg_targets.size());
   for (const Col& pc : pass_cols) {
-    out.emplace_back(pc.name, ColumnValueExp(pc));
+    out.push_back(PassThroughTarget(pc));
   }
   for (const Col& gc : group_cols) {
     out.emplace_back(gc.name, ColumnValueExp(gc));
@@ -1820,15 +1820,41 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
   const StrSet outer_set(node->kids[0]->relations.begin(),
                          node->kids[0]->relations.end());
   NodePtr& inner = node->kids[1];
+  const LogicalNode* outer_proj = nullptr;
+  std::vector<NamedExpression> outer_proj_targets;
   Expr having_pred;
   LogicalNode* agg = inner.get();
-  if (inner->expr.operation == LO::kSelection && inner->kids.size() == 1 &&
-      rd::HasPred(inner->expr) && !inner->sample_barrier) {
+  if (inner->expr.operation == LO::kProjection && inner->kids.size() == 1 &&
+      inner->kids[0] && !inner->sample_barrier &&
+      !inner->expr.target_list.empty() &&
+      (kind == JoinKind::kLeftOuter || kind == JoinKind::kSingle) &&
+      options.demand_guard == nullptr && !rd::HasPred(node->expr) &&
+      !TargetsTouchScope(inner->expr.target_list, outer_set,
+                         outer_bare_synth)) {
+    const bool proj_ok =
+        rg::all_of(inner->expr.target_list, [](const NamedExpression& ne) {
+          return !ne.name.empty() && ne.expression &&
+                 !ExprHasVolatile(ne.expression) &&
+                 !ExprHasQueryOrParam(ne.expression);
+        });
+    if (proj_ok) {
+      outer_proj = inner.get();
+      outer_proj_targets = inner->expr.target_list;
+      agg = inner->kids[0].get();
+    }
+  } else if (inner->expr.operation == LO::kSelection &&
+             inner->kids.size() == 1 && rd::HasPred(inner->expr) &&
+             !inner->sample_barrier) {
     having_pred = *inner->expr.predicate;
     if (ExprTouchesScope(having_pred, outer_set, outer_bare_synth)) {
       return false;
     }
     agg = inner->kids[0].get();
+  }
+  if (outer_proj != nullptr &&
+      (!agg || agg->expr.operation != LO::kAggregation ||
+       !agg->expr.grouping_sets.empty() || !agg->expr.partition_by.empty())) {
+    return false;
   }
   if (!agg || agg->expr.operation != LO::kAggregation ||
       agg->kids.size() != 1 || agg->sample_barrier ||
@@ -1974,7 +2000,8 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
 
   // Subcase D2 precondition check before mutating `node`.
   std::vector<Col> d2_outer_cols;
-  if (is_global && !need_magic_for_having && need_empty_wrap) {
+  if (is_global && !need_magic_for_having &&
+      (need_empty_wrap || outer_proj != nullptr)) {
     d2_outer_cols = CollectNodeOutputCols(*node->kids[0], ctx_memo);
     if (d2_outer_cols.empty()) {
       return false;
@@ -1982,6 +2009,11 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
     StrSet agg_names;
     for (const NamedExpression& a : orig_aggs) {
       agg_names.insert(AsciiToLower(a.name));
+    }
+    if (outer_proj != nullptr) {
+      for (const NamedExpression& p : outer_proj_targets) {
+        agg_names.insert(AsciiToLower(p.name));
+      }
     }
     if (rg::any_of(d2_outer_cols, [&](const Col& c) {
           return agg_names.contains(AsciiToLower(c.name));
@@ -2129,6 +2161,19 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
       joined = MakeUnaryLogicalNode(LE{.operation = LO::kProjection,
                                        .target_list = std::move(*guarded_outs)},
                                     std::move(joined), "decorr_coalesce_cnt");
+    }
+    if (outer_proj != nullptr) {
+      std::vector<NamedExpression> wrapped;
+      wrapped.reserve(d2_outer_cols.size() + outer_proj_targets.size());
+      for (const Col& oc : d2_outer_cols) {
+        wrapped.push_back(PassThroughTarget(oc));
+      }
+      for (NamedExpression& ne : outer_proj_targets) {
+        wrapped.push_back(std::move(ne));
+      }
+      joined = MakeUnaryLogicalNode(
+          LE{.operation = LO::kProjection, .target_list = std::move(wrapped)},
+          std::move(joined), "decorr_agg_proj");
     }
     node = std::move(joined);
     return true;

@@ -137,7 +137,9 @@ TEST(DecorrelateTest, CorrelatedGlobalCountUsesLeftOuterAndCoalesceZero) {
   const auto& outs = tree.root->expr.target_list;
   // 4 outer columns (o.k, o.c, o.x, o.flag) + cnt (COALESCE) + s (NULL).
   ASSERT_EQ(outs.size(), 6U);
-  EXPECT_EQ(outs[0].name, "k");
+  EXPECT_EQ(outs[0].name, "");
+  EXPECT_EQ(outs[0].expression->AsColumnValue().GetColumnName(),
+            ColumnName("o", "k"));
   EXPECT_EQ(outs[4].expression->Type(), TypeTag::kFunctionCallExp);
   EXPECT_EQ(outs[4].expression->AsFunctionCallExpression().FuncName(),
             "coalesce");
@@ -1832,6 +1834,42 @@ TEST(DecorrelateTest, ReviewB1ThroughB6SoundnessAndEndToEndRegressions) {
 
   ASSERT_SUCCESS(tx.Abort());
   db->DeleteAll();
+}
+
+TEST(DecorrelateTest, ProjectionOverGlobalAggregateUsesDFreeLeftOuter) {
+  cascades::Memo memo;
+  memo.SetTableSchemas(
+      {{"t1", Schema("t1", {Column("k", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)})},
+       {"t2", Schema("t2", {Column("k", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)})}});
+
+  auto sel = MakeUnaryLogicalNode(
+      LE{.operation = LO::kSelection, .predicate = EqCol("t1", "k", "t2", "k")},
+      MakeScan("t2"));
+  auto agg = MakeUnaryLogicalNode(
+      LE{.operation = LO::kAggregation,
+         .target_list = {NamedExpression(
+             "cnt", AggregateExpressionExp(
+                        AT::kCount, ConstantValueExp(Value(int64_t{1}))))}},
+      std::move(sel));
+  auto proj = MakeUnaryLogicalNode(
+      LE{.operation = LO::kProjection,
+         .target_list = {NamedExpression(
+             "sq", BinaryExpressionExp(ColumnValueExp(ColumnName("", "cnt")),
+                                       BO::kAdd,
+                                       ConstantValueExp(Value(int64_t{1}))))}},
+      std::move(agg));
+  LogicalTree tree{.root = MakeApply(MakeScan("t1"), std::move(proj),
+                                     static_cast<uint8_t>(JoinKind::kSingle))};
+
+  ASSERT_EQ(DecorrelateTree(tree.root, &memo), 1U);
+  EXPECT_SUCCESS(VerifyLogicalTree(tree));
+  EXPECT_FALSE(ContainsOp(*tree.root, LO::kApply));
+  EXPECT_FALSE(ContainsOp(*tree.root, LO::kDistinct));
+  ASSERT_EQ(tree.root->tag_hint, "decorr_agg_proj");
+  ASSERT_EQ(tree.root->kids.size(), 1U);
+  EXPECT_EQ(tree.root->kids[0]->tag_hint, "decorr_coalesce_cnt");
 }
 
 }  // namespace
