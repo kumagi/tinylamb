@@ -46,7 +46,6 @@
 #include "common/statement_deadline.hpp"
 #include "common/test_util.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/exact_sum.hpp"
 #include "expression/expression.hpp"
@@ -3392,13 +3391,9 @@ TEST(JitTest, SelectedGroupAggregatesAcrossChunksPreserveWideSum) {
   const auto x = ColumnValueExp("x"), y = ColumnValueExp("y");
   const auto triple =
       BinaryExpressionExp(x, Op::kMultiply, ConstantValueExp(Value(3)));
-  const auto sum = BytecodeCompiler::Compile(
-      BinaryExpressionExp(triple, Op::kAdd, y), schema);
-  const auto min = BytecodeCompiler::Compile(
-      BinaryExpressionExp(x, Op::kSubtract, y), schema);
-  const auto max =
-      BytecodeCompiler::Compile(BinaryExpressionExp(x, Op::kAdd, y), schema);
-  ASSERT_TRUE(sum && min && max);
+  const Expression sum_expr = BinaryExpressionExp(triple, Op::kAdd, y);
+  const Expression min_expr = BinaryExpressionExp(x, Op::kSubtract, y);
+  const Expression max_expr = BinaryExpressionExp(x, Op::kAdd, y);
   const JitGroupAggSpec specs[] = {{.kind = Kind::kCountStar},
                                    {.kind = Kind::kCountExpr, .nullable = true},
                                    {.kind = Kind::kSumInt64,
@@ -3427,6 +3422,13 @@ TEST(JitTest, SelectedGroupAggregatesAcrossChunksPreserveWideSum) {
     if (state.layout.fields[i].has_value) EXPECT_EQ(state.Value(0, i), 0);
   }
 
+  auto eval_int_batch = [&](const Expression& expr, const DataChunk& chunk) {
+    ColumnVector out(ValueType::kInt64);
+    for (size_t i = 0; i < chunk.Size(); ++i) {
+      out.Append(expr->Evaluate(chunk.RowAt(i), schema));
+    }
+    return out;
+  };
   auto apply = [&](DataChunk& batch, size_t selected, size_t committed) {
     const uint64_t valid = 0;
     auto bits = [&](const ColumnVector& col) {
@@ -3441,9 +3443,9 @@ TEST(JitTest, SelectedGroupAggregatesAcrossChunksPreserveWideSum) {
         select->RunSelection(&column, &literal, nullptr, batch.Size(), rows);
     ASSERT_EQ(count, selected);
     batch.SetSelection(std::span(rows, selected));
-    ASSIGN_OR_ASSERT_FAIL(ColumnVector, sums, sum->TryEvaluateBatch(batch));
-    ASSIGN_OR_ASSERT_FAIL(ColumnVector, mins, min->TryEvaluateBatch(batch));
-    ASSIGN_OR_ASSERT_FAIL(ColumnVector, maxs, max->TryEvaluateBatch(batch));
+    const ColumnVector sums = eval_int_batch(sum_expr, batch);
+    const ColumnVector mins = eval_int_batch(min_expr, batch);
+    const ColumnVector maxs = eval_int_batch(max_expr, batch);
     const int64_t* values[] = {nullptr, nullptr, sums.IntegerData().data(),
                                mins.IntegerData().data(),
                                maxs.IntegerData().data()};

@@ -22,7 +22,6 @@
 #include "common/test_util.hpp"
 #include "common/unwind_guard.hpp"
 #include "database/database.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/function_call_expression.hpp"
@@ -302,10 +301,6 @@ TEST(FunctionCallAstTest, RegexpReplacementViewsPreserveValuesAndNulls) {
       const auto call = FunctionCallExp("regexp_replace", std::move(args));
       ASSIGN_OR_ASSERT_FAIL(Value, actual, call->TryEvaluate(Row{}, Schema{}));
       EXPECT_EQ(actual, item.expected);
-      if (const auto program = BytecodeCompiler::Compile(call, Schema{})) {
-        ASSIGN_OR_ASSERT_FAIL(Value, bytecode, program->TryEvaluateRow(Row{}));
-        EXPECT_EQ(bytecode, item.expected);
-      }
     }
   }
 }
@@ -1660,21 +1655,6 @@ TEST(FunctionCallTest, TypedIntervalExtractUsesSignedComponents) {
       ASSIGN_OR_ASSERT_FAIL(Value, actual,
                             expression->TryEvaluate(Row({interval}), schema));
       EXPECT_EQ(actual, Value(sign * expected)) << part;
-      const auto program = BytecodeCompiler::Compile(expression, schema);
-      // The VM has dedicated opcodes for calendar and H/M/S parts; sub-second
-      // EXTRACT components retain its documented AST fallback.
-      EXPECT_EQ(program.has_value(), part == "year" || part == "month" ||
-                                         part == "day" || part == "hour" ||
-                                         part == "minute" || part == "second");
-      if (!program.has_value()) {
-        continue;
-      }
-      ASSIGN_OR_ASSERT_FAIL(Value, bytecode,
-                            program->TryEvaluateRow(Row({interval})));
-      EXPECT_EQ(bytecode, actual) << part;
-      ASSIGN_OR_ASSERT_FAIL(Value, automatic,
-                            TryEvaluateRowAuto(*program, Row({interval})));
-      EXPECT_EQ(automatic, actual) << part;
     }
   }
   const Value interval = Value::Interval(IntervalValue::Parse("1-2 3 4:5:6"));

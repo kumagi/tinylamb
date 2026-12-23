@@ -35,8 +35,8 @@
 #include "common/value_type.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/high_program.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
@@ -45,6 +45,7 @@
 #include "expression/expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/tile_view.hpp"
 #include "expression/unary_expression.hpp"
 #include "type/column.hpp"
 #include "type/interval.hpp"
@@ -57,7 +58,7 @@ namespace {
 
 // T4267: the AST-is-ground-truth oracles below must fire in release fuzz
 // builds too; a plain assert vanishes under -DNDEBUG and green-lights real
-// AST-vs-bytecode/detail splits.  Issue #33: violations are now *recorded*
+// AST-vs-rewrite/stage/detail splits.  Issue #33: violations are now *recorded*
 // by ExpressionFuzzRun (FUZZ_REQUIRE below) instead of aborting inside the
 // differential body, so the same code path serves libFuzzer (which aborts
 // on the returned violation and collects a self-contained `.test` repro)
@@ -347,8 +348,7 @@ bool TypesComparable(const Expression& left, const Expression& right,
   return l == r || (IsNumericTag(l) && IsNumericTag(r));
 }
 
-Expression RewriteForBytecodeOracle(const Expression& exp,
-                                    const Schema& schema) {
+Expression RewriteForOracle(const Expression& exp, const Schema& schema) {
   ExpressionRewriter rewriter(ExpressionRuleSet::DefaultValueContext());
   rewriter.set_schema(&schema);
   StatusOr<Expression> folded_or = rewriter.TryRewrite(exp);
@@ -653,96 +653,114 @@ ExpressionFuzzResult ExpressionFuzzRun(const uint8_t* data, size_t size) {
     ast_throw_reason = "<non-standard>";
   }
 
-  // (2) Bytecode VM differential check
-  std::optional<BytecodeProgram> program =
-      BytecodeCompiler::Compile(exp, schema);
-  if (program.has_value()) {
-    bool bc_threw = false;
-    Value bc_result;
+  // (2a) ExpressionRewriter (DefaultValueContext) differential check
+  Expression rewritten = RewriteForOracle(exp, schema);
+  if (rewritten && rewritten->ToString() != exp->ToString()) {
+    bool rw_threw = false;
+    Value rw_result;
     try {
-      DataChunk chunk(schema);
-      chunk.Append(row);
-      ColumnVector out = program->EvaluateBatch(chunk);
-      FUZZ_REQUIRE(out.Size() == 1);
-      bc_result = out.ValueAt(0);
+      rw_result = rewritten->Evaluate(row, schema);
     } catch (const std::exception& e) {
-      bc_threw = true;
+      rw_threw = true;
       if (::tinylamb::platform::GetEnv("TINYLAMB_EXPR_FUZZ_VERBOSE") !=
           nullptr) {
-        (void)fprintf(stderr, "bc throw reason: %s\n", e.what());
+        (void)fprintf(stderr, "rewrite throw reason: %s\n", e.what());
       }
     } catch (...) {
-      bc_threw = true;
+      rw_threw = true;
     }
-    // Narrow fold tolerance: only tolerate a throw mismatch when the bytecode
-    // compiler's rewrite actually changed the expression, evaluating the
-    // rewritten AST agrees with `bc_threw` (so a bytecode VM bug is never
-    // masked), and an actually-evaluated statically mismatched comparison or
-    // folded neutral arithmetic node explains the divergence.
-    Expression bc_folded;
     bool fold_tolerated = false;
-    if (ast_threw != bc_threw) {
-      bc_folded = RewriteForBytecodeOracle(exp, schema);
-      if (bc_folded && bc_folded->ToString() != exp->ToString()) {
-        bool folded_threw = false;
-        try {
-          (void)bc_folded->Evaluate(row, schema);
-        } catch (...) {
-          folded_threw = true;
-        }
-        if (folded_threw == bc_threw) {
-          const bool mismatched_cmp =
-              ast_threw ? ContainsEvaluatedStaticallyMismatchedComparison(
-                              exp, row, schema)
-                        : ContainsEvaluatedStaticallyMismatchedComparison(
-                              bc_folded, row, schema);
-          const bool neutral_folded =
-              NeutralArithmeticFolded(exp, bc_folded, row, schema);
-          fold_tolerated = mismatched_cmp || neutral_folded;
-        }
-      }
+    if (ast_threw != rw_threw) {
+      const bool mismatched_cmp =
+          ast_threw ? ContainsEvaluatedStaticallyMismatchedComparison(exp, row,
+                                                                      schema)
+                    : ContainsEvaluatedStaticallyMismatchedComparison(
+                          rewritten, row, schema);
+      const bool neutral_folded =
+          NeutralArithmeticFolded(exp, rewritten, row, schema);
+      fold_tolerated = mismatched_cmp || neutral_folded;
     }
-    if (ast_threw != bc_threw && !fold_tolerated) {
+    if (ast_threw != rw_threw && !fold_tolerated) {
       MaybeDumpRewritePasses(exp, row, schema, /*log_stop=*/true);
-      const std::string fold_dump = FormatFolded(bc_folded, row, schema);
+      const std::string fold_dump = FormatFolded(rewritten, row, schema);
       (void)fprintf(
           stderr,
-          "threw mismatch ast=%d(%s) bc=%d tol=%d neutral=%d exp=%s "
+          "threw mismatch ast=%d(%s) rw=%d tol=%d neutral=%d exp=%s "
           "folded=%s\n",
           static_cast<int>(ast_threw), ast_throw_reason.c_str(),
-          static_cast<int>(bc_threw),
+          static_cast<int>(rw_threw),
           static_cast<int>(ContainsEvaluatedStaticallyMismatchedComparison(
               exp, row, schema)),
           static_cast<int>(
-              NeutralArithmeticFolded(exp, bc_folded, row, schema)),
+              NeutralArithmeticFolded(exp, rewritten, row, schema)),
           exp->ToString().c_str(), fold_dump.c_str());
     }
     // NOLINTBEGIN(readability-simplify-boolean-expr): retain macro's positive
     // condition.
-    FUZZ_REQUIRE(ast_threw == bc_threw || fold_tolerated);
+    FUZZ_REQUIRE(ast_threw == rw_threw || fold_tolerated);
     // NOLINTEND(readability-simplify-boolean-expr)
-    if (!ast_threw && !bc_threw) {
-      const bool matched = ValuesMatch(ast_result, bc_result);
-      bool pinned_promotion = false;
-      if (!matched) {
-        if (!bc_folded) {
-          bc_folded = RewriteForBytecodeOracle(exp, schema);
-        }
-        pinned_promotion = PinnedIdentityPromotion(exp, bc_folded, row, schema,
-                                                   ast_result, bc_result);
-        if (!pinned_promotion) {
-          MaybeDumpRewritePasses(exp, row, schema, /*log_stop=*/false);
-          const std::string folded_text = FormatFolded(bc_folded, row, schema);
-          (void)fprintf(
-              stderr,
-              "value mismatch ast=(%d)%s bc=(%d)%s exp=%s folded=%s row=%s\n",
-              static_cast<int>(ast_result.type), ast_result.AsString().c_str(),
-              static_cast<int>(bc_result.type), bc_result.AsString().c_str(),
-              exp->ToString().c_str(), folded_text.c_str(),
-              row.ToString().c_str());
-        }
+    if (!ast_threw && !rw_threw) {
+      const bool matched = ValuesMatch(ast_result, rw_result);
+      const bool pinned_promotion =
+          !matched && PinnedIdentityPromotion(exp, rewritten, row, schema,
+                                              ast_result, rw_result);
+      if (!matched && !pinned_promotion) {
+        MaybeDumpRewritePasses(exp, row, schema, /*log_stop=*/false);
+        const std::string folded_text = FormatFolded(rewritten, row, schema);
+        (void)fprintf(
+            stderr,
+            "value mismatch ast=(%d)%s rw=(%d)%s exp=%s folded=%s row=%s\n",
+            static_cast<int>(ast_result.type), ast_result.AsString().c_str(),
+            static_cast<int>(rw_result.type), rw_result.AsString().c_str(),
+            exp->ToString().c_str(), folded_text.c_str(),
+            row.ToString().c_str());
       }
       FUZZ_REQUIRE(matched || pinned_promotion);
+    }
+  }
+
+  // (2b) LambProjectionStage (Tier C0) differential check
+  LambProjectionStage::Bound stage_bound{};
+  if (auto matched_stage =
+          LambProjectionStage::Match(0, exp, schema, &stage_bound.literals);
+      matched_stage.has_value()) {
+    stage_bound.stage = std::move(*matched_stage);
+    DataChunk chunk(schema);
+    chunk.Append(row);
+    TileArena tile_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    if (TileViewFromDataChunk(chunk, tile_arena, &tile).ok()) {
+      bool stage_threw = false;
+      Value stage_result;
+      bool attempted = false;
+      StatusOr<ColumnVector> out =
+          stage_bound.Evaluate(tile, schema, &attempted);
+      if (!out.HasValue()) {
+        stage_threw = true;
+      } else {
+        FUZZ_REQUIRE(out.Value().Size() == 1);
+        stage_result = out.Value().ValueAt(0);
+      }
+      if (ast_threw != stage_threw) {
+        (void)fprintf(
+            stderr, "stage threw mismatch ast=%d(%s) stage=%d exp=%s row=%s\n",
+            static_cast<int>(ast_threw), ast_throw_reason.c_str(),
+            static_cast<int>(stage_threw), exp->ToString().c_str(),
+            row.ToString().c_str());
+      }
+      FUZZ_REQUIRE(ast_threw == stage_threw);
+      if (!ast_threw && !ValuesMatch(ast_result, stage_result)) {
+        (void)fprintf(
+            stderr,
+            "stage value mismatch ast=(%d)%s stage=(%d)%s exp=%s row=%s\n",
+            static_cast<int>(ast_result.type), ast_result.AsString().c_str(),
+            static_cast<int>(stage_result.type),
+            stage_result.AsString().c_str(), exp->ToString().c_str(),
+            row.ToString().c_str());
+      }
+      if (!ast_threw) {
+        FUZZ_REQUIRE(ValuesMatch(ast_result, stage_result));
+      }
     }
   }
 

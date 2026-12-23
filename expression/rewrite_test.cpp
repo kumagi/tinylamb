@@ -16,7 +16,6 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/column_value.hpp"
@@ -3257,9 +3256,6 @@ TEST(ExpressionRewriteTest, IsNullOfIsNotFalsePreservesBoolDomainError) {
   const Row non_bool({Value(int64_t{42})});
   EXPECT_FALSE(expr->TryEvaluate(non_bool, schema).HasValue());
   EXPECT_FALSE(rewritten->TryEvaluate(non_bool, schema).HasValue());
-  if (auto prog = BytecodeCompiler::Compile(expr, schema); prog.has_value()) {
-    EXPECT_FALSE(prog->TryEvaluateRow(non_bool).HasValue());
-  }
 }
 
 TEST(ExpressionRewriteTest, PredicatePushdownCaseRefusesTypeSensitiveUnaryOps) {
@@ -3278,9 +3274,6 @@ TEST(ExpressionRewriteTest, PredicatePushdownCaseRefusesTypeSensitiveUnaryOps) {
   const Row row({Value(int64_t{-1}), Value(1.5)});
   EXPECT_FALSE(expr->TryEvaluate(row, schema).HasValue());
   EXPECT_FALSE(rewritten->TryEvaluate(row, schema).HasValue());
-  if (auto prog = BytecodeCompiler::Compile(expr, schema); prog.has_value()) {
-    EXPECT_FALSE(prog->TryEvaluateRow(row).HasValue());
-  }
 }
 
 TEST(ExpressionRewriteTest, LikeEqualityRefusesTimestampShapedPattern) {

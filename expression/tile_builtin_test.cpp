@@ -2059,9 +2059,9 @@ TEST(TileBuiltinTest, TypedUint64AndTimestampIntervalExtractMatchAst) {
   check_u64(kLeast, tri_u);
 
   // 1b. UINT64 << INT64 and UINT64 >> INT64 (including negative shift error,
-  //     shift >= 64 -> 0, and NULL shift).
+  //     unmasked shift >= 64 -> 0 on non-zero lhs, and NULL shift).
   {
-    std::array<int64_t, kN> sh_amt = {0, 1, -1, 63, 64, 2};
+    std::array<int64_t, kN> sh_amt = {0, 64, -1, 63, 7, 1};
     uint64_t sh_null = uint64_t{1} << 4U;
     const TileColView vsh{.data = sh_amt.data(),
                           .null_bitmap = &sh_null,

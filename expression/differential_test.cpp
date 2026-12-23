@@ -4,7 +4,7 @@
 // The canonical semantics are the AST evaluators; every fast path
 // must agree per docs/expression_evaluation.md:
 //   (a) AST      : Expression::Evaluate(Row, Schema)
-//   (b) Bytecode : BytecodeCompiler::Compile + EvaluateBatch
+//   (b) Stage    : LambProjectionStage (Tier C0 + LLVM JIT)
 //   (c) JIT      : LambScalar selection and projection stages with NULLs
 // relational_detail::Evaluate (scan-filter fallback) is additionally observed
 // where it is expected to agree.  Its former divergences (three-valued logic,
@@ -42,11 +42,11 @@
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/subquery_runtime.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/tile_view.hpp"
 #include "gtest/gtest.h"
 #include "type/column_name.hpp"
@@ -148,64 +148,74 @@ Attempt EvaluateAst(const Expression& expression, const Row& row,
 bool SameValue(const Value& left, const Value& right);
 std::string Describe(const Attempt& attempt);
 
-Attempt EvaluateBytecode(const std::optional<BytecodeProgram>& program,
-                         const Schema& schema, const Row& row) {
-  if (!program.has_value()) {
-    return Unsupported("bytecode compile failed");
+struct CompiledDiffStage {
+  LambProjectionStage::Bound tier_c0;
+  std::optional<LambProjectionStage::Bound> jit;
+};
+
+std::optional<CompiledDiffStage> CompileStageForDiff(const Expression& expr,
+                                                     const Schema& schema) {
+  LambProjectionStage::Bound bound{};
+  auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
+  if (!item.has_value()) {
+    return std::nullopt;
   }
-  Attempt canonical = Unsupported("unreachable");
-  try {
-    StatusOr<ColumnVector> batch =
-        program->TryEvaluateBatch(MakeSingleRowChunk(schema, row));
-    if (!batch.HasValue()) {
-      canonical = Failed(batch.GetStatus());
-    } else {
-      canonical = Evaluated(batch.Value().ValueAt(0));
+  bound.stage = std::move(*item);
+  std::optional<LambProjectionStage::Bound> jit_bound;
+  if (JitInt64Kernels::Available()) {
+    if (auto k = JitInt64Kernels::CompileStage(bound.stage.program);
+        k.has_value()) {
+      jit_bound.emplace(bound.stage, bound.literals, std::move(k),
+                        std::vector<LambScalar::DecimalInput>{},
+                        std::make_shared<LambDecimalKernelCache>());
     }
-  } catch (const std::exception& error) {
-    canonical = Thrown(error);
   }
-  // The boxing-free interpreter must agree with the canonical VM on every
-  // cell this suite evaluates.  kUnsupported cells are skipped (the callers
-  // fall back to the canonical path by contract); kDone/kError cells must
-  // match it exactly — a divergence is reported on this path so the tally
-  // fails the cell with the fast interpreter's answer in the note.
-  Value fast_value;
-  Status fast_error{Status::kSuccess};
-  switch (program->TryEvaluateRowFast(row, &fast_value, &fast_error)) {
-    case BytecodeProgram::FastEval::kUnsupported:
-      break;
-    case BytecodeProgram::FastEval::kDone: {
-      const Attempt fast = Evaluated(std::move(fast_value));
-      const bool agree = canonical.kind == Attempt::Kind::kValue &&
-                         SameValue(canonical.value, fast.value);
-      if (!agree) {
-        Attempt diverged = Unsupported("placeholder");
-        diverged.kind = Attempt::Kind::kThrow;
-        diverged.exception.clear();
-        diverged.note = "fast-interpreter divergence: fast=" + Describe(fast) +
-                        " canonical=" + Describe(canonical);
-        return diverged;
+  return CompiledDiffStage{std::move(bound), std::move(jit_bound)};
+}
+
+Attempt EvaluateStage(const std::optional<CompiledDiffStage>& stage,
+                      const Schema& schema, const Row& row) {
+  if (!stage.has_value()) {
+    return Unsupported("stage match declined");
+  }
+  const DataChunk chunk = MakeSingleRowChunk(schema, row);
+  TileArena tile_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  if (const Status s = TileViewFromDataChunk(chunk, tile_arena, &tile);
+      !s.ok()) {
+    return Failed(s);
+  }
+  auto run_once = [&](const LambProjectionStage::Bound& bound) -> Attempt {
+    try {
+      bool attempted = false;
+      StatusOr<ColumnVector> batch = bound.Evaluate(tile, schema, &attempted);
+      if (!batch.HasValue()) {
+        return Failed(batch.GetStatus());
       }
-      break;
+      return Evaluated(batch.Value().ValueAt(0));
+    } catch (const std::exception& error) {
+      return Thrown(error);
     }
-    case BytecodeProgram::FastEval::kError: {
-      Attempt fast = Failed(fast_error);
-      const bool agree = canonical.kind == Attempt::Kind::kThrow &&
-                         canonical.exception == fast.exception &&
-                         canonical.status_code == fast.status_code &&
-                         canonical.note == fast.note;
-      if (!agree) {
-        fast.note = "fast-interpreter divergence: fast=" + Describe(fast) +
-                    " canonical=" + Describe(canonical);
-        fast.exception.clear();
-        fast.status_code.reset();
-        return fast;
-      }
-      break;
+  };
+  Attempt c0 = run_once(stage->tier_c0);
+  if (stage->jit.has_value()) {
+    Attempt jit = run_once(*stage->jit);
+    const bool same =
+        c0.kind == jit.kind &&
+        (c0.kind == Attempt::Kind::kValue
+             ? SameValue(c0.value, jit.value)
+             : (c0.exception == jit.exception &&
+                c0.status_code == jit.status_code && c0.note == jit.note));
+    if (!same) {
+      Attempt diverged = Unsupported("placeholder");
+      diverged.kind = Attempt::Kind::kThrow;
+      diverged.exception.clear();
+      diverged.note = "tier-c0/jit divergence: jit=" + Describe(jit) +
+                      " c0=" + Describe(c0);
+      return diverged;
     }
   }
-  return canonical;
+  return c0;
 }
 
 Attempt EvaluateDetailPath(const Expression& expression, const Row& row,
@@ -524,7 +534,7 @@ void CheckPredicateConsumers(const Expression& expr, const Schema& schema,
 // otherwise conceal a lost binding, especially in non-LLVM builds.
 void CheckScalarStage(const Expression& expr, const Schema& schema,
                       const std::vector<Row>& rows) {
-  const bool use_batch = BytecodeEnabled();
+  const bool use_batch = StageEvalEnabled();
   LambProjectionStage::Bound bound{};
   auto item = LambProjectionStage::Match(0, expr, schema, &bound.literals);
   ASSERT_TRUE(item);
@@ -697,28 +707,27 @@ TEST(DifferentialTest, Evaluate_ArithmeticMatrix_MatchesAcrossPaths) {
         BinaryExpressionExp(ColumnValueExp("i"), op, ColumnValueExp("j"));
     SCOPED_TRACE(op_name);
     CheckScalarStage(int_expr, IntSchema(), int_rows);
-    auto int_program = BytecodeCompiler::Compile(int_expr, IntSchema());
+    auto int_program = CompileStageForDiff(int_expr, IntSchema());
     for (size_t r = 0; r < int_rows.size(); ++r) {
-      tally.Compare("int64/" + op_name + "/row" + std::to_string(r),
-                    DescribeRow(IntSchema(), int_rows[r]),
-                    {{"ast", EvaluateAst(int_expr, int_rows[r], IntSchema())},
-                     {"bytecode", EvaluateBytecode(int_program, IntSchema(),
-                                                   int_rows[r])}});
+      tally.Compare(
+          "int64/" + op_name + "/row" + std::to_string(r),
+          DescribeRow(IntSchema(), int_rows[r]),
+          {{"ast", EvaluateAst(int_expr, int_rows[r], IntSchema())},
+           {"stage", EvaluateStage(int_program, IntSchema(), int_rows[r])}});
     }
     Expression double_expr =
         BinaryExpressionExp(ColumnValueExp("x"), op, ColumnValueExp("y"));
     if (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract ||
         op == BinaryOperation::kMultiply || op == BinaryOperation::kDivide)
       CheckScalarStage(double_expr, DoubleSchema(), double_rows);
-    auto double_program =
-        BytecodeCompiler::Compile(double_expr, DoubleSchema());
+    auto double_program = CompileStageForDiff(double_expr, DoubleSchema());
     for (size_t r = 0; r < double_rows.size(); ++r) {
       tally.Compare(
           "double/" + op_name + "/row" + std::to_string(r),
           DescribeRow(DoubleSchema(), double_rows[r]),
           {{"ast", EvaluateAst(double_expr, double_rows[r], DoubleSchema())},
-           {"bytecode",
-            EvaluateBytecode(double_program, DoubleSchema(), double_rows[r])}});
+           {"stage",
+            EvaluateStage(double_program, DoubleSchema(), double_rows[r])}});
     }
   }
   tally.Summarize("arithmetic");
@@ -788,15 +797,15 @@ TEST(DifferentialTest, Evaluate_ComparisonMatrix_MatchesAcrossPaths) {
       const Expression predicate = BinaryExpressionExp(
           ColumnValueExp(family.schema->GetColumn(0).Name().name), op,
           ColumnValueExp(family.schema->GetColumn(1).Name().name));
-      auto program = BytecodeCompiler::Compile(predicate, *family.schema);
+      auto program = CompileStageForDiff(predicate, *family.schema);
       for (size_t r = 0; r < family.rows.size(); ++r) {
         tally.Compare(
             std::string(family.type) + "/" + op_name + "/row" +
                 std::to_string(r),
             DescribeRow(*family.schema, family.rows[r]),
             {{"ast", EvaluateAst(predicate, family.rows[r], *family.schema)},
-             {"bytecode",
-              EvaluateBytecode(program, *family.schema, family.rows[r])}});
+             {"stage",
+              EvaluateStage(program, *family.schema, family.rows[r])}});
       }
       SCOPED_TRACE(std::string(family.type) + "/" + op_name);
       CheckScalarStage(predicate, *family.schema, family.rows);
@@ -810,15 +819,15 @@ TEST(DifferentialTest, Evaluate_ComparisonMatrix_MatchesAcrossPaths) {
           UnaryExpressionExp(predicate, UnaryOperation::kNot);
 
       CheckScalarStage(negated, *family.schema, family.rows);
-      auto negated_program = BytecodeCompiler::Compile(negated, *family.schema);
+      auto negated_program = CompileStageForDiff(negated, *family.schema);
       for (size_t r = 0; r < family.rows.size(); ++r) {
         tally.Compare(
             std::string(family.type) + "/" + op_name + "/not/row" +
                 std::to_string(r),
             DescribeRow(*family.schema, family.rows[r]),
             {{"ast", EvaluateAst(negated, family.rows[r], *family.schema)},
-             {"bytecode", EvaluateBytecode(negated_program, *family.schema,
-                                           family.rows[r])}});
+             {"stage",
+              EvaluateStage(negated_program, *family.schema, family.rows[r])}});
       }
     }
   }
@@ -843,39 +852,37 @@ TEST(DifferentialTest, Evaluate_LogicalThreeValuedLogic_MatchesAcrossPaths) {
   for (const auto& [op_name, op] : operations) {
     Expression expr = BinaryExpressionExp(GtZero("i"), op, GtZero("j"));
     CheckScalarStage(expr, IntSchema(), rows);
-    auto program = BytecodeCompiler::Compile(expr, IntSchema());
+    auto program = CompileStageForDiff(expr, IntSchema());
     for (size_t r = 0; r < rows.size(); ++r) {
-      tally.Compare(
-          "logic/" + op_name + "/row" + std::to_string(r),
-          DescribeRow(IntSchema(), rows[r]),
-          {{"ast", EvaluateAst(expr, rows[r], IntSchema())},
-           {"bytecode", EvaluateBytecode(program, IntSchema(), rows[r])}});
+      tally.Compare("logic/" + op_name + "/row" + std::to_string(r),
+                    DescribeRow(IntSchema(), rows[r]),
+                    {{"ast", EvaluateAst(expr, rows[r], IntSchema())},
+                     {"stage", EvaluateStage(program, IntSchema(), rows[r])}});
     }
   }
-  // Constant truth table: exercises folding inside the bytecode compiler.
+  // Constant truth table: exercises stage folding / constant evaluation.
   const std::vector<Value> booleans{Value(1), Value(0), Value()};
   for (const auto& [op_name, op] : operations) {
     for (const Value& left : booleans) {
       for (const Value& right : booleans) {
         const Expression expr = BinaryExpressionExp(ConstantValueExp(left), op,
                                                     ConstantValueExp(right));
-        auto program = BytecodeCompiler::Compile(expr, IntSchema());
+        auto program = CompileStageForDiff(expr, IntSchema());
         tally.Compare(
             "logic-const/" + op_name,
             "lhs=" + DescribeValue(left) + ",rhs=" + DescribeValue(right),
             {{"ast", EvaluateAst(expr, Row(), IntSchema())},
-             {"bytecode", EvaluateBytecode(program, IntSchema(), Row())}});
+             {"stage", EvaluateStage(program, IntSchema(), Row())}});
       }
     }
   }
   for (const Value& child : booleans) {
     const Expression expr =
         UnaryExpressionExp(ConstantValueExp(child), UnaryOperation::kNot);
-    auto program = BytecodeCompiler::Compile(expr, IntSchema());
-    tally.Compare(
-        "logic/not", "child=" + DescribeValue(child),
-        {{"ast", EvaluateAst(expr, Row(), IntSchema())},
-         {"bytecode", EvaluateBytecode(program, IntSchema(), Row())}});
+    auto program = CompileStageForDiff(expr, IntSchema());
+    tally.Compare("logic/not", "child=" + DescribeValue(child),
+                  {{"ast", EvaluateAst(expr, Row(), IntSchema())},
+                   {"stage", EvaluateStage(program, IntSchema(), Row())}});
   }
   const std::vector<std::pair<std::string, UnaryOperation>> unary_predicates{
       {"is_null", UnaryOperation::kIsNull},
@@ -887,17 +894,16 @@ TEST(DifferentialTest, Evaluate_LogicalThreeValuedLogic_MatchesAcrossPaths) {
   for (const auto& [name, op] : unary_predicates) {
     for (const Value& child : booleans) {
       const Expression expr = UnaryExpressionExp(ConstantValueExp(child), op);
-      auto program = BytecodeCompiler::Compile(expr, IntSchema());
-      tally.Compare(
-          "logic/" + name, "child=" + DescribeValue(child),
-          {{"ast", EvaluateAst(expr, Row(), IntSchema())},
-           {"bytecode", EvaluateBytecode(program, IntSchema(), Row())}});
+      auto program = CompileStageForDiff(expr, IntSchema());
+      tally.Compare("logic/" + name, "child=" + DescribeValue(child),
+                    {{"ast", EvaluateAst(expr, Row(), IntSchema())},
+                     {"stage", EvaluateStage(program, IntSchema(), Row())}});
     }
   }
   tally.Summarize("logical");
 }
 
-// D7 (docs/design.md) acceptance 1 + 2: the Bytecode VM must short-circuit
+// D7 (docs/design.md) acceptance 1 + 2: stage evaluation must short-circuit
 // AND/OR exactly like the AST, so an error on the right-hand side (division
 // by zero) is raised ONLY for the rows where the left operand does not
 // already decide the result.  A FALSE AND-guard must suppress the RHS error
@@ -961,13 +967,12 @@ TEST(DifferentialTest, Evaluate_LogicalShortCircuitErrors_MatchAcrossPaths) {
   DifferentialTally tally;
   for (const Expression& expr : guards) {
     CheckScalarStage(expr, IntSchema(), rows);
-    auto program = BytecodeCompiler::Compile(expr, IntSchema());
+    auto program = CompileStageForDiff(expr, IntSchema());
     for (size_t r = 0; r < rows.size(); ++r) {
-      tally.Compare(
-          "shortcircuit/row" + std::to_string(r),
-          DescribeRow(IntSchema(), rows[r]),
-          {{"ast", EvaluateAst(expr, rows[r], IntSchema())},
-           {"bytecode", EvaluateBytecode(program, IntSchema(), rows[r])}});
+      tally.Compare("shortcircuit/row" + std::to_string(r),
+                    DescribeRow(IntSchema(), rows[r]),
+                    {{"ast", EvaluateAst(expr, rows[r], IntSchema())},
+                     {"stage", EvaluateStage(program, IntSchema(), rows[r])}});
     }
   }
   tally.Summarize("logical short-circuit");
@@ -987,14 +992,13 @@ TEST(DifferentialTest, Evaluate_LikePatterns_MatchesAcrossPaths) {
     const Expression expr =
         BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kLike,
                             ConstantValueExp(TextValue(pattern)));
-    auto program = BytecodeCompiler::Compile(expr, StringSchema());
+    auto program = CompileStageForDiff(expr, StringSchema());
     CheckScalarStage(expr, StringSchema(), rows);
     for (const Row& row : rows) {
-      tally.Compare(
-          "like/cell" + std::to_string(cell++),
-          "s=" + DescribeValue(row[0]) + ",pattern=" + pattern,
-          {{"ast", EvaluateAst(expr, row, StringSchema())},
-           {"bytecode", EvaluateBytecode(program, StringSchema(), row)}});
+      tally.Compare("like/cell" + std::to_string(cell++),
+                    "s=" + DescribeValue(row[0]) + ",pattern=" + pattern,
+                    {{"ast", EvaluateAst(expr, row, StringSchema())},
+                     {"stage", EvaluateStage(program, StringSchema(), row)}});
     }
   }
   const std::vector<const char*> not_like_patterns{"abc", "a%", "%c"};
@@ -1002,14 +1006,13 @@ TEST(DifferentialTest, Evaluate_LikePatterns_MatchesAcrossPaths) {
     const Expression expr =
         BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kNotLike,
                             ConstantValueExp(TextValue(pattern)));
-    auto program = BytecodeCompiler::Compile(expr, StringSchema());
+    auto program = CompileStageForDiff(expr, StringSchema());
     CheckScalarStage(expr, StringSchema(), rows);
     for (const Row& row : rows) {
-      tally.Compare(
-          "not-like/cell" + std::to_string(cell++),
-          "s=" + DescribeValue(row[0]) + ",pattern=" + pattern,
-          {{"ast", EvaluateAst(expr, row, StringSchema())},
-           {"bytecode", EvaluateBytecode(program, StringSchema(), row)}});
+      tally.Compare("not-like/cell" + std::to_string(cell++),
+                    "s=" + DescribeValue(row[0]) + ",pattern=" + pattern,
+                    {{"ast", EvaluateAst(expr, row, StringSchema())},
+                     {"stage", EvaluateStage(program, StringSchema(), row)}});
     }
   }
   const std::vector<Row> pair_rows{
@@ -1021,25 +1024,25 @@ TEST(DifferentialTest, Evaluate_LikePatterns_MatchesAcrossPaths) {
   const Expression like_column = BinaryExpressionExp(
       ColumnValueExp("s"), BinaryOperation::kLike, ColumnValueExp("t"));
   CheckScalarStage(like_column, StringSchema(), pair_rows);
-  auto like_program = BytecodeCompiler::Compile(like_column, StringSchema());
+  auto like_program = CompileStageForDiff(like_column, StringSchema());
   for (size_t r = 0; r < pair_rows.size(); ++r) {
     tally.Compare(
         "like/columns/row" + std::to_string(r),
         DescribeRow(StringSchema(), pair_rows[r]),
         {{"ast", EvaluateAst(like_column, pair_rows[r], StringSchema())},
-         {"bytecode",
-          EvaluateBytecode(like_program, StringSchema(), pair_rows[r])}});
+         {"stage", EvaluateStage(like_program, StringSchema(), pair_rows[r])}});
   }
   // Non-string operand: both paths must raise the unified message.
   const Row bad_row({Value(int64_t{5}), Value()});
   const Expression like_int =
       BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kLike,
                           ConstantValueExp(TextValue("a%")));
-  auto bad_program = BytecodeCompiler::Compile(like_int, IntSchema());
+  auto bad_program = CompileStageForDiff(like_int, IntSchema());
   tally.Compare(
       "like/non-string", "i=5,pattern=a%",
       {{"ast", EvaluateAst(like_int, bad_row, IntSchema())},
-       {"bytecode", EvaluateBytecode(bad_program, IntSchema(), bad_row)}});
+       {"stage", EvaluateStage(bad_program, IntSchema(), bad_row)},
+       {"executor", EvaluateDetailPath(like_int, bad_row, IntSchema())}});
   tally.Summarize("like");
 }
 
@@ -1120,30 +1123,30 @@ TEST(DifferentialTest, Evaluate_StringConcatenation_MatchesAcrossPaths) {
   DifferentialTally tally;
   const Expression concat = BinaryExpressionExp(
       ColumnValueExp("s"), BinaryOperation::kAdd, ColumnValueExp("t"));
-  auto program = BytecodeCompiler::Compile(concat, StringSchema());
+  auto program = CompileStageForDiff(concat, StringSchema());
   for (size_t r = 0; r < rows.size(); ++r) {
     tally.Compare(
         "concat/row" + std::to_string(r), DescribeRow(StringSchema(), rows[r]),
         {{"ast", EvaluateAst(concat, rows[r], StringSchema())},
          {"executor", EvaluateDetailPath(concat, rows[r], StringSchema())},
-         {"bytecode", EvaluateBytecode(program, StringSchema(), rows[r])}});
+         {"stage", EvaluateStage(program, StringSchema(), rows[r])}});
   }
   const Schema mixed_schema("mixed", {Column("i", ValueType::kInt64),
                                       Column("s", ValueType::kVarChar)});
   const Row mixed({Value(int64_t{5}), TextValue("x")});
   const Expression mixed_expr = BinaryExpressionExp(
       ColumnValueExp("i"), BinaryOperation::kAdd, ColumnValueExp("s"));
-  auto mixed_program = BytecodeCompiler::Compile(mixed_expr, mixed_schema);
+  auto mixed_program = CompileStageForDiff(mixed_expr, mixed_schema);
   tally.Compare(
       "concat/mixed-type", DescribeRow(mixed_schema, mixed),
       {{"ast", EvaluateAst(mixed_expr, mixed, mixed_schema)},
        {"executor", EvaluateDetailPath(mixed_expr, mixed, mixed_schema)},
-       {"bytecode", EvaluateBytecode(mixed_program, mixed_schema, mixed)}});
+       {"stage", EvaluateStage(mixed_program, mixed_schema, mixed)}});
   tally.Summarize("concat");
 }
 
 TEST(DifferentialTest,
-     AuditInCollationConflictsSurviveRewritesAndBytecodeFallback) {
+     AuditInCollationConflictsSurviveRewritesAndStageFallback) {
   const Schema schema("t", {Column("s", ValueType::kVarChar)});
   const Row row({Value("a").WithCollation(1)});
   const Expression conflict = InExpressionExp(
@@ -1152,7 +1155,10 @@ TEST(DifferentialTest,
   const auto rewritten =
       ExpressionRewriter(ExpressionRuleSet::Default()).Rewrite(conflict);
   EXPECT_FALSE(rewritten->TryEvaluate(row, schema).HasValue());
-  EXPECT_FALSE(BytecodeCompiler::Compile(conflict, schema).has_value());
+  if (const auto stage = CompileStageForDiff(conflict, schema);
+      stage.has_value()) {
+    EXPECT_EQ(EvaluateStage(stage, schema, row).kind, Attempt::Kind::kThrow);
+  }
   const Expression short_circuit = InExpressionExp(
       ColumnValueExp("s"), {ConstantValueExp(Value("a").WithCollation(1)),
                             ConstantValueExp(Value("A").WithCollation(2))});
@@ -1195,8 +1201,7 @@ TEST(DifferentialTest, EmptyInPreservesProbeErrorsAndReturnsFalseForNull) {
       BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kAdd,
                           ConstantValueExp(Value(int64_t{1})));
   const Expression expr = InExpressionExp(probe, {});
-  const auto program = BytecodeCompiler::Compile(expr, schema);
-  ASSERT_TRUE(program.has_value());
+  const auto program = CompileStageForDiff(expr, schema);
   DifferentialTally tally;
   for (const Value& v : {Value(), Value(1), Value(kInt64Max)}) {
     const Row row({v, Value(0)});
@@ -1207,7 +1212,7 @@ TEST(DifferentialTest, EmptyInPreservesProbeErrorsAndReturnsFalseForNull) {
     }
     tally.Compare("empty IN", DescribeRow(schema, row),
                   {{"ast", ast},
-                   {"bytecode", EvaluateBytecode(program, schema, row)},
+                   {"stage", EvaluateStage(program, schema, row)},
                    {"executor", EvaluateDetailPath(expr, row, schema)}},
                   overflow ? std::nullopt : std::optional(Value(false)));
   }
@@ -1225,12 +1230,12 @@ TEST(DifferentialTest, Evaluate_CaseAndIn_MatchesAcrossPaths) {
   for (const CaseCell& cell : BuildCaseCells()) {
     SCOPED_TRACE(cell.name);
     CheckScalarStage(cell.expression, schema, rows);
-    auto program = BytecodeCompiler::Compile(cell.expression, schema);
+    auto program = CompileStageForDiff(cell.expression, schema);
     for (size_t r = 0; r < rows.size(); ++r) {
       tally.Compare(cell.name + "/row" + std::to_string(r),
                     DescribeRow(schema, rows[r]),
                     {{"ast", EvaluateAst(cell.expression, rows[r], schema)},
-                     {"bytecode", EvaluateBytecode(program, schema, rows[r])}},
+                     {"stage", EvaluateStage(program, schema, rows[r])}},
                     cell.oracles[r]);
     }
   }
@@ -1238,12 +1243,12 @@ TEST(DifferentialTest, Evaluate_CaseAndIn_MatchesAcrossPaths) {
   for (const InCell& cell : BuildInCells()) {
     SCOPED_TRACE(cell.name);
     CheckScalarStage(cell.expression, schema, rows);
-    auto program = BytecodeCompiler::Compile(cell.expression, schema);
+    auto program = CompileStageForDiff(cell.expression, schema);
     for (size_t r = 0; r < rows.size(); ++r) {
       tally.Compare(cell.name + "/row" + std::to_string(r),
                     DescribeRow(schema, rows[r]),
                     {{"ast", EvaluateAst(cell.expression, rows[r], schema)},
-                     {"bytecode", EvaluateBytecode(program, schema, rows[r])}},
+                     {"stage", EvaluateStage(program, schema, rows[r])}},
                     cell.oracles[r]);
     }
   }
@@ -1319,16 +1324,17 @@ TEST(DifferentialTest, Evaluate_DateFunctions_MatchesAcrossPaths) {
       Value(),
   };
   for (size_t c = 0; c < folded.size(); ++c) {
-    auto program = BytecodeCompiler::Compile(folded[c].second, DateSchema());
+    auto program = CompileStageForDiff(folded[c].second, DateSchema());
     tally.Compare(
         folded[c].first, "literal",
         {{"ast", EvaluateAst(folded[c].second, empty_row, DateSchema())},
-         {"bytecode", EvaluateBytecode(program, DateSchema(), empty_row)}},
+         {"stage", EvaluateStage(program, DateSchema(), empty_row)},
+         {"executor",
+          EvaluateDetailPath(folded[c].second, empty_row, DateSchema())}},
         oracles[c]);
   }
 
-  // Column argument: function shapes are bytecode-unsupported today; the
-  // oracle pins the AST behaviour while the skip is displayed.
+  // Column argument: stage evaluation + relational fallback vs AST.
   const std::vector<Row> date_rows{
       Row({Value::Date("1994-01-01"), Value::Date("1996-04-05")}),
       Row({Value(), Value::Date("1996-04-05")}),
@@ -1352,15 +1358,16 @@ TEST(DifferentialTest, Evaluate_DateFunctions_MatchesAcrossPaths) {
       {Value(int64_t{1}), Value()},
   };
   for (size_t c = 0; c < column_forms.size(); ++c) {
-    auto program =
-        BytecodeCompiler::Compile(column_forms[c].second, DateSchema());
+    auto program = CompileStageForDiff(column_forms[c].second, DateSchema());
     for (size_t r = 0; r < date_rows.size(); ++r) {
       tally.Compare(
           column_forms[c].first + "/row" + std::to_string(r),
           DescribeRow(DateSchema(), date_rows[r]),
           {{"ast",
             EvaluateAst(column_forms[c].second, date_rows[r], DateSchema())},
-           {"bytecode", EvaluateBytecode(program, DateSchema(), date_rows[r])}},
+           {"stage", EvaluateStage(program, DateSchema(), date_rows[r])},
+           {"executor", EvaluateDetailPath(column_forms[c].second, date_rows[r],
+                                           DateSchema())}},
           column_oracles[c][r]);
     }
   }
@@ -1468,7 +1475,7 @@ TEST(DifferentialTest, UnaryStagesMatchAstValuesNullsAndErrors) {
 }
 
 TEST(DifferentialTest,
-     CompileSelection_SupportedOperations_MatchesAstAndBytecode) {
+     CompileSelection_SupportedOperations_MatchesAstAndStage) {
   const std::vector<std::pair<std::string, BinaryOperation>> operations{
       {"eq", BinaryOperation::kEquals},
       {"ne", BinaryOperation::kNotEquals},
@@ -1488,18 +1495,14 @@ TEST(DifferentialTest,
     ASSERT_EQ(jit.has_value(), JitInt64Kernels::Available());
     const Expression expr = BinaryExpressionExp(
         ColumnValueExp("i"), op, ConstantValueExp(Value(kConstant)));
-    auto program = BytecodeCompiler::Compile(expr, filter_schema);
-    if (!program.has_value()) {
-      FAIL() << "compilation unexpectedly failed: " << op_name;
-      return;
-    }
+    const auto program = CompileStageForDiff(expr, filter_schema);
+    ASSERT_TRUE(program.has_value()) << op_name;
     for (const std::optional<int64_t>& sample : samples) {
       const Row row({sample ? Value(*sample) : Value()});
       const Value ast = expr->Evaluate(row, filter_schema);
-      const Value bytecode =
-          program->EvaluateBatch(MakeSingleRowChunk(filter_schema, row))
-              .ValueAt(0);
-      EXPECT_EQ(ast, bytecode) << op_name;
+      const Attempt stage_res = EvaluateStage(program, filter_schema, row);
+      ASSERT_EQ(stage_res.kind, Attempt::Kind::kValue) << op_name;
+      EXPECT_EQ(ast, stage_res.value) << op_name;
       if (!jit) continue;
       const int64_t value = sample.value_or(kConstant);
       const uint64_t missing = !sample.has_value();
@@ -1517,8 +1520,7 @@ TEST(DifferentialTest,
   }
 }
 
-TEST(DifferentialTest,
-     CompileStage_LinearTransformation_MatchesAstAndBytecode) {
+TEST(DifferentialTest, CompileStage_LinearTransformation_MatchesAstAndStage) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP() << "LLVM JIT unavailable";
   using enum LambScalar::Kind;
   const LambScalar stage{{{kInput, 0},
@@ -1536,19 +1538,16 @@ TEST(DifferentialTest,
       BinaryExpressionExp(ColumnValueExp("i"), BinaryOperation::kMultiply,
                           ConstantValueExp(Value(kMultiplier))),
       BinaryOperation::kAdd, ConstantValueExp(Value(kAddend)));
-  auto program = BytecodeCompiler::Compile(expr, projection_schema);
-  if (!program.has_value()) {
-    FAIL();
-    return;
-  }
+  const auto program = CompileStageForDiff(expr, projection_schema);
+  ASSERT_TRUE(program.has_value());
   for (const int64_t sample :
        {int64_t{0}, int64_t{1}, int64_t{-3}, int64_t{9999999}}) {
     const Row row({Value(sample)});
     const Value ast = expr->Evaluate(row, projection_schema);
-    const Value bytecode =
-        program->EvaluateBatch(MakeSingleRowChunk(projection_schema, row))
-            .ValueAt(0);
-    EXPECT_EQ(ast, bytecode) << "jit-projection i=" << sample;
+    const Attempt stage_res = EvaluateStage(program, projection_schema, row);
+    ASSERT_EQ(stage_res.kind, Attempt::Kind::kValue)
+        << "jit-projection i=" << sample;
+    EXPECT_EQ(ast, stage_res.value) << "jit-projection i=" << sample;
     int64_t jit_out = 0;
     const LambScalar::Input column{&sample, nullptr};
     const int64_t literals[] = {kMultiplier, kAddend};
@@ -1556,7 +1555,7 @@ TEST(DifferentialTest,
     ASSERT_EQ(jit->RunStage(&column, literals, nullptr, 1, &jit_out, &missing),
               1);
     EXPECT_EQ(missing, 0);
-    EXPECT_EQ(bytecode, Value(jit_out)) << "jit-projection i=" << sample;
+    EXPECT_EQ(ast, Value(jit_out)) << "jit-projection i=" << sample;
   }
 }
 
@@ -1633,11 +1632,11 @@ TEST(DifferentialTest, GenerateArrayIntegerBoundariesAgreeAcrossEngines) {
     EXPECT_EQ(detail.value.ArrayElementSqlType(),
               ast.value.ArrayElementSqlType());
     EXPECT_EQ(detail.value.ArrayElements(), ast.value.ArrayElements());
-    const auto bytecode = BytecodeCompiler::Compile(expression, schema);
-    if (bytecode.has_value()) {
-      const Attempt vm = EvaluateBytecode(bytecode, schema, row);
-      ASSERT_EQ(vm.kind, Attempt::Kind::kValue) << vm.note;
-      EXPECT_EQ(vm.value.ArrayElements(), ast.value.ArrayElements());
+    const auto stage = CompileStageForDiff(expression, schema);
+    if (stage.has_value()) {
+      const Attempt stage_res = EvaluateStage(stage, schema, row);
+      ASSERT_EQ(stage_res.kind, Attempt::Kind::kValue) << stage_res.note;
+      EXPECT_EQ(stage_res.value.ArrayElements(), ast.value.ArrayElements());
     }
   }
 }
@@ -1774,13 +1773,11 @@ TEST(DifferentialTest, EvaluateDetailPath_ConcatNull_MatchesCanonical) {
 }
 
 TEST(DifferentialTest, AuditMixedUnsignedDivisionAndModulo) {
-  const Schema schema("numbers", {Column("i", ValueType::kInt64),
-                                  Column("j", ValueType::kInt64)});
   DifferentialTally tally;
   // For integer division/modulo (DIV, MOD, and binary %; binary / promotes to
   // DOUBLE per GoogleSQL), a negative dividend over a UINT64 divisor keeps the
   // mathematical sign, and a UINT64 dividend over a negative divisor is an
-  // error on every evaluation path (AST, bytecode, relational; project
+  // error on every evaluation path (AST, stage, relational; project
   // decision, 2026-11-20).  nullopt marks "must raise".
   for (const auto& [row, quotient, remainder] :
        std::vector<std::tuple<Row, std::optional<Value>, std::optional<Value>>>{
@@ -1789,11 +1786,16 @@ TEST(DifferentialTest, AuditMixedUnsignedDivisionAndModulo) {
             std::nullopt},
            {Row({Value(int64_t{-1}).WithUnsigned(), Value(-2)}), std::nullopt,
             std::nullopt}}) {
+    Column ci("i", ValueType::kInt64);
+    ci.SetUnsigned(row[0].IsUnsigned());
+    Column cj("j", ValueType::kInt64);
+    cj.SetUnsigned(row[1].IsUnsigned());
+    const Schema row_schema("numbers", {ci, cj});
     const auto check = [&](const std::string& name,
                            const Expression& expression,
                            const std::optional<Value>& expected) {
-      const auto program = BytecodeCompiler::Compile(expression, schema);
-      const Attempt ast = EvaluateAst(expression, row, schema);
+      const auto program = CompileStageForDiff(expression, row_schema);
+      const Attempt ast = EvaluateAst(expression, row, row_schema);
       if (!expected.has_value()) {
         EXPECT_EQ(ast.kind, Attempt::Kind::kThrow)
             << name << " [" << row.ToString() << "] must raise";
@@ -1801,8 +1803,8 @@ TEST(DifferentialTest, AuditMixedUnsignedDivisionAndModulo) {
       tally.Compare(
           name, row.ToString(),
           {{"ast", ast},
-           {"bytecode", EvaluateBytecode(program, schema, row)},
-           {"relational", EvaluateDetailPath(expression, row, schema)}},
+           {"stage", EvaluateStage(program, row_schema, row)},
+           {"relational", EvaluateDetailPath(expression, row, row_schema)}},
           expected);
     };
     for (const auto& [name, expected] :
@@ -1833,12 +1835,12 @@ TEST(DifferentialTest, AuditDateExtractKeepsSignedAndWideYears) {
                                                       {"extract_month", 3},
                                                       {"extract_day", 14}}) {
       const auto expression = FunctionCallExp(function, {ColumnValueExp("d")});
-      const auto program = BytecodeCompiler::Compile(expression, schema);
+      const auto program = CompileStageForDiff(expression, schema);
       ASSERT_TRUE(program.has_value());
       tally.Compare(
           function, std::to_string(year),
           {{"ast", EvaluateAst(expression, row, schema)},
-           {"bytecode", EvaluateBytecode(program, schema, row)},
+           {"stage", EvaluateStage(program, schema, row)},
            {"relational", EvaluateDetailPath(expression, row, schema)}},
           Value(expected));
     }
@@ -1847,31 +1849,6 @@ TEST(DifferentialTest, AuditDateExtractKeepsSignedAndWideYears) {
 }
 
 TEST(DifferentialTest, AuditRowInMaskMultiWordAndThreeValuedParity) {
-  struct ScopedEnv {  // NOLINT(cppcoreguidelines-special-member-functions):
-                      // scope-owned cleanup.
-    const char* name;
-    std::string prev;
-    bool had_prev{false};
-    ScopedEnv(const char* n, const char* val) : name(n) {
-      if (const char* cur = ::tinylamb::platform::GetEnv(name)) {
-        prev = cur;
-        had_prev = true;
-      }
-      if (val != nullptr) {
-        ::tinylamb::platform::SetEnv(name, val, 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv(name);
-      }
-    }
-    ~ScopedEnv() {
-      if (had_prev) {
-        ::tinylamb::platform::SetEnv(name, prev.c_str(), 1);
-      } else {
-        ::tinylamb::platform::UnsetEnv(name);
-      }
-    }
-  };
-
   const Schema schema(
       "nums", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
   const Expression struct_expr = FunctionCallExp(
@@ -1889,25 +1866,8 @@ TEST(DifferentialTest, AuditRowInMaskMultiWordAndThreeValuedParity) {
   const Expression in_expr = InExpressionExp(struct_expr, candidates);
   const Expression not_in_expr =
       UnaryExpressionExp(in_expr, UnaryOperation::kNot);
-
-  std::optional<BytecodeProgram> in_on;
-  std::optional<BytecodeProgram> not_in_on;
-  {
-    ScopedEnv enable("TINYLAMB_DISABLE_ROW_IN_MASK", nullptr);
-    in_on = BytecodeCompiler::Compile(in_expr, schema);
-    not_in_on = BytecodeCompiler::Compile(not_in_expr, schema);
-  }
-  std::optional<BytecodeProgram> in_off;
-  std::optional<BytecodeProgram> not_in_off;
-  {
-    ScopedEnv disable("TINYLAMB_DISABLE_ROW_IN_MASK", "1");
-    in_off = BytecodeCompiler::Compile(in_expr, schema);
-    not_in_off = BytecodeCompiler::Compile(not_in_expr, schema);
-  }
-  ASSERT_TRUE(in_on.has_value());
-  ASSERT_TRUE(not_in_on.has_value());
-  EXPECT_FALSE(in_off.has_value());
-  EXPECT_FALSE(not_in_off.has_value());
+  const auto in_stage = CompileStageForDiff(in_expr, schema);
+  const auto not_in_stage = CompileStageForDiff(not_in_expr, schema);
 
   struct ProbeCase {
     Row row;
@@ -1931,14 +1891,14 @@ TEST(DifferentialTest, AuditRowInMaskMultiWordAndThreeValuedParity) {
                                       : Value(!probe.expected_in.Truthy());
     tally.Compare("row_in_mask", row.ToString(),
                   {{"ast", EvaluateAst(in_expr, row, schema)},
-                   {"bytecode_on", EvaluateBytecode(in_on, schema, row)},
+                   {"stage", EvaluateStage(in_stage, schema, row)},
                    {"relational", EvaluateDetailPath(in_expr, row, schema)}},
                   probe.expected_in);
 
     tally.Compare(
         "row_not_in_mask", row.ToString(),
         {{"ast", EvaluateAst(not_in_expr, row, schema)},
-         {"bytecode_on", EvaluateBytecode(not_in_on, schema, row)},
+         {"stage", EvaluateStage(not_in_stage, schema, row)},
          {"relational", EvaluateDetailPath(not_in_expr, row, schema)}},
         expected_not_in);
   }
@@ -2143,13 +2103,13 @@ TEST(DifferentialTest, NumericArithmeticComparisonCastAndBoundaries) {
     if (expr->Type() == TypeTag::kFunctionCallExp)
       CheckScalarStage(expr, schema, rows);
     const Expression rewritten = rewriter.Rewrite(expr);
-    const auto bytecode = BytecodeCompiler::Compile(expr, schema);
+    const auto stage = CompileStageForDiff(expr, schema);
     for (const Row& row : rows) {
       const std::string input = DescribeRow(schema, row);
       const Attempt ast = EvaluateAst(expr, row, schema);
       const Attempt rewritten_ast = EvaluateAst(rewritten, row, schema);
       const Attempt detail = EvaluateDetailPath(expr, row, schema);
-      const Attempt vm = EvaluateBytecode(bytecode, schema, row);
+      const Attempt stage_res = EvaluateStage(stage, schema, row);
 
       if (ast.kind == Attempt::Kind::kValue) {
         ExpectDeclaredTypeMatchesValue(expr, schema, ast.value, name);
@@ -2162,7 +2122,7 @@ TEST(DifferentialTest, NumericArithmeticComparisonCastAndBoundaries) {
       tally.Compare(name, input,
                     {{"ast", ast},
                      {"rewritten_ast", rewritten_ast},
-                     {"bytecode", vm},
+                     {"stage", stage_res},
                      {"relational", detail}});
     }
   }
@@ -2258,18 +2218,18 @@ TEST(DifferentialTest, StructComparisonOrderingAndHashParity) {
   DifferentialTally tally;
   for (const auto& [name, expr] : cases) {
     const Expression rewritten = rewriter.Rewrite(expr);
-    const auto bytecode = BytecodeCompiler::Compile(expr, schema);
+    const auto stage = CompileStageForDiff(expr, schema);
     for (const Row& row : rows) {
       const std::string input = DescribeRow(schema, row);
       const Attempt ast = EvaluateAst(expr, row, schema);
       const Attempt rewritten_ast = EvaluateAst(rewritten, row, schema);
       const Attempt detail = EvaluateDetailPath(expr, row, schema);
-      const Attempt vm = EvaluateBytecode(bytecode, schema, row);
+      const Attempt stage_res = EvaluateStage(stage, schema, row);
 
       tally.Compare(name, input,
                     {{"ast", ast},
                      {"rewritten_ast", rewritten_ast},
-                     {"bytecode", vm},
+                     {"stage", stage_res},
                      {"relational", detail}});
     }
   }
@@ -2342,18 +2302,18 @@ TEST(DifferentialTest, VectorCosineDistanceAndCastParity) {
   DifferentialTally tally;
   for (const auto& [name, expr] : cases) {
     const Expression rewritten = rewriter.Rewrite(expr);
-    const auto bytecode = BytecodeCompiler::Compile(expr, schema);
+    const auto stage = CompileStageForDiff(expr, schema);
     for (const Row& row : rows) {
       const std::string input = DescribeRow(schema, row);
       const Attempt ast = EvaluateAst(expr, row, schema);
       const Attempt rewritten_ast = EvaluateAst(rewritten, row, schema);
       const Attempt detail = EvaluateDetailPath(expr, row, schema);
-      const Attempt vm = EvaluateBytecode(bytecode, schema, row);
+      const Attempt stage_res = EvaluateStage(stage, schema, row);
 
       tally.Compare(name, input,
                     {{"ast", ast},
                      {"rewritten_ast", rewritten_ast},
-                     {"bytecode", vm},
+                     {"stage", stage_res},
                      {"relational", detail}});
     }
   }
@@ -2445,18 +2405,18 @@ TEST(DifferentialTest, SubstrAsciiUtf8AndEdgeCaseParity) {
   DifferentialTally tally;
   for (const auto& [name, expr] : cases) {
     const Expression rewritten = rewriter.Rewrite(expr);
-    const auto bytecode = BytecodeCompiler::Compile(expr, schema);
+    const auto stage = CompileStageForDiff(expr, schema);
     for (const Row& row : rows) {
       const std::string input = DescribeRow(schema, row);
       const Attempt ast = EvaluateAst(expr, row, schema);
       const Attempt rewritten_ast = EvaluateAst(rewritten, row, schema);
       const Attempt detail = EvaluateDetailPath(expr, row, schema);
-      const Attempt vm = EvaluateBytecode(bytecode, schema, row);
+      const Attempt stage_res = EvaluateStage(stage, schema, row);
 
       tally.Compare(name, input,
                     {{"ast", ast},
                      {"rewritten_ast", rewritten_ast},
-                     {"bytecode", vm},
+                     {"stage", stage_res},
                      {"relational", detail}});
     }
   }
@@ -2505,13 +2465,13 @@ TEST(DifferentialTest, CastInt64ToDateBoundaryAndSignedZeroAndShortCircuit) {
   DifferentialTally tally;
   for (const auto& [name, expr] : cases) {
     const Expression rewritten = rewriter.Rewrite(expr);
-    const auto bytecode = BytecodeCompiler::Compile(expr, schema);
+    const auto stage = CompileStageForDiff(expr, schema);
     for (const Row& row : rows) {
       const std::string input = DescribeRow(schema, row);
       tally.Compare(name, input,
                     {{"ast", EvaluateAst(expr, row, schema)},
                      {"rewritten_ast", EvaluateAst(rewritten, row, schema)},
-                     {"bytecode", EvaluateBytecode(bytecode, schema, row)},
+                     {"stage", EvaluateStage(stage, schema, row)},
                      {"relational", EvaluateDetailPath(expr, row, schema)}});
     }
   }

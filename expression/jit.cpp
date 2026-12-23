@@ -40,7 +40,6 @@
 #include "common/string_util.hpp"
 #include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/evaluation_context.hpp"
@@ -2386,7 +2385,6 @@ using std::string_view;
 using std::vector;
 using BO = BinaryOperation;
 using UO = UnaryOperation;
-using Op = BytecodeOp;
 using Agg = JitStageAggKind;
 using OptK = optional<JitInt64Kernels>;
 using Clock = std::chrono::steady_clock;

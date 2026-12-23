@@ -18,13 +18,13 @@
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/pipeline/pipeline_ops.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "expression/jit.hpp"
 #include "expression/lamb_scalar.hpp"
+#include "expression/tier_c0.hpp"
 #include "expression/tile_view.hpp"
 #include "type/column.hpp"
 #include "type/column_name.hpp"
@@ -37,8 +37,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using tinylamb::BinaryExpressionExp;
 using tinylamb::BinaryOperation;
-using tinylamb::BytecodeCompiler;
-using tinylamb::BytecodeProgram;
 using tinylamb::Column;
 using tinylamb::ColumnName;
 using tinylamb::ColumnValueExp;
@@ -51,6 +49,7 @@ using tinylamb::LambLiteralFrame;
 using tinylamb::LambProjectionStage;
 using tinylamb::LambScalar;
 using tinylamb::Row;
+using tinylamb::RunStageTierC0;
 using tinylamb::Schema;
 using tinylamb::TileArena;
 using tinylamb::TileArenaBilling;
@@ -92,17 +91,17 @@ double MeasureMedianMs(Fn&& fn, size_t reps, uint64_t expected,
 }
 
 void PrintRow(std::string_view label, size_t rows, uint64_t hits, double ast_ms,
-              double bc_ms, double jit_ms, double compile_ms) {
+              double c0_ms, double jit_ms, double compile_ms) {
   const double vs_ast = ast_ms / std::max(1e-6, jit_ms);
-  const double vs_bc = bc_ms / std::max(1e-6, jit_ms);
+  const double vs_c0 = c0_ms / std::max(1e-6, jit_ms);
   const double mrows_s =
       (static_cast<double>(rows) / 1e6) / (std::max(1e-6, jit_ms) / 1e3);
   std::cout << std::left << std::setw(28) << label << " | " << std::right
             << "flat | " << std::setw(8) << hits << " | " << std::fixed
             << std::setprecision(3) << std::setw(7) << ast_ms << " | "
-            << std::setw(7) << bc_ms << " | " << std::setw(7) << jit_ms << " | "
+            << std::setw(7) << c0_ms << " | " << std::setw(7) << jit_ms << " | "
             << std::setprecision(2) << std::setw(6) << vs_ast << "x | "
-            << std::setw(5) << vs_bc << "x | " << std::setprecision(1)
+            << std::setw(5) << vs_c0 << "x | " << std::setprecision(1)
             << std::setw(7) << mrows_s << " | " << std::setprecision(2)
             << std::setw(6) << compile_ms << "\n";
 }
@@ -175,8 +174,6 @@ int main(int argc, char** argv) try {
                             ConstantValueExp(Value(int64_t{42}))));
   };
   const Expression pred = predicate(250);
-  std::optional<BytecodeProgram> bc = BytecodeCompiler::Compile(
-      pred, schema, BytecodeCompiler::Context::kFilter);
   auto elapsed_ms = [](Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start)
         .count();
@@ -197,7 +194,6 @@ int main(int argc, char** argv) try {
                                    std::move(kernel)},
         std::move(inputs)};
   };
-  if (!bc) throw std::runtime_error("Failed to compile bytecode filter");
 
   auto run_ast = [&]() -> uint64_t {
     uint64_t hits = 0;
@@ -206,15 +202,6 @@ int main(int argc, char** argv) try {
       if (!v.IsNull() && v.Truthy()) {
         ++hits;
       }
-    }
-    return hits;
-  };
-  auto run_bc = [&]() -> uint64_t {
-    ColumnVector res = bc->TryEvaluateBatch(chunk).MoveValue();
-    const auto& ints = res.IntegerData();
-    uint64_t hits = 0;
-    for (size_t i = 0; i < rows; ++i) {
-      hits += static_cast<uint64_t>(ints[i] != 0);
     }
     return hits;
   };
@@ -245,7 +232,6 @@ int main(int argc, char** argv) try {
   const uint64_t expected = run_ast();
   uint64_t sink = 0;
   const double ast_ms = MeasureMedianMs(run_ast, 3, expected, sink);
-  const double bc_ms = MeasureMedianMs(run_bc, 5, expected, sink);
   // CompileStage materializes the kernel during binding. CompileMilliseconds
   // reports the resident module's compile cost even on a cache hit.
   const auto bind_start = Clock::now();
@@ -256,6 +242,16 @@ int main(int argc, char** argv) try {
   const auto first_hits = execute(cold);
   const double first_ms = elapsed_ms(first_start);
   verify(pred, first_hits);
+  auto run_c0 = [&]() -> uint64_t {
+    const auto& [stage, inputs] = cold;
+    const uint64_t hits = RunStageTierC0(
+        {}, &stage.stage.program, {}, nullptr, 0, rows, inputs.data(),
+        stage.literals.data(), selected.data(), nullptr);
+    if (hits > rows) throw std::runtime_error("Tier C0 filter failed");
+    return hits;
+  };
+  const double c0_ms = MeasureMedianMs(run_c0, 5, expected, sink);
+  verify(pred, expected);
   const auto rebind_start = Clock::now();
   auto rebound = bind(pred);
   const double rebind_ms = elapsed_ms(rebind_start);
@@ -272,12 +268,12 @@ int main(int argc, char** argv) try {
   verify(pred, execute(rebound));
 
   std::cout << "Benchmark                    | Mode |     Hits |  AST ms |   "
-               "BC ms |  "
-               "JIT ms |  vsAST | vsBC  | Mrows/s | CompMs\n"
+               "C0 ms |  "
+               "JIT ms |  vsAST | vsC0  | Mrows/s | CompMs\n"
                "-----------------------------+------+----------+---------+-----"
                "----+--"
                "-------+--------+-------+---------+-------\n";
-  PrintRow("Filter (a>=250&b<200) OR c=42", rows, expected, ast_ms, bc_ms,
+  PrintRow("Filter (a>=250&b<200) OR c=42", rows, expected, ast_ms, c0_ms,
            jit_ms, compile_ms);
   std::cout << std::fixed << std::setprecision(6) << "rows=" << rows
             << " bind_ms=" << bind_ms << " first_filter_ms=" << first_ms
