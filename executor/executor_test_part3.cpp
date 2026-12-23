@@ -106,7 +106,8 @@ TEST_F(ExecutorTest, CachedMembershipKeepsUnknownAndNegation) {
   const auto plan = RelationalExplain(*rs_, query, /*analyze=*/true);
 
   ASSERT_EQ(rows.size(), 12U);
-  EXPECT_GT(StatsValue(plan, "correlated_result_cache_hits="), 0) << plan;
+  EXPECT_NE(plan.find("rbo:apply_decorrelate"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("SharedCteScan"), std::string::npos) << plan;
   for (size_t i = 0; i < rows.size(); ++i) {
     EXPECT_EQ(rows[i][1], i < 5 ? Value(true) : Value());
     EXPECT_EQ(rows[i][2], i < 5 ? Value(false) : Value());
@@ -241,7 +242,8 @@ TEST_F(ExecutorTest, SharedCteColumnsShadowOuterValuesInSubqueryCache) {
 
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(rows.front()[0], Value(int64_t{31}));
-  EXPECT_GT(StatsValue(plan, "correlated_result_cache_hits="), 0) << plan;
+  EXPECT_NE(plan.find("SharedCteScan"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("call=%"), std::string::npos) << plan;
   ASSERT_EQ(correlated.size(), 32U);
   EXPECT_TRUE(correlated.front()[1].IsNull());
   for (size_t i = 1; i < correlated.size(); ++i) {

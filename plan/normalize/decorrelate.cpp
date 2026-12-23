@@ -384,11 +384,18 @@ bool SubtreeHasVolatileOrSample(
   });
 }
 
+bool IsMaterializedCteConsumerLeaf(const LogicalNode& node) {
+  return node.expr.operation == LO::kCteConsumer && node.kids.empty() &&
+         node.expr.cte_id != plan_ir::kInvalidCteId;
+}
+
 bool SubtreeHasOpaqueOp(const LogicalNode& node) {  // NOLINT(misc-no-recursion)
   const LE& e = node.expr;
   if (e.operation == LO::kDerivedPlan || e.derived_plan != nullptr ||
       e.operation == LO::kRecursiveCte || e.operation == LO::kCteAnchor ||
-      e.operation == LO::kCteProducer || e.operation == LO::kCteConsumer ||
+      e.operation == LO::kCteProducer ||
+      (e.operation == LO::kCteConsumer &&
+       !IsMaterializedCteConsumerLeaf(node)) ||
       e.relational_statement != nullptr) {
     return true;
   }
@@ -863,6 +870,11 @@ NodePtr CloneRenamedNode(const LogicalNode& src,  // NOLINT(misc-no-recursion)
   if (src.scan_filter) {
     out->scan_filter = RewriteExprRels(src.scan_filter, rel_map);
   }
+  if (out->expr.operation == LO::kCteConsumer && !out->expr.table.empty()) {
+    if (const auto it = rel_map.find(out->expr.table); it != rel_map.end()) {
+      out->expr.table = it->second;
+    }
+  }
   out->relations.reserve(src.relations.size());
   for (const Str& r : src.relations) {
     const auto it = rel_map.find(r);
@@ -901,8 +913,9 @@ bool CanCloneForMagicDomainImpl(
       e.operation == LO::kDerivedPlan || e.operation == LO::kSample ||
       e.operation == LO::kApply || e.operation == LO::kRecursiveCte ||
       e.operation == LO::kCteAnchor || e.operation == LO::kCteProducer ||
-      e.operation == LO::kCteConsumer || e.relational_statement != nullptr ||
-      !e.correlated_columns.empty()) {
+      (e.operation == LO::kCteConsumer &&
+       !IsMaterializedCteConsumerLeaf(node)) ||
+      e.relational_statement != nullptr || !e.correlated_columns.empty()) {
     return false;
   }
   if (ExprHasVolatile(node.scan_filter) ||
@@ -1098,7 +1111,8 @@ std::vector<Col> CollectNodeOutputCols(
     }
     return out;
   }
-  if (op == LO::kScan && ctx_memo != nullptr) {
+  if ((op == LO::kScan || IsMaterializedCteConsumerLeaf(node)) &&
+      ctx_memo != nullptr) {
     const auto& schemas = ctx_memo->GetTableSchemas();
     const Str& alias = node.relations.size() == 1 ? node.relations[0] : e.table;
     auto it = schemas.find(alias);
@@ -2440,7 +2454,8 @@ bool CanPushDependentJoin(const LogicalNode& e,  // NOLINT(misc-no-recursion)
   if (e.sample_barrier || op == LO::kSample || op == LO::kDerivedPlan ||
       le.derived_plan != nullptr || op == LO::kRecursiveCte ||
       op == LO::kCteAnchor || op == LO::kCteProducer ||
-      op == LO::kCteConsumer || le.relational_statement != nullptr) {
+      (op == LO::kCteConsumer && !IsMaterializedCteConsumerLeaf(e)) ||
+      le.relational_statement != nullptr) {
     return false;
   }
   if (!NodeRefsAnyCol(e, corr_cols)) {
@@ -3376,6 +3391,11 @@ DecorrelateOptions MergeNodeOptions(const LE& expr,
 
 void RefreshNodeRelations(LogicalNode& node) {
   if (node.kids.empty()) {
+    return;
+  }
+  if (node.expr.operation == LO::kCteAnchor && node.kids.size() == 2 &&
+      node.kids[1]) {
+    node.relations = node.kids[1]->relations;
     return;
   }
   StrVec rels;

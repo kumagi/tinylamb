@@ -2431,9 +2431,9 @@ TEST_F(SelectRewritesTest, DecorrelatesCorrelatedScalarAggregateOverCte) {
     }
     row = Row();
   }
-  // Correlated scalar aggregate over a CTE stays on SCALAR_SUBQUERY until
-  // plan/normalize/decorrelate.cpp supports kCteConsumer (follow-up); exact
-  // row parity and SharedCteScan remain enforced.
+  EXPECT_NE(plan_text.find("rbo:apply_decorrelate"), std::string::npos)
+      << plan_text;
+  EXPECT_EQ(plan_text.find("SCALAR_SUBQUERY"), std::string::npos) << plan_text;
   EXPECT_NE(plan_text.find("SharedCteScan"), std::string::npos) << plan_text;
 }
 

@@ -9453,4 +9453,103 @@ TEST_F(SqlEngineExtraTest,
           Row({Value(int64_t{1}), Value(int64_t{90}), Value(int64_t{40})})}));
 }
 
+TEST_F(SqlEngineExtraTest,
+       DecorrelatesMaterializedCteConsumerWithSpillAndExactExplain) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE cte_d_sales (cid INT64, grp INT64, amt DOUBLE);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO cte_d_sales VALUES "
+         "(1, 10, 100.0), (2, 10, 50.0), (3, 10, 30.0), "
+         "(4, 20, 40.0), (5, 20, 40.0), "
+         "(6, NULL, 999.0), (7, NULL, 1.0);");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  context_.reset();
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  auto explain_of = [&](const std::string& prefix, const std::string& sql) {
+    auto res = engine_->Execute(ro, prefix + sql);
+    EXPECT_TRUE(res.HasValue()) << prefix << sql << " -> " << res.GetStatus();
+    std::string out;
+    if (res.HasValue()) {
+      Row r;
+      while (res.Value().Next(&r)) {
+        if (r.Size() > 0) {
+          out.append(r[0].value.varchar_value);
+          out.push_back('\n');
+        }
+        r = Row();
+      }
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << prefix << sql;
+    }
+    return out;
+  };
+  auto count_substr = [](const std::string& text, std::string_view needle) {
+    size_t count = 0;
+    for (size_t pos = text.find(needle); pos != std::string::npos;
+         pos = text.find(needle, pos + needle.size())) {
+      ++count;
+    }
+    return count;
+  };
+
+  const std::string exists_sql =
+      "WITH totals AS ("
+      "  SELECT cid, grp, SUM(amt) AS tot FROM cte_d_sales GROUP BY cid, grp"
+      ") "
+      "SELECT t1.cid FROM totals t1 "
+      "WHERE EXISTS (SELECT 1 FROM totals t2 WHERE t2.grp < t1.grp) "
+      "ORDER BY t1.cid";
+  const std::string scalar_agg_sql =
+      "WITH totals AS ("
+      "  SELECT cid, grp, SUM(amt) AS tot FROM cte_d_sales GROUP BY cid, grp"
+      ") "
+      "SELECT t1.cid FROM totals t1 "
+      "WHERE t1.tot > ("
+      "  SELECT AVG(t2.tot) * 1.2 FROM totals t2 WHERE t1.grp = t2.grp"
+      ") ORDER BY t1.cid";
+
+  const std::string exists_plan = explain_of("EXPLAIN ", exists_sql);
+  EXPECT_NE(exists_plan.find("rbo:apply_decorrelate"), std::string::npos)
+      << exists_plan;
+  EXPECT_EQ(exists_plan.find("SCALAR_SUBQUERY"), std::string::npos)
+      << exists_plan;
+  EXPECT_EQ(exists_plan.find("call=%"), std::string::npos) << exists_plan;
+  EXPECT_EQ(count_substr(exists_plan, "SharedCteScan"), 2U) << exists_plan;
+
+  const std::string scalar_plan = explain_of("EXPLAIN ", scalar_agg_sql);
+  EXPECT_NE(scalar_plan.find("rbo:apply_decorrelate"), std::string::npos)
+      << scalar_plan;
+  EXPECT_EQ(scalar_plan.find("SCALAR_SUBQUERY"), std::string::npos)
+      << scalar_plan;
+  EXPECT_EQ(scalar_plan.find("call=%"), std::string::npos) << scalar_plan;
+  EXPECT_EQ(count_substr(scalar_plan, "SharedCteScan"), 2U) << scalar_plan;
+  EXPECT_EQ(scalar_plan.find("$djoin_"), std::string::npos) << scalar_plan;
+  EXPECT_NE(scalar_plan.find("LeftHashJoin"), std::string::npos) << scalar_plan;
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const bool prev_spill = budget.AlwaysSpillEnabled();
+  const ScopeExit reset_spill([&] { budget.SetTestAlwaysSpill(prev_spill); });
+  for (bool spill : {false, true}) {
+    budget.SetTestAlwaysSpill(spill);
+    const std::string exists_analyze =
+        explain_of("EXPLAIN ANALYZE ", exists_sql);
+    EXPECT_EQ(count_substr(exists_analyze, "(SharedCteMaterialize)"), 1U)
+        << "spill=" << spill << "\n"
+        << exists_analyze;
+    const std::string scalar_analyze =
+        explain_of("EXPLAIN ANALYZE ", scalar_agg_sql);
+    EXPECT_EQ(count_substr(scalar_analyze, "(SharedCteMaterialize)"), 1U)
+        << "spill=" << spill << "\n"
+        << scalar_analyze;
+    EXPECT_EQ(
+        RunSql(engine_.get(), &ro, exists_sql),
+        (std::vector<Row>{Row({Value(int64_t{4})}), Row({Value(int64_t{5})})}))
+        << "spill=" << spill;
+    EXPECT_EQ(RunSql(engine_.get(), &ro, scalar_agg_sql),
+              (std::vector<Row>{Row({Value(int64_t{1})})}))
+        << "spill=" << spill;
+  }
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

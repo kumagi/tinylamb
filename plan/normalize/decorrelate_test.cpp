@@ -1872,5 +1872,80 @@ TEST(DecorrelateTest, ProjectionOverGlobalAggregateUsesDFreeLeftOuter) {
   EXPECT_EQ(tree.root->kids[0]->tag_hint, "decorr_coalesce_cnt");
 }
 
+TEST(DecorrelateTest, MaterializedCteConsumerLeafDecorrelatesAndRenamesAlias) {
+  auto make_cte_leaf = [](const std::string& alias) {
+    const Schema sc(alias, {Column("k", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)});
+    return MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                              .table = alias,
+                              .output_schema = sc,
+                              .cte_name = "c",
+                              .cte_id = 0},
+                           {}, {alias});
+  };
+  cascades::Memo memo;
+  memo.SetTableSchemas(
+      {{"t1", Schema("t1", {Column("k", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)})},
+       {"t2", Schema("t2", {Column("k", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)})}});
+
+  // Outer and inner are materialized kCteConsumer leaves -> decorrelates via
+  // magic domain (non-equality correlation + kLimit forces
+  // TryPushDependentJoin) and renames the cloned kCteConsumer.expr.table to
+  // its fresh disjoint alias.
+  auto make_limit_sub = [](std::unique_ptr<LogicalNode> src) {
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("t1", "k")), BO::kLessThan,
+               ColumnValueExp(ColumnName("t2", "k")))},
+        std::move(src));
+    auto sort = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSort,
+           .target_list = {
+               NamedExpression("v", ColumnValueExp(ColumnName("t2", "v")))}},
+        std::move(sel));
+    return MakeUnaryLogicalNode(
+        LE{.operation = LO::kLimit, .limit_count = 1, .limit_offset = 0},
+        std::move(sort));
+  };
+  LogicalTree tree{.root = MakeApply(make_cte_leaf("t1"),
+                                     make_limit_sub(make_cte_leaf("t2")),
+                                     static_cast<uint8_t>(JoinKind::kSingle))};
+  ASSERT_EQ(DecorrelateTree(tree.root, &memo), 1U);
+  EXPECT_SUCCESS(VerifyLogicalTree(tree));
+  EXPECT_FALSE(ContainsOp(*tree.root, LO::kApply));
+
+  bool saw_renamed_cte_leaf = false;
+  auto walk = [&](auto& self, const LogicalNode& n) -> void {
+    if (n.expr.operation == LO::kCteConsumer && n.kids.empty()) {
+      ASSERT_EQ(n.relations.size(), 1U);
+      EXPECT_EQ(n.expr.table, n.relations[0]);
+      if (n.relations[0] != "t1" && n.relations[0] != "t2") {
+        saw_renamed_cte_leaf = true;
+      }
+    }
+    for (const auto& k : n.kids) {
+      if (k) self(self, *k);
+    }
+  };
+  walk(walk, *tree.root);
+  EXPECT_TRUE(saw_renamed_cte_leaf);
+
+  // 1-child inlined kCteConsumer stays opaque and is not decorrelated.
+  auto inlined_inner = MakeUnaryLogicalNode(LE{.operation = LO::kCteConsumer,
+                                               .table = "t2",
+                                               .cte_name = "c",
+                                               .cte_id = 0},
+                                            MakeScan("t2"), "inlined_cte");
+  LogicalTree inlined_tree{
+      .root = MakeApply(make_cte_leaf("t1"),
+                        make_limit_sub(std::move(inlined_inner)),
+                        static_cast<uint8_t>(JoinKind::kSingle))};
+  EXPECT_EQ(DecorrelateTree(inlined_tree.root, &memo), 0U);
+  EXPECT_TRUE(ContainsOp(*inlined_tree.root, LO::kApply));
+}
+
 }  // namespace
 }  // namespace tinylamb::normalize
