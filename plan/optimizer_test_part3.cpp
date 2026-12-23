@@ -9462,4 +9462,193 @@ TEST_F(OptimizerTest, SpecializeUnionAllCteRejectsHardThrowsInMayThrowCte) {
   check_kept_unspecialized(filtered_sum);
 }
 
+TEST_F(OptimizerTest, PushProjectionThroughSingleJoinPrunesLeftSide) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tl,
+        rs_->CreateTable(
+            setup, Schema("psj_l", {Column("k", ValueType::kInt64),
+                                    Column("keep_col", ValueType::kInt64),
+                                    Column("drop_col", ValueType::kVarChar)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tm,
+        rs_->CreateTable(
+            setup, Schema("psj_m", {Column("k", ValueType::kInt64),
+                                    Column("drop_m", ValueType::kVarChar)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tr,
+        rs_->CreateTable(setup,
+                         Schema("psj_r", {Column("v", ValueType::kInt64)})));
+    ASSERT_SUCCESS(
+        tl.Insert(setup.txn_,
+                  Row({Value(int64_t{1}), Value(int64_t{10}), Value("unused")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tm.Insert(setup.txn_, Row({Value(int64_t{1}), Value("unused_m")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tr.Insert(setup.txn_, Row({Value(int64_t{99})})).GetStatus());
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "psj_l"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "psj_m"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "psj_r"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  auto make_scan = [](std::string rel) {
+    return normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kScan, .table = rel},
+        {}, {rel});
+  };
+  auto inner = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{.operation = cascades::LogicalOperator::kJoin,
+                                  .predicate = BinaryExpressionExp(
+                                      ColumnValueExp(ColumnName("psj_l", "k")),
+                                      BinaryOperation::kEquals,
+                                      ColumnValueExp(ColumnName("psj_m", "k"))),
+                                  .join_type = 0},
+      {}, {"psj_l", "psj_m"});
+  inner->kids.push_back(make_scan("psj_l"));
+  inner->kids.push_back(make_scan("psj_m"));
+  auto single = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kJoin,
+          .join_type = static_cast<uint8_t>(JoinKind::kSingle)},
+      {}, {"psj_l", "psj_m", "psj_r"});
+  single->kids.push_back(std::move(inner));
+  single->kids.push_back(normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kProjection,
+          .target_list = {NamedExpression(
+              "__sq_0", ColumnValueExp(ColumnName("psj_r", "v")))}},
+      make_scan("psj_r")));
+  auto top = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kProjection,
+          .target_list = {
+              NamedExpression("keep_col",
+                              ColumnValueExp(ColumnName("psj_l", "keep_col"))),
+              NamedExpression("__sq_0", ColumnValueExp("__sq_0"))}},
+      std::move(single));
+
+  LogicalQuery lq;
+  lq.tree.root = std::move(top);
+  lq.base_tables = {{"psj_l", "psj_l"}, {"psj_m", "psj_m"}, {"psj_r", "psj_r"}};
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                        Optimizer::OptimizeLogical(std::move(lq), ctx));
+  std::ostringstream dump;
+  res.plan->Dump(dump, 0);
+  const std::string s = dump.str();
+  EXPECT_NE(s.find("psj_l.keep_col"), std::string::npos) << s;
+  EXPECT_NE(s.find("psj_l.k"), std::string::npos) << s;
+  EXPECT_EQ(s.find("drop_col"), std::string::npos) << s;
+  EXPECT_EQ(s.find("drop_m"), std::string::npos) << s;
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(OptimizerTest, PushProjectionThroughSelectionAndSingleJoinPrunesLeft) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tl,
+        rs_->CreateTable(
+            setup, Schema("pss_l", {Column("k", ValueType::kInt64),
+                                    Column("keep_col", ValueType::kInt64),
+                                    Column("flt_col", ValueType::kInt64),
+                                    Column("drop_col", ValueType::kVarChar)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tm,
+        rs_->CreateTable(
+            setup, Schema("pss_m", {Column("k", ValueType::kInt64),
+                                    Column("drop_m", ValueType::kVarChar)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tr,
+        rs_->CreateTable(setup,
+                         Schema("pss_r", {Column("v", ValueType::kInt64)})));
+    ASSERT_SUCCESS(
+        tl.Insert(setup.txn_, Row({Value(int64_t{1}), Value(int64_t{10}),
+                                   Value(int64_t{99}), Value("unused")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tm.Insert(setup.txn_, Row({Value(int64_t{1}), Value("unused_m")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tr.Insert(setup.txn_, Row({Value(int64_t{99})})).GetStatus());
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "pss_l"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "pss_m"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "pss_r"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  auto make_scan = [](std::string rel) {
+    return normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kScan, .table = rel},
+        {}, {rel});
+  };
+  auto inner = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{.operation = cascades::LogicalOperator::kJoin,
+                                  .predicate = BinaryExpressionExp(
+                                      ColumnValueExp(ColumnName("pss_l", "k")),
+                                      BinaryOperation::kEquals,
+                                      ColumnValueExp(ColumnName("pss_m", "k"))),
+                                  .join_type = 0},
+      {}, {"pss_l", "pss_m"});
+  inner->kids.push_back(make_scan("pss_l"));
+  inner->kids.push_back(make_scan("pss_m"));
+  auto single = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kJoin,
+          .join_type = static_cast<uint8_t>(JoinKind::kSingle)},
+      {}, {"pss_l", "pss_m", "pss_r"});
+  single->kids.push_back(std::move(inner));
+  single->kids.push_back(normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kProjection,
+          .target_list = {NamedExpression(
+              "__sq_0", ColumnValueExp(ColumnName("pss_r", "v")))}},
+      make_scan("pss_r")));
+  auto sel = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kSelection,
+          .predicate = BinaryExpressionExp(
+              ColumnValueExp(ColumnName("pss_l", "flt_col")),
+              BinaryOperation::kEquals, ColumnValueExp("__sq_0"))},
+      std::move(single));
+  auto top = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kProjection,
+          .target_list = {NamedExpression(
+              "keep_col", ColumnValueExp(ColumnName("pss_l", "keep_col")))}},
+      std::move(sel));
+
+  LogicalQuery lq;
+  lq.tree.root = std::move(top);
+  lq.base_tables = {{"pss_l", "pss_l"}, {"pss_m", "pss_m"}, {"pss_r", "pss_r"}};
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                        Optimizer::OptimizeLogical(std::move(lq), ctx));
+  std::ostringstream dump;
+  res.plan->Dump(dump, 0);
+  const std::string s = dump.str();
+  EXPECT_NE(s.find("pss_l.keep_col"), std::string::npos) << s;
+  EXPECT_NE(s.find("pss_l.flt_col"), std::string::npos) << s;
+  EXPECT_NE(s.find("pss_l.k"), std::string::npos) << s;
+  EXPECT_EQ(s.find("drop_col"), std::string::npos) << s;
+  EXPECT_EQ(s.find("drop_m"), std::string::npos) << s;
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb

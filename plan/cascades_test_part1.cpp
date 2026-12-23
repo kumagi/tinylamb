@@ -1872,6 +1872,43 @@ TEST(CascadesTest, ProjectionIsPushedThroughInnerJoinWithRequiredColumns) {
 }
 
 TEST(CascadesTest, ProjectionThroughOuterJoinIsConservativelySkipped) {
+  // kLeftOuter is now handled; kRightOuter and kFullOuter remain skipped.
+  for (uint8_t jt : {uint8_t{1}, uint8_t{2}}) {
+    Memo memo;
+    (void)memo.Build({"a", "b"});
+    const GroupId left = memo.EnsureGroup({"a"});
+    const GroupId right = memo.EnsureGroup({"b"});
+    const GroupId join_group = memo.EnsureDerivedGroup({"a", "b"}, "outer");
+    ASSERT_TRUE(memo.AddExpression(
+        join_group,
+        LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                          .children = {left, right},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp("a.id"), BinaryOperation::kEquals,
+                              ColumnValueExp("b.id")),
+                          .join_type = jt}));
+    const GroupId root = memo.EnsureDerivedGroup({"a", "b"}, "project");
+    ASSERT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kProjection,
+                                .children = {join_group},
+                                .target_list = {NamedExpression(
+                                    "value", ColumnValueExp("a.value"))}}));
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(root);
+    EXPECT_TRUE(std::ranges::none_of(
+        search.GetMemo().Get(root).expressions,
+        [&](const LogicalExpression& item) {
+          return item.operation == LogicalOperator::kProjection &&
+                 item.children.size() == 1 &&
+                 search.GetMemo()
+                     .Get(item.children.front())
+                     .tag.starts_with("join-project-join:");
+        }));
+  }
+}
+
+TEST(CascadesTest, ProjectionThroughLeftOuterJoinPrunesLeftSide) {
   Memo memo;
   (void)memo.Build({"a", "b"});
   const GroupId left = memo.EnsureGroup({"a"});
@@ -1891,6 +1928,64 @@ TEST(CascadesTest, ProjectionThroughOuterJoinIsConservativelySkipped) {
                               .children = {join_group},
                               .target_list = {NamedExpression(
                                   "value", ColumnValueExp("a.value"))}}));
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.ExploreForTest(root);
+  EXPECT_TRUE(std::ranges::any_of(
+      search.GetMemo().Get(root).expressions,
+      [&](const LogicalExpression& item) {
+        return item.operation == LogicalOperator::kProjection &&
+               item.children.size() == 1 &&
+               search.GetMemo()
+                   .Get(item.children.front())
+                   .tag.starts_with("join-project-join:");
+      }));
+}
+
+TEST(CascadesTest, ProjectionThroughStackedSingleJoinKeepsBareLhsColumn) {
+  Memo memo;
+  (void)memo.Build({"a", "b", "c"});
+  const GroupId l = memo.EnsureGroup({"a"});
+  const GroupId r1 = memo.EnsureGroup({"b"});
+  const GroupId r2 = memo.EnsureGroup({"c"});
+  memo.SetTableSchemas(
+      {{"a", Schema("a", {Column("id", ValueType::kInt64),
+                          Column("pad", ValueType::kVarChar)})},
+       {"b", Schema("b", {Column("v1", ValueType::kInt64)})},
+       {"c", Schema("c", {Column("v2", ValueType::kInt64)})}});
+  const GroupId r1_proj = memo.EnsureDerivedGroup({"b"}, "r1p");
+  ASSERT_TRUE(memo.AddExpression(
+      r1_proj, LogicalExpression{.operation = LogicalOperator::kProjection,
+                                 .children = {r1},
+                                 .target_list = {NamedExpression(
+                                     "__sq_0", ColumnValueExp("b.v1"))}}));
+  const GroupId inner_single = memo.EnsureDerivedGroup({"a", "b"}, "s1");
+  ASSERT_TRUE(memo.AddExpression(
+      inner_single,
+      LogicalExpression{.operation = LogicalOperator::kJoin,
+                        .children = {l, r1_proj},
+                        .join_type = static_cast<uint8_t>(JoinKind::kSingle)}));
+  const GroupId r2_proj = memo.EnsureDerivedGroup({"c"}, "r2p");
+  ASSERT_TRUE(memo.AddExpression(
+      r2_proj, LogicalExpression{.operation = LogicalOperator::kProjection,
+                                 .children = {r2},
+                                 .target_list = {NamedExpression(
+                                     "__sq_1", ColumnValueExp("c.v2"))}}));
+  const GroupId outer_single = memo.EnsureDerivedGroup({"a", "b", "c"}, "s2");
+  ASSERT_TRUE(memo.AddExpression(
+      outer_single,
+      LogicalExpression{.operation = LogicalOperator::kJoin,
+                        .children = {inner_single, r2_proj},
+                        .join_type = static_cast<uint8_t>(JoinKind::kSingle)}));
+  const GroupId root = memo.EnsureDerivedGroup({"a", "b", "c"}, "top_proj");
+  ASSERT_TRUE(memo.AddExpression(
+      root, LogicalExpression{
+                .operation = LogicalOperator::kProjection,
+                .children = {outer_single},
+                .target_list = {
+                    NamedExpression("id", ColumnValueExp("a.id")),
+                    NamedExpression("__sq_0", ColumnValueExp("__sq_0")),
+                    NamedExpression("__sq_1", ColumnValueExp("__sq_1"))}}));
 
   SearchEngine search(std::move(memo), RuleSet::Default());
   search.ExploreForTest(root);

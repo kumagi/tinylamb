@@ -5947,20 +5947,185 @@ Schema ResolveGroupSchema(const Memo& m, GroupId c) {
   return {"", std::move(cols)};
 }
 
+// Collects every unqualified/derived column name that `gid` could emit.
+// Returns false conservatively if any expression in `gid` has an opaque or
+// unresolvable output schema, so RulePushProjThroughJoin never mistakes a
+// bare LHS derived column (e.g. a stacked kSingle's `__sq_0`) for an RHS col.
+bool CollectBareOutputCols(  // NOLINT(misc-no-recursion)
+    const Memo& m, GroupId gid, std::unordered_set<std::string>* bare_out,
+    std::unordered_set<GroupId>* visited, int depth) {
+  if (depth > 16) {
+    return false;
+  }
+  const GroupId canon = m.FindGroup(gid);
+  if (!visited->insert(canon).second) {
+    return true;
+  }
+  const Group& g = m.Get(canon);
+  if (g.expressions.empty()) {
+    return false;
+  }
+  for (const LE& ex : g.expressions) {
+    for (size_t ci = 0; ci < ex.output_schema.ColumnCount(); ++ci) {
+      const Col& cn = ex.output_schema.GetColumn(ci).Name();
+      if (cn.schema.empty() && !cn.name.empty()) {
+        bare_out->insert(AsciiToLower(cn.name));
+      }
+    }
+    switch (ex.operation) {
+      case LO::kScan:
+        break;
+      case LO::kSelection:
+      case LO::kSort:
+      case LO::kTopN:
+      case LO::kLimit:
+      case LO::kDistinct:
+      case LO::kEmpty:
+        if (ex.children.size() != 1 ||
+            !CollectBareOutputCols(m, ex.children[0], bare_out, visited,
+                                   depth + 1)) {
+          return false;
+        }
+        break;
+      case LO::kJoin:
+      case LO::kOuterJoin:
+      case LO::kCrossJoin: {
+        if (ex.children.size() != 2 ||
+            !CollectBareOutputCols(m, ex.children[0], bare_out, visited,
+                                   depth + 1)) {
+          return false;
+        }
+        const JoinKind jk = DecodeLogicalJoinKind(ex);
+        if (jk == JoinKind::kMark) {
+          if (ex.mark_column.name.empty()) {
+            return false;
+          }
+          if (ex.mark_column.schema.empty()) {
+            bare_out->insert(AsciiToLower(ex.mark_column.name));
+          }
+        } else if (ex.operation != LO::kSemiJoin &&
+                   ex.operation != LO::kAntiJoin) {
+          if (!CollectBareOutputCols(m, ex.children[1], bare_out, visited,
+                                     depth + 1)) {
+            return false;
+          }
+        }
+        break;
+      }
+      case LO::kSemiJoin:
+      case LO::kAntiJoin:
+        if (ex.children.size() != 2 ||
+            !CollectBareOutputCols(m, ex.children[0], bare_out, visited,
+                                   depth + 1)) {
+          return false;
+        }
+        break;
+      case LO::kProjection:
+      case LO::kAggregation:
+        if (ex.operation == LO::kProjection) {
+          for (const NE& t : ex.target_list) {
+            if (!t.name.empty()) {
+              bare_out->insert(AsciiToLower(t.name));
+            } else if (t.expression &&
+                       t.expression->Type() == TT::kColumnValue) {
+              const Col& tc = t.expression->AsColumnValue().GetColumnName();
+              if (tc.name.empty() || tc.name == "*") {
+                return false;
+              }
+              if (tc.schema.empty()) {
+                bare_out->insert(AsciiToLower(tc.name));
+              }
+            } else {
+              return false;
+            }
+          }
+        } else {
+          for (const Expr& gs : ex.grouping_sets) {
+            if (!gs) {
+              return false;
+            }
+            if (gs->Type() == TT::kColumnValue) {
+              const Col& gc = gs->AsColumnValue().GetColumnName();
+              if (gc.name.empty() || gc.name == "*") {
+                return false;
+              }
+              if (gc.schema.empty()) {
+                bare_out->insert(AsciiToLower(gc.name));
+              }
+            }
+          }
+          for (const NE& t : ex.target_list) {
+            if (!t.name.empty()) {
+              bare_out->insert(AsciiToLower(t.name));
+            } else if (t.expression &&
+                       t.expression->Type() == TT::kColumnValue) {
+              const Col& tc = t.expression->AsColumnValue().GetColumnName();
+              if (tc.name.empty() || tc.name == "*") {
+                return false;
+              }
+              if (tc.schema.empty()) {
+                bare_out->insert(AsciiToLower(tc.name));
+              }
+            } else {
+              return false;
+            }
+          }
+        }
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
 void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
                              const LE& e) {
   const GroupId in_id = b.at("input");
   const Group& in = m.Get(in_id);
-  if (in.tag.starts_with("join-project-join:")) {
+  if (in.tag.starts_with("join-project-join:") ||
+      in.tag.starts_with("join-project-sel:")) {
     return;
   }
-  std::vector<LE> join_cands;
-  for (const LE& j : in.expressions) {
-    if (j.operation == LO::kJoin && j.join_type == 0 &&
-        j.children.size() == 2 &&
-        !m.Get(j.children[0]).tag.starts_with("join-project-side:") &&
-        !m.Get(j.children[1]).tag.starts_with("join-project-side:")) {
-      join_cands.push_back(j);
+  struct JoinCand {
+    std::optional<LE> sel;
+    GroupId join_group = kInvalidGroup;
+    LE join;
+  };
+  const auto collect_joins = [&](const Group& src, GroupId src_id,
+                                 const std::optional<LE>& sel,
+                                 std::vector<JoinCand>& out) {
+    for (const LE& j : src.expressions) {
+      const bool is_inner = j.operation == LO::kJoin && j.join_type == 0;
+      const bool is_single =
+          j.operation == LO::kJoin &&
+          j.join_type == static_cast<uint8_t>(JoinKind::kSingle);
+      const bool is_left_outer = j.operation == LO::kOuterJoin &&
+                                 j.join_type == 0 &&
+                                 j.output_schema.ColumnCount() == 0;
+      if ((is_inner || is_single || is_left_outer) && j.children.size() == 2 &&
+          !m.Get(j.children[0]).tag.starts_with("join-project-side:") &&
+          !m.Get(j.children[1]).tag.starts_with("join-project-side:")) {
+        out.push_back(JoinCand{.sel = sel, .join_group = src_id, .join = j});
+      }
+    }
+  };
+  std::vector<JoinCand> join_cands;
+  collect_joins(in, in_id, std::nullopt, join_cands);
+  // Also look through a single kSelection wrapper (e.g. a post-kSingle filter
+  // on the scalar subquery output) so unused columns do not flow through the
+  // entire LHS join tree.
+  for (const LE& sel : in.expressions) {
+    if (sel.operation == LO::kSelection && sel.children.size() == 1 &&
+        sel.predicate && *sel.predicate &&
+        !ExpressionContainsQuery(*sel.predicate) && sel.target_list.empty() &&
+        sel.output_schema.ColumnCount() == 0) {
+      const GroupId sel_gid = sel.children[0];
+      const Group& sg = m.Get(sel_gid);
+      if (!sg.tag.starts_with("join-project-join:") &&
+          !sg.tag.starts_with("join-project-sel:")) {
+        collect_joins(sg, sel_gid, sel, join_cands);
+      }
     }
   }
   if (join_cands.empty()) {
@@ -5971,24 +6136,63 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
     if (!o.expression) {
       continue;
     }
+    if (ExpressionContainsQuery(o.expression)) {
+      return;
+    }
     for (const Col& c : o.expression->TouchedColumns()) {
-      if (c.schema.empty()) {
-        return;
-      }
       if (!Has(target_cols, c)) {
         target_cols.push_back(c);
       }
     }
   }
   const Bld bld{m, g};
-  for (const LE& j : join_cands) {
+  for (const JoinCand& cand : join_cands) {
+    const LE& j = cand.join;
+    if (j.predicate && *j.predicate && ExpressionContainsQuery(*j.predicate)) {
+      continue;
+    }
+    const bool allow_keep_right =
+        (j.operation == LO::kJoin &&
+         j.join_type == static_cast<uint8_t>(JoinKind::kSingle)) ||
+        (j.operation == LO::kOuterJoin && j.join_type == 0);
     const StrVec& lr = m.Get(j.children[0]).relations;
     const StrVec& rr = m.Get(j.children[1]).relations;
+    std::unordered_set<std::string> lhs_bare_cols;
+    bool lhs_bare_computed = false;
+    bool lhs_bare_ok = false;
     std::array<std::vector<Col>, 2> req;
+    bool keep_right = false;
     const auto route_col = [&](const Col& c) {
-      const bool il = !c.schema.empty() && Has(lr, c.schema);
-      const bool ir = !c.schema.empty() && Has(rr, c.schema);
-      if (c.schema.empty() || il == ir) {
+      if (c.schema.empty()) {
+        if (!allow_keep_right || lr.empty()) {
+          return false;
+        }
+        if (!lhs_bare_computed) {
+          lhs_bare_computed = true;
+          std::unordered_set<GroupId> visited;
+          lhs_bare_ok = CollectBareOutputCols(m, j.children[0], &lhs_bare_cols,
+                                              &visited, 0);
+        }
+        if (!lhs_bare_ok || lhs_bare_cols.contains(AsciiToLower(c.name))) {
+          return false;
+        }
+        // Only treat an unqualified output column as belonging to the RHS of a
+        // kSingle/kLeftOuter join when no LHS base-table schema or derived LHS
+        // expression defines it.
+        const auto& tschemas = m.GetTableSchemas();
+        for (const std::string& r : lr) {
+          const auto it = tschemas.find(r);
+          if (it == tschemas.end() || it->second.ColumnCount() == 0 ||
+              it->second.Offset(Col("", c.name)) >= 0) {
+            return false;
+          }
+        }
+        keep_right = true;
+        return true;
+      }
+      const bool il = Has(lr, c.schema);
+      const bool ir = Has(rr, c.schema);
+      if (il == ir) {
         return false;
       }
       auto& side = req[il ? 0 : 1];
@@ -5998,11 +6202,18 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
       return true;
     };
     const bool t_ok = rg::all_of(target_cols, route_col);
+    const bool s_ok =
+        t_ok &&
+        (!cand.sel.has_value() ||
+         rg::all_of((*cand.sel->predicate)->TouchedColumns(), route_col));
     const bool p_ok =
-        t_ok && (!j.predicate || !*j.predicate ||
+        s_ok && (!j.predicate || !*j.predicate ||
                  rg::all_of((*j.predicate)->TouchedColumns(), route_col));
-    if (!p_ok || req[0].empty() || req[1].empty()) {
+    if (!p_ok || req[0].empty() || (!allow_keep_right && req[1].empty())) {
       continue;
+    }
+    if (allow_keep_right && req[1].empty()) {
+      keep_right = true;
     }
     const auto col_less = [](const Col& lhs, const Col& rhs) {
       return lhs.schema != rhs.schema ? lhs.schema < rhs.schema
@@ -6071,7 +6282,7 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
       return m.FindGroup(pg);
     };
     const GroupId pl = side(0, lr);
-    const GroupId pr = side(1, rr);
+    const GroupId pr = keep_right ? j.children[1] : side(1, rr);
     if (pl == kInvalidGroup || pr == kInvalidGroup ||
         (pl == j.children[0] && pr == j.children[1])) {
       continue;
@@ -6082,16 +6293,30 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
     union_cols.reserve(req[0].size() + req[1].size());
     std::merge(req[0].begin(), req[0].end(), req[1].begin(), req[1].end(),
                std::back_inserter(union_cols), col_less);
-    const bool in_base_card = in.HasBaseCardinality();
-    const GroupId pj = bld.Derive(
-        in.relations,
-        "join-project-join:" + GroupIdsTag({in_id}) + cols_sig(union_cols),
-        WithKids(j, {pl, pr}));
-    if (pj != kInvalidGroup && in_base_card && !m.Get(pj).branch_local &&
-        !m.Get(pj).sample_barrier) {
+    const Group& jg = m.Get(cand.join_group);
+    const bool in_base_card = jg.HasBaseCardinality();
+    const GroupId pj =
+        bld.Derive(jg.relations,
+                   "join-project-join:" + GroupIdsTag({cand.join_group}) +
+                       cols_sig(union_cols) + (keep_right ? "|Rk" : ""),
+                   WithKids(j, {pl, pr}));
+    if (pj == kInvalidGroup) {
+      continue;
+    }
+    if (in_base_card && !m.Get(pj).branch_local && !m.Get(pj).sample_barrier) {
       m.Get(pj).preserves_base_cardinality = true;
     }
-    bld.Emit(MakeProj(pj, e.target_list, e.output_schema));
+    GroupId out_in = pj;
+    if (cand.sel.has_value()) {
+      out_in = bld.Derive(in.relations,
+                          "join-project-sel:" + GroupIdsTag({pj}) + "|" +
+                              (*cand.sel->predicate)->ToString(),
+                          WithKids(*cand.sel, {pj}));
+      if (out_in == kInvalidGroup) {
+        continue;
+      }
+    }
+    bld.Emit(MakeProj(out_in, e.target_list, e.output_schema));
   }
 }
 
