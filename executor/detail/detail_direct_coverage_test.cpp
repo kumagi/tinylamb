@@ -2056,5 +2056,91 @@ TEST(DetailDirectCoverageTest,
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST(DetailDirectCoverageTest,
+     K10InMemoryDistinctBitsetPromotesMergesSerializesAndFallsBack) {
+  using relational_detail::AggregateAccumulator;
+  AggregateExpression count_distinct(AggregationType::kCount,
+                                     ColumnValueExp("x"), /*distinct=*/true);
+  AggregateAccumulator a(&count_distinct);
+
+  // Insert 300 narrow INT64 values (with duplicates) -> promotes at 256 to an
+  // 8 KiB bitset instead of ~40B/entry hash nodes.
+  for (int64_t v = 1000; v < 1300; ++v) {
+    ASSERT_SUCCESS(a.Add(Value(v)));
+    ASSERT_SUCCESS(a.Add(Value(v)));
+  }
+  EXPECT_EQ(a.DistinctIntCount(), 300U);
+  EXPECT_EQ(a.DistinctRetainedBytes(), 8192U);
+
+  // Merge bitset -> fresh accumulator, and serialize/deserialize round-trip.
+  AggregateAccumulator b(&count_distinct);
+  for (int64_t v = 1200; v < 1500; ++v) {
+    ASSERT_SUCCESS(b.Add(Value(v)));
+  }
+  EXPECT_EQ(b.DistinctRetainedBytes(), 8192U);
+  ASSERT_SUCCESS(a.Merge(b));
+  EXPECT_EQ(a.DistinctIntCount(), 500U);
+  EXPECT_EQ(a.DistinctRetainedBytes(), 8192U);
+
+  std::string encoded;
+  ASSERT_SUCCESS(a.SerializePartialState(&encoded));
+  std::string_view wire(encoded);
+  AggregateAccumulator c(&count_distinct);
+  ASSERT_SUCCESS(c.MergeSerializedPartialState(&wire));
+  EXPECT_TRUE(wire.empty());
+  EXPECT_EQ(c.DistinctIntCount(), 500U);
+  EXPECT_EQ(c.TryFinish().Value().AsInt64(), 500);
+
+  // Range miss drains set bits cleanly into the hash set without losing any.
+  ASSERT_SUCCESS(a.Add(Value(int64_t{1000000})));
+  ASSERT_SUCCESS(a.Add(Value(int64_t{1000000})));
+  ASSERT_SUCCESS(a.Add(Value(int64_t{1100})));
+  EXPECT_EQ(a.DistinctIntCount(), 501U);
+  EXPECT_GT(a.DistinctRetainedBytes(), 8192U);
+  EXPECT_EQ(a.TryFinish().Value().AsInt64(), 501);
+
+  // Signed boundary range near INT64_MIN promotes without signed overflow.
+  AggregateAccumulator d(&count_distinct);
+  const int64_t lo = std::numeric_limits<int64_t>::min();
+  for (int64_t i = 0; i < 260; ++i) {
+    ASSERT_SUCCESS(d.Add(Value(lo + i)));
+  }
+  EXPECT_EQ(d.DistinctIntCount(), 260U);
+  EXPECT_EQ(d.DistinctRetainedBytes(), 8192U);
+  EXPECT_EQ(d.TryFinish().Value().AsInt64(), 260);
+
+  // Full span (65535) with min_v > 65536 (regression for #1088 OOB write),
+  // plus span 60000 in [100000, 160000] and extremes near INT64_MIN/MAX.
+  for (const int64_t base_min :
+       {int64_t{100000}, std::numeric_limits<int64_t>::min(),
+        std::numeric_limits<int64_t>::max() - 65535}) {
+    AggregateAccumulator e(&count_distinct);
+    for (int64_t i = 0; i < 255; ++i) {
+      ASSERT_SUCCESS(e.Add(Value(base_min + i)));
+    }
+    ASSERT_SUCCESS(e.Add(Value(base_min + 65535)));
+    EXPECT_EQ(e.DistinctIntCount(), 256U);
+    EXPECT_EQ(e.DistinctRetainedBytes(), 8192U);
+    ASSERT_SUCCESS(e.Add(Value(base_min)));
+    ASSERT_SUCCESS(e.Add(Value(base_min + 65535)));
+    ASSERT_SUCCESS(e.Add(Value(base_min + 32768)));
+    EXPECT_EQ(e.DistinctIntCount(), 257U);
+    EXPECT_EQ(e.DistinctRetainedBytes(), 8192U);
+    EXPECT_EQ(e.TryFinish().Value().AsInt64(), 257);
+  }
+  {
+    AggregateAccumulator f(&count_distinct);
+    for (int64_t i = 0; i < 255; ++i) {
+      ASSERT_SUCCESS(f.Add(Value(int64_t{100000} + i)));
+    }
+    ASSERT_SUCCESS(f.Add(Value(int64_t{160000})));
+    EXPECT_EQ(f.DistinctIntCount(), 256U);
+    EXPECT_EQ(f.DistinctRetainedBytes(), 8192U);
+    ASSERT_SUCCESS(f.Add(Value(int64_t{100000})));
+    ASSERT_SUCCESS(f.Add(Value(int64_t{160000})));
+    EXPECT_EQ(f.TryFinish().Value().AsInt64(), 256);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

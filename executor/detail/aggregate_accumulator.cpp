@@ -252,6 +252,19 @@ void ForEachDistinct(const SetPtr& set, const Arr& arr, size_t n, Fn&& fn) {
   }
 }
 
+template <typename Fn>
+void ForEachBitsetInt(const std::vector<uint64_t>& words, int64_t base,
+                      Fn&& fn) {
+  for (size_t wi = 0; wi < words.size(); ++wi) {
+    uint64_t w = words[wi];
+    while (w != 0) {
+      const auto bit = static_cast<size_t>(std::countr_zero(w));
+      w &= w - 1;
+      fn(base + static_cast<int64_t>(wi * 64U + bit));
+    }
+  }
+}
+
 template <typename Set, typename T, size_t kCap, typename Count, typename Eq>
 bool InsertInlineOrSet(std::unique_ptr<Set>& set, std::array<T, kCap>& arr,
                        Count& n, T val, Eq eq) {
@@ -972,6 +985,16 @@ struct Acc::ColdState {
     return it != top_.end() ? *it : top_.emplace_back(TopEntry{.value = v});
   }
 
+  struct NarrowDistinctBitset {
+    static constexpr size_t kBits = 65536;
+    static constexpr size_t kWords = kBits / 64;
+    static constexpr size_t kBytes = kWords * sizeof(uint64_t);
+    static constexpr size_t kPromoteThreshold = 256;
+    std::vector<uint64_t> words;
+    int64_t base{0};
+    size_t count{0};
+  };
+  std::unique_ptr<NarrowDistinctBitset> distinct_bitset_;
   std::unique_ptr<std::vector<AggregateInput>> buffer_;
   VV array_values_, percentile_originals_;
   std::vector<double> percentile_values_;
@@ -996,6 +1019,7 @@ struct Acc::ColdState {
   bool bit_is_uint64_ = false, array_saw_null_ = false;
   bool concat_has_non_empty_type_ = false, ew_any_input_ = false;
   bool saw_any_ = false, saw_null_param_ = false;
+  bool distinct_bitset_spilled_ = false;
 };
 
 Status Acc::AddNumericValue(const Numeric128& nv) {
@@ -1843,13 +1867,111 @@ Status Acc::Add(AggregateInput input) {
 }
 
 size_t Acc::DistinctIntCount() const {
+  if (cold_ && cold_->distinct_bitset_) {
+    return cold_->distinct_bitset_->count;
+  }
   return distinct_ints ? distinct_ints->size() : inline_distinct_int_count;
 }
 
 bool Acc::InsertDistinctInt(int64_t raw) {
-  return InsertInlineOrSet(distinct_ints, inline_distinct_ints,
-                           inline_distinct_int_count, raw,
-                           [](int64_t a, int64_t b) { return a == b; });
+  // K10: In-memory narrow-range INT64 COUNT(DISTINCT) bitset (8 KiB for 65,536
+  // values, promoted only once the hash set hits 256 entries so small groups
+  // stay inline/tiny and promoted groups shrink immediately below ~10 KiB).
+  if (cold_ && cold_->distinct_bitset_) {
+    auto& bs = *cold_->distinct_bitset_;
+    if (raw >= bs.base) {
+      const uint64_t off =
+          static_cast<uint64_t>(raw) - static_cast<uint64_t>(bs.base);
+      if (off < ColdState::NarrowDistinctBitset::kBits) {
+        const auto wi = static_cast<size_t>(off >> 6U);
+        const uint64_t mask = uint64_t{1} << (off & 63U);
+        if ((bs.words[wi] & mask) != 0) {
+          return false;
+        }
+        bs.words[wi] |= mask;
+        ++bs.count;
+        return true;
+      }
+    }
+    // Range miss: drain set bits back into distinct_ints before releasing bs.
+    auto drained = std::make_unique<std::unordered_set<int64_t>>();
+    drained->reserve(bs.count + 1);
+    ForEachBitsetInt(bs.words, bs.base, [&](int64_t v) { drained->insert(v); });
+    distinct_ints = std::move(drained);
+    cold_->distinct_bitset_.reset();
+    cold_->distinct_bitset_spilled_ = true;
+    return distinct_ints->insert(raw).second;
+  }
+  const bool inserted = InsertInlineOrSet(
+      distinct_ints, inline_distinct_ints, inline_distinct_int_count, raw,
+      [](int64_t a, int64_t b) { return a == b; });
+  if (inserted && distinct_mode_ && core_type_ == kCount && distinct_ints &&
+      distinct_ints->size() ==
+          ColdState::NarrowDistinctBitset::kPromoteThreshold &&
+      (!cold_ || !cold_->distinct_bitset_spilled_)) {
+    int64_t min_v = std::numeric_limits<int64_t>::max();
+    int64_t max_v = std::numeric_limits<int64_t>::min();
+    for (const int64_t v : *distinct_ints) {
+      min_v = std::min(min_v, v);
+      max_v = std::max(max_v, v);
+    }
+    const uint64_t span =
+        static_cast<uint64_t>(max_v) - static_cast<uint64_t>(min_v);
+    if (span < ColdState::NarrowDistinctBitset::kBits) {
+      constexpr uint64_t kMaxSpan = ColdState::NarrowDistinctBitset::kBits - 1;
+      constexpr int64_t kInt64Min = std::numeric_limits<int64_t>::min();
+      constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
+      constexpr int64_t kMaxBase = kInt64Max - static_cast<int64_t>(kMaxSpan);
+      const uint64_t slack = (kMaxSpan - span) / 2;
+      int64_t base = min_v;
+      if (min_v >= 0 &&
+          std::cmp_less(max_v, ColdState::NarrowDistinctBitset::kBits)) {
+        base = 0;
+      } else {
+        const uint64_t left_room =
+            static_cast<uint64_t>(min_v) - static_cast<uint64_t>(kInt64Min);
+        const uint64_t shift_left = std::min(slack, left_room);
+        base = static_cast<int64_t>(static_cast<uint64_t>(min_v) - shift_left);
+        if (base > kMaxBase) {
+          base = kMaxBase;
+        }
+      }
+      try {
+        auto bs = std::make_unique<ColdState::NarrowDistinctBitset>();
+        bs->base = base;
+        bs->words.assign(ColdState::NarrowDistinctBitset::kWords, 0);
+        bool ok = true;
+        for (const int64_t v : *distinct_ints) {
+          if (v < base) {
+            ok = false;
+            break;
+          }
+          const uint64_t off =
+              static_cast<uint64_t>(v) - static_cast<uint64_t>(base);
+          if (off >= ColdState::NarrowDistinctBitset::kBits) {
+            ok = false;
+            break;
+          }
+          bs->words[static_cast<size_t>(off >> 6U)] |=
+              (uint64_t{1} << (off & 63U));
+        }
+        if (ok) {
+          bs->count = distinct_ints->size();
+          EnsureCold().distinct_bitset_ = std::move(bs);
+          distinct_ints.reset();
+        } else {
+          EnsureCold().distinct_bitset_spilled_ = true;
+        }
+      } catch (const std::bad_alloc&) {
+        if (cold_) {
+          cold_->distinct_bitset_spilled_ = true;
+        }
+      }
+    } else {
+      EnsureCold().distinct_bitset_spilled_ = true;
+    }
+  }
+  return inserted;
 }
 
 size_t Acc::DistinctValueCount() const {
@@ -1861,11 +1983,16 @@ size_t Acc::DistinctValueCount() const {
 size_t Acc::DistinctRetainedBytes() const {
   constexpr size_t kNode = 32, kIntEntry = sizeof(int64_t) + kNode;
   constexpr size_t kMax = std::numeric_limits<size_t>::max();
-  const size_t n_int = DistinctIntCount();
-  if (n_int > kMax / kIntEntry) {
-    return kMax;
+  size_t bytes = 0;
+  if (cold_ && cold_->distinct_bitset_) {
+    bytes = ColdState::NarrowDistinctBitset::kBytes;
+  } else {
+    const size_t n_int = DistinctIntCount();
+    if (n_int > kMax / kIntEntry) {
+      return kMax;
+    }
+    bytes = n_int * kIntEntry;
   }
-  size_t bytes = n_int * kIntEntry;
   if (distinct_values_) {
     const DistinctValueState& dv = *distinct_values_;
     const size_t ovh = dv.set ? kNode : 0;
@@ -1926,9 +2053,14 @@ Status Acc::Merge(const Acc& other) {
       ForEachDistinct(dv.set, dv.inline_values, dv.inline_value_count,
                       [&](const Value& v) { InsertDistinctValue(v); });
     }
-    ForEachDistinct(other.distinct_ints, other.inline_distinct_ints,
-                    other.inline_distinct_int_count,
-                    [&](int64_t raw) { InsertDistinctInt(raw); });
+    const auto visit_int = [&](int64_t raw) { InsertDistinctInt(raw); };
+    if (other.cold_ && other.cold_->distinct_bitset_) {
+      const auto& bs = *other.cold_->distinct_bitset_;
+      ForEachBitsetInt(bs.words, bs.base, visit_int);
+    } else {
+      ForEachDistinct(other.distinct_ints, other.inline_distinct_ints,
+                      other.inline_distinct_int_count, visit_int);
+    }
     count = static_cast<int64_t>(DistinctIntCount() + DistinctValueCount());
     return Ok();
   }
@@ -1964,9 +2096,14 @@ Status Acc::SerializePartialState(std::string* dst) const {
   if (distinct_mode_ && core_type_ == kCount) {
     const uint64_t n_ints = DistinctIntCount();
     AppendPods(dst, n_ints);
-    ForEachDistinct(distinct_ints, inline_distinct_ints,
-                    inline_distinct_int_count,
-                    [&](int64_t raw) { AppendPods(dst, raw); });
+    const auto append_int = [&](int64_t raw) { AppendPods(dst, raw); };
+    if (cold_ && cold_->distinct_bitset_) {
+      const auto& bs = *cold_->distinct_bitset_;
+      ForEachBitsetInt(bs.words, bs.base, append_int);
+    } else {
+      ForEachDistinct(distinct_ints, inline_distinct_ints,
+                      inline_distinct_int_count, append_int);
+    }
     const uint64_t n_vals = DistinctValueCount();
     AppendPods(dst, n_vals);
     if (distinct_values_) {
