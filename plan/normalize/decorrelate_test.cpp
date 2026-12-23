@@ -1528,6 +1528,42 @@ TEST(DecorrelateTest, ReviewB1ThroughB6SoundnessAndEndToEndRegressions) {
                                         static_cast<uint8_t>(JoinKind::kSemi))};
     EXPECT_EQ(DecorrelateTree(t_bin_bad.root, &ci_memo), 0U);
     EXPECT_EQ(t_bin_bad.root->expr.operation, LO::kApply);
+
+    // Compound expression hiding binary collation (COALESCE(COLLATE(...)))
+    // and binary-collated string literal must also fail closed.
+    auto coal_bin_sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("o", "s")), BO::kEquals,
+               FunctionCallExp(
+                   "COALESCE",
+                   {FunctionCallExp("COLLATE",
+                                    {ColumnValueExp(ColumnName("r", "s")),
+                                     ConstantValueExp(Value("binary"))}),
+                    ConstantValueExp(Value("x"))}))},
+        MakeScan("r"));
+    auto coal_bin_dist = MakeUnaryLogicalNode(LE{.operation = LO::kDistinct},
+                                              std::move(coal_bin_sel));
+    LogicalTree t_coal_bin{
+        .root = MakeApply(MakeScan("o"), std::move(coal_bin_dist),
+                          static_cast<uint8_t>(JoinKind::kSemi))};
+    EXPECT_EQ(DecorrelateTree(t_coal_bin.root, &ci_memo), 0U);
+    EXPECT_EQ(t_coal_bin.root->expr.operation, LO::kApply);
+
+    auto bin_lit_sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection,
+           .predicate = BinaryExpressionExp(
+               ColumnValueExp(ColumnName("o", "s")), BO::kEquals,
+               ConstantValueExp(Value("x").WithCollation(
+                   static_cast<uint8_t>(Collation::kBinary))))},
+        MakeScan("r"));
+    auto bin_lit_dist = MakeUnaryLogicalNode(LE{.operation = LO::kDistinct},
+                                             std::move(bin_lit_sel));
+    LogicalTree t_bin_lit{.root =
+                              MakeApply(MakeScan("o"), std::move(bin_lit_dist),
+                                        static_cast<uint8_t>(JoinKind::kSemi))};
+    EXPECT_EQ(DecorrelateTree(t_bin_lit.root, &ci_memo), 0U);
+    EXPECT_EQ(t_bin_lit.root->expr.operation, LO::kApply);
   }
 
   // B5: MarkJoin -> Semi/Anti clears stale Selection::output_schema and

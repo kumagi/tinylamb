@@ -911,7 +911,8 @@ bool CanCloneForMagicDomain(const LogicalNode& node) {
 
 bool DemandGuardSafeToDuplicate(const Expr& guard) {
   return !guard ||
-         (!ContainsVolatileCall(guard) && !ContainsParameterSlot(guard) &&
+         (ExprWithinDepth(guard, kMaxSubExprDepth) &&
+          !ContainsVolatileCall(guard) && !ContainsParameterSlot(guard) &&
           !relational_detail::ContainsQuery(guard));
 }
 
@@ -1479,12 +1480,21 @@ void CollectCorrelatedColsFromNode(
   }
 }
 
-Collation ExprOperandCollation(const Expr& e, const cascades::Memo* ctx_memo) {
+std::optional<Collation> ExprOperandCollation(const Expr& e,
+                                              const cascades::Memo* ctx_memo) {
+  if (!e) {
+    return std::nullopt;
+  }
   const Collation exp = CollationOfExpression(e);
   if (exp != Collation::kNone) {
     return exp;
   }
-  if (e && e->Type() == TT::kColumnValue && ctx_memo != nullptr) {
+  if (e->Type() == TT::kConstantValue) {
+    const Value& v = e->AsConstantValue().GetValue();
+    return (!v.IsNull() && v.type == ValueType::kVarChar) ? CollationOf(v)
+                                                          : Collation::kNone;
+  }
+  if (e->Type() == TT::kColumnValue && ctx_memo != nullptr) {
     const Col& c = e->AsColumnValue().GetColumnName();
     if (!c.schema.empty()) {
       if (const auto it = ctx_memo->GetTableSchemas().find(c.schema);
@@ -1495,7 +1505,7 @@ Collation ExprOperandCollation(const Expr& e, const cascades::Memo* ctx_memo) {
       }
     }
   }
-  return Collation::kNone;
+  return std::nullopt;
 }
 
 // Verifies that an und:ci outer VARCHAR column is not observed with
@@ -1519,11 +1529,13 @@ bool ExprObservesCaseOfCol(const Expr& e,  // NOLINT(misc-no-recursion)
         op == BO::kGreaterThanEquals || op == BO::kIsDistinctFrom ||
         op == BO::kIsNotDistinctFrom;
     if (is_cmp) {
-      const Collation lc = ExprOperandCollation(b.Left(), ctx_memo);
-      const Collation rc = ExprOperandCollation(b.Right(), ctx_memo);
-      const bool ci_cmp = (lc == Collation::kCaseInsensitive ||
-                           rc == Collation::kCaseInsensitive) &&
-                          lc != Collation::kBinary && rc != Collation::kBinary;
+      const auto lc = ExprOperandCollation(b.Left(), ctx_memo);
+      const auto rc = ExprOperandCollation(b.Right(), ctx_memo);
+      const bool ci_cmp = lc.has_value() && rc.has_value() &&
+                          (*lc == Collation::kCaseInsensitive ||
+                           *rc == Collation::kCaseInsensitive) &&
+                          *lc != Collation::kBinary &&
+                          *rc != Collation::kBinary;
       if (ci_cmp) {
         return ExprObservesCaseOfCol(b.Left(), col, ctx_memo, true) ||
                ExprObservesCaseOfCol(b.Right(), col, ctx_memo, true);
