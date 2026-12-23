@@ -844,8 +844,21 @@ Status RunParallelTasks(size_t count, const std::function<void(size_t)>& task) {
   return error;
 }
 
+namespace {
+thread_local bool reject_bg_tasks_for_test = false;
+}  // namespace
+
+ScopedRejectBackgroundTasksForTest::
+    ScopedRejectBackgroundTasksForTest() noexcept
+    : prev_(std::exchange(reject_bg_tasks_for_test, true)) {}
+
+ScopedRejectBackgroundTasksForTest::
+    ~ScopedRejectBackgroundTasksForTest() noexcept {
+  reject_bg_tasks_for_test = prev_;
+}
+
 bool TrySubmitBackgroundTask(std::function<void()> task) noexcept {
-  if (!task || g_bg_pool_stopped.load(kAcq)) {
+  if (!task || reject_bg_tasks_for_test || g_bg_pool_stopped.load(kAcq)) {
     return false;
   }
   if (ConfiguredMaxThreads() <= 1) {

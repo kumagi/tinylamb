@@ -60,6 +60,26 @@ inline constexpr size_t kMaxPendingBackgroundTasks = 64;
 // their captured functors are destroyed). No-op if the pool was never started.
 void DrainBackgroundTasksForTest() noexcept;
 
+// Thread-local RAII test hook forcing TrySubmitBackgroundTask() to return
+// false on the current thread (simulates queue saturation without affecting
+// other threads or process state).
+class ScopedRejectBackgroundTasksForTest {
+ public:
+  ScopedRejectBackgroundTasksForTest() noexcept;
+  ScopedRejectBackgroundTasksForTest(
+      const ScopedRejectBackgroundTasksForTest&) = delete;
+  ScopedRejectBackgroundTasksForTest& operator=(
+      const ScopedRejectBackgroundTasksForTest&) = delete;
+  ScopedRejectBackgroundTasksForTest(ScopedRejectBackgroundTasksForTest&&) =
+      delete;
+  ScopedRejectBackgroundTasksForTest& operator=(
+      ScopedRejectBackgroundTasksForTest&&) = delete;
+  ~ScopedRejectBackgroundTasksForTest() noexcept;
+
+ private:
+  bool prev_;
+};
+
 // Permanently stop the background pool, dropping unstarted queued tasks and
 // joining all active workers before returning. Safe to call repeatedly or when
 // the pool was never started; intended for process shutdown (`atexit`).

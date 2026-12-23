@@ -19281,4 +19281,112 @@ TEST(JitTest, K15SortStageFenceSelectionConstDiffMaskAndStringTiebreak) {
       {.row_ptrs = bad_rows.data(), .count = 2, .out_keys = tmp.data()}));
 }
 
+TEST(JitTest, M12AsyncReduceStageBoundedSubmitRetriesLatchAndResetOnReclaim) {
+  if (!JitInt64Kernels::Available() || ParallelWorkerCount(2) <= 1) {
+    GTEST_SKIP();
+  }
+  using Agg = JitStageAggKind;
+  const char* prev_dump = platform::GetEnv("TINYLAMB_JIT_DUMP_DIR");
+  const std::string saved_dump = prev_dump != nullptr ? prev_dump : "";
+  const std::optional<ScopedEnvVar> clear_dump =
+      !saved_dump.empty() ? std::optional<ScopedEnvVar>(
+                                std::in_place, "TINYLAMB_JIT_DUMP_DIR", "")
+                          : std::nullopt;
+  const ScopedEnvVar async_env("TINYLAMB_JIT_SYNC", "0");
+  const ScopeExit drain_guard([] { DrainBackgroundTasksForTest(); });
+  DrainBackgroundTasksForTest();
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  const std::array<JitGroupAggSpec, 2> specs{{
+      {.kind = Agg::kSumDouble, .nullable = false, .lazy_exact_f64 = true},
+      {.kind = Agg::kCountStar, .nullable = false},
+  }};
+  const std::array<StageAggBinding, 2> aggs{{
+      {.spec = specs[0], .expr_index = StageAggBinding::kDirectInput},
+      {.spec = specs[1], .expr_index = StageAggBinding::kDirectInput},
+  }};
+  const AggStateLayout layout = AggStateLayout::Build(specs);
+  ASSERT_GT(layout.record_bytes, 0U);
+  std::vector<int64_t> vals(64, std::bit_cast<int64_t>(1.5));
+  const int64_t* dvals[2] = {vals.data(), nullptr};
+  const uint64_t* dnulls[2] = {nullptr, nullptr};
+  auto run_once = [&](const JitInt64Kernels& kernel, ExactF64Sum* out_sum,
+                      int64_t* out_cnt) -> uint64_t {
+    std::vector<uint8_t> state(layout.record_bytes, 0);
+    ExactF64Sum sum;
+    ExactF64Sum* sums[2] = {&sum, nullptr};
+    K5bWindowHint hint{};
+    std::array<uint64_t, 64> mbits{};
+    std::array<uint16_t, 64> magg{};
+    ExactF64MissBuf miss{mbits.data(), magg.data(), 64U, 0U};
+    const uint64_t ret = kernel.RunReduceStage({.direct_vals = dvals,
+                                                .direct_nulls = dnulls,
+                                                .state_buf = state.data(),
+                                                .exact_sums = sums,
+                                                .window_hints = &hint,
+                                                .miss_buf = &miss,
+                                                .count = vals.size()});
+    if (out_sum != nullptr) *out_sum = sum;
+    if (out_cnt != nullptr) {
+      *out_cnt =
+          AggStateLayout::LoadI64(state.data(), layout.fields[1].value_offset);
+    }
+    return ret;
+  };
+  auto ak = JitInt64Kernels::CompileReduceStage(aggs);
+  ASSERT_TRUE(ak);
+  const uint64_t b0 = jit_detail::TotalJitCompilesForTest();
+  std::atomic<uint64_t> submits{0};
+  std::array<uint64_t, 5> reject_rets{};
+  uint64_t ret_after_reject_same_epoch = 0;
+  uint64_t compiles_while_latched = 0;
+
+  {
+    const ScopedRejectBackgroundTasksForTest reject;
+    ScopedStatementAsyncTierSubmits submits_guard(&submits);
+    for (size_t i = 0; i < reject_rets.size(); ++i) {
+      reject_rets[i] = run_once(*ak, nullptr, nullptr);
+    }
+  }
+  {
+    ScopedStatementAsyncTierSubmits submits_guard(&submits);
+    ret_after_reject_same_epoch = run_once(*ak, nullptr, nullptr);
+  }
+  compiles_while_latched = jit_detail::TotalJitCompilesForTest() - b0;
+
+  EXPECT_EQ(reject_rets[0], JitInt64Kernels::kReducePending);
+  EXPECT_EQ(reject_rets[1], JitInt64Kernels::kReducePending);
+  EXPECT_EQ(reject_rets[2], JitInt64Kernels::kReducePending);
+  EXPECT_EQ(reject_rets[3], UINT64_MAX);
+  EXPECT_EQ(reject_rets[4], UINT64_MAX);
+  EXPECT_EQ(ret_after_reject_same_epoch, UINT64_MAX);
+  EXPECT_EQ(submits.load(), 0U);
+  EXPECT_EQ(compiles_while_latched, 0U);
+
+  const LambScalar dummy(
+      {{LambScalar::Kind::kInput, 0},
+       {LambScalar::Kind::kImm, 0, 0},
+       {LambScalar::Kind::kBinary, 0, 1, BinaryOperation::kAdd}},
+      {}, {}, {}, {1});
+  auto dummy_k = JitInt64Kernels::CompileStage(dummy);
+  ASSERT_TRUE(dummy_k);
+  ASSERT_TRUE(WarmStage(dummy_k));
+  const size_t freed = jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+  ASSERT_GT(freed, 0U);
+  uint64_t ret_after_reclaim = 0;
+  {
+    ScopedStatementAsyncTierSubmits submits_guard(&submits);
+    ret_after_reclaim = run_once(*ak, nullptr, nullptr);
+  }
+  DrainBackgroundTasksForTest();
+  ExactF64Sum final_sum;
+  int64_t final_cnt = 0;
+  const uint64_t ret_ready = run_once(*ak, &final_sum, &final_cnt);
+
+  EXPECT_EQ(ret_after_reclaim, JitInt64Kernels::kReducePending);
+  EXPECT_EQ(submits.load(), 1U);
+  EXPECT_EQ(ret_ready, vals.size());
+  EXPECT_DOUBLE_EQ(final_sum.Round(), 96.0);
+  EXPECT_EQ(final_cnt, 64);
+}
+
 }  // namespace tinylamb

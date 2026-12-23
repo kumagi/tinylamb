@@ -613,4 +613,26 @@ TEST(ParallelWorkTest, BackgroundTaskRespectsQueueBoundAndMaxThreadsOne) {
   EXPECT_EQ(executed.load(std::memory_order_acquire), accepted);
 }
 
+TEST(ParallelWorkTest, ScopedRejectBackgroundTasksRejectsOnlyWithinScope) {
+  if (ParallelWorkerCount(2) <= 1) {
+    GTEST_SKIP();
+  }
+  std::atomic<size_t> executed{0};
+  bool rejected_in_scope = false;
+  bool accepted_after_scope = false;
+
+  {
+    const ScopedRejectBackgroundTasksForTest reject;
+    rejected_in_scope = !TrySubmitBackgroundTask(
+        [&] { executed.fetch_add(1, std::memory_order_release); });
+  }
+  accepted_after_scope = TrySubmitBackgroundTask(
+      [&] { executed.fetch_add(1, std::memory_order_release); });
+  DrainBackgroundTasksForTest();
+
+  EXPECT_TRUE(rejected_in_scope);
+  EXPECT_TRUE(accepted_after_scope);
+  EXPECT_EQ(executed.load(std::memory_order_acquire), 1U);
+}
+
 }  // namespace tinylamb
