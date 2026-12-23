@@ -18675,9 +18675,11 @@ TEST(JitTest, M12AsyncReduceStagePendingParityAndSingleFlight) {
 
   uint64_t sync_first_ret = 0;
   uint64_t sync_compiles = 0;
+  std::atomic<uint64_t> sync_submits{0};
   {
     (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
     const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+    ScopedStatementAsyncTierSubmits submits_guard(&sync_submits);
     DrainBackgroundTasksForTest();
     const uint64_t b0 = jit_detail::TotalJitCompilesForTest();
     auto sk = JitInt64Kernels::CompileReduceStage(aggs);
@@ -18700,11 +18702,13 @@ TEST(JitTest, M12AsyncReduceStagePendingParityAndSingleFlight) {
   std::atomic<size_t> bad_rets{0};
   std::atomic<size_t> pending_rets{0};
   std::atomic<size_t> completed_rets{0};
+  std::atomic<uint64_t> async_submits{0};
   double final_sum = 0.0;
   int64_t final_cnt = 0;
   {
     (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
     const ScopedEnvVar async_env("TINYLAMB_JIT_SYNC", "0");
+    ScopedStatementAsyncTierSubmits submits_guard(&async_submits);
     DrainBackgroundTasksForTest();
     const uint64_t b0 = jit_detail::TotalJitCompilesForTest();
     auto ak = JitInt64Kernels::CompileReduceStage(aggs);
@@ -18758,10 +18762,12 @@ TEST(JitTest, M12AsyncReduceStagePendingParityAndSingleFlight) {
 
   EXPECT_EQ(sync_first_ret, vals.size());
   EXPECT_EQ(sync_compiles, 1U);
+  EXPECT_EQ(sync_submits.load(), 0U);
   EXPECT_EQ(async_compile_ret, 0U);
   EXPECT_GT(pending_rets.load(), 0U);
   EXPECT_EQ(bad_rets.load(), 0U);
   EXPECT_EQ(async_compiles, 1U);
+  EXPECT_EQ(async_submits.load(), 1U);
   EXPECT_DOUBLE_EQ(final_sum, 96.0);
   EXPECT_EQ(final_cnt, 64);
 }

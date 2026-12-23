@@ -314,7 +314,11 @@ compile asynchronously via a single-flight job on the bounded
 `TrySubmitBackgroundTask` pool while the calling thread immediately executes
 `Tier C0` (or returns `kReducePending` so `OocGroupAggSink` uses its atomic
 non-JIT fallback without compiling `GroupedAggStage`) and swaps to the
-compiled function atomically at the next batch/morsel boundary. **New JIT shapes
+compiled function atomically at the next batch/morsel boundary; repeated
+`ScheduleReduceAsync` queue-saturation failures are bounded (4 consecutive
+attempts before latching the reclaim epoch) and accepted async submissions are
+reported as `async_tier_submits=<N>` in `PipelineExecutionMetrics` /
+`EXPLAIN ANALYZE` (right after `jit_compile_ms=<ms>`). **New JIT shapes
 must lower
 through the canonical LambIR `StageProgram` (`Tier C0` parity)**, not ad-hoc AST
 rewrites.

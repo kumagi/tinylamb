@@ -15,6 +15,7 @@
 #include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/statement_deadline.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/high_program.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
@@ -341,6 +342,7 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.jit_compile_ms =
       static_cast<double>(jit_compile_ns.load(std::memory_order_relaxed)) / 1e6;
   m.jit_compiles = jit_compiles.load(std::memory_order_relaxed);
+  m.async_tier_submits = async_tier_submits.load(std::memory_order_relaxed);
   m.granted_bytes = grant.GrantedBytes();
   m.operator_budget_bytes = OperatorBudgetBytes();
   m.native_stages = native_stages;
@@ -2099,6 +2101,7 @@ Status PipelineRunner::ExecuteBlockingStages(
     }
     if (!single && !frame.pending) enqueue(frame.open);
   }
+  ScopedStatementAsyncTierSubmits submits_scope(&ctx_->async_tier_submits);
   std::optional<OocQueryScope> single_scope;
   if (single) EnterStage(single_scope, first);
   // Single-stage finalize may itself use the worker pool. Keep it outside
@@ -2110,6 +2113,8 @@ Status PipelineRunner::ExecuteBlockingStages(
   const auto deadline = Transaction::ThreadStatementDeadlineNs();
   auto dispatch = [&](size_t) {
     Transaction::ScopedThreadStatementDeadline deadline_guard(deadline);
+    ScopedStatementAsyncTierSubmits worker_submits_guard(
+        &ctx_->async_tier_submits);
     OocQueryScope scope(&ctx_->ooc_metrics, &ctx_->grant);
     for (;;) {
       StageWork* job;
@@ -3260,6 +3265,7 @@ Status PipelineRunner::Initialize() {
       graph_.requested_dop, ctx_->OperatorBudgetBytes(), min_dop_bytes);
   if (!frame_ && ctx_->permitted_dop == graph_.requested_dop)
     ctx_->auto_dop_minimum = graph_.auto_dop_minimum;
+  ScopedStatementAsyncTierSubmits submits_scope(&ctx_->async_tier_submits);
   OocQueryScope ooc_scope(&ctx_->ooc_metrics, &ctx_->grant);
 
   if (stages_.empty()) {
@@ -3475,6 +3481,8 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
           return Status::kSuccess;
         }
 
+        ScopedStatementAsyncTierSubmits submits_scope(
+            &ctx_->async_tier_submits);
         OocQueryScope ooc_scope(&ctx_->ooc_metrics, &ctx_->grant);
         std::optional<OocQueryScope> root_scope;
         EnterStage(root_scope, stages_.size() - 1);
@@ -3524,6 +3532,8 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
                   }
                   Transaction::ScopedThreadStatementDeadline deadline_guard(
                       deadline_ns);
+                  ScopedStatementAsyncTierSubmits worker_submits_guard(
+                      &ctx_->async_tier_submits);
                   OocQueryScope worker_ooc_scope(&ctx_->ooc_metrics,
                                                  &ctx_->grant);
                   TileArena worker_arena = MakePipelineWireArena();
@@ -3882,7 +3892,8 @@ std::string PipelineRunner::ExplainPipeline() const {
       << " interpreted_stages=" << m.interpreted_stages
       << " legacy_source_ms=" << m.legacy_source_ms
       << " jit_compiles=" << m.jit_compiles
-      << " jit_compile_ms=" << m.jit_compile_ms;
+      << " jit_compile_ms=" << m.jit_compile_ms
+      << " async_tier_submits=" << m.async_tier_submits;
   ExplainCompaction(oss, m.ooc);
   ExplainStageMovement(oss);
   return oss.str();
@@ -3983,7 +3994,8 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
          << " interpreted_stages=" << m.interpreted_stages
          << " legacy_source_ms=" << m.legacy_source_ms
          << " jit_compiles=" << m.jit_compiles
-         << " jit_compile_ms=" << m.jit_compile_ms;
+         << " jit_compile_ms=" << m.jit_compile_ms
+         << " async_tier_submits=" << m.async_tier_submits;
   ExplainCompaction(output, m.ooc);
   ExplainStageMovement(output);
   if (m.subquery_cache_hits > 0) {

@@ -69,6 +69,47 @@ class ScopedStatementDeadline {
   const std::atomic<bool>* prev_cancel_flag_;
 };
 
+// Optional per-thread counter incremented synchronously whenever a query
+// submits an async background JIT tier-up task (M12). Hosted alongside the
+// statement deadline so TaskScheduler helpers inherit the coordinator's
+// owning PipelineContext counter without adding layer edges or changing
+// RunStage/RunReduceStage signatures.
+inline std::atomic<uint64_t>*& ThreadStatementAsyncTierSubmitsSlot() noexcept {
+  thread_local std::atomic<uint64_t>* counter = nullptr;
+  return counter;
+}
+
+[[nodiscard]] inline std::atomic<uint64_t>*
+ThreadStatementAsyncTierSubmits() noexcept {
+  return ThreadStatementAsyncTierSubmitsSlot();
+}
+
+class ScopedStatementAsyncTierSubmits {
+ public:
+  explicit ScopedStatementAsyncTierSubmits(
+      std::atomic<uint64_t>* counter) noexcept
+      : prev_(ThreadStatementAsyncTierSubmitsSlot()) {
+    if (counter != nullptr) {
+      ThreadStatementAsyncTierSubmitsSlot() = counter;
+    }
+  }
+
+  ScopedStatementAsyncTierSubmits(const ScopedStatementAsyncTierSubmits&) =
+      delete;
+  ScopedStatementAsyncTierSubmits& operator=(
+      const ScopedStatementAsyncTierSubmits&) = delete;
+  ScopedStatementAsyncTierSubmits(ScopedStatementAsyncTierSubmits&&) = delete;
+  ScopedStatementAsyncTierSubmits& operator=(
+      ScopedStatementAsyncTierSubmits&&) = delete;
+
+  ~ScopedStatementAsyncTierSubmits() noexcept {
+    ThreadStatementAsyncTierSubmitsSlot() = prev_;
+  }
+
+ private:
+  std::atomic<uint64_t>* prev_;
+};
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_COMMON_STATEMENT_DEADLINE_HPP

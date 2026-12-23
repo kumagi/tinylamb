@@ -339,6 +339,39 @@ TEST(ParallelWorkTest, HelpersInheritStatementDeadlineAndRestoreAfterBatch) {
   ASSERT_TRUE(after_st.ok());
 }
 
+TEST(ParallelWorkTest, HelpersInheritAsyncTierSubmitsCounterAndRestore) {
+  ASSERT_EQ(ThreadStatementAsyncTierSubmits(), nullptr);
+  std::atomic<uint64_t> outer_count{0};
+  std::atomic<uint64_t> inner_count{0};
+
+  {
+    ScopedStatementAsyncTierSubmits outer(&outer_count);
+    EXPECT_EQ(ThreadStatementAsyncTierSubmits(), &outer_count);
+    {
+      ScopedStatementAsyncTierSubmits keep_outer(nullptr);
+      EXPECT_EQ(ThreadStatementAsyncTierSubmits(), &outer_count);
+      ScopedStatementAsyncTierSubmits inner(&inner_count);
+      EXPECT_EQ(ThreadStatementAsyncTierSubmits(), &inner_count);
+
+      const Status st = RunParallelTasks(32, [&](size_t) {
+        auto* c = ThreadStatementAsyncTierSubmits();
+        EXPECT_EQ(c, &inner_count);
+        if (c != nullptr) c->fetch_add(1, std::memory_order_relaxed);
+      });
+      ASSERT_TRUE(st.ok());
+      EXPECT_EQ(inner_count.load(std::memory_order_relaxed), 32U);
+      EXPECT_EQ(outer_count.load(std::memory_order_relaxed), 0U);
+    }
+    EXPECT_EQ(ThreadStatementAsyncTierSubmits(), &outer_count);
+  }
+
+  EXPECT_EQ(ThreadStatementAsyncTierSubmits(), nullptr);
+  const Status after_st = RunParallelTasks(32, [](size_t) {
+    EXPECT_EQ(ThreadStatementAsyncTierSubmits(), nullptr);
+  });
+  ASSERT_TRUE(after_st.ok());
+}
+
 TEST(ParallelWorkTest, CgroupCpuQuotaParserHandlesV2AndV1EdgeCases) {
   using parallel_work_detail::ParseCgroupV1CpuQuota;
   using parallel_work_detail::ParseCgroupV2CpuMax;

@@ -70,6 +70,7 @@ struct PipelineExecutionMetrics {
   double grant_wait_ms{0.0};
   double jit_compile_ms{0.0};
   uint64_t jit_compiles{0};
+  uint64_t async_tier_submits{0};
   size_t granted_bytes{0};
   size_t operator_budget_bytes{0};
   // Actual worker count used by blocking stages (not permitted_dop).
@@ -330,6 +331,7 @@ class PipelineContext {
   std::atomic<uint64_t> legacy_source_ns{0};
   std::atomic<uint64_t> jit_compile_ns{0};
   std::atomic<uint64_t> jit_compiles{0};
+  std::atomic<uint64_t> async_tier_submits{0};
   std::atomic<uint64_t> subquery_cache_hits{0};
   [[nodiscard]] JitCompileSink JitSink() noexcept {
     return {&jit_compile_ns, &jit_compiles};

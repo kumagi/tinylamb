@@ -15956,10 +15956,13 @@ TEST(PipelineP3bTest, R4bGateZeroAndOneRowNoCompileSharedWorkersAndTelemetry) {
   EXPECT_NE(explain.find("legacy_source_ms=0 jit_compiles="), std::string::npos)
       << explain;
   EXPECT_NE(explain.find(" jit_compile_ms="), std::string::npos) << explain;
+  EXPECT_NE(explain.find(" async_tier_submits="), std::string::npos) << explain;
   EXPECT_NE(dumped.str().find("legacy_source_ms=0 jit_compiles="),
             std::string::npos)
       << dumped.str();
   EXPECT_NE(dumped.str().find(" jit_compile_ms="), std::string::npos)
+      << dumped.str();
+  EXPECT_NE(dumped.str().find(" async_tier_submits="), std::string::npos)
       << dumped.str();
 }
 
@@ -17423,7 +17426,6 @@ TEST(PipelineP3bTest, UngroupedReduceStageMultiAggFilterAndNullMix) {
 TEST(PipelineP3bTest, UngroupedReduceStageAtomicOomPriorNanPartialAndCancel) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
-  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const bool jit_on = StageEvalEnabled() && JitInt64Kernels::Available() &&
                       !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
   auto finalize_one = [](OocGroupAggSink& sink,
@@ -17448,6 +17450,7 @@ TEST(PipelineP3bTest, UngroupedReduceStageAtomicOomPriorNanPartialAndCancel) {
 
   // 1. kPartial SUM/AVG (INT64 + DOUBLE) with mixed NULLs and all-NULLs.
   {
+    const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
     auto make_agg = [](AggregationType at, const char* col,
                        PartialAggMode mode) {
       auto expr = std::make_shared<AggregateExpression>(at, ColumnValueExp(col),
@@ -17519,6 +17522,7 @@ TEST(PipelineP3bTest, UngroupedReduceStageAtomicOomPriorNanPartialAndCancel) {
   //    fails Wide promotion during merge, s=0 and COUNT(*) stay untouched.
   for (const bool disable_jit : {false, true}) {
     if (!disable_jit && !jit_on) continue;
+    const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
     std::optional<ScopedEnvVar> no_jit;
     if (disable_jit) no_jit.emplace("TINYLAMB_DISABLE_STAGE_JIT", "1");
     const Schema sc("d", {Column("a", ValueType::kDouble),
@@ -17710,7 +17714,10 @@ TEST(PipelineP3bTest, M12AsyncReduceStagePendingSkipsGroupAggCompile) {
       {.spec = ga_specs[0], .expr_index = StageAggBinding::kDirectInput},
       {.spec = ga_specs[1], .expr_index = StageAggBinding::kDirectInput},
   }};
-  ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+  {
+    ScopedStatementAsyncTierSubmits submits_guard(&ctx.async_tier_submits);
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+  }
   const auto ga_while_pending =
       JitInt64Kernels::LookupGroupedAggStage(ga_specs);
   const bool ga_skipped = !ga_while_pending.has_value();
@@ -17729,6 +17736,7 @@ TEST(PipelineP3bTest, M12AsyncReduceStagePendingSkipsGroupAggCompile) {
   EXPECT_TRUE(ga_skipped);
   EXPECT_FALSE(JitInt64Kernels::LookupGroupedAggStage(ga_specs).has_value());
   EXPECT_TRUE(reduce_after.has_value());
+  EXPECT_GE(ctx.async_tier_submits.load(), 1U);
   EXPECT_GE(ctx.lamb_agg_jit_attempts.load(), 2U);
   EXPECT_EQ(out.RowAt(0)[0].AsInt64(), 384);
   EXPECT_EQ(out.RowAt(0)[1].AsInt64(), 128);

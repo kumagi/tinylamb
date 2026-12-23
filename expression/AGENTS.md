@@ -98,7 +98,11 @@ after clearing null-supplying columns via `Column::Projected`.
     and `RunReduceStage` returns `kReducePending` (so `OocGroupAggSink` uses its
     atomic non-JIT fallback without triggering `CompileGroupedAggStage`),
     picking up the native pointer atomically at the next batch/morsel
-    boundary. Set
+    boundary (`ScheduleReduceAsync` caps consecutive submit failures at 4 per
+    reclaim epoch before latching `reduce_failed_epoch`, and accepted async
+    submits increment `ThreadStatementAsyncTierSubmits()` /
+    `PipelineContext::async_tier_submits`, printed as `async_tier_submits=<N>`
+    in `ExplainPipeline`/`Dump`). Set
     `TINYLAMB_JIT_SYNC=1` (or run with `ParallelWorkerCount(2) <= 1` or a
     non-empty `TINYLAMB_JIT_DUMP_DIR`) for
     synchronous compilation; a main-thread TLS shutdown guard drains/stops the

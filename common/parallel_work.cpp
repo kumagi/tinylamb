@@ -231,6 +231,8 @@ struct TaskBatch {  // NOLINT(clang-analyzer-optin.performance.Padding)
   OocQueryScope* ooc_scope{OocQueryScope::CurrentScope()};
   int64_t statement_deadline_ns{ThreadStatementDeadlineNs()};
   const std::atomic<bool>* statement_cancel_flag{ThreadStatementCancelFlag()};
+  std::atomic<uint64_t>* statement_async_tier_submits{
+      ThreadStatementAsyncTierSubmits()};
   std::optional<platform::CpuSet> affinity{platform::CpuSet::CurrentThread()};
 
   alignas(64) std::atomic<size_t> next{1};
@@ -528,6 +530,8 @@ class TaskScheduler {
       InheritedOocQueryScope ooc_scope(batch->ooc_scope);
       ScopedStatementDeadline deadline_scope(batch->statement_deadline_ns,
                                              batch->statement_cancel_flag);
+      ScopedStatementAsyncTierSubmits submits_scope(
+          batch->statement_async_tier_submits);
       RunMorsels(*batch, idx, error);
       if (!error.ok()) {
         std::scoped_lock lock(batch->mutex);

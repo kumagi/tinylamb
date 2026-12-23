@@ -3101,6 +3101,7 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   array<std::atomic<ReduceFn>, 2> reduce_fns{};  // 0 = 3-limb, 1 = 2-limb
   array<std::atomic<uint64_t>, 2> reduce_failed_epoch{};
   array<std::atomic<bool>, 2> reduce_in_flight{};
+  array<std::atomic<uint8_t>, 2> reduce_submit_retries{};
 #ifdef TINYLAMB_HAS_LLVM
   array<shared_ptr<const jit_detail::CompiledModuleHandle>, 2> reduce_jits{};
 #endif
@@ -18629,7 +18630,11 @@ void JitInt64Kernels::Impl::ScheduleVariantAsync(Variant v) noexcept {
   } catch (...) {
     submitted = false;
   }
-  if (!submitted) {
+  if (submitted) {
+    if (auto* submits = ThreadStatementAsyncTierSubmits(); submits != nullptr) {
+      submits->fetch_add(1, std::memory_order_relaxed);
+    }
+  } else {
     variant_in_flight[vidx].store(false, std::memory_order_release);
   }
 }
@@ -18637,11 +18642,13 @@ void JitInt64Kernels::Impl::ScheduleVariantAsync(Variant v) noexcept {
 bool JitInt64Kernels::Impl::ScheduleReduceAsync(bool two_limb) noexcept {
   const size_t slot = two_limb ? 1U : 0U;
   if (!recipe || !is_reduce) return false;
-  const auto failed_is_suppressed = [](uint64_t failed_ep) noexcept {
-    return failed_ep == UINT64_MAX ||
-           (failed_ep != 0 && failed_ep == jit_detail::g_jit_reclaim_epoch.load(
-                                               std::memory_order_acquire));
-  };
+  const uint64_t epoch_before =
+      jit_detail::g_jit_reclaim_epoch.load(std::memory_order_acquire);
+  const auto failed_is_suppressed =
+      [epoch_before](uint64_t failed_ep) noexcept {
+        return failed_ep == UINT64_MAX ||
+               (failed_ep != 0 && failed_ep == epoch_before);
+      };
   if (failed_is_suppressed(
           reduce_failed_epoch[slot].load(std::memory_order_acquire))) {
     return false;
@@ -18690,10 +18697,25 @@ bool JitInt64Kernels::Impl::ScheduleReduceAsync(bool two_limb) noexcept {
   } catch (...) {
     submitted = false;
   }
-  if (!submitted) {
-    reduce_in_flight[slot].store(false, std::memory_order_release);
+  if (submitted) {
+    reduce_submit_retries[slot].store(0, std::memory_order_relaxed);
+    if (auto* submits = ThreadStatementAsyncTierSubmits(); submits != nullptr) {
+      submits->fetch_add(1, std::memory_order_relaxed);
+    }
+    return true;
   }
-  return true;
+  constexpr uint8_t kMaxReduceSubmitRetries = 4;
+  const uint8_t failures =
+      reduce_submit_retries[slot].fetch_add(1, std::memory_order_relaxed) + 1U;
+  const bool give_up = failures >= kMaxReduceSubmitRetries;
+  if (give_up) {
+    reduce_failed_epoch[slot].store(
+        epoch_before == 0 ? UINT64_MAX : epoch_before,
+        std::memory_order_release);
+    reduce_submit_retries[slot].store(0, std::memory_order_relaxed);
+  }
+  reduce_in_flight[slot].store(false, std::memory_order_release);
+  return !give_up;
 }
 
 JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
