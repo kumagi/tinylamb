@@ -16,6 +16,7 @@
 
 #include <limits>
 
+#include "executor/pipeline_lowering.hpp"
 #include "expression/collation.hpp"
 #include "expression/statement.hpp"
 #include "expression/window_function_expression.hpp"
@@ -25,8 +26,10 @@
 #include "plan/full_scan_plan.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/limit_plan.hpp"
+#include "plan/normalize/rbo_passes.hpp"
 #include "plan/optimizer_test.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
 #include "plan/sample_plan.hpp"
 #include "plan/set_operation_plan.hpp"
 #include "plan/sort_distinct_plan.hpp"
@@ -6748,6 +6751,1726 @@ TEST_F(OptimizerTest, OptimizeLogicalRegistryAuxValuesSampleAndGuards) {
         Optimizer::OptimizeLogical(std::move(tight_lq), ctx, tight_opts));
     EXPECT_TRUE(tight_res.search_incomplete);
     EXPECT_TRUE(tight_res.plan->SearchIncomplete());
+  }
+
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+namespace {
+
+std::vector<Row> DrainLogicalPlan(const Plan& plan, TransactionContext& ctx,
+                                  Status* status_out = nullptr) {
+  Executor ex = plan->EmitExecutor(ctx);
+  std::vector<Row> out;
+  Row row;
+  while (ex->Next(&row, nullptr)) {
+    out.push_back(row);
+    row = Row();
+  }
+  if (status_out != nullptr) {
+    *status_out = ex->GetStatus();
+  } else {
+    EXPECT_EQ(ex->GetStatus(), Status::kSuccess);
+  }
+  return out;
+}
+
+std::unique_ptr<normalize::LogicalNode> MakeScanNode(const std::string& alias) {
+  return normalize::MakeLogicalNode(
+      cascades::LogicalExpression{.operation = cascades::LogicalOperator::kScan,
+                                  .table = alias},
+      {}, {alias});
+}
+
+std::unique_ptr<normalize::LogicalNode> MakeCteConsNode(
+    plan_ir::CteId id, const std::string& cte_name, const std::string& alias) {
+  return normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kCteConsumer,
+          .table = alias,
+          .cte_name = cte_name,
+          .cte_id = id},
+      {}, {alias});
+}
+
+std::unique_ptr<normalize::LogicalNode> MakeCteAnchorNode(
+    plan_ir::CteId id, const std::string& cte_name,
+    std::unique_ptr<normalize::LogicalNode> prod_body,
+    std::unique_ptr<normalize::LogicalNode> scope) {
+  auto prod = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kCteProducer,
+          .cte_name = cte_name,
+          .cte_id = id},
+      std::move(prod_body));
+  std::vector<std::string> rels = scope->relations;
+  std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+  kids.push_back(std::move(prod));
+  kids.push_back(std::move(scope));
+  return normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kCteAnchor,
+          .cte_name = cte_name,
+          .cte_id = id},
+      std::move(kids), std::move(rels));
+}
+
+struct SharedCtePlanStats {
+  size_t shared_renames{0};
+  size_t inline_renames{0};
+  std::unordered_set<const PlanBase*> distinct_shared_producers{};
+  size_t materialize_stages{0};
+  size_t shared_state_count{0};
+};
+
+SharedCtePlanStats InspectSharedCtes(const Plan& plan,
+                                     TransactionContext& ctx) {
+  SharedCtePlanStats out;
+  std::vector<const PlanBase*> st{plan.get()};
+  std::unordered_set<const PlanBase*> visited;
+  while (!st.empty()) {
+    const PlanBase* cur = st.back();
+    st.pop_back();
+    if (cur == nullptr) {
+      continue;
+    }
+    if (cur->NodeKind() == PlanKind::kRelationRename) {
+      const auto* rn = static_cast<const RelationRenamePlan*>(cur);
+      if (rn->IsSharedCte()) {
+        ++out.shared_renames;
+        out.distinct_shared_producers.insert(rn->GetSource().get());
+      } else if (rn->PhysicalName().empty()) {
+        ++out.inline_renames;
+      }
+    }
+    if (!visited.insert(cur).second) {
+      continue;
+    }
+    for (const PlanBase* kid : cur->PlanChildren()) {
+      st.push_back(kid);
+    }
+  }
+  auto lowered = PipelineLowering::Lower(plan, ctx);
+  EXPECT_TRUE(lowered.HasValue());
+  if (lowered.HasValue()) {
+    out.shared_state_count = lowered.Value().shared_cte_states.size();
+    for (const auto& stage : lowered.Value().stages) {
+      if (stage.name == "SharedCteMaterialize") {
+        ++out.materialize_stages;
+      }
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
+TEST_F(OptimizerTest, OrcaCteStage1bRboDeadOneRefDisjAndColPrune) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    const Schema sc(
+        "cte_rbo_t",
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("k", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         Column("v", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         Column("pad", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(setup, sc));
+    for (int64_t i = 0; i < 60; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(setup.txn_, Row({Value(i), Value(i % 6), Value(i * 10),
+                                      Value(i == 0 ? int64_t{0} : i)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "cte_rbo_t"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  TransactionContext ctx = rs_->BeginContext();
+
+  {
+    auto dead_prod = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("p.k"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{1})))},
+        MakeScanNode("p"));
+    auto main_sel = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("m.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{7})))},
+        MakeScanNode("m"));
+    auto main_proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("m.id"))}},
+        std::move(main_sel));
+    LogicalQuery lq;
+    const plan_ir::CteId cid = lq.ctes.Register(plan_ir::CteMeta{.name = "u"});
+    lq.tree.root =
+        MakeCteAnchorNode(cid, "u", std::move(dead_prod), std::move(main_proj));
+    lq.base_tables = {{"p", "cte_rbo_t"}, {"m", "cte_rbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    std::ostringstream dump;
+    res.plan->Dump(dump, 0);
+    const auto stats = InspectSharedCtes(res.plan, ctx);
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_EQ(stats.shared_state_count, 0U);
+    EXPECT_EQ(stats.materialize_stages, 0U);
+    EXPECT_EQ(dump.str().find("p.k"), std::string::npos) << dump.str();
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{7}));
+  }
+
+  {
+    auto make_throwing_prod = [] {
+      return normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kSelection,
+              .predicate = BinaryExpressionExp(
+                  BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                      BinaryOperation::kDivide,
+                                      ColumnValueExp("p.pad")),
+                  BinaryOperation::kEquals,
+                  ConstantValueExp(Value(int64_t{1})))},
+          MakeScanNode("p"));
+    };
+
+    auto dead_main = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("m.id"))}},
+        normalize::MakeUnaryLogicalNode(
+            cascades::LogicalExpression{
+                .operation = cascades::LogicalOperator::kSelection,
+                .predicate = BinaryExpressionExp(
+                    ColumnValueExp("m.id"), BinaryOperation::kEquals,
+                    ConstantValueExp(Value(int64_t{7})))},
+            MakeScanNode("m")));
+    LogicalQuery dead_lq;
+    const plan_ir::CteId dead_cid = dead_lq.ctes.Register(plan_ir::CteMeta{
+        .name = "dead_throw", .may_throw_must_preserve = true});
+    dead_lq.tree.root = MakeCteAnchorNode(
+        dead_cid, "dead_throw", make_throwing_prod(), std::move(dead_main));
+    dead_lq.base_tables = {{"p", "cte_rbo_t"}, {"m", "cte_rbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, dead_res,
+                          Optimizer::OptimizeLogical(std::move(dead_lq), ctx));
+    const auto dead_stats = InspectSharedCtes(dead_res.plan, ctx);
+    const auto dead_rows = DrainLogicalPlan(dead_res.plan, ctx);
+
+    EXPECT_EQ(dead_stats.shared_state_count, 0U);
+    ASSERT_EQ(dead_rows.size(), 1U);
+    EXPECT_EQ(dead_rows[0][0], Value(int64_t{7}));
+
+    auto one_ref_scope = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("c.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{5})))},
+        MakeCteConsNode(0, "keep_throw", "c"));
+    LogicalQuery one_lq;
+    (void)one_lq.ctes.Register(plan_ir::CteMeta{
+        .id = 0, .name = "keep_throw", .may_throw_must_preserve = true});
+    one_lq.tree.root = MakeCteAnchorNode(0, "keep_throw", make_throwing_prod(),
+                                         std::move(one_ref_scope));
+    one_lq.base_tables = {{"p", "cte_rbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, one_res,
+                          Optimizer::OptimizeLogical(std::move(one_lq), ctx));
+    const auto one_stats = InspectSharedCtes(one_res.plan, ctx);
+    Status one_status = Status::kSuccess;
+    (void)DrainLogicalPlan(one_res.plan, ctx, &one_status);
+
+    EXPECT_EQ(one_stats.shared_renames, 1U);
+    EXPECT_EQ(one_stats.inline_renames, 0U);
+    EXPECT_EQ(one_stats.shared_state_count, 1U);
+    EXPECT_NE(one_status, Status::kSuccess);
+
+    std::vector<std::unique_ptr<normalize::LogicalNode>> two_kids;
+    two_kids.push_back(normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("c1.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{5})))},
+        MakeCteConsNode(0, "keep_throw2", "c1")));
+    two_kids.push_back(normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("c2.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{6})))},
+        MakeCteConsNode(0, "keep_throw2", "c2")));
+    auto two_join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c1.id"),
+                                             BinaryOperation::kLessThan,
+                                             ColumnValueExp("c2.id"))},
+        std::move(two_kids), {"c1", "c2"});
+    LogicalQuery two_lq;
+    (void)two_lq.ctes.Register(plan_ir::CteMeta{
+        .id = 0, .name = "keep_throw2", .may_throw_must_preserve = true});
+    two_lq.tree.root = MakeCteAnchorNode(0, "keep_throw2", make_throwing_prod(),
+                                         std::move(two_join));
+    two_lq.base_tables = {{"p", "cte_rbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, two_res,
+                          Optimizer::OptimizeLogical(std::move(two_lq), ctx));
+    Status two_status = Status::kSuccess;
+    (void)DrainLogicalPlan(two_res.plan, ctx, &two_status);
+
+    EXPECT_NE(two_status, Status::kSuccess);
+  }
+
+  {
+    auto prod_proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("p.id")),
+                            NamedExpression("v", ColumnValueExp("p.v"))}},
+        MakeScanNode("p"));
+    auto cons_sel = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("c.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{42})))},
+        MakeCteConsNode(0, "one_ref", "c"));
+    LogicalQuery lq;
+    const plan_ir::CteId cid =
+        lq.ctes.Register(plan_ir::CteMeta{.id = 0, .name = "one_ref"});
+    lq.tree.root = MakeCteAnchorNode(cid, "one_ref", std::move(prod_proj),
+                                     std::move(cons_sel));
+    lq.base_tables = {{"p", "cte_rbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    std::ostringstream dump;
+    res.plan->Dump(dump, 0);
+    const auto stats = InspectSharedCtes(res.plan, ctx);
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_EQ(stats.shared_state_count, 0U);
+    EXPECT_EQ(stats.materialize_stages, 0U);
+    EXPECT_NE(dump.str().find("IndexScan"), std::string::npos) << dump.str();
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0], Row({Value(int64_t{42}), Value(int64_t{420})}));
+  }
+
+  {
+    auto make_nested_disj_query = [&](bool leave_b2_unfiltered,
+                                      bool b1_throwing) {
+      auto prod_a = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {NamedExpression("id", ColumnValueExp("t.id")),
+                              NamedExpression("k", ColumnValueExp("t.k")),
+                              NamedExpression("v", ColumnValueExp("t.v"))}},
+          MakeScanNode("t"));
+      auto prod_b = MakeCteConsNode(0, "a", "a1");
+      auto b1_pred =
+          b1_throwing
+              ? BinaryExpressionExp(
+                    BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                        BinaryOperation::kDivide,
+                                        ColumnValueExp("b1.k")),
+                    BinaryOperation::kEquals,
+                    ConstantValueExp(Value(int64_t{1})))
+              : BinaryExpressionExp(ColumnValueExp("b1.k"),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{1})));
+      auto b1 = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kSelection,
+              .predicate = b1_pred},
+          MakeCteConsNode(1, "b", "b1"));
+      std::unique_ptr<normalize::LogicalNode> b2 =
+          MakeCteConsNode(1, "b", "b2");
+      if (!leave_b2_unfiltered) {
+        b2 = normalize::MakeUnaryLogicalNode(
+            cascades::LogicalExpression{
+                .operation = cascades::LogicalOperator::kSelection,
+                .predicate = BinaryExpressionExp(
+                    ColumnValueExp("b2.k"), BinaryOperation::kEquals,
+                    ConstantValueExp(Value(int64_t{3})))},
+            std::move(b2));
+      }
+      std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+      jkids.push_back(std::move(b1));
+      jkids.push_back(std::move(b2));
+      auto join = normalize::MakeLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kJoin,
+              .predicate = BinaryExpressionExp(ColumnValueExp("b1.k"),
+                                               BinaryOperation::kLessThan,
+                                               ColumnValueExp("b2.k"))},
+          std::move(jkids), {"b1", "b2"});
+      auto a_extra = MakeCteConsNode(0, "a", "a2");
+      std::vector<std::unique_ptr<normalize::LogicalNode>> akids;
+      akids.push_back(std::move(join));
+      akids.push_back(normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kSelection,
+              .predicate = BinaryExpressionExp(
+                  ColumnValueExp("a2.k"), BinaryOperation::kEquals,
+                  ConstantValueExp(Value(int64_t{1})))},
+          std::move(a_extra)));
+      auto top_join = normalize::MakeLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kJoin,
+              .predicate = BinaryExpressionExp(ColumnValueExp("b1.id"),
+                                               BinaryOperation::kEquals,
+                                               ColumnValueExp("a2.id"))},
+          std::move(akids), {"b1", "b2", "a2"});
+      auto top_proj = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {NamedExpression("id1", ColumnValueExp("b1.id")),
+                              NamedExpression("id2", ColumnValueExp("b2.id"))}},
+          std::move(top_join));
+
+      LogicalQuery lq;
+      (void)lq.ctes.Register(plan_ir::CteMeta{.id = 0, .name = "a"});
+      (void)lq.ctes.Register(plan_ir::CteMeta{.id = 1, .name = "b"});
+      auto anc_b =
+          MakeCteAnchorNode(1, "b", std::move(prod_b), std::move(top_proj));
+      lq.tree.root =
+          MakeCteAnchorNode(0, "a", std::move(prod_a), std::move(anc_b));
+      lq.base_tables = {{"t", "cte_rbo_t"}};
+      return lq;
+    };
+
+    LogicalQuery pos_lq = make_nested_disj_query(false, false);
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, pos_res,
+                          Optimizer::OptimizeLogical(std::move(pos_lq), ctx));
+    std::ostringstream pos_dump;
+    pos_res.plan->Dump(pos_dump, 0);
+    const auto pos_rows = DrainLogicalPlan(pos_res.plan, ctx);
+
+    EXPECT_TRUE(pos_dump.str().find("OR") != std::string::npos ||
+                pos_dump.str().find("IN") != std::string::npos)
+        << pos_dump.str();
+    EXPECT_EQ(pos_rows.size(), 100U);
+
+    LogicalQuery unf_lq = make_nested_disj_query(true, false);
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, unf_res,
+                          Optimizer::OptimizeLogical(std::move(unf_lq), ctx));
+    const auto unf_rows = DrainLogicalPlan(unf_res.plan, ctx);
+
+    EXPECT_EQ(unf_rows.size(), 400U);
+
+    LogicalQuery thr_lq = make_nested_disj_query(false, true);
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, thr_res,
+                          Optimizer::OptimizeLogical(std::move(thr_lq), ctx));
+    Status thr_status = Status::kSuccess;
+    (void)DrainLogicalPlan(thr_res.plan, ctx, &thr_status);
+
+    EXPECT_NE(thr_status, Status::kSuccess);
+  }
+
+  {
+    auto make_col_prune_tree = [&](bool unused_throws) {
+      std::vector<NamedExpression> ptargets{
+          NamedExpression("id", ColumnValueExp("p.id")),
+          NamedExpression("k", ColumnValueExp("p.k")),
+          NamedExpression(
+              "unused", unused_throws ? BinaryExpressionExp(
+                                            ConstantValueExp(Value(int64_t{1})),
+                                            BinaryOperation::kDivide,
+                                            ColumnValueExp("p.pad"))
+                                      : ColumnValueExp("p.pad"))};
+      auto prod = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = std::move(ptargets)},
+          MakeScanNode("p"));
+      std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+      jkids.push_back(MakeCteConsNode(0, "cp", "c1"));
+      jkids.push_back(MakeCteConsNode(0, "cp", "c2"));
+      auto join = normalize::MakeLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kJoin,
+              .predicate = BinaryExpressionExp(ColumnValueExp("c1.id"),
+                                               BinaryOperation::kEquals,
+                                               ColumnValueExp("c2.id"))},
+          std::move(jkids), {"c1", "c2"});
+      auto top_proj = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {NamedExpression("id", ColumnValueExp("c1.id")),
+                              NamedExpression("k", ColumnValueExp("c2.k"))}},
+          std::move(join));
+      normalize::LogicalTree tree;
+      tree.root =
+          MakeCteAnchorNode(0, "cp", std::move(prod), std::move(top_proj));
+      return tree;
+    };
+
+    cascades::Memo m1;
+    (void)m1.MutableCtes().Register(plan_ir::CteMeta{.id = 0, .name = "cp"});
+    normalize::LogicalTree safe_tree = make_col_prune_tree(false);
+    safe_tree.context_memo = &m1;
+    ASSERT_SUCCESS(normalize::NormalizeLogicalTree(safe_tree).GetStatus());
+    const auto& safe_prod = *safe_tree.root->kids[0]->kids[0];
+
+    EXPECT_EQ(safe_prod.expr.operation, cascades::LogicalOperator::kProjection);
+    EXPECT_EQ(safe_prod.expr.target_list.size(), 2U);
+
+    cascades::Memo m2;
+    (void)m2.MutableCtes().Register(plan_ir::CteMeta{.id = 0, .name = "cp"});
+    normalize::LogicalTree throw_tree = make_col_prune_tree(true);
+    throw_tree.context_memo = &m2;
+    ASSERT_SUCCESS(normalize::NormalizeLogicalTree(throw_tree).GetStatus());
+    const auto& throw_prod = *throw_tree.root->kids[0]->kids[0];
+
+    EXPECT_EQ(throw_prod.expr.operation,
+              cascades::LogicalOperator::kProjection);
+    EXPECT_EQ(throw_prod.expr.target_list.size(), 3U);
+
+    {
+      auto prod = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {NamedExpression("id", ColumnValueExp("p.id")),
+                              NamedExpression("k", ColumnValueExp("p.k")),
+                              NamedExpression("pad", ColumnValueExp("p.pad"))}},
+          MakeScanNode("p"));
+      auto dist_sel = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{.operation =
+                                          cascades::LogicalOperator::kDistinct},
+          normalize::MakeUnaryLogicalNode(
+              cascades::LogicalExpression{
+                  .operation = cascades::LogicalOperator::kSelection,
+                  .predicate = BinaryExpressionExp(
+                      ColumnValueExp("c1.k"), BinaryOperation::kGreaterThan,
+                      ConstantValueExp(Value(int64_t{0})))},
+              MakeCteConsNode(0, "ind", "c1")));
+      auto proj_c1 = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {NamedExpression("k", ColumnValueExp("c1.k"))}},
+          std::move(dist_sel));
+      auto proj_c2 = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {NamedExpression("k", ColumnValueExp("c2.k"))}},
+          MakeCteConsNode(0, "ind", "c2"));
+      std::vector<std::unique_ptr<normalize::LogicalNode>> uk;
+      uk.push_back(std::move(proj_c1));
+      uk.push_back(std::move(proj_c2));
+      auto un = normalize::MakeLogicalNode(
+          cascades::LogicalExpression{.operation =
+                                          cascades::LogicalOperator::kUnionAll},
+          std::move(uk), {"c1", "c2"});
+      normalize::LogicalTree ind_tree;
+      ind_tree.root =
+          MakeCteAnchorNode(0, "ind", std::move(prod), std::move(un));
+      cascades::Memo mi;
+      (void)mi.MutableCtes().Register(plan_ir::CteMeta{.id = 0, .name = "ind"});
+      ind_tree.context_memo = &mi;
+      ASSERT_SUCCESS(normalize::NormalizeLogicalTree(ind_tree).GetStatus());
+      const auto& ind_prod = *ind_tree.root->kids[0]->kids[0];
+
+      EXPECT_EQ(ind_prod.expr.operation,
+                cascades::LogicalOperator::kProjection);
+      EXPECT_EQ(ind_prod.expr.target_list.size(), 3U);
+    }
+
+    {
+      auto prod = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {NamedExpression("id", ColumnValueExp("p.id")),
+                              NamedExpression("s", ColumnValueExp("p.k")),
+                              NamedExpression("pad", ColumnValueExp("p.pad"))}},
+          MakeScanNode("p"));
+      std::vector<std::unique_ptr<normalize::LogicalNode>> jk;
+      jk.push_back(MakeCteConsNode(0, "dot", "c1"));
+      jk.push_back(MakeCteConsNode(0, "dot", "c2"));
+      auto join = normalize::MakeLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kJoin,
+              .predicate = BinaryExpressionExp(ColumnValueExp("c1.id"),
+                                               BinaryOperation::kEquals,
+                                               ColumnValueExp("c2.id"))},
+          std::move(jk), {"c1", "c2"});
+      auto top = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {NamedExpression("f", ColumnValueExp(ColumnName(
+                                                       "c1.s", "field"))),
+                              NamedExpression("id", ColumnValueExp("c2.id"))}},
+          std::move(join));
+      normalize::LogicalTree dot_tree;
+      dot_tree.root =
+          MakeCteAnchorNode(0, "dot", std::move(prod), std::move(top));
+      cascades::Memo md;
+      (void)md.MutableCtes().Register(plan_ir::CteMeta{.id = 0, .name = "dot"});
+      dot_tree.context_memo = &md;
+      ASSERT_SUCCESS(normalize::NormalizeLogicalTree(dot_tree).GetStatus());
+      const auto& dot_prod = *dot_tree.root->kids[0]->kids[0];
+
+      EXPECT_EQ(dot_prod.expr.operation,
+                cascades::LogicalOperator::kProjection);
+      EXPECT_EQ(dot_prod.expr.target_list.size(), 2U);
+      EXPECT_EQ(dot_prod.expr.target_list[0].name, "id");
+      EXPECT_EQ(dot_prod.expr.target_list[1].name, "s");
+    }
+
+    {
+      auto prod = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {NamedExpression("id", ColumnValueExp("p.id")),
+                              NamedExpression("s", ColumnValueExp("p.k")),
+                              NamedExpression("s2", ColumnValueExp("p.v")),
+                              NamedExpression("s3", ColumnValueExp("p.v")),
+                              NamedExpression("pad", ColumnValueExp("p.pad"))}},
+          MakeScanNode("p"));
+      auto c1 = MakeCteConsNode(0, "udot", "c1");
+      c1->scan_filter = BinaryExpressionExp(
+          ColumnValueExp(ColumnName("s2", "field")), BinaryOperation::kEquals,
+          ConstantValueExp(Value(int64_t{7})));
+      std::vector<std::unique_ptr<normalize::LogicalNode>> jk;
+      jk.push_back(std::move(c1));
+      jk.push_back(MakeCteConsNode(0, "udot", "c2"));
+      auto join = normalize::MakeLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kJoin,
+              .predicate = BinaryExpressionExp(ColumnValueExp("c1.id"),
+                                               BinaryOperation::kEquals,
+                                               ColumnValueExp("c2.id"))},
+          std::move(jk), {"c1", "c2"});
+      auto top = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {NamedExpression("f", ColumnValueExp(ColumnName(
+                                                       "s", "field"))),
+                              NamedExpression("f3", ColumnValueExp(ColumnName(
+                                                        "s3.a", "field"))),
+                              NamedExpression("id", ColumnValueExp("c2.id"))}},
+          std::move(join));
+      normalize::LogicalTree udot_tree;
+      udot_tree.root =
+          MakeCteAnchorNode(0, "udot", std::move(prod), std::move(top));
+      cascades::Memo mu;
+      (void)mu.MutableCtes().Register(
+          plan_ir::CteMeta{.id = 0, .name = "udot"});
+      udot_tree.context_memo = &mu;
+
+      const Status udot_st =
+          normalize::NormalizeLogicalTree(udot_tree).GetStatus();
+
+      ASSERT_SUCCESS(udot_st);
+      const auto& udot_prod = *udot_tree.root->kids[0]->kids[0];
+      EXPECT_EQ(udot_prod.expr.operation,
+                cascades::LogicalOperator::kProjection);
+      ASSERT_EQ(udot_prod.expr.target_list.size(), 4U);
+      EXPECT_EQ(udot_prod.expr.target_list[0].name, "id");
+      EXPECT_EQ(udot_prod.expr.target_list[1].name, "s");
+      EXPECT_EQ(udot_prod.expr.target_list[2].name, "s2");
+      EXPECT_EQ(udot_prod.expr.target_list[3].name, "s3");
+    }
+
+    {
+      auto prod_a = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {NamedExpression("id", ColumnValueExp("p.id")),
+                              NamedExpression("k", ColumnValueExp("p.k")),
+                              NamedExpression("pad", ColumnValueExp("p.pad"))}},
+          MakeScanNode("p"));
+      auto prod_b = MakeCteConsNode(0, "ia", "a1");
+      std::vector<std::unique_ptr<normalize::LogicalNode>> jk;
+      jk.push_back(MakeCteConsNode(1, "ib", "b1"));
+      jk.push_back(MakeCteConsNode(0, "ia", "a2"));
+      auto join = normalize::MakeLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kJoin,
+              .predicate = BinaryExpressionExp(ColumnValueExp("b1.id"),
+                                               BinaryOperation::kEquals,
+                                               ColumnValueExp("a2.id"))},
+          std::move(jk), {"b1", "a2"});
+      auto top = normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {NamedExpression("id", ColumnValueExp("b1.id"))}},
+          std::move(join));
+      normalize::LogicalTree inner_tree;
+      auto anc_b =
+          MakeCteAnchorNode(1, "ib", std::move(prod_b), std::move(top));
+      inner_tree.root =
+          MakeCteAnchorNode(0, "ia", std::move(prod_a), std::move(anc_b));
+      cascades::Memo mia;
+      (void)mia.MutableCtes().Register(plan_ir::CteMeta{.id = 0, .name = "ia"});
+      (void)mia.MutableCtes().Register(
+          plan_ir::CteMeta{.id = 1, .name = "ib", .is_volatile = true});
+      inner_tree.context_memo = &mia;
+      ASSERT_SUCCESS(normalize::NormalizeLogicalTree(inner_tree).GetStatus());
+      const auto& ia_prod = *inner_tree.root->kids[0]->kids[0];
+
+      EXPECT_EQ(ia_prod.expr.operation, cascades::LogicalOperator::kProjection);
+      EXPECT_EQ(ia_prod.expr.target_list.size(), 3U);
+    }
+
+    {
+      LogicalQuery prune_lq;
+      (void)prune_lq.ctes.Register(plan_ir::CteMeta{.id = 0, .name = "pr"});
+      prune_lq.tree.root = std::move(make_col_prune_tree(false).root);
+      prune_lq.base_tables = {{"p", "cte_rbo_t"}};
+
+      ASSIGN_OR_ASSERT_FAIL(
+          LogicalOptimizeResult, prune_res,
+          Optimizer::OptimizeLogical(std::move(prune_lq), ctx));
+      std::ostringstream dump;
+      prune_res.plan->Dump(dump, 0);
+      const auto rows = DrainLogicalPlan(prune_res.plan, ctx);
+
+      EXPECT_EQ(dump.str().find("p.pad"), std::string::npos) << dump.str();
+      EXPECT_EQ(rows.size(), 60U);
+    }
+  }
+
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST_F(OptimizerTest, OrcaCteCostBasedPartialInlineSpoolAndSoundness) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    const Schema sc(
+        "cte_cbo_t",
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("k", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         Column("v", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         Column("pad", ValueType::kVarChar)});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(setup, sc));
+    const std::string wide_pad(64, 'x');
+    for (int64_t i = 0; i < 400; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(setup.txn_, Row({Value(i), Value(i % 20), Value(i * 3),
+                                      Value(wide_pad.c_str())}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "cte_cbo_t"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  TransactionContext ctx = rs_->BeginContext();
+
+  {
+    auto prod = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("p.id")),
+                            NamedExpression("k", ColumnValueExp("p.k")),
+                            NamedExpression("v", ColumnValueExp("p.v"))}},
+        MakeScanNode("p"));
+    auto c1_sel = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("c1.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{42})))},
+        MakeCteConsNode(0, "c", "c1"));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> j23_kids;
+    j23_kids.push_back(MakeCteConsNode(0, "c", "c2"));
+    j23_kids.push_back(MakeCteConsNode(0, "c", "c3"));
+    auto j23 = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c2.id"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("c3.id"))},
+        std::move(j23_kids), {"c2", "c3"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> j123_kids;
+    j123_kids.push_back(std::move(c1_sel));
+    j123_kids.push_back(std::move(j23));
+    auto j123 = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c1.k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("c2.k"))},
+        std::move(j123_kids), {"c1", "c2", "c3"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> j1234_kids;
+    j1234_kids.push_back(std::move(j123));
+    j1234_kids.push_back(MakeCteConsNode(0, "c", "c4"));
+    auto j1234 = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c3.id"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("c4.id"))},
+        std::move(j1234_kids), {"c1", "c2", "c3", "c4"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id1", ColumnValueExp("c1.id")),
+                            NamedExpression("id2", ColumnValueExp("c4.id"))}},
+        std::move(j1234));
+    LogicalQuery lq;
+    (void)lq.ctes.Register(plan_ir::CteMeta{.id = 0, .name = "c"});
+    lq.tree.root = MakeCteAnchorNode(0, "c", std::move(prod), std::move(proj));
+    lq.base_tables = {{"p", "cte_cbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    std::ostringstream dump;
+    res.plan->Dump(dump, 0);
+    const auto stats = InspectSharedCtes(res.plan, ctx);
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_NE(dump.str().find("IndexScan"), std::string::npos) << dump.str();
+    EXPECT_EQ(stats.inline_renames, 1U) << dump.str();
+    EXPECT_EQ(stats.shared_renames, 3U) << dump.str();
+    EXPECT_EQ(stats.distinct_shared_producers.size(), 1U) << dump.str();
+    EXPECT_EQ(stats.shared_state_count, 1U) << dump.str();
+    EXPECT_EQ(stats.materialize_stages, 1U) << dump.str();
+    EXPECT_EQ(rows.size(), 20U);
+  }
+
+  {
+    auto prod = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("p.id")),
+                            NamedExpression("k", ColumnValueExp("p.k")),
+                            NamedExpression("pad", ColumnValueExp("p.pad"))}},
+        MakeScanNode("p"));
+    auto c1_sel = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("c1.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{42})))},
+        MakeCteConsNode(0, "one_surv", "c1"));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(std::move(c1_sel));
+    jkids.push_back(MakeCteConsNode(0, "one_surv", "c2"));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c1.k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("c2.k"))},
+        std::move(jkids), {"c1", "c2"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id1", ColumnValueExp("c1.id")),
+                            NamedExpression("id2", ColumnValueExp("c2.id"))}},
+        std::move(join));
+    LogicalQuery lq;
+    (void)lq.ctes.Register(plan_ir::CteMeta{.id = 0, .name = "one_surv"});
+    lq.tree.root =
+        MakeCteAnchorNode(0, "one_surv", std::move(prod), std::move(proj));
+    lq.base_tables = {{"p", "cte_cbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    const auto stats = InspectSharedCtes(res.plan, ctx);
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_EQ(stats.shared_renames, 0U);
+    EXPECT_EQ(stats.shared_state_count, 0U);
+    EXPECT_EQ(stats.materialize_stages, 0U);
+    EXPECT_EQ(rows.size(), 20U);
+  }
+
+  {
+    auto prod_agg = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kAggregation,
+            .target_list = {
+                NamedExpression("k", ColumnValueExp("p.k")),
+                NamedExpression("sv", AggregateExpressionExp(
+                                          AggregationType::kSum,
+                                          ColumnValueExp("p.v"), false))},
+            .grouping_sets = {ColumnValueExp("p.k")}},
+        MakeScanNode("p"));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(MakeCteConsNode(0, "agg_cte", "g1"));
+    jkids.push_back(MakeCteConsNode(0, "agg_cte", "g2"));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("g1.k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("g2.k"))},
+        std::move(jkids), {"g1", "g2"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("k", ColumnValueExp("g1.k")),
+                            NamedExpression("sv", ColumnValueExp("g2.sv"))}},
+        std::move(join));
+    LogicalQuery lq;
+    (void)lq.ctes.Register(plan_ir::CteMeta{.id = 0, .name = "agg_cte"});
+    lq.tree.root =
+        MakeCteAnchorNode(0, "agg_cte", std::move(prod_agg), std::move(proj));
+    lq.base_tables = {{"p", "cte_cbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    const auto stats = InspectSharedCtes(res.plan, ctx);
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_EQ(stats.shared_renames, 2U);
+    EXPECT_EQ(stats.distinct_shared_producers.size(), 1U);
+    EXPECT_EQ(stats.shared_state_count, 1U);
+    EXPECT_EQ(stats.materialize_stages, 1U);
+    EXPECT_EQ(rows.size(), 20U);
+  }
+
+  for (const plan_ir::CteMeta& barrier : std::vector<plan_ir::CteMeta>{
+           plan_ir::CteMeta{.id = 0, .name = "vol", .is_volatile = true},
+           plan_ir::CteMeta{.id = 0, .name = "smp", .has_sample = true},
+           plan_ir::CteMeta{
+               .id = 0, .name = "thr", .may_throw_must_preserve = true}}) {
+    auto prod = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {
+                NamedExpression("id", ColumnValueExp("p.id")),
+                NamedExpression("r", barrier.is_volatile
+                                         ? FunctionCallExp("RAND", {})
+                                         : ColumnValueExp("p.k"))}},
+        MakeScanNode("p"));
+    auto c1_sel = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("c1.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{5})))},
+        MakeCteConsNode(0, barrier.name, "c1"));
+    auto c2_sel = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("c2.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{5})))},
+        MakeCteConsNode(0, barrier.name, "c2"));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(std::move(c1_sel));
+    jkids.push_back(std::move(c2_sel));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c1.id"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("c2.id"))},
+        std::move(jkids), {"c1", "c2"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("r1", ColumnValueExp("c1.r")),
+                            NamedExpression("r2", ColumnValueExp("c2.r"))}},
+        std::move(join));
+    LogicalQuery lq;
+    (void)lq.ctes.Register(barrier);
+    lq.tree.root =
+        MakeCteAnchorNode(0, barrier.name, std::move(prod), std::move(proj));
+    lq.base_tables = {{"p", "cte_cbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    const auto stats = InspectSharedCtes(res.plan, ctx);
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_EQ(stats.shared_renames, 2U) << barrier.name;
+    EXPECT_EQ(stats.inline_renames, 0U) << barrier.name;
+    EXPECT_EQ(stats.distinct_shared_producers.size(), 1U) << barrier.name;
+    EXPECT_EQ(stats.shared_state_count, 1U) << barrier.name;
+    ASSERT_EQ(rows.size(), 1U) << barrier.name;
+    EXPECT_EQ(rows[0][0], rows[0][1]) << barrier.name;
+  }
+
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl,
+                          ctx.GetTable("cte_cbo_t"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st,
+                          ctx.GetStats("cte_cbo_t"));
+    Plan idx_scan = std::make_shared<IndexScanPlan>(
+        *tbl, tbl->GetIndex(0), *st, std::vector<Value>{}, std::vector<Value>{},
+        true, nullptr, std::vector<ColumnName>{ColumnName("cte_cbo_t", "id")});
+    auto shared_rn = std::make_shared<RelationRenamePlan>(idx_scan, "s", "");
+    shared_rn->SetSharedCte(true);
+    auto inline_rn = std::make_shared<RelationRenamePlan>(idx_scan, "i", "");
+    inline_rn->SetSharedCte(false);
+
+    EXPECT_FALSE(shared_rn->IsOrderedBy({ColumnValueExp("s.id")}, {true}));
+    EXPECT_EQ(shared_rn->PinnedOrderSkip({ColumnValueExp("s.id")}), 0U);
+    EXPECT_EQ(shared_rn->OrderCollation(), Collation::kNone);
+    EXPECT_EQ(shared_rn->OrderCollationAt(0), Collation::kNone);
+    EXPECT_FALSE(shared_rn->OrderIsMeasured());
+    EXPECT_TRUE(inline_rn->IsOrderedBy({ColumnValueExp("i.id")}, {true}));
+  }
+
+  {
+    auto prod = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("p.id")),
+                            NamedExpression("k", ColumnValueExp("p.k"))}},
+        MakeScanNode("p"));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(MakeCteConsNode(0, "ord_shared", "c1"));
+    jkids.push_back(MakeCteConsNode(0, "ord_shared", "c2"));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c1.id"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("c2.id"))},
+        std::move(jkids), {"c1", "c2"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("c1.id"))}},
+        std::move(join));
+    auto sort_node = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSort,
+            .target_list = {NamedExpression("id", ColumnValueExp("c1.id"))},
+            .sort_ascending = {true},
+            .sort_nulls_first = {std::nullopt}},
+        std::move(proj));
+    LogicalQuery lq;
+    (void)lq.ctes.Register(
+        plan_ir::CteMeta{.id = 0, .name = "ord_shared", .is_volatile = true});
+    lq.tree.root = MakeCteAnchorNode(0, "ord_shared", std::move(prod),
+                                     std::move(sort_node));
+    lq.base_tables = {{"p", "cte_cbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    std::ostringstream dump;
+    res.plan->Dump(dump, 0);
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_NE(dump.str().find("Sort"), std::string::npos) << dump.str();
+    ASSERT_EQ(rows.size(), 400U);
+    for (size_t i = 0; i < rows.size(); ++i) {
+      EXPECT_EQ(rows[i][0], Value(static_cast<int64_t>(i)));
+    }
+  }
+
+  {
+    auto prod = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("p.id")),
+                            NamedExpression("k", ColumnValueExp("p.k"))}},
+        MakeScanNode("p"));
+    auto sort_node = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSort,
+            .target_list = {NamedExpression("id", ColumnValueExp("c.id"))},
+            .sort_ascending = {true},
+            .sort_nulls_first = {std::nullopt}},
+        MakeCteConsNode(0, "ord_inl", "c"));
+    LogicalQuery lq;
+    (void)lq.ctes.Register(plan_ir::CteMeta{.id = 0, .name = "ord_inl"});
+    lq.tree.root =
+        MakeCteAnchorNode(0, "ord_inl", std::move(prod), std::move(sort_node));
+    lq.base_tables = {{"p", "cte_cbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    std::ostringstream dump;
+    res.plan->Dump(dump, 0);
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_EQ(dump.str().find("Sort"), std::string::npos) << dump.str();
+    EXPECT_TRUE(dump.str().find("IndexScan") != std::string::npos ||
+                dump.str().find("clustered order: id ASC") != std::string::npos)
+        << dump.str();
+    ASSERT_EQ(rows.size(), 400U);
+    for (size_t i = 0; i < rows.size(); ++i) {
+      EXPECT_EQ(rows[i][0], Value(static_cast<int64_t>(i)));
+    }
+  }
+
+  {
+    auto prod = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("p.id")),
+                            NamedExpression("r", FunctionCallExp("RAND", {}))}},
+        MakeScanNode("p"));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("c1.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{5})))},
+        MakeCteConsNode(0, "auto_vol", "c1")));
+    jkids.push_back(normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("c2.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{5})))},
+        MakeCteConsNode(0, "auto_vol", "c2")));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c1.id"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("c2.id"))},
+        std::move(jkids), {"c1", "c2"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("r1", ColumnValueExp("c1.r")),
+                            NamedExpression("r2", ColumnValueExp("c2.r"))}},
+        std::move(join));
+    LogicalQuery lq;
+    (void)lq.ctes.Register(plan_ir::CteMeta{.id = 0, .name = "auto_vol"});
+    lq.tree.root =
+        MakeCteAnchorNode(0, "auto_vol", std::move(prod), std::move(proj));
+    lq.base_tables = {{"p", "cte_cbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    const auto stats = InspectSharedCtes(res.plan, ctx);
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_EQ(stats.shared_renames, 2U);
+    EXPECT_EQ(stats.inline_renames, 0U);
+    EXPECT_EQ(stats.shared_state_count, 1U);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], rows[0][1]);
+  }
+
+  {
+    auto prod_a = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("p.id")),
+                            NamedExpression("r", FunctionCallExp("RAND", {}))}},
+        MakeScanNode("p"));
+    auto prod_b = MakeCteConsNode(0, "tv_a", "a1");
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("b1.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{5})))},
+        MakeCteConsNode(1, "tv_b", "b1")));
+    jkids.push_back(normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("b2.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{5})))},
+        MakeCteConsNode(1, "tv_b", "b2")));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("b1.id"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("b2.id"))},
+        std::move(jkids), {"b1", "b2"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("r1", ColumnValueExp("b1.r")),
+                            NamedExpression("r2", ColumnValueExp("b2.r"))}},
+        std::move(join));
+    LogicalQuery lq;
+    (void)lq.ctes.Register(plan_ir::CteMeta{.id = 0, .name = "tv_a"});
+    (void)lq.ctes.Register(plan_ir::CteMeta{.id = 1, .name = "tv_b"});
+    auto anc_b =
+        MakeCteAnchorNode(1, "tv_b", std::move(prod_b), std::move(proj));
+    lq.tree.root =
+        MakeCteAnchorNode(0, "tv_a", std::move(prod_a), std::move(anc_b));
+    lq.base_tables = {{"p", "cte_cbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    const auto stats = InspectSharedCtes(res.plan, ctx);
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_EQ(stats.inline_renames, 0U);
+    EXPECT_GE(stats.shared_state_count, 1U);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], rows[0][1]);
+  }
+
+  {
+    auto prod = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("P.id")),
+                            NamedExpression("k", ColumnValueExp("P.k"))}},
+        MakeScanNode("p"));
+    auto c1_sel = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("c1.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{42})))},
+        MakeCteConsNode(0, "ci_case", "c1"));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(std::move(c1_sel));
+    jkids.push_back(MakeCteConsNode(0, "ci_case", "c2"));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c1.id"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("c2.id"))},
+        std::move(jkids), {"c1", "c2"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("c1.id"))}},
+        std::move(join));
+    LogicalQuery lq;
+    (void)lq.ctes.Register(plan_ir::CteMeta{.id = 0, .name = "ci_case"});
+    lq.tree.root =
+        MakeCteAnchorNode(0, "ci_case", std::move(prod), std::move(proj));
+    lq.base_tables = {{"p", "cte_cbo_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{42}));
+  }
+
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST_F(OptimizerTest, OrcaCteNestedImplicitCseScaleAndNits) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    const Schema sc(
+        "cte_misc_t",
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("k", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+         Column("v", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, rs_->CreateTable(setup, sc));
+    for (int64_t i = 0; i < 300; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(setup.txn_, Row({Value(i), Value(i % 10), Value(i + 1)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "cte_misc_t"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  TransactionContext ctx = rs_->BeginContext();
+
+  {
+    auto prod_a = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kAggregation,
+            .target_list = {
+                NamedExpression("k", ColumnValueExp("t.k")),
+                NamedExpression("cnt", AggregateExpressionExp(
+                                           AggregationType::kCount,
+                                           ColumnValueExp("t.v"), false))},
+            .grouping_sets = {ColumnValueExp("t.k")}},
+        MakeScanNode("t"));
+    auto prod_b = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("a1.k"), BinaryOperation::kLessThan,
+                ConstantValueExp(Value(int64_t{5})))},
+        MakeCteConsNode(0, "a", "a1"));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> j1_kids;
+    j1_kids.push_back(MakeCteConsNode(1, "b", "b1"));
+    j1_kids.push_back(MakeCteConsNode(1, "b", "b2"));
+    auto j1 = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("b1.k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("b2.k"))},
+        std::move(j1_kids), {"b1", "b2"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> j2_kids;
+    j2_kids.push_back(std::move(j1));
+    j2_kids.push_back(MakeCteConsNode(0, "a", "a2"));
+    auto j2 = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("b1.k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("a2.k"))},
+        std::move(j2_kids), {"b1", "b2", "a2"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("k", ColumnValueExp("b1.k")),
+                            NamedExpression("cnt", ColumnValueExp("a2.cnt"))}},
+        std::move(j2));
+    LogicalQuery lq;
+    (void)lq.ctes.Register(plan_ir::CteMeta{.id = 0, .name = "a"});
+    (void)lq.ctes.Register(plan_ir::CteMeta{.id = 1, .name = "b"});
+    auto anc_b = MakeCteAnchorNode(1, "b", std::move(prod_b), std::move(proj));
+    lq.tree.root =
+        MakeCteAnchorNode(0, "a", std::move(prod_a), std::move(anc_b));
+    lq.base_tables = {{"t", "cte_misc_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    const auto stats = InspectSharedCtes(res.plan, ctx);
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_GE(stats.shared_state_count, 1U);
+    EXPECT_EQ(stats.shared_state_count, stats.materialize_stages);
+    EXPECT_EQ(rows.size(), 5U);
+    for (const Row& r : rows) {
+      EXPECT_EQ(r[1], Value(int64_t{30}));
+    }
+  }
+
+  {
+    auto make_dup_agg = [](const std::string& rel, bool volatile_expr) {
+      return normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kAggregation,
+              .target_list = {
+                  NamedExpression("k", ColumnValueExp(rel + ".k")),
+                  NamedExpression(
+                      "sv", AggregateExpressionExp(
+                                AggregationType::kSum,
+                                volatile_expr ? FunctionCallExp("RAND", {})
+                                              : ColumnValueExp(rel + ".v"),
+                                false))},
+              .grouping_sets = {ColumnValueExp(rel + ".k")}},
+          MakeScanNode(rel));
+    };
+
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(make_dup_agg("a", false));
+    jkids.push_back(make_dup_agg("b", false));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("a.k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("b.k"))},
+        std::move(jkids), {"a", "b"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("k", ColumnValueExp("a.k")),
+                            NamedExpression("sv", ColumnValueExp("b.sv"))}},
+        std::move(join));
+    LogicalQuery cse_lq;
+    cse_lq.tree.root = std::move(proj);
+    cse_lq.base_tables = {{"a", "cte_misc_t"}, {"b", "cte_misc_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, cse_res,
+                          Optimizer::OptimizeLogical(std::move(cse_lq), ctx));
+    const auto cse_stats = InspectSharedCtes(cse_res.plan, ctx);
+    const auto cse_rows = DrainLogicalPlan(cse_res.plan, ctx);
+
+    EXPECT_EQ(cse_stats.shared_state_count, 1U);
+    EXPECT_EQ(cse_stats.materialize_stages, 1U);
+    EXPECT_EQ(cse_rows.size(), 10U);
+
+    std::vector<std::unique_ptr<normalize::LogicalNode>> vkids;
+    vkids.push_back(make_dup_agg("a", true));
+    vkids.push_back(make_dup_agg("b", true));
+    auto vjoin = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("a.k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("b.k"))},
+        std::move(vkids), {"a", "b"});
+    auto vproj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("k", ColumnValueExp("a.k"))}},
+        std::move(vjoin));
+    LogicalQuery vol_lq;
+    vol_lq.tree.root = std::move(vproj);
+    vol_lq.base_tables = {{"a", "cte_misc_t"}, {"b", "cte_misc_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, vol_res,
+                          Optimizer::OptimizeLogical(std::move(vol_lq), ctx));
+    const auto vol_stats = InspectSharedCtes(vol_res.plan, ctx);
+
+    EXPECT_EQ(vol_stats.shared_state_count, 0U);
+  }
+
+  {
+    constexpr plan_ir::CteId kNumCtes = 18;
+    LogicalQuery lq;
+    lq.base_tables = {{"t0", "cte_misc_t"}};
+    std::vector<std::unique_ptr<normalize::LogicalNode>> producers;
+    producers.reserve(kNumCtes);
+    for (plan_ir::CteId i = 0; i < kNumCtes; ++i) {
+      const std::string cname = "c" + std::to_string(i);
+      (void)lq.ctes.Register(plan_ir::CteMeta{.id = i, .name = cname});
+      if (i == 0) {
+        producers.push_back(normalize::MakeUnaryLogicalNode(
+            cascades::LogicalExpression{
+                .operation = cascades::LogicalOperator::kSelection,
+                .predicate = BinaryExpressionExp(
+                    ColumnValueExp("t0.id"), BinaryOperation::kLessThan,
+                    ConstantValueExp(Value(int64_t{3})))},
+            MakeScanNode("t0")));
+      } else {
+        const std::string prev_name = "c" + std::to_string(i - 1);
+        const std::string a1 = "u" + std::to_string(i) + "_1";
+        const std::string a2 = "u" + std::to_string(i) + "_2";
+        std::vector<std::unique_ptr<normalize::LogicalNode>> jk;
+        jk.push_back(MakeCteConsNode(i - 1, prev_name, a1));
+        jk.push_back(MakeCteConsNode(i - 1, prev_name, a2));
+        auto j = normalize::MakeLogicalNode(
+            cascades::LogicalExpression{
+                .operation = cascades::LogicalOperator::kJoin,
+                .predicate = BinaryExpressionExp(ColumnValueExp(a1 + ".id"),
+                                                 BinaryOperation::kEquals,
+                                                 ColumnValueExp(a2 + ".id"))},
+            std::move(jk), {a1, a2});
+        producers.push_back(normalize::MakeUnaryLogicalNode(
+            cascades::LogicalExpression{
+                .operation = cascades::LogicalOperator::kProjection,
+                .target_list = {
+                    NamedExpression("id", ColumnValueExp(a1 + ".id"))}},
+            std::move(j)));
+      }
+    }
+    const std::string last_name = "c" + std::to_string(kNumCtes - 1);
+    std::vector<std::unique_ptr<normalize::LogicalNode>> top_jk;
+    top_jk.push_back(MakeCteConsNode(kNumCtes - 1, last_name, "f1"));
+    top_jk.push_back(MakeCteConsNode(kNumCtes - 1, last_name, "f2"));
+    auto top_j = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("f1.id"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("f2.id"))},
+        std::move(top_jk), {"f1", "f2"});
+    std::unique_ptr<normalize::LogicalNode> scope =
+        normalize::MakeUnaryLogicalNode(
+            cascades::LogicalExpression{
+                .operation = cascades::LogicalOperator::kProjection,
+                .target_list = {
+                    NamedExpression("id", ColumnValueExp("f1.id"))}},
+            std::move(top_j));
+    for (plan_ir::CteId i = kNumCtes; i-- > 0;) {
+      scope = MakeCteAnchorNode(i, "c" + std::to_string(i),
+                                std::move(producers[i]), std::move(scope));
+    }
+    lq.tree.root = std::move(scope);
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_EQ(rows.size(), 3U);
+  }
+
+  {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(MakeScanNode("l1"));
+    jkids.push_back(MakeScanNode("l2"));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("l1.id"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("l2.id"))},
+        std::move(jkids), {"l1", "l2"});
+    auto lim = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kLimit, .limit_count = 4},
+        std::move(join));
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("l1.id"))}},
+        std::move(lim));
+    LogicalQuery lq;
+    lq.tree.root = std::move(proj);
+    lq.base_tables = {{"l1", "cte_misc_t"}, {"l2", "cte_misc_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_EQ(rows.size(), 4U);
+  }
+
+  {
+    Schema aux_sc("vx", {Column("x", ValueType::kInt64)});
+    auto vnode = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kValues,
+            .values = {Row({Value(int64_t{11})}), Row({Value(int64_t{22})})}},
+        {}, {"vx"});
+    LogicalQuery aux_lq;
+    aux_lq.tree.root = std::move(vnode);
+    aux_lq.aux_relations.emplace("vx", std::move(aux_sc));
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, aux_res,
+                          Optimizer::OptimizeLogical(std::move(aux_lq), ctx));
+    const auto aux_rows = DrainLogicalPlan(aux_res.plan, ctx);
+
+    ASSERT_EQ(aux_rows.size(), 2U);
+    EXPECT_EQ(aux_rows[0][0], Value(int64_t{11}));
+    EXPECT_EQ(aux_rows[1][0], Value(int64_t{22}));
+  }
+
+  {
+    auto prod = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("p.id"))}},
+        MakeScanNode("p"));
+    auto c1 = MakeCteConsNode(0, "pcol", "c1");
+    auto c2 = MakeCteConsNode(0, "pcol", "c2");
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(std::move(c1));
+    jkids.push_back(std::move(c2));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c1.id"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("c2.id"))},
+        std::move(jkids), {"c1", "c2"});
+    auto proj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("id", ColumnValueExp("c1.id"))}},
+        std::move(join));
+    LogicalQuery lq;
+    const auto occ = lq.columns.RegisterTable("pcol", "pcol");
+    const auto cid_col = lq.columns.RegisterColumn(
+        occ, "id", "pcol",
+        plan_ir::ColumnMeta::FromColumn(
+            Column("id", ValueType::kInt64, Constraint(Constraint::kNotNull))));
+    (void)lq.ctes.Register(
+        plan_ir::CteMeta{.id = 0, .name = "pcol", .producer_cols = {cid_col}});
+    lq.tree.root =
+        MakeCteAnchorNode(0, "pcol", std::move(prod), std::move(proj));
+    lq.base_tables = {{"p", "cte_misc_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_EQ(rows.size(), 300U);
+  }
+
+  {
+    auto make_filtered_agg = [](const std::string& rel) {
+      auto agg_e = std::make_shared<AggregateExpression>(
+          AggregationType::kCount, ColumnValueExp(rel + ".v"), false);
+      agg_e->SetWhereFilter(BinaryExpressionExp(
+          BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                              BinaryOperation::kDivide,
+                              ColumnValueExp(rel + ".id")),
+          BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1}))));
+      return normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kAggregation,
+              .target_list = {NamedExpression("k", ColumnValueExp(rel + ".k")),
+                              NamedExpression("c", std::move(agg_e))},
+              .grouping_sets = {ColumnValueExp(rel + ".k")}},
+          MakeScanNode(rel));
+    };
+    std::vector<std::unique_ptr<normalize::LogicalNode>> fk;
+    fk.push_back(make_filtered_agg("fa"));
+    fk.push_back(make_filtered_agg("fb"));
+    auto fjoin = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("fa.k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("fb.k"))},
+        std::move(fk), {"fa", "fb"});
+    LogicalQuery flq;
+    flq.tree.root = std::move(fjoin);
+    flq.base_tables = {{"fa", "cte_misc_t"}, {"fb", "cte_misc_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, fres,
+                          Optimizer::OptimizeLogical(std::move(flq), ctx));
+    const auto fstats = InspectSharedCtes(fres.plan, ctx);
+
+    EXPECT_EQ(fstats.shared_state_count, 0U);
+  }
+
+  {
+    auto make_arr_agg = [](const std::string& rel, const char* elem_sql_type) {
+      auto agg_e = std::make_shared<AggregateExpression>(
+          AggregationType::kArrayAgg, ColumnValueExp(rel + ".v"), false);
+      agg_e->SetArrayElementSqlType(elem_sql_type);
+      return normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kAggregation,
+              .target_list = {NamedExpression("k", ColumnValueExp(rel + ".k")),
+                              NamedExpression("arr", std::move(agg_e))},
+              .grouping_sets = {ColumnValueExp(rel + ".k")}},
+          MakeScanNode(rel));
+    };
+    std::vector<std::unique_ptr<normalize::LogicalNode>> ak;
+    ak.push_back(make_arr_agg("aa", "INT64"));
+    ak.push_back(make_arr_agg("ab", "INT32"));
+    auto ajoin = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("aa.k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("ab.k"))},
+        std::move(ak), {"aa", "ab"});
+    LogicalQuery alq;
+    alq.tree.root = std::move(ajoin);
+    alq.base_tables = {{"aa", "cte_misc_t"}, {"ab", "cte_misc_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, ares,
+                          Optimizer::OptimizeLogical(std::move(alq), ctx));
+    const auto astats = InspectSharedCtes(ares.plan, ctx);
+
+    EXPECT_EQ(astats.shared_state_count, 0U);
+  }
+
+  {
+    auto make_sum_agg = [](const std::string& rel) {
+      return normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kAggregation,
+              .target_list = {
+                  NamedExpression("k", ColumnValueExp(rel + ".k")),
+                  NamedExpression(
+                      "sv", AggregateExpressionExp(AggregationType::kSum,
+                                                   ColumnValueExp(rel + ".v"),
+                                                   false))},
+              .grouping_sets = {ColumnValueExp(rel + ".k")}},
+          MakeScanNode(rel));
+    };
+    std::vector<std::unique_ptr<normalize::LogicalNode>> ck;
+    ck.push_back(make_sum_agg("a"));
+    ck.push_back(make_sum_agg("b"));
+    auto cjoin = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("a.k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("b.k"))},
+        std::move(ck), {"a", "b"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> ck2;
+    ck2.push_back(std::move(cjoin));
+    ck2.push_back(normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kSelection,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp("a$cse0.id"), BinaryOperation::kEquals,
+                ConstantValueExp(Value(int64_t{0})))},
+        MakeScanNode("a$cse0")));
+    auto cjoin2 = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("a.k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("a$cse0.k"))},
+        std::move(ck2), {"a", "b", "a$cse0"});
+    auto cproj = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("k", ColumnValueExp("a.k")),
+                            NamedExpression("sv", ColumnValueExp("b.sv"))}},
+        std::move(cjoin2));
+    LogicalQuery clq;
+    clq.tree.root = std::move(cproj);
+    clq.base_tables = {
+        {"a", "cte_misc_t"}, {"b", "cte_misc_t"}, {"a$cse0", "cte_misc_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, cres,
+                          Optimizer::OptimizeLogical(std::move(clq), ctx));
+    const auto cstats = InspectSharedCtes(cres.plan, ctx);
+    const auto crows = DrainLogicalPlan(cres.plan, ctx);
+
+    EXPECT_EQ(cstats.shared_state_count, 1U);
+    EXPECT_EQ(crows.size(), 1U);
+  }
+
+  {
+    const Schema agg_out(
+        "", {Column("id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+             Column("v", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+             Column("c", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+    auto make_agg_id = [&](const std::string& rel) {
+      return normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kAggregation,
+              .target_list = {
+                  NamedExpression("id", ColumnValueExp(rel + ".k")),
+                  NamedExpression("v", ColumnValueExp(rel + ".v")),
+                  NamedExpression("c", AggregateExpressionExp(
+                                           AggregationType::kCount,
+                                           ColumnValueExp(rel + ".v"), false))},
+              .output_schema = agg_out,
+              .grouping_sets = {ColumnValueExp(rel + ".k"),
+                                ColumnValueExp(rel + ".v")}},
+          MakeScanNode(rel));
+    };
+    auto make_id_proj = [&](const std::string& rel, const std::string& out) {
+      return normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {
+                  NamedExpression(out, ColumnValueExp(rel + ".id"))}},
+          make_agg_id(rel));
+    };
+    std::vector<std::unique_ptr<normalize::LogicalNode>> dk;
+    dk.push_back(normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kDistinct,
+            .target_list = {NamedExpression("pa_id", ColumnValueExp("pa_id"))}},
+        make_id_proj("pa", "pa_id")));
+    dk.push_back(make_id_proj("pb", "pb_id"));
+    auto djoin = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("pa_id"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("pb_id"))},
+        std::move(dk), {"pa", "pb"});
+    LogicalQuery dlq;
+    dlq.tree.root = std::move(djoin);
+    dlq.base_tables = {{"pa", "cte_misc_t"}, {"pb", "cte_misc_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, dres,
+                          Optimizer::OptimizeLogical(std::move(dlq), ctx));
+    const auto dstats = InspectSharedCtes(dres.plan, ctx);
+    const auto drows = DrainLogicalPlan(dres.plan, ctx);
+
+    EXPECT_EQ(dstats.shared_state_count, 1U) << dres.plan;
+    EXPECT_EQ(drows.size(), 300U) << dres.plan;
   }
 
   ASSERT_SUCCESS(ctx.PreCommit());

@@ -3168,6 +3168,30 @@ TEST_F(ImplementationRulesTest,
           {bp})
           ->rows,
       40.0);
+  EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kCteAnchor, .cte_id = 0},
+                       {bp_empty, bp})
+                       ->rows,
+                   20.0);
+  EXPECT_DOUBLE_EQ(
+      est({.operation = LogicalOperator::kCteProducer, .cte_id = 0}, {bp})
+          ->rows,
+      20.0);
+  EXPECT_DOUBLE_EQ(
+      est({.operation = LogicalOperator::kCteConsumer, .cte_id = 0}, {bp})
+          ->rows,
+      20.0);
+  {
+    std::unordered_map<plan_ir::CteId, cascades::ActiveCteState> active;
+    active.emplace(0, cascades::ActiveCteState{.producer_plan = leaf,
+                                               .producer_rows = 20.0});
+    RuleContext cte_ctx = RuleContext::Empty();
+    cte_ctx.active_ctes = &active;
+    const auto shared_est = EstimateLogicalOperatorCardinality(
+        memo, g1, {.operation = LogicalOperator::kCteConsumer, .cte_id = 0}, {},
+        cte_ctx);
+    ASSERT_TRUE(shared_est.has_value());
+    EXPECT_DOUBLE_EQ(shared_est->rows, 20.0);
+  }
   EXPECT_DOUBLE_EQ(est({.operation = LogicalOperator::kRecursiveCte,
                         .depth_spec = RecursiveDepthSpec{
                             .column = "d", .lower = 0, .upper = 2}},
