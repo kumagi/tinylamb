@@ -8943,11 +8943,25 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
               BinaryExpressionExp(dist_col, BinaryOperation::kEquals,
                                   dist_col)),
           root->GetStats());
-      root = make_shared<TopNPlan>(
-          std::move(root),
-          vector<TopNKey>{TopNKey{
-              .expression = dist_col, .ascending = true, .nulls_first = false}},
-          top_k, /*offset=*/size_t{0}, /*with_ties=*/false);
+      vector<TopNKey> topn_keys{TopNKey{
+          .expression = dist_col, .ascending = true, .nulls_first = false}};
+      // Append a single-column unique index key for deterministic tie-breaking
+      // across parallel workers (docs/vector.md).
+      for (size_t i = 0; i < table.IndexCount(); ++i) {
+        const Index& idx = table.GetIndex(i);
+        if (idx.IsUnique() && idx.sc_.key_.size() == 1 &&
+            idx.sc_.key_[0] < base_schema.ColumnCount() &&
+            idx.sc_.key_[0] != static_cast<slot_t>(col_idx)) {
+          const string& pk_name =
+              base_schema.GetColumn(idx.sc_.key_[0]).Name().name;
+          topn_keys.push_back(TopNKey{.expression = ColumnValueExp(pk_name),
+                                      .ascending = true,
+                                      .nulls_first = false});
+          break;
+        }
+      }
+      root = make_shared<TopNPlan>(std::move(root), std::move(topn_keys), top_k,
+                                   /*offset=*/size_t{0}, /*with_ties=*/false);
       vs_explain_header = "VectorSearchFilter(table=" + spec.table +
                           ", index=" + index_name + ", column=" + spec.column +
                           ", top_k=" + to_string(top_k) +

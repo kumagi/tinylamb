@@ -708,13 +708,22 @@ TEST_F(VectorSqlTest, VectorSearchCboChoosesPreFilterAndPostFilter) {
       }
       const int cat = i % 100;
       const float x = (cat == 0) ? 1.0F : 0.1F;
-      const float y = (cat == 0) ? static_cast<float>(i) * 0.001F : 1.0F;
+      // Tie id=100 and id=200 at identical distance to exercise PK tie-break.
+      const float y = (cat == 0)
+                          ? ((i == 200) ? 0.1F : static_cast<float>(i) * 0.001F)
+                          : 1.0F;
       sql += "(" + std::to_string(i) + ", " + std::to_string(cat) + ", CAST([" +
              std::to_string(x) + ", " + std::to_string(y) +
              ", 0.0, 0.0] AS VECTOR(4)))";
     }
     ASSERT_TRUE(Exec(sql).HasValue());
   }
+  // Zero-vector rows yield NaN cosine distance and must be excluded by both
+  // pre-filter and post-filter strategies.
+  ASSERT_TRUE(Exec("INSERT INTO vs_cbo VALUES "
+                   "(9000, 0, CAST([0.0, 0.0, 0.0, 0.0] AS VECTOR(4))), "
+                   "(9001, 1, CAST([0.0, 0.0, 0.0, 0.0] AS VECTOR(4)))")
+                  .HasValue());
   ASSERT_TRUE(
       Exec("CREATE VECTOR INDEX idx_vs_cbo_v ON vs_cbo (v)").HasValue());
   ASSERT_TRUE(Exec("ANALYZE TABLE vs_cbo").HasValue());
@@ -761,6 +770,8 @@ TEST_F(VectorSqlTest, VectorSearchCboChoosesPreFilterAndPostFilter) {
   ASSERT_EQ(post_rows.Value().size(), 5U);
   for (const auto& r : post_rows.Value()) {
     EXPECT_LT(r[0].value.int_value % 100, 80);
+    EXPECT_NE(r[0].value.int_value, 9000);
+    EXPECT_NE(r[0].value.int_value, 9001);
   }
 
   // Exact ORDER BY COSINE_DISTANCE must never substitute VectorIndexScan.
