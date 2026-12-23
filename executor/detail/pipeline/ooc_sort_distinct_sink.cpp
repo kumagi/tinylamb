@@ -1736,11 +1736,17 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSortSink::TryFinalizeTupleSort(
   }
 
   const std::span<const JitSortKeySpec> jit_keys(tuple_jit_keys_);
-  const JitInt64Kernels* sort_jit = R4bGate::Resolve(
-      sort_jit_rows_, sort_jit_slot_, n, sort_jit_threshold_,
+  // One-shot finalize: synchronous CompileSortStage costs 13-35 ms (measured
+  // break-even > 1M rows vs Tier C0), so reuse cached kernels via Lookup and
+  // compile only for very large sorts.
+  constexpr size_t kOneShotSortJitMinRows = 1ULL << 20;
+  const bool allow_compile =
+      sort_jit_threshold_ != SIZE_MAX && n >= kOneShotSortJitMinRows;
+  const JitInt64Kernels* sort_jit = R4bGate::ResolveWithDecision(
+      allow_compile, sort_jit_slot_, n, sort_jit_threshold_,
       [&] { return JitInt64Kernels::LookupSortStage(jit_keys); },
       [&] { return JitInt64Kernels::CompileSortStage(jit_keys); },
-      ctx->JitSink(), sort_jit_early_threshold_);
+      ctx->JitSink());
   if (sort_jit != nullptr && sort_jit->SortLayout() != tuple_sort_layout_) {
     sort_jit = nullptr;
   }
