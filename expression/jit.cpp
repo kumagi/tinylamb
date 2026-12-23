@@ -5725,7 +5725,7 @@ uint64_t JitInt64Kernels::RunReduceStage(
                      uint64_t t0, uint64_t t1,
                      bool drain_miss) noexcept -> uint64_t {
     desc.state_buf = dst_state;
-    const uint64_t m = fn(&desc, t0, t1);
+    const uint64_t m = CallJit(fn, &desc, t0, t1);
     if (m == UINT64_MAX) return UINT64_MAX;
     if (any_sum_double) {
       for (size_t a = 0; a < na; ++a) {
