@@ -9153,9 +9153,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       (void)InlineSingleUseGroupedCtes(&sel, ctx);
       (void)InlineSingleUseCtes(&sel);
     }
-    if (SpecializeDiscriminatedUnionAllCtes(&sel, &ctx)) {
-      plan_cache_exact_only_ = true;
-    }
     features = ComputeStatementFeatures(sel);
   }
   if (((features & SF::kHasDerivedSource) != 0U) &&
