@@ -7,6 +7,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -14,13 +15,18 @@
 #include "common/spill/spill_store.hpp"
 #include "common/status_or.hpp"
 #include "expression/data_chunk.hpp"
+#include "expression/tile_view.hpp"
+#include "page/row_position.hpp"
 #include "type/row.hpp"
 
 namespace tinylamb {
 
 struct PartitionLeaf {
   bool in_memory{false};
+  bool columnar{false};
   std::vector<Row> memory_rows;
+  std::shared_ptr<TileArena> memory_arena;
+  std::vector<TileView> memory_tiles;
   SpillSegmentId segment_id{kInvalidSpillSegmentId};
   uint64_t row_count{0};
   uint64_t estimated_bytes{0};
@@ -66,8 +72,10 @@ class RecursivePartitioner {
   };
 
   using RowHashFn = std::function<uint64_t(const Row&)>;
+  using TileHashFn = std::function<void(const TileView&, uint64_t*)>;
 
   RecursivePartitioner(Options options, RowHashFn hash_fn);
+  RecursivePartitioner(Options options, TileHashFn tile_hash_fn);
   ~RecursivePartitioner();
 
   RecursivePartitioner(const RecursivePartitioner&) = delete;
@@ -84,11 +92,19 @@ class RecursivePartitioner {
 
   [[nodiscard]] Status AddRow(const Row& row);
   [[nodiscard]] Status AddRow(Row&& row);
+  [[nodiscard]] Status AddTile(const TileView& tile);
+  [[nodiscard]] Status AddTile(const TileView& tile,
+                               std::span<const uint64_t> hashes);
   [[nodiscard]] Status Finalize(PartitionLeafSet* result_out);
   [[nodiscard]] static Status ReadLeafRows(
       SpillStore* store, const PartitionLeaf& leaf,
       const std::function<Status(Row&&)>& on_row,
       size_t reader_buf_bytes = SpillStore::kBlockSize);
+  [[nodiscard]] static Status ReadLeafTiles(
+      SpillStore* store, const PartitionLeaf& leaf,
+      const std::function<Status(TileView&&)>& on_tile,
+      size_t reader_buf_bytes = SpillStore::kBlockSize,
+      QueryMemoryGrant* grant = nullptr);
 
   void Reset() noexcept;
 
@@ -115,6 +131,12 @@ class RecursivePartitioner {
     Status failed_status{Status::kSuccess};
   };
 
+  enum class InputMode : uint8_t {
+    kUnset = 0,
+    kRow = 1,
+    kTile = 2,
+  };
+
   struct PendingPartition {
     SpillSegmentId segment_id{kInvalidSpillSegmentId};
     uint64_t row_count{0};
@@ -122,6 +144,7 @@ class RecursivePartitioner {
     uint64_t parent_bytes{0};
     uint32_t depth{0};
     uint32_t bit_offset{0};
+    bool columnar{false};
   };
 
   void InitGrantCache() noexcept;
@@ -139,9 +162,20 @@ class RecursivePartitioner {
                                         size_t writer_buf,
                                         bool flush_writer_if_unreserved);
   [[nodiscard]] Status TransitionToSpill();
-  // hash_fn_ may throw; translate exceptions at the Status boundary.
+  [[nodiscard]] Status TransitionTilesToSpill();
+  // hash_fn_ / tile_hash_fn_ may throw; translate exceptions at the Status
+  // boundary.
   [[nodiscard]] StatusOr<uint64_t> HashRow(const Row& row);
+  [[nodiscard]] Status HashTile(const TileView& tile, uint64_t* out_hashes);
+  [[nodiscard]] Status ScatterTileToBuckets(
+      const TileView& tile, std::span<const uint64_t> hashes,
+      uint32_t bit_offset, uint32_t fanout_bits, size_t writer_buf,
+      std::vector<BucketWriter>* writers, std::string* scratch,
+      bool flush_writer_if_unreserved);
   [[nodiscard]] Status SplitOversizedPartition(
+      const PendingPartition& part, uint32_t fanout_bits, size_t writer_buf,
+      std::vector<PendingPartition>* children_out);
+  [[nodiscard]] Status SplitOversizedTilePartition(
       const PendingPartition& part, uint32_t fanout_bits, size_t writer_buf,
       std::vector<PendingPartition>* children_out);
   void CleanupInternal() noexcept;
@@ -150,6 +184,8 @@ class RecursivePartitioner {
   Options options_;
   SpillStore::LifetimeTokenHandle store_alive_;
   RowHashFn hash_fn_;
+  TileHashFn tile_hash_fn_;
+  InputMode input_mode_{InputMode::kUnset};
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
 
   uint32_t root_fanout_bits_{4};
@@ -159,6 +195,8 @@ class RecursivePartitioner {
   std::string encode_scratch_;
 
   std::vector<Row> mem_rows_;
+  std::shared_ptr<TileArena> mem_tile_arena_;
+  std::vector<TileView> mem_tiles_;
   size_t mem_bytes_{0};
   size_t peak_mem_bytes_{0};
   size_t last_reported_peak_bytes_{0};

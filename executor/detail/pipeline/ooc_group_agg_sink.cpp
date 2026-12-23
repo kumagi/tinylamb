@@ -26,6 +26,7 @@
 #include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/ooc/chunk_codec.hpp"
 #include "executor/detail/ooc/external_sorter.hpp"
+#include "executor/detail/ooc/swc_buffer.hpp"
 #include "executor/detail/ooc/tile_builder.hpp"
 #include "executor/detail/pipeline/ooc_common.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
@@ -12488,11 +12489,34 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               dst.offsets[p + 1] += dst.offsets[p];
             dst.gids = std::make_unique_for_overwrite<uint32_t[]>(n);
             auto cursor = dst.offsets;
-            for (size_t g = 0; g < n; ++g) {
-              if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
-              const auto p = part(g);
-              assert(cursor[p] < dst.offsets[p + 1]);
-              dst.gids[cursor[p]++] = static_cast<uint32_t>(g);
+            bool scattered_with_swc = false;
+            if (n >= 4096) {
+              std::optional<QueryMemoryGrant::LocalBatchCache> swc_cache;
+              if (ooc::SwcPolicy::TryReserve(1, kMaxRadixParts + 1, &ctx->grant,
+                                             &swc_cache)) {
+                const bool use_nt = n * sizeof(uint32_t) >= (size_t{4} << 20);
+                ooc::SwcPartitionScatter<uint32_t, kMaxRadixParts + 1> swc(
+                    dst.gids.get(), cursor.data(), use_nt);
+                if (swc.Init()) {
+                  for (size_t g = 0; g < n; ++g) {
+                    if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                    swc.Push(part(g), static_cast<uint32_t>(g));
+                  }
+                  swc.FlushRange(num_parts + 1);
+                  for (size_t p = 0; p <= num_parts; ++p) {
+                    assert(cursor[p] == dst.offsets[p + 1]);
+                  }
+                  scattered_with_swc = true;
+                }
+              }
+            }
+            if (!scattered_with_swc) {
+              for (size_t g = 0; g < n; ++g) {
+                if ((g & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(ctx));
+                const auto p = part(g);
+                assert(cursor[p] < dst.offsets[p + 1]);
+                dst.gids[cursor[p]++] = static_cast<uint32_t>(g);
+              }
             }
             return Status::kSuccess;
           };

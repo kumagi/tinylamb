@@ -4170,6 +4170,47 @@ TEST(SwcBufferTest, TightGrantFallsBackWithoutFailureAndRadixMatchesReference) {
   }
 }
 
+TEST(SwcBufferTest, NonTemporalAndFlushRangeHandleAlignedAndUnalignedBuffers) {
+  constexpr size_t kFanout = 8;
+  constexpr size_t kActive = 4;
+  constexpr size_t kPerBucket = 64;
+  struct alignas(64) AlignedBuf {
+    std::array<uint32_t, kFanout * kPerBucket> data{};
+  };
+  for (const size_t base_offset : {size_t{0}, size_t{1}}) {
+    AlignedBuf buf;
+    std::array<size_t, kFanout> offsets{};
+    for (size_t b = 0; b < kFanout; ++b) {
+      offsets[b] = b * kPerBucket + base_offset;
+    }
+
+    {
+      ooc::SwcPartitionScatter<uint32_t, kFanout> swc(
+          buf.data.data(), offsets.data(), /*use_nt_stores=*/true);
+      ASSERT_TRUE(swc.Init());
+      for (uint32_t i = 0; i < 37; ++i) {
+        for (size_t b = 0; b < kActive; ++b) {
+          swc.Push(b, static_cast<uint32_t>(b * 1000 + i));
+        }
+      }
+      swc.FlushRange(kActive);
+      EXPECT_FALSE(swc.UsedNonTemporalStores());
+    }
+
+    for (size_t b = 0; b < kActive; ++b) {
+      EXPECT_EQ(offsets[b], b * kPerBucket + base_offset + 37U);
+      for (uint32_t i = 0; i < 37; ++i) {
+        EXPECT_EQ(buf.data[b * kPerBucket + base_offset + i],
+                  static_cast<uint32_t>(b * 1000 + i))
+            << "base_offset=" << base_offset << " b=" << b << " i=" << i;
+      }
+    }
+    for (size_t b = kActive; b < kFanout; ++b) {
+      EXPECT_EQ(offsets[b], b * kPerBucket + base_offset);
+    }
+  }
+}
+
 TEST(ExternalSorterTest, SharedTopKFenceMatchesReferenceAcrossEdgeCases) {
   TempDirGuard tmp("shared_topn_fence");
   SpillStoreOptions store_opts;
@@ -5240,6 +5281,147 @@ TEST(OocTilePrimitivesTest,
       std::array<Row, 1>{Row({Value(std::string("{}")).WithJson()})}, arena,
       &json_tile));
   EXPECT_FALSE(ooc::TupleRowLayout::CanRepresent(json_tile));
+}
+
+TEST(OocTilePrimitivesTest,
+     RecursivePartitionerColumnarInMemorySpillSkewAndMixingChecks) {
+  const Schema schema(
+      "p", {Column("k", ValueType::kInt64), Column("s", ValueType::kVarChar)});
+  auto hash_tile = [](const TileView& t, uint64_t* out) {
+    for (uint32_t r = 0; r < t.Size(); ++r) {
+      out[r] = HashInt64(t.ValueAt(0, r).AsInt64());
+    }
+  };
+  auto build_batch = [&](TileArena& a, int64_t start, int64_t count,
+                         bool constant_key) {
+    std::vector<Row> rows;
+    rows.reserve(static_cast<size_t>(count));
+    for (int64_t i = 0; i < count; ++i) {
+      const int64_t k = constant_key ? int64_t{42} : ((start + i) % 19);
+      rows.push_back(
+          Row({Value(k), Value(std::string("long_partition_payload_") +
+                               std::to_string(start + i))}));
+    }
+    TileView tv;
+    EXPECT_EQ(PackRowSpanToTile(schema, rows, a, &tv), Status::kSuccess);
+    return tv;
+  };
+
+  // In-memory mode owns compacted strings after source arena resets.
+  {
+    PartitionLeafSet leaves;
+    {
+      TileArena src_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      TileView src = build_batch(src_arena, 0, 12, false);
+      RecursivePartitioner part(
+          RecursivePartitioner::Options{.memory_budget_bytes = size_t{1} << 20},
+          RecursivePartitioner::TileHashFn(hash_tile));
+      ASSERT_SUCCESS(part.AddTile(src));
+      EXPECT_EQ(part.AddRow(Row({Value(int64_t{1}), Value(std::string("x"))}))
+                    .GetCode(),
+                StatusCode::kInvalidArgument);
+      src_arena.ReleaseAll();
+      ASSERT_SUCCESS(part.Finalize(&leaves));
+    }
+    ASSERT_EQ(leaves.leaves.size(), 1U);
+    EXPECT_TRUE(leaves.leaves[0].in_memory);
+    EXPECT_TRUE(leaves.leaves[0].columnar);
+    uint64_t seen = 0;
+    ASSERT_SUCCESS(RecursivePartitioner::ReadLeafTiles(
+        nullptr, leaves.leaves[0], [&](TileView&& t) -> Status {
+          seen += t.Size();
+          for (uint32_t r = 0; r < t.Size(); ++r) {
+            EXPECT_TRUE(t.ValueAt(1, r).AsStringView().starts_with(
+                "long_partition_payload_"));
+          }
+          return Status::kSuccess;
+        }));
+    EXPECT_EQ(seen, 12U);
+  }
+
+  // Row-mode rejects AddTile.
+  {
+    RecursivePartitioner row_part(
+        RecursivePartitioner::Options{.memory_budget_bytes = size_t{1} << 20},
+        RecursivePartitioner::RowHashFn(
+            [](const Row& r) { return HashInt64(r[0].AsInt64()); }));
+    ASSERT_SUCCESS(
+        row_part.AddRow(Row({Value(int64_t{1}), Value(std::string("a"))})));
+    TileArena a(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tv = build_batch(a, 0, 2, false);
+    EXPECT_EQ(row_part.AddTile(tv).GetCode(), StatusCode::kInvalidArgument);
+  }
+
+  // Forced spill exercises SWC scatter (>= 256 rows), ReadLeafTiles, and
+  // ReadLeafRows compatibility.
+  {
+    SpillStore spill_store;
+    TileArena src_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView src = build_batch(src_arena, 0, 400, false);
+    std::vector<uint32_t> sel;
+    sel.reserve(350);
+    for (uint32_t i = 0; i < 350; ++i) sel.push_back(i);
+    src.SetSelection(sel.data(), static_cast<uint32_t>(sel.size()));
+
+    RecursivePartitioner part(
+        RecursivePartitioner::Options{
+            .spill_store = &spill_store,
+            .memory_budget_bytes = size_t{1} << 20,
+            .force_spill = true,
+        },
+        RecursivePartitioner::TileHashFn(hash_tile));
+    ASSERT_SUCCESS(part.AddTile(src));
+    EXPECT_TRUE(part.Spilled());
+    PartitionLeafSet leaves(&spill_store);
+    ASSERT_SUCCESS(part.Finalize(&leaves));
+
+    uint64_t tile_rows = 0;
+    uint64_t row_api_rows = 0;
+    for (const PartitionLeaf& leaf : leaves.leaves) {
+      EXPECT_TRUE(leaf.columnar);
+      ASSERT_SUCCESS(RecursivePartitioner::ReadLeafTiles(
+          &spill_store, leaf, [&](TileView&& t) -> Status {
+            tile_rows += t.Size();
+            return Status::kSuccess;
+          }));
+      ASSERT_SUCCESS(RecursivePartitioner::ReadLeafRows(
+          &spill_store, leaf, [&](Row&& r) -> Status {
+            EXPECT_EQ(r.Count(), 2U);
+            ++row_api_rows;
+            return Status::kSuccess;
+          }));
+    }
+    EXPECT_EQ(tile_rows, 350U);
+    EXPECT_EQ(row_api_rows, 350U);
+  }
+
+  // Heavy skew with tight budget triggers recursive split + skew_fallback.
+  {
+    SpillStore spill_store;
+    TileArena src_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView skew = build_batch(src_arena, 0, 300, true);
+    RecursivePartitioner part(
+        RecursivePartitioner::Options{
+            .spill_store = &spill_store,
+            .memory_budget_bytes = 2048,
+            .max_depth = 2,
+            .force_spill = true,
+        },
+        RecursivePartitioner::TileHashFn(hash_tile));
+    ASSERT_SUCCESS(part.AddTile(skew));
+    PartitionLeafSet leaves(&spill_store);
+    ASSERT_SUCCESS(part.Finalize(&leaves));
+    EXPECT_GE(part.SkewFallbackCount(), 1U);
+    uint64_t total = 0;
+    for (const PartitionLeaf& leaf : leaves.leaves) {
+      ASSERT_SUCCESS(RecursivePartitioner::ReadLeafTiles(
+          &spill_store, leaf, [&](TileView&& t) -> Status {
+            total += t.Size();
+            return Status::kSuccess;
+          }));
+    }
+    EXPECT_EQ(total, 300U);
+  }
 }
 
 }  // namespace

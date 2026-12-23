@@ -3,6 +3,7 @@
 #define TINYLAMB_EXECUTOR_DETAIL_OOC_SWC_BUFFER_HPP
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -10,6 +11,13 @@
 #include <memory>
 #include <new>
 #include <optional>
+
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #include "common/query_grant.hpp"
 
@@ -45,10 +53,65 @@ struct SwcPolicy {
   }
 };
 
+// Streams one 64-byte cache line from `src` (64B-aligned) to `dst`. Uses
+// non-temporal stores when `dst` satisfies the ISA alignment requirement
+// (AVX2 32B, SSE2/AArch64 16B); otherwise falls back to `std::memcpy`.
+// Returns true iff a non-temporal store was issued (caller must fence).
+[[nodiscard]] inline bool StreamStoreLine64(void* dst,
+                                            const void* src) noexcept {
+  const auto addr = reinterpret_cast<uintptr_t>(dst);
+#if defined(__AVX2__)
+  if ((addr & 31U) == 0U) {
+    const auto* s = static_cast<const char*>(src);
+    auto* d = static_cast<char*>(dst);
+    const __m256i v0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(s));
+    const __m256i v1 =
+        _mm256_load_si256(reinterpret_cast<const __m256i*>(s + 32));
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(d), v0);
+    _mm256_stream_si256(reinterpret_cast<__m256i*>(d + 32), v1);
+    return true;
+  }
+#elif defined(__SSE2__)
+  if ((addr & 15U) == 0U) {
+    const auto* s = static_cast<const char*>(src);
+    auto* d = static_cast<char*>(dst);
+    for (size_t off = 0; off < 64; off += 16) {
+      const __m128i v =
+          _mm_load_si128(reinterpret_cast<const __m128i*>(s + off));
+      _mm_stream_si128(reinterpret_cast<__m128i*>(d + off), v);
+    }
+    return true;
+  }
+#elif defined(__aarch64__)
+  if ((addr & 15U) == 0U) {
+    using Vec128 = uint64_t __attribute__((vector_size(16)));
+    const auto* s = static_cast<const Vec128*>(src);
+    auto* d = static_cast<Vec128*>(dst);
+    __builtin_nontemporal_store(s[0], d + 0);
+    __builtin_nontemporal_store(s[1], d + 1);
+    __builtin_nontemporal_store(s[2], d + 2);
+    __builtin_nontemporal_store(s[3], d + 3);
+    return true;
+  }
+#else
+  (void)addr;
+#endif
+  std::memcpy(dst, src, SwcPolicy::kCacheLineBytes);
+  return false;
+}
+
+inline void StreamStoreFence() noexcept {
+#if defined(__SSE2__)
+  _mm_sfence();
+#else
+  std::atomic_thread_fence(std::memory_order_release);
+#endif
+}
+
 // Per-destination 64-byte (one cache line) Software Write Combining buffer for
 // radix partition scatter into a pre-allocated contiguous output array.
-// Flushes deterministically on line fill, explicit FlushAll(), and destruction
-// (covering yield, spill, error return, and publish).
+// Flushes deterministically on line fill, explicit FlushAll()/FlushRange(), and
+// destruction (covering yield, spill, error return, and publish).
 template <typename T, size_t kFanout>
 class SwcPartitionScatter {
  public:
@@ -58,8 +121,9 @@ class SwcPartitionScatter {
   static_assert(kSlots > 0);
   static_assert(kFanout > 0);
 
-  SwcPartitionScatter(T* dst, size_t* offsets) noexcept
-      : dst_(dst), offsets_(offsets) {}
+  SwcPartitionScatter(T* dst, size_t* offsets,
+                      bool use_nt_stores = false) noexcept
+      : dst_(dst), offsets_(offsets), use_nt_stores_(use_nt_stores) {}
 
   SwcPartitionScatter(const SwcPartitionScatter&) = delete;
   SwcPartitionScatter& operator=(const SwcPartitionScatter&) = delete;
@@ -87,8 +151,14 @@ class SwcPartitionScatter {
     size_t c = counts_[bucket];
     line.values[c++] = value;
     if (c == kSlots) {
-      std::memcpy(dst_ + offsets_[bucket], line.values.data(),
-                  kSlots * sizeof(T));
+      if (use_nt_stores_) {
+        if (StreamStoreLine64(dst_ + offsets_[bucket], line.values.data())) {
+          used_nt_ = true;
+        }
+      } else {
+        std::memcpy(dst_ + offsets_[bucket], line.values.data(),
+                    kSlots * sizeof(T));
+      }
       offsets_[bucket] += kSlots;
       counts_[bucket] = 0;
     } else {
@@ -110,14 +180,23 @@ class SwcPartitionScatter {
     counts_[bucket] = 0;
   }
 
-  void FlushAll() noexcept {
+  void FlushRange(size_t active_fanout) noexcept {
     if (!lines_) {
       return;
     }
-    for (size_t b = 0; b < kFanout; ++b) {
+    const size_t limit = active_fanout < kFanout ? active_fanout : kFanout;
+    for (size_t b = 0; b < limit; ++b) {
       FlushBucket(b);
     }
+    if (used_nt_) {
+      StreamStoreFence();
+      used_nt_ = false;
+    }
   }
+
+  void FlushAll() noexcept { FlushRange(kFanout); }
+
+  [[nodiscard]] bool UsedNonTemporalStores() const noexcept { return used_nt_; }
 
  private:
   struct alignas(kCacheLineBytes) Line {
@@ -127,6 +206,8 @@ class SwcPartitionScatter {
 
   T* dst_{nullptr};
   size_t* offsets_{nullptr};
+  bool use_nt_stores_{false};
+  bool used_nt_{false};
   std::unique_ptr<Line[]> lines_;
   std::array<uint8_t, kFanout> counts_{};
 };
