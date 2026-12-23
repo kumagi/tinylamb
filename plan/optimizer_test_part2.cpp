@@ -149,8 +149,9 @@ TEST_F(OptimizerTest, OuterJoinSliceFullNonEquiJoinUsesBatchNestedLoop) {
   ASSERT_NE(executor, nullptr);
   std::ostringstream dump;
   plan_or.Value()->Dump(dump, 0);
-  EXPECT_NE(dump.str().find("Product: Batch "), std::string::npos)
-      << dump.str();
+  // Now that band_join handles outer/semi/anti joins, it beats
+  // BatchNestedLoopJoin on ordered single-column `c1 > d1`.
+  EXPECT_NE(dump.str().find("BandJoin "), std::string::npos) << dump.str();
   size_t rows = 0;
   size_t left_padded = 0;
   size_t right_padded = 0;
@@ -869,16 +870,14 @@ TEST_F(OptimizerTest, BatchNestedLoopCoversNonEquiSemiAntiAndFullJoin) {
     if (!best.has_value()) {
       continue;
     }
-    const auto product = std::dynamic_pointer_cast<ProductPlan>(best->plan);
-    ASSERT_NE(product, nullptr);
-    EXPECT_EQ(product->Kind(), test_case.kind);
-    EXPECT_TRUE(product->PrefersBatchNestedLoop());
+    const auto band = std::dynamic_pointer_cast<BandJoinPlan>(best->plan);
+    ASSERT_NE(band, nullptr);
+    EXPECT_EQ(band->Kind(), test_case.kind);
     Executor executor = best->plan->EmitExecutor(context);
     ASSERT_NE(executor, nullptr);
     std::ostringstream dump;
     best->plan->Dump(dump, 0);
-    EXPECT_NE(dump.str().find("Product: Batch "), std::string::npos)
-        << dump.str();
+    EXPECT_NE(dump.str().find("BandJoin "), std::string::npos) << dump.str();
     Row row;
     size_t count = 0;
     size_t left_nulls = 0;

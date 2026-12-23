@@ -15,6 +15,7 @@
 #include "expression/column_value.hpp"
 #include "expression/expression.hpp"
 #include "expression/parameter_slot.hpp"
+#include "expression/rewrite.hpp"
 #include "plan/output_statistics.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
@@ -76,6 +77,10 @@ BandJoinPlan::BandJoinPlan(Plan left, std::vector<ColumnName> left_keys,
   const bool unsupported_kind =
       kind_ == JoinKind::kMark || kind_ == JoinKind::kNullAwareAnti;
   CHECK_MSG(!unsupported_kind, "BandJoinPlan does not support this join kind");
+  // Non-INNER single-key BandJoinPlan relies on ordered key pruning, so extra
+  // conjuncts must route through IEJoin (TryIeJoinAlternative) instead (#943a).
+  CHECK_MSG(kind_ == JoinKind::kInner || SplitConjuncts(predicate_).size() <= 1,
+            "Non-INNER single-key BandJoinPlan supports at most one conjunct");
 }
 
 BandJoinPlan::BandJoinPlan(Plan left, std::vector<ColumnName> left_keys,

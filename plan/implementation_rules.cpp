@@ -8916,13 +8916,35 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
               return {};
           }
         });
-    addj("band_join", d::Join(), [is_mark_or_single](const RA& a) {
-      if (is_mark_or_single(a.le)) {
-        return Alts{};
-      }
-      return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], JK::kInner,
-                                 a.ctx, &a.m);
-    });
+    addj_ops(
+        "band_join", {LO::kJoin, LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin},
+        [is_mark_or_single, outer_kind](const RA& a) -> Alts {
+          if (a.req.require_row_position) {
+            return {};
+          }
+          switch (a.le.operation) {
+            case LO::kJoin:
+              if (is_mark_or_single(a.le)) {
+                return {};
+              }
+              return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
+                                         JK::kInner, a.ctx, &a.m);
+            case LO::kOuterJoin:
+              return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
+                                         outer_kind(a.le), a.ctx, &a.m);
+            case LO::kSemiJoin:
+              return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
+                                         JK::kSemi, a.ctx, &a.m);
+            case LO::kAntiJoin:
+              if (a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)) {
+                return {};
+              }
+              return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
+                                         JK::kAnti, a.ctx, &a.m);
+            default:
+              return {};
+          }
+        });
     addj("index_join", d::Join(), [is_mark_or_single](const RA& a) {
       if (is_mark_or_single(a.le)) {
         return Alts{};

@@ -1753,6 +1753,10 @@ Status OocBandJoinSource::EnsureRightOpened(PipelineContext* ctx) {
 }
 
 Status OocBandJoinSource::Open(PipelineContext* ctx) {
+  if (kind_ != JoinKind::kInner && predicate_conjuncts_.size() > 1) {
+    return InvalidArg(
+        "Non-INNER OocBandJoinSource supports at most one conjunct");
+  }
   budget_bytes_ = JoinBudget(ctx);
   right_bits_charged_bytes_ = 0;
   ResetGrantCache(ctx, consumer_guard_, grant_cache_,
@@ -2377,7 +2381,16 @@ Status OocIEJoinSource::Open(PipelineContext* ctx) {
   phase_ = Phase::kDone;
 
   budget_bytes_ = JoinBudget(ctx);
-  const size_t sort_budget = std::max<size_t>(4096, budget_bytes_ / 4);
+  // Partition JoinBudget across 4 main residents (right_sorter_, left_sorter_,
+  // block_r_, left_replay_store_) and 5 auxiliary bypass/error stores
+  // (err_right_, null_right_, null_left_, err_left_, right_replay_) so all 9
+  // budgets sum to <= budget_bytes_ whenever budget_bytes_ >= 9 * 4096.
+  constexpr size_t kMainResidents = 4;
+  constexpr size_t kAuxResidents = 5;
+  const size_t aux_budget = std::max<size_t>(4096, budget_bytes_ / 64);
+  const size_t aux_total = std::min(budget_bytes_, kAuxResidents * aux_budget);
+  const size_t sort_budget =
+      std::max<size_t>(4096, (budget_bytes_ - aux_total) / kMainResidents);
   block_budget_bytes_ = AlwaysSpill() ? size_t{256} : sort_budget;
   ResetGrantCache(ctx, consumer_guard_, grant_cache_,
                   ComputeOocGrantRefillBytes(budget_bytes_));
@@ -2423,7 +2436,7 @@ Status OocIEJoinSource::Open(PipelineContext* ctx) {
           EvalKey2(right_expr2_, right_schema_, r);
       if (!k2.HasValue()) {
         if (!err_right_store_) {
-          err_right_store_ = MakeAppendStore(ctx, sort_budget, false);
+          err_right_store_ = MakeAppendStore(ctx, aux_budget, false);
         }
         RETURN_IF_FAIL(err_right_store_->AppendRow(r, pos, std::nullopt));
         continue;
@@ -2432,7 +2445,7 @@ Status OocIEJoinSource::Open(PipelineContext* ctx) {
         // Keep bypass rows during Open so any later err_left_store_ row can
         // pair against them; dropped right after left drain if unused.
         if (!null_right_store_) {
-          null_right_store_ = MakeAppendStore(ctx, sort_budget, false);
+          null_right_store_ = MakeAppendStore(ctx, aux_budget, false);
         }
         RETURN_IF_FAIL(null_right_store_->AppendRow(r, pos, std::nullopt));
         continue;
@@ -2474,7 +2487,7 @@ Status OocIEJoinSource::Open(PipelineContext* ctx) {
         if (!right_has_any_row) {
           if (needs_unmatched_left_) {
             if (!null_left_store_) {
-              null_left_store_ = MakeAppendStore(ctx, sort_budget, false);
+              null_left_store_ = MakeAppendStore(ctx, aux_budget, false);
             }
             RETURN_IF_FAIL(null_left_store_->AppendRow(l, pos, std::nullopt));
           }
@@ -2486,7 +2499,7 @@ Status OocIEJoinSource::Open(PipelineContext* ctx) {
             EvalKey2(left_expr2_, left_schema_, l);
         if (!k2.HasValue()) {
           if (!err_left_store_) {
-            err_left_store_ = MakeAppendStore(ctx, sort_budget, false);
+            err_left_store_ = MakeAppendStore(ctx, aux_budget, false);
           }
           RETURN_IF_FAIL(err_left_store_->AppendRow(l, pos, std::nullopt));
           continue;
@@ -2494,7 +2507,7 @@ Status OocIEJoinSource::Open(PipelineContext* ctx) {
         if (right_empty || !k1.has_value() || !k2.Value().has_value()) {
           if (needs_unmatched_left_ || right_has_err) {
             if (!null_left_store_) {
-              null_left_store_ = MakeAppendStore(ctx, sort_budget, false);
+              null_left_store_ = MakeAppendStore(ctx, aux_budget, false);
             }
             RETURN_IF_FAIL(null_left_store_->AppendRow(l, pos, std::nullopt));
           }
@@ -2508,7 +2521,7 @@ Status OocIEJoinSource::Open(PipelineContext* ctx) {
     }
     if (err_left_store_) {
       RETURN_IF_FAIL(err_left_store_->SealActiveWriter());
-      right_replay_store_ = MakeAppendStore(ctx, sort_budget, false);
+      right_replay_store_ = MakeAppendStore(ctx, aux_budget, false);
     }
     if (!right_empty) {
       RETURN_IF_FAIL(left_sorter_->Finish());
@@ -2620,8 +2633,14 @@ Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
   if (block_index_ == 0) {
     multi_block_ = !right_sorter_eof_ || has_pending_right_;
     if (multi_block_ && left_sorter_->TotalRows() > 0) {
-      left_replay_store_ = MakeAppendStore(
-          ctx, std::max<size_t>(4096, budget_bytes_ / 4), false);
+      constexpr size_t kMainResidents = 4;
+      constexpr size_t kAuxResidents = 5;
+      const size_t aux_budget = std::max<size_t>(4096, budget_bytes_ / 64);
+      const size_t aux_total =
+          std::min(budget_bytes_, kAuxResidents * aux_budget);
+      const size_t main_budget =
+          std::max<size_t>(4096, (budget_bytes_ - aux_total) / kMainResidents);
+      left_replay_store_ = MakeAppendStore(ctx, main_budget, false);
     }
   }
   if (right_replay_store_ && right_sorter_eof_ && !has_pending_right_) {

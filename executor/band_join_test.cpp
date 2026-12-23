@@ -419,31 +419,67 @@ TEST(BandJoinTest, IeJoinPlanRuleHandlesTwoAttrBandResidualAndRejectsUnsafe) {
   ASSERT_NE(ie3, nullptr);
   EXPECT_TRUE(ie3->IsIeJoin());
 
-  // Non-INNER join with a third conjunct must not produce IEJoin.
+  // Non-INNER band_join wiring (#1014): 2-conjunct IEJoin succeeds for
+  // LEFT/RIGHT/FULL/SEMI/ANTI, rejects a 3rd conjunct (#942), and rejects
+  // kNullAwareAnti.
   {
     cascades::Memo memo;
     (void)memo.Build({"l", "r"});
     const cascades::GroupId lg = memo.EnsureGroup({"l"});
     const cascades::GroupId rg = memo.EnsureGroup({"r"});
-    const cascades::LogicalExpression outer_logical{
-        .operation = cascades::LogicalOperator::kOuterJoin,
-        .children = {lg, rg},
-        .predicate = pred_2attr,
-        .join_type = static_cast<int>(JoinKind::kLeftOuter)};
     const std::vector<cascades::BestPlan> children{
         cascades::BestPlan{
             .plan = lp, .cost = 100.0, .estimated_rows = 1000.0, .group = lg},
         cascades::BestPlan{
             .plan = rp, .cost = 20.0, .estimated_rows = 100.0, .group = rg}};
+    const cascades::ImplementationRule* rule = nullptr;
     for (const auto& candidate : DefaultImplementationRules().Rules()) {
       if (candidate.Name() == "band_join") {
-        EXPECT_TRUE(candidate
-                        .Apply(memo, lg, outer_logical, children,
-                               cascades::PhysicalProperties{},
-                               cascades::RuleContext::Empty())
-                        .empty());
+        rule = &candidate;
+        break;
       }
     }
+    ASSERT_NE(rule, nullptr);
+    const auto run = [&](cascades::LogicalOperator op, uint8_t jt,
+                         const Expression& pred) {
+      return rule->Apply(memo, lg,
+                         cascades::LogicalExpression{.operation = op,
+                                                     .children = {lg, rg},
+                                                     .predicate = pred,
+                                                     .join_type = jt},
+                         children, cascades::PhysicalProperties{},
+                         cascades::RuleContext::Empty());
+    };
+    // LogicalExpression::join_type for kOuterJoin uses 0=LEFT, 1=RIGHT, 2=FULL.
+    for (const auto& [ok, jt] :
+         std::vector<std::pair<JoinKind, uint8_t>>{{JoinKind::kLeftOuter, 0},
+                                                   {JoinKind::kRightOuter, 1},
+                                                   {JoinKind::kFullOuter, 2}}) {
+      const auto alts =
+          run(cascades::LogicalOperator::kOuterJoin, jt, pred_band);
+      ASSERT_EQ(alts.size(), 1U) << "kind=" << static_cast<int>(ok);
+      const auto ie = std::dynamic_pointer_cast<BandJoinPlan>(alts[0].plan);
+      ASSERT_NE(ie, nullptr);
+      EXPECT_TRUE(ie->IsIeJoin());
+      EXPECT_EQ(ie->Kind(), ok);
+      EXPECT_TRUE(
+          run(cascades::LogicalOperator::kOuterJoin, jt, pred_band_3conj)
+              .empty());
+    }
+    ASSERT_EQ(run(cascades::LogicalOperator::kSemiJoin, 0, pred_band).size(),
+              1U);
+    ASSERT_EQ(run(cascades::LogicalOperator::kAntiJoin,
+                  static_cast<uint8_t>(JoinKind::kAnti), pred_band)
+                  .size(),
+              1U);
+    EXPECT_TRUE(
+        run(cascades::LogicalOperator::kSemiJoin, 0, pred_band_3conj).empty());
+    EXPECT_TRUE(run(cascades::LogicalOperator::kAntiJoin,
+                    static_cast<uint8_t>(JoinKind::kAnti), pred_band_3conj)
+                    .empty());
+    EXPECT_TRUE(run(cascades::LogicalOperator::kAntiJoin,
+                    static_cast<uint8_t>(JoinKind::kNullAwareAnti), pred_band)
+                    .empty());
   }
 }
 

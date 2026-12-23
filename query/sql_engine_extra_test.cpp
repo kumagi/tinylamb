@@ -8942,4 +8942,169 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(w1.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest, NonInnerIeJoinSqlE2eMatchesExactRows) {
+  TransactionContext setup = database_->BeginContext();
+  RunSql(engine_.get(), &setup,
+         "CREATE TABLE ie_o_l (id INT64 PRIMARY KEY, t1 INT64, t2 INT64)");
+  RunSql(engine_.get(), &setup,
+         "CREATE TABLE ie_o_r (id INT64 PRIMARY KEY, s1 INT64, s2 INT64)");
+  std::string ins_l = "INSERT INTO ie_o_l VALUES ";
+  std::string ins_r = "INSERT INTO ie_o_r VALUES ";
+  for (int i = 0; i < 40; ++i) {
+    if (i > 0) {
+      ins_l += ", ";
+      ins_r += ", ";
+    }
+    const std::string t1 = (i == 0) ? "NULL" : std::to_string(i * 2);
+    const std::string t2 = (i == 1) ? "NULL" : std::to_string((i % 10) * 3);
+    const std::string s1 = (i == 0) ? "NULL" : std::to_string(i * 2 + 10);
+    const std::string s2 = (i == 1) ? "NULL" : std::to_string((i % 10) * 3 + 5);
+    ins_l += "(" + std::to_string(i) + ", " + t1 + ", " + t2 + ")";
+    ins_r += "(" + std::to_string(i) + ", " + s1 + ", " + s2 + ")";
+  }
+  RunSql(engine_.get(), &setup, ins_l);
+  RunSql(engine_.get(), &setup, ins_r);
+  RunSql(engine_.get(), &setup, "ANALYZE TABLE ie_o_l");
+  RunSql(engine_.get(), &setup, "ANALYZE TABLE ie_o_r");
+  RunSql(engine_.get(), &setup,
+         "CREATE TABLE ie_nn_l (id INT64 PRIMARY KEY, t1 INT64 NOT NULL, "
+         "t2 INT64 NOT NULL)");
+  RunSql(engine_.get(), &setup,
+         "CREATE TABLE ie_nn_r (id INT64 PRIMARY KEY, s1 INT64 NOT NULL, "
+         "s2 INT64 NOT NULL)");
+  std::string ins_nn_l = "INSERT INTO ie_nn_l VALUES ";
+  std::string ins_nn_r = "INSERT INTO ie_nn_r VALUES ";
+  for (int i = 0; i < 40; ++i) {
+    if (i > 0) {
+      ins_nn_l += ", ";
+      ins_nn_r += ", ";
+    }
+    ins_nn_l += "(" + std::to_string(i) + ", " + std::to_string(i * 2) + ", " +
+                std::to_string((i % 10) * 3) + ")";
+    ins_nn_r += "(" + std::to_string(i) + ", " + std::to_string(i * 2 + 10) +
+                ", " + std::to_string((i % 10) * 3 + 5) + ")";
+  }
+  RunSql(engine_.get(), &setup, ins_nn_l);
+  RunSql(engine_.get(), &setup, ins_nn_r);
+  RunSql(engine_.get(), &setup, "ANALYZE TABLE ie_nn_l");
+  RunSql(engine_.get(), &setup, "ANALYZE TABLE ie_nn_r");
+  ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  auto run_all = [&](const std::string& sql) {
+    auto res = engine_->Execute(ro, sql);
+    EXPECT_TRUE(res.HasValue()) << sql << " -> " << res.GetStatus();
+    std::vector<Row> rows;
+    if (res.HasValue()) {
+      Row r;
+      while (res.Value().Next(&r)) {
+        rows.push_back(std::move(r));
+        r = Row();
+      }
+      EXPECT_EQ(res.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    return rows;
+  };
+  auto explain_of = [&](const std::string& sql) {
+    std::ostringstream os;
+    for (const Row& r : run_all("EXPLAIN " + sql)) {
+      os << r[0].value.varchar_value << "\n";
+    }
+    return os.str();
+  };
+
+  struct Case {
+    const char* name;
+    const char* sql;
+    bool expect_ie;
+  };
+  const std::vector<Case> cases{
+      {"left",
+       "SELECT COUNT(*) FROM ie_o_l l LEFT JOIN ie_o_r r "
+       "ON l.t1 >= r.s1 AND l.t2 <= r.s2",
+       true},
+      {"right",
+       "SELECT COUNT(*) FROM ie_o_l l RIGHT JOIN ie_o_r r "
+       "ON l.t1 >= r.s1 AND l.t2 <= r.s2",
+       true},
+      {"full",
+       "SELECT COUNT(*) FROM ie_o_l l FULL OUTER JOIN ie_o_r r "
+       "ON l.t1 >= r.s1 AND l.t2 <= r.s2",
+       true},
+      {"semi",
+       "SELECT COUNT(*) FROM ie_o_l l WHERE EXISTS ("
+       "SELECT 1 FROM ie_o_r r WHERE l.t1 >= r.s1 AND l.t2 <= r.s2)",
+       true},
+      {"anti",
+       "SELECT COUNT(*) FROM ie_o_l l WHERE NOT EXISTS ("
+       "SELECT 1 FROM ie_o_r r WHERE l.t1 >= r.s1 AND l.t2 <= r.s2)",
+       false},
+      // NOT EXISTS currently decorrelates via kMark (kind=7) + NOT filter.
+      {"anti_nn",
+       "SELECT COUNT(*) FROM ie_nn_l l WHERE NOT EXISTS ("
+       "SELECT 1 FROM ie_nn_r r WHERE l.t1 >= r.s1 AND l.t2 <= r.s2)",
+       false},
+  };
+  // Reference counts computed directly from the 40x40 data set.
+  struct Item {
+    std::optional<int> a;
+    std::optional<int> b;
+  };
+  std::vector<Item> ls, rs;
+  for (int i = 0; i < 40; ++i) {
+    ls.push_back({i == 0 ? std::nullopt : std::optional(i * 2),
+                  i == 1 ? std::nullopt : std::optional((i % 10) * 3)});
+    rs.push_back({i == 0 ? std::nullopt : std::optional(i * 2 + 10),
+                  i == 1 ? std::nullopt : std::optional((i % 10) * 3 + 5)});
+  }
+  int64_t inner_cnt = 0;
+  std::vector<bool> lm(40, false), rm(40, false);
+  for (size_t i = 0; i < 40; ++i) {
+    for (size_t j = 0; j < 40; ++j) {
+      if (ls[i].a && ls[i].b && rs[j].a && rs[j].b && *ls[i].a >= *rs[j].a &&
+          *ls[i].b <= *rs[j].b) {
+        ++inner_cnt;
+        lm[i] = true;
+        rm[j] = true;
+      }
+    }
+  }
+  int64_t l_hit = 0, r_hit = 0;
+  for (size_t i = 0; i < 40; ++i) {
+    if (lm[i]) ++l_hit;
+    if (rm[i]) ++r_hit;
+  }
+  int64_t nn_l_hit = 0;
+  for (int i = 0; i < 40; ++i) {
+    bool hit = false;
+    for (int j = 0; j < 40; ++j) {
+      if (i * 2 >= j * 2 + 10 && (i % 10) * 3 <= (j % 10) * 3 + 5) {
+        hit = true;
+        break;
+      }
+    }
+    if (hit) ++nn_l_hit;
+  }
+  const std::vector<int64_t> expected{
+      inner_cnt + (40 - l_hit),
+      inner_cnt + (40 - r_hit),
+      inner_cnt + (40 - l_hit) + (40 - r_hit),
+      l_hit,
+      40 - l_hit,
+      40 - nn_l_hit,
+  };
+  for (size_t ci = 0; ci < cases.size(); ++ci) {
+    const std::string exp = explain_of(cases[ci].sql);
+    if (cases[ci].expect_ie) {
+      EXPECT_NE(exp.find("IEJoin"), std::string::npos)
+          << cases[ci].name << ":\n"
+          << exp;
+    }
+    const std::vector<Row> rows = run_all(cases[ci].sql);
+    ASSERT_EQ(rows.size(), 1U) << cases[ci].name;
+    EXPECT_EQ(rows[0][0].value.int_value, expected[ci]) << cases[ci].name;
+  }
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
