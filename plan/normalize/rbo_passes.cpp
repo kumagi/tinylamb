@@ -31,6 +31,7 @@
 #include "expression/function_call_expression.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/named_expression.hpp"
+#include "expression/op_traits.hpp"
 #include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/unary_expression.hpp"
@@ -1328,10 +1329,8 @@ bool ClassifyOuterToAnti(const Memo& m, const Expr& sel_pred, const LE& oj,
           (null_props.IsNotNull(col.ToString()) ||
            (null_rel_count == 1 &&
             rd::ColumnIsDeclaredNonNull(m, col.schema, col)) ||
-           (rd::HasPred(oj) &&
-            ExpressionRejectsNullsWhere(
-                *oj.predicate, [&](const Col& c) { return c == col; },
-                false)))) {
+           (rd::HasPred(oj) && cascades::ExpressionRejectsNullsOnColumn(
+                                   *oj.predicate, col.ToString())))) {
         ++null_checks;
         continue;
       }
@@ -2991,11 +2990,67 @@ bool ExprOrderInsensitive(const Expr& e) {  // NOLINT(misc-no-recursion)
   }
   if (e->Type() == TT::kAggregateExp) {
     const auto& a = e->AsAggregateExpression();
-    if (!a.InnerOrderBy().empty() || !rd::Has(kSafe, a.GetType())) {
+    const AggregateTraits traits = GetAggregateTraits(a.GetType());
+    if (!a.InnerOrderBy().empty() || a.InnerLimit().has_value() ||
+        traits.order_sensitive || !traits.is_deterministic ||
+        !rd::Has(kSafe, a.GetType())) {
       return false;
     }
   }
   return rg::all_of(ExpressionChildren(e), ExprOrderInsensitive);
+}
+
+bool SortKeysSafeToDrop(const Memo& m, const LE& sort_expr) {
+  return rg::all_of(sort_expr.target_list, [&](const NE& t) {
+    return !t.expression || rd::SafePlannerExpression(m, t.expression);
+  });
+}
+
+bool SortDeliversWindowSpec(const LE& sort,
+                            const WindowFunctionCallExpression& call) {
+  const size_t np = call.partition_by.size();
+  if (sort.target_list.size() != sort.sort_ascending.size() ||
+      sort.target_list.size() != np + call.order_by.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < np; ++i) {
+    if (!sort.target_list[i].expression ||
+        sort.target_list[i].expression->ToString() !=
+            rd::ExprText(call.partition_by[i])) {
+      return false;
+    }
+  }
+  for (size_t j = 0; j < call.order_by.size(); ++j) {
+    const auto& t = call.order_by[j];
+    const size_t i = np + j;
+    if (!t.expression || !sort.target_list[i].expression ||
+        t.expression->ToString() !=
+            sort.target_list[i].expression->ToString() ||
+        t.ascending != sort.sort_ascending[i] ||
+        t.nulls_first.value_or(t.ascending) !=
+            rd::NullsAt(sort.sort_nulls_first, i)
+                .value_or(sort.sort_ascending[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool WindowCallIgnoresInputOrder(const WindowFunctionCallExpression& call,
+                                 const LE& child_sort) {
+  if (!call.order_by.empty()) {
+    // Keep child sort when it already delivers the exact window order so
+    // `limit_prefix_ordered_window` can fold `Limit(Window(Sort))` to TopN.
+    return !SortDeliversWindowSpec(child_sort, call);
+  }
+  const Str fn = AsciiToUpper(call.function);
+  if (!rd::OneOf(SV(fn), "COUNT", "SUM", "AVG", "MIN", "MAX", "LOGICAL_AND",
+                 "LOGICAL_OR", "BIT_AND", "BIT_OR", "BIT_XOR")) {
+    return false;
+  }
+  return !call.has_frame ||
+         (call.frame_start.type == WindowFrameBoundType::kUnboundedPreceding &&
+          call.frame_end.type == WindowFrameBoundType::kUnboundedFollowing);
 }
 
 bool IsSortPrefix(const LE& p, const LE& f) {
@@ -3015,14 +3070,34 @@ bool IsSortPrefix(const LE& p, const LE& f) {
   return true;
 }
 
-size_t SimplifySortsAndLimitsRec(NodePtr& node) {  // NOLINT(misc-no-recursion)
+size_t SimplifySortsAndLimitsRec(const Memo& m,
+                                 NodePtr& node) {  // NOLINT(misc-no-recursion)
   if (!node || node->expr.operation == LO::kEmpty) {
     return 0;
   }
   size_t rw = 0;
   for (auto& kid : node->kids) {
-    rw += SimplifySortsAndLimitsRec(kid);
+    rw += SimplifySortsAndLimitsRec(m, kid);
   }
+
+  // OrderDemandDrop: eliminate redundant non-limited kSort beneath unordered
+  // consumers (joins, set ops, standard DISTINCT, order-insensitive agg).
+  const LO op = node->expr.operation;
+  if (rd::OneOf(op, LO::kJoin, LO::kCrossJoin, LO::kOuterJoin, LO::kSemiJoin,
+                LO::kAntiJoin) ||
+      rd::IsSetOp(op)) {
+    for (NodePtr& kid : node->kids) {
+      while (kid && kid->expr.operation == LO::kSort && kid->kids.size() == 1 &&
+             SortKeysSafeToDrop(m, kid->expr)) {
+        NodePtr srt = std::move(kid);
+        PropagateFlags(*srt->kids[0], srt->branch_local, srt->sample_barrier);
+        kid = std::move(srt->kids[0]);
+        node->is_base_group = false;
+        ++rw;
+      }
+    }
+  }
+
   if (node->kids.size() != 1) {
     return rw;
   }
@@ -3050,10 +3125,21 @@ size_t SimplifySortsAndLimitsRec(NodePtr& node) {  // NOLINT(misc-no-recursion)
     }
   }
 
-  // eliminate_sort_under_unordered_consumer
+  // eliminate_sort_under_unordered_consumer (kAggregation & standard kDistinct)
+  if (node->expr.operation == LO::kDistinct && node->expr.target_list.empty() &&
+      node->kids[0]->expr.operation == LO::kSort &&
+      node->kids[0]->kids.size() == 1 &&
+      SortKeysSafeToDrop(m, node->kids[0]->expr)) {
+    NodePtr srt = std::move(node->kids[0]);
+    PropagateFlags(*node, srt->branch_local, srt->sample_barrier);
+    node->kids[0] = std::move(srt->kids[0]);
+    node->is_base_group = false;
+    return rw + 1;
+  }
   if (node->expr.operation == LO::kAggregation &&
       node->kids[0]->expr.operation == LO::kSort &&
-      node->kids[0]->kids.size() == 1) {
+      node->kids[0]->kids.size() == 1 &&
+      SortKeysSafeToDrop(m, node->kids[0]->expr)) {
     const LE& e = node->expr;
     if ((!rd::HasPred(e) || ExprOrderInsensitive(*e.predicate)) &&
         rg::all_of(e.target_list, [](const NE& t) {
@@ -3065,6 +3151,23 @@ size_t SimplifySortsAndLimitsRec(NodePtr& node) {  // NOLINT(misc-no-recursion)
       node->is_base_group = false;
       return rw + 1;
     }
+  }
+  if (node->expr.operation == LO::kWindow &&
+      node->kids[0]->expr.operation == LO::kSort &&
+      node->kids[0]->kids.size() == 1 &&
+      SortKeysSafeToDrop(m, node->kids[0]->expr) &&
+      !node->expr.target_list.empty() &&
+      rg::all_of(node->expr.target_list, [&](const NE& t) {
+        return t.expression && t.expression->Type() == TT::kWindowFunctionExp &&
+               WindowCallIgnoresInputOrder(
+                   t.expression->AsWindowFunctionCallExpression(),
+                   node->kids[0]->expr);
+      })) {
+    NodePtr srt = std::move(node->kids[0]);
+    PropagateFlags(*node, srt->branch_local, srt->sample_barrier);
+    node->kids[0] = std::move(srt->kids[0]);
+    node->is_base_group = false;
+    return rw + 1;
   }
 
   if (node->expr.operation == LO::kLimit) {
@@ -3647,36 +3750,6 @@ std::optional<WindowPrefixGateInfo> CheckWindowPrefixGate(const LE& win) {
   return gate;
 }
 
-bool SortDeliversWindowSpec(const LE& sort,
-                            const WindowFunctionCallExpression& call) {
-  const size_t np = call.partition_by.size();
-  if (sort.target_list.size() != sort.sort_ascending.size() ||
-      sort.target_list.size() != np + call.order_by.size()) {
-    return false;
-  }
-  for (size_t i = 0; i < np; ++i) {
-    if (!sort.target_list[i].expression ||
-        sort.target_list[i].expression->ToString() !=
-            rd::ExprText(call.partition_by[i])) {
-      return false;
-    }
-  }
-  for (size_t j = 0; j < call.order_by.size(); ++j) {
-    const auto& t = call.order_by[j];
-    const size_t i = np + j;
-    if (!t.expression || !sort.target_list[i].expression ||
-        t.expression->ToString() !=
-            sort.target_list[i].expression->ToString() ||
-        t.ascending != sort.sort_ascending[i] ||
-        t.nulls_first.value_or(t.ascending) !=
-            rd::NullsAt(sort.sort_nulls_first, i)
-                .value_or(sort.sort_ascending[i])) {
-      return false;
-    }
-  }
-  return true;
-}
-
 bool SubtreeHasWindow(const LogicalNode& node) {  // NOLINT(misc-no-recursion)
   if (node.expr.operation == LO::kWindow) {
     return true;
@@ -3871,6 +3944,7 @@ size_t SimplifyWindowsRec(const Memo& m,
       ++rw;
       props.Invalidate();
     }
+
     return rw;
   }
 
@@ -4607,7 +4681,7 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
     return ElimRedundantDistinctRec(m, props, t.root);
   });
   add("simplify_sorts_and_limits", [](LogicalTree& t) -> StatusOr<size_t> {
-    return SimplifySortsAndLimitsRec(t.root);
+    return SimplifySortsAndLimitsRec(ContextMemo(t), t.root);
   });
   add("push_limit_topn_through_proj", [](LogicalTree& t) -> StatusOr<size_t> {
     return PushLimitTopNThroughProjRec(ContextMemo(t), t.root);

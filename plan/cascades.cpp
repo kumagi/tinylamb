@@ -951,25 +951,6 @@ IdBuf& IdBuf::E(const Expr& e) {
   }
 }
 
-uint64_t HashBytes(std::string_view sv) noexcept {
-  uint64_t h = SplitMix64(static_cast<uint64_t>(sv.size()));
-  const char* p = sv.data();
-  size_t rem = sv.size();
-  while (rem >= 8) {
-    uint64_t word = 0;
-    std::memcpy(&word, p, 8);
-    h = HashCombine64(h, SplitMix64Finalizer(word));
-    p += 8;
-    rem -= 8;
-  }
-  if (rem > 0) {
-    uint64_t tail = 0;
-    std::memcpy(&tail, p, rem);
-    h = HashCombine64(h, SplitMix64Finalizer(tail));
-  }
-  return h;
-}
-
 struct StructHasher {
   uint64_t h{0x9E3779B97F4A7C15ULL};
 
@@ -979,7 +960,7 @@ struct StructHasher {
   void I64(int64_t v) noexcept { U64(static_cast<uint64_t>(v)); }
   void Bool(bool v) noexcept { U64(v ? 1ULL : 0ULL); }
   void Str(std::string_view sv) noexcept {
-    h = HashCombine64(h, HashBytes(sv));
+    h = HashCombine64(h, HashBytes64(sv));
   }
   void OptSize(std::optional<size_t> v) noexcept {
     Bool(v.has_value());
