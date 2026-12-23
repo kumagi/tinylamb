@@ -649,52 +649,52 @@ def _oracle_free_join_4clique(scale: int) -> CaseOracle:
 
 
 def _setup_l1a_skew(scale: int) -> Iterator[str]:
-  n_l = 8_000 * scale
-  n_r = 800 * scale
+  # Correlated 2-column join (k2 == k1) fools independence-based CE: on scale=1,
+  # ls (l1_a JOIN l1_b GROUP BY k) estimates 800 rows vs 4,000 actual (q-error=5,
+  # inner join q-error=10), picking ls as build side over rs (1,000 est/actual).
+  n_a = 4_000 * scale
+  n_b = 200 * scale
+  n_r = 2_000 * scale
+  ndv = 100
   yield (
-      "CREATE TABLE l1_left (id INT64 PRIMARY KEY, k INT64 NOT NULL, "
-      "x INT64 NOT NULL, y INT64 NOT NULL, z INT64 NOT NULL, "
-      "v INT64 NOT NULL);"
+      "CREATE TABLE l1_a (id INT64 PRIMARY KEY, k INT64 NOT NULL, "
+      "k1 INT64 NOT NULL, k2 INT64 NOT NULL, v INT64 NOT NULL);"
+  )
+  yield (
+      "CREATE TABLE l1_b (id INT64 PRIMARY KEY, k1 INT64 NOT NULL, "
+      "k2 INT64 NOT NULL);"
   )
   yield (
       "CREATE TABLE l1_right (id INT64 PRIMARY KEY, k INT64 NOT NULL, "
       "r_flag INT64 NOT NULL, w INT64 NOT NULL);"
   )
-
-  def _left_rows() -> Iterator[str]:
-    for i in range(n_l):
-      k = i // 2
-      if i % 2 == 0:
-        x = (i * 17) % 100
-        y = 99 - x
-        z = (x * y) % 100
-        v = (i % 41) + 1
-      else:
-        x = (i * 13) % 90
-        y = 0
-        z = 99
-        v = 1
-      yield f"({i},{k},{x},{y},{z},{v})"
-
-  yield from _iter_insert_stmts("l1_left", _left_rows())
+  yield from _iter_insert_stmts(
+      "l1_a",
+      (f"({i},{i},{i % ndv},{i % ndv},{(i % 41) + 1})" for i in range(n_a)),
+  )
+  yield from _iter_insert_stmts(
+      "l1_b",
+      (f"({j},{j % ndv},{j % ndv})" for j in range(n_b)),
+  )
   yield from _iter_insert_stmts(
       "l1_right",
       (
-          f"({j},{(j // 2) * 10},{1 if j % 2 == 0 else 0},{(j % 29) + 1})"
+          f"({j},{j},{1 if j % 2 == 0 else 0},{(j % 29) + 1})"
           for j in range(n_r)
       ),
   )
-  yield "ANALYZE TABLE l1_left;"
+  yield "ANALYZE TABLE l1_a;"
+  yield "ANALYZE TABLE l1_b;"
   yield "ANALYZE TABLE l1_right;"
 
 
 def _oracle_l1a_skew(scale: int) -> CaseOracle:
-  cnt = 400 * scale
+  cnt = 1_000 * scale
+  mult = 2 * scale
   total = 0
   for m in range(cnt):
-    i = 20 * m
-    j = 2 * m
-    total += ((i % 41) + 1) + ((j % 29) + 1)
+    k = 2 * m
+    total += mult * ((k % 41) + 1) + ((k % 29) + 1)
   return CaseOracle(
       expected_rows=1,
       expected_output=(f"[{cnt}, {total}]",),
@@ -1064,13 +1064,13 @@ def build_cases() -> tuple[CaseSpec, ...]:
           name="l1a_skew",
           family="L1a",
           gate="G5",
-          description="Correlated-expression CE mis-estimate across sealed GroupAgg join",
+          description="Correlated 2-column join CE mis-estimate across sealed GroupAgg join",
           fixture_group="l1a_skew",
           sql=(
               "SELECT COUNT(*), COALESCE(SUM(ls.sv + rs.sw), 0) "
               "FROM ("
-              "  SELECT k, SUM(v) AS sv FROM l1_left "
-              "  WHERE x + y = 99 AND MOD(x * y, 100) = z GROUP BY k"
+              "  SELECT a.k, SUM(a.v) AS sv FROM l1_a a "
+              "  JOIN l1_b b ON a.k1 = b.k1 AND a.k2 = b.k2 GROUP BY a.k"
               ") ls "
               "JOIN ("
               "  SELECT k, SUM(w) AS sw FROM l1_right "

@@ -86,7 +86,7 @@ class FrontierBenchTest(unittest.TestCase):
     self.assertTrue(yan.expected_output[0].startswith("[128, "))
 
     l1a = by_name["l1a_skew"].build_oracle(1)
-    self.assertTrue(l1a.expected_output[0].startswith("[400, "))
+    self.assertTrue(l1a.expected_output[0].startswith("[1000, "))
 
     vs1 = by_name["vector_search_exact"].build_oracle(1)
     vs2 = by_name["vector_search_exact"].build_oracle(1)
