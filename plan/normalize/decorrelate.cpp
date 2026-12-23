@@ -829,6 +829,21 @@ NodePtr CloneRenamedNode(const LogicalNode& src,  // NOLINT(misc-no-recursion)
   // Keep `out->expr.table` pointing at the original physical/context table key
   // so `ScanAlternatives` resolves `ctx.tables[logical.table]` and renames the
   // output schema to the fresh disjoint alias in `out->relations`.
+  if (out->expr.operation == LO::kScan && out->expr.table.empty() &&
+      src.relations.size() == 1) {
+    out->expr.table = src.relations[0];
+  }
+  if (out->expr.sample_size) {
+    out->expr.sample_size = RewriteExprRels(out->expr.sample_size, rel_map);
+  }
+  if (out->expr.sample_seed && *out->expr.sample_seed) {
+    out->expr.sample_seed = RewriteExprRels(*out->expr.sample_seed, rel_map);
+  }
+  for (Col& cc : out->expr.correlated_columns) {
+    if (const auto it = rel_map.find(cc.schema); it != rel_map.end()) {
+      cc.schema = it->second;
+    }
+  }
   if (out->expr.output_schema.ColumnCount() > 0) {
     std::vector<Column> cols;
     cols.reserve(out->expr.output_schema.ColumnCount());
@@ -3516,6 +3531,18 @@ bool DecorrelateApplyNode(NodePtr& node, const cascades::Memo* context_memo,
 size_t DecorrelateTree(NodePtr& root, const cascades::Memo* context_memo,
                        const DecorrelateOptions& options) {
   return DecorrelateTreeTopDown(root, context_memo, options, 0);
+}
+
+Expression RewriteExprRelsInTree(
+    const Expression& expr,
+    const std::unordered_map<std::string, std::string>& rel_map) {
+  return RewriteExprRels(expr, rel_map);
+}
+
+std::unique_ptr<LogicalNode> CloneRenamedLogicalNode(
+    const LogicalNode& src,
+    const std::unordered_map<std::string, std::string>& rel_map) {
+  return CloneRenamedNode(src, rel_map);
 }
 
 }  // namespace tinylamb::normalize

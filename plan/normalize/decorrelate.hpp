@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <memory>
+#include <string>
+#include <unordered_map>
 
 #include "expression/expression.hpp"
 #include "plan/normalize/logical_tree.hpp"
@@ -60,6 +62,17 @@ struct DecorrelateOptions {
     std::unique_ptr<LogicalNode>& root,
     const cascades::Memo* context_memo = nullptr,
     const DecorrelateOptions& options = {});
+
+// Rewrites column schema qualifiers matching `rel_map` inside `expr`.
+[[nodiscard]] Expression RewriteExprRelsInTree(
+    const Expression& expr,
+    const std::unordered_map<std::string, std::string>& rel_map);
+
+// Deep-clones `src` while renaming relation aliases per `rel_map` and keeping
+// `expr.table` pointing at the original physical/context table key.
+[[nodiscard]] std::unique_ptr<LogicalNode> CloneRenamedLogicalNode(
+    const LogicalNode& src,
+    const std::unordered_map<std::string, std::string>& rel_map);
 
 }  // namespace tinylamb::normalize
 

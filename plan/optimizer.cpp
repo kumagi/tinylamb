@@ -5714,7 +5714,8 @@ void SyncLogicalCteRegistry(  // NOLINT(misc-no-recursion)
     }
     return;
   }
-  if (op == Op::kCteConsumer && node.relations.size() == 1 &&
+  if (op == Op::kCteConsumer && node.kids.empty() &&
+      node.relations.size() == 1 &&
       node.expr.cte_id != plan_ir::kInvalidCteId) {
     if (const auto* meta = memo.Ctes().Find(node.expr.cte_id);
         meta != nullptr && meta->output_schema.ColumnCount() > 0) {
@@ -5739,11 +5740,16 @@ void RefreshPrunedCteMetadata(normalize::LogicalNode& root,
                               cascades::Memo& memo,
                               std::unordered_map<Str, Schema>* schemas) {
   std::unordered_set<plan_ir::CteId> pruned_ids;
+  bool any_pruned_specialized_consumer = false;
   auto collect = [&](auto& self, const normalize::LogicalNode& n) -> void {
     if (n.expr.operation == Op::kCteAnchor &&
         (n.rbo_flags & normalize::kRboCteColPruned) != 0 &&
         n.expr.cte_id != plan_ir::kInvalidCteId) {
       pruned_ids.insert(n.expr.cte_id);
+    }
+    if (n.expr.operation == Op::kCteConsumer &&
+        (n.rbo_flags & normalize::kRboCteColPruned) != 0 && !n.kids.empty()) {
+      any_pruned_specialized_consumer = true;
     }
     for (const auto& kid : n.kids) {
       if (kid != nullptr) {
@@ -5752,7 +5758,7 @@ void RefreshPrunedCteMetadata(normalize::LogicalNode& root,
     }
   };
   collect(collect, root);
-  if (pruned_ids.empty()) {
+  if (pruned_ids.empty() && !any_pruned_specialized_consumer) {
     return;
   }
   for (const plan_ir::CteId cid : pruned_ids) {
@@ -5762,8 +5768,11 @@ void RefreshPrunedCteMetadata(normalize::LogicalNode& root,
     }
   }
   auto clear_consumers = [&](auto& self, normalize::LogicalNode& n) -> void {
+    const bool pruned_specialized =
+        n.expr.operation == Op::kCteConsumer &&
+        (n.rbo_flags & normalize::kRboCteColPruned) != 0 && !n.kids.empty();
     if (n.expr.operation == Op::kCteConsumer &&
-        pruned_ids.contains(n.expr.cte_id)) {
+        (pruned_ids.contains(n.expr.cte_id) || pruned_specialized)) {
       n.expr.output_schema = Schema{};
       if (n.relations.size() == 1) {
         schemas->erase(n.relations[0]);
@@ -5776,7 +5785,9 @@ void RefreshPrunedCteMetadata(normalize::LogicalNode& root,
     }
   };
   clear_consumers(clear_consumers, root);
-  SyncLogicalCteRegistry(root, memo, schemas, /*overwrite_consumers=*/true);
+  if (!pruned_ids.empty()) {
+    SyncLogicalCteRegistry(root, memo, schemas, /*overwrite_consumers=*/true);
+  }
   BackfillLeafOutputSchemas(&root, *schemas);
   memo.SetTableSchemas(*schemas);
 }

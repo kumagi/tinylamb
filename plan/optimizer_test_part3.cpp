@@ -9026,4 +9026,440 @@ TEST_F(OptimizerTest, PushFilterThroughInnerJoinOverOuterJoinDemotesAndPushes) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST_F(OptimizerTest, SpecializeUnionAllCteAndPrunePkDeterminedGroupKeys) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tc,
+        rs_->CreateTable(
+            setup,
+            Schema("su_cust", {Column("c_id", ValueType::kVarChar,
+                                      Constraint(Constraint::kPrimaryKey)),
+                               Column("c_first", ValueType::kVarChar),
+                               Column("c_last", ValueType::kVarChar)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, t1,
+        rs_->CreateTable(setup,
+                         Schema("su_s1", {Column("c_id", ValueType::kVarChar),
+                                          Column("yr", ValueType::kInt64),
+                                          Column("amt", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, t2,
+        rs_->CreateTable(setup,
+                         Schema("su_s2", {Column("c_id", ValueType::kVarChar),
+                                          Column("yr", ValueType::kInt64),
+                                          Column("amt", ValueType::kInt64)})));
+    ASSERT_SUCCESS(
+        tc.Insert(setup.txn_, Row({Value("c1"), Value("Ada"), Value("L")}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        tc.Insert(setup.txn_, Row({Value("c2"), Value("Grace"), Value("H")}))
+            .GetStatus());
+    for (int64_t yr : {int64_t{2001}, int64_t{2002}}) {
+      ASSERT_SUCCESS(
+          t1.Insert(setup.txn_, Row({Value("c1"), Value(yr), Value(10 * yr)}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          t2.Insert(setup.txn_, Row({Value("c1"), Value(yr), Value(20 * yr)}))
+              .GetStatus());
+      ASSERT_SUCCESS(
+          t1.Insert(setup.txn_, Row({Value("c2"), Value(yr), Value(5)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "su_cust"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "su_s1"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "su_s2"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  auto eq = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BinaryOperation::kEquals,
+                               std::move(b));
+  };
+  auto land = [](Expression a, Expression b) {
+    return BinaryExpressionExp(std::move(a), BinaryOperation::kAnd,
+                               std::move(b));
+  };
+  auto make_scan = [](std::string rel) {
+    return normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kScan, .table = rel},
+        {}, {rel});
+  };
+  auto make_branch = [&](const std::string& cust_alias,
+                         const std::string& sales_tbl, const char* tag) {
+    auto j = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = eq(ColumnValueExp(ColumnName(cust_alias, "c_id")),
+                            ColumnValueExp(ColumnName(sales_tbl, "c_id"))),
+            .join_type = 0},
+        {}, {cust_alias, sales_tbl});
+    j->kids.push_back(normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kScan, .table = "su_cust"},
+        {}, {cust_alias}));
+    j->kids.push_back(make_scan(sales_tbl));
+    auto agg = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kAggregation,
+            .target_list = {
+                NamedExpression("c_id",
+                                ColumnValueExp(ColumnName(cust_alias, "c_id"))),
+                NamedExpression("c_first", ColumnValueExp(ColumnName(
+                                               cust_alias, "c_first"))),
+                NamedExpression(
+                    "c_last", ColumnValueExp(ColumnName(cust_alias, "c_last"))),
+                NamedExpression("yr",
+                                ColumnValueExp(ColumnName(sales_tbl, "yr"))),
+                NamedExpression(
+                    "tot", AggregateExpressionExp(
+                               AggregationType::kSum,
+                               ColumnValueExp(ColumnName(sales_tbl, "amt"))))},
+            .grouping_sets = {ColumnValueExp(ColumnName(cust_alias, "c_id")),
+                              ColumnValueExp(ColumnName(cust_alias, "c_first")),
+                              ColumnValueExp(ColumnName(cust_alias, "c_last")),
+                              ColumnValueExp(ColumnName(sales_tbl, "yr"))}},
+        std::move(j));
+    return normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {
+                NamedExpression("customer_id", ColumnValueExp("c_id")),
+                NamedExpression("customer_first_name",
+                                ColumnValueExp("c_first")),
+                NamedExpression("customer_last_name", ColumnValueExp("c_last")),
+                NamedExpression("dyear", ColumnValueExp("yr")),
+                NamedExpression("year_total", ColumnValueExp("tot")),
+                NamedExpression("sale_type", ConstantValueExp(Value(tag)))}},
+        std::move(agg));
+  };
+
+  std::vector<std::unique_ptr<normalize::LogicalNode>> u_kids;
+  u_kids.push_back(make_branch("cust_a", "su_s1", "s"));
+  u_kids.push_back(make_branch("cust_b", "su_s2", "w"));
+  auto uall = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{.operation =
+                                      cascades::LogicalOperator::kUnionAll},
+      std::move(u_kids), {"cust_a", "su_s1", "cust_b", "su_s2"});
+  auto prod = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kCteProducer,
+          .cte_name = "yt",
+          .cte_id = 1},
+      std::move(uall));
+
+  auto make_cons = [&](const std::string& alias, const char* tag, int64_t yr,
+                       bool plus_one) {
+    Expression yr_rhs =
+        plus_one ? BinaryExpressionExp(ConstantValueExp(Value(yr - 1)),
+                                       BinaryOperation::kAdd,
+                                       ConstantValueExp(Value(int64_t{1})))
+                 : ConstantValueExp(Value(yr));
+    auto cn = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kCteConsumer,
+            .cte_name = "yt",
+            .cte_id = 1},
+        {}, {alias});
+    cn->scan_filter =
+        land(eq(ColumnValueExp(ColumnName(alias, "sale_type")),
+                ConstantValueExp(Value(tag))),
+             eq(ColumnValueExp(ColumnName(alias, "dyear")), std::move(yr_rhs)));
+    return cn;
+  };
+
+  auto outer_j = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kJoin,
+          .predicate = eq(ColumnValueExp(ColumnName("s1", "customer_id")),
+                          ColumnValueExp(ColumnName("w2", "customer_id"))),
+          .join_type = 0},
+      {}, {"s1", "w2"});
+  outer_j->kids.push_back(make_cons("s1", "s", 2001, false));
+  outer_j->kids.push_back(make_cons("w2", "w", 2002, true));
+  auto outer_proj = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kProjection,
+          .target_list = {
+              NamedExpression("id",
+                              ColumnValueExp(ColumnName("s1", "customer_id"))),
+              NamedExpression("fn", ColumnValueExp(ColumnName(
+                                        "s1", "customer_first_name"))),
+              NamedExpression("t1",
+                              ColumnValueExp(ColumnName("s1", "year_total"))),
+              NamedExpression("t2",
+                              ColumnValueExp(ColumnName("w2", "year_total")))}},
+      std::move(outer_j));
+
+  std::vector<std::unique_ptr<normalize::LogicalNode>> anc_kids;
+  anc_kids.push_back(std::move(prod));
+  anc_kids.push_back(std::move(outer_proj));
+  auto anchor = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kCteAnchor,
+          .cte_name = "yt",
+          .cte_id = 1},
+      std::move(anc_kids), {"s1", "w2"});
+
+  LogicalQuery lq;
+  lq.tree.root = std::move(anchor);
+  lq.base_tables = {{"su_cust", "su_cust"},
+                    {"cust_a", "su_cust"},
+                    {"cust_b", "su_cust"},
+                    {"su_s1", "su_s1"},
+                    {"su_s2", "su_s2"}};
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                        Optimizer::OptimizeLogical(std::move(lq), ctx));
+  std::ostringstream dump;
+  res.plan->Dump(dump, 0);
+  const std::string s = dump.str();
+  EXPECT_EQ(s.find("SetOperation"), std::string::npos) << s;
+  EXPECT_EQ(s.find("SharedCte"), std::string::npos) << s;
+  EXPECT_NE(s.find("2001"), std::string::npos) << s;
+  EXPECT_NE(s.find("2002"), std::string::npos) << s;
+  EXPECT_EQ(s.find("c_last"), std::string::npos) << s;
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(OptimizerTest, SpecializeUnionAllCteEmptyConsumerHasNoDanglingConsumer) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, t1,
+        rs_->CreateTable(setup,
+                         Schema("sue_t1", {Column("k", ValueType::kInt64)})));
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, t2,
+        rs_->CreateTable(setup,
+                         Schema("sue_t2", {Column("k", ValueType::kInt64)})));
+    ASSERT_SUCCESS(t1.Insert(setup.txn_, Row({Value(int64_t{1})})).GetStatus());
+    ASSERT_SUCCESS(t2.Insert(setup.txn_, Row({Value(int64_t{2})})).GetStatus());
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "sue_t1"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "sue_t2"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  auto make_br = [](const std::string& tbl, const char* tag) {
+    auto sc = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kScan, .table = tbl},
+        {}, {tbl});
+    return normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {
+                NamedExpression("k", ColumnValueExp(ColumnName(tbl, "k"))),
+                NamedExpression("tag", ConstantValueExp(Value(tag)))}},
+        std::move(sc));
+  };
+  std::vector<std::unique_ptr<normalize::LogicalNode>> u_kids;
+  u_kids.push_back(make_br("sue_t1", "a"));
+  u_kids.push_back(make_br("sue_t2", "b"));
+  auto uall = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{.operation =
+                                      cascades::LogicalOperator::kUnionAll},
+      std::move(u_kids), {"sue_t1", "sue_t2"});
+  auto prod = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kCteProducer,
+          .cte_name = "u",
+          .cte_id = 1},
+      std::move(uall));
+
+  Schema cte_sc("u", {Column("k", ValueType::kInt64),
+                      Column("tag", ValueType::kVarChar)});
+  auto make_cons = [&](const std::string& alias, const char* tag) {
+    auto cn = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kCteConsumer,
+            .cte_name = "u",
+            .cte_id = 1,
+            .output_schema = Schema(
+                alias,
+                {Column(ColumnName(alias, "k"), ValueType::kInt64),
+                 Column(ColumnName(alias, "tag"), ValueType::kVarChar)})},
+        {}, {alias});
+    cn->scan_filter = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(alias, "tag")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(tag)));
+    return cn;
+  };
+  auto j1 = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kJoin,
+          .predicate = BinaryExpressionExp(
+              ColumnValueExp(ColumnName("ca", "k")), BinaryOperation::kEquals,
+              ColumnValueExp(ColumnName("cb", "k"))),
+          .join_type = 0},
+      {}, {"ca", "cb"});
+  j1->kids.push_back(make_cons("ca", "a"));
+  j1->kids.push_back(make_cons("cb", "b"));
+  auto j2 = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kJoin,
+          .predicate = BinaryExpressionExp(
+              ColumnValueExp(ColumnName("ca", "k")), BinaryOperation::kEquals,
+              ColumnValueExp(ColumnName("cz", "k"))),
+          .join_type = 0},
+      {}, {"ca", "cb", "cz"});
+  j2->kids.push_back(std::move(j1));
+  j2->kids.push_back(make_cons("cz", "z"));
+  auto top = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kProjection,
+          .target_list = {
+              NamedExpression("k", ColumnValueExp(ColumnName("ca", "k")))}},
+      std::move(j2));
+  std::vector<std::unique_ptr<normalize::LogicalNode>> anc_kids;
+  anc_kids.push_back(std::move(prod));
+  anc_kids.push_back(std::move(top));
+  auto anchor = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kCteAnchor,
+          .cte_name = "u",
+          .cte_id = 1},
+      std::move(anc_kids), {"ca", "cb", "cz"});
+
+  LogicalQuery lq;
+  lq.tree.root = std::move(anchor);
+  lq.ctes.Register(
+      plan_ir::CteMeta{.id = 1, .name = "u", .output_schema = cte_sc});
+  lq.base_tables = {{"sue_t1", "sue_t1"}, {"sue_t2", "sue_t2"}};
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                        Optimizer::OptimizeLogical(std::move(lq), ctx));
+  std::ostringstream dump;
+  res.plan->Dump(dump, 0);
+  const std::string s = dump.str();
+  EXPECT_EQ(s.find("CteConsumer"), std::string::npos) << s;
+  EXPECT_NE(s.find("Empty"), std::string::npos) << s;
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(OptimizerTest, SpecializeUnionAllCteRejectsHardThrowsInMayThrowCte) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, t1,
+        rs_->CreateTable(setup,
+                         Schema("sut_t", {Column("x", ValueType::kInt64)})));
+    ASSERT_SUCCESS(t1.Insert(setup.txn_, Row({Value(int64_t{4})})).GetStatus());
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "sut_t"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  auto check_kept_unspecialized = [&](const Expression& dangerous_expr) {
+    auto make_br = [&](const std::string& alias, const char* tag,
+                       const Expression& val_expr) {
+      auto sc = normalize::MakeLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kScan, .table = "sut_t"},
+          {}, {alias});
+      return normalize::MakeUnaryLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kProjection,
+              .target_list = {
+                  NamedExpression("v", val_expr),
+                  NamedExpression("tag", ConstantValueExp(Value(tag)))}},
+          std::move(sc));
+    };
+    std::vector<std::unique_ptr<normalize::LogicalNode>> u_kids;
+    u_kids.push_back(make_br("b0", "a", dangerous_expr));
+    u_kids.push_back(make_br("b1", "b", ColumnValueExp(ColumnName("b1", "x"))));
+    auto uall = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{.operation =
+                                        cascades::LogicalOperator::kUnionAll},
+        std::move(u_kids), {"b0", "b1"});
+    auto prod = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kCteProducer,
+            .cte_name = "ut",
+            .cte_id = 1},
+        std::move(uall));
+    auto make_cons = [&](const std::string& alias, const char* tag) {
+      auto cn = normalize::MakeLogicalNode(
+          cascades::LogicalExpression{
+              .operation = cascades::LogicalOperator::kCteConsumer,
+              .cte_name = "ut",
+              .cte_id = 1},
+          {}, {alias});
+      cn->scan_filter = BinaryExpressionExp(
+          ColumnValueExp(ColumnName(alias, "tag")), BinaryOperation::kEquals,
+          ConstantValueExp(Value(tag)));
+      return cn;
+    };
+    auto j = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(
+                ColumnValueExp(ColumnName("c0", "v")), BinaryOperation::kEquals,
+                ColumnValueExp(ColumnName("c1", "v"))),
+            .join_type = 0},
+        {}, {"c0", "c1"});
+    j->kids.push_back(make_cons("c0", "a"));
+    j->kids.push_back(make_cons("c1", "b"));
+    auto top = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {
+                NamedExpression("v", ColumnValueExp(ColumnName("c0", "v")))}},
+        std::move(j));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> anc_kids;
+    anc_kids.push_back(std::move(prod));
+    anc_kids.push_back(std::move(top));
+    auto anchor = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kCteAnchor,
+            .cte_name = "ut",
+            .cte_id = 1},
+        std::move(anc_kids), {"c0", "c1"});
+    LogicalQuery lq;
+    lq.tree.root = std::move(anchor);
+    lq.ctes.Register(plan_ir::CteMeta{
+        .id = 1,
+        .name = "ut",
+        .may_throw_must_preserve = true,
+        .output_schema = Schema("ut", {Column("v", ValueType::kInt64),
+                                       Column("tag", ValueType::kVarChar)})});
+    lq.base_tables = {{"sut_t", "sut_t"}, {"b0", "sut_t"}, {"b1", "sut_t"}};
+    TransactionContext ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    std::ostringstream dump;
+    res.plan->Dump(dump, 0);
+    const std::string s = dump.str();
+    EXPECT_NE(s.find("UnionAll"), std::string::npos) << s;
+    ASSERT_SUCCESS(ctx.Abort());
+  };
+
+  check_kept_unspecialized(BinaryExpressionExp(
+      ColumnValueExp(ColumnName("b0", "x")), BinaryOperation::kDivide,
+      ConstantValueExp(Value(int64_t{-1}))));
+
+  auto filtered_sum = std::make_shared<AggregateExpression>(
+      AggregationType::kSum, ColumnValueExp(ColumnName("b0", "x")));
+  filtered_sum->SetWhereFilter(BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                          BinaryOperation::kDivide,
+                          ConstantValueExp(Value(int64_t{0}))),
+      BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1}))));
+  check_kept_unspecialized(filtered_sum);
+}
+
 }  // namespace tinylamb
