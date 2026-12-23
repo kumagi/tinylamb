@@ -898,6 +898,7 @@ TEST(HighProgramTest, DecimalDagRebasesTextAndDecimalBodiesIndependently) {
   const auto kernel = JitInt64Kernels::CompileStage(first->stage.program);
   if (JitInt64Kernels::Available()) {
     ASSERT_TRUE(kernel);
+    ASSERT_TRUE(kernel->WarmStageVariantForTest(/*variant=*/1));
   }
   for (const auto* dag : {&*first, &*next}) {
     const std::array<int64_t, 2> expected =
