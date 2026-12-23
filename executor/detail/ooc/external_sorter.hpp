@@ -176,7 +176,7 @@ class ExternalSorter {
   [[nodiscard]] bool TrySortRowsPackedTwoKey(
       const std::vector<Row>& rows, std::vector<uint32_t>* order_out) const;
   void BuildSortedOrder(const std::vector<Row>& rows,
-                        std::vector<uint32_t>* order_out) const;
+                        std::vector<uint32_t>* order_out);
 
   [[nodiscard]] Status FlushCurrentRun();
   [[nodiscard]] int CompareKeyCells(const MergeStream& lhs,

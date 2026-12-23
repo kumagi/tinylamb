@@ -664,7 +664,7 @@ bool ExternalSorter::TrySortRowsPackedTwoKey(
 }
 
 void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
-                                      std::vector<uint32_t>* order_out) const {
+                                      std::vector<uint32_t>* order_out) {
   const size_t n = rows.size();
   const size_t keep_n =
       options_.limit.has_value() ? std::min(n, *options_.limit) : n;
@@ -796,130 +796,194 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
       const SortKeyLayout layout = SortKeyLayout::Build(jit_keys);
       if (radix_ok && layout.Valid() && layout.key_width > 0) {
         const size_t nwords = (n + 63U) / 64U;
-        struct KeyColBuf {
-          std::vector<int64_t> i64;
-          std::vector<double> f64;
-          std::vector<TimestampValue> ts;
-          std::vector<IntervalValue> iv;
-          std::vector<StringSlice> sl;
-          std::vector<uint64_t> nulls;
+        size_t scratch_bytes = 0;
+        bool size_ok = true;
+        auto add_bytes = [&](size_t count, size_t elem) noexcept {
+          if (!size_ok || elem == 0) return;
+          if (count > std::numeric_limits<size_t>::max() / elem) {
+            size_ok = false;
+            return;
+          }
+          const size_t b = count * elem;
+          if (b > std::numeric_limits<size_t>::max() - scratch_bytes) {
+            size_ok = false;
+            return;
+          }
+          scratch_bytes += b;
         };
-        std::vector<KeyColBuf> bufs(rk);
-        std::array<const void*, kMaxSortStageKeys> col_vals{};
-        std::array<const uint64_t*, kMaxSortStageKeys> col_nulls{};
-        for (size_t k = 0; k < rk; ++k) {
-          const size_t col = options_.keys[k].column_index;
-          KeyColBuf& b = bufs[k];
-          if (any_null[k]) {
-            b.nulls.assign(nwords, 0);
-            col_nulls[k] = b.nulls.data();
-          }
+        for (size_t k = 0; k < rk && size_ok; ++k) {
+          if (any_null[k]) add_bytes(nwords, sizeof(uint64_t));
           const JitSortKeyKind kind = jit_keys[k].kind;
-          if (kind == JitSortKeyKind::kNull) {
-            col_vals[k] = nullptr;
-            continue;
-          }
           if (kind == JitSortKeyKind::kInt64 ||
               kind == JitSortKeyKind::kUint64 ||
               kind == JitSortKeyKind::kDate || kind == JitSortKeyKind::kTime) {
-            b.i64.resize(n, 0);
-            for (size_t i = 0; i < n; ++i) {
-              if (col >= rows[i].Count() || rows[i][col].IsNull()) {
-                b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
-              } else {
-                b.i64[i] = rows[i][col].value.int_value;
-              }
-            }
-            col_vals[k] = b.i64.data();
+            add_bytes(n, sizeof(int64_t));
           } else if (kind == JitSortKeyKind::kDouble) {
-            b.f64.resize(n, 0.0);
-            for (size_t i = 0; i < n; ++i) {
-              if (col >= rows[i].Count() || rows[i][col].IsNull()) {
-                b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
-              } else {
-                b.f64[i] = rows[i][col].value.double_value;
-              }
-            }
-            col_vals[k] = b.f64.data();
+            add_bytes(n, sizeof(double));
           } else if (kind == JitSortKeyKind::kTimestamp ||
                      kind == JitSortKeyKind::kDatetime) {
-            b.ts.resize(n);
-            for (size_t i = 0; i < n; ++i) {
-              if (col >= rows[i].Count() || rows[i][col].IsNull()) {
-                b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
-              } else {
-                b.ts[i] = rows[i][col].value.timestamp_value;
-              }
-            }
-            col_vals[k] = b.ts.data();
+            add_bytes(n, sizeof(TimestampValue));
           } else if (kind == JitSortKeyKind::kInterval) {
-            b.iv.resize(n);
-            for (size_t i = 0; i < n; ++i) {
-              if (col >= rows[i].Count() || rows[i][col].IsNull()) {
-                b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
-              } else {
-                b.iv[i] = rows[i][col].AsInterval();
-              }
-            }
-            col_vals[k] = b.iv.data();
+            add_bytes(n, sizeof(IntervalValue));
           } else if (kind == JitSortKeyKind::kVarChar) {
-            b.sl.resize(n);
-            for (size_t i = 0; i < n; ++i) {
-              if (col >= rows[i].Count() || rows[i][col].IsNull()) {
-                b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
-              } else {
-                const std::string_view s = rows[i][col].value.varchar_value;
-                b.sl[i] = s.size() <= StringSlice::kInlineLimit
-                              ? StringSlice::MakeInline(s)
-                              : StringSlice::MakePointer(
-                                    s.data(), static_cast<uint32_t>(s.size()));
-              }
-            }
-            col_vals[k] = b.sl.data();
+            add_bytes(n, sizeof(StringSlice));
           }
         }
-        std::vector<uint8_t> norm(n * layout.key_width, 0);
-        std::vector<uint8_t> diff_mask(layout.key_width, 0);
-        const SortColumnArgs args{
-            .col_vals = col_vals.data(),
-            .col_nulls = col_nulls.data(),
-            .count = n,
-            .out_keys = norm.data(),
-            .out_diff_mask = diff_mask.data(),
-        };
-        if (EncodeSortKeysColumnsTierC0(jit_keys, args)) {
-          ooc::RadixSortRowIndices(norm.data(), n, layout.key_width, order_out,
-                                   diff_mask.data());
-          if (has_varchar && need_str_tiebreak) {
-            size_t run_start = 0;
-            while (run_start < n) {
-              size_t run_end = run_start + 1;
-              const uint8_t* base_k =
-                  norm.data() + static_cast<size_t>((*order_out)[run_start]) *
-                                    layout.key_width;
-              while (run_end < n &&
-                     std::memcmp(base_k,
-                                 norm.data() + static_cast<size_t>(
-                                                   (*order_out)[run_end]) *
-                                                   layout.key_width,
-                                 layout.key_width) == 0) {
-                ++run_end;
+        add_bytes(n, layout.key_width);
+        add_bytes(layout.key_width, sizeof(uint8_t));
+        add_bytes(n, 2 * sizeof(uint32_t));
+        const size_t budget = EffectiveBudgetBytes();
+        const bool within_budget =
+            size_ok && (budget == 0 || (run_bytes_ <= budget &&
+                                        scratch_bytes <= budget - run_bytes_));
+        std::optional<QueryMemoryGrant::LocalBatchCache> scratch_charge;
+        bool grant_ok = within_budget;
+        if (grant_ok && options_.grant != nullptr && scratch_bytes > 0) {
+          scratch_charge.emplace(options_.grant, 0);
+          grant_ok = scratch_charge->Reserve(scratch_bytes);
+        }
+        if (grant_ok) {
+          struct KeyColBuf {
+            std::vector<int64_t> i64;
+            std::vector<double> f64;
+            std::vector<TimestampValue> ts;
+            std::vector<IntervalValue> iv;
+            std::vector<StringSlice> sl;
+            std::vector<uint64_t> nulls;
+          };
+          std::vector<KeyColBuf> bufs;
+          std::array<const void*, kMaxSortStageKeys> col_vals{};
+          std::array<const uint64_t*, kMaxSortStageKeys> col_nulls{};
+          std::vector<uint8_t> norm;
+          std::vector<uint8_t> diff_mask;
+          const Status alloc_st = RunAllocSafe(
+              [&]() -> Status {
+                bufs.resize(rk);
+                for (size_t k = 0; k < rk; ++k) {
+                  const size_t col = options_.keys[k].column_index;
+                  KeyColBuf& b = bufs[k];
+                  if (any_null[k]) {
+                    b.nulls.assign(nwords, 0);
+                    col_nulls[k] = b.nulls.data();
+                  }
+                  const JitSortKeyKind kind = jit_keys[k].kind;
+                  if (kind == JitSortKeyKind::kNull) {
+                    col_vals[k] = nullptr;
+                    continue;
+                  }
+                  if (kind == JitSortKeyKind::kInt64 ||
+                      kind == JitSortKeyKind::kUint64 ||
+                      kind == JitSortKeyKind::kDate ||
+                      kind == JitSortKeyKind::kTime) {
+                    b.i64.resize(n, 0);
+                    for (size_t i = 0; i < n; ++i) {
+                      if (col >= rows[i].Count() || rows[i][col].IsNull()) {
+                        b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+                      } else {
+                        b.i64[i] = rows[i][col].value.int_value;
+                      }
+                    }
+                    col_vals[k] = b.i64.data();
+                  } else if (kind == JitSortKeyKind::kDouble) {
+                    b.f64.resize(n, 0.0);
+                    for (size_t i = 0; i < n; ++i) {
+                      if (col >= rows[i].Count() || rows[i][col].IsNull()) {
+                        b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+                      } else {
+                        b.f64[i] = rows[i][col].value.double_value;
+                      }
+                    }
+                    col_vals[k] = b.f64.data();
+                  } else if (kind == JitSortKeyKind::kTimestamp ||
+                             kind == JitSortKeyKind::kDatetime) {
+                    b.ts.resize(n);
+                    for (size_t i = 0; i < n; ++i) {
+                      if (col >= rows[i].Count() || rows[i][col].IsNull()) {
+                        b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+                      } else {
+                        b.ts[i] = rows[i][col].value.timestamp_value;
+                      }
+                    }
+                    col_vals[k] = b.ts.data();
+                  } else if (kind == JitSortKeyKind::kInterval) {
+                    b.iv.resize(n);
+                    for (size_t i = 0; i < n; ++i) {
+                      if (col >= rows[i].Count() || rows[i][col].IsNull()) {
+                        b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+                      } else {
+                        b.iv[i] = rows[i][col].AsInterval();
+                      }
+                    }
+                    col_vals[k] = b.iv.data();
+                  } else if (kind == JitSortKeyKind::kVarChar) {
+                    b.sl.resize(n);
+                    for (size_t i = 0; i < n; ++i) {
+                      if (col >= rows[i].Count() || rows[i][col].IsNull()) {
+                        b.nulls[i >> 6U] |= (uint64_t{1} << (i & 63U));
+                      } else {
+                        const std::string_view s =
+                            rows[i][col].value.varchar_value;
+                        b.sl[i] = s.size() <= StringSlice::kInlineLimit
+                                      ? StringSlice::MakeInline(s)
+                                      : StringSlice::MakePointer(
+                                            s.data(),
+                                            static_cast<uint32_t>(s.size()));
+                      }
+                    }
+                    col_vals[k] = b.sl.data();
+                  }
+                }
+                norm.assign(n * layout.key_width, 0);
+                diff_mask.assign(layout.key_width, 0);
+                return Status::kSuccess;
+              },
+              "external sorter K15 scratch allocation failed",
+              StatusCode::kMemoryLimitExceeded);
+          if (alloc_st.ok()) {
+            const SortColumnArgs args{
+                .col_vals = col_vals.data(),
+                .col_nulls = col_nulls.data(),
+                .count = n,
+                .out_keys = norm.data(),
+                .out_diff_mask = diff_mask.data(),
+            };
+            if (EncodeSortKeysColumnsTierC0(jit_keys, args)) {
+              ooc::RadixSortRowIndices(norm.data(), n, layout.key_width,
+                                       order_out, diff_mask.data());
+              if (has_varchar && need_str_tiebreak) {
+                size_t run_start = 0;
+                while (run_start < n) {
+                  size_t run_end = run_start + 1;
+                  const uint8_t* base_k =
+                      norm.data() +
+                      static_cast<size_t>((*order_out)[run_start]) *
+                          layout.key_width;
+                  while (run_end < n &&
+                         std::memcmp(base_k,
+                                     norm.data() + static_cast<size_t>(
+                                                       (*order_out)[run_end]) *
+                                                       layout.key_width,
+                                     layout.key_width) == 0) {
+                    ++run_end;
+                  }
+                  if (run_end - run_start > 1) {
+                    std::stable_sort(order_out->begin() +
+                                         static_cast<std::ptrdiff_t>(run_start),
+                                     order_out->begin() +
+                                         static_cast<std::ptrdiff_t>(run_end),
+                                     [&](uint32_t a, uint32_t b) {
+                                       return CompareRows(rows[a], rows[b]) < 0;
+                                     });
+                  }
+                  run_start = run_end;
+                }
               }
-              if (run_end - run_start > 1) {
-                std::stable_sort(
-                    order_out->begin() + static_cast<std::ptrdiff_t>(run_start),
-                    order_out->begin() + static_cast<std::ptrdiff_t>(run_end),
-                    [&](uint32_t a, uint32_t b) {
-                      return CompareRows(rows[a], rows[b]) < 0;
-                    });
+              if (keep_n < n) {
+                order_out->resize(keep_n);
               }
-              run_start = run_end;
+              return;
             }
           }
-          if (keep_n < n) {
-            order_out->resize(keep_n);
-          }
-          return;
         }
       }
     }
