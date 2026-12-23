@@ -247,6 +247,8 @@ struct TileForBpMeta {
   uint32_t packed_bytes{0};
   uint8_t bit_width{0};   // 0..64 (0 => constant `base`, data may be nullptr).
   bool msb_first{false};  // false = LE; true = legacy MSB-first.
+  bool fastlanes{false};  // VLDB'25 1024-value transposed LE (128 * bw bytes).
+  uint64_t stride{1};     // Non-zero FOR stride: val = base + delta * stride.
 };
 
 struct TileRowRefMeta {

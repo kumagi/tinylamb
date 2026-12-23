@@ -19,7 +19,9 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/endian.hpp"
 #include "expression/data_chunk.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "type/schema.hpp"
 
 #if defined(__has_feature)
@@ -1147,38 +1149,53 @@ int64_t TileColumnView::ForBpValueAt(uint32_t phys_row) const noexcept {
   if (bw == 0) {
     return NarrowForBpValue(static_cast<uint64_t>(meta.for_bp.base), phys_type);
   }
-  const uint64_t bit_pos =
-      (static_cast<uint64_t>(meta.for_bp.first_row) + phys_row) * bw;
   const auto* bytes = static_cast<const uint8_t*>(data);
-  size_t bi = static_cast<size_t>(bit_pos >> 3U);
-  auto bo = static_cast<uint32_t>(bit_pos & 7U);
-  uint32_t remaining = bw;
   uint64_t delta = 0;
-  if (meta.for_bp.msb_first) {
-    while (remaining > 0) {
-      const uint32_t take = std::min<uint32_t>(remaining, 8U - bo);
-      const uint32_t shift = 8U - bo - take;
-      const auto mask = static_cast<uint8_t>((uint32_t{1} << take) - 1U);
-      const uint64_t chunk = (bytes[bi] >> shift) & mask;
-      delta = (delta << take) | chunk;
-      remaining -= take;
-      ++bi;
-      bo = 0;
+  if (meta.for_bp.fastlanes) {
+    const uint32_t local_idx = meta.for_bp.first_row + phys_row;
+    assert(local_idx < fastlanes::kTileSize);
+    if (bw == 64U) {
+      uint64_t raw = 0;
+      std::memcpy(&raw, bytes + (static_cast<size_t>(local_idx) * 8U),
+                  sizeof(raw));
+      delta = le64toh(raw);
+    } else {
+      delta = fastlanes::UnpackOneFromTile1024(bytes, bw, local_idx);
     }
   } else {
-    uint32_t dst_shift = 0;
-    while (remaining > 0) {
-      const uint32_t take = std::min<uint32_t>(remaining, 8U - bo);
-      const auto mask = static_cast<uint8_t>((uint32_t{1} << take) - 1U);
-      const uint64_t chunk = (bytes[bi] >> bo) & mask;
-      delta |= chunk << dst_shift;
-      dst_shift += take;
-      remaining -= take;
-      ++bi;
-      bo = 0;
+    const uint64_t bit_pos =
+        (static_cast<uint64_t>(meta.for_bp.first_row) + phys_row) * bw;
+    size_t bi = static_cast<size_t>(bit_pos >> 3U);
+    auto bo = static_cast<uint32_t>(bit_pos & 7U);
+    uint32_t remaining = bw;
+    if (meta.for_bp.msb_first) {
+      while (remaining > 0) {
+        const uint32_t take = std::min<uint32_t>(remaining, 8U - bo);
+        const uint32_t shift = 8U - bo - take;
+        const auto mask = static_cast<uint8_t>((uint32_t{1} << take) - 1U);
+        const uint64_t chunk = (bytes[bi] >> shift) & mask;
+        delta = (delta << take) | chunk;
+        remaining -= take;
+        ++bi;
+        bo = 0;
+      }
+    } else {
+      uint32_t dst_shift = 0;
+      while (remaining > 0) {
+        const uint32_t take = std::min<uint32_t>(remaining, 8U - bo);
+        const auto mask = static_cast<uint8_t>((uint32_t{1} << take) - 1U);
+        const uint64_t chunk = (bytes[bi] >> bo) & mask;
+        delta |= chunk << dst_shift;
+        dst_shift += take;
+        remaining -= take;
+        ++bi;
+        bo = 0;
+      }
     }
   }
-  return NarrowForBpValue(static_cast<uint64_t>(meta.for_bp.base) + delta,
+  const uint64_t stride = meta.for_bp.stride;
+  const uint64_t scaled = (stride == 1ULL) ? delta : (delta * stride);
+  return NarrowForBpValue(static_cast<uint64_t>(meta.for_bp.base) + scaled,
                           phys_type);
 }
 
@@ -1324,7 +1341,13 @@ bool TileColumnView::Valid() const noexcept {
 
     case TileEncoding::kForBp: {
       if (!IsForBpPhysType(phys_type.kind) ||
-          meta.for_bp.bit_width > phys_type.ElementBytes() * 8U) {
+          meta.for_bp.bit_width > phys_type.ElementBytes() * 8U ||
+          meta.for_bp.stride == 0ULL) {
+        return false;
+      }
+      if (meta.for_bp.fastlanes &&
+          (meta.for_bp.msb_first || meta.for_bp.bit_width == 0 ||
+           meta.for_bp.first_row > fastlanes::kTileSize)) {
         return false;
       }
       if (meta.for_bp.bit_width == 0 || phys_rows == 0) {
@@ -1332,6 +1355,15 @@ bool TileColumnView::Valid() const noexcept {
       }
       if (data == nullptr) {
         return false;
+      }
+      if (meta.for_bp.fastlanes) {
+        const uint64_t end_row =
+            static_cast<uint64_t>(meta.for_bp.first_row) + phys_rows;
+        if (end_row > fastlanes::kTileSize) {
+          return false;
+        }
+        return fastlanes::TileByteSize(meta.for_bp.bit_width) <=
+               meta.for_bp.packed_bytes;
       }
       // `end_row < 2^33`, `bit_width <= 64`, so `end_row * bit_width < 2^39`.
       const uint64_t end_row =

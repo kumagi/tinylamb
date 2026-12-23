@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/platform/endian.hpp"
 #include "common/query_grant.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -34,6 +35,7 @@
 #include "expression/stage_opt.hpp"
 #include "expression/stage_program.hpp"
 #include "expression/tile_view.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "type/collation.hpp"
 #include "type/date.hpp"
 #include "type/numeric.hpp"
@@ -2458,6 +2460,111 @@ TEST(TierC0Test, ClusteredFilterMaskReprBranchAndLoadStrategies) {
                            esel.data(), nullptr, {}, nullptr, 0, &err_row),
             UINT64_MAX);
   EXPECT_EQ(err_row, 5U);
+}
+
+TEST(TierC0Test, FastLanesForBpTileFilterAndProjection) {
+  auto pack_fl = [](std::span<const uint64_t, fastlanes::kTileSize> deltas,
+                    uint8_t bw) -> std::vector<uint8_t> {
+    std::vector<uint8_t> buf(fastlanes::TileByteSize(bw), 0);
+    if (bw == 64U) {
+      for (size_t i = 0; i < fastlanes::kTileSize; ++i) {
+        const uint64_t le = htole64(deltas[i]);
+        std::memcpy(buf.data() + (i * 8U), &le, sizeof(le));
+      }
+    } else {
+      fastlanes::PackTile1024U64(deltas.data(), bw, buf.data());
+    }
+    return buf;
+  };
+
+  std::array<uint64_t, fastlanes::kTileSize> d10{}, d64{};
+  for (size_t i = 0; i < fastlanes::kTileSize; ++i) {
+    d10[i] = (i * 11U + 3U) & 1023U;
+    d64[i] = (i % 2U == 0U) ? (uint64_t{i} * 1000000007ULL)
+                            : (UINT64_MAX - uint64_t{i});
+  }
+  const auto buf10 = pack_fl(d10, 10);
+  const auto buf64 = pack_fl(d64, 64);
+  constexpr uint32_t kFirst = 5;
+  constexpr uint32_t kRows = 48;
+  uint64_t null_bm = (uint64_t{1} << 2) | (uint64_t{1} << 17);
+
+  TileColumnView c0;
+  c0.data = buf10.data();
+  c0.null_bm = &null_bm;
+  c0.phys_rows = kRows;
+  c0.null_count = 2;
+  c0.logical_type = VT::kInt64;
+  c0.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+  c0.encoding = TileEncoding::kForBp;
+  c0.meta.for_bp = TileForBpMeta{
+      .base = 100,
+      .first_row = kFirst,
+      .packed_bytes = static_cast<uint32_t>(buf10.size()),
+      .bit_width = 10,
+      .fastlanes = true,
+      .stride = 3,
+  };
+
+  TileColumnView c1;
+  c1.data = buf64.data();
+  c1.phys_rows = kRows;
+  c1.logical_type = VT::kInt64;
+  c1.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+  c1.encoding = TileEncoding::kForBp;
+  c1.meta.for_bp = TileForBpMeta{
+      .base = 0,
+      .first_row = kFirst,
+      .packed_bytes = static_cast<uint32_t>(buf64.size()),
+      .bit_width = 64,
+      .fastlanes = true,
+  };
+
+  TileView tile;
+  tile.SetColumns(kRows, {c0, c1});
+  ASSERT_TRUE(tile.Valid());
+
+  const LambScalar flt({{Kind::kInput, 0},
+                        {Kind::kImm, 0},
+                        {Kind::kBinary, 0, 1, BO::kGreaterThan}},
+                       {}, {}, {}, {1500});
+  const LambScalar proj0(
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, BO::kAdd}}, {},
+      {}, {}, {7});
+  const LambScalar proj1({{Kind::kInput, 0}});
+  const LambScalar* progs[] = {&proj0, &proj1};
+  const size_t flt_cols[] = {0};
+  const size_t proj0_cols[] = {0};
+  const size_t proj1_cols[] = {1};
+  const TierC0FrameBinding frames[] = {
+      {flt_cols, nullptr},
+      {proj0_cols, nullptr},
+      {proj1_cols, nullptr},
+  };
+  const StageProgram stage = StageProgram::Build(&flt, progs);
+  ASSERT_TRUE(stage.ValidFor(&flt, progs));
+
+  TileArena out_arena;
+  TierC0Result res;
+  const Status st =
+      ExecuteStageTierC0(stage, &flt, progs, tile, frames, out_arena, &res);
+
+  ASSERT_TRUE(st.ok());
+  ExpectL22Tile(res.tile);
+  ASSERT_EQ(res.tile.ColumnCount(), 2U);
+  std::vector<std::pair<int64_t, int64_t>> want;
+  for (uint32_t r = 0; r < kRows; ++r) {
+    if (r == 2U || r == 17U) continue;
+    const int64_t v0 = 100 + static_cast<int64_t>(d10[kFirst + r] * 3ULL);
+    const auto v1 = static_cast<int64_t>(d64[kFirst + r]);
+    if (v0 > 1500) want.emplace_back(v0 + 7, v1);
+  }
+  ASSERT_EQ(res.selected_count, want.size());
+  ASSERT_EQ(res.tile.Size(), want.size());
+  for (size_t i = 0; i < want.size(); ++i) {
+    EXPECT_EQ(res.tile.ValueAt(0, i).AsInt64(), want[i].first);
+    EXPECT_EQ(res.tile.ValueAt(1, i).AsInt64(), want[i].second);
+  }
 }
 
 }  // namespace

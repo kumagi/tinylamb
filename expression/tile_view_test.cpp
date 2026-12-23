@@ -18,8 +18,10 @@
 
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
+#include "common/platform/endian.hpp"
 #include "common/query_grant.hpp"
 #include "expression/data_chunk.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "type/collation.hpp"
 #include "type/column.hpp"
 #include "type/schema.hpp"
@@ -1190,6 +1192,103 @@ TEST(TileViewTest, DictNullCodesNormalizedToZero) {
       EXPECT_EQ(acol.DictCodeAt(r), 0U);
     }
   }
+}
+
+TEST(TileViewTest, ForBpFastLanesAndStride) {
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted, 65536);
+  auto pack_fl = [](std::span<const uint64_t, fastlanes::kTileSize> deltas,
+                    uint8_t bw) -> std::vector<uint8_t> {
+    std::vector<uint8_t> buf(fastlanes::TileByteSize(bw), 0);
+    if (bw == 64U) {
+      for (size_t i = 0; i < fastlanes::kTileSize; ++i) {
+        const uint64_t le = htole64(deltas[i]);
+        std::memcpy(buf.data() + (i * 8U), &le, sizeof(le));
+      }
+    } else {
+      fastlanes::PackTile1024U64(deltas.data(), bw, buf.data());
+    }
+    return buf;
+  };
+
+  for (const uint8_t bw :
+       {uint8_t{1}, uint8_t{5}, uint8_t{8}, uint8_t{12}, uint8_t{31},
+        uint8_t{32}, uint8_t{33}, uint8_t{40}, uint8_t{63}, uint8_t{64}}) {
+    const uint64_t mask =
+        bw == 64U ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1ULL);
+    std::array<uint64_t, fastlanes::kTileSize> deltas{};
+    for (size_t i = 0; i < fastlanes::kTileSize; ++i) {
+      deltas[i] = ((uint64_t{i} * 0x9e3779b97f4a7c15ULL) ^ (i << 3)) & mask;
+    }
+    const auto buf = pack_fl(deltas, bw);
+    const uint64_t stride = (bw <= 12U) ? 7ULL : 1ULL;
+    const int64_t base = (bw == 64U) ? INT64_MIN : -250;
+    const uint32_t first = 37;
+    const uint32_t rows = 64;
+
+    TileColumnView col;
+    col.data = buf.data();
+    col.phys_rows = rows;
+    col.logical_type = ValueType::kInt64;
+    col.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+    col.encoding = TileEncoding::kForBp;
+    col.meta.for_bp = TileForBpMeta{
+        .base = base,
+        .first_row = first,
+        .packed_bytes = static_cast<uint32_t>(buf.size()),
+        .bit_width = bw,
+        .fastlanes = true,
+        .stride = stride,
+    };
+
+    ASSERT_TRUE(col.Valid()) << "bw=" << int(bw);
+    for (uint32_t r = 0; r < rows; ++r) {
+      const auto want = static_cast<int64_t>(static_cast<uint64_t>(base) +
+                                             (deltas[first + r] * stride));
+      EXPECT_EQ(col.ForBpValueAt(r), want) << "bw=" << int(bw) << " r=" << r;
+    }
+
+    if (bw == 12U) {
+      ASSIGN_OR_ASSERT_FAIL(TileColumnView, flat,
+                            TileView::FlattenColumn(col, nullptr, rows, arena));
+      ASSERT_TRUE(flat.Valid());
+      EXPECT_EQ(flat.encoding, TileEncoding::kFlat);
+      for (uint32_t r = 0; r < rows; ++r) {
+        const auto want = static_cast<int64_t>(static_cast<uint64_t>(base) +
+                                               (deltas[first + r] * stride));
+        EXPECT_EQ(flat.ValueAtPhysical(r).AsInt64(), want);
+      }
+    }
+  }
+
+  // Validation rejections for FastLanes / stride invariants.
+  std::vector<uint8_t> tile8(fastlanes::TileByteSize(8), 0);
+  TileColumnView bad;
+  bad.data = tile8.data();
+  bad.phys_rows = 16;
+  bad.logical_type = ValueType::kInt64;
+  bad.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+  bad.encoding = TileEncoding::kForBp;
+  bad.meta.for_bp = TileForBpMeta{
+      .packed_bytes = static_cast<uint32_t>(tile8.size()),
+      .bit_width = 8,
+      .fastlanes = true,
+  };
+  ASSERT_TRUE(bad.Valid());
+
+  auto check_bad = [&](auto mutate) {
+    TileColumnView c = bad;
+    mutate(c);
+    EXPECT_FALSE(c.Valid());
+  };
+  check_bad([](TileColumnView& c) { c.meta.for_bp.msb_first = true; });
+  check_bad([](TileColumnView& c) { c.meta.for_bp.bit_width = 0; });
+  check_bad([](TileColumnView& c) { c.meta.for_bp.stride = 0; });
+  check_bad([](TileColumnView& c) { c.meta.for_bp.first_row = 1009; });
+  check_bad([](TileColumnView& c) { c.meta.for_bp.packed_bytes -= 1U; });
+  check_bad([](TileColumnView& c) {
+    c.phys_rows = 0;
+    c.meta.for_bp.first_row = 1025;
+  });
 }
 
 }  // namespace
