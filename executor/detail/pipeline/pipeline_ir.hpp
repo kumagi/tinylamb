@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/platform/int128_conversion.hpp"
 #include "common/query_grant.hpp"
 #include "common/runtime_filter.hpp"
 #include "common/spill/spill_store.hpp"
@@ -35,6 +36,7 @@
 #include "executor/detail/r4b_gate.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/jit_batch.hpp"
+#include "expression/stage_opt.hpp"
 #include "expression/tile_view.hpp"
 #include "type/collation.hpp"
 #include "type/schema.hpp"
@@ -452,8 +454,30 @@ class PipelineSource {
   [[nodiscard]] virtual bool HasRuntimeFilterDependency() const noexcept {
     return false;
   }
+  // C5: AllVisible unfiltered column summary across TLCS block metadata or
+  // resident PAX sub-regions (never substitutes integer SUM for DOUBLE/ALP).
+  struct ExactColumnAggSummary {
+    uint64_t row_count{0};
+    uint64_t non_null_count{0};
+    bool has_exact_non_null_count{false};
+    bool has_int_min_max{false};
+    int64_t int_min{0};
+    int64_t int_max{0};
+    bool has_exact_int_sum{false};
+    platform::Int128 int_sum{0};
+    bool has_dbl_min_max{false};
+    double dbl_min{0.0};
+    double dbl_max{0.0};
+  };
+
   [[nodiscard]] virtual std::optional<uint64_t> TryExactUnfilteredRowCount(
       PipelineContext* /*ctx*/) const {
+    return std::nullopt;
+  }
+  [[nodiscard]] virtual std::optional<ExactColumnAggSummary>
+  TryExactUnfilteredColumnSummary(PipelineContext* /*ctx*/,
+                                  slot_t /*output_col*/,
+                                  CodecAggKind /*kind*/) const {
     return std::nullopt;
   }
   [[nodiscard]] virtual std::string Describe() const = 0;
@@ -664,6 +688,12 @@ class PipelineSink {
   TryConsumeExactRowCount(PipelineContext* /*ctx*/, uint64_t /*row_count*/) {
     return std::shared_ptr<PipelineSource>{};
   }
+  [[nodiscard]] virtual StatusOr<std::shared_ptr<PipelineSource>>
+  TryConsumeExactSourceSummary(PipelineContext* /*ctx*/,
+                               const PipelineSource& /*source*/,
+                               uint64_t* /*observed_rows_out*/ = nullptr) {
+    return std::shared_ptr<PipelineSource>{};
+  }
   // Preferred residency is a hint for admission. The coordinator can grant
   // less, and consumers still account and spill against the actual grant.
   [[nodiscard]] virtual size_t PreferredGrantBytes(size_t /*workers*/) const {
@@ -750,6 +780,13 @@ class DeferredPipelineSource final : public PipelineSource {
   [[nodiscard]] std::optional<uint64_t> TryExactUnfilteredRowCount(
       PipelineContext* ctx) const override {
     return bound_ ? bound_->TryExactUnfilteredRowCount(ctx) : std::nullopt;
+  }
+  [[nodiscard]] std::optional<ExactColumnAggSummary>
+  TryExactUnfilteredColumnSummary(PipelineContext* ctx, slot_t output_col,
+                                  CodecAggKind kind) const override {
+    return bound_
+               ? bound_->TryExactUnfilteredColumnSummary(ctx, output_col, kind)
+               : std::nullopt;
   }
   [[nodiscard]] std::string Describe() const override {
     return bound_ ? bound_->Describe() : label_;

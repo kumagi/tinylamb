@@ -4674,6 +4674,13 @@ struct RunBoundaries {
     auto view = ScanPackedView(column, r0, length);
     if (!view || view->bits || !view->dictionary.empty() || view->fastlanes)
       return false;
+    const CodecDesc desc = BindPaxCodecDesc(
+        view->runs.empty() ? PaxChunk::Scheme::kConst : PaxChunk::Scheme::kRle,
+        column.type, BlockVisibility::kAllVisible, column.is_unsigned,
+        column.has_null);
+    const CodecAggPlan plan = CanPushCodecAggregate(desc, CodecAggKind::kCount,
+                                                    /*pred_holds_all=*/true);
+    if (!plan.weighted_const_or_rle) return false;
     const uint32_t offset = r0 - view->start_row;
     if (offset >= view->row_count) return false;
     length = std::min<size_t>(length, view->row_count - offset);
@@ -5984,6 +5991,285 @@ bool ParallelTableScanSource::TryFilterLSTableBlockSimple(
     }
   }
   return true;
+}
+
+std::optional<PipelineSource::ExactColumnAggSummary>
+ParallelTableScanSource::TryExactUnfilteredColumnSummary(
+    PipelineContext* ctx, slot_t output_col, CodecAggKind kind) const {
+  if (opened_ || row_filter_ != nullptr || HasRuntimeFilters() ||
+      !peek_compares_.empty() || !varchar_peek_compares_.empty() ||
+      !emit_slots_.empty() || table_ == nullptr || ctx == nullptr ||
+      ctx->txn == nullptr || output_col >= output_schema_.ColumnCount()) {
+    return std::nullopt;
+  }
+  const Column& col = output_schema_.GetColumn(output_col);
+  const slot_t tcol = TableColumnSlot(output_col);
+  if (col.IsVector() || col.IsBool()) {
+    return std::nullopt;
+  }
+  const ValueType col_type = col.Type();
+  const bool is_unsigned = col.IsUnsigned();
+  const bool is_int_like = col_type == ValueType::kInt64 ||
+                           col_type == ValueType::kDate ||
+                           col_type == ValueType::kTime;
+  const bool is_dbl = col_type == ValueType::kDouble;
+  if (kind == CodecAggKind::kSum &&
+      (is_unsigned || col_type != ValueType::kInt64)) {
+    return std::nullopt;
+  }
+  if (kind == CodecAggKind::kMinMax && !is_int_like && !is_dbl) {
+    return std::nullopt;
+  }
+
+  Transaction& txn = ctx->txn->txn_;
+  const size_t grant_bytes = ctx->grant.Unlimited()
+                                 ? (size_t{256} << 10)
+                                 : ctx->grant.OperatorBudgetBytes(0);
+
+  // Path A: AllVisible backing TlcsFile block directory summaries (0 data
+  // block reads; exact non-null int bounds via BlockIntBounds when nullable).
+  const auto file = table_->GetBackingTlcsStore();
+  if (file != nullptr && tcol < file->ColumnCount() &&
+      relational_detail::ColumnarSnapshotGuard{file->LayoutGeneration(),
+                                               file->FirstPageId()}
+          .AllVisible(*table_, txn)) {
+    ExactColumnAggSummary out;
+    out.has_exact_non_null_count =
+        (kind == CodecAggKind::kCount || kind == CodecAggKind::kSum);
+    const uint32_t block_count = file->BlockCount();
+    const uint64_t gen = std::max<uint64_t>(1, file->LayoutGeneration());
+    const LSTableColumnDictionary& dict = file->Dictionary(tcol);
+    const size_t raw_dict_sz =
+        col_type == ValueType::kVarChar
+            ? dict.StringEntryCount()
+            : (is_dbl ? dict.DoubleEntryCount() : dict.IntEntryCount());
+    const uint32_t dict_size =
+        static_cast<uint32_t>(std::min<size_t>(raw_dict_sz, UINT32_MAX));
+    TlcsFile::MmapReadContext read_ctx;
+    bool tlcs_ok = true;
+    for (uint32_t bi = 0; bi < block_count; ++bi) {
+      if ((bi & 255U) == 0 && !ctx->CheckCancelled().ok()) {
+        return std::nullopt;
+      }
+      const std::optional<TlcsFile::BlockColumnSummary> bsum =
+          file->SummarizeBlockAllVisible(bi, tcol, /*all_visible=*/true,
+                                         /*pred_holds_all=*/true, &read_ctx);
+      if (!bsum.has_value()) {
+        tlcs_ok = false;
+        break;
+      }
+      if (bsum->row_count == 0) {
+        continue;
+      }
+      const CodecDesc desc = BindTlcsCodecDesc(
+          bsum->encoding, bsum->dict_kind, col_type,
+          BlockVisibility::kAllVisible, is_unsigned, bsum->has_null,
+          /*width_bits=*/64, col.GetCollation(), /*dict_id=*/0, gen, dict_size);
+      const CodecAggPlan plan = CanPushCodecAggregate(
+          desc, kind, /*pred_holds_all=*/true, /*state_bytes=*/16,
+          /*l2_budget_bytes=*/size_t{256} << 10, grant_bytes);
+      if (!plan.can_push_summary) {
+        tlcs_ok = false;
+        break;
+      }
+      out.row_count += bsum->row_count;
+      if (kind == CodecAggKind::kCount) {
+        if (bsum->all_null) {
+          continue;
+        }
+        if (!bsum->has_null) {
+          out.non_null_count += bsum->row_count;
+          continue;
+        }
+        tlcs_ok = false;
+        break;
+      }
+      if (kind == CodecAggKind::kSum) {
+        if (bsum->all_null) {
+          continue;
+        }
+        if (!plan.allow_int_sum || !bsum->allow_int_sum || bsum->has_null ||
+            !bsum->has_int_min_max || bsum->int_min != bsum->int_max) {
+          tlcs_ok = false;
+          break;
+        }
+        out.int_sum += static_cast<platform::Int128>(bsum->int_min) *
+                       static_cast<platform::Int128>(bsum->row_count);
+        out.has_exact_int_sum = true;
+        out.non_null_count += bsum->row_count;
+        continue;
+      }
+      if (bsum->all_null) {
+        continue;
+      }
+      if (is_int_like) {
+        int64_t int_lo = bsum->int_min;
+        int64_t int_hi = bsum->int_max;
+        if (!bsum->has_int_min_max &&
+            !(bsum->has_null &&
+              file->BlockIntBounds(bi, tcol, &int_lo, &int_hi, &read_ctx))) {
+          tlcs_ok = false;
+          break;
+        }
+        if (!out.has_int_min_max) {
+          out.int_min = int_lo;
+          out.int_max = int_hi;
+          out.has_int_min_max = true;
+        } else if (is_unsigned) {
+          if (static_cast<uint64_t>(int_lo) <
+              static_cast<uint64_t>(out.int_min))
+            out.int_min = int_lo;
+          if (static_cast<uint64_t>(int_hi) >
+              static_cast<uint64_t>(out.int_max))
+            out.int_max = int_hi;
+        } else {
+          out.int_min = std::min(out.int_min, int_lo);
+          out.int_max = std::max(out.int_max, int_hi);
+        }
+      } else if (is_dbl) {
+        if (bsum->has_nan || !bsum->has_dbl_min_max) {
+          tlcs_ok = false;
+          break;
+        }
+        if (!out.has_dbl_min_max) {
+          out.dbl_min = bsum->dbl_min;
+          out.dbl_max = bsum->dbl_max;
+          out.has_dbl_min_max = true;
+        } else {
+          out.dbl_min = std::min(out.dbl_min, bsum->dbl_min);
+          out.dbl_max = std::max(out.dbl_max, bsum->dbl_max);
+        }
+      } else {
+        tlcs_ok = false;
+        break;
+      }
+    }
+    if (tlcs_ok) {
+      return out;
+    }
+  }
+
+  // Path B: AllVisible resident LSTableStore with PAX-native sub-regions
+  // (covers non-TLCS resident tables and PAX kRle/kDict exact integer SUM /
+  // DOUBLE MIN/MAX summaries).
+  std::shared_ptr<const LSTableStore> store = table_->GetLSTableStore();
+  if (store == nullptr && file != nullptr) {
+    store = file->ResidentStore();
+  }
+  if (store == nullptr || store->is_block_lazy ||
+      store->uncommitted_owner_txn != 0 || !store->HasColumn(tcol) ||
+      !SnapshotOf(*store).AllVisible(*table_, txn)) {
+    return std::nullopt;
+  }
+  ExactColumnAggSummary out;
+  out.has_exact_non_null_count =
+      (kind == CodecAggKind::kCount || kind == CodecAggKind::kSum);
+  const uint64_t gen = std::max<uint64_t>(
+      1, store->layout_generation.load(std::memory_order_acquire));
+  for (size_t bi = 0; bi < store->blocks.size(); ++bi) {
+    if ((bi & 255U) == 0 && !ctx->CheckCancelled().ok()) {
+      return std::nullopt;
+    }
+    const LSTablePageBlock& blk = store->blocks[bi];
+    if (blk.row_count == 0) {
+      continue;
+    }
+    if (!blk.columns.Contains(tcol)) {
+      return std::nullopt;
+    }
+    const LSTableColumnBlock& cb = blk.columns[tcol];
+    out.row_count += blk.row_count;
+    if (cb.type == ValueType::kNull) {
+      continue;
+    }
+    if (cb.type != col_type || cb.is_unsigned != is_unsigned || cb.has_null ||
+        (cb.pax_native == nullptr && cb.pax_native_bytes.empty())) {
+      return std::nullopt;
+    }
+    const bool ok = ForEachPaxSubRegion(
+        cb, 0, blk.row_count, [&](const PaxSubRegionSlice& sub) -> bool {
+          uint32_t sub_dict_sz = 0;
+          if ((sub.scheme == PaxChunk::Scheme::kDict ||
+               sub.scheme == PaxChunk::Scheme::kOpDict) &&
+              sub.data != nullptr && sub.len >= 2) {
+            sub_dict_sz =
+                (static_cast<uint32_t>(static_cast<uint8_t>(sub.data[0]))
+                 << 8U) |
+                static_cast<uint32_t>(static_cast<uint8_t>(sub.data[1]));
+          }
+          const CodecDesc desc = BindPaxCodecDesc(
+              sub.scheme, cb.type, BlockVisibility::kAllVisible, cb.is_unsigned,
+              /*has_null=*/false, /*width_bits=*/64, col.GetCollation(),
+              /*dict_id=*/0, gen, sub_dict_sz);
+          const CodecAggPlan plan = CanPushCodecAggregate(
+              desc, kind, /*pred_holds_all=*/true, /*state_bytes=*/16,
+              /*l2_budget_bytes=*/size_t{256} << 10, grant_bytes);
+          if (!plan.can_push_summary) {
+            return false;
+          }
+          const std::optional<PaxSubRegionSummary> sum =
+              SummarizePaxSubRegionAllVisible(
+                  sub.data, sub.len, sub.scheme, sub.param, sub.row_count,
+                  cb.type, cb.is_unsigned, /*all_visible=*/true,
+                  /*pred_holds_all=*/true);
+          if (!sum.has_value()) {
+            return false;
+          }
+          if (kind == CodecAggKind::kCount) {
+            out.non_null_count += sum->row_count;
+            return true;
+          }
+          if (kind == CodecAggKind::kSum) {
+            if (!plan.allow_int_sum || !sum->has_exact_int_sum) {
+              return false;
+            }
+            out.int_sum += sum->int_sum;
+            out.has_exact_int_sum = true;
+            out.non_null_count += sum->row_count;
+            return true;
+          }
+          if (is_int_like) {
+            if (!sum->has_int_min_max) {
+              return false;
+            }
+            if (!out.has_int_min_max) {
+              out.int_min = sum->int_min;
+              out.int_max = sum->int_max;
+              out.has_int_min_max = true;
+            } else if (is_unsigned) {
+              if (static_cast<uint64_t>(sum->int_min) <
+                  static_cast<uint64_t>(out.int_min))
+                out.int_min = sum->int_min;
+              if (static_cast<uint64_t>(sum->int_max) >
+                  static_cast<uint64_t>(out.int_max))
+                out.int_max = sum->int_max;
+            } else {
+              out.int_min = std::min(out.int_min, sum->int_min);
+              out.int_max = std::max(out.int_max, sum->int_max);
+            }
+            return true;
+          }
+          if (is_dbl) {
+            if (sum->has_nan || !sum->has_dbl_min_max) {
+              return false;
+            }
+            if (!out.has_dbl_min_max) {
+              out.dbl_min = sum->dbl_min;
+              out.dbl_max = sum->dbl_max;
+              out.has_dbl_min_max = true;
+            } else {
+              out.dbl_min = std::min(out.dbl_min, sum->dbl_min);
+              out.dbl_max = std::max(out.dbl_max, sum->dbl_max);
+            }
+            return true;
+          }
+          return false;
+        });
+    if (!ok) {
+      return std::nullopt;
+    }
+  }
+  return out;
 }
 
 std::optional<size_t> ParallelTableScanSource::NextLSTableBlockForWorker(

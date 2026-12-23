@@ -392,6 +392,10 @@ class OocGroupAggSink final : public PipelineSink {
       PipelineContext* ctx) override;
   [[nodiscard]] StatusOr<std::shared_ptr<PipelineSource>>
   TryConsumeExactRowCount(PipelineContext* ctx, uint64_t row_count) override;
+  [[nodiscard]] StatusOr<std::shared_ptr<PipelineSource>>
+  TryConsumeExactSourceSummary(PipelineContext* ctx,
+                               const PipelineSource& source,
+                               uint64_t* observed_rows_out = nullptr) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
   void SetExplainHeader(std::string header) {
     explain_header_ = std::move(header);
@@ -723,6 +727,9 @@ class OocGroupAggSink final : public PipelineSink {
   bool surrogate_active_{false};
   uint64_t surrogate_fast_rows_{0};
   size_t surrogate_groups_created_{0};
+  StatusOr<std::shared_ptr<PipelineSource>> FinalizeSingleRowShortcut(
+      std::vector<Value> row_vals, uint64_t input_rows);
+  bool used_codec_agg_summary_{false};
   uint64_t dict_groupby_rows_{0};
   std::shared_ptr<OocHashJoinContext> group_join_ctx_;
   std::shared_ptr<OocAdaptiveHashProbeSource> group_join_probe_src_;

@@ -1805,6 +1805,16 @@ struct StageFrame {
           return Status::kSuccess;
         }
       }
+      uint64_t summary_rows = 0;
+      ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, summary_exact,
+                       stage->sink->TryConsumeExactSourceSummary(
+                           ctx, *stage->source, &summary_rows));
+      if (summary_exact) {
+        RETURN_IF_FAIL(
+            Publish(std::move(summary_exact), stage->layout->completion));
+        stage->source->RecordObservedExact(summary_rows);
+        return Status::kSuccess;
+      }
     }
     dop = ComputeStageDop(ctx, *stage);
     RETURN_IF_FAIL(stage->sink->Init(ctx, dop));

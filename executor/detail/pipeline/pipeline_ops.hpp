@@ -313,6 +313,9 @@ class ParallelTableScanSource final : public PipelineSource {
       const std::vector<bool>& case_insensitive) override;
   [[nodiscard]] std::optional<uint64_t> TryExactUnfilteredRowCount(
       PipelineContext* ctx) const override;
+  [[nodiscard]] std::optional<ExactColumnAggSummary>
+  TryExactUnfilteredColumnSummary(PipelineContext* ctx, slot_t output_col,
+                                  CodecAggKind kind) const override;
   [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
       const noexcept override {
     return estimated_rows_;

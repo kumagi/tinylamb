@@ -7543,6 +7543,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   group_join_fast_rows_ = 0;
   group_join_groups_emitted_ = 0;
   dict_groupby_rows_ = 0;
+  used_codec_agg_summary_ = false;
   compact_merge_width_ = 0;
   folded_rows_ = represented_rows_ = representative_rows_ = 0;
   affine_sum_batches_ = 0;
@@ -7558,6 +7559,7 @@ Status OocGroupAggSink::Init(PipelineContext* ctx, size_t worker_count) {
   workers_.clear();
   combined_worker_leaves_.clear();
   combined_ = false;
+  used_codec_agg_summary_ = false;
   partition_.Detach();
   worker_count_ = std::max<size_t>(1, worker_count);
   // Register consumer_guard_ BEFORE reading OperatorBudgetBytes() so the
@@ -10545,59 +10547,73 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   // through insert_missing_key so duplicate entries, cross-block dicts, and
   // mid-tile spills preserve exact canonical group identity.
   if (tile_start == 0 && !group_limit_stop && multiplicities.empty()) {
+    const size_t dict_grant_bytes = ctx != nullptr && !ctx->grant.Unlimited()
+                                        ? ctx->grant.OperatorBudgetBytes(0)
+                                        : (size_t{256} << 10);
     if (ng == 1 && key_dict_codes[0] != nullptr && !key_all_null[0] &&
         key_dict_sizes[0] > 0 && key_dict_sizes[0] <= 256U) {
       const uint64_t did = key_dict_ids[0];
       const uint64_t dgen = key_dict_gens[0];
       const uint32_t dsz = key_dict_sizes[0];
-      const bool cross_tile_hit = compact_->dict1_valid && did != 0 &&
-                                  dgen != 0 && compact_->dict1_id == did &&
-                                  compact_->dict1_gen == dgen &&
-                                  compact_->dict1_size == dsz;
-      if (!cross_tile_hit) {
-        compact_->dict1_code_to_gid.fill(CompactState::kEmptyBucket);
-        compact_->dict1_id = did;
-        compact_->dict1_gen = dgen;
-        compact_->dict1_size = dsz;
-        compact_->dict1_valid = (did != 0 && dgen != 0);
-      }
-      const uint8_t* codes = key_dict_codes[0];
-      const bool has_nulls = key_has_nulls[0];
-      uint32_t* code_map = compact_->dict1_code_to_gid.data();
-      size_t idx = 0;
-      for (; idx < active_rows; ++idx) {
-        if ((idx & 4095U) == 0) {
-          RETURN_IF_FAIL(CheckOocCancel(ctx));
+      const CodecDesc dict_desc = BindPaxCodecDesc(
+          PaxChunk::Scheme::kDict, ValueType::kVarChar,
+          BlockVisibility::kAllVisible, /*is_unsigned=*/false, key_has_nulls[0],
+          /*width_bits=*/8, /*collation=*/0, did, dgen, dsz);
+      const CodecAggPlan dict_plan = CanPushCodecAggregate(
+          dict_desc, CodecAggKind::kCount, /*pred_holds_all=*/true,
+          /*state_bytes=*/sizeof(uint32_t) +
+              std::max<size_t>(12, aggregates_.size() * 8),
+          /*l2_budget_bytes=*/size_t{256} << 10, dict_grant_bytes);
+      if (dict_plan.dict_two_stage_local) {
+        const bool cross_tile_hit = compact_->dict1_valid && did != 0 &&
+                                    dgen != 0 && compact_->dict1_id == did &&
+                                    compact_->dict1_gen == dgen &&
+                                    compact_->dict1_size == dsz;
+        if (!cross_tile_hit) {
+          compact_->dict1_code_to_gid.fill(CompactState::kEmptyBucket);
+          compact_->dict1_id = did;
+          compact_->dict1_gen = dgen;
+          compact_->dict1_size = dsz;
+          compact_->dict1_valid = (did != 0 && dgen != 0);
         }
-        const size_t phys_r = rows[idx];
-        uint32_t slot = 256U;
-        if (!has_nulls || !key_is_null(0, phys_r)) {
-          const uint32_t c = codes[phys_r];
-          if (c >= dsz) {
-            return Status::kCorrupt;
+        const uint8_t* codes = key_dict_codes[0];
+        const bool has_nulls = key_has_nulls[0];
+        uint32_t* code_map = compact_->dict1_code_to_gid.data();
+        size_t idx = 0;
+        for (; idx < active_rows; ++idx) {
+          if ((idx & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckOocCancel(ctx));
           }
-          slot = c;
+          const size_t phys_r = rows[idx];
+          uint32_t slot = 256U;
+          if (!has_nulls || !key_is_null(0, phys_r)) {
+            const uint32_t c = codes[phys_r];
+            if (c >= dsz) {
+              return Status::kCorrupt;
+            }
+            slot = c;
+          }
+          const uint32_t gid = code_map[slot];
+          if (gid != CompactState::kEmptyBucket) {
+            compact_gids_[idx] = gid;
+            continue;
+          }
+          uint16_t null_mask = 0;
+          size_t extra_str_bytes = 0;
+          load_key(phys_r, &null_mask, &extra_str_bytes);
+          bool flushed = false;
+          bool inserted = false;
+          RETURN_IF_FAIL(insert_missing_key(idx, null_mask, extra_str_bytes,
+                                            &flushed, &inserted));
+          if (flushed) {
+            ++idx;
+            break;
+          }
+          code_map[slot] = compact_gids_[idx];
         }
-        const uint32_t gid = code_map[slot];
-        if (gid != CompactState::kEmptyBucket) {
-          compact_gids_[idx] = gid;
-          continue;
-        }
-        uint16_t null_mask = 0;
-        size_t extra_str_bytes = 0;
-        load_key(phys_r, &null_mask, &extra_str_bytes);
-        bool flushed = false;
-        bool inserted = false;
-        RETURN_IF_FAIL(insert_missing_key(idx, null_mask, extra_str_bytes,
-                                          &flushed, &inserted));
-        if (flushed) {
-          ++idx;
-          break;
-        }
-        code_map[slot] = compact_gids_[idx];
+        dict_groupby_rows_ += idx;
+        tile_start = idx;
       }
-      dict_groupby_rows_ += idx;
-      tile_start = idx;
     } else if (ng == 2 && key_dict_codes[0] != nullptr &&
                key_dict_codes[1] != nullptr && !key_all_null[0] &&
                !key_all_null[1] && key_dict_sizes[0] > 0 &&
@@ -10613,15 +10629,24 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       const uint32_t dsz1 = key_dict_sizes[1];
       const uint32_t stride = dsz1 + 1;
       const size_t table_size = static_cast<size_t>(dsz0 + 1) * stride;
+      const CodecDesc pair_desc = BindPaxCodecDesc(
+          PaxChunk::Scheme::kDict, ValueType::kVarChar,
+          BlockVisibility::kAllVisible, /*is_unsigned=*/false,
+          key_has_nulls[0] || key_has_nulls[1], /*width_bits=*/16,
+          /*collation=*/0, did0, dgen0, static_cast<uint32_t>(table_size));
+      const CodecAggPlan pair_plan = CanPushCodecAggregate(
+          pair_desc, CodecAggKind::kCount, /*pred_holds_all=*/true,
+          /*state_bytes=*/sizeof(uint32_t),
+          /*l2_budget_bytes=*/size_t{256} << 10, dict_grant_bytes);
       const bool cross_tile_hit =
-          compact_->dict2_valid && did0 != 0 && dgen0 != 0 && did1 != 0 &&
-          dgen1 != 0 && compact_->dict2_id0 == did0 &&
-          compact_->dict2_gen0 == dgen0 && compact_->dict2_size0 == dsz0 &&
-          compact_->dict2_id1 == did1 && compact_->dict2_gen1 == dgen1 &&
-          compact_->dict2_size1 == dsz1 &&
+          pair_plan.dict_two_stage_local && compact_->dict2_valid &&
+          did0 != 0 && dgen0 != 0 && did1 != 0 && dgen1 != 0 &&
+          compact_->dict2_id0 == did0 && compact_->dict2_gen0 == dgen0 &&
+          compact_->dict2_size0 == dsz0 && compact_->dict2_id1 == did1 &&
+          compact_->dict2_gen1 == dgen1 && compact_->dict2_size1 == dsz1 &&
           compact_->dict2_pair_to_gid.size() == table_size;
       bool pair_ready = cross_tile_hit;
-      if (!cross_tile_hit) {
+      if (pair_plan.dict_two_stage_local && !cross_tile_hit) {
         const Status alloc_st = RunAllocSafe([&]() {
           compact_->dict2_pair_to_gid.assign(table_size,
                                              CompactState::kEmptyBucket);
@@ -13646,27 +13671,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
 }
 
 StatusOr<std::shared_ptr<PipelineSource>>
-OocGroupAggSink::TryConsumeExactRowCount(PipelineContext* /*ctx*/,
-                                         uint64_t row_count) {
-  if (finalized_ || !group_keys_.empty() || aggregates_.empty() ||
-      (input_filter_ && !input_filter_always_true_) ||
-      row_count > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-    return std::shared_ptr<PipelineSource>{};
-  }
-  for (const AggregateExpression* agg : aggregates_) {
-    if (agg == nullptr || agg->GetType() != AT::kCount || agg->Distinct() ||
-        agg->WhereFilter() || agg->HasWhereFilter() ||
-        agg->NeedsGroupContext()) {
-      return std::shared_ptr<PipelineSource>{};
-    }
-    if (agg->Child() != nullptr &&
-        (agg->Child()->Type() != TypeTag::kColumnValue ||
-         agg->Child()->AsColumnValue().GetColumnName().name != "*")) {
-      return std::shared_ptr<PipelineSource>{};
-    }
-  }
-  std::vector<Value> row_vals(aggregates_.size(),
-                              Value(static_cast<int64_t>(row_count)));
+OocGroupAggSink::FinalizeSingleRowShortcut(std::vector<Value> row_vals,
+                                           uint64_t input_rows) {
   std::vector<Row> out_rows;
   if (!output_limit_.has_value() || *output_limit_ > 0) {
     Row candidate(std::move(row_vals));
@@ -13679,7 +13685,7 @@ OocGroupAggSink::TryConsumeExactRowCount(PipelineContext* /*ctx*/,
       out_rows.push_back(std::move(candidate));
     }
   }
-  total_input_rows_ = row_count;
+  total_input_rows_ = input_rows;
   output_groups_ = std::make_shared<std::atomic<size_t>>(out_rows.size());
   finalized_ = true;
   agg_table_.reset();
@@ -13703,7 +13709,7 @@ OocGroupAggSink::TryConsumeExactRowCount(PipelineContext* /*ctx*/,
           (take * sizeof(int64_t) + kTileAlignBytes + kTileTailPadBytes);
       const size_t init_slab = std::clamp<size_t>(
           est, kTileAlignBytes, TileArena::kMaxGrowthSlabBytes);
-      // Single-row exact COUNT(*) shortcut releases the sink grant above.
+      // Single-row metadata shortcut releases the sink grant above.
       TileArena owned(nullptr, TileArenaBilling::kExternallyAccounted,
                       init_slab);
       TileView tile;
@@ -13721,6 +13727,205 @@ OocGroupAggSink::TryConsumeExactRowCount(PipelineContext* /*ctx*/,
   }
   return std::make_shared<RowVectorSource>(std::move(out_rows),
                                            label_ + "Output");
+}
+
+StatusOr<std::shared_ptr<PipelineSource>>
+OocGroupAggSink::TryConsumeExactRowCount(PipelineContext* /*ctx*/,
+                                         uint64_t row_count) {
+  if (finalized_ || !group_keys_.empty() || aggregates_.empty() ||
+      (input_filter_ && !input_filter_always_true_) ||
+      row_count > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    return std::shared_ptr<PipelineSource>{};
+  }
+  for (const AggregateExpression* agg : aggregates_) {
+    if (agg == nullptr || agg->GetType() != AT::kCount || agg->Distinct() ||
+        agg->WhereFilter() || agg->HasWhereFilter() ||
+        agg->NeedsGroupContext()) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    if (agg->Child() != nullptr &&
+        (agg->Child()->Type() != TypeTag::kColumnValue ||
+         agg->Child()->AsColumnValue().GetColumnName().name != "*")) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+  }
+  std::vector<Value> row_vals(aggregates_.size(),
+                              Value(static_cast<int64_t>(row_count)));
+  return FinalizeSingleRowShortcut(std::move(row_vals), row_count);
+}
+
+StatusOr<std::shared_ptr<PipelineSource>>
+OocGroupAggSink::TryConsumeExactSourceSummary(PipelineContext* ctx,
+                                              const PipelineSource& source,
+                                              uint64_t* observed_rows_out) {
+  if (finalized_ || !group_keys_.empty() || aggregates_.empty() ||
+      (input_filter_ && !input_filter_always_true_)) {
+    return std::shared_ptr<PipelineSource>{};
+  }
+  RETURN_IF_FAIL(RunAllocSafe([&]() { BindAggregateInputs(); },
+                              "codec summary bind inputs alloc failed"));
+  if (agg_direct_slots_.size() != aggregates_.size()) {
+    return std::shared_ptr<PipelineSource>{};
+  }
+  struct SummaryCacheEntry {
+    slot_t slot;
+    CodecAggKind kind;
+    PipelineSource::ExactColumnAggSummary summary;
+  };
+  std::vector<SummaryCacheEntry> cache;
+  std::vector<Value> row_vals;
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&]() {
+        cache.reserve(aggregates_.size());
+        row_vals.reserve(aggregates_.size());
+      },
+      "codec summary scratch alloc failed"));
+  std::optional<uint64_t> cached_row_count;
+  std::optional<uint64_t> observed_rows;
+  auto note_observed = [&](uint64_t rows) noexcept -> bool {
+    if (!observed_rows.has_value()) {
+      observed_rows = rows;
+      return true;
+    }
+    return *observed_rows == rows;
+  };
+
+  for (size_t a = 0; a < aggregates_.size(); ++a) {
+    const AggregateExpression* agg = aggregates_[a];
+    if (agg == nullptr || agg->GetPartialMode() != PartialAggMode::kNone ||
+        !LambAggregateTraits::SimpleRawInput(*agg) || agg->Distinct() ||
+        agg->WhereFilter() || agg->HasWhereFilter() ||
+        agg->NeedsGroupContext()) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    const AT at = agg->GetType();
+    if (at != AT::kCount && at != AT::kMin && at != AT::kMax &&
+        at != AT::kSum) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    if (at == AT::kCount && agg_direct_slots_[a].is_count_star) {
+      if (!cached_row_count.has_value()) {
+        cached_row_count = source.TryExactUnfilteredRowCount(ctx);
+      }
+      if (!cached_row_count.has_value() ||
+          *cached_row_count >
+              static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+          !note_observed(*cached_row_count)) {
+        return std::shared_ptr<PipelineSource>{};
+      }
+      row_vals.emplace_back(static_cast<int64_t>(*cached_row_count));
+      continue;
+    }
+    if (!agg_direct_slots_[a].child_slot.has_value()) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    const slot_t slot = *agg_direct_slots_[a].child_slot;
+    if (slot >= input_schema_.ColumnCount()) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    const Column& col = input_schema_.GetColumn(slot);
+    if (col.IsBool() || col.IsVector()) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    const CodecAggKind kind =
+        at == AT::kCount
+            ? CodecAggKind::kCount
+            : (at == AT::kSum ? CodecAggKind::kSum : CodecAggKind::kMinMax);
+    const PipelineSource::ExactColumnAggSummary* summary_ptr = nullptr;
+    for (const SummaryCacheEntry& e : cache) {
+      if (e.slot == slot && e.kind == kind) {
+        summary_ptr = &e.summary;
+        break;
+      }
+    }
+    if (summary_ptr == nullptr) {
+      auto got = source.TryExactUnfilteredColumnSummary(ctx, slot, kind);
+      if (!got.has_value()) {
+        return std::shared_ptr<PipelineSource>{};
+      }
+      cache.push_back(
+          SummaryCacheEntry{.slot = slot, .kind = kind, .summary = *got});
+      summary_ptr = &cache.back().summary;
+    }
+    const PipelineSource::ExactColumnAggSummary& s = *summary_ptr;
+    if (!note_observed(s.row_count)) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    if (at == AT::kCount) {
+      if (!s.has_exact_non_null_count ||
+          s.non_null_count >
+              static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) ||
+          (a < output_schema_.ColumnCount() &&
+           output_schema_.GetColumn(a).Type() != ValueType::kInt64)) {
+        return std::shared_ptr<PipelineSource>{};
+      }
+      row_vals.emplace_back(static_cast<int64_t>(s.non_null_count));
+      continue;
+    }
+    if (at == AT::kSum) {
+      if (col.Type() != ValueType::kInt64 || col.IsUnsigned() ||
+          (a < output_schema_.ColumnCount() &&
+           (output_schema_.GetColumn(a).Type() != ValueType::kInt64 ||
+            output_schema_.GetColumn(a).IsUnsigned()))) {
+        return std::shared_ptr<PipelineSource>{};
+      }
+      if (!s.has_exact_non_null_count) {
+        return std::shared_ptr<PipelineSource>{};
+      }
+      if (s.non_null_count == 0) {
+        row_vals.emplace_back();
+        continue;
+      }
+      if (!s.has_exact_int_sum) {
+        return std::shared_ptr<PipelineSource>{};
+      }
+      constexpr platform::Int128 kMinI64 = std::numeric_limits<int64_t>::min();
+      constexpr platform::Int128 kMaxI64 = std::numeric_limits<int64_t>::max();
+      if (s.int_sum < kMinI64 || s.int_sum > kMaxI64) {
+        return std::shared_ptr<PipelineSource>{};
+      }
+      row_vals.emplace_back(static_cast<int64_t>(s.int_sum));
+      continue;
+    }
+    if (a < output_schema_.ColumnCount() &&
+        (output_schema_.GetColumn(a).Type() != col.Type() ||
+         output_schema_.GetColumn(a).IsUnsigned() != col.IsUnsigned() ||
+         output_schema_.GetColumn(a).IsBool())) {
+      return std::shared_ptr<PipelineSource>{};
+    }
+    if (col.Type() == ValueType::kInt64 || col.Type() == ValueType::kDate ||
+        col.Type() == ValueType::kTime) {
+      if (!s.has_int_min_max) {
+        row_vals.emplace_back();
+        continue;
+      }
+      const int64_t v = (at == AT::kMin) ? s.int_min : s.int_max;
+      if (col.Type() == ValueType::kDate) {
+        row_vals.push_back(Value::DateFromDays(v));
+      } else if (col.Type() == ValueType::kTime) {
+        row_vals.push_back(Value::TimeFromNanos(v));
+      } else {
+        row_vals.push_back(col.IsUnsigned() ? Value(v).WithUnsigned()
+                                            : Value(v));
+      }
+      continue;
+    }
+    if (col.Type() == ValueType::kDouble) {
+      if (!s.has_dbl_min_max) {
+        row_vals.emplace_back();
+        continue;
+      }
+      row_vals.emplace_back((at == AT::kMin) ? s.dbl_min : s.dbl_max);
+      continue;
+    }
+    return std::shared_ptr<PipelineSource>{};
+  }
+  const uint64_t final_rows = observed_rows.value_or(0);
+  used_codec_agg_summary_ = true;
+  if (observed_rows_out != nullptr) {
+    *observed_rows_out = final_rows;
+  }
+  return FinalizeSingleRowShortcut(std::move(row_vals), final_rows);
 }
 
 void OocGroupAggSink::Explain(std::ostream& out, int indent) const {
@@ -13785,6 +13990,7 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
           << " surrogate_dim_groups=" << surrogate_groups_created_ << "]";
     if (dict_groupby_rows_ > 0)
       out << " [dict_groupby_rows=" << dict_groupby_rows_ << "]";
+    if (used_codec_agg_summary_) out << " [codec_agg_summary=true]";
     if (group_join_fast_rows_ > 0)
       out << " [group_join_rows=" << group_join_fast_rows_
           << " group_join_groups=" << group_join_groups_emitted_ << "]";

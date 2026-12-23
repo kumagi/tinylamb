@@ -6468,5 +6468,410 @@ TEST(PipelineP3aTest, PinnedTlcsVarcharRejectsMalformedDictAndFlatBounds) {
   EXPECT_EQ(slices[1].View(), "beta_long_string_over_12");
 }
 
+TEST(PipelineP3aTest,
+     CodecAggSummaryPushdownTlcsZeroBlockReadsAndSafetyGuards) {
+  const std::string db_name = "c5_tlcs_summary_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() {
+    TlcsFile::SetColumnAccessTelemetryEnabledForTest(false);
+    if (db != nullptr) db->DeleteAll();
+  });
+  const Schema schema(
+      "c5_t",
+      {Column("const_i", ValueType::kInt64), Column("var_i", ValueType::kInt64),
+       Column("null_i", ValueType::kInt64),
+       Column("all_null_d", ValueType::kDouble),
+       Column("all_null_i", ValueType::kInt64),
+       Column("d_col", ValueType::kDate), Column("f_col", ValueType::kDouble)});
+  constexpr int64_t kRows = 512;
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < kRows; ++i) {
+      Value null_i = (i % 7 == 0) ? Value() : Value(i * 3 - 500);
+      Row row({Value(int64_t{42}), Value(i - 200), std::move(null_i), Value(),
+               Value(), Value::DateFromDays(19000 + (i % 60)),
+               Value(static_cast<double>(i - 100) * 0.25)});
+      ASSERT_SUCCESS(table.Insert(tx.txn_, row).GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "c5_t"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+  db.reset();
+
+  ScopedEnvVar paged("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(db_name));
+  db = std::move(reopened);
+
+  const std::string summary_sql =
+      "SELECT COUNT(*), COUNT(const_i), SUM(const_i), MIN(var_i), MAX(var_i), "
+      "MIN(null_i), MAX(null_i), COUNT(all_null_d), MIN(all_null_d), "
+      "MAX(all_null_d), MIN(d_col), MAX(d_col), MIN(f_col), MAX(f_col) "
+      "FROM c5_t;";
+  TlcsFile::SetColumnAccessTelemetryEnabledForTest(true);
+  TlcsFile::ResetColumnAccessTelemetryForTest();
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, exp_res,
+      SqlEngine(*db).Execute(reader, "EXPLAIN ANALYZE " + summary_sql));
+  const std::vector<Row> exp_rows = exp_res.Collect();
+  ASSERT_SUCCESS(exp_res.GetStatus());
+  std::string exp_text;
+  for (const Row& r : exp_rows) {
+    if (r.Count() > 0 && !r[0].IsNull()) {
+      exp_text.append(r[0].value.varchar_value);
+      exp_text.push_back('\n');
+    }
+  }
+  const TlcsFile::ColumnAccessTelemetry tel =
+      TlcsFile::GetColumnAccessTelemetryForTest();
+  ASSIGN_OR_ASSERT_FAIL(QueryResult, res,
+                        SqlEngine(*db).Execute(reader, summary_sql));
+  const std::vector<Row> rows = res.Collect();
+  ASSERT_SUCCESS(res.GetStatus());
+
+  EXPECT_NE(exp_text.find("codec_agg_summary=true"), std::string::npos)
+      << exp_text;
+  uint64_t total_reads = tel.overflow.TotalAccesses();
+  for (const auto& c : tel.by_col) {
+    total_reads += c.TotalAccesses();
+  }
+  EXPECT_EQ(total_reads, 0U);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(kRows));
+  EXPECT_EQ(rows[0][1], Value(kRows));
+  EXPECT_EQ(rows[0][2], Value(int64_t{42} * kRows));
+  EXPECT_EQ(rows[0][3], Value(int64_t{-200}));
+  EXPECT_EQ(rows[0][4], Value(kRows - 1 - 200));
+  EXPECT_EQ(rows[0][5], Value(int64_t{1 * 3 - 500}));
+  EXPECT_EQ(rows[0][6], Value(int64_t{510 * 3 - 500}));
+  EXPECT_EQ(rows[0][7], Value(int64_t{0}));
+  EXPECT_TRUE(rows[0][8].IsNull());
+  EXPECT_TRUE(rows[0][9].IsNull());
+  EXPECT_EQ(rows[0][10], Value::DateFromDays(19000));
+  EXPECT_EQ(rows[0][11], Value::DateFromDays(19059));
+  EXPECT_DOUBLE_EQ(rows[0][12].value.double_value, -25.0);
+  EXPECT_DOUBLE_EQ(rows[0][13].value.double_value,
+                   static_cast<double>(kRows - 1 - 100) * 0.25);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, dbl_sum_exp,
+      SqlEngine(*db).Execute(reader,
+                             "EXPLAIN ANALYZE SELECT SUM(f_col) FROM c5_t;"));
+  std::string dbl_sum_exp_text;
+  for (const Row& r : dbl_sum_exp.Collect()) {
+    if (r.Count() > 0 && !r[0].IsNull()) {
+      dbl_sum_exp_text.append(r[0].value.varchar_value);
+      dbl_sum_exp_text.push_back('\n');
+    }
+  }
+  ASSERT_SUCCESS(dbl_sum_exp.GetStatus());
+  EXPECT_EQ(dbl_sum_exp_text.find("codec_agg_summary=true"), std::string::npos)
+      << dbl_sum_exp_text;
+
+  // B4a guard: all-NULL INT64 column encoded as kFor has BlockIntBounds==false;
+  // TryExactUnfilteredColumnSummary must fail closed (never infer all-null on
+  // false) and SQL must fall back cleanly to exact results.
+  {
+    ASSIGN_OR_ASSERT_FAIL(Table, c5_ro, db->GetTable(reader, "c5_t"));
+    PipelineContext c5_ctx(&reader, QueryMemoryGrant{});
+    ParallelTableScanSource c5_scan(&c5_ro, schema);
+    EXPECT_FALSE(
+        c5_scan
+            .TryExactUnfilteredColumnSummary(&c5_ctx, 4, CodecAggKind::kCount)
+            .has_value());
+    EXPECT_FALSE(
+        c5_scan
+            .TryExactUnfilteredColumnSummary(&c5_ctx, 4, CodecAggKind::kMinMax)
+            .has_value());
+    EXPECT_FALSE(
+        c5_scan.TryExactUnfilteredColumnSummary(&c5_ctx, 4, CodecAggKind::kSum)
+            .has_value());
+
+    // B4b guard: PartialAggMode::kPartial SUM must never emit raw INT64 via
+    // TryConsumeExactSourceSummary (while kNone on the same column succeeds).
+    auto partial_sum = std::make_shared<AggregateExpression>(
+        AggregationType::kSum, ColumnValueExp(ColumnName("c5_t", "const_i")));
+    partial_sum->SetPartialMode(PartialAggMode::kPartial);
+    Schema sum_out("out", {Column("s", ValueType::kInt64)});
+    OocGroupAggSink partial_sink(
+        schema, {}, std::vector<const AggregateExpression*>{partial_sum.get()},
+        sum_out);
+    ASSIGN_OR_ASSERT_FAIL(
+        std::shared_ptr<PipelineSource>, partial_shortcut,
+        partial_sink.TryConsumeExactSourceSummary(&c5_ctx, c5_scan));
+    EXPECT_EQ(partial_shortcut, nullptr);
+
+    auto plain_sum = std::make_shared<AggregateExpression>(
+        AggregationType::kSum, ColumnValueExp(ColumnName("c5_t", "const_i")));
+    OocGroupAggSink plain_sink(
+        schema, {}, std::vector<const AggregateExpression*>{plain_sum.get()},
+        sum_out);
+    uint64_t obs_rows = 0;
+    ASSIGN_OR_ASSERT_FAIL(
+        std::shared_ptr<PipelineSource>, plain_shortcut,
+        plain_sink.TryConsumeExactSourceSummary(&c5_ctx, c5_scan, &obs_rows));
+    EXPECT_NE(plain_shortcut, nullptr);
+    EXPECT_EQ(obs_rows, static_cast<uint64_t>(kRows));
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, null_int_res,
+        SqlEngine(*db).Execute(
+            reader,
+            "SELECT COUNT(all_null_i), MIN(all_null_i), SUM(all_null_i) "
+            "FROM c5_t;"));
+    const std::vector<Row> null_int_rows = null_int_res.Collect();
+    ASSERT_SUCCESS(null_int_res.GetStatus());
+    ASSERT_EQ(null_int_rows.size(), 1U);
+    EXPECT_EQ(null_int_rows[0][0], Value(int64_t{0}));
+    EXPECT_TRUE(null_int_rows[0][1].IsNull());
+    EXPECT_TRUE(null_int_rows[0][2].IsNull());
+  }
+  ASSERT_SUCCESS(reader.Abort());
+
+  {
+    TransactionContext rw = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(rw, "c5_t"));
+    ASSERT_SUCCESS(
+        table
+            .Insert(rw.txn_,
+                    Row({Value(int64_t{100}), Value(int64_t{999999}),
+                         Value(int64_t{888888}), Value(3.5), Value(int64_t{7}),
+                         Value::DateFromDays(20000), Value(9999.5)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, mvcc_res,
+        SqlEngine(*db).Execute(
+            rw, "SELECT MAX(var_i), SUM(const_i), MAX(null_i) FROM c5_t;"));
+    const std::vector<Row> mvcc_rows = mvcc_res.Collect();
+    ASSERT_SUCCESS(mvcc_res.GetStatus());
+    ASSERT_EQ(mvcc_rows.size(), 1U);
+    EXPECT_EQ(mvcc_rows[0][0], Value(int64_t{999999}));
+    EXPECT_EQ(mvcc_rows[0][1], Value(int64_t{42} * kRows + 100));
+    EXPECT_EQ(mvcc_rows[0][2], Value(int64_t{888888}));
+    ASSERT_SUCCESS(rw.Abort());
+  }
+
+  const Schema guard_schema("c5_guard", {Column("ovf", ValueType::kInt64),
+                                         Column("nan_d", ValueType::kDouble)});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, gtbl, db->CreateTable(tx, guard_schema));
+    for (int i = 0; i < 16; ++i) {
+      const double dv = (i == 5) ? std::numeric_limits<double>::quiet_NaN()
+                                 : static_cast<double>(i);
+      ASSERT_SUCCESS(
+          gtbl.Insert(tx.txn_,
+                      Row({Value(std::numeric_limits<int64_t>::max() / 2),
+                           Value(dv)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "c5_guard"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+
+  TransactionContext gr = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, nan_exp,
+      SqlEngine(*db).Execute(
+          gr, "EXPLAIN ANALYZE SELECT MIN(nan_d), MAX(nan_d) FROM c5_guard;"));
+  std::string nan_exp_text;
+  for (const Row& r : nan_exp.Collect()) {
+    if (r.Count() > 0 && !r[0].IsNull()) {
+      nan_exp_text.append(r[0].value.varchar_value);
+      nan_exp_text.push_back('\n');
+    }
+  }
+  ASSERT_SUCCESS(nan_exp.GetStatus());
+  EXPECT_EQ(nan_exp_text.find("codec_agg_summary=true"), std::string::npos)
+      << nan_exp_text;
+  ASSIGN_OR_ASSERT_FAIL(Table, gtbl_ro, db->GetTable(gr, "c5_guard"));
+  PipelineContext gctx(&gr, QueryMemoryGrant{});
+  ParallelTableScanSource gscan(&gtbl_ro, guard_schema);
+  const auto ovf_sum =
+      gscan.TryExactUnfilteredColumnSummary(&gctx, 0, CodecAggKind::kSum);
+  ASSERT_TRUE(ovf_sum.has_value());
+  EXPECT_TRUE(ovf_sum->has_exact_int_sum);
+  EXPECT_GT(ovf_sum->int_sum,
+            static_cast<platform::Int128>(std::numeric_limits<int64_t>::max()));
+  Expression sum_ovf = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("c5_guard", "ovf")));
+  Schema ovf_out("out", {Column("s", ValueType::kInt64)});
+  OocGroupAggSink ovf_sink(guard_schema, {}, std::vector<Expression>{sum_ovf},
+                           ovf_out);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, ovf_shortcut,
+                        ovf_sink.TryConsumeExactSourceSummary(&gctx, gscan));
+  EXPECT_EQ(ovf_shortcut, nullptr);
+  ASSERT_SUCCESS(gr.Abort());
+}
+
+TEST(PipelineP3aTest,
+     CodecAggSummaryPushdownResidentPaxSubRegionsAndC11BudgetGate) {
+  const std::string db_name = "c5_pax_c11_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() {
+    if (db != nullptr) db->DeleteAll();
+  });
+  const Schema schema("c5_pax", {Column("rle_i", ValueType::kInt64),
+                                 Column("dbl_v", ValueType::kDouble)});
+  int64_t expected_sum = 0;
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, table, db->CreateTable(tx, schema));
+    for (int i = 0; i < 1024; ++i) {
+      const int64_t rv = (i < 300) ? 5 : ((i < 700) ? -2 : 11);
+      expected_sum += rv;
+      const double dv = static_cast<double>((i % 32) - 10) * 0.5;
+      ASSERT_SUCCESS(
+          table.Insert(tx.txn_, Row({Value(rv), Value(dv)})).GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext reader = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, table, db->GetTable(reader, "c5_pax"));
+  const auto warm_store =
+      GetOrBuildLSTableStore(reader.txn_, table, /*allow_lazy_build=*/true);
+  ASSERT_NE(warm_store, nullptr);
+
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, exp_res,
+      SqlEngine(*db).Execute(
+          reader,
+          "EXPLAIN ANALYZE SELECT SUM(rle_i), MIN(dbl_v), MAX(dbl_v) "
+          "FROM c5_pax;"));
+  std::string exp_text;
+  for (const Row& r : exp_res.Collect()) {
+    if (r.Count() > 0 && !r[0].IsNull()) {
+      exp_text.append(r[0].value.varchar_value);
+      exp_text.push_back('\n');
+    }
+  }
+  ASSERT_SUCCESS(exp_res.GetStatus());
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, res,
+      SqlEngine(*db).Execute(
+          reader, "SELECT SUM(rle_i), MIN(dbl_v), MAX(dbl_v) FROM c5_pax;"));
+  const std::vector<Row> rows = res.Collect();
+  ASSERT_SUCCESS(res.GetStatus());
+
+  EXPECT_NE(exp_text.find("codec_agg_summary=true"), std::string::npos)
+      << exp_text;
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(expected_sum));
+  EXPECT_DOUBLE_EQ(rows[0][1].value.double_value, -5.0);
+  EXPECT_DOUBLE_EQ(rows[0][2].value.double_value, 10.5);
+
+  const Schema gschema("g", {Column("k", ValueType::kVarChar)});
+  const Schema out_schema("out", {Column("k", ValueType::kVarChar),
+                                  Column("cnt", ValueType::kInt64)});
+  constexpr uint32_t kDictEntries = 16;
+  constexpr uint32_t kTileRows = 128;
+  TileArena tile_arena = MakePipelineWireArena();
+  ASSIGN_OR_ASSERT_FAIL(StringSlice*, dict_vals,
+                        tile_arena.AllocTypedPadded<StringSlice>(kDictEntries));
+  std::vector<std::string> dict_storage;
+  dict_storage.reserve(kDictEntries);
+  for (uint32_t i = 0; i < kDictEntries; ++i) {
+    dict_storage.push_back("c11_dict_key_entry_" + std::to_string(i));
+    dict_vals[i] = StringSlice::MakePointer(
+        dict_storage.back().data(),
+        static_cast<uint32_t>(dict_storage.back().size()));
+  }
+  ASSIGN_OR_ASSERT_FAIL(uint8_t*, codes,
+                        tile_arena.AllocTypedPadded<uint8_t>(kTileRows));
+  for (uint32_t i = 0; i < kTileRows; ++i) {
+    codes[i] = static_cast<uint8_t>(i % kDictEntries);
+  }
+  TileColumnView dict_col;
+  dict_col.data = codes;
+  dict_col.phys_rows = kTileRows;
+  dict_col.logical_type = ValueType::kVarChar;
+  dict_col.phys_type = PhysType::FromLogical(ValueType::kVarChar, false);
+  dict_col.encoding = TileEncoding::kDict;
+  dict_col.repr = {
+      .alias_set = ReprFacts::kUnknownAliasSet,
+      .alignment = static_cast<uint32_t>(kTileAlignBytes),
+      .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+      .slice_zero_padded = false};
+  dict_col.meta.dict = {.values = dict_vals,
+                        .dict_size = kDictEntries,
+                        .code_bytes = 1,
+                        .ordered = false,
+                        .dict_id = 777,
+                        .gen = 1};
+  TileView dict_tile;
+  dict_tile.SetColumns(kTileRows, {dict_col});
+  ASSERT_TRUE(dict_tile.Valid());
+
+  auto run_dict_agg = [&](QueryMemoryGrant grant, std::string* explain_out,
+                          std::vector<Row>* rows_out) {
+    PipelineContext pctx(&reader, std::move(grant));
+    Expression gk = ColumnValueExp(ColumnName("g", "k"));
+    Expression cnt = AggregateExpressionExp(AggregationType::kCount,
+                                            ColumnValueExp(ColumnName("*")));
+    OocGroupAggSink sink(gschema, {gk}, std::vector<Expression>{cnt},
+                         out_schema);
+    ASSERT_SUCCESS(sink.Init(&pctx, 1));
+    ASSERT_SUCCESS(sink.ConsumeTile(&pctx, 0, dict_tile));
+    ASSERT_SUCCESS(sink.Combine(&pctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out_src,
+                          sink.Finalize(&pctx));
+    std::ostringstream exp;
+    sink.DumpExplain(exp, 0);
+    *explain_out = exp.str();
+    ASSERT_SUCCESS(out_src->Open(&pctx));
+    TileArena out_arena = MakePipelineWireArena();
+    TileView out_tile;
+    while (true) {
+      out_arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, more,
+                            out_src->NextTile(&pctx, out_arena, &out_tile, 64));
+      if (!more) break;
+      for (uint32_t r = 0; r < out_tile.Size(); ++r) {
+        rows_out->push_back(out_tile.RowAt(r));
+      }
+    }
+  };
+
+  std::string roomy_explain;
+  std::vector<Row> roomy_rows;
+  run_dict_agg(QueryMemoryGrant{}, &roomy_explain, &roomy_rows);
+
+  QueryMemoryCoordinator tiny_coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tiny_grant,
+                        tiny_coord.AcquireGrant(64, 64));
+  std::string tight_explain;
+  std::vector<Row> tight_rows;
+  run_dict_agg(std::move(tiny_grant), &tight_explain, &tight_rows);
+  ASSERT_SUCCESS(reader.Abort());
+
+  EXPECT_NE(roomy_explain.find("dict_groupby_rows=128"), std::string::npos)
+      << roomy_explain;
+  EXPECT_EQ(tight_explain.find("dict_groupby_rows="), std::string::npos)
+      << tight_explain;
+  ASSERT_EQ(roomy_rows.size(), kDictEntries);
+  ASSERT_EQ(tight_rows.size(), kDictEntries);
+  for (const Row& r : roomy_rows) {
+    EXPECT_EQ(r[1], Value(int64_t{kTileRows / kDictEntries}));
+  }
+  for (const Row& r : tight_rows) {
+    EXPECT_EQ(r[1], Value(int64_t{kTileRows / kDictEntries}));
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
