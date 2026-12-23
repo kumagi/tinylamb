@@ -7166,6 +7166,7 @@ OptimizerOptions SqlEngine::BuildOptimizerOptions() const {
   // EffectivePlannerDop scales parallelism by work size instead of forcing
   // full avail_dop onto tiny inputs.
   opts.effective_dop = (avail_dop == 1) ? size_t{1} : size_t{0};
+  opts.search_step_budget = search_step_budget_for_test_;
   opts.allow_snapshot_proof_scans = allow_snapshot_proof_scans_;
   opts.ce_feedback = ce_feedback_.get();
   return opts;

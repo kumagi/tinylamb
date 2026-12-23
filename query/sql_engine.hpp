@@ -172,6 +172,9 @@ class SqlEngine {
   static void ClearTemplateCacheForTest();
   [[nodiscard]] static size_t TemplateCacheBytesForTest();
   [[nodiscard]] static size_t TemplateCacheCountForTest();
+  void SetSearchStepBudgetForTest(size_t budget) noexcept {
+    search_step_budget_for_test_ = budget;
+  }
 
   enum class ForUpdateWaitMode { kWait, kNoWait };
   void SetForUpdateWaitMode(ForUpdateWaitMode m) { for_update_wait_mode_ = m; }
@@ -358,6 +361,7 @@ class SqlEngine {
   bool bypass_plan_cache_{false};
   bool capture_pipeline_explain_{false};
   bool suppress_ce_feedback_record_{false};
+  size_t search_step_budget_for_test_{0};
 
   ForUpdateWaitMode for_update_wait_mode_{ForUpdateWaitMode::kWait};
   std::shared_ptr<feedback::CeFeedbackCache> ce_feedback_ =

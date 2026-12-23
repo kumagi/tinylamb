@@ -139,6 +139,8 @@ TEST_F(SqlEngineExtraTest, GroupedBudgetedSearchUsesSessionOnly) {
   *context_ = database_->BeginContext();
   PreparedPlanSessionCache cache;
   ScopedPreparedPlanSession scope(&cache);
+  engine_->SetSearchStepBudgetForTest(1);
+  const ScopeExit reset_budget([&] { engine_->SetSearchStepBudgetForTest(0); });
   const std::string sql =
       "SELECT a.k, COUNT(*) FROM t a "
       "LEFT JOIN t b ON a.k=b.k LEFT JOIN t c ON b.k=c.k "
@@ -167,9 +169,12 @@ TEST_F(SqlEngineExtraTest, BudgetedSearchReplaysOnlyTheSameSessionStatement) {
   *context_ = database_->BeginContext();
   PreparedPlanSessionCache cache;
   ScopedPreparedPlanSession scope(&cache);
-  // Ten sources chained with LEFT JOIN hit the Cascades step budget cap
-  // (step_budget_exhausted) via outer-join associativity without triggering
-  // join_enum_degraded. Their aggregates must still read the current snapshot.
+  // Pin a tight search step budget so the 10-way LEFT JOIN deterministically
+  // hits step_budget_exhausted (without triggering join_enum_degraded) even
+  // under CD-C join_enumeration and Columbia B&B. Their aggregates must still
+  // read the current snapshot.
+  engine_->SetSearchStepBudgetForTest(1);
+  const ScopeExit reset_budget([&] { engine_->SetSearchStepBudgetForTest(0); });
   const auto query = [](int first_limit) {
     std::string sql = "SELECT * FROM ";
     for (int i = 1; i <= 10; ++i) {
