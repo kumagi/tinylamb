@@ -215,9 +215,11 @@ NaN 該当時は `NotComparisonValueRules()`）を使用します。
 グループに分類します。表の「guard」列は、変換関数が適用を拒否して
 `Expression{}`（空の式）を返す条件です。
 
-### 定数畳み込み（4 本）
+### 定数畳み込み（`fold_constant_op` 統合後、旧 4 本）
 
-二項演算の定数畳み込みを担う `fold_binary` の実装は以下のとおりです（`expression/rewrite.cpp`）。
+> 2026-12-23 注記（`p3/jit-3c7-expr-rules`）: 本章は統合前の登録名・抜粋（例: `fold_binary` / `fold_unary` → `fold_constant_op`、`and_idempotent` / `or_idempotent` → `boolean_idempotent`、`canonicalize_{add,subtract}_negative_constant` → `canonicalize_add_sub_negative_constant`、`double_negation_arithmetic` / `double_bitwise_negation` → `double_unary_involution`、`uniform_case_result` → `simplify_case`、`greatest_least_fold` / `concat_flatten` → `flatten_associative_call`、`like_equality` / `not_like_equality` → `like_literal_equality`、`xor_boolean_identity` / `xor_to_or_and_not` → `simplify_xor`、`deterministic_function_cse` → `coalesce_and_nullif_simplification` / `flatten_associative_call`、`regexp_prefix_extraction` / `starts_with_to_like_prefix` / `left_or_substr_prefix_to_like` → `prefix_predicate_to_like`、`extract_year_to_date_range` / `date_trunc_to_date_range` → `temporal_sargable`、改名: `numeric_widening_cast` → `simplify_cast`、`or_of_ranges_to_in` → `or_equalities_to_in`、`or_varchar_in_envelope` → `or_scalar_in_envelope`）を解説資料として保持しています。現行 **54 本**の全件一覧は[ルール監査](../../optimizer_rule_audit.md)を参照してください。
+
+二項演算の定数畳み込みを担う旧 `fold_binary`（現 `fold_constant_op`）の実装抜粋は以下のとおりです（`expression/rewrite.cpp`）。
 
 ```cpp
     built.Add(ExpressionRule(

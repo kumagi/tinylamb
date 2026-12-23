@@ -235,17 +235,17 @@ docs/opt/
 権威ある一覧はコード。執筆順はこの分類にこだわらず、第1部で必要になる概念から
 先に解説してよい。各 Rule の進捗は 00-index.md のトラッカーで管理する。
 
-### 論理 CBO Rule(21 本)
+### 論理 CBO Rule(15 本)
 
-`join_enumeration`, `join_commutativity`, `join_associativity_left`, `join_associativity_right`, `push_projection_through_join`, `union_to_union_all_plus_distinct`, `setop_to_existence_join`, `distinct_and_group_by_interchange`, `unique_semi_to_inner`, `right_to_left_outer_join`, `full_outer_join_decomposition`, `outer_join_associativity`, `semi_join_inner_join_reorder`, `semi_join_commutativity`, `in_list_to_semi_join`, `or_to_union`, `inner_join_to_semijoin_idempotent_aggs`, `eager_aggregation_over_join`, `aggregate_union_transpose`, `self_join_agg_to_window`, `eager_distinct_below_join`
+`join_enumeration`, `join_commutativity`, `push_projection_through_join`, `union_to_union_all_plus_distinct`, `setop_to_existence_join`, `unique_semi_to_inner`, `full_outer_join_decomposition`, `cte_inline_consumer`, `in_list_to_semi_join`, `or_to_union`, `inner_join_to_semijoin_idempotent_aggs`, `eager_aggregation_over_join`, `aggregate_union_transpose`, `self_join_agg_to_window`, `eager_distinct_below_join`
 
-*(Stage 1a RBO 7 パス: `outer_join_reduce`, `unused_join_elim`, `scalar_and_filter_simplify`, `equivalence_class_propagate`, `order_by_normalize`, `outer_join_on_pushdown`, `disjunctive_envelope`。Stage 1b RBO 16 パス: `apply_decorrelate`, `simplify_selections_and_joins`, `outer_join_reduce_tree`, `outer_to_anti`, `push_filter_through_ops`, `push_filter_to_scan`, `tree_equivalence_propagate`, `simplify_projections`, `simplify_aggregates`, `eliminate_redundant_distinct`, `simplify_sorts_and_limits`, `push_limit_topn_through_proj`, `push_limit_topn_through_union_all`, `push_limit_topn_through_join`, `simplify_and_schedule_windows`, `simplify_setops_unnest_cte`。)*
+*(Stage 1a RBO 7 パス: `outer_join_reduce`, `unused_join_elim`, `scalar_and_filter_simplify`, `equivalence_class_propagate`, `order_by_normalize`, `outer_join_on_pushdown`, `disjunctive_envelope`。Stage 1b RBO 17 パス: `apply_decorrelate`, `simplify_selections_and_joins`, `outer_join_reduce_tree`, `normalize_right_outer_join`, `outer_to_anti`, `push_filter_through_ops`, `push_filter_to_scan`, `tree_equivalence_propagate`, `simplify_projections`, `simplify_aggregates`, `eliminate_redundant_distinct`, `simplify_sorts_and_limits`, `push_limit_topn_through_proj`, `push_limit_topn_through_union_all`, `push_limit_topn_through_join`, `simplify_and_schedule_windows`, `simplify_setops_unnest_cte`。)*
 
-### 実装 Rule(44 本)
+### 実装 Rule(25 本)
 
-`dummy_scan`, `values`, `derived_plan`, `unnest`, `apply`, `recursive_cte`, `index_scan`, `full_scan`, `selection`, `sample`, `projection`, `aggregation`, `sort_incremental`, `sort`, `window`, `topn`, `empty`, `distinct`, `sort_distinct`, `skip_scan_distinct`, `union`, `union_all`, `intersect`, `intersect_all`, `except`, `except_all`, `limit`, `mark_single_join`, `hash_join`, `merge_join`, `band_join`, `outer_hash_join`, `outer_merge_join`, `cross_join`, `semi_hash_join`, `anti_hash_join`, `semi_merge_join`, `anti_merge_join`, `index_join`, `late_materialization_join`, `nested_loop_join`, `outer_nested_loop`, `semi_nested_loop`, `anti_nested_loop`
+`dummy_scan`, `values`, `derived_plan`, `unnest`, `apply`, `recursive_cte`, `cte`, `scan`, `selection`, `sample`, `projection`, `aggregation`, `sort`, `window`, `topn`, `empty`, `distinct`, `set_operation`, `limit`, `hash_join`, `merge_join`, `band_join`, `index_join`, `late_materialization_join`, `nested_loop_join`
 
-### 式書き換え Rule(62 本)(決定: 2026-09-13 — 1 本も飛ばさない)
+### 式書き換え Rule(54 本)(決定: 2026-09-13 — 1 本も飛ばさない; 2026-12-23 `3-C.7` で 66 → 54 統合)
 
 `expression/rewrite.cpp` の `ExpressionRuleSet::Default()` は全 Rule を解説
 する。定数畳み込み(`x + 0`、`x * 1` など)のように自明度の高いものは
