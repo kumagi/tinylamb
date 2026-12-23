@@ -7577,7 +7577,7 @@ TEST(TlcsFileTest, C5AllowIntSumReadCtxAndC6BufferPinColumnarCharge) {
   TlcsBudgetResetGuard budget_guard;
   auto& budget = ProcessMemoryBudget::Global();
   budget.ResetForTest(size_t{256} << 20, size_t{64} << 20, size_t{64} << 20,
-                      size_t{64} << 20);
+                      /*check_rss_pressure=*/false);
   Column u_col("u_const", ValueType::kInt64);
   u_col.SetUnsigned(true);
   const Schema schema(
