@@ -3611,6 +3611,30 @@ TEST_F(ImplementationRulesTest,
     return is_two_phase(a.plan);
   }));
 
+  // 4. Tiny and fractional inputs stay single-phase with finite costs.
+  for (const double tiny_rows : {3.0, 0.5}) {
+    BestPlan tiny_bp;
+    tiny_bp.plan = scan;
+    tiny_bp.estimated_rows = tiny_rows;
+    const auto tiny_alts =
+        FindRule("aggregation")
+            .Apply(memo, g0, global_le, {tiny_bp}, PhysicalProperties{}, rctx);
+    const PlanAlternative* tiny_sp = nullptr;
+    const PlanAlternative* tiny_tp = nullptr;
+    for (const auto& alt : tiny_alts) {
+      if (is_two_phase(alt.plan)) {
+        tiny_tp = &alt;
+      } else if (dynamic_cast<const StreamAggregatePlan*>(alt.plan.get()) !=
+                 nullptr) {
+        tiny_sp = &alt;
+      }
+    }
+    ASSERT_NE(tiny_sp, nullptr);
+    ASSERT_NE(tiny_tp, nullptr);
+    EXPECT_TRUE(std::isfinite(tiny_tp->local_cost));
+    EXPECT_LT(tiny_sp->local_cost, tiny_tp->local_cost);
+  }
+
   ASSERT_SUCCESS(tx.Abort());
 }
 

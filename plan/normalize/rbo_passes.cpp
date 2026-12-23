@@ -2987,6 +2987,59 @@ bool CanMergeProjections(const Memo& m, const LE& outer, const LE& inner) {
   return next_unsafe == in_safe.size();
 }
 
+size_t MergeProjectionChild(const Memo& m, NodePtr& node) {
+  if (!node || node->expr.operation != LO::kProjection ||
+      node->kids.size() != 1) {
+    return 0;
+  }
+  size_t rw = 0;
+  while (node->kids[0]->expr.operation == LO::kProjection &&
+         node->kids[0]->kids.size() == 1 &&
+         CanMergeProjections(m, node->expr, node->kids[0]->expr)) {
+    TVec comp;
+    comp.reserve(node->expr.target_list.size());
+    bool ok = true;
+    for (const NE& out : node->expr.target_list) {
+      auto mapped = rd::RewriteThroughOutputs(out.expression,
+                                              node->kids[0]->expr.target_list);
+      if (!mapped) {
+        ok = false;
+        break;
+      }
+      Str out_name = out.name;
+      if (out_name.empty() && rd::IsCol(out.expression) &&
+          (!rd::IsCol(*mapped) ||
+           rd::ColOf(*mapped) != rd::ColOf(out.expression))) {
+        out_name = rd::ColOf(out.expression).name;
+      }
+      comp.emplace_back(std::move(out_name), std::move(*mapped));
+    }
+    if (!ok || comp.empty()) {
+      break;
+    }
+    NodePtr inner = std::move(node->kids[0]);
+    node->expr.target_list = std::move(comp);
+    PropagateFlags(*node, inner->branch_local, inner->sample_barrier);
+    node->kids[0] = std::move(inner->kids[0]);
+    node->is_base_group = false;
+    ++rw;
+  }
+  return rw;
+}
+
+size_t MergeAdjacentProjectionsRec(
+    const Memo& m, NodePtr& node) {  // NOLINT(misc-no-recursion)
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  for (auto& kid : node->kids) {
+    rw += MergeAdjacentProjectionsRec(m, kid);
+  }
+  rw += MergeProjectionChild(m, node);
+  return rw;
+}
+
 size_t SimplifyProjectionsRec(const Memo& m,
                               NodePtr& node) {  // NOLINT(misc-no-recursion)
   if (!node || node->expr.operation == LO::kEmpty) {
@@ -3001,31 +3054,7 @@ size_t SimplifyProjectionsRec(const Memo& m,
   }
 
   // merge_projections
-  while (node->kids[0]->expr.operation == LO::kProjection &&
-         node->kids[0]->kids.size() == 1 &&
-         CanMergeProjections(m, node->expr, node->kids[0]->expr)) {
-    TVec comp;
-    comp.reserve(node->expr.target_list.size());
-    bool ok = true;
-    for (const NE& out : node->expr.target_list) {
-      auto mapped = rd::RewriteThroughOutputs(out.expression,
-                                              node->kids[0]->expr.target_list);
-      if (!mapped) {
-        ok = false;
-        break;
-      }
-      comp.emplace_back(out.name, std::move(*mapped));
-    }
-    if (!ok || comp.empty()) {
-      break;
-    }
-    NodePtr inner = std::move(node->kids[0]);
-    node->expr.target_list = std::move(comp);
-    PropagateFlags(*node, inner->branch_local, inner->sample_barrier);
-    node->kids[0] = std::move(inner->kids[0]);
-    node->is_base_group = false;
-    ++rw;
-  }
+  rw += MergeProjectionChild(m, node);
 
   LogicalNode& child = *node->kids[0];
 
@@ -3298,13 +3327,14 @@ std::optional<Expr> FoldSingleRowAggregate(const Memo& m,
   if (arg && (ContainsVolatileCall(arg) || ExpressionContainsQuery(arg))) {
     return std::nullopt;
   }
+  const bool arg_is_star = arg && rd::IsCol(arg) && rd::ColOf(arg).name == "*";
   switch (a.GetType()) {
     case AT::kMin:
     case AT::kMax:
     case AT::kAnyValue:
-      return arg ? std::optional<Expr>(arg) : std::nullopt;
+      return (arg && !arg_is_star) ? std::optional<Expr>(arg) : std::nullopt;
     case AT::kSum: {
-      if (!arg || !rd::IsCol(arg)) {
+      if (!arg || arg_is_star || !rd::IsCol(arg)) {
         return std::nullopt;
       }
       Col c = rd::ColOf(arg);
@@ -3324,7 +3354,7 @@ std::optional<Expr> FoldSingleRowAggregate(const Memo& m,
       return exact_sum_type ? std::optional<Expr>(arg) : std::nullopt;
     }
     case AT::kCount: {
-      if (!arg) {
+      if (!arg || arg_is_star) {
         return ConstantValueExp(Value(int64_t{1}));
       }
       if (rd::IsCol(arg)) {
@@ -3347,13 +3377,15 @@ std::optional<Expr> FoldSingleRowAggregate(const Memo& m,
 
 size_t SimplifyAggregatesRec(const Memo& m,
                              PropCache& props,  // NOLINT(misc-no-recursion)
-                             NodePtr& node, bool is_root) {
+                             NodePtr& node, bool is_root,
+                             bool* converted_to_proj) {
   if (!node || node->expr.operation == LO::kEmpty) {
     return 0;
   }
   size_t rw = 0;
   for (auto& kid : node->kids) {
-    rw += SimplifyAggregatesRec(m, props, kid, /*is_root=*/false);
+    rw += SimplifyAggregatesRec(m, props, kid, /*is_root=*/false,
+                                converted_to_proj);
   }
 
   if (node->expr.operation == LO::kAggregation && node->kids.size() == 1 &&
@@ -3543,6 +3575,9 @@ size_t SimplifyAggregatesRec(const Memo& m,
             node->expr.target_list = std::move(proj_targets);
             node->tag_hint = "unique_agg_elim:";
             node->is_base_group = false;
+            if (converted_to_proj != nullptr) {
+              *converted_to_proj = true;
+            }
             props.Invalidate();
             return rw + 1;
           }
@@ -5101,15 +5136,106 @@ size_t WindowSortPrefixOverlap(const WindowFunctionCallExpression& call,
   return matched;
 }
 
+// Computes the set of columns referenced above `node`'s children so that
+// `no_op_window_elimination` does not re-introduce base columns pruned out of
+// narrowed scans (`RuleContext::scan_projections`). Returns `std::nullopt`
+// whenever full child width must be preserved.
+std::optional<std::vector<Col>> ChildRequiredColsForWindowElim(
+    const LogicalNode& node, const std::optional<std::vector<Col>>& above) {
+  if (node.expr.output_schema.ColumnCount() > 0) {
+    return std::nullopt;
+  }
+  const LO op = node.expr.operation;
+  bool abort_prune = false;
+  auto add_expr = [&](const Expr& e, std::vector<Col>* dst) {
+    if (!e || abort_prune) {
+      return;
+    }
+    if (ExpressionContainsQuery(e)) {
+      abort_prune = true;
+      return;
+    }
+    for (const Col& c : e->TouchedColumns()) {
+      if (c.name == "*") {
+        abort_prune = true;
+        return;
+      }
+      dst->push_back(c);
+    }
+  };
+  if (op == LO::kProjection) {
+    if (node.expr.target_list.empty()) {
+      return std::nullopt;
+    }
+    std::vector<Col> req;
+    for (const NE& t : node.expr.target_list) {
+      add_expr(t.expression, &req);
+    }
+    return abort_prune ? std::nullopt : std::optional(std::move(req));
+  }
+  if (op == LO::kAggregation) {
+    if (node.expr.target_list.empty()) {
+      return std::nullopt;
+    }
+    std::vector<Col> req;
+    for (const Expr& e : node.expr.grouping_sets) {
+      add_expr(e, &req);
+    }
+    for (const Expr& e : node.expr.partition_by) {
+      add_expr(e, &req);
+    }
+    for (const NE& t : node.expr.target_list) {
+      add_expr(t.expression, &req);
+    }
+    if (rd::HasPred(node.expr)) {
+      add_expr(*node.expr.predicate, &req);
+    }
+    return abort_prune ? std::nullopt : std::optional(std::move(req));
+  }
+  if (op == LO::kLimit) {
+    return above;
+  }
+  if (!above.has_value()) {
+    return std::nullopt;
+  }
+  if (rd::OneOf(op, LO::kSelection, LO::kSort, LO::kTopN, LO::kWindow,
+                LO::kJoin, LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin,
+                LO::kCrossJoin, LO::kUnnest)) {
+    std::vector<Col> req = *above;
+    add_expr(node.scan_filter, &req);
+    if (rd::HasPred(node.expr)) {
+      add_expr(*node.expr.predicate, &req);
+    }
+    if (node.expr.demand_guard) {
+      add_expr(*node.expr.demand_guard, &req);
+    }
+    for (const NE& t : node.expr.target_list) {
+      add_expr(t.expression, &req);
+    }
+    for (const Expr& e : node.expr.partition_by) {
+      add_expr(e, &req);
+    }
+    for (const Expr& e : node.expr.grouping_sets) {
+      add_expr(e, &req);
+    }
+    return abort_prune ? std::nullopt : std::optional(std::move(req));
+  }
+  return std::nullopt;
+}
+
 size_t SimplifyWindowsRec(const Memo& m,
                           PropCache& props,  // NOLINT(misc-no-recursion)
-                          NodePtr& node) {
+                          NodePtr& node,
+                          const std::optional<std::vector<Col>>& req_above,
+                          bool* eliminated_window) {
   if (!node || node->expr.operation == LO::kEmpty) {
     return 0;
   }
+  const std::optional<std::vector<Col>> child_req =
+      ChildRequiredColsForWindowElim(*node, req_above);
   size_t rw = 0;
   for (auto& kid : node->kids) {
-    rw += SimplifyWindowsRec(m, props, kid);
+    rw += SimplifyWindowsRec(m, props, kid, child_req, eliminated_window);
   }
   if (node->kids.size() != 1) {
     return rw;
@@ -5419,13 +5545,50 @@ size_t SimplifyWindowsRec(const Memo& m,
       auto cc = NodeOutputColumns(m, *node->kids[0]);
       if (cc || rd::OneOf(node->expr.output_schema.ColumnCount(), size_t{0},
                           node->expr.target_list.size())) {
-        TVec pt = cc ? std::move(*cc) : TVec{};
+        TVec pt;
+        if (cc) {
+          auto normalize_passthrough = [](NE col) {
+            if (rd::IsCol(col.expression) &&
+                !rd::ColOf(col.expression).schema.empty() &&
+                col.name == rd::ColOf(col.expression).name) {
+              col.name.clear();
+            }
+            return col;
+          };
+          if (req_above.has_value() &&
+              node->expr.output_schema.ColumnCount() == 0) {
+            for (NE& col : *cc) {
+              const Col col_id = rd::IsCol(col.expression)
+                                     ? rd::ColOf(col.expression)
+                                     : Col("", col.name);
+              const bool needed = rg::any_of(*req_above, [&](const Col& r) {
+                if (!IdentifierEquals(r.name, col_id.name) &&
+                    (col.name.empty() || !IdentifierEquals(r.name, col.name))) {
+                  return false;
+                }
+                return r.schema.empty() || col_id.schema.empty() ||
+                       IdentifierEquals(r.schema, col_id.schema);
+              });
+              if (needed) {
+                pt.push_back(normalize_passthrough(std::move(col)));
+              }
+            }
+          } else {
+            pt.reserve(cc->size());
+            for (NE& col : *cc) {
+              pt.push_back(normalize_passthrough(std::move(col)));
+            }
+          }
+        }
         ReserveGeometric(pt, node->expr.target_list.size());
         pt.insert(pt.end(), node->expr.target_list.begin(),
                   node->expr.target_list.end());
         node->expr = rd::MakeLE(LO::kProjection, {}, {}, std::move(pt),
                                 std::move(node->expr.output_schema));
         node->is_base_group = false;
+        if (eliminated_window != nullptr) {
+          *eliminated_window = true;
+        }
         props.Invalidate();
         return rw + 1;
       }
@@ -6362,7 +6525,13 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
   add("simplify_aggregates", [](LogicalTree& t) -> StatusOr<size_t> {
     const Memo& m = ContextMemo(t);
     PropCache props(t, m);
-    return SimplifyAggregatesRec(m, props, t.root, /*is_root=*/true);
+    bool converted_to_proj = false;
+    size_t rw = SimplifyAggregatesRec(m, props, t.root, /*is_root=*/true,
+                                      &converted_to_proj);
+    if (converted_to_proj) {
+      rw += MergeAdjacentProjectionsRec(m, t.root);
+    }
+    return rw;
   });
   add("eliminate_redundant_distinct", [](LogicalTree& t) -> StatusOr<size_t> {
     const Memo& m = ContextMemo(t);
@@ -6388,7 +6557,13 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
   add("simplify_and_schedule_windows", [](LogicalTree& t) -> StatusOr<size_t> {
     const Memo& m = ContextMemo(t);
     PropCache props(t, m);
-    return SimplifyWindowsRec(m, props, t.root);
+    bool eliminated_window = false;
+    size_t rw =
+        SimplifyWindowsRec(m, props, t.root, std::nullopt, &eliminated_window);
+    if (eliminated_window) {
+      rw += MergeAdjacentProjectionsRec(m, t.root);
+    }
+    return rw;
   });
   add("simplify_setops_unnest_cte",
       [sample_safe](LogicalTree& t) -> StatusOr<size_t> {

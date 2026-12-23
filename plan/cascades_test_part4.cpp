@@ -8755,4 +8755,132 @@ TEST(CascadesTest, Stage1bRboSoundnessRegressions) {
   }
 }
 
+TEST(CascadesTest, SingletonWindowFoldAndCountStarUniqueAggElimRegressions) {
+  auto make_win = [](const std::string& fn, std::vector<Expression> args,
+                     std::vector<Expression> pb,
+                     std::vector<WindowOrderTerm> ob = {}) {
+    auto call = std::make_shared<WindowFunctionCallExpression>();
+    call->function = fn;
+    call->args = std::move(args);
+    call->partition_by = std::move(pb);
+    call->order_by = std::move(ob);
+    return Expression(std::move(call));
+  };
+
+  Memo mw;
+  (void)mw.Build({"ev"});
+  mw.SetTableSchemas(
+      {{"ev", Schema("ev", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("dept", ValueType::kInt64),
+                            Column("amt", ValueType::kInt64)})}});
+  mw.SetTableUniqueKeys({{"ev", {{"id"}}}});
+  const GroupId gev = mw.EnsureGroup({"ev"});
+  const GroupId gwin = mw.EnsureDerivedGroup({"ev"}, "win_fold");
+  mw.AddExpression(
+      gwin, {.operation = LogicalOperator::kWindow,
+             .children = {gev},
+             .target_list = {NamedExpression(
+                 "$win0", make_win("ROW_NUMBER", {}, {ColumnValueExp("ev.id")},
+                                   {{.expression = ColumnValueExp("ev.amt"),
+                                     .ascending = true}}))},
+             .partition_by = {ColumnValueExp("ev.id")}});
+  const GroupId gproj = mw.EnsureDerivedGroup({"ev"}, "win_proj");
+  mw.AddExpression(
+      gproj, {.operation = LogicalOperator::kProjection,
+              .children = {gwin},
+              .target_list = {NamedExpression("", ColumnValueExp("ev.id")),
+                              NamedExpression("rn", ColumnValueExp("$win0"))}});
+
+  const auto nw = normalize::NormalizeMemoRoot(mw, gproj);
+
+  ASSERT_EQ(nw.GetStatus(), Status::kSuccess);
+  const auto& rw_e = mw.Get(nw.Value().root).expressions.front();
+  ASSERT_EQ(rw_e.operation, LogicalOperator::kProjection);
+  ASSERT_EQ(rw_e.children.size(), 1U);
+  EXPECT_EQ(mw.Get(rw_e.children[0]).expressions.front().operation,
+            LogicalOperator::kScan);
+  ASSERT_EQ(rw_e.target_list.size(), 2U);
+  EXPECT_EQ(rw_e.target_list[0].expression->ToString(), "ev.id");
+  EXPECT_EQ(rw_e.target_list[1].name, "rn");
+  EXPECT_EQ(rw_e.target_list[1].expression->ToString(), "1");
+
+  Memo ma;
+  (void)ma.Build({"pk_t"});
+  ma.SetTableSchemas(
+      {{"pk_t", Schema("pk_t", {Column("id", ValueType::kInt64,
+                                       Constraint(Constraint::kPrimaryKey)),
+                                Column("payload", ValueType::kInt64)})}});
+  ma.SetTableUniqueKeys({{"pk_t", {{"id"}}}});
+  const GroupId gpk = ma.EnsureGroup({"pk_t"});
+  const GroupId gagg = ma.EnsureDerivedGroup({"pk_t"}, "pk_agg");
+  ma.AddExpression(
+      gagg,
+      {.operation = LogicalOperator::kAggregation,
+       .children = {gpk},
+       .target_list = {
+           NamedExpression("$g0", AggregateExpressionExp(
+                                      AggregationType::kAnyValue,
+                                      ColumnValueExp("pk_t.payload"), false)),
+           NamedExpression("$g1",
+                           AggregateExpressionExp(
+                               AggregationType::kCount,
+                               ColumnValueExp(ColumnName("", "*")), false))},
+       .grouping_sets = {ColumnValueExp("pk_t.id")}});
+
+  const auto na = normalize::NormalizeMemoRoot(ma, gagg);
+
+  ASSERT_EQ(na.GetStatus(), Status::kSuccess);
+  const auto& ra_e = ma.Get(na.Value().root).expressions.front();
+  ASSERT_EQ(ra_e.operation, LogicalOperator::kProjection);
+  ASSERT_EQ(ra_e.target_list.size(), 3U);
+  EXPECT_EQ(ra_e.target_list[0].expression->ToString(), "pk_t.id");
+  EXPECT_EQ(ra_e.target_list[1].name, "$g0");
+  EXPECT_EQ(ra_e.target_list[1].expression->ToString(), "pk_t.payload");
+  EXPECT_EQ(ra_e.target_list[2].name, "$g1");
+  EXPECT_EQ(ra_e.target_list[2].expression->ToString(), "1");
+
+  Memo md;
+  (void)md.Build({"ev"});
+  md.SetTableSchemas(
+      {{"ev", Schema("ev", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("dept", ValueType::kInt64),
+                            Column("amt", ValueType::kInt64)})}});
+  md.SetTableUniqueKeys({{"ev", {{"id"}}}});
+  const GroupId gde = md.EnsureGroup({"ev"});
+  const GroupId gdw = md.EnsureDerivedGroup({"ev"}, "dist_win");
+  md.AddExpression(
+      gdw,
+      {.operation = LogicalOperator::kWindow,
+       .children = {gde},
+       .target_list = {NamedExpression(
+           "$win0", make_win("ROW_NUMBER", {}, {ColumnValueExp("ev.id")}))},
+       .partition_by = {ColumnValueExp("ev.id")}});
+  const GroupId gdd = md.EnsureDerivedGroup({"ev"}, "dist_node");
+  md.AddExpression(
+      gdd, {.operation = LogicalOperator::kDistinct,
+            .children = {gdw},
+            .target_list = {NamedExpression("", ColumnValueExp("ev.id"))}});
+  const GroupId gdp = md.EnsureDerivedGroup({"ev"}, "dist_proj");
+  md.AddExpression(
+      gdp, {.operation = LogicalOperator::kProjection,
+            .children = {gdd},
+            .target_list = {NamedExpression("", ColumnValueExp("ev.id")),
+                            NamedExpression("rn", ColumnValueExp("$win0"))}});
+
+  normalize::RboOptions dist_opts;
+  dist_opts.disabled_passes = {"eliminate_redundant_distinct"};
+  const auto nd = normalize::NormalizeMemoRoot(md, gdp, dist_opts);
+
+  ASSERT_EQ(nd.GetStatus(), Status::kSuccess);
+  const auto& dp_e = md.Get(nd.Value().root).expressions.front();
+  ASSERT_EQ(dp_e.operation, LogicalOperator::kProjection);
+  const auto& dd_e = md.Get(dp_e.children[0]).expressions.front();
+  ASSERT_EQ(dd_e.operation, LogicalOperator::kDistinct);
+  const auto& dw_e = md.Get(dd_e.children[0]).expressions.front();
+  ASSERT_EQ(dw_e.operation, LogicalOperator::kProjection);
+  EXPECT_EQ(dw_e.target_list.size(), 4U);
+}
+
 }  // namespace tinylamb::cascades

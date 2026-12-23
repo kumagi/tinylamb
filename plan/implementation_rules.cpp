@@ -7269,11 +7269,19 @@ Alts ImplAggregation(const RuleArgs& a) {
         if (!x_already_in_proj) {
           gx_keys.push_back(ColumnValueExp(xc));
         }
-        const double d_rows = EstimateDistinctRows(ch.plan, gx_keys);
+        const double raw_d = EstimateDistinctRows(ch.plan, gx_keys);
+        const double d_rows =
+            (std::isfinite(rows) && rows > 0.0 && std::isfinite(raw_d))
+                ? std::clamp(raw_d, std::min(1.0, rows), rows)
+                : 0.0;
         const auto s1_mem = MakeAggMem(s1_dist->GetSchema(), a.ctx);
         const double s1_spill =
             SpillCost(c::OperatorCostKind::kHashJoin, d_rows, s1_mem);
-        const double s1_cpu = rows * agg_dfac;
+        // Charge a fixed stage-startup cost for inserting a second blocking OOC
+        // HashDistinct pipeline stage so tiny inputs stay single-phase.
+        constexpr double kTwoPhaseDistinctStageOverhead = 32.0;
+        const double s1_cpu =
+            kTwoPhaseDistinctStageOverhead + (rows * agg_dfac);
         const size_t s2_dop =
             EffectivePlannerDop(a.ctx, d_rows, d_rows >= 1024.0);
         const double s2_dfac =

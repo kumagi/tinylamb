@@ -5879,4 +5879,67 @@ TEST_F(OptimizerTest, OrderDfsaAndColumbiaSearchSqlEndToEnd) {
   EXPECT_EQ(q_union_ord[5][1], Value(int64_t{15}));
 }
 
+TEST_F(OptimizerTest, SingletonWindowFoldAndPkCountStarSqlEndToEnd) {
+  ExecSqlRows(*rs_,
+              "CREATE TABLE sw_ev (event_id INT PRIMARY KEY, dept_id INT, "
+              "amount INT);");
+  ExecSqlRows(*rs_,
+              "INSERT INTO sw_ev VALUES "
+              "(1, 10, 100), (2, 10, 80), (3, 20, NULL);");
+  ExecSqlRows(*rs_, "ANALYZE TABLE sw_ev;");
+
+  const std::string exp_win_ord = ExecSqlExplain(
+      *rs_,
+      "EXPLAIN SELECT event_id, "
+      "ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY amount) AS rn "
+      "FROM sw_ev ORDER BY event_id;");
+  const auto q_win_ord = ExecSqlRows(
+      *rs_,
+      "SELECT event_id, "
+      "ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY amount) AS rn "
+      "FROM sw_ev ORDER BY event_id;");
+  const auto q_win_unaliased =
+      ExecSqlRows(*rs_,
+                  "SELECT event_id, ROW_NUMBER() OVER (PARTITION BY event_id) "
+                  "FROM sw_ev ORDER BY event_id;");
+  const auto q_win_qualify = ExecSqlRows(
+      *rs_,
+      "SELECT event_id, dept_id FROM sw_ev "
+      "QUALIFY ROW_NUMBER() OVER (PARTITION BY event_id ORDER BY amount) = 1 "
+      "ORDER BY event_id;");
+  const std::string exp_pk_cnt = ExecSqlExplain(
+      *rs_,
+      "EXPLAIN SELECT event_id, dept_id, COUNT(*) AS n "
+      "FROM sw_ev GROUP BY event_id, dept_id ORDER BY event_id;");
+  const auto q_pk_cnt =
+      ExecSqlRows(*rs_,
+                  "SELECT event_id, dept_id, COUNT(*) AS n "
+                  "FROM sw_ev GROUP BY event_id, dept_id ORDER BY event_id;");
+
+  EXPECT_EQ(exp_win_ord.find("WindowExecutor"), std::string::npos)
+      << exp_win_ord;
+  ASSERT_EQ(q_win_ord.size(), 3U);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(q_win_ord[i][0], Value(static_cast<int64_t>(i + 1)));
+    EXPECT_EQ(q_win_ord[i][1], Value(int64_t{1}));
+  }
+  ASSERT_EQ(q_win_unaliased.size(), 3U);
+  for (size_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(q_win_unaliased[i][0], Value(static_cast<int64_t>(i + 1)));
+    EXPECT_EQ(q_win_unaliased[i][1], Value(int64_t{1}));
+  }
+  ASSERT_EQ(q_win_qualify.size(), 3U);
+  EXPECT_EQ(q_win_qualify[0][1], Value(int64_t{10}));
+  EXPECT_EQ(q_win_qualify[2][1], Value(int64_t{20}));
+
+  EXPECT_EQ(exp_pk_cnt.find("GroupedPipeline"), std::string::npos)
+      << exp_pk_cnt;
+  EXPECT_EQ(exp_pk_cnt.find("Aggregate"), std::string::npos) << exp_pk_cnt;
+  ASSERT_EQ(q_pk_cnt.size(), 3U);
+  EXPECT_EQ(q_pk_cnt[0],
+            Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{1})}));
+  EXPECT_EQ(q_pk_cnt[2],
+            Row({Value(int64_t{3}), Value(int64_t{20}), Value(int64_t{1})}));
+}
+
 }  // namespace tinylamb
