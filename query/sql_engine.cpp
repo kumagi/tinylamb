@@ -9108,37 +9108,34 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   const auto has_all = [](uint32_t f, uint32_t mask) {
     return (f & mask) == mask;
   };
-  // Skip AST rewrites under force_relational_fallback_ for differential tests.
-  if (true) {
-    const uint32_t f = ComputeStatementFeatures(sel);
-    bool structural = false, vol = false;
-    if ((f & SF::kHasNot) != 0U) {
-      (void)CanonicalizeTwoValuedNegations(&sel);
-    }
-    if ((f & SF::kHasGroupBy) != 0U) {
-      structural |= CanonicalizeSelectAliasGroupBy(&sel, ctx);
-      structural |= PruneRedundantGroupByKeys(&sel);
-    }
-    if (has_all(f, SF::kHasMultiSource | SF::kHasOuterJoin) &&
-        PullInnerJoinsBeforeLeftJoins(&sel, ctx)) {
-      ++inner_prefix_pullups_;
-      structural = true;
-    }
-    if (has_all(f, SF::kHasMultiSource | SF::kHasUnion)) {
-      vol |= RewriteDistributeJoinOverUnionAll(&sel, ctx);
-    }
-    if ((f & SF::kHasQualify) != 0U) {
-      structural |= PushPartitionOnlyQualifyToWhere(&sel);
-    }
-    if ((f & SF::kHasSubquery) != 0U) {
-      vol |= RewriteCorrelatedPositiveCountToInSubquery(&sel, ctx);
-    }
-    if (vol) {
-      dml_fold_applied_ = true;
-      clear_plan_cache_candidate();
-    } else if (structural) {
-      plan_cache_exact_only_ = true;
-    }
+  const uint32_t f = ComputeStatementFeatures(sel);
+  bool structural = false, vol = false;
+  if ((f & SF::kHasNot) != 0U) {
+    (void)CanonicalizeTwoValuedNegations(&sel);
+  }
+  if ((f & SF::kHasGroupBy) != 0U) {
+    structural |= CanonicalizeSelectAliasGroupBy(&sel, ctx);
+    structural |= PruneRedundantGroupByKeys(&sel);
+  }
+  if (has_all(f, SF::kHasMultiSource | SF::kHasOuterJoin) &&
+      PullInnerJoinsBeforeLeftJoins(&sel, ctx)) {
+    ++inner_prefix_pullups_;
+    structural = true;
+  }
+  if (has_all(f, SF::kHasMultiSource | SF::kHasUnion)) {
+    vol |= RewriteDistributeJoinOverUnionAll(&sel, ctx);
+  }
+  if ((f & SF::kHasQualify) != 0U) {
+    structural |= PushPartitionOnlyQualifyToWhere(&sel);
+  }
+  if ((f & SF::kHasSubquery) != 0U) {
+    vol |= RewriteCorrelatedPositiveCountToInSubquery(&sel, ctx);
+  }
+  if (vol) {
+    dml_fold_applied_ = true;
+    clear_plan_cache_candidate();
+  } else if (structural) {
+    plan_cache_exact_only_ = true;
   }
   uint32_t features = ComputeStatementFeatures(sel);
   if ((features & SF::kHasGroupBy) != 0U) {
@@ -9236,25 +9233,23 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     ReduceOuterJoins(&sel, &ctx);
     (void)EliminateUnusedOuterJoinsForIdempotentResult(&sel, ctx);
   }
-  if (true) {
-    features = ComputeStatementFeatures(sel);
-    bool post_vol = has_all(features, SF::kHasGroupBy | SF::kHasDerivedSource |
-                                          SF::kHasUnion) &&
-                    BypassDisjointUnionGroupBy(&sel);
-    if ((features & SF::kHasOr) != 0U) {
-      post_vol |= FactorAndEnvelopeDisjunctiveWhere(&sel, ctx);
-    }
-    if ((features & SF::kHasSubquery) != 0U) {
-      post_vol |= DecorrelateGroupedSubqueries(&sel, ctx);
-      post_vol |= RewriteCorrelatedPositiveCountToInSubquery(&sel, ctx);
-      post_vol |= DecorrelateDisjunctiveExistsToDerivedJoin(&sel, ctx);
-    }
-    if ((features & SF::kHasMultiSource) != 0U) {
-      post_vol |= SynthesizeTransitiveEquijoins(&sel, ctx);
-    }
-    if (post_vol) {
-      plan_cache_exact_only_ = true;
-    }
+  features = ComputeStatementFeatures(sel);
+  bool post_vol = has_all(features, SF::kHasGroupBy | SF::kHasDerivedSource |
+                                        SF::kHasUnion) &&
+                  BypassDisjointUnionGroupBy(&sel);
+  if ((features & SF::kHasOr) != 0U) {
+    post_vol |= FactorAndEnvelopeDisjunctiveWhere(&sel, ctx);
+  }
+  if ((features & SF::kHasSubquery) != 0U) {
+    post_vol |= DecorrelateGroupedSubqueries(&sel, ctx);
+    post_vol |= RewriteCorrelatedPositiveCountToInSubquery(&sel, ctx);
+    post_vol |= DecorrelateDisjunctiveExistsToDerivedJoin(&sel, ctx);
+  }
+  if ((features & SF::kHasMultiSource) != 0U) {
+    post_vol |= SynthesizeTransitiveEquijoins(&sel, ctx);
+  }
+  if (post_vol) {
+    plan_cache_exact_only_ = true;
   }
   const auto matches_source = [&](string_view qualifier) {
     return rg::any_of(sel.Sources(), [&](const SelSrc& s) {

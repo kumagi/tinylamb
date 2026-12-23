@@ -563,8 +563,7 @@ TEST_F(SelectRewritesTest, TpcdsDisjointUnionGroupByBypassAndPlanCacheSafety) {
   EXPECT_FALSE(BypassDisjointUnionGroupBy(overflowing.get()));
   EXPECT_EQ(overflowing->GetSetOperationTree(), nullptr);
 
-  // Differential check against `force_relational_fallback_ = true`:
-  auto run_rows = [&](bool fallback, const std::string& sql) {
+  auto run_rows = [&](const std::string& sql) {
     auto r = engine_->Execute(*ctx_, sql);
     EXPECT_TRUE(r.HasValue()) << engine_->LastError();
     std::vector<Row> out;
@@ -578,9 +577,14 @@ TEST_F(SelectRewritesTest, TpcdsDisjointUnionGroupByBypassAndPlanCacheSafety) {
     }
     return out;
   };
-  const auto opt_disjoint = run_rows(false, disjoint_sql);
-  const auto ref_disjoint = run_rows(true, disjoint_sql);
-  EXPECT_EQ(opt_disjoint, ref_disjoint);
+  const auto opt_disjoint = run_rows(disjoint_sql);
+  EXPECT_EQ(opt_disjoint,
+            (std::vector<Row>{Row({Value("store"), Value(int64_t{1}),
+                                   Value(int64_t{2}), Value(int64_t{30})}),
+                              Row({Value("store"), Value(int64_t{2}),
+                                   Value(int64_t{1}), Value(int64_t{5})}),
+                              Row({Value("web"), Value(int64_t{1}),
+                                   Value(int64_t{1}), Value(int64_t{100})})}));
 
   // Plan-cache safety (`CompiledPlan` literal specialization): running the SAME
   // SQL template next with IDENTICAL tags `'same'` / `'same'` MUST NOT replay
@@ -591,9 +595,7 @@ TEST_F(SelectRewritesTest, TpcdsDisjointUnionGroupByBypassAndPlanCacheSafety) {
       "  UNION ALL "
       "  SELECT 'same' AS ch, k, v FROM ch_w"
       ") foo GROUP BY ch, k ORDER BY ch, k LIMIT 3";
-  const auto opt_colliding = run_rows(false, colliding_sql);
-  const auto ref_colliding = run_rows(true, colliding_sql);
-  EXPECT_EQ(opt_colliding, ref_colliding);
+  const auto opt_colliding = run_rows(colliding_sql);
   ASSERT_EQ(opt_colliding.size(), 2U);
   EXPECT_EQ(opt_colliding[0][2], Value(int64_t{3}));
   EXPECT_EQ(opt_colliding[0][3], Value(int64_t{130}));
