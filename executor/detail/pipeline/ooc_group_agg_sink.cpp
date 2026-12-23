@@ -8399,12 +8399,10 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
   args.window_hints = any_sum_double ? reduce_window_hints_.data() : nullptr;
   args.miss_buf = any_sum_double ? &miss_buf : nullptr;
   args.count = n;
-  constexpr uint64_t kReducePendingSentinel =
-      std::numeric_limits<uint64_t>::max() - 1;
   const uint64_t matched = reduce_stage_jit_->RunReduceStage(args);
   ++lamb_agg_jit_attempts_;
   if (matched > n) {
-    if (matched == kReducePendingSentinel) {
+    if (matched == JitInt64Kernels::kReducePending) {
       reduce_stage_pending_ = true;
     }
     return Status::kSuccess;

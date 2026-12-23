@@ -8278,6 +8278,7 @@ TEST(HighProgramTest, DecimalReductionSurvivesPlanImportAndBinding) {
 
 TEST(HighProgramTest, ReductionBindsSparseTypedOperandsThroughLowering) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("reduce_ssa_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });

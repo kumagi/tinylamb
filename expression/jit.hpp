@@ -214,12 +214,18 @@ class JitInt64Kernels {
       std::span<const StageAggBinding> aggs,
       std::span<const LambScalar* const> exprs = {},
       const LambScalar* filter = nullptr, const StageProgram* stage = nullptr);
-  // Returns matched row count (`== args.count` when `filter == nullptr`), or
-  // `UINT64_MAX` on SQL error, `NaN` in `MIN`/`MAX(DOUBLE)`, count overflow,
-  // `miss_buf` exhaustion, or `ExactF64Sum` Wide OOM while leaving `state_buf`
-  // and all `*exact_sums[i]` intact on every `UINT64_MAX` failure (assuming
-  // distinct `ExactF64Sum*` per `kSumDouble` slot). Already-wide destinations
-  // commit without a second Wide allocation on single-segment calls.
+  // Sentinel returned by `RunReduceStage` while an async M12 compile is in
+  // flight or queued (distinct from `UINT64_MAX` runtime bailout).
+  static constexpr uint64_t kReducePending =
+      std::numeric_limits<uint64_t>::max() - 1;
+  // Returns matched row count (`== args.count` when `filter == nullptr`),
+  // `kReducePending` while async M12 Tier-up compiles (leaving `state_buf` and
+  // all `*exact_sums[i]` untouched), or `UINT64_MAX` on SQL error, `NaN` in
+  // `MIN`/`MAX(DOUBLE)`, count overflow, `miss_buf` exhaustion, or
+  // `ExactF64Sum` Wide OOM while leaving `state_buf` and all `*exact_sums[i]`
+  // intact on every `UINT64_MAX` failure (assuming distinct `ExactF64Sum*` per
+  // `kSumDouble` slot). Already-wide destinations commit without a second Wide
+  // allocation on single-segment calls.
   [[nodiscard]] uint64_t RunReduceStage(
       const ReduceStageArgs& args) const noexcept;
 

@@ -5694,6 +5694,7 @@ TEST(PipelineP3bTest, DecimalReductionSharesNullableInputsAcrossTransitions) {
 
 TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const Schema schema("t", {Column("x", ValueType::kInt64)});
   const Schema output(
       "o", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
@@ -15055,6 +15056,7 @@ TEST(PipelineP3bTest,
 
 TEST(PipelineP3bTest, UngroupedAggFusedSumDoubleLazyCompileAndMixedSiblingJit) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("ng0_agg_jit_" + RandomString()));
   const ScopeExit cleanup([&] { db->DeleteAll(); });
@@ -17298,6 +17300,7 @@ TEST(PipelineP3bTest, PartialAggGroupElisionAndUniqueReduceGuards) {
 TEST(PipelineP3bTest, UngroupedReduceStageMultiAggFilterAndNullMix) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const std::string prefix = "p3b_reduce_a2_" + RandomString();
   auto db_or = Database::Create(prefix);
   ASSERT_EQ(db_or.GetStatus(), Status::kSuccess);
@@ -17420,6 +17423,7 @@ TEST(PipelineP3bTest, UngroupedReduceStageMultiAggFilterAndNullMix) {
 TEST(PipelineP3bTest, UngroupedReduceStageAtomicOomPriorNanPartialAndCancel) {
   const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
   const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
   const bool jit_on = StageEvalEnabled() && JitInt64Kernels::Available() &&
                       !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
   auto finalize_one = [](OocGroupAggSink& sink,
@@ -17656,6 +17660,78 @@ TEST(PipelineP3bTest, UngroupedReduceStageAtomicOomPriorNanPartialAndCancel) {
 
     EXPECT_EQ(last.GetCode(), StatusCode::kQueryCanceled);
   }
+}
+
+TEST(PipelineP3bTest, M12AsyncReduceStagePendingSkipsGroupAggCompile) {
+  if (!StageEvalEnabled() || !JitInt64Kernels::Available() ||
+      platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") ||
+      ParallelWorkerCount(2) <= 1) {
+    GTEST_SKIP();
+  }
+  const char* prev_dump = platform::GetEnv("TINYLAMB_JIT_DUMP_DIR");
+  const std::string saved_dump = prev_dump != nullptr ? prev_dump : "";
+  const std::optional<ScopedEnvVar> clear_dump =
+      !saved_dump.empty() ? std::optional<ScopedEnvVar>(
+                                std::in_place, "TINYLAMB_JIT_DUMP_DIR", "")
+                          : std::nullopt;
+  const ScopedEnvVar async_env("TINYLAMB_JIT_SYNC", "0");
+  const ScopedEnvVar eager_jit("TINYLAMB_JIT_THRESHOLD_ROWS", "64");
+  const ScopedEnvVar eager_early("TINYLAMB_JIT_EARLY_PROMOTION_ROWS", "64");
+  const ScopeExit drain_guard([] { DrainBackgroundTasksForTest(); });
+  DrainBackgroundTasksForTest();
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  const Schema sc("d", {Column("x", ValueType::kInt64)});
+  const Schema out_sc(
+      "o", {Column("s", ValueType::kInt64), Column("c", ValueType::kInt64)});
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x")),
+      AggregateExpressionExp(AggregationType::kCount, nullptr),
+  };
+  const std::array<JitGroupAggSpec, 2> ga_specs{{
+      {.kind = JitStageAggKind::kSumInt64,
+       .meta_kind_byte = 1U,
+       .nullable = false},
+      {.kind = JitStageAggKind::kCountStar,
+       .meta_kind_byte = 0U,
+       .nullable = false,
+       .needs_count = true},
+  }};
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+  OocGroupAggSink sink(sc, {}, aggs, out_sc);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  DataChunk b(sc, 64);
+  for (int i = 0; i < 64; ++i) b.Append(Row({Value(int64_t{3})}));
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  ASSERT_SUCCESS(TileViewFromDataChunk(b, arena, &tile));
+
+  const std::array<StageAggBinding, 2> r_aggs{{
+      {.spec = ga_specs[0], .expr_index = StageAggBinding::kDirectInput},
+      {.spec = ga_specs[1], .expr_index = StageAggBinding::kDirectInput},
+  }};
+  ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+  const auto ga_while_pending =
+      JitInt64Kernels::LookupGroupedAggStage(ga_specs);
+  const bool ga_skipped = !ga_while_pending.has_value();
+  DrainBackgroundTasksForTest();
+  ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile));
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  const auto reduce_after = JitInt64Kernels::LookupReduceStage(r_aggs);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(src->Open(&ctx));
+  DataChunk out;
+  ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*src, &ctx, &out, 8));
+
+  ASSERT_TRUE(got);
+  ASSERT_EQ(out.Size(), 1U);
+  EXPECT_TRUE(ga_skipped);
+  EXPECT_FALSE(JitInt64Kernels::LookupGroupedAggStage(ga_specs).has_value());
+  EXPECT_TRUE(reduce_after.has_value());
+  EXPECT_GE(ctx.lamb_agg_jit_attempts.load(), 2U);
+  EXPECT_EQ(out.RowAt(0)[0].AsInt64(), 384);
+  EXPECT_EQ(out.RowAt(0)[1].AsInt64(), 128);
 }
 
 TEST(PipelineP3bTest, UngroupedAffineSumFactoringE7bAndSqlE2E) {

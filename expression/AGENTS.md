@@ -95,11 +95,10 @@ after clearing null-supplying columns via `Column::Projected`.
     guards (checked before `CanRunAsyncJit()` on pending batches) and
     `release`/`acquire` publication of `variant_fns` after `variant_jits`.
     While compiling (or on queue backpressure), `RunStage` executes `Tier C0`
-    and picks up the native pointer atomically at the next batch/morsel
-    boundary. (`CompileReduceStage`/`RunReduceStage` remain synchronous until
-    `OocGroupAggSink` supports atomic non-JIT fallback rollback and a
-    pending-state bypass without triggering synchronous
-    `CompileGroupedAggStage`.) Set
+    and `RunReduceStage` returns `kReducePending` (so `OocGroupAggSink` uses its
+    atomic non-JIT fallback without triggering `CompileGroupedAggStage`),
+    picking up the native pointer atomically at the next batch/morsel
+    boundary. Set
     `TINYLAMB_JIT_SYNC=1` (or run with `ParallelWorkerCount(2) <= 1` or a
     non-empty `TINYLAMB_JIT_DUMP_DIR`) for
     synchronous compilation; a main-thread TLS shutdown guard drains/stops the

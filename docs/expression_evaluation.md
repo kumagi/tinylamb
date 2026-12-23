@@ -309,12 +309,13 @@ context on every exit, including rejected compilations.
 Promotion rules (default: `JitDefaultThresholdRows()` = 1,024 rows, or early promotion at `JitEarlyPromotionRows()` = 1,024 rows on a full 1,024-row batch, overridable via `TINYLAMB_JIT_THRESHOLD_ROWS` / `TINYLAMB_JIT_EARLY_PROMOTION_ROWS`) live in executor
 code and `docs/jit_profile.md`. When `ParallelWorkerCount(2) > 1`,
 `TINYLAMB_JIT_DUMP_DIR` is unset/empty, and `TINYLAMB_JIT_SYNC` is unset/falsy
-(M12), lazy stage variants (`RunStage`) compile asynchronously via a
-single-flight job on the bounded `TrySubmitBackgroundTask` pool while the
-calling thread immediately executes `Tier C0` and swaps to the compiled function
-atomically at the next batch/morsel boundary. (`CompileReduceStage` and
-`RunReduceStage` remain synchronous until `OocGroupAggSink` supports atomic
-non-JIT fallback rollback and pending-state bypass.) **New JIT shapes must lower
+(M12), lazy stage (`RunStage`) and reduce-stage (`RunReduceStage`) variants
+compile asynchronously via a single-flight job on the bounded
+`TrySubmitBackgroundTask` pool while the calling thread immediately executes
+`Tier C0` (or returns `kReducePending` so `OocGroupAggSink` uses its atomic
+non-JIT fallback without compiling `GroupedAggStage`) and swaps to the
+compiled function atomically at the next batch/morsel boundary. **New JIT shapes
+must lower
 through the canonical LambIR `StageProgram` (`Tier C0` parity)**, not ad-hoc AST
 rewrites.
 

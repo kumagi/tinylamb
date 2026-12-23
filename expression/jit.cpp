@@ -3076,7 +3076,8 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
       Variant v, shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
       bool* permanent_error) const;
   StageFn EnsureVariant(Variant v, bool block_if_busy = false) noexcept;
-  ReduceFn EnsureReduceFn(bool two_limb) noexcept;
+  ReduceFn EnsureReduceFn(bool two_limb, bool block_if_busy = false) noexcept;
+  bool ScheduleReduceAsync(bool two_limb) noexcept;
   void ScheduleVariantAsync(Variant v) noexcept;
 #endif
   struct SameFrameAlias {
@@ -3099,6 +3100,7 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   PackedFn packed_selection{};
   array<std::atomic<ReduceFn>, 2> reduce_fns{};  // 0 = 3-limb, 1 = 2-limb
   array<std::atomic<uint64_t>, 2> reduce_failed_epoch{};
+  array<std::atomic<bool>, 2> reduce_in_flight{};
 #ifdef TINYLAMB_HAS_LLVM
   array<shared_ptr<const jit_detail::CompiledModuleHandle>, 2> reduce_jits{};
 #endif
@@ -5265,32 +5267,34 @@ OptK JitInt64Kernels::Impl::Compile(
               impl->reduce_aggs.capacity() * sizeof(StageAggBinding);
           if (!impl->output_charge.TryAdd(meta_bytes)) return nullptr;
           impl->recipe = std::move(rec);
-          const bool init_2l = impl->reduce_default_two_limb;
-          const size_t slot = init_2l ? 1U : 0U;
-          const char* sym =
-              init_2l ? "tinylamb_reduce_stage_2l" : "tinylamb_reduce_stage";
-          const LambScalar* flt =
-              impl->recipe->filter ? &*impl->recipe->filter : nullptr;
-          const StageOptResult* flt_opt =
-              (use_opt_facts && flt) ? &impl->recipe->filter_opt : nullptr;
-          const span<const StageOptResult> p_opts =
-              use_opt_facts
-                  ? span<const StageOptResult>{impl->recipe->proj_opts}
-                  : span<const StageOptResult>{};
-          IrUnit unit(sym);
-          CodegenBuilder(unit).EmitStage(
-              impl->recipe->program_ptrs, flt, {}, {}, impl->recipe->links, {},
-              impl->recipe->stage_ir, simd_width, use_opt_facts, nullptr, {},
-              CodegenBuilder::StageVariant::kEntry, nullptr, emit_wp_unchecked,
-              flt_opt, p_opts, impl->reduce_aggs, init_2l);
-          ApplyPreferVectorWidth(*unit.mod, tier, prefer_w);
-          auto jit = unit.Compile(sym, tier);
-          if (!jit) return nullptr;
-          ReduceFn rfn = jit->Lookup<ReduceFn>(sym);
-          if (!rfn) return nullptr;
-          initial_jit_bytes = jit->ChargedBytes();
-          impl->reduce_jits[slot] = std::move(jit);
-          impl->reduce_fns[slot].store(rfn, std::memory_order_release);
+          if (!jit_detail::CanRunAsyncJit()) {
+            const bool init_2l = impl->reduce_default_two_limb;
+            const size_t slot = init_2l ? 1U : 0U;
+            const char* sym =
+                init_2l ? "tinylamb_reduce_stage_2l" : "tinylamb_reduce_stage";
+            const LambScalar* flt =
+                impl->recipe->filter ? &*impl->recipe->filter : nullptr;
+            const StageOptResult* flt_opt =
+                (use_opt_facts && flt) ? &impl->recipe->filter_opt : nullptr;
+            const span<const StageOptResult> p_opts =
+                use_opt_facts
+                    ? span<const StageOptResult>{impl->recipe->proj_opts}
+                    : span<const StageOptResult>{};
+            IrUnit unit(sym);
+            CodegenBuilder(unit).EmitStage(
+                impl->recipe->program_ptrs, flt, {}, {}, impl->recipe->links,
+                {}, impl->recipe->stage_ir, simd_width, use_opt_facts, nullptr,
+                {}, CodegenBuilder::StageVariant::kEntry, nullptr,
+                emit_wp_unchecked, flt_opt, p_opts, impl->reduce_aggs, init_2l);
+            ApplyPreferVectorWidth(*unit.mod, tier, prefer_w);
+            auto jit = unit.Compile(sym, tier);
+            if (!jit) return nullptr;
+            ReduceFn rfn = jit->Lookup<ReduceFn>(sym);
+            if (!rfn) return nullptr;
+            initial_jit_bytes = jit->ChargedBytes();
+            impl->reduce_jits[slot] = std::move(jit);
+            impl->reduce_fns[slot].store(rfn, std::memory_order_release);
+          }
         } else {
           const auto sym = "tinylamb_scalar_stage";
           IrUnit unit(sym);
@@ -5786,7 +5790,23 @@ uint64_t JitInt64Kernels::RunReduceStage(
   const size_t slot = want_two_limb ? 1U : 0U;
   Impl::ReduceFn fn = impl_->reduce_fns[slot].load(std::memory_order_acquire);
 #ifdef TINYLAMB_HAS_LLVM
-  if (!fn) fn = impl_->EnsureReduceFn(want_two_limb);
+  if (!fn) {
+    const uint64_t failed_ep =
+        impl_->reduce_failed_epoch[slot].load(std::memory_order_acquire);
+    if (failed_ep == UINT64_MAX ||
+        (failed_ep != 0 && failed_ep == jit_detail::g_jit_reclaim_epoch.load(
+                                            std::memory_order_acquire))) {
+      return UINT64_MAX;
+    }
+    if (impl_->reduce_in_flight[slot].load(std::memory_order_acquire)) {
+      return kReducePending;
+    }
+    if (jit_detail::CanRunAsyncJit()) {
+      return impl_->ScheduleReduceAsync(want_two_limb) ? kReducePending
+                                                       : UINT64_MAX;
+    }
+    fn = impl_->EnsureReduceFn(want_two_limb);
+  }
 #endif
   if (!fn) return UINT64_MAX;
 
@@ -18614,8 +18634,70 @@ void JitInt64Kernels::Impl::ScheduleVariantAsync(Variant v) noexcept {
   }
 }
 
+bool JitInt64Kernels::Impl::ScheduleReduceAsync(bool two_limb) noexcept {
+  const size_t slot = two_limb ? 1U : 0U;
+  if (!recipe || !is_reduce) return false;
+  const auto failed_is_suppressed = [](uint64_t failed_ep) noexcept {
+    return failed_ep == UINT64_MAX ||
+           (failed_ep != 0 && failed_ep == jit_detail::g_jit_reclaim_epoch.load(
+                                               std::memory_order_acquire));
+  };
+  if (failed_is_suppressed(
+          reduce_failed_epoch[slot].load(std::memory_order_acquire))) {
+    return false;
+  }
+  const auto& mem_budget = ProcessMemoryBudget::Global();
+  const size_t col_limit = mem_budget.ColumnarPoolLimit();
+  if ((col_limit != 0 &&
+       col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
+      (mem_budget.Limit() != 0 &&
+       mem_budget.Limit() <
+           jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
+    return false;
+  }
+  const auto* cancel_flag = ThreadStatementCancelFlag();
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+    return false;
+  }
+  const int64_t deadline_ns = ThreadStatementDeadlineNs();
+  if (deadline_ns != 0 &&
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+              .count() >= deadline_ns) {
+    return false;
+  }
+  if (reduce_in_flight[slot].exchange(true, std::memory_order_acq_rel)) {
+    return true;
+  }
+  if (reduce_fns[slot].load(std::memory_order_acquire) != nullptr) {
+    reduce_in_flight[slot].store(false, std::memory_order_release);
+    return true;
+  }
+  shared_ptr<Impl> self = weak_from_this().lock();
+  if (!self) {
+    reduce_in_flight[slot].store(false, std::memory_order_release);
+    return false;
+  }
+  bool submitted = false;
+  try {
+    submitted = TrySubmitBackgroundTask(
+        [self = std::move(self), two_limb, slot]() noexcept {
+          if (!jit_detail::IsJitProcessExiting()) {
+            (void)self->EnsureReduceFn(two_limb, /*block_if_busy=*/true);
+          }
+          self->reduce_in_flight[slot].store(false, std::memory_order_release);
+        });
+  } catch (...) {
+    submitted = false;
+  }
+  if (!submitted) {
+    reduce_in_flight[slot].store(false, std::memory_order_release);
+  }
+  return true;
+}
+
 JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
-    bool two_limb) noexcept {
+    bool two_limb, bool block_if_busy) noexcept {
   const size_t slot = two_limb ? 1U : 0U;
   if (!recipe || !is_reduce) return nullptr;
   const auto failed_is_suppressed = [](uint64_t failed_ep) noexcept {
@@ -18627,8 +18709,12 @@ JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
           reduce_failed_epoch[slot].load(std::memory_order_acquire))) {
     return nullptr;
   }
-  std::unique_lock lk(variant_mu_, std::try_to_lock);
-  if (!lk.owns_lock()) return nullptr;
+  std::unique_lock lk(variant_mu_, std::defer_lock);
+  if (block_if_busy) {
+    lk.lock();
+  } else if (!lk.try_lock()) {
+    return nullptr;
+  }
   if (ReduceFn existing = reduce_fns[slot].load(std::memory_order_relaxed)) {
     return existing;
   }
