@@ -86,7 +86,10 @@ TEST_F(ExecutorTest, MembershipIndexOutlivesLargeCandidateVector) {
   for (size_t i = 0; i < rows.size(); ++i) {
     EXPECT_EQ(rows[i][1], Value(i % 2 == 0));
   }
-  EXPECT_GT(StatsValue(plan, "correlated_result_cache_hits="), 0) << plan;
+  EXPECT_NE(plan.find("rbo:apply_decorrelate"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("legacy_source_ms=0"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Pipeline:"), std::string::npos) << plan;
 }
 
 TEST_F(ExecutorTest, CachedMembershipKeepsUnknownAndNegation) {
@@ -247,25 +250,24 @@ TEST_F(ExecutorTest, SharedCteColumnsShadowOuterValuesInSubqueryCache) {
 }
 
 TEST_F(ExecutorTest, RelationalCorrelatedExistsCrossJoinSpillsUnderBudget) {
-  // A correlated EXISTS under a finite budget where the inner source still
-  // fits in memory; the correlated index stays populated and the result cache
-  // absorbs the 40000 repeated probes.
+  // Decorrelation lowers the correlated EXISTS under a finite query budget to
+  // SemiHashJoin + LeftHashJoin + HashAggregate while preserving all 40000
+  // cross-join rows.
   CreateWideTable(*rs_, "WideCrossExists", 200);
   ScopedQueryMemory memory(65536);
-  const auto rows = RelationalRun(
-      *rs_,
+  const std::string sql =
       "SELECT o.key FROM WideCrossExists AS o CROSS JOIN WideCrossExists "
       "AS b WHERE EXISTS (SELECT COUNT(*) FROM WideCrossExists WHERE "
-      "o.key = key HAVING COUNT(*) > 0);");
+      "o.key = key HAVING COUNT(*) > 0);";
+  const auto rows = RelationalRun(*rs_, sql);
+  const std::string plan = RelationalExplain(*rs_, sql, /*analyze=*/true);
+
   EXPECT_EQ(rows.size(), 40000U);
-  const std::string plan = RelationalExplain(
-      *rs_,
-      "SELECT o.key FROM WideCrossExists AS o CROSS JOIN WideCrossExists "
-      "AS b WHERE EXISTS (SELECT COUNT(*) FROM WideCrossExists WHERE "
-      "o.key = key HAVING COUNT(*) > 0);",
-      /*analyze=*/true);
-  EXPECT_GT(StatsValue(plan, "correlated_result_cache_hits="), 0);
-  EXPECT_NE(plan.find("spill_bytes="), std::string::npos);
+  EXPECT_NE(plan.find("rbo:apply_decorrelate"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("SemiHashJoin"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("legacy_source_ms=0"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("spill_bytes="), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Pipeline:"), std::string::npos) << plan;
 }
 
 TEST_F(ExecutorTest, RelationalAggregateSumEmptyAndDouble) {
@@ -307,20 +309,27 @@ TEST_F(ExecutorTest, RelationalExplainResultOnlyAndDerivedAlias) {
 }
 
 TEST_F(ExecutorTest, RelationalExplainWithClauseCteScan) {
-  // Cost-based CTE materialization (d3b8d914) cleanly inlines a 2-use 1-row
-  // constant CTE into both join inputs rather than materializing it.
-  const std::string plan = RelationalExplain(
-      *rs_,
+  // After retiring legacy CTE pre-inlining, both references to the 2-use CTE
+  // read a single producer via SharedCteScan.
+  constexpr const char* kSql =
       "WITH w AS (SELECT 1 AS x) SELECT * FROM w AS a JOIN w AS b ON "
-      "a.x = b.x;");
+      "a.x = b.x;";
+  const auto rows = RelationalRun(*rs_, kSql);
+  const std::string plan = RelationalExplain(*rs_, kSql);
+
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows[0][1], Value(int64_t{1}));
   EXPECT_EQ(plan.find("CteOrMissingScan"), std::string::npos) << plan;
-  EXPECT_EQ(plan.find("SharedCteScan"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("ValuesExecutor"), std::string::npos) << plan;
   EXPECT_NE(plan.find("PartitionedHashJoin"), std::string::npos) << plan;
   EXPECT_NE(plan.find("Rename: a"), std::string::npos) << plan;
   EXPECT_NE(plan.find("Rename: b"), std::string::npos) << plan;
-  const auto first_values = plan.find("ValuesExecutor");
-  ASSERT_NE(first_values, std::string::npos) << plan;
-  EXPECT_NE(plan.find("ValuesExecutor", first_values + 1), std::string::npos)
+  const auto first_scan = plan.find("SharedCteScan");
+  ASSERT_NE(first_scan, std::string::npos) << plan;
+  const auto second_scan = plan.find("SharedCteScan", first_scan + 1);
+  ASSERT_NE(second_scan, std::string::npos) << plan;
+  EXPECT_EQ(plan.find("SharedCteScan", second_scan + 1), std::string::npos)
       << plan;
 }
 

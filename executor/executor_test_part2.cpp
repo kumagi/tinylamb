@@ -838,27 +838,43 @@ TEST_F(ExecutorTest, RelationalInnerJoinOnEvaluatesCorrelatedOuterColumn) {
 
 TEST_F(ExecutorTest, RelationalIdenticalUncorrelatedSubqueriesShareResult) {
   // The two QueryExpression nodes are allocated independently by the SQL
-  // visitor. Structural caching must nevertheless execute the same scalar
-  // subquery once and serve the second occurrence from the shared result.
-  const std::string plan = RelationalExplain(
-      *rs_,
+  // visitor. Decorrelation and shared-CTE lowering must compute the identical
+  // scalar aggregate once (one SharedCteMaterialize) and feed both join inputs
+  // via SharedCteScan.
+  const std::string query =
       "SELECT key, (SELECT MAX(key) FROM SampleTable) AS first_value, "
       "(SELECT MAX(key) FROM SampleTable) AS second_value "
-      "FROM SampleTable ORDER BY key;",
-      /*analyze=*/true, /*force_relational=*/true);
-  const auto first = plan.find("call=%");
-  ASSERT_NE(first, std::string::npos) << plan;
-  const auto second = plan.find("call=%", first + 1);
-  ASSERT_NE(second, std::string::npos) << plan;
-  EXPECT_LT(second, plan.find('\n', first)) << plan;
-  auto target = [&](size_t i) {
-    const auto pos = i + 6;
-    return plan.substr(pos, plan.find_first_not_of("0123456789", pos) - pos);
-  };
-  EXPECT_EQ(target(first), target(second)) << plan;
-  EXPECT_NE(plan.find("correlated_result_cache_hits="), std::string::npos)
+      "FROM SampleTable ORDER BY key;";
+  const auto rows = RelationalRun(*rs_, query);
+  const std::string plan = RelationalExplain(*rs_, query, /*analyze=*/true,
+                                             /*force_relational=*/true);
+
+  ASSERT_EQ(rows.size(), 4U);
+  for (size_t i = 0; i < rows.size(); ++i) {
+    EXPECT_EQ(rows[i][0], Value(static_cast<int64_t>(i)));
+    EXPECT_EQ(rows[i][1], Value(int64_t{3}));
+    EXPECT_EQ(rows[i][2], Value(int64_t{3}));
+  }
+  EXPECT_EQ(plan.find("call=%"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("legacy_source_ms=0"), std::string::npos) << plan;
+  const auto runtime_pos = plan.find("Runtime:");
+  ASSERT_NE(runtime_pos, std::string::npos) << plan;
+  const std::string plan_section = plan.substr(0, runtime_pos);
+  const auto first_scan = plan_section.find("SharedCteScan");
+  ASSERT_NE(first_scan, std::string::npos) << plan;
+  const auto second_scan = plan_section.find("SharedCteScan", first_scan + 1);
+  ASSERT_NE(second_scan, std::string::npos) << plan;
+  EXPECT_EQ(plan_section.find("SharedCteScan", second_scan + 1),
+            std::string::npos)
       << plan;
-  EXPECT_NE(plan.find("Pipeline:"), std::string::npos) << plan;
+  const auto pipeline_pos = plan.find("Pipeline:");
+  ASSERT_NE(pipeline_pos, std::string::npos) << plan;
+  const std::string pipeline = plan.substr(pipeline_pos);
+  const auto first_mat = pipeline.find("(SharedCteMaterialize)");
+  ASSERT_NE(first_mat, std::string::npos) << plan;
+  EXPECT_EQ(pipeline.find("(SharedCteMaterialize)", first_mat + 1),
+            std::string::npos)
+      << plan;
 }
 
 TEST_F(ExecutorTest, RelationalCorrelatedDerivedSubqueryUsesApplyCache) {
@@ -898,7 +914,14 @@ TEST_F(ExecutorTest, RelationalCorrelatedAggregatePreservesTypedKeys) {
   EXPECT_EQ(date_rows[1][1], Value(int64_t{2}));
   EXPECT_EQ(date_rows[2][1], Value(int64_t{1}));
   const std::string date_plan = RelationalExplain(*rs_, date_query, true);
-  EXPECT_NE(date_plan.find("SCALAR_SUBQUERY(...)"), std::string::npos)
+  EXPECT_EQ(date_plan.find("SCALAR_SUBQUERY(...)"), std::string::npos)
+      << date_plan;
+  EXPECT_NE(date_plan.find("rbo:apply_decorrelate"), std::string::npos)
+      << date_plan;
+  EXPECT_NE(date_plan.find("PartitionedHashJoin null_safe=true"),
+            std::string::npos)
+      << date_plan;
+  EXPECT_NE(date_plan.find("legacy_source_ms=0"), std::string::npos)
       << date_plan;
   EXPECT_NE(date_plan.find("Pipeline:"), std::string::npos) << date_plan;
 
@@ -914,7 +937,14 @@ TEST_F(ExecutorTest, RelationalCorrelatedAggregatePreservesTypedKeys) {
   EXPECT_EQ(unsigned_rows[2][1], Value(int64_t{1}));
   const std::string unsigned_plan =
       RelationalExplain(*rs_, unsigned_query, true);
-  EXPECT_NE(unsigned_plan.find("SCALAR_SUBQUERY(...)"), std::string::npos)
+  EXPECT_EQ(unsigned_plan.find("SCALAR_SUBQUERY(...)"), std::string::npos)
+      << unsigned_plan;
+  EXPECT_NE(unsigned_plan.find("rbo:apply_decorrelate"), std::string::npos)
+      << unsigned_plan;
+  EXPECT_NE(unsigned_plan.find("PartitionedHashJoin null_safe=true"),
+            std::string::npos)
+      << unsigned_plan;
+  EXPECT_NE(unsigned_plan.find("legacy_source_ms=0"), std::string::npos)
       << unsigned_plan;
   EXPECT_NE(unsigned_plan.find("Pipeline:"), std::string::npos)
       << unsigned_plan;
