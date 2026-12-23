@@ -514,7 +514,7 @@ TEST_F(OptimizerTest, MergeSemiJoinRuleBuildsSortedProbeOnlyPlan) {
           .estimated_rows = static_cast<double>(right->EmitRowCount())}};
   const cascades::ImplementationRule* rule = nullptr;
   for (const auto& candidate : DefaultImplementationRules().Rules()) {
-    if (candidate.Name() == "semi_merge_join") {
+    if (candidate.Name() == "merge_join") {
       rule = &candidate;
       break;
     }
@@ -570,7 +570,7 @@ TEST_F(OptimizerTest, MergeSemiJoinRuleCarriesInequalityResidual) {
           .estimated_rows = static_cast<double>(right->EmitRowCount())}};
   const cascades::ImplementationRule* rule = nullptr;
   for (const auto& candidate : DefaultImplementationRules().Rules()) {
-    if (candidate.Name() == "semi_merge_join") {
+    if (candidate.Name() == "merge_join") {
       rule = &candidate;
       break;
     }
@@ -610,18 +610,22 @@ TEST_F(OptimizerTest, SortDistinctRuleAddsSortForUnorderedInput) {
 
   const cascades::ImplementationRule* sort_distinct_rule = nullptr;
   for (const auto& rule : DefaultImplementationRules().Rules()) {
-    if (rule.Name() == "sort_distinct") {
+    if (rule.Name() == "distinct") {
       sort_distinct_rule = &rule;
       break;
     }
   }
   ASSERT_NE(sort_distinct_rule, nullptr);
-  const auto alternatives = sort_distinct_rule->Apply(
+  const auto raw_alternatives = sort_distinct_rule->Apply(
       memo, child_group, logical, children, cascades::PhysicalProperties{},
       cascades::RuleContext::Empty());
-  ASSERT_EQ(alternatives.size(), 1U);
-  const auto distinct =
-      std::dynamic_pointer_cast<SortDistinctPlan>(alternatives.front().plan);
+  std::shared_ptr<SortDistinctPlan> distinct;
+  for (const auto& alt : raw_alternatives) {
+    if (const auto sd = std::dynamic_pointer_cast<SortDistinctPlan>(alt.plan)) {
+      distinct = sd;
+      break;
+    }
+  }
   ASSERT_NE(distinct, nullptr);
   EXPECT_NE(std::dynamic_pointer_cast<SortPlan>(distinct->Child()), nullptr);
   ASSERT_SUCCESS(context.PreCommit());
@@ -1629,7 +1633,7 @@ TEST_F(OptimizerTest,
       BinaryOperation::kEquals, ConstantValueExp(Value(0)));
   const cascades::ImplementationRule* skip_scan_rule = nullptr;
   for (const auto& candidate : DefaultImplementationRules().Rules()) {
-    if (candidate.Name() == "skip_scan_distinct") {
+    if (candidate.Name() == "distinct") {
       skip_scan_rule = &candidate;
       break;
     }
@@ -1647,9 +1651,17 @@ TEST_F(OptimizerTest,
     std::vector<cascades::BestPlan> children{cascades::BestPlan{
         .plan = scan,
         .estimated_rows = static_cast<double>(scan->EmitRowCount())}};
-    return skip_scan_rule->Apply(memo, child_group, logical, children,
-                                 cascades::PhysicalProperties{},
-                                 cascades::RuleContext::Empty());
+    const auto all = skip_scan_rule->Apply(memo, child_group, logical, children,
+                                           cascades::PhysicalProperties{},
+                                           cascades::RuleContext::Empty());
+    std::vector<cascades::PlanAlternative> skip;
+    for (const auto& alt : all) {
+      if (std::dynamic_pointer_cast<SkipScanDistinctPlan>(alt.plan) !=
+          nullptr) {
+        skip.push_back(alt);
+      }
+    }
+    return skip;
   };
 
   const auto with_residual = apply_rule(mod_predicate);

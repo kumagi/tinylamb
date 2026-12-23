@@ -5406,7 +5406,7 @@ TEST(CascadesTest, CardinalityOracleAndCeFeedbackAffectLocalCostAndExplain) {
   {
     const ImplementationRule* anti_rule = nullptr;
     for (const auto& r : DefaultImplementationRules().Rules()) {
-      if (r.Name() == "anti_hash_join") {
+      if (r.Name() == "hash_join") {
         anti_rule = &r;
         break;
       }
@@ -6547,15 +6547,15 @@ TEST(CascadesTest, GroupCardinalityUnifiesSemiBandJoinOrderAndScan) {
                                   ColumnValueExp(ColumnName("b", "k")))});
     ImplementationRuleSet ir = DefaultImplementationRules();
     EXPECT_TRUE(ir.Remove(drop_rule));
-    (void)ir.Remove("semi_nested_loop");
+    (void)ir.Remove("nested_loop_join");
     RuleContext ctx;
     ctx.tables = {{"a", ta}, {"b", tb}};
     ctx.statistics = {{"a", sta}, {"b", stb}};
     SearchEngine search(std::move(memo), empty_rules);
     return search.Optimize(sg, PhysicalProperties{}, ir, ctx);
   };
-  const auto hash_semi = run_semi("semi_merge_join");
-  const auto merge_semi = run_semi("semi_hash_join");
+  const auto hash_semi = run_semi("merge_join");
+  const auto merge_semi = run_semi("hash_join");
 
   // 2. BandJoin vs CrossJoin+Sel (nested_loop_join) vs batch_nested_loop.
   const auto run_band = [&](std::initializer_list<std::string_view> drops) {

@@ -370,9 +370,16 @@ TEST_F(SortShapeTest, IncrementalSortKeepsItsSuffixCollation) {
   auto logical = SortLogical(root, KKey());
   logical.target_list.emplace_back("name", NameKey());
   logical.sort_ascending.push_back(true);
-  const auto alternatives = RuleByName("sort").Apply(
+  const auto raw_alternatives = RuleByName("sort").Apply(
       memo, root, logical, {BestPlan{.plan = input, .estimated_rows = 2}},
       PhysicalProperties{}, RuleContext::Empty());
+  std::vector<PlanAlternative> alternatives;
+  for (const auto& alt : raw_alternatives) {
+    if (alt.plan != nullptr &&
+        alt.plan->NodeKind() == PlanKind::kIncrementalSort) {
+      alternatives.push_back(alt);
+    }
+  }
   ASSERT_EQ(alternatives.size(), 1U);
   auto context = database_->BeginContext();
   const auto executor = alternatives[0].plan->EmitExecutor(context);
@@ -394,11 +401,18 @@ TEST_F(SortShapeTest, SortedDistinctRequiresTheSameCollationAsItsInput) {
   const auto root = memo.Build({"leaf"});
   const LogicalExpression logical{.operation = LogicalOperator::kDistinct,
                                   .children = {root}};
-  const auto alternatives =
-      RuleByName("sort_distinct")
+  const auto raw_alternatives =
+      RuleByName("distinct")
           .Apply(memo, root, logical,
                  {BestPlan{.plan = input, .estimated_rows = 3}},
                  PhysicalProperties{}, RuleContext::Empty());
+  std::vector<PlanAlternative> alternatives;
+  for (const auto& alt : raw_alternatives) {
+    if (alt.plan != nullptr &&
+        alt.plan->NodeKind() == PlanKind::kSortDistinct) {
+      alternatives.push_back(alt);
+    }
+  }
   ASSERT_EQ(alternatives.size(), 1U);
   auto context = database_->BeginContext();
   const auto executor = alternatives[0].plan->EmitExecutor(context);

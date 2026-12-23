@@ -361,8 +361,11 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       << "Missing Stage 1a RBO passes (" << missing_s1a.size()
       << "): " << ::testing::PrintToString(missing_s1a);
 
-  EXPECT_FALSE(DefaultImplementationRules().Rules().empty());
-  EXPECT_TRUE(DefaultImplementationRules().Contains("mark_single_join"));
+  ASSERT_EQ(DefaultImplementationRules().Rules().size(), 25U);
+  EXPECT_TRUE(DefaultImplementationRules().Contains("scan"));
+  EXPECT_TRUE(DefaultImplementationRules().Contains("set_operation"));
+  EXPECT_TRUE(DefaultImplementationRules().Contains("cte"));
+  EXPECT_TRUE(DefaultImplementationRules().Contains("hash_join"));
 
   const auto seen_root = [&](std::string_view rule) {
     return capture.root_rules.contains(std::string(rule));
@@ -370,10 +373,8 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
   const auto seen_text = [&](std::string_view needle) {
     return capture.all_text.find(needle) != std::string::npos;
   };
-  EXPECT_TRUE(seen_root("full_scan") || seen_text("FullScan"))
-      << "Missing FullScan";
-  EXPECT_TRUE(seen_root("index_scan") || seen_text("IndexScan"))
-      << "Missing IndexScan";
+  EXPECT_TRUE(seen_root("scan") || seen_text("FullScan")) << "Missing FullScan";
+  EXPECT_TRUE(seen_text("IndexScan")) << "Missing IndexScan";
   EXPECT_TRUE(seen_root("sort") || seen_text("BufferedSort"))
       << "Missing BufferedSort";
   EXPECT_TRUE(seen_root("topn") || seen_text("TopN")) << "Missing TopN";
@@ -384,13 +385,11 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
   EXPECT_TRUE(seen_root("window") || seen_text("Window")) << "Missing Window";
   EXPECT_TRUE(seen_root("hash_join") || seen_text("HashJoin"))
       << "Missing HashJoin";
-  EXPECT_TRUE(seen_root("outer_hash_join") || seen_text("LeftHashJoin") ||
-              seen_text("RightHashJoin") || seen_text("FullOuter"))
+  EXPECT_TRUE(seen_text("LeftHashJoin") || seen_text("RightHashJoin") ||
+              seen_text("FullOuter"))
       << "Missing OuterJoin";
-  EXPECT_TRUE(seen_root("semi_hash_join") || seen_text("Semi"))
-      << "Missing SemiJoin";
-  EXPECT_TRUE(seen_root("anti_hash_join") || seen_text("Anti"))
-      << "Missing AntiJoin";
+  EXPECT_TRUE(seen_text("Semi")) << "Missing SemiJoin";
+  EXPECT_TRUE(seen_text("Anti")) << "Missing AntiJoin";
   EXPECT_TRUE(seen_root("band_join") || seen_text("BandJoin"))
       << "Missing BandJoin";
   EXPECT_TRUE(seen_root("nested_loop_join") || seen_text("NestedLoop"))
@@ -400,17 +399,15 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
   EXPECT_TRUE(seen_root("distinct") || seen_text("HashDistinct") ||
               seen_text("SortDistinct") || seen_text("SkipScanDistinct"))
       << "Missing Distinct";
-  EXPECT_TRUE(seen_root("union") || seen_text("Union") ||
+  EXPECT_TRUE(seen_root("set_operation") || seen_text("Union") ||
               seen_text("SetOperation"))
       << "Missing Union";
-  EXPECT_TRUE(seen_root("union_all") || seen_text("UnionAll") ||
-              seen_text("MergeAppend") || seen_text("SetOperation"))
+  EXPECT_TRUE(seen_text("UnionAll") || seen_text("MergeAppend") ||
+              seen_text("SetOperation"))
       << "Missing UnionAll";
-  EXPECT_TRUE(seen_root("intersect") || seen_text("Intersect") ||
-              seen_text("SetOperation"))
+  EXPECT_TRUE(seen_text("Intersect") || seen_text("SetOperation"))
       << "Missing Intersect";
-  EXPECT_TRUE(seen_root("except") || seen_text("Except") ||
-              seen_text("SetOperation"))
+  EXPECT_TRUE(seen_text("Except") || seen_text("SetOperation"))
       << "Missing Except";
   EXPECT_TRUE(seen_root("unnest") || seen_text("Unnest")) << "Missing Unnest";
   EXPECT_TRUE(seen_root("sample") || seen_text("Sample")) << "Missing Sample";

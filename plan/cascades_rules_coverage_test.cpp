@@ -1273,13 +1273,20 @@ double EvaluateFullScanRuleCost(const cascades::Memo& memo,
                                 const cascades::PhysicalProperties& props) {
   for (const cascades::ImplementationRule& rule :
        DefaultImplementationRules().Rules()) {
-    if (rule.Name() == "full_scan") {
+    if (rule.Name() == "scan") {
       const std::vector<cascades::PlanAlternative> alternatives = rule.Apply(
           memo, group, memo.Get(group).expressions.front(), {}, props, context);
-      if (alternatives.empty()) {
-        return std::numeric_limits<double>::quiet_NaN();
+      for (const auto& alt : alternatives) {
+        const PlanBase* cur = alt.plan.get();
+        while (cur != nullptr && cur->PlanChildren().size() == 1 &&
+               cur->NodeKind() != PlanKind::kFullScan) {
+          cur = cur->PlanChildren().front();
+        }
+        if (cur != nullptr && cur->NodeKind() == PlanKind::kFullScan) {
+          return alt.local_cost;
+        }
       }
-      return alternatives.front().local_cost;
+      return std::numeric_limits<double>::quiet_NaN();
     }
   }
   return std::numeric_limits<double>::quiet_NaN();

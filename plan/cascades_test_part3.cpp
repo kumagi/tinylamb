@@ -2062,8 +2062,7 @@ TEST(CascadesTest, OuterNestedLoopPlansNonEquiLeftJoin) {
     // No catalog tables here (scans need them), and the hash/merge outer
     // rule cannot serve a non-equi predicate, so the only remaining outer
     // implementation is the nested loop.
-    if (rule.Name() != "index_scan" && rule.Name() != "full_scan" &&
-        rule.Name() != "outer_hash_join") {
+    if (rule.Name() != "scan" && rule.Name() != "hash_join") {
       rules.Add(rule);
     }
   }

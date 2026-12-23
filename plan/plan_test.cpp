@@ -3135,7 +3135,7 @@ TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
 
   const cascades::ImplementationRule* scan_rule = nullptr;
   for (const auto& rule : DefaultImplementationRules().Rules()) {
-    if (rule.Name() == "full_scan") {
+    if (rule.Name() == "scan") {
       scan_rule = &rule;
       break;
     }
@@ -3164,7 +3164,18 @@ TEST_F(PlanTest, SearchIndexCboSelectivityCrossoverAndSafetyGuards) {
     props.limit_hint = limit_hint;
     const auto alts = scan_rule->Apply(memo, root, le, {}, props, rctx);
     EXPECT_EQ(ctx.Abort(), Status::kSuccess);
-    return alts;
+    std::vector<cascades::PlanAlternative> full;
+    for (const auto& alt : alts) {
+      const PlanBase* cur = alt.plan.get();
+      while (cur != nullptr && cur->PlanChildren().size() == 1 &&
+             cur->NodeKind() != PlanKind::kFullScan) {
+        cur = cur->PlanChildren().front();
+      }
+      if (cur != nullptr && cur->NodeKind() == PlanKind::kFullScan) {
+        full.push_back(alt);
+      }
+    }
+    return full;
   };
 
   // Baseline unindexed cost for SearchCboTbl.

@@ -1128,6 +1128,8 @@ void AttachPlanExplainInfo(PlanAlternative& alternative,
 
 class ImplementationRule {
  public:
+  static_assert(kLogicalOperatorCount <= 64U,
+                "ImplementationRule target_mask_ supports up to 64 operators");
   using Implement = std::function<std::vector<PlanAlternative>(
       GroupId, const Memo&, const Bindings&, const LogicalExpression&,
       const std::vector<struct BestPlan>&, const PhysicalProperties&,
@@ -1138,11 +1140,21 @@ class ImplementationRule {
       : name_(std::move(name)),
         pattern_(std::move(pattern)),
         implement_(std::move(implement)),
-        target_(target) {}
+        target_mask_(target ? OpBit(*target) : 0U) {}
+
+  ImplementationRule(std::string name, Pattern pattern, Implement implement,
+                     std::initializer_list<LogicalOperator> targets)
+      : name_(std::move(name)),
+        pattern_(std::move(pattern)),
+        implement_(std::move(implement)) {
+    for (const LogicalOperator op : targets) {
+      target_mask_ |= OpBit(op);
+    }
+  }
 
   [[nodiscard]] const std::string& Name() const { return name_; }
   [[nodiscard]] bool MayApply(LogicalOperator operation) const {
-    return !target_ || *target_ == operation;
+    return target_mask_ == 0U || (target_mask_ & OpBit(operation)) != 0U;
   }
   [[nodiscard]] std::vector<PlanAlternative> Apply(
       const Memo& memo, GroupId group, const LogicalExpression& expression,
@@ -1150,10 +1162,16 @@ class ImplementationRule {
       const PhysicalProperties& properties, const RuleContext& context) const;
 
  private:
+  static constexpr uint64_t OpBit(LogicalOperator operation) noexcept {
+    const auto idx = static_cast<size_t>(operation);
+    return idx < kLogicalOperatorCount ? (uint64_t{1} << idx) : 0U;
+  }
+
   std::string name_;
   Pattern pattern_;
   Implement implement_;
-  std::optional<LogicalOperator> target_;
+  // 0 matches every LogicalOperator; otherwise bit (1 << op) must be set.
+  uint64_t target_mask_{0U};
 };
 
 class ImplementationRuleSet {

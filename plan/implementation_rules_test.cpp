@@ -93,6 +93,48 @@ const ImplementationRule& FindRule(std::string_view name) {
   return DefaultImplementationRules().Rules().front();
 }
 
+PlanKind LeafScanKind(const PlanBase* p) {
+  while (p != nullptr && p->PlanChildren().size() == 1 &&
+         p->NodeKind() != PlanKind::kFullScan &&
+         p->NodeKind() != PlanKind::kIndexScan &&
+         p->NodeKind() != PlanKind::kIndexOnlyScan &&
+         p->NodeKind() != PlanKind::kBitmapScan) {
+    p = p->PlanChildren().front();
+  }
+  return p != nullptr ? p->NodeKind() : PlanKind::kEmpty;
+}
+
+std::vector<PlanAlternative> FilterAlts(const std::vector<PlanAlternative>& in,
+                                        auto pred) {
+  std::vector<PlanAlternative> out;
+  for (const PlanAlternative& alt : in) {
+    if (alt.plan != nullptr && pred(alt.plan.get())) {
+      out.push_back(alt);
+    }
+  }
+  return out;
+}
+
+std::vector<PlanAlternative> FullScanAlts(
+    const std::vector<PlanAlternative>& in) {
+  return FilterAlts(in, [](const PlanBase* p) {
+    return LeafScanKind(p) == PlanKind::kFullScan;
+  });
+}
+
+std::vector<PlanAlternative> IndexScanAlts(
+    const std::vector<PlanAlternative>& in) {
+  return FilterAlts(in, [](const PlanBase* p) {
+    return LeafScanKind(p) != PlanKind::kFullScan;
+  });
+}
+
+std::vector<PlanAlternative> KindAlts(const std::vector<PlanAlternative>& in,
+                                      PlanKind kind) {
+  return FilterAlts(
+      in, [kind](const PlanBase* p) { return p->NodeKind() == kind; });
+}
+
 Expression MakeEq(std::string_view lt, std::string_view lc, std::string_view rt,
                   std::string_view rc,
                   BinaryOperation op = BinaryOperation::kEquals) {
@@ -171,16 +213,64 @@ class ImplementationRulesTest : public ::testing::Test {
 TEST_F(ImplementationRulesTest, DefaultRuleSetHas44ConsolidatedRules) {
   const ImplementationRuleSet& rules = DefaultImplementationRules();
 
-  EXPECT_EQ(rules.Rules().size(), 47U);
-  for (const std::string_view present :
-       {"sort", "outer_hash_join", "outer_merge_join", "nested_loop_join",
-        "outer_nested_loop", "semi_nested_loop", "anti_nested_loop",
-        "mark_single_join", "cte_anchor", "cte_producer", "cte_consumer"}) {
+  EXPECT_EQ(rules.Rules().size(), 25U);
+  for (const std::string_view present : {"dummy_scan",
+                                         "values",
+                                         "derived_plan",
+                                         "unnest",
+                                         "apply",
+                                         "recursive_cte",
+                                         "cte",
+                                         "scan",
+                                         "selection",
+                                         "sample",
+                                         "projection",
+                                         "aggregation",
+                                         "sort",
+                                         "window",
+                                         "topn",
+                                         "empty",
+                                         "distinct",
+                                         "set_operation",
+                                         "limit",
+                                         "hash_join",
+                                         "merge_join",
+                                         "band_join",
+                                         "index_join",
+                                         "late_materialization_join",
+                                         "nested_loop_join"}) {
     EXPECT_TRUE(rules.Contains(present)) << present;
   }
-  for (const std::string_view removed :
-       {"sort_external_merge", "batch_nested_loop", "batch_nested_loop_outer",
-        "batch_nested_loop_semi", "batch_nested_loop_anti"}) {
+  for (const std::string_view removed : {"index_scan",
+                                         "full_scan",
+                                         "sort_incremental",
+                                         "sort_external_merge",
+                                         "sort_distinct",
+                                         "skip_scan_distinct",
+                                         "union",
+                                         "union_all",
+                                         "intersect",
+                                         "intersect_all",
+                                         "except",
+                                         "except_all",
+                                         "outer_hash_join",
+                                         "semi_hash_join",
+                                         "anti_hash_join",
+                                         "mark_single_join",
+                                         "outer_merge_join",
+                                         "semi_merge_join",
+                                         "anti_merge_join",
+                                         "outer_nested_loop",
+                                         "semi_nested_loop",
+                                         "anti_nested_loop",
+                                         "cross_join",
+                                         "cte_anchor",
+                                         "cte_producer",
+                                         "cte_consumer",
+                                         "batch_nested_loop",
+                                         "batch_nested_loop_outer",
+                                         "batch_nested_loop_semi",
+                                         "batch_nested_loop_anti"}) {
     EXPECT_FALSE(rules.Contains(removed)) << removed;
   }
 }
@@ -191,8 +281,8 @@ TEST_F(ImplementationRulesTest, OuterHashAndOuterMergeAreIndependentRules) {
   const std::vector<BestPlan> children{
       BestPlan{.plan = MakeValuesLeaf("l"), .estimated_rows = 10.0},
       BestPlan{.plan = MakeValuesLeaf("r"), .estimated_rows = 20.0}};
-  const ImplementationRule& outer_hash = FindRule("outer_hash_join");
-  const ImplementationRule& outer_merge = FindRule("outer_merge_join");
+  const ImplementationRule& outer_hash = FindRule("hash_join");
+  const ImplementationRule& outer_merge = FindRule("merge_join");
   const std::vector<std::pair<uint8_t, JoinKind>> kinds{
       {0, JoinKind::kLeftOuter},
       {1, JoinKind::kRightOuter},
@@ -257,11 +347,11 @@ TEST_F(ImplementationRulesTest,
   const std::vector<BestPlan> children{
       BestPlan{.plan = MakeValuesLeaf("l"), .estimated_rows = 10.0},
       BestPlan{.plan = MakeValuesLeaf("r"), .estimated_rows = 20.0}};
-  const ImplementationRule& outer_nl = FindRule("outer_nested_loop");
-  const ImplementationRule& outer_hash = FindRule("outer_hash_join");
-  const ImplementationRule& outer_merge = FindRule("outer_merge_join");
+  const ImplementationRule& outer_nl = FindRule("nested_loop_join");
+  const ImplementationRule& outer_hash = FindRule("hash_join");
+  const ImplementationRule& outer_merge = FindRule("merge_join");
   ImplementationRuleSet no_outer_hash = DefaultImplementationRules();
-  ASSERT_TRUE(no_outer_hash.Remove("outer_hash_join"));
+  ASSERT_TRUE(no_outer_hash.Remove("hash_join"));
   RuleContext no_hash_ctx;
   no_hash_ctx.implementation_rules = &no_outer_hash;
   const Expression equi = MakeEq("l", "k", "r", "k");
@@ -358,10 +448,10 @@ TEST_F(ImplementationRulesTest,
     std::string_view merge_name;
   };
   const std::vector<Case> cases{
-      {LogicalOperator::kSemiJoin, JoinKind::kSemi, "semi_nested_loop",
-       "semi_hash_join", "semi_merge_join"},
-      {LogicalOperator::kAntiJoin, JoinKind::kAnti, "anti_nested_loop",
-       "anti_hash_join", "anti_merge_join"},
+      {LogicalOperator::kSemiJoin, JoinKind::kSemi, "nested_loop_join",
+       "hash_join", "merge_join"},
+      {LogicalOperator::kAntiJoin, JoinKind::kAnti, "nested_loop_join",
+       "hash_join", "merge_join"},
   };
 
   for (const Case& tc : cases) {
@@ -412,7 +502,7 @@ TEST_F(ImplementationRulesTest,
                     .empty());
   }
 
-  const ImplementationRule& anti_nl = FindRule("anti_nested_loop");
+  const ImplementationRule& anti_nl = FindRule("nested_loop_join");
   LogicalExpression naa = memo.Get(root).expressions.front();
   naa.operation = LogicalOperator::kAntiJoin;
   naa.join_type = static_cast<uint8_t>(JoinKind::kNullAwareAnti);
@@ -567,8 +657,8 @@ TEST_F(ImplementationRulesTest,
   mid_ctx.operator_memory_budget_bytes = 4096;
   for (const auto& [op, name] :
        std::vector<std::pair<LogicalOperator, std::string_view>>{
-           {LogicalOperator::kSemiJoin, "semi_hash_join"},
-           {LogicalOperator::kAntiJoin, "anti_hash_join"}}) {
+           {LogicalOperator::kSemiJoin, "hash_join"},
+           {LogicalOperator::kAntiJoin, "hash_join"}}) {
     SCOPED_TRACE(name);
     const ImplementationRule& rule = FindRule(name);
     LogicalExpression le = memo.Get(root).expressions.front();
@@ -617,7 +707,7 @@ TEST_F(ImplementationRulesTest,
   naa.join_type = static_cast<uint8_t>(JoinKind::kNullAwareAnti);
   naa.predicate = equi;
   EXPECT_EQ(
-      FindRule("anti_hash_join")
+      FindRule("hash_join")
           .Apply(memo, root, naa, skew_children, PhysicalProperties{}, fit_ctx)
           .size(),
       1U);
@@ -740,20 +830,20 @@ TEST_F(ImplementationRulesTest,
                    fact_scan, 40000.0, false, false, /*budget=*/64),
             std::nullopt);
 
-  EXPECT_EQ(run_df("semi_hash_join", LogicalOperator::kSemiJoin, 0, fact_scan,
+  EXPECT_EQ(run_df("hash_join", LogicalOperator::kSemiJoin, 0, fact_scan,
                    40000.0, dim_scan, 5.0),
             std::optional<bool>(false));
-  EXPECT_EQ(run_df("outer_hash_join", LogicalOperator::kOuterJoin, 0, dim_scan,
-                   5.0, fact_scan, 40000.0),
+  EXPECT_EQ(run_df("hash_join", LogicalOperator::kOuterJoin, 0, dim_scan, 5.0,
+                   fact_scan, 40000.0),
             std::optional<bool>(true));
-  EXPECT_EQ(run_df("outer_hash_join", LogicalOperator::kOuterJoin, 0, fact_scan,
+  EXPECT_EQ(run_df("hash_join", LogicalOperator::kOuterJoin, 0, fact_scan,
                    40000.0, dim_scan, 5.0),
             std::nullopt);
-  EXPECT_EQ(run_df("outer_hash_join", LogicalOperator::kOuterJoin, 1, fact_scan,
+  EXPECT_EQ(run_df("hash_join", LogicalOperator::kOuterJoin, 1, fact_scan,
                    40000.0, dim_scan, 5.0),
             std::optional<bool>(false));
-  EXPECT_EQ(run_df("outer_hash_join", LogicalOperator::kOuterJoin, 1, dim_scan,
-                   5.0, fact_scan, 40000.0),
+  EXPECT_EQ(run_df("hash_join", LogicalOperator::kOuterJoin, 1, dim_scan, 5.0,
+                   fact_scan, 40000.0),
             std::nullopt);
 
   // The plan-stat build side (fact) is estimated to spill, while the cheap
@@ -818,13 +908,10 @@ TEST_F(ImplementationRulesTest, ScanAndIndexJoinEarlyExitsOnUnindexedInputs) {
   const LogicalExpression dim_le{.operation = LogicalOperator::kScan,
                                  .table = "dim"};
 
-  EXPECT_TRUE(FindRule("index_scan")
-                  .Apply(memo, gdim, dim_le, {}, PhysicalProperties{}, rctx)
-                  .empty());
-  EXPECT_EQ(FindRule("full_scan")
-                .Apply(memo, gdim, dim_le, {}, PhysicalProperties{}, rctx)
-                .size(),
-            1U);
+  const auto dim_scan_alts = FindRule("scan").Apply(memo, gdim, dim_le, {},
+                                                    PhysicalProperties{}, rctx);
+  EXPECT_TRUE(IndexScanAlts(dim_scan_alts).empty());
+  EXPECT_EQ(FullScanAlts(dim_scan_alts).size(), 1U);
 
   const Plan dim_scan = std::make_shared<FullScanPlan>(*dim_tbl, *dim_st);
   const Plan fact_scan = std::make_shared<FullScanPlan>(*fact_tbl, *fact_st);
@@ -1002,7 +1089,7 @@ TEST_F(ImplementationRulesTest, WindowRankingLimitLowersWithBoundedCost) {
 
 TEST_F(ImplementationRulesTest,
        MarkSingleJoinPrefersHashWithEquiKeysAndCrossOtherwise) {
-  const ImplementationRule& rule = FindRule("mark_single_join");
+  const ImplementationRule& rule = FindRule("hash_join");
   const Plan lp = MakeValuesLeaf("l");
   const Plan rp = MakeValuesLeaf("r");
   const std::vector<BestPlan> children{
@@ -1279,10 +1366,10 @@ TEST_F(ImplementationRulesTest, UnmeasuredIndexScanMatchesFullScanRowHint) {
   rctx.scan_projections["fact"] = {NamedExpression(ColumnName("fact", "k")),
                                    NamedExpression(ColumnName("fact", "v"))};
 
-  const auto idx_alts =
-      FindRule("index_scan").Apply(memo, g, le, {}, PhysicalProperties{}, rctx);
-  const auto fs_alts =
-      FindRule("full_scan").Apply(memo, g, le, {}, PhysicalProperties{}, rctx);
+  const auto scan_alts =
+      FindRule("scan").Apply(memo, g, le, {}, PhysicalProperties{}, rctx);
+  const auto idx_alts = IndexScanAlts(scan_alts);
+  const auto fs_alts = FullScanAlts(scan_alts);
 
   ASSERT_FALSE(idx_alts.empty());
   ASSERT_EQ(fs_alts.size(), 1U);
@@ -1487,11 +1574,12 @@ TEST_F(ImplementationRulesTest,
           NamedExpression("a", ColumnValueExp(ColumnName("s", "a"))),
           NamedExpression("b", ColumnValueExp(ColumnName("s", "b")))},
       .sort_ascending = {true, true}};
-  const auto full_sort = FindRule("sort").Apply(memo, g, sort_le, sorted_ch,
-                                                PhysicalProperties{}, rctx);
-  const auto inc_sort =
-      FindRule("sort_incremental")
-          .Apply(memo, g, sort_le, sorted_ch, PhysicalProperties{}, rctx);
+  const auto all_sort = FindRule("sort").Apply(memo, g, sort_le, sorted_ch,
+                                               PhysicalProperties{}, rctx);
+  const auto inc_sort = KindAlts(all_sort, PlanKind::kIncrementalSort);
+  const auto full_sort = FilterAlts(all_sort, [](const PlanBase* p) {
+    return p->NodeKind() != PlanKind::kIncrementalSort;
+  });
 
   ASSERT_EQ(plain_alts.size(), 1U);
   ASSERT_EQ(ties_alts.size(), 1U);
@@ -1571,10 +1659,9 @@ TEST_F(ImplementationRulesTest, BitmapAndAndOrSumPerIndexRangeRows) {
       BinaryExpressionExp(ColumnValueExp(ColumnName("bm_t", "b")),
                           BinaryOperation::kEquals,
                           ConstantValueExp(Value(int64_t{0}))));
-  const auto and_alts =
-      FindRule("index_scan")
-          .Apply(and_memo, and_g, and_memo.Get(and_g).expressions.front(), {},
-                 PhysicalProperties{}, rctx);
+  const auto and_alts = FindRule("scan").Apply(
+      and_memo, and_g, and_memo.Get(and_g).expressions.front(), {},
+      PhysicalProperties{}, rctx);
   const BitmapScanPlan* bm_and = find_bm(and_alts, BitmapCombine::kAnd);
 
   Memo or_memo;
@@ -1587,10 +1674,9 @@ TEST_F(ImplementationRulesTest, BitmapAndAndOrSumPerIndexRangeRows) {
       BinaryExpressionExp(ColumnValueExp(ColumnName("bm_t", "b")),
                           BinaryOperation::kEquals,
                           ConstantValueExp(Value(int64_t{2}))));
-  const auto or_alts =
-      FindRule("index_scan")
-          .Apply(or_memo, or_g, or_memo.Get(or_g).expressions.front(), {},
-                 PhysicalProperties{}, rctx);
+  const auto or_alts = FindRule("scan").Apply(
+      or_memo, or_g, or_memo.Get(or_g).expressions.front(), {},
+      PhysicalProperties{}, rctx);
   const BitmapScanPlan* bm_or = find_bm(or_alts, BitmapCombine::kOr);
 
   ASSERT_NE(bm_and, nullptr);
@@ -1605,11 +1691,9 @@ TEST_F(ImplementationRulesTest, BitmapAndAndOrSumPerIndexRangeRows) {
       BinaryExpressionExp(
           ColumnValueExp(ColumnName("bm_t", "a")), BinaryOperation::kEquals,
           std::make_shared<ParameterSlot>(0, Value(int64_t{0}))));
-  const auto param_alts =
-      FindRule("index_scan")
-          .Apply(param_memo, param_g,
-                 param_memo.Get(param_g).expressions.front(), {},
-                 PhysicalProperties{}, rctx);
+  const auto param_alts = FindRule("scan").Apply(
+      param_memo, param_g, param_memo.Get(param_g).expressions.front(), {},
+      PhysicalProperties{}, rctx);
   EXPECT_EQ(find_bm(param_alts, BitmapCombine::kAnd), nullptr);
 }
 
@@ -1724,14 +1808,16 @@ TEST_F(ImplementationRulesTest,
 
     // AdjacentDistinctOp rejects case-insensitive columns; sort_distinct must
     // decline them rather than silently downgrading to OocDistinct.
-    EXPECT_TRUE(
-        FindRule("sort_distinct")
-            .Apply(m, gd, le, {bp(l_swapped)}, PhysicalProperties{}, rctx)
-            .empty());
-    EXPECT_TRUE(
-        FindRule("sort_distinct")
-            .Apply(m, gd, le, {bp(l_matching)}, PhysicalProperties{}, rctx)
-            .empty());
+    EXPECT_TRUE(KindAlts(FindRule("distinct")
+                             .Apply(m, gd, le, {bp(l_swapped)},
+                                    PhysicalProperties{}, rctx),
+                         PlanKind::kSortDistinct)
+                    .empty());
+    EXPECT_TRUE(KindAlts(FindRule("distinct")
+                             .Apply(m, gd, le, {bp(l_matching)},
+                                    PhysicalProperties{}, rctx),
+                         PlanKind::kSortDistinct)
+                    .empty());
 
     const Schema bin_sc("l", {Column("a", ValueType::kVarChar),
                               Column("b", ValueType::kVarChar)});
@@ -1745,12 +1831,14 @@ TEST_F(ImplementationRulesTest,
         bin_leaf, std::vector<SortKey>{{la, true, true, Collation::kNone},
                                        {lb, true, true, Collation::kNone}});
 
-    const auto bad_alts =
-        FindRule("sort_distinct")
-            .Apply(m, gd, le, {bp(bin_ci_sorted)}, PhysicalProperties{}, rctx);
-    const auto ok_alts =
-        FindRule("sort_distinct")
-            .Apply(m, gd, le, {bp(bin_ok_sorted)}, PhysicalProperties{}, rctx);
+    const auto bad_alts = KindAlts(
+        FindRule("distinct")
+            .Apply(m, gd, le, {bp(bin_ci_sorted)}, PhysicalProperties{}, rctx),
+        PlanKind::kSortDistinct);
+    const auto ok_alts = KindAlts(
+        FindRule("distinct")
+            .Apply(m, gd, le, {bp(bin_ok_sorted)}, PhysicalProperties{}, rctx),
+        PlanKind::kSortDistinct);
 
     ASSERT_EQ(bad_alts.size(), 1U);
     const auto* bad_sd =
@@ -1840,9 +1928,8 @@ TEST_F(ImplementationRulesTest,
     const GroupId g = m.Build({"si_t"});
     m.Get(g).filter = both_filter;
 
-    const auto alts = FindRule("full_scan")
-                          .Apply(m, g, m.Get(g).expressions.front(), {},
-                                 PhysicalProperties{}, rctx);
+    const auto alts = FindRule("scan").Apply(m, g, m.Get(g).expressions.front(),
+                                             {}, PhysicalProperties{}, rctx);
     const FullScanPlan* fs = find_fs(alts);
 
     ASSERT_NE(fs, nullptr);
@@ -1863,9 +1950,8 @@ TEST_F(ImplementationRulesTest,
     const GroupId pg = pm.Build({"si_t"});
     pm.Get(pg).filter = search_call(
         "b", std::make_shared<ParameterSlot>(0, Value("quicksilver")));
-    const auto palts = FindRule("full_scan")
-                           .Apply(pm, pg, pm.Get(pg).expressions.front(), {},
-                                  PhysicalProperties{}, rctx);
+    const auto palts = FindRule("scan").Apply(
+        pm, pg, pm.Get(pg).expressions.front(), {}, PhysicalProperties{}, rctx);
     const FullScanPlan* pfs = find_fs(palts);
     ASSERT_NE(pfs, nullptr);
     EXPECT_FALSE(pfs->SearchIndexDecided());
@@ -1882,9 +1968,8 @@ TEST_F(ImplementationRulesTest,
     tm.Get(tg).filter = BinaryExpressionExp(
         div_gt, BinaryOperation::kAnd,
         search_call("b", ConstantValueExp(Value("quicksilver"))));
-    const auto talts = FindRule("full_scan")
-                           .Apply(tm, tg, tm.Get(tg).expressions.front(), {},
-                                  PhysicalProperties{}, rctx);
+    const auto talts = FindRule("scan").Apply(
+        tm, tg, tm.Get(tg).expressions.front(), {}, PhysicalProperties{}, rctx);
     const FullScanPlan* tfs = find_fs(talts);
     ASSERT_NE(tfs, nullptr);
     EXPECT_TRUE(tfs->SearchIndexDecided());
@@ -1912,9 +1997,8 @@ TEST_F(ImplementationRulesTest,
     const GroupId g = m.Build({"si_t"});
     m.Get(g).filter = search_call("b", ConstantValueExp(Value("quicksilver")));
 
-    const auto alts = FindRule("full_scan")
-                          .Apply(m, g, m.Get(g).expressions.front(), {},
-                                 PhysicalProperties{}, rctx);
+    const auto alts = FindRule("scan").Apply(m, g, m.Get(g).expressions.front(),
+                                             {}, PhysicalProperties{}, rctx);
     const FullScanPlan* fs = find_fs(alts);
 
     ASSERT_NE(fs, nullptr);
@@ -1926,9 +2010,8 @@ TEST_F(ImplementationRulesTest,
     ASSERT_TRUE(empty_st->IsMeasured());
     rctx.statistics = {{"si_t", empty_st}};
     m.Get(g).filter = both_filter;
-    const auto ealts = FindRule("full_scan")
-                           .Apply(m, g, m.Get(g).expressions.front(), {},
-                                  PhysicalProperties{}, rctx);
+    const auto ealts = FindRule("scan").Apply(
+        m, g, m.Get(g).expressions.front(), {}, PhysicalProperties{}, rctx);
     const FullScanPlan* efs = find_fs(ealts);
     ASSERT_NE(efs, nullptr);
     EXPECT_TRUE(efs->SearchIndexDecided());
@@ -1938,9 +2021,8 @@ TEST_F(ImplementationRulesTest,
     auto large_st = std::make_shared<TableStatistics>(st->ScaleToRows(100000));
     ASSERT_TRUE(large_st->IsMeasured());
     rctx.statistics = {{"si_t", large_st}};
-    const auto lalts = FindRule("full_scan")
-                           .Apply(m, g, m.Get(g).expressions.front(), {},
-                                  PhysicalProperties{}, rctx);
+    const auto lalts = FindRule("scan").Apply(
+        m, g, m.Get(g).expressions.front(), {}, PhysicalProperties{}, rctx);
     const FullScanPlan* lfs = find_fs(lalts);
     ASSERT_NE(lfs, nullptr);
     EXPECT_TRUE(lfs->SearchIndexDecided());
@@ -2195,11 +2277,13 @@ TEST_F(ImplementationRulesTest,
                         .startup_cost = 5.0};
 
   const auto unord_alts =
-      FindRule("sort_distinct")
-          .Apply(m, g, le, {unord_bp}, PhysicalProperties{}, rctx);
+      KindAlts(FindRule("distinct")
+                   .Apply(m, g, le, {unord_bp}, PhysicalProperties{}, rctx),
+               PlanKind::kSortDistinct);
   const auto ord_alts =
-      FindRule("sort_distinct")
-          .Apply(m, g, le, {ord_bp}, PhysicalProperties{}, rctx);
+      KindAlts(FindRule("distinct")
+                   .Apply(m, g, le, {ord_bp}, PhysicalProperties{}, rctx),
+               PlanKind::kSortDistinct);
 
   ASSERT_EQ(unord_alts.size(), 1U);
   ASSERT_EQ(ord_alts.size(), 1U);
@@ -2330,13 +2414,13 @@ TEST_F(ImplementationRulesTest,
                                     .predicate = eq};
 
     const auto semi1 =
-        FindRule("semi_hash_join")
+        FindRule("hash_join")
             .Apply(m, root, semi_le, {l_bp, r_bp}, PhysicalProperties{}, ctx1);
     const auto semi8 =
-        FindRule("semi_hash_join")
+        FindRule("hash_join")
             .Apply(m, root, semi_le, {l_bp, r_bp}, PhysicalProperties{}, ctx8);
     const auto anti1 =
-        FindRule("anti_hash_join")
+        FindRule("hash_join")
             .Apply(m, root, anti_le, {l_bp, r_bp}, PhysicalProperties{}, ctx1);
 
     const PlanAlternative* s1 = find_left_build(semi1);
@@ -2389,7 +2473,7 @@ TEST_F(ImplementationRulesTest,
         .estimated_rows = 1000.0,
         .group = gf};
 
-    const auto alts = FindRule("semi_hash_join")
+    const auto alts = FindRule("hash_join")
                           .Apply(sm, sroot, semi_le, {d_bp, f_bp},
                                  PhysicalProperties{}, rctx);
 
@@ -2599,12 +2683,13 @@ TEST_F(
   const LogicalExpression dle{.operation = LogicalOperator::kDistinct,
                               .children = {g}};
 
-  const auto ss_alts =
-      FindRule("skip_scan_distinct")
+  const auto ss_alts = KindAlts(
+      FindRule("distinct")
           .Apply(
               m, g, dle,
               {BestPlan{.plan = ios, .cost = 104.0, .estimated_rows = 200.0}},
-              PhysicalProperties{}, RuleContext::Empty());
+              PhysicalProperties{}, RuleContext::Empty()),
+      PlanKind::kSkipScanDistinct);
 
   ASSERT_EQ(ss_alts.size(), 1U);
   ASSERT_TRUE(ss_alts[0].child_cost_override.has_value());
@@ -2789,25 +2874,28 @@ TEST_F(ImplementationRulesTest,
       .sort_ascending = {true, true}};
 
   const auto arr_alts =
-      FindRule("sort_distinct")
-          .Apply(m, g, dle,
-                 {BestPlan{.plan = arr_leaf, .estimated_rows = 100.0}},
-                 PhysicalProperties{}, RuleContext::Empty());
-  const auto wide_unord_alts =
-      FindRule("sort_distinct")
+      KindAlts(FindRule("distinct")
+                   .Apply(m, g, dle,
+                          {BestPlan{.plan = arr_leaf, .estimated_rows = 100.0}},
+                          PhysicalProperties{}, RuleContext::Empty()),
+               PlanKind::kSortDistinct);
+  const auto wide_unord_alts = KindAlts(
+      FindRule("distinct")
           .Apply(m, g, dle,
                  {BestPlan{.plan = wide_unord, .estimated_rows = 100.0}},
-                 PhysicalProperties{}, RuleContext::Empty());
+                 PhysicalProperties{}, RuleContext::Empty()),
+      PlanKind::kSortDistinct);
   const auto wide_ord_alts =
-      FindRule("sort_distinct")
-          .Apply(m, g, dle,
-                 {BestPlan{.plan = wide_ord, .estimated_rows = 100.0}},
-                 PhysicalProperties{}, RuleContext::Empty());
-  const auto inc_alts =
-      FindRule("sort_incremental")
-          .Apply(m, g, sle,
-                 {BestPlan{.plan = expr_sorted, .estimated_rows = 100.0}},
-                 PhysicalProperties{}, RuleContext::Empty());
+      KindAlts(FindRule("distinct")
+                   .Apply(m, g, dle,
+                          {BestPlan{.plan = wide_ord, .estimated_rows = 100.0}},
+                          PhysicalProperties{}, RuleContext::Empty()),
+               PlanKind::kSortDistinct);
+  const auto inc_alts = KindAlts(
+      FindRule("sort").Apply(
+          m, g, sle, {BestPlan{.plan = expr_sorted, .estimated_rows = 100.0}},
+          PhysicalProperties{}, RuleContext::Empty()),
+      PlanKind::kIncrementalSort);
 
   EXPECT_TRUE(arr_alts.empty());
   EXPECT_EQ(wide_unord_alts.size(), 1U);
@@ -3255,13 +3343,13 @@ TEST_F(ImplementationRulesTest,
   rctx.scan_projections["docs"] = {NamedExpression(ColumnName("docs", "id"))};
 
   rctx.statistics["docs"] = std::make_shared<TableStatistics>(rare_st);
-  const auto rare_alts = FindRule("full_scan")
-                             .Apply(memo, gd, memo.Get(gd).expressions.front(),
-                                    {}, PhysicalProperties{}, rctx);
+  const auto rare_alts =
+      FindRule("scan").Apply(memo, gd, memo.Get(gd).expressions.front(), {},
+                             PhysicalProperties{}, rctx);
   rctx.statistics["docs"] = std::make_shared<TableStatistics>(hot_st);
-  const auto hot_alts = FindRule("full_scan")
-                            .Apply(memo, gd, memo.Get(gd).expressions.front(),
-                                   {}, PhysicalProperties{}, rctx);
+  const auto hot_alts =
+      FindRule("scan").Apply(memo, gd, memo.Get(gd).expressions.front(), {},
+                             PhysicalProperties{}, rctx);
 
   const auto unwrap_fs =
       [](const std::vector<PlanAlternative>& alts) -> const FullScanPlan* {
@@ -3320,15 +3408,13 @@ TEST_F(ImplementationRulesTest,
                                    NamedExpression(ColumnName("fact", "v"))};
 
   fctx.statistics["fact"] = std::make_shared<TableStatistics>(clean_st);
-  const auto clean_alts =
-      FindRule("index_scan")
-          .Apply(fmemo, fg, fmemo.Get(fg).expressions.front(), {},
-                 PhysicalProperties{}, fctx);
+  const auto clean_alts = IndexScanAlts(
+      FindRule("scan").Apply(fmemo, fg, fmemo.Get(fg).expressions.front(), {},
+                             PhysicalProperties{}, fctx));
   fctx.statistics["fact"] = std::make_shared<TableStatistics>(bloated_st);
-  const auto bloated_alts =
-      FindRule("index_scan")
-          .Apply(fmemo, fg, fmemo.Get(fg).expressions.front(), {},
-                 PhysicalProperties{}, fctx);
+  const auto bloated_alts = IndexScanAlts(
+      FindRule("scan").Apply(fmemo, fg, fmemo.Get(fg).expressions.front(), {},
+                             PhysicalProperties{}, fctx));
 
   ASSERT_FALSE(clean_alts.empty());
   ASSERT_FALSE(bloated_alts.empty());
@@ -3378,15 +3464,13 @@ TEST_F(ImplementationRulesTest,
       NamedExpression(ColumnName("pair_t", "id"))};
 
   pctx.statistics["pair_t"] = std::make_shared<TableStatistics>(indep_st);
-  const auto indep_alts =
-      FindRule("index_scan")
-          .Apply(pmemo, pg, pmemo.Get(pg).expressions.front(), {},
-                 PhysicalProperties{}, pctx);
+  const auto indep_alts = IndexScanAlts(
+      FindRule("scan").Apply(pmemo, pg, pmemo.Get(pg).expressions.front(), {},
+                             PhysicalProperties{}, pctx));
   pctx.statistics["pair_t"] = std::make_shared<TableStatistics>(corr_st);
-  const auto corr_alts =
-      FindRule("index_scan")
-          .Apply(pmemo, pg, pmemo.Get(pg).expressions.front(), {},
-                 PhysicalProperties{}, pctx);
+  const auto corr_alts = IndexScanAlts(
+      FindRule("scan").Apply(pmemo, pg, pmemo.Get(pg).expressions.front(), {},
+                             PhysicalProperties{}, pctx));
 
   const auto min_cost = [](const std::vector<PlanAlternative>& alts) {
     double best = std::numeric_limits<double>::infinity();

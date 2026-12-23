@@ -276,7 +276,7 @@ TEST_F(OptimizerTest, CommonEqualityInEveryOrBranchBecomesJoinKey) {
   options.expression_rules.Remove("factor_or_common_and");
   options.expression_rules.Remove("distribute_or_over_and_budgeted");
   options.disabled_implementation_rules = {"merge_join", "index_join",
-                                           "nested_loop_join", "cross_join"};
+                                           "nested_loop_join"};
   ASSIGN_OR_ASSERT_FAIL(Plan, plan,
                         Optimizer::Optimize(query, context, options));
   std::ostringstream dump;
@@ -2305,7 +2305,7 @@ TEST_F(OptimizerTest, ExpandSelectLiftedCteWithoutSchemaReturnsNotImplemented) {
 TEST_F(OptimizerTest, OrderedUnionAllPropagatesCollationAndNullsFirst) {
   const cascades::ImplementationRule* rule = nullptr;
   for (const auto& candidate : DefaultImplementationRules().Rules()) {
-    if (candidate.Name() == "union_all") {
+    if (candidate.Name() == "set_operation") {
       rule = &candidate;
       break;
     }
@@ -3273,7 +3273,7 @@ TEST_F(OptimizerTest, RightSemiOfferedAlongsideSemiReductionAndUsesBudget) {
   Plan pb = std::make_shared<FullScanPlan>(*tb, *sb);
   const cascades::ImplementationRule* semi_rule = nullptr;
   for (const auto& r : DefaultImplementationRules().Rules()) {
-    if (r.Name() == "semi_hash_join") {
+    if (r.Name() == "hash_join") {
       semi_rule = &r;
       break;
     }
@@ -3468,7 +3468,7 @@ TEST_F(OptimizerTest,
 
 TEST_F(OptimizerTest,
        OptimizeUnionAllOrderingGroupingDecorrelateAndImplRuleCount) {
-  EXPECT_EQ(DefaultImplementationRules().Rules().size(), 47U);
+  EXPECT_EQ(DefaultImplementationRules().Rules().size(), 25U);
 
   TransactionContext ctx = rs_->BeginContext();
   // 2-way and 3-way UNION ALL with swapped/renamed branch columns +

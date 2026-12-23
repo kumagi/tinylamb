@@ -6453,6 +6453,23 @@ Alts ImplementSort(const LE& le, const BPs& ch, const PP& req, const RC& ctx) {
   if (prep->elided) {
     return One(prep->child, 0, prep->rows);
   }
+  Alts out;
+  Plan inc;
+  double groups = 1.0;
+  if (prep->keys.size() >= 2 &&
+      TryBuildIncrementalSort(prep->child, prep->keys, &inc, &groups)) {
+    const double g = std::max(1.0, groups);
+    const double local = prep->rows * std::log2(std::max(2.0, prep->rows / g)) *
+                         cost_model::kDefaultWeights.sort_compare;
+    Alt inc_alt = MkAlt(std::move(inc), local, prep->rows);
+    // IncrementalSort emits after consuming and sorting the first prefix group
+    // rather than blocking on the entire input.
+    const double ch_startup = ch[0].startup_cost;
+    const double ch_run = std::max(0.0, ch[0].cost - ch_startup);
+    inc_alt.startup_cost = ch_startup + (ch_run / g) + (local / g);
+    inc_alt.has_startup_cost = true;
+    out.push_back(std::move(inc_alt));
+  }
   const SortMemoryPolicy m = MakeSortMem(prep->child->GetSchema(), ctx);
   const cost_model::PlanCost sc =
       SortPlanCost(prep->rows, prep->child->GetSchema(), ctx, m);
@@ -6465,7 +6482,8 @@ Alts ImplementSort(const LE& le, const BPs& ch, const PP& req, const RC& ctx) {
   }
   alt.cost_breakdown.startup = cost;
   alt.cost_breakdown.total = cost;
-  return {std::move(alt)};
+  out.push_back(std::move(alt));
+  return out;
 }
 
 Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
@@ -8059,6 +8077,16 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           },
           op));
     };
+    const auto add_ops = [&](const char* n, std::initializer_list<LO> ops,
+                             auto fn) {
+      built.Add(c::ImplementationRule(
+          n, Pat::Any(),
+          [fn](GroupId g, const Memo& m, const c::Bindings&, const LE& le,
+               const BPs& ch, const PP& req, const RC& ctx) -> Alts {
+            return fn(RA{g, m, le, ch, req, ctx});
+          },
+          ops));
+    };
     const auto add0 = [&](const char* n, LO op, auto fn) {
       add(n, Pat::Op(op, {}), fn, op);
     };
@@ -8067,14 +8095,20 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         return a.ch.size() == 1 ? fn(a) : Alts{};
       });
     };
+    const auto join_ok = [](const RA& a) {
+      const bool allow_row_pos =
+          a.le.operation == LO::kSemiJoin || a.le.operation == LO::kAntiJoin;
+      return a.ch.size() == 2 && (!a.req.require_row_position || allow_row_pos);
+    };
     const auto addj = [&](const char* n, Pat p, auto fn) {
-      add(n, std::move(p), [fn](const RA& a) -> Alts {
-        const bool allow_row_pos =
-            a.le.operation == LO::kSemiJoin || a.le.operation == LO::kAntiJoin;
-        return (a.ch.size() == 2 &&
-                (!a.req.require_row_position || allow_row_pos))
-                   ? fn(a)
-                   : Alts{};
+      add(n, std::move(p), [fn, join_ok](const RA& a) -> Alts {
+        return join_ok(a) ? fn(a) : Alts{};
+      });
+    };
+    const auto addj_ops = [&](const char* n, std::initializer_list<LO> ops,
+                              auto fn) {
+      add_ops(n, ops, [fn, join_ok](const RA& a) -> Alts {
+        return join_ok(a) ? fn(a) : Alts{};
       });
     };
     const auto is_mark_or_single = [](const LE& le) {
@@ -8082,32 +8116,10 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
              (le.join_type == static_cast<uint8_t>(JK::kMark) ||
               le.join_type == static_cast<uint8_t>(JK::kSingle));
     };
-    const auto ja = [&](const char* n, Pat p, bool h, bool idx, JK k) {
-      addj(n, std::move(p), [=](const RA& a) {
-        if (is_mark_or_single(a.le)) {
-          return Alts{};
-        }
-        return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
-                                a.ch[1], a.ctx, h, idx, false, k);
-      });
-    };
-    const auto mj = [&](const char* n, Pat p, JK k) {
-      addj(n, std::move(p), [k, is_mark_or_single](const RA& a) {
-        if (is_mark_or_single(a.le) || a.req.require_row_position) {
-          return Alts{};
-        }
-        return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx, k,
-                                    &a.m);
-      });
-    };
-    const auto bnl = [&](const char* n, Pat p, std::optional<JK> k, bool wrap) {
-      addj(n, std::move(p), [=](const RA& a) {
-        if (is_mark_or_single(a.le)) {
-          return Alts{};
-        }
-        return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1], k, wrap,
-                                  &a.ctx, &a.m);
-      });
+    const auto outer_kind = [](const LE& le) {
+      return le.join_type == 1
+                 ? JK::kRightOuter
+                 : (le.join_type == 2 ? JK::kFullOuter : JK::kLeftOuter);
     };
     add("dummy_scan", d::DummyScan(), [](const RA& a) -> Alts {
       return a.ch.empty() ? One(make_shared<DummyScanPlan>(), 0, 1) : Alts{};
@@ -8154,14 +8166,21 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     });
     add0("apply", LO::kApply, ImplApply);
     add0("recursive_cte", LO::kRecursiveCte, ImplRecCte);
-    add0("cte_anchor", LO::kCteAnchor, ImplCteAnchor);
-    add0("cte_producer", LO::kCteProducer, ImplCteProducer);
-    add0("cte_consumer", LO::kCteConsumer, ImplCteConsumer);
-    add("index_scan", d::Scan(), [](const RA& a) {
-      return ScanAlternatives(a.m, a.g, a.le, a.req, a.ctx, true, false);
-    });
-    add("full_scan", d::Scan(), [](const RA& a) {
-      return ScanAlternatives(a.m, a.g, a.le, a.req, a.ctx, false, true);
+    add_ops("cte", {LO::kCteAnchor, LO::kCteProducer, LO::kCteConsumer},
+            [](const RA& a) -> Alts {
+              switch (a.le.operation) {
+                case LO::kCteAnchor:
+                  return ImplCteAnchor(a);
+                case LO::kCteProducer:
+                  return ImplCteProducer(a);
+                case LO::kCteConsumer:
+                  return ImplCteConsumer(a);
+                default:
+                  return {};
+              }
+            });
+    add("scan", d::Scan(), [](const RA& a) {
+      return ScanAlternatives(a.m, a.g, a.le, a.req, a.ctx, true, true);
     });
     add1("selection", d::Selection(), ImplSelection);
     add1("sample", d::Sample(), [](const RA& a) -> Alts {
@@ -8183,27 +8202,6 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     });
     add1("projection", d::Projection(), ImplProjection);
     add1("aggregation", d::Aggregation(), ImplAggregation);
-    add("sort_incremental", d::Sort(), [](const RA& a) -> Alts {
-      const auto prep = PrepareSortShape(a.le, a.req, a.ch);
-      Plan inc;
-      double groups = 1.0;
-      if (!prep || prep->elided || prep->keys.size() < 2 ||
-          !TryBuildIncrementalSort(prep->child, prep->keys, &inc, &groups)) {
-        return {};
-      }
-      const double g = std::max(1.0, groups);
-      const double local = prep->rows *
-                           std::log2(std::max(2.0, prep->rows / g)) *
-                           cost_model::kDefaultWeights.sort_compare;
-      Alt alt = MkAlt(std::move(inc), local, prep->rows);
-      // IncrementalSort emits after consuming and sorting the first prefix
-      // group rather than blocking on the entire input.
-      const double ch_startup = a.ch[0].startup_cost;
-      const double ch_run = std::max(0.0, a.ch[0].cost - ch_startup);
-      alt.startup_cost = ch_startup + (ch_run / g) + (local / g);
-      alt.has_startup_cost = true;
-      return {std::move(alt)};
-    });
     add("sort", d::Sort(),
         [](const RA& a) { return ImplementSort(a.le, a.ch, a.req, a.ctx); });
     add1("window", d::Window(), ImplWindow);
@@ -8214,39 +8212,104 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       }
       return One(make_shared<EmptyPlan>(a.ch[0].plan), 0, 0);
     });
-    add1("distinct", d::Distinct(), ImplDistinct);
-    add1("sort_distinct", d::Distinct(), ImplSortDistinct);
-    add1("skip_scan_distinct", d::Distinct(), ImplSkipScanDistinct);
-    using SO = SetOperationKind;
-    for (const auto& [name, lo, so] :
-         std::to_array<std::tuple<const char*, LO, SO>>({
-             {"union", LO::kUnion, SO::kUnion},
-             {"union_all", LO::kUnionAll, SO::kUnionAll},
-             {"intersect", LO::kIntersect, SO::kIntersect},
-             {"intersect_all", LO::kIntersectAll, SO::kIntersectAll},
-             {"except", LO::kExcept, SO::kExcept},
-             {"except_all", LO::kExceptAll, SO::kExceptAll},
-         })) {
-      add(
-          name, Pat::Op(lo, {}),
-          [lo, so](const RA& a) {
-            return a.le.operation == lo ? ImplSetOp(so, a) : Alts{};
-          },
-          lo);
-    }
-    add1("limit", d::Limit(), ImplLimit);
-    addj("mark_single_join", d::Join(), [](const RA& a) {
-      if (a.le.join_type != static_cast<uint8_t>(JK::kMark) &&
-          a.le.join_type != static_cast<uint8_t>(JK::kSingle)) {
-        return Alts{};
-      }
-      return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
-                              a.ch[1], a.ctx, true, false, true,
-                              static_cast<JK>(a.le.join_type), true,
-                              a.le.mark_column, a.le.mark_null_aware);
+    add1("distinct", d::Distinct(), [](const RA& a) {
+      Alts out = ImplDistinct(a);
+      auto append = [&](Alts more) {
+        out.insert(out.end(), std::make_move_iterator(more.begin()),
+                   std::make_move_iterator(more.end()));
+      };
+      append(ImplSortDistinct(a));
+      append(ImplSkipScanDistinct(a));
+      return out;
     });
-    ja("hash_join", d::Join(), true, false, JK::kInner);
-    mj("merge_join", d::Join(), JK::kInner);
+    add_ops("set_operation",
+            {LO::kUnion, LO::kUnionAll, LO::kIntersect, LO::kIntersectAll,
+             LO::kExcept, LO::kExceptAll},
+            [](const RA& a) -> Alts {
+              using SO = SetOperationKind;
+              switch (a.le.operation) {
+                case LO::kUnion:
+                  return ImplSetOp(SO::kUnion, a);
+                case LO::kUnionAll:
+                  return ImplSetOp(SO::kUnionAll, a);
+                case LO::kIntersect:
+                  return ImplSetOp(SO::kIntersect, a);
+                case LO::kIntersectAll:
+                  return ImplSetOp(SO::kIntersectAll, a);
+                case LO::kExcept:
+                  return ImplSetOp(SO::kExcept, a);
+                case LO::kExceptAll:
+                  return ImplSetOp(SO::kExceptAll, a);
+                default:
+                  return {};
+              }
+            });
+    add1("limit", d::Limit(), ImplLimit);
+    addj_ops(
+        "hash_join", {LO::kJoin, LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin},
+        [is_mark_or_single, outer_kind](const RA& a) -> Alts {
+          switch (a.le.operation) {
+            case LO::kJoin:
+              if (is_mark_or_single(a.le)) {
+                return JoinAlternatives(
+                    a.m, a.le.children[1], a.le.predicate, a.ch[0], a.ch[1],
+                    a.ctx, true, false, true, static_cast<JK>(a.le.join_type),
+                    true, a.le.mark_column, a.le.mark_null_aware);
+              }
+              return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
+                                      a.ch[0], a.ch[1], a.ctx, true, false,
+                                      false, JK::kInner);
+            case LO::kOuterJoin:
+              return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
+                                      a.ch[0], a.ch[1], a.ctx, true, false,
+                                      false, outer_kind(a.le), true);
+            case LO::kSemiJoin:
+              return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
+                                      a.ch[0], a.ch[1], a.ctx, true, false,
+                                      false, JK::kSemi, true);
+            case LO::kAntiJoin: {
+              const JK k =
+                  a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)
+                      ? JK::kNullAwareAnti
+                      : JK::kAnti;
+              return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
+                                      a.ch[0], a.ch[1], a.ctx, true, false,
+                                      false, k, true);
+            }
+            default:
+              return {};
+          }
+        });
+    addj_ops(
+        "merge_join", {LO::kJoin, LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin},
+        [is_mark_or_single, outer_kind](const RA& a) -> Alts {
+          switch (a.le.operation) {
+            case LO::kJoin:
+              if (is_mark_or_single(a.le) || a.req.require_row_position) {
+                return {};
+              }
+              return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
+                                          a.ctx, JK::kInner, &a.m);
+            case LO::kOuterJoin:
+              return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
+                                          a.ctx, outer_kind(a.le), &a.m);
+            case LO::kSemiJoin:
+              if (a.req.require_row_position) {
+                return {};
+              }
+              return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
+                                          a.ctx, JK::kSemi, &a.m);
+            case LO::kAntiJoin:
+              if (a.req.require_row_position ||
+                  a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)) {
+                return {};
+              }
+              return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
+                                          a.ctx, JK::kAnti, &a.m);
+            default:
+              return {};
+          }
+        });
     addj("band_join", d::Join(), [is_mark_or_single](const RA& a) {
       if (is_mark_or_single(a.le)) {
         return Alts{};
@@ -8254,49 +8317,13 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], JK::kInner,
                                  a.ctx, &a.m);
     });
-    const auto outer_kind = [](const LE& le) {
-      return le.join_type == 1
-                 ? JK::kRightOuter
-                 : (le.join_type == 2 ? JK::kFullOuter : JK::kLeftOuter);
-    };
-    addj("outer_hash_join", d::OuterJoin(), [outer_kind](const RA& a) {
-      return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
-                              a.ch[1], a.ctx, true, false, false,
-                              outer_kind(a.le), true);
-    });
-    addj("outer_merge_join", d::OuterJoin(), [outer_kind](const RA& a) {
-      return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx,
-                                  outer_kind(a.le), &a.m);
-    });
-    addj("cross_join", d::CrossJoin(), [](const RA& a) {
-      return (a.m.HasBinarySpanningGraph() && a.m.HasColumnEqualityConjunct())
-                 ? Alts{}
-                 : JoinAlternatives(a.m, a.le.children[1], std::nullopt,
-                                    a.ch[0], a.ch[1], a.ctx, false, false,
-                                    true);
-    });
-    addj("semi_hash_join", d::SemiJoin(), [](const RA& a) {
-      return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
-                              a.ch[1], a.ctx, true, false, false, JK::kSemi,
-                              true);
-    });
-    addj("anti_hash_join", d::AntiJoin(), [](const RA& a) {
-      const JK k = a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)
-                       ? JK::kNullAwareAnti
-                       : JK::kAnti;
-      return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
-                              a.ch[1], a.ctx, true, false, false, k, true);
-    });
-    mj("semi_merge_join", d::SemiJoin(), JK::kSemi);
-    addj("anti_merge_join", d::AntiJoin(), [](const RA& a) {
-      if (a.req.require_row_position ||
-          a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)) {
+    addj("index_join", d::Join(), [is_mark_or_single](const RA& a) {
+      if (is_mark_or_single(a.le)) {
         return Alts{};
       }
-      return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1], a.ctx,
-                                  JK::kAnti, &a.m);
+      return JoinAlternatives(a.m, a.le.children[1], a.le.predicate, a.ch[0],
+                              a.ch[1], a.ctx, false, true, false, JK::kInner);
     });
-    ja("index_join", d::Join(), false, true, JK::kInner);
     addj("late_materialization_join", d::Join(),
          [is_mark_or_single](const RA& a) {
            if (is_mark_or_single(a.le)) {
@@ -8306,46 +8333,61 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                                                  a.le.predicate, a.ch[0],
                                                  a.ch[1], a.req, a.ctx);
          });
-    addj(
-        "nested_loop_join", d::Join(),
-        [is_mark_or_single](const RA& a) -> Alts {
-          if (is_mark_or_single(a.le)) {
-            return {};
+    addj_ops(
+        "nested_loop_join",
+        {LO::kJoin, LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin,
+         LO::kCrossJoin},
+        [is_mark_or_single, outer_kind](const RA& a) -> Alts {
+          switch (a.le.operation) {
+            case LO::kJoin: {
+              if (is_mark_or_single(a.le)) {
+                return {};
+              }
+              const Expr pred = a.le.predicate.value_or(nullptr);
+              if (pred && !IsConstTrue(pred)) {
+                return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
+                                          std::nullopt, true, &a.ctx, &a.m);
+              }
+              if (a.m.HasBinarySpanningGraph() &&
+                  a.m.HasColumnEqualityConjunct()) {
+                return {};
+              }
+              return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
+                                      a.ch[0], a.ch[1], a.ctx, false, false,
+                                      true);
+            }
+            case LO::kCrossJoin:
+              return (a.m.HasBinarySpanningGraph() &&
+                      a.m.HasColumnEqualityConjunct())
+                         ? Alts{}
+                         : JoinAlternatives(a.m, a.le.children[1], std::nullopt,
+                                            a.ch[0], a.ch[1], a.ctx, false,
+                                            false, true);
+            case LO::kOuterJoin: {
+              if (a.le.join_type > 2 || !a.le.predicate || !*a.le.predicate) {
+                return {};
+              }
+              const auto* ir = a.ctx.implementation_rules;
+              const bool allow_equi =
+                  ir != nullptr && !ir->Contains("hash_join");
+              return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
+                                        outer_kind(a.le), false, &a.ctx, &a.m,
+                                        allow_equi);
+            }
+            case LO::kSemiJoin:
+              return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
+                                        JK::kSemi, false, &a.ctx, &a.m);
+            case LO::kAntiJoin:
+              if (a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti) ||
+                  !a.le.predicate || !*a.le.predicate) {
+                return {};
+              }
+              return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
+                                        JK::kAnti, false, &a.ctx, &a.m);
+            default:
+              return {};
           }
-          const Expr pred = a.le.predicate.value_or(nullptr);
-          if (pred && !IsConstTrue(pred)) {
-            return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
-                                      std::nullopt, true, &a.ctx, &a.m);
-          }
-          if (a.m.HasBinarySpanningGraph() && a.m.HasColumnEqualityConjunct()) {
-            return {};
-          }
-          return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
-                                  a.ch[0], a.ch[1], a.ctx, false, false, true);
         });
-    addj("outer_nested_loop", d::OuterJoin(),
-         [outer_kind](const RA& a) -> Alts {
-           if (a.le.operation != LO::kOuterJoin || a.le.join_type > 2 ||
-               !a.le.predicate || !*a.le.predicate) {
-             return {};
-           }
-           const auto* ir = a.ctx.implementation_rules;
-           const bool allow_equi =
-               ir != nullptr && !ir->Contains("outer_hash_join");
-           return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1],
-                                     outer_kind(a.le), false, &a.ctx, &a.m,
-                                     allow_equi);
-         });
-    bnl("semi_nested_loop", d::SemiJoin(), JK::kSemi, false);
-    addj("anti_nested_loop", d::AntiJoin(), [](const RA& a) -> Alts {
-      if (a.le.operation != LO::kAntiJoin ||
-          a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti) ||
-          !a.le.predicate || !*a.le.predicate) {
-        return {};
-      }
-      return BatchNestedLoopFor(a.le.predicate, a.ch[0], a.ch[1], JK::kAnti,
-                                false, &a.ctx, &a.m);
-    });
     return built;
   }();
   return rules;

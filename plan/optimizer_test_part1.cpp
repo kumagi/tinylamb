@@ -80,7 +80,7 @@ TEST_F(OptimizerTest, FullScanPeeksCheckColumnTypeBeforeReadingIntegerBytes) {
   rule_context.statistics.emplace("Sc1", statistics);
   const cascades::ImplementationRule* scan_rule = nullptr;
   for (const auto& rule : DefaultImplementationRules().Rules()) {
-    if (rule.Name() == "full_scan") {
+    if (rule.Name() == "scan") {
       scan_rule = &rule;
       break;
     }
@@ -96,14 +96,18 @@ TEST_F(OptimizerTest, FullScanPeeksCheckColumnTypeBeforeReadingIntegerBytes) {
                           ConstantValueExp(Value(25))));
   cascades::Memo memo;
   const auto group = memo.Build({"Sc1"}, {{predicate, {"Sc1"}}});
-  const auto alternatives =
+  const auto raw_alternatives =
       scan_rule->Apply(memo, group, memo.Get(group).expressions.front(), {},
                        cascades::PhysicalProperties{}, rule_context);
-  ASSERT_EQ(alternatives.size(), 1);
-  const auto selection =
-      std::dynamic_pointer_cast<SelectionPlan>(alternatives.front().plan);
-  ASSERT_NE(selection, nullptr);
-  const auto scan = std::dynamic_pointer_cast<FullScanPlan>(selection->Src());
+  std::shared_ptr<FullScanPlan> scan;
+  for (const auto& alt : raw_alternatives) {
+    if (const auto sel = std::dynamic_pointer_cast<SelectionPlan>(alt.plan)) {
+      if (const auto fs = std::dynamic_pointer_cast<FullScanPlan>(sel->Src())) {
+        scan = fs;
+        break;
+      }
+    }
+  }
   ASSERT_NE(scan, nullptr);
   ASSERT_EQ(scan->PeekCompares().size(), 1);
   EXPECT_EQ(scan->PeekCompares()[0].column, 0);
@@ -127,7 +131,7 @@ TEST_F(OptimizerTest, NonUniqueIndexEstimatesMatchPointFrequencies) {
   const cascades::ImplementationRule* index_rule = nullptr;
   for (const cascades::ImplementationRule& rule :
        implementation_rules.Rules()) {
-    if (rule.Name() == "index_scan") {
+    if (rule.Name() == "scan") {
       index_rule = &rule;
       break;
     }
@@ -826,25 +830,36 @@ TEST_F(OptimizerTest, PhysicalRulesCanBeRemovedIndependently) {
   TransactionContext context = rs_->BeginContext();
   ASSERT_SUCCESS(query.Rewrite(context));
 
-  OptimizerOptions full_scan_only = OptimizerOptions::Default();
-  full_scan_only.disabled_implementation_rules.insert("index_scan");
-  const auto full_plan_or =
-      (Optimizer::Optimize(query, context, full_scan_only));
-  ASSERT_EQ(full_plan_or.GetStatus(), Status::kSuccess);
-  const Plan& full_plan = full_plan_or.Value();
-  std::ostringstream full_dump;
-  full_dump << full_plan;
-  EXPECT_NE(full_dump.str().find("FullScan"), std::string::npos);
+  OptimizerOptions no_scan = OptimizerOptions::Default();
+  no_scan.disabled_implementation_rules.insert("scan");
+  EXPECT_EQ(Optimizer::Optimize(query, context, no_scan).GetStatus(),
+            Status::kNotImplemented);
 
-  OptimizerOptions index_scan_only = OptimizerOptions::Default();
-  index_scan_only.disabled_implementation_rules.insert("full_scan");
-  const auto index_plan_or =
-      (Optimizer::Optimize(query, context, index_scan_only));
+  OptimizerOptions index_pref = OptimizerOptions::Default();
+  index_pref.access_method = cascades::AccessMethod::kPreferIndex;
+  const auto index_plan_or = (Optimizer::Optimize(query, context, index_pref));
   ASSERT_EQ(index_plan_or.GetStatus(), Status::kSuccess);
   const Plan& index_plan = index_plan_or.Value();
   std::ostringstream index_dump;
   index_dump << index_plan;
   EXPECT_NE(index_dump.str().find("IndexScan"), std::string::npos);
+
+  QueryData join_q{{"Sc1", "Sc2"},
+                   BinaryExpressionExp(ColumnValueExp(ColumnName("Sc1", "c1")),
+                                       BinaryOperation::kEquals,
+                                       ColumnValueExp(ColumnName("Sc2", "d1"))),
+                   {NamedExpression("c1", ColumnName("Sc1", "c1"))}};
+  ASSERT_SUCCESS(join_q.Rewrite(context));
+  OptimizerOptions no_hash = OptimizerOptions::Default();
+  no_hash.disabled_implementation_rules = {"hash_join", "index_join",
+                                           "late_materialization_join",
+                                           "nested_loop_join", "band_join"};
+  const auto mj_plan_or = Optimizer::Optimize(join_q, context, no_hash);
+  ASSERT_EQ(mj_plan_or.GetStatus(), Status::kSuccess);
+  std::ostringstream mj_dump;
+  mj_dump << mj_plan_or.Value();
+  EXPECT_EQ(mj_dump.str().find("Hash Join"), std::string::npos);
+  EXPECT_NE(mj_dump.str().find("Merge"), std::string::npos) << mj_dump.str();
   ASSERT_SUCCESS(context.PreCommit());
 }
 
@@ -873,7 +888,7 @@ TEST_F(OptimizerTest, PhysicalRuleSubsetsPreserveOrderedLimitResults) {
   ASSERT_SUCCESS(query.Rewrite(context));
 
   const std::array<std::string, 5> optional_rules = {
-      "index_scan", "full_scan", "hash_join", "index_join", "nested_loop_join"};
+      "scan", "hash_join", "merge_join", "index_join", "nested_loop_join"};
   std::vector<uint32_t> masks;
   masks.reserve(1U << optional_rules.size());
   for (uint32_t mask = 0; mask < (1U << optional_rules.size()); ++mask) {
@@ -887,8 +902,8 @@ TEST_F(OptimizerTest, PhysicalRuleSubsetsPreserveOrderedLimitResults) {
 
   size_t planned_subsets = 0;
   for (const uint32_t mask : masks) {
-    const bool has_scan = (mask & 0b00011U) != 0;
-    const bool has_join = (mask & 0b11100U) != 0;
+    const bool has_scan = (mask & 0b00001U) != 0;
+    const bool has_join = (mask & 0b11110U) != 0;
     if (!has_scan || !has_join) {
       continue;
     }
@@ -1009,13 +1024,13 @@ TEST_F(OptimizerTest, JoinChainMatchesGoldenResultUnderRuleSubsets) {
   const std::array<std::string, 2> order_rules = {"join_commutativity",
                                                   "join_enumeration"};
   const std::array<std::string, 5> physical_rules = {
-      "index_scan", "full_scan", "hash_join", "index_join", "nested_loop_join"};
+      "scan", "hash_join", "merge_join", "index_join", "nested_loop_join"};
 
   std::vector<uint32_t> physical_masks;
   physical_masks.reserve(1U << physical_rules.size());
   for (uint32_t mask = 0; mask < (1U << physical_rules.size()); ++mask) {
-    const bool has_scan = (mask & 0b00011U) != 0;
-    const bool has_join = (mask & 0b11100U) != 0;
+    const bool has_scan = (mask & 0b00001U) != 0;
+    const bool has_join = (mask & 0b11110U) != 0;
     if (has_scan && has_join) {
       physical_masks.push_back(mask);
     }
@@ -1061,7 +1076,7 @@ TEST_F(OptimizerTest, JoinChainMatchesGoldenResultUnderRuleSubsets) {
     check(options, 0, physical_mask);
   }
 
-  EXPECT_GE(planned, 20U);
+  EXPECT_GE(planned, 15U);
   ASSERT_SUCCESS(context.PreCommit());
 }
 
@@ -1326,7 +1341,7 @@ TEST_F(OptimizerTest, AuditRangeIndexAppliesResidualExactlyOnce) {
   rule_context.statistics.emplace("Sc1", statistics);
   const cascades::ImplementationRule* scan_rule = nullptr;
   for (const auto& rule : DefaultImplementationRules().Rules()) {
-    if (rule.Name() == "index_scan") {
+    if (rule.Name() == "scan") {
       scan_rule = &rule;
     }
   }
@@ -1689,7 +1704,7 @@ TEST_F(OptimizerTest, MissingStatisticsStillChargeCartesianPairWork) {
   }
   const cascades::ImplementationRule* cross = nullptr;
   for (const auto& rule : DefaultImplementationRules().Rules())
-    if (rule.Name() == "cross_join") cross = &rule;
+    if (rule.Name() == "nested_loop_join") cross = &rule;
   ASSERT_NE(cross, nullptr);
 
   const auto unknown = cross->Apply(memo, root, logical, children, {}, rules);
@@ -2160,7 +2175,7 @@ TEST_F(OptimizerTest, OuterJoinRuleAddsMergeJoinAlternative) {
 
   const cascades::ImplementationRule* rule = nullptr;
   for (const auto& candidate : DefaultImplementationRules().Rules()) {
-    if (candidate.Name() == "outer_merge_join") {
+    if (candidate.Name() == "merge_join") {
       rule = &candidate;
       break;
     }
@@ -2219,7 +2234,7 @@ TEST_F(OptimizerTest, NullSafeOuterJoinUsesOnlySupportedHashLowering) {
   const cascades::ImplementationRule* merge = nullptr;
   const cascades::ImplementationRule* index = nullptr;
   for (const auto& candidate : DefaultImplementationRules().Rules()) {
-    if (candidate.Name() == "outer_hash_join") {
+    if (candidate.Name() == "hash_join") {
       outer_hash = &candidate;
     } else if (candidate.Name() == "merge_join") {
       merge = &candidate;
@@ -2303,7 +2318,7 @@ TEST_F(OptimizerTest, OuterHashCarriesResidualBeforeNullPadding) {
           .estimated_rows = static_cast<double>(right->EmitRowCount())}};
   const cascades::ImplementationRule* rule = nullptr;
   for (const auto& candidate : DefaultImplementationRules().Rules()) {
-    if (candidate.Name() == "outer_hash_join") {
+    if (candidate.Name() == "hash_join") {
       rule = &candidate;
       break;
     }
@@ -2346,7 +2361,7 @@ TEST_F(OptimizerTest, OuterHashResidualPadsWhenAllKeyMatchesFail) {
   TransactionContext context = rs_->BeginContext();
   ASSERT_SUCCESS(query.Rewrite(context));
   OptimizerOptions options = OptimizerOptions::Default();
-  options.disabled_implementation_rules = {"merge_join", "outer_nested_loop",
+  options.disabled_implementation_rules = {"merge_join", "nested_loop_join",
                                            "index_join", "band_join"};
   const StatusOr<Plan> plan = Optimizer::Optimize(query, context, options);
   ASSERT_TRUE(plan.HasValue()) << plan.GetStatus().GetMessage();
