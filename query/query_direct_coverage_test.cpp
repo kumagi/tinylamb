@@ -915,8 +915,10 @@ TEST(QueryDirectCoverageTest,
   {
     const uint64_t base_bits = CurrentPlanOptToggleBits();
     std::vector<std::unique_ptr<ScopedEnvOverride>> guards;
+    guards.push_back(
+        std::make_unique<ScopedEnvOverride>("TINYLAMB_JIT_TIER", "ast"));
     for (const char* name : {
-             "TINYLAMB_DISABLE_BYTECODE",
+             "TINYLAMB_DISABLE_FILTER_ORDER",
              "TINYLAMB_DISABLE_QUALIFY_PUSHDOWN",
              "TINYLAMB_DISABLE_DISTINCT_ON_TOP1",
              "TINYLAMB_DISABLE_OUTER_FETCH_TIES",

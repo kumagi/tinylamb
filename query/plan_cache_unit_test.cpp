@@ -499,8 +499,8 @@ static void CheckPlanToggleIsolation(const char* toggle,
 }
 
 TEST(PlanCacheToggleInvalidationTest, OptBitsIsolateCachedPlansPerToggle) {
-  CheckPlanToggleIsolation("TINYLAMB_DISABLE_ROW_IN_MASK",
-                           "SELECT * FROM t WHERE (a, b) IN ((1, 2))");
+  CheckPlanToggleIsolation("TINYLAMB_DISABLE_FILTER_ORDER",
+                           "SELECT * FROM t WHERE a = 1 AND b = 2");
   CheckPlanToggleIsolation("TINYLAMB_DISABLE_SPLIT_VECTOR_SCAN",
                            "SELECT * FROM t WHERE COSINE_DISTANCE(a,b) < 0.1");
   CheckPlanToggleIsolation("TINYLAMB_DISABLE_SEARCH_INDEX",
@@ -530,6 +530,7 @@ TEST(PlanCacheToggleInvalidationTest, EnvTruthyTogglesMatchConsumers) {
     }
   };
   for (const char* name : {
+           "TINYLAMB_DISABLE_FILTER_ORDER",
            "TINYLAMB_DISABLE_DISTINCT_ON_TOP1",
            "TINYLAMB_DISABLE_OUTER_FETCH_TIES",
            "TINYLAMB_DISABLE_PACKED_ORDER_KEY",
@@ -629,16 +630,26 @@ TEST(PlanCacheToggleInvalidationTest, EnvGenerationCacheHitsAndInvalidates) {
       ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_LPBOUND");
   const std::optional<std::string> saved_lp =
       prev_lp != nullptr ? std::optional<std::string>(prev_lp) : std::nullopt;
+  const char* prev_tier = ::tinylamb::platform::GetEnv("TINYLAMB_JIT_TIER");
+  const std::optional<std::string> saved_tier =
+      prev_tier != nullptr ? std::optional<std::string>(prev_tier)
+                           : std::nullopt;
   const UnwindGuard restore([&] {
-    SetBytecodeDisabledForProcess(false);
+    SetStageEvalDisabledForProcess(false);
     if (saved_lp.has_value()) {
       ::tinylamb::platform::SetEnv("TINYLAMB_DISABLE_LPBOUND",
                                    saved_lp->c_str(), 1);
     } else {
       ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_LPBOUND");
     }
+    if (saved_tier.has_value()) {
+      ::tinylamb::platform::SetEnv("TINYLAMB_JIT_TIER", saved_tier->c_str(), 1);
+    } else {
+      ::tinylamb::platform::UnsetEnv("TINYLAMB_JIT_TIER");
+    }
   });
   ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_LPBOUND");
+  ::tinylamb::platform::UnsetEnv("TINYLAMB_JIT_TIER");
   plan_cache_detail::CachedPlanOptToggleBits cache;
 
   const uint64_t initial = plan_cache_detail::LookupOrComputePlanOptToggleBits(
@@ -650,7 +661,7 @@ TEST(PlanCacheToggleInvalidationTest, EnvGenerationCacheHitsAndInvalidates) {
   const uint64_t bumped_gen =
       plan_cache_detail::LookupOrComputePlanOptToggleBits(&cache, uint64_t{1},
                                                           true);
-  const uint64_t bytecode_off =
+  const uint64_t stage_off =
       plan_cache_detail::LookupOrComputePlanOptToggleBits(&cache, uint64_t{1},
                                                           false);
   ::tinylamb::platform::UnsetEnv("TINYLAMB_DISABLE_LPBOUND");
@@ -662,14 +673,18 @@ TEST(PlanCacheToggleInvalidationTest, EnvGenerationCacheHitsAndInvalidates) {
   EXPECT_EQ(same_gen_hit, initial);
   EXPECT_NE(bumped_gen, initial);
   EXPECT_EQ(bumped_gen & (uint64_t{1} << 30U), uint64_t{1} << 30U);
-  EXPECT_EQ(bytecode_off & (uint64_t{1} << 8U), uint64_t{1} << 8U);
+  EXPECT_EQ(stage_off & (uint64_t{1} << 8U), uint64_t{1} << 8U);
   EXPECT_EQ(uncached_live, initial);
 
   const uint64_t live_on = CurrentPlanOptToggleBits();
-  SetBytecodeDisabledForProcess(true);
+  SetStageEvalDisabledForProcess(true);
   const uint64_t live_off = CurrentPlanOptToggleBits();
   EXPECT_NE(live_on, live_off);
   EXPECT_EQ(live_off & (uint64_t{1} << 8U), uint64_t{1} << 8U);
+  SetStageEvalDisabledForProcess(false);
+  ::tinylamb::platform::SetEnv("TINYLAMB_JIT_TIER", "ast", 1);
+  const uint64_t env_ast_off = CurrentPlanOptToggleBits();
+  EXPECT_EQ(env_ast_off & (uint64_t{1} << 8U), uint64_t{1} << 8U);
 }
 
 TEST(PreparedPlanCacheTest, EraseAndEvictDatabasePurgeTargetedEntries) {

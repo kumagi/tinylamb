@@ -33,7 +33,6 @@
 #include "expression/aggregate_expression.hpp"
 #include "expression/array_expression.hpp"
 #include "expression/binary_expression.hpp"
-#include "expression/bytecode.hpp"
 #include "expression/case_expression.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
@@ -45,6 +44,7 @@
 #include "expression/parameter_slot.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/scalar_utils.hpp"
 #include "expression/statement.hpp"
 #include "expression/unary_expression.hpp"
 #include "expression/window_function_expression.hpp"
@@ -1145,9 +1145,9 @@ class ScopedFoldFingerprint {
 namespace plan_cache_detail {
 
 [[nodiscard]] inline uint64_t ComputePlanOptToggleBits(
-    bool bytecode_enabled) noexcept {
-  auto bits = static_cast<uint64_t>(BytecodeOptToggleBits());
-  if (!bytecode_enabled) {
+    bool stage_eval_enabled) noexcept {
+  uint64_t bits = 0;
+  if (!stage_eval_enabled) {
     bits |= uint64_t{1} << 8U;
   }
   enum class M : uint8_t { kOn, kEq0, kTruthy };
@@ -1157,7 +1157,8 @@ namespace plan_cache_detail {
     uint8_t bit;
     M mode;
   };
-  static constexpr std::array<Entry, 15> kToggles = {{
+  static constexpr std::array<Entry, 16> kToggles = {{
+      {"TINYLAMB_DISABLE_FILTER_ORDER", 2, M::kTruthy},
       {"TINYLAMB_DISABLE_QUALIFY_PUSHDOWN", 9, M::kOn},
       {"TINYLAMB_DISABLE_DISTINCT_ON_TOP1", 10, M::kTruthy},
       {"TINYLAMB_DISABLE_OUTER_FETCH_TIES", 12, M::kTruthy},
@@ -1193,22 +1194,22 @@ namespace plan_cache_detail {
 struct CachedPlanOptToggleBits {
   bool valid{false};
   uint64_t env_gen{0};
-  bool bytecode_enabled{true};
+  bool stage_eval_enabled{true};
   uint64_t bits{0};
 };
 
 [[nodiscard]] inline uint64_t LookupOrComputePlanOptToggleBits(
     CachedPlanOptToggleBits* cache, std::optional<uint64_t> env_gen,
-    bool bytecode_enabled) noexcept {
+    bool stage_eval_enabled) noexcept {
   if (env_gen.has_value() && cache->valid && cache->env_gen == *env_gen &&
-      cache->bytecode_enabled == bytecode_enabled) {
+      cache->stage_eval_enabled == stage_eval_enabled) {
     return cache->bits;
   }
-  const uint64_t bits = ComputePlanOptToggleBits(bytecode_enabled);
+  const uint64_t bits = ComputePlanOptToggleBits(stage_eval_enabled);
   if (env_gen.has_value()) {
     *cache = {.valid = true,
               .env_gen = *env_gen,
-              .bytecode_enabled = bytecode_enabled,
+              .stage_eval_enabled = stage_eval_enabled,
               .bits = bits};
   }
   return bits;
@@ -1220,7 +1221,7 @@ struct CachedPlanOptToggleBits {
 [[nodiscard]] inline uint64_t CurrentPlanOptToggleBits() noexcept {
   thread_local plan_cache_detail::CachedPlanOptToggleBits tl_cache;
   return plan_cache_detail::LookupOrComputePlanOptToggleBits(
-      &tl_cache, ::tinylamb::platform::EnvGeneration(), BytecodeEnabled());
+      &tl_cache, ::tinylamb::platform::EnvGeneration(), StageEvalEnabled());
 }
 
 [[nodiscard]] inline std::string PlanCacheKeyWithOptBits(
