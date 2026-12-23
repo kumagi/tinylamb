@@ -39,7 +39,8 @@ struct HighScan {
   std::optional<SearchIndex> search_index;
   const Table* table{};
   const Index* index{};
-  size_t max_rows{SIZE_MAX}, estimated_rows{}, stats_rows{}, generation{};
+  size_t max_rows{SIZE_MAX}, estimated_rows{}, stats_rows{}, generation{},
+      skip_prefix_cols{};
   slot_t clustered{std::numeric_limits<slot_t>::max()};
   bool parallel_size{}, lock_rows{}, wait{true}, ascending{true},
       reports_order{}, intersect{}, stats_measured{}, search_index_decided{};

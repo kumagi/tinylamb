@@ -550,6 +550,7 @@ HighScan ImportScan(const PlanBase& p) {
       s.lock_rows = scan.LockRows();
       s.wait = scan.WaitForWriteIntent();
       s.points = scan.PointRanges();
+      s.skip_prefix_cols = scan.SkipPrefixCols();
       s.estimated_rows = scan.EmitRowCount();
       s.max_rows = scan.LimitHint();
       capture_stats(scan.GetStats(), scan.GetSchema());
@@ -558,6 +559,7 @@ HighScan ImportScan(const PlanBase& p) {
     case Kind::kIndexOnlyScan: {
       const auto& scan = static_cast<const IndexOnlyScanPlan&>(p);
       seek(scan);
+      s.points = scan.PointRanges();
       capture_stats(scan.GetStats(), scan.GetSchema());
       break;
     }

@@ -23,6 +23,11 @@ class IndexOnlyScanPlan : public PlanBase {
                     std::vector<Value> end_key, bool ascending,
                     Expression where,
                     std::vector<ColumnName> provided_order = {});
+  IndexOnlyScanPlan(
+      const Table& table, const Index& index, const TableStatistics& ts,
+      std::vector<std::pair<std::vector<Value>, std::vector<Value>>> ranges,
+      bool ascending, Expression where,
+      std::vector<ColumnName> provided_order = {});
   IndexOnlyScanPlan(const IndexOnlyScanPlan&) = delete;
   IndexOnlyScanPlan(IndexOnlyScanPlan&&) = delete;
   IndexOnlyScanPlan& operator=(const IndexOnlyScanPlan&) = delete;
@@ -44,6 +49,11 @@ class IndexOnlyScanPlan : public PlanBase {
     return begin_key_;
   }
   [[nodiscard]] const std::vector<Value>& EndKey() const { return end_key_; }
+  [[nodiscard]] const std::vector<
+      std::pair<std::vector<Value>, std::vector<Value>>>&
+  PointRanges() const noexcept {
+    return point_ranges_;
+  }
   [[nodiscard]] bool IsAscending() const { return ascending_; }
   [[nodiscard]] const Schema& GetSchema() const override {
     return output_schema_;
@@ -75,6 +85,7 @@ class IndexOnlyScanPlan : public PlanBase {
   TableStatistics stats_;
   std::vector<Value> begin_key_;
   std::vector<Value> end_key_;
+  std::vector<std::pair<std::vector<Value>, std::vector<Value>>> point_ranges_;
   bool ascending_;
   Expression where_;
   Schema output_schema_;

@@ -4331,5 +4331,117 @@ TEST_F(ImplementationRulesTest, JoinCeCs2IbjsFactorJoinPrecedenceAndCache) {
   db->DeleteAll();
 }
 
+TEST_F(ImplementationRulesTest,
+       CoveringInListUsesIndexOnlyScanAndNonLeadingUsesSkipScan) {
+  const std::string path = "in_skip_4c3a_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("pts", {Column("k", ValueType::kInt64),
+                                            Column("v", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "pts",
+        IndexSchema("idx_pts_kv", {0}, {1}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, tp, db->GetTable(ctx, "pts"));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          tp.Insert(ctx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+    }
+
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("sk", {Column("id", ValueType::kInt64),
+                                           Column("a", ValueType::kInt64),
+                                           Column("b", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(db->CreateIndex(
+        ctx, "sk",
+        IndexSchema("idx_sk_ab", {1, 2}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, ts, db->GetTable(ctx, "sk"));
+    for (int64_t i = 0; i < 1000; ++i) {
+      ASSERT_SUCCESS(ts.Insert(ctx.txn_, Row({Value(i), Value(i % 5),
+                                              Value((i / 5) % 100)}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "pts"));
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "sk"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  TransactionContext ctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tp, ctx.GetTable("pts"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sp,
+                        ctx.GetStats("pts"));
+  {
+    const Expression in_pred = InExpressionExp(
+        ColumnValueExp("pts.k"), {ConstantValueExp(Value(int64_t{3})),
+                                  ConstantValueExp(Value(int64_t{10})),
+                                  ConstantValueExp(Value(int64_t{42}))});
+    cascades::Memo memo;
+    ASSERT_SUCCESS(memo.TryBuild({"pts"}, {{in_pred, {"pts"}}}).GetStatus());
+    const cascades::GroupId g = memo.FindGroup({"pts"});
+    cascades::RuleContext rctx;
+    rctx.tables = {{"pts", tp}};
+    rctx.statistics = {{"pts", sp}};
+    rctx.scan_projections["pts"] = {
+        NamedExpression("k", ColumnValueExp("pts.k")),
+        NamedExpression("v", ColumnValueExp("pts.v"))};
+    const auto alts =
+        FindRule("scan").Apply(memo, g, memo.Get(g).expressions.front(), {},
+                               PhysicalProperties{}, rctx);
+    bool saw_covering_pts = false;
+    for (const auto& alt : alts) {
+      if (alt.plan && alt.plan->NodeKind() == PlanKind::kIndexOnlyScan) {
+        const auto* ios = static_cast<const IndexOnlyScanPlan*>(alt.plan.get());
+        if (ios->PointRanges().size() == 3U) {
+          saw_covering_pts = true;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_covering_pts);
+  }
+
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ts, ctx.GetTable("sk"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, ss,
+                        ctx.GetStats("sk"));
+  {
+    const Expression eq_b =
+        BinaryExpressionExp(ColumnValueExp("sk.b"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{42})));
+    cascades::Memo memo;
+    ASSERT_SUCCESS(memo.TryBuild({"sk"}, {{eq_b, {"sk"}}}).GetStatus());
+    const cascades::GroupId g = memo.FindGroup({"sk"});
+    cascades::RuleContext rctx;
+    rctx.tables = {{"sk", ts}};
+    rctx.statistics = {{"sk", ss}};
+    const auto alts =
+        FindRule("scan").Apply(memo, g, memo.Get(g).expressions.front(), {},
+                               PhysicalProperties{}, rctx);
+    double skip_cost = std::numeric_limits<double>::infinity();
+    double full_cost = std::numeric_limits<double>::infinity();
+    for (const auto& alt : alts) {
+      if (!alt.plan) {
+        continue;
+      }
+      if (alt.plan->NodeKind() == PlanKind::kIndexScan &&
+          static_cast<const IndexScanPlan*>(alt.plan.get())->SkipPrefixCols() ==
+              1U) {
+        skip_cost = std::min(skip_cost, alt.local_cost);
+      } else if (alt.plan->NodeKind() == PlanKind::kFullScan) {
+        full_cost = std::min(full_cost, alt.local_cost);
+      }
+    }
+    EXPECT_TRUE(std::isfinite(skip_cost));
+    EXPECT_LT(skip_cost, full_cost);
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

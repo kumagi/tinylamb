@@ -30,7 +30,8 @@ class IndexScanPlan final : public PlanBase {
                 std::vector<Value> end_key, bool ascending, Expression where,
                 std::vector<ColumnName> provided_order = {},
                 bool lock_rows = false, bool wait_for_write_intent = true,
-                size_t limit_hint = std::numeric_limits<size_t>::max());
+                size_t limit_hint = std::numeric_limits<size_t>::max(),
+                size_t skip_prefix_cols = 0);
   // Point-union access for constant IN lists: one [begin,end] pair per
   // distinct value.  Ranges are sorted and disjoint, so scanning them in
   // sequence preserves the advertised global key order.
@@ -67,6 +68,9 @@ class IndexScanPlan final : public PlanBase {
     return wait_for_write_intent_;
   }
   [[nodiscard]] size_t LimitHint() const { return limit_hint_; }
+  [[nodiscard]] size_t SkipPrefixCols() const noexcept {
+    return skip_prefix_cols_;
+  }
   [[nodiscard]] const Schema& GetSchema() const override;
   [[nodiscard]] const TableStatistics& GetStats() const override {
     return stats_;
@@ -107,6 +111,7 @@ class IndexScanPlan final : public PlanBase {
   bool lock_rows_;
   bool wait_for_write_intent_;
   size_t limit_hint_{std::numeric_limits<size_t>::max()};
+  size_t skip_prefix_cols_{0};
   Expression where_;
   std::vector<ColumnName> provided_order_;
 };
@@ -162,6 +167,14 @@ BuildIndexPointRanges(
     const Index& idx, const FilterRangeMap& ranges,
     const std::unordered_map<slot_t, std::vector<Value>>& pt_sets,
     bool allow_range_overlap, std::vector<Value>* eq_prefix_out = nullptr);
+[[nodiscard]] bool AllUniquePointRanges(
+    const Index& idx,
+    const std::vector<std::pair<std::vector<Value>, std::vector<Value>>>& rs);
+[[nodiscard]] bool PointRangesStrictlyAscending(
+    const std::vector<std::pair<std::vector<Value>, std::vector<Value>>>& rs);
+[[nodiscard]] size_t PointUnionRows(
+    const TableStatistics& ts, const Index& idx,
+    const std::vector<std::pair<std::vector<Value>, std::vector<Value>>>& rs);
 }  // namespace plan_detail
 
 }  // namespace tinylamb

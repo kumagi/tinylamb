@@ -83,10 +83,14 @@ IndexOnlyScan::IndexOnlyScan(
     const std::vector<Value>& begin_key, const std::vector<Value>& end_key,
     bool ascending, Expression where, const Schema& sc,
     TransactionManager::IndexReadGuard index_read_guard)
-    : index_read_guard_(AcquireOnlyScanIndexReadGuard(
+    : table_(table),
+      index_(index),
+      txn_(txn),
+      index_read_guard_(AcquireOnlyScanIndexReadGuard(
           txn, index, std::move(index_read_guard))),
-      iter_(table, index, txn, begin_key, end_key, ascending, false,
-            &index_read_guard_),
+      iter_(std::make_unique<IndexScanIterator>(table, index, txn, begin_key,
+                                                end_key, ascending, false,
+                                                &index_read_guard_)),
       cond_(std::move(where)),
       cond_conjuncts_(SplitConjuncts(cond_)),
       key_schema_(KeySchema(index, sc)),
@@ -111,6 +115,62 @@ IndexOnlyScan::IndexOnlyScan(
     auto& evaluator = evaluators_.emplace_back(&program);
     key_only_condition_ &= evaluator.ReadsOnlyPrefix(key_schema_.ColumnCount());
   }
+}
+
+IndexOnlyScan::IndexOnlyScan(
+    Transaction& txn, const Table& table, const Index& index,
+    std::vector<std::pair<std::vector<Value>, std::vector<Value>>> ranges,
+    bool ascending, Expression where, const Schema& sc,
+    TransactionManager::IndexReadGuard index_read_guard)
+    : table_(table),
+      index_(index),
+      txn_(txn),
+      range_count_(ranges.size()),
+      index_read_guard_(AcquireOnlyScanIndexReadGuard(
+          txn, index, std::move(index_read_guard))),
+      cond_(std::move(where)),
+      cond_conjuncts_(SplitConjuncts(cond_)),
+      key_schema_(KeySchema(index, sc)),
+      value_schema_(ValueSchema(index, sc)),
+      output_schema_(OutputSchema(index, sc)),
+      include_offsets_(index.sc_.include_),
+      output_table_cols_(OutputTableColumns(index)),
+      table_name_(table.GetSchema().Name()),
+      ascending_(ascending),
+      nonunique_keys_(index.sc_.mode_ == IndexMode::kNonUnique) {
+  constant_true_ = cond_ && cond_->Type() == TypeTag::kConstantValue &&
+                   cond_->AsConstantValue().GetValue().Truthy();
+  key_only_condition_ = nonunique_keys_ && !cond_conjuncts_.empty();
+  cond_programs_.reserve(cond_conjuncts_.size());
+  for (const auto& conjunct : cond_conjuncts_)
+    if (conjunct) cond_programs_.emplace_back(conjunct, output_schema_);
+  evaluators_.reserve(cond_programs_.size());
+  for (const auto& program : cond_programs_) {
+    auto& evaluator = evaluators_.emplace_back(&program);
+    key_only_condition_ &= evaluator.ReadsOnlyPrefix(key_schema_.ColumnCount());
+  }
+  if (!ranges.empty()) {
+    if (!ascending_ && range_count_ > 1) {
+      std::ranges::reverse(ranges);
+    }
+    if (range_count_ > 1) {
+      multi_range_bounds_ = "x" + std::to_string(range_count_) + " points";
+    }
+    OpenRange(ranges.front().first, ranges.front().second);
+    pending_.assign(std::make_move_iterator(ranges.begin()) + 1,
+                    std::make_move_iterator(ranges.end()));
+  } else {
+    index_read_guard_ = TransactionManager::IndexReadGuard();
+  }
+}
+
+void IndexOnlyScan::OpenRange(const std::vector<Value>& begin_key,
+                              const std::vector<Value>& end_key) {
+  condition_key_generation_.reset();
+  condition_key_passed_ = false;
+  iter_ = std::make_unique<IndexScanIterator>(table_, index_, txn_, begin_key,
+                                              end_key, ascending_, false,
+                                              &index_read_guard_);
 }
 
 Schema IndexOnlyScan::KeySchema(const Index& idx, const Schema& input_schema) {
@@ -187,20 +247,21 @@ bool IndexOnlyScan::AttachRuntimeFilter(
 bool IndexOnlyScan::TryEnableKeyDeduplication() {
   // A residual or INCLUDE payload can distinguish rows sharing a key. Keep
   // those scans on the ordinary row-wise path rather than picking one row.
-  if (!nonunique_keys_ || key_schema_.ColumnCount() != 1 ||
-      value_schema_.ColumnCount() != 0 || (cond_ && !constant_true_)) {
+  if (!nonunique_keys_ || range_count_ > 1 || !iter_ ||
+      key_schema_.ColumnCount() != 1 || value_schema_.ColumnCount() != 0 ||
+      (cond_ && !constant_true_)) {
     return false;
   }
   distinct_keys_ = true;
-  iter_.SetDistinctKeysMode(true);
+  iter_->SetDistinctKeysMode(true);
   return true;
 }
 
 size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
   started_ = true;
   destination->Reset(output_schema_, max_rows);
-  if (!ok() || max_rows == 0 || runtime_filter_rejects_all_) {
-    if (runtime_filter_rejects_all_) {
+  if (!ok() || max_rows == 0 || !iter_ || runtime_filter_rejects_all_) {
+    if (!iter_ || runtime_filter_rejects_all_) {
       index_read_guard_ = TransactionManager::IndexReadGuard();
     }
     return 0;
@@ -261,7 +322,18 @@ size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
     return true;
   };
   size_t steps = 0;
-  while (destination->Size() < max_rows && iter_.IsValid()) {
+  while (destination->Size() < max_rows) {
+    while (!iter_->IsValid()) {
+      if (const Status status = iter_->GetStatus(); !status.ok()) {
+        return fail_batch(status);
+      }
+      if (pending_offset_ == pending_.size()) {
+        index_read_guard_ = TransactionManager::IndexReadGuard();
+        return destination->Size();
+      }
+      auto range = std::move(pending_[pending_offset_++]);
+      OpenRange(range.first, range.second);
+    }
     if ((steps++ & 255U) == 0) {
       if (const Status ts = Transaction::CheckThreadStatementTimeout();
           ts != Status::kSuccess) {
@@ -270,20 +342,20 @@ size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
     }
     // Advancing below can load the next key. Capture this entry's identity
     // first; the iterator increments it whenever it decodes a value list.
-    const size_t key_generation = iter_.ValueListsDecoded();
-    if (!iter_.TryReadIndexOnly(&dst)) {
-      const Row& heap_row = *iter_;
-      if (const Status status = iter_.GetStatus(); !status.ok()) {
+    const size_t key_generation = iter_->ValueListsDecoded();
+    if (!iter_->TryReadIndexOnly(&dst)) {
+      const Row& heap_row = **iter_;
+      if (const Status status = iter_->GetStatus(); !status.ok()) {
         return fail_batch(status);
       }
       if (!heap_row.IsValid()) {
-        ++iter_;
+        ++(*iter_);
         continue;
       }
       if (include_offsets_.empty()) {
-        dst = iter_.GetKey();
+        dst = iter_->GetKey();
       } else {
-        const Row& key = iter_.GetKey();
+        const Row& key = iter_->GetKey();
         std::vector<Value> combined;
         combined.reserve(key.Count() + include_offsets_.size());
         combined.insert(combined.end(), key.values_.begin(), key.values_.end());
@@ -299,9 +371,9 @@ size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
       }
     }
     if (distinct_keys_ && dst.IsValid()) {
-      iter_.AdvanceToNextKey();
+      iter_->AdvanceToNextKey();
     } else {
-      ++iter_;
+      ++(*iter_);
     }
     if (!dst.IsValid()) {
       continue;
@@ -339,14 +411,20 @@ size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
     }
     destination->Append(std::move(dst));
   }
-  if (const Status status = iter_.GetStatus(); !status.ok()) {
+  if (const Status status = iter_->GetStatus(); !status.ok()) {
     return fail_batch(status);
   }
   return destination->Size();
 }
 
 void IndexOnlyScan::Dump(std::ostream& o, int /*indent*/) const {
-  o << "IndexOnlyScan: " << iter_;
+  if (range_count_ > 1) {
+    o << "IndexOnlyScan: " << table_name_ << " " << multi_range_bounds_;
+  } else if (!iter_) {
+    o << "IndexOnlyScan: " << table_name_ << " empty";
+  } else {
+    o << "IndexOnlyScan: " << *iter_;
+  }
   if (!ascending_) {
     o << " reverse";
   }

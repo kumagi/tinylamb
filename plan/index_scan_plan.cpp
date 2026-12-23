@@ -636,24 +636,64 @@ std::vector<KeyRange> BuildIndexPointRanges(
   return rs;
 }
 
+bool AllUniquePointRanges(const Index& idx, const std::vector<KeyRange>& rs) {
+  return AllUniquePts(idx, rs);
+}
+
+bool PointRangesStrictlyAscending(const std::vector<KeyRange>& rs) {
+  return ::tinylamb::PointRangesStrictlyAscending(rs);
+}
+
+size_t PointUnionRows(const TableStatistics& ts, const Index& idx,
+                      const std::vector<KeyRange>& rs) {
+  return ::tinylamb::PointUnionRows(ts, idx, rs);
+}
+
 }  // namespace plan_detail
 
 IndexScanPlan::IndexScanPlan(const Table& table, const Index& index,
                              const TableStatistics& ts, Vals begin_key,
                              Vals end_key, bool ascending, Expr where,
                              Cols provided_order, bool lock_rows,
-                             bool wait_for_write_intent, size_t limit_hint)
+                             bool wait_for_write_intent, size_t limit_hint,
+                             size_t skip_prefix_cols)
     : table_(table),
       index_(index),
-      stats_(begin_key.empty() && end_key.empty()
-                 ? ts
-                 : plan_detail::IndexRangeStats(ts, index, begin_key, end_key)),
+      stats_(skip_prefix_cols > 0
+                 ? ts.ScaleCardinality(
+                       [&]() -> size_t {
+                         if (skip_prefix_cols >= index.sc_.key_.size() ||
+                             (begin_key.empty() && end_key.empty())) {
+                           return ts.Rows();
+                         }
+                         const slot_t s = index.sc_.key_[skip_prefix_cols];
+                         const Value lo =
+                             begin_key.empty() ? Value() : begin_key.front();
+                         const Value hi =
+                             end_key.empty() ? Value() : end_key.front();
+                         if (ts.Rows() == 0 || ToSz(s) >= ts.Columns() ||
+                             ts.Column(s).Unmeasured()) {
+                           return ts.Rows();
+                         }
+                         const double est =
+                             ts.EstimateCount(static_cast<int>(s), lo, hi);
+                         if (!std::isfinite(est) || est < 0.0) {
+                           return ts.Rows();
+                         }
+                         return std::min(ts.Rows(), ToSz(std::ceil(est)));
+                       }(),
+                       /*is_subset=*/true)
+                 : (begin_key.empty() && end_key.empty()
+                        ? ts
+                        : plan_detail::IndexRangeStats(ts, index, begin_key,
+                                                       end_key))),
       begin_key_(std::move(begin_key)),
       end_key_(std::move(end_key)),
       ascending_(ascending),
       lock_rows_(lock_rows),
       wait_for_write_intent_(wait_for_write_intent),
       limit_hint_(limit_hint),
+      skip_prefix_cols_(skip_prefix_cols),
       where_(std::move(where)),
       provided_order_(std::move(provided_order)) {}
 IndexScanPlan::IndexScanPlan(const Table& table, const Index& index,
@@ -679,6 +719,9 @@ size_t IndexScanPlan::EmitRowCount() const {
     return (begin_key_.empty() && AllUniquePts(index_, point_ranges_))
                ? point_ranges_.size()
                : stats_.Rows();
+  }
+  if (skip_prefix_cols_ > 0) {
+    return stats_.Rows();
   }
   return (index_.IsUnique() && begin_key_ == end_key_ &&
           begin_key_.size() == index_.sc_.key_.size())
@@ -760,7 +803,8 @@ bool IndexScanPlan::IsOrderedBy(const Exprs& expressions,
 bool IndexScanPlan::IsOrderedBy(const Exprs& expressions,
                                 const Bools& ascending,
                                 const OptBools& nulls_first) const {
-  if (expressions.empty() || expressions.size() != ascending.size()) {
+  if (skip_prefix_cols_ > 0 || expressions.empty() ||
+      expressions.size() != ascending.size()) {
     return false;
   }
   const Schema& sc = table_.GetSchema();
@@ -795,14 +839,19 @@ Collation IndexScanPlan::OrderCollationAt(size_t key_index) const {
 }
 
 size_t IndexScanPlan::PinnedOrderSkip(const Exprs& expressions) const {
-  return point_ranges_.empty()
+  return (point_ranges_.empty() && skip_prefix_cols_ == 0)
              ? plan_detail::IndexPinnedSkip(table_.GetSchema(), index_,
                                             begin_key_, end_key_, expressions)
              : 0;
 }
 
 void IndexScanPlan::Dump(std::ostream& o, int /*indent*/) const {
-  o << "IndexScan: " << table_.GetSchema().Name();
+  if (skip_prefix_cols_ > 0) {
+    o << "IndexSkipScan: " << table_.GetSchema().Name() << " with "
+      << index_.sc_.name_ << " skip=" << skip_prefix_cols_;
+  } else {
+    o << "IndexScan: " << table_.GetSchema().Name();
+  }
   if (!point_ranges_.empty()) {
     o << " x" << point_ranges_.size() << " points";
   } else if (!begin_key_.empty() || !end_key_.empty()) {

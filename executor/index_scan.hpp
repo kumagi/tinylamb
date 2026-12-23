@@ -37,7 +37,7 @@ class IndexScan : public ExecutorBase {
             Schema sc, bool lock_rows = false,
             bool wait_for_write_intent = true,
             TransactionManager::IndexReadGuard index_read_guard = {},
-            bool prefetch = true);
+            bool prefetch = true, size_t skip_prefix_cols = 0);
   // Point-union access (IN lists / disjunctive prefixes): `ranges` must be
   // sorted in ascending key order and disjoint. When `!ascending`, this
   // constructor reverses `ranges` once so both literal and rebound
@@ -82,6 +82,7 @@ class IndexScan : public ExecutorBase {
                     const std::vector<Value>& end_key);
   void AdvancePrefetch();
   void StepIterators();
+  bool AdvanceSkipScanPrefix();
   void ReleaseIndexReadGuard();
 
   Transaction& txn_;
@@ -94,6 +95,11 @@ class IndexScan : public ExecutorBase {
   // Ranges not opened yet (multi-range access only).
   std::vector<std::pair<std::vector<Value>, std::vector<Value>>> pending_;
   size_t pending_offset_{0};
+  size_t skip_prefix_cols_{0};
+  std::vector<Value> skip_suffix_begin_;
+  std::vector<Value> skip_suffix_end_;
+  std::optional<std::string> skip_next_prefix_begin_;
+  std::optional<std::string> skip_last_prefix_key_;
   TransactionManager::IndexReadGuard index_read_guard_;
   std::unique_ptr<IndexScanIterator> iter_;
   // IndexScan prefetch: look-ahead cursor running

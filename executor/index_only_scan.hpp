@@ -34,6 +34,11 @@ class IndexOnlyScan : public ExecutorBase {
                 const std::vector<Value>& end_key, bool ascending,
                 Expression where, const Schema& sc,
                 TransactionManager::IndexReadGuard index_read_guard = {});
+  IndexOnlyScan(
+      Transaction& txn, const Table& table, const Index& index,
+      std::vector<std::pair<std::vector<Value>, std::vector<Value>>> ranges,
+      bool ascending, Expression where, const Schema& sc,
+      TransactionManager::IndexReadGuard index_read_guard = {});
   IndexOnlyScan(const IndexOnlyScan&) = delete;
   IndexOnlyScan(IndexOnlyScan&&) = delete;
   IndexOnlyScan& operator=(const IndexOnlyScan&) = delete;
@@ -62,8 +67,17 @@ class IndexOnlyScan : public ExecutorBase {
     ValueType type{ValueType::kInt64};
   };
 
+  void OpenRange(const std::vector<Value>& begin_key,
+                 const std::vector<Value>& end_key);
+  const Table& table_;
+  const Index& index_;
+  Transaction& txn_;
+  size_t range_count_{1};
+  std::vector<std::pair<std::vector<Value>, std::vector<Value>>> pending_;
+  size_t pending_offset_{0};
+  std::string multi_range_bounds_;
   TransactionManager::IndexReadGuard index_read_guard_;
-  IndexScanIterator iter_;
+  std::unique_ptr<IndexScanIterator> iter_;
   Expression cond_;
   bool constant_true_{false};
   // Top-level conjuncts of `cond_`; the filter follows commutative WHERE

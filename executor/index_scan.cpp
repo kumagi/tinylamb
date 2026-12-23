@@ -25,6 +25,7 @@
 #include "expression/rewrite.hpp"
 #include "index/index.hpp"
 #include "index/index_scan_iterator.hpp"
+#include "index/lsm_index.hpp"
 #include "page/page_manager.hpp"
 #include "page/page_ref.hpp"
 #include "page/row_position.hpp"
@@ -193,20 +194,51 @@ IndexScan::IndexScan(Transaction& txn, const Table& table, const Index& index,
                      Expression where, Schema sc, bool lock_rows,
                      bool wait_for_write_intent,
                      TransactionManager::IndexReadGuard index_read_guard,
-                     bool prefetch)
+                     bool prefetch, size_t skip_prefix_cols)
     : txn_(txn),
       table_(table),
       index_(index),
       ascending_(ascending),
       lock_rows_(lock_rows),
       wait_for_write_intent_(wait_for_write_intent),
+      skip_prefix_cols_(skip_prefix_cols),
+      skip_suffix_begin_(skip_prefix_cols > 0 ? begin_key
+                                              : std::vector<Value>{}),
+      skip_suffix_end_(skip_prefix_cols > 0 ? end_key : std::vector<Value>{}),
+      skip_next_prefix_begin_(skip_prefix_cols > 0
+                                  ? std::optional<std::string>(std::string{})
+                                  : std::nullopt),
       index_read_guard_(AcquireScanIndexReadGuard(txn, index, lock_rows,
                                                   std::move(index_read_guard))),
-      iter_(new IndexScanIterator(table, index, txn, begin_key, end_key,
-                                  ascending, lock_rows, &index_read_guard_)),
+      iter_(skip_prefix_cols > 0
+                ? nullptr
+                : new IndexScanIterator(table, index, txn, begin_key, end_key,
+                                        ascending, lock_rows,
+                                        &index_read_guard_)),
       cond_(std::move(where)),
       schema_(std::move(sc)),
       prefetch_enabled_(prefetch) {
+  if (skip_prefix_cols_ > 0) {
+    // Compile peeks against a dummy-free path by compiling once directly.
+    cond_conjuncts_ = SplitConjuncts(cond_);
+    compiled_integer_peeks_.clear();
+    if (!lock_rows_) {
+      std::vector<Expression> residual;
+      residual.reserve(cond_conjuncts_.size());
+      for (const Expression& conjunct : cond_conjuncts_) {
+        if (auto peek = CompileIntegerPeek(conjunct, schema_)) {
+          compiled_integer_peeks_.push_back(*peek);
+        } else {
+          residual.push_back(conjunct);
+        }
+      }
+      cond_conjuncts_ = std::move(residual);
+    }
+    if (!AdvanceSkipScanPrefix()) {
+      ReleaseIndexReadGuard();
+    }
+    return;
+  }
   CompileIntegerPeeks();
   OpenPrefetch(begin_key, end_key);
 }
@@ -322,6 +354,83 @@ void IndexScan::AdvancePrefetch() {
 void IndexScan::StepIterators() {
   ++(*iter_);
   AdvancePrefetch();
+}
+
+bool IndexScan::AdvanceSkipScanPrefix() {
+  if (skip_prefix_cols_ != 1 || !skip_next_prefix_begin_.has_value()) {
+    return false;
+  }
+  if (txn_.CheckStatementTimeout() != Status::kSuccess ||
+      Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
+    Status ts = txn_.CheckStatementTimeout();
+    if (ts == Status::kSuccess) {
+      ts = Transaction::CheckThreadStatementTimeout();
+    }
+    FailWith(ts);
+    skip_next_prefix_begin_.reset();
+    iter_.reset();
+    return false;
+  }
+  LsmIndex bpt(index_.Root());
+  LsmIndexIterator probe(&bpt, &txn_, *skip_next_prefix_begin_, "",
+                         /*ascending=*/true);
+  if (const Status ps = probe.GetStatus(); ps != Status::kSuccess) {
+    FailWith(ps);
+    skip_next_prefix_begin_.reset();
+    iter_.reset();
+    return false;
+  }
+  if (!probe.IsValid()) {
+    skip_next_prefix_begin_.reset();
+    iter_.reset();
+    return false;
+  }
+  Row key_row;
+  bool is_comp = false;
+  RowPosition comp_pos;
+  if (const Status ds = IndexScanIterator::DecodeIndexKeyOrComposite(
+          probe.KeyView(), index_.sc_.key_.size(), &key_row, nullptr, &is_comp,
+          &comp_pos);
+      ds != Status::kSuccess || key_row.Count() == 0) {
+    FailWith(ds != Status::kSuccess
+                 ? ds
+                 : StatusError(StatusCode::kCorrupt,
+                               "skip scan decoded empty index key"));
+    skip_next_prefix_begin_.reset();
+    iter_.reset();
+    return false;
+  }
+  const Value v0 = key_row[0];
+  if (v0.IsNull()) {
+    // NULL is the smallest leading prefix and IndexScanIterator stops encoding
+    // at NULL; fall back once to scanning from the start (zero duplicates,
+    // full `cond_` applied).
+    skip_next_prefix_begin_.reset();
+    OpenRange({}, {});
+    return true;
+  }
+  std::string next_pfx =
+      IndexSchema::EncodeKeyValue(v0, index_.sc_.KeyCollation(0));
+  next_pfx.push_back(static_cast<char>(0xFF));
+  if (skip_last_prefix_key_.has_value() && *skip_last_prefix_key_ >= next_pfx) {
+    skip_next_prefix_begin_.reset();
+    iter_.reset();
+    return false;
+  }
+  skip_last_prefix_key_ = next_pfx;
+  skip_next_prefix_begin_ = std::move(next_pfx);
+  std::vector<Value> full_beg;
+  std::vector<Value> full_end;
+  full_beg.reserve(1 + skip_suffix_begin_.size());
+  full_end.reserve(1 + skip_suffix_end_.size());
+  full_beg.push_back(v0);
+  full_end.push_back(v0);
+  full_beg.insert(full_beg.end(), skip_suffix_begin_.begin(),
+                  skip_suffix_begin_.end());
+  full_end.insert(full_end.end(), skip_suffix_end_.begin(),
+                  skip_suffix_end_.end());
+  OpenRange(full_beg, full_end);
+  return true;
 }
 
 void IndexScan::ReleaseIndexReadGuard() {
@@ -481,6 +590,16 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
     while (!iter_->IsValid()) {
       if (const Status st = iter_->GetStatus(); st != Status::kSuccess) {
         return abort_scan(st);
+      }
+      if (skip_prefix_cols_ > 0) {
+        if (!AdvanceSkipScanPrefix()) {
+          if (!ok()) {
+            destination->Reset();
+          }
+          ReleaseIndexReadGuard();
+          return destination->Size();
+        }
+        continue;
       }
       if (pending_offset_ == pending_.size()) {
         ReleaseIndexReadGuard();
@@ -690,7 +809,10 @@ bool IndexScan::TrySetSparseProjection(
 }
 
 void IndexScan::Dump(std::ostream& o, int /*indent*/) const {
-  if (range_count_ > 1) {
+  if (skip_prefix_cols_ > 0) {
+    o << "IndexSkipScan: " << table_.GetSchema().Name() << " with "
+      << index_.sc_.name_ << " skip=" << skip_prefix_cols_;
+  } else if (range_count_ > 1) {
     o << "IndexScan: " << table_.GetSchema().Name() << " x" << range_count_
       << " points";
     if (!multi_range_bounds_.empty()) {

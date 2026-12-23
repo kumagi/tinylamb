@@ -1429,4 +1429,98 @@ TEST_F(ExecutorTest, LookupJoinUniqueIndexShortCircuitsTheProbe) {
   EXPECT_EQ(rows[1], Row({Value(3), Value(3), Value(30)}));
 }
 
+TEST_F(ExecutorTest, IndexOnlyScanMultiRangeAscDescAndEmpty) {
+  TransactionContext ctx = rs_->BeginContext();
+  Schema sc("IosPts",
+            {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  ASSERT_SUCCESS(rs_->CreateTable(ctx, sc).GetStatus());
+  ASSERT_SUCCESS(rs_->CreateIndex(
+      ctx, "IosPts", IndexSchema("idx_kv", {0}, {1}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("IosPts"));
+  for (int64_t k = 0; k < 10; ++k) {
+    ASSERT_SUCCESS(
+        tbl->Insert(ctx.txn_, Row({Value(k), Value(k * 10)})).GetStatus());
+    ASSERT_SUCCESS(
+        tbl->Insert(ctx.txn_, Row({Value(k), Value(k * 10 + 1)})).GetStatus());
+  }
+  const std::vector<std::pair<std::vector<Value>, std::vector<Value>>> ranges =
+      {
+          {{Value(int64_t{1})}, {Value(int64_t{1})}},
+          {{Value(int64_t{5})}, {Value(int64_t{5})}},
+          {{Value(int64_t{99})}, {Value(int64_t{99})}},
+  };
+
+  IndexOnlyScan asc_scan(
+      ctx.txn_, *tbl, tbl->GetIndex(0), ranges,
+      /*ascending=*/true,
+      BinaryExpressionExp(ColumnValueExp("k"), BinaryOperation::kNotEquals,
+                          ConstantValueExp(Value(int64_t{5}))),
+      sc);
+  const std::vector<Row> asc_rows = Drain(asc_scan);
+  ASSERT_EQ(asc_rows.size(), 2U);
+  EXPECT_EQ(asc_rows[0], Row({Value(int64_t{1}), Value(int64_t{10})}));
+  EXPECT_EQ(asc_rows[1], Row({Value(int64_t{1}), Value(int64_t{11})}));
+
+  IndexOnlyScan desc_scan(ctx.txn_, *tbl, tbl->GetIndex(0), ranges,
+                          /*ascending=*/false, nullptr, sc);
+  const std::vector<Row> desc_rows = Drain(desc_scan);
+  ASSERT_EQ(desc_rows.size(), 4U);
+  EXPECT_EQ(desc_rows[0][0], Value(int64_t{5}));
+  EXPECT_EQ(desc_rows[1][0], Value(int64_t{5}));
+  EXPECT_EQ(desc_rows[2][0], Value(int64_t{1}));
+  EXPECT_EQ(desc_rows[3][0], Value(int64_t{1}));
+
+  IndexOnlyScan empty_scan(ctx.txn_, *tbl, tbl->GetIndex(0), {},
+                           /*ascending=*/true, nullptr, sc);
+  EXPECT_TRUE(Drain(empty_scan).empty());
+  EXPECT_SUCCESS(empty_scan.GetStatus());
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(ExecutorTest, IndexScanSkipPrefixNonLeadingAndNullPrefix) {
+  TransactionContext ctx = rs_->BeginContext();
+  Schema sc("SkipT",
+            {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+             Column("b", ValueType::kInt64)});
+  ASSERT_SUCCESS(rs_->CreateTable(ctx, sc).GetStatus());
+  ASSERT_SUCCESS(rs_->CreateIndex(
+      ctx, "SkipT", IndexSchema("idx_ab", {1, 2}, {}, IndexMode::kNonUnique)));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("SkipT"));
+  for (int64_t i = 0; i < 60; ++i) {
+    ASSERT_SUCCESS(
+        tbl->Insert(ctx.txn_, Row({Value(i), Value(i % 4), Value(i / 4)}))
+            .GetStatus());
+  }
+  const Expression pred =
+      BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{7})));
+  IndexScan skip(ctx.txn_, *tbl, tbl->GetIndex(0), {Value(int64_t{7})},
+                 {Value(int64_t{7})}, /*ascending=*/true, pred, sc,
+                 /*lock_rows=*/false, /*wait_for_write_intent=*/true, {},
+                 /*prefetch=*/false, /*skip_prefix_cols=*/1);
+  const std::vector<Row> rows = Drain(skip);
+  std::ostringstream oss;
+  skip.Dump(oss, 0);
+  EXPECT_NE(oss.str().find("IndexSkipScan:"), std::string::npos) << oss.str();
+  ASSERT_EQ(rows.size(), 4U);
+  for (int64_t a = 0; a < 4; ++a) {
+    EXPECT_EQ(rows[static_cast<size_t>(a)],
+              Row({Value(7 * 4 + a), Value(a), Value(int64_t{7})}));
+  }
+
+  // Nullable leading key (NULL, 7) falls back seamlessly without duplicates.
+  ASSERT_SUCCESS(tbl->Insert(ctx.txn_, Row({Value(int64_t{999}), Value(),
+                                            Value(int64_t{7})}))
+                     .GetStatus());
+  IndexScan null_skip(ctx.txn_, *tbl, tbl->GetIndex(0), {Value(int64_t{7})},
+                      {Value(int64_t{7})}, /*ascending=*/true, pred, sc,
+                      /*lock_rows=*/false, /*wait_for_write_intent=*/true, {},
+                      /*prefetch=*/false, /*skip_prefix_cols=*/1);
+  const std::vector<Row> null_rows = Drain(null_skip);
+  ASSERT_EQ(null_rows.size(), 5U);
+  EXPECT_EQ(null_rows[0][0], Value(int64_t{999}));
+  EXPECT_TRUE(null_rows[0][1].IsNull());
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb

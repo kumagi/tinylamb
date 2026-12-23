@@ -156,7 +156,7 @@ Executor HighScan::OpenIndex(TransactionContext& txn,
   }
   auto index_read_guard = txn.txn_.AcquireIndexReadGuard(access.Root());
   bool stale = txn.txn_.IndexKeysMayBeStale(access.Root());
-  if (stale && !lock_rows) {
+  if (stale && !lock_rows && skip_prefix_cols == 0) {
     if (const auto changes = txn.txn_.IndexKeyChangesSinceSnapshot(
             access.Root(), index_read_guard)) {
       stale = std::ranges::any_of(*changes, [&](const std::string& key) {
@@ -199,7 +199,8 @@ Executor HighScan::OpenIndex(TransactionContext& txn,
   return std::make_shared<IndexScan>(
       txn.txn_, relation, access, begin_key, end_key, ascending, where, schema,
       lock_rows, wait, std::move(index_read_guard),
-      unbounded && estimated_rows > kDefaultVectorSize);
+      skip_prefix_cols == 0 && unbounded && estimated_rows > kDefaultVectorSize,
+      skip_prefix_cols);
 }
 
 Executor HighScan::OpenCovering(TransactionContext& txn,
@@ -208,11 +209,21 @@ Executor HighScan::OpenCovering(TransactionContext& txn,
   const auto& access = *index;
   std::vector<Value> begin_key = begin;
   std::vector<Value> end_key = end;
+  auto point_ranges = points;
   if (ContainsParameterSlot(where)) {
     const ReboundIndexKeys rebound = ReboundIndexKeysFromPredicate(
-        where, relation.GetSchema(), access, /*want_points=*/false);
-    begin_key = rebound.begin_key;
-    end_key = rebound.end_key;
+        where, relation.GetSchema(), access, !points.empty());
+    if (!points.empty()) {
+      point_ranges = rebound.point_ranges;
+      if (point_ranges.empty()) {
+        begin_key.clear();
+        end_key.clear();
+      }
+    } else {
+      begin_key = rebound.begin_key;
+      end_key = rebound.end_key;
+      point_ranges.clear();
+    }
   }
   if (txn.txn_.IndexKeysMayBeStale(access.Root())) {
     return fallback(txn);
@@ -221,6 +232,11 @@ Executor HighScan::OpenCovering(TransactionContext& txn,
   if (!index_read_guard.HoldsLock() ||
       txn.txn_.IndexKeysMayBeStale(access.Root())) {
     return fallback(txn);
+  }
+  if (!point_ranges.empty()) {
+    return std::make_shared<IndexOnlyScan>(
+        txn.txn_, relation, access, point_ranges, ascending, where,
+        relation.GetSchema(), std::move(index_read_guard));
   }
   return std::make_shared<IndexOnlyScan>(
       txn.txn_, relation, access, begin_key, end_key, ascending, where,

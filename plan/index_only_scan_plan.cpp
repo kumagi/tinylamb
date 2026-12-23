@@ -91,6 +91,23 @@ IndexOnlyScanPlan::IndexOnlyScanPlan(const Table& table, const Index& index,
   }
 }
 
+IndexOnlyScanPlan::IndexOnlyScanPlan(const Table& table, const Index& index,
+                                     const TableStatistics& ts,
+                                     std::vector<std::pair<Vals, Vals>> ranges,
+                                     bool ascending, Expression where,
+                                     Cols provided_order)
+    : table_(table),
+      index_(index),
+      stats_(IndexOnlyStats(
+          ts.ScaleCardinality(plan_detail::PointUnionRows(ts, index, ranges),
+                              /*is_subset=*/true),
+          table.GetSchema(), index, /*preserve_row_sample=*/false)),
+      point_ranges_(std::move(ranges)),
+      ascending_(ascending),
+      where_(std::move(where)),
+      output_schema_(OutputSchema()),
+      provided_order_(std::move(provided_order)) {}
+
 Schema IndexOnlyScanPlan::OutputSchema() const {
   const Schema& sc = table_.GetSchema();
   std::vector<Column> cols;
@@ -105,6 +122,12 @@ Schema IndexOnlyScanPlan::OutputSchema() const {
 
 size_t IndexOnlyScanPlan::AccessRowCount() const { return EmitRowCount(); }
 size_t IndexOnlyScanPlan::EmitRowCount() const {
+  if (!point_ranges_.empty()) {
+    return (begin_key_.empty() &&
+            plan_detail::AllUniquePointRanges(index_, point_ranges_))
+               ? point_ranges_.size()
+               : stats_.Rows();
+  }
   return IsUniquePoint(index_, begin_key_, end_key_) ? 1 : stats_.Rows();
 }
 
@@ -121,10 +144,15 @@ bool IndexOnlyScanPlan::IsOrderedBy(const Exprs& expressions,
   }
   const Schema& sc = table_.GetSchema();
   const std::string_view rel = sc.Name();
-  const size_t skip = plan_detail::IndexPinnedSkip(sc, index_, begin_key_,
-                                                   end_key_, expressions);
+  const size_t skip = point_ranges_.empty()
+                          ? plan_detail::IndexPinnedSkip(sc, index_, begin_key_,
+                                                         end_key_, expressions)
+                          : 0;
   if (skip == expressions.size()) {
     return true;
+  }
+  if (!plan_detail::PointRangesStrictlyAscending(point_ranges_)) {
+    return false;
   }
   const size_t rem = expressions.size() - skip;
   if (provided_order_.empty() || rem > provided_order_.size()) {
@@ -166,18 +194,30 @@ Collation IndexOnlyScanPlan::OrderCollationAt(size_t key_index) const {
 
 size_t IndexOnlyScanPlan::PinnedOrderSkip(
     const std::vector<Expression>& expressions) const {
-  return plan_detail::IndexPinnedSkip(table_.GetSchema(), index_, begin_key_,
-                                      end_key_, expressions);
+  return point_ranges_.empty()
+             ? plan_detail::IndexPinnedSkip(table_.GetSchema(), index_,
+                                            begin_key_, end_key_, expressions)
+             : 0;
 }
 
 void IndexOnlyScanPlan::Dump(std::ostream& o, int /*indent*/) const {
-  o << "IndexOnlyScan: " << table_.GetSchema().Name() << " with " << index_
-    << " (estimated rows: " << AccessRowCount() << ")";
+  o << "IndexOnlyScan: " << table_.GetSchema().Name() << " with " << index_;
+  if (!point_ranges_.empty()) {
+    o << " x" << point_ranges_.size() << " points";
+  }
+  if (!ascending_) {
+    o << " reverse";
+  }
+  o << " (estimated rows: " << AccessRowCount() << ")";
 }
 
 std::string IndexOnlyScanPlan::ToString() const {
   return "IndexOnlyScan: " + std::string(table_.GetSchema().Name()) + " with " +
          index_.sc_.name_ +
+         (point_ranges_.empty()
+              ? ""
+              : " x" + std::to_string(point_ranges_.size()) + " points") +
+         (ascending_ ? "" : " reverse") +
          " (estimated rows: " + std::to_string(AccessRowCount()) + ")";
 }
 

@@ -1492,14 +1492,23 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
   const auto push_pts = [&](const Index& idx, std::vector<KeyRange> rs,
                             std::optional<double> er) {
     const double heap_fetch = CalibratedHeapFetchCost(ctx, tbl.GetSchema());
+    const bool covering_pts =
+        !req.require_row_position && !idx.RetainsDeletedEntries() &&
+        !idx.sc_.HasCaseInsensitiveKey() &&
+        Covered(idx.CoveredColumns(),
+                CollectTouchedSlots(scan_pred, fb_sel, sc));
     for (const bool asc : {true, false}) {
       if (!asc && !wants_desc) {
         break;
       }
-      Plan p = fin(make_shared<IndexScanPlan>(
-                       tbl, idx, st, rs, asc, scan_pred, IndexKeyNames(idx, sc),
-                       req.require_row_position, req.wait_for_write_intent),
-                   true);
+      Plan base =
+          covering_pts
+              ? Plan(make_shared<IndexOnlyScanPlan>(
+                    tbl, idx, st, rs, asc, scan_pred, IndexKeyNames(idx, sc)))
+              : Plan(make_shared<IndexScanPlan>(
+                    tbl, idx, st, rs, asc, scan_pred, IndexKeyNames(idx, sc),
+                    req.require_row_position, req.wait_for_write_intent));
+      Plan p = fin(std::move(base), true);
       double acc_est = er.value_or(ToD(p->AccessRowCount()));
       double emit_est = er.value_or(ToD(p->EmitRowCount()));
       if (card_ov.has_value()) {
@@ -1512,7 +1521,9 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         acc_est = covers_all ? *card_ov : std::max(acc_est, *card_ov);
         emit_est = *card_ov;
       }
-      push(std::move(p), std::max(1.0, acc_est * heap_fetch), emit_est);
+      const double per_row =
+          covering_pts ? kCoveringIndexCostFactor : heap_fetch;
+      push(std::move(p), std::max(1.0, acc_est * per_row), emit_est);
     }
   };
   std::unordered_map<slot_t, Vals> pt_sets;
@@ -1661,6 +1672,44 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       ++eq_pref;
     }
     if (beg.empty() && end.empty()) {
+      // Non-leading IndexSkipScan (Q32): composite index (k0, k1, ...) where k0
+      // is unconstrained with low NDV and k1 has a literal bound.
+      if (!req.require_row_position && !idx.RetainsDeletedEntries() && filter &&
+          !ContainsParameterSlot(filter) && ks.size() >= 2 && st.IsMeasured() &&
+          st.Rows() > 0 && ToSz(ks[0]) < st.Columns() &&
+          st.Column(ks[0]).IsMeasured()) {
+        const auto s1_it = ranges.find(ks[1]);
+        if (s1_it != ranges.end() && (s1_it->second.min || s1_it->second.max)) {
+          const double lead_ndv =
+              std::max(1.0, ToD(st.Column(ks[0]).Distinct())) +
+              (st.Column(ks[0]).NullCount() > 0 ? 1.0 : 0.0);
+          if (lead_ndv <= 100.0 && lead_ndv * 4.0 < ToD(st.Rows())) {
+            Vals sbeg, send;
+            if (s1_it->second.min) {
+              sbeg.push_back(*s1_it->second.min);
+            }
+            if (s1_it->second.max) {
+              send.push_back(*s1_it->second.max);
+            }
+            Plan sp = make_shared<IndexScanPlan>(
+                tbl, idx, st, std::move(sbeg), std::move(send),
+                /*ascending=*/true, scan_pred, Cols{}, req.require_row_position,
+                req.wait_for_write_intent, req.limit_hint,
+                /*skip_prefix_cols=*/1);
+            const double acc = ToD(sp->AccessRowCount());
+            const double emit_rows =
+                card_ov.value_or(ToD(sp->GetStats().Rows()));
+            const double heap_fetch =
+                CalibratedHeapFetchCost(ctx, tbl.GetSchema());
+            const double seek_cost =
+                lead_ndv *
+                std::max(1.0, std::log2(std::max(2.0, ToD(st.Rows()))));
+            const double cost = std::max(1.0, (seek_cost + (acc * heap_fetch)) *
+                                                  IndexBloatFactor(st, idx));
+            push(fin(std::move(sp), true), cost, emit_rows);
+          }
+        }
+      }
       continue;
     }
     const Cols pord = IndexKeyNames(idx, sc, eq_pref);
@@ -7529,12 +7578,13 @@ Alts ImplAggregation(const RuleArgs& a) {
         const auto* isp = static_cast<const IndexScanPlan*>(raw_in);
         scan_unfiltered =
             isp->BeginKey().empty() && isp->EndKey().empty() &&
-            isp->PointRanges().empty() &&
+            isp->PointRanges().empty() && isp->SkipPrefixCols() == 0 &&
             (!isp->ScanPredicate() || IsConstTrue(isp->ScanPredicate()));
       } else if (raw_in->NodeKind() == PlanKind::kIndexOnlyScan) {
         const auto* iosp = static_cast<const IndexOnlyScanPlan*>(raw_in);
         scan_unfiltered =
             iosp->BeginKey().empty() && iosp->EndKey().empty() &&
+            iosp->PointRanges().empty() &&
             (!iosp->ScanPredicate() || IsConstTrue(iosp->ScanPredicate()));
       }
     }
