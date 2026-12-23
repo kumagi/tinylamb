@@ -979,4 +979,79 @@ TEST_F(MergeTest, ForcedSpillHandlesDuplicateKeysBySourceAndCollationFallback) {
   EXPECT_EQ(CellText(ci_rows[1], 1), "3");
 }
 
+TEST_F(MergeTest, OuterJoinOnConjunctsPreserveUnmatchedTargetAndSourceRows) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE oj_src (k INT64, flag INT64, nv INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE oj_left_del (k INT64, flag INT64, v INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE oj_left_upd (k INT64, flag INT64, v INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE oj_right (k INT64, flag INT64, v INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE oj_full (k INT64, flag INT64, v INT64);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO oj_src VALUES (1, 1, 100), (2, 1, 200), (3, 1, 300);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO oj_left_del VALUES (1, 1, 10), (2, 0, 20), (3, NULL, "
+         "30);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO oj_left_upd VALUES (1, 1, 10), (2, 0, 20), (3, NULL, "
+         "30);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO oj_right VALUES (1, 1, 10), (2, 1, 20);");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO oj_full VALUES (1, 1, 10), (2, 0, 20), (3, 1, 30), "
+         "(4, NULL, 40);");
+
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO oj_left_del t USING oj_src s "
+         "ON t.k = s.k AND t.flag = 1 "
+         "WHEN MATCHED THEN UPDATE SET v = s.nv "
+         "WHEN NOT MATCHED BY SOURCE THEN DELETE;");
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO oj_left_upd t USING oj_src s "
+         "ON t.k = s.k AND t.flag = 1 "
+         "WHEN MATCHED THEN UPDATE SET v = s.nv "
+         "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = -1;");
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO oj_right t "
+         "USING (SELECT 1 AS k, 1 AS flag, 100 AS nv UNION ALL "
+         "SELECT 2, 0, 200 UNION ALL SELECT 3, CAST(NULL AS INT64), 300) s "
+         "ON t.k = s.k AND s.flag = 1 "
+         "WHEN MATCHED THEN UPDATE SET v = s.nv "
+         "WHEN NOT MATCHED BY TARGET THEN INSERT (k, flag, v) "
+         "VALUES (s.k, s.flag, s.nv);");
+  RunSql(engine_.get(), context_.get(),
+         "MERGE INTO oj_full t "
+         "USING (SELECT 1 AS k, 1 AS flag, 100 AS nv UNION ALL "
+         "SELECT 2, 1, 200 UNION ALL SELECT 3, 0, 300 UNION ALL "
+         "SELECT 5, CAST(NULL AS INT64), 500) s "
+         "ON t.k = s.k AND t.flag = 1 AND s.flag = 1 "
+         "WHEN MATCHED THEN UPDATE SET v = s.nv "
+         "WHEN NOT MATCHED BY TARGET THEN INSERT (k, flag, v) "
+         "VALUES (s.k, s.flag, s.nv) "
+         "WHEN NOT MATCHED BY SOURCE THEN UPDATE SET v = -1;");
+
+  auto fmt = [&](const std::string& table) {
+    std::vector<std::string> out;
+    for (const Row& r :
+         RunSql(engine_.get(), context_.get(),
+                "SELECT k, flag, v FROM " + table + " ORDER BY k, v;")) {
+      out.push_back(CellText(r, 0) + ":" + CellText(r, 1) + ":" +
+                    CellText(r, 2));
+    }
+    return out;
+  };
+  EXPECT_EQ(fmt("oj_left_del"), (std::vector<std::string>{"1:1:100"}));
+  EXPECT_EQ(fmt("oj_left_upd"),
+            (std::vector<std::string>{"1:1:100", "2:0:-1", "3:NULL:-1"}));
+  EXPECT_EQ(
+      fmt("oj_right"),
+      (std::vector<std::string>{"1:1:100", "2:1:20", "2:0:200", "3:NULL:300"}));
+  EXPECT_EQ(fmt("oj_full"),
+            (std::vector<std::string>{"1:1:100", "2:0:-1", "2:1:200", "3:1:-1",
+                                      "3:0:300", "4:NULL:-1", "5:NULL:500"}));
+}
+
 }  // namespace tinylamb
