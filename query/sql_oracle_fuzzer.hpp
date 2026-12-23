@@ -175,7 +175,7 @@ struct OracleTrace {
   // JOIN + GROUP BY / ROLLUP / GROUPING SETS + HAVING, sibling derived
   // aggregate fusion, shared-CTE restriction pushdown, Window + QUALIFY,
   // correlated subqueries, band joins) compared across unindexed relational
-  // AST fallback, default Cascades/Bytecode, Cascades grouped route, and
+  // AST fallback, default Cascades/Stage JIT, Cascades grouped route, and
   // USING lstable PAX columnar tables with ANALYZE.
   std::vector<std::string> xmode_probes;
 

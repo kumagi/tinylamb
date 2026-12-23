@@ -17,15 +17,15 @@
 #include <vector>
 
 #include "common/platform/process.hpp"
-#include "expression/bytecode.hpp"
+#include "expression/scalar_utils.hpp"
 #include "gtest/gtest.h"
 
 namespace tinylamb {
 namespace {
 
-// Seeded end-to-end runs: crash oracle plus bytecode-vs-AST differential for
-// every executed SELECT. A non-empty report is a logic bug in the bytecode
-// compiler, the JIT kernels, or the executor.
+// Seeded end-to-end runs: crash oracle plus stage/JIT-vs-AST differential for
+// every executed SELECT. A non-empty report is a logic bug in stage
+// evaluation, the JIT kernels, or the executor.
 void RunSeededGriffinRange(uint32_t first_seed, uint32_t end_seed) {
   int ran_select = 0;
   for (uint32_t seed = first_seed; seed < end_seed; ++seed) {
@@ -122,10 +122,10 @@ TEST(GriffinFuzzer, TestFileRoundTripAndReplay) {
   EXPECT_FALSE(ParseGriffinTest("-- tinylamb-griffin-test v1\n", &junk));
 }
 
-// The evaluation-path differential must be live: with bytecode disabled the
-// same SELECT still executes (proving the AST fallback path is taken), so a
-// clean differential sweep is evidence, not a vacuous pass.
-TEST(GriffinFuzzer, BytecodeDisabledPathStillExecutes) {
+// The evaluation-path differential must be live: with compiled stage evaluation
+// disabled the same SELECT still executes (proving the AST fallback path is
+// taken), so a clean differential sweep is evidence, not a vacuous pass.
+TEST(GriffinFuzzer, StageEvalDisabledPathStillExecutes) {
   const uint32_t seed32 = 3;
   std::mt19937 rng(seed32);  // NOLINT(cert-msc32-c,cert-msc51-cpp)
                              // deterministic seed for reproducibility
@@ -133,25 +133,23 @@ TEST(GriffinFuzzer, BytecodeDisabledPathStillExecutes) {
   trace.seed = (static_cast<uint64_t>(seed32) << 32) | seed32;
 
   // The clean differential below is evidence only if the disable hook it
-  // relies on is live. With TINYLAMB_DISABLE_BYTECODE set the engine must
-  // actually leave the bytecode fast path; otherwise oracle (2) compares
-  // bytecode against bytecode and every seeded sweep passes vacuously.
-  // Snapshot both *presence* and value: an inherited `=0` must be restored as
-  // `0`, not unset. Copy the value before SetEnv may invalidate getenv's
-  // pointer.
-  const char* prior_disable =
-      ::tinylamb::platform::GetEnv("TINYLAMB_DISABLE_BYTECODE");
+  // relies on is live. With TINYLAMB_JIT_TIER=ast the engine must actually
+  // leave the stage/JIT fast path; otherwise oracle (2) compares stage against
+  // stage and every seeded sweep passes vacuously.
+  // Snapshot both *presence* and value. Copy the value before SetEnv may
+  // invalidate getenv's pointer.
+  const char* prior_tier = ::tinylamb::platform::GetEnv("TINYLAMB_JIT_TIER");
   const std::string prior_value =
-      prior_disable == nullptr ? std::string() : std::string(prior_disable);
-  platform::SetEnv("TINYLAMB_DISABLE_BYTECODE", "1");
-  const bool ast_fallback_live = !BytecodeEnabled();
-  if (prior_disable == nullptr) {
-    platform::UnsetEnv("TINYLAMB_DISABLE_BYTECODE");
+      prior_tier == nullptr ? std::string() : std::string(prior_tier);
+  platform::SetEnv("TINYLAMB_JIT_TIER", "ast");
+  const bool ast_fallback_live = !StageEvalEnabled();
+  if (prior_tier == nullptr) {
+    platform::UnsetEnv("TINYLAMB_JIT_TIER");
   } else {
-    platform::SetEnv("TINYLAMB_DISABLE_BYTECODE", prior_value.c_str());
+    platform::SetEnv("TINYLAMB_JIT_TIER", prior_value.c_str());
   }
   EXPECT_TRUE(ast_fallback_live)
-      << "TINYLAMB_DISABLE_BYTECODE no longer reaches the engine; the "
+      << "TINYLAMB_JIT_TIER=ast no longer reaches the engine; the "
          "AST-fallback differential is vacuous";
 
   ASSERT_EQ(RunGriffinIteration(rng, false, &trace), "");

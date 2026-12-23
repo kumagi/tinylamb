@@ -465,7 +465,7 @@ std::string RunMode(Database& db, TransactionContext& ctx,
   if (mode == 0) {
     rows = RunRows(db, ctx, sql, false, error);
   } else {
-    ScopedEnv bytecode("TINYLAMB_DISABLE_BYTECODE", "1");
+    ScopedEnv ast_tier("TINYLAMB_JIT_TIER", "ast");
     ScopedEnv fuse("TINYLAMB_FUSE_SIBLING_AGG", "0");
     rows = RunRows(db, ctx, sql, true, error);
   }

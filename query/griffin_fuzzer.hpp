@@ -27,9 +27,9 @@ namespace tinylamb {
 //        (1) crash oracle: everything runs under ASAN/UBSAN/-UNDEBUG in fuzz
 //            builds; a crash or an escaped exception is the finding.
 //        (2) evaluation-path differential: every SELECT that executed is
-//            re-run with TINYLAMB_DISABLE_BYTECODE set, forcing the AST
+//            re-run with compiled stage evaluation disabled, forcing the AST
 //            evaluation path, and the sorted result multisets are compared
-//            against the bytecode/JIT fast path.
+//            against the stage/JIT fast path.
 //
 // A violation serializes to a self-contained `.test` file that replays via
 // ParseGriffinTest + ReplayGriffinTrace.

@@ -23,7 +23,7 @@
 #include "common/value_type.hpp"
 #include "database/database.hpp"
 #include "executor/detail/query_memory.hpp"
-#include "expression/bytecode.hpp"
+#include "expression/scalar_utils.hpp"
 #include "query/scoped_db_fuzzer_util.hpp"
 #include "query/sql_engine.hpp"
 #include "type/column.hpp"
@@ -784,22 +784,22 @@ RunOutcome RunStatement(Database& db, TransactionContext& ctx,
 // Switch for oracle (2). Returns the previous state so nested callers
 // (replay inside fuzz try) restore correctly. Uses the thread-safe in-process
 // override instead of setenv/unsetenv: the latter races the getenv in morsel
-// workers that call BytecodeEnabled() while a parallel SELECT is running.
-bool SetBytecodeDisabled(bool disabled) {
-  const bool was = !BytecodeEnabled();
-  SetBytecodeDisabledForProcess(disabled);
+// workers that call StageEvalEnabled() while a parallel SELECT is running.
+bool SetStageEvalDisabled(bool disabled) {
+  const bool was = !StageEvalEnabled();
+  SetStageEvalDisabledForProcess(disabled);
   return was;
 }
 
-struct ScopedBytecodeDisabled {
-  explicit ScopedBytecodeDisabled(bool disabled) {
-    previous_ = SetBytecodeDisabled(disabled);
+struct ScopedStageEvalDisabled {
+  explicit ScopedStageEvalDisabled(bool disabled) {
+    previous_ = SetStageEvalDisabled(disabled);
   }
-  ~ScopedBytecodeDisabled() { SetBytecodeDisabled(previous_); }
-  ScopedBytecodeDisabled(const ScopedBytecodeDisabled&) = delete;
-  ScopedBytecodeDisabled& operator=(const ScopedBytecodeDisabled&) = delete;
-  ScopedBytecodeDisabled(ScopedBytecodeDisabled&&) = delete;
-  ScopedBytecodeDisabled& operator=(ScopedBytecodeDisabled&&) = delete;
+  ~ScopedStageEvalDisabled() { SetStageEvalDisabled(previous_); }
+  ScopedStageEvalDisabled(const ScopedStageEvalDisabled&) = delete;
+  ScopedStageEvalDisabled& operator=(const ScopedStageEvalDisabled&) = delete;
+  ScopedStageEvalDisabled(ScopedStageEvalDisabled&&) = delete;
+  ScopedStageEvalDisabled& operator=(ScopedStageEvalDisabled&&) = delete;
 
  private:
   bool previous_;
@@ -834,39 +834,39 @@ bool IsPlanOrderIndependentSelect(std::string_view sql) {
   });
 }
 
-// Oracle (2): re-runs `sql` with bytecode disabled and compares the AST-path
-// result against `first`, produced on the bytecode/JIT fast path. Also checks
-// relational fallback, Cascades grouped route, and 512B disk-spill budget.
-// Returns "" on agreement, otherwise a diagnostic naming the diverging path.
+// Oracle (2): re-runs `sql` with compiled stage evaluation disabled and
+// compares the AST-path result against `first`, produced on the stage/JIT fast
+// path. Also checks relational fallback, Cascades grouped route, and 512B
+// disk-spill budget. Returns "" on agreement, otherwise a diagnostic naming the
+// diverging path.
 std::string CheckEvaluationPaths(Database& db, TransactionContext& ctx,
                                  const std::string& sql,
                                  const RunOutcome& first) {
   const bool order_indep = IsPlanOrderIndependentSelect(sql);
   {
-    ScopedBytecodeDisabled guard(true);
+    ScopedStageEvalDisabled guard(true);
     // Make the AST differential self-checking: if the disable hook ever
-    // becomes inert, the second arm would just re-run the bytecode path and
+    // becomes inert, the second arm would just re-run the stage/JIT path and
     // every "clean" comparison would be vacuous. Fail loudly instead.
-    if (BytecodeEnabled()) {
-      return "[GRIFFIN-BYTECODE-DISABLE-NOOP] " + sql +
-             "\n  TINYLAMB_DISABLE_BYTECODE did not reach the engine; the AST "
-             "differential is vacuous\n";
+    if (StageEvalEnabled()) {
+      return "[GRIFFIN-STAGE-EVAL-DISABLE-NOOP] " + sql +
+             "\n  SetStageEvalDisabledForProcess(true) did not reach the "
+             "engine; the AST differential is vacuous\n";
     }
     const RunOutcome again = RunStatement(db, ctx, sql);
     if (again.threw) {
       return "[GRIFFIN-THROW-AST] " + sql + "\n  what: " + again.error + "\n" +
-             "  bytecode path: " + std::to_string(first.rows.size()) +
-             " rows\n";
+             "  stage path: " + std::to_string(first.rows.size()) + " rows\n";
     }
     if (again.ran != first.ran) {
       return "[GRIFFIN-PATH MISMATCH] " + sql +
-             "\n  bytecode ran=" + (first.ran ? "true" : "false") +
+             "\n  stage ran=" + (first.ran ? "true" : "false") +
              " ast ran=" + (again.ran ? "true" : "false") + "\n";
     }
     if (order_indep && again.ran && again.rows != first.rows) {
       std::string report = "[GRIFFIN-RESULT MISMATCH] " + sql + "\n";
       for (const std::string& row : first.rows) {
-        report += "  bytecode| " + row + "\n";
+        report += "  stage   | " + row + "\n";
       }
       for (const std::string& row : again.rows) {
         report += "  ast     | " + row + "\n";

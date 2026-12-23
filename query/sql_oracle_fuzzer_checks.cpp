@@ -1068,7 +1068,7 @@ bool CheckIdx(Database& db, TransactionContext& ctx, const OracleTrace& t,
     std::string ref_err;
     std::optional<std::vector<Row>> ref_rows;
     {
-      ScopedEnv bc("TINYLAMB_DISABLE_BYTECODE", "1");
+      ScopedEnv ast_tier("TINYLAMB_JIT_TIER", "ast");
       ScopedEnv fsa("TINYLAMB_FUSE_SIBLING_AGG", "0");
       ref_rows = RunRowsMode(db, ctx, sql, /*force_relational=*/true, &ref_err);
     }
@@ -1100,9 +1100,9 @@ bool CheckIdx(Database& db, TransactionContext& ctx, const OracleTrace& t,
 }
 
 // Cross-mode / cross-engine differential oracle: compares composite queries
-// across (1) unindexed relational AST fallback (TINYLAMB_DISABLE_BYTECODE=1,
+// across (1) unindexed relational AST fallback (TINYLAMB_JIT_TIER=ast,
 // TINYLAMB_FUSE_SIBLING_AGG=0, SetForceRelationalFallback(true)), (2) default
-// Cascades/Relational + Bytecode/JIT, and (3) USING lstable PAX columnar
+// Cascades/Relational + Stage/JIT, and (3) USING lstable PAX columnar
 // tables after ANALYZE.
 bool CheckXMode(Database& db, TransactionContext& ctx, const OracleTrace& t,
                 std::string* report, bool verbose) {
@@ -1173,7 +1173,7 @@ bool CheckXMode(Database& db, TransactionContext& ctx, const OracleTrace& t,
     };
     std::optional<std::vector<Row>> ref_rows;
     {
-      ScopedEnv bc("TINYLAMB_DISABLE_BYTECODE", "1");
+      ScopedEnv ast_tier("TINYLAMB_JIT_TIER", "ast");
       ScopedEnv fsa("TINYLAMB_FUSE_SIBLING_AGG", "0");
       ref_rows = RunRowsMode(db, ctx, sql, /*force_relational=*/true, &error);
     }
@@ -1186,7 +1186,7 @@ bool CheckXMode(Database& db, TransactionContext& ctx, const OracleTrace& t,
     }
     const std::vector<std::string> s_ref = SerializeSorted(*ref_rows);
 
-    // Mode A: default Cascades/Relational + Bytecode/JIT + Sibling Agg Fusion.
+    // Mode A: default Cascades/Relational + Stage/JIT + Sibling Agg Fusion.
     if (auto opt_rows =
             RunRowsMode(db, ctx, sql, /*force_relational=*/false, &error);
         opt_rows.has_value()) {
@@ -1291,7 +1291,7 @@ bool CheckXMode(Database& db, TransactionContext& ctx, const OracleTrace& t,
             return true;
           }
           std::string ref_err;
-          ScopedEnv bc("TINYLAMB_DISABLE_BYTECODE", "1");
+          ScopedEnv ast_tier("TINYLAMB_JIT_TIER", "ast");
           if (auto ref_rows = RunRowsMode(db, ctx, rebound_sql,
                                           /*force_relational=*/true, &ref_err,
                                           /*bypass_template_cache=*/true);
@@ -1359,7 +1359,7 @@ bool CheckXMode(Database& db, TransactionContext& ctx, const OracleTrace& t,
         std::string err_opt, err_ref;
         auto r_opt =
             RunRowsMode(db, ctx, q_suf, /*force_relational=*/false, &err_opt);
-        ScopedEnv bc("TINYLAMB_DISABLE_BYTECODE", "1");
+        ScopedEnv ast_tier("TINYLAMB_JIT_TIER", "ast");
         auto r_ref =
             RunRowsMode(db, ctx, q_suf, /*force_relational=*/true, &err_ref);
         if (r_opt.has_value() && r_ref.has_value()) {

@@ -16,7 +16,7 @@
 
 // Differential SQL fuzzer targeting analytical fast execution paths:
 //   - Cascades + OOC pipeline lowering (grouped, join, window, sort)
-//   - Bytecode/JIT expression evaluation vs legacy + relational fallback + AST
+//   - Stage/JIT expression evaluation vs legacy + relational fallback + AST
 //
 // Builds identical fact/dim tables in two DBs (one compacted to TLCS, one
 // uncompacted row-page DB), runs rich analytical SQL queries on both with
@@ -120,7 +120,7 @@ struct ExecOut {
 ExecOut RunQuery(Database& db, const std::string& sql, bool legacy_fallback,
                  bool sort_rows) {
   ExecOut out;
-  ScopedEnv e2("TINYLAMB_DISABLE_BYTECODE", legacy_fallback ? "1" : nullptr);
+  ScopedEnv e2("TINYLAMB_JIT_TIER", legacy_fallback ? "ast" : nullptr);
   TransactionContext ctx = db.BeginReadOnlyContext();
   try {
     SqlEngine engine(db);
