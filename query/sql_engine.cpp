@@ -9128,9 +9128,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   if ((f & SF::kHasQualify) != 0U) {
     structural |= PushPartitionOnlyQualifyToWhere(&sel);
   }
-  if ((f & SF::kHasSubquery) != 0U) {
-    vol |= RewriteCorrelatedPositiveCountToInSubquery(&sel, ctx);
-  }
   if (vol) {
     dml_fold_applied_ = true;
     clear_plan_cache_candidate();
@@ -9238,9 +9235,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     post_vol |= FactorAndEnvelopeDisjunctiveWhere(&sel, ctx);
   }
   if ((features & SF::kHasSubquery) != 0U) {
-    post_vol |= DecorrelateGroupedSubqueries(&sel, ctx);
-    post_vol |= RewriteCorrelatedPositiveCountToInSubquery(&sel, ctx);
-    post_vol |= DecorrelateDisjunctiveExistsToDerivedJoin(&sel, ctx);
+    post_vol |= LiftArraySubqueries(&sel, ctx);
   }
   if ((features & SF::kHasMultiSource) != 0U) {
     post_vol |= SynthesizeTransitiveEquijoins(&sel, ctx);
@@ -11403,7 +11398,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       unnest_join_needs_relational =
           compute_unnest_join_needs_relational(has_unnest, sel.Sources());
       if (sel.WhereClause() && rd::ContainsQuery(sel.WhereClause())) {
-        (void)DecorrelateGroupedSubqueries(&sel, ctx);
+        (void)LiftArraySubqueries(&sel, ctx);
       }
       plan_cache_exact_only_ = true;
     }

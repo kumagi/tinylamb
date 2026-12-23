@@ -50,30 +50,10 @@ bool FactorAndEnvelopeDisjunctiveWhere(SelectStatement* select,
 bool SynthesizeTransitiveEquijoins(SelectStatement* select,
                                    TransactionContext& ctx);
 
-// Decorrelates strict comparisons against correlated `SUM`/`AVG`/`MIN`/`MAX`
-// scalar subqueries into INNER JOINs over grouped derived tables, strictly
-// rejecting `COUNT` and `COALESCE` (Lean: JoinAndAggregatePushdown.lean
-// correlated_gt_sum_decorrelate_to_inner_join_sound,
-// correlated_gt_count_demotes_to_inner_join_bug).
-// ARRAY expressions use a left join to preserve missing and NULL keys.
-bool DecorrelateGroupedSubqueries(SelectStatement* select,
-                                  TransactionContext& ctx);
-
-// Factors common conjuncts inside correlated scalar `COUNT(*)` subqueries and
-// rewrites top-level WHERE `(SELECT COUNT(*) FROM S WHERE inner_k = outer_k
-// AND P) > 0` (and `>= 1`) into `outer_k IN (SELECT inner_k FROM S WHERE P AND
-// inner_k IS NOT NULL)` (Lean: PredicateAndRelationalLowering.lean
-// kleene_and_or_distrib_left_sound,
-// correlated_count_gt_zero_to_in_subquery_sound,
-// trap_correlated_count_eq_zero_not_in_null_outer_unsound).
-bool RewriteCorrelatedPositiveCountToInSubquery(SelectStatement* select,
-                                                TransactionContext& ctx);
-
-// Rewrites top-level WHERE disjunctions of correlated positive `EXISTS`
-// subqueries sharing the same outer equijoin key into an INNER JOIN against
-// a deduplicated UNION derived table.
-bool DecorrelateDisjunctiveExistsToDerivedJoin(SelectStatement* select,
-                                               TransactionContext& ctx);
+// Lifts correlated ARRAY(SELECT ...) subqueries into a LEFT JOIN over
+// ARRAY_AGG to preserve missing and NULL keys
+// (docs/ir/73-execution-contract.md).
+bool LiftArraySubqueries(SelectStatement* select, TransactionContext& ctx);
 
 // Distributes selective dimension joins over UNION ALL derived tables so each
 // branch can join and filter before union concatenation.
