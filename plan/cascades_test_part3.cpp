@@ -608,7 +608,7 @@ TEST(CascadesTest, IntersectWithoutEquatableColumnsDoesNotInventIdJoin) {
   EXPECT_FALSE(found_semi);
 }
 
-TEST(CascadesTest, SetopToExistenceJoinSkipsNeutralProjectionNameCollisions) {
+TEST(CascadesTest, SetopToExistenceJoinAliasesNeutralProjectionNameCollisions) {
   for (const bool right_projected : {true, false}) {
     for (const LogicalOperator op :
          {LogicalOperator::kIntersect, LogicalOperator::kExcept}) {
@@ -650,14 +650,30 @@ TEST(CascadesTest, SetopToExistenceJoinSkipsNeutralProjectionNameCollisions) {
 
       search.ExploreForTest(setop);
 
-      bool found_existence_join = false;
+      bool found_aliased_existence_join = false;
+      const LogicalOperator want_join = op == LogicalOperator::kIntersect
+                                            ? LogicalOperator::kSemiJoin
+                                            : LogicalOperator::kAntiJoin;
       for (const auto& expr : search.GetMemo().Get(setop).expressions) {
-        if (expr.operation == LogicalOperator::kSemiJoin ||
-            expr.operation == LogicalOperator::kAntiJoin) {
-          found_existence_join = true;
+        if (expr.operation != LogicalOperator::kProjection ||
+            expr.children.size() != 1) {
+          continue;
+        }
+        for (const auto& d :
+             search.GetMemo().Get(expr.children[0]).expressions) {
+          if (d.operation != LogicalOperator::kDistinct ||
+              d.children.size() != 1) {
+            continue;
+          }
+          for (const auto& j :
+               search.GetMemo().Get(d.children[0]).expressions) {
+            if (j.operation == want_join && j.children.size() == 2) {
+              found_aliased_existence_join = true;
+            }
+          }
         }
       }
-      EXPECT_FALSE(found_existence_join)
+      EXPECT_TRUE(found_aliased_existence_join)
           << "right_projected=" << right_projected
           << " op=" << static_cast<int>(op);
     }

@@ -506,16 +506,27 @@ OptExpr RewriteThroughOutputsImpl(  // NOLINT(misc-no-recursion)
   return WithExpressionChildren(e, std::move(kids));
 }
 
-Expr BuildEqualityOnAllColumns(const Memo& memo, const LE& expr, GroupId lid,
-                               GroupId rid) {
+struct SetopEqPlan {
+  Expr eq{};
+  bool alias_sides{false};
+  std::vector<Column> left_cols{};
+  std::vector<Column> right_cols{};
+  std::vector<std::string> out_names{};
+};
+
+SetopEqPlan BuildEqualityOnAllColumns(const Memo& memo, const LE& expr,
+                                      GroupId lid, GroupId rid) {
   const Group& lg = memo.Get(lid);
   const Group& rg_ = memo.Get(rid);
   const std::string lrel = lg.relations.empty() ? "" : lg.relations.front();
   const std::string rrel = rg_.relations.empty() ? "" : rg_.relations.front();
   // ResolveOffset matches any qualified column against a neutral-schema
   // projection column of the same name at slot 0 in EvalJoinPair's combined
-  // schema (e.g. `s1.x <=> s2.x` reads `s1.x` twice). Fail closed on any
-  // case-insensitive name collision when either side emits a neutral column.
+  // schema (e.g. `s1.x <=> s2.x` reads `s1.x` twice). When either side emits a
+  // neutral column that collides case-insensitively with the other side,
+  // RuleSetopToExistenceJoin wraps both sides in disjoint kCteConsumer aliases
+  // so every column in EvalJoinPair's combined schema carries a unique
+  // qualifier.
   const auto has_neutral_collision = [&](const Group& a, const Group& b,
                                          const std::string& brel) {
     std::vector<std::string> neutral_a;
@@ -576,12 +587,13 @@ Expr BuildEqualityOnAllColumns(const Memo& memo, const LE& expr, GroupId lid,
       });
     });
   };
-  if (has_neutral_collision(lg, rg_, rrel) ||
-      has_neutral_collision(rg_, lg, lrel)) {
+  const bool neutral_collision = has_neutral_collision(lg, rg_, rrel) ||
+                                 has_neutral_collision(rg_, lg, lrel);
+  if (neutral_collision && expr.predicate && *expr.predicate) {
     return {};
   }
   if (expr.predicate && *expr.predicate) {
-    return CanonicalizeConjuncts(*expr.predicate);
+    return {.eq = CanonicalizeConjuncts(*expr.predicate)};
   }
   const auto nan_free = [](VT t) {
     return OneOf(t, VT::kInt64, VT::kVarChar, VT::kDate, VT::kBytes,
@@ -606,8 +618,10 @@ Expr BuildEqualityOnAllColumns(const Memo& memo, const LE& expr, GroupId lid,
     return ne.name.empty() ||
            IdentifierEquals(ne.name, ColOf(ne.expression).name);
   };
-  const auto resolve = [&](const Group& g, size_t i, Col col,
-                           const std::string& rel) -> std::optional<Col> {
+  const auto resolve_with_meta =
+      [&](const Group& g, size_t i, Col col,
+          const std::string& rel) -> std::optional<std::pair<Col, Column>> {
+    std::optional<Column> meta_out;
     const auto it = rg::find_if(
         g.expressions, [](const LE& e) { return !e.target_list.empty(); });
     if (it != g.expressions.end()) {
@@ -616,6 +630,15 @@ Expr BuildEqualityOnAllColumns(const Memo& memo, const LE& expr, GroupId lid,
         return std::nullopt;
       }
       col = ColOf(it->target_list[i].expression);
+      const std::string out_name =
+          !it->target_list[i].name.empty() ? it->target_list[i].name : col.name;
+      if (const Column* meta = LookupMemoCol(memo, col)) {
+        meta_out = Column(out_name, meta->Type(), meta->GetConstraint());
+      } else if (i < it->output_schema.ColumnCount()) {
+        Column c = it->output_schema.GetColumn(i);
+        c.Name() = Col(out_name);
+        meta_out = std::move(c);
+      }
     } else if (g.relations.size() == 1 && !rel.empty()) {
       const auto& schemas = memo.GetTableSchemas();
       if (const auto si = schemas.find(rel); si != schemas.end()) {
@@ -623,10 +646,22 @@ Expr BuildEqualityOnAllColumns(const Memo& memo, const LE& expr, GroupId lid,
           return std::nullopt;
         }
         col = si->second.GetColumn(i).Name();
+        meta_out = si->second.GetColumn(i);
       }
     }
-    return qualify(col, g, rel) ? std::optional(col) : std::nullopt;
+    if (!qualify(col, g, rel)) {
+      return std::nullopt;
+    }
+    if (!meta_out) {
+      if (const Column* meta = LookupMemoCol(memo, col)) {
+        meta_out = *meta;
+      } else {
+        meta_out = Column(col.name, VT::kNull);
+      }
+    }
+    return std::pair{std::move(col), std::move(*meta_out)};
   };
+  SetopEqPlan out;
   std::vector<Expr> cs;
   const auto push = [&](const Col& lc, const Col& rc, std::optional<VT> lt,
                         std::optional<VT> rt) {
@@ -651,10 +686,19 @@ Expr BuildEqualityOnAllColumns(const Memo& memo, const LE& expr, GroupId lid,
       const std::optional<VT> kt =
           use_sch ? std::optional(expr.output_schema.GetColumn(i).Type())
                   : std::nullopt;
-      const auto lc = resolve(lg, i, name, lrel);
-      const auto rc = resolve(rg_, i, name, rrel);
-      if (!lc || !rc || !push(*lc, *rc, kt, kt)) {
+      const auto lp = resolve_with_meta(lg, i, name, lrel);
+      const auto rp = resolve_with_meta(rg_, i, name, rrel);
+      if (!lp || !rp || !push(lp->first, rp->first, kt, kt)) {
         return {};
+      }
+      if (neutral_collision) {
+        if (lp->second.Name().name.empty() || rp->second.Name().name.empty()) {
+          return {};
+        }
+        out.left_cols.push_back(lp->second);
+        out.right_cols.push_back(rp->second);
+        out.out_names.push_back(!name.name.empty() ? name.name
+                                                   : lp->second.Name().name);
       }
     }
   } else {
@@ -675,6 +719,20 @@ Expr BuildEqualityOnAllColumns(const Memo& memo, const LE& expr, GroupId lid,
                   std::nullopt, std::nullopt)) {
           return {};
         }
+        if (neutral_collision) {
+          const Col lc = ColOf(lt[i].expression);
+          const Col rc = ColOf(rt[i].expression);
+          const std::string ln = !lt[i].name.empty() ? lt[i].name : lc.name;
+          const std::string rn = !rt[i].name.empty() ? rt[i].name : rc.name;
+          const Column* lm = LookupMemoCol(memo, lc);
+          const Column* rm = LookupMemoCol(memo, rc);
+          if (ln.empty() || rn.empty() || lm == nullptr || rm == nullptr) {
+            return {};
+          }
+          out.left_cols.emplace_back(ln, lm->Type(), lm->GetConstraint());
+          out.right_cols.emplace_back(rn, rm->Type(), rm->GetConstraint());
+          out.out_names.push_back(ln);
+        }
       }
     } else if (ls.ColumnCount() > 0 && ls.ColumnCount() == rs.ColumnCount()) {
       for (size_t i = 0; i < ls.ColumnCount(); ++i) {
@@ -684,10 +742,39 @@ Expr BuildEqualityOnAllColumns(const Memo& memo, const LE& expr, GroupId lid,
             !push(lc, rc, ls.GetColumn(i).Type(), rs.GetColumn(i).Type())) {
           return {};
         }
+        if (neutral_collision) {
+          if (lc.name.empty() || rc.name.empty()) {
+            return {};
+          }
+          out.left_cols.push_back(ls.GetColumn(i));
+          out.right_cols.push_back(rs.GetColumn(i));
+          out.out_names.push_back(lc.name);
+        }
       }
     }
   }
-  return cs.empty() ? Expr{} : CanonicalizeConjuncts(CombineConjuncts(cs));
+  if (cs.empty()) {
+    return {};
+  }
+  if (neutral_collision) {
+    auto has_dup_name = [](const std::vector<Column>& cols) {
+      for (size_t i = 0; i < cols.size(); ++i) {
+        for (size_t j = i + 1; j < cols.size(); ++j) {
+          if (IdentifierEquals(cols[i].Name().name, cols[j].Name().name)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    if (has_dup_name(out.left_cols) || has_dup_name(out.right_cols)) {
+      return {};
+    }
+    out.alias_sides = true;
+    return out;
+  }
+  out.eq = CanonicalizeConjuncts(CombineConjuncts(cs));
+  return out;
 }
 
 }  // namespace
@@ -3595,7 +3682,8 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
       return bad("cte_producer must preserve body relation set");
     }
   } else if (op == LO::kCteConsumer) {
-    if (expr.cte_id == plan_ir::kInvalidCteId || kids.size() > 1) {
+    if (kids.size() > 1 || (expr.cte_id == plan_ir::kInvalidCteId &&
+                            !(kids.size() == 1 && !expr.table.empty()))) {
       return bad("cte_consumer needs valid cte_id and 0 or 1 child");
     }
     if (kids.size() == 1 && (!valid(kids[0]) || kids[0] == group)) {
@@ -6011,7 +6099,78 @@ void RuleSetopToExistenceJoin(const Bindings& /*b*/, Memo& m, GroupId g,
   if (!RelsDisjoint(lr, rr) || UnionRels(lr, rr) != m.Get(g).relations) {
     return;
   }
-  const Expr eq = BuildEqualityOnAllColumns(m, e, l, r);
+  SetopEqPlan plan = BuildEqualityOnAllColumns(m, e, l, r);
+  const Bld bld{m, g};
+  if (plan.alias_sides) {
+    auto unique_alias = [&](std::string base) {
+      while (rg::find(lr, base) != lr.end() || rg::find(rr, base) != rr.end()) {
+        base.push_back('_');
+      }
+      return base;
+    };
+    const std::string l_alias = unique_alias("$setop_l_" + std::to_string(l));
+    const std::string r_alias = unique_alias("$setop_r_" + std::to_string(r));
+    auto qualify_cols = [](const std::vector<Column>& cols,
+                           const std::string& alias) {
+      std::vector<Column> q;
+      q.reserve(cols.size());
+      for (const Column& c : cols) {
+        Column qc = c;
+        qc.Name() = Col(alias, c.Name().name);
+        q.push_back(std::move(qc));
+      }
+      return Schema("", std::move(q));
+    };
+    const Schema l_schema = qualify_cols(plan.left_cols, l_alias);
+    const Schema r_schema = qualify_cols(plan.right_cols, r_alias);
+    std::vector<Expr> cs;
+    std::vector<NE> restore_list;
+    std::vector<Column> out_cols;
+    cs.reserve(plan.left_cols.size());
+    restore_list.reserve(plan.left_cols.size());
+    out_cols.reserve(plan.left_cols.size());
+    for (size_t i = 0; i < plan.left_cols.size(); ++i) {
+      const Col lc(l_alias, plan.left_cols[i].Name().name);
+      const Col rc(r_alias, plan.right_cols[i].Name().name);
+      cs.push_back(BinaryExpressionExp(
+          ColumnValueExp(lc), BO::kIsNotDistinctFrom, ColumnValueExp(rc)));
+      restore_list.emplace_back(plan.out_names[i], ColumnValueExp(lc));
+      Column oc = plan.left_cols[i];
+      oc.Name() = Col(plan.out_names[i]);
+      out_cols.push_back(std::move(oc));
+    }
+    const GroupId lw =
+        bld.Derive(lr, "setop-alias:" + l_alias + ":" + std::to_string(l),
+                   LE{.operation = LO::kCteConsumer,
+                      .children = {l},
+                      .table = l_alias,
+                      .output_schema = l_schema},
+                   {l});
+    const GroupId rw =
+        bld.Derive(rr, "setop-alias:" + r_alias + ":" + std::to_string(r),
+                   LE{.operation = LO::kCteConsumer,
+                      .children = {r},
+                      .table = r_alias,
+                      .output_schema = r_schema},
+                   {r});
+    const Expr eq = CanonicalizeConjuncts(CombineConjuncts(cs));
+    const std::string tag =
+        (inter ? "intersect-semi:" : "except-anti:") +
+        FormatIds(std::array<GroupId, 2>{lw, rw}, '\0', '|') +
+        TargetListFingerprint(e.target_list) + ":" + eq->ToString();
+    const GroupId jg = bld.Derive(m.Get(g).relations, tag,
+                                  MakeBin(inter ? LO::kSemiJoin : LO::kAntiJoin,
+                                          lw, rw, eq, {}, l_schema),
+                                  {lw, rw});
+    const GroupId dg = bld.Derive(m.Get(g).relations, tag + ":distinct",
+                                  MakeUnary(LO::kDistinct, jg), {jg});
+    const Schema out_schema = e.output_schema.ColumnCount() > 0
+                                  ? e.output_schema
+                                  : Schema("", std::move(out_cols));
+    bld.Emit(MakeProj(dg, std::move(restore_list), out_schema));
+    return;
+  }
+  const Expr eq = std::move(plan.eq);
   if (!eq) {
     return;
   }
@@ -6021,7 +6180,6 @@ void RuleSetopToExistenceJoin(const Bindings& /*b*/, Memo& m, GroupId g,
       ":" +
       (e.predicate && *e.predicate ? (*e.predicate)->ToString()
                                    : std::string("null"));
-  const Bld bld{m, g};
   const GroupId jg =
       bld.Derive(m.Get(g).relations, tag,
                  MakeBin(inter ? LO::kSemiJoin : LO::kAntiJoin, l, r, eq,

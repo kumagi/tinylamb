@@ -8283,9 +8283,11 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_FALSE(dup_alias.HasValue());
 
   EXPECT_NE(union_plan.find("Applied rules:"), std::string::npos) << union_plan;
-  // Both branches project neutral column `k`, so setop_to_existence_join fails
-  // closed to avoid ResolveOffset collision in EvalJoinPair.
-  EXPECT_NE(inter_plan.find("SetOperation"), std::string::npos) << inter_plan;
+  // Both branches project neutral column `k`, so setop_to_existence_join wraps
+  // them in disjoint kCteConsumer aliases before emitting SemiJoin/AntiJoin
+  // (cost-based selection may still keep SetOperation on tiny inputs).
+  EXPECT_NE(inter_plan.find("setop_to_existence_join"), std::string::npos)
+      << inter_plan;
   EXPECT_EQ(
       union_rows,
       (std::vector<Row>{Row({Value()}), Row({Value(int64_t{1})}),
@@ -9294,6 +9296,61 @@ TEST_F(SqlEngineExtraTest, LookupJoinLeftSemiAntiSqlE2eMatchesExactRows) {
   EXPECT_EQ(anti_rows[1][0].value.int_value, 2);
   EXPECT_EQ(anti_rows[2][0].value.int_value, 4);
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest,
+       SetopToExistenceJoinAliasedNeutralColumnsPreserveExactRows) {
+  auto ctx = database_->BeginContext();
+  RunSql(engine_.get(), &ctx,
+         "CREATE TABLE setop_al (k INT64, a INT64, b INT64)");
+  RunSql(engine_.get(), &ctx,
+         "CREATE TABLE setop_ar (k INT64, a INT64, b INT64)");
+  RunSql(engine_.get(), &ctx,
+         "INSERT INTO setop_al VALUES "
+         "(NULL, 1, 2), (NULL, 1, 2), (1, 1, 2), (2, 3, 4), (2, 3, 4), "
+         "(3, 5, 5)");
+  RunSql(engine_.get(), &ctx,
+         "INSERT INTO setop_ar VALUES "
+         "(NULL, 9, 9), (2, 2, 1), (4, 4, 3), (5, 5, 5)");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  auto ro = database_->BeginReadOnlyContext();
+  const std::string inter_sql =
+      "SELECT k FROM setop_al INTERSECT DISTINCT SELECT K FROM setop_ar "
+      "ORDER BY k NULLS FIRST";
+  const std::string except_sql =
+      "SELECT k FROM setop_al EXCEPT DISTINCT SELECT k FROM setop_ar "
+      "ORDER BY k NULLS FIRST";
+  const std::string swap_sql =
+      "SELECT a, b FROM setop_al INTERSECT DISTINCT SELECT b, a FROM setop_ar "
+      "ORDER BY a, b";
+  const std::string dup_col_sql =
+      "SELECT a, a FROM setop_al INTERSECT DISTINCT SELECT a, a FROM setop_ar "
+      "ORDER BY 1";
+  const std::string inter_plan =
+      ExplainText(engine_.get(), &ro, "EXPLAIN " + inter_sql);
+  const std::string except_plan =
+      ExplainText(engine_.get(), &ro, "EXPLAIN " + except_sql);
+  const auto inter_rows = RunSql(engine_.get(), &ro, inter_sql);
+  const auto except_rows = RunSql(engine_.get(), &ro, except_sql);
+  const auto swap_rows = RunSql(engine_.get(), &ro, swap_sql);
+  const auto dup_col_rows = RunSql(engine_.get(), &ro, dup_col_sql);
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+
+  EXPECT_NE(inter_plan.find("setop_to_existence_join"), std::string::npos)
+      << inter_plan;
+  EXPECT_NE(except_plan.find("setop_to_existence_join"), std::string::npos)
+      << except_plan;
+  EXPECT_EQ(inter_rows,
+            (std::vector<Row>{Row({Value()}), Row({Value(int64_t{2})})}));
+  EXPECT_EQ(except_rows, (std::vector<Row>{Row({Value(int64_t{1})}),
+                                           Row({Value(int64_t{3})})}));
+  EXPECT_EQ(swap_rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{2})}),
+                              Row({Value(int64_t{3}), Value(int64_t{4})}),
+                              Row({Value(int64_t{5}), Value(int64_t{5})})}));
+  EXPECT_EQ(dup_col_rows,
+            (std::vector<Row>{Row({Value(int64_t{5}), Value(int64_t{5})})}));
 }
 
 }  // namespace tinylamb
