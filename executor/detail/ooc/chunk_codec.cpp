@@ -24,6 +24,9 @@
 namespace tinylamb {
 namespace {
 
+static_assert(std::endian::native == std::endian::little,
+              "chunk_codec requires little-endian byte order");
+
 inline Status Corrupt(const char* msg) {
   return StatusError(StatusCode::kCorrupt, msg);
 }
@@ -85,6 +88,53 @@ constexpr uint8_t kFlagHeterogeneous = 1U << 1;
 constexpr uint8_t kFlagFallbackValues = 1U << 2;
 constexpr uint8_t kFlagHasNulls = 1U << 3;
 // Bits 4 and 7 encode ColumnEncoding (00 = flat); bits 5..6 hold collation.
+
+[[nodiscard]] constexpr size_t NullBitmapBytes(uint32_t row_count) noexcept {
+  return (static_cast<size_t>(row_count) + 7U) >> 3U;
+}
+
+[[nodiscard]] constexpr uint8_t TailByteMask(uint32_t row_count) noexcept {
+  const unsigned rem = row_count & 7U;
+  return rem == 0 ? uint8_t{0xFFU} : static_cast<uint8_t>((1U << rem) - 1U);
+}
+
+[[nodiscard]] constexpr uint64_t TailWordMask(uint32_t row_count) noexcept {
+  const unsigned rem = row_count & 63U;
+  return rem == 0 ? ~uint64_t{0} : ((uint64_t{1} << rem) - 1ULL);
+}
+
+[[nodiscard]] inline bool IsNullBit(const uint8_t* bm, uint32_t r) noexcept {
+  return bm != nullptr && ((bm[r >> 3U] >> (r & 7U)) & 1U) != 0U;
+}
+
+void AppendNullBitmapFromWords(const uint64_t* words, uint32_t row_count,
+                               std::string* dst) {
+  const size_t nbytes = NullBitmapBytes(row_count);
+  if (nbytes == 0) {
+    return;
+  }
+  const size_t off = dst->size();
+  dst->resize(off + nbytes);
+  std::memcpy(dst->data() + off, words, nbytes);
+  (*dst)[off + nbytes - 1] = static_cast<char>(
+      static_cast<uint8_t>((*dst)[off + nbytes - 1]) & TailByteMask(row_count));
+}
+
+Status ReadNullBitmapBytes(std::string_view* src, uint32_t row_count,
+                           const uint8_t** bytes_out) {
+  const size_t nbytes = NullBitmapBytes(row_count);
+  if (src->size() < nbytes) {
+    return Corrupt("truncated null bitmap in DataChunk frame");
+  }
+  const auto* ptr = reinterpret_cast<const uint8_t*>(src->data());
+  if (nbytes > 0 &&
+      (ptr[nbytes - 1] & static_cast<uint8_t>(~TailByteMask(row_count))) != 0) {
+    return Corrupt("non-zero padding bits in null bitmap");
+  }
+  *bytes_out = ptr;
+  src->remove_prefix(nbytes);
+  return Status::kSuccess;
+}
 constexpr uint8_t kFlagEncodingBit0 = 1U << 4;
 constexpr unsigned kCollationShift = 5;
 constexpr uint8_t kCollationMask = 0x03U;
@@ -432,9 +482,21 @@ Status EncodeDataChunkPayloadImpl(const DataChunk& chunk, std::string* dst) {
         (vt == ValueType::kVarChar && coll != Collation::kNone);
 
     bool any_null = false;
-    if (!use_fallback) {
-      any_null = std::ranges::any_of(col.NullBitmap(),
-                                     [](uint64_t w) { return w != 0; });
+    if (!use_fallback && row_count > 0) {
+      const auto& nb = col.NullBitmap();
+      const size_t need_words = TileNullWords(row_count);
+      const size_t check_words = std::min(nb.size(), need_words);
+      for (size_t w = 0; w < check_words; ++w) {
+        const uint64_t word =
+            (w + 1 == need_words) ? (nb[w] & TailWordMask(row_count)) : nb[w];
+        if (word != 0) {
+          any_null = true;
+          break;
+        }
+      }
+      if (!any_null && nb.size() < need_words && col.IsConstant()) {
+        any_null = col.IsNull(0);
+      }
     }
 
     auto flags = static_cast<uint8_t>(
@@ -488,10 +550,20 @@ Status EncodeDataChunkPayloadImpl(const DataChunk& chunk, std::string* dst) {
     }
 
     if (any_null) {
-      const size_t nulls_off = dst->size();
-      dst->resize(nulls_off + row_count);
-      for (uint32_t r = 0; r < row_count; ++r) {
-        (*dst)[nulls_off + r] = col.IsNull(r) ? 1 : 0;
+      const auto& nb = col.NullBitmap();
+      if (nb.size() >= TileNullWords(row_count)) {
+        AppendNullBitmapFromWords(nb.data(), row_count, dst);
+      } else {
+        const size_t nbytes = NullBitmapBytes(row_count);
+        const size_t off = dst->size();
+        dst->resize(off + nbytes, '\0');
+        for (uint32_t r = 0; r < row_count; ++r) {
+          if (col.IsNull(r)) {
+            (*dst)[off + (r >> 3U)] = static_cast<char>(
+                static_cast<uint8_t>((*dst)[off + (r >> 3U)]) |
+                static_cast<uint8_t>(1U << (r & 7U)));
+          }
+        }
       }
     }
 
@@ -940,12 +1012,12 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
 
     const uint8_t* nulls_ptr = nullptr;
     if (has_nulls) {
-      if (src->size() < row_count) {
-        return Corrupt("truncated null mask in DataChunk frame");
-      }
+      const uint8_t* bm_bytes = nullptr;
+      RETURN_IF_FAIL(ReadNullBitmapBytes(src, row_count, &bm_bytes));
       nulls_scratch.resize(row_count);
-      std::memcpy(nulls_scratch.data(), src->data(), row_count);
-      src->remove_prefix(row_count);
+      for (uint32_t r = 0; r < row_count; ++r) {
+        nulls_scratch[r] = IsNullBit(bm_bytes, r) ? uint8_t{1} : uint8_t{0};
+      }
       nulls_ptr = nulls_scratch.data();
     }
 

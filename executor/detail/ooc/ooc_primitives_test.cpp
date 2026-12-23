@@ -413,6 +413,60 @@ TEST(ChunkCodecTest, HeteroColumnRejectsOutOfRangeCollationBits) {
   EXPECT_EQ(st.GetCode(), StatusCode::kCorrupt);
 }
 
+TEST(ChunkCodecTest, BitPackedNullBitmapSizeAndPaddingValidation) {
+  DataChunk non_null;
+  DataChunk nullable;
+  for (uint32_t i = 0; i < 1024; ++i) {
+    const int64_t v = static_cast<int64_t>(i * 0x9e3779b97f4a7c15ULL);
+    non_null.Append(Row({Value(v)}));
+    nullable.Append(Row({(i % 7U == 0U) ? Value() : Value(v)}));
+  }
+
+  std::string enc_non_null;
+  std::string enc_nullable;
+  ASSERT_EQ(EncodeDataChunk(non_null, &enc_non_null), Status::kSuccess);
+  ASSERT_EQ(EncodeDataChunk(nullable, &enc_nullable), Status::kSuccess);
+
+  EXPECT_EQ(enc_nullable.size(), enc_non_null.size() + 128U);
+
+  for (const uint32_t n : {1U, 7U, 8U, 9U, 63U, 64U, 65U, 1024U}) {
+    DataChunk src;
+    for (uint32_t i = 0; i < n; ++i) {
+      const bool is_null =
+          (i == 0U) || (i == n - 1U && (n & 1U) == 1U) || (i % 11U == 3U);
+      src.Append(
+          Row({is_null ? Value() : Value(static_cast<int64_t>(i * 37))}));
+    }
+
+    std::string encoded;
+    ASSERT_EQ(EncodeDataChunk(src, &encoded), Status::kSuccess);
+    std::string_view sv(encoded);
+    DataChunk decoded;
+    ASSERT_EQ(DecodeDataChunk(&sv, &decoded), Status::kSuccess);
+
+    EXPECT_TRUE(sv.empty());
+    ASSERT_EQ(decoded.Size(), n);
+    for (uint32_t i = 0; i < n; ++i) {
+      EXPECT_EQ(decoded.RowAt(i), src.RowAt(i)) << "n=" << n << " i=" << i;
+    }
+
+    if ((n & 7U) != 0U) {
+      const size_t last_bm_byte = 11U + ((n + 7U) / 8U) - 1U;
+      ASSERT_LT(last_bm_byte, encoded.size());
+      std::string corrupted = encoded;
+      corrupted[last_bm_byte] =
+          static_cast<char>(static_cast<uint8_t>(corrupted[last_bm_byte]) |
+                            static_cast<uint8_t>(1U << (n & 7U)));
+      std::string_view bad_sv(corrupted);
+      DataChunk bad_out;
+      EXPECT_EQ(DecodeDataChunk(&bad_sv, &bad_out).GetCode(),
+                StatusCode::kCorrupt)
+          << "n=" << n;
+      EXPECT_EQ(bad_sv.size(), corrupted.size());
+    }
+  }
+}
+
 TEST(ChunkCodecTest, NullOnlySliceRetainsColumnCollation) {
   DataChunk source;
   source.Append(Row({Value("Alpha").WithCollation(

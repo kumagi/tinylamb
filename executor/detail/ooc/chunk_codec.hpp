@@ -61,9 +61,10 @@ struct ChunkDecodeOptions {
 // heap payloads, selection vector, and RowPositions (saturating).
 [[nodiscard]] size_t EstimateTileMemoryBytes(const TileView& tile) noexcept;
 
-// TileView wrappers over the canonical chunk spill wire format (Phase 4 L23
-// replaces the 1B-NULL wire format). `EncodeTile` resolves any lazy selection
-// (including `kNullRowIndex`) and rejects unresolved `kRowRef` columns.
+// TileView helpers over the canonical chunk spill wire format (1-bit LSB-first
+// NULL bitmap, 1 = SQL NULL, zero-padded trailing bits). `EncodeTile` resolves
+// any lazy selection (including `kNullRowIndex`) and rejects unresolved
+// `kRowRef` columns.
 [[nodiscard]] Status EncodeTile(const TileView& tile, std::string* dst);
 
 // Decodes one frame emitted by `EncodeTile`/`EncodeDataChunk` into `tile_out`
