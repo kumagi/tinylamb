@@ -20144,5 +20144,696 @@ TEST(PipelineP3bTest, L1aDoesNotPrefetchDependentProbeStage) {
       [](const L1aReoptRecord& r) { return r.action == "flip_build_side"; }));
 }
 
+namespace {
+
+class MockDhjLookupSource final : public PipelineSource {
+ public:
+  MockDhjLookupSource(std::shared_ptr<PipelineSource> upstream,
+                      std::map<int64_t, Row> lookup_rows,
+                      std::shared_ptr<size_t> calls)
+      : upstream_(std::move(upstream)),
+        lookup_rows_(std::move(lookup_rows)),
+        calls_(std::move(calls)) {}
+
+  Status Open(PipelineContext* ctx) override { return upstream_->Open(ctx); }
+
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
+    while (true) {
+      up_arena_.Reset();
+      TileView in;
+      ASSIGN_OR_RETURN(bool, got,
+                       upstream_->NextTile(ctx, up_arena_, &in, max_rows));
+      if (!got) return false;
+      std::vector<Row> out_rows;
+      for (size_t r = 0; r < in.Size(); ++r) {
+        if (calls_ != nullptr) ++(*calls_);
+        const Value key_val = in.Col(0).ValueAtPhysical(r);
+        if (key_val.IsNull()) continue;
+        const auto it = lookup_rows_.find(key_val.value.int_value);
+        if (it == lookup_rows_.end()) continue;
+        std::vector<Value> vals;
+        vals.reserve(in.ColumnCount() + it->second.Count());
+        for (size_t c = 0; c < in.ColumnCount(); ++c) {
+          vals.push_back(in.Col(c).ValueAtPhysical(r));
+        }
+        for (size_t c = 0; c < it->second.Count(); ++c) {
+          vals.push_back(it->second[c]);
+        }
+        out_rows.emplace_back(std::move(vals));
+      }
+      if (out_rows.empty()) continue;
+      out_chunk_ = DataChunk();
+      for (const Row& row : out_rows) {
+        out_chunk_.Append(row);
+      }
+      RETURN_IF_FAIL(TileViewFromDataChunk(out_chunk_, arena, out));
+      return true;
+    }
+  }
+
+  [[nodiscard]] std::string Describe() const override { return "MockLookup"; }
+  void Explain(std::ostream& out, int indent) const override {
+    out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
+        << "MockLookup\n";
+    if (upstream_) upstream_->Explain(out, indent + 2);
+  }
+  void DumpExplain(std::ostream& out, int indent) const override {
+    Explain(out, indent);
+  }
+
+ private:
+  std::shared_ptr<PipelineSource> upstream_;
+  std::map<int64_t, Row> lookup_rows_;
+  std::shared_ptr<size_t> calls_;
+  TileArena up_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  DataChunk out_chunk_;
+};
+
+}  // namespace
+
+TEST(PipelineP3bTest, DhjResidentTupleMultiKeyDuplicatesAndNulls) {
+  const Schema probe_schema("p", {Column("a_id", ValueType::kInt64),
+                                  Column("d_id", ValueType::kInt64),
+                                  Column("pv", ValueType::kInt64)});
+  const Schema build_schema("b", {Column("a_id", ValueType::kInt64),
+                                  Column("d_id", ValueType::kInt64),
+                                  Column("bv", ValueType::kInt64)});
+  const Schema lookup_schema(
+      "a", {Column("id", ValueType::kInt64), Column("av", ValueType::kInt64)});
+  std::vector<Row> probe_rows = {
+      Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{100})}),
+      Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{101})}),
+      Row({Value(int64_t{2}), Value(int64_t{20}), Value(int64_t{200})}),
+      Row({Value(int64_t{3}), Value(int64_t{30}), Value(int64_t{300})}),
+      Row({Value(), Value(int64_t{10}), Value(int64_t{400})}),
+      Row({Value(int64_t{1}), Value(), Value(int64_t{500})}),
+  };
+  std::vector<Row> build_rows;
+  for (int64_t i = 0; i < 600; ++i) {
+    build_rows.emplace_back(
+        std::vector<Value>{Value(int64_t{1}), Value(int64_t{10}), Value(i)});
+  }
+  build_rows.emplace_back(std::vector<Value>{
+      Value(int64_t{2}), Value(int64_t{20}), Value(int64_t{999})});
+  build_rows.emplace_back(
+      std::vector<Value>{Value(), Value(int64_t{10}), Value(int64_t{888})});
+  std::map<int64_t, Row> lookup_rows = {
+      {1, Row({Value(int64_t{1}), Value(int64_t{77})})},
+      {3, Row({Value(int64_t{3}), Value(int64_t{99})})},
+  };
+  OocHashJoinSpec spec;
+  spec.left_schema = probe_schema;
+  spec.right_schema = build_schema;
+  spec.left_cols = {0, 1};
+  spec.right_cols = {0, 1};
+  spec.kind = JoinKind::kInner;
+  auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+  auto dhj_state = std::make_shared<OocDhjState>(
+      jctx, std::nullopt, probe_schema.ColumnCount(),
+      build_schema.ColumnCount(), lookup_schema.ColumnCount());
+  auto lookup_calls = std::make_shared<size_t>(0);
+  auto dhj_lookup = std::make_shared<OocDhjLookupSource>(
+      dhj_state, std::make_shared<RowVectorSource>(probe_rows),
+      std::vector<std::shared_ptr<PipelineOperator>>{});
+  auto mock_lookup = std::make_shared<MockDhjLookupSource>(
+      dhj_lookup, lookup_rows, lookup_calls);
+  auto dhj_expand = std::make_shared<OocDhjExpandSource>(
+      dhj_state, mock_lookup, probe_schema, build_schema, lookup_schema);
+  PipelineGraph g;
+  g.output_schema = probe_schema + build_schema + lookup_schema;
+  g.requested_dop = 1;
+  g.stages.push_back(
+      PipelineStage{.id = 0,
+                    .name = "Build",
+                    .source = std::make_shared<RowVectorSource>(build_rows),
+                    .operators = {},
+                    .sink = std::make_shared<OocHashBuildSink>(jctx, "Build"),
+                    .output_binding = nullptr});
+  g.stages.push_back(PipelineStage{.id = 1,
+                                   .name = "Probe",
+                                   .source = dhj_expand,
+                                   .operators = {},
+                                   .sink = nullptr,
+                                   .output_binding = nullptr});
+
+  PipelineExecutor exec(nullptr, std::move(g));
+  const std::vector<Row> actual = DrainExecutor(&exec);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  EXPECT_TRUE(dhj_state->use_resident_tuple);
+  EXPECT_EQ(*lookup_calls, 3U);
+  EXPECT_EQ(dhj_state->rows_after_lookup.load(), 3U);
+  EXPECT_EQ(dhj_state->rows_before_expand.load(), 2U);
+  EXPECT_EQ(dhj_state->rows_expanded.load(), 1200U);
+  ASSERT_EQ(actual.size(), 1200U);
+  int64_t sum_bv = 0;
+  for (const Row& r : actual) {
+    ASSERT_EQ(r.Count(), 8U);
+    EXPECT_EQ(r[0].AsInt64(), 1);
+    EXPECT_EQ(r[1].AsInt64(), 10);
+    EXPECT_EQ(r[3].AsInt64(), 1);
+    EXPECT_EQ(r[4].AsInt64(), 10);
+    EXPECT_EQ(r[6].AsInt64(), 1);
+    EXPECT_EQ(r[7].AsInt64(), 77);
+    sum_bv += r[5].AsInt64();
+  }
+  EXPECT_EQ(sum_bv, 2 * (599 * 600 / 2));
+}
+
+TEST(PipelineP3bTest, DhjResidentInt64UnsignedAndMismatchFallback) {
+  auto run_case = [](bool left_unsigned, bool right_unsigned) {
+    Column pk("k", ValueType::kInt64);
+    pk.SetUnsigned(left_unsigned);
+    Column bk("k", ValueType::kInt64);
+    bk.SetUnsigned(right_unsigned);
+    const Schema probe_schema("p", {pk, Column("pv", ValueType::kInt64)});
+    const Schema build_schema("b", {bk, Column("bv", ValueType::kInt64)});
+    const Schema lookup_schema("l", {pk, Column("lv", ValueType::kInt64)});
+    const uint64_t hi = (uint64_t{1} << 63) + 5;
+    auto mk = [](uint64_t v, bool u) {
+      Value out(static_cast<int64_t>(v));
+      if (u) out.SetUnsigned();
+      return out;
+    };
+    std::vector<Row> probe_rows = {
+        Row({mk(hi, left_unsigned), Value(int64_t{1})}),
+        Row({mk(42, left_unsigned), Value(int64_t{2})}),
+        Row({Value(), Value(int64_t{3})}),
+    };
+    std::vector<Row> build_rows = {
+        Row({mk(hi, right_unsigned), Value(int64_t{10})}),
+        Row({mk(hi, right_unsigned), Value(int64_t{11})}),
+        Row({Value(), Value(int64_t{12})}),
+    };
+    std::map<int64_t, Row> lookup_rows = {
+        {static_cast<int64_t>(hi),
+         Row({mk(hi, left_unsigned), Value(int64_t{100})})},
+    };
+    OocHashJoinSpec spec;
+    spec.left_schema = probe_schema;
+    spec.right_schema = build_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kInner;
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto dhj_state = std::make_shared<OocDhjState>(
+        jctx, std::nullopt, probe_schema.ColumnCount(),
+        build_schema.ColumnCount(), lookup_schema.ColumnCount());
+    auto dhj_lookup = std::make_shared<OocDhjLookupSource>(
+        dhj_state, std::make_shared<RowVectorSource>(probe_rows),
+        std::vector<std::shared_ptr<PipelineOperator>>{});
+    auto mock_lookup =
+        std::make_shared<MockDhjLookupSource>(dhj_lookup, lookup_rows, nullptr);
+    auto dhj_expand = std::make_shared<OocDhjExpandSource>(
+        dhj_state, mock_lookup, probe_schema, build_schema, lookup_schema);
+    PipelineGraph g;
+    g.output_schema = probe_schema + build_schema + lookup_schema;
+    g.requested_dop = 1;
+    g.stages.push_back(
+        PipelineStage{.id = 0,
+                      .name = "Build",
+                      .source = std::make_shared<RowVectorSource>(build_rows),
+                      .operators = {},
+                      .sink = std::make_shared<OocHashBuildSink>(jctx, "Build"),
+                      .output_binding = nullptr});
+    g.stages.push_back(PipelineStage{.id = 1,
+                                     .name = "Probe",
+                                     .source = dhj_expand,
+                                     .operators = {},
+                                     .sink = nullptr,
+                                     .output_binding = nullptr});
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> actual = DrainExecutor(&exec);
+
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(dhj_state->use_resident_tuple || dhj_state->use_resident_int64,
+              left_unsigned == right_unsigned);
+    const size_t expected_rows = (left_unsigned == right_unsigned) ? 2U : 0U;
+    ASSERT_EQ(actual.size(), expected_rows);
+    if (expected_rows == 2U) {
+      int64_t bv_sum = actual[0][3].AsInt64() + actual[1][3].AsInt64();
+      EXPECT_EQ(bv_sum, 21);
+      EXPECT_EQ(actual[0][5].AsInt64(), 100);
+      EXPECT_EQ(actual[1][5].AsInt64(), 100);
+    }
+  };
+
+  run_case(/*left_unsigned=*/true, /*right_unsigned=*/true);
+  run_case(/*left_unsigned=*/false, /*right_unsigned=*/true);
+}
+
+TEST(PipelineP3bTest, DhjFallbackSpilledAndBytesJoin) {
+  auto run_fallback = [](bool force_spill, ValueType key_type) {
+    const TestKnobsGuard knobs(force_spill ? (8ULL << 10) : (16ULL << 20),
+                               force_spill);
+    const Schema probe_schema(
+        "p", {Column("lk", ValueType::kInt64), Column("k", key_type),
+              Column("pv", ValueType::kVarChar)});
+    const Schema build_schema(
+        "b", {Column("k", key_type), Column("bv", ValueType::kVarChar)});
+    const Schema lookup_schema("l", {Column("id", ValueType::kInt64),
+                                     Column("lv", ValueType::kInt64)});
+    auto key_val = [key_type](int64_t i) {
+      return key_type == ValueType::kVarChar
+                 ? Value(std::string("k" + std::to_string(i)))
+                 : Value(i);
+    };
+    std::vector<Row> probe_rows;
+    std::vector<Row> build_rows;
+    std::map<int64_t, Row> lookup_rows;
+    for (int64_t i = 0; i < 64; ++i) {
+      probe_rows.emplace_back(
+          std::vector<Value>{Value(i), key_val(i % 16),
+                             Value(std::string("p" + std::to_string(i)))});
+      build_rows.emplace_back(std::vector<Value>{
+          key_val(i % 16), Value(std::string("b" + std::to_string(i)))});
+      if (i % 2 == 0) {
+        lookup_rows.emplace(i, Row({Value(i), Value(i * 10)}));
+      }
+    }
+    probe_rows.emplace_back(std::vector<Value>{Value(int64_t{0}), Value(),
+                                               Value(std::string("nullp"))});
+    build_rows.emplace_back(
+        std::vector<Value>{Value(), Value(std::string("nullb"))});
+    OocHashJoinSpec spec;
+    spec.left_schema = probe_schema;
+    spec.right_schema = build_schema;
+    spec.left_cols = {1};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kInner;
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto dhj_state = std::make_shared<OocDhjState>(
+        jctx, std::nullopt, probe_schema.ColumnCount(),
+        build_schema.ColumnCount(), lookup_schema.ColumnCount());
+    auto dhj_lookup = std::make_shared<OocDhjLookupSource>(
+        dhj_state, std::make_shared<RowVectorSource>(probe_rows),
+        std::vector<std::shared_ptr<PipelineOperator>>{});
+    auto mock_lookup =
+        std::make_shared<MockDhjLookupSource>(dhj_lookup, lookup_rows, nullptr);
+    auto dhj_expand = std::make_shared<OocDhjExpandSource>(
+        dhj_state, mock_lookup, probe_schema, build_schema, lookup_schema);
+    PipelineGraph g;
+    g.output_schema = probe_schema + build_schema + lookup_schema;
+    g.requested_dop = 1;
+    g.stages.push_back(
+        PipelineStage{.id = 0,
+                      .name = "Build",
+                      .source = std::make_shared<RowVectorSource>(build_rows),
+                      .operators = {},
+                      .sink = std::make_shared<OocHashBuildSink>(jctx, "Build"),
+                      .output_binding = nullptr});
+    g.stages.push_back(PipelineStage{.id = 1,
+                                     .name = "Probe",
+                                     .source = dhj_expand,
+                                     .operators = {},
+                                     .sink = nullptr,
+                                     .output_binding = nullptr});
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> actual = DrainExecutor(&exec);
+
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    EXPECT_FALSE(dhj_state->use_resident_tuple);
+    EXPECT_FALSE(dhj_state->use_resident_int64);
+    if (force_spill) {
+      EXPECT_TRUE(jctx->spilled);
+    }
+    ASSERT_EQ(actual.size(), 32U * 4U);
+    for (const Row& r : actual) {
+      ASSERT_EQ(r.Count(), 7U);
+      EXPECT_EQ(r[0].AsInt64() % 2, 0);
+      EXPECT_EQ(r[1], r[3]);
+      EXPECT_EQ(r[2].AsStringView(), "p" + std::to_string(r[0].AsInt64()));
+      EXPECT_EQ(r[5].AsInt64(), r[0].AsInt64());
+      EXPECT_EQ(r[6].AsInt64(), r[0].AsInt64() * 10);
+    }
+  };
+
+  run_fallback(/*force_spill=*/true, ValueType::kInt64);
+  run_fallback(/*force_spill=*/false, ValueType::kVarChar);
+}
+
+TEST(PipelineP3bTest, DhjEmptyBuildShortCircuit) {
+  const Schema probe_schema(
+      "p", {Column("a_id", ValueType::kInt64), Column("k", ValueType::kInt64)});
+  const Schema build_schema("b", {Column("k", ValueType::kInt64)});
+  const Schema lookup_schema("l", {Column("id", ValueType::kInt64)});
+  std::vector<Row> probe_rows = {
+      Row({Value(int64_t{1}), Value(int64_t{1})}),
+      Row({Value(int64_t{2}), Value(int64_t{2})}),
+  };
+  std::map<int64_t, Row> lookup_rows = {
+      {1, Row({Value(int64_t{1})})},
+      {2, Row({Value(int64_t{2})})},
+  };
+  OocHashJoinSpec spec;
+  spec.left_schema = probe_schema;
+  spec.right_schema = build_schema;
+  spec.left_cols = {1};
+  spec.right_cols = {0};
+  spec.kind = JoinKind::kInner;
+  auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+  auto dhj_state = std::make_shared<OocDhjState>(
+      jctx, std::nullopt, probe_schema.ColumnCount(),
+      build_schema.ColumnCount(), lookup_schema.ColumnCount());
+  auto lookup_calls = std::make_shared<size_t>(0);
+  auto dhj_lookup = std::make_shared<OocDhjLookupSource>(
+      dhj_state, std::make_shared<RowVectorSource>(probe_rows),
+      std::vector<std::shared_ptr<PipelineOperator>>{});
+  auto mock_lookup = std::make_shared<MockDhjLookupSource>(
+      dhj_lookup, lookup_rows, lookup_calls);
+  auto dhj_expand = std::make_shared<OocDhjExpandSource>(
+      dhj_state, mock_lookup, probe_schema, build_schema, lookup_schema);
+  PipelineGraph g;
+  g.output_schema = probe_schema + build_schema + lookup_schema;
+  g.requested_dop = 1;
+  g.stages.push_back(PipelineStage{
+      .id = 0,
+      .name = "Build",
+      .source = std::make_shared<RowVectorSource>(std::vector<Row>{}),
+      .operators = {},
+      .sink = std::make_shared<OocHashBuildSink>(jctx, "Build"),
+      .output_binding = nullptr});
+  g.stages.push_back(PipelineStage{.id = 1,
+                                   .name = "Probe",
+                                   .source = dhj_expand,
+                                   .operators = {},
+                                   .sink = nullptr,
+                                   .output_binding = nullptr});
+
+  PipelineExecutor exec(nullptr, std::move(g));
+  const std::vector<Row> actual = DrainExecutor(&exec);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  EXPECT_TRUE(dhj_state->short_circuit_empty);
+  EXPECT_FALSE(dhj_state->resident_guard.has_value());
+  EXPECT_EQ(*lookup_calls, 0U);
+  EXPECT_TRUE(actual.empty());
+}
+
+TEST(PipelineP3bTest, DhjSqlEndToEndDiamond) {
+  const std::string db_name = "p5_dhj_sql_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit db_cleanup([&db] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  auto run = [&](const std::string& sql) {
+    TransactionContext tx = db->BeginContext();
+    auto exec_or = eng.Prepare(tx, sql);
+    ASSERT_TRUE(exec_or.HasValue()) << sql << ": " << exec_or.GetStatus();
+    (void)DrainExecutor(exec_or.Value().get());
+    ASSERT_EQ(exec_or.Value()->GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess) << sql;
+  };
+  run("CREATE TABLE dhj_a (id INT64 PRIMARY KEY, grp INT64 NOT NULL)");
+  run("CREATE TABLE dhj_d (id INT64 PRIMARY KEY, flag INT64 NOT NULL, "
+      "dv INT64 NOT NULL)");
+  run("CREATE TABLE dhj_b (id INT64 PRIMARY KEY, a_id INT64 NOT NULL, "
+      "d_id INT64 NOT NULL, bv INT64 NOT NULL)");
+  run("CREATE TABLE dhj_c (id INT64 PRIMARY KEY, a_id INT64 NOT NULL, "
+      "d_id INT64 NOT NULL, cv INT64 NOT NULL)");
+  constexpr int kNa = 200;
+  constexpr int kNd = 100;
+  std::ostringstream ins_a;
+  ins_a << "INSERT INTO dhj_a VALUES ";
+  for (int i = 0; i < kNa; ++i) {
+    if (i > 0) ins_a << ",";
+    ins_a << "(" << i << "," << (i % 4) << ")";
+  }
+  run(ins_a.str());
+  std::ostringstream ins_d;
+  ins_d << "INSERT INTO dhj_d VALUES ";
+  for (int i = 0; i < kNd; ++i) {
+    if (i > 0) ins_d << ",";
+    ins_d << "(" << i << "," << (i % 50 == 0 ? 1 : 0) << "," << (i % 13) << ")";
+  }
+  run(ins_d.str());
+  std::ostringstream ins_b;
+  ins_b << "INSERT INTO dhj_b VALUES ";
+  for (int a = 0; a < kNa; ++a) {
+    for (int r = 0; r < 8; ++r) {
+      if (a > 0 || r > 0) ins_b << ",";
+      ins_b << "(" << (a * 8 + r) << "," << a << "," << ((a + (r % 2)) % kNd)
+            << "," << ((a + r) % 17) << ")";
+    }
+  }
+  run(ins_b.str());
+  std::ostringstream ins_c;
+  ins_c << "INSERT INTO dhj_c VALUES ";
+  for (int a = 0; a < kNa; ++a) {
+    for (int r = 0; r < 8; ++r) {
+      if (a > 0 || r > 0) ins_c << ",";
+      ins_c << "(" << (a * 8 + r) << "," << a << "," << ((a + (r % 2)) % kNd)
+            << "," << ((a * 3 + r) % 29) << ")";
+    }
+  }
+  run(ins_c.str());
+  run("ANALYZE TABLE dhj_a");
+  run("ANALYZE TABLE dhj_d");
+  run("ANALYZE TABLE dhj_b");
+  run("ANALYZE TABLE dhj_c");
+  int64_t expected_cnt = 0;
+  int64_t expected_sum = 0;
+  for (int a = 0; a < kNa; ++a) {
+    if (a % 4 != 1) continue;
+    for (int rb = 0; rb < 8; ++rb) {
+      const int db_id = (a + (rb % 2)) % kNd;
+      if (db_id % 50 != 0) continue;
+      for (int rc = 0; rc < 8; ++rc) {
+        const int dc_id = (a + (rc % 2)) % kNd;
+        if (dc_id != db_id) continue;
+        ++expected_cnt;
+        expected_sum += ((a + rb) % 17) + ((a * 3 + rc) % 29) + (db_id % 13);
+      }
+    }
+  }
+  const std::string q =
+      "SELECT COUNT(*), COALESCE(SUM(b.bv + c.cv + d.dv), 0) "
+      "FROM dhj_a a "
+      "JOIN dhj_b b ON b.a_id = a.id "
+      "JOIN dhj_c c ON c.a_id = a.id "
+      "JOIN dhj_d d ON d.id = b.d_id AND d.id = c.d_id "
+      "WHERE a.grp = 1 AND d.flag = 1";
+
+  TransactionContext tx1 = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Executor, res_exec, eng.Prepare(tx1, q));
+  const std::vector<Row> rows = DrainExecutor(res_exec.get());
+  ASSERT_EQ(res_exec->GetStatus(), Status::kSuccess);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0][0].AsInt64(), expected_cnt);
+  EXPECT_EQ(rows[0][1].AsInt64(), expected_sum);
+
+  TransactionContext tx2 = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Executor, ex_exec,
+                        eng.Prepare(tx2, "EXPLAIN ANALYZE " + q));
+  const std::vector<Row> ex_rows = DrainExecutor(ex_exec.get());
+  ASSERT_EQ(ex_exec->GetStatus(), Status::kSuccess);
+  std::string explain_text;
+  for (const Row& r : ex_rows) {
+    explain_text += r[0].AsString();
+    explain_text += '\n';
+  }
+  EXPECT_NE(explain_text.find("DhjExpand (DHJ) domain.expand"),
+            std::string::npos)
+      << explain_text;
+  EXPECT_NE(explain_text.find("DhjLookup (DHJ domain.lookup)"),
+            std::string::npos)
+      << explain_text;
+  EXPECT_NE(explain_text.find("rows_after_lookup="), std::string::npos)
+      << explain_text;
+
+  TransactionContext tx3 = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Executor, plan_exec, eng.Prepare(tx3, "EXPLAIN " + q));
+  const std::vector<Row> plan_rows = DrainExecutor(plan_exec.get());
+  ASSERT_EQ(plan_exec->GetStatus(), Status::kSuccess);
+  std::string plan_text;
+  for (const Row& r : plan_rows) {
+    plan_text += r[0].AsString();
+    plan_text += '\n';
+  }
+  EXPECT_NE(plan_text.find("DhjExpand (DHJ) domain.expand"), std::string::npos)
+      << plan_text;
+  EXPECT_NE(plan_text.find("DhjLookup (DHJ domain.lookup)"), std::string::npos)
+      << plan_text;
+}
+
+TEST(PipelineP3bTest, DhjPerTileFallbackAndBuildTileSelectionGuards) {
+  class HeterogeneousKeySource final : public PipelineSource {
+   public:
+    explicit HeterogeneousKeySource(std::shared_ptr<PipelineSource> inner,
+                                    size_t key_col)
+        : inner_(std::move(inner)), key_col_(key_col) {}
+    Status Open(PipelineContext* ctx) override { return inner_->Open(ctx); }
+    StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena,
+                            TileView* out, size_t max_rows) override {
+      ASSIGN_OR_RETURN(bool, got, inner_->NextTile(ctx, arena, out, max_rows));
+      if (!got) return false;
+      TileColumnView col = out->Col(key_col_);
+      col.is_heterogeneous = true;
+      out->SetColumn(key_col_, col);
+      return true;
+    }
+    [[nodiscard]] std::string Describe() const override { return "HetKey"; }
+    void Explain(std::ostream& out, int /*indent*/) const override {
+      out << "HetKey\n";
+    }
+    void DumpExplain(std::ostream& out, int indent) const override {
+      Explain(out, indent);
+    }
+
+   private:
+    std::shared_ptr<PipelineSource> inner_;
+    size_t key_col_{0};
+  };
+
+  const Schema probe_schema(
+      "p", {Column("k", ValueType::kInt64), Column("pv", ValueType::kInt64)});
+  const Schema build_schema(
+      "b", {Column("k", ValueType::kInt64), Column("bv", ValueType::kInt64)});
+  const Schema lookup_schema(
+      "l", {Column("id", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  std::vector<Row> probe_rows = {
+      Row({Value(int64_t{1}), Value(int64_t{10})}),
+      Row({Value(int64_t{2}), Value(int64_t{20})}),
+  };
+  std::vector<Row> build_rows = {
+      Row({Value(int64_t{1}), Value(int64_t{100})}),
+      Row({Value(int64_t{1}), Value(int64_t{101})}),
+  };
+  std::map<int64_t, Row> lookup_rows = {
+      {1, Row({Value(int64_t{1}), Value(int64_t{7})})},
+      {2, Row({Value(int64_t{2}), Value(int64_t{8})})},
+  };
+
+  // Subcase 1: CanProbeTupleBatch == false per tile routes cleanly to fallback.
+  {
+    OocHashJoinSpec spec;
+    spec.left_schema = probe_schema;
+    spec.right_schema = build_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kInner;
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto dhj_state = std::make_shared<OocDhjState>(
+        jctx, std::nullopt, probe_schema.ColumnCount(),
+        build_schema.ColumnCount(), lookup_schema.ColumnCount());
+    auto het_src = std::make_shared<HeterogeneousKeySource>(
+        std::make_shared<RowVectorSource>(probe_rows), 0);
+    auto dhj_lookup = std::make_shared<OocDhjLookupSource>(
+        dhj_state, het_src, std::vector<std::shared_ptr<PipelineOperator>>{});
+    auto mock_lookup =
+        std::make_shared<MockDhjLookupSource>(dhj_lookup, lookup_rows, nullptr);
+    auto dhj_expand = std::make_shared<OocDhjExpandSource>(
+        dhj_state, mock_lookup, probe_schema, build_schema, lookup_schema);
+    PipelineGraph g;
+    g.output_schema = probe_schema + build_schema + lookup_schema;
+    g.requested_dop = 1;
+    g.stages.push_back(
+        PipelineStage{.id = 0,
+                      .name = "Build",
+                      .source = std::make_shared<RowVectorSource>(build_rows),
+                      .operators = {},
+                      .sink = std::make_shared<OocHashBuildSink>(jctx, "Build"),
+                      .output_binding = nullptr});
+    g.stages.push_back(PipelineStage{.id = 1,
+                                     .name = "Probe",
+                                     .source = dhj_expand,
+                                     .operators = {},
+                                     .sink = nullptr,
+                                     .output_binding = nullptr});
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> actual = DrainExecutor(&exec);
+
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    EXPECT_FALSE(dhj_state->resident_guard.has_value());
+    ASSERT_EQ(actual.size(), 2U);
+    EXPECT_EQ(actual[0][3].AsInt64() + actual[1][3].AsInt64(), 201);
+  }
+
+  // Subcase 2: build_tile with selection disables use_resident_int64.
+  {
+    OocHashJoinSpec spec;
+    spec.left_schema = probe_schema;
+    spec.right_schema = build_schema;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = JoinKind::kInner;
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    auto build_sink = std::make_shared<OocHashBuildSink>(jctx, "Build");
+    const std::vector<uint32_t> sel = {0, 1};
+    class SelBuildTestSource final : public PipelineSource {
+     public:
+      SelBuildTestSource(std::shared_ptr<OocHashJoinContext> jc,
+                         const std::vector<uint32_t>* sel_ptr,
+                         std::shared_ptr<PipelineSource> inner)
+          : jc_(std::move(jc)), sel_ptr_(sel_ptr), inner_(std::move(inner)) {}
+      Status Open(PipelineContext* ctx) override {
+        jc_->tuple_index_ready = false;
+        if (jc_->build_tile.has_value()) {
+          jc_->build_tile->SetSelection(
+              sel_ptr_->data(), static_cast<uint32_t>(sel_ptr_->size()));
+        }
+        return inner_->Open(ctx);
+      }
+      StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena,
+                              TileView* out, size_t max_rows) override {
+        return inner_->NextTile(ctx, arena, out, max_rows);
+      }
+      [[nodiscard]] std::string Describe() const override { return "SelWrap"; }
+      void Explain(std::ostream& out, int /*indent*/) const override {
+        out << "SelWrap\n";
+      }
+      void DumpExplain(std::ostream& out, int indent) const override {
+        Explain(out, indent);
+      }
+
+     private:
+      std::shared_ptr<OocHashJoinContext> jc_;
+      const std::vector<uint32_t>* sel_ptr_{nullptr};
+      std::shared_ptr<PipelineSource> inner_;
+    };
+    auto dhj_state = std::make_shared<OocDhjState>(
+        jctx, std::nullopt, probe_schema.ColumnCount(),
+        build_schema.ColumnCount(), lookup_schema.ColumnCount());
+    auto dhj_lookup = std::make_shared<OocDhjLookupSource>(
+        dhj_state, std::make_shared<RowVectorSource>(probe_rows),
+        std::vector<std::shared_ptr<PipelineOperator>>{});
+    auto mock_lookup =
+        std::make_shared<MockDhjLookupSource>(dhj_lookup, lookup_rows, nullptr);
+    auto dhj_expand = std::make_shared<OocDhjExpandSource>(
+        dhj_state, mock_lookup, probe_schema, build_schema, lookup_schema);
+    PipelineGraph g;
+    g.output_schema = probe_schema + build_schema + lookup_schema;
+    g.requested_dop = 1;
+    g.stages.push_back(
+        PipelineStage{.id = 0,
+                      .name = "Build",
+                      .source = std::make_shared<RowVectorSource>(build_rows),
+                      .operators = {},
+                      .sink = build_sink,
+                      .output_binding = nullptr});
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "Probe",
+        .source = std::make_shared<SelBuildTestSource>(jctx, &sel, dhj_expand),
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr});
+
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> actual = DrainExecutor(&exec);
+
+    ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+    EXPECT_FALSE(dhj_state->use_resident_tuple);
+    EXPECT_FALSE(dhj_state->use_resident_int64);
+    EXPECT_FALSE(dhj_state->resident_guard.has_value());
+    ASSERT_EQ(actual.size(), 2U);
+    EXPECT_EQ(actual[0][3].AsInt64() + actual[1][3].AsInt64(), 201);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

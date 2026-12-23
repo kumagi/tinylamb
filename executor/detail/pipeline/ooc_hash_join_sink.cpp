@@ -11376,4 +11376,673 @@ void OocAdaptiveHashProbeSource::DumpExplain(std::ostream& out,
   RenderTree(out, indent, /*is_dump=*/true);
 }
 
+// --- Phase 5 (5-2a) Diamond Hardened Joins (DHJ) ---
+
+namespace {
+
+bool ReadDhjInt64Key(const TileColumnView& col, uint32_t phys_row,
+                     int64_t* out) noexcept {
+  if (col.IsNullPhysical(phys_row)) return false;
+  if (col.encoding == TileEncoding::kFlat &&
+      col.phys_type.kind == PhysTypeKind::kI64 && col.data != nullptr) {
+    *out = col.As<int64_t>()[phys_row];
+    return true;
+  }
+  const Value v = col.ValueAtPhysical(phys_row);
+  if (v.IsNull()) return false;
+  switch (v.type) {
+    case ValueType::kInt64:
+    case ValueType::kDate:
+    case ValueType::kTime:
+      *out = v.value.int_value;
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool CanProbeDhjInt64Batch(const OocHashJoinContext& jc,
+                           const TileColumnView& key_col,
+                           const TileColumnView& bkey_col) noexcept {
+  if (key_col.is_heterogeneous || bkey_col.is_heterogeneous ||
+      key_col.encoding == TileEncoding::kRowRef ||
+      bkey_col.encoding == TileEncoding::kRowRef) {
+    return false;
+  }
+  if (key_col.logical_type == ValueType::kNull) {
+    return true;
+  }
+  return key_col.logical_type == jc.int_key_type &&
+         bkey_col.logical_type == jc.int_key_type &&
+         key_col.IsUnsigned() == bkey_col.IsUnsigned() &&
+         key_col.is_bool == bkey_col.is_bool &&
+         (key_col.phys_type.kind == PhysTypeKind::kNull ||
+          tile_detail::IsIntLikePhysKind(key_col.phys_type.kind));
+}
+
+int64_t ReadDhjRef(const TileColumnView& col, uint32_t phys_row) noexcept {
+  if (col.IsNullPhysical(phys_row)) return kDhjFallbackRef;
+  if (col.encoding == TileEncoding::kFlat &&
+      col.phys_type.kind == PhysTypeKind::kI64 && col.data != nullptr) {
+    return col.As<int64_t>()[phys_row];
+  }
+  const Value v = col.ValueAtPhysical(phys_row);
+  return v.IsNull() ? kDhjFallbackRef : v.AsInt64();
+}
+
+}  // namespace
+
+OocDhjState::OocDhjState(std::shared_ptr<OocHashJoinContext> ctx_in,
+                         std::optional<LambValue> ready_in, size_t probe_w,
+                         size_t build_w, size_t lookup_w)
+    : join_ctx(std::move(ctx_in)),
+      required_ready(ready_in),
+      probe_width(probe_w),
+      build_width(build_w),
+      lookup_width(lookup_w) {}
+
+OocDhjState::~OocDhjState() {
+  resident_guard.reset();
+  if (join_ctx != nullptr) {
+    join_ctx->ReleaseResidentMemory();
+  }
+}
+
+bool OocDhjState::Published() const noexcept {
+  if (!join_ctx) return false;
+  if (!join_ctx->publication) return !required_ready;
+  return required_ready && join_ctx->finalized &&
+         *required_ready == join_ctx->publication->build.Ready() &&
+         join_ctx->published_ready == required_ready;
+}
+
+OocDhjLookupSource::OocDhjLookupSource(
+    std::shared_ptr<OocDhjState> state,
+    std::shared_ptr<PipelineSource> probe_source,
+    std::vector<std::shared_ptr<PipelineOperator>> probe_ops, std::string label)
+    : state_(std::move(state)),
+      probe_source_(std::move(probe_source)),
+      probe_ops_(std::move(probe_ops)),
+      label_(std::move(label)) {
+  if (state_ && state_->join_ctx && probe_source_ &&
+      !state_->join_ctx->finalized) {
+    state_->join_ctx->probe_may_promote_ci |= ProbeMayPromoteCollation(
+        state_->join_ctx->spec, {}, *probe_source_, probe_ops_);
+  }
+}
+
+Status OocDhjLookupSource::Open(PipelineContext* ctx) {
+  RETURN_IF_FAIL(PollCancel(ctx, 0, 0));
+  if (!state_ || !state_->Published()) return Status::kInvalidArgument;
+  if (opened_) return Status::kSuccess;
+  auto& jc = *state_->join_ctx;
+  const auto& spec = jc.spec;
+  if (spec.kind != JoinKind::kInner || spec.build_left || jc.any_null_safe ||
+      spec.residual_predicate || jc.tuple_residual ||
+      !jc.output_layout.slots.empty()) {
+    return Status::kInvalidArgument;
+  }
+  AdoptConsumerGuard(ctx, jc.resident_guard, state_->resident_guard);
+  if (IsEmptyBuildShortCircuit(jc)) {
+    if (jc.spilled && ctx != nullptr) {
+      DropBuckets(&ctx->spill_store, jc.build_buckets);
+    }
+    jc.probe_opened = false;
+    jc.ReleaseResidentMemory();
+    state_->resident_guard.reset();
+    state_->short_circuit_empty = true;
+    probe_eof_ = true;
+    opened_ = true;
+    return Status::kSuccess;
+  }
+  const auto& bcols = BuildCols(spec);
+  const auto& pcols = ProbeCols(spec);
+  state_->use_resident_tuple =
+      !jc.spilled && jc.tuple_index_ready && jc.build_tuples.has_value() &&
+      !jc.build_tuple_ptrs.empty() && !jc.tuple_ht_heads.empty() &&
+      !jc.tuple_build_keys.empty() &&
+      jc.tuple_build_keys.size() == jc.tuple_probe_keys.size() &&
+      jc.build_tuple_ptrs.size() == jc.tuple_ht_next.size() &&
+      jc.build_tuple_ptrs.size() == jc.tuple_ht_salt.size() &&
+      !jc.probe_may_promote_ci;
+  state_->use_resident_int64 =
+      !state_->use_resident_tuple && !jc.spilled &&
+      jc.key_mode == KeyMode::kInt64 &&
+      (jc.int_key_type == ValueType::kInt64 ||
+       jc.int_key_type == ValueType::kDate ||
+       jc.int_key_type == ValueType::kTime) &&
+      jc.build_tile.has_value() && !jc.build_tile->Empty() &&
+      !jc.build_tile->HasSelection() &&
+      jc.build_tile->ColumnCount() == state_->build_width &&
+      bcols.size() == 1 && pcols.size() == 1 &&
+      jc.hash_index.ViewDirectInt64().mode !=
+          PipelineJoinHashIndex::DirectMode::kBitset &&
+      pcols[0] < state_->probe_width &&
+      pcols[0] < spec.left_schema.ColumnCount() &&
+      bcols[0] < jc.build_tile->ColumnCount() &&
+      bcols[0] < spec.right_schema.ColumnCount() &&
+      spec.left_schema.GetColumn(pcols[0]).Type() == jc.int_key_type &&
+      spec.right_schema.GetColumn(bcols[0]).Type() == jc.int_key_type &&
+      spec.left_schema.GetColumn(pcols[0]).IsUnsigned() ==
+          spec.right_schema.GetColumn(bcols[0]).IsUnsigned() &&
+      spec.left_schema.GetColumn(pcols[0]).IsBool() ==
+          spec.right_schema.GetColumn(bcols[0]).IsBool();
+  if (state_->use_resident_tuple || state_->use_resident_int64) {
+    jc.probe_opened = true;
+  }
+  if (probe_source_ != nullptr) {
+    RETURN_IF_FAIL(probe_source_->Open(ctx));
+    probe_source_->MarkObservedStarted();
+  }
+  for (const auto& op : probe_ops_) {
+    RETURN_IF_FAIL(op->Open(ctx));
+    op->MarkObservedStarted();
+  }
+  opened_ = true;
+  return Status::kSuccess;
+}
+
+StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
+                                            TileArena& arena, TileView* out,
+                                            size_t max_rows) {
+  if (!opened_) RETURN_IF_FAIL(Open(ctx));
+  if (max_rows == 0 || probe_eof_ || state_->short_circuit_empty ||
+      !probe_source_) {
+    return false;
+  }
+  auto& jc = *state_->join_ctx;
+  const size_t limit = std::min(max_rows, kDefaultVectorSize);
+  while (true) {
+    RETURN_IF_FAIL(PollCancel(ctx, 0, 0));
+    probe_arena_.Reset();
+    TileView probe_tile;
+    ASSIGN_OR_RETURN(
+        bool, got,
+        probe_source_->NextTile(ctx, probe_arena_, &probe_tile, limit));
+    if (!got) {
+      probe_eof_ = true;
+      return false;
+    }
+    if (!probe_ops_.empty()) {
+      bool exhausted = false;
+      RETURN_IF_FAIL(ApplyOperatorChainTile(
+          ctx, probe_ops_, probe_arena_, &probe_tile, &op_scratch_, &exhausted,
+          /*materialize_selection=*/true, &probe_ops_kernel_));
+      if (exhausted) probe_eof_ = true;
+    }
+    if (probe_tile.Empty()) {
+      if (probe_eof_) return false;
+      continue;
+    }
+    if (probe_tile.HasSelection()) {
+      TileView dense;
+      RETURN_IF_FAIL(
+          probe_tile.CompactInto(probe_arena_, &dense, /*copy_strings=*/false));
+      probe_tile = std::move(dense);
+    }
+    if (probe_tile.ColumnCount() != state_->probe_width) {
+      return StatusError(Sc::kCorrupt, "DHJLookup probe width mismatch");
+    }
+    const size_t n = probe_tile.Size();
+    keep_sel_.clear();
+    refs_.clear();
+    RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+      keep_sel_.reserve(n);
+      refs_.reserve(n);
+      if (state_->use_resident_tuple && CanProbeTupleBatch(jc, probe_tile)) {
+        hashes_.resize(n);
+        has_null_.resize(n);
+        ooc::HashTupleKeys(probe_tile, jc.tuple_probe_keys, hashes_.data(),
+                           has_null_.data());
+        const auto& bl = jc.build_tuples->Layout();
+        const size_t mask = jc.tuple_ht_heads.size() - 1;
+        for (size_t r = 0; r < n; ++r) {
+          if (has_null_[r] != 0) continue;
+          const uint64_t h = hashes_[r];
+          const uint16_t salt = HashSpec::Salt16(h);
+          uint32_t entry = jc.tuple_ht_heads[HashSpec::Bucket(h, mask)];
+          while (entry != kTupleNil) {
+            if (jc.tuple_ht_salt[entry] == salt &&
+                ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[entry],
+                                       probe_tile, static_cast<uint32_t>(r),
+                                       jc.tuple_build_keys,
+                                       jc.tuple_probe_keys)) {
+              keep_sel_.push_back(static_cast<uint32_t>(r));
+              refs_.push_back(static_cast<int64_t>(entry));
+              break;
+            }
+            entry = jc.tuple_ht_next[entry];
+          }
+        }
+      } else if (state_->use_resident_int64 &&
+                 CanProbeDhjInt64Batch(
+                     jc, probe_tile.Col(ProbeCols(jc.spec)[0]),
+                     jc.build_tile->Col(BuildCols(jc.spec)[0]))) {
+        const slot_t pcol = ProbeCols(jc.spec)[0];
+        const TileColumnView& key_col = probe_tile.Col(pcol);
+        for (size_t r = 0; r < n; ++r) {
+          int64_t k = 0;
+          if (!ReadDhjInt64Key(key_col, static_cast<uint32_t>(r), &k)) {
+            continue;
+          }
+          const size_t entry = jc.hash_index.Find(
+              PipelineJoinHashIndex::HashInt64(k), k, std::string_view{});
+          if (entry != kNil) {
+            keep_sel_.push_back(static_cast<uint32_t>(r));
+            refs_.push_back(entry <= static_cast<size_t>(
+                                         std::numeric_limits<int64_t>::max())
+                                ? static_cast<int64_t>(entry)
+                                : kDhjFallbackRef);
+          }
+        }
+      } else {
+        for (size_t r = 0; r < n; ++r) {
+          keep_sel_.push_back(static_cast<uint32_t>(r));
+          refs_.push_back(kDhjFallbackRef);
+        }
+      }
+      return Status::kSuccess;
+    }));
+    if (keep_sel_.empty()) {
+      if (probe_eof_) return false;
+      continue;
+    }
+    TileView gathered;
+    RETURN_IF_FAIL(TileView::GatherInto(probe_tile, keep_sel_, arena, &gathered,
+                                        {}, /*copy_strings=*/true));
+    const uint32_t out_n = static_cast<uint32_t>(keep_sel_.size());
+    ASSIGN_OR_RETURN(
+        TileColumnWriter, ref_writer,
+        TileColumnWriter::BeginFlat(arena, ValueType::kInt64,
+                                    PhysType{.kind = PhysTypeKind::kI64}, out_n,
+                                    /*may_have_nulls=*/false));
+    std::memcpy(ref_writer.Data(), refs_.data(), out_n * sizeof(int64_t));
+    ASSIGN_OR_RETURN(TileColumnView, ref_col, ref_writer.Commit(out_n));
+    RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+      std::vector<TileColumnView> out_cols;
+      out_cols.reserve(state_->probe_width + 1);
+      for (size_t c = 0; c < state_->probe_width; ++c) {
+        out_cols.push_back(gathered.Col(c));
+      }
+      out_cols.push_back(ref_col);
+      out->Reset();
+      out->SetColumns(out_n, std::move(out_cols));
+      return Status::kSuccess;
+    }));
+    state_->rows_after_lookup.fetch_add(out_n, std::memory_order_relaxed);
+    return true;
+  }
+}
+
+void OocDhjLookupSource::RenderTree(std::ostream& out, int indent,
+                                    bool is_dump) const {
+  const std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
+  out << pad << label_ << " (DHJ domain.lookup)";
+  if (state_) {
+    out << " rows_after_lookup="
+        << state_->rows_after_lookup.load(std::memory_order_relaxed);
+  }
+  out << "\n";
+  RenderStreamTreeDirect(out, indent + 2, is_dump, probe_ops_, {}, {},
+                         probe_source_);
+  if (state_ && state_->join_ctx) {
+    RenderStreamTree(out, indent + 2, is_dump,
+                     state_->join_ctx->build_ops_explain,
+                     state_->join_ctx->build_source_weak,
+                     state_->join_ctx->build_explain_snapshot, nullptr);
+  }
+}
+
+void OocDhjLookupSource::Explain(std::ostream& out, int indent) const {
+  RenderTree(out, indent, /*is_dump=*/false);
+}
+
+void OocDhjLookupSource::DumpExplain(std::ostream& out, int indent) const {
+  RenderTree(out, indent, /*is_dump=*/true);
+}
+
+OocDhjExpandSource::OocDhjExpandSource(std::shared_ptr<OocDhjState> state,
+                                       std::shared_ptr<PipelineSource> upstream,
+                                       Schema probe_schema, Schema build_schema,
+                                       Schema lookup_schema, std::string label)
+    : state_(std::move(state)),
+      upstream_(std::move(upstream)),
+      probe_schema_(std::move(probe_schema)),
+      build_schema_(std::move(build_schema)),
+      lookup_schema_(std::move(lookup_schema)),
+      label_(std::move(label)) {
+  const size_t pw = probe_schema_.ColumnCount();
+  const size_t bw = build_schema_.ColumnCount();
+  const size_t lw = lookup_schema_.ColumnCount();
+  probe_slot_ids_.resize(pw);
+  for (size_t i = 0; i < pw; ++i) probe_slot_ids_[i] = i;
+  lookup_slot_ids_.resize(lw);
+  for (size_t i = 0; i < lw; ++i) lookup_slot_ids_[i] = pw + 1 + i;
+  fallback_reorder_slots_.reserve(pw + bw + lw);
+  for (size_t i = 0; i < pw; ++i) fallback_reorder_slots_.push_back(i);
+  for (size_t i = 0; i < bw; ++i)
+    fallback_reorder_slots_.push_back(pw + lw + i);
+  for (size_t i = 0; i < lw; ++i) fallback_reorder_slots_.push_back(pw + i);
+}
+
+OocDhjExpandSource::~OocDhjExpandSource() {
+  fallback_probe_.reset();
+  fallback_store_.reset();
+}
+
+Status OocDhjExpandSource::Open(PipelineContext* ctx) {
+  RETURN_IF_FAIL(PollCancel(ctx, 0, 0));
+  if (opened_) return Status::kSuccess;
+  if (!state_ || !upstream_) return Status::kInvalidArgument;
+  RETURN_IF_FAIL(upstream_->Open(ctx));
+  upstream_->MarkObservedStarted();
+  opened_ = true;
+  return Status::kSuccess;
+}
+
+Status OocDhjExpandSource::AppendFallbackRow(PipelineContext* ctx,
+                                             const TileView& up_tile,
+                                             uint32_t row_idx) {
+  return RunAllocSafe([&]() -> Status {
+    if (!fallback_store_) {
+      if (ctx == nullptr) {
+        return StatusError(Sc::kInvalidArgument, kErrNoCtx);
+      }
+      SpillableStore::Options opts;
+      opts.spill_store = &ctx->spill_store;
+      opts.memory_budget_bytes = ctx->OperatorBudgetBytes();
+      opts.grant = &ctx->grant;
+      fallback_store_ = std::make_unique<SpillableStore>(opts);
+    }
+    const size_t pw = state_->probe_width;
+    const size_t lw = state_->lookup_width;
+    std::vector<Value> vals;
+    vals.reserve(pw + lw);
+    for (size_t c = 0; c < pw; ++c) {
+      vals.push_back(up_tile.Col(c).ValueAtPhysical(row_idx));
+    }
+    for (size_t c = 0; c < lw; ++c) {
+      vals.push_back(up_tile.Col(pw + 1 + c).ValueAtPhysical(row_idx));
+    }
+    return fallback_store_->AppendRow(Row(std::move(vals)), {});
+  });
+}
+
+StatusOr<bool> OocDhjExpandSource::NextFallbackTile(PipelineContext* ctx,
+                                                    TileArena& arena,
+                                                    TileView* out,
+                                                    size_t max_rows) {
+  if (!fallback_probe_) return false;
+  TileView tmp;
+  ASSIGN_OR_RETURN(bool, got,
+                   fallback_probe_->NextTile(ctx, arena, &tmp, max_rows));
+  if (!got) {
+    fallback_probe_.reset();
+    return false;
+  }
+  tmp.ProjectSlotsInPlace(fallback_reorder_slots_);
+  *out = std::move(tmp);
+  state_->rows_expanded.fetch_add(out->Size(), std::memory_order_relaxed);
+  return true;
+}
+
+StatusOr<bool> OocDhjExpandSource::NextTile(PipelineContext* ctx,
+                                            TileArena& arena, TileView* out,
+                                            size_t max_rows) {
+  if (!opened_) RETURN_IF_FAIL(Open(ctx));
+  if (max_rows == 0 || state_->short_circuit_empty) return false;
+  if (draining_fallback_) {
+    return NextFallbackTile(ctx, arena, out, max_rows);
+  }
+  auto& jc = *state_->join_ctx;
+  const size_t pw = state_->probe_width;
+  const size_t bw = state_->build_width;
+  const size_t lw = state_->lookup_width;
+  const size_t cap = std::min(max_rows, kDefaultVectorSize);
+  while (true) {
+    RETURN_IF_FAIL(PollCancel(ctx, 0, 0));
+    if (!have_up_tile_) {
+      if (upstream_eof_) {
+        if (fallback_store_ != nullptr) {
+          RETURN_IF_FAIL(fallback_store_->Seal());
+          if (fallback_store_->RowCount() > 0) {
+            RETURN_IF_FAIL(fallback_store_->ResetCursor());
+            RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+              jc.output_layout = {};
+              jc.spec.left_schema = probe_schema_ + lookup_schema_;
+              auto fb_src = std::make_shared<SpillableStoreSource>(
+                  std::move(fallback_store_), "DhjFallbackInput");
+              fallback_probe_ = std::make_shared<OocAdaptiveHashProbeSource>(
+                  state_->join_ctx, std::move(fb_src),
+                  std::vector<std::shared_ptr<PipelineOperator>>{},
+                  "DhjFallbackProbe", state_->required_ready);
+              return Status::kSuccess;
+            }));
+            if (!jc.resident_guard.has_value() &&
+                state_->resident_guard.has_value()) {
+              jc.resident_guard = std::move(state_->resident_guard);
+              state_->resident_guard.reset();
+            }
+            RETURN_IF_FAIL(fallback_probe_->Open(ctx));
+            draining_fallback_ = true;
+            return NextFallbackTile(ctx, arena, out, max_rows);
+          }
+          fallback_store_.reset();
+        }
+        jc.ReleaseResidentMemory();
+        state_->resident_guard.reset();
+        return false;
+      }
+      up_arena_.Reset();
+      ASSIGN_OR_RETURN(
+          bool, got,
+          upstream_->NextTile(ctx, up_arena_, &up_tile_, kDefaultVectorSize));
+      if (!got) {
+        upstream_eof_ = true;
+        continue;
+      }
+      if (up_tile_.Empty()) continue;
+      if (up_tile_.HasSelection()) {
+        TileView dense;
+        RETURN_IF_FAIL(
+            up_tile_.CompactInto(up_arena_, &dense, /*copy_strings=*/false));
+        up_tile_ = std::move(dense);
+      }
+      if (up_tile_.ColumnCount() != pw + 1 + lw) {
+        return StatusError(Sc::kCorrupt, "DHJExpand upstream width mismatch");
+      }
+      state_->rows_before_expand.fetch_add(up_tile_.Size(),
+                                           std::memory_order_relaxed);
+      up_use_tuple_ =
+          state_->use_resident_tuple && CanProbeTupleBatch(jc, up_tile_);
+      up_use_int64_ =
+          !up_use_tuple_ && state_->use_resident_int64 &&
+          CanProbeDhjInt64Batch(jc, up_tile_.Col(ProbeCols(jc.spec)[0]),
+                                jc.build_tile->Col(BuildCols(jc.spec)[0]));
+      if (up_use_tuple_) {
+        RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+          hashes_.resize(up_tile_.Size());
+          has_null_.resize(up_tile_.Size());
+          ooc::HashTupleKeys(up_tile_, jc.tuple_probe_keys, hashes_.data(),
+                             has_null_.data());
+          return Status::kSuccess;
+        }));
+      }
+      cur_row_ = 0;
+      cur_entry_ = kNil;
+      have_up_tile_ = true;
+    }
+
+    const TileColumnView& ref_col = up_tile_.Col(pw);
+    up_sel_.clear();
+    build_sel_.clear();
+    build_ptrs_.clear();
+    RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+      up_sel_.reserve(cap);
+      if (up_use_tuple_) {
+        build_ptrs_.reserve(cap);
+        const auto& bl = jc.build_tuples->Layout();
+        while (cur_row_ < up_tile_.Size() && up_sel_.size() < cap) {
+          const int64_t ref =
+              ReadDhjRef(ref_col, static_cast<uint32_t>(cur_row_));
+          if (ref == kDhjFallbackRef) {
+            RETURN_IF_FAIL(AppendFallbackRow(ctx, up_tile_,
+                                             static_cast<uint32_t>(cur_row_)));
+            ++cur_row_;
+            cur_entry_ = kNil;
+            continue;
+          }
+          if (ref < 0 ||
+              static_cast<uint64_t>(ref) >= jc.tuple_ht_salt.size() ||
+              has_null_[cur_row_] != 0) {
+            return StatusError(Sc::kCorrupt, "DHJExpand invalid tuple ref");
+          }
+          uint32_t entry = cur_entry_ == kNil
+                               ? static_cast<uint32_t>(ref)
+                               : static_cast<uint32_t>(cur_entry_);
+          const uint16_t salt = HashSpec::Salt16(hashes_[cur_row_]);
+          while (entry != kTupleNil && up_sel_.size() < cap) {
+            if (jc.tuple_ht_salt[entry] == salt &&
+                ooc::TupleRowKeysEqual(bl, jc.build_tuple_ptrs[entry], up_tile_,
+                                       static_cast<uint32_t>(cur_row_),
+                                       jc.tuple_build_keys,
+                                       jc.tuple_probe_keys)) {
+              up_sel_.push_back(static_cast<uint32_t>(cur_row_));
+              build_ptrs_.push_back(jc.build_tuple_ptrs[entry]);
+            }
+            entry = jc.tuple_ht_next[entry];
+          }
+          if (entry == kTupleNil) {
+            ++cur_row_;
+            cur_entry_ = kNil;
+          } else {
+            cur_entry_ = entry;
+          }
+        }
+      } else if (up_use_int64_) {
+        build_sel_.reserve(cap);
+        const slot_t pcol = ProbeCols(jc.spec)[0];
+        const slot_t bcol = BuildCols(jc.spec)[0];
+        const TileColumnView& pkey_col = up_tile_.Col(pcol);
+        const TileColumnView& bkey_col = jc.build_tile->Col(bcol);
+        while (cur_row_ < up_tile_.Size() && up_sel_.size() < cap) {
+          const int64_t ref =
+              ReadDhjRef(ref_col, static_cast<uint32_t>(cur_row_));
+          if (ref == kDhjFallbackRef) {
+            RETURN_IF_FAIL(AppendFallbackRow(ctx, up_tile_,
+                                             static_cast<uint32_t>(cur_row_)));
+            ++cur_row_;
+            cur_entry_ = kNil;
+            continue;
+          }
+          if (ref < 0) {
+            return StatusError(Sc::kCorrupt, "DHJExpand invalid int64 ref");
+          }
+          int64_t pk = 0;
+          if (!ReadDhjInt64Key(pkey_col, static_cast<uint32_t>(cur_row_),
+                               &pk)) {
+            ++cur_row_;
+            cur_entry_ = kNil;
+            continue;
+          }
+          size_t entry =
+              cur_entry_ == kNil ? static_cast<size_t>(ref) : cur_entry_;
+          while (entry != kNil && up_sel_.size() < cap) {
+            const size_t brow = jc.hash_index.RowIndex(entry);
+            int64_t bk = 0;
+            if (brow < jc.build_tile->Size() &&
+                ReadDhjInt64Key(bkey_col, static_cast<uint32_t>(brow), &bk) &&
+                bk == pk) {
+              up_sel_.push_back(static_cast<uint32_t>(cur_row_));
+              build_sel_.push_back(static_cast<uint32_t>(brow));
+            }
+            entry = jc.hash_index.ChainNext(entry);
+          }
+          if (entry == kNil) {
+            ++cur_row_;
+            cur_entry_ = kNil;
+          } else {
+            cur_entry_ = entry;
+          }
+        }
+      } else {
+        while (cur_row_ < up_tile_.Size()) {
+          RETURN_IF_FAIL(AppendFallbackRow(ctx, up_tile_,
+                                           static_cast<uint32_t>(cur_row_)));
+          ++cur_row_;
+        }
+      }
+      return Status::kSuccess;
+    }));
+    if (cur_row_ >= up_tile_.Size()) {
+      have_up_tile_ = false;
+    }
+    if (up_sel_.empty()) continue;
+
+    TileView p_out;
+    TileView l_out;
+    TileView b_out;
+    if (pw > 0) {
+      RETURN_IF_FAIL(TileView::GatherInto(up_tile_, up_sel_, arena, &p_out,
+                                          probe_slot_ids_,
+                                          /*copy_strings=*/true));
+    }
+    if (lw > 0) {
+      RETURN_IF_FAIL(TileView::GatherInto(up_tile_, up_sel_, arena, &l_out,
+                                          lookup_slot_ids_,
+                                          /*copy_strings=*/true));
+    }
+    if (bw > 0) {
+      if (up_use_tuple_) {
+        RETURN_IF_FAIL(jc.build_tuples->GatherRowsToTile(
+            build_ptrs_, arena, &b_out, {}, /*copy_strings=*/true));
+      } else {
+        RETURN_IF_FAIL(TileView::GatherInto(*jc.build_tile, build_sel_, arena,
+                                            &b_out, {}, /*copy_strings=*/true));
+      }
+    }
+    RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+      std::vector<TileColumnView> out_cols;
+      out_cols.reserve(pw + bw + lw);
+      for (size_t c = 0; c < pw; ++c) out_cols.push_back(p_out.Col(c));
+      for (size_t c = 0; c < bw; ++c) out_cols.push_back(b_out.Col(c));
+      for (size_t c = 0; c < lw; ++c) out_cols.push_back(l_out.Col(c));
+      out->Reset();
+      out->SetColumns(static_cast<uint32_t>(up_sel_.size()),
+                      std::move(out_cols));
+      return Status::kSuccess;
+    }));
+    state_->rows_expanded.fetch_add(out->Size(), std::memory_order_relaxed);
+    return true;
+  }
+}
+
+void OocDhjExpandSource::RenderTree(std::ostream& out, int indent,
+                                    bool is_dump) const {
+  const std::string pad(static_cast<size_t>(std::max(0, indent)), ' ');
+  out << pad << label_ << " (DHJ) domain.expand";
+  if (state_) {
+    out << " rows_before_expand="
+        << state_->rows_before_expand.load(std::memory_order_relaxed)
+        << " rows_expanded="
+        << state_->rows_expanded.load(std::memory_order_relaxed);
+  }
+  out << "\n";
+  if (upstream_) {
+    if (is_dump) {
+      upstream_->DumpExplain(out, indent + 2);
+    } else {
+      upstream_->Explain(out, indent + 2);
+    }
+  }
+}
+
+void OocDhjExpandSource::Explain(std::ostream& out, int indent) const {
+  RenderTree(out, indent, /*is_dump=*/false);
+}
+
+void OocDhjExpandSource::DumpExplain(std::ostream& out, int indent) const {
+  RenderTree(out, indent, /*is_dump=*/true);
+}
+
 }  // namespace tinylamb

@@ -4424,13 +4424,70 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                    left_schema = input_schema(),
                    probe_left = std::move(probe_left), rtbl, ridx,
                    probe_right = std::move(probe_right), seek, second_range_col,
-                   lookup_residual = ins.predicate,
-                   explain = MakeWrappedExplain(std::move(header),
-                                                std::move(explain_lsrc),
-                                                std::move(explain_lops))](
-                      SrcPtr lsrc, OpVec lops, Expression residual) {
-                    return make_shared<LazyAdaptedPipelineSource>(
-                        [=](PipelineContext* pctx) -> StatusOr<Executor> {
+                   lookup_residual = ins.predicate, header = std::move(header),
+                   explain_lsrc = std::move(explain_lsrc),
+                   explain_lops = std::move(explain_lops)](
+                      SrcPtr lsrc, OpVec lops, Expression residual) -> SrcPtr {
+                    shared_ptr<OocDhjState> dhj_state;
+                    Schema eff_left_schema = left_schema;
+                    Schema dhj_probe_schema;
+                    Schema dhj_build_schema;
+                    if (lops.empty() && kind == JK::kInner &&
+                        !lookup_residual && !residual) {
+                      if (auto* inner_probe =
+                              dynamic_cast<OocAdaptiveHashProbeSource*>(
+                                  lsrc.get());
+                          inner_probe != nullptr &&
+                          inner_probe->State() != nullptr &&
+                          !inner_probe->HasIdEmission() &&
+                          inner_probe->ProbeSourcePtr() != nullptr) {
+                        const auto& jc = *inner_probe->State();
+                        const auto& jspec = jc.spec;
+                        const size_t pw = jspec.left_schema.ColumnCount();
+                        const bool keys_in_probe =
+                            std::ranges::all_of(
+                                probe_left, [&](slot_t c) { return c < pw; }) &&
+                            std::ranges::all_of(
+                                lkeys, [&](slot_t c) { return c < pw; }) &&
+                            (!second_range_col.has_value() ||
+                             *second_range_col < pw);
+                        if (!jc.finalized && !jspec.build_left &&
+                            jspec.kind == JK::kInner && !jc.any_null_safe &&
+                            !jspec.residual_predicate && !jc.tuple_residual &&
+                            !jspec.repeat.has_value() &&
+                            !jspec.semi_reduction &&
+                            !jspec.surrogate_dim_spec.has_value() &&
+                            jc.output_layout.slots.empty() && keys_in_probe &&
+                            left_schema.ColumnCount() ==
+                                pw + jspec.right_schema.ColumnCount()) {
+                          dhj_probe_schema = jspec.left_schema;
+                          dhj_build_schema = jspec.right_schema;
+                          dhj_state = make_shared<OocDhjState>(
+                              inner_probe->MutableState(),
+                              inner_probe->RequiredReady(), pw,
+                              dhj_build_schema.ColumnCount(),
+                              rtbl->GetSchema().ColumnCount());
+                          lsrc = make_shared<OocDhjLookupSource>(
+                              dhj_state, inner_probe->ProbeSourcePtr(),
+                              inner_probe->ProbeOps());
+                          eff_left_schema =
+                              dhj_probe_schema +
+                              Schema("__dhj", {Column(kDhjRefColName,
+                                                      ValueType::kInt64)});
+                        }
+                      }
+                    }
+                    auto explain =
+                        dhj_state != nullptr
+                            ? MakeWrappedExplain(header, lsrc, lops)
+                            : MakeWrappedExplain(header, explain_lsrc,
+                                                 explain_lops);
+                    SrcPtr lookup_src = make_shared<LazyAdaptedPipelineSource>(
+                        [lkeys, rkeys, kind, key_null_safe, eff_left_schema,
+                         probe_left, rtbl, ridx, probe_right, seek,
+                         second_range_col, lookup_residual, lsrc, lops,
+                         residual](
+                            PipelineContext* pctx) -> StatusOr<Executor> {
                           auto guard = pctx->txn->txn_.AcquireIndexReadGuard(
                               ridx->Root());
                           if (!guard.HoldsLock() ||
@@ -4439,7 +4496,7 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                             guard = {};
                             auto join_ctx = make_shared<OocHashJoinContext>(
                                 BuildRightTableHashSpec(
-                                    lkeys, rkeys, left_schema,
+                                    lkeys, rkeys, eff_left_schema,
                                     rtbl->GetSchema(), kind, key_null_safe,
                                     residual));
                             auto build_sink = make_shared<OocHashBuildSink>(
@@ -4477,10 +4534,18 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
                               seek.range_position, seek.range_operation,
                               second_range_col, seek.second_range_operation,
                               std::move(guard), kind, lookup_residual,
-                              lookup_residual ? left_schema + rtbl->GetSchema()
-                                              : Schema()));
+                              lookup_residual
+                                  ? eff_left_schema + rtbl->GetSchema()
+                                  : Schema()));
                         },
                         "LookupJoin", explain);
+                    if (dhj_state != nullptr) {
+                      return make_shared<OocDhjExpandSource>(
+                          std::move(dhj_state), std::move(lookup_src),
+                          std::move(dhj_probe_schema),
+                          std::move(dhj_build_schema), rtbl->GetSchema());
+                    }
+                    return lookup_src;
                   },
                   std::move(lsrc), std::move(lops), fallback_residual),
               ins.schema);

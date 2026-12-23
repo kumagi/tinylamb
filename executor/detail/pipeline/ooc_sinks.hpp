@@ -1534,6 +1534,10 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   [[nodiscard]] const PipelineSource* ProbeInput() const {
     return probe_source_.get();
   }
+  [[nodiscard]] std::shared_ptr<PipelineSource> ProbeSourcePtr()
+      const noexcept {
+    return probe_source_;
+  }
   [[nodiscard]] const std::vector<std::shared_ptr<PipelineOperator>>& ProbeOps()
       const noexcept {
     return probe_ops_;
@@ -1671,6 +1675,123 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   std::unique_ptr<HybridGraceProbeState> hybrid_state_;
   std::vector<std::unique_ptr<ParallelProbeWorkerState>> parallel_workers_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
+};
+
+// Phase 5 (5-2a): Diamond Hardened Joins (DHJ).
+// Splits an equi-inner hash join (probe ⋈ build) around a downstream inner
+// LookupJoin (probe ⋈ lookup): OocDhjLookupSource probes the resident build
+// index to drop non-matching probe rows and emits a single match-chain head
+// reference (__dhj_ref) before LookupJoin runs, and OocDhjExpandSource replays
+// the full match chain after LookupJoin to emit [probe, build, lookup].
+// Non-resident / spilled / non-tuple / non-int64 rows pass kDhjFallbackRef
+// (-1) and are joined through OocAdaptiveHashProbeSource at EOF.
+inline constexpr int64_t kDhjFallbackRef = -1;
+inline constexpr const char* kDhjRefColName = "__dhj_ref";
+
+struct OocDhjState {
+  OocDhjState(std::shared_ptr<OocHashJoinContext> ctx_in,
+              std::optional<LambValue> ready_in, size_t probe_w, size_t build_w,
+              size_t lookup_w);
+  OocDhjState(const OocDhjState&) = delete;
+  OocDhjState& operator=(const OocDhjState&) = delete;
+  ~OocDhjState();
+
+  [[nodiscard]] bool Published() const noexcept;
+
+  std::shared_ptr<OocHashJoinContext> join_ctx;
+  std::optional<LambValue> required_ready;
+  std::optional<QueryMemoryGrant::ActiveConsumerGuard> resident_guard;
+  size_t probe_width{0};
+  size_t build_width{0};
+  size_t lookup_width{0};
+  bool short_circuit_empty{false};
+  bool use_resident_tuple{false};
+  bool use_resident_int64{false};
+  std::atomic<uint64_t> rows_after_lookup{0};
+  std::atomic<uint64_t> rows_before_expand{0};
+  std::atomic<uint64_t> rows_expanded{0};
+};
+
+class OocDhjLookupSource final : public PipelineSource {
+ public:
+  OocDhjLookupSource(std::shared_ptr<OocDhjState> state,
+                     std::shared_ptr<PipelineSource> probe_source,
+                     std::vector<std::shared_ptr<PipelineOperator>> probe_ops,
+                     std::string label = "DhjLookup");
+
+  Status Open(PipelineContext* ctx) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
+  [[nodiscard]] std::string Describe() const override { return label_; }
+  void Explain(std::ostream& out, int indent) const override;
+  void DumpExplain(std::ostream& out, int indent) const override;
+
+ private:
+  void RenderTree(std::ostream& out, int indent, bool is_dump) const;
+
+  std::shared_ptr<OocDhjState> state_;
+  std::shared_ptr<PipelineSource> probe_source_;
+  std::vector<std::shared_ptr<PipelineOperator>> probe_ops_;
+  std::optional<JitBatchKernel> probe_ops_kernel_;
+  std::string label_;
+  bool opened_{false};
+  bool probe_eof_{false};
+  TileArena probe_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView op_scratch_;
+  std::vector<uint64_t> hashes_;
+  std::vector<uint8_t> has_null_;
+  std::vector<uint32_t> keep_sel_;
+  std::vector<int64_t> refs_;
+};
+
+class OocDhjExpandSource final : public PipelineSource {
+ public:
+  OocDhjExpandSource(std::shared_ptr<OocDhjState> state,
+                     std::shared_ptr<PipelineSource> upstream,
+                     Schema probe_schema, Schema build_schema,
+                     Schema lookup_schema, std::string label = "DhjExpand");
+  ~OocDhjExpandSource() override;
+
+  Status Open(PipelineContext* ctx) override;
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override;
+  [[nodiscard]] std::string Describe() const override { return label_; }
+  void Explain(std::ostream& out, int indent) const override;
+  void DumpExplain(std::ostream& out, int indent) const override;
+
+ private:
+  void RenderTree(std::ostream& out, int indent, bool is_dump) const;
+  Status AppendFallbackRow(PipelineContext* ctx, const TileView& up_tile,
+                           uint32_t row_idx);
+  StatusOr<bool> NextFallbackTile(PipelineContext* ctx, TileArena& arena,
+                                  TileView* out, size_t max_rows);
+
+  std::shared_ptr<OocDhjState> state_;
+  std::shared_ptr<PipelineSource> upstream_;
+  Schema probe_schema_;
+  Schema build_schema_;
+  Schema lookup_schema_;
+  std::string label_;
+  std::vector<size_t> probe_slot_ids_;
+  std::vector<size_t> lookup_slot_ids_;
+  std::vector<size_t> fallback_reorder_slots_;
+  bool opened_{false};
+  bool upstream_eof_{false};
+  bool have_up_tile_{false};
+  bool up_use_tuple_{false};
+  bool up_use_int64_{false};
+  bool draining_fallback_{false};
+  TileArena up_arena_{nullptr, TileArenaBilling::kExternallyAccounted};
+  TileView up_tile_;
+  size_t cur_row_{0};
+  size_t cur_entry_{PipelineJoinHashIndex::kNil};
+  std::vector<uint64_t> hashes_;
+  std::vector<uint8_t> has_null_;
+  std::vector<uint32_t> up_sel_;
+  std::vector<uint32_t> build_sel_;
+  std::vector<const uint8_t*> build_ptrs_;
+  std::unique_ptr<SpillableStore> fallback_store_;
+  std::shared_ptr<OocAdaptiveHashProbeSource> fallback_probe_;
 };
 
 class OocWindowSink final : public PipelineSink {
