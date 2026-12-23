@@ -1006,9 +1006,8 @@ TEST_F(OptimizerTest, JoinChainMatchesGoldenResultUnderRuleSubsets) {
     EXPECT_LT(golden_rows[i - 1][0], golden_rows[i][0]);
   }
 
-  const std::array<std::string, 4> order_rules = {
-      "join_commutativity", "join_enumeration", "join_associativity_left",
-      "join_associativity_right"};
+  const std::array<std::string, 2> order_rules = {"join_commutativity",
+                                                  "join_enumeration"};
   const std::array<std::string, 5> physical_rules = {
       "index_scan", "full_scan", "hash_join", "index_join", "nested_loop_join"};
 

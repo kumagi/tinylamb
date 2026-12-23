@@ -1804,6 +1804,26 @@ size_t OuterJoinReduceRec(const Memo& m,
   return rw;
 }
 
+size_t NormalizeRightOuterJoinRec(  // NOLINT(misc-no-recursion)
+    NodePtr& node) {
+  if (!node || node->expr.operation == LO::kEmpty) {
+    return 0;
+  }
+  size_t rw = 0;
+  for (auto& kid : node->kids) {
+    rw += NormalizeRightOuterJoinRec(kid);
+  }
+  if (node->expr.operation == LO::kOuterJoin && node->kids.size() == 2 &&
+      node->expr.join_type == 1) {
+    std::swap(node->kids[0], node->kids[1]);
+    node->expr.join_type = 0;
+    node->is_base_group = false;
+    node->tag_hint = "right_to_left_outer:";
+    ++rw;
+  }
+  return rw;
+}
+
 // ============================================================================
 // Pass 4: outer_to_anti (2 rules)
 // ============================================================================
@@ -2601,6 +2621,77 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
     setop->is_base_group = false;
     PropagateFlags(*setop, bl, node->sample_barrier);
     node = std::move(setop);
+    return true;
+  }
+
+  // push_filter_through_cross_join: push single-side conjuncts below the join
+  // and promote spanning conjuncts onto an inner kJoin (#717).
+  if (cop == LO::kCrossJoin && child.kids.size() == 2 &&
+      !rd::HasPred(child.expr)) {
+    if (!rd::SafePlannerExpression(m, pred)) {
+      return false;
+    }
+    const StrSet lset = rd::RelSet(child.kids[0]->relations);
+    const StrSet rset = rd::RelSet(child.kids[1]->relations);
+    if (lset.empty() || rset.empty()) {
+      return false;
+    }
+    std::vector<Expr> lpush, rpush, jpred, rem;
+    for (const Expr& c : SplitConjuncts(pred)) {
+      if (!c) {
+        continue;
+      }
+      bool in_l = false;
+      bool in_r = false;
+      bool unknown = false;
+      for (const Col& col : c->TouchedColumns()) {
+        const bool hl = !col.schema.empty() && lset.contains(col.schema);
+        const bool hr = !col.schema.empty() && rset.contains(col.schema);
+        if (hl == hr) {
+          unknown = true;
+          break;
+        }
+        in_l |= hl;
+        in_r |= hr;
+      }
+      if (unknown || (!in_l && !in_r)) {
+        rem.push_back(c);
+      } else if (in_l && !in_r) {
+        lpush.push_back(c);
+      } else if (in_r && !in_l) {
+        rpush.push_back(c);
+      } else {
+        jpred.push_back(c);
+      }
+    }
+    if (lpush.empty() && rpush.empty() && jpred.empty()) {
+      return false;
+    }
+    if (!lpush.empty()) {
+      child.kids[0] =
+          MakeSelNode(std::move(child.kids[0]), CombineConjuncts(lpush),
+                      "cross-join-filter:", bl);
+    }
+    if (!rpush.empty()) {
+      child.kids[1] =
+          MakeSelNode(std::move(child.kids[1]), CombineConjuncts(rpush),
+                      "cross-join-filter:", bl);
+    }
+    if (!jpred.empty()) {
+      child.expr.operation = LO::kJoin;
+      child.expr.join_type = 0;
+      child.expr.predicate = CombineConjuncts(jpred);
+    }
+    child.is_base_group = false;
+    child.tag_hint = "cross-join-filtered:";
+    if (rem.empty()) {
+      const bool sb = node->sample_barrier;
+      node = std::move(node->kids[0]);
+      PropagateFlags(*node, bl, sb);
+    } else {
+      node->expr.predicate = CombineConjuncts(rem);
+      node->is_base_group = false;
+    }
     return true;
   }
 
@@ -7118,6 +7209,7 @@ const std::vector<std::string>& DefaultLogicalRboPassNames() {
       "apply_decorrelate",
       "simplify_selections_and_joins",
       "outer_join_reduce_tree",
+      "normalize_right_outer_join",
       "outer_to_anti",
       "push_filter_through_ops",
       "push_filter_to_scan",
@@ -7157,6 +7249,9 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
       });
   add("outer_join_reduce_tree", [](LogicalTree& t) -> StatusOr<size_t> {
     return OuterJoinReduceRec(ContextMemo(t), t.root);
+  });
+  add("normalize_right_outer_join", [](LogicalTree& t) -> StatusOr<size_t> {
+    return NormalizeRightOuterJoinRec(t.root);
   });
   add("outer_to_anti", [](LogicalTree& t) -> StatusOr<size_t> {
     const Memo& m = ContextMemo(t);

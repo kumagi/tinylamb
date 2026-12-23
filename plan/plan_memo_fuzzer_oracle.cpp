@@ -147,8 +147,8 @@ std::string CheckOracle(Builder&& build, size_t n_rels,
     return "determinism failed for " + where;
   }
   cascades::RuleSet reduced = defs;
-  reduced.Remove("join_associativity_left");
-  reduced.Remove("join_associativity_right");
+  reduced.Remove("or_to_union");
+  reduced.Remove("in_list_to_semi_join");
   const ExploreStats r = RunExplore(build, reduced, cap, strict_mono);
   if (strict_mono) {
     if (!r.err.empty()) {

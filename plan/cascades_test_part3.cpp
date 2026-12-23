@@ -999,6 +999,10 @@ TEST(CascadesTest, SemiJoinInnerJoinReorder) {
 TEST(CascadesTest, SemiJoinCommutativity) {
   Memo memo;
   (void)memo.Build({"r", "s", "t"});
+  memo.SetTableSchemas({{"r", Schema("r", {Column("s_id", ValueType::kInt64),
+                                           Column("t_id", ValueType::kInt64)})},
+                        {"s", Schema("s", {Column("id", ValueType::kInt64)})},
+                        {"t", Schema("t", {Column("id", ValueType::kInt64)})}});
   const GroupId r = memo.EnsureGroup({"r"});
   const GroupId s = memo.EnsureGroup({"s"});
   const GroupId t = memo.EnsureGroup({"t"});
@@ -1168,7 +1172,10 @@ TEST(CascadesTest, NonRejectingRightFilterKeepsEveryOuterKind) {
                 ConstantValueExp(Value(int64_t{0})))});
     const normalize::NormalizedMemoRoot norm = RunRbo(memo, selection);
     EXPECT_FALSE(RboPassFired(norm, "outer_join_reduce_tree"));
-    EXPECT_EQ(norm.root, selection);
+    EXPECT_EQ(RboPassFired(norm, "normalize_right_outer_join"), kind == 1);
+    if (kind != 1) {
+      EXPECT_EQ(norm.root, selection);
+    }
     bool found_inner = false;
     bool kept_outer_kind = false;
     for (const LogicalExpression& expression :
@@ -1184,8 +1191,14 @@ TEST(CascadesTest, NonRejectingRightFilterKeepsEveryOuterKind) {
       for (const LogicalExpression& child :
            memo.Get(expression.children[0]).expressions) {
         found_inner = found_inner || child.operation == LogicalOperator::kJoin;
-        if (child.operation == LogicalOperator::kOuterJoin &&
-            child.join_type == kind) {
+        const bool expected_match =
+            kind == 1
+                ? (child.operation == LogicalOperator::kOuterJoin &&
+                   child.join_type == 0 && child.children.size() == 2 &&
+                   child.children[0] == right && child.children[1] == left)
+                : (child.operation == LogicalOperator::kOuterJoin &&
+                   child.join_type == kind);
+        if (expected_match) {
           kept_outer_kind = true;
         }
       }

@@ -298,21 +298,13 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
   const std::set<std::string> kPendingWaveDUnionAgg = {
       "aggregate_union_transpose",
   };
-  // join_enumeration claims untagged n >= 3 inner and mixed outer/semi/anti
-  // join blocks in the default stack (after CD-C mixed-join enumeration); these
-  // 5 single-step join-reordering rules only fire when join_enumeration is
-  // removed and are scheduled for removal in Phase 3 (3-C rule consolidation).
-  const std::set<std::string> kShadowedByJoinEnumeration = {
-      "join_associativity_left",  "join_associativity_right",
-      "outer_join_associativity", "semi_join_inner_join_reorder",
-      "semi_join_commutativity",
-  };
+  const std::set<std::string> kShadowedByJoinEnumeration = {};
   ASSERT_EQ(kPendingWaveDSingleMemo.size(), 2U);
   ASSERT_EQ(kPendingWaveDUnionAgg.size(), 1U);
-  ASSERT_EQ(kShadowedByJoinEnumeration.size(), 5U);
+  ASSERT_EQ(kShadowedByJoinEnumeration.size(), 0U);
 
   const auto cbo_names = cascades::RuleSet::Default().Names();
-  ASSERT_EQ(cbo_names.size(), 22U);
+  ASSERT_EQ(cbo_names.size(), 15U);
   std::vector<std::string> missing_cbo;
   for (const std::string& name : cbo_names) {
     if (kPendingWaveDSingleMemo.contains(name) ||
@@ -339,7 +331,7 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
   ASSERT_EQ(kShadowedStage1b.size(), 4U);
 
   const auto& rbo_names = normalize::DefaultLogicalRboPassNames();
-  ASSERT_EQ(rbo_names.size(), 16U);
+  ASSERT_EQ(rbo_names.size(), 17U);
   std::vector<std::string> missing_rbo;
   for (const std::string& name : rbo_names) {
     if (kShadowedStage1b.contains(name)) {

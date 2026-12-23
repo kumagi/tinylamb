@@ -3704,9 +3704,7 @@ TEST_F(OptimizerTest,
   ASSERT_SUCCESS(dq.Rewrite(ctx));
   ASSIGN_OR_ASSERT_FAIL(Plan, dplan, Optimizer::Optimize(dq, ctx));
   const std::string& applied = dplan->ExplainInfo().applied_rules;
-  EXPECT_TRUE(applied.find("join_enumeration") != std::string::npos ||
-              applied.find("semi_join_inner_join_reorder") != std::string::npos)
-      << applied;
+  EXPECT_NE(applied.find("join_enumeration"), std::string::npos) << applied;
   EXPECT_EQ(collect_first(dplan).size(), 20U);
   ASSERT_SUCCESS(ctx.Abort());
 }

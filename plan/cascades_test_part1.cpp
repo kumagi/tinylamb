@@ -521,8 +521,6 @@ TEST(CascadesTest, RuleCanBeRemovedWithoutOptimizerChanges) {
   const GroupId root = memo.Build({"a", "b", "c"});
   RuleSet rules = RuleSet::Default();
   ASSERT_TRUE(rules.Remove("join_enumeration"));
-  ASSERT_TRUE(rules.Remove("join_associativity_left"));
-  ASSERT_TRUE(rules.Remove("join_associativity_right"));
   EXPECT_TRUE(rules.Contains("join_commutativity"));
   SearchEngine search(std::move(memo), rules);
 
@@ -936,25 +934,6 @@ TEST(CascadesTest, ExploreRequeuesGroupTouchedAfterItWasPopped) {
   EXPECT_GE(search.GetMemo().ExpressionCount(root), 2U);
 }
 
-TEST(CascadesTest, AssociativityRulesEnumerateJoinOrdersWithoutEnumeration) {
-  // Arrange: with join_enumeration removed, commutativity plus the two
-  // associativity rotations must still derive every ordered bipartition of a
-  // three-way join.
-  Memo memo;
-  const GroupId root = memo.Build({"a", "b", "c"});
-  RuleSet rules = RuleSet::Default();
-  ASSERT_TRUE(rules.Remove("join_enumeration"));
-  SearchEngine search(std::move(memo), rules);
-
-  // Act
-  search.ExploreForTest(root);
-
-  // Assert: all six ordered splits ({a}|{b,c}, {b,c}|{a}, {a,b}|{c},
-  // {c}|{a,b}, {a,c}|{b}, {b}|{a,c}) appear in the root group; the mirrored
-  // rotation is derivable from commutativity + the left rotation alone.
-  EXPECT_GE(search.GetMemo().ExpressionCount(root), 6U);
-}
-
 TEST(CascadesTest, MemoBuildAttachesConjunctsToScansAndJoinConditions) {
   // Arrange: one single-relation conjunct and one spanning conjunct.
   Memo memo;
@@ -1272,8 +1251,6 @@ TEST(CascadesTest, JoinEnumerationPrunesDisconnectedBipartitions) {
   Memo exhaustive;
   const GroupId exhaustive_root = exhaustive.Build({"a", "b", "c"});
   RuleSet rules = RuleSet::Default();
-  ASSERT_TRUE(rules.Remove("join_associativity_left"));
-  ASSERT_TRUE(rules.Remove("join_associativity_right"));
   SearchEngine pruned_search(std::move(pruned), rules);
   SearchEngine exhaustive_search(std::move(exhaustive), rules);
 
@@ -1315,8 +1292,6 @@ TEST(CascadesTest, JoinEnumerationKeepsChainSplitsConnected) {
   Memo memo;
   const GroupId root = memo.Build(relations, conjuncts);
   RuleSet rules = RuleSet::Default();
-  ASSERT_TRUE(rules.Remove("join_associativity_left"));
-  ASSERT_TRUE(rules.Remove("join_associativity_right"));
   SearchEngine search(std::move(memo), rules);
 
   search.ExploreForTest(root);
@@ -1389,16 +1364,15 @@ TEST(CascadesTest, BushyBipartitionsAppearWithAndWithoutEnumeration) {
   enumerated_search.ExploreForTest(enumerated_root);
   EXPECT_TRUE(saw_bushy_split(enumerated_search.GetMemo(), enumerated_root));
 
-  // Act + Assert: with enumeration removed, commutativity plus the two
-  // associativity rotations must still reach a bushy topology (the right
-  // rotation turns a JOIN (b JOIN (c JOIN d)) into (a JOIN b) JOIN (c JOIN d)).
+  // With join_enumeration removed (and join_associativity_{left,right}
+  // retired), only join_commutativity remains, so no bushy split is emitted.
   Memo rotated;
   const GroupId rotated_root = rotated.Build(relations, conjuncts);
   RuleSet rules = RuleSet::Default();
   ASSERT_TRUE(rules.Remove("join_enumeration"));
   SearchEngine rotated_search(std::move(rotated), rules);
   rotated_search.ExploreForTest(rotated_root);
-  EXPECT_TRUE(saw_bushy_split(rotated_search.GetMemo(), rotated_root));
+  EXPECT_FALSE(saw_bushy_split(rotated_search.GetMemo(), rotated_root));
 }
 
 TEST(CascadesTest, ExploreConvergesOnWideJoinGraphsWithoutPassCap) {
@@ -2232,41 +2206,56 @@ TEST(CascadesTest, EliminateTrueSelectionCopiesChildScan) {
 
 TEST(CascadesTest, DefaultRulesIncludePredicateAndProjectionTransforms) {
   const RuleSet& rules = RuleSet::Default();
-  for (const char* cbo : {"join_enumeration",
-                          "join_commutativity",
-                          "join_associativity_left",
-                          "join_associativity_right",
-                          "outer_join_associativity",
-                          "right_to_left_outer_join",
-                          "full_outer_join_decomposition",
-                          "semi_join_inner_join_reorder",
-                          "semi_join_commutativity",
-                          "unique_semi_to_inner",
-                          "in_list_to_semi_join",
-                          "or_to_union",
-                          "push_projection_through_join",
-                          "distinct_and_group_by_interchange",
-                          "eager_distinct_below_join",
-                          "eager_aggregation_over_join",
-                          "inner_join_to_semijoin_idempotent_aggs",
-                          "aggregate_union_transpose",
-                          "union_to_union_all_plus_distinct",
-                          "setop_to_existence_join",
-                          "self_join_agg_to_window"}) {
+  const std::array<const char*, 15> expected_cbo = {
+      "join_enumeration",
+      "join_commutativity",
+      "full_outer_join_decomposition",
+      "unique_semi_to_inner",
+      "in_list_to_semi_join",
+      "or_to_union",
+      "push_projection_through_join",
+      "eager_distinct_below_join",
+      "eager_aggregation_over_join",
+      "inner_join_to_semijoin_idempotent_aggs",
+      "aggregate_union_transpose",
+      "union_to_union_all_plus_distinct",
+      "setop_to_existence_join",
+      "self_join_agg_to_window",
+      "cte_inline_consumer"};
+  EXPECT_EQ(rules.Names().size(), expected_cbo.size());
+  for (const char* cbo : expected_cbo) {
     EXPECT_TRUE(rules.Contains(cbo)) << cbo;
   }
-  for (const char* moved_or_removed :
-       {"split_selection_over_join", "push_selection_through_join",
-        "sort_merge_of_compatible_orders", "eliminate_double_sort",
-        "merge_projections", "push_selection_through_projection",
-        "push_limit_through_projection", "push_selection_through_aggregation",
-        "infer_join_predicates", "merge_limits", "eliminate_true_selection",
-        "join_to_cross_if_no_predicate", "eliminate_false_selection",
-        "push_semi_join_through_inner_join", "push_limit_through_left_join",
-        "merge_adjacent_windows", "push_not_through_expression"}) {
+  for (const char* moved_or_removed : {"join_associativity_left",
+                                       "join_associativity_right",
+                                       "outer_join_associativity",
+                                       "right_to_left_outer_join",
+                                       "semi_join_inner_join_reorder",
+                                       "semi_join_commutativity",
+                                       "distinct_and_group_by_interchange",
+                                       "split_selection_over_join",
+                                       "push_selection_through_join",
+                                       "sort_merge_of_compatible_orders",
+                                       "eliminate_double_sort",
+                                       "merge_projections",
+                                       "push_selection_through_projection",
+                                       "push_limit_through_projection",
+                                       "push_selection_through_aggregation",
+                                       "infer_join_predicates",
+                                       "merge_limits",
+                                       "eliminate_true_selection",
+                                       "join_to_cross_if_no_predicate",
+                                       "eliminate_false_selection",
+                                       "push_semi_join_through_inner_join",
+                                       "push_limit_through_left_join",
+                                       "merge_adjacent_windows",
+                                       "push_not_through_expression"}) {
     EXPECT_FALSE(rules.Contains(moved_or_removed)) << moved_or_removed;
   }
-  EXPECT_EQ(normalize::DefaultLogicalRboPassNames().size(), 16U);
+  const auto& rbo_names = normalize::DefaultLogicalRboPassNames();
+  EXPECT_EQ(rbo_names.size(), 17U);
+  EXPECT_NE(std::ranges::find(rbo_names, "normalize_right_outer_join"),
+            rbo_names.end());
 }
 
 TEST(CascadesTest, FalseSelectionAddsEmptyLogicalAlternative) {

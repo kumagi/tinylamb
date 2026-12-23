@@ -212,9 +212,8 @@ bool ContainsTag(const Expr& e, TT tag, bool stop_q) {
 cascades::RuleSet BuildSampleSafeRuleSet(const cascades::RuleSet& base) {
   cascades::RuleSet safe = base;
   for (const std::string_view name :
-       {"join_enumeration", "join_associativity_left",
-        "join_associativity_right", "or_to_union",
-        "full_outer_join_decomposition", "self_join_agg_to_window"}) {
+       {"join_enumeration", "or_to_union", "full_outer_join_decomposition",
+        "self_join_agg_to_window"}) {
     safe.Remove(name);
   }
   return safe;

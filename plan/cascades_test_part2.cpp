@@ -334,66 +334,6 @@ TEST(CascadesTest, SetopEmptySimplificationCollapsesEmptyLeftExcept) {
   EXPECT_TRUE(found_empty);
 }
 
-TEST(CascadesTest, DistinctAndGroupByInterchangeBothDirections) {
-  // Direction 1: Distinct(Projection(X)) -> Aggregation(X, GROUP BY col)
-  {
-    Memo memo;
-    const GroupId scan = memo.Build({"t1"});
-    const GroupId proj_group = memo.EnsureDerivedGroup({"t1"}, "distinct_proj");
-    memo.AddExpression(
-        proj_group, LogicalExpression{.operation = LogicalOperator::kProjection,
-                                      .children = {scan},
-                                      .target_list = {NamedExpression(
-                                          "id", ColumnValueExp("id"))}});
-
-    const GroupId dist_group =
-        memo.EnsureDerivedGroup({"t1"}, "distinct_over_proj");
-    memo.AddExpression(
-        dist_group, LogicalExpression{.operation = LogicalOperator::kDistinct,
-                                      .children = {proj_group}});
-
-    SearchEngine search(std::move(memo), RuleSet::Default());
-    search.ExploreForTest(dist_group);
-
-    const auto& exprs = search.GetMemo().Get(dist_group).expressions;
-    bool found_agg = false;
-    for (const auto& expr : exprs) {
-      if (expr.operation == LogicalOperator::kAggregation &&
-          !expr.grouping_sets.empty()) {
-        found_agg = true;
-        break;
-      }
-    }
-    EXPECT_TRUE(found_agg);
-  }
-
-  // Direction 2: Aggregation(X, GROUP BY col) -> Distinct(Projection(X))
-  {
-    Memo memo;
-    const GroupId scan = memo.Build({"t2"});
-    const GroupId agg_group = memo.EnsureDerivedGroup({"t2"}, "agg_no_func");
-    memo.AddExpression(
-        agg_group, LogicalExpression{.operation = LogicalOperator::kAggregation,
-                                     .children = {scan},
-                                     .target_list = {NamedExpression(
-                                         "v", ColumnValueExp("v"))},
-                                     .grouping_sets = {ColumnValueExp("v")}});
-
-    SearchEngine search(std::move(memo), RuleSet::Default());
-    search.ExploreForTest(agg_group);
-
-    const auto& exprs = search.GetMemo().Get(agg_group).expressions;
-    bool found_distinct = false;
-    for (const auto& expr : exprs) {
-      if (expr.operation == LogicalOperator::kDistinct) {
-        found_distinct = true;
-        break;
-      }
-    }
-    EXPECT_TRUE(found_distinct);
-  }
-}
-
 TEST(CascadesTest, SelfJoinEliminationReplacesJoinWithSingleScan) {
   Memo memo;
   (void)memo.Build({"t1_1", "t1_2"});
@@ -853,16 +793,15 @@ TEST(CascadesTest, RightToLeftOuterJoinRewrite) {
           .predicate = BinaryExpressionExp(
               ColumnValueExp(ColumnName("t1", "id")), BinaryOperation::kEquals,
               ColumnValueExp(ColumnName("t2", "id"))),
-          .join_type = 1});  // 1 = RightOuter
+          .join_type = 1});
 
-  SearchEngine search(std::move(memo), RuleSet::Default());
-  search.ExploreForTest(right_outer_group);
+  const normalize::NormalizedMemoRoot norm = RunRbo(memo, right_outer_group);
 
-  const auto& exprs = search.GetMemo().Get(right_outer_group).expressions;
+  EXPECT_TRUE(RboPassFired(norm, "normalize_right_outer_join"));
+  const auto& exprs = memo.Get(norm.root).expressions;
   bool found_left_outer = false;
   for (const auto& expr : exprs) {
-    if (expr.operation == LogicalOperator::kOuterJoin &&
-        expr.join_type == 0 &&  // 0 = LeftOuter
+    if (expr.operation == LogicalOperator::kOuterJoin && expr.join_type == 0 &&
         expr.children.size() == 2 && expr.children[0] == right &&
         expr.children[1] == left) {
       found_left_outer = true;
@@ -870,6 +809,80 @@ TEST(CascadesTest, RightToLeftOuterJoinRewrite) {
     }
   }
   EXPECT_TRUE(found_left_outer);
+}
+
+TEST(CascadesTest,
+     PushFilterThroughCrossJoinPromotesInnerJoinsAndGuardsUnsafe) {
+  Memo memo;
+  (void)memo.Build({"a", "b", "c"});
+  memo.SetTableSchemas({
+      {"a", Schema("a", {Column("id", ValueType::kInt64),
+                         Column("x", ValueType::kInt64)})},
+      {"b", Schema("b", {Column("id", ValueType::kInt64)})},
+      {"c", Schema("c", {Column("id", ValueType::kInt64)})},
+  });
+  const GroupId ga = memo.EnsureGroup({"a"});
+  const GroupId gb = memo.EnsureGroup({"b"});
+  const GroupId gc = memo.EnsureGroup({"c"});
+  const GroupId xab = memo.EnsureDerivedGroup({"a", "b"}, "x_ab");
+  ASSERT_TRUE(memo.AddExpression(
+      xab, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                             .children = {ga, gb}}));
+  const GroupId xabc = memo.EnsureDerivedGroup({"a", "b", "c"}, "x_abc");
+  ASSERT_TRUE(memo.AddExpression(
+      xabc, LogicalExpression{.operation = LogicalOperator::kCrossJoin,
+                              .children = {xab, gc}}));
+  const Expression safe_pred = BinaryExpressionExp(
+      BinaryExpressionExp(
+          BinaryExpressionExp(ColumnValueExp(ColumnName("a", "id")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("b", "id"))),
+          BinaryOperation::kAnd,
+          BinaryExpressionExp(ColumnValueExp(ColumnName("b", "id")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("c", "id")))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("a", "x")),
+                          BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{1}))));
+  const GroupId sel = memo.EnsureDerivedGroup({"a", "b", "c"}, "sel_xabc");
+  ASSERT_TRUE(memo.AddExpression(
+      sel, LogicalExpression{.operation = LogicalOperator::kSelection,
+                             .children = {xabc},
+                             .predicate = safe_pred}));
+  const GroupId unsafe_sel =
+      memo.EnsureDerivedGroup({"a", "b", "c"}, "sel_xabc_unsafe");
+  ASSERT_TRUE(memo.AddExpression(
+      unsafe_sel,
+      LogicalExpression{
+          .operation = LogicalOperator::kSelection,
+          .children = {xabc},
+          .predicate = BinaryExpressionExp(
+              BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                                  BinaryOperation::kDivide,
+                                  ColumnValueExp(ColumnName("a", "x"))),
+              BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})))}));
+  normalize::RboOptions opts;
+  for (const std::string& name : normalize::DefaultLogicalRboPassNames()) {
+    if (name != "push_filter_through_ops") {
+      opts.disabled_passes.insert(name);
+    }
+  }
+
+  const normalize::NormalizedMemoRoot safe_norm = RunRbo(memo, sel, opts);
+  const normalize::NormalizedMemoRoot unsafe_norm =
+      RunRbo(memo, unsafe_sel, opts);
+
+  EXPECT_TRUE(RboPassFired(safe_norm, "push_filter_through_ops"));
+  const auto& root_exprs = memo.Get(safe_norm.root).expressions;
+  ASSERT_EQ(root_exprs.size(), 1U);
+  EXPECT_EQ(root_exprs[0].operation, LogicalOperator::kJoin);
+  ASSERT_EQ(root_exprs[0].children.size(), 2U);
+  EXPECT_EQ(memo.Get(root_exprs[0].children[0]).expressions[0].operation,
+            LogicalOperator::kJoin);
+  EXPECT_FALSE(RboPassFired(unsafe_norm, "push_filter_through_ops"));
+  EXPECT_EQ(memo.Get(unsafe_norm.root).expressions[0].operation,
+            LogicalOperator::kSelection);
 }
 
 TEST(CascadesTest, FullOuterJoinDecomposition) {
@@ -1588,13 +1601,13 @@ TEST(CascadesTest, RemovedDeadAndDuplicateLogicalRulesAreAbsent) {
   EXPECT_FALSE(rules.Contains("cast_pushdown_on_comparison"));
   EXPECT_FALSE(rules.Contains("extract_year_sargable"));
   EXPECT_FALSE(rules.Contains("comparison_self_predicates"));
-  EXPECT_TRUE(rules.Contains("semi_join_inner_join_reorder"));
+  EXPECT_FALSE(rules.Contains("semi_join_inner_join_reorder"));
   EXPECT_TRUE(rules.Contains("eager_distinct_below_join"));
   EXPECT_TRUE(rules.Contains("aggregate_union_transpose"));
   EXPECT_TRUE(rules.Contains("cte_inline_consumer"));
   EXPECT_FALSE(rules.Contains("count_star_rewrite_on_not_null"));
   EXPECT_FALSE(rules.Contains("dynamic_filter_pushdown_join"));
-  EXPECT_EQ(rules.Rules().size(), 22U);
+  EXPECT_EQ(rules.Rules().size(), 15U);
 }
 
 TEST(CascadesTest, JoinPredicateTransitivity) {
@@ -2187,7 +2200,7 @@ TEST(CascadesTest, MemoColumnRegistryRelBitSetLiftAndInMemoJe) {
   ASSERT_NE(root, kInvalidGroup);
   EXPECT_EQ(memo.Get(root).rel_bits.PopCount(), 100U);
   EXPECT_TRUE(memo.Get(root).rel_bits.Test(99));
-  EXPECT_TRUE(memo.JoinGraphConnected());
+  EXPECT_TRUE(memo.InducedSubgraphConnected(memo.Get(root).rel_bits));
   EXPECT_TRUE(memo.HasBinarySpanningGraph());
   EXPECT_TRUE(memo.RegisterAuxRelation("$sub_extra_64"));
   EXPECT_TRUE(memo.RegisterAuxRelation("$sub_extra_65"));
@@ -4441,8 +4454,7 @@ TEST(CascadesTest, OrToUnionJoinAssocAndUnionDistinctRespectGroupCap) {
                               {"b", "c"}}});
     m.SetGroupCap(m.GroupCount());
 
-    const RuleSet rs =
-        only_rules({"join_associativity_left", "join_associativity_right"});
+    const RuleSet rs = only_rules({"join_enumeration"});
     SearchEngine search(std::move(m), rs);
     EXPECT_NO_THROW(search.ExploreForTest(root));
   }
@@ -4845,7 +4857,7 @@ TEST(CascadesTest, ActiveCongruenceClosureMergesCrossTagAndRespectsGuards) {
   bool saw_absorbed_in_assoc_r = false;
   RuleSet rs_b2;
   rs_b2.Add(Rule(
-      "join_associativity_left",
+      "join_commutativity",
       Pattern::Op(LogicalOperator::kJoin, {Pattern::Any(), Pattern::Any()}),
       [&](const Bindings&, Memo& mm, GroupId g, const LogicalExpression&) {
         if (!triggered_merge && g == r_abc) {
@@ -4855,7 +4867,7 @@ TEST(CascadesTest, ActiveCongruenceClosureMergesCrossTagAndRespectsGuards) {
       },
       LogicalOperator::kJoin));
   rs_b2.Add(Rule(
-      "join_associativity_right",
+      "observe_absorbed_join",
       Pattern::Op(LogicalOperator::kJoin, {Pattern::Any(), Pattern::Any()}),
       [&](const Bindings&, Memo&, GroupId g, const LogicalExpression& expr) {
         if (g == r_abc && expr.StructurallyEquals(absorbed_join)) {

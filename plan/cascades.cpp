@@ -2494,16 +2494,6 @@ bool Memo::CutConnected(const plan_ir::RelBitSet& left_bits,
   }
   return false;
 }
-bool Memo::JoinGraphConnected() const {
-  plan_ir::RelBitSet all;
-  for (const auto& [rel, idx] : relation_index_) {
-    (void)rel;
-    if (!aux_relation_bits_.Test(idx)) {
-      all.Set(idx);
-    }
-  }
-  return !all.Empty() && InducedSubgraphConnected(all);
-}
 bool Memo::HasBinarySpanningGraph() const {
   plan_ir::RelBitSet all;
   for (const auto& [rel, idx] : relation_index_) {
@@ -5755,23 +5745,6 @@ bool GroupSubtreeHasVolatileOrSample(const Memo& m, GroupId root) {
 
 namespace {
 
-bool TouchesOnlyTwo(const Expr& p, const StrVec& a, const StrVec& b) {
-  return rg::all_of(p->TouchedColumns(), [&](const Col& c) {
-    return Has(a, c.schema) || Has(b, c.schema);
-  });
-}
-bool MatchesGroupKey(const Expr& k, const Expr& p) {
-  if (!k || !p) {
-    return false;
-  }
-  if (IsCol(k) && IsCol(p)) {
-    const Col& kc = ColOf(k);
-    const Col& pc = ColOf(p);
-    return kc == pc ||
-           ((kc.schema.empty() || pc.schema.empty()) && kc.name == pc.name);
-  }
-  return k.get() == p.get() || k->ToString() == p->ToString();
-}
 LE MakeUnary(LO op, GroupId c) { return {.operation = op, .children = {c}}; }
 LE MakeProj(GroupId c, std::vector<NE> tl, Schema sc = {}) {
   return MakeLE(LO::kProjection, {c}, {}, std::move(tl), std::move(sc));
@@ -5801,90 +5774,6 @@ Schema ResolveGroupSchema(const Memo& m, GroupId c) {
     cols.push_back(std::move(col));
   }
   return {"", std::move(cols)};
-}
-
-void AddJoinAssociativity(const Bindings& b, Memo& m, GroupId g, const LE& e,
-                          const char* la, const char* ra, const char* ob_name,
-                          bool left_outer) {
-  const Group& gg = m.Get(g);
-  if (e.join_type != 0 || e.children.size() != 2 || !gg.tag.empty() ||
-      gg.branch_local || m.JoinEnumerationClaimed(g) ||
-      !HasCanonicalStoredJoinPred(m, e.children[0], e.children[1], e)) {
-    return;
-  }
-  const GroupId a_id = b.at(la);
-  const GroupId c_id = b.at(ra);
-  const Group& a = m.Get(a_id);
-  const Group& c = m.Get(c_id);
-  const GroupId ob = b.at(ob_name);
-  const Group& ob_g = m.Get(ob);
-  const GroupId ig_id = e.children[left_outer ? 0 : 1];
-  const Group& ig = m.Get(ig_id);
-  if (!a.tag.empty() || !c.tag.empty() || !ob_g.tag.empty() ||
-      !ig.tag.empty() || a.branch_local || c.branch_local ||
-      ob_g.branch_local || ig.branch_local) {
-    return;
-  }
-  const GroupId exp_l = left_outer ? ob : c_id;
-  const GroupId exp_r = left_outer ? a_id : ob;
-  const bool inner_ok = rg::any_of(ig.expressions, [&](const LE& ie) {
-    return ie.operation == LO::kJoin && ie.join_type == 0 &&
-           ie.children.size() == 2 && ie.children[0] == exp_l &&
-           ie.children[1] == exp_r &&
-           HasCanonicalStoredJoinPred(m, exp_l, exp_r, ie);
-  });
-  if (!inner_ok) {
-    return;
-  }
-  if (m.JoinGraphConnected()) {
-    const plan_ir::RelBitSet bits = a.rel_bits.Union(c.rel_bits);
-    if (!bits.Empty() && !m.InducedSubgraphConnected(bits)) {
-      return;
-    }
-  }
-  const GroupId inner = m.EnsureGroup(UnionRels(a.relations, c.relations));
-  if (inner == kInvalidGroup) {
-    return;
-  }
-  m.AddExpression(g, left_outer ? m.NewJoin(ob, inner) : m.NewJoin(inner, ob));
-}
-
-template <bool kLeft>
-void RuleJoinAssoc(const Bindings& b, Memo& m, GroupId g, const LE& e) {
-  AddJoinAssociativity(b, m, g, e, kLeft ? "lr" : "left",
-                       kLeft ? "right" : "rl", kLeft ? "ll" : "rr", kLeft);
-}
-
-template <LO kOuterOp, bool kCheckSafe>
-void RuleSemiLeftRotate(const Bindings& b, Memo& m, GroupId g, const LE& e) {
-  if (e.operation != kOuterOp || e.children.size() != 2 ||
-      (kOuterOp == LO::kJoin && e.join_type != 0)) {
-    return;
-  }
-  const GroupId in_id =
-      b.at(kOuterOp == LO::kJoin ? "semi_child" : "inner_semi");
-  const GroupId t_id = b.at("t");
-  const char* pfx =
-      kOuterOp == LO::kJoin ? "semi_inner_reorder_rt:" : "semi_comm_rt:";
-  const Bld bld{m, g};
-  const std::vector<LE> semi_cands = m.Get(in_id).expressions;
-  for (const LE& semi : semi_cands) {
-    if (semi.operation != LO::kSemiJoin || semi.children.size() != 2 ||
-        (kCheckSafe && semi.predicate && *semi.predicate &&
-         !SafePlannerExpression(m, *semi.predicate))) {
-      continue;
-    }
-    const GroupId r = semi.children[0], s = semi.children[1];
-    const auto& rr = m.Get(r).relations;
-    const auto& tr = m.Get(t_id).relations;
-    if (e.predicate && *e.predicate && !TouchesOnlyTwo(*e.predicate, rr, tr)) {
-      continue;
-    }
-    const GroupId rt = bld.DeriveBin(UnionRels(rr, tr), pfx, kOuterOp, r, t_id,
-                                     e.predicate, {r, t_id});
-    bld.Emit(MakeBin(LO::kSemiJoin, rt, s, semi.predicate, e.target_list,
-                     e.output_schema));
-  }
 }
 
 void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
@@ -6066,57 +5955,6 @@ void RuleSetopToExistenceJoin(const Bindings& /*b*/, Memo& m, GroupId g,
   bld.Emit(MakeUnary(LO::kDistinct, jg));
 }
 
-void RuleDistinctGroupByInterchange(const Bindings& /*b*/, Memo& m, GroupId g,
-                                    const LE& e) {
-  if (e.children.size() != 1) {
-    return;
-  }
-  if (e.operation == LO::kDistinct) {
-    for (const LE& in : m.Get(e.children[0]).expressions) {
-      if (in.operation != LO::kProjection || in.children.size() != 1 ||
-          in.children[0] == g || in.target_list.empty()) {
-        continue;
-      }
-      std::vector<Expr> gs;
-      gs.reserve(in.target_list.size());
-      for (const NE& t : in.target_list) {
-        gs.push_back(t.expression);
-      }
-      m.AddExpression(g, LE{.operation = LO::kAggregation,
-                            .children = in.children,
-                            .target_list = in.target_list,
-                            .output_schema = in.output_schema,
-                            .grouping_sets = std::move(gs)});
-    }
-    return;
-  }
-  if (e.operation != LO::kAggregation || e.target_list.empty() ||
-      e.grouping_sets.empty() || HasPred(e) ||
-      rg::any_of(e.target_list,
-                 [](const NE& t) { return ContainsAggregate(t.expression); }) ||
-      !rg::all_of(e.grouping_sets,
-                  [&](const Expr& k) {
-                    return k && rg::any_of(e.target_list, [&](const NE& t) {
-                             return MatchesGroupKey(k, t.expression);
-                           });
-                  }) ||
-      !rg::all_of(e.target_list, [&](const NE& t) {
-        return t.expression && rg::any_of(e.grouping_sets, [&](const Expr& k) {
-                 return MatchesGroupKey(k, t.expression);
-               });
-      })) {
-    return;
-  }
-  const GroupId c = e.children[0];
-  const Bld bld{m, g};
-  const GroupId pg =
-      bld.Derive(m.Get(c).relations,
-                 "distinct-group-by-proj:" + std::to_string(c) + ":" +
-                     TargetListFingerprint(e.target_list),
-                 MakeProj(c, e.target_list, e.output_schema), {c});
-  bld.Emit(MakeUnary(LO::kDistinct, pg));
-}
-
 void RuleFullOuterDecomp(const Bindings& b, Memo& m, GroupId g, const LE& e) {
   if (e.operation != LO::kOuterJoin || e.children.size() != 2 ||
       e.join_type != 2 ||
@@ -6164,131 +6002,6 @@ void RuleFullOuterDecomp(const Bindings& b, Memo& m, GroupId g, const LE& e) {
       g, MakeBin(LO::kUnionAll, lo, pg, std::nullopt, e.target_list, full));
 }
 
-void RuleOuterJoinAssoc(const Bindings& b, Memo& m, GroupId g, const LE& e) {
-  if (e.operation != LO::kOuterJoin || e.children.size() != 2 ||
-      e.join_type != 0 || !HasPred(e) ||
-      !SafePlannerExpression(m, *e.predicate)) {
-    return;
-  }
-  const GroupId cid = b.at("c");
-  const Bld bld{m, g};
-  ForEachOp(m, b.at("input"), LO::kOuterJoin, 2, [&](const LE& in) {
-    if (in.join_type != 0 ||
-        (HasPred(in) && !SafePlannerExpression(m, *in.predicate))) {
-      return;
-    }
-    const GroupId aid = in.children[0], bid = in.children[1];
-    const auto& br = m.Get(bid).relations;
-    const auto& cr = m.Get(cid).relations;
-    if (!TouchesOnlyTwo(*e.predicate, br, cr) ||
-        !ExpressionRejectsNullsOnRelations(*e.predicate, br)) {
-      return;
-    }
-    const GroupId bc =
-        bld.DeriveBin(UnionRels(br, cr), "oj_assoc_bc:", LO::kOuterJoin, bid,
-                      cid, e.predicate, {bid, cid});
-    bld.Emit(MakeBin(LO::kOuterJoin, aid, bc, in.predicate, e.target_list,
-                     e.output_schema));
-  });
-}
-
-void RuleSemiJoinInnerJoinReorder(const Bindings& /*b*/, Memo& m, GroupId g,
-                                  const LE& e) {
-  if (e.children.size() != 2) {
-    return;
-  }
-  const Bld bld{m, g};
-  if (e.operation == LO::kJoin) {
-    if (e.join_type != 0) {
-      return;
-    }
-    const GroupId in_id = e.children[0], t_id = e.children[1];
-    // Do not pull back up a semi-join that was pushed down by this rule; that
-    // ping-pongs semi_inner_semi: <-> semi_inner_join: into fresh groups.
-    if (Tagged(m, in_id, "semi_inner_semi:")) {
-      return;
-    }
-    std::vector<LE> semi_cands;
-    for (const LE& semi : m.Get(in_id).expressions) {
-      if (semi.operation == LO::kSemiJoin && semi.children.size() == 2 &&
-          (!semi.predicate || !*semi.predicate ||
-           SafePlannerExpression(m, *semi.predicate))) {
-        semi_cands.push_back(semi);
-      }
-    }
-    for (const LE& semi : semi_cands) {
-      const GroupId r = semi.children[0], s = semi.children[1];
-      const auto& rr = m.Get(r).relations;
-      const auto& tr = m.Get(t_id).relations;
-      if (e.predicate && *e.predicate &&
-          !TouchesOnlyTwo(*e.predicate, rr, tr)) {
-        continue;
-      }
-      const StrVec rt_rels = UnionRels(rr, tr);
-      GroupId rt = kInvalidGroup;
-      if (m.Get(r).tag.empty() && m.Get(t_id).tag.empty() &&
-          !m.Get(r).branch_local && !m.Get(t_id).branch_local &&
-          !m.Get(g).branch_local && HasCanonicalStoredJoinPred(m, r, t_id, e)) {
-        rt = m.FindGroup(rt_rels);
-      }
-      if (rt == kInvalidGroup) {
-        rt = bld.DeriveBin(rt_rels, "semi_inner_join:", LO::kJoin, r, t_id,
-                           e.predicate, {r, t_id});
-      } else if (OneOf(rt, g, r, t_id)) {
-        continue;
-      }
-      bld.Emit(MakeBin(LO::kSemiJoin, rt, s, semi.predicate, e.target_list,
-                       e.output_schema));
-    }
-    return;
-  }
-  if (e.operation != LO::kSemiJoin || !e.predicate || !*e.predicate ||
-      Tagged(m, e.children[0], "semi_inner_join:") ||
-      !SafePlannerExpression(m, *e.predicate)) {
-    return;
-  }
-  const GroupId cid = e.children[1];
-  const StrVec cr = m.Get(cid).relations;
-  std::vector<LE> joins;
-  for (const LE& je : m.Get(e.children[0]).expressions) {
-    if (je.operation == LO::kJoin && je.join_type == 0 &&
-        je.children.size() == 2) {
-      joins.push_back(je);
-    }
-  }
-  for (const LE& je : joins) {
-    const GroupId aid = je.children[0], bid = je.children[1];
-    const StrVec& ar = m.Get(aid).relations;
-    const StrVec& br = m.Get(bid).relations;
-    bool ta = false, tb = false;
-    const bool valid =
-        rg::all_of((*e.predicate)->TouchedColumns(), [&](const Col& col) {
-          const bool ia = Has(ar, col.schema), ib = Has(br, col.schema);
-          ta |= ia;
-          tb |= ib;
-          return ia || ib || Has(cr, col.schema);
-        });
-    if (!valid || ta == tb) {
-      continue;
-    }
-    const GroupId sid = ta ? aid : bid, oid = ta ? bid : aid;
-    const StrVec& orels = ta ? br : ar;
-    const StrVec scr = UnionRels(ta ? ar : br, cr);
-    if (!RelsDisjoint(scr, orels) ||
-        UnionRels(scr, orels) != m.Get(g).relations) {
-      continue;
-    }
-    const GroupId sc =
-        bld.Derive(scr,
-                   "semi_inner_semi:" + GroupIdsTag({sid, cid}) +
-                       PredicateTag(e.predicate),
-                   MakeBin(LO::kSemiJoin, sid, cid, e.predicate), {sid, cid},
-                   /*inherit=*/true);
-    bld.Emit(MakeBin(LO::kJoin, ta ? sc : oid, ta ? oid : sc, je.predicate,
-                     e.target_list, e.output_schema));
-  }
-}
-
 }  // namespace
 
 const RuleSet& RuleSet::Default() {
@@ -6316,14 +6029,6 @@ const RuleSet& RuleSet::Default() {
                                          e.predicate.value_or(Expr{})));
           }
         });
-    add("join_associativity_left",
-        Join(Pattern::Op(LO::kJoin, {Any("ll"), Any("lr")}, "left"),
-             Any("right")),
-        RuleJoinAssoc<true>);
-    add("join_associativity_right",
-        Join(Any("left"),
-             Pattern::Op(LO::kJoin, {Any("rl"), Any("rr")}, "right")),
-        RuleJoinAssoc<false>);
     add("push_projection_through_join", Projection(Any("input")),
         RulePushProjThroughJoin);
     add("union_to_union_all_plus_distinct", Union(),
@@ -6340,8 +6045,6 @@ const RuleSet& RuleSet::Default() {
         });
     add_ops("setop_to_existence_join", Pattern::Any(), RuleSetopToExistenceJoin,
             {LO::kIntersect, LO::kExcept});
-    add_ops("distinct_and_group_by_interchange", Pattern::Any(),
-            RuleDistinctGroupByInterchange, {LO::kDistinct, LO::kAggregation});
     add("unique_semi_to_inner", SemiJoin(Any("left"), Any("right")),
         [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
           if (e.operation != LO::kSemiJoin || e.children.size() != 2 ||
@@ -6399,23 +6102,8 @@ const RuleSet& RuleSet::Default() {
           }
           bld.Emit(MakeProj(jg, std::move(proj_tl), std::move(ls)));
         });
-    add("right_to_left_outer_join", OuterJoin(Any("left"), Any("right")),
-        [](const Bindings& b, Memo& m, GroupId g, const LE& e) {
-          if (e.operation == LO::kOuterJoin && e.children.size() == 2 &&
-              e.join_type == 1) {
-            m.AddExpression(
-                g, MakeBin(LO::kOuterJoin, b.at("right"), b.at("left"),
-                           e.predicate, e.target_list, e.output_schema, 0));
-          }
-        });
     add("full_outer_join_decomposition", OuterJoin(Any("left"), Any("right")),
         RuleFullOuterDecomp);
-    add("outer_join_associativity", OuterJoin(Any("input"), Any("c")),
-        RuleOuterJoinAssoc);
-    add_ops("semi_join_inner_join_reorder", Pattern::Any(),
-            RuleSemiJoinInnerJoinReorder, {LO::kJoin, LO::kSemiJoin});
-    add("semi_join_commutativity", SemiJoin(Any("inner_semi"), Any("t")),
-        RuleSemiLeftRotate<LO::kSemiJoin, false>);
     add("cte_inline_consumer", CteConsumer(),
         [](const Bindings&, Memo& m, GroupId g, const LE& e) {
           if (!e.children.empty() || e.cte_id == plan_ir::kInvalidCteId) {

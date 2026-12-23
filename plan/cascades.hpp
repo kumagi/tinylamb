@@ -369,7 +369,6 @@ class Memo {
     group = FindGroup(group);
     return group < join_enumerated_.size() && join_enumerated_[group] != 0;
   }
-  [[nodiscard]] bool JoinGraphConnected() const;
   [[nodiscard]] bool HasBinarySpanningGraph() const;
   [[nodiscard]] bool HasColumnEqualityConjunct() const;
 

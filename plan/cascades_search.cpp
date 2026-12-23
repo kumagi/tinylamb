@@ -501,6 +501,31 @@ size_t GroupMaxOrderPrefix(  // NOLINT(misc-no-recursion)
           ++matched;
         }
         best = std::max(best, matched);
+      } else if (ge.operation == LO::kDistinct) {
+        size_t matched = 0;
+        if (ge.target_list.empty()) {
+          matched = cols.size();
+        } else {
+          const size_t limit = std::min(ge.target_list.size(), cols.size());
+          for (size_t k = 0; k < limit; ++k) {
+            const Expr& tk = ge.target_list[k].expression;
+            const bool name_hit =
+                !ge.target_list[k].name.empty() &&
+                IdentifierEquals(ge.target_list[k].name, cols[k].name);
+            const bool col_hit =
+                IsCol(tk) && IdentifierEquals(ColOf(tk).name, cols[k].name);
+            if (!name_hit && !col_hit) {
+              break;
+            }
+            ++matched;
+          }
+          if (matched == 0 && ge.children.size() == 1 && ge.children[0] != cg &&
+              depth < 4) {
+            matched =
+                GroupMaxOrderPrefix(m, ge.children[0], cols, ctx, depth + 1);
+          }
+        }
+        best = std::max(best, matched);
       } else if (ge.operation == LO::kUnionAll) {
         // ImplSetOp supports MergeAppend only for UNION ALL.
         best = cols.size();
@@ -5045,16 +5070,10 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
 
   const auto& all_rules = rules_->Rules();
   std::optional<size_t> comm_idx;
-  std::optional<size_t> assoc_l_idx;
-  std::optional<size_t> assoc_r_idx;
   for (size_t i = 0; i < all_rules.size(); ++i) {
-    const std::string_view n = all_rules[i].Name();
-    if (n == "join_commutativity") {
+    if (all_rules[i].Name() == "join_commutativity") {
       comm_idx = i;
-    } else if (n == "join_associativity_left") {
-      assoc_l_idx = i;
-    } else if (n == "join_associativity_right") {
-      assoc_r_idx = i;
+      break;
     }
   }
 
@@ -5569,13 +5588,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             }
           } else if (is_join) {
             if (memo_.JoinEnumerationClaimed(g) &&
-                OneOf(rname, "join_commutativity", "join_associativity_left",
-                      "join_associativity_right")) {
-              break;
-            }
-            if (OneOf(rname, "join_associativity_left",
-                      "join_associativity_right") &&
-                (!gg.tag.empty() || gg.branch_local)) {
+                rname == "join_commutativity") {
               break;
             }
           }
@@ -5630,10 +5643,6 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                   ne_expr.children[0] == e.children[1] &&
                   ne_expr.children[1] == e.children[0]) {
                 memo_.MarkRuleApplied(g, ne, *comm_idx);
-              } else if (assoc_l_idx && assoc_r_idx && ri == *assoc_l_idx) {
-                memo_.MarkRuleApplied(g, ne, *assoc_r_idx);
-              } else if (assoc_l_idx && assoc_r_idx && ri == *assoc_r_idx) {
-                memo_.MarkRuleApplied(g, ne, *assoc_l_idx);
               }
             }
           }

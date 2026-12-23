@@ -1449,8 +1449,7 @@ QueryReport EvaluateQuery(Database& db, const QuerySpec& spec,
   OptimizerOptions forced_opts = MakeBaseOptimizerOptions(options);
   forced_opts.cardinality_oracle = MakeOracleCallback(oracle, nullptr);
   for (const std::string_view rule :
-       {"join_enumeration", "join_commutativity", "join_associativity_left",
-        "join_associativity_right"}) {
+       {"join_enumeration", "join_commutativity"}) {
     if (!forced_opts.relational_rules.Remove(rule)) {
       rep.error = "unknown relational rule (cannot disable for forced_perm): " +
                   std::string(rule);

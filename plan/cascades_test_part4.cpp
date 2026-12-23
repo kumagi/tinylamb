@@ -2959,8 +2959,6 @@ TEST(CascadesTest,
     Memo memo;
     const GroupId root = memo.Build(relations, conjuncts);
     RuleSet rules = RuleSet::Default();
-    ASSERT_TRUE(rules.Remove("join_associativity_left"));
-    ASSERT_TRUE(rules.Remove("join_associativity_right"));
     SearchEngine search(std::move(memo), rules);
 
     search.ExploreForTest(root);
@@ -3168,9 +3166,7 @@ TEST(CascadesTest, DphypEnumeratesTwentyTableChainAndStarWithoutCrossProducts) {
     RuleSet rules;
     rules.Add(RuleSet::Default().Rules().front());  // join_enumeration only
     for (const Rule& r : RuleSet::Default().Rules()) {
-      if (r.Name() == "join_commutativity" ||
-          r.Name() == "join_associativity_left" ||
-          r.Name() == "join_associativity_right") {
+      if (r.Name() == "join_commutativity") {
         rules.Add(r);
       }
     }
@@ -4352,10 +4348,10 @@ TEST(CascadesTest, EquijoinSelectivityNaNAndAuxRelAndTryAddGuards) {
       {{BinaryExpressionExp(ColumnValueExp("a.id"), BinaryOperation::kEquals,
                             ColumnValueExp("b.id")),
         {"a", "b"}}});
-  ASSERT_TRUE(memo.JoinGraphConnected());
+  ASSERT_TRUE(memo.InducedSubgraphConnected(memo.Get(root).rel_bits));
   ASSERT_TRUE(memo.HasBinarySpanningGraph());
   ASSERT_TRUE(memo.RegisterAuxRelation("$sub_0"));
-  EXPECT_TRUE(memo.JoinGraphConnected());
+  EXPECT_TRUE(memo.InducedSubgraphConnected(memo.Get(root).rel_bits));
   EXPECT_TRUE(memo.HasBinarySpanningGraph());
 
   const GroupId ga = memo.EnsureGroup({"a"});
@@ -6327,7 +6323,11 @@ TEST(CascadesTest, Stage1bRboSoundnessAndNewContracts) {
     const LogicalExpression& reduced =
         m.Get(root_e.children[0]).expressions.front();
     EXPECT_EQ(reduced.operation, LogicalOperator::kOuterJoin);
-    EXPECT_EQ(reduced.join_type, reject_left ? 0U : 1U);
+    EXPECT_EQ(reduced.join_type, 0U);
+    EXPECT_EQ(RboPassFired(norm, "normalize_right_outer_join"), !reject_left);
+    ASSERT_EQ(reduced.children.size(), 2U);
+    EXPECT_EQ(reduced.children[0], m.EnsureGroup({reject_left ? "l" : "r"}));
+    EXPECT_EQ(reduced.children[1], m.EnsureGroup({reject_left ? "r" : "l"}));
   }
 
   // (c) split_window + merge_adjacent_windows reaches a fixed point without
