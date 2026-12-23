@@ -9921,6 +9921,42 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return is_simple_scalar_agg_expr(i.expression);
     });
   }();
+  // Route eligible non-recursive WITH CTE statements through a single Cascades
+  // Memo via LogicalQuery::ctes before the legacy heuristic CTE inline/split
+  // paths so Orca CTE MQO cost-compares sharing against per-site inlining.
+  if (!sel.WithQueries().empty() && !has_table_sample && !for_update &&
+      inherited_shared_ctes_.empty() && database_ != nullptr) {
+    auto cte_plan_or = TryOptimizeWithCteSelect(
+        sel, database_, ce_feedback_.get(), ctx, BuildOptimizerOptions());
+    if (cte_plan_or.HasValue() && cte_plan_or.Value() != nullptr) {
+      clear_plan_cache_candidate();
+      Plan cte_plan = cte_plan_or.MoveValue();
+      if (derived_plan_out != nullptr) {
+        *derived_plan_out = std::move(cte_plan);
+        return Executor{};
+      }
+      const Schema& out_sc = cte_plan->GetSchema();
+      if (sr::SelectListHasStarOrModifiers(sel) ||
+          result_column_names_.size() != out_sc.ColumnCount() ||
+          rg::find(result_column_names_, "*") != result_column_names_.end()) {
+        result_column_names_.clear();
+        result_column_names_.reserve(out_sc.ColumnCount());
+        for (size_t i = 0; i < out_sc.ColumnCount(); ++i) {
+          result_column_names_.push_back(out_sc.GetColumn(i).Name().name);
+        }
+      }
+      return LowerAndWrap(std::move(cte_plan), ctx, capture_pipeline_explain_,
+                          MakeSubqueryExecutor(), &result_column_types_,
+                          &result_columns_);
+    }
+    if (!cte_plan_or.HasValue()) {
+      const SC code = cte_plan_or.GetStatus().GetCode();
+      if (code == SC::kQueryCanceled || code == SC::kMemoryLimitExceeded ||
+          code == SC::kNoSpace) {
+        return cte_plan_or.GetStatus();
+      }
+    }
+  }
   // Cost-based per-CTE inlining vs shared materialization before set-operation
   // lowering using real table statistics, row widths, volatility/fallibility,
   // and per-reference filter selectivity.

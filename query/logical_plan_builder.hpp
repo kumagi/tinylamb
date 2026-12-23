@@ -18,6 +18,7 @@
 #include "expression/named_expression.hpp"
 #include "expression/statement.hpp"
 #include "plan/cascades.hpp"
+#include "plan/ir/cte_registry.hpp"
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/optimizer.hpp"
 #include "plan/plan.hpp"
@@ -115,6 +116,21 @@ class LogicalPlanBuilder {
                                      std::vector<LogicalNodePtr> children,
                                      std::string tag_hint = {});
 
+  [[nodiscard]] plan_ir::CteId RegisterCte(plan_ir::CteMeta meta);
+
+  void SetCteMayThrowMustPreserve(plan_ir::CteId id, bool may_throw) noexcept;
+
+  [[nodiscard]] LogicalNodePtr CteAnchor(plan_ir::CteId id,
+                                         std::string cte_name,
+                                         LogicalNodePtr producer_body,
+                                         LogicalNodePtr scope,
+                                         std::string tag_hint = {});
+
+  [[nodiscard]] LogicalNodePtr CteConsumer(plan_ir::CteId id,
+                                           std::string cte_name,
+                                           std::string alias,
+                                           std::string tag_hint = {});
+
   [[nodiscard]] cascades::PhysicalProperties& MutableRootRequired() noexcept {
     return query_.root_required;
   }
@@ -158,6 +174,16 @@ struct SetOpTailSpec {
     const std::unordered_map<std::string, Plan>& derived_plans,
     const Database* database, feedback::CeFeedbackCache* ce_feedback,
     TransactionContext& ctx, const OptimizerOptions& opts);
+
+// Plans an eligible non-recursive WITH CTE statement (including plain SELECT,
+// GROUP BY, WINDOW, inline derived subqueries, and same-domain UNION [ALL]
+// set operations) inside a single Cascades Memo via LogicalQuery::ctes and
+// Optimizer::OptimizeLogical without spawning child SqlEngines. Returns
+// kNotImplemented for shapes that must fall back to the legacy CTE route.
+[[nodiscard]] StatusOr<Plan> TryOptimizeWithCteSelect(
+    const SelectStatement& select, const Database* database,
+    feedback::CeFeedbackCache* ce_feedback, TransactionContext& ctx,
+    const OptimizerOptions& opts);
 
 }  // namespace tinylamb
 

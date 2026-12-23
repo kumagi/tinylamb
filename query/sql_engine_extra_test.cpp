@@ -5597,9 +5597,10 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(vol_rows[0], Row({Value(int64_t{3})}));
 
   // 4. No hardcoded 63-leaf cap: a 16-table CTE referenced 4 times (64 leaves
-  // > 63) with selective PK filters (4 * 0.15 < 1.0) inlines by cost instead
-  // of being forced to materialize, and a 4-table CTE referenced 16 times
-  // still produces the exact result.
+  // > 63) still considers cte_inline_consumer in the single Memo; when all 4
+  // consumers share the identical PK filter k = 1, Orca pushes k = 1 into the
+  // 16 base scans and shares the single 1-row producer instead of running 64
+  // index scans. A 4-table CTE referenced 16 times still returns the exact row.
   std::string wide_sql = "WITH c AS (SELECT t1.k AS k, t1.v AS v FROM cm_t t1";
   for (int i = 2; i <= 16; ++i) {
     wide_sql += " JOIN cm_t t" + std::to_string(i) + " ON t1.k = t" +
@@ -5611,7 +5612,11 @@ TEST_F(SqlEngineExtraTest,
       "WHERE c1.k = 1 AND c2.k = 1 AND c3.k = 1 AND c4.k = 1";
   const std::string wide_plan = explain_of(wide_sql);
   const std::vector<Row> wide_rows = RunSql(engine_.get(), &ctx, wide_sql);
-  EXPECT_EQ(wide_plan.find("SharedCteScan"), std::string::npos) << wide_plan;
+  EXPECT_NE(wide_plan.find("cte_inline_consumer"), std::string::npos)
+      << wide_plan;
+  EXPECT_NE(wide_plan.find("IndexScan est_rows=1"), std::string::npos)
+      << wide_plan;
+  EXPECT_NE(wide_plan.find("filter_redundant"), std::string::npos) << wide_plan;
   ASSERT_EQ(wide_rows.size(), 1U);
   EXPECT_EQ(wide_rows[0], Row({Value(int64_t{1})}));
 
@@ -5634,7 +5639,17 @@ TEST_F(SqlEngineExtraTest,
   ASSERT_EQ(guard_rows.size(), 1U);
   EXPECT_EQ(guard_rows[0], Row({Value(int64_t{1})}));
 
-  // 5. Mixed WITH: volatile CTE stays materialized while selective CTE inlines.
+  // 5. Mixed WITH: volatile CTE stays materialized; non-volatile s shares a
+  // single 1-row IndexScan when both refs have identical filter k = 1, and
+  // inlines when the two refs have distinct PK filters (k = 1 vs k = 6).
+  auto count_shared_scans = [](const std::string& plan) {
+    size_t count = 0;
+    for (size_t pos = plan.find("SharedCteScan"); pos != std::string::npos;
+         pos = plan.find("SharedCteScan", pos + 1)) {
+      ++count;
+    }
+    return count;
+  };
   const std::string mixed_sql =
       "WITH m AS (SELECT k, RAND() AS r FROM cm_t WHERE k <= 2), "
       "     s AS (SELECT k, v FROM cm_t) "
@@ -5643,14 +5658,27 @@ TEST_F(SqlEngineExtraTest,
       "WHERE m1.r = m2.r AND s1.k = 1 AND s2.k = 1";
   const std::string mixed_plan = explain_of(mixed_sql);
   const std::vector<Row> mixed_rows = RunSql(engine_.get(), &ctx, mixed_sql);
-  size_t shared_scans = 0;
-  for (size_t pos = mixed_plan.find("SharedCteScan"); pos != std::string::npos;
-       pos = mixed_plan.find("SharedCteScan", pos + 1)) {
-    ++shared_scans;
-  }
-  EXPECT_EQ(shared_scans, 2U) << mixed_plan;
+  EXPECT_EQ(count_shared_scans(mixed_plan), 4U) << mixed_plan;
+  EXPECT_NE(mixed_plan.find("IndexScan est_rows=1"), std::string::npos)
+      << mixed_plan;
+  EXPECT_NE(mixed_plan.find("filter_redundant"), std::string::npos)
+      << mixed_plan;
   ASSERT_EQ(mixed_rows.size(), 1U);
   EXPECT_EQ(mixed_rows[0], Row({Value(int64_t{1}), Value(int64_t{10})}));
+
+  const std::string mixed_distinct_sql =
+      "WITH m AS (SELECT k, RAND() AS r FROM cm_t WHERE k <= 2), "
+      "     s AS (SELECT k, v FROM cm_t) "
+      "SELECT m1.k, s1.k, s2.v FROM m m1 JOIN m m2 ON m1.k = m2.k "
+      "CROSS JOIN s s1 CROSS JOIN s s2 "
+      "WHERE m1.r = m2.r AND m1.k = 1 AND s1.k = 1 AND s2.k = 6";
+  const std::string mixed_distinct_plan = explain_of(mixed_distinct_sql);
+  const std::vector<Row> mixed_distinct_rows =
+      RunSql(engine_.get(), &ctx, mixed_distinct_sql);
+  EXPECT_EQ(count_shared_scans(mixed_distinct_plan), 2U) << mixed_distinct_plan;
+  ASSERT_EQ(mixed_distinct_rows.size(), 1U);
+  EXPECT_EQ(mixed_distinct_rows[0],
+            Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{60})}));
 
   // 6. Nested WITH counts toward the 63-leaf guard (4-table CTE x 16 = 64).
   std::string nested_guard_sql =
@@ -7279,8 +7307,9 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(RunSql(engine_.get(), &ctx, join_cte_sql),
             (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{600})})}));
 
-  // 2. Mixed WITH (volatile CTE stays materialized so FlattenDerivedSources
-  //    cannot run): outer WHERE is still pushed into inlined single-table s.
+  // 2. Mixed WITH (volatile CTE stays materialized): identical outer WHERE
+  //    s1.k = 1 AND s2.k = 1 pushes into s's single 1-row IndexScan producer
+  //    and eliminates both redundant outer filters.
   const std::string mixed_sql =
       "WITH m AS (SELECT k, RAND() AS r FROM ip_a WHERE k <= 2), "
       "     s AS (SELECT k, v FROM ip_a) "
@@ -7288,7 +7317,10 @@ TEST_F(SqlEngineExtraTest,
       "JOIN s s1 ON s1.k = m1.k JOIN s s2 ON s2.k = m1.k "
       "WHERE m1.r = m2.r AND s1.k = 1 AND s2.k = 1";
   const std::string mixed_plan = explain_of(mixed_sql);
-  EXPECT_NE(mixed_plan.find("ip_a.k = 1"), std::string::npos) << mixed_plan;
+  EXPECT_NE(mixed_plan.find("IndexScan est_rows=1"), std::string::npos)
+      << mixed_plan;
+  EXPECT_NE(mixed_plan.find("filter_redundant"), std::string::npos)
+      << mixed_plan;
   EXPECT_EQ(RunSql(engine_.get(), &ctx, mixed_sql),
             (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})})}));
 
@@ -7346,10 +7378,14 @@ TEST_F(SqlEngineExtraTest,
   };
   const std::string sh_eq_sql = make_shadow_sql("d.k = 'a'");
   const std::string sh_plan = explain_of(sh_eq_sql);
-  EXPECT_NE(sh_plan.find("ip_a.k = 1"), std::string::npos) << sh_plan;
-  const size_t agg_pos = sh_plan.find("HashAggregate:");
-  ASSERT_NE(agg_pos, std::string::npos) << sh_plan;
-  EXPECT_EQ(sh_plan.find("\"a\"", agg_pos), std::string::npos) << sh_plan;
+  EXPECT_NE(sh_plan.find("IndexScan est_rows=1"), std::string::npos) << sh_plan;
+  EXPECT_NE(sh_plan.find("filter_redundant"), std::string::npos) << sh_plan;
+  EXPECT_NE(sh_plan.find("Aggregate est_rows="), std::string::npos) << sh_plan;
+  const size_t sel_pos = sh_plan.find("Selection: (d.k = \"a\")");
+  const size_t ren_pos = sh_plan.find("Rename: d");
+  ASSERT_NE(sel_pos, std::string::npos) << sh_plan;
+  ASSERT_NE(ren_pos, std::string::npos) << sh_plan;
+  EXPECT_LT(sel_pos, ren_pos) << sh_plan;
   EXPECT_EQ(RunSql(engine_.get(), &ctx, sh_eq_sql),
             (std::vector<Row>{Row({Value(int64_t{2})})}));
   const auto sh_lo =
@@ -8355,6 +8391,156 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(gw_qual_shadow_rows,
             (std::vector<Row>{Row(
                 {Value(int64_t{3}), Value(int64_t{5}), Value(int64_t{2})})}));
+}
+
+TEST_F(SqlEngineExtraTest, LogicalPlanBuilderOrcaCteSingleMemoAndEdgeCases) {
+  TransactionContext ctx = database_->BeginContext();
+  RunSql(engine_.get(), &ctx,
+         "CREATE TABLE lpb_cte_t ("
+         "k INT64 PRIMARY KEY, g INT64 NOT NULL, v INT64 NOT NULL)");
+  RunSql(engine_.get(), &ctx,
+         "CREATE TABLE lpb_cte_r ("
+         "k INT64 PRIMARY KEY, label STRING NOT NULL)");
+  std::string ins_t = "INSERT INTO lpb_cte_t VALUES ";
+  for (int i = 1; i <= 40; ++i) {
+    if (i > 1) ins_t += ", ";
+    ins_t += "(" + std::to_string(i) + ", " + std::to_string(i % 4) + ", " +
+             std::to_string(i * 10) + ")";
+  }
+  RunSql(engine_.get(), &ctx, ins_t);
+  RunSql(engine_.get(), &ctx,
+         "INSERT INTO lpb_cte_r VALUES (1, 'one'), (2, 'two')");
+  RunSql(engine_.get(), &ctx, "ANALYZE lpb_cte_t");
+  RunSql(engine_.get(), &ctx, "ANALYZE lpb_cte_r");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  TransactionContext rctx = database_->BeginReadOnlyContext();
+  auto explain_of = [&](const std::string& sql) {
+    std::string out;
+    for (const Row& r : RunSql(engine_.get(), &rctx, "EXPLAIN " + sql)) {
+      out.append(r[0].type == ValueType::kVarChar ? r[0].AsStringView()
+                                                  : r[0].AsString());
+      out.push_back('\n');
+    }
+    return out;
+  };
+
+  const std::vector<Row> dead_rows =
+      RunSql(engine_.get(), &rctx,
+             "WITH dead AS (SELECT k, DIV(1, 0) AS boom FROM lpb_cte_t) "
+             "SELECT k FROM lpb_cte_t WHERE k = 2");
+  const std::string inline_sql =
+      "WITH c AS (SELECT k, g, v FROM lpb_cte_t) "
+      "SELECT c1.k, c2.v FROM c c1 JOIN c c2 ON c1.g = c2.g "
+      "WHERE c1.k = 1 AND c2.k = 5";
+  const std::string inline_plan = explain_of(inline_sql);
+  const std::vector<Row> inline_rows = RunSql(engine_.get(), &rctx, inline_sql);
+  const std::string throw_sql =
+      "WITH c AS (SELECT k, DIV(100, v) AS q FROM lpb_cte_t WHERE k <= 20) "
+      "SELECT c1.k, c2.q FROM c c1 JOIN c c2 ON c1.k = c2.k "
+      "WHERE c1.k = 1 OR c2.k = 2 ORDER BY c1.k";
+  const std::string throw_plan = explain_of(throw_sql);
+  const std::vector<Row> throw_rows = RunSql(engine_.get(), &rctx, throw_sql);
+  const std::vector<Row> alias_rows = RunSql(
+      engine_.get(), &rctx,
+      "WITH c1 AS (SELECT t.k AS k FROM lpb_cte_t t WHERE t.k <= 2), "
+      "     c2 AS (SELECT t.k AS k, t.v AS v FROM lpb_cte_t t WHERE t.k <= 3) "
+      "SELECT t.k, c2.v FROM lpb_cte_t t JOIN c1 ON t.k = c1.k "
+      "JOIN c2 ON t.k = c2.k ORDER BY t.k");
+  const std::string shadow_sql =
+      "WITH base AS (SELECT k, v FROM lpb_cte_t WHERE k <= 2), "
+      "     lpb_cte_r AS (SELECT k AS id, v * 2 AS doubled FROM base) "
+      "SELECT * FROM lpb_cte_r ORDER BY id";
+  StatusOr<Executor> shadow_exec = engine_->Prepare(rctx, shadow_sql);
+  ASSERT_TRUE(shadow_exec.HasValue()) << engine_->LastError();
+  const std::vector<std::string> shadow_cols = engine_->ResultColumnNames();
+  std::vector<Row> shadow_rows;
+  Row srow;
+  while (shadow_exec.Value()->Next(&srow, nullptr)) {
+    shadow_rows.push_back(srow);
+  }
+  const std::vector<Row> lj_rows =
+      RunSql(engine_.get(), &rctx,
+             "WITH j AS ("
+             "  SELECT l.k AS k, r.label AS label "
+             "  FROM lpb_cte_t l LEFT JOIN lpb_cte_r r ON l.k = r.k "
+             "  WHERE l.k <= 3"
+             ") SELECT k FROM j WHERE label IS NULL");
+  const std::string gw_sql =
+      "WITH src AS (SELECT k, g, v FROM lpb_cte_t WHERE k <= 8) "
+      "SELECT g, SUM(v) AS sv, "
+      "       ROW_NUMBER() OVER (ORDER BY SUM(v) DESC, g ASC) AS rn "
+      "FROM src GROUP BY g QUALIFY rn <= 2 ORDER BY rn";
+  const std::string gw_plan = explain_of(gw_sql);
+  const std::vector<Row> gw_rows = RunSql(engine_.get(), &rctx, gw_sql);
+  const std::vector<Row> union_rows =
+      RunSql(engine_.get(), &rctx,
+             "WITH u AS ("
+             "  SELECT k FROM lpb_cte_t WHERE k = 1 "
+             "  UNION ALL "
+             "  SELECT k FROM lpb_cte_t WHERE k = 3"
+             ") SELECT k FROM u ORDER BY k");
+  const std::vector<Row> dup_rows =
+      RunSql(engine_.get(), &rctx,
+             "WITH d AS (SELECT k AS x, v AS x FROM lpb_cte_t WHERE k = 1) "
+             "SELECT COUNT(*) FROM d");
+  const std::vector<Row> sub_rows = RunSql(
+      engine_.get(), &rctx,
+      "WITH c AS (SELECT k, v FROM lpb_cte_t WHERE k <= 4) "
+      "SELECT sub.k FROM (SELECT k FROM c WHERE k >= 3) sub ORDER BY sub.k");
+  const std::vector<Row> empty_agg_rows =
+      RunSql(engine_.get(), &rctx,
+             "WITH e AS (SELECT k, v FROM lpb_cte_t WHERE k < 0) "
+             "SELECT COUNT(*), SUM(v) FROM e");
+  const std::vector<Row> setop_tail_rows =
+      RunSql(engine_.get(), &rctx,
+             "WITH c AS (SELECT k FROM lpb_cte_t WHERE k <= 5) "
+             "SELECT k FROM c WHERE k <= 3 "
+             "UNION "
+             "SELECT k FROM c WHERE k >= 2 "
+             "ORDER BY 1 DESC LIMIT 2 OFFSET 1");
+  const std::vector<Row> limit0_join_rows =
+      RunSql(engine_.get(), &rctx,
+             "WITH c AS (SELECT k, v FROM lpb_cte_t WHERE k <= 10) "
+             "SELECT c1.k, c2.v FROM c c1 JOIN c c2 ON c1.k = c2.k LIMIT 0");
+
+  EXPECT_EQ(dead_rows, (std::vector<Row>{Row({Value(int64_t{2})})}));
+  EXPECT_NE(inline_plan.find("cte_inline_consumer"), std::string::npos)
+      << inline_plan;
+  EXPECT_EQ(inline_plan.find("SharedCteScan"), std::string::npos)
+      << inline_plan;
+  EXPECT_EQ(inline_rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{50})})}));
+  EXPECT_NE(throw_plan.find("SharedCteScan"), std::string::npos) << throw_plan;
+  EXPECT_EQ(throw_rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                              Row({Value(int64_t{2}), Value(int64_t{5})})}));
+  EXPECT_EQ(alias_rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10})}),
+                              Row({Value(int64_t{2}), Value(int64_t{20})})}));
+  EXPECT_EQ(shadow_cols, (std::vector<std::string>{"id", "doubled"}));
+  EXPECT_EQ(shadow_rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{20})}),
+                              Row({Value(int64_t{2}), Value(int64_t{40})})}));
+  EXPECT_EQ(lj_rows, (std::vector<Row>{Row({Value(int64_t{3})})}));
+  EXPECT_EQ(gw_plan.find("__tinylamb_agg_win"), std::string::npos) << gw_plan;
+  EXPECT_EQ(gw_plan.find("__tinylamb_wg"), std::string::npos) << gw_plan;
+  EXPECT_EQ(
+      gw_rows,
+      (std::vector<Row>{
+          Row({Value(int64_t{0}), Value(int64_t{120}), Value(int64_t{1})}),
+          Row({Value(int64_t{3}), Value(int64_t{100}), Value(int64_t{2})}),
+      }));
+  EXPECT_EQ(union_rows, (std::vector<Row>{Row({Value(int64_t{1})}),
+                                          Row({Value(int64_t{3})})}));
+  EXPECT_EQ(dup_rows, (std::vector<Row>{Row({Value(int64_t{1})})}));
+  EXPECT_EQ(sub_rows, (std::vector<Row>{Row({Value(int64_t{3})}),
+                                        Row({Value(int64_t{4})})}));
+  ASSERT_EQ(empty_agg_rows.size(), 1U);
+  EXPECT_EQ(empty_agg_rows[0], Row({Value(int64_t{0}), Value()}));
+  EXPECT_EQ(setop_tail_rows, (std::vector<Row>{Row({Value(int64_t{4})}),
+                                               Row({Value(int64_t{3})})}));
+  EXPECT_TRUE(limit0_join_rows.empty());
 }
 
 }  // namespace tinylamb

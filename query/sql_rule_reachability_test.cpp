@@ -276,6 +276,9 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       "WITH RECURSIVE r AS ("
       "SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) "
       "SELECT n FROM r",
+      "WITH c AS (SELECT id, k, v FROM t) "
+      "SELECT c1.id, c2.v FROM c c1 JOIN c c2 ON c1.k = c2.k "
+      "WHERE c1.id = 1 AND c2.id = 2",
   };
   ExplainCapture capture;
   auto ctx = database_->BeginReadOnlyContext();
@@ -287,10 +290,11 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
 
   const std::set<std::string> kPendingWaveDSingleMemo = {
       "self_join_agg_to_window",
-      "cte_inline_consumer",
   };
-  // ExecuteSetOperation now routes set-operation trees through OptimizeLogical,
-  // making union_to_union_all_plus_distinct and setop_to_existence_join live.
+  // ExecuteSetOperation and TryOptimizeWithCteSelect route set-operation trees
+  // and non-recursive WITH CTEs through OptimizeLogical, making
+  // union_to_union_all_plus_distinct, setop_to_existence_join, and
+  // cte_inline_consumer live from SQL.
   // Optimizer::Optimize only receives LO::kUnionAll via or_to_union (no
   // kAggregation above it); OptimizeGrouping currently falls back to
   // try_build_grouped_pipeline on LEFT JOIN + OR, leaving or_to_union below
@@ -299,7 +303,7 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       "aggregate_union_transpose",
   };
   const std::set<std::string> kShadowedByJoinEnumeration = {};
-  ASSERT_EQ(kPendingWaveDSingleMemo.size(), 2U);
+  ASSERT_EQ(kPendingWaveDSingleMemo.size(), 1U);
   ASSERT_EQ(kPendingWaveDUnionAgg.size(), 1U);
   ASSERT_EQ(kShadowedByJoinEnumeration.size(), 0U);
 
