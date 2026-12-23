@@ -9353,4 +9353,97 @@ TEST_F(SqlEngineExtraTest,
             (std::vector<Row>{Row({Value(int64_t{5}), Value(int64_t{5})})}));
 }
 
+TEST_F(SqlEngineExtraTest,
+       LogicalSelectCachesExactPlanAndInvalidatesOnStatsOrLiteralChange) {
+  if (!GoogleSqlFrontend::Available()) {
+    GTEST_SKIP() << "GoogleSQL frontend unavailable";
+  }
+  auto setup = database_->BeginContext();
+  RunSql(engine_.get(), &setup,
+         "CREATE TABLE lpc_date (d_sk INT64, d_year INT64)");
+  RunSql(engine_.get(), &setup,
+         "CREATE TABLE lpc_s (s_d INT64, s_k INT64, s_v INT64)");
+  RunSql(engine_.get(), &setup,
+         "CREATE TABLE lpc_w (w_d INT64, w_k INT64, w_v INT64)");
+  RunSql(engine_.get(), &setup,
+         "INSERT INTO lpc_date VALUES (1, 2000), (2, 2001), (3, 2002)");
+  RunSql(engine_.get(), &setup,
+         "INSERT INTO lpc_s VALUES (1, 1, 90), (2, 1, 10), (3, 1, 20)");
+  RunSql(engine_.get(), &setup,
+         "INSERT INTO lpc_w VALUES (1, 1, 80), (2, 1, 30), (3, 1, 40)");
+  ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+
+  const std::string sql =
+      "WITH yt AS ("
+      "  SELECT s_k AS k, d_year AS yr, SUM(s_v) AS total, 's' AS st "
+      "  FROM lpc_s, lpc_date WHERE s_d = d_sk GROUP BY s_k, d_year "
+      "  UNION ALL "
+      "  SELECT w_k AS k, d_year AS yr, SUM(w_v) AS total, 'w' AS st "
+      "  FROM lpc_w, lpc_date WHERE w_d = d_sk GROUP BY w_k, d_year"
+      ") "
+      "SELECT s1.k, s1.total, s2.total, w1.total, w2.total "
+      "FROM yt s1, yt s2, yt w1, yt w2 "
+      "WHERE s1.k = s2.k AND s1.k = w1.k AND s1.k = w2.k "
+      "  AND s1.st = 's' AND s2.st = 's' AND w1.st = 'w' AND w2.st = 'w' "
+      "  AND s1.yr = 2001 AND s2.yr = 2002 AND w1.yr = 2001 AND w2.yr = 2002";
+  const std::string diff_sql =
+      "WITH yt AS ("
+      "  SELECT s_k AS k, d_year AS yr, SUM(s_v) AS total, 's' AS st "
+      "  FROM lpc_s, lpc_date WHERE s_d = d_sk GROUP BY s_k, d_year "
+      "  UNION ALL "
+      "  SELECT w_k AS k, d_year AS yr, SUM(w_v) AS total, 'w' AS st "
+      "  FROM lpc_w, lpc_date WHERE w_d = d_sk GROUP BY w_k, d_year"
+      ") "
+      "SELECT s1.k, s1.total, s2.total, w1.total, w2.total "
+      "FROM yt s1, yt s2, yt w1, yt w2 "
+      "WHERE s1.k = s2.k AND s1.k = w1.k AND s1.k = w2.k "
+      "  AND s1.st = 's' AND s2.st = 's' AND w1.st = 'w' AND w2.st = 'w' "
+      "  AND s1.yr = 2000 AND s2.yr = 2002 AND w1.yr = 2000 AND w2.yr = 2002";
+
+  auto ro = database_->BeginReadOnlyContext();
+  const std::string plan = ExplainText(engine_.get(), &ro, "EXPLAIN " + sql);
+  const auto r1 = RunSql(engine_.get(), &ro, sql);
+  const uint64_t replays_after_fill = PlanCacheStats().replays.load();
+  const uint64_t inv_after_fill = PlanCacheStats().epoch_invalidations.load();
+  const uint64_t mm_after_fill = PlanCacheStats().parameter_mismatches.load();
+  const auto r2 = RunSql(engine_.get(), &ro, sql);
+  const uint64_t replays_after_hit = PlanCacheStats().replays.load();
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+
+  ASSERT_NE(plan.find("Rule: cte"), std::string::npos) << plan;
+  const std::vector<Row> expected_r1 = {
+      Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{20}),
+           Value(int64_t{30}), Value(int64_t{40})})};
+  EXPECT_EQ(r1, expected_r1);
+  EXPECT_EQ(r2, expected_r1);
+  EXPECT_EQ(replays_after_hit, replays_after_fill + 1);
+
+  auto mutate = database_->BeginContext();
+  RunSql(engine_.get(), &mutate, "INSERT INTO lpc_s VALUES (2, 1, 5)");
+  RunSql(engine_.get(), &mutate, "ANALYZE lpc_s");
+  ASSERT_EQ(mutate.PreCommit(), Status::kSuccess);
+
+  auto ro2 = database_->BeginReadOnlyContext();
+  const auto r3 = RunSql(engine_.get(), &ro2, sql);
+  const uint64_t replays_after_analyze = PlanCacheStats().replays.load();
+  const uint64_t inv_after_analyze =
+      PlanCacheStats().epoch_invalidations.load();
+  const auto r_diff = RunSql(engine_.get(), &ro2, diff_sql);
+  const uint64_t replays_after_diff = PlanCacheStats().replays.load();
+  const uint64_t mm_after_diff = PlanCacheStats().parameter_mismatches.load();
+  EXPECT_EQ(ro2.txn_.Abort(), Status::kSuccess);
+
+  EXPECT_EQ(replays_after_analyze, replays_after_hit);
+  EXPECT_GT(inv_after_analyze, inv_after_fill);
+  EXPECT_EQ(r3, (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{15}),
+                                       Value(int64_t{20}), Value(int64_t{30}),
+                                       Value(int64_t{40})})}));
+  EXPECT_EQ(replays_after_diff, replays_after_analyze);
+  EXPECT_GT(mm_after_diff, mm_after_fill);
+  EXPECT_EQ(r_diff,
+            (std::vector<Row>{
+                Row({Value(int64_t{1}), Value(int64_t{90}), Value(int64_t{20}),
+                     Value(int64_t{80}), Value(int64_t{40})})}));
+}
+
 }  // namespace tinylamb

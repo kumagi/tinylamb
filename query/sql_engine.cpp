@@ -10023,12 +10023,108 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         database_ == nullptr) {
       return nullopt;
     }
+    const bool may_cache_logical =
+        derived_plan_out == nullptr && !plan_cache_fingerprint_.empty() &&
+        !dml_fold_applied_ && allow_snapshot_proof_scans_ &&
+        IsCatalogClean(ctx, *database_) && !HasSessionLocalDefinitions() &&
+        !capture_pipeline_explain_ && !sel.ForUpdate() &&
+        (!plan_cache_source_sql_.empty() || plan_cache_parameters_.empty());
+    uint64_t logical_fill_catalog_id = 0;
+    uint64_t logical_fill_epoch = 0;
+    vector<pair<string, uint64_t>> logical_fill_stats_epochs;
+    if (may_cache_logical) {
+      logical_fill_catalog_id = database_->CatalogInstanceId();
+      logical_fill_epoch = database_->SchemaEpoch();
+      unordered_set<string> seen_tbls;
+      unordered_set<const SelStmt*> seen_stmts;
+      auto add_tbl = [&](string_view name) {
+        if (name.empty()) {
+          return;
+        }
+        string lower = AsciiToLower(name);
+        if (seen_tbls.insert(lower).second) {
+          logical_fill_stats_epochs.emplace_back(
+              lower, database_->TableStatsEpoch(lower));
+        }
+      };
+      auto walk_stmt = [&](auto&& self, const SelStmt& st) -> void {
+        if (!seen_stmts.insert(&st).second) {
+          return;
+        }
+        auto walk_expr = [&](const Expr& expr) {
+          if (!expr) {
+            return;
+          }
+          (void)AnyExpressionNode(expr, [&](const Expr& node) {
+            if (node && node->Type() == TT::kQueryExp &&
+                node->AsQueryExpression().Query()) {
+              self(self, *node->AsQueryExpression().Query());
+            }
+            return false;
+          });
+        };
+        for (const auto& [_, body] : st.WithQueries()) {
+          if (body) {
+            self(self, *body);
+          }
+        }
+        for (const SelSrc& ss : st.Sources()) {
+          add_tbl(ss.table);
+          if (ss.query) {
+            self(self, *ss.query);
+          }
+          walk_expr(ss.unnest);
+          walk_expr(ss.join_condition);
+        }
+        for (const NamedExpr& ne : st.SelectList()) {
+          walk_expr(ne.expression);
+        }
+        walk_expr(st.WhereClause());
+        walk_expr(st.Having());
+        walk_expr(st.Qualify());
+        for (const Expr& g : st.GroupBy()) {
+          walk_expr(g);
+        }
+        for (const Expr& d : st.DistinctOn()) {
+          walk_expr(d);
+        }
+        for (const auto& o : st.OrderBy()) {
+          walk_expr(o.expression);
+        }
+        for (const auto& br : st.UnionAll()) {
+          if (br) {
+            self(self, *br);
+          }
+        }
+        if (const auto& tree = st.GetSetOperationTree()) {
+          if (tree->first) {
+            self(self, *tree->first);
+          }
+          for (const auto& br : tree->branches) {
+            if (br) {
+              self(self, *br);
+            }
+          }
+        }
+      };
+      walk_stmt(walk_stmt, sel);
+      for (const auto& [name, tbl] : ctx.tables_) {
+        add_tbl(tbl ? string_view(tbl->GetSchema().Name()) : string_view(name));
+      }
+      rg::sort(logical_fill_stats_epochs,
+               [](const auto& a, const auto& b) { return a.first < b.first; });
+      if (ce_feedback_ != nullptr && !ctx.HasUncommittedStatsUpdate()) {
+        for (const auto& [tbl, ep] : logical_fill_stats_epochs) {
+          (void)ce_feedback_->SyncTableStatsEpoch(tbl, ep);
+        }
+      }
+    }
     auto plan_or = TryOptimizeLogicalSelect(sel, database_, ce_feedback_.get(),
                                             ctx, BuildOptimizerOptions());
     if (plan_or.HasValue() && plan_or.Value() != nullptr) {
-      clear_plan_cache_candidate();
       Plan logical_plan = plan_or.MoveValue();
       if (derived_plan_out != nullptr) {
+        clear_plan_cache_candidate();
         *derived_plan_out = std::move(logical_plan);
         return StatusOr<Executor>(Executor{});
       }
@@ -10042,9 +10138,47 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           result_column_names_.push_back(out_sc.GetColumn(i).Name().name);
         }
       }
-      return LowerAndWrap(std::move(logical_plan), ctx,
-                          capture_pipeline_explain_, MakeSubqueryExecutor(),
-                          &result_column_types_, &result_columns_);
+      const auto reuse = SearchReuseFor(logical_plan, plan_cache_source_sql_);
+      const bool can_cache_logical = may_cache_logical &&
+                                     reuse != SearchReuse::kNever &&
+                                     !logical_plan->OrderIsMeasured() &&
+                                     !logical_plan->DependsOnClusteredOrder() &&
+                                     !logical_plan->DependsOnSnapshotProof() &&
+                                     !logical_plan->ContainsParameterSlots();
+      if (!can_cache_logical) {
+        clear_plan_cache_candidate();
+      }
+      optional<HighQuery> prepared_logical;
+      auto exec_or = LowerAndWrap(
+          std::move(logical_plan), ctx, capture_pipeline_explain_,
+          MakeSubqueryExecutor(), &result_column_types_, &result_columns_, {},
+          can_cache_logical ? &prepared_logical : nullptr);
+      if (exec_or.HasValue() && can_cache_logical && prepared_logical &&
+          IsCatalogClean(ctx, *database_)) {
+        auto shape = make_shared<CompiledPlan::SelectShape>();
+        shape->bounded_search_sql = plan_cache_source_sql_;
+        shape->column_names = result_column_names_;
+        shape->column_types = result_column_types_;
+        shape->columns = result_columns_;
+        auto compiled = make_shared<CompiledPlan>();
+        compiled->kind = CompiledPlan::Kind::kSelect;
+        compiled->database = database_;
+        compiled->catalog_instance_id = logical_fill_catalog_id;
+        compiled->epoch = logical_fill_epoch;
+        compiled->table_stats_epochs = std::move(logical_fill_stats_epochs);
+        compiled->opt_bits = CurrentPlanOptToggleBits();
+        compiled->parameters = plan_cache_parameters_;
+        compiled->program =
+            make_shared<const HighQuery>(std::move(*prepared_logical));
+        compiled->retained_tables = CollectMapValues(ctx.tables_);
+        compiled->retained_stats = CollectMapValues(ctx.stats_);
+        compiled->select_shape = std::move(shape);
+        StoreCompiledPlanWithPsp(
+            ctx, database_, plan_cache_fingerprint_, logical_fill_catalog_id,
+            logical_fill_epoch, compiled->table_stats_epochs, QueryData{},
+            plan_cache_parameters_, /*enable_psp=*/false, std::move(compiled));
+      }
+      return exec_or;
     }
     if (!plan_or.HasValue()) {
       const SC code = plan_or.GetStatus().GetCode();
