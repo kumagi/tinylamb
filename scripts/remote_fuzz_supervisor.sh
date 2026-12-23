@@ -467,7 +467,7 @@ worker_3_loop() {
   while true; do
     run_one_slice 3 "sql_join" "sql_join_fuzzer_libfuzzer" "${SLICE_SECONDS}"
     run_one_slice 3 "sql_aggregate" "sql_aggregate_fuzzer_libfuzzer" "${SLICE_SECONDS}"
-    run_one_slice 3 "sql_join_nobc" "sql_join_fuzzer_libfuzzer" "$((SLICE_SECONDS / 2))" "TINYLAMB_DISABLE_BYTECODE=1"
+    run_one_slice 3 "sql_join_nobc" "sql_join_fuzzer_libfuzzer" "$((SLICE_SECONDS / 2))" "TINYLAMB_JIT_TIER=ast"
     sleep 1
   done
 }
