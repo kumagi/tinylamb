@@ -3755,4 +3755,157 @@ TEST(StatsV9CeFixesTest, JoinPerBucketMcvAndAscendingOorExtrapolation) {
   db->DeleteAll();
 }
 
+TEST(StatsV9CollectionTest, AutoConditionalAndCompositeLpNormsSoundness) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  ScopedEnvVar parallel_threads("TINYLAMB_MAX_THREADS", "4");
+  const std::string path = "auto_cond_lp_v9_" + RandomString(12);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    Schema sc_idx("fact_lp", {Column("k", ValueType::kInt64),
+                              Column("cat", ValueType::kInt64),
+                              Column("sub", ValueType::kInt64)});
+    Schema sc_plain("plain_lp", {Column("k", ValueType::kInt64),
+                                 Column("cat", ValueType::kInt64)});
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, t_idx, db->CreateTable(ctx, sc_idx));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "fact_lp",
+          IndexSchema("idx_k", {0}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "fact_lp",
+          IndexSchema("idx_k_sub", {0, 2}, {}, IndexMode::kNonUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, t2, db->GetTable(ctx, "fact_lp"));
+      // 17000 rows (>16K) to exercise the sketch path and >16 categories for
+      // residual overflow plus NULL bucket and skewed cat=1 / unique cat=2.
+      for (int64_t i = 0; i < 400; ++i) {
+        ASSERT_SUCCESS(
+            t2.Insert(ctx.txn_,
+                      Row({Value(int64_t{7}), Value(int64_t{1}), Value(i % 2)}))
+                .GetStatus());
+      }
+      for (int64_t i = 0; i < 200; ++i) {
+        ASSERT_SUCCESS(t2.Insert(ctx.txn_, Row({Value(1000 + i),
+                                                Value(int64_t{2}), Value(i)}))
+                           .GetStatus());
+      }
+      for (int64_t i = 0; i < 100; ++i) {
+        ASSERT_SUCCESS(
+            t2.Insert(ctx.txn_, Row({Value(int64_t{99}), Value(), Value(i)}))
+                .GetStatus());
+      }
+      for (int64_t i = 0; i < 16300; ++i) {
+        const int64_t cat = 3 + (i % 30);
+        ASSERT_SUCCESS(t2.Insert(ctx.txn_, Row({Value(2000 + (i % 5000)),
+                                                Value(cat), Value(i % 7)}))
+                           .GetStatus());
+      }
+      ASSIGN_OR_ASSERT_FAIL(Table, t_plain, db->CreateTable(ctx, sc_plain));
+      for (int64_t i = 0; i < 50; ++i) {
+        ASSERT_SUCCESS(t_plain.Insert(ctx.txn_, Row({Value(i), Value(i % 3)}))
+                           .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "fact_lp"));
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "plain_lp"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st_plain,
+                            db->GetStatistics(ro, "plain_lp"));
+      EXPECT_TRUE(st_plain.ExtendedStats() == nullptr ||
+                  st_plain.ExtendedStats()->empty());
+
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ro, "fact_lp"));
+      ASSERT_NE(st.ExtendedStats(), nullptr);
+      EXPECT_GT(st.LayoutGeneration(), 0U);
+      const ConditionalLpNorms* cond_lp = nullptr;
+      const ConditionalLpNorms* comp_lp = nullptr;
+      for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+        EXPECT_FALSE(e.user_declared);
+        EXPECT_FALSE(e.is_sampled);
+        const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload);
+        if (lp == nullptr) {
+          continue;
+        }
+        if (e.cols == std::vector<uint16_t>({0}) && lp->cond_col == 1) {
+          cond_lp = lp;
+        } else if (e.cols == std::vector<uint16_t>({0, 2}) &&
+                   lp->cond_col == kUnconditionalLpCondCol) {
+          comp_lp = lp;
+        }
+      }
+      ASSERT_NE(cond_lp, nullptr);
+      ASSERT_NE(comp_lp, nullptr);
+      ASSERT_EQ(comp_lp->buckets.size(), 1U);
+      EXPECT_EQ(comp_lp->buckets[0].cond_kind, 4U);
+      EXPECT_NE(comp_lp->buckets[0].exact_flags, 0U);
+      EXPECT_DOUBLE_EQ(comp_lp->buckets[0].l1, 17000.0);
+      // (k=7, sub=0) and (k=7, sub=1) each occur 200 times.
+      EXPECT_GE(comp_lp->buckets[0].linf, 200.0);
+
+      const ConditionalLpBucket* null_b = nullptr;
+      const ConditionalLpBucket* res_b = nullptr;
+      const ConditionalLpBucket* cat1_b = nullptr;
+      const ConditionalLpBucket* cat2_b = nullptr;
+      for (const ConditionalLpBucket& b : cond_lp->buckets) {
+        EXPECT_NE(b.exact_flags, 0U);
+        if (b.cond_kind == 3) null_b = &b;
+        if (b.cond_kind == 2) res_b = &b;
+        if (b.cond_kind == 0 && b.val_lo == Value(int64_t{1})) cat1_b = &b;
+        if (b.cond_kind == 0 && b.val_lo == Value(int64_t{2})) cat2_b = &b;
+      }
+      ASSERT_NE(null_b, nullptr);
+      EXPECT_DOUBLE_EQ(null_b->l1, 100.0);
+      EXPECT_GE(null_b->linf, 100.0);
+      ASSERT_NE(res_b, nullptr);
+      EXPECT_GT(res_b->l1, 0.0);
+      // Soundness: every bucket (or residual if evicted) upper-bounds truth.
+      const ConditionalLpBucket& eff1 = cat1_b != nullptr ? *cat1_b : *res_b;
+      EXPECT_GE(eff1.l1, 400.0);
+      EXPECT_GE(eff1.linf, 400.0);
+      const ConditionalLpBucket& eff2 = cat2_b != nullptr ? *cat2_b : *res_b;
+      EXPECT_GE(eff2.l1, 200.0);
+      if (cat2_b != nullptr) {
+        EXPECT_DOUBLE_EQ(cat2_b->linf, 1.0);
+      }
+
+      // ClearLayoutProofs clears exact_flags on every bucket.
+      TableStatistics cleared = st;
+      cleared.ClearLayoutProofs();
+      ASSERT_NE(cleared.ExtendedStats(), nullptr);
+      for (const ExtendedStatEntry& e : *cleared.ExtendedStats()) {
+        if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload)) {
+          for (const ConditionalLpBucket& b : lp->buckets) {
+            EXPECT_EQ(b.exact_flags, 0U);
+          }
+        }
+      }
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+  // Reopen confirms TLSTEXT9 persistence roundtrip.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ro, "fact_lp"));
+      ASSERT_NE(st.ExtendedStats(), nullptr);
+      EXPECT_GE(st.ExtendedStats()->size(), 2U);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    db->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb

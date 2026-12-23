@@ -79,6 +79,13 @@ constexpr size_t kDefaultLpCmWidth = 2048;
 constexpr size_t kMaxLpCmWidth = 16384;
 constexpr size_t kLpCmRows = 4;
 constexpr size_t kLpSpaceSavingCap = 256;
+constexpr size_t kMaxAutoCompositeLpEntries = 4;
+constexpr size_t kMaxAutoCondLpEntries = 4;
+constexpr size_t kMaxAutoCondBuckets = 16;
+constexpr size_t kCondLpExactKeyCap = kLpSpaceSavingCap;
+constexpr size_t kCondLpSketchWidth = 256;
+constexpr size_t kCompositeLpMaxSketchWidth = 1024;
+constexpr size_t kMaxCondValBytes = 128;
 constexpr size_t kMaxTrackedBigrams = 8192;
 constexpr size_t kMaxBigramScanBytes = size_t{64} << 10;
 constexpr size_t kMaxBigramIndexedScanBytes = size_t{1} << 20;
@@ -888,6 +895,49 @@ class LpNormSketch {
     ss_index_.reserve(kLpSpaceSavingCap * 2);
   }
 
+  // Exact O(|exact|) promotion from a deduplicated map of <= kLpSpaceSavingCap
+  // keys (eps == 0 for every inserted key).
+  [[nodiscard]] static std::unique_ptr<LpNormSketch> FromExactMap(
+      size_t cm_width, const FlatHashMap<uint64_t, uint64_t>& exact) {
+    auto sk = std::make_unique<LpNormSketch>(cm_width);
+    if (exact.size() > kLpSpaceSavingCap) {
+      sk->ss_valid_ = false;
+    }
+    for (const auto& [key_hash, cnt] : exact) {
+      if (cnt == 0) {
+        continue;
+      }
+      for (size_t r = 0; r < kLpCmRows; ++r) {
+        if (sk->row_saturated_[r]) {
+          continue;
+        }
+        const auto idx = static_cast<size_t>(
+            SplitMix64Finalizer(key_hash ^ kBigramCmsSeed[r]) & sk->mask_);
+        uint32_t& cell = sk->cm_[(r * sk->width_) + idx];
+        const uint64_t sum = static_cast<uint64_t>(cell) + cnt;
+        if (sum > std::numeric_limits<uint32_t>::max()) {
+          cell = std::numeric_limits<uint32_t>::max();
+          sk->row_saturated_[r] = true;
+        } else {
+          cell = static_cast<uint32_t>(sum);
+        }
+      }
+      if (sk->ss_valid_) {
+        const auto sid = static_cast<uint32_t>(sk->ss_slots_.size());
+        sk->ss_slots_.push_back(
+            SsSlot{.key = key_hash, .count = cnt, .eps = 0, .heap_pos = sid});
+        sk->ss_heap_.push_back(sid);
+        sk->ss_index_.emplace(key_hash, sid);
+      }
+    }
+    if (sk->ss_valid_) {
+      for (size_t i = sk->ss_heap_.size() / 2; i > 0; --i) {
+        sk->SiftDown(static_cast<uint32_t>(i - 1));
+      }
+    }
+    return sk;
+  }
+
   [[nodiscard]] static size_t EstimatedBytesForWidth(size_t w) noexcept {
     if (w == 0) {
       return 0;
@@ -1216,6 +1266,103 @@ class LpNormSketch {
   FlatHashMap<uint64_t, uint32_t> ss_index_;
   uint64_t ss_base_min_{0};
   bool ss_valid_{true};
+};
+
+// Compact, parallel-mergeable sound L_p accumulator for composite and
+// conditional LpBound entries. Keeps an exact map up to kCondLpExactKeyCap
+// distinct hashes (or just a row counter when `unique_keys == true`), then
+// promotes lazily to LpNormSketch(sketch_width).
+struct CompactLpCounter {
+  explicit CompactLpCounter(size_t width = kCondLpSketchWidth,
+                            bool unique_keys = false)
+      : sketch_width(width), is_unique(unique_keys) {}
+
+  void Add(uint64_t key_hash) {
+    ++total_nn;
+    if (is_unique) {
+      return;
+    }
+    if (sketch != nullptr) {
+      sketch->Add(key_hash);
+      return;
+    }
+    if (auto it = exact.find(key_hash); it != exact.end()) {
+      ++it->second;
+      return;
+    }
+    if (exact.size() < kCondLpExactKeyCap) {
+      exact.emplace(key_hash, 1ULL);
+      return;
+    }
+    sketch = LpNormSketch::FromExactMap(sketch_width, exact);
+    FlatHashMap<uint64_t, uint64_t>().swap(exact);
+    sketch->Add(key_hash);
+  }
+
+  void Merge(const CompactLpCounter& other) {
+    if (other.total_nn == 0) {
+      return;
+    }
+    total_nn += other.total_nn;
+    if (is_unique) {
+      return;
+    }
+    if (sketch == nullptr && other.sketch == nullptr &&
+        exact.size() + other.exact.size() <= kCondLpExactKeyCap) {
+      for (const auto& [k, c] : other.exact) {
+        if (auto it = exact.find(k); it != exact.end()) {
+          it->second += c;
+        } else {
+          exact.emplace(k, c);
+        }
+      }
+      return;
+    }
+    if (sketch == nullptr) {
+      sketch = LpNormSketch::FromExactMap(sketch_width, exact);
+      FlatHashMap<uint64_t, uint64_t>().swap(exact);
+    }
+    if (other.sketch != nullptr) {
+      sketch->Merge(*other.sketch);
+    } else {
+      auto tmp = LpNormSketch::FromExactMap(sketch_width, other.exact);
+      sketch->Merge(*tmp);
+    }
+  }
+
+  [[nodiscard]] std::optional<ExactLpNorms> ComputeBounds() const {
+    if (total_nn == 0) {
+      return ExactLpNorms{};
+    }
+    if (is_unique) {
+      return ComputeExactUniqueNorms(total_nn);
+    }
+    if (sketch != nullptr) {
+      return sketch->ComputeBounds(total_nn, 0);
+    }
+    long double s2 = 0.0L;
+    long double s4 = 0.0L;
+    uint64_t mx = 0;
+    for (const auto& [_, c] : exact) {
+      mx = std::max(mx, c);
+      const auto ld = static_cast<long double>(c);
+      const long double ld2 = ld * ld;
+      s2 += ld2;
+      s4 += ld2 * ld2;
+    }
+    return FinalizeExactLpNorms(total_nn, s2, s4, mx);
+  }
+
+  [[nodiscard]] size_t MemoryBytes() const noexcept {
+    return exact.MemoryBytes() +
+           (sketch != nullptr ? sketch->MemoryBytes() : 0);
+  }
+
+  size_t sketch_width{kCondLpSketchWidth};
+  bool is_unique{false};
+  uint64_t total_nn{0};
+  FlatHashMap<uint64_t, uint64_t> exact;
+  std::unique_ptr<LpNormSketch> sketch;
 };
 
 // Bounded, parallel-mergeable bigram document-frequency collector for kVarChar.
@@ -9899,6 +10046,155 @@ Status PopulatePhysicalIndexAndSynopsisStats(
   return Status::kSuccess;
 }
 
+struct CompositeLpSpec {
+  std::vector<uint16_t> cols;
+  std::vector<uint8_t> collations;
+  bool is_unique_no_double{false};
+};
+
+struct CondLpSpec {
+  uint16_t key_col{0};
+  uint8_t key_coll{0};
+  bool key_unique_no_double{false};
+  uint16_t cond_col{0};
+  uint8_t cond_coll{0};
+  bool cond_is_unsigned{false};
+};
+
+struct CondLpEntryBucket {
+  uint64_t cond_hash{0};
+  Value cond_val;
+  CompactLpCounter counter;
+};
+
+struct CondLpCollector {
+  CondLpCollector(size_t sketch_width, bool key_unique)
+      : width(sketch_width),
+        unique(key_unique),
+        null_bucket(sketch_width, key_unique),
+        residual_bucket(sketch_width, key_unique) {}
+
+  void Add(const Value& cond_val, uint8_t cond_coll, bool cond_is_unsigned,
+           uint64_t key_hash) {
+    if (cond_val.IsNull()) {
+      null_bucket.Add(key_hash);
+      return;
+    }
+    if ((cond_val.type == ValueType::kDouble &&
+         std::isnan(cond_val.value.double_value)) ||
+        (cond_val.type == ValueType::kVarChar &&
+         (cond_val.IsJson() ||
+          cond_val.value.varchar_value.size() > kMaxCondValBytes)) ||
+        (cond_val.type == ValueType::kInt64 &&
+         cond_val.IsUnsigned() != cond_is_unsigned)) {
+      residual_bucket.Add(key_hash);
+      return;
+    }
+    // Canonicalize -0.0 to +0.0 for deterministic equality bucket matching.
+    Value stored = cond_val;
+    if (stored.type == ValueType::kDouble && stored.value.double_value == 0.0) {
+      stored = Value(0.0);
+    }
+    const uint64_t ch = StatsHashValueV9(stored, cond_coll, kMcvHashSeed);
+    const Collation coll = CollationOf(cond_coll);
+    for (CondLpEntryBucket& b : exact_buckets) {
+      if (b.cond_hash == ch &&
+          CompareUnderCollation(b.cond_val, stored, coll) == 0) {
+        b.counter.Add(key_hash);
+        return;
+      }
+    }
+    if (exact_buckets.size() < kMaxAutoCondBuckets) {
+      exact_buckets.push_back(
+          CondLpEntryBucket{.cond_hash = ch,
+                            .cond_val = std::move(stored),
+                            .counter = CompactLpCounter(width, unique)});
+      exact_buckets.back().counter.Add(key_hash);
+      return;
+    }
+    overflowed = true;
+    residual_bucket.Add(key_hash);
+  }
+
+  // Sound parallel merge: whenever a worker overflowed, any value missing from
+  // that worker's tracked map may have contributed rows to its residual bucket
+  // and must therefore be folded into `residual_bucket`.
+  void Merge(const CondLpCollector& other, uint8_t cond_coll) {
+    null_bucket.Merge(other.null_bucket);
+    residual_bucket.Merge(other.residual_bucket);
+    const Collation coll = CollationOf(cond_coll);
+    std::vector<uint8_t> other_used(other.exact_buckets.size(), 0);
+    std::vector<CondLpEntryBucket> kept;
+    kept.reserve(std::min(kMaxAutoCondBuckets,
+                          exact_buckets.size() + other.exact_buckets.size()));
+    for (CondLpEntryBucket& b : exact_buckets) {
+      size_t match = other.exact_buckets.size();
+      for (size_t j = 0; j < other.exact_buckets.size(); ++j) {
+        if (other_used[j] == 0 &&
+            other.exact_buckets[j].cond_hash == b.cond_hash &&
+            CompareUnderCollation(other.exact_buckets[j].cond_val, b.cond_val,
+                                  coll) == 0) {
+          match = j;
+          break;
+        }
+      }
+      if (match < other.exact_buckets.size()) {
+        other_used[match] = 1;
+        b.counter.Merge(other.exact_buckets[match].counter);
+        kept.push_back(std::move(b));
+      } else if (other.overflowed) {
+        residual_bucket.Merge(b.counter);
+      } else {
+        kept.push_back(std::move(b));
+      }
+    }
+    for (size_t j = 0; j < other.exact_buckets.size(); ++j) {
+      if (other_used[j] != 0) {
+        continue;
+      }
+      if (overflowed) {
+        residual_bucket.Merge(other.exact_buckets[j].counter);
+      } else {
+        CondLpEntryBucket copy{.cond_hash = other.exact_buckets[j].cond_hash,
+                               .cond_val = other.exact_buckets[j].cond_val,
+                               .counter = CompactLpCounter(width, unique)};
+        copy.counter.Merge(other.exact_buckets[j].counter);
+        kept.push_back(std::move(copy));
+      }
+    }
+    overflowed = overflowed || other.overflowed;
+    if (kept.size() > kMaxAutoCondBuckets) {
+      std::ranges::sort(
+          kept, [](const CondLpEntryBucket& a, const CondLpEntryBucket& b) {
+            return a.counter.total_nn > b.counter.total_nn;
+          });
+      for (size_t i = kMaxAutoCondBuckets; i < kept.size(); ++i) {
+        residual_bucket.Merge(kept[i].counter);
+      }
+      kept.resize(kMaxAutoCondBuckets);
+      overflowed = true;
+    }
+    exact_buckets = std::move(kept);
+  }
+
+  [[nodiscard]] size_t MemoryBytes() const noexcept {
+    size_t total = sizeof(*this) + null_bucket.MemoryBytes() +
+                   residual_bucket.MemoryBytes() +
+                   (exact_buckets.capacity() * sizeof(CondLpEntryBucket));
+    for (const CondLpEntryBucket& b : exact_buckets) {
+      total = SatAddSize(total, b.counter.MemoryBytes());
+    }
+    return total;
+  }
+
+  size_t width{kCondLpSketchWidth};
+  bool unique{false};
+  bool overflowed{false};
+  std::vector<CondLpEntryBucket> exact_buckets;
+  CompactLpCounter null_bucket;
+  CompactLpCounter residual_bucket;
+};
+
 std::shared_ptr<const std::vector<ExtendedStatEntry>> BuildMultiColStatsEntries(
     const Schema& schema, const std::vector<ColumnStats>& cols,
     const RowSampleData* sample, size_t row_count, bool block_sampled,
@@ -10338,7 +10634,24 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
           schema, *stats_, row_sample_.get(), static_cast<size_t>(total_rows),
           /*block_sampled=*/false, options.ext_stats_defs);
       if (built_ext != nullptr) {
-        extended_stats_ = std::move(built_ext);
+        std::vector<ExtendedStatEntry> merged = *built_ext;
+        if (extended_stats_ != nullptr) {
+          size_t total_b = 0;
+          for (const ExtendedStatEntry& e : merged) {
+            total_b += e.EstimatedMemoryBytes();
+          }
+          for (const ExtendedStatEntry& e : *extended_stats_) {
+            const size_t eb = e.EstimatedMemoryBytes();
+            if (!e.user_declared && merged.size() < kMaxExtendedStatsEntries &&
+                eb <= kMaxExtendedStatBytes &&
+                total_b + eb <= kMaxExtendedStatsTotalBytes) {
+              total_b += eb;
+              merged.push_back(e);
+            }
+          }
+        }
+        extended_stats_ =
+            std::make_shared<std::vector<ExtendedStatEntry>>(std::move(merged));
       }
     }
     functional_deps_ = std::move(decoded.functional_deps);
@@ -10394,6 +10707,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     std::vector<ColumnCollector> collectors;
     std::vector<std::unique_ptr<VectorReservoir>> vector_reservoirs;
     std::vector<HllSketch> prefix_hlls;
+    std::vector<CompactLpCounter> comp_lp;
+    std::vector<CondLpCollector> cond_lp;
     std::vector<SampledRow> row_sample;
     size_t row_sample_mem_bytes{0};
     uint64_t row_sample_seen{0};
@@ -10411,6 +10726,12 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       }
       for (const HllSketch& h : prefix_hlls) {
         total = SatAddSize(total, h.MemoryBytes());
+      }
+      for (const CompactLpCounter& cl : comp_lp) {
+        total = SatAddSize(total, cl.MemoryBytes());
+      }
+      for (const CondLpCollector& cl : cond_lp) {
+        total = SatAddSize(total, cl.MemoryBytes());
       }
       for (const auto& vr : vector_reservoirs) {
         if (vr != nullptr) {
@@ -10614,8 +10935,149 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   }
   const size_t requested_workers =
       morsels.size() >= 2 ? ParallelWorkerCount(morsels.size()) : 1;
-  const size_t peak_per_worker =
-      est_worker_peak(sample_cap, allow_sketch, lp_cm_width);
+  std::vector<CompositeLpSpec> comp_lp_specs;
+  std::vector<CondLpSpec> cond_lp_specs;
+  const size_t comp_lp_width =
+      std::min(lp_cm_width, kCompositeLpMaxSketchWidth);
+  size_t per_w_lp_extra = 0;
+  if (!block_sampled && !is_subset && lp_cm_width >= kCondLpSketchWidth) {
+    // 1. Unconditional composite-key LpNorms for composite indexes.
+    for (size_t i = 0; i < target.IndexCount() &&
+                       comp_lp_specs.size() < kMaxAutoCompositeLpEntries;
+         ++i) {
+      const Index& idx = target.GetIndex(i);
+      if (idx.sc_.key_.size() < 2 ||
+          idx.sc_.key_.size() > kMaxMultiColStatsCols) {
+        continue;
+      }
+      std::vector<uint16_t> sorted;
+      bool ok = true;
+      for (const slot_t kc : idx.sc_.key_) {
+        if (kc >= col_count || !IsLpSketchType(schema.GetColumn(kc).Type())) {
+          ok = false;
+          break;
+        }
+        sorted.push_back(static_cast<uint16_t>(kc));
+      }
+      if (!ok) {
+        continue;
+      }
+      std::ranges::sort(sorted);
+      sorted.erase(std::ranges::unique(sorted).begin(), sorted.end());
+      if (sorted.size() < 2 ||
+          std::ranges::any_of(comp_lp_specs, [&](const CompositeLpSpec& s) {
+            return s.cols == sorted;
+          })) {
+        continue;
+      }
+      CompositeLpSpec spec;
+      spec.cols = std::move(sorted);
+      spec.collations.reserve(spec.cols.size());
+      bool has_double = false;
+      for (const uint16_t c : spec.cols) {
+        spec.collations.push_back(
+            static_cast<uint8_t>(schema.GetColumn(c).GetCollation()));
+        has_double =
+            has_double || schema.GetColumn(c).Type() == ValueType::kDouble;
+      }
+      spec.is_unique_no_double = idx.IsUnique() &&
+                                 spec.cols.size() == idx.sc_.key_.size() &&
+                                 !has_double;
+      comp_lp_specs.push_back(std::move(spec));
+    }
+    // 2. Conditional single-key LpNorms for indexed/FK keys paired with
+    //    low-NDV filter candidate columns.
+    std::vector<uint16_t> key_cands;
+    auto push_key = [&](uint16_t c) {
+      if (c >= col_count || !IsLpSketchType(schema.GetColumn(c).Type()) ||
+          std::ranges::find(key_cands, c) != key_cands.end()) {
+        return;
+      }
+      key_cands.push_back(c);
+    };
+    for (size_t i = 0; i < target.IndexCount(); ++i) {
+      const Index& idx = target.GetIndex(i);
+      if (idx.sc_.key_.size() == 1) {
+        push_key(static_cast<uint16_t>(idx.sc_.key_[0]));
+      }
+    }
+    for (const TableForeignKey& fk : target.AllForeignKeysForEstimation()) {
+      if (fk.child_columns.size() == 1) {
+        const int off = schema.Offset(ColumnName("", fk.child_columns[0]));
+        if (off >= 0) {
+          push_key(static_cast<uint16_t>(off));
+        }
+      }
+    }
+    for (const uint16_t kc : key_cands) {
+      if (cond_lp_specs.size() >= kMaxAutoCondLpEntries) {
+        break;
+      }
+      const bool k_uniq = is_unique_col[kc] &&
+                          schema.GetColumn(kc).Type() != ValueType::kDouble;
+      size_t added_for_k = 0;
+      for (size_t cc = 0; cc < col_count && added_for_k < 2 &&
+                          cond_lp_specs.size() < kMaxAutoCondLpEntries;
+           ++cc) {
+        if (cc == kc || is_vector_col[cc] || is_unique_col[cc]) {
+          continue;
+        }
+        const tinylamb::Column& ccol = schema.GetColumn(cc);
+        if (!IsLpSketchType(ccol.Type()) || ccol.Type() == ValueType::kBytes ||
+            (ccol.Type() == ValueType::kVarChar && ccol.GetCollation() != 0)) {
+          continue;
+        }
+        if (prev_stats != nullptr && cc < prev_stats->size() &&
+            (*prev_stats)[cc].IsMeasured() &&
+            (*prev_stats)[cc].Distinct() > kMaxAutoCondBuckets * 2) {
+          continue;
+        }
+        cond_lp_specs.push_back(CondLpSpec{
+            .key_col = kc,
+            .key_coll =
+                static_cast<uint8_t>(schema.GetColumn(kc).GetCollation()),
+            .key_unique_no_double = k_uniq,
+            .cond_col = static_cast<uint16_t>(cc),
+            .cond_coll = static_cast<uint8_t>(ccol.GetCollation()),
+            .cond_is_unsigned = ccol.IsUnsigned()});
+        ++added_for_k;
+      }
+    }
+    // Keep auto LpNorms strictly best-effort inside 1/2 of remaining grant.
+    const size_t base_peak =
+        SatMulSize(requested_workers,
+                   est_worker_peak(sample_cap, allow_sketch, lp_cm_width));
+    const size_t extra_budget =
+        avail_bytes > base_peak ? (avail_bytes - base_peak) / 2 : 0;
+    size_t per_w_comp = 0;
+    for (const CompositeLpSpec& s : comp_lp_specs) {
+      if (!s.is_unique_no_double) {
+        per_w_comp = SatAddSize(
+            per_w_comp, LpNormSketch::EstimatedBytesForWidth(comp_lp_width));
+      }
+    }
+    size_t per_w_cond = 0;
+    for (const CondLpSpec& s : cond_lp_specs) {
+      if (!s.key_unique_no_double) {
+        per_w_cond = SatAddSize(per_w_cond,
+                                SatMulSize(kMaxAutoCondBuckets + 2,
+                                           LpNormSketch::EstimatedBytesForWidth(
+                                               kCondLpSketchWidth)));
+      }
+    }
+    if (SatMulSize(requested_workers, SatAddSize(per_w_comp, per_w_cond)) >
+        extra_budget) {
+      cond_lp_specs.clear();
+      per_w_cond = 0;
+      if (SatMulSize(requested_workers, per_w_comp) > extra_budget) {
+        comp_lp_specs.clear();
+        per_w_comp = 0;
+      }
+    }
+    per_w_lp_extra = SatAddSize(per_w_comp, per_w_cond);
+  }
+  const size_t peak_per_worker = SatAddSize(
+      est_worker_peak(sample_cap, allow_sketch, lp_cm_width), per_w_lp_extra);
   const size_t max_workers_by_mem =
       peak_per_worker > 0 ? std::max<size_t>(1, avail_bytes / peak_per_worker)
                           : 1;
@@ -10628,6 +11090,15 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     workers[w].collectors.reserve(col_count);
     workers[w].vector_reservoirs.resize(col_count);
     workers[w].prefix_hlls.resize(total_prefix_hlls);
+    workers[w].comp_lp.reserve(comp_lp_specs.size());
+    for (const CompositeLpSpec& cs : comp_lp_specs) {
+      workers[w].comp_lp.emplace_back(comp_lp_width, cs.is_unique_no_double);
+    }
+    workers[w].cond_lp.reserve(cond_lp_specs.size());
+    for (const CondLpSpec& cs : cond_lp_specs) {
+      workers[w].cond_lp.emplace_back(kCondLpSketchWidth,
+                                      cs.key_unique_no_double);
+    }
     for (size_t i = 0; i < col_count; ++i) {
       const tinylamb::Column& col = schema.GetColumn(i);
       workers[w].collectors.emplace_back(
@@ -10695,6 +11166,38 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
             }
           }
         }
+        for (size_t ci = 0; ci < comp_lp_specs.size(); ++ci) {
+          const CompositeLpSpec& cs = comp_lp_specs[ci];
+          bool any_null = false;
+          uint64_t h = kMultiColTupleHashSeed;
+          for (size_t k = 0; k < cs.cols.size(); ++k) {
+            const Value& v = row[cs.cols[k]];
+            if (v.IsNull()) {
+              any_null = true;
+              break;
+            }
+            if (!cs.is_unique_no_double) {
+              h = HashCombine64(h, StatsHashValueV9(v, cs.collations[k],
+                                                    kMultiColTupleHashSeed));
+            }
+          }
+          if (!any_null) {
+            ws.comp_lp[ci].Add(SplitMix64Finalizer(h));
+          }
+        }
+        for (size_t ci = 0; ci < cond_lp_specs.size(); ++ci) {
+          const CondLpSpec& cs = cond_lp_specs[ci];
+          const Value& kv = row[cs.key_col];
+          if (kv.IsNull()) {
+            continue;
+          }
+          const uint64_t kh =
+              cs.key_unique_no_double
+                  ? 0ULL
+                  : StatsHashValueV9(kv, cs.key_coll, kMcvHashSeed);
+          ws.cond_lp[ci].Add(row[cs.cond_col], cs.cond_coll,
+                             cs.cond_is_unsigned, kh);
+        }
         for (size_t i = 0; i < col_count; ++i) {
           if (collect_col[i] == 0) {
             continue;
@@ -10745,6 +11248,13 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     for (size_t h = 0; h < total_prefix_hlls; ++h) {
       workers[0].prefix_hlls[h].Merge(workers[w].prefix_hlls[h]);
     }
+    for (size_t ci = 0; ci < comp_lp_specs.size(); ++ci) {
+      workers[0].comp_lp[ci].Merge(workers[w].comp_lp[ci]);
+    }
+    for (size_t ci = 0; ci < cond_lp_specs.size(); ++ci) {
+      workers[0].cond_lp[ci].Merge(workers[w].cond_lp[ci],
+                                   cond_lp_specs[ci].cond_coll);
+    }
     for (size_t i = 0; i < col_count; ++i) {
       if (collect_col[i] == 0) {
         continue;
@@ -10769,6 +11279,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     std::vector<std::unique_ptr<VectorReservoir>>().swap(
         workers[w].vector_reservoirs);
     std::vector<HllSketch>().swap(workers[w].prefix_hlls);
+    std::vector<CompactLpCounter>().swap(workers[w].comp_lp);
+    std::vector<CondLpCollector>().swap(workers[w].cond_lp);
     std::vector<SampledRow>().swap(workers[w].row_sample);
     workers[w].row_sample_mem_bytes = 0;
     workers[w].mem.ReleaseAll();
@@ -11057,6 +11569,136 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     extended_stats_ = BuildMultiColStatsEntries(
         schema, *stats_, row_sample_.get(), row_count_, block_sampled,
         options.ext_stats_defs);
+    if (!comp_lp_specs.empty() || !cond_lp_specs.empty()) {
+      std::vector<ExtendedStatEntry> combined;
+      if (extended_stats_ != nullptr) {
+        combined = *extended_stats_;
+      }
+      size_t total_ext_bytes = 0;
+      for (const ExtendedStatEntry& e : combined) {
+        total_ext_bytes = SatAddSize(total_ext_bytes, e.EstimatedMemoryBytes());
+      }
+      auto try_append = [&](ExtendedStatEntry entry) {
+        const size_t eb = entry.EstimatedMemoryBytes();
+        if (combined.size() < kMaxExtendedStatsEntries &&
+            eb <= kMaxExtendedStatBytes &&
+            SatAddSize(total_ext_bytes, eb) <= kMaxExtendedStatsTotalBytes) {
+          total_ext_bytes += eb;
+          combined.push_back(std::move(entry));
+        }
+      };
+      const uint8_t ex_flags = (new_layout_gen != 0 && !block_sampled)
+                                   ? uint8_t{0x03U}
+                                   : uint8_t{0x00U};
+      for (size_t ci = 0; ci < comp_lp_specs.size(); ++ci) {
+        const auto ub = workers[0].comp_lp[ci].ComputeBounds();
+        if (!ub.has_value() || workers[0].comp_lp[ci].total_nn == 0) {
+          continue;
+        }
+        ConditionalLpNorms payload;
+        payload.cond_col = kUnconditionalLpCondCol;
+        payload.buckets.push_back(ConditionalLpBucket{.cond_kind = 4,
+                                                      .bucket_flags = 0,
+                                                      .exact_flags = ex_flags,
+                                                      .val_lo = {},
+                                                      .val_hi = {},
+                                                      .l1 = ub->l1,
+                                                      .l2 = ub->l2,
+                                                      .l4 = ub->l4,
+                                                      .linf = ub->linf});
+        try_append(ExtendedStatEntry{.user_declared = false,
+                                     .is_sampled = false,
+                                     .stat_name = {},
+                                     .cols = comp_lp_specs[ci].cols,
+                                     .payload = std::move(payload)});
+      }
+      for (size_t ci = 0; ci < cond_lp_specs.size(); ++ci) {
+        const CondLpSpec& cs = cond_lp_specs[ci];
+        CondLpCollector& col = workers[0].cond_lp[ci];
+        if (col.exact_buckets.empty() && col.null_bucket.total_nn == 0) {
+          continue;
+        }
+        const ColumnStats& cond_cs = (*stats_)[cs.cond_col];
+        const StatsColumnSpec cond_spec{.type = cond_cs.Type(),
+                                        .collation = cond_cs.CollationId(),
+                                        .is_unsigned = cond_cs.IsUnsigned(),
+                                        .is_json = cond_cs.IsJson()};
+        const Collation coll = CollationOf(cs.cond_coll);
+        std::ranges::sort(col.exact_buckets, [&](const CondLpEntryBucket& a,
+                                                 const CondLpEntryBucket& b) {
+          return CompareUnderCollation(a.cond_val, b.cond_val, coll) < 0;
+        });
+        ConditionalLpNorms payload;
+        payload.cond_col = cs.cond_col;
+        bool ok = true;
+        for (const CondLpEntryBucket& b : col.exact_buckets) {
+          if (!IsValidStatsValueV9(b.cond_val, cond_spec,
+                                   /*allow_nan=*/false)) {
+            col.residual_bucket.Merge(b.counter);
+            continue;
+          }
+          const auto ub = b.counter.ComputeBounds();
+          if (!ub.has_value()) {
+            ok = false;
+            break;
+          }
+          payload.buckets.push_back(ConditionalLpBucket{.cond_kind = 0,
+                                                        .bucket_flags = 0,
+                                                        .exact_flags = ex_flags,
+                                                        .val_lo = b.cond_val,
+                                                        .val_hi = {},
+                                                        .l1 = ub->l1,
+                                                        .l2 = ub->l2,
+                                                        .l4 = ub->l4,
+                                                        .linf = ub->linf});
+        }
+        if (!ok || (payload.buckets.empty() && col.null_bucket.total_nn == 0)) {
+          continue;
+        }
+        if (col.null_bucket.total_nn > 0) {
+          const auto ub = col.null_bucket.ComputeBounds();
+          if (!ub.has_value()) {
+            continue;
+          }
+          payload.buckets.push_back(ConditionalLpBucket{.cond_kind = 3,
+                                                        .bucket_flags = 0,
+                                                        .exact_flags = ex_flags,
+                                                        .val_lo = {},
+                                                        .val_hi = {},
+                                                        .l1 = ub->l1,
+                                                        .l2 = ub->l2,
+                                                        .l4 = ub->l4,
+                                                        .linf = ub->linf});
+        }
+        if (col.residual_bucket.total_nn > 0 || !col.overflowed) {
+          const auto ub = col.residual_bucket.ComputeBounds();
+          if (!ub.has_value()) {
+            continue;
+          }
+          payload.buckets.push_back(ConditionalLpBucket{.cond_kind = 2,
+                                                        .bucket_flags = 0,
+                                                        .exact_flags = ex_flags,
+                                                        .val_lo = {},
+                                                        .val_hi = {},
+                                                        .l1 = ub->l1,
+                                                        .l2 = ub->l2,
+                                                        .l4 = ub->l4,
+                                                        .linf = ub->linf});
+        }
+        if (!payload.buckets.empty() &&
+            payload.buckets.size() <= kMaxConditionalLpBuckets) {
+          try_append(ExtendedStatEntry{.user_declared = false,
+                                       .is_sampled = false,
+                                       .stat_name = {},
+                                       .cols = {cs.key_col},
+                                       .payload = std::move(payload)});
+        }
+      }
+      extended_stats_ = combined.empty()
+                            ? nullptr
+                            : std::make_shared<std::vector<ExtendedStatEntry>>(
+                                  std::move(combined));
+    }
   }
   functional_deps_ = DetectFunctionalDependencies(
       schema, *stats_, row_sample_.get(), fd_exact, row_count_, &fd_priority,
