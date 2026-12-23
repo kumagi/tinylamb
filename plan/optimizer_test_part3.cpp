@@ -9651,4 +9651,75 @@ TEST_F(OptimizerTest, PushProjectionThroughSelectionAndSingleJoinPrunesLeft) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST_F(OptimizerTest, PruneDeadPassThroughProjectionBelowAggAndSelection) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(
+        Table, tbl,
+        rs_->CreateTable(
+            setup, Schema("pdp_t", {Column("grp", ValueType::kInt64),
+                                    Column("flt", ValueType::kInt64),
+                                    Column("drop_c", ValueType::kVarChar)})));
+    ASSERT_SUCCESS(
+        tbl.Insert(setup.txn_,
+                   Row({Value(int64_t{1}), Value(int64_t{5}), Value("unused")}))
+            .GetStatus());
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "pdp_t"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  auto scan = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{.operation = cascades::LogicalOperator::kScan,
+                                  .table = "pdp_t"},
+      {}, {"pdp_t"});
+  auto proj = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kProjection,
+          .target_list = {
+              NamedExpression("", ColumnValueExp(ColumnName("pdp_t", "grp"))),
+              NamedExpression("", ColumnValueExp(ColumnName("pdp_t", "flt"))),
+              NamedExpression("",
+                              ColumnValueExp(ColumnName("pdp_t", "drop_c"))),
+              NamedExpression("__sq_1", ConstantValueExp(Value(int64_t{3})))}},
+      std::move(scan), "decorr_agg_proj");
+  auto sel = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kSelection,
+          .predicate = BinaryExpressionExp(
+              ColumnValueExp(ColumnName("pdp_t", "flt")),
+              BinaryOperation::kGreaterThan, ColumnValueExp("__sq_1"))},
+      std::move(proj));
+  auto agg = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kAggregation,
+          .predicate = BinaryExpressionExp(ColumnValueExp("__gw_agg_0"),
+                                           BinaryOperation::kGreaterThanEquals,
+                                           ConstantValueExp(Value(int64_t{1}))),
+          .target_list = {NamedExpression(
+              "__gw_agg_0",
+              AggregateExpressionExp(AggregationType::kCount,
+                                     ConstantValueExp(Value(int64_t{1}))))},
+          .grouping_sets = {ColumnValueExp(ColumnName("pdp_t", "grp"))}},
+      std::move(sel));
+
+  LogicalQuery lq;
+  lq.tree.root = std::move(agg);
+  lq.base_tables = {{"pdp_t", "pdp_t"}};
+
+  TransactionContext ctx = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                        Optimizer::OptimizeLogical(std::move(lq), ctx));
+  std::ostringstream dump;
+  res.plan->Dump(dump, 0);
+  const std::string s = dump.str();
+  EXPECT_NE(s.find("pdp_t.grp"), std::string::npos) << s;
+  EXPECT_NE(s.find("pdp_t.flt"), std::string::npos) << s;
+  EXPECT_EQ(s.find("drop_c"), std::string::npos) << s;
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb

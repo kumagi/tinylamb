@@ -3704,6 +3704,115 @@ size_t SimplifyProjectionsRec(const Memo& m,
   for (auto& kid : node->kids) {
     rw += SimplifyProjectionsRec(m, kid);
   }
+  // Prune unused bare pass-through columns from a kProjection sitting beneath
+  // kAggregation (optionally separated by kSelection filters), e.g. wide
+  // pass-through lists emitted by decorr_agg_proj.
+  if (node->expr.operation == LO::kAggregation && node->kids.size() == 1 &&
+      node->kids[0]) {
+    LogicalNode* cur = node->kids[0].get();
+    std::vector<const Expr*> sel_preds;
+    while (cur != nullptr && cur->expr.operation == LO::kSelection &&
+           cur->kids.size() == 1 && cur->kids[0] &&
+           cur->expr.target_list.empty() &&
+           cur->expr.output_schema.ColumnCount() == 0) {
+      if (rd::HasPred(cur->expr)) {
+        sel_preds.push_back(&*cur->expr.predicate);
+      }
+      cur = cur->kids[0].get();
+    }
+    if (cur != nullptr && cur->expr.operation == LO::kProjection &&
+        cur->kids.size() == 1 && cur->expr.target_list.size() > 1 &&
+        cur->expr.output_schema.ColumnCount() == 0) {
+      const LE& agg = node->expr;
+      const TVec& ptl = cur->expr.target_list;
+      std::vector<bool> keep(ptl.size(), false);
+      size_t kept = 0;
+      for (size_t i = 0; i < ptl.size(); ++i) {
+        if (!rd::IsCol(ptl[i].expression)) {
+          keep[i] = true;
+          ++kept;
+        }
+      }
+      bool ok = true;
+      const auto mark_col = [&](const Col& c, bool skip_agg_alias) {
+        if (c.name.empty() || c.name == "*") {
+          return;
+        }
+        if (skip_agg_alias && rg::any_of(agg.target_list, [&](const NE& t) {
+              return !t.name.empty() && rd::ContainsAggregate(t.expression) &&
+                     (t.name == c.ToString() ||
+                      (c.schema.empty() && IdentifierEquals(t.name, c.name)));
+            })) {
+          return;
+        }
+        bool matched = false;
+        for (size_t i = 0; i < ptl.size(); ++i) {
+          const NE& ne = ptl[i];
+          const bool name_hit =
+              !ne.name.empty() &&
+              (ne.name == c.ToString() ||
+               (c.schema.empty() && IdentifierEquals(ne.name, c.name)));
+          const bool col_hit =
+              rd::IsCol(ne.expression) &&
+              (rd::ColOf(ne.expression) == c ||
+               (c.schema.empty() &&
+                IdentifierEquals(rd::ColOf(ne.expression).name, c.name)));
+          if (name_hit || col_hit) {
+            if (!keep[i]) {
+              keep[i] = true;
+              ++kept;
+            }
+            matched = true;
+          }
+        }
+        if (!matched) {
+          ok = false;
+        }
+      };
+      const auto mark_expr = [&](const Expr& e, bool skip_agg_alias) {
+        if (!e || !ok) {
+          return;
+        }
+        if (ExpressionContainsQuery(e)) {
+          ok = false;
+          return;
+        }
+        for (const Col& c : e->TouchedColumns()) {
+          mark_col(c, skip_agg_alias);
+          if (!ok) {
+            return;
+          }
+        }
+      };
+      for (const Expr& e : agg.grouping_sets) {
+        mark_expr(e, false);
+      }
+      for (const Expr& e : agg.partition_by) {
+        mark_expr(e, false);
+      }
+      for (const NE& t : agg.target_list) {
+        mark_expr(t.expression, false);
+      }
+      if (rd::HasPred(agg)) {
+        mark_expr(*agg.predicate, true);
+      }
+      for (const Expr* sp : sel_preds) {
+        mark_expr(*sp, false);
+      }
+      if (ok && kept > 0 && kept < ptl.size()) {
+        TVec narrowed;
+        narrowed.reserve(kept);
+        for (size_t i = 0; i < ptl.size(); ++i) {
+          if (keep[i]) {
+            narrowed.push_back(ptl[i]);
+          }
+        }
+        cur->expr.target_list = std::move(narrowed);
+        cur->is_base_group = false;
+        ++rw;
+      }
+    }
+  }
   if (node->expr.operation != LO::kProjection || node->kids.size() != 1) {
     return rw;
   }
