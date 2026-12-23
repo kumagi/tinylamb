@@ -41,7 +41,9 @@
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/column_value.hpp"
+#include "expression/stage_opt.hpp"
 #include "expression/unary_expression.hpp"
+#include "table/pax_chunk/pax_chunk.hpp"
 #include "transaction/transaction.hpp"
 #include "type/collation.hpp"
 
@@ -55,6 +57,34 @@ struct OocHashJoinContext::TupleResidual {
   BatchExpression::Binding program;
   mutable LambSelectionKernel selection;
   size_t threshold{JitDefaultThresholdRows()};
+};
+
+struct OocHashJoinContext::DictCodeJoinIndex {
+  static constexpr uint32_t kMaxDictEntries = 4096;
+  static constexpr size_t kMaxCapturedEntryBytes = size_t{64} << 10;
+
+  CodecDesc build_codec{};
+  bool case_insensitive{false};
+  bool single_source_dict{false};
+  std::vector<std::string> entry_storage;
+  std::vector<std::string_view> entry_views;
+  std::vector<uint32_t> code_heads;
+  std::vector<uint32_t> code_next;
+  std::vector<uint32_t> code_counts;
+};
+
+struct OocHashJoinContext::DictJoinRemapCache {
+  uint64_t probe_dict_id{0};
+  uint64_t probe_dict_gen{0};
+  uint32_t probe_dict_size{0};
+  uint8_t probe_collation{0};
+  DictJoinStrategy strategy{DictJoinStrategy::kDecode};
+  bool valid{false};
+  bool tile_active{false};
+  bool many_to_one{false};
+  bool check_partial_frozen{false};
+  std::vector<uint32_t> remap;
+  std::vector<std::string_view> probe_views_scratch;
 };
 
 namespace {
@@ -1990,6 +2020,845 @@ Status ProbeTupleBatch(
 bool ShouldCountSmallBuildRf(const JoinCtx& jc) noexcept {
   return jc.small_build_runtime_filter && !jc.dynamic_filter_published &&
          jc.runtime_filter == nullptr && jc.spec.kind == JoinKind::kInner;
+}
+
+uint8_t CollationTag(Collation c) noexcept {
+  switch (c) {
+    case Collation::kNone:
+      return 0;
+    case Collation::kBinary:
+      return 1;
+    case Collation::kCaseInsensitive:
+      return 2;
+  }
+  return 0;
+}
+
+bool IsDictCodeJoinEligibleSpec(const JoinCtx& jc) noexcept {
+  const Spec& spec = jc.spec;
+  if (jc.any_null_safe || spec.residual_predicate != nullptr) {
+    return false;
+  }
+  const auto& bcols = BuildCols(spec);
+  const auto& pcols = ProbeCols(spec);
+  if (bcols.size() != 1 || pcols.size() != 1) {
+    return false;
+  }
+  const Schema& bschema = BuildSchema(spec);
+  const Schema& pschema = ProbeSchema(spec);
+  if (bcols[0] >= bschema.ColumnCount() || pcols[0] >= pschema.ColumnCount()) {
+    return false;
+  }
+  const ValueType btype = bschema.GetColumn(bcols[0]).Type();
+  const ValueType ptype = pschema.GetColumn(pcols[0]).Type();
+  if (btype != ptype ||
+      (btype != ValueType::kVarChar && btype != ValueType::kBytes)) {
+    return false;
+  }
+  const bool is_semi = (spec.kind == JoinKind::kSemi && !spec.build_left);
+  const bool is_anti =
+      !spec.build_left &&
+      (spec.kind == JoinKind::kAnti ||
+       (spec.kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
+  const bool is_outer =
+      (spec.kind == JoinKind::kLeftOuter ||
+       spec.kind == JoinKind::kRightOuter || spec.kind == JoinKind::kFullOuter);
+  return spec.kind == JoinKind::kInner || is_semi || is_anti || is_outer;
+}
+
+void ReleaseBuildDictSnapshot(OocHashBuildSink::BuildDictSnapshot* snap,
+                              size_t* mem_bytes, BatchCache* cache) noexcept {
+  if (snap == nullptr) return;
+  if (snap->entries_charged_bytes > 0) {
+    if (mem_bytes != nullptr) {
+      *mem_bytes = *mem_bytes >= snap->entries_charged_bytes
+                       ? (*mem_bytes - snap->entries_charged_bytes)
+                       : 0;
+    }
+    if (cache != nullptr) {
+      cache->Release(snap->entries_charged_bytes);
+    }
+    snap->entries_charged_bytes = 0;
+  }
+  FreeContainer(snap->entries);
+}
+
+void ObserveBuildDictTile(const JoinCtx& jc, const TileView& input,
+                          OocHashBuildSink::BuildDictSnapshot* snap,
+                          size_t* mem_bytes, size_t budget,
+                          BatchCache* cache) noexcept {
+  using State = OocHashBuildSink::BuildDictSnapshot::State;
+  if (snap == nullptr || snap->state == State::kMixed || input.Empty()) {
+    return;
+  }
+  if (!IsDictCodeJoinEligibleSpec(jc)) {
+    ReleaseBuildDictSnapshot(snap, mem_bytes, cache);
+    snap->state = State::kMixed;
+    return;
+  }
+  const slot_t bcol_slot = BuildCols(jc.spec)[0];
+  if (bcol_slot >= input.ColumnCount()) {
+    ReleaseBuildDictSnapshot(snap, mem_bytes, cache);
+    snap->state = State::kMixed;
+    return;
+  }
+  const TileColumnView& bcol = input.Col(bcol_slot);
+  const uint8_t cb = bcol.meta.dict.code_bytes;
+  const bool dict_ok =
+      bcol.encoding == TileEncoding::kDict &&
+      bcol.phys_type.kind == PhysTypeKind::kSlice16 && !bcol.is_heterogeneous &&
+      !bcol.is_json && !bcol.has_mixed_collation &&
+      bcol.meta.dict.dict_id != 0 && bcol.meta.dict.gen != 0 &&
+      bcol.meta.dict.dict_size > 0 &&
+      bcol.meta.dict.dict_size <=
+          OocHashJoinContext::DictCodeJoinIndex::kMaxDictEntries &&
+      bcol.meta.dict.values != nullptr && (cb == 1 || cb == 2 || cb == 4);
+  if (!dict_ok) {
+    ReleaseBuildDictSnapshot(snap, mem_bytes, cache);
+    snap->state = State::kMixed;
+    return;
+  }
+  if (snap->state == State::kSingleDict) {
+    if (snap->dict_id == bcol.meta.dict.dict_id &&
+        snap->dict_gen == bcol.meta.dict.gen &&
+        snap->dict_size == bcol.meta.dict.dict_size && snap->code_bytes == cb &&
+        snap->collation == bcol.collation &&
+        snap->value_type == bcol.logical_type) {
+      return;
+    }
+    ReleaseBuildDictSnapshot(snap, mem_bytes, cache);
+    snap->state = State::kMixed;
+    return;
+  }
+  const auto* slices = static_cast<const StringSlice*>(bcol.meta.dict.values);
+  const uint32_t dsz = bcol.meta.dict.dict_size;
+  size_t total_str_bytes = 0;
+  for (uint32_t i = 0; i < dsz; ++i) {
+    total_str_bytes += slices[i].length;
+    if (total_str_bytes >
+        OocHashJoinContext::DictCodeJoinIndex::kMaxCapturedEntryBytes) {
+      snap->state = State::kMixed;
+      return;
+    }
+  }
+  const size_t charge =
+      dsz * sizeof(std::string) + total_str_bytes + size_t{64};
+  if (budget > 0 && mem_bytes != nullptr &&
+      WillAddExceed(*mem_bytes, charge, budget)) {
+    snap->state = State::kMixed;
+    return;
+  }
+  if (cache != nullptr && !cache->Reserve(charge)) {
+    snap->state = State::kMixed;
+    return;
+  }
+  std::vector<std::string> copied;
+  const Status st = RunAllocSafe(
+      [&]() {
+        copied.reserve(dsz);
+        for (uint32_t i = 0; i < dsz; ++i) {
+          copied.emplace_back(slices[i].View());
+        }
+      },
+      "dict join build snapshot alloc failed");
+  if (!st.ok()) {
+    if (cache != nullptr) {
+      cache->Release(charge);
+    }
+    snap->state = State::kMixed;
+    return;
+  }
+  if (mem_bytes != nullptr) {
+    *mem_bytes += charge;
+  }
+  snap->state = State::kSingleDict;
+  snap->dict_id = bcol.meta.dict.dict_id;
+  snap->dict_gen = bcol.meta.dict.gen;
+  snap->dict_size = dsz;
+  snap->code_bytes = cb;
+  snap->collation = bcol.collation;
+  snap->value_type = bcol.logical_type;
+  snap->entries = std::move(copied);
+  snap->entries_charged_bytes = charge;
+}
+
+Status BuildDictCodeJoinIndex(PipelineContext* ctx, OocHashJoinContext& jc,
+                              OocHashBuildSink::BuildDictSnapshot* build_dict,
+                              size_t* mem_bytes, size_t budget) {
+  const ScopeExit cleanup_snap([&]() noexcept {
+    ReleaseBuildDictSnapshot(build_dict, mem_bytes,
+                             jc.resident_grant_cache.get());
+  });
+  if (jc.spilled || !IsDictCodeJoinEligibleSpec(jc)) {
+    return Status::kSuccess;
+  }
+  const bool use_tuples = jc.tuple_index_ready && jc.build_tuples.has_value() &&
+                          !jc.build_tuple_ptrs.empty();
+  const bool use_rows = !use_tuples && !jc.build_rows.empty();
+  if (!use_tuples && !use_rows) {
+    return Status::kSuccess;
+  }
+  const size_t bn =
+      use_tuples ? jc.build_tuple_ptrs.size() : jc.build_rows.size();
+  if (bn == 0 || bn >= static_cast<size_t>(kTupleNil)) {
+    return Status::kSuccess;
+  }
+  const Spec& spec = jc.spec;
+  const slot_t bcol = BuildCols(spec)[0];
+  const slot_t pcol = ProbeCols(spec)[0];
+  const Schema& bschema = BuildSchema(spec);
+  const Schema& pschema = ProbeSchema(spec);
+  const ValueType btype = bschema.GetColumn(bcol).Type();
+  const Collation b_schema_coll =
+      CollationOf(bschema.GetColumn(bcol).GetCollation());
+  const Collation p_schema_coll =
+      CollationOf(pschema.GetColumn(pcol).GetCollation());
+  if ((b_schema_coll == Collation::kBinary &&
+       p_schema_coll == Collation::kCaseInsensitive) ||
+      (b_schema_coll == Collation::kCaseInsensitive &&
+       p_schema_coll == Collation::kBinary)) {
+    return Status::kSuccess;
+  }
+  const bool ci = btype == ValueType::kVarChar &&
+                  (b_schema_coll == Collation::kCaseInsensitive ||
+                   p_schema_coll == Collation::kCaseInsensitive ||
+                   (!jc.build_key_ci.empty() && jc.build_key_ci[0] != 0));
+  const ooc::TupleRowLayout* bl =
+      use_tuples ? &jc.build_tuples->Layout() : nullptr;
+  if (use_tuples && (bcol >= bl->ColumnCount() || bl->TypeAt(bcol) != btype)) {
+    return Status::kSuccess;
+  }
+
+  auto read_build_key = [&](size_t bi, bool* is_null,
+                            std::string_view* sv_out) -> bool {
+    *is_null = false;
+    if (use_tuples) {
+      const uint8_t* ptr = jc.build_tuple_ptrs[bi];
+      if (ooc::TupleRowLayout::IsNullBit(ptr, bcol)) {
+        *is_null = true;
+        return true;
+      }
+      StringSlice slice;
+      std::memcpy(&slice, ptr + bl->OffsetAt(bcol), sizeof(slice));
+      *sv_out = slice.View();
+      return true;
+    }
+    const Row& row = jc.build_rows[bi];
+    if (bcol >= row.Count()) return false;
+    const Value& v = row[bcol];
+    if (v.IsNull()) {
+      *is_null = true;
+      return true;
+    }
+    if (v.type != btype || v.IsJson() || (!ci && v.IsCaseInsensitive())) {
+      return false;
+    }
+    *sv_out = v.value.varchar_value;
+    return true;
+  };
+
+  constexpr uint32_t kMaxEntries =
+      OocHashJoinContext::DictCodeJoinIndex::kMaxDictEntries;
+  constexpr size_t kMaxEntryBytes =
+      OocHashJoinContext::DictCodeJoinIndex::kMaxCapturedEntryBytes;
+  std::vector<std::string> entries;
+  size_t entry_str_bytes = 0;
+  bool single_source_dict = false;
+  uint64_t dict_id = 0;
+  uint64_t dict_gen = 0;
+  uint8_t code_bytes = 1;
+  uint8_t coll_tag =
+      ci ? uint8_t{2}
+         : (btype == ValueType::kBytes ? uint8_t{1}
+                                       : CollationTag(b_schema_coll));
+
+  if (build_dict != nullptr &&
+      build_dict->state ==
+          OocHashBuildSink::BuildDictSnapshot::State::kSingleDict &&
+      !build_dict->entries.empty() &&
+      build_dict->entries.size() <= kMaxEntries && build_dict->dict_id != 0 &&
+      build_dict->dict_gen != 0 && build_dict->value_type == btype && !ci &&
+      build_dict->collation == Collation::kNone) {
+    // Verify pairwise distinctness and bounded string bytes before allowing
+    // kDirectCodeCompare.
+    std::unordered_set<std::string_view> uniq;
+    bool distinct_ok = true;
+    size_t snap_str_bytes = 0;
+    const Status st = RunAllocSafe(
+        [&]() {
+          uniq.reserve(build_dict->entries.size());
+          for (const std::string& e : build_dict->entries) {
+            if (e.size() > kMaxEntryBytes ||
+                snap_str_bytes > kMaxEntryBytes - e.size() ||
+                !uniq.emplace(e).second) {
+              distinct_ok = false;
+              break;
+            }
+            snap_str_bytes += e.size();
+          }
+        },
+        "dict join build distinct check failed");
+    if (st.ok() && distinct_ok) {
+      entries = std::move(build_dict->entries);
+      entry_str_bytes = snap_str_bytes;
+      single_source_dict = true;
+      dict_id = build_dict->dict_id;
+      dict_gen = build_dict->dict_gen;
+      code_bytes = build_dict->code_bytes;
+      coll_tag = CollationTag(build_dict->collation);
+    }
+  }
+  ReleaseBuildDictSnapshot(build_dict, mem_bytes,
+                           jc.resident_grant_cache.get());
+
+  auto sat_add = [](size_t a, size_t b) noexcept {
+    return a > SIZE_MAX - b ? SIZE_MAX : (a + b);
+  };
+  auto calc_idx_bytes = [&](size_t entry_count, size_t str_bytes) noexcept {
+    const size_t entry_bytes =
+        sat_add(entry_count * (sizeof(std::string) + sizeof(std::string_view)),
+                str_bytes);
+    const size_t chain_bytes = (entry_count * 2 + bn) * sizeof(uint32_t);
+    return sat_add(sizeof(OocHashJoinContext::DictCodeJoinIndex),
+                   sat_add(entry_bytes, chain_bytes));
+  };
+  const size_t cur_mem = mem_bytes != nullptr ? *mem_bytes : 0;
+  const size_t min_idx_bytes = calc_idx_bytes(entries.size(), entry_str_bytes);
+  if (budget > 0 && WillAddExceed(cur_mem, min_idx_bytes, budget)) {
+    return Status::kSuccess;
+  }
+  size_t reserved_bytes = 0;
+  ScopeExit release_reserved([&]() noexcept {
+    if (reserved_bytes > 0 && jc.resident_grant_cache != nullptr) {
+      jc.resident_grant_cache->Release(reserved_bytes);
+    }
+  });
+  if (jc.resident_grant_cache != nullptr) {
+    if (!jc.resident_grant_cache->Reserve(min_idx_bytes)) {
+      return Status::kSuccess;
+    }
+    reserved_bytes = min_idx_bytes;
+  }
+
+  std::unordered_map<std::string, uint32_t> str_to_code;
+  bool has_null = jc.build_has_null_key;
+  std::vector<uint32_t> row_codes;
+  Status cancel_st = Status::kSuccess;
+  const Status scan_st = RunAllocSafe(
+      [&]() -> Status {
+        if (single_source_dict) {
+          str_to_code.reserve(entries.size());
+          for (uint32_t c = 0; c < entries.size(); ++c) {
+            str_to_code.emplace(entries[c], c);
+          }
+        }
+        row_codes.assign(bn, kTupleNil);
+        std::string folded;
+        const size_t max_raw_sv = ci ? (kMaxEntryBytes * 4) : kMaxEntryBytes;
+        for (size_t bi = 0; bi < bn; ++bi) {
+          if ((bi & 4095U) == 0 && ctx != nullptr) {
+            const Status cst = ctx->CheckCancelled();
+            if (!cst.ok()) {
+              cancel_st = cst;
+              return cst;
+            }
+          }
+          bool is_null = false;
+          std::string_view sv;
+          if (!read_build_key(bi, &is_null, &sv)) {
+            return Status::kInvalidArgument;
+          }
+          if (is_null) {
+            has_null = true;
+            continue;
+          }
+          if (sv.size() > max_raw_sv) {
+            return Status::kInvalidArgument;
+          }
+          if (ci) {
+            folded = FoldCaseForCollation(sv);
+          } else {
+            folded.assign(sv.data(), sv.size());
+          }
+          auto it = str_to_code.find(folded);
+          if (it == str_to_code.end()) {
+            if (single_source_dict || entries.size() >= kMaxEntries ||
+                folded.size() > kMaxEntryBytes ||
+                entry_str_bytes > kMaxEntryBytes - folded.size()) {
+              return Status::kInvalidArgument;
+            }
+            const size_t next_str_bytes = entry_str_bytes + folded.size();
+            const size_t next_total_bytes =
+                calc_idx_bytes(entries.size() + 1, next_str_bytes);
+            if (budget > 0 &&
+                WillAddExceed(cur_mem, next_total_bytes, budget)) {
+              return Status::kInvalidArgument;
+            }
+            if (next_total_bytes > reserved_bytes &&
+                jc.resident_grant_cache != nullptr) {
+              const size_t delta = next_total_bytes - reserved_bytes;
+              if (!jc.resident_grant_cache->Reserve(delta)) {
+                return Status::kInvalidArgument;
+              }
+              reserved_bytes = next_total_bytes;
+            }
+            const uint32_t next_code = static_cast<uint32_t>(entries.size());
+            entries.push_back(folded);
+            entry_str_bytes = next_str_bytes;
+            it = str_to_code.emplace(std::move(folded), next_code).first;
+          }
+          row_codes[bi] = it->second;
+        }
+        return Status::kSuccess;
+      },
+      "dict join index scan failed");
+  FreeContainer(str_to_code);
+  if (!cancel_st.ok()) {
+    return cancel_st;
+  }
+  if (!scan_st.ok() || entries.empty()) {
+    return Status::kSuccess;
+  }
+
+  if (!single_source_dict) {
+    dict_id = NextTileDictId();
+    dict_gen = 1;
+    code_bytes = entries.size() <= 256 ? 1 : 2;
+  }
+  const CodecDesc build_codec = BindTlcsCodecDesc(
+      TlcsColumnEncoding::kNarrowDict, TlcsDictKind::kCompleteNarrow, btype,
+      BlockVisibility::kAllVisible, /*is_unsigned=*/false, has_null,
+      static_cast<uint8_t>(code_bytes * 8U), coll_tag, dict_id, dict_gen,
+      static_cast<uint32_t>(entries.size()));
+  if (!CodecBoundaryValid(build_codec)) {
+    return Status::kSuccess;
+  }
+
+  const size_t total_idx_bytes =
+      calc_idx_bytes(entries.size(), entry_str_bytes);
+  if (budget > 0 && WillAddExceed(cur_mem, total_idx_bytes, budget)) {
+    return Status::kSuccess;
+  }
+  if (total_idx_bytes > reserved_bytes && jc.resident_grant_cache != nullptr) {
+    const size_t delta = total_idx_bytes - reserved_bytes;
+    if (!jc.resident_grant_cache->Reserve(delta)) {
+      return Status::kSuccess;
+    }
+    reserved_bytes = total_idx_bytes;
+  }
+  std::shared_ptr<OocHashJoinContext::DictCodeJoinIndex> idx;
+  const Status alloc_st = RunAllocSafeWithRollback(
+      [&]() -> Status {
+        idx = std::make_shared<OocHashJoinContext::DictCodeJoinIndex>();
+        idx->build_codec = build_codec;
+        idx->case_insensitive = ci;
+        idx->single_source_dict = single_source_dict;
+        idx->entry_storage = std::move(entries);
+        idx->entry_views.reserve(idx->entry_storage.size());
+        for (const std::string& e : idx->entry_storage) {
+          idx->entry_views.emplace_back(e);
+        }
+        idx->code_heads.assign(idx->entry_views.size(), kTupleNil);
+        idx->code_next = std::move(row_codes);
+        idx->code_counts.assign(idx->entry_views.size(), 0);
+        for (size_t bi = bn; bi-- > 0;) {
+          const uint32_t code = idx->code_next[bi];
+          if (code == kTupleNil) continue;
+          idx->code_next[bi] = idx->code_heads[code];
+          idx->code_heads[code] = static_cast<uint32_t>(bi);
+          ++idx->code_counts[code];
+        }
+        return Status::kSuccess;
+      },
+      [&]() { idx.reset(); });
+  if (!alloc_st.ok()) {
+    return Status::kSuccess;
+  }
+  release_reserved.Release();
+  if (mem_bytes != nullptr) {
+    *mem_bytes = sat_add(*mem_bytes, total_idx_bytes);
+  }
+  jc.dict_join_index = std::move(idx);
+  return Status::kSuccess;
+}
+
+StatusOr<bool> TryProbeDictCodeBatch(
+    const JoinCtx& jc, const TileView& probe_chunk, const Slots& probe_cols,
+    size_t max_rows, size_t* rcur, size_t* ccur, std::vector<uint32_t>* psel,
+    std::vector<uint32_t>* bsel, std::vector<const uint8_t*>* bptrs_out,
+    JoinOutTile* out, OocHashProbeStats& stats,
+    std::vector<uint8_t>* build_matched, const JoinOutputLayout* layout,
+    PipelineWeights* weights, const BuildIdEmitter& id_emitter,
+    std::unique_ptr<OocHashJoinContext::DictJoinRemapCache>* cache_slot) {
+  if (jc.dict_join_index == nullptr || jc.spilled ||
+      jc.runtime_filter != nullptr || *rcur >= probe_chunk.Size() ||
+      out->Size() >= max_rows || probe_cols.size() != 1 ||
+      probe_cols[0] >= probe_chunk.ColumnCount() || cache_slot == nullptr) {
+    return false;
+  }
+  const size_t cap = max_rows - out->Size();
+  const bool encode = weights != nullptr && layout != nullptr &&
+                      !jc.match_counts.empty() && out->Empty() &&
+                      *ccur == kNil && max_rows <= weights->values.size();
+  const auto& idx = *jc.dict_join_index;
+  const TileColumnView& pcol = probe_chunk.Col(probe_cols[0]);
+  if (pcol.encoding != TileEncoding::kDict ||
+      pcol.phys_type.kind != PhysTypeKind::kSlice16 || pcol.is_heterogeneous ||
+      pcol.is_json || pcol.has_mixed_collation ||
+      pcol.logical_type != idx.build_codec.value_type ||
+      pcol.meta.dict.dict_size == 0 ||
+      pcol.meta.dict.dict_size >
+          OocHashJoinContext::DictCodeJoinIndex::kMaxDictEntries ||
+      pcol.meta.dict.values == nullptr || pcol.data == nullptr) {
+    return false;
+  }
+  const uint8_t p_coll = CollationTag(pcol.collation);
+  if ((idx.case_insensitive && p_coll == 1) ||
+      (p_coll == 2 && idx.build_codec.collation == 1)) {
+    return false;
+  }
+  const PhysType code_phys = PhysType::DictCode(
+      pcol.meta.dict.code_bytes, static_cast<uint32_t>(probe_cols[0]));
+  const size_t code_width = code_phys.ElementBytes();
+  if (code_width != 1 && code_width != 2 && code_width != 4) {
+    return false;
+  }
+  for (size_t c = 0; c < probe_chunk.ColumnCount(); ++c) {
+    const TileColumnView& col = probe_chunk.Col(c);
+    if (col.is_heterogeneous || col.encoding == TileEncoding::kRowRef) {
+      return false;
+    }
+  }
+  const Spec& spec = jc.spec;
+  const JoinKind kind = spec.kind;
+  const bool is_semi = (kind == JoinKind::kSemi && !spec.build_left);
+  const bool is_anti =
+      !spec.build_left &&
+      (kind == JoinKind::kAnti ||
+       (kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
+  const bool is_probe_outer = KeepProbeUnmatched(spec);
+  const bool use_tuples = jc.tuple_index_ready && jc.build_tuples.has_value() &&
+                          !jc.build_tuple_ptrs.empty();
+  if (!use_tuples && jc.build_rows.empty()) {
+    return false;
+  }
+  if (!out->Empty()) {
+    const size_t expected =
+        (is_semi || is_anti)
+            ? probe_chunk.ColumnCount()
+            : (BuildSchema(spec).ColumnCount() + probe_chunk.ColumnCount());
+    if (out->ColumnCount() != expected) {
+      return false;
+    }
+  }
+
+  if (*cache_slot == nullptr) {
+    const Status cache_st = RunAllocSafe(
+        [&]() {
+          *cache_slot =
+              std::make_unique<OocHashJoinContext::DictJoinRemapCache>();
+        },
+        "dict join remap cache alloc failed");
+    if (!cache_st.ok()) {
+      return cache_st;
+    }
+  }
+  auto& cache = **cache_slot;
+  const uint64_t p_dict_id = pcol.meta.dict.dict_id;
+  const uint64_t p_dict_gen = pcol.meta.dict.gen;
+  const uint32_t p_dict_size = pcol.meta.dict.dict_size;
+
+  if (!cache.tile_active) {
+    const bool cross_tile_hit =
+        cache.valid && p_dict_id != 0 && p_dict_gen != 0 &&
+        cache.probe_dict_id == p_dict_id &&
+        cache.probe_dict_gen == p_dict_gen &&
+        cache.probe_dict_size == p_dict_size && cache.probe_collation == p_coll;
+    if (!cross_tile_hit) {
+      const CodecDesc probe_codec = BindTlcsCodecDesc(
+          TlcsColumnEncoding::kNarrowDict, TlcsDictKind::kCompleteNarrow,
+          pcol.logical_type, BlockVisibility::kAllVisible,
+          /*is_unsigned=*/false, pcol.HasNulls(),
+          static_cast<uint8_t>(code_width * 8U), p_coll, p_dict_id, p_dict_gen,
+          p_dict_size);
+      const uint64_t est_rows =
+          std::max<uint64_t>({jc.spec.estimated_probe_rows, probe_chunk.Size(),
+                              stats.actual_probe_rows + probe_chunk.Size()});
+      const DictJoinPlan plan =
+          PlanDictCodeJoin(idx.build_codec, probe_codec, est_rows);
+      if (plan.strategy == DictJoinStrategy::kDecode) {
+        return false;
+      }
+      if (plan.strategy == DictJoinStrategy::kDirectCodeCompare) {
+        if (plan.check_partial_frozen_exceptions || plan.many_to_one ||
+            !idx.single_source_dict || p_dict_size != idx.entry_views.size()) {
+          return false;
+        }
+      } else {
+        if (p_dict_size >
+                OocHashJoinContext::DictCodeJoinIndex::kMaxDictEntries ||
+            idx.entry_views.size() >
+                OocHashJoinContext::DictCodeJoinIndex::kMaxDictEntries) {
+          return false;
+        }
+        const auto* p_slices =
+            static_cast<const StringSlice*>(pcol.meta.dict.values);
+        const bool ci_remap =
+            plan.many_to_one || idx.case_insensitive || p_coll == 2;
+        bool remap_ok = false;
+        bool injective = false;
+        const Status remap_st = RunAllocSafe(
+            [&]() {
+              cache.probe_views_scratch.resize(p_dict_size);
+              for (uint32_t i = 0; i < p_dict_size; ++i) {
+                cache.probe_views_scratch[i] = p_slices[i].View();
+              }
+              remap_ok = BuildPaxDictCodeRemap(cache.probe_views_scratch,
+                                               idx.entry_views, ci_remap,
+                                               &cache.remap, &injective);
+            },
+            "dict join code remap failed");
+        if (!remap_st.ok() || !remap_ok) {
+          cache.valid = false;
+          cache.tile_active = false;
+          return false;
+        }
+      }
+      cache.probe_dict_id = p_dict_id;
+      cache.probe_dict_gen = p_dict_gen;
+      cache.probe_dict_size = p_dict_size;
+      cache.probe_collation = p_coll;
+      cache.strategy = plan.strategy;
+      cache.many_to_one = plan.many_to_one;
+      cache.check_partial_frozen = plan.check_partial_frozen_exceptions;
+      cache.valid = (p_dict_id != 0 && p_dict_gen != 0);
+    }
+    cache.tile_active = true;
+  }
+
+  const bool direct_compare =
+      (cache.strategy == DictJoinStrategy::kDirectCodeCompare &&
+       !cache.check_partial_frozen && !cache.many_to_one);
+  const size_t n = probe_chunk.Size();
+  const uint32_t* probe_sel = probe_chunk.SelectionData();
+  const bool col_has_nulls = pcol.HasNulls();
+  const bool count_small = ShouldCountSmallBuildRf(jc);
+  const bool emit_ids =
+      (id_emitter.Active() && !encode && !is_semi && !is_anti);
+  constexpr uint32_t kNullPadBuildIdx = std::numeric_limits<uint32_t>::max();
+
+  psel->clear();
+  bsel->clear();
+  const size_t reserve_est = std::min(cap, n - *rcur);
+  psel->reserve(reserve_est);
+  if (!encode && !is_semi && !is_anti) {
+    bsel->reserve(reserve_est);
+  }
+
+  const auto* codes_u8 = code_width == 1 ? pcol.As<uint8_t>() : nullptr;
+  const auto* codes_u16 = code_width == 2 ? pcol.As<uint16_t>() : nullptr;
+  const auto* codes_u32 = code_width == 4 ? pcol.As<uint32_t>() : nullptr;
+  const uint32_t* remap_ptr = direct_compare ? nullptr : cache.remap.data();
+  const uint32_t* heads_ptr = idx.code_heads.data();
+  const uint32_t* next_ptr = idx.code_next.data();
+  const uint32_t* counts_ptr = idx.code_counts.data();
+  const size_t heads_size = idx.code_heads.size();
+
+  const size_t start_r = *rcur;
+  size_t r = start_r;
+  uint32_t cur_entry =
+      (*ccur == kNil) ? kTupleNil : static_cast<uint32_t>(*ccur);
+  uint64_t matched_count = 0;
+  uint64_t df_null_rej = 0;
+  uint64_t df_rej = 0;
+
+  while (r < n && psel->size() < cap) {
+    const uint32_t pr =
+        probe_sel != nullptr ? probe_sel[r] : static_cast<uint32_t>(r);
+    if (pr == kNullRowIndex || (col_has_nulls && pcol.IsNullPhysical(pr))) {
+      if (is_anti) {
+        if (kind == JoinKind::kAnti) {
+          psel->push_back(static_cast<uint32_t>(r));
+          ++matched_count;
+        }
+      } else if (is_probe_outer) {
+        psel->push_back(static_cast<uint32_t>(r));
+        bsel->push_back(kNullPadBuildIdx);
+      } else if (count_small) {
+        ++df_null_rej;
+      }
+      ++r;
+      cur_entry = kTupleNil;
+      continue;
+    }
+    const uint32_t pcode =
+        codes_u8 != nullptr
+            ? static_cast<uint32_t>(codes_u8[pr])
+            : (codes_u16 != nullptr ? static_cast<uint32_t>(codes_u16[pr])
+                                    : codes_u32[pr]);
+    if (pcode >= p_dict_size) {
+      return Status::kCorrupt;
+    }
+    const uint32_t bcode = direct_compare ? pcode : remap_ptr[pcode];
+    if (bcode == kPaxDictCodeMiss || bcode >= heads_size) {
+      if (is_anti) {
+        psel->push_back(static_cast<uint32_t>(r));
+        ++matched_count;
+      } else if (is_probe_outer) {
+        psel->push_back(static_cast<uint32_t>(r));
+        bsel->push_back(kNullPadBuildIdx);
+      } else if (count_small) {
+        ++df_rej;
+      }
+      ++r;
+      cur_entry = kTupleNil;
+      continue;
+    }
+    const bool resumed = (cur_entry != kTupleNil);
+    if (!resumed) {
+      cur_entry = heads_ptr[bcode];
+    }
+    if (is_semi || is_anti) {
+      const bool found = (cur_entry != kTupleNil);
+      if ((is_semi && found) || (is_anti && !found)) {
+        psel->push_back(static_cast<uint32_t>(r));
+        ++matched_count;
+      }
+      ++r;
+      cur_entry = kTupleNil;
+      continue;
+    }
+    if (encode) {
+      const uint32_t cnt = counts_ptr[bcode];
+      if (cnt > 0) {
+        weights->values[psel->size()] = cnt;
+        matched_count += cnt;
+        psel->push_back(static_cast<uint32_t>(r));
+      } else if (count_small) {
+        ++df_rej;
+      }
+      ++r;
+      cur_entry = kTupleNil;
+      continue;
+    }
+    if (cur_entry == kTupleNil && !resumed) {
+      if (is_probe_outer) {
+        psel->push_back(static_cast<uint32_t>(r));
+        bsel->push_back(kNullPadBuildIdx);
+      } else if (count_small) {
+        ++df_rej;
+      }
+      ++r;
+      continue;
+    }
+    bool matched = resumed;
+    while (cur_entry != kTupleNil && psel->size() < cap) {
+      psel->push_back(static_cast<uint32_t>(r));
+      bsel->push_back(cur_entry);
+      if (build_matched != nullptr && !build_matched->empty()) {
+        std::atomic_ref<uint8_t> slot((*build_matched)[cur_entry]);
+        if (slot.load(std::memory_order_relaxed) == 0) {
+          slot.store(1, std::memory_order_relaxed);
+        }
+      }
+      ++matched_count;
+      matched = true;
+      cur_entry = next_ptr[cur_entry];
+    }
+    if (cur_entry == kTupleNil) {
+      if (is_probe_outer && !matched) {
+        psel->push_back(static_cast<uint32_t>(r));
+        bsel->push_back(kNullPadBuildIdx);
+      }
+      ++r;
+    }
+  }
+
+  *rcur = r;
+  *ccur = (cur_entry == kTupleNil) ? kNil : static_cast<size_t>(cur_entry);
+  stats.actual_probe_rows += r - start_r;
+  stats.join_matches += matched_count;
+  stats.dynamic_filter_null_rejected += df_null_rej;
+  stats.dynamic_filter_rejected += df_rej;
+  ++stats.dict_code_probe_batches;
+  if (direct_compare) {
+    ++stats.dict_code_direct_batches;
+  }
+  if (psel->empty()) {
+    return true;
+  }
+  if (is_semi || is_anti) {
+    RETURN_IF_FAIL(out->AppendGather(probe_chunk, *psel, std::nullopt,
+                                     /*copy_strings=*/true));
+    return true;
+  }
+  if (encode) {
+    weights->size = psel->size();
+    RETURN_IF_FAIL(out->AppendGather(probe_chunk, *psel,
+                                     std::span<const size_t>(layout->probe),
+                                     /*copy_strings=*/true));
+    return true;
+  }
+  auto flush_ids = [&]() {
+    if (!emit_ids) return;
+    bool ok = true;
+    const size_t base = id_emitter.out->size();
+    for (const uint32_t bi : *bsel) {
+      if (bi == kNullPadBuildIdx) {
+        if (!id_emitter.CanPadNull()) {
+          ok = false;
+          break;
+        }
+        id_emitter.out->push_back(id_emitter.PadId());
+      } else {
+        id_emitter.out->push_back(id_emitter.Map(bi));
+      }
+    }
+    if (!ok) {
+      id_emitter.out->resize(base);
+    }
+  };
+  if (use_tuples) {
+    if (layout != nullptr) {
+      ASSIGN_OR_RETURN(bool, repeated,
+                       ProjectRepeatedRows(jc, probe_chunk, *psel, out));
+      if (repeated) {
+        flush_ids();
+        return true;
+      }
+    }
+    bptrs_out->resize(bsel->size());
+    for (size_t i = 0; i < bsel->size(); ++i) {
+      const uint32_t bi = (*bsel)[i];
+      (*bptrs_out)[i] =
+          bi == kNullPadBuildIdx ? nullptr : jc.build_tuple_ptrs[bi];
+    }
+    TileView gathered;
+    RETURN_IF_FAIL(GatherTuplePairs(jc, probe_chunk, *psel, *bptrs_out, layout,
+                                    out->arena, &gathered,
+                                    /*copy_probe_strings=*/true));
+    RETURN_IF_FAIL(out->AppendTile(std::move(gathered)));
+    flush_ids();
+    return true;
+  }
+  for (size_t i = 0; i < psel->size(); ++i) {
+    const uint32_t pr_i = (*psel)[i];
+    const uint32_t bi = (*bsel)[i];
+    const Row prow = probe_chunk.RowAt(pr_i);
+    const RowPosition ppos = probe_chunk.PositionAt(pr_i);
+    if (bi == kNullPadBuildIdx) {
+      RETURN_IF_FAIL(EmitUnmatchedProbeTuple(spec, prow, ppos, out,
+                                             /*mark_unknown=*/false));
+    } else {
+      const Row& br = jc.build_rows[bi];
+      const RowPosition emit_pos =
+          spec.build_left ? jc.build_positions[bi] : ppos;
+      RETURN_IF_FAIL(out->AppendCombined(
+          spec.build_left ? br : prow, spec.build_left ? prow : br, emit_pos));
+    }
+  }
+  flush_ids();
+  return true;
 }
 
 bool CanProbeInt64Batch(const JoinCtx& jc, const TileView& probe_tile,
@@ -4444,6 +5313,13 @@ void RenderHashJoinNode(std::ostream& out, int indent, bool is_dump,
   }
   if (stats.jit_probe_batches)
     out << cpad << "jit_probe_batches=" << stats.jit_probe_batches << "\n";
+  if (stats.dict_code_probe_batches) {
+    out << cpad << "dict_join_batches=" << stats.dict_code_probe_batches;
+    if (stats.dict_code_direct_batches) {
+      out << " dict_join_direct=" << stats.dict_code_direct_batches;
+    }
+    out << "\n";
+  }
   if (full_details && jc.semi_reduction_active) {
     const size_t pruned = jc.semi_build_rows >= jc.semi_build_rows_kept
                               ? (jc.semi_build_rows - jc.semi_build_rows_kept)
@@ -5166,6 +6042,7 @@ void OocHashJoinContext::ReleaseResidentMemory() noexcept {
   ReleaseRows(build_rows, build_positions);
   FreeContainer(build_matched);
   FreeContainer(match_counts);
+  dict_join_index.reset();
   surrogate_dim.reset();
   hash_index = PipelineJoinHashIndex();
   hybrid_p0_resident = false;
@@ -5841,6 +6718,7 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
           : base_io;
   combined_ = hybrid_p0_active_ = false;
   hybrid_p0_budget_bytes_ = 0;
+  build_dict_ = BuildDictSnapshot{};
   partition_budget_.SetLimit(budget_bytes_);
   spill_grant_cache_.reset();
   // With one worker the resident batch and its grant move to the
@@ -6034,6 +6912,9 @@ Status OocHashBuildSink::TransitionToSpill(PipelineContext* ctx,
     jc.build_tile.reset();
     jc.build_tuples.reset();
   }
+  ReleaseBuildDictSnapshot(&build_dict_, &mem_bytes_,
+                           jc.resident_grant_cache.get());
+  build_dict_.state = BuildDictSnapshot::State::kMixed;
   MoveBucketSetTo(gb, bucket_writers_, bucket_batches_, bucket_batch_bytes_,
                   bucket_row_counts_, bucket_est_bytes_,
                   bucket_total_batch_bytes_);
@@ -6099,6 +6980,8 @@ Status OocHashBuildSink::TransitionWorkerToSpill(PipelineContext* ctx,
   w->build_tuples.reset();
   w->tuple_mode = w->columnar_mode = false;
   w->columnar_disabled = true;
+  ReleaseBuildDictSnapshot(&w->build_dict, &w->mem_bytes, w->grant_cache.get());
+  w->build_dict.state = BuildDictSnapshot::State::kMixed;
   ReleaseRows(w->build_rows, w->build_positions);
   if (w->grant_cache != nullptr) {
     w->grant_cache->ReleaseAll();
@@ -6130,6 +7013,10 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
           ? 0
           : (budget_bytes_ > other_bytes ? (budget_bytes_ - other_bytes)
                                          : w->budget_bytes);
+  if (!w->partition.Partitioned()) {
+    ObserveBuildDictTile(jc, input, &w->build_dict, &w->mem_bytes,
+                         effective_budget, w->grant_cache.get());
+  }
   const bool semi_filter =
       jc.semi_intake_completed && jc.semi_probe_domain != nullptr;
   const bool null_aware_anti = jc.spec.kind == JoinKind::kNullAwareAnti;
@@ -6561,7 +7448,6 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
     }
     any_spilled |= w.partition.Partitioned();
     total_rows += w_rows;
-    total_bytes += w.mem_bytes;
     if (w.partition.Partitioned() || w_rows > 0) {
       active_workers.push_back(wi);
       if (!w.columnar_mode) {
@@ -6572,6 +7458,47 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
       }
     }
   }
+  // Reconcile per-worker C7 build-dict snapshots before summing `total_bytes`
+  // so only at most one copy of `entries` stays resident in `w0.mem_bytes`.
+  bool shared_single_dict = !active_workers.empty() && !any_spilled;
+  if (shared_single_dict) {
+    const BuildDictSnapshot& ref = workers_[active_workers[0]].build_dict;
+    if (ref.state != BuildDictSnapshot::State::kSingleDict ||
+        ref.entries.empty() || ref.dict_id == 0 || ref.dict_gen == 0) {
+      shared_single_dict = false;
+    } else {
+      for (size_t ai = 1; ai < active_workers.size(); ++ai) {
+        const BuildDictSnapshot& cur = workers_[active_workers[ai]].build_dict;
+        if (cur.state != BuildDictSnapshot::State::kSingleDict ||
+            cur.dict_id != ref.dict_id || cur.dict_gen != ref.dict_gen ||
+            cur.dict_size != ref.dict_size ||
+            cur.code_bytes != ref.code_bytes ||
+            cur.collation != ref.collation ||
+            cur.value_type != ref.value_type) {
+          shared_single_dict = false;
+          break;
+        }
+      }
+    }
+  }
+  for (size_t wi = 0; wi < workers_.size(); ++wi) {
+    const bool keep = shared_single_dict && wi == active_workers[0];
+    if (!keep) {
+      ReleaseBuildDictSnapshot(&workers_[wi].build_dict,
+                               &workers_[wi].mem_bytes,
+                               workers_[wi].grant_cache.get());
+      workers_[wi].build_dict.state = BuildDictSnapshot::State::kMixed;
+    }
+    total_bytes += workers_[wi].mem_bytes;
+  }
+  auto adopt_merged_build_dict = [&]() {
+    if (shared_single_dict) {
+      build_dict_ = std::move(workers_[active_workers[0]].build_dict);
+    } else {
+      build_dict_ = BuildDictSnapshot{};
+      build_dict_.state = BuildDictSnapshot::State::kMixed;
+    }
+  };
   auto release_worker_caches = [&]() {
     for (WorkerState& w : workers_) {
       ResetCache(w.grant_cache);
@@ -6662,6 +7589,7 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
         }
         mem_bytes_ = std::exchange(only.mem_bytes, 0);
         join_ctx_->build_tuples = std::move(only.build_tuples);
+        adopt_merged_build_dict();
         workers_.clear();
         return Status::kSuccess;
       }
@@ -6691,6 +7619,7 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
           w.build_tuples.reset();
         }
         join_ctx_->build_tuples = std::move(merged);
+        adopt_merged_build_dict();
         workers_.clear();
         return Status::kSuccess;
       }
@@ -6726,6 +7655,7 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
       mem_bytes_ = std::exchange(only.mem_bytes, 0);
       join_ctx_->build_rows = std::move(only.build_rows);
       join_ctx_->build_positions = std::move(only.build_positions);
+      adopt_merged_build_dict();
       workers_.clear();
       return Status::kSuccess;
     }
@@ -6770,6 +7700,7 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
       return Status::kSuccess;
     };
     if (!reserved_ok) {
+      adopt_merged_build_dict();
       RETURN_IF_FAIL(
           append_serial("hash build merge spill allocation failed", false));
       workers_.clear();
@@ -6814,6 +7745,7 @@ Status OocHashBuildSink::MergeWorkersIntoContext(PipelineContext* ctx) {
       RETURN_IF_FAIL(
           append_serial("hash build merge reservation failed", true));
     }
+    adopt_merged_build_dict();
     workers_.clear();
     return Status::kSuccess;
   }
@@ -6927,6 +7859,10 @@ Status OocHashBuildSink::ConsumeSerial(PipelineContext* ctx,
       (join_ctx_->build_tile || join_ctx_->build_tuples ||
        ProcessMemoryBudget::Global().AlwaysSpillEnabled())) {
     RETURN_IF_FAIL(TransitionToSpill(ctx));
+  }
+  if (!partition_.Partitioned()) {
+    ObserveBuildDictTile(*join_ctx_, input, &build_dict_, &mem_bytes_,
+                         budget_bytes_, join_ctx_->resident_grant_cache.get());
   }
   const GraceBucketRef gb{&bucket_writers_,     &bucket_batches_,
                           &bucket_batch_bytes_, &bucket_row_counts_,
@@ -7147,6 +8083,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
         const size_t bn = jc.build_tuple_ptrs.size();
         jc.build_matched.assign(bn, 0);
       }
+      RETURN_IF_FAIL(BuildDictCodeJoinIndex(ctx, jc, &build_dict_, &mem_bytes_,
+                                            budget_bytes_));
       jc.resident_guard = std::move(consumer_guard_);
       MaybeBuildSurrogateDimTable(ctx, jc);
       return EmptySource("BuildComplete");
@@ -7255,6 +8193,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
   }
   RETURN_IF_FAIL(TryBuildColumnarBuildChunk(ctx, jc, mem_bytes_));
   TryBuildTupleJoinIndex(jc, mem_bytes_, budget_bytes_);
+  RETURN_IF_FAIL(BuildDictCodeJoinIndex(ctx, jc, &build_dict_, &mem_bytes_,
+                                        budget_bytes_));
   jc.resident_guard = std::move(consumer_guard_);
   MaybeBuildSurrogateDimTable(ctx, jc);
   return EmptySource("BuildComplete");
@@ -8711,6 +9651,7 @@ struct alignas(64) OocAdaptiveHashProbeSource::ParallelProbeWorkerState {
   std::vector<uint8_t> tuple_probe_has_null;
   std::vector<const uint8_t*> tuple_probe_bptrs;
   bool tuple_probe_hashes_valid{false};
+  std::unique_ptr<OocHashJoinContext::DictJoinRemapCache> dict_remap_cache;
   std::vector<uint32_t> surrogate_ids;
   bool probe_eof{false};
   bool probe_finished_signaled{false};
@@ -9617,6 +10558,9 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
           pw.active_probe_row = 0;
           pw.batch_chain_cursor = direct_chain;
           pw.tuple_probe_hashes_valid = false;
+          if (pw.dict_remap_cache != nullptr) {
+            pw.dict_remap_cache->tile_active = false;
+          }
           direct_tile.Reset();
           if (out_b.Empty()) {
             arena.Rewind(pull_mark);
@@ -9665,6 +10609,9 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
         pw.active_probe_row = 0;
         pw.batch_chain_cursor = kNil;
         pw.tuple_probe_hashes_valid = false;
+        if (pw.dict_remap_cache != nullptr) {
+          pw.dict_remap_cache->tile_active = false;
+        }
       }
       if (pw.probe_eof && pw.active_probe_row >= pw.active_probe_tile.Size()) {
         pw.scratch_tile.Reset();
@@ -9695,6 +10642,25 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTileParallel(
                   : std::span<const size_t>{},
               weights, id_emitter));
       if (probed_i64) {
+        if ((!join_ctx_->output_layout.slots.empty() && !out_b.Empty()) ||
+            out_b.Size() >= row_cap) {
+          break;
+        }
+        continue;
+      }
+      ASSIGN_OR_RETURN(
+          bool, probed_dict,
+          TryProbeDictCodeBatch(
+              jc, pw.active_probe_tile, probe_cols, row_cap,
+              &pw.active_probe_row, &pw.batch_chain_cursor,
+              &pw.probe_match_indices, &pw.build_match_indices,
+              &pw.tuple_probe_bptrs, &out_b, pw.stats,
+              parallel_drain_unmatched_ ? &jc.build_matched : nullptr,
+              !join_ctx_->output_layout.slots.empty() && out_b.Empty()
+                  ? &join_ctx_->output_layout
+                  : nullptr,
+              weights, id_emitter, &pw.dict_remap_cache));
+      if (probed_dict) {
         if ((!join_ctx_->output_layout.slots.empty() && !out_b.Empty()) ||
             out_b.Size() >= row_cap) {
           break;
@@ -9793,6 +10759,9 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
       }
       active_probe_row_ = 0;
       tuple_probe_hashes_valid_ = false;
+      if (dict_remap_cache_ != nullptr) {
+        dict_remap_cache_->tile_active = false;
+      }
       if (reset_chain) {
         batch_chain_cursor_ = kNil;
       }
@@ -9853,6 +10822,9 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
     active_probe_row_ = snap.active_probe_row;
     batch_chain_cursor_ = snap.batch_chain_cursor;
     tuple_probe_hashes_valid_ = snap.tuple_probe_hashes_valid;
+    if (dict_remap_cache_ != nullptr) {
+      dict_remap_cache_->tile_active = false;
+    }
     drain_unmatched_build_ = snap.drain_unmatched_build;
     unmatched_build_idx_ = snap.unmatched_build_idx;
     probe_eof_ = snap.probe_eof;
@@ -10077,6 +11049,9 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
           active_probe_row_ = 0;
           batch_chain_cursor_ = direct_chain;
           tuple_probe_hashes_valid_ = false;
+          if (dict_remap_cache_ != nullptr) {
+            dict_remap_cache_->tile_active = false;
+          }
           direct_tile.Reset();
           if (out_b.Empty()) {
             arena.Rewind(pull_mark);
@@ -10144,6 +11119,25 @@ StatusOr<bool> OocAdaptiveHashProbeSource::ReadProbeTile(
                   : std::span<const size_t>{},
               weights, id_emitter));
       if (probed_i64) {
+        if ((!join_ctx_->output_layout.slots.empty() && !out_b.Empty()) ||
+            out_b.Size() >= row_cap) {
+          break;
+        }
+        continue;
+      }
+      ASSIGN_OR_RETURN(
+          bool, probed_dict,
+          TryProbeDictCodeBatch(
+              jc, active_probe_tile_, probe_cols, row_cap, &active_probe_row_,
+              &batch_chain_cursor_, &probe_match_indices_,
+              &build_match_indices_, &tuple_probe_bptrs_, &out_b,
+              jc.probe_stats,
+              KeepBuildUnmatched(spec) ? &jc.build_matched : nullptr,
+              !join_ctx_->output_layout.slots.empty() && out_b.Empty()
+                  ? &join_ctx_->output_layout
+                  : nullptr,
+              weights, id_emitter, &dict_remap_cache_));
+      if (probed_dict) {
         if ((!join_ctx_->output_layout.slots.empty() && !out_b.Empty()) ||
             out_b.Size() >= row_cap) {
           break;
@@ -10223,6 +11217,8 @@ void OocAdaptiveHashProbeSource::RenderTree(std::ostream& out, int indent,
   for (const auto& worker : parallel_workers_) {
     stats.actual_probe_rows += worker->stats.actual_probe_rows;
     stats.jit_probe_batches += worker->stats.jit_probe_batches;
+    stats.dict_code_probe_batches += worker->stats.dict_code_probe_batches;
+    stats.dict_code_direct_batches += worker->stats.dict_code_direct_batches;
     stats.join_matches += worker->stats.join_matches;
     stats.dynamic_filter_probe_rows += worker->stats.dynamic_filter_probe_rows;
     stats.dynamic_filter_rejected += worker->stats.dynamic_filter_rejected;

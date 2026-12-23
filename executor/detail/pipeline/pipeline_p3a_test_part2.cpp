@@ -4661,5 +4661,773 @@ TEST(PipelineP3aTest, LSTableSimpleFilterVarcharRfDictBoundsAndConstCode) {
   ASSERT_SUCCESS(tx.Abort());
 }
 
+TEST(PipelineP3aTest, DictCodeJoinDirectRemapCollationCorruptionAndSqlE2E) {
+  auto make_dict_tile = [](const std::vector<std::string>& dict_entries,
+                           const std::vector<std::optional<uint32_t>>& codes,
+                           const std::vector<int64_t>& vals, uint8_t code_bytes,
+                           uint64_t dict_id, uint64_t dict_gen, Collation coll,
+                           std::vector<uint32_t> sel = {}) -> TileView {
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    const uint32_t n = static_cast<uint32_t>(codes.size());
+    EXPECT_EQ(vals.size(), n);
+
+    auto slices_or =
+        arena.AllocTypedPadded<StringSlice>(dict_entries.size(), false);
+    CHECK(slices_or.HasValue());
+    StringSlice* dict_slices = slices_or.Value();
+    for (size_t i = 0; i < dict_entries.size(); ++i) {
+      if (dict_entries[i].size() <= StringSlice::kInlineLimit) {
+        dict_slices[i] = StringSlice::MakeInline(dict_entries[i]);
+      } else {
+        auto stored = arena.StoreSlice(dict_entries[i]);
+        CHECK(stored.HasValue());
+        dict_slices[i] = stored.Value();
+      }
+    }
+
+    uint64_t* null_bm = nullptr;
+    uint32_t null_count = 0;
+    for (const auto& c : codes) {
+      if (!c.has_value()) {
+        ++null_count;
+      }
+    }
+    if (null_count > 0) {
+      auto bm_or = arena.AllocNullBitmap(n, /*zero_init=*/true);
+      CHECK(bm_or.HasValue());
+      null_bm = bm_or.Value();
+    }
+
+    auto raw_codes_or =
+        arena.AllocPadded(static_cast<size_t>(n) * code_bytes, true);
+    CHECK(raw_codes_or.HasValue());
+    void* raw_codes = raw_codes_or.Value();
+    for (uint32_t r = 0; r < n; ++r) {
+      if (!codes[r].has_value()) {
+        tile_detail::SetNullBit(null_bm, r);
+        continue;
+      }
+      if (code_bytes == 1) {
+        static_cast<uint8_t*>(raw_codes)[r] = static_cast<uint8_t>(*codes[r]);
+      } else if (code_bytes == 2) {
+        static_cast<uint16_t*>(raw_codes)[r] = static_cast<uint16_t>(*codes[r]);
+      } else {
+        static_cast<uint32_t*>(raw_codes)[r] = *codes[r];
+      }
+    }
+
+    TileColumnView kcol;
+    kcol.data = raw_codes;
+    kcol.null_bm = null_bm;
+    kcol.phys_rows = n;
+    kcol.null_count = null_count;
+    kcol.logical_type = ValueType::kVarChar;
+    kcol.phys_type = PhysType{.kind = PhysTypeKind::kSlice16};
+    kcol.encoding = TileEncoding::kDict;
+    kcol.collation = coll;
+    kcol.repr = ReprFacts{
+        .alias_set = ReprFacts::kUnknownAliasSet,
+        .alignment = static_cast<uint32_t>(kTileAlignBytes),
+        .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+        .slice_zero_padded = true,
+    };
+    kcol.meta.dict = TileDictMeta{
+        .values = dict_slices,
+        .dict_size = static_cast<uint32_t>(dict_entries.size()),
+        .code_bytes = code_bytes,
+        .ordered = false,
+        .dict_id = dict_id,
+        .gen = dict_gen,
+    };
+
+    auto i64_or = arena.AllocTypedPadded<int64_t>(n, false);
+    CHECK(i64_or.HasValue());
+    int64_t* i64_data = i64_or.Value();
+    for (uint32_t r = 0; r < n; ++r) {
+      i64_data[r] = vals[r];
+    }
+    TileColumnView vcol;
+    vcol.data = i64_data;
+    vcol.phys_rows = n;
+    vcol.logical_type = ValueType::kInt64;
+    vcol.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+    vcol.encoding = TileEncoding::kFlat;
+    vcol.repr = kcol.repr;
+
+    TileView tile;
+    tile.SetColumns(n, {kcol, vcol});
+    if (!sel.empty()) {
+      auto sel_or = arena.AllocTypedPadded<uint32_t>(sel.size(), false);
+      CHECK(sel_or.HasValue());
+      std::copy(sel.begin(), sel.end(), sel_or.Value());
+      tile.SetSelection(sel_or.Value(), static_cast<uint32_t>(sel.size()));
+    }
+    auto pin_or = arena.FreezeToPin();
+    CHECK(pin_or.HasValue());
+    if (pin_or.Value()) {
+      tile.AddPin(pin_or.MoveValue());
+    }
+    return tile;
+  };
+
+  auto run_join = [&](const Schema& bschema, const Schema& pschema,
+                      JoinKind kind, std::vector<TileView> build_tiles,
+                      std::vector<TileView> probe_tiles, size_t workers,
+                      size_t max_rows, std::string* explain_out,
+                      Status* status_out = nullptr) -> std::vector<Row> {
+    QueryMemoryCoordinator coord(nullptr);
+    auto grant_or = coord.AcquireGrant(32U << 20);
+    CHECK(grant_or.HasValue());
+    PipelineContext ctx(nullptr, grant_or.MoveValue(), workers);
+    OocQueryScope scope(&ctx.ooc_metrics);
+
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = pschema;
+    spec.right_schema = bschema;
+    spec.kind = kind;
+    spec.build_left = false;
+    spec.estimated_probe_rows = 2048;
+
+    auto jc = std::make_shared<OocHashJoinContext>(spec);
+    auto probe_src = std::make_shared<TileVectorSource>(std::move(probe_tiles));
+    OocAdaptiveHashProbeSource probe(jc, probe_src, {});
+    OocHashBuildSink build(jc);
+    CHECK(build.Init(&ctx, workers).ok());
+    for (size_t i = 0; i < build_tiles.size(); ++i) {
+      CHECK(build.ConsumeTile(&ctx, i % workers, build_tiles[i]).ok());
+    }
+    CHECK(build.Combine(&ctx).ok());
+    CHECK(build.Finalize(&ctx).HasValue());
+
+    std::vector<Row> out;
+    Status final_st = Status::kSuccess;
+    if (workers > 1 && probe.SupportsParallelPull()) {
+      CHECK(probe.OpenParallel(&ctx, workers).ok());
+      std::vector<std::vector<Row>> parts(workers);
+      std::vector<Status> sts(workers, Status::kSuccess);
+      CHECK(RunParallelTasks(workers, [&](size_t wid) {
+              TileArena arena = MakePipelineWireArena();
+              TileView tile;
+              while (true) {
+                arena.Reset();
+                tile.Reset();
+                auto r =
+                    probe.NextTileParallel(&ctx, wid, arena, &tile, max_rows);
+                if (!r.HasValue()) {
+                  sts[wid] = r.GetStatus();
+                  return;
+                }
+                if (!r.Value()) return;
+                for (uint32_t i = 0; i < tile.Size(); ++i) {
+                  parts[wid].push_back(tile.RowAt(i));
+                }
+              }
+            }).ok());
+      for (size_t w = 0; w < workers; ++w) {
+        if (!sts[w].ok() && final_st.ok()) final_st = sts[w];
+        for (Row& r : parts[w]) out.push_back(std::move(r));
+      }
+    } else {
+      CHECK(probe.Open(&ctx).ok());
+      TileArena arena = MakePipelineWireArena();
+      TileView tile;
+      while (true) {
+        arena.Reset();
+        tile.Reset();
+        auto r = probe.NextTile(&ctx, arena, &tile, max_rows);
+        if (!r.HasValue()) {
+          final_st = r.GetStatus();
+          break;
+        }
+        if (!r.Value()) break;
+        for (uint32_t i = 0; i < tile.Size(); ++i) {
+          out.push_back(tile.RowAt(i));
+        }
+      }
+    }
+    if (explain_out != nullptr) {
+      std::ostringstream oss;
+      probe.DumpExplain(oss, 0);
+      *explain_out = oss.str();
+    }
+    if (status_out != nullptr) {
+      *status_out = final_st;
+    } else {
+      EXPECT_SUCCESS(final_st);
+    }
+    return out;
+  };
+
+  auto sort_rows = [](std::vector<Row> rows) {
+    std::vector<std::string> lines;
+    lines.reserve(rows.size());
+    for (const Row& r : rows) {
+      std::ostringstream oss;
+      for (size_t c = 0; c < r.Count(); ++c) {
+        if (c > 0) oss << "|";
+        if (r[c].IsNull()) {
+          oss << "<NULL>";
+        } else {
+          oss << r[c];
+        }
+      }
+      lines.push_back(oss.str());
+    }
+    std::ranges::sort(lines);
+    return lines;
+  };
+
+  const Schema schema(
+      "t", {Column("k", ValueType::kVarChar), Column("v", ValueType::kInt64)});
+
+  // 1. kDirectCodeCompare (shared dict_id/gen, duplicates, NULLs, selection,
+  // small max_rows chain resume, serial + parallel, INNER/LEFT/FULL/SEMI/ANTI).
+  const std::vector<std::string> shared_dict = {
+      "alpha", "beta", "long_dictionary_entry_gamma", "delta", "unmatched"};
+  const uint64_t shared_id = NextTileDictId();
+  for (const size_t workers : {size_t{1}, size_t{2}}) {
+    for (const JoinKind kind :
+         {JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kFullOuter,
+          JoinKind::kSemi, JoinKind::kAnti, JoinKind::kNullAwareAnti}) {
+      std::vector<std::optional<uint32_t>> b_codes = {0, 0, 1, 2, 2, 2, 3};
+      std::vector<int64_t> b_vals = {10, 11, 20, 30, 31, 32, 40};
+      if (kind != JoinKind::kNullAwareAnti) {
+        b_codes.push_back(std::nullopt);
+        b_vals.push_back(99);
+      }
+      std::vector<std::optional<uint32_t>> p_codes;
+      std::vector<int64_t> p_vals;
+      for (int i = 0; i < 64; ++i) {
+        if (i % 7 == 0) {
+          p_codes.push_back(std::nullopt);
+        } else {
+          p_codes.push_back(static_cast<uint32_t>(i % shared_dict.size()));
+        }
+        p_vals.push_back(100 + i);
+      }
+      std::vector<uint32_t> sel;
+      for (uint32_t i = 0; i < p_codes.size(); i += 2) {
+        sel.push_back(i);
+      }
+
+      std::vector<TileView> btiles;
+      btiles.push_back(make_dict_tile(shared_dict, b_codes, b_vals, 1,
+                                      shared_id, 1, Collation::kNone));
+      std::vector<TileView> ptiles;
+      ptiles.push_back(make_dict_tile(shared_dict, p_codes, p_vals, 1,
+                                      shared_id, 1, Collation::kNone, sel));
+      ptiles.push_back(make_dict_tile(shared_dict, p_codes, p_vals, 1,
+                                      shared_id, 1, Collation::kNone));
+
+      std::string explain;
+      const auto got =
+          run_join(schema, schema, kind, std::move(btiles), std::move(ptiles),
+                   workers, /*max_rows=*/5, &explain);
+
+      EXPECT_NE(explain.find("dict_join_batches="), std::string::npos)
+          << explain;
+      EXPECT_NE(explain.find("dict_join_direct="), std::string::npos)
+          << explain;
+
+      std::vector<Row> expected;
+      std::vector<bool> b_hit(b_codes.size(), false);
+      auto eval_probe = [&](const std::vector<uint32_t>& idxs) {
+        for (const uint32_t pi : idxs) {
+          const auto pc = p_codes[pi];
+          const Value pk = pc ? Value(std::string(shared_dict[*pc])) : Value();
+          const Value pv(p_vals[pi]);
+          std::vector<size_t> matches;
+          if (pc.has_value()) {
+            for (size_t bi = 0; bi < b_codes.size(); ++bi) {
+              if (b_codes[bi].has_value() && *b_codes[bi] == *pc) {
+                matches.push_back(bi);
+              }
+            }
+          }
+          if (kind == JoinKind::kSemi) {
+            if (!matches.empty()) expected.push_back(Row({pk, pv}));
+          } else if (kind == JoinKind::kAnti) {
+            if (matches.empty()) expected.push_back(Row({pk, pv}));
+          } else if (kind == JoinKind::kNullAwareAnti) {
+            if (pc.has_value() && matches.empty()) {
+              expected.push_back(Row({pk, pv}));
+            }
+          } else if (!matches.empty()) {
+            for (const size_t bi : matches) {
+              b_hit[bi] = true;
+              expected.push_back(
+                  Row({pk, pv, Value(std::string(shared_dict[*b_codes[bi]])),
+                       Value(b_vals[bi])}));
+            }
+          } else if (kind == JoinKind::kLeftOuter ||
+                     kind == JoinKind::kFullOuter) {
+            expected.push_back(Row({pk, pv, Value(), Value()}));
+          }
+        }
+      };
+      eval_probe(sel);
+      std::vector<uint32_t> all_idx(p_codes.size());
+      std::iota(all_idx.begin(), all_idx.end(), 0U);
+      eval_probe(all_idx);
+      if (kind == JoinKind::kFullOuter) {
+        for (size_t bi = 0; bi < b_codes.size(); ++bi) {
+          if (!b_hit[bi]) {
+            const Value bk = b_codes[bi]
+                                 ? Value(std::string(shared_dict[*b_codes[bi]]))
+                                 : Value();
+            expected.push_back(Row({Value(), Value(), bk, Value(b_vals[bi])}));
+          }
+        }
+      }
+      EXPECT_EQ(sort_rows(got), sort_rows(expected))
+          << "workers=" << workers << " kind=" << static_cast<int>(kind);
+    }
+  }
+
+  // 2. kBuildCodeRemap (distinct dict_ids, u16 codes, cross-tile cache hit +
+  // trailing kFlat tile for kPartialFrozen mixed-tile safety).
+  {
+    const std::vector<std::string> b_dict = {"east", "west", "north"};
+    const std::vector<std::string> p_dict = {"miss_0", "north", "east",
+                                             "miss_1", "west"};
+    const uint64_t b_id = NextTileDictId();
+    const uint64_t p_id = NextTileDictId();
+    std::vector<TileView> btiles = {make_dict_tile(
+        b_dict, {0, 1, 2, 0}, {1, 2, 3, 4}, 1, b_id, 1, Collation::kNone)};
+    std::vector<std::optional<uint32_t>> p_codes;
+    std::vector<int64_t> p_vals;
+    for (int i = 0; i < 40; ++i) {
+      p_codes.push_back(i % 6 == 0
+                            ? std::nullopt
+                            : std::optional<uint32_t>(i % p_dict.size()));
+      p_vals.push_back(i);
+    }
+    DataChunk flat_chunk(schema);
+    flat_chunk.Append(Row({Value("east"), Value(int64_t{900})}));
+    flat_chunk.Append(Row({Value("miss_flat"), Value(int64_t{901})}));
+    std::vector<TileView> ptiles = {
+        make_dict_tile(p_dict, p_codes, p_vals, /*code_bytes=*/2, p_id, 1,
+                       Collation::kNone),
+        make_dict_tile(p_dict, p_codes, p_vals, /*code_bytes=*/2, p_id, 1,
+                       Collation::kNone),
+        MakeTestTiles({flat_chunk}).front()};
+
+    std::string explain;
+    const auto got =
+        run_join(schema, schema, JoinKind::kLeftOuter, std::move(btiles),
+                 std::move(ptiles), /*workers=*/2, /*max_rows=*/13, &explain);
+
+    EXPECT_NE(explain.find("dict_join_batches="), std::string::npos) << explain;
+    EXPECT_EQ(explain.find("dict_join_direct="), std::string::npos) << explain;
+    size_t east_hits = 0;
+    for (const Row& r : got) {
+      if (!r[0].IsNull() && r[0].value.varchar_value == "east" &&
+          r[1].value.int_value == 900) {
+        ++east_hits;
+      }
+    }
+    EXPECT_EQ(east_hits, 2U);
+    EXPECT_GT(got.size(), 80U);
+  }
+
+  // 3a. und:ci many-to-one remap (collision-free build dict {"alpha","beta"}).
+  {
+    Column ci_k("k", ValueType::kVarChar);
+    ci_k.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    const Schema ci_schema("tci", {ci_k, Column("v", ValueType::kInt64)});
+    const std::vector<std::string> b_dict = {"alpha", "beta"};
+    const std::vector<std::string> p_dict = {"ALPHA", "Alpha", "beta", "gamma"};
+    std::vector<TileView> btiles = {
+        make_dict_tile(b_dict, {0, 1}, {10, 20}, 1, NextTileDictId(), 1,
+                       Collation::kCaseInsensitive)};
+    std::vector<TileView> ptiles = {
+        make_dict_tile(p_dict, {0, 1, 2, 3, std::nullopt}, {1, 2, 3, 4, 5}, 1,
+                       NextTileDictId(), 1, Collation::kCaseInsensitive)};
+
+    std::string explain;
+    const auto got =
+        run_join(ci_schema, ci_schema, JoinKind::kInner, std::move(btiles),
+                 std::move(ptiles), 1, 32, &explain);
+
+    EXPECT_NE(explain.find("dict_join_batches="), std::string::npos) << explain;
+    EXPECT_EQ(explain.find("dict_join_direct="), std::string::npos) << explain;
+    EXPECT_EQ(got.size(), 3U);
+  }
+
+  // 3b. und:ci colliding build dict {"a", "A"} on uncollated build fails closed
+  // cleanly to normal CI probe without dropping matches.
+  {
+    const std::vector<std::string> b_dict = {"a", "A"};
+    const std::vector<std::string> p_dict = {"a", "A", "z"};
+    std::vector<TileView> btiles = {make_dict_tile(
+        b_dict, {0, 1}, {10, 20}, 1, NextTileDictId(), 1, Collation::kNone)};
+    std::vector<TileView> ptiles = {
+        make_dict_tile(p_dict, {0, 1, 2}, {1, 2, 3}, 1, NextTileDictId(), 1,
+                       Collation::kCaseInsensitive)};
+
+    std::string explain;
+    const auto got =
+        run_join(schema, schema, JoinKind::kInner, std::move(btiles),
+                 std::move(ptiles), 1, 32, &explain);
+
+    EXPECT_EQ(explain.find("dict_join_batches="), std::string::npos) << explain;
+    EXPECT_EQ(got.size(), 4U);
+  }
+
+  // 4. Out-of-bounds probe dict code returns Status::kCorrupt.
+  {
+    const std::vector<std::string> dict = {"ok"};
+    std::vector<TileView> btiles = {make_dict_tile(
+        dict, {0}, {1}, 1, NextTileDictId(), 1, Collation::kNone)};
+    std::vector<TileView> ptiles = {make_dict_tile(
+        dict, {1}, {2}, 1, NextTileDictId(), 1, Collation::kNone)};
+
+    Status st = Status::kSuccess;
+    (void)run_join(schema, schema, JoinKind::kInner, std::move(btiles),
+                   std::move(ptiles), 1, 32, nullptr, &st);
+
+    EXPECT_EQ(st.GetCode(), StatusCode::kCorrupt);
+  }
+
+  // 5. Real-SQL E2E on compacted TlcsFile (kNarrowDict) firing C7 dict join.
+  {
+    const std::string db_name = "c7_dict_join_e2e_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    const ScopeExit cleanup([&]() { db->DeleteAll(); });
+    auto exec_sql = [&](TransactionContext& tx,
+                        const std::string& sql) -> StatusOr<std::vector<Row>> {
+      SqlEngine eng(*db);
+      ASSIGN_OR_RETURN(Executor, exec, eng.Prepare(tx, sql));
+      std::vector<Row> out;
+      Row row;
+      RowPosition pos;
+      while (exec->Next(&row, &pos)) {
+        out.push_back(std::move(row));
+      }
+      RETURN_IF_FAIL(exec->GetStatus());
+      return out;
+    };
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSERT_SUCCESS(
+          exec_sql(tx, "CREATE TABLE c7_dim(code STRING, weight INT64);")
+              .GetStatus());
+      ASSERT_SUCCESS(
+          exec_sql(tx, "CREATE TABLE c7_fact(code STRING, amt INT64);")
+              .GetStatus());
+      ASSIGN_OR_ASSERT_FAIL(Table, dim, db->GetTable(tx, "c7_dim"));
+      ASSIGN_OR_ASSERT_FAIL(Table, fact, db->GetTable(tx, "c7_fact"));
+      for (int i = 0; i < 12; ++i) {
+        ASSERT_SUCCESS(
+            dim.Insert(tx.txn_, Row({Value("cat_" + std::to_string(i)),
+                                     Value(int64_t{(i + 1) * 10})}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(
+          dim.Insert(tx.txn_, Row({Value(), Value(int64_t{999})})).GetStatus());
+      for (int row_id = 0; row_id < 1600; ++row_id) {
+        Value code = (row_id % 19 == 0)
+                         ? Value()
+                         : Value("cat_" + std::to_string(row_id % 16));
+        ASSERT_SUCCESS(
+            fact.Insert(tx.txn_, Row({std::move(code), Value(int64_t{row_id})}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    const std::string q_inner =
+        "SELECT d.code, COUNT(*), SUM(f.amt) "
+        "FROM c7_fact f JOIN c7_dim d ON f.code = d.code "
+        "GROUP BY d.code ORDER BY d.code;";
+    const std::string q_left =
+        "SELECT f.code, COUNT(*), SUM(COALESCE(d.weight, 0)) "
+        "FROM c7_fact f LEFT JOIN c7_dim d ON f.code = d.code "
+        "GROUP BY f.code ORDER BY f.code;";
+    std::vector<Row> heap_inner;
+    std::vector<Row> heap_left;
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r1, exec_sql(tx, q_inner));
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r2, exec_sql(tx, q_left));
+      heap_inner = std::move(r1);
+      heap_left = std::move(r2);
+      ASSERT_SUCCESS(tx.Abort());
+    }
+    {
+      TransactionContext c = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(c, "c7_dim"));
+      ASSERT_SUCCESS(db->CompactTableToTlcs(c, "c7_fact"));
+      ASSERT_SUCCESS(c.PreCommit());
+    }
+    db.reset();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(db_name));
+    db = std::move(reopened);
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, tlcs_left, exec_sql(tx, q_left));
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, tlcs_inner,
+                            exec_sql(tx, q_inner));
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, exp_left,
+                            exec_sql(tx, "EXPLAIN ANALYZE " + q_left));
+      ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, exp_inner,
+                            exec_sql(tx, "EXPLAIN ANALYZE " + q_inner));
+      ASSERT_SUCCESS(tx.Abort());
+
+      EXPECT_EQ(sort_rows(tlcs_inner), sort_rows(heap_inner));
+      EXPECT_EQ(sort_rows(tlcs_left), sort_rows(heap_left));
+      auto join_plan = [](const std::vector<Row>& rows) {
+        std::string plan;
+        for (const Row& r : rows) {
+          if (r.Count() > 0 && r[0].type == ValueType::kVarChar) {
+            plan += r[0].value.varchar_value;
+            plan += "\n";
+          }
+        }
+        return plan;
+      };
+      const std::string plan_left = join_plan(exp_left);
+      const std::string plan_inner = join_plan(exp_inner);
+      EXPECT_NE(plan_left.find("dict_join_batches="), std::string::npos)
+          << plan_left;
+      EXPECT_NE(plan_inner.find("dict_join_batches="), std::string::npos)
+          << plan_inner;
+    }
+  }
+
+  // 6a. Oversized !single_source_dict strings (> 64 KiB cap) bail cleanly
+  //     without allocating a dict index or leaking grant bytes.
+  {
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(32U << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocQueryScope scope(&ctx.ooc_metrics);
+
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = schema;
+    spec.right_schema = schema;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.estimated_probe_rows = 2048;
+
+    auto jc = std::make_shared<OocHashJoinContext>(spec);
+    std::vector<std::string> big_keys;
+    DataChunk build_chunk(schema);
+    for (int i = 0; i < 10; ++i) {
+      big_keys.push_back(std::string(8192, static_cast<char>('a' + i)));
+      build_chunk.Append(
+          Row({Value(std::string(big_keys.back())), Value(int64_t{i})}));
+    }
+    const std::vector<std::string> p_dict = {big_keys[0], big_keys[5]};
+    std::vector<TileView> ptiles = {make_dict_tile(
+        p_dict, {0, 1}, {100, 200}, 1, NextTileDictId(), 1, Collation::kNone)};
+
+    {
+      auto probe_src = std::make_shared<TileVectorSource>(std::move(ptiles));
+      OocAdaptiveHashProbeSource probe(jc, probe_src, {});
+      OocHashBuildSink build(jc);
+      ASSERT_SUCCESS(build.Init(&ctx, 1));
+      ASSERT_SUCCESS(
+          build.ConsumeTile(&ctx, 0, MakeTestTiles({build_chunk}).front()));
+      ASSERT_SUCCESS(build.Combine(&ctx));
+      ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+      EXPECT_FALSE(jc->spilled);
+      EXPECT_EQ(jc->dict_join_index, nullptr);
+
+      ASSERT_SUCCESS(probe.Open(&ctx));
+      TileArena arena = MakePipelineWireArena();
+      TileView tile;
+      std::vector<Row> got;
+      while (true) {
+        arena.Reset();
+        tile.Reset();
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              probe.NextTile(&ctx, arena, &tile, 16));
+        if (!more) break;
+        for (uint32_t i = 0; i < tile.Size(); ++i) {
+          got.push_back(tile.RowAt(i));
+        }
+      }
+      std::ostringstream exp;
+      probe.DumpExplain(exp, 0);
+
+      EXPECT_EQ(exp.str().find("dict_join_batches="), std::string::npos)
+          << exp.str();
+      ASSERT_EQ(got.size(), 2U);
+    }
+    jc.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 6b. Tight budget bails cleanly before building dict_join_index on a
+  //     resident build, with exact fallback parity and zero leaked grant bytes.
+  {
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(32U << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocQueryScope scope(&ctx.ooc_metrics);
+
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = schema;
+    spec.right_schema = schema;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.estimated_probe_rows = 2048;
+
+    auto jc = std::make_shared<OocHashJoinContext>(spec);
+    jc->planned_budget_bytes = size_t{36} << 10;
+    std::vector<std::string> keys;
+    DataChunk build_chunk(schema);
+    for (int i = 0; i < 40; ++i) {
+      keys.push_back("k_" + std::to_string(i) + "_" + std::string(550, 'z'));
+      build_chunk.Append(
+          Row({Value(std::string(keys.back())), Value(int64_t{i})}));
+    }
+    const std::vector<std::string> p_dict = {keys[0], keys[1]};
+    std::vector<TileView> ptiles = {make_dict_tile(
+        p_dict, {0, 1}, {10, 20}, 1, NextTileDictId(), 1, Collation::kNone)};
+
+    {
+      auto probe_src = std::make_shared<TileVectorSource>(std::move(ptiles));
+      OocAdaptiveHashProbeSource probe(jc, probe_src, {});
+      OocHashBuildSink build(jc);
+      ASSERT_SUCCESS(build.Init(&ctx, 1));
+      ASSERT_SUCCESS(
+          build.ConsumeTile(&ctx, 0, MakeTestTiles({build_chunk}).front()));
+      ASSERT_SUCCESS(build.Combine(&ctx));
+      ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+
+      EXPECT_FALSE(jc->spilled);
+      EXPECT_EQ(jc->dict_join_index, nullptr);
+
+      ASSERT_SUCCESS(probe.Open(&ctx));
+      TileArena arena = MakePipelineWireArena();
+      TileView tile;
+      std::vector<Row> got;
+      while (true) {
+        arena.Reset();
+        tile.Reset();
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              probe.NextTile(&ctx, arena, &tile, 16));
+        if (!more) break;
+        for (uint32_t i = 0; i < tile.Size(); ++i) {
+          got.push_back(tile.RowAt(i));
+        }
+      }
+
+      ASSERT_EQ(got.size(), 2U);
+    }
+    jc.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+
+  // 7. Weighted probe (HighMultiplicity) encodes cleanly on a fresh row
+  //    (*ccur == kNil, out->Empty()) and disables encoding on mid-chain resume
+  //    (*ccur != kNil) without over-counting multiplicity.
+  for (const bool resume_mid_chain : {false, true}) {
+    QueryMemoryCoordinator coord(nullptr);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          coord.AcquireGrant(32U << 20));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocQueryScope scope(&ctx.ooc_metrics);
+
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = schema;
+    spec.right_schema = schema;
+    spec.kind = JoinKind::kInner;
+    spec.build_left = false;
+    spec.estimated_probe_rows = 2048;
+    spec.repeat = HighRepeat{.rows = {}, .matches = {}, .axis = 0};
+
+    const std::vector<std::string> wdict = {"alpha", "beta"};
+    const uint64_t w_id = NextTileDictId();
+    TileView btile = make_dict_tile(wdict, {0, 0, 0, 1, 1}, {1, 2, 3, 4, 5}, 1,
+                                    w_id, 1, Collation::kNone);
+    TileView ptile =
+        make_dict_tile(wdict, {0, 1}, {100, 200}, 1, w_id, 1, Collation::kNone);
+
+    auto jc = std::make_shared<OocHashJoinContext>(spec);
+    {
+      auto probe_src =
+          std::make_shared<TileVectorSource>(std::vector<TileView>{ptile});
+      OocAdaptiveHashProbeSource probe(jc, probe_src, {});
+      OocHashBuildSink build(jc);
+      ASSERT_SUCCESS(build.Init(&ctx, 1));
+      ASSERT_SUCCESS(build.ConsumeTile(&ctx, 0, btile));
+      ASSERT_SUCCESS(build.Combine(&ctx));
+      ASSERT_TRUE(build.Finalize(&ctx).HasValue());
+      ASSERT_NE(jc->dict_join_index, nullptr);
+
+      ASSERT_TRUE(probe.BindOutputColumns({0, 1}, 4));
+      ASSERT_SUCCESS(probe.Open(&ctx));
+      ASSIGN_OR_ASSERT_FAIL(bool, mult_ok, probe.PrepareMultiplicity(&ctx));
+      ASSERT_TRUE(mult_ok);
+
+      TileArena arena = MakePipelineWireArena();
+      TileView tile;
+      std::map<std::string, uint64_t> counts;
+      if (resume_mid_chain) {
+        // Consume 1 of 3 matches for "alpha", leaving *ccur != kNil.
+        ASSIGN_OR_ASSERT_FAIL(bool, first,
+                              probe.NextTile(&ctx, arena, &tile, 1));
+        ASSERT_TRUE(first);
+        ASSERT_EQ(tile.Size(), 1U);
+        counts[std::string(tile.RowAt(0)[0].value.varchar_value)] += 1;
+
+        PipelineWeights weights;
+        arena.Reset();
+        tile.Reset();
+        ASSIGN_OR_ASSERT_FAIL(
+            bool, resumed,
+            probe.PullTile(&ctx, std::nullopt, arena, &tile, 16, &weights));
+        ASSERT_TRUE(resumed);
+        EXPECT_EQ(weights.size, 0U);
+        for (uint32_t i = 0; i < tile.Size(); ++i) {
+          counts[std::string(tile.RowAt(i)[0].value.varchar_value)] += 1;
+        }
+      }
+      while (true) {
+        PipelineWeights weights;
+        arena.Reset();
+        tile.Reset();
+        ASSIGN_OR_ASSERT_FAIL(
+            bool, more,
+            probe.PullTile(&ctx, std::nullopt, arena, &tile, 16, &weights));
+        if (!more) break;
+        if (!resume_mid_chain) {
+          ASSERT_EQ(weights.size, tile.Size());
+        }
+        for (uint32_t i = 0; i < tile.Size(); ++i) {
+          const uint32_t w = weights.size > 0 ? weights.values[i] : 1U;
+          counts[std::string(tile.RowAt(i)[0].value.varchar_value)] += w;
+        }
+      }
+
+      std::ostringstream exp;
+      probe.DumpExplain(exp, 0);
+      EXPECT_NE(exp.str().find("dict_join_batches="), std::string::npos)
+          << exp.str();
+      EXPECT_NE(exp.str().find("dict_join_direct="), std::string::npos)
+          << exp.str();
+      EXPECT_EQ(counts,
+                (std::map<std::string, uint64_t>{{"alpha", 3}, {"beta", 2}}));
+    }
+    jc.reset();
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

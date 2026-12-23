@@ -974,6 +974,8 @@ struct GraceBloom {
 
 struct OocHashProbeStats {
   size_t jit_probe_batches{0};
+  size_t dict_code_probe_batches{0};
+  size_t dict_code_direct_batches{0};
   size_t actual_probe_rows{0};
   size_t join_matches{0};
   size_t dynamic_filter_probe_rows{0};
@@ -1056,6 +1058,12 @@ struct OocHashJoinContext {
   bool TryBindTupleResidual(const Expression& predicate, const Schema& schema);
   struct TupleResidual;
   std::shared_ptr<const TupleResidual> tuple_residual;
+  // C7: optional dictionary-code join index over resident single-key
+  // VARCHAR/BYTES builds (<= 4096 distinct keys), enabling O(1) direct code
+  // compare or BuildPaxDictCodeRemap on TileEncoding::kDict probes.
+  struct DictCodeJoinIndex;
+  struct DictJoinRemapCache;
+  std::shared_ptr<const DictCodeJoinIndex> dict_join_index;
   // Indexed by chain head. Reserving the optional counts must never
   // displace the resident join itself.
   std::vector<uint32_t> match_counts;
@@ -1222,6 +1230,22 @@ class OocHashBuildSink final : public PipelineSink {
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
 
+ public:
+  // Tracks whether all non-empty build tiles came from one single kDict
+  // dictionary (enabling C7 kDirectCodeCompare on self/CTE joins).
+  struct BuildDictSnapshot {
+    enum class State : uint8_t { kEmpty = 0, kSingleDict = 1, kMixed = 2 };
+    State state{State::kEmpty};
+    uint64_t dict_id{0};
+    uint64_t dict_gen{0};
+    uint32_t dict_size{0};
+    uint8_t code_bytes{0};
+    Collation collation{Collation::kNone};
+    ValueType value_type{ValueType::kNull};
+    std::vector<std::string> entries;
+    size_t entries_charged_bytes{0};
+  };
+
  private:
   using BucketBatch = std::vector<std::pair<Row, RowPosition>>;
   struct alignas(64) WorkerState {
@@ -1231,6 +1255,7 @@ class OocHashBuildSink final : public PipelineSink {
     std::vector<TileView> build_tiles;
     size_t build_tile_rows{0};
     std::optional<ooc::TupleDataCollection> build_tuples;
+    BuildDictSnapshot build_dict;
     std::vector<uint8_t> build_key_ci;
     uint64_t build_total_rows{0};
     uint64_t total_build_bytes{0};
@@ -1293,6 +1318,7 @@ class OocHashBuildSink final : public PipelineSink {
   std::unique_ptr<PipelineJoinHashIndex> semi_seen_keys_;
   size_t semi_seen_bytes_{0};
   bool semi_seen_capped_{false};
+  BuildDictSnapshot build_dict_;
 };
 
 class OocTransferFilterBuildSink final : public PipelineSink {
@@ -1577,6 +1603,7 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   std::vector<uint8_t> tuple_probe_has_null_;
   std::vector<const uint8_t*> tuple_probe_bptrs_;
   bool tuple_probe_hashes_valid_{false};
+  std::unique_ptr<OocHashJoinContext::DictJoinRemapCache> dict_remap_cache_;
   std::vector<uint32_t> serial_surrogate_ids_;
   ActiveProbeRowState active_probe_state_;
   std::string key_scratch_;
