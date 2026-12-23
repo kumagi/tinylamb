@@ -1168,7 +1168,11 @@ template <typename Cursor>
 StatusOr<bool> RefillMergeCursor(PipelineContext* ctx, Cursor& c,
                                  const Schema& schema, const TypeVec& types,
                                  const KeySpecs& keys,
-                                 std::vector<SortKeyOrder>& orders) {
+                                 std::vector<SortKeyOrder>& orders,
+                                 bool* consumed_pull = nullptr) {
+  if (consumed_pull != nullptr) {
+    *consumed_pull = false;
+  }
   if (c.row_idx >= c.tile.Size()) {
     c.tile.Reset();
     if (ctx != nullptr && ctx->grant.SpillRequested()) {
@@ -1192,6 +1196,9 @@ StatusOr<bool> RefillMergeCursor(PipelineContext* ctx, Cursor& c,
       c.arena.ReleaseAll();
       c.eof = true;
       return false;
+    }
+    if (consumed_pull != nullptr) {
+      *consumed_pull = true;
     }
     if (const Status st = CoerceTileToSchema(&c.tile, c.arena, schema, types);
         !st.ok()) {
@@ -1228,6 +1235,9 @@ OocMergeAppendSource::OocMergeAppendSource(
 Status OocMergeAppendSource::Open(PipelineContext* ctx) {
   RETURN_IF_FAIL(common_type_status_);
   key_orders_ = BuildKeyOrders(order_keys_);
+  pending_refill_.reset();
+  fatal_error_ = Status::kSuccess;
+  pending_out_.Release();
   heap_.clear();
   heap_.reserve(cursors_.size());
   for (size_t i = 0; i < cursors_.size(); ++i) {
@@ -1273,9 +1283,40 @@ StatusOr<bool> OocMergeAppendSource::NextTile(PipelineContext* ctx,
   if (max_rows == 0) {
     return false;
   }
+  if (!fatal_error_.ok()) {
+    return fatal_error_;
+  }
   OutTileBuilder out_b(pending_out_, arena, output_schema_, max_rows);
   if (!out_b.Empty()) {
     return out_b.Finish(out);
+  }
+  const auto heap_worse = [this](size_t l, size_t r) {
+    const int cmp = CompareHeads(l, r);
+    return cmp != 0 ? cmp > 0 : l > r;
+  };
+  auto refill_cursor = [&](size_t idx) -> Status {
+    pending_refill_ = idx;
+    bool consumed_pull = false;
+    StatusOr<bool> got_or =
+        RefillMergeCursor(ctx, cursors_[idx], output_schema_, common_types_,
+                          order_keys_, key_orders_, &consumed_pull);
+    if (!got_or.HasValue()) {
+      if (consumed_pull) {
+        fatal_error_ = got_or.GetStatus();
+        pending_refill_.reset();
+        pending_out_.Release();
+      }
+      return got_or.GetStatus();
+    }
+    pending_refill_.reset();
+    if (got_or.Value()) {
+      heap_.push_back(idx);
+      std::push_heap(heap_.begin(), heap_.end(), heap_worse);
+    }
+    return Status::kSuccess;
+  };
+  if (pending_refill_.has_value()) {
+    RETURN_IF_FAIL(refill_cursor(*pending_refill_));
   }
   if (heap_.empty()) {
     pending_out_.Release();
@@ -1283,10 +1324,6 @@ StatusOr<bool> OocMergeAppendSource::NextTile(PipelineContext* ctx,
   }
   const uint32_t cap = ClampTileRows(max_rows);
   RETURN_IF_FAIL(pending_out_.Reserve(cap));
-  const auto heap_worse = [this](size_t l, size_t r) {
-    const int cmp = CompareHeads(l, r);
-    return cmp != 0 ? cmp > 0 : l > r;
-  };
   size_t iter = 0;
   while (out_b.Size() < cap && !heap_.empty()) {
     RETURN_IF_FAIL(PollCancel(ctx, iter));
@@ -1302,13 +1339,7 @@ StatusOr<bool> OocMergeAppendSource::NextTile(PipelineContext* ctx,
       return st;
     }
     ++c.row_idx;
-    ASSIGN_OR_RETURN(bool, got,
-                     RefillMergeCursor(ctx, c, output_schema_, common_types_,
-                                       order_keys_, key_orders_));
-    if (got) {
-      heap_.push_back(best);
-      std::push_heap(heap_.begin(), heap_.end(), heap_worse);
-    }
+    RETURN_IF_FAIL(refill_cursor(best));
   }
   return out_b.Finish(out);
 }
@@ -1686,6 +1717,8 @@ Status IncrementalSortSource::Open(PipelineContext* ctx) {
   FreeVec(in_mem_group_rows_);
   group_sorter_.reset();
   singleton_row_.reset();
+  fatal_error_ = Status::kSuccess;
+  pending_out_.Release();
   RETURN_IF_FAIL(EnsureSuffixKeysResolved());
   return OpenStreamChain(ctx, upstream_source_, upstream_ops_);
 }
@@ -1796,14 +1829,30 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
     }
     return true;
   };
+  auto fail_closed = [&](const Status& st) -> Status {
+    fatal_error_ = st;
+    group_sorter_.reset();
+    singleton_row_.reset();
+    FreeVec(in_mem_group_rows_);
+    in_mem_group_cursor_ = 0;
+    ReleaseCache(group_cache_);
+    in_tile_.Reset();
+    in_arena_.ReleaseAll();
+    consumer_guard_.reset();
+    pending_out_.Release();
+    return st;
+  };
   if (!has_lookahead_) {
     Row first;
     ASSIGN_OR_RETURN(bool, got, next_row(&first));
     if (!got) {
       return Status::kSuccess;
     }
-    ASSIGN_OR_RETURN(Row, fp, ExtractPrefix(first));
-    set_lookahead(std::move(first), std::move(fp));
+    StatusOr<Row> fp = ExtractPrefix(first);
+    if (!fp.HasValue()) {
+      return fail_closed(fp.GetStatus());
+    }
+    set_lookahead(std::move(first), fp.MoveValue());
   }
   const Row group_prefix = std::move(lookahead_prefix_);
   Row first_row = std::move(lookahead_row_);
@@ -1819,90 +1868,96 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
     }
     return true;
   };
-  Row second_row;
-  ASSIGN_OR_RETURN(bool, got_second, next_row(&second_row));
-  if (!got_second) {
-    ++singleton_runs_;
-    singleton_row_ = std::move(first_row);
-    return Status::kSuccess;
-  }
-  ASSIGN_OR_RETURN(Row, sp, ExtractPrefix(second_row));
-  if (!prefix_eq(group_prefix, sp)) {
-    ++singleton_runs_;
-    singleton_row_ = std::move(first_row);
-    set_lookahead(std::move(second_row), std::move(sp));
-    return Status::kSuccess;
-  }
-  // Sort small/medium groups in memory (`OOC-16`); escalate on overflow.
-  const bool force_spill = AlwaysSpill();
-  const size_t cap =
-      force_spill
-          ? 0
-          : (budget_bytes_ > 0 ? std::max<size_t>(kMinBudget, budget_bytes_ / 2)
-                               : size_t{4} << 20);
-  SorterPtr sorter;
-  size_t mem = 0;
-  auto push_row = [&](Row&& r) -> Status {
-    if (sorter != nullptr) {
-      return sorter->AddRow(std::move(r));
+  const Status group_st = [&]() -> Status {
+    Row second_row;
+    ASSIGN_OR_RETURN(bool, got_second, next_row(&second_row));
+    if (!got_second) {
+      ++singleton_runs_;
+      singleton_row_ = std::move(first_row);
+      return Status::kSuccess;
     }
-    const size_t add =
-        EstimateRowMemoryBytes(r) + VecGrowthBytes(in_mem_group_rows_) + 8;
-    if (force_spill || WillAddExceedRaw(mem, add, cap) ||
-        (group_cache_.has_value() && !group_cache_->Reserve(add))) {
-      sorter = std::make_unique<ExternalSorter>(MakeOocSorterOptions(
-          &ctx->spill_store, budget_bytes_, &ctx->grant, sort_keys));
-      for (Row& prev : in_mem_group_rows_) {
-        RETURN_IF_FAIL(sorter->AddRow(std::move(prev)));
+    ASSIGN_OR_RETURN(Row, sp, ExtractPrefix(second_row));
+    if (!prefix_eq(group_prefix, sp)) {
+      ++singleton_runs_;
+      singleton_row_ = std::move(first_row);
+      set_lookahead(std::move(second_row), std::move(sp));
+      return Status::kSuccess;
+    }
+    // Sort small/medium groups in memory (`OOC-16`); escalate on overflow.
+    const bool force_spill = AlwaysSpill();
+    const size_t cap =
+        force_spill ? 0
+                    : (budget_bytes_ > 0
+                           ? std::max<size_t>(kMinBudget, budget_bytes_ / 2)
+                           : size_t{4} << 20);
+    SorterPtr sorter;
+    size_t mem = 0;
+    auto push_row = [&](Row&& r) -> Status {
+      if (sorter != nullptr) {
+        return sorter->AddRow(std::move(r));
       }
-      FreeVec(in_mem_group_rows_);
-      mem = 0;
-      ReleaseCache(group_cache_);
-      return sorter->AddRow(std::move(r));
+      const size_t add =
+          EstimateRowMemoryBytes(r) + VecGrowthBytes(in_mem_group_rows_) + 8;
+      if (force_spill || WillAddExceedRaw(mem, add, cap) ||
+          (group_cache_.has_value() && !group_cache_->Reserve(add))) {
+        sorter = std::make_unique<ExternalSorter>(MakeOocSorterOptions(
+            &ctx->spill_store, budget_bytes_, &ctx->grant, sort_keys));
+        for (Row& prev : in_mem_group_rows_) {
+          RETURN_IF_FAIL(sorter->AddRow(std::move(prev)));
+        }
+        FreeVec(in_mem_group_rows_);
+        mem = 0;
+        ReleaseCache(group_cache_);
+        return sorter->AddRow(std::move(r));
+      }
+      RETURN_IF_FAIL(PushRowWithRollback(
+          in_mem_group_rows_, std::move(r), group_cache_, add,
+          "incremental sort alloc failed", "incremental sort group too large"));
+      mem += add;
+      return Status::kSuccess;
+    };
+    RETURN_IF_FAIL(push_row(std::move(first_row)));
+    RETURN_IF_FAIL(push_row(std::move(second_row)));
+    size_t iter = 2;
+    while (true) {
+      RETURN_IF_FAIL(PollCancel(ctx, iter));
+      Row nxt;
+      ASSIGN_OR_RETURN(bool, got, next_row(&nxt));
+      if (!got) {
+        break;
+      }
+      ASSIGN_OR_RETURN(Row, np, ExtractPrefix(nxt));
+      if (!prefix_eq(group_prefix, np)) {
+        set_lookahead(std::move(nxt), std::move(np));
+        break;
+      }
+      RETURN_IF_FAIL(push_row(std::move(nxt)));
     }
-    RETURN_IF_FAIL(PushRowWithRollback(
-        in_mem_group_rows_, std::move(r), group_cache_, add,
-        "incremental sort alloc failed", "incremental sort group too large"));
-    mem += add;
-    return Status::kSuccess;
-  };
-  RETURN_IF_FAIL(push_row(std::move(first_row)));
-  RETURN_IF_FAIL(push_row(std::move(second_row)));
-  size_t iter = 2;
-  while (true) {
-    RETURN_IF_FAIL(PollCancel(ctx, iter));
-    Row nxt;
-    ASSIGN_OR_RETURN(bool, got, next_row(&nxt));
-    if (!got) {
-      break;
+    if (sorter != nullptr) {
+      RETURN_IF_FAIL(sorter->Finish());
+      group_sorter_ = std::move(sorter);
+      return Status::kSuccess;
     }
-    ASSIGN_OR_RETURN(Row, np, ExtractPrefix(nxt));
-    if (!prefix_eq(group_prefix, np)) {
-      set_lookahead(std::move(nxt), std::move(np));
-      break;
-    }
-    RETURN_IF_FAIL(push_row(std::move(nxt)));
-  }
-  if (sorter != nullptr) {
-    RETURN_IF_FAIL(sorter->Finish());
-    group_sorter_ = std::move(sorter);
-    return Status::kSuccess;
-  }
-  std::stable_sort(in_mem_group_rows_.begin(), in_mem_group_rows_.end(),
-                   [&](const Row& lhs, const Row& rhs) {
-                     static const Value kNull;
-                     for (size_t i = 0; i < suffix_orders_.size(); ++i) {
-                       const size_t c = sort_keys[i].column_index;
-                       const int cmp = suffix_orders_[i].Compare(
-                           c < lhs.Count() ? lhs[c] : kNull,
-                           c < rhs.Count() ? rhs[c] : kNull);
-                       if (cmp != 0) {
-                         return cmp < 0;
+    std::stable_sort(in_mem_group_rows_.begin(), in_mem_group_rows_.end(),
+                     [&](const Row& lhs, const Row& rhs) {
+                       static const Value kNull;
+                       for (size_t i = 0; i < suffix_orders_.size(); ++i) {
+                         const size_t c = sort_keys[i].column_index;
+                         const int cmp = suffix_orders_[i].Compare(
+                             c < lhs.Count() ? lhs[c] : kNull,
+                             c < rhs.Count() ? rhs[c] : kNull);
+                         if (cmp != 0) {
+                           return cmp < 0;
+                         }
                        }
-                     }
-                     return false;
-                   });
-  in_mem_group_cursor_ = 0;
+                       return false;
+                     });
+    in_mem_group_cursor_ = 0;
+    return Status::kSuccess;
+  }();
+  if (!group_st.ok()) {
+    return fail_closed(group_st);
+  }
   return Status::kSuccess;
 }
 
@@ -1912,6 +1967,9 @@ StatusOr<bool> IncrementalSortSource::NextTile(PipelineContext* ctx,
   out->Reset();
   if (max_rows == 0) {
     return false;
+  }
+  if (!fatal_error_.ok()) {
+    return fatal_error_;
   }
   if (!pending_out_.Empty()) {
     ASSIGN_OR_RETURN(size_t, committed,
@@ -2025,9 +2083,10 @@ StatusOr<bool> MinMaxIndexSource::NextTile(PipelineContext* ctx,
   if (emitted_) {
     return false;
   }
-  emitted_ = true;
+  RETURN_IF_FAIL(pending_out_.Reserve(1));
   auto emit_single = [&](Value v) -> StatusOr<bool> {
     RETURN_IF_FAIL(pending_out_.Push(Row({std::move(v)})));
+    emitted_ = true;
     ASSIGN_OR_RETURN(size_t, committed,
                      pending_out_.Flush(arena, out, max_rows, &out_schema_));
     return committed > 0;

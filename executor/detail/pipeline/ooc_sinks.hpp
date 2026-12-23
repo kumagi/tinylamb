@@ -1832,6 +1832,8 @@ class OocMergeAppendSource final : public PipelineSource {
   Schema output_schema_;
   std::vector<ValueType> common_types_;
   Status common_type_status_{Status::kSuccess};
+  std::optional<size_t> pending_refill_;
+  Status fatal_error_{Status::kSuccess};
   StagedRowTileBuffer pending_out_;
 };
 
@@ -1960,6 +1962,7 @@ class IncrementalSortSource final : public PipelineSource {
   std::optional<Row> singleton_row_;
   uint64_t singleton_runs_{0};
   TransactionContext* txn_{nullptr};
+  Status fatal_error_{Status::kSuccess};
   StagedRowTileBuffer pending_out_;
 };
 

@@ -18464,5 +18464,160 @@ TEST(PipelineP3bTest, OocWindowSkewFailureFailsClosedOnPullRetry) {
   }
 }
 
+TEST(PipelineP3bTest, RetryPullSafetyInMergeAppendMinMaxIndexAndIncSort) {
+  class InjectOnceOomSource final : public PipelineSource {
+   public:
+    InjectOnceOomSource(std::vector<Row> rows, Schema schema,
+                        size_t fail_on_call)
+        : rows_(std::move(rows)),
+          schema_(std::move(schema)),
+          fail_on_call_(fail_on_call) {}
+
+    Status Open(PipelineContext*) override {
+      pos_ = 0;
+      calls_ = 0;
+      failed_once_ = false;
+      return Status::kSuccess;
+    }
+
+    StatusOr<bool> NextTile(PipelineContext*, TileArena& arena, TileView* out,
+                            size_t) override {
+      out->Reset();
+      const size_t call = calls_++;
+      if (!failed_once_ && call == fail_on_call_) {
+        failed_once_ = true;
+        return Status::kMemoryLimitExceeded;
+      }
+      if (pos_ >= rows_.size()) {
+        return false;
+      }
+      DataChunk dc(schema_, 1);
+      dc.Append(rows_[pos_++]);
+      RETURN_IF_FAIL(TileViewFromDataChunk(dc, arena, out));
+      return true;
+    }
+
+    std::string Describe() const override { return "InjectOnceOom"; }
+
+   private:
+    std::vector<Row> rows_;
+    Schema schema_;
+    size_t fail_on_call_{0};
+    size_t pos_{0};
+    size_t calls_{0};
+    bool failed_once_{false};
+  };
+
+  // 1. OocMergeAppendSource: kMemoryLimitExceeded during RefillMergeCursor
+  //    after popping `best` preserves both staged rows and the pending stream.
+  {
+    const Schema sc("m", {Column("k", ValueType::kInt64)});
+    auto s0 = std::make_shared<InjectOnceOomSource>(
+        std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{3})}),
+                         Row({Value(int64_t{5})})},
+        sc, /*fail_on_call=*/1);
+    auto s1 = std::make_shared<InjectOnceOomSource>(
+        std::vector<Row>{Row({Value(int64_t{2})}), Row({Value(int64_t{4})})},
+        sc, /*fail_on_call=*/99);
+    OocSortSink::KeySpec ks;
+    ks.expression = ColumnValueExp("k");
+    ks.ascending = true;
+    ks.column_slot = 0;
+
+    OocMergeAppendSource merge({{.source = s0, .operators = {}, .schema = sc},
+                                {.source = s1, .operators = {}, .schema = sc}},
+                               {ks}, sc, {ValueType::kInt64});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    ASSERT_SUCCESS(merge.Open(&ctx));
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    bool saw_oom = false;
+    std::vector<int64_t> got;
+    while (true) {
+      arena.Reset();
+      tile.Reset();
+      auto res = merge.NextTile(&ctx, arena, &tile, 16);
+      if (!res.HasValue()) {
+        ASSERT_EQ(res.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+        saw_oom = true;
+        continue;
+      }
+      if (!res.Value()) break;
+      for (uint32_t i = 0; i < tile.Size(); ++i) {
+        got.push_back(tile.RowAt(i)[0].AsInt64());
+      }
+    }
+
+    EXPECT_TRUE(saw_oom);
+    EXPECT_EQ(got, (std::vector<int64_t>{1, 2, 3, 4, 5}));
+  }
+
+  // 2. MinMaxIndexSource: kMemoryLimitExceeded on initial PullStreamTile leaves
+  //    emitted_ == false so retry produces the exact min/max row.
+  {
+    const Schema sc("mm", {Column("k", ValueType::kInt64)});
+    auto child = std::make_shared<InjectOnceOomSource>(
+        std::vector<Row>{Row({Value(int64_t{42})}), Row({Value(int64_t{99})})},
+        sc, /*fail_on_call=*/0);
+    MinMaxIndexSource mm(child, {}, sc, 0);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    ASSERT_SUCCESS(mm.Open(&ctx));
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+
+    auto first = mm.NextTile(&ctx, arena, &tile, 8);
+    ASSERT_FALSE(first.HasValue());
+    EXPECT_EQ(first.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+
+    arena.Reset();
+    tile.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, retried, mm.NextTile(&ctx, arena, &tile, 8));
+    ASSERT_TRUE(retried);
+    ASSERT_EQ(tile.Size(), 1U);
+    EXPECT_EQ(tile.RowAt(0)[0], Value(int64_t{42}));
+
+    arena.Reset();
+    tile.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, done, mm.NextTile(&ctx, arena, &tile, 8));
+    EXPECT_FALSE(done);
+  }
+
+  // 3. IncrementalSortSource: mid-group kMemoryLimitExceeded after consuming
+  //    first_row fails closed on retry instead of silently dropping first_row.
+  {
+    const Schema sc(
+        "is", {Column("p", ValueType::kInt64), Column("s", ValueType::kInt64)});
+    auto upstream = std::make_shared<InjectOnceOomSource>(
+        std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{30})}),
+                         Row({Value(int64_t{1}), Value(int64_t{10})}),
+                         Row({Value(int64_t{1}), Value(int64_t{20})})},
+        sc, /*fail_on_call=*/1);
+    OocSortSink::KeySpec pk;
+    pk.expression = ColumnValueExp("p");
+    pk.ascending = true;
+    pk.column_slot = 0;
+    OocSortSink::KeySpec sk;
+    sk.expression = ColumnValueExp("s");
+    sk.ascending = true;
+    sk.column_slot = 1;
+
+    IncrementalSortSource inc(upstream, {}, sc, {pk}, {sk});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    ASSERT_SUCCESS(inc.Open(&ctx));
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+
+    auto first = inc.NextTile(&ctx, arena, &tile, 8);
+    ASSERT_FALSE(first.HasValue());
+    EXPECT_EQ(first.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+
+    arena.Reset();
+    tile.Reset();
+    auto retry = inc.NextTile(&ctx, arena, &tile, 8);
+    ASSERT_FALSE(retry.HasValue());
+    EXPECT_EQ(retry.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
