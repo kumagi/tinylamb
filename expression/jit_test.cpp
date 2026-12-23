@@ -18212,4 +18212,88 @@ TEST(JitTest, PackedSelectionNullBitmapOffsetsAndWordStraddle) {
   }
 }
 
+TEST(JitTest, PackedSelectionNullptrOffsetAndMismatchedFirstRow) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  const LambScalar pred{{{kInput, 0},
+                         {kInput, 1},
+                         {kBinary, 0, 1, BinaryOperation::kAdd},
+                         {kFrameSlot, 0},
+                         {kBinary, 2, 3, BinaryOperation::kGreaterThan}}};
+  const std::array<JitPackedLayout, 2> layouts = {
+      JitPackedLayout{.bits = 8},
+      JitPackedLayout{.bits = 8},
+  };
+  const std::array<uint8_t, 2> col_map = {0, 1};
+  constexpr uint32_t kTotal = 256;
+  std::vector<uint8_t> c0(kTotal);
+  std::vector<uint8_t> c1(kTotal);
+  for (uint32_t i = 0; i < kTotal; ++i) {
+    c0[i] = static_cast<uint8_t>((i * 19U + 3U) & 0x7FU);
+    c1[i] = static_cast<uint8_t>((i * 41U + 7U) & 0x7FU);
+  }
+  const std::array<uint64_t, 4> null_bm = {
+      0x8000000100100004ULL,
+      0x0040000200008001ULL,
+      0x1000080004000020ULL,
+      0x0101010101010101ULL,
+  };
+  const int64_t thresh = 120;
+  struct Case {
+    uint32_t f0, f1, n, off0, off1;
+    bool has_null0, has_null1;
+  };
+  const std::array<Case, 5> cases = {{
+      {0, 0, 72, 13, 29, false, false},
+      {0, 8, 72, 0, 0, false, false},
+      {8, 16, 72, 8, 16, true, true},
+      {0, 0, 72, 8, 13, true, true},
+      {3, 11, 67, 63, 7, true, false},
+  }};
+
+  for (const char* tier : {"a", "d"}) {
+    const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier);
+    auto kernel =
+        JitInt64Kernels::CompilePackedSelection(pred, layouts, col_map);
+    ASSERT_TRUE(kernel) << "tier=" << tier;
+    for (const Case& tc : cases) {
+      std::vector<uint32_t> want;
+      for (uint32_t i = 0; i < tc.n; ++i) {
+        const bool n0 =
+            tc.has_null0 &&
+            ((null_bm[(tc.off0 + i) >> 6U] >> ((tc.off0 + i) & 63U)) & 1ULL) !=
+                0ULL;
+        const bool n1 =
+            tc.has_null1 &&
+            ((null_bm[(tc.off1 + i) >> 6U] >> ((tc.off1 + i) & 63U)) & 1ULL) !=
+                0ULL;
+        if (!n0 && !n1 &&
+            static_cast<int64_t>(c0[tc.f0 + i]) +
+                    static_cast<int64_t>(c1[tc.f1 + i]) >
+                thresh) {
+          want.push_back(i);
+        }
+      }
+      const std::array<JitPackedInput, 2> ins = {{
+          {.codes = c0,
+           .first_row = tc.f0,
+           .nulls = tc.has_null0 ? null_bm.data() : nullptr,
+           .null_offset = tc.off0},
+          {.codes = c1,
+           .first_row = tc.f1,
+           .nulls = tc.has_null1 ? null_bm.data() : nullptr,
+           .null_offset = tc.off1},
+      }};
+      std::vector<uint32_t> out(tc.n, 0xdeadbeefU);
+
+      const uint64_t got =
+          kernel->RunPackedSelection(ins, tc.n, &thresh, out.data());
+
+      ASSERT_EQ(got, want.size()) << "tier=" << tier;
+      out.resize(want.size());
+      EXPECT_EQ(out, want) << "tier=" << tier;
+    }
+  }
+}
+
 }  // namespace tinylamb
