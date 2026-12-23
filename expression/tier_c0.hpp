@@ -10,6 +10,7 @@
 #include "expression/lamb_scalar.hpp"
 #include "expression/stage_opt.hpp"
 #include "expression/stage_program.hpp"
+#include "expression/state_ir.hpp"
 #include "expression/tile_view.hpp"
 
 namespace tinylamb {
@@ -74,6 +75,22 @@ struct TierC0Result {
     LambStageArena* arena, LambScalar::DecimalInputs decimal_inputs = {},
     const StageProgram* stage = nullptr, uint64_t initial_out_count = 0,
     uint64_t* out_error_row = nullptr) noexcept;
+
+// K15: LLVM-free Tier C0 reference implementations matching
+// `JitInt64Kernels::CompileSortStage` byte-for-byte.
+[[nodiscard]] bool EncodeSortKeysColumnsTierC0(
+    std::span<const JitSortKeySpec> keys, const SortColumnArgs& args) noexcept;
+[[nodiscard]] bool EncodeSortKeysRowsTierC0(
+    std::span<const JitSortKeySpec> keys, const SortRowArgs& args) noexcept;
+// Returns surviving row count in `[0, args.count]`, or `SIZE_MAX` on invalid
+// arguments / layout.
+[[nodiscard]] size_t FilterTopNFenceColumnsTierC0(
+    std::span<const JitSortKeySpec> keys, const SortFenceArgs& args) noexcept;
+// Returns `< 0` (`-1`), `0`, or `> 0` (`+1`) for full `TupleRowLayout` rows
+// (including full >12B `StringSlice` tie-break comparison).
+[[nodiscard]] int32_t CompareSortRowsTierC0(
+    std::span<const JitSortKeySpec> keys, const uint8_t* lhs,
+    const uint8_t* rhs) noexcept;
 
 }  // namespace tinylamb
 

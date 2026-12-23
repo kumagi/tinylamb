@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/platform/endian.hpp"
 #include "common/string_util.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/cast_expression.hpp"
@@ -34,6 +35,7 @@
 #include "expression/stage_opt.hpp"
 #include "type/collation.hpp"
 #include "type/date.hpp"
+#include "type/interval.hpp"
 #include "type/numeric.hpp"
 #include "type/value.hpp"
 
@@ -4690,6 +4692,456 @@ uint64_t RunStageTierC0(std::span<const LambScalar* const> projections,
     }
   }
   return out_count;
+}
+
+namespace {
+
+inline void WriteSortBe32(uint8_t* dst, uint32_t v) noexcept {
+  const uint32_t be = htobe32(v);
+  std::memcpy(dst, &be, sizeof(be));
+}
+
+inline void WriteSortBe64(uint8_t* dst, uint64_t v) noexcept {
+  const uint64_t be = htobe64(v);
+  std::memcpy(dst, &be, sizeof(be));
+}
+
+inline size_t SortKeyStrideBytes(JitSortKeyKind kind) noexcept {
+  switch (kind) {
+    case JitSortKeyKind::kNull:
+      return 0;
+    case JitSortKeyKind::kInt64:
+    case JitSortKeyKind::kUint64:
+    case JitSortKeyKind::kDate:
+    case JitSortKeyKind::kTime:
+    case JitSortKeyKind::kDouble:
+    case JitSortKeyKind::kDec64:
+      return 8;
+    case JitSortKeyKind::kTimestamp:
+    case JitSortKeyKind::kDatetime:
+      return sizeof(TimestampValue);
+    case JitSortKeyKind::kInterval:
+      return sizeof(IntervalValue);
+    case JitSortKeyKind::kVarChar:
+    case JitSortKeyKind::kBytes:
+      return sizeof(StringSlice);
+  }
+  return 0;
+}
+
+inline void EncodeOneSortKey(const JitSortKeySpec& spec, const void* raw_ptr,
+                             bool is_null, uint8_t* dst,
+                             uint8_t* needs_tiebreak) noexcept {
+  using enum JitSortKeyKind;
+  if (spec.kind == kNull) {
+    is_null = true;
+  }
+  if (spec.nullable) {
+    *dst++ =
+        is_null ? (spec.nulls_first ? uint8_t{0} : uint8_t{2}) : uint8_t{1};
+  }
+  const size_t payload = SortKeyPayloadBytes(spec.kind, spec.str_prefix_len);
+  if (is_null) {
+    if (payload > 0) {
+      const bool is_var = spec.kind == kVarChar || spec.kind == kBytes;
+      std::memset(dst, (is_var && !spec.ascending) ? 0xff : 0x00, payload);
+    }
+    return;
+  }
+  constexpr uint64_t kSign64 = uint64_t{1} << 63U;
+  const uint64_t inv64 = spec.ascending ? uint64_t{0} : ~uint64_t{0};
+  const uint32_t inv32 = spec.ascending ? uint32_t{0} : ~uint32_t{0};
+  switch (spec.kind) {
+    case kNull:
+      break;
+    case kInt64:
+    case kDate:
+    case kTime:
+    case kDec64: {
+      int64_t v = 0;
+      std::memcpy(&v, raw_ptr, sizeof(v));
+      WriteSortBe64(dst, (static_cast<uint64_t>(v) ^ kSign64) ^ inv64);
+      break;
+    }
+    case kUint64: {
+      uint64_t u = 0;
+      std::memcpy(&u, raw_ptr, sizeof(u));
+      WriteSortBe64(dst, u ^ inv64);
+      break;
+    }
+    case kDouble: {
+      double d = 0.0;
+      std::memcpy(&d, raw_ptr, sizeof(d));
+      WriteSortBe64(dst, DoubleToSortableU64(d) ^ inv64);
+      break;
+    }
+    case kTimestamp:
+    case kDatetime: {
+      TimestampValue ts{};
+      std::memcpy(&ts, raw_ptr, sizeof(ts));
+      WriteSortBe64(dst, (static_cast<uint64_t>(ts.seconds) ^ kSign64) ^ inv64);
+      WriteSortBe32(dst + 8, static_cast<uint32_t>(ts.nanos) ^ inv32);
+      break;
+    }
+    case kInterval: {
+      IntervalValue iv{};
+      std::memcpy(&iv, raw_ptr, sizeof(iv));
+      WriteSortBe64(dst, (static_cast<uint64_t>(iv.months) ^ kSign64) ^ inv64);
+      WriteSortBe64(dst + 8,
+                    (static_cast<uint64_t>(iv.days) ^ kSign64) ^ inv64);
+      WriteSortBe64(dst + 16,
+                    (static_cast<uint64_t>(iv.nanos) ^ kSign64) ^ inv64);
+      break;
+    }
+    case kVarChar:
+    case kBytes: {
+      StringSlice sl{};
+      std::memcpy(&sl, raw_ptr, sizeof(sl));
+      const uint32_t len = sl.length;
+      const char* src = sl.Data();
+      const size_t copy_n = std::min<size_t>(len, spec.str_prefix_len);
+      if (len > spec.str_prefix_len) {
+        *needs_tiebreak = 1;
+      }
+      for (size_t b = 0; b < copy_n; ++b) {
+        const uint8_t ch = static_cast<uint8_t>(src[b]);
+        if (ch == 0) {
+          *needs_tiebreak = 1;
+        }
+        dst[b] = spec.ascending ? ch : static_cast<uint8_t>(~ch);
+      }
+      if (copy_n < spec.str_prefix_len) {
+        std::memset(dst + copy_n, spec.ascending ? 0x00 : 0xff,
+                    spec.str_prefix_len - copy_n);
+      }
+      break;
+    }
+  }
+}
+
+inline bool ValidateSortColumnVals(std::span<const JitSortKeySpec> keys,
+                                   const void* const* col_vals,
+                                   uint32_t const_mask,
+                                   uint32_t const_null_mask) noexcept {
+  if (col_vals == nullptr) {
+    return false;
+  }
+  for (size_t k = 0; k < keys.size(); ++k) {
+    const uint32_t bit = uint32_t{1} << k;
+    const bool is_const_null =
+        ((const_mask & bit) != 0U) && ((const_null_mask & bit) != 0U);
+    if (keys[k].kind != JitSortKeyKind::kNull && !is_const_null &&
+        col_vals[k] == nullptr) {
+      return false;
+    }
+  }
+  return true;
+}
+
+inline bool ResolveColumnSortCell(const JitSortKeySpec& spec, size_t k,
+                                  const void* const* col_vals,
+                                  const uint64_t* const* col_nulls,
+                                  uint32_t const_mask, uint32_t const_null_mask,
+                                  uint32_t phys_idx, bool row_is_null,
+                                  const void** out_ptr) noexcept {
+  if (spec.kind == JitSortKeyKind::kNull || row_is_null) {
+    *out_ptr = nullptr;
+    return true;
+  }
+  const uint32_t bit = uint32_t{1} << k;
+  if ((const_mask & bit) != 0U) {
+    if ((const_null_mask & bit) != 0U) {
+      *out_ptr = nullptr;
+      return true;
+    }
+    *out_ptr = col_vals[k];
+    return false;
+  }
+  if (spec.nullable && col_nulls != nullptr && col_nulls[k] != nullptr) {
+    const uint64_t word = col_nulls[k][phys_idx >> 6U];
+    if (((word >> (phys_idx & 63U)) & 1ULL) != 0ULL) {
+      *out_ptr = nullptr;
+      return true;
+    }
+  }
+  *out_ptr = static_cast<const uint8_t*>(col_vals[k]) +
+             static_cast<size_t>(phys_idx) * SortKeyStrideBytes(spec.kind);
+  return false;
+}
+
+}  // namespace
+
+bool EncodeSortKeysColumnsTierC0(std::span<const JitSortKeySpec> keys,
+                                 const SortColumnArgs& args) noexcept {
+  const SortKeyLayout layout = SortKeyLayout::Build(keys);
+  if (!layout.Valid()) {
+    return false;
+  }
+  if (args.out_needs_tiebreak != nullptr) {
+    *args.out_needs_tiebreak = 0;
+  }
+  if (args.out_diff_mask != nullptr) {
+    std::memset(args.out_diff_mask, 0, layout.key_width);
+  }
+  if (args.count == 0) {
+    return true;
+  }
+  if (args.out_keys == nullptr ||
+      !ValidateSortColumnVals(keys, args.col_vals, args.const_mask,
+                              args.const_null_mask)) {
+    return false;
+  }
+  uint8_t any_tb = 0;
+  for (size_t i = 0; i < args.count; ++i) {
+    const uint32_t phys = args.selection != nullptr ? args.selection[i]
+                                                    : static_cast<uint32_t>(i);
+    const bool row_null = phys == kNullRowIndex;
+    uint8_t* row_dst = args.out_keys + i * layout.key_width;
+    for (size_t k = 0; k < keys.size(); ++k) {
+      const void* cell = nullptr;
+      const bool is_null = ResolveColumnSortCell(
+          keys[k], k, args.col_vals, args.col_nulls, args.const_mask,
+          args.const_null_mask, phys, row_null, &cell);
+      EncodeOneSortKey(keys[k], cell, is_null, row_dst + layout.offsets[k],
+                       &any_tb);
+    }
+  }
+  if (args.out_needs_tiebreak != nullptr) {
+    *args.out_needs_tiebreak = any_tb;
+  }
+  ComputeSortDiffMask(args.out_keys, args.count, layout.key_width,
+                      args.out_diff_mask);
+  return true;
+}
+
+bool EncodeSortKeysRowsTierC0(std::span<const JitSortKeySpec> keys,
+                              const SortRowArgs& args) noexcept {
+  const SortKeyLayout layout = SortKeyLayout::Build(keys);
+  if (!layout.Valid()) {
+    return false;
+  }
+  if (args.out_needs_tiebreak != nullptr) {
+    *args.out_needs_tiebreak = 0;
+  }
+  if (args.out_diff_mask != nullptr) {
+    std::memset(args.out_diff_mask, 0, layout.key_width);
+  }
+  if (args.count == 0) {
+    return true;
+  }
+  if (args.row_ptrs == nullptr || args.out_keys == nullptr) {
+    return false;
+  }
+  uint8_t any_tb = 0;
+  for (size_t i = 0; i < args.count; ++i) {
+    const uint8_t* row = args.row_ptrs[i];
+    if (row == nullptr) {
+      return false;
+    }
+    uint8_t* row_dst = args.out_keys + i * layout.key_width;
+    for (size_t k = 0; k < keys.size(); ++k) {
+      const JitSortKeySpec& spec = keys[k];
+      const bool is_null =
+          spec.kind == JitSortKeyKind::kNull ||
+          (spec.nullable &&
+           (row[spec.null_bit_index >> 3U] &
+            static_cast<uint8_t>(1U << (spec.null_bit_index & 7U))) != 0U);
+      EncodeOneSortKey(spec, is_null ? nullptr : (row + spec.row_byte_offset),
+                       is_null, row_dst + layout.offsets[k], &any_tb);
+    }
+  }
+  if (args.out_needs_tiebreak != nullptr) {
+    *args.out_needs_tiebreak = any_tb;
+  }
+  ComputeSortDiffMask(args.out_keys, args.count, layout.key_width,
+                      args.out_diff_mask);
+  return true;
+}
+
+size_t FilterTopNFenceColumnsTierC0(std::span<const JitSortKeySpec> keys,
+                                    const SortFenceArgs& args) noexcept {
+  const SortKeyLayout layout = SortKeyLayout::Build(keys);
+  if (!layout.Valid()) {
+    return SIZE_MAX;
+  }
+  if (args.out_needs_tiebreak != nullptr) {
+    *args.out_needs_tiebreak = 0;
+  }
+  if (args.count == 0) {
+    return 0;
+  }
+  if (args.fence_key == nullptr || args.out_rows == nullptr ||
+      !ValidateSortColumnVals(keys, args.col_vals, args.const_mask,
+                              args.const_null_mask)) {
+    return SIZE_MAX;
+  }
+  const bool strict_less = args.allow_equal_skip && layout.all_fixed_width;
+  const bool need_rest_on_accept =
+      args.out_keys != nullptr || args.out_needs_tiebreak != nullptr;
+  std::array<uint8_t, 1 + 24> scratch{};
+  size_t out_n = 0;
+  uint8_t any_tb = 0;
+  for (size_t i = 0; i < args.count; ++i) {
+    const uint32_t phys = args.selection != nullptr ? args.selection[i]
+                                                    : static_cast<uint32_t>(i);
+    const bool row_null = phys == kNullRowIndex;
+    uint8_t* row_dst = args.out_keys != nullptr
+                           ? (args.out_keys + out_n * layout.key_width)
+                           : nullptr;
+    uint8_t row_tb = 0;
+    bool definitely_less = false;
+    bool rejected = false;
+    for (size_t k = 0; k < keys.size(); ++k) {
+      const JitSortKeySpec& spec = keys[k];
+      const size_t off = layout.offsets[k];
+      const size_t kw = (spec.nullable ? size_t{1} : size_t{0}) +
+                        SortKeyPayloadBytes(spec.kind, spec.str_prefix_len);
+      uint8_t* dst = row_dst != nullptr ? (row_dst + off) : scratch.data();
+      const void* cell = nullptr;
+      const bool is_null = ResolveColumnSortCell(
+          spec, k, args.col_vals, args.col_nulls, args.const_mask,
+          args.const_null_mask, phys, row_null, &cell);
+      EncodeOneSortKey(spec, cell, is_null, dst, &row_tb);
+      if (!definitely_less && kw > 0) {
+        const int cmp = std::memcmp(dst, args.fence_key + off, kw);
+        if (cmp > 0) {
+          rejected = true;
+          break;
+        }
+        if (cmp < 0) {
+          definitely_less = true;
+          if (!need_rest_on_accept) {
+            break;
+          }
+        }
+      }
+    }
+    if (!rejected && (definitely_less || !strict_less)) {
+      args.out_rows[out_n++] = static_cast<uint32_t>(i);
+      any_tb |= row_tb;
+    }
+  }
+  if (args.out_needs_tiebreak != nullptr) {
+    *args.out_needs_tiebreak = any_tb;
+  }
+  return out_n;
+}
+
+int32_t CompareSortRowsTierC0(std::span<const JitSortKeySpec> keys,
+                              const uint8_t* lhs, const uint8_t* rhs) noexcept {
+  if (lhs == rhs) {
+    return 0;
+  }
+  if (lhs == nullptr) {
+    return -1;
+  }
+  if (rhs == nullptr) {
+    return 1;
+  }
+  using enum JitSortKeyKind;
+  for (const JitSortKeySpec& spec : keys) {
+    if (spec.kind == kNull) {
+      continue;
+    }
+    const bool nl =
+        spec.nullable &&
+        (lhs[spec.null_bit_index >> 3U] &
+         static_cast<uint8_t>(1U << (spec.null_bit_index & 7U))) != 0U;
+    const bool nr =
+        spec.nullable &&
+        (rhs[spec.null_bit_index >> 3U] &
+         static_cast<uint8_t>(1U << (spec.null_bit_index & 7U))) != 0U;
+    if (nl || nr) {
+      if (nl == nr) {
+        continue;
+      }
+      return (nl ? (spec.nulls_first ? -1 : 1) : (spec.nulls_first ? 1 : -1));
+    }
+    const uint8_t* lp = lhs + spec.row_byte_offset;
+    const uint8_t* rp = rhs + spec.row_byte_offset;
+    int32_t cmp = 0;
+    switch (spec.kind) {
+      case kNull:
+        break;
+      case kInt64:
+      case kDate:
+      case kTime:
+      case kDec64: {
+        int64_t a = 0;
+        int64_t b = 0;
+        std::memcpy(&a, lp, sizeof(a));
+        std::memcpy(&b, rp, sizeof(b));
+        cmp = (a < b) ? -1 : (a > b ? 1 : 0);
+        break;
+      }
+      case kUint64: {
+        uint64_t a = 0;
+        uint64_t b = 0;
+        std::memcpy(&a, lp, sizeof(a));
+        std::memcpy(&b, rp, sizeof(b));
+        cmp = (a < b) ? -1 : (a > b ? 1 : 0);
+        break;
+      }
+      case kDouble: {
+        double da = 0.0;
+        double db = 0.0;
+        std::memcpy(&da, lp, sizeof(da));
+        std::memcpy(&db, rp, sizeof(db));
+        const uint64_t a = DoubleToSortableU64(da);
+        const uint64_t b = DoubleToSortableU64(db);
+        cmp = (a < b) ? -1 : (a > b ? 1 : 0);
+        break;
+      }
+      case kTimestamp:
+      case kDatetime: {
+        TimestampValue a{};
+        TimestampValue b{};
+        std::memcpy(&a, lp, sizeof(a));
+        std::memcpy(&b, rp, sizeof(b));
+        if (a.seconds != b.seconds) {
+          cmp = a.seconds < b.seconds ? -1 : 1;
+        } else if (a.nanos != b.nanos) {
+          cmp = a.nanos < b.nanos ? -1 : 1;
+        }
+        break;
+      }
+      case kInterval: {
+        IntervalValue a{};
+        IntervalValue b{};
+        std::memcpy(&a, lp, sizeof(a));
+        std::memcpy(&b, rp, sizeof(b));
+        if (a.months != b.months) {
+          cmp = a.months < b.months ? -1 : 1;
+        } else if (a.days != b.days) {
+          cmp = a.days < b.days ? -1 : 1;
+        } else if (a.nanos != b.nanos) {
+          cmp = a.nanos < b.nanos ? -1 : 1;
+        }
+        break;
+      }
+      case kVarChar:
+      case kBytes: {
+        StringSlice a{};
+        StringSlice b{};
+        std::memcpy(&a, lp, sizeof(a));
+        std::memcpy(&b, rp, sizeof(b));
+        const std::string_view sa = a.View();
+        const std::string_view sb = b.View();
+        const size_t n = std::min(sa.size(), sb.size());
+        const int mc = n == 0 ? 0 : std::memcmp(sa.data(), sb.data(), n);
+        if (mc != 0) {
+          cmp = mc < 0 ? -1 : 1;
+        } else if (sa.size() != sb.size()) {
+          cmp = sa.size() < sb.size() ? -1 : 1;
+        }
+        break;
+      }
+    }
+    if (cmp != 0) {
+      return spec.ascending ? cmp : -cmp;
+    }
+  }
+  return 0;
 }
 
 }  // namespace tinylamb

@@ -3,6 +3,7 @@
 #define TINYLAMB_EXPRESSION_STATE_IR_HPP
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -19,6 +20,7 @@
 
 #include "common/hash.hpp"
 #include "common/platform/int128_conversion.hpp"
+#include "type/date.hpp"
 
 namespace tinylamb {
 // SUM and AVG use the same typed sum and non-null count transition. Only
@@ -514,6 +516,227 @@ inline void ProbeFlatAoS16Batch(const FlatAoS16Slot* slots, size_t mask,
     }
   }
 }
+
+// K15: canonical normalized sort-key layout and execution contracts shared by
+// `JitInt64Kernels::CompileSortStage` (LLVM JIT), `tier_c0.{hpp,cpp}` (LLVM-OFF
+// / Tier C0 fallback), and `executor/detail/ooc/` (`ExternalSorter`,
+// `OocSortSink`, `OocWindowSink`).
+inline constexpr size_t kMaxSortStageKeys = 32;
+inline constexpr size_t kMaxSortStrPrefixLen = 16;
+
+// Uncollated (`Collation::kNone`) sort key physical kinds.
+enum class JitSortKeyKind : uint8_t {
+  kNull = 0,
+  kInt64 = 1,
+  kUint64 = 2,
+  kDate = 3,
+  kTime = 4,
+  kDouble = 5,
+  kDec64 = 6,
+  kTimestamp = 7,
+  kDatetime = 8,
+  kInterval = 9,
+  kVarChar = 10,
+  kBytes = 11,
+};
+
+// Compile-time specification of one sort key column.
+// When `nullable` is true, encoded keys emit a leading 1-byte null tag
+// (`0` = NULLS FIRST, `1` = non-null, `2` = NULLS LAST) followed by the
+// big-endian order-preserving payload (byte-identical to
+// `ooc::EncodeNormalizedSortKeys`: all-zero payload for numeric/temporal NULL,
+// `ascending ? 0x00 : 0xff` for `kVarChar`/`kBytes` NULL).
+// When `nullable` is false, the 1-byte null tag is omitted.
+struct JitSortKeySpec {
+  JitSortKeyKind kind{JitSortKeyKind::kInt64};
+  bool ascending{true};
+  bool nulls_first{false};
+  bool nullable{true};
+  uint8_t str_prefix_len{12};
+  // `TupleRowLayout` positions used by `EncodeSortKeysRows` /
+  // `CompareSortRows`.
+  uint16_t null_bit_index{0};
+  uint32_t row_byte_offset{0};
+  bool operator==(const JitSortKeySpec&) const = default;
+};
+
+[[nodiscard]] constexpr size_t SortKeyPayloadBytes(
+    JitSortKeyKind kind, uint8_t str_prefix_len) noexcept {
+  switch (kind) {
+    case JitSortKeyKind::kNull:
+      return 0;
+    case JitSortKeyKind::kInt64:
+    case JitSortKeyKind::kUint64:
+    case JitSortKeyKind::kDate:
+    case JitSortKeyKind::kTime:
+    case JitSortKeyKind::kDouble:
+    case JitSortKeyKind::kDec64:
+      return 8;
+    case JitSortKeyKind::kTimestamp:
+    case JitSortKeyKind::kDatetime:
+      return kTimestampSerializedSize;
+    case JitSortKeyKind::kInterval:
+      return kIntervalSerializedSize;
+    case JitSortKeyKind::kVarChar:
+    case JitSortKeyKind::kBytes:
+      return str_prefix_len;
+  }
+  return 0;
+}
+
+struct SortKeyLayout {
+  size_t key_width{0};
+  std::array<uint16_t, kMaxSortStageKeys> offsets{};
+  uint8_t key_count{0};
+  bool has_variable_len{false};
+  bool all_fixed_width{true};
+  bool operator==(const SortKeyLayout&) const = default;
+
+  [[nodiscard]] bool Valid() const noexcept {
+    return key_count > 0 && key_width > 0;
+  }
+
+  [[nodiscard]] static SortKeyLayout Build(
+      std::span<const JitSortKeySpec> keys) noexcept {
+    SortKeyLayout out{};
+    if (keys.empty() || keys.size() > kMaxSortStageKeys) {
+      return out;
+    }
+    size_t width = 0;
+    bool has_var = false;
+    for (size_t i = 0; i < keys.size(); ++i) {
+      const JitSortKeySpec& k = keys[i];
+      if (static_cast<uint8_t>(k.kind) >
+          static_cast<uint8_t>(JitSortKeyKind::kBytes)) {
+        return {};
+      }
+      const bool is_var = k.kind == JitSortKeyKind::kVarChar ||
+                          k.kind == JitSortKeyKind::kBytes;
+      if (is_var && k.str_prefix_len > kMaxSortStrPrefixLen) {
+        return {};
+      }
+      out.offsets[i] = static_cast<uint16_t>(width);
+      width += (k.nullable ? size_t{1} : size_t{0}) +
+               SortKeyPayloadBytes(k.kind, k.str_prefix_len);
+      has_var |= is_var;
+    }
+    if (width == 0) {
+      return {};
+    }
+    out.key_width = width;
+    out.key_count = static_cast<uint8_t>(keys.size());
+    out.has_variable_len = has_var;
+    out.all_fixed_width = !has_var;
+    return out;
+  }
+};
+
+// Pure-bit canonical SQL ascending IEEE-754 ordering: all NaNs map to 0 (before
+// -Inf), -0.0 folds to +0.0, negative values invert all bits, non-negative
+// values flip the sign bit. Invert with `~` for DESC.
+[[nodiscard]] inline uint64_t DoubleToSortableU64(double d) noexcept {
+  const uint64_t raw = std::bit_cast<uint64_t>(d);
+  if ((raw & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL &&
+      (raw & 0x000fffffffffffffULL) != 0ULL) {
+    return 0ULL;
+  }
+  const uint64_t bits = (raw == 0x8000000000000000ULL) ? 0ULL : raw;
+  const uint64_t mask =
+      (bits >> 63U) != 0ULL ? ~uint64_t{0} : (uint64_t{1} << 63U);
+  return bits ^ mask;
+}
+
+// Writes `out_diff_mask[b] = OR_{i=0..count-1}(keys[i * key_width + b] ^
+// keys[b])` so radix sort can skip histogram passes on bytes where `mask == 0`.
+inline void ComputeSortDiffMask(const uint8_t* keys, size_t count,
+                                size_t key_width,
+                                uint8_t* out_diff_mask) noexcept {
+  if (out_diff_mask == nullptr || key_width == 0) {
+    return;
+  }
+  std::memset(out_diff_mask, 0, key_width);
+  if (keys == nullptr || count <= 1) {
+    return;
+  }
+  const size_t full_words = key_width / sizeof(uint64_t);
+  const size_t tail_off = full_words * sizeof(uint64_t);
+  for (size_t i = 1; i < count; ++i) {
+    const uint8_t* row = keys + i * key_width;
+    for (size_t w = 0; w < full_words; ++w) {
+      uint64_t a = 0;
+      uint64_t b = 0;
+      uint64_t m = 0;
+      std::memcpy(&a, keys + w * sizeof(uint64_t), sizeof(uint64_t));
+      std::memcpy(&b, row + w * sizeof(uint64_t), sizeof(uint64_t));
+      std::memcpy(&m, out_diff_mask + w * sizeof(uint64_t), sizeof(uint64_t));
+      m |= (a ^ b);
+      std::memcpy(out_diff_mask + w * sizeof(uint64_t), &m, sizeof(uint64_t));
+    }
+    for (size_t t = tail_off; t < key_width; ++t) {
+      out_diff_mask[t] |= static_cast<uint8_t>(keys[t] ^ row[t]);
+    }
+  }
+}
+
+// Arguments for `EncodeSortKeysColumns` / `EncodeSortKeysColumnsTierC0`.
+struct SortColumnArgs {
+  // `[key_count]` pointers to flat column payloads (`T[phys_rows]`, or `T[1]`
+  // when bit `k` is set in `const_mask`). May be nullptr only for `kNull` keys
+  // or when both `const_mask` and `const_null_mask` set bit `k`.
+  const void* const* col_vals{nullptr};
+  // Optional `[key_count]` LSB-first `uint64_t` null bitmaps (`1 = NULL`,
+  // matching `TileColumnView::null_bm`; nullptr entry means no nulls).
+  const uint64_t* const* col_nulls{nullptr};
+  // Optional `[count]` logical-to-physical mapping; `kNullRowIndex` encodes all
+  // keys as NULL for that logical row without dereferencing `col_vals`.
+  const uint32_t* selection{nullptr};
+  uint32_t const_mask{0};
+  uint32_t const_null_mask{0};
+  size_t count{0};
+  // Output `[count * key_width]` normalized keys (must not alias inputs).
+  uint8_t* out_keys{nullptr};
+  // Optional `[key_width]` diff mask overwritten with `ComputeSortDiffMask`.
+  uint8_t* out_diff_mask{nullptr};
+  // Optional flag overwritten with `1` iff any non-null `kVarChar`/`kBytes`
+  // value had `length > str_prefix_len` or an embedded `'\0'` byte in its
+  // encoded prefix, else `0`.
+  uint8_t* out_needs_tiebreak{nullptr};
+};
+
+// Arguments for `EncodeSortKeysRows` / `EncodeSortKeysRowsTierC0` over packed
+// `TupleRowLayout` row pointers (`row[null_bit_index >> 3] & (1 << (b & 7))`).
+struct SortRowArgs {
+  const uint8_t* const* row_ptrs{nullptr};
+  size_t count{0};
+  uint8_t* out_keys{nullptr};
+  uint8_t* out_diff_mask{nullptr};
+  uint8_t* out_needs_tiebreak{nullptr};
+};
+
+// Arguments for `FilterTopNFenceColumns` / `FilterTopNFenceColumnsTierC0`.
+struct SortFenceArgs {
+  const void* const* col_vals{nullptr};
+  const uint64_t* const* col_nulls{nullptr};
+  const uint32_t* selection{nullptr};
+  uint32_t const_mask{0};
+  uint32_t const_null_mask{0};
+  size_t count{0};
+  // Pre-encoded `[key_width]` threshold key in the same `SortKeyLayout`.
+  const uint8_t* fence_key{nullptr};
+  // When true and `layout.all_fixed_width`, reject rows equal to `fence_key`
+  // (strict `<`). Always treated as false when `layout.has_variable_len` or for
+  // `WITH TIES` / trailing tie-breaker keys (`<=`).
+  bool allow_equal_skip{false};
+  // Output `[count]` surviving 0-based logical row indices `i` in `[0, count)`.
+  uint32_t* out_rows{nullptr};
+  // Optional `[count * key_width]` buffer receiving encoded keys for surviving
+  // rows packed at `[0, surviving * key_width)`. Note: must have capacity for
+  // all `count` rows because the rejected trailing slot may be overwritten.
+  uint8_t* out_keys{nullptr};
+  // Optional flag overwritten with `1` iff any surviving row had a truncated
+  // `kVarChar`/`kBytes` prefix or embedded `'\0'`, else `0`.
+  uint8_t* out_needs_tiebreak{nullptr};
+};
 
 }  // namespace tinylamb
 #endif
