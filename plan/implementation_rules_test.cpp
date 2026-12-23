@@ -4337,6 +4337,112 @@ TEST_F(ImplementationRulesTest, JoinCeCs2IbjsFactorJoinPrecedenceAndCache) {
 }
 
 TEST_F(ImplementationRulesTest,
+       FactorJoinIgnoresRedundantTransitiveSameEcEdge) {
+  const std::string path = "fj_trans_ec_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("td", {Column("k", ValueType::kInt64),
+                                           Column("flag", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("tf1", {Column("k", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("tf2", {Column("k", ValueType::kInt64)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, td, db->GetTable(ctx, "td"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tf1, db->GetTable(ctx, "tf1"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tf2, db->GetTable(ctx, "tf2"));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          td.Insert(ctx.txn_, Row({Value(i), Value(i < 10 ? int64_t{1} : 0)}))
+              .GetStatus());
+    }
+    for (int64_t i = 0; i < 2000; ++i) {
+      ASSERT_SUCCESS(tf1.Insert(ctx.txn_, Row({Value(i % 200)})).GetStatus());
+      ASSERT_SUCCESS(tf2.Insert(ctx.txn_, Row({Value(i % 200)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext st = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "td"));
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "tf1"));
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "tf2"));
+    ASSERT_SUCCESS(st.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, td, ctx.GetTable("td"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tf1, ctx.GetTable("tf1"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tf2, ctx.GetTable("tf2"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, raw_sd,
+                          ctx.GetStats("td"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, raw_s1,
+                          ctx.GetStats("tf1"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, raw_s2,
+                          ctx.GetStats("tf2"));
+    // Strip extended stats (CS2) so FactorJoin handles the 3-way join.
+    TableStatistics sd = *raw_sd;
+    TableStatistics s1 = *raw_s1;
+    TableStatistics s2 = *raw_s2;
+    sd.SetExtendedStats({});
+    s1.SetExtendedStats({});
+    s2.SetExtendedStats({});
+    const Expression e1 =
+        BinaryExpressionExp(ColumnValueExp("tf1.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("td.k"));
+    const Expression e2 =
+        BinaryExpressionExp(ColumnValueExp("tf2.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("td.k"));
+    const Expression e3 =
+        BinaryExpressionExp(ColumnValueExp("tf1.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("tf2.k"));
+    const Expression f =
+        BinaryExpressionExp(ColumnValueExp("td.flag"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1})));
+    cascades::Memo m_tree;
+    ASSERT_SUCCESS(
+        m_tree
+            .TryBuild({"td", "tf1", "tf2"},
+                      {{e1, {"tf1", "td"}}, {e2, {"tf2", "td"}}, {f, {"td"}}})
+            .GetStatus());
+    cascades::Memo m_tri;
+    ASSERT_SUCCESS(m_tri
+                       .TryBuild({"td", "tf1", "tf2"}, {{e1, {"tf1", "td"}},
+                                                        {e2, {"tf2", "td"}},
+                                                        {e3, {"tf1", "tf2"}},
+                                                        {f, {"td"}}})
+                       .GetStatus());
+    cascades::RuleContext rctx;
+    rctx.transaction = &ctx;
+    rctx.tables = {{"td", td}, {"tf1", tf1}, {"tf2", tf2}};
+    rctx.statistics = {{"td", std::make_shared<TableStatistics>(sd)},
+                       {"tf1", std::make_shared<TableStatistics>(s1)},
+                       {"tf2", std::make_shared<TableStatistics>(s2)}};
+    auto c_tree = MakeJoinCeCache();
+    auto c_tri = MakeJoinCeCache();
+    ASSERT_TRUE(PrimeJoinCeCache(*c_tree, m_tree, {"td", "tf1", "tf2"},
+                                 {e1, e2}, rctx, false));
+    ASSERT_TRUE(PrimeJoinCeCache(*c_tri, m_tri, {"td", "tf1", "tf2"},
+                                 {e1, e2, e3}, rctx, false));
+    const JoinCeOutcome o_tree = EvalCachedJoinCeAndLpBound(
+        *c_tree, m_tree.RelBits({"td", "tf1", "tf2"}), true, false);
+    const JoinCeOutcome o_tri = EvalCachedJoinCeAndLpBound(
+        *c_tri, m_tri.RelBits({"td", "tf1", "tf2"}), true, false);
+
+    EXPECT_EQ(o_tree.ce.source, JoinCeSource::kFactorJoin);
+    EXPECT_EQ(o_tri.ce.source, JoinCeSource::kFactorJoin);
+    EXPECT_GT(o_tri.ce.rows, 500.0);
+    EXPECT_NEAR(o_tri.ce.rows, o_tree.ce.rows, 1e-6);
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
+TEST_F(ImplementationRulesTest,
        CoveringInListUsesIndexOnlyScanAndNonLeadingUsesSkipScan) {
   const std::string path = "in_skip_4c3a_" + RandomString(12);
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));

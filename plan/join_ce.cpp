@@ -1594,6 +1594,32 @@ std::optional<double> EstimateSubsetFactorJoin(
   std::vector<uint8_t> parent_ec(n, kMaxFjVars);
   std::vector<std::tuple<uint8_t, uint8_t, uint8_t>> extra_edges;
   std::vector<int8_t> parent(n, -1);
+  // Track per-EC connectivity established by tree edges (and already-applied
+  // cyclic edges). A non-tree edge (u, v, ec) whose endpoints are already
+  // connected by edges of the same equivalence class `ec` is logically implied
+  // by transitivity of `=` and must not multiply an extra 1/NDV factor.
+  std::array<std::array<uint8_t, stats::kMaxLpQueryRels>, kMaxFjVars>
+      ec_parent{};
+  for (size_t ec = 0; ec < num_ecs; ++ec) {
+    for (uint8_t i = 0; i < n; ++i) {
+      ec_parent[ec][i] = i;
+    }
+  }
+  auto ec_find = [&](uint8_t ec, uint8_t x) noexcept {
+    auto& p = ec_parent[ec];
+    while (p[x] != x) {
+      p[x] = p[p[x]];
+      x = p[x];
+    }
+    return x;
+  };
+  auto ec_union = [&](uint8_t ec, uint8_t a, uint8_t b) noexcept {
+    a = ec_find(ec, a);
+    b = ec_find(ec, b);
+    if (a != b) {
+      ec_parent[ec][b] = a;
+    }
+  };
   vis[root] = 1;
   order.push_back(root);
   for (size_t qi = 0; qi < order.size(); ++qi) {
@@ -1604,6 +1630,7 @@ std::optional<double> EstimateSubsetFactorJoin(
         parent[v] = static_cast<int8_t>(u);
         parent_ec[v] = ec;
         children[u].push_back(TreeEdge{v, ec});
+        ec_union(ec, u, v);
         order.push_back(v);
       } else if (parent[u] != static_cast<int8_t>(v) && u < v) {
         extra_edges.emplace_back(u, v, ec);
@@ -1767,8 +1794,12 @@ std::optional<double> EstimateSubsetFactorJoin(
   if (!used_sample_signal && !used_bridge_sample) {
     return std::nullopt;
   }
-  // Apply cyclic extra edges as selectivity multipliers.
+  // Apply non-redundant cyclic extra edges as selectivity multipliers.
   for (const auto& [u, v, ec] : extra_edges) {
+    if (ec_find(ec, u) == ec_find(ec, v)) {
+      continue;
+    }
+    ec_union(ec, u, v);
     const size_t tb = doms[ec].TotalBins();
     double dot = 0.0;
     for (size_t b = 0; b < tb; ++b) {
