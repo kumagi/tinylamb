@@ -2,6 +2,7 @@
 #include "executor/detail/high_access.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -40,6 +41,64 @@
 
 namespace tinylamb {
 namespace {
+
+class AppendRowPositionExecutor final : public ExecutorBase {
+ public:
+  explicit AppendRowPositionExecutor(Executor inner)
+      : inner_(std::move(inner)) {}
+
+  size_t NextBatch(DataChunk* destination, size_t max_rows) override {
+    if (inner_ == nullptr) {
+      destination->Reset();
+      return 0;
+    }
+    DataChunk src;
+    const size_t n = inner_->NextBatch(&src, max_rows);
+    if (n == 0) {
+      destination->Reset();
+      return 0;
+    }
+    if (src.HasSelection()) {
+      src.MaterializeSelection();
+    }
+    std::vector<ColumnVector> cols;
+    cols.reserve(src.ColumnCount() + 2);
+    for (size_t c = 0; c < src.ColumnCount(); ++c) {
+      cols.push_back(std::move(src.ColumnAt(c)));
+    }
+    ColumnVector pid_col;
+    ColumnVector slot_col;
+    auto pid_dw = pid_col.BeginDirectWrite(ValueType::kInt64, n);
+    auto slot_dw = slot_col.BeginDirectWrite(ValueType::kInt64, n);
+    auto* pids = static_cast<int64_t*>(pid_dw.data);
+    auto* slots = static_cast<int64_t*>(slot_dw.data);
+    for (size_t i = 0; i < n; ++i) {
+      const RowPosition& pos = src.PositionAt(i);
+      pids[i] = std::bit_cast<int64_t>(pos.page_id);
+      slots[i] = static_cast<int64_t>(pos.slot);
+    }
+    pid_col.CommitDirectWrite(n, false);
+    slot_col.CommitDirectWrite(n, false);
+    cols.push_back(std::move(pid_col));
+    cols.push_back(std::move(slot_col));
+    destination->AdoptColumns(std::move(cols), n, &src, false);
+    return n;
+  }
+
+  void Dump(std::ostream& o, int indent) const override {
+    if (inner_ != nullptr) {
+      inner_->Dump(o, indent);
+      o << " [emit_row_position]";
+    }
+  }
+
+  Status GetStatus() const override {
+    return inner_ != nullptr ? inner_->GetStatus() : Status::kSuccess;
+  }
+
+ private:
+  Executor inner_;
+};
 
 class FailedScanExecutor final : public ExecutorBase {
  public:
@@ -99,6 +158,9 @@ Executor HighScan::Open(HighOp op, TransactionContext& txn,
             projection ? projection->at(range->schema_col) : range->schema_col;
         scan->SetVectorRangeFilter(col, range->query, range->threshold,
                                    range->strict_less);
+      }
+      if (emit_row_position) {
+        return std::make_shared<AppendRowPositionExecutor>(std::move(scan));
       }
       return scan;
     }

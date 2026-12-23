@@ -59,17 +59,29 @@ class FullScanPlan : public PlanBase {
 
   [[nodiscard]] const Table* ScanSource() const override { return &table_; }
   [[nodiscard]] const Schema& GetSchema() const override {
+    if (emit_row_position_) {
+      return pos_schema_;
+    }
     return projection_.has_value() ? projected_schema_ : table_.GetSchema();
   }
   [[nodiscard]] const TableStatistics& GetStats() const override {
+    if (emit_row_position_) {
+      return pos_stats_;
+    }
     return projection_.has_value() ? projected_stats_ : stats_;
   }
   [[nodiscard]] const std::optional<std::vector<slot_t>>& Projection() const {
     return projection_;
   }
   [[nodiscard]] bool CanNarrowForProjection() const {
-    return !lock_rows_ && max_rows_ == std::numeric_limits<size_t>::max() &&
+    return !lock_rows_ && !emit_row_position_ &&
+           max_rows_ == std::numeric_limits<size_t>::max() &&
            !ReportsClusteredOrder() && !projection_.has_value();
+  }
+  // Appends (page_id, slot) INT64 columns carrying each row's RowPosition.
+  void SetEmitRowPositionColumns(std::string page_id_col, std::string slot_col);
+  [[nodiscard]] bool EmitRowPosition() const noexcept {
+    return emit_row_position_;
   }
 
   [[nodiscard]] size_t AccessRowCount() const override;
@@ -123,6 +135,7 @@ class FullScanPlan : public PlanBase {
  private:
   bool lock_rows_{false};
   bool wait_for_write_intent_{true};
+  bool emit_row_position_{false};
   bool suppress_clustered_order_{false};
   bool search_index_decided_{false};
   const Table& table_;
@@ -133,6 +146,8 @@ class FullScanPlan : public PlanBase {
   std::optional<std::vector<slot_t>> projection_;
   Schema projected_schema_{Schema("", {})};
   TableStatistics projected_stats_{Schema("", {})};
+  Schema pos_schema_{Schema("", {})};
+  TableStatistics pos_stats_{Schema("", {})};
 };
 
 }  // namespace tinylamb

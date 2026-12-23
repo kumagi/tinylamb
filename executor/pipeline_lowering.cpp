@@ -2889,8 +2889,8 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
   if (kind == HighOp::kScan) {
     const auto& fsp = ins.Scan();
     if (!ins.vector_range && fsp->table != nullptr && !fsp->lock_rows &&
-        fsp->max_rows == kMaxSizeT && !fsp->reports_order &&
-        !EnvOff("TINYLAMB_DISABLE_PARALLEL_SCAN")) {
+        !fsp->emit_row_position && fsp->max_rows == kMaxSizeT &&
+        !fsp->reports_order && !EnvOff("TINYLAMB_DISABLE_PARALLEL_SCAN")) {
       const bool explain_as_parallel = fsp->parallel_size;
       const bool fresh_stats =
           fsp->stats_rows > 0 &&

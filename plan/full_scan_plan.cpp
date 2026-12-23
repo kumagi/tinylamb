@@ -120,6 +120,36 @@ FullScanPlan::FullScanPlan(const FullScanPlan& base,
                               base.stats_.FunctionalDeps(), out_to_src));
 }
 
+void FullScanPlan::SetEmitRowPositionColumns(std::string page_id_col,
+                                             std::string slot_col) {
+  const Schema& base_schema =
+      projection_.has_value() ? projected_schema_ : table_.GetSchema();
+  const TableStatistics& base_stats =
+      projection_.has_value() ? projected_stats_ : stats_;
+  std::vector<Column> cols;
+  std::vector<ColumnStats> cstats;
+  cols.reserve(base_schema.ColumnCount() + 2);
+  cstats.reserve(base_schema.ColumnCount() + 2);
+  for (size_t i = 0; i < base_schema.ColumnCount(); ++i) {
+    const Column& col = base_schema.GetColumn(static_cast<slot_t>(i));
+    cols.push_back(col);
+    cstats.push_back(i < base_stats.Columns() ? base_stats.Column(i)
+                                              : ColumnStats(col.Type()));
+  }
+  cols.emplace_back(ColumnName(base_schema.Name(), std::move(page_id_col)),
+                    ValueType::kInt64);
+  cols.emplace_back(ColumnName(base_schema.Name(), std::move(slot_col)),
+                    ValueType::kInt64);
+  cstats.emplace_back(ValueType::kInt64);
+  cstats.emplace_back(ValueType::kInt64);
+  pos_schema_ = Schema(base_schema.Name(), std::move(cols));
+  pos_stats_.Assign(base_stats.Rows(), std::move(cstats),
+                    base_stats.LayoutGeneration(), base_stats.IsMeasured(),
+                    base_stats.RowSampleDataPtr(),
+                    base_stats.FunctionalDepsPtr());
+  emit_row_position_ = true;
+}
+
 size_t FullScanPlan::AccessRowCount() const {
   return std::min(stats_.Rows(), max_rows_);
 }

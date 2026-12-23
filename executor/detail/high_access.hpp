@@ -43,7 +43,8 @@ struct HighScan {
       skip_prefix_cols{};
   slot_t clustered{std::numeric_limits<slot_t>::max()};
   bool parallel_size{}, lock_rows{}, wait{true}, ascending{true},
-      reports_order{}, intersect{}, stats_measured{}, search_index_decided{};
+      reports_order{}, intersect{}, stats_measured{}, search_index_decided{},
+      emit_row_position{};
   // Per-output-slot distinct-value estimate (0 = unknown/unmeasured).
   std::vector<size_t> column_ndv;
   std::optional<std::vector<slot_t>> projection;

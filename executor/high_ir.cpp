@@ -531,6 +531,7 @@ HighScan ImportScan(const PlanBase& p) {
       s.peek = scan.PeekCompares();
       s.lock_rows = scan.LockRows();
       s.wait = scan.WaitForWriteIntent();
+      s.emit_row_position = scan.EmitRowPosition();
       s.clustered = scan.ClusteredColumn();
       s.reports_order = scan.ReportsClusteredOrder();
       s.search_index_decided = scan.SearchIndexDecided();
