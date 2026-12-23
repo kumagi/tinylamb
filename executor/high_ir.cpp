@@ -862,6 +862,7 @@ size_t Importer::Add(const Plan& binding) {
       join->dynamic_filter = ins.PrefersDynamicFilter();
       join->semi_reduction = ins.PrefersSemiReduction();
       join->build_left = ins.BuildLeft();
+      join->allow_build_side_flip = ins.AllowBuildSideFlip();
       join->left_rows = ins.Left() ? ins.Left()->EmitRowCount() : 1;
       join->right_rows = ins.Right() ? ins.Right()->EmitRowCount() : 1;
       node.attrs = std::move(join);

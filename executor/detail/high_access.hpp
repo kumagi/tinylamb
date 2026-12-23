@@ -81,7 +81,7 @@ struct HighJoin {
   std::vector<bool> null_safe;
   std::vector<bool> ascending;
   bool build_left{}, dynamic_filter{}, semi_reduction{}, nested_loop{},
-      unique{};
+      unique{}, allow_build_side_flip{};
   size_t left_rows{}, right_rows{};
   JoinKind kind{JoinKind::kInner};
   BinaryOperation comparison{};

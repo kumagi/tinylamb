@@ -20,6 +20,7 @@
 #include <ostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -65,6 +66,47 @@ struct Relation;
 struct Scope;
 }  // namespace relational_detail
 
+// L1a immutable per-stage override snapshot published only at blocking wave
+// boundaries (L1b/L2 remain strictly frozen).
+struct L1aStageOverride {
+  size_t stage_ordinal{0};
+  std::optional<size_t> dop_limit;
+  std::optional<size_t> memory_budget_bytes;
+  std::optional<size_t> partition_count;
+  bool bypass_optional_rf{false};
+  bool build_side_flipped{false};
+};
+
+struct L1aReoptRecord {
+  uint64_t generation{0};
+  size_t wave_end_stage{0};
+  size_t target_stage_ordinal{0};
+  std::string_view action;
+  std::string_view decision;
+  std::string_view reason;
+  uint64_t observed_rows{0};
+  uint64_t observed_bytes{0};
+  uint64_t old_cost_ns{0};
+  uint64_t new_cost_ns{0};
+  uint64_t sync_ns{0};
+  uint64_t reopt_ns{0};
+  uint64_t compile_ns{0};
+  uint64_t handover_ns{0};
+};
+
+struct ExecutionPlanVersion {
+  uint64_t generation{1};
+  std::vector<L1aStageOverride> overrides;
+
+  [[nodiscard]] const L1aStageOverride* FindOverride(
+      size_t stage_ordinal) const noexcept {
+    for (const auto& ov : overrides) {
+      if (ov.stage_ordinal == stage_ordinal) return &ov;
+    }
+    return nullptr;
+  }
+};
+
 struct PipelineExecutionMetrics {
   double legacy_source_ms{0.0};
   double grant_wait_ms{0.0};
@@ -84,6 +126,8 @@ struct PipelineExecutionMetrics {
       lamb_project_jit_batches{}, lamb_fused_jit_batches{}, lamb_agg_batches{},
       lamb_agg_jit_attempts{}, lamb_agg_fused_batches{},
       lamb_group_jit_batches{};
+  uint64_t l1a_plan_generation{1};
+  std::vector<L1aReoptRecord> l1a_records;
   OocTelemetrySnapshot ooc;
 };
 
@@ -350,6 +394,7 @@ class PipelineContext {
  public:
   SharedCteStates shared_cte_states;
   std::optional<size_t> auto_dop_minimum{};
+  std::shared_ptr<const ExecutionPlanVersion> plan_version;
   [[nodiscard]] size_t StageDopLimit(const PipelineStageState& stage) const;
 };
 
@@ -443,6 +488,10 @@ class PipelineSource {
                   : NextTile(ctx, arena, out, limit);
   }
   [[nodiscard]] virtual std::optional<uint64_t> EstimatedRowCount()
+      const noexcept {
+    return std::nullopt;
+  }
+  [[nodiscard]] virtual std::optional<uint64_t> ObservedStateBytes()
       const noexcept {
     return std::nullopt;
   }
@@ -704,6 +753,8 @@ class PipelineSink {
   [[nodiscard]] virtual size_t MinWorkerBudgetBytes() const noexcept {
     return size_t{64} << 10;
   }
+  virtual void ApplyPartitionCountHint(size_t /*parts*/) noexcept {}
+  virtual void SetBypassOptionalFilter(bool /*bypass*/) noexcept {}
   [[nodiscard]] virtual std::string Describe() const = 0;
   virtual void DumpExplain(std::ostream& out, int indent) const {
     out << std::string(static_cast<size_t>(std::max(0, indent)), ' ')
@@ -771,6 +822,10 @@ class DeferredPipelineSource final : public PipelineSource {
   [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
       const noexcept override {
     return bound_ ? bound_->EstimatedRowCount() : std::nullopt;
+  }
+  [[nodiscard]] std::optional<uint64_t> ObservedStateBytes()
+      const noexcept override {
+    return bound_ ? bound_->ObservedStateBytes() : std::nullopt;
   }
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext* ctx) override {
@@ -983,6 +1038,8 @@ struct PipelineStageState {
   std::vector<std::shared_ptr<PipelineOperator>> operators;
   std::shared_ptr<PipelineSink> sink;
   std::shared_ptr<DeferredPipelineSource> output_binding;
+  size_t ordinal{0};
+  bool completed{false};
 };
 
 struct LoweredStream {
@@ -1273,6 +1330,11 @@ class PipelineRunner final {
   [[nodiscard]] Status Initialize();
   [[nodiscard]] Status ExecuteBlockingStages(
       std::span<PipelineStageState> group);
+  [[nodiscard]] Status EvaluateL1aWaveBoundary(
+      size_t wave_end, std::span<const uint8_t> chain_active);
+  [[nodiscard]] PipelineExecutionMetrics SnapshotMetrics() const;
+  void ExplainL1aRecords(std::ostream& out,
+                         const PipelineExecutionMetrics& metrics) const;
   std::optional<JitBatchKernel> local_root_code_;
   const JitBatchKernel* root_code_{};
   friend struct PipelineContext::SubqueryExecuteFn;
@@ -1333,6 +1395,11 @@ class PipelineRunner final {
   mutable PipelineExecutionMetrics completed_metrics_;
   std::shared_ptr<RuntimeFactRegistry> runtime_facts_;
   bool root_externally_rf_pruned_{false};
+  std::shared_ptr<const ExecutionPlanVersion> active_plan_version_;
+  std::vector<L1aReoptRecord> l1a_records_;
+  size_t l1a_reopt_attempts_{0};
+  uint64_t l1a_reopt_total_ns_{0};
+  uint64_t last_l1a_signature_{0};
 };
 
 }  // namespace tinylamb

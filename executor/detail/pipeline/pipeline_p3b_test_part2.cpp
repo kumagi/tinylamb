@@ -19497,5 +19497,652 @@ TEST(PipelineP3bTest, OocLazyCrossJoinSourceKSingleBroadcastParallelAndSerial) {
   }
 }
 
+TEST(PipelineP3bTest, L1aSealedEquiInnerBuildSideFlipExactSemantics) {
+  const Schema ls(
+      "l", {Column("k", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  const Schema rs(
+      "r", {Column("k", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  const Schema out_s = ls + rs;
+  std::vector<Row> left_rows;
+  left_rows.reserve(300);
+  for (int64_t i = 0; i < 296; ++i) {
+    left_rows.push_back(Row({Value(i / 2), Value(i)}));
+  }
+  left_rows.push_back(Row({Value(), Value(int64_t{999})}));
+  left_rows.push_back(Row({Value(), Value(int64_t{998})}));
+  left_rows.push_back(Row({Value(int64_t{5}), Value(int64_t{5000})}));
+  left_rows.push_back(Row({Value(int64_t{5}), Value(int64_t{5001})}));
+  std::vector<Row> right_rows;
+  right_rows.reserve(20);
+  for (int64_t i = 0; i < 18; ++i) {
+    right_rows.push_back(Row({Value(i % 9), Value(i * 10)}));
+  }
+  right_rows.push_back(Row({Value(), Value(int64_t{-1})}));
+  right_rows.push_back(Row({Value(int64_t{5}), Value(int64_t{777})}));
+
+  std::vector<Row> expected;
+  for (const auto& l : left_rows) {
+    if (l[0].IsNull()) continue;
+    for (const auto& r : right_rows) {
+      if (r[0].IsNull()) continue;
+      if (l[0].AsInt64() == r[0].AsInt64()) {
+        expected.push_back(Row({l[0], l[1], r[1]}));
+      }
+    }
+  }
+  auto by_cols = [](const Row& a, const Row& b) {
+    if (a[0].AsInt64() != b[0].AsInt64())
+      return a[0].AsInt64() < b[0].AsInt64();
+    if (a[1].AsInt64() != b[1].AsInt64())
+      return a[1].AsInt64() < b[1].AsInt64();
+    return a[2].AsInt64() < b[2].AsInt64();
+  };
+  std::sort(expected.begin(), expected.end(), by_cols);
+
+  auto left_done = std::make_shared<DeferredPipelineSource>("LeftSealed");
+  auto right_done = std::make_shared<DeferredPipelineSource>("RightSealed");
+  OocHashJoinSpec spec;
+  spec.left_schema = ls;
+  spec.right_schema = rs;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.kind = JoinKind::kInner;
+  spec.build_left = true;
+  spec.allow_build_side_flip = true;
+  spec.dynamic_filter = true;
+  auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+  auto build_sink = std::make_shared<OocHashBuildSink>(jctx, "BuildLeft");
+  auto probe_src = std::make_shared<OocAdaptiveHashProbeSource>(
+      jctx, right_done, std::vector<std::shared_ptr<PipelineOperator>>{},
+      "HashJoin");
+  ASSERT_TRUE(probe_src->BindOutputColumns({0, 1, 3}, 4));
+
+  PipelineGraph g;
+  g.output_schema = Schema(
+      "out", {Column("k", ValueType::kInt64), Column("lv", ValueType::kInt64),
+              Column("rv", ValueType::kInt64)});
+  g.requested_dop = 1;
+  g.stages.push_back(
+      PipelineStage{.id = 0,
+                    .name = "SealLeft",
+                    .source = std::make_shared<RowVectorSource>(left_rows),
+                    .operators = {},
+                    .sink = std::make_shared<OocDistinctSink>(
+                        ls, std::vector<slot_t>{}, "DistinctLeft"),
+                    .output_binding = left_done});
+  g.stages.push_back(
+      PipelineStage{.id = 1,
+                    .name = "SealRight",
+                    .source = std::make_shared<RowVectorSource>(right_rows),
+                    .operators = {},
+                    .sink = std::make_shared<OocDistinctSink>(
+                        rs, std::vector<slot_t>{}, "DistinctRight"),
+                    .output_binding = right_done});
+  g.stages.push_back(PipelineStage{.id = 2,
+                                   .name = "Build",
+                                   .source = left_done,
+                                   .operators = {},
+                                   .sink = build_sink,
+                                   .output_binding = nullptr});
+  g.stages.push_back(PipelineStage{.id = 3,
+                                   .name = "Probe",
+                                   .source = probe_src,
+                                   .operators = {},
+                                   .sink = nullptr,
+                                   .output_binding = nullptr});
+
+  PipelineExecutor exec(nullptr, std::move(g));
+  std::vector<Row> actual = DrainExecutor(&exec);
+  std::sort(actual.begin(), actual.end(), by_cols);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(actual, expected);
+  EXPECT_FALSE(jctx->spec.build_left);
+  EXPECT_FALSE(jctx->spec.bypass_optional_rf);
+  const auto metrics = exec.Metrics();
+  EXPECT_GE(metrics.l1a_plan_generation, 2U);
+  const bool saw_flip =
+      std::ranges::any_of(metrics.l1a_records, [](const L1aReoptRecord& r) {
+        return r.action == "flip_build_side" && r.decision == "adopted";
+      });
+  EXPECT_TRUE(saw_flip);
+  const std::string exp = exec.ExplainPipeline();
+  EXPECT_NE(exp.find("plan_version=2"), std::string::npos) << exp;
+  EXPECT_NE(exp.find("l1a_reopt[gen=2]"), std::string::npos) << exp;
+}
+
+TEST(PipelineP3bTest, L1aCostInequalityRejectsTinySkew) {
+  const Schema ls("l", {Column("k", ValueType::kInt64),
+                        Column("pad", ValueType::kVarChar)});
+  const Schema rs("r", {Column("k", ValueType::kInt64),
+                        Column("pad", ValueType::kVarChar)});
+  std::vector<Row> left_rows;
+  for (int64_t i = 0; i < 10; ++i) {
+    left_rows.push_back(Row({Value(i), Value(std::string(600, 'l'))}));
+  }
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 5; ++i) {
+    right_rows.push_back(Row({Value(i), Value(std::string(100, 'r'))}));
+  }
+  auto left_done = std::make_shared<DeferredPipelineSource>("LeftSealed");
+  auto right_done = std::make_shared<DeferredPipelineSource>("RightSealed");
+  OocHashJoinSpec spec;
+  spec.left_schema = ls;
+  spec.right_schema = rs;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.kind = JoinKind::kInner;
+  spec.build_left = true;
+  spec.allow_build_side_flip = true;
+  auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+  auto build_sink = std::make_shared<OocHashBuildSink>(jctx, "BuildLeft");
+  auto probe_src = std::make_shared<OocAdaptiveHashProbeSource>(
+      jctx, right_done, std::vector<std::shared_ptr<PipelineOperator>>{},
+      "HashJoin");
+
+  PipelineGraph g;
+  g.output_schema = ls + rs;
+  g.requested_dop = 1;
+  g.stages.push_back(
+      PipelineStage{.id = 0,
+                    .name = "SealLeft",
+                    .source = std::make_shared<RowVectorSource>(left_rows),
+                    .operators = {},
+                    .sink = std::make_shared<OocDistinctSink>(
+                        ls, std::vector<slot_t>{}, "DistinctLeft"),
+                    .output_binding = left_done});
+  g.stages.push_back(
+      PipelineStage{.id = 1,
+                    .name = "SealRight",
+                    .source = std::make_shared<RowVectorSource>(right_rows),
+                    .operators = {},
+                    .sink = std::make_shared<OocDistinctSink>(
+                        rs, std::vector<slot_t>{}, "DistinctRight"),
+                    .output_binding = right_done});
+  g.stages.push_back(PipelineStage{.id = 2,
+                                   .name = "Build",
+                                   .source = left_done,
+                                   .operators = {},
+                                   .sink = build_sink,
+                                   .output_binding = nullptr});
+  g.stages.push_back(PipelineStage{.id = 3,
+                                   .name = "Probe",
+                                   .source = probe_src,
+                                   .operators = {},
+                                   .sink = nullptr,
+                                   .output_binding = nullptr});
+
+  PipelineExecutor exec(nullptr, std::move(g));
+  const std::vector<Row> actual = DrainExecutor(&exec);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(actual.size(), 5U);
+  EXPECT_TRUE(jctx->spec.build_left);
+  const auto metrics = exec.Metrics();
+  EXPECT_EQ(metrics.l1a_plan_generation, 1U);
+  const bool saw_reject =
+      std::ranges::any_of(metrics.l1a_records, [](const L1aReoptRecord& r) {
+        return r.action == "flip_build_side" && r.decision == "rejected" &&
+               r.reason == "cost_ineq";
+      });
+  EXPECT_TRUE(saw_reject);
+}
+
+TEST(PipelineP3bTest, L1aCardinalityMismatchAdjustsBudgetAndPartitions) {
+  const Schema ls("l", {Column("k", ValueType::kInt64),
+                        Column("pad", ValueType::kVarChar)});
+  const Schema rs(
+      "r", {Column("k", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  std::vector<Row> left_rows;
+  left_rows.reserve(2000);
+  for (int64_t i = 0; i < 2000; ++i) {
+    left_rows.push_back(Row({Value(i), Value(std::string(240, 'p'))}));
+  }
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 10; ++i) {
+    right_rows.push_back(Row({Value(i * 100), Value(i)}));
+  }
+  auto left_done = std::make_shared<DeferredPipelineSource>("LeftSealed");
+  OocHashJoinSpec spec;
+  spec.left_schema = ls;
+  spec.right_schema = rs;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.kind = JoinKind::kLeftOuter;
+  spec.build_left = true;
+  auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+  auto build_sink = std::make_shared<OocHashBuildSink>(jctx, "BuildLeft");
+  auto probe_src = std::make_shared<OocAdaptiveHashProbeSource>(
+      jctx, std::make_shared<RowVectorSource>(right_rows),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, "HashJoin");
+
+  PipelineGraph g;
+  g.output_schema = ls + rs;
+  g.requested_dop = 4;
+  g.stages.push_back(
+      PipelineStage{.id = 0,
+                    .name = "SealLeft",
+                    .source = std::make_shared<RowVectorSource>(left_rows),
+                    .operators = {},
+                    .sink = std::make_shared<OocDistinctSink>(
+                        ls, std::vector<slot_t>{}, "DistinctLeft"),
+                    .output_binding = left_done});
+  g.stages.push_back(PipelineStage{.id = 1,
+                                   .name = "Build",
+                                   .source = left_done,
+                                   .operators = {},
+                                   .sink = build_sink,
+                                   .output_binding = nullptr,
+                                   .estimated_input_rows = 10});
+  g.stages.push_back(PipelineStage{.id = 2,
+                                   .name = "Probe",
+                                   .source = probe_src,
+                                   .operators = {},
+                                   .sink = nullptr,
+                                   .output_binding = nullptr});
+
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  mb.ResetForTest(16ULL << 20, 16ULL << 20, 16ULL << 20, false);
+  const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
+  QueryMemoryCoordinator coord(&mb);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(1024ULL << 10, 256ULL << 10));
+  PipelineRunner runner(nullptr, std::move(g), std::move(grant));
+  std::vector<Row> actual;
+  while (true) {
+    TileView tile;
+    if (runner.NextTile(&tile) == 0) break;
+    for (size_t i = 0; i < tile.Size(); ++i) {
+      actual.push_back(tile.RowAt(i));
+    }
+  }
+
+  ASSERT_EQ(runner.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(actual.size(), 2000U);
+  EXPECT_FALSE(jctx->spec.allow_build_side_flip);
+  EXPECT_GE(jctx->spec.partition_count_hint, 8U);
+  const auto metrics = runner.Metrics();
+  EXPECT_GE(metrics.l1a_plan_generation, 2U);
+  const bool saw_resize =
+      std::ranges::any_of(metrics.l1a_records, [](const L1aReoptRecord& r) {
+        return r.action == "resize_stage" && r.decision == "adopted" &&
+               r.reason == "card_under_est";
+      });
+  EXPECT_TRUE(saw_resize);
+}
+
+TEST(PipelineP3bTest, L1aSqlEndToEndSkewQueryRecordsReopt) {
+  const std::string db_name = "p5_l1a_sql_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit db_cleanup([&db] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  auto run = [&](const std::string& sql) {
+    TransactionContext tx = db->BeginContext();
+    auto exec_or = eng.Prepare(tx, sql);
+    ASSERT_TRUE(exec_or.HasValue()) << sql << ": " << exec_or.GetStatus();
+    (void)DrainExecutor(exec_or.Value().get());
+    ASSERT_EQ(exec_or.Value()->GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess) << sql;
+  };
+  run("CREATE TABLE l1_a (id INT64 PRIMARY KEY, k INT64 NOT NULL, "
+      "k1 INT64 NOT NULL, k2 INT64 NOT NULL, v INT64 NOT NULL)");
+  run("CREATE TABLE l1_b (id INT64 PRIMARY KEY, k1 INT64 NOT NULL, "
+      "k2 INT64 NOT NULL)");
+  run("CREATE TABLE l1_right (id INT64 PRIMARY KEY, k INT64 NOT NULL, "
+      "r_flag INT64 NOT NULL, w INT64 NOT NULL)");
+  constexpr int kNd = 100;
+  std::ostringstream ins_a;
+  ins_a << "INSERT INTO l1_a VALUES ";
+  for (int i = 0; i < 4000; ++i) {
+    if (i > 0) ins_a << ",";
+    ins_a << "(" << i << "," << i << "," << (i % kNd) << "," << (i % kNd) << ","
+          << ((i % 41) + 1) << ")";
+  }
+  run(ins_a.str());
+  std::ostringstream ins_b;
+  ins_b << "INSERT INTO l1_b VALUES ";
+  for (int j = 0; j < 200; ++j) {
+    if (j > 0) ins_b << ",";
+    ins_b << "(" << j << "," << (j % kNd) << "," << (j % kNd) << ")";
+  }
+  run(ins_b.str());
+  std::ostringstream ins_r;
+  ins_r << "INSERT INTO l1_right VALUES ";
+  for (int j = 0; j < 2000; ++j) {
+    if (j > 0) ins_r << ",";
+    ins_r << "(" << j << "," << j << "," << (j % 2 == 0 ? 1 : 0) << ","
+          << ((j % 29) + 1) << ")";
+  }
+  run(ins_r.str());
+  run("ANALYZE TABLE l1_a");
+  run("ANALYZE TABLE l1_b");
+  run("ANALYZE TABLE l1_right");
+  const std::string query =
+      "EXPLAIN ANALYZE SELECT COUNT(*), COALESCE(SUM(ls.sv + rs.sw), 0) "
+      "FROM (SELECT a.k, SUM(a.v) AS sv FROM l1_a a "
+      "JOIN l1_b b ON a.k1 = b.k1 AND a.k2 = b.k2 GROUP BY a.k) ls "
+      "JOIN (SELECT k, SUM(w) AS sw FROM l1_right "
+      "WHERE r_flag = 1 GROUP BY k) rs ON ls.k = rs.k";
+
+  auto ro = db->BeginReadOnlyContext();
+  auto exp_or = eng.Prepare(ro, query);
+  ASSERT_TRUE(exp_or.HasValue()) << exp_or.GetStatus();
+  const auto explain_rows = DrainExecutor(exp_or.Value().get());
+  ASSERT_EQ(exp_or.Value()->GetStatus(), Status::kSuccess);
+  auto res_or = eng.Prepare(ro, query.substr(strlen("EXPLAIN ANALYZE ")));
+  ASSERT_TRUE(res_or.HasValue()) << res_or.GetStatus();
+  const auto result_rows = DrainExecutor(res_or.Value().get());
+  ASSERT_EQ(res_or.Value()->GetStatus(), Status::kSuccess);
+  ASSERT_EQ(ro.Abort(), Status::kSuccess);
+
+  std::string full_explain;
+  for (const auto& r : explain_rows) {
+    if (r.Size() > 0 && !r[0].IsNull()) {
+      full_explain.append(r[0].AsStringView());
+      full_explain.push_back('\n');
+    }
+  }
+  int64_t expected_sum = 0;
+  for (int m = 0; m < 1000; ++m) {
+    const int k = 2 * m;
+    expected_sum += 2 * ((k % 41) + 1) + ((k % 29) + 1);
+  }
+  ASSERT_EQ(result_rows.size(), 1U);
+  EXPECT_EQ(result_rows[0][0].AsInt64(), 1000);
+  EXPECT_EQ(result_rows[0][1].AsInt64(), expected_sum);
+  EXPECT_NE(full_explain.find("plan_version=2"), std::string::npos)
+      << full_explain;
+  EXPECT_NE(full_explain.find("l1a_reopt[gen=2]"), std::string::npos)
+      << full_explain;
+}
+
+TEST(PipelineP3bTest, L1aGuardsRejectIdEmissionResidualAndUnsealedSources) {
+  const Schema ls(
+      "l", {Column("k", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  const Schema rs(
+      "r", {Column("k", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  std::vector<Row> big_rows;
+  for (int64_t i = 0; i < 300; ++i) {
+    big_rows.push_back(Row({Value(i), Value(i)}));
+  }
+  std::vector<Row> small_rows;
+  for (int64_t i = 0; i < 10; ++i) {
+    small_rows.push_back(Row({Value(i), Value(i)}));
+  }
+
+  OocHashJoinSpec id_spec;
+  id_spec.left_schema = ls;
+  id_spec.right_schema = rs;
+  id_spec.left_cols = {0};
+  id_spec.right_cols = {0};
+  id_spec.kind = JoinKind::kInner;
+  id_spec.build_left = true;
+  id_spec.allow_build_side_flip = true;
+  auto id_ctx = std::make_shared<OocHashJoinContext>(std::move(id_spec));
+  auto id_probe = std::make_shared<OocAdaptiveHashProbeSource>(
+      id_ctx, std::make_shared<RowVectorSource>(small_rows),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, "IdJoin");
+  id_probe->EnableBuildRowIdEmission(true);
+  std::shared_ptr<PipelineSource> build_src =
+      std::make_shared<RowVectorSource>(big_rows);
+  std::vector<std::shared_ptr<PipelineOperator>> build_ops;
+  EXPECT_FALSE(id_probe->FlipSealedEquiInnerBuildSide(build_src, build_ops));
+  EXPECT_TRUE(id_ctx->spec.build_left);
+
+  OocHashJoinSpec res_spec;
+  res_spec.left_schema = ls;
+  res_spec.right_schema = rs;
+  res_spec.left_cols = {0};
+  res_spec.right_cols = {0};
+  res_spec.kind = JoinKind::kInner;
+  res_spec.build_left = true;
+  res_spec.allow_build_side_flip = true;
+  res_spec.residual_predicate =
+      BinaryExpressionExp(ColumnValueExp("lv"), BinaryOperation::kGreaterThan,
+                          ColumnValueExp("rv"));
+  res_spec.residual_schema = ls + rs;
+  auto res_ctx = std::make_shared<OocHashJoinContext>(std::move(res_spec));
+  auto res_probe = std::make_shared<OocAdaptiveHashProbeSource>(
+      res_ctx, std::make_shared<RowVectorSource>(small_rows),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, "ResJoin");
+  EXPECT_FALSE(res_probe->FlipSealedEquiInnerBuildSide(build_src, build_ops));
+  EXPECT_TRUE(res_ctx->spec.build_left);
+
+  auto unsealed = std::make_shared<StreamingExecutorSource>(
+      Executor(std::make_shared<ValuesExecutor>(big_rows)), "UnsealedScan",
+      StreamingExecutorSource::ResetFactory{}, uint64_t{300});
+  OocHashJoinSpec us_spec;
+  us_spec.left_schema = ls;
+  us_spec.right_schema = rs;
+  us_spec.left_cols = {0};
+  us_spec.right_cols = {0};
+  us_spec.kind = JoinKind::kLeftOuter;
+  us_spec.build_left = true;
+  auto us_ctx = std::make_shared<OocHashJoinContext>(std::move(us_spec));
+  auto us_sink = std::make_shared<OocHashBuildSink>(us_ctx, "UnsealedBuild");
+  auto us_probe = std::make_shared<OocAdaptiveHashProbeSource>(
+      us_ctx, std::make_shared<RowVectorSource>(small_rows),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, "UnsealedJoin");
+  PipelineGraph ug;
+  ug.output_schema = ls + rs;
+  ug.requested_dop = 4;
+  ug.stages.push_back(PipelineStage{
+      .id = 0,
+      .name = "SealDummy",
+      .source = std::make_shared<RowVectorSource>(small_rows),
+      .operators = {},
+      .sink = std::make_shared<OocDistinctSink>(ls, std::vector<slot_t>{},
+                                                "DummyDistinct"),
+      .output_binding = std::make_shared<DeferredPipelineSource>("DummyOut")});
+  ug.stages.push_back(PipelineStage{.id = 0,
+                                    .name = "UnsealedBuildStage",
+                                    .source = unsealed,
+                                    .operators = {},
+                                    .sink = us_sink,
+                                    .output_binding = nullptr,
+                                    .estimated_input_rows = 10});
+  ug.stages.push_back(PipelineStage{.id = 0,
+                                    .name = "UnsealedProbeStage",
+                                    .source = us_probe,
+                                    .operators = {},
+                                    .sink = nullptr,
+                                    .output_binding = nullptr});
+  PipelineExecutor uexec(nullptr, std::move(ug));
+  (void)DrainExecutor(&uexec);
+
+  ASSERT_EQ(uexec.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(uexec.Metrics().l1a_plan_generation, 1U);
+  EXPECT_TRUE(uexec.Metrics().l1a_records.empty());
+}
+
+TEST(PipelineP3bTest, L1aUnderEstDoesNotShrinkLargeBudgetAndBypassDedup) {
+  const Schema ls(
+      "l", {Column("k", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  const Schema rs(
+      "r", {Column("k", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  std::vector<Row> left_rows;
+  for (int64_t i = 0; i < 300; ++i) {
+    left_rows.push_back(Row({Value(i), Value(i)}));
+  }
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 100; ++i) {
+    right_rows.push_back(Row({Value(i), Value(i)}));
+  }
+  auto left_done = std::make_shared<DeferredPipelineSource>("LeftSealed");
+  auto right_done = std::make_shared<DeferredPipelineSource>("RightSealed");
+  auto extra_done = std::make_shared<DeferredPipelineSource>("ExtraSealed");
+  OocHashJoinSpec spec;
+  spec.left_schema = ls;
+  spec.right_schema = rs;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.kind = JoinKind::kLeftOuter;
+  spec.build_left = true;
+  spec.dynamic_filter = true;
+  auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+  auto build_sink = std::make_shared<OocHashBuildSink>(jctx, "BuildLeft");
+  auto probe_src = std::make_shared<OocAdaptiveHashProbeSource>(
+      jctx, right_done, std::vector<std::shared_ptr<PipelineOperator>>{},
+      "HashJoin");
+
+  PipelineGraph g;
+  g.output_schema = ls + rs;
+  g.requested_dop = 4;
+  // All stages intentionally leave id=0 to exercise ordinal keying.
+  g.stages.push_back(
+      PipelineStage{.name = "SealLeft",
+                    .source = std::make_shared<RowVectorSource>(left_rows),
+                    .operators = {},
+                    .sink = std::make_shared<OocDistinctSink>(
+                        ls, std::vector<slot_t>{}, "DistinctLeft"),
+                    .output_binding = left_done});
+  g.stages.push_back(
+      PipelineStage{.name = "SealRight",
+                    .source = std::make_shared<RowVectorSource>(right_rows),
+                    .operators = {},
+                    .sink = std::make_shared<OocDistinctSink>(
+                        rs, std::vector<slot_t>{}, "DistinctRight"),
+                    .output_binding = right_done});
+  g.stages.push_back(
+      PipelineStage{.name = "SealExtra",
+                    .source = std::make_shared<RowVectorSource>(right_rows),
+                    .operators = {},
+                    .sink = std::make_shared<OocDistinctSink>(
+                        rs, std::vector<slot_t>{}, "DistinctExtra"),
+                    .output_binding = extra_done});
+  g.stages.push_back(PipelineStage{.name = "Build",
+                                   .source = left_done,
+                                   .operators = {},
+                                   .sink = build_sink,
+                                   .output_binding = nullptr,
+                                   .estimated_input_rows = 10});
+  g.stages.push_back(PipelineStage{.name = "Probe",
+                                   .source = probe_src,
+                                   .operators = {},
+                                   .sink = nullptr,
+                                   .output_binding = nullptr});
+
+  ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+  mb.ResetForTest(32ULL << 20, 32ULL << 20, 32ULL << 20, false);
+  const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
+  QueryMemoryCoordinator coord(&mb);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(8ULL << 20, 256ULL << 10));
+  PipelineRunner runner(nullptr, std::move(g), std::move(grant));
+  std::vector<Row> actual;
+  while (true) {
+    TileView tile;
+    if (runner.NextTile(&tile) == 0) break;
+    for (size_t i = 0; i < tile.Size(); ++i) {
+      actual.push_back(tile.RowAt(i));
+    }
+  }
+
+  ASSERT_EQ(runner.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(actual.size(), 300U);
+  EXPECT_TRUE(jctx->spec.bypass_optional_rf);
+  EXPECT_EQ(jctx->spec.partition_count_hint, 0U);
+  const auto metrics = runner.Metrics();
+  EXPECT_GE(metrics.operator_budget_bytes, 4ULL << 20);
+  const size_t bypass_count = std::ranges::count_if(
+      metrics.l1a_records,
+      [](const L1aReoptRecord& r) { return r.action == "bypass_rf"; });
+  EXPECT_EQ(bypass_count, 1U);
+}
+
+TEST(PipelineP3bTest, L1aDoesNotPrefetchDependentProbeStage) {
+  const Schema s(
+      "t", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  std::vector<Row> big_rows;
+  for (int64_t i = 0; i < 300; ++i) {
+    big_rows.push_back(Row({Value(i), Value(i)}));
+  }
+  std::vector<Row> small_rows;
+  for (int64_t i = 0; i < 20; ++i) {
+    small_rows.push_back(Row({Value(i), Value(i * 10)}));
+  }
+  auto left_done = std::make_shared<DeferredPipelineSource>("LeftSealed");
+  auto inner_out = std::make_shared<DeferredPipelineSource>("InnerJoined");
+  inner_out->SetUpstreamStageId(3);
+
+  OocHashJoinSpec outer_spec;
+  outer_spec.left_schema = s;
+  outer_spec.right_schema = s + s;
+  outer_spec.left_cols = {0};
+  outer_spec.right_cols = {0};
+  outer_spec.kind = JoinKind::kInner;
+  outer_spec.build_left = true;
+  outer_spec.allow_build_side_flip = true;
+  outer_spec.estimated_probe_rows = 10;
+  auto outer_ctx = std::make_shared<OocHashJoinContext>(std::move(outer_spec));
+
+  OocHashJoinSpec inner_spec;
+  inner_spec.left_schema = s;
+  inner_spec.right_schema = s;
+  inner_spec.left_cols = {0};
+  inner_spec.right_cols = {0};
+  inner_spec.kind = JoinKind::kInner;
+  inner_spec.build_left = false;
+  auto inner_ctx = std::make_shared<OocHashJoinContext>(std::move(inner_spec));
+  auto inner_probe = std::make_shared<OocAdaptiveHashProbeSource>(
+      inner_ctx, std::make_shared<RowVectorSource>(small_rows),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, "InnerJoin");
+  auto outer_probe = std::make_shared<OocAdaptiveHashProbeSource>(
+      outer_ctx, inner_out, std::vector<std::shared_ptr<PipelineOperator>>{},
+      "OuterJoin");
+
+  PipelineGraph g;
+  g.output_schema = s + s + s;
+  g.requested_dop = 1;
+  g.stages.push_back(
+      PipelineStage{.id = 0,
+                    .name = "SealLeft",
+                    .source = std::make_shared<RowVectorSource>(big_rows),
+                    .operators = {},
+                    .sink = std::make_shared<OocDistinctSink>(
+                        s, std::vector<slot_t>{}, "DistinctLeft"),
+                    .output_binding = left_done});
+  g.stages.push_back(PipelineStage{
+      .id = 1,
+      .name = "OuterBuild",
+      .source = left_done,
+      .operators = {},
+      .sink = std::make_shared<OocHashBuildSink>(outer_ctx, "OuterBuild"),
+      .output_binding = nullptr,
+      .estimated_input_rows = 10});
+  g.stages.push_back(PipelineStage{
+      .id = 2,
+      .name = "InnerBuild",
+      .source = std::make_shared<RowVectorSource>(small_rows),
+      .operators = {},
+      .sink = std::make_shared<OocHashBuildSink>(inner_ctx, "InnerBuild"),
+      .output_binding = nullptr});
+  g.stages.push_back(
+      PipelineStage{.id = 3,
+                    .name = "SealInnerJoin",
+                    .source = inner_probe,
+                    .operators = {},
+                    .sink = std::make_shared<OocDistinctSink>(
+                        s + s, std::vector<slot_t>{}, "DistinctInner"),
+                    .output_binding = inner_out});
+  g.stages.push_back(PipelineStage{.id = 4,
+                                   .name = "OuterProbe",
+                                   .source = outer_probe,
+                                   .operators = {},
+                                   .sink = nullptr,
+                                   .output_binding = nullptr});
+
+  PipelineExecutor exec(nullptr, std::move(g));
+  const std::vector<Row> actual = DrainExecutor(&exec);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(actual.size(), 20U);
+  EXPECT_TRUE(outer_ctx->spec.build_left);
+  EXPECT_FALSE(std::ranges::any_of(
+      exec.Metrics().l1a_records,
+      [](const L1aReoptRecord& r) { return r.action == "flip_build_side"; }));
+}
+
 }  // namespace
 }  // namespace tinylamb

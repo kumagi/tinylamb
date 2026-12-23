@@ -1283,9 +1283,11 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const LambOp& ins, const Schema& left,
     spec.residual_schema = spec.left_schema + spec.right_schema;
   }
   spec.build_left = prod.build_left;
+  spec.allow_build_side_flip = prod.allow_build_side_flip;
   if (spec.kind == JK::kMark || spec.kind == JK::kSingle) {
     spec.build_left = false;
     spec.dynamic_filter = false;
+    spec.allow_build_side_flip = false;
   }
   spec.estimated_probe_rows =
       std::max<size_t>(1, spec.build_left ? prod.right_rows : prod.left_rows);
@@ -1324,6 +1326,12 @@ void ScheduleHashBuild(PipelineGraph* graph, const LambOp& producer,
   auto sink = MakeState<OocHashBuildSink>(graph, join_ctx, label);
   const size_t sid =
       PushStage(graph, "", std::move(src), std::move(ops), std::move(sink));
+  if (producer.Join()) {
+    const auto& prod = *producer.Join();
+    const uint64_t est_build =
+        join_ctx->spec.build_left ? prod.left_rows : prod.right_rows;
+    if (est_build > 0) graph->stages[sid].estimated_input_rows = est_build;
+  }
   if (join_ctx->publication) {
     join_ctx->publication->writer = sid;
     graph->stages[sid].completion = join_ctx->publication->build.Done();

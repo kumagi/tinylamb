@@ -4949,6 +4949,10 @@ Status PublishDynamicFilters(PipelineContext* ctx, OocHashJoinContext& jc,
       jc.runtime_filter = std::move(rf);
     }
   };
+  if (spec.bypass_optional_rf) {
+    jc.dynamic_filter_description = "bypassed=l1a";
+    return Status::kSuccess;
+  }
   if (collect_rf) {
     const Vt eff =
         first_t != Vt::kNull ? first_t : spec.runtime_filter_probe_type;
@@ -6681,6 +6685,25 @@ Status OocHashBuildSink::Publish(LambValue done) {
   return Status::kSuccess;
 }
 
+void OocHashBuildSink::ApplyPartitionCountHint(size_t parts) noexcept {
+  if (!join_ctx_ || join_ctx_->finalized || join_ctx_->published_ready) return;
+  join_ctx_->spec.partition_count_hint = parts;
+}
+
+void OocHashBuildSink::SetBypassOptionalFilter(bool bypass) noexcept {
+  if (!bypass || !join_ctx_ || join_ctx_->finalized ||
+      join_ctx_->dynamic_filter_published) {
+    return;
+  }
+  const auto& spec = join_ctx_->spec;
+  if (spec.runtime_filter_probe_target != nullptr ||
+      !spec.runtime_filter_bindings.empty() ||
+      spec.semi_build_rf_target != nullptr) {
+    return;
+  }
+  join_ctx_->spec.bypass_optional_rf = true;
+}
+
 Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
   if (join_ctx_ && join_ctx_->published_ready) return Status::kInvalidArgument;
   auto& jc = *join_ctx_;
@@ -6700,6 +6723,15 @@ Status OocHashBuildSink::Init(PipelineContext* ctx, size_t worker_count) {
   jc.root_fanout_bits =
       GraceRootBits(budget_bytes_, parallel ? worker_count_ : 1,
                     jc.spec.estimated_build_bytes, &base_io);
+  if (jc.spec.partition_count_hint > 0) {
+    const size_t clamped =
+        std::clamp<size_t>(jc.spec.partition_count_hint, 8, 128);
+    uint32_t hint_bits = 0;
+    while ((size_t{1} << hint_bits) < clamped && hint_bits < 7) {
+      ++hint_bits;
+    }
+    jc.root_fanout_bits = std::max(jc.root_fanout_bits, hint_bits);
+  }
   const size_t fanout = size_t{1} << jc.root_fanout_bits;
   jc.serial_io_buf_bytes = base_io;
   jc.io_buf_bytes =
@@ -8042,7 +8074,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     for (const auto& bucket : jc.build_buckets)
       OocQueryScope::RecordSpillPartition(bucket.encoded_bytes);
     jc.spilled = jc.finalized = true;
-    if (spec.dynamic_filter) {
+    if (spec.dynamic_filter && !spec.bypass_optional_rf) {
       auto& bloom = jc.grace_bloom;
       if (bloom.words) {
         size_t set = 0;
@@ -8054,6 +8086,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
           bloom.words ? "grace_bloom bytes=" +
                             std::to_string(bloom.count * sizeof(uint64_t))
                       : "skipped=build_spilled";
+    } else if (spec.bypass_optional_rf) {
+      jc.dynamic_filter_description = "bypassed=l1a";
     }
     return EmptySource("BuildSpilled");
   }
@@ -8092,10 +8126,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     jc.int_key_type = kt;
     RuntimeFilterBuilder rf_builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
     const bool rf_kind_ok = AllowsProbeDynamicFilter(spec);
-    const bool collect_rf = spec.dynamic_filter && !jc.any_null_safe &&
-                            rf_kind_ok && bcols.size() == 1 &&
-                            ProbeCols(spec).size() == 1;
-    const bool small_rf = spec.kind == JoinKind::kInner && !jc.any_null_safe &&
+    const bool collect_rf = !spec.bypass_optional_rf && spec.dynamic_filter &&
+                            !jc.any_null_safe && rf_kind_ok &&
+                            bcols.size() == 1 && ProbeCols(spec).size() == 1;
+    const bool small_rf = !spec.bypass_optional_rf &&
+                          spec.kind == JoinKind::kInner && !jc.any_null_safe &&
                           bn <= kSmallBuildThreshold && bcols.size() == 1;
     size_t small_distinct = 0;
     const bool existence_only = !jc.any_null_safe && bcols.size() == 1 &&
@@ -8128,13 +8163,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
                          &jc.key_mode, &jc.int_key_type, &first_t));
   RuntimeFilterBuilder rf_builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
   const bool rf_kind_ok = AllowsProbeDynamicFilter(spec);
-  const bool collect_rf = spec.dynamic_filter && !jc.any_null_safe &&
-                          rf_kind_ok && bcols.size() == 1 &&
-                          ProbeCols(spec).size() == 1 && all_same_int;
-  const bool small_rf = spec.kind == JoinKind::kInner && !jc.any_null_safe &&
-                        !jc.build_rows.empty() &&
-                        jc.build_rows.size() <= kSmallBuildThreshold &&
-                        bcols.size() == 1;
+  const bool collect_rf = !spec.bypass_optional_rf && spec.dynamic_filter &&
+                          !jc.any_null_safe && rf_kind_ok &&
+                          bcols.size() == 1 && ProbeCols(spec).size() == 1 &&
+                          all_same_int;
+  const bool small_rf =
+      !spec.bypass_optional_rf && spec.kind == JoinKind::kInner &&
+      !jc.any_null_safe && !jc.build_rows.empty() &&
+      jc.build_rows.size() <= kSmallBuildThreshold && bcols.size() == 1;
   size_t small_distinct = 0;
   const size_t parallel_dop = (ctx != nullptr && ctx->permitted_dop > 1)
                                   ? ParallelWorkerCount(ctx->permitted_dop)
@@ -10062,6 +10098,90 @@ Status OocAdaptiveHashProbeSource::OpenNextPartitionPair(PipelineContext* ctx,
     });
   }
   return Status::kSuccess;
+}
+
+bool OocAdaptiveHashProbeSource::FlipSealedEquiInnerBuildSide(
+    std::shared_ptr<PipelineSource>& build_src,
+    std::vector<std::shared_ptr<PipelineOperator>>& build_ops) {
+  if (!join_ctx_ || !build_src || !probe_source_ || opened_ ||
+      emit_build_row_ids_ || emit_surrogate_ids_) {
+    return false;
+  }
+  auto& jc = *join_ctx_;
+  auto& spec = jc.spec;
+  if (jc.finalized || jc.spilled || jc.semi_intake_completed ||
+      jc.semi_probe_domain != nullptr || jc.semi_probe_rescan ||
+      jc.semi_reduction_active || jc.dynamic_filter_published ||
+      jc.probe_opened || jc.published_ready || !spec.allow_build_side_flip ||
+      spec.kind != JoinKind::kInner || jc.any_null_safe ||
+      spec.repeat.has_value() || spec.semi_reduction ||
+      spec.surrogate_dim_spec.has_value() || spec.residual_predicate ||
+      jc.tuple_residual != nullptr ||
+      spec.runtime_filter_probe_target != nullptr ||
+      spec.runtime_filter_probe_col.has_value() ||
+      !spec.runtime_filter_bindings.empty() ||
+      spec.semi_build_rf_target != nullptr) {
+    return false;
+  }
+  const auto& bcols = BuildCols(spec);
+  const auto& pcols = ProbeCols(spec);
+  if (bcols.empty() || bcols.size() != pcols.size()) return false;
+
+  // Stage all allocating refreshes before mutating spec or swapping streams so
+  // std::bad_alloc leaves the join untouched.
+  JoinOutputLayout new_layout;
+  bool update_layout = false;
+  std::vector<OocHashJoinContext::ExplainOperatorRef> new_build_explain;
+  std::vector<OocHashJoinContext::ExplainOperatorRef> new_probe_explain;
+  bool new_probe_ci = false;
+  try {
+    Spec flipped_spec = spec;
+    flipped_spec.build_left = !spec.build_left;
+    if (!jc.output_layout.slots.empty()) {
+      SetJoinLayout(flipped_spec, jc.output_layout.slots, new_layout);
+      update_layout = true;
+    }
+    new_build_explain.reserve(probe_ops_.size());
+    new_probe_explain.reserve(build_ops.size());
+    for (const auto& op : probe_ops_) {
+      if (!op) continue;
+      std::ostringstream e_out, d_out;
+      op->Explain(e_out, 0);
+      op->DumpExplain(d_out, 0);
+      new_build_explain.push_back(OocHashJoinContext::ExplainOperatorRef{
+          .op = op,
+          .explain_fallback = e_out.str(),
+          .dump_fallback = d_out.str()});
+    }
+    for (const auto& op : build_ops) {
+      if (!op) continue;
+      std::ostringstream e_out, d_out;
+      op->Explain(e_out, 0);
+      op->DumpExplain(d_out, 0);
+      new_probe_explain.push_back(OocHashJoinContext::ExplainOperatorRef{
+          .op = op,
+          .explain_fallback = e_out.str(),
+          .dump_fallback = d_out.str()});
+    }
+    new_probe_ci =
+        ProbeMayPromoteCollation(flipped_spec, {}, *build_src, build_ops);
+  } catch (const std::bad_alloc&) {
+    return false;
+  }
+
+  spec.build_left = !spec.build_left;
+  if (update_layout) {
+    jc.output_layout = std::move(new_layout);
+  }
+  std::swap(build_src, probe_source_);
+  std::swap(build_ops, probe_ops_);
+  probe_ops_kernel_.reset();
+  jc.build_source_weak = build_src;
+  jc.probe_source_weak = probe_source_;
+  jc.build_ops_explain = std::move(new_build_explain);
+  jc.probe_ops_explain = std::move(new_probe_explain);
+  jc.probe_may_promote_ci = new_probe_ci;
+  return true;
 }
 
 bool OocAdaptiveHashProbeSource::Published() const noexcept {

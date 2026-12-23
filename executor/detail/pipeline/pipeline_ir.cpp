@@ -12,9 +12,11 @@
 #include <sstream>
 
 #include "common/constants.hpp"
+#include "common/container_util.hpp"
 #include "common/hash.hpp"
 #include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 #include "common/statement_deadline.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/high_program.hpp"
@@ -113,6 +115,7 @@ Status PipelineGraph::Activate(
     const auto& binding = state_plan->bindings[i];
     auto& state = states[i];
     state.layout = &stages[i];
+    state.ordinal = i;
     if (published(binding.producer)) {
       state.inherited = true;
       continue;
@@ -902,16 +905,28 @@ void PipelineGraph::SetAutoDop(const HighMemory& memory) {
 }
 
 size_t PipelineContext::StageDopLimit(const PipelineStageState& stage) const {
-  if (!auto_dop_minimum || single_stage_ != &stage) return permitted_dop;
-  const auto* cte = dynamic_cast<const OocSharedCteSource*>(stage.source.get());
-  if (!cte) return permitted_dop;
-  const auto rows = cte->EstimatedRowCount();
-  if (!rows || !std::in_range<size_t>(*rows)) return permitted_dop;
-  LambCardinality exact;
-  exact.rows = *rows;
-  // Raise only the estimate-derived ceiling. The stage still has to fit its
-  // current grant, physical partitions and the operators' parallel contracts.
-  return std::max(permitted_dop, exact.RequestedDop(*auto_dop_minimum));
+  size_t limit = permitted_dop;
+  if (auto_dop_minimum && single_stage_ == &stage) {
+    if (const auto* cte =
+            dynamic_cast<const OocSharedCteSource*>(stage.source.get())) {
+      if (const auto rows = cte->EstimatedRowCount();
+          rows && std::in_range<size_t>(*rows)) {
+        LambCardinality exact;
+        exact.rows = *rows;
+        // Raise only the estimate-derived ceiling. The stage still has to fit
+        // its current grant, physical partitions and the operators' parallel
+        // contracts.
+        limit = std::max(limit, exact.RequestedDop(*auto_dop_minimum));
+      }
+    }
+  }
+  if (plan_version != nullptr) {
+    if (const L1aStageOverride* ov = plan_version->FindOverride(stage.ordinal);
+        ov != nullptr && ov->dop_limit.has_value()) {
+      limit = std::clamp<size_t>(*ov->dop_limit, 1, std::max<size_t>(1, limit));
+    }
+  }
+  return limit;
 }
 
 void PipelineContext::BeginWave(
@@ -925,11 +940,24 @@ void PipelineContext::BeginWave(
   // Budget before Init registers consumers. Otherwise the first independent
   // build can plan against the entire grant while its siblings are opening.
   const size_t granted = grant.GrantedBytes();
+  size_t cap = 0;
   if (granted) {
-    const size_t available = granted - std::min(grant.UsedBytes(), granted);
-    wave_share_ = std::max<size_t>(1, available / stages.size());
+    cap = granted - std::min(grant.UsedBytes(), granted);
+    wave_share_ = std::max<size_t>(1, cap / stages.size());
   } else if (stages.size() > 1 && grant.Unlimited()) {
-    wave_share_ = std::max<size_t>(1, OperatorBudgetBytes() / stages.size());
+    cap = OperatorBudgetBytes();
+    wave_share_ = std::max<size_t>(1, cap / stages.size());
+  } else {
+    cap = OperatorBudgetBytes();
+  }
+  if (stages.size() == 1 && plan_version != nullptr) {
+    if (const L1aStageOverride* ov =
+            plan_version->FindOverride(stages.front().ordinal);
+        ov != nullptr && ov->memory_budget_bytes.has_value() && cap > 0) {
+      const size_t floor = std::max<size_t>(1, wave_floor_);
+      wave_share_ = std::clamp<size_t>(*ov->memory_budget_bytes, floor,
+                                       std::max(floor, cap));
+    }
   }
 }
 
@@ -1196,10 +1224,12 @@ PipelineRunner::PipelineRunner(
   runtime_facts_ = std::move(root->runtime_facts);
   shared_cte_states_ = std::move(root->shared_cte_states);
   stages_.reserve(root->stages.size());
-  for (auto& stage : root->stages)
+  for (auto& stage : root->stages) {
+    const size_t ordinal = stages_.size();
     stages_.push_back({&stage, false, std::move(stage.source),
                        std::move(stage.operators), std::move(stage.sink),
-                       std::move(stage.output_binding)});
+                       std::move(stage.output_binding), ordinal});
+  }
 }
 
 PipelineRunner::PipelineRunner(TransactionContext* txn,
@@ -1816,6 +1846,18 @@ struct StageFrame {
             Publish(std::move(summary_exact), stage->layout->completion));
         stage->source->RecordObservedExact(summary_rows);
         return Status::kSuccess;
+      }
+    }
+    if (ctx->plan_version != nullptr) {
+      if (const L1aStageOverride* ov =
+              ctx->plan_version->FindOverride(stage->ordinal);
+          ov != nullptr) {
+        if (ov->partition_count.has_value()) {
+          stage->sink->ApplyPartitionCountHint(*ov->partition_count);
+        }
+        if (ov->bypass_optional_rf) {
+          stage->sink->SetBypassOptionalFilter(true);
+        }
       }
     }
     dop = ComputeStageDop(ctx, *stage);
@@ -3045,7 +3087,8 @@ static size_t StageWaveEnd(std::span<const PipelineStage> stages, size_t begin,
     const auto& binding =
         active.empty() ? st.output_binding : active[end].output_binding;
     if (!st.ready_after || *st.ready_after > begin || !source ||
-        source->HasRuntimeFilterDependency() || binding)
+        source->HasRuntimeFilterDependency() || binding ||
+        (!active.empty() && active[end].completed))
       break;
     ++end;
   }
@@ -3081,8 +3124,9 @@ size_t ExtendBuildGroup(std::span<const PipelineStageState> active,
     const auto& layout = *st.layout;
     const auto* sink = dynamic_cast<const OocHashBuildSink*>(st.sink.get());
     if (!sink || !sink->State() || !sink->State()->publication ||
-        !layout.ready_after || st.inherited || st.output_binding ||
-        !st.source || st.source->HasRuntimeFilterDependency())
+        !layout.ready_after || st.inherited || st.completed ||
+        st.output_binding || !st.source ||
+        st.source->HasRuntimeFilterDependency())
       break;
     floor = std::max(floor, sink->MinWorkerBudgetBytes());
     if (available / (i + 1 - begin) < floor) break;
@@ -3260,6 +3304,12 @@ Status PipelineRunner::Initialize() {
     }
   }
 
+  active_plan_version_ = std::make_shared<ExecutionPlanVersion>();
+  ctx_->plan_version = active_plan_version_;
+  l1a_records_.clear();
+  l1a_reopt_attempts_ = 0;
+  l1a_reopt_total_ns_ = 0;
+  last_l1a_signature_ = 0;
   const size_t min_dop_bytes = size_t{64} << 10;
   ctx_->permitted_dop = QueryMemoryGrant::ComputeEffectiveDop(
       graph_.requested_dop, ctx_->OperatorBudgetBytes(), min_dop_bytes);
@@ -3336,7 +3386,8 @@ Status PipelineRunner::Initialize() {
       break;
     }
     const auto& binding = stages_[i].output_binding;
-    if (stages_[i].inherited || (binding && binding->OnDemand())) {
+    if (stages_[i].inherited || stages_[i].completed ||
+        (binding && binding->OnDemand())) {
       ++i;
       continue;
     }
@@ -3356,6 +3407,7 @@ Status PipelineRunner::Initialize() {
     ctx_->BeginWave(std::span(stages_).subspan(i, end - i));
     RETURN_IF_FAIL(
         ExecuteBlockingStages(std::span(stages_).subspan(i, end - i)));
+    RETURN_IF_FAIL(EvaluateL1aWaveBoundary(end, chain_active));
     i = end;
   }
 
@@ -3405,9 +3457,613 @@ Status PipelineRunner::Initialize() {
                       : &local_root_code_.emplace(
                             LowerBatch(root_ops_, true, root_dop == 1));
   ++(root_code_->Native() ? ctx_->native_stages : ctx_->interpreted_stages);
-  completed_metrics_ = ctx_->Snapshot();
+  completed_metrics_ = SnapshotMetrics();
   initialized_ = true;
   return Status::kSuccess;
+}
+
+PipelineExecutionMetrics PipelineRunner::SnapshotMetrics() const {
+  PipelineExecutionMetrics m = ctx_ ? ctx_->Snapshot() : completed_metrics_;
+  m.l1a_plan_generation =
+      active_plan_version_ ? active_plan_version_->generation : 1;
+  m.l1a_records = l1a_records_;
+  return m;
+}
+
+Status PipelineRunner::EvaluateL1aWaveBoundary(
+    size_t wave_end, std::span<const uint8_t> chain_active) {
+  constexpr size_t kMaxL1aReplans = 2;
+  constexpr uint64_t kMaxL1aReoptTimeNs = 2'000'000ULL;
+  constexpr uint64_t kEstReoptNs = 2'000ULL;
+  if (!ctx_) return Status::kSuccess;
+  RETURN_IF_FAIL(ctx_->CheckCancelled());
+  if (frame_ || l1a_reopt_attempts_ >= kMaxL1aReplans ||
+      l1a_reopt_total_ns_ >= kMaxL1aReoptTimeNs || wave_end >= stages_.size()) {
+    return Status::kSuccess;
+  }
+
+  return RunAllocSafe(
+      [&]() -> Status {
+        const auto t0 = std::chrono::steady_clock::now();
+        uint64_t prefetched_exec_ns = 0;
+        auto elapsed_ns = [&]() noexcept -> uint64_t {
+          const auto d = std::chrono::steady_clock::now() - t0;
+          const uint64_t total = static_cast<uint64_t>(std::max<int64_t>(
+              0,
+              std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()));
+          return total > prefetched_exec_ns ? (total - prefetched_exec_ns) : 0;
+        };
+        const ScopeExit charge_time(
+            [&]() noexcept { l1a_reopt_total_ns_ += elapsed_ns(); });
+        auto sat_add = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+          return a > std::numeric_limits<uint64_t>::max() - b
+                     ? std::numeric_limits<uint64_t>::max()
+                     : a + b;
+        };
+        auto sat_mul = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+          if (a == 0 || b == 0) return 0;
+          return a > std::numeric_limits<uint64_t>::max() / b
+                     ? std::numeric_limits<uint64_t>::max()
+                     : a * b;
+        };
+        auto mix = [](uint64_t h, uint64_t v) noexcept {
+          h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+          return h;
+        };
+        auto all_row_preserving = [](const auto& ops) noexcept {
+          return std::ranges::all_of(
+              ops, [](const auto& op) { return op && op->IsRowPreserving(); });
+        };
+        auto round_pow2_parts = [](uint64_t bytes) noexcept -> size_t {
+          const uint64_t target = std::max<uint64_t>(8, bytes / 65536ULL);
+          size_t parts = 8;
+          while (parts < 128 && parts < target) parts <<= 1;
+          return parts;
+        };
+
+        uint64_t sig = 0;
+        bool saw_observation = false;
+        for (size_t j = wave_end; j < stages_.size(); ++j) {
+          const auto& st = stages_[j];
+          if (st.inherited || st.completed ||
+              (st.output_binding && st.output_binding->OnDemand()) ||
+              !st.layout ||
+              IsInActivePartitionChain(graph_.partition_chains, chain_active,
+                                       j)) {
+            continue;
+          }
+          if (const auto* hb =
+                  dynamic_cast<const OocHashBuildSink*>(st.sink.get());
+              hb != nullptr && hb->State() != nullptr &&
+              !hb->State()->finalized && !hb->State()->spilled &&
+              !hb->State()->probe_opened) {
+            const auto b_rows =
+                st.source ? st.source->EstimatedRowCount() : std::nullopt;
+            const auto b_bytes =
+                st.source ? st.source->ObservedStateBytes() : std::nullopt;
+            if (b_bytes.has_value()) {
+              saw_observation = true;
+              sig = mix(sig, st.ordinal);
+              sig = mix(sig, b_rows.value_or(0));
+              sig = mix(sig, *b_bytes);
+            }
+            for (size_t p = j + 1; p < stages_.size(); ++p) {
+              if (IsInActivePartitionChain(graph_.partition_chains,
+                                           chain_active, p)) {
+                continue;
+              }
+              const auto* probe =
+                  dynamic_cast<const OocAdaptiveHashProbeSource*>(
+                      stages_[p].source.get());
+              if (probe == nullptr || probe->State() != hb->State()) continue;
+              const auto* p_in = probe->ProbeInput();
+              const auto p_rows =
+                  p_in ? p_in->EstimatedRowCount() : std::nullopt;
+              const auto p_bytes =
+                  p_in ? p_in->ObservedStateBytes() : std::nullopt;
+              if (p_bytes.has_value()) {
+                saw_observation = true;
+                sig = mix(sig, p_rows.value_or(0));
+                sig = mix(sig, *p_bytes);
+              }
+              break;
+            }
+            continue;
+          }
+          if (st.sink != nullptr &&
+              st.layout->estimated_input_rows.has_value() &&
+              st.source != nullptr) {
+            const auto obs_rows = st.source->EstimatedRowCount();
+            const auto obs_bytes = st.source->ObservedStateBytes();
+            if (obs_bytes.has_value() && obs_rows.has_value()) {
+              saw_observation = true;
+              sig = mix(sig, st.ordinal);
+              sig = mix(sig, *obs_rows);
+              sig = mix(sig, *obs_bytes);
+            }
+          }
+        }
+        if (!saw_observation || sig == 0 || sig == last_l1a_signature_) {
+          return Status::kSuccess;
+        }
+
+        const size_t remaining_stages = stages_.size() - wave_end;
+        std::vector<L1aStageOverride> next_overrides =
+            active_plan_version_ ? active_plan_version_->overrides
+                                 : std::vector<L1aStageOverride>{};
+        ReserveGeometric(next_overrides, remaining_stages);
+        ReserveGeometric(l1a_records_, remaining_stages * 3);
+        auto next_ver = std::make_shared<ExecutionPlanVersion>();
+        auto get_override = [&](size_t stage_ordinal) -> L1aStageOverride& {
+          for (auto& ov : next_overrides) {
+            if (ov.stage_ordinal == stage_ordinal) return ov;
+          }
+          next_overrides.push_back(
+              L1aStageOverride{.stage_ordinal = stage_ordinal});
+          return next_overrides.back();
+        };
+        const uint64_t next_gen =
+            (active_plan_version_ ? active_plan_version_->generation : 1) + 1;
+        bool any_adopted = false;
+        bool evaluated_candidate = false;
+
+        for (size_t j = wave_end; j < stages_.size(); ++j) {
+          auto& st = stages_[j];
+          if (st.inherited || st.completed ||
+              (st.output_binding && st.output_binding->OnDemand()) ||
+              !st.layout || st.sink == nullptr || st.source == nullptr ||
+              IsInActivePartitionChain(graph_.partition_chains, chain_active,
+                                       j)) {
+            continue;
+          }
+          const size_t stage_ordinal = st.ordinal;
+          const L1aStageOverride* cur_ov =
+              active_plan_version_
+                  ? active_plan_version_->FindOverride(stage_ordinal)
+                  : nullptr;
+          const auto b_rows_opt = st.source->EstimatedRowCount();
+          const auto b_bytes_opt = st.source->ObservedStateBytes();
+          const uint64_t b_rows = b_rows_opt.value_or(0);
+          bool flipped = false;
+
+          auto* hb = dynamic_cast<OocHashBuildSink*>(st.sink.get());
+          if (hb != nullptr && hb->State() != nullptr &&
+              !hb->State()->finalized && !hb->State()->spilled &&
+              !hb->State()->probe_opened && !hb->State()->published_ready) {
+            auto& jc = *hb->State();
+            auto& spec = jc.spec;
+            OocAdaptiveHashProbeSource* matched_probe = nullptr;
+            for (size_t p = j + 1; p < stages_.size(); ++p) {
+              if (IsInActivePartitionChain(graph_.partition_chains,
+                                           chain_active, p)) {
+                continue;
+              }
+              auto* probe = dynamic_cast<OocAdaptiveHashProbeSource*>(
+                  stages_[p].source.get());
+              if (probe != nullptr && probe->State() == hb->State()) {
+                matched_probe = probe;
+                break;
+              }
+            }
+            std::optional<uint64_t> p_rows_opt;
+            std::optional<uint64_t> p_bytes_opt;
+            if (matched_probe != nullptr &&
+                matched_probe->ProbeInput() != nullptr) {
+              p_rows_opt = matched_probe->ProbeInput()->EstimatedRowCount();
+              p_bytes_opt = matched_probe->ProbeInput()->ObservedStateBytes();
+            }
+            const bool rf_free = spec.runtime_filter_probe_target == nullptr &&
+                                 !spec.runtime_filter_probe_col.has_value() &&
+                                 spec.runtime_filter_bindings.empty() &&
+                                 spec.semi_build_rf_target == nullptr;
+            const bool already_flipped =
+                cur_ov != nullptr && cur_ov->build_side_flipped;
+            const bool can_flip_base =
+                !already_flipped && matched_probe != nullptr &&
+                !matched_probe->HasIdEmission() && spec.allow_build_side_flip &&
+                spec.kind == JoinKind::kInner && !jc.any_null_safe &&
+                !spec.repeat.has_value() && !spec.semi_reduction &&
+                !spec.surrogate_dim_spec.has_value() &&
+                !spec.residual_predicate && jc.tuple_residual == nullptr &&
+                !jc.dynamic_filter_published && !jc.semi_intake_completed &&
+                jc.semi_probe_domain == nullptr && !jc.semi_probe_rescan &&
+                !jc.semi_reduction_active && rf_free && b_bytes_opt.has_value();
+            // When an L1a-flippable equi-inner build input turns out >= 2x
+            // larger than estimated (or larger than estimated probe rows) and
+            // its probe side is an independent unexecuted blocking stage, run
+            // that probe stage first so both sides are sealed before deciding.
+            if (can_flip_base && !p_bytes_opt.has_value() &&
+                matched_probe->ProbeInput() != nullptr &&
+                b_rows_opt.has_value() && *b_rows_opt >= 128ULL) {
+              const uint64_t est_build =
+                  st.layout->estimated_input_rows.value_or(0);
+              const bool build_exceeds =
+                  (est_build > 0 && *b_rows_opt >= sat_mul(est_build, 2ULL)) ||
+                  *b_rows_opt > spec.estimated_probe_rows;
+              if (build_exceeds) {
+                if (const auto* probe_def =
+                        dynamic_cast<const DeferredPipelineSource*>(
+                            matched_probe->ProbeInput());
+                    probe_def != nullptr &&
+                    probe_def->UpstreamStageId().has_value() &&
+                    probe_def->Bound() == nullptr) {
+                  const size_t q = *probe_def->UpstreamStageId();
+                  if (q > j && q + 1 < stages_.size()) {
+                    auto& qs = stages_[q];
+                    auto is_leaf_ready_source =
+                        [](const PipelineSource* src) noexcept -> bool {
+                      if (!src || src->HasRuntimeFilterDependency()) {
+                        return false;
+                      }
+                      if (dynamic_cast<const ParallelTableScanSource*>(src) !=
+                              nullptr ||
+                          dynamic_cast<const StreamingExecutorSource*>(src) !=
+                              nullptr ||
+                          dynamic_cast<const RowVectorSource*>(src) !=
+                              nullptr ||
+                          dynamic_cast<const TileVectorSource*>(src) !=
+                              nullptr) {
+                        return true;
+                      }
+                      if (const auto* d =
+                              dynamic_cast<const DeferredPipelineSource*>(
+                                  src)) {
+                        return d->Bound() != nullptr;
+                      }
+                      if (const auto* cte =
+                              dynamic_cast<const OocSharedCteSource*>(src)) {
+                        return cte->EstimatedRowCount().has_value();
+                      }
+                      return false;
+                    };
+                    bool no_pending_cte = true;
+                    for (size_t k = wave_end; k < q; ++k) {
+                      if (!stages_[k].inherited && !stages_[k].completed &&
+                          dynamic_cast<const OocSharedCteSink*>(
+                              stages_[k].sink.get()) != nullptr) {
+                        no_pending_cte = false;
+                        break;
+                      }
+                    }
+                    const bool q_explicit_ready =
+                        qs.layout != nullptr &&
+                        qs.layout->ready_after.has_value() &&
+                        *qs.layout->ready_after <= wave_end &&
+                        qs.source != nullptr &&
+                        !qs.source->HasRuntimeFilterDependency();
+                    const bool q_src_ready =
+                        q_explicit_ready ||
+                        (is_leaf_ready_source(qs.source.get()) &&
+                         no_pending_cte);
+                    const bool q_pubs_ready =
+                        qs.layout != nullptr &&
+                        std::ranges::all_of(
+                            qs.layout->publications, [&](const auto& pub) {
+                              return pub.writer < wave_end ||
+                                     (pub.writer < stages_.size() &&
+                                      stages_[pub.writer].completed);
+                            });
+                    if (!qs.inherited && !qs.completed && qs.sink != nullptr &&
+                        qs.output_binding.get() == probe_def &&
+                        !qs.output_binding->OnDemand() &&
+                        !IsInActivePartitionChain(graph_.partition_chains,
+                                                  chain_active, q) &&
+                        q_src_ready && q_pubs_ready) {
+                      const auto q_t0 = std::chrono::steady_clock::now();
+                      ctx_->BeginWave(std::span(stages_).subspan(q, 1));
+                      const Status q_st = ExecuteBlockingStages(
+                          std::span(stages_).subspan(q, 1));
+                      ctx_->BeginWave({});
+                      const auto q_d = std::chrono::steady_clock::now() - q_t0;
+                      prefetched_exec_ns +=
+                          static_cast<uint64_t>(std::max<int64_t>(
+                              0, std::chrono::duration_cast<
+                                     std::chrono::nanoseconds>(q_d)
+                                     .count()));
+                      RETURN_IF_FAIL(q_st);
+                      qs.completed = true;
+                      p_rows_opt =
+                          matched_probe->ProbeInput()->EstimatedRowCount();
+                      p_bytes_opt =
+                          matched_probe->ProbeInput()->ObservedStateBytes();
+                    }
+                  }
+                }
+              }
+            }
+            const bool can_flip = can_flip_base && p_bytes_opt.has_value();
+            if (can_flip) {
+              const uint64_t bb = *b_bytes_opt;
+              const uint64_t pb = *p_bytes_opt;
+              const uint64_t pr = p_rows_opt.value_or(0);
+              const uint64_t pb_5_4 = sat_mul(pb, 5ULL) / 4ULL;
+              const bool bytes_trigger =
+                  bb > pb_5_4 && bb >= pb && (bb - pb) >= 4096ULL;
+              const bool rows_trigger =
+                  !bytes_trigger && b_rows_opt.has_value() &&
+                  p_rows_opt.has_value() && b_rows > sat_mul(pr, 2ULL) &&
+                  b_rows >= pr && (b_rows - pr) >= 64ULL;
+              if (bytes_trigger || rows_trigger) {
+                evaluated_candidate = true;
+                const uint64_t br_cost =
+                    b_rows_opt.has_value() ? b_rows : bb / 32ULL;
+                const uint64_t pr_cost =
+                    p_rows_opt.has_value() ? pr : pb / 32ULL;
+                const uint64_t old_ns = sat_add(
+                    sat_add(sat_mul(120ULL, br_cost), sat_mul(40ULL, pr_cost)),
+                    bb / 4ULL);
+                const uint64_t new_ns = sat_add(
+                    sat_add(sat_mul(120ULL, pr_cost), sat_mul(40ULL, br_cost)),
+                    pb / 4ULL);
+                const uint64_t sync_ns = 2000ULL;
+                const uint64_t compile_ns = 0ULL;
+                const uint64_t handover_ns = 1000ULL;
+                const uint64_t rhs =
+                    sat_add(sat_add(sat_add(new_ns, sync_ns),
+                                    sat_add(kEstReoptNs, compile_ns)),
+                            sat_add(handover_ns, new_ns / 10ULL));
+                const bool win = old_ns > rhs;
+                const uint64_t reopt_ns = elapsed_ns();
+                if (win && matched_probe->FlipSealedEquiInnerBuildSide(
+                               st.source, st.operators)) {
+                  flipped = true;
+                  any_adopted = true;
+                  auto& mut_spec = matched_probe->MutableState()->spec;
+                  mut_spec.estimated_build_bytes =
+                      static_cast<size_t>(std::min<uint64_t>(
+                          pb, std::numeric_limits<size_t>::max()));
+                  mut_spec.estimated_probe_rows =
+                      static_cast<size_t>(std::clamp<uint64_t>(
+                          br_cost, 1, std::numeric_limits<size_t>::max()));
+                  get_override(stage_ordinal).build_side_flipped = true;
+                  l1a_records_.push_back(L1aReoptRecord{
+                      .generation = next_gen,
+                      .wave_end_stage = wave_end,
+                      .target_stage_ordinal = stage_ordinal,
+                      .action = "flip_build_side",
+                      .decision = "adopted",
+                      .reason = bytes_trigger ? "sealed_bytes_skew"
+                                              : "sealed_rows_skew",
+                      .observed_rows = br_cost,
+                      .observed_bytes = bb,
+                      .old_cost_ns = old_ns,
+                      .new_cost_ns = new_ns,
+                      .sync_ns = sync_ns,
+                      .reopt_ns = reopt_ns,
+                      .compile_ns = compile_ns,
+                      .handover_ns = handover_ns,
+                  });
+                } else if (!win) {
+                  l1a_records_.push_back(L1aReoptRecord{
+                      .generation = next_gen - 1,
+                      .wave_end_stage = wave_end,
+                      .target_stage_ordinal = stage_ordinal,
+                      .action = "flip_build_side",
+                      .decision = "rejected",
+                      .reason = "cost_ineq",
+                      .observed_rows = br_cost,
+                      .observed_bytes = bb,
+                      .old_cost_ns = old_ns,
+                      .new_cost_ns = new_ns,
+                      .sync_ns = sync_ns,
+                      .reopt_ns = reopt_ns,
+                      .compile_ns = compile_ns,
+                      .handover_ns = handover_ns,
+                  });
+                }
+              }
+            }
+
+            const auto eff_b_rows =
+                st.source ? st.source->EstimatedRowCount() : std::nullopt;
+            const auto eff_b_bytes =
+                st.source ? st.source->ObservedStateBytes() : std::nullopt;
+            const auto eff_p_rows =
+                (matched_probe && matched_probe->ProbeInput())
+                    ? matched_probe->ProbeInput()->EstimatedRowCount()
+                    : std::nullopt;
+            const auto eff_p_bytes =
+                (matched_probe && matched_probe->ProbeInput())
+                    ? matched_probe->ProbeInput()->ObservedStateBytes()
+                    : std::nullopt;
+            const bool already_bypassed =
+                cur_ov != nullptr && cur_ov->bypass_optional_rf;
+            if (!already_bypassed && matched_probe != nullptr &&
+                spec.dynamic_filter && !spec.bypass_optional_rf && rf_free &&
+                !jc.dynamic_filter_published && eff_b_rows.has_value() &&
+                eff_p_rows.has_value() && eff_b_bytes.has_value() &&
+                eff_p_bytes.has_value() && all_row_preserving(st.operators) &&
+                all_row_preserving(matched_probe->ProbeOps()) &&
+                *eff_b_rows >= *eff_p_rows && *eff_b_rows >= 64ULL) {
+              evaluated_candidate = true;
+              const uint64_t old_ns = sat_mul(30ULL, *eff_b_rows);
+              const uint64_t new_ns = sat_mul(5ULL, *eff_b_rows);
+              const uint64_t handover_ns = 100ULL;
+              const uint64_t rhs =
+                  sat_add(sat_add(new_ns, kEstReoptNs),
+                          sat_add(handover_ns, new_ns / 10ULL));
+              const bool win = old_ns > rhs;
+              const uint64_t reopt_ns = elapsed_ns();
+              if (win) {
+                any_adopted = true;
+                get_override(stage_ordinal).bypass_optional_rf = true;
+                l1a_records_.push_back(L1aReoptRecord{
+                    .generation = next_gen,
+                    .wave_end_stage = wave_end,
+                    .target_stage_ordinal = stage_ordinal,
+                    .action =
+                        flipped ? "flip_build_side+bypass_rf" : "bypass_rf",
+                    .decision = "adopted",
+                    .reason = "build_ge_probe",
+                    .observed_rows = *eff_b_rows,
+                    .observed_bytes = *eff_b_bytes,
+                    .old_cost_ns = old_ns,
+                    .new_cost_ns = new_ns,
+                    .sync_ns = 0,
+                    .reopt_ns = reopt_ns,
+                    .compile_ns = 0,
+                    .handover_ns = handover_ns,
+                });
+              }
+            }
+          }
+
+          const auto obs_rows_now =
+              st.source ? st.source->EstimatedRowCount() : std::nullopt;
+          const auto obs_bytes_now =
+              st.source ? st.source->ObservedStateBytes() : std::nullopt;
+          if (!flipped && st.layout->estimated_input_rows.has_value() &&
+              obs_rows_now.has_value() && obs_bytes_now.has_value() &&
+              all_row_preserving(st.operators)) {
+            const uint64_t est =
+                std::max<uint64_t>(1, *st.layout->estimated_input_rows);
+            const uint64_t obs_r = *obs_rows_now;
+            const uint64_t obs_b = *obs_bytes_now;
+            const bool under_est =
+                obs_r >= sat_mul(est, 2ULL) && obs_r >= 128ULL;
+            const bool over_est = sat_mul(obs_r, 2ULL) <= est && est >= 128ULL;
+            if (under_est || over_est) {
+              const size_t min_b = st.sink->MinWorkerBudgetBytes();
+              const size_t granted = ctx_->grant.GrantedBytes();
+              const size_t cur_budget =
+                  granted
+                      ? (granted - std::min(ctx_->grant.UsedBytes(), granted))
+                      : ctx_->OperatorBudgetBytes();
+              std::optional<size_t> target_dop;
+              if (ctx_->permitted_dop > 1) {
+                const size_t computed_dop =
+                    obs_r < 4096ULL ? size_t{1}
+                                    : static_cast<size_t>(std::min<uint64_t>(
+                                          ctx_->permitted_dop,
+                                          sat_add(obs_r, 8191ULL) / 8192ULL));
+                if (computed_dop < ctx_->permitted_dop) {
+                  target_dop = computed_dop;
+                }
+              }
+              std::optional<size_t> target_mem;
+              if (over_est && cur_budget > 0) {
+                const uint64_t scaled_u64 = sat_mul(obs_b, 4ULL);
+                const size_t scaled_bytes =
+                    scaled_u64 > std::numeric_limits<size_t>::max()
+                        ? std::numeric_limits<size_t>::max()
+                        : static_cast<size_t>(scaled_u64);
+                const size_t tight = std::clamp<size_t>(
+                    std::max<size_t>(size_t{256} << 10, scaled_bytes), min_b,
+                    std::max(min_b, cur_budget));
+                if (tight < cur_budget / 2) {
+                  target_mem = tight;
+                }
+              }
+              const std::optional<size_t> target_parts =
+                  (under_est && obs_b > (size_t{256} << 10) &&
+                   sat_mul(obs_b, 2ULL) > cur_budget)
+                      ? std::optional<size_t>(round_pow2_parts(obs_b))
+                      : std::nullopt;
+              if (!target_dop.has_value() && !target_mem.has_value() &&
+                  !target_parts.has_value()) {
+                continue;
+              }
+              const bool same = cur_ov != nullptr &&
+                                cur_ov->dop_limit == target_dop &&
+                                cur_ov->memory_budget_bytes == target_mem &&
+                                cur_ov->partition_count == target_parts;
+              if (!same) {
+                evaluated_candidate = true;
+                const uint64_t ratio =
+                    under_est ? std::min<uint64_t>(16, obs_r / est)
+                              : std::min<uint64_t>(
+                                    16, est / std::max<uint64_t>(1, obs_r));
+                const uint64_t old_ns = sat_add(
+                    sat_mul(obs_r, sat_add(120ULL, sat_mul(20ULL, ratio))),
+                    over_est ? 20000ULL : 0ULL);
+                const uint64_t new_ns = sat_mul(obs_r, 120ULL);
+                const uint64_t sync_ns = 2000ULL;
+                const uint64_t handover_ns = 1000ULL;
+                const uint64_t rhs =
+                    sat_add(sat_add(sat_add(new_ns, sync_ns), kEstReoptNs),
+                            sat_add(handover_ns, new_ns / 10ULL));
+                const bool win = old_ns > rhs;
+                const uint64_t reopt_ns = elapsed_ns();
+                if (win) {
+                  any_adopted = true;
+                  auto& ov = get_override(stage_ordinal);
+                  ov.dop_limit = target_dop;
+                  ov.memory_budget_bytes = target_mem;
+                  ov.partition_count = target_parts;
+                  l1a_records_.push_back(L1aReoptRecord{
+                      .generation = next_gen,
+                      .wave_end_stage = wave_end,
+                      .target_stage_ordinal = stage_ordinal,
+                      .action = "resize_stage",
+                      .decision = "adopted",
+                      .reason = under_est ? "card_under_est" : "card_over_est",
+                      .observed_rows = obs_r,
+                      .observed_bytes = obs_b,
+                      .old_cost_ns = old_ns,
+                      .new_cost_ns = new_ns,
+                      .sync_ns = sync_ns,
+                      .reopt_ns = reopt_ns,
+                      .compile_ns = 0,
+                      .handover_ns = handover_ns,
+                  });
+                } else {
+                  l1a_records_.push_back(L1aReoptRecord{
+                      .generation = next_gen - 1,
+                      .wave_end_stage = wave_end,
+                      .target_stage_ordinal = stage_ordinal,
+                      .action = "resize_stage",
+                      .decision = "rejected",
+                      .reason = "cost_ineq",
+                      .observed_rows = obs_r,
+                      .observed_bytes = obs_b,
+                      .old_cost_ns = old_ns,
+                      .new_cost_ns = new_ns,
+                      .sync_ns = sync_ns,
+                      .reopt_ns = reopt_ns,
+                      .compile_ns = 0,
+                      .handover_ns = handover_ns,
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        if (evaluated_candidate) {
+          last_l1a_signature_ = sig;
+          ++l1a_reopt_attempts_;
+        }
+        if (any_adopted) {
+          next_ver->generation = next_gen;
+          next_ver->overrides = std::move(next_overrides);
+          active_plan_version_ = std::move(next_ver);
+          ctx_->plan_version = active_plan_version_;
+        }
+        return Status::kSuccess;
+      },
+      "L1a wave boundary out of memory");
+}
+
+void PipelineRunner::ExplainL1aRecords(
+    std::ostream& out, const PipelineExecutionMetrics& metrics) const {
+  if (metrics.l1a_records.empty()) return;
+  size_t adopted = 0;
+  for (const auto& r : metrics.l1a_records) {
+    if (r.decision == "adopted") ++adopted;
+  }
+  out << " l1a_replans=" << adopted
+      << " plan_version=" << metrics.l1a_plan_generation;
+  for (const auto& r : metrics.l1a_records) {
+    out << " l1a_reopt[gen=" << r.generation
+        << "]{wave_end=" << r.wave_end_stage
+        << " stage=" << r.target_stage_ordinal << " action=" << r.action
+        << " decision=" << r.decision << " reason=" << r.reason
+        << " obs_rows=" << r.observed_rows << " obs_bytes=" << r.observed_bytes
+        << " old_ns=" << r.old_cost_ns << " new_ns=" << r.new_cost_ns
+        << " sync_ns=" << r.sync_ns << " reopt_ns=" << r.reopt_ns
+        << " compile_ns=" << r.compile_ns << " handover_ns=" << r.handover_ns
+        << "}";
+  }
 }
 
 // Complete the SELECT before the command can mutate its target. Keep one
@@ -3641,7 +4297,7 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
             root_eval_ctx_.reset();
           }
         }
-        completed_metrics_ = ctx_->Snapshot();
+        completed_metrics_ = SnapshotMetrics();
         if (root_exhausted_ && root_prefetch_idx_ >= root_outputs_.size() &&
             !grant_released_) {
           if (graph_.capture_explain && root_source_) {
@@ -3668,7 +4324,7 @@ size_t PipelineRunner::PullTile(TileView* destination, size_t max_rows,
   if (!batch_st.ok()) {
     destination->Reset();
     root_exhausted_ = true;
-    if (ctx_) completed_metrics_ = ctx_->Snapshot();
+    if (ctx_) completed_metrics_ = SnapshotMetrics();
     ReleaseExecutionState(release_grant);
     FailWith(batch_st);
     return 0;
@@ -3896,12 +4552,13 @@ std::string PipelineRunner::ExplainPipeline() const {
       << " async_tier_submits=" << m.async_tier_submits;
   ExplainCompaction(oss, m.ooc);
   ExplainStageMovement(oss);
+  ExplainL1aRecords(oss, m);
   return oss.str();
 }
 
 PipelineExecutionMetrics PipelineRunner::Metrics() const {
   if (ctx_ != nullptr && !grant_released_) {
-    return ctx_->Snapshot();
+    return SnapshotMetrics();
   }
   return completed_metrics_;
 }
@@ -3998,6 +4655,7 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
          << " async_tier_submits=" << m.async_tier_submits;
   ExplainCompaction(output, m.ooc);
   ExplainStageMovement(output);
+  ExplainL1aRecords(output, m);
   if (m.subquery_cache_hits > 0) {
     output << " correlated_result_cache_hits=" << m.subquery_cache_hits;
   }

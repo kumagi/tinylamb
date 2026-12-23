@@ -35,6 +35,7 @@
 #include "table/table.hpp"
 #include "table/tlcs_file.hpp"
 #include "type/row.hpp"
+#include "type/row_block_codec.hpp"
 #include "type/schema.hpp"
 
 namespace tinylamb {
@@ -77,6 +78,14 @@ class TileVectorSource final : public PipelineSource {
   [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
       const noexcept override {
     return total_rows_;
+  }
+  [[nodiscard]] std::optional<uint64_t> ObservedStateBytes()
+      const noexcept override {
+    uint64_t bytes = 0;
+    for (const auto& t : tiles_) {
+      bytes += t.EstimateBytes();
+    }
+    return bytes;
   }
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext* /*ctx*/) override {
@@ -130,6 +139,21 @@ class RowVectorSource final : public PipelineSource {
   [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
       const noexcept override {
     return static_cast<uint64_t>(rows_.size());
+  }
+  [[nodiscard]] std::optional<uint64_t> ObservedStateBytes()
+      const noexcept override {
+    if (rows_.empty()) return uint64_t{0};
+    const size_t n = rows_.size();
+    const size_t stride = n <= 4096 ? 1 : (n / 64);
+    uint64_t sum = 0;
+    size_t sampled = 0;
+    for (size_t i = 0; i < n; i += stride) {
+      sum += EstimateRowMemoryBytes(rows_[i]);
+      ++sampled;
+    }
+    return stride == 1 ? sum
+                       : static_cast<uint64_t>(
+                             (static_cast<__uint128_t>(sum) * n) / sampled);
   }
   [[nodiscard]] std::string Describe() const override { return label_; }
 
@@ -619,6 +643,16 @@ class SpillableStoreSource final : public PipelineSource {
   Status Open(PipelineContext* ctx) override;
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
+  [[nodiscard]] std::optional<uint64_t> EstimatedRowCount()
+      const noexcept override {
+    return store_ ? std::optional<uint64_t>(store_->RowCount()) : std::nullopt;
+  }
+  [[nodiscard]] std::optional<uint64_t> ObservedStateBytes()
+      const noexcept override {
+    return store_ ? std::optional<uint64_t>(store_->InMemoryBytes() +
+                                            store_->SpilledBytes())
+                  : std::nullopt;
+  }
   [[nodiscard]] std::string Describe() const override { return label_; }
 
  private:

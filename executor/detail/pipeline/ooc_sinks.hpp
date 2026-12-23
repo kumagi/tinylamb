@@ -992,6 +992,9 @@ struct OocHashJoinSpec {
   std::optional<SurrogateDimSpec> surrogate_dim_spec;
   std::optional<HighRepeat> repeat{};
   uint64_t join_resource_id{0};
+  bool bypass_optional_rf{false};
+  bool allow_build_side_flip{false};
+  size_t partition_count_hint{0};
 };
 
 struct OocBuildSpillBucket {
@@ -1257,6 +1260,8 @@ class OocHashBuildSink final : public PipelineSink {
     return true;
   }
   [[nodiscard]] size_t WorkerCount() const noexcept { return worker_count_; }
+  void ApplyPartitionCountHint(size_t parts) noexcept override;
+  void SetBypassOptionalFilter(bool bypass) noexcept override;
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
                      const TileView& input) override;
@@ -1529,6 +1534,18 @@ class OocAdaptiveHashProbeSource final : public PipelineSource {
   [[nodiscard]] const PipelineSource* ProbeInput() const {
     return probe_source_.get();
   }
+  [[nodiscard]] const std::vector<std::shared_ptr<PipelineOperator>>& ProbeOps()
+      const noexcept {
+    return probe_ops_;
+  }
+  [[nodiscard]] bool HasIdEmission() const noexcept {
+    return emit_build_row_ids_ || emit_surrogate_ids_;
+  }
+  // L1a sealed equi-inner build-side flip (only before build/probe start and
+  // with no published/bound runtime filters).
+  bool FlipSealedEquiInnerBuildSide(
+      std::shared_ptr<PipelineSource>& build_src,
+      std::vector<std::shared_ptr<PipelineOperator>>& build_ops);
   void EnableSurrogateIdEmission(bool enable) noexcept {
     emit_surrogate_ids_ = enable;
   }
@@ -2960,6 +2977,18 @@ class OocSharedCteSource final : public PipelineSource {
     if (!state_ || !state_->published.load(std::memory_order_acquire))
       return std::nullopt;
     return state_->total_rows;
+  }
+  [[nodiscard]] std::optional<uint64_t> ObservedStateBytes()
+      const noexcept override {
+    if (!state_ || !state_->published.load(std::memory_order_acquire))
+      return std::nullopt;
+    if (state_->total_rows == 0) return uint64_t{0};
+    if (state_->tiles.empty()) return std::nullopt;
+    uint64_t bytes = 0;
+    for (const auto& t : state_->tiles) {
+      bytes += t.EstimateBytes();
+    }
+    return bytes;
   }
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext* ctx) override;
