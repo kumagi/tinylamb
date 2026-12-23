@@ -633,7 +633,9 @@ SetopEqPlan BuildEqualityOnAllColumns(const Memo& memo, const LE& expr,
       const std::string out_name =
           !it->target_list[i].name.empty() ? it->target_list[i].name : col.name;
       if (const Column* meta = LookupMemoCol(memo, col)) {
-        meta_out = Column(out_name, meta->Type(), meta->GetConstraint());
+        Column c = *meta;
+        c.Name() = Col(out_name);
+        meta_out = std::move(c);
       } else if (i < it->output_schema.ColumnCount()) {
         Column c = it->output_schema.GetColumn(i);
         c.Name() = Col(out_name);
@@ -729,8 +731,12 @@ SetopEqPlan BuildEqualityOnAllColumns(const Memo& memo, const LE& expr,
           if (ln.empty() || rn.empty() || lm == nullptr || rm == nullptr) {
             return {};
           }
-          out.left_cols.emplace_back(ln, lm->Type(), lm->GetConstraint());
-          out.right_cols.emplace_back(rn, rm->Type(), rm->GetConstraint());
+          Column lcol = *lm;
+          lcol.Name() = Col(ln);
+          Column rcol = *rm;
+          rcol.Name() = Col(rn);
+          out.left_cols.push_back(std::move(lcol));
+          out.right_cols.push_back(std::move(rcol));
           out.out_names.push_back(ln);
         }
       }
@@ -3684,7 +3690,9 @@ StatusOr<bool> Memo::TryAddExpression(GroupId group, LE expr) {
   } else if (op == LO::kCteConsumer) {
     if (kids.size() > 1 || (expr.cte_id == plan_ir::kInvalidCteId &&
                             !(kids.size() == 1 && !expr.table.empty()))) {
-      return bad("cte_consumer needs valid cte_id and 0 or 1 child");
+      return bad(
+          "cte_consumer needs valid cte_id (or 1-child non-empty table) and "
+          "0 or 1 child");
     }
     if (kids.size() == 1 && (!valid(kids[0]) || kids[0] == group)) {
       return bad("cte_consumer inlined child group invalid");
@@ -6103,7 +6111,12 @@ void RuleSetopToExistenceJoin(const Bindings& /*b*/, Memo& m, GroupId g,
   const Bld bld{m, g};
   if (plan.alias_sides) {
     auto unique_alias = [&](std::string base) {
-      while (rg::find(lr, base) != lr.end() || rg::find(rr, base) != rr.end()) {
+      auto taken = [&](const std::vector<std::string>& rels) {
+        return rg::any_of(rels, [&](const std::string& rel) {
+          return IdentifierEquals(rel, base);
+        });
+      };
+      while (taken(lr) || taken(rr)) {
         base.push_back('_');
       }
       return base;
