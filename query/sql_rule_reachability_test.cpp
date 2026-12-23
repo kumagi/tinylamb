@@ -291,7 +291,7 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
   const std::set<std::string> kPendingWaveDSingleMemo = {
       "self_join_agg_to_window",
   };
-  // ExecuteSetOperation and TryOptimizeWithCteSelect route set-operation trees
+  // ExecuteSetOperation and TryOptimizeLogicalSelect route set-operation trees
   // and non-recursive WITH CTEs through OptimizeLogical, making
   // union_to_union_all_plus_distinct, setop_to_existence_join, and
   // cte_inline_consumer live from SQL.

@@ -553,7 +553,7 @@ TEST_F(SqlEngineTpchTest, FusesAllAggregatesIntoOnePassPerInputRow) {
   EXPECT_NE(profile.str().find("Aggregate input_rows=5 groups=2"),
             std::string::npos)
       << profile.str();
-  EXPECT_NE(profile.str().find("GroupAgg (groups=2, input_rows=5)"),
+  EXPECT_NE(profile.str().find("HashAggregate (groups=2, input_rows=5)"),
             std::string::npos)
       << profile.str();
 

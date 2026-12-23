@@ -9921,21 +9921,24 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       return is_simple_scalar_agg_expr(i.expression);
     });
   }();
-  // Route eligible non-recursive WITH CTE statements through a single Cascades
-  // Memo via LogicalQuery::ctes before the legacy heuristic CTE inline/split
-  // paths so Orca CTE MQO cost-compares sharing against per-site inlining.
-  if (!sel.WithQueries().empty() && !has_table_sample && !for_update &&
-      inherited_shared_ctes_.empty() && database_ != nullptr) {
-    auto cte_plan_or = TryOptimizeWithCteSelect(
-        sel, database_, ce_feedback_.get(), ctx, BuildOptimizerOptions());
-    if (cte_plan_or.HasValue() && cte_plan_or.Value() != nullptr) {
+  // Route eligible WITH CTEs, derived set-ops/WITHs, DISTINCT aggregates, and
+  // (after MergeCompatibleUnionBranches) root set operations through a single
+  // Cascades Memo via OptimizeLogical without spawning child SqlEngines.
+  auto try_optimize_logical_select = [&]() -> optional<StatusOr<Executor>> {
+    if (has_table_sample || for_update || !inherited_shared_ctes_.empty() ||
+        database_ == nullptr) {
+      return nullopt;
+    }
+    auto plan_or = TryOptimizeLogicalSelect(sel, database_, ce_feedback_.get(),
+                                            ctx, BuildOptimizerOptions());
+    if (plan_or.HasValue() && plan_or.Value() != nullptr) {
       clear_plan_cache_candidate();
-      Plan cte_plan = cte_plan_or.MoveValue();
+      Plan logical_plan = plan_or.MoveValue();
       if (derived_plan_out != nullptr) {
-        *derived_plan_out = std::move(cte_plan);
-        return Executor{};
+        *derived_plan_out = std::move(logical_plan);
+        return StatusOr<Executor>(Executor{});
       }
-      const Schema& out_sc = cte_plan->GetSchema();
+      const Schema& out_sc = logical_plan->GetSchema();
       if (sr::SelectListHasStarOrModifiers(sel) ||
           result_column_names_.size() != out_sc.ColumnCount() ||
           rg::find(result_column_names_, "*") != result_column_names_.end()) {
@@ -9945,16 +9948,44 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           result_column_names_.push_back(out_sc.GetColumn(i).Name().name);
         }
       }
-      return LowerAndWrap(std::move(cte_plan), ctx, capture_pipeline_explain_,
-                          MakeSubqueryExecutor(), &result_column_types_,
-                          &result_columns_);
+      return LowerAndWrap(std::move(logical_plan), ctx,
+                          capture_pipeline_explain_, MakeSubqueryExecutor(),
+                          &result_column_types_, &result_columns_);
     }
-    if (!cte_plan_or.HasValue()) {
-      const SC code = cte_plan_or.GetStatus().GetCode();
+    if (!plan_or.HasValue()) {
+      const SC code = plan_or.GetStatus().GetCode();
       if (code == SC::kQueryCanceled || code == SC::kMemoryLimitExceeded ||
           code == SC::kNoSpace) {
-        return cte_plan_or.GetStatus();
+        return StatusOr<Executor>(plan_or.GetStatus());
       }
+    }
+    return nullopt;
+  };
+  const auto expr_has_distinct_agg = [](const Expr& e) {
+    return AnyExpressionNode(e, [](const Expr& n) {
+      return n && n->Type() == TT::kAggregateExp &&
+             n->AsAggregateExpression().Distinct();
+    });
+  };
+  const bool has_derived_setop_or_with =
+      rg::any_of(sel.Sources(), [](const SelSrc& s) {
+        return s.query != nullptr &&
+               (HasSetOps(*s.query) || !s.query->WithQueries().empty());
+      });
+  const bool has_distinct_agg =
+      !simple_count_star && !HasSetOps(sel) && !rd::HasWindowFunctions(sel) &&
+      (rg::any_of(sel.SelectList(),
+                  [&](const NamedExpr& ne) {
+                    return expr_has_distinct_agg(ne.expression);
+                  }) ||
+       expr_has_distinct_agg(sel.Having()) ||
+       rg::any_of(sel.OrderBy(), [&](const SelStmt::OrderByTerm& t) {
+         return expr_has_distinct_agg(t.expression);
+       }));
+  if (!sel.WithQueries().empty() || has_derived_setop_or_with ||
+      has_distinct_agg) {
+    if (auto res = try_optimize_logical_select(); res.has_value()) {
+      return std::move(*res);
     }
   }
   // Cost-based per-CTE inlining vs shared materialization before set-operation
@@ -11401,6 +11432,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
          return static_cast<bool>(kv.second);
        }));
   if (!sel.UnionAll().empty() && setop_with_ok && sources_setop_safe) {
+    if (auto res = try_optimize_logical_select(); res.has_value()) {
+      return std::move(*res);
+    }
     return ExecuteSetOperation(sel, ctx, derived_plan_out);
   }
   const auto is_uncorr_vector_search = [](const SelSrc& s) -> bool {

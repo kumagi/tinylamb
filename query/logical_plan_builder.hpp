@@ -175,12 +175,13 @@ struct SetOpTailSpec {
     const Database* database, feedback::CeFeedbackCache* ce_feedback,
     TransactionContext& ctx, const OptimizerOptions& opts);
 
-// Plans an eligible non-recursive WITH CTE statement (including plain SELECT,
-// GROUP BY, WINDOW, inline derived subqueries, and same-domain UNION [ALL]
-// set operations) inside a single Cascades Memo via LogicalQuery::ctes and
+// Plans an eligible SELECT statement (including non-recursive WITH CTEs, plain/
+// grouped/DISTINCT-aggregate/partial-agg/window SELECTs, inline derived
+// subqueries, and canonical same-domain set operations across UNION/INTERSECT/
+// EXCEPT) inside a single Cascades Memo via LogicalQuery::ctes and
 // Optimizer::OptimizeLogical without spawning child SqlEngines. Returns
-// kNotImplemented for shapes that must fall back to the legacy CTE route.
-[[nodiscard]] StatusOr<Plan> TryOptimizeWithCteSelect(
+// kNotImplemented for shapes that must fall back to the legacy route.
+[[nodiscard]] StatusOr<Plan> TryOptimizeLogicalSelect(
     const SelectStatement& select, const Database* database,
     feedback::CeFeedbackCache* ce_feedback, TransactionContext& ctx,
     const OptimizerOptions& opts);

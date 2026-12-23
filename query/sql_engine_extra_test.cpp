@@ -8543,4 +8543,110 @@ TEST_F(SqlEngineExtraTest, LogicalPlanBuilderOrcaCteSingleMemoAndEdgeCases) {
   EXPECT_TRUE(limit0_join_rows.empty());
 }
 
+TEST_F(SqlEngineExtraTest,
+       LogicalSelectCoversDistinctAggSetOpsRollupAndDerivedUnionPushdown) {
+  TransactionContext ctx = database_->BeginContext();
+  RunSql(engine_.get(), &ctx,
+         "CREATE TABLE lss_f (id INT64 PRIMARY KEY, d_id INT64 NOT NULL, "
+         "d2_id INT64 NOT NULL, a INT64 NOT NULL, b INT64 NOT NULL, "
+         "v INT64 NOT NULL)");
+  RunSql(engine_.get(), &ctx,
+         "CREATE TABLE lss_d (id INT64 PRIMARY KEY, cat INT64 NOT NULL)");
+  RunSql(engine_.get(), &ctx,
+         "INSERT INTO lss_f VALUES "
+         "(1, 10, 1, 0, 5, 50), (2, 10, 1, 0, 6, 60), (3, 10, 2, 1, 5, 950), "
+         "(4, 20, 1, 0, 7, 990), (5, 20, 2, 0, 7, 40), (6, 30, 1, 2, 8, 920)");
+  RunSql(engine_.get(), &ctx,
+         "INSERT INTO lss_d VALUES (10, 0), (20, 1), (30, 1)");
+  RunSql(engine_.get(), &ctx, "ANALYZE lss_f");
+  RunSql(engine_.get(), &ctx, "ANALYZE lss_d");
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  TransactionContext rctx = database_->BeginReadOnlyContext();
+  auto explain_of = [&](const std::string& sql) {
+    std::string out;
+    for (const Row& r : RunSql(engine_.get(), &rctx, "EXPLAIN " + sql)) {
+      out.append(r[0].type == ValueType::kVarChar ? r[0].AsStringView()
+                                                  : r[0].AsString());
+      out.push_back('\n');
+    }
+    return out;
+  };
+
+  const std::string distinct_agg_sql =
+      "SELECT d_id, COUNT(DISTINCT a), COUNT(DISTINCT b) "
+      "FROM lss_f GROUP BY d_id ORDER BY d_id";
+  const std::string distinct_agg_plan = explain_of(distinct_agg_sql);
+  const std::vector<Row> distinct_agg_rows =
+      RunSql(engine_.get(), &rctx, distinct_agg_sql);
+  const std::string except_sql =
+      "SELECT d_id FROM lss_f WHERE a = 0 "
+      "EXCEPT DISTINCT "
+      "SELECT id FROM lss_d WHERE cat = 1 ORDER BY 1";
+  const std::string except_plan = explain_of(except_sql);
+  const std::vector<Row> except_rows = RunSql(engine_.get(), &rctx, except_sql);
+  const std::string prec_sql =
+      "SELECT id FROM lss_d WHERE id = 10 "
+      "UNION ALL "
+      "SELECT id FROM lss_d WHERE id = 20 "
+      "INTERSECT "
+      "SELECT id FROM lss_d WHERE id = 30 ORDER BY 1";
+  const std::vector<Row> prec_rows = RunSql(engine_.get(), &rctx, prec_sql);
+  const std::string rollup_sql =
+      "SELECT a, d2_id, SUM(v) FROM lss_f GROUP BY ROLLUP(a, d2_id)";
+  const std::string rollup_plan = explain_of(rollup_sql);
+  const std::vector<Row> rollup_rows = RunSql(engine_.get(), &rctx, rollup_sql);
+  const std::string push_sql =
+      "SELECT id FROM ("
+      "  SELECT id, a FROM lss_f WHERE v < 100 "
+      "  UNION ALL "
+      "  SELECT id, a FROM lss_f WHERE v > 900"
+      ") u WHERE u.a = 0 ORDER BY id";
+  const std::string push_plan = explain_of(push_sql);
+  const std::vector<Row> push_rows = RunSql(engine_.get(), &rctx, push_sql);
+  const std::string safe_sql =
+      "SELECT id FROM ("
+      "  SELECT id, DIV(10, a) AS q FROM lss_f WHERE v < 100 "
+      "  UNION ALL "
+      "  SELECT id, DIV(10, a) AS q FROM lss_f WHERE v > 900"
+      ") u WHERE u.q = 10";
+  const std::string safe_plan = explain_of(safe_sql);
+  const std::string null_union_sql =
+      "SELECT a, CAST(NULL AS INT64) AS n FROM lss_f WHERE id = 1 "
+      "UNION ALL "
+      "SELECT NULL, v FROM lss_f WHERE id = 2";
+  const std::vector<Row> null_union_rows =
+      RunSql(engine_.get(), &rctx, null_union_sql);
+
+  EXPECT_EQ(distinct_agg_plan.find("GroupedPipeline"), std::string::npos)
+      << distinct_agg_plan;
+  EXPECT_EQ(distinct_agg_rows,
+            (std::vector<Row>{
+                Row({Value(int64_t{10}), Value(int64_t{2}), Value(int64_t{2})}),
+                Row({Value(int64_t{20}), Value(int64_t{1}), Value(int64_t{1})}),
+                Row({Value(int64_t{30}), Value(int64_t{1}), Value(int64_t{1})}),
+            }));
+  EXPECT_EQ(except_plan.find("DerivedInput"), std::string::npos) << except_plan;
+  EXPECT_EQ(except_rows, (std::vector<Row>{Row({Value(int64_t{10})})}));
+  EXPECT_EQ(prec_rows, (std::vector<Row>{Row({Value(int64_t{10})})}));
+  EXPECT_EQ(rollup_plan.find("DerivedInput"), std::string::npos) << rollup_plan;
+  EXPECT_EQ(rollup_rows.size(), 8U);
+  EXPECT_EQ(push_plan.find("DerivedInput"), std::string::npos) << push_plan;
+  const size_t merge_pos = push_plan.find("MergeAppend");
+  ASSERT_NE(merge_pos, std::string::npos) << push_plan;
+  EXPECT_EQ(push_plan.find("u.a = 0"), std::string::npos) << push_plan;
+  EXPECT_NE(push_plan.find("(lss_f.v < 100) AND (lss_f.a = 0)", merge_pos),
+            std::string::npos)
+      << push_plan;
+  EXPECT_NE(push_plan.find("(lss_f.v > 900) AND (lss_f.a = 0)", merge_pos),
+            std::string::npos)
+      << push_plan;
+  EXPECT_EQ(
+      push_rows,
+      (std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})}),
+                        Row({Value(int64_t{4})}), Row({Value(int64_t{5})})}));
+  EXPECT_NE(safe_plan.find("u.q = 10"), std::string::npos) << safe_plan;
+  EXPECT_EQ(null_union_rows.size(), 2U);
+}
+
 }  // namespace tinylamb

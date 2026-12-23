@@ -18,6 +18,7 @@
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
 #include "expression/constant_value.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
 #include "expression/window_function_expression.hpp"
 #include "plan/aggregation_plan.hpp"
@@ -338,6 +339,27 @@ LogicalNodePtr LogicalPlanBuilder::CteConsumer(plan_ir::CteId id,
 
 namespace {
 
+bool IsCanonicalSetOpScalar(const Column& c) {
+  if (c.Type() == ValueType::kNull || c.Type() == ValueType::kStruct ||
+      c.Type() == ValueType::kArray || c.IsBool()) {
+    return false;
+  }
+  if (c.Type() == ValueType::kInt64 && c.IntegerBits() != 0 &&
+      c.IntegerBits() != 64) {
+    return false;
+  }
+  const DeclaredNumericKind nk = c.GetDeclaredNumericKind();
+  if (c.Type() == ValueType::kDouble && nk != DeclaredNumericKind::kNone) {
+    return false;
+  }
+  if (c.Type() == ValueType::kNumeric &&
+      (nk == DeclaredNumericKind::kBigNumeric || c.NumericPrecision() != 0 ||
+       c.HasNumericScale())) {
+    return false;
+  }
+  return true;
+}
+
 bool SameSetOpScalarDomain(const Schema& left, const Schema& right) {
   if (left.ColumnCount() == 0 || left.ColumnCount() != right.ColumnCount()) {
     return false;
@@ -345,12 +367,107 @@ bool SameSetOpScalarDomain(const Schema& left, const Schema& right) {
   for (size_t i = 0; i < left.ColumnCount(); ++i) {
     const Column& a = left.GetColumn(i);
     const Column& b = right.GetColumn(i);
-    if (a.Type() == ValueType::kNull || a.Type() == ValueType::kStruct ||
-        a.Type() == ValueType::kArray || a.Projected({}) != b.Projected({})) {
+    if (!IsCanonicalSetOpScalar(a) || a.Projected({}) != b.Projected({})) {
       return false;
     }
   }
   return true;
+}
+
+bool MergeSetOpScalarDomain(std::vector<Column>* merged, const Schema& branch,
+                            bool allow_null_branch) {
+  if (merged->empty() || merged->size() != branch.ColumnCount()) {
+    return false;
+  }
+  for (size_t i = 0; i < merged->size(); ++i) {
+    Column& a = (*merged)[i];
+    const Column& b = branch.GetColumn(i);
+    if (b.Type() == ValueType::kNull) {
+      if (!allow_null_branch) {
+        return false;
+      }
+      if (a.Type() != ValueType::kNull && !IsCanonicalSetOpScalar(a)) {
+        return false;
+      }
+      continue;
+    }
+    if (a.Type() == ValueType::kNull) {
+      if (!allow_null_branch || !IsCanonicalSetOpScalar(b)) {
+        return false;
+      }
+      const ColumnName keep_name = a.Name();
+      a = b.Projected(keep_name);
+      continue;
+    }
+    if (!IsCanonicalSetOpScalar(a) || a.Projected({}) != b.Projected({})) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::string SetOpTag(SetOperationKind kind) {
+  switch (kind) {
+    case SetOperationKind::kUnionAll:
+      return "union_all";
+    case SetOperationKind::kUnion:
+      return "union";
+    case SetOperationKind::kIntersect:
+      return "intersect";
+    case SetOperationKind::kIntersectAll:
+      return "intersect_all";
+    case SetOperationKind::kExcept:
+      return "except";
+    case SetOperationKind::kExceptAll:
+      return "except_all";
+  }
+  return "setop";
+}
+
+bool IsSupportedLogicalDistinctAgg(const AggregateExpression& agg) {
+  const AggregationType t = agg.GetType();
+  if (!agg.Distinct() || agg.Child() == nullptr || agg.NeedsGroupContext() ||
+      agg.HasWhereFilter() || !agg.InnerGroupBy().empty() ||
+      !agg.InnerOrderBy().empty() || agg.InnerLimit().has_value() ||
+      agg.Having() != AggregateHavingModifier::kNone ||
+      !agg.TrailingArgs().empty() || agg.SecondaryArg() != nullptr ||
+      agg.GetNullHandling() != NullHandling::kDefault ||
+      agg.GetPartialMode() != PartialAggMode::kNone ||
+      !agg.ArrayElementSqlType().empty()) {
+    return false;
+  }
+  return t == AggregationType::kCount || t == AggregationType::kSum ||
+         t == AggregationType::kAvg || t == AggregationType::kMin ||
+         t == AggregationType::kMax;
+}
+
+bool SupportsLogicalAggTargets(const std::vector<Expression>& group_keys,
+                               const std::vector<NamedExpression>& agg_targets,
+                               bool allow_distinct_agg) {
+  if (agg_targets.empty()) {
+    return false;
+  }
+  if (!allow_distinct_agg) {
+    return Optimizer::SupportsGrouping(group_keys, agg_targets);
+  }
+  std::vector<NamedExpression> non_distinct;
+  non_distinct.reserve(agg_targets.size());
+  for (const NamedExpression& t : agg_targets) {
+    if (!t.expression) {
+      return false;
+    }
+    if (t.expression->Type() == TypeTag::kAggregateExp &&
+        t.expression->AsAggregateExpression().Distinct()) {
+      if (!IsSupportedLogicalDistinctAgg(
+              t.expression->AsAggregateExpression())) {
+        return false;
+      }
+      continue;
+    }
+    non_distinct.push_back(t);
+  }
+  return non_distinct.empty() ||
+         Optimizer::SupportsGrouping(group_keys, non_distinct);
 }
 
 bool HasUniqueNonEmptyColumnNames(const Schema& sc) {
@@ -841,6 +958,7 @@ struct LowerSelectOptions {
   bool allow_inline_derived{false};
   bool allow_star{false};
   bool allow_setop{false};
+  bool allow_distinct_agg{false};
   bool require_agg_and_window{false};
   bool is_root{false};
   bool compute_output_schema{false};
@@ -932,9 +1050,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   if (depth > kMaxDepth) {
     return Status::kNotImplemented;
   }
-  if (select.HasDistinctOn() || select.AsStruct() || select.IsGroupAll() ||
-      select.IsGroupByAll() || select.ForUpdate() ||
-      !select.GroupingSets().empty() || !select.GroupingSetKeys().empty()) {
+  if (select.HasDistinctOn() || select.AsStruct() || select.IsGroupByAll() ||
+      select.ForUpdate() || !select.GroupingSets().empty() ||
+      !select.GroupingSetKeys().empty()) {
     return Status::kNotImplemented;
   }
   if (!lopts.allow_with && !select.WithQueries().empty()) {
@@ -996,6 +1114,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     cte_opts.allow_inline_derived = lopts.allow_inline_derived;
     cte_opts.allow_star = lopts.allow_star;
     cte_opts.allow_setop = lopts.allow_setop;
+    cte_opts.allow_distinct_agg = lopts.allow_distinct_agg;
     cte_opts.compute_output_schema = true;
 
     for (const std::string& nm : ordered) {
@@ -1062,9 +1181,11 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     std::vector<const SelectStatement*> terms;
     std::vector<SelectStatement> owned_head;
     std::vector<SetOperationKind> pair_kinds;
-    if (setop_tree != nullptr) {
-      if (!setop_tree->grouped || !setop_tree->first ||
-          setop_tree->disjoint_ordered_by_head) {
+    if (setop_tree != nullptr && setop_tree->disjoint_ordered_by_head) {
+      return Status::kNotImplemented;
+    }
+    if (setop_tree != nullptr && setop_tree->grouped) {
+      if (!setop_tree->first) {
         return Status::kNotImplemented;
       }
       terms.push_back(setop_tree->first.get());
@@ -1104,10 +1225,11 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     if (terms.size() < 2 || pair_kinds.size() + 1 != terms.size()) {
       return Status::kNotImplemented;
     }
+    bool all_union = true;
     for (size_t i = 0; i < pair_kinds.size(); ++i) {
       if (pair_kinds[i] != SetOperationKind::kUnionAll &&
           pair_kinds[i] != SetOperationKind::kUnion) {
-        return Status::kNotImplemented;
+        all_union = false;
       }
       const SetOperationMatch m =
           (setop_tree != nullptr && setop_tree->grouped &&
@@ -1123,6 +1245,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     br_opts.allow_inline_derived = lopts.allow_inline_derived;
     br_opts.allow_star = lopts.allow_star;
     br_opts.allow_setop = true;
+    br_opts.allow_distinct_agg = lopts.allow_distinct_agg;
     br_opts.compute_output_schema = true;
 
     std::vector<LoweredSelect> branches;
@@ -1138,12 +1261,34 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       any_may_throw = any_may_throw || br.may_throw;
       branches.push_back(std::move(br));
     }
-    const Schema& first_sc = branches[0].output_schema;
+    std::vector<Column> merged_cols;
+    merged_cols.reserve(branches[0].output_schema.ColumnCount());
+    for (size_t ci = 0; ci < branches[0].output_schema.ColumnCount(); ++ci) {
+      const Column& c = branches[0].output_schema.GetColumn(ci);
+      if (c.Type() == ValueType::kNull) {
+        if (!all_union) {
+          return Status::kNotImplemented;
+        }
+        merged_cols.push_back(c);
+      } else if (!IsCanonicalSetOpScalar(c)) {
+        return Status::kNotImplemented;
+      } else {
+        merged_cols.push_back(c);
+      }
+    }
     for (size_t i = 1; i < branches.size(); ++i) {
-      if (!SameSetOpScalarDomain(first_sc, branches[i].output_schema)) {
+      if (!MergeSetOpScalarDomain(&merged_cols, branches[i].output_schema,
+                                  /*allow_null_branch=*/all_union)) {
         return Status::kNotImplemented;
       }
     }
+    if (std::ranges::any_of(merged_cols, [](const Column& c) {
+          return c.Type() == ValueType::kNull;
+        })) {
+      return Status::kNotImplemented;
+    }
+    Schema merged_sc(branches[0].output_schema.Name(), std::move(merged_cols));
+    const Schema& first_sc = merged_sc;
     std::vector<NamedExpression> sort_keys;
     std::vector<bool> sort_asc;
     std::vector<std::optional<bool>> sort_nf;
@@ -1168,6 +1313,18 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
             return Status::kNotImplemented;
           }
           slot = term.resolved_ordinal - 1;
+        } else if (term.expression->Type() == TypeTag::kConstantValue &&
+                   dynamic_cast<const ParameterSlot*>(term.expression.get()) ==
+                       nullptr &&
+                   term.expression->AsConstantValue().GetValue().type ==
+                       ValueType::kInt64 &&
+                   !term.expression->AsConstantValue().GetValue().IsNull()) {
+          const int64_t ord =
+              term.expression->AsConstantValue().GetValue().value.int_value;
+          if (ord < 1 || static_cast<size_t>(ord) > width) {
+            return Status::kNotImplemented;
+          }
+          slot = static_cast<size_t>(ord - 1);
         } else if (term.expression->Type() == TypeTag::kColumnValue) {
           const ColumnName& cn =
               term.expression->AsColumnValue().GetColumnName();
@@ -1193,19 +1350,49 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
     }
 
-    LogicalNodePtr acc = TrimLoweredSelectNode(builder, &branches[0], "setop0");
-    for (size_t i = 1; i < branches.size();) {
-      const SetOperationKind kind = pair_kinds[i - 1];
+    // INTERSECT binds tighter than UNION / EXCEPT (matching
+    // ExecuteSetOperation). Contiguous UNION / UNION ALL / EXCEPT runs combine
+    // into n-ary nodes once MergeSetOpScalarDomain proves a single static
+    // canonical scalar domain (so (A - B) - C == A - (B U C)).
+    std::vector<LogicalNodePtr> folded_nodes;
+    std::vector<SetOperationKind> low_ops;
+    folded_nodes.reserve(branches.size());
+    low_ops.reserve(pair_kinds.size());
+    folded_nodes.push_back(
+        TrimLoweredSelectNode(builder, &branches[0], "setop0"));
+    for (size_t i = 0; i < pair_kinds.size(); ++i) {
+      const SetOperationKind kind = pair_kinds[i];
+      LogicalNodePtr rhs = TrimLoweredSelectNode(
+          builder, &branches[i + 1], "setop" + std::to_string(i + 1));
+      if (kind == SetOperationKind::kIntersect ||
+          kind == SetOperationKind::kIntersectAll) {
+        std::vector<LogicalNodePtr> kids;
+        kids.push_back(std::move(folded_nodes.back()));
+        kids.push_back(std::move(rhs));
+        folded_nodes.back() =
+            builder.SetOp(kind, std::move(kids), SetOpTag(kind));
+      } else {
+        low_ops.push_back(kind);
+        folded_nodes.push_back(std::move(rhs));
+      }
+    }
+    LogicalNodePtr acc = std::move(folded_nodes[0]);
+    for (size_t i = 1; i < folded_nodes.size();) {
+      const SetOperationKind kind = low_ops[i - 1];
       std::vector<LogicalNodePtr> kids;
       kids.push_back(std::move(acc));
-      while (i < branches.size() && pair_kinds[i - 1] == kind) {
-        kids.push_back(TrimLoweredSelectNode(builder, &branches[i],
-                                             "setop" + std::to_string(i)));
+      if (kind == SetOperationKind::kUnionAll ||
+          kind == SetOperationKind::kUnion ||
+          kind == SetOperationKind::kExcept) {
+        while (i < folded_nodes.size() && low_ops[i - 1] == kind) {
+          kids.push_back(std::move(folded_nodes[i]));
+          ++i;
+        }
+      } else {
+        kids.push_back(std::move(folded_nodes[i]));
         ++i;
       }
-      acc = builder.SetOp(
-          kind, std::move(kids),
-          kind == SetOperationKind::kUnionAll ? "union_all" : "union");
+      acc = builder.SetOp(kind, std::move(kids), SetOpTag(kind));
     }
     const bool use_topn =
         !sort_keys.empty() && select.HasLimit() && select.Limit() > 0;
@@ -1228,7 +1415,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
     LoweredSelect out;
     out.node = wrap_anchors(std::move(acc));
-    out.output_schema = branches[0].output_schema;
+    out.output_schema = std::move(merged_sc);
     out.orig_out_names = std::move(branches[0].orig_out_names);
     out.internal_vis_names = out.orig_out_names;
     out.may_throw = any_may_throw;
@@ -1241,9 +1428,11 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   if (select.Having() && ExprContainsWindow(select.Having())) {
     return Status::kNotImplemented;
   }
-  for (const Expression& k : select.GroupBy()) {
-    if (!k || k->Type() != TypeTag::kColumnValue) {
-      return Status::kNotImplemented;
+  if (!select.IsGroupAll()) {
+    for (const Expression& k : select.GroupBy()) {
+      if (!k || k->Type() != TypeTag::kColumnValue) {
+        return Status::kNotImplemented;
+      }
     }
   }
 
@@ -1296,6 +1485,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         sub_opts.allow_inline_derived = true;
         sub_opts.allow_star = lopts.allow_star;
         sub_opts.allow_setop = lopts.allow_setop;
+        sub_opts.allow_distinct_agg = lopts.allow_distinct_agg;
         sub_opts.compute_output_schema = true;
         ASSIGN_OR_RETURN(LoweredSelect, sub,
                          LowerSelectToLogicalNode(*src.query, inner_ctes,
@@ -1639,7 +1829,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   }
 
   const bool has_agg =
-      !select.GroupBy().empty() || select.Having() != nullptr ||
+      select.IsGroupAll() || !select.GroupBy().empty() ||
+      select.Having() != nullptr ||
       std::ranges::any_of(expanded_select,
                           [](const NamedExpression& ne) {
                             return ExprContainsAggregate(ne.expression);
@@ -1652,15 +1843,17 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
 
   std::vector<Expression> group_keys;
   std::unordered_set<std::string> group_key_set;
-  group_keys.reserve(select.GroupBy().size());
-  for (const Expression& k : select.GroupBy()) {
-    ColumnName resolved;
-    if (!ResolveInputColumn(sources, k->AsColumnValue().GetColumnName(),
-                            &resolved)) {
-      return Status::kNotImplemented;
-    }
-    if (group_key_set.insert(CanonicalColKey(resolved)).second) {
-      group_keys.push_back(ColumnValueExp(std::move(resolved)));
+  if (!select.IsGroupAll()) {
+    group_keys.reserve(select.GroupBy().size());
+    for (const Expression& k : select.GroupBy()) {
+      ColumnName resolved;
+      if (!ResolveInputColumn(sources, k->AsColumnValue().GetColumnName(),
+                              &resolved)) {
+        return Status::kNotImplemented;
+      }
+      if (group_key_set.insert(CanonicalColKey(resolved)).second) {
+        group_keys.push_back(ColumnValueExp(std::move(resolved)));
+      }
     }
   }
 
@@ -1682,11 +1875,21 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         return {};
       }
       const auto& agg = expr->AsAggregateExpression();
-      if (agg.Distinct() || agg.NeedsGroupContext() || agg.HasWhereFilter() ||
-          !agg.InnerGroupBy().empty() || !agg.InnerOrderBy().empty() ||
-          agg.InnerLimit().has_value() || !agg.ArrayElementSqlType().empty() ||
-          agg.GetNullHandling() != NullHandling::kDefault ||
-          agg.GetPartialMode() != PartialAggMode::kNone) {
+      const bool partial_ok = agg.GetPartialMode() != PartialAggMode::kNone &&
+                              (agg.GetType() == AggregationType::kSum ||
+                               agg.GetType() == AggregationType::kAvg);
+      const bool distinct_ok =
+          lopts.allow_distinct_agg && IsSupportedLogicalDistinctAgg(agg);
+      const bool elem_type_ok = agg.ArrayElementSqlType().empty() ||
+                                partial_ok ||
+                                agg.ArrayElementSqlType() == "UINT64";
+      if ((agg.Distinct() && !distinct_ok) || agg.NeedsGroupContext() ||
+          agg.HasWhereFilter() || !agg.InnerGroupBy().empty() ||
+          !agg.InnerOrderBy().empty() || agg.InnerLimit().has_value() ||
+          agg.Having() != AggregateHavingModifier::kNone ||
+          !agg.TrailingArgs().empty() || agg.SecondaryArg() != nullptr ||
+          !elem_type_ok || agg.GetNullHandling() != NullHandling::kDefault ||
+          (agg.GetPartialMode() != PartialAggMode::kNone && !partial_ok)) {
         ok = false;
         return {};
       }
@@ -1694,15 +1897,26 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       if (agg.Child() != nullptr) {
         Expression qch = QualifyInputExpr(
             agg.Child(), sources,
-            /*allow_star=*/agg.GetType() == AggregationType::kCount, &ok);
+            /*allow_star=*/agg.GetType() == AggregationType::kCount &&
+                !agg.Distinct(),
+            &ok);
         if (!ok) {
           return {};
         }
         if (qch != agg.Child()) {
-          qagg = AggregateExpressionExp(agg.GetType(), std::move(qch), false);
+          auto rebuilt = std::make_shared<AggregateExpression>(
+              agg.GetType(), std::move(qch), agg.Distinct());
+          rebuilt->SetPartialMode(agg.GetPartialMode());
+          if (!agg.ArrayElementSqlType().empty()) {
+            rebuilt->SetArrayElementSqlType(agg.ArrayElementSqlType());
+          }
+          qagg = std::move(rebuilt);
         }
       }
-      const std::string key = qagg->ToString();
+      const std::string key =
+          qagg->ToString() + "#" +
+          std::to_string(static_cast<int>(agg.GetPartialMode())) + "#" +
+          agg.ArrayElementSqlType();
       auto [it, inserted] = agg_intern.emplace(key, std::string{});
       if (inserted) {
         it->second = "__gw_agg_" + std::to_string(agg_targets.size());
@@ -1974,7 +2188,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     return Status::kNotImplemented;
   }
   if ((select.Distinct() && hid_ord) ||
-      (has_agg && !Optimizer::SupportsGrouping(group_keys, agg_targets))) {
+      (has_agg && !SupportsLogicalAggTargets(
+                      group_keys, agg_targets,
+                      lopts.allow_distinct_agg && win_specs.empty()))) {
     return Status::kNotImplemented;
   }
   if (hid_ord || renamed_vis) {
@@ -2198,14 +2414,11 @@ StatusOr<Plan> TryOptimizeGroupedWindowSelect(
                                    database, ce_feedback, ctx, opts);
 }
 
-StatusOr<Plan> TryOptimizeWithCteSelect(const SelectStatement& select,
+StatusOr<Plan> TryOptimizeLogicalSelect(const SelectStatement& select,
                                         const Database* database,
                                         feedback::CeFeedbackCache* ce_feedback,
                                         TransactionContext& ctx,
                                         const OptimizerOptions& opts) {
-  if (select.WithQueries().empty()) {
-    return Status::kNotImplemented;
-  }
   LogicalPlanBuilder builder;
   LowerSelectState state{.builder = &builder, .ctx = &ctx, .opts = &opts};
   LowerSelectOptions lopts;
@@ -2213,6 +2426,7 @@ StatusOr<Plan> TryOptimizeWithCteSelect(const SelectStatement& select,
   lopts.allow_inline_derived = true;
   lopts.allow_star = true;
   lopts.allow_setop = true;
+  lopts.allow_distinct_agg = true;
   lopts.is_root = true;
   ASSIGN_OR_RETURN(
       LoweredSelect, lowered,

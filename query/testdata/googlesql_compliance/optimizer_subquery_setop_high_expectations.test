@@ -189,7 +189,8 @@ ARRAY<STRUCT<n INT64>>[unknown order:{1}, {2}]
 ==
 
 [mode=explain]
-[plan_contains=TopN (limit=3, offset=0)]
+[plan_contains=MergeAppend]
+[plan_contains=Limit: 3 offset 0]
 [plan_contains=SetOperation]
 [plan_not_contains=GlobalSort]
 [name=ordered_union_all_uses_merge_append_topn]
@@ -204,8 +205,10 @@ ARRAY<STRUCT<n INT64>>[{1}, {2}, {2}]
 ==
 
 [mode=explain]
-[plan_contains=Selection: (u.n >= 4)]
+[plan_contains=WHERE (opt_numbers.n >= 4)]
+[plan_contains=WHERE (opt_small.n >= 4)]
 [plan_contains=SetOperation]
+[plan_not_contains=Selection: (u.n >= 4)]
 [name=predicate_pushes_through_union_all]
 SELECT n FROM (
   SELECT n FROM opt_numbers

@@ -2702,7 +2702,17 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
             NodeOutputColumns(m, *k, /*allow_schema_name_fallback=*/true);
         auto rm = bo ? rd::RemapUnionExprToBranch(pred, *names, *bo, false)
                      : std::nullopt;
-        if (!rm || !rd::SafePlannerExpression(m, *rm)) {
+        bool safe = false;
+        if (rm) {
+          if (k->expr.operation == LO::kProjection &&
+              !k->expr.target_list.empty()) {
+            const auto rw = rd::RewriteThroughOutputs(*rm, k->expr.target_list);
+            safe = rw.has_value() && *rw && rd::SafePlannerExpression(m, *rw);
+          } else {
+            safe = rd::SafePlannerExpression(m, *rm);
+          }
+        }
+        if (!safe) {
           return false;
         }
         bpreds.push_back(std::move(*rm));
