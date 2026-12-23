@@ -8809,6 +8809,25 @@ uint64_t StatsHashValueV9(const Value& value, uint8_t collation,
   return StatsHash64V9(std::span<const uint8_t>(buf.data(), 4), seed);
 }
 
+uint64_t ComputeCs2KeyHashV9(std::span<const Value> key_vals,
+                             std::span<const uint8_t> key_colls,
+                             uint64_t seed) {
+  if (key_vals.empty()) {
+    return StatsHash64V9(std::span<const uint8_t>{}, seed);
+  }
+  const uint8_t c0 = key_colls.empty() ? uint8_t{0} : key_colls[0];
+  if (key_vals.size() == 1) {
+    return StatsHashValueV9(key_vals[0], c0, seed);
+  }
+  std::array<uint8_t, kMaxCs2KeyCols * 8> packed{};
+  const size_t n = std::min(key_vals.size(), kMaxCs2KeyCols);
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t ci = i < key_colls.size() ? key_colls[i] : uint8_t{0};
+    StoreLe64(packed.data() + (i * 8), StatsHashValueV9(key_vals[i], ci, seed));
+  }
+  return StatsHash64V9(std::span<const uint8_t>(packed.data(), n * 8), seed);
+}
+
 StatusOr<std::string> EncodeTlcsStats(const TlcsStatsBundle& bundle) {
   if (bundle.is_sampled) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -10046,6 +10065,241 @@ Status PopulatePhysicalIndexAndSynopsisStats(
   return Status::kSuccess;
 }
 
+constexpr size_t kMaxAutoCs2Entries = 4;
+constexpr size_t kTargetCs2SampleRows = 2048;
+constexpr size_t kTargetCs2PayloadBytes = size_t{192} << 10;
+constexpr size_t kCs2PerWorkerBudgetBytes = size_t{512} << 10;
+
+struct Cs2Spec {
+  std::vector<uint16_t> key_cols;
+  std::vector<uint8_t> key_colls;
+  std::vector<uint16_t> proj_cols;
+  std::vector<uint8_t> proj_is_vec;
+  std::vector<StatsColumnSpec> proj_specs;
+};
+
+struct Cs2Item {
+  uint64_t key_hash{0};
+  uint32_t weight{1};
+  uint32_t est_bytes{0};
+  std::vector<Value> values;
+  std::vector<uint8_t> trunc_bits;
+};
+
+struct Cs2Collector {
+  uint64_t threshold{std::numeric_limits<uint64_t>::max()};
+  uint64_t source_nn_rows{0};
+  size_t total_est_bytes{0};
+  std::vector<Cs2Item> items;
+
+  static uint32_t EstimateItemBytes(const std::vector<Value>& vals) noexcept {
+    size_t b = 16;  // key_hash + weight + header overhead.
+    for (const Value& v : vals) {
+      if (v.IsNull()) {
+        b += 2;
+      } else if (v.type == ValueType::kVarChar || v.type == ValueType::kBytes) {
+        b += 8 + v.value.varchar_value.size();
+      } else {
+        b += 20;
+      }
+    }
+    return static_cast<uint32_t>(std::min<size_t>(b, size_t{1} << 24));
+  }
+
+  void RecomputeBytes() noexcept {
+    total_est_bytes = 0;
+    for (const Cs2Item& it : items) {
+      total_est_bytes = SatAddSize(total_est_bytes, it.est_bytes);
+    }
+  }
+
+  void Compact(size_t max_rows, size_t max_bytes) {
+    if (items.size() <= max_rows && total_est_bytes <= max_bytes) {
+      return;
+    }
+    std::ranges::stable_sort(items, {}, &Cs2Item::key_hash);
+    size_t kept_rows = 0;
+    size_t kept_bytes = 0;
+    size_t lo = 0;
+    while (lo < items.size()) {
+      const uint64_t h = items[lo].key_hash;
+      size_t hi = lo + 1;
+      size_t run_bytes = items[lo].est_bytes;
+      while (hi < items.size() && items[hi].key_hash == h) {
+        run_bytes = SatAddSize(run_bytes, items[hi].est_bytes);
+        ++hi;
+      }
+      const size_t run_rows = hi - lo;
+      if (kept_rows + run_rows <= max_rows &&
+          SatAddSize(kept_bytes, run_bytes) <= max_bytes) {
+        kept_rows += run_rows;
+        kept_bytes += run_bytes;
+        lo = hi;
+        continue;
+      }
+      break;
+    }
+    if (lo == items.size()) {
+      RecomputeBytes();
+      return;
+    }
+    if (kept_rows > 0) {
+      threshold = std::min(threshold, items[lo].key_hash - 1U);
+      items.resize(kept_rows);
+      RecomputeBytes();
+      return;
+    }
+    // Single smallest key_hash run alone exceeds budget: deterministically
+    // subsample within that run and distribute total weight across survivors.
+    const uint64_t h_min = items[0].key_hash;
+    size_t hi = 1;
+    uint64_t total_w = items[0].weight;
+    while (hi < items.size() && items[hi].key_hash == h_min) {
+      total_w += items[hi].weight;
+      ++hi;
+    }
+    size_t keep = 0;
+    size_t acc_b = 0;
+    for (size_t i = 0; i < hi && keep < max_rows; ++i) {
+      if (SatAddSize(acc_b, items[i].est_bytes) > max_bytes) {
+        break;
+      }
+      acc_b += items[i].est_bytes;
+      ++keep;
+    }
+    if (keep == 0 ||
+        (total_w + keep - 1U) / keep > std::numeric_limits<uint32_t>::max()) {
+      if (h_min > 0) {
+        threshold = std::min(threshold, h_min - 1U);
+      }
+      items.clear();
+      total_est_bytes = 0;
+      return;
+    }
+    threshold = std::min(threshold, h_min);
+    const uint64_t base_w = total_w / keep;
+    const uint64_t rem = total_w % keep;
+    std::vector<Cs2Item> sub;
+    sub.reserve(keep);
+    size_t sub_bytes = 0;
+    for (size_t i = 0; i < keep; ++i) {
+      const size_t src_idx = (i * hi) / keep;
+      Cs2Item chosen = std::move(items[src_idx]);
+      chosen.weight = static_cast<uint32_t>(base_w + (i < rem ? 1U : 0U));
+      if (SatAddSize(sub_bytes, chosen.est_bytes) > max_bytes) {
+        break;
+      }
+      sub_bytes += chosen.est_bytes;
+      sub.push_back(std::move(chosen));
+    }
+    if (sub.empty()) {
+      if (h_min > 0) {
+        threshold = std::min(threshold, h_min - 1U);
+      }
+      items.clear();
+      total_est_bytes = 0;
+      return;
+    }
+    if (sub.size() < keep) {
+      const uint64_t k2 = sub.size();
+      if ((total_w + k2 - 1U) / k2 > std::numeric_limits<uint32_t>::max()) {
+        items.clear();
+        total_est_bytes = 0;
+        return;
+      }
+      const uint64_t bw2 = total_w / k2;
+      const uint64_t r2 = total_w % k2;
+      for (size_t i = 0; i < sub.size(); ++i) {
+        sub[i].weight = static_cast<uint32_t>(bw2 + (i < r2 ? 1U : 0U));
+      }
+    }
+    items = std::move(sub);
+    RecomputeBytes();
+  }
+
+  void AddRow(const Row& row, const Cs2Spec& spec) {
+    std::array<Value, kMaxCs2KeyCols> kv{};
+    const size_t k = spec.key_cols.size();
+    for (size_t i = 0; i < k; ++i) {
+      const Value& v = row[spec.key_cols[i]];
+      if (v.IsNull() ||
+          (v.type == ValueType::kDouble && std::isnan(v.value.double_value))) {
+        return;
+      }
+      kv[i] = v;
+    }
+    ++source_nn_rows;
+    const uint64_t h = ComputeCs2KeyHashV9(std::span<const Value>(kv.data(), k),
+                                           spec.key_colls, kCs2HashSeed);
+    if (h > threshold) {
+      return;
+    }
+    const size_t pcount = spec.proj_cols.size();
+    Cs2Item it;
+    it.key_hash = h;
+    it.weight = 1;
+    it.values.reserve(pcount);
+    for (size_t j = 0; j < pcount; ++j) {
+      const uint16_t pc = spec.proj_cols[j];
+      bool trunc = false;
+      Value cv = CompactSampleCell(row[pc], spec.proj_is_vec[j] != 0, &trunc);
+      if (!trunc && !cv.IsNull() &&
+          (!IsValidStatsValueV9(cv, spec.proj_specs[j], /*allow_nan=*/true) ||
+           !ValueWithinCellCap(cv, kMaxCs2CellBytes))) {
+        cv = Value{};
+        trunc = true;
+      }
+      if (trunc) {
+        if (it.trunc_bits.empty()) {
+          it.trunc_bits.assign((pcount + 7U) >> 3U, 0);
+        }
+        MarkMaskBit(&it.trunc_bits, j);
+      }
+      it.values.push_back(std::move(cv));
+    }
+    it.est_bytes = EstimateItemBytes(it.values);
+    total_est_bytes = SatAddSize(total_est_bytes, it.est_bytes);
+    items.push_back(std::move(it));
+    if (items.size() > kTargetCs2SampleRows * 2 ||
+        total_est_bytes > kTargetCs2PayloadBytes * 2) {
+      Compact(kTargetCs2SampleRows, kTargetCs2PayloadBytes);
+    }
+  }
+
+  void Merge(Cs2Collector&& other) {
+    source_nn_rows += other.source_nn_rows;
+    threshold = std::min(threshold, other.threshold);
+    std::erase_if(items,
+                  [&](const Cs2Item& it) { return it.key_hash > threshold; });
+    size_t add_cnt = 0;
+    for (const Cs2Item& it : other.items) {
+      if (it.key_hash <= threshold) {
+        ++add_cnt;
+      }
+    }
+    if (add_cnt > 0) {
+      std::vector<Cs2Item> merged;
+      merged.reserve(items.size() + add_cnt);
+      for (Cs2Item& it : items) {
+        merged.push_back(std::move(it));
+      }
+      for (Cs2Item& it : other.items) {
+        if (it.key_hash <= threshold) {
+          merged.push_back(std::move(it));
+        }
+      }
+      items = std::move(merged);
+    }
+    RecomputeBytes();
+    Compact(kTargetCs2SampleRows, kTargetCs2PayloadBytes);
+  }
+
+  [[nodiscard]] size_t MemoryBytes() const noexcept {
+    return SatAddSize(sizeof(*this) + (items.capacity() * sizeof(Cs2Item)),
+                      total_est_bytes);
+  }
+};
+
 struct CompositeLpSpec {
   std::vector<uint16_t> cols;
   std::vector<uint8_t> collations;
@@ -10709,6 +10963,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     std::vector<HllSketch> prefix_hlls;
     std::vector<CompactLpCounter> comp_lp;
     std::vector<CondLpCollector> cond_lp;
+    std::vector<Cs2Collector> cs2;
     std::vector<SampledRow> row_sample;
     size_t row_sample_mem_bytes{0};
     uint64_t row_sample_seen{0};
@@ -10732,6 +10987,9 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       }
       for (const CondLpCollector& cl : cond_lp) {
         total = SatAddSize(total, cl.MemoryBytes());
+      }
+      for (const Cs2Collector& cc : cs2) {
+        total = SatAddSize(total, cc.MemoryBytes());
       }
       for (const auto& vr : vector_reservoirs) {
         if (vr != nullptr) {
@@ -10937,6 +11195,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       morsels.size() >= 2 ? ParallelWorkerCount(morsels.size()) : 1;
   std::vector<CompositeLpSpec> comp_lp_specs;
   std::vector<CondLpSpec> cond_lp_specs;
+  std::vector<Cs2Spec> cs2_specs;
   const size_t comp_lp_width =
       std::min(lp_cm_width, kCompositeLpMaxSketchWidth);
   size_t per_w_lp_extra = 0;
@@ -11043,7 +11302,73 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
         ++added_for_k;
       }
     }
-    // Keep auto LpNorms strictly best-effort inside 1/2 of remaining grant.
+    // 3. Correlated key-hash samples (CS2) on indexed/FK join keys.
+    std::vector<uint16_t> shared_proj;
+    shared_proj.reserve(std::min(col_count, kMaxCs2ProjCols));
+    for (size_t c = 0; c < col_count && shared_proj.size() < kMaxCs2ProjCols;
+         ++c) {
+      if (!is_vector_col[c] && IsLpSketchType(schema.GetColumn(c).Type())) {
+        shared_proj.push_back(static_cast<uint16_t>(c));
+      }
+    }
+    auto try_add_cs2 = [&](std::vector<uint16_t> kcols) {
+      if (cs2_specs.size() >= kMaxAutoCs2Entries || kcols.empty() ||
+          kcols.size() > kMaxCs2KeyCols || shared_proj.empty()) {
+        return;
+      }
+      std::vector<uint16_t> sorted_k = kcols;
+      std::ranges::sort(sorted_k);
+      sorted_k.erase(std::ranges::unique(sorted_k).begin(), sorted_k.end());
+      if (sorted_k.size() != kcols.size()) {
+        return;
+      }
+      for (const Cs2Spec& prev : cs2_specs) {
+        std::vector<uint16_t> pk = prev.key_cols;
+        std::ranges::sort(pk);
+        if (pk == sorted_k) {
+          return;
+        }
+      }
+      std::vector<uint16_t> proj = shared_proj;
+      for (const uint16_t kc : sorted_k) {
+        if (!std::ranges::binary_search(proj, kc)) {
+          if (proj.size() >= kMaxCs2ProjCols) {
+            return;
+          }
+          proj.push_back(kc);
+          std::ranges::sort(proj);
+        }
+      }
+      Cs2Spec sp;
+      sp.key_cols = std::move(kcols);
+      sp.key_colls.reserve(sp.key_cols.size());
+      for (const uint16_t kc : sp.key_cols) {
+        sp.key_colls.push_back(
+            static_cast<uint8_t>(schema.GetColumn(kc).GetCollation()));
+      }
+      sp.proj_cols = std::move(proj);
+      sp.proj_is_vec.reserve(sp.proj_cols.size());
+      sp.proj_specs.reserve(sp.proj_cols.size());
+      for (const uint16_t pc : sp.proj_cols) {
+        const tinylamb::Column& col = schema.GetColumn(pc);
+        sp.proj_is_vec.push_back(is_vector_col[pc] ? uint8_t{1} : uint8_t{0});
+        sp.proj_specs.push_back(StatsColumnSpec{.type = col.Type(),
+                                                .collation = col.GetCollation(),
+                                                .is_unsigned = col.IsUnsigned(),
+                                                .is_json = false});
+      }
+      cs2_specs.push_back(std::move(sp));
+    };
+    for (const uint16_t kc : key_cands) {
+      try_add_cs2({kc});
+    }
+    for (const CompositeLpSpec& cs : comp_lp_specs) {
+      if (cs.cols.size() == 2) {
+        try_add_cs2(cs.cols);
+      }
+    }
+    // Keep auto LpNorms + CS2 strictly best-effort inside 1/2 of remaining
+    // grant.
     const size_t base_peak =
         SatMulSize(requested_workers,
                    est_worker_peak(sample_cap, allow_sketch, lp_cm_width));
@@ -11065,6 +11390,13 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
                                                kCondLpSketchWidth)));
       }
     }
+    size_t per_w_cs2 = SatMulSize(cs2_specs.size(), kCs2PerWorkerBudgetBytes);
+    if (SatMulSize(requested_workers,
+                   SatAddSize(SatAddSize(per_w_comp, per_w_cond), per_w_cs2)) >
+        extra_budget) {
+      cs2_specs.clear();
+      per_w_cs2 = 0;
+    }
     if (SatMulSize(requested_workers, SatAddSize(per_w_comp, per_w_cond)) >
         extra_budget) {
       cond_lp_specs.clear();
@@ -11074,7 +11406,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
         per_w_comp = 0;
       }
     }
-    per_w_lp_extra = SatAddSize(per_w_comp, per_w_cond);
+    per_w_lp_extra = SatAddSize(SatAddSize(per_w_comp, per_w_cond), per_w_cs2);
   }
   const size_t peak_per_worker = SatAddSize(
       est_worker_peak(sample_cap, allow_sketch, lp_cm_width), per_w_lp_extra);
@@ -11099,6 +11431,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       workers[w].cond_lp.emplace_back(kCondLpSketchWidth,
                                       cs.key_unique_no_double);
     }
+    workers[w].cs2.resize(cs2_specs.size());
     for (size_t i = 0; i < col_count; ++i) {
       const tinylamb::Column& col = schema.GetColumn(i);
       workers[w].collectors.emplace_back(
@@ -11198,6 +11531,9 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
           ws.cond_lp[ci].Add(row[cs.cond_col], cs.cond_coll,
                              cs.cond_is_unsigned, kh);
         }
+        for (size_t ci = 0; ci < cs2_specs.size(); ++ci) {
+          ws.cs2[ci].AddRow(row, cs2_specs[ci]);
+        }
         for (size_t i = 0; i < col_count; ++i) {
           if (collect_col[i] == 0) {
             continue;
@@ -11254,6 +11590,9 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     for (size_t ci = 0; ci < cond_lp_specs.size(); ++ci) {
       workers[0].cond_lp[ci].Merge(workers[w].cond_lp[ci],
                                    cond_lp_specs[ci].cond_coll);
+    }
+    for (size_t ci = 0; ci < cs2_specs.size(); ++ci) {
+      workers[0].cs2[ci].Merge(std::move(workers[w].cs2[ci]));
     }
     for (size_t i = 0; i < col_count; ++i) {
       if (collect_col[i] == 0) {
@@ -11569,7 +11908,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     extended_stats_ = BuildMultiColStatsEntries(
         schema, *stats_, row_sample_.get(), row_count_, block_sampled,
         options.ext_stats_defs);
-    if (!comp_lp_specs.empty() || !cond_lp_specs.empty()) {
+    if (!comp_lp_specs.empty() || !cond_lp_specs.empty() ||
+        !cs2_specs.empty()) {
       std::vector<ExtendedStatEntry> combined;
       if (extended_stats_ != nullptr) {
         combined = *extended_stats_;
@@ -11692,6 +12032,101 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
                                        .stat_name = {},
                                        .cols = {cs.key_col},
                                        .payload = std::move(payload)});
+        }
+      }
+      if (row_count_ > 0 && !cs2_specs.empty()) {
+        std::vector<StatsColumnSpec> all_specs;
+        all_specs.reserve(col_count);
+        for (size_t c = 0; c < col_count; ++c) {
+          const ColumnStats& cs = (*stats_)[c];
+          all_specs.push_back(StatsColumnSpec{.type = cs.Type(),
+                                              .collation = cs.CollationId(),
+                                              .is_unsigned = cs.IsUnsigned(),
+                                              .is_json = cs.IsJson()});
+        }
+        for (size_t ci = 0; ci < cs2_specs.size(); ++ci) {
+          const Cs2Spec& sp = cs2_specs[ci];
+          Cs2Collector& col = workers[0].cs2[ci];
+          if (col.source_nn_rows == 0) {
+            continue;
+          }
+          size_t budget = kTargetCs2PayloadBytes;
+          for (int attempt = 0; attempt < 5; ++attempt) {
+            col.Compact(kTargetCs2SampleRows, budget);
+            if (col.items.empty()) {
+              break;
+            }
+            const size_t pcount = sp.proj_cols.size();
+            const size_t nrows = col.items.size();
+            bool any_trunc = false;
+            for (const Cs2Item& it : col.items) {
+              if (!it.trunc_bits.empty()) {
+                any_trunc = true;
+                break;
+              }
+            }
+            Cs2CorrelatedSample payload;
+            payload.hash_seed = kCs2HashSeed;
+            payload.hash_algo = kCs2HashAlgoV1;
+            payload.key_cols = sp.key_cols;
+            payload.threshold_u64 = col.threshold;
+            payload.source_nn_rows = col.source_nn_rows;
+            payload.proj_cols = sp.proj_cols;
+            if (any_trunc) {
+              const uint64_t total_cells =
+                  static_cast<uint64_t>(nrows) * pcount;
+              payload.cell_trunc_mask.assign(
+                  static_cast<size_t>((total_cells + 7U) >> 3U), 0);
+            }
+            payload.rows.reserve(nrows);
+            for (size_t r = 0; r < nrows; ++r) {
+              const Cs2Item& it = col.items[r];
+              std::vector<Value> row_vals = it.values;
+              for (size_t j = 0; j < pcount; ++j) {
+                const bool was_trunc =
+                    !it.trunc_bits.empty() && IsMaskBitSet(it.trunc_bits, j);
+                const bool bad_json =
+                    !was_trunc && !row_vals[j].IsNull() &&
+                    !IsValidStatsValueV9(row_vals[j],
+                                         all_specs[sp.proj_cols[j]],
+                                         /*allow_nan=*/true);
+                if (was_trunc || bad_json) {
+                  if (bad_json) {
+                    row_vals[j] = Value{};
+                  }
+                  if (payload.cell_trunc_mask.empty()) {
+                    const uint64_t total_cells =
+                        static_cast<uint64_t>(nrows) * pcount;
+                    payload.cell_trunc_mask.assign(
+                        static_cast<size_t>((total_cells + 7U) >> 3U), 0);
+                  }
+                  MarkMaskBit(&payload.cell_trunc_mask,
+                              (static_cast<uint64_t>(r) * pcount) + j);
+                }
+              }
+              payload.rows.push_back(
+                  Cs2SampleRow{.key_hash = it.key_hash,
+                               .weight = it.weight,
+                               .values = std::move(row_vals)});
+            }
+            std::vector<uint16_t> entry_cols = sp.key_cols;
+            std::ranges::sort(entry_cols);
+            ExtendedStatEntry entry{.user_declared = false,
+                                    .is_sampled = false,
+                                    .stat_name = {},
+                                    .cols = std::move(entry_cols),
+                                    .payload = std::move(payload)};
+            auto enc = EncodeExtendedStatV9(entry, all_specs, U64(row_count_),
+                                            /*table_is_sampled=*/false);
+            if (enc.HasValue() && enc.Value().size() <= kMaxExtendedStatBytes) {
+              try_append(std::move(entry));
+              break;
+            }
+            if (col.items.size() <= 1 || budget < 1024) {
+              break;
+            }
+            budget = (budget * 3) / 4;
+          }
         }
       }
       extended_stats_ = combined.empty()

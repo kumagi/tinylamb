@@ -100,6 +100,8 @@ inline constexpr uint8_t kSynopsisValidMask = 0x0FU;
 // hashes (strictly decoupled from std::hash and Fnv1a64).
 inline constexpr uint64_t kMcvHashSeed = 0x544C4D4356303039ULL;
 inline constexpr uint64_t kMultiColTupleHashSeed = 0x544C4D5455503039ULL;
+inline constexpr uint64_t kCs2HashSeed = 0x544C435332303039ULL;
+inline constexpr uint8_t kCs2HashAlgoV1 = 1;
 inline constexpr std::array<uint64_t, 4> kBigramCmsSeed = {
     0x243F6A8885A308D3ULL,
     0x13198A2E03707344ULL,
@@ -118,6 +120,9 @@ inline constexpr std::array<uint64_t, 4> kBigramCmsSeed = {
 }
 [[nodiscard]] uint64_t StatsHashValueV9(const Value& value, uint8_t collation,
                                         uint64_t seed);
+[[nodiscard]] uint64_t ComputeCs2KeyHashV9(std::span<const Value> key_vals,
+                                           std::span<const uint8_t> key_colls,
+                                           uint64_t seed);
 
 struct ValueFrequency {
   Value value;

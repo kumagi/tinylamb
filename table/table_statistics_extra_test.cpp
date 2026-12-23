@@ -3908,4 +3908,165 @@ TEST(StatsV9CollectionTest, AutoConditionalAndCompositeLpNormsSoundness) {
   }
 }
 
+TEST(StatsV9CollectionTest,
+     AutoCs2CorrelatedSampleShrinkMergeSkewAndRoundTrip) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  ScopedEnvVar parallel_threads("TINYLAMB_MAX_THREADS", "4");
+  const std::string path = "auto_cs2_v9_" + RandomString(12);
+  // Canonical hash folds -0.0 and +0.0 identically.
+  const Value neg_zero(-0.0);
+  const Value pos_zero(0.0);
+  const uint8_t bin_coll = 0;
+  EXPECT_EQ(
+      ComputeCs2KeyHashV9(std::span<const Value>(&neg_zero, 1),
+                          std::span<const uint8_t>(&bin_coll, 1), kCs2HashSeed),
+      ComputeCs2KeyHashV9(std::span<const Value>(&pos_zero, 1),
+                          std::span<const uint8_t>(&bin_coll, 1),
+                          kCs2HashSeed));
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(
+          db->CreateTable(ctx,
+                          Schema("cs2_big", {Column("k", ValueType::kInt64),
+                                             Column("v", ValueType::kInt64)}))
+              .GetStatus());
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "cs2_big",
+          IndexSchema("idx_k", {0}, {}, IndexMode::kNonUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ctx, "cs2_big"));
+      for (int64_t i = 0; i < 5000; ++i) {
+        ASSERT_SUCCESS(
+            tb.Insert(ctx.txn_, Row({Value(i), Value(i % 7)})).GetStatus());
+      }
+
+      ASSERT_SUCCESS(
+          db->CreateTable(
+                ctx, Schema("cs2_wide", {Column("k", ValueType::kInt64),
+                                         Column("pad", ValueType::kVarChar)}))
+              .GetStatus());
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "cs2_wide",
+          IndexSchema("idx_wk", {0}, {}, IndexMode::kNonUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, tw, db->GetTable(ctx, "cs2_wide"));
+      const std::string pad(240, 'x');
+      for (int64_t i = 0; i < 1500; ++i) {
+        ASSERT_SUCCESS(
+            tw.Insert(ctx.txn_, Row({Value(i), Value(std::string(pad))}))
+                .GetStatus());
+      }
+
+      ASSERT_SUCCESS(
+          db->CreateTable(ctx,
+                          Schema("cs2_skew", {Column("k", ValueType::kInt64),
+                                              Column("v", ValueType::kInt64)}))
+              .GetStatus());
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "cs2_skew",
+          IndexSchema("idx_sk", {0}, {}, IndexMode::kNonUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, ts, db->GetTable(ctx, "cs2_skew"));
+      for (int64_t i = 0; i < 3000; ++i) {
+        ASSERT_SUCCESS(ts.Insert(ctx.txn_, Row({Value(int64_t{42}), Value(i)}))
+                           .GetStatus());
+      }
+
+      ASSERT_SUCCESS(
+          db->CreateTable(ctx,
+                          Schema("cs2_plain", {Column("k", ValueType::kInt64),
+                                               Column("v", ValueType::kInt64)}))
+              .GetStatus());
+      ASSIGN_OR_ASSERT_FAIL(Table, tp, db->GetTable(ctx, "cs2_plain"));
+      for (int64_t i = 0; i < 64; ++i) {
+        ASSERT_SUCCESS(
+            tp.Insert(ctx.txn_, Row({Value(i), Value(i)})).GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ctx = db->BeginContext();
+      for (const char* tn : {"cs2_big", "cs2_wide", "cs2_skew", "cs2_plain"}) {
+        ASSERT_SUCCESS(db->RefreshStatistics(ctx, tn));
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      auto find_cs2 =
+          [](const TableStatistics& st) -> const Cs2CorrelatedSample* {
+        if (st.ExtendedStats() == nullptr) {
+          return nullptr;
+        }
+        for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+          if (const auto* c = std::get_if<Cs2CorrelatedSample>(&e.payload)) {
+            EXPECT_FALSE(e.user_declared);
+            EXPECT_FALSE(e.is_sampled);
+            return c;
+          }
+        }
+        return nullptr;
+      };
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, sb,
+                            db->GetStatistics(ro, "cs2_big"));
+      const Cs2CorrelatedSample* cb = find_cs2(sb);
+      ASSERT_NE(cb, nullptr);
+      EXPECT_EQ(cb->hash_seed, kCs2HashSeed);
+      EXPECT_EQ(cb->hash_algo, kCs2HashAlgoV1);
+      EXPECT_EQ(cb->source_nn_rows, 5000U);
+      EXPECT_LE(cb->rows.size(), 2048U);
+      EXPECT_GT(cb->rows.size(), 0U);
+      EXPECT_LT(cb->threshold_u64, std::numeric_limits<uint64_t>::max());
+      for (const Cs2SampleRow& r : cb->rows) {
+        EXPECT_LE(r.key_hash, cb->threshold_u64);
+        EXPECT_EQ(r.weight, 1U);
+      }
+
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, sw,
+                            db->GetStatistics(ro, "cs2_wide"));
+      const Cs2CorrelatedSample* cw = find_cs2(sw);
+      ASSERT_NE(cw, nullptr);
+      EXPECT_LE(cw->rows.size(), 1000U);
+      EXPECT_LT(cw->threshold_u64, std::numeric_limits<uint64_t>::max());
+
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, ss,
+                            db->GetStatistics(ro, "cs2_skew"));
+      const Cs2CorrelatedSample* cs = find_cs2(ss);
+      ASSERT_NE(cs, nullptr);
+      EXPECT_LE(cs->rows.size(), 2048U);
+      uint64_t wsum = 0;
+      for (const Cs2SampleRow& r : cs->rows) {
+        wsum += r.weight;
+      }
+      EXPECT_EQ(wsum, 3000U);
+
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, sp,
+                            db->GetStatistics(ro, "cs2_plain"));
+      EXPECT_EQ(find_cs2(sp), nullptr);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, sb,
+                            db->GetStatistics(ro, "cs2_big"));
+      ASSERT_NE(sb.ExtendedStats(), nullptr);
+      bool found = false;
+      for (const ExtendedStatEntry& e : *sb.ExtendedStats()) {
+        if (std::holds_alternative<Cs2CorrelatedSample>(e.payload)) {
+          found = true;
+        }
+      }
+      EXPECT_TRUE(found);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    db->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb
