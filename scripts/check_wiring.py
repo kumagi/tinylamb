@@ -409,17 +409,6 @@ GOVERNED_HEADERS: tuple[HeaderSpec, ...] = (
         require_write_fields=frozenset({"PipelineGraph::partition_chains"}),
         require_owner_type_in_file=True,
     ),
-    HeaderSpec(
-        path="executor/detail/expression_eval.hpp",
-        owner_files=(
-            "executor/detail/expression_eval.hpp",
-            "executor/detail/aggregate_accumulator.cpp",
-        ),
-        only_types=frozenset({"AggregateAccumulator"}),
-        check_free_funcs=False,
-        field_structs=frozenset(),
-        only_symbols=frozenset({"AggregateAccumulator::MergeScaled"}),
-    ),
     # --- Phase 1 governed headers (promoted to always-on in G1 wiring sync) ---
     HeaderSpec(
         path="expression/op_traits.hpp",
@@ -588,8 +577,6 @@ DEFAULT_ALLOWLIST: dict[tuple[str, str, str], AllowEntry] = {
     ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::dbl_min", "write_only"): AllowEntry(3, "wire", "3-J C5 DOUBLE min/max summary"),
     ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::has_dbl_min_max", "write_only"): AllowEntry(3, "wire", "3-J C5 DOUBLE min/max summary"),
     ("table/pax_chunk/pax_chunk.hpp", "PaxSubRegionSummary::has_exact_int_sum", "write_only"): AllowEntry(3, "wire", "3-J C5 exact INT sum summary"),
-    ("table/pax_chunk/pax_chunk.hpp", "GetPaxNativeSchemeHistogram", "zero_caller"): AllowEntry(3, "delete", "3-J PAX cleanup (wire or rename *ForTest)"),
-    ("table/pax_chunk/pax_chunk.hpp", "ResetPaxNativeSchemeHistogram", "zero_caller"): AllowEntry(3, "delete", "3-J PAX cleanup (wire or rename *ForTest)"),
     # --- table/tlcs_file.hpp ---
     ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::all_null", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary (unmasked by require_owner_type_in_file)"),
     ("table/tlcs_file.hpp", "TlcsFile::BlockColumnSummary::allow_int_sum", "write_only"): AllowEntry(3, "wire", "3-J C5 TLCS block summary"),
