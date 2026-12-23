@@ -5943,5 +5943,95 @@ TEST(PipelineP3aTest, FastLanesPackedScanFilterAlignedUnalignedTailAndSqlE2E) {
   EXPECT_EQ(sql_rows[0][1], Value(expected_sum));
 }
 
+TEST(PipelineP3aTest, SelfJoinCompactTlcsFiresDirectDictCodeCompare) {
+  const std::string db_name = "c7_self_join_direct_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit cleanup([&]() {
+    if (db != nullptr) db->DeleteAll();
+  });
+  auto exec_sql = [&](TransactionContext& tx,
+                      const std::string& sql) -> StatusOr<std::vector<Row>> {
+    ASSIGN_OR_RETURN(QueryResult, res, SqlEngine(*db).Execute(tx, sql));
+    std::vector<Row> out = res.Collect();
+    RETURN_IF_FAIL(res.GetStatus());
+    return out;
+  };
+  auto join_plan = [](const std::vector<Row>& rows) {
+    std::string plan;
+    for (const Row& r : rows) {
+      if (r.Count() > 0 && r[0].type == ValueType::kVarChar) {
+        plan += r[0].value.varchar_value;
+        plan += "\n";
+      }
+    }
+    return plan;
+  };
+
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSERT_SUCCESS(exec_sql(tx, "CREATE TABLE sj_dict(code STRING, v INT64);")
+                       .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(tx, "sj_dict"));
+    for (int i = 0; i < 180; ++i) {
+      Value code =
+          (i % 17 == 0) ? Value() : Value("grp_" + std::to_string(i % 12));
+      ASSERT_SUCCESS(
+          tbl.Insert(tx.txn_, Row({std::move(code), Value(int64_t{i + 1})}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  const std::string q_inner =
+      "SELECT a.code, COUNT(*), SUM(a.v + b.v) "
+      "FROM sj_dict a JOIN sj_dict b ON a.code = b.code "
+      "GROUP BY a.code ORDER BY a.code;";
+  const std::string q_left =
+      "SELECT a.code, COUNT(*), SUM(COALESCE(b.v, 0)) "
+      "FROM sj_dict a LEFT JOIN sj_dict b ON a.code = b.code "
+      "GROUP BY a.code ORDER BY a.code;";
+
+  std::vector<Row> heap_inner;
+  std::vector<Row> heap_left;
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r1, exec_sql(tx, q_inner));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, r2, exec_sql(tx, q_left));
+    heap_inner = std::move(r1);
+    heap_left = std::move(r2);
+    ASSERT_SUCCESS(tx.Abort());
+  }
+  {
+    TransactionContext c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "sj_dict"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+  db.reset();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(db_name));
+  db = std::move(reopened);
+
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, tlcs_inner, exec_sql(tx, q_inner));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, tlcs_left, exec_sql(tx, q_left));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, exp_inner,
+                          exec_sql(tx, "EXPLAIN ANALYZE " + q_inner));
+    ASSIGN_OR_ASSERT_FAIL(std::vector<Row>, exp_left,
+                          exec_sql(tx, "EXPLAIN ANALYZE " + q_left));
+    ASSERT_SUCCESS(tx.Abort());
+
+    EXPECT_EQ(tlcs_inner, heap_inner);
+    EXPECT_EQ(tlcs_left, heap_left);
+    const std::string plan_inner = join_plan(exp_inner);
+    const std::string plan_left = join_plan(exp_left);
+    EXPECT_NE(plan_inner.find("dict_join_direct="), std::string::npos)
+        << plan_inner;
+    EXPECT_NE(plan_left.find("dict_join_direct="), std::string::npos)
+        << plan_left;
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

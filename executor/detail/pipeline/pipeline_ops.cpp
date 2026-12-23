@@ -2625,7 +2625,10 @@ void ParallelTableScanSource::PrepareLSTableStore(Transaction& txn) {
     const size_t ncols = table_->GetSchema().ColumnCount();
     lstable_dict_ids_.resize(ncols);
     for (size_t c = 0; c < ncols; ++c) {
-      lstable_dict_ids_[c] = NextTileDictId();
+      const uint64_t stored_id = c < lstable_store_->dictionaries.size()
+                                     ? lstable_store_->dictionaries[c].dict_id
+                                     : 0;
+      lstable_dict_ids_[c] = stored_id != 0 ? stored_id : NextTileDictId();
     }
   }
   rejected_by_membership_ = RejectedByIntegerMembership(txn);
@@ -4243,7 +4246,9 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
           cb.dict->StringEntryCount() > 0 &&
           cb.dict->StringEntryCount() <= 254 && lstable_store_ != nullptr) {
         const uint64_t dict_id =
-            tc < lstable_dict_ids_.size() ? lstable_dict_ids_[tc] : 0;
+            cb.dict->dict_id != 0
+                ? cb.dict->dict_id
+                : (tc < lstable_dict_ids_.size() ? lstable_dict_ids_[tc] : 0);
         const uint64_t dict_gen =
             std::max<uint64_t>(1, lstable_snapshot_.generation);
         const BufferPin pin = BufferPin::Wrap(lstable_store_);
