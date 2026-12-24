@@ -5324,5 +5324,79 @@ TEST(PipelineP3bTest,
   }
 }
 
+TEST(PipelineP3bTest, BuildLeftInt64MarkSemiAntiVectorizedProbeWithDupAndNull) {
+  const Schema l_sc(
+      "l", {Column("k", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  const Schema r_sc("r", {Column("k", ValueType::kInt64)});
+  const auto run_join = [&](JoinKind kind, std::vector<Row>* rows) {
+    rows->clear();
+    OocHashJoinSpec spec;
+    spec.left_schema = l_sc;
+    spec.right_schema = r_sc;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.kind = kind;
+    spec.build_left = true;
+    spec.mark_null_aware = false;
+    auto jc = std::make_shared<OocHashJoinContext>(std::move(spec));
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    OocHashBuildSink build(jc, "BuildLeftTest");
+    ASSERT_SUCCESS(build.Init(&ctx, 1));
+    DataChunk left(l_sc, 5);
+    left.Append(Row({Value(int64_t{1}), Value(int64_t{10})}));
+    left.Append(Row({Value(int64_t{1}), Value(int64_t{11})}));
+    left.Append(Row({Value(int64_t{1000000}), Value(int64_t{20})}));
+    left.Append(Row({Value{}, Value(int64_t{30})}));
+    ASSERT_SUCCESS(TestConsumeChunk(build, &ctx, 0, left));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, dummy,
+                          build.Finalize(&ctx));
+    (void)dummy;
+
+    DataChunk right(r_sc, 4);
+    right.Append(Row({Value(int64_t{1})}));
+    right.Append(Row({Value(int64_t{99})}));
+    right.Append(Row({Value{}}));
+    auto probe_src = MakeTestTileSource(
+        std::vector<DataChunk>{std::move(right)}, "RightProbe");
+    OocAdaptiveHashProbeSource probe(jc, probe_src, {}, "ProbeTest");
+    ASSERT_SUCCESS(probe.Open(&ctx));
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(probe, &ctx, &out, 64));
+      if (!more) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        rows->push_back(out.RowAt(r));
+      }
+    }
+    EXPECT_GT(jc->probe_stats.jit_probe_batches, 0U);
+    EXPECT_EQ(jc->probe_stats.actual_probe_rows, 3U);
+  };
+
+  std::vector<Row> mark_rows;
+  run_join(JoinKind::kMark, &mark_rows);
+  ASSERT_EQ(mark_rows.size(), 4U);
+  std::vector<std::pair<int64_t, int64_t>> marks;
+  for (const Row& r : mark_rows) {
+    marks.emplace_back(r[1].AsInt64(), r[2].AsInt64());
+  }
+  std::ranges::sort(marks);
+  EXPECT_EQ(marks, (std::vector<std::pair<int64_t, int64_t>>{
+                       {10, 1}, {11, 1}, {20, 0}, {30, 0}}));
+
+  std::vector<Row> semi_rows;
+  run_join(JoinKind::kSemi, &semi_rows);
+  std::vector<int64_t> semi_vals;
+  for (const Row& r : semi_rows) semi_vals.push_back(r[1].AsInt64());
+  std::ranges::sort(semi_vals);
+  EXPECT_EQ(semi_vals, (std::vector<int64_t>{10, 11}));
+
+  std::vector<Row> anti_rows;
+  run_join(JoinKind::kAnti, &anti_rows);
+  std::vector<int64_t> anti_vals;
+  for (const Row& r : anti_rows) anti_vals.push_back(r[1].AsInt64());
+  std::ranges::sort(anti_vals);
+  EXPECT_EQ(anti_vals, (std::vector<int64_t>{20, 30}));
+}
+
 }  // namespace
 }  // namespace tinylamb
