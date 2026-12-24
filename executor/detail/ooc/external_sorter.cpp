@@ -1528,6 +1528,16 @@ bool ExternalSorter::ShouldSkipTopKTileRow(
             return sl.View();
           };
           const std::string_view rhs_sv = rhs_ptr->RawBytesView();
+          if (cache_entry == nullptr || fence_version == 0) {
+            int cmp = slice_view(lhs_code).compare(rhs_sv);
+            if (!order.Ascending()) {
+              cmp = -cmp;
+            }
+            if (cmp != 0) {
+              return cmp > 0;
+            }
+            continue;
+          }
           // Ordered dict guarantees dict[0] <= dict[1] <= ... <= dict[dsz - 1]
           // in bytewise order (no compliance enum ranks).
           uint32_t lo = 0;
