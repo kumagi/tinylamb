@@ -7579,6 +7579,126 @@ TEST_F(ImplementationRulesTest, OrderDfsaRespectsCollationAndNullOrderSafety) {
     ASSERT_EQ(nn_res.size(), 1U);
     EXPECT_EQ(nn_res[0].plan.get(), bin_sorted_a.get());
   }
+
+  // 3. ProjectionPlan duplicate/shadowed output columns must NOT falsely
+  //    deduce sortedness via OrderDfsa.
+  {
+    const Schema ps(
+        "p", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+              Column("c", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Plan leaf_p = std::make_shared<ValuesPlan>(ps, std::vector<Row>{});
+    const Plan sorted_p_a = std::make_shared<SortPlan>(
+        leaf_p, std::vector<SortKey>{
+                    SortKey{.expression = ColumnValueExp(ColumnName("p", "a")),
+                            .ascending = true,
+                            .nulls_first = true}});
+
+    // (a) Shadowed duplicate alias: `SELECT b AS a, a AS a, c FROM p` where
+    //     `p.a` is sorted, `p.b` is unsorted, and `p.a = p.c` in EC.
+    //     `ORDER BY c` (and `ORDER BY a`) must NOT elide Sort!
+    {
+      Memo mp;
+      mp.SetTableSchemas({{"p", ps}});
+      const GroupId gp = mp.Build({"p"}, {{MakeEq("p", "a", "p", "c"), {"p"}}});
+      mp.EnsureLogicalProperties(gp);
+      const Plan dup_proj = std::make_shared<ProjectionPlan>(
+          sorted_p_a,
+          std::vector<NamedExpression>{
+              NamedExpression("a", ColumnValueExp(ColumnName("p", "b"))),
+              NamedExpression("a", ColumnValueExp(ColumnName("p", "a"))),
+              NamedExpression("c", ColumnValueExp(ColumnName("p", "c")))});
+      LogicalExpression sort_c{.operation = LogicalOperator::kSort,
+                               .children = {gp},
+                               .target_list = {NamedExpression(
+                                   "c", ColumnValueExp(ColumnName("", "c")))},
+                               .sort_ascending = {true},
+                               .sort_nulls_first = {true}};
+      const auto dup_c = FindRule("sort").Apply(
+          mp, gp, sort_c,
+          {BestPlan{.plan = dup_proj, .estimated_rows = 100.0, .group = gp}},
+          {}, rctx);
+      ASSERT_EQ(dup_c.size(), 1U);
+      EXPECT_EQ(dup_c[0].plan->NodeKind(), PlanKind::kSort);
+
+      LogicalExpression sort_a = sort_c;
+      sort_a.target_list = {
+          NamedExpression("a", ColumnValueExp(ColumnName("", "a")))};
+      const auto dup_a = FindRule("sort").Apply(
+          mp, gp, sort_a,
+          {BestPlan{.plan = dup_proj, .estimated_rows = 100.0, .group = gp}},
+          {}, rctx);
+      ASSERT_EQ(dup_a.size(), 1U);
+      EXPECT_EQ(dup_a[0].plan->NodeKind(), PlanKind::kSort);
+
+      // Positive control: unambiguous `SELECT a, c FROM p` DOES elide Sort!
+      const Plan clean_proj = std::make_shared<ProjectionPlan>(
+          sorted_p_a,
+          std::vector<NamedExpression>{
+              NamedExpression("a", ColumnValueExp(ColumnName("p", "a"))),
+              NamedExpression("c", ColumnValueExp(ColumnName("p", "c")))});
+      const auto clean_c = FindRule("sort").Apply(
+          mp, gp, sort_c,
+          {BestPlan{.plan = clean_proj, .estimated_rows = 100.0, .group = gp}},
+          {}, rctx);
+      ASSERT_EQ(clean_c.size(), 1U);
+      EXPECT_EQ(clean_c[0].plan.get(), clean_proj.get());
+    }
+
+    // (b) Rename shadowing a distinct base column: `SELECT a AS b, c FROM p`
+    //     where `p.a` is sorted and `p.b = p.c` (EC on base `p.b`).
+    //     `ORDER BY c` must NOT inherit `p.b = p.c` onto renamed `a AS b`.
+    {
+      Memo mr;
+      mr.SetTableSchemas({{"p", ps}});
+      const GroupId gr = mr.Build({"p"}, {{MakeEq("p", "b", "p", "c"), {"p"}}});
+      mr.EnsureLogicalProperties(gr);
+      const Plan rename_proj = std::make_shared<ProjectionPlan>(
+          sorted_p_a,
+          std::vector<NamedExpression>{
+              NamedExpression("b", ColumnValueExp(ColumnName("p", "a"))),
+              NamedExpression("c", ColumnValueExp(ColumnName("p", "c")))});
+      LogicalExpression sort_c{.operation = LogicalOperator::kSort,
+                               .children = {gr},
+                               .target_list = {NamedExpression(
+                                   "c", ColumnValueExp(ColumnName("", "c")))},
+                               .sort_ascending = {true},
+                               .sort_nulls_first = {true}};
+      const auto ren_c = FindRule("sort").Apply(
+          mr, gr, sort_c,
+          {BestPlan{.plan = rename_proj, .estimated_rows = 100.0, .group = gr}},
+          {}, rctx);
+      ASSERT_EQ(ren_c.size(), 1U);
+      EXPECT_EQ(ren_c[0].plan->NodeKind(), PlanKind::kSort);
+    }
+
+    // (c) Constant shadowing: `SELECT v AS c FROM p WHERE c = 5` where `p.v`
+    //     is NOT constant. `ORDER BY c` must NOT elide Sort.
+    {
+      Memo mc;
+      mc.SetTableSchemas({{"p", ps}});
+      const Expression c_eq_5 = BinaryExpressionExp(
+          ColumnValueExp(ColumnName("p", "c")), BinaryOperation::kEquals,
+          ConstantValueExp(Value(int64_t{5})));
+      const GroupId gc = mc.Build({"p"}, {{c_eq_5, {"p"}}});
+      mc.EnsureLogicalProperties(gc);
+      const Plan shadow_const = std::make_shared<ProjectionPlan>(
+          leaf_p, std::vector<NamedExpression>{NamedExpression(
+                      "c", ColumnValueExp(ColumnName("p", "v")))});
+      LogicalExpression sort_c{.operation = LogicalOperator::kSort,
+                               .children = {gc},
+                               .target_list = {NamedExpression(
+                                   "c", ColumnValueExp(ColumnName("", "c")))},
+                               .sort_ascending = {true},
+                               .sort_nulls_first = {true}};
+      const auto sh_c = FindRule("sort").Apply(
+          mc, gc, sort_c,
+          {BestPlan{
+              .plan = shadow_const, .estimated_rows = 100.0, .group = gc}},
+          {}, rctx);
+      ASSERT_EQ(sh_c.size(), 1U);
+      EXPECT_EQ(sh_c[0].plan->NodeKind(), PlanKind::kSort);
+    }
+  }
 }
 
 }  // namespace
