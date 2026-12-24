@@ -122,11 +122,17 @@ bool IsScalarQ(const QueryExpression& q) {
   return !q.Exists() && !q.Negated() && !q.Test() && !q.ArrayResult() &&
          q.Query();
 }
-bool IsPlainAggSub(const Stmt& s, bool allow_multi = false) {
+bool IsPlainAggSub(const Stmt& s, bool allow_multi = false,
+                   bool allow_limit = false) {
+  const bool group_lim_ok =
+      allow_limit ? (s.GroupBy().empty() && !s.Having() && !s.Qualify() &&
+                     s.Offset() == 0 && !s.WithTies() &&
+                     (!s.HasLimit() || s.Limit() > 0))
+                  : NoGroupOrLimit(s);
   return (allow_multi ? !s.Sources().empty() : s.Sources().size() == 1) &&
          s.WithQueries().empty() && !IsSetOp(s) && !s.Distinct() &&
-         !s.HasDistinctOn() && NoGroupOrLimit(s) &&
-         s.SelectList().size() == 1 && s.WhereClause();
+         !s.HasDistinctOn() && group_lim_ok && s.SelectList().size() == 1 &&
+         s.WhereClause();
 }
 const BinaryExpression* MatchColEq(const Expr& e) {
   if (!IsBin(e)) {
@@ -1065,8 +1071,9 @@ bool LiftCollections(Stmt* st, const StrSet& ctes, Txn& ctx, size_t* seq,
     if (!q.ArrayResult() || !q.Query()) return expr;
     const auto& sub = *q.Query();
     vector<Rel> inner;
-    if (!IsPlainAggSub(sub) || !SimpleSingleSrc(sub) ||
-        !ResolveSources(sub, &ctes, ctx, &inner) || sub.Sources()[0].query)
+    if (!IsPlainAggSub(sub, /*allow_multi=*/false, /*allow_limit=*/true) ||
+        !SimpleSingleSrc(sub) || !ResolveSources(sub, &ctes, ctx, &inner) ||
+        sub.Sources()[0].query)
       return expr;
     // Computing a group no outer row needs must not introduce errors or
     // volatile evaluation. Only lift total, locally resolved arguments.
@@ -1113,6 +1120,9 @@ bool LiftCollections(Stmt* st, const StrSet& ctes, Txn& ctx, size_t* seq,
     auto agg = std::make_shared<AggregateExpression>(
         AT::kArrayAgg, inner[0].ColExpr(elem->second.slot), false);
     agg->SetInnerOrderBy(std::move(order));
+    if (sub.HasLimit()) {
+      agg->SetInnerLimit(sub.Limit());
+    }
     agg->SetArrayElementSqlType(element_type);
     const auto payload = src.alias + "_elements";
     projected.emplace_back(payload, agg);

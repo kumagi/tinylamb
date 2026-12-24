@@ -9643,4 +9643,195 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest, S8QuantifiedAggSubqueryAndArrayLimit) {
+  TransactionContext rw = database_->BeginContext();
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE s8_d (id INT64, v INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE s8_u (d INT64, x INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE s8_empty (id INT64);");
+  (void)RunSql(engine_.get(), &rw,
+               "CREATE TABLE s8_flt (id INT64, f FLOAT64);");
+  (void)RunSql(engine_.get(), &rw,
+               "INSERT INTO s8_d VALUES (1, 10), (2, 20), (3, 30), (4, NULL);");
+  (void)RunSql(engine_.get(), &rw,
+               "INSERT INTO s8_u VALUES (1, 5), (1, 15), (2, 25), (2, 5), "
+               "(3, 1);");
+  (void)RunSql(
+      engine_.get(), &rw,
+      "INSERT INTO s8_flt VALUES (1, 1.0), (2, CAST('NaN' AS FLOAT64)), "
+      "(3, 2.0), (4, NULL);");
+  ASSERT_EQ(rw.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginContext();
+  auto explain_text = [&](const std::string& sql) {
+    const auto rows = RunSql(engine_.get(), &ro, sql);
+    std::string out;
+    for (const Row& r : rows) {
+      if (r.Size() > 0 && !r[0].IsNull()) {
+        out += r[0].AsString();
+        out.push_back('\n');
+      }
+    }
+    return out;
+  };
+  // = ANY / <> ALL / > ANY / > ALL.
+  const auto eq_any = RunSql(
+      engine_.get(), &ro,
+      "SELECT id FROM s8_d WHERE id = ANY (SELECT d FROM s8_u) ORDER BY id;");
+  const auto ne_all = RunSql(
+      engine_.get(), &ro,
+      "SELECT id FROM s8_d WHERE id <> ALL (SELECT d FROM s8_u) ORDER BY id;");
+  const auto gt_any = RunSql(
+      engine_.get(), &ro,
+      "SELECT id FROM s8_d WHERE v > ANY (SELECT x FROM s8_u WHERE d = 1) "
+      "ORDER BY id;");
+  const auto gt_all = RunSql(
+      engine_.get(), &ro,
+      "SELECT id FROM s8_d WHERE v > ALL (SELECT x FROM s8_u WHERE d = 1) "
+      "ORDER BY id;");
+  // IEEE 754 NaN, NULL, and empty-set semantics for ordered op ALL (B1).
+  const auto nan_gt_all =
+      RunSql(engine_.get(), &ro,
+             "SELECT id FROM s8_flt WHERE f > ALL (SELECT f2.f FROM s8_flt f2 "
+             "WHERE f2.id = 1) ORDER BY id;");
+  const auto one_gt_all_nan =
+      RunSql(engine_.get(), &ro,
+             "SELECT id FROM s8_flt WHERE f > ALL (SELECT f2.f FROM s8_flt f2 "
+             "WHERE f2.id = 2) ORDER BY id;");
+  const auto null_gt_all_empty = RunSql(
+      engine_.get(), &ro,
+      "SELECT id FROM s8_d WHERE v > ALL (SELECT x FROM s8_u WHERE d = 999) "
+      "ORDER BY id;");
+  const auto one_gt_all_null =
+      RunSql(engine_.get(), &ro,
+             "SELECT id FROM s8_d WHERE 1 > ALL (SELECT f FROM s8_flt "
+             "WHERE id IN (3, 4)) ORDER BY id;");
+  const auto ten_gt_all_null =
+      RunSql(engine_.get(), &ro,
+             "SELECT id FROM s8_d WHERE 10 > ALL (SELECT f FROM s8_flt "
+             "WHERE id IN (3, 4)) ORDER BY id;");
+  const auto corr_gt_all =
+      RunSql(engine_.get(), &ro,
+             "SELECT d.id FROM s8_d d WHERE d.v > ALL (SELECT u.x FROM s8_u u "
+             "WHERE u.d = d.id) ORDER BY d.id;");
+  // Scalar subquery in aggregating SELECT list (must NOT fall back).
+  const std::string agg_subq_sql =
+      "SELECT d.id, COUNT(*) AS cnt, "
+      "(SELECT MAX(u.x) FROM s8_u u WHERE u.d = d.id) AS mx "
+      "FROM s8_d d WHERE d.id <= 3 GROUP BY d.id ORDER BY d.id;";
+  const std::string agg_subq_explain = explain_text("EXPLAIN " + agg_subq_sql);
+  EXPECT_EQ(agg_subq_explain.find("SCALAR_SUBQUERY("), std::string::npos)
+      << agg_subq_explain;
+  EXPECT_EQ(agg_subq_explain.find("__tinylamb_grp_"), std::string::npos)
+      << agg_subq_explain;
+  const auto agg_subq = RunSql(engine_.get(), &ro, agg_subq_sql);
+  const auto agg_expr_subq =
+      RunSql(engine_.get(), &ro,
+             "SELECT d.id, COUNT(*) + COALESCE((SELECT MAX(u.x) FROM s8_u u "
+             "WHERE u.d = d.id), 0) AS total "
+             "FROM s8_d d WHERE d.id <= 4 GROUP BY d.id HAVING COUNT(*) >= 1 "
+             "ORDER BY total DESC, d.id;");
+  const auto agg_ord_mx = RunSql(
+      engine_.get(), &ro,
+      "SELECT d.id, (SELECT MAX(u.x) FROM s8_u u WHERE u.d = d.id) AS mx "
+      "FROM s8_d d WHERE d.id <= 3 GROUP BY d.id ORDER BY mx DESC, d.id;");
+  const auto agg_empty_global =
+      RunSql(engine_.get(), &ro,
+             "SELECT COUNT(*), (SELECT MAX(u.x) FROM s8_u u) FROM s8_empty;");
+  const auto agg_alias_outer = RunSql(
+      engine_.get(), &ro,
+      "SELECT a.id, (SELECT MAX(u.x) FROM s8_u u WHERE u.d = a.id) AS mx "
+      "FROM s8_d a WHERE a.id <= 2 GROUP BY a.id ORDER BY a.id;");
+  // Ungrouped column and subquery-inside-aggregate must still reject/fall back.
+  EXPECT_FALSE(engine_
+                   ->Prepare(ro,
+                             "SELECT d.id, d.v, COUNT(*), "
+                             "(SELECT MAX(u.x) FROM s8_u u WHERE u.d = d.id) "
+                             "FROM s8_d d GROUP BY d.id;")
+                   .HasValue());
+  const std::string sum_subq_explain = explain_text(
+      "EXPLAIN SELECT d.id, "
+      "SUM((SELECT MAX(u.x) FROM s8_u u WHERE u.d = d.id)) "
+      "FROM s8_d d WHERE d.id <= 2 GROUP BY d.id ORDER BY d.id;");
+  EXPECT_NE(sum_subq_explain.find("call=%"), std::string::npos)
+      << sum_subq_explain;
+  // ARRAY(SELECT ... ORDER BY ... LIMIT n) lifted to ARRAY_AGG w/ inner limit.
+  const std::string arr_lim_sql =
+      "SELECT d.id, ARRAY(SELECT u.x FROM s8_u u "
+      "WHERE u.d = d.id ORDER BY u.x DESC LIMIT 1) AS arr "
+      "FROM s8_d d WHERE d.id <= 4 ORDER BY d.id;";
+  const std::string arr_lim_explain = explain_text("EXPLAIN " + arr_lim_sql);
+  EXPECT_NE(arr_lim_explain.find("__collection_"), std::string::npos)
+      << arr_lim_explain;
+  const auto arr_lim = RunSql(engine_.get(), &ro, arr_lim_sql);
+  const auto arr_nulls_first =
+      RunSql(engine_.get(), &ro,
+             "SELECT d.id, ARRAY(SELECT f.f FROM s8_flt f WHERE f.id >= d.id "
+             "ORDER BY f.f ASC NULLS FIRST LIMIT 1) AS arr "
+             "FROM s8_d d WHERE d.id IN (3, 4) ORDER BY d.id;");
+  const auto arr_nulls_last =
+      RunSql(engine_.get(), &ro,
+             "SELECT d.id, ARRAY(SELECT f.f FROM s8_flt f WHERE f.id >= d.id "
+             "ORDER BY f.f ASC NULLS LAST LIMIT 1) AS arr "
+             "FROM s8_d d WHERE d.id IN (3, 4) ORDER BY d.id;");
+
+  EXPECT_EQ(eq_any, (std::vector<Row>{Row({Value(int64_t{1})}),
+                                      Row({Value(int64_t{2})}),
+                                      Row({Value(int64_t{3})})}));
+  EXPECT_EQ(ne_all, (std::vector<Row>{Row({Value(int64_t{4})})}));
+  EXPECT_EQ(gt_any, (std::vector<Row>{Row({Value(int64_t{1})}),
+                                      Row({Value(int64_t{2})}),
+                                      Row({Value(int64_t{3})})}));
+  EXPECT_EQ(gt_all, (std::vector<Row>{Row({Value(int64_t{2})}),
+                                      Row({Value(int64_t{3})})}));
+  EXPECT_EQ(nan_gt_all, (std::vector<Row>{Row({Value(int64_t{3})})}));
+  EXPECT_TRUE(one_gt_all_nan.empty());
+  EXPECT_EQ(
+      null_gt_all_empty,
+      (std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})}),
+                        Row({Value(int64_t{3})}), Row({Value(int64_t{4})})}));
+  EXPECT_TRUE(one_gt_all_null.empty());
+  EXPECT_TRUE(ten_gt_all_null.empty());
+  EXPECT_EQ(corr_gt_all, (std::vector<Row>{Row({Value(int64_t{3})}),
+                                           Row({Value(int64_t{4})})}));
+  EXPECT_EQ(agg_subq,
+            (std::vector<Row>{
+                Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{15})}),
+                Row({Value(int64_t{2}), Value(int64_t{1}), Value(int64_t{25})}),
+                Row({Value(int64_t{3}), Value(int64_t{1}), Value(int64_t{1})}),
+            }));
+  EXPECT_EQ(agg_expr_subq,
+            (std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{26})}),
+                              Row({Value(int64_t{1}), Value(int64_t{16})}),
+                              Row({Value(int64_t{3}), Value(int64_t{2})}),
+                              Row({Value(int64_t{4}), Value(int64_t{1})})}));
+  EXPECT_EQ(agg_ord_mx,
+            (std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{25})}),
+                              Row({Value(int64_t{1}), Value(int64_t{15})}),
+                              Row({Value(int64_t{3}), Value(int64_t{1})})}));
+  EXPECT_EQ(agg_empty_global,
+            (std::vector<Row>{Row({Value(int64_t{0}), Value(int64_t{25})})}));
+  EXPECT_EQ(agg_alias_outer,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{15})}),
+                              Row({Value(int64_t{2}), Value(int64_t{25})})}));
+  ASSERT_EQ(arr_lim.size(), 4U);
+  EXPECT_EQ(arr_lim[0][1].ArrayElements(),
+            (std::vector<Value>{Value(int64_t{15})}));
+  EXPECT_EQ(arr_lim[1][1].ArrayElements(),
+            (std::vector<Value>{Value(int64_t{25})}));
+  EXPECT_EQ(arr_lim[2][1].ArrayElements(),
+            (std::vector<Value>{Value(int64_t{1})}));
+  EXPECT_TRUE(arr_lim[3][1].ArrayElements().empty());
+  ASSERT_EQ(arr_nulls_first.size(), 2U);
+  ASSERT_EQ(arr_nulls_first[0][1].ArrayElements().size(), 1U);
+  EXPECT_TRUE(arr_nulls_first[0][1].ArrayElements()[0].IsNull());
+  ASSERT_EQ(arr_nulls_first[1][1].ArrayElements().size(), 1U);
+  EXPECT_TRUE(arr_nulls_first[1][1].ArrayElements()[0].IsNull());
+  ASSERT_EQ(arr_nulls_last.size(), 2U);
+  EXPECT_EQ(arr_nulls_last[0][1].ArrayElements(),
+            (std::vector<Value>{Value(double{2.0})}));
+  ASSERT_EQ(arr_nulls_last[1][1].ArrayElements().size(), 1U);
+  EXPECT_TRUE(arr_nulls_last[1][1].ArrayElements()[0].IsNull());
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
