@@ -76,6 +76,8 @@ class IndexOnlyScan : public ExecutorBase {
   std::vector<std::pair<std::vector<Value>, std::vector<Value>>> pending_;
   size_t pending_offset_{0};
   std::string multi_range_bounds_;
+  bool was_stale_{false};
+  uint64_t initial_mutation_epoch_{0};
   TransactionManager::IndexReadGuard index_read_guard_;
   std::unique_ptr<IndexScanIterator> iter_;
   Expression cond_;

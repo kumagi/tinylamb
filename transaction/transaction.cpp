@@ -1901,8 +1901,13 @@ void Transaction::BumpMutatedTableLayoutGenerations() noexcept {
 
 void Transaction::MarkIndexKeysChanged(
     page_id_t root, std::optional<std::string_view> encoded_key) {
-  if (tm_ != nullptr && !encoded_key) {
-    tm_->DisableIndexKeyTracking();
+  if (tm_ != nullptr) {
+    if (!encoded_key) {
+      tm_->DisableIndexKeyTracking();
+    }
+    tm_->index_mutation_shards_[TransactionManager::IndexMutationShardIndex(
+                                    root)]
+        .epoch.fetch_add(1, kRel);
   }
   if (std::ranges::find(mutated_index_roots_, root) ==
       mutated_index_roots_.end()) {

@@ -95,6 +95,7 @@ class LateMaterializationJoin final : public ExecutorBase {
   std::vector<Expression> residual_conjuncts_;
   LateMaterializationIdentity identity_{LateMaterializationIdentity::kEquiKey};
   LateMaterializationRowIdBinding rowid_{};
+  uint64_t initial_mutation_epoch_{0};
   mutable TransactionManager::IndexReadGuard index_read_guard_;
   std::unique_ptr<IndexScanIterator> right_iterator_;
   DataChunk left_batch_;

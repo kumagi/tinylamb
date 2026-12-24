@@ -64,6 +64,7 @@ class LookupJoin : public ExecutorBase {
   Row hold_left_key_;
   DataChunk left_batch_;
   size_t left_batch_pos_{0};
+  uint64_t initial_mutation_epoch_{0};
   TransactionManager::IndexReadGuard index_read_guard_;
   std::unique_ptr<IndexScanIterator> right_it_;
   std::vector<slot_t> right_cols_;

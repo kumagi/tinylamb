@@ -248,6 +248,10 @@ class Transaction final {
   [[nodiscard]] bool IndexKeysMayBeStale(page_id_t index_root) const {
     return tm_ != nullptr && tm_->IndexKeysMayBeStale(*this, index_root);
   }
+  [[nodiscard]] uint64_t IndexMutationEpoch(
+      page_id_t index_root) const noexcept {
+    return tm_ == nullptr ? 0 : tm_->IndexMutationEpoch(index_root);
+  }
   [[nodiscard]] bool HasTransactionManager() const { return tm_ != nullptr; }
   [[nodiscard]] TransactionManager::IndexReadGuard AcquireIndexReadGuard(
       page_id_t index_root) const {

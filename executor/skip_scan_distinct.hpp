@@ -66,6 +66,8 @@ class SkipScanDistinct : public ExecutorBase {
   Schema schema_;
   size_t prefix_cols_{0};
   bool is_unique_{false};
+  bool was_stale_{false};
+  uint64_t initial_mutation_epoch_{0};
 
   TransactionManager::IndexReadGuard index_read_guard_;
   LsmIndex bpt_;

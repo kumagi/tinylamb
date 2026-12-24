@@ -52,6 +52,7 @@
 #include "executor/pipeline_lowering.hpp"
 #include "executor/projection.hpp"
 #include "executor/selection.hpp"
+#include "executor/skip_scan_distinct.hpp"
 #include "executor/table_sample.hpp"
 #include "executor/unnest.hpp"
 #include "executor/update.hpp"
@@ -3247,6 +3248,175 @@ TEST(ExecutorExtraTest, LookupJoinInnerResidualUsesTolerantEvaluation) {
   EXPECT_NE(outer_join.GetStatus(), Status::kSuccess);
 
   ASSERT_SUCCESS(ro.Abort());
+  db->DeleteAll();
+}
+
+TEST(ExecutorExtraTest, SiblingIndexAndIndexOnlyScansDoNotConflict) {
+  const std::string name = "sibling_idx_scan_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const Schema sc("lss_d", {Column("id", ValueType::kInt64),
+                            Column("v", ValueType::kInt64)});
+  {
+    TransactionContext w = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(w, sc).HasValue());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(w, "lss_d"));
+    ASSERT_SUCCESS(db->CreateIndex(
+        w, "lss_d", IndexSchema("pk", {0}, {1}, IndexMode::kUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, indexed, db->GetTable(w, "lss_d"));
+    for (int64_t k : {int64_t{10}, int64_t{20}, int64_t{30}}) {
+      ASSERT_TRUE(
+          indexed.Insert(w.txn_, Row({Value(k), Value(k * 2)})).HasValue());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  TransactionContext ro = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, tbl,
+                              ro.GetTable("lss_d"));
+  const Index& idx = tbl->GetIndex(0);
+  // Pre-acquire and move guards into each scan (matching HighScan::OpenIndex
+  // and HighScan::OpenCovering) while all 3 siblings remain alive on 1 thread.
+  auto g1 = ro.txn_.AcquireIndexReadGuard(idx.Root());
+  IndexScan scan1(ro.txn_, *tbl, idx, Value(int64_t{10}), Value(int64_t{30}),
+                  true, nullptr, sc, false, true, std::move(g1));
+  auto g2 = ro.txn_.AcquireIndexReadGuard(idx.Root());
+  IndexScan scan2(ro.txn_, *tbl, idx, Value(int64_t{20}), Value(int64_t{30}),
+                  true, nullptr, sc, false, true, std::move(g2));
+  auto g3 = ro.txn_.AcquireIndexReadGuard(idx.Root());
+  IndexOnlyScan scan3(ro.txn_, *tbl, idx, Value(int64_t{10}),
+                      Value(int64_t{30}), true, nullptr, sc, std::move(g3));
+
+  DataChunk c1, c2, c3;
+  EXPECT_EQ(scan1.NextBatch(&c1, 1), 1U);
+  EXPECT_EQ(scan2.NextBatch(&c2, 1), 1U);
+  EXPECT_EQ(scan3.NextBatch(&c3, 1), 1U);
+  EXPECT_EQ(scan1.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(scan2.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(scan3.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(c1.RowAt(0)[0].AsInt64(), 10);
+  EXPECT_EQ(c2.RowAt(0)[0].AsInt64(), 20);
+  EXPECT_EQ(c3.RowAt(0)[0].AsInt64(), 10);
+
+  // Stale mutation between interleaved NextBatch calls must still report
+  // kConflicts on reacquire.
+  TransactionContext writer = db->BeginContext();
+  writer.txn_.MarkIndexKeysChanged(idx.Root());
+  EXPECT_EQ(scan1.NextBatch(&c1, 1), 0U);
+  EXPECT_EQ(scan1.GetStatus(), Status::kConflicts);
+  EXPECT_EQ(scan3.NextBatch(&c3, 1), 0U);
+  EXPECT_EQ(scan3.GetStatus(), Status::kConflicts);
+  ASSERT_SUCCESS(writer.Abort());
+
+  ASSERT_SUCCESS(ro.Abort());
+  db->DeleteAll();
+}
+
+TEST(ExecutorExtraTest,
+     SkipScanLookupLateMatSelfIndexScansAndStaleEpochConflict) {
+  const std::string name = "self_idx_guards_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(name));
+  const Schema sc(
+      "big", {Column("id", ValueType::kInt64), Column("g", ValueType::kInt64),
+              Column("pad", ValueType::kVarChar)});
+  {
+    TransactionContext w = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(w, sc).HasValue());
+    ASSERT_SUCCESS(db->CreateIndex(
+        w, "big", IndexSchema("pk", {0}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(db->CreateIndex(
+        w, "big", IndexSchema("idx_g", {1}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, indexed, db->GetTable(w, "big"));
+    for (int64_t x = 1; x <= 6; ++x) {
+      ASSERT_TRUE(indexed
+                      .Insert(w.txn_, Row({Value(x), Value(x % 3),
+                                           Value(std::string(8, 'p'))}))
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+
+  // (a) Sibling SkipScanDistinct + IndexScan on the same secondary index.
+  {
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, tbl,
+                                ro.GetTable("big"));
+    const Index& idx_g = tbl->GetIndex(1);
+    SkipScanDistinct distinct(ro.txn_, *tbl, idx_g, std::vector<Value>{},
+                              std::vector<Value>{}, true, nullptr, sc, 1);
+    IndexScan sibling(ro.txn_, *tbl, idx_g, Value(int64_t{1}),
+                      Value(int64_t{1}), true, nullptr, sc);
+    DataChunk d_out, s_out;
+    EXPECT_EQ(distinct.NextBatch(&d_out, 1), 1U);
+    EXPECT_EQ(sibling.NextBatch(&s_out, 1), 1U);
+    EXPECT_EQ(distinct.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(sibling.GetStatus(), Status::kSuccess);
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // (b) LookupJoin and LateMaterializationJoin pulling IndexScan left_ on
+  // the same PK index root.
+  {
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, tbl,
+                                ro.GetTable("big"));
+    const Index& pk = tbl->GetIndex(0);
+    auto left_lj =
+        std::make_shared<IndexScan>(ro.txn_, *tbl, pk, Value(int64_t{1}),
+                                    Value(int64_t{2}), true, nullptr, sc);
+    LookupJoin lj(ro.txn_, std::move(left_lj), {0}, *tbl, pk, {0}, std::nullopt,
+                  BinaryOperation::kLessThan, std::nullopt, std::nullopt, {},
+                  JoinKind::kInner, nullptr, sc + sc);
+    DataChunk lj_out;
+    EXPECT_EQ(lj.NextBatch(&lj_out, 10), 2U);
+    EXPECT_EQ(lj.GetStatus(), Status::kSuccess);
+
+    auto left_lmj =
+        std::make_shared<IndexScan>(ro.txn_, *tbl, pk, Value(int64_t{1}),
+                                    Value(int64_t{2}), true, nullptr, sc);
+    LateMaterializationJoin lmj(ro.txn_, std::move(left_lmj), {0}, *tbl, pk,
+                                {0}, sc + sc);
+    DataChunk lmj_out;
+    EXPECT_EQ(lmj.NextBatch(&lmj_out, 10), 2U);
+    EXPECT_EQ(lmj.GetStatus(), Status::kSuccess);
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // (c) Prior non-overlapping mutation (was_stale_=true) followed by a new
+  // overlapping mutation between IndexScan batches must report kConflicts.
+  {
+    TransactionContext prior = db->BeginContext();
+    TransactionContext ro = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, tbl,
+                                ro.GetTable("big"));
+    const Index& pk = tbl->GetIndex(0);
+    prior.txn_.MarkIndexKeysChanged(pk.Root(), "non_overlapping_key");
+    ASSERT_TRUE(ro.txn_.IndexKeysMayBeStale(pk.Root()));
+    IndexScan scan(ro.txn_, *tbl, pk, Value(int64_t{1}), Value(int64_t{6}),
+                   true, nullptr, sc);
+    DataChunk batch;
+    EXPECT_EQ(scan.NextBatch(&batch, 1), 1U);
+    EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+
+    TransactionContext overlap = db->BeginContext();
+    overlap.txn_.MarkIndexKeysChanged(pk.Root(), "overlapping_key");
+    EXPECT_EQ(scan.NextBatch(&batch, 1), 0U);
+    EXPECT_EQ(scan.GetStatus(), Status::kConflicts);
+    ASSERT_SUCCESS(overlap.Abort());
+
+    // Repeat keyless mutation from the same `prior` transaction must also bump
+    // shard.epoch and fail a reader admitted with was_stale_=true.
+    IndexScan scan_keyless(ro.txn_, *tbl, pk, Value(int64_t{1}),
+                           Value(int64_t{6}), true, nullptr, sc);
+    EXPECT_EQ(scan_keyless.NextBatch(&batch, 1), 1U);
+    EXPECT_EQ(scan_keyless.GetStatus(), Status::kSuccess);
+    prior.txn_.MarkIndexKeysChanged(pk.Root());
+    EXPECT_EQ(scan_keyless.NextBatch(&batch, 1), 0U);
+    EXPECT_EQ(scan_keyless.GetStatus(), Status::kConflicts);
+
+    ASSERT_SUCCESS(ro.Abort());
+    ASSERT_SUCCESS(prior.Abort());
+  }
+
   db->DeleteAll();
 }
 

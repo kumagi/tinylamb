@@ -2137,6 +2137,8 @@ Status TransactionManager::RegisterVersionWrite(
 
 void TransactionManager::TrackIndexKeyMutation(txn_id_t owner, page_id_t root,
                                                std::string_view key) {
+  index_mutation_shards_[IndexMutationShardIndex(root)].epoch.fetch_add(1,
+                                                                        kRel);
   if (!index_key_tracking_complete_.load(kAcq)) {
     return;
   }
@@ -2241,6 +2243,7 @@ void TransactionManager::ResolveIndexMutations(Transaction& txn,
     if (ts) {
       detail::AtomicFetchMax(index_mutation_shards_[shard].max_ts, *ts, kRel);
     }
+    index_mutation_shards_[shard].epoch.fetch_add(1, kRel);
     if (AtomicSatSub(index_mutation_shards_[shard].pending, uint64_t{1},
                      kAcqRel) != 0) {
       pending_index_mutation_count_.fetch_sub(1, kAcqRel);
@@ -2259,6 +2262,10 @@ bool TransactionManager::IndexKeysMayBeStale(const Transaction& txn,
   const auto& s = index_mutation_shards_[IndexMutationShardIndex(root)];
   return s.pending.load(kAcq) != 0 ||
          txn.SnapshotTimestamp() < s.max_ts.load(kAcq);
+}
+
+uint64_t TransactionManager::IndexMutationEpoch(page_id_t root) const noexcept {
+  return index_mutation_shards_[IndexMutationShardIndex(root)].epoch.load(kAcq);
 }
 
 TransactionManager::IndexReadGuard::IndexReadGuard(IndexGate& gate)

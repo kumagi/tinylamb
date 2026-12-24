@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/platform/process.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/binary_expression.hpp"
@@ -218,6 +219,8 @@ IndexScan::IndexScan(Transaction& txn, const Table& table, const Index& index,
       cond_(std::move(where)),
       schema_(std::move(sc)),
       prefetch_enabled_(prefetch) {
+  was_stale_ = !lock_rows_ && txn_.IndexKeysMayBeStale(index_.Root());
+  initial_mutation_epoch_ = txn_.IndexMutationEpoch(index_.Root());
   if (skip_prefix_cols_ > 0) {
     // Compile peeks against a dummy-free path by compiling once directly.
     cond_conjuncts_ = SplitConjuncts(cond_);
@@ -234,13 +237,13 @@ IndexScan::IndexScan(Transaction& txn, const Table& table, const Index& index,
       }
       cond_conjuncts_ = std::move(residual);
     }
-    if (!AdvanceSkipScanPrefix()) {
-      ReleaseIndexReadGuard();
-    }
+    (void)AdvanceSkipScanPrefix();
+    ReleaseIndexReadGuard();
     return;
   }
   CompileIntegerPeeks();
   OpenPrefetch(begin_key, end_key);
+  ReleaseIndexReadGuard();
 }
 
 IndexScan::IndexScan(
@@ -260,6 +263,8 @@ IndexScan::IndexScan(
       cond_(std::move(where)),
       schema_(std::move(sc)),
       prefetch_enabled_(prefetch) {
+  was_stale_ = !lock_rows_ && txn_.IndexKeysMayBeStale(index_.Root());
+  initial_mutation_epoch_ = txn_.IndexMutationEpoch(index_.Root());
   range_count_ = ranges.size();
   if (!ranges.empty()) {
     if (!ascending_ && range_count_ > 1) {
@@ -276,9 +281,8 @@ IndexScan::IndexScan(
     OpenPrefetch(ranges.front().first, ranges.front().second);
     pending_.assign(std::make_move_iterator(ranges.begin()) + 1,
                     std::make_move_iterator(ranges.end()));
-  } else {
-    ReleaseIndexReadGuard();
   }
+  ReleaseIndexReadGuard();
 }
 
 void IndexScan::CompileIntegerPeeks() {
@@ -560,6 +564,24 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
     FailWith(st);
     return destination->Size();
   };
+  // Acquire L3 only for the duration of this batch so idle sibling IndexScans
+  // on the same thread never hold shared guards across each other.
+  const bool need_guard = !lock_rows_ && !index_read_guard_.HoldsLock() &&
+                          txn_.HasTransactionManager();
+  if (need_guard) {
+    index_read_guard_ = txn_.AcquireIndexReadGuard(index_.Root());
+    if (!index_read_guard_.HoldsLock() ||
+        txn_.IndexMutationEpoch(index_.Root()) != initial_mutation_epoch_ ||
+        (!was_stale_ && txn_.IndexKeysMayBeStale(index_.Root()))) {
+      destination->Reset();
+      return abort_scan(Status::kConflicts);
+    }
+  }
+  const ScopeExit release_on_exit([&] {
+    if (need_guard) {
+      ReleaseIndexReadGuard();
+    }
+  });
   if (txn_.CheckStatementTimeout() != Status::kSuccess ||
       Transaction::CheckThreadStatementTimeout() != Status::kSuccess) {
     Status ts = txn_.CheckStatementTimeout();

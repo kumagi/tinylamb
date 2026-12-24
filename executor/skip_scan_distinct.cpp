@@ -14,6 +14,7 @@
 
 #include "common/decoder.hpp"
 #include "common/exception_status.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
@@ -120,8 +121,11 @@ SkipScanDistinct::SkipScanDistinct(
     FailWith(Status::kConflicts);
     return;
   }
+  was_stale_ = txn_.IndexKeysMayBeStale(index_.Root());
+  initial_mutation_epoch_ = txn_.IndexMutationEpoch(index_.Root());
   iter_ = BPlusTreeIterator(&bpt_, &txn_, EncodeParts(begin_key_),
                             EncodeEndParts(index_, end_key_), ascending_);
+  index_read_guard_ = TransactionManager::IndexReadGuard();
 }
 
 Status SkipScanDistinct::ResolveCurrentRow() {
@@ -242,12 +246,34 @@ size_t SkipScanDistinct::NextBatch(DataChunk* destination, size_t max_rows) {
   }
   destination->Reset();
   auto fail = [&](const Status& s) -> size_t {
+    index_read_guard_ = TransactionManager::IndexReadGuard();
     finished_ = true;
     FailWith(s);
     // Error => void batch so early-stopping parents never observe partial rows.
     destination->Reset();
     return 0;
   };
+  if (finished_ || !ok()) {
+    index_read_guard_ = TransactionManager::IndexReadGuard();
+    return 0;
+  }
+  // Acquire L3 only for the duration of this batch so idle sibling scans on
+  // the same thread never hold shared guards across each other.
+  const bool need_guard =
+      !index_read_guard_.HoldsLock() && txn_.HasTransactionManager();
+  if (need_guard) {
+    index_read_guard_ = txn_.AcquireIndexReadGuard(index_.Root());
+    if (!index_read_guard_.HoldsLock() ||
+        txn_.IndexMutationEpoch(index_.Root()) != initial_mutation_epoch_ ||
+        (!was_stale_ && txn_.IndexKeysMayBeStale(index_.Root()))) {
+      return fail(Status::kConflicts);
+    }
+  }
+  const ScopeExit release_on_exit([&] {
+    if (need_guard) {
+      index_read_guard_ = TransactionManager::IndexReadGuard();
+    }
+  });
   auto check_candidate = [&](const RowPosition& pos) -> StatusOr<bool> {
     current_pos_ = pos;
     RETURN_IF_FAIL(ResolveCurrentRow());

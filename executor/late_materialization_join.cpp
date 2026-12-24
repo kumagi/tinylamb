@@ -98,6 +98,10 @@ LateMaterializationJoin::LateMaterializationJoin(
     fail(StatusCode::kInvalidArgument,
          "invalid late materialization equi-join contract");
   }
+  if (right_index_ != nullptr) {
+    initial_mutation_epoch_ = txn_.IndexMutationEpoch(right_index_->Root());
+    index_read_guard_ = TransactionManager::IndexReadGuard();
+  }
 }
 
 LateMaterializationJoin::LateMaterializationJoin(
@@ -356,16 +360,28 @@ bool LateMaterializationJoin::LoadNextIdentity() {
     }
     if (left_batch_offset_ >= left_batch_.Size()) {
       left_batch_offset_ = 0;
+      // Release L3 before pulling from left_ so an IndexScan child on the same
+      // shard is sole owner during its own NextBatch().
+      right_iterator_.reset();
+      index_read_guard_ = TransactionManager::IndexReadGuard();
       if (left_->NextBatch(&left_batch_, kDefaultVectorSize) == 0) {
         hold_left_.Clear();
         hold_left_position_ = RowPosition();
         have_left_ = false;
-        right_iterator_.reset();
-        index_read_guard_ = TransactionManager::IndexReadGuard{};
         if (left_->GetStatus() != Status::kSuccess) {
           return FailWith(left_->GetStatus());
         }
         return false;
+      }
+      if (right_index_ != nullptr && txn_.HasTransactionManager()) {
+        index_read_guard_ = txn_.AcquireIndexReadGuard(right_index_->Root());
+        if (!index_read_guard_.HoldsLock() ||
+            txn_.IndexMutationEpoch(right_index_->Root()) !=
+                initial_mutation_epoch_ ||
+            txn_.IndexKeysMayBeStale(right_index_->Root())) {
+          index_read_guard_ = TransactionManager::IndexReadGuard();
+          return FailWith(Status::kConflicts);
+        }
       }
     }
     hold_left_ = left_batch_.RowAt(left_batch_offset_);
@@ -529,6 +545,25 @@ size_t LateMaterializationJoin::NextBatch(DataChunk* destination,
     FailWith(ts);
     return 0;
   }
+  const bool need_guard =
+      ok() && initial_status_ == Status::kSuccess && right_index_ != nullptr &&
+      !index_read_guard_.HoldsLock() && txn_.HasTransactionManager();
+  if (need_guard) {
+    index_read_guard_ = txn_.AcquireIndexReadGuard(right_index_->Root());
+    if (!index_read_guard_.HoldsLock() ||
+        txn_.IndexMutationEpoch(right_index_->Root()) !=
+            initial_mutation_epoch_ ||
+        txn_.IndexKeysMayBeStale(right_index_->Root())) {
+      index_read_guard_ = TransactionManager::IndexReadGuard();
+      FailWith(Status::kConflicts);
+      return 0;
+    }
+  }
+  const ScopeExit release_on_exit([&] {
+    if (need_guard) {
+      index_read_guard_ = TransactionManager::IndexReadGuard();
+    }
+  });
   while (destination->Size() < max_rows) {
     Row row;
     RowPosition position;

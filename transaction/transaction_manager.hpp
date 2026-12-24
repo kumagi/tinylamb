@@ -281,6 +281,8 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   [[nodiscard]] bool IndexKeysMayBeStale(const Transaction& txn) const;
   [[nodiscard]] bool IndexKeysMayBeStale(const Transaction& txn,
                                          page_id_t index_root) const;
+  [[nodiscard]] uint64_t IndexMutationEpoch(
+      page_id_t index_root) const noexcept;
 
   class IndexGate {
    public:
@@ -605,7 +607,7 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   std::set<uint64_t> unpublished_commits_;
   alignas(64) std::atomic<uint64_t> max_committed_begin_ts_{0};
   struct alignas(64) IndexMutationShardState {
-    std::atomic<uint64_t> max_ts{0}, pending{0};
+    std::atomic<uint64_t> max_ts{0}, pending{0}, epoch{0};
   };
   std::array<IndexMutationShardState, kIndexMutationShardCount>
       index_mutation_shards_{};

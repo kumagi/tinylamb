@@ -100,6 +100,8 @@ class IndexScan : public ExecutorBase {
   std::vector<Value> skip_suffix_end_;
   std::optional<std::string> skip_next_prefix_begin_;
   std::optional<std::string> skip_last_prefix_key_;
+  bool was_stale_{false};
+  uint64_t initial_mutation_epoch_{0};
   TransactionManager::IndexReadGuard index_read_guard_;
   std::unique_ptr<IndexScanIterator> iter_;
   // IndexScan prefetch: look-ahead cursor running

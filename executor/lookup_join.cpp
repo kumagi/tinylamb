@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "common/scope_exit.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/binary_expression.hpp"
@@ -104,6 +105,8 @@ LookupJoin::LookupJoin(Transaction& txn, Executor left,
   if (txn_.IndexKeysMayBeStale(right_idx_.Root())) {
     FailWith(Status::kConflicts);
   }
+  initial_mutation_epoch_ = txn_.IndexMutationEpoch(right_idx_.Root());
+  index_read_guard_ = TransactionManager::IndexReadGuard();
   if (range_position_ && *range_position_ >= left_cols_.size()) {
     range_position_.reset();
   }
@@ -219,6 +222,10 @@ bool LookupJoin::Load() {
     if (left_batch_pos_ >= left_batch_.Size()) {
       left_batch_.Reset();
       left_batch_pos_ = 0;
+      // Release L3 before pulling from left_ so an IndexScan child on the same
+      // shard is sole owner during its own NextBatch().
+      right_it_.reset();
+      index_read_guard_ = TransactionManager::IndexReadGuard();
       if (left_->NextBatch(&left_batch_) == 0) {
         hold_left_.Clear();
         hold_left_key_.Clear();
@@ -226,6 +233,17 @@ bool LookupJoin::Load() {
           FailWith(left_->GetStatus());
         }
         return false;
+      }
+      if (txn_.HasTransactionManager()) {
+        index_read_guard_ = txn_.AcquireIndexReadGuard(right_idx_.Root());
+        if (!index_read_guard_.HoldsLock() ||
+            txn_.IndexMutationEpoch(right_idx_.Root()) !=
+                initial_mutation_epoch_ ||
+            txn_.IndexKeysMayBeStale(right_idx_.Root())) {
+          index_read_guard_ = TransactionManager::IndexReadGuard();
+          FailWith(Status::kConflicts);
+          return false;
+        }
       }
     }
     hold_left_ = left_batch_.RowAt(left_batch_pos_);
@@ -388,6 +406,23 @@ size_t LookupJoin::NextBatch(DataChunk* destination, size_t max_rows) {
     FailWith(ts);
     return 0;
   }
+  const bool need_guard =
+      !index_read_guard_.HoldsLock() && txn_.HasTransactionManager();
+  if (need_guard) {
+    index_read_guard_ = txn_.AcquireIndexReadGuard(right_idx_.Root());
+    if (!index_read_guard_.HoldsLock() ||
+        txn_.IndexMutationEpoch(right_idx_.Root()) != initial_mutation_epoch_ ||
+        txn_.IndexKeysMayBeStale(right_idx_.Root())) {
+      index_read_guard_ = TransactionManager::IndexReadGuard();
+      FailWith(Status::kConflicts);
+      return 0;
+    }
+  }
+  const ScopeExit release_on_exit([&] {
+    if (need_guard) {
+      index_read_guard_ = TransactionManager::IndexReadGuard();
+    }
+  });
   Row row;
   while (destination->Size() < max_rows && NextRow(&row)) {
     destination->Append(std::move(row));

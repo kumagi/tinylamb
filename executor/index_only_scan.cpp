@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "executor/detail/scan_filter.hpp"
 #include "expression/constant_value.hpp"
@@ -101,6 +102,8 @@ IndexOnlyScan::IndexOnlyScan(
       table_name_(table.GetSchema().Name()),
       ascending_(ascending),
       nonunique_keys_(index.sc_.mode_ == IndexMode::kNonUnique) {
+  was_stale_ = txn_.IndexKeysMayBeStale(index_.Root());
+  initial_mutation_epoch_ = txn_.IndexMutationEpoch(index_.Root());
   constant_true_ = cond_ && cond_->Type() == TypeTag::kConstantValue &&
                    cond_->AsConstantValue().GetValue().Truthy();
   key_only_condition_ = nonunique_keys_ && !cond_conjuncts_.empty();
@@ -115,6 +118,7 @@ IndexOnlyScan::IndexOnlyScan(
     auto& evaluator = evaluators_.emplace_back(&program);
     key_only_condition_ &= evaluator.ReadsOnlyPrefix(key_schema_.ColumnCount());
   }
+  index_read_guard_ = TransactionManager::IndexReadGuard();
 }
 
 IndexOnlyScan::IndexOnlyScan(
@@ -138,6 +142,8 @@ IndexOnlyScan::IndexOnlyScan(
       table_name_(table.GetSchema().Name()),
       ascending_(ascending),
       nonunique_keys_(index.sc_.mode_ == IndexMode::kNonUnique) {
+  was_stale_ = txn_.IndexKeysMayBeStale(index_.Root());
+  initial_mutation_epoch_ = txn_.IndexMutationEpoch(index_.Root());
   constant_true_ = cond_ && cond_->Type() == TypeTag::kConstantValue &&
                    cond_->AsConstantValue().GetValue().Truthy();
   key_only_condition_ = nonunique_keys_ && !cond_conjuncts_.empty();
@@ -159,9 +165,8 @@ IndexOnlyScan::IndexOnlyScan(
     OpenRange(ranges.front().first, ranges.front().second);
     pending_.assign(std::make_move_iterator(ranges.begin()) + 1,
                     std::make_move_iterator(ranges.end()));
-  } else {
-    index_read_guard_ = TransactionManager::IndexReadGuard();
   }
+  index_read_guard_ = TransactionManager::IndexReadGuard();
 }
 
 void IndexOnlyScan::OpenRange(const std::vector<Value>& begin_key,
@@ -267,10 +272,28 @@ size_t IndexOnlyScan::NextBatch(DataChunk* destination, size_t max_rows) {
     return 0;
   }
   const auto fail_batch = [&](Status status) -> size_t {
+    index_read_guard_ = TransactionManager::IndexReadGuard();
     FailWith(std::move(status));
     destination->Reset();
     return 0;
   };
+  // Acquire L3 only for the duration of this batch so idle sibling scans on
+  // the same thread never hold shared guards across each other.
+  const bool need_guard =
+      !index_read_guard_.HoldsLock() && txn_.HasTransactionManager();
+  if (need_guard) {
+    index_read_guard_ = txn_.AcquireIndexReadGuard(index_.Root());
+    if (!index_read_guard_.HoldsLock() ||
+        txn_.IndexMutationEpoch(index_.Root()) != initial_mutation_epoch_ ||
+        (!was_stale_ && txn_.IndexKeysMayBeStale(index_.Root()))) {
+      return fail_batch(Status::kConflicts);
+    }
+  }
+  const ScopeExit release_on_exit([&] {
+    if (need_guard) {
+      index_read_guard_ = TransactionManager::IndexReadGuard();
+    }
+  });
   if (const Status ts = Transaction::CheckThreadStatementTimeout();
       ts != Status::kSuccess) {
     return fail_batch(ts);
