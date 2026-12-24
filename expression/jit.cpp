@@ -3442,8 +3442,7 @@ class CodegenBuilder {
   bool EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
                            string_view fn_name, unsigned simd_width = 0,
                            GroupAggMode mode = GroupAggMode::kEntry,
-                           LFn* precreated_outer = nullptr,
-                           LFn* shared_gen_fn = nullptr);
+                           LFn* precreated_outer = nullptr);
   bool EmitSortStage(span<const JitSortKeySpec> keys,
                      const SortKeyLayout& layout, int only_variant = -1);
   void EmitStage(span<const LambScalar* const> programs,
@@ -17400,8 +17399,7 @@ void EmitExactAdd(IrUnit& u, LFn* fn, Val* state, Val* bits, Val* valid) {
 bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
                                          string_view fn_name,
                                          unsigned simd_width, GroupAggMode mode,
-                                         LFn* precreated_outer,
-                                         LFn* shared_gen_fn) {
+                                         LFn* precreated_outer) {
   const AggStateLayout layout = AggStateLayout::Build(specs);
   if (layout.record_bytes == 0 || layout.fields.size() != specs.size()) {
     return false;
@@ -17435,7 +17433,6 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
   // directly in C++ (and resumes `_single` tails via `_gen`).
   Val* weights = nullptr;
   Val* mapping = nullptr;
-  (void)shared_gen_fn;
   if (weighted_only) weights = u.LoadAt(u.ptr, desc, u.I64(3));
   if (!is_entry && !is_single_mode) mapping = u.LoadAt(u.ptr, desc, u.I64(2));
   // Hoist per-aggregate column descriptors once outside the row loop when they
