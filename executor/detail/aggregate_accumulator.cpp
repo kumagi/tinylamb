@@ -961,6 +961,7 @@ Acc::Shape Acc::AnalyzeShape(const AggregateExpression* agg,
 struct Acc::DistinctValueState {
   std::unique_ptr<DistinctValueSet> set;
   size_t inline_value_count{0};
+  size_t retained_value_bytes{0};
   std::array<Value, kInlineDistinctValueCapacity> inline_values{};
 };
 
@@ -1995,20 +1996,31 @@ size_t Acc::DistinctRetainedBytes() const {
   }
   if (distinct_values_) {
     const DistinctValueState& dv = *distinct_values_;
-    const size_t ovh = dv.set ? kNode : 0;
-    ForEachDistinct(dv.set, dv.inline_values, dv.inline_value_count,
-                    [&](const Value& v) {
-                      const size_t add = EstimateValueMemoryBytes(v) + ovh;
-                      bytes = add > kMax - bytes ? kMax : bytes + add;
-                    });
+    bytes = dv.retained_value_bytes > kMax - bytes
+                ? kMax
+                : bytes + dv.retained_value_bytes;
+    if (dv.set) {
+      const size_t n_val = dv.set->size();
+      const size_t ovh = n_val > kMax / kNode ? kMax : n_val * kNode;
+      bytes = ovh > kMax - bytes ? kMax : bytes + ovh;
+    }
   }
   return bytes;
 }
 
 bool Acc::InsertDistinctValue(Value canonical) {
+  constexpr size_t kMax = std::numeric_limits<size_t>::max();
   DistinctValueState& dv = EnsurePtr(distinct_values_);
-  return InsertInlineOrSet(dv.set, dv.inline_values, dv.inline_value_count,
-                           std::move(canonical), DistinctValueEqual{});
+  const size_t val_bytes = EstimateValueMemoryBytes(canonical);
+  const bool inserted =
+      InsertInlineOrSet(dv.set, dv.inline_values, dv.inline_value_count,
+                        std::move(canonical), DistinctValueEqual{});
+  if (inserted) {
+    dv.retained_value_bytes = val_bytes > kMax - dv.retained_value_bytes
+                                  ? kMax
+                                  : dv.retained_value_bytes + val_bytes;
+  }
+  return inserted;
 }
 
 bool Acc::CanMerge() const {

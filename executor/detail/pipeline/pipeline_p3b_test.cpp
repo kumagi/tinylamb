@@ -1009,6 +1009,53 @@ TEST(PipelineP3bTest, OocGroupAggMixedDistinctSkewReturnsTooBigData) {
   EXPECT_EQ(st.GetCode(), StatusCode::kTooBigData);
 }
 
+TEST(PipelineP3bTest, OocGroupAggDistinctSetGrowthBillsAndTriggersSpill) {
+  TestKnobsGuard guard(64ULL << 10);
+  const auto before_spill =
+      ProcessMemoryBudget::Global().TelemetrySnapshot().spill_bytes;
+  Schema schema("gds", {Column("grp", ValueType::kInt64),
+                        Column("v", ValueType::kVarChar)});
+  std::vector<Row> input;
+  const std::string pad(256, 'D');
+  // Each group holds ~34 KiB across both DISTINCT sets (< 64 KiB budget),
+  // while 16 groups total ~540 KiB (>> 64 KiB) so the sink must spill.
+  constexpr int64_t kGroups = 16;
+  constexpr int64_t kPerGroup = 50;
+  input.reserve(kGroups * kPerGroup);
+  for (int64_t g = 0; g < kGroups; ++g) {
+    for (int64_t i = 0; i < kPerGroup; ++i) {
+      input.push_back(Row({Value(g), Value(std::to_string(i) + "_" + pad)}));
+    }
+  }
+  auto cnt_distinct = std::make_shared<AggregateExpression>(
+      AggregationType::kCount, ColumnValueExp("v"), true);
+  // Add a filtered sibling COUNT(DISTINCT) so the sink takes the combinable
+  // PipelineGroupTable path rather than single-distinct sort reduction.
+  auto cnt_distinct_f = std::make_shared<AggregateExpression>(
+      AggregationType::kCount, ColumnValueExp("v"), true);
+  cnt_distinct_f->SetWhereFilter(BinaryExpressionExp(
+      ColumnValueExp("grp"), BinaryOperation::kGreaterThanEquals,
+      ConstantValueExp(Value(int64_t{0}))));
+  Schema out_schema("gds_out", {Column("grp", ValueType::kInt64),
+                                Column("cd1", ValueType::kInt64),
+                                Column("cd2", ValueType::kInt64)});
+  auto sink = std::make_shared<OocGroupAggSink>(
+      schema, std::vector<Expression>{ColumnValueExp("grp")},
+      std::vector<const AggregateExpression*>{cnt_distinct.get(),
+                                              cnt_distinct_f.get()},
+      out_schema);
+  Status st;
+  std::vector<Row> out = ExecuteSink(out_schema, std::move(input), sink, &st);
+  ASSERT_EQ(st, Status::kSuccess) << st.GetMessage();
+  ASSERT_EQ(out.size(), static_cast<size_t>(kGroups));
+  for (const Row& r : out) {
+    EXPECT_EQ(r[1].AsInt64(), kPerGroup);
+    EXPECT_EQ(r[2].AsInt64(), kPerGroup);
+  }
+  EXPECT_GT(ProcessMemoryBudget::Global().TelemetrySnapshot().spill_bytes,
+            before_spill);
+}
+
 TEST(PipelineP3bTest, OocGroupAggSingleDistinctSkewStripsAndStaysExact) {
   // A lone plain COUNT/SUM/AVG(DISTINCT col) takes the sorted skew path
   // with a DISTINCT-stripped accumulator: adjacent dedup feeds each

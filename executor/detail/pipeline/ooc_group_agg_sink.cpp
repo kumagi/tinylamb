@@ -11939,6 +11939,57 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       return FlushPartialTableToPartitioner();
     };
 
+    // MA-4: track per-value DistinctRetainedBytes() growth across combinable
+    // COUNT(DISTINCT) accumulators so high-cardinality sets bill grant_cache_ /
+    // mem_bytes_ and spill instead of growing unboundedly.
+    bool has_distinct_agg = false;
+    for (const AggregateExpression* a : aggregates_) {
+      if (a != nullptr && a->Distinct()) {
+        has_distinct_agg = true;
+        break;
+      }
+    }
+    auto group_distinct_bytes = [&](size_t gid) -> size_t {
+      if (!has_distinct_agg) {
+        return 0;
+      }
+      size_t total = 0;
+      for (size_t a = 0; a < aggregates_.size(); ++a) {
+        if (aggregates_[a] == nullptr || !aggregates_[a]->Distinct()) {
+          continue;
+        }
+        auto st = agg_table_->StateFor(gid, a);
+        if (st.HasValue() && st.Value()->DistinctMode()) {
+          total =
+              SaturatingAddBytes(total, st.Value()->DistinctRetainedBytes());
+        }
+      }
+      return total;
+    };
+    auto charge_distinct_delta = [&](size_t gid, size_t before,
+                                     bool* grant_exhausted_out,
+                                     bool* grew_out) -> void {
+      *grew_out = false;
+      if (!has_distinct_agg) {
+        return;
+      }
+      const size_t after = group_distinct_bytes(gid);
+      if (after <= before) {
+        return;
+      }
+      const size_t delta = after - before;
+      *grew_out = true;
+      const bool ok = !grant_cache_.has_value() || grant_cache_->Reserve(delta);
+      if (ok) {
+        ChargeMemBytes(delta);
+        if (!partition_.Partitioned()) {
+          ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
+        }
+      } else {
+        *grant_exhausted_out = true;
+      }
+    };
+
     size_t surrogate_fallback_idx = 0;
     if (surrogate_active_) {
       const auto* sdim =
@@ -12009,10 +12060,15 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
             created_new_group = true;
             ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
           }
+          const size_t distinct_before = group_distinct_bytes(gid);
           RETURN_IF_FAIL(agg_table_->Accumulate(
               gid, input.RowAt(static_cast<uint32_t>(r))));
+          bool distinct_grew = false;
+          charge_distinct_delta(gid, distinct_before, &grant_exhausted,
+                                &distinct_grew);
           ++surrogate_fast_rows_;
-          if (created_new_group && (grant_exhausted || would_exceed_for(0))) {
+          if ((created_new_group || distinct_grew) &&
+              (grant_exhausted || would_exceed_for(0))) {
             RETURN_IF_FAIL(flush_if_needed(grant_exhausted));
             surrogate_fallback_idx = idx + 1;
             fell_back = true;
@@ -12178,6 +12234,7 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
               RETURN_IF_FAIL(insert_int64_group(std::move(kv), true, raw_key));
             }
           }
+          const size_t distinct_before = group_distinct_bytes(gid);
           if (direct_aggs_ready) {
             for (size_t a = 0; a < aggregates_.size(); ++a) {
               if (aggregates_[a] == nullptr) {
@@ -12195,8 +12252,11 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
           } else {
             RETURN_IF_FAIL(agg_table_->Accumulate(gid, input.RowAt(logical)));
           }
+          bool distinct_grew = false;
+          charge_distinct_delta(gid, distinct_before, &grant_exhausted,
+                                &distinct_grew);
           ++int64_fast_key_rows_;
-          if (inserted_new_group || grant_exhausted) {
+          if (inserted_new_group || distinct_grew || grant_exhausted) {
             const size_t groups_before_flush = agg_table_->size();
             RETURN_IF_FAIL(flush_if_needed(grant_exhausted));
             if (agg_table_->empty() && groups_before_flush > 0 &&
@@ -12255,9 +12315,14 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       } else if (reserved && grant_cache_.has_value()) {
         grant_cache_->Release(est_cost);
       }
+      const size_t distinct_before = group_distinct_bytes(gid);
       RETURN_IF_FAIL(agg_table_->Accumulate(gid, row));
-      if (inserted || grant_exhausted) {
-        RETURN_IF_FAIL(flush_if_needed(grant_exhausted));
+      bool distinct_grew = false;
+      bool eff_grant_exhausted = grant_exhausted;
+      charge_distinct_delta(gid, distinct_before, &eff_grant_exhausted,
+                            &distinct_grew);
+      if (inserted || distinct_grew || eff_grant_exhausted) {
+        RETURN_IF_FAIL(flush_if_needed(eff_grant_exhausted));
       }
     }
     return Status::kSuccess;
