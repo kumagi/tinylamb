@@ -1152,6 +1152,38 @@ const std::array<uint8_t, 256>& GetOrBuildDictCodeOk(
   return *local_buf;
 }
 
+void ApplyDictCodeOkFilter(const TileColumnView& col,
+                           const std::array<uint8_t, 256>& code_ok, size_t n,
+                           bool lnulls, bool cur_first,
+                           std::vector<uint32_t>* cur_sel) {
+  const auto* codes = col.As<uint8_t>();
+  if (cur_first && n >= 256U) {
+    std::array<uint8_t, 32> bs32{};
+    for (uint32_t c = 0; c < 256U; ++c) {
+      if (code_ok[c] != 0U) {
+        bs32[c >> 3U] |= static_cast<uint8_t>(1U << (c & 7U));
+      }
+    }
+    try {
+      cur_sel->resize(n);
+      if (const std::optional<uint64_t> kept =
+              JitInt64Kernels::FilterDictCodesU8(
+                  codes, col.null_bm, bs32.data(), n, cur_sel->data());
+          kept.has_value()) {
+        cur_sel->resize(static_cast<size_t>(*kept));
+        return;
+      }
+      cur_sel->clear();
+    } catch (const std::bad_alloc&) {
+      cur_sel->clear();
+    }
+  }
+  FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
+    return (!lnulls || !col.IsNullPhysical(static_cast<uint32_t>(r))) &&
+           code_ok[codes[r]] != 0U;
+  });
+}
+
 bool TryFilterTypedTileSimple(
     const TileView& tile, const relational_detail::CompiledScanFilter& filter,
     std::vector<uint32_t>* out_sel,
@@ -1380,11 +1412,7 @@ bool TryFilterTypedTileSimple(
                   (*dst)[c] = match_sv(entries[c].View()) ? 1U : 0U;
                 }
               });
-          const auto* codes = col.As<uint8_t>();
-          FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
-            return (!lnulls || !col.IsNullPhysical(static_cast<uint32_t>(r))) &&
-                   code_ok[codes[r]] != 0U;
-          });
+          ApplyDictCodeOkFilter(col, code_ok, n, lnulls, cur_first, cur_sel);
         } else {
           const auto* sd = col.As<StringSlice>();
           FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
@@ -1423,11 +1451,7 @@ bool TryFilterTypedTileSimple(
                   (*dst)[c] = (m.negated ? !in_set : in_set) ? 1U : 0U;
                 }
               });
-          const auto* codes = col.As<uint8_t>();
-          FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
-            return (!lnulls || !col.IsNullPhysical(static_cast<uint32_t>(r))) &&
-                   code_ok[codes[r]] != 0U;
-          });
+          ApplyDictCodeOkFilter(col, code_ok, n, lnulls, cur_first, cur_sel);
         } else {
           const auto* sd = col.As<StringSlice>();
           FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
@@ -1501,11 +1525,7 @@ bool TryFilterTypedTileSimple(
                   (*dst)[c] = like_ok(entries[c].View()) ? 1U : 0U;
                 }
               });
-          const auto* codes = col.As<uint8_t>();
-          FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
-            return (!lnulls || !col.IsNullPhysical(static_cast<uint32_t>(r))) &&
-                   code_ok[codes[r]] != 0U;
-          });
+          ApplyDictCodeOkFilter(col, code_ok, n, lnulls, cur_first, cur_sel);
         } else {
           const auto* sd = col.As<StringSlice>();
           FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {

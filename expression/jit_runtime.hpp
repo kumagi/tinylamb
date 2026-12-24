@@ -715,6 +715,22 @@ class SharedOrcJitEngine {
   return 2U;
 }
 
+// Target-natural explicit SIMD lane width for 8-bit elements (DI-09):
+// AVX-512BW -> 64, AVX2 -> 32, SSSE3/NEON -> 16, else 0 (scalar fallback).
+[[nodiscard]] inline unsigned SimdLaneWidth8(
+    llvm::StringRef features) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+  if (features.contains("+avx512bw")) return 64U;
+  if (features.contains("+avx2")) return 32U;
+  if (features.contains("+ssse3")) return 16U;
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  if (features.contains("+neon")) return 16U;
+#else
+  (void)features;
+#endif
+  return 0U;
+}
+
 inline llvm::Function* IntrinsicDecl(llvm::Module* module,
                                      llvm::Intrinsic::ID id,
                                      llvm::ArrayRef<llvm::Type*> tys) {
@@ -1153,43 +1169,60 @@ struct IrUnit {
     }
     return out;
   }
+  // Emits a portable vectorized byte-table lookup (<64 x i8> AVX-512BW,
+  // <32 x i8> AVX2, <16 x i8> SSSE3 pshufb or NEON tbl1), returning nullptr
+  // when unsupported on the host/target.
+  [[nodiscard]] llvm::Value* TryEmitSimdByteLutVec(
+      llvm::Value* tbl_vec, llvm::Value* idx_vec, unsigned width,
+      std::string_view target_features) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (width == 64U &&
+        target_features.find("+avx512bw") != std::string_view::npos) {
+      return b.CreateCall(
+          Intrinsic(llvm::Intrinsic::x86_avx512_pshuf_b_512, {}),
+          {tbl_vec, idx_vec});
+    }
+    if (width == 32U &&
+        target_features.find("+avx2") != std::string_view::npos) {
+      return b.CreateCall(Intrinsic(llvm::Intrinsic::x86_avx2_pshuf_b, {}),
+                          {tbl_vec, idx_vec});
+    }
+    const bool has_ssse3 =
+        target_features.find("+ssse3") != std::string_view::npos ||
+        (target_features.find("+avx2") != std::string_view::npos &&
+         target_features.find("-ssse3") == std::string_view::npos);
+    if (width == 16U && has_ssse3) {
+      return b.CreateCall(Intrinsic(llvm::Intrinsic::x86_ssse3_pshuf_b_128, {}),
+                          {tbl_vec, idx_vec});
+    }
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    if (width == 16U &&
+        target_features.find("+neon") != std::string_view::npos) {
+      auto* vec_ty = llvm::FixedVectorType::get(i8, 16);
+      return b.CreateCall(
+          Intrinsic(llvm::Intrinsic::aarch64_neon_tbl1, {vec_ty}),
+          {tbl_vec, idx_vec});
+    }
+#else
+    (void)tbl_vec;
+    (void)idx_vec;
+    (void)width;
+    (void)target_features;
+#endif
+    return nullptr;
+  }
   // Emits a 16-byte SIMD table lookup (SSSE3/AVX2 pshufb or NEON tbl1) for
   // idx in [0, 15], returning nullptr when unsupported on the host/target.
   [[nodiscard]] llvm::Value* TryEmitSimdByteLut16(
       const std::array<uint8_t, 16>& bytes, llvm::Value* idx,
       std::string_view target_features) {
     auto* vec_ty = llvm::FixedVectorType::get(i8, 16);
-#if defined(__x86_64__) || defined(_M_X64)
-    const bool has_ssse3 =
-        target_features.find("+ssse3") != std::string_view::npos ||
-        (target_features.find("+avx2") != std::string_view::npos &&
-         target_features.find("-ssse3") == std::string_view::npos);
-    if (has_ssse3) {
-      auto* tbl = llvm::ConstantDataVector::get(*ctx, bytes);
-      auto* shuf_idx = b.CreateInsertElement(
-          llvm::Constant::getNullValue(vec_ty), b.CreateTrunc(idx, i8), I64(0));
-      auto* res_vec =
-          b.CreateCall(Intrinsic(llvm::Intrinsic::x86_ssse3_pshuf_b_128, {}),
-                       {tbl, shuf_idx});
-      return b.CreateExtractElement(res_vec, I64(0));
-    }
-#elif defined(__aarch64__) || defined(_M_ARM64)
-    if (target_features.find("+neon") != std::string_view::npos) {
-      auto* tbl = llvm::ConstantDataVector::get(*ctx, bytes);
-      auto* shuf_idx = b.CreateInsertElement(
-          llvm::Constant::getNullValue(vec_ty), b.CreateTrunc(idx, i8), I64(0));
-      auto* res_vec =
-          b.CreateCall(Intrinsic(llvm::Intrinsic::aarch64_neon_tbl1, {vec_ty}),
-                       {tbl, shuf_idx});
-      return b.CreateExtractElement(res_vec, I64(0));
-    }
-#else
-    (void)bytes;
-    (void)idx;
-    (void)target_features;
-    (void)vec_ty;
-#endif
-    return nullptr;
+    auto* tbl = llvm::ConstantDataVector::get(*ctx, bytes);
+    auto* shuf_idx = b.CreateInsertElement(llvm::Constant::getNullValue(vec_ty),
+                                           b.CreateTrunc(idx, i8), I64(0));
+    auto* res_vec = TryEmitSimdByteLutVec(tbl, shuf_idx, 16U, target_features);
+    return res_vec != nullptr ? b.CreateExtractElement(res_vec, I64(0))
+                              : nullptr;
   }
   std::shared_ptr<const CompiledModuleHandle> Compile(
       std::string_view dump_tag = {},

@@ -159,6 +159,14 @@ class JitInt64Kernels {
   [[nodiscard]] uint64_t RunPackedSelection(
       std::span<const JitPackedInput> columns, uint64_t count,
       const int64_t* literals, uint32_t* logical) const noexcept;
+  // DI-07 / DI-09: process-cached narrow i8 SIMD (AVX-512BW <64 x i8> /
+  // AVX2 <32 x i8> / SSSE3 & NEON <16 x i8>) u8 dictionary-code filter using
+  // vpshufb/tbl1 over a 256-bit code_ok bitset (32 bytes LE). Returns
+  // surviving row count in [0, count], or nullopt when LLVM/SIMD is
+  // unavailable or compilation fails (caller falls back to scalar).
+  [[nodiscard]] static std::optional<uint64_t> FilterDictCodesU8(
+      const uint8_t* codes, const uint64_t* null_bm, const uint8_t* bitset32,
+      uint64_t count, uint32_t* out_rows) noexcept;
   [[nodiscard]] uint64_t RunStage(
       const LambScalar::Input* inputs, const int64_t* literals,
       const uint32_t* selection, uint64_t count, int64_t* output,

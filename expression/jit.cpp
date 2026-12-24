@@ -21991,6 +21991,272 @@ int32_t JitInt64Kernels::CompareSortRows(const uint8_t* lhs,
   return CallJit(reinterpret_cast<Impl::SortCmpRowsFn>(raw_fn), lhs, rhs);
 }
 
+#ifdef TINYLAMB_HAS_LLVM
+namespace {
+using DictFilterU8Fn = uint64_t (*)(const uint8_t*, const uint64_t*,
+                                    const uint8_t*, uint64_t, uint32_t*);
+using DictFilterU8Cache =
+    jit_detail::SingleflightJitCache<uint8_t, CompiledModPtr>;
+
+DictFilterU8Cache& DictFilterU8JitCache() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const cache = new DictFilterU8Cache(8, size_t{4} << 20);
+  return *cache;
+}
+
+CompiledModPtr EmitDictFilterU8Module(jit_detail::JitCompileTier tier) {
+  if constexpr (std::endian::native != std::endian::little) {
+    return nullptr;
+  } else {
+    InitializeLlvm();
+    const auto feats_opt = jit_detail::TryGetHostTargetFeaturesLE();
+    if (!feats_opt.has_value()) {
+      return nullptr;
+    }
+    const std::string_view feats = *feats_opt;
+    const unsigned w = jit_detail::SimdLaneWidth8(feats);
+    if (w != 16U && w != 32U && w != 64U) {
+      return nullptr;
+    }
+    IrUnit u("tinylamb_dict_filter_u8");
+    auto* fty = llvm::FunctionType::get(
+        u.i64, {u.ptr, u.ptr, u.ptr, u.i64, u.ptr}, false);
+    auto* fn = llvm::Function::Create(fty, llvm::Function::ExternalLinkage,
+                                      "tinylamb_dict_filter_u8", *u.mod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    if (tier != jit_detail::JitCompileTier::kTierD) {
+      for (unsigned i : {0U, 1U, 2U, 4U}) {
+        jit_detail::AddNoCaptureParamAttr(fn, i);
+      }
+      fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+      fn->addParamAttr(1, llvm::Attribute::ReadOnly);
+      fn->addParamAttr(2, llvm::Attribute::ReadOnly);
+      fn->addParamAttr(4, llvm::Attribute::WriteOnly);
+    }
+    Val* codes = fn->getArg(0);
+    Val* null_bm = fn->getArg(1);
+    Val* bitset32 = fn->getArg(2);
+    Val* count = fn->getArg(3);
+    Val* out_rows = fn->getArg(4);
+
+    auto* entry = u.BB(fn, "entry");
+    auto* vec_hdr = u.BB(fn, "vec.hdr");
+    auto* vec_body = u.BB(fn, "vec.body");
+    auto* vec_null = u.BB(fn, "vec.null");
+    auto* vec_emit = u.BB(fn, "vec.emit");
+    auto* emit_hdr = u.BB(fn, "emit.hdr");
+    auto* emit_body = u.BB(fn, "emit.body");
+    auto* vec_latch = u.BB(fn, "vec.latch");
+    auto* tail_hdr = u.BB(fn, "tail.hdr");
+    auto* tail_body = u.BB(fn, "tail.body");
+    auto* tail_check = u.BB(fn, "tail.check");
+    auto* tail_store = u.BB(fn, "tail.store");
+    auto* tail_next = u.BB(fn, "tail.next");
+    auto* done = u.BB(fn, "done");
+
+    SetIP(u, entry);
+    auto* v16_ty = llvm::FixedVectorType::get(u.i8, 16);
+    auto* vw_ty = llvm::FixedVectorType::get(u.i8, w);
+    auto* mask_ty = w == 64U ? u.i64 : (w == 32U ? u.i32 : u.i16);
+    const unsigned shift_w = w == 64U ? 6U : (w == 32U ? 5U : 4U);
+    const uint64_t all_w_bits = w == 64U ? ~uint64_t{0} : ((1ULL << w) - 1ULL);
+
+    auto bcast16 = [&](Val* v16) -> Val* {
+      if (w == 16U) return v16;
+      std::vector<int> idx;
+      idx.reserve(w);
+      for (unsigned j = 0; j < w; ++j) idx.push_back(static_cast<int>(j & 15U));
+      return u.b.CreateShuffleVector(v16, v16, idx);
+    };
+    auto* tbl0_16 = u.b.CreateAlignedLoad(v16_ty, bitset32, llvm::Align(1));
+    auto* tbl1_16 = u.b.CreateAlignedLoad(
+        v16_ty, u.b.CreateInBoundsGEP(u.i8, bitset32, u.I64(16)),
+        llvm::Align(1));
+    const std::array<uint8_t, 16> pow2_arr = {1, 2, 4, 8, 16, 32, 64, 128,
+                                              1, 2, 4, 8, 16, 32, 64, 128};
+    Val* tbl0 = bcast16(tbl0_16);
+    Val* tbl1 = bcast16(tbl1_16);
+    Val* pow2 = bcast16(llvm::ConstantDataVector::get(*u.ctx, pow2_arr));
+    Val* splat3 = llvm::ConstantVector::getSplat(
+        llvm::ElementCount::getFixed(w), u.b.getInt8(3));
+    Val* splat7 = llvm::ConstantVector::getSplat(
+        llvm::ElementCount::getFixed(w), u.b.getInt8(7));
+    Val* splat16 = llvm::ConstantVector::getSplat(
+        llvm::ElementCount::getFixed(w), u.b.getInt8(16));
+    Val* splat80 = llvm::ConstantVector::getSplat(
+        llvm::ElementCount::getFixed(w), u.b.getInt8(0x80));
+    Val* vzero = llvm::Constant::getNullValue(vw_ty);
+    Val* has_null = u.Ne(null_bm, llvm::ConstantPointerNull::get(u.ptr));
+    Br(u, vec_hdr);
+
+    SetIP(u, vec_hdr);
+    auto* i_vec = u.b.CreatePHI(u.i64, 2, "i.vec");
+    auto* o_vec = u.b.CreatePHI(u.i64, 2, "o.vec");
+    i_vec->addIncoming(u.I64(0), entry);
+    o_vec->addIncoming(u.I64(0), entry);
+    CBr(u, u.Ule(u.Add(i_vec, u.I64(w)), count), vec_body, tail_hdr);
+
+    SetIP(u, vec_body);
+    auto* code_v = u.b.CreateAlignedLoad(
+        vw_ty, u.b.CreateInBoundsGEP(u.i8, codes, i_vec), llvm::Align(1));
+    Val* byte_idx = u.b.CreateLShr(code_v, splat3);
+#if defined(__x86_64__) || defined(_M_X64)
+    Val* idx0 = u.b.CreateSelect(u.b.CreateICmpUGE(byte_idx, splat16), splat80,
+                                 byte_idx);
+#else
+    Val* idx0 = byte_idx;
+#endif
+    Val* idx1 = u.b.CreateSub(byte_idx, splat16);
+    Val* b0 = u.TryEmitSimdByteLutVec(tbl0, idx0, w, feats);
+    Val* b1 = u.TryEmitSimdByteLutVec(tbl1, idx1, w, feats);
+    if (b0 == nullptr || b1 == nullptr) {
+      return nullptr;
+    }
+    Val* byte_val = u.b.CreateOr(b0, b1);
+    Val* bit_mask =
+        u.TryEmitSimdByteLutVec(pow2, u.b.CreateAnd(code_v, splat7), w, feats);
+    if (bit_mask == nullptr) {
+      return nullptr;
+    }
+    Val* hit_v = u.b.CreateICmpNE(u.b.CreateAnd(byte_val, bit_mask), vzero);
+    Val* hit_raw = u.b.CreateBitCast(hit_v, mask_ty);
+    Val* hit_m = u.b.CreateZExt(hit_raw, u.i64);
+    CBr(u, has_null, vec_null, vec_emit);
+
+    SetIP(u, vec_null);
+    Val* nw_ptr =
+        u.b.CreateInBoundsGEP(mask_ty, null_bm, u.LShr(i_vec, u.I64(shift_w)));
+    Val* nw = u.b.CreateZExt(
+        u.b.CreateAlignedLoad(mask_ty, nw_ptr, llvm::Align(w / 8U)), u.i64);
+    Val* masked_m = u.And(hit_m, u.Xor(nw, u.I64(all_w_bits)));
+    Br(u, vec_emit);
+
+    SetIP(u, vec_emit);
+    Val* live_m = u.Phi2(u.i64, hit_m, vec_body, masked_m, vec_null);
+    Br(u, emit_hdr);
+
+    SetIP(u, emit_hdr);
+    auto* m_phi = u.b.CreatePHI(u.i64, 2, "m.phi");
+    auto* o_emit = u.b.CreatePHI(u.i64, 2, "o.emit");
+    m_phi->addIncoming(live_m, vec_emit);
+    o_emit->addIncoming(o_vec, vec_emit);
+    CBr(u, u.Ne(m_phi, u.I64(0)), emit_body, vec_latch);
+
+    SetIP(u, emit_body);
+    Val* bit = u.b.CreateCall(u.Intrinsic(Intr::cttz, {u.i64}),
+                              {m_phi, u.b.getTrue()});
+    Val* row_u32 = u.b.CreateTrunc(u.Add(i_vec, bit), u.i32);
+    auto* st = u.b.CreateStore(row_u32,
+                               u.b.CreateInBoundsGEP(u.i32, out_rows, o_emit));
+    st->setAlignment(llvm::Align(alignof(uint32_t)));
+    m_phi->addIncoming(u.And(m_phi, u.Sub(m_phi, u.I64(1))), emit_body);
+    o_emit->addIncoming(u.Add(o_emit, u.I64(1)), emit_body);
+    Br(u, emit_hdr);
+
+    SetIP(u, vec_latch);
+    i_vec->addIncoming(u.Add(i_vec, u.I64(w)), vec_latch);
+    o_vec->addIncoming(o_emit, vec_latch);
+    Br(u, vec_hdr);
+
+    SetIP(u, tail_hdr);
+    auto* i_tail = u.b.CreatePHI(u.i64, 2, "i.tail");
+    auto* o_tail = u.b.CreatePHI(u.i64, 2, "o.tail");
+    i_tail->addIncoming(i_vec, vec_hdr);
+    o_tail->addIncoming(o_vec, vec_hdr);
+    CBr(u, u.Ult(i_tail, count), tail_body, done);
+
+    SetIP(u, tail_body);
+    auto* t_null_chk = u.BB(fn, "tail.null");
+    CBr(u, has_null, t_null_chk, tail_check);
+
+    SetIP(u, t_null_chk);
+    Val* t_nw = u.LoadAt(u.i64, null_bm, u.LShr(i_tail, u.I64(6)));
+    Val* t_is_null =
+        u.Ne(u.And(u.LShr(t_nw, u.And(i_tail, u.I64(63))), u.I64(1)), u.I64(0));
+    CBr(u, t_is_null, tail_next, tail_check);
+
+    SetIP(u, tail_check);
+    Val* tc = u.Z64(u.LoadAt(u.i8, codes, i_tail));
+    Val* t_byte = u.Z64(u.LoadAt(u.i8, bitset32, u.LShr(tc, u.I64(3))));
+    Val* t_hit =
+        u.Ne(u.And(u.LShr(t_byte, u.And(tc, u.I64(7))), u.I64(1)), u.I64(0));
+    CBr(u, t_hit, tail_store, tail_next);
+
+    SetIP(u, tail_store);
+    auto* tst = u.b.CreateStore(u.b.CreateTrunc(i_tail, u.i32),
+                                u.b.CreateInBoundsGEP(u.i32, out_rows, o_tail));
+    tst->setAlignment(llvm::Align(alignof(uint32_t)));
+    Val* o_inc = u.Add(o_tail, u.I64(1));
+    Br(u, tail_next);
+
+    SetIP(u, tail_next);
+    auto* o_next = u.b.CreatePHI(u.i64, 3, "o.next");
+    o_next->addIncoming(o_tail, t_null_chk);
+    o_next->addIncoming(o_tail, tail_check);
+    o_next->addIncoming(o_inc, tail_store);
+    i_tail->addIncoming(u.Add(i_tail, u.I64(1)), tail_next);
+    o_tail->addIncoming(o_next, tail_next);
+    Br(u, tail_hdr);
+
+    SetIP(u, done);
+    Ret(u, o_tail);
+    return u.Compile("tinylamb_dict_filter_u8", tier);
+  }
+}
+}  // namespace
+
+std::optional<uint64_t> JitInt64Kernels::FilterDictCodesU8(
+    const uint8_t* codes, const uint64_t* null_bm, const uint8_t* bitset32,
+    uint64_t count, uint32_t* out_rows) noexcept {
+  if (count == 0) {
+    return uint64_t{0};
+  }
+  if (codes == nullptr || bitset32 == nullptr || out_rows == nullptr ||
+      count > uint64_t{UINT32_MAX} || !Available()) {
+    return std::nullopt;
+  }
+  if constexpr (std::endian::native != std::endian::little) {
+    return std::nullopt;
+  } else {
+    try {
+      const auto tier =
+          jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierA);
+      const auto key =
+          static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
+                               (jit_detail::IsJitOptDisabled() ? 1U : 0U));
+      auto handle = DictFilterU8JitCache().GetOrCompile(
+          key, [tier] { return EmitDictFilterU8Module(tier); },
+          [](const CompiledModPtr& h) noexcept {
+            return h ? h->ChargedBytes() : size_t{0};
+          });
+      if (!handle) {
+        return std::nullopt;
+      }
+      auto fn = handle->Lookup<DictFilterU8Fn>("tinylamb_dict_filter_u8");
+      if (fn == nullptr) {
+        return std::nullopt;
+      }
+      handle->RecordExecution(count);
+      return CallJit(fn, codes, null_bm, bitset32, count, out_rows);
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+}
+#else
+std::optional<uint64_t> JitInt64Kernels::FilterDictCodesU8(const uint8_t*,
+                                                           const uint64_t*,
+                                                           const uint8_t*,
+                                                           uint64_t count,
+                                                           uint32_t*) noexcept {
+  if (count == 0) {
+    return uint64_t{0};
+  }
+  return std::nullopt;
+}
+#endif
+
 size_t JitDefaultThresholdRows() noexcept {
   return ParseJitRowThresholdEnv("TINYLAMB_JIT_THRESHOLD_ROWS", 1'024);
 }

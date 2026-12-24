@@ -20331,4 +20331,105 @@ TEST(JitTest, MB15OrphanBytesAndIdlePoolBudgetAccounting) {
   }
 }
 
+TEST(JitTest, DI07DI09NarrowI8SimdDictCodeFilterParityAndIr) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const std::string dump_dir =
+      "/tmp/tinylamb_di09_dump_" + std::to_string(getpid());
+  std::filesystem::remove_all(dump_dir);
+  const ScopeExit cleanup([&] { std::filesystem::remove_all(dump_dir); });
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(
+      SIZE_MAX, jit_detail::JitCacheRegistry::Mode::kReleaseCode);
+
+  std::vector<uint8_t> codes(1024);
+  std::vector<uint64_t> null_bm(16, 0ULL);
+  for (size_t i = 0; i < codes.size(); ++i) {
+    codes[i] = static_cast<uint8_t>((i * 37U + 11U) & 0xFFU);
+    if (i % 13U == 0U || i == 63U || i == 64U || i == 1023U) {
+      null_bm[i >> 6U] |= (1ULL << (i & 63U));
+    }
+  }
+  const std::array<size_t, 12> counts = {0,  1,  15, 16,  31,  32,
+                                         63, 64, 65, 255, 256, 1024};
+  const std::array<uint8_t, 32> empty_bs{};
+  std::array<uint8_t, 32> full_bs{};
+  full_bs.fill(0xFFU);
+  std::array<uint8_t, 32> mixed_bs{};
+  for (uint32_t c = 0; c < 256U; ++c) {
+    if (c == 0U || c == 7U || c == 15U || c == 16U || c == 127U || c == 128U ||
+        c == 200U || c == 255U || (c % 11U == 3U)) {
+      mixed_bs[c >> 3U] |= static_cast<uint8_t>(1U << (c & 7U));
+    }
+  }
+  bool ran_simd = false;
+  std::string ir_dump;
+  {
+    const ScopedEnvVar dump_env("TINYLAMB_JIT_DUMP_DIR", dump_dir.c_str());
+    for (const auto& bs : {empty_bs, full_bs, mixed_bs}) {
+      for (bool with_nulls : {false, true}) {
+        for (size_t cnt : counts) {
+          std::vector<uint32_t> got(cnt, UINT32_MAX);
+          const auto res = JitInt64Kernels::FilterDictCodesU8(
+              codes.data(), with_nulls ? null_bm.data() : nullptr, bs.data(),
+              cnt, got.data());
+          if (!res.has_value()) {
+            continue;
+          }
+          if (cnt > 0U) {
+            ran_simd = true;
+          }
+          std::vector<uint32_t> exp;
+          for (size_t i = 0; i < cnt; ++i) {
+            if (with_nulls &&
+                ((null_bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL) {
+              continue;
+            }
+            const uint8_t c = codes[i];
+            if (((bs[c >> 3U] >> (c & 7U)) & 1U) != 0U) {
+              exp.push_back(static_cast<uint32_t>(i));
+            }
+          }
+          got.resize(static_cast<size_t>(*res));
+          EXPECT_EQ(got, exp) << "cnt=" << cnt << " nulls=" << with_nulls;
+        }
+      }
+    }
+  }
+  if (std::filesystem::exists(dump_dir)) {
+    for (const auto& ent : std::filesystem::directory_iterator(dump_dir)) {
+      const std::string fname = ent.path().filename().string();
+      if (ent.path().extension() == ".ll" && !fname.ends_with(".pre.ll")) {
+        std::ifstream ifs(ent.path());
+        ir_dump.assign(std::istreambuf_iterator<char>(ifs),
+                       std::istreambuf_iterator<char>());
+        break;
+      }
+    }
+  }
+
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+  if (__builtin_cpu_supports("ssse3")) {
+    EXPECT_TRUE(ran_simd);
+  }
+#endif
+  if (ran_simd) {
+    ASSERT_FALSE(ir_dump.empty());
+    const bool has_narrow_vec =
+        ir_dump.find("<64 x i8>") != std::string::npos ||
+        ir_dump.find("<32 x i8>") != std::string::npos ||
+        ir_dump.find("<16 x i8>") != std::string::npos;
+    EXPECT_TRUE(has_narrow_vec);
+#if defined(__x86_64__) || defined(_M_X64)
+    EXPECT_NE(ir_dump.find("pshuf.b"), std::string::npos);
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    EXPECT_NE(ir_dump.find("tbl1"), std::string::npos);
+#endif
+    EXPECT_EQ(ir_dump.find("inttoptr"), std::string::npos);
+  }
+  uint32_t dummy_out = 0;
+  EXPECT_FALSE(JitInt64Kernels::FilterDictCodesU8(
+                   codes.data(), nullptr, full_bs.data(),
+                   uint64_t{UINT32_MAX} + 1ULL, &dummy_out)
+                   .has_value());
+}
+
 }  // namespace tinylamb
