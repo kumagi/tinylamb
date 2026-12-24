@@ -19191,6 +19191,34 @@ TEST(HighProgramTest, WorkingSetSizesBitmapWindowVarcharAndMeasuredScans) {
   EXPECT_GE(
       join_ws(make_scan(HighOp::kIndexScan, 5, true, fresh_gen + 1, 5, 5)),
       kFloor);
+
+  // Plain OocBandJoinSource (ie_left_expr2 == nullptr) sizes WorkingSet from
+  // 2x right input plus optional matched bitset for RIGHT/FULL outer joins.
+  auto band_ws = [&](JoinKind kind, size_t r_rows) {
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = kind;
+    hj->left_keys = {ColumnName("t", "k")};
+    hj->right_keys = {ColumnName("t", "k")};
+    hj->comparison = BinaryOperation::kLessThan;
+    LambOp band;
+    band.op = HighOp::kBandJoin;
+    band.schema = sc + sc;
+    band.inputs = {{0, {}, {}}, {1, {}, {}}};
+    band.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+    HighProgram p(
+        {make_scan(HighOp::kScan, r_rows, true, fresh_gen, r_rows, r_rows),
+         make_scan(HighOp::kScan, r_rows, true, fresh_gen, r_rows, r_rows),
+         band});
+    EXPECT_SUCCESS(p.GetStatus());
+    return p.Instructions().back().working_set_bytes;
+  };
+  const size_t r_rows = 1000;
+  const size_t inner_ws = band_ws(JoinKind::kInner, r_rows);
+  const size_t right_ws = band_ws(JoinKind::kRightOuter, r_rows);
+  const size_t full_ws = band_ws(JoinKind::kFullOuter, r_rows);
+  EXPECT_GT(inner_ws, 0U);
+  EXPECT_EQ(right_ws, inner_ws + (r_rows + 7) / 8);
+  EXPECT_EQ(full_ws, inner_ws + (r_rows + 7) / 8);
   ASSERT_SUCCESS(ro.Abort());
 }
 

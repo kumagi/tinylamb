@@ -2050,9 +2050,20 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
       return build.KnownEmpty() ? total : std::max(total, size_t{4} << 20);
     }
     case HighOp::kBandJoin: {
-      if (n.inputs.size() != 2 || !n.Join() ||
-          n.Join()->ie_left_expr2 == nullptr) {
+      if (n.inputs.size() != 2 || !n.Join()) {
         return 0;
+      }
+      if (n.Join()->ie_left_expr2 == nullptr) {
+        // Plain OocBandJoinSource buffers the right input plus an optional
+        // matched bitset for RIGHT/FULL outer joins.
+        const size_t right = n.inputs[1].producer;
+        const size_t right_rows = high.Cardinality(right).rows.value_or(0);
+        const bool track_right = n.Join()->kind == JoinKind::kRightOuter ||
+                                 n.Join()->kind == JoinKind::kFullOuter;
+        const size_t bitset_bytes =
+            track_right ? (right_rows / 8 + (right_rows % 8 != 0 ? 1 : 0)) : 0;
+        return SaturatingAdd(SaturatingMul(floor(right, bytes(right, 16)), 2),
+                             bitset_bytes);
       }
       // OocIEJoinSource splits OperatorBudgetBytes() across left/right
       // ExternalSorters and the in-memory right block bitset.
