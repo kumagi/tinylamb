@@ -1037,6 +1037,19 @@ std::vector<Col> CollectNodeOutputCols(
         out.emplace_back("", ne.name);
       }
     }
+    if (op == LO::kAggregation) {
+      for (const Expr& g : e.grouping_sets) {
+        if (g && g->Type() == TT::kColumnValue) {
+          const Col& gc = g->AsColumnValue().GetColumnName();
+          const bool dup = rg::any_of(out, [&](const Col& c) {
+            return c == gc || (c.schema.empty() && c.name == gc.name);
+          });
+          if (!dup) {
+            out.push_back(gc);
+          }
+        }
+      }
+    }
     return out;
   }
   if (op == LO::kDistinct && !e.target_list.empty()) {

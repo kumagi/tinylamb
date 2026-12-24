@@ -6463,7 +6463,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           best_df = std::move(right_df);
         }
       }
-      if (best_df.has_value()) {
+      if (best_df.has_value() && best_df->cost <= cost) {
         if (best_df->build_l && kind == JK::kSemi) {
           // ForcesRightBuild runs before dynamic_filter_ in BuildLeft(), so
           // kSemi left-build DF must also request PreferBuildLeft().

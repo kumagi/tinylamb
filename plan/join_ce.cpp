@@ -2031,6 +2031,9 @@ namespace {
 
 bool SnapshotSubsetMayBeCyclic(const LpBoundSnapshot& snap,
                                const plan_ir::RelBitSet& subset_bits) {
+  if (snap.rels.size() > stats::kMaxLpQueryRels) {
+    return true;
+  }
   std::array<uint8_t, stats::kMaxLpQueryRels> snap_to_sub{};
   snap_to_sub.fill(stats::kMaxLpQueryRels);
   uint8_t n = 0;

@@ -362,7 +362,9 @@ std::optional<double> ComputeLocalLpBound(
           sc.GetColumn(ci).GetConstraint().IsUnique()) {
         q.constraints.push_back({static_cast<uint8_t>(i), vbit, 0, 1.0});
       }
-      if (ci >= ts.Columns() || !ts.Column(ci).IsMeasured()) {
+      if (ci >= ts.Columns() || !ts.IsMeasured() || ts.IsSampled() ||
+          atom_plans[i]->EmitRowCount() > ts.Rows() ||
+          !ts.Column(ci).IsMeasured()) {
         continue;
       }
       const ColumnStats& cs = ts.Column(ci);
