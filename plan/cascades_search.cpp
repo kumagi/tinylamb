@@ -51,11 +51,13 @@
 #include "plan/cascades.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/empty_plan.hpp"
+#include "plan/free_join_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/incremental_sort_plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
+#include "plan/join_ce.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
 #include "plan/output_statistics.hpp"
@@ -3566,6 +3568,9 @@ double ComputeCombinedStartup(const LE& e, const PlanAlternative& alt,
               .startup);
     }
   }
+  if (pk == PlanKind::kFreeJoin) {
+    return total_cost;
+  }
   if (alt.child_cost_override.has_value()) {
     return std::min(total_cost, kids[0].startup_cost);
   }
@@ -4060,14 +4065,16 @@ std::optional<BestPlan> SearchEngine::Optimize(GroupId root,
     effective_step_budget_ = step_budget_;
   } else {
     // 2C complexity-proportional search budget: small queries get a compact
-    // budget; multi-join/agg/window/correlated queries scale up to
-    // kMaxExploreRuleSteps, and physical evaluation scales under the same
+    // budget; multi-join/agg/window/correlated queries scale monotonically up
+    // to kMaxExploreRuleSteps, and physical evaluation scales under the same
     // policy while preserving headroom.
+    constexpr size_t kMediumExploreRuleSteps = 32768;
+    static_assert(kMediumExploreRuleSteps < kMaxExploreRuleSteps);
     size_t dyn = 4096;
     if (rels >= 5 || query_complexity_score_ >= 12) {
       dyn = kMaxExploreRuleSteps;
     } else if (rels >= 3 || query_complexity_score_ >= 6) {
-      dyn = 65536;
+      dyn = kMediumExploreRuleSteps;
     } else if (rels == 2 || query_complexity_score_ >= 3) {
       dyn = 16384;
     }
@@ -5239,18 +5246,23 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                              bool can_use_uncond_lb) -> double {
     ch_g = memo_.FindGroup(ch_g);
     double lb = 0.0;
-    if (ch_props.limit_hint == kMaxSize && ch_props.ordering.empty()) {
+    bool found_exact_ordered = false;
+    if (ch_props.limit_hint == kMaxSize) {
       const GroupPropKey ck = MakeGroupPropKey(ch_g, ch_props);
       if (const auto it = best_.find(ck); it != best_.end()) {
         const MemoizedBest& en = it->second;
         if (en.exact && en.best && std::isfinite(en.best->cost)) {
           lb = std::max(lb, en.best->cost);
-        } else if (!en.exact && std::isfinite(en.failed_lower_bound)) {
+          found_exact_ordered = !ch_props.ordering.empty();
+        } else if (!en.exact &&
+                   (ch_props.ordering.empty() || ch_props.ordering_required) &&
+                   std::isfinite(en.failed_lower_bound)) {
           lb = std::max(lb, en.failed_lower_bound);
         }
       }
     }
-    if (can_use_uncond_lb && ch_props.limit_hint == kMaxSize &&
+    if (!found_exact_ordered && can_use_uncond_lb &&
+        ch_props.limit_hint == kMaxSize &&
         ch_props.distribution == Distribution::kAny &&
         ch_props.transfer == TransferMode::kOff &&
         ch_props.bag == BagForm::kRows && ch_g < group_min_lb_.size() &&
@@ -5413,6 +5425,11 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
     task_stack.push_back(
         SearchTask{.kind = TaskKind::kOptimizeGroup, .idx = child_fid});
   };
+
+  // Tracks cost_breakdown for plans owned by `best_` so multi-way FreeJoin
+  // alternatives can aggregate actual atom breakdowns instead of discarded
+  // binary child join breakdowns.
+  FlatHashMap<const PlanBase*, cost_model::PlanCost> plan_breakdowns;
 
   if (optimizing_mode) {
     frames.push_back(OptFrame{.g = root_g,
@@ -6178,14 +6195,22 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           if (f.best || !f.any_pruned) {
             best_[f.key] = MemoizedBest{
                 .exact = true, .failed_lower_bound = 0.0, .best = f.best};
+            if (f.best && f.best->plan) {
+              plan_breakdowns[f.best->plan.get()] = f.best->cost_breakdown;
+            }
           } else {
             out.pruned = true;
             if (!f.need_ord && f.over_ub_best &&
                 f.over_ub_score <= f.min_skipped_lb) {
               out.pruned_lb = f.over_ub_score;
+              const PlanBase* ov_ptr = f.over_ub_best->plan.get();
+              const cost_model::PlanCost ov_bd = f.over_ub_best->cost_breakdown;
               best_[f.key] = MemoizedBest{.exact = true,
                                           .failed_lower_bound = 0.0,
                                           .best = std::move(f.over_ub_best)};
+              if (ov_ptr != nullptr) {
+                plan_breakdowns[ov_ptr] = ov_bd;
+              }
             } else if (std::isfinite(f.ub)) {
               const double lb = std::isfinite(f.min_pruned_lb)
                                     ? std::max(f.ub, f.min_pruned_lb)
@@ -6283,11 +6308,93 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           return tit != ctx.tables.end() && tit->second != nullptr &&
                  tit->second->IndexCount() > 0;
         };
+        const bool index_join_eligible_op =
+            (e.operation == LO::kJoin && e.join_type == 0) ||
+            (e.operation == LO::kOuterJoin && e.join_type == 0) ||
+            e.operation == LO::kSemiJoin ||
+            (e.operation == LO::kAntiJoin &&
+             e.join_type != static_cast<uint8_t>(JoinKind::kNullAwareAnti));
         const bool right_child_may_override =
-            e.operation == LO::kJoin && e.join_type == 0 &&
-            e.children.size() == 2 &&
+            index_join_eligible_op && e.children.size() == 2 &&
             (ctx.implementation_rules == nullptr ||
-             is_single_indexed_group(e.children[1]));
+             (!f.props.require_row_position &&
+              is_single_indexed_group(e.children[1])));
+        const auto memo_group_may_be_cyclic = [&]() -> bool {
+          if (ctx.ce_cache != nullptr && ctx.ce_cache->lp_snap != nullptr) {
+            return EvalCachedLpSnapshotMayBeCyclic(ctx.ce_cache, mg.rel_bits);
+          }
+          if (!mg.tag.empty() || mg.relations.size() < 3) {
+            return true;
+          }
+          const std::vector<Expr> conjs = memo_.ConjunctsWithin(mg.rel_bits);
+          if (conjs.empty()) {
+            return true;
+          }
+          const size_t nr = mg.relations.size();
+          std::vector<size_t> parent(nr);
+          for (size_t i = 0; i < nr; ++i) {
+            parent[i] = i;
+          }
+          const auto dsu_find = [&](size_t x) {
+            while (parent[x] != x) {
+              parent[x] = parent[parent[x]];
+              x = parent[x];
+            }
+            return x;
+          };
+          std::unordered_set<uint64_t> seen_pairs;
+          for (const Expr& c : conjs) {
+            if (!c) {
+              continue;
+            }
+            size_t hits = 0;
+            size_t u = 0;
+            size_t v = 0;
+            for (const Col& col : c->TouchedColumns()) {
+              if (col.schema.empty()) {
+                return true;
+              }
+              const auto it = rg::find(mg.relations, col.schema);
+              if (it == mg.relations.end()) {
+                return true;
+              }
+              const size_t idx = static_cast<size_t>(it - mg.relations.begin());
+              if (hits == 0) {
+                u = idx;
+                hits = 1;
+              } else if (hits == 1 && idx != u) {
+                v = idx;
+                hits = 2;
+              } else if (idx != u && idx != v) {
+                return true;
+              }
+            }
+            if (hits < 2) {
+              continue;
+            }
+            if (u > v) {
+              std::swap(u, v);
+            }
+            const uint64_t pk = (static_cast<uint64_t>(u) << 32U) | v;
+            if (!seen_pairs.insert(pk).second) {
+              continue;
+            }
+            const size_t ru = dsu_find(u);
+            const size_t rv = dsu_find(v);
+            if (ru == rv) {
+              return true;
+            }
+            parent[rv] = ru;
+          }
+          return false;
+        };
+        const bool free_join_may_override =
+            e.operation == LO::kJoin && e.join_type == 0 &&
+            e.children.size() == 2 && mg.relations.size() >= 3 &&
+            ctx.distribution == nullptr && !f.props.ordering_required &&
+            (ctx.implementation_rules == nullptr ||
+             (ctx.implementation_rules->Contains("free_join") &&
+              memo_group_may_be_cyclic()));
         const bool distinct_child_may_override =
             e.operation == LO::kDistinct && e.children.size() == 1 &&
             (ctx.implementation_rules == nullptr ||
@@ -6304,7 +6411,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             is_cte_anchor &&
             rg::binary_search(item.child_props[1].forced_inline_ctes, e.cte_id);
         const auto child_may_override = [&](size_t t) -> bool {
-          return (right_child_may_override && t == 1) ||
+          return free_join_may_override ||
+                 (right_child_may_override && t == 1) ||
                  ((distinct_child_may_override || agg_child_may_override) &&
                   t == 0) ||
                  (is_cte_anchor && t == 0) ||
@@ -6515,7 +6623,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           break;
         }
         const double min_cc =
-            right_child_may_override && !f.kids.empty() ? f.kids[0].cost
+            free_join_may_override                          ? 0.0
+            : (right_child_may_override && !f.kids.empty()) ? f.kids[0].cost
             : (distinct_child_may_override || agg_child_may_override) ? 0.0
             : (is_cte_anchor && f.kids.size() == 2) ? f.kids[1].cost
             : (e.operation == LO::kLimit && f.kids.size() == 1)
@@ -6630,7 +6739,25 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                     for (const BestPlan& kp : f.kids) {
                       combined_bd += kp.cost_breakdown;
                     }
-                  } else if (e.operation == LO::kJoin && f.kids.size() == 2) {
+                  } else if (alt.plan->NodeKind() == PlanKind::kFreeJoin) {
+                    const auto* fj =
+                        static_cast<const FreeJoinPlan*>(alt.plan.get());
+                    for (const FreeJoinAtom& atom : fj->Atoms()) {
+                      if (!atom.input) {
+                        continue;
+                      }
+                      if (const auto pit =
+                              plan_breakdowns.find(atom.input.get());
+                          pit != plan_breakdowns.end()) {
+                        combined_bd += pit->second;
+                      } else if (const auto ac =
+                                     atom.input->ExplainInfo().cumulative_cost;
+                                 ac.has_value() && std::isfinite(*ac) &&
+                                 *ac > 0.0) {
+                        combined_bd.seq_io += *ac;
+                      }
+                    }
+                  } else if (index_join_eligible_op && f.kids.size() == 2) {
                     combined_bd += f.kids[0].cost_breakdown;
                   } else if (e.operation == LO::kCteAnchor &&
                              f.kids.size() == 2) {
@@ -6640,6 +6767,21 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                             f.kids[1].cost) {
                       combined_bd += f.kids[0].cost_breakdown;
                     }
+                  } else if (e.operation == LO::kLimit && f.kids.size() == 1 &&
+                             alt.child_cost_override.value_or(0.0) > 0.0 &&
+                             f.kids[0].cost > 0.0) {
+                    const double ratio = std::clamp(
+                        alt.child_cost_override.value_or(0.0) / f.kids[0].cost,
+                        0.0, 1.0);
+                    combined_bd.cpu += f.kids[0].cost_breakdown.cpu * ratio;
+                    combined_bd.seq_io +=
+                        f.kids[0].cost_breakdown.seq_io * ratio;
+                    combined_bd.rand_io +=
+                        f.kids[0].cost_breakdown.rand_io * ratio;
+                    combined_bd.mem_bw +=
+                        f.kids[0].cost_breakdown.mem_bw * ratio;
+                    combined_bd.spill_io +=
+                        f.kids[0].cost_breakdown.spill_io * ratio;
                   }
                 }
                 combined_bd.startup = startup_cost;

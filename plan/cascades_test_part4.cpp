@@ -19,6 +19,7 @@
 #include "plan/aggregation_plan.hpp"
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
+#include "plan/free_join_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/ir/column_id.hpp"
 #include "plan/join_order/dphyp.hpp"
@@ -9137,6 +9138,308 @@ TEST(CascadesTest, SingletonWindowFoldAndCountStarUniqueAggElimRegressions) {
   const auto& dw_e = md.Get(dd_e.children[0]).expressions.front();
   ASSERT_EQ(dw_e.operation, LogicalOperator::kProjection);
   EXPECT_EQ(dw_e.target_list.size(), 4U);
+}
+
+TEST(CascadesTest,
+     BranchAndBoundSoundnessForIndexJoinFreeJoinExploreBudgetAndOrderedLb) {
+  auto make_stub = [](const std::string& name = "stub") -> Plan {
+    return std::make_shared<ValuesPlan>(
+        Schema(name, {Column("k", ValueType::kInt64)}), std::vector<Row>{});
+  };
+  const RuleSet empty_rules;
+  const Expression eq_lr = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("r", "k")));
+
+  // 1. B&B does NOT over-prune IndexJoin on LEFT / SEMI / ANTI joins when the
+  //    right child exceeds the current upper bound, and preserves left-child
+  //    cost_breakdown in combined_bd.
+  for (const LogicalOperator op :
+       {LogicalOperator::kOuterJoin, LogicalOperator::kSemiJoin,
+        LogicalOperator::kAntiJoin}) {
+    Memo memo;
+    ASSERT_TRUE(memo.TryBuild({"l", "r"}).HasValue());
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr = memo.EnsureGroup({"r"});
+    const GroupId root = memo.EnsureDerivedGroup({"l", "r"}, "ij_bnb_root");
+    // Put a cheap-looking dummy alternative first (cost 100) so UB = 100
+    // before evaluating the join expression whose right child costs 200.
+    ASSERT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kDerivedPlan,
+                                .derived_plan = make_stub("baseline")}));
+    ASSERT_TRUE(memo.AddExpression(root, LogicalExpression{.operation = op,
+                                                           .children = {gl, gr},
+                                                           .predicate = eq_lr,
+                                                           .join_type = 0}));
+
+    auto impl = [&](GroupId, const Memo&, const LogicalExpression& e,
+                    const std::vector<BestPlan>& kids,
+                    const PhysicalProperties&,
+                    const RuleContext&) -> std::vector<PlanAlternative> {
+      if (e.operation == LogicalOperator::kDerivedPlan) {
+        return {PlanAlternative{.plan = e.derived_plan,
+                                .local_cost = 100.0,
+                                .estimated_rows = 10.0,
+                                .cost_breakdown = {.cpu = 100.0}}};
+      }
+      if (e.operation == LogicalOperator::kScan) {
+        const double c = e.table == "l" ? 20.0 : 200.0;
+        return {PlanAlternative{.plan = make_stub(e.table),
+                                .local_cost = c,
+                                .estimated_rows = 10.0,
+                                .cost_breakdown = {.seq_io = c}}};
+      }
+      if (e.operation == op && kids.size() == 2) {
+        // IndexJoin overrides right child cost to left.cost (20) + probe (10)
+        // = 30 < 100.
+        return {
+            PlanAlternative{.plan = make_stub("index_join"),
+                            .local_cost = 10.0,
+                            .estimated_rows = 10.0,
+                            .child_cost_override = kids[0].cost,
+                            .cost_breakdown = {.cpu = 4.0, .rand_io = 6.0}}};
+      }
+      return {};
+    };
+
+    SearchEngine eng(std::move(memo), empty_rules);
+    eng.SetBranchAndBoundForTest(true);
+    const auto best =
+        eng.Optimize(root, PhysicalProperties{}, impl, RuleContext{});
+
+    ASSERT_TRUE(best.has_value()) << static_cast<int>(op);
+    EXPECT_DOUBLE_EQ(best->cost, 30.0) << static_cast<int>(op);
+    EXPECT_DOUBLE_EQ(best->cost_breakdown.seq_io, 20.0) << static_cast<int>(op);
+    EXPECT_DOUBLE_EQ(best->cost_breakdown.cpu, 4.0) << static_cast<int>(op);
+    EXPECT_DOUBLE_EQ(best->cost_breakdown.rand_io, 6.0) << static_cast<int>(op);
+  }
+
+  // 2. B&B does NOT over-prune FreeJoin on a 3-table join whose binary child
+  //    join costs 250 > UB(100), and aggregates atom cost_breakdowns instead
+  //    of the discarded binary join breakdown.
+  {
+    Memo memo;
+    ASSERT_TRUE(memo.TryBuild({"a", "b", "c"}).HasValue());
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gb = memo.EnsureGroup({"b"});
+    const GroupId gc = memo.EnsureGroup({"c"});
+    const GroupId gab = memo.EnsureDerivedGroup({"a", "b"}, "fj_ab");
+    ASSERT_TRUE(memo.AddExpression(
+        gab, LogicalExpression{.operation = LogicalOperator::kJoin,
+                               .children = {ga, gb}}));
+    const GroupId root = memo.EnsureDerivedGroup({"a", "b", "c"}, "fj_root");
+    ASSERT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kDerivedPlan,
+                                .derived_plan = make_stub("baseline")}));
+    ASSERT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                .children = {gab, gc}}));
+
+    Plan pa = make_stub("a");
+    Plan pb = make_stub("b");
+    Plan pc = make_stub("c");
+    auto impl = [&](GroupId g, const Memo& m, const LogicalExpression& e,
+                    const std::vector<BestPlan>& kids,
+                    const PhysicalProperties&,
+                    const RuleContext&) -> std::vector<PlanAlternative> {
+      if (e.operation == LogicalOperator::kDerivedPlan) {
+        return {PlanAlternative{.plan = e.derived_plan,
+                                .local_cost = 100.0,
+                                .estimated_rows = 10.0,
+                                .cost_breakdown = {.cpu = 100.0}}};
+      }
+      if (e.operation == LogicalOperator::kScan) {
+        Plan p = e.table == "a" ? pa : (e.table == "b" ? pb : pc);
+        return {PlanAlternative{.plan = p,
+                                .local_cost = 10.0,
+                                .estimated_rows = 10.0,
+                                .cost_breakdown = {.seq_io = 10.0}}};
+      }
+      if (e.operation == LogicalOperator::kJoin &&
+          m.Get(g).relations.size() == 2) {
+        // Expensive binary intermediate join: 20 + 230 = 250 > UB(100).
+        return {PlanAlternative{.plan = make_stub("bin_ab"),
+                                .local_cost = 230.0,
+                                .estimated_rows = 500.0,
+                                .cost_breakdown = {.cpu = 230.0}}};
+      }
+      if (e.operation == LogicalOperator::kJoin &&
+          m.Get(g).relations.size() == 3 && kids.size() == 2) {
+        std::vector<FreeJoinAtom> atoms;
+        atoms.push_back(FreeJoinAtom{.input = pa});
+        atoms.push_back(FreeJoinAtom{.input = pb});
+        atoms.push_back(FreeJoinAtom{.input = pc});
+        Schema out_sc("fj", {Column("k", ValueType::kInt64)});
+        Plan fj = std::make_shared<FreeJoinPlan>(
+            std::move(atoms), std::vector<FreeJoinLevel>{},
+            std::vector<FreeJoinOutputRef>{}, 1, Expression{}, out_sc,
+            pa->GetStats());
+        // FreeJoin overrides both children with sum_atom_cost = 30 + local 15
+        // = 45 < 100.
+        return {PlanAlternative{.plan = std::move(fj),
+                                .local_cost = 15.0,
+                                .estimated_rows = 10.0,
+                                .child_cost_override = 30.0,
+                                .cost_breakdown = {.cpu = 15.0}}};
+      }
+      return {};
+    };
+
+    SearchEngine eng(std::move(memo), empty_rules);
+    eng.SetBranchAndBoundForTest(true);
+    const auto best =
+        eng.Optimize(root, PhysicalProperties{}, impl, RuleContext{});
+
+    ASSERT_TRUE(best.has_value());
+    EXPECT_EQ(best->plan->NodeKind(), PlanKind::kFreeJoin);
+    EXPECT_DOUBLE_EQ(best->cost, 45.0);
+    EXPECT_DOUBLE_EQ(best->startup_cost, 45.0);
+    // Atom seq_io = 10 + 10 + 10 = 30; FreeJoin cpu = 15 (NOT binary 230!).
+    EXPECT_DOUBLE_EQ(best->cost_breakdown.seq_io, 30.0);
+    EXPECT_DOUBLE_EQ(best->cost_breakdown.cpu, 15.0);
+  }
+
+  // 3. Dynamic explore step budget scales monotonically without dead clamping:
+  //    1 rel -> 4096, 2 rels -> 16384, 3 rels -> 32768, 5 rels -> 50000.
+  {
+    auto budget_for = [&](std::vector<std::string> rels) {
+      Memo m;
+      const GroupId root = m.Build(std::move(rels));
+      SearchEngine se(std::move(m), empty_rules);
+      auto stub_impl = [&](GroupId, const Memo&, const LogicalExpression& e,
+                           const std::vector<BestPlan>&,
+                           const PhysicalProperties&,
+                           const RuleContext&) -> std::vector<PlanAlternative> {
+        return {PlanAlternative{.plan = make_stub(e.table),
+                                .local_cost = 1.0,
+                                .estimated_rows = 1.0}};
+      };
+      (void)se.Optimize(root, PhysicalProperties{}, stub_impl, RuleContext{});
+      return se.EffectiveStepBudget();
+    };
+    EXPECT_EQ(budget_for({"a"}), 4096U);
+    EXPECT_EQ(budget_for({"a", "b"}), 16384U);
+    EXPECT_EQ(budget_for({"a", "b", "c"}), 32768U);
+    EXPECT_EQ(budget_for({"a", "b", "c", "d", "e"}), 50000U);
+  }
+
+  // 4. lookup_child_lb consults cached ordered best_[ck] when ordering is
+  //    non-empty, pruning Expr 2 (gb FULL OUTER JOIN ga) ordered task before
+  //    optimizing gb with ordering after Expr 1 (ga FULL OUTER JOIN gb) caches
+  //    exact ordered ga = 120 > baseline(100) (while unconstrained ga = 5).
+  {
+    const Schema sa("a", {Column("k", ValueType::kInt64)});
+    const Schema sb("b", {Column("k", ValueType::kInt64)});
+    Memo memo;
+    memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+    ASSERT_TRUE(memo.TryBuild({"a", "b"}).HasValue());
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gb = memo.EnsureGroup({"b"});
+    const GroupId ga_sorted = memo.EnsureDerivedGroup({"a"}, "ord_lb_a");
+    ASSERT_TRUE(memo.AddExpression(
+        ga_sorted,
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "a"}));
+    ASSERT_TRUE(memo.AddExpression(
+        ga_sorted,
+        LogicalExpression{.operation = LogicalOperator::kSort,
+                          .children = {ga},
+                          .target_list = {NamedExpression(
+                              "k", ColumnValueExp(ColumnName("a", "k")))},
+                          .sort_ascending = {true}}));
+    const GroupId gb_sorted = memo.EnsureDerivedGroup({"b"}, "ord_lb_b");
+    ASSERT_TRUE(memo.AddExpression(
+        gb_sorted,
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "b"}));
+    ASSERT_TRUE(memo.AddExpression(
+        gb_sorted,
+        LogicalExpression{.operation = LogicalOperator::kSort,
+                          .children = {gb},
+                          .target_list = {NamedExpression(
+                              "k", ColumnValueExp(ColumnName("b", "k")))},
+                          .sort_ascending = {true}}));
+
+    const GroupId root = memo.EnsureDerivedGroup({"a", "b"}, "ord_lb_root");
+    const Expression eq_ab = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "k")));
+    ASSERT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kDerivedPlan,
+                                .derived_plan = make_stub("base")}));
+    ASSERT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                                .children = {ga_sorted, gb_sorted},
+                                .predicate = eq_ab,
+                                .join_type = 2}));
+    ASSERT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kOuterJoin,
+                                .children = {gb_sorted, ga_sorted},
+                                .predicate = eq_ab,
+                                .join_type = 2}));
+
+    Plan ordered_a = std::make_shared<SortPlan>(
+        make_stub("a"), std::vector<SortKey>{SortKey{
+                            .expression = ColumnValueExp(ColumnName("a", "k")),
+                            .ascending = true}});
+    Plan ordered_b = std::make_shared<SortPlan>(
+        make_stub("b"), std::vector<SortKey>{SortKey{
+                            .expression = ColumnValueExp(ColumnName("b", "k")),
+                            .ascending = true}});
+    size_t gb_ordered_opt_calls = 0;
+    size_t ga_ordered_opt_calls = 0;
+    auto impl = [&](GroupId g, const Memo&, const LogicalExpression& e,
+                    const std::vector<BestPlan>& kids,
+                    const PhysicalProperties& req,
+                    const RuleContext&) -> std::vector<PlanAlternative> {
+      if (e.operation == LogicalOperator::kDerivedPlan) {
+        return {PlanAlternative{.plan = e.derived_plan,
+                                .local_cost = 100.0,
+                                .estimated_rows = 10.0}};
+      }
+      if (e.operation == LogicalOperator::kScan) {
+        if (e.table == "a") {
+          if (g == ga_sorted && !req.ordering.empty()) {
+            ++ga_ordered_opt_calls;
+            return {PlanAlternative{.plan = ordered_a,
+                                    .local_cost = 120.0,
+                                    .estimated_rows = 10.0}};
+          }
+          return {PlanAlternative{.plan = make_stub("a"),
+                                  .local_cost = 5.0,
+                                  .estimated_rows = 10.0}};
+        }
+        if (g == gb_sorted && !req.ordering.empty()) {
+          ++gb_ordered_opt_calls;
+          return {PlanAlternative{
+              .plan = ordered_b, .local_cost = 10.0, .estimated_rows = 10.0}};
+        }
+        return {PlanAlternative{.plan = make_stub("b"),
+                                .local_cost = 10.0,
+                                .estimated_rows = 10.0}};
+      }
+      if (e.operation == LogicalOperator::kSort && kids.size() == 1) {
+        const bool is_a = e.target_list[0].expression->ToString().find("a.") !=
+                          std::string::npos;
+        return {PlanAlternative{.plan = is_a ? ordered_a : ordered_b,
+                                .local_cost = is_a ? 115.0 : 50.0,
+                                .estimated_rows = 10.0}};
+      }
+      if (e.operation == LogicalOperator::kOuterJoin && kids.size() == 2) {
+        return {PlanAlternative{.plan = make_stub("join"),
+                                .local_cost = 200.0,
+                                .estimated_rows = 10.0}};
+      }
+      return {};
+    };
+
+    SearchEngine eng(std::move(memo), empty_rules);
+    eng.SetBranchAndBoundForTest(true);
+    const auto best_root =
+        eng.Optimize(root, PhysicalProperties{}, impl, RuleContext{});
+    ASSERT_TRUE(best_root.has_value());
+    EXPECT_DOUBLE_EQ(best_root->cost, 100.0);
+    EXPECT_GT(ga_ordered_opt_calls, 0U);
+    EXPECT_EQ(gb_ordered_opt_calls, 0U);
+  }
 }
 
 }  // namespace tinylamb::cascades
