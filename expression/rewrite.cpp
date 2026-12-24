@@ -7453,6 +7453,7 @@ StatusOr<Expression> ExpressionRewriter::TryRewriteOnce(
     }
     if (E replacement = rule.Apply(current)) {
       if (g_active_expr_rule_trace != nullptr && !rule.Name().empty() &&
+          !g_active_expr_rule_trace->contains(rule.Name()) &&
           !Same(current, replacement)) [[unlikely]] {
         g_active_expr_rule_trace->insert(rule.Name());
       }

@@ -7639,4 +7639,41 @@ TEST(ExpressionRewriteTest, ConsolidatedRuleNamesAndContextFlags) {
   EXPECT_EQ(rw.Rewrite(same_great)->Type(), TypeTag::kColumnValue);
 }
 
+TEST(ExpressionRewriteTest, ScopedExpressionRuleTraceNestsAndRestoresCleanly) {
+  ExpressionRewriter rw(ExpressionRuleSet::Default());
+  const Expression col_x = ColumnValueExp(ColumnName("t", "x"));
+  const Expression outer_e1 = BinaryExpressionExp(
+      ConstantValueExp(Value(int64_t{1})), BinaryOperation::kAdd,
+      ConstantValueExp(Value(int64_t{2})));
+  const Expression inner_e = FunctionCallExp("coalesce", {col_x, col_x});
+  const Expression cmp_x = BinaryExpressionExp(
+      col_x, BinaryOperation::kLessThan, ConstantValueExp(Value(int64_t{5})));
+  const Expression outer_e2 = UnaryExpressionExp(
+      UnaryExpressionExp(cmp_x, UnaryOperation::kNot), UnaryOperation::kNot);
+  std::unordered_set<std::string> outer_trace;
+  std::unordered_set<std::string> inner_trace;
+
+  {
+    ScopedExpressionRuleTrace outer_guard(&outer_trace);
+    EXPECT_EQ(rw.Rewrite(outer_e1)->AsConstantValue().GetValue(),
+              Value(int64_t{3}));
+    {
+      ScopedExpressionRuleTrace inner_guard(&inner_trace);
+      EXPECT_EQ(rw.Rewrite(inner_e)->Type(), TypeTag::kColumnValue);
+    }
+    EXPECT_EQ(rw.Rewrite(outer_e2, RewriteContext::kPredicate)->Type(),
+              TypeTag::kBinaryExp);
+  }
+  const size_t outer_after = outer_trace.size();
+  EXPECT_EQ(rw.Rewrite(inner_e)->Type(), TypeTag::kColumnValue);
+
+  EXPECT_TRUE(outer_trace.contains("fold_constant_op"));
+  EXPECT_TRUE(outer_trace.contains("double_negation"));
+  EXPECT_TRUE(inner_trace.contains("coalesce_and_nullif_simplification"));
+  EXPECT_FALSE(outer_trace.contains("coalesce_and_nullif_simplification"));
+  EXPECT_FALSE(inner_trace.contains("fold_constant_op"));
+  EXPECT_FALSE(inner_trace.contains("double_negation"));
+  EXPECT_EQ(outer_trace.size(), outer_after);
+}
+
 }  // namespace tinylamb
