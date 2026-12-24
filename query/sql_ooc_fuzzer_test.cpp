@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -14,18 +15,25 @@
 #include <iterator>
 #include <limits>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include "common/memory_budget.hpp"
 #include "common/platform/process.hpp"
 #include "common/random_string.hpp"
+#include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
 #include "gtest/gtest.h"
 #include "ooc_regression_files.hpp"
 #include "query/plan_cache.hpp"
 #include "query/scoped_db_fuzzer_util.hpp"
+#include "query/sql_engine.hpp"
 #include "query/sql_ooc_fuzzer_query_gen.hpp"
+#include "type/row.hpp"
 
 namespace tinylamb {
 namespace {
@@ -726,5 +734,218 @@ TEST_P(OocCommittedRegressionTest, ReplayCommittedRegressionFiles) {
 
 INSTANTIATE_TEST_SUITE_P(RegressionShards, OocCommittedRegressionTest,
                          ::testing::ValuesIn(RegressionFileNames()));
+
+namespace {
+
+class ScopedOocKnobs {
+ public:
+  ScopedOocKnobs(bool always_spill, size_t op_memory_bytes,
+                 const char* query_memory_bytes)
+      : prev_always_spill_(ProcessMemoryBudget::Global().AlwaysSpillEnabled()),
+        prev_op_memory_(ProcessMemoryBudget::Global().OpMemoryOverrideBytes()),
+        query_mem_guard_("TINYLAMB_QUERY_MEMORY_BYTES", query_memory_bytes) {
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(always_spill);
+    ProcessMemoryBudget::Global().SetTestOpMemoryBytes(op_memory_bytes);
+  }
+  ScopedOocKnobs(const ScopedOocKnobs&) = delete;
+  ScopedOocKnobs& operator=(const ScopedOocKnobs&) = delete;
+  ~ScopedOocKnobs() {
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(prev_always_spill_);
+    ProcessMemoryBudget::Global().SetTestOpMemoryBytes(prev_op_memory_);
+  }
+
+ private:
+  bool prev_always_spill_{false};
+  size_t prev_op_memory_{0};
+  ScopedEnvVar query_mem_guard_;
+};
+
+::testing::AssertionResult RunOocStmt(Database& db, const std::string& sql) {
+  SqlEngine engine(db);
+  TransactionContext ctx = db.BeginContext();
+  StatusOr<QueryResult> res = engine.Execute(ctx, sql);
+  if (!res.HasValue()) {
+    return ::testing::AssertionFailure() << engine.LastError() << "\n" << sql;
+  }
+  res.Value().Drain();
+  if (res.Value().GetStatus() != Status::kSuccess) {
+    return ::testing::AssertionFailure()
+           << res.Value().GetStatus().GetMessage() << "\n"
+           << sql;
+  }
+  const Status st = ctx.txn_.PreCommit();
+  if (st != Status::kSuccess) {
+    return ::testing::AssertionFailure()
+           << "PreCommit failed: " << ToString(st) << "\n"
+           << sql;
+  }
+  return ::testing::AssertionSuccess();
+}
+
+::testing::AssertionResult CollectOocRows(Database& db, const std::string& sql,
+                                          std::vector<std::string>* out) {
+  out->clear();
+  SqlEngine engine(db);
+  TransactionContext ctx = db.BeginReadOnlyContext();
+  StatusOr<QueryResult> res = engine.Execute(ctx, sql);
+  if (!res.HasValue()) {
+    return ::testing::AssertionFailure() << engine.LastError() << "\n" << sql;
+  }
+  Row row;
+  while (res.Value().Next(&row)) {
+    out->push_back(row.ToString());
+    row = Row();
+  }
+  if (res.Value().GetStatus() != Status::kSuccess) {
+    return ::testing::AssertionFailure()
+           << res.Value().GetStatus().GetMessage() << "\n"
+           << sql;
+  }
+  const Status st = ctx.txn_.PreCommit();
+  if (st != Status::kSuccess) {
+    return ::testing::AssertionFailure()
+           << "PreCommit failed: " << ToString(st);
+  }
+  std::sort(out->begin(), out->end());
+  return ::testing::AssertionSuccess();
+}
+
+uint64_t MaxSpillBytesInExplain(const std::vector<std::string>& lines) {
+  uint64_t max_spill = 0;
+  constexpr std::string_view kKey = "spill_bytes=";
+  for (const std::string& line : lines) {
+    size_t pos = 0;
+    while ((pos = line.find(kKey, pos)) != std::string::npos) {
+      pos += kKey.size();
+      char* end = nullptr;
+      errno = 0;
+      const unsigned long long val =
+          std::strtoull(line.c_str() + pos, &end, 10);
+      if (errno == 0 && end != line.c_str() + pos) {
+        max_spill = std::max<uint64_t>(max_spill, val);
+      }
+    }
+  }
+  return max_spill;
+}
+
+}  // namespace
+
+TEST(SqlOocFuzzer, NumericCollateHighCardAggAndLateralUnderTightGrant) {
+  ScopedDb sdb("sql_ooc_ncd");
+  ASSERT_TRUE(static_cast<bool>(sdb));
+  Database& db = *sdb;
+  ASSERT_TRUE(RunOocStmt(
+      db,
+      "CREATE TABLE ooc_t (u INT64, g INT64, sub_g INT64, num NUMERIC(18, 2), "
+      "ci STRING COLLATE 'und:ci', dict_s STRING, pad STRING);"));
+  ASSERT_TRUE(
+      RunOocStmt(db,
+                 "CREATE TABLE ooc_r (k INT64, ci STRING COLLATE 'und:ci', "
+                 "amt NUMERIC(18, 2));"));
+  const std::vector<std::string> ci_vals = {"Alpha", "alpha", "Beta",
+                                            "beta",  "Gamma", "NULL"};
+  const std::vector<std::string> dict_vals = {"d0", "d1", "d2", "d3", "NULL"};
+  constexpr int kRows = 1200;
+  std::ostringstream ins_t;
+  ins_t << "INSERT INTO ooc_t VALUES ";
+  for (int i = 0; i < kRows; ++i) {
+    if (i > 0) ins_t << ", ";
+    const std::string& ci = ci_vals[i % ci_vals.size()];
+    const std::string& ds = dict_vals[(i / 3) % dict_vals.size()];
+    const std::string num = (i % 13 == 0)
+                                ? "NULL"
+                                : std::to_string((i % 200) - 100) + "." +
+                                      ((i % 100) < 10 ? "0" : "") +
+                                      std::to_string(i % 100);
+    ins_t << "(" << i << ", " << i << ", " << (i % 4) << ", " << num << ", "
+          << (ci == "NULL" ? "NULL" : "'" + ci + "'") << ", "
+          << (ds == "NULL" ? "NULL" : "'" + ds + "'") << ", 'p" << (i % 5)
+          << "_padding_payload_bytes')";
+  }
+  ins_t << ";";
+  ASSERT_TRUE(RunOocStmt(db, ins_t.str()));
+  std::ostringstream ins_r;
+  ins_r << "INSERT INTO ooc_r VALUES ";
+  for (int i = 0; i < 60; ++i) {
+    if (i > 0) ins_r << ", ";
+    const std::string& ci = ci_vals[i % ci_vals.size()];
+    ins_r << "(" << i << ", " << (ci == "NULL" ? "NULL" : "'" + ci + "'")
+          << ", " << ((i * 7) % 50) << "." << ((i % 10) * 10) << ")";
+  }
+  ins_r << ";";
+  ASSERT_TRUE(RunOocStmt(db, ins_r.str()));
+  {
+    TransactionContext cctx = db.BeginContext();
+    ASSERT_EQ(db.CompactTableToTlcs(cctx, "ooc_t", /*write_checkpoint=*/false,
+                                    /*refresh_statistics=*/false),
+              Status::kSuccess);
+    ASSERT_EQ(db.CompactTableToTlcs(cctx, "ooc_r", /*write_checkpoint=*/false,
+                                    /*refresh_statistics=*/false),
+              Status::kSuccess);
+    ASSERT_EQ(cctx.txn_.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_TRUE(RunOocStmt(db, "ANALYZE TABLE ooc_t;"));
+  ASSERT_TRUE(RunOocStmt(db, "ANALYZE TABLE ooc_r;"));
+
+  const std::vector<std::string> queries = {
+      "SELECT g, ci, dict_s, COUNT(*), SUM(num) FROM ooc_t "
+      "GROUP BY g, ci, dict_s;",
+      "SELECT dict_s, sub_g, SUM(num) FROM ooc_t "
+      "GROUP BY ROLLUP (dict_s, sub_g);",
+      "SELECT dict_s, sub_g, SUM(num) FROM ooc_t "
+      "GROUP BY CUBE (dict_s, sub_g);",
+      "SELECT dict_s, sub_g, SUM(num) FROM ooc_t "
+      "GROUP BY GROUPING SETS ((dict_s), (sub_g), ());",
+      "SELECT t.u, l.top_amt FROM ooc_t t, "
+      "LATERAL (SELECT r.amt AS top_amt FROM ooc_r r "
+      "WHERE r.ci = t.ci ORDER BY r.amt DESC LIMIT 1) l WHERE t.u < 200;",
+  };
+  std::vector<std::vector<std::string>> relaxed(queries.size());
+  {
+    ScopedOocKnobs guard(/*always_spill=*/false, /*op_memory_bytes=*/0, "0");
+    for (size_t i = 0; i < queries.size(); ++i) {
+      ASSERT_TRUE(CollectOocRows(db, queries[i], &relaxed[i])) << queries[i];
+    }
+  }
+
+  std::vector<std::vector<std::string>> tight(queries.size());
+  std::vector<std::string> explain_lines;
+  const std::string mv_def =
+      "SELECT ci, dict_s, COUNT(*) AS cnt, SUM(num) AS total "
+      "FROM ooc_t GROUP BY ci, dict_s";
+  const std::string mv_base_cmp =
+      "SELECT LOWER(ci), dict_s, COUNT(*), SUM(num) "
+      "FROM ooc_t GROUP BY ci, dict_s;";
+  const std::string mv_read_cmp =
+      "SELECT LOWER(ci), dict_s, cnt, total FROM ooc_mv;";
+  std::vector<std::string> mv_expected;
+  std::vector<std::string> mv_actual;
+  {
+    ScopedOocKnobs guard(/*always_spill=*/true, /*op_memory_bytes=*/65536,
+                         "4194304");
+    for (size_t i = 0; i < queries.size(); ++i) {
+      ASSERT_TRUE(CollectOocRows(db, queries[i], &tight[i])) << queries[i];
+    }
+    ASSERT_TRUE(
+        CollectOocRows(db, "EXPLAIN ANALYZE " + queries[0], &explain_lines));
+    ASSERT_TRUE(
+        RunOocStmt(db, "CREATE MATERIALIZED VIEW ooc_mv AS " + mv_def + ";"));
+    ASSERT_TRUE(RunOocStmt(
+        db,
+        "INSERT INTO ooc_t VALUES (1200, 1200, 1, 9.75, 'alpha', 'd1', 'x');"));
+    ASSERT_TRUE(CollectOocRows(db, mv_base_cmp, &mv_expected));
+    ASSERT_TRUE(RunOocStmt(db, "REFRESH MATERIALIZED VIEW ooc_mv;"));
+    ASSERT_TRUE(CollectOocRows(db, mv_read_cmp, &mv_actual));
+  }
+
+  for (size_t i = 0; i < queries.size(); ++i) {
+    EXPECT_EQ(tight[i], relaxed[i]) << "query " << i << ": " << queries[i];
+  }
+  EXPECT_GT(MaxSpillBytesInExplain(explain_lines), 0U)
+      << "high-card agg did not spill under tight grant + always_spill";
+  EXPECT_EQ(mv_actual, mv_expected);
+  EXPECT_EQ(ProcessMemoryBudget::Global().QueryUsed(), 0U);
+}
 
 }  // namespace tinylamb

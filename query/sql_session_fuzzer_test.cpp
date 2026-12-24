@@ -16,7 +16,13 @@
 #include <vector>
 
 #include "common/platform/process.hpp"
+#include "common/status_or.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
 #include "gtest/gtest.h"
+#include "query/scoped_db_fuzzer_util.hpp"
+#include "query/sql_engine.hpp"
+#include "type/row.hpp"
 
 namespace tinylamb {
 
@@ -547,5 +553,142 @@ INSTANTIATE_TEST_SUITE_P(
       return "ReplayCommittedRegressionFilesShard" +
              std::to_string(param_info.param);
     });
+
+namespace {
+
+::testing::AssertionResult ExecSessionStmt(Database& db,
+                                           const std::string& sql) {
+  SqlEngine engine(db);
+  TransactionContext ctx = db.BeginContext();
+  StatusOr<QueryResult> res = engine.Execute(ctx, sql);
+  if (!res.HasValue()) {
+    return ::testing::AssertionFailure() << engine.LastError() << "\n" << sql;
+  }
+  res.Value().Drain();
+  if (res.Value().GetStatus() != Status::kSuccess) {
+    return ::testing::AssertionFailure()
+           << res.Value().GetStatus().GetMessage() << "\n"
+           << sql;
+  }
+  const Status st = ctx.txn_.PreCommit();
+  if (st != Status::kSuccess) {
+    return ::testing::AssertionFailure()
+           << "PreCommit failed: " << ToString(st) << "\n"
+           << sql;
+  }
+  return ::testing::AssertionSuccess();
+}
+
+::testing::AssertionResult CollectSessionRows(Database& db,
+                                              const std::string& sql,
+                                              std::vector<std::string>* out) {
+  out->clear();
+  SqlEngine engine(db);
+  TransactionContext ctx = db.BeginReadOnlyContext();
+  StatusOr<QueryResult> res = engine.Execute(ctx, sql);
+  if (!res.HasValue()) {
+    return ::testing::AssertionFailure() << engine.LastError() << "\n" << sql;
+  }
+  Row row;
+  while (res.Value().Next(&row)) {
+    out->push_back(row.ToString());
+    row = Row();
+  }
+  if (res.Value().GetStatus() != Status::kSuccess) {
+    return ::testing::AssertionFailure()
+           << res.Value().GetStatus().GetMessage() << "\n"
+           << sql;
+  }
+  const Status st = ctx.txn_.PreCommit();
+  if (st != Status::kSuccess) {
+    return ::testing::AssertionFailure()
+           << "PreCommit failed: " << ToString(st);
+  }
+  std::sort(out->begin(), out->end());
+  return ::testing::AssertionSuccess();
+}
+
+}  // namespace
+
+TEST(SqlSessionFuzzer, MatViewRefreshDmlAndNumericCollateSurviveReopen) {
+  ScopedDb sdb("sql_session_mv_ncd");
+  ASSERT_TRUE(static_cast<bool>(sdb));
+  const std::string mv_def =
+      "SELECT ci, dict_s, COUNT(*) AS cnt, SUM(num) AS total "
+      "FROM sv_b GROUP BY ci, dict_s";
+  const std::string mv_base_cmp =
+      "SELECT LOWER(ci), dict_s, COUNT(*), SUM(num) "
+      "FROM sv_b GROUP BY ci, dict_s;";
+  const std::string mv_read_cmp =
+      "SELECT LOWER(ci), dict_s, cnt, total FROM sv_mv;";
+  ASSERT_TRUE(ExecSessionStmt(
+      *sdb,
+      "CREATE TABLE sv_b (u INT64 PRIMARY KEY, ci STRING COLLATE 'und:ci', "
+      "dict_s STRING, num NUMERIC(18, 2));"));
+  ASSERT_TRUE(
+      ExecSessionStmt(*sdb,
+                      "INSERT INTO sv_b VALUES (1, 'Alpha', 'd0', 10.25), "
+                      "(2, 'alpha', 'd0', 5.50), (3, 'Beta', 'd1', -2.75), "
+                      "(4, NULL, 'd1', NULL);"));
+  ASSERT_TRUE(ExecSessionStmt(
+      *sdb, "CREATE MATERIALIZED VIEW sv_mv AS " + mv_def + ";"));
+  std::vector<std::string> initial_rows;
+  ASSERT_TRUE(CollectSessionRows(*sdb, mv_read_cmp, &initial_rows));
+
+  ASSERT_TRUE(
+      ExecSessionStmt(*sdb,
+                      "INSERT INTO sv_b VALUES (5, 'ALPHA', 'd0', 1.25), "
+                      "(6, 'beta', 'd1', 4.00);"));
+  ASSERT_TRUE(
+      ExecSessionStmt(*sdb, "UPDATE sv_b SET num = 12.50 WHERE u = 1;"));
+  ASSERT_TRUE(ExecSessionStmt(*sdb, "DELETE FROM sv_b WHERE u = 3;"));
+  ASSERT_TRUE(sdb.CrashAndReopen());
+  bool fresh_before_refresh = true;
+  {
+    TransactionContext ctx = sdb->BeginReadOnlyContext();
+    const auto fresh = sdb->IsMaterializedViewFresh(ctx, "sv_mv");
+    ASSERT_TRUE(fresh.HasValue()) << ToString(fresh.GetStatus());
+    fresh_before_refresh = fresh.Value();
+  }
+  std::vector<std::string> base_rows;
+  ASSERT_TRUE(CollectSessionRows(*sdb, mv_base_cmp, &base_rows));
+  std::vector<std::string> stale_rows;
+  ASSERT_TRUE(CollectSessionRows(*sdb, mv_read_cmp, &stale_rows));
+  {
+    SqlEngine engine(*sdb);
+    TransactionContext abort_ctx = sdb->BeginContext();
+    StatusOr<QueryResult> res =
+        engine.Execute(abort_ctx, "REFRESH MATERIALIZED VIEW sv_mv;");
+    ASSERT_TRUE(res.HasValue()) << engine.LastError();
+    res.Value().Drain();
+    ASSERT_EQ(res.Value().GetStatus(), Status::kSuccess);
+    ASSERT_EQ(abort_ctx.txn_.Abort(), Status::kSuccess);
+  }
+  bool fresh_after_abort = true;
+  {
+    TransactionContext ctx = sdb->BeginReadOnlyContext();
+    const auto fresh = sdb->IsMaterializedViewFresh(ctx, "sv_mv");
+    ASSERT_TRUE(fresh.HasValue()) << ToString(fresh.GetStatus());
+    fresh_after_abort = fresh.Value();
+  }
+  ASSERT_TRUE(ExecSessionStmt(*sdb, "REFRESH MATERIALIZED VIEW sv_mv;"));
+  ASSERT_TRUE(sdb.CrashAndReopen());
+  bool fresh_after_refresh = false;
+  {
+    TransactionContext ctx = sdb->BeginReadOnlyContext();
+    const auto fresh = sdb->IsMaterializedViewFresh(ctx, "sv_mv");
+    ASSERT_TRUE(fresh.HasValue()) << ToString(fresh.GetStatus());
+    fresh_after_refresh = fresh.Value();
+  }
+  std::vector<std::string> refreshed_rows;
+  ASSERT_TRUE(CollectSessionRows(*sdb, mv_read_cmp, &refreshed_rows));
+
+  EXPECT_FALSE(fresh_before_refresh);
+  EXPECT_EQ(stale_rows, initial_rows);
+  EXPECT_FALSE(fresh_after_abort);
+  EXPECT_TRUE(fresh_after_refresh);
+  EXPECT_EQ(refreshed_rows, base_rows);
+  EXPECT_NE(refreshed_rows, initial_rows);
+}
 
 }  // namespace tinylamb

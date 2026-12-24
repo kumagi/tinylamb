@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iterator>
 #include <random>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -852,6 +853,380 @@ TEST(SqlOracleFuzzer, LSTableDictAllPassExcludesNullRows) {
       "(s != 'bb')) AND (s IS NOT NULL) IS NULL;",
   };
   EXPECT_EQ(ReplayOracleTrace(trace, true), "");
+}
+
+namespace {
+
+::testing::AssertionResult ExecCommitted(Database& db, const std::string& sql) {
+  TransactionContext ctx = db.BeginContext();
+  const ::testing::AssertionResult ran = ExpectRuns(db, ctx, sql);
+  if (!ran) {
+    return ran;
+  }
+  const Status st = ctx.txn_.PreCommit();
+  if (st != Status::kSuccess) {
+    return ::testing::AssertionFailure()
+           << "PreCommit failed: " << ToString(st) << "\n"
+           << sql;
+  }
+  return ::testing::AssertionSuccess();
+}
+
+::testing::AssertionResult CollectRows(Database& db, const std::string& sql,
+                                       std::vector<std::string>* out,
+                                       bool sort_rows = true) {
+  out->clear();
+  TransactionContext ctx = db.BeginReadOnlyContext();
+  SqlEngine engine(db);
+  StatusOr<QueryResult> res = engine.Execute(ctx, sql);
+  if (!res.HasValue()) {
+    return ::testing::AssertionFailure() << engine.LastError() << "\n" << sql;
+  }
+  Row row;
+  while (res.Value().Next(&row)) {
+    out->push_back(row.ToString());
+    row = Row();
+  }
+  if (res.Value().GetStatus() != Status::kSuccess) {
+    return ::testing::AssertionFailure()
+           << res.Value().GetStatus().GetMessage() << "\n"
+           << sql;
+  }
+  const Status st = ctx.txn_.PreCommit();
+  if (st != Status::kSuccess) {
+    return ::testing::AssertionFailure()
+           << "PreCommit failed: " << ToString(st);
+  }
+  if (sort_rows) {
+    std::sort(out->begin(), out->end());
+  }
+  return ::testing::AssertionSuccess();
+}
+
+void AssertTlpPartitionParity(Database& db, const std::string& table,
+                              const std::string& proj,
+                              const std::string& pred) {
+  std::vector<std::string> base;
+  std::vector<std::string> p_true;
+  std::vector<std::string> p_false;
+  std::vector<std::string> p_null;
+
+  ASSERT_TRUE(
+      CollectRows(db, "SELECT " + proj + " FROM " + table + ";", &base));
+  ASSERT_TRUE(CollectRows(
+      db, "SELECT " + proj + " FROM " + table + " WHERE (" + pred + ");",
+      &p_true));
+  ASSERT_TRUE(CollectRows(
+      db, "SELECT " + proj + " FROM " + table + " WHERE NOT (" + pred + ");",
+      &p_false));
+  ASSERT_TRUE(CollectRows(
+      db,
+      "SELECT " + proj + " FROM " + table + " WHERE (" + pred + ") IS NULL;",
+      &p_null));
+
+  std::vector<std::string> merged;
+  merged.reserve(p_true.size() + p_false.size() + p_null.size());
+  merged.insert(merged.end(), p_true.begin(), p_true.end());
+  merged.insert(merged.end(), p_false.begin(), p_false.end());
+  merged.insert(merged.end(), p_null.begin(), p_null.end());
+  std::sort(merged.begin(), merged.end());
+  EXPECT_EQ(merged, base) << "TLP mismatch for " << table << " pred=" << pred;
+}
+
+}  // namespace
+
+TEST(SqlOracleFuzzer, NumericCollateAndDictTlpDifferential) {
+  ScopedDb sdb("sql_oracle_ncd");
+  ASSERT_TRUE(static_cast<bool>(sdb));
+  Database& db = *sdb;
+  ASSERT_TRUE(
+      ExecCommitted(db,
+                    "CREATE TABLE ncd_t (u INT64, g INT64, num NUMERIC(18, 2), "
+                    "ci STRING COLLATE 'und:ci', dict_s STRING);"));
+  ASSERT_TRUE(
+      ExecCommitted(db,
+                    "CREATE TABLE ncd_r (k INT64, tag STRING COLLATE 'und:ci', "
+                    "amt NUMERIC(18, 2));"));
+  const std::vector<std::string> ci_vals = {"Alpha", "alpha", "ALPHA", "Beta",
+                                            "beta",  "",      "NULL"};
+  const std::vector<std::string> dict_vals = {"d0", "d1", "d2", "d3", "NULL"};
+  std::mt19937 rng(0x5A17C0DEu);
+  std::ostringstream ins_t;
+  ins_t << "INSERT INTO ncd_t VALUES ";
+  for (int i = 0; i < 64; ++i) {
+    if (i > 0) ins_t << ", ";
+    const int64_t g = i % 5;
+    const auto frac = rng() % 100;
+    const std::string num =
+        (i % 7 == 0) ? "NULL"
+                     : std::to_string(
+                           (static_cast<int64_t>(rng() % 5000) - 2500) / 100) +
+                           "." + (frac < 10 ? "0" : "") + std::to_string(frac);
+    const std::string& ci = ci_vals[rng() % ci_vals.size()];
+    const std::string& ds = dict_vals[rng() % dict_vals.size()];
+    ins_t << "(" << i << ", " << g << ", " << num << ", "
+          << (ci == "NULL" ? "NULL" : "'" + ci + "'") << ", "
+          << (ds == "NULL" ? "NULL" : "'" + ds + "'") << ")";
+  }
+  ins_t << ";";
+  ASSERT_TRUE(ExecCommitted(db, ins_t.str()));
+  std::ostringstream ins_r;
+  ins_r << "INSERT INTO ncd_r VALUES ";
+  for (int i = 0; i < 24; ++i) {
+    if (i > 0) ins_r << ", ";
+    const std::string& tag = ci_vals[rng() % ci_vals.size()];
+    const std::string amt = (i % 6 == 0) ? "NULL"
+                                         : std::to_string((i * 37) % 100 - 40) +
+                                               ".0" + std::to_string(i % 10);
+    ins_r << "(" << i << ", " << (tag == "NULL" ? "NULL" : "'" + tag + "'")
+          << ", " << amt << ")";
+  }
+  ins_r << ";";
+  ASSERT_TRUE(ExecCommitted(db, ins_r.str()));
+  {
+    TransactionContext cctx = db.BeginContext();
+    ASSERT_EQ(db.CompactTableToTlcs(cctx, "ncd_t", /*write_checkpoint=*/false,
+                                    /*refresh_statistics=*/false),
+              Status::kSuccess);
+    ASSERT_EQ(db.CompactTableToTlcs(cctx, "ncd_r", /*write_checkpoint=*/false,
+                                    /*refresh_statistics=*/false),
+              Status::kSuccess);
+    ASSERT_EQ(cctx.txn_.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_TRUE(ExecCommitted(db, "ANALYZE TABLE ncd_t;"));
+  ASSERT_TRUE(ExecCommitted(db, "ANALYZE TABLE ncd_r;"));
+
+  AssertTlpPartitionParity(db, "ncd_t", "u, num, ci, dict_s",
+                           "num >= CAST(10.50 AS NUMERIC(18, 2))");
+  AssertTlpPartitionParity(db, "ncd_t", "u, num, ci, dict_s", "ci = 'alpha'");
+  AssertTlpPartitionParity(db, "ncd_t", "u, num, ci, dict_s",
+                           "ci IN ('alpha', 'beta')");
+  AssertTlpPartitionParity(db, "ncd_t", "u, num, ci, dict_s",
+                           "(dict_s != 'd0') OR (dict_s != 'd1')");
+
+  std::vector<std::string> lat_rows;
+  std::vector<std::string> scalar_rows;
+  std::vector<std::string> join_rows;
+  ASSERT_TRUE(CollectRows(
+      db,
+      "SELECT t.u, l.total FROM ncd_t t, "
+      "LATERAL (SELECT COALESCE(SUM(r.amt), CAST(0 AS NUMERIC(18, 2))) "
+      "AS total FROM ncd_r r WHERE r.tag = t.ci) l;",
+      &lat_rows));
+  ASSERT_TRUE(CollectRows(
+      db,
+      "SELECT t.u, COALESCE((SELECT SUM(r.amt) FROM ncd_r r "
+      "WHERE r.tag = t.ci), CAST(0 AS NUMERIC(18, 2))) FROM ncd_t t;",
+      &scalar_rows));
+  ASSERT_TRUE(CollectRows(
+      db,
+      "SELECT t.u, COALESCE(SUM(r.amt), CAST(0 AS NUMERIC(18, 2))) "
+      "FROM ncd_t t LEFT JOIN ncd_r r ON r.tag = t.ci GROUP BY t.u;",
+      &join_rows));
+
+  EXPECT_EQ(lat_rows.size(), 64U);
+  EXPECT_EQ(lat_rows, scalar_rows);
+  EXPECT_EQ(lat_rows, join_rows);
+}
+
+TEST(SqlOracleFuzzer, Phase5JoinShapesAndMatViewParity) {
+  ScopedDb sdb("sql_oracle_p5");
+  ASSERT_TRUE(static_cast<bool>(sdb));
+  Database& db = *sdb;
+  ASSERT_TRUE(ExecCommitted(
+      db, "CREATE TABLE fj_e (src INT64 NOT NULL, dst INT64 NOT NULL);"));
+  std::ostringstream ins_e;
+  ins_e << "INSERT INTO fj_e VALUES ";
+  std::vector<std::pair<int, int>> edges;
+  for (int i = 0; i < 6; ++i) {
+    for (int j = 0; j < 6; ++j) {
+      if ((i == 0 || j == 0 || (i + j) % 2 == 1) && i != j) {
+        if (!edges.empty()) ins_e << ", ";
+        ins_e << "(" << i << ", " << j << ")";
+        edges.emplace_back(i, j);
+      }
+    }
+  }
+  ins_e << ";";
+  ASSERT_TRUE(ExecCommitted(db, ins_e.str()));
+  int64_t expected_triangles = 0;
+  for (const auto& [a, b] : edges) {
+    for (const auto& [b2, c] : edges) {
+      if (b != b2) continue;
+      for (const auto& [c2, a2] : edges) {
+        if (c == c2 && a == a2) {
+          ++expected_triangles;
+        }
+      }
+    }
+  }
+
+  ASSERT_TRUE(ExecCommitted(db,
+                            "CREATE TABLE dhj_a (id INT64 PRIMARY KEY, "
+                            "grp INT64 NOT NULL);"));
+  ASSERT_TRUE(ExecCommitted(
+      db,
+      "CREATE TABLE dhj_d (id INT64 PRIMARY KEY, flag INT64 NOT NULL, "
+      "dv INT64 NOT NULL);"));
+  ASSERT_TRUE(ExecCommitted(
+      db,
+      "CREATE TABLE dhj_b (id INT64 PRIMARY KEY, a_id INT64 NOT NULL, "
+      "d_id INT64 NOT NULL, bv INT64 NOT NULL);"));
+  ASSERT_TRUE(ExecCommitted(
+      db,
+      "CREATE TABLE dhj_c (id INT64 PRIMARY KEY, a_id INT64 NOT NULL, "
+      "d_id INT64 NOT NULL, cv INT64 NOT NULL);"));
+  constexpr int kNa = 40;
+  constexpr int kNd = 20;
+  std::ostringstream ins_a, ins_d, ins_b, ins_c;
+  ins_a << "INSERT INTO dhj_a VALUES ";
+  ins_d << "INSERT INTO dhj_d VALUES ";
+  ins_b << "INSERT INTO dhj_b VALUES ";
+  ins_c << "INSERT INTO dhj_c VALUES ";
+  for (int i = 0; i < kNa; ++i) {
+    if (i > 0) ins_a << ", ";
+    ins_a << "(" << i << ", " << (i % 4) << ")";
+  }
+  for (int i = 0; i < kNd; ++i) {
+    if (i > 0) ins_d << ", ";
+    ins_d << "(" << i << ", " << (i % 10 == 0 ? 1 : 0) << ", " << (i % 7)
+          << ")";
+  }
+  for (int a = 0; a < kNa; ++a) {
+    for (int r = 0; r < 4; ++r) {
+      if (a > 0 || r > 0) {
+        ins_b << ", ";
+        ins_c << ", ";
+      }
+      ins_b << "(" << (a * 4 + r) << ", " << a << ", " << ((a + (r % 2)) % kNd)
+            << ", " << ((a + r) % 17) << ")";
+      ins_c << "(" << (a * 4 + r) << ", " << a << ", " << ((a + (r % 2)) % kNd)
+            << ", " << ((a * 3 + r) % 23) << ")";
+    }
+  }
+  ins_a << ";";
+  ins_d << ";";
+  ins_b << ";";
+  ins_c << ";";
+  ASSERT_TRUE(ExecCommitted(db, ins_a.str()));
+  ASSERT_TRUE(ExecCommitted(db, ins_d.str()));
+  ASSERT_TRUE(ExecCommitted(db, ins_b.str()));
+  ASSERT_TRUE(ExecCommitted(db, ins_c.str()));
+  int64_t dhj_cnt = 0;
+  int64_t dhj_sum = 0;
+  for (int a = 0; a < kNa; ++a) {
+    if (a % 4 != 1) continue;
+    for (int rb = 0; rb < 4; ++rb) {
+      const int db_id = (a + (rb % 2)) % kNd;
+      if (db_id % 10 != 0) continue;
+      for (int rc = 0; rc < 4; ++rc) {
+        const int dc_id = (a + (rc % 2)) % kNd;
+        if (dc_id != db_id) continue;
+        ++dhj_cnt;
+        dhj_sum += ((a + rb) % 17) + ((a * 3 + rc) % 23) + (db_id % 7);
+      }
+    }
+  }
+
+  ASSERT_TRUE(ExecCommitted(
+      db,
+      "CREATE TABLE pf_d1 (id INT64 PRIMARY KEY, r1 INT64 NOT NULL, "
+      "v1 STRING COLLATE 'und:ci');"));
+  ASSERT_TRUE(ExecCommitted(
+      db, "CREATE TABLE pf_d2 (id INT64 PRIMARY KEY, r2 INT64 NOT NULL);"));
+  ASSERT_TRUE(ExecCommitted(db,
+                            "CREATE TABLE pf_fact (id INT64 PRIMARY KEY, "
+                            "d1_id INT64 NOT NULL REFERENCES pf_d1(id), "
+                            "d2_id INT64 NOT NULL REFERENCES pf_d2(id), "
+                            "amt NUMERIC(18, 2));"));
+  ASSERT_TRUE(
+      ExecCommitted(db,
+                    "INSERT INTO pf_d1 VALUES (1, 1, 'Alpha'), (2, 0, 'Beta'), "
+                    "(3, 1, 'alpha');"));
+  ASSERT_TRUE(ExecCommitted(db, "INSERT INTO pf_d2 VALUES (1, 10), (2, 20);"));
+  ASSERT_TRUE(ExecCommitted(
+      db,
+      "INSERT INTO pf_fact VALUES (1, 1, 1, 12.50), (2, 2, 1, 5.00), "
+      "(3, 3, 2, 7.25), (4, 1, 2, 2.50);"));
+  {
+    TransactionContext cctx = db.BeginContext();
+    for (const char* tbl : {"fj_e", "dhj_a", "dhj_d", "dhj_b", "dhj_c", "pf_d1",
+                            "pf_d2", "pf_fact"}) {
+      ASSERT_EQ(db.CompactTableToTlcs(cctx, tbl, /*write_checkpoint=*/false,
+                                      /*refresh_statistics=*/false),
+                Status::kSuccess)
+          << tbl;
+    }
+    ASSERT_EQ(cctx.txn_.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_EQ(db.WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus(),
+            Status::kSuccess);
+  for (const char* tbl : {"fj_e", "dhj_a", "dhj_d", "dhj_b", "dhj_c", "pf_d1",
+                          "pf_d2", "pf_fact"}) {
+    ASSERT_TRUE(ExecCommitted(db, std::string("ANALYZE TABLE ") + tbl + ";"));
+  }
+
+  std::vector<std::string> tri_rows;
+  ASSERT_TRUE(CollectRows(
+      db,
+      "SELECT COUNT(*) FROM fj_e e1 JOIN fj_e e2 ON e1.dst = e2.src "
+      "JOIN fj_e e3 ON e2.dst = e3.src AND e3.dst = e1.src;",
+      &tri_rows));
+  std::vector<std::string> dhj_rows;
+  ASSERT_TRUE(
+      CollectRows(db,
+                  "SELECT COUNT(*), COALESCE(SUM(b.bv + c.cv + d.dv), 0) "
+                  "FROM dhj_a a JOIN dhj_b b ON b.a_id = a.id "
+                  "JOIN dhj_c c ON c.a_id = a.id "
+                  "JOIN dhj_d d ON d.id = b.d_id AND d.id = c.d_id "
+                  "WHERE a.grp = 1 AND d.flag = 1;",
+                  &dhj_rows));
+  const std::string mv_def =
+      "SELECT d1.v1 AS v1, COUNT(*) AS cnt, SUM(f.amt) AS total "
+      "FROM pf_fact f JOIN pf_d1 d1 ON f.d1_id = d1.id "
+      "JOIN pf_d2 d2 ON f.d2_id = d2.id WHERE d1.r1 = 1 GROUP BY d1.v1";
+  const std::string mv_base_cmp =
+      "SELECT LOWER(d1.v1), COUNT(*), SUM(f.amt) "
+      "FROM pf_fact f JOIN pf_d1 d1 ON f.d1_id = d1.id "
+      "JOIN pf_d2 d2 ON f.d2_id = d2.id WHERE d1.r1 = 1 GROUP BY d1.v1;";
+  const std::string mv_read_cmp = "SELECT LOWER(v1), cnt, total FROM pf_mv;";
+  std::vector<std::string> pf_before;
+  ASSERT_TRUE(CollectRows(db, mv_base_cmp, &pf_before));
+  ASSERT_TRUE(
+      ExecCommitted(db, "CREATE MATERIALIZED VIEW pf_mv AS " + mv_def + ";"));
+  std::vector<std::string> mv_initial;
+  ASSERT_TRUE(CollectRows(db, mv_read_cmp, &mv_initial));
+  ASSERT_TRUE(
+      ExecCommitted(db, "INSERT INTO pf_fact VALUES (5, 3, 1, 10.00);"));
+  {
+    TransactionContext ctx = db.BeginReadOnlyContext();
+    const auto fresh = db.IsMaterializedViewFresh(ctx, "pf_mv");
+    ASSERT_TRUE(fresh.HasValue()) << ToString(fresh.GetStatus());
+    EXPECT_FALSE(fresh.Value());
+  }
+  std::vector<std::string> pf_after;
+  ASSERT_TRUE(CollectRows(db, mv_base_cmp, &pf_after));
+  std::vector<std::string> mv_stale;
+  ASSERT_TRUE(CollectRows(db, mv_read_cmp, &mv_stale));
+  ASSERT_TRUE(ExecCommitted(db, "REFRESH MATERIALIZED VIEW pf_mv;"));
+  {
+    TransactionContext ctx = db.BeginReadOnlyContext();
+    const auto fresh = db.IsMaterializedViewFresh(ctx, "pf_mv");
+    ASSERT_TRUE(fresh.HasValue()) << ToString(fresh.GetStatus());
+    EXPECT_TRUE(fresh.Value());
+  }
+  std::vector<std::string> mv_refreshed;
+  ASSERT_TRUE(CollectRows(db, mv_read_cmp, &mv_refreshed));
+
+  ASSERT_EQ(tri_rows.size(), 1U);
+  EXPECT_EQ(tri_rows[0], "[" + std::to_string(expected_triangles) + "]");
+  ASSERT_EQ(dhj_rows.size(), 1U);
+  EXPECT_EQ(dhj_rows[0], "[" + std::to_string(dhj_cnt) + ", " +
+                             std::to_string(dhj_sum) + "]");
+  EXPECT_EQ(mv_initial, pf_before);
+  EXPECT_EQ(mv_stale, pf_before);
+  EXPECT_EQ(mv_refreshed, pf_after);
+  EXPECT_NE(pf_after, pf_before);
 }
 
 }  // namespace tinylamb
