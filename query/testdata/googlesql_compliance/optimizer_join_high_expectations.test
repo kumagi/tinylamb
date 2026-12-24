@@ -78,10 +78,10 @@ ARRAY<STRUCT<order_id INT64, region_name STRING>>[
 ]
 ==
 
-# On this 6x5-row join, MergeJoin over opt_orders PK + IncrementalSort beats
-# HashJoin + Sort once residual CE improves (417df2af); NestedLoopJoin stays off.
+# With calibrated scan, HashJoin, and Sort costs, PartitionedHashJoin +
+# residual Selection + BufferedSort wins on this 6x5 join; NestedLoopJoin stays off.
 [mode=explain]
-[plan_contains=MergeJoin (sorted keys)]
+[plan_contains=PartitionedHashJoin]
 [plan_not_contains=NestedLoopJoin]
 [plan_contains=Selection: (o.amount > l.qty)]
 [name=equi_join_with_residual_still_hashes]
@@ -111,11 +111,10 @@ ARRAY<STRUCT<customer_id INT64, region_id INT64>>[
 ==
 
 # M6: the null-rejecting WHERE collapses the LEFT join to an inner join
-# (statement-level reduction). On this 4x6-row table, once EstimateSortPlanCost
-# includes mem_bw for the full-sort enforcer (d36b6095), MergeJoin over
-# opt_customers PK slightly beats LookupJoin + Sort for the ORDER BY.
+# (statement-level reduction). With calibrated scan/HashJoin costs, inner
+# PartitionedHashJoin + 2-row BufferedSort beats MergeJoin on this 4x6 fixture.
 [mode=explain]
-[plan_contains=MergeJoin]
+[plan_contains=PartitionedHashJoin]
 [plan_not_contains=type=left]
 [plan_not_contains=LeftHashJoin]
 [name=null_rejecting_where_reduces_left_join_to_inner]

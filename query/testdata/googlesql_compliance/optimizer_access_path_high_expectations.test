@@ -183,8 +183,13 @@ SELECT 1;
 ARRAY<STRUCT<INT64>>[{1}]
 ==
 
+# On this 10-row PK-only projection, a covering IndexOnlyScan (0 heap fetches)
+# strictly beats BitmapOr + BitmapHeapScan once heap fetches are costed;
+# non-covering BitmapOr is pinned by
+# OptimizerTest.DisjointRangesUseBitmapOrWithResidualRecheck.
 [mode=explain]
-[plan_contains=BitmapOr]
+[plan_contains=IndexOnlyScan: access_input]
+[plan_not_contains=FullScan: access_input]
 [plan_not_contains=SeqScan access_input]
 [unknown_order]
 [name=disjoint_ranges_use_bitmap_or]
@@ -194,8 +199,12 @@ WHERE (id BETWEEN 1 AND 2) OR (id BETWEEN 8 AND 10)
 ARRAY<STRUCT<id INT64>>[{1}, {2}, {8}, {9}, {10}]
 ==
 
+# On this 10-row fixture `category = 20` narrows to 2 rows via access_category
+# with residual peeks, beating a 2-index BitmapAnd + heap fetch; non-tiny
+# BitmapAnd is pinned by OptimizerTest.IndependentIndexPredicatesUseBitmapAnd.
 [mode=explain]
-[plan_contains=BitmapAnd]
+[plan_contains=IndexScan: access_category]
+[plan_not_contains=FullScan: access_input]
 [unknown_order]
 [name=independent_selective_predicates_use_bitmap_and]
 SELECT id FROM access_input WHERE category = 20 AND score >= 70
@@ -216,11 +225,12 @@ SELECT DISTINCT category FROM access_input ORDER BY category
 ARRAY<STRUCT<category INT64>>[{10}, {20}, {30}, {40}, {50}]
 ==
 
-# On this 10-row fixture FullScan's fixed 16.0 startup outweighs the 6-row
-# secondary IndexScan (24.0) plus BufferedSort (3.88), so IndexScan wins.
+# At 60% selectivity on this 10-row table, a sequential FullScan exploiting
+# clustered id ASC order with zero sort beats secondary IndexScan + BufferedSort.
 [mode=explain]
-[plan_contains=IndexScan: access_score]
-[plan_contains=BufferedSort]
+[plan_contains=FullScan: access_input (clustered order: id ASC)]
+[plan_not_contains=BufferedSort]
+[plan_not_contains=Sort:]
 [name=clustered_order_competes_with_secondary_range]
 SELECT id, score FROM access_input WHERE score >= 50 ORDER BY id
 --
