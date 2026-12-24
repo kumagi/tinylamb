@@ -16194,7 +16194,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                         });
         const size_t total_out =
             output_limit_.has_value()
-                ? std::min(compact_->Size(), *output_limit_)
+                ? (having_predicate_
+                       ? std::min(compact_->Size(),
+                                  SaturatingAddBytes(*output_limit_,
+                                                     kDefaultVectorSize))
+                       : std::min(compact_->Size(), *output_limit_))
                 : (use_topk_hint
                        ? std::min(compact_->Size(), topk_hint_->keep_count)
                        : compact_->Size());
@@ -16214,6 +16218,64 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             RETURN_IF_FAIL(compact_->FinishTopKToChunks(
                 ctx, aggregates_, output_schema_, *topk_hint_, &out_chunks,
                 &out_count));
+          } else if (having_predicate_ && output_limit_.has_value()) {
+            // Preserve R16 overflow surfacing on groups pruned by HAVING+LIMIT,
+            // then finish and filter one chunk at a time so peak memory stays
+            // bounded by min(Size(), LIMIT + kDefaultVectorSize) (R-3).
+            RETURN_IF_FAIL(
+                compact_->CheckAllGroupSumOverflows(ctx, aggregates_));
+            std::array<uint32_t, kDefaultVectorSize> gids_buf{};
+            const size_t num_groups = compact_->Size();
+            for (size_t base = 0;
+                 base < num_groups && out_count < *output_limit_;
+                 base += kDefaultVectorSize) {
+              RETURN_IF_FAIL(CheckOocCancel(ctx));
+              const size_t count =
+                  std::min<size_t>(kDefaultVectorSize, num_groups - base);
+              for (size_t i = 0; i < count; ++i) {
+                gids_buf[i] = static_cast<uint32_t>(base + i);
+              }
+              std::vector<TileView> batch_chunks;
+              size_t batch_count = 0;
+              RETURN_IF_FAIL(compact_->FinishGidsToChunks(
+                  ctx, std::span<const uint32_t>(gids_buf.data(), count),
+                  aggregates_, output_schema_, &batch_chunks, &batch_count));
+              RETURN_IF_FAIL(FilterChunksByHaving(
+                  ctx, having_predicate_, having_conjuncts_, output_schema_,
+                  *output_limit_ - out_count, &batch_chunks, &batch_count));
+              for (TileView& c : batch_chunks) {
+                if (c.Size() == 0) {
+                  continue;
+                }
+                if (c.HasSelection()) {
+                  // Compact sparse HAVING survivors into a dedicated dense
+                  // arena so the 1024-row EmitChunkForGids arena and sel_arena
+                  // drop immediately instead of pinning up to
+                  // LIMIT * kDefaultVectorSize rows (R-3).
+                  const size_t init_slab = std::clamp<size_t>(
+                      static_cast<size_t>(c.Size()) *
+                          std::max<size_t>(1, output_schema_.ColumnCount()) * 8,
+                      kTileAlignBytes, TileArena::kMaxGrowthSlabBytes);
+                  TileArena dense_arena(nullptr,
+                                        TileArenaBilling::kExternallyAccounted,
+                                        init_slab);
+                  TileView dense;
+                  RETURN_IF_FAIL(c.CompactInto(dense_arena, &dense,
+                                               /*copy_strings=*/true,
+                                               /*preserve_dict=*/true));
+                  ASSIGN_OR_RETURN(BufferPin, pin, dense_arena.FreezeToPin());
+                  if (pin) {
+                    dense.AddPin(std::move(pin));
+                  }
+                  c = std::move(dense);
+                }
+                RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+                  out_chunks.push_back(std::move(c));
+                  return Status::kSuccess;
+                }));
+              }
+              out_count += batch_count;
+            }
           } else {
             RETURN_IF_FAIL(compact_->FinishToChunks(
                 ctx, aggregates_, output_schema_,
