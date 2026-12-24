@@ -924,7 +924,16 @@ Status OocFreeJoinSource::OpenFallbackChain(PipelineContext* ctx) {
       RETURN_IF_FAIL(atom.spill_store->ResetCursor());
     }
 
-    // Pick a connected atom join order matching shared variables.
+    // Pick a connected atom join order minimizing atom row_count at each step
+    // and building the strictly smaller exact side on the first join.
+    size_t start_atom = 0;
+    uint64_t start_rows = state_->atoms[0]->row_count;
+    for (size_t a = 1; a < num_atoms; ++a) {
+      if (state_->atoms[a]->row_count < start_rows) {
+        start_rows = state_->atoms[a]->row_count;
+        start_atom = a;
+      }
+    }
     std::vector<bool> joined(num_atoms, false);
     std::vector<size_t> atom_offset(num_atoms, 0);
     std::unordered_map<size_t, size_t> var_to_slot;
@@ -934,14 +943,16 @@ Status OocFreeJoinSource::OpenFallbackChain(PipelineContext* ctx) {
         var_to_slot.emplace(aspec.key_vars[k], base_col + aspec.key_slots[k]);
       }
     };
-    joined[0] = true;
-    Schema cur_schema = spec.atoms[0].schema;
-    register_vars(0, 0);
+    joined[start_atom] = true;
+    Schema cur_schema = spec.atoms[start_atom].schema;
+    register_vars(start_atom, 0);
     std::shared_ptr<PipelineSource> cur_src =
         std::make_shared<SpillableStoreSource>(
-            std::move(state_->atoms[0]->spill_store), "FreeJoinFallbackAtom0");
+            std::move(state_->atoms[start_atom]->spill_store),
+            "FreeJoinFallbackAtom" + std::to_string(start_atom));
     for (size_t step = 1; step < num_atoms; ++step) {
       size_t next_atom = kFjNil;
+      uint64_t best_rows = std::numeric_limits<uint64_t>::max();
       std::vector<slot_t> lcols;
       std::vector<slot_t> rcols;
       for (size_t a = 0; a < num_atoms; ++a) {
@@ -956,11 +967,11 @@ Status OocFreeJoinSource::OpenFallbackChain(PipelineContext* ctx) {
             rc.push_back(aspec.key_slots[k]);
           }
         }
-        if (!lc.empty()) {
+        if (!lc.empty() && state_->atoms[a]->row_count < best_rows) {
+          best_rows = state_->atoms[a]->row_count;
           next_atom = a;
           lcols = std::move(lc);
           rcols = std::move(rc);
-          break;
         }
       }
       if (next_atom == kFjNil) {
@@ -968,21 +979,27 @@ Status OocFreeJoinSource::OpenFallbackChain(PipelineContext* ctx) {
                            "FreeJoin fallback graph is disconnected");
       }
       const Schema& rschema = spec.atoms[next_atom].schema;
+      const bool build_left = (step == 1 && start_rows < best_rows);
       OocHashJoinSpec jspec;
       jspec.left_schema = cur_schema;
       jspec.right_schema = rschema;
       jspec.left_cols = std::move(lcols);
       jspec.right_cols = std::move(rcols);
       jspec.kind = JoinKind::kInner;
-      jspec.build_left = false;
+      jspec.build_left = build_left;
       auto jctx = std::make_shared<OocHashJoinContext>(std::move(jspec));
-      auto build_sink =
-          std::make_shared<OocHashBuildSink>(jctx, "FreeJoinFallbackBuild");
+      auto build_sink = std::make_shared<OocHashBuildSink>(
+          jctx,
+          build_left ? "FreeJoinFallbackBuildLeft" : "FreeJoinFallbackBuild");
       RETURN_IF_FAIL(build_sink->Init(ctx, 1));
-      SpillableStoreSource rsrc(
+      auto right_src = std::make_shared<SpillableStoreSource>(
           std::move(state_->atoms[next_atom]->spill_store),
-          "FreeJoinFallbackAtom");
-      RETURN_IF_FAIL(rsrc.Open(ctx));
+          "FreeJoinFallbackAtom" + std::to_string(next_atom));
+      std::shared_ptr<PipelineSource> build_src =
+          build_left ? cur_src : right_src;
+      std::shared_ptr<PipelineSource> probe_src =
+          build_left ? right_src : cur_src;
+      RETURN_IF_FAIL(build_src->Open(ctx));
       TileArena wire_arena(nullptr, TileArenaBilling::kExternallyAccounted);
       TileView tile;
       while (true) {
@@ -990,13 +1007,13 @@ Status OocFreeJoinSource::OpenFallbackChain(PipelineContext* ctx) {
         wire_arena.Reset();
         ASSIGN_OR_RETURN(
             bool, got,
-            rsrc.NextTile(ctx, wire_arena, &tile, kDefaultVectorSize));
+            build_src->NextTile(ctx, wire_arena, &tile, kDefaultVectorSize));
         if (!got) break;
         RETURN_IF_FAIL(build_sink->ConsumeTile(ctx, 0, tile));
       }
       RETURN_IF_FAIL(build_sink->Finalize(ctx).GetStatus());
       cur_src = std::make_shared<OocAdaptiveHashProbeSource>(
-          std::move(jctx), std::move(cur_src),
+          std::move(jctx), std::move(probe_src),
           std::vector<std::shared_ptr<PipelineOperator>>{},
           "FreeJoinFallbackHash");
       atom_offset[next_atom] = cur_schema.ColumnCount();
