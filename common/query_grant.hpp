@@ -93,14 +93,10 @@ class QueryMemoryGrant {
   }
 
   [[nodiscard]] bool Unlimited() const noexcept {
-    return granted_bytes_.load(std::memory_order_acquire) == 0 && !limited_;
+    return GrantedBytes() == 0 && !limited_;
   }
-  [[nodiscard]] size_t GrantedBytes() const noexcept {
-    return granted_bytes_.load(std::memory_order_acquire);
-  }
-  [[nodiscard]] size_t UsedBytes() const noexcept {
-    return used_bytes_.load(std::memory_order_acquire);
-  }
+  [[nodiscard]] size_t GrantedBytes() const noexcept;
+  [[nodiscard]] size_t UsedBytes() const noexcept;
   [[nodiscard]] uint64_t WaitNs() const noexcept { return wait_ns_; }
   [[nodiscard]] size_t ActiveConsumerCount() const noexcept {
     return active_consumers_.load(std::memory_order_acquire);

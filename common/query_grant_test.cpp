@@ -239,18 +239,19 @@ TEST(QueryGrantTest, SpillableQueryReclaimHookSignalsAndReturnsUnusedGrant) {
   ASSERT_GT(g1.GrantedBytes(), size_t{256} << 10);
   EXPECT_FALSE(g1.SpillRequested());
 
-  // Requesting more than the remaining query pool triggers ProcessMemoryBudget
-  // reclaim (including ReclaimStage::kSpillableQuery).
+  // Requesting more than the remaining query pool triggers synchronous MB-1
+  // trim of idle grant credit down to the 64 KiB retain floor.
   Status oom;
   EXPECT_FALSE(b.TryReserveWithReclaim(
       MemoryPoolKind::kQuery, b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery),
       &oom));
+  EXPECT_EQ(g1.GrantedBytes(), size_t{64} << 10);
+  EXPECT_FALSE(g1.SpillRequested());
 
-  EXPECT_TRUE(g1.SpillRequested());
-  const size_t before_grant = g1.GrantedBytes();
-  const size_t returned = g1.ReleaseUnusedGrantForReclaim(size_t{64} << 10);
-  EXPECT_GT(returned, 0U);
-  EXPECT_EQ(g1.GrantedBytes(), before_grant - returned);
+  // Foreground non-query reservation succeeds synchronously from reclaimed
+  // idle query grant credit without waiting for the query to poll.
+  EXPECT_TRUE(b.TryReserveWithReclaim(MemoryPoolKind::kTx, size_t{2} << 20));
+  b.Release(MemoryPoolKind::kTx, size_t{2} << 20);
 
   g1.ReleaseGrant();
   b.ResetForTest(0);
@@ -361,11 +362,15 @@ TEST(QueryGrantTest, ConcurrentTryConsumeAndReclaimNeverExceedGrant) {
     auto g_or = coord.AcquireGrant(size_t{1} << 20, size_t{1} << 20, 50);
     ASSERT_TRUE(g_or.HasValue());
     QueryMemoryGrant grant = g_or.MoveValue();
+    // Hold half the grant resident so Phase 0 trims only unused credit and
+    // Phase 1 keeps a pending spill target across the racing consumers.
+    constexpr size_t kInitialHeld = size_t{512} << 10;
+    ASSERT_TRUE(grant.TryConsume(kInitialHeld));
     Status oom;
     EXPECT_FALSE(b.TryReserveWithReclaim(
         MemoryPoolKind::kQuery, b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery),
         &oom));
-    std::atomic<size_t> held{0};
+    std::atomic<size_t> held{kInitialHeld};
     std::atomic<bool> start{false};
 
     std::thread c1([&] {
@@ -433,30 +438,32 @@ TEST(QueryGrantTest,
   auto g1_or = coord.AcquireGrant(size_t{2} << 20, size_t{2} << 20, 50);
   ASSERT_TRUE(g1_or.HasValue());
   QueryMemoryGrant g1 = g1_or.MoveValue();
+  // Hold all of g1 (and g2) resident so MB-1 leaves total_used at SoftLimit
+  // and Phase 1 sets a real pressure-backed spill target on g1.
+  constexpr size_t kHeld = size_t{2} << 20;
+  ASSERT_TRUE(g1.TryConsume(kHeld));
 
   // Push total_used past SoftLimit (3.2 MiB) so UnderMemoryPressure() is true
-  // and a small reservation fails cleanly with a reclaim target within g1's
-  // releasable headroom.
+  // and a small reservation fails cleanly with a reclaim target on g1.
   const size_t g2_bytes = b.SoftLimit() - (size_t{2} << 20);
   auto g2_or = coord.AcquireGrant(g2_bytes, g2_bytes, 50);
   ASSERT_TRUE(g2_or.HasValue());
   QueryMemoryGrant g2 = g2_or.MoveValue();
+  ASSERT_TRUE(g2.TryConsume(g2_bytes));
   ASSERT_TRUE(b.UnderMemoryPressure());
 
   Status oom;
   EXPECT_FALSE(
-      b.TryReserveWithReclaim(MemoryPoolKind::kQuery, size_t{512} << 10, &oom));
+      b.TryReserveWithReclaim(MemoryPoolKind::kQuery, size_t{2} << 20, &oom));
   EXPECT_TRUE(g1.SpillRequested());
 
-  const size_t reclaimed = g1.ReleaseUnusedGrantForReclaim(size_t{64} << 10);
-  EXPECT_GT(reclaimed, 0U);
-  // Once pressure drops below SoftLimit and g1's reclaim target is met,
-  // spill_requested clears. If pressure was still active when ReleaseUnused
-  // ran, releasing g2 lowers pressure and clears it on the next query check.
+  g2.ReleaseConsumed(g2_bytes);
   g2.ReleaseGrant();
   EXPECT_FALSE(b.UnderMemoryPressure());
+  // MB-2: once pressure subsides, leftover target is dropped and flag clears.
   EXPECT_FALSE(g1.SpillRequested());
 
+  g1.ReleaseConsumed(kHeld);
   g1.ReleaseGrant();
 }
 
@@ -495,6 +502,47 @@ TEST(QueryGrantTest,
     releaser.join();
     destroyer.join();
   }
+}
+
+TEST(QueryGrantTest, ReclaimSplitsTargetProportionallyAndIsLevelBased) {
+  auto& b = ProcessMemoryBudget::Global();
+  struct ResetGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ProcessMemoryBudget& budget;
+    ~ResetGuard() { budget.ResetForTest(0); }
+  } reset_guard{b};
+  // Soft limit is 9.6 MiB; with 8 MiB held, UnderMemoryPressure() is false so
+  // both grants keep their level targets until ReleaseUnusedGrantForReclaim.
+  b.ResetForTest(/*limit_bytes=*/size_t{12} << 20, /*storage_limit_bytes=*/0,
+                 /*columnar_limit_bytes=*/0, /*check_rss_pressure=*/false);
+  QueryMemoryCoordinator coord(&b);
+
+  auto g1_or = coord.AcquireGrant(size_t{2} << 20, size_t{2} << 20, 50);
+  auto g2_or = coord.AcquireGrant(size_t{6} << 20, size_t{6} << 20, 50);
+  ASSERT_TRUE(g1_or.HasValue());
+  ASSERT_TRUE(g2_or.HasValue());
+  QueryMemoryGrant g1 = g1_or.MoveValue();
+  QueryMemoryGrant g2 = g2_or.MoveValue();
+  ASSERT_TRUE(g1.TryConsume(size_t{2} << 20));
+  ASSERT_TRUE(g2.TryConsume(size_t{6} << 20));
+
+  // Repeated 4 MiB requests replace the per-epoch level instead of summing to
+  // 16 MiB, and split 4 MiB across 2:6 -> 1 MiB (g1) and 3 MiB (g2).
+  Status oom;
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_FALSE(
+        b.TryReserveWithReclaim(MemoryPoolKind::kQuery, size_t{4} << 20, &oom));
+  }
+  ASSERT_TRUE(g1.SpillRequested());
+  ASSERT_TRUE(g2.SpillRequested());
+
+  g1.ReleaseConsumed(size_t{2} << 20);
+  g2.ReleaseConsumed(size_t{6} << 20);
+  EXPECT_EQ(g1.ReleaseUnusedGrantForReclaim(0), size_t{1} << 20);
+  EXPECT_EQ(g2.ReleaseUnusedGrantForReclaim(0), size_t{3} << 20);
+  EXPECT_EQ(g1.GrantedBytes(), size_t{1} << 20);
+  EXPECT_EQ(g2.GrantedBytes(), size_t{3} << 20);
+  g1.ReleaseGrant();
+  g2.ReleaseGrant();
 }
 
 }  // namespace tinylamb

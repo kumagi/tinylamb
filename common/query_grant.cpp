@@ -107,32 +107,138 @@ void QueryMemoryGrant::InvalidateAliveToken() noexcept {
 }
 
 struct QueryMemoryGrant::ReclaimState {
-  // Bit 0 marks pending pressure. The other bits distinguish successive
-  // requests from a concurrent attempt to clear the previous request.
+  mutable std::shared_mutex mu;
+  bool live{true};
+  ProcessMemoryBudget* budget{nullptr};
+  std::atomic<size_t> granted_bytes{0};
+  std::atomic<size_t> used_bytes{0};
+  // Bit 0 marks pending pressure (lock-free fast check). meta_mu is a narrow
+  // leaf mutex serializing (epoch_and_flags, reclaim_target_bytes) on the slow
+  // reclaim/clear path so concurrent epochs never overwrite newer targets (B3).
   std::atomic<uint64_t> spill_state{0};
-  std::atomic<size_t> reclaim_target_bytes{0};
+  std::mutex meta_mu;
+  uint64_t epoch_and_flags{0};
+  size_t reclaim_target_bytes{0};
 
-  void Request(size_t bytes) noexcept {
-    if (bytes) AddSaturatingAtomic(reclaim_target_bytes, bytes);
-    uint64_t cur = spill_state.load(kRlx);
-    while (!spill_state.compare_exchange_weak(cur, (cur | 1ULL) + 2ULL, kAcqRel,
-                                              kRlx)) {
+  void BumpPendingBitLocked() noexcept {
+    spill_state.store((spill_state.load(kRlx) | 1ULL) + 2ULL, kRel);
+  }
+
+  // Level-based per-epoch target (MB-2): newer epochs replace stale targets
+  // instead of summing them across repeated probes.
+  void Request(uint64_t epoch, size_t bytes, bool from_pressure,
+               bool from_waiter) noexcept {
+    if (bytes == 0) {
+      return;
+    }
+    const uint64_t flags =
+        (from_pressure ? 1ULL : 0ULL) | (from_waiter ? 2ULL : 0ULL);
+    std::scoped_lock lk(meta_mu);
+    if (epoch == 0) {
+      reclaim_target_bytes = std::max(reclaim_target_bytes, bytes);
+      BumpPendingBitLocked();
+      return;
+    }
+    const uint64_t cur_ep = epoch_and_flags >> 2;
+    if (epoch < cur_ep) {
+      return;
+    }
+    if (epoch == cur_ep) {
+      reclaim_target_bytes = std::max(reclaim_target_bytes, bytes);
+      epoch_and_flags |= flags;
+    } else {
+      epoch_and_flags = (epoch << 2) | flags;
+      reclaim_target_bytes = bytes;
+    }
+    BumpPendingBitLocked();
+  }
+
+  void Republish(uint64_t seen_epoch, size_t bytes) noexcept {
+    if (bytes == 0) {
+      return;
+    }
+    std::scoped_lock lk(meta_mu);
+    if ((epoch_and_flags >> 2) != seen_epoch) {
+      return;
+    }
+    reclaim_target_bytes = std::max(reclaim_target_bytes, bytes);
+    BumpPendingBitLocked();
+  }
+
+  size_t TrimUnused(size_t max_bytes, size_t min_retain_bytes,
+                    bool record_telemetry) noexcept {
+    if (max_bytes == 0 || budget == nullptr) {
+      return 0;
+    }
+    size_t granted = granted_bytes.load(kAcq);
+    while (true) {
+      const size_t floor = std::max(used_bytes.load(kAcq), min_retain_bytes);
+      if (granted <= floor) {
+        return 0;
+      }
+      const size_t give_back = std::min(granted - floor, max_bytes);
+      const size_t next_granted = granted - give_back;
+      if (granted_bytes.compare_exchange_weak(granted, next_granted, kAcqRel,
+                                              kAcq)) {
+        // Dekker fence paired with TryConsume.
+        std::atomic_thread_fence(kSeq);
+        const size_t used_after = used_bytes.load(kAcq);
+        size_t released = give_back;
+        if (used_after > next_granted) {
+          const size_t overshoot =
+              std::min(give_back, used_after - next_granted);
+          granted_bytes.fetch_add(overshoot, kAcqRel);
+          released = give_back - overshoot;
+        }
+        if (released > 0) {
+          budget->Release(MemoryPoolKind::kQuery, released);
+          if (record_telemetry) {
+            budget->RecordReclaim(released);
+          }
+        }
+        return released;
+      }
     }
   }
 };
 
+size_t QueryMemoryGrant::GrantedBytes() const noexcept {
+  return reclaim_state_ != nullptr ? reclaim_state_->granted_bytes.load(kAcq)
+                                   : granted_bytes_.load(kAcq);
+}
+
+size_t QueryMemoryGrant::UsedBytes() const noexcept {
+  return reclaim_state_ != nullptr ? reclaim_state_->used_bytes.load(kAcq)
+                                   : used_bytes_.load(kAcq);
+}
+
 void QueryMemoryGrant::ResetSpillRequestedIfSubsided() const noexcept {
-  if (reclaim_state_ == nullptr) {
+  if (reclaim_state_ == nullptr ||
+      (reclaim_state_->spill_state.load(kAcq) & 1ULL) == 0) {
     return;
   }
-  uint64_t state = reclaim_state_->spill_state.load(kAcq);
-  if ((state & 1ULL) == 0 ||
-      reclaim_state_->reclaim_target_bytes.load(kAcq) != 0 ||
-      (budget_ != nullptr && budget_->UnderMemoryPressure())) {
+  const bool under_pressure =
+      budget_ != nullptr && budget_->UnderMemoryPressure();
+  const bool waiters =
+      budget_ != nullptr && budget_->ActiveReleaseWaiters() > 0;
+  std::scoped_lock lk(reclaim_state_->meta_mu);
+  const uint64_t state = reclaim_state_->spill_state.load(kRlx);
+  if ((state & 1ULL) == 0) {
     return;
   }
-  (void)reclaim_state_->spill_state.compare_exchange_strong(
-      state, state & ~1ULL, kRel, kRlx);
+  const uint64_t ef = reclaim_state_->epoch_and_flags;
+  const bool from_pressure = (ef & 1ULL) != 0;
+  const bool from_waiter = (ef & 2ULL) != 0;
+  const bool drop_target =
+      !under_pressure && (from_pressure || (from_waiter && !waiters));
+  if (!drop_target &&
+      (reclaim_state_->reclaim_target_bytes != 0 || under_pressure)) {
+    return;
+  }
+  if (drop_target) {
+    reclaim_state_->reclaim_target_bytes = 0;
+  }
+  reclaim_state_->spill_state.store(state & ~1ULL, kRel);
 }
 
 QueryMemoryGrant::ActiveConsumerGuard::ActiveConsumerGuard(
@@ -262,15 +368,36 @@ QueryMemoryGrant::QueryMemoryGrant(ProcessMemoryBudget* budget,
   }
   try {
     reclaim_state_ = std::make_shared<ReclaimState>();
+    reclaim_state_->budget = budget_;
+    reclaim_state_->granted_bytes.store(granted_bytes, kRel);
+    granted_bytes_.store(0, kRel);
     std::weak_ptr<ReclaimState> weak_state = reclaim_state_;
+    std::shared_ptr<const std::atomic<size_t>> used_hint(
+        reclaim_state_, &reclaim_state_->used_bytes);
     reclaim_hook_id_ = budget_->RegisterReclaimHook(
         ReclaimStage::kSpillableQuery,
         [weak_state](size_t target_bytes) -> size_t {
-          if (auto st = weak_state.lock()) st->Request(target_bytes);
+          auto st = weak_state.lock();
+          if (!st) {
+            return 0;
+          }
+          std::shared_lock<std::shared_mutex> lk(st->mu, std::try_to_lock);
+          if (!lk.owns_lock() || !st->live || st->budget == nullptr) {
+            return 0;
+          }
+          const auto rctx = ProcessMemoryBudget::CurrentReclaimContext();
+          if (rctx.phase == ProcessMemoryBudget::ReclaimPhase::kTrimUnused) {
+            return st->TrimUnused(target_bytes, size_t{64} << 10,
+                                  /*record_telemetry=*/false);
+          }
+          st->Request(rctx.epoch, target_bytes, rctx.from_pressure,
+                      rctx.from_waiter);
           return 0;
-        });
+        },
+        {}, std::move(used_hint));
   } catch (...) {
     reclaim_state_.reset();
+    granted_bytes_.store(granted_bytes, kRel);
     reclaim_hook_id_ = 0;
   }
 }
@@ -321,7 +448,7 @@ size_t QueryMemoryGrant::OperatorBudgetBytes(size_t b_min) const noexcept {
       ov != 0) {
     return std::max(b_min, ov);
   }
-  const size_t grant = granted_bytes_.load(kAcq);
+  const size_t grant = GrantedBytes();
   if (grant != 0) {
     return grant / std::max<size_t>(1, active_consumers_.load(kAcq));
   }
@@ -373,17 +500,22 @@ bool QueryMemoryGrant::TryConsume(size_t bytes) noexcept {
     RecordPeak(AddSaturatingAtomic(used_bytes_, bytes, kAcqRel));
     return true;
   }
-  size_t cur = used_bytes_.load(kAcq);
+  std::atomic<size_t>& granted_ref = reclaim_state_ != nullptr
+                                         ? reclaim_state_->granted_bytes
+                                         : granted_bytes_;
+  std::atomic<size_t>& used_ref =
+      reclaim_state_ != nullptr ? reclaim_state_->used_bytes : used_bytes_;
+  size_t cur = used_ref.load(kAcq);
   while (true) {
-    const size_t limit = granted_bytes_.load(kAcq);
+    const size_t limit = granted_ref.load(kAcq);
     if (cur > limit || bytes > limit - cur) {
       return denied();
     }
     const size_t next = cur + bytes;
-    if (used_bytes_.compare_exchange_weak(cur, next, kAcqRel, kAcq)) {
-      // Dekker fence paired with ReleaseUnusedGrantForReclaim.
+    if (used_ref.compare_exchange_weak(cur, next, kAcqRel, kAcq)) {
+      // Dekker fence paired with TrimUnused.
       std::atomic_thread_fence(kSeq);
-      if (next <= granted_bytes_.load(kAcq)) {
+      if (next <= granted_ref.load(kAcq)) {
         RecordPeak(next);
         return true;
       }
@@ -394,7 +526,9 @@ bool QueryMemoryGrant::TryConsume(size_t bytes) noexcept {
 }
 
 void QueryMemoryGrant::ReleaseConsumed(size_t bytes) noexcept {
-  SubSaturatingAtomic(used_bytes_, bytes);
+  SubSaturatingAtomic(
+      reclaim_state_ != nullptr ? reclaim_state_->used_bytes : used_bytes_,
+      bytes);
 }
 
 bool QueryMemoryGrant::SpillRequested() const noexcept {
@@ -411,69 +545,59 @@ size_t QueryMemoryGrant::ReleaseUnusedGrantForReclaim(
       (reclaim_state_->spill_state.load(kAcq) & 1ULL) == 0) {
     return 0;
   }
-  size_t target = reclaim_state_->reclaim_target_bytes.load(kAcq);
+  const size_t init_granted = reclaim_state_->granted_bytes.load(kAcq);
+  const size_t init_floor =
+      std::max(reclaim_state_->used_bytes.load(kAcq), min_retain_bytes);
+  if (init_granted <= init_floor) {
+    return 0;
+  }
+  uint64_t seen_epoch = 0;
+  size_t target = 0;
+  {
+    std::scoped_lock lk(reclaim_state_->meta_mu);
+    if ((reclaim_state_->spill_state.load(kRlx) & 1ULL) == 0 ||
+        reclaim_state_->reclaim_target_bytes == 0) {
+      target = 0;
+    } else {
+      seen_epoch = reclaim_state_->epoch_and_flags >> 2;
+      target = std::min(reclaim_state_->reclaim_target_bytes,
+                        init_granted - init_floor);
+      reclaim_state_->reclaim_target_bytes -= target;
+    }
+  }
   if (target == 0) {
     ResetSpillRequestedIfSubsided();
     return 0;
   }
-  const size_t init_granted = granted_bytes_.load(kAcq);
-  const size_t init_floor = std::max(used_bytes_.load(kAcq), min_retain_bytes);
-  if (init_granted <= init_floor) {
-    return 0;
+  const size_t released = reclaim_state_->TrimUnused(target, min_retain_bytes,
+                                                     /*record_telemetry=*/true);
+  if (target > released) {
+    // Another worker can clear the bit while our claim is in flight.
+    // Republish any remainder if this epoch is still active.
+    reclaim_state_->Republish(seen_epoch, target - released);
   }
-  const size_t want = std::min(init_granted - init_floor, target);
-  while (true) {
-    if (target == 0) {
-      return 0;
-    }
-    const size_t claim = std::min(target, want);
-    if (reclaim_state_->reclaim_target_bytes.compare_exchange_weak(
-            target, target - claim, kAcqRel, kAcq)) {
-      target = claim;
-      break;
-    }
-  }
-  size_t granted = granted_bytes_.load(kAcq);
-  while (true) {
-    const size_t floor = std::max(used_bytes_.load(kAcq), min_retain_bytes);
-    if (granted <= floor) {
-      // Another worker can clear the bit while our claim is in flight.
-      // Republish any remainder with its own epoch, just like a new request.
-      reclaim_state_->Request(target);
-      return 0;
-    }
-    const size_t give_back = std::min(granted - floor, target);
-    const size_t next_granted = granted - give_back;
-    if (granted_bytes_.compare_exchange_weak(granted, next_granted, kAcqRel,
-                                             kAcq)) {
-      std::atomic_thread_fence(kSeq);
-      const size_t used_after = used_bytes_.load(kAcq);
-      size_t released = give_back;
-      if (used_after > next_granted) {
-        const size_t overshoot = std::min(give_back, used_after - next_granted);
-        granted_bytes_.fetch_add(overshoot, kAcqRel);
-        released = give_back - overshoot;
-      }
-      if (target > released) {
-        reclaim_state_->Request(target - released);
-      }
-      if (released > 0) {
-        budget_->Release(MemoryPoolKind::kQuery, released);
-        budget_->RecordReclaim(released);
-      }
-      ResetSpillRequestedIfSubsided();
-      return released;
-    }
-  }
+  ResetSpillRequestedIfSubsided();
+  return released;
 }
 
 void QueryMemoryGrant::ReleaseGrant() noexcept {
   if (budget_ != nullptr && reclaim_hook_id_ != 0) {
     budget_->UnregisterReclaimHook(std::exchange(reclaim_hook_id_, 0));
   }
-  reclaim_state_.reset();
-  const size_t granted = granted_bytes_.exchange(0, kAcqRel);
-  used_bytes_.store(0, kRel);
+  size_t granted = 0;
+  if (reclaim_state_ != nullptr) {
+    {
+      std::unique_lock<std::shared_mutex> lk(reclaim_state_->mu);
+      reclaim_state_->live = false;
+      granted = reclaim_state_->granted_bytes.exchange(0, kAcqRel);
+      reclaim_state_->used_bytes.store(0, kRel);
+      reclaim_state_->budget = nullptr;
+    }
+    reclaim_state_.reset();
+  } else {
+    granted = granted_bytes_.exchange(0, kAcqRel);
+    used_bytes_.store(0, kRel);
+  }
   if (budget_ != nullptr && granted > 0) {
     budget_->Release(MemoryPoolKind::kQuery, granted);
   }
@@ -575,18 +699,32 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
       *granted_out = target_max;
       return true;
     }
+    if (budget_->ConsumeInjectedMemoryFailure()) {
+      return false;
+    }
     const size_t capped_max =
         budget_->Unlimited() ? target_max : std::min(target_max, pool_ceiling);
-    for (size_t probe = capped_max;; probe = std::max(min_bytes, probe / 2)) {
-      if (budget_->TryReserveWithReclaim(MemoryPoolKind::kQuery, probe,
-                                         err_out)) {
-        *granted_out = probe;
-        return true;
+    auto probe_no_reclaim = [&]() -> bool {
+      for (size_t probe = capped_max;; probe = std::max(min_bytes, probe / 2)) {
+        if (budget_->TryReserveNoFault(MemoryPoolKind::kQuery, probe, true)) {
+          *granted_out = probe;
+          return true;
+        }
+        if (probe <= min_bytes || probe <= 1) {
+          return false;
+        }
       }
-      if (probe <= min_bytes || probe <= 1) {
-        return false;
-      }
+    };
+    if (probe_no_reclaim()) {
+      return true;
     }
+    // Single reclaim attempt per round (MB-2) instead of one per halving probe.
+    if (budget_->TryReserveWithReclaim(MemoryPoolKind::kQuery, capped_max,
+                                       err_out)) {
+      *granted_out = capped_max;
+      return true;
+    }
+    return probe_no_reclaim();
   };
 
   size_t granted = 0;

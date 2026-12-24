@@ -61,6 +61,7 @@ constexpr bool ExceedsBudget(size_t cur, size_t bytes, size_t cap,
 }
 
 thread_local bool tl_in_reclaim_hook = false;
+thread_local ProcessMemoryBudget::ReclaimCallContext tl_reclaim_ctx{};
 thread_local size_t g_thread_columnar_released_bytes = 0;
 std::mutex g_temp_dir_mu;
 std::filesystem::path g_default_temp_dir;
@@ -758,12 +759,18 @@ void ProcessMemoryBudget::AddPoolBytesAndTrackPeak(MemoryPoolKind pool,
   UpdateMaxAtomic(total_peak_, next_total);
 }
 
-uint64_t ProcessMemoryBudget::RegisterReclaimHook(ReclaimStage stage,
-                                                  ReclaimCallback cb,
-                                                  ReclaimRecency recency) {
+ProcessMemoryBudget::ReclaimCallContext
+ProcessMemoryBudget::CurrentReclaimContext() noexcept {
+  return tl_reclaim_ctx;
+}
+
+uint64_t ProcessMemoryBudget::RegisterReclaimHook(
+    ReclaimStage stage, ReclaimCallback cb, ReclaimRecency recency,
+    std::shared_ptr<const std::atomic<size_t>> used_bytes) {
   std::scoped_lock lk(hooks_mu_);
   const uint64_t id = next_hook_id_++;
-  reclaim_hooks_.push_back({id, stage, std::move(cb), std::move(recency)});
+  reclaim_hooks_.push_back(
+      {id, stage, std::move(cb), std::move(recency), std::move(used_bytes)});
   try {
     PublishReclaimHookView();
   } catch (...) {
@@ -889,35 +896,112 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
   if (view->empty()) {
     return 0;
   }
-  std::vector<std::pair<uint64_t, ReclaimCallback>> cbs;
+  std::vector<std::pair<uint64_t, size_t>> ordered;
   try {
-    cbs.reserve(view->size());
-    for (const ReclaimHookEntry& e : *view) {
+    ordered.reserve(view->size());
+    for (size_t i = 0; i < view->size(); ++i) {
+      const ReclaimHookEntry& e = (*view)[i];
       if (e.stage == stage && e.cb) {
-        cbs.emplace_back(e.recency ? e.recency->load(kRlx) : 0, e.cb);
+        // Snapshot recency before sorting so concurrent updates cannot break
+        // strict weak ordering (B2).
+        ordered.emplace_back(e.recency ? e.recency->load(kRlx) : 0, i);
       }
     }
-    std::stable_sort(cbs.begin(), cbs.end(), [](const auto& a, const auto& b) {
-      return a.first < b.first;
-    });
+    std::stable_sort(
+        ordered.begin(), ordered.end(),
+        [](const auto& a, const auto& b) { return a.first < b.first; });
   } catch (...) {
     // T1844: staging/sorting under OOM pressure must remain noexcept.
     static std::atomic<uint64_t> suppressed_reclaim_staging{0};
     suppressed_reclaim_staging.fetch_add(1, kRlx);
     return 0;
   }
-  size_t reclaimed_stage = 0;
-  for (const auto& [recency, cb] : cbs) {
-    if (reclaimed_stage >= target_bytes) {
-      break;
-    }
+  auto invoke_cb = [](const ReclaimCallback& cb, size_t req) noexcept {
     try {
-      reclaimed_stage =
-          SatAdd(reclaimed_stage, cb(target_bytes - reclaimed_stage));
+      return cb(req);
     } catch (...) {
       static std::atomic<uint64_t> suppressed_reclaim_throws{0};
       suppressed_reclaim_throws.fetch_add(1, kRlx);
+      return size_t{0};
     }
+  };
+  if (stage != ReclaimStage::kSpillableQuery) {
+    size_t reclaimed_stage = 0;
+    for (const auto& [rec, idx] : ordered) {
+      (void)rec;
+      if (reclaimed_stage >= target_bytes) {
+        break;
+      }
+      reclaimed_stage =
+          SatAdd(reclaimed_stage,
+                 invoke_cb((*view)[idx].cb, target_bytes - reclaimed_stage));
+    }
+    return reclaimed_stage;
+  }
+  const ReclaimCallContext prev_ctx = tl_reclaim_ctx;
+  UnwindGuard restore_ctx([prev_ctx] { tl_reclaim_ctx = prev_ctx; });
+  if (tl_reclaim_ctx.epoch == 0) {
+    tl_reclaim_ctx.epoch = reclaim_epoch_.fetch_add(1, kAcqRel) + 1;
+    tl_reclaim_ctx.from_pressure = UnderMemoryPressure();
+    tl_reclaim_ctx.from_waiter = ActiveReleaseWaiters() > 0;
+  }
+  // Phase 0 (MB-1): synchronously trim unused grant credit without setting
+  // SpillRequested(). If idle credit satisfies the request, no grant spills.
+  tl_reclaim_ctx.phase = ReclaimPhase::kTrimUnused;
+  size_t reclaimed_stage = 0;
+  for (const auto& [rec, idx] : ordered) {
+    (void)rec;
+    if (reclaimed_stage >= target_bytes) {
+      return reclaimed_stage;
+    }
+    reclaimed_stage =
+        SatAdd(reclaimed_stage,
+               invoke_cb((*view)[idx].cb, target_bytes - reclaimed_stage));
+  }
+  if (reclaimed_stage >= target_bytes) {
+    return reclaimed_stage;
+  }
+  // Phase 1 (MB-2): split only the remaining deficit across active grants in
+  // proportion to their resident used bytes.
+  const size_t remaining = target_bytes - reclaimed_stage;
+  size_t total_used_weight = 0;
+  for (const auto& [rec, idx] : ordered) {
+    (void)rec;
+    if ((*view)[idx].used_bytes != nullptr) {
+      total_used_weight =
+          SatAdd(total_used_weight, (*view)[idx].used_bytes->load(kRlx));
+    }
+  }
+  tl_reclaim_ctx.phase = ReclaimPhase::kRequestSpill;
+  for (const auto& [rec, idx] : ordered) {
+    (void)rec;
+    const ReclaimHookEntry& e = (*view)[idx];
+    if (e.used_bytes == nullptr) {
+      reclaimed_stage = SatAdd(reclaimed_stage, invoke_cb(e.cb, remaining));
+      continue;
+    }
+    const size_t w = e.used_bytes->load(kRlx);
+    if (w == 0 || total_used_weight == 0) {
+      continue;
+    }
+#ifdef __SIZEOF_INT128__
+    const size_t share =
+        w >= total_used_weight
+            ? remaining
+            : static_cast<size_t>(std::max<unsigned __int128>(
+                  1, (static_cast<unsigned __int128>(remaining) * w) /
+                         total_used_weight));
+#else
+    const size_t q = remaining / total_used_weight;
+    const size_t r = remaining % total_used_weight;
+    const size_t frac = static_cast<size_t>(std::min<double>(
+        static_cast<double>(remaining - q * w),
+        static_cast<double>(r) *
+            (static_cast<double>(w) / static_cast<double>(total_used_weight))));
+    const size_t share =
+        w >= total_used_weight ? remaining : std::max<size_t>(1, q * w + frac);
+#endif
+    (void)invoke_cb(e.cb, share);
   }
   return reclaimed_stage;
 }
@@ -936,6 +1020,14 @@ size_t ProcessMemoryBudget::InvokeReclaimStage(ReclaimStage stage,
 size_t ProcessMemoryBudget::InvokeReclaimHooks(size_t target_bytes) noexcept {
   return RunReclaimHookScope(
       [&] {
+        const ReclaimCallContext prev_ctx = tl_reclaim_ctx;
+        UnwindGuard restore_ctx([prev_ctx] { tl_reclaim_ctx = prev_ctx; });
+        tl_reclaim_ctx = {
+            .epoch = reclaim_epoch_.fetch_add(1, kAcqRel) + 1,
+            .phase = ReclaimPhase::kRequestSpill,
+            .from_pressure = UnderMemoryPressure(),
+            .from_waiter = ActiveReleaseWaiters() > 0,
+        };
         size_t reclaimed = 0;
         for (ReclaimStage stage :
              {ReclaimStage::kColumnar, ReclaimStage::kCleanStorage,
@@ -1029,14 +1121,9 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(MemoryPoolKind pool,
                                                 SatSub(soft, u)),
                        bytes));
   }
-  if (check_rss_pressure_.load(kAcq)) {
-    const size_t rss_soft = RssWarnLimit();
-    if (const uint64_t rss = rss_soft > 0 ? CachedRssBytes() : 0;
-        rss > rss_soft) {
-      target =
-          std::max(target, SatAdd(static_cast<size_t>(rss - rss_soft), bytes));
-    }
-  }
+  // Untracked RSS (rss - TotalUsed) is excluded from the hook target (MB-2),
+  // and tracked > RssWarnLimit (0.875M) is already dominated by SatSub(u, soft)
+  // (0.80M) above. ReleaseFreeHeapToOs() below handles retained untracked heap.
   (void)InvokeReclaimHooks(target);
   if (TryReserveNoFault(pool, bytes, true)) {
     return true;

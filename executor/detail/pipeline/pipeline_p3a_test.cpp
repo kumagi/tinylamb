@@ -401,17 +401,20 @@ TEST(PipelineP3aTest, ReclaimReturnsSlackBeforeEvictingWorkerState) {
   const size_t rest = budget.SoftLimit() - amount;
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, peer,
                         coordinator.AcquireGrant(rest, rest, 50));
+  ASSERT_TRUE(peer.TryConsume(rest));
   PipelineContext ctx(nullptr, std::move(grant), 2);
   Status failure;
-  ASSERT_FALSE(budget.TryReserveWithReclaim(MemoryPoolKind::kQuery, 512U << 10,
-                                            &failure));
-  ASSERT_TRUE(ctx.grant.SpillRequested());
+  // MB-1: unused credit on ctx.grant is reclaimed synchronously to satisfy the
+  // 512 KiB request without setting SpillRequested() or spilling.
+  ASSERT_TRUE(budget.TryReserveWithReclaim(MemoryPoolKind::kQuery, 512U << 10,
+                                           &failure));
+  EXPECT_EQ(ctx.grant.GrantedBytes(), amount - (512U << 10));
+  EXPECT_FALSE(ctx.grant.SpillRequested());
 
   ASSERT_SUCCESS(ctx.Reclaim(sink, 1));
   ASSERT_SUCCESS(ctx.Reclaim(sink, 0));
 
   EXPECT_TRUE(sink.spills.empty());
-  EXPECT_LT(ctx.grant.GrantedBytes(), amount);
   EXPECT_FALSE(ctx.grant.SpillRequested());
   EXPECT_EQ(ctx.Reclaim(sink, 1, PipelineContext::ReclaimCause::kFailedPull),
             Status::kNoSpace);
@@ -425,6 +428,8 @@ TEST(PipelineP3aTest, ReclaimReturnsSlackBeforeEvictingWorkerState) {
 
   EXPECT_EQ(ctx.Reclaim(sink, 0), Status::kNoSpace);
   ctx.grant.ReleaseConsumed(held);
+  peer.ReleaseConsumed(rest);
+  budget.Release(MemoryPoolKind::kQuery, 512U << 10);
   EXPECT_EQ(sink.spills, (std::vector<size_t>{1, 0}));
 }
 

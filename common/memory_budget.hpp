@@ -302,8 +302,21 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   bool ReserveEmergency(MemoryPoolKind pool, size_t bytes) noexcept;
   void ReleaseEmergency(MemoryPoolKind pool, size_t bytes) noexcept;
 
-  uint64_t RegisterReclaimHook(ReclaimStage stage, ReclaimCallback cb,
-                               ReclaimRecency recency = {});
+  enum class ReclaimPhase : uint8_t {
+    kTrimUnused = 0,
+    kRequestSpill = 1,
+  };
+  struct ReclaimCallContext {
+    uint64_t epoch{0};
+    ReclaimPhase phase{ReclaimPhase::kRequestSpill};
+    bool from_pressure{false};
+    bool from_waiter{false};
+  };
+  [[nodiscard]] static ReclaimCallContext CurrentReclaimContext() noexcept;
+
+  uint64_t RegisterReclaimHook(
+      ReclaimStage stage, ReclaimCallback cb, ReclaimRecency recency = {},
+      std::shared_ptr<const std::atomic<size_t>> used_bytes = {});
   void UnregisterReclaimHook(uint64_t hook_id);
 
   struct PoolBudgetConfig {
@@ -466,6 +479,7 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
     ReclaimStage stage{ReclaimStage::kColumnar};
     ReclaimCallback cb;
     ReclaimRecency recency;
+    std::shared_ptr<const std::atomic<size_t>> used_bytes;
   };
   struct ReleaseListenerEntry {
     uint64_t id{0};
@@ -503,6 +517,7 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
 
   alignas(64) mutable std::mutex hooks_mu_;
   uint64_t next_hook_id_{1};
+  std::atomic<uint64_t> reclaim_epoch_{0};
   std::vector<ReclaimHookEntry> reclaim_hooks_;
   std::vector<ReleaseListenerEntry> release_listeners_;
   alignas(64) std::atomic<uint32_t> active_waiters_{0};
