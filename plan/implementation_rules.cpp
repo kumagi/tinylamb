@@ -2,8 +2,10 @@
 #include "plan/implementation_rules.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <iterator>
+#include <mutex>
 #include <ranges>
 #include <set>
 #include <sstream>
@@ -78,6 +80,56 @@
 #include "window_plan.hpp"
 
 namespace tinylamb {
+
+struct StatsFilterCache {
+  static constexpr size_t kMaxFilterEntries = 128;
+  static constexpr size_t kMaxSelectivityEntries = 512;
+
+  struct StatsIdentity {
+    std::shared_ptr<const TableStatistics> owner;
+    std::shared_ptr<const RowSampleData> sample;
+    std::shared_ptr<const std::vector<ExtendedStatEntry>> ext_stats;
+    std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>> fds;
+    size_t rows{0};
+    size_t cols{0};
+    uint64_t layout_gen{0};
+    uint64_t mod_count{0};
+    bool measured{false};
+    bool sampled{false};
+
+    [[nodiscard]] bool Matches(const TableStatistics& st) const noexcept {
+      return owner.get() == &st &&
+             sample.get() == st.RowSampleDataPtr().get() &&
+             ext_stats.get() == st.ExtendedStatsPtr().get() &&
+             fds.get() == st.FunctionalDepsPtr().get() && rows == st.Rows() &&
+             cols == st.Columns() && layout_gen == st.LayoutGeneration() &&
+             mod_count == st.ModificationCount() &&
+             measured == st.IsMeasured() && sampled == st.IsSampled();
+    }
+  };
+  struct FilterEntry {
+    StatsIdentity id;
+    Schema schema;
+    Expression pred;
+    TableStatistics result;
+  };
+  struct SelEntry {
+    StatsIdentity id;
+    Schema schema;
+    Expression pred;
+    double sel{1.0};
+  };
+
+  std::mutex mu;
+  std::unordered_map<std::string, std::vector<FilterEntry>> filters;
+  std::unordered_map<std::string, std::vector<SelEntry>> sels;
+  size_t filter_count{0};
+  size_t sel_count{0};
+};
+
+std::shared_ptr<StatsFilterCache> MakeStatsFilterCache() {
+  return std::make_shared<StatsFilterCache>();
+}
 
 namespace {
 
@@ -349,8 +401,141 @@ double EstimateExprEvalCost(const Expr& expr) {
 // Hellerstein-Stonebraker `cost_model::PredicateRank(eval_cost, selectivity)`
 // (lower rank first) when measured statistics are available. Preserves
 // short-circuit error guards, volatile order, and parameter-slot bind order.
-bool OrderConjunctsByPredicateRank(Exprs* conjs, const Schema& sc,
-                                   const TS& st) {
+bool SameSchemaExact(const Schema& a, const Schema& b) {
+  if (a.Name() != b.Name() || a.ColumnCount() != b.ColumnCount()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.ColumnCount(); ++i) {
+    if (!c::ColumnStructEquals(a.GetColumn(i), b.GetColumn(i))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+std::shared_ptr<const TS> FindCtxOwnedStats(const RC* ctx, const TS& st) {
+  if (ctx == nullptr) {
+    return nullptr;
+  }
+  for (const auto& [rel, ptr] : ctx->statistics) {
+    if (ptr.get() == &st) {
+      return ptr;
+    }
+  }
+  return nullptr;
+}
+
+bool CanCacheStatsPred(const TS& st, const Expr& pred) {
+  return pred != nullptr && st.RowSampleDataPtr() != nullptr &&
+         !ContainsParameterSlot(pred) && !ContainsVolatileCall(pred) &&
+         !ExpressionContainsQuery(pred);
+}
+
+StatsFilterCache::StatsIdentity CaptureStatsIdentity(
+    std::shared_ptr<const TS> owner, const TS& st) {
+  return StatsFilterCache::StatsIdentity{
+      .owner = std::move(owner),
+      .sample = st.RowSampleDataPtr(),
+      .ext_stats = st.ExtendedStatsPtr(),
+      .fds = st.FunctionalDepsPtr(),
+      .rows = st.Rows(),
+      .cols = st.Columns(),
+      .layout_gen = st.LayoutGeneration(),
+      .mod_count = st.ModificationCount(),
+      .measured = st.IsMeasured(),
+      .sampled = st.IsSampled(),
+  };
+}
+
+TS CachedFilterStats(const RC* ctx, const TS& st, const Schema& sc,
+                     const Expr& pred) {
+  if (ctx == nullptr || ctx->stats_filter_cache == nullptr ||
+      !CanCacheStatsPred(st, pred)) {
+    return st.Filter(sc, pred);
+  }
+  std::shared_ptr<const TS> owner = FindCtxOwnedStats(ctx, st);
+  if (!owner) {
+    return st.Filter(sc, pred);
+  }
+  StatsFilterCache& cache = *ctx->stats_filter_cache;
+  const std::string key = pred->ToString();
+  {
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (const auto it = cache.filters.find(key); it != cache.filters.end()) {
+      for (const auto& e : it->second) {
+        if (e.id.Matches(st) && SameSchemaExact(e.schema, sc) &&
+            c::ExprStructEquals(e.pred, pred)) {
+          return e.result;
+        }
+      }
+    }
+  }
+  TS computed = st.Filter(sc, pred);
+  {
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (cache.filter_count < StatsFilterCache::kMaxFilterEntries) {
+      auto& bucket = cache.filters[key];
+      const bool dup = rg::any_of(bucket, [&](const auto& e) {
+        return e.id.Matches(st) && SameSchemaExact(e.schema, sc) &&
+               c::ExprStructEquals(e.pred, pred);
+      });
+      if (!dup) {
+        bucket.push_back(StatsFilterCache::FilterEntry{
+            CaptureStatsIdentity(std::move(owner), st), sc, pred, computed});
+        ++cache.filter_count;
+      }
+    }
+  }
+  return computed;
+}
+
+double CachedSelectivity(const RC* ctx, const TS& st, const Schema& sc,
+                         const Expr& pred) {
+  if (!pred) {
+    return 1.0;
+  }
+  if (ctx == nullptr || ctx->stats_filter_cache == nullptr ||
+      !CanCacheStatsPred(st, pred)) {
+    return std::clamp(st.EstimateSelectivity(sc, pred), 0.0, 1.0);
+  }
+  std::shared_ptr<const TS> owner = FindCtxOwnedStats(ctx, st);
+  if (!owner) {
+    return std::clamp(st.EstimateSelectivity(sc, pred), 0.0, 1.0);
+  }
+  StatsFilterCache& cache = *ctx->stats_filter_cache;
+  const std::string key = pred->ToString();
+  {
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (const auto it = cache.sels.find(key); it != cache.sels.end()) {
+      for (const auto& e : it->second) {
+        if (e.id.Matches(st) && SameSchemaExact(e.schema, sc) &&
+            c::ExprStructEquals(e.pred, pred)) {
+          return e.sel;
+        }
+      }
+    }
+  }
+  const double sel = std::clamp(st.EstimateSelectivity(sc, pred), 0.0, 1.0);
+  {
+    std::lock_guard<std::mutex> lk(cache.mu);
+    if (cache.sel_count < StatsFilterCache::kMaxSelectivityEntries) {
+      auto& bucket = cache.sels[key];
+      const bool dup = rg::any_of(bucket, [&](const auto& e) {
+        return e.id.Matches(st) && SameSchemaExact(e.schema, sc) &&
+               c::ExprStructEquals(e.pred, pred);
+      });
+      if (!dup) {
+        bucket.push_back(StatsFilterCache::SelEntry{
+            CaptureStatsIdentity(std::move(owner), st), sc, pred, sel});
+        ++cache.sel_count;
+      }
+    }
+  }
+  return sel;
+}
+
+bool OrderConjunctsByPredicateRank(Exprs* conjs, const Schema& sc, const TS& st,
+                                   const RC* ctx = nullptr) {
   if (conjs == nullptr || conjs->size() < 2 || !st.IsMeasured() ||
       st.Rows() == 0) {
     return false;
@@ -380,7 +565,7 @@ bool OrderConjunctsByPredicateRank(Exprs* conjs, const Schema& sc,
       for (size_t k = i; k < j; ++k) {
         const double ec = std::max(cost_model::kDefaultWeights.expr_eval_unit,
                                    EstimateExprEvalCost((*conjs)[k]));
-        const double raw_sel = st.EstimateSelectivity(sc, (*conjs)[k]);
+        const double raw_sel = CachedSelectivity(ctx, st, sc, (*conjs)[k]);
         const double sel =
             std::isfinite(raw_sel) ? std::clamp(raw_sel, 0.0, 1.0) : 0.5;
         run.push_back(Ranked{.rank = cost_model::PredicateRank(ec, sel),
@@ -474,8 +659,9 @@ size_t RowEstimate(double r) {
                               ? kNoLimit
                               : (r <= 0.0 ? 0 : ToSz(std::ceil(r))));
 }
-double Selectivity(const TS& st, const Schema& sc, const Expr& pred) {
-  return pred ? std::clamp(st.EstimateSelectivity(sc, pred), 0.0, 1.0) : 1.0;
+double Selectivity(const TS& st, const Schema& sc, const Expr& pred,
+                   const RC* ctx = nullptr) {
+  return CachedSelectivity(ctx, st, sc, pred);
 }
 Expr CombineOrNull(const Exprs& es) {
   return es.empty() ? nullptr : CombineConjuncts(es);
@@ -1338,7 +1524,66 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
     base = make_shared<FullScanPlan>(
         *base, std::vector<slot_t>(needed.begin(), needed.end()));
   }
-  Plan fs = filter ? WrapSel(base, filter) : Plan(base);
+  Plan fs;
+  if (filter) {
+    Expr eff_pred = filter;
+    if (!ContainsVolatileCall(filter)) {
+      const Exprs conjs = SplitConjuncts(filter);
+      Exprs kept;
+      kept.reserve(conjs.size());
+      for (const Expr& conj : conjs) {
+        if (!IsRedundantEquiJoinConj(base, base->GetSchema(), conj)) {
+          kept.push_back(conj);
+        }
+      }
+      if (kept.empty()) {
+        eff_pred = nullptr;
+      } else {
+        const bool reordered =
+            kept.size() >= 2 &&
+            OrderConjunctsByPredicateRank(&kept, sc, st, &ctx);
+        if (kept.size() < conjs.size() || reordered) {
+          eff_pred = CombineConjuncts(kept);
+        }
+      }
+    }
+    if (!eff_pred) {
+      fs = Plan(base);
+    } else if (narrow && CanCacheStatsPred(st, filter)) {
+      const TS full_filt = CachedFilterStats(&ctx, st, sc, filter);
+      std::vector<Column> pcols;
+      std::vector<ColumnStats> cstats;
+      std::vector<int> out_to_src;
+      pcols.reserve(needed.size());
+      cstats.reserve(needed.size());
+      out_to_src.reserve(needed.size());
+      for (const slot_t s : needed) {
+        const Column& col = sc.GetColumn(s);
+        pcols.push_back(col);
+        const bool has_st = s < full_filt.Columns();
+        cstats.push_back(has_st ? full_filt.Column(s)
+                                : ColumnStats(col.Type()));
+        out_to_src.push_back(has_st ? static_cast<int>(s) : -1);
+      }
+      TableStatistics proj_filt(Schema(sc.Name(), std::move(pcols)));
+      proj_filt.Assign(full_filt.Rows(), std::move(cstats),
+                       full_filt.LayoutGeneration(), full_filt.IsMeasured(),
+                       plan_detail::RemapRowSample(
+                           full_filt.RowSampleDataPtr().get(), out_to_src),
+                       plan_detail::RemapFunctionalDeps(
+                           full_filt.FunctionalDeps(), out_to_src));
+      fs = make_shared<SelectionPlan>(base, eff_pred, std::move(proj_filt),
+                                      SelectionPlan::PrecomputedStatsTag{});
+    } else if (!narrow && CanCacheStatsPred(st, eff_pred)) {
+      TS pre = CachedFilterStats(&ctx, st, sc, eff_pred);
+      fs = make_shared<SelectionPlan>(base, eff_pred, std::move(pre),
+                                      SelectionPlan::PrecomputedStatsTag{});
+    } else {
+      fs = make_shared<SelectionPlan>(base, eff_pred);
+    }
+  } else {
+    fs = Plan(base);
+  }
   if (!IsIdentityProjection(fs->GetSchema(), fb_sel)) {
     fs = make_shared<ProjectionPlan>(std::move(fs), fb_sel);
   }
@@ -1443,7 +1688,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                       : (known_rows.has_value() && st.Rows() > 0 &&
                          (card_ov.has_value() || *known_rows > 0.0))
                           ? std::clamp(*known_rows / ToD(st.Rows()), 0.0, 1.0)
-                          : Selectivity(st, sc, filter);
+                          : Selectivity(st, sc, filter, &ctx);
   if (!inc_idx) {
     return inc_fs ? Alts{BuildFullScanAlt(tbl, st, filter, fb_sel, out_rel, req,
                                           ctx)}
@@ -1599,9 +1844,9 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
             ipreds.push_back(conj);
           }
         }
-        const double br =
-            std::max(1.0, ToD(st.Rows()) *
-                              Selectivity(st, sc, CombineConjuncts(ipreds)));
+        const double br = std::max(
+            1.0, ToD(st.Rows()) *
+                     Selectivity(st, sc, CombineConjuncts(ipreds), &ctx));
         double acc = 0.0;
         for (const BitmapIndexRange& r : ar) {
           acc += EstimateBitmapRangeRows(st, r);
@@ -1735,7 +1980,6 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                               req, pord, req.limit_hint);
       const bool cov = p->NodeKind() == PlanKind::kIndexOnlyScan;
       if (!fcov) {
-        TableStatistics sel_st = st;
         if (cov) {
           const Schema& out_sc = p->GetSchema();
           std::vector<ColumnStats> proj_cols;
@@ -1749,9 +1993,12 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
           }
           TableStatistics projected(Schema("", {}));
           projected.Assign(st.Rows(), std::move(proj_cols));
-          sel_st = std::move(projected);
+          p = make_shared<SelectionPlan>(std::move(p), filter, projected);
+        } else {
+          TS pre = CachedFilterStats(&ctx, st, p->GetSchema(), filter);
+          p = make_shared<SelectionPlan>(std::move(p), filter, std::move(pre),
+                                         SelectionPlan::PrecomputedStatsTag{});
         }
-        p = make_shared<SelectionPlan>(std::move(p), filter, sel_st);
       }
       p = fin(std::move(p), true);
       const size_t acc = p->AccessRowCount();
@@ -1820,9 +2067,9 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
             continue;
           }
           const double est =
-              r->IsEq()
-                  ? EqualityPrefixRows(st, cand_idx, {*r->min})
-                  : std::max(1.0, ToD(st.Rows()) * Selectivity(st, sc, part));
+              r->IsEq() ? EqualityPrefixRows(st, cand_idx, {*r->min})
+                        : std::max(1.0, ToD(st.Rows()) *
+                                            Selectivity(st, sc, part, &ctx));
           if (est < best_est) {
             best_est = est;
             best_idx = &cand_idx;
@@ -9630,10 +9877,12 @@ std::optional<cascades::GroupCardinality> EstimateLogicalLeafCardinality(
       double rows = 0.0;
       if (!st.IsMeasured() && st.Rows() == 0) {
         const double base = ToD(plan_detail::EstimateUnmeasuredTableRows(tbl));
-        rows =
-            filter ? std::max(0.0, base * Selectivity(st, sc, filter)) : base;
+        rows = filter
+                   ? std::max(0.0, base * Selectivity(st, sc, filter, &context))
+                   : base;
       } else {
-        rows = filter ? ToD(st.Filter(sc, filter).Rows()) : ToD(st.Rows());
+        rows = filter ? ToD(CachedFilterStats(&context, st, sc, filter).Rows())
+                      : ToD(st.Rows());
       }
       return c::GroupCardinality{.rows = rows,
                                  .filter_version = grp.filter_version,
@@ -9716,9 +9965,9 @@ std::optional<cascades::GroupCardinality> EstimateLogicalOperatorCardinality(
       const Schema& csc = ch.plan->GetSchema();
       if (cst.IsMeasured() && cst.Rows() > 0 &&
           std::fabs(ToD(cst.Rows()) - ch.estimated_rows) < 0.5) {
-        return make_gc(ToD(cst.Filter(csc, pred).Rows()));
+        return make_gc(ToD(CachedFilterStats(&context, cst, csc, pred).Rows()));
       }
-      return make_gc(ch.estimated_rows * Selectivity(cst, csc, pred));
+      return make_gc(ch.estimated_rows * Selectivity(cst, csc, pred, &context));
     }
     case LO::kAggregation: {
       if (children.size() != 1 || !children[0].plan) {

@@ -4407,6 +4407,9 @@ void ApplyOptimizerOptionsToRuleContext(const OptimizerOptions& opts,
   if (!opts.cardinality_oracle && rctx->ce_cache == nullptr) {
     rctx->ce_cache = MakeJoinCeCache();
   }
+  if (rctx->stats_filter_cache == nullptr) {
+    rctx->stats_filter_cache = MakeStatsFilterCache();
+  }
 }
 
 Expr QualifyCheckExprForRel(const Expr& e,  // NOLINT(misc-no-recursion)

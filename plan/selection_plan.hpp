@@ -16,10 +16,16 @@ namespace tinylamb {
 
 class SelectionPlan final : public PlanBase {
  public:
+  struct PrecomputedStatsTag {};
   SelectionPlan(Plan src, Expression exp, const TableStatistics& stat)
       : src_(std::move(src)),
         exp_(std::move(exp)),
         stats_(std::in_place, stat.Filter(src_->GetSchema(), exp_)) {}
+  SelectionPlan(Plan src, Expression exp, TableStatistics precomputed,
+                PrecomputedStatsTag)
+      : src_(std::move(src)),
+        exp_(std::move(exp)),
+        stats_(std::in_place, std::move(precomputed)) {}
   SelectionPlan(Plan src, Expression exp)
       : src_(std::move(src)), exp_(std::move(exp)) {}
   SelectionPlan(const SelectionPlan&) = delete;

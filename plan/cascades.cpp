@@ -1932,6 +1932,14 @@ std::string ExpressionIdentity(const Expr& e) {
 
 }  // namespace rule_detail
 
+bool ColumnStructEquals(const Column& a, const Column& b) {
+  return ColumnStructEq(a, b);
+}
+
+bool ExprStructEquals(const Expression& a, const Expression& b) {
+  return ExprStructEq(a, b);
+}
+
 std::string LogicalExpression::Fingerprint() const {
   IdBuf out;
   out.Reserve(128);

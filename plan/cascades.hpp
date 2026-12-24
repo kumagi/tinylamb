@@ -50,6 +50,7 @@ struct RuleContext;
 
 namespace tinylamb {
 struct JoinCeCache;
+struct StatsFilterCache;
 namespace cascades {
 
 using GroupId = size_t;
@@ -1025,6 +1026,9 @@ struct RuleContext {
   // Per-query shared cache for LpBoundSnapshot and CS2/IBJS/FactorJoin subset
   // cardinality estimates (shared by DPhyp and Cascades search).
   std::shared_ptr<::tinylamb::JoinCeCache> ce_cache;
+  // Per-query cache for TableStatistics::Filter / EstimateSelectivity over
+  // row samples (avoids repeating AST sample scans across Memo revisions).
+  std::shared_ptr<::tinylamb::StatsFilterCache> stats_filter_cache;
   // Per-group/expression output cardinality override resolved from
   // cardinality_oracle or ce_feedback BEFORE invoking implementation rules so
   // local_cost reflects the overridden cardinality.
@@ -1421,6 +1425,12 @@ bool ExpressionRejectsNullsOnRelations(
 
 bool ExpressionRejectsNullsOnColumn(const Expression& expr,
                                     const std::string& column_name);
+
+// Full structural equality helpers (fail closed on unknown node tags; check
+// Value tags/collations/JSON/vector/Numeric128 raw bits and QueryExpression
+// fingerprints).
+[[nodiscard]] bool ColumnStructEquals(const Column& a, const Column& b);
+[[nodiscard]] bool ExprStructEquals(const Expression& a, const Expression& b);
 
 }  // namespace cascades
 }  // namespace tinylamb

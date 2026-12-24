@@ -103,8 +103,10 @@ struct JoinCeOutcome {
 };
 
 struct JoinCeCache;
+struct StatsFilterCache;
 
 [[nodiscard]] std::shared_ptr<JoinCeCache> MakeJoinCeCache();
+[[nodiscard]] std::shared_ptr<StatsFilterCache> MakeStatsFilterCache();
 
 // Snapshots base-relation metadata (CS2/IBJS/FactorJoin + optional LpBound) for
 // an inner-join hypergraph into `cache`, replacing prior state if memo revision

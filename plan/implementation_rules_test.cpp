@@ -5679,5 +5679,129 @@ TEST_F(ImplementationRulesTest,
   EXPECT_EQ(safe_prod->ResidualNote(), nullptr);
 }
 
+TEST_F(ImplementationRulesTest,
+       StatsFilterCacheMatchesUncachedAndRespectsCollationAndSamples) {
+  const std::string path = "stats_fcache_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx,
+                        Schema("sfc_t", {Column("id", ValueType::kInt64),
+                                         Column("tag", ValueType::kVarChar),
+                                         Column("x", ValueType::kInt64),
+                                         Column("y", ValueType::kInt64)}))
+            .GetStatus());
+    Column ci_tag("tag", ValueType::kVarChar);
+    ci_tag.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    ASSERT_SUCCESS(
+        db->CreateTable(
+              ctx, Schema("sfc_ci", {Column("id", ValueType::kInt64), ci_tag,
+                                     Column("x", ValueType::kInt64),
+                                     Column("y", ValueType::kInt64)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "sfc_t"));
+    ASSIGN_OR_ASSERT_FAIL(Table, ci_tbl, db->GetTable(ctx, "sfc_ci"));
+    for (int64_t i = 0; i < 120; ++i) {
+      const Row r({Value(i), Value(i % 2 == 0 ? "Abc" : "abc"), Value(i % 10),
+                   Value(i)});
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, r).GetStatus());
+      ASSERT_SUCCESS(ci_tbl.Insert(ctx.txn_, r).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext st = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "sfc_t"));
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "sfc_ci"));
+    ASSERT_SUCCESS(st.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("sfc_t"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ci_tbl,
+                          ctx.GetTable("sfc_ci"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stats,
+                          ctx.GetStats("sfc_t"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, ci_stats,
+                          ctx.GetStats("sfc_ci"));
+    ASSERT_NE(stats->RowSampleDataPtr(), nullptr);
+
+    const Expression pred = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp("sfc_t.x"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{3}))),
+        BinaryOperation::kAnd,
+        UnaryExpressionExp(ColumnValueExp("sfc_t.id"),
+                           UnaryOperation::kIsNotNull));
+    const Expression ci_pred =
+        BinaryExpressionExp(ColumnValueExp("tag"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value("abc")));
+
+    cascades::Memo memo;
+    ASSERT_SUCCESS(memo.TryBuild({"sfc_t"}, {{pred, {"sfc_t"}}}).GetStatus());
+    const GroupId g = memo.FindGroup({"sfc_t"});
+    ASSERT_NE(g, cascades::kInvalidGroup);
+
+    cascades::RuleContext cached_ctx;
+    cached_ctx.transaction = &ctx;
+    cached_ctx.tables = {{"sfc_t", tbl}, {"sfc_ci", ci_tbl}};
+    cached_ctx.statistics = {{"sfc_t", stats}, {"sfc_ci", ci_stats}};
+    cached_ctx.scan_projections = {
+        {"sfc_t", {NamedExpression("sfc_t.id"), NamedExpression("sfc_t.x")}}};
+    cached_ctx.stats_filter_cache = MakeStatsFilterCache();
+
+    cascades::RuleContext uncached_ctx = cached_ctx;
+    uncached_ctx.stats_filter_cache.reset();
+
+    const ImplementationRule& fs_rule = FindRule("scan");
+    const auto& le = memo.Get(g).expressions[0];
+    const auto c_alts =
+        fs_rule.Apply(memo, g, le, {}, PhysicalProperties{}, cached_ctx);
+    const auto u_alts =
+        fs_rule.Apply(memo, g, le, {}, PhysicalProperties{}, uncached_ctx);
+    ASSERT_FALSE(c_alts.empty());
+    ASSERT_FALSE(u_alts.empty());
+    EXPECT_EQ(c_alts[0].plan->EmitRowCount(), u_alts[0].plan->EmitRowCount());
+    EXPECT_EQ(c_alts[0].plan->GetStats().Rows(),
+              u_alts[0].plan->GetStats().Rows());
+    EXPECT_EQ(c_alts[0].plan->GetStats().Columns(),
+              u_alts[0].plan->GetStats().Columns());
+
+    // Ensure binary vs und:ci schemas do not collide in StatsFilterCache.
+    cascades::Memo m_bin;
+    ASSERT_SUCCESS(
+        m_bin.TryBuild({"sfc_t"}, {{ci_pred, {"sfc_t"}}}).GetStatus());
+    const GroupId gb = m_bin.FindGroup({"sfc_t"});
+    cascades::Memo m_ci;
+    ASSERT_SUCCESS(
+        m_ci.TryBuild({"sfc_ci"}, {{ci_pred, {"sfc_ci"}}}).GetStatus());
+    const GroupId gc = m_ci.FindGroup({"sfc_ci"});
+    const auto bin_leaf = EstimateLogicalLeafCardinality(
+        m_bin, gb, m_bin.Get(gb).expressions[0], cached_ctx);
+    const auto ci_leaf = EstimateLogicalLeafCardinality(
+        m_ci, gc, m_ci.Get(gc).expressions[0], cached_ctx);
+    ASSERT_TRUE(bin_leaf.has_value());
+    ASSERT_TRUE(ci_leaf.has_value());
+    EXPECT_LT(bin_leaf->rows, ci_leaf->rows);
+    EXPECT_DOUBLE_EQ(
+        bin_leaf->rows,
+        static_cast<double>(stats->Filter(tbl->GetSchema(), ci_pred).Rows()));
+    EXPECT_DOUBLE_EQ(
+        ci_leaf->rows,
+        static_cast<double>(
+            ci_stats->Filter(ci_tbl->GetSchema(), ci_pred).Rows()));
+    // Ensure distinct parameterless EXISTS subqueries never compare equal.
+    const Expression ex1 = MakeExistsSubquery("sfc_t", "id");
+    const Expression ex2 = MakeExistsSubquery("sfc_t", "x");
+    EXPECT_EQ(ex1->ToString(), ex2->ToString());
+    EXPECT_FALSE(cascades::ExprStructEquals(ex1, ex2));
+    EXPECT_TRUE(cascades::ExprStructEquals(ex1, ex1));
+    EXPECT_FALSE(cascades::ColumnStructEquals(
+        tbl->GetSchema().GetColumn(1), ci_tbl->GetSchema().GetColumn(1)));
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb
