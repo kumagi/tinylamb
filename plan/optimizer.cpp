@@ -5480,7 +5480,12 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
     return;
   }
   // Only narrow scan projections when the root explicitly projects/aggregates
-  // outputs; bare scans/selections/joins implicitly emit full schemas.
+  // outputs (including set-ops whose branches each explicitly project or
+  // aggregate); bare scans/selections/joins implicitly emit full schemas.
+  auto is_set_op = [](Op op) {
+    return op == Op::kUnion || op == Op::kUnionAll || op == Op::kIntersect ||
+           op == Op::kIntersectAll || op == Op::kExcept || op == Op::kExceptAll;
+  };
   auto unwrap_to_proj_or_agg =
       [](const normalize::LogicalNode* n) -> const normalize::LogicalNode* {
     while (n != nullptr) {
@@ -5499,12 +5504,50 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
       }
       break;
     }
-    return (n != nullptr && (n->expr.operation == Op::kProjection ||
+    return (n != nullptr && ((n->expr.operation == Op::kProjection &&
+                              !n->expr.target_list.empty()) ||
                              n->expr.operation == Op::kAggregation))
                ? n
                : nullptr;
   };
+  auto unwrap_to_projected_set_op =
+      [&](auto& self,
+          const normalize::LogicalNode* n) -> const normalize::LogicalNode* {
+    while (n != nullptr) {
+      if (n->expr.operation == Op::kCteAnchor && n->kids.size() == 2) {
+        n = n->kids[1].get();
+        continue;
+      }
+      if (n->kids.size() == 1 &&
+          (n->expr.operation == Op::kSort || n->expr.operation == Op::kTopN ||
+           n->expr.operation == Op::kLimit ||
+           n->expr.operation == Op::kSelection ||
+           (n->expr.operation == Op::kDistinct &&
+            n->expr.target_list.empty()))) {
+        n = n->kids[0].get();
+        continue;
+      }
+      break;
+    }
+    if (n == nullptr || n->sample_barrier || !is_set_op(n->expr.operation) ||
+        n->kids.empty()) {
+      return nullptr;
+    }
+    for (const auto& kid : n->kids) {
+      if (kid == nullptr) {
+        return nullptr;
+      }
+      if (unwrap_to_proj_or_agg(kid.get()) == nullptr &&
+          self(self, kid.get()) == nullptr) {
+        return nullptr;
+      }
+    }
+    return n;
+  };
   const normalize::LogicalNode* core = unwrap_to_proj_or_agg(&root);
+  if (core == nullptr) {
+    core = unwrap_to_projected_set_op(unwrap_to_projected_set_op, &root);
+  }
   if (core == nullptr) {
     return;
   }
@@ -5623,6 +5666,28 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
       abort_narrow = true;
       return;
     }
+    if (is_set_op(op) && !n.sample_barrier &&
+        unwrap_to_projected_set_op(unwrap_to_projected_set_op, &n) == &n) {
+      touch_node_exprs(n);
+      if (abort_narrow) {
+        return;
+      }
+      const StrSet empty_aliases;
+      for (const auto& kid : n.kids) {
+        if (kid == nullptr) {
+          continue;
+        }
+        const normalize::LogicalNode* kid_core =
+            unwrap_to_proj_or_agg(kid.get());
+        if (kid_core == nullptr) {
+          kid_core =
+              unwrap_to_projected_set_op(unwrap_to_projected_set_op, kid.get());
+        }
+        self(self, *kid, kid_core, /*below_core=*/false, in_cte_body,
+             /*is_cte_prod_root=*/false, plan_ir::kInvalidCteId, empty_aliases);
+      }
+      return;
+    }
     const bool cte_root_passthrough_op =
         is_cte_prod_root &&
         (op == Op::kSelection || op == Op::kSort || op == Op::kTopN ||
@@ -5669,6 +5734,10 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
       }
       const normalize::LogicalNode* prod_core =
           unwrap_to_proj_or_agg(n.kids[0].get());
+      if (prod_core == nullptr) {
+        prod_core = unwrap_to_projected_set_op(unwrap_to_projected_set_op,
+                                               n.kids[0].get());
+      }
       if (prod_core != nullptr) {
         const StrSet empty_aliases;
         self(self, *n.kids[0], prod_core, /*below_core=*/false,

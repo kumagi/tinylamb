@@ -6595,11 +6595,49 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
     const auto side = [&](size_t s, const StrVec& rels) -> GroupId {
       const GroupId cid = j.children[s];
       const Group& cg = m.Get(cid);
-      if (cg.tag.empty() && !rels.empty()) {
+      if (cg.tag.empty() && !cg.sample_barrier && !rels.empty() &&
+          rg::none_of(cg.expressions, [](const LE& ex) {
+            return ex.operation == LO::kDerivedPlan;
+          })) {
         size_t known_cols = 0;
         bool all_known = true;
         const auto& tschemas = m.GetTableSchemas();
+        const RuleContext* rc = m.ActiveRuleContext();
+        const auto scan_proj_for =
+            [&](const std::string& r) -> const std::vector<NE>* {
+          if (rc == nullptr || !rc->tables.contains(r)) {
+            return nullptr;
+          }
+          const auto sp = rc->scan_projections.find(r);
+          if (sp == rc->scan_projections.end() || sp->second.empty()) {
+            return nullptr;
+          }
+          const GroupId rg_id = m.FindGroup({r});
+          if (rg_id == kInvalidGroup || rg_id >= m.GroupCount()) {
+            return nullptr;
+          }
+          const Group& rgrp = m.Get(rg_id);
+          if (!rgrp.tag.empty() || rgrp.sample_barrier ||
+              rgrp.expressions.empty() ||
+              !rg::all_of(rgrp.expressions, [](const LE& ex) {
+                return ex.operation == LO::kScan;
+              })) {
+            return nullptr;
+          }
+          for (const NE& ne : sp->second) {
+            if (!ne.expression ||
+                ne.expression->Type() != TypeTag::kColumnValue ||
+                !ne.name.empty()) {
+              return nullptr;
+            }
+          }
+          return &sp->second;
+        };
         for (const std::string& r : rels) {
+          if (const std::vector<NE>* sp = scan_proj_for(r)) {
+            known_cols += sp->size();
+            continue;
+          }
           const auto it = tschemas.find(r);
           if (it == tschemas.end() || it->second.ColumnCount() == 0) {
             all_known = false;
@@ -6607,14 +6645,32 @@ void RulePushProjThroughJoin(const Bindings& b, Memo& m, GroupId g,
           }
           known_cols += it->second.ColumnCount();
         }
-        if (all_known && req[s].size() == known_cols) {
+        if (all_known && req[s].size() >= known_cols) {
           bool covers_all = true;
           for (const std::string& r : rels) {
+            if (const std::vector<NE>* sp = scan_proj_for(r)) {
+              for (const NE& ne : *sp) {
+                const std::string& cname =
+                    ne.expression->AsColumnValue().GetColumnName().name;
+                covers_all = rg::any_of(req[s], [&](const Col& rc_col) {
+                  return rc_col.schema == r &&
+                         IdentifierEquals(rc_col.name, cname);
+                });
+                if (!covers_all) {
+                  break;
+                }
+              }
+              if (!covers_all) {
+                break;
+              }
+              continue;
+            }
             const Schema& rsc = tschemas.at(r);
             for (size_t ci = 0; ci < rsc.ColumnCount() && covers_all; ++ci) {
               const std::string& cname = rsc.GetColumn(ci).Name().name;
-              covers_all = rg::any_of(req[s], [&](const Col& rc) {
-                return rc.schema == r && IdentifierEquals(rc.name, cname);
+              covers_all = rg::any_of(req[s], [&](const Col& rc_col) {
+                return rc_col.schema == r &&
+                       IdentifierEquals(rc_col.name, cname);
               });
             }
           }

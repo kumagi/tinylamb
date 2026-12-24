@@ -10177,5 +10177,107 @@ TEST_F(OptimizerTest,
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(OptimizerTest,
+       OptimizeLogicalNarrowsScansUnderProjectedSetOpAndSkipsBareBranch) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    auto make_wide = [&](const std::string& name, int64_t offset) {
+      const Schema sc(
+          name,
+          {Column("k", ValueType::kInt64), Column("flt", ValueType::kInt64),
+           Column("v", ValueType::kInt64), Column("p1", ValueType::kInt64),
+           Column("p2", ValueType::kInt64), Column("p3", ValueType::kInt64),
+           Column("p4", ValueType::kInt64), Column("p5", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, t, rs_->CreateTable(setup, sc));
+      for (int64_t i = 0; i < 30; ++i) {
+        const Value flt = (i % 2 == 0) ? Value(i) : Value();
+        ASSERT_SUCCESS(
+            t.Insert(setup.txn_,
+                     Row({Value(i + offset), flt, Value(i * 5), Value(i),
+                          Value(i), Value(i), Value(i), Value(i)}))
+                .GetStatus());
+      }
+    };
+    make_wide("su_wide_a", 0);
+    make_wide("su_wide_b", 10);
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "su_wide_a"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "su_wide_b"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  auto max_scan_cols = [](const Plan& plan) {
+    size_t max_cols = 0;
+    auto visit = [&](auto& self, const PlanBase* node) -> void {
+      if (node == nullptr) {
+        return;
+      }
+      if (const auto* fs = dynamic_cast<const FullScanPlan*>(node)) {
+        max_cols = std::max<size_t>(max_cols, fs->GetSchema().ColumnCount());
+      }
+      for (const PlanBase* ch : node->PlanChildren()) {
+        self(self, ch);
+      }
+    };
+    visit(visit, plan.get());
+    return max_cols;
+  };
+
+  auto make_proj_branch = [](const std::string& alias) {
+    auto scan = MakeScanNode(alias);
+    scan->scan_filter = UnaryExpressionExp(ColumnValueExp(alias + ".flt"),
+                                           UnaryOperation::kIsNotNull);
+    return normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {
+                NamedExpression("k", ColumnValueExp(alias + ".k")),
+                NamedExpression("v", ColumnValueExp(alias + ".v"))}},
+        std::move(scan));
+  };
+  std::vector<std::unique_ptr<normalize::LogicalNode>> proj_ukids;
+  proj_ukids.push_back(make_proj_branch("sa"));
+  proj_ukids.push_back(make_proj_branch("sb"));
+  auto proj_union = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{.operation =
+                                      cascades::LogicalOperator::kUnionAll},
+      std::move(proj_ukids), {"sa", "sb"});
+  auto distinct_root = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{.operation =
+                                      cascades::LogicalOperator::kDistinct},
+      std::move(proj_union));
+
+  std::vector<std::unique_ptr<normalize::LogicalNode>> bare_ukids;
+  bare_ukids.push_back(MakeScanNode("sa"));
+  bare_ukids.push_back(MakeScanNode("sb"));
+  auto bare_union = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{.operation =
+                                      cascades::LogicalOperator::kUnionAll},
+      std::move(bare_ukids), {"sa", "sb"});
+
+  TransactionContext ctx = rs_->BeginContext();
+  LogicalQuery lq_proj;
+  lq_proj.tree.root = std::move(distinct_root);
+  lq_proj.base_tables = {{"sa", "su_wide_a"}, {"sb", "su_wide_b"}};
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, proj_res,
+                        Optimizer::OptimizeLogical(std::move(lq_proj), ctx));
+  const auto proj_rows = DrainLogicalPlan(proj_res.plan, ctx);
+
+  LogicalQuery lq_bare;
+  lq_bare.tree.root = std::move(bare_union);
+  lq_bare.base_tables = {{"sa", "su_wide_a"}, {"sb", "su_wide_b"}};
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, bare_res,
+                        Optimizer::OptimizeLogical(std::move(lq_bare), ctx));
+  const auto bare_rows = DrainLogicalPlan(bare_res.plan, ctx);
+
+  EXPECT_LE(max_scan_cols(proj_res.plan), 3U) << *proj_res.plan;
+  EXPECT_EQ(proj_rows.size(), 30U);
+  EXPECT_EQ(max_scan_cols(bare_res.plan), 8U) << *bare_res.plan;
+  EXPECT_EQ(bare_rows.size(), 60U);
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
 
 }  // namespace tinylamb

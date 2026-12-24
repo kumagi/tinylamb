@@ -11,6 +11,8 @@
 #include "plan/cascades_rules_internal.hpp"
 #include "plan/cascades_test.hpp"
 #include "plan/values_plan.hpp"
+#include "table/table.hpp"
+#include "table/table_statistics.hpp"
 #include "type/collation.hpp"
 
 namespace tinylamb::cascades {
@@ -5232,6 +5234,86 @@ TEST(CascadesTest, SearchEngineHonorsThreadCancelFlagAndMemoBillsMemory) {
     }
     EXPECT_EQ(pmb.QueryUsed(), before);
   }
+}
+
+TEST(CascadesTest,
+     PushProjectionThroughJoinSkipsRedundantSideProjectionWhenScanNarrowed) {
+  const Schema sa(
+      "a", {Column("k", ValueType::kInt64), Column("p1", ValueType::kInt64),
+            Column("p2", ValueType::kInt64), Column("p3", ValueType::kInt64)});
+  const Schema sb(
+      "b", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64),
+            Column("q1", ValueType::kInt64), Column("q2", ValueType::kInt64)});
+  auto ta = std::make_shared<Table>(sa, 1);
+  auto tb = std::make_shared<Table>(sb, 2);
+  auto sta = std::make_shared<TableStatistics>(sa);
+  sta->Assign(100,
+              {ColumnStats(), ColumnStats(), ColumnStats(), ColumnStats()});
+  auto stb = std::make_shared<TableStatistics>(sb);
+  stb->Assign(100,
+              {ColumnStats(), ColumnStats(), ColumnStats(), ColumnStats()});
+
+  auto run_with_scan_proj = [&](bool a_has_extra_filter_col) -> size_t {
+    const Expression eq = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("b", "k")));
+    Memo memo;
+    const GroupId jg = memo.Build(
+        {"a", "b"}, {ConjunctInfo{.conjunct = eq, .relations = {"a", "b"}}});
+    memo.SetTableSchemas({{"a", sa}, {"b", sb}});
+    const GroupId root = memo.EnsureDerivedGroup({"a", "b"}, "top_proj");
+    EXPECT_TRUE(memo.AddExpression(
+        root,
+        LogicalExpression{
+            .operation = LogicalOperator::kProjection,
+            .children = {jg},
+            .target_list = {NamedExpression("k", ColumnValueExp("a.k")),
+                            NamedExpression("v", ColumnValueExp("b.v"))}}));
+
+    RuleContext rc;
+    rc.tables = {{"a", ta}, {"b", tb}};
+    rc.statistics = {{"a", sta}, {"b", stb}};
+    rc.scan_projections["a"] = {NamedExpression(ColumnName("a", "k"))};
+    if (a_has_extra_filter_col) {
+      rc.scan_projections["a"].emplace_back(ColumnName("a", "p1"));
+    }
+    rc.scan_projections["b"] = {NamedExpression(ColumnName("b", "k")),
+                                NamedExpression(ColumnName("b", "v"))};
+
+    RuleSet rules;
+    for (const Rule& r : RuleSet::Default().Rules()) {
+      if (r.Name() == "push_projection_through_join") {
+        rules.Add(r);
+      }
+    }
+    SearchEngine eng(std::move(memo), rules);
+    auto stub_impl = [&](GroupId, const Memo&, const LogicalExpression& e,
+                         const std::vector<BestPlan>&,
+                         const PhysicalProperties&,
+                         const RuleContext&) -> std::vector<PlanAlternative> {
+      return {
+          PlanAlternative{.plan = std::make_shared<ValuesPlan>(
+                              Schema(e.table, {Column("k", ValueType::kInt64)}),
+                              std::vector<Row>{}),
+                          .local_cost = 1.0,
+                          .estimated_rows = 1.0}};
+    };
+    (void)eng.Optimize(root, PhysicalProperties{}, stub_impl, rc);
+
+    size_t side_groups = 0;
+    for (GroupId gid = 0; gid < eng.GetMemo().GroupCount(); ++gid) {
+      if (eng.GetMemo().Get(gid).tag.starts_with("join-project-side:")) {
+        ++side_groups;
+      }
+    }
+    return side_groups;
+  };
+
+  const size_t exact_narrow_groups = run_with_scan_proj(false);
+  const size_t extra_filter_col_groups = run_with_scan_proj(true);
+
+  EXPECT_EQ(exact_narrow_groups, 0U);
+  EXPECT_GT(extra_filter_col_groups, 0U);
 }
 
 }  // namespace tinylamb::cascades
