@@ -12303,7 +12303,6 @@ TEST(HighProgramTest, JoinWorkingSetFloorsOnlyUnreliableSmallBuilds) {
   filter.planned_rows = 3;
 
   constexpr size_t kMinJoinFloor = size_t{4} << 20;
-  constexpr size_t kFloor = size_t{64} << 20;
 
   // Freshly measured small filter and join builds stay at the 4 MiB per-join
   // floor (not 64 MiB * 4/16), and proven-empty builds request 0.
@@ -12349,27 +12348,30 @@ TEST(HighProgramTest, JoinWorkingSetFloorsOnlyUnreliableSmallBuilds) {
   EXPECT_EQ(bounded_build.Instructions().back().working_set_bytes,
             kMinJoinFloor);
 
-  // Absent stats, stale generation, unknown generation (0), and heuristic-only
-  // operators (kDelta/kUnnest) still receive the 64 MiB unknown-card floor.
+  // With TryGrow (MB-3) in place, absent stats, stale generation, unknown
+  // generation (0), and heuristic-only operators (kDelta/kUnnest) start at
+  // the bounded 4 MiB floor instead of 64 MiB * 4 (R1-1).
   const HighProgram absent_stats(
       {probe, make_scan(0, 0, 0), filter, make_join(0, 2, r_sc)});
   ASSERT_SUCCESS(absent_stats.GetStatus());
-  EXPECT_EQ(absent_stats.Instructions().back().working_set_bytes, kFloor * 4);
+  EXPECT_EQ(absent_stats.Instructions().back().working_set_bytes,
+            kMinJoinFloor);
 
   const HighProgram stale_filter({probe, make_scan(100, fresh_gen + 1, 100),
                                   filter, make_join(0, 2, r_sc)});
   ASSERT_SUCCESS(stale_filter.GetStatus());
-  EXPECT_EQ(stale_filter.Instructions().back().working_set_bytes, kFloor * 4);
+  EXPECT_EQ(stale_filter.Instructions().back().working_set_bytes,
+            kMinJoinFloor);
 
   const HighProgram stale_scan(
       {probe, make_scan(5, fresh_gen + 1, 5), make_join(0, 1, r_sc)});
   ASSERT_SUCCESS(stale_scan.GetStatus());
-  EXPECT_EQ(stale_scan.Instructions().back().working_set_bytes, kFloor * 4);
+  EXPECT_EQ(stale_scan.Instructions().back().working_set_bytes, kMinJoinFloor);
 
   const HighProgram zero_gen(
       {probe, make_scan(100, 0, 100), filter, make_join(0, 2, r_sc)});
   ASSERT_SUCCESS(zero_gen.GetStatus());
-  EXPECT_EQ(zero_gen.Instructions().back().working_set_bytes, kFloor * 4);
+  EXPECT_EQ(zero_gen.Instructions().back().working_set_bytes, kMinJoinFloor);
 
   LambOp unnest;
   unnest.op = HighOp::kUnnest;
@@ -12378,7 +12380,8 @@ TEST(HighProgramTest, JoinWorkingSetFloorsOnlyUnreliableSmallBuilds) {
   unnest.attrs = std::make_shared<const HighSource>();
   const HighProgram unnest_build({probe, unnest, make_join(0, 1, r_sc)});
   ASSERT_SUCCESS(unnest_build.GetStatus());
-  EXPECT_EQ(unnest_build.Instructions().back().working_set_bytes, kFloor * 4);
+  EXPECT_EQ(unnest_build.Instructions().back().working_set_bytes,
+            kMinJoinFloor);
 
   // Unknown-selectivity unary filter/map/alias over a fresh measured scan
   // cannot expand rows past its input, avoiding the 64 MiB escalation (q44).
@@ -12398,7 +12401,7 @@ TEST(HighProgramTest, JoinWorkingSetFloorsOnlyUnreliableSmallBuilds) {
   EXPECT_EQ(fresh_unknown_filter.Instructions().back().working_set_bytes,
             kMinJoinFloor);
 
-  // The same unknown-selectivity filter over a stale scan still gets 64 MiB.
+  // The same unknown-selectivity filter over a stale scan also stays at 4 MiB.
   LambOp stale_est_filter = filter;
   stale_est_filter.inputs = {{2, {}, {}}};
   stale_est_filter.planned_rows = 5;
@@ -12407,7 +12410,7 @@ TEST(HighProgramTest, JoinWorkingSetFloorsOnlyUnreliableSmallBuilds) {
                                           make_join(0, 3, r_sc)});
   ASSERT_SUCCESS(stale_unknown_filter.GetStatus());
   EXPECT_EQ(stale_unknown_filter.Instructions().back().working_set_bytes,
-            kFloor * 4);
+            kMinJoinFloor);
 }
 
 TEST(HighProgramTest, OrderSurvivesProjectionOnlyThroughTheFirstMissingKey) {
@@ -19160,7 +19163,8 @@ TEST(HighProgramTest, WorkingSetSizesBitmapWindowVarcharAndMeasuredScans) {
   ASSERT_SUCCESS(vc_ok.GetStatus());
   ASSERT_SUCCESS(vc_stale.GetStatus());
   EXPECT_LT(vc_ok.Instructions().back().working_set_bytes, size_t{16} << 20);
-  EXPECT_GE(vc_stale.Instructions().back().working_set_bytes, size_t{64} << 20);
+  EXPECT_GE(vc_stale.Instructions().back().working_set_bytes, size_t{4} << 20);
+  EXPECT_LT(vc_stale.Instructions().back().working_set_bytes, size_t{64} << 20);
 
   // Measured-empty kScan and bounded kIndexScan (gen == 0) are reliable;
   // unmeasured or mismatched-generation kIndexScan are floored.
@@ -19183,14 +19187,18 @@ TEST(HighProgramTest, WorkingSetSizesBitmapWindowVarcharAndMeasuredScans) {
     EXPECT_SUCCESS(p.GetStatus());
     return p.Instructions().back().working_set_bytes;
   };
+  constexpr size_t kMinJoinFloor = size_t{4} << 20;
   constexpr size_t kFloor = size_t{64} << 20;
   EXPECT_LT(join_ws(make_scan(HighOp::kScan, 0, true, fresh_gen, 0, 0)),
             kFloor);
   EXPECT_LT(join_ws(make_scan(HighOp::kIndexScan, 5, true, 0, 5, 5)), kFloor);
-  EXPECT_GE(join_ws(make_scan(HighOp::kIndexScan, 5, false, 0, 5, 5)), kFloor);
-  EXPECT_GE(
+  // With TryGrow (MB-3), unmeasured or mismatched-generation small kIndexScan
+  // starts at the bounded 4 MiB floor instead of 64 MiB * 4 (R1-1).
+  EXPECT_EQ(join_ws(make_scan(HighOp::kIndexScan, 5, false, 0, 5, 5)),
+            kMinJoinFloor);
+  EXPECT_EQ(
       join_ws(make_scan(HighOp::kIndexScan, 5, true, fresh_gen + 1, 5, 5)),
-      kFloor);
+      kMinJoinFloor);
 
   // Plain OocBandJoinSource (ie_left_expr2 == nullptr) sizes WorkingSet from
   // 2x right input plus optional matched bitset for RIGHT/FULL outer joins.

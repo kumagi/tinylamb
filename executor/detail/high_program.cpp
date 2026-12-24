@@ -2030,19 +2030,29 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
           equi && n.Join()->build_left ? src : n.inputs[1].producer;
       const auto& build = high.Cardinality(side);
       const size_t extra = equi ? 32 : 0;
-      size_t est = IsFreshMeasuredEmptyScan(code[side])
-                       ? 0
-                       : floor(side, bytes(side, extra));
-      if (build.upper_bound && *build.upper_bound <= 16) {
-        est = EstimateRowSetMemoryBytes(*build.upper_bound,
-                                        code[side].schema.ColumnCount(), extra);
-      } else if (!build.KnownEmpty() && build.rows.value_or(0) <= 16 &&
-                 HasUnreliableBuildCardinality(high, side)) {
-        est = std::max(est, kUnknownCardinalityGrantFloor);
+      const bool reliable_build =
+          !build.KnownEmpty() &&
+          build.basis != LambCardinality::Basis::kUnknown &&
+          build.rows.has_value() && !HasUnreliableBuildCardinality(high, side);
+      const bool small_bounded =
+          build.upper_bound.has_value() && *build.upper_bound <= 16;
+      size_t total = 0;
+      if (IsFreshMeasuredEmptyScan(code[side])) {
+        total = 0;
+      } else if (small_bounded) {
+        const size_t est = EstimateRowSetMemoryBytes(
+            *build.upper_bound, code[side].schema.ColumnCount(), extra);
+        total = SaturatingMul(est, code[side].op == HighOp::kJoin ? 16 : 4);
+      } else if (!build.KnownEmpty() &&
+                 (build.basis == LambCardinality::Basis::kUnknown ||
+                  (!reliable_build && build.rows.value_or(0) <= 16))) {
+        // With TryGrow (MB-3) in place, start unknown/unreliable builds at a
+        // bounded initial floor instead of 64 MiB * 4/16 (R1-1).
+        total = size_t{4} << 20;
+      } else {
+        const size_t est = floor(side, bytes(side, extra));
+        total = SaturatingMul(est, code[side].op == HighOp::kJoin ? 16 : 4);
       }
-      // The hash sink spills at half its budget. A join input may expand.
-      const size_t total =
-          SaturatingMul(est, code[side].op == HighOp::kJoin ? 16 : 4);
       // Each resident hash build holds an ActiveConsumerGuard (dividing the
       // query grant across concurrent consumers) and needs >= 2 MiB of
       // OperatorBudgetBytes() for the fast build index; match kReduce's 4 MiB
@@ -2119,8 +2129,14 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
             EstimateRowSetMemoryBytes(1, std::max<size_t>(1, width), 64);
         const size_t dop = std::max<size_t>(
             1, ParallelWorkerCount(std::max<size_t>(1, rows / 4096)));
-        est = std::max(
-            est, SaturatingMul(SaturatingMul(groups_upper, row_bytes), 4));
+        if (reliable_groups) {
+          est = std::max(est, SaturatingMul(groups_upper, row_bytes));
+        } else {
+          // Avoid 4-19x over-reservation on unreliable cardinality (NA-3);
+          // TryGrow expands from this initial estimate if needed.
+          est =
+              std::max(est, EstimateRowSetMemoryBytes(groups_upper, width, 24));
+        }
         est = std::max(est, std::max(kMinReduceFloor,
                                      SaturatingMul(dop, kPerWorkerFloor)));
       }
@@ -2151,9 +2167,13 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
         } else {
           est = std::max(est, SaturatingMul(access, row_bytes));
           if (!in.KnownEmpty() && (!access || !rows || access >= 4096))
-            est = std::max(est, kUnknownCardinalityGrantFloor);
+            est = std::max(est, kMinReduceFloor);
         }
         break;
+      }
+      if (!in.KnownEmpty() && (out.basis == LambCardinality::Basis::kUnknown ||
+                               in.basis == LambCardinality::Basis::kUnknown)) {
+        return std::max(est, kMinReduceFloor);
       }
       return floor(src, est);
     }
