@@ -893,6 +893,15 @@ class PipelineJoinHashIndex {
                             std::string_view byte_key) const;
   [[nodiscard]] size_t ChainNext(size_t entry) const;
   [[nodiscard]] size_t RowIndex(size_t entry) const;
+  template <class Fn>
+  void ForEachByteKey(Fn&& fn) const {
+    if (mode_ != KeyMode::kBytes) return;
+    for (size_t s = 0; s < slots_.size(); ++s) {
+      if (slots_[s] == kNil) continue;
+      const auto& span = slot_byte_keys_[s];
+      fn(std::string_view(arena_.data() + span.offset, span.length));
+    }
+  }
   [[nodiscard]] bool HasUniqueKeys() const noexcept { return unique_keys_; }
   [[nodiscard]] Int64Slots ViewInt64Slots() const;
   [[nodiscard]] DirectInt64View ViewDirectInt64() const noexcept;
@@ -1204,26 +1213,39 @@ class OocSemiProbeIntakeSink final : public PipelineSink {
   Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
                      const TileView& input) override;
   Status OnSpillRequested(PipelineContext* ctx) override;
+  Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
 
  private:
+  struct alignas(64) WorkerState {
+    std::unique_ptr<PipelineJoinHashIndex> domain;
+    std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache;
+    size_t domain_bytes{0};
+    size_t domain_keys{0};
+    size_t op_credit_bytes{0};
+    size_t last_reported_peak_bytes{0};
+    bool domain_capped{false};
+    bool semi_rf_ok{false};
+    ValueType semi_rf_type{ValueType::kNull};
+    std::vector<int64_t> semi_rf_keys;
+    size_t semi_rf_reserved_bytes{0};
+    bool semi_rf_overflow{false};
+    std::string key_scratch;
+  };
+  void CapWorkerState(WorkerState& w) noexcept;
   std::shared_ptr<OocHashJoinContext> join_ctx_;
   std::string label_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
-  std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
   size_t budget_bytes_{0};
+  size_t domain_cap_bytes_{0};
   size_t max_domain_keys_{size_t{1} << 20};
-  size_t domain_bytes_{0};
-  size_t last_reported_peak_bytes_{0};
-  size_t domain_keys_{0};
-  bool domain_capped_{false};
-  std::unique_ptr<PipelineJoinHashIndex> domain_;
-  bool semi_rf_ok_{false};
-  ValueType semi_rf_type_{ValueType::kNull};
-  RuntimeFilterBuilder semi_rf_builder_;
-  std::string key_scratch_;
+  size_t worker_count_{1};
+  std::atomic<bool> any_capped_{false};
+  std::atomic<size_t> shared_domain_bytes_{0};
+  std::atomic<size_t> shared_domain_keys_{0};
+  std::vector<WorkerState> workers_;
   std::mutex consume_mu_;
 };
 

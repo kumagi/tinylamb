@@ -22142,5 +22142,95 @@ TEST(PipelineP3bTest, FreeJoinParallelIngestPullSpillAndMinRowFallback) {
   }
 }
 
+TEST(PipelineP3bTest,
+     SemiProbeIntakeParallelSpillReleasesOnlyCallerAndCapsRfKeys) {
+  const Schema ls(
+      "L", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema rs(
+      "R", {Column("k", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  OocHashJoinSpec spec;
+  spec.kind = JoinKind::kSemi;
+  spec.left_schema = ls;
+  spec.right_schema = rs;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.semi_reduction = true;
+  spec.semi_reduction_max_domain_keys = 10000;
+
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t orig_op = budget.OpMemoryOverrideBytes();
+  budget.SetTestOpMemoryBytes(size_t{256} << 10);
+  const ScopeExit restore([&] { budget.SetTestOpMemoryBytes(orig_op); });
+
+  auto jc = std::make_shared<OocHashJoinContext>(spec);
+  OocSemiProbeIntakeSink sink(jc, "SemiProbeIntake");
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, /*permitted_dop=*/2);
+  ASSERT_SUCCESS(sink.Init(&ctx, 2));
+
+  std::vector<Row> rows0;
+  std::vector<Row> rows1;
+  for (int64_t i = 0; i < 64; ++i) {
+    rows0.emplace_back(std::vector<Value>{Value(i), Value(i)});
+    rows1.emplace_back(std::vector<Value>{Value(1000 + i), Value(i)});
+  }
+  TileArena arena0(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileArena arena1(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile0;
+  TileView tile1;
+  RowVectorSource src0(rows0);
+  RowVectorSource src1(rows1);
+  ASSERT_TRUE(src0.NextTile(&ctx, arena0, &tile0, 64).Value());
+  ASSERT_TRUE(src1.NextTile(&ctx, arena1, &tile1, 64).Value());
+
+  // Concurrent worker 1 ConsumeTile while worker 0 triggers per-worker spill:
+  // OnSpillRequested(ctx, 0) must only mutate workers_[0] plus any_capped_ /
+  // reduced_probe_store (locked), never touching workers_[1] concurrently.
+  std::atomic<bool> w1_done{false};
+  std::atomic<int> err_count{0};
+  std::vector<Row> w1_more;
+  for (int64_t i = 0; i < 200; ++i) {
+    w1_more.emplace_back(std::vector<Value>{Value(2000 + i), Value(i)});
+  }
+  ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, tile0));
+  ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 1, tile1));
+  ASSERT_SUCCESS(RunParallelTasks(2, [&](size_t tid) {
+    if (tid == 0) {
+      if (!sink.OnSpillRequested(&ctx, 0).ok()) {
+        err_count.fetch_add(1, std::memory_order_relaxed);
+      }
+      return;
+    }
+    TileArena local_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView local_tile;
+    RowVectorSource local_src(w1_more);
+    for (int iter = 0; iter < 8; ++iter) {
+      local_arena.Reset();
+      auto got = local_src.NextTile(&ctx, local_arena, &local_tile, 32);
+      if (!got.HasValue()) {
+        err_count.fetch_add(1, std::memory_order_relaxed);
+        break;
+      }
+      if (!got.Value()) {
+        break;
+      }
+      if (!sink.ConsumeTile(&ctx, 1, local_tile).ok()) {
+        err_count.fetch_add(1, std::memory_order_relaxed);
+        break;
+      }
+    }
+    w1_done.store(true, std::memory_order_release);
+  }));
+  EXPECT_EQ(err_count.load(), 0);
+  EXPECT_TRUE(w1_done.load());
+  // Next ConsumeTile on worker 1 sees any_capped_ and releases its own state.
+  ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 1, tile1));
+  ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
+  EXPECT_EQ(jc->semi_reduction_description, "fallback=domain_cap");
+  EXPECT_EQ(jc->semi_reduction_probe_keys, 0U);
+  EXPECT_EQ(jc->semi_probe_runtime_filter, nullptr);
+  ASSERT_NE(jc->reduced_probe_store, nullptr);
+  EXPECT_TRUE(jc->reduced_probe_store->Spilled());
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -5652,30 +5652,93 @@ Status PipelineJoinHashIndex::BuildIntegers(
     return Status::kSuccess;
   }
   if (n >= kMinDirectBuildRows && n < kDirectNil) {
+    constexpr size_t kMinParallelDirectRows = 8192;
+    const size_t direct_workers =
+        (dop > 1 && n >= kMinParallelDirectRows && !reverse_insert)
+            ? std::min(dop, n / 4096)
+            : 1;
     bool saw_valid = false;
     bool saw_null = false;
     int64_t min_k = 0;
     int64_t max_k = 0;
     uint32_t first_row = 0;
     size_t non_null_count = 0;
-    for (size_t r = 0; r < n; ++r) {
-      RETURN_IF_FAIL(PollCancel(ctx, r));
-      auto key = key_at(r);
-      if (!key) {
-        saw_null = true;
-        continue;
+    if (direct_workers > 1) {
+      struct alignas(64) ScanPart {
+        bool saw_valid{false};
+        bool saw_null{false};
+        int64_t min_k{0};
+        int64_t max_k{0};
+        uint32_t first_row{0};
+        size_t non_null_count{0};
+        Status status{Status::kSuccess};
+      };
+      std::vector<ScanPart> parts(direct_workers);
+      const size_t stride = (n / direct_workers) + (n % direct_workers != 0);
+      RETURN_IF_FAIL(RunParallelTasks(direct_workers, [&](size_t w) {
+        ScanPart& p = parts[w];
+        const size_t begin = w * stride;
+        const size_t end = std::min(n, begin + stride);
+        for (size_t r = begin; r < end; ++r) {
+          if (const Status st = PollCancel(ctx, r); !st.ok()) {
+            p.status = st;
+            return;
+          }
+          auto key = key_at(r);
+          if (!key) {
+            p.saw_null = true;
+            continue;
+          }
+          const int64_t k = *key;
+          if (!p.saw_valid) {
+            p.saw_valid = true;
+            p.min_k = k;
+            p.max_k = k;
+            p.first_row = static_cast<uint32_t>(r);
+          } else {
+            p.min_k = std::min(p.min_k, k);
+            p.max_k = std::max(p.max_k, k);
+          }
+          ++p.non_null_count;
+        }
+      }));
+      for (const ScanPart& p : parts) {
+        RETURN_IF_FAIL(p.status);
+        saw_null |= p.saw_null;
+        non_null_count += p.non_null_count;
+        if (p.saw_valid) {
+          if (!saw_valid) {
+            saw_valid = true;
+            min_k = p.min_k;
+            max_k = p.max_k;
+            first_row = p.first_row;
+          } else {
+            min_k = std::min(min_k, p.min_k);
+            max_k = std::max(max_k, p.max_k);
+            first_row = std::min(first_row, p.first_row);
+          }
+        }
       }
-      const int64_t k = *key;
-      if (!saw_valid) {
-        saw_valid = true;
-        min_k = k;
-        max_k = k;
-        first_row = static_cast<uint32_t>(r);
-      } else {
-        min_k = std::min(min_k, k);
-        max_k = std::max(max_k, k);
+    } else {
+      for (size_t r = 0; r < n; ++r) {
+        RETURN_IF_FAIL(PollCancel(ctx, r));
+        auto key = key_at(r);
+        if (!key) {
+          saw_null = true;
+          continue;
+        }
+        const int64_t k = *key;
+        if (!saw_valid) {
+          saw_valid = true;
+          min_k = k;
+          max_k = k;
+          first_row = static_cast<uint32_t>(r);
+        } else {
+          min_k = std::min(min_k, k);
+          max_k = std::max(max_k, k);
+        }
+        ++non_null_count;
       }
-      ++non_null_count;
     }
     if (!saw_valid) {
       Init(KeyMode::kInt64, 0);
@@ -5721,17 +5784,52 @@ Status PipelineJoinHashIndex::BuildIntegers(
         const size_t words = (span + 63U) / 64U;
         RETURN_IF_FAIL(
             RunAllocSafe([&] { direct_bits_.assign(words, uint64_t{0}); }));
-        for (size_t r = 0; r < n; ++r) {
-          RETURN_IF_FAIL(PollCancel(ctx, r));
-          auto key = key_at(r);
-          if (!key) continue;
-          const uint64_t off =
-              static_cast<uint64_t>(*key) - static_cast<uint64_t>(min_k);
-          const uint64_t bit = uint64_t{1} << (off & 63U);
-          uint64_t& word = direct_bits_[static_cast<size_t>(off >> 6)];
-          if ((word & bit) == 0) {
-            word |= bit;
-            ++occupied_slots_;
+        if (direct_workers > 1) {
+          struct alignas(64) BitPart {
+            size_t occupied{0};
+            Status status{Status::kSuccess};
+          };
+          std::vector<BitPart> parts(direct_workers);
+          const size_t stride =
+              (n / direct_workers) + (n % direct_workers != 0);
+          RETURN_IF_FAIL(RunParallelTasks(direct_workers, [&](size_t w) {
+            BitPart& p = parts[w];
+            const size_t begin = w * stride;
+            const size_t end = std::min(n, begin + stride);
+            for (size_t r = begin; r < end; ++r) {
+              if (const Status st = PollCancel(ctx, r); !st.ok()) {
+                p.status = st;
+                return;
+              }
+              auto key = key_at(r);
+              if (!key) continue;
+              const uint64_t off =
+                  static_cast<uint64_t>(*key) - static_cast<uint64_t>(min_k);
+              const uint64_t bit = uint64_t{1} << (off & 63U);
+              std::atomic_ref<uint64_t> word(
+                  direct_bits_[static_cast<size_t>(off >> 6)]);
+              if ((word.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+                ++p.occupied;
+              }
+            }
+          }));
+          for (const BitPart& p : parts) {
+            RETURN_IF_FAIL(p.status);
+            occupied_slots_ += p.occupied;
+          }
+        } else {
+          for (size_t r = 0; r < n; ++r) {
+            RETURN_IF_FAIL(PollCancel(ctx, r));
+            auto key = key_at(r);
+            if (!key) continue;
+            const uint64_t off =
+                static_cast<uint64_t>(*key) - static_cast<uint64_t>(min_k);
+            const uint64_t bit = uint64_t{1} << (off & 63U);
+            uint64_t& word = direct_bits_[static_cast<size_t>(off >> 6)];
+            if ((word & bit) == 0) {
+              word |= bit;
+              ++occupied_slots_;
+            }
           }
         }
         if (rf_builder != nullptr) {
@@ -5753,32 +5851,140 @@ Status PipelineJoinHashIndex::BuildIntegers(
         direct_mode_ = DirectMode::kArray;
         RETURN_IF_FAIL(
             RunAllocSafe([&] { direct_heads_.assign(span, kDirectNil); }));
-        for (size_t step = 0; step < n; ++step) {
-          RETURN_IF_FAIL(PollCancel(ctx, step));
-          const size_t r = reverse_insert ? (n - 1 - step) : step;
-          auto key = key_at(r);
-          if (!key) continue;
-          const auto off = static_cast<size_t>(static_cast<uint64_t>(*key) -
-                                               static_cast<uint64_t>(min_k));
-          const uint32_t prev = direct_heads_[off];
-          if (prev == kDirectNil) {
-            ++occupied_slots_;
-            if (!unique_keys_) {
-              entries_[r] = Entry{.row = r, .next = kNil};
+        if (direct_workers > 1) {
+          struct alignas(64) ArrPart {
+            size_t occupied{0};
+            bool saw_dup{false};
+            Status status{Status::kSuccess};
+          };
+          const size_t stride =
+              (n / direct_workers) + (n % direct_workers != 0);
+          std::vector<ArrPart> parts(direct_workers);
+          if (existence_only) {
+            RETURN_IF_FAIL(RunParallelTasks(direct_workers, [&](size_t w) {
+              ArrPart& p = parts[w];
+              const size_t begin = w * stride;
+              const size_t end = std::min(n, begin + stride);
+              for (size_t r = begin; r < end; ++r) {
+                if (const Status st = PollCancel(ctx, r); !st.ok()) {
+                  p.status = st;
+                  return;
+                }
+                auto key = key_at(r);
+                if (!key) continue;
+                const auto off = static_cast<size_t>(
+                    static_cast<uint64_t>(*key) - static_cast<uint64_t>(min_k));
+                std::atomic_ref<uint32_t> head(direct_heads_[off]);
+                if (head.exchange(static_cast<uint32_t>(r),
+                                  std::memory_order_relaxed) == kDirectNil) {
+                  ++p.occupied;
+                }
+              }
+            }));
+            for (const ArrPart& p : parts) {
+              RETURN_IF_FAIL(p.status);
+              occupied_slots_ += p.occupied;
             }
-          } else if (existence_only) {
-            continue;
           } else {
-            if (unique_keys_) {
+            RETURN_IF_FAIL(RunParallelTasks(direct_workers, [&](size_t w) {
+              ArrPart& p = parts[w];
+              const size_t begin = w * stride;
+              const size_t end = std::min(n, begin + stride);
+              for (size_t r = begin; r < end; ++r) {
+                if (const Status st = PollCancel(ctx, r); !st.ok()) {
+                  p.status = st;
+                  return;
+                }
+                auto key = key_at(r);
+                if (!key) continue;
+                const auto off = static_cast<size_t>(
+                    static_cast<uint64_t>(*key) - static_cast<uint64_t>(min_k));
+                std::atomic_ref<uint32_t> head(direct_heads_[off]);
+                uint32_t expected = kDirectNil;
+                if (head.compare_exchange_strong(expected,
+                                                 static_cast<uint32_t>(r),
+                                                 std::memory_order_relaxed)) {
+                  ++p.occupied;
+                } else {
+                  p.saw_dup = true;
+                  return;
+                }
+              }
+            }));
+            bool any_dup = false;
+            for (const ArrPart& p : parts) {
+              RETURN_IF_FAIL(p.status);
+              any_dup |= p.saw_dup;
+              occupied_slots_ += p.occupied;
+            }
+            if (any_dup) {
               unique_keys_ = false;
+              occupied_slots_ = 0;
+              std::fill(direct_heads_.begin(), direct_heads_.end(), kDirectNil);
               RETURN_IF_FAIL(RunAllocSafe([&] { entries_.resize(n); }));
-              for (size_t i = 0; i < n; ++i) {
-                entries_[i] = Entry{.row = i, .next = kNil};
+              for (ArrPart& p : parts) {
+                p = ArrPart{};
+              }
+              RETURN_IF_FAIL(RunParallelTasks(direct_workers, [&](size_t w) {
+                ArrPart& p = parts[w];
+                const size_t begin = w * stride;
+                const size_t end = std::min(n, begin + stride);
+                for (size_t r = begin; r < end; ++r) {
+                  if (const Status st = PollCancel(ctx, r); !st.ok()) {
+                    p.status = st;
+                    return;
+                  }
+                  auto key = key_at(r);
+                  if (!key) continue;
+                  const auto off =
+                      static_cast<size_t>(static_cast<uint64_t>(*key) -
+                                          static_cast<uint64_t>(min_k));
+                  std::atomic_ref<uint32_t> head(direct_heads_[off]);
+                  const uint32_t prev = head.exchange(
+                      static_cast<uint32_t>(r), std::memory_order_relaxed);
+                  if (prev == kDirectNil) {
+                    ++p.occupied;
+                    entries_[r] = Entry{.row = r, .next = kNil};
+                  } else {
+                    entries_[r] =
+                        Entry{.row = r, .next = static_cast<size_t>(prev)};
+                  }
+                }
+              }));
+              for (const ArrPart& p : parts) {
+                RETURN_IF_FAIL(p.status);
+                occupied_slots_ += p.occupied;
               }
             }
-            entries_[r] = Entry{.row = r, .next = static_cast<size_t>(prev)};
           }
-          direct_heads_[off] = static_cast<uint32_t>(r);
+        } else {
+          for (size_t step = 0; step < n; ++step) {
+            RETURN_IF_FAIL(PollCancel(ctx, step));
+            const size_t r = reverse_insert ? (n - 1 - step) : step;
+            auto key = key_at(r);
+            if (!key) continue;
+            const auto off = static_cast<size_t>(static_cast<uint64_t>(*key) -
+                                                 static_cast<uint64_t>(min_k));
+            const uint32_t prev = direct_heads_[off];
+            if (prev == kDirectNil) {
+              ++occupied_slots_;
+              if (!unique_keys_) {
+                entries_[r] = Entry{.row = r, .next = kNil};
+              }
+            } else if (existence_only) {
+              continue;
+            } else {
+              if (unique_keys_) {
+                unique_keys_ = false;
+                RETURN_IF_FAIL(RunAllocSafe([&] { entries_.resize(n); }));
+                for (size_t i = 0; i < n; ++i) {
+                  entries_[i] = Entry{.row = i, .next = kNil};
+                }
+              }
+              entries_[r] = Entry{.row = r, .next = static_cast<size_t>(prev)};
+            }
+            direct_heads_[off] = static_cast<uint32_t>(r);
+          }
         }
         if (rf_builder != nullptr) {
           if (saw_null) rf_builder->ObserveNull();
@@ -6547,18 +6753,35 @@ OocSemiProbeIntakeSink::OocSemiProbeIntakeSink(
     : join_ctx_(std::move(join_ctx)), label_(std::move(label)) {}
 
 OocSemiProbeIntakeSink::~OocSemiProbeIntakeSink() {
-  grant_cache_.reset();
+  workers_.clear();
   consumer_guard_.reset();
 }
 
-Status OocSemiProbeIntakeSink::Init(PipelineContext* ctx,
-                                    size_t /*worker_count*/) {
+void OocSemiProbeIntakeSink::CapWorkerState(WorkerState& w) noexcept {
+  w.domain_capped = true;
+  w.domain.reset();
+  w.domain_bytes = 0;
+  w.semi_rf_overflow = true;
+  std::vector<int64_t>().swap(w.semi_rf_keys);
+  if (w.semi_rf_reserved_bytes > 0) {
+    if (w.grant_cache.has_value()) {
+      w.grant_cache->Release(w.semi_rf_reserved_bytes);
+    }
+    w.semi_rf_reserved_bytes = 0;
+  }
+  ReleaseCache(CachePtr(w.grant_cache));
+}
+
+Status OocSemiProbeIntakeSink::Init(PipelineContext* ctx, size_t worker_count) {
   auto& jc = *join_ctx_;
   InitJoinStore(ctx, jc, consumer_guard_);
   budget_bytes_ = ctx->OperatorBudgetBytes();
+  domain_cap_bytes_ = budget_bytes_ > 0
+                          ? std::max<size_t>(budget_bytes_ / 2, 32768)
+                          : std::numeric_limits<size_t>::max();
   max_domain_keys_ =
       jc.spec.semi_reduction_max_domain_keys.value_or(size_t{1} << 20);
-  EnsureCache(ctx, grant_cache_);
+  worker_count_ = std::max<size_t>(1, worker_count);
   if (jc.semi_probe_rescan) {
     jc.reduced_probe_store.reset();
   } else {
@@ -6568,40 +6791,115 @@ Status OocSemiProbeIntakeSink::Init(PipelineContext* ctx,
         budget_bytes_ > 0 ? std::max<size_t>(budget_bytes_ / 2, 16384) : 0;
     opts.grant = &ctx->grant;
     opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+    opts.register_consumer_guard = false;
     jc.reduced_probe_store = std::make_unique<SpillableStore>(opts);
   }
   jc.semi_domain_grant_cache.reset();
   jc.semi_domain_guard.reset();
-  domain_ = std::make_unique<PipelineJoinHashIndex>();
-  domain_->Init(KeyMode::kBytes, 0);
-  domain_bytes_ = domain_keys_ = 0;
-  domain_capped_ = false;
-  semi_rf_ok_ = !jc.any_null_safe && ProbeCols(jc.spec).size() == 1;
-  semi_rf_type_ = Vt::kNull;
-  semi_rf_builder_ = RuntimeFilterBuilder{};
+  any_capped_.store(false, std::memory_order_relaxed);
+  shared_domain_bytes_.store(0, std::memory_order_relaxed);
+  shared_domain_keys_.store(0, std::memory_order_relaxed);
+  workers_.clear();
+  workers_.resize(worker_count_);
+  const bool rf_ok = !jc.any_null_safe && ProbeCols(jc.spec).size() == 1;
+  const size_t w_floor =
+      PipelineContext::WorkerBudgetBytes(domain_cap_bytes_, worker_count_);
+  const size_t w_refill = ComputeOocGrantRefillBytes(w_floor, 4096);
+  for (WorkerState& w : workers_) {
+    w.domain = std::make_unique<PipelineJoinHashIndex>();
+    w.domain->Init(KeyMode::kBytes, 0);
+    w.grant_cache.emplace(&ctx->grant, w_refill);
+    w.semi_rf_ok = rf_ok;
+    w.semi_rf_type = Vt::kNull;
+  }
   return Status::kSuccess;
 }
 
 Status OocSemiProbeIntakeSink::ConsumeTile(PipelineContext* ctx,
-                                           size_t /*worker_id*/,
+                                           size_t worker_id,
                                            const TileView& input) {
   auto& jc = *join_ctx_;
   if (input.Empty()) {
     return Status::kSuccess;
   }
-  std::scoped_lock lock(consume_mu_);
   if (jc.reduced_probe_store != nullptr) {
+    std::scoped_lock lock(consume_mu_);
     RETURN_IF_FAIL(jc.reduced_probe_store->AppendTile(input));
   }
-  if (domain_capped_ || domain_ == nullptr) {
+  if (worker_id >= workers_.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "semi probe intake worker_id out of range");
+  }
+  WorkerState& w = workers_[worker_id];
+  auto drop_semi_rf = [&](WorkerState& ws) {
+    ws.semi_rf_overflow = true;
+    std::vector<int64_t>().swap(ws.semi_rf_keys);
+    if (ws.semi_rf_reserved_bytes > 0) {
+      if (worker_count_ > 1) {
+        ws.op_credit_bytes += ws.semi_rf_reserved_bytes;
+      }
+      if (ws.grant_cache.has_value()) {
+        ws.grant_cache->Release(ws.semi_rf_reserved_bytes);
+      }
+      ws.semi_rf_reserved_bytes = 0;
+    }
+  };
+  auto cap_worker = [&]() {
+    any_capped_.store(true, std::memory_order_release);
+    CapWorkerState(w);
+  };
+  if (any_capped_.load(std::memory_order_acquire)) {
+    if (!w.domain_capped || w.domain != nullptr || !w.semi_rf_keys.empty()) {
+      CapWorkerState(w);
+    }
     return Status::kSuccess;
   }
+  if (w.domain_capped || w.domain == nullptr) {
+    return Status::kSuccess;
+  }
+  auto reserve_shared_bytes = [&](size_t est) -> bool {
+    if (worker_count_ <= 1) {
+      return !WillAdd2Exceed(w.domain_bytes, w.semi_rf_reserved_bytes, est,
+                             domain_cap_bytes_);
+    }
+    if (w.op_credit_bytes >= est) {
+      w.op_credit_bytes -= est;
+      return true;
+    }
+    const size_t deficit = est - w.op_credit_bytes;
+    const size_t refill = std::max<size_t>(
+        1, std::min<size_t>(4096, domain_cap_bytes_ / worker_count_ / 4));
+    const size_t chunk = std::max(deficit, refill);
+    auto try_add = [&](size_t add) noexcept {
+      size_t cur = shared_domain_bytes_.load(std::memory_order_relaxed);
+      while (true) {
+        if (WillAddExceedRaw(cur, add, domain_cap_bytes_)) {
+          return false;
+        }
+        if (shared_domain_bytes_.compare_exchange_weak(
+                cur, cur + add, std::memory_order_acq_rel,
+                std::memory_order_relaxed)) {
+          return true;
+        }
+      }
+    };
+    if (try_add(chunk)) {
+      w.op_credit_bytes = chunk - deficit;
+      return true;
+    }
+    if (chunk != deficit && try_add(deficit)) {
+      w.op_credit_bytes = 0;
+      return true;
+    }
+    return false;
+  };
   const auto& pcols = ProbeCols(jc.spec);
   const auto* ns = NullSafePtr(jc.spec, jc.any_null_safe);
   const TileColumnView* direct_col = nullptr;
   Vt direct_int_type = Vt::kNull;
   const int64_t* direct_flat_keys = nullptr;
   bool direct_all_null = false;
+  const size_t rf_cap = RuntimeFilterBuilder::kMaxTrackedKeys / worker_count_;
   if (pcols.size() == 1 && !jc.any_null_safe &&
       pcols[0] < input.ColumnCount()) {
     const TileColumnView& pcol = input.Col(pcols[0]);
@@ -6620,34 +6918,80 @@ Status OocSemiProbeIntakeSink::ConsumeTile(PipelineContext* ctx,
           pcol.phys_type.kind == PhysTypeKind::kI64) {
         direct_flat_keys = pcol.As<int64_t>();
       }
-      if (semi_rf_ok_ && (semi_rf_type_ == Vt::kNull || semi_rf_type_ == pt)) {
-        semi_rf_type_ = pt;
-        if (!direct_all_null) {
+      if (w.semi_rf_ok &&
+          (w.semi_rf_type == Vt::kNull || w.semi_rf_type == pt)) {
+        w.semi_rf_type = pt;
+        if (!direct_all_null && !w.semi_rf_overflow) {
           const bool has_nulls = pcol.HasNulls();
           for (uint32_t r = 0; r < input.Size(); ++r) {
             const uint32_t pr = input.MapRow(r);
             if (pr == kNullRowIndex || (has_nulls && pcol.IsNullPhysical(pr))) {
               continue;
             }
+            if (w.semi_rf_keys.size() >= rf_cap) {
+              drop_semi_rf(w);
+              break;
+            }
+            if (w.semi_rf_keys.size() == w.semi_rf_keys.capacity()) {
+              const size_t old_cap = w.semi_rf_keys.capacity();
+              const size_t new_cap =
+                  old_cap == 0 ? std::min<size_t>(rf_cap, 256)
+                               : std::min<size_t>(rf_cap, old_cap > (rf_cap / 2)
+                                                              ? rf_cap
+                                                              : old_cap * 2);
+              if (new_cap <= old_cap) {
+                drop_semi_rf(w);
+                break;
+              }
+              const size_t add_bytes = (new_cap - old_cap) * sizeof(int64_t);
+              if (!reserve_shared_bytes(add_bytes)) {
+                drop_semi_rf(w);
+                break;
+              }
+              if (w.grant_cache.has_value() &&
+                  !w.grant_cache->Reserve(add_bytes)) {
+                if (worker_count_ > 1) {
+                  w.op_credit_bytes += add_bytes;
+                }
+                drop_semi_rf(w);
+                break;
+              }
+              const Status r_st = RunAllocSafe([&]() -> Status {
+                w.semi_rf_keys.reserve(new_cap);
+                return Status::kSuccess;
+              });
+              if (!r_st.ok()) {
+                if (worker_count_ > 1) {
+                  w.op_credit_bytes += add_bytes;
+                }
+                if (w.grant_cache.has_value()) {
+                  w.grant_cache->Release(add_bytes);
+                }
+                drop_semi_rf(w);
+                break;
+              }
+              w.semi_rf_reserved_bytes += add_bytes;
+            }
             const int64_t kv = direct_flat_keys != nullptr
                                    ? direct_flat_keys[pr]
                                    : tile_detail::ReadIntPhysical(pcol, pr);
-            semi_rf_builder_.Observe(kv);
+            w.semi_rf_keys.push_back(kv);
           }
         }
       } else {
-        semi_rf_ok_ = false;
+        w.semi_rf_ok = false;
+        drop_semi_rf(w);
       }
     } else {
-      semi_rf_ok_ = false;
+      w.semi_rf_ok = false;
+      drop_semi_rf(w);
     }
   } else {
-    semi_rf_ok_ = false;
+    w.semi_rf_ok = false;
+    drop_semi_rf(w);
   }
-  const size_t cap = budget_bytes_ > 0
-                         ? std::max<size_t>(budget_bytes_ / 2, 32768)
-                         : std::numeric_limits<size_t>::max();
   const bool direct_has_nulls = direct_col != nullptr && direct_col->HasNulls();
+  size_t batch_new_keys = 0;
   for (uint32_t r = 0; r < input.Size(); ++r) {
     RETURN_IF_FAIL(PollCancel(ctx, r));
     uint64_t key_hash = 0;
@@ -6663,67 +7007,86 @@ Status OocSemiProbeIntakeSink::ConsumeTile(PipelineContext* ctx,
       const int64_t kv = direct_flat_keys != nullptr
                              ? direct_flat_keys[pr]
                              : tile_detail::ReadIntPhysical(*direct_col, pr);
-      key_scratch_.clear();
+      w.key_scratch.clear();
       const Value v = BoxIntLike(direct_int_type, kv);
-      AppendJoinComparableValue(v, &key_scratch_, false);
-      key_hash = HashBytesKey(key_scratch_);
+      AppendJoinComparableValue(v, &w.key_scratch, false);
+      key_hash = HashBytesKey(w.key_scratch);
     } else {
       const ExtractedJoinKey k =
           ExtractJoinKey(input.RowAt(r), pcols, KeyMode::kBytes, Vt::kInt64,
-                         &key_scratch_, ns, jc.any_null_safe, nullptr, true);
+                         &w.key_scratch, ns, jc.any_null_safe, nullptr, true);
       if (!k.valid) {
         continue;
       }
       key_hash = k.hash;
     }
-    if (domain_->Find(key_hash, 0, key_scratch_) != kNil) {
+    if (w.domain->Find(key_hash, 0, w.key_scratch) != kNil) {
       continue;
     }
-    const size_t est = key_scratch_.size() + 48;
-    if (domain_keys_ >= max_domain_keys_ ||
-        WillAddExceedRaw(domain_bytes_, est, cap) ||
-        (grant_cache_.has_value() && !grant_cache_->Reserve(est))) {
-      domain_capped_ = true;
-      domain_.reset();
-      domain_bytes_ = 0;
-      ReleaseCache(CachePtr(grant_cache_));
+    const size_t est = w.key_scratch.size() + 48;
+    if (w.domain_keys >= max_domain_keys_ || !reserve_shared_bytes(est) ||
+        (w.grant_cache.has_value() && !w.grant_cache->Reserve(est))) {
+      cap_worker();
       break;
     }
     const Status ins_st = RunAllocSafe([&]() -> Status {
-      domain_->Insert(key_hash, 0, key_scratch_, domain_keys_);
+      w.domain->Insert(key_hash, 0, w.key_scratch, w.domain_keys);
       return Status::kSuccess;
     });
     if (!ins_st.ok()) {
-      if (grant_cache_.has_value()) {
-        grant_cache_->Release(est);
+      if (w.grant_cache.has_value()) {
+        w.grant_cache->Release(est);
       }
       return ins_st;
     }
-    ++domain_keys_;
-    domain_bytes_ += est;
-    ObserveOocPeakMemory(domain_bytes_, &last_reported_peak_bytes_);
+    ++w.domain_keys;
+    ++batch_new_keys;
+    w.domain_bytes += est;
+    ObserveOocPeakMemory(w.domain_bytes, &w.last_reported_peak_bytes);
+  }
+  if (batch_new_keys > 0 && worker_count_ > 1) {
+    if (shared_domain_keys_.fetch_add(batch_new_keys,
+                                      std::memory_order_relaxed) +
+            batch_new_keys >
+        max_domain_keys_) {
+      cap_worker();
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status OocSemiProbeIntakeSink::OnSpillRequested(PipelineContext* /*ctx*/,
+                                                size_t worker_id) {
+  {
+    std::scoped_lock lock(consume_mu_);
+    if (join_ctx_ != nullptr && join_ctx_->reduced_probe_store != nullptr) {
+      RETURN_IF_FAIL(join_ctx_->reduced_probe_store->ForceSpill());
+    }
+  }
+  any_capped_.store(true, std::memory_order_release);
+  if (worker_id < workers_.size()) {
+    CapWorkerState(workers_[worker_id]);
   }
   return Status::kSuccess;
 }
 
 Status OocSemiProbeIntakeSink::OnSpillRequested(PipelineContext* /*ctx*/) {
-  std::scoped_lock lock(consume_mu_);
-  if (join_ctx_ != nullptr && join_ctx_->reduced_probe_store != nullptr) {
-    RETURN_IF_FAIL(join_ctx_->reduced_probe_store->ForceSpill());
+  {
+    std::scoped_lock lock(consume_mu_);
+    if (join_ctx_ != nullptr && join_ctx_->reduced_probe_store != nullptr) {
+      RETURN_IF_FAIL(join_ctx_->reduced_probe_store->ForceSpill());
+    }
   }
-  if (!domain_capped_ && domain_ != nullptr) {
-    domain_capped_ = true;
-    domain_.reset();
-    domain_bytes_ = 0;
+  any_capped_.store(true, std::memory_order_release);
+  for (WorkerState& w : workers_) {
+    CapWorkerState(w);
   }
-  ReleaseCache(CachePtr(grant_cache_));
   return Status::kSuccess;
 }
 
 StatusOr<std::shared_ptr<PipelineSource>> OocSemiProbeIntakeSink::Finalize(
-    PipelineContext* /*ctx*/) {
+    PipelineContext* ctx) {
   auto& jc = *join_ctx_;
-  FlushOocPeakMemory(domain_bytes_, &last_reported_peak_bytes_);
   CaptureSourceDumpSnapshot(jc.probe_source_weak, &jc.probe_explain_snapshot);
   SnapshotOpRefsDumpExplain(&jc.probe_ops_explain);
   if (jc.reduced_probe_store != nullptr) {
@@ -6731,54 +7094,167 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSemiProbeIntakeSink::Finalize(
     RETURN_IF_FAIL(jc.reduced_probe_store->ResetCursor());
   }
   ClearSemiDomain(jc);
-  if (domain_capped_) {
+  bool capped = any_capped_.load(std::memory_order_acquire);
+  for (WorkerState& w : workers_) {
+    FlushOocPeakMemory(w.domain_bytes, &w.last_reported_peak_bytes);
+    capped |= w.domain_capped;
+  }
+  std::unique_ptr<PipelineJoinHashIndex> merged_domain;
+  std::optional<BatchCache> merged_cache;
+  size_t merged_keys = 0;
+  size_t merged_bytes = 0;
+  bool rf_ok = true;
+  Vt rf_type = Vt::kNull;
+  RuntimeFilterBuilder rf_builder;
+  auto release_rf_keys = [](WorkerState& ws, std::optional<BatchCache>& cache) {
+    std::vector<int64_t>().swap(ws.semi_rf_keys);
+    if (ws.semi_rf_reserved_bytes > 0) {
+      if (cache.has_value()) {
+        cache->Release(ws.semi_rf_reserved_bytes);
+      }
+      ws.semi_rf_reserved_bytes = 0;
+    }
+  };
+  if (!capped && !workers_.empty()) {
+    size_t first_non_empty = workers_.size();
+    size_t non_empty_count = 0;
+    for (size_t i = 0; i < workers_.size(); ++i) {
+      WorkerState& w = workers_[i];
+      if (w.domain_keys > 0) {
+        if (first_non_empty == workers_.size()) {
+          first_non_empty = i;
+        }
+        ++non_empty_count;
+      }
+      if (w.domain_keys > 0 || !w.semi_rf_keys.empty() || w.semi_rf_overflow ||
+          !w.semi_rf_ok) {
+        if (!w.semi_rf_ok || w.semi_rf_overflow) {
+          rf_ok = false;
+        } else if (w.semi_rf_type != Vt::kNull) {
+          if (rf_type == Vt::kNull) {
+            rf_type = w.semi_rf_type;
+          } else if (rf_type != w.semi_rf_type) {
+            rf_ok = false;
+          }
+        }
+      }
+    }
+    if (first_non_empty == workers_.size()) {
+      merged_domain = std::move(workers_[0].domain);
+      merged_cache = std::move(workers_[0].grant_cache);
+    } else if (non_empty_count == 1) {
+      WorkerState& only = workers_[first_non_empty];
+      merged_domain = std::move(only.domain);
+      merged_cache = std::move(only.grant_cache);
+      merged_keys = only.domain_keys;
+      merged_bytes = only.domain_bytes;
+      if (rf_ok && rf_type != Vt::kNull) {
+        rf_builder.Observe(only.semi_rf_keys);
+      }
+      release_rf_keys(only, merged_cache);
+    } else {
+      WorkerState& base = workers_[first_non_empty];
+      merged_domain = std::move(base.domain);
+      merged_cache = std::move(base.grant_cache);
+      merged_keys = base.domain_keys;
+      merged_bytes = base.domain_bytes;
+      if (rf_ok && rf_type != Vt::kNull) {
+        rf_builder.Observe(base.semi_rf_keys);
+      }
+      release_rf_keys(base, merged_cache);
+      for (size_t i = first_non_empty + 1; i < workers_.size() && !capped;
+           ++i) {
+        WorkerState& w = workers_[i];
+        if (w.domain_keys == 0 || w.domain == nullptr) {
+          release_rf_keys(w, w.grant_cache);
+          ReleaseCache(CachePtr(w.grant_cache));
+          continue;
+        }
+        if (rf_ok && rf_type != Vt::kNull) {
+          rf_builder.Observe(w.semi_rf_keys);
+        }
+        release_rf_keys(w, w.grant_cache);
+        Status merge_st = Status::kSuccess;
+        size_t iter = 0;
+        w.domain->ForEachByteKey([&](std::string_view key) {
+          if (capped || !merge_st.ok()) return;
+          if (const Status cst = PollCancel(ctx, iter++); !cst.ok()) {
+            merge_st = cst;
+            return;
+          }
+          const uint64_t h = HashBytesKey(key);
+          if (merged_domain->Find(h, 0, key) != kNil) return;
+          const size_t est = key.size() + 48;
+          if (merged_keys >= max_domain_keys_ ||
+              WillAddExceedRaw(merged_bytes, est, domain_cap_bytes_) ||
+              (merged_cache.has_value() && !merged_cache->Reserve(est))) {
+            capped = true;
+            return;
+          }
+          merge_st = RunAllocSafe([&]() -> Status {
+            merged_domain->Insert(h, 0, key, merged_keys);
+            return Status::kSuccess;
+          });
+          if (merge_st.ok()) {
+            ++merged_keys;
+            merged_bytes += est;
+          }
+        });
+        w.domain.reset();
+        ReleaseCache(CachePtr(w.grant_cache));
+        RETURN_IF_FAIL(merge_st);
+      }
+    }
+  }
+  workers_.clear();
+  if (capped) {
+    merged_domain.reset();
+    ReleaseCache(CachePtr(merged_cache));
     jc.semi_reduction_probe_keys = 0;
     jc.semi_reduction_description = "fallback=domain_cap";
-  } else if (domain_keys_ > 0 && grant_cache_.has_value() &&
-             !grant_cache_->Reserve(domain_keys_)) {
-    domain_.reset();
-    domain_bytes_ = 0;
+  } else if (merged_keys > 0 && merged_cache.has_value() &&
+             !merged_cache->Reserve(merged_keys)) {
+    merged_domain.reset();
+    ReleaseCache(CachePtr(merged_cache));
     jc.semi_reduction_probe_keys = 0;
     jc.semi_reduction_description = "fallback=domain_cap";
   } else {
     const Status ord_st = RunAllocSafe([&]() -> Status {
-      jc.semi_kept_ordinals.assign(domain_keys_, 0);
+      jc.semi_kept_ordinals.assign(merged_keys, 0);
       return Status::kSuccess;
     });
     if (!ord_st.ok()) {
-      if (domain_keys_ > 0 && grant_cache_.has_value()) {
-        grant_cache_->Release(domain_keys_);
+      if (merged_keys > 0 && merged_cache.has_value()) {
+        merged_cache->Release(merged_keys);
       }
       return ord_st;
     }
-    domain_bytes_ += domain_keys_;
-    ObserveOocPeakMemory(domain_bytes_, &last_reported_peak_bytes_);
-    jc.semi_probe_domain = std::move(domain_);
-    jc.semi_reduction_probe_keys = domain_keys_;
+    merged_bytes += merged_keys;
+    jc.semi_probe_domain = std::move(merged_domain);
+    jc.semi_reduction_probe_keys = merged_keys;
     jc.semi_reduction_description =
-        domain_keys_ == 0 ? "empty_probe_domain" : "probe_key_domain";
-    if (semi_rf_ok_ && domain_keys_ > 0 && semi_rf_type_ != Vt::kNull) {
-      auto rf = semi_rf_builder_.Build();
+        merged_keys == 0 ? "empty_probe_domain" : "probe_key_domain";
+    if (rf_ok && merged_keys > 0 && rf_type != Vt::kNull) {
+      auto rf = rf_builder.Build();
       if (rf && !rf->empty()) {
         jc.semi_probe_runtime_filter = rf;
         if (jc.spec.kind != JoinKind::kNullAwareAnti &&
             jc.spec.semi_build_rf_target != nullptr &&
-            jc.spec.semi_build_rf_type == semi_rf_type_) {
+            jc.spec.semi_build_rf_type == rf_type) {
           if (jc.spec.semi_build_rf_target->AttachRuntimeFilter(
-                  rf, jc.spec.semi_build_rf_col, semi_rf_type_)) {
+                  rf, jc.spec.semi_build_rf_col, rf_type)) {
             jc.spec.semi_build_rf_target->AttributeRuntimeFilterWriter(
                 jc.spec.join_resource_id);
           }
         }
       }
     }
-    if (domain_bytes_ > 0) {
-      jc.semi_domain_grant_cache = std::move(grant_cache_);
+    if (merged_bytes > 0) {
+      jc.semi_domain_grant_cache = std::move(merged_cache);
       jc.semi_domain_guard = std::move(consumer_guard_);
     }
   }
   jc.semi_intake_completed = true;
-  grant_cache_.reset();
   consumer_guard_.reset();
   return EmptySource("SemiProbeIntakeDone");
 }
