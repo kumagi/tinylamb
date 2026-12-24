@@ -225,9 +225,6 @@ bool ContainsWindow(const Expression& e) {
   CollectWindows(e, &found);
   return !found.empty();
 }
-Expression Rebuild(const Expression& e, const ReplacementMap& map) {
-  return WalkWindowExpr(e, &map, nullptr);
-}
 
 bool ValueLess(const Value& a, const Value& b, bool ascending,
                const optional<bool>& nulls_first = std::nullopt) {
@@ -3094,9 +3091,9 @@ StatusOr<bool> TryComputeSlidingFrame(
               }
             }
             acc = {};
-            for (auto [begin, end] :
+            for (auto [piece_begin, piece_end] :
                  WindowFramePieces(lo, hi + 1, first, after, k, exclude))
-              if (!fold(acc, begin, end)) return false;
+              if (!fold(acc, piece_begin, piece_end)) return false;
           } else if (is_cnt_star) {
             acc.count = static_cast<int64_t>(hi - lo + 1);
           } else {
@@ -3604,80 +3601,6 @@ bool HasWindowFunctions(const SelectStatement& statement) {
 }
 
 namespace {
-
-struct QualifyAliasMap {
-  std::unordered_map<string, Expression> entries;
-  std::unordered_set<string> ambiguous;
-  void Add(const string& name, const Expression& expr) {
-    if (name.empty()) {
-      return;
-    }
-    auto [it, ins] = entries.emplace(name, expr);
-    if (!ins && ((it->second == nullptr) != (expr == nullptr) ||
-                 (it->second != nullptr && expr != nullptr &&
-                  it->second->ToString() != expr->ToString()))) {
-      ambiguous.insert(name);
-    }
-  }
-};
-
-// QUALIFY may reference select-list aliases; inline them so filtering works
-// against pre-projection rows. Real FROM columns win over aliases.
-Expression InlineAliases(const Expression& expr, const QualifyAliasMap& aliases,
-                         const Schema& schema, Status* error) {
-  if (!expr) {
-    return expr;
-  }
-  if (expr->Type() == TypeTag::kColumnValue) {
-    const ColumnName& name = expr->AsColumnValue().GetColumnName();
-    if (!name.schema.empty() || schema.Offset(name) >= 0) {
-      return expr;
-    }
-    if (aliases.ambiguous.contains(name.name)) {
-      if (error != nullptr && error->ok()) {
-        *error = InvalidArg("ambiguous column " + name.name);
-      }
-      return expr;
-    }
-    const auto found = aliases.entries.find(name.name);
-    return found != aliases.entries.end() ? found->second : expr;
-  }
-  if (expr->Type() == TypeTag::kQueryExp) {
-    return expr;
-  }
-  vector<Expression> children = ExpressionChildren(expr);
-  bool changed = false;
-  for (Expression& child : children) {
-    if (!child) {
-      continue;
-    }
-    if (Expression mapped = InlineAliases(child, aliases, schema, error);
-        mapped != child) {
-      changed = true;
-      child = std::move(mapped);
-    }
-  }
-  return changed ? WithExpressionChildren(expr, std::move(children)) : expr;
-}
-
-StatusOr<Expression> ResolveQualifyExpr(const SelectStatement& stmt,
-                                        const ReplacementMap* replacements,
-                                        const Schema& schema) {
-  QualifyAliasMap aliases;
-  aliases.entries.reserve(stmt.SelectList().size());
-  for (const NamedExpression& proj : stmt.SelectList()) {
-    aliases.Add(proj.name, replacements != nullptr
-                               ? Rebuild(proj.expression, *replacements)
-                               : proj.expression);
-  }
-  Status err = Status::kSuccess;
-  Expression q = InlineAliases(replacements != nullptr
-                                   ? Rebuild(stmt.Qualify(), *replacements)
-                                   : stmt.Qualify(),
-                               aliases, schema, &err);
-  RETURN_IF_FAIL(err);
-  return q;
-}
 
 template <typename Range>
 void CollectLayoutRequirements(const Range& windows, std::string_view key,
