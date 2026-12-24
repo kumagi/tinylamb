@@ -1155,7 +1155,8 @@ const std::array<uint8_t, 256>& GetOrBuildDictCodeOk(
 void ApplyDictCodeOkFilter(const TileColumnView& col,
                            const std::array<uint8_t, 256>& code_ok, size_t n,
                            bool lnulls, bool cur_first,
-                           std::vector<uint32_t>* cur_sel) {
+                           std::vector<uint32_t>* cur_sel,
+                           PipelineContext* ctx = nullptr) {
   const auto* codes = col.As<uint8_t>();
   if (cur_first && n >= 256U) {
     std::array<uint8_t, 32> bs32{};
@@ -1171,6 +1172,9 @@ void ApplyDictCodeOkFilter(const TileColumnView& col,
                   codes, col.null_bm, bs32.data(), n, cur_sel->data());
           kept.has_value()) {
         cur_sel->resize(static_cast<size_t>(*kept));
+        if (ctx != nullptr) {
+          ctx->lamb_dict_jit_batches.fetch_add(1, std::memory_order_relaxed);
+        }
         return;
       }
       cur_sel->clear();
@@ -1187,7 +1191,8 @@ void ApplyDictCodeOkFilter(const TileColumnView& col,
 bool TryFilterTypedTileSimple(
     const TileView& tile, const relational_detail::CompiledScanFilter& filter,
     std::vector<uint32_t>* out_sel,
-    std::vector<DictCodeOkEntry>* dict_cache = nullptr) {
+    std::vector<DictCodeOkEntry>* dict_cache = nullptr,
+    PipelineContext* ctx = nullptr) {
   if (tile.HasSelection() || !HasOnlySimplePredicates(filter)) {
     return false;
   }
@@ -1414,7 +1419,8 @@ bool TryFilterTypedTileSimple(
                   (*dst)[c] = match_sv(entries[c].View()) ? 1U : 0U;
                 }
               });
-          ApplyDictCodeOkFilter(col, code_ok, n, lnulls, cur_first, cur_sel);
+          ApplyDictCodeOkFilter(col, code_ok, n, lnulls, cur_first, cur_sel,
+                                ctx);
         } else {
           const auto* sd = col.As<StringSlice>();
           FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
@@ -1453,7 +1459,8 @@ bool TryFilterTypedTileSimple(
                   (*dst)[c] = (m.negated ? !in_set : in_set) ? 1U : 0U;
                 }
               });
-          ApplyDictCodeOkFilter(col, code_ok, n, lnulls, cur_first, cur_sel);
+          ApplyDictCodeOkFilter(col, code_ok, n, lnulls, cur_first, cur_sel,
+                                ctx);
         } else {
           const auto* sd = col.As<StringSlice>();
           FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
@@ -1527,7 +1534,8 @@ bool TryFilterTypedTileSimple(
                   (*dst)[c] = like_ok(entries[c].View()) ? 1U : 0U;
                 }
               });
-          ApplyDictCodeOkFilter(col, code_ok, n, lnulls, cur_first, cur_sel);
+          ApplyDictCodeOkFilter(col, code_ok, n, lnulls, cur_first, cur_sel,
+                                ctx);
         } else {
           const auto* sd = col.As<StringSlice>();
           FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
@@ -4827,7 +4835,7 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
     }
   }
   if (TryFilterTypedTileSimple(tile, *row_filter_, &w->filter_sel,
-                               &w->dict_code_ok_cache)) {
+                               &w->dict_code_ok_cache, ctx)) {
     apply_int_runtime_filters();
     return Status::kSuccess;
   }
