@@ -471,7 +471,7 @@ TEST_F(SqlSubqueryShapesCoverageTest, UnsafeAntiJoinFiltersStayCorrelated) {
       "SELECT a.id FROM orders a WHERE NOT EXISTS "
       "(SELECT 1 FROM orders b WHERE b.cust=a.cust AND b.amt / a.amt > 1)";
   const auto div_plan = JoinFirstColumn(Query("EXPLAIN " + div_sql));
-  EXPECT_NE(div_plan.find("AntiHashJoin"), std::string::npos) << div_plan;
+  EXPECT_NE(div_plan.find("call=%"), std::string::npos) << div_plan;
 
   const std::string rand_sql =
       "SELECT a.id FROM orders a WHERE NOT EXISTS "
