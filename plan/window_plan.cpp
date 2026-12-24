@@ -468,9 +468,12 @@ TableStatistics BuildWindowStats(const Plan& child, const Schema& schema,
       const ColumnStats& orig = scaled.Column(i);
       ColumnStats c = orig;
       const bool keep_norms = orig.NormsExactUpper();
+      const bool keep_linf = orig.LinfExactUpper();
       c.ClearLayoutProofs();
-      if (keep_norms) {
-        c.SetNorms(orig.DegreeL2Norm(), orig.DegreeLinfNorm(), true);
+      if (keep_norms || keep_linf) {
+        c.SetNormsV9(orig.DegreeL1Norm(), orig.DegreeL2Norm(),
+                     orig.DegreeL4Norm(), orig.DegreeLinfNorm(),
+                     orig.DegreeL2Est(), keep_norms, keep_linf);
       }
       cols.push_back(std::move(c));
       out_to_src[i] = static_cast<int>(i);

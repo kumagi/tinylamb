@@ -37,6 +37,7 @@
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "plan/window_plan.hpp"
+#include "table/table_statistics.hpp"
 #include "type/column.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -204,6 +205,75 @@ TEST(WindowShapeTest, SpillNeedsOnePartitionKeySharedByEveryCall) {
       OrderedLeaf(), std::vector<NamedExpression>{}, SpillingPolicy());
   EXPECT_FALSE(empty->CallsShareOnePartitionKey());
   EXPECT_FALSE(empty->SpillCapable());
+}
+
+TEST(WindowShapeTest, PreservesL4NormAndLinfExactUpperAcrossWindowPlan) {
+  class StatsLeafPlan final : public PlanBase {
+   public:
+    StatsLeafPlan(Schema schema, TableStatistics stats, size_t rows)
+        : schema_(std::move(schema)), stats_(std::move(stats)), rows_(rows) {}
+    [[nodiscard]] const Table* ScanSource() const override { return nullptr; }
+    [[nodiscard]] const TableStatistics& GetStats() const override {
+      return stats_;
+    }
+    [[nodiscard]] const Schema& GetSchema() const override { return schema_; }
+    [[nodiscard]] size_t AccessRowCount() const override { return rows_; }
+    [[nodiscard]] size_t EmitRowCount() const override { return rows_; }
+    void Dump(std::ostream& out, int indent) const override {
+      out << Indent(static_cast<size_t>(indent)) << "StatsLeaf\n";
+    }
+    [[nodiscard]] std::string ToString() const override { return "StatsLeaf"; }
+
+   private:
+    Schema schema_;
+    TableStatistics stats_;
+    size_t rows_{0};
+  };
+
+  const Schema schema = TwoColumnSchema();
+  ColumnStats g_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, /*nn=*/100, /*null=*/0, /*ndv=*/20, {}, {}, {}, {},
+      0.0, 0.0, 0.0, 8.0, 0, false, true);
+  g_cs.SetNormsV9(/*l1=*/100.0, /*l2=*/40.0, /*l4=*/25.0, /*linf=*/20.0,
+                  /*l2_est=*/38.0, /*norms_exact_upper=*/true,
+                  /*linf_exact_upper=*/true);
+
+  ColumnStats k_cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, /*nn=*/100, /*null=*/0, /*ndv=*/100, {}, {}, {}, {},
+      0.0, 0.0, 0.0, 8.0, 0, false, true);
+  k_cs.SetNormsV9(/*l1=*/100.0, /*l2=*/0.0, /*l4=*/0.0, /*linf=*/1.0,
+                  /*l2_est=*/10.0, /*norms_exact_upper=*/false,
+                  /*linf_exact_upper=*/true);
+
+  TableStatistics st(schema);
+  st.Assign(100, {std::move(g_cs), std::move(k_cs)});
+  const Plan leaf = std::make_shared<StatsLeafPlan>(schema, std::move(st), 100);
+  const std::vector<NamedExpression> outputs = {
+      Output("rn", RowNumber("g", /*with_order=*/true))};
+
+  const WindowPlan full_win(leaf, outputs);
+  const ColumnStats& full_g = full_win.GetStats().Column(0);
+  EXPECT_TRUE(full_g.NormsExactUpper());
+  EXPECT_TRUE(full_g.LinfExactUpper());
+  EXPECT_DOUBLE_EQ(full_g.DegreeL1Norm(), 100.0);
+  EXPECT_DOUBLE_EQ(full_g.DegreeL2Norm(), 40.0);
+  EXPECT_DOUBLE_EQ(full_g.DegreeL4Norm(), 25.0);
+  EXPECT_DOUBLE_EQ(full_g.DegreeLinfNorm(), 20.0);
+  EXPECT_DOUBLE_EQ(full_g.DegreeL2Est(), 38.0);
+
+  const ColumnStats& full_k = full_win.GetStats().Column(1);
+  EXPECT_FALSE(full_k.NormsExactUpper());
+  EXPECT_TRUE(full_k.LinfExactUpper());
+  EXPECT_DOUBLE_EQ(full_k.DegreeLinfNorm(), 1.0);
+
+  // Ranking-limit subsetting also preserves exact upper-bound L4 and Linf.
+  const WindowPlan topk_win(leaf, outputs, WindowMemoryPolicy{},
+                            /*ranking_limit=*/2);
+  const ColumnStats& topk_g = topk_win.GetStats().Column(0);
+  EXPECT_TRUE(topk_g.NormsExactUpper());
+  EXPECT_DOUBLE_EQ(topk_g.DegreeL4Norm(), 25.0);
+  EXPECT_TRUE(topk_win.GetStats().Column(1).LinfExactUpper());
+  EXPECT_DOUBLE_EQ(topk_win.GetStats().Column(1).DegreeLinfNorm(), 1.0);
 }
 
 }  // namespace tinylamb
