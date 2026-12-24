@@ -1033,6 +1033,10 @@ Status DecodeDataChunkPayloadImpl(std::string_view* src, DataChunk* chunk_out,
         (is_unsigned || collation != Collation::kNone)) {
       return Corrupt("invalid flags on temporal column in DataChunk frame");
     }
+    if (!use_fallback && !is_hetero && vt == ValueType::kVarChar &&
+        collation != Collation::kNone) {
+      return Corrupt("direct-encoded collated VARCHAR in DataChunk frame");
+    }
     if (is_hetero) {
       col.SetAllowHeterogeneous(true);
     } else if (!col.RebindEmptyType(vt, is_unsigned, collation)) {
@@ -1668,6 +1672,9 @@ namespace {
     return false;
   }
   const ValueType vt = col.logical_type;
+  // DictBuilder and PopulateStringZoneMap compare raw bytes; keep collated
+  // VARCHAR columns (e.g. und:ci) on the Value-fallback path so per-value
+  // collation tags and ordering semantics are preserved losslessly.
   if (vt == ValueType::kVarChar && col.collation != Collation::kNone) {
     return false;
   }
@@ -1892,6 +1899,85 @@ Status EncodeTilePayloadImpl(const TileView& tile, std::string* dst) {
             col_encoding = ColumnEncoding::kConstant;
             str_plan.encoding = ColumnEncoding::kConstant;
             str_plan.constant_val = cv;
+          }
+        } else if (col.encoding == TileEncoding::kDict &&
+                   col.phys_type.kind == PhysTypeKind::kSlice16 &&
+                   col.meta.dict.dict_size > 0 &&
+                   col.meta.dict.dict_size <= kMaxDictEntries &&
+                   col.meta.dict.values != nullptr &&
+                   (col.meta.dict.code_bytes == 1 ||
+                    col.meta.dict.code_bytes == 2 ||
+                    col.meta.dict.code_bytes == 4)) {
+          // Direct kDict encode fast path: compact used dictionary entries via
+          // a 256-slot remap table without per-row DictBuilder hashing.
+          // Intentionally skips kRle/entry-coalescing and compares `<
+          // flat_bytes` to preserve kDict across DecodeTile (differs from kFlat
+          // path).
+          const uint32_t dsz = col.meta.dict.dict_size;
+          const uint8_t cb = col.meta.dict.code_bytes;
+          std::array<uint16_t, kMaxDictEntries> remap{};
+          remap.fill(kDictEmptySlot);
+          str_plan.dict_codes.resize(row_count);
+          uint16_t used_count = 0;
+          size_t dict_entry_bytes = 0;
+          size_t flat_bytes = 0;
+          for (uint32_t r = 0; r < row_count; ++r) {
+            if (is_null(r)) {
+              str_plan.dict_codes[r] = 0;
+              flat_bytes += sizeof(uint32_t);
+              continue;
+            }
+            const uint32_t pr = sel != nullptr ? sel[r] : r;
+            uint32_t code = 0;
+            if (cb == 1) {
+              code = static_cast<const uint8_t*>(col.data)[pr];
+            } else if (cb == 2) {
+              uint16_t c16 = 0;
+              std::memcpy(&c16,
+                          static_cast<const uint8_t*>(col.data) +
+                              (static_cast<size_t>(pr) * 2),
+                          sizeof(c16));
+              code = c16;
+            } else {
+              std::memcpy(&code,
+                          static_cast<const uint8_t*>(col.data) +
+                              (static_cast<size_t>(pr) * 4),
+                          sizeof(code));
+            }
+            if (code >= dsz) {
+              return Corrupt("out-of-range kDict code during tile encode");
+            }
+            uint16_t mapped = remap[code];
+            if (mapped == kDictEmptySlot) {
+              mapped = used_count++;
+              remap[code] = mapped;
+              const std::string_view sv =
+                  static_cast<const StringSlice*>(col.meta.dict.values)[code]
+                      .View();
+              str_plan.dict_vals[mapped] = sv;
+              dict_entry_bytes += sizeof(uint32_t) + sv.size();
+            }
+            str_plan.dict_codes[r] = static_cast<uint8_t>(mapped);
+            flat_bytes += sizeof(uint32_t) + str_plan.dict_vals[mapped].size();
+          }
+          if (used_count == 0) {
+            col_encoding = ColumnEncoding::kConstant;
+            str_plan.encoding = ColumnEncoding::kConstant;
+            str_plan.constant_val = {};
+          } else if (used_count == 1 &&
+                     sizeof(uint32_t) + str_plan.dict_vals[0].size() <
+                         flat_bytes) {
+            col_encoding = ColumnEncoding::kConstant;
+            str_plan.encoding = ColumnEncoding::kConstant;
+            str_plan.constant_val = str_plan.dict_vals[0];
+          } else if (sizeof(uint16_t) + dict_entry_bytes + row_count <
+                     flat_bytes) {
+            col_encoding = ColumnEncoding::kDictionary;
+            str_plan.encoding = ColumnEncoding::kDictionary;
+            str_plan.dict_size = used_count;
+          } else {
+            col_encoding = ColumnEncoding::kFlat;
+            str_plan.encoding = ColumnEncoding::kFlat;
           }
         } else {
           str_plan = AnalyzeColumnPlan<std::string_view>(
@@ -2327,6 +2413,10 @@ Status DecodeTilePayloadImpl(std::string_view* src, TileArena& arena,
         (is_unsigned || collation != Collation::kNone)) {
       return Corrupt("invalid flags on temporal column in DataChunk frame");
     }
+    if (!use_fallback && !is_hetero && vt == ValueType::kVarChar &&
+        collation != Collation::kNone) {
+      return Corrupt("direct-encoded collated VARCHAR in DataChunk frame");
+    }
 
     const Collation col_coll = (!is_hetero && vt == ValueType::kVarChar)
                                    ? collation
@@ -2628,6 +2718,139 @@ Status DecodeTilePayloadImpl(std::string_view* src, TileArena& arena,
       }
       case ValueType::kVarChar:
       case ValueType::kBytes: {
+        if (col_encoding == ColumnEncoding::kDictionary) {
+          uint16_t dict_size = 0;
+          RETURN_IF_FAIL(ReadPod(src, &dict_size));
+          if (dict_size == 0 || dict_size > kMaxDictEntries) {
+            return Corrupt("invalid dictionary size in DataChunk frame");
+          }
+          if (src->size() <
+              (static_cast<size_t>(dict_size) * sizeof(uint32_t)) + row_count) {
+            return Corrupt(
+                "truncated dictionary varchar column in DataChunk frame");
+          }
+          std::array<std::string_view, kMaxDictEntries> dict_sv{};
+          for (uint16_t i = 0; i < dict_size; ++i) {
+            RETURN_IF_FAIL(ReadLengthPrefixedSv(src, &dict_sv[i]));
+          }
+          if (src->size() < row_count) {
+            return Corrupt("truncated dictionary codes in DataChunk frame");
+          }
+          const auto* codes = reinterpret_cast<const uint8_t*>(src->data());
+          src->remove_prefix(row_count);
+          std::array<uint8_t, kMaxDictEntries> used{};
+          size_t expanded = 0;
+          for (uint32_t r = 0; r < row_count; ++r) {
+            if (is_null(r)) continue;
+            const uint8_t code = codes[r];
+            if (code >= dict_size) {
+              return Corrupt("out-of-range dictionary code in DataChunk frame");
+            }
+            if (used[code] == 0) {
+              used[code] = 1;
+              if (bounded) {
+                if (dict_sv[code].size() > remaining - expanded) {
+                  return Status::kMemoryLimitExceeded;
+                }
+                expanded += dict_sv[code].size();
+              }
+            }
+          }
+          if (bounded) {
+            const size_t dict_meta_bytes =
+                (static_cast<size_t>(dict_size) * sizeof(StringSlice)) +
+                row_count;
+            const size_t precharged_col_bytes =
+                static_cast<size_t>(row_count) * sizeof(Value);
+            const size_t meta_excess =
+                dict_meta_bytes > precharged_col_bytes
+                    ? (dict_meta_bytes - precharged_col_bytes)
+                    : 0;
+            if (meta_excess > remaining - expanded ||
+                !consume(expanded + meta_excess)) {
+              return Status::kMemoryLimitExceeded;
+            }
+          }
+          ASSIGN_OR_RETURN(StringSlice*, dict_slices,
+                           arena.AllocTypedPadded<StringSlice>(
+                               static_cast<uint32_t>(dict_size), false));
+          for (uint16_t i = 0; i < dict_size; ++i) {
+            if (used[i] != 0) {
+              ASSIGN_OR_RETURN(StringSlice, stored,
+                               arena.StoreSlice(dict_sv[i]));
+              dict_slices[i] = stored;
+            } else {
+              dict_slices[i] = StringSlice{};
+            }
+          }
+          ASSIGN_OR_RETURN(uint8_t*, dst_codes,
+                           arena.AllocTypedPadded<uint8_t>(row_count, false));
+          uint64_t* dst_bm = nullptr;
+          uint32_t null_count = 0;
+          if (has_nulls) {
+            ASSIGN_OR_RETURN(
+                uint64_t*, bm,
+                arena.AllocNullBitmap(row_count, /*zero_init=*/true));
+            null_count = CopyNullBitmapIntoWriter(bm_bytes, row_count, bm);
+            if (null_count > 0) {
+              dst_bm = bm;
+            }
+          }
+          for (uint32_t r = 0; r < row_count; ++r) {
+            dst_codes[r] = is_null(r) ? uint8_t{0} : codes[r];
+          }
+          if (zm != nullptr) {
+            if (null_count > 0) zm->AddNulls(null_count);
+            if (null_count < row_count) {
+              if (vt == ValueType::kBytes) {
+                for (uint32_t r = 0; r < row_count; ++r) {
+                  if (!is_null(r)) zm->Add(Value::Bytes(dict_sv[codes[r]]));
+                }
+              } else {
+                bool has_bounds = false;
+                std::string_view mn;
+                std::string_view mx;
+                for (uint16_t i = 0; i < dict_size; ++i) {
+                  if (used[i] == 0) continue;
+                  if (!has_bounds) {
+                    mn = mx = dict_sv[i];
+                    has_bounds = true;
+                  } else {
+                    if (dict_sv[i] < mn) mn = dict_sv[i];
+                    if (dict_sv[i] > mx) mx = dict_sv[i];
+                  }
+                }
+                if (has_bounds) {
+                  zm->AddStringRange(mn, mx, row_count - null_count);
+                }
+              }
+            }
+          }
+          TileColumnView cv;
+          cv.logical_type = vt;
+          cv.phys_type = PhysType{.kind = PhysTypeKind::kSlice16};
+          cv.encoding = TileEncoding::kDict;
+          cv.data = dst_codes;
+          cv.null_bm = dst_bm;
+          cv.phys_rows = row_count;
+          cv.null_count = null_count;
+          cv.collation = col_coll;
+          cv.repr = ReprFacts{
+              .alignment = static_cast<uint32_t>(kTileAlignBytes),
+              .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+              .slice_zero_padded = true,
+          };
+          cv.meta.dict = TileDictMeta{
+              .values = dict_slices,
+              .dict_size = dict_size,
+              .code_bytes = 1,
+              .ordered = false,
+              .dict_id = NextTileDictId(),
+              .gen = 1,
+          };
+          cols.push_back(cv);
+          break;
+        }
         TileColumnWriter::Options wopts;
         wopts.collation = col_coll;
         ASSIGN_OR_RETURN(
@@ -2658,55 +2881,6 @@ Status DecodeTilePayloadImpl(std::string_view* src, TileArena& arena,
             slice = stored;
           }
           std::fill_n(dst, row_count, slice);
-        } else if (col_encoding == ColumnEncoding::kDictionary) {
-          uint16_t dict_size = 0;
-          RETURN_IF_FAIL(ReadPod(src, &dict_size));
-          if (dict_size == 0 || dict_size > kMaxDictEntries) {
-            return Corrupt("invalid dictionary size in DataChunk frame");
-          }
-          if (src->size() <
-              (static_cast<size_t>(dict_size) * sizeof(uint32_t)) + row_count) {
-            return Corrupt(
-                "truncated dictionary varchar column in DataChunk frame");
-          }
-          std::array<std::string_view, kMaxDictEntries> dict_sv{};
-          for (uint16_t i = 0; i < dict_size; ++i) {
-            RETURN_IF_FAIL(ReadLengthPrefixedSv(src, &dict_sv[i]));
-          }
-          if (src->size() < row_count) {
-            return Corrupt("truncated dictionary codes in DataChunk frame");
-          }
-          const auto* codes = reinterpret_cast<const uint8_t*>(src->data());
-          src->remove_prefix(row_count);
-          std::array<uint8_t, kMaxDictEntries> used{};
-          size_t expanded = 0;
-          for (uint32_t r = 0; r < row_count; ++r) {
-            if (is_null(r)) continue;
-            if (codes[r] >= dict_size) {
-              return Corrupt("out-of-range dictionary code in DataChunk frame");
-            }
-            used[codes[r]] = 1;
-            if (bounded) {
-              if (dict_sv[codes[r]].size() > remaining - expanded) {
-                return Status::kMemoryLimitExceeded;
-              }
-              expanded += dict_sv[codes[r]].size();
-            }
-          }
-          if (bounded && !consume(expanded)) {
-            return Status::kMemoryLimitExceeded;
-          }
-          std::array<StringSlice, kMaxDictEntries> dict_slices{};
-          for (uint16_t i = 0; i < dict_size; ++i) {
-            if (used[i] != 0) {
-              ASSIGN_OR_RETURN(StringSlice, stored,
-                               arena.StoreSlice(dict_sv[i]));
-              dict_slices[i] = stored;
-            }
-          }
-          for (uint32_t r = 0; r < row_count; ++r) {
-            dst[r] = is_null(r) ? StringSlice{} : dict_slices[codes[r]];
-          }
         } else if (col_encoding == ColumnEncoding::kRle) {
           uint32_t run_count = 0;
           RETURN_IF_FAIL(ReadPod(src, &run_count));

@@ -5921,5 +5921,252 @@ TEST(OocTilePrimitivesTest, ExternalSorterFilterTopKTileSemanticsAndFallbacks) {
   }
 }
 
+TEST(OocTilePrimitivesTest, ChunkCodecDirectDictRoundTripAndCaseInsensitive) {
+  constexpr uint32_t kRows = 64;
+  constexpr uint32_t kPhysRows = 70;
+  const std::array<std::string, 4> dict_strs = {
+      "unused_dictionary_payload_999",
+      "dict_entry_alpha_payload_0001",
+      "dict_entry_gamma_payload_0003",
+      "dict_entry_beta_payload_0002",
+  };
+  const size_t used_entry_bytes =
+      dict_strs[1].size() + dict_strs[2].size() + dict_strs[3].size();
+
+  for (uint8_t cb : {uint8_t{1}, uint8_t{2}, uint8_t{4}}) {
+    TileArena enc_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    auto slices = enc_arena.AllocTypedPadded<StringSlice>(4, false).Value();
+    for (uint32_t i = 0; i < 4; ++i) {
+      slices[i] = enc_arena.StoreSlice(dict_strs[i]).Value();
+    }
+    void* raw_codes = enc_arena.AllocPadded(kPhysRows * cb, false).Value();
+    uint64_t* bm = enc_arena.AllocNullBitmap(kPhysRows, true).Value();
+    auto* sel = enc_arena.AllocTypedPadded<uint32_t>(kRows, false).Value();
+    std::vector<Value> expected;
+    expected.reserve(kRows);
+    uint32_t expected_nulls = 0;
+    for (uint32_t r = 0; r < kPhysRows; ++r) {
+      const uint32_t code = (r < 6) ? 0U : (1U + ((r - 6) % 3));
+      if (cb == 1) {
+        static_cast<uint8_t*>(raw_codes)[r] = static_cast<uint8_t>(code);
+      } else if (cb == 2) {
+        static_cast<uint16_t*>(raw_codes)[r] = static_cast<uint16_t>(code);
+      } else {
+        static_cast<uint32_t*>(raw_codes)[r] = code;
+      }
+      if (r >= 6 && ((r - 6) % 9 == 0)) {
+        bm[r >> 6U] |= (uint64_t{1} << (r & 63U));
+      }
+    }
+    for (uint32_t i = 0; i < kRows; ++i) {
+      const uint32_t pr = 6 + i;
+      sel[i] = pr;
+      if (i % 9 == 0) {
+        expected.emplace_back();
+        ++expected_nulls;
+      } else {
+        expected.push_back(Value(std::string(dict_strs[1U + (i % 3)])));
+      }
+    }
+
+    TileColumnView cv;
+    cv.logical_type = ValueType::kVarChar;
+    cv.phys_type = PhysType{.kind = PhysTypeKind::kSlice16};
+    cv.encoding = TileEncoding::kDict;
+    cv.data = raw_codes;
+    cv.null_bm = bm;
+    cv.phys_rows = kPhysRows;
+    cv.null_count = expected_nulls;
+    cv.repr = ReprFacts{
+        .alignment = static_cast<uint32_t>(kTileAlignBytes),
+        .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+        .slice_zero_padded = true,
+    };
+    cv.meta.dict = TileDictMeta{
+        .values = slices,
+        .dict_size = 4,
+        .code_bytes = cb,
+        .ordered = false,
+        .dict_id = NextTileDictId(),
+        .gen = 1,
+    };
+    TileView src;
+    src.SetColumns(kPhysRows, {cv});
+    src.SetSelection(sel, kRows);
+
+    std::string encoded;
+    ASSERT_EQ(EncodeTile(src, &encoded), Status::kSuccess);
+    enc_arena.Reset();
+
+    // Limit matches base column overhead + unique used dictionary bytes (far
+    // below expanded kRows * ~29B); one byte less must fail closed.
+    const size_t base_bytes = (kRows * sizeof(RowPosition)) +
+                              sizeof(ColumnVector) + sizeof(ZoneMap) +
+                              (kRows * sizeof(Value));
+    TileArena dec_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView decoded;
+    ChunkDecodeOptions opts;
+    opts.populate_zone_maps = true;
+    opts.max_decoded_bytes = base_bytes + used_entry_bytes - 1;
+    std::string_view tight_wire(encoded);
+    EXPECT_EQ(DecodeTile(&tight_wire, dec_arena, &decoded, opts),
+              Status::kMemoryLimitExceeded);
+    opts.max_decoded_bytes = base_bytes + used_entry_bytes;
+    std::string_view wire(encoded);
+    ASSERT_EQ(DecodeTile(&wire, dec_arena, &decoded, opts), Status::kSuccess);
+    EXPECT_TRUE(wire.empty());
+    ASSERT_EQ(decoded.Size(), kRows);
+    ASSERT_EQ(decoded.ColumnCount(), 1U);
+    const TileColumnView& dcol = decoded.Col(0);
+    EXPECT_EQ(dcol.encoding, TileEncoding::kDict);
+    EXPECT_EQ(dcol.meta.dict.code_bytes, 1);
+    EXPECT_EQ(dcol.meta.dict.dict_size, 3U);
+    EXPECT_NE(dcol.meta.dict.dict_id, 0U);
+    EXPECT_TRUE(dcol.repr.slice_zero_padded);
+    EXPECT_EQ(dcol.null_count, expected_nulls);
+    const ZoneMap* zm = decoded.ZoneMapAt(0);
+    ASSERT_NE(zm, nullptr);
+    EXPECT_EQ(zm->NullCount(), expected_nulls);
+    EXPECT_EQ(zm->ValueCount(), kRows - expected_nulls);
+    ASSERT_TRUE(zm->Minimum().has_value());
+    ASSERT_TRUE(zm->Maximum().has_value());
+    EXPECT_EQ(zm->Minimum()->AsStringView(), "dict_entry_alpha_payload_0001");
+    EXPECT_EQ(zm->Maximum()->AsStringView(), "dict_entry_gamma_payload_0003");
+    for (uint32_t i = 0; i < kRows; ++i) {
+      EXPECT_EQ(decoded.ValueAt(0, i), expected[i]);
+    }
+  }
+
+  // und:ci VARCHAR stays lossless on the Value-fallback path.
+  {
+    TileArena enc_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    const std::array<std::string, 3> ci_vals = {"Alpha", "alpha", "Zebra"};
+    TileColumnWriter::Options wopts;
+    wopts.collation = Collation::kCaseInsensitive;
+    wopts.zero_null_bitmap = true;
+    ASSIGN_OR_ASSERT_FAIL(
+        TileColumnWriter, w,
+        TileColumnWriter::BeginFlat(enc_arena, ValueType::kVarChar,
+                                    PhysType{.kind = PhysTypeKind::kSlice16},
+                                    kRows, true, wopts));
+    auto* dst = w.DataAs<StringSlice>();
+    uint64_t* bm = w.NullBitmap();
+    uint32_t nulls = 0;
+    for (uint32_t r = 0; r < kRows; ++r) {
+      if (r % 8 == 0) {
+        bm[r >> 6U] |= (uint64_t{1} << (r & 63U));
+        dst[r] = StringSlice{};
+        ++nulls;
+      } else {
+        dst[r] = enc_arena.StoreSlice(ci_vals[r % 3]).Value();
+      }
+    }
+    TileView src;
+    src.SetColumns(kRows, {w.Commit(kRows, nulls)});
+
+    std::string encoded;
+    ASSERT_EQ(EncodeTile(src, &encoded), Status::kSuccess);
+    TileArena dec_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView decoded;
+    std::string_view wire(encoded);
+    ASSERT_EQ(DecodeTile(&wire, dec_arena, &decoded), Status::kSuccess);
+    ASSERT_EQ(decoded.ColumnCount(), 1U);
+    EXPECT_EQ(decoded.Col(0).collation, Collation::kCaseInsensitive);
+    for (uint32_t r = 0; r < kRows; ++r) {
+      if (r % 8 == 0) {
+        EXPECT_TRUE(decoded.IsNull(0, r));
+      } else {
+        EXPECT_EQ(decoded.ValueAt(0, r).AsStringView(), ci_vals[r % 3]);
+      }
+    }
+  }
+  // Crafted direct-encoded und:ci VARCHAR frame fails closed (no false
+  // all-NULL ZoneMap pruning).
+  {
+    std::string raw;
+    auto append_pod = [&](const auto& v) {
+      raw.append(reinterpret_cast<const char*>(&v), sizeof(v));
+    };
+    const uint32_t rc = 2;
+    const uint32_t cc = 1;
+    const uint8_t has_pos = 0;
+    const uint8_t vt = static_cast<uint8_t>(ValueType::kVarChar);
+    // kFlagHasNulls = 1U << 3 (0x08).
+    const uint8_t flags = static_cast<uint8_t>(
+        (static_cast<uint8_t>(Collation::kCaseInsensitive) << 5U) | 0x08U);
+    append_pod(rc);
+    append_pod(cc);
+    append_pod(has_pos);
+    append_pod(vt);
+    append_pod(flags);
+    raw.push_back(0x01);  // row 0 NULL, row 1 non-NULL
+    const uint32_t z = 0;
+    const std::string_view s = "Alpha";
+    const uint32_t sl = static_cast<uint32_t>(s.size());
+    append_pod(z);
+    append_pod(sl);
+    raw.append(s);
+
+    TileArena dec_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView decoded;
+    std::string_view wire(raw);
+    ChunkDecodeOptions opts;
+    opts.populate_zone_maps = true;
+    EXPECT_EQ(DecodeTile(&wire, dec_arena, &decoded, opts).GetCode(),
+              StatusCode::kCorrupt);
+  }
+
+  // Crafted kDictionary frame with dict_size > row_count must charge excess
+  // dict_slices + codes bytes above the precharged row_count * sizeof(Value).
+  {
+    std::string raw;
+    auto append_pod = [&](const auto& v) {
+      raw.append(reinterpret_cast<const char*>(&v), sizeof(v));
+    };
+    const uint32_t rc = 2;
+    const uint32_t cc = 1;
+    const uint8_t has_pos = 0;
+    const uint8_t vt = static_cast<uint8_t>(ValueType::kVarChar);
+    // ColumnEncoding::kDictionary = 2 -> kFlagEncodingBit1 (1U << 7 = 0x80).
+    const uint8_t flags = 0x80U;
+    const uint16_t dsz = 64;
+    append_pod(rc);
+    append_pod(cc);
+    append_pod(has_pos);
+    append_pod(vt);
+    append_pod(flags);
+    append_pod(dsz);
+    for (uint16_t i = 0; i < dsz; ++i) {
+      const uint32_t len = (i == 0) ? 16U : 0U;
+      append_pod(len);
+      if (len > 0) raw.append("0123456789abcdef", len);
+    }
+    raw.push_back(0);
+    raw.push_back(0);
+
+    const size_t base = (rc * sizeof(RowPosition)) + sizeof(ColumnVector) +
+                        sizeof(ZoneMap) + (rc * sizeof(Value));
+    const size_t meta_bytes = (dsz * sizeof(StringSlice)) + rc;
+    const size_t meta_excess = meta_bytes > (rc * sizeof(Value))
+                                   ? (meta_bytes - (rc * sizeof(Value)))
+                                   : 0;
+    ASSERT_GT(meta_excess, 0U);
+    constexpr size_t kUsedBytes = 16;
+
+    TileArena dec_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView decoded;
+    ChunkDecodeOptions opts;
+    opts.max_decoded_bytes = base + meta_excess + kUsedBytes - 1;
+    std::string_view tight(raw);
+    EXPECT_EQ(DecodeTile(&tight, dec_arena, &decoded, opts),
+              Status::kMemoryLimitExceeded);
+    opts.max_decoded_bytes = base + meta_excess + kUsedBytes;
+    std::string_view exact(raw);
+    ASSERT_EQ(DecodeTile(&exact, dec_arena, &decoded, opts), Status::kSuccess);
+    EXPECT_EQ(decoded.Col(0).encoding, TileEncoding::kDict);
+    EXPECT_EQ(decoded.Col(0).meta.dict.dict_size, dsz);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
