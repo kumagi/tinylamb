@@ -2236,6 +2236,105 @@ TEST(DifferentialTest, StructComparisonOrderingAndHashParity) {
   tally.Summarize("struct comparison/ordering/in/case/coalesce parity");
 }
 
+TEST(DifferentialTest, ArrayComparisonThreeValuedAndDistinctParity) {
+  const Schema schema("arrays", {Column("a1", ValueType::kArray),
+                                 Column("a2", ValueType::kArray)});
+  const Value a_1_null = Value::Array({Value(int64_t{1}), Value()}, "INT64");
+  const Value a_2_null = Value::Array({Value(int64_t{2}), Value()}, "INT64");
+  const Value a_1_2 =
+      Value::Array({Value(int64_t{1}), Value(int64_t{2})}, "INT64");
+  const Value a_1 = Value::Array({Value(int64_t{1})}, "INT64");
+  const Value a_1_2_3 = Value::Array(
+      {Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{3})}, "INT64");
+  const Value a_nan =
+      Value::Array({Value(std::numeric_limits<double>::quiet_NaN())}, "DOUBLE");
+  const Value a_d1 = Value::Array({Value(1.0)}, "DOUBLE");
+  const Value a_empty_i64 = Value::Array({}, "INT64");
+  const Value a_empty_str = Value::Array({}, "STRING");
+
+  auto eval_bin = [](BinaryOperation op, const Value& l, const Value& r) {
+    const StatusOr<Value> res = TryEvaluateBinary(op, l, r);
+    EXPECT_TRUE(res.HasValue()) << res.GetStatus();
+    return res.Value();
+  };
+
+  EXPECT_TRUE(eval_bin(BinaryOperation::kEquals, a_1_null, a_1_null).IsNull());
+  EXPECT_TRUE(
+      eval_bin(BinaryOperation::kNotEquals, a_1_null, a_1_null).IsNull());
+  EXPECT_EQ(eval_bin(BinaryOperation::kEquals, a_1_null, a_2_null),
+            Value(false));
+  EXPECT_EQ(eval_bin(BinaryOperation::kNotEquals, a_1_null, a_2_null),
+            Value(true));
+  EXPECT_EQ(eval_bin(BinaryOperation::kEquals, a_1_null, a_1), Value(false));
+  EXPECT_EQ(eval_bin(BinaryOperation::kNotEquals, a_1_null, a_1), Value(true));
+  EXPECT_EQ(eval_bin(BinaryOperation::kIsNotDistinctFrom, a_1_null, a_1_null),
+            Value(true));
+  EXPECT_EQ(eval_bin(BinaryOperation::kIsDistinctFrom, a_1_null, a_1_null),
+            Value(false));
+  EXPECT_EQ(eval_bin(BinaryOperation::kLessThan, a_1_null, a_2_null),
+            Value(true));
+  EXPECT_TRUE(eval_bin(BinaryOperation::kLessThan, a_1_null, a_1_2).IsNull());
+  EXPECT_EQ(eval_bin(BinaryOperation::kLessThan, a_1_2, a_1_2_3), Value(true));
+  EXPECT_EQ(eval_bin(BinaryOperation::kEquals, a_nan, a_nan), Value(false));
+  EXPECT_EQ(eval_bin(BinaryOperation::kNotEquals, a_nan, a_nan), Value(true));
+  EXPECT_EQ(eval_bin(BinaryOperation::kLessThanEquals, a_nan, a_d1),
+            Value(false));
+  EXPECT_EQ(eval_bin(BinaryOperation::kIsNotDistinctFrom, a_nan, a_nan),
+            Value(true));
+  EXPECT_EQ(eval_bin(BinaryOperation::kEquals, a_empty_i64, a_empty_str),
+            Value(false));
+  EXPECT_EQ(eval_bin(BinaryOperation::kNotEquals, a_empty_i64, a_empty_str),
+            Value(true));
+
+  const std::vector<Row> rows{
+      Row({a_1_null, a_1_null}), Row({a_1_null, a_2_null}),
+      Row({a_1_null, a_1_2}),    Row({a_1_null, a_1}),
+      Row({a_1_2, a_1_2_3}),     Row({a_nan, a_nan}),
+      Row({a_nan, a_d1}),        Row({a_empty_i64, a_empty_str}),
+      Row({Value(), a_1_null}),  Row({Value(), Value()}),
+  };
+  const std::vector<std::pair<std::string, Expression>> cases{
+      {"array/eq",
+       BinaryExpressionExp(ColumnValueExp("a1"), BinaryOperation::kEquals,
+                           ColumnValueExp("a2"))},
+      {"array/ne",
+       BinaryExpressionExp(ColumnValueExp("a1"), BinaryOperation::kNotEquals,
+                           ColumnValueExp("a2"))},
+      {"array/lt",
+       BinaryExpressionExp(ColumnValueExp("a1"), BinaryOperation::kLessThan,
+                           ColumnValueExp("a2"))},
+      {"array/le", BinaryExpressionExp(ColumnValueExp("a1"),
+                                       BinaryOperation::kLessThanEquals,
+                                       ColumnValueExp("a2"))},
+      {"array/gt",
+       BinaryExpressionExp(ColumnValueExp("a1"), BinaryOperation::kGreaterThan,
+                           ColumnValueExp("a2"))},
+      {"array/ge", BinaryExpressionExp(ColumnValueExp("a1"),
+                                       BinaryOperation::kGreaterThanEquals,
+                                       ColumnValueExp("a2"))},
+      {"array/is_not_distinct",
+       BinaryExpressionExp(ColumnValueExp("a1"),
+                           BinaryOperation::kIsNotDistinctFrom,
+                           ColumnValueExp("a2"))},
+  };
+  ExpressionRewriter rewriter(ExpressionRuleSet::Default());
+  rewriter.set_schema(&schema);
+  DifferentialTally tally;
+  for (const auto& [name, expr] : cases) {
+    const Expression rewritten = rewriter.Rewrite(expr);
+    const auto stage = CompileStageForDiff(expr, schema);
+    for (const Row& row : rows) {
+      const std::string input = DescribeRow(schema, row);
+      tally.Compare(name, input,
+                    {{"ast", EvaluateAst(expr, row, schema)},
+                     {"rewritten_ast", EvaluateAst(rewritten, row, schema)},
+                     {"stage", EvaluateStage(stage, schema, row)},
+                     {"relational", EvaluateDetailPath(expr, row, schema)}});
+    }
+  }
+  tally.Summarize("array 3vl/distinct comparison parity");
+}
+
 TEST(DifferentialTest, VectorCosineDistanceAndCastParity) {
   auto make_vec = [](std::initializer_list<float> elems) {
     std::string payload;

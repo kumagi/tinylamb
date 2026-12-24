@@ -529,6 +529,24 @@ StatusOr<Value> EvalDistinctBinary(BinaryOperation op, const Value& left,
     }
     return Value(equal == want_eq);
   }
+  if (left.type == ValueType::kArray && right.type == ValueType::kArray) {
+    const std::string& lt = left.ArrayElementSqlType();
+    const std::string& rt = right.ArrayElementSqlType();
+    const auto& la = left.ArrayElements();
+    const auto& ra = right.ArrayElements();
+    if (la.size() != ra.size() ||
+        (lt != rt && Value::Array({}, lt) != Value::Array({}, rt))) {
+      return Value(!want_eq);
+    }
+    bool equal = true;
+    for (size_t i = 0; equal && i < la.size(); ++i) {
+      ASSIGN_OR_RETURN(
+          Value, elem_eq,
+          TryEvaluateBinary(BinaryOperation::kIsNotDistinctFrom, la[i], ra[i]));
+      equal = !elem_eq.IsNull() && elem_eq.Truthy();
+    }
+    return Value(equal == want_eq);
+  }
   ASSIGN_OR_RETURN(Value, eq_val,
                    TryEvaluateBinary(BinaryOperation::kEquals, left, right));
   const bool equal = !eq_val.IsNull() && eq_val.Truthy();
@@ -1113,6 +1131,78 @@ StatusOr<Value> TryEvaluateBinary(BinaryOperation op, const Value& left,
       }
     }
     return EvalThreeWay(op, cmp);
+  }
+  if (folded_left->type == ValueType::kArray &&
+      folded_right->type == ValueType::kArray && IsComparison(op)) {
+    const std::string& lt = folded_left->ArrayElementSqlType();
+    const std::string& rt = folded_right->ArrayElementSqlType();
+    const bool same_elem_type =
+        lt == rt || Value::Array({}, lt) == Value::Array({}, rt);
+    const auto& la = folded_left->ArrayElements();
+    const auto& ra = folded_right->ArrayElements();
+    if (op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals) {
+      if (!same_elem_type || la.size() != ra.size()) {
+        return Value(op == BinaryOperation::kNotEquals);
+      }
+      bool saw_null = false;
+      for (size_t i = 0; i < la.size(); ++i) {
+        if (la[i].IsNull() || ra[i].IsNull()) {
+          saw_null = true;
+          continue;
+        }
+        ASSIGN_OR_RETURN(
+            Value, eq,
+            TryEvaluateBinary(BinaryOperation::kEquals, la[i], ra[i]));
+        if (eq.IsNull()) {
+          saw_null = true;
+        } else if (!eq.Truthy()) {
+          return Value(op == BinaryOperation::kNotEquals);
+        }
+      }
+      return saw_null ? Value() : Value(op == BinaryOperation::kEquals);
+    }
+    if (same_elem_type) {
+      int cmp = 0;
+      const size_t n = std::min(la.size(), ra.size());
+      for (size_t i = 0; i < n; ++i) {
+        if (la[i].IsNull() || ra[i].IsNull()) {
+          return Value();
+        }
+        ASSIGN_OR_RETURN(
+            Value, lt_v,
+            TryEvaluateBinary(BinaryOperation::kLessThan, la[i], ra[i]));
+        if (lt_v.IsNull()) {
+          return Value();
+        }
+        if (lt_v.Truthy()) {
+          cmp = -1;
+          break;
+        }
+        ASSIGN_OR_RETURN(
+            Value, gt_v,
+            TryEvaluateBinary(BinaryOperation::kGreaterThan, la[i], ra[i]));
+        if (gt_v.IsNull()) {
+          return Value();
+        }
+        if (gt_v.Truthy()) {
+          cmp = 1;
+          break;
+        }
+        ASSIGN_OR_RETURN(
+            Value, eq_v,
+            TryEvaluateBinary(BinaryOperation::kEquals, la[i], ra[i]));
+        if (eq_v.IsNull()) {
+          return Value();
+        }
+        if (!eq_v.Truthy()) {
+          return Value(false);
+        }
+      }
+      if (cmp == 0) {
+        cmp = la.size() < ra.size() ? -1 : (la.size() > ra.size() ? 1 : 0);
+      }
+      return EvalThreeWay(op, cmp);
+    }
   }
   switch (op) {
     case BinaryOperation::kEquals:
