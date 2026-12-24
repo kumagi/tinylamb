@@ -4315,16 +4315,18 @@ struct OocGroupAggSink::CompactState {
   }
 
   [[nodiscard]] static int CompareWideNumeric(
-      relational_detail::WideNumericSum a,
-      relational_detail::WideNumericSum b) noexcept {
+      const relational_detail::WideNumericSum& orig_a,
+      const relational_detail::WideNumericSum& orig_b) noexcept {
+    relational_detail::WideNumericSum a = orig_a;
+    relational_detail::WideNumericSum b = orig_b;
     if (a.IsZero()) a.neg = false;
     if (b.IsZero()) b.neg = false;
     if (a.neg != b.neg) return a.neg ? -1 : 1;
     const uint8_t target = std::max(a.scale, b.scale);
     if (!a.MulPow10(static_cast<uint8_t>(target - a.scale)) ||
         !b.MulPow10(static_cast<uint8_t>(target - b.scale))) {
-      const double da = a.ToDouble();
-      const double db = b.ToDouble();
+      const double da = orig_a.ToDouble();
+      const double db = orig_b.ToDouble();
       if (da == db) return 0;
       return da < db ? -1 : 1;
     }
@@ -8105,7 +8107,6 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   reduce_stage_jit_.reset();
   reduce_stage_pending_ = false;
   reduce_stage_bindings_.clear();
-  reduce_stage_has_filter_ = false;
   reduce_stage_attempted_ = false;
   reduce_stage_lookup_done_ = false;
   reduce_window_hints_.fill(K5bWindowHint{});
@@ -8890,11 +8891,8 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(PipelineContext* ctx,
   };
   const auto binding_span =
       std::span<const StageAggBinding>(bindings.data(), width);
-  const bool has_filter = false;
-  if (reduce_stage_has_filter_ != has_filter ||
-      !std::ranges::equal(reduce_stage_bindings_, binding_span)) {
+  if (!std::ranges::equal(reduce_stage_bindings_, binding_span)) {
     reduce_stage_bindings_.assign(binding_span.begin(), binding_span.end());
-    reduce_stage_has_filter_ = has_filter;
     reduce_stage_jit_.reset();
     reduce_stage_pending_ = false;
     reduce_stage_lookup_done_ = false;
@@ -12406,7 +12404,6 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
         handled_mask[a] = 1;
         ++handled_count;
       }
-      continue;
     }
     if (tile_used_cond) {
       ++cond_agg_batches_;

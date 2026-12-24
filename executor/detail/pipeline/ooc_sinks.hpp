@@ -690,7 +690,6 @@ class OocGroupAggSink final : public PipelineSink {
   bool group_agg_jit_lookup_done_{false};
   std::optional<JitInt64Kernels> reduce_stage_jit_;
   std::vector<StageAggBinding> reduce_stage_bindings_;
-  bool reduce_stage_has_filter_{false};
   std::shared_ptr<std::atomic<size_t>> reduce_stage_rows_;
   bool reduce_stage_attempted_{false};
   bool reduce_stage_lookup_done_{false};
