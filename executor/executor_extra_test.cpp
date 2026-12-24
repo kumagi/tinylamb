@@ -2462,6 +2462,34 @@ std::shared_ptr<LSTableStore> CloneLSTableStore(const LSTableStore& src) {
   copy->page_ids = src.page_ids;
   copy->column_offsets = src.column_offsets;
   copy->blocks = src.blocks;
+  copy->dictionaries = src.dictionaries;
+  copy->integer_columns = src.integer_columns;
+  copy->integer_columns_view.resize(copy->integer_columns.size());
+  for (size_t c = 0; c < copy->integer_columns.size(); ++c) {
+    copy->integer_columns_view[c] = copy->integer_columns[c];
+  }
+  copy->layout_owner = src.layout_owner;
+  copy->column_owners = src.column_owners;
+  copy->loaded_columns = src.loaded_columns;
+  copy->backing_mmap = src.backing_mmap;
+  copy->memory_charge = src.memory_charge;
+  copy->owned_column_stats = src.owned_column_stats;
+  copy->serialized_column_stats = src.serialized_column_stats;
+  for (auto& blk : copy->blocks) {
+    for (size_t c = 0; c < blk.columns.size() && c < src.integer_columns.size();
+         ++c) {
+      const auto& old_col = src.integer_columns[c];
+      const auto& old_span = blk.columns[c].int_cells;
+      if (old_span.empty() || old_col.empty()) continue;
+      const int64_t* base = old_col.data();
+      const int64_t* end = base + old_col.size();
+      if (old_span.data() >= base && old_span.data() + old_span.size() <= end) {
+        const auto off = static_cast<size_t>(old_span.data() - base);
+        blk.columns[c].int_cells = std::span<const int64_t>(
+            copy->integer_columns[c].data() + off, old_span.size());
+      }
+    }
+  }
   return copy;
 }
 
@@ -2846,7 +2874,8 @@ TEST(PaxCodecExecWireTest, C5AllVisibleSummaryPrunesNonNullBlockOnly) {
       // Sentinel distinguishes block-level C5 pruning (0 rows) from safe
       // fallthrough to row-level evaluation (row with value 5 survives).
       sentinel_cells[0] = 5;
-      cb.int_cells = sentinel_cells;
+      mut->integer_columns.push_back(std::move(sentinel_cells));
+      cb.int_cells = mut->integer_columns.back();
     } else {
       cb.int_cells = {};
       cb.for_bytes = {};
@@ -2914,7 +2943,8 @@ TEST(PaxCodecExecWireTest, C5AllVisibleSummaryPrunesNonNullBlockOnly) {
     LSTableColumnBlock& cb = mut->blocks[0].columns[1];
     std::vector<int64_t> sentinel_cells = pax_vals;
     sentinel_cells[0] = 150;
-    cb.int_cells = sentinel_cells;
+    mut->integer_columns.push_back(std::move(sentinel_cells));
+    cb.int_cells = mut->integer_columns.back();
     cb.has_min_max = false;
     cb.has_null = has_null;
     if (has_null) {
