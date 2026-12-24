@@ -11098,8 +11098,10 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   // flushed via apply_aggregates before each cold row to preserve exact SQL
   // error order and avoid duplicate/missing rows.
   if (bypass_preagg_now) {
-    if (compact_->dense_active ||
-        compact_->Size() > CompactState::kSkewHotKeyMaxGroups) {
+    // Keep the retained hash table resident across bypass windows so hits on
+    // already-cached keys avoid spilling and the next re-probe measures hit
+    // rate against a populated table (MA-6). Only dense arrays flush here.
+    if (compact_->dense_active) {
       RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
       restore_latched_types();
     }
@@ -12107,13 +12109,18 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     RETURN_IF_FAIL(apply_aggregates(agg_batch_start, active_rows));
   }
   if (partition_.Partitioned() && partitioner_ != nullptr && ng > 0 &&
-      multiplicities.empty() &&
+      multiplicities.empty() && !compact_->Empty() &&
       tile_probed >= CompactState::kPreAggBypassMinProbeRows &&
       tile_misses * 8 > tile_probed * 7) {
-    RETURN_IF_FAIL(FlushCompactInto(partitioner_.get()));
-    restore_latched_types();
-    compact_->preagg_bypass_tiles_left =
-        CompactState::kPreAggBypassSampleInterval;
+    const size_t min_retained =
+        budget_bytes_ > 0
+            ? std::max<size_t>(
+                  1, (budget_bytes_ / std::max<size_t>(1, group_cost)) / 2)
+            : CompactState::kPreAggBypassMinProbeRows;
+    if (compact_->Size() >= min_retained) {
+      compact_->preagg_bypass_tiles_left =
+          CompactState::kPreAggBypassSampleInterval;
+    }
   }
   if (ng == 1) {
     int64_fast_key_rows_ += active_rows;
