@@ -61,6 +61,7 @@
 #include "plan/product_plan.hpp"
 #include "plan/query_data.hpp"
 #include "plan/relation_rename_plan.hpp"
+#include "plan/search/order_fsm.hpp"
 #include "projection_plan.hpp"
 #include "recursive_cte_plan.hpp"
 #include "sample_plan.hpp"
@@ -1197,10 +1198,6 @@ double RangeClusteringPenalty(const TS& st, slot_t s) {
   const double corr =
       s < st.Columns() ? st.Column(s).ClusteringStrength() : 1.0;
   return 1.0 + (kIndexRangeClusteringPenalty * (1.0 - corr));
-}
-bool DeliversProbeOrder(const Plan& p, const Cols& cols) {
-  return !cols.empty() &&
-         p->IsOrderedBy(ToColumnExprs(cols), Bools(cols.size(), true));
 }
 
 const IndexStats* FindIndexStats(const TS& st, const Index& idx) {
@@ -5665,18 +5662,512 @@ std::vector<Collation> CollationsOfExprs(const Exprs& exprs, const Schema& sc) {
   return out;
 }
 
+c::GroupId ResolveChildGroup(const Memo& memo, const BP& ch, const LE& le,
+                             size_t idx) noexcept {
+  if (ch.group < memo.GroupCount()) {
+    return memo.FindGroup(ch.group);
+  }
+  if (idx < le.children.size() && le.children[idx] < memo.GroupCount()) {
+    return memo.FindGroup(le.children[idx]);
+  }
+  return c::kInvalidGroup;
+}
+
+Collation CanonicalOrderCollation(Collation coll) noexcept {
+  return coll == Collation::kNone ? Collation::kBinary : coll;
+}
+
+bool HasOrderDfsaFacts(const c::LogicalProperties& lp) noexcept {
+  return !lp.constant_column_ids.Empty() ||
+         !lp.typed_equivalence_classes.empty() ||
+         !lp.functional_dependencies.empty() || !lp.not_null_column_ids.Empty();
+}
+
+std::optional<plan_ir::ColumnId> ResolveOrderColId(
+    const Memo& memo, const c::Group& grp, const CN& col,
+    std::string_view schema_hint,
+    std::optional<std::string_view> rel_hint = std::nullopt) {
+  if (rel_hint.has_value() &&
+      (col.schema.empty() || col.schema == schema_hint)) {
+    if (const auto cid = memo.ResolveColumnId(
+            CN(std::string(*rel_hint), col.name), &grp.relations)) {
+      return cid;
+    }
+  }
+  if (const auto cid = memo.ResolveColumnId(col, &grp.relations)) {
+    return cid;
+  }
+  if (col.schema.empty() && !schema_hint.empty()) {
+    if (const auto cid = memo.ResolveColumnId(
+            CN(std::string(schema_hint), col.name), &grp.relations)) {
+      return cid;
+    }
+  }
+  if (col.schema.empty() && grp.relations.size() == 1) {
+    return memo.ResolveColumnId(CN(grp.relations.front(), col.name),
+                                &grp.relations);
+  }
+  return std::nullopt;
+}
+
+bool ExtractProvidedOrderAtoms(
+    const Memo& memo, const c::Group& grp, const PlanBase& plan,
+    std::vector<c::OrderAtom>* out,
+    std::optional<std::string_view> rel_hint = std::nullopt) {
+  const std::string_view sc_name = plan.GetSchema().Name();
+  auto push_expr_atom = [&](const Expr& expr, bool asc, std::optional<bool> nf,
+                            Collation coll) -> bool {
+    const ExpressionBase* u = coll != Collation::kNone
+                                  ? plan_detail::UnwrapCollateKey(expr)
+                                  : expr.get();
+    if (!u || u->Type() != TT::kColumnValue) {
+      return false;
+    }
+    const auto cid = ResolveOrderColId(
+        memo, grp, u->AsColumnValue().GetColumnName(), sc_name, rel_hint);
+    if (!cid.has_value()) {
+      return false;
+    }
+    out->push_back(c::OrderAtom{*cid, asc, nf.value_or(asc),
+                                CanonicalOrderCollation(coll)});
+    return true;
+  };
+  auto extract_sort_keys = [&](const std::vector<SortKey>& keys) {
+    for (const SortKey& k : keys) {
+      if (!push_expr_atom(k.expression, k.ascending, k.nulls_first,
+                          k.collation)) {
+        break;
+      }
+    }
+    return !out->empty();
+  };
+  switch (plan.NodeKind()) {
+    case PlanKind::kSort:
+      return extract_sort_keys(static_cast<const SortPlan&>(plan).Keys());
+    case PlanKind::kIncrementalSort: {
+      const auto& is = static_cast<const IncrementalSortPlan&>(plan);
+      if (!extract_sort_keys(is.PrefixKeys())) {
+        return false;
+      }
+      if (out->size() == is.PrefixKeys().size()) {
+        extract_sort_keys(is.SuffixKeys());
+      }
+      return true;
+    }
+    case PlanKind::kTopN: {
+      const auto& tn = static_cast<const TopNPlan&>(plan);
+      for (const TopNKey& k : tn.Keys()) {
+        if (!push_expr_atom(k.expression, k.ascending, k.nulls_first,
+                            k.collation)) {
+          break;
+        }
+      }
+      return !out->empty();
+    }
+    case PlanKind::kSetOperation:
+      return extract_sort_keys(
+          static_cast<const SetOperationPlan&>(plan).OrderKeys());
+    case PlanKind::kAggregation: {
+      const auto& agg = static_cast<const AggregationPlan&>(plan);
+      if (agg.Strategy() != AggregationStrategy::kStream) {
+        return false;
+      }
+      const auto& gks = agg.GroupKeys();
+      for (size_t i = 0; i < gks.size(); ++i) {
+        if (!push_expr_atom(gks[i].expression, true, true,
+                            agg.OrderCollationAt(i))) {
+          break;
+        }
+      }
+      return !out->empty();
+    }
+    case PlanKind::kMergeJoin: {
+      const auto& mj = static_cast<const MergeJoinPlan&>(plan);
+      if (IsRightOuterJoinKind(mj.Kind()) || IsFullOuterJoinKind(mj.Kind()) ||
+          !mj.Left()) {
+        return false;
+      }
+      std::vector<c::OrderAtom> left_ord;
+      if (!ExtractProvidedOrderAtoms(memo, grp, *mj.Left(), &left_ord)) {
+        return false;
+      }
+      const auto& lkeys = mj.LeftKeys();
+      const std::string_view lsc_name = mj.Left()->GetSchema().Name();
+      const size_t n = std::min(left_ord.size(), lkeys.size());
+      for (size_t i = 0; i < n; ++i) {
+        const auto lcid = ResolveOrderColId(memo, grp, lkeys[i], lsc_name);
+        if (!lcid.has_value() || left_ord[i].column != *lcid ||
+            left_ord[i].ascending != mj.IsKeyAscending(i)) {
+          break;
+        }
+        out->push_back(left_ord[i]);
+      }
+      return !out->empty();
+    }
+    case PlanKind::kBandJoin: {
+      const auto& bj = static_cast<const BandJoinPlan&>(plan);
+      if (bj.IsIeJoin() || IsLeftOuterJoinKind(bj.Kind()) ||
+          IsRightOuterJoinKind(bj.Kind()) || IsFullOuterJoinKind(bj.Kind()) ||
+          bj.Kind() == JK::kSingle || bj.LeftKeys().empty() || !bj.Left()) {
+        return false;
+      }
+      std::vector<c::OrderAtom> left_ord;
+      if (!ExtractProvidedOrderAtoms(memo, grp, *bj.Left(), &left_ord) ||
+          left_ord.empty()) {
+        return false;
+      }
+      const auto lcid = ResolveOrderColId(memo, grp, bj.LeftKeys().front(),
+                                          bj.Left()->GetSchema().Name());
+      if (!lcid.has_value() || left_ord[0].column != *lcid ||
+          !left_ord[0].ascending) {
+        return false;
+      }
+      out->push_back(left_ord[0]);
+      return true;
+    }
+    case PlanKind::kProduct: {
+      const auto& prod = static_cast<const ProductPlan&>(plan);
+      return prod.PreservesLeftOrder() && prod.Left() &&
+             ExtractProvidedOrderAtoms(memo, grp, *prod.Left(), out);
+    }
+    case PlanKind::kFullScan: {
+      const auto& fs = static_cast<const FullScanPlan&>(plan);
+      if (!fs.ReportsClusteredOrder()) {
+        return false;
+      }
+      const slot_t col_slot = fs.ClusteredColumn();
+      const Schema& tsc = fs.ScanSource()->GetSchema();
+      if (col_slot >= tsc.ColumnCount()) {
+        return false;
+      }
+      const Column& col = tsc.GetColumn(col_slot);
+      const auto cid =
+          ResolveOrderColId(memo, grp, col.Name(), tsc.Name(), rel_hint);
+      if (!cid.has_value()) {
+        return false;
+      }
+      const Collation coll = col.GetCollation() == kCiByte
+                                 ? Collation::kCaseInsensitive
+                                 : Collation::kBinary;
+      out->push_back(c::OrderAtom{*cid, true, true, coll});
+      return true;
+    }
+    case PlanKind::kIndexScan:
+    case PlanKind::kIndexOnlyScan: {
+      const Table* tbl = plan.ScanSource();
+      if (tbl == nullptr) {
+        return false;
+      }
+      const Index& idx =
+          plan.NodeKind() == PlanKind::kIndexScan
+              ? static_cast<const IndexScanPlan&>(plan).GetIndex()
+              : static_cast<const IndexOnlyScanPlan&>(plan).GetIndex();
+      const bool asc =
+          plan.NodeKind() == PlanKind::kIndexScan
+              ? static_cast<const IndexScanPlan&>(plan).IsAscending()
+              : static_cast<const IndexOnlyScanPlan&>(plan).IsAscending();
+      const Schema& tsc = tbl->GetSchema();
+      Exprs pexprs;
+      Bools pasc;
+      OptBools pnf;
+      for (size_t i = 0; i < idx.sc_.key_.size(); ++i) {
+        const slot_t slot = idx.sc_.key_[i];
+        if (slot >= tsc.ColumnCount()) {
+          break;
+        }
+        const Column& kcol = tsc.GetColumn(slot);
+        pexprs.push_back(ColumnValueExp(kcol.Name()));
+        pasc.push_back(asc);
+        pnf.push_back(asc);
+        if (!plan.IsOrderedBy(pexprs, pasc, pnf)) {
+          break;
+        }
+        const auto cid =
+            ResolveOrderColId(memo, grp, kcol.Name(), tsc.Name(), rel_hint);
+        if (!cid.has_value()) {
+          break;
+        }
+        const Collation kcoll =
+            (idx.sc_.KeyCollation(i) == Collation::kCaseInsensitive ||
+             kcol.GetCollation() == kCiByte)
+                ? Collation::kCaseInsensitive
+                : Collation::kBinary;
+        out->push_back(c::OrderAtom{*cid, asc, asc, kcoll});
+      }
+      return !out->empty();
+    }
+    case PlanKind::kSkipScanDistinct: {
+      const auto& ss = static_cast<const SkipScanDistinctPlan&>(plan);
+      if (!ss.IsAscending() || ss.SelectItems().empty() ||
+          !IsCol(ss.SelectItems()[0].expression)) {
+        return false;
+      }
+      const Expr& key_expr = ss.SelectItems()[0].expression;
+      if (!ss.IsOrderedBy({key_expr}, {true}, {true})) {
+        return false;
+      }
+      const Collation expr_coll =
+          CollationOfExpression(key_expr, ss.GetSchema());
+      const Collation idx_coll = ss.GetIndex().sc_.key_.empty()
+                                     ? Collation::kNone
+                                     : ss.GetIndex().sc_.KeyCollation(0);
+      const Collation coll = (expr_coll == Collation::kCaseInsensitive ||
+                              idx_coll == Collation::kCaseInsensitive)
+                                 ? Collation::kCaseInsensitive
+                                 : Collation::kBinary;
+      return push_expr_atom(key_expr, true, true, coll);
+    }
+    case PlanKind::kSelection: {
+      const auto& s = static_cast<const SelectionPlan&>(plan);
+      return s.Src() &&
+             ExtractProvidedOrderAtoms(memo, grp, *s.Src(), out, rel_hint);
+    }
+    case PlanKind::kLimit: {
+      const auto& l = static_cast<const LimitPlan&>(plan);
+      return l.Src() &&
+             ExtractProvidedOrderAtoms(memo, grp, *l.Src(), out, rel_hint);
+    }
+    case PlanKind::kSortDistinct: {
+      const auto& sd = static_cast<const SortDistinctPlan&>(plan);
+      return sd.Child() &&
+             ExtractProvidedOrderAtoms(memo, grp, *sd.Child(), out, rel_hint);
+    }
+    case PlanKind::kSample: {
+      const auto& sp = static_cast<const SamplePlan&>(plan);
+      return sp.Spec().method != TableSampleMethod::kReservoir &&
+             sp.Spec().method != TableSampleMethod::kSystem && sp.Child() &&
+             ExtractProvidedOrderAtoms(memo, grp, *sp.Child(), out, rel_hint);
+    }
+    case PlanKind::kWindow: {
+      const auto& w = static_cast<const WindowPlan&>(plan);
+      return !w.SpillCapable() && w.GetSource() &&
+             ExtractProvidedOrderAtoms(memo, grp, *w.GetSource(), out,
+                                       rel_hint);
+    }
+    case PlanKind::kRelationRename: {
+      const auto& rr = static_cast<const RelationRenamePlan&>(plan);
+      return !rr.IsSharedCte() && rr.GetSource() &&
+             ExtractProvidedOrderAtoms(memo, grp, *rr.GetSource(), out,
+                                       rr.RelationName());
+    }
+    case PlanKind::kProjection: {
+      const auto& pr = static_cast<const ProjectionPlan&>(plan);
+      if (!pr.GetSource()) {
+        return false;
+      }
+      std::vector<c::OrderAtom> child_ord;
+      if (!ExtractProvidedOrderAtoms(memo, grp, *pr.GetSource(), &child_ord,
+                                     rel_hint)) {
+        return false;
+      }
+      const auto& cols = pr.Columns();
+      const Schema& psc = pr.GetSchema();
+      const std::string_view src_sc = pr.GetSource()->GetSchema().Name();
+      for (const c::OrderAtom& ck : child_ord) {
+        bool mapped = false;
+        for (size_t i = 0; i < cols.size(); ++i) {
+          if (!IsCol(cols[i].expression)) {
+            continue;
+          }
+          const auto src_id = ResolveOrderColId(
+              memo, grp, AsCol(cols[i].expression), src_sc, rel_hint);
+          if (!src_id.has_value() || *src_id != ck.column) {
+            continue;
+          }
+          const CN out_col = i < psc.ColumnCount() ? psc.GetColumn(i).Name()
+                                                   : CN("", cols[i].name);
+          if (const auto out_id =
+                  ResolveOrderColId(memo, grp, out_col, psc.Name(), rel_hint)) {
+            out->push_back(c::OrderAtom{*out_id, ck.ascending, ck.nulls_first,
+                                        ck.collation});
+            mapped = true;
+            break;
+          }
+        }
+        if (!mapped) {
+          break;
+        }
+      }
+      return !out->empty();
+    }
+    default:
+      return false;
+  }
+}
+
+c::OrderDfsa::GroupContext BuildOrderDfsaGroupContext(const Memo& memo,
+                                                      const c::Group& grp,
+                                                      const Schema& plan_sc) {
+  c::OrderDfsa::GroupContext gctx;
+  const c::LogicalProperties& lp = grp.logical_properties;
+  gctx.not_null = lp.not_null_column_ids;
+  lp.constant_column_ids.ForEachBit([&](size_t bit) {
+    gctx.AddConstant(plan_ir::ColumnId{static_cast<uint32_t>(bit)},
+                     Collation::kBinary);
+  });
+  for (const c::TypedEquivalenceClass& tec : lp.typed_equivalence_classes) {
+    if (tec.column_ids.size() < 2) {
+      continue;
+    }
+    const Collation tc = static_cast<Collation>(tec.collation);
+    for (size_t i = 1; i < tec.column_ids.size(); ++i) {
+      gctx.AddEquivalence(tec.column_ids[0], tec.column_ids[i], tc);
+    }
+  }
+  const auto& tschemas = memo.GetTableSchemas();
+  auto col_is_ci_or_unknown = [&](const std::string& name) {
+    const auto dot = name.find('.');
+    const Column* col = nullptr;
+    if (dot != std::string::npos) {
+      const std::string rel = name.substr(0, dot);
+      const std::string cname = name.substr(dot + 1);
+      if (const auto it = tschemas.find(rel); it != tschemas.end()) {
+        if (const int off = it->second.Offset(CN("", cname)); off >= 0) {
+          col = &it->second.GetColumn(ToSz(off));
+        }
+      }
+      if (col == nullptr) {
+        if (const int off = plan_sc.Offset(CN(rel, cname)); off >= 0) {
+          col = &plan_sc.GetColumn(ToSz(off));
+        }
+      }
+    } else {
+      for (const std::string& r : grp.relations) {
+        if (const auto it = tschemas.find(r); it != tschemas.end()) {
+          if (const int off = it->second.Offset(CN("", name)); off >= 0) {
+            col = &it->second.GetColumn(ToSz(off));
+            break;
+          }
+        }
+      }
+      if (col == nullptr) {
+        if (const int off = plan_sc.Offset(CN("", name)); off >= 0) {
+          col = &plan_sc.GetColumn(ToSz(off));
+        }
+      }
+    }
+    return col == nullptr || col->GetCollation() == kCiByte;
+  };
+  for (const c::FunctionalDependency& fd : lp.functional_dependencies) {
+    if (fd.determinant_ids.empty() || fd.dependent_ids.empty() ||
+        fd.determinant_ids.size() != fd.determinant.size() ||
+        fd.dependent_ids.size() != fd.dependent.size()) {
+      continue;
+    }
+    Collation fc = Collation::kBinary;
+    for (const std::string& d : fd.determinant) {
+      if (col_is_ci_or_unknown(d)) {
+        fc = Collation::kCaseInsensitive;
+        break;
+      }
+    }
+    if (fc == Collation::kBinary) {
+      for (const std::string& d : fd.dependent) {
+        if (col_is_ci_or_unknown(d)) {
+          fc = Collation::kCaseInsensitive;
+          break;
+        }
+      }
+    }
+    gctx.AddFunctionalDep(c::ColumnFunctionalDep{
+        .determinant = fd.determinant_ids,
+        .dependent = fd.dependent_ids,
+        .collation = fc,
+    });
+  }
+  return gctx;
+}
+
+bool OrderSatisfiedWithDfsa(const Memo* memo, GroupId child_gid,
+                            const Plan& plan, const Exprs& exprs,
+                            const Bools& asc, const OptBools& nf,
+                            const std::vector<Collation>* colls) {
+  if (!plan) {
+    return false;
+  }
+  if (plan->NodeKind() == PlanKind::kEmpty || exprs.empty()) {
+    return true;
+  }
+  if (SatisfiesExprsCollation(plan, exprs, colls) &&
+      plan->IsOrderedBy(exprs, asc, nf)) {
+    return true;
+  }
+  if (memo == nullptr || child_gid >= memo->GroupCount()) {
+    return false;
+  }
+  const c::Group& grp = memo->Get(memo->FindGroup(child_gid));
+  if (!HasOrderDfsaFacts(grp.logical_properties)) {
+    return false;
+  }
+  const Schema& sc = plan->GetSchema();
+  std::vector<c::OrderAtom> req_atoms;
+  req_atoms.reserve(exprs.size());
+  for (size_t i = 0; i < exprs.size(); ++i) {
+    const Collation coll = (colls != nullptr && i < colls->size())
+                               ? (*colls)[i]
+                               : CollationOfExpression(exprs[i], sc);
+    const ExpressionBase* u = coll != Collation::kNone
+                                  ? plan_detail::UnwrapCollateKey(exprs[i])
+                                  : exprs[i].get();
+    if (!u || u->Type() != TT::kColumnValue) {
+      return false;
+    }
+    const auto cid = ResolveOrderColId(
+        *memo, grp, u->AsColumnValue().GetColumnName(), sc.Name());
+    if (!cid.has_value()) {
+      return false;
+    }
+    const bool asc_i = i < asc.size() ? asc[i] : true;
+    const bool nf_i = (i < nf.size() && nf[i].has_value()) ? *nf[i] : asc_i;
+    req_atoms.push_back(
+        c::OrderAtom{*cid, asc_i, nf_i, CanonicalOrderCollation(coll)});
+  }
+  std::vector<c::OrderAtom> prov_atoms;
+  (void)ExtractProvidedOrderAtoms(*memo, grp, *plan, &prov_atoms);
+  c::OrderDfsa dfsa;
+  c::OrderDfsa::GroupContext gctx = BuildOrderDfsaGroupContext(*memo, grp, sc);
+  const uint32_t prov_state = dfsa.Intern(prov_atoms);
+  const uint32_t req_state = dfsa.Intern(req_atoms);
+  if (prov_state == c::OrderDfsa::kOverflowState ||
+      req_state == c::OrderDfsa::kOverflowState) {
+    return false;
+  }
+  return dfsa.Satisfies(gctx, prov_state, req_state);
+}
+
+bool DeliversProbeOrder(const Memo* memo, GroupId left_gid, const Plan& p,
+                        const Cols& cols,
+                        const std::vector<Collation>* colls = nullptr) {
+  if (!p || cols.empty()) {
+    return false;
+  }
+  const Exprs exprs = ToColumnExprs(cols);
+  const Bools asc(cols.size(), true);
+  if (colls == nullptr) {
+    if (p->IsOrderedBy(exprs, asc)) {
+      return true;
+    }
+    const std::vector<Collation> eff_colls =
+        CollationsOfExprs(exprs, p->GetSchema());
+    return OrderSatisfiedWithDfsa(memo, left_gid, p, exprs, asc, {},
+                                  &eff_colls);
+  }
+  return OrderSatisfiedWithDfsa(memo, left_gid, p, exprs, asc, {}, colls);
+}
+
 bool EnsureOrderedInput(
     Plan* plan, double rows, const Exprs& ord,
     const std::vector<Collation>* colls, const RC& ctx, double* cost,
     double unknown_rows_floor = 0.0, const Bools* asc = nullptr,
     const std::vector<std::optional<bool>>* nulls_first = nullptr,
-    cost_model::PlanCost* sort_bd = nullptr) {
+    cost_model::PlanCost* sort_bd = nullptr, const Memo* memo = nullptr,
+    GroupId child_gid = c::kInvalidGroup) {
   const Bools eff_asc = asc != nullptr ? *asc : Bools(ord.size(), true);
   const std::vector<std::optional<bool>> eff_nf =
       nulls_first != nullptr ? *nulls_first
                              : std::vector<std::optional<bool>>{};
-  if (SatisfiesExprsCollation(*plan, ord, colls) &&
-      (*plan)->IsOrderedBy(ord, eff_asc, eff_nf)) {
+  if (OrderSatisfiedWithDfsa(memo, child_gid, *plan, ord, eff_asc, eff_nf,
+                             colls)) {
     return true;
   }
   std::vector<SortKey> keys;
@@ -6324,7 +6815,7 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
                       const EquiSplit& eq, const Exprs& lpushed,
                       const Exprs& rpushed, double equi_est,
                       std::optional<size_t> equi_rows, const RC& ctx, Alts* out,
-                      JK kind = JK::kInner) {
+                      JK kind = JK::kInner, GroupId lgrp = c::kInvalidGroup) {
   if (kind != JK::kInner && kind != JK::kLeftOuter && kind != JK::kSemi &&
       kind != JK::kAnti) {
     return;
@@ -6469,7 +6960,22 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
     Plan lp = (kind != JK::kInner || lres.empty())
                   ? Plan(std::move(join))
                   : WrapSel(std::move(join), CombineConjuncts(lres));
-    const double pfac = DeliversProbeOrder(left.plan, probe->left_columns)
+    const GroupId eff_lgrp =
+        lgrp < memo.GroupCount()
+            ? memo.FindGroup(lgrp)
+            : (left.group < memo.GroupCount() ? memo.FindGroup(left.group)
+                                              : c::kInvalidGroup);
+    std::vector<Collation> probe_colls;
+    probe_colls.reserve(plen);
+    for (size_t k = 0; k < plen; ++k) {
+      const Column* rc = FindCol(phys, probe->right_columns[k]);
+      const bool ci = idx.sc_.KeyCollation(k) == Collation::kCaseInsensitive ||
+                      (rc != nullptr && IsCi(*rc));
+      probe_colls.push_back(ci ? Collation::kCaseInsensitive
+                               : Collation::kNone);
+    }
+    const double pfac = DeliversProbeOrder(&memo, eff_lgrp, left.plan,
+                                           probe->left_columns, &probe_colls)
                             ? kOrderedLookupProbeFactor
                             : 1.0;
     const std::vector<size_t> pslots(
@@ -6572,7 +7078,8 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                       const BP& left, const BP& right, const RC& ctx, bool hash,
                       bool index, bool cross, JK kind = JK::kInner,
                       bool allow_outer_res = false, const CN& mark_column = {},
-                      bool mark_null_aware = false) {
+                      bool mark_null_aware = false,
+                      GroupId lgrp = c::kInvalidGroup) {
   const Expr pred = cond.value_or(nullptr);
   const double lr = left.estimated_rows, rr = right.estimated_rows;
   const auto make_cross_alt = [&]() {
@@ -7160,7 +7667,7 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
   }
   if (index_eligible && !any_ns) {
     AddIndexJoinAlts(memo, rgrp, pred, left, right, lchild, eq, lpushed,
-                     rpushed, equi_est, equi_rows, ctx, &out, kind);
+                     rpushed, equi_est, equi_rows, ctx, &out, kind, lgrp);
   }
   return out;
 }
@@ -7539,7 +8046,9 @@ Alts TryIeJoinAlternative(const OptExpr& cond, const Exprs& conjs,
 }
 
 Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
-                         JK kind, const RC& ctx, const Memo* memo = nullptr) {
+                         JK kind, const RC& ctx, const Memo* memo = nullptr,
+                         GroupId lgrp = c::kInvalidGroup,
+                         GroupId rgrp = c::kInvalidGroup) {
   if (!cond || !*cond) {
     return {};
   }
@@ -7566,15 +8075,27 @@ Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   Plan lp = left.plan, rp = right.plan;
   double cost = left.estimated_rows + right.estimated_rows;
   cost_model::PlanCost sort_bd{};
+  const GroupId eff_lgrp =
+      (memo != nullptr && lgrp < memo->GroupCount())
+          ? memo->FindGroup(lgrp)
+          : ((memo != nullptr && left.group < memo->GroupCount())
+                 ? memo->FindGroup(left.group)
+                 : c::kInvalidGroup);
+  const GroupId eff_rgrp =
+      (memo != nullptr && rgrp < memo->GroupCount())
+          ? memo->FindGroup(rgrp)
+          : ((memo != nullptr && right.group < memo->GroupCount())
+                 ? memo->FindGroup(right.group)
+                 : c::kInvalidGroup);
   const double before_l = cost;
-  const bool lo =
-      EnsureOrderedInput(&lp, left.estimated_rows, {ColumnValueExp(lc)},
-                         nullptr, ctx, &cost, 0.0, nullptr, nullptr, &sort_bd);
+  const bool lo = EnsureOrderedInput(
+      &lp, left.estimated_rows, {ColumnValueExp(lc)}, nullptr, ctx, &cost, 0.0,
+      nullptr, nullptr, &sort_bd, memo, eff_lgrp);
   const double l_sort_cost = cost - before_l;
   const double before_r = cost;
-  const bool ro =
-      EnsureOrderedInput(&rp, right.estimated_rows, {ColumnValueExp(rc)},
-                         nullptr, ctx, &cost, 0.0, nullptr, nullptr, &sort_bd);
+  const bool ro = EnsureOrderedInput(
+      &rp, right.estimated_rows, {ColumnValueExp(rc)}, nullptr, ctx, &cost, 0.0,
+      nullptr, nullptr, &sort_bd, memo, eff_rgrp);
   const double r_sort_cost = cost - before_r;
   const size_t out = ctx.cardinality_override.has_value()
                          ? RowEstimate(*ctx.cardinality_override)
@@ -7604,7 +8125,9 @@ Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
 
 Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
                           const RC& ctx, JK kind = JK::kInner,
-                          const Memo* memo = nullptr, const PP* req = nullptr) {
+                          const Memo* memo = nullptr, const PP* req = nullptr,
+                          GroupId lgrp = c::kInvalidGroup,
+                          GroupId rgrp = c::kInvalidGroup) {
   const Expr pred = cond.value_or(nullptr);
   EquiSplit eq =
       (kind != JK::kInner && pred)
@@ -7642,6 +8165,18 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   push_unique_dir(Bools(k, true));
   const bool preserves_left =
       !IsRightOuterJoinKind(kind) && !IsFullOuterJoinKind(kind);
+  const GroupId eff_lgrp =
+      (memo != nullptr && lgrp < memo->GroupCount())
+          ? memo->FindGroup(lgrp)
+          : ((memo != nullptr && left.group < memo->GroupCount())
+                 ? memo->FindGroup(left.group)
+                 : c::kInvalidGroup);
+  const GroupId eff_rgrp =
+      (memo != nullptr && rgrp < memo->GroupCount())
+          ? memo->FindGroup(rgrp)
+          : ((memo != nullptr && right.group < memo->GroupCount())
+                 ? memo->FindGroup(right.group)
+                 : c::kInvalidGroup);
   if (preserves_left && req != nullptr && !req->ordering.empty()) {
     const Schema& lsc = left.plan->GetSchema();
     const size_t n = std::min(req->ordering.size(), k);
@@ -7649,7 +8184,42 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
     for (size_t i = 0; i < n; ++i) {
       const int req_off = lsc.Offset(req->ordering[i]);
       const int key_off = lsc.Offset(eq.lcols[i]);
-      if (req_off < 0 || req_off != key_off) {
+      if (req_off >= 0 && req_off == key_off) {
+        continue;
+      }
+      // Also allow descending direction proposal when req->ordering[i] is
+      // equivalent to eq.lcols[i] in left's equivalence classes (or matches
+      // eq.rcols[i] on inner joins where left key == right key).
+      bool ec_match = false;
+      if (kind == JK::kInner &&
+          right.plan->GetSchema().Offset(req->ordering[i]) >= 0 &&
+          right.plan->GetSchema().Offset(req->ordering[i]) ==
+              right.plan->GetSchema().Offset(eq.rcols[i])) {
+        ec_match = true;
+      } else if (memo != nullptr && eff_lgrp < memo->GroupCount()) {
+        const c::Group& lg = memo->Get(eff_lgrp);
+        const auto req_id =
+            ResolveOrderColId(*memo, lg, req->ordering[i], lsc.Name());
+        const auto key_id =
+            ResolveOrderColId(*memo, lg, eq.lcols[i], lsc.Name());
+        if (req_id.has_value() && key_id.has_value()) {
+          const Collation want_c = CanonicalOrderCollation(colls[i]);
+          for (const auto& tec :
+               lg.logical_properties.typed_equivalence_classes) {
+            const Collation tc =
+                CanonicalOrderCollation(static_cast<Collation>(tec.collation));
+            if (want_c == Collation::kBinary && tc != Collation::kBinary) {
+              continue;
+            }
+            if (rg::find(tec.column_ids, *req_id) != tec.column_ids.end() &&
+                rg::find(tec.column_ids, *key_id) != tec.column_ids.end()) {
+              ec_match = true;
+              break;
+            }
+          }
+        }
+      }
+      if (!ec_match) {
         match = false;
         break;
       }
@@ -7671,10 +8241,10 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   {
     const Bools all_desc(k, false);
     const std::vector<std::optional<bool>> nf_desc(k, false);
-    const bool l_desc = SatisfiesExprsCollation(left.plan, ord_l, &colls) &&
-                        left.plan->IsOrderedBy(ord_l, all_desc, nf_desc);
-    const bool r_desc = SatisfiesExprsCollation(right.plan, ord_r, &colls) &&
-                        right.plan->IsOrderedBy(ord_r, all_desc, nf_desc);
+    const bool l_desc = OrderSatisfiedWithDfsa(memo, eff_lgrp, left.plan, ord_l,
+                                               all_desc, nf_desc, &colls);
+    const bool r_desc = OrderSatisfiedWithDfsa(
+        memo, eff_rgrp, right.plan, ord_r, all_desc, nf_desc, &colls);
     if (l_desc || r_desc) {
       push_unique_dir(all_desc);
     }
@@ -7717,14 +8287,14 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
     double cost = (l_cost_rows * l_wscale) + (r_cost_rows * r_wscale);
     cost_model::PlanCost sort_bd{};
     const double before_l = cost;
-    const bool lo =
-        EnsureOrderedInput(&lp, left.estimated_rows, ord_l, &colls, ctx, &cost,
-                           kUnknownSortRowsFloor, &dir, &nf_dir, &sort_bd);
+    const bool lo = EnsureOrderedInput(&lp, left.estimated_rows, ord_l, &colls,
+                                       ctx, &cost, kUnknownSortRowsFloor, &dir,
+                                       &nf_dir, &sort_bd, memo, eff_lgrp);
     const double l_sort_cost = cost - before_l;
     const double before_r = cost;
-    const bool ro =
-        EnsureOrderedInput(&rp, right.estimated_rows, ord_r, &colls, ctx, &cost,
-                           kUnknownSortRowsFloor, &dir, &nf_dir, &sort_bd);
+    const bool ro = EnsureOrderedInput(&rp, right.estimated_rows, ord_r, &colls,
+                                       ctx, &cost, kUnknownSortRowsFloor, &dir,
+                                       &nf_dir, &sort_bd, memo, eff_rgrp);
     const double r_sort_cost = cost - before_r;
     const double scale =
         (lo && ro &&
@@ -7863,7 +8433,9 @@ bool SatisfiesSortKeysCollation(const Plan& child,
   return SatisfiesExprsCollation(child, exprs, &colls);
 }
 
-std::optional<SortShapeInput> PrepareSortShape(const LE& le, const PP& /*req*/,
+std::optional<SortShapeInput> PrepareSortShape(const Memo& memo,
+                                               GroupId child_gid, const LE& le,
+                                               const PP& /*req*/,
                                                const BPs& ch) {
   if (ch.size() != 1 || le.target_list.size() != le.sort_ascending.size()) {
     return std::nullopt;
@@ -7874,45 +8446,125 @@ std::optional<SortShapeInput> PrepareSortShape(const LE& le, const PP& /*req*/,
                     .elided = false};
   const Schema& sc = in.child->GetSchema();
   Exprs exprs;
+  std::vector<Collation> colls;
+  exprs.reserve(le.target_list.size());
+  colls.reserve(le.target_list.size());
   for (size_t i = 0; i < le.target_list.size(); ++i) {
     const Expr& e = le.target_list[i].expression;
+    const Collation kc = CollationOfExpression(e, sc);
     exprs.push_back(e);
+    colls.push_back(kc);
     in.keys.push_back(
         {e, le.sort_ascending[i],
          i < le.sort_nulls_first.size() ? le.sort_nulls_first[i] : std::nullopt,
-         CollationOfExpression(e, sc)});
+         kc});
   }
   in.elided =
-      SatisfiesSortKeysCollation(in.child, in.keys, in.keys.size()) &&
-      in.child->IsOrderedBy(exprs, le.sort_ascending, le.sort_nulls_first);
+      OrderSatisfiedWithDfsa(&memo, child_gid, in.child, exprs,
+                             le.sort_ascending, le.sort_nulls_first, &colls);
   return in;
 }
 
-bool TryBuildIncrementalSort(const Plan& child,
+bool TryBuildIncrementalSort(const Memo& memo, GroupId child_gid,
+                             const Plan& child,
                              const std::vector<SortKey>& keys, Plan* out,
                              double* groups) {
+  const Schema& sc = child->GetSchema();
+  const auto emit_prefix = [&](size_t cnt, const Exprs& pe) {
+    const auto mid = keys.begin() + static_cast<std::ptrdiff_t>(cnt);
+    *groups = std::max(1.0, EstimateDistinctRows(child, pe));
+    *out = make_shared<IncrementalSortPlan>(
+        child, std::vector<SortKey>(keys.begin(), mid),
+        std::vector<SortKey>(mid, keys.end()));
+    return true;
+  };
+  size_t exact_best = 0;
   for (size_t cnt = keys.size() - 1; cnt > 0; --cnt) {
     Exprs pe;
     Bools dirs;
     OptBools nf;
+    pe.reserve(cnt);
+    dirs.reserve(cnt);
+    nf.reserve(cnt);
     for (size_t i = 0; i < cnt; ++i) {
       pe.push_back(keys[i].expression);
       dirs.push_back(keys[i].ascending);
       nf.push_back(keys[i].nulls_first);
     }
-    if (lowering_admission::CanLowerIncrementalSortPrefix(child->GetSchema(),
-                                                          pe) &&
+    if (lowering_admission::CanLowerIncrementalSortPrefix(sc, pe) &&
         SatisfiesSortKeysCollation(child, keys, cnt) &&
         child->IsOrderedBy(pe, dirs, nf)) {
-      const auto mid = keys.begin() + static_cast<std::ptrdiff_t>(cnt);
-      *groups = std::max(1.0, EstimateDistinctRows(child, pe));
-      *out = make_shared<IncrementalSortPlan>(
-          child, std::vector<SortKey>(keys.begin(), mid),
-          std::vector<SortKey>(mid, keys.end()));
-      return true;
+      exact_best = cnt;
+      break;
     }
   }
-  return false;
+  size_t dfsa_best = 0;
+  if (child_gid < memo.GroupCount()) {
+    const c::Group& grp = memo.Get(memo.FindGroup(child_gid));
+    if (HasOrderDfsaFacts(grp.logical_properties)) {
+      std::vector<c::OrderAtom> req_atoms;
+      req_atoms.reserve(keys.size() - 1);
+      for (size_t i = 0; i + 1 < keys.size(); ++i) {
+        const ExpressionBase* u =
+            keys[i].collation != Collation::kNone
+                ? plan_detail::UnwrapCollateKey(keys[i].expression)
+                : keys[i].expression.get();
+        if (!u || u->Type() != TT::kColumnValue) {
+          break;
+        }
+        const auto cid = ResolveOrderColId(
+            memo, grp, u->AsColumnValue().GetColumnName(), sc.Name());
+        if (!cid.has_value()) {
+          break;
+        }
+        req_atoms.push_back(
+            c::OrderAtom{*cid, keys[i].ascending,
+                         keys[i].nulls_first.value_or(keys[i].ascending),
+                         CanonicalOrderCollation(keys[i].collation)});
+      }
+      if (!req_atoms.empty()) {
+        std::vector<c::OrderAtom> prov_atoms;
+        (void)ExtractProvidedOrderAtoms(memo, grp, *child, &prov_atoms);
+        c::OrderDfsa dfsa;
+        c::OrderDfsa::GroupContext gctx =
+            BuildOrderDfsaGroupContext(memo, grp, sc);
+        const uint32_t prov_state = dfsa.Intern(prov_atoms);
+        const uint32_t req_state = dfsa.Intern(req_atoms);
+        if (prov_state != c::OrderDfsa::kOverflowState &&
+            req_state != c::OrderDfsa::kOverflowState) {
+          const size_t max_pfx =
+              dfsa.LongestPrefix(gctx, prov_state, req_state);
+          for (size_t cnt = max_pfx; cnt > exact_best; --cnt) {
+            const uint32_t pfx_state = dfsa.PrefixOf(req_state, cnt);
+            // Skip pure-constant prefixes (satisfied even by an unordered
+            // child), which collapse IncrementalSort into a single giant group.
+            if (dfsa.Satisfies(gctx, c::OrderDfsa::kAnyOrder, pfx_state)) {
+              continue;
+            }
+            Exprs pe;
+            pe.reserve(cnt);
+            for (size_t i = 0; i < cnt; ++i) {
+              pe.push_back(keys[i].expression);
+            }
+            if (lowering_admission::CanLowerIncrementalSortPrefix(sc, pe)) {
+              dfsa_best = cnt;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+  const size_t chosen = std::max(exact_best, dfsa_best);
+  if (chosen == 0) {
+    return false;
+  }
+  Exprs pe;
+  pe.reserve(chosen);
+  for (size_t i = 0; i < chosen; ++i) {
+    pe.push_back(keys[i].expression);
+  }
+  return emit_prefix(chosen, pe);
 }
 
 // Keep a tiny positive startup cost so an un-elided sort barrier never ties
@@ -7920,8 +8572,9 @@ bool TryBuildIncrementalSort(const Plan& child,
 // rows are 0.
 constexpr double kSortStartupCost = 1e-3;
 
-Alts ImplementSort(const LE& le, const BPs& ch, const PP& req, const RC& ctx) {
-  const auto prep = PrepareSortShape(le, req, ch);
+Alts ImplementSort(const Memo& memo, GroupId child_gid, const LE& le,
+                   const BPs& ch, const PP& req, const RC& ctx) {
+  const auto prep = PrepareSortShape(memo, child_gid, le, req, ch);
   if (!prep) {
     return {};
   }
@@ -7932,7 +8585,8 @@ Alts ImplementSort(const LE& le, const BPs& ch, const PP& req, const RC& ctx) {
   Plan inc;
   double groups = 1.0;
   if (prep->keys.size() >= 2 &&
-      TryBuildIncrementalSort(prep->child, prep->keys, &inc, &groups)) {
+      TryBuildIncrementalSort(memo, child_gid, prep->child, prep->keys, &inc,
+                              &groups)) {
     const double g = std::max(1.0, groups);
     const double gr = std::max(1.0, prep->rows / g);
     const Schema& isc = prep->child->GetSchema();
@@ -8028,15 +8682,16 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
   return {std::move(alt)};
 }
 
-bool ChildDeliversGroupKeyOrder(const BP& child, const Exprs& keys) {
+bool ChildDeliversGroupKeyOrder(const Memo& memo, GroupId child_gid,
+                                const BP& child, const Exprs& keys) {
   if (!child.plan || keys.empty()) {
     return false;
   }
   const std::vector<Collation> colls =
       CollationsOfExprs(keys, child.plan->GetSchema());
-  return SatisfiesExprsCollation(child.plan, keys, &colls) &&
-         child.plan->IsOrderedBy(keys, Bools(keys.size(), true),
-                                 OptBools(keys.size(), true));
+  return OrderSatisfiedWithDfsa(&memo, child_gid, child.plan, keys,
+                                Bools(keys.size(), true),
+                                OptBools(keys.size(), true), &colls);
 }
 
 std::string SqlTypeNameForNullCast(VT t) {
@@ -8585,7 +9240,8 @@ Alts ImplAggregation(const RuleArgs& a) {
       .startup = hcost, .total = hcost, .cpu = agg_cpu, .spill_io = agg_spill};
   Alts alts{std::move(halt)};
   if (gkeys.empty() ||
-      (ChildDeliversGroupKeyOrder(ch, gkeys) &&
+      (ChildDeliversGroupKeyOrder(a.m, ResolveChildGroup(a.m, ch, a.le, 0), ch,
+                                  gkeys) &&
        lowering_admission::CanLowerStreamAggTargets(targets, gkeys, csc))) {
     const double scost =
         (((rows * 0.8 * row_unit) + state_codec) * agg_dfac) + carg;
@@ -8943,8 +9599,11 @@ std::optional<double> LimitChildCostOverride(const BP& ch, double read_rows) {
 }
 
 Alts ImplTopN(const RuleArgs& a) {
+  const GroupId child_gid = !a.ch.empty()
+                                ? ResolveChildGroup(a.m, a.ch[0], a.le, 0)
+                                : c::kInvalidGroup;
   const auto prep = (a.le.limit_count.has_value() && *a.le.limit_count != 0)
-                        ? PrepareSortShape(a.le, a.req, a.ch)
+                        ? PrepareSortShape(a.m, child_gid, a.le, a.req, a.ch)
                         : std::nullopt;
   if (!prep) {
     return {};
@@ -8972,7 +9631,8 @@ Alts ImplTopN(const RuleArgs& a) {
   Plan sorted;
   double groups = 1.0;
   if (!a.le.with_ties && prep->keys.size() >= 2 &&
-      TryBuildIncrementalSort(prep->child, prep->keys, &sorted, &groups)) {
+      TryBuildIncrementalSort(a.m, child_gid, prep->child, prep->keys, &sorted,
+                              &groups)) {
     const double g = std::max(1.0, groups);
     const double gr = std::max(1.0, prep->rows / g);
     const double read = std::min(
@@ -9122,7 +9782,8 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   double merge_startup = 0.0;
   double children_total = 0.0;
   bool any_child_sorted = false;
-  for (const BP& ch : a.ch) {
+  for (size_t bi = 0; bi < a.ch.size(); ++bi) {
+    const BP& ch = a.ch[bi];
     Plan p = ch.plan;
     raw_plans.push_back(p);
     if (can_merge) {
@@ -9157,18 +9818,20 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
       // schema's exact slot column name (e.g. TopN pushed by
       // topn_push_through_union_all carries qualified branch column names).
       std::vector<Collation> ccolls;
-      if (can_merge && has_qexprs) {
+      if (can_merge) {
         ccolls.reserve(ckeys.size());
         for (const SortKey& k : ckeys) {
           ccolls.push_back(k.collation);
         }
       }
+      const GroupId cg = ResolveChildGroup(a.m, ch, a.le, bi);
       const bool child_ordered =
           can_merge &&
-          ((SatisfiesSortKeysCollation(p, ckeys, ckeys.size()) &&
-            p->IsOrderedBy(cexprs, asc, a.req.sort_nulls_first)) ||
-           (has_qexprs && SatisfiesExprsCollation(p, qexprs, &ccolls) &&
-            p->IsOrderedBy(qexprs, asc, a.req.sort_nulls_first)));
+          (OrderSatisfiedWithDfsa(&a.m, cg, p, cexprs, asc,
+                                  a.req.sort_nulls_first, &ccolls) ||
+           (has_qexprs &&
+            OrderSatisfiedWithDfsa(&a.m, cg, p, qexprs, asc,
+                                   a.req.sort_nulls_first, &ccolls)));
       if (can_merge && !child_ordered) {
         const SortMemoryPolicy sm = MakeSortMem(p->GetSchema(), a.ctx);
         const cost_model::PlanCost bsc =
@@ -9349,7 +10012,8 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
         }
         bool all_preordered = true;
         double merge_st = 0.0;
-        for (const BP& ch : a.ch) {
+        for (size_t bi = 0; bi < a.ch.size(); ++bi) {
+          const BP& ch = a.ch[bi];
           const Schema& csc = ch.plan->GetSchema();
           Exprs cexprs;
           std::vector<Collation> ccolls;
@@ -9364,9 +10028,10 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
             cexprs.push_back(ColumnValueExp(col.Name()));
             ccolls.push_back(static_cast<Collation>(col.GetCollation()));
           }
+          const GroupId cg = ResolveChildGroup(a.m, ch, a.le, bi);
           if (!all_preordered ||
-              !SatisfiesExprsCollation(ch.plan, cexprs, &ccolls) ||
-              !ch.plan->IsOrderedBy(cexprs, co.asc, co.nf)) {
+              !OrderSatisfiedWithDfsa(&a.m, cg, ch.plan, cexprs, co.asc, co.nf,
+                                      &ccolls)) {
             all_preordered = false;
             break;
           }
@@ -9402,9 +10067,10 @@ Alts ImplLimit(const RuleArgs& a) {
       q != nullptr && !q->order_expressions_.empty() && !sort) {
     const std::vector<Collation> colls =
         CollationsOfExprs(q->order_expressions_, ch.plan->GetSchema());
-    if (!SatisfiesExprsCollation(ch.plan, q->order_expressions_, &colls) ||
-        !ch.plan->IsOrderedBy(q->order_expressions_, q->order_ascending_,
-                              q->order_nulls_first_)) {
+    const GroupId cg = ResolveChildGroup(a.m, ch, le, 0);
+    if (!OrderSatisfiedWithDfsa(&a.m, cg, ch.plan, q->order_expressions_,
+                                q->order_ascending_, q->order_nulls_first_,
+                                &colls)) {
       return One(ch.plan, 0, ch.estimated_rows);
     }
   }
@@ -9640,9 +10306,12 @@ Alts ImplSortDistinct(const RuleArgs& a) {
   const Schema& sc = a.ch[0].plan->GetSchema();
   Exprs ord;
   std::vector<SortKey> keys;
+  std::vector<Collation> colls;
   for (size_t i = 0; i < sc.ColumnCount(); ++i) {
     Expr e = ColumnValueExp(sc.GetColumn(i).Name());
-    keys.push_back({e, true, std::nullopt, CollationOfExpression(e, sc)});
+    const Collation kc = CollationOfExpression(e, sc);
+    keys.push_back({e, true, std::nullopt, kc});
+    colls.push_back(kc);
     ord.push_back(std::move(e));
   }
   Plan in = a.ch[0].plan;
@@ -9652,8 +10321,9 @@ Alts ImplSortDistinct(const RuleArgs& a) {
   cost_model::PlanCost sort_bd{};
   double sort_cost = 0.0;
   bool inserted_sort = false;
-  const bool need_sort = !SatisfiesSortKeysCollation(in, keys, keys.size()) ||
-                         !in->IsOrderedBy(ord, Bools(ord.size(), true));
+  const GroupId cg = ResolveChildGroup(a.m, a.ch[0], a.le, 0);
+  const bool need_sort = !OrderSatisfiedWithDfsa(
+      &a.m, cg, in, ord, Bools(ord.size(), true), {}, &colls);
   if (!lowering_admission::CanLowerSortDistinct(sc, {}, !need_sort)) {
     return {};
   }
@@ -9981,8 +10651,12 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     });
     add1("projection", d::Projection(), ImplProjection);
     add1("aggregation", d::Aggregation(), ImplAggregation);
-    add("sort", d::Sort(),
-        [](const RA& a) { return ImplementSort(a.le, a.ch, a.req, a.ctx); });
+    add("sort", d::Sort(), [](const RA& a) {
+      const GroupId cg = !a.ch.empty()
+                             ? ResolveChildGroup(a.m, a.ch[0], a.le, 0)
+                             : c::kInvalidGroup;
+      return ImplementSort(a.m, cg, a.le, a.ch, a.req, a.ctx);
+    });
     add1("window", d::Window(), ImplWindow);
     add("topn", d::TopN(), ImplTopN);
     add1("empty", d::Empty(), [](const RA& a) {
@@ -10141,30 +10815,35 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
     addj_ops(
         "merge_join", {LO::kJoin, LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin},
         [is_mark_or_single, outer_kind](const RA& a) -> Alts {
+          const GroupId lg = ResolveChildGroup(a.m, a.ch[0], a.le, 0);
+          const GroupId rg = ResolveChildGroup(a.m, a.ch[1], a.le, 1);
           switch (a.le.operation) {
             case LO::kJoin:
               if (is_mark_or_single(a.le) || a.req.require_row_position) {
                 return {};
               }
               return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
-                                          a.ctx, JK::kInner, &a.m, &a.req);
+                                          a.ctx, JK::kInner, &a.m, &a.req, lg,
+                                          rg);
             case LO::kOuterJoin:
               return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
-                                          a.ctx, outer_kind(a.le), &a.m,
-                                          &a.req);
+                                          a.ctx, outer_kind(a.le), &a.m, &a.req,
+                                          lg, rg);
             case LO::kSemiJoin:
               if (a.req.require_row_position) {
                 return {};
               }
               return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
-                                          a.ctx, JK::kSemi, &a.m, &a.req);
+                                          a.ctx, JK::kSemi, &a.m, &a.req, lg,
+                                          rg);
             case LO::kAntiJoin:
               if (a.req.require_row_position ||
                   a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)) {
                 return {};
               }
               return MergeJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
-                                          a.ctx, JK::kAnti, &a.m, &a.req);
+                                          a.ctx, JK::kAnti, &a.m, &a.req, lg,
+                                          rg);
             default:
               return {};
           }
@@ -10175,25 +10854,27 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           if (a.req.require_row_position) {
             return {};
           }
+          const GroupId lg = ResolveChildGroup(a.m, a.ch[0], a.le, 0);
+          const GroupId rg = ResolveChildGroup(a.m, a.ch[1], a.le, 1);
           switch (a.le.operation) {
             case LO::kJoin:
               if (is_mark_or_single(a.le)) {
                 return {};
               }
               return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
-                                         JK::kInner, a.ctx, &a.m);
+                                         JK::kInner, a.ctx, &a.m, lg, rg);
             case LO::kOuterJoin:
               return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
-                                         outer_kind(a.le), a.ctx, &a.m);
+                                         outer_kind(a.le), a.ctx, &a.m, lg, rg);
             case LO::kSemiJoin:
               return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
-                                         JK::kSemi, a.ctx, &a.m);
+                                         JK::kSemi, a.ctx, &a.m, lg, rg);
             case LO::kAntiJoin:
               if (a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)) {
                 return {};
               }
               return BandJoinAlternative(a.le.predicate, a.ch[0], a.ch[1],
-                                         JK::kAnti, a.ctx, &a.m);
+                                         JK::kAnti, a.ctx, &a.m, lg, rg);
             default:
               return {};
           }
@@ -10204,6 +10885,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
           if (a.req.require_row_position) {
             return {};
           }
+          const GroupId lg = ResolveChildGroup(a.m, a.ch[0], a.le, 0);
           switch (a.le.operation) {
             case LO::kJoin:
               if (is_mark_or_single(a.le)) {
@@ -10211,7 +10893,7 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
               }
               return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
                                       a.ch[0], a.ch[1], a.ctx, false, true,
-                                      false, JK::kInner);
+                                      false, JK::kInner, false, {}, false, lg);
             case LO::kOuterJoin: {
               const JK ok = outer_kind(a.le);
               if (ok != JK::kLeftOuter) {
@@ -10219,19 +10901,19 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
               }
               return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
                                       a.ch[0], a.ch[1], a.ctx, false, true,
-                                      false, ok, true);
+                                      false, ok, true, {}, false, lg);
             }
             case LO::kSemiJoin:
               return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
                                       a.ch[0], a.ch[1], a.ctx, false, true,
-                                      false, JK::kSemi, true);
+                                      false, JK::kSemi, true, {}, false, lg);
             case LO::kAntiJoin:
               if (a.le.join_type == static_cast<uint8_t>(JK::kNullAwareAnti)) {
                 return {};
               }
               return JoinAlternatives(a.m, a.le.children[1], a.le.predicate,
                                       a.ch[0], a.ch[1], a.ctx, false, true,
-                                      false, JK::kAnti, true);
+                                      false, JK::kAnti, true, {}, false, lg);
             default:
               return {};
           }

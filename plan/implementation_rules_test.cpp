@@ -46,6 +46,7 @@
 #include "plan/empty_plan.hpp"
 #include "plan/free_join_plan.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/incremental_sort_plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
 #include "plan/join_ce.hpp"
@@ -55,6 +56,7 @@
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
+#include "plan/query_data.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/set_operation_plan.hpp"
@@ -6942,6 +6944,640 @@ TEST_F(ImplementationRulesTest,
     };
     EXPECT_GT(run_skip(str_bloated), run_skip(str_clean));
     ASSERT_SUCCESS(rtx.Abort());
+  }
+}
+
+TEST_F(ImplementationRulesTest,
+       OrderDfsaExploitsConstantsEquivalenceAndFdsAcrossAllNineRules) {
+  const Schema tsc(
+      "t",
+      {Column("pk", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+       Column("c", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Plan base_leaf = std::make_shared<ValuesPlan>(tsc, std::vector<Row>{});
+  const Plan sorted_a = std::make_shared<SortPlan>(
+      base_leaf, std::vector<SortKey>{
+                     SortKey{.expression = ColumnValueExp(ColumnName("t", "a")),
+                             .ascending = true,
+                             .nulls_first = true}});
+  const Plan sorted_a_desc = std::make_shared<SortPlan>(
+      base_leaf, std::vector<SortKey>{
+                     SortKey{.expression = ColumnValueExp(ColumnName("t", "a")),
+                             .ascending = false,
+                             .nulls_first = false}});
+  const Plan sorted_pk = std::make_shared<SortPlan>(
+      base_leaf, std::vector<SortKey>{SortKey{
+                     .expression = ColumnValueExp(ColumnName("t", "pk")),
+                     .ascending = true,
+                     .nulls_first = true}});
+
+  // Single-table Memo with c = 5 (constant), a = b (EC), and pk -> all cols
+  // (FD).
+  const Expression pred_c5 = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("t", "c")), BinaryOperation::kEquals,
+      ConstantValueExp(Value(int64_t{5})));
+  const Expression pred_ab = MakeEq("t", "a", "t", "b");
+  Memo memo;
+  memo.SetTableSchemas({{"t", tsc}});
+  memo.SetTableUniqueKeys({{"t", {{"pk"}}}});
+  const GroupId gt = memo.Build({"t"}, {{pred_c5, {"t"}}, {pred_ab, {"t"}}});
+  memo.EnsureLogicalProperties(gt);
+
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+
+  // 1. Sort: constant elision, EC elision, FD elision.
+  {
+    const auto apply_sort = [&](const Plan& child,
+                                const std::vector<std::string>& cols) {
+      LogicalExpression le{.operation = LogicalOperator::kSort,
+                           .children = {gt}};
+      for (const std::string& col : cols) {
+        le.target_list.emplace_back(col, ColumnValueExp(ColumnName("t", col)));
+        le.sort_ascending.push_back(true);
+        le.sort_nulls_first.push_back(true);
+      }
+      const std::vector<BestPlan> ch{
+          BestPlan{.plan = child, .estimated_rows = 1000.0, .group = gt}};
+      return FindRule("sort").Apply(memo, gt, le, ch, PhysicalProperties{},
+                                    rctx);
+    };
+    const auto const_alts = apply_sort(base_leaf, {"c"});
+    ASSERT_EQ(const_alts.size(), 1U);
+    EXPECT_EQ(const_alts[0].plan.get(), base_leaf.get());
+    EXPECT_DOUBLE_EQ(const_alts[0].local_cost, 0.0);
+
+    const auto ec_alts = apply_sort(sorted_a, {"b"});
+    ASSERT_EQ(ec_alts.size(), 1U);
+    EXPECT_EQ(ec_alts[0].plan.get(), sorted_a.get());
+
+    const auto fd_alts = apply_sort(sorted_pk, {"pk", "v"});
+    ASSERT_EQ(fd_alts.size(), 1U);
+    EXPECT_EQ(fd_alts[0].plan.get(), sorted_pk.get());
+  }
+
+  // 2. IncrementalSort: EC prefix, constant+ordered prefix, FD prefix, and
+  //    rejection of pure-constant prefix over an unordered child.
+  {
+    const auto apply_sort = [&](const Plan& child,
+                                const std::vector<std::string>& cols) {
+      LogicalExpression le{.operation = LogicalOperator::kSort,
+                           .children = {gt}};
+      for (const std::string& col : cols) {
+        le.target_list.emplace_back(col, ColumnValueExp(ColumnName("t", col)));
+        le.sort_ascending.push_back(true);
+        le.sort_nulls_first.push_back(true);
+      }
+      const std::vector<BestPlan> ch{
+          BestPlan{.plan = child, .estimated_rows = 5000.0, .group = gt}};
+      return KindAlts(
+          FindRule("sort").Apply(memo, gt, le, ch, PhysicalProperties{}, rctx),
+          PlanKind::kIncrementalSort);
+    };
+    const auto ec_inc = apply_sort(sorted_a, {"b", "v"});
+    ASSERT_EQ(ec_inc.size(), 1U);
+    EXPECT_EQ(static_cast<const IncrementalSortPlan*>(ec_inc[0].plan.get())
+                  ->PrefixKeys()
+                  .size(),
+              1U);
+
+    const auto const_ord_inc = apply_sort(sorted_a, {"c", "b", "v"});
+    ASSERT_EQ(const_ord_inc.size(), 1U);
+    EXPECT_EQ(
+        static_cast<const IncrementalSortPlan*>(const_ord_inc[0].plan.get())
+            ->PrefixKeys()
+            .size(),
+        2U);
+
+    // Since `pk` is a primary key of `t`, `pk` determines every column of `t`,
+    // so `ORDER BY pk, v, a` is completely elided (no IncrementalSort needed).
+    const auto fd_full_elided = FindRule("sort").Apply(
+        memo, gt,
+        LogicalExpression{
+            .operation = LogicalOperator::kSort,
+            .children = {gt},
+            .target_list = {
+                NamedExpression("pk", ColumnValueExp(ColumnName("t", "pk"))),
+                NamedExpression("v", ColumnValueExp(ColumnName("t", "v"))),
+                NamedExpression("a", ColumnValueExp(ColumnName("t", "a")))},
+            .sort_ascending = {true, true, true},
+            .sort_nulls_first = {true, true, true}},
+        {BestPlan{.plan = sorted_pk, .estimated_rows = 5000.0, .group = gt}},
+        PhysicalProperties{}, rctx);
+    ASSERT_EQ(fd_full_elided.size(), 1U);
+    EXPECT_EQ(fd_full_elided[0].plan.get(), sorted_pk.get());
+
+    // Partial FD (`a -> v`, where `a` does NOT determine `pk`) builds
+    // IncrementalSort(prefix=[a, v], suffix=[pk]) over `sorted_a`.
+    {
+      Memo fd_memo;
+      fd_memo.SetTableSchemas({{"t", tsc}});
+      const GroupId gfd = fd_memo.Build({"t"});
+      fd_memo.EnsureLogicalProperties(gfd);
+      const auto a_id = fd_memo.ResolveColumnId(ColumnName("t", "a"));
+      const auto v_id = fd_memo.ResolveColumnId(ColumnName("t", "v"));
+      ASSERT_TRUE(a_id.has_value());
+      ASSERT_TRUE(v_id.has_value());
+      fd_memo.Get(gfd).logical_properties.functional_dependencies.push_back(
+          cascades::FunctionalDependency{.determinant = {"t.a"},
+                                         .dependent = {"t.v"},
+                                         .determinant_ids = {*a_id},
+                                         .dependent_ids = {*v_id}});
+      const LogicalExpression le{
+          .operation = LogicalOperator::kSort,
+          .children = {gfd},
+          .target_list = {
+              NamedExpression("a", ColumnValueExp(ColumnName("t", "a"))),
+              NamedExpression("v", ColumnValueExp(ColumnName("t", "v"))),
+              NamedExpression("pk", ColumnValueExp(ColumnName("t", "pk")))},
+          .sort_ascending = {true, true, true},
+          .sort_nulls_first = {true, true, true}};
+      const auto fd_inc = KindAlts(
+          FindRule("sort").Apply(
+              fd_memo, gfd, le,
+              {BestPlan{
+                  .plan = sorted_a, .estimated_rows = 5000.0, .group = gfd}},
+              PhysicalProperties{}, rctx),
+          PlanKind::kIncrementalSort);
+      ASSERT_EQ(fd_inc.size(), 1U);
+      EXPECT_EQ(static_cast<const IncrementalSortPlan*>(fd_inc[0].plan.get())
+                    ->PrefixKeys()
+                    .size(),
+                2U);
+    }
+
+    const auto pure_const_inc = apply_sort(base_leaf, {"c", "v"});
+    EXPECT_TRUE(pure_const_inc.empty());
+  }
+
+  // 3. TopN: EC elides TopN to Limit, and EC prefix builds Limit(IncSort).
+  {
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = sorted_a, .estimated_rows = 5000.0, .group = gt}};
+    LogicalExpression tn_elide{.operation = LogicalOperator::kTopN,
+                               .children = {gt},
+                               .target_list = {NamedExpression(
+                                   "b", ColumnValueExp(ColumnName("t", "b")))},
+                               .sort_ascending = {true},
+                               .sort_nulls_first = {true},
+                               .limit_count = size_t{5}};
+    const auto elided =
+        FindRule("topn").Apply(memo, gt, tn_elide, ch, {}, rctx);
+    ASSERT_EQ(elided.size(), 1U);
+    EXPECT_EQ(elided[0].plan->NodeKind(), PlanKind::kLimit);
+    EXPECT_EQ(static_cast<const LimitPlan*>(elided[0].plan.get())->Src().get(),
+              sorted_a.get());
+
+    LogicalExpression tn_inc{
+        .operation = LogicalOperator::kTopN,
+        .children = {gt},
+        .target_list = {
+            NamedExpression("b", ColumnValueExp(ColumnName("t", "b"))),
+            NamedExpression("v", ColumnValueExp(ColumnName("t", "v")))},
+        .sort_ascending = {true, true},
+        .sort_nulls_first = {true, true},
+        .limit_count = size_t{5}};
+    const auto inc_alts =
+        FindRule("topn").Apply(memo, gt, tn_inc, ch, {}, rctx);
+    ASSERT_EQ(inc_alts.size(), 1U);
+    ASSERT_EQ(inc_alts[0].plan->NodeKind(), PlanKind::kLimit);
+    EXPECT_EQ(static_cast<const LimitPlan*>(inc_alts[0].plan.get())
+                  ->Src()
+                  ->NodeKind(),
+              PlanKind::kIncrementalSort);
+  }
+
+  // 4. StreamAggregate: enabled via EC (`GROUP BY b`) and FD (`GROUP BY pk,
+  // v`).
+  {
+    const auto has_stream = [](const std::vector<PlanAlternative>& alts) {
+      return std::ranges::any_of(alts, [](const PlanAlternative& a) {
+        const auto* ap = dynamic_cast<const AggregationPlan*>(a.plan.get());
+        return ap != nullptr && ap->Strategy() == AggregationStrategy::kStream;
+      });
+    };
+    const Expression eb = ColumnValueExp(ColumnName("t", "b"));
+    LogicalExpression agg_ec{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gt},
+        .target_list = {
+            NamedExpression("b", eb),
+            NamedExpression("s", AggregateExpressionExp(
+                                     AggregationType::kSum,
+                                     ColumnValueExp(ColumnName("t", "v"))))},
+        .grouping_sets = {eb}};
+    const auto ec_agg = FindRule("aggregation")
+                            .Apply(memo, gt, agg_ec,
+                                   {BestPlan{.plan = sorted_a,
+                                             .estimated_rows = 5000.0,
+                                             .group = gt}},
+                                   {}, rctx);
+    EXPECT_TRUE(has_stream(ec_agg));
+
+    const Expression epk = ColumnValueExp(ColumnName("t", "pk"));
+    const Expression ev = ColumnValueExp(ColumnName("t", "v"));
+    LogicalExpression agg_fd{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gt},
+        .target_list = {
+            NamedExpression("pk", epk), NamedExpression("v", ev),
+            NamedExpression("cnt", AggregateExpressionExp(
+                                       AggregationType::kCount,
+                                       ConstantValueExp(Value(int64_t{1}))))},
+        .grouping_sets = {epk, ev}};
+    const auto fd_agg = FindRule("aggregation")
+                            .Apply(memo, gt, agg_fd,
+                                   {BestPlan{.plan = sorted_pk,
+                                             .estimated_rows = 5000.0,
+                                             .group = gt}},
+                                   {}, rctx);
+    EXPECT_TRUE(has_stream(fd_agg));
+  }
+
+  // 5. MergeJoin: left child sorted on `t.a` (ASC or DESC) with `t.a = t.b`
+  //    joins on `t.b = r.k` without inserting an inline Sort on left!
+  {
+    const Schema rsc("r", {Column("k", ValueType::kInt64)});
+    const Plan r_leaf = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+    const Plan r_asc = std::make_shared<SortPlan>(
+        r_leaf, std::vector<SortKey>{
+                    SortKey{.expression = ColumnValueExp(ColumnName("r", "k")),
+                            .ascending = true,
+                            .nulls_first = true}});
+    const Plan r_desc = std::make_shared<SortPlan>(
+        r_leaf, std::vector<SortKey>{
+                    SortKey{.expression = ColumnValueExp(ColumnName("r", "k")),
+                            .ascending = false,
+                            .nulls_first = false}});
+    Memo jmemo;
+    jmemo.SetTableSchemas({{"t", tsc}, {"r", rsc}});
+    const GroupId jroot = jmemo.Build(
+        {"t", "r"},
+        {{pred_ab, {"t"}}, {MakeEq("t", "b", "r", "k"), {"t", "r"}}});
+    const GroupId gl = jmemo.FindGroup({"t"});
+    const GroupId gr = jmemo.FindGroup({"r"});
+    jmemo.EnsureLogicalProperties(jroot);
+    LogicalExpression jle;
+    jle.operation = LogicalOperator::kJoin;
+    jle.join_type = 0;
+    jle.children = {gl, gr};
+    jle.predicate = MakeEq("t", "b", "r", "k");
+
+    const auto asc_alts =
+        FindRule("merge_join")
+            .Apply(
+                jmemo, jroot, jle,
+                {BestPlan{
+                     .plan = sorted_a, .estimated_rows = 2000.0, .group = gl},
+                 BestPlan{
+                     .plan = r_asc, .estimated_rows = 2000.0, .group = gr}},
+                {}, rctx);
+    ASSERT_FALSE(asc_alts.empty());
+    const auto* mj_asc =
+        dynamic_cast<const MergeJoinPlan*>(asc_alts[0].plan.get());
+    ASSERT_NE(mj_asc, nullptr);
+    EXPECT_EQ(mj_asc->Left().get(), sorted_a.get());
+
+    const auto desc_alts =
+        FindRule("merge_join")
+            .Apply(jmemo, jroot, jle,
+                   {BestPlan{.plan = sorted_a_desc,
+                             .estimated_rows = 2000.0,
+                             .group = gl},
+                    BestPlan{
+                        .plan = r_desc, .estimated_rows = 2000.0, .group = gr}},
+                   {}, rctx);
+    const bool has_nosort_desc =
+        std::ranges::any_of(desc_alts, [&](const PlanAlternative& alt) {
+          const auto* mj = dynamic_cast<const MergeJoinPlan*>(alt.plan.get());
+          return mj != nullptr && !mj->IsKeyAscending(0) &&
+                 mj->Left().get() == sorted_a_desc.get() &&
+                 mj->Right().get() == r_desc.get();
+        });
+    EXPECT_TRUE(has_nosort_desc);
+  }
+
+  // 6. SortDistinct: FD `pk -> (a,b,c,v)` elides inline Sort on sorted_pk.
+  {
+    LogicalExpression dle{.operation = LogicalOperator::kDistinct,
+                          .children = {gt}};
+    const auto dalts = FindRule("distinct")
+                           .Apply(memo, gt, dle,
+                                  {BestPlan{.plan = sorted_pk,
+                                            .estimated_rows = 2000.0,
+                                            .group = gt}},
+                                  {}, rctx);
+    const auto sd_alts = KindAlts(dalts, PlanKind::kSortDistinct);
+    ASSERT_EQ(sd_alts.size(), 1U);
+    const auto* sd =
+        static_cast<const SortDistinctPlan*>(sd_alts[0].plan.get());
+    EXPECT_EQ(sd->Child().get(), sorted_pk.get());
+  }
+
+  // 7. SetOp: UNION ALL MergeAppend elides branch Sort via EC, and UNION
+  //    emits pre-ordered merge via PK FD.
+  {
+    const Schema sc2(
+        "u2",
+        {Column("pk", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+         Column("c", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Plan leaf2 = std::make_shared<ValuesPlan>(sc2, std::vector<Row>{});
+    const Plan s2_b = std::make_shared<SortPlan>(
+        leaf2, std::vector<SortKey>{
+                   SortKey{.expression = ColumnValueExp(ColumnName("u2", "b")),
+                           .ascending = true,
+                           .nulls_first = true}});
+    const Plan s2_pk = std::make_shared<SortPlan>(
+        leaf2, std::vector<SortKey>{
+                   SortKey{.expression = ColumnValueExp(ColumnName("u2", "pk")),
+                           .ascending = true,
+                           .nulls_first = true}});
+    Memo smemo;
+    smemo.SetTableSchemas({{"t", tsc}, {"u2", sc2}});
+    smemo.SetTableUniqueKeys({{"t", {{"pk"}}}, {"u2", {{"pk"}}}});
+    (void)smemo.Build({"t", "u2"}, {{pred_ab, {"t"}}});
+    const GroupId gu1 = smemo.FindGroup({"t"});
+    const GroupId gu2 = smemo.FindGroup({"u2"});
+    smemo.EnsureLogicalProperties(gu1);
+    smemo.EnsureLogicalProperties(gu2);
+
+    LogicalExpression uall{.operation = LogicalOperator::kUnionAll,
+                           .children = {gu1, gu2}};
+    PhysicalProperties req_b;
+    req_b.ordering = {ColumnName("t", "b")};
+    req_b.sort_ascending = {true};
+    req_b.sort_nulls_first = {true};
+    const auto uall_alts =
+        FindRule("set_operation")
+            .Apply(
+                smemo, gu1, uall,
+                {BestPlan{
+                     .plan = sorted_a, .estimated_rows = 1000.0, .group = gu1},
+                 BestPlan{
+                     .plan = s2_b, .estimated_rows = 1000.0, .group = gu2}},
+                req_b, rctx);
+    ASSERT_FALSE(uall_alts.empty());
+    const auto* sop =
+        dynamic_cast<const SetOperationPlan*>(uall_alts[0].plan.get());
+    ASSERT_NE(sop, nullptr);
+    ASSERT_EQ(sop->Children().size(), 2U);
+    EXPECT_EQ(sop->Children()[0].get(), sorted_a.get());
+    EXPECT_EQ(sop->Children()[1].get(), s2_b.get());
+
+    LogicalExpression udist{.operation = LogicalOperator::kUnion,
+                            .children = {gu1, gu2}};
+    const auto udist_alts =
+        FindRule("set_operation")
+            .Apply(
+                smemo, gu1, udist,
+                {BestPlan{
+                     .plan = sorted_pk, .estimated_rows = 1000.0, .group = gu1},
+                 BestPlan{
+                     .plan = s2_pk, .estimated_rows = 1000.0, .group = gu2}},
+                {}, rctx);
+    const bool has_preordered_union =
+        std::ranges::any_of(udist_alts, [](const PlanAlternative& alt) {
+          const auto* sp =
+              dynamic_cast<const SetOperationPlan*>(alt.plan.get());
+          return sp != nullptr && !sp->OrderKeys().empty();
+        });
+    EXPECT_TRUE(has_preordered_union);
+  }
+
+  // 8. Limit: attaches LimitPlan when a non-Sort ordered child satisfies
+  //    q->order_expressions_ via EC (`a = b`), and refuses without EC.
+  {
+    const Plan non_sort_ordered =
+        std::make_shared<SelectionPlan>(sorted_a, pred_ab);
+    QueryData q({"t"}, nullptr, {});
+    q.order_expressions_ = {ColumnValueExp(ColumnName("t", "b"))};
+    q.order_ascending_ = {true};
+    q.order_nulls_first_ = {true};
+    RuleContext lctx = rctx;
+    lctx.query = &q;
+    LogicalExpression lle{.operation = LogicalOperator::kLimit,
+                          .children = {gt},
+                          .limit_count = size_t{10}};
+    const auto lalts =
+        FindRule("limit").Apply(memo, gt, lle,
+                                {BestPlan{.plan = non_sort_ordered,
+                                          .cost = 500.0,
+                                          .estimated_rows = 1000.0,
+                                          .group = gt}},
+                                {}, lctx);
+    ASSERT_EQ(lalts.size(), 1U);
+    EXPECT_EQ(lalts[0].plan->NodeKind(), PlanKind::kLimit);
+
+    Memo plain_memo;
+    plain_memo.SetTableSchemas({{"t", tsc}});
+    const GroupId gp = plain_memo.Build({"t"});
+    plain_memo.EnsureLogicalProperties(gp);
+    LogicalExpression lle_plain{.operation = LogicalOperator::kLimit,
+                                .children = {gp},
+                                .limit_count = size_t{10}};
+    const auto no_ec =
+        FindRule("limit").Apply(plain_memo, gp, lle_plain,
+                                {BestPlan{.plan = non_sort_ordered,
+                                          .cost = 500.0,
+                                          .estimated_rows = 1000.0,
+                                          .group = gp}},
+                                {}, lctx);
+    ASSERT_EQ(no_ec.size(), 1U);
+    EXPECT_EQ(no_ec[0].plan.get(), non_sort_ordered.get());
+  }
+
+  // 9. IndexJoin: ordered-probe discount fires when left is sorted on `t.a`
+  //    with `t.a = t.b` and probes right index on `t.b = ij_r.k`, AND serial
+  //    ProductPlan IndexJoin feeds downstream OrderDfsa Sort elision on
+  //    `ij_r.k`.
+  {
+    const Schema ij_r_sc("ij_r", {Column("k", ValueType::kInt64),
+                                  Column("w", ValueType::kInt64)});
+    {
+      TransactionContext wtx = db_->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tr, db_->CreateTable(wtx, ij_r_sc));
+      for (int64_t i = 0; i < 400; ++i) {
+        ASSERT_SUCCESS(
+            tr.Insert(wtx.txn_, Row({Value(i), Value(i * 2)})).GetStatus());
+      }
+      ASSERT_SUCCESS(
+          db_->CreateIndex(wtx, "ij_r", IndexSchema("ij_r_pk", {0})));
+      ASSERT_SUCCESS(wtx.PreCommit());
+    }
+    {
+      TransactionContext stx = db_->BeginContext();
+      ASSERT_SUCCESS(db_->RefreshStatistics(stx, "ij_r"));
+      ASSERT_SUCCESS(stx.PreCommit());
+    }
+    TransactionContext rtx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tr, rtx.GetTable("ij_r"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, str,
+                          rtx.GetStats("ij_r"));
+    const Plan r_scan = std::make_shared<FullScanPlan>(*tr, *str);
+
+    auto run_ij = [&](bool with_ec) {
+      Memo imemo;
+      imemo.SetTableSchemas({{"t", tsc}, {"ij_r", ij_r_sc}});
+      std::vector<cascades::ConjunctInfo> conjs{
+          {MakeEq("t", "b", "ij_r", "k"), {"t", "ij_r"}}};
+      if (with_ec) {
+        conjs.push_back({pred_ab, {"t"}});
+      }
+      const GroupId iroot = imemo.Build({"t", "ij_r"}, conjs);
+      const GroupId gl = imemo.FindGroup({"t"});
+      const GroupId gr = imemo.FindGroup({"ij_r"});
+      imemo.EnsureLogicalProperties(iroot);
+      LogicalExpression ile;
+      ile.operation = LogicalOperator::kJoin;
+      ile.join_type = 0;
+      ile.children = {gl, gr};
+      ile.predicate = MakeEq("t", "b", "ij_r", "k");
+      RuleContext ictx = rctx;
+      ictx.transaction = &rtx;
+      ictx.tables = {{"ij_r", tr}};
+      ictx.statistics = {{"ij_r", str}};
+      const auto alts =
+          FindRule("index_join")
+              .Apply(
+                  imemo, iroot, ile,
+                  {BestPlan{
+                       .plan = sorted_a, .estimated_rows = 200.0, .group = gl},
+                   BestPlan{
+                       .plan = r_scan, .estimated_rows = 400.0, .group = gr}},
+                  {}, ictx);
+      return std::make_tuple(std::move(imemo), iroot, alts);
+    };
+    auto [imemo_no_ec, root_no_ec, alts_no_ec] = run_ij(false);
+    auto [imemo_ec, root_ec, alts_ec] = run_ij(true);
+    ASSERT_FALSE(alts_no_ec.empty());
+    ASSERT_FALSE(alts_ec.empty());
+    EXPECT_LT(alts_ec[0].local_cost, alts_no_ec[0].local_cost);
+
+    // Downstream Sort on `ij_r.k` over the serial ProductPlan IndexJoin is
+    // elided via ProductPlan::PreservesLeftOrder() + EC `{t.a, t.b, ij_r.k}`!
+    LogicalExpression post_sort{
+        .operation = LogicalOperator::kSort,
+        .children = {root_ec},
+        .target_list = {
+            NamedExpression("k", ColumnValueExp(ColumnName("ij_r", "k")))},
+        .sort_ascending = {true},
+        .sort_nulls_first = {true}};
+    const auto post_alts =
+        FindRule("sort").Apply(imemo_ec, root_ec, post_sort,
+                               {BestPlan{.plan = alts_ec[0].plan,
+                                         .estimated_rows = 200.0,
+                                         .group = root_ec}},
+                               {}, rctx);
+    ASSERT_EQ(post_alts.size(), 1U);
+    EXPECT_EQ(post_alts[0].plan.get(), alts_ec[0].plan.get());
+    ASSERT_SUCCESS(rtx.Abort());
+  }
+}
+
+TEST_F(ImplementationRulesTest, OrderDfsaRespectsCollationAndNullOrderSafety) {
+  Column ci_a("a", ValueType::kVarChar);
+  ci_a.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column ci_b("b", ValueType::kVarChar);
+  ci_b.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sc_bin("tb", {Column("a", ValueType::kVarChar),
+                             Column("b", ValueType::kVarChar)});
+  const Schema sc_ci("tc", {ci_a, ci_b});
+
+  const Plan leaf_bin =
+      std::make_shared<ValuesPlan>(sc_bin, std::vector<Row>{});
+  const Plan leaf_ci = std::make_shared<ValuesPlan>(sc_ci, std::vector<Row>{});
+  const Plan bin_sorted_a = std::make_shared<SortPlan>(
+      leaf_bin, std::vector<SortKey>{
+                    SortKey{.expression = ColumnValueExp(ColumnName("tb", "a")),
+                            .ascending = true,
+                            .nulls_first = true,
+                            .collation = Collation::kNone}});
+  const Plan ci_sorted_a = std::make_shared<SortPlan>(
+      leaf_ci, std::vector<SortKey>{
+                   SortKey{.expression = ColumnValueExp(ColumnName("tc", "a")),
+                           .ascending = true,
+                           .nulls_first = true,
+                           .collation = Collation::kCaseInsensitive}});
+
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+
+  // 1. und:ci EC (`tc.a = tc.b`) must NOT elide binary `ORDER BY b`, and
+  //    binary sorted `a` must NOT satisfy `ORDER BY b COLLATE 'und:ci'`.
+  {
+    Memo m_ci;
+    m_ci.SetTableSchemas({{"tc", sc_ci}});
+    const GroupId gc =
+        m_ci.Build({"tc"}, {{MakeEq("tc", "a", "tc", "b"), {"tc"}}});
+    m_ci.EnsureLogicalProperties(gc);
+
+    // Child sorted by tc.a (und:ci) -> ORDER BY tc.b (und:ci) IS elided.
+    LogicalExpression ci_sort{.operation = LogicalOperator::kSort,
+                              .children = {gc},
+                              .target_list = {NamedExpression(
+                                  "b", ColumnValueExp(ColumnName("tc", "b")))},
+                              .sort_ascending = {true},
+                              .sort_nulls_first = {true}};
+    const auto ci_ok = FindRule("sort").Apply(
+        m_ci, gc, ci_sort,
+        {BestPlan{.plan = ci_sorted_a, .estimated_rows = 100.0, .group = gc}},
+        {}, rctx);
+    ASSERT_EQ(ci_ok.size(), 1U);
+    EXPECT_EQ(ci_ok[0].plan.get(), ci_sorted_a.get());
+
+    // Binary-sorted child over tc -> ORDER BY tc.b (und:ci) must NOT elide.
+    const Plan tc_bin_a = std::make_shared<SortPlan>(
+        leaf_ci, std::vector<SortKey>{SortKey{
+                     .expression = ColumnValueExp(ColumnName("tc", "a")),
+                     .ascending = true,
+                     .nulls_first = true,
+                     .collation = Collation::kNone}});
+    const auto mixed_bad = FindRule("sort").Apply(
+        m_ci, gc, ci_sort,
+        {BestPlan{.plan = tc_bin_a, .estimated_rows = 100.0, .group = gc}}, {},
+        rctx);
+    ASSERT_EQ(mixed_bad.size(), 1U);
+    EXPECT_NE(mixed_bad[0].plan.get(), tc_bin_a.get());
+    EXPECT_EQ(mixed_bad[0].plan->NodeKind(), PlanKind::kSort);
+  }
+
+  // 2. NULLS FIRST vs NULLS LAST: nullable `a = b` must NOT elide mismatch,
+  //    while NOT NULL `a` allows eliding mismatch.
+  {
+    Memo m_null;
+    m_null.SetTableSchemas({{"tb", sc_bin}});
+    const GroupId gn =
+        m_null.Build({"tb"}, {{MakeEq("tb", "a", "tb", "b"), {"tb"}}});
+    m_null.EnsureLogicalProperties(gn);
+    // Clear NOT NULL bits to test nullable semantics explicitly.
+    m_null.Get(gn).logical_properties.not_null_column_ids = plan_ir::IdBitSet{};
+
+    LogicalExpression nl_sort{.operation = LogicalOperator::kSort,
+                              .children = {gn},
+                              .target_list = {NamedExpression(
+                                  "b", ColumnValueExp(ColumnName("tb", "b")))},
+                              .sort_ascending = {true},
+                              .sort_nulls_first = {false}};
+    const auto nullable_res = FindRule("sort").Apply(
+        m_null, gn, nl_sort,
+        {BestPlan{.plan = bin_sorted_a, .estimated_rows = 100.0, .group = gn}},
+        {}, rctx);
+    ASSERT_EQ(nullable_res.size(), 1U);
+    EXPECT_NE(nullable_res[0].plan.get(), bin_sorted_a.get());
+    EXPECT_EQ(nullable_res[0].plan->NodeKind(), PlanKind::kSort);
+
+    // Adding IS NOT NULL on `tb.a` proves NULLS FIRST == NULLS LAST -> elides!
+    const auto a_id = m_null.ResolveColumnId(ColumnName("tb", "a"));
+    ASSERT_TRUE(a_id.has_value());
+    m_null.Get(gn).logical_properties.not_null_column_ids.Set(a_id->value);
+    const auto nn_res = FindRule("sort").Apply(
+        m_null, gn, nl_sort,
+        {BestPlan{.plan = bin_sorted_a, .estimated_rows = 100.0, .group = gn}},
+        {}, rctx);
+    ASSERT_EQ(nn_res.size(), 1U);
+    EXPECT_EQ(nn_res[0].plan.get(), bin_sorted_a.get());
   }
 }
 
