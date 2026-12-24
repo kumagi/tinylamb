@@ -59,6 +59,9 @@ struct JitGroupAggSpec {
   // When true, input type may vary across chunks/workers; reserves a 1B tag
   // byte and full 24B lo/hi/count payload instead of header bitmasks.
   bool polymorphic{false};
+  // When true, reserves a 1B decimal scale byte inside the packed record
+  // (used by CompactState for kKindDec64 / kKindDec128 NUMERIC slots).
+  bool needs_scale{false};
   bool operator==(const JitGroupAggSpec&) const = default;
 };
 
@@ -128,6 +131,7 @@ struct AggFieldLayout {
   bool has_value{false};
   bool has_high{false};
   bool has_tag{false};
+  bool has_scale{false};
   bool has_exact_bit{false};
   bool has_nan_bit{false};
   bool needs_non_empty_bit{false};
@@ -138,6 +142,7 @@ struct AggFieldLayout {
   uint32_t high_offset{0};
   uint32_t count_offset{0};
   uint32_t tag_offset{0};
+  uint32_t scale_offset{0};
   uint8_t payload_bytes{0};
   bool operator==(const AggFieldLayout&) const = default;
 };
@@ -192,6 +197,7 @@ struct AggStateLayout {
         // Canonicalize kind so polymorphic 24B+tag layouts compare equal
         // regardless of the chunk's runtime value type.
         f.has_tag = true;
+        f.has_scale = s.needs_scale;
         f.has_value = true;
         f.has_high = true;
         f.has_count = true;
@@ -209,6 +215,7 @@ struct AggStateLayout {
       }
       f.static_kind =
           s.meta_kind_byte != 0 ? s.meta_kind_byte : DefaultStaticKind(s.kind);
+      f.has_scale = s.needs_scale;
       f.has_value = true;
       f.has_high = s.kind == JitStageAggKind::kSumInt64;
       f.has_count = s.needs_count;
@@ -282,6 +289,12 @@ struct AggStateLayout {
     for (auto& f : layout.fields) {
       if (f.has_tag) {
         f.tag_offset = off;
+        off += 1U;
+      }
+    }
+    for (auto& f : layout.fields) {
+      if (f.has_scale) {
+        f.scale_offset = off;
         off += 1U;
       }
     }

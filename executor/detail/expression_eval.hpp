@@ -160,6 +160,27 @@ struct ApproxQuantilesKll {
 std::string ArrayAggElementSqlType(const Expression& arg, const Schema& schema,
                                    std::span<const Value> values = {});
 
+// Exact signed 384-bit decimal accumulator shared by AggregateAccumulator and
+// CompactState on the cold >10^38 / mixed-scale overflow path.
+struct WideNumericSum {
+  std::array<uint64_t, 6> limbs{};
+  uint8_t scale{0};
+  bool neg{false};
+
+  [[nodiscard]] bool IsZero() const noexcept;
+  [[nodiscard]] static WideNumericSum FromRaw(int64_t hi, uint64_t lo,
+                                              uint8_t sc) noexcept;
+  [[nodiscard]] static WideNumericSum FromNumeric(const Numeric128& v) noexcept;
+  [[nodiscard]] static WideNumericSum FromInt128(platform::Int128 v) noexcept;
+  [[nodiscard]] bool MulU64(uint64_t factor) noexcept;
+  [[nodiscard]] bool MulPow10(uint8_t exp) noexcept;
+  [[nodiscard]] static int CompareMag(const WideNumericSum& a,
+                                      const WideNumericSum& b) noexcept;
+  [[nodiscard]] Status Add(WideNumericSum rhs);
+  [[nodiscard]] StatusOr<Numeric128> ToNumeric128() const;
+  [[nodiscard]] double ToDouble() const noexcept;
+};
+
 struct AggregateAccumulator {
   struct Shape {
     bool distinct_mode{false};
@@ -204,6 +225,7 @@ struct AggregateAccumulator {
   StatusOr<Value> TryFinish();
   // SUM and AVG can read the same merged transition in either output order.
   [[nodiscard]] StatusOr<Value> TryFinishTotal(AggregationType output) const;
+  void SetWideNumeric(const WideNumericSum& w);
   [[nodiscard]] bool IsDone() const;
 
   [[nodiscard]] size_t ApproxDistinctRetainedBytesForTest() const noexcept;

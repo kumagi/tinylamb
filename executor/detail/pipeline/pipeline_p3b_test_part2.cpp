@@ -5599,12 +5599,15 @@ TEST(PipelineP3bTest,
 
     ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, input));
     ASSERT_SUCCESS(sink.Combine(&ctx));
-    EXPECT_EQ(ctx.grant.UsedBytes(), used);
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
                           sink.Finalize(&ctx));
     ASSERT_SUCCESS(source->Open(&ctx));
     DataChunk result;
     ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*source, &ctx, &result, 16));
+    source.reset();
+    // CompactState charges its 1-group record while live and must release all
+    // state and child-stage scratch once finalized output is dropped.
+    EXPECT_EQ(ctx.grant.UsedBytes(), used);
 
     ASSERT_TRUE(got);
     ASSERT_EQ(result.Size(), 1U);

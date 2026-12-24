@@ -781,7 +781,15 @@ StatusOr<Row> PackAggTableGroup(
   return Row(std::move(packed));
 }
 
+static_assert(sizeof(relational_detail::WideNumericSum) <= sizeof(ExactF64Sum));
 constexpr size_t kSumStorageBytes = sizeof(ExactF64Sum) + 2 * sizeof(void*);
+
+constexpr platform::UInt128 ComputePow10_38() noexcept {
+  platform::UInt128 v = 1;
+  for (int i = 0; i < Numeric128::kMaxPrecision; ++i) v *= 10;
+  return v;
+}
+constexpr platform::UInt128 kNumericMaxUnscaledBound = ComputePow10_38();
 
 // Reserve inline state for the group. Wider exponent ranges carry an
 // additional memory charge for as long as they remain resident.
@@ -4222,7 +4230,7 @@ struct OocGroupAggSink::CompactState {
   static constexpr size_t kPreAggBypassMinProbeRows = 64;
   static constexpr size_t kSkewHotKeyMaxGroups = 64;
   static constexpr uint16_t kSkewHotKeyMinCount = 4;
-  static constexpr uint8_t kKindMask = 0x07U;
+  static constexpr uint8_t kKindMask = 0x0FU;
   static constexpr uint8_t kKindEmpty = 0U;
   static constexpr uint8_t kKindInt64 = 1U;
   static constexpr uint8_t kKindDate = 2U;
@@ -4230,6 +4238,10 @@ struct OocGroupAggSink::CompactState {
   static constexpr uint8_t kKindNan = 4U;
   static constexpr uint8_t kKindExact = 5U;
   static constexpr uint8_t kKindTime = 6U;
+  static constexpr uint8_t kKindDec64 = 7U;
+  static constexpr uint8_t kKindDec128 = 8U;
+  static constexpr uint8_t kKindUInt64 = 9U;
+  static constexpr uint8_t kKindWideNumeric = 10U;
 
   [[nodiscard]] static constexpr uint8_t IntExtremeKind(ValueType t) noexcept {
     if (t == VT::kDate) return kKindDate;
@@ -4239,8 +4251,228 @@ struct OocGroupAggSink::CompactState {
   [[nodiscard]] static constexpr bool IsIntLikeKind(uint8_t kind) noexcept {
     return kind == kKindInt64 || kind == kKindDate || kind == kKindTime;
   }
+  [[nodiscard]] static constexpr bool IsNumericKind(uint8_t kind) noexcept {
+    return kind == kKindDec64 || kind == kKindDec128 ||
+           kind == kKindWideNumeric;
+  }
   // Pointers in state records borrow stable addresses until reset.
   std::deque<ExactF64Sum> sums;
+  std::deque<relational_detail::WideNumericSum> wide_numerics;
+
+  [[nodiscard]] static bool CompactAdmissibleChildType(AggregationType at,
+                                                       VT ct) noexcept {
+    const bool is_min_max = (at == AT::kMin || at == AT::kMax);
+    return ct == VT::kNull || ct == VT::kInt64 || ct == VT::kDouble ||
+           ct == VT::kNumeric ||
+           (is_min_max && (ct == VT::kDate || ct == VT::kTime));
+  }
+
+  [[nodiscard]] static bool HasReadableNumericStorage(
+      const CompactAggInputView& av) noexcept {
+    return (av.decimal_layout == DecimalLayout::kDec64 && av.i64 != nullptr) ||
+           (av.decimal_layout == DecimalLayout::kDec128 &&
+            av.dec128 != nullptr) ||
+           av.numeric != nullptr || av.numeric_words != nullptr;
+  }
+
+  [[nodiscard]] static Status ReadNumericAt(const CompactAggInputView& av,
+                                            size_t r,
+                                            Numeric128* out) noexcept {
+    if (av.decimal_layout == DecimalLayout::kDec64 && av.i64 != nullptr) {
+      *out = Decimal64ToNumeric(av.i64[r], av.decimal_scale);
+      return Status::kSuccess;
+    }
+    if (av.decimal_layout == DecimalLayout::kDec128 && av.dec128 != nullptr) {
+      *out = av.dec128[r].ToNumeric(av.decimal_scale);
+      return Status::kSuccess;
+    }
+    if (av.numeric != nullptr) {
+      *out = av.numeric[r].value.numeric_value;
+      return Status::kSuccess;
+    }
+    if (av.numeric_words != nullptr) {
+      const auto* value = std::bit_cast<const Numeric128*>(av.numeric_words[r]);
+      if (!value) return Status::kCorrupt;
+      *out = *value;
+      return Status::kSuccess;
+    }
+    return StatusError(SC::kInvalidArgument, "missing numeric column storage");
+  }
+
+  [[nodiscard]] static bool SameNumericCell(const CompactAggInputView& av,
+                                            size_t l, size_t r) noexcept {
+    if (av.decimal_layout == DecimalLayout::kDec64 && av.i64 != nullptr) {
+      return av.i64[l] == av.i64[r];
+    }
+    Numeric128 nl;
+    Numeric128 nr;
+    if (ReadNumericAt(av, l, &nl) != Status::kSuccess ||
+        ReadNumericAt(av, r, &nr) != Status::kSuccess) {
+      return false;
+    }
+    return nl.RawHi() == nr.RawHi() && nl.RawLo() == nr.RawLo() &&
+           nl.Scale() == nr.Scale();
+  }
+
+  [[nodiscard]] static int CompareWideNumeric(
+      relational_detail::WideNumericSum a,
+      relational_detail::WideNumericSum b) noexcept {
+    if (a.IsZero()) a.neg = false;
+    if (b.IsZero()) b.neg = false;
+    if (a.neg != b.neg) return a.neg ? -1 : 1;
+    const uint8_t target = std::max(a.scale, b.scale);
+    if (!a.MulPow10(static_cast<uint8_t>(target - a.scale)) ||
+        !b.MulPow10(static_cast<uint8_t>(target - b.scale))) {
+      const double da = a.ToDouble();
+      const double db = b.ToDouble();
+      if (da == db) return 0;
+      return da < db ? -1 : 1;
+    }
+    const int mag = relational_detail::WideNumericSum::CompareMag(a, b);
+    return a.neg ? -mag : mag;
+  }
+
+  [[nodiscard]] static bool ExceedsNumericBound(platform::Int128 v) noexcept {
+    const auto bits = static_cast<platform::UInt128>(v);
+    const platform::UInt128 mag = v < 0 ? (platform::UInt128{0} - bits) : bits;
+    return mag >= kNumericMaxUnscaledBound;
+  }
+
+  [[nodiscard]] static uint8_t LoadScale(const uint8_t* rec,
+                                         const AggFieldLayout& f) noexcept {
+    return f.has_scale ? rec[f.scale_offset] : uint8_t{0};
+  }
+  static void StoreScale(uint8_t* rec, const AggFieldLayout& f,
+                         uint8_t scale) noexcept {
+    if (f.has_scale) rec[f.scale_offset] = scale;
+  }
+  [[nodiscard]] static platform::UInt128 LoadUInt128(
+      const uint8_t* rec, const AggFieldLayout& f) noexcept {
+    return static_cast<platform::UInt128>(AggStateLayout::LoadInt128(rec, f));
+  }
+  static void StoreUInt128(uint8_t* rec, const AggFieldLayout& f,
+                           platform::UInt128 total) noexcept {
+    AggStateLayout::StoreInt128(rec, f, static_cast<platform::Int128>(total));
+  }
+  static void StoreNumericRaw(uint8_t* rec, const AggFieldLayout& f,
+                              const Numeric128& v) noexcept {
+    AggStateLayout::StoreI64(rec, f.value_offset,
+                             static_cast<int64_t>(v.RawLo()));
+    AggStateLayout::StoreI64(rec, f.high_offset, v.RawHi());
+    StoreScale(rec, f, v.Scale());
+  }
+  [[nodiscard]] static relational_detail::WideNumericSum* LoadWideNumeric(
+      const uint8_t* rec, const AggFieldLayout& f) noexcept {
+    static_assert(sizeof(relational_detail::WideNumericSum*) ==
+                  sizeof(int64_t));
+    return std::bit_cast<relational_detail::WideNumericSum*>(
+        AggStateLayout::LoadI64(rec, f.value_offset));
+  }
+  static void StoreWideNumeric(uint8_t* rec, const AggFieldLayout& f,
+                               relational_detail::WideNumericSum* p) noexcept {
+    static_assert(sizeof(relational_detail::WideNumericSum*) ==
+                  sizeof(int64_t));
+    AggStateLayout::StoreI64(rec, f.value_offset, std::bit_cast<int64_t>(p));
+  }
+  [[nodiscard]] static relational_detail::WideNumericSum LoadAsWideNumeric(
+      const uint8_t* rec, const AggFieldLayout& f, uint8_t kind) noexcept {
+    if (kind == kKindWideNumeric) return *LoadWideNumeric(rec, f);
+    const auto hi = AggStateLayout::LoadI64(rec, f.high_offset);
+    const auto lo =
+        static_cast<uint64_t>(AggStateLayout::LoadI64(rec, f.value_offset));
+    return relational_detail::WideNumericSum::FromRaw(hi, lo,
+                                                      LoadScale(rec, f));
+  }
+  [[nodiscard]] static StatusOr<Numeric128> LoadNumericValue(
+      const uint8_t* rec, const AggFieldLayout& f, uint8_t kind) {
+    if (kind == kKindDec128) {
+      return Numeric128::FromRaw(
+          AggStateLayout::LoadI64(rec, f.high_offset),
+          static_cast<uint64_t>(AggStateLayout::LoadI64(rec, f.value_offset)),
+          LoadScale(rec, f));
+    }
+    if (kind == kKindDec64) {
+      return LoadAsWideNumeric(rec, f, kind).ToNumeric128();
+    }
+    return LoadWideNumeric(rec, f)->ToNumeric128();
+  }
+  Status AddWideNumericInto(uint8_t* rec, const AggFieldLayout& f,
+                            uint8_t cur_k,
+                            const relational_detail::WideNumericSum& rhs,
+                            bool allow_wide_defer) {
+    if (!allow_wide_defer) {
+      relational_detail::WideNumericSum acc = LoadAsWideNumeric(rec, f, cur_k);
+      RETURN_IF_FAIL(acc.Add(rhs));
+      ASSIGN_OR_RETURN(Numeric128, narrow, acc.ToNumeric128());
+      StoreNumericRaw(rec, f, narrow);
+      SetKind(rec, f, kKindDec128);
+      return Status::kSuccess;
+    }
+    if (cur_k == kKindWideNumeric) {
+      return LoadWideNumeric(rec, f)->Add(rhs);
+    }
+    relational_detail::WideNumericSum acc = LoadAsWideNumeric(rec, f, cur_k);
+    RETURN_IF_FAIL(acc.Add(rhs));
+    relational_detail::WideNumericSum* slot = nullptr;
+    try {
+      slot = &wide_numerics.emplace_back(acc);
+    } catch (const std::bad_alloc&) {
+      return Status::kMemoryLimitExceeded;
+    }
+    StoreWideNumeric(rec, f, slot);
+    SetKind(rec, f, kKindWideNumeric);
+    return Status::kSuccess;
+  }
+  Status AddNumericValue(uint8_t* rec, const AggFieldLayout& f,
+                         const Numeric128& nv, bool allow_wide_defer) {
+    const uint8_t cur_k = GetKind(rec, f);
+    if (cur_k == kKindEmpty) {
+      StoreNumericRaw(rec, f, nv);
+      SetKind(rec, f, kKindDec128);
+      return Status::kSuccess;
+    }
+    if (cur_k == kKindDec128) {
+      const Numeric128 cur = Numeric128::FromRaw(
+          AggStateLayout::LoadI64(rec, f.high_offset),
+          static_cast<uint64_t>(AggStateLayout::LoadI64(rec, f.value_offset)),
+          LoadScale(rec, f));
+      const auto sum = Numeric128::Add(cur, nv);
+      if (sum.HasValue()) {
+        StoreNumericRaw(rec, f, sum.Value());
+        return Status::kSuccess;
+      }
+      if (!allow_wide_defer) return sum.GetStatus();
+    }
+    return AddWideNumericInto(
+        rec, f, cur_k, relational_detail::WideNumericSum::FromNumeric(nv),
+        allow_wide_defer);
+  }
+  Status AddDec64Value(uint8_t* rec, const AggFieldLayout& f, int64_t raw,
+                       uint8_t scale, uint32_t weight, bool allow_wide_defer) {
+    const uint8_t cur_k = GetKind(rec, f);
+    const platform::Int128 rhs = static_cast<platform::Int128>(raw) * weight;
+    if (cur_k == kKindEmpty) {
+      AggStateLayout::StoreInt128(rec, f, rhs);
+      StoreScale(rec, f, scale);
+      SetKind(rec, f, kKindDec64);
+      return Status::kSuccess;
+    }
+    if (cur_k == kKindDec64 && LoadScale(rec, f) == scale) {
+      const platform::Int128 cur = AggStateLayout::LoadInt128(rec, f);
+      platform::Int128 next = 0;
+      if (!__builtin_add_overflow(cur, rhs, &next)) {
+        if (!allow_wide_defer && ExceedsNumericBound(next)) {
+          return StatusError(SC::kInvalidArgument,
+                             "NUMERIC overflow in addition");
+        }
+        AggStateLayout::StoreInt128(rec, f, next);
+        return Status::kSuccess;
+      }
+    }
+    auto wrhs = relational_detail::WideNumericSum::FromInt128(rhs);
+    wrhs.scale = scale;
+    return AddWideNumericInto(rec, f, cur_k, wrhs, allow_wide_defer);
+  }
 
   static AggStateLayout BuildStateLayout(
       const CompactLayout& bindings,
@@ -4278,11 +4510,14 @@ struct OocGroupAggSink::CompactState {
         continue;
       }
       ValueType static_type = VT::kNull;
+      bool static_is_unsigned = false;
       if (rep < direct_slots.size() &&
           direct_slots[rep].child_slot.has_value() &&
           *direct_slots[rep].child_slot < input_schema.ColumnCount()) {
-        static_type =
-            input_schema.GetColumn(*direct_slots[rep].child_slot).Type();
+        const Column& col =
+            input_schema.GetColumn(*direct_slots[rep].child_slot);
+        static_type = col.Type();
+        static_is_unsigned = (static_type == VT::kInt64 && col.IsUnsigned());
       } else if (stage_outputs != nullptr && rep < stage_outputs->size() &&
                  (*stage_outputs)[rep] < stage_types.size()) {
         static_type = stage_types[(*stage_outputs)[rep]];
@@ -4291,7 +4526,11 @@ struct OocGroupAggSink::CompactState {
                                static_type == VT::kDate ||
                                static_type == VT::kTime;
       if (at == AT::kSum || at == AT::kAvg) {
-        if (static_type == VT::kInt64) {
+        if (static_type == VT::kInt64 && static_is_unsigned) {
+          specs[i].kind = JitStageAggKind::kSumInt64;
+          specs[i].meta_kind_byte = kKindUInt64;
+          specs[i].needs_count = true;
+        } else if (static_type == VT::kInt64) {
           specs[i].kind = JitStageAggKind::kSumInt64;
           specs[i].meta_kind_byte = kKindInt64;
           specs[i].needs_count = needs_count;
@@ -4300,12 +4539,21 @@ struct OocGroupAggSink::CompactState {
           specs[i].meta_kind_byte = kKindDouble;
           specs[i].lazy_exact_f64 = true;
           specs[i].needs_count = needs_count;
+        } else if (static_type == VT::kNumeric) {
+          specs[i].polymorphic = true;
+          specs[i].needs_scale = true;
+          specs[i].meta_kind_byte = kKindDec128;
+          specs[i].needs_count = true;
         } else {
           specs[i].polymorphic = true;
         }
       } else if (at == AT::kMin || at == AT::kMax) {
         const bool is_min = (at == AT::kMin);
-        if (is_int_like) {
+        if (static_type == VT::kInt64 && static_is_unsigned) {
+          specs[i].kind =
+              is_min ? JitStageAggKind::kMinInt64 : JitStageAggKind::kMaxInt64;
+          specs[i].meta_kind_byte = kKindUInt64;
+        } else if (is_int_like) {
           specs[i].kind =
               is_min ? JitStageAggKind::kMinInt64 : JitStageAggKind::kMaxInt64;
           specs[i].meta_kind_byte = IntExtremeKind(static_type);
@@ -4313,6 +4561,10 @@ struct OocGroupAggSink::CompactState {
           specs[i].kind = is_min ? JitStageAggKind::kMinDouble
                                  : JitStageAggKind::kMaxDouble;
           specs[i].meta_kind_byte = kKindDouble;
+        } else if (static_type == VT::kNumeric) {
+          specs[i].polymorphic = true;
+          specs[i].needs_scale = true;
+          specs[i].meta_kind_byte = kKindDec128;
         } else {
           specs[i].polymorphic = true;
         }
@@ -4325,10 +4577,17 @@ struct OocGroupAggSink::CompactState {
 
   static bool MatchesStaticKind(const AggFieldLayout& f,
                                 const CompactAggInputView& av) noexcept {
-    if (f.has_tag) return true;
+    if (f.has_tag) {
+      return f.has_scale ? (av.col_type == VT::kNumeric &&
+                            HasReadableNumericStorage(av))
+                         : (av.col_type != VT::kNumeric && !av.is_unsigned);
+    }
     switch (f.static_kind) {
       case kKindInt64:
-        return av.i64 != nullptr && av.col_type == VT::kInt64;
+        return av.i64 != nullptr && av.col_type == VT::kInt64 &&
+               !av.is_unsigned;
+      case kKindUInt64:
+        return av.i64 != nullptr && av.col_type == VT::kInt64 && av.is_unsigned;
       case kKindDate:
         return av.i64 != nullptr && av.col_type == VT::kDate;
       case kKindTime:
@@ -4575,6 +4834,7 @@ struct OocGroupAggSink::CompactState {
     std::vector<uint64_t>().swap(key_hashes);
     std::vector<uint64_t>().swap(state_words);
     sums.clear();
+    wide_numerics.clear();
     std::ranges::fill(initialized_sums, 0);
     std::vector<BucketEntry>().swap(buckets);
     std::string().swap(str_arena);
@@ -4945,14 +5205,37 @@ struct OocGroupAggSink::CompactState {
         return Value();
       }
       const platform::Int128 int_total =
-          kind == kKindInt64 ? AggStateLayout::LoadInt128(rec, f)
-                             : platform::Int128{0};
+          (kind == kKindInt64 || kind == kKindUInt64)
+              ? AggStateLayout::LoadInt128(rec, f)
+              : platform::Int128{0};
       const double f64 = kind == kKindDouble ? LoadDouble(rec, f) : 0.0;
       const ExactF64Sum* exact =
           kind == kKindExact ? LoadExact(rec, f) : nullptr;
+      const relational_detail::WideNumericSum* wide_num =
+          kind == kKindWideNumeric ? LoadWideNumeric(rec, f) : nullptr;
+      relational_detail::WideNumericSum dec64_wide;
+      uint8_t dec_kind = kind;
+      Numeric128 dec_val = Numeric128::Zero(0);
+      if (kind == kKindDec64) {
+        auto num_or = LoadNumericValue(rec, f, kind);
+        if (num_or.HasValue()) {
+          dec_val = num_or.Value();
+          dec_kind = kKindDec128;
+        } else {
+          dec64_wide = LoadAsWideNumeric(rec, f, kind);
+          wide_num = &dec64_wide;
+          dec_kind = kKindWideNumeric;
+        }
+      } else if (kind == kKindDec128) {
+        dec_val = Numeric128::FromRaw(
+            AggStateLayout::LoadI64(rec, f.high_offset),
+            static_cast<uint64_t>(AggStateLayout::LoadI64(rec, f.value_offset)),
+            LoadScale(rec, f));
+      }
       std::string bytes;
-      RETURN_IF_FAIL(SerializePartialFields(agg, kind, count, int_total, f64,
-                                            exact, &bytes));
+      RETURN_IF_FAIL(SerializePartialFields(agg, dec_kind, count, int_total,
+                                            f64, exact, &bytes, dec_val,
+                                            wide_num));
       return Value::Bytes(std::move(bytes));
     }
     switch (agg->GetType()) {
@@ -4962,6 +5245,13 @@ struct OocGroupAggSink::CompactState {
         if (count == 0) {
           return Value();
         }
+        if (IsNumericKind(kind)) {
+          ASSIGN_OR_RETURN(Numeric128, num, LoadNumericValue(rec, f, kind));
+          ASSIGN_OR_RETURN(
+              Numeric128, avg,
+              Numeric128::Divide(num, Numeric128::FromInt64(count, 0)));
+          return Value::Numeric(avg);
+        }
         return Value(SlotAverage(rec, f, kind, count));
       case AT::kSum:
         if (count == 0 || kind == kKindEmpty) {
@@ -4970,6 +5260,18 @@ struct OocGroupAggSink::CompactState {
         if (kind == kKindInt64) {
           return relational_detail::FinalizeInt64Sum(
               AggStateLayout::LoadInt128(rec, f));
+        }
+        if (kind == kKindUInt64) {
+          const platform::UInt128 u = LoadUInt128(rec, f);
+          if (u > platform::UInt128{UINT64_MAX}) {
+            return StatusError(SC::kIsInfinity, "uint64 overflow in SUM");
+          }
+          return Value(static_cast<int64_t>(static_cast<uint64_t>(u)))
+              .WithUnsigned();
+        }
+        if (IsNumericKind(kind)) {
+          ASSIGN_OR_RETURN(Numeric128, num, LoadNumericValue(rec, f, kind));
+          return Value::Numeric(num);
         }
         if (kind == kKindDouble) {
           return Value(LoadDouble(rec, f));
@@ -4987,6 +5289,17 @@ struct OocGroupAggSink::CompactState {
         }
         if (count == 0 || kind == kKindEmpty) {
           return Value();
+        }
+        if (kind == kKindDec128) {
+          return Value::Numeric(
+              Numeric128::FromRaw(AggStateLayout::LoadI64(rec, f.high_offset),
+                                  static_cast<uint64_t>(AggStateLayout::LoadI64(
+                                      rec, f.value_offset)),
+                                  LoadScale(rec, f)));
+        }
+        if (kind == kKindUInt64) {
+          return Value(AggStateLayout::LoadI64(rec, f.value_offset))
+              .WithUnsigned();
         }
         if (kind == kKindDate) {
           return Value::DateFromDays(
@@ -5147,16 +5460,41 @@ struct OocGroupAggSink::CompactState {
       }
       return Status::kSuccess;
     }
+    const bool allow_wide_defer =
+        agg->GetPartialMode() != PartialAggMode::kNone;
     if (dk == kKindEmpty && dst_cnt == 0) {
-      if (df.has_value && sf.has_value) {
-        AggStateLayout::StoreI64(
-            dst_rec, df.value_offset,
-            AggStateLayout::LoadI64(src_rec, sf.value_offset));
-      }
-      if (df.has_high && sf.has_high) {
-        AggStateLayout::StoreI64(
-            dst_rec, df.high_offset,
-            AggStateLayout::LoadI64(src_rec, sf.high_offset));
+      if (sk == kKindWideNumeric) {
+        if (!allow_wide_defer) {
+          ASSIGN_OR_RETURN(Numeric128, narrow,
+                           LoadWideNumeric(src_rec, sf)->ToNumeric128());
+          StoreNumericRaw(dst_rec, df, narrow);
+          SetKind(dst_rec, df, kKindDec128);
+          if (df.has_count) {
+            AggStateLayout::StoreI64(dst_rec, df.count_offset, src_cnt);
+          }
+          return Status::kSuccess;
+        }
+        relational_detail::WideNumericSum* w = nullptr;
+        try {
+          w = &wide_numerics.emplace_back(*LoadWideNumeric(src_rec, sf));
+        } catch (const std::bad_alloc&) {
+          return Status::kMemoryLimitExceeded;
+        }
+        StoreWideNumeric(dst_rec, df, w);
+      } else {
+        if (df.has_value && sf.has_value) {
+          AggStateLayout::StoreI64(
+              dst_rec, df.value_offset,
+              AggStateLayout::LoadI64(src_rec, sf.value_offset));
+        }
+        if (df.has_high && sf.has_high) {
+          AggStateLayout::StoreI64(
+              dst_rec, df.high_offset,
+              AggStateLayout::LoadI64(src_rec, sf.high_offset));
+        }
+        if (df.has_scale && sf.has_scale) {
+          StoreScale(dst_rec, df, LoadScale(src_rec, sf));
+        }
       }
       if (df.has_count) {
         AggStateLayout::StoreI64(dst_rec, df.count_offset, src_cnt);
@@ -5167,6 +5505,72 @@ struct OocGroupAggSink::CompactState {
     switch (t) {
       case AT::kSum:
       case AT::kAvg:
+        if (IsNumericKind(dk) || IsNumericKind(sk)) {
+          if (dk == kKindDec64 && sk == kKindDec64 &&
+              LoadScale(dst_rec, df) == LoadScale(src_rec, sf)) {
+            const platform::Int128 a = AggStateLayout::LoadInt128(dst_rec, df);
+            const platform::Int128 b = AggStateLayout::LoadInt128(src_rec, sf);
+            platform::Int128 next = 0;
+            if (!__builtin_add_overflow(a, b, &next)) {
+              if (!allow_wide_defer && ExceedsNumericBound(next)) {
+                return StatusError(SC::kInvalidArgument,
+                                   "NUMERIC overflow in addition");
+              }
+              AggStateLayout::StoreInt128(dst_rec, df, next);
+              if (df.has_count) {
+                AggStateLayout::StoreI64(dst_rec, df.count_offset,
+                                         dst_cnt + src_cnt);
+              }
+              return Status::kSuccess;
+            }
+          }
+          if (dk == kKindDec128 && sk == kKindDec128) {
+            const Numeric128 dn = Numeric128::FromRaw(
+                AggStateLayout::LoadI64(dst_rec, df.high_offset),
+                static_cast<uint64_t>(
+                    AggStateLayout::LoadI64(dst_rec, df.value_offset)),
+                LoadScale(dst_rec, df));
+            const Numeric128 sn = Numeric128::FromRaw(
+                AggStateLayout::LoadI64(src_rec, sf.high_offset),
+                static_cast<uint64_t>(
+                    AggStateLayout::LoadI64(src_rec, sf.value_offset)),
+                LoadScale(src_rec, sf));
+            const auto sum = Numeric128::Add(dn, sn);
+            if (sum.HasValue()) {
+              StoreNumericRaw(dst_rec, df, sum.Value());
+              if (df.has_count) {
+                AggStateLayout::StoreI64(dst_rec, df.count_offset,
+                                         dst_cnt + src_cnt);
+              }
+              return Status::kSuccess;
+            }
+            if (!allow_wide_defer) return sum.GetStatus();
+          }
+          RETURN_IF_FAIL(AddWideNumericInto(dst_rec, df, dk,
+                                            LoadAsWideNumeric(src_rec, sf, sk),
+                                            allow_wide_defer));
+          if (df.has_count) {
+            AggStateLayout::StoreI64(dst_rec, df.count_offset,
+                                     dst_cnt + src_cnt);
+          }
+          return Status::kSuccess;
+        }
+        if (dk == kKindUInt64 && sk == kKindUInt64) {
+          const platform::UInt128 next =
+              LoadUInt128(dst_rec, df) + LoadUInt128(src_rec, sf);
+          const PartialAggMode pmode = agg->GetPartialMode();
+          if (t == AT::kSum && pmode != PartialAggMode::kPartial &&
+              pmode != PartialAggMode::kCombine &&
+              next > platform::UInt128{UINT64_MAX}) {
+            return StatusError(SC::kIsInfinity, "uint64 overflow in SUM");
+          }
+          StoreUInt128(dst_rec, df, next);
+          if (df.has_count) {
+            AggStateLayout::StoreI64(dst_rec, df.count_offset,
+                                     dst_cnt + src_cnt);
+          }
+          return Status::kSuccess;
+        }
         if (dk == kKindDouble || sk == kKindDouble) {
           const double dval =
               (dk == kKindDouble)
@@ -5208,6 +5612,42 @@ struct OocGroupAggSink::CompactState {
         const bool is_min = (t == AT::kMin);
         if (dk == kKindNan || sk == kKindNan) {
           SetKind(dst_rec, df, kKindNan);
+          if (df.has_count) {
+            AggStateLayout::StoreI64(dst_rec, df.count_offset,
+                                     dst_cnt + src_cnt);
+          }
+          return Status::kSuccess;
+        }
+        if (dk == kKindDec128 && sk == kKindDec128) {
+          const Numeric128 dn = Numeric128::FromRaw(
+              AggStateLayout::LoadI64(dst_rec, df.high_offset),
+              static_cast<uint64_t>(
+                  AggStateLayout::LoadI64(dst_rec, df.value_offset)),
+              LoadScale(dst_rec, df));
+          const Numeric128 sn = Numeric128::FromRaw(
+              AggStateLayout::LoadI64(src_rec, sf.high_offset),
+              static_cast<uint64_t>(
+                  AggStateLayout::LoadI64(src_rec, sf.value_offset)),
+              LoadScale(src_rec, sf));
+          const int cmp = Numeric128::Compare(sn, dn);
+          if (is_min ? (cmp < 0) : (cmp > 0)) {
+            StoreNumericRaw(dst_rec, df, sn);
+          }
+          if (df.has_count) {
+            AggStateLayout::StoreI64(dst_rec, df.count_offset,
+                                     dst_cnt + src_cnt);
+          }
+          return Status::kSuccess;
+        }
+        if (dk == kKindUInt64 && sk == kKindUInt64) {
+          const auto dv = static_cast<uint64_t>(
+              AggStateLayout::LoadI64(dst_rec, df.value_offset));
+          const auto sv = static_cast<uint64_t>(
+              AggStateLayout::LoadI64(src_rec, sf.value_offset));
+          if (is_min ? (sv < dv) : (sv > dv)) {
+            AggStateLayout::StoreI64(dst_rec, df.value_offset,
+                                     static_cast<int64_t>(sv));
+          }
           if (df.has_count) {
             AggStateLayout::StoreI64(dst_rec, df.count_offset,
                                      dst_cnt + src_cnt);
@@ -5333,11 +5773,11 @@ struct OocGroupAggSink::CompactState {
     return true;
   }
 
-  static Status SerializePartialFields(const AggregateExpression* agg,
-                                       uint8_t kind, int64_t count,
-                                       platform::Int128 int_total, double f64,
-                                       const ExactF64Sum* exact,
-                                       std::string* dst) {
+  static Status SerializePartialFields(
+      const AggregateExpression* agg, uint8_t kind, int64_t count,
+      platform::Int128 int_total, double f64, const ExactF64Sum* exact,
+      std::string* dst, Numeric128 numeric_val = Numeric128::Zero(0),
+      const relational_detail::WideNumericSum* wide_num = nullptr) {
     if (agg == nullptr) {
       return Status::kSuccess;
     }
@@ -5353,6 +5793,32 @@ struct OocGroupAggSink::CompactState {
         AggAcc acc(agg);
         acc.count = count;
         if (kind == kKindInt64) acc.int_total = int_total;
+        if (kind == kKindUInt64) {
+          if (agg->GetType() == AT::kAvg) {
+            try {
+              relational_detail::AddInt128ToExactSum(acc.Floating(), int_total);
+            } catch (const std::bad_alloc&) {
+              return Status::kMemoryLimitExceeded;
+            }
+            acc.total_is_double = true;
+          } else {
+            const PartialAggMode pmode = agg->GetPartialMode();
+            if (pmode != PartialAggMode::kPartial &&
+                pmode != PartialAggMode::kCombine &&
+                (int_total < 0 || int_total > platform::Int128{UINT64_MAX})) {
+              return StatusError(SC::kIsInfinity, "uint64 overflow in SUM");
+            }
+            acc.int_total = int_total;
+            acc.sum_is_uint64 = true;
+          }
+        }
+        if (kind == kKindDec128) {
+          acc.numeric_total = numeric_val;
+          acc.total_is_numeric = true;
+        }
+        if (kind == kKindWideNumeric && wide_num != nullptr) {
+          acc.SetWideNumeric(*wide_num);
+        }
         if (kind == kKindDouble) {
           acc.Floating().Add(f64);
           acc.total_is_double = true;
@@ -5372,7 +5838,11 @@ struct OocGroupAggSink::CompactState {
         if (kind == kKindNan) {
           extreme = Value(std::numeric_limits<double>::quiet_NaN());
         } else if (count > 0 && kind != kKindEmpty) {
-          if (kind == kKindDate) {
+          if (kind == kKindDec128) {
+            extreme = Value::Numeric(numeric_val);
+          } else if (kind == kKindUInt64) {
+            extreme = Value(static_cast<int64_t>(int_total)).WithUnsigned();
+          } else if (kind == kKindDate) {
             extreme = Value::DateFromDays(static_cast<int64_t>(int_total));
           } else if (kind == kKindTime) {
             extreme = Value::TimeFromNanos(static_cast<int64_t>(int_total));
@@ -5405,7 +5875,30 @@ struct OocGroupAggSink::CompactState {
         (kind == kKindDouble && f.has_value) ? LoadDouble(rec, f) : 0.0;
     const ExactF64Sum* exact =
         (kind == kKindExact && f.has_value) ? LoadExact(rec, f) : nullptr;
-    return SerializePartialFields(agg, kind, count, int_total, f64, exact, dst);
+    const relational_detail::WideNumericSum* wide_num =
+        (kind == kKindWideNumeric && f.has_value) ? LoadWideNumeric(rec, f)
+                                                  : nullptr;
+    relational_detail::WideNumericSum dec64_wide;
+    uint8_t out_kind = kind;
+    Numeric128 dec_val = Numeric128::Zero(0);
+    if (kind == kKindDec64) {
+      auto num_or = LoadNumericValue(rec, f, kind);
+      if (num_or.HasValue()) {
+        dec_val = num_or.Value();
+        out_kind = kKindDec128;
+      } else {
+        dec64_wide = LoadAsWideNumeric(rec, f, kind);
+        wide_num = &dec64_wide;
+        out_kind = kKindWideNumeric;
+      }
+    } else if (kind == kKindDec128) {
+      dec_val = Numeric128::FromRaw(
+          AggStateLayout::LoadI64(rec, f.high_offset),
+          static_cast<uint64_t>(AggStateLayout::LoadI64(rec, f.value_offset)),
+          LoadScale(rec, f));
+    }
+    return SerializePartialFields(agg, out_kind, count, int_total, f64, exact,
+                                  dst, dec_val, wide_num);
   }
 
   StatusOr<Row> PackGroupPartial(
@@ -5455,6 +5948,7 @@ struct OocGroupAggSink::CompactState {
       }
     }
     std::optional<ExactF64Sum> exact_tmp;
+    Numeric128 dec_val = Numeric128::Zero(0);
     for (size_t a : layout.updates) {
       const AggregateExpression* agg = aggs[a];
       if (agg == nullptr) {
@@ -5468,6 +5962,7 @@ struct OocGroupAggSink::CompactState {
       platform::Int128 int_total = 0;
       double f64 = 0.0;
       const ExactF64Sum* exact = nullptr;
+      dec_val = Numeric128::Zero(0);
       const bool is_null = av.all_null || (av.has_nulls && av.IsNull(r));
       if (!is_null) {
         switch (av.agg_type) {
@@ -5500,6 +5995,15 @@ struct OocGroupAggSink::CompactState {
                 exact = &*exact_tmp;
                 kind = kKindExact;
               }
+            } else if (av.col_type == VT::kNumeric) {
+              RETURN_IF_FAIL(ReadNumericAt(av, r, &dec_val));
+              kind = kKindDec128;
+              count = 1;
+            } else if (av.i64 != nullptr && av.is_unsigned) {
+              int_total = static_cast<platform::Int128>(
+                  static_cast<uint64_t>(av.i64[r]));
+              kind = kKindUInt64;
+              count = 1;
             } else if (av.i64 != nullptr) {
               int_total = static_cast<platform::Int128>(av.i64[r]);
               kind = kKindInt64;
@@ -5520,7 +6024,16 @@ struct OocGroupAggSink::CompactState {
             break;
           case AT::kMin:
           case AT::kMax:
-            if (av.i64 != nullptr) {
+            if (av.col_type == VT::kNumeric) {
+              RETURN_IF_FAIL(ReadNumericAt(av, r, &dec_val));
+              kind = kKindDec128;
+              count = 1;
+            } else if (av.i64 != nullptr && av.is_unsigned) {
+              int_total = static_cast<platform::Int128>(
+                  static_cast<uint64_t>(av.i64[r]));
+              kind = kKindUInt64;
+              count = 1;
+            } else if (av.i64 != nullptr) {
               int_total = static_cast<platform::Int128>(av.i64[r]);
               kind = IntExtremeKind(av.col_type);
               count = 1;
@@ -5542,7 +6055,7 @@ struct OocGroupAggSink::CompactState {
       }
       blob->clear();
       RETURN_IF_FAIL(SerializePartialFields(agg, kind, count, int_total, f64,
-                                            exact, blob));
+                                            exact, blob, dec_val));
       packed.emplace_back(std::move(*blob));
     }
     return Row(std::move(packed));
@@ -5716,6 +6229,12 @@ struct OocGroupAggSink::CompactState {
       return std::numeric_limits<double>::quiet_NaN();
     }
     if (kind == kKindExact) return LoadExact(rec, f)->Round();
+    if (IsNumericKind(kind)) return LoadAsWideNumeric(rec, f, kind).ToDouble();
+    if (kind == kKindUInt64) {
+      return f.has_high ? static_cast<double>(LoadUInt128(rec, f))
+                        : static_cast<double>(static_cast<uint64_t>(
+                              AggStateLayout::LoadI64(rec, f.value_offset)));
+    }
     return (kind == kKindDouble) ? LoadDouble(rec, f)
                                  : static_cast<double>(AggStateLayout::LoadI64(
                                        rec, f.value_offset));
@@ -5727,6 +6246,9 @@ struct OocGroupAggSink::CompactState {
     if (kind == kKindInt64)
       return relational_detail::FinalizeInt128Avg(
           AggStateLayout::LoadInt128(rec, f), count);
+    if (kind == kKindUInt64)
+      return static_cast<double>(LoadUInt128(rec, f)) /
+             static_cast<double>(count);
     return SlotAsDouble(rec, f, kind) / static_cast<double>(count);
   }
 
@@ -5946,16 +6468,24 @@ struct OocGroupAggSink::CompactState {
           }
           case AT::kAvg: {
             bool any_valid = false;
+            bool seen_numeric = false;
             const AggFieldLayout& f = state_layout.fields[SlotIndex(a)];
             for (uint32_t i = 0; i < count; ++i) {
               const uint8_t* rec = GroupPtr(gids[base + i]);
               const uint8_t kind = GetKind(rec, f);
               const int64_t cnt = GetEffectiveCount(rec, f, kind);
+              if (IsNumericKind(kind) && cnt != 0) {
+                seen_numeric = true;
+                break;
+              }
               null_buf[i] = cnt == 0 ? 1U : 0U;
               dbl_buf[i] = cnt == 0 ? 0.0 : SlotAverage(rec, f, kind, cnt);
               any_valid |= (cnt != 0);
             }
-            if (!any_valid) {
+            if (seen_numeric) {
+              ASSIGN_OR_RETURN(TileColumnView, cv, emit_finished_rows());
+              cols.push_back(cv);
+            } else if (!any_valid) {
               ASSIGN_OR_RETURN(TileColumnView, cv,
                                MakeSchemaNullCol(sc, count, arena));
               cols.push_back(cv);
@@ -5984,6 +6514,7 @@ struct OocGroupAggSink::CompactState {
             bool seen_date = false;
             bool seen_time = false;
             bool seen_dbl = false;
+            bool seen_other = false;
             for (uint32_t i = 0; i < count; ++i) {
               const uint8_t* rec = GroupPtr(gids[base + i]);
               const uint8_t kind = GetKind(rec, f);
@@ -5997,6 +6528,10 @@ struct OocGroupAggSink::CompactState {
               if (cnt == 0 || kind == kKindEmpty) {
                 null_buf[i] = 1U;
                 continue;
+              }
+              if (IsNumericKind(kind) || kind == kKindUInt64) {
+                seen_other = true;
+                break;
               }
               null_buf[i] = 0U;
               if (kind == kKindInt64) {
@@ -6028,7 +6563,10 @@ struct OocGroupAggSink::CompactState {
             const int modes =
                 static_cast<int>(seen_int) + static_cast<int>(seen_date) +
                 static_cast<int>(seen_time) + static_cast<int>(seen_dbl);
-            if (modes == 0) {
+            if (seen_other) {
+              ASSIGN_OR_RETURN(TileColumnView, cv, emit_finished_rows());
+              cols.push_back(cv);
+            } else if (modes == 0) {
               ASSIGN_OR_RETURN(TileColumnView, cv,
                                MakeSchemaNullCol(sc, count, arena));
               cols.push_back(cv);
@@ -6088,6 +6626,7 @@ struct OocGroupAggSink::CompactState {
           aggs[a]->GetPartialMode() != PartialAggMode::kCombine &&
           (agg_expected_types[a] == VT::kInt64 ||
            agg_expected_types[a] == VT::kDouble ||
+           agg_expected_types[a] == VT::kNumeric ||
            agg_expected_types[a] == VT::kNull)) {
         const AggFieldLayout& f = state_layout.fields[SlotIndex(a)];
         for (size_t g = 0; g < num_groups; ++g) {
@@ -6096,14 +6635,21 @@ struct OocGroupAggSink::CompactState {
           }
           const uint8_t* rec = GroupPtr(g);
           const uint8_t kind = GetKind(rec, f);
-          if (kind == kKindInt64 && GetEffectiveCount(rec, f, kind) > 0) {
+          if (GetEffectiveCount(rec, f, kind) <= 0) continue;
+          if (kind == kKindInt64) {
             auto total = relational_detail::FinalizeInt64Sum(
                 AggStateLayout::LoadInt128(rec, f));
             if (!total.HasValue()) return total.GetStatus();
-          }
-          if (kind == kKindExact && GetEffectiveCount(rec, f, kind) > 0 &&
-              !LoadExact(rec, f)->InfiniteInput() &&
-              std::isinf(LoadExact(rec, f)->Round())) {
+          } else if (kind == kKindUInt64) {
+            if (LoadUInt128(rec, f) > platform::UInt128{UINT64_MAX}) {
+              return StatusError(SC::kIsInfinity, "uint64 overflow in SUM");
+            }
+          } else if (kind == kKindDec64 || kind == kKindWideNumeric) {
+            auto num = LoadNumericValue(rec, f, kind);
+            if (!num.HasValue()) return num.GetStatus();
+          } else if (kind == kKindExact &&
+                     !LoadExact(rec, f)->InfiniteInput() &&
+                     std::isinf(LoadExact(rec, f)->Round())) {
             return StatusError(SC::kIsInfinity,
                                "SUM overflow: result is infinite");
           }
@@ -6266,6 +6812,21 @@ struct OocGroupAggSink::CompactState {
             }
             break;
           }
+          if (IsNumericKind(ka) && IsNumericKind(kb)) {
+            const auto va = LoadNumericValue(ra, f, ka);
+            const auto vb = LoadNumericValue(rb, f, kb);
+            if (va.HasValue() && vb.HasValue()) {
+              const auto aa =
+                  Numeric128::Divide(va.Value(), Numeric128::FromInt64(ca, 0));
+              const auto ab =
+                  Numeric128::Divide(vb.Value(), Numeric128::FromInt64(cb, 0));
+              if (aa.HasValue() && ab.HasValue()) {
+                const int cmp = Numeric128::Compare(aa.Value(), ab.Value());
+                if (cmp != 0) return tk.ascending ? cmp : -cmp;
+                break;
+              }
+            }
+          }
           const double va = SlotAverage(ra, f, ka, ca);
           const double vb = SlotAverage(rb, f, kb, cb);
           if (const int c = cmp_f64(va, vb, tk.ascending); c != 0) {
@@ -6282,6 +6843,32 @@ struct OocGroupAggSink::CompactState {
             if (const int nc = cmp_null(a_null, b_null, tk.nulls_first);
                 nc != 0) {
               return nc;
+            }
+            break;
+          }
+          if (IsNumericKind(ka) && IsNumericKind(kb)) {
+            const auto va = LoadNumericValue(ra, f, ka);
+            const auto vb = LoadNumericValue(rb, f, kb);
+            const int cmp =
+                (va.HasValue() && vb.HasValue())
+                    ? Numeric128::Compare(va.Value(), vb.Value())
+                    : CompareWideNumeric(LoadAsWideNumeric(ra, f, ka),
+                                         LoadAsWideNumeric(rb, f, kb));
+            if (cmp != 0) return tk.ascending ? cmp : -cmp;
+            break;
+          }
+          if (ka == kKindUInt64 && kb == kKindUInt64) {
+            const auto ua =
+                f.has_high ? LoadUInt128(ra, f)
+                           : platform::UInt128{static_cast<uint64_t>(
+                                 AggStateLayout::LoadI64(ra, f.value_offset))};
+            const auto ub =
+                f.has_high ? LoadUInt128(rb, f)
+                           : platform::UInt128{static_cast<uint64_t>(
+                                 AggStateLayout::LoadI64(rb, f.value_offset))};
+            if (ua != ub) {
+              const int c = ua < ub ? -1 : 1;
+              return tk.ascending ? c : -c;
             }
             break;
           }
@@ -7170,12 +7757,20 @@ void OocGroupAggSink::SetGroupEstimate(size_t domain, size_t rows) {
       group_keys_.size() > CompactState::kMaxCompactKeys)
     return;
   BindAggregateInputs();
-  for (const auto* agg : aggregates_) {
+  for (size_t ai = 0; ai < aggregates_.size(); ++ai) {
+    const auto* agg = aggregates_[ai];
     if (!agg ||
         (!LambAggregateTraits::SimpleRawInput(*agg) &&
          !LambAggregateTraits::IsPartialSumAvgInput(*agg)) ||
         !LambAggregateTraits::CompactKind(agg->GetType()))
       return;
+    if (const auto* cs = ChildStage(ai)) {
+      if (agg->GetType() != AT::kCount && !cs->stage.program.code.empty() &&
+          !CompactState::CompactAdmissibleChildType(
+              agg->GetType(), cs->stage.program.code.back().type)) {
+        return;
+      }
+    }
   }
   if (!compact_layout_) BuildLayout();
   group_domain_ = domain;
@@ -7446,14 +8041,10 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
       continue;
     }
     if (const auto* cs = ChildStage(ai)) {
-      if (agg->GetType() != AT::kCount && !cs->stage.program.code.empty()) {
-        const VT ct = cs->stage.program.code.back().type;
-        const bool is_min_max =
-            agg->GetType() == AT::kMin || agg->GetType() == AT::kMax;
-        const bool compact_type_ok =
-            ct == VT::kNull || ct == VT::kInt64 || ct == VT::kDouble ||
-            (is_min_max && (ct == VT::kDate || ct == VT::kTime));
-        if (!compact_type_ok) compact_capable_ = false;
+      if (agg->GetType() != AT::kCount && !cs->stage.program.code.empty() &&
+          !CompactState::CompactAdmissibleChildType(
+              agg->GetType(), cs->stage.program.code.back().type)) {
+        compact_capable_ = false;
       }
       continue;
     }
@@ -7839,6 +8430,43 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
         case AT::kAvg:
           if (kind == CompactState::kKindInt64) {
             dst->int_total = AggStateLayout::LoadInt128(rec, f);
+          } else if (kind == CompactState::kKindUInt64) {
+            const platform::UInt128 u = CompactState::LoadUInt128(rec, f);
+            if (aggregates_[a]->GetType() == AT::kAvg) {
+              try {
+                relational_detail::AddInt128ToExactSum(
+                    dst->Floating(), static_cast<platform::Int128>(u));
+              } catch (const std::bad_alloc&) {
+                return Status::kMemoryLimitExceeded;
+              }
+              dst->total_is_double = true;
+            } else {
+              const PartialAggMode pmode = aggregates_[a]->GetPartialMode();
+              if (pmode != PartialAggMode::kPartial &&
+                  pmode != PartialAggMode::kCombine &&
+                  u > platform::UInt128{UINT64_MAX}) {
+                return StatusError(SC::kIsInfinity, "uint64 overflow in SUM");
+              }
+              dst->sum_is_uint64 = true;
+              dst->int_total = static_cast<platform::Int128>(u);
+            }
+          } else if (kind == CompactState::kKindDec128) {
+            dst->total_is_numeric = true;
+            dst->numeric_total = Numeric128::FromRaw(
+                AggStateLayout::LoadI64(rec, f.high_offset),
+                static_cast<uint64_t>(
+                    AggStateLayout::LoadI64(rec, f.value_offset)),
+                CompactState::LoadScale(rec, f));
+          } else if (kind == CompactState::kKindDec64 ||
+                     kind == CompactState::kKindWideNumeric) {
+            auto num_or = CompactState::LoadNumericValue(rec, f, kind);
+            if (num_or.HasValue()) {
+              dst->total_is_numeric = true;
+              dst->numeric_total = num_or.Value();
+            } else {
+              dst->SetWideNumeric(
+                  CompactState::LoadAsWideNumeric(rec, f, kind));
+            }
           } else if (kind == CompactState::kKindDouble) {
             dst->Floating().Add(CompactState::LoadDouble(rec, f));
             dst->total_is_double = true;
@@ -7852,7 +8480,16 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
         case AT::kMin:
         case AT::kMax:
           dst->saw_nan_ = (kind == CompactState::kKindNan);
-          if (kind == CompactState::kKindDate) {
+          if (kind == CompactState::kKindDec128) {
+            dst->extreme = Value::Numeric(Numeric128::FromRaw(
+                AggStateLayout::LoadI64(rec, f.high_offset),
+                static_cast<uint64_t>(
+                    AggStateLayout::LoadI64(rec, f.value_offset)),
+                CompactState::LoadScale(rec, f)));
+          } else if (kind == CompactState::kKindUInt64) {
+            dst->extreme = Value(AggStateLayout::LoadI64(rec, f.value_offset))
+                               .WithUnsigned();
+          } else if (kind == CompactState::kKindDate) {
             dst->extreme = Value::DateFromDays(
                 AggStateLayout::LoadI64(rec, f.value_offset));
           } else if (kind == CompactState::kKindTime) {
@@ -8038,6 +8675,11 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(PipelineContext* ctx,
   }
   if (child_stages_ && child_stages_->has_numeric) {
     return Status::kSuccess;
+  }
+  for (const auto& f : sl.fields) {
+    if (f.has_scale || f.static_kind == CompactState::kKindUInt64) {
+      return Status::kSuccess;
+    }
   }
   for (size_t a = 0; a < aggregates_.size(); ++a) {
     if (aggregates_[a] == nullptr) continue;
@@ -9248,11 +9890,14 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     if (v.agg_type == AT::kCount || v.all_null) {
       continue;
     }
-    if (ctype == VT::kInt64 && col.is_unsigned) {
+    const AggFieldLayout& f =
+        compact_->state_layout.fields[compact_->SlotIndex(a)];
+    if (ctype == VT::kInt64 && col.is_unsigned &&
+        f.static_kind != CompactState::kKindUInt64) {
       return demote();
     }
     if (!multiplicities.empty() && v.agg_type == AT::kSum &&
-        ctype != VT::kInt64)
+        (ctype != VT::kInt64 || col.is_unsigned))
       return demote();
     const bool is_sum_avg = (v.agg_type == AT::kSum || v.agg_type == AT::kAvg);
     const bool is_min_max = (v.agg_type == AT::kMin || v.agg_type == AT::kMax);
@@ -9260,14 +9905,14 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       const bool int_ok =
           ctype == VT::kInt64 ||
           (is_min_max && (ctype == VT::kDate || ctype == VT::kTime));
-      if (!(int_ok && v.i64) && !(ctype == VT::kDouble && v.f64))
+      const bool num_ok = ctype == VT::kNumeric && f.has_scale &&
+                          CompactState::HasReadableNumericStorage(v);
+      if (!(int_ok && v.i64) && !(ctype == VT::kDouble && v.f64) && !num_ok)
         return demote();
       if (compact_->agg_expected_types[a] != VT::kNull &&
           compact_->agg_expected_types[a] != ctype) {
         return demote();
       }
-      const AggFieldLayout& f =
-          compact_->state_layout.fields[compact_->SlotIndex(a)];
       if (!CompactState::MatchesStaticKind(f, v)) {
         return demote();
       }
@@ -9600,6 +10245,56 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                 AggStateLayout::LoadI64(rec, f.count_offset) + hdr.count);
             break;
           }
+          if (av.col_type == VT::kNumeric) {
+            const bool allow_wide_defer =
+                aggregates_[updates[a]]->GetPartialMode() !=
+                PartialAggMode::kNone;
+            if (av.decimal_layout == DecimalLayout::kDec64 &&
+                av.i64 != nullptr) {
+              RETURN_IF_FAIL(compact_->AddDec64Value(rec, f, av.i64[r],
+                                                     av.decimal_scale, weight,
+                                                     allow_wide_defer));
+            } else {
+              Numeric128 nv;
+              RETURN_IF_FAIL(CompactState::ReadNumericAt(av, r, &nv));
+              for (uint32_t k = 0; k < weight; ++k) {
+                RETURN_IF_FAIL(
+                    compact_->AddNumericValue(rec, f, nv, allow_wide_defer));
+              }
+            }
+            if (f.has_count) {
+              AggStateLayout::StoreI64(
+                  rec, f.count_offset,
+                  AggStateLayout::LoadI64(rec, f.count_offset) + weight);
+            }
+            break;
+          }
+          if (av.i64 != nullptr && av.is_unsigned) {
+            const uint8_t cur_k = compact_->GetKind(rec, f);
+            const platform::UInt128 prior =
+                cur_k == CompactState::kKindEmpty
+                    ? platform::UInt128{0}
+                    : CompactState::LoadUInt128(rec, f);
+            const platform::UInt128 next =
+                prior + static_cast<platform::UInt128>(
+                            static_cast<uint64_t>(av.i64[r])) *
+                            weight;
+            const PartialAggMode pmode =
+                aggregates_[updates[a]]->GetPartialMode();
+            if (av.agg_type == AT::kSum && pmode != PartialAggMode::kPartial &&
+                pmode != PartialAggMode::kCombine &&
+                next > platform::UInt128{UINT64_MAX}) {
+              return StatusError(SC::kIsInfinity, "uint64 overflow in SUM");
+            }
+            CompactState::StoreUInt128(rec, f, next);
+            compact_->SetKind(rec, f, CompactState::kKindUInt64);
+            if (f.has_count) {
+              AggStateLayout::StoreI64(
+                  rec, f.count_offset,
+                  AggStateLayout::LoadI64(rec, f.count_offset) + weight);
+            }
+            break;
+          }
           if (av.i64 != nullptr) {
             const uint8_t cur_k = compact_->GetKind(rec, f);
             const platform::Int128 prior =
@@ -9624,7 +10319,48 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         case AT::kMax: {
           const bool is_min = (av.agg_type == AT::kMin);
           const uint8_t cur_k = compact_->GetKind(rec, f);
-          if (av.i64 != nullptr) {
+          if (av.col_type == VT::kNumeric) {
+            Numeric128 nv;
+            RETURN_IF_FAIL(CompactState::ReadNumericAt(av, r, &nv));
+            if (cur_k == CompactState::kKindEmpty) {
+              compact_->SetKind(rec, f, CompactState::kKindDec128);
+              CompactState::StoreNumericRaw(rec, f, nv);
+            } else {
+              const Numeric128 cur = Numeric128::FromRaw(
+                  AggStateLayout::LoadI64(rec, f.high_offset),
+                  static_cast<uint64_t>(
+                      AggStateLayout::LoadI64(rec, f.value_offset)),
+                  CompactState::LoadScale(rec, f));
+              const int cmp = Numeric128::Compare(nv, cur);
+              if (is_min ? (cmp < 0) : (cmp > 0)) {
+                CompactState::StoreNumericRaw(rec, f, nv);
+              }
+            }
+            if (f.has_count) {
+              AggStateLayout::StoreI64(
+                  rec, f.count_offset,
+                  AggStateLayout::LoadI64(rec, f.count_offset) + weight);
+            }
+          } else if (av.i64 != nullptr && av.is_unsigned) {
+            const auto val = static_cast<uint64_t>(av.i64[r]);
+            if (cur_k == CompactState::kKindEmpty) {
+              compact_->SetKind(rec, f, CompactState::kKindUInt64);
+              AggStateLayout::StoreI64(rec, f.value_offset,
+                                       static_cast<int64_t>(val));
+            } else {
+              const auto cur = static_cast<uint64_t>(
+                  AggStateLayout::LoadI64(rec, f.value_offset));
+              if (is_min ? (val < cur) : (val > cur)) {
+                AggStateLayout::StoreI64(rec, f.value_offset,
+                                         static_cast<int64_t>(val));
+              }
+            }
+            if (f.has_count) {
+              AggStateLayout::StoreI64(
+                  rec, f.count_offset,
+                  AggStateLayout::LoadI64(rec, f.count_offset) + weight);
+            }
+          } else if (av.i64 != nullptr) {
             const int64_t val = av.i64[r];
             const uint8_t kind = CompactState::IntExtremeKind(av.col_type);
             if (cur_k == CompactState::kKindEmpty) {
@@ -9736,6 +10472,10 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                      .nullable = av.has_nulls,
                      .needs_count = true};
         prep.col_vals[si] = nullptr;
+      } else if (f.has_scale || av.col_type == VT::kNumeric || av.is_unsigned ||
+                 f.static_kind == CompactState::kKindUInt64) {
+        can_jit = false;
+        break;
       } else if (av.agg_type == AT::kSum || av.agg_type == AT::kAvg) {
         if (av.i64 != nullptr) {
           specs[si] = {.kind = JitStageAggKind::kSumInt64,
@@ -9936,6 +10676,10 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           if (v.IsNull(l)) continue;
         }
         if (v.agg_type == AT::kCount) continue;
+        if (v.col_type == VT::kNumeric) {
+          if (!CompactState::SameNumericCell(v, l, r)) return false;
+          continue;
+        }
         if (v.i64 && v.i64[l] != v.i64[r]) return false;
         if (v.f64 && std::bit_cast<uint64_t>(v.DoubleAt(l)) !=
                          std::bit_cast<uint64_t>(v.DoubleAt(r)))
@@ -10923,6 +11667,13 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
               if (v.IsNull(l)) continue;
             }
             if (v.agg_type == AT::kCount) continue;
+            if (v.col_type == VT::kNumeric) {
+              if (!CompactState::SameNumericCell(v, l, r)) {
+                eq = false;
+                break;
+              }
+              continue;
+            }
             if (v.i64 && v.i64[l] != v.i64[r]) {
               eq = false;
               break;
@@ -12466,8 +13217,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               aggregates_, src.agg_expected_types, src.layout.updates);
           if (!per_group || src.Size() > donor.mem_bytes_ / per_group) continue;
           const size_t reserved = src.Size() * per_group;
-          if (src.sums.size() >= reserved / kSumStorageBytes) continue;
-          const size_t unused = reserved - src.sums.size() * kSumStorageBytes;
+          const size_t max_slots = reserved / kSumStorageBytes;
+          if (src.sums.size() >= max_slots ||
+              src.wide_numerics.size() >= max_slots - src.sums.size()) {
+            continue;
+          }
+          const size_t unused =
+              reserved -
+              (src.sums.size() + src.wide_numerics.size()) * kSumStorageBytes;
           donor.ReleaseMemBytes(unused);
           if (donor.grant_cache_) {
             donor.grant_cache_->Release(unused);

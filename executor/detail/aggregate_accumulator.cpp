@@ -323,163 +323,155 @@ constexpr UInt128 kNumericMaxUnscaledBound = ComputePow10_38();
          RawNumericMagnitude(hi, lo) < kNumericMaxUnscaledBound;
 }
 
-// Exact signed 384-bit decimal accumulator used only on the cold overflow path
-// of PartialAggMode != kNone SUM/AVG(NUMERIC). Even INT64_MAX rows of 10^38
-// aligned across scale 0..38 stay below 10^95 < 2^316 < 2^384, so partial
-// aggregation is order-independent and never throws on groups later dropped by
-// a join; the < 10^38 range check runs once in TryFinishTotal().
-struct WideNumericSum {
-  std::array<uint64_t, 6> limbs{};
-  uint8_t scale{0};
-  bool neg{false};
+}  // namespace
 
-  [[nodiscard]] bool IsZero() const noexcept {
-    return rg::all_of(limbs, [](uint64_t w) { return w == 0; });
+bool WideNumericSum::IsZero() const noexcept {
+  return rg::all_of(limbs, [](uint64_t w) { return w == 0; });
+}
+
+WideNumericSum WideNumericSum::FromRaw(int64_t hi, uint64_t lo,
+                                       uint8_t sc) noexcept {
+  WideNumericSum out;
+  const UInt128 mag = RawNumericMagnitude(hi, lo, &out.neg);
+  out.limbs[0] = static_cast<uint64_t>(mag);
+  out.limbs[1] = static_cast<uint64_t>(mag >> 64);
+  out.scale = sc;
+  return out;
+}
+
+WideNumericSum WideNumericSum::FromNumeric(const Numeric128& v) noexcept {
+  return FromRaw(v.RawHi(), v.RawLo(), v.Scale());
+}
+
+WideNumericSum WideNumericSum::FromInt128(Int128 v) noexcept {
+  const auto bits = static_cast<UInt128>(v);
+  return FromRaw(static_cast<int64_t>(static_cast<uint64_t>(bits >> 64)),
+                 static_cast<uint64_t>(bits), 0);
+}
+
+bool WideNumericSum::MulU64(uint64_t factor) noexcept {
+  UInt128 carry = 0;
+  for (uint64_t& limb : limbs) {
+    const UInt128 prod =
+        static_cast<UInt128>(limb) * static_cast<UInt128>(factor) + carry;
+    limb = static_cast<uint64_t>(prod);
+    carry = prod >> 64;
   }
+  return carry == 0;
+}
 
-  [[nodiscard]] static WideNumericSum FromRaw(int64_t hi, uint64_t lo,
-                                              uint8_t sc) noexcept {
-    WideNumericSum out;
-    const UInt128 mag = RawNumericMagnitude(hi, lo, &out.neg);
-    out.limbs[0] = static_cast<uint64_t>(mag);
-    out.limbs[1] = static_cast<uint64_t>(mag >> 64);
-    out.scale = sc;
-    return out;
+bool WideNumericSum::MulPow10(uint8_t exp) noexcept {
+  if (exp == 0 || IsZero()) return true;
+  constexpr uint64_t kPow10_19 = 10'000'000'000'000'000'000ULL;
+  while (exp >= 19) {
+    if (!MulU64(kPow10_19)) return false;
+    exp = static_cast<uint8_t>(exp - 19);
   }
-
-  [[nodiscard]] static WideNumericSum FromNumeric(
-      const Numeric128& v) noexcept {
-    return FromRaw(v.RawHi(), v.RawLo(), v.Scale());
+  if (exp > 0) {
+    uint64_t f = 1;
+    for (uint8_t i = 0; i < exp; ++i) f *= 10;
+    if (!MulU64(f)) return false;
   }
+  return true;
+}
 
-  [[nodiscard]] static WideNumericSum FromInt128(Int128 v) noexcept {
-    const auto bits = static_cast<UInt128>(v);
-    return FromRaw(static_cast<int64_t>(static_cast<uint64_t>(bits >> 64)),
-                   static_cast<uint64_t>(bits), 0);
+int WideNumericSum::CompareMag(const WideNumericSum& a,
+                               const WideNumericSum& b) noexcept {
+  for (size_t i = a.limbs.size(); i-- > 0;) {
+    if (a.limbs[i] != b.limbs[i]) return a.limbs[i] < b.limbs[i] ? -1 : 1;
   }
+  return 0;
+}
 
-  [[nodiscard]] bool MulU64(uint64_t factor) noexcept {
+Status WideNumericSum::Add(WideNumericSum rhs) {
+  WideNumericSum lhs = *this;
+  const uint8_t target_scale = std::max(lhs.scale, rhs.scale);
+  if (!lhs.MulPow10(static_cast<uint8_t>(target_scale - lhs.scale)) ||
+      !rhs.MulPow10(static_cast<uint8_t>(target_scale - rhs.scale))) {
+    return InvalidArg("NUMERIC overflow in addition");
+  }
+  lhs.scale = target_scale;
+  if (lhs.neg == rhs.neg) {
     UInt128 carry = 0;
-    for (uint64_t& limb : limbs) {
-      const UInt128 prod =
-          static_cast<UInt128>(limb) * static_cast<UInt128>(factor) + carry;
-      limb = static_cast<uint64_t>(prod);
-      carry = prod >> 64;
+    for (size_t i = 0; i < lhs.limbs.size(); ++i) {
+      const UInt128 sum = static_cast<UInt128>(lhs.limbs[i]) +
+                          static_cast<UInt128>(rhs.limbs[i]) + carry;
+      lhs.limbs[i] = static_cast<uint64_t>(sum);
+      carry = sum >> 64;
     }
-    return carry == 0;
-  }
-
-  [[nodiscard]] bool MulPow10(uint8_t exp) noexcept {
-    if (exp == 0 || IsZero()) return true;
-    constexpr uint64_t kPow10_19 = 10'000'000'000'000'000'000ULL;
-    while (exp >= 19) {
-      if (!MulU64(kPow10_19)) return false;
-      exp = static_cast<uint8_t>(exp - 19);
-    }
-    if (exp > 0) {
-      uint64_t f = 1;
-      for (uint8_t i = 0; i < exp; ++i) f *= 10;
-      if (!MulU64(f)) return false;
-    }
-    return true;
-  }
-
-  [[nodiscard]] static int CompareMag(const WideNumericSum& a,
-                                      const WideNumericSum& b) noexcept {
-    for (size_t i = a.limbs.size(); i-- > 0;) {
-      if (a.limbs[i] != b.limbs[i]) return a.limbs[i] < b.limbs[i] ? -1 : 1;
-    }
-    return 0;
-  }
-
-  [[nodiscard]] Status Add(WideNumericSum rhs) {
-    WideNumericSum lhs = *this;
-    const uint8_t target_scale = std::max(lhs.scale, rhs.scale);
-    if (!lhs.MulPow10(static_cast<uint8_t>(target_scale - lhs.scale)) ||
-        !rhs.MulPow10(static_cast<uint8_t>(target_scale - rhs.scale))) {
-      return InvalidArg("NUMERIC overflow in addition");
-    }
-    lhs.scale = target_scale;
-    if (lhs.neg == rhs.neg) {
-      UInt128 carry = 0;
-      for (size_t i = 0; i < lhs.limbs.size(); ++i) {
-        const UInt128 sum = static_cast<UInt128>(lhs.limbs[i]) +
-                            static_cast<UInt128>(rhs.limbs[i]) + carry;
-        lhs.limbs[i] = static_cast<uint64_t>(sum);
-        carry = sum >> 64;
-      }
-      if (carry != 0) return InvalidArg("NUMERIC overflow in addition");
+    if (carry != 0) return InvalidArg("NUMERIC overflow in addition");
+  } else {
+    const int cmp = CompareMag(lhs, rhs);
+    if (cmp == 0) {
+      lhs.limbs.fill(0);
+      lhs.neg = false;
     } else {
-      const int cmp = CompareMag(lhs, rhs);
-      if (cmp == 0) {
-        lhs.limbs.fill(0);
-        lhs.neg = false;
-      } else {
-        const auto& hi = cmp > 0 ? lhs.limbs : rhs.limbs;
-        const auto& lo = cmp > 0 ? rhs.limbs : lhs.limbs;
-        const bool res_neg = cmp > 0 ? lhs.neg : rhs.neg;
-        uint64_t borrow = 0;
-        for (size_t i = 0; i < lhs.limbs.size(); ++i) {
-          const UInt128 h = hi[i];
-          const UInt128 l = static_cast<UInt128>(lo[i]) + borrow;
-          if (h >= l) {
-            lhs.limbs[i] = static_cast<uint64_t>(h - l);
-            borrow = 0;
-          } else {
-            lhs.limbs[i] = static_cast<uint64_t>((UInt128{1} << 64) + h - l);
-            borrow = 1;
-          }
+      const auto& hi = cmp > 0 ? lhs.limbs : rhs.limbs;
+      const auto& lo = cmp > 0 ? rhs.limbs : lhs.limbs;
+      const bool res_neg = cmp > 0 ? lhs.neg : rhs.neg;
+      uint64_t borrow = 0;
+      for (size_t i = 0; i < lhs.limbs.size(); ++i) {
+        const UInt128 h = hi[i];
+        const UInt128 l = static_cast<UInt128>(lo[i]) + borrow;
+        if (h >= l) {
+          lhs.limbs[i] = static_cast<uint64_t>(h - l);
+          borrow = 0;
+        } else {
+          lhs.limbs[i] = static_cast<uint64_t>((UInt128{1} << 64) + h - l);
+          borrow = 1;
         }
-        lhs.neg = res_neg;
       }
+      lhs.neg = res_neg;
     }
-    if (lhs.IsZero()) lhs.neg = false;
-    *this = lhs;
-    return Ok();
   }
+  if (lhs.IsZero()) lhs.neg = false;
+  *this = lhs;
+  return Ok();
+}
 
-  [[nodiscard]] StatusOr<Numeric128> ToNumeric128() const {
-    for (size_t i = 2; i < limbs.size(); ++i) {
-      if (limbs[i] != 0) return InvalidArg("NUMERIC overflow in addition");
-    }
+StatusOr<Numeric128> WideNumericSum::ToNumeric128() const {
+  for (size_t i = 2; i < limbs.size(); ++i) {
+    if (limbs[i] != 0) return InvalidArg("NUMERIC overflow in addition");
+  }
+  const UInt128 mag = (static_cast<UInt128>(limbs[1]) << 64) | limbs[0];
+  if (mag >= kNumericMaxUnscaledBound) {
+    return InvalidArg("NUMERIC overflow in addition");
+  }
+  if (mag == 0) return Numeric128::Zero(scale);
+  const UInt128 tc = neg ? (UInt128{0} - mag) : mag;
+  return Numeric128::FromRaw(
+      static_cast<int64_t>(static_cast<uint64_t>(tc >> 64)),
+      static_cast<uint64_t>(tc), scale);
+}
+
+double WideNumericSum::ToDouble() const noexcept {
+  const bool high_zero =
+      limbs[2] == 0 && limbs[3] == 0 && limbs[4] == 0 && limbs[5] == 0;
+  if (high_zero) {
     const UInt128 mag = (static_cast<UInt128>(limbs[1]) << 64) | limbs[0];
-    if (mag >= kNumericMaxUnscaledBound) {
-      return InvalidArg("NUMERIC overflow in addition");
+    if (mag < kNumericMaxUnscaledBound) {
+      if (mag == 0) return 0.0;
+      const UInt128 tc = neg ? (UInt128{0} - mag) : mag;
+      return Numeric128::FromRaw(
+                 static_cast<int64_t>(static_cast<uint64_t>(tc >> 64)),
+                 static_cast<uint64_t>(tc), scale)
+          .ToDouble();
     }
-    if (mag == 0) return Numeric128::Zero(scale);
-    const UInt128 tc = neg ? (UInt128{0} - mag) : mag;
-    return Numeric128::FromRaw(
-        static_cast<int64_t>(static_cast<uint64_t>(tc >> 64)),
-        static_cast<uint64_t>(tc), scale);
   }
+  double mag = 0.0;
+  for (size_t i = limbs.size(); i-- > 0;) {
+    if (limbs[i] != 0) {
+      mag +=
+          std::ldexp(static_cast<double>(limbs[i]), static_cast<int>(i) * 64);
+    }
+  }
+  if (scale > 0) {
+    mag /= std::pow(10.0, static_cast<double>(scale));
+  }
+  return neg ? -mag : mag;
+}
 
-  [[nodiscard]] double ToDouble() const noexcept {
-    const bool high_zero =
-        limbs[2] == 0 && limbs[3] == 0 && limbs[4] == 0 && limbs[5] == 0;
-    if (high_zero) {
-      const UInt128 mag = (static_cast<UInt128>(limbs[1]) << 64) | limbs[0];
-      if (mag < kNumericMaxUnscaledBound) {
-        if (mag == 0) return 0.0;
-        const UInt128 tc = neg ? (UInt128{0} - mag) : mag;
-        return Numeric128::FromRaw(
-                   static_cast<int64_t>(static_cast<uint64_t>(tc >> 64)),
-                   static_cast<uint64_t>(tc), scale)
-            .ToDouble();
-      }
-    }
-    double mag = 0.0;
-    for (size_t i = limbs.size(); i-- > 0;) {
-      if (limbs[i] != 0) {
-        mag +=
-            std::ldexp(static_cast<double>(limbs[i]), static_cast<int>(i) * 64);
-      }
-    }
-    if (scale > 0) {
-      mag /= std::pow(10.0, static_cast<double>(scale));
-    }
-    return neg ? -mag : mag;
-  }
-};
+namespace {
 
 void SetNumericTotal(Acc& a, Numeric128 val) {
   a.numeric_total = val;
@@ -2300,6 +2292,13 @@ Status Acc::Add(const Value& value) {
     return AddSignedSum(value.value.int_value);
   }
   return TryApplyCore(value);
+}
+
+void Acc::SetWideNumeric(const WideNumericSum& w) {
+  EnsureCold().wide_numeric_ = w;
+  total_is_numeric = true;
+  int_total = 0;
+  sum_is_uint64 = false;
 }
 
 StatusOr<Value> Acc::TryFinishTotal(AT t) const {

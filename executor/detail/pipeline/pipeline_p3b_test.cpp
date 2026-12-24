@@ -4282,5 +4282,281 @@ TEST(PipelineP3bTest, ParachuteRejectsIncompleteUnionAllParentOrigin) {
       << exp_const.str();
 }
 
+TEST(PipelineP3bTest, CompactStateNumericAndUnsignedParityOverflowAndSpill) {
+  auto parse_num = [](std::string_view s, uint8_t scale = 9) {
+    auto r = Numeric128::Parse(s, Numeric128::kMaxPrecision, scale);
+    EXPECT_TRUE(r.HasValue()) << s;
+    return Value::Numeric(r.Value());
+  };
+
+  // 1. Grouped NUMERIC SUM/AVG/MIN/MAX across mixed scales, parallel merge,
+  //    and spill.
+  const Schema n_in(
+      "n", {Column("k", ValueType::kInt64), Column("v", ValueType::kNumeric)});
+  const Schema n_out(
+      "no",
+      {Column("k", ValueType::kInt64), Column("s", ValueType::kNumeric),
+       Column("a", ValueType::kNumeric), Column("mn", ValueType::kNumeric),
+       Column("mx", ValueType::kNumeric)});
+  const std::vector<Row> n_rows{
+      Row({Value(int64_t{1}), parse_num("12.34", 2)}),
+      Row({Value(int64_t{1}), parse_num("0.005", 3)}),
+      Row({Value(int64_t{1}), Value()}),
+      Row({Value(int64_t{2}), parse_num("-10.25", 2)}),
+      Row({Value(int64_t{2}), parse_num("30.25", 2)}),
+  };
+  auto make_num_aggs = []() {
+    return std::vector<Expression>{
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+        AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("v")),
+        AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("v")),
+        AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("v")),
+    };
+  };
+  for (bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    TestKnobsGuard guard(spill ? size_t{16} << 10 : 0, spill);
+    auto sink = std::make_shared<OocGroupAggSink>(
+        n_in, std::vector<Expression>{ColumnValueExp("k")}, make_num_aggs(),
+        n_out, "CompactNum");
+    sink->SetGroupEstimate(2, n_rows.size());
+    EXPECT_GT(sink->PreferredGrantBytes(2), 0U);
+    Status st;
+    std::vector<Row> got = ExecuteSink(n_out, n_rows, sink, &st);
+    ASSERT_EQ(st, Status::kSuccess);
+    std::ranges::sort(got, [](const Row& a, const Row& b) {
+      return a[0].AsInt64() < b[0].AsInt64();
+    });
+    ASSERT_EQ(got.size(), 2U);
+    EXPECT_EQ(got[0][1], parse_num("12.345", 3));
+    EXPECT_EQ(got[0][2], parse_num("6.1725", 4));
+    EXPECT_EQ(got[0][3], parse_num("0.005", 3));
+    EXPECT_EQ(got[0][4], parse_num("12.34", 2));
+    EXPECT_EQ(got[1][1], parse_num("20.00", 2));
+    EXPECT_EQ(got[1][2], parse_num("10", 0));
+    EXPECT_EQ(got[1][3], parse_num("-10.25", 2));
+    EXPECT_EQ(got[1][4], parse_num("30.25", 2));
+  }
+
+  // 1b. >10^38 intermediate overflow under kNone fails identically to AggAcc,
+  //     while kPartial defers via WideNumericSum across flush/spill and resets
+  //     wide_numerics cleanly.
+  const Schema nw_out(
+      "nwo",
+      {Column("k", ValueType::kInt64), Column("s", ValueType::kNumeric),
+       Column("mn", ValueType::kNumeric), Column("mx", ValueType::kNumeric)});
+  const std::vector<Row> nw_rows{
+      Row({Value(int64_t{2}),
+           parse_num("90000000000000000000000000000000000000", 0)}),
+      Row({Value(int64_t{2}),
+           parse_num("90000000000000000000000000000000000000", 0)}),
+      Row({Value(int64_t{2}),
+           parse_num("-90000000000000000000000000000000000000", 0)}),
+      Row({Value(int64_t{2}), parse_num("1", 0)}),
+  };
+  for (bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    TestKnobsGuard guard(spill ? size_t{16} << 10 : 0, spill);
+    auto sink = std::make_shared<OocGroupAggSink>(
+        n_in, std::vector<Expression>{ColumnValueExp("k")},
+        std::vector<Expression>{
+            AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+            AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("v")),
+            AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("v")),
+        },
+        nw_out, "CompactNumWideNone");
+    Status st;
+    (void)ExecuteSink(nw_out, nw_rows, sink, &st);
+    EXPECT_EQ(st.GetCode(), StatusCode::kInvalidArgument);
+  }
+  for (bool request_spill : {false, true}) {
+    SCOPED_TRACE(request_spill);
+    auto p_sum = std::make_shared<AggregateExpression>(
+        AggregationType::kSum, ColumnValueExp("v"), /*distinct=*/false);
+    p_sum->SetPartialMode(PartialAggMode::kPartial);
+    const Schema p_out(
+        "np", {Column("k", ValueType::kInt64), Column("s", ValueType::kBytes)});
+    PipelineContext pctx(nullptr, QueryMemoryGrant{});
+    OocGroupAggSink psink(n_in, {ColumnValueExp("k")}, {Expression(p_sum)},
+                          p_out, "CompactNumWidePartial");
+    ASSERT_SUCCESS(psink.Init(&pctx, 1));
+    DataChunk first(n_in, 2);
+    first.Append(nw_rows[0]);
+    first.Append(nw_rows[1]);
+    DataChunk second(n_in, 2);
+    second.Append(nw_rows[2]);
+    second.Append(nw_rows[3]);
+    ASSERT_SUCCESS(TestConsumeChunk(psink, &pctx, 0, first));
+    if (request_spill) {
+      ASSERT_SUCCESS(psink.OnSpillRequested(&pctx));
+    }
+    ASSERT_SUCCESS(TestConsumeChunk(psink, &pctx, 0, second));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, psrc,
+                          psink.Finalize(&pctx));
+    ASSERT_SUCCESS(psrc->Open(&pctx));
+    std::vector<Row> partial_rows;
+    DataChunk pchunk;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more,
+                            TestNextChunk(*psrc, &pctx, &pchunk, 1024));
+      if (!more) break;
+      for (size_t i = 0; i < pchunk.Size(); ++i) {
+        partial_rows.push_back(pchunk.RowAt(i));
+      }
+    }
+    psrc.reset();
+
+    auto f_sum = std::make_shared<AggregateExpression>(
+        AggregationType::kSum, ColumnValueExp("s"), /*distinct=*/false);
+    f_sum->SetPartialMode(PartialAggMode::kFinal);
+    const Schema f_out("nf", {Column("k", ValueType::kInt64),
+                              Column("s", ValueType::kNumeric)});
+    auto fsink = std::make_shared<OocGroupAggSink>(
+        p_out, std::vector<Expression>{ColumnValueExp("k")},
+        std::vector<Expression>{Expression(f_sum)}, f_out,
+        "CompactNumWideFinal");
+    Status f_st;
+    const std::vector<Row> got = ExecuteSink(f_out, partial_rows, fsink, &f_st);
+    ASSERT_EQ(f_st, Status::kSuccess);
+    ASSERT_EQ(got.size(), 1U);
+    EXPECT_EQ(got[0][1],
+              parse_num("90000000000000000000000000000000000001", 0));
+  }
+
+  // 1c. Distinct kDec128 / mixed-scale NUMERIC rows in one group without AVG
+  //     must never be run-folded as equal (B1 regression).
+  const Expression num_expr =
+      BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kAdd,
+                          ConstantValueExp(parse_num("0.01", 2)));
+  const Schema nr_out(
+      "nro",
+      {Column("k", ValueType::kInt64), Column("s", ValueType::kNumeric),
+       Column("mn", ValueType::kNumeric), Column("mx", ValueType::kNumeric)});
+  const std::vector<Row> nr_rows{
+      Row({Value(int64_t{1}), parse_num("10000000000000000001.1", 1)}),
+      Row({Value(int64_t{1}), parse_num("20000000000000000002.22", 2)}),
+      Row({Value(int64_t{1}), parse_num("30000000000000000003.333", 3)}),
+      Row({Value(int64_t{1}), parse_num("40000000000000000004.4444", 4)}),
+      Row({Value(int64_t{1}), parse_num("40000000000000000004.4444", 4)}),
+  };
+  for (bool spill : {false, true}) {
+    SCOPED_TRACE(spill);
+    TestKnobsGuard guard(spill ? size_t{16} << 10 : 0, spill);
+    auto sink = std::make_shared<OocGroupAggSink>(
+        n_in, std::vector<Expression>{ColumnValueExp("k")},
+        std::vector<Expression>{
+            AggregateExpressionExp(AggregationType::kSum, num_expr),
+            AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("v")),
+            AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("v")),
+        },
+        nr_out, "CompactNumDistinctRuns");
+    Status st;
+    const std::vector<Row> got = ExecuteSink(nr_out, nr_rows, sink, &st);
+    ASSERT_EQ(st, Status::kSuccess);
+    ASSERT_EQ(got.size(), 1U);
+    EXPECT_EQ(got[0][1], parse_num("140000000000000000015.5918", 4));
+    EXPECT_EQ(got[0][2], parse_num("10000000000000000001.1", 1));
+    EXPECT_EQ(got[0][3], parse_num("40000000000000000004.4444", 4));
+  }
+
+  // 2. Grouped unsigned INT64 SUM/AVG/MIN/MAX above INT64_MAX, overflow
+  //    check above UINT64_MAX, and valid AVG(UINT64_MAX, UINT64_MAX) under
+  //    both spill=false and spill=true.
+  Column ucol("u", ValueType::kInt64);
+  ucol.SetUnsigned(true);
+  const Schema u_in("u", {Column("k", ValueType::kInt64), ucol});
+  const Schema u_out("uo", {Column("k", ValueType::kInt64), ucol,
+                            Column("a", ValueType::kDouble), ucol, ucol});
+  const uint64_t hi = (uint64_t{1} << 63) + 10ULL;
+  const std::vector<Row> u_rows{
+      Row({Value(int64_t{1}), Value(static_cast<int64_t>(hi)).WithUnsigned()}),
+      Row({Value(int64_t{1}), Value(int64_t{5}).WithUnsigned()}),
+  };
+  auto u_sink = std::make_shared<OocGroupAggSink>(
+      u_in, std::vector<Expression>{ColumnValueExp("k")},
+      std::vector<Expression>{
+          AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("u")),
+          AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("u")),
+          AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("u")),
+          AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("u")),
+      },
+      u_out, "CompactUInt");
+  Status u_st;
+  const std::vector<Row> u_got = ExecuteSink(u_out, u_rows, u_sink, &u_st);
+  ASSERT_EQ(u_st, Status::kSuccess);
+  ASSERT_EQ(u_got.size(), 1U);
+  EXPECT_TRUE(u_got[0][1].IsUnsigned());
+  EXPECT_EQ(static_cast<uint64_t>(u_got[0][1].value.int_value), hi + 5ULL);
+  EXPECT_DOUBLE_EQ(u_got[0][2].AsDouble(),
+                   (static_cast<double>(hi) + 5.0) / 2.0);
+  EXPECT_EQ(static_cast<uint64_t>(u_got[0][3].value.int_value), 5ULL);
+  EXPECT_EQ(static_cast<uint64_t>(u_got[0][4].value.int_value), hi);
+
+  const Schema ov_out("ov", {Column("k", ValueType::kInt64), ucol});
+  const Schema ua_out(
+      "ua", {Column("k", ValueType::kInt64), Column("a", ValueType::kDouble)});
+  const Row u_max_row({Value(int64_t{1}),
+                       Value(static_cast<int64_t>(UINT64_MAX)).WithUnsigned()});
+  const Row u_one_row({Value(int64_t{1}), Value(int64_t{1}).WithUnsigned()});
+  for (bool request_spill : {false, true}) {
+    SCOPED_TRACE(request_spill);
+    {
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      OocGroupAggSink ovf_sink(
+          u_in, {ColumnValueExp("k")},
+          {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("u"))},
+          ov_out, "CompactUIntOvf");
+      ASSERT_SUCCESS(ovf_sink.Init(&ctx, 1));
+      DataChunk c1(u_in, 1);
+      c1.Append(u_max_row);
+      DataChunk c2(u_in, 1);
+      c2.Append(u_one_row);
+      ASSERT_SUCCESS(TestConsumeChunk(ovf_sink, &ctx, 0, c1));
+      if (request_spill) {
+        ASSERT_SUCCESS(ovf_sink.OnSpillRequested(&ctx));
+      }
+      Status st = TestConsumeChunk(ovf_sink, &ctx, 0, c2);
+      if (st == Status::kSuccess) {
+        auto src_or = ovf_sink.Finalize(&ctx);
+        if (!src_or.HasValue()) {
+          st = src_or.GetStatus();
+        } else {
+          ASSERT_SUCCESS(src_or.Value()->Open(&ctx));
+          DataChunk out;
+          auto more_or = TestNextChunk(*src_or.Value(), &ctx, &out, 1024);
+          if (!more_or.HasValue()) st = more_or.GetStatus();
+        }
+      }
+      EXPECT_EQ(st.GetCode(), StatusCode::kIsInfinity);
+    }
+    {
+      PipelineContext ctx(nullptr, QueryMemoryGrant{});
+      OocGroupAggSink avg_sink(
+          u_in, {ColumnValueExp("k")},
+          {AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("u"))},
+          ua_out, "CompactUIntAvgMax");
+      ASSERT_SUCCESS(avg_sink.Init(&ctx, 1));
+      DataChunk c1(u_in, 1);
+      c1.Append(u_max_row);
+      DataChunk c2(u_in, 1);
+      c2.Append(u_max_row);
+      ASSERT_SUCCESS(TestConsumeChunk(avg_sink, &ctx, 0, c1));
+      if (request_spill) {
+        ASSERT_SUCCESS(avg_sink.OnSpillRequested(&ctx));
+      }
+      ASSERT_SUCCESS(TestConsumeChunk(avg_sink, &ctx, 0, c2));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            avg_sink.Finalize(&ctx));
+      ASSERT_SUCCESS(src->Open(&ctx));
+      DataChunk out;
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 1024));
+      ASSERT_TRUE(more);
+      ASSERT_EQ(out.Size(), 1U);
+      EXPECT_DOUBLE_EQ(out.RowAt(0)[1].AsDouble(),
+                       static_cast<double>(UINT64_MAX));
+    }
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
