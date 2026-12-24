@@ -3674,6 +3674,143 @@ TEST(CascadesTest, UniqueSemiToInnerDeclinesMismatchedCollation) {
   EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
 }
 
+TEST(CascadesTest,
+     UniqueSemiToInnerHandlesDifferentColumnNamesMultiRelLhsAndUniqueIndex) {
+  // 1. Typical FK=PK with different column names (`o.customer_id = c.id`).
+  {
+    Memo memo;
+    (void)memo.Build({"o", "c"});
+    memo.SetTableSchemas(
+        {{"o", Schema("o", {Column("order_id", ValueType::kInt64),
+                            Column("customer_id", ValueType::kInt64)})},
+         {"c", Schema("c", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("name", ValueType::kVarChar)})}});
+    const GroupId o = memo.EnsureGroup({"o"});
+    const GroupId c = memo.EnsureGroup({"c"});
+    const GroupId semi = memo.EnsureDerivedGroup({"o", "c"}, "semi_fk_pk");
+    ASSERT_TRUE(memo.AddExpression(
+        semi,
+        LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                          .children = {o, c},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("o", "customer_id")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("c", "id")))}));
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(semi);
+
+    EXPECT_TRUE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+    const Memo& out = search.GetMemo();
+    const bool has_proj_inner = std::ranges::any_of(
+        out.Get(semi).expressions, [&](const LogicalExpression& ex) {
+          return ex.operation == LogicalOperator::kProjection &&
+                 ex.children.size() == 1 && ex.target_list.size() == 2 &&
+                 std::ranges::any_of(
+                     out.Get(ex.children[0]).expressions,
+                     [&](const LogicalExpression& ce) {
+                       return ce.operation == LogicalOperator::kJoin &&
+                              ce.children.size() == 2 && ce.children[0] == o &&
+                              ce.children[1] == c;
+                     });
+        });
+    EXPECT_TRUE(has_proj_inner);
+  }
+
+  // 2. Multi-rel LHS with extra AND conjunct and composite unique index on RHS.
+  {
+    Memo memo;
+    const Expression j_ol = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("o", "id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("l", "oid")));
+    (void)memo.Build({"o", "l", "ps"},
+                     {ConjunctInfo{.conjunct = j_ol, .relations = {"o", "l"}}});
+    const GroupId ol = memo.EnsureGroup({"l", "o"});
+    const GroupId ps = memo.EnsureGroup({"ps"});
+    memo.SetTableSchemas(
+        {{"o", Schema("o", {Column("id", ValueType::kInt64),
+                            Column("p_id", ValueType::kInt64)})},
+         {"l", Schema("l", {Column("oid", ValueType::kInt64),
+                            Column("s_id", ValueType::kInt64),
+                            Column("qty", ValueType::kInt64)})},
+         {"ps", Schema("ps", {Column("partkey", ValueType::kInt64),
+                              Column("suppkey", ValueType::kInt64),
+                              Column("avail", ValueType::kInt64)})}});
+    memo.SetTableUniqueKeys({{"ps", {{"partkey", "suppkey"}}}});
+
+    // Partial composite key (only partkey) must NOT fire.
+    const GroupId semi_partial =
+        memo.EnsureDerivedGroup({"l", "o", "ps"}, "semi_partial_uk");
+    ASSERT_TRUE(memo.AddExpression(
+        semi_partial,
+        LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                          .children = {ol, ps},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("o", "p_id")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("ps", "partkey")))}));
+    SearchEngine search_partial(memo, RuleSet::Default());
+    search_partial.ExploreForTest(semi_partial);
+    EXPECT_FALSE(
+        search_partial.AppliedRuleNames().contains("unique_semi_to_inner"));
+
+    // Full composite key + extra conjunct MUST fire.
+    const GroupId semi_full =
+        memo.EnsureDerivedGroup({"l", "o", "ps"}, "semi_full_uk");
+    const Expression pred_full = BinaryExpressionExp(
+        BinaryExpressionExp(
+            BinaryExpressionExp(ColumnValueExp(ColumnName("o", "p_id")),
+                                BinaryOperation::kEquals,
+                                ColumnValueExp(ColumnName("ps", "partkey"))),
+            BinaryOperation::kAnd,
+            BinaryExpressionExp(ColumnValueExp(ColumnName("l", "s_id")),
+                                BinaryOperation::kEquals,
+                                ColumnValueExp(ColumnName("ps", "suppkey")))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("l", "qty")),
+                            BinaryOperation::kLessThan,
+                            ColumnValueExp(ColumnName("ps", "avail"))));
+    ASSERT_TRUE(memo.AddExpression(
+        semi_full, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                     .children = {ol, ps},
+                                     .predicate = pred_full}));
+    SearchEngine search_full(std::move(memo), RuleSet::Default());
+    search_full.ExploreForTest(semi_full);
+    EXPECT_TRUE(
+        search_full.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+
+  // 3. Row-duplicating RHS (`UNION ALL` over a PK table) must NOT fire.
+  {
+    Memo memo;
+    (void)memo.Build({"o", "c"});
+    memo.SetTableSchemas(
+        {{"o", Schema("o", {Column("customer_id", ValueType::kInt64)})},
+         {"c", Schema("c", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId o = memo.EnsureGroup({"o"});
+    const GroupId c = memo.EnsureGroup({"c"});
+    const GroupId dup_c = memo.EnsureDerivedGroup({"c"}, "dup_c_union");
+    ASSERT_TRUE(memo.AddExpression(
+        dup_c, LogicalExpression{.operation = LogicalOperator::kUnionAll,
+                                 .children = {c, c}}));
+    const GroupId semi = memo.EnsureDerivedGroup({"o", "c"}, "semi_dup_rhs");
+    ASSERT_TRUE(memo.AddExpression(
+        semi,
+        LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                          .children = {o, dup_c},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("o", "customer_id")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("c", "id")))}));
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(semi);
+    EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+}
+
 TEST(CascadesTest, EagerAggLeftOuterRightCountUsesCoalesceAndCrossKeys) {
   auto unsigned_col = [](const char* n) {
     Column c(n, ValueType::kInt64);

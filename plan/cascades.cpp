@@ -6830,6 +6830,100 @@ void RuleFullOuterDecomp(const Bindings& b, Memo& m, GroupId g, const LE& e) {
       g, MakeBin(LO::kUnionAll, lo, pg, std::nullopt, e.target_list, full));
 }
 
+bool GroupPreservesSingleTableUniqueness(  // NOLINT(misc-no-recursion)
+    const Memo& m, GroupId g, const std::string& rrel, int depth = 0) {
+  if (depth > 8 || g == kInvalidGroup || g >= m.GroupCount()) {
+    return false;
+  }
+  const GroupId canon = m.FindGroup(g);
+  const Group& grp = m.Get(canon);
+  if (grp.relations.size() != 1 || grp.relations[0] != rrel) {
+    return false;
+  }
+  for (const LE& ex : grp.expressions) {
+    if (ex.operation == LO::kScan) {
+      return true;
+    }
+    if (OneOf(ex.operation, LO::kSelection, LO::kSort, LO::kLimit, LO::kTopN,
+              LO::kDistinct) &&
+        ex.children.size() == 1) {
+      const GroupId child = m.FindGroup(ex.children[0]);
+      if (child != canon &&
+          GroupPreservesSingleTableUniqueness(m, child, rrel, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool HasUniqueRightKeyEquality(const Memo& memo, const Expr& pred,
+                               const StrVec& lr, const std::string& rrel) {
+  if (!pred || lr.empty() || rrel.empty()) {
+    return false;
+  }
+  const auto cs = SplitConjuncts(pred);
+  if (cs.empty()) {
+    return false;
+  }
+  if (cs.size() > 1 && !SafePlannerExpression(memo, pred)) {
+    return false;
+  }
+  std::vector<std::string> matched_rcols;
+  for (const Expr& c : cs) {
+    const auto eq = MatchColEq(c);
+    if (!eq) {
+      continue;
+    }
+    const auto& [c1, c2] = *eq;
+    Col lc;
+    Col rc;
+    if (Has(lr, c1.schema) && c2.schema == rrel) {
+      lc = c1;
+      rc = c2;
+    } else if (Has(lr, c2.schema) && c1.schema == rrel) {
+      lc = c2;
+      rc = c1;
+    } else {
+      continue;
+    }
+    const Column* uc = FindCol(memo, rrel, rc.name);
+    if (uc == nullptr ||
+        CollationOf(uc->GetCollation()) == Collation::kCaseInsensitive) {
+      continue;
+    }
+    if (memo.GetTableSchemas().contains(lc.schema)) {
+      const Column* oc = FindCol(memo, lc.schema, lc.name);
+      if (oc == nullptr || uc->Type() != oc->Type() ||
+          uc->IsUnsigned() != oc->IsUnsigned() ||
+          uc->GetCollation() != oc->GetCollation() ||
+          CollationOf(oc->GetCollation()) == Collation::kCaseInsensitive) {
+        continue;
+      }
+    }
+    if (uc->GetConstraint().IsUnique()) {
+      return true;
+    }
+    matched_rcols.push_back(rc.name);
+  }
+  if (matched_rcols.empty()) {
+    return false;
+  }
+  const auto& uks = memo.GetTableUniqueKeys();
+  if (const auto it = uks.find(rrel); it != uks.end()) {
+    for (const std::vector<std::string>& key_cols : it->second) {
+      if (!key_cols.empty() && rg::all_of(key_cols, [&](const std::string& kc) {
+            return rg::any_of(matched_rcols, [&](const std::string& mc) {
+              return IdentifierEquals(kc, mc);
+            });
+          })) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 const RuleSet& RuleSet::Default() {
@@ -6883,11 +6977,10 @@ const RuleSet& RuleSet::Default() {
           const StrVec lr = m.Get(l).relations;
           const StrVec rr = m.Get(r).relations;
           const StrVec grels = m.Get(g).relations;
-          // Note: SingleUniqueKeyEquality currently requires a single
-          // same-column-name equality against lr[0].
-          if (rr.size() != 1 || UnionRels(lr, rr) != grels ||
-              !SingleUniqueKeyEquality(m, *e.predicate, lr.empty() ? "" : lr[0],
-                                       rr[0], rr[0])) {
+          if (lr.empty() || rr.size() != 1 || !RelsDisjoint(lr, rr) ||
+              UnionRels(lr, rr) != grels ||
+              !GroupPreservesSingleTableUniqueness(m, r, rr[0]) ||
+              !HasUniqueRightKeyEquality(m, *e.predicate, lr, rr[0])) {
             return;
           }
           Schema ls = ResolveGroupSchema(m, l);
@@ -6903,6 +6996,27 @@ const RuleSet& RuleSet::Default() {
                 }
                 qcols.push_back(std::move(col));
               }
+              ls = Schema("", std::move(qcols));
+            }
+          }
+          if (ls.ColumnCount() == 0 && lr.size() > 1 &&
+              rule_detail::IsBaseInnerJoinGroup(m, l)) {
+            const auto& tschemas = m.GetTableSchemas();
+            bool all_known = true;
+            std::vector<Column> qcols;
+            for (const std::string& rel : lr) {
+              const auto it = tschemas.find(rel);
+              if (it == tschemas.end() || it->second.ColumnCount() == 0) {
+                all_known = false;
+                break;
+              }
+              for (size_t i = 0; i < it->second.ColumnCount(); ++i) {
+                Column col = it->second.GetColumn(i);
+                col.Name() = Col(rel, col.Name().name);
+                qcols.push_back(std::move(col));
+              }
+            }
+            if (all_known && !qcols.empty()) {
               ls = Schema("", std::move(qcols));
             }
           }

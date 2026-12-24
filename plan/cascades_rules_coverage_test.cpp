@@ -2098,4 +2098,44 @@ TEST_F(CascadesRulesCoverageTest,
   EXPECT_EQ(rows2[4][0], Value(int64_t{5}));
 }
 
+TEST_F(CascadesRulesCoverageTest,
+       UniqueSemiToInnerFiresOnDifferentColumnNamesAndKeepsSelfJoinSound) {
+  (void)Run("CREATE TABLE usi_orders (id INT64, customer_id INT64, val INT64)");
+  (void)Run("CREATE TABLE usi_customers (id INT64 PRIMARY KEY, region INT64)");
+  (void)Run(
+      "INSERT INTO usi_orders VALUES "
+      "(1, 10, 100), (2, 10, 101), (3, 20, 200), (4, 99, 999), "
+      "(5, NULL, 500)");
+  (void)Run("INSERT INTO usi_customers VALUES (10, 1), (20, 2), (30, 1)");
+  (void)Run("ANALYZE usi_orders");
+  (void)Run("ANALYZE usi_customers");
+
+  const std::string sql =
+      "SELECT o.id, o.val FROM usi_orders o WHERE EXISTS ("
+      "SELECT 1 FROM usi_customers c WHERE o.customer_id = c.id) "
+      "ORDER BY o.id";
+  const std::string plan = Explain(sql);
+  const std::vector<Row> rows = Run(sql);
+
+  EXPECT_NE(plan.find("unique_semi_to_inner"), std::string::npos) << plan;
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0], Row({Value(int64_t{1}), Value(int64_t{100})}));
+  EXPECT_EQ(rows[1], Row({Value(int64_t{2}), Value(int64_t{101})}));
+  EXPECT_EQ(rows[2], Row({Value(int64_t{3}), Value(int64_t{200})}));
+
+  // Self-join on different columns (`t1.id = t2.parent_id`) must NOT be
+  // eliminated by self_join_elimination.
+  (void)Run("CREATE TABLE usi_tree (id INT64 PRIMARY KEY, parent_id INT64)");
+  (void)Run("INSERT INTO usi_tree VALUES (1, NULL), (2, 1), (3, 1), (4, 2)");
+  (void)Run("ANALYZE usi_tree");
+
+  const std::vector<Row> tree_rows =
+      Run("SELECT t1.id FROM usi_tree t1 JOIN usi_tree t2 "
+          "ON t1.id = t2.parent_id ORDER BY t1.id");
+  ASSERT_EQ(tree_rows.size(), 3U);
+  EXPECT_EQ(tree_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(tree_rows[1][0], Value(int64_t{1}));
+  EXPECT_EQ(tree_rows[2][0], Value(int64_t{2}));
+}
+
 }  // namespace tinylamb
