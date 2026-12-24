@@ -120,6 +120,45 @@ TEST(OocRngTest, EmptyChoicesRaiseAndSingletonReturnsMember) {
   EXPECT_EQ(&rng.OneOf(one), &one.front());
 }
 
+TEST(OocRngTest, GeneratesNumericCollatedAndLateralShapes) {
+  const std::vector<OocGenTable> tables{{.name = "t0",
+                                         .rows = 600,
+                                         .key_lo = 1,
+                                         .key_hi = 600,
+                                         .groups = 12,
+                                         .v_mod = 50},
+                                        {.name = "t1",
+                                         .rows = 400,
+                                         .key_lo = 1,
+                                         .key_hi = 400,
+                                         .groups = 8,
+                                         .v_mod = 40}};
+  OocRng rng(nullptr, 0, 0xC0DE2026ULL);
+  bool saw_numeric = false;
+  bool saw_collated = false;
+  bool saw_lateral = false;
+  bool saw_grouping_sets = false;
+
+  for (int i = 0; i < 400; ++i) {
+    const auto q = GenerateOocQuery(rng, tables, 2000);
+    if (q.shape.starts_with("numeric_")) {
+      saw_numeric = true;
+      if (q.shape.starts_with("numeric_grouping_sets")) {
+        saw_grouping_sets = true;
+      }
+    } else if (q.shape.starts_with("collated_")) {
+      saw_collated = true;
+    } else if (q.shape.starts_with("lateral_")) {
+      saw_lateral = true;
+    }
+  }
+
+  EXPECT_TRUE(saw_numeric);
+  EXPECT_TRUE(saw_collated);
+  EXPECT_TRUE(saw_lateral);
+  EXPECT_TRUE(saw_grouping_sets);
+}
+
 bool Verbose() {
   return ::tinylamb::platform::GetEnv("TINYLAMB_OOC_FUZZ_VERBOSE") != nullptr;
 }

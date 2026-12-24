@@ -2535,6 +2535,44 @@ void GenerateOracleTrace(std::mt19937& rng, bool is_fuzz_run, int flavour,
           tab + " WINDOW w AS (PARTITION BY a);");
     }
 
+    // NUMERIC(18, 2) arithmetic, filter, and grouped aggregates (XC-08).
+    {
+      candidates.push_back(
+          "SELECT a, COUNT(*), SUM(CAST(b AS NUMERIC(18, 2))), "
+          "AVG(CAST(b AS NUMERIC(18, 2))) FROM " +
+          tab + " WHERE CAST(b AS NUMERIC(18, 2)) >= CAST(" +
+          std::to_string(xg.Pick(-3, 2)) + " AS NUMERIC(18, 2)) GROUP BY a;");
+    }
+
+    // COLLATE 'und:ci' equality / IN and GROUP BY (LOWER representative avoids
+    // nondeterministic case choice across parallel/spill execution; XC-08).
+    {
+      candidates.push_back(
+          "SELECT LOWER(k1), COUNT(*), SUM(b) FROM (SELECT "
+          "COLLATE(s, 'und:ci') AS k1, b FROM " +
+          tab +
+          " WHERE COLLATE(s, 'und:ci') IN ('A', 'bb', 'ZZ')) GROUP BY k1;");
+    }
+
+    // LATERAL correlated subquery with NUMERIC sum and und:ci join key (XC-08).
+    if (!jtab.empty()) {
+      candidates.push_back(
+          "SELECT t.u, l.total FROM " + tab +
+          " t, "
+          "LATERAL (SELECT COALESCE(SUM(CAST(r.x AS NUMERIC(18, 2))), "
+          "CAST(0 AS NUMERIC(18, 2))) AS total FROM " +
+          jtab +
+          " r WHERE COLLATE(r.y, 'und:ci') = COLLATE(t.s, 'und:ci')) l;");
+    }
+
+    // GROUP BY ROLLUP with NUMERIC aggregate and und:ci key (XC-08).
+    {
+      candidates.push_back(
+          "SELECT LOWER(k1), flag, SUM(CAST(b AS NUMERIC(18, 2))), COUNT(*) "
+          "FROM (SELECT COLLATE(s, 'und:ci') AS k1, flag, b FROM " +
+          tab + ") GROUP BY ROLLUP(k1, flag);");
+    }
+
     // Sample composite probes per iteration to keep per-seed latency low
     // while covering all composite query families uniformly across seeds.
     std::shuffle(candidates.begin(), candidates.end(), xrng);

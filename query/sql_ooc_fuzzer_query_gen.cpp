@@ -61,47 +61,56 @@ class Builder {
 
   OocGenQuery Build() {
     const int64_t roll = g_.Pick(0, 999);
-    if (roll < 110) {
+    if (roll < 100) {
       return Sort();
     }
-    if (roll < 150) {
+    if (roll < 135) {
       return FullSort();
     }
-    if (roll < 300) {
+    if (roll < 270) {
       return GroupAgg();
     }
-    if (roll < 350) {
+    if (roll < 315) {
       return Distinct();
     }
-    if (roll < 500) {
+    if (roll < 460) {
       return Join();
     }
-    if (roll < 540) {
+    if (roll < 495) {
       return Join3();
     }
-    if (roll < 620) {
+    if (roll < 570) {
       return SemiAnti();
     }
-    if (roll < 740) {
+    if (roll < 680) {
       return Window();
     }
-    if (roll < 800) {
+    if (roll < 735) {
       return SetOp();
     }
-    if (roll < 835) {
+    if (roll < 765) {
       return Recursive();
     }
-    if (roll < 870) {
+    if (roll < 795) {
       return Apply();
     }
-    if (roll < 900) {
+    if (roll < 820) {
       return Cross();
     }
-    if (roll < 940) {
+    if (roll < 855) {
       return Band();
     }
-    if (roll < 980) {
+    if (roll < 885) {
       return IndexPath();
+    }
+    if (roll < 915) {
+      return Numeric();
+    }
+    if (roll < 945) {
+      return Collated();
+    }
+    if (roll < 975) {
+      return Lateral();
     }
     return Nested();
   }
@@ -1236,6 +1245,119 @@ class Builder {
     }
   }
 
+  // ---- NUMERIC, collated (und:ci / dict), and LATERAL shapes --------------
+
+  OocGenQuery Numeric() {
+    const OocGenTable& t = T();
+    Inner in;
+    const std::string num = "CAST(" + std::string("v") + " AS NUMERIC(18, 2))";
+    const int64_t variant = g_.Pick(0, 3);
+    if (variant == 0) {
+      const OocGenTable& u = T();
+      in.cols = {{"a.t", true},
+                 {"COUNT(*)"},
+                 {"SUM(CAST(a.v AS NUMERIC(18, 2)))"},
+                 {"AVG(CAST(b.v AS NUMERIC(18, 2)))"}};
+      in.sql = "SELECT " + SelectList(in.cols) + " FROM " + t.name +
+               " a JOIN " + u.name + " b ON a.k = b.k" +
+               MaybeWhere("a", t, 35) + " GROUP BY a.t";
+      in.est_rows = 5;
+      return Finish("numeric_join_agg", in);
+    }
+    if (variant == 1) {
+      in.cols = {{"t", true},
+                 {"g"},
+                 {"SUM(" + num + ")"},
+                 {"MIN(" + num + ")"},
+                 {"MAX(" + num + ")"}};
+      static const std::vector<std::string> kSets = {
+          "ROLLUP (t, g)", "CUBE (t, g)", "GROUPING SETS ((t), (g), ())"};
+      in.sql = "SELECT " + SelectList(in.cols) + " FROM " + t.name +
+               MaybeWhere("", t, 35) + " GROUP BY " + g_.OneOf(kSets);
+      in.est_rows = t.groups * 6;
+      return Finish("numeric_grouping_sets", in);
+    }
+    if (variant == 2) {
+      const int64_t thresh = g_.Pick(0, std::max<int64_t>(1, t.v_mod));
+      in.cols = {{"k"},
+                 {"(" + num + " + CAST(" + I(g_.Pick(-50, 50)) +
+                  " AS NUMERIC(18, 2)))"}};
+      in.sql = "SELECT " + SelectList(in.cols) + " FROM " + t.name + " WHERE " +
+               num + " >= CAST(" + I(thresh) + " AS NUMERIC(18, 2))";
+      in.est_rows = t.rows;
+      return Finish("numeric_filter", in);
+    }
+    in.cols = {{"g"}, {"SUM(" + num + ")"}, {"COUNT(*)"}};
+    in.sql = "SELECT " + SelectList(in.cols) + " FROM " + t.name +
+             MaybeWhere("", t, 30) + " GROUP BY g";
+    in.est_rows = t.groups;
+    return Finish("numeric_group_agg", in);
+  }
+
+  OocGenQuery Collated() {
+    const OocGenTable& t = T();
+    Inner in;
+    const int64_t variant = g_.Pick(0, 2);
+    if (variant == 0) {
+      in.cols = {{"LOWER(k1)", true}, {"COUNT(*)"}, {"SUM(v)"}};
+      in.sql = "SELECT " + SelectList(in.cols) +
+               " FROM (SELECT COLLATE(t, 'und:ci') AS k1, v FROM " + t.name +
+               MaybeWhere("", t, 30) + ") GROUP BY k1";
+      in.est_rows = 5;
+      return Finish("collated_group_agg", in);
+    }
+    if (variant == 1) {
+      const OocGenTable& u = T();
+      int64_t ea = 0;
+      int64_t eb = 0;
+      const int64_t side = SideCap(cap_, 5);
+      in.cols = {{"a.k"}, {"b.k"}, {"LOWER(a.t)", true}};
+      in.sql = "SELECT " + SelectList(in.cols) + " FROM " +
+               Src(t, "a", side, &ea) + " JOIN " + Src(u, "b", side, &eb) +
+               " ON COLLATE(a.t, 'und:ci') = COLLATE(b.t, 'und:ci')";
+      in.est_rows = cap_;
+      return Finish("collated_join", in);
+    }
+    in.cols = {{"k"}, {"t", true}};
+    in.sql = "SELECT " + SelectList(in.cols) + " FROM " + t.name +
+             " WHERE COLLATE(t, 'und:ci') IN ('A', 'bb', 'CCC')";
+    in.est_rows = t.rows;
+    return Finish("collated_in", in);
+  }
+
+  OocGenQuery Lateral() {
+    const OocGenTable& ta = T();
+    const OocGenTable& tb = T();
+    int64_t unused = 0;
+    const std::string brange = RangeFor("b", tb, 1500, &unused);
+    const std::string band = brange.empty() ? "" : " AND " + brange;
+    const int64_t lo = Key(ta);
+    const std::string arange =
+        "a.k BETWEEN " + I(lo) + " AND " + I(lo + g_.Pick(0, 120));
+    Inner in;
+    const bool left = g_.Chance(50);
+    const std::string join_kw = left ? " LEFT JOIN LATERAL " : ", LATERAL ";
+    if (g_.Chance(50)) {
+      in.cols = {{"a.k"}, {"l.top_v"}};
+      in.sql = "SELECT " + SelectList(in.cols) + " FROM " + ta.name + " a" +
+               join_kw + "(SELECT b.v AS top_v FROM " + tb.name +
+               " b WHERE b.g = a.g" + band +
+               " ORDER BY b.v DESC NULLS LAST, b.k LIMIT 1) l" +
+               (left ? " ON TRUE" : "") + " WHERE " + arange;
+      in.est_rows = 121;
+      return Finish(left ? "lateral_left_top1" : "lateral_cross_top1", in);
+    }
+    in.cols = {{"a.k"}, {"l.total"}};
+    in.sql =
+        "SELECT " + SelectList(in.cols) + " FROM " + ta.name + " a" + join_kw +
+        "(SELECT COALESCE(SUM(CAST(b.v AS NUMERIC(18, 2))), "
+        "CAST(0 AS NUMERIC(18, 2))) AS total FROM " +
+        tb.name + " b WHERE COLLATE(b.t, 'und:ci') = COLLATE(a.t, 'und:ci')" +
+        band + ") l" + (left ? " ON TRUE" : "") + " WHERE " + arange;
+    in.est_rows = 121;
+    return Finish(left ? "lateral_left_numeric" : "lateral_cross_numeric", in);
+  }
+
   // ---- multi-stage pipelines ----------------------------------------------
 
   OocGenQuery Nested() {
@@ -1351,7 +1473,7 @@ std::vector<std::string> OocQueryShapes() {
   return {"sort",       "sort_all",  "full_sort", "group_agg", "global_agg",
           "distinct",   "join",      "join3",     "semi_anti", "window",
           "setop",      "recursive", "apply",     "cross",     "band",
-          "index_path", "nested"};
+          "index_path", "numeric",   "collated",  "lateral",   "nested"};
 }
 
 }  // namespace tinylamb
