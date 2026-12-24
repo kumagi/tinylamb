@@ -98,6 +98,78 @@ enum class SliceLenClass : uint8_t {
   return SliceLenClass::kLong;
 }
 
+// C13 finite ShapeClass tags for LIKE patterns, IN physical views, and decimal
+// scale buckets (never encodes exact literal values, bounding cache growth).
+enum class LikeShape : uint8_t {
+  kExact = 0,
+  kPrefix = 1,
+  kSuffix = 2,
+  kContains = 3,
+  kAffix = 4,
+  kGeneral = 5,
+  kInvalid = 6,
+};
+
+[[nodiscard]] constexpr LikeShape ClassifyLikeDesc(
+    uint64_t w0, uint64_t w1, uint64_t pattern_byte_len) noexcept {
+  if ((w1 & 3ULL) != 0ULL) return LikeShape::kInvalid;
+  if (w0 == UINT64_MAX) return LikeShape::kGeneral;
+  const uint64_t kind = (w1 >> 2U) & 3ULL;
+  if (kind == 0ULL) {
+    return w0 == pattern_byte_len ? LikeShape::kExact : LikeShape::kPrefix;
+  }
+  if (kind == 1ULL) return LikeShape::kSuffix;
+  if (kind == 2ULL) return LikeShape::kContains;
+  return LikeShape::kAffix;
+}
+
+enum class InTier : uint8_t {
+  kEmpty = 0,
+  kInline1To8 = 1,
+  kMask64 = 2,
+  kBitset = 3,
+  kSmallStr = 4,
+  kHash = 5,
+  kReplay = 6,
+};
+
+[[nodiscard]] constexpr InTier ClassifyInTier(uint64_t phys_view_kind,
+                                              bool is_str,
+                                              bool valid) noexcept {
+  if (!valid) return InTier::kReplay;
+  if (is_str) {
+    return phys_view_kind == 5ULL ? InTier::kSmallStr : InTier::kReplay;
+  }
+  switch (phys_view_kind) {
+    case 1ULL:
+      return InTier::kInline1To8;
+    case 2ULL:
+      return InTier::kMask64;
+    case 3ULL:
+      return InTier::kBitset;
+    case 4ULL:
+      return InTier::kHash;
+    default:
+      return InTier::kReplay;
+  }
+}
+
+enum class DecScaleClass : uint8_t {
+  kZero = 0,
+  kSmall1To2 = 1,
+  kMid3To6 = 2,
+  kHigh7To18 = 3,
+  kWide = 4,
+};
+
+[[nodiscard]] constexpr DecScaleClass ClassifyDecScale(uint8_t scale) noexcept {
+  if (scale == 0U) return DecScaleClass::kZero;
+  if (scale <= 2U) return DecScaleClass::kSmall1To2;
+  if (scale <= 6U) return DecScaleClass::kMid3To6;
+  if (scale <= 18U) return DecScaleClass::kHigh7To18;
+  return DecScaleClass::kWide;
+}
+
 // E7b proven-non-overflowing affine integer aggregate factor:
 // SUM(scale_a * x + offset_c) -> scale_a * SUM(x) + offset_c * COUNT(x).
 struct AffineAggFactor {

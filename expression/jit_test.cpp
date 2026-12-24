@@ -5021,7 +5021,7 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
     ASSERT_TRUE(p->Valid());
     auto k = JitInt64Kernels::CompileStage(*p);
     ASSERT_TRUE(WarmStage(k));
-    if (p == &in_set) {
+    if (p == &in_set || p == &text_like) {
       ASSERT_TRUE(WarmStage(k, /*variant=*/2));
     }
   }
@@ -5089,8 +5089,10 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
     gen_pre += pre;
   }
   EXPECT_NE(gen_pre.find("i64 @TinylambProbeIn("), std::string::npos);
-  check_decl("TinylambCompareText", "i64 @TinylambCompareText(", true,
-             "inaccessiblemem: readwrite");
+  // B1: text_like runs in Tier A SIMD on hot path with zero TinylambCompareText
+  // calls; scalar variant=2 (`stage_gen`) still declares TinylambCompareText.
+  EXPECT_EQ(all_pre.find("@TinylambCompareText("), std::string::npos);
+  EXPECT_NE(gen_pre.find("i64 @TinylambCompareText("), std::string::npos);
   check_decl("TinylambCastScalarText", "{ i64, i64 } @TinylambCastScalarText(",
              false);
   check_decl("TinylambReadNumericLeaf", "ptr @TinylambReadNumericLeaf(", true);
@@ -20662,6 +20664,165 @@ TEST(JitTest, GroupAggKernelTwoPhaseLazyExactF64OnePassTwoSum) {
   // 2 lazy_exact_f64 specs * 2 fadd per Knuth TwoSum (sum + err) = 4 total;
   // zero duplicate fadd in Phase 2 `lazy.inline`.
   EXPECT_EQ(fadd_count, 4U) << fn_ir;
+}
+
+TEST(JitTest, B1ShapeClassLikeSimdAndZeroBranchPow2Mod) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+
+  ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  using enum LambScalar::Kind;
+  using DK = LambScalar::DerivedKind;
+
+  const auto make_slice = [](std::string_view s) {
+    return s.size() <= StringSlice::kInlineLimit
+               ? StringSlice::MakeInline(s)
+               : StringSlice::MakePointer(s.data(),
+                                          static_cast<uint32_t>(s.size()));
+  };
+  const auto make_text_lit = [](std::string_view s, uint32_t num_derived = 1) {
+    const size_t header =
+        1U + static_cast<size_t>(num_derived) * LambScalar::kDerivedSlotWords;
+    const size_t body_words = 1U + (s.size() + 7U) / 8U;
+    std::vector<int64_t> frame(header + body_words, 0);
+    frame[0] = static_cast<int64_t>(header);
+    frame[header] = static_cast<int64_t>(s.size());
+    if (!s.empty()) std::memcpy(frame.data() + header + 1, s.data(), s.size());
+    return frame;
+  };
+
+  // Part 1: Tier A SIMD LIKE across Exact/Prefix/Suffix/Contains,
+  // verifying zero TinylambCompareText calls in hot IR, ShapeClass cache reuse
+  // across rebound same-shape patterns, and non-ASCII Tier C0 parity.
+  const LambScalar like_prog(
+      {LambScalar::Inst::MakeDerived(DK::kLikeDesc, 0, 0, ValueType::kVarChar),
+       {kInput, 0, 0, {}, ValueType::kVarChar},
+       {kFrameSlot, 0, 0, {}, ValueType::kVarChar},
+       {kBinary, 1, 2, BinaryOperation::kLike, ValueType::kInt64}});
+  ASSERT_TRUE(like_prog.Valid());
+
+  constexpr size_t kRows = 128;
+  std::vector<std::string> storage;
+  storage.reserve(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    switch (i % 6) {
+      case 0:
+        storage.push_back("promo_alpha_item");
+        break;
+      case 1:
+        storage.push_back("regular_beta_suffix");
+        break;
+      case 2:
+        storage.push_back("mid_gamma_long_tail_string");
+        break;
+      case 3:
+        storage.push_back("exact_match");
+        break;
+      case 4:
+        storage.push_back("promo_short");
+        break;
+      default:
+        storage.push_back("caf\xC3\xA9_gamma_suffix");
+        break;
+    }
+  }
+  std::vector<StringSlice> slices;
+  slices.reserve(kRows);
+  for (const auto& s : storage) {
+    slices.push_back(make_slice(s));
+  }
+  const LambScalar::Input in_col{slices.data(), nullptr};
+
+  IrDumpCapture like_dump;
+  auto like_kernel = JitInt64Kernels::CompileSelection(like_prog);
+  ASSERT_TRUE(like_kernel.has_value());
+
+  const std::array<std::string_view, 5> patterns = {
+      "exact_match", "promo_%", "%_suffix", "%gamma%", "promo_short"};
+  uint64_t compiles_before_rebind = 0;
+  for (size_t pi = 0; pi < patterns.size(); ++pi) {
+    const std::string_view pat = patterns[pi];
+    if (pi == 4U) {
+      compiles_before_rebind = jit_detail::TotalJitCompilesForTest();
+    }
+    std::vector<int64_t> lit_words = make_text_lit(pat);
+    ASSERT_TRUE(PopulateLambDerivedFrame(like_prog, lit_words));
+    std::vector<uint32_t> got(kRows, 0), ref(kRows, 0);
+    const uint64_t gn = like_kernel->RunSelection(
+        &in_col, lit_words.data(), nullptr, kRows, got.data(), nullptr);
+    const uint64_t rn =
+        RunStageTierC0({}, &like_prog, {}, nullptr, 0, kRows, &in_col,
+                       lit_words.data(), ref.data(), nullptr);
+
+    ASSERT_LE(rn, kRows) << "pattern=" << pat;
+    ASSERT_EQ(gn, rn) << "pattern=" << pat;
+    for (size_t i = 0; i < rn; ++i) {
+      EXPECT_EQ(got[i], ref[i]) << "pattern=" << pat << " idx=" << i;
+    }
+  }
+  // Same-shape Exact + Inline5To12 pattern `"promo_short"` reuses
+  // `"exact_match"`'s ShapeClass-specialized kernel with zero recompilation.
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), compiles_before_rebind);
+  const auto like_irs = like_dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+  ASSERT_FALSE(like_irs.empty());
+  for (const auto& ir : like_irs) {
+    EXPECT_EQ(ir.find("@TinylambCompareText("), std::string::npos) << ir;
+  }
+
+  // Part 2: Non-negative proven/guarded MOD(x, 2^k) emits bitmask `and` with
+  // zero in-loop `dm.pow2` branch for both kImm and DivClass::kPow2Pos slot.
+  const LambScalar mod_imm(
+      {{kInput, 0, 0, {}, ValueType::kInt64},
+       {kImm, 0, 0, {}, ValueType::kInt64},
+       {kBinary, 0, 1, BinaryOperation::kModulo, ValueType::kInt64}},
+      {}, {}, {}, {8});
+  const LambScalar mod_slot(
+      {LambScalar::Inst::MakeDerived(DK::kDivMagicI64, 0, 0, ValueType::kInt64),
+       {kInput, 0, 0, {}, ValueType::kInt64},
+       {kFrameSlot, 0, 0, {}, ValueType::kInt64},
+       {kBinary, 1, 2, BinaryOperation::kModulo, ValueType::kInt64}});
+  ASSERT_TRUE(mod_imm.Valid());
+  ASSERT_TRUE(mod_slot.Valid());
+
+  ZoneMap nn_zm;
+  nn_zm.AddIntRange(0, 1000, kRows);
+  const Guard<const ZoneMap*> g_zm[] = {Guard<const ZoneMap*>{&nn_zm}};
+  const StageInputGuards guards{.zone_maps = g_zm};
+
+  std::vector<int64_t> x_vals(kRows);
+  for (size_t i = 0; i < kRows; ++i) x_vals[i] = static_cast<int64_t>(i * 7);
+  const LambScalar::Input x_in{x_vals.data(), nullptr};
+
+  IrDumpCapture mod_dump;
+  auto k_imm =
+      JitInt64Kernels::CompileStage(mod_imm, nullptr, {}, nullptr, &guards);
+  auto k_slot =
+      JitInt64Kernels::CompileStage(mod_slot, nullptr, {}, nullptr, &guards);
+  ASSERT_TRUE(k_imm.has_value());
+  ASSERT_TRUE(k_slot.has_value());
+
+  std::vector<int64_t> out_imm(kRows, 0), out_slot(kRows, 0);
+  std::vector<uint64_t> n_imm(kRows / 64, 0), n_slot(kRows / 64, 0);
+  std::vector<int64_t> div8_frame(1U + LambScalar::kDerivedSlotWords, 0);
+  div8_frame[0] = 8;
+  ASSERT_TRUE(PopulateLambDerivedFrame(mod_slot, div8_frame));
+  const LambScalar::Output o_imm{&x_in, nullptr, out_imm.data(), n_imm.data()};
+  const LambScalar::Output o_slot{&x_in, div8_frame.data(), out_slot.data(),
+                                  n_slot.data()};
+  ASSERT_EQ(k_imm->RunStage(std::span(&o_imm, 1), nullptr, kRows), kRows);
+  ASSERT_EQ(k_slot->RunStage(std::span(&o_slot, 1), nullptr, kRows), kRows);
+
+  for (size_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(out_imm[i], x_vals[i] % 8) << i;
+    EXPECT_EQ(out_slot[i], x_vals[i] % 8) << i;
+  }
+  const auto mod_irs = mod_dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+  ASSERT_GE(mod_irs.size(), 2U);
+  for (const auto& ir : mod_irs) {
+    EXPECT_EQ(ir.find("dm.pow2"), std::string::npos) << ir;
+    EXPECT_EQ(ir.find("srem"), std::string::npos) << ir;
+  }
 }
 
 }  // namespace tinylamb

@@ -3255,5 +3255,44 @@ TEST(StageOptTest, DI07DictFunctorWidensTo256) {
   EXPECT_FALSE(f257.eligible);
 }
 
+TEST(StageOptTest, B1ShapeClassClassifiersCoverAllBuckets) {
+  constexpr uint64_t kExactW1 = 0ULL;
+  constexpr uint64_t kPrefixW1 = 0ULL;
+  constexpr uint64_t kSuffixW1 = 1ULL << 2U;
+  constexpr uint64_t kContainsW1 = 2ULL << 2U;
+  constexpr uint64_t kAffixW1 = 3ULL << 2U;
+  constexpr uint64_t kInvalidW1 = 1ULL;
+
+  const LikeShape exact = ClassifyLikeDesc(5, kExactW1, 5);
+  const LikeShape prefix = ClassifyLikeDesc(5, kPrefixW1, 6);
+  const LikeShape suffix = ClassifyLikeDesc(4, kSuffixW1, 5);
+  const LikeShape contains = ClassifyLikeDesc(5, kContainsW1, 7);
+  const LikeShape affix = ClassifyLikeDesc(3, kAffixW1, 8);
+  const LikeShape general = ClassifyLikeDesc(UINT64_MAX, 0, 8);
+  const LikeShape invalid = ClassifyLikeDesc(5, kInvalidW1, 5);
+
+  EXPECT_EQ(exact, LikeShape::kExact);
+  EXPECT_EQ(prefix, LikeShape::kPrefix);
+  EXPECT_EQ(suffix, LikeShape::kSuffix);
+  EXPECT_EQ(contains, LikeShape::kContains);
+  EXPECT_EQ(affix, LikeShape::kAffix);
+  EXPECT_EQ(general, LikeShape::kGeneral);
+  EXPECT_EQ(invalid, LikeShape::kInvalid);
+
+  EXPECT_EQ(ClassifyInTier(1, false, true), InTier::kInline1To8);
+  EXPECT_EQ(ClassifyInTier(2, false, true), InTier::kMask64);
+  EXPECT_EQ(ClassifyInTier(3, false, true), InTier::kBitset);
+  EXPECT_EQ(ClassifyInTier(4, false, true), InTier::kHash);
+  EXPECT_EQ(ClassifyInTier(5, true, true), InTier::kSmallStr);
+  EXPECT_EQ(ClassifyInTier(4, true, true), InTier::kReplay);
+  EXPECT_EQ(ClassifyInTier(1, false, false), InTier::kReplay);
+
+  EXPECT_EQ(ClassifyDecScale(0), DecScaleClass::kZero);
+  EXPECT_EQ(ClassifyDecScale(2), DecScaleClass::kSmall1To2);
+  EXPECT_EQ(ClassifyDecScale(6), DecScaleClass::kMid3To6);
+  EXPECT_EQ(ClassifyDecScale(18), DecScaleClass::kHigh7To18);
+  EXPECT_EQ(ClassifyDecScale(19), DecScaleClass::kWide);
+}
+
 }  // namespace
 }  // namespace tinylamb

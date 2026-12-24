@@ -210,6 +210,99 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
   uint32_t next_derived = 0;
   std::map<uint64_t, uint32_t> derived_emitted;
   std::map<std::string, uint32_t> literal_eq_groups;
+  std::map<std::string, uint32_t> imm_pool;
+  enum class LitCtx : uint8_t {
+    kGeneral = 0,
+    kArith = 1,
+    kMul = 2,
+    kShiftRhs = 3,
+    kDivModRhs = 4,
+    kSubstrArg = 5,
+    kDatePartUnit = 6,
+    kCaseConst = 7,
+    kInList = 8,
+  };
+  LitCtx lit_ctx = LitCtx::kGeneral;
+  uint32_t expr_depth = 0;
+  auto push_imm_fixed = [&](ValueType type, int64_t bits) -> bool {
+    if (code.size() >= UINT32_MAX - 1) return false;
+    std::string key;
+    key.reserve(1 + sizeof(bits));
+    key.push_back(static_cast<char>(type));
+    key.append(reinterpret_cast<const char*>(&bits), sizeof(bits));
+    uint32_t off = 0;
+    if (auto it = imm_pool.find(key); it != imm_pool.end()) {
+      off = it->second;
+    } else {
+      if (item.program.imm_words.size() >= UINT32_MAX) return false;
+      off = static_cast<uint32_t>(item.program.imm_words.size());
+      item.program.imm_words.push_back(bits);
+      imm_pool.emplace(std::move(key), off);
+    }
+    push({LambScalar::Kind::kImm, off, 0, {}, type});
+    return true;
+  };
+  auto push_imm_slice = [&](ValueType type, std::string_view sv) -> bool {
+    if (code.size() >= UINT32_MAX - 1 || sv.size() > UINT32_MAX) return false;
+    const auto len = static_cast<uint32_t>(sv.size());
+    if (len == 0) {
+      push({LambScalar::Kind::kImm, 0, 0, {}, type});
+      return true;
+    }
+    std::string key;
+    key.reserve(1 + sv.size());
+    key.push_back(static_cast<char>(type));
+    key.append(sv);
+    uint32_t off = 0;
+    if (auto it = imm_pool.find(key); it != imm_pool.end()) {
+      off = it->second;
+    } else {
+      const size_t wc = LambScalar::ImmWordCount(type, len);
+      if (wc > UINT32_MAX - item.program.imm_words.size()) return false;
+      off = static_cast<uint32_t>(item.program.imm_words.size());
+      item.program.imm_words.resize(off + wc, 0);
+      std::memcpy(item.program.imm_words.data() + off, sv.data(), len);
+      imm_pool.emplace(std::move(key), off);
+    }
+    push({LambScalar::Kind::kImm, off, len, {}, type});
+    return true;
+  };
+  auto is_structural_double_imm = [](double d) noexcept -> bool {
+    const uint64_t b = std::bit_cast<uint64_t>(d);
+    return b == std::bit_cast<uint64_t>(0.0) ||
+           b == std::bit_cast<uint64_t>(-0.0) ||
+           b == std::bit_cast<uint64_t>(1.0) ||
+           b == std::bit_cast<uint64_t>(-1.0) ||
+           b == std::bit_cast<uint64_t>(0.5) ||
+           b == std::bit_cast<uint64_t>(2.0);
+  };
+  auto is_structural_int_imm = [](int64_t v, LitCtx ctx) noexcept -> bool {
+    const bool unit = (v == 0 || v == 1 || v == -1);
+    const bool pos_pow2 = v > 0 && (static_cast<uint64_t>(v) &
+                                    (static_cast<uint64_t>(v) - 1U)) == 0U;
+    const bool neg_pow2 =
+        v < 0 && v != INT64_MIN &&
+        (static_cast<uint64_t>(-v) & (static_cast<uint64_t>(-v) - 1U)) == 0U;
+    switch (ctx) {
+      case LitCtx::kShiftRhs:
+        return v >= 0 && v <= 63;
+      case LitCtx::kSubstrArg:
+        return v >= -64 && v <= 1024;
+      case LitCtx::kMul:
+        return (v >= -64 && v <= 64) || pos_pow2 || neg_pow2;
+      case LitCtx::kDivModRhs:
+        return unit || pos_pow2 || neg_pow2;
+      case LitCtx::kCaseConst:
+        return v >= -64 && v <= 64;
+      case LitCtx::kArith:
+      case LitCtx::kGeneral:
+      case LitCtx::kDatePartUnit:
+        return unit;
+      case LitCtx::kInList:
+        return false;
+    }
+    return false;
+  };
   auto assign_eq_group = [&](const Expression& e, uint32_t slot, ValueType type,
                              std::string_view payload) -> uint32_t {
     // ParameterSlots can be rebound independently across executions, so keep
@@ -294,12 +387,9 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     // NUMERIC compares exactly with integer zero. Floating inequality
     // accepts NaN and rejects both signs of zero. Emit as a static kImm so
     // synthetic truthiness checks never consume a rebindable frame slot.
-    if (item.program.imm_words.empty()) item.program.imm_words.push_back(0);
-    push({kImm,
-          0,
-          0,
-          {},
-          type == ValueType::kDouble ? type : ValueType::kInt64});
+    if (!push_imm_fixed(type == ValueType::kDouble ? type : ValueType::kInt64,
+                        0))
+      return false;
     push({kBinary, root, root + 1, BinaryOperation::kNotEquals});
     return true;
   };
@@ -311,13 +401,38 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
     using enum LambScalar::Kind;
     using MO = LambScalar::MaskOp;
     const bool compare = LambScalar::IsComparisonPredicate(op);
-    auto operand = [&](const Expression& e) {
+    const LitCtx saved_ctx = lit_ctx;
+    LitCtx lhs_ctx = LitCtx::kGeneral;
+    LitCtx rhs_ctx = LitCtx::kGeneral;
+    if (!nullif) {
+      using enum BinaryOperation;
+      if (op == kMultiply) {
+        lhs_ctx = rhs_ctx = LitCtx::kMul;
+      } else if (op == kAdd || op == kSubtract) {
+        lhs_ctx = rhs_ctx = LitCtx::kArith;
+      } else if (op == kDivide || op == kModulo) {
+        lhs_ctx = LitCtx::kArith;
+        rhs_ctx = LitCtx::kDivModRhs;
+      } else if (op == kShiftLeft || op == kShiftRight) {
+        rhs_ctx = LitCtx::kShiftRhs;
+      } else if (op == kEquals && saved_ctx == LitCtx::kCaseConst) {
+        lhs_ctx = rhs_ctx = LitCtx::kCaseConst;
+      }
+    }
+    auto operand = [&](const Expression& e, LitCtx child_ctx) {
       if (code.size() >= UINT32_MAX - 1) return false;
       const bool logical = LambScalar::IsLogical(op);
+      const LitCtx prev = lit_ctx;
+      lit_ctx = child_ctx;
+      ++expr_depth;
+      bool ok = true;
       if (null_literal(e))
         push({kNull});
-      else if (!emit(emit, e))
-        return false;
+      else
+        ok = emit(emit, e);
+      --expr_depth;
+      lit_ctx = prev;
+      if (!ok) return false;
       // AND/OR check the left value before entering the right subtree.
       // Keep this failure inside any enclosing recovery region.
       if (logical && !LambScalar::Predicate(code.back())) {
@@ -330,7 +445,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
              !(nullif && boolean(code.back()));
     };
     const uint32_t outer_mask = cur_mask;
-    if (!operand(left)) return false;
+    if (!operand(left, lhs_ctx)) return false;
     const auto lhs = static_cast<uint32_t>(code.size() - 1);
     if (LambScalar::IsLogical(op)) {
       cur_mask =
@@ -340,7 +455,7 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
                expr_may_have_fatal(expr_may_have_fatal, right)) {
       cur_mask = emit_mask(MO::kOnOk, lhs, outer_mask);
     }
-    if (!operand(right)) return false;
+    if (!operand(right, rhs_ctx)) return false;
     const auto rhs = static_cast<uint32_t>(code.size() - 1);
     cur_mask = outer_mask;
     if (compare && null_literal(left)) code[lhs].type = code[rhs].type;
@@ -389,6 +504,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       item.inputs.push_back(*slot);
     } else if (expr->Type() == TypeTag::kConstantValue) {
       const auto& literal = expr->AsConstantValue().GetValue();
+      const bool is_param =
+          dynamic_cast<const ParameterSlot*>(expr.get()) != nullptr;
       if (literal.type == ValueType::kNumeric && !literal.IsNull()) {
         const auto slot = static_cast<uint32_t>(literals.size());
         const Numeric128& nv = literal.AsNumeric();
@@ -408,26 +525,40 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
       }
       if (LambScalar::SliceInput(literal.type) && !literal.IsNull() &&
           !literal.IsJson() && !literal.IsVector() && !literal.Collation()) {
+        const std::string_view sv = literal.value.varchar_value;
+        // Tier 1 structural slice kImm: DATE_TRUNC unit strings (never
+        // ParameterSlot). General string literals (including "" and LIKE
+        // patterns) stay kFrameSlot and specialize via Tier 2 SliceLenClass /
+        // LikeShape.
+        if (!is_param && lit_ctx == LitCtx::kDatePartUnit && sv.size() <= 32U) {
+          return push_imm_slice(literal.type, sv);
+        }
         const auto slot = static_cast<uint32_t>(literals.size());
-        const uint32_t eq = assign_eq_group(expr, slot, literal.type,
-                                            literal.value.varchar_value);
+        const uint32_t eq = assign_eq_group(expr, slot, literal.type, sv);
         push({LambScalar::Kind::kFrameSlot, slot, eq, {}, literal.type});
         if (slice_fits_u32.size() <= slot) slice_fits_u32.resize(slot + 1, 0);
-        slice_fits_u32[slot] =
-            literal.value.varchar_value.size() <= UINT32_MAX ? 1U : 0U;
-        if (bound)
-          text.emplace_back(literals.size(), literal.value.varchar_value);
+        slice_fits_u32[slot] = sv.size() <= UINT32_MAX ? 1U : 0U;
+        if (bound) text.emplace_back(literals.size(), sv);
         literals.push_back(0);
         return true;
       }
       if (!LambScalar::FixedWidth(literal.type) || literal.IsUnsigned() ||
           literal.IsNull())
         return false;
-      const auto slot = static_cast<uint32_t>(literals.size());
       const int64_t bits =
           literal.type == ValueType::kDouble
               ? std::bit_cast<int64_t>(literal.value.double_value)
               : literal.value.int_value;
+      // Tier 1 structural fixed-width kImm (never ParameterSlot; DATE/TIME
+      // literals remain rebindable kFrameSlot).
+      if (!is_param && lit_ctx != LitCtx::kInList &&
+          ((literal.type == ValueType::kInt64 &&
+            is_structural_int_imm(bits, lit_ctx)) ||
+           (literal.type == ValueType::kDouble &&
+            is_structural_double_imm(literal.value.double_value)))) {
+        return push_imm_fixed(literal.type, bits);
+      }
+      const auto slot = static_cast<uint32_t>(literals.size());
       const uint32_t eq = assign_eq_group(
           expr, slot, literal.type,
           std::string_view(reinterpret_cast<const char*>(&bits), sizeof(bits)));
@@ -481,11 +612,18 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
             expr_may_have_fatal(expr_may_have_fatal, candidate)) {
           cur_mask = emit_mask(MO::kOnOk, probe, arm_mask);
         }
-        if (null_literal(candidate))
+        if (null_literal(candidate)) {
           push({kNull, 0, 0, {}, domain});
-        else if (!self(self, candidate) || boolean(code.back()) ||
-                 collated(code.back()))
-          return false;
+        } else {
+          const LitCtx prev = lit_ctx;
+          lit_ctx = LitCtx::kInList;
+          ++expr_depth;
+          const bool ok_cand = self(self, candidate);
+          --expr_depth;
+          lit_ctx = prev;
+          if (!ok_cand || boolean(code.back()) || collated(code.back()))
+            return false;
+        }
         cur_mask = arm_mask;
         // A syntactic NULL has no evaluation to share. Give each use its
         // candidate's type, even after leading NULLs in the list.
@@ -629,6 +767,25 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         }
         for (size_t i = 1; i < args.size(); ++i)
           if (IsRawDatePartTokenArg(call->FuncId(), i, args[i])) return false;
+        const F fid = call->FuncId();
+        auto builtin_arg_ctx = [&](size_t idx) noexcept -> LitCtx {
+          if (idx == 1) {
+            if (fid == F::kDiv || fid == F::kMod || fid == F::kSafeDivide)
+              return LitCtx::kDivModRhs;
+            if (fid == F::kInternalShiftLeft || fid == F::kInternalShiftRight)
+              return LitCtx::kShiftRhs;
+            if (fid == F::kSafeMultiply) return LitCtx::kMul;
+            if (fid == F::kSafeAdd || fid == F::kSafeSubtract)
+              return LitCtx::kArith;
+            if (LambScalar::IsSubstring(fid) || fid == F::kLpad ||
+                fid == F::kRpad)
+              return LitCtx::kSubstrArg;
+            if (fid == F::kDateTrunc) return LitCtx::kDatePartUnit;
+          } else if (idx == 2) {
+            if (LambScalar::IsSubstring(fid)) return LitCtx::kSubstrArg;
+          }
+          return LitCtx::kGeneral;
+        };
         uint32_t a1 = 0, a2 = 0, ok_arg0 = 0;
         std::optional<ValueType> second, third;
         if (args.size() >= 2) {
@@ -637,8 +794,13 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
             ok_arg0 = emit_mask(MO::kOnOk, child, outer_mask);
             cur_mask = ok_arg0;
           }
-          if (!self(self, args[1]) || code.size() >= UINT32_MAX - 1 ||
-              boolean(code.back()))
+          const LitCtx prev = lit_ctx;
+          lit_ctx = builtin_arg_ctx(1);
+          ++expr_depth;
+          const bool ok1 = self(self, args[1]);
+          --expr_depth;
+          lit_ctx = prev;
+          if (!ok1 || code.size() >= UINT32_MAX - 1 || boolean(code.back()))
             return false;
           cur_mask = outer_mask;
           a1 = static_cast<uint32_t>(code.size() - 1);
@@ -654,8 +816,13 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
             if (can_err[a1]) m = emit_mask(MO::kOnOk, a1, m);
             cur_mask = m;
           }
-          if (!self(self, args[2]) || code.size() >= UINT32_MAX - 1 ||
-              boolean(code.back()))
+          const LitCtx prev = lit_ctx;
+          lit_ctx = builtin_arg_ctx(2);
+          ++expr_depth;
+          const bool ok2 = self(self, args[2]);
+          --expr_depth;
+          lit_ctx = prev;
+          if (!ok2 || code.size() >= UINT32_MAX - 1 || boolean(code.back()))
             return false;
           cur_mask = outer_mask;
           a2 = static_cast<uint32_t>(code.size() - 1);
@@ -704,13 +871,19 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         return false;
       }
       bool mixed = false, predicate = false;
-      auto arm = [&](const Expression& e) {
+      auto arm = [&](const Expression& e, LitCtx arm_ctx = LitCtx::kGeneral) {
         if (code.size() >= UINT32_MAX - 1) return false;
         if (!e || null_literal(e)) {
           push({kNull, 0, 0, {}, ValueType::kNull});
           return true;
         }
-        if (!self(self, e)) return false;
+        const LitCtx prev = lit_ctx;
+        lit_ctx = arm_ctx;
+        ++expr_depth;
+        const bool ok_arm = self(self, e);
+        --expr_depth;
+        lit_ctx = prev;
+        if (!ok_arm) return false;
         const bool test = predicate_arm();
         if (type != ValueType::kNull && predicate != test) return false;
         predicate = test;
@@ -742,13 +915,21 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         uint32_t mask;
       };
       std::vector<PendingMerge> merges;
-      auto when = [&](const Expression& test, const Expression& value) {
+      auto when = [&](const Expression& test, const Expression& value,
+                      bool is_case_expr = false) {
         const uint32_t cond_mask = cur_mask;
-        if (!condition(self, test) || code.size() >= UINT32_MAX - 2)
-          return false;
+        const LitCtx prev = lit_ctx;
+        if (is_case_expr) lit_ctx = LitCtx::kCaseConst;
+        ++expr_depth;
+        const bool ok_cond = condition(self, test);
+        --expr_depth;
+        lit_ctx = prev;
+        if (!ok_cond || code.size() >= UINT32_MAX - 2) return false;
         const auto pred = last();
         cur_mask = emit_mask(MO::kIsTrue, pred, cond_mask);
-        if (!arm(value) || code.size() >= UINT32_MAX - 2) return false;
+        if (!arm(value, is_case_expr ? LitCtx::kCaseConst : LitCtx::kGeneral) ||
+            code.size() >= UINT32_MAX - 2)
+          return false;
         merges.push_back({kSelect, pred, last(), cond_mask});
         cur_mask = emit_mask(MO::kIsNotTrue, pred, cond_mask);
         return true;
@@ -757,8 +938,8 @@ std::optional<LambProjectionStage::Item> LambProjectionStage::Match(
         const auto& branch = expr->AsCaseExpression();
         if (branch.when_clauses_.empty()) return false;
         for (const auto& [test, value] : branch.when_clauses_)
-          if (!when(test, value)) return false;
-        if (!arm(branch.else_clause_)) return false;
+          if (!when(test, value, /*is_case_expr=*/true)) return false;
+        if (!arm(branch.else_clause_, LitCtx::kCaseConst)) return false;
       } else {
         const auto& args = call->Args();
         if (std::ranges::any_of(args, [](const auto& a) { return !a; }))
