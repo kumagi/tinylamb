@@ -160,6 +160,61 @@ attributes #0 = { "target-cpu"="icelake-server" "target-features"="+avx512f,+avx
     self.assertTrue(m_stage["has_const_div_ir"])
     self.assertTrue(m_stage["has_avx512f"])
 
+  def test_di17_observability_counters_and_fmf_hardening(self):
+    pre_ir = """
+define i64 @tinylamb_scalar_stage(ptr nonnull align 8 %a) #0 {
+entry:
+  %x = load i64, ptr %a, !range !0
+  ret i64 %x
+}
+attributes #0 = { "fp-contract"="fast-honor-pragmas" }
+!0 = !{i64 0, i64 10}
+"""
+    post_ir = """
+define i64 @tinylamb_scalar_stage(ptr %a, i64 %i, double %d) personality ptr @__gxx_personality_v0 {
+entry:
+  %slot = alloca i64, align 8
+  %v = invoke contract double @foo(double %d) to label %ok unwind label %lp
+ok:
+  %fma = call double @llvm.fma.f64(double %v, double %d, double %d)
+  %bi = lshr i64 %i, 3
+  %bp = getelementptr inbounds i8, ptr %a, i64 %bi
+  %old = load i8, ptr %bp, align 1
+  store i8 %old, ptr %bp, align 1
+  ret i64 0
+lp:
+  landingpad { ptr, i32 } cleanup
+  ret i64 1
+}
+"""
+    plain_unvec = """
+define i64 @tinylamb_scalar_stage(i64 %i) {
+entry:
+  %s = alloca i64, align 8
+  ret i64 %i
+}
+"""
+
+    m = jg.parse_ir_module("tinylamb_scalar_stage", post_ir, pre_ir)
+    self.assertEqual(m["fmf_pre"], 1)
+    self.assertEqual(m["fmf_post"], 2)
+    self.assertEqual(m["nonnull_drop"], 1)
+    self.assertEqual(m["align_drop"], 1)
+    self.assertEqual(m["range_md_drop"], 1)
+    self.assertEqual(m["exp_fn_attr_drops"], 3)
+    self.assertEqual(m["null_rmw_hot"], 1)
+    self.assertEqual(m["hot_alloca_post"], 1)
+
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_scalar_stage-0.ll").write_text(plain_unvec)
+      (d / "tinylamb_scalar_stage-1.ll").write_text(plain_unvec)
+      res = jg.analyze_dump_dir("sql", d)
+
+    self.assertEqual(res["totals"]["duplicate_post_modules"], 1)
+    self.assertEqual(res["totals"]["zero_call_unvec_scalar_stage_modules"], 2)
+    self.assertEqual(res["totals"]["hot_non_tier_d_alloca"], 2)
+
   def test_null_rmw_matches_inlined_llvm23_labels_and_skips_cold_fn(self):
     post_ir = """
 define i64 @tinylamb_scalar_stage() {

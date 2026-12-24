@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 import dataclasses
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -82,19 +83,24 @@ _NULL_RMW_LABEL_RE = re.compile(r"^(?:nb\.z|vn\.z|vn\.hi)(?:[.\d][^\s:]*)?:", re
 _DEREF_PARAM_RE = re.compile(r"\bdereferenceable(?:_or_null)?\s*\(\s*\d+\s*\)")
 _DEREF_ASSUME_RE = re.compile(r'"dereferenceable(?:_or_null)?"\s*\(')
 _DEREF_MD_RE = re.compile(r"!dereferenceable(?:_or_null)?\b")
+_NONNULL_ATTR_RE = re.compile(r"\bnonnull\b")
+_ALIGN_ATTR_RE = re.compile(r"\balign\s+\d+\b")
+_RANGE_MD_RE = re.compile(r"!range\b")
 _TARGET_FEATURES_RE = re.compile(r'"target-features"="([^"]*)"')
 _TARGET_CPU_RE = re.compile(r'"target-cpu"="([^"]*)"')
 
 # Strictly forbidden fast-math flags (plan §1: NO fast/reassoc/contract/nsz).
 _FORBIDDEN_FMF = frozenset({"fast", "reassoc", "contract", "nsz"})
 _FMF_INST_RE = re.compile(
-    r"\b(?:fadd|fsub|fmul|fdiv|frem|fneg|fcmp|select|phi|call)\s+"
+    r"\b(?:fadd|fsub|fmul|fdiv|frem|fneg|fcmp|select|phi|call|invoke)\s+"
     r"((?:(?:nnan|ninf|nsz|arcp|contract|afn|reassoc|fast)\s+)+)"
 )
 _FMF_ATTR_RE = re.compile(
     r'"(?:unsafe-fp-math|no-signed-zeros-fp-math|allow-reassoc)"="true"'
-    r'|"fp-contract"="fast"'
+    r'|"fp-contract"="(?:fast|fast-honor-pragmas)"'
 )
+_LLVM_FMA_RE = re.compile(r"@llvm\.(?:fma|fmuladd)\.")
+_CALL_OR_INVOKE_RE = re.compile(r"\b(?:call|invoke)\b")
 
 # Constant-RHS integer division/remainder in LLVM IR (for spotting const-div
 # modules even without a dedicated --dump-dir const_div=...).
@@ -105,16 +111,23 @@ _CONST_DIV_IR_RE = re.compile(
 )
 
 _DEFINE_FN_RE = re.compile(
-    r"^define\s+[^\n]*?@(?:\"([^\"]+)\"|([A-Za-z0-9_.$]+))\s*\([^\n]*\{\s*(?:;[^\n]*)?$",
+    r"^(define\s+[^\n]*?@(?:\"([^\"]+)\"|([A-Za-z0-9_.$]+))\s*\([^\n]*)\{\s*(?:;[^\n]*)?$",
     re.M,
 )
 _LSHR6_RE = re.compile(r"(%[A-Za-z0-9_.$]+)\s*=\s*lshr\s+(?:exact\s+)?i64\s+[^,\n]+,\s*6\b")
+_LSHR_BM_RE = re.compile(r"(%[A-Za-z0-9_.$]+)\s*=\s*lshr\s+(?:exact\s+)?i64\s+[^,\n]+,\s*[356]\b")
 _GEP_I64_RE = re.compile(
     r"(%[A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*"
     r"(?:i64|\[\s*8\s+x\s+i8\s*\]),\s*ptr\s+(%[A-Za-z0-9_.$]+),\s*i64\s+(%[A-Za-z0-9_.$]+)"
 )
+_GEP_BM_RE = re.compile(
+    r"(%[A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*"
+    r"(?:i8|i32|i64|\[\s*8\s+x\s+i8\s*\]),\s*ptr\s+(%[A-Za-z0-9_.$]+),\s*i64\s+(%[A-Za-z0-9_.$]+)"
+)
 _LOAD_I64_RE = re.compile(r"=\s*load\s+(?:atomic\s+)?i64,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b")
 _STORE_I64_RE = re.compile(r"\bstore\s+(?:atomic\s+)?i64\s+[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b")
+_LOAD_BM_RE = re.compile(r"=\s*load\s+(?:atomic\s+)?i(?:8|32|64),\s*ptr\s+(%[A-Za-z0-9_.$]+)\b")
+_STORE_BM_RE = re.compile(r"\bstore\s+(?:atomic\s+)?i(?:8|32|64)\s+[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b")
 
 _COLD_FN_SUFFIX_RE = re.compile(r"(?:_cold|_warm|_gen|_replay|_fallback|_slow)$")
 _MANGLE_SUFFIX_RE = re.compile(r"\$tl\d+$")
@@ -151,15 +164,27 @@ def is_hot_function(name: str) -> bool:
 def _iter_ir_functions(ir: str) -> Iterable[tuple[str, str]]:
   """Yield `(fn_name, body_text)` for each `define` in an LLVM IR module."""
   for m in _DEFINE_FN_RE.finditer(ir):
-    name = m.group(1) or m.group(2)
+    name = m.group(2) or m.group(3)
     start = m.end()
     end = ir.find("\n}", start)
     body = ir[start:end if end >= 0 else len(ir)]
     yield name, body
 
 
+def _exported_fn_headers(ir: str) -> dict[str, str]:
+  """Return `{fn_name: define_header}` for exported (non-internal/private) fns."""
+  out: dict[str, str] = {}
+  for m in _DEFINE_FN_RE.finditer(ir):
+    hdr = m.group(1)
+    if re.search(r"\b(?:internal|private)\b", hdr):
+      continue
+    name = m.group(2) or m.group(3)
+    out[name] = hdr
+  return out
+
+
 def _count_forbidden_fmf(ir: str) -> int:
-  count = len(_FMF_ATTR_RE.findall(ir))
+  count = len(_FMF_ATTR_RE.findall(ir)) + len(_LLVM_FMA_RE.findall(ir))
   for m in _FMF_INST_RE.finditer(ir):
     flags = m.group(1).split()
     if any(f in _FORBIDDEN_FMF for f in flags):
@@ -171,21 +196,25 @@ def _count_null_rmw_in_fn(body: str) -> int:
   """Count output null-bitmap RMW sites inside a non-group_agg hot function.
 
   Detects both the legacy `nb.z` / `vn.z` / `vn.hi` basic-block labels and
-  structural `load i64` + `store i64` to the same `lshr ..., 6`-indexed
-  `getelementptr i64` pointer (so renaming labels cannot bypass the gate).
+  structural `load i8/i32/i64` + `store i8/i32/i64` to the same
+  `lshr ..., 3|5|6`-indexed `getelementptr` pointer (so renaming labels or
+  narrowing bitmap elements cannot bypass the gate).
   """
   label_hits = len(_NULL_RMW_LABEL_RE.findall(body))
-  lshr6_vars = set(_LSHR6_RE.findall(body))
-  if not lshr6_vars:
+  lshr_vars = set(_LSHR6_RE.findall(body)) | set(_LSHR_BM_RE.findall(body))
+  if not lshr_vars:
     return label_hits
   word_ptrs: set[str] = set()
   for dst, _base, idx in _GEP_I64_RE.findall(body):
-    if idx in lshr6_vars:
+    if idx in lshr_vars:
+      word_ptrs.add(dst)
+  for dst, _base, idx in _GEP_BM_RE.findall(body):
+    if idx in lshr_vars:
       word_ptrs.add(dst)
   if not word_ptrs:
     return label_hits
-  loaded = set(_LOAD_I64_RE.findall(body))
-  stored = set(_STORE_I64_RE.findall(body))
+  loaded = set(_LOAD_I64_RE.findall(body)) | set(_LOAD_BM_RE.findall(body))
+  stored = set(_STORE_I64_RE.findall(body)) | set(_STORE_BM_RE.findall(body))
   struct_hits = len(word_ptrs & loaded & stored)
   return max(label_hits, struct_hits)
 
@@ -229,10 +258,41 @@ def parse_ir_module(
   # Per jit-core contract (#18.2), group_agg `state_buf` `non_empty_bit`
   # updates are aggregate-state RMW, not output null-bitmap RMW.
   null_rmw_hot = 0
-  if not is_group_agg:
-    for fn_name, body in _iter_ir_functions(post_ir):
-      if is_hot_function(fn_name):
+  hot_alloca_post = 0
+  hot_calls_post = 0
+  for fn_name, body in _iter_ir_functions(post_ir):
+    if is_hot_function(fn_name):
+      hot_alloca_post += len(_ALLOCA_RE.findall(body))
+      hot_calls_post += len(_CALL_OR_INVOKE_RE.findall(body))
+      if not is_group_agg:
         null_rmw_hot += _count_null_rmw_in_fn(body)
+
+  nonnull_drop = 0
+  align_drop = 0
+  range_md_drop = 0
+  exp_fn_attr_drops = 0
+  if pre_ir is not None:
+    pre_hdrs = _exported_fn_headers(pre_ir)
+    post_hdrs = _exported_fn_headers(post_ir)
+    for fn_name, pre_hdr in pre_hdrs.items():
+      post_hdr = post_hdrs.get(fn_name)
+      if post_hdr is None:
+        continue
+      nonnull_drop += max(
+          0,
+          len(_NONNULL_ATTR_RE.findall(pre_hdr))
+          - len(_NONNULL_ATTR_RE.findall(post_hdr)),
+      )
+      align_drop += max(
+          0,
+          len(_ALIGN_ATTR_RE.findall(pre_hdr))
+          - len(_ALIGN_ATTR_RE.findall(post_hdr)),
+      )
+    range_md_drop = max(
+        0,
+        len(_RANGE_MD_RE.findall(pre_ir)) - len(_RANGE_MD_RE.findall(post_ir)),
+    )
+    exp_fn_attr_drops = nonnull_drop + align_drop + range_md_drop
 
   post_dp, post_da, post_dm = _count_deref(post_ir)
   post_deref_total = post_dp + post_da + post_dm
@@ -269,6 +329,11 @@ def parse_ir_module(
       "ptrtoint_pre": len(_PTRTOINT_RE.findall(pre_ir)) if pre_ir is not None else 0,
       "ptrtoint_post": len(_PTRTOINT_RE.findall(post_ir)),
       "alloca_post": len(_ALLOCA_RE.findall(post_ir)),
+      "hot_alloca_post": hot_alloca_post,
+      "hot_calls_post": hot_calls_post,
+      "zero_call_unvec_scalar_stage": int(
+          tag == "tinylamb_scalar_stage" and not post_vec and hot_calls_post == 0
+      ),
       "with_overflow_post": len(_WITH_OVF_RE.findall(post_ir)),
       "masked_io_post": len(_MASKED_IO_RE.findall(post_ir)),
       "compressstore_post": len(_COMPRESSSTORE_RE.findall(post_ir)),
@@ -280,6 +345,10 @@ def parse_ir_module(
       "deref_post": post_deref_total,
       "deref_drop": deref_drop,
       "deref_dropped_module": deref_dropped_module,
+      "nonnull_drop": nonnull_drop,
+      "align_drop": align_drop,
+      "range_md_drop": range_md_drop,
+      "exp_fn_attr_drops": exp_fn_attr_drops,
       "has_const_div_ir": bool(
           _CONST_DIV_IR_RE.search(post_ir)
           or (pre_ir is not None and _CONST_DIV_IR_RE.search(pre_ir))
@@ -708,6 +777,8 @@ def analyze_dump_dir(
   obj_files_seen = 0
   obj_files_parsed = 0
   const_div_ir_idiv = 0
+  post_ir_hashes: set[str] = set()
+  duplicate_post_modules = 0
 
   for ll_path in ll_files:
     m = _TAG_SEQ_RE.match(ll_path.name)
@@ -723,6 +794,13 @@ def analyze_dump_dir(
       totals["tier_d_modules"] += 1
 
     post_ir = ll_path.read_text(encoding="utf-8", errors="replace")
+    norm_post_hash = hashlib.sha256(
+        re.sub(r"\s+", " ", post_ir).strip().encode("utf-8")
+    ).hexdigest()
+    if norm_post_hash in post_ir_hashes:
+      duplicate_post_modules += 1
+    else:
+      post_ir_hashes.add(norm_post_hash)
     pre_ir = (
         pre_path.read_text(encoding="utf-8", errors="replace")
         if pre_path.is_file()
@@ -748,6 +826,11 @@ def analyze_dump_dir(
     totals["ptrtoint_pre"] += ir_m["ptrtoint_pre"]
     totals["ptrtoint_post"] += ir_m["ptrtoint_post"]
     totals["alloca_post"] += ir_m["alloca_post"]
+    if not is_tier_d:
+      totals["hot_non_tier_d_alloca"] += ir_m["hot_alloca_post"]
+    totals["zero_call_unvec_scalar_stage_modules"] += ir_m[
+        "zero_call_unvec_scalar_stage"
+    ]
     totals["with_overflow_post"] += ir_m["with_overflow_post"]
     totals["masked_io_post"] += ir_m["masked_io_post"]
     totals["compressstore_post"] += ir_m["compressstore_post"]
@@ -759,6 +842,10 @@ def analyze_dump_dir(
     totals["deref_post"] += ir_m["deref_post"]
     totals["deref_drop"] += ir_m["deref_drop"]
     totals["deref_dropped_modules"] += ir_m["deref_dropped_module"]
+    totals["nonnull_drop"] += ir_m["nonnull_drop"]
+    totals["align_drop"] += ir_m["align_drop"]
+    totals["range_md_drop"] += ir_m["range_md_drop"]
+    totals["exp_fn_attr_drops"] += ir_m["exp_fn_attr_drops"]
 
     if obj_path.is_file():
       obj_files_seen += 1
@@ -863,6 +950,7 @@ def analyze_dump_dir(
         "vec_pct": round(100.0 * c["vec_files"] / f, 2) if f else 0.0,
     }
 
+  totals["duplicate_post_modules"] = duplicate_post_modules
   deref_pre = totals["deref_pre"]
   deref_drop_pct = (
       round(100.0 * totals["deref_drop"] / deref_pre, 2) if deref_pre > 0 else 0.0
@@ -906,10 +994,15 @@ def analyze_dump_dir(
           for k in (
               "modules", "pre_modules", "vec_files", "fmf_violations",
               "inttoptr_pre", "inttoptr_post", "ptrtoint_pre", "ptrtoint_post",
-              "alloca_post", "with_overflow_post", "masked_io_post",
+              "alloca_post", "hot_non_tier_d_alloca",
+              "zero_call_unvec_scalar_stage_modules",
+              "duplicate_post_modules",
+              "with_overflow_post", "masked_io_post",
               "compressstore_post", "bm_scan_pre", "bm_scan_labels",
               "bm_scan_b", "null_rmw_hot", "deref_pre", "deref_post",
-              "deref_drop", "deref_dropped_modules", "ltext_files",
+              "deref_drop", "deref_dropped_modules",
+              "nonnull_drop", "align_drop", "range_md_drop", "exp_fn_attr_drops",
+              "ltext_files",
               "total_insns", "hot_insns", "hot_rsp_refs",
               "opt_hot_insns", "opt_hot_rsp_refs",
               "tier_d_modules", "tier_d_obj_files",
