@@ -1563,18 +1563,20 @@ void SkipJsonWs(std::string_view sv, size_t* pos) noexcept {
   }
 }
 
-bool ParseJsonKeyString(std::string_view sv, size_t* pos, std::string* out,
-                        bool* too_long) {
-  *too_long = false;
+bool ParseJsonQuotedString(std::string_view sv, size_t* pos, std::string* out,
+                           size_t max_bytes, bool* too_long) {
+  if (too_long != nullptr) {
+    *too_long = false;
+  }
   out->clear();
   if (*pos >= sv.size() || sv[*pos] != '"') {
     return false;
   }
   ++(*pos);
   auto push_byte = [&](char ch) {
-    if (out->size() < kMaxCompositeJsonKeyBytes) {
+    if (out->size() < max_bytes) {
       out->push_back(ch);
-    } else {
+    } else if (too_long != nullptr) {
       *too_long = true;
     }
   };
@@ -1647,6 +1649,12 @@ bool ParseJsonKeyString(std::string_view sv, size_t* pos, std::string* out,
     }
   }
   return false;
+}
+
+bool ParseJsonKeyString(std::string_view sv, size_t* pos, std::string* out,
+                        bool* too_long) {
+  return ParseJsonQuotedString(sv, pos, out, kMaxCompositeJsonKeyBytes,
+                               too_long);
 }
 
 bool SkipJsonValue(std::string_view sv, size_t* pos,
@@ -5101,6 +5109,714 @@ std::optional<double> EvalCosineInterval(
   return std::clamp(f_hi - f_lo, 0.0, 1.0);
 }
 
+bool DecodeFullJsonQuotedString(std::string_view sv, std::string* out) {
+  size_t pos = 0;
+  bool too_long = false;
+  constexpr size_t kMaxArgStringBytes = 4096;
+  return ParseJsonQuotedString(sv, &pos, out, kMaxArgStringBytes, &too_long) &&
+         !too_long && pos == sv.size();
+}
+
+bool ParseFunctionCallText(std::string_view printed, std::string* fn_lower,
+                           std::vector<std::string_view>* args) {
+  printed = TrimAsciiWhitespace(printed);
+  const size_t lparen = printed.find('(');
+  if (lparen == std::string_view::npos || lparen == 0 ||
+      printed.back() != ')') {
+    return false;
+  }
+  const std::string_view raw_name = printed.substr(0, lparen);
+  fn_lower->clear();
+  fn_lower->reserve(raw_name.size());
+  for (const char c : raw_name) {
+    if ((c >= 'A' && c <= 'Z')) {
+      fn_lower->push_back(static_cast<char>(c - 'A' + 'a'));
+    } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
+      fn_lower->push_back(c);
+    } else {
+      return false;
+    }
+  }
+  const std::string_view inner =
+      printed.substr(lparen + 1, printed.size() - lparen - 2);
+  *args = SplitTopLevelArgs(inner);
+  return !args->empty();
+}
+
+bool UnwrapCastText(std::string_view printed, std::string_view* inner_out,
+                    bool* is_safe_cast) {
+  printed = TrimAsciiWhitespace(printed);
+  constexpr std::string_view kCastPrefix = "CAST(";
+  constexpr std::string_view kSafeCastPrefix = "SAFE_CAST(";
+  std::string_view body;
+  if (printed.starts_with(kSafeCastPrefix) && printed.back() == ')') {
+    *is_safe_cast = true;
+    body = printed.substr(kSafeCastPrefix.size(),
+                          printed.size() - kSafeCastPrefix.size() - 1);
+  } else if (printed.starts_with(kCastPrefix) && printed.back() == ')') {
+    *is_safe_cast = false;
+    body = printed.substr(kCastPrefix.size(),
+                          printed.size() - kCastPrefix.size() - 1);
+  } else {
+    return false;
+  }
+  int paren = 0;
+  int bracket = 0;
+  bool in_quotes = false;
+  bool escaped = false;
+  size_t as_pos = std::string_view::npos;
+  for (size_t i = 0; i < body.size(); ++i) {
+    const char c = body[i];
+    if (in_quotes) {
+      in_quotes = escaped || c != '"';
+      escaped = !escaped && c == '\\';
+      continue;
+    }
+    if (c == '"') {
+      in_quotes = true;
+    } else if (c == '(' || c == ')') {
+      paren += (c == '(' ? 1 : -1);
+      if (paren < 0) {
+        return false;
+      }
+    } else if (c == '[' || c == ']') {
+      bracket += (c == '[' ? 1 : -1);
+      if (bracket < 0) {
+        return false;
+      }
+    } else if (paren == 0 && bracket == 0 && i + 4 <= body.size() &&
+               body.substr(i, 4) == " AS ") {
+      as_pos = i;
+    }
+  }
+  if (in_quotes || paren != 0 || bracket != 0 ||
+      as_pos == std::string_view::npos) {
+    return false;
+  }
+  *inner_out = TrimAsciiWhitespace(body.substr(0, as_pos));
+  return !inner_out->empty();
+}
+
+enum class JsonTopPathKind : uint8_t {
+  kUnsupported = 0,
+  kRoot = 1,
+  kTopKey = 2,
+};
+
+JsonTopPathKind ParseTopLevelJsonPath(std::string_view path,
+                                      std::string* key_out) {
+  key_out->clear();
+  if (path.empty() || path[0] != '$') {
+    return JsonTopPathKind::kUnsupported;
+  }
+  if (path.size() == 1) {
+    return JsonTopPathKind::kRoot;
+  }
+  if (path[1] == '.') {
+    const std::string_view rest = path.substr(2);
+    if (rest.empty()) {
+      return JsonTopPathKind::kUnsupported;
+    }
+    if (rest.front() == '"') {
+      return DecodeFullJsonQuotedString(rest, key_out)
+                 ? JsonTopPathKind::kTopKey
+                 : JsonTopPathKind::kUnsupported;
+    }
+    for (const char c : rest) {
+      if (c == '.' || c == '[' || c == ']' || c == '"' || c == '\'' ||
+          c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        return JsonTopPathKind::kUnsupported;
+      }
+    }
+    key_out->assign(rest.data(), rest.size());
+    return JsonTopPathKind::kTopKey;
+  }
+  if (path[1] == '[' && path.back() == ']') {
+    const std::string_view inner = path.substr(2, path.size() - 3);
+    if (inner.size() < 2) {
+      return JsonTopPathKind::kUnsupported;
+    }
+    if (inner.front() == '"' && inner.back() == '"') {
+      return DecodeFullJsonQuotedString(inner, key_out)
+                 ? JsonTopPathKind::kTopKey
+                 : JsonTopPathKind::kUnsupported;
+    }
+    if (inner.front() == '\'' && inner.back() == '\'') {
+      key_out->reserve(inner.size() - 2);
+      for (size_t i = 1; i + 1 < inner.size(); ++i) {
+        if (inner[i] == '\\') {
+          if (i + 2 >= inner.size()) {
+            return JsonTopPathKind::kUnsupported;
+          }
+          key_out->push_back(inner[++i]);
+        } else if (inner[i] == '\'') {
+          return JsonTopPathKind::kUnsupported;
+        } else {
+          key_out->push_back(inner[i]);
+        }
+      }
+      return JsonTopPathKind::kTopKey;
+    }
+  }
+  return JsonTopPathKind::kUnsupported;
+}
+
+std::optional<Value> ExtractConstantArg(const Expression& expr) {
+  if (!expr) {
+    return std::nullopt;
+  }
+  if (expr->Type() == TypeTag::kConstantValue) {
+    return expr->AsConstantValue().GetValue();
+  }
+  if (expr->TouchedColumns().empty() && expr->IsSafeForSampleEval(8)) {
+    StatusOr<Value> val = expr->TryEvaluate(Row(), Schema());
+    if (val.HasValue()) {
+      return val.MoveValue();
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<size_t> JsonTypeNameIndex(std::string_view name) {
+  static constexpr std::array<std::string_view, 6> kTypeNames = {
+      "null", "boolean", "number", "string", "array", "object"};
+  for (size_t i = 0; i < kTypeNames.size(); ++i) {
+    if (name == kTypeNames[i]) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
+struct CompositeAccessor {
+  enum class Kind : uint8_t {
+    kFieldValue = 0,
+    kJsonExists = 1,
+    kJsonType = 2,
+  };
+  Kind kind{Kind::kFieldValue};
+  int col{-1};
+  std::string sub_id;
+  double total_rows{0.0};
+  double non_null_rows{0.0};
+  double null_rows{0.0};
+  double ndv{0.0};
+  bool is_bool{false};
+  bool is_safe_cast{false};
+  double exists_true_rows{0.0};
+  std::array<uint64_t, 6> json_type_counts{};
+};
+
+std::optional<CompositeAccessor> ExtractCompositeAccessor(
+    const TableStatistics& table, const Schema& schema,
+    const Expression& expr) {
+  if (!expr || (expr->Type() != TypeTag::kFunctionCallExp &&
+                expr->Type() != TypeTag::kCastExp)) {
+    return std::nullopt;
+  }
+  const auto touched = expr->TouchedColumns();
+  if (touched.size() != 1) {
+    return std::nullopt;
+  }
+  const ColumnName& col_name = *touched.begin();
+  const int offset = ResolveStatsColumn(table, schema, col_name);
+  if (offset < 0 || static_cast<size_t>(offset) >= table.Columns()) {
+    return std::nullopt;
+  }
+  const ColumnStats& st = table.Column(static_cast<size_t>(offset));
+  if (st.Unmeasured() || st.CompositeStats() == nullptr) {
+    return std::nullopt;
+  }
+  const std::string printed = expr->ToString();
+  std::string_view call_text(printed);
+  bool is_cast = false;
+  bool is_safe_cast = false;
+  if (expr->Type() == TypeTag::kCastExp) {
+    is_cast = true;
+    if (!UnwrapCastText(printed, &call_text, &is_safe_cast)) {
+      return std::nullopt;
+    }
+  }
+  std::string fn_lower;
+  std::vector<std::string_view> args;
+  if (!ParseFunctionCallText(call_text, &fn_lower, &args) || args.empty() ||
+      args[0] != col_name.ToString()) {
+    return std::nullopt;
+  }
+  const double total_rows = Dbl(table.Rows());
+  const CompositeColumnStats& comp = *st.CompositeStats();
+
+  if (const auto* s_stats = std::get_if<StructColumnStats>(&comp.data)) {
+    if ((fn_lower != "get_field" && fn_lower != "__get_field_safe") ||
+        args.size() != 2) {
+      return std::nullopt;
+    }
+    std::string field_name;
+    if (!DecodeFullJsonQuotedString(args[1], &field_name)) {
+      return std::nullopt;
+    }
+    std::optional<uint16_t> field_idx;
+    const std::vector<Column>* nested = nullptr;
+    if (static_cast<size_t>(offset) < schema.ColumnCount()) {
+      nested = &schema.GetColumn(static_cast<size_t>(offset)).NestedColumns();
+      for (size_t i = 0; i < nested->size(); ++i) {
+        if (IdentifierEquals((*nested)[i].Name().name, field_name)) {
+          field_idx = static_cast<uint16_t>(i);
+          break;
+        }
+      }
+    }
+    if (!field_idx.has_value() && field_name.size() >= 2 &&
+        (field_name[0] == 'f' || field_name[0] == 'F')) {
+      uint32_t parsed_idx = 0;
+      const char* beg = field_name.data() + 1;
+      const char* end = field_name.data() + field_name.size();
+      const auto [ptr, ec] = std::from_chars(beg, end, parsed_idx);
+      if (ec == std::errc() && ptr == end &&
+          parsed_idx < kMaxCompositeStructFields &&
+          (nested == nullptr || nested->empty() ||
+           parsed_idx < nested->size())) {
+        field_idx = static_cast<uint16_t>(parsed_idx);
+      }
+    }
+    if (!field_idx.has_value()) {
+      return std::nullopt;
+    }
+    const auto it = std::ranges::lower_bound(s_stats->fields, *field_idx, {},
+                                             &StructFieldStat::field_idx);
+    if (it == s_stats->fields.end() || it->field_idx != *field_idx) {
+      return std::nullopt;
+    }
+    const double null_rows =
+        std::min(total_rows, Dbl(st.NullCount()) + Dbl(it->null_count));
+    const double nn_rows = std::max(0.0, total_rows - null_rows);
+    const double ndv =
+        nn_rows > 0.0 ? std::clamp(Dbl(it->ndv), 1.0, nn_rows) : 0.0;
+    const bool is_bool = !is_cast && nested != nullptr &&
+                         *field_idx < nested->size() &&
+                         (*nested)[*field_idx].IsBool();
+    return CompositeAccessor{
+        .kind = CompositeAccessor::Kind::kFieldValue,
+        .col = offset,
+        .sub_id = "s:" + std::to_string(*field_idx),
+        .total_rows = total_rows,
+        .non_null_rows = nn_rows,
+        .null_rows = null_rows,
+        .ndv = ndv,
+        .is_bool = is_bool,
+        .is_safe_cast = is_safe_cast,
+    };
+  }
+
+  if (const auto* j_stats = std::get_if<JsonColumnStats>(&comp.data)) {
+    auto lookup_json_key = [&](const std::string& key, double* present_out,
+                               double* ndv_out) {
+      const uint64_t obj_rows = j_stats->type_counts[5];
+      if (obj_rows == 0) {
+        *present_out = 0.0;
+        *ndv_out = 0.0;
+        return;
+      }
+      const auto it =
+          std::ranges::lower_bound(j_stats->keys, key, {}, &JsonKeyStat::key);
+      if (it != j_stats->keys.end() && it->key == key) {
+        const uint64_t pc = std::min<uint64_t>(it->present_count, obj_rows);
+        *present_out = Dbl(pc);
+        *ndv_out = pc > 0 ? Dbl(std::clamp<uint64_t>(it->ndv, 1, pc)) : 0.0;
+        return;
+      }
+      if (j_stats->keys.size() >= kMaxCompositeJsonKeys) {
+        uint64_t min_pc = obj_rows;
+        for (const JsonKeyStat& k : j_stats->keys) {
+          min_pc = std::min(min_pc, k.present_count);
+        }
+        *present_out = std::clamp(0.5 * Dbl(min_pc), 1.0, Dbl(obj_rows));
+        *ndv_out = std::clamp(std::sqrt(*present_out), 1.0, *present_out);
+      } else {
+        *present_out = std::min(1.0, Dbl(obj_rows));
+        *ndv_out = 1.0;
+      }
+    };
+
+    if (fn_lower == "json_type" && !is_cast) {
+      if (args.size() == 2) {
+        std::string path_str;
+        std::string ignored_key;
+        if (!DecodeFullJsonQuotedString(args[1], &path_str) ||
+            ParseTopLevelJsonPath(path_str, &ignored_key) !=
+                JsonTopPathKind::kRoot) {
+          return std::nullopt;
+        }
+      } else if (args.size() != 1) {
+        return std::nullopt;
+      }
+      return CompositeAccessor{
+          .kind = CompositeAccessor::Kind::kJsonType,
+          .col = offset,
+          .sub_id = "jt:$",
+          .total_rows = total_rows,
+          .non_null_rows = Dbl(st.NonNullCount()),
+          .null_rows = Dbl(st.NullCount()),
+          .ndv = 0.0,
+          .is_bool = false,
+          .is_safe_cast = false,
+          .exists_true_rows = 0.0,
+          .json_type_counts = j_stats->type_counts,
+      };
+    }
+
+    if (fn_lower == "json_exists" && !is_cast && args.size() == 2) {
+      std::string path_str;
+      std::string key;
+      if (!DecodeFullJsonQuotedString(args[1], &path_str)) {
+        return std::nullopt;
+      }
+      const JsonTopPathKind pk = ParseTopLevelJsonPath(path_str, &key);
+      if (pk == JsonTopPathKind::kUnsupported) {
+        return std::nullopt;
+      }
+      double true_rows = Dbl(st.NonNullCount());
+      std::string sub_id = "j:$";
+      if (pk == JsonTopPathKind::kTopKey) {
+        double ignored_ndv = 0.0;
+        lookup_json_key(key, &true_rows, &ignored_ndv);
+        sub_id = "jk:" + key;
+      }
+      return CompositeAccessor{
+          .kind = CompositeAccessor::Kind::kJsonExists,
+          .col = offset,
+          .sub_id = std::move(sub_id),
+          .total_rows = total_rows,
+          .non_null_rows = Dbl(st.NonNullCount()),
+          .null_rows = Dbl(st.NullCount()),
+          .ndv = 2.0,
+          .is_bool = true,
+          .is_safe_cast = false,
+          .exists_true_rows =
+              std::clamp(true_rows, 0.0, Dbl(st.NonNullCount())),
+      };
+    }
+
+    const bool is_json_get_field =
+        (fn_lower == "get_field" || fn_lower == "__get_field_safe") &&
+        args.size() == 2;
+    const bool is_json_extract =
+        (fn_lower == "json_value" || fn_lower == "json_extract_scalar" ||
+         fn_lower == "json_extract" || fn_lower == "json_query") &&
+        (args.size() == 1 || args.size() == 2);
+    if (!is_json_get_field && !is_json_extract) {
+      return std::nullopt;
+    }
+    JsonTopPathKind pk = JsonTopPathKind::kRoot;
+    std::string key;
+    if (is_json_get_field) {
+      if (!DecodeFullJsonQuotedString(args[1], &key)) {
+        return std::nullopt;
+      }
+      pk = JsonTopPathKind::kTopKey;
+    } else if (args.size() == 2) {
+      std::string path_str;
+      if (!DecodeFullJsonQuotedString(args[1], &path_str)) {
+        return std::nullopt;
+      }
+      pk = ParseTopLevelJsonPath(path_str, &key);
+      if (pk == JsonTopPathKind::kUnsupported) {
+        return std::nullopt;
+      }
+    }
+    double nn_rows = 0.0;
+    double ndv = 0.0;
+    std::string sub_id;
+    if (pk == JsonTopPathKind::kTopKey) {
+      lookup_json_key(key, &nn_rows, &ndv);
+      sub_id = "jk:" + key;
+    } else {
+      if (fn_lower == "json_value" || fn_lower == "json_extract_scalar") {
+        nn_rows = Dbl(j_stats->type_counts[1] + j_stats->type_counts[2] +
+                      j_stats->type_counts[3]);
+      } else if (fn_lower == "json_query") {
+        nn_rows = Dbl(j_stats->type_counts[4] + j_stats->type_counts[5]);
+      } else {
+        nn_rows = Dbl(st.NonNullCount());
+      }
+      nn_rows = std::min(nn_rows, total_rows);
+      ndv = nn_rows > 0.0 ? std::clamp(Dbl(st.Distinct()), 1.0, nn_rows) : 0.0;
+      sub_id = "j:$";
+    }
+    const double null_rows = std::max(0.0, total_rows - nn_rows);
+    return CompositeAccessor{
+        .kind = CompositeAccessor::Kind::kFieldValue,
+        .col = offset,
+        .sub_id = std::move(sub_id),
+        .total_rows = total_rows,
+        .non_null_rows = nn_rows,
+        .null_rows = null_rows,
+        .ndv = ndv,
+        .is_bool = false,
+        .is_safe_cast = is_safe_cast,
+    };
+  }
+  return std::nullopt;
+}
+
+double EstimateCompositeFieldConstOp(const CompositeAccessor& acc,
+                                     BinaryOperation op, const Value& v) {
+  if (acc.total_rows <= 0.0) {
+    return 0.0;
+  }
+  if (op == BinaryOperation::kIsDistinctFrom ||
+      op == BinaryOperation::kIsNotDistinctFrom) {
+    const bool is_distinct = op == BinaryOperation::kIsDistinctFrom;
+    double eq_prob = 0.0;
+    if (v.IsNull()) {
+      eq_prob = acc.null_rows / acc.total_rows;
+    } else if (acc.kind == CompositeAccessor::Kind::kJsonType) {
+      if (v.type == ValueType::kVarChar) {
+        if (const auto idx = JsonTypeNameIndex(v.value.varchar_value)) {
+          eq_prob = Dbl(acc.json_type_counts[*idx]) / acc.total_rows;
+        }
+      }
+    } else if (acc.kind == CompositeAccessor::Kind::kJsonExists) {
+      if (v.type == ValueType::kInt64) {
+        const double match =
+            v.value.int_value != 0
+                ? acc.exists_true_rows
+                : std::max(0.0, acc.non_null_rows - acc.exists_true_rows);
+        eq_prob = match / acc.total_rows;
+      }
+    } else if (!IsDoubleNaN(v) && acc.non_null_rows > 0.0 && acc.ndv > 0.0) {
+      eq_prob = (acc.non_null_rows / acc.ndv) / acc.total_rows;
+    }
+    return is_distinct ? ClampProbability(1.0 - eq_prob)
+                       : ClampProbability(eq_prob);
+  }
+  if (v.IsNull() || IsDoubleNaN(v)) {
+    return 0.0;
+  }
+  if (acc.non_null_rows <= 0.0) {
+    return 0.0;
+  }
+  if (acc.kind == CompositeAccessor::Kind::kJsonType) {
+    if (op == BinaryOperation::kEquals || op == BinaryOperation::kNotEquals) {
+      double match = 0.0;
+      if (v.type == ValueType::kVarChar) {
+        if (const auto idx = JsonTypeNameIndex(v.value.varchar_value)) {
+          match = Dbl(acc.json_type_counts[*idx]);
+        }
+      }
+      return op == BinaryOperation::kEquals
+                 ? ClampProbability(match / acc.total_rows)
+                 : ClampProbability(std::max(0.0, acc.non_null_rows - match) /
+                                    acc.total_rows);
+    }
+    return ClampProbability((acc.non_null_rows / acc.total_rows) / 3.0);
+  }
+  if (acc.kind == CompositeAccessor::Kind::kJsonExists) {
+    if (v.type != ValueType::kInt64) {
+      return 0.0;
+    }
+    const bool want_true = v.value.int_value != 0;
+    const double true_p = acc.exists_true_rows / acc.total_rows;
+    const double false_p =
+        std::max(0.0, acc.non_null_rows - acc.exists_true_rows) /
+        acc.total_rows;
+    if (op == BinaryOperation::kEquals) {
+      return ClampProbability(want_true ? true_p : false_p);
+    }
+    if (op == BinaryOperation::kNotEquals) {
+      return ClampProbability(want_true ? false_p : true_p);
+    }
+    if (op == BinaryOperation::kGreaterThan) {
+      return want_true ? 0.0 : ClampProbability(true_p);
+    }
+    if (op == BinaryOperation::kLessThan) {
+      return want_true ? ClampProbability(false_p) : 0.0;
+    }
+    if (op == BinaryOperation::kGreaterThanEquals) {
+      return want_true ? ClampProbability(true_p)
+                       : ClampProbability(true_p + false_p);
+    }
+    if (op == BinaryOperation::kLessThanEquals) {
+      return want_true ? ClampProbability(true_p + false_p)
+                       : ClampProbability(false_p);
+    }
+    return ClampProbability(true_p);
+  }
+  const double eq_rows = acc.ndv > 0.0 ? acc.non_null_rows / acc.ndv : 0.0;
+  switch (op) {
+    case BinaryOperation::kEquals:
+      return ClampProbability(eq_rows / acc.total_rows);
+    case BinaryOperation::kNotEquals:
+      return ClampProbability(std::max(0.0, acc.non_null_rows - eq_rows) /
+                              acc.total_rows);
+    case BinaryOperation::kLessThan:
+    case BinaryOperation::kLessThanEquals:
+    case BinaryOperation::kGreaterThan:
+    case BinaryOperation::kGreaterThanEquals:
+      return ClampProbability((acc.non_null_rows / acc.total_rows) / 3.0);
+    case BinaryOperation::kLike:
+    case BinaryOperation::kNotLike: {
+      if (v.type != ValueType::kVarChar) {
+        return 0.0;
+      }
+      const std::string_view pat = v.value.varchar_value;
+      double match_frac = 0.0;
+      if (pat == "%") {
+        match_frac = 1.0;
+      } else if (pat.find('%') == std::string_view::npos &&
+                 pat.find('_') == std::string_view::npos &&
+                 pat.find('\\') == std::string_view::npos) {
+        match_frac = acc.ndv > 0.0 ? 1.0 / acc.ndv : 0.0;
+      } else {
+        match_frac =
+            std::clamp(1.0 / std::sqrt(std::max(1.0, acc.ndv)), 0.05, 0.25);
+      }
+      const double nn_frac = acc.non_null_rows / acc.total_rows;
+      return op == BinaryOperation::kLike
+                 ? ClampProbability(nn_frac * match_frac)
+                 : ClampProbability(nn_frac * (1.0 - match_frac));
+    }
+    default:
+      return ClampProbability(0.25 * (acc.non_null_rows / acc.total_rows));
+  }
+}
+
+std::optional<double> EstimateCompositeBinaryPredicate(
+    const TableStatistics& table, const Schema& schema,
+    const BinaryExpression& binary) {
+  const BinaryOperation op = binary.Op();
+  const bool reversible = IsRelationalOp(op) ||
+                          op == BinaryOperation::kIsDistinctFrom ||
+                          op == BinaryOperation::kIsNotDistinctFrom;
+  const bool like_op =
+      op == BinaryOperation::kLike || op == BinaryOperation::kNotLike;
+  if (!reversible && !like_op) {
+    return std::nullopt;
+  }
+  if (const auto acc = ExtractCompositeAccessor(table, schema, binary.Left())) {
+    if (const auto c = ExtractConstantArg(binary.Right())) {
+      return EstimateCompositeFieldConstOp(*acc, op, *c);
+    }
+  }
+  if (reversible) {
+    if (const auto acc =
+            ExtractCompositeAccessor(table, schema, binary.Right())) {
+      if (const auto c = ExtractConstantArg(binary.Left())) {
+        const BinaryOperation rev = (op == BinaryOperation::kIsDistinctFrom ||
+                                     op == BinaryOperation::kIsNotDistinctFrom)
+                                        ? op
+                                        : ReverseComparison(op);
+        return EstimateCompositeFieldConstOp(*acc, rev, *c);
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<double> EstimateCompositeInPredicate(const TableStatistics& table,
+                                                   const Schema& schema,
+                                                   const InExpression& in) {
+  const auto acc = ExtractCompositeAccessor(table, schema, in.child_);
+  if (!acc) {
+    return std::nullopt;
+  }
+  if (acc->total_rows <= 0.0 || acc->non_null_rows <= 0.0) {
+    return 0.0;
+  }
+  std::vector<Value> cand;
+  cand.reserve(in.list_.size());
+  for (const Expression& item : in.list_) {
+    const auto c = ExtractConstantArg(item);
+    if (!c) {
+      return std::nullopt;
+    }
+    if (c->IsNull() || IsDoubleNaN(*c)) {
+      continue;
+    }
+    cand.push_back(*c);
+  }
+  const std::vector<size_t> distinct =
+      FirstDistinctValueIndices(cand, Collation::kNone);
+  if (distinct.empty()) {
+    return 0.0;
+  }
+  if (acc->kind == CompositeAccessor::Kind::kJsonType) {
+    double match = 0.0;
+    for (const size_t i : distinct) {
+      if (cand[i].type == ValueType::kVarChar) {
+        if (const auto idx = JsonTypeNameIndex(cand[i].value.varchar_value)) {
+          match += Dbl(acc->json_type_counts[*idx]);
+        }
+      }
+    }
+    return ClampProbability(std::min(match, acc->non_null_rows) /
+                            acc->total_rows);
+  }
+  if (acc->kind == CompositeAccessor::Kind::kJsonExists) {
+    bool saw_true = false;
+    bool saw_false = false;
+    for (const size_t i : distinct) {
+      if (cand[i].type == ValueType::kInt64) {
+        if (cand[i].value.int_value != 0) {
+          saw_true = true;
+        } else {
+          saw_false = true;
+        }
+      }
+    }
+    double match = 0.0;
+    if (saw_true) {
+      match += acc->exists_true_rows;
+    }
+    if (saw_false) {
+      match += std::max(0.0, acc->non_null_rows - acc->exists_true_rows);
+    }
+    return ClampProbability(match / acc->total_rows);
+  }
+  if (acc->ndv <= 0.0) {
+    return 0.0;
+  }
+  const double rows =
+      std::min(acc->non_null_rows,
+               Dbl(distinct.size()) * (acc->non_null_rows / acc->ndv));
+  return ClampProbability(rows / acc->total_rows);
+}
+
+std::optional<double> CompositePredicateUnknownFrac(
+    const TableStatistics& table, const Schema& schema,
+    const Expression& expr) {
+  if (!expr || table.Rows() == 0) {
+    return std::nullopt;
+  }
+  if (const auto acc = ExtractCompositeAccessor(table, schema, expr)) {
+    if (acc->kind == CompositeAccessor::Kind::kJsonExists || acc->is_bool) {
+      return ClampProbability(acc->null_rows / acc->total_rows);
+    }
+    return std::nullopt;
+  }
+  if (expr->Type() == TypeTag::kBinaryExp) {
+    const auto& b = expr->AsBinaryExpression();
+    const BinaryOperation op = b.Op();
+    if (!IsRelationalOp(op) && op != BinaryOperation::kLike &&
+        op != BinaryOperation::kNotLike) {
+      return std::nullopt;
+    }
+    if (const auto acc = ExtractCompositeAccessor(table, schema, b.Left())) {
+      if (ExtractConstantArg(b.Right()).has_value()) {
+        return ClampProbability(acc->null_rows / acc->total_rows);
+      }
+    }
+    if (IsRelationalOp(op)) {
+      if (const auto acc = ExtractCompositeAccessor(table, schema, b.Right())) {
+        if (ExtractConstantArg(b.Left()).has_value()) {
+          return ClampProbability(acc->null_rows / acc->total_rows);
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 double EstimatePredicate(const TableStatistics& table, const Schema& schema,
                          const Expression& predicate,
                          bool* is_blind_fallback = nullptr);
@@ -5425,6 +6141,89 @@ double EstimateAndPredicate(const TableStatistics& table, const Schema& schema,
           table, schema, u.Child()->AsColumnValue().GetColumnName());
       return off >= 0 && null_rejected_by_group[static_cast<size_t>(off)] != 0;
     });
+    // Also detect IS NULL contradictions and drop redundant IS NOT NULL /
+    // JSON_EXISTS predicates on the same composite struct field or JSON key
+    // when a stricter null-rejecting value predicate is already present.
+    std::unordered_map<std::string, uint8_t> comp_null_state;
+    std::unordered_set<std::string> comp_value_pred;
+    auto comp_key = [](const CompositeAccessor& acc) {
+      return std::to_string(acc.col) + ":" + acc.sub_id;
+    };
+    auto mark_comp = [&](const CompositeAccessor& acc, uint8_t bit) -> bool {
+      uint8_t& st = comp_null_state[comp_key(acc)];
+      st |= bit;
+      return st != 3U;
+    };
+    for (const Expression& other : others) {
+      if (!other) {
+        continue;
+      }
+      if (other->Type() == TypeTag::kUnaryExp) {
+        const auto& u = other->AsUnaryExpression();
+        if (u.Op() == UnaryOperation::kIsNull ||
+            u.Op() == UnaryOperation::kIsNotNull) {
+          if (const auto acc =
+                  ExtractCompositeAccessor(table, schema, u.Child());
+              acc && acc->kind == CompositeAccessor::Kind::kFieldValue &&
+              !acc->is_safe_cast) {
+            if (!mark_comp(*acc, u.Op() == UnaryOperation::kIsNull ? 1U : 2U)) {
+              return 0.0;
+            }
+          }
+        }
+      } else if (other->Type() == TypeTag::kInExp) {
+        if (const auto acc = ExtractCompositeAccessor(
+                table, schema, other->AsInExpression().child_);
+            acc && acc->kind == CompositeAccessor::Kind::kFieldValue) {
+          if (!mark_comp(*acc, 2U)) {
+            return 0.0;
+          }
+          comp_value_pred.insert(comp_key(*acc));
+        }
+      } else if (other->Type() == TypeTag::kBinaryExp) {
+        const auto& b = other->AsBinaryExpression();
+        if (IsRelationalOp(b.Op()) || b.Op() == BinaryOperation::kLike ||
+            b.Op() == BinaryOperation::kNotLike) {
+          auto acc = ExtractCompositeAccessor(table, schema, b.Left());
+          if (!acc && IsRelationalOp(b.Op())) {
+            acc = ExtractCompositeAccessor(table, schema, b.Right());
+          }
+          if (acc && acc->kind == CompositeAccessor::Kind::kFieldValue) {
+            if (!mark_comp(*acc, 2U)) {
+              return 0.0;
+            }
+            comp_value_pred.insert(comp_key(*acc));
+          }
+        }
+      } else if (const auto acc =
+                     ExtractCompositeAccessor(table, schema, other);
+                 acc && acc->kind == CompositeAccessor::Kind::kJsonExists) {
+        if (!mark_comp(*acc, 2U)) {
+          return 0.0;
+        }
+      }
+    }
+    if (!comp_value_pred.empty()) {
+      std::erase_if(others, [&](const Expression& other) {
+        if (!other) {
+          return false;
+        }
+        if (other->Type() == TypeTag::kUnaryExp &&
+            other->AsUnaryExpression().Op() == UnaryOperation::kIsNotNull) {
+          if (const auto acc = ExtractCompositeAccessor(
+                  table, schema, other->AsUnaryExpression().Child());
+              acc && acc->kind == CompositeAccessor::Kind::kFieldValue &&
+              !acc->is_safe_cast) {
+            return comp_value_pred.contains(comp_key(*acc));
+          }
+        }
+        if (const auto acc = ExtractCompositeAccessor(table, schema, other);
+            acc && acc->kind == CompositeAccessor::Kind::kJsonExists) {
+          return comp_value_pred.contains(comp_key(*acc));
+        }
+        return false;
+      });
+    }
   }
   for (const ColGroupEntry& grp : col_groups) {
     const int col = grp.col;
@@ -5888,6 +6687,10 @@ double EstimatePredicate(const TableStatistics& table,
             null_frac =
                 st.Unmeasured() ? 0.0 : Dbl(st.NullCount()) / Dbl(table.Rows());
           }
+        } else if (const auto acc =
+                       ExtractCompositeAccessor(table, schema, in.child_);
+                   acc && acc->total_rows > 0.0) {
+          null_frac = ClampProbability(acc->null_rows / acc->total_rows);
         }
         const double p_in =
             EstimatePredicate(table, schema, ch, is_blind_fallback);
@@ -5934,33 +6737,52 @@ double EstimatePredicate(const TableStatistics& table,
         const ColumnStats& st = table.Column(static_cast<size_t>(atom->column));
         unknown_frac =
             st.Unmeasured() ? 0.0 : Dbl(st.NullCount()) / Dbl(table.Rows());
+      } else if (const auto comp_unk =
+                     CompositePredicateUnknownFrac(table, schema, ch)) {
+        unknown_frac = *comp_unk;
       }
       return ClampProbability(
           1.0 - EstimatePredicate(table, schema, ch, is_blind_fallback) -
           unknown_frac);
     }
-    if ((unary.Op() == UnaryOperation::kIsNull ||
-         unary.Op() == UnaryOperation::kIsNotNull) &&
-        unary.Child()->Type() == TypeTag::kColumnValue) {
-      const int offset = ResolveStatsColumn(
-          table, schema, unary.Child()->AsColumnValue().GetColumnName());
-      if (offset < 0) {
-        return 0.0;
+    if (unary.Op() == UnaryOperation::kIsNull ||
+        unary.Op() == UnaryOperation::kIsNotNull) {
+      if (unary.Child() && unary.Child()->Type() == TypeTag::kColumnValue) {
+        const int offset = ResolveStatsColumn(
+            table, schema, unary.Child()->AsColumnValue().GetColumnName());
+        if (offset < 0) {
+          return 0.0;
+        }
+        const ColumnStats& stats = table.Column(static_cast<size_t>(offset));
+        if (stats.Unmeasured()) {
+          return unary.Op() == UnaryOperation::kIsNull ? 0.1 : 0.9;
+        }
+        if (table.Rows() == 0) {
+          return 0.0;
+        }
+        const double null_frac = Dbl(stats.NullCount()) / Dbl(table.Rows());
+        return ClampProbability(unary.Op() == UnaryOperation::kIsNull
+                                    ? null_frac
+                                    : 1.0 - null_frac);
       }
-      const ColumnStats& stats = table.Column(static_cast<size_t>(offset));
-      if (stats.Unmeasured()) {
-        return unary.Op() == UnaryOperation::kIsNull ? 0.1 : 0.9;
+      if (const auto acc =
+              ExtractCompositeAccessor(table, schema, unary.Child());
+          acc && !acc->is_safe_cast) {
+        if (acc->total_rows <= 0.0) {
+          return 0.0;
+        }
+        const double null_frac = acc->null_rows / acc->total_rows;
+        return ClampProbability(unary.Op() == UnaryOperation::kIsNull
+                                    ? null_frac
+                                    : 1.0 - null_frac);
       }
-      if (table.Rows() == 0) {
-        return 0.0;
-      }
-      const double null_frac = Dbl(stats.NullCount()) / Dbl(table.Rows());
-      return ClampProbability(
-          unary.Op() == UnaryOperation::kIsNull ? null_frac : 1.0 - null_frac);
     }
   }
   if (predicate->Type() == TypeTag::kInExp) {
     const auto& in = predicate->AsInExpression();
+    if (const auto comp_sel = EstimateCompositeInPredicate(table, schema, in)) {
+      return *comp_sel;
+    }
     const int offset =
         in.child_->Type() == TypeTag::kColumnValue
             ? ResolveStatsColumn(table, schema,
@@ -6058,6 +6880,19 @@ double EstimatePredicate(const TableStatistics& table,
         return ColumnConstantSelectivity(
             st, table.Rows(), BinaryOperation::kEquals, Value(int64_t{1}),
             is_blind_fallback, /*apply_oor_floor=*/false, false);
+      }
+    }
+  }
+  if (predicate->Type() == TypeTag::kFunctionCallExp) {
+    if (const auto acc = ExtractCompositeAccessor(table, schema, predicate)) {
+      if (acc->total_rows <= 0.0) {
+        return 0.0;
+      }
+      if (acc->kind == CompositeAccessor::Kind::kJsonExists) {
+        return ClampProbability(acc->exists_true_rows / acc->total_rows);
+      }
+      if (acc->kind == CompositeAccessor::Kind::kFieldValue && acc->is_bool) {
+        return ClampProbability(0.5 * acc->non_null_rows / acc->total_rows);
       }
     }
   }
@@ -6501,6 +7336,10 @@ double EstimatePredicate(const TableStatistics& table,
           break;
       }
     }
+  }
+  if (const auto comp_sel =
+          EstimateCompositeBinaryPredicate(table, schema, binary)) {
+    return *comp_sel;
   }
   if (const auto cos = ExtractCosineDistanceBound(table, schema, predicate)) {
     const std::optional<double> sel =
@@ -8558,6 +9397,121 @@ size_t ScaleDistinctYao(size_t distinct, size_t old_nn, size_t new_nn,
   }
   return std::clamp(SafeRoundToSize(expected), size_t{1}, new_nn);
 }
+std::shared_ptr<const CompositeColumnStats> ScaleCompositeStats(
+    const std::shared_ptr<const CompositeColumnStats>& src, size_t old_nn,
+    size_t new_nn, double mult, bool preserve_ndv) {
+  if (src == nullptr || new_nn == 0 || !std::isfinite(mult) || mult <= 0.0) {
+    return nullptr;
+  }
+  if (mult == 1.0 && old_nn == new_nn) {
+    return src;
+  }
+  if (const auto* arr = std::get_if<ArrayColumnStats>(&src->data)) {
+    ArrayColumnStats out = *arr;
+    out.empty_count = std::min<uint64_t>(
+        U64(new_nn),
+        U64(ScaleCount(static_cast<size_t>(arr->empty_count), mult)));
+    const auto elem_factor =
+        std::max(0.0, arr->avg_len * (1.0 - arr->elem_null_frac));
+    const auto old_nn_elems = static_cast<size_t>(
+        std::llround(std::clamp(Dbl(old_nn) * elem_factor, 0.0,
+                                Dbl(std::numeric_limits<size_t>::max() / 2))));
+    const auto new_nn_elems = static_cast<size_t>(
+        std::llround(std::clamp(Dbl(new_nn) * elem_factor, 0.0,
+                                Dbl(std::numeric_limits<size_t>::max() / 2))));
+    if (new_nn_elems == 0) {
+      out.elem_ndv = 0;
+      out.elem_mcv.clear();
+    } else {
+      out.elem_ndv =
+          preserve_ndv
+              ? std::min<uint64_t>(U64(new_nn_elems), arr->elem_ndv)
+              : U64(ScaleDistinctYao(static_cast<size_t>(arr->elem_ndv),
+                                     old_nn_elems, new_nn_elems, mult));
+      out.elem_mcv.clear();
+      out.elem_mcv.reserve(arr->elem_mcv.size());
+      for (const ValueFrequency& f : arr->elem_mcv) {
+        const size_t sc = std::min(new_nn_elems, ScaleCount(f.count, mult));
+        if (sc > 0) {
+          ValueFrequency sf = f;
+          sf.count = sc;
+          out.elem_mcv.push_back(std::move(sf));
+        }
+      }
+    }
+    return std::make_shared<CompositeColumnStats>(
+        CompositeColumnStats{std::move(out)});
+  }
+  if (const auto* st = std::get_if<StructColumnStats>(&src->data)) {
+    if (st->fields.empty()) {
+      return nullptr;
+    }
+    StructColumnStats out;
+    out.fields.reserve(st->fields.size());
+    for (const StructFieldStat& f : st->fields) {
+      const size_t old_f_nn = old_nn > f.null_count
+                                  ? old_nn - static_cast<size_t>(f.null_count)
+                                  : 0;
+      const uint64_t new_nc = std::min<uint64_t>(
+          U64(new_nn),
+          U64(ScaleCount(static_cast<size_t>(f.null_count), mult)));
+      const size_t new_f_nn = new_nn - static_cast<size_t>(new_nc);
+      const uint64_t new_ndv =
+          new_f_nn == 0
+              ? 0ULL
+              : (preserve_ndv
+                     ? std::min<uint64_t>(U64(new_f_nn), f.ndv)
+                     : U64(ScaleDistinctYao(static_cast<size_t>(f.ndv),
+                                            old_f_nn, new_f_nn, mult)));
+      out.fields.push_back(StructFieldStat{
+          .field_idx = f.field_idx,
+          .null_count = new_nc,
+          .ndv = new_ndv,
+      });
+    }
+    return std::make_shared<CompositeColumnStats>(
+        CompositeColumnStats{std::move(out)});
+  }
+  if (const auto* js = std::get_if<JsonColumnStats>(&src->data)) {
+    JsonColumnStats out;
+    uint64_t acc = 0;
+    for (size_t i = 0; i < js->type_counts.size(); ++i) {
+      uint64_t tc =
+          U64(ScaleCount(static_cast<size_t>(js->type_counts[i]), mult));
+      tc = std::min(tc, U64(new_nn) - acc);
+      out.type_counts[i] = tc;
+      acc += tc;
+    }
+    if (out.type_counts[5] > 0) {
+      out.keys.reserve(js->keys.size());
+      for (const JsonKeyStat& k : js->keys) {
+        const uint64_t pc = std::min<uint64_t>(
+            out.type_counts[5],
+            U64(ScaleCount(static_cast<size_t>(k.present_count), mult)));
+        if (pc == 0) {
+          continue;
+        }
+        const uint64_t ndv =
+            preserve_ndv
+                ? std::clamp<uint64_t>(k.ndv, 1, pc)
+                : std::clamp<uint64_t>(
+                      U64(ScaleDistinctYao(static_cast<size_t>(k.ndv),
+                                           static_cast<size_t>(k.present_count),
+                                           static_cast<size_t>(pc), mult)),
+                      1, pc);
+        out.keys.push_back(JsonKeyStat{
+            .key = k.key,
+            .present_count = pc,
+            .ndv = ndv,
+        });
+      }
+    }
+    return std::make_shared<CompositeColumnStats>(
+        CompositeColumnStats{std::move(out)});
+  }
+  return nullptr;
+}
+
 }  // namespace
 
 ColumnStats& ColumnStats::operator*=(double multiplier) {
@@ -8601,7 +9555,8 @@ ColumnStats& ColumnStats::operator*=(double multiplier) {
   if (multiplier != 1.0) {
     hll_.reset();
     bigram_df_.reset();
-    composite_stats_.reset();
+    composite_stats_ = ScaleCompositeStats(composite_stats_, old_nn,
+                                           non_null_count_, multiplier, false);
     ClearLayoutProofs();
   }
   if (!(multiplier == 1.0 && norms_exact_upper_)) {
@@ -8623,6 +9578,7 @@ void ColumnStats::Duplicate(size_t multiplier) {
     *this *= 0.0;
     return;
   }
+  const size_t old_nn = non_null_count_;
   const double m = Dbl(multiplier);
   non_null_count_ = ScaleCount(non_null_count_, m);
   null_count_ = ScaleCount(null_count_, m);
@@ -8640,7 +9596,8 @@ void ColumnStats::Duplicate(size_t multiplier) {
   degree_l2_est_ *= m;
   if (multiplier != 1) {
     bigram_df_.reset();
-    composite_stats_.reset();
+    composite_stats_ = ScaleCompositeStats(
+        composite_stats_, old_nn, non_null_count_, m, /*preserve_ndv=*/true);
     ClearLayoutProofs();
   }
 }
@@ -13586,6 +14543,9 @@ TableStatistics TableStatistics::ScaleCardinality(size_t rows,
     if (is_subset && mult == 1.0) {
       scaled.hll_ = s.hll_;
     }
+    scaled.composite_stats_ = ScaleCompositeStats(
+        s.composite_stats_, s.non_null_count_, scaled.non_null_count_, mult,
+        /*preserve_ndv=*/false);
     scaled.correlation_ = s.correlation_;
     scaled.avg_width_bytes_ = s.avg_width_bytes_;
     scaled.collation_ = s.collation_;

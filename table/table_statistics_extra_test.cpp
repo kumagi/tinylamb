@@ -4398,4 +4398,328 @@ TEST(StatsV9CollectionTest,
   }
 }
 
+TEST(StatsV9CollectionTest, StructColumnStatsDrivesFieldPredicateSelectivity) {
+  Column struct_col("s", ValueType::kStruct);
+  Column flag_col("flag", ValueType::kInt64);
+  flag_col.SetBool(true);
+  ASSERT_SUCCESS(struct_col.SetNestedColumns({Column("a", ValueType::kInt64),
+                                              Column("b", ValueType::kVarChar),
+                                              flag_col}));
+  const Schema sc("st_tbl", {Column("id", ValueType::kInt64), struct_col});
+
+  TableStatistics stats(sc);
+  ColumnStats id_cs =
+      ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {}, {}, {},
+                                {}, 0.0, 0.0, 0.0, 8.0, 0, false, true);
+  ColumnStats s_cs = ColumnStats::FromRawParts(
+      ValueType::kStruct, /*non_null=*/800, /*null=*/200, /*distinct=*/800, {},
+      {}, {}, {}, 0.0, 0.0, 0.0, 32.0, 0, false, true);
+  StructColumnStats s_comp;
+  s_comp.fields.push_back(
+      StructFieldStat{.field_idx = 0, .null_count = 100, .ndv = 70});
+  s_comp.fields.push_back(
+      StructFieldStat{.field_idx = 1, .null_count = 0, .ndv = 200});
+  s_comp.fields.push_back(
+      StructFieldStat{.field_idx = 2, .null_count = 400, .ndv = 2});
+  s_cs.SetCompositeStats(
+      std::make_shared<CompositeColumnStats>(CompositeColumnStats{s_comp}));
+  stats.Assign(1000, {std::move(id_cs), std::move(s_cs)});
+
+  const auto field_expr = [](std::string fn, std::string field) {
+    return FunctionCallExp(std::move(fn),
+                           {ColumnValueExp(ColumnName("s")),
+                            ConstantValueExp(Value(std::move(field)))});
+  };
+
+  // s.a has 200 (struct NULL) + 100 (field NULL) = 300 NULLs, 700 non-NULLs,
+  // NDV = 70 => P(s.a = c) = (700/70)/1000 = 0.01.
+  const Expression s_a = field_expr("get_field", "a");
+  const Expression s_a_safe = field_expr("__get_field_safe", "A");
+  const Expression s_b_pos = field_expr("get_field", "f1");
+  const Expression s_flag = field_expr("get_field", "flag");
+
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(s_a, UnaryOperation::kIsNull)),
+              0.30, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(s_a_safe, UnaryOperation::kIsNotNull)),
+              0.70, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(s_a, BinaryOperation::kEquals,
+                                          ConstantValueExp(Value(int64_t{7})))),
+              0.01, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(ConstantValueExp(Value(int64_t{7})),
+                                          BinaryOperation::kEquals, s_a_safe)),
+              0.01, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(s_a, BinaryOperation::kNotEquals,
+                                          ConstantValueExp(Value(int64_t{7})))),
+              0.69, 1e-9);
+  // 3VL NOT: 1 - P(s.a = 7) - P(s.a IS NULL) = 1 - 0.01 - 0.30 = 0.69.
+  EXPECT_NEAR(
+      stats.EstimateSelectivity(
+          sc, UnaryExpressionExp(
+                  BinaryExpressionExp(s_a, BinaryOperation::kEquals,
+                                      ConstantValueExp(Value(int64_t{7}))),
+                  UnaryOperation::kNot)),
+      0.69, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(s_a, BinaryOperation::kIsDistinctFrom,
+                                          ConstantValueExp(Value(int64_t{7})))),
+              0.99, 1e-9);
+  EXPECT_NEAR(
+      stats.EstimateSelectivity(
+          sc, BinaryExpressionExp(s_a, BinaryOperation::kIsNotDistinctFrom,
+                                  ConstantValueExp(Value()))),
+      0.30, 1e-9);
+  EXPECT_NEAR(
+      stats.EstimateSelectivity(
+          sc, InExpressionExp(s_a, {ConstantValueExp(Value(int64_t{1})),
+                                    ConstantValueExp(Value(int64_t{2})),
+                                    ConstantValueExp(Value(int64_t{2}))})),
+      0.02, 1e-9);
+  EXPECT_NEAR(
+      stats.EstimateSelectivity(
+          sc, UnaryExpressionExp(
+                  InExpressionExp(s_a, {ConstantValueExp(Value(int64_t{1})),
+                                        ConstantValueExp(Value(int64_t{2}))}),
+                  UnaryOperation::kNot)),
+      0.68, 1e-9);
+  // Positional fallback f1 => field_idx = 1 (800 non-null, NDV 200 => 0.004).
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(s_b_pos, BinaryOperation::kEquals,
+                                          ConstantValueExp(Value("x")))),
+              0.004, 1e-9);
+  // Bare BOOL struct field: 400 non-null => 0.5 * 0.40 = 0.20; 3VL NOT => 0.20.
+  EXPECT_NEAR(stats.EstimateSelectivity(sc, s_flag), 0.20, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(s_flag, UnaryOperation::kNot)),
+              0.20, 1e-9);
+  // Redundant IS NOT NULL dropped; IS NULL contradiction yields 0.
+  EXPECT_NEAR(
+      stats.EstimateSelectivity(
+          sc, BinaryExpressionExp(
+                  UnaryExpressionExp(s_a, UnaryOperation::kIsNotNull),
+                  BinaryOperation::kAnd,
+                  BinaryExpressionExp(s_a, BinaryOperation::kEquals,
+                                      ConstantValueExp(Value(int64_t{7}))))),
+      0.01, 1e-9);
+  EXPECT_DOUBLE_EQ(
+      stats.EstimateSelectivity(
+          sc, BinaryExpressionExp(
+                  UnaryExpressionExp(s_a, UnaryOperation::kIsNull),
+                  BinaryOperation::kAnd,
+                  BinaryExpressionExp(s_a, BinaryOperation::kEquals,
+                                      ConstantValueExp(Value(int64_t{7}))))),
+      0.0);
+
+  // ScaleCardinality preserves StructColumnStats for downstream predicates.
+  const TableStatistics half = stats.ScaleCardinality(500, /*is_subset=*/true);
+  ASSERT_NE(half.Column(1).CompositeStats(), nullptr);
+  EXPECT_NEAR(half.EstimateSelectivity(
+                  sc, UnaryExpressionExp(s_a, UnaryOperation::kIsNull)),
+              0.30, 1e-3);
+}
+
+TEST(StatsV9CollectionTest, JsonColumnStatsDrivesJsonPredicateSelectivity) {
+  const Schema sc("js_tbl", {Column("id", ValueType::kInt64),
+                             Column("j", ValueType::kVarChar)});
+
+  TableStatistics stats(sc);
+  ColumnStats id_cs =
+      ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1000, {}, {}, {},
+                                {}, 0.0, 0.0, 0.0, 8.0, 0, false, true);
+  ColumnStats j_cs = ColumnStats::FromRawParts(
+      ValueType::kVarChar, /*non_null=*/900, /*null=*/100, /*distinct=*/900, {},
+      {}, {}, {}, 0.0, 0.0, 0.0, 64.0, 0, false, true);
+  j_cs.SetTypeFlags(/*is_unsigned=*/false, /*is_json=*/true, /*is_bool=*/false);
+  JsonColumnStats j_comp;
+  // null: 50, bool: 50, number: 100, string: 100, array: 100, object: 500.
+  j_comp.type_counts = {50, 50, 100, 100, 100, 500};
+  j_comp.keys.push_back(
+      JsonKeyStat{.key = "age", .present_count = 400, .ndv = 40});
+  j_comp.keys.push_back(
+      JsonKeyStat{.key = "tier", .present_count = 200, .ndv = 4});
+  j_cs.SetCompositeStats(
+      std::make_shared<CompositeColumnStats>(CompositeColumnStats{j_comp}));
+  stats.Assign(1000, {std::move(id_cs), std::move(j_cs)});
+
+  const auto jfn = [](std::string fn, std::string path) {
+    return FunctionCallExp(std::move(fn),
+                           {ColumnValueExp(ColumnName("j")),
+                            ConstantValueExp(Value(std::move(path)))});
+  };
+
+  // JSON_EXISTS(j, '$.tier'): 200 / 1000 = 0.20; 3VL NOT = (900 - 200)/1000.
+  const Expression ex_tier = jfn("json_exists", "$.tier");
+  EXPECT_NEAR(stats.EstimateSelectivity(sc, ex_tier), 0.20, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(ex_tier, UnaryOperation::kNot)),
+              0.70, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(ex_tier, BinaryOperation::kEquals,
+                                          ConstantValueExp(Value(int64_t{0})))),
+              0.70, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(ex_tier, UnaryOperation::kIsNull)),
+              0.10, 1e-9);
+  // Bracket path variants resolve the same key.
+  EXPECT_NEAR(stats.EstimateSelectivity(sc, jfn("json_exists", "$[\"tier\"]")),
+              0.20, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(sc, jfn("json_exists", "$['tier']")),
+              0.20, 1e-9);
+  // Absent key (keys.size() < 64) gets tiny ~1/rows residual, not blind 0.25.
+  EXPECT_LE(stats.EstimateSelectivity(sc, jfn("json_exists", "$.missing")),
+            0.005);
+
+  // JSON_VALUE(j, '$.age') = '30' and CAST(JSON_VALUE(...) AS INT64) = 30:
+  // present = 400, ndv = 40 => 10 / 1000 = 0.01.
+  const Expression jv_age = jfn("json_value", "$.age");
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(jv_age, BinaryOperation::kEquals,
+                                          ConstantValueExp(Value("30")))),
+              0.01, 1e-9);
+  EXPECT_NEAR(
+      stats.EstimateSelectivity(
+          sc, BinaryExpressionExp(CastExpressionExp(jv_age, "INT64"),
+                                  BinaryOperation::kEquals,
+                                  ConstantValueExp(Value(int64_t{30})))),
+      0.01, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(jv_age, UnaryOperation::kIsNotNull)),
+              0.40, 1e-9);
+  // JSON_EXISTS(j, '$.age') AND JSON_VALUE(j, '$.age') = '30' does not
+  // double-multiply present_count.
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(
+                          jfn("json_exists", "$.age"), BinaryOperation::kAnd,
+                          BinaryExpressionExp(jv_age, BinaryOperation::kEquals,
+                                              ConstantValueExp(Value("30"))))),
+              0.01, 1e-9);
+  // get_field on JSON column uses the same top-level key stats.
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(jfn("get_field", "tier"),
+                                          BinaryOperation::kEquals,
+                                          ConstantValueExp(Value("gold")))),
+              0.05, 1e-9);
+
+  // JSON_TYPE(j): exact type_counts[0..5].
+  const Expression jt =
+      FunctionCallExp("json_type", {ColumnValueExp(ColumnName("j"))});
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, BinaryExpressionExp(jt, BinaryOperation::kEquals,
+                                          ConstantValueExp(Value("object")))),
+              0.50, 1e-9);
+  EXPECT_DOUBLE_EQ(
+      stats.EstimateSelectivity(
+          sc, BinaryExpressionExp(jt, BinaryOperation::kEquals,
+                                  ConstantValueExp(Value("bogus")))),
+      0.0);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, InExpressionExp(jt, {ConstantValueExp(Value("object")),
+                                           ConstantValueExp(Value("array"))})),
+              0.60, 1e-9);
+  EXPECT_NEAR(stats.EstimateSelectivity(
+                  sc, UnaryExpressionExp(BinaryExpressionExp(
+                                             jt, BinaryOperation::kEquals,
+                                             ConstantValueExp(Value("object"))),
+                                         UnaryOperation::kNot)),
+              0.40, 1e-9);
+}
+
+TEST(StatsV9CollectionTest, AnalyzeEndToEndUsesStructAndJsonCompositeStats) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "comp_ce_e2e_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  Column st_col("s", ValueType::kStruct);
+  ASSERT_SUCCESS(st_col.SetNestedColumns(
+      {Column("uid", ValueType::kInt64), Column("grp", ValueType::kInt64)}));
+  const Schema sc("comp_ce", {Column("id", ValueType::kInt64), st_col,
+                              Column("j", ValueType::kVarChar)});
+  constexpr int64_t kRows = 2500;
+  StreamingStatsCollector json_stream(sc);
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < kRows; ++i) {
+      Value sv = Value::Struct({{"uid", Value(i % 500)},
+                                {"grp", i % 5 == 0 ? Value() : Value(i % 10)}});
+      std::string js_text;
+      if (i % 5 == 4) {
+        js_text = "[1,2]";
+      } else if (i % 5 == 0) {
+        js_text = "{\"uid\":\"u" + std::to_string(i % 500) +
+                  "\",\"opt\":" + std::to_string(i % 20) + "}";
+      } else {
+        js_text = "{\"uid\":\"u" + std::to_string(i % 500) + "\"}";
+      }
+      Value jv(std::move(js_text));
+      jv.SetJson();
+      Row row({Value(i), std::move(sv), std::move(jv)});
+      json_stream.AddRow(row);
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, row).GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "comp_ce"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ro, "comp_ce"));
+    // Drop row_sample via ScaleCardinality(kRows) to ensure persisted
+    // StructColumnStats drives CE directly without sample.
+    const TableStatistics no_sample =
+        st.ScaleCardinality(static_cast<size_t>(kRows), /*is_subset=*/true);
+    const Expression s_uid_eq = BinaryExpressionExp(
+        FunctionCallExp("get_field", {ColumnValueExp(ColumnName("s")),
+                                      ConstantValueExp(Value("uid"))}),
+        BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{42})));
+    // True selectivity = 5 / 2500 = 0.002 (NOT blind 0.25).
+    const double s_sel = no_sample.EstimateSelectivity(sc, s_uid_eq);
+    EXPECT_GT(s_sel, 0.001);
+    EXPECT_LT(s_sel, 0.004);
+
+    // With row_sample intact (hits ~4 < 16), StructColumnStats also answers
+    // without blind fallback.
+    const double s_sel_live = st.EstimateSelectivity(sc, s_uid_eq);
+    EXPECT_GT(s_sel_live, 0.0005);
+    EXPECT_LT(s_sel_live, 0.006);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Round-trip collected JsonColumnStats through TLCSST09 wire codec and
+  // verify EstimateSelectivity consumes it directly without row_sample.
+  const std::string encoded = json_stream.FinishEncoded();
+  ASSERT_FALSE(encoded.empty());
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, bundle,
+                        DecodeTlcsStatsV9(encoded, sc.ColumnCount()));
+  ASSERT_NE(bundle.columns[2].CompositeStats(), nullptr);
+  TableStatistics j_stats(sc);
+  j_stats.Assign(static_cast<size_t>(kRows), bundle.columns);
+
+  const Expression j_opt_ex = FunctionCallExp(
+      "json_exists",
+      {ColumnValueExp(ColumnName("j")), ConstantValueExp(Value("$.opt"))});
+  // Present in 500 / 2500 = 0.20 of rows (distinct from blind 0.25).
+  EXPECT_NEAR(j_stats.EstimateSelectivity(sc, j_opt_ex), 0.20, 0.01);
+
+  const Expression j_uid_eq = BinaryExpressionExp(
+      FunctionCallExp("json_value", {ColumnValueExp(ColumnName("j")),
+                                     ConstantValueExp(Value("$.uid"))}),
+      BinaryOperation::kEquals, ConstantValueExp(Value("u42")));
+  // 2000 objects across 400 distinct uids (since i % 5 == 4 are arrays) =>
+  // ~5 / 2500 = 0.002 (NOT blind 0.25).
+  const double j_sel = j_stats.EstimateSelectivity(sc, j_uid_eq);
+  EXPECT_GT(j_sel, 0.001);
+  EXPECT_LT(j_sel, 0.004);
+
+  const Expression j_type_arr = BinaryExpressionExp(
+      FunctionCallExp("json_type", {ColumnValueExp(ColumnName("j"))}),
+      BinaryOperation::kEquals, ConstantValueExp(Value("array")));
+  EXPECT_NEAR(j_stats.EstimateSelectivity(sc, j_type_arr), 0.20, 0.01);
+
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb
