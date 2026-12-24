@@ -52,6 +52,39 @@ std::vector<std::string> ConcatRelations(const normalize::LogicalNode& a,
   return rels;
 }
 
+// Pre-decorrelation predicate rules for LowerSelectToLogicalNode: omits
+// `inner_join_not_null_inference` so redundant `col IS NOT NULL` conjuncts are
+// not injected before decorrelation (where an inferred `outer_col IS NOT NULL`
+// turns a correlated equi-filter into a non-equi outer predicate and defeats
+// direct LeftHashJoin unnesting), before FactorCommonFilteredScans (where it
+// turns unfiltered self-join scans into filtered CSE producers), or onto every
+// equi-join (whose equality already rejects NULL keys).
+const ExpressionRuleSet& LogicalPredicateRules() {
+  static const ExpressionRuleSet rules = [] {
+    ExpressionRuleSet copy = ExpressionRuleSet::Default();
+    copy.Remove("inner_join_not_null_inference");
+    return copy;
+  }();
+  return rules;
+}
+
+const ExpressionRuleSet& LogicalPredicateNotComparisonFreeRules() {
+  static const ExpressionRuleSet rules = [] {
+    ExpressionRuleSet copy = LogicalPredicateRules();
+    copy.Remove("not_comparison");
+    return copy;
+  }();
+  return rules;
+}
+
+bool MatchesDefaultExpressionRules(const ExpressionRuleSet& rules) {
+  return std::ranges::equal(
+      rules.Rules(), ExpressionRuleSet::Default().Rules(),
+      [](const ExpressionRule& a, const ExpressionRule& b) {
+        return a.Name() == b.Name();
+      });
+}
+
 }  // namespace
 
 LogicalNodePtr LogicalPlanBuilder::Scan(std::string alias,
@@ -1800,19 +1833,38 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   const bool scope_trust_not_null =
       !scope_has_nullable && lopts.derived_plans == nullptr;
 
+  const bool uses_default_expr_rules =
+      MatchesDefaultExpressionRules(opts.expression_rules);
+  std::optional<ExpressionRuleSet> custom_pred_rules;
+  std::optional<ExpressionRuleSet> custom_no_not_cmp_rules;
+  const ExpressionRuleSet* base_pred_rules = nullptr;
+  if (uses_default_expr_rules) {
+    base_pred_rules = &LogicalPredicateRules();
+  } else if (opts.expression_rules.Contains("inner_join_not_null_inference")) {
+    custom_pred_rules = opts.expression_rules;
+    custom_pred_rules->Remove("inner_join_not_null_inference");
+    base_pred_rules = &*custom_pred_rules;
+  } else {
+    base_pred_rules = &opts.expression_rules;
+  }
+
   auto rewrite_predicate = [&](const Expression& raw, const Schema& sc,
                                bool trust_nn) -> StatusOr<Expression> {
     if (!raw) {
       return Expression{};
     }
     auto run_once = [&](const Expression& e) -> StatusOr<Expression> {
-      ExpressionRuleSet filtered_rules;
-      const ExpressionRuleSet* active_rules = &opts.expression_rules;
-      if (ContainsNotOfOrderedDoubleComparison(e, sc) &&
-          opts.expression_rules.Contains("not_comparison")) {
-        filtered_rules = opts.expression_rules;
-        filtered_rules.Remove("not_comparison");
-        active_rules = &filtered_rules;
+      const ExpressionRuleSet* active_rules = base_pred_rules;
+      if (ContainsNotOfOrderedDoubleComparison(e, sc)) {
+        if (uses_default_expr_rules) {
+          active_rules = &LogicalPredicateNotComparisonFreeRules();
+        } else if (base_pred_rules->Contains("not_comparison")) {
+          if (!custom_no_not_cmp_rules.has_value()) {
+            custom_no_not_cmp_rules = *base_pred_rules;
+            custom_no_not_cmp_rules->Remove("not_comparison");
+          }
+          active_rules = &*custom_no_not_cmp_rules;
+        }
       }
       ExpressionRewriter rw(*active_rules);
       rw.set_schema(&sc, trust_nn);

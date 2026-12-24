@@ -647,5 +647,124 @@ TEST_F(
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(SqlRuleReachabilityTest,
+       OptimizeLogicalSkipsPreDecorrelationInnerJoinNotNullInjection) {
+  auto ctx = database_->BeginContext();
+  Exec(ctx, "CREATE TABLE corr_outer (id INT64, item_sk INT64, amt INT64)");
+  Exec(ctx, "CREATE TABLE corr_sales (item_sk INT64, d_sk INT64, amt INT64)");
+  Exec(ctx,
+       "CREATE TABLE wide_ws (ord INT64, wh INT64, c1 INT64, c2 INT64, "
+       "c3 INT64, c4 INT64, c5 STRING(MAX), c6 STRING(MAX))");
+  Exec(ctx,
+       "INSERT INTO corr_outer VALUES "
+       "(1, 10, 50), (2, 10, 15), (3, 20, 40), (4, NULL, 99)");
+  Exec(ctx,
+       "INSERT INTO corr_sales VALUES "
+       "(10, 1, 20), (10, 2, 40), (20, 1, 50), (NULL, 1, 1)");
+  Exec(ctx,
+       "INSERT INTO wide_ws VALUES "
+       "(100, 1, 1, 2, 3, 4, 'a', 'b'), "
+       "(100, 2, 1, 2, 3, 4, 'c', 'd'), "
+       "(101, 1, 1, 2, 3, 4, 'e', 'f'), "
+       "(102, 3, 1, 2, 3, 4, 'g', 'h'), "
+       "(102, 4, 1, 2, 3, 4, 'i', 'j'), "
+       "(NULL, 1, 1, 2, 3, 4, 'k', 'l')");
+  Exec(ctx, "ANALYZE TABLE corr_outer");
+  Exec(ctx, "ANALYZE TABLE corr_sales");
+  Exec(ctx, "ANALYZE TABLE wide_ws");
+  ASSERT_SUCCESS(ctx.PreCommit());
+
+  auto run_rows = [&](TransactionContext& rctx, std::string_view sql) {
+    StatusOr<Executor> prep = engine_->Prepare(rctx, sql);
+    EXPECT_EQ(prep.GetStatus(), Status::kSuccess) << sql << "\n"
+                                                  << engine_->LastError();
+    std::vector<Row> rows;
+    if (!prep.HasValue()) {
+      return rows;
+    }
+    Row row;
+    while (prep.Value()->Next(&row, nullptr)) {
+      rows.push_back(std::move(row));
+      row = Row();
+    }
+    EXPECT_EQ(prep.Value()->GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+
+  ctx = database_->BeginReadOnlyContext();
+
+  // Correlated scalar aggregate over nullable equi-key (TPC-DS q92/q41 shape):
+  // must NOT inject `o.item_sk IS NOT NULL` into the inner WHERE before
+  // decorrelation, so unnesting uses direct LeftHashJoin instead of Neumann
+  // `$djoin_` NestedLoop/SharedCte fallback.
+  const std::string_view corr_sql =
+      "SELECT o.id FROM corr_outer o "
+      "WHERE o.amt > (SELECT AVG(s.amt) FROM corr_sales s "
+      "WHERE s.item_sk = o.item_sk AND s.d_sk >= 1) "
+      "ORDER BY o.id";
+  ExplainCapture corr_plan;
+  Explain(ctx, corr_sql, &corr_plan);
+  const std::vector<Row> corr_rows = run_rows(ctx, corr_sql);
+
+  EXPECT_NE(corr_plan.all_text.find("LeftHashJoin"), std::string::npos)
+      << corr_plan.all_text;
+  EXPECT_EQ(corr_plan.all_text.find("$djoin_"), std::string::npos)
+      << corr_plan.all_text;
+  EXPECT_EQ(corr_plan.all_text.find("NestedLoopJoin"), std::string::npos)
+      << corr_plan.all_text;
+  EXPECT_EQ(corr_plan.all_text.find("SharedCteScan"), std::string::npos)
+      << corr_plan.all_text;
+  ASSERT_EQ(corr_rows.size(), 1U);
+  EXPECT_EQ(corr_rows[0][0], Value(int64_t{1}));
+
+  // Self-join CTE over wide table (TPC-DS q95 `ws_wh` shape): must NOT inject
+  // spurious `IS NOT NULL` filters on the base scans, keeping column pruning
+  // narrowed to 2/8 columns instead of reading all 8 columns.
+  const std::string_view cte_sql =
+      "WITH ws_wh AS ("
+      "  SELECT ws1.ord, ws1.wh AS wh1, ws2.wh AS wh2 "
+      "  FROM wide_ws ws1, wide_ws ws2 "
+      "  WHERE ws1.ord = ws2.ord AND ws1.wh <> ws2.wh"
+      ") "
+      "SELECT COUNT(DISTINCT ord) FROM ws_wh "
+      "WHERE ord IN (SELECT ord FROM ws_wh)";
+  ExplainCapture cte_plan;
+  Explain(ctx, cte_sql, &cte_plan);
+  ExplainCapture cte_pipe;
+  {
+    const std::string pipe_sql = "EXPLAIN (PIPELINE) " + std::string(cte_sql);
+    StatusOr<Executor> prep = engine_->Prepare(ctx, pipe_sql);
+    ASSERT_EQ(prep.GetStatus(), Status::kSuccess) << engine_->LastError();
+    Row r;
+    while (prep.Value()->Next(&r, nullptr)) {
+      if (!r.values_.empty()) {
+        cte_pipe.all_text.append(r[0].type == ValueType::kVarChar
+                                     ? r[0].AsStringView()
+                                     : r[0].AsString());
+        cte_pipe.all_text.push_back('\n');
+      }
+      r = Row();
+    }
+    ASSERT_EQ(prep.Value()->GetStatus(), Status::kSuccess);
+  }
+  const std::vector<Row> cte_rows = run_rows(ctx, cte_sql);
+
+  EXPECT_NE(cte_plan.all_text.find("live=2/2 op=scan"), std::string::npos)
+      << cte_plan.all_text;
+  EXPECT_EQ(cte_plan.all_text.find("live=2/8"), std::string::npos)
+      << cte_plan.all_text;
+  EXPECT_EQ(cte_plan.all_text.find("live=8/8"), std::string::npos)
+      << cte_plan.all_text;
+  EXPECT_NE(cte_pipe.all_text.find("columns=2/8"), std::string::npos)
+      << cte_pipe.all_text;
+  EXPECT_EQ(cte_plan.all_text.find("IS NOT NULL"), std::string::npos)
+      << cte_plan.all_text;
+  EXPECT_EQ(cte_plan.all_text.find("$cse_"), std::string::npos)
+      << cte_plan.all_text;
+  ASSERT_EQ(cte_rows.size(), 1U);
+  EXPECT_EQ(cte_rows[0][0], Value(int64_t{2}));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
 }  // namespace
 }  // namespace tinylamb
