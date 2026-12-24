@@ -54,6 +54,7 @@
 #include "table/full_scan_iterator.hpp"
 #include "table/iterator.hpp"
 #include "table/lstable_bridge.hpp"
+#include "table/parachute.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
 #include "table/tlcs_compression.hpp"
@@ -8040,6 +8041,92 @@ TEST(TlcsFileTest, AuxSectionWriteReadAndCrcVerification) {
                         TlcsFile::Open(bad_path, schema));
   EXPECT_EQ(bad_file->ReadAuxSection(0x11110001U).GetStatus(),
             Status::kCorrupt);
+}
+
+TEST(TlcsFileTest, ParachuteCacheReusesDecodedIndexAndEvictsUnderReclaim) {
+  const std::string prefix = "tlcs_prch_cache_" + RandomString();
+  const Schema schema("prch_cache", {Column("id", ValueType::kInt64),
+                                     Column("fk", ValueType::kInt64)});
+  std::unique_ptr<Database> db = Database::Create(prefix).MoveValue();
+  TransactionContext ctx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, schema));
+  ASSERT_EQ(tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value(int64_t{10})}))
+                .GetStatus(),
+            Status::kSuccess);
+  ASSERT_EQ(tbl.Insert(ctx.txn_, Row({Value(int64_t{2}), Value(int64_t{20})}))
+                .GetStatus(),
+            Status::kSuccess);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+  const std::string tmp_path = prefix + ".prch.tlcs.tmp";
+  const std::string final_path = prefix + ".prch.tlcs";
+  ScopeExit cleanup([&] {
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+    std::filesystem::remove(final_path, ec);
+    if (db != nullptr) {
+      db->DeleteAll();
+    }
+  });
+  TransactionContext rctx = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(PendingTlcsCommit, pending,
+                        WriteTlcsTempFile(rctx.txn_, tbl, nullptr, tmp_path));
+  ParachuteFkGroup fg;
+  fg.child_fk_col = 1;
+  fg.parent_pk_col = 0;
+  fg.parent_first_pid = 99;
+  fg.parent_layout_generation = 1;
+  fg.attrs = {{.parent_attr_col = 1, .is_unsigned = false}};
+  const ParachuteAttrValue av1{.value = 100, .is_null = false};
+  const ParachuteAttrValue av2{.value = 200, .is_null = false};
+  ASSERT_TRUE(fg.AddParentRow(10, {&av1, 1}));
+  ASSERT_TRUE(fg.AddParentRow(20, {&av2, 1}));
+  ParachuteCollector pc(pending.total_rows);
+  ASSERT_TRUE(pc.AddFkGroup(std::move(fg)));
+  pc.BeginBlock(static_cast<uint32_t>(pending.total_rows));
+  pc.ObserveBlockColumn(1, std::vector<int64_t>{10, 20}, {},
+                        static_cast<uint32_t>(pending.total_rows));
+  pc.EndBlock();
+  const auto payload = pc.Finish();
+  ASSERT_TRUE(payload.has_value());
+  const std::vector<TlcsAuxSectionInput> aux_inputs = {
+      {.tag = TlcsFile::kAuxTagParachute, .payload = *payload},
+  };
+  ASSERT_EQ(FinalizeTlcsTempFile(pending, {tbl.FirstPageId()}, 1, aux_inputs),
+            Status::kSuccess);
+  ASSERT_EQ(RenameFinalizedTlcsTemp(pending, final_path), Status::kSuccess);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, file,
+                        TlcsFile::Open(final_path, schema));
+  (void)file->EvictDecodedCacheForTest(SIZE_MAX);
+  auto& budget = ProcessMemoryBudget::Global();
+  const size_t before_used = budget.ColumnarUsed();
+
+  const std::optional<uint64_t> aux_sz =
+      file->AuxSectionSize(TlcsFile::kAuxTagParachute);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const ParachuteIndex>, first,
+                        file->GetOrDecodeParachute());
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const ParachuteIndex>, second,
+                        file->GetOrDecodeParachute());
+  const ParachuteIndex* first_ptr = first.get();
+  const ParachuteIndex* second_ptr = second.get();
+  const size_t pinned_used = budget.ColumnarUsed();
+  const size_t freed_pinned = file->EvictDecodedCacheForTest(SIZE_MAX);
+  const size_t used_after_pinned_evict = budget.ColumnarUsed();
+  first.reset();
+  second.reset();
+  const size_t freed_idle = file->EvictDecodedCacheForTest(SIZE_MAX);
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<const ParachuteIndex>, reloaded,
+                        file->GetOrDecodeParachute());
+
+  ASSERT_TRUE(aux_sz.has_value());
+  EXPECT_EQ(*aux_sz, payload->size());
+  ASSERT_NE(first_ptr, nullptr);
+  EXPECT_EQ(first_ptr, second_ptr);
+  EXPECT_GT(pinned_used, before_used);
+  EXPECT_EQ(used_after_pinned_evict, pinned_used);
+  EXPECT_EQ(freed_pinned, 0U);
+  EXPECT_GT(freed_idle, 0U);
+  ASSERT_NE(reloaded, nullptr);
+  EXPECT_EQ(reloaded->entries.size(), 1U);
 }
 
 TEST(TlcsFileTest, TlcsV5FastLanesCloseOpenAndCrashRecoveryRoundTrip) {

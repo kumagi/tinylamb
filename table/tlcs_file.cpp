@@ -3667,6 +3667,21 @@ size_t TlcsFile::EvictDecodedCacheForReclaim(
       freed += vbf;
     }
   }
+  if (freed < target_bytes) {
+    std::shared_ptr<const ParachuteIndex> dropped_p;
+    size_t pf = 0;
+    {
+      std::unique_lock lk(parachute_mu_, std::try_to_lock);
+      if (lk.owns_lock() && cached_parachute_ != nullptr &&
+          cached_parachute_.use_count() == 1) {
+        dropped_p = std::move(cached_parachute_);
+        pf = cached_parachute_bytes_;
+        cached_parachute_bytes_ = 0;
+      }
+    }
+    dropped_p.reset();
+    freed += pf;
+  }
   return freed;
 }
 
@@ -6212,6 +6227,103 @@ StatusOr<std::shared_ptr<TlcsFile>> TlcsFile::OpenInternal(
 bool TlcsFile::HasAuxSection(uint32_t tag) const noexcept {
   return std::ranges::binary_search(aux_sections_, tag, {},
                                     &AuxSectionMeta::tag);
+}
+
+std::optional<uint64_t> TlcsFile::AuxSectionSize(uint32_t tag) const noexcept {
+  const auto it =
+      std::ranges::lower_bound(aux_sections_, tag, {}, &AuxSectionMeta::tag);
+  if (it == aux_sections_.end() || it->tag != tag) {
+    return std::nullopt;
+  }
+  return it->length;
+}
+
+StatusOr<std::shared_ptr<const ParachuteIndex>> TlcsFile::GetOrDecodeParachute()
+    const {
+  {
+    std::scoped_lock lk(parachute_mu_);
+    if (cached_parachute_ != nullptr) {
+      return cached_parachute_;
+    }
+  }
+  const std::optional<uint64_t> aux_size = AuxSectionSize(kAuxTagParachute);
+  if (!aux_size.has_value() || *aux_size == 0) {
+    return std::shared_ptr<const ParachuteIndex>{};
+  }
+  if (*aux_size > kMaxParachutePayloadBytes) {
+    return Corrupt("parachute payload exceeds maximum size");
+  }
+  constexpr size_t kParachuteHeaderBytes = 16;
+  constexpr size_t kParachuteEntryWireBytes = 56;
+  const auto raw_bytes = static_cast<size_t>(*aux_size);
+  if (raw_bytes < kParachuteHeaderBytes) {
+    return Corrupt("parachute truncated header");
+  }
+  struct CachedParachuteHolder {
+    ParachuteIndex index;
+    ProcessMemoryCharge charge{MemoryPoolKind::kColumnar};
+  };
+  const size_t max_entries = std::min<size_t>(
+      kMaxParachuteEntries,
+      (raw_bytes - kParachuteHeaderBytes) / kParachuteEntryWireBytes);
+  const size_t decoded_est = sizeof(CachedParachuteHolder) +
+                             max_entries * sizeof(ParachuteEntry) +
+                             (raw_bytes - kParachuteHeaderBytes);
+  ProcessMemoryCharge raw_charge(MemoryPoolKind::kColumnar);
+  ProcessMemoryCharge decoded_charge(MemoryPoolKind::kColumnar);
+  if (!raw_charge.TryAdd(raw_bytes) || !decoded_charge.TryAdd(decoded_est)) {
+    return Status::kMemoryLimitExceeded;
+  }
+  auto bytes_or = ReadAuxSection(kAuxTagParachute);
+  if (!bytes_or.HasValue()) {
+    return bytes_or.GetStatus();
+  }
+  if (!bytes_or.Value().has_value() || bytes_or.Value()->empty()) {
+    return std::shared_ptr<const ParachuteIndex>{};
+  }
+  auto idx_or =
+      DecodeParachuteIndex(*bytes_or.Value(), block_count_, total_rows_);
+  bytes_or.Value().reset();
+  raw_charge.ReleaseAll();
+  if (!idx_or.HasValue()) {
+    return idx_or.GetStatus();
+  }
+  ParachuteIndex decoded = idx_or.MoveValue();
+  size_t actual_bytes = sizeof(CachedParachuteHolder);
+  for (const ParachuteEntry& e : decoded.entries) {
+    actual_bytes += sizeof(ParachuteEntry);
+    actual_bytes += e.block_min.size() * sizeof(int64_t);
+    actual_bytes += e.block_max.size() * sizeof(int64_t);
+    actual_bytes += e.block_flags.size();
+    actual_bytes += e.block_bloom64.size() * sizeof(uint64_t);
+    actual_bytes += e.row_codes.size();
+  }
+  if (actual_bytes < decoded_charge.Bytes()) {
+    decoded_charge.Release(decoded_charge.Bytes() - actual_bytes);
+  } else if (actual_bytes > decoded_charge.Bytes()) {
+    if (!decoded_charge.TryAdd(actual_bytes - decoded_charge.Bytes())) {
+      return Status::kMemoryLimitExceeded;
+    }
+  }
+  const size_t charged = decoded_charge.Bytes();
+  std::shared_ptr<CachedParachuteHolder> holder;
+  try {
+    holder = std::make_shared<CachedParachuteHolder>();
+  } catch (const std::bad_alloc&) {
+    return Status::kMemoryLimitExceeded;
+  }
+  holder->index = std::move(decoded);
+  holder->charge = std::move(decoded_charge);
+  std::shared_ptr<const ParachuteIndex> sp(holder, &holder->index);
+  {
+    std::scoped_lock lk(parachute_mu_);
+    if (cached_parachute_ != nullptr) {
+      return cached_parachute_;
+    }
+    cached_parachute_ = sp;
+    cached_parachute_bytes_ = charged;
+  }
+  return sp;
 }
 
 StatusOr<std::optional<std::vector<uint8_t>>> TlcsFile::ReadAuxSection(

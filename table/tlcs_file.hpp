@@ -35,6 +35,7 @@ namespace tinylamb {
 
 struct TlcsImportSource;
 class ParachuteCollector;
+struct ParachuteIndex;
 class RuntimeFilterGroup;
 class Table;
 class Transaction;
@@ -578,10 +579,18 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       const std::function<Status(slot_t slot, const Row& row)>& fn) const;
 
   [[nodiscard]] bool HasAuxSection(uint32_t tag) const noexcept;
+  [[nodiscard]] std::optional<uint64_t> AuxSectionSize(
+      uint32_t tag) const noexcept;
   // Reads an optional v5 aux section payload (pinned fd/mmap, verifies CRC-32C,
   // enforces kMaxAuxSectionBytes). Returns nullopt if absent.
   [[nodiscard]] StatusOr<std::optional<std::vector<uint8_t>>> ReadAuxSection(
       uint32_t tag) const;
+  // Decodes and caches the optional PRCH aux section under `kColumnar`,
+  // charging before read/decode, dropping the raw buffer on decode, and
+  // evicting idle entries in EvictDecodedCacheForReclaim. Returns nullptr when
+  // absent or empty.
+  [[nodiscard]] StatusOr<std::shared_ptr<const ParachuteIndex>>
+  GetOrDecodeParachute() const;
 
   [[nodiscard]] std::shared_ptr<const LSTableStore> BuildProjectedResidentStore(
       const Schema& schema, const std::vector<slot_t>* projection,
@@ -784,6 +793,10 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
       slot_t, std::shared_ptr<const std::vector<VarcharBlockBound>>>
       varchar_bounds_cache_;
   mutable size_t varchar_bounds_bytes_{0};
+
+  mutable std::mutex parachute_mu_;
+  mutable std::shared_ptr<const ParachuteIndex> cached_parachute_;
+  mutable size_t cached_parachute_bytes_{0};
 
   // 2-hit admission-filtered sharded decoded-column-block cache for warm
   // streaming scans: 1st decode of `(block_idx, cid)` only flips a bit in
