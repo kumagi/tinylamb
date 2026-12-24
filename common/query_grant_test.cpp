@@ -682,4 +682,53 @@ TEST(QueryGrantTest,
   grant.ReleaseGrant();
 }
 
+TEST(QueryGrantTest, UnaccountedColumnarReclaimStillAdvancesToQueryStage) {
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/size_t{4} << 20, /*storage_limit_bytes=*/0,
+                 /*columnar_limit_bytes=*/0, /*check_rss_pressure=*/false);
+  const ScopeExit restore([&] { b.ResetForTest(0); });
+  QueryMemoryCoordinator coord(&b);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(size_t{2} << 20, size_t{2} << 20));
+  ASSERT_TRUE(grant.TryConsume(size_t{2} << 20));
+  const ScopedReclaimHook fake_col(ReclaimStage::kColumnar,
+                                   [](size_t need) { return need; });
+
+  Status fail_st;
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery, size_t{2} << 20,
+                                       &fail_st));
+
+  EXPECT_TRUE(grant.SpillRequested());
+
+  grant.ReleaseConsumed(size_t{2} << 20);
+  grant.ReleaseGrant();
+}
+
+TEST(QueryGrantTest,
+     ColumnarDropBelowSoftLimitDoesNotClearStillTightSpillRequest) {
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/size_t{4} << 20, /*storage_limit_bytes=*/0,
+                 /*columnar_limit_bytes=*/0, /*check_rss_pressure=*/false);
+  const ScopeExit restore([&] { b.ResetForTest(0); });
+  ASSERT_TRUE(b.TryReserve(MemoryPoolKind::kColumnar, 4096));
+  QueryMemoryCoordinator coord(&b);
+  const size_t query_bytes = b.SoftLimit() - 4096;
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(query_bytes, query_bytes, 50));
+  ASSERT_TRUE(grant.TryConsume(query_bytes));
+  const ScopedReclaimHook col_hook(ReclaimStage::kColumnar, [&](size_t) {
+    b.Release(MemoryPoolKind::kColumnar, 4096);
+    return size_t{4096};
+  });
+
+  Status fail_st;
+  EXPECT_FALSE(
+      b.TryReserveWithReclaim(MemoryPoolKind::kQuery, 512U << 10, &fail_st));
+
+  EXPECT_TRUE(grant.SpillRequested());
+
+  grant.ReleaseConsumed(query_bytes);
+  grant.ReleaseGrant();
+}
+
 }  // namespace tinylamb

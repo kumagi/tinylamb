@@ -985,6 +985,11 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
           SatAdd(total_used_weight, (*view)[idx].used_bytes->load(kRlx));
     }
   }
+  // Re-sample pressure after kColumnar/kCleanStorage and Phase 0 trimming so
+  // a small release dipping below SoftLimit() does not tag a still-tight
+  // request with stale from_pressure=true that immediately self-clears.
+  tl_reclaim_ctx.from_pressure = UnderMemoryPressure();
+  tl_reclaim_ctx.from_waiter = ActiveReleaseWaiters() > 0;
   tl_reclaim_ctx.phase = ReclaimPhase::kRequestSpill;
   for (const auto& [rec, idx] : ordered) {
     (void)rec;
@@ -1044,15 +1049,17 @@ size_t ProcessMemoryBudget::InvokeReclaimHooks(size_t target_bytes) noexcept {
             .from_waiter = ActiveReleaseWaiters() > 0,
             .request_bytes = target_bytes,
         };
+        const size_t start_total = total_used_.load(kAcq);
         size_t reclaimed = 0;
         for (ReclaimStage stage :
              {ReclaimStage::kColumnar, ReclaimStage::kCleanStorage,
               ReclaimStage::kSpillableQuery}) {
-          if (reclaimed >= target_bytes) {
+          const size_t dropped = SatSub(start_total, total_used_.load(kAcq));
+          if (dropped >= target_bytes) {
             break;
           }
           reclaimed = SatAdd(reclaimed, InvokeReclaimStageUnlocked(
-                                            stage, target_bytes - reclaimed));
+                                            stage, target_bytes - dropped));
         }
         return reclaimed;
       },
