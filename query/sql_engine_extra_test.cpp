@@ -10036,4 +10036,32 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       PostAggSubqueryRejectsNonGroupedColumnInsteadOfBindingOuter) {
+  TransactionContext rw = database_->BeginContext();
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r7_o (id INT64, x INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r7_t (k INT64, x INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r7_s (y INT64, v INT64);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r7_o VALUES (1, 10);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r7_t VALUES (1, 20);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r7_s VALUES (10, 99);");
+  ASSERT_EQ(rw.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginContext();
+  auto res =
+      engine_->Execute(ro,
+                       "SELECT o.id FROM r7_o o WHERE o.id IN "
+                       "(SELECT (SELECT MAX(s.v) FROM r7_s s WHERE s.y = x) "
+                       "FROM r7_t t GROUP BY t.k);");
+  bool failed = !res.HasValue();
+  if (!failed) {
+    Row r;
+    while (res.Value().Next(&r)) {
+    }
+    failed = res.Value().GetStatus() != Status::kSuccess;
+  }
+  EXPECT_TRUE(failed);
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

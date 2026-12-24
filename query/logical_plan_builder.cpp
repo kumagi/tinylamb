@@ -818,7 +818,14 @@ struct GwSourceSchema {
   bool nullable_side{false};
 };
 
-using OuterScopeFrames = std::vector<std::vector<GwSourceSchema>>;
+struct GwScopeFrame {
+  std::vector<GwSourceSchema> sources;
+  // Pre-aggregation FROM sources kept as a shadow frame so post-agg subqueries
+  // reject non-grouped local columns instead of leaking to outer scopes (R7).
+  std::vector<GwSourceSchema> shadow_sources;
+};
+
+using OuterScopeFrames = std::vector<GwScopeFrame>;
 
 bool ResolveInSourceList(const std::vector<GwSourceSchema>& sources,
                          const ColumnName& col, ColumnName* out,
@@ -870,7 +877,7 @@ bool ResolveInputColumn(
   }
   if (outer_frames != nullptr) {
     for (auto it = outer_frames->rbegin(); it != outer_frames->rend(); ++it) {
-      if (ResolveInSourceList(*it, col, out, &ambiguous)) {
+      if (ResolveInSourceList(it->sources, col, out, &ambiguous)) {
         if (used_outer != nullptr) {
           *used_outer = true;
         }
@@ -878,6 +885,15 @@ bool ResolveInputColumn(
       }
       if (ambiguous) {
         return false;
+      }
+      if (!it->shadow_sources.empty()) {
+        ColumnName shadowed;
+        bool shadow_ambig = false;
+        if (ResolveInSourceList(it->shadow_sources, col, &shadowed,
+                                &shadow_ambig) ||
+            shadow_ambig) {
+          return false;
+        }
       }
     }
   }
@@ -1750,7 +1766,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   Schema scope_schema = combined_schema;
   if (lopts.outer_frames != nullptr) {
     for (const auto& frame : *lopts.outer_frames) {
-      for (const GwSourceSchema& src : frame) {
+      for (const GwSourceSchema& src : frame.sources) {
         std::vector<Column> qcols;
         qcols.reserve(src.schema.ColumnCount());
         for (size_t ci = 0; ci < src.schema.ColumnCount(); ++ci) {
@@ -2073,6 +2089,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         return false;
     }
   };
+  std::vector<GwSourceSchema> post_agg_shadow_sources;
   auto lower_query_expr =
       [&](const QueryExpression& qe, const Expression& cur_guard,
           bool in_short_circuit, bool root_where,
@@ -2101,7 +2118,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     if (lopts.outer_frames != nullptr) {
       child_frames = *lopts.outer_frames;
     }
-    child_frames.push_back(sources);
+    child_frames.push_back(GwScopeFrame{
+        .sources = sources, .shadow_sources = post_agg_shadow_sources});
     LowerSelectOptions sq_opts;
     sq_opts.allow_with = true;
     sq_opts.allow_inline_derived = true;
@@ -3204,6 +3222,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     // CollectNodeOutputCols sees them above kAggregation.
     current = builder.Project(std::move(current), std::move(pre_sq_proj),
                               "post_agg_cols");
+    post_agg_shadow_sources = std::move(sources);
     sources = std::move(post_agg_sources);
     scope_schema = post_agg_schema_cache;
     combined_schema = post_agg_schema_cache;
