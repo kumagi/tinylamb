@@ -24,6 +24,8 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/detail/expression_eval.hpp"
+#include "executor/detail/pipeline/ooc_sinks.hpp"
+#include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/relational_sort_limit.hpp"
 #include "executor/detail/rpt_transfer_graph.hpp"
@@ -2329,6 +2331,179 @@ TEST(DetailDirectCoverageTest,
   EXPECT_FALSE(std::signbit(zero_rows[0][2].AsDouble()));
   EXPECT_TRUE(std::signbit(zero_rows[1][1].AsDouble()));
   EXPECT_TRUE(std::signbit(zero_rows[1][2].AsDouble()));
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST(DetailDirectCoverageTest,
+     R17WindowMinSortPrefixChainMatchesReferenceInMemoryAndSpill) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("r17_chain_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  ExecOk(engine, ctx, "CREATE TABLE w (id INT64, a INT64, b INT64, x INT64);");
+  ExecOk(engine, ctx,
+         "INSERT INTO w VALUES "
+         "(1,1,10,5),(2,1,10,7),(3,1,20,3),(4,1,20,NULL),"
+         "(5,2,10,11),(6,NULL,10,13),(7,NULL,20,17),(8,2,10,19);");
+  const std::string q3 =
+      "SELECT id, "
+      "SUM(x) OVER () AS s_all, "
+      "SUM(x) OVER (PARTITION BY a) AS s_a, "
+      "SUM(x) OVER (PARTITION BY b, a ORDER BY id) AS s_ba "
+      "FROM w ORDER BY id;";
+  const std::vector<Row> expected3 = {
+      Row({Value(1), Value(75), Value(15), Value(5)}),
+      Row({Value(2), Value(75), Value(15), Value(12)}),
+      Row({Value(3), Value(75), Value(15), Value(3)}),
+      Row({Value(4), Value(75), Value(15), Value(3)}),
+      Row({Value(5), Value(75), Value(30), Value(11)}),
+      Row({Value(6), Value(75), Value(30), Value(13)}),
+      Row({Value(7), Value(75), Value(30), Value(17)}),
+      Row({Value(8), Value(75), Value(30), Value(30)}),
+  };
+  // Two-group case exercises final_restore_sorter (last_evaluated=true).
+  const std::string q2 =
+      "SELECT id, "
+      "SUM(x) OVER (PARTITION BY a) AS s_a, "
+      "SUM(x) OVER (PARTITION BY b, a ORDER BY id) AS s_ba "
+      "FROM w ORDER BY id;";
+  const std::vector<Row> expected2 = {
+      Row({Value(1), Value(15), Value(5)}),
+      Row({Value(2), Value(15), Value(12)}),
+      Row({Value(3), Value(15), Value(3)}),
+      Row({Value(4), Value(15), Value(3)}),
+      Row({Value(5), Value(30), Value(11)}),
+      Row({Value(6), Value(30), Value(13)}),
+      Row({Value(7), Value(30), Value(17)}),
+      Row({Value(8), Value(30), Value(30)}),
+  };
+
+  for (const bool always_spill : {false, true}) {
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(always_spill);
+    const ScopeExit reset_spill(
+        [] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(false); });
+    for (const auto& [q, expected] :
+         {std::pair{&q3, &expected3}, std::pair{&q2, &expected2}}) {
+      ASSIGN_OR_ASSERT_FAIL(Executor, exec, engine.Prepare(ctx, *q));
+      DataChunk batch;
+      std::vector<Row> actual;
+      while (exec->NextBatch(&batch) > 0) {
+        for (size_t r = 0; r < batch.Size(); ++r) {
+          actual.push_back(batch.RowAt(r));
+        }
+      }
+      ASSERT_SUCCESS(exec->GetStatus());
+      EXPECT_EQ(actual, *expected) << "always_spill=" << always_spill;
+    }
+  }
+
+  // Direct OocWindowSink cases with always_spill=false and OnSpillRequested
+  // force ooc_mode_=true so DrainPrefixReusedPairIntoSorter executes both:
+  // (i) in-memory outer_rows reuse (1 MiB budget), and
+  // (ii) non-empty outer_rows mid-partition overflow to outer_fallback (16 KiB
+  //      budget with 3.5 KiB padding per row in partition a=1).
+  {
+    const Schema in_schema(
+        "wd", {Column("id", ValueType::kInt64), Column("a", ValueType::kInt64),
+               Column("b", ValueType::kInt64), Column("x", ValueType::kInt64),
+               Column("pad", ValueType::kVarChar)});
+    const Schema out_schema =
+        in_schema + Schema("wo", {Column("s_all", ValueType::kInt64),
+                                  Column("s_a", ValueType::kInt64),
+                                  Column("s_ba", ValueType::kInt64)});
+    auto make_sum = [](std::vector<Expression> pb,
+                       std::vector<WindowOrderTerm> ob) {
+      auto call = std::make_shared<WindowFunctionCallExpression>();
+      call->function = "SUM";
+      call->args = {ColumnValueExp("x")};
+      call->partition_by = std::move(pb);
+      call->order_by = std::move(ob);
+      return call;
+    };
+    const std::vector<NamedExpression> outputs{
+        NamedExpression("s_all", make_sum({}, {})),
+        NamedExpression("s_a", make_sum({ColumnValueExp("a")}, {})),
+        NamedExpression(
+            "s_ba",
+            make_sum({ColumnValueExp("b"), ColumnValueExp("a")},
+                     {WindowOrderTerm{.expression = ColumnValueExp("id"),
+                                      .ascending = true}})),
+    };
+    const std::string wide_pad(3500, 'p');
+    std::vector<Row> in_rows;
+    std::vector<Row> expected_rows;
+    for (int64_t i = 1; i <= 8; ++i) {
+      in_rows.push_back(Row({Value(i), Value(int64_t{1}), Value(i * 10),
+                             Value(i), Value(std::string(wide_pad))}));
+      expected_rows.push_back(
+          Row({Value(i), Value(int64_t{1}), Value(i * 10), Value(i),
+               Value(std::string(wide_pad)), Value(int64_t{71}),
+               Value(int64_t{36}), Value(i)}));
+    }
+    in_rows.push_back(Row({Value(int64_t{9}), Value(int64_t{2}),
+                           Value(int64_t{10}), Value(int64_t{10}), Value("")}));
+    in_rows.push_back(Row({Value(int64_t{10}), Value(int64_t{2}),
+                           Value(int64_t{10}), Value(int64_t{20}), Value("")}));
+    in_rows.push_back(Row({Value(int64_t{11}), Value(), Value(int64_t{10}),
+                           Value(int64_t{5}), Value("")}));
+    in_rows.push_back(Row(
+        {Value(int64_t{12}), Value(), Value(int64_t{20}), Value(), Value("")}));
+    expected_rows.push_back(
+        Row({Value(int64_t{9}), Value(int64_t{2}), Value(int64_t{10}),
+             Value(int64_t{10}), Value(""), Value(int64_t{71}),
+             Value(int64_t{30}), Value(int64_t{10})}));
+    expected_rows.push_back(
+        Row({Value(int64_t{10}), Value(int64_t{2}), Value(int64_t{10}),
+             Value(int64_t{20}), Value(""), Value(int64_t{71}),
+             Value(int64_t{30}), Value(int64_t{30})}));
+    expected_rows.push_back(Row(
+        {Value(int64_t{11}), Value(), Value(int64_t{10}), Value(int64_t{5}),
+         Value(""), Value(int64_t{71}), Value(int64_t{5}), Value(int64_t{5})}));
+    expected_rows.push_back(
+        Row({Value(int64_t{12}), Value(), Value(int64_t{20}), Value(),
+             Value(""), Value(int64_t{71}), Value(int64_t{5}), Value()}));
+
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(false);
+    const ScopeExit reset_spill(
+        [] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(false); });
+    for (const size_t plan_budget : {size_t{1ULL << 20}, size_t{16384}}) {
+      OocWindowSink sink(in_schema, out_schema, outputs,
+                         /*preserve_input_order=*/true,
+                         /*spill_capable_plan=*/true, plan_budget);
+      PipelineContext pctx(&ctx, QueryMemoryGrant(), 1);
+      ASSERT_SUCCESS(sink.Init(&pctx, 1));
+      DataChunk chunk(in_schema, in_rows.size());
+      for (const Row& r : in_rows) {
+        chunk.Append(r);
+      }
+      TileArena in_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      TileView in_tile;
+      ASSERT_SUCCESS(TileViewFromDataChunk(chunk, in_arena, &in_tile));
+      ASSERT_SUCCESS(sink.ConsumeTile(&pctx, 0, in_tile));
+      ASSERT_SUCCESS(sink.OnSpillRequested(&pctx));
+      ASSERT_SUCCESS(sink.Combine(&pctx));
+      ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                            sink.Finalize(&pctx));
+      ASSERT_SUCCESS(src->Open(&pctx));
+      std::vector<Row> actual_rows;
+      TileArena out_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      while (true) {
+        TileView out_tile;
+        ASSIGN_OR_ASSERT_FAIL(bool, got,
+                              src->NextTile(&pctx, out_arena, &out_tile, 4));
+        if (!got) {
+          break;
+        }
+        DataChunk out_chunk;
+        ASSERT_SUCCESS(MaterializeTileToDataChunk(out_tile, &out_chunk));
+        for (size_t r = 0; r < out_chunk.Size(); ++r) {
+          actual_rows.push_back(out_chunk.RowAt(r));
+        }
+      }
+      EXPECT_EQ(actual_rows, expected_rows) << "plan_budget=" << plan_budget;
+    }
+  }
   ASSERT_SUCCESS(ctx.Abort());
 }
 

@@ -6263,6 +6263,206 @@ Status DrainSortedGroupIntoSorter(
   return Status::kSuccess;
 }
 
+bool CanReusePartitionPrefix(const OocWindowSink::SpecGroup& prev,
+                             const OocWindowSink::SpecGroup& next,
+                             size_t input_width) noexcept {
+  if (!next.order_by.empty() || !next.computed_keys.empty() ||
+      next.partition_slots.size() > prev.partition_slots.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < next.partition_slots.size(); ++i) {
+    if (next.partition_slots[i] >= input_width ||
+        next.partition_slots[i] != prev.partition_slots[i]) {
+      return false;
+    }
+  }
+  return std::ranges::all_of(next.calls, [](const auto& cs) {
+    return IsPeerOrderInvariantWindowCall(*cs.expr);
+  });
+}
+
+// R17: Evaluates `cur_group` and an immediately-following unordered
+// partition-prefix `reused_group` in a single pass over `src_sorter`'s sorted
+// stream, avoiding an intermediate ExternalSorter when each outer partition
+// fits in `part_budget`.
+Status DrainPrefixReusedPairIntoSorter(
+    PipelineContext& ctx, const Schema& input_schema, size_t input_width,
+    size_t base_width, ExternalSorter* src_sorter,
+    const OocWindowSink::SpecGroup& cur_group,
+    const OocWindowSink::SpecGroup& reused_group, size_t budget_bytes,
+    const std::shared_ptr<std::atomic<bool>>& runtime_spilled,
+    const std::shared_ptr<std::atomic<uint64_t>>& runtime_partitions,
+    const std::shared_ptr<std::atomic<size_t>>& runtime_peak_resident_rows,
+    const std::optional<OocWindowSink::SpecGroup>& next_group,
+    ExternalSorter* dst_sorter) {
+  Row next_row;
+  bool have_next = false;
+  bool eof = false;
+  const size_t part_budget =
+      std::max<size_t>(kMinWindowMemBudget, budget_bytes / 2);
+  const bool always_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+
+  auto forward_row = [&](Row&& full_row) -> Status {
+    const auto seq =
+        static_cast<uint64_t>(full_row[base_width].value.int_value);
+    if (next_group.has_value()) {
+      return EncodeRowForGroup(ctx.txn, input_schema, std::move(full_row),
+                               base_width, seq, *next_group, dst_sorter);
+    }
+    full_row.values_.resize(base_width + 1);
+    return dst_sorter->AddRow(std::move(full_row));
+  };
+
+  std::vector<Value> outer_key;
+  bool have_outer_key = false;
+  std::vector<Row> outer_rows;
+  size_t outer_bytes = 0;
+  std::unique_ptr<ExternalSorter> outer_fallback;
+  QueryMemoryGrant::LocalBatchCache outer_cache(
+      &ctx.grant, ComputeOocGrantRefillBytes(budget_bytes));
+
+  auto flush_outer = [&]() -> Status {
+    if (outer_fallback != nullptr) {
+      RETURN_IF_FAIL(outer_fallback->Finish());
+      if (outer_fallback->Spilled()) {
+        runtime_spilled->store(true, std::memory_order_relaxed);
+      }
+      RETURN_IF_FAIL(DrainSortedGroupIntoSorter(
+          ctx, input_schema, input_width, base_width, outer_fallback.get(),
+          reused_group, budget_bytes, runtime_spilled, runtime_partitions,
+          runtime_peak_resident_rows, next_group, dst_sorter));
+      outer_fallback.reset();
+    } else if (!outer_rows.empty()) {
+      RecordPeakRows(*runtime_peak_resident_rows, outer_rows.size());
+      runtime_partitions->fetch_add(1, std::memory_order_relaxed);
+      RETURN_IF_FAIL(EvalInMemoryPartitionGroup(
+          ctx.txn, input_schema, input_width, reused_group, &outer_rows));
+      size_t emit_outer_iter = 0;
+      for (Row& r : outer_rows) {
+        if ((emit_outer_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(ctx.CheckCancelled());
+        }
+        RETURN_IF_FAIL(forward_row(std::move(r)));
+      }
+      std::vector<Row>().swap(outer_rows);
+    }
+    outer_bytes = 0;
+    outer_cache.ReleaseAll();
+    have_outer_key = false;
+    return Status::kSuccess;
+  };
+
+  auto push_outer_row = [&](Row&& r) -> Status {
+    std::vector<Value> key = ExtractKeys(r, reused_group.partition_slots);
+    if (have_outer_key && !SamePartitionTuple(outer_key, key)) {
+      RETURN_IF_FAIL(flush_outer());
+    }
+    if (!have_outer_key) {
+      outer_key = std::move(key);
+      have_outer_key = true;
+    }
+    if (outer_fallback == nullptr) {
+      const size_t rb = EstimateRowMemoryBytes(r);
+      const bool fits = !always_spill &&
+                        !WillAddExceed(outer_bytes, rb, part_budget) &&
+                        outer_cache.Reserve(rb);
+      if (fits) {
+        RETURN_IF_FAIL(RunAllocSafeWithRollback(
+            [&]() -> Status {
+              outer_rows.push_back(std::move(r));
+              outer_bytes += rb;
+              return Status::kSuccess;
+            },
+            [&]() noexcept { outer_cache.Release(rb); },
+            "OocWindowSink outer_rows out of memory",
+            SC::kMemoryLimitExceeded));
+        return Status::kSuccess;
+      }
+      ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, fb,
+                       MakeWindowGroupSorter(&ctx, base_width, reused_group,
+                                             budget_bytes, always_spill));
+      outer_fallback = std::move(fb);
+      size_t spill_outer_iter = 0;
+      for (Row& prev : outer_rows) {
+        if ((spill_outer_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(ctx.CheckCancelled());
+        }
+        const auto seq =
+            static_cast<uint64_t>(prev[base_width].value.int_value);
+        RETURN_IF_FAIL(EncodeRowForGroup(ctx.txn, input_schema, std::move(prev),
+                                         base_width, seq, reused_group,
+                                         outer_fallback.get()));
+      }
+      std::vector<Row>().swap(outer_rows);
+      outer_bytes = 0;
+      outer_cache.ReleaseAll();
+    }
+    const auto seq = static_cast<uint64_t>(r[base_width].value.int_value);
+    return EncodeRowForGroup(ctx.txn, input_schema, std::move(r), base_width,
+                             seq, reused_group, outer_fallback.get());
+  };
+
+  while (!eof) {
+    RETURN_IF_FAIL(ctx.CheckCancelled());
+    QueryMemoryGrant::LocalBatchCache part_cache(
+        &ctx.grant, ComputeOocGrantRefillBytes(budget_bytes));
+    SortedPartitionBatch batch;
+    ASSIGN_OR_RETURN(
+        bool, got_part,
+        ReadNextSortedPartition(&ctx, src_sorter, cur_group.partition_slots,
+                                budget_bytes, part_budget, &part_cache,
+                                *runtime_spilled, &next_row, &have_next, &eof,
+                                &batch));
+    if (!got_part) {
+      break;
+    }
+    runtime_partitions->fetch_add(1, std::memory_order_relaxed);
+    if (batch.skew_seg == kInvalidSpillSegmentId) {
+      RecordPeakRows(*runtime_peak_resident_rows, batch.rows.size());
+      RETURN_IF_FAIL(EvalInMemoryPartitionGroup(
+          ctx.txn, input_schema, input_width, cur_group, &batch.rows));
+      part_cache.ReleaseAll();
+      size_t push_iter = 0;
+      for (Row& r : batch.rows) {
+        if ((push_iter++ & 4095U) == 0) {
+          RETURN_IF_FAIL(ctx.CheckCancelled());
+        }
+        RETURN_IF_FAIL(push_outer_row(std::move(r)));
+      }
+      continue;
+    }
+    part_cache.ReleaseAll();
+    SpillSegmentId active_seg = kInvalidSpillSegmentId;
+    const ScopeExit drop_active([&]() noexcept {
+      if (active_seg != kInvalidSpillSegmentId) {
+        ctx.spill_store.DropSegment(active_seg);
+      }
+    });
+    ASSIGN_OR_RETURN(std::unique_ptr<SkewCallStream>, stream,
+                     OpenSkewLastCallStream(
+                         &ctx, batch.skew_seg, batch.skew_rows, input_schema,
+                         input_width, cur_group, budget_bytes, &active_seg));
+    const size_t target_slot = input_width + cur_group.calls.back().output_idx;
+    Row r;
+    Value v;
+    size_t emit_iter = 0;
+    while (true) {
+      if ((emit_iter++ & 4095U) == 0) {
+        RETURN_IF_FAIL(ctx.CheckCancelled());
+      }
+      ASSIGN_OR_RETURN(bool, has, stream->Next(&r, &v));
+      if (!has) {
+        break;
+      }
+      if (target_slot < r.values_.size()) {
+        r.values_[target_slot] = std::move(v);
+      }
+      RETURN_IF_FAIL(push_outer_row(std::move(r)));
+    }
+  }
+  return flush_outer();
+}
+
 Status AdvanceWindowGroupChain(
     PipelineContext* ctx, const Schema& input_schema, size_t input_width,
     size_t base_cols, const std::vector<OocWindowSink::SpecGroup>& groups,
@@ -6270,9 +6470,48 @@ Status AdvanceWindowGroupChain(
     const std::shared_ptr<std::atomic<bool>>& runtime_spilled,
     const std::shared_ptr<std::atomic<uint64_t>>& runtime_partitions,
     const std::shared_ptr<std::atomic<size_t>>& runtime_peak_resident_rows,
-    std::unique_ptr<ExternalSorter>* cur_sorter, bool* restore_on_exit) {
+    std::unique_ptr<ExternalSorter>* cur_sorter, bool* restore_on_exit,
+    ExternalSorter* final_restore_sorter = nullptr,
+    bool* last_group_evaluated = nullptr) {
+  if (last_group_evaluated != nullptr) {
+    *last_group_evaluated = false;
+  }
   for (size_t g = 0; g + 1 < groups.size(); ++g) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
+    if (CanReusePartitionPrefix(groups[g], groups[g + 1], input_width)) {
+      if (g + 2 < groups.size()) {
+        ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, next_sorter,
+                         MakeWindowGroupSorter(ctx, base_cols, groups[g + 2],
+                                               half_budget, always_spill));
+        *restore_on_exit = false;
+        RETURN_IF_FAIL(DrainPrefixReusedPairIntoSorter(
+            *ctx, input_schema, input_width, base_cols, cur_sorter->get(),
+            groups[g], groups[g + 1], half_budget, runtime_spilled,
+            runtime_partitions, runtime_peak_resident_rows, groups[g + 2],
+            next_sorter.get()));
+        cur_sorter->reset();
+        RETURN_IF_FAIL(next_sorter->Finish());
+        if (next_sorter->Spilled()) {
+          runtime_spilled->store(true, std::memory_order_relaxed);
+        }
+        *cur_sorter = std::move(next_sorter);
+        ++g;
+        continue;
+      }
+      if (final_restore_sorter != nullptr) {
+        *restore_on_exit = false;
+        RETURN_IF_FAIL(DrainPrefixReusedPairIntoSorter(
+            *ctx, input_schema, input_width, base_cols, cur_sorter->get(),
+            groups[g], groups[g + 1], half_budget, runtime_spilled,
+            runtime_partitions, runtime_peak_resident_rows, std::nullopt,
+            final_restore_sorter));
+        cur_sorter->reset();
+        if (last_group_evaluated != nullptr) {
+          *last_group_evaluated = true;
+        }
+        return Status::kSuccess;
+      }
+    }
     ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, next_sorter,
                      MakeWindowGroupSorter(ctx, base_cols, groups[g + 1],
                                            half_budget, always_spill));
@@ -7028,6 +7267,150 @@ Status OocWindowSink::BuildGroups() {
     }
     groups_ = std::move(merged);
   }
+  // R17: Order distinct PARTITION BY sets into a greedy minimum-sort prefix
+  // chain and permute each group's unordered (partition_by, partition_slots)
+  // pair so subset successors match a leading prefix of their predecessor.
+  if (!ranking_limit_.has_value() && groups_.size() > 1) {
+    struct PartSet {
+      std::vector<std::string> tokens;
+      bool unordered_peer_inv{false};
+      bool direct_cols_only{true};
+    };
+    const size_t ng = groups_.size();
+    std::vector<PartSet> psets(ng);
+    for (size_t g = 0; g < ng; ++g) {
+      psets[g].tokens.reserve(groups_[g].partition_by.size());
+      for (const Expression& expr : groups_[g].partition_by) {
+        psets[g].tokens.push_back(WindowExprToken(expr));
+      }
+      std::ranges::sort(psets[g].tokens);
+      psets[g].tokens.erase(
+          std::unique(psets[g].tokens.begin(), psets[g].tokens.end()),
+          psets[g].tokens.end());
+      psets[g].direct_cols_only = groups_[g].computed_keys.empty();
+      psets[g].unordered_peer_inv =
+          groups_[g].order_by.empty() &&
+          std::ranges::all_of(groups_[g].calls, [](const CallSpec& cs) {
+            return IsPeerOrderInvariantWindowCall(*cs.expr);
+          });
+    }
+    auto is_subset = [](const PartSet& sub, const PartSet& sup) noexcept {
+      if (sub.tokens.size() > sup.tokens.size()) return false;
+      return std::ranges::includes(sup.tokens, sub.tokens);
+    };
+    auto overlap = [](const PartSet& a, const PartSet& b) noexcept {
+      size_t i = 0, j = 0, n = 0;
+      while (i < a.tokens.size() && j < b.tokens.size()) {
+        if (a.tokens[i] == b.tokens[j]) {
+          ++n;
+          ++i;
+          ++j;
+        } else if (a.tokens[i] < b.tokens[j]) {
+          ++i;
+        } else {
+          ++j;
+        }
+      }
+      return n;
+    };
+    std::vector<bool> used(ng, false);
+    std::vector<size_t> chain;
+    chain.reserve(ng);
+    size_t first = 0;
+    for (size_t g = 1; g < ng; ++g) {
+      const bool better =
+          psets[g].tokens.size() != psets[first].tokens.size()
+              ? psets[g].tokens.size() > psets[first].tokens.size()
+              : (!groups_[g].order_by.empty() &&
+                 groups_[first].order_by.empty());
+      if (better) first = g;
+    }
+    used[first] = true;
+    chain.push_back(first);
+    while (chain.size() < ng) {
+      const size_t cur = chain.back();
+      size_t best = ng;
+      int best_tier = -1;
+      size_t best_score = 0;
+      size_t best_size = 0;
+      for (size_t cand = 0; cand < ng; ++cand) {
+        if (used[cand]) continue;
+        const bool sub = is_subset(psets[cand], psets[cur]);
+        const int tier = (sub && psets[cand].unordered_peer_inv &&
+                          psets[cand].direct_cols_only)
+                             ? 2
+                             : (sub ? 1 : 0);
+        const size_t score = overlap(psets[cur], psets[cand]);
+        const size_t csz = psets[cand].tokens.size();
+        if (best == ng || tier > best_tier ||
+            (tier == best_tier && (score > best_score ||
+                                   (score == best_score && csz > best_size)))) {
+          best = cand;
+          best_tier = tier;
+          best_score = score;
+          best_size = csz;
+        }
+      }
+      used[best] = true;
+      chain.push_back(best);
+    }
+    std::vector<SpecGroup> reordered;
+    reordered.reserve(ng);
+    for (const size_t idx : chain) {
+      reordered.push_back(std::move(groups_[idx]));
+    }
+    groups_ = std::move(reordered);
+    // Align each predecessor's unordered PARTITION BY order so its subset
+    // successor matches as a leading prefix (move from back to front so a
+    // chain [a,b,c] -> [a,b] -> [a] stays prefix-aligned across all steps).
+    for (size_t g = ng - 1; g > 0; --g) {
+      const SpecGroup& sub = groups_[g];
+      SpecGroup& sup = groups_[g - 1];
+      std::vector<std::string> sub_toks;
+      sub_toks.reserve(sub.partition_by.size());
+      for (const Expression& e : sub.partition_by) {
+        sub_toks.push_back(WindowExprToken(e));
+      }
+      std::vector<std::string> sup_toks;
+      sup_toks.reserve(sup.partition_by.size());
+      for (const Expression& e : sup.partition_by) {
+        sup_toks.push_back(WindowExprToken(e));
+      }
+      std::vector<size_t> perm;
+      perm.reserve(sup.partition_by.size());
+      std::vector<bool> taken(sup.partition_by.size(), false);
+      bool all_found = true;
+      for (const std::string& tok : sub_toks) {
+        size_t pos = sup_toks.size();
+        for (size_t j = 0; j < sup_toks.size(); ++j) {
+          if (!taken[j] && sup_toks[j] == tok) {
+            pos = j;
+            break;
+          }
+        }
+        if (pos == sup_toks.size()) {
+          all_found = false;
+          break;
+        }
+        taken[pos] = true;
+        perm.push_back(pos);
+      }
+      if (!all_found) continue;
+      for (size_t j = 0; j < sup_toks.size(); ++j) {
+        if (!taken[j]) perm.push_back(j);
+      }
+      std::vector<Expression> new_pb;
+      std::vector<slot_t> new_ps;
+      new_pb.reserve(perm.size());
+      new_ps.reserve(perm.size());
+      for (const size_t j : perm) {
+        new_pb.push_back(std::move(sup.partition_by[j]));
+        new_ps.push_back(sup.partition_slots[j]);
+      }
+      sup.partition_by = std::move(new_pb);
+      sup.partition_slots = std::move(new_ps);
+    }
+  }
   return Status::kSuccess;
 }
 
@@ -7262,36 +7645,55 @@ Status OocWindowSink::FlushCurrentStreamPartition(PipelineContext* ctx) {
   const size_t half_budget =
       std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
 
-  if (const Status chain_st = AdvanceWindowGroupChain(
-          ctx, input_schema_, input_width, base_cols, groups_, half_budget,
-          always_spill, runtime_spilled_, runtime_partitions_,
-          runtime_peak_resident_rows_, &cur_sorter, &restore_cur_part_on_exit);
-      chain_st != Status::kSuccess) {
-    return restore_cur_part_on_exit ? chain_st : fail_stream_flush(chain_st);
-  }
-
   const SpecGroup& last_group = groups_.back();
   const bool need_restore =
       (preserve_input_order_ || !spill_capable_plan_) &&
       (groups_.size() > 1 || !last_group.order_by.empty());
-  if (need_restore) {
+  std::unique_ptr<ExternalSorter> pre_restore_sorter;
+  if (need_restore && groups_.size() >= 2 &&
+      CanReusePartitionPrefix(groups_[groups_.size() - 2], last_group,
+                              input_width)) {
     auto restore_or =
         MakeWindowRestoreSorter(ctx, base_cols, half_budget, always_spill);
     if (!restore_or.HasValue()) {
-      return restore_cur_part_on_exit
-                 ? restore_or.GetStatus()
-                 : fail_stream_flush(restore_or.GetStatus());
+      return restore_or.GetStatus();
     }
-    std::unique_ptr<ExternalSorter> restore_sorter = restore_or.MoveValue();
-    restore_cur_part_on_exit = false;
-    if (const Status st = DrainSortedGroupIntoSorter(
-            *ctx, input_schema_, input_width, base_cols, cur_sorter.get(),
-            last_group, half_budget, runtime_spilled_, runtime_partitions_,
-            runtime_peak_resident_rows_, std::nullopt, restore_sorter.get());
-        st != Status::kSuccess) {
-      return fail_stream_flush(st);
+    pre_restore_sorter = restore_or.MoveValue();
+  }
+  bool last_evaluated = false;
+  if (const Status chain_st = AdvanceWindowGroupChain(
+          ctx, input_schema_, input_width, base_cols, groups_, half_budget,
+          always_spill, runtime_spilled_, runtime_partitions_,
+          runtime_peak_resident_rows_, &cur_sorter, &restore_cur_part_on_exit,
+          pre_restore_sorter.get(), &last_evaluated);
+      chain_st != Status::kSuccess) {
+    return restore_cur_part_on_exit ? chain_st : fail_stream_flush(chain_st);
+  }
+
+  if (need_restore) {
+    std::unique_ptr<ExternalSorter> restore_sorter =
+        std::move(pre_restore_sorter);
+    if (!last_evaluated) {
+      if (restore_sorter == nullptr) {
+        auto restore_or =
+            MakeWindowRestoreSorter(ctx, base_cols, half_budget, always_spill);
+        if (!restore_or.HasValue()) {
+          return restore_cur_part_on_exit
+                     ? restore_or.GetStatus()
+                     : fail_stream_flush(restore_or.GetStatus());
+        }
+        restore_sorter = restore_or.MoveValue();
+      }
+      restore_cur_part_on_exit = false;
+      if (const Status st = DrainSortedGroupIntoSorter(
+              *ctx, input_schema_, input_width, base_cols, cur_sorter.get(),
+              last_group, half_budget, runtime_spilled_, runtime_partitions_,
+              runtime_peak_resident_rows_, std::nullopt, restore_sorter.get());
+          st != Status::kSuccess) {
+        return fail_stream_flush(st);
+      }
+      cur_sorter.reset();
     }
-    cur_sorter.reset();
     if (const Status st = restore_sorter->Finish(); st != Status::kSuccess) {
       return fail_stream_flush(st);
     }
@@ -10542,30 +10944,48 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::Finalize(
   const size_t half_budget =
       std::max<size_t>(kMinWindowMemBudget, budget_bytes_ / 2);
 
-  RETURN_IF_FAIL(AdvanceWindowGroupChain(
-      ctx, input_schema_, input_width, base_cols, groups_, half_budget,
-      ProcessMemoryBudget::Global().AlwaysSpillEnabled(), runtime_spilled_,
-      runtime_partitions_, runtime_peak_resident_rows_, &cur_sorter,
-      &restore_stage0_on_exit));
-
   const SpecGroup& last_group = groups_.back();
   const bool maybe_reordered = groups_.size() > 1 ||
                                !last_group.partition_by.empty() ||
                                !last_group.order_by.empty();
   const bool restore_order =
       (preserve_input_order_ || !spill_capable_plan_) && maybe_reordered;
-  if (restore_order) {
-    ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, restore_sorter,
+  std::unique_ptr<ExternalSorter> pre_restore_sorter;
+  if (restore_order && groups_.size() >= 2 &&
+      CanReusePartitionPrefix(groups_[groups_.size() - 2], last_group,
+                              input_width)) {
+    ASSIGN_OR_RETURN(std::unique_ptr<ExternalSorter>, r,
                      MakeWindowRestoreSorter(
                          ctx, base_cols, half_budget,
                          ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
+    pre_restore_sorter = std::move(r);
+  }
+  bool last_evaluated = false;
+  RETURN_IF_FAIL(AdvanceWindowGroupChain(
+      ctx, input_schema_, input_width, base_cols, groups_, half_budget,
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled(), runtime_spilled_,
+      runtime_partitions_, runtime_peak_resident_rows_, &cur_sorter,
+      &restore_stage0_on_exit, pre_restore_sorter.get(), &last_evaluated));
 
-    restore_stage0_on_exit = false;
-    RETURN_IF_FAIL(DrainSortedGroupIntoSorter(
-        *ctx, input_schema_, input_width, base_cols, cur_sorter.get(),
-        last_group, half_budget, runtime_spilled_, runtime_partitions_,
-        runtime_peak_resident_rows_, std::nullopt, restore_sorter.get()));
-    cur_sorter.reset();
+  if (restore_order) {
+    std::unique_ptr<ExternalSorter> restore_sorter =
+        std::move(pre_restore_sorter);
+    if (!last_evaluated) {
+      if (restore_sorter == nullptr) {
+        ASSIGN_OR_RETURN(
+            std::unique_ptr<ExternalSorter>, r,
+            MakeWindowRestoreSorter(
+                ctx, base_cols, half_budget,
+                ProcessMemoryBudget::Global().AlwaysSpillEnabled()));
+        restore_sorter = std::move(r);
+      }
+      restore_stage0_on_exit = false;
+      RETURN_IF_FAIL(DrainSortedGroupIntoSorter(
+          *ctx, input_schema_, input_width, base_cols, cur_sorter.get(),
+          last_group, half_budget, runtime_spilled_, runtime_partitions_,
+          runtime_peak_resident_rows_, std::nullopt, restore_sorter.get()));
+      cur_sorter.reset();
+    }
     RETURN_IF_FAIL(restore_sorter->Finish());
     if (restore_sorter->Spilled()) {
       runtime_spilled_->store(true, std::memory_order_relaxed);
