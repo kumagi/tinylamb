@@ -249,6 +249,27 @@ TEST(CdcTest, IdentityTruthTablesMatchRelationalAlgebra) {
       CanLeftAsscom(JoinKind::kFullOuter, JoinKind::kFullOuter, true, true));
   EXPECT_FALSE(CanLeftAsscom(JoinKind::kSingle, JoinKind::kInner, true, true));
   EXPECT_FALSE(CanLeftAsscom(JoinKind::kInner, JoinKind::kSingle, true, true));
+  EXPECT_FALSE(CanLeftAsscom(JoinKind::kSingle, JoinKind::kSemi, true, true));
+  EXPECT_FALSE(CanLeftAsscom(JoinKind::kSemi, JoinKind::kSingle, true, true));
+  EXPECT_FALSE(CanLeftAsscom(JoinKind::kSingle, JoinKind::kAnti, true, true));
+  EXPECT_FALSE(
+      CanLeftAsscom(JoinKind::kSingle, JoinKind::kNullAwareAnti, true, true));
+  EXPECT_TRUE(
+      CanLeftAsscom(JoinKind::kSingle, JoinKind::kLeftOuter, false, false));
+  EXPECT_TRUE(
+      CanLeftAsscom(JoinKind::kLeftOuter, JoinKind::kSingle, false, false));
+  EXPECT_TRUE(CanLeftAsscom(JoinKind::kSingle, JoinKind::kMark, false, false));
+  EXPECT_TRUE(CanLeftAsscom(JoinKind::kMark, JoinKind::kSingle, false, false));
+  EXPECT_TRUE(
+      CanLeftAsscom(JoinKind::kSingle, JoinKind::kSingle, false, false));
+  EXPECT_FALSE(
+      CanLeftAsscom(JoinKind::kSingle, JoinKind::kFullOuter, false, true));
+  EXPECT_TRUE(
+      CanLeftAsscom(JoinKind::kSingle, JoinKind::kFullOuter, true, false));
+  EXPECT_FALSE(
+      CanLeftAsscom(JoinKind::kFullOuter, JoinKind::kSingle, true, false));
+  EXPECT_TRUE(
+      CanLeftAsscom(JoinKind::kFullOuter, JoinKind::kSingle, false, true));
   EXPECT_FALSE(
       CanLeftAsscom(JoinKind::kRightOuter, JoinKind::kInner, true, true));
 
@@ -912,6 +933,261 @@ TEST(CdcTest, ExhaustiveFourTableMixedJoinAndMarkBagEquivalence) {
   }
   EXPECT_GT(total_cases, 1000U);
   EXPECT_GT(total_reordered_trees, total_cases);
+}
+
+TEST(CdcTest, SingleJoinSafeLeftAsscomAndExhaustiveErrorEquivalence) {
+  // Two independent scalar subqueries ((R0 SINGLE R1) SINGLE R2) and
+  // ((R0 LEFT R1) SINGLE R2) can safely left-asscom; filtering joins cannot.
+  {
+    auto two_singles = Join(
+        JoinKind::kSingle, 1, Bits({0, 2}),
+        Join(JoinKind::kSingle, 0, Bits({0, 1}), Leaf(0), Leaf(1)), Leaf(2));
+    const auto edges = GenerateCdc(*two_singles);
+    ASSERT_TRUE(edges.has_value());
+    EXPECT_TRUE(EdgeAllows(*FindEdge(*edges, 1), Bits({0}), Bits({2})));
+    EXPECT_TRUE(EdgeAllows(*FindEdge(*edges, 0), Bits({0, 2}), Bits({1})));
+  }
+  {
+    auto lo_then_single = Join(
+        JoinKind::kSingle, 1, Bits({0, 2}),
+        Join(JoinKind::kLeftOuter, 0, Bits({0, 1}), Leaf(0), Leaf(1)), Leaf(2));
+    const auto edges = GenerateCdc(*lo_then_single);
+    ASSERT_TRUE(edges.has_value());
+    EXPECT_TRUE(EdgeAllows(*FindEdge(*edges, 1), Bits({0}), Bits({2})));
+  }
+  {
+    auto single_then_inner = Join(
+        JoinKind::kInner, 1, Bits({0, 2}),
+        Join(JoinKind::kSingle, 0, Bits({0, 1}), Leaf(0), Leaf(1)), Leaf(2));
+    const auto edges = GenerateCdc(*single_then_inner);
+    ASSERT_TRUE(edges.has_value());
+    EXPECT_FALSE(EdgeAllows(*FindEdge(*edges, 1), Bits({0}), Bits({2})));
+  }
+  {
+    auto inner_then_single = Join(
+        JoinKind::kSingle, 1, Bits({0, 2}),
+        Join(JoinKind::kInner, 0, Bits({0, 1}), Leaf(0), Leaf(1)), Leaf(2));
+    const auto edges = GenerateCdc(*inner_then_single);
+    ASSERT_TRUE(edges.has_value());
+    EXPECT_FALSE(EdgeAllows(*FindEdge(*edges, 1), Bits({0}), Bits({2})));
+  }
+
+  // Exhaustive 3-table bag + cardinality-error equivalence oracle for kSingle.
+  // std::nullopt represents a runtime scalar-subquery cardinality error (>1
+  // RHS match for a single LHS row).
+  auto merge_with_single = [](const MarkBag& lhs, const MarkBag& rhs,
+                              uint8_t r_rels, uint8_t r_marks, JoinKind kind,
+                              size_t pid, size_t pa, size_t pb,
+                              int pmode) -> std::optional<MarkBag> {
+    if (kind != JoinKind::kSingle) {
+      return MergeMarkBags(lhs, rhs, r_rels, r_marks, kind, pid, pa, pb, pmode,
+                           /*mark_null_aware=*/true);
+    }
+    MarkBag out;
+    for (const MarkRow& lr : lhs) {
+      size_t matches = 0;
+      MarkRow matched = lr;
+      for (const MarkRow& rr : rhs) {
+        MarkRow comb = lr;
+        for (size_t b = 0; b < 4; ++b) {
+          if ((r_rels >> b) & 1U) comb.rel[b] = rr.rel[b];
+        }
+        for (size_t m = 0; m < 3; ++m) {
+          if ((r_marks >> m) & 1U) comb.mark[m] = rr.mark[m];
+        }
+        if (EvalIntPred(comb.rel[pa], comb.rel[pb], pmode) == Tri::kTrue) {
+          if (++matches > 1) {
+            return std::nullopt;
+          }
+          matched = comb;
+        }
+      }
+      if (matches == 0) {
+        MarkRow pad = lr;
+        for (size_t b = 0; b < 4; ++b) {
+          if ((r_rels >> b) & 1U) pad.rel[b] = -1;
+        }
+        for (size_t m = 0; m < 3; ++m) {
+          if ((r_marks >> m) & 1U) pad.mark[m] = -1;
+        }
+        out.push_back(pad);
+      } else {
+        out.push_back(matched);
+      }
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+  };
+
+  auto mk_bag = [](size_t col, std::initializer_list<int8_t> vs) {
+    MarkBag b;
+    for (int8_t v : vs) {
+      MarkRow r;
+      r.rel[col] = v;
+      b.push_back(r);
+    }
+    std::sort(b.begin(), b.end());
+    return b;
+  };
+  const std::vector<std::array<MarkBag, 3>> datasets = {
+      // Unique RHS keys + NULLs + unmatched rows (succeeds, tests exact bag).
+      {mk_bag(0, {1, 2, -1, 1}), mk_bag(1, {1, 3, -1}), mk_bag(2, {2, 3, -1})},
+      // Duplicate key 1 in R1 and R2 (triggers cardinality error if key 1
+      // reaches kSingle).
+      {mk_bag(0, {1, 2, -1}), mk_bag(1, {1, 1, 3}), mk_bag(2, {2, 2, -1})},
+      // Empty R0 with non-empty duplicate R1/R2 (tests FULL OUTER NULL-pad +
+      // kSingle error soundness).
+      {mk_bag(0, {}), mk_bag(1, {1, 1}), mk_bag(2, {1, 1})},
+  };
+  const std::array<JoinKind, 8> kinds = {
+      JoinKind::kInner, JoinKind::kLeftOuter, JoinKind::kFullOuter,
+      JoinKind::kSemi,  JoinKind::kAnti,      JoinKind::kNullAwareAnti,
+      JoinKind::kMark,  JoinKind::kSingle,
+  };
+  struct Vis {
+    uint8_t rels{0};
+    uint8_t marks{0};
+  };
+  auto join_vis = [](Vis lv, Vis rv, JoinKind k, size_t pid) -> Vis {
+    if (k == JoinKind::kMark) {
+      return Vis{lv.rels, static_cast<uint8_t>(lv.marks | (1U << pid))};
+    }
+    if (HidesRight(k)) {
+      return lv;
+    }
+    return Vis{static_cast<uint8_t>(lv.rels | rv.rels),
+               static_cast<uint8_t>(lv.marks | rv.marks)};
+  };
+  auto mask_to_bs = [](uint8_t m) {
+    RelBitSet bs;
+    for (size_t b = 0; b < 3; ++b) {
+      if ((m >> b) & 1U) bs.Set(b);
+    }
+    return bs;
+  };
+
+  size_t single_reordered_count = 0;
+  for (JoinKind k0 : kinds) {
+    for (JoinKind k1 : kinds) {
+      if (k0 != JoinKind::kSingle && k1 != JoinKind::kSingle) {
+        continue;
+      }
+      for (int shape = 0; shape < 4; ++shape) {
+        if ((shape == 0 || shape == 3) && HidesRight(k0)) {
+          continue;
+        }
+        const bool left_deep = (shape == 0 || shape == 2);
+        const std::array<std::pair<size_t, size_t>, 2> p = {{
+            {left_deep ? 0U : 1U, left_deep ? 1U : 2U},
+            {shape == 0 ? 1U : 0U, shape == 1 ? 1U : 2U},
+        }};
+        std::shared_ptr<CdcNode> root =
+            left_deep ? Join(k1, 1, Bits({p[1].first, p[1].second}),
+                             Join(k0, 0, Bits({p[0].first, p[0].second}),
+                                  Leaf(0), Leaf(1)),
+                             Leaf(2))
+                      : Join(k1, 1, Bits({p[1].first, p[1].second}), Leaf(0),
+                             Join(k0, 0, Bits({p[0].first, p[0].second}),
+                                  Leaf(1), Leaf(2)));
+        for (int pmode = 0; pmode < 3; ++pmode) {
+          auto rejects = [&](size_t pid, const RelBitSet& nulled) {
+            const auto [pa, pb] = p[pid];
+            if (pmode == 0) return nulled.Test(pa) || nulled.Test(pb);
+            if (pmode == 1) return false;
+            return nulled.Test(pa);
+          };
+          const auto edges_opt = GenerateCdc(*root, rejects);
+          ASSERT_TRUE(edges_opt.has_value());
+          const auto& edges = *edges_opt;
+
+          for (size_t di = 0; di < datasets.size(); ++di) {
+            const auto& base = datasets[di];
+            std::function<std::pair<std::optional<MarkBag>, Vis>(
+                const CdcNode&)>
+                eval = [&](const CdcNode& n)
+                -> std::pair<std::optional<MarkBag>, Vis> {
+              if (n.rel_idx >= 0) {
+                return {base[static_cast<size_t>(n.rel_idx)],
+                        Vis{static_cast<uint8_t>(1U << n.rel_idx), 0}};
+              }
+              const auto [lb, lv] = eval(*n.left);
+              const auto [rb, rv] = eval(*n.right);
+              const Vis ov = join_vis(lv, rv, n.kind, n.pred_id);
+              if (!lb.has_value() || !rb.has_value()) {
+                return {std::nullopt, ov};
+              }
+              const auto [pa, pb] = p[n.pred_id];
+              return {merge_with_single(*lb, *rb, rv.rels, rv.marks, n.kind,
+                                        n.pred_id, pa, pb, pmode),
+                      ov};
+            };
+            const std::optional<MarkBag> expected = eval(*root).first;
+
+            size_t accepted = 0;
+            const std::array<std::array<size_t, 3>, 6> perms = {{
+                {0, 1, 2},
+                {0, 2, 1},
+                {1, 0, 2},
+                {1, 2, 0},
+                {2, 0, 1},
+                {2, 1, 0},
+            }};
+            for (const auto& pm : perms) {
+              const uint8_t ma = static_cast<uint8_t>(1U << pm[0]);
+              const uint8_t mb = static_cast<uint8_t>(1U << pm[1]);
+              const uint8_t mc = static_cast<uint8_t>(1U << pm[2]);
+              const RelBitSet sa = mask_to_bs(ma);
+              const RelBitSet sb = mask_to_bs(mb);
+              const RelBitSet sab = sa.Union(sb);
+              const RelBitSet sc = mask_to_bs(mc);
+              for (size_t e0 = 0; e0 < 2; ++e0) {
+                const size_t e1 = 1 - e0;
+                if (!EdgeAllows(edges[e0], sa, sb)) continue;
+                const auto [pa0, pb0] = p[edges[e0].pred_id];
+                const auto mid = merge_with_single(
+                    base[pm[0]], base[pm[1]], mb, 0, edges[e0].kind,
+                    edges[e0].pred_id, pa0, pb0, pmode);
+                const Vis mv = join_vis(Vis{ma, 0}, Vis{mb, 0}, edges[e0].kind,
+                                        edges[e0].pred_id);
+                const auto [pa1, pb1] = p[edges[e1].pred_id];
+                if (EdgeAllows(edges[e1], sab, sc)) {
+                  ++accepted;
+                  const std::optional<MarkBag> got =
+                      mid.has_value()
+                          ? merge_with_single(*mid, base[pm[2]], mc, 0,
+                                              edges[e1].kind, edges[e1].pred_id,
+                                              pa1, pb1, pmode)
+                          : std::nullopt;
+                  EXPECT_EQ(got, expected)
+                      << "k0=" << static_cast<int>(k0)
+                      << " k1=" << static_cast<int>(k1) << " shape=" << shape
+                      << " pmode=" << pmode << " di=" << di;
+                }
+                if (EdgeAllows(edges[e1], sc, sab)) {
+                  ++accepted;
+                  const std::optional<MarkBag> got =
+                      mid.has_value() ? merge_with_single(
+                                            base[pm[2]], *mid, mv.rels,
+                                            mv.marks, edges[e1].kind,
+                                            edges[e1].pred_id, pa1, pb1, pmode)
+                                      : std::nullopt;
+                  EXPECT_EQ(got, expected)
+                      << "k0=" << static_cast<int>(k0)
+                      << " k1=" << static_cast<int>(k1) << " shape=" << shape
+                      << " pmode=" << pmode << " di=" << di;
+                }
+              }
+            }
+            EXPECT_GT(accepted, 0U);
+            if (accepted > 1) {
+              ++single_reordered_count;
+            }
+          }
+        }
+      }
+    }
+  }
+  EXPECT_GT(single_reordered_count, 0U);
 }
 
 }  // namespace

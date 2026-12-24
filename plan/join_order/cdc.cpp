@@ -75,6 +75,11 @@ bool AbsorbRulesIntoTes(RelBitSet* tes, const std::vector<RelConflictRule>& cr,
   return changed;
 }
 
+bool IsExactLeftPreserving(JoinKind kind) noexcept {
+  return kind == JoinKind::kLeftOuter || kind == JoinKind::kMark ||
+         kind == JoinKind::kSingle;
+}
+
 bool IsPreservingOrFilteringLeft(JoinKind kind) noexcept {
   switch (kind) {
     case JoinKind::kInner:
@@ -296,8 +301,24 @@ bool CanAssociate(JoinKind oa, JoinKind ob, bool rejects_pa_on_e2,
 
 bool CanLeftAsscom(JoinKind oa, JoinKind ob, bool rejects_pa_on_e1,
                    bool rejects_pb_on_e1) noexcept {
-  if (oa == JoinKind::kSingle || ob == JoinKind::kSingle ||
-      oa == JoinKind::kRightOuter || ob == JoinKind::kRightOuter) {
+  if (oa == JoinKind::kRightOuter || ob == JoinKind::kRightOuter) {
+    return false;
+  }
+  // `kSingle` raises a runtime cardinality error iff some preserved `e1` row
+  // matches > 1 RHS row, so it may only left-asscom across joins that never
+  // drop `e1` rows and never introduce unmatched NULL-padded `e1` rows that
+  // can match `kSingle`'s predicate.
+  if (oa == JoinKind::kSingle || ob == JoinKind::kSingle) {
+    const JoinKind other = oa == JoinKind::kSingle ? ob : oa;
+    if (IsExactLeftPreserving(other)) {
+      return true;
+    }
+    if (oa == JoinKind::kFullOuter) {
+      return rejects_pb_on_e1;
+    }
+    if (ob == JoinKind::kFullOuter) {
+      return rejects_pa_on_e1;
+    }
     return false;
   }
   if (oa == JoinKind::kFullOuter && ob == JoinKind::kFullOuter) {
