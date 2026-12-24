@@ -2159,7 +2159,15 @@ optional<uint64_t> InputRowBound(const HighProgram& high, size_t id,
   if (!fact.snapshot_source) return nullopt;
   const auto& scan = high.Instructions()[fact.snapshot_source->producer].Scan();
   if (!scan || !scan->table) return nullopt;
-  return relational_detail::SnapshotRowCount(*scan->table, txn);
+  if (const auto exact = relational_detail::SnapshotRowCount(*scan->table, txn))
+    return exact;
+  // A single physical base table (32-bit page_id_t row pages, plus TLCS if
+  // present below INT64_MAX/2) cannot reach INT64_MAX rows in COUNT(*).
+  if (const auto store = scan->table->GetBackingTlcsStore();
+      store && store->TotalRows() > static_cast<uint64_t>(INT64_MAX) / 2U) {
+    return nullopt;
+  }
+  return static_cast<uint64_t>(INT64_MAX);
 }
 
 optional<LoweredStream::ScanOrigin> ProjectGroupKeyScanOrigin(

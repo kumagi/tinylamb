@@ -41,6 +41,7 @@
 #include "executor/constant_executor.hpp"
 #include "executor/detail/hash_join_mode.hpp"
 #include "executor/detail/query_memory.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
 #include "executor/full_scan.hpp"
 #include "executor/lookup_join.hpp"
@@ -48,6 +49,7 @@
 #include "expression/data_chunk.hpp"
 #include "expression/expression.hpp"
 #include "index/index.hpp"
+#include "plan/aggregation_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
@@ -763,6 +765,66 @@ TEST(LookupJoinTest, MissingSecondRangeColumnFailsClosed) {
   EXPECT_EQ(join->GetStatus(), Status::kInvalidArgument);
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
   db->DeleteAll();
+}
+
+TEST_F(HashSemiReductionSqlTest,
+       GroupedCountOverUncompactedTablePreservesDynamicFilter) {
+  TransactionContext setup = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, created,
+      database_->CreateTable(
+          setup, Schema("uncompacted", {Column("k", ValueType::kInt64),
+                                        Column("pad", ValueType::kInt64)})));
+  for (int64_t key = 0; key < 200; ++key) {
+    ASSERT_SUCCESS(
+        created.Insert(setup.txn_, Row({Value(key), Value(key)})).GetStatus());
+  }
+  ASSERT_SUCCESS(setup.txn_.PreCommit());
+  TransactionContext ro = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, build_tbl,
+                        ro.GetTable("uncompacted"));
+  ASSERT_FALSE(
+      relational_detail::SnapshotRowCount(*build_tbl, ro.txn_).has_value());
+  const Schema ls("p", {Column("k", ValueType::kInt64)});
+  Plan left = std::make_shared<ValuesPlan>(
+      ls, std::vector<Row>{Row({Value(int64_t{0})}), Row({Value(int64_t{1})}),
+                           Row({Value(int64_t{2})})});
+  Plan scan = std::make_shared<FullScanPlan>(
+      *build_tbl, TableStatistics(build_tbl->GetSchema()));
+  AggregatePayload payload{
+      .group_keys = {{"k", ColumnValueExp(ColumnName("uncompacted", "k"))}},
+      .aggregates = {{"cnt", AggregateExpressionExp(AggregationType::kCount,
+                                                    Expression{})}},
+  };
+  Plan right = std::make_shared<HashAggregatePlan>(scan, std::move(payload));
+  auto join = std::make_shared<ProductPlan>(
+      left, std::vector<ColumnName>{ColumnName("p", "k")}, right,
+      std::vector<ColumnName>{right->GetSchema().GetColumn(0).Name()},
+      JoinKind::kLeftOuter);
+  join->PreferDynamicFilter(/*build_left=*/true);
+  PipelineLoweringOptions opts;
+  opts.capture_explain = true;
+
+  ASSIGN_OR_ASSERT_FAIL(Executor, exec,
+                        PipelineLowering::LowerToExecutor(join, ro, opts));
+  std::vector<Row> rows = Drain(exec.get());
+  ASSERT_SUCCESS(exec->GetStatus());
+  std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+    return a[0].AsInt64() < b[0].AsInt64();
+  });
+  std::ostringstream explain;
+  exec->Dump(explain, 0);
+  const std::string plan = explain.str();
+
+  EXPECT_NE(plan.find("DynamicFilter build_side=left published=scan"),
+            std::string::npos)
+      << plan;
+  EXPECT_EQ(plan.find("no_probe_target"), std::string::npos) << plan;
+  ASSERT_EQ(rows.size(), 3U);
+  EXPECT_EQ(rows[0][0], Value(int64_t{0}));
+  EXPECT_EQ(rows[1][0], Value(int64_t{1}));
+  EXPECT_EQ(rows[2][0], Value(int64_t{2}));
+  EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
 }  // namespace
