@@ -58,7 +58,11 @@ bool SameFilter(const Expression& a, const Expression& b) {
   if (!a || !b) {
     return false;
   }
-  return rd::ExpressionIdentity(a) == rd::ExpressionIdentity(b);
+  if (rd::ExpressionIdentity(a) == rd::ExpressionIdentity(b)) {
+    return true;
+  }
+  return rd::ExpressionIdentity(rd::CanonicalizeConjuncts(a)) ==
+         rd::ExpressionIdentity(rd::CanonicalizeConjuncts(b));
 }
 
 Status VerifyNode(const LogicalNode& node, size_t depth) {
@@ -245,16 +249,16 @@ StatusOr<std::unique_ptr<LogicalNode>> ExportNode(
   return node;
 }
 
-void CountScanRelations(const LogicalNode& node,
+void CountLeafRelations(const LogicalNode& node,
                         std::unordered_map<std::string, size_t>* counts) {
-  if ((node.expr.operation == LO::kScan || IsSharedCteDerivedPlan(node.expr) ||
-       (node.expr.operation == LO::kCteConsumer && node.kids.empty())) &&
+  const LO op = node.expr.operation;
+  if ((IsLeafOp(op) || (op == LO::kCteConsumer && node.kids.empty())) &&
       node.relations.size() == 1) {
     ++(*counts)[node.relations[0]];
   }
   for (const auto& kid : node.kids) {
     if (kid != nullptr) {
-      CountScanRelations(*kid, counts);
+      CountLeafRelations(*kid, counts);
     }
   }
 }
@@ -379,6 +383,49 @@ StatusOr<GId> ImportNode(
     }
   }
 
+  const bool is_pure_inner_join =
+      (op == LO::kJoin && le.join_type == 0) || op == LO::kCrossJoin;
+  if (reuse_base_groups && is_pure_inner_join && all_kids_base &&
+      kid_ids.size() == 2 && !node.branch_local && !node.sample_barrier &&
+      !node.scan_filter && le.target_list.empty() &&
+      le.output_schema.ColumnCount() == 0 && !node.relations.empty() &&
+      memo.ContainsRelation(node.relations)) {
+    const bool all_single_use =
+        rg::all_of(node.relations, [&](const std::string& r) {
+          const auto cit = scan_counts.find(r);
+          return cit != scan_counts.end() && cit->second == 1;
+        });
+    if (all_single_use && memo.Get(kid_ids[0]).tag.empty() &&
+        memo.Get(kid_ids[1]).tag.empty() &&
+        rd::RelsDisjoint(memo.Get(kid_ids[0]).relations,
+                         memo.Get(kid_ids[1]).relations)) {
+      const Expression stored =
+          memo.JoinConditionFor(memo.Get(kid_ids[0]), memo.Get(kid_ids[1]));
+      const Expression node_pred =
+          (op == LO::kJoin && le.predicate && *le.predicate)
+              ? rd::CanonicalizeConjuncts(*le.predicate)
+              : Expression{};
+      const bool pred_matches =
+          !node_pred ? !stored : (stored && SameFilter(node_pred, stored));
+      if (pred_matches) {
+        const GId bg = memo.FindGroup(node.relations);
+        if (bg == cascades::kInvalidGroup) {
+          const GId jg = memo.EnsureJoinGroup(kid_ids[0], kid_ids[1]);
+          if (jg != cascades::kInvalidGroup) {
+            return finish(jg, true);
+          }
+        } else if (memo.Get(bg).tag.empty() && !memo.Get(bg).sample_barrier &&
+                   !memo.Get(bg).branch_local && !memo.Get(bg).filter) {
+          ASSIGN_OR_RETURN(
+              bool, added,
+              memo.TryAddExpression(bg, memo.NewJoin(kid_ids[0], kid_ids[1])));
+          (void)added;
+          return finish(bg, true);
+        }
+      }
+    }
+  }
+
   const GId dg =
       AllocFreshDerivedGroup(memo, node.relations, node.tag_hint, kid_ids, seq);
   if (dg == cascades::kInvalidGroup) {
@@ -470,9 +517,7 @@ StatusOr<cascades::GroupId> ImportLogicalTreeIntoMemo(const LogicalTree& tree,
                                                       cascades::Memo& memo) {
   RETURN_IF_FAIL(VerifyLogicalTree(tree));
   std::unordered_map<std::string, size_t> scan_counts;
-  if (tree.allow_strengthen_base_scans) {
-    CountScanRelations(*tree.root, &scan_counts);
-  }
+  CountLeafRelations(*tree.root, &scan_counts);
   size_t seq = 0;
   bool is_base = false;
   return ImportNode(*tree.root, memo, scan_counts,

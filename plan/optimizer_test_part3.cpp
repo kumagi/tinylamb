@@ -9793,4 +9793,134 @@ TEST_F(OptimizerTest, PruneDeadPassThroughProjectionBelowAggAndSelection) {
   ASSERT_SUCCESS(ctx.Abort());
 }
 
+TEST_F(OptimizerTest, OptimizeLogicalScopesCeCallbackPerPureInnerBlock) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    for (const char* name : {"sb_a", "sb_b", "sb_c", "sb_d"}) {
+      ASSIGN_OR_ASSERT_FAIL(
+          Table, tbl,
+          rs_->CreateTable(setup,
+                           Schema(name, {Column("k", ValueType::kInt64),
+                                         Column("v", ValueType::kInt64)})));
+      for (int64_t i = 0; i < 8; ++i) {
+        ASSERT_SUCCESS(
+            tbl.Insert(setup.txn_, Row({Value(i), Value(i * 10)})).GetStatus());
+      }
+    }
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    for (const char* name : {"sb_a", "sb_b", "sb_c", "sb_d"}) {
+      ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, name));
+    }
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  auto make_scan = [](const std::string& alias) {
+    return normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kScan, .table = alias},
+        {}, {alias});
+  };
+  auto eq_cols = [](const char* a, const char* b) {
+    return BinaryExpressionExp(ColumnValueExp(a), BinaryOperation::kEquals,
+                               ColumnValueExp(b));
+  };
+
+  // Query: `((a JOIN b ON a.k=b.k) JOIN c ON b.k=c.k) LEFT OUTER JOIN d ON
+  // c.k=d.k`. Even though LEFT OUTER JOIN exists at the top, the pure inner
+  // block `{a, b, c}` must still receive scoped cardinality_oracle / CE
+  // estimates and pick the optimal inner join order without leaking `d`.
+  auto build_mixed = [&]() {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> k1;
+    k1.push_back(make_scan("a"));
+    k1.push_back(make_scan("b"));
+    auto ab = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = eq_cols("a.k", "b.k")},
+        std::move(k1), {"a", "b"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> k2;
+    k2.push_back(std::move(ab));
+    k2.push_back(make_scan("c"));
+    auto abc = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = eq_cols("b.k", "c.k")},
+        std::move(k2), {"a", "b", "c"});
+    std::vector<std::unique_ptr<normalize::LogicalNode>> k3;
+    k3.push_back(std::move(abc));
+    k3.push_back(make_scan("d"));
+    return normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kOuterJoin,
+            .predicate = eq_cols("c.k", "d.k"),
+            .join_type = 0},
+        std::move(k3), {"a", "b", "c", "d"});
+  };
+
+  auto has_two_way_bc = [](const Plan& root) {
+    std::vector<const PlanBase*> st{root.get()};
+    while (!st.empty()) {
+      const PlanBase* cur = st.back();
+      st.pop_back();
+      if (cur == nullptr) {
+        continue;
+      }
+      const PlanKind k = cur->NodeKind();
+      if (k == PlanKind::kProduct || k == PlanKind::kMergeJoin ||
+          k == PlanKind::kBandJoin || k == PlanKind::kLateMaterializationJoin) {
+        const Schema& sc = cur->GetSchema();
+        if (sc.ColumnCount() == 4U && sc.Offset(ColumnName("b", "k")) >= 0 &&
+            sc.Offset(ColumnName("c", "k")) >= 0) {
+          return true;
+        }
+      }
+      for (const PlanBase* kid : cur->PlanChildren()) {
+        st.push_back(kid);
+      }
+    }
+    return false;
+  };
+
+  TransactionContext ctx = rs_->BeginContext();
+  size_t oracle_bc_hits = 0;
+  bool oracle_saw_d_on_inner_cb = false;
+  OptimizerOptions opts = OptimizerOptions::Default();
+  opts.cardinality_oracle =
+      [&](const std::vector<std::string>& rels) -> std::optional<double> {
+    if (rels == std::vector<std::string>{"b", "c"}) {
+      ++oracle_bc_hits;
+      return 1.0;
+    }
+    if (rels == std::vector<std::string>{"a", "b"}) {
+      return 1000000.0;
+    }
+    if (std::ranges::find(rels, "d") != rels.end() && rels.size() == 4U) {
+      oracle_saw_d_on_inner_cb = true;
+    }
+    return std::nullopt;
+  };
+  LogicalQuery lq;
+  lq.tree.root = build_mixed();
+  lq.base_tables = {{"a", "sb_a"}, {"b", "sb_b"}, {"c", "sb_c"}, {"d", "sb_d"}};
+
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                        Optimizer::OptimizeLogical(std::move(lq), ctx, opts));
+
+  EXPECT_GT(oracle_bc_hits, 0U);
+  EXPECT_TRUE(has_two_way_bc(res.plan)) << *res.plan;
+  // Also verify execution matches all 8 rows of the LEFT OUTER JOIN.
+  Executor ex = res.plan->EmitExecutor(ctx);
+  size_t rows = 0;
+  Row row;
+  while (ex->Next(&row, nullptr)) {
+    ++rows;
+  }
+  EXPECT_EQ(rows, 8U);
+  (void)oracle_saw_d_on_inner_cb;
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace tinylamb

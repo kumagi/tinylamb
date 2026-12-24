@@ -5256,82 +5256,212 @@ void HydrateLogicalTreeLeaves(  // NOLINT(misc-no-recursion)
   }
 }
 
-// Collects atomic inner-join/scan conjuncts scoped to their exact referenced
-// base relations. Returns true when the subtree crosses an aggregation, window,
-// or renaming projection boundary (so ancestor kSelections like HAVING/QUALIFY
-// do not leak), and sets `has_non_inner_boundary` on outer/semi/anti/apply/
-// sample/set-op boundaries (disabling the global inner-join CE callback).
-bool CollectLogicalTreeConjuncts(  // NOLINT(misc-no-recursion)
-    const normalize::LogicalNode& node, const Tables& tables,
-    const StrSet& base_rel_set, bool* has_non_inner_boundary,
-    std::vector<cascades::ConjunctInfo>* out) {
-  const Op op = node.expr.operation;
-  if (node.sample_barrier || op == Op::kOuterJoin || op == Op::kSemiJoin ||
-      op == Op::kAntiJoin || op == Op::kApply || op == Op::kSample ||
-      op == Op::kUnion || op == Op::kUnionAll || op == Op::kIntersect ||
-      op == Op::kIntersectAll || op == Op::kExcept || op == Op::kExceptAll ||
-      op == Op::kCteAnchor || op == Op::kCteProducer ||
-      op == Op::kCteConsumer) {
-    *has_non_inner_boundary = true;
-    return true;
-  }
-  bool child_boundary = false;
-  for (const auto& kid : node.kids) {
-    if (kid != nullptr) {
-      if (CollectLogicalTreeConjuncts(*kid, tables, base_rel_set,
-                                      has_non_inner_boundary, out)) {
-        child_boundary = true;
-      }
-      if (*has_non_inner_boundary) {
-        return true;
-      }
+struct LogicalPureInnerBlock {
+  Strs rels;
+  std::vector<cascades::ConjunctInfo> conjs;
+  bool canonical_memo_inner{false};
+};
+
+// Identifies maximal pure inner-join subtrees over single-use base scans so
+// each block gets untagged Memo inner-join enumeration and a scoped DPhyp CE
+// callback even when unrelated outer/semi/anti/CTE/SetOp boundaries exist
+// elsewhere in the query.
+void CollectLogicalTreePureInnerBlocks(
+    const normalize::LogicalNode& root, const cascades::Memo& memo,
+    const Tables& tables, const StrSet& base_rel_set,
+    const StrSet& sampled_rels, bool allow_strengthen_base_scans,
+    std::vector<LogicalPureInnerBlock>* out) {
+  std::unordered_map<Str, size_t> leaf_counts;
+  auto count_leaves = [&](auto& self, const normalize::LogicalNode& n) -> void {
+    const Op op = n.expr.operation;
+    if ((op == Op::kScan || op == Op::kValues || op == Op::kDummyScan ||
+         op == Op::kRecursiveCte || op == Op::kDerivedPlan ||
+         (op == Op::kCteConsumer && n.kids.empty())) &&
+        n.relations.size() == 1) {
+      ++leaf_counts[n.relations[0]];
     }
-  }
-  if ((op == Op::kJoin || op == Op::kCrossJoin) && child_boundary) {
-    *has_non_inner_boundary = true;
-    return true;
-  }
-  const bool is_renaming_proj =
-      op == Op::kProjection &&
-      rg::any_of(node.expr.target_list, [](const Named& t) {
-        return !t.expression || !IsCol(t.expression) ||
-               (!t.name.empty() &&
-                !IdentifierEquals(t.name, ColOf(t.expression).name));
-      });
-  if (child_boundary || op == Op::kAggregation || op == Op::kWindow ||
-      op == Op::kDistinct || op == Op::kLimit || op == Op::kTopN ||
-      op == Op::kUnnest || is_renaming_proj) {
-    return true;
-  }
-  const auto emit_pred = [&](const Expr& pred) {
-    if (!pred) {
-      return;
-    }
-    const StrSet empty_opaque;
-    for (const Expr& c : SplitConjuncts(pred)) {
-      if (!c || (IsConst(c) && ValOf(c).Truthy()) ||
-          ExpressionContainsQuery(c)) {
-        continue;
+    for (const auto& kid : n.kids) {
+      if (kid != nullptr) {
+        self(self, *kid);
       }
-      StrSet crels;
-      if (!ConjunctRels(c, tables, empty_opaque, &crels) || crels.empty() ||
-          !rg::all_of(crels,
-                      [&](const Str& r) { return base_rel_set.contains(r); })) {
-        continue;
-      }
-      Strs rel_vec(crels.begin(), crels.end());
-      rg::sort(rel_vec);
-      out->push_back({c, std::move(rel_vec)});
     }
   };
-  if (node.scan_filter) {
-    emit_pred(node.scan_filter);
-  }
-  if (node.expr.predicate && *node.expr.predicate &&
-      (op == Op::kSelection || (op == Op::kJoin && node.expr.join_type == 0))) {
-    emit_pred(*node.expr.predicate);
-  }
-  return false;
+  count_leaves(count_leaves, root);
+
+  const StrSet empty_opaque;
+  const auto& schemas = memo.GetTableSchemas();
+  const auto pred_is_pure_non_throwing = [&](const Expr& e,
+                                             const Strs& scope) -> bool {
+    if (!e) {
+      return true;
+    }
+    const EffectSummary eff =
+        SummarizeEffects(e, [&](const Col& col) -> const Column* {
+          if (col.name == "*") {
+            return nullptr;
+          }
+          if (!col.schema.empty()) {
+            const auto sit = schemas.find(col.schema);
+            if (sit == schemas.end()) {
+              return nullptr;
+            }
+            const int off = sit->second.Offset(Col("", col.name));
+            return off >= 0 ? &sit->second.GetColumn(static_cast<size_t>(off))
+                            : nullptr;
+          }
+          const Column* hit = nullptr;
+          for (const Str& r : scope) {
+            const auto sit = schemas.find(r);
+            if (sit == schemas.end()) {
+              return nullptr;
+            }
+            const int off = sit->second.Offset(Col("", col.name));
+            if (off >= 0) {
+              if (hit != nullptr) {
+                return nullptr;
+              }
+              hit = &sit->second.GetColumn(static_cast<size_t>(off));
+            }
+          }
+          return hit;
+        });
+    if (!eff.IsPure()) {
+      return false;
+    }
+    return !eff.may_throw || !SummarizeEffects(e).may_throw;
+  };
+
+  struct WalkRes {
+    bool is_pure_inner{false};
+    bool canonical_memo_inner{false};
+    Strs rels;
+    std::vector<cascades::ConjunctInfo> conjs;
+  };
+  auto emit_if_block = [&](WalkRes& r) {
+    if (r.is_pure_inner && r.rels.size() >= 2) {
+      rg::sort(r.rels);
+      out->push_back(LogicalPureInnerBlock{
+          .rels = std::move(r.rels),
+          .conjs = std::move(r.conjs),
+          .canonical_memo_inner = r.canonical_memo_inner,
+      });
+    }
+  };
+
+  auto walk = [&](auto& self, const normalize::LogicalNode& node) -> WalkRes {
+    const Op op = node.expr.operation;
+    if (op == Op::kScan && node.relations.size() == 1) {
+      const Str& rel = node.relations[0];
+      const auto cit = leaf_counts.find(rel);
+      const bool single_use = cit != leaf_counts.end() && cit->second == 1;
+      if (!single_use || !base_rel_set.contains(rel) ||
+          sampled_rels.contains(rel) || node.branch_local ||
+          node.sample_barrier) {
+        return {};
+      }
+      WalkRes res;
+      res.is_pure_inner = true;
+      res.rels = {rel};
+      bool all_scan_conjs_collected = true;
+      if (node.scan_filter) {
+        for (const Expr& c : SplitConjuncts(node.scan_filter)) {
+          if (!c || (IsConst(c) && ValOf(c).Truthy()) ||
+              ExpressionContainsQuery(c)) {
+            all_scan_conjs_collected = false;
+            continue;
+          }
+          StrSet crels;
+          if (!ConjunctRels(c, tables, empty_opaque, &crels) ||
+              crels.size() != 1 || !crels.contains(rel)) {
+            all_scan_conjs_collected = false;
+            continue;
+          }
+          res.conjs.push_back({c, {rel}});
+        }
+      }
+      const bool reusable_scan =
+          node.is_base_group && !node.expr.predicate &&
+          !node.expr.demand_guard && node.expr.target_list.empty() &&
+          (!node.scan_filter || allow_strengthen_base_scans);
+      res.canonical_memo_inner = reusable_scan && all_scan_conjs_collected;
+      return res;
+    }
+
+    if (((op == Op::kJoin && node.expr.join_type == 0) ||
+         op == Op::kCrossJoin) &&
+        node.kids.size() == 2 && node.kids[0] != nullptr &&
+        node.kids[1] != nullptr) {
+      WalkRes lhs = self(self, *node.kids[0]);
+      WalkRes rhs = self(self, *node.kids[1]);
+      if (node.branch_local || node.sample_barrier || node.scan_filter ||
+          !lhs.is_pure_inner || !rhs.is_pure_inner) {
+        emit_if_block(lhs);
+        emit_if_block(rhs);
+        return {};
+      }
+      StrSet lhs_set(lhs.rels.begin(), lhs.rels.end());
+      StrSet rhs_set(rhs.rels.begin(), rhs.rels.end());
+      Strs merged_rels = lhs.rels;
+      merged_rels.insert(merged_rels.end(), rhs.rels.begin(), rhs.rels.end());
+      rg::sort(merged_rels);
+      StrSet merged_set(merged_rels.begin(), merged_rels.end());
+
+      bool canonical_edge = lhs.canonical_memo_inner &&
+                            rhs.canonical_memo_inner &&
+                            node.expr.target_list.empty() &&
+                            node.expr.output_schema.ColumnCount() == 0;
+      std::vector<cascades::ConjunctInfo> merged_conjs = std::move(lhs.conjs);
+      merged_conjs.insert(merged_conjs.end(),
+                          std::make_move_iterator(rhs.conjs.begin()),
+                          std::make_move_iterator(rhs.conjs.end()));
+      if (op == Op::kJoin && node.expr.predicate && *node.expr.predicate) {
+        for (const Expr& c : SplitConjuncts(*node.expr.predicate)) {
+          if (!c || (IsConst(c) && ValOf(c).Truthy()) ||
+              ExpressionContainsQuery(c)) {
+            canonical_edge = false;
+            continue;
+          }
+          StrSet crels;
+          if (!ConjunctRels(c, tables, empty_opaque, &crels) || crels.empty() ||
+              !rg::all_of(crels, [&](const Str& r) {
+                return merged_set.contains(r);
+              })) {
+            canonical_edge = false;
+            continue;
+          }
+          const bool crosses_sides =
+              rg::any_of(crels,
+                         [&](const Str& r) { return lhs_set.contains(r); }) &&
+              rg::any_of(crels,
+                         [&](const Str& r) { return rhs_set.contains(r); });
+          if (crels.size() < 2 || !crosses_sides ||
+              !pred_is_pure_non_throwing(c, merged_rels)) {
+            canonical_edge = false;
+          }
+          Strs rel_vec(crels.begin(), crels.end());
+          rg::sort(rel_vec);
+          merged_conjs.push_back({c, std::move(rel_vec)});
+        }
+      }
+      return WalkRes{
+          .is_pure_inner = true,
+          .canonical_memo_inner = canonical_edge,
+          .rels = std::move(merged_rels),
+          .conjs = std::move(merged_conjs),
+      };
+    }
+
+    for (const auto& kid : node.kids) {
+      if (kid != nullptr) {
+        WalkRes kr = self(self, *kid);
+        emit_if_block(kr);
+      }
+    }
+    return {};
+  };
+
+  WalkRes top = walk(walk, root);
+  emit_if_block(top);
 }
 
 void BuildLogicalScanProjections(const normalize::LogicalNode& root,
@@ -6815,17 +6945,51 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
     }
   }
 
+  std::vector<LogicalPureInnerBlock> pure_inner_blocks;
   if (base_rels.size() >= 2) {
-    std::vector<cascades::ConjunctInfo> tree_conjs;
-    bool has_non_inner_boundary = false;
-    (void)CollectLogicalTreeConjuncts(*query.tree.root, rctx.tables,
-                                      base_rel_set, &has_non_inner_boundary,
-                                      &tree_conjs);
-    if (!has_non_inner_boundary) {
-      if (auto cb = BuildDphypCardinalityCallback(memo, base_rels, tree_conjs,
+    StrSet sampled_rels;
+    for (const auto& [rel, _] : query.samples) {
+      sampled_rels.insert(rel);
+    }
+    CollectLogicalTreePureInnerBlocks(
+        *query.tree.root, memo, rctx.tables, base_rel_set, sampled_rels,
+        query.tree.allow_strengthen_base_scans, &pure_inner_blocks);
+    struct ScopedBlockCb {
+      plan_ir::RelBitSet bits;
+      join_order::JoinCardinalityFn fn;
+    };
+    auto scoped_cbs = std::make_shared<std::vector<ScopedBlockCb>>();
+    scoped_cbs->reserve(pure_inner_blocks.size());
+    for (const LogicalPureInnerBlock& blk : pure_inner_blocks) {
+      if (auto cb = BuildDphypCardinalityCallback(memo, blk.rels, blk.conjs,
                                                   rctx, has_samples)) {
-        memo.SetJoinCardinalityCallback(std::move(cb));
+        scoped_cbs->push_back(ScopedBlockCb{
+            .bits = memo.RelBits(blk.rels),
+            .fn = std::move(cb),
+        });
       }
+    }
+    if (!scoped_cbs->empty()) {
+      memo.SetJoinCardinalityCallback(
+          [scoped_cbs = std::move(scoped_cbs)](
+              const join_order::JoinCardinalityInput& in) -> double {
+            const plan_ir::RelBitSet all = in.lhs_rels.Union(in.rhs_rels);
+            if (in.kind == JoinKind::kInner) {
+              for (const ScopedBlockCb& blk : *scoped_cbs) {
+                if (all.IsSubsetOf(blk.bits)) {
+                  return blk.fn(in);
+                }
+              }
+            }
+            const double sel = join_order::detail::SanitizeSelectivity(
+                in.combined_selectivity);
+            const double log_l = join_order::detail::SafeLog(in.lhs_rows);
+            const double log_r = join_order::detail::SafeLog(in.rhs_rows);
+            return std::max(1.0,
+                            join_order::detail::SafeExp(
+                                join_order::detail::EstimateJoinLogRows(
+                                    log_l, log_r, std::log(sel), in.kind)));
+          });
     }
   }
 
@@ -6838,7 +7002,9 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
 
   // Materialize canonical untagged base groups only for base relations that
   // ImportLogicalTreeIntoMemo will actually reuse (avoiding orphan base
-  // groups on sampled or un-strengthenable filtered scans).
+  // groups on sampled or un-strengthenable filtered scans), and register
+  // conjuncts for canonical pure inner-join blocks so ImportLogicalTreeIntoMemo
+  // places them in untagged base join groups for pure-inner join enumeration.
   {
     std::unordered_map<Str, size_t> scan_counts;
     auto count_scans = [&](auto& self,
@@ -6875,10 +7041,25 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
       }
     };
     mark_reusable(mark_reusable, *query.tree.root);
+    std::vector<cascades::ConjunctInfo> memo_inner_conjs;
+    for (const LogicalPureInnerBlock& blk : pure_inner_blocks) {
+      if (!blk.canonical_memo_inner) {
+        continue;
+      }
+      memo_inner_conjs.insert(memo_inner_conjs.end(), blk.conjs.begin(),
+                              blk.conjs.end());
+    }
+    bool installed_memo_conjs = false;
     for (const Str& rel : base_rels) {
       if (ensure_base.contains(rel)) {
-        ASSIGN_OR_RETURN(GroupId, bg, memo.TryEnsureGroup({rel}));
-        (void)bg;
+        if (!installed_memo_conjs && !memo_inner_conjs.empty()) {
+          ASSIGN_OR_RETURN(GroupId, bg, memo.TryBuild({rel}, memo_inner_conjs));
+          (void)bg;
+          installed_memo_conjs = true;
+        } else {
+          ASSIGN_OR_RETURN(GroupId, bg, memo.TryEnsureGroup({rel}));
+          (void)bg;
+        }
       }
     }
   }

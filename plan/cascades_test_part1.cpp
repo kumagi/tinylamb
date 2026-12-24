@@ -3105,4 +3105,90 @@ TEST(CascadesTest,
   }
 }
 
+TEST(CascadesTest, ImportLogicalTreeUnifiesPureInnerJoinIntoUntaggedBaseGroup) {
+  auto eq_cols = [](const char* a, const char* b) {
+    return BinaryExpressionExp(ColumnValueExp(a), BinaryOperation::kEquals,
+                               ColumnValueExp(b));
+  };
+  auto make_scan = [](const std::string& rel) {
+    auto n = normalize::MakeLogicalNode(
+        {.operation = LogicalOperator::kScan, .table = rel}, {}, {rel});
+    n->is_base_group = true;
+    return n;
+  };
+  auto make_inner = [](std::unique_ptr<normalize::LogicalNode> l,
+                       std::unique_ptr<normalize::LogicalNode> r,
+                       Expression pred, std::vector<std::string> rels) {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> kids;
+    kids.push_back(std::move(l));
+    kids.push_back(std::move(r));
+    return normalize::MakeLogicalNode(
+        {.operation = LogicalOperator::kJoin, .predicate = std::move(pred)},
+        std::move(kids), std::move(rels));
+  };
+
+  // 1. Single-use base scans + matching memo.conjuncts_ -> untagged base group
+  //    (no `#rbo:` tag), so EnumerateJoinGroup takes the pure inner path.
+  {
+    Memo memo;
+    ASSERT_TRUE(memo.RegisterBaseRelation("a"));
+    ASSERT_TRUE(memo.RegisterBaseRelation("b"));
+    ASSERT_TRUE(memo.RegisterBaseRelation("c"));
+    const Expression eq_ab = eq_cols("a.k", "b.k");
+    const Expression eq_bc = eq_cols("b.k", "c.k");
+    ASSERT_TRUE(memo.TryBuild({"a"}, {{eq_ab, {"a", "b"}}, {eq_bc, {"b", "c"}}})
+                    .HasValue());
+    ASSERT_TRUE(memo.TryEnsureGroup({"b"}).HasValue());
+    ASSERT_TRUE(memo.TryEnsureGroup({"c"}).HasValue());
+
+    normalize::LogicalTree tree;
+    tree.root = make_inner(
+        make_inner(make_scan("a"), make_scan("b"), eq_ab, {"a", "b"}),
+        make_scan("c"), eq_bc, {"a", "b", "c"});
+
+    ASSIGN_OR_ASSERT_FAIL(GroupId, root,
+                          normalize::ImportLogicalTreeIntoMemo(tree, memo));
+    EXPECT_TRUE(memo.Get(root).tag.empty());
+    EXPECT_TRUE(memo.Get(root).HasBaseCardinality());
+
+    SearchEngine eng(std::move(memo), RuleSet::Default());
+    eng.ExploreForTest(root);
+    const Memo& em = eng.GetMemo();
+    EXPECT_TRUE(em.JoinEnumerationClaimed(root));
+    EXPECT_TRUE(em.Get(root).tag.empty());
+    EXPECT_NE(em.FindGroup({"b", "c"}), kInvalidGroup);
+  }
+
+  // 2. Multi-use relations across UNION ALL branches stay tagged so distinct
+  //    join predicates never collide in an untagged Memo group.
+  {
+    Memo memo;
+    ASSERT_TRUE(memo.RegisterBaseRelation("a"));
+    ASSERT_TRUE(memo.RegisterBaseRelation("b"));
+    const Expression eq1 = eq_cols("a.k", "b.k");
+    const Expression eq2 = eq_cols("a.v", "b.v");
+    ASSERT_TRUE(memo.TryBuild({"a"}, {{eq1, {"a", "b"}}}).HasValue());
+    ASSERT_TRUE(memo.TryEnsureGroup({"b"}).HasValue());
+
+    std::vector<std::unique_ptr<normalize::LogicalNode>> branches;
+    branches.push_back(
+        make_inner(make_scan("a"), make_scan("b"), eq1, {"a", "b"}));
+    branches.push_back(
+        make_inner(make_scan("a"), make_scan("b"), eq2, {"a", "b"}));
+    normalize::LogicalTree tree;
+    tree.root =
+        normalize::MakeLogicalNode({.operation = LogicalOperator::kUnionAll},
+                                   std::move(branches), {"a", "b"});
+
+    ASSIGN_OR_ASSERT_FAIL(GroupId, root,
+                          normalize::ImportLogicalTreeIntoMemo(tree, memo));
+    const Group& rg_ = memo.Get(root);
+    ASSERT_EQ(rg_.expressions.size(), 1U);
+    ASSERT_EQ(rg_.expressions[0].children.size(), 2U);
+    EXPECT_FALSE(memo.Get(rg_.expressions[0].children[0]).tag.empty());
+    EXPECT_FALSE(memo.Get(rg_.expressions[0].children[1]).tag.empty());
+    EXPECT_NE(rg_.expressions[0].children[0], rg_.expressions[0].children[1]);
+  }
+}
+
 }  // namespace tinylamb::cascades

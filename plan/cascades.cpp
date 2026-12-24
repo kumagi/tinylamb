@@ -5889,10 +5889,13 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
   g = m.FindGroup(g);
   const StrVec rels = m.Get(g).relations;
   const size_t n = rels.size();
+  const bool is_inner_or_cross =
+      (e.operation == LO::kJoin && e.join_type == 0) ||
+      e.operation == LO::kCrossJoin;
   const bool is_base_inner =
-      e.operation == LO::kJoin && e.join_type == 0 && n >= 3 &&
-      m.Get(g).tag.empty() && !m.Get(g).branch_local &&
-      e.children.size() == 2 && IsBaseInnerJoinGroup(m, e.children[0]) &&
+      is_inner_or_cross && n >= 3 && m.Get(g).tag.empty() &&
+      !m.Get(g).branch_local && e.children.size() == 2 &&
+      IsBaseInnerJoinGroup(m, e.children[0]) &&
       IsBaseInnerJoinGroup(m, e.children[1]) &&
       HasCanonicalStoredJoinPred(m, e.children[0], e.children[1], e);
   if (!is_base_inner) {
