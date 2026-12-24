@@ -1264,7 +1264,13 @@ class OocHashBuildSink final : public PipelineSink {
   Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
-  [[nodiscard]] std::string Describe() const override { return label_; }
+  [[nodiscard]] std::string Describe() const override {
+    if (join_ctx_ != nullptr &&
+        (label_ == "HashBuild" || label_ == "HashBuildLeft")) {
+      return join_ctx_->spec.build_left ? "HashBuildLeft" : "HashBuild";
+    }
+    return label_;
+  }
 
  public:
   // Tracks whether all non-empty build tiles came from one single kDict

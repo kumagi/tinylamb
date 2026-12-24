@@ -326,6 +326,10 @@ size_t PipelineContext::OperatorBudgetBytes(size_t b_min) const noexcept {
   return share(std::max<size_t>(b_min, size_t{64} << 20));
 }
 
+size_t PipelineContext::DopBudgetBytes() const noexcept {
+  return wave_dop_budget_ > 0 ? wave_dop_budget_ : OperatorBudgetBytes();
+}
+
 Status PipelineContext::CheckCancelled() const noexcept {
   if (txn != nullptr) {
     const Status st = txn->txn_.CheckStatementTimeout();
@@ -933,7 +937,7 @@ size_t PipelineContext::StageDopLimit(const PipelineStageState& stage) const {
 void PipelineContext::BeginWave(
     std::span<const PipelineStageState> stages) noexcept {
   single_stage_ = stages.size() == 1 ? &stages.front() : nullptr;
-  wave_share_ = wave_floor_ = 0;
+  wave_share_ = wave_floor_ = wave_dop_budget_ = 0;
   if (stages.empty()) return;
   for (const auto& stage : stages) {
     if (stage.sink) wave_floor_ += stage.sink->MinWorkerBudgetBytes();
@@ -951,13 +955,26 @@ void PipelineContext::BeginWave(
   } else {
     cap = OperatorBudgetBytes();
   }
-  if (stages.size() == 1 && plan_version != nullptr) {
-    if (const L1aStageOverride* ov =
-            plan_version->FindOverride(stages.front().ordinal);
-        ov != nullptr && ov->memory_budget_bytes.has_value() && cap > 0) {
-      const size_t floor = std::max<size_t>(1, wave_floor_);
-      wave_share_ = std::clamp<size_t>(*ov->memory_budget_bytes, floor,
-                                       std::max(floor, cap));
+  if (plan_version != nullptr) {
+    if (stages.size() == 1) {
+      if (const L1aStageOverride* ov =
+              plan_version->FindOverride(stages.front().ordinal);
+          ov != nullptr && ov->memory_budget_bytes.has_value() && cap > 0) {
+        wave_dop_budget_ = wave_share_ > 0 ? wave_share_ : cap;
+        const size_t floor = std::max<size_t>(1, wave_floor_);
+        wave_share_ = std::clamp<size_t>(*ov->memory_budget_bytes, floor,
+                                         std::max(floor, cap));
+      }
+    } else {
+      for (const auto& stage : stages) {
+        if (const L1aStageOverride* ov =
+                plan_version->FindOverride(stage.ordinal);
+            ov != nullptr && ov->memory_budget_bytes.has_value()) {
+          LOG(INFO) << "L1a memory_budget_bytes override skipped on "
+                       "multi-stage wave (stage="
+                    << stage.ordinal << ", wave_size=" << stages.size() << ")";
+        }
+      }
     }
   }
 }
@@ -1039,7 +1056,7 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
       return 1;
   const size_t min_dop_bytes = std::max<size_t>(
       size_t{64} << 10, output ? 0 : stage.sink->MinWorkerBudgetBytes());
-  size_t budget = ctx->OperatorBudgetBytes();
+  size_t budget = ctx->DopBudgetBytes();
   const auto granted = ctx->grant.GrantedBytes();
   if (granted) {
     const size_t used = ctx->grant.UsedBytes();
@@ -3683,7 +3700,9 @@ Status PipelineRunner::EvaluateL1aWaveBoundary(
                 !spec.residual_predicate && jc.tuple_residual == nullptr &&
                 !jc.dynamic_filter_published && !jc.semi_intake_completed &&
                 jc.semi_probe_domain == nullptr && !jc.semi_probe_rescan &&
-                !jc.semi_reduction_active && rf_free && b_bytes_opt.has_value();
+                !jc.semi_reduction_active && rf_free &&
+                b_bytes_opt.has_value() && all_row_preserving(st.operators) &&
+                all_row_preserving(matched_probe->ProbeOps());
             // When an L1a-flippable equi-inner build input turns out >= 2x
             // larger than estimated (or larger than estimated probe rows) and
             // its probe side is an independent unexecuted blocking stage, run

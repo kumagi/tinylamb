@@ -340,6 +340,7 @@ class PipelineContext {
   PipelineContext& operator=(PipelineContext&&) = delete;
 
   [[nodiscard]] size_t OperatorBudgetBytes(size_t b_min = 0) const noexcept;
+  [[nodiscard]] size_t DopBudgetBytes() const noexcept;
   // Divide a stage's authorized share once. The minimum covers staging
   // buffers only, actual reservations still go through the query grant.
   [[nodiscard]] static size_t WorkerBudgetBytes(size_t stage_budget,
@@ -389,6 +390,7 @@ class PipelineContext {
  private:
   size_t wave_share_{0};
   size_t wave_floor_{0};
+  size_t wave_dop_budget_{0};
   const PipelineStageState* single_stage_{nullptr};
 
  public:
