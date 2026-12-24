@@ -90,6 +90,9 @@ struct UnnestLenEstimate {
   int64_t range_hi{0};
   std::vector<Value> const_elems;
   bool has_const_elems{false};
+  const ArrayColumnStats* arr_stats{nullptr};
+  const Column* arr_elem_col{nullptr};
+  uint64_t arr_col_nn{0};
 };
 
 UnnestLenEstimate EstimateUnnestLength(const TableStatistics* child_stats,
@@ -259,8 +262,24 @@ UnnestLenEstimate EstimateUnnestLength(const TableStatistics* child_stats,
     const auto uoff = static_cast<size_t>(off);
     // Gate NULL-fraction / sample-length scaling on actual kArray columns so
     // synthetic non-array test placeholders keep the default 10x estimate.
-    if (child_schema->GetColumn(uoff).Type() != ValueType::kArray) {
+    const Column& arr_col = child_schema->GetColumn(uoff);
+    if (arr_col.Type() != ValueType::kArray) {
       return est;
+    }
+    if (arr_col.HasNestedType() && !arr_col.NestedColumns().empty()) {
+      est.arr_elem_col = &arr_col.NestedColumns()[0];
+    }
+    if (uoff < child_stats->Columns() &&
+        child_stats->Column(uoff).IsMeasured()) {
+      const ColumnStats& cs = child_stats->Column(uoff);
+      est.arr_col_nn = cs.NonNullCount();
+      if (const CompositeColumnStats* comp = cs.CompositeStats();
+          comp != nullptr) {
+        if (const auto* arr = std::get_if<ArrayColumnStats>(&comp->data);
+            arr != nullptr) {
+          est.arr_stats = arr;
+        }
+      }
     }
     if (const auto& sp = child_stats->RowSampleDataPtr();
         sp != nullptr && !sp->Empty() && !sp->IsColumnElided(uoff)) {
@@ -335,6 +354,128 @@ UnnestLenEstimate EstimateUnnestLength(const TableStatistics* child_stats,
     }
   }
   return est;
+}
+
+std::optional<ColumnStats> TryBuildArrayElemStats(
+    const ArrayColumnStats& arr, const Column* elem_col, uint64_t arr_col_nn,
+    ValueType declared_vt, size_t out_rows, size_t padded_nulls) {
+  if (out_rows == 0) {
+    return std::nullopt;
+  }
+  const size_t elem_slots =
+      out_rows > padded_nulls ? out_rows - padded_nulls : 0;
+  ValueType vt = declared_vt;
+  if (vt == ValueType::kNull && elem_col != nullptr) {
+    vt = elem_col->Type();
+  }
+  if (vt == ValueType::kNull && !arr.elem_mcv.empty()) {
+    vt = arr.elem_mcv.front().value.type;
+  }
+  const double null_frac = std::isfinite(arr.elem_null_frac)
+                               ? std::clamp(arr.elem_null_frac, 0.0, 1.0)
+                               : 0.0;
+  const size_t in_array_nulls = std::min(
+      elem_slots, ClampToSize(static_cast<double>(elem_slots) * null_frac));
+  const size_t total_nulls = std::min(out_rows, padded_nulls + in_array_nulls);
+  const size_t nn = out_rows - total_nulls;
+  const uint8_t collation =
+      elem_col != nullptr
+          ? elem_col->GetCollation()
+          : ((!arr.elem_mcv.empty() && vt == ValueType::kVarChar &&
+              !arr.elem_mcv.front().value.IsJson())
+                 ? arr.elem_mcv.front().value.Collation()
+                 : uint8_t{0});
+  const bool is_unsigned =
+      vt == ValueType::kInt64 &&
+      (elem_col != nullptr ? elem_col->IsUnsigned()
+                           : (!arr.elem_mcv.empty() &&
+                              arr.elem_mcv.front().value.IsUnsigned()));
+  const bool is_bool = vt == ValueType::kInt64 && !is_unsigned &&
+                       elem_col != nullptr && elem_col->IsBool();
+  const bool is_json = vt == ValueType::kVarChar && !arr.elem_mcv.empty() &&
+                       arr.elem_mcv.front().value.IsJson();
+  if (nn == 0) {
+    ColumnStats cs = ColumnStats::FromRawParts(
+        vt, 0, out_rows, 0, {}, {}, {}, {}, 0.0, 0.0, 0.0, 0.0, collation,
+        /*norms_exact_upper=*/false, /*is_measured=*/true);
+    cs.SetTypeFlags(is_unsigned, is_json, is_bool);
+    return cs;
+  }
+  if (arr.elem_ndv == 0 && arr.elem_mcv.empty()) {
+    return std::nullopt;
+  }
+  if (vt == ValueType::kArray || vt == ValueType::kStruct) {
+    return std::nullopt;
+  }
+  const double src_elem_nn =
+      (arr_col_nn > 0 && std::isfinite(arr.avg_len) && arr.avg_len > 0.0)
+          ? static_cast<double>(arr_col_nn) * arr.avg_len * (1.0 - null_frac)
+          : static_cast<double>(nn);
+  const double mcv_scale = (src_elem_nn > 0.0 && std::isfinite(src_elem_nn))
+                               ? (static_cast<double>(nn) / src_elem_nn)
+                               : 1.0;
+  std::vector<ValueFrequency> mcv;
+  mcv.reserve(arr.elem_mcv.size());
+  size_t mcv_mass = 0;
+  for (const ValueFrequency& f : arr.elem_mcv) {
+    if (f.count == 0 || f.value.IsNull() ||
+        (vt != ValueType::kNull && f.value.type != vt)) {
+      continue;
+    }
+    if (f.value.type == ValueType::kDouble &&
+        std::isnan(f.value.value.double_value)) {
+      continue;
+    }
+    ValueFrequency scaled = f;
+    scaled.count = std::max<size_t>(
+        1, ClampToSize(static_cast<double>(f.count) * mcv_scale));
+    mcv_mass += scaled.count;
+    mcv.push_back(std::move(scaled));
+  }
+  if (mcv_mass > nn && mcv_mass > 0) {
+    const double shrink =
+        static_cast<double>(nn) / static_cast<double>(mcv_mass);
+    size_t new_mass = 0;
+    for (ValueFrequency& f : mcv) {
+      f.count = std::max<size_t>(
+          1, ClampToSize(static_cast<double>(f.count) * shrink));
+      new_mass += f.count;
+    }
+    while (new_mass > nn && !mcv.empty()) {
+      const size_t excess = new_mass - nn;
+      if (mcv.back().count > excess) {
+        mcv.back().count -= excess;
+        new_mass = nn;
+      } else {
+        new_mass -= mcv.back().count;
+        mcv.pop_back();
+      }
+    }
+  }
+  const size_t base_ndv =
+      arr.elem_ndv > 0 ? static_cast<size_t>(std::min<uint64_t>(
+                             arr.elem_ndv, std::numeric_limits<size_t>::max()))
+                       : mcv.size();
+  size_t ndv = base_ndv;
+  if (src_elem_nn > static_cast<double>(nn) && mcv_scale > 0.0 &&
+      mcv_scale < 1.0 && base_ndv > 0) {
+    const double avg_freq =
+        std::max(1.0, src_elem_nn / static_cast<double>(base_ndv));
+    const double yao = static_cast<double>(base_ndv) *
+                       (1.0 - std::pow(1.0 - mcv_scale, avg_freq));
+    if (std::isfinite(yao) && yao > 0.0) {
+      ndv = std::max<size_t>(1, ClampToSize(yao));
+    }
+  }
+  ndv = std::clamp<size_t>(std::max(ndv, mcv.size()), 1, nn);
+  ColumnStats cs = ColumnStats::FromRawParts(
+      vt, nn, total_nulls, ndv, /*histogram=*/{}, /*lowest=*/{}, /*highest=*/{},
+      std::move(mcv), /*correlation=*/0.0, 0.0, 0.0, 0.0, collation,
+      /*norms_exact_upper=*/false, /*is_measured=*/true,
+      /*is_non_decreasing=*/false, /*base_domain_ndv=*/base_ndv);
+  cs.SetTypeFlags(is_unsigned, is_json, is_bool);
+  cs.ClearLayoutProofs();
+  return cs;
 }
 
 std::optional<ColumnStats> TryBuildConstElemStats(
@@ -535,6 +676,14 @@ UnnestPlan::UnnestPlan(
       if (len_est.has_const_elems) {
         if (auto ecs = TryBuildConstElemStats(
                 len_est.const_elems, vt, child_rows, out_rows, padded_nulls)) {
+          cols.push_back(std::move(*ecs));
+          continue;
+        }
+      }
+      if (len_est.arr_stats != nullptr) {
+        if (auto ecs = TryBuildArrayElemStats(
+                *len_est.arr_stats, len_est.arr_elem_col, len_est.arr_col_nn,
+                vt, out_rows, padded_nulls)) {
           cols.push_back(std::move(*ecs));
           continue;
         }

@@ -3361,4 +3361,119 @@ TEST(PlanExtraTest, LazyMergeJoinAndSelectionPlanDeferAndCacheStats) {
   EXPECT_EQ(sel_child->calls(), 1U);
 }
 
+TEST(PlanExtraTest, UnnestPlanPropagatesArrayColumnStatsToElementColumn) {
+  Column arr_col("tags", ValueType::kArray);
+  ASSERT_SUCCESS(arr_col.SetNestedColumns({Column("", ValueType::kInt64)}));
+  const Schema src_sc("t", {Column("id", ValueType::kInt64), arr_col});
+
+  ArrayColumnStats acs;
+  acs.empty_count = 10;
+  acs.min_len = 0;
+  acs.max_len = 6;
+  acs.avg_len = 4.0;          // 80 non-null arrays * 4.0 = 320 elements.
+  acs.elem_null_frac = 0.25;  // 80 NULL elements, 240 non-null elements.
+  acs.elem_ndv = 12;
+  acs.elem_mcv = {
+      ValueFrequency{.value = Value(int64_t{7}), .count = 120},
+      ValueFrequency{.value = Value(int64_t{9}), .count = 60},
+  };
+  ColumnStats arr_cs =
+      ColumnStats::FromRawParts(ValueType::kArray, 80, 20, 1, {}, {}, {}, {},
+                                0.0, 0.0, 0.0, 32.0, 0, false, true);
+  arr_cs.SetCompositeStats(std::make_shared<CompositeColumnStats>(
+      CompositeColumnStats{.data = acs}));
+
+  TableStatistics src_stats(src_sc);
+  src_stats.Assign(
+      100,
+      {ColumnStats::FromRawParts(ValueType::kInt64, 100, 0, 100, {}, {}, {}, {},
+                                 1.0, 10.0, 1.0, 8.0, 0, true, true),
+       arr_cs},
+      /*layout_generation=*/0, /*is_measured=*/true);
+  // Also attach a row sample so we verify ArrayColumnStats propagates even
+  // when RowSampleData drives the length estimate.
+  std::vector<Row> sample_rows;
+  for (int64_t i = 0; i < 10; ++i) {
+    if (i < 2) {
+      sample_rows.emplace_back(std::vector<Value>{Value(i), Value()});
+    } else if (i == 2) {
+      sample_rows.emplace_back(
+          std::vector<Value>{Value(i), Value::Array({}, "INT64")});
+    } else {
+      sample_rows.emplace_back(std::vector<Value>{
+          Value(i), Value::Array({Value(int64_t{7}), Value(int64_t{9}), Value(),
+                                  Value(int64_t{1}), Value(int64_t{2})},
+                                 "INT64")});
+    }
+  }
+  src_stats.SetRowSampleForTesting(std::move(sample_rows));
+
+  Table tbl(src_sc, 41);
+  const Plan scan = std::make_shared<FullScanPlan>(tbl, src_stats);
+  const Schema elem_sc("u", {Column("elem", ValueType::kInt64)});
+
+  const UnnestPlan inner_unnest(scan, ColumnValueExp(ColumnName("t", "tags")),
+                                "u", "", elem_sc,
+                                /*left_outer=*/false);
+  const ColumnStats& inner_elem = inner_unnest.GetStats().Column(2);
+
+  EXPECT_TRUE(inner_elem.IsMeasured());
+  EXPECT_EQ(inner_elem.Type(), ValueType::kInt64);
+  EXPECT_EQ(inner_unnest.EmitRowCount(), 350U);
+  EXPECT_EQ(inner_elem.NullCount(), 88U);
+  EXPECT_EQ(inner_elem.NonNullCount(), 262U);
+  EXPECT_EQ(inner_elem.Distinct(), 12U);
+  ASSERT_EQ(inner_elem.MostCommonValues().size(), 2U);
+  EXPECT_GT(inner_elem.EstimateEqual(Value(int64_t{7})), 115.0);
+  EXPECT_LT(inner_elem.EstimateEqual(Value(int64_t{7})), 145.0);
+  EXPECT_GT(inner_elem.EstimateEqual(Value(int64_t{9})), 55.0);
+  EXPECT_LT(inner_elem.EstimateEqual(Value(int64_t{9})), 75.0);
+  // Residual non-MCV value uses (nn - mcv_mass) / (ndv - 2).
+  EXPECT_NEAR(inner_elem.EstimateEqual(Value(int64_t{3})),
+              (262.0 - 131.0 - 66.0) / 10.0, 2.0);
+
+  // LEFT OUTER UNNEST adds padded NULL rows for NULL/empty arrays on top of
+  // in-array NULL elements (without row sample).
+  TableStatistics no_sample_stats(src_sc);
+  no_sample_stats.Assign(100, {src_stats.Column(0), arr_cs}, 0, true);
+  const Plan scan_ns = std::make_shared<FullScanPlan>(tbl, no_sample_stats);
+  const UnnestPlan left_unnest(scan_ns, ColumnValueExp(ColumnName("t", "tags")),
+                               "u", "", elem_sc, /*left_outer=*/true);
+  const ColumnStats& left_elem = left_unnest.GetStats().Column(2);
+
+  // 320 elements + 30 padded NULL rows (20 NULL arrays + 10 empty arrays) =
+  // 350.
+  EXPECT_EQ(left_unnest.EmitRowCount(), 350U);
+  EXPECT_TRUE(left_elem.IsMeasured());
+  // 30 padded NULLs + 25% of 320 (80) in-array NULLs = 110 NULLs, 240 non-null.
+  EXPECT_EQ(left_elem.NullCount(), 110U);
+  EXPECT_EQ(left_elem.NonNullCount(), 240U);
+  EXPECT_EQ(left_elem.Distinct(), 12U);
+  EXPECT_NEAR(left_elem.EstimateEqual(Value(int64_t{7})), 120.0, 1.0);
+  EXPECT_NEAR(left_elem.EstimateEqual(Value(int64_t{9})), 60.0, 1.0);
+
+  // All-NULL array elements produce measured all-NULL output column stats.
+  ArrayColumnStats all_null_acs;
+  all_null_acs.avg_len = 2.0;
+  all_null_acs.elem_null_frac = 1.0;
+  all_null_acs.elem_ndv = 0;
+  ColumnStats all_null_arr =
+      ColumnStats::FromRawParts(ValueType::kArray, 50, 0, 1, {}, {}, {}, {},
+                                0.0, 0.0, 0.0, 16.0, 0, false, true);
+  all_null_arr.SetCompositeStats(std::make_shared<CompositeColumnStats>(
+      CompositeColumnStats{.data = all_null_acs}));
+  TableStatistics all_null_stats(src_sc);
+  all_null_stats.Assign(50, {src_stats.Column(0), all_null_arr}, 0, true);
+  const Plan scan_an = std::make_shared<FullScanPlan>(tbl, all_null_stats);
+  const UnnestPlan an_unnest(scan_an, ColumnValueExp(ColumnName("t", "tags")),
+                             "u", "", elem_sc, /*left_outer=*/false);
+  const ColumnStats& an_elem = an_unnest.GetStats().Column(2);
+
+  EXPECT_EQ(an_unnest.EmitRowCount(), 100U);
+  EXPECT_TRUE(an_elem.IsMeasured());
+  EXPECT_EQ(an_elem.NonNullCount(), 0U);
+  EXPECT_EQ(an_elem.NullCount(), 100U);
+  EXPECT_EQ(an_elem.Distinct(), 0U);
+}
+
 }  // namespace tinylamb
