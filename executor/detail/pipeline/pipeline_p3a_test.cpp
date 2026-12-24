@@ -2553,10 +2553,13 @@ TEST(PipelineP3aTest, GrantUsesPhysicalStatesAndBoundsLocalGroups) {
   EXPECT_EQ(estimate("x", SIZE_MAX, SIZE_MAX, 2), SIZE_MAX);
 
   // Above the 4096-group parallel radix merge threshold, multi-worker
-  // PreferredGrantBytes reserves headroom for output chunks and merge waves.
+  // PreferredGrantBytes reserves headroom for output chunks and a full
+  // min(workers, num_parts) merge wave (MA-9).
   const size_t one_w = estimate("x", 8000, 16000, 1);
   const size_t two_w = estimate("x", 8000, 16000, 2);
+  const size_t four_w = estimate("x", 8000, 32000, 4);
   EXPECT_GT(two_w, 2 * one_w);
+  EXPECT_GT(four_w, 2 * two_w);
 }
 
 TEST(PipelineP3aTest, SpillMergesSharedAndDemotedPartialLayouts) {

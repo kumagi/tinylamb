@@ -7294,8 +7294,9 @@ size_t OocGroupAggSink::PreferredGrantBytes(size_t workers) const {
           (kMaxRadixParts * 2 + 4) * sizeof(size_t);
       const Wide perm_and_meta = Wide{workers} * kWorkerMetaBytes +
                                  Wide{total_partial_groups} * sizeof(uint32_t);
+      const Wide wave_parts = std::min(workers, num_parts);
       const Wide one_wave =
-          (Wide{workers} * resident + (num_parts - 1)) / num_parts;
+          (Wide{workers} * resident * wave_parts + (num_parts - 1)) / num_parts;
       const Wide headroom = output + perm_and_meta + one_wave;
       preferred = headroom > Wide{max} - preferred
                       ? max
@@ -12488,6 +12489,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         };
         const size_t num_parts = compute_radix_parts();
         size_t merge_width = num_parts;
+        struct MergeWave {
+          std::array<uint8_t, kMaxRadixParts> parts{};
+          uint8_t size{0};
+        };
+        std::array<MergeWave, kMaxRadixParts> merge_waves{};
+        size_t num_merge_waves = 0;
         const size_t num_active = active_indices.size();
         constexpr size_t kRangeWords = kParallelRadixRangeWords;
         QueryMemoryGrant::LocalBatchCache scratch;
@@ -12820,17 +12827,61 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             if (use_topk_hint && groups[p] > topk_hint_->keep_count)
               costs[p] += Wide{topk_hint_->keep_count} * sizeof(uint32_t);
           }
-          // num_parts is a power of two. Do not mutate or release any
-          // input until the same reservation covers every wave.
+          // Pack non-empty partitions into waves of at most `merge_width` items
+          // using longest-processing-time-first so skewed partitions are
+          // isolated instead of pinned inside an arbitrary power-of-two slice
+          // (MA-9, XC-09i).
+          std::array<size_t, kMaxRadixParts> active_parts{};
+          size_t num_active_parts = 0;
+          for (size_t p = 0; p < num_parts; ++p) {
+            if (groups[p] > 0) active_parts[num_active_parts++] = p;
+          }
+          std::sort(active_parts.begin(),
+                    active_parts.begin() + num_active_parts,
+                    [&](size_t a, size_t b) {
+                      if (costs[a] != costs[b]) return costs[a] > costs[b];
+                      return a < b;
+                    });
           for (; merge_width; merge_width /= 2) {
-            Wide peak = 0;
-            for (size_t first = 0; first < num_parts; first += merge_width) {
-              Wide wave = 0;
-              for (size_t p = first; p < first + merge_width; ++p)
-                wave += costs[p];
-              peak = std::max(peak, wave);
+            const size_t max_w = std::min(merge_width, num_active_parts);
+            if (max_w == 0) {
+              num_merge_waves = 0;
+              merge_width = 0;
+              return true;
             }
-            if (!peak || reserve(peak)) return true;
+            const size_t num_waves = (num_active_parts + max_w - 1) / max_w;
+            std::array<MergeWave, kMaxRadixParts> candidate{};
+            std::array<Wide, kMaxRadixParts> wave_costs{};
+            for (size_t ai = 0; ai < num_active_parts; ++ai) {
+              const size_t p = active_parts[ai];
+              size_t best_w = 0;
+              bool found = false;
+              for (size_t w = 0; w < num_waves; ++w) {
+                if (candidate[w].size >= max_w) continue;
+                if (!found || wave_costs[w] < wave_costs[best_w]) {
+                  best_w = w;
+                  found = true;
+                }
+              }
+              candidate[best_w].parts[candidate[best_w].size++] =
+                  static_cast<uint8_t>(p);
+              wave_costs[best_w] += costs[p];
+            }
+            Wide peak = 0;
+            for (size_t w = 0; w < num_waves; ++w) {
+              peak = std::max(peak, wave_costs[w]);
+            }
+            if (!peak || reserve(peak)) {
+              merge_waves = candidate;
+              num_merge_waves = num_waves;
+              size_t actual_max_w = 0;
+              for (size_t w = 0; w < num_merge_waves; ++w) {
+                actual_max_w =
+                    std::max<size_t>(actual_max_w, merge_waves[w].size);
+              }
+              merge_width = actual_max_w;
+              return true;
+            }
           }
           return false;
         };
@@ -12922,10 +12973,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               }
               return finish_part(p, local_compact, {});
             };
-            for (size_t first = 0; first < num_parts; first += merge_width) {
+            for (size_t w = 0; w < num_merge_waves; ++w) {
               RETURN_IF_FAIL(CheckOocCancel(ctx));
-              RETURN_IF_FAIL(RunParallelScoped(ctx, merge_width, [&](size_t i) {
-                return merge_partition(first + i);
+              const MergeWave& wave = merge_waves[w];
+              if (wave.size == 0) continue;
+              RETURN_IF_FAIL(RunParallelScoped(ctx, wave.size, [&](size_t i) {
+                return merge_partition(wave.parts[i]);
               }));
             }
             return Status::kSuccess;
