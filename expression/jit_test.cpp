@@ -3672,7 +3672,8 @@ TEST(JitTest, PoolPressureSkipsPinnedCodeAndReclaimsNextKernel) {
     budget.Release(MemoryPoolKind::kColumnar, 1);
 
     EXPECT_EQ(budget.ColumnarUsed(), pinned);
-    EXPECT_EQ(cache.TotalCachedBytes(), pinned - baseline);
+    EXPECT_EQ(cache.TotalCachedBytes() - cache.IdlePoolBytes(),
+              pinned - baseline);
     cache.Reclaim(SIZE_MAX);
     EXPECT_EQ(budget.ColumnarUsed(), pinned);
     const int64_t in_val = 5;
@@ -13694,7 +13695,8 @@ TEST(JitTest, M10SlabMemoryManagerWxCoalesceExhaustionAndSmallPic) {
     EXPECT_EQ(s3.live_span_count, 3U);
     EXPECT_EQ(s3.free_span_count, 1U);
     EXPECT_EQ(budget.ColumnarUsed() - baseline_used, s3.committed_bytes);
-    EXPECT_EQ(cache.TotalCachedBytes(), s3.committed_bytes);
+    EXPECT_EQ(cache.TotalCachedBytes() - cache.IdlePoolBytes(),
+              s3.committed_bytes);
 
 #ifdef __linux__
     bool saw_rx = false, saw_wx = false, saw_non_none = false;
@@ -20302,7 +20304,10 @@ TEST(JitTest, MB15OrphanBytesAndIdlePoolBudgetAccounting) {
   const size_t mid_orphan = reg.OrphanBytes();
   reg.SubOrphanBytes(4096);
   size_t idle_after_compile = idle_before;
+  size_t total_after_compile = base_total;
   size_t freed = 0;
+  bool miss_add_ok = true;
+  bool mismatch_add_ok = true;
   if (JitInt64Kernels::Available()) {
     const LambScalar pred(
         {{kInput, 0, 0, {}, ValueType::kInt64},
@@ -20316,6 +20321,23 @@ TEST(JitTest, MB15OrphanBytesAndIdlePoolBudgetAccounting) {
       ASSERT_TRUE(k);
       ASSERT_TRUE(WarmStage(k, /*variant=*/0));
       idle_after_compile = reg.IdlePoolBytes();
+      total_after_compile = reg.TotalCachedBytes();
+    }
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory)
+    static auto& test_cache =
+        *new jit_detail::SingleflightJitCache<std::string,
+                                              std::shared_ptr<int>>(4, 1024);
+    {
+      auto v1 = std::make_shared<int>(1);
+      auto v2 = std::make_shared<int>(2);
+      bool hit = false;
+      (void)test_cache.GetOrCompile(
+          "k", [&] { return v1; },
+          [](const std::shared_ptr<int>&) { return 8U; }, &hit);
+      const size_t before_miss_total = reg.TotalCachedBytes();
+      miss_add_ok = test_cache.AddEntryBytes("missing", v1.get(), 128);
+      mismatch_add_ok = test_cache.AddEntryBytes("k", v2.get(), 128);
+      EXPECT_EQ(reg.TotalCachedBytes(), before_miss_total);
     }
     freed = reg.Reclaim(SIZE_MAX, Mode::kReleaseCode);
   }
@@ -20325,6 +20347,9 @@ TEST(JitTest, MB15OrphanBytesAndIdlePoolBudgetAccounting) {
   EXPECT_EQ(reg.OrphanBytes(), base_orphan);
   if (JitInt64Kernels::Available()) {
     EXPECT_GT(idle_after_compile, idle_before);
+    EXPECT_GE(total_after_compile, idle_after_compile);
+    EXPECT_FALSE(miss_add_ok);
+    EXPECT_FALSE(mismatch_add_ok);
     EXPECT_EQ(reg.IdlePoolBytes(), 0U);
     EXPECT_GT(freed, 0U);
     EXPECT_EQ(reg.TotalCachedBytes(), 0U);

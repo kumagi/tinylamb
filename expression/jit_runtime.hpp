@@ -141,7 +141,8 @@ class JitCacheRegistry {
   }
   [[nodiscard]] size_t TotalCachedBytes() const noexcept {
     return total_cached_bytes_.load(std::memory_order_relaxed) +
-           orphan_bytes_.load(std::memory_order_relaxed);
+           orphan_bytes_.load(std::memory_order_relaxed) +
+           idle_pool_bytes_.load(std::memory_order_relaxed);
   }
   [[nodiscard]] size_t EffectiveGlobalBudgetBytes() const noexcept {
     if (const size_t ov =

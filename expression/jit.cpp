@@ -1960,9 +1960,10 @@ SharedOrcJitEngine::SharedOrcJitEngine() {
     compiler_pool_->Release(JitCompileTier::kTierB, std::move(seed));
   }
   JitCacheRegistry::Global().RegisterCache(
-      [pool = compiler_pool_.get()](size_t,
-                                    JitCacheRegistry::Mode mode) -> size_t {
-        if (mode == JitCacheRegistry::Mode::kReleaseCode) pool->ClearIdle();
+      [pool = compiler_pool_.get()](size_t, JitCacheRegistry::Mode) -> size_t {
+        // Clear idle TM/Context estimates without counting them toward
+        // kColumnar/slab reclaim targets.
+        pool->ClearIdle();
         return 0;
       });
   slab_mm_ = raw_slab;
