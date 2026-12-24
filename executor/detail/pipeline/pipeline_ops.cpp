@@ -10045,6 +10045,11 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
                       has_numeric ? &decimals : nullptr)) {
     const JitCompileSink sink = ctx ? ctx->JitSink() : JitCompileSink{};
     const JitInt64Kernels* kernel = precompiled_kernel;
+    if (kernel != nullptr && threshold != SIZE_MAX) {
+      // Keep row-volume accounting live when a precompiled guarded kernel
+      // bypasses R4bGate::Resolve so fused filter-project sees warmup rows.
+      (void)R4bGate::ObserveRows(binding.rows, n, threshold);
+    }
     if (kernel == nullptr && !HasPackedDecimal(decimals)) {
       kernel = R4bGate::Resolve(
           binding.rows, binding, n, threshold,
