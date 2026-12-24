@@ -322,14 +322,15 @@ Status SaveTileSuffixToArena(const TileView& src, size_t from_row,
       }
       return TileView::GatherInto(
           src, std::span<const uint32_t>(stack_idx.data(), count), dst_arena,
-          dst_tile, {}, /*copy_strings=*/true);
+          dst_tile, {}, /*copy_strings=*/true, /*preserve_dict=*/true);
     }
     return RunAllocSafe(
         [&]() -> Status {
           std::vector<uint32_t> idx(count);
           std::iota(idx.begin(), idx.end(), static_cast<uint32_t>(from_row));
           return TileView::GatherInto(src, idx, dst_arena, dst_tile, {},
-                                      /*copy_strings=*/true);
+                                      /*copy_strings=*/true,
+                                      /*preserve_dict=*/true);
         },
         "direct probe fallback gather failed");
   }
@@ -545,8 +546,8 @@ struct JoinOutTile {
       TileView gathered;
       RETURN_IF_FAIL(TileView::GatherInto(
           src, logical_rows, arena, &gathered,
-          slots.has_value() ? *slots : std::span<const size_t>{},
-          copy_strings));
+          slots.has_value() ? *slots : std::span<const size_t>{}, copy_strings,
+          /*preserve_dict=*/true));
       direct = std::move(gathered);
       has_direct = true;
       return Status::kSuccess;
@@ -1752,7 +1753,7 @@ StatusOr<bool> ProjectRepeatedRows(const JoinCtx& jc, const TileView& probe,
   RETURN_IF_FAIL(TileView::GatherInto(
       probe, std::span<const uint32_t>(matches.data(), unique), out->arena,
       &gathered, std::span<const size_t>(layout.probe),
-      /*copy_strings=*/true));
+      /*copy_strings=*/true, /*preserve_dict=*/true));
   ASSIGN_OR_RETURN(
       uint32_t*, sel,
       out->arena.AllocTypedPadded<uint32_t>(matches.size(), false));
@@ -1794,7 +1795,8 @@ Status GatherTuplePairs(const JoinCtx& jc, const TileView& probe_tile,
     if (!layout->probe.empty()) {
       RETURN_IF_FAIL(TileView::GatherInto(
           probe_tile, psel, arena, &p_out,
-          std::span<const size_t>(layout->probe), copy_probe_strings));
+          std::span<const size_t>(layout->probe), copy_probe_strings,
+          /*preserve_dict=*/true));
     } else if (!jc.spec.build_left) {
       RETURN_IF_FAIL(
           GatherPositionsInto(probe_tile, psel, arena, &probe_only_pos));
@@ -1810,7 +1812,8 @@ Status GatherTuplePairs(const JoinCtx& jc, const TileView& probe_tile,
     RETURN_IF_FAIL(jc.build_tuples->GatherRowsToTile(
         bptrs_out, arena, &b_out, std::nullopt, /*copy_strings=*/false));
     RETURN_IF_FAIL(TileView::GatherInto(probe_tile, psel, arena, &p_out, {},
-                                        copy_probe_strings));
+                                        copy_probe_strings,
+                                        /*preserve_dict=*/true));
     cols.reserve(b_out.ColumnCount() + p_out.ColumnCount());
     for (const TileView* part : {jc.spec.build_left ? &b_out : &p_out,
                                  jc.spec.build_left ? &p_out : &b_out}) {
@@ -3173,7 +3176,8 @@ StatusOr<bool> TryEmitEmptyBuildProbeBatch(
     TileView gathered;
     RETURN_IF_FAIL(TileView::GatherInto(probe_tile, *psel, out->arena,
                                         &gathered, {},
-                                        /*copy_strings=*/true));
+                                        /*copy_strings=*/true,
+                                        /*preserve_dict=*/true));
     const RowPosition* pos = spec.build_left ? nullptr : gathered.Positions();
     std::vector<TileColumnView> cols;
     cols.reserve(expected_cols);
@@ -3495,9 +3499,10 @@ StatusOr<bool> TryProbeInt64Batch(
         marked.AddPin(pin);
       }
     } else {
-      RETURN_IF_FAIL(
-          TileView::GatherInto(probe_chunk, *psel, out->arena, &marked, {},
-                               /*copy_strings=*/!probe_in_out_arena));
+      RETURN_IF_FAIL(TileView::GatherInto(probe_chunk, *psel, out->arena,
+                                          &marked, {},
+                                          /*copy_strings=*/!probe_in_out_arena,
+                                          /*preserve_dict=*/true));
       const RowPosition* pos = marked.Positions();
       std::vector<TileColumnView> cols(marked.Columns().begin(),
                                        marked.Columns().end());
@@ -4346,7 +4351,8 @@ Status CopyTileSuffixPinned(const TileView& src, size_t from, TileView* out,
                         init_slab);
         TileView copy;
         RETURN_IF_FAIL(TileView::GatherInto(src, idx, owned, &copy, {},
-                                            /*copy_strings=*/true));
+                                            /*copy_strings=*/true,
+                                            /*preserve_dict=*/true));
         const size_t alloc_bytes = owned.CapacityBytes();
         ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
         if (pin) {
@@ -4576,7 +4582,8 @@ Status DrainUnmatchedBuildTile(const PipelineContext* ctx,
     const bool copy_strings = build_tile.Pins().empty();
     TileView build_out;
     RETURN_IF_FAIL(TileView::GatherInto(build_tile, batch_idx, out->arena,
-                                        &build_out, {}, copy_strings));
+                                        &build_out, {}, copy_strings,
+                                        /*preserve_dict=*/true));
     std::vector<TileColumnView> cols;
     cols.reserve(build_out.ColumnCount() + 1);
     for (size_t c = 0; c < build_out.ColumnCount(); ++c) {
@@ -4622,7 +4629,8 @@ Status DrainUnmatchedBuildTile(const PipelineContext* ctx,
   } else {
     TileView build_out;
     RETURN_IF_FAIL(TileView::GatherInto(build_tile, unmatched_idx, out->arena,
-                                        &build_out, {}, copy_strings));
+                                        &build_out, {}, copy_strings,
+                                        /*preserve_dict=*/true));
     TileView combined;
     RETURN_IF_FAIL(PadBuildTileWithNullProbe(
         spec, build_out, build_out.Positions(), out->arena, &combined));
@@ -7976,7 +7984,8 @@ Status OocHashBuildSink::ConsumeWorker(PipelineContext* ctx, WorkerState* w,
               TileView gathered;
               RETURN_IF_FAIL(TileView::GatherInto(
                   input, std::span<const uint32_t>(selected.data(), n), owned,
-                  &gathered, {}, /*copy_strings=*/true));
+                  &gathered, {}, /*copy_strings=*/true,
+                  /*preserve_dict=*/true));
               const size_t alloc_bytes = owned.CapacityBytes();
               ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
               if (pin) {
@@ -12344,8 +12353,9 @@ StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
     }
     if (probe_tile.HasSelection()) {
       TileView dense;
-      RETURN_IF_FAIL(
-          probe_tile.CompactInto(probe_arena_, &dense, /*copy_strings=*/false));
+      RETURN_IF_FAIL(probe_tile.CompactInto(probe_arena_, &dense,
+                                            /*copy_strings=*/false,
+                                            /*preserve_dict=*/true));
       probe_tile = std::move(dense);
     }
     if (probe_tile.ColumnCount() != state_->probe_width) {
@@ -12417,7 +12427,8 @@ StatusOr<bool> OocDhjLookupSource::NextTile(PipelineContext* ctx,
     }
     TileView gathered;
     RETURN_IF_FAIL(TileView::GatherInto(probe_tile, keep_sel_, arena, &gathered,
-                                        {}, /*copy_strings=*/true));
+                                        {}, /*copy_strings=*/true,
+                                        /*preserve_dict=*/true));
     const uint32_t out_n = static_cast<uint32_t>(keep_sel_.size());
     ASSIGN_OR_RETURN(
         TileColumnWriter, ref_writer,
@@ -12614,8 +12625,9 @@ StatusOr<bool> OocDhjExpandSource::NextTile(PipelineContext* ctx,
       if (up_tile_.Empty()) continue;
       if (up_tile_.HasSelection()) {
         TileView dense;
-        RETURN_IF_FAIL(
-            up_tile_.CompactInto(up_arena_, &dense, /*copy_strings=*/false));
+        RETURN_IF_FAIL(up_tile_.CompactInto(up_arena_, &dense,
+                                            /*copy_strings=*/false,
+                                            /*preserve_dict=*/true));
         up_tile_ = std::move(dense);
       }
       if (up_tile_.ColumnCount() != pw + 1 + lw) {
@@ -12755,12 +12767,14 @@ StatusOr<bool> OocDhjExpandSource::NextTile(PipelineContext* ctx,
     if (pw > 0) {
       RETURN_IF_FAIL(TileView::GatherInto(up_tile_, up_sel_, arena, &p_out,
                                           probe_slot_ids_,
-                                          /*copy_strings=*/true));
+                                          /*copy_strings=*/true,
+                                          /*preserve_dict=*/true));
     }
     if (lw > 0) {
       RETURN_IF_FAIL(TileView::GatherInto(up_tile_, up_sel_, arena, &l_out,
                                           lookup_slot_ids_,
-                                          /*copy_strings=*/true));
+                                          /*copy_strings=*/true,
+                                          /*preserve_dict=*/true));
     }
     if (bw > 0) {
       if (up_use_tuple_) {
@@ -12768,7 +12782,8 @@ StatusOr<bool> OocDhjExpandSource::NextTile(PipelineContext* ctx,
             build_ptrs_, arena, &b_out, {}, /*copy_strings=*/true));
       } else {
         RETURN_IF_FAIL(TileView::GatherInto(*jc.build_tile, build_sel_, arena,
-                                            &b_out, {}, /*copy_strings=*/true));
+                                            &b_out, {}, /*copy_strings=*/true,
+                                            /*preserve_dict=*/true));
       }
     }
     RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {

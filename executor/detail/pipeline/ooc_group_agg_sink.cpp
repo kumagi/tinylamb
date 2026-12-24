@@ -13788,7 +13788,8 @@ StatusOr<bool> OocGroupAggSink::TryConsumeWeightedTile(
   const bool has_null_sel = SelectionHasNullRow(raw_input);
   if (has_null_sel) {
     RETURN_IF_FAIL(raw_input.CompactInto(null_sel_arena, &compacted_input,
-                                         /*copy_strings=*/false));
+                                         /*copy_strings=*/false,
+                                         /*preserve_dict=*/true));
   }
   const TileView& input = has_null_sel ? compacted_input : raw_input;
   uint64_t logical = 0;
@@ -13866,7 +13867,8 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   const bool has_null_sel = SelectionHasNullRow(raw_input);
   if (has_null_sel) {
     RETURN_IF_FAIL(raw_input.CompactInto(null_sel_arena, &compacted_input,
-                                         /*copy_strings=*/false));
+                                         /*copy_strings=*/false,
+                                         /*preserve_dict=*/true));
   }
   const TileView& input = has_null_sel ? compacted_input : raw_input;
   const size_t active_rows = input.Size();
