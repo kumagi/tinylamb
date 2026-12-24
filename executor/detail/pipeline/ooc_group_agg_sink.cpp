@@ -12102,12 +12102,15 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
                                      : (compact_->Size() > SIZE_MAX / rec_bytes)
                                          ? SIZE_MAX
                                          : compact_->Size() * rec_bytes;
+          const bool single_logical =
+              ng == 0 && prep.sub_width == 1 &&
+              !compact_agg_views_[prep.sub_to_full[0]].is_physical_col;
           JitInt64Kernels::GroupedAggStageArgs args{};
           args.gids = ng == 0 ? nullptr : gids + range_begin;
           args.col_vals = prep.col_vals.data();
           args.col_nulls = prep.col_nulls.data();
           args.state_buf = state_ptr;
-          args.mapping = rows.indices;
+          args.mapping = single_logical ? nullptr : rows.indices;
           args.offset = range_begin;
           args.multiplicities = weights;
           args.encoding =
