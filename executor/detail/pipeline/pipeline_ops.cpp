@@ -1240,7 +1240,9 @@ bool TryFilterTypedTileSimple(
       } else if (p.plain_string_payload) {
         const bool ok_plain =
             !p.constant.IsCaseInsensitive() && IsPlainVarcharTileCol(col, n);
-        const bool ok_ci_ascii = IsDict8CiAsciiSliceTileCol(col, n);
+        const bool ok_ci_ascii =
+            CollationOf(p.constant) != Collation::kBinary &&
+            IsDict8CiAsciiSliceTileCol(col, n);
         if (p.constant.type != ValueType::kVarChar ||
             (!ok_plain && !ok_ci_ascii)) {
           return false;
