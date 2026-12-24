@@ -907,6 +907,23 @@ std::vector<OocSortKey> MakeIgnoreCollationSortKeys(size_t start_col,
   return keys;
 }
 
+constexpr bool CanUseTileSpill(size_t budget_bytes) noexcept {
+  // MakePartitionTileArena uses a >=256B slab billed to the query grant, and
+  // aligned tile headers/padding require multiple KiB to spill/split cleanly.
+  return budget_bytes == 0 || budget_bytes >= 4096;
+}
+
+size_t CompactPreAggCapBytes(size_t budget_bytes, bool spilled,
+                             bool has_shared_counter) noexcept {
+  if (has_shared_counter) {
+    return spilled ? std::max<size_t>(size_t{8} << 10, budget_bytes)
+                   : budget_bytes;
+  }
+  return spilled ? (budget_bytes > 0 ? std::max<size_t>(16384, budget_bytes / 4)
+                                     : (2ULL << 20))
+                 : budget_bytes;
+}
+
 bool WouldExceedGroupBudget(size_t group_count, size_t mem_bytes,
                             size_t budget_bytes, bool spilled,
                             bool has_shared_counter, size_t shared_mem_bytes,
@@ -921,7 +938,7 @@ bool WouldExceedGroupBudget(size_t group_count, size_t mem_bytes,
     }
     if (spilled) {
       return WillAddExceed(mem_bytes, extra_delta,
-                           std::max<size_t>(size_t{8} << 10, budget_bytes));
+                           CompactPreAggCapBytes(budget_bytes, true, true));
     }
     const size_t min_worker_flush =
         std::max<size_t>(size_t{4} << 10, budget_bytes / 2);
@@ -931,16 +948,8 @@ bool WouldExceedGroupBudget(size_t group_count, size_t mem_bytes,
     return WillAddExceed(shared_mem_bytes, extra_delta, parent_budget_bytes);
   }
   const size_t pre_agg_cap =
-      spilled ? (budget_bytes > 0 ? std::max<size_t>(16384, budget_bytes / 4)
-                                  : (2ULL << 20))
-              : budget_bytes;
+      CompactPreAggCapBytes(budget_bytes, spilled, false);
   return WillAddExceed(mem_bytes, extra_delta, pre_agg_cap);
-}
-
-constexpr bool CanUseTileSpill(size_t budget_bytes) noexcept {
-  // MakePartitionTileArena uses a >=256B slab billed to the query grant, and
-  // aligned tile headers/padding require multiple KiB to spill/split cleanly.
-  return budget_bytes == 0 || budget_bytes >= 4096;
 }
 
 StatusOr<Row> PackAggTableGroup(
@@ -1761,6 +1770,36 @@ StatusOr<Row> FinishGroup(PipelineGroupTable& table, size_t group,
   return Row(std::move(values));
 }
 
+}  // namespace
+
+struct CompactLeafMerger {
+  virtual ~CompactLeafMerger() = default;
+  virtual Status MergeTile(TileView&& tile,
+                           QueryMemoryGrant::LocalBatchCache* grant_cache,
+                           bool* fallback) = 0;
+  [[nodiscard]] virtual bool Empty() const noexcept = 0;
+  [[nodiscard]] virtual size_t Size() const noexcept = 0;
+  virtual Status CheckAllSumOverflows(PipelineContext* ctx) const = 0;
+  [[nodiscard]] virtual StatusOr<TileView> EmitChunk(PipelineContext* ctx,
+                                                     TileArena& arena,
+                                                     size_t base,
+                                                     size_t count) const = 0;
+  [[nodiscard]] virtual StatusOr<Row> BuildRow(size_t g) const = 0;
+  virtual void Reset() noexcept = 0;
+};
+
+struct CompactLeafAccess {
+  static std::unique_ptr<CompactLeafMerger> TryMake(
+      size_t ng, const Schema& output_schema,
+      const std::vector<const AggregateExpression*>& physical_aggs,
+      const std::vector<const AggregateExpression*>& outputs,
+      const std::shared_ptr<const StateBindings>& layout, size_t budget_bytes,
+      bool partial_mode, bool compact_only, bool has_collection_agg,
+      bool has_distinct_state_agg);
+};
+
+namespace {
+
 // Streams finished aggregate rows lazily from PartitionLeafSet one leaf at a
 // time so working memory stays <= B_op throughout Finalize -> NextBatch.
 class
@@ -1798,6 +1837,7 @@ class
         output_limit_(output_limit),
         topk_hint_(std::move(topk_hint)),
         partial_mode_(partial_mode),
+        compact_only_(compact_only),
         layout_(std::move(layout)),
         has_collection_agg_(has_collection_agg),
         single_distinct_child_slot_(single_distinct_child_slot),
@@ -1904,6 +1944,81 @@ class
         }
         continue;
       }
+      if (active_compact_ != nullptr) {
+        const size_t total_groups = active_compact_->Size();
+        const size_t out_agg_count =
+            outputs_.empty() ? aggregates_.size() : outputs_.size();
+        const bool direct_chunks =
+            !having_predicate_ && !use_leaf_topk_ &&
+            !output_limit_.has_value() &&
+            group_keys_.size() + out_agg_count == output_schema_.ColumnCount();
+        if (direct_chunks && active_compact_cursor_ < total_groups) {
+          const size_t take = std::min<size_t>(
+              {static_cast<size_t>(max_cap), kDefaultVectorSize,
+               total_groups - active_compact_cursor_});
+          const auto mark = arena.Mark();
+          auto chunk_or = active_compact_->EmitChunk(
+              ctx, arena, active_compact_cursor_, take);
+          if (!chunk_or.HasValue()) {
+            arena.Rewind(mark);
+            return chunk_or.GetStatus();
+          }
+          TileView chunk = chunk_or.MoveValue();
+          const size_t emitted = chunk.Size();
+          if (emitted == 0) {
+            return StatusError(SC::kCorrupt,
+                               "compact leaf emitted empty chunk");
+          }
+          active_compact_cursor_ += emitted;
+          emitted_groups_ += emitted;
+          if (output_groups_ != nullptr) {
+            output_groups_->store(emitted_groups_, std::memory_order_relaxed);
+          }
+          if (active_compact_cursor_ >= total_groups) {
+            active_compact_.reset();
+            leaf_state_.PublishSpill();
+            active_compact_cursor_ = 0;
+            active_compact_overflow_checked_ = false;
+            if (leaf_grant_cache_.has_value()) {
+              leaf_grant_cache_->ReleaseAll();
+            }
+          }
+          *out = std::move(chunk);
+          return true;
+        }
+        const size_t remaining_limit = RemainingLimit();
+        if (output_limit_.has_value() && !active_compact_overflow_checked_ &&
+            remaining_limit < total_groups - active_compact_cursor_) {
+          RETURN_IF_FAIL(active_compact_->CheckAllSumOverflows(ctx));
+          active_compact_overflow_checked_ = true;
+        }
+        const auto cap =
+            static_cast<uint32_t>(std::min<size_t>(max_cap, remaining_limit));
+        size_t emit_iter = 0;
+        while (active_compact_cursor_ < total_groups &&
+               pending_out_.Size() < cap && !LimitReached()) {
+          if ((emit_iter++ & 4095U) == 0) {
+            RETURN_IF_FAIL(CheckOocCancel(ctx));
+          }
+          ASSIGN_OR_RETURN(Row, finished,
+                           active_compact_->BuildRow(active_compact_cursor_++));
+          RETURN_IF_FAIL(TryEmitGroupRow(std::move(finished)).GetStatus());
+        }
+        if (active_compact_cursor_ >= total_groups || LimitReached()) {
+          active_compact_.reset();
+          leaf_state_.PublishSpill();
+          active_compact_cursor_ = 0;
+          active_compact_overflow_checked_ = false;
+          if (leaf_grant_cache_.has_value()) {
+            leaf_grant_cache_->ReleaseAll();
+          }
+        }
+        if (!pending_out_.Empty()) {
+          return flush_pending();
+        }
+        continue;
+      }
+
       if (active_table_ != nullptr) {
         const size_t remaining_limit = RemainingLimit();
         const auto cap =
@@ -2006,6 +2121,64 @@ class
       }
 
       EnsureConsumerGuard();
+      bool all_columnar = true;
+      for (size_t li = current_leaf; li < group_end; ++li) {
+        if (!leaves_.leaves[li].columnar) {
+          all_columnar = false;
+          break;
+        }
+      }
+      if (all_columnar) {
+        std::unique_ptr<CompactLeafMerger> merger = CompactLeafAccess::TryMake(
+            group_keys_.size(), output_schema_, aggregates_, outputs_, layout_,
+            op_budget, partial_mode_, compact_only_, has_collection_agg_,
+            has_distinct_state_agg_);
+        if (merger != nullptr) {
+          ooc::PartitionState::Reload reload(leaf_state_, [&]() noexcept {
+            merger.reset();
+            if (leaf_grant_cache_) leaf_grant_cache_->ReleaseAll();
+          });
+          bool fallback_to_skew = false;
+          Status read_st = Status::kSuccess;
+          for (size_t li = current_leaf;
+               li < group_end && read_st.ok() && !fallback_to_skew; ++li) {
+            const PartitionLeaf& leaf = leaves_.leaves[li];
+            read_st = RecursivePartitioner::ReadLeafTiles(
+                store_, leaf,
+                [&](TileView&& tile) -> Status {
+                  if (fallback_to_skew) return Status::kSuccess;
+                  RETURN_IF_FAIL(CheckOocCancel(ctx));
+                  return merger->MergeTile(std::move(tile),
+                                           leaf_grant_cache_.has_value()
+                                               ? &*leaf_grant_cache_
+                                               : nullptr,
+                                           &fallback_to_skew);
+                },
+                SpillStore::kBlockSize, grant_);
+          }
+          if (fallback_to_skew) {
+            reload.Rollback();
+            if (group_end - current_leaf == 1) {
+              RETURN_IF_FAIL(StartSkewLeaf(ctx, current_leaf));
+            } else {
+              RETURN_IF_FAIL(StartSkewLeafRange(ctx, current_leaf, group_end));
+            }
+            leaf_idx_ = group_end;
+            continue;
+          }
+          RETURN_IF_FAIL(read_st);
+          for (size_t li = current_leaf; li < group_end; ++li) {
+            leaves_.DropLeaf(li);
+          }
+          leaf_idx_ = group_end;
+          if (merger->Empty()) continue;
+          active_compact_ = std::move(merger);
+          reload.Commit();
+          active_compact_cursor_ = 0;
+          active_compact_overflow_checked_ = false;
+          continue;
+        }
+      }
       // Partition fits cleanly in memory: hash-aggregate/merge this single
       // leaf (or shared-radix bucket run). If concurrent pressure exhausts
       // grant mid-leaf, fall back to external sorted aggregation without
@@ -2282,6 +2455,9 @@ class
         (leaf_idx_ >= leaves_.leaves.size() || LimitReached())) {
       output_groups_->store(emitted_groups_, std::memory_order_relaxed);
     }
+    active_compact_.reset();
+    active_compact_cursor_ = 0;
+    active_compact_overflow_checked_ = false;
     active_table_.reset();
     active_table_cursor_ = 0;
     multi_distinct_ready_row_.reset();
@@ -3235,6 +3411,10 @@ class
   // every spilled partial-state merge below.
   std::vector<AggAcc::Shape> shapes_;
   bool partial_mode_{false};
+  bool compact_only_{false};
+  std::unique_ptr<CompactLeafMerger> active_compact_;
+  size_t active_compact_cursor_{0};
+  bool active_compact_overflow_checked_{false};
   std::shared_ptr<const StateBindings> layout_;
   bool has_collection_agg_{false};
   std::optional<slot_t> single_distinct_child_slot_;
@@ -6912,7 +7092,8 @@ struct OocGroupAggSink::CompactState {
                           const std::vector<const AggregateExpression*>& aggs,
                           const Schema& output_schema,
                           std::span<const uint32_t> gids,
-                          std::vector<TileView>* out_chunks) const {
+                          std::vector<TileView>* out_chunks,
+                          TileArena* ext_arena = nullptr) const {
     if (gids.empty()) {
       return Status::kSuccess;
     }
@@ -6948,9 +7129,14 @@ struct OocGroupAggSink::CompactState {
       }
       const size_t init_slab = std::clamp<size_t>(
           est_bytes, kTileAlignBytes, TileArena::kMaxGrowthSlabBytes);
-      // Caller owns the grant reservation (transferred to TileVectorSource).
-      TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted,
-                      init_slab);
+      // Caller owns the grant reservation (transferred to TileVectorSource)
+      // unless an explicit caller-owned arena is supplied for direct emission.
+      std::optional<TileArena> local_arena;
+      if (ext_arena == nullptr) {
+        local_arena.emplace(nullptr, TileArenaBilling::kExternallyAccounted,
+                            init_slab);
+      }
+      TileArena& arena = ext_arena != nullptr ? *ext_arena : *local_arena;
       std::vector<TileColumnView> cols;
       cols.reserve(ncols);
 
@@ -7262,9 +7448,11 @@ struct OocGroupAggSink::CompactState {
       }
       TileView tile;
       tile.SetColumns(count, std::move(cols));
-      ASSIGN_OR_RETURN(BufferPin, pin, arena.FreezeToPin());
-      if (pin) {
-        tile.AddPin(std::move(pin));
+      if (ext_arena == nullptr) {
+        ASSIGN_OR_RETURN(BufferPin, pin, arena.FreezeToPin());
+        if (pin) {
+          tile.AddPin(std::move(pin));
+        }
       }
       out_chunks->push_back(std::move(tile));
     }
@@ -7642,6 +7830,455 @@ struct OocGroupAggSink::CompactState {
   bool dict2_valid{false};
   std::vector<uint32_t> dict2_pair_to_gid;
 };
+
+namespace {
+
+bool CanMergeCompactPartialAggs(
+    const std::vector<const AggregateExpression*>& aggs) noexcept {
+  for (const AggregateExpression* agg : aggs) {
+    if (agg == nullptr) continue;
+    const AT at = agg->GetType();
+    if (at != AT::kCount && at != AT::kSum && at != AT::kAvg &&
+        at != AT::kMin && at != AT::kMax) {
+      return false;
+    }
+    if (!LambAggregateTraits::Simple(*agg) || agg->SecondaryArg() != nullptr ||
+        !agg->TrailingArgs().empty() || agg->HavingCondition() != nullptr) {
+      return false;
+    }
+  }
+  return true;
+}
+
+template <typename T>
+bool ReadPodLE(std::string_view* src, T* out) noexcept {
+  if (src->size() < sizeof(T)) return false;
+  std::memcpy(out, src->data(), sizeof(T));
+  src->remove_prefix(sizeof(T));
+  return true;
+}
+
+}  // namespace
+
+class CompactLeafMergerImpl final : public CompactLeafMerger {
+ public:
+  using CS = OocGroupAggSink::CompactState;
+
+  CompactLeafMergerImpl(size_t ng, const Schema& output_schema,
+                        const std::vector<const AggregateExpression*>& out_aggs,
+                        const std::vector<const AggregateExpression*>& phys,
+                        StateBindings bindings, AggStateLayout state_layout,
+                        size_t budget_bytes)
+      : bindings_(std::move(bindings)),
+        state_(ng, bindings_, state_layout),
+        tmp_state_(ng, bindings_, std::move(state_layout)),
+        out_aggs_(out_aggs),
+        phys_aggs_(phys),
+        output_schema_(output_schema),
+        budget_bytes_(budget_bytes) {
+    tmp_state_.state_words.assign(
+        tmp_state_.state_layout.record_bytes / sizeof(uint64_t), 0);
+    for (size_t a = 0; a < out_aggs_.size(); ++a) {
+      const size_t col = ng + a;
+      if (col < output_schema_.ColumnCount()) {
+        state_.agg_expected_types[a] = output_schema_.GetColumn(col).Type();
+      }
+    }
+  }
+
+  Status MergeTile(TileView&& tile,
+                   QueryMemoryGrant::LocalBatchCache* grant_cache,
+                   bool* fallback) override {
+    const size_t ng = state_.ng;
+    const size_t nphys = phys_aggs_.size();
+    if (!tile.Valid() || tile.ColumnCount() != ng + nphys ||
+        tile.HasSelection()) {
+      *fallback = true;
+      return Status::kSuccess;
+    }
+    const uint32_t n = tile.Size();
+    if (n == 0) return Status::kSuccess;
+    for (size_t k = 0; k < ng; ++k) {
+      const TileColumnView& col = tile.Col(k);
+      const bool all_null =
+          (col.encoding == TileEncoding::kConst && tile.IsNull(k, 0)) ||
+          col.null_count == n;
+      if (all_null) continue;
+      if (col.encoding != TileEncoding::kFlat || col.is_heterogeneous) {
+        *fallback = true;
+        return Status::kSuccess;
+      }
+      const VT vt = col.logical_type;
+      const bool valid_varchar =
+          vt == VT::kVarChar && col.phys_type.kind == PhysTypeKind::kSlice16 &&
+          !col.is_json && col.collation == Collation::kNone &&
+          !col.has_mixed_collation;
+      const bool valid_double =
+          vt == VT::kDouble && col.phys_type.kind == PhysTypeKind::kF64;
+      const bool valid_int = IsIntLikeType(vt) && !col.IsUnsigned() &&
+                             col.phys_type.kind == PhysTypeKind::kI64;
+      if (!valid_varchar && !valid_double && !valid_int) {
+        *fallback = true;
+        return Status::kSuccess;
+      }
+      if (state_.key_types[k] == VT::kNull) {
+        state_.key_types[k] = vt;
+        if (vt == VT::kVarChar) state_.has_varchar_key = true;
+      } else if (state_.key_types[k] != vt) {
+        *fallback = true;
+        return Status::kSuccess;
+      }
+    }
+    for (size_t i = 0; i < nphys; ++i) {
+      if (phys_aggs_[i] == nullptr) continue;
+      const TileColumnView& bc = tile.Col(ng + i);
+      if (bc.encoding != TileEncoding::kFlat || bc.is_heterogeneous ||
+          bc.logical_type != VT::kVarChar ||
+          bc.phys_type.kind != PhysTypeKind::kSlice16 || bc.null_count > 0) {
+        *fallback = true;
+        return Status::kSuccess;
+      }
+    }
+
+    const size_t group_cost = state_.GroupCostBytes();
+    std::array<int64_t, CS::kMaxCompactKeys> kvals{};
+    std::array<std::string_view, CS::kMaxCompactKeys> kstrs{};
+    for (uint32_t r = 0; r < n; ++r) {
+      if ((r & 4095U) == 0) RETURN_IF_FAIL(CheckOocCancel(nullptr));
+      uint16_t null_mask = 0;
+      size_t extra_str_bytes = 0;
+      for (size_t k = 0; k < ng; ++k) {
+        const TileColumnView& col = tile.Col(k);
+        if (tile.IsNull(k, r)) {
+          null_mask |= static_cast<uint16_t>(1U << k);
+          kvals[k] = 0;
+          kstrs[k] = {};
+          continue;
+        }
+        const VT vt = state_.key_types[k];
+        if (vt == VT::kVarChar) {
+          const auto* slices = static_cast<const StringSlice*>(col.data);
+          const std::string_view sv = slices[r].View();
+          if (sv.size() > CS::kMaxArenaStrLen) {
+            *fallback = true;
+            return Status::kSuccess;
+          }
+          if (sv.size() <= CS::kMaxInlineStrLen) {
+            kvals[k] = CS::PackInlineString(sv);
+            kstrs[k] = {};
+          } else {
+            kvals[k] = 0;
+            kstrs[k] = sv;
+            extra_str_bytes = SaturatingAddBytes(extra_str_bytes, sv.size());
+          }
+        } else if (vt == VT::kDouble) {
+          const auto* f64 = static_cast<const double*>(col.data);
+          kvals[k] = CS::CanonicalDoubleKeyBits(f64[r]);
+          kstrs[k] = {};
+        } else {
+          const auto* i64 = static_cast<const int64_t*>(col.data);
+          kvals[k] = i64[r];
+          kstrs[k] = {};
+        }
+      }
+      const std::string_view* strs_ptr =
+          state_.has_varchar_key ? kstrs.data() : nullptr;
+      const uint64_t hash =
+          state_.has_varchar_key
+              ? CS::MixKeyWithStrings(kvals.data(), kstrs.data(), null_mask, ng,
+                                      state_.key_types.data())
+              : CS::MixKey(kvals.data(), null_mask, ng);
+      const auto loc = state_.Locate(kvals.data(), null_mask, hash, strs_ptr);
+      uint32_t gid = loc.gid;
+      if (gid == CS::kEmptyBucket) {
+        const size_t delta =
+            SaturatingAddBytes(SaturatingAddBytes(group_cost, extra_str_bytes),
+                               state_.NextRehashDeltaBytes());
+        if (!PipelineGroupTable::FitsGroupIds(state_.Size(), 1) ||
+            (budget_bytes_ > 0 &&
+             WillAddExceed(mem_bytes_, delta, budget_bytes_)) ||
+            (grant_cache != nullptr && !grant_cache->Reserve(delta))) {
+          *fallback = true;
+          return Status::kSuccess;
+        }
+        const Status ins_st = RunAllocSafeWithRollback(
+            [&]() -> Status {
+              gid = state_.InsertMissing(loc.bucket, kvals.data(), null_mask,
+                                         hash, strs_ptr);
+              return Status::kSuccess;
+            },
+            [&]() noexcept {
+              if (grant_cache != nullptr) grant_cache->Release(delta);
+            });
+        RETURN_IF_FAIL(ins_st);
+        mem_bytes_ = SaturatingAddBytes(mem_bytes_, delta);
+      }
+
+      uint8_t* dst_rec = state_.GroupPtr(gid);
+      for (size_t i = 0; i < nphys; ++i) {
+        const AggregateExpression* agg = phys_aggs_[i];
+        if (agg == nullptr) continue;
+        const auto* slices =
+            static_cast<const StringSlice*>(tile.Col(ng + i).data);
+        std::string_view sv = slices[r].View();
+        RETURN_IF_FAIL(
+            MergePartialBlob(agg, dst_rec, state_.state_layout.fields[i], &sv));
+        if (!sv.empty()) {
+          return StatusError(SC::kCorrupt,
+                             "trailing bytes in compact partial blob");
+        }
+      }
+    }
+    return Status::kSuccess;
+  }
+
+  [[nodiscard]] bool Empty() const noexcept override { return state_.Empty(); }
+  [[nodiscard]] size_t Size() const noexcept override { return state_.Size(); }
+
+  Status CheckAllSumOverflows(PipelineContext* ctx) const override {
+    return state_.CheckAllGroupSumOverflows(ctx, out_aggs_);
+  }
+
+  [[nodiscard]] StatusOr<TileView> EmitChunk(PipelineContext* ctx,
+                                             TileArena& arena, size_t base,
+                                             size_t count) const override {
+    std::array<uint32_t, kDefaultVectorSize> gids{};
+    const size_t n = std::min(count, gids.size());
+    for (size_t i = 0; i < n; ++i) {
+      gids[i] = static_cast<uint32_t>(base + i);
+    }
+    std::vector<TileView> chunks;
+    RETURN_IF_FAIL(state_.EmitChunkForGids(
+        ctx, out_aggs_, output_schema_,
+        std::span<const uint32_t>(gids.data(), n), &chunks, &arena));
+    if (chunks.empty()) {
+      return StatusError(SC::kCorrupt, "compact leaf emitted empty chunk");
+    }
+    return std::move(chunks[0]);
+  }
+
+  [[nodiscard]] StatusOr<Row> BuildRow(size_t g) const override {
+    return state_.BuildFinishedRow(g, out_aggs_);
+  }
+
+  void Reset() noexcept override {
+    state_.Reset();
+    mem_bytes_ = 0;
+  }
+
+ private:
+  Status MergePartialBlob(const AggregateExpression* agg, uint8_t* dst_rec,
+                          const AggFieldLayout& f, std::string_view* sv) {
+    const AT at = agg->GetType();
+    if (at == AT::kCount) {
+      int64_t rhs_cnt = 0;
+      if (!ReadPodLE(sv, &rhs_cnt) || rhs_cnt < 0) return Status::kCorrupt;
+      AggStateLayout::StoreI64(
+          dst_rec, f.count_offset,
+          AggStateLayout::LoadI64(dst_rec, f.count_offset) + rhs_cnt);
+      return Status::kSuccess;
+    }
+    uint8_t* tmp_rec = tmp_state_.GroupPtr(0);
+    std::memset(tmp_rec, 0, tmp_state_.state_layout.record_bytes);
+    tmp_state_.sums.clear();
+    tmp_state_.wide_numerics.clear();
+    if (at == AT::kSum || at == AT::kAvg) {
+      int64_t rhs_cnt = 0;
+      platform::Int128 int_total = 0;
+      uint8_t flags = 0;
+      if (!ReadPodLE(sv, &rhs_cnt) || !ReadPodLE(sv, &int_total) ||
+          !ReadPodLE(sv, &flags) || rhs_cnt < 0 || flags >= 64U) {
+        return Status::kCorrupt;
+      }
+      const bool is_uint64 = (flags & 1U) != 0U;
+      const bool is_double = (flags & 2U) != 0U;
+      const bool is_numeric = (flags & 8U) != 0U;
+      const bool has_exact = (flags & 16U) != 0U;
+      const bool is_wide = (flags & 32U) != 0U;
+      if (is_wide && (!is_numeric || is_double)) return Status::kCorrupt;
+      std::optional<ExactF64Sum> exact_val;
+      if (has_exact) {
+        try {
+          exact_val.emplace();
+          if (!exact_val->Read(sv)) return Status::kCorrupt;
+        } catch (const std::bad_alloc&) {
+          return Status::kMemoryLimitExceeded;
+        }
+      }
+      const platform::Int128 max_u =
+          agg->GetPartialMode() != PartialAggMode::kNone
+              ? platform::Int128{UINT64_MAX} * rhs_cnt
+              : platform::Int128{UINT64_MAX};
+      if (is_uint64 ? (int_total < 0 || int_total > max_u)
+                    : (int_total < platform::Int128{INT64_MIN} * rhs_cnt ||
+                       int_total > platform::Int128{INT64_MAX} * rhs_cnt)) {
+        return Status::kCorrupt;
+      }
+      if (is_wide) {
+        relational_detail::WideNumericSum w;
+        uint8_t neg_byte = 0;
+        if (!ReadPodLE(sv, &w.limbs[0]) || !ReadPodLE(sv, &w.limbs[1]) ||
+            !ReadPodLE(sv, &w.limbs[2]) || !ReadPodLE(sv, &w.limbs[3]) ||
+            !ReadPodLE(sv, &w.limbs[4]) || !ReadPodLE(sv, &w.limbs[5]) ||
+            !ReadPodLE(sv, &w.scale) || !ReadPodLE(sv, &neg_byte) ||
+            neg_byte > 1U || w.scale > Numeric128::kMaxScale) {
+          return Status::kCorrupt;
+        }
+        w.neg = (neg_byte != 0U);
+        if (rhs_cnt > 0) {
+          relational_detail::WideNumericSum* slot = nullptr;
+          RETURN_IF_FAIL(RunAllocSafe(
+              [&]() -> Status {
+                slot = &tmp_state_.wide_numerics.emplace_back(w);
+                return Status::kSuccess;
+              },
+              "compact leaf wide numeric sum out of memory",
+              SC::kMemoryLimitExceeded));
+          CS::StoreWideNumeric(tmp_rec, f, slot);
+          tmp_state_.SetKind(tmp_rec, f, CS::kKindWideNumeric);
+        }
+      } else if (is_numeric) {
+        int64_t hi = 0;
+        uint64_t lo = 0;
+        uint8_t scale = 0;
+        if (!ReadPodLE(sv, &hi) || !ReadPodLE(sv, &lo) ||
+            !ReadPodLE(sv, &scale) || scale > Numeric128::kMaxScale) {
+          return Status::kCorrupt;
+        }
+        if (rhs_cnt > 0) {
+          CS::StoreNumericRaw(tmp_rec, f, Numeric128::FromRaw(hi, lo, scale));
+          tmp_state_.SetKind(tmp_rec, f, CS::kKindDec128);
+        }
+      } else if (rhs_cnt > 0) {
+        if (is_double) {
+          if (has_exact) {
+            ExactF64Sum* slot = nullptr;
+            RETURN_IF_FAIL(RunAllocSafe(
+                [&]() -> Status {
+                  slot = &tmp_state_.sums.emplace_back(std::move(*exact_val));
+                  return Status::kSuccess;
+                },
+                "compact leaf exact double sum out of memory",
+                SC::kMemoryLimitExceeded));
+            CS::StoreExact(tmp_rec, f, slot);
+            tmp_state_.SetKind(tmp_rec, f, CS::kKindExact);
+          } else {
+            CS::StoreDouble(tmp_rec, f, 0.0);
+            tmp_state_.SetKind(tmp_rec, f, CS::kKindDouble);
+          }
+        } else {
+          AggStateLayout::StoreInt128(tmp_rec, f, int_total);
+          tmp_state_.SetKind(tmp_rec, f,
+                             is_uint64 ? CS::kKindUInt64 : CS::kKindInt64);
+        }
+      }
+      if (f.has_count) {
+        AggStateLayout::StoreI64(tmp_rec, f.count_offset, rhs_cnt);
+      }
+      return state_.MergeSlot(agg, dst_rec, f, tmp_state_, tmp_rec, f);
+    }
+    int64_t rhs_cnt = 0;
+    uint8_t nan_flag = 0;
+    if (!ReadPodLE(sv, &rhs_cnt) || !ReadPodLE(sv, &nan_flag) || rhs_cnt < 0 ||
+        nan_flag > 1U) {
+      return Status::kCorrupt;
+    }
+    ASSIGN_OR_RETURN(Value, ext, DecodeSpillValue(sv));
+    if (nan_flag != 0U) {
+      tmp_state_.SetKind(tmp_rec, f, CS::kKindNan);
+    } else if (rhs_cnt > 0 && !ext.IsNull()) {
+      switch (ext.type) {
+        case VT::kNumeric:
+          CS::StoreNumericRaw(tmp_rec, f, ext.value.numeric_value);
+          tmp_state_.SetKind(tmp_rec, f, CS::kKindDec128);
+          break;
+        case VT::kInt64:
+          AggStateLayout::StoreI64(tmp_rec, f.value_offset,
+                                   ext.value.int_value);
+          tmp_state_.SetKind(
+              tmp_rec, f, ext.IsUnsigned() ? CS::kKindUInt64 : CS::kKindInt64);
+          break;
+        case VT::kDate:
+          AggStateLayout::StoreI64(tmp_rec, f.value_offset,
+                                   ext.value.int_value);
+          tmp_state_.SetKind(tmp_rec, f, CS::kKindDate);
+          break;
+        case VT::kTime:
+          AggStateLayout::StoreI64(tmp_rec, f.value_offset,
+                                   ext.value.int_value);
+          tmp_state_.SetKind(tmp_rec, f, CS::kKindTime);
+          break;
+        case VT::kDouble:
+          CS::StoreDouble(tmp_rec, f, ext.value.double_value);
+          tmp_state_.SetKind(tmp_rec, f, CS::kKindDouble);
+          break;
+        default:
+          return Status::kCorrupt;
+      }
+    }
+    if (f.has_count) {
+      AggStateLayout::StoreI64(tmp_rec, f.count_offset, rhs_cnt);
+    }
+    return state_.MergeSlot(agg, dst_rec, f, tmp_state_, tmp_rec, f);
+  }
+
+  StateBindings bindings_;
+  CS state_;
+  CS tmp_state_;
+  std::vector<const AggregateExpression*> out_aggs_;
+  std::vector<const AggregateExpression*> phys_aggs_;
+  Schema output_schema_;
+  size_t budget_bytes_{0};
+  size_t mem_bytes_{0};
+};
+
+std::unique_ptr<CompactLeafMerger> CompactLeafAccess::TryMake(
+    size_t ng, const Schema& output_schema,
+    const std::vector<const AggregateExpression*>& physical_aggs,
+    const std::vector<const AggregateExpression*>& outputs,
+    const std::shared_ptr<const StateBindings>& layout, size_t budget_bytes,
+    bool partial_mode, bool compact_only, bool has_collection_agg,
+    bool has_distinct_state_agg) {
+  using CS = OocGroupAggSink::CompactState;
+  if (!partial_mode || !compact_only || has_collection_agg ||
+      has_distinct_state_agg || ng == 0 || ng > CS::kMaxCompactKeys) {
+    return nullptr;
+  }
+  const std::vector<const AggregateExpression*>& out_aggs =
+      outputs.empty() ? physical_aggs : outputs;
+  if (!CanMergeCompactPartialAggs(physical_aggs) ||
+      !CanMergeCompactPartialAggs(out_aggs)) {
+    return nullptr;
+  }
+  StateBindings bindings;
+  if (outputs.empty()) {
+    bindings.states.resize(physical_aggs.size());
+    bindings.updates.resize(physical_aggs.size());
+    for (size_t i = 0; i < physical_aggs.size(); ++i) {
+      bindings.states[i] = i;
+      bindings.updates[i] = i;
+    }
+  } else {
+    if (layout == nullptr || layout->updates.size() != physical_aggs.size() ||
+        layout->states.size() != outputs.size()) {
+      return nullptr;
+    }
+    bindings = *layout;
+  }
+  std::vector<JitGroupAggSpec> specs(physical_aggs.size());
+  for (size_t i = 0; i < physical_aggs.size(); ++i) {
+    specs[i].polymorphic = true;
+    if (physical_aggs[i] != nullptr) {
+      const AT at = physical_aggs[i]->GetType();
+      specs[i].needs_count = true;
+      specs[i].needs_scale = (at == AT::kSum || at == AT::kAvg ||
+                              at == AT::kMin || at == AT::kMax);
+    }
+  }
+  return std::make_unique<CompactLeafMergerImpl>(
+      ng, output_schema, out_aggs, physical_aggs, std::move(bindings),
+      AggStateLayout::Build(specs), budget_bytes);
+}
 
 // --- OocGroupAggSink ---
 
@@ -12889,12 +13526,26 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       multiplicities.empty() && !compact_->Empty() &&
       tile_probed >= CompactState::kPreAggBypassMinProbeRows &&
       tile_misses * 8 > tile_probed * 7) {
-    const size_t min_retained =
-        budget_bytes_ > 0
-            ? std::max<size_t>(
-                  1, (budget_bytes_ / std::max<size_t>(1, group_cost)) / 2)
-            : CompactState::kPreAggBypassMinProbeRows;
-    if (compact_->Size() >= min_retained) {
+    size_t grant_cap = budget_bytes_;
+    if (ctx != nullptr && !ctx->grant.Unlimited()) {
+      if (ctx->grant.OperatorBudgetBytes() > 0) {
+        grant_cap = grant_cap > 0
+                        ? std::min(grant_cap, ctx->grant.OperatorBudgetBytes())
+                        : ctx->grant.OperatorBudgetBytes();
+      }
+      if (ctx->grant.GrantedBytes() > 0) {
+        grant_cap = grant_cap > 0
+                        ? std::min(grant_cap, ctx->grant.GrantedBytes())
+                        : ctx->grant.GrantedBytes();
+      }
+    }
+    const size_t pre_agg_cap =
+        CompactPreAggCapBytes(grant_cap, /*spilled=*/true, partition_.Shared());
+    const bool retained_enough =
+        pre_agg_cap > 0
+            ? (mem_bytes_ >= pre_agg_cap / 2)
+            : (compact_->Size() >= CompactState::kPreAggBypassMinProbeRows);
+    if (retained_enough) {
       compact_->preagg_bypass_tiles_left =
           CompactState::kPreAggBypassSampleInterval;
     }

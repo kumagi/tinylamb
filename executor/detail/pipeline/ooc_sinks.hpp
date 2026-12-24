@@ -596,6 +596,8 @@ class OocGroupAggSink final : public PipelineSink {
   std::optional<HighRows> row_operand_;
   std::optional<HighMultiplicity> weight_operand_;
   struct CompactState;
+  friend class CompactLeafMergerImpl;
+  friend struct CompactLeafAccess;
   [[nodiscard]] StatusOr<std::shared_ptr<PipelineSource>>
   FinalizeBufferedOutput(
       PipelineContext* ctx, size_t live_table_bytes, size_t total_groups,

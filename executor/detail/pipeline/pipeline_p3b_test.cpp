@@ -1940,8 +1940,10 @@ TEST(PipelineP3bTest, GroupAggSpillScatterBoundsAndReleasesVariableKeys) {
                             sink.Finalize(&ctx));
       ctx.grant.ReleaseConsumed(held);
 
-      EXPECT_EQ(metrics.Snapshot().op_peak_bytes >= budget / 4,
-                mode == Mode::kBuffered);
+      // MA-7 unions spilled worker leaves by shared root_bucket without
+      // allocating the legacy ShardBatch scatter buffer, keeping Finalize
+      // peak below budget / 4 in all modes (including kBuffered).
+      EXPECT_LT(metrics.Snapshot().op_peak_bytes, budget / 4);
       EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
       EXPECT_GT(ctx.spill_store.Stats().live_segments, 0U);
       ASSERT_EQ(source->Open(&ctx), Status::kSuccess);
@@ -4740,6 +4742,449 @@ TEST(PipelineP3bTest, DictAsciiOnlyCiScanFilterAndFallbackParity) {
   EXPECT_EQ(n_utf8_ci, 32U);
   EXPECT_EQ(n_bin_plain, 16U);
   EXPECT_EQ(n_bin, 16U);
+}
+
+TEST(PipelineP3bTest, HighCardAggColumnarSpillUnionAndCompactLeafMerge) {
+  const Schema in_schema(
+      "in", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kVarChar),
+             Column("v", ValueType::kInt64), Column("d", ValueType::kDouble)});
+  const Schema out_schema(
+      "out",
+      {Column("k1", ValueType::kInt64), Column("k2", ValueType::kVarChar),
+       Column("cnt", ValueType::kInt64), Column("s", ValueType::kInt64),
+       Column("a", ValueType::kDouble), Column("mn", ValueType::kDouble),
+       Column("mx", ValueType::kDouble)});
+  const std::vector<Expression> aggs{
+      AggregateExpressionExp(AggregationType::kCount, nullptr),
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v")),
+      AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("v")),
+      AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("d")),
+      AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("d"))};
+  struct Acc {
+    int64_t cnt{0};
+    int64_t sum{0};
+    double mn{0.0};
+    double mx{0.0};
+  };
+  std::map<std::pair<std::optional<int64_t>, std::optional<std::string>>, Acc>
+      oracle;
+  std::vector<DataChunk> worker_chunks[2];
+  for (int wi = 0; wi < 2; ++wi) {
+    for (int t = 0; t < 6; ++t) {
+      DataChunk chunk(in_schema, 256);
+      for (int i = 0; i < 256; ++i) {
+        const int idx = t * 256 + i;
+        const int grp = (idx % 30 == 0) ? (idx % 3) : (100 + idx);
+        const bool null_k1 = (grp % 97 == 0);
+        const bool null_k2 = (grp % 53 == 0);
+        const std::string k2 =
+            (grp % 2 == 0) ? ("s" + std::to_string(grp))
+                           : ("long_key_payload_" + std::to_string(grp));
+        const int64_t v = (wi + 1) * ((idx % 17) - 8);
+        const double d = static_cast<double>((idx % 29) - 14) * 0.25;
+        chunk.Append(Row({null_k1 ? Value{} : Value(int64_t{grp}),
+                          null_k2 ? Value{} : Value(std::string(k2)), Value(v),
+                          Value(d)}));
+        auto key = std::make_pair(
+            null_k1 ? std::nullopt : std::optional<int64_t>(grp),
+            null_k2 ? std::nullopt : std::optional<std::string>(k2));
+        Acc& a = oracle[key];
+        if (a.cnt == 0) {
+          a.mn = d;
+          a.mx = d;
+        } else {
+          a.mn = std::min(a.mn, d);
+          a.mx = std::max(a.mx, d);
+        }
+        a.cnt += 1;
+        a.sum += v;
+      }
+      worker_chunks[wi].push_back(std::move(chunk));
+    }
+  }
+
+  TestKnobsGuard knobs(size_t{256} << 10);
+  QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      coord.AcquireGrant(size_t{256} << 10, size_t{256} << 10, 50));
+  PipelineContext ctx(nullptr, std::move(grant), 2);
+  OocQueryMetrics metrics;
+  OocQueryScope scope(&metrics);
+  OocGroupAggSink sink(in_schema, {ColumnValueExp("k1"), ColumnValueExp("k2")},
+                       aggs, out_schema);
+  ASSERT_SUCCESS(sink.Init(&ctx, 2));
+  for (int wi = 0; wi < 2; ++wi) {
+    for (const DataChunk& chunk : worker_chunks[wi]) {
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, wi, chunk));
+    }
+  }
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  const size_t spilled_segments = ctx.spill_store.Stats().live_segments;
+  ASSERT_SUCCESS(src->Open(&ctx));
+  size_t seen = 0;
+  DataChunk out;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*src, &ctx, &out, 512));
+    if (!got) break;
+    for (size_t r = 0; r < out.Size(); ++r) {
+      const Row row = out.RowAt(r);
+      auto key = std::make_pair(
+          row[0].IsNull() ? std::nullopt
+                          : std::optional<int64_t>(row[0].AsInt64()),
+          row[1].IsNull()
+              ? std::nullopt
+              : std::optional<std::string>(row[1].value.varchar_value));
+      auto it = oracle.find(key);
+      ASSERT_NE(it, oracle.end());
+      EXPECT_EQ(row[2].AsInt64(), it->second.cnt);
+      EXPECT_EQ(row[3].AsInt64(), it->second.sum);
+      EXPECT_DOUBLE_EQ(row[4].AsDouble(),
+                       static_cast<double>(it->second.sum) /
+                           static_cast<double>(it->second.cnt));
+      EXPECT_DOUBLE_EQ(row[5].AsDouble(), it->second.mn);
+      EXPECT_DOUBLE_EQ(row[6].AsDouble(), it->second.mx);
+      ++seen;
+    }
+  }
+
+  EXPECT_EQ(seen, oracle.size());
+  EXPECT_GT(spilled_segments, 0U);
+  EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+}
+
+TEST(PipelineP3bTest, CompactAggHavingLimitOverflowAndSpilledTopK) {
+  const Schema in_schema(
+      "in", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "out", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocGroupAggSink sink(
+        in_schema, {ColumnValueExp("k")},
+        {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        out_schema);
+    sink.SetHavingPredicate(
+        BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0}))));
+    sink.SetOutputLimit(1);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk chunk(in_schema, 4);
+    chunk.Append(Row({Value(int64_t{1}), Value(int64_t{10})}));
+    chunk.Append(Row({Value(int64_t{2}), Value(INT64_MAX)}));
+    chunk.Append(Row({Value(int64_t{2}), Value(int64_t{1})}));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+    auto src_or = sink.Finalize(&ctx);
+    Status st = src_or.GetStatus();
+    if (st.ok()) {
+      std::shared_ptr<PipelineSource> src = src_or.MoveValue();
+      st = src->Open(&ctx);
+      DataChunk out;
+      while (st.ok()) {
+        auto more = TestNextChunk(*src, &ctx, &out, 64);
+        st = more.GetStatus();
+        if (more.HasValue() && !more.Value()) break;
+      }
+    }
+
+    EXPECT_EQ(st.GetCode(), StatusCode::kIsInfinity);
+  }
+  {
+    TestKnobsGuard knobs(size_t{64} << 10, /*always_spill=*/true);
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{256} << 10, size_t{256} << 10, 50));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocGroupAggSink sink(
+        in_schema, {ColumnValueExp("k")},
+        {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        out_schema);
+    sink.SetTopKHint({.keys = {{.agg_output_slot = 1, .ascending = false},
+                               {.agg_output_slot = 0, .ascending = true}},
+                      .keep_count = 3});
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk chunk(in_schema, 200);
+    for (int i = 0; i < 200; ++i) {
+      chunk.Append(Row({Value(int64_t{i}), Value(int64_t{i * 3})}));
+    }
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    std::vector<std::pair<int64_t, int64_t>> got;
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 64));
+      if (!more) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        got.emplace_back(out.RowAt(r)[0].AsInt64(), out.RowAt(r)[1].AsInt64());
+      }
+    }
+
+    ASSERT_EQ(got.size(), 3U);
+    EXPECT_EQ(got[0], std::make_pair(int64_t{199}, int64_t{597}));
+    EXPECT_EQ(got[1], std::make_pair(int64_t{198}, int64_t{594}));
+    EXPECT_EQ(got[2], std::make_pair(int64_t{197}, int64_t{591}));
+  }
+}
+
+TEST(PipelineP3bTest, CompactAggCompositeAndVarcharPrefetchParity) {
+  const Schema in_schema(
+      "in", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kVarChar),
+             Column("v", ValueType::kInt64)});
+  const Schema out_schema(
+      "out",
+      {Column("k1", ValueType::kInt64), Column("k2", ValueType::kVarChar),
+       Column("cnt", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  OocGroupAggSink sink(
+      in_schema, {ColumnValueExp("k1"), ColumnValueExp("k2")},
+      {AggregateExpressionExp(AggregationType::kCount, nullptr),
+       AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+      out_schema);
+  ASSERT_SUCCESS(sink.Init(&ctx, 1));
+  constexpr int kGroups = 12000;
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int start = 0; start < kGroups; start += 1024) {
+      const int end = std::min(kGroups, start + 1024);
+      DataChunk chunk(in_schema, static_cast<size_t>(end - start));
+      for (int g = start; g < end; ++g) {
+        chunk.Append(
+            Row({Value(int64_t{g}), Value("pf_key_" + std::to_string(g)),
+                 Value(int64_t{pass + 1})}));
+      }
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+    }
+  }
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(src->Open(&ctx));
+  size_t seen = 0;
+  int64_t total_sum = 0;
+  DataChunk out;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*src, &ctx, &out, 1024));
+    if (!got) break;
+    for (size_t r = 0; r < out.Size(); ++r) {
+      const Row row = out.RowAt(r);
+      EXPECT_EQ(row[2].AsInt64(), 2);
+      EXPECT_EQ(row[3].AsInt64(), 3);
+      total_sum += row[3].AsInt64();
+      ++seen;
+    }
+  }
+
+  EXPECT_EQ(seen, static_cast<size_t>(kGroups));
+  EXPECT_EQ(total_sum, int64_t{kGroups} * 3);
+}
+
+TEST(PipelineP3bTest, CompactLeafMergeCanonicalDoubleAndMaxRowsOver1024) {
+  {
+    const Schema in_schema("in", {Column("d", ValueType::kDouble),
+                                  Column("v", ValueType::kInt64)});
+    const Schema out_schema("out", {Column("d", ValueType::kDouble),
+                                    Column("cnt", ValueType::kInt64),
+                                    Column("s", ValueType::kInt64)});
+    const std::vector<Expression> aggs{
+        AggregateExpressionExp(AggregationType::kCount, nullptr),
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))};
+    const double nan_a = std::bit_cast<double>(uint64_t{0x7ff8000000000001ULL});
+    const double nan_b = std::bit_cast<double>(uint64_t{0x7ff8000000000002ULL});
+    TestKnobsGuard knobs(size_t{64} << 10, /*always_spill=*/true);
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{256} << 10, size_t{256} << 10, 50));
+    PipelineContext ctx(nullptr, std::move(grant), 2);
+    OocGroupAggSink sink(in_schema, {ColumnValueExp("d")}, aggs, out_schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, 2));
+    DataChunk w0(in_schema, 4);
+    w0.Append(Row({Value(+0.0), Value(int64_t{1})}));
+    w0.Append(Row({Value(nan_a), Value(int64_t{10})}));
+    DataChunk w1(in_schema, 4);
+    w1.Append(Row({Value(-0.0), Value(int64_t{2})}));
+    w1.Append(Row({Value(nan_b), Value(int64_t{20})}));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, w0));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 1, w1));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    size_t seen = 0;
+    bool saw_zero = false;
+    bool saw_nan = false;
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*src, &ctx, &out, 64));
+      if (!got) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        const Row row = out.RowAt(r);
+        const double d = row[0].AsDouble();
+        if (std::isnan(d)) {
+          saw_nan = true;
+          EXPECT_EQ(row[1].AsInt64(), 2);
+          EXPECT_EQ(row[2].AsInt64(), 30);
+        } else {
+          saw_zero = true;
+          EXPECT_EQ(d, 0.0);
+          EXPECT_EQ(row[1].AsInt64(), 2);
+          EXPECT_EQ(row[2].AsInt64(), 3);
+        }
+        ++seen;
+      }
+    }
+
+    EXPECT_EQ(seen, 2U);
+    EXPECT_TRUE(saw_zero);
+    EXPECT_TRUE(saw_nan);
+    EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+  {
+    const Schema in_schema(
+        "in", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema out_schema("out", {Column("k", ValueType::kInt64),
+                                    Column("s", ValueType::kInt64)});
+    constexpr int kGroups = 2500;
+    TestKnobsGuard knobs(size_t{256} << 10, /*always_spill=*/true);
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{256} << 10, size_t{256} << 10, 50));
+    PipelineContext ctx(nullptr, std::move(grant), 2);
+    OocGroupAggSink sink(
+        in_schema, {ColumnValueExp("k")},
+        {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        out_schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, 2));
+    for (int wi = 0; wi < 2; ++wi) {
+      for (int start = 0; start < kGroups; start += 500) {
+        DataChunk chunk(in_schema, 500);
+        for (int g = start; g < start + 500; ++g) {
+          chunk.Append(Row({Value(int64_t{g}), Value(int64_t{g + wi + 1})}));
+        }
+        ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, wi, chunk));
+      }
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    std::unordered_map<int64_t, int64_t> seen_sums;
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*src, &ctx, &out, 2048));
+      if (!got) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        const Row row = out.RowAt(r);
+        seen_sums.emplace(row[0].AsInt64(), row[1].AsInt64());
+      }
+    }
+
+    ASSERT_EQ(seen_sums.size(), static_cast<size_t>(kGroups));
+    for (int g = 0; g < kGroups; ++g) {
+      auto it = seen_sums.find(g);
+      ASSERT_NE(it, seen_sums.end());
+      EXPECT_EQ(it->second, int64_t{2} * g + 3);
+    }
+    EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
+TEST(PipelineP3bTest,
+     CompactAggSingleConjunctHavingAndMultiDistinctSpilledTopK) {
+  {
+    const Schema in_schema(
+        "in", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+    const Schema out_schema("out", {Column("k", ValueType::kInt64),
+                                    Column("s", ValueType::kInt64)});
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    OocGroupAggSink sink(
+        in_schema, {ColumnValueExp("k")},
+        {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
+        out_schema);
+    sink.SetHavingPredicate(
+        BinaryExpressionExp(ColumnValueExp("s"), BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{15}))));
+    sink.SetOutputLimit(2);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk chunk(in_schema, 5);
+    chunk.Append(Row({Value(int64_t{1}), Value{}}));
+    chunk.Append(Row({Value(int64_t{2}), Value(int64_t{10})}));
+    chunk.Append(Row({Value(int64_t{3}), Value(int64_t{20})}));
+    chunk.Append(Row({Value(int64_t{4}), Value(int64_t{30})}));
+    chunk.Append(Row({Value(int64_t{5}), Value(int64_t{40})}));
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    std::vector<std::pair<int64_t, int64_t>> got;
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 64));
+      if (!more) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        got.emplace_back(out.RowAt(r)[0].AsInt64(), out.RowAt(r)[1].AsInt64());
+      }
+    }
+
+    ASSERT_EQ(got.size(), 2U);
+    for (const auto& [k, s] : got) {
+      EXPECT_GE(k, 3);
+      EXPECT_GT(s, 15);
+    }
+  }
+  {
+    const Schema in_schema(
+        "in", {Column("k", ValueType::kInt64), Column("d1", ValueType::kInt64),
+               Column("d2", ValueType::kInt64)});
+    const Schema out_schema(
+        "out", {Column("k", ValueType::kInt64), Column("c1", ValueType::kInt64),
+                Column("c2", ValueType::kInt64)});
+    const std::vector<Expression> aggs{
+        AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("d1"),
+                               /*is_distinct=*/true),
+        AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("d2"),
+                               /*is_distinct=*/true)};
+    TestKnobsGuard knobs(size_t{64} << 10, /*always_spill=*/true);
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{256} << 10, size_t{256} << 10, 50));
+    PipelineContext ctx(nullptr, std::move(grant), 1);
+    OocGroupAggSink sink(in_schema, {ColumnValueExp("k")}, aggs, out_schema);
+    sink.SetTopKHint({.keys = {{.agg_output_slot = 0, .ascending = false}},
+                      .keep_count = 3});
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    DataChunk chunk(in_schema, 128);
+    for (int i = 0; i < 64; ++i) {
+      const int k = i % 16;
+      chunk.Append(Row(
+          {Value(int64_t{k}), Value(int64_t{i % 5}), Value(int64_t{i % 3})}));
+    }
+    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunk));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    ASSERT_SUCCESS(src->Open(&ctx));
+    std::vector<int64_t> keys;
+    DataChunk out;
+    for (;;) {
+      ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 64));
+      if (!more) break;
+      for (size_t r = 0; r < out.Size(); ++r) {
+        keys.push_back(out.RowAt(r)[0].AsInt64());
+      }
+    }
+
+    ASSERT_GE(keys.size(), 3U);
+    EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
 }
 
 }  // namespace
