@@ -2068,15 +2068,34 @@ size_t WorkingSet(const HighProgram& high, size_t id) {
       if (spec.groups.empty() && !retain) return 0;
       const size_t width = n.schema.ColumnCount();
       const size_t access = in.access_rows.value_or(0);
-      // group_domain can be an allocation hint based on unfiltered keys.
-      // It is not a count of output rows.
+      constexpr size_t kMinReduceFloor = size_t{4} << 20;
+      constexpr size_t kPerWorkerFloor = size_t{2} << 20;
       const size_t groups = out.rows.value_or(0);
       size_t est = EstimateRowSetMemoryBytes(groups, width, 64);
-      // Worker-local buffers and merging still need space when the
-      // expected number of distinct keys is very small.
+      // Worker-local buffers and merging still need space when the expected
+      // number of distinct keys is very small, without reserving O(input_rows)
+      // for low-NDV GROUP BY (MA-10, XC-09b).
       if (!in.KnownEmpty()) {
-        est = std::max(est, SaturatingMul(SaturatingMul(rows, cols), 24));
-        est = std::max(est, size_t{4} << 20);
+        const bool reliable_groups =
+            out.rows.has_value() &&
+            out.basis != LambCardinality::Basis::kUnknown &&
+            !HasUnreliableBuildCardinality(high, src);
+        const size_t groups_upper =
+            reliable_groups
+                ? std::max<size_t>(
+                      1,
+                      rows > 0
+                          ? std::min(std::max(groups, spec.group_domain), rows)
+                          : std::max(groups, spec.group_domain))
+                : std::max(groups, std::max(rows, access));
+        const size_t row_bytes =
+            EstimateRowSetMemoryBytes(1, std::max<size_t>(1, width), 64);
+        const size_t dop = std::max<size_t>(
+            1, ParallelWorkerCount(std::max<size_t>(1, rows / 4096)));
+        est = std::max(
+            est, SaturatingMul(SaturatingMul(groups_upper, row_bytes), 4));
+        est = std::max(est, std::max(kMinReduceFloor,
+                                     SaturatingMul(dop, kPerWorkerFloor)));
       }
       if (retain) {
         est = std::max(est, SaturatingMul(bytes(src, 128), 4));

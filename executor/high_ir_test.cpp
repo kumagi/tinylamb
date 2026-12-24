@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
@@ -15691,6 +15692,60 @@ TEST(HighProgramTest, ReduceWorkingSetMatchesBoundedScalarAggregate) {
                                                ColumnValueExp("t.s")),
                         ValueType::kVarChar),
             kMinFloor);
+}
+
+TEST(HighProgramTest, ReduceWorkingSetBoundsSmallGroupsNotInputRows) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("reduce_ws_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc(
+      "t", {Column("k", ValueType::kInt64), Column("v1", ValueType::kInt64),
+            Column("v2", ValueType::kInt64), Column("v3", ValueType::kInt64),
+            Column("v4", ValueType::kInt64), Column("v5", ValueType::kInt64),
+            Column("v6", ValueType::kInt64)});
+  {
+    auto w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, sc));
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "t"));
+  auto hs = std::make_shared<HighScan>();
+  hs->table = &tbl;
+  hs->schema = sc;
+  hs->stats_rows = 10000000;
+  hs->stats_measured = true;
+  hs->generation = tbl.LayoutGeneration();
+  LambOp scan;
+  scan.op = HighOp::kScan;
+  scan.schema = sc;
+  scan.planned_rows = 10000000;
+  scan.access_rows = 10000000;
+  scan.attrs = std::shared_ptr<const HighScan>(std::move(hs));
+
+  auto rspec = std::make_shared<LambReduceSpec>();
+  rspec->groups.emplace_back("k", ColumnValueExp("t.k"));
+  rspec->group_domain = 100;
+  rspec->outputs.emplace_back(
+      "s",
+      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.v1")));
+  LambOp reduce;
+  reduce.op = HighOp::kReduce;
+  reduce.schema = Schema(
+      "g", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  reduce.planned_rows = 100;
+  reduce.inputs = {{0, {}, {}}};
+  reduce.attrs = std::shared_ptr<const LambReduceSpec>(std::move(rspec));
+
+  const HighProgram prog({scan, reduce});
+  ASSERT_SUCCESS(prog.GetStatus());
+  // Previously 10M * 7 * 24 = 1.68 GiB; now bounded by groups_upper and
+  // dop * kPerWorkerFloor.
+  const size_t dop = std::max<size_t>(1, ParallelWorkerCount(10000000 / 4096));
+  EXPECT_LE(prog.Instructions().back().working_set_bytes,
+            std::max(size_t{4} << 20, dop * (size_t{2} << 20)));
+  EXPECT_GE(prog.Instructions().back().working_set_bytes, size_t{4} << 20);
+  ASSERT_SUCCESS(ro.Abort());
 }
 
 TEST(HighProgramTest, PackedDecimalInputTransitionsAcrossJitStages) {
