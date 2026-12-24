@@ -939,46 +939,6 @@ Status RunParallelScoped(PipelineContext* ctx, size_t count, Fn&& fn) {
   return Status::kSuccess;
 }
 
-Status SelectTruthyRows(const ColumnVector& col, size_t n, PipelineContext* ctx,
-                        std::vector<uint32_t>* selected) {
-  selected->reserve(n);
-  const bool check_cancel = (ctx != nullptr);
-  if (col.Type() == VT::kInt64 && !col.IsHeterogeneous() &&
-      col.IntegerData().size() == n) {
-    const int64_t* bits = col.IntegerData().data();
-    if (!HasAnyNullInColumn(col)) {
-      for (size_t i = 0; i < n; ++i) {
-        if (check_cancel && (i & 4095U) == 0) {
-          RETURN_IF_FAIL(CheckOocCancel(ctx));
-        }
-        if (bits[i] != 0) {
-          selected->push_back(static_cast<uint32_t>(i));
-        }
-      }
-    } else {
-      for (size_t i = 0; i < n; ++i) {
-        if (check_cancel && (i & 4095U) == 0) {
-          RETURN_IF_FAIL(CheckOocCancel(ctx));
-        }
-        if (!col.IsNull(i) && bits[i] != 0) {
-          selected->push_back(static_cast<uint32_t>(i));
-        }
-      }
-    }
-    return Status::kSuccess;
-  }
-  for (size_t i = 0; i < n; ++i) {
-    if (check_cancel && (i & 4095U) == 0) {
-      RETURN_IF_FAIL(CheckOocCancel(ctx));
-    }
-    const Value v = col.ValueAt(i);
-    if (!v.IsNull() && v.Truthy()) {
-      selected->push_back(static_cast<uint32_t>(i));
-    }
-  }
-  return Status::kSuccess;
-}
-
 struct BufferedRowSpillSink {
   BufferedRowSpillSink(
       PipelineContext* ctx_in, size_t budget_in,
@@ -6576,29 +6536,6 @@ void OocGroupAggSink::SetHavingPredicate(Expression predicate) {
                                         : std::vector<Expression>{};
 }
 
-void OocGroupAggSink::SetInputFilter(Expression predicate) {
-  input_filter_ = std::move(predicate);
-  input_filter_conjuncts_ =
-      input_filter_ ? SplitConjuncts(input_filter_) : std::vector<Expression>{};
-  input_filter_always_true_ = false;
-  input_filter_always_false_ = false;
-  input_filter_program_.reset();
-  if (!input_filter_) {
-    return;
-  }
-  if (input_filter_->Type() == TypeTag::kConstantValue) {
-    const Value& v = input_filter_->AsConstantValue().GetValue();
-    if (!v.IsNull() && v.Truthy()) {
-      input_filter_always_true_ = true;
-    } else {
-      input_filter_always_false_ = true;
-    }
-    return;
-  }
-  if (input_filter_program_.emplace(input_filter_, input_schema_).Empty())
-    input_filter_program_.reset();
-}
-
 StatusOr<bool> OocGroupAggSink::KeepsGroupRow(const Row& group_row) const {
   return EvaluateHavingOnRow(having_predicate_, having_conjuncts_,
                              output_schema_, group_row);
@@ -6668,7 +6605,6 @@ Status OocGroupAggSink::TryActivateGroupJoin(PipelineContext* /*ctx*/,
   if (!safe_side_channel || jc.spilled || partition_.Partitioned() ||
       always_spill || HasPendingGroups() || !compact_capable_ ||
       !all_combinable_ || compact_ == nullptr || group_keys_.empty() ||
-      input_filter_ != nullptr ||
       group_join_build_cols_.size() != group_keys_.size() ||
       !jc.HasUniqueBuildKeys() || bn == 0 ||
       bn >= std::numeric_limits<uint32_t>::max() ||
@@ -6811,9 +6747,11 @@ Status OocGroupAggSink::DemoteGroupJoinToAggTable() {
   return Status::kSuccess;
 }
 
-Status OocGroupAggSink::ConsumeGroupJoinBatch(
-    PipelineContext* ctx, const TileView& input, size_t active_rows,
-    bool use_selection, ChildBatch& children, bool* handled) {
+Status OocGroupAggSink::ConsumeGroupJoinBatch(PipelineContext* ctx,
+                                              const TileView& input,
+                                              size_t active_rows,
+                                              ChildBatch& children,
+                                              bool* handled) {
   *handled = false;
   if (!group_join_active_ || group_join_state_ == nullptr ||
       group_join_probe_src_ == nullptr) {
@@ -6827,9 +6765,7 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(
   }
   const size_t domain = group_join_touched_.size();
   for (size_t idx = 0; idx < active_rows; ++idx) {
-    const size_t r =
-        use_selection ? static_cast<size_t>(input_filter_selected_[idx]) : idx;
-    if (batch_ids[r] >= domain) {
+    if (batch_ids[idx] >= domain) {
       RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
       return Status::kSuccess;
     }
@@ -6837,11 +6773,11 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(
   const size_t n = input.Size();
   const size_t phys_n = input.PhysicalSize();
   const bool input_has_sel = input.HasSelection();
-  if (use_selection || input_has_sel) {
+  if (input_has_sel) {
     for (size_t a = 0; a < aggregates_.size(); ++a) {
       const auto& slot = agg_direct_slots_[a];
       if (aggregates_[a] && !slot.is_count_star && !slot.child_slot &&
-          (use_selection || slot.volatile_child)) {
+          slot.volatile_child) {
         RETURN_IF_FAIL(DemoteGroupJoinToAggTable());
         return Status::kSuccess;
       }
@@ -6960,14 +6896,6 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(
     }
   }
   RowMapping rows{0, input_has_sel ? input.Selection().data() : nullptr};
-  if (use_selection) {
-    if (input_has_sel) {
-      ComposeRowMapping(rows, input_filter_selected_, &compact_phys_rows_);
-      rows.indices = compact_phys_rows_.data();
-    } else {
-      rows.indices = input_filter_selected_.data();
-    }
-  }
   const auto& updates = group_join_state_->layout.updates;
   const size_t width = updates.size();
   const AggStateLayout& sl = group_join_state_->state_layout;
@@ -6975,9 +6903,7 @@ Status OocGroupAggSink::ConsumeGroupJoinBatch(
     if (idx > 0 && (idx & 4095U) == 0) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
     }
-    const size_t r =
-        use_selection ? static_cast<size_t>(input_filter_selected_[idx]) : idx;
-    const uint32_t slot = batch_ids[r];
+    const uint32_t slot = batch_ids[idx];
     uint8_t* rec = group_join_state_->GroupPtr(slot);
     auto active = [&](size_t a, const CompactAggInputView& av, size_t ar) {
       return aggregates_[updates[a]] && !av.all_null &&
@@ -7476,7 +7402,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
 
   BindAggregateInputs();
   group_key_programs_.clear();
-  key_jit_batches_ = filter_jit_batches_ = child_jit_batches_ = 0;
+  key_jit_batches_ = child_jit_batches_ = 0;
   const bool stage_disabled = platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
   batch_threshold_ = stage_disabled ? SIZE_MAX : JitDefaultThresholdRows();
   batch_early_threshold_ = stage_disabled ? SIZE_MAX : JitEarlyPromotionRows();
@@ -7607,8 +7533,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   affine_sum_batches_ = 0;
   cond_agg_batches_ = 0;
   affine_guard_cache_.reset();
-  filtered_input_rows_ = 0;
-  input_filter_selected_.clear();
+  pred_stage_selected_.clear();
   partition_.PublishResident();
   return Status::kSuccess;
 }
@@ -7657,14 +7582,6 @@ Status OocGroupAggSink::EnsureWorkerInitialized(PipelineContext* ctx,
   }
   auto child = std::make_unique<OocGroupAggSink>(
       input_schema_, group_keys_, aggregates_, output_schema_, label_);
-  if (input_filter_) {
-    child->input_filter_ = input_filter_;
-    child->input_filter_conjuncts_ = input_filter_conjuncts_;
-    child->input_filter_always_true_ = input_filter_always_true_;
-    child->input_filter_always_false_ = input_filter_always_false_;
-    if (input_filter_program_)
-      child->input_filter_program_ = input_filter_program_->CloneForWorker();
-  }
   child->compact_layout_ = compact_layout_;
   child->child_stages_ = child_stages_;
   child->group_agg_jit_rows_ = group_agg_jit_rows_;
@@ -7784,7 +7701,6 @@ Status OocGroupAggSink::Combine(PipelineContext* ctx) {
     }
     if (workers_[wi]->child_batch_) workers_[wi]->child_batch_->Release();
     key_jit_batches_ += workers_[wi]->key_jit_batches_;
-    filter_jit_batches_ += workers_[wi]->filter_jit_batches_;
     child_jit_batches_ += workers_[wi]->child_jit_batches_;
     group_agg_jit_batches_ += workers_[wi]->group_agg_jit_batches_;
     fused_child_batches_ += workers_[wi]->fused_child_batches_;
@@ -8093,10 +8009,10 @@ Status OocGroupAggSink::TransitionNonCombinableToSpill(PipelineContext* ctx) {
   return Status::kSuccess;
 }
 
-Status OocGroupAggSink::TryRunUngroupedReduceStage(
-    PipelineContext* ctx, const TileView& input,
-    const LambProjectionStage::Bound* filter_bound, bool* handled,
-    size_t* matched_out) {
+Status OocGroupAggSink::TryRunUngroupedReduceStage(PipelineContext* ctx,
+                                                   const TileView& input,
+                                                   bool* handled,
+                                                   size_t* matched_out) {
   *handled = false;
   *matched_out = 0;
   reduce_stage_pending_ = false;
@@ -8143,17 +8059,6 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
          ChildStage(u) == nullptr)) {
       return Status::kSuccess;
     }
-  }
-  std::vector<LambScalar::Input> filter_views;
-  const LambScalar* filter_prog = nullptr;
-  if (filter_bound != nullptr) {
-    const LambScalar& fp = filter_bound->stage.program;
-    if (!fp.outputs.empty() || !fp.Valid() || !fp.IsPredicate() ||
-        fp.NeedsArena() ||
-        !BindStageInputs(input, filter_bound->stage, filter_views, nullptr)) {
-      return Status::kSuccess;
-    }
-    filter_prog = &fp;
   }
   std::vector<const LambScalar*> expr_progs;
   std::vector<std::vector<LambScalar::Input>> expr_view_storage;
@@ -8342,7 +8247,7 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
   };
   const auto binding_span =
       std::span<const StageAggBinding>(bindings.data(), width);
-  const bool has_filter = filter_prog != nullptr;
+  const bool has_filter = false;
   if (reduce_stage_has_filter_ != has_filter ||
       !std::ranges::equal(reduce_stage_bindings_, binding_span)) {
     reduce_stage_bindings_.assign(binding_span.begin(), binding_span.end());
@@ -8367,12 +8272,12 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
       }
       reduce_stage_attempted_ = true;
       reduce_stage_jit_ = JitInt64Kernels::CompileReduceStage(
-          binding_span, expr_progs, filter_prog);
+          binding_span, expr_progs, nullptr);
       if (ctx) ctx->JitSink().RecordIfFresh(reduce_stage_jit_);
     } else if (!reduce_stage_lookup_done_) {
       reduce_stage_lookup_done_ = true;
       if (auto cached = JitInt64Kernels::LookupReduceStage(
-              binding_span, expr_progs, filter_prog)) {
+              binding_span, expr_progs, nullptr)) {
         reduce_stage_jit_ = std::move(cached);
         reduce_stage_attempted_ = true;
       }
@@ -8418,9 +8323,8 @@ Status OocGroupAggSink::TryRunUngroupedReduceStage(
   args.expr_literals = expr_literals.empty() ? nullptr : expr_literals.data();
   args.direct_vals = direct_vals.data();
   args.direct_nulls = direct_nulls.data();
-  args.filter_inputs = filter_prog != nullptr ? filter_views.data() : nullptr;
-  args.filter_literals =
-      filter_prog != nullptr ? filter_bound->literals.data() : nullptr;
+  args.filter_inputs = nullptr;
+  args.filter_literals = nullptr;
   args.selection = input.HasSelection() ? input.SelectionData() : nullptr;
   args.state_buf = reinterpret_cast<uint8_t*>(local_state.data());
   args.exact_sums = any_sum_double ? exact_ptrs.data() : nullptr;
@@ -8649,16 +8553,15 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
           return Status::kSuccess;
         }
       }
-      // Reuse input_filter_selected_ (caller guarantees !use_selection) and
-      // skip re-evaluating an identical predicate across adjacent K9 slots.
+      // Reuse pred_stage_selected_ and skip re-evaluating an identical
+      // predicate across adjacent K9 slots.
       if (last_cond == nullptr ||
           !last_cond->pred_bound.stage.SameDefinition(
               cplan->pred_bound.stage) ||
           !(last_cond->pred_bound.literals == cplan->pred_bound.literals)) {
-        auto sel_or =
-            SelectStageRows(ctx, input, input_schema_, cplan->pred_bound,
-                            cplan->pred_kernel, batch_threshold_,
-                            input_filter_selected_, &cplan->pred_stage_program);
+        auto sel_or = SelectStageRows(
+            ctx, input, input_schema_, cplan->pred_bound, cplan->pred_kernel,
+            batch_threshold_, pred_stage_selected_, &cplan->pred_stage_program);
         if (!sel_or.HasValue()) {
           const SC code = sel_or.GetStatus().GetCode();
           if (code == SC::kIsInfinity || code == SC::kInvalidArgument ||
@@ -8670,7 +8573,7 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
         last_cond = cplan;
       }
       const uint64_t matched =
-          static_cast<uint64_t>(input_filter_selected_.size());
+          static_cast<uint64_t>(pred_stage_selected_.size());
       const uint64_t group_rows = static_cast<uint64_t>(n);
       if (cplan->mask.is_count_one) {
         const std::optional<int64_t> agg_val =
@@ -8698,13 +8601,13 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
           non_null_matched = matched;
         } else if (!val_all_null && matched > 0) {
           if (val_nulls == nullptr) {
-            for (const uint32_t lr : input_filter_selected_) {
+            for (const uint32_t lr : pred_stage_selected_) {
               const uint32_t pr = in_sel != nullptr ? in_sel[lr] : lr;
               sum_v += val_ptrs[pr];
             }
             non_null_matched = matched;
           } else {
-            for (const uint32_t lr : input_filter_selected_) {
+            for (const uint32_t lr : pred_stage_selected_) {
               const uint32_t pr = in_sel != nullptr ? in_sel[lr] : lr;
               if (((val_nulls[pr >> 6U] >> (pr & 63U)) & 1ULL) == 0ULL) {
                 sum_v += val_ptrs[pr];
@@ -8942,7 +8845,7 @@ Status OocGroupAggSink::TryRunUngroupedFactoredAggs(PipelineContext* ctx,
 
 Status OocGroupAggSink::TryConsumeCompactChunk(
     PipelineContext* ctx, const TileView& input, size_t active_rows,
-    bool use_selection, bool always_spill, bool* handled, ChildBatch& children,
+    bool always_spill, bool* handled, ChildBatch& children,
     std::span<const uint32_t> multiplicities) {
   *handled = false;
   if (!compact_active_ || compact_ == nullptr) {
@@ -8954,13 +8857,12 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     RETURN_IF_FAIL(DemoteCompactToAggTable());
     return Status::kSuccess;
   };
-  // Child expressions see the chunk selection, but not the sink's extra filter.
-  // Only repeatable expressions can be retried in row order on failure.
-  if (use_selection || input.HasSelection()) {
+  // Only repeatable child expressions can be retried in row order on failure.
+  if (input.HasSelection()) {
     for (size_t a = 0; a < na; ++a) {
       const auto& slot = agg_direct_slots_[a];
       if (aggregates_[a] && !slot.is_count_star && !slot.child_slot &&
-          (use_selection || slot.volatile_child || !multiplicities.empty())) {
+          (slot.volatile_child || !multiplicities.empty())) {
         return demote();
       }
     }
@@ -8973,14 +8875,13 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   // shared child DAG/exprs -> 1..kMaxReduceStageAggs mixed SIMD aggregates with
   // adaptive 2/3-limb K5b + OOW miss_buf. Falls through on bailout/error so
   // compact/scalar replay preserves exact SQL error order and status.
-  if (ng == 0 && !use_selection && multiplicities.empty() && n > 0) {
+  if (ng == 0 && multiplicities.empty() && n > 0) {
     RETURN_IF_FAIL(TryRunUngroupedFactoredAggs(ctx, input, handled));
     if (*handled || !compact_active_ || compact_ == nullptr) {
       return Status::kSuccess;
     }
     size_t matched = 0;
-    RETURN_IF_FAIL(
-        TryRunUngroupedReduceStage(ctx, input, nullptr, handled, &matched));
+    RETURN_IF_FAIL(TryRunUngroupedReduceStage(ctx, input, handled, &matched));
     if (*handled || !compact_active_ || compact_ == nullptr) {
       return Status::kSuccess;
     }
@@ -9408,15 +9309,6 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
       (!weight_operand_ || row_operand_->producer != weight_operand_->producer))
     return StatusError(SC::kInvalidArgument, "incompatible reduction domains");
   RowMapping rows{0, input_has_sel ? input.Selection().data() : nullptr};
-  if (use_selection) {
-    if (input_has_sel) {
-      ComposeRowMapping(rows, input_filter_selected_, &compact_phys_rows_);
-      rows.indices = compact_phys_rows_.data();
-    } else {
-      rows.indices = input_filter_selected_.data();
-    }
-  }
-
   std::array<int64_t, CompactState::kMaxCompactKeys> kvals{};
   std::array<std::string_view, CompactState::kMaxCompactKeys> kstrs{};
   const bool use_varchar_keys = compact_->has_varchar_key;
@@ -10776,10 +10668,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
         if ((idx & 4095U) == 0) {
           RETURN_IF_FAIL(CheckOocCancel(ctx));
         }
-        const size_t r = use_selection
-                             ? static_cast<size_t>(input_filter_selected_[idx])
-                             : idx;
-        const uint32_t id = batch_ids[r];
+        const uint32_t id = batch_ids[idx];
         if (id >= surrogate_slot_to_gid_.size()) {
           ReleaseSurrogateState();
           break;
@@ -11484,7 +11373,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
 }
 
 bool OocGroupAggSink::AcceptsMultiplicity() const {
-  return !input_filter_ && compact_active_ && weight_operand_ &&
+  return compact_active_ && weight_operand_ &&
          weight_operand_->use == HighMultiplicity::Use::kRuns;
 }
 
@@ -11539,7 +11428,7 @@ StatusOr<bool> OocGroupAggSink::TryConsumeWeightedTile(
   ChildBatch& children = *active_children;
   bool handled = false;
   RETURN_IF_FAIL(
-      TryConsumeCompactChunk(ctx, input, input.Size(), false,
+      TryConsumeCompactChunk(ctx, input, input.Size(),
                              ProcessMemoryBudget::Global().AlwaysSpillEnabled(),
                              &handled, children, weights));
   if (!handled) return false;
@@ -11577,15 +11466,6 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     return StatusError(SC::kInvalidArgument,
                        "OocGroupAggSink selection index out of range");
   }
-  if (input_filter_ && input_filter_always_false_) {
-    const size_t prev_bucket = filtered_input_rows_ >> 12;
-    filtered_input_rows_ += raw_input.Size();
-    if (filtered_input_rows_ == raw_input.Size() ||
-        (filtered_input_rows_ >> 12) != prev_bucket) {
-      RETURN_IF_FAIL(CheckOocCancel(ctx));
-    }
-    return Status::kSuccess;
-  }
   TileArena null_sel_arena = MakePipelineWireArena();
   TileView compacted_input;
   const bool has_null_sel = SelectionHasNullRow(raw_input);
@@ -11594,69 +11474,7 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                                          /*copy_strings=*/false));
   }
   const TileView& input = has_null_sel ? compacted_input : raw_input;
-  bool use_selection = false;
-  if (input_filter_ && !input_filter_always_true_ && compact_active_ &&
-      !surrogate_active_ && group_keys_.empty() && input_filter_program_ &&
-      input_filter_program_->UsesStage() &&
-      input.ColumnCount() == input_schema_.ColumnCount()) {
-    bool fused_handled = false;
-    size_t matched = 0;
-    RETURN_IF_FAIL(TryRunUngroupedReduceStage(
-        ctx, input, input_filter_program_->Stage(), &fused_handled, &matched));
-    if (fused_handled) {
-      const size_t prev_seen = total_input_rows_ + filtered_input_rows_;
-      const size_t next_seen = prev_seen + input.Size();
-      filtered_input_rows_ += (input.Size() - matched);
-      total_input_rows_ += matched;
-      if (prev_seen == 0 || (next_seen >> 12) != (prev_seen >> 12)) {
-        RETURN_IF_FAIL(CheckOocCancel(ctx));
-      }
-      return Status::kSuccess;
-    }
-  }
-  if (input_filter_) {
-    if (!input_filter_always_true_) {
-      const size_t n = input.Size();
-      input_filter_selected_.clear();
-      input_filter_selected_.reserve(n);
-      bool used_batch = false;
-      if (input_filter_program_ &&
-          input.ColumnCount() == input_schema_.ColumnCount()) {
-        StatusOr<ColumnVector> batch = input_filter_program_->Evaluate(
-            input, input_schema_, batch_threshold_, batch_early_threshold_,
-            filter_jit_batches_, ctx ? ctx->JitSink() : JitCompileSink{});
-        if (batch.HasValue()) {
-          used_batch = true;
-          RETURN_IF_FAIL(
-              SelectTruthyRows(batch.Value(), n, ctx, &input_filter_selected_));
-        }
-      }
-      if (!used_batch) {
-        for (uint32_t i = 0; i < static_cast<uint32_t>(n); ++i) {
-          if ((i & 4095U) == 0) {
-            RETURN_IF_FAIL(CheckOocCancel(ctx));
-          }
-          ASSIGN_OR_RETURN(
-              bool, keep,
-              EvaluateHavingOnRow(input_filter_, input_filter_conjuncts_,
-                                  input_schema_, input.RowAt(i)));
-          if (keep) {
-            input_filter_selected_.push_back(i);
-          }
-        }
-      }
-      if (input_filter_selected_.empty()) {
-        filtered_input_rows_ += n;
-        return Status::kSuccess;
-      }
-      if (input_filter_selected_.size() < n) {
-        filtered_input_rows_ += (n - input_filter_selected_.size());
-        use_selection = true;
-      }
-    }
-  }
-  const size_t active_rows =
-      use_selection ? input_filter_selected_.size() : input.Size();
+  const size_t active_rows = input.Size();
   const size_t prev_input_bucket = total_input_rows_ >> 12;
   const bool check_input_timeout =
       total_input_rows_ == 0 ||
@@ -11689,8 +11507,8 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   }
   if (group_join_active_) {
     bool handled = false;
-    RETURN_IF_FAIL(ConsumeGroupJoinBatch(ctx, input, active_rows, use_selection,
-                                         children, &handled));
+    RETURN_IF_FAIL(
+        ConsumeGroupJoinBatch(ctx, input, active_rows, children, &handled));
     if (handled) {
       return Status::kSuccess;
     }
@@ -11733,9 +11551,8 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   }
   if (compact_active_) {
     bool handled = false;
-    RETURN_IF_FAIL(TryConsumeCompactChunk(ctx, input, active_rows,
-                                          use_selection, always_spill, &handled,
-                                          children));
+    RETURN_IF_FAIL(TryConsumeCompactChunk(ctx, input, active_rows, always_spill,
+                                          &handled, children));
     if (handled) {
       return Status::kSuccess;
     }
@@ -11767,118 +11584,77 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
         continue;
       }
       ASSIGN_OR_RETURN(AggAcc*, state, agg_table_->StateFor(0, a));
-      if (!use_selection) {
-        ASSIGN_OR_RETURN(bool, handled,
-                         TryBulkAccumulateUngroupedColumn(
-                             aggregates_[a], state, input, input_schema_,
-                             bulk_scratch, {}, &rle_cache));
-        if (!handled && !state->IsDone() &&
-            !agg_direct_slots_[a].volatile_child &&
-            LambAggregateTraits::Simple(*aggregates_[a]) && child_stages_ &&
-            a < child_stages_->cond_plans.size() &&
-            child_stages_->cond_plans[a] != nullptr &&
-            child_stages_->cond_plans[a]->mask.empty_is_zero &&
-            child_stages_->cond_plans[a]->mask.is_count_one &&
-            (aggregates_[a]->GetType() == AT::kCountIf ||
-             aggregates_[a]->GetType() == AT::kCount) &&
-            input.ColumnCount() == input_schema_.ColumnCount()) {
-          const auto& cplan = *child_stages_->cond_plans[a];
-          auto sel_or = SelectStageRows(
-              ctx, input, input_schema_, cplan.pred_bound, cplan.pred_kernel,
-              batch_threshold_, input_filter_selected_,
-              &cplan.pred_stage_program);
-          if (!sel_or.HasValue()) {
-            const auto code = sel_or.GetStatus().GetCode();
-            if (code != SC::kIsInfinity && code != SC::kInvalidArgument &&
-                code != SC::kRuntimeError) {
-              return sel_or.GetStatus();
-            }
-            // Evaluate this and the remaining transitions in row order.
-            break;
+      ASSIGN_OR_RETURN(bool, handled,
+                       TryBulkAccumulateUngroupedColumn(
+                           aggregates_[a], state, input, input_schema_,
+                           bulk_scratch, {}, &rle_cache));
+      if (!handled && !state->IsDone() &&
+          !agg_direct_slots_[a].volatile_child &&
+          LambAggregateTraits::Simple(*aggregates_[a]) && child_stages_ &&
+          a < child_stages_->cond_plans.size() &&
+          child_stages_->cond_plans[a] != nullptr &&
+          child_stages_->cond_plans[a]->mask.empty_is_zero &&
+          child_stages_->cond_plans[a]->mask.is_count_one &&
+          (aggregates_[a]->GetType() == AT::kCountIf ||
+           aggregates_[a]->GetType() == AT::kCount) &&
+          input.ColumnCount() == input_schema_.ColumnCount()) {
+        const auto& cplan = *child_stages_->cond_plans[a];
+        auto sel_or = SelectStageRows(
+            ctx, input, input_schema_, cplan.pred_bound, cplan.pred_kernel,
+            batch_threshold_, pred_stage_selected_, &cplan.pred_stage_program);
+        if (!sel_or.HasValue()) {
+          const auto code = sel_or.GetStatus().GetCode();
+          if (code != SC::kIsInfinity && code != SC::kInvalidArgument &&
+              code != SC::kRuntimeError) {
+            return sel_or.GetStatus();
           }
-          const uint64_t matched =
-              static_cast<uint64_t>(input_filter_selected_.size());
-          const std::optional<int64_t> agg_val =
-              matched > 0
-                  ? std::optional<int64_t>(static_cast<int64_t>(matched))
-                  : std::nullopt;
-          const std::optional<int64_t> combined = CombineConditionalAggResult(
-              cplan.mask, static_cast<uint64_t>(input.Size()), matched,
-              agg_val);
-          if (combined.has_value() && *combined > 0) {
-            if (state->count > INT64_MAX - *combined) {
-              return StatusError(SC::kIsInfinity, "aggregate count overflow");
-            }
-            state->count += *combined;
-          }
-          tile_used_cond = true;
-          handled = true;
+          // Evaluate this and the remaining transitions in row order.
+          break;
         }
-        if (!handled &&
-            (ChildStage(a) ||
-             (!input.HasSelection() && agg_child_programs_[a])) &&
-            LambAggregateTraits::Simple(*aggregates_[a])) {
-          ColumnVector scratch;
-          auto eval_or = EvaluateChild(ctx, a, input, children, scratch);
-          if (!eval_or.HasValue() && ChildStage(a)) {
-            const auto code = eval_or.GetStatus().GetCode();
-            if (code != SC::kIsInfinity && code != SC::kInvalidArgument &&
-                code != SC::kRuntimeError)
-              return eval_or.GetStatus();
-            // Evaluate this and the remaining transitions in row order.
-            break;
+        const uint64_t matched =
+            static_cast<uint64_t>(pred_stage_selected_.size());
+        const std::optional<int64_t> agg_val =
+            matched > 0 ? std::optional<int64_t>(static_cast<int64_t>(matched))
+                        : std::nullopt;
+        const std::optional<int64_t> combined = CombineConditionalAggResult(
+            cplan.mask, static_cast<uint64_t>(input.Size()), matched, agg_val);
+        if (combined.has_value() && *combined > 0) {
+          if (state->count > INT64_MAX - *combined) {
+            return StatusError(SC::kIsInfinity, "aggregate count overflow");
           }
-          if (eval_or.HasValue() && eval_or.Value().size == input.Size() &&
-              !eval_or.Value().heterogeneous) {
-            ASSIGN_OR_RETURN(
-                bool, bc_handled,
-                TryBulkAccumulateColumn(aggregates_[a], state, eval_or.Value(),
-                                        input.Size()));
-            handled = bc_handled;
-          }
+          state->count += *combined;
         }
-        if (handled) {
-          handled_mask[a] = 1;
-          ++handled_count;
-        }
-        continue;
+        tile_used_cond = true;
+        handled = true;
       }
-      if (state->IsDone()) {
-        handled_mask[a] = 1;
-        ++handled_count;
-        continue;
-      }
-      if (agg_direct_slots_[a].is_count_star) {
-        state->count += static_cast<int64_t>(active_rows);
-        handled_mask[a] = 1;
-        ++handled_count;
-        continue;
-      }
-      if (!input.HasSelection() &&
-          agg_direct_slots_[a].child_slot.has_value() &&
-          *agg_direct_slots_[a].child_slot < input.ColumnCount() &&
-          input.Col(*agg_direct_slots_[a].child_slot).phys_rows ==
-              input.Size()) {
-        ASSIGN_OR_RETURN(bool, handled,
-                         TryBulkAccumulateUngroupedColumn(
-                             aggregates_[a], state, input, input_schema_,
-                             bulk_scratch, input_filter_selected_));
-        if (!handled) {
-          const TileColumnView& col =
-              input.Col(*agg_direct_slots_[a].child_slot);
-          size_t sel_iter = 0;
-          for (const uint32_t r : input_filter_selected_) {
-            if (sel_iter > 0 && (sel_iter & 4095U) == 0) {
-              RETURN_IF_FAIL(CheckOocCancel(ctx));
-            }
-            ++sel_iter;
-            RETURN_IF_FAIL(
-                AccumulateDirectColumnCell(aggregates_[a], state, col, r));
-          }
+      if (!handled &&
+          (ChildStage(a) ||
+           (!input.HasSelection() && agg_child_programs_[a])) &&
+          LambAggregateTraits::Simple(*aggregates_[a])) {
+        ColumnVector scratch;
+        auto eval_or = EvaluateChild(ctx, a, input, children, scratch);
+        if (!eval_or.HasValue() && ChildStage(a)) {
+          const auto code = eval_or.GetStatus().GetCode();
+          if (code != SC::kIsInfinity && code != SC::kInvalidArgument &&
+              code != SC::kRuntimeError)
+            return eval_or.GetStatus();
+          // Evaluate this and the remaining transitions in row order.
+          break;
         }
+        if (eval_or.HasValue() && eval_or.Value().size == input.Size() &&
+            !eval_or.Value().heterogeneous) {
+          ASSIGN_OR_RETURN(
+              bool, bc_handled,
+              TryBulkAccumulateColumn(aggregates_[a], state, eval_or.Value(),
+                                      input.Size()));
+          handled = bc_handled;
+        }
+      }
+      if (handled) {
         handled_mask[a] = 1;
         ++handled_count;
       }
+      continue;
     }
     if (tile_used_cond) {
       ++cond_agg_batches_;
@@ -11888,22 +11664,10 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     }
     std::vector<uint8_t> fallback_mask(handled_mask,
                                        handled_mask + aggregates_.size());
-    if (!use_selection) {
-      for (uint32_t r = 0; r < input.Size(); ++r) {
-        if (r > 0 && (r & 4095U) == 0) {
-          RETURN_IF_FAIL(CheckOocCancel(ctx));
-        }
-        RETURN_IF_FAIL(agg_table_->AccumulateExcludingMask(0, input.RowAt(r),
-                                                           fallback_mask));
-      }
-      return Status::kSuccess;
-    }
-    size_t sel_iter = 0;
-    for (const uint32_t r : input_filter_selected_) {
-      if (sel_iter > 0 && (sel_iter & 4095U) == 0) {
+    for (uint32_t r = 0; r < input.Size(); ++r) {
+      if (r > 0 && (r & 4095U) == 0) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
       }
-      ++sel_iter;
       RETURN_IF_FAIL(agg_table_->AccumulateExcludingMask(0, input.RowAt(r),
                                                          fallback_mask));
     }
@@ -12008,10 +11772,7 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
           if (idx > 0 && (idx & 4095U) == 0) {
             RETURN_IF_FAIL(CheckOocCancel(ctx));
           }
-          const size_t r =
-              use_selection ? static_cast<size_t>(input_filter_selected_[idx])
-                            : idx;
-          const uint32_t id = batch_ids[r];
+          const uint32_t id = batch_ids[idx];
           if (id >= surrogate_slot_to_gid_.size()) {
             ReleaseSurrogateState();
             surrogate_fallback_idx = idx;
@@ -12062,7 +11823,7 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
           }
           const size_t distinct_before = group_distinct_bytes(gid);
           RETURN_IF_FAIL(agg_table_->Accumulate(
-              gid, input.RowAt(static_cast<uint32_t>(r))));
+              gid, input.RowAt(static_cast<uint32_t>(idx))));
           bool distinct_grew = false;
           charge_distinct_delta(gid, distinct_before, &grant_exhausted,
                                 &distinct_grew);
@@ -12147,8 +11908,7 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
           if (idx > 0 && (idx & 4095U) == 0) {
             RETURN_IF_FAIL(CheckOocCancel(ctx));
           }
-          const uint32_t logical = use_selection ? input_filter_selected_[idx]
-                                                 : static_cast<uint32_t>(idx);
+          const uint32_t logical = static_cast<uint32_t>(idx);
           const uint32_t r = input.MapRow(logical);
           const bool is_null_key = r == kNullRowIndex || all_null_keys ||
                                    (key_has_nulls && key_col.IsNullPhysical(r));
@@ -12275,8 +12035,7 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       if (idx > 0 && (idx & 4095U) == 0) {
         RETURN_IF_FAIL(CheckOocCancel(ctx));
       }
-      const uint32_t r = use_selection ? input_filter_selected_[idx]
-                                       : static_cast<uint32_t>(idx);
+      const uint32_t r = static_cast<uint32_t>(idx);
       const Row row = input.RowAt(r);
       RETURN_IF_FAIL(ExtractCanonicalGroupKeys(row, &key));
       const size_t est_cost =
@@ -12339,8 +12098,7 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
     if (idx > 0 && (idx & 4095U) == 0) {
       RETURN_IF_FAIL(CheckOocCancel(ctx));
     }
-    const uint32_t r = use_selection ? input_filter_selected_[idx]
-                                     : static_cast<uint32_t>(idx);
+    const uint32_t r = static_cast<uint32_t>(idx);
     Row row = input.RowAt(r);
     if (partition_.Partitioned()) {
       RETURN_IF_FAIL(partition_key_status_);
@@ -12570,7 +12328,6 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
       folded_rows_ += w->folded_rows_;
       represented_rows_ += w->represented_rows_;
       representative_rows_ += w->representative_rows_;
-      filtered_input_rows_ += w->filtered_input_rows_;
       int64_fast_key_rows_ += w->int64_fast_key_rows_;
       skew_hot_key_rows_absorbed_ += w->skew_hot_key_rows_absorbed_;
       partition_merge |= w->partition_.Partitioned();
@@ -14088,7 +13845,6 @@ StatusOr<std::shared_ptr<PipelineSource>>
 OocGroupAggSink::TryConsumeExactRowCount(PipelineContext* /*ctx*/,
                                          uint64_t row_count) {
   if (finalized_ || !group_keys_.empty() || aggregates_.empty() ||
-      (input_filter_ && !input_filter_always_true_) ||
       row_count > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
     return std::shared_ptr<PipelineSource>{};
   }
@@ -14113,8 +13869,7 @@ StatusOr<std::shared_ptr<PipelineSource>>
 OocGroupAggSink::TryConsumeExactSourceSummary(PipelineContext* ctx,
                                               const PipelineSource& source,
                                               uint64_t* observed_rows_out) {
-  if (finalized_ || !group_keys_.empty() || aggregates_.empty() ||
-      (input_filter_ && !input_filter_always_true_)) {
+  if (finalized_ || !group_keys_.empty() || aggregates_.empty()) {
     return std::shared_ptr<PipelineSource>{};
   }
   RETURN_IF_FAIL(RunAllocSafe([&]() { BindAggregateInputs(); },
@@ -14294,9 +14049,6 @@ void OocGroupAggSink::Explain(std::ostream& out, int indent) const {
                              : (group_keys_.empty() ? "scalar" : "hash");
   out << pad << (explain_header_.empty() ? label_ : explain_header_)
       << " Aggregate strategy=" << strategy;
-  if (input_filter_) {
-    out << " filter=" << input_filter_->ToString();
-  }
   if (having_predicate_) {
     out << " having=" << having_predicate_->ToString();
   }
@@ -14356,8 +14108,6 @@ void OocGroupAggSink::DumpExplain(std::ostream& out, int indent) const {
       out << " [lamb_agg_fused_batches=" << fused_child_batches_ << " outputs="
           << (child_stages_ ? child_stages_->unique.size() : aggregates_.size())
           << "]";
-    if (filter_jit_batches_)
-      out << " [jit_agg_filter_batches=" << filter_jit_batches_ << "]";
     if (child_jit_batches_)
       out << " [jit_agg_child_batches=" << child_jit_batches_ << "]";
     if (key_jit_batches_)

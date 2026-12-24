@@ -1073,46 +1073,6 @@ TEST(PipelineP3aTest, ExplainRendersLazyPlanTextOnceDumpDoesNot) {
   EXPECT_EQ(renders.load(), 1);
 }
 
-TEST(PipelineP3aTest, AggregateFilterUsesLogicalRowsBeforeEvaluatingChild) {
-  const Schema input("t", {Column("x", ValueType::kInt64)});
-  const Schema output("o", {Column("total", ValueType::kDouble)});
-  const auto x = ColumnValueExp("x");
-  auto child = FunctionCallExp("sqrt", {x});
-  auto positive = BinaryExpressionExp(x, BinaryOperation::kGreaterThan,
-                                      ConstantValueExp(Value(0)));
-  const auto ratio =
-      FunctionCallExp("safe_divide", {ConstantValueExp(Value(16)), x});
-  auto filter = BinaryExpressionExp(ratio, BinaryOperation::kGreaterThan,
-                                    ConstantValueExp(Value(1.0)));
-  DataChunk input_rows(input);
-  for (auto v : {Value(-1), Value(4), Value(0), Value(), Value(9), Value(16)})
-    input_rows.Append(Row({v}));
-  input_rows.SetSelection(std::array<uint32_t, 7>{4, 0, 2, 4, 3, 1, 5});
-  PipelineContext ctx(nullptr, QueryMemoryGrant(), 2);
-  OocGroupAggSink sink(input, {},
-                       std::vector<Expression>{AggregateExpressionExp(
-                           AggregationType::kSum, child)},
-                       output);
-  sink.SetInputFilter(
-      BinaryExpressionExp(filter, BinaryOperation::kAnd, positive));
-
-  ASSERT_SUCCESS(sink.Init(&ctx, 2));
-  for (size_t i = 0; i < sink.WorkerCount(); ++i) {
-    ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, i, input_rows));
-  }
-  const auto workers = sink.WorkerCount();
-  ASSERT_SUCCESS(sink.Combine(&ctx));
-  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, source,
-                        sink.Finalize(&ctx));
-  ASSERT_SUCCESS(source->Open(&ctx));
-  DataChunk result;
-  ASSIGN_OR_ASSERT_FAIL(bool, got, TestNextChunk(*source, &ctx, &result, 2));
-
-  ASSERT_TRUE(got);
-  ASSERT_EQ(result.Size(), 1U);
-  EXPECT_EQ(result.RowAt(0)[0], Value(8.0 * workers));
-}
-
 TEST(PipelineP3aTest, ComputedGroupKeysShareLambScalarAndReplaySelections) {
   const Schema input("t", {Column("k", ValueType::kInt64)});
   const Schema output("o", {Column("key", ValueType::kDouble),
@@ -3755,8 +3715,7 @@ TEST(PipelineP3aTest,
           const std::vector<slot_t>& build_key_cols,
           const std::vector<Expression>& aggs, const Schema& agg_sc,
           size_t workers, size_t grant_limit, const Expression& having,
-          const Expression& input_filter, uint64_t* fast_rows,
-          size_t* groups_emitted) -> std::vector<Row> {
+          uint64_t* fast_rows, size_t* groups_emitted) -> std::vector<Row> {
     std::vector<Row> result;
     QueryMemoryCoordinator coord(nullptr);
     auto grant_or = coord.AcquireGrant(grant_limit,
@@ -3804,7 +3763,6 @@ TEST(PipelineP3aTest,
           (kind == JoinKind::kRightOuter && build_left);
       OocGroupAggSink agg(joined_sc, group_keys, aggs, agg_sc, "K11Agg");
       if (having) agg.SetHavingPredicate(having);
-      if (input_filter) agg.SetInputFilter(input_filter);
       agg.SetGroupJoinSource(jc, probe, build_key_cols,
                              kind == JoinKind::kInner, allow_null_pad);
       EXPECT_SUCCESS(agg.Init(&ctx, workers));
@@ -3880,7 +3838,7 @@ TEST(PipelineP3aTest,
     auto out =
         run_case(JoinKind::kInner, true, dim_sc, fact_sc, {0}, {0}, dim_rows,
                  fact_rows, {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
-                 size_t{8} << 20, nullptr, nullptr, &fast, &emitted);
+                 size_t{8} << 20, nullptr, &fast, &emitted);
     EXPECT_EQ(fast, 3U);
     EXPECT_EQ(emitted, 2U);
     std::ranges::sort(out, [](const Row& a, const Row& b) {
@@ -3901,7 +3859,7 @@ TEST(PipelineP3aTest,
     auto out =
         run_case(JoinKind::kLeftOuter, true, dim_sc, fact_sc, {0}, {0},
                  dim_rows, fact_rows, {ColumnValueExp("id")}, {0}, agg_exprs,
-                 agg_sc, 1, size_t{8} << 20, nullptr, nullptr, &fast, &emitted);
+                 agg_sc, 1, size_t{8} << 20, nullptr, &fast, &emitted);
     EXPECT_EQ(fast, 4U);
     EXPECT_EQ(emitted, 3U);
     std::ranges::sort(out, [](const Row& a, const Row& b) {
@@ -3941,7 +3899,7 @@ TEST(PipelineP3aTest,
          Row({ci_val("east"), Value("ab"), Value(int64_t{30})})},
         {ColumnValueExp("k2"), ColumnValueExp("k1")}, {1, 0},
         {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
-        ca_sc, 1, size_t{8} << 20, nullptr, nullptr, &fast, &emitted);
+        ca_sc, 1, size_t{8} << 20, nullptr, &fast, &emitted);
     std::ranges::sort(out, [](const Row& a, const Row& b) {
       return a[0].value.varchar_value < b[0].value.varchar_value;
     });
@@ -3975,7 +3933,7 @@ TEST(PipelineP3aTest,
          Row({Value(int64_t{1}), Value("ab"), Value(int64_t{30})})},
         {ColumnValueExp("k2"), ColumnValueExp("k1")}, {1, 0},
         {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
-        ca_sc, 1, size_t{8} << 20, nullptr, nullptr, &fast, &emitted);
+        ca_sc, 1, size_t{8} << 20, nullptr, &fast, &emitted);
     EXPECT_EQ(fast, 3U);
     EXPECT_EQ(emitted, 2U);
     std::ranges::sort(out, [](const Row& a, const Row& b) {
@@ -3997,7 +3955,7 @@ TEST(PipelineP3aTest,
                         {Row({Value(int64_t{1})}), Row({Value(int64_t{1})})},
                         {Row({Value(int64_t{1}), Value(int64_t{7})})},
                         {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
-                        size_t{8} << 20, nullptr, nullptr, &fast, nullptr);
+                        size_t{8} << 20, nullptr, &fast, nullptr);
     EXPECT_EQ(fast, 0U);
     ASSERT_EQ(out.size(), 1U);
     EXPECT_EQ(out[0][1], Value(int64_t{2}));
@@ -4012,7 +3970,7 @@ TEST(PipelineP3aTest,
     auto out =
         run_case(JoinKind::kInner, true, dim_sc, fact_sc, {0}, {0}, many_dim,
                  fact_rows, {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
-                 size_t{4} << 10, nullptr, nullptr, &fast, nullptr);
+                 size_t{4} << 10, nullptr, &fast, nullptr);
     EXPECT_EQ(fast, 0U);
     ASSERT_EQ(out.size(), 2U);
   }
@@ -4028,7 +3986,7 @@ TEST(PipelineP3aTest,
                   Row({Value(int64_t{2}), Value(int64_t{5})}),
                   Row({Value(int64_t{2}), Value(int64_t{15})})},
                  {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 2,
-                 size_t{8} << 20, nullptr, nullptr, &fast, &emitted);
+                 size_t{8} << 20, nullptr, &fast, &emitted);
     EXPECT_EQ(fast, 4U);
     EXPECT_EQ(emitted, 2U);
     std::ranges::sort(out, [](const Row& a, const Row& b) {
@@ -4049,7 +4007,7 @@ TEST(PipelineP3aTest,
     auto out =
         run_case(JoinKind::kInner, true, dim_sc, fact_sc, {0}, {0}, dim_rows,
                  fact_rows, {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
-                 size_t{8} << 20, having, nullptr, &fast, &emitted);
+                 size_t{8} << 20, having, &fast, &emitted);
     EXPECT_EQ(fast, 3U);
     EXPECT_EQ(emitted, 1U);
     ASSERT_EQ(out.size(), 1U);
@@ -4060,13 +4018,12 @@ TEST(PipelineP3aTest,
   //    from [0, B), and build_has_null_key fails closed.
   {
     uint64_t fast = 0;
-    auto out =
-        run_case(JoinKind::kLeftOuter, false, fact_sc, dim_sc, {0}, {0},
-                 {Row({Value(int64_t{1}), Value(int64_t{10})}),
-                  Row({Value(int64_t{99}), Value(int64_t{100})}),
-                  Row({Value(), Value(int64_t{50})})},
-                 dim_rows, {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
-                 size_t{8} << 20, nullptr, nullptr, &fast, nullptr);
+    auto out = run_case(JoinKind::kLeftOuter, false, fact_sc, dim_sc, {0}, {0},
+                        {Row({Value(int64_t{1}), Value(int64_t{10})}),
+                         Row({Value(int64_t{99}), Value(int64_t{100})}),
+                         Row({Value(), Value(int64_t{50})})},
+                        dim_rows, {ColumnValueExp("id")}, {0}, agg_exprs,
+                        agg_sc, 1, size_t{8} << 20, nullptr, &fast, nullptr);
     EXPECT_EQ(fast, 3U);
     ASSERT_EQ(out.size(), 2U);
     bool saw_null = false;
@@ -4091,36 +4048,22 @@ TEST(PipelineP3aTest,
                         {Row({Value(int64_t{99}), Value(int64_t{100})})},
                         {Row({Value(int64_t{1})}), Row({Value()})},
                         {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
-                        size_t{8} << 20, nullptr, nullptr, &fast, nullptr);
+                        size_t{8} << 20, nullptr, &fast, nullptr);
     EXPECT_EQ(fast, 0U);
     ASSERT_EQ(out.size(), 1U);
     EXPECT_TRUE(out[0][0].IsNull());
     EXPECT_EQ(out[0][3], Value(int64_t{100}));
   }
 
-  // 9. input_filter disallows K11 activation.
-  {
-    uint64_t fast = 0;
-    const Expression filt =
-        BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kGreaterThan,
-                            ConstantValueExp(Value(int64_t{0})));
-    auto out =
-        run_case(JoinKind::kLeftOuter, true, dim_sc, fact_sc, {0}, {0},
-                 dim_rows, fact_rows, {ColumnValueExp("id")}, {0}, agg_exprs,
-                 agg_sc, 1, size_t{8} << 20, nullptr, filt, &fast, nullptr);
-    EXPECT_EQ(fast, 0U);
-    ASSERT_EQ(out.size(), 2U);
-  }
-
-  // 10. Build-preserved LEFT OUTER with duplicate NULL build keys fails closed
-  //     and merges into a single NULL group.
+  // 9. Build-preserved LEFT OUTER with duplicate NULL build keys fails closed
+  //    and merges into a single NULL group.
   {
     uint64_t fast = 0;
     auto out = run_case(JoinKind::kLeftOuter, true, dim_sc, fact_sc, {0}, {0},
                         {Row({Value()}), Row({Value()})},
                         {Row({Value(int64_t{1}), Value(int64_t{10})})},
                         {ColumnValueExp("id")}, {0}, agg_exprs, agg_sc, 1,
-                        size_t{8} << 20, nullptr, nullptr, &fast, nullptr);
+                        size_t{8} << 20, nullptr, &fast, nullptr);
     EXPECT_EQ(fast, 0U);
     ASSERT_EQ(out.size(), 1U);
     EXPECT_TRUE(out[0][0].IsNull());
@@ -4129,7 +4072,7 @@ TEST(PipelineP3aTest,
     EXPECT_TRUE(out[0][3].IsNull());
   }
 
-  // 11. Composite (INT64, DOUBLE) build with -0.0 and +0.0 fails closed on
+  // 10. Composite (INT64, DOUBLE) build with -0.0 and +0.0 fails closed on
   //     uniqueness and merges into one group.
   {
     const Schema dd_sc("dd", {Column("k1", ValueType::kInt64),
@@ -4150,7 +4093,7 @@ TEST(PipelineP3aTest,
         {ColumnValueExp("k1"), ColumnValueExp("k2")}, {0, 1},
         {AggregateExpressionExp(AggregationType::kCount, nullptr),
          AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))},
-        da_sc, 1, size_t{8} << 20, nullptr, nullptr, &fast, nullptr);
+        da_sc, 1, size_t{8} << 20, nullptr, &fast, nullptr);
     EXPECT_EQ(fast, 0U);
     ASSERT_EQ(out.size(), 1U);
     EXPECT_EQ(out[0][0], Value(int64_t{1}));

@@ -2116,54 +2116,6 @@ TEST(PipelineP3bTest, GroupAggSelectedScalarFastPathAndCompactChunks) {
   const ScopeExit db_cleanup([&] { db->DeleteAll(); });
   TransactionContext txn = db->BeginContext();
 
-  const Schema scalar_in(
-      "s", {Column("i", ValueType::kInt64), Column("d", ValueType::kDouble)});
-  const Schema scalar_out(
-      "o",
-      {Column("c_star", ValueType::kInt64), Column("c_i", ValueType::kInt64),
-       Column("sum_i", ValueType::kInt64), Column("sum_d", ValueType::kDouble),
-       Column("avg_i", ValueType::kDouble), Column("min_i", ValueType::kInt64),
-       Column("max_d", ValueType::kDouble)});
-  std::vector<Expression> scalar_aggs{
-      AggregateExpressionExp(AggregationType::kCount, Expression()),
-      AggregateExpressionExp(AggregationType::kCount, ColumnValueExp("i")),
-      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("i")),
-      AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("d")),
-      AggregateExpressionExp(AggregationType::kAvg, ColumnValueExp("i")),
-      AggregateExpressionExp(AggregationType::kMin, ColumnValueExp("i")),
-      AggregateExpressionExp(AggregationType::kMax, ColumnValueExp("d"))};
-  auto scalar_sink =
-      std::make_shared<OocGroupAggSink>(scalar_in, std::vector<Expression>{},
-                                        scalar_aggs, scalar_out, "ScalarSel");
-  scalar_sink->SetInputFilter(BinaryExpressionExp(
-      ColumnValueExp("i"), BinaryOperation::kGreaterThanEquals,
-      ConstantValueExp(Value(int64_t{5}))));
-  std::vector<Row> scalar_rows;
-  for (int64_t i = 0; i < 20; ++i) {
-    Value iv = (i % 6 == 0) ? Value() : Value(i);
-    Value dv = (i % 4 == 0) ? Value() : Value(static_cast<double>(i) * 0.5);
-    scalar_rows.push_back(Row({iv, dv}));
-  }
-
-  Status scalar_st = Status::kSuccess;
-  std::vector<Row> scalar_out_rows =
-      ExecuteSink(scalar_out, std::move(scalar_rows), scalar_sink, &scalar_st,
-                  nullptr, &txn);
-
-  ASSERT_EQ(scalar_st, Status::kSuccess);
-  ASSERT_EQ(scalar_out_rows.size(), 1U);
-  // Surviving rows have i >= 5 and i not null
-  // (5,7,8,9,10,11,13,14,15,16,17,19): 12 rows, sum(i)=144, avg(i)=144/12,
-  // min(i)=5. Among those, d non-null for !(i%4==0) =>
-  // 5,7,9,10,11,13,14,15,17,19 => sum(d)=120*0.5=60.0, max(d)=9.5.
-  EXPECT_EQ(scalar_out_rows[0][0], Value(int64_t{12}));
-  EXPECT_EQ(scalar_out_rows[0][1], Value(int64_t{12}));
-  EXPECT_EQ(scalar_out_rows[0][2], Value(int64_t{144}));
-  EXPECT_NEAR(scalar_out_rows[0][3].AsDouble(), 60.0, 1e-9);
-  EXPECT_NEAR(scalar_out_rows[0][4].AsDouble(), 144.0 / 12.0, 1e-9);
-  EXPECT_EQ(scalar_out_rows[0][5], Value(int64_t{5}));
-  EXPECT_NEAR(scalar_out_rows[0][6].AsDouble(), 9.5, 1e-9);
-
   // Exercise parallel multi-worker CompactState radix merge ->
   // ChunkVectorSource.
   const Schema grp_in(

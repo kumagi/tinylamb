@@ -2790,7 +2790,7 @@ TEST(PipelineP3aTest, GroupInsertionPreservesExactSumsAcrossRehashAndFlush) {
   }
 }
 
-TEST(PipelineP3aTest, AggregationComposesSelectionBeforeInputFilterAndSpill) {
+TEST(PipelineP3aTest, AggregationComposesSelectionAndSpill) {
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
                         Database::Create("agg_rows_" + RandomString()));
   auto ro = db->BeginReadOnlyContext();
@@ -2820,9 +2820,6 @@ TEST(PipelineP3aTest, AggregationComposesSelectionBeforeInputFilterAndSpill) {
                            std::vector<Expression>{AggregateExpressionExp(
                                AggregationType::kSum, value)},
                            out);
-      sink.SetInputFilter(BinaryExpressionExp(ColumnValueExp("x"),
-                                              BinaryOperation::kGreaterThan,
-                                              ConstantValueExp(Value(0))));
 
       ASSERT_TRUE(sink.SupportsSelectionInput());
       ASSERT_SUCCESS(sink.Init(&ctx, 2));
@@ -2846,7 +2843,7 @@ TEST(PipelineP3aTest, AggregationComposesSelectionBeforeInputFilterAndSpill) {
       }
 
       ASSERT_EQ(sums.size(), 2U);
-      EXPECT_EQ(sums.at(1), computed ? 12 : 10);
+      EXPECT_EQ(sums.at(1), computed ? 12 : 9);
       EXPECT_EQ(sums.at(2), computed ? 8 : 7);
       EXPECT_TRUE(batch.HasSelection());
     }
@@ -6325,29 +6322,7 @@ TEST(PipelineP3aTest, UngroupedDoubleAggK5bNullsSelectionFilterAndWeights) {
     EXPECT_EQ(DoubleBits(row[1].AsDouble()), DoubleBits(sel_ref.Round() / 4.0));
   }
 
-  // 3. Input filter (use_selection == true) on Path A.
-  {
-    const Schema f_in("t", {Column("x", ValueType::kDouble),
-                            Column("keep", ValueType::kInt64)});
-    DataChunk fc(f_in, 4);
-    fc.Append(Row({Value(1.5), Value(int64_t{1})}));
-    fc.Append(Row({Value(999.0), Value(int64_t{0})}));
-    fc.Append(Row({Value(), Value(int64_t{1})}));
-    fc.Append(Row({Value(2.5), Value(int64_t{1})}));
-    PipelineContext ctx(nullptr, QueryMemoryGrant{});
-    auto sink = MakeUngroupedDoubleSink(f_in, {sum_e, avg_e}, out_schema,
-                                        /*compact_runs=*/false);
-    sink->SetInputFilter(BinaryExpressionExp(
-        ColumnValueExp(ColumnName("t", "keep")), BinaryOperation::kEquals,
-        ConstantValueExp(Value(int64_t{1}))));
-    ASSERT_SUCCESS(sink->Init(&ctx, 1));
-    ASSERT_SUCCESS(TestConsumeChunk(*sink, &ctx, 0, fc));
-    ASSIGN_OR_ASSERT_FAIL(Row, row, FinishSingleAggRow(sink.get(), &ctx));
-    EXPECT_EQ(DoubleBits(row[0].AsDouble()), DoubleBits(4.0));
-    EXPECT_EQ(DoubleBits(row[1].AsDouble()), DoubleBits(2.0));
-  }
-
-  // 4. Weighted TryConsumeWeighted (weight != 1): SUM(DOUBLE) demotes cleanly;
+  // 3. Weighted TryConsumeWeighted (weight != 1): SUM(DOUBLE) demotes cleanly;
   // AVG(DOUBLE) repeats exact additions and seamlessly transitions kKindDouble
   // -> kKindExact on a subsequent unweighted Consume.
   {

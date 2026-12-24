@@ -424,13 +424,6 @@ class OocGroupAggSink final : public PipelineSink {
   [[nodiscard]] const Expression& HavingPredicate() const noexcept {
     return having_predicate_;
   }
-  void SetInputFilter(Expression predicate);
-  [[nodiscard]] const Expression& InputFilter() const noexcept {
-    return input_filter_;
-  }
-  [[nodiscard]] uint64_t FilteredInputRows() const noexcept {
-    return filtered_input_rows_;
-  }
   void SetOutputLimit(size_t limit) noexcept { output_limit_ = limit; }
   [[nodiscard]] std::optional<size_t> OutputLimit() const noexcept {
     return output_limit_;
@@ -628,20 +621,22 @@ class OocGroupAggSink final : public PipelineSink {
   std::unique_ptr<ChildBatch> child_batch_;
   struct AffineGuardCache;
   std::unique_ptr<AffineGuardCache> affine_guard_cache_;
-  [[nodiscard]] Status ConsumeGroupJoinBatch(
-      PipelineContext* ctx, const TileView& input, size_t active_rows,
-      bool use_selection, ChildBatch& children, bool* handled);
+  [[nodiscard]] Status ConsumeGroupJoinBatch(PipelineContext* ctx,
+                                             const TileView& input,
+                                             size_t active_rows,
+                                             ChildBatch& children,
+                                             bool* handled);
   [[nodiscard]] Status TryConsumeCompactChunk(
       PipelineContext* ctx, const TileView& input, size_t active_rows,
-      bool use_selection, bool always_spill, bool* handled,
-      ChildBatch& children, std::span<const uint32_t> weights = {});
+      bool always_spill, bool* handled, ChildBatch& children,
+      std::span<const uint32_t> weights = {});
   [[nodiscard]] Status TryRunUngroupedFactoredAggs(PipelineContext* ctx,
                                                    const TileView& input,
                                                    bool* handled);
-  [[nodiscard]] Status TryRunUngroupedReduceStage(
-      PipelineContext* ctx, const TileView& input,
-      const LambProjectionStage::Bound* filter_bound, bool* handled,
-      size_t* matched_out);
+  [[nodiscard]] Status TryRunUngroupedReduceStage(PipelineContext* ctx,
+                                                  const TileView& input,
+                                                  bool* handled,
+                                                  size_t* matched_out);
   [[nodiscard]] Status FlushPartialTableToPartitioner();
   [[nodiscard]] Status FlushPartialTableInto(RecursivePartitioner* target);
   [[nodiscard]] Status TransitionNonCombinableToSpill(PipelineContext* ctx);
@@ -660,20 +655,14 @@ class OocGroupAggSink final : public PipelineSink {
   std::string explain_header_;
   Expression having_predicate_;
   std::vector<Expression> having_conjuncts_;
-  Expression input_filter_;
-  std::vector<Expression> input_filter_conjuncts_;
-  bool input_filter_always_true_{false};
-  bool input_filter_always_false_{false};
-  std::optional<BatchExpression> input_filter_program_;
-  std::vector<uint32_t> input_filter_selected_;
-  uint64_t filtered_input_rows_{0};
+  std::vector<uint32_t> pred_stage_selected_;
   std::optional<size_t> output_limit_;
   std::optional<TopKHint> topk_hint_;
   std::vector<relational_detail::AggregateAccumulator::Shape> shapes_;
   std::vector<std::optional<slot_t>> group_key_slots_;
   std::vector<std::optional<BatchExpression>> group_key_programs_;
   size_t batch_threshold_{}, batch_early_threshold_{};
-  size_t key_jit_batches_{}, filter_jit_batches_{}, child_jit_batches_{};
+  size_t key_jit_batches_{}, child_jit_batches_{};
   void BindAggregateInputs();
   using Child = LambProjectionStage::Bound;
   struct ChildStages;
@@ -735,7 +724,6 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<ColumnVector> compact_key_eval_cols_;
   std::vector<ColumnVector> compact_eval_cols_;
   std::vector<CompactAggInputView> compact_agg_views_;
-  std::vector<uint32_t> compact_phys_rows_;
   std::vector<uint32_t> compact_gids_;
   std::vector<uint16_t> compact_miss_buf_;
   size_t compact_miss_buf_charged_bytes_{0};

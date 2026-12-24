@@ -5776,26 +5776,18 @@ TEST(PipelineP3bTest, ReductionSharesSelectedChildrenWithinOneBatch) {
               StageEvalEnabled() && !full);
   }
 
-  // The second child overflows on physical row zero. A sink filter must
-  // suppress the error; without the filter the checked failure must replay.
-  for (bool filtered : {false, true}) {
+  // The second child overflows on physical row zero; the checked failure must
+  // replay in logical order.
+  {
     PipelineContext ctx(nullptr, QueryMemoryGrant{});
     OocGroupAggSink sink(schema, {}, aggs, output);
     sink.BindReduction({0}, {0}, nullptr, stages);
-    if (filtered)
-      sink.SetInputFilter(BinaryExpressionExp(ColumnValueExp("t.x"),
-                                              BinaryOperation::kLessThan,
-                                              ConstantValueExp(Value(10))));
     ASSERT_SUCCESS(sink.Init(&ctx, 1));
     input.SetSelection(std::array<uint32_t, 2>{1, 0});
 
     const auto status = TestConsumeChunk(sink, &ctx, 0, input);
 
-    EXPECT_EQ(status.GetCode(),
-              filtered ? StatusCode::kSuccess : StatusCode::kIsInfinity);
-    if (filtered) {
-      EXPECT_EQ(sink.FilteredInputRows(), 1U);
-    }
+    EXPECT_EQ(status.GetCode(), StatusCode::kIsInfinity);
   }
 }
 
@@ -6322,96 +6314,6 @@ TEST(PipelineP3bTest, PipelineLoweringFusesHavingAndLimitIntoGroupAgg) {
   }
 }
 
-TEST(PipelineP3bTest,
-     OocGroupAggSinkInputFilterSkipsRowsInPlaceForUngroupedAndGrouped) {
-  const Schema input_schema(
-      "t", {Column("g", ValueType::kInt64), Column("v", ValueType::kInt64)});
-  const Schema ungrouped_schema(
-      "u",
-      {Column("cnt", ValueType::kInt64), Column("sum_v", ValueType::kInt64),
-       Column("min_v", ValueType::kInt64), Column("max_v", ValueType::kInt64),
-       Column("avg_v", ValueType::kDouble)});
-  const Schema grouped_schema("g_out", {Column("g", ValueType::kInt64),
-                                        Column("cnt", ValueType::kInt64),
-                                        Column("sum_v", ValueType::kInt64)});
-  const Expression pred =
-      BinaryExpressionExp(ColumnValueExp("v"), BinaryOperation::kGreaterThan,
-                          ConstantValueExp(Value(int64_t{10})));
-  const std::vector<Row> rows{
-      Row({Value(int64_t{1}), Value(int64_t{5})}),
-      Row({Value(int64_t{1}), Value(int64_t{20})}),
-      Row({Value(int64_t{1}), Value()}),
-      Row({Value(int64_t{2}), Value(int64_t{30})}),
-      Row({Value(int64_t{2}), Value(int64_t{40})}),
-      Row({Value(int64_t{3}), Value(int64_t{10})}),
-  };
-
-  auto make_agg = [](AggregationType type, Expression child) -> Expression {
-    return std::make_shared<AggregateExpression>(type, std::move(child));
-  };
-  auto ungrouped_sink = std::make_shared<OocGroupAggSink>(
-      input_schema, std::vector<Expression>{},
-      std::vector<Expression>{
-          make_agg(AggregationType::kCount, ColumnValueExp("*")),
-          make_agg(AggregationType::kSum, ColumnValueExp("v")),
-          make_agg(AggregationType::kMin, ColumnValueExp("v")),
-          make_agg(AggregationType::kMax, ColumnValueExp("v")),
-          make_agg(AggregationType::kAvg, ColumnValueExp("v")),
-      },
-      ungrouped_schema, "UngroupedFiltered");
-  ungrouped_sink->SetInputFilter(pred);
-
-  Status st_u;
-  const std::vector<Row> u_out =
-      ExecuteSink(ungrouped_schema, rows, ungrouped_sink, &st_u);
-
-  ASSERT_EQ(st_u, Status::kSuccess);
-  EXPECT_EQ(ungrouped_sink->FilteredInputRows(), 3U);
-  ASSERT_EQ(u_out.size(), 1U);
-  EXPECT_EQ(u_out[0][0], Value(int64_t{3}));
-  EXPECT_EQ(u_out[0][1], Value(int64_t{90}));
-  EXPECT_EQ(u_out[0][2], Value(int64_t{20}));
-  EXPECT_EQ(u_out[0][3], Value(int64_t{40}));
-  EXPECT_DOUBLE_EQ(u_out[0][4].AsDouble(), 30.0);
-
-  auto count_only = std::make_shared<OocGroupAggSink>(
-      input_schema, std::vector<Expression>{},
-      std::vector<Expression>{
-          make_agg(AggregationType::kCount, ColumnValueExp("*"))},
-      Schema("c", {Column("cnt", ValueType::kInt64)}), "CountFiltered");
-  count_only->SetInputFilter(pred);
-  auto shortcut = count_only->TryConsumeExactRowCount(nullptr, 6);
-  ASSERT_EQ(shortcut.GetStatus(), Status::kSuccess);
-  EXPECT_EQ(shortcut.Value(), nullptr);
-
-  for (const bool always_spill : {false, true}) {
-    TestKnobsGuard guard(always_spill ? 16384 : 0, always_spill);
-    auto grouped_sink = std::make_shared<OocGroupAggSink>(
-        input_schema, std::vector<Expression>{ColumnValueExp("g")},
-        std::vector<Expression>{
-            make_agg(AggregationType::kCount, ColumnValueExp("*")),
-            make_agg(AggregationType::kSum, ColumnValueExp("v")),
-        },
-        grouped_schema, "GroupedFiltered");
-    grouped_sink->SetInputFilter(pred);
-
-    Status st_g;
-    std::vector<Row> g_out =
-        ExecuteSink(grouped_schema, rows, grouped_sink, &st_g);
-    std::sort(g_out.begin(), g_out.end(), [](const Row& a, const Row& b) {
-      return a[0].AsInt64() < b[0].AsInt64();
-    });
-
-    ASSERT_EQ(st_g, Status::kSuccess);
-    EXPECT_EQ(grouped_sink->FilteredInputRows(), 3U);
-    ASSERT_EQ(g_out.size(), 2U);
-    EXPECT_EQ(g_out[0],
-              Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{20})}));
-    EXPECT_EQ(g_out[1],
-              Row({Value(int64_t{2}), Value(int64_t{2}), Value(int64_t{70})}));
-  }
-}
-
 TEST(PipelineP3bTest, PipelineLoweringFusesFilterIntoGroupAggSink) {
   const std::string prefix = "p3b_fuse_filter_agg_" + RandomString();
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
@@ -6445,7 +6347,6 @@ TEST(PipelineP3bTest, PipelineLoweringFusesFilterIntoGroupAggSink) {
   const auto* agg_sink =
       dynamic_cast<const OocGroupAggSink*>(graph.stages[0].sink.get());
   ASSERT_NE(agg_sink, nullptr);
-  EXPECT_EQ(agg_sink->InputFilter(), nullptr);
 
   PipelineExecutor exec(&txn, std::move(graph));
   std::vector<Row> out = DrainExecutor(&exec);
@@ -17402,9 +17303,6 @@ TEST(PipelineP3bTest, UngroupedReduceStageMultiAggFilterAndNullMix) {
       sc, {},
       {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"))},
       out_sc);
-  sink.SetInputFilter(BinaryExpressionExp(ColumnValueExp("x"),
-                                          BinaryOperation::kLessThan,
-                                          ConstantValueExp(Value(10.0))));
   ASSERT_SUCCESS(sink.Init(&ctx, 1));
   DataChunk b1(sc);
   for (int i = 0; i < 8; ++i) b1.Append(Row({Value()}));
@@ -17633,36 +17531,6 @@ TEST(PipelineP3bTest, UngroupedReduceStageAtomicOomPriorNanPartialAndCancel) {
     EXPECT_EQ(ctx.lamb_agg_jit_attempts.load(), 0U);
     EXPECT_TRUE(std::isnan(row[0].AsDouble()));
     EXPECT_TRUE(std::isnan(row[1].AsDouble()));
-  }
-
-  // 4. Fused filter rejecting 100% of rows still polls cancellation once
-  //    total_input_rows_ > 0.
-  {
-    const Schema sc("d", {Column("x", ValueType::kDouble)});
-    const Schema out_sc("o", {Column("s", ValueType::kDouble)});
-    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
-    OocGroupAggSink sink(
-        sc, {},
-        {AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("x"))},
-        out_sc);
-    sink.SetInputFilter(BinaryExpressionExp(ColumnValueExp("x"),
-                                            BinaryOperation::kGreaterThan,
-                                            ConstantValueExp(Value(0.0))));
-    ASSERT_SUCCESS(sink.Init(&ctx, 1));
-
-    DataChunk warm(sc, 64);
-    for (int i = 0; i < 64; ++i) warm.Append(Row({Value(1.0)}));
-    ASSERT_SUCCESS(consume_external(sink, ctx, warm));
-
-    DataChunk rejected(sc, 1024);
-    for (int i = 0; i < 1024; ++i) rejected.Append(Row({Value(-1.0)}));
-    Transaction::ScopedThreadStatementDeadline expired(1);
-    Status last = Status::kSuccess;
-    for (int b = 0; b < 6 && last.ok(); ++b) {
-      last = consume_external(sink, ctx, rejected);
-    }
-
-    EXPECT_EQ(last.GetCode(), StatusCode::kQueryCanceled);
   }
 }
 
