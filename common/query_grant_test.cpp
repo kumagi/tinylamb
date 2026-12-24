@@ -641,4 +641,45 @@ TEST(QueryGrantTest, MaxGrantDefaultsToHalfQueryPoolAndAllowsEnvOverride) {
             QueryMemoryCoordinator::kDefaultMaxGrantBytes);
 }
 
+TEST(QueryGrantTest,
+     ColumnarCapDoesNotTriggerSpillableQueryAndFlaglessTargetClears) {
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/size_t{8} << 20, /*storage_limit_bytes=*/0,
+                 /*columnar_limit_bytes=*/size_t{256} << 10,
+                 /*check_rss_pressure=*/false);
+  const ScopeExit restore([&] { b.ResetForTest(0); });
+  QueryMemoryCoordinator coord(&b);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        coord.AcquireGrant(size_t{1} << 20, size_t{1} << 20));
+  ASSERT_TRUE(grant.TryConsume(size_t{512} << 10));
+
+  // Exhausting kColumnar pool cap must not trip kSpillableQuery trim/request.
+  Status fail_st;
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kColumnar,
+                                       size_t{512} << 10, &fail_st));
+  EXPECT_FALSE(grant.SpillRequested());
+  EXPECT_EQ(grant.GrantedBytes(), size_t{1} << 20);
+
+  // Hold the full grant resident so Phase 0 cannot trim unused credit from it
+  // when exhausting the kQuery pool cap below SoftLimit.
+  ASSERT_TRUE(grant.TryConsume(size_t{512} << 10));
+  const size_t qmax = b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  const size_t filler_bytes =
+      qmax > (size_t{1280} << 10) ? qmax - (size_t{1280} << 10) : 0;
+  ASSERT_GT(filler_bytes, 0U);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, filler,
+                        coord.AcquireGrant(filler_bytes, filler_bytes, 0));
+  ASSERT_TRUE(filler.TryConsume(filler_bytes));
+  EXPECT_FALSE(b.TryReserveWithReclaim(MemoryPoolKind::kQuery,
+                                       size_t{512} << 10, &fail_st));
+  EXPECT_TRUE(grant.SpillRequested());
+  filler.ReleaseConsumed(filler_bytes);
+  filler.ReleaseGrant();
+  // SpillRequested() invokes ResetSpillRequestedIfSubsided() internally.
+  EXPECT_FALSE(grant.SpillRequested());
+
+  grant.ReleaseConsumed(size_t{1} << 20);
+  grant.ReleaseGrant();
+}
+
 }  // namespace tinylamb

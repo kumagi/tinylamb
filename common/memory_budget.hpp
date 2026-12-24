@@ -290,6 +290,7 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   [[nodiscard]] bool CanReserve(size_t bytes) const noexcept {
     return CanReserve(MemoryPoolKind::kQuery, bytes);
   }
+  [[nodiscard]] bool IsQueryRequestTight(size_t bytes) const noexcept;
   [[nodiscard]] bool TryReserve(MemoryPoolKind pool, size_t bytes,
                                 bool respect_soft_limit = true) noexcept;
   [[nodiscard]] bool TryReserveNoFault(MemoryPoolKind pool, size_t bytes,
@@ -311,6 +312,7 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
     ReclaimPhase phase{ReclaimPhase::kRequestSpill};
     bool from_pressure{false};
     bool from_waiter{false};
+    size_t request_bytes{0};
   };
   [[nodiscard]] static ReclaimCallContext CurrentReclaimContext() noexcept;
 

@@ -703,6 +703,19 @@ bool ProcessMemoryBudget::CanReserve(MemoryPoolKind pool,
   return !check_rss_pressure_.load(kAcq) || bytes <= RssHeadroom(true);
 }
 
+bool ProcessMemoryBudget::IsQueryRequestTight(size_t bytes) const noexcept {
+  if (bytes == 0 || limit_.load(kAcq) == 0) {
+    return false;
+  }
+  if (ExceedsBudget(total_used_.load(kAcq), bytes, SoftLimit(),
+                    SumOtherPoolFloors(MemoryPoolKind::kQuery, true))) {
+    return true;
+  }
+  const size_t qcap = PoolLimitFor(MemoryPoolKind::kQuery);
+  return qcap > 0 &&
+         ExceedsBudget(PoolUsed(MemoryPoolKind::kQuery), bytes, qcap);
+}
+
 bool ProcessMemoryBudget::TryReserveNoFault(MemoryPoolKind pool, size_t bytes,
                                             bool respect_soft_limit) noexcept {
   if (bytes == 0) {
@@ -1029,6 +1042,7 @@ size_t ProcessMemoryBudget::InvokeReclaimHooks(size_t target_bytes) noexcept {
             .phase = ReclaimPhase::kRequestSpill,
             .from_pressure = UnderMemoryPressure(),
             .from_waiter = ActiveReleaseWaiters() > 0,
+            .request_bytes = target_bytes,
         };
         size_t reclaimed = 0;
         for (ReclaimStage stage :
@@ -1105,8 +1119,12 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(MemoryPoolKind pool,
     return pu > cap ? SatAdd(pu - cap, bytes) : SatSub(bytes, cap - pu);
   };
   size_t p_need = pool_need();
-  if (pool == MemoryPoolKind::kStorage && p_need > 0) {
-    (void)InvokeReclaimStage(ReclaimStage::kCleanStorage, p_need);
+  if ((pool == MemoryPoolKind::kStorage || pool == MemoryPoolKind::kColumnar) &&
+      p_need > 0) {
+    const ReclaimStage stage = pool == MemoryPoolKind::kColumnar
+                                   ? ReclaimStage::kColumnar
+                                   : ReclaimStage::kCleanStorage;
+    (void)InvokeReclaimStage(stage, p_need);
     if (TryReserveNoFault(pool, bytes, true)) {
       return true;
     }
@@ -1115,8 +1133,12 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(MemoryPoolKind pool,
     }
     p_need = 0;
   }
+  const size_t soft = SoftLimit();
+  const bool soft_exceeded =
+      soft > 0 && ExceedsBudget(total_used_.load(kAcq), bytes, soft,
+                                SumOtherPoolFloors(pool, true));
   size_t target = std::max(bytes, p_need);
-  if (const size_t soft = SoftLimit(); soft > 0) {
+  if (soft > 0) {
     const size_t u = total_used_.load(kAcq);
     target = std::max(
         target, SatAdd(SatSub(u, soft) + SatSub(SumOtherPoolFloors(pool, true),
@@ -1126,7 +1148,18 @@ bool ProcessMemoryBudget::TryReserveWithReclaim(MemoryPoolKind pool,
   // Untracked RSS (rss - TotalUsed) is excluded from the hook target (MB-2),
   // and tracked > RssWarnLimit (0.875M) is already dominated by SatSub(u, soft)
   // (0.80M) above. ReleaseFreeHeapToOs() below handles retained untracked heap.
-  (void)InvokeReclaimHooks(target);
+  // Skip kSpillableQuery on pure RSS failures (p_need == 0 && !soft_exceeded)
+  // or non-kQuery pool-cap deficits because trimming unused kQuery credit
+  // cannot reduce process RSS or another pool's usage.
+  if ((p_need == 0 && !soft_exceeded && check_rss_pressure_.load(kAcq)) ||
+      (pool != MemoryPoolKind::kQuery && p_need > 0 && !soft_exceeded)) {
+    (void)InvokeReclaimStage(ReclaimStage::kColumnar, target);
+    if (!TryReserveNoFault(pool, bytes, true)) {
+      (void)InvokeReclaimStage(ReclaimStage::kCleanStorage, target);
+    }
+  } else {
+    (void)InvokeReclaimHooks(target);
+  }
   if (TryReserveNoFault(pool, bytes, true)) {
     return true;
   }

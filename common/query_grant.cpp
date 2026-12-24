@@ -119,6 +119,7 @@ struct QueryMemoryGrant::ReclaimState {
   std::mutex meta_mu;
   uint64_t epoch_and_flags{0};
   size_t reclaim_target_bytes{0};
+  size_t reclaim_request_bytes{0};
 
   void BumpPendingBitLocked() noexcept {
     spill_state.store((spill_state.load(kRlx) | 1ULL) + 2ULL, kRel);
@@ -127,7 +128,7 @@ struct QueryMemoryGrant::ReclaimState {
   // Level-based per-epoch target (MB-2): newer epochs replace stale targets
   // instead of summing them across repeated probes.
   void Request(uint64_t epoch, size_t bytes, bool from_pressure,
-               bool from_waiter) noexcept {
+               bool from_waiter, size_t request_bytes = 0) noexcept {
     if (bytes == 0) {
       return;
     }
@@ -136,6 +137,7 @@ struct QueryMemoryGrant::ReclaimState {
     std::scoped_lock lk(meta_mu);
     if (epoch == 0) {
       reclaim_target_bytes = std::max(reclaim_target_bytes, bytes);
+      reclaim_request_bytes = std::max(reclaim_request_bytes, request_bytes);
       BumpPendingBitLocked();
       return;
     }
@@ -145,10 +147,12 @@ struct QueryMemoryGrant::ReclaimState {
     }
     if (epoch == cur_ep) {
       reclaim_target_bytes = std::max(reclaim_target_bytes, bytes);
+      reclaim_request_bytes = std::max(reclaim_request_bytes, request_bytes);
       epoch_and_flags |= flags;
     } else {
       epoch_and_flags = (epoch << 2) | flags;
       reclaim_target_bytes = bytes;
+      reclaim_request_bytes = request_bytes;
     }
     BumpPendingBitLocked();
   }
@@ -233,14 +237,20 @@ void QueryMemoryGrant::ResetSpillRequestedIfSubsided() const noexcept {
   const uint64_t ef = reclaim_state_->epoch_and_flags;
   const bool from_pressure = (ef & 1ULL) != 0;
   const bool from_waiter = (ef & 2ULL) != 0;
+  const bool flagless_subsided =
+      !from_pressure && !from_waiter &&
+      reclaim_state_->reclaim_request_bytes > 0 && budget_ != nullptr &&
+      !budget_->IsQueryRequestTight(reclaim_state_->reclaim_request_bytes);
   const bool drop_target =
-      !under_pressure && (from_pressure || (from_waiter && !waiters));
+      !under_pressure && (from_pressure || (from_waiter && !waiters) ||
+                          (!waiters && flagless_subsided));
   if (!drop_target &&
       (reclaim_state_->reclaim_target_bytes != 0 || under_pressure)) {
     return;
   }
   if (drop_target) {
     reclaim_state_->reclaim_target_bytes = 0;
+    reclaim_state_->reclaim_request_bytes = 0;
   }
   reclaim_state_->spill_state.store(state & ~1ULL, kRel);
 }
@@ -432,7 +442,7 @@ QueryMemoryGrant::QueryMemoryGrant(ProcessMemoryBudget* budget,
                                   /*record_telemetry=*/false);
           }
           st->Request(rctx.epoch, target_bytes, rctx.from_pressure,
-                      rctx.from_waiter);
+                      rctx.from_waiter, rctx.request_bytes);
           return 0;
         },
         {}, std::move(used_hint));
