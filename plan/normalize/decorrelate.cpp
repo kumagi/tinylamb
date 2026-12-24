@@ -75,10 +75,23 @@ bool ColMatchesSet(const Col& c, const StrSet& rels,
   return !c.name.empty() && bare_synth_lower.contains(AsciiToLower(c.name));
 }
 
+bool ExprHasLambda(const Expr& e) {  // NOLINT(misc-no-recursion)
+  if (!e) {
+    return false;
+  }
+  if (e->Type() == TT::kLambdaExp) {
+    return true;
+  }
+  return rg::any_of(ExpressionChildren(e), ExprHasLambda);
+}
+
 bool ExprTouchesScope(const Expr& e, const StrSet& rels,
                       const StrSet& bare_synth_lower) {
   if (!e || (rels.empty() && bare_synth_lower.empty())) {
     return false;
+  }
+  if (ExprHasLambda(e)) {
+    return true;
   }
   return rg::any_of(e->TouchedColumns(), [&](const Col& c) {
     return ColMatchesSet(c, rels, bare_synth_lower);
@@ -1428,6 +1441,10 @@ void CollectCorrelatedColsFromExpr(const Expr& e, const StrSet& outer_set,
   if (!e) {
     return;
   }
+  if (ExprHasLambda(e)) {
+    *ambiguous_bare_out = true;
+    return;
+  }
   for (const Col& c : e->TouchedColumns()) {
     if (!c.schema.empty()) {
       if (outer_set.contains(c.schema)) {
@@ -1582,6 +1599,9 @@ bool ExprObservesCaseOfCol(const Expr& e,  // NOLINT(misc-no-recursion)
       return ExprObservesCaseOfCol(u.Child(), col, ctx_memo, true);
     }
   }
+  if (e->Type() == TT::kLambdaExp) {
+    return true;
+  }
   for (const Expr& ch : ExpressionChildren(e)) {
     if (ExprObservesCaseOfCol(ch, col, ctx_memo, false)) {
       return true;
@@ -1622,6 +1642,133 @@ bool NodeObservesCaseOfCol(
   });
 }
 
+bool CorrEqGroupingCollationSafe(const CorrEq& eq,
+                                 const cascades::Memo* ctx_memo) {
+  if (!eq.both_cols) {
+    return false;
+  }
+  const Collation outer_expr_coll =
+      ExprOperandCollation(eq.outer_expr, ctx_memo)
+          .value_or(CollationOfExpression(eq.outer_expr));
+  const Collation inner_expr_coll =
+      ExprOperandCollation(eq.inner_expr, ctx_memo)
+          .value_or(CollationOfExpression(eq.inner_expr));
+  if (outer_expr_coll != inner_expr_coll) {
+    return false;
+  }
+  if (ctx_memo == nullptr) {
+    return CollationOfExpression(eq.outer_expr) == Collation::kNone &&
+           CollationOfExpression(eq.inner_expr) == Collation::kNone;
+  }
+  const auto& schemas = ctx_memo->GetTableSchemas();
+  const auto iit = schemas.find(eq.inner_col.schema);
+  const auto oit = schemas.find(eq.outer_col.schema);
+  if (iit == schemas.end() || oit == schemas.end()) {
+    return false;
+  }
+  const Column* imeta = rd::LookupSchemaCol(iit->second, eq.inner_col.name);
+  const Column* ometa = rd::LookupSchemaCol(oit->second, eq.outer_col.name);
+  if (imeta == nullptr || ometa == nullptr) {
+    return false;
+  }
+  return imeta->Type() == ometa->Type() &&
+         imeta->IsUnsigned() == ometa->IsUnsigned() &&
+         imeta->IsBool() == ometa->IsBool() &&
+         imeta->GetCollation() == ometa->GetCollation();
+}
+
+bool HasBareInnerOuterNameCollision(const LogicalNode& outer,
+                                    const LogicalNode& inner,
+                                    const cascades::Memo* ctx_memo) {
+  const std::vector<Col> outer_cols = CollectNodeOutputCols(outer, ctx_memo);
+  const std::vector<Col> inner_cols = CollectNodeOutputCols(inner, ctx_memo);
+  if (outer_cols.empty() || inner_cols.empty()) {
+    return ctx_memo != nullptr;
+  }
+  StrSet outer_names;
+  for (const Col& oc : outer_cols) {
+    outer_names.insert(AsciiToLower(oc.name));
+  }
+  return rg::any_of(inner_cols, [&](const Col& ic) {
+    return ic.schema.empty() && outer_names.contains(AsciiToLower(ic.name));
+  });
+}
+
+// Verifies that a FLOAT64/DOUBLE outer column is not observed with
+// zero-sign-sensitive semantics inside `inner`, because `D = Distinct(A)`
+// folds -0.0 and +0.0 into a single representative.
+bool ExprObservesFloatZeroSignOfCol(const Expr& e,  // NOLINT(misc-no-recursion)
+                                    const Col& col,
+                                    bool in_sign_insensitive_cmp = false) {
+  if (!e) {
+    return false;
+  }
+  if (e->Type() == TT::kColumnValue) {
+    return SameColCi(e->AsColumnValue().GetColumnName(), col) &&
+           !in_sign_insensitive_cmp;
+  }
+  if (e->Type() == TT::kBinaryExp) {
+    const BO op = e->AsBinaryExpression().Op();
+    const bool is_cmp =
+        op == BO::kEquals || op == BO::kNotEquals || op == BO::kLessThan ||
+        op == BO::kLessThanEquals || op == BO::kGreaterThan ||
+        op == BO::kGreaterThanEquals || op == BO::kIsDistinctFrom ||
+        op == BO::kIsNotDistinctFrom;
+    if (is_cmp) {
+      const auto& b = e->AsBinaryExpression();
+      return ExprObservesFloatZeroSignOfCol(b.Left(), col, true) ||
+             ExprObservesFloatZeroSignOfCol(b.Right(), col, true);
+    }
+  }
+  if (e->Type() == TT::kUnaryExp) {
+    const auto& u = e->AsUnaryExpression();
+    if (u.Op() == UO::kIsNull || u.Op() == UO::kIsNotNull) {
+      return ExprObservesFloatZeroSignOfCol(u.Child(), col, true);
+    }
+  }
+  if (e->Type() == TT::kLambdaExp) {
+    return true;
+  }
+  for (const Expr& ch : ExpressionChildren(e)) {
+    if (ExprObservesFloatZeroSignOfCol(ch, col, false)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool NodeObservesFloatZeroSignOfCol(
+    const LogicalNode& node,  // NOLINT(misc-no-recursion)
+    const Col& col) {
+  if (ExprObservesFloatZeroSignOfCol(node.scan_filter, col)) {
+    return true;
+  }
+  const LE& e = node.expr;
+  if ((e.predicate && ExprObservesFloatZeroSignOfCol(*e.predicate, col)) ||
+      (e.demand_guard &&
+       ExprObservesFloatZeroSignOfCol(*e.demand_guard, col))) {
+    return true;
+  }
+  for (const NamedExpression& ne : e.target_list) {
+    if (ExprObservesFloatZeroSignOfCol(ne.expression, col)) {
+      return true;
+    }
+  }
+  for (const Expr& g : e.grouping_sets) {
+    if (ExprObservesFloatZeroSignOfCol(g, col)) {
+      return true;
+    }
+  }
+  for (const Expr& p : e.partition_by) {
+    if (ExprObservesFloatZeroSignOfCol(p, col)) {
+      return true;
+    }
+  }
+  return rg::any_of(node.kids, [&](const NodePtr& k) {
+    return k && NodeObservesFloatZeroSignOfCol(*k, col);
+  });
+}
+
 bool DomainColsCollationSafe(const std::vector<Col>& corr_cols,
                              const LogicalNode& inner,
                              const cascades::Memo* ctx_memo) {
@@ -1638,10 +1785,17 @@ bool DomainColsCollationSafe(const std::vector<Col>& corr_cols,
       continue;
     }
     const Column* meta = rd::LookupSchemaCol(it->second, c.name);
-    if (meta != nullptr && meta->Type() == ValueType::kVarChar &&
+    if (meta == nullptr) {
+      continue;
+    }
+    if (meta->Type() == ValueType::kVarChar &&
         meta->GetCollation() ==
             static_cast<uint8_t>(Collation::kCaseInsensitive) &&
         NodeObservesCaseOfCol(inner, c, ctx_memo)) {
+      return false;
+    }
+    if (meta->Type() == ValueType::kDouble &&
+        NodeObservesFloatZeroSignOfCol(inner, c)) {
       return false;
     }
   }
@@ -1676,7 +1830,15 @@ bool TryDecorrelateSelection(NodePtr& node, JoinKind kind,
   Exprs local_conjs;
   SplitCorrelationConjuncts(*inner->expr.predicate, outer_set, outer_bare_synth,
                             inner_set, &corr_conjs, &local_conjs);
-  if (corr_conjs.empty() || !AllSafeForPushdown(ctx_memo, corr_conjs)) {
+  if (corr_conjs.empty() || !AllSafeForPushdown(ctx_memo, corr_conjs) ||
+      !AllSafeForPushdown(ctx_memo, local_conjs)) {
+    return false;
+  }
+  const bool exposes_rhs = kind == JoinKind::kInner ||
+                           kind == JoinKind::kLeftOuter ||
+                           kind == JoinKind::kSingle;
+  if (exposes_rhs && HasBareInnerOuterNameCollision(
+                         *node->kids[0], *inner->kids[0], ctx_memo)) {
     return false;
   }
   const bool wrap_is_true =
@@ -1787,7 +1949,8 @@ bool TryDecorrelateProjectionOverSelection(NodePtr& node, JoinKind kind,
   Exprs local_conjs;
   SplitCorrelationConjuncts(*sel->expr.predicate, outer_set, outer_bare_synth,
                             inner_set, &corr_conjs, &local_conjs);
-  if (corr_conjs.empty() || !AllSafeForPushdown(ctx_memo, corr_conjs)) {
+  if (corr_conjs.empty() || !AllSafeForPushdown(ctx_memo, corr_conjs) ||
+      !AllSafeForPushdown(ctx_memo, local_conjs)) {
     return false;
   }
   StrSet projected_cols;
@@ -1812,6 +1975,13 @@ bool TryDecorrelateProjectionOverSelection(NodePtr& node, JoinKind kind,
         }
       }
     }
+  }
+  const bool exposes_rhs = kind == JoinKind::kInner ||
+                           kind == JoinKind::kLeftOuter ||
+                           kind == JoinKind::kSingle;
+  if (exposes_rhs &&
+      HasBareInnerOuterNameCollision(*node->kids[0], *inner, ctx_memo)) {
+    return false;
   }
   NodePtr base = std::move(sel->kids[0]);
   if (!local_conjs.empty()) {
@@ -1912,14 +2082,15 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
   SplitCorrelationConjuncts(*sel_or_base->expr.predicate, outer_set,
                             outer_bare_synth, inner_set, &corr_conjs,
                             &local_conjs);
-  if (corr_conjs.empty() || !AllSafeForPushdown(ctx_memo, corr_conjs)) {
+  if (corr_conjs.empty() || !AllSafeForPushdown(ctx_memo, corr_conjs) ||
+      !AllSafeForPushdown(ctx_memo, local_conjs)) {
     return false;
   }
   std::vector<CorrEq> eqs;
   eqs.reserve(corr_conjs.size());
   for (const Expr& cc : corr_conjs) {
     auto eq = ExtractCorrEq(cc, outer_set, outer_bare_synth, inner_set);
-    if (!eq.has_value()) {
+    if (!eq.has_value() || !CorrEqGroupingCollationSafe(*eq, ctx_memo)) {
       return false;
     }
     eqs.push_back(std::move(*eq));
@@ -2027,6 +2198,13 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
     return false;
   }
 
+  const bool exposes_rhs = kind == JoinKind::kInner ||
+                           kind == JoinKind::kLeftOuter ||
+                           kind == JoinKind::kSingle;
+  if (!is_global && exposes_rhs &&
+      HasBareInnerOuterNameCollision(*node->kids[0], *agg, ctx_memo)) {
+    return false;
+  }
   // Subcase D2 precondition check before mutating `node`.
   std::vector<Col> d2_outer_cols;
   if (is_global && !need_magic_for_having &&
@@ -2228,6 +2406,9 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
                                const cascades::Memo* ctx_memo,
                                const DecorrelateOptions& options,
                                const StrSet& outer_bare_synth) {
+  if (kind == JoinKind::kNullAwareAnti) {
+    return false;
+  }
   const StrSet outer_set(node->kids[0]->relations.begin(),
                          node->kids[0]->relations.end());
   NodePtr& inner = node->kids[1];
@@ -2246,8 +2427,13 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
   // Correlated children fall through to TryPushDependentJoin so D is pushed
   // beneath kEmpty (keeping ImplEmpty's child self-contained and optimizable).
   if (limit_count.has_value() && *limit_count == 0) {
+    const bool exposes_rhs = kind == JoinKind::kInner ||
+                             kind == JoinKind::kLeftOuter ||
+                             kind == JoinKind::kSingle;
     if (NodeRefsScope(*inner->kids[0], outer_set, outer_bare_synth) ||
-        !SubtreeCannotThrow(*inner->kids[0], ctx_memo)) {
+        !SubtreeCannotThrow(*inner->kids[0], ctx_memo) ||
+        (exposes_rhs && HasBareInnerOuterNameCollision(
+                            *node->kids[0], *inner->kids[0], ctx_memo))) {
       return false;
     }
     NodePtr empty_inner = MakeUnaryLogicalNode(
@@ -2312,7 +2498,8 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
   SplitCorrelationConjuncts(*(*below)->expr.predicate, outer_set,
                             outer_bare_synth, inner_set, &corr_conjs,
                             &local_conjs);
-  if (corr_conjs.empty() || !AllSafeForPushdown(ctx_memo, corr_conjs)) {
+  if (corr_conjs.empty() || !AllSafeForPushdown(ctx_memo, corr_conjs) ||
+      !AllSafeForPushdown(ctx_memo, local_conjs)) {
     return false;
   }
 
@@ -2356,13 +2543,20 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
       (with_ties && (order_terms.empty() || limit_offset > 0))) {
     return false;
   }
+  const bool exposes_rhs = kind == JoinKind::kInner ||
+                           kind == JoinKind::kLeftOuter ||
+                           kind == JoinKind::kSingle;
+  if (exposes_rhs && HasBareInnerOuterNameCollision(
+                         *node->kids[0], *(*below)->kids[0], ctx_memo)) {
+    return false;
+  }
   std::vector<CorrEq> eqs;
   Exprs part_exprs;
   eqs.reserve(corr_conjs.size());
   part_exprs.reserve(corr_conjs.size());
   for (const Expr& cc : corr_conjs) {
     auto eq = ExtractCorrEq(cc, outer_set, outer_bare_synth, inner_set);
-    if (!eq.has_value()) {
+    if (!eq.has_value() || !CorrEqGroupingCollationSafe(*eq, ctx_memo)) {
       return false;
     }
     part_exprs.push_back(eq->inner_expr);
@@ -2537,6 +2731,23 @@ bool CanPushDependentJoin(const LogicalNode& e,  // NOLINT(misc-no-recursion)
             return false;
           }
         }
+        bool unused_present = false;
+        std::vector<Col> placeholder_d;
+        placeholder_d.reserve(corr_cols.size());
+        for (size_t i = 0; i < corr_cols.size(); ++i) {
+          placeholder_d.emplace_back("", "__corr_d_check_" + std::to_string(i));
+        }
+        std::vector<NamedExpression> subst_check = le.target_list;
+        for (NamedExpression& ne : subst_check) {
+          ne.expression =
+              SubstituteExprCols(ne.expression, corr_cols, placeholder_d);
+        }
+        if (!BuildGlobalAggGuardedOutputs({}, subst_check, placeholder_d,
+                                          "__corr_present_check",
+                                          &unused_present)
+                 .has_value()) {
+          return false;
+        }
       }
       return CanPushDependentJoin(*e.kids[0], corr_cols, ctx_memo, depth + 1);
     }
@@ -2671,6 +2882,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
   if (op == LO::kEmpty) {
     PushResult ch =
         PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
+    if (!ch.node) {
+      return {};
+    }
     return PushResult{
         .node = MakeUnaryLogicalNode(LE{.operation = LO::kEmpty},
                                      std::move(ch.node), "djoin_empty"),
@@ -2690,6 +2904,15 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
         } else {
           local_conjs.push_back(c);
         }
+      }
+      if (!local_conjs.empty() && !AllSafeForPushdown(ctx_memo, local_conjs)) {
+        // Keep unsafe inner-only conjuncts in the D ⋈ base inner join
+        // predicate so sibling rejection continues to suppress errors under
+        // tolerant evaluation.
+        for (Expr& lc : local_conjs) {
+          corr_conjs.push_back(std::move(lc));
+        }
+        local_conjs.clear();
       }
       NodePtr base = std::move(e->kids[0]);
       if (!local_conjs.empty()) {
@@ -2716,6 +2939,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
     }
     PushResult ch =
         PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
+    if (!ch.node) {
+      return {};
+    }
     Expr pred = SubstituteExprCols(*e->expr.predicate, corr_cols, ch.d_cols);
     NodePtr sel = MakeUnaryLogicalNode(
         LE{.operation = LO::kSelection, .predicate = std::move(pred)},
@@ -2726,6 +2952,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
   if (op == LO::kProjection) {
     PushResult ch =
         PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
+    if (!ch.node) {
+      return {};
+    }
     std::vector<NamedExpression> targets;
     targets.reserve(ch.d_cols.size() + e->expr.target_list.size());
     for (const Col& dc : ch.d_cols) {
@@ -2744,6 +2973,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
   if (op == LO::kDistinct) {
     PushResult ch =
         PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
+    if (!ch.node) {
+      return {};
+    }
     LE dle = std::move(e->expr);
     dle.output_schema = Schema{};
     if (!dle.target_list.empty()) {
@@ -2766,6 +2998,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
   if (op == LO::kWindow) {
     PushResult ch =
         PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
+    if (!ch.node) {
+      return {};
+    }
     LE wle = std::move(e->expr);
     wle.output_schema = Schema{};
     for (NamedExpression& ne : wle.target_list) {
@@ -2803,6 +3038,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
   if (op == LO::kSort) {
     PushResult ch =
         PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
+    if (!ch.node) {
+      return {};
+    }
     LE sle = std::move(e->expr);
     sle.output_schema = Schema{};
     std::vector<NamedExpression> keys;
@@ -2848,6 +3086,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
     if (limit_count.has_value() && *limit_count == 0) {
       PushResult ch =
           PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
+      if (!ch.node) {
+        return {};
+      }
       return PushResult{
           .node = MakeUnaryLogicalNode(LE{.operation = LO::kEmpty},
                                        std::move(ch.node), "djoin_lim0_empty"),
@@ -2881,6 +3122,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
     }
     PushResult ch =
         PushDependentJoin(tmpl, std::move(base), corr_cols, ctx_memo);
+    if (!ch.node) {
+      return {};
+    }
     for (WindowOrderTerm& wt : order_terms) {
       wt.expression = SubstituteExprCols(wt.expression, corr_cols, ch.d_cols);
     }
@@ -2917,6 +3161,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
   if (op == LO::kUnnest) {
     PushResult ch =
         PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
+    if (!ch.node) {
+      return {};
+    }
     LE ule = std::move(e->expr);
     ule.output_schema = Schema{};
     if (ule.predicate && *ule.predicate) {
@@ -2931,6 +3178,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
   if (op == LO::kAggregation) {
     PushResult ch =
         PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
+    if (!ch.node) {
+      return {};
+    }
     const bool use_part =
         e->expr.grouping_sets.empty() && !e->expr.partition_by.empty();
     const bool is_global =
@@ -2977,6 +3227,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
     MagicDomain d_outer = tmpl.Instantiate();
     auto guarded = BuildGlobalAggGuardedOutputs(
         {}, subst_aggs, d_outer.domain_cols, present_col, &need_present);
+    if (!guarded.has_value()) {
+      return PushResult{};
+    }
     Exprs d_groups;
     std::vector<NamedExpression> agg_targets;
     d_groups.reserve(ch.d_cols.size());
@@ -3031,6 +3284,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
           PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
       PushResult rr =
           PushDependentJoin(tmpl, std::move(e->kids[1]), corr_cols, ctx_memo);
+      if (!lr.node || !rr.node) {
+        return {};
+      }
       Expr pred = orig_pred
                       ? SubstituteExprCols(orig_pred, corr_cols, lr.d_cols)
                       : nullptr;
@@ -3088,6 +3344,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
             PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
         PushResult rr =
             PushDependentJoin(tmpl, std::move(e->kids[1]), corr_cols, ctx_memo);
+        if (!lr.node || !rr.node) {
+          return {};
+        }
         Expr pred = orig_pred
                         ? SubstituteExprCols(orig_pred, corr_cols, lr.d_cols)
                         : nullptr;
@@ -3100,6 +3359,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
       if (rc) {
         PushResult rr =
             PushDependentJoin(tmpl, std::move(e->kids[1]), corr_cols, ctx_memo);
+        if (!rr.node) {
+          return {};
+        }
         Expr pred = orig_pred
                         ? SubstituteExprCols(orig_pred, corr_cols, rr.d_cols)
                         : nullptr;
@@ -3110,6 +3372,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
       }
       PushResult lr =
           PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
+      if (!lr.node) {
+        return {};
+      }
       Expr pred = orig_pred
                       ? SubstituteExprCols(orig_pred, corr_cols, lr.d_cols)
                       : nullptr;
@@ -3125,6 +3390,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
             PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
         PushResult rr =
             PushDependentJoin(tmpl, std::move(e->kids[1]), corr_cols, ctx_memo);
+        if (!lr.node || !rr.node) {
+          return {};
+        }
         Expr pred = orig_pred
                         ? SubstituteExprCols(orig_pred, corr_cols, rr.d_cols)
                         : nullptr;
@@ -3136,6 +3404,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
       }
       PushResult rr =
           PushDependentJoin(tmpl, std::move(e->kids[1]), corr_cols, ctx_memo);
+      if (!rr.node) {
+        return {};
+      }
       Expr pred = orig_pred
                       ? SubstituteExprCols(orig_pred, corr_cols, rr.d_cols)
                       : nullptr;
@@ -3152,6 +3423,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
           PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
       PushResult rr =
           PushDependentJoin(tmpl, std::move(e->kids[1]), corr_cols, ctx_memo);
+      if (!lr.node || !rr.node) {
+        return {};
+      }
       Expr pred = orig_pred
                       ? SubstituteExprCols(orig_pred, corr_cols, lr.d_cols)
                       : nullptr;
@@ -3163,6 +3437,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
     }
     PushResult lr =
         PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
+    if (!lr.node) {
+      return {};
+    }
     Expr pred = orig_pred ? SubstituteExprCols(orig_pred, corr_cols, lr.d_cols)
                           : nullptr;
     return PushResult{
@@ -3185,6 +3462,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
       const std::vector<Col> orig_cols = CollectNodeOutputCols(*br, ctx_memo);
       PushResult pr =
           PushDependentJoin(tmpl, std::move(br), corr_cols, ctx_memo);
+      if (!pr.node) {
+        return {};
+      }
       std::vector<NamedExpression> align_targets;
       align_targets.reserve(common_d.size() + orig_cols.size());
       for (size_t i = 0; i < common_d.size(); ++i) {
@@ -3212,6 +3492,9 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
   // unnesting in the same pass.
   PushResult lr =
       PushDependentJoin(tmpl, std::move(e->kids[0]), corr_cols, ctx_memo);
+  if (!lr.node) {
+    return {};
+  }
   if (e->expr.predicate && *e->expr.predicate) {
     e->expr.predicate =
         SubstituteExprCols(*e->expr.predicate, corr_cols, lr.d_cols);
@@ -3285,17 +3568,8 @@ bool TryPushDependentJoin(NodePtr& node, JoinKind kind,
     }
     if (exposes_rhs) {
       inner_cols = CollectNodeOutputCols(inner, ctx_memo);
-      if (inner_cols.empty()) {
-        return false;
-      }
-      StrSet outer_names;
-      for (const Col& oc : outer_cols) {
-        outer_names.insert(AsciiToLower(oc.name));
-      }
-      if (rg::any_of(inner_cols, [&](const Col& ic) {
-            return ic.schema.empty() &&
-                   outer_names.contains(AsciiToLower(ic.name));
-          })) {
+      if (inner_cols.empty() ||
+          HasBareInnerOuterNameCollision(outer, inner, ctx_memo)) {
         return false;
       }
     }
@@ -3309,8 +3583,12 @@ bool TryPushDependentJoin(NodePtr& node, JoinKind kind,
       .corr_cols = corr_cols,
       .demand_guard = options.demand_guard,
   };
+  NodePtr work_inner = CloneRenamedNode(*node->kids[1], {});
   PushResult pr =
-      PushDependentJoin(tmpl, std::move(node->kids[1]), corr_cols, ctx_memo);
+      PushDependentJoin(tmpl, std::move(work_inner), corr_cols, ctx_memo);
+  if (!pr.node) {
+    return false;
+  }
   Expr rejoin_pred = PairwiseNotDistinct(corr_cols, pr.d_cols);
   if (options.demand_guard) {
     rejoin_pred = CombinePreds(WrapIsTrue(options.demand_guard), rejoin_pred);
