@@ -710,6 +710,216 @@ Disassembly of section .ltext:
         any("_exec_single modules dropped to 0" in e for e in f_none_vs_reg)
     )
 
+  def test_g4_no_licm_not_null_memset_and_reduce_sel_fallback(self):
+    bad_no_licm_pre = """
+define i64 @tinylamb_scalar_stage(ptr readonly %0) #0 {
+entry:
+  br label %simd.hot.b
+simd.hot.b:
+  call void @llvm.memset.p0.i64(ptr %0, i8 0, i64 64, i1 false)
+  br label %simd.hot.b, !llvm.loop !0
+}
+attributes #0 = { "tinylamb.no_licm" }
+!0 = distinct !{!0, !1}
+!1 = !{!"llvm.licm.disable"}
+"""
+    clean_hot_post = """
+define i64 @tinylamb_scalar_stage(ptr readonly %0) {
+entry:
+  br label %simd.hot.b
+simd.hot.b:
+  %v = add <8 x i64> zeroinitializer, zeroinitializer
+  ret i64 0
+}
+"""
+    bad_rsel_post = """
+define i64 @tinylamb_reduce_stage(ptr readonly %0, i64 %1, i64 %2) {
+entry:
+  %c = icmp ne i64 %1, 0
+  br i1 %c, label %r.sel, label %r.dns
+r.sel:
+  %r = tail call i64 @tinylamb_reduce_stage_gen(ptr %0, i64 %1, i64 %2)
+  ret i64 %r
+r.dns:
+  %v = add <8 x i64> zeroinitializer, zeroinitializer
+  ret i64 0
+}
+"""
+    good_rsel_post = bad_rsel_post.replace(
+        "@tinylamb_reduce_stage_gen", "@tinylamb_reduce_stage_sel"
+    )
+    slice_rsel_post = (
+        bad_rsel_post
+        + "\ndeclare i64 @TinylambCompareText(ptr, ptr)\n"
+    )
+
+    m_bad = jg.parse_ir_module(
+        "tinylamb_scalar_stage", bad_no_licm_pre, bad_no_licm_pre
+    )
+    m_clean = jg.parse_ir_module(
+        "tinylamb_scalar_stage", clean_hot_post, clean_hot_post
+    )
+    m_rsel_bad = jg.parse_ir_module("tinylamb_reduce_stage", bad_rsel_post)
+    m_rsel_good = jg.parse_ir_module("tinylamb_reduce_stage", good_rsel_post)
+    m_rsel_slice = jg.parse_ir_module("tinylamb_reduce_stage", slice_rsel_post)
+
+    self.assertEqual(m_bad["no_licm_fn_count"], 1)
+    self.assertEqual(m_bad["not_null_memset_count"], 1)
+    self.assertEqual(m_clean["no_licm_fn_count"], 0)
+    self.assertEqual(m_clean["not_null_memset_count"], 0)
+    self.assertEqual(m_rsel_bad["reduce_sel_scalar_fallback"], 1)
+    self.assertEqual(m_rsel_good["reduce_sel_scalar_fallback"], 0)
+    self.assertEqual(m_rsel_slice["reduce_sel_scalar_fallback"], 0)
+
+    me_ok = {"total": 0, "unjustified": 0}
+    f_bad, _ = jg.evaluate_gate(
+        "G1",
+        {
+            "default": _make_corpus(
+                no_licm_fn_count=1,
+                not_null_memset_count=2,
+                reduce_sel_scalar_fallback_count=1,
+            )
+        },
+        me_ok,
+    )
+    self.assertTrue(any("no_licm_fn_count=1" in e for e in f_bad))
+    self.assertTrue(any("not_null_memset_count=2" in e for e in f_bad))
+    self.assertTrue(any("reduce_sel_scalar_fallback_count=1" in e for e in f_bad))
+
+  def test_g4_hot_loop_invariant_reload_detector(self):
+    bad_ir = """
+define i64 @tinylamb_reduce_stage(ptr nonnull readonly align 8 captures(none) dereferenceable(392) %0, i64 %1) {
+entry:
+  br label %r.vec.b
+common.ret:
+  ret i64 0
+r.vec.b:
+  %i = phi i64 [ 0, %entry ], [ %nxt, %r.vec.b ]
+  %p = getelementptr inbounds nuw i8, ptr %0, i64 328
+  %w = load i32, ptr %p, align 4
+  %dp = getelementptr inbounds [8 x i8], ptr %0, i64 %i
+  %dv = load <8 x i64>, ptr %dp, align 8
+  %nxt = add nuw i64 %i, 8
+  %c = icmp ult i64 %nxt, %1
+  br i1 %c, label %r.vec.b, label %common.ret
+}
+"""
+    good_ir = """
+define i64 @tinylamb_reduce_stage(ptr nonnull readonly align 8 captures(none) dereferenceable(392) %0, i64 %1) {
+entry:
+  %p = getelementptr inbounds nuw i8, ptr %0, i64 328
+  %w = load i32, ptr %p, align 4
+  br label %r.vec.b
+common.ret:
+  ret i64 0
+r.vec.b:
+  %i = phi i64 [ 0, %entry ], [ %nxt, %k5b.ok ]
+  %dp = getelementptr inbounds [8 x i8], ptr %0, i64 %i
+  %dv = load <8 x i64>, ptr %dp, align 8
+  %oow = icmp eq i64 %i, 999
+  br i1 %oow, label %k5b.oow, label %k5b.ok
+k5b.oow:
+  %mp = getelementptr inbounds nuw i8, ptr %0, i64 48
+  %mb = load ptr, ptr %mp, align 8
+  br label %k5b.ok
+k5b.ok:
+  %nxt = add nuw i64 %i, 8
+  %c = icmp ult i64 %nxt, %1
+  br i1 %c, label %r.vec.b, label %common.ret
+}
+"""
+    m_bad = jg.parse_ir_module("tinylamb_reduce_stage", bad_ir)
+    m_good = jg.parse_ir_module("tinylamb_reduce_stage", good_ir)
+
+    self.assertEqual(m_bad["hot_loop_invariant_reloads"], 1)
+    self.assertEqual(m_good["hot_loop_invariant_reloads"], 0)
+
+    f_inv, _ = jg.evaluate_gate(
+        "G1",
+        {"default": _make_corpus(hot_loop_invariant_reloads_stage=2)},
+        {"total": 0, "unjustified": 0},
+    )
+    self.assertTrue(any("hot_loop_invariant_reloads=2" in e for e in f_inv))
+
+  def test_g4_stage_opt_fire_rate_simd_rows_and_materialization_boundaries(self):
+    vec_ss = (
+        "define i64 @tinylamb_scalar_stage(ptr readonly %0) {\n"
+        "entry:\n"
+        "  %v = add <8 x i64> zeroinitializer, zeroinitializer\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    scalar_ga = (
+        "define i64 @tinylamb_group_agg_dense(ptr readonly %0) {\n"
+        "entry:\n"
+        "  ret i64 0\n"
+        "}\n"
+    )
+    explain_text = (
+        "Pipeline 0: Scan -> Filter -> StageMaterialize -> HashBuild\n"
+        "Pipeline 1: Scan -> HashProbe -> GroupAgg\n"
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      d_ok = root / "ok"
+      d_zero = root / "zero"
+      d_ok.mkdir()
+      d_zero.mkdir()
+      exp_path = root / "explain.txt"
+      exp_path.write_text(explain_text, encoding="utf-8")
+
+      for d, so in (
+          (d_ok, {"unchecked_proven": 0, "unchecked_guarded": 3, "in_range_detected": 0, "pow2_hints": 4}),
+          (d_zero, {"unchecked_proven": 0, "unchecked_guarded": 0, "in_range_detected": 0, "pow2_hints": 0}),
+      ):
+        (d / "tinylamb_scalar_stage-0.ll").write_text(vec_ss, encoding="utf-8")
+        (d / "tinylamb_group_agg-1.ll").write_text(scalar_ga, encoding="utf-8")
+        (d / "jit_stats-1.json").write_text(
+            json.dumps({
+                "schema": 1,
+                "kernels": [
+                    {"name": "tinylamb_scalar_stage-0", "tag": "tinylamb_scalar_stage", "tier": "A", "compiled": 1, "executed": 10, "rows": 7500},
+                    {"name": "tinylamb_group_agg-1", "tag": "tinylamb_group_agg", "tier": "A", "compiled": 1, "executed": 5, "rows": 2500},
+                ],
+                "stage_opt": so,
+            }),
+            encoding="utf-8",
+        )
+
+      c_ok = jg.analyze_dump_dir("sql", d_ok, explain_paths=[exp_path])
+      c_zero = jg.analyze_dump_dir("sql", d_zero)
+
+    self.assertEqual(c_ok["simd_executed_row_pct"], 75.0)
+    self.assertEqual(c_ok["stage_opt_fire_rate"], 7.0)
+    self.assertEqual(c_ok["materialization_boundaries_per_pipeline"], 1.5)
+    self.assertEqual(c_zero["stage_opt_fire_rate"], 0.0)
+    self.assertIsNone(c_zero["materialization_boundaries_per_pipeline"])
+
+    me_ok = {"total": 0, "unjustified": 0}
+    c_zero["obj_files_seen"] = 1
+    c_zero["obj_files_parsed"] = 1
+    c_zero["totals"]["vpcompress"] = 1
+    f_zero, _ = jg.evaluate_gate("G1", {"sql": c_zero}, me_ok)
+    c_ok["obj_files_seen"] = 1
+    c_ok["obj_files_parsed"] = 1
+    c_ok["totals"]["vpcompress"] = 1
+    f_ok, _ = jg.evaluate_gate("G1", {"sql": c_ok}, me_ok)
+    summary = jg.format_summary({
+        "gate": "G1",
+        "ok": not f_ok,
+        "corpora": {"sql": c_ok},
+        "notes": [],
+        "failures": f_ok,
+    })
+
+    self.assertTrue(any("stage_opt_fire_rate=0.0" in e for e in f_zero))
+    self.assertFalse(any("stage_opt_fire_rate" in e for e in f_ok))
+    self.assertIn("simd_rows=75.0%", summary)
+    self.assertIn("stage_opt_rate=7.00", summary)
+    self.assertIn("mat_bounds=1.50", summary)
+
 
 if __name__ == "__main__":
   unittest.main()

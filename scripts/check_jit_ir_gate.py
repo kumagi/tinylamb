@@ -59,6 +59,12 @@ ROOT = SCRIPT_DIR.parent
 GATES = ("G0", "G1", "G2", "G3", "G4", "G5")
 SCOPES = ("all", "jit_test", "sql", "tpcds", "const_div")
 COMPILE_STAGES = ("tm", "ir_build", "verify", "middle_end", "backend", "jitlink", "total")
+STAGE_OPT_FIRE_KEYS = (
+    "unchecked_proven",
+    "unchecked_guarded",
+    "in_range_detected",
+    "pow2_hints",
+)
 
 # Explicit allowlist for genuinely opaque external helpers retaining
 # `MemoryEffects::unknown()` at G1+ (entries are `rel_path:line_hint` or
@@ -132,6 +138,38 @@ _STORE_BM_RE = re.compile(r"\bstore\s+(?:atomic\s+)?i(?:8|32|64)\s+[^,\n]+,\s*pt
 _COLD_FN_SUFFIX_RE = re.compile(r"(?:_cold|_warm|_gen|_replay|_fallback|_slow)$")
 _MANGLE_SUFFIX_RE = re.compile(r"\$tl\d+$")
 
+# G4 execution-aware quality check regexes.
+_NO_LICM_MD_RE = re.compile(r'"llvm\.(?:loop\.)?licm\.disable"')
+_NO_LICM_ATTR_RE = re.compile(r'"tinylamb\.no_licm"')
+_LLVM_MEMSET_RE = re.compile(r"@llvm\.memset\.")
+_HOT_PROJ_LOOP_RE = re.compile(r"^(?:simd\.hot|stage_hot)\b", re.M)
+_REDUCE_SEL_GEN_CALL_RE = re.compile(r"@tinylamb_reduce_stage_gen\b")
+_REDUCE_SLICE_HELPER_RE = re.compile(
+    r"@Tinylamb(?:CompareText|Like|LiteralSlice|Numeric|Decimal)\b"
+)
+_BB_LABEL_RE = re.compile(r"^([A-Za-z0-9_.$][A-Za-z0-9_.$-]*):(?:\s*;.*)?$")
+_SSA_DEF_RE = re.compile(r"^\s*(%[A-Za-z0-9_.$]+)\s*=")
+_BR_TARGET_RE = re.compile(r"\blabel\s+%([A-Za-z0-9_.$-]+)")
+_LOAD_INST_RE = re.compile(
+    r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*load\s+(?!volatile\b)(?!atomic\b)"
+    r"[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b"
+)
+_GEP_CONST_RE = re.compile(
+    r"^\s*(%[A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+(?:(?:inbounds|nuw|nusw)\s+)*"
+    r"[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)((?:,\s*i\d+\s+-?\d+)+)\s*$"
+)
+_STORE_PTR_RE = re.compile(r"^\s*store\s+(?:volatile\s+|atomic\s+)?[^,\n]+,\s*ptr\s+(%[A-Za-z0-9_.$]+)\b")
+_READONLY_PARAM_RE = re.compile(r"\bptr\b(?=[^,]*\breadonly\b)[^,]*(%[A-Za-z0-9_.$]+)")
+_COLD_LOOP_BB_RE = re.compile(
+    r"^(?:k5b\.|dk\.miss|dk\.mchk|dk\.mst|dk\.null|exact\.|lazy\.exact|"
+    r"overflow|reject|slow|deopt|oob|err|fail|miss|rsel\.t|s7\.sp)"
+)
+_EXPLAIN_PIPELINE_RE = re.compile(r"\b(?:Pipeline|Stage)\s*(?:#|\d+|\[)", re.I)
+_EXPLAIN_MAT_BOUND_RE = re.compile(
+    r"\b(?:Materialize|StageMaterialize|HashBuild|HashJoinBuild|HashAggregate|"
+    r"GroupAgg|ExternalSort|SortSink|TopNSink|SpillSink|WindowSink)\b"
+)
+
 # ---------------------------------------------------------------------------
 # llvm-objdump regexes
 # ---------------------------------------------------------------------------
@@ -169,6 +207,263 @@ def _iter_ir_functions(ir: str) -> Iterable[tuple[str, str]]:
     end = ir.find("\n}", start)
     body = ir[start:end if end >= 0 else len(ir)]
     yield name, body
+
+
+def _iter_ir_functions_with_header(ir: str) -> Iterable[tuple[str, str, str]]:
+  """Yield `(fn_name, header, body_text)` for each `define` in an IR module."""
+  for m in _DEFINE_FN_RE.finditer(ir):
+    hdr = m.group(1)
+    name = m.group(2) or m.group(3)
+    start = m.end()
+    end = ir.find("\n}", start)
+    body = ir[start:end if end >= 0 else len(ir)]
+    yield name, hdr, body
+
+
+def _split_basic_blocks(body: str) -> list[tuple[str, list[str]]]:
+  """Split an LLVM function body into ordered `(label, lines)` basic blocks."""
+  blocks: list[tuple[str, list[str]]] = []
+  cur_label: str | None = None
+  cur_lines: list[str] = []
+  for ln in body.splitlines():
+    m = _BB_LABEL_RE.match(ln)
+    if m:
+      if cur_label is not None:
+        blocks.append((cur_label, cur_lines))
+      elif any(s.strip() for s in cur_lines):
+        blocks.append(("entry", cur_lines))
+      cur_label = m.group(1)
+      cur_lines = []
+    else:
+      cur_lines.append(ln)
+  if cur_label is not None:
+    blocks.append((cur_label, cur_lines))
+  elif any(s.strip() for s in cur_lines):
+    blocks.append(("entry", cur_lines))
+  return blocks
+
+
+def _count_hot_loop_invariant_reloads(hdr: str, body: str) -> int:
+  """Count loop-invariant loads from readonly/unwritten bases inside hot loops.
+
+  Detects descriptor/column-pointer/literal reloads inside hot backedge loops
+  (e.g. `gep %desc, <const>` + `load`) while skipping cold OOW/miss/slow blocks
+  and ignoring loads whose base is written inside the loop or lacks a readonly
+  root.
+  """
+  blocks = _split_basic_blocks(body)
+  if not blocks:
+    return 0
+  label_to_idx = {lbl: idx for idx, (lbl, _) in enumerate(blocks)}
+  lp = hdr.find("(")
+  rp = hdr.rfind(")")
+  param_str = hdr[lp + 1:rp] if (lp >= 0 and rp > lp) else ""
+  readonly_roots: set[str] = set(_READONLY_PARAM_RE.findall(param_str))
+
+  # Track constant-offset GEP chains and loads rooted in readonly params across
+  # the whole function so we know which pointers cannot alias mutable state.
+  gep_parent: dict[str, str] = {}
+  load_src: dict[str, str] = {}
+  for _lbl, lines in blocks:
+    for ln in lines:
+      gm = _GEP_CONST_RE.match(ln)
+      if gm:
+        gep_parent[gm.group(1)] = gm.group(2)
+        continue
+      lm = _LOAD_INST_RE.match(ln)
+      if lm:
+        load_src[lm.group(1)] = lm.group(2)
+
+  def _root_ptr(var: str) -> str:
+    seen: set[str] = set()
+    cur = var
+    while cur in gep_parent and cur not in seen:
+      seen.add(cur)
+      cur = gep_parent[cur]
+    return cur
+
+  def _is_readonly_chain(var: str) -> bool:
+    seen: set[str] = set()
+    cur = var
+    while cur not in seen:
+      seen.add(cur)
+      r = _root_ptr(cur)
+      if r in readonly_roots:
+        return True
+      if r in load_src:
+        cur = load_src[r]
+        continue
+      break
+    return False
+
+  # Build CFG edges (stripping `;` comments so `; preds = ...` never creates
+  # phantom edges) and compute exact dominators so backedges are exact
+  # regardless of LLVM's basic-block layout order.
+  preds: dict[int, set[int]] = defaultdict(set)
+  edges: list[tuple[int, int]] = []
+  for idx, (_lbl, lines) in enumerate(blocks):
+    for ln in lines:
+      code = ln.split(";", 1)[0]
+      for tgt in _BR_TARGET_RE.findall(code):
+        tidx = label_to_idx.get(tgt)
+        if tidx is None:
+          continue
+        preds[tidx].add(idx)
+        edges.append((idx, tidx))
+
+  n_bb = len(blocks)
+  reachable: set[int] = {0}
+  rwork = [0]
+  succs: dict[int, list[int]] = defaultdict(list)
+  for s, d in edges:
+    succs[s].append(d)
+  while rwork:
+    cur = rwork.pop()
+    for nx in succs.get(cur, ()):
+      if nx not in reachable:
+        reachable.add(nx)
+        rwork.append(nx)
+
+  dom: dict[int, set[int]] = {0: {0}}
+  for b in reachable:
+    if b != 0:
+      dom[b] = set(reachable)
+  changed = True
+  while changed:
+    changed = False
+    for b in reachable:
+      if b == 0:
+        continue
+      rps = [p for p in preds.get(b, ()) if p in reachable]
+      if not rps:
+        continue
+      new_d = set.intersection(*(dom[p] for p in rps)) | {b}
+      if new_d != dom[b]:
+        dom[b] = new_d
+        changed = True
+
+  backedges = [
+      (src, dst)
+      for src, dst in edges
+      if src in reachable and dst in dom[src]
+  ]
+
+  loops_with_latch: list[tuple[int, int, set[int]]] = []
+  loop_headers: set[int] = set()
+  for latch, header in backedges:
+    if _COLD_LOOP_BB_RE.match(blocks[header][0]):
+      continue
+    lset = {header, latch}
+    work = [latch]
+    while work:
+      cur = work.pop()
+      if cur == header:
+        continue
+      for p in preds.get(cur, ()):
+        if p in reachable and p not in lset:
+          lset.add(p)
+          work.append(p)
+    loops_with_latch.append((header, latch, lset))
+    loop_headers.add(header)
+
+  if not loops_with_latch:
+    return 0
+
+  counted: set[tuple[int, str]] = set()
+  for header, latch, lset in loops_with_latch:
+    # Restrict to innermost hot loops (outer loops hold inner-loop preheaders
+    # where LICM intentionally sinks conditional loads).
+    if any(oh != header and oh in lset for oh in loop_headers):
+      continue
+    loop_defs: set[str] = set()
+    written_roots: set[str] = set()
+    has_ext_call = False
+    for bidx in lset:
+      lbl, lines = blocks[bidx]
+      if _COLD_LOOP_BB_RE.match(lbl):
+        continue
+      for ln in lines:
+        code = ln.split(";", 1)[0]
+        dm = _SSA_DEF_RE.match(code)
+        if dm:
+          loop_defs.add(dm.group(1))
+        sm = _STORE_PTR_RE.match(code)
+        if sm:
+          written_roots.add(_root_ptr(sm.group(1)))
+        if _CALL_OR_INVOKE_RE.search(code) and "@llvm." not in code:
+          has_ext_call = True
+    if has_ext_call:
+      continue
+
+    latch_dom = dom.get(latch, set())
+    for bidx in lset:
+      # Only count loads that unconditionally execute every iteration
+      # (dominating the loop latch), avoiding false positives on conditional
+      # or guarded cold/validity paths.
+      if bidx not in latch_dom:
+        continue
+      lbl, lines = blocks[bidx]
+      if _COLD_LOOP_BB_RE.match(lbl):
+        continue
+      for ln in lines:
+        lm = _LOAD_INST_RE.match(ln)
+        if not lm:
+          continue
+        dst, ptr = lm.group(1), lm.group(2)
+        root = _root_ptr(ptr)
+        if root in loop_defs:
+          continue
+        if root in written_roots:
+          continue
+        # Require either the pointer itself is invariant (not in loop_defs) or
+        # it is a constant-offset GEP of a loop-invariant base.
+        if ptr in loop_defs and ptr not in gep_parent:
+          continue
+        if not _is_readonly_chain(ptr):
+          continue
+        counted.add((bidx, dst))
+  return len(counted)
+
+
+def _count_reduce_sel_scalar_fallback(tag: str, post_ir: str) -> int:
+  """Detect `r.sel:` falling back to scalar `@tinylamb_reduce_stage_gen`."""
+  if tag != "tinylamb_reduce_stage":
+    return 0
+  if _REDUCE_SLICE_HELPER_RE.search(post_ir):
+    return 0
+  hits = 0
+  for fn_name, body in _iter_ir_functions(post_ir):
+    base = _MANGLE_SUFFIX_RE.sub("", fn_name)
+    if base not in ("tinylamb_reduce_stage", "tinylamb_reduce_stage_2l"):
+      continue
+    for lbl, lines in _split_basic_blocks(body):
+      if lbl == "r.sel":
+        if any(_REDUCE_SEL_GEN_CALL_RE.search(ln) for ln in lines):
+          hits += 1
+  return hits
+
+
+def parse_explain_materialization_boundaries(
+    explain_paths: Iterable[Path],
+) -> dict[str, Any]:
+  """Parse EXPLAIN [ANALYZE] logs for materialization boundaries per pipeline."""
+  pipelines = 0
+  boundaries = 0
+  files_read = 0
+  for p in sorted(set(explain_paths)):
+    if not p.is_file():
+      continue
+    files_read += 1
+    text = p.read_text(encoding="utf-8", errors="replace")
+    pipelines += len(_EXPLAIN_PIPELINE_RE.findall(text))
+    boundaries += len(_EXPLAIN_MAT_BOUND_RE.findall(text))
+  ratio = round(boundaries / pipelines, 4) if pipelines > 0 else None
+  return {
+      "files_read": files_read,
+      "pipelines": pipelines,
+      "materialization_boundaries": boundaries,
+      "materialization_boundaries_per_pipeline": ratio,
+  }
 
 
 def _exported_fn_headers(ir: str) -> dict[str, str]:
@@ -260,12 +555,32 @@ def parse_ir_module(
   null_rmw_hot = 0
   hot_alloca_post = 0
   hot_calls_post = 0
-  for fn_name, body in _iter_ir_functions(post_ir):
+  hot_loop_invariant_reloads = 0
+  not_null_memset_count = 0
+  has_hot_proj_loop = bool(
+      _HOT_PROJ_LOOP_RE.search(post_ir)
+      or (pre_ir is not None and _HOT_PROJ_LOOP_RE.search(pre_ir))
+  )
+  for fn_name, hdr, body in _iter_ir_functions_with_header(post_ir):
     if is_hot_function(fn_name):
       hot_alloca_post += len(_ALLOCA_RE.findall(body))
       hot_calls_post += len(_CALL_OR_INVOKE_RE.findall(body))
+      hot_loop_invariant_reloads += _count_hot_loop_invariant_reloads(hdr, body)
       if not is_group_agg:
         null_rmw_hot += _count_null_rmw_in_fn(body)
+      if tag == "tinylamb_scalar_stage" and has_hot_proj_loop:
+        not_null_memset_count += len(_LLVM_MEMSET_RE.findall(body))
+
+  no_licm_md = max(
+      len(_NO_LICM_MD_RE.findall(post_ir)),
+      len(_NO_LICM_MD_RE.findall(pre_ir)) if pre_ir is not None else 0,
+  )
+  no_licm_attr = max(
+      len(_NO_LICM_ATTR_RE.findall(post_ir)),
+      len(_NO_LICM_ATTR_RE.findall(pre_ir)) if pre_ir is not None else 0,
+  )
+  no_licm_fn_count = max(no_licm_md, no_licm_attr)
+  reduce_sel_scalar_fallback = _count_reduce_sel_scalar_fallback(tag, post_ir)
 
   nonnull_drop = 0
   align_drop = 0
@@ -355,6 +670,10 @@ def parse_ir_module(
       ),
       "has_avx512f": has_avx512f,
       "target_cpu": target_cpu,
+      "no_licm_fn_count": no_licm_fn_count,
+      "hot_loop_invariant_reloads": hot_loop_invariant_reloads,
+      "not_null_memset_count": not_null_memset_count,
+      "reduce_sel_scalar_fallback": reduce_sel_scalar_fallback,
   }
 
 
@@ -576,15 +895,33 @@ def _summarize_compile_ms(records: list[dict[str, Any]]) -> dict[str, Any]:
   return out
 
 
-def _load_jit_stats_with_tiers(
+def _load_jit_stats_full(
     paths: Iterable[Path],
-) -> tuple[dict[str, Any], dict[str, set[str]]]:
-  """Load `jit_stats*.json[l]` files, returning `(summary, tiers_by_name)`."""
+) -> tuple[dict[str, Any], dict[str, set[str]], dict[str, int]]:
+  """Load `jit_stats*.json[l]` files, returning `(summary, tiers_by_name, rows_by_name)`."""
   files_read = 0
   # Merge duplicate kernel entries (same (file_or_pid, name)) by summing.
   merged_by_key: dict[tuple[str, str], dict[str, Any]] = {}
   kernels: list[dict[str, Any]] = []
   tiers_by_name: dict[str, set[str]] = defaultdict(set)
+  rows_by_name: dict[str, int] = defaultdict(int)
+  stage_opt_totals: Counter[str] = Counter()
+  stage_opt_present = False
+  mat_boundaries_total = 0
+  pipelines_total = 0
+
+  def _merge_extra_obj(obj: dict[str, Any]) -> None:
+    nonlocal stage_opt_present, mat_boundaries_total, pipelines_total
+    so = obj.get("stage_opt")
+    if isinstance(so, dict):
+      stage_opt_present = True
+      for sk, sv in so.items():
+        if isinstance(sv, (int, float)):
+          stage_opt_totals[sk] += int(sv)
+    if "materialization_boundaries" in obj:
+      mat_boundaries_total += int(obj.get("materialization_boundaries", 0))
+    if "pipelines" in obj:
+      pipelines_total += int(obj.get("pipelines", 0))
 
   def _add_kernel(rec: Any, source_id: str, outer_pid: Any = None) -> None:
     if not isinstance(rec, dict):
@@ -598,6 +935,7 @@ def _load_jit_stats_with_tiers(
       tiers_by_name[name].add(raw_rec_tier.upper())
     elif int(rec.get("compiled", 0)) > 0:
       tiers_by_name[name].add("UNKNOWN")
+    rows_by_name[name] += int(rec.get("rows", 0))
     pid = rec.get("pid") if rec.get("pid") is not None else outer_pid
     key = (f"pid:{pid}" if pid is not None else f"file:{source_id}", name)
     prev = merged_by_key.get(key)
@@ -639,13 +977,16 @@ def _load_jit_stats_with_tiers(
         if line:
           obj = json.loads(line)
           if isinstance(obj, dict):
+            _merge_extra_obj(obj)
             if "kernels" in obj and isinstance(obj["kernels"], list):
               for rec in obj["kernels"]:
                 _add_kernel(rec, src_id, obj.get("pid"))
-            else:
+            elif "compiled" in obj or "name" in obj:
               _add_kernel(obj, src_id)
     else:
       obj = json.loads(text)
+      if isinstance(obj, dict):
+        _merge_extra_obj(obj)
       if isinstance(obj, dict) and isinstance(obj.get("kernels"), list):
         for rec in obj["kernels"]:
           _add_kernel(rec, src_id, obj.get("pid"))
@@ -689,6 +1030,13 @@ def _load_jit_stats_with_tiers(
     vs = tier_a["stages_ms"]["verify"]
     q13b_relax_candidate = vs["pct_of_total"] > 20.0 and vs["mean"] > 0.3
 
+  stage_opt_fires = sum(stage_opt_totals.get(k, 0) for k in STAGE_OPT_FIRE_KEYS)
+  mat_per_pipe = (
+      round(mat_boundaries_total / pipelines_total, 4)
+      if pipelines_total > 0
+      else None
+  )
+
   summary = {
       "files_read": files_read,
       "kernel_records": len(kernels),
@@ -699,13 +1047,27 @@ def _load_jit_stats_with_tiers(
       "compile_ms": compile_overall,
       "compile_ms_by_tier": compile_by_tier,
       "q13b_verify_relax_candidate": q13b_relax_candidate,
+      "stage_opt_present": stage_opt_present,
+      "stage_opt": dict(sorted(stage_opt_totals.items())),
+      "stage_opt_fires": stage_opt_fires,
+      "materialization_boundaries": mat_boundaries_total,
+      "pipelines": pipelines_total,
+      "materialization_boundaries_per_pipeline": mat_per_pipe,
   }
-  return summary, dict(tiers_by_name)
+  return summary, dict(tiers_by_name), dict(rows_by_name)
+
+
+def _load_jit_stats_with_tiers(
+    paths: Iterable[Path],
+) -> tuple[dict[str, Any], dict[str, set[str]]]:
+  """Load `jit_stats*.json[l]` files, returning `(summary, tiers_by_name)`."""
+  summary, tiers, _ = _load_jit_stats_full(paths)
+  return summary, tiers
 
 
 def load_jit_stats(paths: Iterable[Path]) -> dict[str, Any]:
   """Load `jit_stats*.json` / `*.jsonl` files and aggregate per-kernel stats."""
-  summary, _ = _load_jit_stats_with_tiers(paths)
+  summary, _, _ = _load_jit_stats_full(paths)
   return summary
 
 
@@ -753,6 +1115,7 @@ def analyze_dump_dir(
     mca_bin: str | None = None,
     mca_limit: int = 5,
     extra_stats_paths: Iterable[Path] = (),
+    explain_paths: Iterable[Path] = (),
 ) -> dict[str, Any]:
   """Analyze one `TINYLAMB_JIT_DUMP_DIR` directory."""
   ll_files = sorted(
@@ -765,7 +1128,9 @@ def analyze_dump_dir(
       dump_dir.glob("jit_stats*.jsonl")
   )
   stat_paths.extend(extra_stats_paths)
-  jit_stats, tiers_by_name = _load_jit_stats_with_tiers(stat_paths)
+  jit_stats, tiers_by_name, rows_by_name = _load_jit_stats_full(
+      stat_paths
+  )
 
   by_tag: dict[str, Counter[str]] = defaultdict(Counter)
   totals: Counter[str] = Counter()
@@ -779,6 +1144,8 @@ def analyze_dump_dir(
   const_div_ir_idiv = 0
   post_ir_hashes: set[str] = set()
   duplicate_post_modules = 0
+  executed_rows_total = 0
+  simd_executed_rows = 0
 
   for ll_path in ll_files:
     m = _TAG_SEQ_RE.match(ll_path.name)
@@ -859,13 +1226,28 @@ def analyze_dump_dir(
     totals["align_drop"] += ir_m["align_drop"]
     totals["range_md_drop"] += ir_m["range_md_drop"]
     totals["exp_fn_attr_drops"] += ir_m["exp_fn_attr_drops"]
+    totals["no_licm_fn_count"] += ir_m["no_licm_fn_count"]
+    if not is_tier_d:
+      totals["hot_loop_invariant_reloads"] += ir_m[
+          "hot_loop_invariant_reloads"
+      ]
+      if tag in ("tinylamb_scalar_stage", "tinylamb_reduce_stage"):
+        totals["hot_loop_invariant_reloads_stage"] += ir_m[
+            "hot_loop_invariant_reloads"
+        ]
+      totals["not_null_memset_count"] += ir_m["not_null_memset_count"]
+      totals["reduce_sel_scalar_fallback_count"] += ir_m[
+          "reduce_sel_scalar_fallback"
+      ]
 
+    mod_obj_simd: bool | None = None
     if obj_path.is_file():
       obj_files_seen += 1
       if objdump_bin:
         disasm = _run_objdump(objdump_bin, obj_path)
         om = parse_objdump_text(disasm)
         obj_files_parsed += 1
+        mod_obj_simd = bool(om["has_simd"])
         tc["obj_files"] += 1
         tc["obj_simd_files"] += int(om["has_simd"])
         if has_ga_exec_single:
@@ -915,6 +1297,17 @@ def analyze_dump_dir(
                   om["_fn_asm"].get(fn["name"], []),
                   ir_m["target_cpu"] or target_cpu,
               ))
+    if not is_tier_d:
+      mod_rows = rows_by_name.get(stem, 0)
+      if mod_rows > 0:
+        executed_rows_total += mod_rows
+        mod_is_simd = (
+            mod_obj_simd if mod_obj_simd is not None else ir_m["post_vec"]
+        )
+        if tag == "tinylamb_reduce_stage" and ir_m["reduce_sel_scalar_fallback"] > 0:
+          mod_is_simd = False
+        if mod_is_simd:
+          simd_executed_rows += mod_rows
 
   # Compute scalar_stage vec_files% and group_agg SIMD counts.
   ss = by_tag.get("tinylamb_scalar_stage", Counter())
@@ -978,9 +1371,27 @@ def analyze_dump_dir(
     }
 
   totals["duplicate_post_modules"] = duplicate_post_modules
+  totals["executed_rows_total"] = executed_rows_total
+  totals["simd_executed_rows"] = simd_executed_rows
   deref_pre = totals["deref_pre"]
   deref_drop_pct = (
       round(100.0 * totals["deref_drop"] / deref_pre, 2) if deref_pre > 0 else 0.0
+  )
+  simd_executed_row_pct = (
+      round(100.0 * simd_executed_rows / executed_rows_total, 2)
+      if executed_rows_total > 0
+      else None
+  )
+  stage_opt_fire_rate = (
+      round(jit_stats["stage_opt_fires"] / ss_files, 4)
+      if jit_stats.get("stage_opt_present") and ss_files > 0
+      else None
+  )
+  explain_info = parse_explain_materialization_boundaries(explain_paths)
+  mat_bounds_per_pipeline = (
+      explain_info["materialization_boundaries_per_pipeline"]
+      if explain_info["files_read"] > 0
+      else jit_stats.get("materialization_boundaries_per_pipeline")
   )
 
   return {
@@ -993,6 +1404,10 @@ def analyze_dump_dir(
       "scalar_stage_files": ss_files,
       "scalar_stage_vec_files": ss_vec,
       "scalar_stage_vec_pct": round(ss_vec_pct, 2) if ss_vec_pct is not None else None,
+      "simd_executed_row_pct": simd_executed_row_pct,
+      "stage_opt_fire_rate": stage_opt_fire_rate,
+      "materialization_boundaries_per_pipeline": mat_bounds_per_pipeline,
+      "explain_materialization": explain_info,
       "group_agg_files": ga_files,
       "group_agg_simd_files": ga_simd,
       "group_agg_single_files": ga_single_files,
@@ -1042,6 +1457,10 @@ def analyze_dump_dir(
               "movabs_total",
               "movabs_relocs", "abs64_relocs", "idiv", "udiv", "vpcompress",
               "zmm_insns", "ymm_insns", "neon_insns",
+              "no_licm_fn_count", "hot_loop_invariant_reloads",
+              "hot_loop_invariant_reloads_stage",
+              "not_null_memset_count", "reduce_sel_scalar_fallback_count",
+              "executed_rows_total", "simd_executed_rows",
           )
       },
       "by_tag": tag_summary,
@@ -1344,6 +1763,53 @@ def evaluate_gate(
                 f"{bc['group_agg_simd_files']} -> {c['group_agg_simd_files']}"
             )
 
+    # 13. G4 execution-aware quality checks (G1+):
+    #   (a) no_licm_fn_count == 0
+    #   (b) hot-loop invariant reload detection == 0 on scalar/reduce stages
+    #   (c) not_null_memset_count == 0 on proven non-null outputs
+    #   (d) stage_opt_fire_rate > 0 when stage_opt telemetry is present
+    #   (e) filtered-reduce r.sel scalar fallback == 0
+    if g >= 1:
+      no_licm = int(t.get("no_licm_fn_count", 0))
+      if no_licm > 0:
+        failures.append(
+            f"[{label}] no_licm_fn_count={no_licm} "
+            f"(llvm.licm.disable / tinylamb.no_licm must be 0 at {gate})"
+        )
+      inv_reloads = int(
+          t.get(
+              "hot_loop_invariant_reloads_stage",
+              t.get("hot_loop_invariant_reloads", 0),
+          )
+      )
+      if inv_reloads > 0:
+        failures.append(
+            f"[{label}] hot_loop_invariant_reloads={inv_reloads} "
+            f"(must be 0 at {gate})"
+        )
+      nn_memset = int(t.get("not_null_memset_count", 0))
+      if nn_memset > 0:
+        failures.append(
+            f"[{label}] not_null_memset_count={nn_memset} "
+            f"(@llvm.memset in proven non-null hot scalar stage must be 0 at {gate})"
+        )
+      if js.get("stage_opt_present") and c["scalar_stage_files"] > 0:
+        so_fires = int(js.get("stage_opt_fires", 0))
+        if so_fires == 0:
+          failures.append(
+              f"[{label}] stage_opt_fire_rate=0.0 "
+              f"(unchecked_proven/unchecked_guarded/in_range_detected/pow2_hints "
+              f"all 0 across {c['scalar_stage_files']} scalar_stage module(s); "
+              f"must be > 0 at {gate})"
+          )
+      rsel_fb = int(t.get("reduce_sel_scalar_fallback_count", 0))
+      if rsel_fb > 0:
+        failures.append(
+            f"[{label}] reduce_sel_scalar_fallback_count={rsel_fb} "
+            f"(r.sel fell back to scalar tinylamb_reduce_stage_gen; "
+            f"must be 0 at {gate})"
+        )
+
     # Track AVX-512 vpcompress across filter-bearing corpora.
     if eff_scope in ("sql", "jit_test", "all") and c["scalar_stage_files"] > 0 and c["obj_files_parsed"] > 0:
       if c["has_avx512f"] or require_vpcompress:
@@ -1428,9 +1894,16 @@ def format_summary(report: dict[str, Any]) -> str:
         if js["files_read"] > 0
         else "no-stats"
     )
+    simd_row_pct = c.get("simd_executed_row_pct")
+    simd_row_s = f"{simd_row_pct:.1f}%" if simd_row_pct is not None else "n/a"
+    so_rate = c.get("stage_opt_fire_rate")
+    so_rate_s = f"{so_rate:.2f}" if so_rate is not None else "n/a"
+    mat_pp = c.get("materialization_boundaries_per_pipeline")
+    mat_pp_s = f"{mat_pp:.2f}" if mat_pp is not None else "n/a"
     lines.append(
         f"  [{label}] mods={t['modules']} obj={c['obj_files_parsed']} "
         f"ss_vec={vp} ({c['scalar_stage_vec_files']}/{c['scalar_stage_files']}) "
+        f"simd_rows={simd_row_s} "
         f"ga_simd={c['group_agg_simd_files']}/{c['group_agg_files']} "
         f"ga_single_simd={c.get('group_agg_single_simd_files', 0)}/"
         f"{c.get('group_agg_single_files', 0)} "
@@ -1440,7 +1913,13 @@ def format_summary(report: dict[str, Any]) -> str:
         f"null_rmw={t['null_rmw_hot']} "
         f"deref={t['deref_pre']}->{t['deref_post']}(drop={t['deref_drop']}) "
         f"ltext={t['ltext_files']} movabs_reloc={t['movabs_relocs']} "
-        f"rsp={rsp} idiv={t['idiv']} vpcompress={t['vpcompress']}"
+        f"rsp={rsp} idiv={t['idiv']} vpcompress={t['vpcompress']} "
+        f"no_licm={t.get('no_licm_fn_count', 0)} "
+        f"inv_reload={t.get('hot_loop_invariant_reloads_stage', t.get('hot_loop_invariant_reloads', 0))}/"
+        f"{t.get('hot_loop_invariant_reloads', 0)} "
+        f"nn_memset={t.get('not_null_memset_count', 0)} "
+        f"rsel_fb={t.get('reduce_sel_scalar_fallback_count', 0)} "
+        f"stage_opt_rate={so_rate_s} mat_bounds={mat_pp_s}"
     )
     cm = js.get("compile_ms", {})
     if cm.get("count", 0) > 0:
@@ -1548,6 +2027,14 @@ def main(argv: list[str] | None = None) -> int:
       "(%%rsp) < 5%%.",
   )
   parser.add_argument(
+      "--explain-log",
+      action="append",
+      type=Path,
+      default=[],
+      help="Optional EXPLAIN [ANALYZE] output file(s) to report "
+      "materialization_boundaries_per_pipeline.",
+  )
+  parser.add_argument(
       "--json",
       type=Path,
       default=None,
@@ -1596,6 +2083,7 @@ def main(argv: list[str] | None = None) -> int:
         mca_bin=mca_bin,
         mca_limit=args.mca_limit,
         extra_stats_paths=extra_stats if len(args.dump_dir) == 1 else (),
+        explain_paths=args.explain_log if len(args.dump_dir) == 1 else (),
     )
 
   mem_effects = None if args.skip_source_scan else scan_memory_effects_unknown(args.root)
