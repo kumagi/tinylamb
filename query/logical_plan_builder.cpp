@@ -884,6 +884,51 @@ bool ResolveInputColumn(
   return false;
 }
 
+bool IsProvenAtMostOneRow(
+    const normalize::LogicalNode& node) {  // NOLINT(misc-no-recursion)
+  const auto& e = node.expr;
+  switch (e.operation) {
+    case cascades::LogicalOperator::kAggregation:
+      return e.grouping_sets.empty();
+    case cascades::LogicalOperator::kLimit:
+    case cascades::LogicalOperator::kTopN:
+      if (e.limit_count.has_value() && *e.limit_count <= 1 && !e.with_ties) {
+        return true;
+      }
+      return node.kids.size() == 1 && node.kids[0] &&
+             IsProvenAtMostOneRow(*node.kids[0]);
+    case cascades::LogicalOperator::kCteAnchor:
+      return node.kids.size() == 2 && node.kids[1] &&
+             IsProvenAtMostOneRow(*node.kids[1]);
+    case cascades::LogicalOperator::kProjection:
+    case cascades::LogicalOperator::kSelection:
+    case cascades::LogicalOperator::kSort:
+    case cascades::LogicalOperator::kDistinct:
+    case cascades::LogicalOperator::kWindow:
+      return node.kids.size() == 1 && node.kids[0] &&
+             IsProvenAtMostOneRow(*node.kids[0]);
+    default:
+      return false;
+  }
+}
+
+bool IsLikelyAtMostOneRowScalarQuery(const SelectStatement& q) {
+  if (!q.UnionAll().empty()) {
+    return false;
+  }
+  if (q.HasLimit() && q.Limit() <= 1 && !q.WithTies()) {
+    return true;
+  }
+  if (!q.GroupBy().empty() || q.IsGroupByAll()) {
+    return false;
+  }
+  return std::ranges::any_of(q.SelectList(),
+                             [](const NamedExpression& ne) {
+                               return ExprContainsAggregate(ne.expression);
+                             }) ||
+         ExprContainsAggregate(q.Having());
+}
+
 Expression QualifyInputExpr(  // NOLINT(misc-no-recursion)
     const Expression& expr, const std::vector<GwSourceSchema>& sources,
     bool allow_star, bool* ok, const OuterScopeFrames* outer_frames = nullptr,
@@ -1100,6 +1145,7 @@ struct LoweredSelect {
   std::vector<std::string> internal_vis_names;
   bool needs_trim{false};
   bool may_throw{false};
+  bool used_outer{false};
 };
 
 bool HasUniqueNonEmptyNames(const std::vector<std::string>& names) {
@@ -1555,6 +1601,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   std::unordered_set<std::string> seen_aliases;
   bool has_outer_join = false;
   bool may_throw = false;
+  bool used_outer = false;
   bool ok = true;
 
   for (size_t si = 0; si < select.Sources().size(); ++si) {
@@ -1795,7 +1842,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     if (!plain_raw.empty()) {
       const Expression plain_where = combine_and(plain_raw);
       Expression qualified_where = QualifyInputExpr(
-          plain_where, sources, /*allow_star=*/false, &ok, lopts.outer_frames);
+          plain_where, sources, /*allow_star=*/false, &ok, lopts.outer_frames,
+          /*synth_cols=*/nullptr, &used_outer);
       if (!ok || !qualified_where) {
         return Status::kNotImplemented;
       }
@@ -2027,7 +2075,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   };
   auto lower_query_expr =
       [&](const QueryExpression& qe, const Expression& cur_guard,
-          bool in_short_circuit, bool root_where) -> StatusOr<Expression> {
+          bool in_short_circuit, bool root_where,
+          bool allow_defer_uncorr_scalar = false) -> StatusOr<Expression> {
     if (!lopts.allow_subquery || !qe.Query() || qe.ArrayResult()) {
       return Status::kNotImplemented;
     }
@@ -2071,8 +2120,16 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     if (!qe.Exists() && sub.output_schema.ColumnCount() != 1) {
       return Status::kNotImplemented;
     }
-    const bool need_guard =
-        (!qe.Exists() && qe.Test() == nullptr) || sub.may_throw;
+    used_outer = used_outer || sub.used_outer;
+    const bool scalar_at_most_one =
+        !qe.Exists() && qe.Test() == nullptr && IsProvenAtMostOneRow(*sub.node);
+    const bool defer_uncorr_scalar = !qe.Exists() && qe.Test() == nullptr &&
+                                     !scalar_at_most_one && !sub.may_throw &&
+                                     !sub.used_outer && !in_short_circuit &&
+                                     allow_defer_uncorr_scalar;
+    const bool need_guard = (!qe.Exists() && qe.Test() == nullptr &&
+                             !scalar_at_most_one && !defer_uncorr_scalar) ||
+                            sub.may_throw;
     Expression eff_guard;
     if (need_guard && in_short_circuit) {
       if (!cur_guard ||
@@ -2081,7 +2138,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
       eff_guard = cur_guard;
     }
-    if (sub.may_throw || (!qe.Exists() && !qe.Test())) {
+    if (sub.may_throw || (!qe.Exists() && !qe.Test() && !scalar_at_most_one &&
+                          !defer_uncorr_scalar)) {
       may_throw = true;
     }
     if (qe.Exists()) {
@@ -2127,7 +2185,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
       Expression test_q =
           QualifyInputExpr(qe.Test(), sources, /*allow_star=*/false, &ok,
-                           lopts.outer_frames, &synth_cols);
+                           lopts.outer_frames, &synth_cols, &used_outer);
       if (!ok || !test_q) {
         return Status::kNotImplemented;
       }
@@ -2166,6 +2224,37 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
       return res;
     }
+    if (defer_uncorr_scalar) {
+      const std::string in_col = "__sq_" + std::to_string(state->sq_seq++);
+      const std::string val_col = "__sq_" + std::to_string(state->sq_seq++);
+      const std::string cnt_col = "__sq_cnt_" + std::to_string(state->sq_seq++);
+      rename_single_output_col(&sub, in_col);
+      std::vector<NamedExpression> agg_targets;
+      agg_targets.emplace_back(
+          val_col, AggregateExpressionExp(
+                       AggregationType::kAnyValue,
+                       ColumnValueExp(ColumnName("", in_col)), false));
+      agg_targets.emplace_back(
+          cnt_col,
+          AggregateExpressionExp(AggregationType::kCount,
+                                 ConstantValueExp(Value(int64_t{1})), false));
+      LogicalNodePtr agg_node = builder.Aggregate(
+          std::move(sub.node), {}, std::move(agg_targets), "scalar_agg");
+      current = builder.CrossJoin(std::move(current), std::move(agg_node));
+      append_synth_col(val_col, sub.output_schema.GetColumn(0));
+      append_synth_col(cnt_col,
+                       Column(ColumnName("", cnt_col), ValueType::kInt64));
+      Expression too_many = BinaryExpressionExp(
+          ColumnValueExp(ColumnName("", cnt_col)),
+          BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{1})));
+      Expression err = FunctionCallExp(
+          "error", {ConstantValueExp(Value(std::string(
+                       "Scalar subquery produced more than one row")))});
+      return Expression(std::make_shared<CaseExpression>(
+          std::vector<std::pair<Expression, Expression>>{
+              {std::move(too_many), std::move(err)}},
+          ColumnValueExp(ColumnName("", val_col))));
+    }
     const std::string sub_col = "__sq_" + std::to_string(state->sq_seq++);
     rename_single_output_col(&sub, sub_col);
     current = builder.Apply(std::move(current), std::move(sub.node),
@@ -2176,7 +2265,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   };
   auto lower_expr_with_subqueries =
       [&](auto&& self, const Expression& expr, const Expression& cur_guard,
-          bool in_short_circuit) -> StatusOr<Expression> {
+          bool in_short_circuit,
+          bool allow_defer_uncorr_scalar = false) -> StatusOr<Expression> {
     if (!expr) {
       return expr;
     }
@@ -2188,11 +2278,12 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
     if (tt == TypeTag::kQueryExp) {
       return lower_query_expr(expr->AsQueryExpression(), cur_guard,
-                              in_short_circuit, /*root_where=*/false);
+                              in_short_circuit, /*root_where=*/false,
+                              allow_defer_uncorr_scalar);
     }
     if (!select_rewrite_detail::ContainsQueryExpression(expr)) {
       return QualifyInputExpr(expr, sources, /*allow_star=*/false, &ok,
-                              lopts.outer_frames, &synth_cols);
+                              lopts.outer_frames, &synth_cols, &used_outer);
     }
     if (tt == TypeTag::kFunctionCallExp) {
       const auto& fc = static_cast<const FunctionCallExpression&>(*expr);
@@ -2211,7 +2302,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       const auto& b = expr->AsBinaryExpression();
       if (b.Op() == BinaryOperation::kOr || b.Op() == BinaryOperation::kAnd) {
         ASSIGN_OR_RETURN(Expression, lhs,
-                         self(self, b.Left(), cur_guard, in_short_circuit));
+                         self(self, b.Left(), cur_guard, in_short_circuit,
+                              allow_defer_uncorr_scalar));
         if (!ok || !lhs) {
           return Status::kNotImplemented;
         }
@@ -2222,7 +2314,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                                         : UnaryOperation::kIsNotFalse));
         const bool rhs_sc = true;
         ASSIGN_OR_RETURN(Expression, rhs,
-                         self(self, b.Right(), rhs_guard, rhs_sc));
+                         self(self, b.Right(), rhs_guard, rhs_sc, false));
         if (!ok || !rhs) {
           return Status::kNotImplemented;
         }
@@ -2237,7 +2329,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       for (const auto& [cond, res] : ce.when_clauses_) {
         ASSIGN_OR_RETURN(Expression, nc,
                          self(self, cond, prior_false,
-                              in_short_circuit || !new_whens.empty()));
+                              in_short_circuit || !new_whens.empty(),
+                              new_whens.empty() && allow_defer_uncorr_scalar));
         if (!ok || !nc) {
           return Status::kNotImplemented;
         }
@@ -2245,7 +2338,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
             prior_false, UnaryExpressionExp(nc, UnaryOperation::kIsTrue));
         ASSIGN_OR_RETURN(
             Expression, nr,
-            self(self, res, then_guard, /*in_short_circuit=*/true));
+            self(self, res, then_guard, /*in_short_circuit=*/true, false));
         if (!ok || !nr) {
           return Status::kNotImplemented;
         }
@@ -2257,7 +2350,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       if (ce.else_clause_) {
         ASSIGN_OR_RETURN(Expression, lowered_else,
                          self(self, ce.else_clause_, prior_false,
-                              /*in_short_circuit=*/true));
+                              /*in_short_circuit=*/true, false));
         if (!ok || !lowered_else) {
           return Status::kNotImplemented;
         }
@@ -2269,7 +2362,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     std::vector<Expression> kids = ExpressionChildren(expr);
     for (Expression& k : kids) {
       ASSIGN_OR_RETURN(Expression, nk,
-                       self(self, k, cur_guard, in_short_circuit));
+                       self(self, k, cur_guard, in_short_circuit,
+                            allow_defer_uncorr_scalar));
       if (!ok) {
         return Status::kNotImplemented;
       }
@@ -2302,10 +2396,40 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
     return false;
   };
+  auto all_scalars_likely_at_most_one = [](const Expression& root) -> bool {
+    if (!root) {
+      return true;
+    }
+    std::vector<Expression> stack{root};
+    while (!stack.empty()) {
+      Expression cur = std::move(stack.back());
+      stack.pop_back();
+      if (!cur) {
+        continue;
+      }
+      if (cur->Type() == TypeTag::kQueryExp) {
+        const auto& qe = cur->AsQueryExpression();
+        if (!qe.Exists() && qe.Test() == nullptr &&
+            (!qe.Query() || !IsLikelyAtMostOneRowScalarQuery(*qe.Query()))) {
+          return false;
+        }
+        continue;
+      }
+      for (const Expression& child : ExpressionChildren(cur)) {
+        stack.push_back(child);
+      }
+    }
+    return true;
+  };
   if (subq_where_conjs.size() > 1) {
-    std::stable_partition(
+    // Run EXISTS/IN first, then proven <=1-row scalar subqueries (e.g. global
+    // aggregates like TPC-DS q6's AVG), leaving possibly multi-row scalars last
+    // so tolerant WHERE ordering is preserved without losing decorrelation.
+    auto scalar_begin = std::stable_partition(
         subq_where_conjs.begin(), subq_where_conjs.end(),
         [&](const Expression& sc) { return !contains_scalar_subquery(sc); });
+    std::stable_partition(scalar_begin, subq_where_conjs.end(),
+                          all_scalars_likely_at_most_one);
   }
   for (size_t i = 0; i < subq_where_conjs.size(); ++i) {
     const Expression& sc = subq_where_conjs[i];
@@ -2325,20 +2449,28 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
       continue;
     }
+    const bool has_later_or_deferred =
+        i + 1 < subq_where_conjs.size() || !deferred_unsafe_where.empty();
     ASSIGN_OR_RETURN(
         Expression, rewritten_sc,
         lower_expr_with_subqueries(lower_expr_with_subqueries, sc, {},
-                                   /*in_short_circuit=*/false));
+                                   /*in_short_circuit=*/false,
+                                   /*allow_defer_uncorr_scalar=*/
+                                   has_later_or_deferred));
     if (!ok || !rewritten_sc) {
       may_throw = saved_may_throw || may_throw;
       return Status::kNotImplemented;
     }
+    const bool apply_threw = may_throw;
     track_safe(rewritten_sc, scope_schema);
     const bool sc_threw = may_throw;
     may_throw = saved_may_throw || sc_threw;
-    if (sc_threw &&
-        (i + 1 < subq_where_conjs.size() || !deferred_unsafe_where.empty())) {
+    if (apply_threw && has_later_or_deferred) {
       return Status::kNotImplemented;
+    }
+    if (!apply_threw && sc_threw) {
+      deferred_unsafe_where.push_back(std::move(rewritten_sc));
+      continue;
     }
     current = builder.Select(std::move(current), std::move(rewritten_sc),
                              "selection");
@@ -2575,7 +2707,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       }
       ColumnName resolved;
       if (!ResolveInputColumn(sources, cn, &resolved, lopts.outer_frames,
-                              &synth_cols) ||
+                              &synth_cols, &used_outer) ||
           (has_agg && !group_key_set.contains(CanonicalColKey(resolved)))) {
         ok = false;
         return {};
@@ -2902,8 +3034,26 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
   }
 
+  auto agg_cannot_throw = [&](const Expression& e, const Schema& sc) -> bool {
+    if (!e || e->Type() != TypeTag::kAggregateExp) {
+      return false;
+    }
+    const auto& agg = e->AsAggregateExpression();
+    if (agg.Distinct() || agg.NeedsGroupContext() || agg.HasWhereFilter() ||
+        agg.GetNullHandling() != NullHandling::kDefault) {
+      return false;
+    }
+    if (agg.GetType() != AggregationType::kCount &&
+        agg.GetType() != AggregationType::kAnyValue) {
+      return false;
+    }
+    return !agg.Child() ||
+           SafeToReduceEvaluationCountWithSchema(agg.Child(), sc);
+  };
   for (const NamedExpression& at : agg_targets) {
-    track_safe(at.expression, combined_schema);
+    if (!agg_cannot_throw(at.expression, combined_schema)) {
+      track_safe(at.expression, combined_schema);
+    }
   }
   Schema inferred_out_schema;
   Schema post_agg_schema_cache;
@@ -3127,6 +3277,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   out.internal_vis_names = std::move(internal_vis_names);
   out.needs_trim = hid_ord || renamed_vis;
   out.may_throw = may_throw;
+  out.used_outer = used_outer;
   return out;
 }
 

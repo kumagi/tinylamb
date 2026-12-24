@@ -9934,4 +9934,78 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       ProvenAtMostOneRowScalarSubqueryPrecedesMultiRowScalarAndDecorrelates) {
+  TransactionContext rw = database_->BeginContext();
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r8_d (m INT64, y INT64);");
+  (void)RunSql(engine_.get(), &rw,
+               "CREATE TABLE r8_i (cat INT64, price DOUBLE);");
+  (void)RunSql(engine_.get(), &rw,
+               "INSERT INTO r8_d VALUES (1, 2000), (2, 2001);");
+  (void)RunSql(engine_.get(), &rw,
+               "INSERT INTO r8_i VALUES (1, 10.0), (1, 20.0), (2, 5.0);");
+  ASSERT_EQ(rw.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginContext();
+  const std::string count_shape =
+      "SELECT i.cat, i.price FROM r8_d d, r8_i i "
+      "WHERE d.m = (SELECT DISTINCT d2.m FROM r8_d d2 WHERE d2.y = 2000) "
+      "AND i.cat < (SELECT COUNT(*) FROM r8_i j WHERE j.cat = i.cat);";
+  const auto exp_rows = RunSql(engine_.get(), &ro, "EXPLAIN " + count_shape);
+  std::string exp_text;
+  for (const Row& r : exp_rows) {
+    if (r.Size() > 0 && !r[0].IsNull()) {
+      exp_text += r[0].AsString() + "\n";
+    }
+  }
+  const auto rows = RunSql(engine_.get(), &ro, count_shape);
+
+  EXPECT_NE(exp_text.find("rbo:apply_decorrelate"), std::string::npos)
+      << exp_text;
+  EXPECT_EQ(exp_text.find("SCALAR_SUBQUERY("), std::string::npos) << exp_text;
+  ASSERT_EQ(rows.size(), 2U);
+
+  // Double AVG can overflow to Inf, so tolerant WHERE must still suppress it
+  // when the sibling predicate rejects the row.
+  TransactionContext rw2 = database_->BeginContext();
+  (void)RunSql(engine_.get(), &rw2,
+               "INSERT INTO r8_i VALUES (2, 1e308), (2, 1e308);");
+  ASSERT_EQ(rw2.PreCommit(), Status::kSuccess);
+  TransactionContext ro2 = database_->BeginContext();
+  const auto avg_rows =
+      RunSql(engine_.get(), &ro2,
+             "SELECT i.cat FROM r8_d d, r8_i i "
+             "WHERE i.cat = 1 "
+             "AND d.m = (SELECT DISTINCT d2.m FROM r8_d d2 WHERE d2.y = 9999) "
+             "AND i.price > 1.2 * (SELECT AVG(j.price) FROM r8_i j "
+             "                     WHERE j.cat = 2);");
+  EXPECT_TRUE(avg_rows.empty());
+
+  // Uncorrelated deferred scalar subquery returning 0 rows yields no matches,
+  // and returning >1 rows still raises an error when the row is not rejected.
+  const auto zero_rows = RunSql(
+      engine_.get(), &ro2,
+      "SELECT i.cat FROM r8_d d, r8_i i "
+      "WHERE d.m = (SELECT DISTINCT d2.m FROM r8_d d2 WHERE d2.y = 9999) "
+      "AND i.cat < (SELECT COUNT(*) FROM r8_i j WHERE j.cat = i.cat);");
+  EXPECT_TRUE(zero_rows.empty());
+
+  (void)RunSql(engine_.get(), &ro2, "INSERT INTO r8_d VALUES (3, 2000);");
+  auto multi_res = engine_->Execute(
+      ro2,
+      "SELECT i.cat FROM r8_d d, r8_i i "
+      "WHERE d.m = (SELECT DISTINCT d2.m FROM r8_d d2 WHERE d2.y = 2000) "
+      "AND i.cat < (SELECT COUNT(*) FROM r8_i j WHERE j.cat = i.cat);");
+  bool multi_failed = !multi_res.HasValue();
+  if (!multi_failed) {
+    Row r;
+    while (multi_res.Value().Next(&r)) {
+    }
+    multi_failed = multi_res.Value().GetStatus() != Status::kSuccess;
+  }
+  EXPECT_TRUE(multi_failed);
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+  EXPECT_EQ(ro2.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
