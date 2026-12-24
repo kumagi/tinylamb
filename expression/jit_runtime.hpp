@@ -101,8 +101,47 @@ class JitCacheRegistry {
                std::memory_order_relaxed)) {
     }
   }
+  void AddOrphanBytes(size_t bytes) noexcept {
+    if (bytes > 0) {
+      orphan_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+  }
+  void SubOrphanBytes(size_t bytes) noexcept {
+    if (bytes == 0) {
+      return;
+    }
+    size_t cur = orphan_bytes_.load(std::memory_order_relaxed);
+    while (cur > 0 &&
+           !orphan_bytes_.compare_exchange_weak(
+               cur, cur > bytes ? cur - bytes : 0, std::memory_order_relaxed,
+               std::memory_order_relaxed)) {
+    }
+  }
+  [[nodiscard]] size_t OrphanBytes() const noexcept {
+    return orphan_bytes_.load(std::memory_order_relaxed);
+  }
+  void AddIdlePoolBytes(size_t bytes) noexcept {
+    if (bytes > 0) {
+      idle_pool_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    }
+  }
+  void SubIdlePoolBytes(size_t bytes) noexcept {
+    if (bytes == 0) {
+      return;
+    }
+    size_t cur = idle_pool_bytes_.load(std::memory_order_relaxed);
+    while (cur > 0 &&
+           !idle_pool_bytes_.compare_exchange_weak(
+               cur, cur > bytes ? cur - bytes : 0, std::memory_order_relaxed,
+               std::memory_order_relaxed)) {
+    }
+  }
+  [[nodiscard]] size_t IdlePoolBytes() const noexcept {
+    return idle_pool_bytes_.load(std::memory_order_relaxed);
+  }
   [[nodiscard]] size_t TotalCachedBytes() const noexcept {
-    return total_cached_bytes_.load(std::memory_order_relaxed);
+    return total_cached_bytes_.load(std::memory_order_relaxed) +
+           orphan_bytes_.load(std::memory_order_relaxed);
   }
   [[nodiscard]] size_t EffectiveGlobalBudgetBytes() const noexcept {
     if (const size_t ov =
@@ -132,6 +171,8 @@ class JitCacheRegistry {
   std::shared_ptr<const std::vector<ReclaimFn>> reclaim_fns_;
   std::shared_ptr<const std::vector<ReclaimFn>> shared_child_reclaim_fns_;
   alignas(64) std::atomic<size_t> total_cached_bytes_{0};
+  alignas(64) std::atomic<size_t> orphan_bytes_{0};
+  alignas(64) std::atomic<size_t> idle_pool_bytes_{0};
   alignas(64) std::atomic<size_t> test_budget_override_bytes_{0};
 };
 
@@ -520,6 +561,12 @@ class CompiledModuleHandle {
     return reinterpret_cast<Fn>(LookupRaw(symbol));
   }
   [[nodiscard]] size_t ChargedBytes() const noexcept { return charged_bytes_; }
+  void RecordOrphanBytes(size_t bytes) const noexcept {
+    if (bytes > 0) {
+      orphan_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+      JitCacheRegistry::Global().AddOrphanBytes(bytes);
+    }
+  }
   void RecordExecution(uint64_t row_count) const noexcept {
     if (stats_ != nullptr) [[unlikely]] {
       stats_->executed.fetch_add(1, std::memory_order_relaxed);
@@ -531,6 +578,7 @@ class CompiledModuleHandle {
   llvm::orc::ResourceTrackerSP tracker_;
   std::vector<std::pair<std::string, void*>> symbols_;
   size_t charged_bytes_{0};
+  mutable std::atomic<size_t> orphan_bytes_{0};
   bool charged_to_budget_{false};
   std::shared_ptr<JitKernelStatsEntry> stats_;
 };

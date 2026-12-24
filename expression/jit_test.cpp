@@ -20286,4 +20286,49 @@ TEST(JitTest, DI13SharedHotAndSortColCachesReclaimUnderReleaseCode) {
   EXPECT_EQ(jit_detail::JitCacheRegistry::Global().TotalCachedBytes(), 0U);
 }
 
+TEST(JitTest, MB15OrphanBytesAndIdlePoolBudgetAccounting) {
+  auto& reg = jit_detail::JitCacheRegistry::Global();
+  using Mode = jit_detail::JitCacheRegistry::Mode;
+  using enum LambScalar::Kind;
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  DrainBackgroundTasksForTest();
+  (void)reg.Reclaim(SIZE_MAX, Mode::kReleaseCode);
+  const size_t base_total = reg.TotalCachedBytes();
+  const size_t base_orphan = reg.OrphanBytes();
+  const size_t idle_before = reg.IdlePoolBytes();
+
+  reg.AddOrphanBytes(4096);
+  const size_t mid_total = reg.TotalCachedBytes();
+  const size_t mid_orphan = reg.OrphanBytes();
+  reg.SubOrphanBytes(4096);
+  size_t idle_after_compile = idle_before;
+  size_t freed = 0;
+  if (JitInt64Kernels::Available()) {
+    const LambScalar pred(
+        {{kInput, 0, 0, {}, ValueType::kInt64},
+         {kImm, 0, 0, {}, ValueType::kInt64},
+         {kBinary, 0, 1, BinaryOperation::kGreaterThan, ValueType::kInt64}},
+        {}, {}, {}, {7});
+    ASSERT_TRUE(pred.Valid());
+    const std::span<const LambScalar* const> kNoProgs;
+    {
+      auto k = JitInt64Kernels::CompileStage(kNoProgs, &pred);
+      ASSERT_TRUE(k);
+      ASSERT_TRUE(WarmStage(k, /*variant=*/0));
+      idle_after_compile = reg.IdlePoolBytes();
+    }
+    freed = reg.Reclaim(SIZE_MAX, Mode::kReleaseCode);
+  }
+
+  EXPECT_EQ(mid_orphan, base_orphan + 4096);
+  EXPECT_EQ(mid_total, base_total + 4096);
+  EXPECT_EQ(reg.OrphanBytes(), base_orphan);
+  if (JitInt64Kernels::Available()) {
+    EXPECT_GT(idle_after_compile, idle_before);
+    EXPECT_EQ(reg.IdlePoolBytes(), 0U);
+    EXPECT_GT(freed, 0U);
+    EXPECT_EQ(reg.TotalCachedBytes(), 0U);
+  }
+}
+
 }  // namespace tinylamb

@@ -912,6 +912,9 @@ size_t JitCacheRegistry::Reclaim(size_t target_bytes, Mode mode) noexcept {
 }
 #ifdef TINYLAMB_HAS_LLVM
 CompiledModuleHandle::~CompiledModuleHandle() {
+  if (const size_t ob = orphan_bytes_.load(std::memory_order_relaxed); ob > 0) {
+    JitCacheRegistry::Global().SubOrphanBytes(ob);
+  }
   if (tracker_ != nullptr && !IsJitProcessExiting()) {
     SharedOrcJitEngine::Global().RemoveTracker(tracker_);
   }
@@ -1130,6 +1133,8 @@ struct SharedOrcJitEngine::CompilerPool {
   // outside ProcessMemoryBudget so cold/warm compiles avoid allocator churn.
   static constexpr size_t kMaxContexts = 4;
   static constexpr uint32_t kMaxContextReuses = 64;
+  static constexpr size_t kIdleEntryEstBytes = size_t{256} << 10;
+  static constexpr size_t kIdleContextEstBytes = size_t{128} << 10;
   struct Entry {
     // Declaration order matters: mpm/AMs reference pb and tm, so tm dies last.
     std::unique_ptr<llvm::TargetMachine> tm;
@@ -1218,12 +1223,17 @@ struct SharedOrcJitEngine::CompilerPool {
   std::unique_ptr<Entry> Acquire(
       JitCompileTier tier, const llvm::orc::JITTargetMachineBuilder& jtmb) {
     const auto idx = static_cast<size_t>(tier);
+    std::unique_ptr<Entry> reused;
     {
       std::scoped_lock lk(mu_);
       auto& slot = idle_[idx];
       if (slot.count > 0) {
-        return std::move(slot.items[--slot.count]);
+        reused = std::move(slot.items[--slot.count]);
+        JitCacheRegistry::Global().SubIdlePoolBytes(kIdleEntryEstBytes);
       }
+    }
+    if (reused) {
+      return reused;
     }
     llvm::orc::JITTargetMachineBuilder local_jtmb(jtmb);
     if (tier == JitCompileTier::kTierD) {
@@ -1245,21 +1255,25 @@ struct SharedOrcJitEngine::CompilerPool {
       auto& slot = idle_[idx];
       if (slot.count < cap) {
         slot.items[slot.count++] = std::move(entry);
-        return;
+        JitCacheRegistry::Global().AddIdlePoolBytes(kIdleEntryEstBytes);
       }
     }
     // `entry` is destroyed outside mu_.
   }
 
   PooledContext AcquireContext() {
+    PooledContext reused;
     {
       std::scoped_lock lk(mu_);
       if (idle_ctx_count_ > 0) {
-        PooledContext out = std::move(idle_ctx_[--idle_ctx_count_]);
-        ++out.uses;
+        reused = std::move(idle_ctx_[--idle_ctx_count_]);
+        ++reused.uses;
         ctx_reuses_.fetch_add(1, std::memory_order_relaxed);
-        return out;
+        JitCacheRegistry::Global().SubIdlePoolBytes(kIdleContextEstBytes);
       }
+    }
+    if (reused.ctx) {
+      return reused;
     }
     return {std::make_unique<llvm::LLVMContext>(), 1U};
   }
@@ -1273,7 +1287,7 @@ struct SharedOrcJitEngine::CompilerPool {
       std::scoped_lock lk(mu_);
       if (idle_ctx_count_ < kMaxContexts) {
         idle_ctx_[idle_ctx_count_++] = std::move(pooled);
-        return;
+        JitCacheRegistry::Global().AddIdlePoolBytes(kIdleContextEstBytes);
       }
     }
     // `pooled.ctx` is destroyed outside mu_.
@@ -1293,6 +1307,7 @@ struct SharedOrcJitEngine::CompilerPool {
                kJitCompileTierCount>
         victims{};
     std::array<PooledContext, kMaxContexts> ctx_victims{};
+    size_t freed = 0;
     {
       std::unique_lock lk(mu_, std::try_to_lock);
       if (!lk.owns_lock()) return;
@@ -1300,12 +1315,17 @@ struct SharedOrcJitEngine::CompilerPool {
         for (size_t j = 0; j < idle_[i].count; ++j) {
           victims[i][j] = std::move(idle_[i].items[j]);
         }
+        freed += idle_[i].count * kIdleEntryEstBytes;
         idle_[i].count = 0;
       }
       for (size_t j = 0; j < idle_ctx_count_; ++j) {
         ctx_victims[j] = std::move(idle_ctx_[j]);
       }
+      freed += idle_ctx_count_ * kIdleContextEstBytes;
       idle_ctx_count_ = 0;
+      if (freed > 0 && !IsJitProcessExiting()) {
+        JitCacheRegistry::Global().SubIdlePoolBytes(freed);
+      }
     }
   }
 
@@ -19311,20 +19331,26 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::EnsureVariant(
       return nullptr;
     }
     charged_bytes = already_charged ? 0 : handle->ChargedBytes();
+    shared_ptr<const jit_detail::CompiledModuleHandle> handle_pin;
+    if (charged_bytes > 0) handle_pin = handle;
     variant_jits[vidx] = std::move(handle);
     variant_fns[vidx].store(fn, std::memory_order_release);
     variant_failed_epoch[vidx].store(0, std::memory_order_release);
+    lk.unlock();
+    if (charged_bytes > 0 && !jit_detail::IsJitProcessExiting()) {
+      try {
+        if (cache_key.empty() || !Int64KernelsCache().AddEntryBytes(
+                                     cache_key, this, charged_bytes)) {
+          handle_pin->RecordOrphanBytes(charged_bytes);
+        }
+      } catch (...) {
+        handle_pin->RecordOrphanBytes(charged_bytes);
+      }
+    }
+    return fn;
   } catch (...) {
     variant_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
     return nullptr;
-  }
-  lk.unlock();
-  if (charged_bytes > 0 && !cache_key.empty() &&
-      !jit_detail::IsJitProcessExiting()) {
-    try {
-      (void)Int64KernelsCache().AddEntryBytes(cache_key, this, charged_bytes);
-    } catch (...) {
-    }
   }
   return fn;
 }
@@ -19532,21 +19558,27 @@ JitInt64Kernels::Impl::ReduceFn JitInt64Kernels::Impl::EnsureReduceFn(
       return nullptr;
     }
     charged_bytes = handle->ChargedBytes();
+    shared_ptr<const jit_detail::CompiledModuleHandle> handle_pin;
+    if (charged_bytes > 0) handle_pin = handle;
     reduce_jits[slot] = std::move(handle);
     reduce_fns[slot].store(fn, std::memory_order_release);
     reduce_failed_epoch[slot].store(0, std::memory_order_release);
+    lk.unlock();
+    if (charged_bytes > 0 && !jit_detail::IsJitProcessExiting()) {
+      try {
+        if (cache_key.empty() || !Int64KernelsCache().AddEntryBytes(
+                                     cache_key, this, charged_bytes)) {
+          handle_pin->RecordOrphanBytes(charged_bytes);
+        }
+      } catch (...) {
+        handle_pin->RecordOrphanBytes(charged_bytes);
+      }
+    }
+    return fn;
   } catch (...) {
     reduce_failed_epoch[slot].store(UINT64_MAX, std::memory_order_release);
     return nullptr;
   }
-  lk.unlock();
-  if (charged_bytes > 0 && !cache_key.empty()) {
-    try {
-      (void)Int64KernelsCache().AddEntryBytes(cache_key, this, charged_bytes);
-    } catch (...) {
-    }
-  }
-  return fn;
 }
 
 namespace jit_detail {
@@ -19740,25 +19772,30 @@ void* JitInt64Kernels::Impl::EnsureGroupAggVariant(GroupAggVariant v) noexcept {
       return nullptr;
     }
     charged_bytes = handle->ChargedBytes();
+    shared_ptr<const jit_detail::CompiledModuleHandle> handle_pin;
+    if (charged_bytes > 0) handle_pin = handle;
     group_agg_jits[vidx] = std::move(handle);
     group_agg_fns[vidx].store(fn, std::memory_order_release);
     group_agg_failed_epoch[vidx].store(0, std::memory_order_release);
     compile_ms.store(compile_ms.load(std::memory_order_relaxed) + ElapsedMs(t0),
                      std::memory_order_relaxed);
+    lk.unlock();
+    if (charged_bytes > 0 && !jit_detail::IsJitProcessExiting()) {
+      try {
+        if (group_agg_cache_key.empty() ||
+            !group_agg_cache.AddEntryBytes(group_agg_cache_key, this,
+                                           charged_bytes)) {
+          handle_pin->RecordOrphanBytes(charged_bytes);
+        }
+      } catch (...) {
+        handle_pin->RecordOrphanBytes(charged_bytes);
+      }
+    }
+    return fn;
   } catch (...) {
     group_agg_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
     return nullptr;
   }
-  lk.unlock();
-  if (charged_bytes > 0 && !group_agg_cache_key.empty() &&
-      !jit_detail::IsJitProcessExiting()) {
-    try {
-      (void)group_agg_cache.AddEntryBytes(group_agg_cache_key, this,
-                                          charged_bytes);
-    } catch (...) {
-    }
-  }
-  return fn;
 }
 
 optional<JitInt64Kernels> JitInt64Kernels::LookupGroupedAggStage(
@@ -21680,24 +21717,30 @@ void* JitInt64Kernels::Impl::EnsureSortVariant(SortStageVariant v) noexcept {
       sort_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
       return nullptr;
     }
+    shared_ptr<const jit_detail::CompiledModuleHandle> handle_pin;
+    if (charged_bytes > 0) handle_pin = handle;
     sort_jits[vidx] = std::move(handle);
     sort_fns[vidx].store(fn, std::memory_order_release);
     sort_failed_epoch[vidx].store(0, std::memory_order_release);
     compile_ms.store(compile_ms.load(std::memory_order_relaxed) + ElapsedMs(t0),
                      std::memory_order_relaxed);
+    lk.unlock();
+    if (charged_bytes > 0 && !jit_detail::IsJitProcessExiting()) {
+      try {
+        if (sort_cache_key.empty() ||
+            !sort_stage_cache.AddEntryBytes(sort_cache_key, this,
+                                            charged_bytes)) {
+          handle_pin->RecordOrphanBytes(charged_bytes);
+        }
+      } catch (...) {
+        handle_pin->RecordOrphanBytes(charged_bytes);
+      }
+    }
+    return fn;
   } catch (...) {
     sort_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
     return nullptr;
   }
-  lk.unlock();
-  if (charged_bytes > 0 && !sort_cache_key.empty() &&
-      !jit_detail::IsJitProcessExiting()) {
-    try {
-      (void)sort_stage_cache.AddEntryBytes(sort_cache_key, this, charged_bytes);
-    } catch (...) {
-    }
-  }
-  return fn;
 }
 
 optional<JitInt64Kernels> JitInt64Kernels::CompileSortStage(
