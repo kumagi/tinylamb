@@ -2158,10 +2158,93 @@ StatusOr<TileColumnView> TileView::FlattenColumn(
   return writer.Commit(count, null_count);
 }
 
+StatusOr<TileColumnView> TileView::GatherColumnPreservingDict(
+    const TileColumnView& col, const uint32_t* phys_selection, uint32_t count,
+    TileArena& arena, bool copy_strings) {
+  if (col.encoding == TileEncoding::kDict &&
+      col.phys_type.kind == PhysTypeKind::kSlice16 &&
+      col.meta.dict.dict_size > 0 && col.meta.dict.values != nullptr &&
+      (col.meta.dict.code_bytes == 1 || col.meta.dict.code_bytes == 2 ||
+       col.meta.dict.code_bytes == 4) &&
+      count > 0) {
+    const uint8_t cb = col.meta.dict.code_bytes;
+    ArenaRollbackGuard guard(arena);
+    const void* dict_slices = col.meta.dict.values;
+    if (copy_strings) {
+      const auto* src_slices =
+          static_cast<const StringSlice*>(col.meta.dict.values);
+      ASSIGN_OR_RETURN(
+          StringSlice*, copied_dict,
+          arena.AllocTypedPadded<StringSlice>(col.meta.dict.dict_size, false));
+      for (uint32_t i = 0; i < col.meta.dict.dict_size; ++i) {
+        ASSIGN_OR_RETURN(StringSlice, stored,
+                         arena.StoreSlice(src_slices[i].View()));
+        copied_dict[i] = stored;
+      }
+      dict_slices = copied_dict;
+    }
+    ASSIGN_OR_RETURN(void*, raw_codes,
+                     arena.AllocPadded(static_cast<size_t>(count) * cb, false));
+    uint64_t* null_bm = nullptr;
+    uint32_t null_count = 0;
+    const bool src_nulls = col.HasNulls();
+    auto mark_null = [&](uint32_t i) -> Status {
+      if (null_bm == nullptr) {
+        ASSIGN_OR_RETURN(uint64_t*, bm,
+                         arena.AllocNullBitmap(count, /*zero_init=*/true));
+        null_bm = bm;
+      }
+      null_bm[i >> 6U] |= (uint64_t{1} << (i & 63U));
+      ++null_count;
+      return Status::kSuccess;
+    };
+    auto copy_codes = [&]<typename Code>() -> Status {
+      const auto* in = static_cast<const uint8_t*>(col.data);
+      auto* out = static_cast<Code*>(raw_codes);
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t pr = phys_selection != nullptr ? phys_selection[i] : i;
+        if (pr == kNullRowIndex || (src_nulls && col.IsNullPhysical(pr))) {
+          RETURN_IF_FAIL(mark_null(i));
+          out[i] = 0;
+        } else {
+          Code v{};
+          std::memcpy(&v, in + (static_cast<size_t>(pr) * sizeof(Code)),
+                      sizeof(Code));
+          out[i] = v;
+        }
+      }
+      return Status::kSuccess;
+    };
+    if (cb == 1) {
+      RETURN_IF_FAIL(copy_codes.template operator()<uint8_t>());
+    } else if (cb == 2) {
+      RETURN_IF_FAIL(copy_codes.template operator()<uint16_t>());
+    } else {
+      RETURN_IF_FAIL(copy_codes.template operator()<uint32_t>());
+    }
+    TileColumnView out = col;
+    out.data = raw_codes;
+    out.null_bm = null_count > 0 ? null_bm : nullptr;
+    out.phys_rows = count;
+    out.null_count = null_count;
+    out.meta.dict.values = dict_slices;
+    out.repr.alignment = static_cast<uint32_t>(kTileAlignBytes);
+    out.repr.tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes);
+    if (copy_strings) {
+      out.repr.slice_zero_padded = true;
+    }
+    guard.Commit();
+    return out;
+  }
+  return FlattenColumn(col, phys_selection, count, arena, copy_strings,
+                       col.repr.alias_set);
+}
+
 Status TileView::GatherInto(const TileView& src,
                             std::span<const uint32_t> logical_rows,
                             TileArena& arena, TileView* out,
-                            std::span<const size_t> slots, bool copy_strings) {
+                            std::span<const size_t> slots, bool copy_strings,
+                            bool preserve_dict) {
   if (out == nullptr) {
     return Status(StatusCode::kInvalidArgument);
   }
@@ -2196,10 +2279,14 @@ Status TileView::GatherInto(const TileView& src,
     for (size_t i = 0; i < ncols; ++i) {
       const size_t slot = slots.empty() ? i : slots[i];
       const TileColumnView& sc = src.Col(slot);
-      ASSIGN_OR_RETURN(TileColumnView, flat,
-                       FlattenColumn(sc, count > 0 ? phys_sel : nullptr, count,
-                                     arena, copy_strings, sc.repr.alias_set));
-      cols.push_back(flat);
+      const uint32_t* sel_ptr = count > 0 ? phys_sel : nullptr;
+      ASSIGN_OR_RETURN(TileColumnView, gathered,
+                       preserve_dict
+                           ? GatherColumnPreservingDict(sc, sel_ptr, count,
+                                                        arena, copy_strings)
+                           : FlattenColumn(sc, sel_ptr, count, arena,
+                                           copy_strings, sc.repr.alias_set));
+      cols.push_back(gathered);
     }
 
     RowPosition* dst_pos = nullptr;
@@ -2229,8 +2316,8 @@ Status TileView::GatherInto(const TileView& src,
   }
 }
 
-Status TileView::CompactInto(TileArena& arena, TileView* out,
-                             bool copy_strings) const {
+Status TileView::CompactInto(TileArena& arena, TileView* out, bool copy_strings,
+                             bool preserve_dict) const {
   if (out == nullptr) {
     return Status(StatusCode::kInvalidArgument);
   }
@@ -2241,10 +2328,13 @@ Status TileView::CompactInto(TileArena& arena, TileView* out,
     cols.reserve(cols_.size());
     const uint32_t* phys_sel = selection_;
     for (const TileColumnView& sc : cols_) {
-      ASSIGN_OR_RETURN(TileColumnView, flat,
-                       FlattenColumn(sc, phys_sel, count, arena, copy_strings,
-                                     sc.repr.alias_set));
-      cols.push_back(flat);
+      ASSIGN_OR_RETURN(TileColumnView, gathered,
+                       preserve_dict
+                           ? GatherColumnPreservingDict(sc, phys_sel, count,
+                                                        arena, copy_strings)
+                           : FlattenColumn(sc, phys_sel, count, arena,
+                                           copy_strings, sc.repr.alias_set));
+      cols.push_back(gathered);
     }
 
     RowPosition* dst_pos = nullptr;

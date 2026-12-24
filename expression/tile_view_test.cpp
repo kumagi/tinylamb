@@ -1278,6 +1278,116 @@ TEST(TileViewTest, DictMetadataPropagatesAcrossChunkAndTileView) {
   EXPECT_EQ(ci_cv.ToUnifiedFormat(&ci_chunk).dict_id, 0U);
 }
 
+TEST(TileViewTest, GatherAndCompactPreserveDictAndPins) {
+  auto make_dict_col = [&](TileArena& arena, uint8_t code_bytes,
+                           uint64_t dict_id, uint64_t gen,
+                           bool ordered) -> TileColumnView {
+    const std::array<std::string, 3> strs = {"long_dictionary_alpha_0001",
+                                             "long_dictionary_beta_0002",
+                                             "long_dictionary_gamma_0003"};
+    auto slices = arena.AllocTypedPadded<StringSlice>(3, false).Value();
+    for (uint32_t i = 0; i < 3; ++i) {
+      slices[i] = arena.StoreSlice(strs[i]).Value();
+    }
+    void* raw_codes = arena.AllocPadded(4U * code_bytes, false).Value();
+    const std::array<uint32_t, 4> codes = {0, 2, 0, 1};
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (code_bytes == 1) {
+        static_cast<uint8_t*>(raw_codes)[i] = static_cast<uint8_t>(codes[i]);
+      } else if (code_bytes == 2) {
+        static_cast<uint16_t*>(raw_codes)[i] = static_cast<uint16_t>(codes[i]);
+      } else {
+        static_cast<uint32_t*>(raw_codes)[i] = codes[i];
+      }
+    }
+    uint64_t* bm = arena.AllocNullBitmap(4, true).Value();
+    bm[0] |= (uint64_t{1} << 2U);
+
+    TileColumnView cv;
+    cv.logical_type = ValueType::kVarChar;
+    cv.phys_type = PhysType{.kind = PhysTypeKind::kSlice16};
+    cv.encoding = TileEncoding::kDict;
+    cv.data = raw_codes;
+    cv.null_bm = bm;
+    cv.phys_rows = 4;
+    cv.null_count = 1;
+    cv.repr = ReprFacts{
+        .alignment = static_cast<uint32_t>(kTileAlignBytes),
+        .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+        .slice_zero_padded = true,
+    };
+    cv.meta.dict = TileDictMeta{
+        .values = slices,
+        .dict_size = 3,
+        .code_bytes = code_bytes,
+        .ordered = ordered,
+        .dict_id = dict_id,
+        .gen = gen,
+    };
+    return cv;
+  };
+
+  for (uint8_t cb : {uint8_t{1}, uint8_t{2}, uint8_t{4}}) {
+    TileArena src_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    auto pin_token = std::make_shared<int>(42);
+    const uint64_t id = NextTileDictId();
+    TileView src;
+    src.SetColumns(4, {make_dict_col(src_arena, cb, id, 3, true)});
+    src.AddPin(BufferPin::Wrap(pin_token));
+
+    const std::array<uint32_t, 4> rows = {3, 2, kNullRowIndex, 0};
+    TileArena borrow_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView borrowed;
+    ASSERT_EQ(TileView::GatherInto(src, rows, borrow_arena, &borrowed, {},
+                                   /*copy_strings=*/false,
+                                   /*preserve_dict=*/true),
+              Status::kSuccess);
+    EXPECT_EQ(borrowed.Col(0).encoding, TileEncoding::kDict);
+    EXPECT_EQ(borrowed.Col(0).meta.dict.code_bytes, cb);
+    EXPECT_EQ(borrowed.Col(0).meta.dict.dict_id, id);
+    EXPECT_EQ(borrowed.Col(0).meta.dict.gen, 3U);
+    EXPECT_TRUE(borrowed.Col(0).meta.dict.ordered);
+    EXPECT_EQ(borrowed.Col(0).meta.dict.values, src.Col(0).meta.dict.values);
+    EXPECT_EQ(borrowed.Pins().size(), 1U);
+    EXPECT_EQ(borrowed.ValueAt(0, 0), Value("long_dictionary_beta_0002"));
+    EXPECT_TRUE(borrowed.IsNull(0, 1));
+    EXPECT_TRUE(borrowed.IsNull(0, 2));
+    EXPECT_EQ(borrowed.ValueAt(0, 3), Value("long_dictionary_alpha_0001"));
+
+    TileArena copy_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView copied;
+    ASSERT_EQ(TileView::GatherInto(src, rows, copy_arena, &copied, {},
+                                   /*copy_strings=*/true,
+                                   /*preserve_dict=*/true),
+              Status::kSuccess);
+    src_arena.Reset();
+    EXPECT_EQ(copied.Col(0).encoding, TileEncoding::kDict);
+    EXPECT_EQ(copied.Col(0).meta.dict.code_bytes, cb);
+    EXPECT_EQ(copied.Col(0).meta.dict.dict_id, id);
+    EXPECT_TRUE(copied.Col(0).repr.slice_zero_padded);
+    EXPECT_TRUE(copied.Pins().empty());
+    EXPECT_EQ(copied.ValueAt(0, 0), Value("long_dictionary_beta_0002"));
+    EXPECT_TRUE(copied.IsNull(0, 1));
+    EXPECT_TRUE(copied.IsNull(0, 2));
+    EXPECT_EQ(copied.ValueAt(0, 3), Value("long_dictionary_alpha_0001"));
+
+    TileArena compact_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView src2;
+    src2.SetColumns(4, {make_dict_col(src_arena, cb, id, 5, false)});
+    const std::array<uint32_t, 2> sel = {1, 2};
+    src2.SetSelection(sel.data(), 2);
+    TileView compacted;
+    ASSERT_EQ(src2.CompactInto(compact_arena, &compacted,
+                               /*copy_strings=*/true, /*preserve_dict=*/true),
+              Status::kSuccess);
+    src_arena.Reset();
+    EXPECT_EQ(compacted.Col(0).encoding, TileEncoding::kDict);
+    EXPECT_EQ(compacted.Col(0).meta.dict.code_bytes, cb);
+    EXPECT_EQ(compacted.ValueAt(0, 0), Value("long_dictionary_gamma_0003"));
+    EXPECT_TRUE(compacted.IsNull(0, 1));
+  }
+}
+
 TEST(TileViewTest, ForBpFastLanesAndStride) {
   TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted, 65536);
   auto pack_fl = [](std::span<const uint64_t, fastlanes::kTileSize> deltas,

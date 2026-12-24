@@ -9034,64 +9034,8 @@ StatusOr<TileColumnView> GatherPassthroughColumn(const TileColumnView& src,
                                                  const uint32_t* phys_sel,
                                                  uint32_t count,
                                                  TileArena& arena) {
-  if (src.encoding == TileEncoding::kDict && src.meta.dict.dict_size > 0 &&
-      (src.meta.dict.code_bytes == 1 || src.meta.dict.code_bytes == 2 ||
-       src.meta.dict.code_bytes == 4) &&
-      count > 0) {
-    const uint8_t cb = src.meta.dict.code_bytes;
-    const TileArena::Watermark mark = arena.Mark();
-    bool ok = false;
-    const ScopeExit rollback([&]() noexcept {
-      if (!ok) arena.Rewind(mark);
-    });
-    ASSIGN_OR_RETURN(void*, raw_codes,
-                     arena.AllocPadded(static_cast<size_t>(count) * cb, false));
-    uint64_t* null_bm = nullptr;
-    uint32_t null_count = 0;
-    const bool src_nulls = src.HasNulls();
-    auto mark_null = [&](uint32_t i) -> Status {
-      if (null_bm == nullptr) {
-        ASSIGN_OR_RETURN(uint64_t*, bm,
-                         arena.AllocNullBitmap(count, /*zero_init=*/true));
-        null_bm = bm;
-      }
-      tile_detail::SetNullBit(null_bm, i);
-      ++null_count;
-      return Status::kSuccess;
-    };
-    auto copy_codes = [&]<typename Code>() -> Status {
-      const auto* in = static_cast<const Code*>(src.data);
-      auto* out = static_cast<Code*>(raw_codes);
-      for (uint32_t i = 0; i < count; ++i) {
-        const uint32_t pr = phys_sel != nullptr ? phys_sel[i] : i;
-        if (pr == kNullRowIndex || (src_nulls && src.IsNullPhysical(pr))) {
-          RETURN_IF_FAIL(mark_null(i));
-          out[i] = 0;
-        } else {
-          out[i] = in[pr];
-        }
-      }
-      return Status::kSuccess;
-    };
-    if (cb == 1) {
-      RETURN_IF_FAIL(copy_codes.template operator()<uint8_t>());
-    } else if (cb == 2) {
-      RETURN_IF_FAIL(copy_codes.template operator()<uint16_t>());
-    } else {
-      RETURN_IF_FAIL(copy_codes.template operator()<uint32_t>());
-    }
-    TileColumnView out = src;
-    out.data = raw_codes;
-    out.null_bm = null_count > 0 ? null_bm : nullptr;
-    out.phys_rows = count;
-    out.null_count = null_count;
-    out.repr.alignment = static_cast<uint32_t>(kTileAlignBytes);
-    out.repr.tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes);
-    ok = true;
-    return out;
-  }
-  return TileView::FlattenColumn(src, phys_sel, count, arena,
-                                 /*copy_strings=*/false);
+  return TileView::GatherColumnPreservingDict(src, phys_sel, count, arena,
+                                              /*copy_strings=*/false);
 }
 
 struct ScalarCell {

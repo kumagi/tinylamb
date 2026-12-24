@@ -543,20 +543,35 @@ class TileView {
       TileArena& arena, bool copy_strings = true,
       AliasSetId alias_set = ReprFacts::kUnknownAliasSet);
 
+  // Like `FlattenColumn`, but preserves `TileEncoding::kDict` (`kSlice16`,
+  // `dict_size > 0`, `code_bytes` in {1, 2, 4}) when `count > 0`, copying only
+  // the `count`-row code array (and optional null bitmap). When `copy_strings`
+  // is true, copies the `O(D)` dictionary entries into `arena` so the result
+  // does not depend on `col`'s backing buffers; otherwise borrows
+  // `col.meta.dict.values` and the caller must retain `col`'s `BufferPin`s.
+  [[nodiscard]] static StatusOr<TileColumnView> GatherColumnPreservingDict(
+      const TileColumnView& col, const uint32_t* phys_selection, uint32_t count,
+      TileArena& arena, bool copy_strings = false);
+
   // Gathers `logical_rows` (indexed into `src`'s logical row space; supports
   // `kNullRowIndex` for NULL-extended outer-join rows) and optional column
   // subset `slots` (empty = all columns of `src`) into a dense `out` backed by
   // `arena`. Preserves `RowPosition`s when `src.HasPositions()` (invalid
-  // `RowPosition{}` for `kNullRowIndex`).
+  // `RowPosition{}` for `kNullRowIndex`). When `preserve_dict` is true,
+  // `kDict` columns stay dictionary-encoded (`O(D)` copy when `copy_strings`
+  // is true, zero-copy borrow + `src.Pins()` retention when false).
   [[nodiscard]] static Status GatherInto(const TileView& src,
                                          std::span<const uint32_t> logical_rows,
                                          TileArena& arena, TileView* out,
                                          std::span<const size_t> slots = {},
-                                         bool copy_strings = true);
+                                         bool copy_strings = true,
+                                         bool preserve_dict = false);
 
-  // Materializes `this` into a dense, flat `out` backed by `arena`.
+  // Materializes `this` into a dense, flat (or dict-preserving when
+  // `preserve_dict` is true) `out` backed by `arena`.
   [[nodiscard]] Status CompactInto(TileArena& arena, TileView* out,
-                                   bool copy_strings = true) const;
+                                   bool copy_strings = true,
+                                   bool preserve_dict = false) const;
 
   [[nodiscard]] bool Valid() const noexcept;
   [[nodiscard]] size_t EstimateBytes() const noexcept;
