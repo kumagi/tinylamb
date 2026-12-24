@@ -1028,6 +1028,17 @@ Status ValidateMarkSingleSpec(const Spec& s) {
     return StatusError(StatusCode::kInvalidArgument,
                        "HashJoin mark_null_aware requires a mark join");
   }
+  if (s.kind == JoinKind::kNullAwareAnti) {
+    const bool safe0 = !s.key_null_safe.empty() && s.key_null_safe[0];
+    if (s.left_cols.size() != 1 || safe0 || s.residual_predicate ||
+        s.build_left) {
+      return StatusError(
+          StatusCode::kInvalidArgument,
+          "HashJoin null-aware anti join needs one plain key without a "
+          "residual, building right");
+    }
+    return Status::kSuccess;
+  }
   if (s.kind != JoinKind::kMark && s.kind != JoinKind::kSingle) {
     return Status::kSuccess;
   }
