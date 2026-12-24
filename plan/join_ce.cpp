@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -19,12 +20,16 @@
 #include <utility>
 #include <vector>
 
+#include "common/string_util.hpp"
 #include "database/transaction_context.hpp"
 #include "expression/binary_expression.hpp"
 #include "expression/collation.hpp"
 #include "expression/column_value.hpp"
+#include "expression/constant_value.hpp"
 #include "expression/expression.hpp"
+#include "expression/parameter_slot.hpp"
 #include "expression/rewrite.hpp"
+#include "expression/unary_expression.hpp"
 #include "index/index.hpp"
 #include "index/index_schema.hpp"
 #include "index/lsm_index.hpp"
@@ -119,14 +124,80 @@ struct JoinCeRelSnap {
   bool valid{false};
   struct FilteredSample {
     std::once_flag once;
+    std::atomic<bool> ready{false};
     bool has_filter{false};
     bool usable{false};
     std::vector<size_t> surviving_rows;
     size_t evaluated_rows{0};
   };
-  mutable std::unique_ptr<FilteredSample> sample{
-      std::make_unique<FilteredSample>()};
+  mutable std::shared_ptr<FilteredSample> sample{
+      std::make_shared<FilteredSample>()};
+  std::shared_ptr<FilteredSampleCache> sample_cache;
 };
+
+struct FilteredSampleCache {
+  static constexpr size_t kMaxEntries = 64;
+  struct Entry {
+    std::shared_ptr<const RowSampleData> rsd;
+    Schema eval_schema;
+    std::vector<Expression> eval_preds;
+    std::shared_ptr<JoinCeRelSnap::FilteredSample> result;
+  };
+  std::mutex mu;
+  std::unordered_map<const RowSampleData*, std::vector<Entry>> by_sample;
+  size_t count{0};
+};
+
+bool SameFilteredSampleKey(const FilteredSampleCache::Entry& e,
+                           const Schema& sc,
+                           const std::vector<Expression>& preds) {
+  if (e.eval_schema.Name() != sc.Name() ||
+      e.eval_schema.ColumnCount() != sc.ColumnCount() ||
+      e.eval_preds.size() != preds.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+    if (!cascades::ColumnStructEquals(e.eval_schema.GetColumn(i),
+                                      sc.GetColumn(i))) {
+      return false;
+    }
+  }
+  for (size_t i = 0; i < preds.size(); ++i) {
+    if (!cascades::ExprStructEquals(e.eval_preds[i], preds[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool CanCacheFilteredSamplePreds(const std::vector<Expression>& preds) {
+  return std::ranges::all_of(preds, [](const Expression& p) {
+    return p != nullptr && !ContainsParameterSlot(p) &&
+           !ContainsVolatileCall(p) && !ExpressionContainsQuery(p);
+  });
+}
+
+int CompareAsciiFold(std::string_view a, std::string_view b) noexcept {
+  const size_t n = std::min(a.size(), b.size());
+  for (size_t i = 0; i < n; ++i) {
+    const auto ca = static_cast<unsigned char>(AsciiToLower(a[i]));
+    const auto cb = static_cast<unsigned char>(AsciiToLower(b[i]));
+    if (ca != cb) {
+      return ca < cb ? -1 : 1;
+    }
+  }
+  return a.size() < b.size() ? -1 : (a.size() > b.size() ? 1 : 0);
+}
+
+uint8_t ComputeRelBaseFlags(const cascades::Group& sgrp) {
+  const bool has_scan = std::ranges::any_of(
+      sgrp.expressions, [](const cascades::LogicalExpression& e) {
+        return e.operation == cascades::LogicalOperator::kScan;
+      });
+  return static_cast<uint8_t>(
+      (sgrp.tag.empty() ? 1U : 0U) | (!sgrp.sample_barrier ? 2U : 0U) |
+      (!sgrp.branch_local ? 4U : 0U) | (has_scan ? 8U : 0U));
+}
 
 struct JoinCeEq {
   uint8_t r1{0};
@@ -165,18 +236,50 @@ PredMatch EvalPredsOnRow(const Row& row, const Schema& sc,
 }
 
 void EnsureFilteredRowSample(const JoinCeRelSnap& rel) {
+  if (rel.sample->ready.load(std::memory_order_acquire)) {
+    return;
+  }
   JoinCeRelSnap::FilteredSample& fs = *rel.sample;
   std::call_once(fs.once, [&]() {
     if (!rel.valid || rel.stats == nullptr) {
+      fs.ready.store(true, std::memory_order_release);
       return;
     }
     const auto& rsd_ptr = rel.stats->RowSampleDataPtr();
     if (!rsd_ptr || rsd_ptr->rows.empty()) {
+      fs.ready.store(true, std::memory_order_release);
       return;
     }
     const RowSampleData& rsd = *rsd_ptr;
     const size_t ncols = rel.eval_schema.ColumnCount();
+    const bool allow_cache = rel.sample_cache != nullptr &&
+                             CanCacheFilteredSamplePreds(rel.eval_preds);
+    if (allow_cache) {
+      std::lock_guard<std::mutex> lk(rel.sample_cache->mu);
+      if (const auto it = rel.sample_cache->by_sample.find(rsd_ptr.get());
+          it != rel.sample_cache->by_sample.end()) {
+        for (const FilteredSampleCache::Entry& e : it->second) {
+          if (SameFilteredSampleKey(e, rel.eval_schema, rel.eval_preds)) {
+            fs.has_filter = e.result->has_filter;
+            fs.usable = e.result->usable;
+            fs.surviving_rows = e.result->surviving_rows;
+            fs.evaluated_rows = e.result->evaluated_rows;
+            fs.ready.store(true, std::memory_order_release);
+            return;
+          }
+        }
+      }
+    }
+    struct SimpleBinPred {
+      size_t slot{0};
+      BinaryOperation op{BinaryOperation::kEquals};
+      Value rhs;
+      bool ci_varchar{false};
+    };
     std::vector<Expression> sample_preds;
+    std::vector<int> is_not_null_slots;
+    std::vector<int> is_null_slots;
+    std::vector<SimpleBinPred> simple_bins;
     std::vector<uint16_t> touched;
     for (const Expression& p : rel.eval_preds) {
       bool ok = true;
@@ -190,12 +293,96 @@ void EnsureFilteredRowSample(const JoinCeRelSnap& rel) {
         touched.push_back(static_cast<uint16_t>(off));
       }
       if (ok) {
+        if (p->Type() == TypeTag::kUnaryExp && p->AsUnaryExpression().Child() &&
+            p->AsUnaryExpression().Child()->Type() == TypeTag::kColumnValue) {
+          const UnaryOperation uop = p->AsUnaryExpression().Op();
+          if (uop == UnaryOperation::kIsNotNull ||
+              uop == UnaryOperation::kIsNull) {
+            const int off =
+                ResolveColInSchema(rel.eval_schema, p->AsUnaryExpression()
+                                                        .Child()
+                                                        ->AsColumnValue()
+                                                        .GetColumnName());
+            if (off >= 0 && static_cast<size_t>(off) < ncols) {
+              if (uop == UnaryOperation::kIsNotNull) {
+                is_not_null_slots.push_back(off);
+              } else {
+                is_null_slots.push_back(off);
+              }
+              continue;
+            }
+          }
+        }
+        if (p->Type() == TypeTag::kBinaryExp) {
+          const auto& bin = p->AsBinaryExpression();
+          const BinaryOperation op = bin.Op();
+          const bool rel_op = op == BinaryOperation::kEquals ||
+                              op == BinaryOperation::kNotEquals ||
+                              op == BinaryOperation::kLessThan ||
+                              op == BinaryOperation::kLessThanEquals ||
+                              op == BinaryOperation::kGreaterThan ||
+                              op == BinaryOperation::kGreaterThanEquals;
+          if (rel_op && bin.Left() && bin.Right()) {
+            const bool lcol = bin.Left()->Type() == TypeTag::kColumnValue &&
+                              bin.Right()->Type() == TypeTag::kConstantValue;
+            const bool rcol = bin.Right()->Type() == TypeTag::kColumnValue &&
+                              bin.Left()->Type() == TypeTag::kConstantValue;
+            if (lcol || rcol) {
+              const Expression& ce = lcol ? bin.Left() : bin.Right();
+              const Expression& ve = lcol ? bin.Right() : bin.Left();
+              if (dynamic_cast<const ParameterSlot*>(ve.get()) != nullptr) {
+                sample_preds.push_back(p);
+                continue;
+              }
+              const int off = ResolveColInSchema(
+                  rel.eval_schema, ce->AsColumnValue().GetColumnName());
+              const Value& rhs = ve->AsConstantValue().GetValue();
+              if (off >= 0 && static_cast<size_t>(off) < ncols &&
+                  !rhs.IsNull()) {
+                const Column& col =
+                    rel.eval_schema.GetColumn(static_cast<size_t>(off));
+                const ValueType vt = col.Type();
+                const bool scalar_ok =
+                    col.Type() == rhs.type &&
+                    col.IsUnsigned() == rhs.IsUnsigned() &&
+                    (vt == ValueType::kInt64 || vt == ValueType::kDate ||
+                     vt == ValueType::kTime || vt == ValueType::kTimestamp ||
+                     vt == ValueType::kDatetime ||
+                     (vt == ValueType::kBytes && !col.IsVector() &&
+                      !rhs.IsVector()) ||
+                     (vt == ValueType::kVarChar && !rhs.IsJson() &&
+                      rhs.Collation() == 0 && col.GetCollation() <= 2));
+                if (scalar_ok) {
+                  BinaryOperation eff_op = op;
+                  if (rcol) {
+                    if (op == BinaryOperation::kLessThan) {
+                      eff_op = BinaryOperation::kGreaterThan;
+                    } else if (op == BinaryOperation::kLessThanEquals) {
+                      eff_op = BinaryOperation::kGreaterThanEquals;
+                    } else if (op == BinaryOperation::kGreaterThan) {
+                      eff_op = BinaryOperation::kLessThan;
+                    } else if (op == BinaryOperation::kGreaterThanEquals) {
+                      eff_op = BinaryOperation::kLessThanEquals;
+                    }
+                  }
+                  simple_bins.push_back(
+                      SimpleBinPred{static_cast<size_t>(off), eff_op, rhs,
+                                    vt == ValueType::kVarChar &&
+                                        CollationOf(col.GetCollation()) ==
+                                            Collation::kCaseInsensitive});
+                  continue;
+                }
+              }
+            }
+          }
+        }
         sample_preds.push_back(p);
       }
     }
     std::ranges::sort(touched);
     touched.erase(std::ranges::unique(touched).begin(), touched.end());
-    fs.has_filter = !sample_preds.empty();
+    fs.has_filter = !sample_preds.empty() || !is_not_null_slots.empty() ||
+                    !is_null_slots.empty() || !simple_bins.empty();
     const bool any_trunc = rsd.HasAnyCellTruncated();
     fs.surviving_rows.reserve(std::min<size_t>(rsd.rows.size(), 512));
     for (size_t ri = 0; ri < rsd.rows.size(); ++ri) {
@@ -203,16 +390,150 @@ void EnsureFilteredRowSample(const JoinCeRelSnap& rel) {
       if (row.Count() != ncols) {
         continue;
       }
-      if (sample_preds.empty()) {
+      if (!fs.has_filter) {
         ++fs.evaluated_rows;
         fs.surviving_rows.push_back(ri);
         continue;
       }
-      const PredMatch pm = EvalPredsOnRow(
-          row, rel.eval_schema, sample_preds, touched,
-          [&](uint16_t s) noexcept {
-            return any_trunc && rsd.IsCellTruncated(ri, s, ncols);
-          });
+      if (any_trunc) {
+        bool has_trunc = false;
+        for (const uint16_t slot : touched) {
+          if (rsd.IsCellTruncated(ri, slot, ncols)) {
+            has_trunc = true;
+            break;
+          }
+        }
+        if (has_trunc) {
+          continue;
+        }
+      }
+      bool fail = false;
+      for (const int slot : is_not_null_slots) {
+        if (row[static_cast<size_t>(slot)].IsNull()) {
+          fail = true;
+          break;
+        }
+      }
+      if (!fail) {
+        for (const int slot : is_null_slots) {
+          if (!row[static_cast<size_t>(slot)].IsNull()) {
+            fail = true;
+            break;
+          }
+        }
+      }
+      if (!fail) {
+        for (const SimpleBinPred& sb : simple_bins) {
+          const Value& lv = row[sb.slot];
+          if (lv.IsNull() || lv.type != sb.rhs.type ||
+              lv.IsUnsigned() != sb.rhs.IsUnsigned()) {
+            fail = true;
+            break;
+          }
+          int cmp = 0;
+          switch (sb.rhs.type) {
+            case ValueType::kInt64:
+              if (sb.rhs.IsUnsigned()) {
+                const auto l = static_cast<uint64_t>(lv.value.int_value);
+                const auto r = static_cast<uint64_t>(sb.rhs.value.int_value);
+                cmp = l < r ? -1 : (l > r ? 1 : 0);
+              } else {
+                cmp =
+                    lv.value.int_value < sb.rhs.value.int_value
+                        ? -1
+                        : (lv.value.int_value > sb.rhs.value.int_value ? 1 : 0);
+              }
+              break;
+            case ValueType::kDate:
+            case ValueType::kTime:
+              cmp = lv.value.int_value < sb.rhs.value.int_value
+                        ? -1
+                        : (lv.value.int_value > sb.rhs.value.int_value ? 1 : 0);
+              break;
+            case ValueType::kTimestamp:
+            case ValueType::kDatetime: {
+              const auto& lts = lv.value.timestamp_value;
+              const auto& rts = sb.rhs.value.timestamp_value;
+              if (lts.seconds != rts.seconds) {
+                cmp = lts.seconds < rts.seconds ? -1 : 1;
+              } else {
+                cmp = lts.nanos < rts.nanos ? -1
+                                            : (lts.nanos > rts.nanos ? 1 : 0);
+              }
+              break;
+            }
+            case ValueType::kBytes:
+              if (lv.IsVector()) {
+                fail = true;
+                break;
+              }
+              cmp = std::string_view(lv.value.varchar_value)
+                        .compare(sb.rhs.value.varchar_value);
+              break;
+            case ValueType::kVarChar: {
+              if (lv.IsJson() || lv.Collation() != 0) {
+                const Expression p = BinaryExpressionExp(
+                    ConstantValueExp(lv), sb.op, ConstantValueExp(sb.rhs));
+                const PredMatch pm =
+                    EvalPredsOnRow(row, rel.eval_schema, {p}, {},
+                                   [](uint16_t) noexcept { return false; });
+                if (pm != PredMatch::kTrue) {
+                  fail = true;
+                }
+                continue;
+              }
+              cmp = sb.ci_varchar ? CompareAsciiFold(lv.value.varchar_value,
+                                                     sb.rhs.value.varchar_value)
+                                  : std::string_view(lv.value.varchar_value)
+                                        .compare(sb.rhs.value.varchar_value);
+              break;
+            }
+            default:
+              fail = true;
+              break;
+          }
+          if (fail) {
+            break;
+          }
+          bool ok = false;
+          switch (sb.op) {
+            case BinaryOperation::kEquals:
+              ok = cmp == 0;
+              break;
+            case BinaryOperation::kNotEquals:
+              ok = cmp != 0;
+              break;
+            case BinaryOperation::kLessThan:
+              ok = cmp < 0;
+              break;
+            case BinaryOperation::kLessThanEquals:
+              ok = cmp <= 0;
+              break;
+            case BinaryOperation::kGreaterThan:
+              ok = cmp > 0;
+              break;
+            case BinaryOperation::kGreaterThanEquals:
+              ok = cmp >= 0;
+              break;
+            default:
+              ok = false;
+              break;
+          }
+          if (!ok) {
+            fail = true;
+            break;
+          }
+        }
+      }
+      if (fail) {
+        ++fs.evaluated_rows;
+        continue;
+      }
+      const PredMatch pm =
+          sample_preds.empty()
+              ? PredMatch::kTrue
+              : EvalPredsOnRow(row, rel.eval_schema, sample_preds, {},
+                               [](uint16_t) noexcept { return false; });
       if (pm == PredMatch::kUnknown) {
         continue;
       }
@@ -222,6 +543,27 @@ void EnsureFilteredRowSample(const JoinCeRelSnap& rel) {
       }
     }
     fs.usable = fs.evaluated_rows > 0;
+    fs.ready.store(true, std::memory_order_release);
+    if (allow_cache) {
+      std::lock_guard<std::mutex> lk(rel.sample_cache->mu);
+      if (rel.sample_cache->count < FilteredSampleCache::kMaxEntries) {
+        auto& bucket = rel.sample_cache->by_sample[rsd_ptr.get()];
+        const bool dup = std::ranges::any_of(bucket, [&](const auto& e) {
+          return SameFilteredSampleKey(e, rel.eval_schema, rel.eval_preds);
+        });
+        if (!dup) {
+          auto cached = std::make_shared<JoinCeRelSnap::FilteredSample>();
+          cached->has_filter = fs.has_filter;
+          cached->usable = fs.usable;
+          cached->surviving_rows = fs.surviving_rows;
+          cached->evaluated_rows = fs.evaluated_rows;
+          cached->ready.store(true, std::memory_order_release);
+          bucket.push_back(FilteredSampleCache::Entry{
+              rsd_ptr, rel.eval_schema, rel.eval_preds, std::move(cached)});
+          ++rel.sample_cache->count;
+        }
+      }
+    }
   });
 }
 
@@ -229,7 +571,8 @@ std::shared_ptr<JoinCeSnapshot> BuildJoinCeSnapshot(
     const cascades::Memo& memo, const std::vector<std::string>& rels,
     const std::vector<Expression>& conj_exprs,
     const cascades::RuleContext& context,
-    std::vector<uint64_t>* out_filter_versions) {
+    std::vector<uint64_t>* out_filter_versions,
+    const std::shared_ptr<FilteredSampleCache>& sample_cache = nullptr) {
   if (rels.size() < 2 || rels.size() > stats::kMaxLpQueryRels) {
     return nullptr;
   }
@@ -327,6 +670,7 @@ std::shared_ptr<JoinCeSnapshot> BuildJoinCeSnapshot(
                                rs.eval_schema, CombineConjuncts(rs.filters)),
                            0.0, 1.0);
       rs.est_rows = rs.base_rows * sel;
+      rs.sample_cache = sample_cache;
       rs.valid = true;
     }
     snap->rels.push_back(std::move(rs));
@@ -1614,7 +1958,7 @@ std::optional<double> EstimateSubsetFactorJoin(
     uint8_t ec_x{0};
   };
   std::vector<ImpliedSameEcEdge> implied_same_ec;
-  std::vector<uint8_t> implied_incident(n, 0);
+  std::vector<uint16_t> implied_incident(n, 0);
   if (n >= 3 && sub_eqs.size() >= n) {
     struct SampleEntry {
       Value kt;
@@ -2026,7 +2370,9 @@ std::optional<double> EstimateSubsetFactorJoin(
 }  // namespace plan_detail
 
 std::shared_ptr<JoinCeCache> MakeJoinCeCache() {
-  return std::make_shared<JoinCeCache>();
+  auto c = std::make_shared<JoinCeCache>();
+  c->sample_cache = std::make_shared<plan_detail::FilteredSampleCache>();
+  return c;
 }
 
 bool PrimeJoinCeCache(JoinCeCache& cache, const cascades::Memo& memo,
@@ -2038,7 +2384,9 @@ bool PrimeJoinCeCache(JoinCeCache& cache, const cascades::Memo& memo,
   }
   const size_t rev = memo.Revision();
   std::vector<uint64_t> fvs;
+  std::vector<uint8_t> bflags;
   fvs.reserve(rels.size());
+  bflags.reserve(rels.size());
   for (const std::string& r : rels) {
     if (!memo.ContainsRelation({r})) {
       return false;
@@ -2048,11 +2396,13 @@ bool PrimeJoinCeCache(JoinCeCache& cache, const cascades::Memo& memo,
       return false;
     }
     fvs.push_back(memo.Get(sg).filter_version);
+    bflags.push_back(plan_detail::ComputeRelBaseFlags(memo.Get(sg)));
   }
   {
     std::lock_guard<std::mutex> lk(cache.mu);
     if (cache.primed && cache.memo_revision == rev && cache.rels == rels &&
-        cache.filter_versions == fvs && cache.want_lp == want_lp &&
+        cache.filter_versions == fvs && cache.rel_base_flags == bflags &&
+        cache.want_lp == want_lp &&
         cache.primed_conjs.size() == conj_exprs.size()) {
       return (cache.ce_snap != nullptr && !cache.ce_snap->eqs.empty()) ||
              (cache.lp_snap != nullptr && !cache.lp_snap->eqs.empty());
@@ -2061,8 +2411,8 @@ bool PrimeJoinCeCache(JoinCeCache& cache, const cascades::Memo& memo,
   // Build snapshots completely outside JoinCeCache::mu so no optimizer lock
   // is ever held across storage or metadata access.
   std::shared_ptr<plan_detail::JoinCeSnapshot> ce_snap =
-      plan_detail::BuildJoinCeSnapshot(memo, rels, conj_exprs, context,
-                                       nullptr);
+      plan_detail::BuildJoinCeSnapshot(memo, rels, conj_exprs, context, nullptr,
+                                       cache.sample_cache);
   std::shared_ptr<LpBoundSnapshot> lp_snap;
   if (want_lp) {
     if (auto ls = BuildLpBoundSnapshot(memo, rels, conj_exprs, context)) {
@@ -2071,7 +2421,8 @@ bool PrimeJoinCeCache(JoinCeCache& cache, const cascades::Memo& memo,
   }
   std::lock_guard<std::mutex> lk(cache.mu);
   if (cache.primed && cache.memo_revision == rev && cache.rels == rels &&
-      cache.filter_versions == fvs && cache.want_lp == want_lp &&
+      cache.filter_versions == fvs && cache.rel_base_flags == bflags &&
+      cache.want_lp == want_lp &&
       cache.primed_conjs.size() == conj_exprs.size()) {
     return (cache.ce_snap != nullptr && !cache.ce_snap->eqs.empty()) ||
            (cache.lp_snap != nullptr && !cache.lp_snap->eqs.empty());
@@ -2080,6 +2431,7 @@ bool PrimeJoinCeCache(JoinCeCache& cache, const cascades::Memo& memo,
   cache.rels = rels;
   cache.primed_conjs = conj_exprs;
   cache.filter_versions = std::move(fvs);
+  cache.rel_base_flags = std::move(bflags);
   cache.want_lp = want_lp;
   cache.lp_cache.clear();
   cache.lp_cyclic_cache.clear();
@@ -2511,6 +2863,7 @@ JoinCeOutcome TryEvalCachedOrLocalJoinCeAndLpBound(
   if (cache != nullptr && untagged) {
     bool covers = false;
     bool can_refresh = false;
+    bool refresh_want_lp = want_lp;
     std::vector<std::string> refresh_rels;
     std::vector<Expression> refresh_conjs;
     {
@@ -2519,9 +2872,10 @@ JoinCeOutcome TryEvalCachedOrLocalJoinCeAndLpBound(
           std::ranges::all_of(mg_rels, [&](const std::string& r) {
             return std::ranges::find(cache->rels, r) != cache->rels.end();
           })) {
-        covers = cache->memo_revision == memo.Revision() &&
-                 cache->rels.size() == cache->filter_versions.size() &&
-                 cache->want_lp == want_lp;
+        refresh_want_lp = want_lp || cache->want_lp;
+        covers = cache->rels.size() == cache->filter_versions.size() &&
+                 cache->rels.size() == cache->rel_base_flags.size() &&
+                 (!want_lp || cache->want_lp);
         if (!covers) {
           refresh_rels = cache->rels;
           refresh_conjs = cache->primed_conjs;
@@ -2536,9 +2890,14 @@ JoinCeOutcome TryEvalCachedOrLocalJoinCeAndLpBound(
       for (size_t i = 0; i < refresh_rels.size(); ++i) {
         const cascades::GroupId sg = memo.FindGroup({refresh_rels[i]});
         std::lock_guard<std::mutex> lk(cache->mu);
-        if (i >= cache->filter_versions.size() ||
+        if (cache->rels.size() != refresh_rels.size() ||
+            cache->rels[i] != refresh_rels[i] ||
+            i >= cache->filter_versions.size() ||
+            i >= cache->rel_base_flags.size() ||
             sg == cascades::kInvalidGroup || sg >= memo.GroupCount() ||
-            memo.Get(sg).filter_version != cache->filter_versions[i]) {
+            memo.Get(sg).filter_version != cache->filter_versions[i] ||
+            plan_detail::ComputeRelBaseFlags(memo.Get(sg)) !=
+                cache->rel_base_flags[i]) {
           covers = false;
           can_refresh = true;
           break;
@@ -2548,8 +2907,9 @@ JoinCeOutcome TryEvalCachedOrLocalJoinCeAndLpBound(
     if (covers) {
       return EvalCachedJoinCeAndLpBound(*cache, subset_bits, want_ce, want_lp);
     }
-    if (can_refresh && PrimeJoinCeCache(*cache, memo, refresh_rels,
-                                        refresh_conjs, context, want_lp)) {
+    if (can_refresh &&
+        PrimeJoinCeCache(*cache, memo, refresh_rels, refresh_conjs, context,
+                         refresh_want_lp)) {
       return EvalCachedJoinCeAndLpBound(*cache, subset_bits, want_ce, want_lp);
     }
   }
@@ -2558,8 +2918,9 @@ JoinCeOutcome TryEvalCachedOrLocalJoinCeAndLpBound(
   local.rels = mg_rels;
   local.want_lp = want_lp;
   if (want_ce) {
-    local.ce_snap = plan_detail::BuildJoinCeSnapshot(memo, mg_rels, lp_preds,
-                                                     context, nullptr);
+    local.ce_snap = plan_detail::BuildJoinCeSnapshot(
+        memo, mg_rels, lp_preds, context, nullptr,
+        cache != nullptr ? cache->sample_cache : nullptr);
   }
   if (want_lp) {
     if (auto ls = BuildLpBoundSnapshot(memo, mg_rels, lp_preds, context)) {

@@ -5803,5 +5803,197 @@ TEST_F(ImplementationRulesTest,
   db->DeleteAll();
 }
 
+TEST_F(ImplementationRulesTest,
+       JoinCeCacheSurvivesMemoRevisionBumpAndFiltersSimplePredsAccurately) {
+  const std::string path = "jce_rev_sample_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    Column ci_tag("tag", ValueType::kVarChar);
+    ci_tag.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    ASSERT_SUCCESS(
+        db->CreateTable(
+              ctx, Schema("jr_a", {Column("k", ValueType::kInt64),
+                                   Column("opt", ValueType::kInt64), ci_tag,
+                                   Column("btag", ValueType::kVarChar),
+                                   Column("st", ValueType::kStruct)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("jr_b", {Column("k", ValueType::kInt64),
+                                             Column("v", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("jr_blo", {Column("k", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx, Schema("jr_sib", {Column("k", ValueType::kInt64)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db->GetTable(ctx, "jr_a"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->GetTable(ctx, "jr_b"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tblo, db->GetTable(ctx, "jr_blo"));
+    ASSIGN_OR_ASSERT_FAIL(Table, ts, db->GetTable(ctx, "jr_sib"));
+    for (int64_t i = 0; i < 200; ++i) {
+      const Value opt = (i % 4 == 0) ? Value() : Value(i % 10);
+      const Value tag = (i % 2 == 0) ? Value("Hit") : Value("hit");
+      const Value btag = (i < 100) ? Value("Hit") : Value("miss");
+      const Value st =
+          (i < 100) ? Value::Struct({{"a", Value(int64_t{1})}, {"b", Value()}})
+                    : Value::Struct(
+                          {{"a", Value(int64_t{2})}, {"b", Value(int64_t{3})}});
+      ASSERT_SUCCESS(
+          ta.Insert(ctx.txn_, Row({Value(i), opt, tag, btag, st})).GetStatus());
+      ASSERT_SUCCESS(
+          tb.Insert(ctx.txn_, Row({Value(i), Value(i % 5)})).GetStatus());
+      if (i < 100) {
+        ASSERT_SUCCESS(tblo.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+      }
+      ASSERT_SUCCESS(ts.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext st = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "jr_a"));
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "jr_b"));
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "jr_blo"));
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "jr_sib"));
+    ASSERT_SUCCESS(st.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("jr_a"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ctx.GetTable("jr_b"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tblo, ctx.GetTable("jr_blo"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ts, ctx.GetTable("jr_sib"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, raw_sa,
+                          ctx.GetStats("jr_a"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, raw_sb,
+                          ctx.GetStats("jr_b"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, raw_sblo,
+                          ctx.GetStats("jr_blo"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, raw_ss,
+                          ctx.GetStats("jr_sib"));
+    auto sa = std::make_shared<TableStatistics>(*raw_sa);
+    auto sb = std::make_shared<TableStatistics>(*raw_sb);
+    auto sblo = std::make_shared<TableStatistics>(*raw_sblo);
+    auto ss = std::make_shared<TableStatistics>(*raw_ss);
+    sa->SetExtendedStats({});
+    sb->SetExtendedStats({});
+    sblo->SetExtendedStats({});
+    ss->SetExtendedStats({});
+
+    const Expression eq =
+        BinaryExpressionExp(ColumnValueExp("jr_a.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("jr_b.k"));
+    const Expression f_nn = UnaryExpressionExp(ColumnValueExp("jr_a.opt"),
+                                               UnaryOperation::kIsNotNull);
+    const Expression f_rng = BinaryExpressionExp(
+        ColumnValueExp("jr_a.opt"), BinaryOperation::kLessThan,
+        ConstantValueExp(Value(int64_t{5})));
+    const Expression f_ci = BinaryExpressionExp(ColumnValueExp("jr_a.tag"),
+                                                BinaryOperation::kEquals,
+                                                ConstantValueExp(Value("HIT")));
+    // Explicit und:ci literal on binary column must not use column collation.
+    const Value ci_lit =
+        ApplyCollation(Value("HIT"), Collation::kCaseInsensitive);
+    const Expression f_btag_ci =
+        BinaryExpressionExp(ColumnValueExp("jr_a.btag"),
+                            BinaryOperation::kEquals, ConstantValueExp(ci_lit));
+    const Expression f_btag_plain = BinaryExpressionExp(
+        ColumnValueExp("jr_a.btag"), BinaryOperation::kEquals,
+        ConstantValueExp(Value("HIT")));
+    EXPECT_FALSE(cascades::ExprStructEquals(f_btag_ci, f_btag_plain));
+    const Expression f_k_hi = BinaryExpressionExp(
+        ColumnValueExp("jr_a.k"), BinaryOperation::kGreaterThanEquals,
+        ConstantValueExp(Value(int64_t{100})));
+    // STRUCT containing NULL must follow 3VL (UNKNOWN/false), not OrderBy eq.
+    const Expression f_st_eq = BinaryExpressionExp(
+        ColumnValueExp("jr_a.st"), BinaryOperation::kEquals,
+        ConstantValueExp(
+            Value::Struct({{"a", Value(int64_t{1})}, {"b", Value()}})));
+    const Expression f_st_or =
+        BinaryExpressionExp(f_st_eq, BinaryOperation::kOr, f_k_hi);
+    const Expression f_btag_ci_or =
+        BinaryExpressionExp(f_btag_ci, BinaryOperation::kOr, f_k_hi);
+    const Expression f_btag_plain_or =
+        BinaryExpressionExp(f_btag_plain, BinaryOperation::kOr, f_k_hi);
+    const Expression eq_lo =
+        BinaryExpressionExp(ColumnValueExp("jr_a.k"), BinaryOperation::kEquals,
+                            ColumnValueExp("jr_blo.k"));
+
+    cascades::Memo m;
+    ASSERT_SUCCESS(
+        m.TryBuild({"jr_a", "jr_b", "jr_sib"}, {{eq, {"jr_a", "jr_b"}},
+                                                {f_nn, {"jr_a"}},
+                                                {f_rng, {"jr_a"}},
+                                                {f_ci, {"jr_a"}}})
+            .GetStatus());
+    // Pre-flag sibling base group before PrimeJoinCeCache (B6).
+    const GroupId sib_g = m.FindGroup({"jr_sib"});
+    ASSERT_NE(sib_g, cascades::kInvalidGroup);
+    m.Get(sib_g).sample_barrier = true;
+
+    cascades::RuleContext rctx;
+    rctx.transaction = &ctx;
+    rctx.tables = {
+        {"jr_a", ta}, {"jr_b", tb}, {"jr_blo", tblo}, {"jr_sib", ts}};
+    rctx.statistics = {
+        {"jr_a", sa}, {"jr_b", sb}, {"jr_blo", sblo}, {"jr_sib", ss}};
+    auto cache = MakeJoinCeCache();
+    ASSERT_TRUE(PrimeJoinCeCache(*cache, m, {"jr_a", "jr_b", "jr_sib"}, {eq},
+                                 rctx, true));
+    EXPECT_EQ(cache->lp_build_count, 1U);
+
+    // Unrelated Memo revision bump + pre-flagged sibling must reuse cache.
+    const GroupId root = m.FindGroup({"jr_a", "jr_b", "jr_sib"});
+    ASSERT_NE(root, cascades::kInvalidGroup);
+    LogicalExpression extra = m.Get(root).expressions[0];
+    ASSERT_EQ(extra.children.size(), 2U);
+    std::swap(extra.children[0], extra.children[1]);
+    ASSERT_TRUE(m.TryAddExpression(root, std::move(extra)).HasValue());
+    const JoinCeOutcome o = TryEvalCachedOrLocalJoinCeAndLpBound(
+        cache, m, {"jr_a", "jr_b"}, {eq}, m.RelBits({"jr_a", "jr_b"}),
+        /*untagged=*/true, /*want_ce=*/true, /*want_lp=*/true, rctx);
+    EXPECT_EQ(cache->lp_build_count, 1U);
+    EXPECT_EQ(o.ce.source, JoinCeSource::kFactorJoin);
+    EXPECT_GT(o.ce.rows, 40.0);
+    EXPECT_LT(o.ce.rows, 140.0);
+
+    // Refresh triggered with want_lp=false must not downgrade want_lp=true.
+    ++m.Get(m.FindGroup({"jr_a"})).filter_version;
+    (void)TryEvalCachedOrLocalJoinCeAndLpBound(
+        cache, m, {"jr_a", "jr_b"}, {eq}, m.RelBits({"jr_a", "jr_b"}),
+        /*untagged=*/true, /*want_ce=*/true, /*want_lp=*/false, rctx);
+    EXPECT_TRUE(cache->want_lp);
+    EXPECT_NE(cache->lp_snap, nullptr);
+    EXPECT_EQ(cache->lp_build_count, 2U);
+
+    // Explicit und:ci vs plain literal on binary btag must not collide in
+    // FilteredSampleCache or SimpleBinPred; jr_blo contains k in [0, 99].
+    auto run_lo_filter = [&](const Expression& pred) {
+      cascades::Memo ml;
+      EXPECT_SUCCESS(
+          ml.TryBuild({"jr_a", "jr_blo"},
+                      {{eq_lo, {"jr_a", "jr_blo"}}, {pred, {"jr_a"}}})
+              .GetStatus());
+      auto c = MakeJoinCeCache();
+      EXPECT_TRUE(
+          PrimeJoinCeCache(*c, ml, {"jr_a", "jr_blo"}, {eq_lo}, rctx, false));
+      return EvalCachedJoinCeAndLpBound(*c, ml.RelBits({"jr_a", "jr_blo"}),
+                                        true, false);
+    };
+    const JoinCeOutcome o_btag_ci = run_lo_filter(f_btag_ci_or);
+    const JoinCeOutcome o_btag_plain = run_lo_filter(f_btag_plain_or);
+    EXPECT_GT(o_btag_ci.ce.rows, 50.0);
+    EXPECT_LT(o_btag_plain.ce.rows, 5.0);
+
+    // STRUCT with NULL must not match via SimpleBinPred OrderBy fallback.
+    const JoinCeOutcome o_st = run_lo_filter(f_st_or);
+    EXPECT_LT(o_st.ce.rows, 5.0);
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace
 }  // namespace tinylamb

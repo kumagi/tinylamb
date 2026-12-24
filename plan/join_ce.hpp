@@ -20,6 +20,7 @@ namespace plan_detail {
 
 inline constexpr size_t kMaxIbjsKeysPerJoin = 32;
 struct JoinCeSnapshot;
+struct FilteredSampleCache;
 
 }  // namespace plan_detail
 
@@ -32,8 +33,10 @@ struct JoinCeCache {
   std::vector<std::string> rels;
   std::vector<Expression> primed_conjs;
   std::vector<uint64_t> filter_versions;
+  std::vector<uint8_t> rel_base_flags;
   std::shared_ptr<plan_detail::JoinCeSnapshot> ce_snap;
   std::shared_ptr<LpBoundSnapshot> lp_snap;
+  std::shared_ptr<plan_detail::FilteredSampleCache> sample_cache;
   uint64_t lp_build_count{0};
   size_t ibjs_probes_used{0};
   size_t ibjs_probes_reserved{0};
