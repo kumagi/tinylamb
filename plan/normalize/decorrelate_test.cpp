@@ -202,12 +202,18 @@ TEST(DecorrelateTest, MarkNullAwareWrapsCorrelationConjunctsInIsTrue) {
   cascades::Memo memo = MakeSchemaMemo();
   ASSERT_EQ(DecorrelateTree(tree_3vl.root, &memo, opts_3vl), 1U);
   EXPECT_SUCCESS(VerifyLogicalTree(tree_3vl));
+  // S5: correlated 3VL IN skips D-free fast paths and routes through
+  // TryPushDependentJoin so null-safe D keys hash instead of falling back to
+  // BNLJ.
   EXPECT_EQ(tree_3vl.root->expr.operation, LO::kJoin);
   EXPECT_EQ(tree_3vl.root->expr.join_type,
             static_cast<uint8_t>(JoinKind::kMark));
+  EXPECT_TRUE(tree_3vl.root->expr.mark_null_aware);
+  EXPECT_TRUE(ContainsOp(*tree_3vl.root, LO::kDistinct));
   ASSERT_TRUE(tree_3vl.root->expr.predicate.has_value());
-  EXPECT_NE((*tree_3vl.root->expr.predicate)->ToString().find("IS TRUE"),
-            std::string::npos);
+  EXPECT_NE(
+      (*tree_3vl.root->expr.predicate)->ToString().find("IS NOT DISTINCT FROM"),
+      std::string::npos);
 
   auto sel_exists = MakeUnaryLogicalNode(
       LE{.operation = LO::kSelection, .predicate = EqCol("r", "c", "o", "c")},

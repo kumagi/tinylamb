@@ -1810,7 +1810,8 @@ bool TryDecorrelateSelection(NodePtr& node, JoinKind kind,
                              const cascades::Memo* ctx_memo,
                              const DecorrelateOptions& options,
                              const StrSet& outer_bare_synth) {
-  if (kind == JoinKind::kNullAwareAnti) {
+  if (kind == JoinKind::kNullAwareAnti ||
+      (options.mark_null_aware && kind == JoinKind::kMark)) {
     return false;
   }
   const StrSet outer_set(node->kids[0]->relations.begin(),
@@ -1926,7 +1927,8 @@ bool TryDecorrelateProjectionOverSelection(NodePtr& node, JoinKind kind,
                                            const cascades::Memo* ctx_memo,
                                            const DecorrelateOptions& options,
                                            const StrSet& outer_bare_synth) {
-  if (options.demand_guard || kind == JoinKind::kNullAwareAnti) {
+  if (options.demand_guard || kind == JoinKind::kNullAwareAnti ||
+      (options.mark_null_aware && kind == JoinKind::kMark)) {
     return false;
   }
   const StrSet outer_set(node->kids[0]->relations.begin(),
@@ -2406,7 +2408,8 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
                                const cascades::Memo* ctx_memo,
                                const DecorrelateOptions& options,
                                const StrSet& outer_bare_synth) {
-  if (kind == JoinKind::kNullAwareAnti) {
+  if (kind == JoinKind::kNullAwareAnti ||
+      (options.mark_null_aware && kind == JoinKind::kMark)) {
     return false;
   }
   const StrSet outer_set(node->kids[0]->relations.begin(),
