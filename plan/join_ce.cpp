@@ -1213,12 +1213,39 @@ struct FjEcDomain {
   double hi{0.0};
   size_t num_mcv{0};
   size_t num_rest{kMaxFjRangeBins};
+  bool all_mcv_signed_i64{false};
+  std::array<int64_t, kMaxFjMcvBins> mcv_i64{};
   std::array<Value, kMaxFjMcvBins> mcvs{};
   std::array<double, kMaxFjTotalBins> bin_ndv{};
 
   [[nodiscard]] size_t TotalBins() const noexcept { return num_mcv + num_rest; }
 
   [[nodiscard]] size_t BinOf(const Value& v) const {
+    if (all_mcv_signed_i64 && !v.IsNull() && v.type == ValueType::kInt64 &&
+        !v.IsUnsigned()) {
+      const int64_t iv = v.value.int_value;
+      for (size_t i = 0; i < num_mcv; ++i) {
+        if (mcv_i64[i] == iv) {
+          return i;
+        }
+      }
+      if (use_range && num_rest > 0) {
+        const auto dv = static_cast<double>(iv);
+        if (dv <= lo) {
+          return num_mcv;
+        }
+        if (dv >= hi) {
+          return num_mcv + num_rest - 1;
+        }
+        const double frac = (dv - lo) / (hi - lo);
+        const auto bi = static_cast<size_t>(
+            std::floor(frac * static_cast<double>(num_rest)));
+        return num_mcv + std::min(bi, num_rest - 1);
+      }
+      const uint64_t h =
+          StatsHashValueV9(v, static_cast<uint8_t>(coll), kFjBinSeed);
+      return num_mcv + static_cast<size_t>(h % std::max<size_t>(1, num_rest));
+    }
     for (size_t i = 0; i < num_mcv; ++i) {
       if (CompareUnderCollation(mcvs[i], v, coll) == 0) {
         return i;
@@ -1393,8 +1420,15 @@ std::optional<double> EstimateSubsetFactorJoin(
       return CompareUnderCollation(a.first, b.first, d.coll) < 0;
     });
     d.num_mcv = std::min(mcv_cands.size(), kMaxFjMcvBins);
+    d.all_mcv_signed_i64 = true;
     for (size_t i = 0; i < d.num_mcv; ++i) {
       d.mcvs[i] = std::move(mcv_cands[i].first);
+      if (!d.mcvs[i].IsNull() && d.mcvs[i].type == ValueType::kInt64 &&
+          !d.mcvs[i].IsUnsigned()) {
+        d.mcv_i64[i] = d.mcvs[i].value.int_value;
+      } else {
+        d.all_mcv_signed_i64 = false;
+      }
     }
     if (have_mm && ghi > glo) {
       d.use_range = true;
