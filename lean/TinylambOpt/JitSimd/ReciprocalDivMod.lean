@@ -1,8 +1,8 @@
 import Std
 
 /-!
-Exact 64-bit reciprocal-multiply division and remainder (`expression/bytecode.cpp`,
-`expression/jit.cpp`).
+Exact 64-bit reciprocal-multiply division and remainder (`expression/jit.cpp`
+`kDivMagicI64`, `executor/relational_regression_test_part11.cpp`).
 
 Proves `sound` (`Goal`): preparing a 64-bit reciprocal multiplier (`prepare`) for any
 nullable `Int64` divisor and evaluating the 128-bit widening multiply plus single-step

@@ -1,7 +1,8 @@
 import Std.Tactic
 
 /-!
-Batched short-circuit DAG evaluation with lane-wise demand (`expression/bytecode.cpp`).
+Batched short-circuit DAG evaluation with lane-wise demand (`expression/jit.cpp`,
+`expression/lamb_scalar.hpp` stage lowering).
 
 Proves `runtime_predicate_dag_sound`: computing the per-atom union of demanded lanes,
 evaluating each demanded `(atom, lane)` pair at most once in a batched/SIMD kernel, and

@@ -1,7 +1,9 @@
 import Std
 
 /-!
-Bitmask-based compound-`IN` evaluation with SQL three-valued logic (`expression/bytecode.cpp`).
+Bitmask-based compound-`IN` evaluation with SQL three-valued logic (`expression/jit.cpp`
+`kInSet`/`kInSetDesc`, `expression/differential_test.cpp`
+`AuditRowInMaskMultiWordAndThreeValuedParity`).
 
 Proves `sound` (`Goal`): folding a pair of 64-bit candidate masks (`sure`, `possible`)
 column-by-column over up to 64 enabled right-hand rows (`vector`) computes the exact same

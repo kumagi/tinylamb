@@ -1,8 +1,8 @@
 import Std
 
 /-!
-Signed-start 1-based ASCII `SUBSTR` O(1) byte-slice equivalence (`expression/bytecode.cpp`
-`TryEvalSubstrView`, `executor/detail/columnar_tlcs_fast_path.cpp`).
+Signed-start 1-based ASCII `SUBSTR` O(1) byte-slice equivalence (`expression/jit.cpp`
+`SubstringView`, `expression/differential_test.cpp` `SubstrAsciiUtf8AndEdgeCaseParity`).
 
 Proves `sound` (`Goal`): on any all-ASCII byte sequence (`isAsciiStr bs = true`), direct
 byte slicing (`fastAsciiSubstr`) with signed 1-based `start` (positive, `0`, negative,
@@ -16,7 +16,7 @@ def isAsciiStr (bs : List UInt8) : Bool :=
   bs.all (fun b => decide (b.toNat < 128))
 
 /-- Splits a byte stream at UTF-8 code-point start bytes (`(b & 0xC0) != 0x80`),
-    matching `expression/bytecode.cpp` (`TryEvalSubstrView`). -/
+    matching `expression/jit.cpp` (`SubstringView`). -/
 def splitCodePoints (bs : List UInt8) : List (List UInt8) :=
   let rec finishCur (cur : List UInt8) (acc : List (List UInt8)) : List (List UInt8) :=
     if cur.isEmpty then acc else acc ++ [cur]
