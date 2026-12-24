@@ -3290,6 +3290,7 @@ class OocFreeJoinSource final : public PipelineSource {
   struct PullCursor {
     bool have_leaf{false};
     bool exhausted{false};
+    bool eof_reported{false};
     std::vector<LevelFrame> frames;
     std::vector<ActiveSlice> cur_ranges;
     std::vector<uint32_t> leaf_pos;
@@ -3323,6 +3324,7 @@ class OocFreeJoinSource final : public PipelineSource {
   uint32_t root_chunk_size_{1};
   std::vector<ActiveSlice> root_init_ranges_;
   std::atomic<uint64_t> next_root_pos_{0};
+  std::atomic<size_t> active_workers_{0};
   std::vector<PullCursor> workers_;
   std::mutex fallback_mu_;
   bool fallback_parallel_{false};

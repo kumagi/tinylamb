@@ -5254,5 +5254,75 @@ TEST(PipelineP3bTest, NonCombinableParallelConsumeAndSpillIsRaceFree) {
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
+TEST(PipelineP3bTest,
+     FreeJoinReleasesStateAndGrantImmediatelyAtFinalWorkerEof) {
+  OocFreeJoinSpec spec;
+  spec.num_vars = 2;
+  const Schema a_sc("a", {Column("x", ValueType::kInt64)});
+  const Schema b_sc(
+      "b", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+  const Schema c_sc("c", {Column("y", ValueType::kInt64)});
+  spec.atoms.push_back({.schema = a_sc, .key_vars = {0}, .key_slots = {0}});
+  spec.atoms.push_back(
+      {.schema = b_sc, .key_vars = {0, 1}, .key_slots = {0, 1}});
+  spec.atoms.push_back({.schema = c_sc, .key_vars = {1}, .key_slots = {0}});
+  spec.levels.push_back({.vars = {0}, .cover_atom = 1, .probe_atoms = {0}});
+  spec.levels.push_back({.vars = {1}, .cover_atom = 1, .probe_atoms = {2}});
+  spec.output_map = {{0, 0}, {1, 1}, {2, 0}};
+
+  for (const bool force_spill : {false, true}) {
+    auto state = std::make_shared<OocFreeJoinState>(spec);
+    QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(size_t{256} << 10, size_t{256} << 10, 50));
+    PipelineContext ctx(nullptr, std::move(grant), 2);
+    DataChunk ca(a_sc, 4);
+    DataChunk cb(b_sc, 4);
+    DataChunk cc(c_sc, 4);
+    for (int64_t i = 0; i < 4; ++i) {
+      ca.Append(Row({Value(i)}));
+      cb.Append(Row({Value(i), Value(i + 10)}));
+      cc.Append(Row({Value(i + 10)}));
+    }
+    const DataChunk chunks[3] = {ca, cb, cc};
+    for (size_t a = 0; a < 3; ++a) {
+      OocFreeJoinAtomSink sink(state, a);
+      ASSERT_SUCCESS(sink.Init(&ctx, 1));
+      ASSERT_SUCCESS(TestConsumeChunk(sink, &ctx, 0, chunks[a]));
+      if (force_spill && a == 0) {
+        ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, 0));
+      }
+      ASSERT_SUCCESS(sink.Finalize(&ctx).GetStatus());
+    }
+    OocFreeJoinSource src(state, "FreeJoinEof");
+    ASSERT_SUCCESS(src.OpenParallel(&ctx, 2));
+    // Out-of-range worker_id must fail even in fallback mode (B2).
+    TileArena err_arena(nullptr);
+    TileView err_tile;
+    EXPECT_EQ(src.NextTileParallel(&ctx, 2, err_arena, &err_tile, 8)
+                  .GetStatus()
+                  .GetCode(),
+              StatusCode::kInvalidArgument);
+    std::atomic<size_t> seen{0};
+    ASSERT_SUCCESS(RunParallelTasks(2, [&](size_t wid) -> Status {
+      TileArena arena(nullptr);
+      TileView tile;
+      while (true) {
+        arena.Reset();
+        ASSIGN_OR_RETURN(bool, got,
+                         src.NextTileParallel(&ctx, wid, arena, &tile, 8));
+        if (!got) break;
+        seen.fetch_add(tile.Size(), std::memory_order_relaxed);
+      }
+      return Status::kSuccess;
+    }));
+
+    EXPECT_EQ(seen.load(), 4U);
+    EXPECT_TRUE(state->released.load(std::memory_order_acquire));
+    EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

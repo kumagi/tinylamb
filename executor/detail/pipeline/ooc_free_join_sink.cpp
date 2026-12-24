@@ -333,6 +333,7 @@ struct OocFreeJoinState::AtomTrieTable {
 };
 
 struct OocFreeJoinState::AtomData {
+  std::mutex atom_mu;
   ooc::TupleRowLayout layout;
   std::optional<ooc::TupleDataCollection> tuples;
   size_t spilled_blocks{0};
@@ -408,7 +409,7 @@ Status OocFreeJoinAtomSink::Init(PipelineContext* ctx, size_t worker_count) {
     return Status::kInvalidArgument;
   }
   RETURN_IF_FAIL(ctx->CheckCancelled());
-  std::lock_guard<std::mutex> lk(state_->mu);
+  std::lock_guard<std::mutex> lk(state_->atoms[atom_idx_]->atom_mu);
   if (initialized_) return Status::kSuccess;
   const size_t wc = std::max<size_t>(1, worker_count);
   RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
@@ -498,7 +499,7 @@ Status OocFreeJoinAtomSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                                         {}, /*copy_strings=*/false,
                                         /*preserve_dict=*/true));
   }
-  std::lock_guard<std::mutex> lk(state_->mu);
+  std::lock_guard<std::mutex> lk(state_->atoms[atom_idx_]->atom_mu);
   auto& atom = *state_->atoms[atom_idx_];
   const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
   const bool spill_req = ctx->grant.SpillRequested();
@@ -551,7 +552,7 @@ Status OocFreeJoinAtomSink::OnSpillRequested(PipelineContext* ctx) {
   if (ctx == nullptr || !state_ || !initialized_) {
     return Status::kSuccess;
   }
-  std::lock_guard<std::mutex> lk(state_->mu);
+  std::lock_guard<std::mutex> lk(state_->atoms[atom_idx_]->atom_mu);
   auto& atom = *state_->atoms[atom_idx_];
   if (atom.finalized) {
     return Status::kSuccess;
@@ -585,7 +586,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFreeJoinAtomSink::Finalize(
     return Status::kInvalidArgument;
   }
   RETURN_IF_FAIL(ctx->CheckCancelled());
-  std::lock_guard<std::mutex> lk(state_->mu);
+  std::lock_guard<std::mutex> lk(state_->atoms[atom_idx_]->atom_mu);
   auto& atom = *state_->atoms[atom_idx_];
   if (atom.spill_store != nullptr) {
     RETURN_IF_FAIL(SpillAtomTuplesLocked(ctx, atom));
@@ -1138,12 +1139,19 @@ Status OocFreeJoinSource::OpenParallel(PipelineContext* ctx,
     const Status bst = BuildResidentTries(ctx, wc, &ok);
     if (!bst.ok()) return fail_open(bst);
     if (ok) {
+      active_workers_.store(wc, std::memory_order_release);
       opened_ = true;
       return Status::kSuccess;
     }
   }
   const Status fst = OpenFallbackChain(ctx, wc);
   if (!fst.ok()) return fail_open(fst);
+  const Status wst = RunAllocSafe([&]() -> Status {
+    workers_.assign(wc, {});
+    return Status::kSuccess;
+  });
+  if (!wst.ok()) return fail_open(wst);
+  active_workers_.store(wc, std::memory_order_release);
   opened_ = true;
   return Status::kSuccess;
 }
@@ -1437,6 +1445,28 @@ StatusOr<bool> OocFreeJoinSource::NextTileParallel(PipelineContext* ctx,
                                                    size_t max_rows) {
   if (!opened_) RETURN_IF_FAIL(Open(ctx));
   if (max_rows == 0 || empty_short_circuit_) return false;
+  if (worker_id >= workers_.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "FreeJoin pull worker_id out of range");
+  }
+  if (workers_[worker_id].eof_reported) {
+    return false;
+  }
+  auto mark_worker_eof = [&](size_t wid) noexcept {
+    if (wid >= workers_.size() || workers_[wid].eof_reported) {
+      return;
+    }
+    workers_[wid].eof_reported = true;
+    if (active_workers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      {
+        std::lock_guard<std::mutex> lk(fallback_mu_);
+        fallback_root_.reset();
+      }
+      if (state_) {
+        state_->ReleaseAll();
+      }
+    }
+  };
   if (use_fallback_) {
     if (!fallback_root_) return false;
     TileView tmp;
@@ -1446,10 +1476,12 @@ StatusOr<bool> OocFreeJoinSource::NextTileParallel(PipelineContext* ctx,
                                                 max_rows);
     } else {
       std::lock_guard<std::mutex> lk(fallback_mu_);
+      if (!fallback_root_) return false;
       got_or = fallback_root_->NextTile(ctx, arena, &tmp, max_rows);
     }
     ASSIGN_OR_RETURN(bool, got, std::move(got_or));
     if (!got) {
+      mark_worker_eof(worker_id);
       return false;
     }
     tmp.ProjectSlotsInPlace(fallback_output_slots_);
@@ -1458,11 +1490,13 @@ StatusOr<bool> OocFreeJoinSource::NextTileParallel(PipelineContext* ctx,
     state_->output_rows.fetch_add(out->Size(), std::memory_order_relaxed);
     return true;
   }
-  if (worker_id >= workers_.size()) {
-    return StatusError(StatusCode::kInvalidArgument,
-                       "FreeJoin pull worker_id out of range");
+  ASSIGN_OR_RETURN(
+      bool, got,
+      NextResidentTile(ctx, workers_[worker_id], arena, out, max_rows));
+  if (!got) {
+    mark_worker_eof(worker_id);
   }
-  return NextResidentTile(ctx, workers_[worker_id], arena, out, max_rows);
+  return got;
 }
 
 void OocFreeJoinSource::RenderTree(std::ostream& out, int indent,
