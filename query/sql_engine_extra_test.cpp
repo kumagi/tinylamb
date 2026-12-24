@@ -9609,4 +9609,38 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       LogicalSelectRecordsCeFeedbackAndCountDistinctCaches) {
+  TransactionContext rw = database_->BeginContext();
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE lc_t (k INT64, x INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE lc_u (k INT64);");
+  (void)RunSql(engine_.get(), &rw,
+               "INSERT INTO lc_t VALUES (1, 10), (2, 20), (3, 30), (1, 20);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO lc_u VALUES (1), (1), (2);");
+  ASSERT_EQ(rw.PreCommit(), Status::kSuccess);
+
+  engine_->CeFeedback().Clear();
+  TransactionContext ro = database_->BeginContext();
+  const auto subq_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT k, (SELECT COUNT(*) FROM lc_u WHERE lc_u.k = lc_t.k) "
+             "FROM lc_t WHERE lc_t.x > 15 ORDER BY k;");
+  EXPECT_EQ(subq_rows.size(), 3U);
+  EXPECT_GE(engine_->CeFeedback().Size(), 1U);
+
+  const uint64_t replays_before = PlanCacheStats().replays.load();
+  const auto cd1 = RunSql(engine_.get(), &ro,
+                          "SELECT COUNT(DISTINCT k) FROM lc_t WHERE x = 20;");
+  const auto cd2 = RunSql(engine_.get(), &ro,
+                          "SELECT COUNT(DISTINCT k) FROM lc_t WHERE x = 20;");
+  const uint64_t replays_after_same = PlanCacheStats().replays.load();
+  const auto cd3 = RunSql(engine_.get(), &ro,
+                          "SELECT COUNT(DISTINCT k) FROM lc_t WHERE x = 10;");
+  EXPECT_EQ(cd1, (std::vector<Row>{Row({Value(int64_t{2})})}));
+  EXPECT_EQ(cd2, (std::vector<Row>{Row({Value(int64_t{2})})}));
+  EXPECT_EQ(cd3, (std::vector<Row>{Row({Value(int64_t{1})})}));
+  EXPECT_GT(replays_after_same, replays_before);
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

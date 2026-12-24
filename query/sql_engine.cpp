@@ -10465,10 +10465,32 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         IsCatalogClean(ctx, *database_) && !HasSessionLocalDefinitions() &&
         !capture_pipeline_explain_ && !sel.ForUpdate() &&
         (!plan_cache_source_sql_.empty() || plan_cache_parameters_.empty());
+    const bool ce_feedback_eligible_logical =
+        derived_plan_out == nullptr && !suppress_ce_feedback_record_ &&
+        ce_feedback_ != nullptr && !dml_fold_applied_ &&
+        !ctx.HasUncommittedStatsUpdate() && !sel.Distinct() &&
+        !sel.HasDistinctOn() && !sel.HasLimit() && sel.Offset() == 0 &&
+        !sel.WithTies() &&
+        rg::none_of(sel.SelectList(),
+                    [](const NamedExpr& ne) {
+                      return rd::ContainsAggregate(ne.expression);
+                    }) &&
+        sel.GroupBy().empty() && !sel.IsGroupAll() && !sel.IsGroupByAll() &&
+        sel.GroupingSets().empty() && sel.GroupingSetKeys().empty() &&
+        !sel.Having() && !sel.Qualify() && !rd::HasWindowFunctions(sel) &&
+        !HasSetOps(sel) && sel.WithQueries().empty() &&
+        !sel.Sources().empty() && !ContainsQueryExpression(sel.WhereClause()) &&
+        rg::all_of(sel.Sources(), [](const SelSrc& s) {
+          return !s.table.empty() && !s.query && !s.unnest && !s.is_lateral &&
+                 !s.sample.has_value() && !s.vector_search.has_value() &&
+                 s.using_columns.empty() && !s.from_nested_join &&
+                 s.nested_sources.empty() && !IsOuterJoinType(s.join_type);
+        });
     uint64_t logical_fill_catalog_id = 0;
     uint64_t logical_fill_epoch = 0;
     vector<pair<string, uint64_t>> logical_fill_stats_epochs;
-    if (may_cache_logical) {
+    if (may_cache_logical ||
+        (ce_feedback_ != nullptr && !ctx.HasUncommittedStatsUpdate())) {
       logical_fill_catalog_id = database_->CatalogInstanceId();
       logical_fill_epoch = database_->SchemaEpoch();
       unordered_set<string> seen_tbls;
@@ -10555,8 +10577,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
       }
     }
+    const OptimizerOptions logical_opt_opts = BuildOptimizerOptions();
     auto plan_or = TryOptimizeLogicalSelect(sel, database_, ce_feedback_.get(),
-                                            ctx, BuildOptimizerOptions());
+                                            ctx, logical_opt_opts);
     if (plan_or.HasValue() && plan_or.Value() != nullptr) {
       Plan logical_plan = plan_or.MoveValue();
       if (derived_plan_out != nullptr) {
@@ -10584,6 +10607,12 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       if (!can_cache_logical) {
         clear_plan_cache_candidate();
       }
+      const auto& logical_info_est = logical_plan->ExplainInfo().estimated_rows;
+      const double logical_est_rows =
+          (logical_info_est.has_value() && std::isfinite(*logical_info_est) &&
+           *logical_info_est >= 0.0)
+              ? *logical_info_est
+              : static_cast<double>(logical_plan->EmitRowCount());
       optional<HighQuery> prepared_logical;
       auto exec_or = LowerAndWrap(
           std::move(logical_plan), ctx, capture_pipeline_explain_,
@@ -10613,6 +10642,53 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
             ctx, database_, plan_cache_fingerprint_, logical_fill_catalog_id,
             logical_fill_epoch, compiled->table_stats_epochs, QueryData{},
             plan_cache_parameters_, /*enable_psp=*/false, std::move(compiled));
+      }
+      if (exec_or.HasValue() && exec_or.Value() &&
+          ce_feedback_eligible_logical) {
+        QueryData fb_query;
+        for (const SelSrc& ss : sel.Sources()) {
+          const string rel =
+              AsciiToLower(ss.alias.empty() ? ss.table : ss.alias);
+          fb_query.from_.push_back(rel);
+          fb_query.aliases_[rel] = AsciiToLower(ss.table);
+          if (ss.join_condition) {
+            fb_query.where_ =
+                fb_query.where_ ? BinaryExpressionExp(fb_query.where_, BO::kAnd,
+                                                      ss.join_condition)
+                                : ss.join_condition;
+          }
+        }
+        if (sel.WhereClause()) {
+          fb_query.where_ = fb_query.where_
+                                ? BinaryExpressionExp(fb_query.where_, BO::kAnd,
+                                                      sel.WhereClause())
+                                : sel.WhereClause();
+        }
+        vector<string> fb_phys_tables;
+        if (auto key = TryBuildCeFeedbackKey(fb_query, ctx, logical_opt_opts,
+                                             inherited_shared_ctes_, nullptr,
+                                             &fb_phys_tables)) {
+          vector<string> lower_tbls;
+          lower_tbls.reserve(fb_phys_tables.size());
+          for (const string& t : fb_phys_tables) {
+            lower_tbls.push_back(AsciiToLower(t));
+          }
+          if (ctx.txn_.WriteEpoch() != 0 || ctx.txn_.IsCatalogDirty() ||
+              ctx.txn_.IsStatsDirty()) {
+            const txn_id_t tid = ctx.txn_.ID();
+            if (tid == 0 || ce_feedback_abort_hook_txn_ != tid) {
+              ctx.txn_.AddFinishHook(
+                  make_shared<CeFeedbackAbortClearHook>(ce_feedback_));
+              if (tid != 0) {
+                ce_feedback_abort_hook_txn_ = tid;
+              }
+            }
+          }
+          exec_or.Value() = make_shared<CeFeedbackObserverExecutor>(
+              std::move(exec_or.Value()), ce_feedback_, *key, logical_est_rows,
+              ce_feedback_->Generation(), ctx.txn_.CancelSignal(),
+              std::move(lower_tbls));
+        }
       }
       return exec_or;
     }
