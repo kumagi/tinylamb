@@ -160,6 +160,9 @@ class QueryMemoryGrant {
 // Coordinates query memory grant admission (G_q) across concurrent queries.
 class QueryMemoryCoordinator {
  public:
+  // Fallback max grant when the underlying kQuery pool is unbounded; bounded
+  // pools default to EffectivePoolMaxBytes(kQuery) / 2 unless overridden by
+  // TINYLAMB_QUERY_MEMORY_BYTES.
   static constexpr size_t kDefaultMaxGrantBytes = size_t{8} << 30;  // 8 GiB
   static constexpr uint64_t kDefaultWaitTimeoutMs = 30000;
 

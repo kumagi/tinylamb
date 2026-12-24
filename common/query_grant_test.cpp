@@ -6,11 +6,14 @@
 #include <atomic>
 #include <chrono>
 #include <limits>
+#include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "common/constants.hpp"
 #include "common/memory_budget.hpp"
+#include "common/platform/process.hpp"
 #include "common/scope_exit.hpp"
 
 namespace tinylamb {
@@ -595,6 +598,47 @@ TEST(QueryGrantTest, TryGrowExtendsGrantFromIdleHeadroomWithoutReclaim) {
   waited_or.Value().ReleaseGrant();
   grant.ReleaseConsumed(size_t{2} << 20);
   grant.ReleaseGrant();
+}
+
+TEST(QueryGrantTest, MaxGrantDefaultsToHalfQueryPoolAndAllowsEnvOverride) {
+  auto& b = ProcessMemoryBudget::Global();
+  const char* const orig = platform::GetEnv("TINYLAMB_QUERY_MEMORY_BYTES");
+  const std::optional<std::string> saved =
+      orig != nullptr ? std::optional<std::string>(orig) : std::nullopt;
+  const ScopeExit restore([&] {
+    if (saved.has_value()) {
+      (void)platform::SetEnv("TINYLAMB_QUERY_MEMORY_BYTES", saved->c_str(), 1);
+    } else {
+      (void)platform::UnsetEnv("TINYLAMB_QUERY_MEMORY_BYTES");
+    }
+    b.ResetForTest(0);
+  });
+
+  b.ResetForTest(/*limit_bytes=*/size_t{8} << 20, /*storage_limit_bytes=*/0,
+                 /*columnar_limit_bytes=*/0, /*check_rss_pressure=*/false);
+  QueryMemoryCoordinator coord(&b);
+  const size_t pool_max = b.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  ASSERT_EQ(platform::UnsetEnv("TINYLAMB_QUERY_MEMORY_BYTES"), 0);
+
+  EXPECT_EQ(coord.MaxGrantFromEnv(), pool_max / 2);
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_QUERY_MEMORY_BYTES",
+                             std::to_string(pool_max).c_str(), 1),
+            0);
+  EXPECT_EQ(coord.MaxGrantFromEnv(), pool_max);
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_QUERY_MEMORY_BYTES",
+                             std::to_string(pool_max * 2).c_str(), 1),
+            0);
+  EXPECT_EQ(coord.MaxGrantFromEnv(), pool_max);
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_QUERY_MEMORY_BYTES", "0", 1), 0);
+  EXPECT_EQ(coord.MaxGrantFromEnv(), 0U);
+
+  b.ResetForTest(0);
+  ASSERT_EQ(platform::UnsetEnv("TINYLAMB_QUERY_MEMORY_BYTES"), 0);
+  EXPECT_EQ(coord.MaxGrantFromEnv(),
+            QueryMemoryCoordinator::kDefaultMaxGrantBytes);
 }
 
 }  // namespace tinylamb

@@ -146,7 +146,7 @@ using a knob in an A/B comparison or production.  Boolean hatches use different 
 
 | Variable | Meaning |
 | --- | --- |
-| `TINYLAMB_QUERY_MEMORY_BYTES` | Per-query memory budget ceiling in bytes (`0` = unlimited sentinel): caps both legacy `QueryMemoryBudget` and Pipeline/OOC query grant requests via `QueryMemoryCoordinator::Global().MaxGrantFromEnv()` / `PipelineGrantRequestBytes()` (still clamped by the `query` pool ceiling). |
+| `TINYLAMB_QUERY_MEMORY_BYTES` | Per-query memory budget ceiling in bytes (`0` = unlimited sentinel; default `EffectivePoolMaxBytes(kQuery) / 2` for bounded pools, or `8 GiB` when unlimited): caps both legacy `QueryMemoryBudget` and Pipeline/OOC query grant requests via `QueryMemoryCoordinator::Global().MaxGrantFromEnv()` / `PipelineGrantRequestBytes()` (still clamped by the `query` pool ceiling). |
 | `TINYLAMB_TEMP` | Directory for legacy `SpillFile` / `ProcessMemoryBudget::ResolveTempDirectory()` (default `std::filesystem::temp_directory_path()` unless registered DB directory overrides). |
 | `TINYLAMB_TEMP_DIR` | Override directory specifically checked by `SpillStore` (`common/spill/spill_store.cpp`). |
 | `TINYLAMB_MEMORY_LIMIT_BYTES` | Process-wide limit for tracked storage + columnar + query + tx memory (`ProcessMemoryBudget`). Default `min(16 GiB, max(1 GiB, phys / 2))` using host/cgroup memory (`16 GiB` if unavailable; min supported 1 GiB); `0` disables the limit; `auto` scales to `max(1 GiB, phys / 2)` (no 16 GiB floor) and lifts the fixed 4 GiB storage / 8 GiB columnar cache caps. See [ADR 0003](adr/0003-memory-budget-thresholds.md). |

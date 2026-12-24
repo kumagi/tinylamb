@@ -721,8 +721,14 @@ size_t QueryMemoryCoordinator::MaxGrantFromEnv() const noexcept {
       budget_ != nullptr
           ? budget_->EffectivePoolMaxBytes(MemoryPoolKind::kQuery)
           : kDefaultMaxGrantBytes;
-  const size_t req = platform::ReadEnvUnsignedSize(
-      "TINYLAMB_QUERY_MEMORY_BYTES", std::min(kDefaultMaxGrantBytes, proc_max));
+  const bool bounded_pool =
+      budget_ != nullptr &&
+      (!budget_->Unlimited() || proc_max < std::numeric_limits<size_t>::max());
+  const size_t default_max =
+      bounded_pool ? (proc_max > 0 ? std::max<size_t>(1, proc_max / 2) : 0)
+                   : kDefaultMaxGrantBytes;
+  const size_t req =
+      platform::ReadEnvUnsignedSize("TINYLAMB_QUERY_MEMORY_BYTES", default_max);
   return (req > 0 && budget_ != nullptr && !budget_->Unlimited())
              ? std::min(req, proc_max)
              : req;
