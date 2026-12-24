@@ -3804,10 +3804,80 @@ PushResult PushDependentJoin(const DomainTemplate& tmpl,  // NOLINT
   return PushResult{.node = std::move(e), .d_cols = std::move(lr.d_cols)};
 }
 
+struct DeferredDjoinAnchor {
+  plan_ir::CteId cte_id{plan_ir::kInvalidCteId};
+  Str cte_name;
+  NodePtr producer;
+};
+
+void WrapWithDjoinAnchor(NodePtr& target, plan_ir::CteId cid,
+                         const Str& cte_name, NodePtr producer) {
+  StrVec anchor_rels = target->relations;
+  std::vector<NodePtr> akids;
+  akids.push_back(std::move(producer));
+  akids.push_back(std::move(target));
+  target = MakeLogicalNode(
+      LE{.operation = LO::kCteAnchor, .cte_name = cte_name, .cte_id = cid},
+      std::move(akids), std::move(anchor_rels), "djoin_cte_anchor");
+}
+
+// Returns true if `node` contains a consumer of `cte_name` inside the inner
+// side of a still-correlated `kApply` (so the caller must wrap above it).
+bool ContainsConsumerInApplyInner(
+    const LogicalNode& node,  // NOLINT(misc-no-recursion)
+    const Str& cte_name, bool in_apply_inner) {
+  if (node.expr.operation == LO::kCteConsumer &&
+      node.expr.cte_name == cte_name) {
+    return in_apply_inner;
+  }
+  if (node.expr.operation == LO::kApply && node.kids.size() == 2) {
+    return (node.kids[0] && ContainsConsumerInApplyInner(
+                                *node.kids[0], cte_name, in_apply_inner)) ||
+           (node.kids[1] &&
+            ContainsConsumerInApplyInner(*node.kids[1], cte_name, true));
+  }
+  return rg::any_of(node.kids, [&](const NodePtr& k) {
+    return k && ContainsConsumerInApplyInner(*k, cte_name, in_apply_inner);
+  });
+}
+
+void PlaceDeferredAnchor(NodePtr& cur,  // NOLINT(misc-no-recursion)
+                         DeferredDjoinAnchor& anchor) {
+  if (!cur) {
+    return;
+  }
+  const size_t total = CountDjoinCteConsumers(*cur, anchor.cte_name);
+  if (total == 0) {
+    return;
+  }
+  if (cur->expr.operation == LO::kApply && cur->kids.size() == 2 &&
+      cur->kids[1] &&
+      CountDjoinCteConsumers(*cur->kids[1], anchor.cte_name) > 0) {
+    WrapWithDjoinAnchor(cur, anchor.cte_id, anchor.cte_name,
+                        std::move(anchor.producer));
+    return;
+  }
+  for (NodePtr& kid : cur->kids) {
+    if (!kid) {
+      continue;
+    }
+    if (CountDjoinCteConsumers(*kid, anchor.cte_name) == total) {
+      if (ContainsConsumerInApplyInner(*kid, anchor.cte_name, false)) {
+        break;
+      }
+      PlaceDeferredAnchor(kid, anchor);
+      return;
+    }
+  }
+  WrapWithDjoinAnchor(cur, anchor.cte_id, anchor.cte_name,
+                      std::move(anchor.producer));
+}
+
 bool TryPushDependentJoin(NodePtr& node, JoinKind kind,
                           const cascades::Memo* ctx_memo,
                           const DecorrelateOptions& options,
-                          const StrSet& outer_bare_synth) {
+                          const StrSet& outer_bare_synth,
+                          std::vector<DeferredDjoinAnchor>* deferred_anchors) {
   const LogicalNode& outer = *node->kids[0];
   const LogicalNode& inner = *node->kids[1];
   if (options.demand_guard &&
@@ -3911,6 +3981,21 @@ bool TryPushDependentJoin(NodePtr& node, JoinKind kind,
   rkids.push_back(std::move(node->kids[0]));
   rkids.push_back(std::move(pr.node));
 
+  auto emit_anchor = [&](NodePtr& target) {
+    if (!shared_prod_node) {
+      return;
+    }
+    if (deferred_anchors != nullptr) {
+      deferred_anchors->push_back(
+          DeferredDjoinAnchor{.cte_id = shared_cid,
+                              .cte_name = tmpl.cte_name,
+                              .producer = std::move(shared_prod_node)});
+      return;
+    }
+    WrapWithDjoinAnchor(target, shared_cid, tmpl.cte_name,
+                        std::move(shared_prod_node));
+  };
+
   // Correlated 3VL NOT IN (`kNullAwareAnti` with predicate) lowers through
   // 3VL `kMark` (all-null-safe correlation hash keys + residual IN predicate
   // tracking per-group UNKNOWN) -> `Selection(NOT mark)` -> `Projection(outer)`
@@ -3937,17 +4022,7 @@ bool TryPushDependentJoin(NodePtr& node, JoinKind kind,
     node = MakeUnaryLogicalNode(LE{.operation = LO::kProjection,
                                    .target_list = std::move(proj_targets)},
                                 std::move(filtered), "djoin_naa_proj");
-    if (shared_prod_node) {
-      StrVec anchor_rels = node->relations;
-      std::vector<NodePtr> akids;
-      akids.push_back(std::move(shared_prod_node));
-      akids.push_back(std::move(node));
-      node = MakeLogicalNode(LE{.operation = LO::kCteAnchor,
-                                .cte_name = tmpl.cte_name,
-                                .cte_id = shared_cid},
-                             std::move(akids), std::move(anchor_rels),
-                             "djoin_cte_anchor");
-    }
+    emit_anchor(node);
     return true;
   }
 
@@ -3972,17 +4047,7 @@ bool TryPushDependentJoin(NodePtr& node, JoinKind kind,
                                      .target_list = std::move(strip_targets)},
                                   std::move(joined), "djoin_strip_d");
   }
-  if (shared_prod_node) {
-    StrVec anchor_rels = joined->relations;
-    std::vector<NodePtr> akids;
-    akids.push_back(std::move(shared_prod_node));
-    akids.push_back(std::move(joined));
-    joined = MakeLogicalNode(LE{.operation = LO::kCteAnchor,
-                                .cte_name = tmpl.cte_name,
-                                .cte_id = shared_cid},
-                             std::move(akids), std::move(anchor_rels),
-                             "djoin_cte_anchor");
-  }
+  emit_anchor(joined);
   node = std::move(joined);
   return true;
 }
@@ -4017,9 +4082,15 @@ void RefreshNodeRelations(LogicalNode& node) {
   node.relations = std::move(rels);
 }
 
-size_t DecorrelateTreeTopDown(NodePtr& root,  // NOLINT(misc-no-recursion)
-                              const cascades::Memo* context_memo,
-                              const DecorrelateOptions& options, size_t depth) {
+bool DecorrelateApplyNodeImpl(
+    NodePtr& node, const cascades::Memo* context_memo,
+    const DecorrelateOptions& options,
+    std::vector<DeferredDjoinAnchor>* deferred_anchors);
+
+size_t DecorrelateTreeTopDown(
+    NodePtr& root,  // NOLINT(misc-no-recursion)
+    const cascades::Memo* context_memo, const DecorrelateOptions& options,
+    size_t depth, std::vector<DeferredDjoinAnchor>* deferred_anchors) {
   if (!root || root->expr.operation == LO::kEmpty || depth > kMaxUnnestDepth) {
     return 0;
   }
@@ -4028,31 +4099,41 @@ size_t DecorrelateTreeTopDown(NodePtr& root,  // NOLINT(misc-no-recursion)
     // Unnest any independent kApply inside the outer input first so the outer
     // subtree is D-cloneable before pushing D into the inner subtree.
     const size_t lhs_rw = DecorrelateTreeTopDown(
-        root->kids[0], context_memo, DecorrelateOptions{}, depth + 1);
+        root->kids[0], context_memo,
+        DecorrelateOptions{.cte_registry = options.cte_registry}, depth + 1,
+        deferred_anchors);
     if (lhs_rw > 0) {
       RefreshNodeRelations(*root);
       rw += lhs_rw;
     }
     const DecorrelateOptions eff = MergeNodeOptions(root->expr, options);
-    if (DecorrelateApplyNode(root, context_memo, eff)) {
+    if (DecorrelateApplyNodeImpl(root, context_memo, eff, deferred_anchors)) {
       ++rw;
       // Recurse into the rewritten subtree in the SAME top-down pass so any
       // nested kApply whose outer D was just pushed into its left child is
       // immediately unnested without a second pass.
       const size_t sub_rw = DecorrelateTreeTopDown(
           root, context_memo,
-          DecorrelateOptions{.cte_registry = options.cte_registry}, depth + 1);
+          DecorrelateOptions{.cte_registry = options.cte_registry}, depth + 1,
+          deferred_anchors);
       if (sub_rw > 0) {
         RefreshNodeRelations(*root);
         rw += sub_rw;
       }
       return rw;
     }
-    // Fail-closed outer kApply: still try to unnest inner kApply children.
+    // Fail-closed outer kApply: keep any deferred D-join anchors created inside
+    // kids[1] scoped strictly beneath root so they cannot hoist above root's
+    // outer relation.
+    std::vector<DeferredDjoinAnchor> inner_anchors;
     const size_t rhs_rw = DecorrelateTreeTopDown(
         root->kids[1], context_memo,
-        DecorrelateOptions{.cte_registry = options.cte_registry}, depth + 1);
-    if (rhs_rw > 0) {
+        DecorrelateOptions{.cte_registry = options.cte_registry}, depth + 1,
+        &inner_anchors);
+    for (size_t i = inner_anchors.size(); i > 0; --i) {
+      PlaceDeferredAnchor(root->kids[1], inner_anchors[i - 1]);
+    }
+    if (rhs_rw > 0 || !inner_anchors.empty()) {
       RefreshNodeRelations(*root);
       rw += rhs_rw;
     }
@@ -4063,7 +4144,8 @@ size_t DecorrelateTreeTopDown(NodePtr& root,  // NOLINT(misc-no-recursion)
   for (NodePtr& kid : root->kids) {
     child_rw += DecorrelateTreeTopDown(
         kid, context_memo,
-        DecorrelateOptions{.cte_registry = options.cte_registry}, depth + 1);
+        DecorrelateOptions{.cte_registry = options.cte_registry}, depth + 1,
+        deferred_anchors);
   }
   if (child_rw > 0) {
     RefreshNodeRelations(*root);
@@ -4072,36 +4154,10 @@ size_t DecorrelateTreeTopDown(NodePtr& root,  // NOLINT(misc-no-recursion)
   return rw;
 }
 
-}  // namespace
-
-bool ShouldUseMagicSetDomain(double domain_rows, double inner_rows,
-                             double inner_cost, bool inner_volatile,
-                             double inner_ndv, double outer_scan_rows) {
-  if (inner_volatile || !std::isfinite(domain_rows) ||
-      !std::isfinite(inner_rows) || !std::isfinite(inner_cost) ||
-      domain_rows <= 0.0 || inner_rows <= 0.0 || inner_cost <= 0.0) {
-    return false;
-  }
-  const double denom =
-      (std::isfinite(inner_ndv) && inner_ndv > 0.0) ? inner_ndv : inner_rows;
-  const double sel = std::clamp(domain_rows / std::max(1.0, denom), 0.001, 1.0);
-  if (sel >= 0.25) {
-    return false;
-  }
-  const auto& w = cost_model::kDefaultWeights;
-  const double scan_rows =
-      (std::isfinite(outer_scan_rows) && outer_scan_rows > 0.0)
-          ? outer_scan_rows
-          : domain_rows;
-  const double cost_build_d =
-      (scan_rows * (w.seq_row_scan + w.hash_build_row)) +
-      (domain_rows * w.hash_build_row);
-  const double cost_semi = inner_rows * w.hash_probe_row;
-  return (cost_build_d + cost_semi + (sel * inner_cost)) < inner_cost;
-}
-
-bool DecorrelateApplyNode(NodePtr& node, const cascades::Memo* context_memo,
-                          const DecorrelateOptions& options) {
+bool DecorrelateApplyNodeImpl(
+    NodePtr& node, const cascades::Memo* context_memo,
+    const DecorrelateOptions& options,
+    std::vector<DeferredDjoinAnchor>* deferred_anchors) {
   if (!node || node->expr.operation != LO::kApply || node->kids.size() != 2 ||
       node->expr.derived_plan != nullptr ||
       node->expr.relational_statement != nullptr) {
@@ -4163,12 +4219,54 @@ bool DecorrelateApplyNode(NodePtr& node, const cascades::Memo* context_memo,
   }
 
   // Case 2: General Neumann (2015 / 2024 / 2025) top-down PushDependentJoin.
-  return TryPushDependentJoin(node, kind, context_memo, eff, outer_bare_synth);
+  return TryPushDependentJoin(node, kind, context_memo, eff, outer_bare_synth,
+                              deferred_anchors);
+}
+
+}  // namespace
+
+bool ShouldUseMagicSetDomain(double domain_rows, double inner_rows,
+                             double inner_cost, bool inner_volatile,
+                             double inner_ndv, double outer_scan_rows) {
+  if (inner_volatile || !std::isfinite(domain_rows) ||
+      !std::isfinite(inner_rows) || !std::isfinite(inner_cost) ||
+      domain_rows <= 0.0 || inner_rows <= 0.0 || inner_cost <= 0.0) {
+    return false;
+  }
+  const double denom =
+      (std::isfinite(inner_ndv) && inner_ndv > 0.0) ? inner_ndv : inner_rows;
+  const double sel = std::clamp(domain_rows / std::max(1.0, denom), 0.001, 1.0);
+  if (sel >= 0.25) {
+    return false;
+  }
+  const auto& w = cost_model::kDefaultWeights;
+  const double scan_rows =
+      (std::isfinite(outer_scan_rows) && outer_scan_rows > 0.0)
+          ? outer_scan_rows
+          : domain_rows;
+  const double cost_build_d =
+      (scan_rows * (w.seq_row_scan + w.hash_build_row)) +
+      (domain_rows * w.hash_build_row);
+  const double cost_semi = inner_rows * w.hash_probe_row;
+  return (cost_build_d + cost_semi + (sel * inner_cost)) < inner_cost;
+}
+
+bool DecorrelateApplyNode(NodePtr& node, const cascades::Memo* context_memo,
+                          const DecorrelateOptions& options) {
+  return DecorrelateApplyNodeImpl(node, context_memo, options, nullptr);
 }
 
 size_t DecorrelateTree(NodePtr& root, const cascades::Memo* context_memo,
                        const DecorrelateOptions& options) {
-  return DecorrelateTreeTopDown(root, context_memo, options, 0);
+  std::vector<DeferredDjoinAnchor> deferred_anchors;
+  const size_t rw =
+      DecorrelateTreeTopDown(root, context_memo, options, 0, &deferred_anchors);
+  // Place in reverse creation order so an outer anchor referenced inside a
+  // later anchor's producer wraps strictly above it.
+  for (size_t i = deferred_anchors.size(); i-- > 0;) {
+    PlaceDeferredAnchor(root, deferred_anchors[i]);
+  }
+  return rw;
 }
 
 Expression RewriteExprRelsInTree(

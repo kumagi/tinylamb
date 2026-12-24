@@ -2325,7 +2325,18 @@ TEST(DecorrelateTest, Wave2S7SharedDomainUsesSingleCteAnchorAndProducer) {
   DecorrelateOptions opts{.cte_registry = &memo.MutableCtes()};
   ASSERT_EQ(DecorrelateTree(t.root, &memo, opts), 1U);
   EXPECT_SUCCESS(VerifyLogicalTree(t));
-  EXPECT_EQ(t.root->expr.operation, LO::kCteAnchor);
+  std::vector<const LogicalNode*> anchors;
+  auto collect_anchors = [&](auto& self, const LogicalNode& cur) -> void {
+    if (cur.expr.operation == LO::kCteAnchor) {
+      anchors.push_back(&cur);
+    }
+    for (const auto& k : cur.kids) {
+      if (k) self(self, *k);
+    }
+  };
+  collect_anchors(collect_anchors, *t.root);
+  ASSERT_EQ(anchors.size(), 1U);
+  const LogicalNode* anchor = anchors.front();
   auto count_op = [](const LogicalNode& root, LO target) {
     size_t n = 0;
     auto walk = [&](auto& self, const LogicalNode& cur) -> void {
@@ -2340,7 +2351,7 @@ TEST(DecorrelateTest, Wave2S7SharedDomainUsesSingleCteAnchorAndProducer) {
   EXPECT_EQ(count_op(*t.root, LO::kCteProducer), 1U);
   EXPECT_EQ(count_op(*t.root, LO::kCteConsumer), 2U);
   EXPECT_EQ(count_op(*t.root, LO::kDistinct), 1U);
-  EXPECT_NE(memo.Ctes().Find(t.root->expr.cte_id), nullptr);
+  EXPECT_NE(memo.Ctes().Find(anchor->expr.cte_id), nullptr);
 }
 
 TEST(DecorrelateTest, Wave2S7SingleConsumerInlinesWithoutDanglingCteQualifier) {
@@ -2387,6 +2398,104 @@ TEST(DecorrelateTest, Wave2S7SingleConsumerInlinesWithoutDanglingCteQualifier) {
     }
   };
   walk(walk, *t.root);
+}
+
+TEST(DecorrelateTest,
+     StackedDjoinCteAppliesBothDecorrelateWithDeferredAnchors) {
+  cascades::Memo memo = MakeSchemaMemo();
+  auto schemas = memo.GetTableSchemas();
+  schemas.emplace("s", Schema("s", {Column("k", ValueType::kInt64),
+                                    Column("v", ValueType::kInt64)}));
+  memo.SetTableSchemas(std::move(schemas));
+  auto make_q21_inner = [&](const std::string& rel, const std::string& out_name,
+                            BO cmp) {
+    const Expression pred = BinaryExpressionExp(
+        EqCol(rel, "k", "o", "k"), BO::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName(rel, "v")), cmp,
+                            ColumnValueExp(ColumnName("o", "x"))));
+    auto sel = MakeUnaryLogicalNode(
+        LE{.operation = LO::kSelection, .predicate = pred}, MakeScan(rel));
+    auto agg = MakeUnaryLogicalNode(
+        LE{.operation = LO::kAggregation,
+           .target_list = {NamedExpression(
+               out_name, AggregateExpressionExp(
+                             AT::kMax, ColumnValueExp(ColumnName(rel, "v"))))}},
+        std::move(sel));
+    return agg;
+  };
+  auto apply1 =
+      MakeApply(MakeScan("o"), make_q21_inner("r", "__sq_0", BO::kLessThan),
+                static_cast<uint8_t>(JoinKind::kSingle));
+  auto apply2 = MakeApply(std::move(apply1),
+                          make_q21_inner("s", "__sq_1", BO::kGreaterThan),
+                          static_cast<uint8_t>(JoinKind::kSingle));
+  LogicalTree t{.root = std::move(apply2)};
+  DecorrelateOptions opts{.cte_registry = &memo.MutableCtes()};
+  EXPECT_GE(DecorrelateTree(t.root, &memo, opts), 2U);
+  EXPECT_SUCCESS(VerifyLogicalTree(t));
+  size_t applies = 0;
+  size_t anchors = 0;
+  auto walk = [&](auto& self, const LogicalNode& cur) -> void {
+    if (cur.expr.operation == LO::kApply) ++applies;
+    if (cur.expr.operation == LO::kCteAnchor) ++anchors;
+    for (const auto& k : cur.kids) {
+      if (k) self(self, *k);
+    }
+  };
+  walk(walk, *t.root);
+  EXPECT_EQ(applies, 0U);
+  EXPECT_GE(anchors, 1U);
+}
+
+TEST(DecorrelateTest,
+     FailClosedApplyKeepsInnerDeferredDjoinAnchorInsideInnerScope) {
+  cascades::Memo memo = MakeSchemaMemo();
+  auto schemas = memo.GetTableSchemas();
+  schemas.emplace("s", Schema("s", {Column("k", ValueType::kInt64),
+                                    Column("v", ValueType::kInt64)}));
+  memo.SetTableSchemas(std::move(schemas));
+  // Inner Q21-shaped apply has a non-equi correlation against `r` (forcing
+  // TryPushDependentJoin with a 2-consumer shared domain CTE) and also
+  // references outer `o`, while sitting inside a fail-closed outer kApply
+  // (demand_guard on kAnti). Its deferred D-join CTE anchor must stay strictly
+  // inside root->kids[1].
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(
+          EqCol("s", "k", "r", "k"), BO::kAnd,
+          BinaryExpressionExp(ColumnValueExp(ColumnName("s", "v")),
+                              BO::kLessThan,
+                              ColumnValueExp(ColumnName("r", "v")))),
+      BO::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("s", "v")), BO::kLessThan,
+                          ColumnValueExp(ColumnName("o", "x"))));
+  auto sel = MakeUnaryLogicalNode(
+      LE{.operation = LO::kSelection, .predicate = pred}, MakeScan("s"));
+  auto agg = MakeUnaryLogicalNode(
+      LE{.operation = LO::kAggregation,
+         .target_list = {NamedExpression(
+             "mx", AggregateExpressionExp(
+                       AT::kMax, ColumnValueExp(ColumnName("s", "v"))))}},
+      std::move(sel));
+  auto inner_apply = MakeApply(MakeScan("r"), std::move(agg),
+                               static_cast<uint8_t>(JoinKind::kSingle));
+  LogicalTree t{.root = MakeApply(MakeScan("o"), std::move(inner_apply),
+                                  static_cast<uint8_t>(JoinKind::kAnti),
+                                  EqCol("r", "k", "o", "k"))};
+  t.root->expr.demand_guard = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("o", "x")), BO::kGreaterThan,
+      ConstantValueExp(Value(int64_t{0})));
+  DecorrelateOptions opts{.cte_registry = &memo.MutableCtes()};
+  ASSERT_GE(DecorrelateTree(t.root, &memo, opts), 1U);
+  auto count_anchors = [](auto& self, const LogicalNode& cur) -> size_t {
+    size_t n = cur.expr.operation == LO::kCteAnchor ? 1U : 0U;
+    for (const auto& k : cur.kids) {
+      if (k) n += self(self, *k);
+    }
+    return n;
+  };
+  EXPECT_EQ(t.root->expr.operation, LO::kApply);
+  EXPECT_EQ(count_anchors(count_anchors, *t.root->kids[0]), 0U);
+  EXPECT_EQ(count_anchors(count_anchors, *t.root->kids[1]), 1U);
 }
 
 }  // namespace
