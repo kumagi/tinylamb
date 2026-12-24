@@ -2394,6 +2394,10 @@ void OocIEJoinSource::ReleaseRightBlock() noexcept {
 }
 
 Status OocIEJoinSource::Open(PipelineContext* ctx) {
+  if (kind_ != JoinKind::kInner && has_extra_residual_) {
+    return StatusError(StatusCode::kNotImplemented,
+                       "IEJoin non-INNER join does not support extra residual");
+  }
   ReleaseRightBlock();
   ReleaseBitsetBudget(&left_matched_bits_, &left_bits_charged_bytes_,
                       &grant_cache_);
@@ -2474,6 +2478,9 @@ Status OocIEJoinSource::Open(PipelineContext* ctx) {
       StatusOr<std::optional<int64_t>> k2 =
           EvalKey2(right_expr2_, right_schema_, r);
       if (!k2.HasValue()) {
+        if (!IsJoinPredicateError(k2.GetStatus())) {
+          return k2.GetStatus();
+        }
         if (!err_right_store_) {
           err_right_store_ = MakeAppendStore(ctx, aux_budget, false);
         }
@@ -2537,6 +2544,9 @@ Status OocIEJoinSource::Open(PipelineContext* ctx) {
         StatusOr<std::optional<int64_t>> k2 =
             EvalKey2(left_expr2_, left_schema_, l);
         if (!k2.HasValue()) {
+          if (!IsJoinPredicateError(k2.GetStatus())) {
+            return k2.GetStatus();
+          }
           if (!err_left_store_) {
             err_left_store_ = MakeAppendStore(ctx, aux_budget, false);
           }
@@ -4824,7 +4834,8 @@ StatusOr<bool> OocLazyCrossJoinSource::NextTile(PipelineContext* ctx,
             done = true;
             break;
           }
-          if (!left_eof_ || in_left_idx_ < in_left_tile_.Size()) {
+          if (!left_eof_ || in_left_idx_ < in_left_tile_.Size() ||
+              left_prefetch_idx_ < left_prefetch_.size()) {
             RETURN_IF_FAIL(right_cache_->AppendTile(cur_right_tile_));
           }
         }
