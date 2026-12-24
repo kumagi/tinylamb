@@ -2240,6 +2240,9 @@ TEST(DifferentialTest, ArrayComparisonThreeValuedAndDistinctParity) {
   const Schema schema("arrays", {Column("a1", ValueType::kArray),
                                  Column("a2", ValueType::kArray)});
   const Value a_1_null = Value::Array({Value(int64_t{1}), Value()}, "INT64");
+  const Value a_null_1 = Value::Array({Value(), Value(int64_t{1})}, "INT64");
+  const Value a_2_3 =
+      Value::Array({Value(int64_t{2}), Value(int64_t{3})}, "INT64");
   const Value a_2_null = Value::Array({Value(int64_t{2}), Value()}, "INT64");
   const Value a_1_2 =
       Value::Array({Value(int64_t{1}), Value(int64_t{2})}, "INT64");
@@ -2248,6 +2251,10 @@ TEST(DifferentialTest, ArrayComparisonThreeValuedAndDistinctParity) {
       {Value(int64_t{1}), Value(int64_t{2}), Value(int64_t{3})}, "INT64");
   const Value a_nan =
       Value::Array({Value(std::numeric_limits<double>::quiet_NaN())}, "DOUBLE");
+  const Value a_nan_1 = Value::Array(
+      {Value(std::numeric_limits<double>::quiet_NaN()), Value(1.0)}, "DOUBLE");
+  const Value a_nan_2 = Value::Array(
+      {Value(std::numeric_limits<double>::quiet_NaN()), Value(2.0)}, "DOUBLE");
   const Value a_d1 = Value::Array({Value(1.0)}, "DOUBLE");
   const Value a_empty_i64 = Value::Array({}, "INT64");
   const Value a_empty_str = Value::Array({}, "STRING");
@@ -2265,6 +2272,9 @@ TEST(DifferentialTest, ArrayComparisonThreeValuedAndDistinctParity) {
             Value(false));
   EXPECT_EQ(eval_bin(BinaryOperation::kNotEquals, a_1_null, a_2_null),
             Value(true));
+  EXPECT_EQ(eval_bin(BinaryOperation::kEquals, a_null_1, a_2_3), Value(false));
+  EXPECT_EQ(eval_bin(BinaryOperation::kNotEquals, a_null_1, a_2_3),
+            Value(true));
   EXPECT_EQ(eval_bin(BinaryOperation::kEquals, a_1_null, a_1), Value(false));
   EXPECT_EQ(eval_bin(BinaryOperation::kNotEquals, a_1_null, a_1), Value(true));
   EXPECT_EQ(eval_bin(BinaryOperation::kIsNotDistinctFrom, a_1_null, a_1_null),
@@ -2278,6 +2288,8 @@ TEST(DifferentialTest, ArrayComparisonThreeValuedAndDistinctParity) {
   EXPECT_EQ(eval_bin(BinaryOperation::kEquals, a_nan, a_nan), Value(false));
   EXPECT_EQ(eval_bin(BinaryOperation::kNotEquals, a_nan, a_nan), Value(true));
   EXPECT_EQ(eval_bin(BinaryOperation::kLessThanEquals, a_nan, a_d1),
+            Value(false));
+  EXPECT_EQ(eval_bin(BinaryOperation::kLessThan, a_nan_1, a_nan_2),
             Value(false));
   EXPECT_EQ(eval_bin(BinaryOperation::kIsNotDistinctFrom, a_nan, a_nan),
             Value(true));
