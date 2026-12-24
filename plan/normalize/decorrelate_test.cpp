@@ -2252,5 +2252,29 @@ TEST(DecorrelateTest, Wave1P0NullAwareAntiLimitAndBareNameCollision) {
   }
 }
 
+TEST(DecorrelateTest, Wave2S10ScalarProjectionOverSelectionSkipsDJoin) {
+  cascades::Memo memo = MakeSchemaMemo();
+  auto sel = MakeUnaryLogicalNode(
+      LE{.operation = LO::kSelection, .predicate = EqCol("r", "k", "o", "k")},
+      MakeScan("r"));
+  auto proj = MakeUnaryLogicalNode(
+      LE{.operation = LO::kProjection,
+         .target_list = {
+             NamedExpression("__sq_0", ColumnValueExp(ColumnName("r", "v")))}},
+      std::move(sel));
+  LogicalTree t{.root = MakeApply(MakeScan("o"), std::move(proj),
+                                  static_cast<uint8_t>(JoinKind::kSingle))};
+  ASSERT_EQ(DecorrelateTree(t.root, &memo), 1U);
+  EXPECT_SUCCESS(VerifyLogicalTree(t));
+  EXPECT_FALSE(ContainsOp(*t.root, LO::kApply));
+  EXPECT_FALSE(ContainsOp(*t.root, LO::kDistinct));
+  EXPECT_EQ(t.root->expr.operation, LO::kProjection);
+  EXPECT_EQ(t.root->tag_hint, "dproj_strip_corr");
+  ASSERT_EQ(t.root->kids.size(), 1U);
+  EXPECT_EQ(t.root->kids[0]->expr.operation, LO::kJoin);
+  EXPECT_EQ(t.root->kids[0]->expr.join_type,
+            static_cast<uint8_t>(JoinKind::kSingle));
+}
+
 }  // namespace
 }  // namespace tinylamb::normalize

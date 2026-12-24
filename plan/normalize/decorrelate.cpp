@@ -1964,26 +1964,62 @@ bool TryDecorrelateProjectionOverSelection(NodePtr& node, JoinKind kind,
       }
     }
   }
+  const bool exposes_rhs = kind == JoinKind::kInner ||
+                           kind == JoinKind::kLeftOuter ||
+                           kind == JoinKind::kSingle;
+  std::vector<Col> missing_inner_corr;
   for (const Expr& cc : corr_conjs) {
     for (const Col& c : cc->TouchedColumns()) {
       if (inner_set.contains(c.schema) &&
           !projected_cols.contains(c.ToString())) {
-        if (kind == JoinKind::kSemi || kind == JoinKind::kAnti ||
-            kind == JoinKind::kNullAwareAnti || kind == JoinKind::kMark) {
-          inner->expr.target_list.emplace_back(c.name, ColumnValueExp(c));
-          projected_cols.insert(c.ToString());
-        } else {
-          return false;
-        }
+        projected_cols.insert(c.ToString());
+        missing_inner_corr.push_back(c);
       }
     }
   }
-  const bool exposes_rhs = kind == JoinKind::kInner ||
-                           kind == JoinKind::kLeftOuter ||
-                           kind == JoinKind::kSingle;
+  if (!missing_inner_corr.empty() && kind != JoinKind::kSemi &&
+      kind != JoinKind::kAnti && kind != JoinKind::kNullAwareAnti &&
+      kind != JoinKind::kMark && !exposes_rhs) {
+    return false;
+  }
   if (exposes_rhs &&
       HasBareInnerOuterNameCollision(*node->kids[0], *inner, ctx_memo)) {
     return false;
+  }
+  std::vector<Col> orig_outer_cols;
+  std::vector<Col> orig_inner_cols;
+  if (!missing_inner_corr.empty() && exposes_rhs) {
+    orig_outer_cols = CollectNodeOutputCols(*node->kids[0], ctx_memo);
+    orig_inner_cols = CollectNodeOutputCols(*inner, ctx_memo);
+    if (orig_outer_cols.empty() || orig_inner_cols.empty()) {
+      return false;
+    }
+  }
+  std::vector<Col> hidden_src;
+  std::vector<Col> hidden_dst;
+  if (!missing_inner_corr.empty()) {
+    // Drop any cached output schema before appending correlation keys so
+    // downstream inference reflects the expanded target list.
+    if (inner->expr.output_schema.ColumnCount() > 0) {
+      inner->expr.output_schema = Schema{};
+    }
+    if (exposes_rhs) {
+      hidden_src.reserve(missing_inner_corr.size());
+      hidden_dst.reserve(missing_inner_corr.size());
+      for (const Col& c : missing_inner_corr) {
+        const Str hidden_name = NextMagicTag("__corr_key_");
+        inner->expr.target_list.emplace_back(hidden_name, ColumnValueExp(c));
+        hidden_src.push_back(c);
+        hidden_dst.emplace_back("", hidden_name);
+      }
+      for (Expr& cc : corr_conjs) {
+        cc = SubstituteExprCols(cc, hidden_src, hidden_dst);
+      }
+    } else {
+      for (const Col& c : missing_inner_corr) {
+        inner->expr.target_list.emplace_back(c.name, ColumnValueExp(c));
+      }
+    }
   }
   NodePtr base = std::move(sel->kids[0]);
   if (!local_conjs.empty()) {
@@ -2006,6 +2042,19 @@ bool TryDecorrelateProjectionOverSelection(NodePtr& node, JoinKind kind,
   node->expr.mark_null_aware = options.mark_null_aware;
   node->expr.correlated_columns.clear();
   node->is_base_group = false;
+  if (!hidden_src.empty()) {
+    std::vector<NamedExpression> strip_targets;
+    strip_targets.reserve(orig_outer_cols.size() + orig_inner_cols.size());
+    for (const Col& oc : orig_outer_cols) {
+      strip_targets.push_back(PassThroughTarget(oc));
+    }
+    for (const Col& ic : orig_inner_cols) {
+      strip_targets.push_back(PassThroughTarget(ic));
+    }
+    node = MakeUnaryLogicalNode(LE{.operation = LO::kProjection,
+                                   .target_list = std::move(strip_targets)},
+                                std::move(node), "dproj_strip_corr");
+  }
   return true;
 }
 
