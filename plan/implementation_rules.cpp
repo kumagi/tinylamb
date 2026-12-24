@@ -6336,6 +6336,49 @@ double CrossWorkRows(const BP& side) noexcept {
              : side.estimated_rows;
 }
 
+Expr SafePrefixBeforeThrowingConjunct(const Expr& pred, const Schema& joined_sc,
+                                      Exprs* suffix_residuals = nullptr) {
+  if (!pred) {
+    return {};
+  }
+  const Exprs all_conjs = SplitConjuncts(pred);
+  Exprs safe_prefix;
+  bool hit_throwing = false;
+  for (const Expr& conj : all_conjs) {
+    if (!hit_throwing && conj && SummarizeEffects(conj, &joined_sc).may_throw) {
+      hit_throwing = true;
+    }
+    if (hit_throwing) {
+      if (suffix_residuals != nullptr) {
+        suffix_residuals->push_back(conj);
+      }
+    } else {
+      safe_prefix.push_back(conj);
+    }
+  }
+  return CombineOrNull(safe_prefix);
+}
+
+EquiSplit SplitNonInnerEquiJoin(const Expr& pred, const Schema& lsc,
+                                const Schema& rsc, bool include_null_safe,
+                                bool require_compatible, const Plan& lp,
+                                const Plan& rp) {
+  EquiSplit eq;
+  if (!pred) {
+    return eq;
+  }
+  Exprs suffix_residuals;
+  const Expr safe_prefix =
+      SafePrefixBeforeThrowingConjunct(pred, lsc + rsc, &suffix_residuals);
+  if (safe_prefix) {
+    eq = SplitEquiJoin(safe_prefix, lsc, rsc, include_null_safe,
+                       require_compatible, lp, rp);
+  }
+  eq.residuals.insert(eq.residuals.end(), suffix_residuals.begin(),
+                      suffix_residuals.end());
+  return eq;
+}
+
 Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                       const BP& left, const BP& right, const RC& ctx, bool hash,
                       bool index, bool cross, JK kind = JK::kInner,
@@ -6383,8 +6426,14 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
   }
   const Schema& lsc = left.plan->GetSchema();
   const Schema& rsc = right.plan->GetSchema();
+  // Non-INNER ON contract (R-JOIN-02): do not extract equi-keys past an
+  // earlier conjunct that may throw, so hash/merge/lookup joins never skip
+  // an error that OocLazyCrossJoinSource raises on the same row pair.
   EquiSplit eq =
-      SplitEquiJoin(pred, lsc, rsc, true, false, left.plan, right.plan);
+      (kind != JK::kInner && pred)
+          ? SplitNonInnerEquiJoin(pred, lsc, rsc, true, false, left.plan,
+                                  right.plan)
+          : SplitEquiJoin(pred, lsc, rsc, true, false, left.plan, right.plan);
   // Three-valued kMark hash join (OocHashJoinSink::ValidateMarkSingleSpec)
   // requires either all hash keys null-safe (correlation bucket keys, with
   // the IN comparison evaluated as a residual to track per-group UNKNOWN) or a
@@ -7331,8 +7380,12 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
                           const Memo* memo = nullptr, const PP* req = nullptr) {
   const Expr pred = cond.value_or(nullptr);
   EquiSplit eq =
-      SplitEquiJoin(pred, left.plan->GetSchema(), right.plan->GetSchema(), true,
-                    true, left.plan, right.plan);
+      (kind != JK::kInner && pred)
+          ? SplitNonInnerEquiJoin(pred, left.plan->GetSchema(),
+                                  right.plan->GetSchema(), true, true,
+                                  left.plan, right.plan)
+          : SplitEquiJoin(pred, left.plan->GetSchema(), right.plan->GetSchema(),
+                          true, true, left.plan, right.plan);
   if (eq.equi.empty()) {
     return {};
   }
@@ -7488,12 +7541,18 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
   // predicates for them.
   const bool skip_equi_gate = allow_equi || (kind && *kind != JK::kInner &&
                                              ExpressionContainsQuery(pred));
+  const Expr equi_check_pred =
+      (!skip_equi_gate && kind && *kind != JK::kInner)
+          ? SafePrefixBeforeThrowingConjunct(
+                pred, left.plan->GetSchema() + right.plan->GetSchema())
+          : pred;
   // kNullAwareAnti with constant FALSE/NULL depends on whether RHS is empty
   // (empty RHS preserves LHS rows; non-empty RHS rejects all LHS rows on NULL),
   // so keep the lazy 3VL nested-loop fallback when hash_join cannot run.
   if ((!wrap_sel && !is_outer && !is_null_aware_anti && IsConst(pred) &&
        (AsConst(pred).IsNull() || !AsConst(pred).Truthy())) ||
-      (!skip_equi_gate && HasCompatEquiPair(pred, left.plan, right.plan))) {
+      (!skip_equi_gate && equi_check_pred &&
+       HasCompatEquiPair(equi_check_pred, left.plan, right.plan))) {
     return {};
   }
   const double lr = left.estimated_rows, rr = right.estimated_rows;

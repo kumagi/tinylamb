@@ -10008,4 +10008,32 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(ro2.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       NonInnerOnThrowingBeforeEquiKeyThrowsInsteadOfUsingMergeJoin) {
+  TransactionContext rw = database_->BeginContext();
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE rj2_l (k INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE rj2_r (k INT64, z INT64);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO rj2_l VALUES (2);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO rj2_r VALUES (3, 1), (1, 99);");
+  ASSERT_EQ(rw.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginContext();
+  for (const std::string& sql :
+       {std::string("SELECT l5.k, r5.z FROM rj2_l l5 LEFT JOIN rj2_r r5 "
+                    "ON (10 / (l5.k - 2) > 0) AND l5.k = r5.k;"),
+        std::string("SELECT l5.k, r5.z FROM rj2_l l5 LEFT JOIN rj2_r r5 "
+                    "ON (10 / (l5.k + r5.k - 5) > 0) AND l5.k = r5.k;")}) {
+    auto res = engine_->Execute(ro, sql);
+    bool failed = !res.HasValue();
+    if (!failed) {
+      Row r;
+      while (res.Value().Next(&r)) {
+      }
+      failed = res.Value().GetStatus() != Status::kSuccess;
+    }
+    EXPECT_TRUE(failed) << sql;
+  }
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

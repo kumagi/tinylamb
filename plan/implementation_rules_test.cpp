@@ -6002,5 +6002,51 @@ TEST_F(ImplementationRulesTest,
   db->DeleteAll();
 }
 
+TEST_F(ImplementationRulesTest,
+       NonInnerJoinDoesNotExtractEquiKeysPastThrowingConjunct) {
+  const Plan lp = MakeValuesLeaf("l");
+  const Plan rp = MakeValuesLeaf("r");
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = lp, .estimated_rows = 100.0},
+      BestPlan{.plan = rp, .estimated_rows = 100.0}};
+  const Expression throwing = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                          BinaryOperation::kDivide,
+                          ConstantValueExp(Value(int64_t{0}))),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{0})));
+  const Expression eq = MakeEq("l", "k", "r", "k");
+  Memo memo;
+  const GroupId root = memo.Build({"l", "r"});
+  LogicalExpression le = memo.Get(root).expressions.front();
+  le.operation = LogicalOperator::kOuterJoin;
+  le.join_type = 0;  // LEFT OUTER
+
+  le.predicate = BinaryExpressionExp(throwing, BinaryOperation::kAnd, eq);
+  const auto blocked = FindRule("hash_join")
+                           .Apply(memo, root, le, children,
+                                  PhysicalProperties{}, RuleContext::Empty());
+  const auto blocked_merge =
+      FindRule("merge_join")
+          .Apply(memo, root, le, children, PhysicalProperties{},
+                 RuleContext::Empty());
+  const auto bnl_fallback =
+      FindRule("nested_loop_join")
+          .Apply(memo, root, le, children, PhysicalProperties{},
+                 RuleContext::Empty());
+  le.predicate = BinaryExpressionExp(eq, BinaryOperation::kAnd, throwing);
+  const auto allowed = FindRule("hash_join")
+                           .Apply(memo, root, le, children,
+                                  PhysicalProperties{}, RuleContext::Empty());
+
+  EXPECT_TRUE(blocked.empty());
+  EXPECT_TRUE(blocked_merge.empty());
+  EXPECT_FALSE(bnl_fallback.empty());
+  ASSERT_EQ(allowed.size(), 1U);
+  const auto* prod = dynamic_cast<const ProductPlan*>(allowed[0].plan.get());
+  ASSERT_NE(prod, nullptr);
+  EXPECT_EQ(prod->LeftKeys().size(), 1U);
+  EXPECT_NE(prod->ResidualNote(), nullptr);
+}
+
 }  // namespace
 }  // namespace tinylamb
