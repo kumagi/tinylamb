@@ -20292,6 +20292,43 @@ TEST(JitTest, DI13SharedHotAndSortColCachesReclaimUnderReleaseCode) {
   EXPECT_EQ(jit_detail::JitCacheRegistry::Global().TotalCachedBytes(), 0U);
 }
 
+TEST(JitTest, GroupAggExecSharedRefReclaimedUnderReleaseCode) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using Mode = jit_detail::JitCacheRegistry::Mode;
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  DrainBackgroundTasksForTest();
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX,
+                                                       Mode::kReleaseCode);
+  const size_t col_before = ProcessMemoryBudget::Global().ColumnarUsed();
+  const std::array<JitGroupAggSpec, 1> specs{{
+      {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1},
+  }};
+  size_t live_bytes = 0;
+  size_t col_live = 0;
+  size_t bytes_while_pinned = 0;
+
+  {
+    auto k_ga = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(k_ga);
+    ASSERT_TRUE(WarmGroupAgg(k_ga));
+    live_bytes = jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
+    col_live = ProcessMemoryBudget::Global().ColumnarUsed();
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX,
+                                                         Mode::kReleaseCode);
+    bytes_while_pinned =
+        jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
+  }
+  const size_t freed = jit_detail::JitCacheRegistry::Global().Reclaim(
+      SIZE_MAX, Mode::kReleaseCode);
+
+  EXPECT_GT(live_bytes, 0U);
+  EXPECT_GT(col_live, col_before);
+  EXPECT_GT(bytes_while_pinned, 0U);
+  EXPECT_GT(freed, 0U);
+  EXPECT_EQ(jit_detail::JitCacheRegistry::Global().TotalCachedBytes(), 0U);
+  EXPECT_EQ(ProcessMemoryBudget::Global().ColumnarUsed(), col_before);
+}
+
 TEST(JitTest, MB15OrphanBytesAndIdlePoolBudgetAccounting) {
   auto& reg = jit_detail::JitCacheRegistry::Global();
   using Mode = jit_detail::JitCacheRegistry::Mode;

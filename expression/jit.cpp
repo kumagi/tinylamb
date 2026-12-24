@@ -17917,7 +17917,14 @@ HotStageCache& hot_stage_cache =
                        /*has_shared_ref=*/nullptr, /*is_shared_child=*/true);
 using GroupAggCache = jit_detail::SingleflightJitCache<string, KernelImplPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-GroupAggCache& group_agg_cache = *new GroupAggCache(128, size_t{8} << 20);
+GroupAggCache& group_agg_cache = *new GroupAggCache(
+    128, size_t{8} << 20, /*metadata_bytes=*/0,
+    [](const KernelImplPtr& impl) noexcept {
+      return impl && impl
+                             ->group_agg_fns[static_cast<size_t>(
+                                 JitInt64Kernels::Impl::GroupAggVariant::kExec)]
+                             .load(std::memory_order_acquire) != nullptr;
+    });
 using SortStageCache = jit_detail::SingleflightJitCache<string, KernelImplPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 SortStageCache& sort_stage_cache = *new SortStageCache(
