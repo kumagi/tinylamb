@@ -7833,5 +7833,130 @@ TEST_F(ImplementationRulesTest,
   }
 }
 
+TEST_F(ImplementationRulesTest,
+       SemiAntiSingleAndTwoValuedMarkStripRedundantEquiIsNotNullSafely) {
+  const Schema lsc(
+      "a", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Schema rsc(
+      "b", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Plan lp = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{});
+  const Plan rp = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  const std::vector<BestPlan> ch{BestPlan{.plan = lp, .estimated_rows = 100.0},
+                                 BestPlan{.plan = rp, .estimated_rows = 100.0}};
+
+  const Expression eq_k = MakeEq("a", "k", "b", "k");
+  const Expression neq_v = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "v")), BinaryOperation::kNotEquals,
+      ColumnValueExp(ColumnName("b", "v")));
+  const Expression a_k_nn = UnaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "k")), UnaryOperation::kIsNotNull);
+  const Expression safe_pred = BinaryExpressionExp(
+      BinaryExpressionExp(eq_k, BinaryOperation::kAnd, neq_v),
+      BinaryOperation::kAnd, a_k_nn);
+  const Expression div_v = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                          BinaryOperation::kDivide,
+                          ColumnValueExp(ColumnName("b", "v"))),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{0})));
+  const Expression throw_pred = BinaryExpressionExp(
+      BinaryExpressionExp(eq_k, BinaryOperation::kAnd, a_k_nn),
+      BinaryOperation::kAnd, div_v);
+
+  Memo memo;
+  const GroupId root = memo.Build({"a", "b"});
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+  const Schema joined_sc = lsc + rsc;
+  const ScopedActiveRewriteSchema active(&joined_sc);
+
+  auto apply_hash = [&](LogicalOperator op, uint8_t join_type,
+                        const Expression& pred, bool mark_null_aware = false) {
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = op;
+    le.join_type = join_type;
+    le.predicate = pred;
+    if (op == LogicalOperator::kJoin &&
+        join_type == static_cast<uint8_t>(JoinKind::kMark)) {
+      le.mark_column = ColumnName("m", "flag");
+      le.mark_null_aware = mark_null_aware;
+    }
+    return FindRule("hash_join")
+        .Apply(memo, root, le, ch, PhysicalProperties{}, rctx);
+  };
+
+  // Semi, Anti, Single, and 2-valued Mark strip redundant IS NOT NULL when
+  // residuals cannot throw.
+  struct Case {
+    LogicalOperator op;
+    uint8_t jt;
+    const char* label;
+  };
+  for (const Case& c :
+       std::vector<Case>{{LogicalOperator::kSemiJoin, 0, "semi"},
+                         {LogicalOperator::kAntiJoin, 0, "anti"},
+                         {LogicalOperator::kJoin,
+                          static_cast<uint8_t>(JoinKind::kSingle), "single"},
+                         {LogicalOperator::kJoin,
+                          static_cast<uint8_t>(JoinKind::kMark), "mark_2vl"}}) {
+    const auto alts =
+        apply_hash(c.op, c.jt, safe_pred, /*mark_null_aware=*/false);
+    ASSERT_FALSE(alts.empty()) << c.label;
+    const auto* pp = dynamic_cast<const ProductPlan*>(alts[0].plan.get());
+    ASSERT_NE(pp, nullptr) << c.label;
+    ASSERT_NE(pp->ResidualNote(), nullptr) << c.label;
+    EXPECT_EQ(pp->ResidualNote()->ToString(), neq_v->ToString()) << c.label;
+  }
+
+  // Throwing sibling residual preserves IS NOT NULL on Semi join.
+  {
+    const auto alts =
+        apply_hash(LogicalOperator::kSemiJoin, 0, throw_pred, false);
+    ASSERT_FALSE(alts.empty());
+    const auto* pp = dynamic_cast<const ProductPlan*>(alts[0].plan.get());
+    ASSERT_NE(pp, nullptr);
+    ASSERT_NE(pp->ResidualNote(), nullptr);
+    EXPECT_NE(pp->ResidualNote()->ToString().find("IS NOT NULL"),
+              std::string::npos)
+        << pp->ResidualNote()->ToString();
+  }
+
+  // 3-valued Mark (mark_null_aware=true) and FullOuter preserve IS NOT NULL.
+  {
+    const auto m3_alts =
+        apply_hash(LogicalOperator::kJoin,
+                   static_cast<uint8_t>(JoinKind::kMark), safe_pred,
+                   /*mark_null_aware=*/true);
+    ASSERT_FALSE(m3_alts.empty());
+    const auto* pp = dynamic_cast<const ProductPlan*>(m3_alts[0].plan.get());
+    ASSERT_NE(pp, nullptr);
+    ASSERT_NE(pp->ResidualNote(), nullptr);
+    EXPECT_NE(pp->ResidualNote()->ToString().find("IS NOT NULL"),
+              std::string::npos)
+        << pp->ResidualNote()->ToString();
+  }
+  {
+    const auto fo_alts =
+        apply_hash(LogicalOperator::kOuterJoin, /*full=*/2, safe_pred, false);
+    ASSERT_FALSE(fo_alts.empty());
+    const auto* pp = dynamic_cast<const ProductPlan*>(fo_alts[0].plan.get());
+    ASSERT_NE(pp, nullptr);
+    ASSERT_NE(pp->ResidualNote(), nullptr);
+    EXPECT_NE(pp->ResidualNote()->ToString().find("IS NOT NULL"),
+              std::string::npos)
+        << pp->ResidualNote()->ToString();
+  }
+
+  // NullAwareAnti must NOT strip IS NOT NULL (so hash NAA rejects residual).
+  {
+    const Expression naa_pred =
+        BinaryExpressionExp(eq_k, BinaryOperation::kAnd, a_k_nn);
+    const auto naa_alts = apply_hash(
+        LogicalOperator::kAntiJoin,
+        static_cast<uint8_t>(JoinKind::kNullAwareAnti), naa_pred, false);
+    EXPECT_TRUE(naa_alts.empty());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

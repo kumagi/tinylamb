@@ -7323,6 +7323,22 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         lpushed.empty() ? lchild : WrapSel(lchild, CombineConjuncts(lpushed));
     rchild =
         rpushed.empty() ? rchild : WrapSel(rchild, CombineConjuncts(rpushed));
+  } else if (kind == JK::kSemi || kind == JK::kAnti || kind == JK::kSingle ||
+             (kind == JK::kMark && !mark_null_aware)) {
+    // For semi/anti/single and 2-valued mark joins, UNKNOWN and FALSE on the
+    // ON predicate behave identically, so `IS NOT NULL` on a non-null-safe
+    // equi-key is redundant whenever no residual conjunct can throw. Do NOT
+    // strip on kNullAwareAnti, kFullOuter, or 3-valued kMark where UNKNOWN vs
+    // FALSE changes semantics.
+    const bool may_throw = rg::any_of(eq.residuals, [](const Expr& conj) {
+      return conj && !ExpressionCannotThrowForPlanner(conj);
+    });
+    for (const Expr& conj : eq.residuals) {
+      if (!may_throw && is_redundant_equi_not_null(conj)) {
+        continue;
+      }
+      jres.push_back(conj);
+    }
   } else {
     jres = eq.residuals;
   }
