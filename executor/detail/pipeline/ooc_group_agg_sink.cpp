@@ -1009,6 +1009,22 @@ size_t SumStorage(const std::vector<const AggregateExpression*>& aggs,
          SumStorage(aggs);
 }
 
+[[nodiscard]] size_t GroupDistinctRetainedBytes(
+    PipelineGroupTable* table, size_t gid,
+    const std::vector<const AggregateExpression*>& aggs) {
+  size_t total = 0;
+  for (size_t a = 0; a < aggs.size(); ++a) {
+    if (aggs[a] == nullptr || !aggs[a]->Distinct()) {
+      continue;
+    }
+    auto st = table->StateFor(gid, a);
+    if (st.HasValue() && st.Value()->DistinctMode()) {
+      total = SaturatingAddBytes(total, st.Value()->DistinctRetainedBytes());
+    }
+  }
+  return total;
+}
+
 [[nodiscard]] bool IsIntLikeType(ValueType t) noexcept {
   return t == VT::kInt64 || t == VT::kDate || t == VT::kTime;
 }
@@ -2108,9 +2124,18 @@ class
       const size_t op_budget = EffectiveLeafBudgetBytes();
       // A raw or packed row adds at most one key. Use the sorted, one-key
       // reducer if a leaf (or shared-radix bucket) cannot prove that all its
-      // IDs fit.
+      // IDs fit. Partial COUNT(DISTINCT) sets expand ~5x from serialized disk
+      // bytes (8B int -> 40B hash entry) when rebuilt in memory (NA-2).
+      constexpr uint64_t kDistinctMemToDiskFactor = 5;
+      const uint64_t admission_bytes =
+          (partial_mode_ && has_distinct_state_agg_)
+              ? (group_bytes > std::numeric_limits<uint64_t>::max() /
+                                   kDistinctMemToDiskFactor
+                     ? std::numeric_limits<uint64_t>::max()
+                     : group_bytes * kDistinctMemToDiskFactor)
+              : group_bytes;
       if (any_skew || !PipelineGroupTable::FitsGroupIds(0, group_rows) ||
-          (op_budget > 0 && group_bytes > op_budget)) {
+          (op_budget > 0 && admission_bytes > op_budget)) {
         if (group_end - current_leaf == 1) {
           RETURN_IF_FAIL(StartSkewLeaf(ctx, current_leaf));
         } else {
@@ -2217,10 +2242,29 @@ class
                   RETURN_IF_FAIL(CheckOocCancel(ctx));
                 }
                 const size_t before = table->size();
-                RETURN_IF_FAIL(MergePackedPartialRow(table.get(), packed));
+                size_t gid = 0;
+                size_t distinct_before = 0;
+                RETURN_IF_FAIL(MergePackedPartialRow(
+                    table.get(), packed, &gid,
+                    has_distinct_state_agg_ ? &distinct_before : nullptr));
                 if (table->size() > before) {
-                  RETURN_IF_FAIL(
-                      account_new_group(table->Key(table->size() - 1)));
+                  RETURN_IF_FAIL(account_new_group(table->Key(gid)));
+                }
+                if (has_distinct_state_agg_ && leaf_grant_cache_.has_value()) {
+                  const size_t distinct_after =
+                      GroupDistinctRetainedBytes(table.get(), gid, aggregates_);
+                  if (distinct_after > distinct_before) {
+                    const size_t delta = distinct_after - distinct_before;
+                    if (!leaf_grant_cache_->Reserve(delta)) {
+                      fallback_to_skew = true;
+                      return StatusError(
+                          SC::kMemoryLimitExceeded,
+                          "OOC group-agg leaf grant exhausted: cannot "
+                          "reserve " +
+                              std::to_string(delta) +
+                              " bytes for partial DISTINCT state (pool=query)");
+                    }
+                  }
                 }
                 return Status::kSuccess;
               });
@@ -2402,8 +2446,9 @@ class
             width == layout_->updates.size());
   }
 
-  Status MergePackedPartialRow(PipelineGroupTable* table,
-                               const Row& packed) const {
+  Status MergePackedPartialRow(PipelineGroupTable* table, const Row& packed,
+                               size_t* out_gid = nullptr,
+                               size_t* out_distinct_before = nullptr) const {
     const size_t gcnt = group_keys_.size();
     if (packed.Count() < gcnt || !ValidPartialWidth(packed.Count() - gcnt)) {
       return StatusError(SC::kCorrupt, "corrupt packed partial aggregate row");
@@ -2415,6 +2460,13 @@ class
     }
     ASSIGN_OR_RETURN(size_t, gid,
                      table->FindOrCreate(Row(std::move(key_vals))));
+    if (out_gid != nullptr) {
+      *out_gid = gid;
+    }
+    if (out_distinct_before != nullptr) {
+      *out_distinct_before =
+          GroupDistinctRetainedBytes(table, gid, aggregates_);
+    }
     return MergePackedPartialStates(table, gid, packed);
   }
 
@@ -14007,21 +14059,9 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       }
     }
     auto group_distinct_bytes = [&](size_t gid) -> size_t {
-      if (!has_distinct_agg) {
-        return 0;
-      }
-      size_t total = 0;
-      for (size_t a = 0; a < aggregates_.size(); ++a) {
-        if (aggregates_[a] == nullptr || !aggregates_[a]->Distinct()) {
-          continue;
-        }
-        auto st = agg_table_->StateFor(gid, a);
-        if (st.HasValue() && st.Value()->DistinctMode()) {
-          total =
-              SaturatingAddBytes(total, st.Value()->DistinctRetainedBytes());
-        }
-      }
-      return total;
+      return has_distinct_agg ? GroupDistinctRetainedBytes(agg_table_.get(),
+                                                           gid, aggregates_)
+                              : 0;
     };
     auto charge_distinct_delta = [&](size_t gid, size_t before,
                                      bool* grant_exhausted_out,
