@@ -237,6 +237,21 @@ TEST(ParameterSlotTest, SlotEvaluateReadsPreparedValuesAndRebind) {
   EXPECT_EQ(rebound_slot->Evaluate(row, schema), Value(11));
 }
 
+TEST(ParameterSlotTest, SlotEvaluateReturnsNullWhenPreparedValuesOutOfRange) {
+  const Schema schema("t", {Column("a", ValueType::kInt64)});
+  Row row({Value(0)});
+
+  auto empty = std::make_shared<PreparedValues>(std::vector<Value>{});
+  ParameterSlot unbound_slot(0, ValueType::kInt64, empty);
+  EXPECT_TRUE(unbound_slot.Evaluate(row, schema).IsNull());
+  EXPECT_TRUE(unbound_slot.Evaluate(&row, schema, nullptr, schema).IsNull());
+
+  auto values = std::make_shared<PreparedValues>(std::vector<Value>{Value(11)});
+  ParameterSlot out_of_range_slot(1, ValueType::kInt64, values);
+  EXPECT_TRUE(out_of_range_slot.Evaluate(row, schema).IsNull());
+  EXPECT_TRUE(out_of_range_slot.Evaluate(&row, schema, nullptr, schema).IsNull());
+}
+
 TEST(ParameterSlotTest, ContainsParameterSlotWalksAllContainers) {
   EXPECT_FALSE(ContainsParameterSlot(Expression{}));
   EXPECT_FALSE(ContainsParameterSlot(ConstantValueExp(Value(1))));
