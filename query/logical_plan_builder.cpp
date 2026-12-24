@@ -2154,16 +2154,12 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         if (!ok || !lhs) {
           return Status::kNotImplemented;
         }
-        Expression rhs_guard = cur_guard;
-        bool rhs_sc = in_short_circuit;
-        if (!select_rewrite_detail::ContainsQueryExpression(b.Left())) {
-          rhs_guard = combine_guard(
-              cur_guard,
-              UnaryExpressionExp(lhs, b.Op() == BinaryOperation::kOr
-                                          ? UnaryOperation::kIsNotTrue
-                                          : UnaryOperation::kIsNotFalse));
-          rhs_sc = true;
-        }
+        Expression rhs_guard = combine_guard(
+            cur_guard,
+            UnaryExpressionExp(lhs, b.Op() == BinaryOperation::kOr
+                                        ? UnaryOperation::kIsNotTrue
+                                        : UnaryOperation::kIsNotFalse));
+        const bool rhs_sc = true;
         ASSIGN_OR_RETURN(Expression, rhs,
                          self(self, b.Right(), rhs_guard, rhs_sc));
         if (!ok || !rhs) {
@@ -2221,13 +2217,50 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     return WithExpressionChildren(expr, std::move(kids));
   };
 
-  for (const Expression& sc : subq_where_conjs) {
+  auto contains_scalar_subquery = [](const Expression& root) -> bool {
+    if (!root) {
+      return false;
+    }
+    std::vector<Expression> stack{root};
+    while (!stack.empty()) {
+      Expression cur = std::move(stack.back());
+      stack.pop_back();
+      if (!cur) {
+        continue;
+      }
+      if (cur->Type() == TypeTag::kQueryExp) {
+        const auto& qe = cur->AsQueryExpression();
+        if (!qe.Exists() && qe.Test() == nullptr) {
+          return true;
+        }
+        continue;
+      }
+      for (const Expression& child : ExpressionChildren(cur)) {
+        stack.push_back(child);
+      }
+    }
+    return false;
+  };
+  if (subq_where_conjs.size() > 1) {
+    std::stable_partition(
+        subq_where_conjs.begin(), subq_where_conjs.end(),
+        [&](const Expression& sc) { return !contains_scalar_subquery(sc); });
+  }
+  for (size_t i = 0; i < subq_where_conjs.size(); ++i) {
+    const Expression& sc = subq_where_conjs[i];
+    const bool saved_may_throw = may_throw;
+    may_throw = false;
     if (sc->Type() == TypeTag::kQueryExp) {
       ASSIGN_OR_RETURN(Expression, unused,
                        lower_query_expr(sc->AsQueryExpression(), {},
                                         /*in_short_circuit=*/false,
                                         /*root_where=*/true));
       (void)unused;
+      const bool sc_threw = may_throw;
+      may_throw = saved_may_throw || sc_threw;
+      if (sc_threw && i + 1 < subq_where_conjs.size()) {
+        return Status::kNotImplemented;
+      }
       continue;
     }
     ASSIGN_OR_RETURN(
@@ -2235,9 +2268,15 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         lower_expr_with_subqueries(lower_expr_with_subqueries, sc, {},
                                    /*in_short_circuit=*/false));
     if (!ok || !rewritten_sc) {
+      may_throw = saved_may_throw || may_throw;
       return Status::kNotImplemented;
     }
     track_safe(rewritten_sc, scope_schema);
+    const bool sc_threw = may_throw;
+    may_throw = saved_may_throw || sc_threw;
+    if (sc_threw && i + 1 < subq_where_conjs.size()) {
+      return Status::kNotImplemented;
+    }
     current = builder.Select(std::move(current), std::move(rewritten_sc),
                              "selection");
   }

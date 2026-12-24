@@ -9552,4 +9552,61 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       MultiSubqueryShortCircuitAndRootWhereErrorSuppression) {
+  TransactionContext rw = database_->BeginContext();
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE s9_t (k INT64, z INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE s9_u (k INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE s9_w (k INT64, v INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE s9_w2 (k INT64, v INT64);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO s9_t VALUES (1, 0);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO s9_w VALUES (1, 1), (1, 2);");
+  ASSERT_EQ(rw.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginContext();
+  const auto and_rows = RunSql(
+      engine_.get(), &ro,
+      "SELECT k, ((SELECT COUNT(*) FROM s9_u WHERE s9_u.k = s9_t.k) > 0 AND "
+      "(SELECT s9_w.v FROM s9_w WHERE s9_w.k = s9_t.k) = 1) FROM s9_t;");
+  const auto or_rows = RunSql(
+      engine_.get(), &ro,
+      "SELECT k, ((SELECT COUNT(*) FROM s9_u WHERE s9_u.k = s9_t.k) = 0 OR "
+      "(SELECT s9_w.v FROM s9_w WHERE s9_w.k = s9_t.k) = 1) FROM s9_t;");
+  const auto where_exists_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT k FROM s9_t WHERE "
+             "(SELECT s9_w.v FROM s9_w WHERE s9_w.k = s9_t.k) = 1 AND "
+             "EXISTS (SELECT 1 FROM s9_u WHERE s9_u.k = s9_t.k);");
+  const auto where_two_scalar_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT k FROM s9_t WHERE "
+             "(SELECT s9_w.v FROM s9_w WHERE s9_w.k = s9_t.k) = 1 AND "
+             "(SELECT s9_w2.v FROM s9_w2 WHERE s9_w2.k = s9_t.k) = 1;");
+  const auto where_compound_throw_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT k FROM s9_t WHERE "
+             "((1 / s9_t.z > 0) OR EXISTS (SELECT 1 FROM s9_w)) AND "
+             "EXISTS (SELECT 1 FROM s9_u WHERE s9_u.k = s9_t.k);");
+  auto null_and_scalar = engine_->Execute(
+      ro,
+      "SELECT k, (CAST(NULL AS BOOL) AND "
+      "(SELECT s9_w.v FROM s9_w WHERE s9_w.k = s9_t.k) = 1) FROM s9_t;");
+  bool null_and_failed = !null_and_scalar.HasValue();
+  if (!null_and_failed) {
+    Row r;
+    while (null_and_scalar.Value().Next(&r)) {
+    }
+    null_and_failed = null_and_scalar.Value().GetStatus() != Status::kSuccess;
+  }
+
+  EXPECT_EQ(and_rows,
+            (std::vector<Row>{Row({Value(int64_t{1}), Value(false)})}));
+  EXPECT_EQ(or_rows, (std::vector<Row>{Row({Value(int64_t{1}), Value(true)})}));
+  EXPECT_TRUE(where_exists_rows.empty());
+  EXPECT_TRUE(where_two_scalar_rows.empty());
+  EXPECT_TRUE(where_compound_throw_rows.empty());
+  EXPECT_TRUE(null_and_failed);
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
