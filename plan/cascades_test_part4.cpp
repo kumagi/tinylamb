@@ -6521,6 +6521,92 @@ TEST(CascadesTest, Stage1bRboSoundnessAndNewContracts) {
               std::vector<GroupId>{s3});
   }
 
+  // (c2) R17 prefix-reusable PARTITION BY subset chains stay in one kWindow
+  //      node and merge across adjacent nodes without oscillating, while
+  //      ordered subset groups still split.
+  {
+    const auto win_iters = [](const normalize::NormalizedMemoRoot& res) {
+      const auto it =
+          std::ranges::find_if(res.stats, [](const normalize::PassStats& ps) {
+            return ps.name == "simplify_and_schedule_windows";
+          });
+      return it == res.stats.end() ? size_t{0} : it->iterations;
+    };
+    const Expression a = ColumnValueExp(ColumnName("t", "a"));
+    const Expression b = ColumnValueExp(ColumnName("t", "b"));
+    const Expression c = ColumnValueExp(ColumnName("t", "c"));
+    const Expression x = ColumnValueExp(ColumnName("t", "x"));
+    const Expression w_abc = WindowFunctionCallExp(
+        "ROW_NUMBER", {}, {a, b, c}, {WindowOrderTerm{x, true, std::nullopt}});
+    const Expression w_ab = PrefixWindowCall("SUM", {x}, {a, b});
+    const Expression w_a = PrefixWindowCall("COUNT", {x}, {a});
+    const Expression w_a_ord = WindowFunctionCallExp(
+        "ROW_NUMBER", {}, {a}, {WindowOrderTerm{x, true, std::nullopt}});
+    normalize::RboOptions opts;
+    opts.max_rounds = 6;
+
+    Memo m_keep;
+    const GroupId sk = m_keep.Build({"t"});
+    const GroupId wk = m_keep.EnsureDerivedGroup({"t"}, "w_pref_keep");
+    ASSERT_TRUE(m_keep.AddExpression(
+        wk, LogicalExpression{.operation = LogicalOperator::kWindow,
+                              .children = {sk},
+                              .target_list = {NamedExpression("w0", w_a),
+                                              NamedExpression("w1", w_abc),
+                                              NamedExpression("w2", w_ab)},
+                              .partition_by = {a}}));
+    const auto n_keep = RunRbo(m_keep, wk, opts);
+    EXPECT_LT(win_iters(n_keep), opts.max_rounds);
+    ASSERT_FALSE(m_keep.Get(n_keep.root).expressions.empty());
+    const auto& keep_e = m_keep.Get(n_keep.root).expressions.front();
+    EXPECT_EQ(keep_e.operation, LogicalOperator::kWindow);
+    EXPECT_EQ(keep_e.children, std::vector<GroupId>{sk});
+    ASSERT_EQ(keep_e.target_list.size(), 3U);
+    EXPECT_EQ(keep_e.target_list[0].name, "w0");
+    EXPECT_EQ(keep_e.target_list[1].name, "w1");
+    EXPECT_EQ(keep_e.target_list[2].name, "w2");
+    EXPECT_TRUE(keep_e.partition_by.empty());
+
+    Memo m_mrg;
+    const GroupId sm = m_mrg.Build({"t"});
+    const GroupId wi = m_mrg.EnsureDerivedGroup({"t"}, "w_pref_in");
+    ASSERT_TRUE(m_mrg.AddExpression(
+        wi, LogicalExpression{.operation = LogicalOperator::kWindow,
+                              .children = {sm},
+                              .target_list = {NamedExpression("w0", w_ab)},
+                              .partition_by = {a, b}}));
+    const GroupId wo = m_mrg.EnsureDerivedGroup({"t"}, "w_pref_out");
+    ASSERT_TRUE(m_mrg.AddExpression(
+        wo, LogicalExpression{.operation = LogicalOperator::kWindow,
+                              .children = {wi},
+                              .target_list = {NamedExpression("w1", w_a)},
+                              .partition_by = {a}}));
+    const auto n_mrg = RunRbo(m_mrg, wo, opts);
+    EXPECT_TRUE(RboPassFired(n_mrg, "simplify_and_schedule_windows"));
+    EXPECT_LT(win_iters(n_mrg), opts.max_rounds);
+    const auto& mrg_e = m_mrg.Get(n_mrg.root).expressions.front();
+    EXPECT_EQ(mrg_e.operation, LogicalOperator::kWindow);
+    EXPECT_EQ(mrg_e.children, std::vector<GroupId>{sm});
+    EXPECT_EQ(mrg_e.target_list.size(), 2U);
+    EXPECT_TRUE(mrg_e.partition_by.empty());
+
+    Memo m_ord;
+    const GroupId so = m_ord.Build({"t"});
+    const GroupId word = m_ord.EnsureDerivedGroup({"t"}, "w_pref_ord");
+    ASSERT_TRUE(m_ord.AddExpression(
+        word, LogicalExpression{.operation = LogicalOperator::kWindow,
+                                .children = {so},
+                                .target_list = {NamedExpression("w0", w_ab),
+                                                NamedExpression("w1", w_a_ord)},
+                                .partition_by = {a, b}}));
+    const auto n_ord = RunRbo(m_ord, word, opts);
+    EXPECT_TRUE(RboPassFired(n_ord, "simplify_and_schedule_windows"));
+    const auto& ord_e = m_ord.Get(n_ord.root).expressions.front();
+    EXPECT_EQ(ord_e.operation, LogicalOperator::kWindow);
+    EXPECT_EQ(ord_e.target_list.size(), 1U);
+    EXPECT_EQ(ord_e.target_list[0].name, "w1");
+  }
+
   // (d) count_star_rewrite_on_not_null skips nullable columns and the
   //     null-supplying side of a LEFT JOIN, while firing on a NOT NULL base
   //     column.

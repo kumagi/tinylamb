@@ -5530,6 +5530,121 @@ std::optional<std::vector<std::pair<Str, TVec>>> PartitionWindowRuns(
   return runs.size() >= 2 ? std::optional(std::move(runs)) : std::nullopt;
 }
 
+bool IsUnorderedPeerInvDirectWindow(const WindowFunctionCallExpression& call) {
+  if (!call.order_by.empty() || !call.inner_order_by.empty() ||
+      call.inner_limit.has_value()) {
+    return false;
+  }
+  if (!rg::all_of(call.partition_by, rd::IsCol)) {
+    return false;
+  }
+  const Str fn = AsciiToUpper(call.function);
+  if (rd::OneOf(SV(fn), "RANK", "DENSE_RANK", "PERCENT_RANK", "CUME_DIST")) {
+    return true;
+  }
+  const bool commutative_agg =
+      rd::OneOf(SV(fn), "COUNT", "COUNTIF", "SUM", "AVG", "MIN", "MAX",
+                "BIT_AND", "BIT_OR", "BIT_XOR", "LOGICAL_AND", "LOGICAL_OR",
+                "BOOL_AND", "BOOL_OR", "EVERY", "VARIANCE", "VAR_SAMP",
+                "VAR_POP", "STDDEV", "STDDEV_SAMP", "STDDEV_POP");
+  if (!commutative_agg) {
+    return false;
+  }
+  if (!call.has_frame) {
+    return true;
+  }
+  return call.frame_unit != WindowFrameUnit::kRows &&
+         call.frame_start.type == WindowFrameBoundType::kUnboundedPreceding &&
+         call.frame_end.type == WindowFrameBoundType::kUnboundedFollowing;
+}
+
+// Mirrors OocWindowSink's R17 prefix-reuse condition: returns true when
+// `targets` are pure window calls whose distinct PARTITION BY sets form a
+// subset chain with every non-leading group unordered, peer-order-invariant,
+// and direct-column-only so one WindowPlan can reuse a single sorted stream.
+bool IsPrefixReusableWindowSet(const TVec& targets) {
+  if (targets.size() < 2) {
+    return false;
+  }
+  struct PartGroup {
+    std::vector<Str> tokens;
+    bool peer_inv_direct{true};
+    bool has_order{false};
+  };
+  std::vector<PartGroup> groups;
+  for (const NE& t : targets) {
+    if (!t.expression || t.expression->Type() != TT::kWindowFunctionExp) {
+      return false;
+    }
+    const auto& call = t.expression->AsWindowFunctionCallExpression();
+    std::vector<Str> toks;
+    toks.reserve(call.partition_by.size());
+    for (const Expr& p : call.partition_by) {
+      toks.push_back(rd::ExprText(p));
+    }
+    rg::sort(toks);
+    toks.erase(std::unique(toks.begin(), toks.end()), toks.end());
+    const bool ok = IsUnorderedPeerInvDirectWindow(call);
+    const bool ordered = !call.order_by.empty();
+    auto it = rg::find_if(groups,
+                          [&](const PartGroup& g) { return g.tokens == toks; });
+    if (it == groups.end()) {
+      groups.push_back(PartGroup{std::move(toks), ok, ordered});
+    } else {
+      it->peer_inv_direct = it->peer_inv_direct && ok;
+      it->has_order = it->has_order || ordered;
+    }
+  }
+  if (groups.size() < 2) {
+    return false;
+  }
+  const size_t ng = groups.size();
+  size_t cur = 0;
+  for (size_t i = 1; i < ng; ++i) {
+    const bool better =
+        groups[i].tokens.size() != groups[cur].tokens.size()
+            ? groups[i].tokens.size() > groups[cur].tokens.size()
+            : (groups[i].has_order && !groups[cur].has_order);
+    if (better) {
+      cur = i;
+    }
+  }
+  std::vector<bool> used(ng, false);
+  used[cur] = true;
+  for (size_t step = 1; step < ng; ++step) {
+    size_t best = ng;
+    for (size_t cand = 0; cand < ng; ++cand) {
+      if (used[cand] || !groups[cand].peer_inv_direct ||
+          groups[cand].tokens.size() > groups[cur].tokens.size() ||
+          !rg::includes(groups[cur].tokens, groups[cand].tokens)) {
+        continue;
+      }
+      if (best == ng ||
+          groups[cand].tokens.size() > groups[best].tokens.size()) {
+        best = cand;
+      }
+    }
+    if (best == ng) {
+      return false;
+    }
+    used[best] = true;
+    cur = best;
+  }
+  return true;
+}
+
+bool WindowNodePartitionMatchesCalls(const LE& win) {
+  if (win.partition_by.empty()) {
+    return true;
+  }
+  return rg::all_of(win.target_list, [&](const NE& t) {
+    return t.expression && t.expression->Type() == TT::kWindowFunctionExp &&
+           rg::equal(
+               t.expression->AsWindowFunctionCallExpression().partition_by,
+               win.partition_by, {}, rd::ExprText, rd::ExprText);
+  });
+}
+
 bool WindowTargetSafeToDrop(const Memo& m, const NE& t) {
   if (t.name.empty() || !t.expression) {
     return false;
@@ -6358,45 +6473,66 @@ size_t SimplifyWindowsRec(const Memo& m,
       }
     }
 
-    // split_window (homogeneous call.partition_by runs)
+    // split_window (homogeneous call.partition_by runs; keep prefix-reusable
+    // PARTITION BY subset chains in one kWindow node for R17 single-pass reuse)
     if (auto runs = PartitionWindowRuns(node->expr.target_list)) {
-      const bool bl = node->branch_local;
-      const bool sb = node->sample_barrier;
-      LE outer_tmpl = std::move(node->expr);
-      NodePtr cur = std::move(node->kids[0]);
-      for (size_t s = 0; s < runs->size(); ++s) {
-        TVec& lt = (*runs)[s].second;
-        auto lp =
-            lt[0].expression->AsWindowFunctionCallExpression().partition_by;
-        if (s + 1 == runs->size()) {
-          outer_tmpl.target_list = std::move(lt);
-          outer_tmpl.partition_by = std::move(lp);
-          cur = MakeUnaryLogicalNode(std::move(outer_tmpl), std::move(cur),
-                                     "window-split-outer:");
-        } else {
-          cur = MakeUnaryLogicalNode(LE{.operation = LO::kWindow,
-                                        .target_list = std::move(lt),
-                                        .partition_by = std::move(lp)},
-                                     std::move(cur), "window-split:");
+      if (!node->expr.ranking_limit.has_value() &&
+          IsPrefixReusableWindowSet(node->expr.target_list)) {
+        if (!node->expr.partition_by.empty()) {
+          node->expr.partition_by.clear();
+          node->is_base_group = false;
+          ++rw;
+          props.Invalidate();
         }
-        cur->branch_local = cur->branch_local || bl;
+      } else {
+        const bool bl = node->branch_local;
+        const bool sb = node->sample_barrier;
+        LE outer_tmpl = std::move(node->expr);
+        NodePtr cur = std::move(node->kids[0]);
+        for (size_t s = 0; s < runs->size(); ++s) {
+          TVec& lt = (*runs)[s].second;
+          auto lp =
+              lt[0].expression->AsWindowFunctionCallExpression().partition_by;
+          if (s + 1 == runs->size()) {
+            outer_tmpl.target_list = std::move(lt);
+            outer_tmpl.partition_by = std::move(lp);
+            cur = MakeUnaryLogicalNode(std::move(outer_tmpl), std::move(cur),
+                                       "window-split-outer:");
+          } else {
+            cur = MakeUnaryLogicalNode(LE{.operation = LO::kWindow,
+                                          .target_list = std::move(lt),
+                                          .partition_by = std::move(lp)},
+                                       std::move(cur), "window-split:");
+          }
+          cur->branch_local = cur->branch_local || bl;
+        }
+        PropagateFlags(*cur, bl, sb);
+        node = std::move(cur);
+        ++rw;
+        props.Invalidate();
       }
-      PropagateFlags(*cur, bl, sb);
-      node = std::move(cur);
-      ++rw;
-      props.Invalidate();
     }
 
-    // merge_adjacent_windows (non-oscillating: only merge when the combined
-    // target list would not be re-split by PartitionWindowRuns)
+    // merge_adjacent_windows (non-oscillating: merge same-partition runs that
+    // won't re-split, or R17 prefix-reusable PARTITION BY subset chains)
     while (node->kids[0]->expr.operation == LO::kWindow &&
            node->kids[0]->kids.size() == 1) {
       const LE& in = node->kids[0]->expr;
       const LE& e = node->expr;
       if (e.sort_ascending != in.sort_ascending ||
-          e.sort_nulls_first != in.sort_nulls_first ||
-          !rg::equal(e.partition_by, in.partition_by, {}, rd::ExprText,
-                     rd::ExprText)) {
+          e.sort_nulls_first != in.sort_nulls_first) {
+        break;
+      }
+      const bool same_part = rg::equal(e.partition_by, in.partition_by, {},
+                                       rd::ExprText, rd::ExprText);
+      const bool allow_prefix_merge =
+          !same_part && !e.ranking_limit.has_value() &&
+          !in.ranking_limit.has_value() && e.output_schema.ColumnCount() == 0 &&
+          in.output_schema.ColumnCount() == 0 && !node->sample_barrier &&
+          !node->kids[0]->sample_barrier &&
+          WindowNodePartitionMatchesCalls(e) &&
+          WindowNodePartitionMatchesCalls(in);
+      if (!same_part && !allow_prefix_merge) {
         break;
       }
       StrSet outs;
@@ -6418,11 +6554,16 @@ size_t SimplifyWindowsRec(const Memo& m,
       ReserveGeometric(combined, e.target_list.size());
       combined.insert(combined.end(), e.target_list.begin(),
                       e.target_list.end());
-      if (PartitionWindowRuns(combined).has_value()) {
+      const bool prefix_reusable =
+          allow_prefix_merge && IsPrefixReusableWindowSet(combined);
+      if (PartitionWindowRuns(combined).has_value() && !prefix_reusable) {
         break;
       }
       NodePtr inner = std::move(node->kids[0]);
       node->expr.target_list = std::move(combined);
+      if (prefix_reusable) {
+        node->expr.partition_by.clear();
+      }
       node->rbo_flags |=
           (inner->rbo_flags & (kRboWindowPrefixPushed | kRboWindowHaloPushed));
       PropagateFlags(*node, inner->branch_local, inner->sample_barrier);
