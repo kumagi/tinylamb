@@ -636,6 +636,80 @@ Disassembly of section .ltext:
     self.assertEqual(tiers["tinylamb_scalar_stage-9"], {"D", "UNKNOWN"})
     self.assertTrue(any("0 hot-fn instructions" in e for e in f_all_cold))
 
+  def test_group_agg_exec_single_normalized_post_di10a(self):
+    me_ok = {"total": 0, "unjustified": 0, "sites": []}
+    with tempfile.TemporaryDirectory() as td:
+      d = Path(td)
+      (d / "tinylamb_group_agg-1.ll").write_text(
+          "define i64 @tinylamb_group_agg_exec(ptr %a) {\n  ret i64 0\n}\n",
+          encoding="utf-8",
+      )
+      (d / "tinylamb_group_agg-2.ll").write_text(
+          "define i64 @tinylamb_group_agg_exec_single(ptr %a) {\n"
+          "  %v = add <8 x i64> zeroinitializer, zeroinitializer\n"
+          "  ret i64 0\n}\n",
+          encoding="utf-8",
+      )
+      cand = jg.analyze_dump_dir("tpcds", d)
+
+    old_base = {
+        "corpora": {
+            "tpcds": _make_corpus("tpcds", ga_files=16, ga_simd=3),
+        },
+        "memory_effects_unknown": me_ok,
+    }
+    f_vs_old, n_vs_old = jg.evaluate_gate(
+        "G5", {"tpcds": cand}, me_ok, baseline=old_base
+    )
+    reg_base = {
+        "corpora": {
+            "tpcds": {
+                **_make_corpus("tpcds", ga_files=4, ga_simd=2),
+                "group_agg_single_files": 2,
+                "group_agg_single_simd_files": 2,
+            }
+        },
+        "memory_effects_unknown": me_ok,
+    }
+    cand_reg = {
+        **cand,
+        "group_agg_single_files": 2,
+        "group_agg_single_simd_files": 1,
+    }
+    f_reg, _ = jg.evaluate_gate(
+        "G3", {"tpcds": cand_reg}, me_ok, baseline=reg_base
+    )
+    cand_zero = {
+        **cand,
+        "group_agg_single_files": 1,
+        "group_agg_single_simd_files": 0,
+    }
+    f_zero, _ = jg.evaluate_gate("G2", {"tpcds": cand_zero}, me_ok)
+    cand_none = {
+        **cand,
+        "group_agg_single_files": 0,
+        "group_agg_single_simd_files": 0,
+    }
+    f_none, n_none = jg.evaluate_gate("G5", {"tpcds": cand_none}, me_ok)
+    f_none_vs_reg, _ = jg.evaluate_gate(
+        "G3", {"tpcds": cand_none}, me_ok, baseline=reg_base
+    )
+
+    self.assertEqual(cand["group_agg_files"], 2)
+    self.assertEqual(cand["group_agg_simd_files"], 1)
+    self.assertEqual(cand["group_agg_single_files"], 1)
+    self.assertEqual(cand["group_agg_single_simd_files"], 1)
+    self.assertEqual(cand["group_agg_single_simd_pct"], 100.0)
+    self.assertFalse(any("group_agg" in e for e in f_vs_old))
+    self.assertTrue(any("pre-DI-10a" in n for n in n_vs_old))
+    self.assertTrue(any("_exec_single SIMD ratio regressed" in e for e in f_reg))
+    self.assertTrue(any("compiled _exec_single modules" in e for e in f_zero))
+    self.assertFalse(any("group_agg" in e for e in f_none))
+    self.assertTrue(any("lazy DI-10a split" in n for n in n_none))
+    self.assertTrue(
+        any("_exec_single modules dropped to 0" in e for e in f_none_vs_reg)
+    )
+
 
 if __name__ == "__main__":
   unittest.main()

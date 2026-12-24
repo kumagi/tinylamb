@@ -816,6 +816,19 @@ def analyze_dump_dir(
     tc["pre_files"] += int(ir_m["has_pre"])
     tc["pre_vec_files"] += int(ir_m["pre_vec"])
     tc["vec_files"] += int(ir_m["post_vec"])
+    has_ga_exec_single = (
+        tag == "tinylamb_group_agg"
+        and bool(
+            re.search(
+                r"^define\b[^@\n]*@tinylamb_group_agg_exec_single\b",
+                post_ir,
+                re.M,
+            )
+        )
+    )
+    if has_ga_exec_single:
+      tc["single_files"] += 1
+      tc["single_vec_files"] += int(ir_m["post_vec"])
 
     totals["modules"] += 1
     totals["pre_modules"] += int(ir_m["has_pre"])
@@ -855,6 +868,9 @@ def analyze_dump_dir(
         obj_files_parsed += 1
         tc["obj_files"] += 1
         tc["obj_simd_files"] += int(om["has_simd"])
+        if has_ga_exec_single:
+          tc["single_obj_files"] += 1
+          tc["single_obj_simd_files"] += int(om["has_simd"])
         totals["ltext_files"] += int(om["has_ltext"])
         totals["total_insns"] += om["total_insns"]
         totals["hot_insns"] += om["hot_insns"]
@@ -909,6 +925,17 @@ def analyze_dump_dir(
   ga = by_tag.get("tinylamb_group_agg", Counter())
   ga_files = ga["files"]
   ga_simd = ga["obj_simd_files"] if ga["obj_files"] > 0 else ga["vec_files"]
+  ga_single_files = ga["single_files"]
+  ga_single_simd = (
+      ga["single_obj_simd_files"]
+      if ga["single_obj_files"] > 0
+      else ga["single_vec_files"]
+  )
+  ga_single_simd_pct = (
+      (100.0 * ga_single_simd / ga_single_files)
+      if ga_single_files > 0
+      else None
+  )
 
   hot_insns = totals["hot_insns"]
   hot_rsp_ratio = (totals["hot_rsp_refs"] / hot_insns) if hot_insns > 0 else None
@@ -968,6 +995,11 @@ def analyze_dump_dir(
       "scalar_stage_vec_pct": round(ss_vec_pct, 2) if ss_vec_pct is not None else None,
       "group_agg_files": ga_files,
       "group_agg_simd_files": ga_simd,
+      "group_agg_single_files": ga_single_files,
+      "group_agg_single_simd_files": ga_single_simd,
+      "group_agg_single_simd_pct": (
+          round(ga_single_simd_pct, 2) if ga_single_simd_pct is not None else None
+      ),
       "hot_rsp_ratio": round(hot_rsp_ratio, 4) if hot_rsp_ratio is not None else None,
       "hot_rsp_max_ratio": round(hot_rsp_max, 4) if hot_rsp_max is not None else None,
       "worst_hot_fns": (eligible_hot_fns or hot_fns)[:5],
@@ -1249,18 +1281,68 @@ def evaluate_gate(
                 f"{bc['const_div_ir_idiv']} -> {cidiv}"
             )
 
-    # 10. tpcds group_agg SIMD: record at G0-G1, > 0 at G2+, monotonic at G3+.
+    # 10. tpcds group_agg SIMD: normalize by compiled `_exec_single` modules
+    # post-DI-10a (lazy single-function compilation) when tracked; fall back to
+    # raw counts only for legacy records without `group_agg_single_files`.
     if eff_scope in ("tpcds", "all") and c["group_agg_files"] > 0:
-      if g >= 2 and c["group_agg_simd_files"] == 0:
-        failures.append(
-            f"[{label}] group_agg SIMD files=0/{c['group_agg_files']} (must be > 0 at {gate})"
-        )
-      if g >= 3 and isinstance(bc, dict) and bc.get("group_agg_simd_files") is not None:
-        if c["group_agg_simd_files"] < bc["group_agg_simd_files"]:
-          failures.append(
-              f"[{label}] group_agg SIMD files regressed: "
-              f"{bc['group_agg_simd_files']} -> {c['group_agg_simd_files']}"
+      ga_single_n = c.get("group_agg_single_files")
+      ga_single_s = c.get("group_agg_single_simd_files")
+      if ga_single_n is not None:
+        if ga_single_n > 0:
+          cur_ratio = ga_single_s / ga_single_n
+          if g >= 2 and ga_single_s == 0:
+            failures.append(
+                f"[{label}] group_agg SIMD files=0/{ga_single_n} compiled "
+                f"_exec_single modules (must be > 0 at {gate})"
+            )
+          base_sn = bc.get("group_agg_single_files") if isinstance(bc, dict) else None
+          base_ss = (
+              bc.get("group_agg_single_simd_files")
+              if isinstance(bc, dict)
+              else None
           )
+          if g >= 3 and isinstance(base_sn, int) and base_sn > 0 and base_ss is not None:
+            base_ratio = base_ss / base_sn
+            if cur_ratio + 1e-9 < base_ratio:
+              failures.append(
+                  f"[{label}] group_agg _exec_single SIMD ratio regressed: "
+                  f"{base_ss}/{base_sn} ({base_ratio * 100:.1f}%) -> "
+                  f"{ga_single_s}/{ga_single_n} ({cur_ratio * 100:.1f}%)"
+              )
+          elif g >= 3 and isinstance(bc, dict) and bc.get("group_agg_simd_files") is not None:
+            notes.append(
+                f"[{label}] baseline lacks group_agg_single_files (pre-DI-10a); "
+                f"checked _exec_single SIMD {ga_single_s}/{ga_single_n} > 0 instead "
+                f"of raw {bc['group_agg_simd_files']} -> {c['group_agg_simd_files']}"
+            )
+        else:
+          base_sn = bc.get("group_agg_single_files") if isinstance(bc, dict) else None
+          base_ss = (
+              bc.get("group_agg_single_simd_files")
+              if isinstance(bc, dict)
+              else None
+          )
+          if g >= 3 and isinstance(base_sn, int) and base_sn > 0 and base_ss:
+            failures.append(
+                f"[{label}] group_agg _exec_single modules dropped to 0 "
+                f"(baseline {base_ss}/{base_sn})"
+            )
+          else:
+            notes.append(
+                f"[{label}] 0/{c['group_agg_files']} group_agg modules defined "
+                "_exec_single (lazy DI-10a split)"
+            )
+      else:
+        if g >= 2 and c["group_agg_simd_files"] == 0:
+          failures.append(
+              f"[{label}] group_agg SIMD files=0/{c['group_agg_files']} (must be > 0 at {gate})"
+          )
+        if g >= 3 and isinstance(bc, dict) and bc.get("group_agg_simd_files") is not None:
+          if c["group_agg_simd_files"] < bc["group_agg_simd_files"]:
+            failures.append(
+                f"[{label}] group_agg SIMD files regressed: "
+                f"{bc['group_agg_simd_files']} -> {c['group_agg_simd_files']}"
+            )
 
     # Track AVX-512 vpcompress across filter-bearing corpora.
     if eff_scope in ("sql", "jit_test", "all") and c["scalar_stage_files"] > 0 and c["obj_files_parsed"] > 0:
@@ -1350,6 +1432,8 @@ def format_summary(report: dict[str, Any]) -> str:
         f"  [{label}] mods={t['modules']} obj={c['obj_files_parsed']} "
         f"ss_vec={vp} ({c['scalar_stage_vec_files']}/{c['scalar_stage_files']}) "
         f"ga_simd={c['group_agg_simd_files']}/{c['group_agg_files']} "
+        f"ga_single_simd={c.get('group_agg_single_simd_files', 0)}/"
+        f"{c.get('group_agg_single_files', 0)} "
         f"dead={dead} fmf={t['fmf_violations']} "
         f"inttoptr={t['inttoptr_pre']}/{t['inttoptr_post']} "
         f"bm_scan={t['bm_scan_labels']}(b={t['bm_scan_b']}) "
