@@ -52,7 +52,8 @@ waiting on an outer one.
     (acquired via `std::try_to_lock` by the `kColumnar` reclaim hook and
     exclusively on `TlcsFile` close), `TlcsFile::stream_cache_shards_[i].mu`
     (64 cache-line-aligned shards, never nested across shards),
-    `TlcsFile::varchar_bounds_mu_`, and `g_tlcs_col_access_mu` (optional
+    `TlcsFile::varchar_bounds_mu_`, `TlcsFile::parachute_mu_` (with
+    `parachute_cv_` for cold singleflight decode), and `g_tlcs_col_access_mu` (optional
     telemetry counters). All are leaf locks relative to catalog, incarnation,
     page, and transaction locks.
 2. `PageManager::stub_install_mu_` (held shared by `WriteFuzzyCheckpoint` across
@@ -344,6 +345,7 @@ and `lock-order` jobs.
   `BlockShard::mu`, `TableIncarnation::columnar_cache_->mu`,
   `TlcsFile::cache_mu_`, `TlcsFile::dir_cache_mu_`, `TlcsFile::resident_mu_`,
   `TlcsFile::stream_cache_shards_[i].mu`, `TlcsFile::varchar_bounds_mu_`,
+  `TlcsFile::parachute_mu_`,
   `JitCacheRegistry::mu_` / `SingleflightJitCache::mu_` /
   `SharedOrcJitEngine::link_mu_`). Inside a block-table
   lock or a `PageRef` latch, use non-reclaiming `TryReserve` (or
@@ -369,6 +371,6 @@ and `lock-order` jobs.
     (`std::try_to_lock` / `try_lock`) and skip the target if contended
     (all `PageManager`, `TlcsFile` — `CacheReclaimBridge::mu`, `cache_mu_`,
     `dir_cache_mu_`, `stream_cache_shards_[i].mu`, `resident_mu_`,
-    `varchar_bounds_mu_` — executor pool, and JIT reclaim hooks skip
+    `varchar_bounds_mu_`, `parachute_mu_` — executor pool, and JIT reclaim hooks skip
     immediately on a failed `std::try_to_lock`). Reclaim hooks must never
     re-enter `TryReserveWithReclaim`.

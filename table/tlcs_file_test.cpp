@@ -38,6 +38,7 @@
 #include "common/crc32c.hpp"
 #include "common/hash.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
 #include "common/runtime_filter.hpp"
@@ -8127,6 +8128,21 @@ TEST(TlcsFileTest, ParachuteCacheReusesDecodedIndexAndEvictsUnderReclaim) {
   EXPECT_GT(freed_idle, 0U);
   ASSERT_NE(reloaded, nullptr);
   EXPECT_EQ(reloaded->entries.size(), 1U);
+
+  // Concurrent cold GetOrDecodeParachute calls must singleflight to one decode.
+  reloaded.reset();
+  ASSERT_GT(file->EvictDecodedCacheForTest(SIZE_MAX), 0U);
+  std::array<std::shared_ptr<const ParachuteIndex>, 4> concurrent;
+  ASSERT_SUCCESS(RunParallelTasks(concurrent.size(), [&](size_t i) {
+    auto res = file->GetOrDecodeParachute();
+    if (res.HasValue()) {
+      concurrent[i] = res.MoveValue();
+    }
+  }));
+  ASSERT_NE(concurrent[0], nullptr);
+  for (size_t i = 1; i < concurrent.size(); ++i) {
+    EXPECT_EQ(concurrent[i].get(), concurrent[0].get());
+  }
 }
 
 TEST(TlcsFileTest, DI09AsciiOnlyDictMetadataDistinguishesAsciiAndUtf8) {

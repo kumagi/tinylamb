@@ -795,6 +795,8 @@ class TlcsFile : public std::enable_shared_from_this<TlcsFile> {
   mutable size_t varchar_bounds_bytes_{0};
 
   mutable std::mutex parachute_mu_;
+  mutable std::condition_variable parachute_cv_;
+  mutable bool parachute_loading_{false};
   mutable std::shared_ptr<const ParachuteIndex> cached_parachute_;
   mutable size_t cached_parachute_bytes_{0};
 

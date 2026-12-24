@@ -6242,11 +6242,22 @@ std::optional<uint64_t> TlcsFile::AuxSectionSize(uint32_t tag) const noexcept {
 StatusOr<std::shared_ptr<const ParachuteIndex>> TlcsFile::GetOrDecodeParachute()
     const {
   {
-    std::scoped_lock lk(parachute_mu_);
+    std::unique_lock<std::mutex> lk(parachute_mu_);
+    parachute_cv_.wait(lk, [&] {
+      return cached_parachute_ != nullptr || !parachute_loading_;
+    });
     if (cached_parachute_ != nullptr) {
       return cached_parachute_;
     }
+    parachute_loading_ = true;
   }
+  const UnwindGuard finish_load([&] {
+    {
+      std::scoped_lock lk(parachute_mu_);
+      parachute_loading_ = false;
+    }
+    parachute_cv_.notify_all();
+  });
   const std::optional<uint64_t> aux_size = AuxSectionSize(kAuxTagParachute);
   if (!aux_size.has_value() || *aux_size == 0) {
     return std::shared_ptr<const ParachuteIndex>{};

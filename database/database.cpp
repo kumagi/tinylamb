@@ -7409,26 +7409,21 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
     if (parent_ctx.txn_.HasAnyPageVersionChains()) {
       return false;
     }
-    std::optional<ParachuteIndex> existing_idx;
+    std::shared_ptr<const ParachuteIndex> existing_idx;
     if (tlcs.HasAuxSection(TlcsFile::kAuxTagParachute)) {
-      auto aux_or = tlcs.ReadAuxSection(TlcsFile::kAuxTagParachute);
-      if (!aux_or.HasValue()) {
-        const StatusCode code = aux_or.GetStatus().GetCode();
+      auto idx_or = tlcs.GetOrDecodeParachute();
+      if (!idx_or.HasValue()) {
+        const StatusCode code = idx_or.GetStatus().GetCode();
         if (code == StatusCode::kQueryCanceled ||
             code == StatusCode::kMemoryLimitExceeded) {
-          return aux_or.GetStatus();
+          return idx_or.GetStatus();
         }
         return true;
       }
-      if (!aux_or.Value().has_value()) {
+      if (idx_or.Value() == nullptr) {
         return true;
       }
-      auto decoded = DecodeParachuteIndex(*aux_or.Value(), tlcs.BlockCount(),
-                                          tlcs.TotalRows());
-      if (!decoded.HasValue()) {
-        return true;
-      }
-      existing_idx.emplace(decoded.MoveValue());
+      existing_idx = idx_or.MoveValue();
     }
     size_t matched_entries = 0;
     bool has_unmatched_eligible = false;
@@ -7491,7 +7486,7 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
         continue;
       }
       bool matched_entry = false;
-      if (existing_idx.has_value()) {
+      if (existing_idx != nullptr) {
         for (const ParachuteEntry& e : existing_idx->entries) {
           if (e.child_fk_col == static_cast<slot_t>(child_fk_off) &&
               e.parent_first_pid == parent_tbl.FirstPageId() &&
