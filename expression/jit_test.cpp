@@ -8154,10 +8154,11 @@ TEST(JitTest, B3LambScalarArbitraryDuplicateAndSparseOrdinals) {
   }
   EXPECT_EQ(jit_detail::TotalJitOverlapViolationsForTest(), v_before);
 
-  // Cache-key isolation on num_inputs and num_frame_slots.
+  // DI-13: trailing unused num_inputs canonicalizes onto the same cache entry,
+  // while num_frame_slots remains isolated.
   auto wider_in = sparse;
   wider_in.num_inputs = 4;
-  EXPECT_FALSE(JitInt64Kernels::LookupStage(wider_in));
+  EXPECT_TRUE(JitInt64Kernels::LookupStage(wider_in));
   auto wider_lit = sparse;
   wider_lit.num_frame_slots = 5;
   EXPECT_FALSE(JitInt64Kernels::LookupStage(wider_lit));
@@ -14469,6 +14470,232 @@ TEST(JitTest, GuardCacheKeySeparatesNonNegShiftAndCoalesceErrNever) {
   EXPECT_EQ(
       k_null->RunStage(c_in_null, nullptr, nullptr, kN, c_out.data(), &c_nf),
       -1);
+}
+
+TEST(JitTest, DI13HotFilterIotaDedupAndSortColumnCacheSplit) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  using UO = UnaryOperation;
+  using VT = ValueType;
+  using K = JitSortKeyKind;
+  constexpr size_t kN = 128;
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  DrainBackgroundTasksForTest();
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  // 1. Trivially-true kHot filters (IS NOT NULL) short-circuit with 0 compiles.
+  const LambScalar nn_one(
+      {{kInput, 0}, {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNotNull}});
+  const LambScalar nn_two({{kInput, 0},
+                           {kUnary, 0, 0, {}, VT::kInt64, UO::kIsNotNull},
+                           {kInput, 1},
+                           {kUnary, 2, 0, {}, VT::kInt64, UO::kIsNotNull},
+                           {kBinary, 1, 3, BO::kAnd, VT::kInt64}});
+  ASSERT_TRUE(nn_one.Valid());
+  ASSERT_TRUE(nn_two.Valid());
+  std::vector<int64_t> c0(kN, 7), c1(kN, 13);
+  std::vector<uint32_t> out_rows(kN, 999);
+  const LambScalar::Input nn_in[] = {{c0.data(), nullptr},
+                                     {c1.data(), nullptr}};
+  const std::span<const LambScalar* const> kNoProgs;
+  const uint64_t t0 = jit_detail::TotalJitCompilesForTest();
+  auto k_nn1 = JitInt64Kernels::CompileStage(kNoProgs, &nn_one);
+  auto k_nn2 = JitInt64Kernels::CompileStage(kNoProgs, &nn_two);
+  ASSERT_TRUE(k_nn1 && k_nn2);
+  ASSERT_EQ(k_nn1->RunStage({}, nullptr, kN, nn_in, nullptr, out_rows.data()),
+            kN);
+  EXPECT_EQ(out_rows[0], 0U);
+  EXPECT_EQ(out_rows[kN - 1], static_cast<uint32_t>(kN - 1));
+  ASSERT_EQ(k_nn2->RunStage({}, nullptr, kN, nn_in, nullptr, out_rows.data()),
+            kN);
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), t0);
+
+  // 2. Dead IS NOT NULL conjuncts in kHot share hot_stage_cache, while kWarm
+  //    still enforces NULL rejection.
+  const LambScalar gt_only({{kInput, 0},
+                            {kFrameSlot, 0},
+                            {kBinary, 0, 1, BO::kGreaterThan, VT::kInt64}});
+  const LambScalar gt_and_nn({{kInput, 0},
+                              {kFrameSlot, 0},
+                              {kBinary, 0, 1, BO::kGreaterThan, VT::kInt64},
+                              {kInput, 1},
+                              {kUnary, 3, 0, {}, VT::kInt64, UO::kIsNotNull},
+                              {kBinary, 2, 4, BO::kAnd, VT::kInt64}});
+  ASSERT_TRUE(gt_only.Valid());
+  ASSERT_TRUE(gt_and_nn.Valid());
+  for (size_t i = 0; i < kN; ++i) c0[i] = static_cast<int64_t>(i);
+  const int64_t lit = 100;
+  auto k_gt = JitInt64Kernels::CompileStage(kNoProgs, &gt_only);
+  auto k_gtnn = JitInt64Kernels::CompileStage(kNoProgs, &gt_and_nn);
+  ASSERT_TRUE(k_gt && k_gtnn);
+  const uint64_t h0 = jit_detail::TotalJitCompilesForTest();
+  ASSERT_EQ(k_gt->RunStage({}, nullptr, kN, nn_in, &lit, out_rows.data()), 27U);
+  const uint64_t h1 = jit_detail::TotalJitCompilesForTest();
+  EXPECT_EQ(h1 - h0, 1U);
+  ASSERT_EQ(k_gtnn->RunStage({}, nullptr, kN, nn_in, &lit, out_rows.data()),
+            27U);
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), h1);
+  std::array<uint64_t, 2> c1_nulls{0, uint64_t{1} << (105U - 64U)};
+  const LambScalar::Input warm_in[] = {{c0.data(), nullptr},
+                                       {c1.data(), c1_nulls.data()}};
+  EXPECT_EQ(k_gtnn->RunStage({}, nullptr, kN, warm_in, &lit, out_rows.data()),
+            26U);
+
+  // 3. Trailing dead num_inputs canonicalizes to the same Int64KernelsCache
+  //    entry.
+  LambScalar sparse_in = gt_only;
+  sparse_in.num_inputs = 5;
+  auto k_gt_hit = JitInt64Kernels::CompileStage(kNoProgs, &sparse_in);
+  ASSERT_TRUE(k_gt_hit);
+  EXPECT_TRUE(k_gt_hit->WasCacheHit());
+
+  // 4. Column-only sort kernels share sort_col_cache across distinct row
+  //    layouts (null_bit_index / row_byte_offset).
+  const std::array<JitSortKeySpec, 2> sk_a{{{.kind = K::kInt64,
+                                             .ascending = true,
+                                             .nullable = false,
+                                             .null_bit_index = 0,
+                                             .row_byte_offset = 8},
+                                            {.kind = K::kDouble,
+                                             .ascending = false,
+                                             .nullable = true,
+                                             .null_bit_index = 1,
+                                             .row_byte_offset = 16}}};
+  const std::array<JitSortKeySpec, 2> sk_b{{{.kind = K::kInt64,
+                                             .ascending = true,
+                                             .nullable = false,
+                                             .null_bit_index = 5,
+                                             .row_byte_offset = 40},
+                                            {.kind = K::kDouble,
+                                             .ascending = false,
+                                             .nullable = true,
+                                             .null_bit_index = 9,
+                                             .row_byte_offset = 72}}};
+  auto sa = JitInt64Kernels::CompileSortStage(sk_a);
+  auto sb = JitInt64Kernels::CompileSortStage(sk_b);
+  ASSERT_TRUE(sa && sb);
+  const std::array<int64_t, 2> ki{1, 2};
+  const std::array<double, 2> kd{1.0, 2.0};
+  const void* kptrs[] = {ki.data(), kd.data()};
+  std::vector<uint8_t> kout_a(2 * sa->SortLayout().key_width, 0);
+  std::vector<uint8_t> kout_b(2 * sb->SortLayout().key_width, 0);
+  const uint64_t sc0 = jit_detail::TotalJitCompilesForTest();
+  ASSERT_TRUE(sa->EncodeSortKeysColumns(
+      {.col_vals = kptrs, .count = 2, .out_keys = kout_a.data()}));
+  const uint64_t sc1 = jit_detail::TotalJitCompilesForTest();
+  EXPECT_EQ(sc1 - sc0, 1U);
+  ASSERT_TRUE(sb->EncodeSortKeysColumns(
+      {.col_vals = kptrs, .count = 2, .out_keys = kout_b.data()}));
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), sc1);
+  EXPECT_EQ(kout_a, kout_b);
+
+  // 5. B2: StripHotIsNotNullFilter retains live kDerivedFrame descriptors
+  //    (e.g. kInSetDesc) and shares hot_stage_cache safely.
+  InExpression in_expr(
+      ConstantValueExp(Value(int64_t{0})),
+      {ConstantValueExp(Value(int64_t{3})), ConstantValueExp(Value(int64_t{7})),
+       ConstantValueExp(Value(int64_t{42}))});
+  const LambScalar in_only(
+      {{kInput, 0},
+       LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 0, 0,
+                                     VT::kInt64),
+       {kInSet, 0, 0}});
+  const LambScalar in_and_nn(
+      {{kInput, 0},
+       LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 0, 0,
+                                     VT::kInt64),
+       {kInSet, 0, 0},
+       {kInput, 1},
+       {kUnary, 3, 0, {}, VT::kInt64, UO::kIsNotNull},
+       {kBinary, 2, 4, BO::kAnd, VT::kInt64}});
+  ASSERT_TRUE(in_only.Valid());
+  ASSERT_TRUE(in_and_nn.Valid());
+  std::vector<int64_t> in_lits(in_only.FrameHeaderWords(), 0);
+  in_lits[0] = std::bit_cast<int64_t>(&in_expr);
+  ASSERT_TRUE(PopulateLambDerivedFrame(in_only, in_lits));
+  auto k_in = JitInt64Kernels::CompileStage(kNoProgs, &in_only);
+  auto k_innn = JitInt64Kernels::CompileStage(kNoProgs, &in_and_nn);
+  ASSERT_TRUE(k_in && k_innn);
+  const uint64_t in0 = jit_detail::TotalJitCompilesForTest();
+  ASSERT_EQ(
+      k_in->RunStage({}, nullptr, kN, nn_in, in_lits.data(), out_rows.data()),
+      3U);
+  const uint64_t in1 = jit_detail::TotalJitCompilesForTest();
+  EXPECT_EQ(in1 - in0, 1U);
+  ASSERT_EQ(
+      k_innn->RunStage({}, nullptr, kN, nn_in, in_lits.data(), out_rows.data()),
+      3U);
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), in1);
+  EXPECT_EQ(out_rows[0], 3U);
+  EXPECT_EQ(out_rows[1], 7U);
+  EXPECT_EQ(out_rows[2], 42U);
+  std::array<uint64_t, 2> in_c1_nulls{uint64_t{1} << 7U, 0};
+  const LambScalar::Input in_warm[] = {{c0.data(), nullptr},
+                                       {c1.data(), in_c1_nulls.data()}};
+  EXPECT_EQ(k_innn->RunStage({}, nullptr, kN, in_warm, in_lits.data(),
+                             out_rows.data()),
+            2U);
+
+  // 6. B3: >16 live inputs safely skip kHot remap (no RunStage heap alloc).
+  std::vector<LambScalar::Inst> wide_code;
+  for (uint32_t s = 0; s < 17U; ++s) {
+    wide_code.push_back({kInput, s});
+  }
+  uint32_t sum_id = 0;
+  for (uint32_t s = 1; s < 17U; ++s) {
+    const uint32_t next_id = static_cast<uint32_t>(wide_code.size());
+    wide_code.push_back({kBinary, sum_id, s, BO::kAdd, VT::kInt64});
+    sum_id = next_id;
+  }
+  const uint32_t lit_id = static_cast<uint32_t>(wide_code.size());
+  wide_code.push_back({kFrameSlot, 0});
+  const uint32_t cmp_id = static_cast<uint32_t>(wide_code.size());
+  wide_code.push_back({kBinary, sum_id, lit_id, BO::kGreaterThan, VT::kInt64});
+  const uint32_t in17_id = static_cast<uint32_t>(wide_code.size());
+  wide_code.push_back({kInput, 17U});
+  const uint32_t nn17_id = static_cast<uint32_t>(wide_code.size());
+  wide_code.push_back({kUnary, in17_id, 0, {}, VT::kInt64, UO::kIsNotNull});
+  wide_code.push_back({kBinary, cmp_id, nn17_id, BO::kAnd, VT::kInt64});
+  const LambScalar wide_nn(std::move(wide_code));
+  ASSERT_TRUE(wide_nn.Valid());
+  std::array<std::vector<int64_t>, 18> wcols;
+  std::array<LambScalar::Input, 18> win{};
+  for (size_t s = 0; s < 18U; ++s) {
+    wcols[s].assign(kN, s == 0 ? 0 : 1);
+    if (s == 0) {
+      for (size_t i = 0; i < kN; ++i) wcols[s][i] = static_cast<int64_t>(i);
+    }
+    win[s] = {wcols[s].data(), nullptr};
+  }
+  const int64_t wlit = 116;  // 16 ones + c0 > 116 => c0 > 100 (27 rows)
+  auto k_wide = JitInt64Kernels::CompileStage(kNoProgs, &wide_nn);
+  ASSERT_TRUE(k_wide);
+  ASSERT_EQ(
+      k_wide->RunStage({}, nullptr, kN, win.data(), &wlit, out_rows.data()),
+      27U);
+
+  // 7. B1: CompareSortRows falls back to CompareSortRowsTierC0 when lazy
+  //    kCmpRows compilation fails under slab exhaustion.
+  {
+    const std::array<JitSortKeySpec, 1> cmp_spec{{{.kind = K::kInt64,
+                                                   .ascending = true,
+                                                   .nullable = false,
+                                                   .null_bit_index = 0,
+                                                   .row_byte_offset = 0}}};
+    auto ck = JitInt64Kernels::CompileSortStage(cmp_spec);
+    ASSERT_TRUE(ck);
+    const int64_t a = -5;
+    const int64_t b = 10;
+    const auto* pa = reinterpret_cast<const uint8_t*>(&a);
+    const auto* pb = reinterpret_cast<const uint8_t*>(&b);
+    const jit_detail::ScopedJitSlabCapForTest cap(0);
+    EXPECT_EQ(ck->CompareSortRows(pa, pb),
+              CompareSortRowsTierC0(cmp_spec, pa, pb));
+    EXPECT_EQ(ck->CompareSortRows(pa, pb), -1);
+    EXPECT_EQ(ck->CompareSortRows(pb, pa), 1);
+    EXPECT_EQ(ck->CompareSortRows(pa, pa), 0);
+  }
 }
 
 TEST(JitTest, E15InRangeAllFourBoundsAndCaseLutSimdParity) {

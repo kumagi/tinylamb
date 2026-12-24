@@ -2966,6 +2966,12 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     bool wp_all_unchecked{false};
     uint16_t prefer_vector_width{0};
 
+    bool is_hot_iota_filter{false};
+    optional<LambScalar> hot_filter;
+    StageOptResult hot_filter_opt;
+    vector<uint32_t> hot_input_map;
+    string hot_cache_key;
+
     [[nodiscard]] size_t EstimateBytes() const noexcept {
       auto lamb_bytes = [](const LambScalar& p) noexcept -> size_t {
         return p.code.capacity() * sizeof(LambScalar::Inst) +
@@ -2976,6 +2982,10 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
       };
       size_t bytes = sizeof(StageRecipe);
       if (filter) bytes += lamb_bytes(*filter);
+      if (hot_filter) bytes += lamb_bytes(*hot_filter);
+      bytes += hot_filter_opt.facts.capacity() * sizeof(ScalarInstFacts);
+      bytes += hot_input_map.capacity() * sizeof(uint32_t);
+      bytes += hot_cache_key.capacity();
       bytes += programs.capacity() * sizeof(LambScalar);
       for (const auto& p : programs) bytes += lamb_bytes(p);
       bytes += program_ptrs.capacity() * sizeof(const LambScalar*);
@@ -3075,7 +3085,7 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
 #ifdef TINYLAMB_HAS_LLVM
   StageFn CompileVariantUnlocked(
       Variant v, shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
-      bool* permanent_error) const;
+      bool* permanent_error, bool* already_charged) const;
   StageFn EnsureVariant(Variant v, bool block_if_busy = false) noexcept;
   ReduceFn EnsureReduceFn(bool two_limb, bool block_if_busy = false) noexcept;
   bool ScheduleReduceAsync(bool two_limb) noexcept;
@@ -3259,6 +3269,7 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
   void* EnsureSortVariant(SortStageVariant v) noexcept;
 #endif
   string sort_cache_key;
+  string sort_col_cache_key;
   uint16_t sort_prefer_w{0};
   SortKeyLayout sort_layout{};
   array<JitSortKeySpec, kMaxSortStageKeys> sort_specs{};
@@ -3558,6 +3569,10 @@ bool JitInt64Kernels::WarmStageVariantForTest(uint8_t variant) const noexcept {
     v = Impl::Variant::kHot;
   }
   const auto vidx = static_cast<size_t>(v);
+  if (v == Impl::Variant::kHot && impl_->recipe &&
+      impl_->recipe->is_hot_iota_filter) {
+    return true;
+  }
   if (impl_->variant_fns[vidx].load(std::memory_order_acquire) != nullptr) {
     return true;
   }
@@ -4251,6 +4266,219 @@ void ApplyPreferVectorWidth(llvm::Module& mod, jit_detail::JitCompileTier tier,
   }
 }
 
+constexpr uint8_t kStageAbiVersion = 15;
+constexpr size_t kMaxHotRemapInputs = 16;
+
+uint32_t EffectiveNumInputs(const LambScalar& program) noexcept {
+  uint32_t max_plus_one = 0;
+  for (const auto& inst : program.code) {
+    if (inst.kind == LambScalar::Kind::kInput && inst.lhs >= max_plus_one) {
+      max_plus_one = inst.lhs + 1U;
+    }
+  }
+  return max_plus_one;
+}
+
+void AppendLambScalarKey(const LambScalar* program, bool canonicalize_inputs,
+                         string* key) {
+  const auto n = program ? static_cast<uint32_t>(program->code.size()) : 0U;
+  key->append(reinterpret_cast<const char*>(&n), sizeof(n));
+  if (!program) return;
+  const uint32_t eff_inputs =
+      canonicalize_inputs ? EffectiveNumInputs(*program) : program->num_inputs;
+  key->append(reinterpret_cast<const char*>(&eff_inputs), sizeof(eff_inputs));
+  key->append(reinterpret_cast<const char*>(&program->num_frame_slots),
+              sizeof(program->num_frame_slots));
+  key->append(reinterpret_cast<const char*>(&program->num_derived),
+              sizeof(program->num_derived));
+  const auto roots = program->outputs.size();
+  key->append(reinterpret_cast<const char*>(&roots), sizeof(roots));
+  for (auto id : program->outputs)
+    key->append(reinterpret_cast<const char*>(&id), sizeof(id));
+  const auto mask_count = program->masks.size();
+  key->append(reinterpret_cast<const char*>(&mask_count), sizeof(mask_count));
+  for (auto m : program->masks)
+    key->append(reinterpret_cast<const char*>(&m), sizeof(m));
+  const auto extra_count = program->extra_operands.size();
+  key->append(reinterpret_cast<const char*>(&extra_count), sizeof(extra_count));
+  for (auto id : program->extra_operands)
+    key->append(reinterpret_cast<const char*>(&id), sizeof(id));
+  const auto imm_count = program->imm_words.size();
+  key->append(reinterpret_cast<const char*>(&imm_count), sizeof(imm_count));
+  for (auto w : program->imm_words)
+    key->append(reinterpret_cast<const char*>(&w), sizeof(w));
+  for (const auto& inst : program->code) {
+    key->push_back(static_cast<char>(inst.kind));
+    key->push_back(static_cast<char>(inst.predicate_result));
+    if (inst.kind == LambScalar::Kind::kCallBuiltin) {
+      key->push_back(static_cast<char>(inst.arity));
+      key->append(reinterpret_cast<const char*>(&inst.builtin),
+                  sizeof(inst.builtin));
+    }
+    key->push_back(static_cast<char>(inst.unary));
+    key->push_back(static_cast<char>(inst.op));
+    key->push_back(static_cast<char>(inst.type));
+    key->append(reinterpret_cast<const char*>(&inst.lhs), sizeof(inst.lhs));
+    key->append(reinterpret_cast<const char*>(&inst.rhs), sizeof(inst.rhs));
+  }
+}
+
+bool IsTriviallyTrueHotExpr(const LambScalar& p, uint32_t root_id) noexcept {
+  std::array<uint32_t, 64> stack{};
+  size_t sp = 0;
+  stack[sp++] = root_id;
+  while (sp > 0) {
+    const uint32_t id = stack[--sp];
+    if (id >= p.code.size()) return false;
+    const auto& inst = p.code[id];
+    if (inst.kind == LambScalar::Kind::kUnary && inst.unary == UO::kIsNotNull &&
+        inst.lhs < p.code.size() &&
+        p.code[inst.lhs].kind == LambScalar::Kind::kInput) {
+      continue;
+    }
+    if (inst.kind == LambScalar::Kind::kUnary && inst.unary == UO::kIsTrue &&
+        inst.lhs < p.code.size()) {
+      if (sp >= stack.size()) return false;
+      stack[sp++] = inst.lhs;
+      continue;
+    }
+    if (inst.kind == LambScalar::Kind::kBinary && inst.op == BO::kAnd) {
+      if (sp + 2U > stack.size()) return false;
+      stack[sp++] = inst.lhs;
+      stack[sp++] = inst.rhs;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+bool IsTriviallyTrueHotFilter(const LambScalar& filter) noexcept {
+  if (filter.code.empty() || filter.outputs.size() > 1U) return false;
+  const uint32_t root = filter.outputs.empty()
+                            ? static_cast<uint32_t>(filter.code.size() - 1U)
+                            : filter.outputs[0];
+  return IsTriviallyTrueHotExpr(filter, root);
+}
+
+bool StripHotIsNotNullFilter(const LambScalar& src, LambScalar* out,
+                             vector<uint32_t>* input_map) {
+  if (src.code.empty() || src.outputs.size() > 1U || !src.masks.empty() ||
+      !src.extra_operands.empty()) {
+    return false;
+  }
+  const uint32_t root = src.outputs.empty()
+                            ? static_cast<uint32_t>(src.code.size() - 1U)
+                            : src.outputs[0];
+  vector<uint32_t> kept;
+  bool dropped_any = false;
+  vector<uint32_t> work{root};
+  while (!work.empty()) {
+    const uint32_t id = work.back();
+    work.pop_back();
+    const auto& inst = src.code[id];
+    if (inst.kind == LambScalar::Kind::kBinary && inst.op == BO::kAnd) {
+      work.push_back(inst.rhs);
+      work.push_back(inst.lhs);
+      continue;
+    }
+    if (IsTriviallyTrueHotExpr(src, id)) {
+      dropped_any = true;
+      continue;
+    }
+    kept.push_back(id);
+  }
+  if (!dropped_any || kept.empty()) return false;
+
+  vector<uint8_t> live(src.code.size(), 0);
+  vector<uint32_t> stack = kept;
+  vector<uint64_t> used_derived;
+  while (!stack.empty()) {
+    const uint32_t id = stack.back();
+    stack.pop_back();
+    if (id >= src.code.size() || live[id] != 0) continue;
+    live[id] = 1;
+    const auto& inst = src.code[id];
+    if (inst.kind == LambScalar::Kind::kCallBuiltin && inst.arity > 2) {
+      return false;
+    }
+    src.ForEachDerivedUse(id, [&](LambScalar::DerivedKind dk, uint32_t slot) {
+      used_derived.push_back(LambScalar::DerivedUseKey(dk, slot));
+    });
+    src.ForEachOperand(id, [&](uint32_t op_id, LambScalar::Mask) {
+      if (op_id < src.code.size() && live[op_id] == 0) stack.push_back(op_id);
+    });
+  }
+  if (!used_derived.empty()) {
+    std::sort(used_derived.begin(), used_derived.end());
+    used_derived.erase(std::unique(used_derived.begin(), used_derived.end()),
+                       used_derived.end());
+    for (size_t i = 0; i < src.code.size(); ++i) {
+      const auto& inst = src.code[i];
+      if (inst.kind != LambScalar::Kind::kDerivedFrame) continue;
+      const uint64_t dk =
+          LambScalar::DerivedUseKey(inst.GetDerivedKind(), inst.rhs);
+      if (std::binary_search(used_derived.begin(), used_derived.end(), dk)) {
+        live[i] = 1;
+      }
+    }
+  }
+  vector<uint32_t> used_slots;
+  for (size_t i = 0; i < src.code.size(); ++i) {
+    if (live[i] != 0 && src.code[i].kind == LambScalar::Kind::kInput) {
+      used_slots.push_back(src.code[i].lhs);
+    }
+  }
+  std::sort(used_slots.begin(), used_slots.end());
+  used_slots.erase(std::unique(used_slots.begin(), used_slots.end()),
+                   used_slots.end());
+  if (used_slots.size() > kMaxHotRemapInputs) return false;
+
+  LambScalar stripped;
+  stripped.num_inputs = static_cast<uint32_t>(used_slots.size());
+  stripped.num_frame_slots = src.num_frame_slots;
+  stripped.num_derived = src.num_derived;
+  stripped.imm_words = src.imm_words;
+
+  vector<uint32_t> id_map(src.code.size(), UINT32_MAX);
+  for (size_t i = 0; i < src.code.size(); ++i) {
+    if (live[i] == 0) continue;
+    LambScalar::Inst inst = src.code[i];
+    if (inst.kind == LambScalar::Kind::kInput) {
+      const auto it =
+          std::lower_bound(used_slots.begin(), used_slots.end(), inst.lhs);
+      inst.lhs = static_cast<uint32_t>(it - used_slots.begin());
+    } else if (inst.kind != LambScalar::Kind::kFrameSlot &&
+               inst.kind != LambScalar::Kind::kImm &&
+               inst.kind != LambScalar::Kind::kDerivedFrame &&
+               inst.kind != LambScalar::Kind::kNull &&
+               inst.kind != LambScalar::Kind::kEmptyIn) {
+      inst.lhs = id_map[inst.lhs];
+      if (inst.kind == LambScalar::Kind::kBinary ||
+          inst.kind == LambScalar::Kind::kNullIf ||
+          inst.kind == LambScalar::Kind::kCoalesce ||
+          inst.kind == LambScalar::Kind::kIfError ||
+          (inst.kind == LambScalar::Kind::kCallBuiltin && inst.arity == 2)) {
+        inst.rhs = id_map[inst.rhs];
+      }
+    }
+    id_map[i] = static_cast<uint32_t>(stripped.code.size());
+    stripped.code.push_back(inst);
+  }
+  uint32_t acc = id_map[kept[0]];
+  for (size_t k = 1; k < kept.size(); ++k) {
+    const uint32_t rhs = id_map[kept[k]];
+    const uint32_t next_id = static_cast<uint32_t>(stripped.code.size());
+    stripped.code.push_back(
+        {LambScalar::Kind::kBinary, acc, rhs, BO::kAnd, ValueType::kInt64});
+    acc = next_id;
+  }
+  if (!stripped.Valid()) return false;
+  *out = std::move(stripped);
+  *input_map = std::move(used_slots);
+  return true;
+}
+
 void AnalyzeStageFrames(const LambScalar* filter,
                         span<const LambScalar* const> programs, bool packed,
                         span<const uint8_t> input_columns,
@@ -4835,7 +5063,6 @@ OptK JitInt64Kernels::Impl::Compile(
       return std::nullopt;
     }
   }
-  constexpr uint8_t kStageAbiVersion = 15;
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
@@ -4872,46 +5099,9 @@ OptK JitInt64Kernels::Impl::Compile(
   // Length-prefix the optional filter, input_columns map, and each projection
   // in order. The full key determines the output count but excludes bindings.
   auto append = [&](const LambScalar* program) {
-    const auto n = program ? static_cast<uint32_t>(program->code.size()) : 0U;
-    key.append(reinterpret_cast<const char*>(&n), sizeof(n));
-    if (!program) return;
-    key.append(reinterpret_cast<const char*>(&program->num_inputs),
-               sizeof(program->num_inputs));
-    key.append(reinterpret_cast<const char*>(&program->num_frame_slots),
-               sizeof(program->num_frame_slots));
-    key.append(reinterpret_cast<const char*>(&program->num_derived),
-               sizeof(program->num_derived));
-    const auto roots = program->outputs.size();
-    key.append(reinterpret_cast<const char*>(&roots), sizeof(roots));
-    for (auto id : program->outputs)
-      key.append(reinterpret_cast<const char*>(&id), sizeof(id));
-    const auto mask_count = program->masks.size();
-    key.append(reinterpret_cast<const char*>(&mask_count), sizeof(mask_count));
-    for (auto m : program->masks)
-      key.append(reinterpret_cast<const char*>(&m), sizeof(m));
-    const auto extra_count = program->extra_operands.size();
-    key.append(reinterpret_cast<const char*>(&extra_count),
-               sizeof(extra_count));
-    for (auto id : program->extra_operands)
-      key.append(reinterpret_cast<const char*>(&id), sizeof(id));
-    const auto imm_count = program->imm_words.size();
-    key.append(reinterpret_cast<const char*>(&imm_count), sizeof(imm_count));
-    for (auto w : program->imm_words)
-      key.append(reinterpret_cast<const char*>(&w), sizeof(w));
-    for (const auto& inst : program->code) {
-      key.push_back(static_cast<char>(inst.kind));
-      key.push_back(static_cast<char>(inst.predicate_result));
-      if (inst.kind == LambScalar::Kind::kCallBuiltin) {
-        key.push_back(static_cast<char>(inst.arity));
-        key.append(reinterpret_cast<const char*>(&inst.builtin),
-                   sizeof(inst.builtin));
-      }
-      key.push_back(static_cast<char>(inst.unary));
-      key.push_back(static_cast<char>(inst.op));
-      key.push_back(static_cast<char>(inst.type));
-      key.append(reinterpret_cast<const char*>(&inst.lhs), sizeof(inst.lhs));
-      key.append(reinterpret_cast<const char*>(&inst.rhs), sizeof(inst.rhs));
-    }
+    const bool canon_inputs =
+        program != nullptr && layouts.empty() && program->outputs.size() < 2U;
+    AppendLambScalarKey(program, canon_inputs, &key);
   };
   const size_t program_count = programs.size();
   key.append(reinterpret_cast<const char*>(&program_count),
@@ -5274,6 +5464,38 @@ OptK JitInt64Kernels::Impl::Compile(
             AnalyzeStageFrames(filter, programs, /*packed=*/false, {}, columns,
                                effective_guards, emit_wp_unchecked,
                                &rec->filter_opt, &rec->proj_opts);
+          }
+          if (rec->filter && rec->programs.empty() &&
+              rec->links.aliases.empty() && impl->same_frame_aliases.empty() &&
+              !has_packed_decimal) {
+            if (IsTriviallyTrueHotFilter(*rec->filter)) {
+              rec->is_hot_iota_filter = true;
+            } else if (guard_tag == 0 && !emit_wp_unchecked) {
+              LambScalar stripped;
+              vector<uint32_t> remap;
+              const LambScalar* hot_src = &*rec->filter;
+              if (StripHotIsNotNullFilter(*rec->filter, &stripped, &remap)) {
+                rec->hot_filter = std::move(stripped);
+                rec->hot_input_map = std::move(remap);
+                hot_src = &*rec->hot_filter;
+                if (use_opt_facts) {
+                  rec->hot_filter_opt = AnalyzeLambScalar(
+                      *rec->hot_filter, {.root_true_only = true});
+                }
+              }
+              rec->hot_cache_key.push_back('H');
+              rec->hot_cache_key.push_back(static_cast<char>(kStageAbiVersion));
+              rec->hot_cache_key.push_back(static_cast<char>(tier));
+              rec->hot_cache_key.push_back(
+                  static_cast<char>(jit_detail::IsJitOptDisabled()));
+              rec->hot_cache_key.push_back(static_cast<char>(simd_width));
+              rec->hot_cache_key.push_back(
+                  static_cast<char>(PreferWidthCacheTag(prefer_w)));
+              rec->hot_cache_key.push_back(
+                  static_cast<char>(stage_ir->CanSinkErrors()));
+              AppendLambScalarKey(hot_src, /*canonicalize_inputs=*/true,
+                                  &rec->hot_cache_key);
+            }
           }
           auto collect_frame_meta = [&](uint32_t frame, const LambScalar& p) {
             for (const auto& inst : p.code) {
@@ -5682,6 +5904,18 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
       if (bad) return run_c0(0ULL, 0ULL);
     }
   }
+  if (v == Impl::Variant::kHot && rec.is_hot_iota_filter && !any_null_ptr &&
+      logical_rows != nullptr) {
+    for (uint64_t i = 0; i < count; ++i) {
+      logical_rows[i] = static_cast<uint32_t>(i);
+    }
+    return count;
+  }
+  const bool use_hot_remap =
+      v == Impl::Variant::kHot && !rec.hot_input_map.empty();
+  if (use_hot_remap && any_null_ptr) {
+    return run_c0(0ULL, 0ULL);
+  }
   const bool simd_dense = impl_->simd_width >= 2U && v != Impl::Variant::kGen;
   if (simd_dense && (count < 64ULL || any_null_ptr)) {
     return run_c0(0ULL, 0ULL);
@@ -5701,7 +5935,18 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   }
   const uint64_t exec_rows = simd_dense ? (count & ~uint64_t{63}) : count;
   impl_->variant_jits[vidx]->RecordExecution(exec_rows);
-  const uint64_t ret = fn(outputs.data(), selection, count, filter_inputs,
+  const LambScalar::Input* call_filter_inputs = filter_inputs;
+  std::array<LambScalar::Input, kMaxHotRemapInputs> stack_hot_in{};
+  if (use_hot_remap) {
+    if (rec.hot_input_map.size() > stack_hot_in.size()) {
+      return run_c0(0ULL, 0ULL);
+    }
+    for (size_t i = 0; i < rec.hot_input_map.size(); ++i) {
+      stack_hot_in[i] = filter_inputs[rec.hot_input_map[i]];
+    }
+    call_filter_inputs = stack_hot_in.data();
+  }
+  const uint64_t ret = fn(outputs.data(), selection, count, call_filter_inputs,
                           filter_literals, logical_rows, arena);
   if (simd_dense && ret == UINT64_MAX - 1ULL) {
     return run_c0(0ULL, 0ULL);
@@ -17052,12 +17297,19 @@ size_t ParseJitRowThresholdEnv(const char* name, size_t fallback) noexcept {
 
 #ifdef TINYLAMB_HAS_LLVM
 namespace {
+using CompiledModPtr = shared_ptr<const jit_detail::CompiledModuleHandle>;
+using HotStageCache = jit_detail::SingleflightJitCache<string, CompiledModPtr>;
+// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+HotStageCache& hot_stage_cache = *new HotStageCache(256, size_t{8} << 20);
 using GroupAggCache = jit_detail::SingleflightJitCache<string, KernelImplPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 GroupAggCache& group_agg_cache = *new GroupAggCache(128, size_t{8} << 20);
 using SortStageCache = jit_detail::SingleflightJitCache<string, KernelImplPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 SortStageCache& sort_stage_cache = *new SortStageCache(128, size_t{8} << 20);
+using SortColCache = jit_detail::SingleflightJitCache<string, CompiledModPtr>;
+// NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+SortColCache& sort_col_cache = *new SortColCache(128, size_t{8} << 20);
 
 extern "C" TINYLAMB_JIT_HELPER_CC uint64_t
 TinylambExactAddBits(ExactF64Sum* dst, uint64_t bits, uint64_t valid) noexcept {
@@ -18439,8 +18691,9 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
 
 JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
     Variant v, shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
-    bool* permanent_error) const {
+    bool* permanent_error, bool* already_charged) const {
   *permanent_error = false;
+  if (already_charged != nullptr) *already_charged = false;
   if (!recipe) {
     *permanent_error = true;
     return nullptr;
@@ -18456,19 +18709,37 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
     sym = "tinylamb_scalar_stage_gen";
   }
   const unsigned v_simd_w = v == Variant::kGen ? 0U : simd_width;
-  const LambScalar* flt = r.filter ? &*r.filter : nullptr;
+  const bool use_hot_cache = v == Variant::kHot && !r.hot_cache_key.empty();
+  const LambScalar* flt = use_hot_cache && r.hot_filter
+                              ? &*r.hot_filter
+                              : (r.filter ? &*r.filter : nullptr);
   const StageOptResult* flt_opt =
-      (r.use_opt_facts && r.filter) ? &r.filter_opt : nullptr;
+      (r.use_opt_facts && r.filter)
+          ? (use_hot_cache && r.hot_filter ? &r.hot_filter_opt : &r.filter_opt)
+          : nullptr;
   const span<const StageOptResult> p_opts =
       r.use_opt_facts ? span<const StageOptResult>{r.proj_opts}
                       : span<const StageOptResult>{};
-  IrUnit unit(sym);
-  CodegenBuilder(unit).EmitStage(r.program_ptrs, flt, {}, {}, r.links,
-                                 r.decimal_spans, r.stage_ir, v_simd_w,
-                                 r.use_opt_facts, nullptr, {}, sv, nullptr,
-                                 r.wp_all_unchecked, flt_opt, p_opts);
-  ApplyPreferVectorWidth(*unit.mod, tier, r.prefer_vector_width);
-  auto handle = unit.Compile(sym, tier);
+  auto compile_mod = [&]() -> CompiledModPtr {
+    IrUnit unit(sym);
+    CodegenBuilder(unit).EmitStage(r.program_ptrs, flt, {}, {}, r.links,
+                                   r.decimal_spans, r.stage_ir, v_simd_w,
+                                   r.use_opt_facts, nullptr, {}, sv, nullptr,
+                                   r.wp_all_unchecked, flt_opt, p_opts);
+    ApplyPreferVectorWidth(*unit.mod, tier, r.prefer_vector_width);
+    return unit.Compile(sym, tier);
+  };
+  CompiledModPtr handle;
+  if (use_hot_cache) {
+    bool hot_hit = false;
+    handle = hot_stage_cache.GetOrCompile(
+        r.hot_cache_key, compile_mod,
+        [](const CompiledModPtr& h) { return h ? h->ChargedBytes() : 0; },
+        &hot_hit);
+    if (already_charged != nullptr) *already_charged = true;
+  } else {
+    handle = compile_mod();
+  }
   if (!handle) return nullptr;
   StageFn fn = handle->Lookup<StageFn>(sym);
   if (!fn) {
@@ -18536,14 +18807,15 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::EnsureVariant(
     InitializeLlvm();
     shared_ptr<const jit_detail::CompiledModuleHandle> handle;
     bool permanent_error = false;
-    fn = CompileVariantUnlocked(v, &handle, &permanent_error);
+    bool already_charged = false;
+    fn = CompileVariantUnlocked(v, &handle, &permanent_error, &already_charged);
     if (!fn || !handle) {
       variant_failed_epoch[vidx].store(
           permanent_error ? UINT64_MAX : epoch_before,
           std::memory_order_release);
       return nullptr;
     }
-    charged_bytes = handle->ChargedBytes();
+    charged_bytes = already_charged ? 0 : handle->ChargedBytes();
     variant_jits[vidx] = std::move(handle);
     variant_fns[vidx].store(fn, std::memory_order_release);
     variant_failed_epoch[vidx].store(0, std::memory_order_release);
@@ -19248,6 +19520,22 @@ optional<JitInt64Kernels> JitInt64Kernels::LookupSortStage(
 }
 #else
 namespace {
+
+string BuildSortColumnCacheKey(span<const JitSortKeySpec> keys,
+                               jit_detail::JitCompileTier tier,
+                               uint16_t prefer_w) {
+  string key = "SC;t=" + Str(tier) +
+               ";no=" + (jit_detail::IsJitOptDisabled() ? '1' : '0') +
+               ";pw=" + static_cast<char>('0' + PreferWidthCacheTag(prefer_w)) +
+               ";";
+  key.reserve(keys.size() * 12U + 20U);
+  for (const auto& k : keys) {
+    key.append(Str(k.kind) + ":" + (k.ascending ? '1' : '0') +
+               (k.nulls_first ? '1' : '0') + (k.nullable ? '1' : '0') + ":" +
+               std::to_string(k.str_prefix_len) + ';');
+  }
+  return key;
+}
 
 string BuildSortCacheKey(span<const JitSortKeySpec> keys,
                          jit_detail::JitCompileTier tier, uint16_t prefer_w) {
@@ -20832,19 +21120,47 @@ void* JitInt64Kernels::Impl::EnsureSortVariant(SortStageVariant v) noexcept {
   }
   void* fn = nullptr;
   size_t charged_bytes = 0;
+  const bool is_col_variant =
+      v == SortStageVariant::kNormCols || v == SortStageVariant::kFenceCols;
   try {
     InitializeLlvm();
     const auto t0 = Clock::now();
-    IrUnit u("tinylamb_sort_stage");
-    CodegenBuilder cb(u);
-    const span<const JitSortKeySpec> keys(sort_specs.data(),
-                                          sort_layout.key_count);
-    if (!cb.EmitSortStage(keys, sort_layout, static_cast<int>(v))) {
-      sort_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
-      return nullptr;
+    auto compile_sort = [&]() -> CompiledModPtr {
+      IrUnit u("tinylamb_sort_stage");
+      CodegenBuilder cb(u);
+      array<JitSortKeySpec, kMaxSortStageKeys> col_keys{};
+      const JitSortKeySpec* key_ptr = sort_specs.data();
+      if (is_col_variant) {
+        for (size_t k = 0; k < sort_layout.key_count; ++k) {
+          col_keys[k] = sort_specs[k];
+          col_keys[k].null_bit_index = 0;
+          col_keys[k].row_byte_offset = 0;
+        }
+        key_ptr = col_keys.data();
+      }
+      const span<const JitSortKeySpec> keys(key_ptr, sort_layout.key_count);
+      if (!cb.EmitSortStage(keys, sort_layout, static_cast<int>(v))) {
+        return nullptr;
+      }
+      ApplyPreferVectorWidth(*u.mod, tier, sort_prefer_w);
+      return u.Compile("tinylamb_sort_stage", tier);
+    };
+    CompiledModPtr handle;
+    if (is_col_variant && !sort_col_cache_key.empty()) {
+      string col_key;
+      col_key.reserve(sort_col_cache_key.size() + 1U);
+      col_key.push_back(static_cast<char>('0' + vidx));
+      col_key.append(sort_col_cache_key);
+      bool col_hit = false;
+      handle = sort_col_cache.GetOrCompile(
+          col_key, compile_sort,
+          [](const CompiledModPtr& h) { return h ? h->ChargedBytes() : 0; },
+          &col_hit);
+      charged_bytes = 0;
+    } else {
+      handle = compile_sort();
+      charged_bytes = handle ? handle->ChargedBytes() : 0;
     }
-    ApplyPreferVectorWidth(*u.mod, tier, sort_prefer_w);
-    auto handle = u.Compile("tinylamb_sort_stage", tier);
     if (!handle) {
       sort_failed_epoch[vidx].store(epoch_before, std::memory_order_release);
       return nullptr;
@@ -20867,7 +21183,6 @@ void* JitInt64Kernels::Impl::EnsureSortVariant(SortStageVariant v) noexcept {
       sort_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
       return nullptr;
     }
-    charged_bytes = handle->ChargedBytes();
     sort_jits[vidx] = std::move(handle);
     sort_fns[vidx].store(fn, std::memory_order_release);
     sort_failed_epoch[vidx].store(0, std::memory_order_release);
@@ -20934,6 +21249,7 @@ optional<JitInt64Kernels> JitInt64Kernels::CompileSortStage(
         }
         auto out = std::make_shared<Impl>();
         out->sort_cache_key = key;
+        out->sort_col_cache_key = BuildSortColumnCacheKey(keys, tier, prefer_w);
         out->sort_prefer_w = prefer_w;
         out->sort_layout = layout;
         std::copy(keys.begin(), keys.end(), out->sort_specs.begin());
