@@ -175,22 +175,17 @@ void ForEachShard(Shards& shards, Fn&& fn, size_t begin = 0, size_t count = 0) {
   }
 }
 
-thread_local std::vector<std::pair<const std::shared_mutex*, uint32_t>>
+thread_local std::vector<std::pair<const TransactionManager::IndexGate*,
+                                   std::shared_ptr<std::atomic<uint32_t>>>>
     tls_read_gates;
-uint32_t* FindTlsGate(const std::shared_mutex* m) {
+std::shared_ptr<std::atomic<uint32_t>> FindTlsGate(
+    const TransactionManager::IndexGate* g) noexcept {
   for (auto& e : tls_read_gates) {
-    if (e.first == m) {
-      return &e.second;
+    if (e.first == g) {
+      return e.second;
     }
   }
   return nullptr;
-}
-void DecTlsGate(const std::shared_mutex* m) noexcept {
-  if (m != nullptr) {
-    if (uint32_t* c = FindTlsGate(m); c != nullptr && *c > 0) {
-      --(*c);
-    }
-  }
 }
 
 template <size_t N, typename ShardsArray>
@@ -2181,8 +2176,7 @@ TransactionManager::IndexKeyChangesSinceSnapshot(
     const Transaction& txn, page_id_t root, const IndexReadGuard& guard) const {
   const size_t shard = IndexMutationShardIndex(root);
   const auto& h = index_key_history_[shard];
-  if (!guard.HoldsLock() ||
-      guard.tracked_mutex_ != &index_gates_[shard].value ||
+  if (!guard.HoldsLock() || guard.tracked_gate_ != &index_gates_[shard].value ||
       !index_key_tracking_complete_.load(kAcq) || !h.precise ||
       txn.SnapshotTimestamp() < h.forgotten_through_ts ||
       index_mutation_shards_[shard].pending.load(kAcq) != h.pending.size()) {
@@ -2211,7 +2205,7 @@ void TransactionManager::ResolveIndexMutations(Transaction& txn,
                                                std::optional<uint64_t> ts) {
   for (page_id_t root : txn.mutated_index_roots_) {
     const size_t shard = IndexMutationShardIndex(root);
-    SharedULock lk(index_gates_[shard].value);
+    IndexWriteGuard lk(index_gates_[shard].value);
     auto& h = index_key_history_[shard];
     if (h.precise) {
       try {
@@ -2267,70 +2261,80 @@ bool TransactionManager::IndexKeysMayBeStale(const Transaction& txn,
          txn.SnapshotTimestamp() < s.max_ts.load(kAcq);
 }
 
-TransactionManager::IndexReadGuard::IndexReadGuard(std::shared_mutex& mutex)
-    : tracked_mutex_(&mutex) {
-  if (uint32_t* cnt = FindTlsGate(&mutex); cnt != nullptr && *cnt > 0) {
-    ++(*cnt);
-    borrowed_ = true;
-    return;
+TransactionManager::IndexReadGuard::IndexReadGuard(IndexGate& gate)
+    : tracked_gate_(&gate) {
+  std::shared_ptr<std::atomic<uint32_t>> slot = FindTlsGate(&gate);
+  if (slot != nullptr) {
+    uint32_t cur = slot->load(kAcq);
+    while (cur > 0) {
+      if (slot->compare_exchange_weak(cur, cur + 1, kAcqRel, kAcq)) {
+        owner_count_ = std::move(slot);
+        borrowed_ = true;
+        return;
+      }
+    }
   }
-  const bool higher = std::ranges::any_of(tls_read_gates, [&](const auto& e) {
-    return e.second > 0 && std::less<>()(&mutex, e.first);
+  std::erase_if(tls_read_gates, [&](const auto& e) {
+    return e.first != &gate && e.second->load(kAcq) == 0;
   });
-  lock_ = higher ? SharedSLock(mutex, std::try_to_lock) : SharedSLock(mutex);
-  if (!lock_.owns_lock()) {
-    tracked_mutex_ = nullptr;
+  const bool higher = std::ranges::any_of(tls_read_gates, [&](const auto& e) {
+    return e.second->load(kAcq) > 0 && std::less<>()(&gate, e.first);
+  });
+  lock_owned_ = higher ? gate.TryLockShared() : (gate.LockShared(), true);
+  if (!lock_owned_) {
+    tracked_gate_ = nullptr;
     return;
   }
-  if (uint32_t* cnt = FindTlsGate(&mutex)) {
-    *cnt = 1;
-  } else {
-    tls_read_gates.emplace_back(&mutex, 1U);
+  if (slot != nullptr) {
+    slot->store(1U, kRel);
+    owner_count_ = std::move(slot);
+    return;
+  }
+  try {
+    auto created = std::make_shared<std::atomic<uint32_t>>(1U);
+    tls_read_gates.emplace_back(&gate, created);
+    owner_count_ = std::move(created);
+  } catch (const std::bad_alloc&) {
+    owner_count_.reset();
   }
 }
 
 TransactionManager::IndexReadGuard&
 TransactionManager::IndexReadGuard::operator=(IndexReadGuard&& o) noexcept {
   if (this != &o) {
-    auto* const old_m = tracked_mutex_;
-    const bool keep = o.borrowed_ && lock_.owns_lock() &&
-                      o.tracked_mutex_ == old_m && old_m != nullptr;
-    DecTlsGate(old_m);
-    if (keep) {
-      borrowed_ = o.borrowed_ = false;
-      tracked_mutex_ = old_m;
-      o.tracked_mutex_ = nullptr;
-    } else {
-      if (lock_.owns_lock()) {
-        lock_.unlock();
-      }
-      lock_ = std::move(o.lock_);
-      tracked_mutex_ = std::exchange(o.tracked_mutex_, nullptr);
-      borrowed_ = std::exchange(o.borrowed_, false);
+    const bool should_unlock = owner_count_ != nullptr
+                                   ? (owner_count_->fetch_sub(1, kAcqRel) == 1U)
+                                   : lock_owned_;
+    if (tracked_gate_ != nullptr && should_unlock) {
+      tracked_gate_->UnlockShared();
     }
+    tracked_gate_ = std::exchange(o.tracked_gate_, nullptr);
+    owner_count_ = std::move(o.owner_count_);
+    lock_owned_ = std::exchange(o.lock_owned_, false);
+    borrowed_ = std::exchange(o.borrowed_, false);
   }
   return *this;
 }
 
 TransactionManager::IndexReadGuard::~IndexReadGuard() {
-  DecTlsGate(tracked_mutex_);
+  const bool has_owner = tracked_gate_ != nullptr;
+  const bool should_unlock = owner_count_ != nullptr
+                                 ? (owner_count_->fetch_sub(1, kAcqRel) == 1U)
+                                 : lock_owned_;
+  if (has_owner && should_unlock) {
+    tracked_gate_->UnlockShared();
+  }
 }
 
 bool TransactionManager::IndexReadGuard::IsSoleOwner() const noexcept {
-  if (!lock_.owns_lock()) {
-    return false;
-  }
-  if (tracked_mutex_ == nullptr) {
-    return true;
-  }
-  const uint32_t* cnt = FindTlsGate(tracked_mutex_);
-  return cnt == nullptr || *cnt <= 1;
+  return HoldsLock() && tracked_gate_ != nullptr && owner_count_ != nullptr &&
+         owner_count_->load(kAcq) <= 1;
 }
 
-std::unique_lock<std::shared_mutex> TransactionManager::AcquireIndexWriteGuard(
+TransactionManager::IndexWriteGuard TransactionManager::AcquireIndexWriteGuard(
     page_id_t root) const {
   const auto t0 = Clock::now();
-  SharedULock lk(index_gates_[IndexMutationShardIndex(root)].value);
+  IndexWriteGuard lk(index_gates_[IndexMutationShardIndex(root)].value);
   if (const uint64_t ns = ElapsedNs(t0); ns > 1'000'000) {
     index_gate_contended_acquires_.fetch_add(1, kRlx);
     index_gate_wait_ns_.fetch_add(ns, kRlx);
@@ -2341,7 +2345,7 @@ std::unique_lock<std::shared_mutex> TransactionManager::AcquireIndexWriteGuard(
   return lk;
 }
 
-std::vector<std::unique_lock<std::shared_mutex>>
+std::vector<TransactionManager::IndexWriteGuard>
 TransactionManager::AcquireIndexWriteGuards(
     const std::vector<page_id_t>& roots) const {
   std::vector<size_t> shards;
@@ -2350,7 +2354,7 @@ TransactionManager::AcquireIndexWriteGuards(
     shards.push_back(IndexMutationShardIndex(r));
   }
   SortUnique(shards);
-  std::vector<SharedULock> locks;
+  std::vector<IndexWriteGuard> locks;
   locks.reserve(shards.size());
   for (size_t s : shards) {
     locks.emplace_back(index_gates_[s].value);

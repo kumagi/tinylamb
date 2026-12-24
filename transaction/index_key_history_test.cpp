@@ -1,9 +1,12 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/random_string.hpp"
@@ -315,6 +318,47 @@ TEST_F(IndexKeyHistoryTest, PointRangesAvoidRedundantLookahead) {
   // No arbitrary +N margin: the planned path must do strictly fewer cache
   // touches than the eager lookahead path (both already verified equal above).
   EXPECT_LT(planned_reads, eager_reads);
+}
+
+TEST(IndexReadGuardTest,
+     DestroyingOriginalWhileBorrowedCrossThreadKeepsGateLocked) {
+  TransactionManager tm(nullptr, nullptr, nullptr);
+  constexpr page_id_t kRoot = 42;
+  auto g1 = tm.AcquireIndexReadGuard(kRoot);
+  ASSERT_TRUE(g1.HoldsLock());
+  ASSERT_TRUE(g1.IsSoleOwner());
+
+  auto g2 = tm.AcquireIndexReadGuard(kRoot);
+  ASSERT_TRUE(g2.HoldsLock());
+  EXPECT_FALSE(g1.IsSoleOwner());
+  EXPECT_FALSE(g2.IsSoleOwner());
+
+  std::thread owner_dropper([&] {
+    TransactionManager::IndexReadGuard moved = std::move(g1);
+    moved = TransactionManager::IndexReadGuard{};
+  });
+  owner_dropper.join();
+
+  EXPECT_TRUE(g2.HoldsLock());
+  EXPECT_TRUE(g2.IsSoleOwner());
+
+  std::atomic<bool> writer_entered{false};
+  std::atomic<bool> writer_acquired{false};
+  std::thread writer([&] {
+    writer_entered.store(true, std::memory_order_release);
+    auto wg = tm.AcquireIndexWriteGuard(kRoot);
+    EXPECT_TRUE(wg.owns_lock());
+    writer_acquired.store(true, std::memory_order_release);
+  });
+  while (!writer_entered.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  EXPECT_FALSE(writer_acquired.load(std::memory_order_acquire));
+
+  g2 = TransactionManager::IndexReadGuard{};
+  writer.join();
+  EXPECT_TRUE(writer_acquired.load(std::memory_order_acquire));
 }
 
 }  // namespace

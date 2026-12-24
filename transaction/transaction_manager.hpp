@@ -282,32 +282,115 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   [[nodiscard]] bool IndexKeysMayBeStale(const Transaction& txn,
                                          page_id_t index_root) const;
 
+  class IndexGate {
+   public:
+    void LockShared() noexcept {
+      std::unique_lock<std::mutex> lk(mu_);
+      cv_.wait(lk, [&] { return !writer_ && waiting_writers_ == 0; });
+      ++readers_;
+    }
+    [[nodiscard]] bool TryLockShared() noexcept {
+      std::scoped_lock lk(mu_);
+      if (writer_ || waiting_writers_ > 0) {
+        return false;
+      }
+      ++readers_;
+      return true;
+    }
+    void UnlockShared() noexcept {
+      std::unique_lock<std::mutex> lk(mu_);
+      const bool notify = (--readers_ == 0 && waiting_writers_ > 0);
+      lk.unlock();
+      if (notify) {
+        cv_.notify_all();
+      }
+    }
+    void LockExclusive() noexcept {
+      std::unique_lock<std::mutex> lk(mu_);
+      ++waiting_writers_;
+      cv_.wait(lk, [&] { return !writer_ && readers_ == 0; });
+      --waiting_writers_;
+      writer_ = true;
+    }
+    void UnlockExclusive() noexcept {
+      std::unique_lock<std::mutex> lk(mu_);
+      writer_ = false;
+      lk.unlock();
+      cv_.notify_all();
+    }
+
+   private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    uint32_t readers_{0};
+    uint32_t waiting_writers_{0};
+    bool writer_{false};
+  };
+
+  class IndexWriteGuard {
+   public:
+    IndexWriteGuard() = default;
+    explicit IndexWriteGuard(IndexGate& gate) noexcept
+        : gate_(&gate), owned_(true) {
+      gate_->LockExclusive();
+    }
+    IndexWriteGuard(IndexWriteGuard&& o) noexcept
+        : gate_(std::exchange(o.gate_, nullptr)),
+          owned_(std::exchange(o.owned_, false)) {}
+    IndexWriteGuard& operator=(IndexWriteGuard&& o) noexcept {
+      if (this != &o) {
+        unlock();
+        gate_ = std::exchange(o.gate_, nullptr);
+        owned_ = std::exchange(o.owned_, false);
+      }
+      return *this;
+    }
+    IndexWriteGuard(const IndexWriteGuard&) = delete;
+    IndexWriteGuard& operator=(const IndexWriteGuard&) = delete;
+    ~IndexWriteGuard() { unlock(); }
+    [[nodiscard]] bool owns_lock() const noexcept { return owned_; }
+    void unlock() noexcept {
+      if (owned_) {
+        owned_ = false;
+        gate_->UnlockExclusive();
+      }
+    }
+
+   private:
+    IndexGate* gate_{nullptr};
+    bool owned_{false};
+  };
+
   class IndexReadGuard {
    public:
     IndexReadGuard() = default;
-    explicit IndexReadGuard(std::shared_mutex& mutex);
+    explicit IndexReadGuard(IndexGate& gate);
     static IndexReadGuard Borrowed() noexcept {
       IndexReadGuard g;
       g.borrowed_ = true;
       return g;
     }
     IndexReadGuard(IndexReadGuard&& o) noexcept
-        : lock_(std::move(o.lock_)),
-          tracked_mutex_(std::exchange(o.tracked_mutex_, nullptr)),
+        : tracked_gate_(std::exchange(o.tracked_gate_, nullptr)),
+          owner_count_(std::move(o.owner_count_)),
+          lock_owned_(std::exchange(o.lock_owned_, false)),
           borrowed_(std::exchange(o.borrowed_, false)) {}
     IndexReadGuard& operator=(IndexReadGuard&& o) noexcept;
     IndexReadGuard(const IndexReadGuard&) = delete;
     IndexReadGuard& operator=(const IndexReadGuard&) = delete;
     ~IndexReadGuard();
     [[nodiscard]] bool HoldsLock() const noexcept {
-      return lock_.owns_lock() || borrowed_;
+      return lock_owned_ || borrowed_;
     }
     [[nodiscard]] bool IsSoleOwner() const noexcept;
 
    private:
     friend class TransactionManager;
-    std::shared_lock<std::shared_mutex> lock_;
-    std::shared_mutex* tracked_mutex_{nullptr};
+    IndexGate* tracked_gate_{nullptr};
+    // Shared with acquiring thread's tls_read_gates slot so cross-thread
+    // release decrements the acquiring thread's count without dangling or UB.
+    std::shared_ptr<std::atomic<uint32_t>> owner_count_;
+    bool lock_owned_{false};
     bool borrowed_{false};
   };
   [[nodiscard]] std::optional<std::vector<std::string>>
@@ -328,10 +411,10 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
     return IndexReadGuard(
         index_gates_[IndexMutationShardIndex(index_root)].value);
   }
-  [[nodiscard]] std::unique_lock<std::shared_mutex> AcquireIndexWriteGuard(
+  [[nodiscard]] IndexWriteGuard AcquireIndexWriteGuard(
       page_id_t index_root) const;
-  [[nodiscard]] std::vector<std::unique_lock<std::shared_mutex>>
-  AcquireIndexWriteGuards(const std::vector<page_id_t>& index_roots) const;
+  [[nodiscard]] std::vector<IndexWriteGuard> AcquireIndexWriteGuards(
+      const std::vector<page_id_t>& index_roots) const;
 
   StatusOr<lsn_t> AddLog(const LogRecord& lr);
   lsn_t CommittedLSN() const;
@@ -527,7 +610,7 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
   std::array<IndexMutationShardState, kIndexMutationShardCount>
       index_mutation_shards_{};
   alignas(64) std::atomic<uint64_t> pending_index_mutation_count_{0};
-  mutable std::array<CacheLineSlot<std::shared_mutex>, kIndexMutationShardCount>
+  mutable std::array<CacheLineSlot<IndexGate>, kIndexMutationShardCount>
       index_gates_{};
   struct PendingIndexKeys {
     txn_id_t owner;

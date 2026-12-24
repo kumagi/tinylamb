@@ -254,14 +254,14 @@ class Transaction final {
     return tm_ == nullptr ? TransactionManager::IndexReadGuard{}
                           : tm_->AcquireIndexReadGuard(index_root);
   }
-  [[nodiscard]] std::unique_lock<std::shared_mutex> AcquireIndexWriteGuard(
+  [[nodiscard]] TransactionManager::IndexWriteGuard AcquireIndexWriteGuard(
       page_id_t index_root) const {
-    return tm_ == nullptr ? std::unique_lock<std::shared_mutex>{}
+    return tm_ == nullptr ? TransactionManager::IndexWriteGuard{}
                           : tm_->AcquireIndexWriteGuard(index_root);
   }
-  [[nodiscard]] std::vector<std::unique_lock<std::shared_mutex>>
+  [[nodiscard]] std::vector<TransactionManager::IndexWriteGuard>
   AcquireIndexWriteGuards(const std::vector<page_id_t>& index_roots) const {
-    return tm_ == nullptr ? std::vector<std::unique_lock<std::shared_mutex>>{}
+    return tm_ == nullptr ? std::vector<TransactionManager::IndexWriteGuard>{}
                           : tm_->AcquireIndexWriteGuards(index_roots);
   }
   [[nodiscard]] bool HasPageVersionChains(page_id_t page_id) const {
