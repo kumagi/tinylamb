@@ -13,8 +13,10 @@
 #include <vector>
 
 #include "common/constants.hpp"
+#include "executor/detail/scan_filter.hpp"
 #include "executor/executor_base.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/rewrite.hpp"
 #include "index/index.hpp"
 #include "index/index_scan_iterator.hpp"
 #include "table/table.hpp"
@@ -83,6 +85,7 @@ LookupJoin::LookupJoin(Transaction& txn, Executor left,
       second_range_operation_(second_range_operation),
       kind_(kind),
       residual_(std::move(residual)),
+      residual_conjuncts_(SplitConjuncts(residual_)),
       residual_schema_(std::move(residual_schema)) {
   const bool kind_supported =
       kind_ == JoinKind::kInner || kind_ == JoinKind::kLeftOuter ||
@@ -322,12 +325,24 @@ bool LookupJoin::NextRow(Row* dst) {
     }
     bool matched = Matches(hold_left_key_, right_row);
     if (matched && residual_) {
-      auto eval =
-          residual_->TryEvaluate(hold_left_ + right_row, residual_schema_);
-      if (!eval.HasValue()) {
-        return FailWith(eval.GetStatus());
+      const Row combined = hold_left_ + right_row;
+      if (kind_ == JoinKind::kInner) {
+        const StatusOr<bool> pass =
+            relational_detail::EvaluateConjunctsTolerant(
+                residual_conjuncts_, [&](const Expression& conjunct) {
+                  return conjunct->TryEvaluate(combined, residual_schema_);
+                });
+        if (!pass.HasValue()) {
+          return FailWith(pass.GetStatus());
+        }
+        matched = pass.Value();
+      } else {
+        auto eval = residual_->TryEvaluate(combined, residual_schema_);
+        if (!eval.HasValue()) {
+          return FailWith(eval.GetStatus());
+        }
+        matched = !eval.Value().IsNull() && eval.Value().Truthy();
       }
-      matched = !eval.Value().IsNull() && eval.Value().Truthy();
     }
     if (matched) {
       left_matched_ = true;

@@ -3198,4 +3198,56 @@ TEST(InsertReturningTest, ReturningRowCountReportsEagerTotalOnEarlyStop) {
   db->DeleteAll();
 }
 
+TEST(ExecutorExtraTest, LookupJoinInnerResidualUsesTolerantEvaluation) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("lj_tol_" + RandomString()));
+  const Schema l_sc(
+      "l", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+  const Schema r_sc(
+      "r", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  TransactionContext w = db->BeginContext();
+  ASSERT_TRUE(db->CreateTable(w, l_sc).HasValue());
+  ASSIGN_OR_ASSERT_FAIL(Table, rtbl, db->CreateTable(w, r_sc));
+  ASSERT_TRUE(rtbl.Insert(w.txn_, Row({Value(int64_t{1}), Value(int64_t{10})}))
+                  .HasValue());
+  ASSERT_SUCCESS(db->CreateIndex(
+      w, "r", IndexSchema("r_k", {0}, {}, IndexMode::kNonUnique)));
+  ASSERT_SUCCESS(w.PreCommit());
+
+  TransactionContext ro = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, r_shared,
+                              ro.GetTable("r"));
+  const Schema res_sc = l_sc + r_sc;
+  const Expression div_gt0 = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                          BinaryOperation::kDivide,
+                          ColumnValueExp(ColumnName("l", "x"))),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{0})));
+  const Expression residual = BinaryExpressionExp(
+      div_gt0, BinaryOperation::kAnd, ConstantValueExp(Value(false)));
+
+  auto left_inner = std::make_shared<ValuesExecutor>(
+      std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{0})})});
+  LookupJoin inner_join(ro.txn_, std::move(left_inner), {0}, *r_shared,
+                        r_shared->GetIndex(0), {0}, std::nullopt,
+                        BinaryOperation::kLessThan, std::nullopt, std::nullopt,
+                        {}, JoinKind::kInner, residual, res_sc);
+  DataChunk inner_out;
+  EXPECT_EQ(inner_join.NextBatch(&inner_out), 0U);
+  EXPECT_EQ(inner_join.GetStatus(), Status::kSuccess);
+
+  auto left_outer = std::make_shared<ValuesExecutor>(
+      std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{0})})});
+  LookupJoin outer_join(ro.txn_, std::move(left_outer), {0}, *r_shared,
+                        r_shared->GetIndex(0), {0}, std::nullopt,
+                        BinaryOperation::kLessThan, std::nullopt, std::nullopt,
+                        {}, JoinKind::kLeftOuter, residual, res_sc);
+  DataChunk outer_out;
+  EXPECT_EQ(outer_join.NextBatch(&outer_out), 0U);
+  EXPECT_NE(outer_join.GetStatus(), Status::kSuccess);
+
+  ASSERT_SUCCESS(ro.Abort());
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb

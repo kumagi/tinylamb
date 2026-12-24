@@ -77,6 +77,7 @@ class LookupJoin : public ExecutorBase {
   bool at_most_one_{false};
   JoinKind kind_{JoinKind::kInner};
   Expression residual_;
+  std::vector<Expression> residual_conjuncts_;
   Schema residual_schema_;
   bool left_matched_{false};
   bool pending_unmatched_{false};
