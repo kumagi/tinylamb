@@ -83,6 +83,13 @@ class ExternalSorter {
     bool force_spill{false};
     // Set false when caller already holds an ActiveConsumerGuard.
     bool register_consumer_guard{true};
+    // Optional shared atomic counter enforcing memory_budget_bytes across
+    // concurrent ExternalSorter instances (and sibling tuple buffers) even
+    // when grant is unlimited or larger than memory_budget_bytes.
+    std::shared_ptr<std::atomic<size_t>> shared_op_bytes;
+    // Optional refill overrides (0 = default heuristic).
+    size_t grant_refill_bytes{0};
+    size_t shared_op_refill_bytes{0};
   };
 
   explicit ExternalSorter(Options options);
@@ -197,11 +204,27 @@ class ExternalSorter {
   void FlushPeakMemoryMetric() noexcept;
   void DropRunSegments() noexcept;
 
+  struct SharedOpBudgetCache {
+    std::shared_ptr<std::atomic<size_t>> shared;
+    size_t refill_bytes{0};
+    size_t cached_bytes{0};
+    size_t held_bytes{0};
+
+    [[nodiscard]] bool Active(size_t budget) const noexcept {
+      return shared != nullptr && budget > 0;
+    }
+    [[nodiscard]] bool Reserve(size_t bytes, size_t budget) noexcept;
+    void Release(size_t bytes) noexcept;
+    void FlushUnusedCache() noexcept;
+    void ReleaseAll() noexcept;
+  };
+
   Options options_;
   SpillStore::LifetimeTokenHandle spill_store_alive_;
   std::vector<SortKeyOrder> key_orders_;
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
+  SharedOpBudgetCache op_budget_cache_;
 
   std::vector<Row> run_rows_;
   std::vector<uint32_t> in_mem_order_;

@@ -487,14 +487,90 @@ ExternalSorter::ExternalSorter(Options options)
   if (options_.register_consumer_guard) {
     consumer_guard_.emplace(options_.grant);
   }
+  const size_t default_refill =
+      options_.memory_budget_bytes > 0
+          ? std::min<size_t>(
+                QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
+                std::max<size_t>(65536, options_.memory_budget_bytes / 4))
+          : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
+  const size_t grant_refill = options_.grant_refill_bytes > 0
+                                  ? options_.grant_refill_bytes
+                                  : default_refill;
   if (options_.grant != nullptr) {
-    const size_t refill =
-        options_.memory_budget_bytes > 0
-            ? std::min<size_t>(
-                  QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes,
-                  std::max<size_t>(65536, options_.memory_budget_bytes / 4))
-            : QueryMemoryGrant::LocalBatchCache::kDefaultRefillBytes;
-    grant_cache_.emplace(options_.grant, refill);
+    grant_cache_.emplace(options_.grant, grant_refill);
+  }
+  op_budget_cache_.shared = options_.shared_op_bytes;
+  op_budget_cache_.refill_bytes = options_.shared_op_refill_bytes > 0
+                                      ? options_.shared_op_refill_bytes
+                                      : grant_refill;
+}
+
+bool ExternalSorter::SharedOpBudgetCache::Reserve(size_t bytes,
+                                                  size_t budget) noexcept {
+  if (!Active(budget) || bytes == 0) {
+    return true;
+  }
+  if (cached_bytes >= bytes) {
+    cached_bytes -= bytes;
+    held_bytes += bytes;
+    return true;
+  }
+  const size_t deficit = bytes - cached_bytes;
+  const size_t chunk = std::max(deficit, refill_bytes);
+  auto try_add = [&](size_t add) noexcept {
+    size_t cur = shared->load(std::memory_order_relaxed);
+    while (true) {
+      if (add > budget || cur > budget - add) {
+        return false;
+      }
+      if (shared->compare_exchange_weak(cur, cur + add,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_relaxed)) {
+        return true;
+      }
+    }
+  };
+  if (try_add(chunk)) {
+    cached_bytes = chunk - deficit;
+    held_bytes += bytes;
+    return true;
+  }
+  if (chunk != deficit && try_add(deficit)) {
+    cached_bytes = 0;
+    held_bytes += bytes;
+    return true;
+  }
+  return false;
+}
+
+void ExternalSorter::SharedOpBudgetCache::Release(size_t bytes) noexcept {
+  if (shared == nullptr || bytes == 0) {
+    return;
+  }
+  const size_t take = std::min(bytes, held_bytes);
+  held_bytes -= take;
+  if (take > 0) {
+    shared->fetch_sub(take, std::memory_order_relaxed);
+  }
+}
+
+void ExternalSorter::SharedOpBudgetCache::FlushUnusedCache() noexcept {
+  if (shared == nullptr || cached_bytes == 0) {
+    return;
+  }
+  shared->fetch_sub(cached_bytes, std::memory_order_relaxed);
+  cached_bytes = 0;
+}
+
+void ExternalSorter::SharedOpBudgetCache::ReleaseAll() noexcept {
+  if (shared == nullptr) {
+    return;
+  }
+  const size_t total = held_bytes + cached_bytes;
+  held_bytes = 0;
+  cached_bytes = 0;
+  if (total > 0) {
+    shared->fetch_sub(total, std::memory_order_relaxed);
   }
 }
 
@@ -1988,6 +2064,7 @@ void ExternalSorter::Reset() noexcept {
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();
   }
+  op_budget_cache_.ReleaseAll();
 }
 
 Status ExternalSorter::WriteSortedRun(std::vector<Row>* rows,
@@ -2052,6 +2129,7 @@ Status ExternalSorter::WriteSortedRun(std::vector<Row>* rows,
 
 Status ExternalSorter::FlushCurrentRun() {
   if (run_rows_.empty()) {
+    op_budget_cache_.FlushUnusedCache();
     return Status::kSuccess;
   }
   FlushPeakMemoryMetric();
@@ -2074,6 +2152,7 @@ Status ExternalSorter::FlushCurrentRun() {
   if (grant_cache_.has_value()) {
     grant_cache_->ReleaseAll();
   }
+  op_budget_cache_.ReleaseAll();
   spilled_ = true;
   return Status::kSuccess;
 }
@@ -2083,14 +2162,18 @@ Status ExternalSorter::ForceSpillCurrentRun() {
     if (grant_cache_.has_value()) {
       grant_cache_->FlushUnusedCache();
     }
+    op_budget_cache_.FlushUnusedCache();
     return Status::kSuccess;
   }
   if (!run_rows_.empty()) {
     RETURN_IF_FAIL(FlushCurrentRun());
+  } else {
+    op_budget_cache_.FlushUnusedCache();
   }
   if (grant_cache_.has_value()) {
     grant_cache_->FlushUnusedCache();
   }
+  op_budget_cache_.FlushUnusedCache();
   return Status::kSuccess;
 }
 
@@ -2160,14 +2243,26 @@ Status ExternalSorter::AddRow(Row&& row) {
                                     ? run_bytes_ - evicted_bytes + row_bytes
                                     : row_bytes;
       bool can_replace = (budget == 0 || next_bytes <= budget);
-      if (can_replace && grant_cache_.has_value() &&
-          row_bytes > evicted_bytes) {
-        if (!grant_cache_->Reserve(row_bytes - evicted_bytes)) {
+      bool op_delta_reserved = false;
+      if (can_replace && row_bytes > evicted_bytes) {
+        const size_t delta = row_bytes - evicted_bytes;
+        if (!op_budget_cache_.Reserve(delta, budget)) {
           can_replace = false;
+        } else {
+          op_delta_reserved = op_budget_cache_.Active(budget);
+          if (grant_cache_.has_value() && !grant_cache_->Reserve(delta)) {
+            if (op_delta_reserved) {
+              op_budget_cache_.Release(delta);
+            }
+            can_replace = false;
+          }
         }
-      } else if (can_replace && grant_cache_.has_value() &&
-                 evicted_bytes > row_bytes) {
-        grant_cache_->Release(evicted_bytes - row_bytes);
+      } else if (can_replace && evicted_bytes > row_bytes) {
+        const size_t refund = evicted_bytes - row_bytes;
+        op_budget_cache_.Release(refund);
+        if (grant_cache_.has_value()) {
+          grant_cache_->Release(refund);
+        }
       }
       if (can_replace) {
         std::pop_heap(run_rows_.begin(), run_rows_.end(), less_fn);
@@ -2183,21 +2278,38 @@ Status ExternalSorter::AddRow(Row&& row) {
     }
   }
 
+  bool row_op_reserved = false;
   bool row_grant_reserved = false;
   const bool need_flush =
       (always_spill && !run_rows_.empty() && run_bytes_ >= 16384) ||
-      (budget > 0 && run_bytes_ + row_bytes > budget) ||
+      (budget > 0 && (row_bytes > budget || run_bytes_ > budget - row_bytes)) ||
+      (op_budget_cache_.Active(budget) &&
+       !(row_op_reserved = op_budget_cache_.Reserve(row_bytes, budget))) ||
       (grant_cache_.has_value() &&
        !(row_grant_reserved = grant_cache_->Reserve(row_bytes)));
 
   if (need_flush) {
+    if (row_op_reserved) {
+      op_budget_cache_.Release(row_bytes);
+      row_op_reserved = false;
+    }
     RETURN_IF_FAIL(FlushCurrentRun());
     const bool row_exceeds_budget = budget > 0 && row_bytes > budget;
-    if (!row_exceeds_budget && grant_cache_.has_value()) {
+    if (!row_exceeds_budget && op_budget_cache_.Active(budget)) {
+      row_op_reserved = op_budget_cache_.Reserve(row_bytes, budget);
+    }
+    if (!row_exceeds_budget &&
+        (!op_budget_cache_.Active(budget) || row_op_reserved) &&
+        grant_cache_.has_value()) {
       row_grant_reserved = grant_cache_->Reserve(row_bytes);
     }
     if (row_exceeds_budget ||
+        (op_budget_cache_.Active(budget) && !row_op_reserved) ||
         (grant_cache_.has_value() && !row_grant_reserved)) {
+      if (row_op_reserved) {
+        op_budget_cache_.Release(row_bytes);
+        row_op_reserved = false;
+      }
       if (options_.spill_store == nullptr) {
         return StatusError(
             StatusCode::kMemoryLimitExceeded,
@@ -2239,6 +2351,9 @@ Status ExternalSorter::AddRow(Row&& row) {
       [&]() noexcept {
         if (row_grant_reserved) {
           grant_cache_->Release(row_bytes);
+        }
+        if (row_op_reserved) {
+          op_budget_cache_.Release(row_bytes);
         }
       },
       "ExternalSorter row buffer out of memory",
@@ -2533,6 +2648,8 @@ Status ExternalSorter::Finish() {
 
   if (!run_rows_.empty()) {
     RETURN_IF_FAIL(FlushCurrentRun());
+  } else {
+    op_budget_cache_.FlushUnusedCache();
   }
 
   size_t merge_fan_in = 16, reader_buf = 16384, writer_buf = 16384;
@@ -2618,6 +2735,7 @@ StatusOr<bool> ExternalSorter::NextRow(Row* row_out) {
       if (grant_cache_.has_value()) {
         grant_cache_->ReleaseAll();
       }
+      op_budget_cache_.ReleaseAll();
     }
     return true;
   }

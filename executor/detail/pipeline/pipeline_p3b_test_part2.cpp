@@ -21766,5 +21766,236 @@ TEST(PipelineP3bTest, IEJoinMultiBlockUnderTightGrantMatchesOracle) {
   EXPECT_EQ(got_rows, expected);
 }
 
+TEST(PipelineP3bTest, SortAndDistinctShareOpBudgetAcrossSkewedWorkers) {
+  constexpr size_t kOpBudget = size_t{256} << 10;
+  constexpr size_t kDop = 8;
+  const Schema schema("SkewBudget", {Column("k", ValueType::kInt64),
+                                     Column("v", ValueType::kInt64)});
+  std::vector<Row> sort_rows;
+  // ~3000 rows exceeds the old 32 KiB (256 KiB / 8) per-worker slice while
+  // keeping tuple bytes + TryFinalizeTupleSort scratch under the 256 KiB op
+  // budget.
+  sort_rows.reserve(3000);
+  for (int64_t i = 0; i < 3000; ++i) {
+    sort_rows.emplace_back(std::vector<Value>{Value(3000 - i), Value(i)});
+  }
+  {
+    const TestKnobsGuard knobs(kOpBudget);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, kDop);
+    OocSortSink sink({OocSortSink::KeySpec{.expression = nullptr,
+                                           .ascending = true,
+                                           .nulls_first = std::nullopt,
+                                           .collation = Collation::kNone,
+                                           .column_slot = 0}},
+                     schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, kDop));
+    RowVectorSource src(sort_rows);
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got, src.NextTile(&ctx, arena, &tile, 1024));
+      if (!got) {
+        break;
+      }
+      ASSERT_SUCCESS(sink.ConsumeTile(&ctx, /*worker_id=*/0, tile));
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out,
+                          sink.Finalize(&ctx));
+    EXPECT_FALSE(sink.Spilled());
+    EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+    size_t got_rows = 0;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got, out->NextTile(&ctx, arena, &tile, 1024));
+      if (!got) {
+        break;
+      }
+      got_rows += tile.Size();
+    }
+    EXPECT_EQ(got_rows, sort_rows.size());
+  }
+
+  // 2-worker OocSortSink Top-N (ExternalSorter path) must enforce the shared
+  // op budget across workers even on an unlimited grant.
+  {
+    const TestKnobsGuard sort_knobs(size_t{128} << 10);
+    std::vector<Row> w0_sort;
+    std::vector<Row> w1_sort;
+    w0_sort.reserve(900);
+    w1_sort.reserve(900);
+    for (int64_t i = 0; i < 900; ++i) {
+      w0_sort.emplace_back(std::vector<Value>{Value(900 - i), Value(i)});
+      w1_sort.emplace_back(std::vector<Value>{Value(1800 - i), Value(i)});
+    }
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 4);
+    OocSortSink sink({OocSortSink::KeySpec{.expression = nullptr,
+                                           .ascending = true,
+                                           .nulls_first = std::nullopt,
+                                           .collation = Collation::kNone,
+                                           .column_slot = 0}},
+                     schema, /*limit=*/2000);
+    ASSERT_SUCCESS(sink.Init(&ctx, 4));
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    auto feed = [&](size_t worker_id, const std::vector<Row>& rows) {
+      RowVectorSource src(rows);
+      while (true) {
+        arena.Reset();
+        ASSIGN_OR_ASSERT_FAIL(bool, got,
+                              src.NextTile(&ctx, arena, &tile, 1024));
+        if (!got) {
+          break;
+        }
+        ASSERT_SUCCESS(sink.ConsumeTile(&ctx, worker_id, tile));
+      }
+    };
+    feed(0, w0_sort);
+    feed(1, w1_sort);
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out,
+                          sink.Finalize(&ctx));
+    EXPECT_TRUE(sink.Spilled());
+    EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+    size_t got_rows = 0;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got, out->NextTile(&ctx, arena, &tile, 1024));
+      if (!got) {
+        break;
+      }
+      got_rows += tile.Size();
+    }
+    EXPECT_EQ(got_rows, w0_sort.size() + w1_sort.size());
+  }
+
+  // Destroying OocSortSink after Finalize() must remain safe while an
+  // in-memory ExternalSorter inside SortedOutputSource still holds shared op
+  // budget bytes.
+  {
+    const TestKnobsGuard knobs(kOpBudget);
+    std::vector<Row> rows;
+    rows.reserve(64);
+    for (int64_t i = 0; i < 64; ++i) {
+      rows.emplace_back(std::vector<Value>{Value(64 - i), Value(i)});
+    }
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 2);
+    auto sink = std::make_unique<OocSortSink>(
+        std::vector<OocSortSink::KeySpec>{
+            OocSortSink::KeySpec{.expression = nullptr,
+                                 .ascending = true,
+                                 .nulls_first = std::nullopt,
+                                 .collation = Collation::kNone,
+                                 .column_slot = 0}},
+        schema, /*limit=*/16);
+    ASSERT_SUCCESS(sink->Init(&ctx, 2));
+    RowVectorSource src(rows);
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    ASSERT_TRUE(src.NextTile(&ctx, arena, &tile, 1024).Value());
+    ASSERT_SUCCESS(sink->ConsumeTile(&ctx, /*worker_id=*/0, tile));
+    ASSERT_SUCCESS(sink->Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out,
+                          sink->Finalize(&ctx));
+    EXPECT_FALSE(sink->Spilled());
+    sink.reset();
+    size_t got_rows = 0;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got, out->NextTile(&ctx, arena, &tile, 1024));
+      if (!got) {
+        break;
+      }
+      got_rows += tile.Size();
+    }
+    EXPECT_EQ(got_rows, 16U);
+  }
+
+  std::vector<Row> distinct_rows;
+  distinct_rows.reserve(1000);
+  for (int64_t i = 0; i < 1000; ++i) {
+    distinct_rows.emplace_back(std::vector<Value>{Value(i), Value(i * 3)});
+  }
+  {
+    const TestKnobsGuard knobs(kOpBudget);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, kDop);
+    OocDistinctSink sink(schema, {0, 1});
+    ASSERT_SUCCESS(sink.Init(&ctx, kDop));
+    RowVectorSource src(distinct_rows);
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got, src.NextTile(&ctx, arena, &tile, 1024));
+      if (!got) {
+        break;
+      }
+      ASSERT_SUCCESS(sink.ConsumeTile(&ctx, /*worker_id=*/0, tile));
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out,
+                          sink.Finalize(&ctx));
+    EXPECT_EQ(ctx.spill_store.Stats().bytes_written, 0U);
+    size_t got_rows = 0;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got, out->NextTile(&ctx, arena, &tile, 1024));
+      if (!got) {
+        break;
+      }
+      got_rows += tile.Size();
+    }
+    EXPECT_EQ(got_rows, distinct_rows.size());
+  }
+
+  std::vector<Row> worker0_rows;
+  std::vector<Row> worker1_rows;
+  // ~2000 rows per worker fits individually under 256 KiB but exceeds it
+  // combined even with the tighter 8 KiB op-budget refill chunk.
+  worker0_rows.reserve(2000);
+  worker1_rows.reserve(2000);
+  for (int64_t i = 0; i < 2000; ++i) {
+    worker0_rows.emplace_back(std::vector<Value>{Value(i), Value(i)});
+    worker1_rows.emplace_back(std::vector<Value>{Value(2000 + i), Value(i)});
+  }
+  {
+    const TestKnobsGuard knobs(kOpBudget);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, kDop);
+    OocDistinctSink sink(schema, {0, 1});
+    ASSERT_SUCCESS(sink.Init(&ctx, kDop));
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    auto feed = [&](size_t worker_id, const std::vector<Row>& rows) {
+      RowVectorSource src(rows);
+      while (true) {
+        arena.Reset();
+        ASSIGN_OR_ASSERT_FAIL(bool, got,
+                              src.NextTile(&ctx, arena, &tile, 1024));
+        if (!got) {
+          break;
+        }
+        ASSERT_SUCCESS(sink.ConsumeTile(&ctx, worker_id, tile));
+      }
+    };
+    feed(0, worker0_rows);
+    feed(1, worker1_rows);
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out,
+                          sink.Finalize(&ctx));
+    EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
+    size_t got_rows = 0;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got, out->NextTile(&ctx, arena, &tile, 1024));
+      if (!got) {
+        break;
+      }
+      got_rows += tile.Size();
+    }
+    EXPECT_EQ(got_rows, worker0_rows.size() + worker1_rows.size());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
