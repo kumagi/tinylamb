@@ -167,9 +167,11 @@ PartitionLeafSet::PartitionLeafSet(PartitionLeafSet&& other) noexcept
     : leaves(std::move(other.leaves)),
       store_(other.store_),
       store_alive_(std::move(other.store_alive_)),
-      grant_cache_(std::move(other.grant_cache_)) {
+      grant_cache_(std::move(other.grant_cache_)),
+      adopted_caches_(std::move(other.adopted_caches_)) {
   other.store_ = nullptr;
   other.grant_cache_.reset();
+  other.adopted_caches_.clear();
 }
 
 PartitionLeafSet& PartitionLeafSet::operator=(
@@ -180,10 +182,67 @@ PartitionLeafSet& PartitionLeafSet::operator=(
     store_ = other.store_;
     store_alive_ = std::move(other.store_alive_);
     grant_cache_ = std::move(other.grant_cache_);
+    adopted_caches_ = std::move(other.adopted_caches_);
     other.store_ = nullptr;
     other.grant_cache_.reset();
+    other.adopted_caches_.clear();
   }
   return *this;
+}
+
+StatusOr<int32_t> PartitionLeafSet::AdoptGrantCache(
+    QueryMemoryGrant::LocalBatchCache&& cache) {
+  cache.FlushUnusedCache();
+  const auto idx = static_cast<int32_t>(adopted_caches_.size());
+  RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+    adopted_caches_.push_back(std::move(cache));
+    return Status::kSuccess;
+  }));
+  return idx;
+}
+
+Status PartitionLeafSet::AdoptFrom(PartitionLeafSet&& other) {
+  if (this == &other) {
+    return Status::kSuccess;
+  }
+  const size_t add_caches =
+      (other.grant_cache_.has_value() ? size_t{1} : size_t{0}) +
+      other.adopted_caches_.size();
+  // Reserve both vectors before moving any element out of `other` so OOM
+  // leaves both sets intact (strong guarantee).
+  RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+    if (add_caches > 0) {
+      ReserveGeometric(adopted_caches_, add_caches);
+    }
+    ReserveGeometric(leaves, other.leaves.size());
+    return Status::kSuccess;
+  }));
+  if (store_ == nullptr && other.store_ != nullptr) {
+    store_ = other.store_;
+    store_alive_ = std::move(other.store_alive_);
+  }
+  int32_t base_idx = -1;
+  if (other.grant_cache_.has_value()) {
+    other.grant_cache_->FlushUnusedCache();
+    base_idx = static_cast<int32_t>(adopted_caches_.size());
+    adopted_caches_.push_back(std::move(*other.grant_cache_));
+    other.grant_cache_.reset();
+  }
+  const auto adopted_offset = static_cast<int32_t>(adopted_caches_.size());
+  for (auto& c : other.adopted_caches_) {
+    adopted_caches_.push_back(std::move(c));
+  }
+  other.adopted_caches_.clear();
+  for (PartitionLeaf& leaf : other.leaves) {
+    if (leaf.cache_index >= 0) {
+      leaf.cache_index += adopted_offset;
+    } else if (base_idx >= 0 && leaf.in_memory && !leaf.columnar) {
+      leaf.cache_index = base_idx;
+    }
+    leaves.push_back(std::move(leaf));
+  }
+  other.leaves.clear();
+  return Status::kSuccess;
 }
 
 void PartitionLeafSet::DropLeaf(size_t index) noexcept {
@@ -196,10 +255,17 @@ void PartitionLeafSet::DropLeaf(size_t index) noexcept {
   std::vector<Row>().swap(leaf.memory_rows);
   std::vector<TileView>().swap(leaf.memory_tiles);
   leaf.memory_arena.reset();
-  if (leaf.in_memory && !leaf.columnar && grant_cache_.has_value()) {
-    grant_cache_->Release(leaf.estimated_bytes);
-    grant_cache_->FlushUnusedCache();
+  if (leaf.in_memory && !leaf.columnar) {
+    if (leaf.cache_index >= 0 &&
+        static_cast<size_t>(leaf.cache_index) < adopted_caches_.size()) {
+      adopted_caches_[leaf.cache_index].Release(leaf.estimated_bytes);
+      adopted_caches_[leaf.cache_index].FlushUnusedCache();
+    } else if (grant_cache_.has_value()) {
+      grant_cache_->Release(leaf.estimated_bytes);
+      grant_cache_->FlushUnusedCache();
+    }
   }
+  leaf.cache_index = -1;
   leaf.in_memory = false;
   leaf.columnar = false;
   leaf.row_count = 0;
@@ -219,6 +285,10 @@ void PartitionLeafSet::DropAll() noexcept {
     grant_cache_->ReleaseAll();
     grant_cache_.reset();
   }
+  for (auto& c : adopted_caches_) {
+    c.ReleaseAll();
+  }
+  adopted_caches_.clear();
 }
 
 uint32_t RecursivePartitioner::ComputeFanoutBits(

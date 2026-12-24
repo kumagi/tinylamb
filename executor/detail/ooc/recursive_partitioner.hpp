@@ -34,6 +34,7 @@ struct PartitionLeaf {
   bool skew_fallback{false};
   uint32_t root_bucket{0};
   bool has_root_bucket{false};
+  int32_t cache_index{-1};
 };
 
 // RAII owner for PartitionLeaf segments from RecursivePartitioner.
@@ -52,6 +53,9 @@ class PartitionLeafSet {
 
   void DropLeaf(size_t index) noexcept;
   void DropAll() noexcept;
+  [[nodiscard]] StatusOr<int32_t> AdoptGrantCache(
+      QueryMemoryGrant::LocalBatchCache&& cache);
+  [[nodiscard]] Status AdoptFrom(PartitionLeafSet&& other);
 
   std::vector<PartitionLeaf> leaves;
 
@@ -60,6 +64,7 @@ class PartitionLeafSet {
   SpillStore* store_{nullptr};
   SpillStore::LifetimeTokenHandle store_alive_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
+  std::vector<QueryMemoryGrant::LocalBatchCache> adopted_caches_;
 };
 
 // Grace-style recursive radix hash partitioner (`ooca-v2.md` §5.2).

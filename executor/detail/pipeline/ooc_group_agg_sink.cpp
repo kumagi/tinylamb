@@ -15958,6 +15958,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               }
             }
           }
+          int32_t res_cache_idx = -1;
+          if (total_resident_bytes > 0) {
+            ASSIGN_OR_RETURN(int32_t, adopted_idx,
+                             leaves.AdoptGrantCache(std::move(resident_cache)));
+            res_cache_idx = adopted_idx;
+          }
           for (size_t b = 0; b < shared_buckets; ++b) {
             if (!resident_buckets[b].empty()) {
               PartitionLeaf lf;
@@ -15967,6 +15973,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               lf.memory_rows = std::move(resident_buckets[b]);
               lf.root_bucket = static_cast<uint32_t>(b);
               lf.has_root_bucket = true;
+              lf.cache_index = res_cache_idx;
               bucket_leaves[b].leaves.push_back(std::move(lf));
             }
             for (PartitionLeaf& lf : bucket_leaves[b].leaves) {
@@ -15974,7 +15981,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             }
             bucket_leaves[b].leaves.clear();
           }
-          resident_cache.ReleaseAll();
+          if (res_cache_idx < 0) {
+            resident_cache.ReleaseAll();
+          }
           workers_.clear();
           combined_worker_leaves_.clear();
         } else {
@@ -16171,10 +16180,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 return Status::kSuccess;
               }));
           for (size_t s = 0; s < num_shards; ++s) {
-            for (PartitionLeaf& leaf : shard_leaves[s].leaves) {
-              leaves.leaves.push_back(std::move(leaf));
-            }
-            shard_leaves[s].leaves.clear();
+            RETURN_IF_FAIL(leaves.AdoptFrom(std::move(shard_leaves[s])));
           }
         }
       }
