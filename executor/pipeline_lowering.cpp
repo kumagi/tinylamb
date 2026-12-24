@@ -4959,10 +4959,20 @@ Status LowerCtx::EmitImpl(size_t id, LoweredStream* out,
     for (size_t a = 0; a < fj.atoms.size(); ++a) {
       LoweredStream astream;
       RETURN_IF_FAIL(lower.Input(&astream, nullptr, a));
+      const bool is_leaf_scan =
+          (Dyn<const ParallelTableScanSource>(astream.source.get()) !=
+               nullptr ||
+           Dyn<const StreamingExecutorSource>(astream.source.get()) !=
+               nullptr) &&
+          !astream.source->HasRuntimeFilterDependency();
       auto sink = MakeState<OocFreeJoinAtomSink>(
           graph, state, a, "FreeJoinBuild[" + std::to_string(a) + "]");
-      PushStage(graph, "FreeJoinBuild", std::move(astream.source),
-                std::move(astream.operators), std::move(sink));
+      const size_t sid =
+          PushStage(graph, "FreeJoinBuild", std::move(astream.source),
+                    std::move(astream.operators), std::move(sink));
+      if (is_leaf_scan) {
+        graph->stages[sid].ready_after = 0;
+      }
     }
     SrcPtr fj_src = MakeState<OocFreeJoinSource>(graph, state, "FreeJoin");
     RETURN_IF_FAIL(ReturnSource(out, std::move(fj_src), ins.schema));
