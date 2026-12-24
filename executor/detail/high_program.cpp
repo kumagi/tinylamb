@@ -2607,6 +2607,18 @@ bool ProvidesPrefix(const LambOp& input, std::span<const HighOrderKey> prefix) {
   return true;
 }
 
+bool IncrementalSortPrefixProven(const LambOp& node, const LambOp& input) {
+  if (ProvidesPrefix(input, node.OrderKeys())) return true;
+  const auto* inc = std::get_if<LambIncrementalSort>(&node.attrs);
+  if (!inc || !inc->planner_prefix_proven || node.shared_cte ||
+      input.shared_cte || node.OrderKeys().empty()) {
+    return false;
+  }
+  return std::ranges::all_of(node.OrderKeys(), [&](const HighOrderKey& term) {
+    return term.column_slot && *term.column_slot < input.schema.ColumnCount();
+  });
+}
+
 bool CoversPartition(const LambOp& window, const LambOp& input);
 std::optional<LambDistinct::Slots> AdjacentKeys(const LambOp& op,
                                                 const LambOp& input);
@@ -3211,7 +3223,7 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
         (!CanForwardSingleton(code, n) || n.working_set_bytes != 0))
       return invalid("unproven singleton identity");
     if (n.op == HighOp::kIncrementalSort &&
-        !ProvidesPrefix(code[n.inputs.front().producer], n.OrderKeys()))
+        !IncrementalSortPrefixProven(n, code[n.inputs.front().producer]))
       return invalid("unproven incremental sort prefix");
     if (n.op == HighOp::kUniqueAdjacent) {
       const auto& edge = n.inputs.front();
@@ -6917,10 +6929,25 @@ void LambEditor::Changed(std::vector<uint8_t> changed) {
     auto& n = nodes_[i];
     if (fwd & Impact::kDistribution) {
       n.planned_rows = n.access_rows = 0;
-      if (auto spec = n.ReduceSpec(); spec && spec->group_domain) {
+      if (auto spec = n.ReduceSpec();
+          spec && (spec->group_domain || spec->planner_order_proven)) {
         auto local = std::make_shared<LambReduceSpec>(*spec);
         local->group_domain = 0;
+        if (local->planner_order_proven) {
+          local->planner_order_proven = false;
+          local->stream_aggregate = false;
+          n.downgrade = "StreamAgg:order_unproven";
+        }
         n.attrs = std::move(local);
+      }
+      if (auto* distinct = n.Distinct();
+          distinct && distinct->planner_order_proven) {
+        distinct->planner_order_proven = false;
+        if (n.op == HighOp::kUniqueAdjacent) n.op = HighOp::kDistinct;
+      }
+      if (auto* inc = std::get_if<LambIncrementalSort>(&n.attrs);
+          inc && inc->planner_prefix_proven) {
+        inc->planner_prefix_proven = false;
       }
     }
     if ((fwd & Impact::kOrder) && !n.inputs.empty()) n.provided_order.clear();
@@ -7262,9 +7289,23 @@ std::optional<LambDistinct::Slots> AdjacentKeys(const LambOp& op,
   const auto& schema = input.schema;
   const auto& distinct = *op.Distinct();
   const auto& keys = input.provided_order;
-  if (keys.empty() || op.shared_cte || input.shared_cte ||
+  if (op.shared_cte || input.shared_cte ||
       op.schema.ColumnCount() != schema.ColumnCount())
     return {};
+  if (distinct.planner_order_proven && distinct.KeySlots().empty() &&
+      distinct.Readers().empty() && schema.ColumnCount() > 0) {
+    bool ok = true;
+    for (size_t i = 0; i < schema.ColumnCount(); ++i) {
+      const auto& column = schema.GetColumn(i);
+      if (!lowering_admission::CanLowerSortDistinctColumn(
+              column, CollationOf(column.GetCollation()))) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return LambDistinct::Slots{};
+  }
+  if (keys.empty()) return {};
   LambDistinct::Slots slots = distinct.KeySlots();
   for (const auto& expr : distinct.Readers()) {
     auto slot = high_detail::ResolveColumnExprOffset(schema, expr);
@@ -7369,7 +7410,7 @@ void HighProgram::AnalyzeOrder() {
     // Rebinding a producer, even behind a projection, can split a run.
     // Restore the full sort before advertising order to later consumers.
     if (n.op == HighOp::kIncrementalSort &&
-        !ProvidesPrefix(input, n.OrderKeys())) {
+        !IncrementalSortPrefixProven(n, input)) {
       auto& terms = std::get<LambIncrementalSort>(n.attrs);
       for (auto& key : terms.suffix) terms.keys.push_back(std::move(key));
       n.attrs = LambOrdering{std::move(terms.keys)};
@@ -7492,19 +7533,22 @@ void HighProgram::AnalyzeOrder() {
           const Collation col_collation =
               CollationOf(n.schema.GetColumn(i).GetCollation());
           if (spec->stream_aggregate) {
-            if (input.shared_cte || i >= keys.size()) break;
-            const auto& expr = spec->groups[i].expression;
-            const auto slot =
-                high_detail::ResolveColumnExprOffset(input.schema, expr);
-            const auto& have = keys[i];
-            if (!slot || have.slot != *slot || !have.ascending ||
-                !have.nulls_first.value_or(true) ||
-                have.collation != col_collation ||
-                CollationOf(input.schema.GetColumn(*slot).GetCollation()) !=
-                    col_collation ||
-                (CollationOfExpression(expr) == Collation::kCaseInsensitive &&
-                 col_collation != Collation::kCaseInsensitive)) {
-              break;
+            if (input.shared_cte) break;
+            if (!spec->planner_order_proven) {
+              if (i >= keys.size()) break;
+              const auto& expr = spec->groups[i].expression;
+              const auto slot =
+                  high_detail::ResolveColumnExprOffset(input.schema, expr);
+              const auto& have = keys[i];
+              if (!slot || have.slot != *slot || !have.ascending ||
+                  !have.nulls_first.value_or(true) ||
+                  have.collation != col_collation ||
+                  CollationOf(input.schema.GetColumn(*slot).GetCollation()) !=
+                      col_collation ||
+                  (CollationOfExpression(expr) == Collation::kCaseInsensitive &&
+                   col_collation != Collation::kCaseInsensitive)) {
+                break;
+              }
             }
           }
           order.push_back({i, true, true, col_collation});

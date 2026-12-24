@@ -54,6 +54,7 @@
 #include "plan/aggregation_plan.hpp"
 #include "plan/distinct_plan.hpp"
 #include "plan/full_scan_plan.hpp"
+#include "plan/incremental_sort_plan.hpp"
 #include "plan/index_only_scan_plan.hpp"
 #include "plan/index_scan_plan.hpp"
 #include "plan/limit_plan.hpp"
@@ -20327,6 +20328,156 @@ TEST(HighProgramTest,
       [](const LambOp& op) { return op.label == "DisjunctiveMaskR"; });
   EXPECT_EQ(mask_l_count, 1);
   EXPECT_EQ(mask_r_count, 0);
+}
+
+TEST(HighProgramTest,
+     PlannerOrderProofBridgeLowersWithoutDowngradeAndInvalidatesOnRebind) {
+  const Schema sc(
+      "t", {Column("r", ValueType::kInt64), Column("a", ValueType::kInt64),
+            Column("b", ValueType::kInt64)});
+  const Plan unordered = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  const Plan alt_vals = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+
+  // 1. StreamAggregatePlan: planner_order_proven=true lowers without downgrade
+  //    and advertises group-key order; false still downgrades; LambEditor
+  //    ReplaceOperand invalidates planner_order_proven and downgrades cleanly.
+  {
+    AggregatePayload payload;
+    payload.group_keys = {NamedExpression("r", ColumnValueExp("t.r"))};
+    payload.aggregates = {NamedExpression(
+        "sa",
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.a")))};
+
+    const HighProgram unproven = ImportHigh(
+        std::make_shared<StreamAggregatePlan>(unordered, payload, false));
+    ASSERT_SUCCESS(unproven.GetStatus());
+    ASSERT_NE(unproven.Instructions().back().ReduceSpec(), nullptr);
+    EXPECT_FALSE(unproven.Instructions().back().ReduceSpec()->stream_aggregate);
+    EXPECT_EQ(unproven.Instructions().back().downgrade,
+              "StreamAgg:order_unproven");
+
+    const HighProgram proven = ImportHigh(
+        std::make_shared<StreamAggregatePlan>(unordered, payload, true));
+    ASSERT_SUCCESS(proven.GetStatus());
+    const LambOp& red = proven.Instructions().back();
+    ASSERT_NE(red.ReduceSpec(), nullptr);
+    EXPECT_TRUE(red.ReduceSpec()->stream_aggregate);
+    EXPECT_TRUE(red.ReduceSpec()->planner_order_proven);
+    EXPECT_TRUE(red.downgrade.empty());
+    ASSERT_EQ(red.provided_order.size(), 1U);
+    EXPECT_EQ(red.provided_order[0].slot, 0U);
+
+    // Rebinding the producer via LambEditor invalidates planner_order_proven.
+    auto tail = HighProgram::Tail(proven.Instructions().begin(),
+                                  proven.Instructions().end());
+    LambOp alt_in;
+    alt_in.op = HighOp::kValues;
+    alt_in.schema = sc;
+    alt_in.attrs = std::make_shared<const std::vector<Row>>();
+    LambEditor edit(std::move(tail));
+    ASSIGN_OR_ASSERT_FAIL(size_t, alt_id, edit.Insert(std::move(alt_in)));
+    ASSERT_SUCCESS(edit.ReplaceOperand({1, 0}, alt_id));
+    const HighProgram rebound = std::move(edit).Finish();
+    ASSERT_SUCCESS(rebound.GetStatus());
+    const LambOp& rred = rebound.Instructions()[rebound.Output().producer];
+    ASSERT_NE(rred.ReduceSpec(), nullptr);
+    EXPECT_FALSE(rred.ReduceSpec()->planner_order_proven);
+    EXPECT_FALSE(rred.ReduceSpec()->stream_aggregate);
+    EXPECT_EQ(rred.downgrade, "StreamAgg:order_unproven");
+  }
+
+  // 2. SortDistinctPlan: planner_order_proven=true promotes to kUniqueAdjacent
+  //    with empty downgrade and passes Verify; false downgrades; rebind drops
+  //    planner_order_proven and downgrades back to kDistinct.
+  {
+    const HighProgram unproven =
+        ImportHigh(std::make_shared<SortDistinctPlan>(unordered, false));
+    ASSERT_SUCCESS(unproven.GetStatus());
+    EXPECT_EQ(unproven.Instructions().back().op, HighOp::kDistinct);
+    EXPECT_EQ(unproven.Instructions().back().downgrade,
+              "SortDistinct:order_unproven");
+
+    const HighProgram proven =
+        ImportHigh(std::make_shared<SortDistinctPlan>(unordered, true));
+    ASSERT_SUCCESS(proven.GetStatus());
+    EXPECT_EQ(proven.Instructions().back().op, HighOp::kUniqueAdjacent);
+    EXPECT_TRUE(proven.Instructions().back().downgrade.empty());
+
+    auto tail = HighProgram::Tail(proven.Instructions().begin(),
+                                  proven.Instructions().end());
+    LambOp alt_in;
+    alt_in.op = HighOp::kValues;
+    alt_in.schema = sc;
+    alt_in.attrs = std::make_shared<const std::vector<Row>>();
+    LambEditor edit(std::move(tail));
+    ASSIGN_OR_ASSERT_FAIL(size_t, alt_id, edit.Insert(std::move(alt_in)));
+    ASSERT_SUCCESS(edit.ReplaceOperand({1, 0}, alt_id));
+    const HighProgram rebound = std::move(edit).Finish();
+    ASSERT_SUCCESS(rebound.GetStatus());
+    const LambOp& rdist = rebound.Instructions()[rebound.Output().producer];
+    EXPECT_EQ(rdist.op, HighOp::kDistinct);
+    EXPECT_EQ(rdist.downgrade, "SortDistinct:order_unproven");
+  }
+
+  // 3. IncrementalSortPlan: prefix_order_proven_by_planner=true stays
+  //    kIncrementalSort with empty downgrade; false demotes to kOrder; rebind
+  //    invalidates planner_prefix_proven and demotes to kOrder.
+  {
+    const std::vector<SortKey> pfx{{ColumnValueExp("t.a"), true, true}};
+    const std::vector<SortKey> sfx{{ColumnValueExp("t.b"), true, true}};
+
+    const HighProgram unproven = ImportHigh(
+        std::make_shared<IncrementalSortPlan>(unordered, pfx, sfx, false));
+    ASSERT_SUCCESS(unproven.GetStatus());
+    EXPECT_EQ(unproven.Instructions().back().op, HighOp::kOrder);
+    EXPECT_EQ(unproven.Instructions().back().downgrade,
+              "IncrementalSort:prefix_order_unproven");
+
+    const HighProgram proven = ImportHigh(
+        std::make_shared<IncrementalSortPlan>(unordered, pfx, sfx, true));
+    ASSERT_SUCCESS(proven.GetStatus());
+    EXPECT_EQ(proven.Instructions().back().op, HighOp::kIncrementalSort);
+    EXPECT_TRUE(proven.Instructions().back().downgrade.empty());
+    ASSERT_EQ(proven.Instructions().back().provided_order.size(), 2U);
+
+    auto tail = HighProgram::Tail(proven.Instructions().begin(),
+                                  proven.Instructions().end());
+    LambOp alt_in;
+    alt_in.op = HighOp::kValues;
+    alt_in.schema = sc;
+    alt_in.attrs = std::make_shared<const std::vector<Row>>();
+    LambEditor edit(std::move(tail));
+    ASSIGN_OR_ASSERT_FAIL(size_t, alt_id, edit.Insert(std::move(alt_in)));
+    ASSERT_SUCCESS(edit.ReplaceOperand({1, 0}, alt_id));
+    const HighProgram rebound = std::move(edit).Finish();
+    ASSERT_SUCCESS(rebound.GetStatus());
+    const LambOp& rinc = rebound.Instructions()[rebound.Output().producer];
+    EXPECT_EQ(rinc.op, HighOp::kOrder);
+    EXPECT_EQ(rinc.downgrade, "IncrementalSort:prefix_order_unproven");
+  }
+
+  // 4. Distribution-preserving EliminateIdentityMaps retains planner order
+  //    proofs across HighIR cleanup passes.
+  {
+    const Plan id_proj = std::make_shared<ProjectionPlan>(
+        unordered, std::vector<NamedExpression>{
+                       NamedExpression("r", ColumnValueExp("t.r")),
+                       NamedExpression("a", ColumnValueExp("t.a")),
+                       NamedExpression("b", ColumnValueExp("t.b"))});
+    AggregatePayload payload;
+    payload.group_keys = {NamedExpression("r", ColumnValueExp("t.r"))};
+    payload.aggregates = {NamedExpression(
+        "sa",
+        AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("t.a")))};
+    const HighProgram prog = ImportHigh(
+        std::make_shared<StreamAggregatePlan>(id_proj, payload, true));
+    ASSERT_SUCCESS(prog.GetStatus());
+    const LambOp& red = prog.Instructions()[prog.Output().producer];
+    ASSERT_NE(red.ReduceSpec(), nullptr);
+    EXPECT_TRUE(red.ReduceSpec()->stream_aggregate);
+    EXPECT_TRUE(red.ReduceSpec()->planner_order_proven);
+    EXPECT_TRUE(red.downgrade.empty());
+  }
 }
 }  // namespace
 }  // namespace tinylamb

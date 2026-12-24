@@ -10,8 +10,10 @@
 
 namespace tinylamb {
 
-SortDistinctPlan::SortDistinctPlan(Plan child)
-    : child_(std::move(child)), stats_(EstimateDistinctPlanStats(child_)) {}
+SortDistinctPlan::SortDistinctPlan(Plan child, bool order_proven_by_planner)
+    : child_(std::move(child)),
+      stats_(EstimateDistinctPlanStats(child_)),
+      order_proven_by_planner_(order_proven_by_planner) {}
 
 void SortDistinctPlan::Dump(std::ostream& output, int indent) const {
   output << Indent(indent > 0 ? static_cast<size_t>(indent) : size_t{0})

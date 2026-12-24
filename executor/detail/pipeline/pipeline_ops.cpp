@@ -8772,6 +8772,20 @@ void ParallelTableScanSource::DumpExplain(std::ostream& out, int indent) const {
     out << " (runtime filter: " << runtime_filters_[0].group->Describe()
         << " on column " << runtime_filters_[0].table_col << ")";
   }
+  const size_t base_peeks =
+      std::min(base_peek_compare_count_, peek_compares_.size());
+  if (base_peeks > 0) {
+    const Schema& sc = table_->GetSchema();
+    out << " peek: [";
+    for (size_t i = 0; i < base_peeks; ++i) {
+      const auto& p = peek_compares_[i];
+      out << (i > 0 ? ", " : "")
+          << (p.column < sc.ColumnCount() ? sc.GetColumn(p.column).Name().name
+                                          : "#" + std::to_string(p.column))
+          << " " << ::tinylamb::ToString(p.op) << " " << p.constant;
+    }
+    out << "]";
+  }
   out << "\n";
 }
 

@@ -7041,6 +7041,14 @@ TEST_F(ImplementationRulesTest,
                   ->PrefixKeys()
                   .size(),
               1U);
+    EXPECT_TRUE(static_cast<const IncrementalSortPlan*>(ec_inc[0].plan.get())
+                    ->PrefixOrderProvenByPlanner());
+
+    const auto direct_inc = apply_sort(sorted_a, {"a", "v"});
+    ASSERT_EQ(direct_inc.size(), 1U);
+    EXPECT_FALSE(
+        static_cast<const IncrementalSortPlan*>(direct_inc[0].plan.get())
+            ->PrefixOrderProvenByPlanner());
 
     const auto const_ord_inc = apply_sort(sorted_a, {"c", "b", "v"});
     ASSERT_EQ(const_ord_inc.size(), 1U);
@@ -7151,11 +7159,15 @@ TEST_F(ImplementationRulesTest,
   // 4. StreamAggregate: enabled via EC (`GROUP BY b`) and FD (`GROUP BY pk,
   // v`).
   {
-    const auto has_stream = [](const std::vector<PlanAlternative>& alts) {
-      return std::ranges::any_of(alts, [](const PlanAlternative& a) {
-        const auto* ap = dynamic_cast<const AggregationPlan*>(a.plan.get());
-        return ap != nullptr && ap->Strategy() == AggregationStrategy::kStream;
-      });
+    const auto find_stream = [](const std::vector<PlanAlternative>& alts)
+        -> const StreamAggregatePlan* {
+      for (const PlanAlternative& a : alts) {
+        if (const auto* sp =
+                dynamic_cast<const StreamAggregatePlan*>(a.plan.get())) {
+          return sp;
+        }
+      }
+      return nullptr;
     };
     const Expression eb = ColumnValueExp(ColumnName("t", "b"));
     LogicalExpression agg_ec{
@@ -7173,7 +7185,27 @@ TEST_F(ImplementationRulesTest,
                                              .estimated_rows = 5000.0,
                                              .group = gt}},
                                    {}, rctx);
-    EXPECT_TRUE(has_stream(ec_agg));
+    ASSERT_NE(find_stream(ec_agg), nullptr);
+    EXPECT_TRUE(find_stream(ec_agg)->OrderProvenByPlanner());
+
+    const Expression ea = ColumnValueExp(ColumnName("t", "a"));
+    LogicalExpression agg_direct{
+        .operation = LogicalOperator::kAggregation,
+        .children = {gt},
+        .target_list = {
+            NamedExpression("a", ea),
+            NamedExpression("s", AggregateExpressionExp(
+                                     AggregationType::kSum,
+                                     ColumnValueExp(ColumnName("t", "v"))))},
+        .grouping_sets = {ea}};
+    const auto direct_agg = FindRule("aggregation")
+                                .Apply(memo, gt, agg_direct,
+                                       {BestPlan{.plan = sorted_a,
+                                                 .estimated_rows = 5000.0,
+                                                 .group = gt}},
+                                       {}, rctx);
+    ASSERT_NE(find_stream(direct_agg), nullptr);
+    EXPECT_FALSE(find_stream(direct_agg)->OrderProvenByPlanner());
 
     const Expression epk = ColumnValueExp(ColumnName("t", "pk"));
     const Expression ev = ColumnValueExp(ColumnName("t", "v"));
@@ -7192,7 +7224,8 @@ TEST_F(ImplementationRulesTest,
                                              .estimated_rows = 5000.0,
                                              .group = gt}},
                                    {}, rctx);
-    EXPECT_TRUE(has_stream(fd_agg));
+    ASSERT_NE(find_stream(fd_agg), nullptr);
+    EXPECT_TRUE(find_stream(fd_agg)->OrderProvenByPlanner());
   }
 
   // 5. MergeJoin: left child sorted on `t.a` (ASC or DESC) with `t.a = t.b`
@@ -7273,6 +7306,7 @@ TEST_F(ImplementationRulesTest,
     const auto* sd =
         static_cast<const SortDistinctPlan*>(sd_alts[0].plan.get());
     EXPECT_EQ(sd->Child().get(), sorted_pk.get());
+    EXPECT_TRUE(sd->OrderProvenByPlanner());
   }
 
   // 7. SetOp: UNION ALL MergeAppend elides branch Sort via EC, and UNION

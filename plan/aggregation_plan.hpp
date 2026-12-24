@@ -154,12 +154,16 @@ class HashAggregatePlan final : public AggregationPlan {
 
 class StreamAggregatePlan final : public AggregationPlan {
  public:
-  StreamAggregatePlan(Plan child, AggregatePayload payload)
+  StreamAggregatePlan(Plan child, AggregatePayload payload,
+                      bool order_proven_by_planner = false)
       : AggregationPlan(std::move(child), std::move(payload),
-                        AggregationStrategy::kStream) {}
-  StreamAggregatePlan(Plan child, std::vector<NamedExpression> aggregates)
+                        AggregationStrategy::kStream),
+        order_proven_by_planner_(order_proven_by_planner) {}
+  StreamAggregatePlan(Plan child, std::vector<NamedExpression> aggregates,
+                      bool order_proven_by_planner = false)
       : AggregationPlan(std::move(child), std::move(aggregates),
-                        AggregationStrategy::kStream) {}
+                        AggregationStrategy::kStream),
+        order_proven_by_planner_(order_proven_by_planner) {}
 
   [[nodiscard]] std::string StrategyName() const override {
     return "StreamAggregate";
@@ -181,6 +185,12 @@ class StreamAggregatePlan final : public AggregationPlan {
   [[nodiscard]] bool RequiresOrderedInput() const {
     return !group_keys_.empty();
   }
+  [[nodiscard]] bool OrderProvenByPlanner() const noexcept {
+    return order_proven_by_planner_;
+  }
+
+ private:
+  bool order_proven_by_planner_{false};
 };
 
 }  // namespace tinylamb

@@ -454,7 +454,8 @@ struct LambReduceSpec {
   Expression having;
   std::string explain;
   size_t group_domain{};  // A sizing hint before selective filters.
-  bool ordered{}, stream_aggregate{}, case_insensitive{};
+  bool ordered{}, stream_aggregate{}, case_insensitive{},
+      planner_order_proven{};
 };
 struct LambReduction {
   std::shared_ptr<const LambReduceSpec> spec;
@@ -664,6 +665,7 @@ struct LambDistinct {
   std::variant<Slots, Expressions> keys;
   bool ordered{};
   bool from_sort_distinct{};
+  bool planner_order_proven{};
 
   [[nodiscard]] const Slots& KeySlots() const {
     static const Slots empty;
@@ -698,6 +700,7 @@ struct LambTopN {
 };
 struct LambIncrementalSort {
   std::vector<HighOrderKey> keys, suffix;
+  bool planner_prefix_proven{};
 };
 // A missing bound preserves all remaining rows. LIMIT 0 emits none.
 struct LambSlice {

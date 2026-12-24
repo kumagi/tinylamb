@@ -6181,15 +6181,25 @@ bool PlanPreservesColumnIdentity(
 bool OrderSatisfiedWithDfsa(const Memo* memo, GroupId child_gid,
                             const Plan& plan, const Exprs& exprs,
                             const Bools& asc, const OptBools& nf,
-                            const std::vector<Collation>* colls) {
+                            const std::vector<Collation>* colls,
+                            bool* proven_by_dfsa = nullptr) {
+  if (proven_by_dfsa != nullptr) {
+    *proven_by_dfsa = false;
+  }
   if (!plan) {
     return false;
   }
-  if (plan->NodeKind() == PlanKind::kEmpty || exprs.empty()) {
+  if (exprs.empty()) {
     return true;
   }
   if (SatisfiesExprsCollation(plan, exprs, colls) &&
       plan->IsOrderedBy(exprs, asc, nf)) {
+    return true;
+  }
+  if (plan->NodeKind() == PlanKind::kEmpty) {
+    if (proven_by_dfsa != nullptr) {
+      *proven_by_dfsa = true;
+    }
     return true;
   }
   if (memo == nullptr || child_gid >= memo->GroupCount()) {
@@ -6233,7 +6243,13 @@ bool OrderSatisfiedWithDfsa(const Memo* memo, GroupId child_gid,
       req_state == c::OrderDfsa::kOverflowState) {
     return false;
   }
-  return dfsa.Satisfies(gctx, prov_state, req_state);
+  if (!dfsa.Satisfies(gctx, prov_state, req_state)) {
+    return false;
+  }
+  if (proven_by_dfsa != nullptr) {
+    *proven_by_dfsa = true;
+  }
+  return true;
 }
 
 bool DeliversProbeOrder(const Memo* memo, GroupId left_gid, const Plan& p,
@@ -8587,12 +8603,12 @@ bool TryBuildIncrementalSort(const Memo& memo, GroupId child_gid,
                              const std::vector<SortKey>& keys, Plan* out,
                              double* groups) {
   const Schema& sc = child->GetSchema();
-  const auto emit_prefix = [&](size_t cnt, const Exprs& pe) {
+  const auto emit_prefix = [&](size_t cnt, const Exprs& pe, bool dfsa_proven) {
     const auto mid = keys.begin() + static_cast<std::ptrdiff_t>(cnt);
     *groups = std::max(1.0, EstimateDistinctRows(child, pe));
     *out = make_shared<IncrementalSortPlan>(
         child, std::vector<SortKey>(keys.begin(), mid),
-        std::vector<SortKey>(mid, keys.end()));
+        std::vector<SortKey>(mid, keys.end()), dfsa_proven);
     return true;
   };
   size_t exact_best = 0;
@@ -8682,7 +8698,7 @@ bool TryBuildIncrementalSort(const Memo& memo, GroupId child_gid,
   for (size_t i = 0; i < chosen; ++i) {
     pe.push_back(keys[i].expression);
   }
-  return emit_prefix(chosen, pe);
+  return emit_prefix(chosen, pe, dfsa_best > exact_best);
 }
 
 // Keep a tiny positive startup cost so an un-elided sort barrier never ties
@@ -8801,15 +8817,19 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
 }
 
 bool ChildDeliversGroupKeyOrder(const Memo& memo, GroupId child_gid,
-                                const BP& child, const Exprs& keys) {
+                                const BP& child, const Exprs& keys,
+                                bool* proven_by_dfsa = nullptr) {
+  if (proven_by_dfsa != nullptr) {
+    *proven_by_dfsa = false;
+  }
   if (!child.plan || keys.empty()) {
     return false;
   }
   const std::vector<Collation> colls =
       CollationsOfExprs(keys, child.plan->GetSchema());
-  return OrderSatisfiedWithDfsa(&memo, child_gid, child.plan, keys,
-                                Bools(keys.size(), true),
-                                OptBools(keys.size(), true), &colls);
+  return OrderSatisfiedWithDfsa(
+      &memo, child_gid, child.plan, keys, Bools(keys.size(), true),
+      OptBools(keys.size(), true), &colls, proven_by_dfsa);
 }
 
 std::string SqlTypeNameForNullCast(VT t) {
@@ -9357,14 +9377,16 @@ Alts ImplAggregation(const RuleArgs& a) {
   halt.cost_breakdown = {
       .startup = hcost, .total = hcost, .cpu = agg_cpu, .spill_io = agg_spill};
   Alts alts{std::move(halt)};
+  bool stream_dfsa_proven = false;
   if (gkeys.empty() ||
       (ChildDeliversGroupKeyOrder(a.m, ResolveChildGroup(a.m, ch, a.le, 0), ch,
-                                  gkeys) &&
+                                  gkeys, &stream_dfsa_proven) &&
        lowering_admission::CanLowerStreamAggTargets(targets, gkeys, csc))) {
     const double scost =
         (((rows * 0.8 * row_unit) + state_codec) * agg_dfac) + carg;
     Alt salt =
-        MkAlt(make_shared<StreamAggregatePlan>(in, pl), scost, emit_rows);
+        MkAlt(make_shared<StreamAggregatePlan>(in, pl, stream_dfsa_proven),
+              scost, emit_rows);
     salt.cost_breakdown = {
         .startup = gkeys.empty() ? scost : 0.0, .total = scost, .cpu = scost};
     alts.push_back(std::move(salt));
@@ -10569,8 +10591,9 @@ Alts ImplSortDistinct(const RuleArgs& a) {
   double sort_cost = 0.0;
   bool inserted_sort = false;
   const GroupId cg = ResolveChildGroup(a.m, a.ch[0], a.le, 0);
+  bool sd_dfsa_proven = false;
   const bool need_sort = !OrderSatisfiedWithDfsa(
-      &a.m, cg, in, ord, Bools(ord.size(), true), {}, &colls);
+      &a.m, cg, in, ord, Bools(ord.size(), true), {}, &colls, &sd_dfsa_proven);
   if (!lowering_admission::CanLowerSortDistinct(sc, {}, !need_sort)) {
     return {};
   }
@@ -10582,8 +10605,9 @@ Alts ImplSortDistinct(const RuleArgs& a) {
     in = MakeSortPlan(std::move(in), std::move(keys), rows, m);
     inserted_sort = true;
   }
-  Alt alt = MkAlt(make_shared<SortDistinctPlan>(std::move(in)), cost,
-                  EstimateDistinctRows(a.ch[0].plan, ord));
+  Alt alt = MkAlt(make_shared<SortDistinctPlan>(
+                      std::move(in), !inserted_sort && sd_dfsa_proven),
+                  cost, EstimateDistinctRows(a.ch[0].plan, ord));
   // Pre-sorted SortDistinct streams adjacent duplicates; inserting a SortPlan
   // blocks until the sort completes.
   alt.startup_cost =

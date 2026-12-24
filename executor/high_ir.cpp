@@ -255,10 +255,15 @@ void BindHighProperties(const PlanBase& plan, LambOp& ins) {
           break;
         }
       }
-      spec->stream_aggregate =
+      const bool direct_ordered =
           coll_ok &&
           agg.Child()->IsOrderedBy(keys, vector<bool>(keys.size(), true),
                                    vector<optional<bool>>(keys.size(), true));
+      const auto* stream_agg = dynamic_cast<const StreamAggregatePlan*>(&agg);
+      const bool planner_ordered = !direct_ordered && stream_agg != nullptr &&
+                                   stream_agg->OrderProvenByPlanner();
+      spec->planner_order_proven = planner_ordered;
+      spec->stream_aggregate = direct_ordered || planner_ordered;
       if (!spec->stream_aggregate) {
         ins.downgrade = coll_ok ? "StreamAgg:order_unproven"
                                 : "StreamAgg:collation_mismatch";
@@ -806,6 +811,7 @@ size_t Importer::Add(const Plan& binding) {
       auto& keys = node.attrs.emplace<LambIncrementalSort>();
       order(ins.PrefixKeys(), keys.keys);
       order(ins.SuffixKeys(), keys.suffix);
+      keys.planner_prefix_proven = ins.PrefixOrderProvenByPlanner();
       input(ins.Child());
       break;
     }
@@ -824,10 +830,14 @@ size_t Importer::Add(const Plan& binding) {
           static_cast<const DistinctPlan*>(p)->DistinctOn();
       input(static_cast<const DistinctPlan*>(p)->Child());
       break;
-    case Kind::kSortDistinct:
-      node.attrs.emplace<LambDistinct>().from_sort_distinct = true;
-      input(static_cast<const SortDistinctPlan*>(p)->Child());
+    case Kind::kSortDistinct: {
+      const auto& ins = *static_cast<const SortDistinctPlan*>(p);
+      auto& dist = node.attrs.emplace<LambDistinct>();
+      dist.from_sort_distinct = true;
+      dist.planner_order_proven = ins.OrderProvenByPlanner();
+      input(ins.Child());
       break;
+    }
     case Kind::kAggregation: {
       const auto& ins = *static_cast<const AggregationPlan*>(p);
       input(ins.Child());
