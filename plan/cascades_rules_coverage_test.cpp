@@ -2099,6 +2099,63 @@ TEST_F(CascadesRulesCoverageTest,
 }
 
 TEST_F(CascadesRulesCoverageTest,
+       OrToUnionSkipsUnindexedAndPartiallyIndexedTableScans) {
+  (void)Run("CREATE TABLE otu_unidx (id INT64, a INT64, b INT64)");
+  (void)Run("CREATE TABLE otu_part (id INT64, a INT64, b INT64)");
+  (void)Run("CREATE INDEX idx_otu_part_a ON otu_part (a)");
+  (void)Run("CREATE TABLE otu_comp (id INT64, k INT64, a INT64, b INT64)");
+  (void)Run("CREATE INDEX idx_otu_comp_ka ON otu_comp (k, a)");
+  (void)Run("CREATE INDEX idx_otu_comp_b ON otu_comp (b)");
+  (void)Run(
+      "INSERT INTO otu_unidx VALUES "
+      "(1, 1, 99), (2, 99, 2), (3, 1, 2), (4, 9, 9), (5, NULL, 2)");
+  (void)Run(
+      "INSERT INTO otu_part VALUES "
+      "(1, 1, 99), (2, 99, 2), (3, 1, 2), (4, 9, 9), (5, NULL, 2)");
+  (void)Run(
+      "INSERT INTO otu_comp VALUES "
+      "(1, 7, 1, 99), (2, 7, 99, 2), (3, 7, 1, 2), (4, 8, 1, 2), (5, 7, 9, 9)");
+  (void)Run("ANALYZE otu_unidx");
+  (void)Run("ANALYZE otu_part");
+  (void)Run("ANALYZE otu_comp");
+
+  const std::string unidx_sql =
+      "SELECT id FROM otu_unidx WHERE a = 1 OR b = 2 ORDER BY id";
+  const std::string unidx_plan = Explain(unidx_sql);
+  const std::vector<Row> unidx_rows = Run(unidx_sql);
+
+  const std::string part_sql =
+      "SELECT id FROM otu_part WHERE a = 1 OR b = 2 ORDER BY id";
+  const std::string part_plan = Explain(part_sql);
+  const std::vector<Row> part_rows = Run(part_sql);
+
+  const std::string comp_sql =
+      "SELECT id FROM otu_comp WHERE k = 7 AND (a = 1 OR b = 2) ORDER BY id";
+  const std::string comp_plan = Explain(comp_sql);
+  const std::vector<Row> comp_rows = Run(comp_sql);
+
+  EXPECT_EQ(unidx_plan.find("or_to_union"), std::string::npos) << unidx_plan;
+  ASSERT_EQ(unidx_rows.size(), 4U);
+  EXPECT_EQ(unidx_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(unidx_rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(unidx_rows[2][0], Value(int64_t{3}));
+  EXPECT_EQ(unidx_rows[3][0], Value(int64_t{5}));
+
+  EXPECT_EQ(part_plan.find("or_to_union"), std::string::npos) << part_plan;
+  ASSERT_EQ(part_rows.size(), 4U);
+  EXPECT_EQ(part_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(part_rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(part_rows[2][0], Value(int64_t{3}));
+  EXPECT_EQ(part_rows[3][0], Value(int64_t{5}));
+
+  EXPECT_NE(comp_plan.find("or_to_union"), std::string::npos) << comp_plan;
+  ASSERT_EQ(comp_rows.size(), 3U);
+  EXPECT_EQ(comp_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(comp_rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(comp_rows[2][0], Value(int64_t{3}));
+}
+
+TEST_F(CascadesRulesCoverageTest,
        UniqueSemiToInnerFiresOnDifferentColumnNamesAndKeepsSelfJoinSound) {
   (void)Run("CREATE TABLE usi_orders (id INT64, customer_id INT64, val INT64)");
   (void)Run("CREATE TABLE usi_customers (id INT64 PRIMARY KEY, region INT64)");

@@ -467,6 +467,68 @@ bool IsBoolValuedExpr(const Expr& e) {
   }
 }
 
+bool HasTopLevelOr(const Expr& e) {
+  if (!e || e->Type() != Tag::kBinaryExp) {
+    return false;
+  }
+  const auto& bin = e->AsBinaryExpression();
+  if (bin.Op() == BO::kOr) {
+    return true;
+  }
+  if (bin.Op() == BO::kAnd) {
+    return HasTopLevelOr(bin.Left()) || HasTopLevelOr(bin.Right());
+  }
+  return false;
+}
+
+bool ScanDisjunctsCanUseTableIndex(const Table& tbl,
+                                   const std::vector<Expr>& disj,
+                                   const std::vector<Expr>& rest) {
+  if (tbl.IndexCount() == 0 && tbl.SearchIndexCount() == 0) {
+    return false;
+  }
+  const Schema& sc = tbl.GetSchema();
+  StrSet rest_cols;
+  for (const Expr& r : rest) {
+    if (!r) {
+      continue;
+    }
+    for (const Col& c : r->TouchedColumns()) {
+      rest_cols.insert(AsciiToLower(c.name));
+    }
+  }
+  StrSet indexable_cols;
+  for (size_t si = 0; si < tbl.SearchIndexCount(); ++si) {
+    const Index& sidx = tbl.GetSearchIndex(si);
+    for (const slot_t slot : sidx.sc_.key_) {
+      if (slot < sc.ColumnCount()) {
+        indexable_cols.insert(AsciiToLower(sc.GetColumn(slot).Name().name));
+      }
+    }
+  }
+  for (size_t ii = 0; ii < tbl.IndexCount(); ++ii) {
+    const Index& idx = tbl.GetIndex(ii);
+    for (const slot_t slot : idx.sc_.key_) {
+      if (slot >= sc.ColumnCount()) {
+        break;
+      }
+      const Str col_low = AsciiToLower(sc.GetColumn(slot).Name().name);
+      indexable_cols.insert(col_low);
+      if (!rest_cols.contains(col_low)) {
+        break;
+      }
+    }
+  }
+  if (indexable_cols.empty()) {
+    return false;
+  }
+  return rg::all_of(disj, [&](const Expr& branch) {
+    return branch && rg::any_of(branch->TouchedColumns(), [&](const Col& c) {
+             return indexable_cols.contains(AsciiToLower(c.name));
+           });
+  });
+}
+
 void OrToUnion(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
   if (Tagged(m, g, "or_union_branch:") || Tagged(m, g, "or_union_base:")) {
     return;
@@ -475,6 +537,7 @@ void OrToUnion(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
   Expr raw_pred;
   GId in_id = kInvalidGroup;
   StrVec in_rels;
+  const Table* scan_tbl = nullptr;
   if (is_scan) {
     const Group& grp = m.Get(g);
     if (grp.sample_barrier || grp.relations.size() != 1 || !grp.filter ||
@@ -482,16 +545,36 @@ void OrToUnion(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
       return;
     }
     raw_pred = grp.filter;
+    if (!HasTopLevelOr(raw_pred)) {
+      return;
+    }
+    if (const RuleContext* rc = m.ActiveRuleContext();
+        rc != nullptr && !rc->tables.empty()) {
+      const Str& rel = !expr.table.empty() ? expr.table : grp.relations[0];
+      auto tit = rc->tables.find(rel);
+      if (tit == rc->tables.end()) {
+        tit = rc->tables.find(grp.relations[0]);
+      }
+      if (tit != rc->tables.end() && tit->second != nullptr) {
+        scan_tbl = tit->second.get();
+        if (scan_tbl->IndexCount() == 0 && scan_tbl->SearchIndexCount() == 0) {
+          return;
+        }
+      }
+    }
     in_rels = grp.relations;
   } else if (expr.operation == Op::kSelection && expr.children.size() == 1 &&
              expr.children[0] != g && expr.predicate.has_value() &&
              *expr.predicate) {
+    raw_pred = *expr.predicate;
+    if (!HasTopLevelOr(raw_pred)) {
+      return;
+    }
     in_id = expr.children[0];
     in_rels = m.Get(in_id).relations;
     if (in_rels.empty() || GroupSubtreeHasVolatileOrSample(m, in_id)) {
       return;
     }
-    raw_pred = *expr.predicate;
   } else {
     return;
   }
@@ -562,6 +645,10 @@ void OrToUnion(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
       }
       rest.push_back(conjs[i]);
     }
+  }
+  if (scan_tbl != nullptr &&
+      !ScanDisjunctsCanUseTableIndex(*scan_tbl, disj, rest)) {
+    return;
   }
   const Expr rest_pred = rest.empty() ? Expr{} : Canon(rest);
   GId base_id = in_id;
