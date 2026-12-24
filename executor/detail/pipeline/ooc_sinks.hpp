@@ -3189,6 +3189,8 @@ class OocFreeJoinAtomSink final : public PipelineSink {
   Status Init(PipelineContext* ctx, size_t worker_count) override;
   Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
                      const TileView& input) override;
+  Status OnSpillRequested(PipelineContext* ctx) override;
+  Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
   StatusOr<std::shared_ptr<PipelineSource>> Finalize(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override { return label_; }

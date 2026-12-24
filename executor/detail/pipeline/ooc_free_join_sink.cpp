@@ -469,7 +469,8 @@ Status OocFreeJoinAtomSink::ConsumeTile(PipelineContext* ctx,
                                         /*preserve_dict=*/true));
   }
   const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
-  if (atom.can_use_trie && !atom.spilled &&
+  const bool spill_req = ctx->grant.SpillRequested();
+  if (atom.can_use_trie && !atom.spilled && !spill_req &&
       !state_->force_fallback.load(std::memory_order_acquire) && !force_spill &&
       CanUseTrieForTile(atom.layout, aspec.schema, aspec.key_slots, filtered)) {
     const size_t need = atom.tuples->AppendAllocationBytes(filtered);
@@ -515,12 +516,59 @@ Status OocFreeJoinAtomSink::ConsumeTile(PipelineContext* ctx,
                                                      /*copy_strings=*/true));
       RETURN_IF_FAIL(atom.spill_store->AppendTile(bt));
     }
-    atom.tuples.reset();
-    atom.cache.reset();
+  }
+  atom.tuples.reset();
+  atom.cache.reset();
+  if (spill_req) {
+    RETURN_IF_FAIL(atom.spill_store->ForceSpill());
   }
   RETURN_IF_FAIL(atom.spill_store->AppendTile(filtered));
   atom.row_count += filtered.Size();
   return Status::kSuccess;
+}
+
+Status OocFreeJoinAtomSink::OnSpillRequested(PipelineContext* ctx) {
+  if (ctx == nullptr || !state_ || !initialized_) {
+    return Status::kSuccess;
+  }
+  std::lock_guard<std::mutex> lk(state_->mu);
+  auto& atom = *state_->atoms[atom_idx_];
+  if (atom.finalized) {
+    return Status::kSuccess;
+  }
+  atom.spilled = true;
+  state_->force_fallback.store(true, std::memory_order_release);
+  const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+  if (!atom.spill_store) {
+    RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+      SpillableStore::Options opts;
+      opts.spill_store = &ctx->spill_store;
+      opts.memory_budget_bytes = ctx->OperatorBudgetBytes();
+      opts.grant = &ctx->grant;
+      opts.force_spill = force_spill;
+      atom.spill_store = std::make_unique<SpillableStore>(opts);
+      return Status::kSuccess;
+    }));
+  }
+  if (atom.tuples.has_value() && !atom.tuples->Empty()) {
+    TileArena spill_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    for (size_t b = 0; b < atom.tuples->BlockCount(); ++b) {
+      RETURN_IF_FAIL(PollFjCancel(ctx, b));
+      spill_arena.Reset();
+      TileView bt;
+      RETURN_IF_FAIL(atom.tuples->ScatterBlockToTile(b, spill_arena, &bt,
+                                                     /*copy_strings=*/true));
+      RETURN_IF_FAIL(atom.spill_store->AppendTile(bt));
+    }
+  }
+  atom.tuples.reset();
+  atom.cache.reset();
+  return atom.spill_store->ForceSpill();
+}
+
+Status OocFreeJoinAtomSink::OnSpillRequested(PipelineContext* ctx,
+                                             size_t /*worker_id*/) {
+  return OnSpillRequested(ctx);
 }
 
 StatusOr<std::shared_ptr<PipelineSource>> OocFreeJoinAtomSink::Finalize(
