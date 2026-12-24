@@ -33,7 +33,7 @@ using SorterPtr = std::unique_ptr<ExternalSorter>;
 using StorePtr = std::unique_ptr<SpillableStore>;
 using OpVec = std::vector<std::shared_ptr<PipelineOperator>>;
 
-constexpr size_t kMinJoinMemBudget = 16384;
+constexpr size_t kMinJoinMemBudget = size_t{36} << 10;
 
 bool AlwaysSpill() noexcept {
   return ProcessMemoryBudget::Global().AlwaysSpillEnabled();
@@ -714,7 +714,7 @@ struct IEJoinBudgets {
 // Partition JoinBudget across 4 main residents (right_sorter_, left_sorter_,
 // block_r_, left_replay_store_) and 5 auxiliary bypass/error stores
 // (err_right_, null_right_, null_left_, err_left_, right_replay_) so all 9
-// budgets sum to <= budget_bytes whenever budget_bytes >= 9 * 4096.
+// budgets sum to <= budget_bytes whenever budget_bytes >= kMinJoinMemBudget.
 IEJoinBudgets ComputeIEJoinBudgets(size_t budget_bytes) noexcept {
   constexpr size_t kMainResidents = 4;
   constexpr size_t kAuxResidents = 5;
@@ -723,6 +723,13 @@ IEJoinBudgets ComputeIEJoinBudgets(size_t budget_bytes) noexcept {
   const size_t main_budget =
       std::max<size_t>(4096, (budget_bytes - aux_total) / kMainResidents);
   return {.main_budget = main_budget, .aux_budget = aux_budget};
+}
+
+constexpr size_t RightBlockAuxBytes(size_t n) noexcept {
+  const size_t n_words = n == 0 ? 0 : ((n - 1) / 64) + 1;
+  const size_t n_sum = n_words == 0 ? 0 : ((n_words - 1) / 64) + 1;
+  return n * (sizeof(uint32_t) + sizeof(int64_t)) +
+         (n_words + n_sum) * sizeof(uint64_t);
 }
 
 }  // namespace
@@ -2308,13 +2315,8 @@ Status OocIEJoinSource::EnsureLeftMatchedBit(uint64_t l_idx) {
 Status OocIEJoinSource::EnsureRightBlockBitset(size_t n) {
   const size_t n_words = n == 0 ? 0 : ((n - 1) / 64) + 1;
   const size_t n_sum = n_words == 0 ? 0 : ((n_words - 1) / 64) + 1;
-  const size_t bytes = n * (sizeof(uint32_t) + sizeof(int64_t)) +
-                       (n_words + n_sum) * sizeof(uint64_t);
-  if (!ReserveCacheBytes(&grant_cache_, bytes)) {
-    return StatusError(StatusCode::kMemoryLimitExceeded,
-                       "IEJoin right-block index exceeds grant");
-  }
-  block_charged_bytes_ += bytes;
+  // MB-7: RightBlockAuxBytes(n) was already reserved incrementally per row by
+  // LoadNextRightBlock::push_entry and tracked in block_charged_bytes_.
   return RunAllocSafeWithRollback(
       [&]() {
         r2_order_.resize(n);
@@ -2328,7 +2330,6 @@ Status OocIEJoinSource::EnsureRightBlockBitset(size_t n) {
         FreeVec(r2_keys_);
         FreeVec(words_);
         FreeVec(summary_);
-        ReleaseCacheBytes(grant_cache_, block_charged_bytes_);
       },
       "IEJoin right-block index allocation failed");
 }
@@ -2605,8 +2606,30 @@ Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
   }
   size_t iter = 0;
   size_t used_bytes = 0;
-  auto push_entry = [&](Row r, int64_t k1, int64_t k2) -> Status {
+  auto defer_or_too_big = [&](Row r, int64_t k1, int64_t k2,
+                              bool* deferred) -> Status {
+    if (!block_r_.empty()) {
+      pending_right_row_ = std::move(r);
+      pending_right_k1_ = k1;
+      pending_right_k2_ = k2;
+      has_pending_right_ = true;
+      *deferred = true;
+      return Status::kSuccess;
+    }
+    return StatusError(StatusCode::kTooBigData,
+                       "IEJoin single right row exceeds grant");
+  };
+  auto push_entry = [&](Row r, int64_t k1, int64_t k2,
+                        bool* deferred) -> Status {
+    *deferred = false;
     const size_t row_bytes = EstimateRowMemoryBytes(r);
+    const size_t aux_delta = RightBlockAuxBytes(block_r_.size() + 1) -
+                             RightBlockAuxBytes(block_r_.size());
+    if (aux_delta > SIZE_MAX - row_bytes) {
+      return StatusError(StatusCode::kMemoryLimitExceeded,
+                         "IEJoin right block row accounting overflow");
+    }
+    const size_t entry_charge = row_bytes + aux_delta;
     if (block_r_.size() == block_r_.capacity()) {
       const size_t old_cap = block_r_.capacity();
       const size_t new_cap = std::max<size_t>(
@@ -2618,8 +2641,7 @@ Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
       }
       const size_t cap_delta = (new_cap - old_cap) * sizeof(RightEntry);
       if (!ReserveCacheBytes(&grant_cache_, cap_delta)) {
-        return StatusError(StatusCode::kMemoryLimitExceeded,
-                           "IEJoin right block exceeds grant");
+        return defer_or_too_big(std::move(r), k1, k2, deferred);
       }
       block_charged_bytes_ += cap_delta;
       RETURN_IF_FAIL(RunAllocSafeWithRollback(
@@ -2634,12 +2656,11 @@ Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
           },
           "IEJoin right block allocation failed"));
     }
-    if (!ReserveCacheBytes(&grant_cache_, row_bytes)) {
-      return StatusError(StatusCode::kMemoryLimitExceeded,
-                         "IEJoin right block exceeds grant");
+    if (!ReserveCacheBytes(&grant_cache_, entry_charge)) {
+      return defer_or_too_big(std::move(r), k1, k2, deferred);
     }
-    block_charged_bytes_ += row_bytes;
-    used_bytes += row_bytes + sizeof(RightEntry);
+    block_charged_bytes_ += entry_charge;
+    used_bytes += entry_charge + sizeof(RightEntry);
     if (right_replay_store_) {
       RETURN_IF_FAIL(right_replay_store_->AppendRow(r, RowPosition{}, k1));
     }
@@ -2652,8 +2673,9 @@ Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
   };
   if (has_pending_right_) {
     has_pending_right_ = false;
+    bool deferred = false;
     RETURN_IF_FAIL(push_entry(std::move(pending_right_row_), pending_right_k1_,
-                              pending_right_k2_));
+                              pending_right_k2_, &deferred));
   }
   while (!right_sorter_eof_) {
     RETURN_IF_FAIL(PollCancel(ctx, iter, 1023U));
@@ -2669,7 +2691,10 @@ Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
     if (!k1.has_value() || !k2.has_value()) {
       continue;
     }
-    const size_t est = EstimateRowMemoryBytes(r) + sizeof(RightEntry);
+    const size_t aux_delta = RightBlockAuxBytes(block_r_.size() + 1) -
+                             RightBlockAuxBytes(block_r_.size());
+    const size_t est =
+        EstimateRowMemoryBytes(r) + (sizeof(RightEntry) * 2) + aux_delta;
     if (!block_r_.empty() && used_bytes + est > block_budget_bytes_) {
       pending_right_row_ = std::move(r);
       pending_right_k1_ = *k1;
@@ -2677,7 +2702,11 @@ Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
       has_pending_right_ = true;
       break;
     }
-    RETURN_IF_FAIL(push_entry(std::move(r), *k1, *k2));
+    bool deferred = false;
+    RETURN_IF_FAIL(push_entry(std::move(r), *k1, *k2, &deferred));
+    if (deferred) {
+      break;
+    }
   }
   if (block_index_ == 0) {
     multi_block_ = !right_sorter_eof_ || has_pending_right_;

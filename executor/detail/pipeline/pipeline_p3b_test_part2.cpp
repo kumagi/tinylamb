@@ -21836,5 +21836,64 @@ TEST(PipelineP3bTest, TupleJoinIndexBuildHonorsCancellation) {
   EXPECT_FALSE(jctx->tuple_index_ready);
 }
 
+TEST(PipelineP3bTest, IEJoinMultiBlockUnderTightGrantMatchesOracle) {
+  const Schema ls(
+      "l", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+            Column("p", ValueType::kVarChar)});
+  const Schema rs(
+      "r", {Column("c", ValueType::kInt64), Column("d", ValueType::kInt64),
+            Column("q", ValueType::kVarChar)});
+  const Schema combined = ls + rs;
+  std::vector<Row> left_rows;
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 20; ++i) {
+    left_rows.emplace_back(std::vector<Value>{Value(i), Value(i * 2),
+                                              Value(std::string(32, 'l'))});
+  }
+  for (int64_t j = 0; j < 120; ++j) {
+    right_rows.emplace_back(std::vector<Value>{
+        Value(j % 25), Value((j * 3) % 45), Value(std::string(512, 'r'))});
+  }
+  int64_t expected = 0;
+  for (const Row& l : left_rows) {
+    for (const Row& r : right_rows) {
+      if (l[0].AsInt64() < r[0].AsInt64() && l[1].AsInt64() > r[1].AsInt64()) {
+        ++expected;
+      }
+    }
+  }
+  auto src = std::make_shared<OocIEJoinSource>(
+      OocSetOpInputStream{
+          .source = std::make_shared<RowVectorSource>(left_rows),
+          .operators = {},
+          .schema = ls},
+      OocSetOpInputStream{
+          .source = std::make_shared<RowVectorSource>(right_rows),
+          .operators = {},
+          .schema = rs},
+      0, 0, BinaryOperation::kLessThan,
+      std::make_shared<ColumnValue>(ColumnName("l", "b")),
+      std::make_shared<ColumnValue>(ColumnName("r", "d")),
+      BinaryOperation::kGreaterThan, Expression{}, ls, rs, combined,
+      JoinKind::kInner, 3, 3, combined, /*has_extra_residual=*/false);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{40} << 10, size_t{36} << 10, 50));
+  PipelineContext ctx(nullptr, std::move(grant));
+  ASSERT_EQ(src->Open(&ctx), Status::kSuccess);
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  int64_t got_rows = 0;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, got, src->NextTile(&ctx, arena, &tile, 1024));
+    if (!got) {
+      break;
+    }
+    got_rows += static_cast<int64_t>(tile.Size());
+  }
+  EXPECT_EQ(got_rows, expected);
+}
+
 }  // namespace
 }  // namespace tinylamb
