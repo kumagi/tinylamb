@@ -820,7 +820,7 @@ theorem sound_SparsePosting :
 end TinylambOpt.ResearchProofs.AnalyticalOperators.DictionarySlicesAndExtrema
 
 -- C++ references to this model or its proof.
--- executor/columnar_tlcs_fast_path_test.cpp
--- executor/detail/columnar_tlcs_fast_path.cpp
+-- executor/columnar_tlcs_fast_path_test.cpp (retired)
+-- executor/detail/columnar_tlcs_fast_path.cpp (retired; see pipeline_ops.cpp)
 -- executor/detail/execution_strategies.hpp
 -- executor/detail/typed_stream_aggregate_direct.cpp

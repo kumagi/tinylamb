@@ -4,7 +4,7 @@ import Std
 # Monotone prefix interval on a strictly-sorted dictionary
 
 Models `LIKE 'prefix%'` on a strictly-sorted byte-string dictionary
-(`columnar_tlcs_fast_path.cpp`, `pax_chunk_codecs.cpp`,
+(retired `columnar_tlcs_fast_path.cpp`; see `executor/detail/pipeline/pipeline_ops.cpp`, `pax_chunk_codecs.cpp`,
 `table/pax_chunk/pax_chunk.cpp`).
 
 `prefixRange dict pref` computes `(cLo, cHi)` where `cLo = bsLower dict pref`

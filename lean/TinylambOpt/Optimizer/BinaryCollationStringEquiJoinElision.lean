@@ -66,7 +66,7 @@ def refJoin (c : Collation) (isLeft : Bool) (h : List UInt8 → Nat)
           hits.map (fun r => (l.id, some r.id))
 
 /-- Optimized join with residual predicate elided into exact hash-table byte
-    equality (skipping bytecode/collation residual dispatch). -/
+    equality (skipping collation/residual expression dispatch). -/
 def optElidedJoin (isLeft : Bool) (h : List UInt8 → Nat)
     (ls : List LRow) (rs : List RRow) : List (Nat × Option Nat) :=
   ls.flatMap fun l =>

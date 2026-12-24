@@ -809,7 +809,7 @@ end TinylambOpt
 -- C++ references to this model or its proof.
 -- executor/detail/columnar_tlcs_aggregate_state.cpp
 -- executor/detail/columnar_tlcs_bindings.cpp
--- executor/detail/columnar_tlcs_fast_path.cpp
+-- executor/detail/columnar_tlcs_fast_path.cpp (retired; see pipeline_ops.cpp)
 -- executor/detail/columnar_tlcs_internal.hpp
 -- executor/detail/partitioned_aggregate_topk.cpp
 -- query/select_rewrites.hpp

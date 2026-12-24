@@ -3,7 +3,7 @@ import Std
 /-!
 Tier-split compilation of expressions with unsupported nodes staged as host calls.
 
-Proves `sound` (`Goal`): compiling an expression tree (`Expr`) into a stack-machine bytecode
+Proves `sound` (`Goal`): compiling an expression tree (`Expr`) into a stack-machine IR
 sequence (`compile` / `runOps`) that lowers unsupported sub-expressions into deterministic
 Tier-1 host calls preserves values, SQL NULL propagation, and the first observable error
 compared to the tree-walking AST evaluator (`eval`).
@@ -74,7 +74,7 @@ def runOps : List Op → List (Option Int) → List Val → Val
       runOps ops row (out :: st)
   | .host _ :: _, _, [] => .err "stack"
 
-/-- Staging an unsupported expression into a bytecode pipeline plus host calls
+/-- Staging an unsupported expression into a split stage pipeline plus host calls
     preserves values, NULL and the first error. -/
 def Goal : Prop := ∀ (e : Expr) (row : List (Option Int)),
   runOps (compile e) row [] = eval e row
@@ -85,7 +85,7 @@ private theorem eval_add (a b : Expr) (row : List (Option Int)) :
     eval (.add a b) row = addVals (eval a row) (eval b row) := by
   cases ha : eval a row <;> cases hb : eval b row <;> simp [eval, ha, hb, addVals]
 
-/-- Generalized stack invariant: running the bytecode of `e`, followed by any
+/-- Generalized stack invariant: running the compiled ops of `e`, followed by any
     continuation `ops`, leaves the value of `e` on top of the incoming stack. -/
 private theorem runOps_compile_cont (e : Expr) (ops : List Op)
     (row : List (Option Int)) (st : List Val) :

@@ -249,7 +249,7 @@ theorem jitCheckedAdd_null_garbage_immune (g1 g2 : BitVec 64) (r : JitLane) :
 Predicated SSA 実行 (`runPredicated`)」が **値・NULL・短絡エラーの有無まで 100% 同値** であることを証明します。
 -/
 
-/-- 抽象化された前方分岐スタック Bytecode 命令セット（`expression/bytecode.hpp` に対応）。 -/
+/-- 抽象化された前方分岐スタック命令セット（履歴上の `expression/bytecode.hpp` モデル；現行は `expression/lamb_scalar.hpp` / `expression/jit.cpp`）。 -/
 inductive DagInst (Row : Type) where
   | pushLeaf      : (Row → JitLane × Bool) → DagInst Row
   | unaryOp       : (JitLane → JitLane × Bool) → DagInst Row

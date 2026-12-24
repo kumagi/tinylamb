@@ -713,7 +713,7 @@ theorem null_and_like_rules_sound
     とくに `inner_join_not_null_inference` について：
     - フィルタ文脈 (`.inWhere`) では `((x = y) AND x IS NOT NULL AND y IS NOT NULL).inWhere = (x = y).inWhere` が普遍的に成り立つ一方、
     - 値文脈では `x = NULL, y = NULL` のとき `UNKNOWN AND FALSE = FALSE ≠ UNKNOWN` となるため、
-      `plan/optimizer.cpp` と `expression/bytecode.cpp` の `value_context_rules.Remove("inner_join_not_null_inference")` が数学的に必須であることも併せて証明する！ -/
+      `plan/optimizer.cpp`（および退役済み `expression/bytecode.cpp`）の `value_context_rules.Remove("inner_join_not_null_inference")` が数学的に必須であることも併せて証明する！ -/
 theorem in_and_join_notnull_rules_sound {α : Type} [DecidableEq α]
     (x y : SqlVal α) (a b : SqlVal α) :
     evalInList x [a] = sqlEq x a ∧

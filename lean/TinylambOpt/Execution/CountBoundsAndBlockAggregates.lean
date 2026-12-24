@@ -871,7 +871,7 @@ end TinylambOpt
 
 -- C++ references to this model or its proof.
 -- executor/columnar_tlcs_scan_executor.cpp
--- executor/detail/columnar_tlcs_fast_path.cpp
+-- executor/detail/columnar_tlcs_fast_path.cpp (retired; see pipeline_ops.cpp)
 -- executor/detail/partitioned_aggregate_topk.cpp
 -- executor/detail/typed_stream_aggregate_direct.cpp
 -- query/select_rewrites.hpp

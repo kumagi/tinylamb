@@ -6,8 +6,8 @@ ignoring `ranges`/`recips`/`stringSets` (the TPC-DS Q90 aliasing bug).
 
 Modeled claims
 
-- `Goal` — Stack-VM bytecode CSE / aggregate slot deduplication
-  (`executor/detail/fused_grouped_join.cpp` `same_child_program`): slot reuse is
+- `Goal` — Historical stack-VM CSE / aggregate slot deduplication model
+  (retired `executor/detail/fused_grouped_join.cpp` `same_child_program`): slot reuse is
   sound when and only when side tables (`ranges`, `recips`, `stringSets`,
   `resultTypeTag`) are compared alongside `insts` and `consts`.
 -/
@@ -98,8 +98,8 @@ def evalSlotsWith (same : Program → Program → Bool) (progs : List Program)
 def sameFullProgram (a b : Program) : Bool :=
   decide (a = b)
 
-/-- Stack-VM bytecode CSE / aggregate slot deduplication
-    (`executor/detail/fused_grouped_join.cpp` `same_child_program`): slot reuse
+/-- Historical stack-VM CSE / aggregate slot deduplication model
+    (retired `executor/detail/fused_grouped_join.cpp` `same_child_program`): slot reuse
     is sound when and only when side tables (`ranges`, `recips`, `stringSets`,
     `resultTypeTag`) are compared alongside `insts` and `consts`. -/
 def Goal : Prop :=

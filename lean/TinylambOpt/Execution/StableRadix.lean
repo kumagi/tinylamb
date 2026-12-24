@@ -626,7 +626,7 @@ theorem sound : TinylambOpt.ResearchGoals.StableRadix.Goal := by
 end TinylambOpt.ResearchProofs.StableRadix
 
 -- C++ references to this model or its proof.
--- executor/detail/columnar_tlcs_fast_path.cpp
+-- executor/detail/columnar_tlcs_fast_path.cpp (retired; see pipeline_ops.cpp)
 -- executor/detail/ooc/external_sorter.cpp
 -- executor/detail/relational_sort_limit.cpp
 -- executor/detail/typed_stream_aggregate_dict.cpp

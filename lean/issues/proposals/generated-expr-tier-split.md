@@ -16,4 +16,4 @@ VARCHAR / JSON / UDF など生成エンジンが直接扱えない式をホス�
 
 ## 実装との照合先
 
-TODO.md の「生成できない式はステージ分割して Tier 0 に逃がす」「WASM 生成は bytecode からだけ行う」。
+TODO.md の「生成できない式はステージ分割して Tier 0 に逃がす」「WASM 生成は bytecode からだけ行う」（履歴上の記述；`expression/bytecode.*` は退役済みで現行は `StageProgram` / `LambIR`）。

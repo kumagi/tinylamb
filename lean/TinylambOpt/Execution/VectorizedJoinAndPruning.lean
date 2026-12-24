@@ -2201,7 +2201,7 @@ end TinylambOpt.VectorizedJoinAndPruning
 
 -- C++ references to this model or its proof.
 -- executor/detail/columnar_tlcs_block.cpp
--- executor/detail/columnar_tlcs_fast_path.cpp
+-- executor/detail/columnar_tlcs_fast_path.cpp (retired; see pipeline_ops.cpp)
 -- executor/detail/flat_int_key_map.hpp
 -- executor/detail/fused_compact_radix.cpp
 -- executor/detail/fused_dense_split.cpp
