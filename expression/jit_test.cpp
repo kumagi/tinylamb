@@ -14279,6 +14279,112 @@ TEST(JitTest, C14EmptyGuardDedupVersionCapAndReclaimReset) {
   }
 }
 
+TEST(JitTest, GuardCacheKeySeparatesNonNegShiftAndCoalesceErrNever) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  using SF = ScalarFunctionId;
+  using VT = ValueType;
+  constexpr size_t kN = 64;
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX);
+
+  // DI-01: ABS(a) + (1 << a) uses both kRoleNonNeg and kRoleShift on `a`.
+  // A kernel compiled for [0, 63] must not be reused for [0, 100].
+  const LambScalar abs_sh(
+      {{kInput, 0},
+       {kCallBuiltin, 0, 0, {}, VT::kInt64, {}, SF::kAbs, 1},
+       {kImm, 0},
+       {kBinary, 2, 0, BO::kShiftLeft, VT::kInt64},
+       {kBinary, 1, 3, BO::kAdd, VT::kInt64}},
+      {}, {}, {}, {1});
+  ASSERT_TRUE(abs_sh.Valid());
+  ZoneMap zm_sh63;
+  zm_sh63.AddIntRange(0, 63, static_cast<int64_t>(kN));
+  ZoneMap zm_sh100;
+  zm_sh100.AddIntRange(0, 100, static_cast<int64_t>(kN));
+  const std::array<Guard<const ZoneMap*>, 1> g_sh63{
+      Guard<const ZoneMap*>{&zm_sh63}};
+  const std::array<Guard<const ZoneMap*>, 1> g_sh100{
+      Guard<const ZoneMap*>{&zm_sh100}};
+  const StageInputGuards s_sh63{.zone_maps = g_sh63};
+  const StageInputGuards s_sh100{.zone_maps = g_sh100};
+
+  auto k_sh63 =
+      JitInt64Kernels::CompileStage(abs_sh, nullptr, {}, nullptr, &s_sh63);
+  ASSERT_TRUE(WarmStage(k_sh63));
+  auto k_sh100 =
+      JitInt64Kernels::CompileStage(abs_sh, nullptr, {}, nullptr, &s_sh100);
+  ASSERT_TRUE(WarmStage(k_sh100));
+  std::vector<int64_t> a_vals(kN, 5);
+  a_vals[7] = 64;
+  std::vector<int64_t> sh_out(kN, 0);
+  uint64_t sh_nf = 0;
+  const LambScalar::Input sh_in{a_vals.data(), nullptr};
+
+  EXPECT_FALSE(k_sh100->WasCacheHit());
+  ASSERT_EQ(
+      k_sh100->RunStage(&sh_in, nullptr, nullptr, kN, sh_out.data(), &sh_nf),
+      kN);
+  EXPECT_EQ(sh_out[0], 5 + (1LL << 5));
+  EXPECT_EQ(sh_out[7], 64);
+
+  // DI-02: (x + 1) + COALESCE(a, DIV(1, b)). A kernel compiled with guarded
+  // NOT NULL `a` (err_never on kCoalesce) must not be reused when `a` is
+  // nullable and `b == 0` triggers division-by-zero.
+  const LambScalar coal_div(
+      {{kInput, 0},
+       {kImm, 0},
+       {kBinary, 0, 1, BO::kAdd, VT::kInt64},
+       {kInput, 1},
+       {kInput, 2},
+       {kCallBuiltin, 1, 4, {}, VT::kInt64, {}, SF::kDiv, 2},
+       {kCoalesce, 3, 5},
+       {kBinary, 2, 6, BO::kAdd, VT::kInt64}},
+      {}, {}, {}, {1});
+  ASSERT_TRUE(coal_div.Valid());
+  ZoneMap zm_x;
+  zm_x.AddIntRange(0, 10, static_cast<int64_t>(kN));
+  ZoneMap zm_a_nn;
+  zm_a_nn.AddIntRange(-10, 10, static_cast<int64_t>(kN));
+  ZoneMap zm_a_null;
+  zm_a_null.AddIntRange(-10, 10, static_cast<int64_t>(kN - 1));
+  zm_a_null.AddNull();
+  ZoneMap zm_b;
+  zm_b.AddIntRange(-1, 1, static_cast<int64_t>(kN));
+  const std::array<Guard<const ZoneMap*>, 3> g_nn{
+      Guard<const ZoneMap*>{&zm_x}, Guard<const ZoneMap*>{&zm_a_nn},
+      Guard<const ZoneMap*>{&zm_b}};
+  const std::array<Guard<const ZoneMap*>, 3> g_null{
+      Guard<const ZoneMap*>{&zm_x}, Guard<const ZoneMap*>{&zm_a_null},
+      Guard<const ZoneMap*>{&zm_b}};
+  const StageInputGuards s_nn{.zone_maps = g_nn};
+  const StageInputGuards s_null{.zone_maps = g_null};
+
+  auto k_nn =
+      JitInt64Kernels::CompileStage(coal_div, nullptr, {}, nullptr, &s_nn);
+  ASSERT_TRUE(WarmStage(k_nn));
+  auto k_null =
+      JitInt64Kernels::CompileStage(coal_div, nullptr, {}, nullptr, &s_null);
+  ASSERT_TRUE(WarmStage(k_null));
+  std::vector<int64_t> xv(kN, 2), av(kN, 3), bv(kN, 1);
+  bv[5] = 0;
+  uint64_t a_null_bm = uint64_t{1} << 5U;
+  std::vector<int64_t> c_out(kN, 0);
+  uint64_t c_nf = 0;
+  const LambScalar::Input c_in_nn[] = {
+      {xv.data(), nullptr}, {av.data(), nullptr}, {bv.data(), nullptr}};
+  const LambScalar::Input c_in_null[] = {
+      {xv.data(), nullptr}, {av.data(), &a_null_bm}, {bv.data(), nullptr}};
+
+  EXPECT_FALSE(k_null->WasCacheHit());
+  ASSERT_EQ(k_nn->RunStage(c_in_nn, nullptr, nullptr, kN, c_out.data(), &c_nf),
+            kN);
+  EXPECT_EQ(c_out[5], 6);
+  EXPECT_EQ(
+      k_null->RunStage(c_in_null, nullptr, nullptr, kN, c_out.data(), &c_nf),
+      -1);
+}
+
 TEST(JitTest, E15InRangeAllFourBoundsAndCaseLutSimdParity) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;

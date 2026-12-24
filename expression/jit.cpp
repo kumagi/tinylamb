@@ -4803,7 +4803,7 @@ OptK JitInt64Kernels::Impl::Compile(
       return std::nullopt;
     }
   }
-  constexpr uint8_t kStageAbiVersion = 14;
+  constexpr uint8_t kStageAbiVersion = 15;
   string key;
   key.push_back(static_cast<char>(kStageAbiVersion));
   key.push_back(static_cast<char>(tier));
@@ -5023,6 +5023,8 @@ OptK JitInt64Kernels::Impl::Compile(
                  inst.kind == kNullIfError) {
         op_role[inst.lhs] |= kRoleErr;
         op_role[i] |= kRoleErr;
+      } else if (inst.kind == kCoalesce) {
+        op_role[i] |= kRoleErr;
       } else if (inst.kind == kCallBuiltin) {
         if ((inst.builtin == SF::kDiv || inst.builtin == SF::kMod) &&
             inst.arity == 2) {
@@ -5059,7 +5061,7 @@ OptK JitInt64Kernels::Impl::Compile(
     } else {
       auto pack_bits = [&](const StageOptResult& r, bool promote_wp) {
         string out;
-        out.reserve(r.facts.size());
+        out.reserve(r.facts.size() * 2U + 1U);
         for (size_t i = 0; i < r.facts.size(); ++i) {
           const auto& f = r.facts[i];
           const auto& inst = gp.code[i];
@@ -5074,32 +5076,35 @@ OptK JitInt64Kernels::Impl::Compile(
                                   f.narrow_signed_bits > 0 &&
                                   f.narrow_signed_bits <= 32 &&
                                   f.range_strength != FactStrength::kNone;
-          const bool nonneg_or_sh =
-              ((role & kRoleNonNeg) != 0 && has_rng && f.int_range.lo >= 0) ||
-              ((role & kRoleShift) != 0 && has_rng &&
-               f.int_range.Within(0, 63));
+          const bool nonneg =
+              (role & kRoleNonNeg) != 0 && has_rng && f.int_range.lo >= 0;
+          const bool sh_in_0_63 =
+              (role & kRoleShift) != 0 && has_rng && f.int_range.Within(0, 63);
           const bool fp_fin = (role & kRoleFp) != 0 &&
                               f.double_range.IsFiniteNoNan() &&
                               f.range_strength != FactStrength::kNone;
           const bool bool_c = (role & kRoleBool) != 0 &&
                               f.bool_canonical != FactStrength::kNone;
-          // `err_never` on checked arithmetic relies on `unchecked` /
-          // `date_range_check_free` bits already packed above.
-          const bool err_never = (role & kRoleErr) != 0 &&
-                                 f.error_state == ErrorState::kNever &&
+          // Encode `err_never` unconditionally for every instruction (not gated
+          // on `kRoleErr`) because `eval_vec` and FP-chain deferral read
+          // `is_err_never` directly (e.g. `kCoalesce`).
+          const bool err_never = f.error_state == ErrorState::kNever &&
                                  f.error_strength != FactStrength::kNone;
-          const uint8_t bits =
+          const uint16_t bits = static_cast<uint16_t>(
               ((promote_wp || f.unchecked != FactStrength::kNone) ? 1U : 0U) |
               (((promote_wp && date_add_sub) ||
                 f.date_range_check_free != FactStrength::kNone)
                    ? 2U
                    : 0U) |
               (f.date_clamp_redundant != FactStrength::kNone ? 4U : 0U) |
-              (narrow_i32 ? 8U : 0U) | (nonneg_or_sh ? 16U : 0U) |
-              (fp_fin ? 32U : 0U) | (bool_c ? 64U : 0U) |
-              (err_never ? 128U : 0U);
-          out.push_back(static_cast<char>(bits));
+              (narrow_i32 ? 8U : 0U) | (nonneg ? 16U : 0U) |
+              (sh_in_0_63 ? 32U : 0U) | (fp_fin ? 64U : 0U) |
+              (bool_c ? 128U : 0U) | (err_never ? 256U : 0U));
+          out.push_back(static_cast<char>(bits & 0xFFU));
+          out.push_back(static_cast<char>((bits >> 8U) & 0xFFU));
         }
+        out.push_back(
+            static_cast<char>((promote_wp || r.all_unchecked) ? 1U : 0U));
         return out;
       };
       const StageOptOptions g_opts{.root_true_only = filter != nullptr};
