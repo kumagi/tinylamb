@@ -1888,7 +1888,7 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
         return false;
       }
     }
-    *r = in_tile_.RowAt(in_idx_++);
+    *r = in_tile_.RowAt(in_idx_);
     if (!computed.empty() && r->values_.size() != base_cols) {
       return InvalidArg("IncrementalSort upstream row width mismatch");
     }
@@ -1902,6 +1902,7 @@ Status IncrementalSortSource::FillNextGroup(PipelineContext* ctx) {
       RETURN_IF_FAIL(
           suffix_orders_[i].Observe((*r)[sort_keys[i].column_index]));
     }
+    ++in_idx_;
     return true;
   };
   auto fail_closed = [&](const Status& st) -> Status {
