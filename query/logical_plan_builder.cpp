@@ -1763,8 +1763,10 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                           : (combined_schema + part);
   }
 
-  Schema scope_schema = combined_schema;
-  if (lopts.outer_frames != nullptr) {
+  auto append_outer_frames = [&](Schema base) -> Schema {
+    if (lopts.outer_frames == nullptr) {
+      return base;
+    }
     for (const auto& frame : *lopts.outer_frames) {
       for (const GwSourceSchema& src : frame.sources) {
         std::vector<Column> qcols;
@@ -1780,11 +1782,63 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           qcols.push_back(std::move(c));
         }
         Schema part("", std::move(qcols));
-        scope_schema = scope_schema.ColumnCount() == 0 ? std::move(part)
-                                                       : (scope_schema + part);
+        base = base.ColumnCount() == 0 ? std::move(part) : (base + part);
       }
     }
-  }
+    return base;
+  };
+
+  Schema scope_schema = append_outer_frames(combined_schema);
+  const bool scope_has_nullable =
+      has_outer_join ||
+      (lopts.outer_frames != nullptr &&
+       std::ranges::any_of(*lopts.outer_frames, [](const GwScopeFrame& f) {
+         return std::ranges::any_of(f.sources, [](const GwSourceSchema& s) {
+           return s.nullable_side;
+         });
+       }));
+  const bool scope_trust_not_null =
+      !scope_has_nullable && lopts.derived_plans == nullptr;
+
+  auto rewrite_predicate = [&](const Expression& raw, const Schema& sc,
+                               bool trust_nn) -> StatusOr<Expression> {
+    if (!raw) {
+      return Expression{};
+    }
+    auto run_once = [&](const Expression& e) -> StatusOr<Expression> {
+      ExpressionRuleSet filtered_rules;
+      const ExpressionRuleSet* active_rules = &opts.expression_rules;
+      if (ContainsNotOfOrderedDoubleComparison(e, sc) &&
+          opts.expression_rules.Contains("not_comparison")) {
+        filtered_rules = opts.expression_rules;
+        filtered_rules.Remove("not_comparison");
+        active_rules = &filtered_rules;
+      }
+      ExpressionRewriter rw(*active_rules);
+      rw.set_schema(&sc, trust_nn);
+      return rw.TryRewrite(e, RewriteContext::kPredicate);
+    };
+    auto rw1 = run_once(raw);
+    if (!rw1.HasValue() || !rw1.Value()) {
+      return Status::kNotImplemented;
+    }
+    Expression typed1 = RewriteTypedArithmetic(rw1.Value(), sc);
+    if (!typed1) {
+      return Status::kNotImplemented;
+    }
+    if (typed1.get() == rw1.Value().get()) {
+      return typed1;
+    }
+    auto rw2 = run_once(typed1);
+    if (!rw2.HasValue() || !rw2.Value()) {
+      return Status::kNotImplemented;
+    }
+    Expression typed2 = RewriteTypedArithmetic(rw2.Value(), sc);
+    if (!typed2) {
+      return Status::kNotImplemented;
+    }
+    return typed2;
+  };
 
   auto track_safe = [&](const Expression& e, const Schema& sc) {
     if (!e || may_throw) {
@@ -1795,7 +1849,13 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       may_throw = true;
     }
   };
-  for (const PreparedGwSource& ps : prepared) {
+  for (PreparedGwSource& ps : prepared) {
+    if (ps.qualified_on != nullptr) {
+      ASSIGN_OR_RETURN(Expression, rw_on,
+                       rewrite_predicate(ps.qualified_on, scope_schema,
+                                         scope_trust_not_null));
+      ps.qualified_on = std::move(rw_on);
+    }
     track_safe(ps.qualified_on, scope_schema);
   }
 
@@ -1863,15 +1923,12 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       if (!ok || !qualified_where) {
         return Status::kNotImplemented;
       }
-      ExpressionRewriter pred_rw(opts.expression_rules);
-      pred_rw.set_schema(&scope_schema, !has_outer_join);
-      auto rw_or = pred_rw.TryRewrite(qualified_where);
-      if (!rw_or.HasValue() || !rw_or.Value()) {
-        return Status::kNotImplemented;
-      }
-      track_safe(rw_or.Value(), scope_schema);
+      ASSIGN_OR_RETURN(Expression, rw_where,
+                       rewrite_predicate(qualified_where, scope_schema,
+                                         scope_trust_not_null));
+      track_safe(rw_where, scope_schema);
       std::vector<Expression> flat;
-      split_and(split_and, rw_or.Value(), &flat);
+      split_and(split_and, rw_where, &flat);
       where_conjs.reserve(flat.size());
       for (Expression& c : flat) {
         auto rels = collect_rels(c);
@@ -2504,6 +2561,15 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     if (!ok || !rewritten_sc) {
       may_throw = saved_may_throw || may_throw;
       return Status::kNotImplemented;
+    }
+    if (deferred_scalar_cols.empty()) {
+      auto rw_sc =
+          rewrite_predicate(rewritten_sc, scope_schema, /*trust_nn=*/false);
+      if (!rw_sc.HasValue() || !rw_sc.Value()) {
+        may_throw = saved_may_throw || may_throw;
+        return Status::kNotImplemented;
+      }
+      rewritten_sc = rw_sc.MoveValue();
     }
     const bool apply_threw = may_throw;
     track_safe(rewritten_sc, scope_schema);
@@ -3270,7 +3336,10 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   Schema post_agg_schema_cache;
   const bool compute_out_after_post_agg =
       defer_select_subquery_post_agg && lopts.compute_output_schema;
-  if (lopts.compute_output_schema || defer_select_subquery_post_agg) {
+  const bool need_post_agg_probe =
+      lopts.compute_output_schema || defer_select_subquery_post_agg ||
+      having_expr != nullptr || qualify_expr != nullptr;
+  if (need_post_agg_probe) {
     Plan probe =
         std::make_shared<ValuesPlan>(combined_schema, std::vector<Row>{});
     if (key_only_group_by) {
@@ -3292,6 +3361,13 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
     post_agg_schema_cache = probe->GetSchema();
     const Schema& post_agg_schema = post_agg_schema_cache;
+    if (having_expr != nullptr) {
+      const Schema having_sc = append_outer_frames(post_agg_schema);
+      ASSIGN_OR_RETURN(
+          Expression, rw_having,
+          rewrite_predicate(having_expr, having_sc, /*trust_nn=*/false));
+      having_expr = std::move(rw_having);
+    }
     track_safe(having_expr, post_agg_schema);
     if (!win_specs.empty()) {
       for (const NamedExpression& ws : win_specs) {
@@ -3302,6 +3378,13 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       probe = std::make_shared<WindowPlan>(std::move(probe), win_specs);
     }
     const Schema post_win_schema = probe->GetSchema();
+    if (qualify_expr != nullptr) {
+      const Schema qualify_sc = append_outer_frames(post_win_schema);
+      ASSIGN_OR_RETURN(
+          Expression, rw_qualify,
+          rewrite_predicate(qualify_expr, qualify_sc, /*trust_nn=*/false));
+      qualify_expr = std::move(rw_qualify);
+    }
     track_safe(qualify_expr, post_win_schema);
     if (!compute_out_after_post_agg && lopts.compute_output_schema) {
       std::vector<NamedExpression> vis_items;

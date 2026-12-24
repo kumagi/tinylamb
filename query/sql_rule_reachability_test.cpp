@@ -30,6 +30,7 @@
 #include "database/database.hpp"
 #include "database/transaction_context.hpp"
 #include "executor/executor_base.hpp"
+#include "expression/rewrite.hpp"
 #include "plan/cascades.hpp"
 #include "plan/implementation_rules.hpp"
 #include "plan/normalize/rbo_passes.hpp"
@@ -418,6 +419,232 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
   EXPECT_TRUE(seen_root("sample") || seen_text("Sample")) << "Missing Sample";
   EXPECT_TRUE(seen_root("recursive_cte") || seen_text("Recursive"))
       << "Missing RecursiveCte";
+}
+
+TEST_F(
+    SqlRuleReachabilityTest,
+    OptimizeLogicalFiresPredicateOnlyRulesAcrossClausesAndPreservesSemantics) {
+  auto ctx_setup = database_->BeginContext();
+  Exec(ctx_setup,
+       "CREATE TABLE opt_dt (id INT64 PRIMARY KEY, k INT64, v INT64, "
+       "d DATE, s STRING(MAX), x DOUBLE)");
+  Exec(ctx_setup,
+       "CREATE TABLE opt_r (id INT64 PRIMARY KEY, k INT64 NOT NULL, v INT64)");
+  Exec(ctx_setup,
+       "INSERT INTO opt_dt VALUES "
+       "(1, 1, 10, DATE '2025-01-01', 'alpha_1', 1.0), "
+       "(2, 2, 20, DATE '2025-01-02', 'alpha_2', 6.0), "
+       "(3, 3, 30, DATE '2025-01-02', 'beta_1', CAST('NaN' AS FLOAT64)), "
+       "(4, 3, 40, DATE '2025-02-15', 'alpha_3', NULL), "
+       "(5, NULL, 50, DATE '2025-03-01', 'gamma_1', 3.0)");
+  Exec(ctx_setup,
+       "INSERT INTO opt_r VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30)");
+  Exec(ctx_setup, "ANALYZE TABLE opt_dt");
+  Exec(ctx_setup, "ANALYZE TABLE opt_r");
+  ASSERT_SUCCESS(ctx_setup.PreCommit());
+
+  auto run_traced = [&](TransactionContext& ctx, std::string_view sql,
+                        std::unordered_set<std::string>* fired) {
+    fired->clear();
+    ScopedExpressionRuleTrace trace(fired);
+    StatusOr<Executor> res = engine_->Prepare(ctx, sql);
+    EXPECT_EQ(res.GetStatus(), Status::kSuccess) << sql << "\n"
+                                                 << engine_->LastError();
+    std::vector<Row> rows;
+    if (res.HasValue()) {
+      Row row;
+      while (res.Value()->Next(&row, nullptr)) {
+        rows.push_back(row);
+        row = Row();
+      }
+      EXPECT_EQ(res.Value()->GetStatus(), Status::kSuccess) << sql;
+    }
+    return rows;
+  };
+
+  auto ctx = database_->BeginReadOnlyContext();
+  std::unordered_set<std::string> fired;
+
+  // WHERE in OptimizeLogical (routed via EXISTS subquery into
+  // TryOptimizeLogicalSelect): sarg_simplify, de_morgan,
+  // arith_inverse_sargable (+ RewriteTypedArithmetic),
+  // date_arith_and_extract_sargable, like_and_regex_prefix_envelope.
+  {
+    const auto rows =
+        run_traced(ctx,
+                   "SELECT id FROM opt_dt "
+                   "WHERE k >= 1 AND k <= 10 AND k >= 2 "
+                   "AND (k + 1) + 2 = 6 "
+                   "AND d >= DATE '2020-01-01' AND d <= DATE '2030-01-01' "
+                   "AND DATE_ADD(d, INTERVAL 1 DAY) = DATE '2025-01-03' "
+                   "AND s LIKE 'beta%_1' "
+                   "AND NOT (v < 15 OR v > 45) "
+                   "AND EXISTS (SELECT 1 FROM opt_r r WHERE r.id = opt_dt.id) "
+                   "ORDER BY id",
+                   &fired);
+
+    EXPECT_TRUE(fired.contains("sarg_simplify"))
+        << ::testing::PrintToString(fired);
+    EXPECT_TRUE(fired.contains("de_morgan")) << ::testing::PrintToString(fired);
+    EXPECT_TRUE(fired.contains("arith_inverse_sargable"))
+        << ::testing::PrintToString(fired);
+    EXPECT_TRUE(fired.contains("date_arith_and_extract_sargable"))
+        << ::testing::PrintToString(fired);
+    EXPECT_TRUE(fired.contains("like_and_regex_prefix_envelope"))
+        << ::testing::PrintToString(fired);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{3}));
+  }
+
+  // JOIN ON (inner via multi-use CTE + left outer via EXISTS) in
+  // OptimizeLogical: predicate rules fire and preserve unmatched / NULL rows.
+  {
+    const auto inner_rows =
+        run_traced(ctx,
+                   "WITH c AS (SELECT id, k, v FROM opt_r) "
+                   "SELECT c1.id FROM c c1 JOIN c c2 "
+                   "ON c1.id = c2.id AND c2.k >= 1 AND c2.k <= 10 "
+                   "AND (c2.k + 1) + 1 = 4 AND c2.v >= 10 AND c2.v >= 20 "
+                   "ORDER BY c1.id",
+                   &fired);
+
+    EXPECT_TRUE(fired.contains("arith_inverse_sargable"))
+        << ::testing::PrintToString(fired);
+    EXPECT_TRUE(fired.contains("sarg_simplify"))
+        << ::testing::PrintToString(fired);
+    ASSERT_EQ(inner_rows.size(), 1U);
+    EXPECT_EQ(inner_rows[0][0], Value(int64_t{2}));
+
+    const auto rows =
+        run_traced(ctx,
+                   "SELECT a.id, r.v FROM opt_dt a LEFT JOIN opt_r r "
+                   "ON a.id = r.id AND SAFE_ADD(r.v, 1) = 21 "
+                   "AND r.k >= 1 AND r.k >= 2 AND NOT (r.k < 2 OR r.k > 3) "
+                   "WHERE a.id IN (1, 2, 5) "
+                   "AND EXISTS (SELECT 1 FROM opt_dt z WHERE z.id = a.id) "
+                   "ORDER BY a.id",
+                   &fired);
+
+    EXPECT_TRUE(fired.contains("arith_inverse_sargable"))
+        << ::testing::PrintToString(fired);
+    EXPECT_TRUE(fired.contains("sarg_simplify"))
+        << ::testing::PrintToString(fired);
+    EXPECT_TRUE(fired.contains("de_morgan")) << ::testing::PrintToString(fired);
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[0], Row({Value(int64_t{1}), Value()}));
+    EXPECT_EQ(rows[1], Row({Value(int64_t{2}), Value(int64_t{20})}));
+    EXPECT_EQ(rows[2], Row({Value(int64_t{5}), Value()}));
+  }
+
+  // Outer-join NOT NULL guard: WHERE r.k IS NULL must keep unmatched rows even
+  // though opt_r.k is declared NOT NULL.
+  {
+    const auto rows =
+        run_traced(ctx,
+                   "SELECT a.id FROM opt_dt a LEFT JOIN opt_r r ON a.id = r.id "
+                   "WHERE r.k IS NULL "
+                   "AND EXISTS (SELECT 1 FROM opt_dt z WHERE z.id = a.id) "
+                   "ORDER BY a.id",
+                   &fired);
+
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{4}));
+    EXPECT_EQ(rows[1][0], Value(int64_t{5}));
+  }
+
+  // HAVING in OptimizeLogical (routed via COUNT(DISTINCT ...)):
+  // date_arith_and_extract_sargable, arith_inverse_sargable, and sarg_simplify
+  // fire on post-agg schema.
+  {
+    const auto rows =
+        run_traced(ctx,
+                   "SELECT d, SUM(v) AS sv, COUNT(DISTINCT id) AS cd "
+                   "FROM opt_dt GROUP BY d "
+                   "HAVING DATE_DIFF(d, DATE '2025-01-01', DAY) = 1 "
+                   "AND SAFE_ADD(SUM(v), 1) = 51 "
+                   "AND SUM(v) >= 10 AND SUM(v) >= 40",
+                   &fired);
+
+    EXPECT_TRUE(fired.contains("date_arith_and_extract_sargable"))
+        << ::testing::PrintToString(fired);
+    EXPECT_TRUE(fired.contains("arith_inverse_sargable"))
+        << ::testing::PrintToString(fired);
+    EXPECT_TRUE(fired.contains("sarg_simplify"))
+        << ::testing::PrintToString(fired);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0][1], Value(int64_t{50}));
+    EXPECT_EQ(rows[0][2], Value(int64_t{2}));
+  }
+
+  // QUALIFY in OptimizeLogical (routed via EXISTS subquery):
+  // arith_inverse_sargable and sarg_simplify fire on post-window schema.
+  {
+    const auto rows = run_traced(
+        ctx,
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY d ORDER BY id) AS rn "
+        "FROM opt_dt "
+        "WHERE EXISTS (SELECT 1 FROM opt_r r WHERE r.id = opt_dt.id) "
+        "QUALIFY SAFE_ADD(rn, 1) <= 3 AND rn >= 1 AND rn >= 2 "
+        "ORDER BY id",
+        &fired);
+
+    EXPECT_TRUE(fired.contains("arith_inverse_sargable"))
+        << ::testing::PrintToString(fired);
+    EXPECT_TRUE(fired.contains("sarg_simplify"))
+        << ::testing::PrintToString(fired);
+    ASSERT_EQ(rows.size(), 1U);
+    EXPECT_EQ(rows[0], Row({Value(int64_t{3}), Value(int64_t{2})}));
+  }
+
+  // NaN preservation: NOT (x < 5.0) must NOT invert to x >= 5.0 and must keep
+  // the NaN row (id=3) along with x=6.0 (id=2).
+  {
+    const auto rows =
+        run_traced(ctx,
+                   "SELECT id FROM opt_dt "
+                   "WHERE NOT (x < 5.0) "
+                   "AND EXISTS (SELECT 1 FROM opt_dt z WHERE z.id = opt_dt.id) "
+                   "ORDER BY id",
+                   &fired);
+
+    EXPECT_FALSE(fired.contains("not_comparison"))
+        << ::testing::PrintToString(fired);
+    ASSERT_EQ(rows.size(), 2U);
+    EXPECT_EQ(rows[0][0], Value(int64_t{2}));
+    EXPECT_EQ(rows[1][0], Value(int64_t{3}));
+  }
+
+  // Error suppression preservation: short-circuiting avoids division by zero
+  // for non-matching rows, while reachable division by zero still fails.
+  {
+    const auto safe_rows =
+        run_traced(ctx,
+                   "SELECT id FROM opt_dt "
+                   "WHERE id = 2 AND k >= 0 AND k <= 10 AND k + 1 = 3 "
+                   "AND 1 / (id - 1) > 0 "
+                   "AND EXISTS (SELECT 1 FROM opt_r r WHERE r.id = opt_dt.id)",
+                   &fired);
+
+    EXPECT_TRUE(fired.contains("arith_inverse_sargable"))
+        << ::testing::PrintToString(fired);
+    ASSERT_EQ(safe_rows.size(), 1U);
+    EXPECT_EQ(safe_rows[0][0], Value(int64_t{2}));
+
+    StatusOr<Executor> bad = engine_->Prepare(
+        ctx,
+        "SELECT id FROM opt_dt "
+        "WHERE id = 1 AND 1 / (id - 1) > 0 "
+        "AND EXISTS (SELECT 1 FROM opt_r r WHERE r.id = opt_dt.id)");
+    bool failed = !bad.HasValue();
+    if (bad.HasValue()) {
+      Row r;
+      while (bad.Value()->Next(&r, nullptr)) {
+      }
+      failed = bad.Value()->GetStatus() != Status::kSuccess;
+    }
+    EXPECT_TRUE(failed);
+  }
+  ASSERT_SUCCESS(ctx.PreCommit());
 }
 
 }  // namespace
