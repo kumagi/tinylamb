@@ -2746,10 +2746,10 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
   }
 
   // push_selection_through_window
-  if (cop == LO::kWindow && child.kids.size() == 1 &&
-      !child.expr.partition_by.empty()) {
+  if (cop == LO::kWindow && child.kids.size() == 1) {
     const LE& win = child.expr;
-    auto pcols = ExtractCols(win.partition_by);
+    bool seeded = !win.partition_by.empty();
+    auto pcols = seeded ? ExtractCols(win.partition_by) : std::vector<Col>{};
     auto intersect = [&](auto& self,
                          const Expr& x) -> void {  // NOLINT(misc-no-recursion)
       if (!x) {
@@ -2758,7 +2758,12 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
       if (x->Type() == TT::kWindowFunctionExp) {
         const auto cc =
             ExtractCols(x->AsWindowFunctionCallExpression().partition_by);
-        std::erase_if(pcols, [&](const Col& c) { return !HasColRef(cc, c); });
+        if (!seeded) {
+          pcols = cc;
+          seeded = true;
+        } else {
+          std::erase_if(pcols, [&](const Col& c) { return !HasColRef(cc, c); });
+        }
         return;
       }
       for (const Expr& ch : ExpressionChildren(x)) {
@@ -2775,7 +2780,7 @@ bool TryPushFilterOnce(const Memo& m, NodePtr& node) {
                       outs.insert(AsciiToLower(t.name));
                       return true;
                     }) ||
-        pcols.empty()) {
+        !seeded || pcols.empty()) {
       return false;
     }
     const StrVec& wrels = child.kids[0]->relations;
@@ -6526,8 +6531,9 @@ size_t SimplifyWindowsRec(const Memo& m,
       const bool same_part = rg::equal(e.partition_by, in.partition_by, {},
                                        rd::ExprText, rd::ExprText);
       const bool allow_prefix_merge =
-          !same_part && !e.ranking_limit.has_value() &&
-          !in.ranking_limit.has_value() && e.output_schema.ColumnCount() == 0 &&
+          (!same_part || e.partition_by.empty()) &&
+          !e.ranking_limit.has_value() && !in.ranking_limit.has_value() &&
+          e.output_schema.ColumnCount() == 0 &&
           in.output_schema.ColumnCount() == 0 && !node->sample_barrier &&
           !node->kids[0]->sample_barrier &&
           WindowNodePartitionMatchesCalls(e) &&

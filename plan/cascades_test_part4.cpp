@@ -6605,6 +6605,69 @@ TEST(CascadesTest, Stage1bRboSoundnessAndNewContracts) {
     EXPECT_EQ(ord_e.operation, LogicalOperator::kWindow);
     EXPECT_EQ(ord_e.target_list.size(), 1U);
     EXPECT_EQ(ord_e.target_list[0].name, "w1");
+
+    // Trailing OVER () merges into an already-merged node (partition_by={}).
+    Memo m_over;
+    const GroupId sv = m_over.Build({"t"});
+    const Expression w_empty = PrefixWindowCall("SUM", {x}, {});
+    const GroupId w_in = m_over.EnsureDerivedGroup({"t"}, "w_pref_inner_empty");
+    ASSERT_TRUE(m_over.AddExpression(
+        w_in, LogicalExpression{.operation = LogicalOperator::kWindow,
+                                .children = {sv},
+                                .target_list = {NamedExpression("w0", w_ab),
+                                                NamedExpression("w1", w_a)}}));
+    const GroupId w_out = m_over.EnsureDerivedGroup({"t"}, "w_pref_outer_over");
+    ASSERT_TRUE(m_over.AddExpression(
+        w_out,
+        LogicalExpression{.operation = LogicalOperator::kWindow,
+                          .children = {w_in},
+                          .target_list = {NamedExpression("w2", w_empty)}}));
+    const auto n_over = RunRbo(m_over, w_out, opts);
+    EXPECT_TRUE(RboPassFired(n_over, "simplify_and_schedule_windows"));
+    EXPECT_LT(win_iters(n_over), opts.max_rounds);
+    const auto& over_e = m_over.Get(n_over.root).expressions.front();
+    EXPECT_EQ(over_e.operation, LogicalOperator::kWindow);
+    EXPECT_EQ(over_e.children, std::vector<GroupId>{sv});
+    EXPECT_EQ(over_e.target_list.size(), 3U);
+
+    // push_selection_through_window seeds per-call partition_by when
+    // node.partition_by is cleared on a merged prefix-reusable kWindow.
+    Memo m_push;
+    m_push.SetTableSchemas(
+        {{"t", Schema("t", {Column("a", ValueType::kInt64),
+                            Column("b", ValueType::kInt64),
+                            Column("x", ValueType::kInt64)})}});
+    const GroupId sp = m_push.Build({"t"});
+    const GroupId wp = m_push.EnsureDerivedGroup({"t"}, "w_push_pref");
+    ASSERT_TRUE(m_push.AddExpression(
+        wp, LogicalExpression{.operation = LogicalOperator::kWindow,
+                              .children = {sp},
+                              .target_list = {NamedExpression("w0", w_ab),
+                                              NamedExpression("w1", w_a)}}));
+    const Expression sel_a = BinaryExpressionExp(
+        a, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{1})));
+    const Expression sel_b = BinaryExpressionExp(
+        b, BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{2})));
+    const GroupId sel_g = m_push.EnsureDerivedGroup({"t"}, "sel_over_pref_win");
+    ASSERT_TRUE(m_push.AddExpression(
+        sel_g, LogicalExpression{.operation = LogicalOperator::kSelection,
+                                 .children = {wp},
+                                 .predicate = BinaryExpressionExp(
+                                     sel_a, BinaryOperation::kAnd, sel_b)}));
+    const auto n_push = RunRbo(m_push, sel_g, opts);
+    const auto& root_e = m_push.Get(n_push.root).expressions.front();
+    ASSERT_EQ(root_e.operation, LogicalOperator::kSelection);
+    ASSERT_TRUE(root_e.predicate.has_value());
+    EXPECT_EQ((*root_e.predicate)->ToString(), sel_b->ToString());
+    ASSERT_EQ(root_e.children.size(), 1U);
+    const auto& child_w = m_push.Get(root_e.children[0]).expressions.front();
+    ASSERT_EQ(child_w.operation, LogicalOperator::kWindow);
+    ASSERT_EQ(child_w.children.size(), 1U);
+    const Group& pushed_g = m_push.Get(child_w.children[0]);
+    ASSERT_FALSE(pushed_g.expressions.empty());
+    EXPECT_EQ(pushed_g.expressions.front().operation, LogicalOperator::kScan);
+    ASSERT_NE(pushed_g.filter, nullptr);
+    EXPECT_EQ(pushed_g.filter->ToString(), sel_a->ToString());
   }
 
   // (d) count_star_rewrite_on_not_null skips nullable columns and the
