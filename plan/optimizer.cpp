@@ -5328,7 +5328,7 @@ void CollectLogicalTreePureInnerBlocks(
     if (!eff.IsPure()) {
       return false;
     }
-    return !eff.may_throw || !SummarizeEffects(e).may_throw;
+    return !eff.may_throw;
   };
 
   struct WalkRes {
