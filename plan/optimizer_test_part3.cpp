@@ -836,6 +836,78 @@ TEST_F(OptimizerTest, CorrelatedExistsBecomesSemiJoin) {
   EXPECT_EQ(CountRows(executor), 9);  // c1 in 1..9
 }
 
+TEST_F(OptimizerTest, CorrelatedExistsUnsafeInnerFilterNotHoisted) {
+  TransactionContext writer = rs_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      Table, tbl,
+      rs_->CreateTable(writer,
+                       Schema("ScUnsafe", {Column("k", ValueType::kInt64),
+                                           Column("d", ValueType::kInt64)})));
+  ASSERT_SUCCESS(
+      tbl.Insert(writer.txn_, Row({Value(1), Value(1)})).GetStatus());
+  ASSERT_SUCCESS(
+      tbl.Insert(writer.txn_, Row({Value(999), Value(0)})).GetStatus());
+  ASSERT_SUCCESS(writer.PreCommit());
+
+  Expression sub_where = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("ScUnsafe", "k")),
+                          BinaryOperation::kEquals,
+                          ColumnValueExp(ColumnName("Sc1", "c1"))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(
+          BinaryExpressionExp(ConstantValueExp(Value(int64_t{10})),
+                              BinaryOperation::kDivide,
+                              ColumnValueExp(ColumnName("ScUnsafe", "d"))),
+          BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{0}))));
+  QueryData exists_query;
+  exists_query.from_ = {"Sc1"};
+  exists_query.where_ =
+      ExistsSubquery({NamedExpression("k")}, "ScUnsafe", sub_where);
+  exists_query.select_ = {NamedExpression("c1")};
+
+  TransactionContext context = rs_->BeginContext();
+  ASSERT_SUCCESS(exists_query.Rewrite(context));
+  const auto exists_plan_or = Optimizer::Optimize(exists_query, context);
+  ASSERT_EQ(exists_plan_or.GetStatus(), Status::kSuccess);
+  std::ostringstream exists_dump;
+  exists_dump << *exists_plan_or.Value();
+  EXPECT_EQ(exists_dump.str().find("Semi Join"), std::string::npos)
+      << exists_dump.str();
+
+  auto in_stmt = std::make_shared<SelectStatement>(
+      std::vector<NamedExpression>{
+          NamedExpression(ColumnName("ScUnsafe", "k"))},
+      std::vector<std::string>{"ScUnsafe"}, sub_where);
+  QueryData in_query;
+  in_query.from_ = {"Sc1"};
+  in_query.where_ =
+      QueryExpressionExp(std::move(in_stmt),
+                         ColumnValueExp(ColumnName("Sc1", "c1")), false, false);
+  in_query.select_ = {NamedExpression("c1")};
+  ASSERT_SUCCESS(in_query.Rewrite(context));
+  const auto in_plan_or = Optimizer::Optimize(in_query, context);
+  ASSERT_EQ(in_plan_or.GetStatus(), Status::kSuccess);
+  std::ostringstream in_dump;
+  in_dump << *in_plan_or.Value();
+  EXPECT_EQ(in_dump.str().find("Semi Join"), std::string::npos)
+      << in_dump.str();
+
+  SqlEngine engine(*rs_);
+  for (const char* sql : {
+           "SELECT c1 FROM Sc1 WHERE EXISTS ("
+           "SELECT k FROM ScUnsafe WHERE k = c1 AND 10 / d > 0);",
+           "SELECT c1 FROM Sc1 WHERE c1 IN ("
+           "SELECT k FROM ScUnsafe WHERE k = c1 AND 10 / d > 0);",
+       }) {
+    TransactionContext sql_ctx = rs_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(QueryResult, qr, engine.Execute(sql_ctx, sql));
+    const auto rows = qr.Collect();
+    EXPECT_SUCCESS(qr.GetStatus()) << sql;
+    ASSERT_EQ(rows.size(), 1U) << sql;
+    EXPECT_EQ(rows[0][0].AsInt64(), 1) << sql;
+  }
+}
+
 TEST_F(OptimizerTest, CorrelatedExistsKeepsCompositeCorrelationKey) {
   // A single-column decorrelation would incorrectly retain Sc1.c1 == 0.
   // The second equality must participate in the semi join as well.

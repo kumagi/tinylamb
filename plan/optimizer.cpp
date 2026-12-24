@@ -3271,10 +3271,8 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
       return nullopt;
     }
     inner_sc.Add(rel, tbl.Value()->GetSchema());
-    if (exists && neg) {
-      inner_schema = inner_schema + BuildRelSchema(tbl.Value()->GetSchema(),
-                                                   rel, true, nullptr);
-    }
+    inner_schema = inner_schema +
+                   BuildRelSchema(tbl.Value()->GetSchema(), rel, true, nullptr);
   }
   const auto absorb = [&](const Exprs& list) {
     for (const Expr& e : list) {
@@ -3352,6 +3350,13 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
   if (!absorb(jconds) || !absorb(SplitConjuncts(sub.WhereClause()))) {
     return nullopt;
   }
+  if (!spec.inner_conjs.empty()) {
+    const Schema combined = outer_schema + inner_schema;
+    const ScopedActiveRewriteSchema guard(&combined);
+    if (!rg::all_of(spec.inner_conjs, SafeNoThrow)) {
+      return nullopt;
+    }
+  }
   if (exists) {
     if (spec.outer_keys.empty()) {
       return nullopt;
@@ -3365,8 +3370,7 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
       }
       const Schema combined = outer_schema + inner_schema;
       const ScopedActiveRewriteSchema guard(&combined);
-      if (!rg::all_of(spec.inner_conjs, SafeNoThrow) ||
-          !rg::all_of(spec.residual_conjs, SafeNoThrow)) {
+      if (!rg::all_of(spec.residual_conjs, SafeNoThrow)) {
         return nullopt;
       }
     }
