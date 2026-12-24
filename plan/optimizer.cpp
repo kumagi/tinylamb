@@ -5502,6 +5502,12 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
   }
   std::unordered_set<Col> touched;
   bool abort_narrow = false;
+  StrSet unnarrowable_rels;
+  std::unordered_set<plan_ir::CteId> unnarrowable_ctes;
+  std::unordered_map<plan_ir::CteId, StrSet> cte_consumer_aliases;
+  std::unordered_map<plan_ir::CteId, std::vector<plan_ir::CteId>> cte_feeds_cte;
+  std::unordered_map<Str, std::vector<plan_ir::CteId>> rel_passthrough_ctes;
+  std::unordered_map<Str, StrSet> rel_extra_aliases;
   const auto touch = [&](const Expr& e) {
     if (!e || abort_narrow) {
       return;
@@ -5534,36 +5540,7 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
       }
     }
   };
-  auto walk = [&](auto& self, const normalize::LogicalNode& n,
-                  const normalize::LogicalNode* scope_core,
-                  bool below_core) -> void {
-    if (abort_narrow) {
-      return;
-    }
-    const Op op = n.expr.operation;
-    if (op == Op::kApply || op == Op::kSample || op == Op::kUnion ||
-        op == Op::kUnionAll || op == Op::kIntersect ||
-        op == Op::kIntersectAll || op == Op::kExcept || op == Op::kExceptAll ||
-        (below_core && op == Op::kDistinct) ||
-        (n.expr.output_schema.ColumnCount() > 0 && op != Op::kValues &&
-         op != Op::kDerivedPlan && op != Op::kRecursiveCte &&
-         op != Op::kCteProducer && op != Op::kCteConsumer &&
-         !(op == Op::kProjection && !n.expr.target_list.empty())) ||
-        n.sample_barrier) {
-      abort_narrow = true;
-      return;
-    }
-    if (op == Op::kCteProducer ||
-        (op == Op::kCteConsumer && n.kids.size() == 1)) {
-      const normalize::LogicalNode* prod_core =
-          n.kids.size() == 1 ? unwrap_to_proj_or_agg(n.kids[0].get()) : nullptr;
-      if (prod_core == nullptr) {
-        abort_narrow = true;
-        return;
-      }
-      self(self, *n.kids[0], prod_core, /*below_core=*/false);
-      return;
-    }
+  const auto touch_node_exprs = [&](const normalize::LogicalNode& n) {
     touch(n.scan_filter);
     if (n.expr.predicate) {
       touch(*n.expr.predicate);
@@ -5580,24 +5557,237 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
     for (const Expr& e : n.expr.partition_by) {
       touch(e);
     }
-    const bool kid_below = below_core || (&n == scope_core);
+  };
+  const auto collect_consumer_aliases = [&](const normalize::LogicalNode& n,
+                                            StrSet* dst) {
+    if (!n.expr.table.empty()) {
+      dst->insert(n.expr.table);
+    }
+    if (n.relations.size() == 1 && !n.relations[0].empty()) {
+      dst->insert(n.relations[0]);
+    }
+    if (!n.expr.cte_name.empty()) {
+      dst->insert(n.expr.cte_name);
+    }
+  };
+  auto mark_unnarrowable_subtree =
+      [&](auto& self, const normalize::LogicalNode& n) -> void {
+    if (abort_narrow) {
+      return;
+    }
+    const Op op = n.expr.operation;
+    if (op == Op::kApply) {
+      abort_narrow = true;
+      return;
+    }
+    touch_node_exprs(n);
+    if (abort_narrow) {
+      return;
+    }
+    if (op == Op::kScan) {
+      if (!n.expr.table.empty()) {
+        unnarrowable_rels.insert(n.expr.table);
+      }
+      for (const Str& r : n.relations) {
+        if (!r.empty()) {
+          unnarrowable_rels.insert(r);
+        }
+      }
+    } else if (op == Op::kCteConsumer && n.kids.empty() &&
+               n.expr.cte_id != plan_ir::kInvalidCteId) {
+      unnarrowable_ctes.insert(n.expr.cte_id);
+    }
     for (const auto& kid : n.kids) {
       if (kid != nullptr) {
-        self(self, *kid, scope_core, kid_below);
+        self(self, *kid);
       }
     }
   };
-  walk(walk, root, core, /*below_core=*/false);
+  auto walk = [&](auto& self, const normalize::LogicalNode& n,
+                  const normalize::LogicalNode* scope_core, bool below_core,
+                  bool in_cte_body, bool is_cte_prod_root,
+                  plan_ir::CteId pt_cid, const StrSet& pt_aliases) -> void {
+    if (abort_narrow) {
+      return;
+    }
+    const Op op = n.expr.operation;
+    if (op == Op::kApply) {
+      abort_narrow = true;
+      return;
+    }
+    const bool cte_root_passthrough_op =
+        is_cte_prod_root &&
+        (op == Op::kSelection || op == Op::kSort || op == Op::kTopN ||
+         op == Op::kLimit || op == Op::kWindow || op == Op::kJoin ||
+         op == Op::kOuterJoin || op == Op::kSemiJoin || op == Op::kAntiJoin ||
+         op == Op::kCrossJoin || op == Op::kAggregation);
+    const bool output_schema_blocks =
+        n.expr.output_schema.ColumnCount() > 0 && op != Op::kValues &&
+        op != Op::kDerivedPlan && op != Op::kRecursiveCte &&
+        op != Op::kCteProducer && op != Op::kCteConsumer && op != Op::kScan &&
+        !(op == Op::kProjection && !n.expr.target_list.empty()) &&
+        !cte_root_passthrough_op;
+    const bool local_block =
+        op == Op::kSample || op == Op::kUnion || op == Op::kUnionAll ||
+        op == Op::kIntersect || op == Op::kIntersectAll || op == Op::kExcept ||
+        op == Op::kExceptAll || (below_core && op == Op::kDistinct) ||
+        output_schema_blocks || n.sample_barrier;
+    if (local_block) {
+      if (in_cte_body) {
+        mark_unnarrowable_subtree(mark_unnarrowable_subtree, n);
+        if (pt_cid != plan_ir::kInvalidCteId) {
+          unnarrowable_ctes.insert(pt_cid);
+        }
+        return;
+      }
+      abort_narrow = true;
+      return;
+    }
+    if (op == Op::kCteProducer ||
+        (op == Op::kCteConsumer && n.kids.size() == 1)) {
+      touch(n.scan_filter);
+      if (n.expr.predicate) {
+        touch(*n.expr.predicate);
+      }
+      if (n.expr.demand_guard) {
+        touch(*n.expr.demand_guard);
+      }
+      if (abort_narrow) {
+        return;
+      }
+      if (n.kids.size() != 1 || n.kids[0] == nullptr) {
+        abort_narrow = true;
+        return;
+      }
+      const normalize::LogicalNode* prod_core =
+          unwrap_to_proj_or_agg(n.kids[0].get());
+      if (prod_core != nullptr) {
+        const StrSet empty_aliases;
+        self(self, *n.kids[0], prod_core, /*below_core=*/false,
+             /*in_cte_body=*/true, /*is_cte_prod_root=*/true,
+             plan_ir::kInvalidCteId, empty_aliases);
+        return;
+      }
+      // Scan-rooted / pass-through CTE producer (e.g. `$cse_*` from
+      // `HoistImplicitCse`) or 1-child inlined consumer without a top
+      // Projection/Aggregation: propagate consumer aliases into its
+      // pass-through scans instead of aborting narrowing query-wide.
+      plan_ir::CteId next_pt_cid = plan_ir::kInvalidCteId;
+      StrSet next_pt_aliases;
+      if (op == Op::kCteProducer) {
+        if (n.expr.cte_id == plan_ir::kInvalidCteId) {
+          mark_unnarrowable_subtree(mark_unnarrowable_subtree, *n.kids[0]);
+          return;
+        }
+        next_pt_cid = n.expr.cte_id;
+      } else {
+        next_pt_cid = pt_cid;
+        next_pt_aliases = pt_aliases;
+        collect_consumer_aliases(n, &next_pt_aliases);
+      }
+      self(self, *n.kids[0], /*scope_core=*/nullptr, /*below_core=*/true,
+           /*in_cte_body=*/true, /*is_cte_prod_root=*/true, next_pt_cid,
+           next_pt_aliases);
+      return;
+    }
+    if (op == Op::kCteConsumer && n.kids.empty() &&
+        n.expr.cte_id != plan_ir::kInvalidCteId) {
+      StrSet& dst = cte_consumer_aliases[n.expr.cte_id];
+      collect_consumer_aliases(n, &dst);
+      for (const Str& alias : pt_aliases) {
+        dst.insert(alias);
+      }
+      if (pt_cid != plan_ir::kInvalidCteId) {
+        cte_feeds_cte[n.expr.cte_id].push_back(pt_cid);
+      }
+    }
+    if (op == Op::kScan) {
+      const auto record_rel = [&](const Str& rel) {
+        if (rel.empty()) {
+          return;
+        }
+        if (pt_cid != plan_ir::kInvalidCteId) {
+          rel_passthrough_ctes[rel].push_back(pt_cid);
+        }
+        if (!pt_aliases.empty()) {
+          StrSet& dst = rel_extra_aliases[rel];
+          dst.insert(pt_aliases.begin(), pt_aliases.end());
+        }
+      };
+      if (n.relations.size() == 1) {
+        record_rel(n.relations[0]);
+      }
+      if (!n.expr.table.empty() &&
+          (n.relations.size() != 1 || n.expr.table != n.relations[0])) {
+        record_rel(n.expr.table);
+      }
+    }
+    touch_node_exprs(n);
+    const bool clears_passthrough =
+        (op == Op::kProjection && !n.expr.target_list.empty()) ||
+        op == Op::kAggregation;
+    const plan_ir::CteId kid_pt_cid =
+        clears_passthrough ? plan_ir::kInvalidCteId : pt_cid;
+    const StrSet empty_aliases;
+    const StrSet& kid_pt_aliases =
+        clears_passthrough ? empty_aliases : pt_aliases;
+    const bool kid_below =
+        below_core || (&n == scope_core) || clears_passthrough;
+    for (const auto& kid : n.kids) {
+      if (kid != nullptr) {
+        self(self, *kid, scope_core, kid_below, in_cte_body,
+             /*is_cte_prod_root=*/false, kid_pt_cid, kid_pt_aliases);
+      }
+    }
+  };
+  const StrSet root_empty_aliases;
+  walk(walk, root, core, /*below_core=*/false, /*in_cte_body=*/false,
+       /*is_cte_prod_root=*/false, plan_ir::kInvalidCteId, root_empty_aliases);
   for (const Col& oc : req.ordering) {
     touched.insert(oc);
   }
   if (abort_narrow) {
     return;
   }
+  if (!cte_feeds_cte.empty()) {
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (const auto& [inner_cid, outer_cids] : cte_feeds_cte) {
+        for (const plan_ir::CteId outer_cid : outer_cids) {
+          if (unnarrowable_ctes.contains(outer_cid) &&
+              unnarrowable_ctes.insert(inner_cid).second) {
+            changed = true;
+          }
+          if (const auto oit = cte_consumer_aliases.find(outer_cid);
+              oit != cte_consumer_aliases.end()) {
+            StrSet& dst = cte_consumer_aliases[inner_cid];
+            for (const Str& alias : oit->second) {
+              if (dst.insert(alias).second) {
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  for (const auto& [rel, cids] : rel_passthrough_ctes) {
+    for (const plan_ir::CteId cid : cids) {
+      if (unnarrowable_ctes.contains(cid)) {
+        unnarrowable_rels.insert(rel);
+      } else if (const auto cit = cte_consumer_aliases.find(cid);
+                 cit != cte_consumer_aliases.end()) {
+        StrSet& dst = rel_extra_aliases[rel];
+        dst.insert(cit->second.begin(), cit->second.end());
+      }
+    }
+  }
   for (const auto& [rel, tbl] : tables) {
-    if (tbl == nullptr) {
+    if (tbl == nullptr || unnarrowable_rels.contains(rel)) {
       continue;
     }
+    const auto extra_it = rel_extra_aliases.find(rel);
     const Schema& sc = tbl->GetSchema();
     const Str phys{sc.Name()};
     Nameds proj;
@@ -5606,7 +5796,11 @@ void BuildLogicalScanProjections(const normalize::LogicalNode& root,
       if (rg::any_of(touched, [&](const Col& c) {
             return IdentifierEquals(tc.name, c.name) &&
                    (c.schema.empty() || IdentifierEquals(c.schema, rel) ||
-                    IdentifierEquals(c.schema, phys));
+                    IdentifierEquals(c.schema, phys) ||
+                    (extra_it != rel_extra_aliases.end() &&
+                     rg::any_of(extra_it->second, [&](const Str& alias) {
+                       return IdentifierEquals(c.schema, alias);
+                     })));
           })) {
         proj.emplace_back(tc);
       }

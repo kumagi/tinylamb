@@ -8655,8 +8655,64 @@ TEST_F(OptimizerTest,
 
     ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
                           Optimizer::OptimizeLogical(std::move(lq), ctx));
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
 
-    EXPECT_EQ(max_scan_cols(res.plan), 5U);
+    EXPECT_LE(max_scan_cols(res.plan), 2U) << *res.plan;
+    EXPECT_EQ(rows.size(), 10U);
+  }
+
+  {
+    // A bare DISTINCT over a scan inside a CTE producer depends on all input
+    // columns of `p`, so `p` must keep all 5 columns while unrelated `u` still
+    // narrows to {a, d}.
+    LogicalQuery lq;
+    const plan_ir::CteId cid =
+        lq.ctes.Register(plan_ir::CteMeta{.name = "cb_dist"});
+    auto dist_prod = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{.operation =
+                                        cascades::LogicalOperator::kDistinct},
+        MakeScanNode("p"));
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(MakeCteConsNode(cid, "cb_dist", "c1"));
+    jkids.push_back(MakeScanNode("u"));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp("c1.a"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp("u.a"))},
+        std::move(jkids), {"c1", "u"});
+    auto top = normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("a", ColumnValueExp("c1.a")),
+                            NamedExpression("d", ColumnValueExp("u.d"))}},
+        std::move(join));
+    lq.tree.root =
+        MakeCteAnchorNode(cid, "cb_dist", std::move(dist_prod), std::move(top));
+    lq.base_tables = {{"p", "cte_proj_t"}, {"u", "cte_proj_t"}};
+
+    ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                          Optimizer::OptimizeLogical(std::move(lq), ctx));
+    size_t min_cols = std::numeric_limits<size_t>::max();
+    auto scan_min = [&](auto& self, const PlanBase* node) -> void {
+      if (node == nullptr) {
+        return;
+      }
+      if (const auto* fs = dynamic_cast<const FullScanPlan*>(node)) {
+        min_cols = std::min(min_cols,
+                            static_cast<size_t>(fs->GetSchema().ColumnCount()));
+      }
+      for (const PlanBase* ch : node->PlanChildren()) {
+        self(self, ch);
+      }
+    };
+    scan_min(scan_min, res.plan.get());
+    const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+    EXPECT_EQ(max_scan_cols(res.plan), 5U) << *res.plan;
+    EXPECT_LE(min_cols, 2U) << *res.plan;
+    EXPECT_EQ(rows.size(), 10U);
   }
 
   ASSERT_SUCCESS(ctx.PreCommit());
@@ -9924,6 +9980,133 @@ TEST_F(OptimizerTest, OptimizeLogicalScopesCeCallbackPerPureInnerBlock) {
   EXPECT_EQ(rows, 8U);
   (void)oracle_saw_d_on_inner_cb;
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(OptimizerTest,
+       OptimizeLogicalNarrowsScanRootedImplicitCseAndUnrelatedTables) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    const Schema wide_sc(
+        "cse_wide_t",
+        {Column("k", ValueType::kInt64), Column("flt", ValueType::kInt64),
+         Column("c1", ValueType::kInt64), Column("c2", ValueType::kInt64),
+         Column("p1", ValueType::kInt64), Column("p2", ValueType::kInt64),
+         Column("p3", ValueType::kInt64), Column("p4", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, wt, rs_->CreateTable(setup, wide_sc));
+    for (int64_t i = 0; i < 400; ++i) {
+      const Value flt = (i % 2 == 0) ? Value(i) : Value();
+      ASSERT_SUCCESS(
+          wt.Insert(setup.txn_, Row({Value(i), flt, Value(i * 2), Value(i * 3),
+                                     Value(i), Value(i), Value(i), Value(i)}))
+              .GetStatus());
+    }
+    const Schema other_sc(
+        "cse_other_t",
+        {Column("k", ValueType::kInt64), Column("val", ValueType::kInt64),
+         Column("q1", ValueType::kInt64), Column("q2", ValueType::kInt64),
+         Column("q3", ValueType::kInt64), Column("q4", ValueType::kInt64),
+         Column("q5", ValueType::kInt64), Column("q6", ValueType::kInt64)});
+    ASSIGN_OR_ASSERT_FAIL(Table, ot, rs_->CreateTable(setup, other_sc));
+    for (int64_t i = 0; i < 40; ++i) {
+      ASSERT_SUCCESS(ot.Insert(setup.txn_, Row({Value(i), Value(i + 100),
+                                                Value(i), Value(i), Value(i),
+                                                Value(i), Value(i), Value(i)}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "cse_wide_t"));
+    ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, "cse_other_t"));
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  // Two identically filtered scans of `cse_wide_t` (>= 256 rows, non-throwing
+  // IS NOT NULL filter) trigger `HoistImplicitCse` into a scan-rooted `$cse_*`
+  // kCteProducer. Neither the `$cse_*` scan nor the unrelated wide table `u`
+  // should lose column pruning, while preserving consumer columns (`c1` from
+  // w1, `c2` from w2, join key `k`) and `scan_filter` column (`flt`).
+  auto make_filtered_scan = [](const std::string& alias) {
+    auto s = MakeScanNode(alias);
+    s->scan_filter = UnaryExpressionExp(ColumnValueExp(alias + ".flt"),
+                                        UnaryOperation::kIsNotNull);
+    return s;
+  };
+  std::vector<std::unique_ptr<normalize::LogicalNode>> j1_kids;
+  j1_kids.push_back(make_filtered_scan("w1"));
+  j1_kids.push_back(make_filtered_scan("w2"));
+  auto self_join = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kJoin,
+          .predicate = BinaryExpressionExp(ColumnValueExp("w1.k"),
+                                           BinaryOperation::kEquals,
+                                           ColumnValueExp("w2.k"))},
+      std::move(j1_kids), {"w1", "w2"});
+  std::vector<std::unique_ptr<normalize::LogicalNode>> j2_kids;
+  j2_kids.push_back(std::move(self_join));
+  j2_kids.push_back(MakeScanNode("u"));
+  auto full_join = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kJoin,
+          .predicate = BinaryExpressionExp(ColumnValueExp("w1.k"),
+                                           BinaryOperation::kEquals,
+                                           ColumnValueExp("u.k"))},
+      std::move(j2_kids), {"w1", "w2", "u"});
+  auto top = normalize::MakeUnaryLogicalNode(
+      cascades::LogicalExpression{
+          .operation = cascades::LogicalOperator::kProjection,
+          .target_list = {NamedExpression("k", ColumnValueExp("w1.k")),
+                          NamedExpression("c1", ColumnValueExp("w1.c1")),
+                          NamedExpression("c2", ColumnValueExp("w2.c2")),
+                          NamedExpression("val", ColumnValueExp("u.val"))}},
+      std::move(full_join));
+
+  TransactionContext ctx = rs_->BeginContext();
+  LogicalQuery lq;
+  lq.tree.root = std::move(top);
+  lq.base_tables = {
+      {"w1", "cse_wide_t"}, {"w2", "cse_wide_t"}, {"u", "cse_other_t"}};
+
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                        Optimizer::OptimizeLogical(std::move(lq), ctx));
+  size_t wide_scan_max_cols = 0;
+  size_t other_scan_max_cols = 0;
+  auto inspect_scans = [&](auto& self, const PlanBase* node) -> void {
+    if (node == nullptr) {
+      return;
+    }
+    if (const auto* fs = dynamic_cast<const FullScanPlan*>(node)) {
+      const size_t cols = fs->GetSchema().ColumnCount();
+      if (fs->GetSchema().Name() == "cse_wide_t") {
+        wide_scan_max_cols = std::max(wide_scan_max_cols, cols);
+      } else if (fs->GetSchema().Name() == "cse_other_t") {
+        other_scan_max_cols = std::max(other_scan_max_cols, cols);
+      }
+    }
+    for (const PlanBase* ch : node->PlanChildren()) {
+      self(self, ch);
+    }
+  };
+  inspect_scans(inspect_scans, res.plan.get());
+  const auto cse_stats = InspectSharedCtes(res.plan, ctx);
+  const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+  EXPECT_EQ(cse_stats.shared_state_count, 1U) << *res.plan;
+  EXPECT_EQ(cse_stats.materialize_stages, 1U) << *res.plan;
+  EXPECT_GT(wide_scan_max_cols, 0U) << *res.plan;
+  EXPECT_LE(wide_scan_max_cols, 4U) << *res.plan;
+  EXPECT_GT(other_scan_max_cols, 0U) << *res.plan;
+  EXPECT_LE(other_scan_max_cols, 2U) << *res.plan;
+  ASSERT_EQ(rows.size(), 20U);
+  for (const Row& r : rows) {
+    const int64_t k = r[0].value.int_value;
+    EXPECT_EQ(k % 2, 0);
+    EXPECT_EQ(r[1], Value(k * 2));
+    EXPECT_EQ(r[2], Value(k * 3));
+    EXPECT_EQ(r[3], Value(k + 100));
+  }
+  ASSERT_SUCCESS(ctx.PreCommit());
 }
 
 }  // namespace tinylamb
