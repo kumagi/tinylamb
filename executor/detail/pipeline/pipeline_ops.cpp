@@ -3520,6 +3520,7 @@ struct ParallelTableScanSource::ScanTileWriter {
     uint64_t* dict_null_bm{nullptr};
     StringSlice* dict_slices{nullptr};
     uint32_t dict_size{0};
+    uint8_t dict_code_bytes{1};
     uint64_t dict_id{0};
     uint64_t dict_gen{0};
     bool dict_ordered{false};
@@ -3581,9 +3582,23 @@ struct ParallelTableScanSource::ScanTileWriter {
           tile_detail::SetNullBit(dst_bm, r);
           dst[r] = StringSlice{};
         } else {
-          ASSIGN_OR_RETURN(
-              StringSlice, copied,
-              arena_->StoreSlice(c.dict_slices[c.dict_codes[r]].View()));
+          uint32_t code = 0;
+          if (c.dict_code_bytes == 1) {
+            code = c.dict_codes[r];
+          } else if (c.dict_code_bytes == 2) {
+            uint16_t c16 = 0;
+            std::memcpy(&c16, c.dict_codes + (static_cast<size_t>(r) * 2),
+                        sizeof(c16));
+            code = c16;
+          } else {
+            std::memcpy(&code, c.dict_codes + (static_cast<size_t>(r) * 4),
+                        sizeof(code));
+          }
+          if (code >= c.dict_size) {
+            return Status::kCorrupt;
+          }
+          ASSIGN_OR_RETURN(StringSlice, copied,
+                           arena_->StoreSlice(c.dict_slices[code].View()));
           dst[r] = copied;
         }
       }
@@ -3592,6 +3607,7 @@ struct ParallelTableScanSource::ScanTileWriter {
       c.dict_null_bm = nullptr;
       c.dict_slices = nullptr;
       c.dict_size = 0;
+      c.dict_code_bytes = 1;
     } else if (c.rle_count > 0) {
       int64_t* dst = w.DataAs<int64_t>();
       uint32_t prev = 0;
@@ -3653,7 +3669,9 @@ struct ParallelTableScanSource::ScanTileWriter {
         c.dict_null_bm = bm;
       }
       tile_detail::SetNullBitRange(c.dict_null_bm, rows_, rows_ + n);
-      std::memset(c.dict_codes + rows_, 0, count);
+      std::memset(
+          c.dict_codes + (static_cast<size_t>(rows_) * c.dict_code_bytes), 0,
+          count * c.dict_code_bytes);
     } else if (c.writer.Active()) {
       tile_detail::SetNullBitRange(c.writer.NullBitmap(), rows_, rows_ + n);
       if (c.phys_type.kind == PhysTypeKind::kI64 ||
@@ -3796,19 +3814,43 @@ struct ParallelTableScanSource::ScanTileWriter {
     return Status::kSuccess;
   }
 
+  static constexpr size_t kMaxEmittedDictEntries = 65536;
+
   [[nodiscard]] Status AppendDictCodes(size_t dc,
                                        const LSTableColumnDictionary* dict,
                                        const BufferPin& dict_pin,
                                        uint64_t dict_id, uint64_t dict_gen,
-                                       const uint8_t* codes,
+                                       uint8_t code_bytes, const uint8_t* codes,
                                        const uint8_t* nulls, size_t count) {
     if (count == 0) {
       return Status::kSuccess;
     }
+    if (code_bytes != 1 && code_bytes != 2 && code_bytes != 4) {
+      return Status::kInvalidArgument;
+    }
+    auto read_code = [&](size_t idx) noexcept -> uint32_t {
+      if (code_bytes == 1) {
+        return codes[idx];
+      }
+      if (code_bytes == 2) {
+        uint16_t c16 = 0;
+        std::memcpy(&c16, codes + (idx * 2), sizeof(c16));
+        return c16;
+      }
+      uint32_t c32 = 0;
+      std::memcpy(&c32, codes + (idx * 4), sizeof(c32));
+      return c32;
+    };
     Col& c = cols_[dc];
     const size_t entry_count = dict->StringEntryCount();
-    if (!c.writer.Active() && (c.dict == nullptr || c.dict == dict) &&
-        entry_count > 0 && entry_count <= 254) {
+    const bool width_fits =
+        entry_count > 0 && entry_count <= kMaxEmittedDictEntries &&
+        (code_bytes == 4 || (code_bytes == 2 && entry_count <= 65536) ||
+         (code_bytes == 1 && entry_count <= 256));
+    if (!c.writer.Active() &&
+        (c.dict == nullptr ||
+         (c.dict == dict && c.dict_code_bytes == code_bytes)) &&
+        width_fits) {
       if (c.dict == nullptr) {
         ASSIGN_OR_RETURN(
             StringSlice*, dict_slices,
@@ -3824,8 +3866,9 @@ struct ParallelTableScanSource::ScanTileWriter {
                   : StringSlice::MakePointer(sv.data(),
                                              static_cast<uint32_t>(sv.size()));
         }
-        ASSIGN_OR_RETURN(uint8_t*, dst_codes,
-                         arena_->AllocTypedPadded<uint8_t>(cap_, false));
+        ASSIGN_OR_RETURN(
+            uint8_t*, dst_codes,
+            arena_->AllocTypedPadded<uint8_t>(cap_ * code_bytes, false));
         uint64_t* bm = nullptr;
         if (rows_ > 0 || nulls != nullptr) {
           ASSIGN_OR_RETURN(uint64_t*, allocated_bm,
@@ -3833,7 +3876,7 @@ struct ParallelTableScanSource::ScanTileWriter {
           bm = allocated_bm;
           if (rows_ > 0) {
             tile_detail::SetNullBitRange(bm, 0, rows_);
-            std::memset(dst_codes, 0, rows_);
+            std::memset(dst_codes, 0, static_cast<size_t>(rows_) * code_bytes);
           }
         }
         c.dict = dict;
@@ -3841,6 +3884,7 @@ struct ParallelTableScanSource::ScanTileWriter {
         c.dict_null_bm = bm;
         c.dict_slices = dict_slices;
         c.dict_size = static_cast<uint32_t>(entry_count);
+        c.dict_code_bytes = code_bytes;
         c.dict_id = dict_id;
         c.dict_gen = dict_gen;
         c.dict_ordered = dict->codes_follow_string_order &&
@@ -3853,18 +3897,20 @@ struct ParallelTableScanSource::ScanTileWriter {
                          arena_->AllocNullBitmap(cap_, /*zero_init=*/true));
         c.dict_null_bm = bm;
       }
-      uint8_t* dst = c.dict_codes + rows_;
+      uint8_t* dst = c.dict_codes + (static_cast<size_t>(rows_) * code_bytes);
       uint64_t* bm = c.dict_null_bm;
       for (size_t i = 0; i < count; ++i) {
         if (nulls != nullptr && nulls[i] != 0U) {
           tile_detail::SetNullBit(bm, rows_ + static_cast<uint32_t>(i));
-          dst[i] = 0;
+          std::memset(dst + (i * code_bytes), 0, code_bytes);
           ++c.null_count;
         } else {
-          if (codes[i] >= c.dict_size) {
+          const uint32_t code = read_code(i);
+          if (code >= c.dict_size) {
             return Status::kCorrupt;
           }
-          dst[i] = codes[i];
+          std::memcpy(dst + (i * code_bytes), codes + (i * code_bytes),
+                      code_bytes);
         }
       }
       return Status::kSuccess;
@@ -3877,10 +3923,11 @@ struct ParallelTableScanSource::ScanTileWriter {
         if (nulls != nullptr && nulls[pos + i] != 0U) {
           strings[i] = std::string_view{};
         } else {
-          if (codes[pos + i] >= entry_count) {
+          const uint32_t code = read_code(pos + i);
+          if (code >= entry_count) {
             return Status::kCorrupt;
           }
-          strings[i] = dict->StringEntryAt(codes[pos + i]);
+          strings[i] = dict->StringEntryAt(code);
         }
       }
       RETURN_IF_FAIL(AppendStrings(dc, strings.data(),
@@ -4063,7 +4110,7 @@ struct ParallelTableScanSource::ScanTileWriter {
         cv.meta.dict = TileDictMeta{
             .values = c.dict_slices,
             .dict_size = c.dict_size,
-            .code_bytes = 1,
+            .code_bytes = c.dict_code_bytes,
             .ordered = c.dict_ordered,
             .dict_id = c.dict_id,
             .gen = c.dict_gen,
@@ -4193,9 +4240,13 @@ Status ParallelTableScanSource::PackTypedBatchToTile(TypedCellBatch* batch,
     const uint8_t* null_ptr = any_null ? nulls.data() : nullptr;
     if (type == ValueType::kVarChar || type == ValueType::kBytes) {
       const size_t vslot = variable_slot++;
+      const uint8_t code_bytes = vslot < batch->varchar_dict_code_bytes.size()
+                                     ? batch->varchar_dict_code_bytes[vslot]
+                                     : uint8_t{1};
       if (type == ValueType::kVarChar && vslot < batch->varchar_dicts.size() &&
           batch->varchar_dicts[vslot] != nullptr &&
-          batch->varchar_dict_codes[vslot].size() == count) {
+          (code_bytes == 1 || code_bytes == 2 || code_bytes == 4) &&
+          batch->varchar_dict_codes[vslot].size() == count * code_bytes) {
         const auto& dict_pin = batch->varchar_dicts[vslot];
         const auto& entries = *dict_pin;
         if (entries.size() > UINT32_MAX) {
@@ -4243,16 +4294,35 @@ Status ParallelTableScanSource::PackTypedBatchToTile(TypedCellBatch* batch,
                   : StringSlice::MakePointer(sv.data(),
                                              static_cast<uint32_t>(sv.size()));
         }
-        ASSIGN_OR_RETURN(uint8_t*, codes,
-                         arena.AllocTypedPadded<uint8_t>(count_u32, false));
+        ASSIGN_OR_RETURN(
+            uint8_t*, codes,
+            arena.AllocTypedPadded<uint8_t>(count_u32 * code_bytes, false));
         const uint8_t* src_codes = batch->varchar_dict_codes[vslot].data();
         for (uint32_t r = 0; r < count_u32; ++r) {
           const bool is_null = null_ptr != nullptr && null_ptr[r] != 0U;
-          const uint8_t code = src_codes[r];
+          uint32_t code = 0;
+          if (code_bytes == 1) {
+            code = src_codes[r];
+          } else if (code_bytes == 2) {
+            uint16_t c16 = 0;
+            std::memcpy(&c16, src_codes + (static_cast<size_t>(r) * 2),
+                        sizeof(c16));
+            code = c16;
+          } else {
+            std::memcpy(&code, src_codes + (static_cast<size_t>(r) * 4),
+                        sizeof(code));
+          }
           if (!is_null && code >= entries.size()) {
             return Status::kCorrupt;
           }
-          codes[r] = is_null ? 0U : code;
+          if (is_null) {
+            std::memset(codes + (static_cast<size_t>(r) * code_bytes), 0,
+                        code_bytes);
+          } else {
+            std::memcpy(codes + (static_cast<size_t>(r) * code_bytes),
+                        src_codes + (static_cast<size_t>(r) * code_bytes),
+                        code_bytes);
+          }
         }
         pins.push_back(BufferPin::Wrap(dict_pin));
         TileColumnView cv;
@@ -4273,37 +4343,37 @@ Status ParallelTableScanSource::PackTypedBatchToTile(TypedCellBatch* batch,
         cv.meta.dict = TileDictMeta{
             .values = dict_slices,
             .dict_size = static_cast<uint32_t>(entries.size()),
-            .code_bytes = 1,
+            .code_bytes = code_bytes,
             .ordered = false,
             .dict_id = NextTileDictId(),
             .gen = 1,
         };
         cols.push_back(cv);
-      } else {
-        TileColumnWriter::Options opts;
-        opts.collation = collation;
-        opts.zero_null_bitmap = any_null;
-        ASSIGN_OR_RETURN(
-            TileColumnWriter, writer,
-            TileColumnWriter::BeginFlat(
-                arena, type, PhysType{.kind = PhysTypeKind::kSlice16},
-                count_u32, any_null, opts));
-        StringSlice* dst = writer.DataAs<StringSlice>();
-        uint64_t* bm = writer.NullBitmap();
-        uint32_t null_count = 0;
-        for (uint32_t row = 0; row < count_u32; ++row) {
-          if (null_ptr != nullptr && null_ptr[row] != 0U) {
-            tile_detail::SetNullBit(bm, row);
-            dst[row] = StringSlice{};
-            ++null_count;
-          } else {
-            ASSIGN_OR_RETURN(StringSlice, slice,
-                             arena.StoreSlice(batch->Varchar(row, vslot)));
-            dst[row] = slice;
+        } else {
+          TileColumnWriter::Options opts;
+          opts.collation = collation;
+          opts.zero_null_bitmap = any_null;
+          ASSIGN_OR_RETURN(
+              TileColumnWriter, writer,
+              TileColumnWriter::BeginFlat(
+                  arena, type, PhysType{.kind = PhysTypeKind::kSlice16},
+                  count_u32, any_null, opts));
+          StringSlice* dst = writer.DataAs<StringSlice>();
+          uint64_t* bm = writer.NullBitmap();
+          uint32_t null_count = 0;
+          for (uint32_t row = 0; row < count_u32; ++row) {
+            if (null_ptr != nullptr && null_ptr[row] != 0U) {
+              tile_detail::SetNullBit(bm, row);
+              dst[row] = StringSlice{};
+              ++null_count;
+            } else {
+              ASSIGN_OR_RETURN(StringSlice, slice,
+                               arena.StoreSlice(batch->Varchar(row, vslot)));
+              dst[row] = slice;
+            }
           }
+          cols.push_back(writer.Commit(count_u32, null_count));
         }
-        cols.push_back(writer.Commit(count_u32, null_count));
-      }
     } else if (type == ValueType::kDouble) {
       TileColumnWriter::Options opts;
       opts.zero_null_bitmap = any_null;
@@ -4776,9 +4846,9 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
             std::max<uint64_t>(1, lstable_snapshot_.generation);
         const BufferPin pin = BufferPin::Wrap(lstable_store_);
         if constexpr (!IsGather) {
-          RETURN_IF_FAIL(
-              dst->AppendDictCodes(dc, cb.dict, pin, dict_id, dict_gen,
-                                   cb.dict_codes.data() + r0, null_ptr, count));
+          RETURN_IF_FAIL(dst->AppendDictCodes(
+              dc, cb.dict, pin, dict_id, dict_gen, /*code_bytes=*/1,
+              cb.dict_codes.data() + r0, null_ptr, count));
         } else {
           std::array<uint8_t, kDefaultVectorSize> dict_code_buf;
           for (size_t i = 0; i < count; ++i) {
@@ -4786,10 +4856,55 @@ Status ParallelTableScanSource::AppendLSTableBlockRows(
                                    ? uint8_t{0}
                                    : cb.dict_codes[rows[i]];
           }
-          RETURN_IF_FAIL(dst->AppendDictCodes(dc, cb.dict, pin, dict_id,
-                                              dict_gen, dict_code_buf.data(),
-                                              null_ptr, count));
+          RETURN_IF_FAIL(dst->AppendDictCodes(
+              dc, cb.dict, pin, dict_id, dict_gen, /*code_bytes=*/1,
+              dict_code_buf.data(), null_ptr, count));
         }
+        continue;
+      }
+      if (col_type == ValueType::kVarChar && cb.dict != nullptr &&
+          !cb.dict->active && cb.dict->value_type == ValueType::kVarChar &&
+          cb.dict->bytewise_equality &&
+          (cb.dict->wide_code_bytes == 2 || cb.dict->wide_code_bytes == 4 ||
+           cb.dict->packed_code_bits != 0) &&
+          cb.wide_code_count >= block.row_count &&
+          cb.dict->StringEntryCount() > 0 &&
+          cb.dict->StringEntryCount() <=
+              ScanTileWriter::kMaxEmittedDictEntries &&
+          lstable_store_ != nullptr) {
+        const size_t dsz = cb.dict->StringEntryCount();
+        const uint8_t code_bytes =
+            dsz <= 256
+                ? uint8_t{1}
+                : (cb.dict->wide_code_bytes == 4 ? uint8_t{4} : uint8_t{2});
+        const uint64_t dict_id =
+            cb.dict->dict_id != 0
+                ? cb.dict->dict_id
+                : (tc < lstable_dict_ids_.size() ? lstable_dict_ids_[tc] : 0);
+        const uint64_t dict_gen =
+            std::max<uint64_t>(1, lstable_snapshot_.generation);
+        const BufferPin pin = BufferPin::Wrap(lstable_store_);
+        std::array<uint8_t, kDefaultVectorSize * 4> dict_code_buf;
+        for (size_t i = 0; i < count; ++i) {
+          uint32_t code = 0;
+          if (null_ptr == nullptr || null_ptr[i] == 0U) {
+            code = cb.dict->DictionaryCodeAt(cb.wide_code_begin + rows[i]);
+            if (code >= dsz) {
+              return Status::kCorrupt;
+            }
+          }
+          if (code_bytes == 1) {
+            dict_code_buf[i] = static_cast<uint8_t>(code);
+          } else if (code_bytes == 2) {
+            const auto c16 = static_cast<uint16_t>(code);
+            std::memcpy(dict_code_buf.data() + (i * 2), &c16, sizeof(c16));
+          } else {
+            std::memcpy(dict_code_buf.data() + (i * 4), &code, sizeof(code));
+          }
+        }
+        RETURN_IF_FAIL(dst->AppendDictCodes(dc, cb.dict, pin, dict_id, dict_gen,
+                                            code_bytes, dict_code_buf.data(),
+                                            null_ptr, count));
         continue;
       }
       for (size_t i = 0; i < count; ++i) {

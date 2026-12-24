@@ -2098,7 +2098,8 @@ bool EmitColumnarSlice(TypedCellBatch* batch, size_t count_offset, uint32_t r0,
     if (batch->slot_types[k] == ValueType::kVarChar &&
         col.template TryEmitDictCodes<Dense>(
             r0, match_rows, n, count_offset, &batch->varchar_dicts[vslot],
-            &batch->varchar_dict_codes[vslot])) {
+            &batch->varchar_dict_codes[vslot],
+            &batch->varchar_dict_code_bytes[vslot])) {
       continue;
     }
     if (batch->varchar_dicts[vslot] != nullptr) {
@@ -2417,39 +2418,95 @@ struct ColWrapper {
   bool TryEmitDictCodes(
       uint32_t r0, const uint32_t* match_rows, size_t n, size_t count_offset,
       std::shared_ptr<const std::vector<std::string>>* dst_dict,
-      std::vector<uint8_t>* dst_codes) const {
+      std::vector<uint8_t>* dst_codes, uint8_t* dst_code_bytes) const {
     if constexpr (!kIsLSTable) {
       return false;
     } else {
-      if (col.dict == nullptr || !col.dict->active ||
-          col.dict->value_type != ValueType::kVarChar ||
+      constexpr size_t kMaxWideDictEntries = 65536;
+      if (col.dict == nullptr || col.dict->value_type != ValueType::kVarChar ||
           col.dict->shared_entries == nullptr) {
         return false;
       }
-      if (!col.is_const_code &&
-          (Dense ? col.dict_codes.size() < r0 + n : col.dict_codes.empty())) {
+      if (col.dict->active) {
+        if (!col.is_const_code &&
+            (Dense ? col.dict_codes.size() < r0 + n : col.dict_codes.empty())) {
+          return false;
+        }
+        if (count_offset > 0 &&
+            (*dst_dict == nullptr ||
+             dst_dict->get() != col.dict->shared_entries.get() ||
+             *dst_code_bytes != 1)) {
+          return false;
+        }
+        if (*dst_dict == nullptr) {
+          *dst_dict = col.dict->shared_entries;
+          *dst_code_bytes = 1;
+        }
+        const size_t old = dst_codes->size();
+        dst_codes->resize(old + n);
+        uint8_t* __restrict out = dst_codes->data() + old;
+        if (col.is_const_code) {
+          std::memset(out, col.const_code, n);
+        } else if constexpr (Dense) {
+          std::memcpy(out, col.dict_codes.data() + r0, n);
+        } else {
+          const uint8_t* __restrict src = col.dict_codes.data();
+          for (size_t i = 0; i < n; ++i) {
+            out[i] = src[r0 + match_rows[i]];
+          }
+        }
+        return true;
+      }
+      const bool is_wide_or_packed = col.dict->wide_code_bytes == 2 ||
+                                     col.dict->wide_code_bytes == 4 ||
+                                     col.dict->packed_code_bits != 0;
+      const size_t dsz = col.dict->StringEntryCount();
+      if (!is_wide_or_packed || !col.dict->bytewise_equality || dsz == 0 ||
+          dsz > kMaxWideDictEntries ||
+          (Dense ? col.wide_code_count < r0 + n : col.wide_code_count == 0)) {
         return false;
       }
+      const uint8_t cb =
+          dsz <= 256
+              ? uint8_t{1}
+              : (col.dict->wide_code_bytes == 4 ? uint8_t{4} : uint8_t{2});
       if (count_offset > 0 &&
           (*dst_dict == nullptr ||
-           dst_dict->get() != col.dict->shared_entries.get())) {
+           dst_dict->get() != col.dict->shared_entries.get() ||
+           *dst_code_bytes != cb)) {
         return false;
+      }
+      const size_t old = dst_codes->size();
+      dst_codes->resize(old + (n * cb));
+      uint8_t* __restrict out = dst_codes->data() + old;
+      for (size_t i = 0; i < n; ++i) {
+        const size_t row = Dense ? (r0 + i) : (r0 + match_rows[i]);
+        if constexpr (!Dense) {
+          if (row >= col.wide_code_count) {
+            dst_codes->resize(old);
+            return false;
+          }
+        }
+        uint32_t code = 0;
+        if (!col.IsNull(row)) {
+          code = col.dict->DictionaryCodeAt(col.wide_code_begin + row);
+          if (code >= dsz) {
+            dst_codes->resize(old);
+            return false;
+          }
+        }
+        if (cb == 1) {
+          out[i] = static_cast<uint8_t>(code);
+        } else if (cb == 2) {
+          const auto c16 = static_cast<uint16_t>(code);
+          std::memcpy(out + (i * 2), &c16, sizeof(c16));
+        } else {
+          std::memcpy(out + (i * 4), &code, sizeof(code));
+        }
       }
       if (*dst_dict == nullptr) {
         *dst_dict = col.dict->shared_entries;
-      }
-      const size_t old = dst_codes->size();
-      dst_codes->resize(old + n);
-      uint8_t* __restrict out = dst_codes->data() + old;
-      if (col.is_const_code) {
-        std::memset(out, col.const_code, n);
-      } else if constexpr (Dense) {
-        std::memcpy(out, col.dict_codes.data() + r0, n);
-      } else {
-        const uint8_t* __restrict src = col.dict_codes.data();
-        for (size_t i = 0; i < n; ++i) {
-          out[i] = src[r0 + match_rows[i]];
-        }
+        *dst_code_bytes = cb;
       }
       return true;
     }

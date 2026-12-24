@@ -110,6 +110,7 @@ struct TypedCellBatch {
   std::vector<std::vector<uint8_t>> varchar_bytes;
   std::vector<std::vector<uint32_t>> varchar_ends;
   std::vector<std::vector<uint8_t>> varchar_dict_codes;
+  std::vector<uint8_t> varchar_dict_code_bytes;
   std::vector<std::shared_ptr<const std::vector<std::string>>> varchar_dicts;
   size_t rows{0};
   bool any_null{false};
@@ -128,12 +129,14 @@ struct TypedCellBatch {
     varchar_bytes.clear();
     varchar_ends.clear();
     varchar_dict_codes.clear();
+    varchar_dict_code_bytes.clear();
     varchar_dicts.clear();
     for (const ValueType type : slot_types) {
       if (type == ValueType::kVarChar || type == ValueType::kBytes) {
         varchar_bytes.emplace_back();
         varchar_ends.emplace_back();
         varchar_dict_codes.emplace_back();
+        varchar_dict_code_bytes.push_back(1);
         varchar_dicts.emplace_back();
       }
     }
@@ -153,6 +156,7 @@ struct TypedCellBatch {
     for (auto& codes : varchar_dict_codes) {
       codes.clear();
     }
+    std::ranges::fill(varchar_dict_code_bytes, uint8_t{1});
     for (auto& dict : varchar_dicts) {
       dict.reset();
     }
@@ -192,17 +196,36 @@ struct TypedCellBatch {
     }
     const auto& entries = *varchar_dicts[vslot];
     const auto& codes = varchar_dict_codes[vslot];
+    const uint8_t cb = vslot < varchar_dict_code_bytes.size()
+                           ? varchar_dict_code_bytes[vslot]
+                           : uint8_t{1};
     auto& dst_bytes = varchar_bytes[vslot];
     auto& dst_ends = varchar_ends[vslot];
-    ReserveGeometric(dst_ends, codes.size());
-    for (uint8_t c : codes) {
-      if (c < entries.size()) {
-        const std::string& s = entries[c];
-        dst_bytes.insert(dst_bytes.end(), s.begin(), s.end());
+    if (cb == 1 || cb == 2 || cb == 4) {
+      const size_t nrows = codes.size() / cb;
+      ReserveGeometric(dst_ends, nrows);
+      for (size_t r = 0; r < nrows; ++r) {
+        uint32_t c = 0;
+        if (cb == 1) {
+          c = codes[r];
+        } else if (cb == 2) {
+          uint16_t c16 = 0;
+          std::memcpy(&c16, codes.data() + (r * 2), sizeof(c16));
+          c = c16;
+        } else {
+          std::memcpy(&c, codes.data() + (r * 4), sizeof(c));
+        }
+        if (c < entries.size()) {
+          const std::string& s = entries[c];
+          dst_bytes.insert(dst_bytes.end(), s.begin(), s.end());
+        }
+        dst_ends.push_back(static_cast<uint32_t>(dst_bytes.size()));
       }
-      dst_ends.push_back(static_cast<uint32_t>(dst_bytes.size()));
     }
     varchar_dict_codes[vslot].clear();
+    if (vslot < varchar_dict_code_bytes.size()) {
+      varchar_dict_code_bytes[vslot] = 1;
+    }
     varchar_dicts[vslot].reset();
   }
   [[nodiscard]] std::string_view Varchar(size_t row,
@@ -211,12 +234,27 @@ struct TypedCellBatch {
       return {};
     }
     if (varchar_slot < varchar_dicts.size() &&
-        varchar_dicts[varchar_slot] != nullptr &&
-        row < varchar_dict_codes[varchar_slot].size()) {
-      const uint8_t code = varchar_dict_codes[varchar_slot][row];
-      const auto& entries = *varchar_dicts[varchar_slot];
-      return code < entries.size() ? std::string_view(entries[code])
-                                   : std::string_view{};
+        varchar_dicts[varchar_slot] != nullptr) {
+      const uint8_t cb = varchar_slot < varchar_dict_code_bytes.size()
+                             ? varchar_dict_code_bytes[varchar_slot]
+                             : uint8_t{1};
+      const auto& codes = varchar_dict_codes[varchar_slot];
+      if ((cb == 1 || cb == 2 || cb == 4) &&
+          (row + 1) * static_cast<size_t>(cb) <= codes.size()) {
+        uint32_t code = 0;
+        if (cb == 1) {
+          code = codes[row];
+        } else if (cb == 2) {
+          uint16_t c16 = 0;
+          std::memcpy(&c16, codes.data() + (row * 2), sizeof(c16));
+          code = c16;
+        } else {
+          std::memcpy(&code, codes.data() + (row * 4), sizeof(code));
+        }
+        const auto& entries = *varchar_dicts[varchar_slot];
+        return code < entries.size() ? std::string_view(entries[code])
+                                     : std::string_view{};
+      }
     }
     if (varchar_slot >= varchar_ends.size() ||
         varchar_slot >= varchar_bytes.size() ||
