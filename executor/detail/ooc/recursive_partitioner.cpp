@@ -801,8 +801,9 @@ Status RecursivePartitioner::TransitionTilesToSpill() {
           hashes.resize(t.Size());
           RETURN_IF_FAIL(HashTile(t, hashes.data()));
           RETURN_IF_FAIL(ScatterTileToBuckets(
-              t, hashes, /*bit_offset=*/0, fanout_bits, writer_buffer, &pending,
-              &scratch, /*flush_writer_if_unreserved=*/false));
+              t, hashes, options_.initial_bit_offset, fanout_bits,
+              writer_buffer, &pending, &scratch,
+              /*flush_writer_if_unreserved=*/false));
         }
         for (size_t b = 0; b < fanout; ++b) {
           RETURN_IF_FAIL(pending[b].writer->Flush());
@@ -876,7 +877,8 @@ Status RecursivePartitioner::TransitionToSpill() {
           }
           const Row& row = mem_rows_[i];
           ASSIGN_OR_RETURN(uint64_t, row_hash, HashRow(row));
-          const uint32_t bucket = RadixBucket(row_hash, 0, fanout_bits);
+          const uint32_t bucket = RadixBucketAtOffset(
+              row_hash, options_.initial_bit_offset, fanout_bits);
           BucketWriter& writer = pending[bucket];
           const size_t row_bytes = EstimateRowMemoryBytes(row);
           if (row_bytes >= kPartitionWriteBatchBytes) {
@@ -988,7 +990,8 @@ Status RecursivePartitioner::AddRow(Row&& row) {
   }
 
   ASSIGN_OR_RETURN(uint64_t, row_hash, HashRow(row));
-  const uint32_t bucket = RadixBucket(row_hash, 0, root_fanout_bits_);
+  const uint32_t bucket = RadixBucketAtOffset(
+      row_hash, options_.initial_bit_offset, root_fanout_bits_);
   RETURN_IF_FAIL(WriteRowToBucket(
       &root_writers_[bucket], std::move(row), row_bytes, &encode_scratch_,
       root_writer_buf_bytes_, root_writers_unreserved_));
@@ -1114,9 +1117,10 @@ Status RecursivePartitioner::AddTile(const TileView& tile,
     }
     RETURN_IF_FAIL(TransitionTilesToSpill());
   }
-  RETURN_IF_FAIL(ScatterTileToBuckets(
-      tile, hashes, /*bit_offset=*/0, root_fanout_bits_, root_writer_buf_bytes_,
-      &root_writers_, &encode_scratch_, root_writers_unreserved_));
+  RETURN_IF_FAIL(ScatterTileToBuckets(tile, hashes, options_.initial_bit_offset,
+                                      root_fanout_bits_, root_writer_buf_bytes_,
+                                      &root_writers_, &encode_scratch_,
+                                      root_writers_unreserved_));
   total_rows_ += tile.Size();
   return Status::kSuccess;
 }
@@ -1194,6 +1198,7 @@ Status RecursivePartitioner::SplitOversizedTilePartition(
               .columnar = true,
               .root_bucket = part.root_bucket,
               .has_root_bucket = part.has_root_bucket,
+              .root_fanout_bits = part.root_fanout_bits,
           });
         }
         return Status::kSuccess;
@@ -1268,6 +1273,7 @@ Status RecursivePartitioner::SplitOversizedPartition(
               .bit_offset = part.bit_offset + fanout_bits,
               .root_bucket = part.root_bucket,
               .has_root_bucket = part.has_root_bucket,
+              .root_fanout_bits = part.root_fanout_bits,
           });
         }
         return Status::kSuccess;
@@ -1308,6 +1314,7 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
               leaf.memory_arena = std::move(mem_tile_arena_);
               leaf.memory_tiles = std::move(mem_tiles_);
               leaf.depth = 0;
+              leaf.producer_id = options_.producer_id;
               std::vector<TileView>().swap(mem_tiles_);
             }
             if (grant_cache_.has_value()) {
@@ -1320,6 +1327,7 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
             leaf.estimated_bytes = mem_bytes_;
             leaf.memory_rows = std::move(mem_rows_);
             leaf.depth = 0;
+            leaf.producer_id = options_.producer_id;
             std::vector<Row>().swap(mem_rows_);
             if (grant_cache_.has_value()) {
               grant_cache_->FlushUnusedCache();
@@ -1384,10 +1392,12 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
               .estimated_bytes = bw.estimated_bytes,
               .parent_bytes = total_estimated_bytes,
               .depth = 0,
-              .bit_offset = root_fanout_bits_,
+              .bit_offset = options_.initial_bit_offset + root_fanout_bits_,
               .columnar = (input_mode_ == InputMode::kTile),
               .root_bucket = static_cast<uint32_t>(b),
               .has_root_bucket = (options_.fixed_root_fanout_bits > 0),
+              .root_fanout_bits = static_cast<uint8_t>(
+                  options_.fixed_root_fanout_bits > 0 ? root_fanout_bits_ : 0),
           });
           bw.writer.reset();
           release_one_root_writer();
@@ -1451,6 +1461,8 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
                 .skew_fallback = skew_fallback,
                 .root_bucket = part.root_bucket,
                 .has_root_bucket = part.has_root_bucket,
+                .producer_id = options_.producer_id,
+                .root_fanout_bits = part.root_fanout_bits,
             });
             pending_partitions_.pop_back();
             if (skew_fallback) {

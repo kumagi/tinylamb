@@ -2106,10 +2106,20 @@ class
       size_t group_end = current_leaf + 1;
       if (leaves_.leaves[current_leaf].has_root_bucket) {
         const uint32_t rb = leaves_.leaves[current_leaf].root_bucket;
+        const uint32_t p0 = leaves_.leaves[current_leaf].producer_id;
+        bool multi_producer = false;
         while (group_end < leaves_.leaves.size() &&
                leaves_.leaves[group_end].has_root_bucket &&
                leaves_.leaves[group_end].root_bucket == rb) {
+          if (leaves_.leaves[group_end].producer_id != p0) {
+            multi_producer = true;
+          }
           ++group_end;
+        }
+        // Children produced by a single RecursivePartitioner are already
+        // key-disjoint; never regroup them back into an oversized bucket (R-1).
+        if (!multi_producer) {
+          group_end = current_leaf + 1;
         }
       }
       uint64_t group_rows = 0;
@@ -2134,6 +2144,35 @@ class
                      ? std::numeric_limits<uint64_t>::max()
                      : group_bytes * kDistinctMemToDiskFactor)
               : group_bytes;
+      // When a multi-producer root-bucket union exceeds op_budget without a
+      // genuine skew fallback, recursively re-partition past the root bits so
+      // sub-buckets stay on hash/compact merge instead of external sort (R-1).
+      if (partial_mode_ && group_end - current_leaf > 1 && !any_skew &&
+          op_budget > 0 && admission_bytes > op_budget &&
+          PipelineGroupTable::FitsGroupIds(0, group_rows)) {
+        RecursivePartitioner::Options ropts;
+        ropts.spill_store = store_;
+        ropts.memory_budget_bytes = op_budget;
+        ropts.grant = grant_;
+        ropts.initial_bit_offset =
+            leaves_.leaves[current_leaf].root_fanout_bits;
+        ropts.fixed_root_fanout_bits = 0;
+        RecursivePartitioner repart(
+            ropts, MakePackedPartitionHash(group_keys_.size()));
+        for (size_t li = current_leaf; li < group_end; ++li) {
+          RETURN_IF_FAIL(ForEachLeafRow(
+              store_, leaves_.leaves[li], ctx,
+              [&](Row&& r) -> Status { return repart.AddRow(std::move(r)); }));
+        }
+        PartitionLeafSet repart_leaves(store_);
+        RETURN_IF_FAIL(repart.Finalize(&repart_leaves));
+        for (size_t li = current_leaf; li < group_end; ++li) {
+          leaves_.DropLeaf(li);
+        }
+        RETURN_IF_FAIL(leaves_.AdoptFrom(std::move(repart_leaves)));
+        leaf_idx_ = group_end;
+        continue;
+      }
       if (any_skew || !PipelineGroupTable::FitsGroupIds(0, group_rows) ||
           (op_budget > 0 && admission_bytes > op_budget)) {
         if (group_end - current_leaf == 1) {
@@ -15925,6 +15964,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 } else {
                   const uint32_t b = lf.root_bucket;
                   PartitionLeaf moved = std::move(lf);
+                  moved.producer_id = static_cast<uint32_t>(wi + 1);
                   lf.segment_id = kInvalidSpillSegmentId;
                   lf.in_memory = false;
                   lf.row_count = 0;
@@ -15953,6 +15993,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               } else {
                 const uint32_t b = lf.root_bucket;
                 PartitionLeaf moved = std::move(lf);
+                moved.producer_id = static_cast<uint32_t>(workers_.size() + 1);
                 lf.segment_id = kInvalidSpillSegmentId;
                 bucket_leaves[b].leaves.push_back(std::move(moved));
               }
@@ -15973,6 +16014,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               lf.memory_rows = std::move(resident_buckets[b]);
               lf.root_bucket = static_cast<uint32_t>(b);
               lf.has_root_bucket = true;
+              lf.producer_id = static_cast<uint32_t>(workers_.size() + 1);
+              lf.root_fanout_bits =
+                  static_cast<uint8_t>(shared_root_fanout_bits_);
               lf.cache_index = res_cache_idx;
               bucket_leaves[b].leaves.push_back(std::move(lf));
             }

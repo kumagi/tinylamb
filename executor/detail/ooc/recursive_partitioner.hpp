@@ -34,6 +34,8 @@ struct PartitionLeaf {
   bool skew_fallback{false};
   uint32_t root_bucket{0};
   bool has_root_bucket{false};
+  uint32_t producer_id{0};
+  uint8_t root_fanout_bits{0};
   int32_t cache_index{-1};
 };
 
@@ -77,6 +79,8 @@ class RecursivePartitioner {
     uint32_t max_depth{8};
     bool force_spill{false};
     uint32_t fixed_root_fanout_bits{0};
+    uint32_t initial_bit_offset{0};
+    uint32_t producer_id{0};
   };
 
   using RowHashFn = std::function<uint64_t(const Row&)>;
@@ -161,6 +165,7 @@ class RecursivePartitioner {
     bool columnar{false};
     uint32_t root_bucket{0};
     bool has_root_bucket{false};
+    uint8_t root_fanout_bits{0};
   };
 
   void InitGrantCache() noexcept;
