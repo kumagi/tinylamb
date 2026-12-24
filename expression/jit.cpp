@@ -868,12 +868,14 @@ JitCacheRegistry& JitCacheRegistry::Global() {
   });
   return *instance;
 }
-void JitCacheRegistry::RegisterCache(ReclaimFn reclaim_fn) {
+void JitCacheRegistry::RegisterCache(ReclaimFn reclaim_fn,
+                                     bool is_shared_child) {
   std::scoped_lock lk(mu_);
+  auto& target = is_shared_child ? shared_child_reclaim_fns_ : reclaim_fns_;
   auto next = std::make_shared<std::vector<ReclaimFn>>();
-  if (reclaim_fns_) *next = *reclaim_fns_;
+  if (target) *next = *target;
   next->push_back(std::move(reclaim_fn));
-  reclaim_fns_ = std::move(next);
+  target = std::move(next);
 }
 namespace {
 // Monotonic reclaim/slab-cap epoch (starts at 1 so 0 means "never failed").
@@ -882,16 +884,26 @@ namespace {
 std::atomic<uint64_t> g_jit_reclaim_epoch{1};
 }  // namespace
 size_t JitCacheRegistry::Reclaim(size_t target_bytes, Mode mode) noexcept {
-  decltype(reclaim_fns_) snapshot;
+  decltype(reclaim_fns_) parents;
+  decltype(shared_child_reclaim_fns_) children;
   {
     std::unique_lock lk(mu_, std::try_to_lock);
-    if (!lk.owns_lock() || !reclaim_fns_) return 0;
-    snapshot = reclaim_fns_;
+    if (!lk.owns_lock() || (!reclaim_fns_ && !shared_child_reclaim_fns_)) {
+      return 0;
+    }
+    parents = reclaim_fns_;
+    children = shared_child_reclaim_fns_;
   }
   size_t freed = 0;
-  for (const auto& fn : *snapshot) {
+  // Release idle parent cache entries (which may pin shared hot/sort-column
+  // handles) before reclaiming the shared child caches in pass 2.
+  for (const auto& snap : {parents, children}) {
+    if (!snap) continue;
+    for (const auto& fn : *snap) {
+      if (target_bytes && freed >= target_bytes) break;
+      freed += fn(target_bytes ? target_bytes - freed : 0, mode);
+    }
     if (target_bytes && freed >= target_bytes) break;
-    freed += fn(target_bytes ? target_bytes - freed : 0, mode);
   }
   if (freed > 0) {
     g_jit_reclaim_epoch.fetch_add(1, std::memory_order_release);
@@ -3309,7 +3321,19 @@ Int64KernelCache& Int64KernelsCache() {
   // (64 MiB), governed by JitCacheRegistry's ScopedReclaimHook and kColumnar
   // budget (M8).
   // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-  static auto* const cache = new Int64KernelCache(512, size_t{32} << 20);
+  static auto* const cache = new Int64KernelCache(
+      512, size_t{32} << 20, /*metadata_bytes=*/0,
+#ifdef TINYLAMB_HAS_LLVM
+      [](const KernelImplPtr& impl) noexcept {
+        return impl &&
+               impl->variant_fns[static_cast<size_t>(
+                                     JitInt64Kernels::Impl::Variant::kHot)]
+                       .load(std::memory_order_acquire) != nullptr;
+      }
+#else
+      nullptr
+#endif
+  );
   return *cache;
 }
 
@@ -17761,16 +17785,28 @@ namespace {
 using CompiledModPtr = shared_ptr<const jit_detail::CompiledModuleHandle>;
 using HotStageCache = jit_detail::SingleflightJitCache<string, CompiledModPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-HotStageCache& hot_stage_cache = *new HotStageCache(256, size_t{8} << 20);
+HotStageCache& hot_stage_cache =
+    *new HotStageCache(256, size_t{8} << 20, /*metadata_bytes=*/0,
+                       /*has_shared_ref=*/nullptr, /*is_shared_child=*/true);
 using GroupAggCache = jit_detail::SingleflightJitCache<string, KernelImplPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
 GroupAggCache& group_agg_cache = *new GroupAggCache(128, size_t{8} << 20);
 using SortStageCache = jit_detail::SingleflightJitCache<string, KernelImplPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-SortStageCache& sort_stage_cache = *new SortStageCache(128, size_t{8} << 20);
+SortStageCache& sort_stage_cache = *new SortStageCache(
+    128, size_t{8} << 20, /*metadata_bytes=*/0,
+    [](const KernelImplPtr& impl) noexcept {
+      using SV = JitInt64Kernels::Impl::SortStageVariant;
+      return impl && (impl->sort_fns[static_cast<size_t>(SV::kNormCols)].load(
+                          std::memory_order_acquire) != nullptr ||
+                      impl->sort_fns[static_cast<size_t>(SV::kFenceCols)].load(
+                          std::memory_order_acquire) != nullptr);
+    });
 using SortColCache = jit_detail::SingleflightJitCache<string, CompiledModPtr>;
 // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
-SortColCache& sort_col_cache = *new SortColCache(128, size_t{8} << 20);
+SortColCache& sort_col_cache =
+    *new SortColCache(128, size_t{8} << 20, /*metadata_bytes=*/0,
+                      /*has_shared_ref=*/nullptr, /*is_shared_child=*/true);
 
 extern "C" TINYLAMB_JIT_HELPER_CC uint64_t
 TinylambExactAddBits(ExactF64Sum* dst, uint64_t bits, uint64_t valid) noexcept {

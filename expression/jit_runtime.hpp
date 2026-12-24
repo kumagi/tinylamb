@@ -82,7 +82,7 @@ class JitCacheRegistry {
   using ReclaimFn = std::function<size_t(size_t target_bytes, Mode)>;
 
   static JitCacheRegistry& Global();
-  void RegisterCache(ReclaimFn reclaim_fn);
+  void RegisterCache(ReclaimFn reclaim_fn, bool is_shared_child = false);
   size_t Reclaim(size_t target_bytes, Mode mode = Mode::kEvict) noexcept;
 
   void AddCachedBytes(size_t bytes) noexcept {
@@ -130,6 +130,7 @@ class JitCacheRegistry {
   JitCacheRegistry() = default;
   alignas(64) std::mutex mu_;
   std::shared_ptr<const std::vector<ReclaimFn>> reclaim_fns_;
+  std::shared_ptr<const std::vector<ReclaimFn>> shared_child_reclaim_fns_;
   alignas(64) std::atomic<size_t> total_cached_bytes_{0};
   alignas(64) std::atomic<size_t> test_budget_override_bytes_{0};
 };
@@ -224,13 +225,18 @@ template <typename Key, typename ValuePtr, typename Hash = std::hash<Key>,
 class SingleflightJitCache {
  public:
   using Mode = JitCacheRegistry::Mode;
+  using HasSharedRefFn = bool (*)(const ValuePtr&) noexcept;
   SingleflightJitCache(size_t max_entries, size_t max_bytes,
-                       size_t metadata_bytes = 0)
+                       size_t metadata_bytes = 0,
+                       HasSharedRefFn has_shared_ref = nullptr,
+                       bool is_shared_child = false)
       : max_entries_(std::max<size_t>(1, max_entries)),
         max_bytes_(std::max<size_t>(4096, max_bytes)),
-        metadata_bytes_(metadata_bytes) {
+        metadata_bytes_(metadata_bytes),
+        has_shared_ref_(has_shared_ref) {
     JitCacheRegistry::Global().RegisterCache(
-        [this](size_t n, Mode mode) { return ReclaimTryLock(n, mode); });
+        [this](size_t n, Mode mode) { return ReclaimTryLock(n, mode); },
+        is_shared_child);
   }
   SingleflightJitCache(const SingleflightJitCache&) = delete;
   SingleflightJitCache& operator=(const SingleflightJitCache&) = delete;
@@ -420,14 +426,19 @@ class SingleflightJitCache {
     // columnar bytes, so walk past active kernels and uncompiled metadata.
     for (auto it = lru_.end(); it != lru_.begin() && pred(freed);) {
       --it;
-      if (mode == Mode::kReleaseCode &&
+      const bool shared_parent =
+          mode == Mode::kReleaseCode && has_shared_ref_ != nullptr &&
+          it->value.use_count() == 1 && has_shared_ref_(it->value);
+      if (mode == Mode::kReleaseCode && !shared_parent &&
           (it->value.use_count() != 1 || it->bytes <= metadata_bytes_))
         continue;
       map_.erase(it->key);
       cached_bytes_ -= it->bytes;
       removed += it->bytes;
       freed +=
-          mode == Mode::kReleaseCode ? it->bytes - metadata_bytes_ : it->bytes;
+          mode == Mode::kReleaseCode
+              ? (it->bytes > metadata_bytes_ ? it->bytes - metadata_bytes_ : 0)
+              : it->bytes;
       // No allocation under pressure. Destroy ORC trackers outside mu_.
       auto victim = it++;
       evicted->splice(evicted->end(), lru_, victim);
@@ -449,6 +460,7 @@ class SingleflightJitCache {
   std::unordered_map<Key, ListIter, Hash, KeyEqual> map_;
   std::unordered_map<Key, std::shared_ptr<InFlight>, Hash, KeyEqual> in_flight_;
   size_t cached_bytes_{0}, max_entries_, max_bytes_, metadata_bytes_;
+  HasSharedRefFn has_shared_ref_{nullptr};
 };
 
 #ifdef TINYLAMB_HAS_LLVM

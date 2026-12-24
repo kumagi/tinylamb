@@ -20233,4 +20233,57 @@ TEST(JitTest, DI12NumericRegAbiZeroAllocaAndColdRoundParity) {
   }
 }
 
+TEST(JitTest, DI13SharedHotAndSortColCachesReclaimUnderReleaseCode) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Mode = jit_detail::JitCacheRegistry::Mode;
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  DrainBackgroundTasksForTest();
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX,
+                                                       Mode::kReleaseCode);
+
+  const LambScalar hot_pred(
+      {{kInput, 0, 0, {}, ValueType::kInt64},
+       {kImm, 0, 0, {}, ValueType::kInt64},
+       {kBinary, 0, 1, BinaryOperation::kGreaterThan, ValueType::kInt64}},
+      {}, {}, {}, {42});
+  ASSERT_TRUE(hot_pred.Valid());
+  const std::array<JitSortKeySpec, 1> sort_keys{{
+      {.kind = JitSortKeyKind::kInt64,
+       .ascending = true,
+       .nullable = false,
+       .null_bit_index = 0,
+       .row_byte_offset = 0},
+  }};
+  const std::array<int64_t, 4> col_vals{4, 1, 3, 2};
+  const void* kptrs[] = {col_vals.data()};
+
+  const std::span<const LambScalar* const> kNoProgs;
+  {
+    auto k_hot = JitInt64Kernels::CompileStage(kNoProgs, &hot_pred);
+    ASSERT_TRUE(k_hot);
+    ASSERT_TRUE(WarmStage(k_hot, /*variant=*/0));
+    auto k_sort = JitInt64Kernels::CompileSortStage(sort_keys);
+    ASSERT_TRUE(k_sort);
+    std::vector<uint8_t> encoded(4U * k_sort->SortLayout().key_width, 0);
+    ASSERT_TRUE(k_sort->EncodeSortKeysColumns(
+        {.col_vals = kptrs, .count = 4, .out_keys = encoded.data()}));
+    const size_t live_bytes =
+        jit_detail::JitCacheRegistry::Global().TotalCachedBytes();
+    ASSERT_GT(live_bytes, 0U);
+
+    // Active caller handles must keep shared modules pinned across
+    // kReleaseCode.
+    (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX,
+                                                         Mode::kReleaseCode);
+    EXPECT_GT(jit_detail::JitCacheRegistry::Global().TotalCachedBytes(), 0U);
+  }
+
+  const size_t freed = jit_detail::JitCacheRegistry::Global().Reclaim(
+      SIZE_MAX, Mode::kReleaseCode);
+
+  EXPECT_GT(freed, 0U);
+  EXPECT_EQ(jit_detail::JitCacheRegistry::Global().TotalCachedBytes(), 0U);
+}
+
 }  // namespace tinylamb
