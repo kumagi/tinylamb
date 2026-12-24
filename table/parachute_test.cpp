@@ -380,5 +380,75 @@ TEST(ParachuteTest, CollectorGuardsAndCorruptPayloadValidation) {
             StatusCode::kCorrupt);
 }
 
+TEST(ParachuteTest, AllNullStrictCompareIsImpossibleAndNotEqualsIgnoresNulls) {
+  ParachuteFkGroup null_only;
+  null_only.child_fk_col = 0;
+  null_only.parent_pk_col = 0;
+  null_only.parent_first_pid = 11;
+  null_only.parent_layout_generation = 1;
+  null_only.attrs = {{.parent_attr_col = 1, .is_unsigned = false}};
+  const ParachuteAttrValue null_attr{.value = 0, .is_null = true};
+  ASSERT_TRUE(null_only.AddParentRow(1, {&null_attr, 1}));
+
+  ParachuteCollector null_col(2);
+  ASSERT_TRUE(null_col.AddFkGroup(std::move(null_only)));
+  null_col.BeginBlock(2);
+  null_col.ObserveBlockColumn(0, std::vector<int64_t>{1, 1}, {}, 2);
+  null_col.EndBlock();
+  const auto null_payload = null_col.Finish();
+  ASSERT_TRUE(null_payload.has_value());
+  ASSIGN_OR_ASSERT_FAIL(ParachuteIndex, null_idx,
+                        DecodeParachuteIndex(*null_payload, 1, 2));
+  const ParachuteEntry& null_entry = null_idx.entries[0];
+
+  ParachuteFkGroup mixed;
+  mixed.child_fk_col = 0;
+  mixed.parent_pk_col = 0;
+  mixed.parent_first_pid = 12;
+  mixed.parent_layout_generation = 1;
+  mixed.attrs = {{.parent_attr_col = 1, .is_unsigned = false}};
+  const ParachuteAttrValue mixed_vals[] = {
+      {.value = 0, .is_null = true},
+      {.value = 10, .is_null = false},
+  };
+  ASSERT_TRUE(mixed.AddParentRow(1, {&mixed_vals[0], 1}));
+  ASSERT_TRUE(mixed.AddParentRow(2, {&mixed_vals[1], 1}));
+
+  ParachuteCollector mixed_col(2);
+  ASSERT_TRUE(mixed_col.AddFkGroup(std::move(mixed)));
+  mixed_col.BeginBlock(2);
+  mixed_col.ObserveBlockColumn(0, std::vector<int64_t>{1, 2}, {}, 2);
+  mixed_col.EndBlock();
+  const auto mixed_payload = mixed_col.Finish();
+  ASSERT_TRUE(mixed_payload.has_value());
+  ASSIGN_OR_ASSERT_FAIL(ParachuteIndex, mixed_idx,
+                        DecodeParachuteIndex(*mixed_payload, 1, 2));
+  const ParachuteEntry& mixed_entry = mixed_idx.entries[0];
+
+  const ParachutePredicate eq10{
+      .kind = ParachutePredKind::kCompare,
+      .op = BinaryOperation::kEquals,
+      .value = 10,
+      .is_unsigned = false,
+  };
+  const ParachutePredicate neq10{
+      .kind = ParachutePredKind::kCompare,
+      .op = BinaryOperation::kNotEquals,
+      .value = 10,
+      .is_unsigned = false,
+  };
+  const auto null_eq = ParachuteCompiledFilter::Compile(null_entry, {&eq10, 1});
+  const auto null_neq =
+      ParachuteCompiledFilter::Compile(null_entry, {&neq10, 1});
+  const auto mixed_neq =
+      ParachuteCompiledFilter::Compile(mixed_entry, {&neq10, 1});
+
+  EXPECT_TRUE(null_eq.impossible);
+  EXPECT_TRUE(null_neq.impossible);
+  EXPECT_FALSE(null_eq.MayMatchBlock(null_entry, 0));
+  EXPECT_FALSE(null_neq.MayMatchBlock(null_entry, 0));
+  EXPECT_FALSE(mixed_neq.MayMatchBlock(mixed_entry, 0));
+}
+
 }  // namespace
 }  // namespace tinylamb

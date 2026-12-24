@@ -340,6 +340,7 @@ ParachuteCompiledFilter ParachuteCompiledFilter::Compile(
         }
         ClearMaskBit(&out.allow_codes, kParachuteCodeNull);
         if (!has_nonnull) {
+          SetAllNonNullBits(&out.allow_codes, false);
           break;
         }
         const uint64_t target = OrderedU64(p.value, entry.is_unsigned);
@@ -460,7 +461,7 @@ bool ParachuteCompiledFilter::MayMatchBlock(const ParachuteEntry& entry,
             if (bloom_ok && (bloom & BloomBit(p.value)) == 0U) return false;
             break;
           case BinaryOperation::kNotEquals:
-            if (!has_null && bmin == bmax && bmin == target) return false;
+            if (bmin == bmax && bmin == target) return false;
             break;
           case BinaryOperation::kLessThan:
             if (bmin >= target) return false;
