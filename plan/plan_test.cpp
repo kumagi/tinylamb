@@ -2853,14 +2853,19 @@ TEST_F(PlanTest, WaveE1SearchEffectiveDopAndRowBytesAndBudgetSplit) {
 }
 
 TEST_F(PlanTest, EffectiveEstimatedRowBytesResolvesAliases) {
+  auto make_payload_col = [](ColumnName name) {
+    Column col(std::move(name), ValueType::kVarChar);
+    col.SetMaxLength(2000);
+    return col;
+  };
   {
     TransactionContext ctx = rs_->BeginContext();
     ASSIGN_OR_ASSERT_FAIL(
         Table, tbl,
         rs_->CreateTable(
-            ctx, Schema("AliasFact", {Column("id", ValueType::kInt64),
-                                      Column("payload", ValueType::kVarChar,
-                                             Constraint(), 2000)})));
+            ctx,
+            Schema("AliasFact", {Column("id", ValueType::kInt64),
+                                 make_payload_col(ColumnName("payload"))})));
     ASSERT_SUCCESS(
         tbl.Insert(ctx.txn_, Row({Value(int64_t{1}), Value("short_val")}))
             .GetStatus());
@@ -2889,10 +2894,8 @@ TEST_F(PlanTest, EffectiveEstimatedRowBytesResolvesAliases) {
   phys_ctx.query = &q;
   phys_ctx.tables["AliasFact"] = tbl;
   phys_ctx.statistics["AliasFact"] = stats;
-  const Schema aliased_sc(
-      "", {Column(ColumnName("a", "id"), ValueType::kInt64),
-           Column(ColumnName("a", "payload"), ValueType::kVarChar, Constraint(),
-                  2000)});
+  const Schema aliased_sc("", {Column(ColumnName("a", "id"), ValueType::kInt64),
+                               make_payload_col(ColumnName("a", "payload"))});
   EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(phys_ctx, aliased_sc, kFloor),
             kExpectedMeasured);
 
@@ -2915,8 +2918,7 @@ TEST_F(PlanTest, EffectiveEstimatedRowBytesResolvesAliases) {
       kExpectedMeasured);
 
   // Unrelated empty qualifier must not guess across tables.
-  const Schema unqual_sc(
-      "", {Column("payload", ValueType::kVarChar, Constraint(), 2000)});
+  const Schema unqual_sc("", {make_payload_col(ColumnName("payload"))});
   EXPECT_EQ(cascades::EffectiveEstimatedRowBytes(alias_ctx, unqual_sc, kFloor),
             kFloor);
 

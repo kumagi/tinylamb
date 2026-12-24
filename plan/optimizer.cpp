@@ -4561,26 +4561,44 @@ ExpressionRuleSet BuildFactorOrRuleSet(const ExpressionRuleSet& base) {
 
 void FactorDisjunctivePredicatesInTree(
     normalize::LogicalNode* node,  // NOLINT(misc-no-recursion)
-    const ExpressionRewriter& rw) {
+    const ExpressionRuleSet& base_rules, const Schema& search_sc,
+    Opt<ExpressionRuleSet>* lazy_rules, Opt<ExpressionRewriter>* lazy_rw) {
   if (!node || node->sample_barrier) {
     return;
   }
+  const auto ensure_rw = [&]() -> const ExpressionRewriter* {
+    if (!lazy_rules->has_value()) {
+      lazy_rules->emplace(BuildFactorOrRuleSet(base_rules));
+      if ((*lazy_rules)->Rules().empty()) {
+        return nullptr;
+      }
+      lazy_rw->emplace(**lazy_rules);
+      (*lazy_rw)->set_schema(&search_sc, /*trust_not_null=*/false);
+    }
+    return lazy_rw->has_value() ? &(**lazy_rw) : nullptr;
+  };
   if (node->expr.operation == Op::kSelection && node->expr.predicate &&
       *node->expr.predicate && ExprHasOrNoSubquery(*node->expr.predicate)) {
-    auto rw_or =
-        rw.TryRewrite(*node->expr.predicate, RewriteContext::kPredicate);
-    if (rw_or.HasValue() && rw_or.Value() != nullptr) {
-      node->expr.predicate = rw_or.MoveValue();
+    if (const ExpressionRewriter* rw = ensure_rw(); rw != nullptr) {
+      auto rw_or =
+          rw->TryRewrite(*node->expr.predicate, RewriteContext::kPredicate);
+      if (rw_or.HasValue() && rw_or.Value() != nullptr) {
+        node->expr.predicate = rw_or.MoveValue();
+      }
     }
   }
   if (node->scan_filter && ExprHasOrNoSubquery(node->scan_filter)) {
-    auto rw_or = rw.TryRewrite(node->scan_filter, RewriteContext::kPredicate);
-    if (rw_or.HasValue() && rw_or.Value() != nullptr) {
-      node->scan_filter = rw_or.MoveValue();
+    if (const ExpressionRewriter* rw = ensure_rw(); rw != nullptr) {
+      auto rw_or =
+          rw->TryRewrite(node->scan_filter, RewriteContext::kPredicate);
+      if (rw_or.HasValue() && rw_or.Value() != nullptr) {
+        node->scan_filter = rw_or.MoveValue();
+      }
     }
   }
   for (auto& kid : node->kids) {
-    FactorDisjunctivePredicatesInTree(kid.get(), rw);
+    FactorDisjunctivePredicatesInTree(kid.get(), base_rules, search_sc,
+                                      lazy_rules, lazy_rw);
   }
 }
 
@@ -6483,13 +6501,11 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
 
   if (search_sc.ColumnCount() > 0 &&
       opts.expression_rules.Contains("factor_or_common_and")) {
-    const ExpressionRuleSet factor_rules =
-        BuildFactorOrRuleSet(opts.expression_rules);
-    if (!factor_rules.Rules().empty()) {
-      ExpressionRewriter factor_rw(factor_rules);
-      factor_rw.set_schema(&search_sc, /*trust_not_null=*/false);
-      FactorDisjunctivePredicatesInTree(query.tree.root.get(), factor_rw);
-    }
+    Opt<ExpressionRuleSet> lazy_factor_rules;
+    Opt<ExpressionRewriter> lazy_factor_rw;
+    FactorDisjunctivePredicatesInTree(query.tree.root.get(),
+                                      opts.expression_rules, search_sc,
+                                      &lazy_factor_rules, &lazy_factor_rw);
   }
   const size_t ctes_before_rbo = memo.Ctes().Count();
   std::vector<normalize::PassStats> rbo_stats;
