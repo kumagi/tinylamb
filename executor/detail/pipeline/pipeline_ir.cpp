@@ -4750,6 +4750,14 @@ StatusOr<bool> PullStreamTile(
   if (max_rows == 0) {
     return false;
   }
+  constexpr size_t kDefaultWireCapBytes = size_t{4} << 20;
+  const size_t op_b = ctx != nullptr ? ctx->OperatorBudgetBytes() : 0;
+  const size_t wire_cap_bytes =
+      op_b > 0 ? std::clamp<size_t>(op_b / 4, size_t{256} << 10,
+                                    kDefaultWireCapBytes)
+               : kDefaultWireCapBytes;
+  const size_t effective_max_rows =
+      arena.SuggestedWireRowCap(max_rows, wire_cap_bytes);
   const TileArena::Watermark mark = arena.Mark();
   TileView scratch;
   std::optional<JitBatchKernel> chain_kernel;
@@ -4763,8 +4771,8 @@ StatusOr<bool> PullStreamTile(
     StatusOr<bool> got_or =
         parallel_worker_id.has_value()
             ? src->NextTileParallel(ctx, *parallel_worker_id, arena, &cur,
-                                    max_rows)
-            : src->NextTile(ctx, arena, &cur, max_rows);
+                                    effective_max_rows)
+            : src->NextTile(ctx, arena, &cur, effective_max_rows);
     if (!got_or.HasValue()) {
       cur.Reset();
       arena.Rewind(mark);
@@ -4797,6 +4805,7 @@ StatusOr<bool> PullStreamTile(
       for (const auto& op : ops) op->ReleaseScratch();
     }
     if (!cur.Empty()) {
+      arena.RecordWireBatch(cur.Size(), cur.EstimateBytes());
       *out = std::move(cur);
       return true;
     }

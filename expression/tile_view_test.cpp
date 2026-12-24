@@ -1348,5 +1348,36 @@ TEST(TileViewTest, TileArenaResetRetainsHighWaterSlabAcrossCycles) {
   }
 }
 
+TEST(TileViewTest, WireArenaBillsOnlyOversizedSlabsAndCapsWideRows) {
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/size_t{16} << 20, 0, 0, false);
+  struct ResetGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ProcessMemoryBudget& budget;
+    ~ResetGuard() { budget.ResetForTest(0); }
+  } reset{b};
+
+  TileArena wire(nullptr, TileArenaBilling::kWire);
+  ASSERT_TRUE(wire.AllocPadded(size_t{64} << 10).HasValue());
+  EXPECT_EQ(wire.ChargedBytes(), 0U);
+  EXPECT_EQ(b.QueryUsed(), 0U);
+
+  ASSERT_TRUE(wire.AllocPadded(size_t{512} << 10).HasValue());
+  EXPECT_GT(wire.ChargedBytes(), TileArena::kMaxRetainedSlabBytes);
+  EXPECT_EQ(b.QueryUsed(), wire.ChargedBytes());
+
+  wire.Reset();
+  EXPECT_EQ(wire.ChargedBytes(), 0U);
+  EXPECT_EQ(b.QueryUsed(), 0U);
+
+  wire.RecordWireBatch(1024, size_t{64} << 20);
+  EXPECT_EQ(wire.SuggestedWireRowCap(1024, size_t{4} << 20), 64U);
+  // Subsequent batch right at cap_bytes must keep the throttled row cap rather
+  // than snapping back up to max_rows (no sawtooth oscillation).
+  wire.RecordWireBatch(64, size_t{4} << 20);
+  EXPECT_EQ(wire.SuggestedWireRowCap(1024, size_t{4} << 20), 64U);
+  wire.RecordWireBatch(1024, size_t{128} << 10);
+  EXPECT_EQ(wire.SuggestedWireRowCap(1024, size_t{4} << 20), 1024U);
+}
+
 }  // namespace
 }  // namespace tinylamb

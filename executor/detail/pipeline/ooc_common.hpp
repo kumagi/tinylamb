@@ -185,13 +185,14 @@ Status OpenStreamChain(
 // Single transient in-flight 1-batch pipeline wire arena (ADR-0004 §3 & §5):
 // G_q is partitioned across blocking sinks that accumulate input, and sinkless
 // queries run with zero grant even when the kQuery pool is full. Callers MUST
-// reset this arena per batch (retaining at most one slab <= 256 KiB) and call
-// ReleaseAll() on SpillRequested() and stage/stream end. NEVER use this for
-// retained/accumulated tiles (bill those via QueryMemoryGrant or the owning
-// sink's LocalBatchCache). OS allocation failure still yields
+// reset this arena per batch (retaining at most one slab <= 256 KiB; oversized
+// wide-row slabs are billed to kQuery hard limit via TileArenaBilling::kWire)
+// and call ReleaseAll() on SpillRequested() and stage/stream end. NEVER use
+// this for retained/accumulated tiles (bill those via QueryMemoryGrant or the
+// owning sink's LocalBatchCache). OS allocation failure still yields
 // kMemoryLimitExceeded.
 [[nodiscard]] inline TileArena MakePipelineWireArena() noexcept {
-  return TileArena(nullptr, TileArenaBilling::kExternallyAccounted);
+  return TileArena(nullptr, TileArenaBilling::kWire);
 }
 
 inline void ResetWireTile(const PipelineContext* ctx, TileArena& arena,

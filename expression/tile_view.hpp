@@ -74,6 +74,10 @@ enum class TileArenaBilling : uint8_t {
   // Use ONLY when the owning container (e.g. a sink holding a GrantGuard) has
   // already reserved the exact memory and must not be double-charged.
   kExternallyAccounted = 1,
+  // Transient 1-batch pipeline wire buffer (ADR-0004 §5, MB-5): slabs
+  // <= kMaxRetainedSlabBytes stay unbilled; oversized wide-row slabs are
+  // force-billed to kQuery so TotalUsed()/pressure see them until Reset().
+  kWire = 2,
 };
 
 // L22: 64-byte-aligned, grant-billed slab allocator with 64-byte zeroed tail
@@ -179,6 +183,20 @@ class TileArena {
   [[nodiscard]] size_t SlabAllocCountForTest() const noexcept {
     return slab_alloc_count_;
   }
+  void RecordWireBatch(uint32_t rows, size_t bytes) noexcept {
+    last_wire_rows_ = rows;
+    last_wire_bytes_ = bytes;
+  }
+  [[nodiscard]] size_t SuggestedWireRowCap(size_t max_rows,
+                                           size_t cap_bytes) const noexcept {
+    if (max_rows <= 1 || cap_bytes == 0 || last_wire_rows_ == 0 ||
+        last_wire_bytes_ == 0) {
+      return max_rows;
+    }
+    const size_t bytes_per_row =
+        std::max<size_t>(1, last_wire_bytes_ / last_wire_rows_);
+    return std::clamp<size_t>(cap_bytes / bytes_per_row, 1, max_rows);
+  }
   [[nodiscard]] TileArenaBilling Billing() const noexcept { return billing_; }
 
  private:
@@ -216,6 +234,8 @@ class TileArena {
   size_t active_slab_{0};
   size_t offset_{0};
   size_t slab_alloc_count_{0};
+  uint32_t last_wire_rows_{0};
+  size_t last_wire_bytes_{0};
 };
 
 // Q10=B / U4b: the 6 canonical TileView column encodings.

@@ -794,7 +794,9 @@ TileArena::TileArena(TileArena&& other) noexcept
       dtors_(std::move(other.dtors_)),
       active_slab_(std::exchange(other.active_slab_, 0)),
       offset_(std::exchange(other.offset_, 0)),
-      slab_alloc_count_(std::exchange(other.slab_alloc_count_, 0)) {}
+      slab_alloc_count_(std::exchange(other.slab_alloc_count_, 0)),
+      last_wire_rows_(std::exchange(other.last_wire_rows_, 0)),
+      last_wire_bytes_(std::exchange(other.last_wire_bytes_, 0)) {}
 
 TileArena& TileArena::operator=(TileArena&& other) noexcept {
   if (this != &other) {
@@ -810,12 +812,28 @@ TileArena& TileArena::operator=(TileArena&& other) noexcept {
     active_slab_ = std::exchange(other.active_slab_, 0);
     offset_ = std::exchange(other.offset_, 0);
     slab_alloc_count_ = std::exchange(other.slab_alloc_count_, 0);
+    last_wire_rows_ = std::exchange(other.last_wire_rows_, 0);
+    last_wire_bytes_ = std::exchange(other.last_wire_bytes_, 0);
   }
   return *this;
 }
 
 bool TileArena::TryCharge(size_t bytes) noexcept {
   if (bytes == 0 || billing_ == TileArenaBilling::kExternallyAccounted) {
+    return true;
+  }
+  if (billing_ == TileArenaBilling::kWire) {
+    if (bytes <= kMaxRetainedSlabBytes) {
+      return true;
+    }
+    // Bill oversized wide-row wire slabs against kQuery (hard limit only) so
+    // TotalUsed()/soft-limit pressure see bursts and extreme bursts fail with
+    // kMemoryLimitExceeded rather than OOM-killing the process.
+    if (!ProcessMemoryBudget::Global().TryReserveNoFault(MemoryPoolKind::kQuery,
+                                                         bytes, false)) {
+      return false;
+    }
+    global_reserved_ += bytes;
     return true;
   }
   try {
@@ -834,7 +852,8 @@ bool TileArena::TryCharge(size_t bytes) noexcept {
 }
 
 void TileArena::ReleaseCharge(size_t bytes) noexcept {
-  if (bytes == 0 || billing_ == TileArenaBilling::kExternallyAccounted) {
+  if (bytes == 0 || billing_ == TileArenaBilling::kExternallyAccounted ||
+      (billing_ == TileArenaBilling::kWire && bytes <= kMaxRetainedSlabBytes)) {
     return;
   }
   if (use_grant_) {
@@ -863,7 +882,10 @@ void TileArena::FreeSlabsFrom(size_t keep) noexcept {
   while (slabs_.size() > keep) {
     const Slab s = slabs_.back();
     slabs_.pop_back();
-    freed += s.capacity;
+    if (billing_ != TileArenaBilling::kWire ||
+        s.capacity > kMaxRetainedSlabBytes) {
+      freed += s.capacity;
+    }
     FreeSlabMemory(s);
   }
   ReleaseCharge(freed);
@@ -906,14 +928,18 @@ StatusOr<std::byte*> TileArena::AllocRaw(size_t bytes, size_t align) noexcept {
   auto* mem = static_cast<std::byte*>(
       ::operator new(cap, std::align_val_t{kTileAlignBytes}, std::nothrow));
   if (mem == nullptr) {
-    ReleaseCharge(cap);
+    if (billing_ != TileArenaBilling::kWire || cap > kMaxRetainedSlabBytes) {
+      ReleaseCharge(cap);
+    }
     return Status(StatusCode::kMemoryLimitExceeded);
   }
   try {
     slabs_.push_back(Slab{mem, cap});
   } catch (...) {
     FreeSlabMemory(Slab{mem, cap});
-    ReleaseCharge(cap);
+    if (billing_ != TileArenaBilling::kWire || cap > kMaxRetainedSlabBytes) {
+      ReleaseCharge(cap);
+    }
     return Status(StatusCode::kMemoryLimitExceeded);
   }
   ++slab_alloc_count_;
