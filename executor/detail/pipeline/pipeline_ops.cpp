@@ -2842,9 +2842,9 @@ bool ParallelTableScanSource::CanUseLSTableFastPath(
 bool ParallelTableScanSource::CanUseTlcsPinFastPath(
     const TlcsFile& file, const Transaction& txn) const noexcept {
   if (table_ == nullptr || file.BlockCount() == 0 || capture_positions_ ||
-      row_filter_ != nullptr || HasRuntimeFilters() ||
-      !peek_compares_.empty() || !varchar_peek_compares_.empty() ||
-      !emit_slots_.empty() ||
+      !composite_runtime_filters_.empty() ||
+      HasUncoveredBasePeeks(peek_compares_, base_peek_compare_count_,
+                            row_filter_ != nullptr) ||
       !relational_detail::ColumnarSnapshotGuard{file.LayoutGeneration(),
                                                 file.FirstPageId()}
            .AllVisible(*table_, txn)) {
@@ -4340,40 +4340,51 @@ Status ParallelTableScanSource::PackTypedBatchToTile(TypedCellBatch* batch,
             .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
             .slice_zero_padded = true,
         };
+        const uint64_t dict_id = vslot < batch->varchar_dict_ids.size() &&
+                                         batch->varchar_dict_ids[vslot] != 0
+                                     ? batch->varchar_dict_ids[vslot]
+                                     : NextTileDictId();
+        const uint64_t dict_gen = vslot < batch->varchar_dict_gens.size() &&
+                                          batch->varchar_dict_gens[vslot] != 0
+                                      ? batch->varchar_dict_gens[vslot]
+                                      : uint64_t{1};
+        const bool dict_ordered = vslot < batch->varchar_dict_ordered.size() &&
+                                  batch->varchar_dict_ordered[vslot] != 0 &&
+                                  collation != Collation::kCaseInsensitive;
         cv.meta.dict = TileDictMeta{
             .values = dict_slices,
             .dict_size = static_cast<uint32_t>(entries.size()),
             .code_bytes = code_bytes,
-            .ordered = false,
-            .dict_id = NextTileDictId(),
-            .gen = 1,
+            .ordered = dict_ordered,
+            .dict_id = dict_id,
+            .gen = dict_gen,
         };
         cols.push_back(cv);
-        } else {
-          TileColumnWriter::Options opts;
-          opts.collation = collation;
-          opts.zero_null_bitmap = any_null;
-          ASSIGN_OR_RETURN(
-              TileColumnWriter, writer,
-              TileColumnWriter::BeginFlat(
-                  arena, type, PhysType{.kind = PhysTypeKind::kSlice16},
-                  count_u32, any_null, opts));
-          StringSlice* dst = writer.DataAs<StringSlice>();
-          uint64_t* bm = writer.NullBitmap();
-          uint32_t null_count = 0;
-          for (uint32_t row = 0; row < count_u32; ++row) {
-            if (null_ptr != nullptr && null_ptr[row] != 0U) {
-              tile_detail::SetNullBit(bm, row);
-              dst[row] = StringSlice{};
-              ++null_count;
-            } else {
-              ASSIGN_OR_RETURN(StringSlice, slice,
-                               arena.StoreSlice(batch->Varchar(row, vslot)));
-              dst[row] = slice;
-            }
+      } else {
+        TileColumnWriter::Options opts;
+        opts.collation = collation;
+        opts.zero_null_bitmap = any_null;
+        ASSIGN_OR_RETURN(
+            TileColumnWriter, writer,
+            TileColumnWriter::BeginFlat(
+                arena, type, PhysType{.kind = PhysTypeKind::kSlice16},
+                count_u32, any_null, opts));
+        StringSlice* dst = writer.DataAs<StringSlice>();
+        uint64_t* bm = writer.NullBitmap();
+        uint32_t null_count = 0;
+        for (uint32_t row = 0; row < count_u32; ++row) {
+          if (null_ptr != nullptr && null_ptr[row] != 0U) {
+            tile_detail::SetNullBit(bm, row);
+            dst[row] = StringSlice{};
+            ++null_count;
+          } else {
+            ASSIGN_OR_RETURN(StringSlice, slice,
+                             arena.StoreSlice(batch->Varchar(row, vslot)));
+            dst[row] = slice;
           }
-          cols.push_back(writer.Commit(count_u32, null_count));
         }
+        cols.push_back(writer.Commit(count_u32, null_count));
+      }
     } else if (type == ValueType::kDouble) {
       TileColumnWriter::Options opts;
       opts.zero_null_bitmap = any_null;
@@ -7555,6 +7566,41 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
         ++w.tlcs_block_next;
         continue;
       }
+      if (!runtime_filters_.empty() || !varchar_runtime_filters_.empty() ||
+          !peek_compares_.empty() || !varchar_peek_compares_.empty()) {
+        const RuntimeFilterGroup* primary_rf = nullptr;
+        std::optional<slot_t> primary_rf_col;
+        std::array<std::pair<slot_t, const RuntimeFilterGroup*>, 16>
+            extra_rfs{};
+        size_t extra_n = 0;
+        for (const auto& rf : runtime_filters_) {
+          if (rf.group == nullptr || rf.type == ValueType::kDouble) {
+            continue;
+          }
+          if (primary_rf == nullptr) {
+            primary_rf = rf.group.get();
+            primary_rf_col = rf.table_col;
+          } else if (extra_n < extra_rfs.size()) {
+            extra_rfs[extra_n++] = {rf.table_col, rf.group.get()};
+          }
+        }
+        for (const auto& vf : varchar_runtime_filters_) {
+          if (vf.group != nullptr && extra_n < extra_rfs.size()) {
+            extra_rfs[extra_n++] = {vf.table_col, vf.group.get()};
+          }
+        }
+        if (!morsel_tlcs_->BlockMatchesZoneMaps(
+                bi, peek_compares_.empty() ? nullptr : &peek_compares_,
+                primary_rf, primary_rf_col,
+                varchar_peek_compares_.empty() ? nullptr
+                                               : &varchar_peek_compares_,
+                &table_->GetSchema(),
+                std::span<const std::pair<slot_t, const RuntimeFilterGroup*>>(
+                    extra_rfs.data(), extra_n))) {
+          ++w.tlcs_block_next;
+          continue;
+        }
+      }
       std::vector<std::shared_ptr<TlcsFile::BufferPin>> block_pins;
       RETURN_IF_FAIL(RunAllocSafe([&]() { block_pins.reserve(col_count); },
                                   "tlcs block pins alloc failed"));
@@ -7636,6 +7682,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
         ASSIGN_OR_RETURN(
             TileColumnView, null_cv,
             TileColumnView::MakeConstNull(col_type, phys_type, take, arena));
+        null_cv.collation = static_cast<Collation>(sc.GetCollation());
         null_cv.is_bool = (col_type == ValueType::kInt64) && sc.IsBool();
         out_cols.push_back(null_cv);
         continue;
@@ -7666,6 +7713,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
       cv.null_count = null_count;
       cv.logical_type = col_type;
       cv.phys_type = phys_type;
+      cv.collation = static_cast<Collation>(sc.GetCollation());
       cv.is_bool = (col_type == ValueType::kInt64) && sc.IsBool();
       if (col_type == ValueType::kVarChar) {
         const slot_t tc = TableColumnSlot(oc);
@@ -7707,7 +7755,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
               .values = dict_slices,
               .dict_size = static_cast<uint32_t>(dsz),
               .code_bytes = 1,
-              .ordered = dict->codes_follow_string_order,
+              .ordered = dict->codes_follow_string_order &&
+                         cv.collation != Collation::kCaseInsensitive,
               .dict_id =
                   dict->dict_id != 0
                       ? dict->dict_id
@@ -7759,6 +7808,9 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
       }
       out_cols.push_back(cv);
     }
+    const bool need_filter = row_filter_ != nullptr ||
+                             !runtime_filters_.empty() ||
+                             !varchar_runtime_filters_.empty();
     uint32_t* para_sel_buf = nullptr;
     if (has_parachute_sel) {
       ASSIGN_OR_RETURN(
@@ -7768,7 +7820,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
                   w.parachute_sel.size() * sizeof(uint32_t));
       para_sel_buf = sel_ptr;
     }
-    const Status out_st = RunAllocSafe(
+    Status out_st = RunAllocSafe(
         [&]() {
           out->Reset();
           out->SetColumns(take, std::move(out_cols));
@@ -7776,11 +7828,77 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             out->SetSelection(para_sel_buf,
                               static_cast<uint32_t>(w.parachute_sel.size()));
           }
+        },
+        "tlcs output tile alloc failed");
+    if (!out_st.ok()) {
+      out->Reset();
+      return out_st;
+    }
+    if (need_filter) {
+      const Status filter_st = FilterTileRows(ctx, *out, &w);
+      if (!filter_st.ok()) {
+        out->Reset();
+        return filter_st;
+      }
+      if (w.filter_sel.empty()) {
+        out->Reset();
+        w.tlcs_row_cursor = r0 + take;
+        if (w.tlcs_row_cursor >= w.tlcs_row_count) {
+          w.tlcs_pins.clear();
+          w.has_tlcs_block = false;
+        }
+        continue;
+      }
+      const uint32_t sel_n = static_cast<uint32_t>(w.filter_sel.size());
+      uint32_t* final_sel = nullptr;
+      if (has_parachute_sel || sel_n < take) {
+        ASSIGN_OR_RETURN(uint32_t*, sel_ptr,
+                         arena.AllocTypedPadded<uint32_t>(sel_n, false));
+        if (has_parachute_sel) {
+          for (uint32_t i = 0; i < sel_n; ++i) {
+            sel_ptr[i] = w.parachute_sel[w.filter_sel[i]];
+          }
+        } else {
+          std::memcpy(sel_ptr, w.filter_sel.data(),
+                      static_cast<size_t>(sel_n) * sizeof(uint32_t));
+        }
+        final_sel = sel_ptr;
+      }
+      out_st = RunAllocSafe(
+          [&]() {
+            if (final_sel != nullptr) {
+              out->SetSelection(final_sel, sel_n);
+            } else {
+              out->ClearSelection();
+            }
+          },
+          "tlcs filter selection alloc failed");
+      if (!out_st.ok()) {
+        out->Reset();
+        return out_st;
+      }
+    }
+    out_st = RunAllocSafe(
+        [&]() {
+          if (!emit_slots_.empty()) {
+            std::vector<TileColumnView> emit_cols;
+            emit_cols.reserve(emit_slots_.size());
+            for (size_t slot : emit_slots_) {
+              emit_cols.push_back(out->Col(slot));
+            }
+            const bool keep_sel = out->HasSelection();
+            const uint32_t* sel_data = keep_sel ? out->SelectionData() : nullptr;
+            const uint32_t sel_len = keep_sel ? out->Size() : 0;
+            out->SetColumns(take, std::move(emit_cols));
+            if (keep_sel) {
+              out->SetSelection(sel_data, sel_len);
+            }
+          }
           for (size_t oc = 0; oc < col_count; ++oc) {
             out->AddPin(BufferPin::Wrap(w.tlcs_pins[oc]));
           }
         },
-        "tlcs output tile alloc failed");
+        "tlcs output pins alloc failed");
     if (!out_st.ok()) {
       out->Reset();
       return out_st;

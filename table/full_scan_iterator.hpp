@@ -111,6 +111,9 @@ struct TypedCellBatch {
   std::vector<std::vector<uint32_t>> varchar_ends;
   std::vector<std::vector<uint8_t>> varchar_dict_codes;
   std::vector<uint8_t> varchar_dict_code_bytes;
+  std::vector<uint64_t> varchar_dict_ids;
+  std::vector<uint64_t> varchar_dict_gens;
+  std::vector<uint8_t> varchar_dict_ordered;
   std::vector<std::shared_ptr<const std::vector<std::string>>> varchar_dicts;
   size_t rows{0};
   bool any_null{false};
@@ -130,6 +133,9 @@ struct TypedCellBatch {
     varchar_ends.clear();
     varchar_dict_codes.clear();
     varchar_dict_code_bytes.clear();
+    varchar_dict_ids.clear();
+    varchar_dict_gens.clear();
+    varchar_dict_ordered.clear();
     varchar_dicts.clear();
     for (const ValueType type : slot_types) {
       if (type == ValueType::kVarChar || type == ValueType::kBytes) {
@@ -137,6 +143,9 @@ struct TypedCellBatch {
         varchar_ends.emplace_back();
         varchar_dict_codes.emplace_back();
         varchar_dict_code_bytes.push_back(1);
+        varchar_dict_ids.push_back(0);
+        varchar_dict_gens.push_back(0);
+        varchar_dict_ordered.push_back(0);
         varchar_dicts.emplace_back();
       }
     }
@@ -157,6 +166,9 @@ struct TypedCellBatch {
       codes.clear();
     }
     std::ranges::fill(varchar_dict_code_bytes, uint8_t{1});
+    std::ranges::fill(varchar_dict_ids, uint64_t{0});
+    std::ranges::fill(varchar_dict_gens, uint64_t{0});
+    std::ranges::fill(varchar_dict_ordered, uint8_t{0});
     for (auto& dict : varchar_dicts) {
       dict.reset();
     }
@@ -225,6 +237,15 @@ struct TypedCellBatch {
     varchar_dict_codes[vslot].clear();
     if (vslot < varchar_dict_code_bytes.size()) {
       varchar_dict_code_bytes[vslot] = 1;
+    }
+    if (vslot < varchar_dict_ids.size()) {
+      varchar_dict_ids[vslot] = 0;
+    }
+    if (vslot < varchar_dict_gens.size()) {
+      varchar_dict_gens[vslot] = 0;
+    }
+    if (vslot < varchar_dict_ordered.size()) {
+      varchar_dict_ordered[vslot] = 0;
     }
     varchar_dicts[vslot].reset();
   }

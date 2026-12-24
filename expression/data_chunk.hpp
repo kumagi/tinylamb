@@ -56,6 +56,9 @@ struct UnifiedVectorFormat {
   const StringSlice* strings{nullptr};
   const uint8_t* dict_codes{nullptr};
   const std::vector<std::string>* dict_entries{nullptr};
+  uint64_t dict_id{0};
+  uint64_t dict_gen{0};
+  bool dict_ordered{false};
   const ColumnVector* source{nullptr};
   uint64_t generation{0};
 
@@ -148,7 +151,8 @@ class ColumnVector {
   void AppendDictCodeBatch(
       const std::shared_ptr<const std::vector<std::string>>& dict,
       const uint8_t* codes, const uint8_t* nulls, size_t count,
-      ZoneMap* zone_map = nullptr);
+      ZoneMap* zone_map = nullptr, uint64_t dict_id = 0, uint64_t dict_gen = 0,
+      bool dict_ordered = false);
   // Initializes this column as an O(1) constant vector repeating `value`
   // `count` times without allocating per-row buffers.
   void SetConstant(const Value& value, size_t count);
@@ -407,6 +411,9 @@ class ColumnVector {
     strings_materialized_ = true;
     std::vector<uint8_t>().swap(dict_codes_);
     dict_entries_.reset();
+    dict_id_ = 0;
+    dict_gen_ = 0;
+    dict_ordered_ = false;
     dict_materialized_ = true;
     is_constant_ = false;
     const_is_null_ = false;
@@ -493,6 +500,9 @@ class ColumnVector {
   mutable bool strings_materialized_{true};
   std::shared_ptr<const std::vector<std::string>> dict_entries_;
   std::vector<uint8_t> dict_codes_;
+  uint64_t dict_id_{0};
+  uint64_t dict_gen_{0};
+  bool dict_ordered_{false};
   mutable bool dict_materialized_{true};
   mutable std::vector<Value> nested_;
   bool direct_write_active_{false};

@@ -2099,7 +2099,9 @@ bool EmitColumnarSlice(TypedCellBatch* batch, size_t count_offset, uint32_t r0,
         col.template TryEmitDictCodes<Dense>(
             r0, match_rows, n, count_offset, &batch->varchar_dicts[vslot],
             &batch->varchar_dict_codes[vslot],
-            &batch->varchar_dict_code_bytes[vslot])) {
+            &batch->varchar_dict_code_bytes[vslot],
+            &batch->varchar_dict_ids[vslot], &batch->varchar_dict_gens[vslot],
+            &batch->varchar_dict_ordered[vslot])) {
       continue;
     }
     if (batch->varchar_dicts[vslot] != nullptr) {
@@ -2418,7 +2420,9 @@ struct ColWrapper {
   bool TryEmitDictCodes(
       uint32_t r0, const uint32_t* match_rows, size_t n, size_t count_offset,
       std::shared_ptr<const std::vector<std::string>>* dst_dict,
-      std::vector<uint8_t>* dst_codes, uint8_t* dst_code_bytes) const {
+      std::vector<uint8_t>* dst_codes, uint8_t* dst_code_bytes,
+      uint64_t* dst_dict_id, uint64_t* dst_dict_gen,
+      uint8_t* dst_dict_ordered) const {
     if constexpr (!kIsLSTable) {
       return false;
     } else {
@@ -2441,6 +2445,9 @@ struct ColWrapper {
         if (*dst_dict == nullptr) {
           *dst_dict = col.dict->shared_entries;
           *dst_code_bytes = 1;
+          *dst_dict_id = col.dict->dict_id;
+          *dst_dict_gen = 1;
+          *dst_dict_ordered = col.dict->codes_follow_string_order ? 1 : 0;
         }
         const size_t old = dst_codes->size();
         dst_codes->resize(old + n);
@@ -2507,6 +2514,9 @@ struct ColWrapper {
       if (*dst_dict == nullptr) {
         *dst_dict = col.dict->shared_entries;
         *dst_code_bytes = cb;
+        *dst_dict_id = col.dict->dict_id;
+        *dst_dict_gen = 1;
+        *dst_dict_ordered = col.dict->codes_follow_string_order ? 1 : 0;
       }
       return true;
     }

@@ -602,9 +602,11 @@ StatusOr<TileColumnView> ConvertColumnFromChunk(
         .values = dict_slices,
         .dict_size = static_cast<uint32_t>(entries.size()),
         .code_bytes = 1,
-        .ordered = false,
-        .dict_id = dict_pin != nullptr ? NextTileDictId() : 0,
-        .gen = cv.Generation(),
+        .ordered = uvf.dict_ordered && coll != Collation::kCaseInsensitive,
+        .dict_id = uvf.dict_id != 0
+                       ? uvf.dict_id
+                       : (dict_pin != nullptr ? NextTileDictId() : 0),
+        .gen = uvf.dict_gen != 0 ? uvf.dict_gen : cv.Generation(),
     };
     return out;
   }

@@ -1206,6 +1206,78 @@ TEST(TileViewTest, DictNullCodesNormalizedToZero) {
   }
 }
 
+TEST(TileViewTest, DictMetadataPropagatesAcrossChunkAndTileView) {
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  auto dict = std::make_shared<const std::vector<std::string>>(
+      std::vector<std::string>{"alpha", "beta", "gamma"});
+  const std::array<uint8_t, 3> codes = {0, 1, 2};
+  const uint64_t expected_id = NextTileDictId();
+  constexpr uint64_t kExpectedGen = 7;
+
+  ColumnVector cv(ValueType::kVarChar, 3);
+  cv.AppendDictCodeBatch(dict, codes.data(), nullptr, 3, nullptr, expected_id,
+                         kExpectedGen, /*dict_ordered=*/true);
+  DataChunk cv_chunk;
+  const UnifiedVectorFormat cv_uvf = cv.ToUnifiedFormat(&cv_chunk);
+  EXPECT_EQ(cv_uvf.dict_id, expected_id);
+  EXPECT_EQ(cv_uvf.dict_gen, kExpectedGen);
+  EXPECT_TRUE(cv_uvf.dict_ordered);
+
+  ColumnVector copy_cv(ValueType::kVarChar, 3);
+  copy_cv.AppendSlice(cv, 0, 3);
+  DataChunk copy_chunk;
+  const UnifiedVectorFormat copy_uvf = copy_cv.ToUnifiedFormat(&copy_chunk);
+  EXPECT_EQ(copy_uvf.dict_id, expected_id);
+  EXPECT_EQ(copy_uvf.dict_gen, kExpectedGen);
+  EXPECT_TRUE(copy_uvf.dict_ordered);
+
+  DataChunk chunk;
+  std::vector<ColumnVector> cols;
+  cols.push_back(std::move(copy_cv));
+  chunk.AdoptColumns(std::move(cols), 3, nullptr);
+  const UnifiedVectorFormat uvf = chunk.ColumnAt(0).ToUnifiedFormat(&chunk);
+  EXPECT_EQ(uvf.dict_id, expected_id);
+  EXPECT_EQ(uvf.dict_gen, kExpectedGen);
+  EXPECT_TRUE(uvf.dict_ordered);
+
+  TileView tile;
+  ASSERT_EQ(TileViewFromDataChunk(chunk, arena, &tile), Status::kSuccess);
+  ASSERT_EQ(tile.ColumnCount(), 1U);
+  const TileColumnView& col = tile.Col(0);
+  EXPECT_EQ(col.encoding, TileEncoding::kDict);
+  EXPECT_EQ(col.meta.dict.dict_id, expected_id);
+  EXPECT_EQ(col.meta.dict.gen, kExpectedGen);
+  EXPECT_TRUE(col.meta.dict.ordered);
+
+  ColumnVector direct_cv(ValueType::kVarChar, 3);
+  direct_cv.AppendDictCodeBatch(dict, codes.data(), nullptr, 3, nullptr,
+                                expected_id, kExpectedGen,
+                                /*dict_ordered=*/true);
+  direct_cv.Reset();
+  {
+    auto dw = direct_cv.BeginDirectWrite(ValueType::kVarChar, 3);
+    (void)dw;
+    direct_cv.CommitDirectWrite(0, false);
+  }
+  DataChunk direct_chunk;
+  const UnifiedVectorFormat direct_uvf =
+      direct_cv.ToUnifiedFormat(&direct_chunk);
+  EXPECT_EQ(direct_uvf.dict_id, 0U);
+  EXPECT_EQ(direct_uvf.dict_gen, 0U);
+  EXPECT_FALSE(direct_uvf.dict_ordered);
+
+  ColumnVector ci_cv(ValueType::kVarChar, 3);
+  ASSERT_TRUE(ci_cv.RebindEmptyType(ValueType::kVarChar, false,
+                                    Collation::kCaseInsensitive));
+  DataChunk ci_chunk;
+  const UnifiedVectorFormat ci_uvf = ci_cv.ToUnifiedFormat(&ci_chunk);
+  EXPECT_EQ(ci_uvf.dict_id, 0U);
+  EXPECT_EQ(ci_uvf.dict_gen, 0U);
+  EXPECT_FALSE(ci_uvf.dict_ordered);
+  ci_cv.Reset();
+  EXPECT_EQ(ci_cv.ToUnifiedFormat(&ci_chunk).dict_id, 0U);
+}
+
 TEST(TileViewTest, ForBpFastLanesAndStride) {
   TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted, 65536);
   auto pack_fl = [](std::span<const uint64_t, fastlanes::kTileSize> deltas,

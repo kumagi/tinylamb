@@ -761,7 +761,13 @@ void ColumnVector::AppendIndexedFrom(const ColumnVector& source, size_t offset,
     }
   }
   if (keep_codes) {
+    const bool same_dict =
+        old_size > 0 && dict_entries_.get() == source.dict_entries_.get();
     dict_entries_ = source.dict_entries_;
+    dict_id_ = source.dict_id_;
+    dict_gen_ = source.dict_gen_;
+    dict_ordered_ = same_dict ? (dict_ordered_ && source.dict_ordered_)
+                              : source.dict_ordered_;
     dict_materialized_ = false;
     strings_materialized_ = false;
     dict_codes_.resize(size_);
@@ -1497,8 +1503,8 @@ void ColumnVector::MaterializeStdStrings() const {
 
 void ColumnVector::AppendDictCodeBatch(
     const std::shared_ptr<const std::vector<std::string>>& dict,
-    const uint8_t* codes, const uint8_t* nulls, size_t count,
-    ZoneMap* zone_map) {
+    const uint8_t* codes, const uint8_t* nulls, size_t count, ZoneMap* zone_map,
+    uint64_t dict_id, uint64_t dict_gen, bool dict_ordered) {
   assert(!direct_write_active_ &&
          "ColumnVector::AppendDictCodeBatch during active direct write");
   if (count == 0 || codes == nullptr || dict == nullptr || dict->empty()) {
@@ -1515,6 +1521,9 @@ void ColumnVector::AppendDictCodeBatch(
     if (dict_entries_.get() != dict.get()) {
       dict_entries_ = dict;
     }
+    dict_id_ = dict_id;
+    dict_gen_ = dict_gen;
+    dict_ordered_ = dict_ordered;
     dict_codes_.assign(codes, codes + count);
     strings_.clear();
     dict_materialized_ = false;
@@ -1804,6 +1813,9 @@ UnifiedVectorFormat ColumnVector::ToUnifiedFormat(
     uvf.format = VectorFormat::kDict8;
     uvf.dict_codes = dict_codes_.data();
     uvf.dict_entries = dict_entries_.get();
+    uvf.dict_id = dict_id_;
+    uvf.dict_gen = dict_gen_;
+    uvf.dict_ordered = dict_ordered_;
     return uvf;
   }
   uvf.format = VectorFormat::kFlat;
@@ -1904,6 +1916,9 @@ ColumnVector::DirectWrite ColumnVector::BeginDirectWrite(
   }
   strings_materialized_ = true;
   dict_entries_.reset();
+  dict_id_ = 0;
+  dict_gen_ = 0;
+  dict_ordered_ = false;
   dict_materialized_ = true;
   if (nested_.capacity() > 0) {
     std::vector<Value>().swap(nested_);
@@ -2179,6 +2194,9 @@ void ColumnVector::Reset() {
   strings_materialized_ = true;
   dict_codes_.clear();
   dict_entries_.reset();
+  dict_id_ = 0;
+  dict_gen_ = 0;
+  dict_ordered_ = false;
   dict_materialized_ = true;
   nested_.clear();
 }
