@@ -42,7 +42,8 @@ struct DecorrelateOptions {
 [[nodiscard]] bool ShouldUseMagicSetDomain(double domain_rows,
                                            double inner_rows, double inner_cost,
                                            bool inner_volatile = false,
-                                           double inner_ndv = 0.0);
+                                           double inner_ndv = 0.0,
+                                           double outer_scan_rows = 0.0);
 
 // Decorrelates a single `kApply` node using Neumann (2015/2024/2025)
 // D-Join unnesting (uncorrelated apply, D-free fast paths for Selection /

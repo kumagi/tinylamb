@@ -20,6 +20,7 @@
 #include "common/exc_shim.hpp"
 #include "common/flat_hash_map.hpp"
 #include "common/memory_budget.hpp"
+#include "common/string_util.hpp"
 #include "executor/detail/ce_feedback.hpp"
 #include "executor/detail/cost_model.hpp"
 #include "expression/expression.hpp"
@@ -496,6 +497,18 @@ class Memo {
     return found == unfiltered_relation_rows_.end() ? RelationRows(relation)
                                                     : found->second;
   }
+  void SetColumnNdvs(std::unordered_map<std::string, double> ndvs) {
+    column_ndvs_ = std::move(ndvs);
+  }
+  [[nodiscard]] std::optional<double> TryColumnNdv(
+      const std::string& relation, const std::string& column) const {
+    std::string key = AsciiToLower(relation);
+    key.push_back('.');
+    key += AsciiToLower(column);
+    const auto found = column_ndvs_.find(key);
+    return found == column_ndvs_.end() ? std::nullopt
+                                       : std::optional<double>(found->second);
+  }
   void SetJoinCardinalityCallback(join_order::JoinCardinalityFn fn) {
     join_cardinality_fn_ = std::move(fn);
   }
@@ -670,6 +683,7 @@ class Memo {
   bool has_snapshot_proof_{false};
   std::unordered_map<std::string, double> relation_rows_;
   std::unordered_map<std::string, double> unfiltered_relation_rows_;
+  std::unordered_map<std::string, double> column_ndvs_;
   join_order::JoinCardinalityFn join_cardinality_fn_{};
   plan_ir::CteRegistry ctes_{};
   CteInlineFn cte_inline_fn_{};

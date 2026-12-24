@@ -2196,6 +2196,7 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
   const bool inner_vol =
       options.inner_volatile || SubtreeHasVolatileOrSample(*inner);
   double dom_rows = options.domain_rows_hint;
+  double outer_scan_rows = options.domain_rows_hint;
   double in_rows = options.inner_rows_hint;
   double in_cost = options.inner_cost_hint;
   double in_ndv = options.inner_ndv_hint;
@@ -2205,41 +2206,91 @@ bool TryDecorrelateAggregation(NodePtr& node, JoinKind kind,
     const auto i_est = EstimateSubtreeRows(*sel_or_base->kids[0], ctx_memo);
     if (o_est.has_value() && i_est.has_value()) {
       dom_rows = *o_est;
+      outer_scan_rows = *o_est;
       in_rows = *i_est;
       const auto& w = cost_model::kDefaultWeights;
       in_cost = in_rows * (w.seq_row_scan + w.hash_build_row) * 2.5;
     }
   }
-  if (in_ndv <= 0.0 && in_rows > 0.0 && ctx_memo != nullptr) {
-    StrSet eq_inner_rels;
+  if (options.domain_rows_hint <= 0.0 && dom_rows > 0.0 &&
+      ctx_memo != nullptr && !eqs.empty()) {
+    double outer_key_ndv = 1.0;
+    bool all_outer_ndv = true;
+    StrSet seen_outer_cols;
     for (const CorrEq& eq : eqs) {
-      if (eq.inner_expr) {
-        for (const Col& c : eq.inner_expr->TouchedColumns()) {
-          if (!c.schema.empty()) {
-            eq_inner_rels.insert(c.schema);
+      if (!eq.both_cols) {
+        all_outer_ndv = false;
+        break;
+      }
+      const Str key = AsciiToLower(eq.outer_col.schema) + "." +
+                      AsciiToLower(eq.outer_col.name);
+      if (!seen_outer_cols.insert(key).second) {
+        continue;
+      }
+      const auto ndv =
+          ctx_memo->TryColumnNdv(eq.outer_col.schema, eq.outer_col.name);
+      if (!ndv.has_value() || !std::isfinite(*ndv) || *ndv <= 0.0) {
+        all_outer_ndv = false;
+        break;
+      }
+      outer_key_ndv = std::min(1e12, outer_key_ndv * std::max(1.0, *ndv));
+    }
+    if (all_outer_ndv) {
+      dom_rows = std::min(dom_rows, outer_key_ndv);
+    }
+  }
+  if (in_ndv <= 0.0 && in_rows > 0.0 && ctx_memo != nullptr) {
+    double in_col_ndv = 1.0;
+    bool all_in_col_ndv = !eqs.empty();
+    StrSet seen_inner_cols;
+    for (const CorrEq& eq : eqs) {
+      const Str key = AsciiToLower(eq.inner_col.schema) + "." +
+                      AsciiToLower(eq.inner_col.name);
+      if (!seen_inner_cols.insert(key).second) {
+        continue;
+      }
+      const auto ndv =
+          ctx_memo->TryColumnNdv(eq.inner_col.schema, eq.inner_col.name);
+      if (!ndv.has_value() || !std::isfinite(*ndv) || *ndv <= 0.0) {
+        all_in_col_ndv = false;
+        break;
+      }
+      in_col_ndv = std::min(1e12, in_col_ndv * std::max(1.0, *ndv));
+    }
+    if (all_in_col_ndv) {
+      in_ndv = std::min(in_rows, in_col_ndv);
+    } else {
+      StrSet eq_inner_rels;
+      for (const CorrEq& eq : eqs) {
+        if (eq.inner_expr) {
+          for (const Col& c : eq.inner_expr->TouchedColumns()) {
+            if (!c.schema.empty()) {
+              eq_inner_rels.insert(c.schema);
+            }
           }
         }
       }
-    }
-    if (!eq_inner_rels.empty()) {
-      double key_rel_rows = 1.0;
-      bool all_known = true;
-      for (const Str& r : eq_inner_rels) {
-        const auto rr = ctx_memo->TryRelationRows(r);
-        if (!rr.has_value() || !std::isfinite(*rr) || *rr <= 0.0) {
-          all_known = false;
-          break;
+      if (!eq_inner_rels.empty()) {
+        double key_rel_rows = 1.0;
+        bool all_known = true;
+        for (const Str& r : eq_inner_rels) {
+          const auto rr = ctx_memo->TryRelationRows(r);
+          if (!rr.has_value() || !std::isfinite(*rr) || *rr <= 0.0) {
+            all_known = false;
+            break;
+          }
+          key_rel_rows = std::min(1e12, key_rel_rows * std::max(1.0, *rr));
         }
-        key_rel_rows = std::min(1e12, key_rel_rows * std::max(1.0, *rr));
-      }
-      if (all_known) {
-        in_ndv = std::min(in_rows, key_rel_rows);
+        if (all_known) {
+          in_ndv = std::min(in_rows, key_rel_rows);
+        }
       }
     }
   }
   const bool use_magic_cost =
       options.enable_cost_based_magic_sets &&
-      ShouldUseMagicSetDomain(dom_rows, in_rows, in_cost, inner_vol, in_ndv);
+      ShouldUseMagicSetDomain(dom_rows, in_rows, in_cost, inner_vol, in_ndv,
+                              outer_scan_rows);
   const bool can_magic = CanCloneForMagicDomain(*node->kids[0]) &&
                          DemandGuardSafeToDuplicate(options.demand_guard);
   const bool use_magic =
@@ -3793,7 +3844,7 @@ size_t DecorrelateTreeTopDown(NodePtr& root,  // NOLINT(misc-no-recursion)
 
 bool ShouldUseMagicSetDomain(double domain_rows, double inner_rows,
                              double inner_cost, bool inner_volatile,
-                             double inner_ndv) {
+                             double inner_ndv, double outer_scan_rows) {
   if (inner_volatile || !std::isfinite(domain_rows) ||
       !std::isfinite(inner_rows) || !std::isfinite(inner_cost) ||
       domain_rows <= 0.0 || inner_rows <= 0.0 || inner_cost <= 0.0) {
@@ -3806,8 +3857,13 @@ bool ShouldUseMagicSetDomain(double domain_rows, double inner_rows,
     return false;
   }
   const auto& w = cost_model::kDefaultWeights;
+  const double scan_rows =
+      (std::isfinite(outer_scan_rows) && outer_scan_rows > 0.0)
+          ? outer_scan_rows
+          : domain_rows;
   const double cost_build_d =
-      domain_rows * ((2.0 * w.hash_build_row) + w.seq_row_scan);
+      (scan_rows * (w.seq_row_scan + w.hash_build_row)) +
+      (domain_rows * w.hash_build_row);
   const double cost_semi = inner_rows * w.hash_probe_row;
   return (cost_build_d + cost_semi + (sel * inner_cost)) < inner_cost;
 }

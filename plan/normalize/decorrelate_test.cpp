@@ -2276,5 +2276,33 @@ TEST(DecorrelateTest, Wave2S10ScalarProjectionOverSelectionSkipsDJoin) {
             static_cast<uint8_t>(JoinKind::kSingle));
 }
 
+TEST(DecorrelateTest, Wave2S6MagicSetsUsesRealColumnNdvAndChargesOuterRescan) {
+  // Q20-like shape: outer dim has 200 rows, inner fact has 10000 rows, real
+  // NDV(r.k) = 200 -> selectivity 200/200 = 1.0 -> must NOT emit magic_semi.
+  cascades::Memo memo = MakeSchemaMemo();
+  memo.SetRelationRows({{"o", 200.0}, {"r", 10000.0}});
+  memo.SetColumnNdvs({{"o.k", 200.0}, {"r.k", 200.0}});
+  auto sel = MakeUnaryLogicalNode(
+      LE{.operation = LO::kSelection, .predicate = EqCol("r", "k", "o", "k")},
+      MakeScan("r"));
+  auto agg = MakeUnaryLogicalNode(
+      LE{.operation = LO::kAggregation,
+         .target_list = {NamedExpression(
+             "cnt", AggregateExpressionExp(
+                        AT::kCount, ConstantValueExp(Value(int64_t{1}))))}},
+      std::move(sel));
+  LogicalTree t{.root = MakeApply(MakeScan("o"), std::move(agg),
+                                  static_cast<uint8_t>(JoinKind::kSingle))};
+  ASSERT_EQ(DecorrelateTree(t.root, &memo), 1U);
+  EXPECT_SUCCESS(VerifyLogicalTree(t));
+  EXPECT_FALSE(ContainsOp(*t.root, LO::kSemiJoin));
+
+  // Large outer scan with small distinct outer key NDV still charges scan cost.
+  EXPECT_TRUE(
+      ShouldUseMagicSetDomain(10.0, 100000.0, 1000000.0, false, 10000.0, 10.0));
+  EXPECT_FALSE(
+      ShouldUseMagicSetDomain(10.0, 100000.0, 1000000.0, false, 10000.0, 1e9));
+}
+
 }  // namespace
 }  // namespace tinylamb::normalize
