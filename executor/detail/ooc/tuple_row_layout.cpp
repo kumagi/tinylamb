@@ -78,16 +78,6 @@ Numeric128 ReadNumericSlot(const uint8_t* slot, DecimalLayout layout,
   return ReadNumeric(slot);
 }
 
-inline uint64_t CanonicalDoubleBits(double d) noexcept {
-  if (d == 0.0) {
-    return 0;  // Fold -0.0 into +0.0.
-  }
-  if (std::isnan(d)) {
-    return 0x7ff8000000000000ULL;  // Canonical quiet NaN.
-  }
-  return std::bit_cast<uint64_t>(d);
-}
-
 }  // namespace
 
 bool TupleRowLayout::CanRepresent(const Schema& schema) noexcept {
