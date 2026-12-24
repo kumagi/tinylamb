@@ -2979,6 +2979,10 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const TileView& probe_tile,
                         const JoinOutTile& out, const Slots& probe_cols,
                         bool encode) noexcept {
   const JoinKind kind = jc.spec.kind;
+  const bool build_left_mark_only =
+      jc.spec.build_left &&
+      (kind == JoinKind::kSemi || kind == JoinKind::kAnti ||
+       (kind == JoinKind::kMark && !jc.spec.mark_null_aware));
   const bool build_only_outer =
       KeepBuildUnmatched(jc.spec) && !KeepProbeUnmatched(jc.spec) &&
       !(jc.spec.build_left &&
@@ -2990,7 +2994,7 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const TileView& probe_tile,
   const bool is_mark = !jc.spec.build_left && kind == JoinKind::kMark;
   if (jc.key_mode != KeyMode::kInt64 || jc.any_null_safe ||
       jc.spec.residual_predicate != nullptr ||
-      (!build_only_outer && !is_anti && !is_mark &&
+      (!build_left_mark_only && !build_only_outer && !is_anti && !is_mark &&
        ((kind != JoinKind::kInner && kind != JoinKind::kSemi) ||
         KeepBuildUnmatched(jc.spec) || KeepProbeUnmatched(jc.spec))) ||
       probe_cols.size() != 1 || probe_cols[0] >= probe_tile.ColumnCount()) {
@@ -3216,6 +3220,10 @@ bool CanDirectArenaProbe(const JoinCtx& jc) noexcept {
     return false;
   }
   const JoinKind kind = jc.spec.kind;
+  const bool build_left_mark_only =
+      jc.spec.build_left &&
+      (kind == JoinKind::kSemi || kind == JoinKind::kAnti ||
+       (kind == JoinKind::kMark && !jc.spec.mark_null_aware));
   const bool build_only_outer =
       KeepBuildUnmatched(jc.spec) && !KeepProbeUnmatched(jc.spec) &&
       !(jc.spec.build_left &&
@@ -3225,7 +3233,7 @@ bool CanDirectArenaProbe(const JoinCtx& jc) noexcept {
       (kind == JoinKind::kAnti ||
        (kind == JoinKind::kNullAwareAnti && !jc.build_has_null_key));
   const bool is_mark = !jc.spec.build_left && kind == JoinKind::kMark;
-  if (!build_only_outer && !is_anti && !is_mark &&
+  if (!build_left_mark_only && !build_only_outer && !is_anti && !is_mark &&
       ((kind != JoinKind::kInner && kind != JoinKind::kSemi) ||
        KeepBuildUnmatched(jc.spec) || KeepProbeUnmatched(jc.spec))) {
     return false;
@@ -3384,6 +3392,57 @@ StatusOr<bool> TryProbeInt64Batch(
     const auto k = key_int_at(r);
     return index.Find(HashInt64Key(k), k, {});
   };
+
+  // Probe-only mark pass for build_left existence/mark joins (kSemi, kAnti,
+  // two-valued kMark): mark matched build rows without materializing probe
+  // output rows (final rows are emitted by DrainUnmatchedBuildRows/Tile).
+  const bool build_left_mark_only =
+      jc.spec.build_left && (is_semi || jc.spec.kind == JoinKind::kAnti ||
+                             (is_mark && !jc.spec.mark_null_aware));
+  if (build_left_mark_only) {
+    if (build_matched == nullptr || build_matched->empty() || encode ||
+        direct.mode == PipelineJoinHashIndex::DirectMode::kBitset) {
+      return false;
+    }
+    for (size_t r = *rcur; r < n; ++r) {
+      ++actual_probe;
+      if (key_is_null(r)) {
+        df_null_rej += static_cast<uint64_t>(count_small);
+        continue;
+      }
+      if (filter_rf) {
+        ++df_probe;
+        const bool rejected =
+            (batched && r < end)
+                ? (live_cursor >= live_count || live_rows[live_cursor] != r)
+                : rf->Reject(key_int_at(r));
+        if (rejected) {
+          ++df_rej;
+          continue;
+        }
+      }
+      size_t entry = find(r);
+      if (entry == kNil) {
+        df_rej += static_cast<uint64_t>(count_small);
+        continue;
+      }
+      while (entry != kNil) {
+        const uint32_t bi = static_cast<uint32_t>(index.RowIndex(entry));
+        std::atomic_ref<uint8_t> slot((*build_matched)[bi]);
+        if (slot.load(std::memory_order_relaxed) == 0) {
+          slot.store(1, std::memory_order_relaxed);
+        }
+        entry = unique_keys ? kNil : index.ChainNext(entry);
+      }
+    }
+    *rcur = n;
+    *ccur = kNil;
+    stats.actual_probe_rows += actual_probe;
+    stats.dynamic_filter_probe_rows += df_probe;
+    stats.dynamic_filter_null_rejected += df_null_rej;
+    stats.dynamic_filter_rejected += df_rej;
+    return true;
+  }
 
   // R15: vectorized 2VL/3VL mark-join probe (1 = match, 0 = false, NULL =
   // unknown when mark_null_aware and build is non-empty with probe/build NULL).
