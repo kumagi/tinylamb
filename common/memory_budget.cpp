@@ -992,14 +992,16 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
                   1, (static_cast<unsigned __int128>(remaining) * w) /
                          total_used_weight));
 #else
-    const size_t q = remaining / total_used_weight;
-    const size_t r = remaining % total_used_weight;
-    const size_t frac = static_cast<size_t>(std::min<double>(
-        static_cast<double>(remaining - q * w),
-        static_cast<double>(r) *
-            (static_cast<double>(w) / static_cast<double>(total_used_weight))));
-    const size_t share =
-        w >= total_used_weight ? remaining : std::max<size_t>(1, q * w + frac);
+    size_t share = remaining;
+    if (w < total_used_weight) {
+      const size_t q = remaining / total_used_weight;
+      const size_t r = remaining % total_used_weight;
+      const size_t frac = static_cast<size_t>(std::min<double>(
+          static_cast<double>(remaining - q * w),
+          static_cast<double>(r) * (static_cast<double>(w) /
+                                    static_cast<double>(total_used_weight))));
+      share = std::max<size_t>(1, q * w + frac);
+    }
 #endif
     (void)invoke_cb(e.cb, share);
   }

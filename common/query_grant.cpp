@@ -213,8 +213,11 @@ size_t QueryMemoryGrant::UsedBytes() const noexcept {
 }
 
 void QueryMemoryGrant::ResetSpillRequestedIfSubsided() const noexcept {
-  if (reclaim_state_ == nullptr ||
-      (reclaim_state_->spill_state.load(kAcq) & 1ULL) == 0) {
+  if (reclaim_state_ == nullptr) {
+    return;
+  }
+  const uint64_t initial_state = reclaim_state_->spill_state.load(kAcq);
+  if ((initial_state & 1ULL) == 0) {
     return;
   }
   const bool under_pressure =
@@ -223,7 +226,8 @@ void QueryMemoryGrant::ResetSpillRequestedIfSubsided() const noexcept {
       budget_ != nullptr && budget_->ActiveReleaseWaiters() > 0;
   std::scoped_lock lk(reclaim_state_->meta_mu);
   const uint64_t state = reclaim_state_->spill_state.load(kRlx);
-  if ((state & 1ULL) == 0) {
+  // Bail if a concurrent Request/clear changed spill_state while we sampled.
+  if (state != initial_state || (state & 1ULL) == 0) {
     return;
   }
   const uint64_t ef = reclaim_state_->epoch_and_flags;
@@ -321,8 +325,13 @@ bool QueryMemoryGrant::LocalBatchCache::Reserve(size_t bytes) {
     } else if (chunk != deficit && grant_->TryConsume(deficit)) {
       cached_bytes_ = 0;
     } else if (grant_->AllowAutoGrow() &&
-               !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
-               ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0) {
+               !(grant_->budget_ != nullptr
+                     ? grant_->budget_->AlwaysSpillEnabled()
+                     : ProcessMemoryBudget::Global().AlwaysSpillEnabled()) &&
+               (grant_->budget_ != nullptr
+                    ? grant_->budget_->OpMemoryOverrideBytes()
+                    : ProcessMemoryBudget::Global().OpMemoryOverrideBytes()) ==
+                   0) {
       // MB-3: on real grant exhaustion against an idle pool, grow the grant
       // dynamically before returning false / forcing a spill.
       const size_t cur = grant_->GrantedBytes();
