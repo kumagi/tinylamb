@@ -913,7 +913,11 @@ void ExternalSorter::BuildSortedOrder(const std::vector<Row>& rows,
         // When flushing a spilled run, run_bytes_ is already ~budget, so gate
         // scratch against budget itself and let QueryMemoryGrant enforce total
         // query/operator headroom instead of checking budget - run_bytes_.
-        const size_t budget = EffectiveBudgetBytes();
+        const size_t eff_budget = EffectiveBudgetBytes();
+        const size_t budget =
+            options_.merge_budget_bytes > 0
+                ? std::min(eff_budget, options_.merge_budget_bytes)
+                : eff_budget;
         const bool within_budget =
             size_ok && (budget == 0 || scratch_bytes <= budget);
         std::optional<QueryMemoryGrant::LocalBatchCache> scratch_charge;
@@ -2287,11 +2291,18 @@ Status ExternalSorter::AddRow(Row&& row) {
 
   bool row_op_reserved = false;
   bool row_grant_reserved = false;
+  const bool below_worker_floor =
+      options_.min_worker_budget_bytes > 0 &&
+      row_bytes <= options_.min_worker_budget_bytes &&
+      run_bytes_ <= options_.min_worker_budget_bytes - row_bytes;
+  const bool op_denied =
+      op_budget_cache_.Active(budget) &&
+      !(row_op_reserved = op_budget_cache_.Reserve(row_bytes, budget)) &&
+      !below_worker_floor;
   const bool need_flush =
       (always_spill && !run_rows_.empty() && run_bytes_ >= 16384) ||
       (budget > 0 && (row_bytes > budget || run_bytes_ > budget - row_bytes)) ||
-      (op_budget_cache_.Active(budget) &&
-       !(row_op_reserved = op_budget_cache_.Reserve(row_bytes, budget))) ||
+      op_denied ||
       (grant_cache_.has_value() &&
        !(row_grant_reserved = grant_cache_->Reserve(row_bytes)));
 
@@ -2305,13 +2316,14 @@ Status ExternalSorter::AddRow(Row&& row) {
     if (!row_exceeds_budget && op_budget_cache_.Active(budget)) {
       row_op_reserved = op_budget_cache_.Reserve(row_bytes, budget);
     }
-    if (!row_exceeds_budget &&
-        (!op_budget_cache_.Active(budget) || row_op_reserved) &&
-        grant_cache_.has_value()) {
+    const bool post_flush_op_ok =
+        !op_budget_cache_.Active(budget) || row_op_reserved ||
+        (options_.min_worker_budget_bytes > 0 &&
+         row_bytes <= options_.min_worker_budget_bytes);
+    if (!row_exceeds_budget && post_flush_op_ok && grant_cache_.has_value()) {
       row_grant_reserved = grant_cache_->Reserve(row_bytes);
     }
-    if (row_exceeds_budget ||
-        (op_budget_cache_.Active(budget) && !row_op_reserved) ||
+    if (row_exceeds_budget || !post_flush_op_ok ||
         (grant_cache_.has_value() && !row_grant_reserved)) {
       if (row_op_reserved) {
         op_budget_cache_.Release(row_bytes);
@@ -2504,7 +2516,10 @@ Status ExternalSorter::AdvanceMergeStream(MergeStream* stream) {
 void ExternalSorter::ComputeMergeGeometry(
     size_t* merge_fan_in_out, size_t* reader_buf_out,
     size_t* writer_buf_out) const noexcept {
-  const size_t budget = EffectiveBudgetBytes();
+  const size_t eff_budget = EffectiveBudgetBytes();
+  const size_t budget = options_.merge_budget_bytes > 0
+                            ? std::min(eff_budget, options_.merge_budget_bytes)
+                            : eff_budget;
   if (budget == 0) {
     *reader_buf_out = size_t{256} << 10;
     *writer_buf_out = size_t{256} << 10;

@@ -21939,34 +21939,97 @@ TEST(PipelineP3bTest, SortAndDistinctShareOpBudgetAcrossSkewedWorkers) {
     TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
     TileView tile;
     auto feed = [&](size_t worker_id, const std::vector<Row>& rows) {
+      TileArena local_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+      TileView local_tile;
       RowVectorSource src(rows);
       while (true) {
-        arena.Reset();
-        ASSIGN_OR_ASSERT_FAIL(bool, got,
-                              src.NextTile(&ctx, arena, &tile, 1024));
+        local_arena.Reset();
+        ASSIGN_OR_ASSERT_FAIL(
+            bool, got, src.NextTile(&ctx, local_arena, &local_tile, 1024));
         if (!got) {
           break;
         }
-        ASSERT_SUCCESS(sink.ConsumeTile(&ctx, worker_id, tile));
+        ASSERT_SUCCESS(sink.ConsumeTile(&ctx, worker_id, local_tile));
       }
     };
-    feed(0, w0_sort);
-    feed(1, w1_sort);
+    ASSERT_SUCCESS(RunParallelTasks(2, [&](size_t tid) {
+      if (tid == 0) {
+        feed(0, w0_sort);
+      } else {
+        feed(1, w1_sort);
+      }
+    }));
     ASSERT_SUCCESS(sink.Combine(&ctx));
     ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out,
                           sink.Finalize(&ctx));
     EXPECT_TRUE(sink.Spilled());
     EXPECT_GT(ctx.spill_store.Stats().bytes_written, 0U);
-    size_t got_rows = 0;
+    std::vector<int64_t> got_keys;
     while (true) {
       arena.Reset();
       ASSIGN_OR_ASSERT_FAIL(bool, got, out->NextTile(&ctx, arena, &tile, 1024));
       if (!got) {
         break;
       }
-      got_rows += tile.Size();
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        got_keys.push_back(tile.RowAt(r)[0].AsInt64());
+      }
     }
-    EXPECT_EQ(got_rows, w0_sort.size() + w1_sort.size());
+    EXPECT_EQ(got_keys.size(), w0_sort.size() + w1_sort.size());
+    EXPECT_TRUE(std::ranges::is_sorted(got_keys));
+  }
+
+  // Multi-block tuple-sort abort/drain via OnSpillRequested must release tuple
+  // bytes before AddTile reserves (SORT-D1) and emit exact sorted order.
+  {
+    const TestKnobsGuard knobs(size_t{256} << 10);
+    std::vector<Row> drain_rows;
+    drain_rows.reserve(6000);
+    for (int64_t i = 0; i < 6000; ++i) {
+      drain_rows.emplace_back(std::vector<Value>{Value(6000 - i), Value(i)});
+    }
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 2);
+    OocSortSink sink({OocSortSink::KeySpec{.expression = nullptr,
+                                           .ascending = true,
+                                           .nulls_first = std::nullopt,
+                                           .collation = Collation::kNone,
+                                           .column_slot = 0}},
+                     schema);
+    ASSERT_SUCCESS(sink.Init(&ctx, 2));
+    RowVectorSource src(drain_rows);
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    bool drained_once = false;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got, src.NextTile(&ctx, arena, &tile, 512));
+      if (!got) {
+        break;
+      }
+      ASSERT_SUCCESS(sink.ConsumeTile(&ctx, /*worker_id=*/0, tile));
+      if (!drained_once) {
+        ASSERT_SUCCESS(sink.OnSpillRequested(&ctx, /*worker_id=*/0));
+        drained_once = true;
+      }
+    }
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, out,
+                          sink.Finalize(&ctx));
+    std::vector<int64_t> got_keys;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got, out->NextTile(&ctx, arena, &tile, 1024));
+      if (!got) {
+        break;
+      }
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        got_keys.push_back(tile.RowAt(r)[0].AsInt64());
+      }
+    }
+    ASSERT_EQ(got_keys.size(), drain_rows.size());
+    EXPECT_TRUE(std::ranges::is_sorted(got_keys));
+    EXPECT_EQ(got_keys.front(), 1);
+    EXPECT_EQ(got_keys.back(), 6000);
   }
 
   // Destroying OocSortSink after Finalize() must remain safe while an

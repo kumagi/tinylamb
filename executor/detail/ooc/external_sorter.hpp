@@ -90,6 +90,14 @@ class ExternalSorter {
     // Optional refill overrides (0 = default heuristic).
     size_t grant_refill_bytes{0};
     size_t shared_op_refill_bytes{0};
+    // Optional per-worker budget bounds when multiple ExternalSorter instances
+    // share `shared_op_bytes` (0 = EffectiveBudgetBytes()).
+    // - `merge_budget_bytes` caps ComputeMergeGeometry / run-sort scratch so
+    //   parallel merges do not size O(dop * op).
+    // - `min_worker_budget_bytes` lets a starved late worker retain a small
+    //   run buffer instead of emitting single-row runs.
+    size_t merge_budget_bytes{0};
+    size_t min_worker_budget_bytes{0};
   };
 
   explicit ExternalSorter(Options options);

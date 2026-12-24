@@ -1448,6 +1448,8 @@ Status OocSortSink::Init(PipelineContext* ctx, size_t worker_count) {
             ComputeOocGrantRefillBytes(worker_floor, kMinWorkerBudget);
         opts.shared_op_bytes = shared_tuple_bytes_;
         opts.grant_refill_bytes = grant_refill;
+        opts.merge_budget_bytes = worker_floor;
+        opts.min_worker_budget_bytes = worker_floor;
         opts.shared_op_refill_bytes =
             (op_budget_ > 0 && worker_count_ > 1)
                 ? std::min(grant_refill,
@@ -1519,6 +1521,8 @@ Status OocSortSink::EnsureWorkerSorter(PipelineContext* ctx, size_t worker_id,
       ComputeOocGrantRefillBytes(worker_floor, kMinWorkerBudget);
   opts.shared_op_bytes = shared_tuple_bytes_;
   opts.grant_refill_bytes = grant_refill;
+  opts.merge_budget_bytes = worker_floor;
+  opts.min_worker_budget_bytes = worker_floor;
   opts.shared_op_refill_bytes =
       (op_budget_ > 0 && worker_count_ > 1)
           ? std::min(grant_refill,
@@ -1540,26 +1544,70 @@ Status OocSortSink::DrainWorkerTuplesToSorter(PipelineContext* ctx,
     return Status::kSuccess;
   }
   const size_t ncols = tuple_layout_.ColumnCount();
-  if (w.tuples->RowCount() > 0) {
-    RETURN_IF_FAIL(EnsureWorkerSorter(ctx, worker_id, ncols));
+  auto release_tuples = [&]() noexcept {
+    w.tuples.reset();
+    ReleaseCache(w.tuple_cache, /*reset=*/true);
+    if (shared_tuple_bytes_ != nullptr) {
+      ReleaseSharedOp(*shared_tuple_bytes_, w.tuple_bytes);
+    }
+    w.tuple_bytes = 0;
+  };
+  if (w.tuples->RowCount() == 0) {
+    release_tuples();
+    return Status::kSuccess;
+  }
+  RETURN_IF_FAIL(EnsureWorkerSorter(ctx, worker_id, ncols));
+  if (w.tuples->BlockCount() == 1) {
     TileArena block_arena = MakePipelineWireArena();
     TileView tile;
-    for (size_t b = 0; b < w.tuples->BlockCount(); ++b) {
-      RETURN_IF_FAIL(CheckOocCancel(ctx));
-      tile.Reset();
-      block_arena.Reset();
-      RETURN_IF_FAIL(w.tuples->ScatterBlockToTile(b, block_arena, &tile));
-      RETURN_IF_FAIL(w.sorter->AddTile(tile));
-    }
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    RETURN_IF_FAIL(w.tuples->ScatterBlockToTile(0, block_arena, &tile,
+                                                /*copy_strings=*/true));
+    // Free tuple buffer and shared-op reservation before AddTile reserves.
+    release_tuples();
+    const Status add_st = w.sorter->AddTile(tile);
     tile.Reset();
     block_arena.ReleaseAll();
+    return add_st;
   }
-  w.tuples.reset();
-  ReleaseCache(w.tuple_cache, /*reset=*/true);
-  if (shared_tuple_bytes_ != nullptr) {
-    ReleaseSharedOp(*shared_tuple_bytes_, w.tuple_bytes);
+  // Multi-block tuple drain: stage blocks to a temporary SpillStore segment so
+  // w.tuples and its shared_tuple_bytes_ charge are released completely before
+  // w.sorter->AddTile() reserves run memory (SORT-D1).
+  SpillSegmentWriter writer(&ctx->spill_store, SpillStore::kBlockSize);
+  TileArena block_arena = MakePipelineWireArena();
+  TileView tile;
+  std::string codec_buf;
+  for (size_t b = 0; b < w.tuples->BlockCount(); ++b) {
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    tile.Reset();
+    block_arena.Reset();
+    RETURN_IF_FAIL(w.tuples->ScatterBlockToTile(b, block_arena, &tile));
+    RETURN_IF_FAIL(WriteTile(&writer, tile, &codec_buf));
   }
-  w.tuple_bytes = 0;
+  tile.Reset();
+  block_arena.ReleaseAll();
+  ASSIGN_OR_RETURN(SpillSegmentId, seg_id, writer.Finish(false));
+  const ScopeExit drop_seg([&]() noexcept {
+    if (seg_id != kInvalidSpillSegmentId) {
+      ctx->spill_store.DropSegment(seg_id);
+    }
+  });
+  release_tuples();
+  SpillSegmentReader reader(&ctx->spill_store, seg_id, SpillStore::kBlockSize);
+  RETURN_IF_FAIL(reader.Open());
+  while (true) {
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    tile.Reset();
+    block_arena.Reset();
+    ASSIGN_OR_RETURN(bool, got,
+                     ReadTile(&reader, block_arena, &tile, &codec_buf));
+    if (!got) {
+      break;
+    }
+    RETURN_IF_FAIL(w.sorter->AddTile(tile));
+  }
+  tile.Reset();
+  block_arena.ReleaseAll();
   return Status::kSuccess;
 }
 
