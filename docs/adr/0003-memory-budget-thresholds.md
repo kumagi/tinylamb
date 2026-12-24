@@ -8,7 +8,7 @@ Status: accepted（2026-11-16 決定、2026-11-17 P1 実装済み: `common/memor
 
 現行の `ProcessMemoryBudget`（`common/memory_budget.*`）は次の値を持つ。
 
-- 上限 `M`: `TINYLAMB_MEMORY_LIMIT_BYTES`、既定 16 GiB
+- 上限 `M`: `TINYLAMB_MEMORY_LIMIT_BYTES`、既定 `min(16 GiB, max(1 GiB, phys / 2))`（ホスト/cgroup 物理メモリが取得不能な場合は 16 GiB、`auto` 時は `max(1 GiB, phys / 2)` で 16 GiB 下限なし）
 - 追跡量のソフト上限: `M` の 80%
 - RSS による打ち切り: `M` の 87.5%
 - `kStorage` の上限 `min(4 GiB, M/4)`、`kColumnar` の上限 `min(8 GiB, M/2)`（ただし `TINYLAMB_MEMORY_LIMIT_BYTES=auto` で自動スケールされた場合は 4 GiB / 8 GiB キャップを外し、それぞれ `M/4`・`M/2` を使う）、`kQuery` は上限なし

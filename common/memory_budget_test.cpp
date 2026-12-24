@@ -998,4 +998,40 @@ TEST(MemoryBudgetTest, WaiterGatedReleaseListenerSkipsWhenNoWaitersActive) {
   EXPECT_EQ(gated_hits.load(), 1U);
 }
 
+TEST(MemoryBudgetTest, DefaultAndAutoLimitsRespectPhysicalMemoryBounds) {
+  const auto saved = platform::GetEnvString("TINYLAMB_MEMORY_LIMIT_BYTES");
+  struct RestoreEnv {  // NOLINT(cppcoreguidelines-special-member-functions)
+    std::optional<std::string> limit;
+    ~RestoreEnv() {
+      if (limit.has_value()) {
+        (void)platform::SetEnv("TINYLAMB_MEMORY_LIMIT_BYTES", limit->c_str(),
+                               1);
+      } else {
+        (void)platform::UnsetEnv("TINYLAMB_MEMORY_LIMIT_BYTES");
+      }
+    }
+  } restore{.limit = saved};
+
+  const uint64_t phys = platform::PhysicalMemoryBytes();
+  ASSERT_EQ(platform::UnsetEnv("TINYLAMB_MEMORY_LIMIT_BYTES"), 0);
+  const auto def_cfg = ProcessMemoryBudget::ComputeConfigFromEnv();
+  if (phys > 0) {
+    const size_t half =
+        std::max<size_t>(size_t{1} << 30, static_cast<size_t>(phys / 2));
+    EXPECT_EQ(def_cfg.limit,
+              std::min<size_t>(ProcessMemoryBudget::kDefaultLimitBytes, half));
+  } else {
+    EXPECT_EQ(def_cfg.limit, ProcessMemoryBudget::kDefaultLimitBytes);
+  }
+
+  ASSERT_EQ(platform::SetEnv("TINYLAMB_MEMORY_LIMIT_BYTES", "auto", 1), 0);
+  const auto auto_cfg = ProcessMemoryBudget::ComputeConfigFromEnv();
+  if (phys > 0) {
+    EXPECT_EQ(auto_cfg.limit,
+              std::max<size_t>(size_t{1} << 30, static_cast<size_t>(phys / 2)));
+  } else {
+    EXPECT_EQ(auto_cfg.limit, ProcessMemoryBudget::kDefaultLimitBytes);
+  }
+}
+
 }  // namespace tinylamb

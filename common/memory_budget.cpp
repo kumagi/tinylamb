@@ -415,13 +415,22 @@ size_t ProcessMemoryBudget::ParseTempLimitBytes(const char* raw) noexcept {
 
 ProcessMemoryBudget::PoolBudgetConfig
 ProcessMemoryBudget::ComputeConfigFromEnv() noexcept {
+  const uint64_t phys = platform::PhysicalMemoryBytes();
+  const size_t phys_cap = phys > 0
+                              ? static_cast<size_t>(std::min<uint64_t>(
+                                    phys, std::numeric_limits<size_t>::max()))
+                              : 0;
   size_t default_limit = kDefaultLimitBytes;
   if (const char* env = platform::GetEnv("TINYLAMB_MEMORY_LIMIT_BYTES");
       env != nullptr && std::string_view(env) == "auto") {
-    if (const uint64_t phys = platform::PhysicalMemoryBytes(); phys > 0) {
-      default_limit =
-          std::max<size_t>(kDefaultLimitBytes, static_cast<size_t>(phys / 2));
+    if (phys_cap > 0) {
+      default_limit = std::max<size_t>(size_t{1} << 30, phys_cap / 2);
     }
+  } else if (phys_cap > 0) {
+    // Cap unset default by half of host/cgroup RAM (min 1 GiB) so containers
+    // under 32 GiB trigger spill/admission before kernel OOM-kill.
+    default_limit = std::min<size_t>(
+        kDefaultLimitBytes, std::max<size_t>(size_t{1} << 30, phys_cap / 2));
   }
   size_t lim = platform::ReadEnvUnsignedSize("TINYLAMB_MEMORY_LIMIT_BYTES",
                                              default_limit);
