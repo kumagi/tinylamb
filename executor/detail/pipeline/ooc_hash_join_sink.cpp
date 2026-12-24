@@ -1283,9 +1283,9 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
 
 constexpr uint32_t kTupleNil = std::numeric_limits<uint32_t>::max();
 
-void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
-                                       ooc::TupleDataCollection collection,
-                                       size_t parallel_dop = 1) {
+Status BuildTupleJoinIndexFromCollection(const Ctx* ctx, OocHashJoinContext& jc,
+                                         ooc::TupleDataCollection collection,
+                                         size_t parallel_dop = 1) {
   const Spec& spec = jc.spec;
   const auto& bcols = BuildCols(spec);
   const auto& pcols = ProbeCols(spec);
@@ -1293,240 +1293,279 @@ void BuildTupleJoinIndexFromCollection(OocHashJoinContext& jc,
   if (bn == 0 || !JoinCtx::FitsTupleIndex(bn)) {
     // Preserve the only copy for the row fallback if this was a direct build.
     jc.build_tuples.emplace(std::move(collection));
-    return;
+    return Status::kSuccess;
   }
-  const auto t_start = std::chrono::steady_clock::now();
-  std::vector<const uint8_t*> ptrs;
-  collection.BuildRowIndex(&ptrs);
+  return RunAllocSafe([&]() -> Status {
+    const auto t_start = std::chrono::steady_clock::now();
+    std::vector<const uint8_t*> ptrs;
+    collection.BuildRowIndex(&ptrs);
 
-  // Build 16-bit salted open-chaining hash table over TupleDataCollection.
-  size_t nbuckets = 16;
-  while (nbuckets < bn * 2) {
-    nbuckets <<= 1;
-  }
-  const size_t mask = nbuckets - 1;
-  std::vector<uint32_t> heads(nbuckets, kTupleNil);
-  std::vector<uint32_t> next(bn, kTupleNil);
-  std::vector<uint16_t> salt(bn, 0);
-  std::vector<size_t> bkey_cols(bcols.begin(), bcols.end());
-  std::vector<size_t> pkey_cols(pcols.begin(), pcols.end());
-  std::vector<size_t> key_ordinals(bkey_cols.size());
-  std::iota(key_ordinals.begin(), key_ordinals.end(), size_t{0});
+    // Build 16-bit salted open-chaining hash table over TupleDataCollection.
+    size_t nbuckets = 16;
+    while (nbuckets < bn * 2) {
+      nbuckets <<= 1;
+    }
+    const size_t mask = nbuckets - 1;
+    std::vector<uint32_t> heads(nbuckets, kTupleNil);
+    std::vector<uint32_t> next(bn, kTupleNil);
+    std::vector<uint16_t> salt(bn, 0);
+    std::vector<size_t> bkey_cols(bcols.begin(), bcols.end());
+    std::vector<size_t> pkey_cols(pcols.begin(), pcols.end());
+    std::vector<size_t> key_ordinals(bkey_cols.size());
+    std::iota(key_ordinals.begin(), key_ordinals.end(), size_t{0});
 
-  const auto& bschema = spec.build_left ? spec.left_schema : spec.right_schema;
-  bool check_unique = !jc.probe_may_promote_ci;
-  if (check_unique) {
-    for (const uint8_t ci : jc.build_key_ci) {
-      if (ci != 0) {
-        check_unique = false;
-        break;
+    const auto& bschema =
+        spec.build_left ? spec.left_schema : spec.right_schema;
+    bool check_unique = !jc.probe_may_promote_ci;
+    if (check_unique) {
+      for (const uint8_t ci : jc.build_key_ci) {
+        if (ci != 0) {
+          check_unique = false;
+          break;
+        }
       }
     }
-  }
-  if (check_unique) {
-    for (const slot_t bc : bcols) {
-      if (bc >= bschema.ColumnCount() ||
-          bschema.GetColumn(bc).Type() == ValueType::kDouble ||
-          CollationOf(bschema.GetColumn(bc).GetCollation()) ==
-              Collation::kCaseInsensitive) {
-        check_unique = false;
-        break;
+    if (check_unique) {
+      for (const slot_t bc : bcols) {
+        if (bc >= bschema.ColumnCount() ||
+            bschema.GetColumn(bc).Type() == ValueType::kDouble ||
+            CollationOf(bschema.GetColumn(bc).GetCollation()) ==
+                Collation::kCaseInsensitive) {
+          check_unique = false;
+          break;
+        }
       }
     }
-  }
-  const bool dedup_existence = check_unique && IsExistenceDedupEligible(spec);
-  enum class ChainDup : uint8_t { kNone, kExact, kTooDeep };
-  auto bucket_chain_dup = [&](uint32_t rid, uint32_t head) -> ChainDup {
-    size_t depth = 0;
-    const uint16_t rsalt = salt[rid];
-    for (uint32_t cur = head; cur != kTupleNil; cur = next[cur]) {
-      if (++depth > 16) return ChainDup::kTooDeep;
-      if (salt[cur] == rsalt &&
-          collection.Layout().IdenticalKeys(ptrs[rid], ptrs[cur], bkey_cols)) {
-        return ChainDup::kExact;
+    const bool dedup_existence = check_unique && IsExistenceDedupEligible(spec);
+    enum class ChainDup : uint8_t { kNone, kExact, kTooDeep };
+    auto bucket_chain_dup = [&](uint32_t rid, uint32_t head) -> ChainDup {
+      size_t depth = 0;
+      const uint16_t rsalt = salt[rid];
+      for (uint32_t cur = head; cur != kTupleNil; cur = next[cur]) {
+        if (++depth > 16) return ChainDup::kTooDeep;
+        if (salt[cur] == rsalt && collection.Layout().IdenticalKeys(
+                                      ptrs[rid], ptrs[cur], bkey_cols)) {
+          return ChainDup::kExact;
+        }
       }
-    }
-    return ChainDup::kNone;
-  };
-  const size_t nblocks = collection.BlockCount();
-  const size_t workers = (bn >= 32768 && parallel_dop > 1 && nblocks > 1)
-                             ? std::min(parallel_dop, nblocks)
-                             : 1;
-  if (workers > 1) {
-    std::vector<size_t> block_bases(nblocks, 0);
-    for (size_t b = 1; b < nblocks; ++b) {
-      block_bases[b] = block_bases[b - 1] + collection.RowsInBlock(b - 1);
-    }
-    // Partition buckets into `nparts` disjoint power-of-two ranges so each
-    // partition's open-chaining heads[] are written without locks.
-    size_t nparts = 1;
-    while (nparts * 2 <= workers * 2 && nparts * 2 <= nbuckets) {
-      nparts <<= 1;
-    }
-    const size_t part_shift = std::countr_zero(nbuckets / nparts);
-    struct BucketEntry {
-      uint32_t bucket;
-      uint32_t rid;
+      return ChainDup::kNone;
     };
-    std::vector<std::vector<std::vector<BucketEntry>>> staged(workers);
-    for (auto& ws : staged) {
-      ws.resize(nparts);
-    }
-    std::atomic<bool> any_null{false};
-    std::atomic<bool> gather_failed{false};
-    const Status hash_st = RunParallelTasks(workers, [&](size_t tid) {
-      const size_t b_lo = (nblocks * tid) / workers;
-      const size_t b_hi = (nblocks * (tid + 1)) / workers;
-      TileArena blk_arena = MakePipelineWireArena();
-      TileView blk;
-      std::vector<uint64_t> hashes;
-      std::vector<uint8_t> has_null;
-      auto& local_parts = staged[tid];
-      bool local_null = false;
-      for (size_t b = b_lo; b < b_hi; ++b) {
-        if (gather_failed.load(std::memory_order_relaxed)) return;
-        const size_t row_base = block_bases[b];
-        const size_t cnt = collection.RowsInBlock(b);
-        blk.Reset();
-        blk_arena.Reset();
-        if (!collection
-                 .GatherRowsToTile(std::span(ptrs).subspan(row_base, cnt),
-                                   blk_arena, &blk,
-                                   std::span<const size_t>(bkey_cols),
-                                   /*copy_strings=*/false)
-                 .ok()) {
-          gather_failed.store(true, std::memory_order_relaxed);
-          return;
+    const size_t nblocks = collection.BlockCount();
+    const size_t workers = (bn >= 32768 && parallel_dop > 1 && nblocks > 1)
+                               ? std::min(parallel_dop, nblocks)
+                               : 1;
+    if (workers > 1) {
+      std::vector<size_t> block_bases(nblocks, 0);
+      for (size_t b = 1; b < nblocks; ++b) {
+        block_bases[b] = block_bases[b - 1] + collection.RowsInBlock(b - 1);
+      }
+      // Partition buckets into `nparts` disjoint power-of-two ranges so each
+      // partition's open-chaining heads[] are written without locks.
+      size_t nparts = 1;
+      while (nparts * 2 <= workers * 2 && nparts * 2 <= nbuckets) {
+        nparts <<= 1;
+      }
+      const size_t part_shift = std::countr_zero(nbuckets / nparts);
+      struct BucketEntry {
+        uint32_t bucket;
+        uint32_t rid;
+      };
+      std::vector<std::vector<std::vector<BucketEntry>>> staged(workers);
+      for (auto& ws : staged) {
+        ws.resize(nparts);
+      }
+      std::atomic<bool> any_null{false};
+      std::atomic<bool> gather_failed{false};
+      std::atomic<bool> worker_failed{false};
+      std::mutex err_mu;
+      Status first_err = Status::kSuccess;
+      auto record_err = [&](Status st) {
+        worker_failed.store(true, std::memory_order_relaxed);
+        std::scoped_lock lock(err_mu);
+        if (first_err.ok()) {
+          first_err = std::move(st);
         }
-        hashes.resize(cnt);
-        has_null.resize(cnt);
-        ooc::HashTupleKeys(blk, key_ordinals, hashes.data(), has_null.data());
-        for (size_t i = 0; i < cnt; ++i) {
-          if (has_null[i] != 0) {
-            local_null = true;
-            continue;
-          }
-          const uint32_t rid = static_cast<uint32_t>(row_base + i);
-          const uint64_t h = hashes[i];
-          salt[rid] = HashSpec::Salt16(h);
-          const uint32_t bucket =
-              static_cast<uint32_t>(HashSpec::Bucket(h, mask));
-          local_parts[bucket >> part_shift].push_back({bucket, rid});
-        }
-      }
-      if (local_null) {
-        any_null.store(true, std::memory_order_relaxed);
-      }
-    });
-    if (hash_st.ok() && !gather_failed.load(std::memory_order_relaxed)) {
-      if (any_null.load(std::memory_order_relaxed)) {
-        jc.build_has_null_key = true;
-      }
-      std::atomic<bool> unique_flag{check_unique};
-      const Status link_st = RunParallelTasks(nparts, [&](size_t p) {
-        for (size_t tid = 0; tid < workers; ++tid) {
-          for (const BucketEntry& e : staged[tid][p]) {
-            if ((dedup_existence ||
-                 unique_flag.load(std::memory_order_relaxed)) &&
-                heads[e.bucket] != kTupleNil) {
-              const ChainDup dup = bucket_chain_dup(e.rid, heads[e.bucket]);
-              if (dup == ChainDup::kExact && dedup_existence) {
+      };
+      const Status hash_st = RunParallelTasks(workers, [&](size_t tid) {
+        const Status wst = RunAllocSafe([&]() -> Status {
+          const size_t b_lo = (nblocks * tid) / workers;
+          const size_t b_hi = (nblocks * (tid + 1)) / workers;
+          TileArena blk_arena = MakePipelineWireArena();
+          TileView blk;
+          std::vector<uint64_t> hashes;
+          std::vector<uint8_t> has_null;
+          auto& local_parts = staged[tid];
+          bool local_null = false;
+          for (size_t b = b_lo; b < b_hi; ++b) {
+            if (gather_failed.load(std::memory_order_relaxed) ||
+                worker_failed.load(std::memory_order_relaxed)) {
+              return Status::kSuccess;
+            }
+            RETURN_IF_FAIL(PollCancel(ctx, b, 0U));
+            const size_t row_base = block_bases[b];
+            const size_t cnt = collection.RowsInBlock(b);
+            blk.Reset();
+            blk_arena.Reset();
+            if (!collection
+                     .GatherRowsToTile(std::span(ptrs).subspan(row_base, cnt),
+                                       blk_arena, &blk,
+                                       std::span<const size_t>(bkey_cols),
+                                       /*copy_strings=*/false)
+                     .ok()) {
+              gather_failed.store(true, std::memory_order_relaxed);
+              return Status::kSuccess;
+            }
+            hashes.resize(cnt);
+            has_null.resize(cnt);
+            ooc::HashTupleKeys(blk, key_ordinals, hashes.data(),
+                               has_null.data());
+            for (size_t i = 0; i < cnt; ++i) {
+              if (has_null[i] != 0) {
+                local_null = true;
                 continue;
               }
-              if (dup != ChainDup::kNone) {
-                unique_flag.store(false, std::memory_order_relaxed);
-              }
+              const uint32_t rid = static_cast<uint32_t>(row_base + i);
+              const uint64_t h = hashes[i];
+              salt[rid] = HashSpec::Salt16(h);
+              const uint32_t bucket =
+                  static_cast<uint32_t>(HashSpec::Bucket(h, mask));
+              local_parts[bucket >> part_shift].push_back({bucket, rid});
             }
-            next[e.rid] = heads[e.bucket];
-            heads[e.bucket] = e.rid;
           }
+          if (local_null) {
+            any_null.store(true, std::memory_order_relaxed);
+          }
+          return Status::kSuccess;
+        });
+        if (!wst.ok()) {
+          record_err(wst);
         }
       });
-      if (link_st.ok()) {
-        jc.build_tuples.emplace(std::move(collection));
-        jc.build_tuple_ptrs = std::move(ptrs);
-        jc.tuple_ht_heads = std::move(heads);
-        jc.tuple_ht_next = std::move(next);
-        jc.tuple_ht_salt = std::move(salt);
-        jc.tuple_build_keys = std::move(bkey_cols);
-        jc.tuple_probe_keys = std::move(pkey_cols);
-        jc.tuple_keys_unique = unique_flag.load(std::memory_order_relaxed);
-        jc.tuple_index_ready = true;
-        return;
+      if (worker_failed.load(std::memory_order_relaxed)) {
+        return first_err;
       }
+      if (hash_st.ok() && !gather_failed.load(std::memory_order_relaxed)) {
+        if (any_null.load(std::memory_order_relaxed)) {
+          jc.build_has_null_key = true;
+        }
+        std::atomic<bool> unique_flag{check_unique};
+        const Status link_st = RunParallelTasks(nparts, [&](size_t p) {
+          size_t seen = 0;
+          for (size_t tid = 0; tid < workers; ++tid) {
+            for (const BucketEntry& e : staged[tid][p]) {
+              if (worker_failed.load(std::memory_order_relaxed)) return;
+              const Status cst = PollCancel(ctx, seen++);
+              if (!cst.ok()) {
+                record_err(cst);
+                return;
+              }
+              if ((dedup_existence ||
+                   unique_flag.load(std::memory_order_relaxed)) &&
+                  heads[e.bucket] != kTupleNil) {
+                const ChainDup dup = bucket_chain_dup(e.rid, heads[e.bucket]);
+                if (dup == ChainDup::kExact && dedup_existence) {
+                  continue;
+                }
+                if (dup != ChainDup::kNone) {
+                  unique_flag.store(false, std::memory_order_relaxed);
+                }
+              }
+              next[e.rid] = heads[e.bucket];
+              heads[e.bucket] = e.rid;
+            }
+          }
+        });
+        if (worker_failed.load(std::memory_order_relaxed)) {
+          return first_err;
+        }
+        if (link_st.ok()) {
+          jc.build_tuples.emplace(std::move(collection));
+          jc.build_tuple_ptrs = std::move(ptrs);
+          jc.tuple_ht_heads = std::move(heads);
+          jc.tuple_ht_next = std::move(next);
+          jc.tuple_ht_salt = std::move(salt);
+          jc.tuple_build_keys = std::move(bkey_cols);
+          jc.tuple_probe_keys = std::move(pkey_cols);
+          jc.tuple_keys_unique = unique_flag.load(std::memory_order_relaxed);
+          jc.tuple_index_ready = true;
+          return Status::kSuccess;
+        }
+      }
+      heads.assign(nbuckets, kTupleNil);
+      next.assign(bn, kTupleNil);
     }
-    heads.assign(nbuckets, kTupleNil);
-    next.assign(bn, kTupleNil);
-  }
 
-  std::vector<uint64_t> hashes;
-  std::vector<uint8_t> has_null;
-  size_t row_base = 0;
-  TileArena blk_arena = MakePipelineWireArena();
-  TileView blk;
-  for (size_t b = 0; b < nblocks; ++b) {
-    const size_t cnt = collection.RowsInBlock(b);
-    blk.Reset();
-    blk_arena.Reset();
-    if (!collection
-             .GatherRowsToTile(std::span(ptrs).subspan(row_base, cnt),
-                               blk_arena, &blk,
-                               std::span<const size_t>(bkey_cols),
-                               /*copy_strings=*/false)
-             .ok()) {
-      jc.build_tuples.emplace(std::move(collection));
-      return;
-    }
-    hashes.resize(cnt);
-    has_null.resize(cnt);
-    ooc::HashTupleKeys(blk, key_ordinals, hashes.data(), has_null.data());
-    for (size_t i = 0; i < cnt; ++i) {
-      if (has_null[i] != 0) {
-        jc.build_has_null_key = true;
-        continue;
+    std::vector<uint64_t> hashes;
+    std::vector<uint8_t> has_null;
+    size_t row_base = 0;
+    TileArena blk_arena = MakePipelineWireArena();
+    TileView blk;
+    for (size_t b = 0; b < nblocks; ++b) {
+      RETURN_IF_FAIL(PollCancel(ctx, b, 0U));
+      const size_t cnt = collection.RowsInBlock(b);
+      blk.Reset();
+      blk_arena.Reset();
+      if (!collection
+               .GatherRowsToTile(std::span(ptrs).subspan(row_base, cnt),
+                                 blk_arena, &blk,
+                                 std::span<const size_t>(bkey_cols),
+                                 /*copy_strings=*/false)
+               .ok()) {
+        jc.build_tuples.emplace(std::move(collection));
+        return Status::kSuccess;
       }
-      const uint32_t rid = static_cast<uint32_t>(row_base + i);
-      const uint64_t h = hashes[i];
-      salt[rid] = HashSpec::Salt16(h);
-      const size_t bucket = HashSpec::Bucket(h, mask);
-      if ((dedup_existence || check_unique) && heads[bucket] != kTupleNil) {
-        const ChainDup dup = bucket_chain_dup(rid, heads[bucket]);
-        if (dup == ChainDup::kExact && dedup_existence) {
+      hashes.resize(cnt);
+      has_null.resize(cnt);
+      ooc::HashTupleKeys(blk, key_ordinals, hashes.data(), has_null.data());
+      for (size_t i = 0; i < cnt; ++i) {
+        if (has_null[i] != 0) {
+          jc.build_has_null_key = true;
           continue;
         }
-        if (dup != ChainDup::kNone) {
-          check_unique = false;
+        const uint32_t rid = static_cast<uint32_t>(row_base + i);
+        const uint64_t h = hashes[i];
+        salt[rid] = HashSpec::Salt16(h);
+        const size_t bucket = HashSpec::Bucket(h, mask);
+        if ((dedup_existence || check_unique) && heads[bucket] != kTupleNil) {
+          const ChainDup dup = bucket_chain_dup(rid, heads[bucket]);
+          if (dup == ChainDup::kExact && dedup_existence) {
+            continue;
+          }
+          if (dup != ChainDup::kNone) {
+            check_unique = false;
+          }
         }
+        next[rid] = heads[bucket];
+        heads[bucket] = rid;
       }
-      next[rid] = heads[bucket];
-      heads[bucket] = rid;
+      row_base += cnt;
     }
-    row_base += cnt;
-  }
-  const auto elapsed_ns = static_cast<uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now() - t_start)
-          .count());
-  OocQueryScope::RecordSerialWorkNs(elapsed_ns);
+    const auto elapsed_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t_start)
+            .count());
+    OocQueryScope::RecordSerialWorkNs(elapsed_ns);
 
-  jc.build_tuples.emplace(std::move(collection));
-  jc.build_tuple_ptrs = std::move(ptrs);
-  jc.tuple_ht_heads = std::move(heads);
-  jc.tuple_ht_next = std::move(next);
-  jc.tuple_ht_salt = std::move(salt);
-  jc.tuple_build_keys = std::move(bkey_cols);
-  jc.tuple_probe_keys = std::move(pkey_cols);
-  jc.tuple_keys_unique = check_unique;
-  jc.tuple_index_ready = true;
+    jc.build_tuples.emplace(std::move(collection));
+    jc.build_tuple_ptrs = std::move(ptrs);
+    jc.tuple_ht_heads = std::move(heads);
+    jc.tuple_ht_next = std::move(next);
+    jc.tuple_ht_salt = std::move(salt);
+    jc.tuple_build_keys = std::move(bkey_cols);
+    jc.tuple_probe_keys = std::move(pkey_cols);
+    jc.tuple_keys_unique = check_unique;
+    jc.tuple_index_ready = true;
+    return Status::kSuccess;
+  });
 }
 
-void TryBuildTupleJoinIndex(OocHashJoinContext& jc, size_t mem_bytes,
-                            size_t budget) {
+Status TryBuildTupleJoinIndex(const Ctx* ctx, OocHashJoinContext& jc,
+                              size_t mem_bytes, size_t budget) {
   const Spec& spec = jc.spec;
   if (jc.build_tile.has_value() || jc.build_rows.empty() ||
       !JoinCtx::FitsTupleIndex(jc.build_rows.size()) || jc.any_null_safe ||
       (spec.residual_predicate && !jc.tuple_residual)) {
-    return;
+    return Status::kSuccess;
   }
   const bool is_semi = (spec.kind == JoinKind::kSemi && !spec.build_left);
   const bool is_anti =
@@ -1537,39 +1576,39 @@ void TryBuildTupleJoinIndex(OocHashJoinContext& jc, size_t mem_bytes,
       (spec.kind == JoinKind::kLeftOuter ||
        spec.kind == JoinKind::kRightOuter || spec.kind == JoinKind::kFullOuter);
   if (spec.kind != JoinKind::kInner && !is_semi && !is_anti && !is_outer) {
-    return;
+    return Status::kSuccess;
   }
   const auto& bcols = BuildCols(spec);
   const auto& pcols = ProbeCols(spec);
   if (bcols.empty() || bcols.size() != pcols.size()) {
-    return;
+    return Status::kSuccess;
   }
   for (uint8_t ci : jc.build_key_ci) {
     if (ci != 0) {
-      return;
+      return Status::kSuccess;
     }
   }
   const Schema& bschema = BuildSchema(spec);
   const Schema& pschema = ProbeSchema(spec);
   if (bschema.ColumnCount() == 0 ||
       !ooc::TupleRowLayout::CanRepresent(bschema)) {
-    return;
+    return Status::kSuccess;
   }
   for (size_t k = 0; k < bcols.size(); ++k) {
     if (bcols[k] >= bschema.ColumnCount() ||
         pcols[k] >= pschema.ColumnCount()) {
-      return;
+      return Status::kSuccess;
     }
     const Column& bc = bschema.GetColumn(bcols[k]);
     const Column& pc = pschema.GetColumn(pcols[k]);
     if (bc.Type() != pc.Type() || bc.IsUnsigned() != pc.IsUnsigned() ||
         bc.GetCollation() != 0 || pc.GetCollation() != 0) {
-      return;
+      return Status::kSuccess;
     }
   }
   ooc::TupleRowLayout layout;
   if (!layout.Initialize(bschema, spec.build_left)) {
-    return;
+    return Status::kSuccess;
   }
   ooc::TupleDataCollection collection(layout);
   TileArena tmp_arena = MakePipelineWireArena();
@@ -1586,11 +1625,21 @@ void TryBuildTupleJoinIndex(OocHashJoinContext& jc, size_t mem_bytes,
     if (WillAdd2Exceed(mem_bytes, reserved, bytes, budget) ||
         (jc.resident_grant_cache && !jc.resident_grant_cache->Reserve(bytes)))
       return false;
+    bool appended = false;
+    const Status ast = RunAllocSafe([&]() -> Status {
+      appended = collection.AppendTile(tmp);
+      return Status::kSuccess;
+    });
+    if (!ast.ok() || !appended) {
+      if (jc.resident_grant_cache) jc.resident_grant_cache->Release(bytes);
+      return false;
+    }
     reserved += bytes;
-    return collection.AppendTile(tmp);
+    return true;
   };
   for (size_t base = 0; base < jc.build_rows.size();
        base += kDefaultVectorSize) {
+    RETURN_IF_FAIL(PollCancel(ctx, base, 0U));
     const size_t take =
         std::min<size_t>(kDefaultVectorSize, jc.build_rows.size() - base);
     tmp.Reset();
@@ -1603,23 +1652,27 @@ void TryBuildTupleJoinIndex(OocHashJoinContext& jc, size_t mem_bytes,
       const size_t i = base + j;
       const Row& r = jc.build_rows[i];
       if (r.Count() != bschema.ColumnCount()) {
-        return;
+        return Status::kSuccess;
       }
       const RowPosition pos = spec.build_left && i < jc.build_positions.size()
                                   ? jc.build_positions[i]
                                   : RowPosition{};
       if (!builder.AppendRow(r, pos).ok()) {
-        return;
+        return Status::kSuccess;
       }
     }
     if (!builder.Finish(&tmp).ok() || !append()) {
-      return;
+      return Status::kSuccess;
     }
   }
   tmp.Reset();
   tmp_arena.ReleaseAll();
-  BuildTupleJoinIndexFromCollection(jc, std::move(collection));
-  rollback.Release();
+  const Status st =
+      BuildTupleJoinIndexFromCollection(ctx, jc, std::move(collection));
+  if (st.ok()) {
+    rollback.Release();
+  }
+  return st;
 }
 
 bool CanProbeTupleBatch(const JoinCtx& jc,
@@ -6638,7 +6691,17 @@ Status OocSemiProbeIntakeSink::ConsumeTile(PipelineContext* ctx,
       ReleaseCache(CachePtr(grant_cache_));
       break;
     }
-    domain_->Insert(key_hash, 0, key_scratch_, domain_keys_++);
+    const Status ins_st = RunAllocSafe([&]() -> Status {
+      domain_->Insert(key_hash, 0, key_scratch_, domain_keys_);
+      return Status::kSuccess;
+    });
+    if (!ins_st.ok()) {
+      if (grant_cache_.has_value()) {
+        grant_cache_->Release(est);
+      }
+      return ins_st;
+    }
+    ++domain_keys_;
     domain_bytes_ += est;
     ObserveOocPeakMemory(domain_bytes_, &last_reported_peak_bytes_);
   }
@@ -6673,9 +6736,26 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSemiProbeIntakeSink::Finalize(
   if (domain_capped_) {
     jc.semi_reduction_probe_keys = 0;
     jc.semi_reduction_description = "fallback=domain_cap";
+  } else if (domain_keys_ > 0 && grant_cache_.has_value() &&
+             !grant_cache_->Reserve(domain_keys_)) {
+    domain_.reset();
+    domain_bytes_ = 0;
+    jc.semi_reduction_probe_keys = 0;
+    jc.semi_reduction_description = "fallback=domain_cap";
   } else {
+    const Status ord_st = RunAllocSafe([&]() -> Status {
+      jc.semi_kept_ordinals.assign(domain_keys_, 0);
+      return Status::kSuccess;
+    });
+    if (!ord_st.ok()) {
+      if (domain_keys_ > 0 && grant_cache_.has_value()) {
+        grant_cache_->Release(domain_keys_);
+      }
+      return ord_st;
+    }
+    domain_bytes_ += domain_keys_;
+    ObserveOocPeakMemory(domain_bytes_, &last_reported_peak_bytes_);
     jc.semi_probe_domain = std::move(domain_);
-    jc.semi_kept_ordinals.assign(domain_keys_, 0);
     jc.semi_reduction_probe_keys = domain_keys_;
     jc.semi_reduction_description =
         domain_keys_ == 0 ? "empty_probe_domain" : "probe_key_domain";
@@ -8149,7 +8229,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     const size_t tuple_dop = (ctx != nullptr && ctx->permitted_dop > 1)
                                  ? ParallelWorkerCount(ctx->permitted_dop)
                                  : 1;
-    BuildTupleJoinIndexFromCollection(jc, std::move(merged), tuple_dop);
+    RETURN_IF_FAIL(BuildTupleJoinIndexFromCollection(ctx, jc, std::move(merged),
+                                                     tuple_dop));
     if (jc.tuple_index_ready) {
       jc.finalized = true;
       RuntimeFilterBuilder builder(RuntimeFilterBuilder::kMaxJoinTrackedKeys);
@@ -8269,7 +8350,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocHashBuildSink::Finalize(
     jc.build_matched.assign(n, 0);
   }
   RETURN_IF_FAIL(TryBuildColumnarBuildChunk(ctx, jc, mem_bytes_));
-  TryBuildTupleJoinIndex(jc, mem_bytes_, budget_bytes_);
+  RETURN_IF_FAIL(TryBuildTupleJoinIndex(ctx, jc, mem_bytes_, budget_bytes_));
   RETURN_IF_FAIL(BuildDictCodeJoinIndex(ctx, jc, &build_dict_, &mem_bytes_,
                                         budget_bytes_));
   jc.resident_guard = std::move(consumer_guard_);
