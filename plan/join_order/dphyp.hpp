@@ -58,13 +58,25 @@ struct RelHyperEdge {
 };
 
 struct RelHyperGraph {
+  // Optional per-edge column-key pair `(lhs_col, rhs_col)` for inner
+  // column-equality predicates (identical keys denote the same column). When
+  // provided parallel to `cdc_edges`, `FromCdcEdges` computes DSU-based
+  // `equiv_class` IDs matching `Memo::BuildRelHyperGraph` so transitive inner
+  // equi-joins do not multiply selectivity redundantly.
+  struct EquivColPair {
+    uint64_t lhs_col{0};
+    uint64_t rhs_col{0};
+    bool valid{false};
+  };
+
   size_t num_relations{0};
   std::vector<double> base_rows;
   std::vector<RelHyperEdge> edges;
 
   [[nodiscard]] static RelHyperGraph FromCdcEdges(
       size_t num_relations, std::vector<double> base_rows,
-      const std::vector<CdcEdge>& cdc_edges) {
+      const std::vector<CdcEdge>& cdc_edges,
+      std::span<const EquivColPair> equiv_pairs = {}) {
     RelHyperGraph g;
     g.num_relations = num_relations;
     g.base_rows = std::move(base_rows);
@@ -77,6 +89,50 @@ struct RelHyperGraph {
           .rules = ce.rules,
           .selectivity = ce.selectivity,
       });
+    }
+    if (equiv_pairs.size() == cdc_edges.size() && !cdc_edges.empty()) {
+      std::unordered_map<uint64_t, size_t> col_idx;
+      std::vector<size_t> dsu;
+      const auto get_col = [&](uint64_t key) -> size_t {
+        const auto [it, ins] = col_idx.emplace(key, dsu.size());
+        if (ins) {
+          dsu.push_back(it->second);
+        }
+        return it->second;
+      };
+      const auto dsu_find = [&](size_t x) {
+        while (dsu[x] != x) {
+          dsu[x] = dsu[dsu[x]];
+          x = dsu[x];
+        }
+        return x;
+      };
+      constexpr size_t kNoEc = std::numeric_limits<size_t>::max();
+      std::vector<size_t> edge_dsu_col(cdc_edges.size(), kNoEc);
+      for (size_t i = 0; i < cdc_edges.size(); ++i) {
+        if (cdc_edges[i].kind == JoinKind::kInner &&
+            cdc_edges[i].rules.empty() && equiv_pairs[i].valid) {
+          const size_t a = dsu_find(get_col(equiv_pairs[i].lhs_col));
+          const size_t b = dsu_find(get_col(equiv_pairs[i].rhs_col));
+          if (a != b) {
+            dsu[b] = a;
+          }
+          edge_dsu_col[i] = a;
+        }
+      }
+      std::unordered_map<size_t, int32_t> root_to_ec;
+      int32_t next_ec = 0;
+      for (size_t i = 0; i < g.edges.size(); ++i) {
+        if (edge_dsu_col[i] == kNoEc) {
+          continue;
+        }
+        const size_t r = dsu_find(edge_dsu_col[i]);
+        const auto [it, ins] = root_to_ec.emplace(r, next_ec);
+        if (ins) {
+          ++next_ec;
+        }
+        g.edges[i].equiv_class = it->second;
+      }
     }
     return g;
   }
@@ -130,7 +186,8 @@ struct DpHypOptions {
   JoinCardinalityFn cardinality_fn{};
   JoinCostFn cost_fn{};
   // Optional hook invoked for each valid, conflict-free (lhs, rhs) join node
-  // produced during exact single-component DPhyp (N <= 64).
+  // produced during exact DPhyp (N <= 64), including per-component cuts and
+  // cross-component merges on disconnected graphs.
   EmitPairFn emit_pair_fn{};
   DeadlineFn deadline_fn{};
 };
@@ -346,6 +403,51 @@ class RelDpHypSolver {
               .rhs_rels = in.rhs_rels != nullptr ? &gr : nullptr,
           });
         };
+      }
+      // Key by shared_ptr so cached nodes stay alive for the component solve,
+      // avoiding address-reuse ABA while keeping remapping O(1) amortized.
+      std::unordered_map<std::shared_ptr<RelDpJoinNode>,
+                         std::shared_ptr<RelDpJoinNode>>
+          remap_cache;
+      if (options_.emit_pair_fn) {
+        sub_opts.emit_pair_fn =
+            [&](const std::shared_ptr<RelDpJoinNode>& cand) {
+              if (!cand) {
+                return;
+              }
+              auto clone_remap =
+                  [&](auto& self, const std::shared_ptr<RelDpJoinNode>& node,
+                      bool cacheable) -> std::shared_ptr<RelDpJoinNode> {
+                if (!node) {
+                  return nullptr;
+                }
+                if (cacheable) {
+                  if (const auto it = remap_cache.find(node);
+                      it != remap_cache.end()) {
+                    return it->second;
+                  }
+                }
+                auto out = std::make_shared<RelDpJoinNode>(*node);
+                if (node->rel_idx >= 0) {
+                  const size_t orig =
+                      members[static_cast<size_t>(node->rel_idx)];
+                  out->rel_idx = static_cast<int>(orig);
+                  out->rels = plan_ir::RelBitSet::Single(orig);
+                } else {
+                  out->left = self(self, node->left, /*cacheable=*/true);
+                  out->right = self(self, node->right, /*cacheable=*/true);
+                  out->rels = out->left && out->right
+                                  ? out->left->rels.Union(out->right->rels)
+                                  : remap_out(node->rels);
+                }
+                if (cacheable) {
+                  remap_cache.emplace(node, out);
+                }
+                return out;
+              };
+              options_.emit_pair_fn(
+                  clone_remap(clone_remap, cand, /*cacheable=*/false));
+            };
       }
 
       RelDpHypResult sr;
@@ -854,6 +956,9 @@ class RelDpHypSolver {
       merged->is_cross = true;
       merged->left = lhs;
       merged->right = rhs;
+      if (options_.emit_pair_fn) {
+        options_.emit_pair_fn(merged);
+      }
       const size_t hi = std::max(a, b);
       const size_t lo = std::min(a, b);
       comps.erase(comps.begin() + static_cast<std::ptrdiff_t>(hi));
