@@ -68,6 +68,43 @@
 
 namespace tinylamb {
 
+static bool WarmGroupAgg(const std::optional<JitInt64Kernels>& k,
+                         bool dense = false, bool single = false,
+                         bool weighted = false,
+                         const int64_t* const* col_vals = nullptr,
+                         uint8_t* state_buf = nullptr) noexcept {
+  if (!k.has_value() || k->AggLayout().record_bytes == 0) return false;
+  std::vector<uint8_t> local_state;
+  uint8_t* state = state_buf;
+  if (state == nullptr) {
+    local_state.assign(k->AggLayout().record_bytes, 0);
+    state = local_state.data();
+  }
+  static constexpr int64_t kZero = 0;
+  static constexpr uint64_t kZeroNull = 0;
+  std::array<const int64_t*, 32> default_vals{};
+  default_vals.fill(&kZero);
+  std::array<const uint64_t*, 32> default_nulls{};
+  default_nulls.fill(&kZeroNull);
+  const int64_t* const* vals =
+      col_vals != nullptr ? col_vals : default_vals.data();
+  const uint32_t gid = 0;
+  const uint32_t weight = 1;
+  const int64_t dense_key = 0;
+  uint32_t dense_gid = 0;
+  JitInt64Kernels::GroupedAggStageArgs args{};
+  args.gids = (dense || single) ? nullptr : &gid;
+  args.col_vals = vals;
+  args.col_nulls = default_nulls.data();
+  args.multiplicities = weighted ? &weight : nullptr;
+  args.state_buf = state;
+  args.count = 1;
+  args.dense_keys = dense ? &dense_key : nullptr;
+  args.dense_gids = dense ? &dense_gid : nullptr;
+  args.dense_span = dense ? 1U : 0U;
+  return k->RunGroupedAggStage(args) == 1U;
+}
+
 static bool WarmStage(const std::optional<JitInt64Kernels>& k,
                       uint8_t variant = 0) noexcept {
   return k.has_value() && k->WarmStageVariantForTest(variant);
@@ -103,7 +140,7 @@ TEST(JitTest, DumpPairsStageAndGroupIRBeforeAndAfterOptimization) {
       {.kind = JitStageAggKind::kSumInt64, .meta_kind_byte = 1}};
 
   ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(AffineStage())));
-  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(specs));
+  ASSERT_TRUE(WarmGroupAgg(JitInt64Kernels::CompileGroupedAggStage(specs)));
 
   bool stage = false, group = false;
   for (const auto& file : fs::directory_iterator(dir)) {
@@ -4372,7 +4409,6 @@ TEST(JitTest, GroupAggKernelLazyExactF64StaysInlineAndPromotesAtomically) {
   }};
   const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel.has_value());
-
   const std::array<double, 4> vals = {10.0, 20.0, 0.1, 0.2};
   const std::array<uint32_t, 4> gids = {0, 0, 1, 1};
   const std::array<const int64_t*, 2> col_vals = {
@@ -5146,19 +5182,47 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
       {.kind = JitStageAggKind::kMinDouble, .meta_kind_byte = 3},
   };
 
-  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(int_specs));
-  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(f64_specs));
+  auto int_ga = JitInt64Kernels::CompileGroupedAggStage(int_specs);
+  auto f64_ga = JitInt64Kernels::CompileGroupedAggStage(f64_specs);
+  ASSERT_TRUE(WarmGroupAgg(int_ga));
+  ASSERT_TRUE(f64_ga.has_value());
+  {
+    ExactF64Sum exact_sum;
+    AggStateBuf sb(f64_ga->AggLayout(), 1);
+    sb.SetExact(0, 0, &exact_sum);
+    ASSERT_TRUE(WarmGroupAgg(f64_ga, false, false, false, nullptr, sb.data()));
+    static constexpr int64_t kZero = 0;
+    static constexpr uint64_t kZeroNull = 0;
+    const int64_t* vals[] = {&kZero, &kZero, &kZero};
+    const uint64_t* nulls[] = {&kZeroNull, &kZeroNull, &kZeroNull};
+    const uint32_t gid0 = 0;
+    const uint32_t weight0 = 1;
+    JitInt64Kernels::GroupedAggStageArgs w_args{};
+    w_args.gids = &gid0;
+    w_args.col_vals = vals;
+    w_args.col_nulls = nulls;
+    w_args.multiplicities = &weight0;
+    w_args.state_buf = sb.data();
+    w_args.count = 1;
+    EXPECT_EQ(f64_ga->RunGroupedAggStage(w_args), 1U);
+  }
 
   const auto ga_pre = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
   const auto ga_opt = dump.ReadMatching("tinylamb_group_agg-", ".ll");
-  ASSERT_EQ(ga_pre.size(), 2U);
-  ASSERT_EQ(ga_opt.size(), 2U);
-  bool saw_int_ga = false, saw_exact_ga = false;
+  ASSERT_EQ(ga_pre.size(), 3U);
+  ASSERT_EQ(ga_opt.size(), 3U);
+  bool saw_int_ga = false, saw_exact_ga = false, saw_twosum = false;
   for (size_t i = 0; i < ga_pre.size(); ++i) {
     ExpectCommonIrInvariants(ga_pre[i], "ga.pre." + std::to_string(i));
     ExpectCommonIrInvariants(ga_opt[i], "ga.ll." + std::to_string(i));
     EXPECT_NE(ga_pre[i].find("!prof"), std::string::npos);
     EXPECT_NE(ga_opt[i].find("!prof"), std::string::npos);
+    const auto weighted_fn =
+        ExtractIrFunction(ga_pre[i], "tinylamb_group_agg_exec_weighted_cold");
+    if (!weighted_fn.empty()) {
+      saw_twosum |= ga_pre[i].find("twosum.check:") != std::string::npos;
+      continue;
+    }
     EXPECT_NE(ga_pre[i].find("@llvm.prefetch"), std::string::npos)
         << "ga.pre." << i;
     EXPECT_NE(ga_opt[i].find("@llvm.prefetch"), std::string::npos)
@@ -5199,7 +5263,6 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
       EXPECT_NE(exact_decl.find("preserve_mostcc"), std::string::npos)
           << exact_decl;
 #endif
-      EXPECT_NE(ga_pre[i].find("twosum.check:"), std::string::npos);
     } else {
       saw_int_ga = true;
       for (const auto& blk : ParseIrBlocks(outer)) {
@@ -5213,6 +5276,7 @@ TEST(JitTest, Step0GroupAggAndProbeIrContracts) {
   }
   EXPECT_TRUE(saw_int_ga);
   EXPECT_TRUE(saw_exact_ga);
+  EXPECT_TRUE(saw_twosum);
 
   // Inline INT64 probing is Tier C0 AOT C++ ProbeFlatAoS16Batch and emits
   // zero LLVM modules.
@@ -5839,7 +5903,7 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
   const auto c1 = counts();
   ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
   ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(str_like)));
-  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
+  ASSERT_TRUE(WarmGroupAgg(JitInt64Kernels::CompileGroupedAggStage(ga_specs)));
   const auto c2 = counts();
   EXPECT_EQ(c2[0] - c1[0], 2U);
   EXPECT_EQ(c2[1] - c1[1], 1U);
@@ -5851,7 +5915,8 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
     ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
     EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
-    ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
+    ASSERT_TRUE(
+        WarmGroupAgg(JitInt64Kernels::CompileGroupedAggStage(ga_specs)));
   }
   const auto c3 = counts();
   EXPECT_EQ(c3[0] - c2[0], 0U);
@@ -5860,7 +5925,7 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
 
   // Re-requesting default-tier kernels hits their existing A/B cache entries.
   EXPECT_TRUE(JitInt64Kernels::LookupStage(stage).has_value());
-  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
+  ASSERT_TRUE(WarmGroupAgg(JitInt64Kernels::CompileGroupedAggStage(ga_specs)));
   EXPECT_EQ(counts(), c3);
 
   // TINYLAMB_JIT_TIER=b forces Tier B onto both stage and group-agg;
@@ -5870,7 +5935,8 @@ TEST(JitTest, M5DefaultTierRoutingEnvParsingAndCacheIsolation) {
     const ScopedEnvVar env_b("TINYLAMB_JIT_TIER", "b");
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
     ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
-    ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
+    ASSERT_TRUE(
+        WarmGroupAgg(JitInt64Kernels::CompileGroupedAggStage(ga_specs)));
   }
   {
     const ScopedEnvVar env_a("TINYLAMB_JIT_TIER", "a");
@@ -5988,7 +6054,8 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
     ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(wide_progs)));
     ASSERT_TRUE(JitInt64Kernels::CompilePackedSelection(
         packed_pred, std::span(&packed_layout, 1), packed_map));
-    ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
+    ASSERT_TRUE(
+        WarmGroupAgg(JitInt64Kernels::CompileGroupedAggStage(ga_specs)));
   }
   EXPECT_TRUE(dump.ReadMatching("tinylamb_probe-", ".pre.ll").empty());
 
@@ -10124,7 +10191,8 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
   };
   {
     IrDumpCapture dump;
-    ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(k2_specs));
+    ASSERT_TRUE(WarmGroupAgg(JitInt64Kernels::CompileGroupedAggStage(k2_specs),
+                             /*dense=*/false, /*single=*/true));
     const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     ExpectCommonIrInvariants(pres[0], "ga_single.pre");
@@ -10149,7 +10217,8 @@ TEST(JitTest, C1GroupAggSingleGroupPromoteInterleaveAndK5a) {
     // Wide (>3 non-COUNT(*)) specs skip SSA-PHI single-group promotion so
     // accumulators stay in L1-hot `rec0` instead of spilling 20+ PHIs to stack.
     IrDumpCapture dump;
-    ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(int_specs));
+    ASSERT_TRUE(
+        WarmGroupAgg(JitInt64Kernels::CompileGroupedAggStage(int_specs)));
     const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
     ASSERT_EQ(pres.size(), 1U);
     ExpectCommonIrInvariants(pres[0], "ga_wide.pre");
@@ -11713,6 +11782,7 @@ TEST(JitTest, GroupAggPrefetchMatchesScalarAcrossEdgeLengths) {
   }};
   const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
   ASSERT_TRUE(kernel.has_value());
+  ASSERT_TRUE(WarmGroupAgg(kernel));
 
   const auto pre_files = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
   ASSERT_EQ(pre_files.size(), 1U);
@@ -12003,19 +12073,8 @@ TEST(JitTest, UnifiedGroupedAggStageDenseKeyAndL11MissRows) {
     ASSERT_TRUE(k_hit);
     EXPECT_TRUE(k_hit->WasCacheHit());
 
-    const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
-    ASSERT_EQ(pres.size(), 1U);
-    ExpectCommonIrInvariants(pres[0], "ga_low_card.pre");
-    const std::string exec_fn =
-        ExtractIrFunction(pres[0], "tinylamb_group_agg_exec");
-    const std::string dense_fn =
-        ExtractIrFunction(pres[0], "tinylamb_group_agg_dense");
-    ASSERT_FALSE(exec_fn.empty());
-    ASSERT_FALSE(dense_fn.empty());
-    EXPECT_EQ(exec_fn.find("llvm.licm.disable"), std::string::npos);
-    EXPECT_NE(dense_fn.find("dk.miss:"), std::string::npos);
-    EXPECT_NE(dense_fn.find("dk.mst:"), std::string::npos);
-    // Execute once inside dump capture so jit_test IR gate sees executed > 0.
+    // Execute both kExec and kDense so each lazy single-function module
+    // compiles and jit_test IR gate sees executed > 0.
     AggStateBuf sb(k->AggLayout(), 1);
     const uint32_t g0 = 0;
     const int64_t v1 = 5;
@@ -12025,6 +12084,26 @@ TEST(JitTest, UnifiedGroupedAggStageDenseKeyAndL11MissRows) {
         k->RunGroupedAggStage(
             {.gids = &g0, .col_vals = cv, .state_buf = sb.data(), .count = 1}),
         1U);
+    EXPECT_TRUE(WarmGroupAgg(k, /*dense=*/true, /*single=*/false,
+                             /*weighted=*/false, cv, sb.data()));
+
+    const auto pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+    ASSERT_EQ(pres.size(), 2U);
+    std::string exec_fn, dense_fn;
+    for (const auto& ir : pres) {
+      ExpectCommonIrInvariants(ir, "ga_low_card.pre");
+      if (exec_fn.empty()) {
+        exec_fn = ExtractIrFunction(ir, "tinylamb_group_agg_exec");
+      }
+      if (dense_fn.empty()) {
+        dense_fn = ExtractIrFunction(ir, "tinylamb_group_agg_dense");
+      }
+    }
+    ASSERT_FALSE(exec_fn.empty());
+    ASSERT_FALSE(dense_fn.empty());
+    EXPECT_EQ(exec_fn.find("llvm.licm.disable"), std::string::npos);
+    EXPECT_NE(dense_fn.find("dk.miss:"), std::string::npos);
+    EXPECT_NE(dense_fn.find("dk.mst:"), std::string::npos);
   }
 
   auto k = JitInt64Kernels::CompileGroupedAggStage(low_card);
@@ -12728,7 +12807,7 @@ TEST(JitTest, DisableOptEnvIsolatesJitCaches) {
       {.kind = JitStageAggKind::kCountStar},
   };
   ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
-  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
+  ASSERT_TRUE(WarmGroupAgg(JitInt64Kernels::CompileGroupedAggStage(ga_specs)));
   DrainBackgroundTasksForTest();
   const uint64_t before = jit_detail::TotalJitCompilesForTest();
 
@@ -12737,7 +12816,8 @@ TEST(JitTest, DisableOptEnvIsolatesJitCaches) {
     EXPECT_FALSE(JitInt64Kernels::LookupStage(stage).has_value());
     EXPECT_FALSE(JitInt64Kernels::LookupGroupedAggStage(ga_specs).has_value());
     ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(stage)));
-    ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga_specs));
+    ASSERT_TRUE(
+        WarmGroupAgg(JitInt64Kernels::CompileGroupedAggStage(ga_specs)));
   }
   const uint64_t after_disabled = jit_detail::TotalJitCompilesForTest();
   // Both stage and group-agg caches recompile.
@@ -13385,6 +13465,13 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
       {.kind = Agg::kSumDouble, .lazy_exact_f64 = false, .needs_count = true}};
   auto ke = JitInt64Kernels::CompileGroupedAggStage(exact_spec);
   ASSERT_TRUE(ke);
+  ExactF64Sum sums[3];
+  AggStateBuf es(ke->AggLayout(), 3);
+  for (size_t g = 0; g < 3; ++g) es.SetExact(g, 0, &sums[g]);
+  const uint32_t zgids[] = {0, 0, 1, 1, 2, 2};
+  const double zvals[] = {-0.0, -0.0, -0.0, 0.0, 0.0, -0.0};
+  const int64_t* zcv[] = {reinterpret_cast<const int64_t*>(zvals)};
+  ASSERT_EQ(RunGroupAgg(ke, zgids, 6, zcv, nullptr, es.data()), 6U);
   const auto ga_pres = dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
   ASSERT_EQ(ga_pres.size(), 1U);
   bool saw_exact_zero = false;
@@ -13395,14 +13482,6 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
     }
   }
   EXPECT_TRUE(saw_exact_zero);
-
-  ExactF64Sum sums[3];
-  AggStateBuf es(ke->AggLayout(), 3);
-  for (size_t g = 0; g < 3; ++g) es.SetExact(g, 0, &sums[g]);
-  const uint32_t zgids[] = {0, 0, 1, 1, 2, 2};
-  const double zvals[] = {-0.0, -0.0, -0.0, 0.0, 0.0, -0.0};
-  const int64_t* zcv[] = {reinterpret_cast<const int64_t*>(zvals)};
-  ASSERT_EQ(RunGroupAgg(ke, zgids, 6, zcv, nullptr, es.data()), 6U);
   EXPECT_TRUE(std::signbit(sums[0].Round()));
   EXPECT_FALSE(std::signbit(sums[1].Round()));
   EXPECT_FALSE(std::signbit(sums[2].Round()));
@@ -13416,10 +13495,6 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
                                         .needs_count = true}};
   auto kl = JitInt64Kernels::CompileGroupedAggStage(lazy_spec);
   ASSERT_TRUE(kl);
-  const auto lpres = lazy_dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
-  ASSERT_EQ(lpres.size(), 1U);
-  EXPECT_NE(lpres[0].find("ga.k5b.go:"), std::string::npos);
-  EXPECT_NE(lpres[0].find("@TinylambExactAddWindow3("), std::string::npos);
 
   constexpr size_t kM = 1300;
   std::vector<double> lv(kM);
@@ -13441,6 +13516,15 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
   const int64_t* lcv[] = {reinterpret_cast<const int64_t*>(lv.data())};
   const uint64_t* lcn[] = {ln.data()};
   ASSERT_EQ(RunGroupAgg(kl, nullptr, kM, lcv, lcn, ls_prom.data()), kM);
+  const auto lpres = lazy_dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
+  ASSERT_FALSE(lpres.empty());
+  bool saw_k5b_go = false, saw_win3 = false;
+  for (const auto& ir : lpres) {
+    saw_k5b_go |= ir.find("ga.k5b.go:") != std::string::npos;
+    saw_win3 |= ir.find("@TinylambExactAddWindow3(") != std::string::npos;
+  }
+  EXPECT_TRUE(saw_k5b_go);
+  EXPECT_TRUE(saw_win3);
   EXPECT_EQ(ls_prom.Tag(0, 0), 5U);
   EXPECT_EQ(ls_prom.Count(0, 0), lcnt);
   EXPECT_EQ(std::bit_cast<uint64_t>(lgot.Round()),
@@ -13468,6 +13552,8 @@ TEST(JitTest, ExactAddInlineSignedZeroAndGroupAggLazyK5bPrefetchAndWeights) {
   };
   auto kw = JitInt64Kernels::CompileGroupedAggStage(w_specs);
   ASSERT_TRUE(kw);
+  ASSERT_TRUE(WarmGroupAgg(kw, /*dense=*/false, /*single=*/false,
+                           /*weighted=*/true));
   const auto wpres = w_dump.ReadMatching("tinylamb_group_agg-", ".pre.ll");
   ASSERT_EQ(wpres.size(), 1U);
   EXPECT_NE(wpres[0].find("loop.w:"), std::string::npos);
@@ -13528,7 +13614,7 @@ TEST(JitTest, M10SlabMemoryManagerWxCoalesceExhaustionAndSmallPic) {
   const JitGroupAggSpec ga3[] = {{.kind = JitStageAggKind::kCountStar},
                                  {.kind = JitStageAggKind::kCountStar},
                                  {.kind = JitStageAggKind::kCountStar}};
-  ASSERT_TRUE(JitInt64Kernels::CompileGroupedAggStage(ga1).has_value());
+  ASSERT_TRUE(WarmGroupAgg(JitInt64Kernels::CompileGroupedAggStage(ga1)));
   (void)cache.Reclaim(SIZE_MAX);
 
   const auto s0 = jit_detail::GetJitSlabStatsForTest();
@@ -13576,7 +13662,7 @@ TEST(JitTest, M10SlabMemoryManagerWxCoalesceExhaustionAndSmallPic) {
     auto k1 = JitInt64Kernels::CompileGroupedAggStage(ga1);
     auto k2 = JitInt64Kernels::CompileGroupedAggStage(ga2);
     auto k3 = JitInt64Kernels::CompileGroupedAggStage(ga3);
-    ASSERT_TRUE(k1 && k2 && k3);
+    ASSERT_TRUE(WarmGroupAgg(k1) && WarmGroupAgg(k2) && WarmGroupAgg(k3));
     const auto s3 = jit_detail::GetJitSlabStatsForTest();
     EXPECT_GT(s3.committed_bytes, 0U);
     EXPECT_EQ(s3.committed_bytes % s0.page_size, 0U);
@@ -13914,7 +14000,7 @@ TEST(JitTest, R4bWasCacheHitAndNonCompilingLookups) {
   auto s_cold = JitInt64Kernels::CompileStage(stage);
   auto g_cold = JitInt64Kernels::CompileGroupedAggStage(ga_specs);
   ASSERT_TRUE(WarmStage(s_cold));
-  ASSERT_TRUE(g_cold.has_value());
+  ASSERT_TRUE(WarmGroupAgg(g_cold));
   EXPECT_FALSE(s_cold->WasCacheHit());
   EXPECT_FALSE(g_cold->WasCacheHit());
   const uint64_t c1 = jit_detail::TotalJitCompilesForTest();
