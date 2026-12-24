@@ -1076,7 +1076,20 @@ size_t BuildIndexBytes(const Spec& spec, uint64_t rows,
   return rows > SIZE_MAX - index ? SIZE_MAX : index + static_cast<size_t>(rows);
 }
 
-Status MarkBit(std::vector<uint8_t>* bits, uint64_t idx) {
+enum class ProbeBitTarget : uint8_t {
+  kProbeMatched,
+  kProbeUnknown,
+  kBuildMatched,
+};
+
+struct ProbeBitUndo {
+  ProbeBitTarget target{ProbeBitTarget::kProbeMatched};
+  size_t byte_idx{0};
+  uint8_t old_val{0};
+};
+
+Status MarkBitUndoable(std::vector<uint8_t>* bits, uint64_t idx,
+                       ProbeBitTarget target, std::vector<ProbeBitUndo>* undo) {
   if (bits == nullptr || bits->empty()) {
     return Status::kSuccess;
   }
@@ -1085,7 +1098,17 @@ Status MarkBit(std::vector<uint8_t>* bits, uint64_t idx) {
     return StatusError(StatusCode::kCorrupt,
                        "spill join probe row exceeds match bitmap");
   }
-  (*bits)[static_cast<size_t>(byte)] |= static_cast<uint8_t>(1U << (idx & 7U));
+  const uint8_t old = (*bits)[static_cast<size_t>(byte)];
+  const uint8_t bit = static_cast<uint8_t>(1U << (idx & 7U));
+  if ((old & bit) == 0) {
+    if (undo != nullptr) {
+      RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+        undo->push_back(ProbeBitUndo{target, static_cast<size_t>(byte), old});
+        return Status::kSuccess;
+      }));
+    }
+    (*bits)[static_cast<size_t>(byte)] = static_cast<uint8_t>(old | bit);
+  }
   return Status::kSuccess;
 }
 
@@ -1128,7 +1151,8 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
                           std::vector<uint8_t>* probe_unknown_bits,
                           ProbeState* state, JoinOutTile* out, size_t max_rows,
                           const TileView* build_tile = nullptr,
-                          const BuildIdEmitter& id_emitter = {}) {
+                          const BuildIdEmitter& id_emitter = {},
+                          std::vector<ProbeBitUndo>* bit_undo = nullptr) {
   const bool exist = IsExistenceJoin(spec.kind);
   const bool reuse_combined =
       spec.residual_predicate && !exist && spec.kind != JoinKind::kMark;
@@ -1157,7 +1181,9 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
       if (unknown) {
         state->residual_unknown = true;
         if (chunked_skew_mode) {
-          RETURN_IF_FAIL(MarkBit(probe_unknown_bits, state->gidx));
+          RETURN_IF_FAIL(MarkBitUndoable(probe_unknown_bits, state->gidx,
+                                         ProbeBitTarget::kProbeUnknown,
+                                         bit_undo));
         }
       }
       continue;
@@ -1172,17 +1198,27 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
     if (build_matched != nullptr && !build_matched->empty()) {
       std::atomic_ref<uint8_t> slot((*build_matched)[bi]);
       if (slot.load(std::memory_order_relaxed) == 0) {
+        if (bit_undo != nullptr) {
+          RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+            bit_undo->push_back(
+                ProbeBitUndo{ProbeBitTarget::kBuildMatched, bi, 0});
+            return Status::kSuccess;
+          }));
+        }
         slot.store(1, std::memory_order_relaxed);
       }
     }
     if (chunked_skew_mode && spec.kind != JoinKind::kSemi &&
         spec.kind != JoinKind::kMark) {
-      RETURN_IF_FAIL(MarkBit(probe_matched_bits, state->gidx));
+      RETURN_IF_FAIL(MarkBitUndoable(probe_matched_bits, state->gidx,
+                                     ProbeBitTarget::kProbeMatched, bit_undo));
     }
     if (spec.kind == JoinKind::kMark) {
       if (!chunked_skew_mode || !TestBit(probe_matched_bits, state->gidx)) {
         if (chunked_skew_mode) {
-          RETURN_IF_FAIL(MarkBit(probe_matched_bits, state->gidx));
+          RETURN_IF_FAIL(MarkBitUndoable(probe_matched_bits, state->gidx,
+                                         ProbeBitTarget::kProbeMatched,
+                                         bit_undo));
         }
         RETURN_IF_FAIL(out->AppendCombined(state->row, Row({Value(int64_t{1})}),
                                            state->pos));
@@ -1201,7 +1237,9 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
       if (spec.kind == JoinKind::kSemi &&
           (!chunked_skew_mode || !TestBit(probe_matched_bits, state->gidx))) {
         if (chunked_skew_mode) {
-          RETURN_IF_FAIL(MarkBit(probe_matched_bits, state->gidx));
+          RETURN_IF_FAIL(MarkBitUndoable(probe_matched_bits, state->gidx,
+                                         ProbeBitTarget::kProbeMatched,
+                                         bit_undo));
         }
         RETURN_IF_FAIL(out->AppendRow(state->row, state->pos));
       }
@@ -9508,6 +9546,7 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
     size_t next_entry{kNil};
     Row state_row;
     RowPosition state_pos;
+    std::vector<ProbeBitUndo> bit_undo;
     bool valid{false};
   };
 
@@ -9535,6 +9574,16 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
 
   void RestoreCursor(CursorSnapshot& s) noexcept {
     if (!s.valid) return;
+    for (auto it = s.bit_undo.rbegin(); it != s.bit_undo.rend(); ++it) {
+      std::vector<uint8_t>* bits =
+          it->target == ProbeBitTarget::kProbeMatched   ? &probe_matched_bits
+          : it->target == ProbeBitTarget::kProbeUnknown ? &probe_unknown_bits
+                                                        : &slice_build_matched;
+      if (it->byte_idx < bits->size()) {
+        (*bits)[it->byte_idx] = it->old_val;
+      }
+    }
+    s.bit_undo.clear();
     emitting_unmatched_probe_pass = s.emitting_unmatched_probe_pass;
     draining_unmatched_build = s.draining_unmatched_build;
     finished = s.finished;
@@ -9664,7 +9713,8 @@ struct OocAdaptiveHashProbeSource::GracePartitionCursor {
             *spec, slice_index, slice_build_rows, slice_build_positions,
             &slice_build_matched, chunked_skew_mode, Facts(),
             &probe_matched_bits, &probe_unknown_bits, &probe_state, out,
-            max_rows));
+            max_rows, nullptr, {},
+            snap != nullptr ? &snap->bit_undo : nullptr));
       }
     }
     return Status::kSuccess;
