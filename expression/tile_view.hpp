@@ -252,8 +252,9 @@ enum class TileEncoding : uint8_t {
 struct TileDictMeta {
   const void* values{nullptr};  // Flat T[dict_size] matching `phys_type`.
   uint32_t dict_size{0};
-  uint8_t code_bytes{1};  // 1 (u8), 2 (u16), or 4 (u32).
-  bool ordered{false};    // True iff code order matches logical value order.
+  uint8_t code_bytes{1};   // 1 (u8), 2 (u16), or 4 (u32).
+  bool ordered{false};     // True iff code order matches logical value order.
+  bool ascii_only{false};  // True iff all string entries are 7-bit ASCII.
   uint64_t dict_id{0};
   uint64_t gen{0};
 };

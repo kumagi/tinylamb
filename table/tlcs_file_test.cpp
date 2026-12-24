@@ -8129,6 +8129,28 @@ TEST(TlcsFileTest, ParachuteCacheReusesDecodedIndexAndEvictsUnderReclaim) {
   EXPECT_EQ(reloaded->entries.size(), 1U);
 }
 
+TEST(TlcsFileTest, DI09AsciiOnlyDictMetadataDistinguishesAsciiAndUtf8) {
+  LSTableColumnDictionary ascii_d;
+  ascii_d.active = true;
+  ascii_d.value_type = ValueType::kVarChar;
+  ascii_d.entries = {"Alpha", "beta", "GAMMA_09"};
+  LSTableColumnDictionary utf8_d;
+  utf8_d.active = true;
+  utf8_d.value_type = ValueType::kVarChar;
+  utf8_d.entries = {"Alpha", "caf\xC3\xA9"};
+  LSTableColumnDictionary empty_d;
+  empty_d.active = true;
+  empty_d.value_type = ValueType::kVarChar;
+
+  ascii_d.ComputeAsciiOnly();
+  utf8_d.ComputeAsciiOnly();
+  empty_d.ComputeAsciiOnly();
+
+  EXPECT_TRUE(ascii_d.ascii_only);
+  EXPECT_FALSE(utf8_d.ascii_only);
+  EXPECT_FALSE(empty_d.ascii_only);
+}
+
 TEST(TlcsFileTest, TlcsV5FastLanesCloseOpenAndCrashRecoveryRoundTrip) {
   const Schema schema(
       "v5_rt",

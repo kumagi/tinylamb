@@ -521,6 +521,7 @@ class OnlineColumnDict {
         }
       }
       d->all_single_byte = all_sb;
+      d->ComputeAsciiOnly();
       auto mk = [&](uint32_t c) {
         Value v;
         v.type = ValueType::kVarChar;

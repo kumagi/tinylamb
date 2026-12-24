@@ -251,7 +251,7 @@ bool MatchSimpleCompare(const Row& row, const SimpleComparePredicate& pred,
     return false;
   }
   if (pred.plain_string_payload && value.type == VT::kVarChar) {
-    if (value.IsCaseInsensitive()) {
+    if (value.IsCaseInsensitive() || pred.constant.IsCaseInsensitive()) {
       return RecordExactEval(TryBinary(pred.op, value, pred.constant), error);
     }
     return ComparePositional(pred.op, value.value.varchar_value,
@@ -535,8 +535,7 @@ Opt<SimpleComparePredicate> TryCompileSimpleCompare(const Expr& predicate,
       compiled.double_payload = true;
       compiled.double_constant = d;
     }
-  } else if (const_type == VT::kVarChar &&
-             !compiled.constant.IsCaseInsensitive()) {
+  } else if (const_type == VT::kVarChar) {
     compiled.plain_string_payload = true;
   }
   if (!compiled.int_payload && !compiled.double_payload &&

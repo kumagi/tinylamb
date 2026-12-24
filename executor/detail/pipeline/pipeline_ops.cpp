@@ -1105,9 +1105,57 @@ bool IsPlainVarcharTileCol(const TileColumnView& col, size_t n) noexcept {
          IsDict8SliceTileCol(col, n);
 }
 
+bool IsDict8CiAsciiSliceTileCol(const TileColumnView& col, size_t n) noexcept {
+  return col.logical_type == ValueType::kVarChar && !col.is_json &&
+         col.collation == Collation::kCaseInsensitive &&
+         !col.has_mixed_collation && IsDict8SliceTileCol(col, n) &&
+         col.meta.dict.ascii_only;
+}
+
+using DictCodeOkEntry = ParallelTableScanSource::DictCodeOkEntry;
+
+template <typename FillFn>
+const std::array<uint8_t, 256>& GetOrBuildDictCodeOk(
+    const TileColumnView& col, uint32_t clause_idx, uint32_t pred_idx,
+    uint8_t kind, std::vector<DictCodeOkEntry>* cache,
+    std::array<uint8_t, 256>* local_buf, FillFn&& fill) noexcept {
+  if (cache != nullptr && col.meta.dict.dict_id != 0 &&
+      col.meta.dict.gen != 0) {
+    for (const auto& e : *cache) {
+      if (e.dict_id == col.meta.dict.dict_id && e.gen == col.meta.dict.gen &&
+          e.clause_idx == clause_idx && e.pred_idx == pred_idx &&
+          e.kind == kind) {
+        return e.code_ok;
+      }
+    }
+  }
+  local_buf->fill(0U);
+  fill(local_buf);
+  if (cache != nullptr && col.meta.dict.dict_id != 0 &&
+      col.meta.dict.gen != 0) {
+    constexpr size_t kMaxCachedEntries = 8U;
+    try {
+      if (cache->size() < kMaxCachedEntries) {
+        cache->push_back(DictCodeOkEntry{
+            .dict_id = col.meta.dict.dict_id,
+            .gen = col.meta.dict.gen,
+            .clause_idx = clause_idx,
+            .pred_idx = pred_idx,
+            .kind = kind,
+            .code_ok = *local_buf,
+        });
+        return cache->back().code_ok;
+      }
+    } catch (const std::bad_alloc&) {
+    }
+  }
+  return *local_buf;
+}
+
 bool TryFilterTypedTileSimple(
     const TileView& tile, const relational_detail::CompiledScanFilter& filter,
-    std::vector<uint32_t>* out_sel) {
+    std::vector<uint32_t>* out_sel,
+    std::vector<DictCodeOkEntry>* dict_cache = nullptr) {
   if (tile.HasSelection() || !HasOnlySimplePredicates(filter)) {
     return false;
   }
@@ -1158,8 +1206,11 @@ bool TryFilterTypedTileSimple(
           return false;
         }
       } else if (p.plain_string_payload) {
+        const bool ok_plain =
+            !p.constant.IsCaseInsensitive() && IsPlainVarcharTileCol(col, n);
+        const bool ok_ci_ascii = IsDict8CiAsciiSliceTileCol(col, n);
         if (p.constant.type != ValueType::kVarChar ||
-            p.constant.IsCaseInsensitive() || !IsPlainVarcharTileCol(col, n)) {
+            (!ok_plain && !ok_ci_ascii)) {
           return false;
         }
       } else {
@@ -1167,7 +1218,8 @@ bool TryFilterTypedTileSimple(
       }
     }
 
-    for (const auto& m : clause.prebuilt_membership) {
+    for (size_t mi = 0; mi < clause.prebuilt_membership.size(); ++mi) {
+      const auto& m = clause.prebuilt_membership[mi];
       if (m.column >= tile.ColumnCount()) {
         return false;
       }
@@ -1207,10 +1259,12 @@ bool TryFilterTypedTileSimple(
     return false;
   }
 
-  auto eval_clause = [&](const auto& clause, bool& cur_first,
+  auto eval_clause = [&](const auto& clause, uint32_t clause_idx,
+                         bool& cur_first,
                          std::vector<uint32_t>* cur_sel) -> bool {
     bool any_like = false;
-    for (const auto& p : clause.simple) {
+    for (size_t pi = 0; pi < clause.simple.size(); ++pi) {
+      const auto& p = clause.simple[pi];
       if (p.op == BO::kLike || p.op == BO::kNotLike) {
         any_like = true;
         continue;
@@ -1249,20 +1303,24 @@ bool TryFilterTypedTileSimple(
         }
       } else {
         const std::string_view rhs = p.constant.value.varchar_value;
+        const bool ci = col.collation == Collation::kCaseInsensitive ||
+                        p.constant.IsCaseInsensitive();
         auto match_sv = [&](std::string_view lhs) noexcept -> bool {
+          const int cmp = ci ? CompareVarCharForOrderBy(lhs, rhs, true)
+                             : (lhs < rhs ? -1 : (lhs > rhs ? 1 : 0));
           switch (p.op) {
             case BinaryOperation::kEquals:
-              return lhs == rhs;
+              return cmp == 0;
             case BinaryOperation::kNotEquals:
-              return lhs != rhs;
+              return cmp != 0;
             case BinaryOperation::kLessThan:
-              return lhs < rhs;
+              return cmp < 0;
             case BinaryOperation::kLessThanEquals:
-              return lhs <= rhs;
+              return cmp <= 0;
             case BinaryOperation::kGreaterThan:
-              return lhs > rhs;
+              return cmp > 0;
             case BinaryOperation::kGreaterThanEquals:
-              return lhs >= rhs;
+              return cmp >= 0;
             default:
               return false;
           }
@@ -1271,10 +1329,57 @@ bool TryFilterTypedTileSimple(
           const auto* entries =
               static_cast<const StringSlice*>(col.meta.dict.values);
           const uint32_t dsz = col.meta.dict.dict_size;
-          std::array<uint8_t, 256> code_ok{};
-          for (uint32_t c = 0; c < dsz; ++c) {
-            code_ok[c] = match_sv(entries[c].View()) ? 1U : 0U;
-          }
+          std::array<uint8_t, 256> local_ok{};
+          const auto& code_ok = GetOrBuildDictCodeOk(
+              col, clause_idx, static_cast<uint32_t>(pi), /*kind=*/0U,
+              dict_cache, &local_ok, [&](std::array<uint8_t, 256>* dst) {
+                if (!ci && !HasComplianceEnumRanks() && col.meta.dict.ordered &&
+                    dsz > 0U) {
+                  const auto lt = [](const StringSlice& s,
+                                     std::string_view t) noexcept {
+                    return s.View() < t;
+                  };
+                  const auto lt_val = [](std::string_view t,
+                                         const StringSlice& s) noexcept {
+                    return t < s.View();
+                  };
+                  const auto lo = static_cast<uint32_t>(
+                      std::lower_bound(entries, entries + dsz, rhs, lt) -
+                      entries);
+                  const auto hi = static_cast<uint32_t>(
+                      std::upper_bound(entries, entries + dsz, rhs, lt_val) -
+                      entries);
+                  auto mark = [&](uint32_t b, uint32_t e) noexcept {
+                    for (uint32_t c = b; c < e; ++c) (*dst)[c] = 1U;
+                  };
+                  switch (p.op) {
+                    case BinaryOperation::kEquals:
+                      mark(lo, hi);
+                      return;
+                    case BinaryOperation::kNotEquals:
+                      mark(0U, lo);
+                      mark(hi, dsz);
+                      return;
+                    case BinaryOperation::kLessThan:
+                      mark(0U, lo);
+                      return;
+                    case BinaryOperation::kLessThanEquals:
+                      mark(0U, hi);
+                      return;
+                    case BinaryOperation::kGreaterThan:
+                      mark(hi, dsz);
+                      return;
+                    case BinaryOperation::kGreaterThanEquals:
+                      mark(lo, dsz);
+                      return;
+                    default:
+                      return;
+                  }
+                }
+                for (uint32_t c = 0; c < dsz; ++c) {
+                  (*dst)[c] = match_sv(entries[c].View()) ? 1U : 0U;
+                }
+              });
           const auto* codes = col.As<uint8_t>();
           FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
             return (!lnulls || !col.IsNullPhysical(static_cast<uint32_t>(r))) &&
@@ -1293,7 +1398,8 @@ bool TryFilterTypedTileSimple(
         return true;
       }
     }
-    for (const auto& m : clause.prebuilt_membership) {
+    for (size_t mi = 0; mi < clause.prebuilt_membership.size(); ++mi) {
+      const auto& m = clause.prebuilt_membership[mi];
       const TileColumnView& col = tile.Col(m.column);
       const bool lnulls = col.HasNulls();
       if (m.string_values != nullptr) {
@@ -1307,11 +1413,16 @@ bool TryFilterTypedTileSimple(
           const auto* entries =
               static_cast<const StringSlice*>(col.meta.dict.values);
           const uint32_t dsz = col.meta.dict.dict_size;
-          std::array<uint8_t, 256> code_ok{};
-          for (uint32_t c = 0; c < dsz; ++c) {
-            const bool in_set = m.string_values->contains(entries[c].View());
-            code_ok[c] = (m.negated ? !in_set : in_set) ? 1U : 0U;
-          }
+          std::array<uint8_t, 256> local_ok{};
+          const auto& code_ok = GetOrBuildDictCodeOk(
+              col, clause_idx, static_cast<uint32_t>(mi), /*kind=*/1U,
+              dict_cache, &local_ok, [&](std::array<uint8_t, 256>* dst) {
+                for (uint32_t c = 0; c < dsz; ++c) {
+                  const bool in_set =
+                      m.string_values->contains(entries[c].View());
+                  (*dst)[c] = (m.negated ? !in_set : in_set) ? 1U : 0U;
+                }
+              });
           const auto* codes = col.As<uint8_t>();
           FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
             return (!lnulls || !col.IsNullPhysical(static_cast<uint32_t>(r))) &&
@@ -1362,7 +1473,8 @@ bool TryFilterTypedTileSimple(
       }
     }
     if (any_like) {
-      for (const auto& p : clause.simple) {
+      for (size_t pi = 0; pi < clause.simple.size(); ++pi) {
+        const auto& p = clause.simple[pi];
         if (p.op != BO::kLike && p.op != BO::kNotLike) {
           continue;
         }
@@ -1381,10 +1493,14 @@ bool TryFilterTypedTileSimple(
           const auto* entries =
               static_cast<const StringSlice*>(col.meta.dict.values);
           const uint32_t dsz = col.meta.dict.dict_size;
-          std::array<uint8_t, 256> code_ok{};
-          for (uint32_t c = 0; c < dsz; ++c) {
-            code_ok[c] = like_ok(entries[c].View()) ? 1U : 0U;
-          }
+          std::array<uint8_t, 256> local_ok{};
+          const auto& code_ok = GetOrBuildDictCodeOk(
+              col, clause_idx, static_cast<uint32_t>(pi), /*kind=*/2U,
+              dict_cache, &local_ok, [&](std::array<uint8_t, 256>* dst) {
+                for (uint32_t c = 0; c < dsz; ++c) {
+                  (*dst)[c] = like_ok(entries[c].View()) ? 1U : 0U;
+                }
+              });
           const auto* codes = col.As<uint8_t>();
           FilterIndices(n, cur_first, cur_sel, [&](size_t r) noexcept {
             return (!lnulls || !col.IsNullPhysical(static_cast<uint32_t>(r))) &&
@@ -1408,14 +1524,19 @@ bool TryFilterTypedTileSimple(
 
   out_sel->clear();
   bool first = true;
-  if (!eval_clause(filter, first, out_sel)) {
+  if (!eval_clause(filter, /*clause_idx=*/0U, first, out_sel)) {
     return false;
   }
   if (!first && out_sel->empty()) {
     return true;
   }
+  uint32_t branch_idx = 1U;
+  auto eval_branch = [&](const auto& branch, bool& b_first,
+                         std::vector<uint32_t>* b_sel) -> bool {
+    return eval_clause(branch, branch_idx++, b_first, b_sel);
+  };
   if (!ApplyDisjunctiveBranches(n, filter.disjunctive_branches, first, out_sel,
-                                eval_clause)) {
+                                eval_branch)) {
     return false;
   }
   if (first) {
@@ -2361,6 +2482,9 @@ void ParallelTableScanSource::ClearRowFilter() noexcept {
   row_filter_batch_.reset();
   row_filter_.reset();
   row_filter_programs_.reset();
+  for (auto& w : workers_) {
+    w.dict_code_ok_cache.clear();
+  }
 }
 
 std::optional<uint64_t> ParallelTableScanSource::TryExactUnfilteredRowCount(
@@ -3494,6 +3618,7 @@ struct ParallelTableScanSource::ScanTileWriter {
     uint64_t dict_id{0};
     uint64_t dict_gen{0};
     bool dict_ordered{false};
+    bool dict_ascii_only{false};
     int64_t* rle_vals{nullptr};
     uint32_t* rle_ends{nullptr};
     uint32_t rle_count{0};
@@ -3859,6 +3984,7 @@ struct ParallelTableScanSource::ScanTileWriter {
         c.dict_gen = dict_gen;
         c.dict_ordered = dict->codes_follow_string_order &&
                          c.collation != Collation::kCaseInsensitive;
+        c.dict_ascii_only = dict->ascii_only;
         if (dict_pin) {
           pins_.push_back(dict_pin);
         }
@@ -4082,6 +4208,7 @@ struct ParallelTableScanSource::ScanTileWriter {
             .dict_size = c.dict_size,
             .code_bytes = c.dict_code_bytes,
             .ordered = c.dict_ordered,
+            .ascii_only = c.dict_ascii_only,
             .dict_id = c.dict_id,
             .gen = c.dict_gen,
         };
@@ -4677,7 +4804,8 @@ Status ParallelTableScanSource::FilterTileRows(PipelineContext* ctx,
       }
     }
   }
-  if (TryFilterTypedTileSimple(tile, *row_filter_, &w->filter_sel)) {
+  if (TryFilterTypedTileSimple(tile, *row_filter_, &w->filter_sel,
+                               &w->dict_code_ok_cache)) {
     apply_int_runtime_filters();
     return Status::kSuccess;
   }
@@ -7748,6 +7876,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
               .code_bytes = 1,
               .ordered = dict->codes_follow_string_order &&
                          cv.collation != Collation::kCaseInsensitive,
+              .ascii_only = dict->ascii_only,
               .dict_id =
                   dict->dict_id != 0
                       ? dict->dict_id

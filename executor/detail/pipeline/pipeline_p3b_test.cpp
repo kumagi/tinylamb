@@ -4641,5 +4641,106 @@ TEST(PipelineP3bTest, CompactStateNumericAndUnsignedParityOverflowAndSpill) {
   }
 }
 
+TEST(PipelineP3bTest, DictAsciiOnlyCiScanFilterAndFallbackParity) {
+  const std::string prefix = "p3b_dict_ci_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] { db->DeleteAll(); });
+  const uint8_t ci_tag = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  const uint8_t bin_tag = static_cast<uint8_t>(Collation::kBinary);
+  Column c_id("id", ValueType::kInt64);
+  Column c_ascii("s_ascii", ValueType::kVarChar);
+  c_ascii.SetCollation(ci_tag);
+  Column c_utf8("s_utf8", ValueType::kVarChar);
+  c_utf8.SetCollation(ci_tag);
+  Column c_bin("s_bin", ValueType::kVarChar);
+  c_bin.SetCollation(bin_tag);
+  const Schema sc("dci", {c_id, c_ascii, c_utf8, c_bin});
+  {
+    TransactionContext w = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(w, sc));
+    const std::array<const char*, 4> ascii_vals = {"alpha", "Alpha", "ALPHA",
+                                                   "beta"};
+    const std::array<const char*, 4> utf8_vals = {"caf\xC3\xA9", "CAF\xC3\xA9",
+                                                  "alpha", "beta"};
+    for (int64_t i = 0; i < 64; ++i) {
+      const char* av = ascii_vals[i & 3];
+      const char* uv = utf8_vals[i & 3];
+      ASSERT_EQ(
+          tbl.Insert(w.txn_, Row({Value(i), Value(av).WithCollation(ci_tag),
+                                  Value(uv).WithCollation(ci_tag),
+                                  Value(av).WithCollation(bin_tag)}))
+              .GetStatus(),
+          Status::kSuccess);
+    }
+    ASSERT_EQ(w.PreCommit(), Status::kSuccess);
+  }
+  {
+    TransactionContext cctx = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(cctx, "dci", /*write_checkpoint=*/false,
+                                     /*refresh_statistics=*/false),
+              Status::kSuccess);
+    ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_EQ(db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus(),
+            Status::kSuccess);
+  db.reset();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db2,
+                        Database::Create(prefix));
+  db = std::move(db2);
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "dci"));
+  ASSERT_NE(tbl.GetBackingTlcsStore(), nullptr);
+
+  auto count_scan = [&](const std::string& col_name, const Value& rhs,
+                        bool expect_simple) {
+    const Expression pred =
+        BinaryExpressionExp(ColumnValueExp(col_name), BinaryOperation::kEquals,
+                            ConstantValueExp(rhs));
+    std::vector<Expression> preds = {pred};
+    auto compiled =
+        relational_detail::CompileScanFilter(preds, tbl.GetSchema());
+    EXPECT_EQ(!compiled.simple.empty(), expect_simple);
+    if (!compiled.simple.empty()) {
+      EXPECT_TRUE(compiled.simple[0].plain_string_payload);
+    }
+    auto worker_progs =
+        relational_detail::CompileWorkerFilter(compiled, tbl.GetSchema());
+    ParallelTableScanSource scan(&tbl, tbl.GetSchema());
+    scan.SetCapturePositions(false);
+    scan.SetRowFilter(preds, std::move(compiled), std::move(worker_progs));
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    EXPECT_EQ(scan.OpenParallel(&ctx, 1), Status::kSuccess);
+    TileArena arena(nullptr);
+    TileView tile;
+    size_t seen = 0;
+    while (true) {
+      auto got = scan.NextTileParallel(&ctx, 0, arena, &tile, 1024);
+      EXPECT_TRUE(got.HasValue());
+      if (!got.HasValue() || !got.Value()) break;
+      seen += tile.Size();
+    }
+    return seen;
+  };
+
+  const size_t n_ascii_plain = count_scan("s_ascii", Value("alpha"), true);
+  const size_t n_ascii_ci =
+      count_scan("s_ascii", Value("alpha").WithCollation(ci_tag), false);
+  const size_t n_utf8_plain = count_scan("s_utf8", Value("caf\xC3\xA9"), true);
+  const size_t n_utf8_ci =
+      count_scan("s_utf8", Value("caf\xC3\xA9").WithCollation(ci_tag), false);
+  const size_t n_bin_plain = count_scan("s_bin", Value("alpha"), true);
+  const size_t n_bin =
+      count_scan("s_bin", Value("alpha").WithCollation(bin_tag), false);
+  EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+
+  EXPECT_EQ(n_ascii_plain, 48U);
+  EXPECT_EQ(n_ascii_ci, 48U);
+  EXPECT_EQ(n_utf8_plain, 32U);
+  EXPECT_EQ(n_utf8_ci, 32U);
+  EXPECT_EQ(n_bin_plain, 16U);
+  EXPECT_EQ(n_bin, 16U);
+}
+
 }  // namespace
 }  // namespace tinylamb

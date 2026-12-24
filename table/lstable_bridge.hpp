@@ -59,6 +59,7 @@ struct LSTableColumnDictionary {
   // Strict ORDER BY proof under the uncollated string comparator.
   bool codes_follow_string_order{false};
   bool all_single_byte{false};
+  bool ascii_only{false};
   ValueType value_type{ValueType::kVarChar};
   bool all_canonical_utc_timestamps{false};
   size_t packed_code_count{0};
@@ -90,7 +91,29 @@ struct LSTableColumnDictionary {
   std::array<uint8_t, 256> single_byte_chars{};
   std::shared_ptr<const std::vector<std::string>> shared_entries;
 
+  void ComputeAsciiOnly() noexcept {
+    if (value_type != ValueType::kVarChar && value_type != ValueType::kBytes) {
+      ascii_only = false;
+      return;
+    }
+    const size_t cnt = StringEntryCount();
+    if (cnt == 0) {
+      ascii_only = false;
+      return;
+    }
+    for (size_t i = 0; i < cnt; ++i) {
+      for (char ch : StringEntryAt(i)) {
+        if ((static_cast<unsigned char>(ch) & 0x80U) != 0U) {
+          ascii_only = false;
+          return;
+        }
+      }
+    }
+    ascii_only = true;
+  }
+
   void PopulateSharedEntries() {
+    ComputeAsciiOnly();
     if (!active || value_type != ValueType::kVarChar) {
       shared_entries.reset();
       return;

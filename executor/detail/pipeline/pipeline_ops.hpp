@@ -281,6 +281,15 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
 // Lock-free morsel-driven parallel table scan source (`PIPE-02`).
 class ParallelTableScanSource final : public PipelineSource {
  public:
+  struct DictCodeOkEntry {
+    uint64_t dict_id{0};
+    uint64_t gen{0};
+    uint32_t clause_idx{0};
+    uint32_t pred_idx{0};
+    uint8_t kind{0};  // 0=compare, 1=in_set, 2=like
+    std::array<uint8_t, 256> code_ok{};
+  };
+
   ParallelTableScanSource(
       const Table* table, Schema output_schema,
       std::optional<std::vector<slot_t>> projection = std::nullopt,
@@ -452,6 +461,7 @@ class ParallelTableScanSource final : public PipelineSource {
     TileArena typed_arena{nullptr, TileArenaBilling::kExternallyAccounted};
     TileView typed_tile;
     std::vector<uint32_t> filter_sel;
+    std::vector<DictCodeOkEntry> dict_code_ok_cache;
     std::optional<relational_detail::WorkerScanFilterPrograms::Cursor>
         filter_cursor;
     std::string tuple_buf;

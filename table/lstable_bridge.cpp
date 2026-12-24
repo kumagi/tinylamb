@@ -770,6 +770,7 @@ LSTableColumnDictionary MakeDictionaryView(const LSTableColumnDictionary& src) {
   out.bytewise_equality = src.bytewise_equality;
   out.codes_follow_string_order = src.codes_follow_string_order;
   out.all_single_byte = src.all_single_byte;
+  out.ascii_only = src.ascii_only;
   out.value_type = src.value_type;
   out.all_canonical_utc_timestamps = src.all_canonical_utc_timestamps;
   out.packed_code_count = src.packed_code_count;
