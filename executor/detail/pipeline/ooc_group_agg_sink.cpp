@@ -9689,6 +9689,13 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
   // switching to agg_table_ (whose IDs and int64 index are separate).
   ReleaseSurrogateState();
   if (compact_ == nullptr || compact_->Empty()) {
+    if (dict2_charged_bytes_ > 0) {
+      ReleaseMemBytes(dict2_charged_bytes_);
+      if (grant_cache_.has_value()) {
+        grant_cache_->Release(dict2_charged_bytes_);
+      }
+      dict2_charged_bytes_ = 0;
+    }
     compact_active_ = false;
     compact_.reset();
     return Status::kSuccess;

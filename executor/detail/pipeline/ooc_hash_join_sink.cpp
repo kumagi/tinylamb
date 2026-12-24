@@ -4915,16 +4915,26 @@ size_t EstimateTileBuildMemBytes(const TileView& tile, size_t n) noexcept {
     if (col.logical_type == ValueType::kVarChar ||
         col.logical_type == ValueType::kBytes) {
       bytes += n * 32;
-      if (col.phys_type.kind == PhysTypeKind::kSlice16 &&
-          !IsTileColAllNull(col)) {
+      if (col.encoding == TileEncoding::kDict) {
+        bytes += n * std::max<size_t>(1, col.meta.dict.code_bytes);
+        if (col.meta.dict.values != nullptr &&
+            col.phys_type.kind == PhysTypeKind::kSlice16) {
+          bytes += static_cast<size_t>(col.meta.dict.dict_size) *
+                   sizeof(StringSlice);
+          const auto* dict_slices =
+              static_cast<const StringSlice*>(col.meta.dict.values);
+          for (uint32_t d = 0; d < col.meta.dict.dict_size; ++d) {
+            bytes += dict_slices[d].length;
+          }
+        }
+      } else if (col.phys_type.kind == PhysTypeKind::kSlice16 &&
+                 !IsTileColAllNull(col)) {
         for (uint32_t r = 0; r < sample_n; ++r) {
           const uint32_t pr = tile.MapRow(r);
           if (pr != kNullRowIndex && !col.IsNullPhysical(pr)) {
             bytes += tile_detail::ReadSlicePhysical(col, pr).length;
           }
         }
-      } else if (col.encoding == TileEncoding::kDict) {
-        bytes += n;
       }
     } else if (col.logical_type == ValueType::kTimestamp ||
                col.logical_type == ValueType::kDatetime) {
