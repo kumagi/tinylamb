@@ -112,8 +112,6 @@ constexpr size_t kGraceWriteBatchBytes = 16ULL << 10;
 constexpr uint32_t kMaxGraceDepth = 8;
 constexpr char kJoinNegativeIntTag = '\x7f';
 constexpr size_t kSmallBuildThreshold = 64;
-constexpr size_t kNestedLoopProbeLimit = 4;
-constexpr size_t kAdaptiveParallelProbeLimit = size_t{1} << 15;
 constexpr const char* kErrNoCtx =
     "spilled hash join requires a pipeline context";
 template <typename C>
