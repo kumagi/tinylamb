@@ -152,6 +152,29 @@ class P6StressBenchTest(unittest.TestCase):
     self.assertIn("subq_not_in_null_trap", md)
     self.assertIn("1.0", md)
 
+  def test_forbid_downgrade_uses_explain_ir_and_dict_e2e_has_window_cte(self):
+    by_name = {c.name: c for c in p6.build_cases()}
+    dict_case = by_name["dict_pipeline_e2e"]
+    dg_case = p6.StressCase(
+        name="dg_check",
+        area="subq",
+        description="test",
+        fixture_group="subq",
+        sql="SELECT 1",
+        build_setup=dict_case.build_setup,
+        build_oracle=dict_case.build_oracle,
+        forbid_downgrade=True,
+    )
+
+    script = p6._build_stress_session_script(dg_case, warmup=0, runs=1)
+    plain = p6._build_stress_session_script(dict_case, warmup=0, runs=1)
+
+    self.assertIn("OVER (", dict_case.sql)
+    self.assertEqual(dict_case.sql.count("FROM c"), 2)
+    self.assertIn("EXPLAIN (ANALYZE, IR) SELECT 1;", script)
+    self.assertIn("EXPLAIN ANALYZE ", plain)
+    self.assertNotIn("EXPLAIN (ANALYZE, IR)", plain)
+
 
 if __name__ == "__main__":
   unittest.main()

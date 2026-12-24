@@ -630,7 +630,15 @@ def _oracle_dict_e2e(scale: int) -> fb.CaseOracle:
     if s in ("alpha", "beta", "gamma", "delta"):
       w = (i % 8) + 1
       agg[s] = agg.get(s, 0) + ((i % 19) + 1) + w
-  rows = [f'["{k}", {agg[k]}]' for k in sorted(agg)]
+  ranks = {
+      k: idx + 1
+      for idx, (k, _) in enumerate(
+          sorted(agg.items(), key=lambda kv: (-kv[1], kv[0]))
+      )
+  }
+  rows = [
+      f'["{k}", {agg[k]}, {ranks[k]}, {len(agg)}]' for k in sorted(agg)
+  ]
   return fb.CaseOracle(len(rows), tuple(rows))
 
 
@@ -1160,7 +1168,11 @@ def build_cases() -> tuple[StressCase, ...]:
               "  FROM p6d_fact f JOIN p6d_dim d ON f.s_short = d.s_short "
               "  WHERE f.s_short IN ('alpha', 'beta', 'gamma', 'delta') "
               "  GROUP BY f.s_short) "
-              "SELECT s_short, tot FROM c ORDER BY s_short"
+              "SELECT c.s_short, c.tot, "
+              "  ROW_NUMBER() OVER (ORDER BY c.tot DESC, c.s_short ASC) AS rk, "
+              "  cnt.n_grps "
+              "FROM c JOIN (SELECT COUNT(*) AS n_grps FROM c) cnt ON 1 = 1 "
+              "ORDER BY c.s_short"
           ),
           needs_compact=True,
           build_setup=_setup_dict,
@@ -1293,6 +1305,17 @@ def build_cases() -> tuple[StressCase, ...]:
   )
 
 
+def _build_stress_session_script(
+    case: StressCase, *, warmup: int, runs: int
+) -> str:
+  script = fb.build_session_script(
+      case.name, case.sql, warmup=warmup, runs=runs, include_result=True
+  )
+  if case.forbid_downgrade:
+    script = script.replace("EXPLAIN ANALYZE ", "EXPLAIN (ANALYZE, IR) ")
+  return script
+
+
 def run_suite(
     binary: Path,
     *,
@@ -1371,6 +1394,7 @@ def run_suite(
           "spill_bytes": 0,
           "rss_bytes": None,
           "unaccounted_rss_bytes": None,
+          "pools": {},
           "peak_tracked_bytes": None,
           "downgrades": [],
           "lamb_dict_jit_batches": 0,
@@ -1395,9 +1419,7 @@ def run_suite(
         for k, v in case.env_overrides:
           case_env[k] = v
 
-      script = fb.build_session_script(
-          case.name, case.sql, warmup=warmup, runs=runs, include_result=True
-      )
+      script = _build_stress_session_script(case, warmup=warmup, runs=runs)
       rc, out, err, timed_out = fb._run_cli(
           binary, db, script, env=case_env, timeout_s=timeout_s * max(1, 1 + warmup + runs)
       )
@@ -1470,6 +1492,7 @@ def run_suite(
       rec["exec_ms_p90"] = round(fb._percentile(exec_samples, 0.9), 6)
       rec["plan_ms_median"] = round(statistics.median(plan_samples), 6) if plan_samples else None
       rec["q_error"] = last_ea["q_error"]
+      rec["pools"] = dict(last_ea["pools"])
       rec["downgrades"] = all_dgs
       if case.marker_pattern is not None or case.forbid_pattern is not None:
         fired, _, _ = fb.check_plan_marker(
