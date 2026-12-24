@@ -733,6 +733,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::vector<uint32_t> compact_gids_;
   std::vector<uint16_t> compact_miss_buf_;
   size_t compact_miss_buf_charged_bytes_{0};
+  size_t dict2_charged_bytes_{0};
   std::vector<uint64_t> compact_hashes_;
   bool int64_key_index_active_{false};
   bool int64_key_is_unsigned_{false};

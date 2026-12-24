@@ -8350,6 +8350,9 @@ void OocGroupAggSink::ReleaseMemBytes(size_t delta) noexcept {
 }
 
 void OocGroupAggSink::ResetAllMemBytes() noexcept {
+  // dict2_charged_bytes_ is folded into mem_bytes_ via ChargeMemBytes; callers
+  // release mem_bytes_ directly from grant_cache_.
+  dict2_charged_bytes_ = 0;
   mem_bytes_ = 0;
   partition_.Publish(0);
 }
@@ -9836,6 +9839,7 @@ Status OocGroupAggSink::DemoteCompactToAggTable() {
     ObserveOocPeakMemory(mem_bytes_, &last_reported_peak_bytes_);
   }
   compact_.reset();
+  dict2_charged_bytes_ = 0;
   compact_active_ = false;
   return Status::kSuccess;
 }
@@ -12996,11 +13000,35 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           compact_->dict2_pair_to_gid.size() == table_size;
       bool pair_ready = cross_tile_hit;
       if (pair_plan.dict_two_stage_local && !cross_tile_hit) {
-        const Status alloc_st = RunAllocSafe([&]() {
-          compact_->dict2_pair_to_gid.assign(table_size,
-                                             CompactState::kEmptyBucket);
-        });
+        const size_t need_bytes = table_size <= SIZE_MAX / sizeof(uint32_t)
+                                      ? table_size * sizeof(uint32_t)
+                                      : SIZE_MAX;
+        const size_t delta = need_bytes > dict2_charged_bytes_
+                                 ? need_bytes - dict2_charged_bytes_
+                                 : 0;
+        const bool grant_ok = need_bytes != SIZE_MAX &&
+                              (delta == 0 || !grant_cache_.has_value() ||
+                               grant_cache_->Reserve(delta));
+        Status alloc_st =
+            grant_ok ? Status::kSuccess : Status::kMemoryLimitExceeded;
+        if (grant_ok) {
+          alloc_st = RunAllocSafeWithRollback(
+              [&]() -> Status {
+                compact_->dict2_pair_to_gid.assign(table_size,
+                                                   CompactState::kEmptyBucket);
+                return Status::kSuccess;
+              },
+              [&]() noexcept {
+                if (delta > 0 && grant_cache_.has_value()) {
+                  grant_cache_->Release(delta);
+                }
+              });
+        }
         if (alloc_st.ok()) {
+          if (delta > 0) {
+            dict2_charged_bytes_ = need_bytes;
+            ChargeMemBytes(delta);
+          }
           compact_->dict2_id0 = did0;
           compact_->dict2_gen0 = dgen0;
           compact_->dict2_size0 = dsz0;
@@ -14357,6 +14385,7 @@ OocGroupAggSink::FinalizeBufferedOutput(
   output_groups_ = std::make_shared<std::atomic<size_t>>(sink.out_count);
   finalized_ = true;
   compact_.reset();
+  dict2_charged_bytes_ = 0;
   compact_active_ = false;
   agg_table_.reset();
   ResetInt64KeyIndex();
@@ -14397,6 +14426,7 @@ OocGroupAggSink::FinalizeParallelOutRows(
   output_groups_ = std::make_shared<std::atomic<size_t>>(sink.out_count);
   finalized_ = true;
   compact_.reset();
+  dict2_charged_bytes_ = 0;
   compact_active_ = false;
   agg_table_.reset();
   ResetInt64KeyIndex();
