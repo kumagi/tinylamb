@@ -8,8 +8,8 @@ tinylamb_ooc_baseline_measure, tinylamb_expression_jit_benchmark) across:
     pure execution latency & scaling without per-query CLI/parser startup cost)
   - 1T / 4T / 8T / 16T / 32T multicore scaling sweeps (`sql_micro`, `tpcds`)
   - Large-data OOC budgets (`ooc_sql`: 512M / 1G) and tight-budget forced-spill
-    OOC benchmarks (`ooc_spill`: 32M/8M, 64M/8M on 500k rows verifying real
-    `spill_bytes > 0`, execution time, and Peak RSS)
+    OOC benchmarks (`ooc_spill`: 32M, 64M on 500k rows verifying real
+    `spill_bytes > 0`, execution time, and Peak RSS under the grant policy)
   - High-cardinality GROUP BY & Top-K aggregation
   - Multi-table star JOINs & Window/ORDER BY sorts
   - TPC-DS subset & OLTP TPC-C throughput/wait profiles
@@ -46,8 +46,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 DEFAULT_THREADS = (1, 4, 8, 16, 32)
 DEFAULT_OOC_BUDGETS = ("512M", "1G")
-DEFAULT_OOC_SPILL_BUDGETS = ("32M/8M", "64M/8M")
-DEFAULT_OOC_SPILL_QUICK_BUDGETS = ("8M/1M", "16M/2M")
+DEFAULT_OOC_SPILL_BUDGETS = ("32M", "64M")
+DEFAULT_OOC_SPILL_QUICK_BUDGETS = ("8M", "16M")
 ALL_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_spill", "ooc_measure", "tpcds", "tpcds_s10", "tpch_std", "tpcc", "jit")
 DEFAULT_LANES = ("sql_session", "sql_micro", "ooc_sql", "ooc_spill", "ooc_measure", "tpcds", "tpcc")
 
@@ -93,9 +93,9 @@ def build_ooc_env(budget_spec: str, temp_dir: Path) -> dict[str, str]:
     ProcessMemoryBudget parses TINYLAMB_MEMORY_LIMIT_BYTES as a pure decimal
     integer and clamps values < 1 GiB up to 1 GiB. For sub-GiB budgets (such as
     '512M', '64M', or explicit '<query>/<op>' pairs like '32M/8M'), we set
-    TINYLAMB_MEMORY_LIMIT_BYTES to 1 GiB and cap TINYLAMB_QUERY_MEMORY_BYTES
-    and TINYLAMB_OP_MEMORY_BYTES so operators exercise OOC spilling under the
-    requested budget.
+    TINYLAMB_MEMORY_LIMIT_BYTES to 1 GiB and cap TINYLAMB_QUERY_MEMORY_BYTES so
+    operators exercise OOC spilling under the real grant-splitting policy. Only
+    explicit '<query>/<op>' diagnostic specs set TINYLAMB_OP_MEMORY_BYTES.
     """
     env = {
         "TINYLAMB_TEMP": str(temp_dir),
@@ -126,8 +126,6 @@ def build_ooc_env(budget_spec: str, temp_dir: Path) -> dict[str, str]:
     env["TINYLAMB_MEMORY_LIMIT_BYTES"] = str(mem_limit)
     if requested < _MIN_MEMORY_LIMIT_BYTES:
         env["TINYLAMB_QUERY_MEMORY_BYTES"] = str(requested)
-        op_bytes = max(4 << 20, requested // 8)
-        env["TINYLAMB_OP_MEMORY_BYTES"] = str(op_bytes)
     else:
         env["TINYLAMB_QUERY_MEMORY_BYTES"] = str(requested // 2)
     return env
@@ -462,7 +460,7 @@ OOC_QUERY_NAMES = ("groupby_high_card_full", "join_star_4way", "sort_window_topk
 # Flat (non-subquery-wrapped) queries that lower directly to the unified OOC
 # Pipeline operators (OocGroupAggSink, OocHashJoinSink, OocSortSink,
 # OocWindowSink, OocDistinctSink) with `legacy_source_ms=0` and exceed tight
-# operator budgets (e.g. 32M/8M on 500k rows, 8M/1M on 50k rows).
+# query budgets (e.g. 32M on 500k rows, 8M on 50k rows; explicit '<q>/<op>' still supported).
 # Avoid outer `SELECT COUNT(*) FROM (...)` wrappers here: those route through
 # `RelationalPlan(memo-selected)` and report `OOC: op_peak=0B spill_bytes=0B`.
 OOC_SPILL_QUERIES: tuple[tuple[str, str, str], ...] = (
@@ -3073,7 +3071,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument(
         "--ooc-spill-budgets",
         default=None,
-        help="Comma-separated tight query/op budgets for ooc_spill (default: 32M/8M,64M/8M; --quick: 8M/1M,16M/2M)",
+        help="Comma-separated tight query (or diagnostic query/op) budgets for ooc_spill (default: 32M,64M; --quick: 8M,16M)",
     )
     run_p.add_argument(
         "--ooc-spill-rows",

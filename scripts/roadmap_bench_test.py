@@ -86,9 +86,15 @@ class ByteSizeAndEnvTest(unittest.TestCase):
         env_512m = rb.build_ooc_env("512M", tmp)
         self.assertEqual(env_512m["TINYLAMB_MEMORY_LIMIT_BYTES"], str(1 << 30))
         self.assertEqual(env_512m["TINYLAMB_QUERY_MEMORY_BYTES"], str(512 << 20))
-        self.assertEqual(env_512m["TINYLAMB_OP_MEMORY_BYTES"], str(64 << 20))
+        self.assertNotIn("TINYLAMB_OP_MEMORY_BYTES", env_512m)
         self.assertEqual(env_512m["TINYLAMB_TEMP_DIR"], str(tmp))
         self.assertEqual(env_512m["TINYLAMB_TEMP"], str(tmp))
+
+        env_64m = rb.build_ooc_env("64M", tmp)
+        self.assertEqual(env_64m["TINYLAMB_QUERY_MEMORY_BYTES"], str(64 << 20))
+        self.assertNotIn("TINYLAMB_OP_MEMORY_BYTES", env_64m)
+        self.assertEqual(rb.DEFAULT_OOC_SPILL_BUDGETS, ("32M", "64M"))
+        self.assertEqual(rb.DEFAULT_OOC_SPILL_QUICK_BUDGETS, ("8M", "16M"))
 
         env_2g = rb.build_ooc_env("2G", tmp)
         self.assertEqual(env_2g["TINYLAMB_MEMORY_LIMIT_BYTES"], str(2 << 30))
@@ -786,11 +792,11 @@ class OocSpillLaneTest(_StubGitInfoMixin, unittest.TestCase):
                 fake_cli,
                 _sh_session_cli(
                     env_preamble=(
-                        "op_cap=${TINYLAMB_OP_MEMORY_BYTES:-0}\n"
-                        'if [ "$op_cap" = "0" ]; then\n'
+                        "q_cap=${TINYLAMB_QUERY_MEMORY_BYTES:-0}\n"
+                        'if [ "$q_cap" = "0" ]; then\n'
                         "  rows=20000; spill=0; op_peak=33554432\n"
                         "else\n"
-                        "  rows=19999; spill=8388608; op_peak=$op_cap\n"
+                        "  rows=19999; spill=8388608; op_peak=$q_cap\n"
                         "fi\n"
                     ),
                     explain_body=(

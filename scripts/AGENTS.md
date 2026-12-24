@@ -110,9 +110,10 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   `tinylamb_expression_jit_benchmark`) for warm in-process SQL sessions
   (`sql_session`, 500k rows default, pure execution latency without per-query
   parser startup), 1T–32T multicore scaling, OOC memory budgets
-  (`ooc_sql`: `512M`/`1G`/`always-spill`; `ooc_spill`: tight `32M/8M` &
-  `64M/8M` budgets on 500k rows verifying real `spill_bytes > 0`, latency, and
-  Peak RSS), high-cardinality GROUP BY, multi-table JOIN, opt-in high-scale
+  (`ooc_sql`: `512M`/`1G`/`always-spill`; `ooc_spill`: tight `32M` & `64M`
+  query budgets on 500k rows exercising the grant-splitting policy and
+  verifying real `spill_bytes > 0`, latency, and Peak RSS; explicit `<q>/<op>`
+  diagnostic pairs remain opt-in), high-cardinality GROUP BY, multi-table JOIN, opt-in high-scale
   TPC-DS (`tpcds_s10`, excluded from `DEFAULT_LANES`, `--tpcds-s10-scale`
   default `10`, `--tpcds-s10-runs`), and OLTP; emits JSON
   and Markdown tables with geomean, median, p90, win rate, and drop-best-1
