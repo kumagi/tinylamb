@@ -718,6 +718,7 @@ class OocGroupAggSink final : public PipelineSink {
   std::optional<QueryMemoryGrant::ActiveConsumerGuard> consumer_guard_;
   std::optional<QueryMemoryGrant::LocalBatchCache> grant_cache_;
   size_t budget_bytes_{0};
+  uint32_t shared_root_fanout_bits_{0};
   bool finalized_{false};
   uint64_t total_input_rows_{0};
   std::shared_ptr<std::atomic<size_t>> output_groups_;

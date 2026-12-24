@@ -32,6 +32,8 @@ struct PartitionLeaf {
   uint64_t estimated_bytes{0};
   uint32_t depth{0};
   bool skew_fallback{false};
+  uint32_t root_bucket{0};
+  bool has_root_bucket{false};
 };
 
 // RAII owner for PartitionLeaf segments from RecursivePartitioner.
@@ -69,6 +71,7 @@ class RecursivePartitioner {
     QueryMemoryGrant* grant{nullptr};
     uint32_t max_depth{8};
     bool force_spill{false};
+    uint32_t fixed_root_fanout_bits{0};
   };
 
   using RowHashFn = std::function<uint64_t(const Row&)>;
@@ -145,6 +148,8 @@ class RecursivePartitioner {
     uint32_t depth{0};
     uint32_t bit_offset{0};
     bool columnar{false};
+    uint32_t root_bucket{0};
+    bool has_root_bucket{false};
   };
 
   void InitGrantCache() noexcept;

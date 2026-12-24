@@ -706,8 +706,12 @@ Status RecursivePartitioner::TransitionTilesToSpill() {
                              "SpillStore configured");
         }
         size_t writer_buffer = 0;
-        const uint32_t fanout_bits =
+        const uint32_t auto_bits =
             ComputeFanoutBits(EffectiveBudgetBytes(), &writer_buffer);
+        const uint32_t fanout_bits =
+            options_.fixed_root_fanout_bits > 0
+                ? std::clamp<uint32_t>(options_.fixed_root_fanout_bits, 1U, 8U)
+                : auto_bits;
         const size_t fanout = size_t{1} << fanout_bits;
         writer_buffer = BoundWriterBufferByGrant(fanout, writer_buffer);
         std::vector<BucketWriter> pending(fanout);
@@ -766,8 +770,12 @@ Status RecursivePartitioner::TransitionToSpill() {
                              "SpillStore configured");
         }
         size_t writer_buffer = 0;
-        const uint32_t fanout_bits =
+        const uint32_t auto_bits =
             ComputeFanoutBits(EffectiveBudgetBytes(), &writer_buffer);
+        const uint32_t fanout_bits =
+            options_.fixed_root_fanout_bits > 0
+                ? std::clamp<uint32_t>(options_.fixed_root_fanout_bits, 1U, 8U)
+                : auto_bits;
         const size_t fanout = size_t{1} << fanout_bits;
         writer_buffer = BoundWriterBufferByGrant(fanout, writer_buffer);
         std::vector<BucketWriter> pending(fanout);
@@ -1114,6 +1122,8 @@ Status RecursivePartitioner::SplitOversizedTilePartition(
               .depth = next_depth,
               .bit_offset = part.bit_offset + fanout_bits,
               .columnar = true,
+              .root_bucket = part.root_bucket,
+              .has_root_bucket = part.has_root_bucket,
           });
         }
         return Status::kSuccess;
@@ -1186,6 +1196,8 @@ Status RecursivePartitioner::SplitOversizedPartition(
               .parent_bytes = part.estimated_bytes,
               .depth = next_depth,
               .bit_offset = part.bit_offset + fanout_bits,
+              .root_bucket = part.root_bucket,
+              .has_root_bucket = part.has_root_bucket,
           });
         }
         return Status::kSuccess;
@@ -1268,7 +1280,8 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
         };
 
         pending_partitions_.reserve(root_writers_.size());
-        for (BucketWriter& bw : root_writers_) {
+        for (size_t b = 0; b < root_writers_.size(); ++b) {
+          BucketWriter& bw = root_writers_[b];
           if (bw.failed_status != Status::kSuccess) {
             return bw.failed_status;
           }
@@ -1303,6 +1316,8 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
               .depth = 0,
               .bit_offset = root_fanout_bits_,
               .columnar = (input_mode_ == InputMode::kTile),
+              .root_bucket = static_cast<uint32_t>(b),
+              .has_root_bucket = (options_.fixed_root_fanout_bits > 0),
           });
           bw.writer.reset();
           release_one_root_writer();
@@ -1364,6 +1379,8 @@ Status RecursivePartitioner::Finalize(PartitionLeafSet* result_out) {
                 .estimated_bytes = part.estimated_bytes,
                 .depth = part.depth,
                 .skew_fallback = skew_fallback,
+                .root_bucket = part.root_bucket,
+                .has_root_bucket = part.has_root_bucket,
             });
             pending_partitions_.pop_back();
             if (skew_fallback) {

@@ -1760,22 +1760,44 @@ class
       }
 
       const size_t current_leaf = leaf_idx_;
-      const PartitionLeaf& leaf = leaves_.leaves[current_leaf];
+      size_t group_end = current_leaf + 1;
+      if (leaves_.leaves[current_leaf].has_root_bucket) {
+        const uint32_t rb = leaves_.leaves[current_leaf].root_bucket;
+        while (group_end < leaves_.leaves.size() &&
+               leaves_.leaves[group_end].has_root_bucket &&
+               leaves_.leaves[group_end].root_bucket == rb) {
+          ++group_end;
+        }
+      }
+      uint64_t group_rows = 0;
+      uint64_t group_bytes = 0;
+      bool any_skew = false;
+      for (size_t li = current_leaf; li < group_end; ++li) {
+        const PartitionLeaf& lf = leaves_.leaves[li];
+        any_skew = any_skew || lf.skew_fallback;
+        group_rows = SaturatingAddBytes(group_rows, lf.row_count);
+        group_bytes = SaturatingAddBytes(group_bytes, lf.estimated_bytes);
+      }
       const size_t op_budget = EffectiveLeafBudgetBytes();
       // A raw or packed row adds at most one key. Use the sorted, one-key
-      // reducer if a single leaf cannot prove that all its IDs fit.
-      if (leaf.skew_fallback ||
-          !PipelineGroupTable::FitsGroupIds(0, leaf.row_count) ||
-          (op_budget > 0 && leaf.estimated_bytes > op_budget)) {
-        RETURN_IF_FAIL(StartSkewLeaf(ctx, current_leaf));
-        ++leaf_idx_;
+      // reducer if a leaf (or shared-radix bucket) cannot prove that all its
+      // IDs fit.
+      if (any_skew || !PipelineGroupTable::FitsGroupIds(0, group_rows) ||
+          (op_budget > 0 && group_bytes > op_budget)) {
+        if (group_end - current_leaf == 1) {
+          RETURN_IF_FAIL(StartSkewLeaf(ctx, current_leaf));
+        } else {
+          RETURN_IF_FAIL(StartSkewLeafRange(ctx, current_leaf, group_end));
+        }
+        leaf_idx_ = group_end;
         continue;
       }
 
       EnsureConsumerGuard();
       // Partition fits cleanly in memory: hash-aggregate/merge this single
-      // leaf. If concurrent pressure exhausts grant mid-leaf, fall back to
-      // external sorted aggregation without dropping the leaf prematurely.
+      // leaf (or shared-radix bucket run). If concurrent pressure exhausts
+      // grant mid-leaf, fall back to external sorted aggregation without
+      // dropping the leaf prematurely.
       auto table =
           std::make_unique<PipelineGroupTable>(&input_schema_, &aggregates_);
       ooc::PartitionState::Reload reload(leaf_state_, [&]() noexcept {
@@ -1801,44 +1823,53 @@ class
       };
       Status read_st = Status::kSuccess;
       size_t read_iter = 0;
-      if (partial_mode_) {
-        read_st = RecursivePartitioner::ReadLeafRows(
-            store_, leaf, [&](Row&& packed) -> Status {
-              if ((read_iter++ & 4095U) == 0) {
-                RETURN_IF_FAIL(CheckOocCancel(ctx));
-              }
-              const size_t before = table->size();
-              RETURN_IF_FAIL(MergePackedPartialRow(table.get(), packed));
-              if (table->size() > before) {
-                RETURN_IF_FAIL(
-                    account_new_group(table->Key(table->size() - 1)));
-              }
-              return Status::kSuccess;
-            });
-      } else {
-        read_st = RecursivePartitioner::ReadLeafRows(
-            store_, leaf, [&](Row&& raw) -> Status {
-              if ((read_iter++ & 4095U) == 0) {
-                RETURN_IF_FAIL(CheckOocCancel(ctx));
-              }
-              ASSIGN_OR_RETURN(Row, key, ExtractKeyFromRaw(raw));
-              const size_t before = table->size();
-              ASSIGN_OR_RETURN(size_t, gid, table->FindOrCreate(key.values_));
-              if (table->size() > before) {
-                RETURN_IF_FAIL(account_new_group(key));
-              }
-              return table->Accumulate(gid, raw);
-            });
+      for (size_t li = current_leaf; li < group_end && read_st.ok(); ++li) {
+        const PartitionLeaf& leaf = leaves_.leaves[li];
+        if (partial_mode_) {
+          read_st = RecursivePartitioner::ReadLeafRows(
+              store_, leaf, [&](Row&& packed) -> Status {
+                if ((read_iter++ & 4095U) == 0) {
+                  RETURN_IF_FAIL(CheckOocCancel(ctx));
+                }
+                const size_t before = table->size();
+                RETURN_IF_FAIL(MergePackedPartialRow(table.get(), packed));
+                if (table->size() > before) {
+                  RETURN_IF_FAIL(
+                      account_new_group(table->Key(table->size() - 1)));
+                }
+                return Status::kSuccess;
+              });
+        } else {
+          read_st = RecursivePartitioner::ReadLeafRows(
+              store_, leaf, [&](Row&& raw) -> Status {
+                if ((read_iter++ & 4095U) == 0) {
+                  RETURN_IF_FAIL(CheckOocCancel(ctx));
+                }
+                ASSIGN_OR_RETURN(Row, key, ExtractKeyFromRaw(raw));
+                const size_t before = table->size();
+                ASSIGN_OR_RETURN(size_t, gid, table->FindOrCreate(key.values_));
+                if (table->size() > before) {
+                  RETURN_IF_FAIL(account_new_group(key));
+                }
+                return table->Accumulate(gid, raw);
+              });
+        }
       }
       if (fallback_to_skew) {
         reload.Rollback();
-        RETURN_IF_FAIL(StartSkewLeaf(ctx, current_leaf));
-        ++leaf_idx_;
+        if (group_end - current_leaf == 1) {
+          RETURN_IF_FAIL(StartSkewLeaf(ctx, current_leaf));
+        } else {
+          RETURN_IF_FAIL(StartSkewLeafRange(ctx, current_leaf, group_end));
+        }
+        leaf_idx_ = group_end;
         continue;
       }
       RETURN_IF_FAIL(read_st);
-      leaves_.DropLeaf(current_leaf);
-      ++leaf_idx_;
+      for (size_t li = current_leaf; li < group_end; ++li) {
+        leaves_.DropLeaf(li);
+      }
+      leaf_idx_ = group_end;
 
       if (table->empty()) continue;
       active_table_ = std::move(table);
@@ -2666,6 +2697,36 @@ class
     return Status::kSuccess;
   }
 
+  Status StartSkewLeafRange(PipelineContext* ctx, size_t begin, size_t end) {
+    if (leaf_grant_cache_.has_value()) {
+      leaf_grant_cache_->ReleaseAll();
+    }
+    const size_t gcnt = group_keys_.size();
+    ASSIGN_OR_RETURN(
+        std::unique_ptr<ExternalSorter>, local_sorter,
+        MakeLeafSorter(budget_bytes_, 0, gcnt,
+                       "partial aggregate key column index out of range"));
+    size_t skew_iter = 0;
+    for (size_t li = begin; li < end; ++li) {
+      RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+          store_, leaves_.leaves[li], [&](Row&& r) -> Status {
+            if ((skew_iter++ & 4095U) == 0) {
+              RETURN_IF_FAIL(CheckOocCancel(ctx));
+            }
+            return local_sorter->AddRow(std::move(r));
+          }));
+    }
+    RETURN_IF_FAIL(local_sorter->Finish());
+    skew_raw_width_ = input_schema_.ColumnCount();
+    skew_sorter_ = std::move(local_sorter);
+    skew_table_.reset();
+    have_active_skew_key_ = false;
+    have_prev_distinct_ = false;
+    skew_drop_begin_ = begin;
+    skew_drop_end_ = end;
+    return Status::kSuccess;
+  }
+
   Status StartSkewLeaf(PipelineContext* ctx, size_t current_leaf) {
     const PartitionLeaf& leaf = leaves_.leaves[current_leaf];
     if (leaf_grant_cache_.has_value()) {
@@ -2711,6 +2772,8 @@ class
     skew_table_.reset();
     have_active_skew_key_ = false;
     have_prev_distinct_ = false;
+    skew_drop_begin_ = current_leaf;
+    skew_drop_end_ = current_leaf + 1;
     return Status::kSuccess;
   }
 
@@ -2733,7 +2796,9 @@ class
         skew_table_.reset();
         have_active_skew_key_ = false;
         skew_sorter_.reset();
-        leaves_.DropLeaf(leaf_idx_ - 1);
+        for (size_t li = skew_drop_begin_; li < skew_drop_end_; ++li) {
+          leaves_.DropLeaf(li);
+        }
         break;
       }
 
@@ -2764,7 +2829,9 @@ class
         skew_group_bytes_ = 0;
         if (LimitReached()) {
           skew_sorter_.reset();
-          leaves_.DropLeaf(leaf_idx_ - 1);
+          for (size_t li = skew_drop_begin_; li < skew_drop_end_; ++li) {
+            leaves_.DropLeaf(li);
+          }
           break;
         }
       }
@@ -2893,6 +2960,8 @@ class
   bool have_active_skew_key_{false};
   size_t skew_group_bytes_{0};
   size_t skew_raw_width_{0};
+  size_t skew_drop_begin_{0};
+  size_t skew_drop_end_{0};
   Value prev_distinct_val_;
   bool have_prev_distinct_{false};
   std::shared_ptr<std::atomic<size_t>> output_groups_;
@@ -8146,11 +8215,17 @@ Status OocGroupAggSink::Init(PipelineContext* ctx, size_t worker_count) {
   RETURN_IF_FAIL(InitSingleWorker(ctx, ctx->OperatorBudgetBytes(),
                                   /*register_consumer_guard=*/false));
   partition_budget_.SetLimit(budget_bytes_);
+  shared_root_fanout_bits_ = 0;
   if (worker_count_ > 1) {
     if (!all_combinable_) {
       worker_count_ = 1;
       return Status::kSuccess;
     }
+    // Share one top-level radix fan-out across workers so spilled leaves from
+    // every worker map to the same key buckets without double-spilling (MA-7).
+    size_t unused_wbuf = 0;
+    shared_root_fanout_bits_ =
+        RecursivePartitioner::ComputeFanoutBits(budget_bytes_, &unused_wbuf);
     // Lazy worker initialization (`OOC-10`): keep per-worker slots null until
     // a worker actually receives a non-empty chunk, so idle workers allocate
     // 0 bytes of hash tables or grant cache.
@@ -8193,6 +8268,7 @@ Status OocGroupAggSink::EnsureWorkerInitialized(PipelineContext* ctx,
   child->group_join_is_worker_ = true;
   child->partition_.Attach(partition_budget_);
   child->worker_count_ = worker_count_;
+  child->shared_root_fanout_bits_ = shared_root_fanout_bits_;
   RETURN_IF_FAIL(child->InitSingleWorker(ctx, per_worker_budget_,
                                          /*register_consumer_guard=*/false));
   // Share R4b row counters with the parent's BatchExpression bindings.
@@ -8228,6 +8304,7 @@ Status OocGroupAggSink::EnsurePartitioner(PipelineContext* ctx) {
   opts.spill_store = &ctx->spill_store;
   opts.memory_budget_bytes = budget_bytes_;
   opts.grant = &ctx->grant;
+  opts.fixed_root_fanout_bits = shared_root_fanout_bits_;
   partitioner_ = std::make_unique<RecursivePartitioner>(
       opts, MakePackedPartitionHash(group_keys_.size()));
   partition_.PublishSpill();
@@ -14135,199 +14212,418 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
         }
         w.reset();
       } else if (active_indices.size() >= 2) {
-        constexpr size_t kMaxShards = 16;
-        size_t max_shards = std::min(kMaxShards, active_indices.size());
-        if (budget_bytes_ > 0) {
-          const size_t min_shard_span =
-              std::max<size_t>(size_t{32} << 10, SpillStore::kBlockSize);
-          const size_t cap =
-              std::max<size_t>(2, budget_bytes_ / min_shard_span);
-          max_shards = std::min(max_shards, cap);
-        }
-        const size_t num_shards =
-            std::bit_floor(std::max<size_t>(2, max_shards));
-        // Reserve all scatter buffers before publishing anything. A fixed
-        // array includes the Row headers, so only their payloads consume
-        // the remaining space. Leave room for the partition writers.
-        struct ShardBatch {
-          std::array<Row, 64> rows;
-          size_t count{};
-          size_t bytes{};
-        };
-        size_t resident = total_partial_bytes;
-        for (const auto& set : combined_worker_leaves_) {
-          if (!set) continue;
-          for (const auto& leaf : set->leaves)
-            if (leaf.in_memory)
-              resident = SaturatingAddBytes(resident, leaf.estimated_bytes);
-        }
-        const size_t available =
-            budget_bytes_ ? budget_bytes_ - std::min(budget_bytes_, resident)
-                          : SIZE_MAX;
-        const size_t batch_bytes =
-            std::min(SpillStore::kBlockSize,
-                     available / 4 / active_indices.size() / num_shards);
-        QueryMemoryGrant::LocalBatchCache scatter(&ctx->grant, 0);
-        const bool buffered =
-            batch_bytes > sizeof(ShardBatch) && !ctx->grant.SpillRequested() &&
-            scatter.Reserve(batch_bytes * num_shards * active_indices.size());
-        if (buffered) {
-          ProcessMemoryBudget::Global().RecordOperatorPeakBytes(
-              SaturatingAddBytes(resident, scatter.HeldBytes()));
-        }
-        // Writers share the grant with the inputs. The partitioner's leaf
-        // sizing also uses this budget, after all inputs have been released.
-        const size_t shard_budget =
-            budget_bytes_
-                ? std::max<size_t>(
-                      1, (budget_bytes_ - scatter.HeldBytes()) / num_shards)
+        // MA-7: when all workers share a fixed top-level radix fan-out,
+        // finalize any open worker partitioners and union spilled leaves
+        // directly by root_bucket without re-encoding or double-spilling.
+        bool all_spilled_have_root_bucket =
+            (shared_root_fanout_bits_ > 0 && all_combinable_);
+        const size_t shared_buckets =
+            shared_root_fanout_bits_ > 0
+                ? (size_t{1} << shared_root_fanout_bits_)
                 : 0;
-        const auto shard_hash_fn = MakePackedPartitionHash(group_keys_.size());
-
-        std::vector<std::unique_ptr<RecursivePartitioner>> shard_parts(
-            num_shards);
-        std::array<std::mutex, kMaxShards> shard_mu;
-        for (size_t s = 0; s < num_shards; ++s) {
-          RecursivePartitioner::Options sopts;
-          sopts.spill_store = &ctx->spill_store;
-          sopts.memory_budget_bytes = shard_budget;
-          sopts.grant = &ctx->grant;
-          sopts.force_spill = true;
-          shard_parts[s] =
-              std::make_unique<RecursivePartitioner>(sopts, shard_hash_fn);
+        size_t total_all_bytes = total_partial_bytes;
+        if (all_spilled_have_root_bucket) {
+          combined_worker_leaves_.resize(workers_.size());
+          for (const size_t wi : active_indices) {
+            auto& w = workers_[wi];
+            if (!combined_worker_leaves_[wi].has_value() &&
+                w->partitioner_ != nullptr) {
+              if (w->HasPendingGroups()) {
+                RETURN_IF_FAIL(w->FlushPartialTableInto(w->partitioner_.get()));
+              }
+              PartitionLeafSet w_leaves;
+              RETURN_IF_FAIL(w->partitioner_->Finalize(&w_leaves));
+              RETURN_IF_FAIL(w->partition_key_status_);
+              w->partitioner_.reset();
+              combined_worker_leaves_[wi].emplace(std::move(w_leaves));
+            }
+          }
+          for (const size_t wi : active_indices) {
+            if (!combined_worker_leaves_[wi].has_value()) continue;
+            for (const PartitionLeaf& lf :
+                 combined_worker_leaves_[wi]->leaves) {
+              total_all_bytes =
+                  SaturatingAddBytes(total_all_bytes, lf.estimated_bytes);
+              if (!lf.in_memory &&
+                  (!lf.has_root_bucket || lf.root_bucket >= shared_buckets)) {
+                all_spilled_have_root_bucket = false;
+              }
+            }
+          }
         }
+        const bool all_fit_in_memory =
+            !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+            !ctx->grant.SpillRequested() &&
+            (budget_bytes_ == 0 || total_all_bytes <= budget_bytes_);
 
-        // Without a reservation, a single producer feeds the existing
-        // grant-aware partition writers directly. No per-row lock is needed.
-        const size_t tasks = buffered ? active_indices.size() : 1;
-        const Status scatter_st =
-            RunParallelScoped(ctx, tasks, [&](size_t task) -> Status {
-              std::vector<ShardBatch> batches(buffered ? num_shards : 0);
-              auto flush_shard = [&](size_t s,
-                                     Row* oversized = nullptr) -> Status {
-                auto& batch = batches[s];
-                if (!batch.count && !oversized) return Status::kSuccess;
-                std::scoped_lock lock(shard_mu[s]);
-                for (size_t i = 0; i < batch.count; ++i) {
-                  Row& row = batch.rows[i];
-                  RETURN_IF_FAIL(shard_parts[s]->AddRow(std::move(row)));
-                  // A synchronous spill may encode without moving the row.
-                  row = Row{};
+        if (all_spilled_have_root_bucket && shared_buckets > 0) {
+          const auto shard_hash_fn =
+              MakePackedPartitionHash(group_keys_.size());
+          std::vector<PartitionLeafSet> bucket_leaves;
+          bucket_leaves.reserve(shared_buckets);
+          for (size_t b = 0; b < shared_buckets; ++b) {
+            bucket_leaves.emplace_back(&ctx->spill_store);
+          }
+          std::vector<std::vector<Row>> resident_buckets(shared_buckets);
+          std::vector<size_t> resident_bytes(shared_buckets, 0);
+          size_t total_resident_bytes = 0;
+          QueryMemoryGrant::LocalBatchCache resident_cache(
+              &ctx->grant, ComputeOocGrantRefillBytes(budget_bytes_));
+          std::unique_ptr<RecursivePartitioner> resident_part;
+          bool spill_resident = !all_fit_in_memory;
+          auto ensure_resident_part = [&]() {
+            if (!resident_part) {
+              RecursivePartitioner::Options ropts;
+              ropts.spill_store = &ctx->spill_store;
+              ropts.memory_budget_bytes = budget_bytes_;
+              ropts.grant = &ctx->grant;
+              ropts.fixed_root_fanout_bits = shared_root_fanout_bits_;
+              ropts.force_spill = true;
+              resident_part =
+                  std::make_unique<RecursivePartitioner>(ropts, shard_hash_fn);
+            }
+          };
+          auto push_resident_row = [&](Row&& r,
+                                       bool allow_spill_fallback) -> Status {
+            const uint32_t b = RecursivePartitioner::RadixBucket(
+                shard_hash_fn(r), 0, shared_root_fanout_bits_);
+            const size_t rb = EstimateRowMemoryBytes(r);
+            const bool over_budget =
+                (budget_bytes_ > 0 &&
+                 WillAddExceed(total_resident_bytes, rb, budget_bytes_));
+            if (allow_spill_fallback &&
+                (over_budget || !resident_cache.Reserve(rb))) {
+              spill_resident = true;
+              ensure_resident_part();
+              for (size_t bi = 0; bi < shared_buckets; ++bi) {
+                for (Row& prev : resident_buckets[bi]) {
+                  RETURN_IF_FAIL(resident_part->AddRow(std::move(prev)));
                 }
-                batch.count = batch.bytes = 0;
-                if (oversized)
-                  return shard_parts[s]->AddRow(std::move(*oversized));
-                return Status::kSuccess;
-              };
-              auto route_row = [&](Row&& packed) -> Status {
-                const size_t s = static_cast<size_t>(shard_hash_fn(packed)) &
-                                 (num_shards - 1);
-                if (!buffered) return shard_parts[s]->AddRow(std::move(packed));
-                auto& batch = batches[s];
-                const size_t payload =
-                    EstimateRowMemoryBytes(packed) - sizeof(Row);
-                const size_t capacity = batch_bytes - sizeof(ShardBatch);
-                if (payload > capacity) return flush_shard(s, &packed);
-                if (batch.count == batch.rows.size() ||
-                    payload > capacity - batch.bytes)
-                  RETURN_IF_FAIL(flush_shard(s));
-                batch.rows[batch.count++] = std::move(packed);
-                batch.bytes += payload;
-                return Status::kSuccess;
-              };
-
-              for (size_t idx = task; idx < active_indices.size();
-                   idx += tasks) {
-                const size_t wi = active_indices[idx];
-                auto& w = workers_[wi];
-                if (w->compact_active_ && w->compact_ != nullptr &&
-                    !w->compact_->Empty()) {
-                  std::string blob;
-                  for (size_t g = 0; g < w->compact_->Size(); ++g) {
-                    if ((g & 4095U) == 0) {
-                      RETURN_IF_FAIL(CheckOocCancel(ctx));
-                    }
-                    ASSIGN_OR_RETURN(
-                        Row, packed,
-                        w->compact_->PackGroupPartial(g, aggregates_, &blob));
-                    RETURN_IF_FAIL(route_row(std::move(packed)));
-                  }
-                  w->compact_->Reset();
-                } else if (w->agg_table_ != nullptr &&
-                           !w->agg_table_->empty()) {
-                  std::string blob;
-                  for (size_t g = w->flushed_groups_; g < w->agg_table_->size();
-                       ++g) {
-                    if (((g - w->flushed_groups_) & 4095U) == 0) {
-                      RETURN_IF_FAIL(CheckOocCancel(ctx));
-                    }
-                    ASSIGN_OR_RETURN(Row, packed,
-                                     PackAggTableGroup(w->agg_table_.get(), g,
-                                                       aggregates_, &blob));
-                    RETURN_IF_FAIL(route_row(std::move(packed)));
-                  }
-                  w->agg_table_.reset();
+                std::vector<Row>().swap(resident_buckets[bi]);
+                resident_bytes[bi] = 0;
+              }
+              total_resident_bytes = 0;
+              resident_cache.ReleaseAll();
+              return resident_part->AddRow(std::move(r));
+            }
+            if (!allow_spill_fallback && !resident_cache.Reserve(rb)) {
+              return StatusError(
+                  SC::kMemoryLimitExceeded,
+                  "OOC group-agg resident bucket grant exhausted");
+            }
+            const Status ps = RunAllocSafeWithRollback(
+                [&]() -> Status {
+                  resident_buckets[b].push_back(std::move(r));
+                  return Status::kSuccess;
+                },
+                [&]() noexcept { resident_cache.Release(rb); });
+            RETURN_IF_FAIL(ps);
+            resident_bytes[b] = SaturatingAddBytes(resident_bytes[b], rb);
+            total_resident_bytes = SaturatingAddBytes(total_resident_bytes, rb);
+            return Status::kSuccess;
+          };
+          auto route_resident = [&](Row&& packed) -> Status {
+            if (spill_resident) {
+              ensure_resident_part();
+              return resident_part->AddRow(std::move(packed));
+            }
+            return push_resident_row(std::move(packed),
+                                     /*allow_spill_fallback=*/true);
+          };
+          for (const size_t wi : active_indices) {
+            auto& w = workers_[wi];
+            if (w->compact_active_ && w->compact_ != nullptr &&
+                !w->compact_->Empty()) {
+              std::string blob;
+              for (size_t g = 0; g < w->compact_->Size(); ++g) {
+                if ((g & 4095U) == 0) {
+                  RETURN_IF_FAIL(CheckOocCancel(ctx));
                 }
-                w->ResetInt64KeyIndex();
-                w->ResetAllMemBytes();
+                ASSIGN_OR_RETURN(
+                    Row, packed,
+                    w->compact_->PackGroupPartial(g, aggregates_, &blob));
+                RETURN_IF_FAIL(route_resident(std::move(packed)));
+              }
+              w->compact_->Reset();
+            } else if (w->agg_table_ != nullptr && !w->agg_table_->empty()) {
+              std::string blob;
+              for (size_t g = w->flushed_groups_; g < w->agg_table_->size();
+                   ++g) {
+                if (((g - w->flushed_groups_) & 4095U) == 0) {
+                  RETURN_IF_FAIL(CheckOocCancel(ctx));
+                }
+                ASSIGN_OR_RETURN(Row, packed,
+                                 PackAggTableGroup(w->agg_table_.get(), g,
+                                                   aggregates_, &blob));
+                RETURN_IF_FAIL(route_resident(std::move(packed)));
+              }
+              w->agg_table_.reset();
+            }
+            w->ResetInt64KeyIndex();
+            w->ResetAllMemBytes();
+            if (wi < combined_worker_leaves_.size() &&
+                combined_worker_leaves_[wi].has_value()) {
+              auto& w_leaves = combined_worker_leaves_[wi]->leaves;
+              for (PartitionLeaf& lf : w_leaves) {
+                if (lf.in_memory) {
+                  RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+                      &ctx->spill_store, lf, [&](Row&& r) -> Status {
+                        return route_resident(std::move(r));
+                      }));
+                } else {
+                  const uint32_t b = lf.root_bucket;
+                  PartitionLeaf moved = std::move(lf);
+                  lf.segment_id = kInvalidSpillSegmentId;
+                  lf.in_memory = false;
+                  lf.row_count = 0;
+                  lf.estimated_bytes = 0;
+                  bucket_leaves[b].leaves.push_back(std::move(moved));
+                }
+              }
+              combined_worker_leaves_[wi].reset();
+            }
+            if (w->grant_cache_.has_value()) {
+              w->grant_cache_->ReleaseAll();
+            }
+            w.reset();
+          }
+          if (resident_part != nullptr) {
+            PartitionLeafSet r_leaves(&ctx->spill_store);
+            RETURN_IF_FAIL(resident_part->Finalize(&r_leaves));
+            resident_part.reset();
+            for (PartitionLeaf& lf : r_leaves.leaves) {
+              if (lf.in_memory) {
+                RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+                    &ctx->spill_store, lf, [&](Row&& r) -> Status {
+                      return push_resident_row(std::move(r),
+                                               /*allow_spill_fallback=*/false);
+                    }));
+              } else {
+                const uint32_t b = lf.root_bucket;
+                PartitionLeaf moved = std::move(lf);
+                lf.segment_id = kInvalidSpillSegmentId;
+                bucket_leaves[b].leaves.push_back(std::move(moved));
+              }
+            }
+          }
+          for (size_t b = 0; b < shared_buckets; ++b) {
+            if (!resident_buckets[b].empty()) {
+              PartitionLeaf lf;
+              lf.in_memory = true;
+              lf.row_count = resident_buckets[b].size();
+              lf.estimated_bytes = resident_bytes[b];
+              lf.memory_rows = std::move(resident_buckets[b]);
+              lf.root_bucket = static_cast<uint32_t>(b);
+              lf.has_root_bucket = true;
+              bucket_leaves[b].leaves.push_back(std::move(lf));
+            }
+            for (PartitionLeaf& lf : bucket_leaves[b].leaves) {
+              leaves.leaves.push_back(std::move(lf));
+            }
+            bucket_leaves[b].leaves.clear();
+          }
+          resident_cache.ReleaseAll();
+          workers_.clear();
+          combined_worker_leaves_.clear();
+        } else {
+          constexpr size_t kMaxShards = 16;
+          size_t max_shards = std::min(kMaxShards, active_indices.size());
+          if (budget_bytes_ > 0) {
+            const size_t min_shard_span =
+                std::max<size_t>(size_t{32} << 10, SpillStore::kBlockSize);
+            const size_t cap =
+                std::max<size_t>(2, budget_bytes_ / min_shard_span);
+            max_shards = std::min(max_shards, cap);
+          }
+          const size_t num_shards =
+              std::bit_floor(std::max<size_t>(2, max_shards));
+          // Reserve all scatter buffers before publishing anything. A fixed
+          // array includes the Row headers, so only their payloads consume
+          // the remaining space. Leave room for the partition writers.
+          struct ShardBatch {
+            std::array<Row, 64> rows;
+            size_t count{};
+            size_t bytes{};
+          };
+          size_t resident = total_partial_bytes;
+          for (const auto& set : combined_worker_leaves_) {
+            if (!set) continue;
+            for (const auto& leaf : set->leaves)
+              if (leaf.in_memory)
+                resident = SaturatingAddBytes(resident, leaf.estimated_bytes);
+          }
+          const size_t available =
+              budget_bytes_ ? budget_bytes_ - std::min(budget_bytes_, resident)
+                            : SIZE_MAX;
+          const size_t batch_bytes =
+              std::min(SpillStore::kBlockSize,
+                       available / 4 / active_indices.size() / num_shards);
+          QueryMemoryGrant::LocalBatchCache scatter(&ctx->grant, 0);
+          const bool buffered =
+              batch_bytes > sizeof(ShardBatch) &&
+              !ctx->grant.SpillRequested() &&
+              scatter.Reserve(batch_bytes * num_shards * active_indices.size());
+          if (buffered) {
+            ProcessMemoryBudget::Global().RecordOperatorPeakBytes(
+                SaturatingAddBytes(resident, scatter.HeldBytes()));
+          }
+          // Writers share the grant with the inputs. The partitioner's leaf
+          // sizing also uses this budget, after all inputs have been released.
+          const size_t shard_budget =
+              budget_bytes_
+                  ? std::max<size_t>(
+                        1, (budget_bytes_ - scatter.HeldBytes()) / num_shards)
+                  : 0;
+          const auto shard_hash_fn =
+              MakePackedPartitionHash(group_keys_.size());
 
-                auto drain_leaves = [&](PartitionLeafSet* w_leaves) -> Status {
-                  size_t leaf_iter = 0;
-                  for (size_t li = 0; li < w_leaves->leaves.size(); ++li) {
-                    RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
-                        &ctx->spill_store, w_leaves->leaves[li],
-                        [&](Row&& r) -> Status {
-                          if ((leaf_iter++ & 4095U) == 0) {
-                            RETURN_IF_FAIL(CheckOocCancel(ctx));
-                          }
-                          return route_row(std::move(r));
-                        }));
-                    w_leaves->DropLeaf(li);
+          std::vector<std::unique_ptr<RecursivePartitioner>> shard_parts(
+              num_shards);
+          std::array<std::mutex, kMaxShards> shard_mu;
+          for (size_t s = 0; s < num_shards; ++s) {
+            RecursivePartitioner::Options sopts;
+            sopts.spill_store = &ctx->spill_store;
+            sopts.memory_budget_bytes = shard_budget;
+            sopts.grant = &ctx->grant;
+            sopts.force_spill = !all_fit_in_memory;
+            shard_parts[s] =
+                std::make_unique<RecursivePartitioner>(sopts, shard_hash_fn);
+          }
+
+          // Without a reservation, a single producer feeds the existing
+          // grant-aware partition writers directly. No per-row lock is needed.
+          const size_t tasks = buffered ? active_indices.size() : 1;
+          const Status scatter_st =
+              RunParallelScoped(ctx, tasks, [&](size_t task) -> Status {
+                std::vector<ShardBatch> batches(buffered ? num_shards : 0);
+                auto flush_shard = [&](size_t s,
+                                       Row* oversized = nullptr) -> Status {
+                  auto& batch = batches[s];
+                  if (!batch.count && !oversized) return Status::kSuccess;
+                  std::scoped_lock lock(shard_mu[s]);
+                  for (size_t i = 0; i < batch.count; ++i) {
+                    Row& row = batch.rows[i];
+                    RETURN_IF_FAIL(shard_parts[s]->AddRow(std::move(row)));
+                    // A synchronous spill may encode without moving the row.
+                    row = Row{};
                   }
+                  batch.count = batch.bytes = 0;
+                  if (oversized)
+                    return shard_parts[s]->AddRow(std::move(*oversized));
+                  return Status::kSuccess;
+                };
+                auto route_row = [&](Row&& packed) -> Status {
+                  const size_t s = static_cast<size_t>(shard_hash_fn(packed)) &
+                                   (num_shards - 1);
+                  if (!buffered)
+                    return shard_parts[s]->AddRow(std::move(packed));
+                  auto& batch = batches[s];
+                  const size_t payload =
+                      EstimateRowMemoryBytes(packed) - sizeof(Row);
+                  const size_t capacity = batch_bytes - sizeof(ShardBatch);
+                  if (payload > capacity) return flush_shard(s, &packed);
+                  if (batch.count == batch.rows.size() ||
+                      payload > capacity - batch.bytes)
+                    RETURN_IF_FAIL(flush_shard(s));
+                  batch.rows[batch.count++] = std::move(packed);
+                  batch.bytes += payload;
                   return Status::kSuccess;
                 };
 
-                if (wi < combined_worker_leaves_.size() &&
-                    combined_worker_leaves_[wi].has_value()) {
-                  RETURN_IF_FAIL(drain_leaves(&*combined_worker_leaves_[wi]));
-                  combined_worker_leaves_[wi].reset();
-                } else if (w->partitioner_ != nullptr) {
-                  PartitionLeafSet w_leaves;
-                  RETURN_IF_FAIL(w->partitioner_->Finalize(&w_leaves));
-                  RETURN_IF_FAIL(w->partition_key_status_);
-                  w->partitioner_.reset();
-                  RETURN_IF_FAIL(drain_leaves(&w_leaves));
-                }
-                if (w->grant_cache_.has_value()) {
-                  w->grant_cache_->ReleaseAll();
-                }
-                w.reset();
-              }
-              for (size_t s = 0; s < batches.size(); ++s)
-                RETURN_IF_FAIL(flush_shard(s));
-              return Status::kSuccess;
-            });
-        scatter.ReleaseAll();
-        workers_.clear();
-        combined_worker_leaves_.clear();
-        RETURN_IF_FAIL(scatter_st);
+                for (size_t idx = task; idx < active_indices.size();
+                     idx += tasks) {
+                  const size_t wi = active_indices[idx];
+                  auto& w = workers_[wi];
+                  if (w->compact_active_ && w->compact_ != nullptr &&
+                      !w->compact_->Empty()) {
+                    std::string blob;
+                    for (size_t g = 0; g < w->compact_->Size(); ++g) {
+                      if ((g & 4095U) == 0) {
+                        RETURN_IF_FAIL(CheckOocCancel(ctx));
+                      }
+                      ASSIGN_OR_RETURN(
+                          Row, packed,
+                          w->compact_->PackGroupPartial(g, aggregates_, &blob));
+                      RETURN_IF_FAIL(route_row(std::move(packed)));
+                    }
+                    w->compact_->Reset();
+                  } else if (w->agg_table_ != nullptr &&
+                             !w->agg_table_->empty()) {
+                    std::string blob;
+                    for (size_t g = w->flushed_groups_;
+                         g < w->agg_table_->size(); ++g) {
+                      if (((g - w->flushed_groups_) & 4095U) == 0) {
+                        RETURN_IF_FAIL(CheckOocCancel(ctx));
+                      }
+                      ASSIGN_OR_RETURN(Row, packed,
+                                       PackAggTableGroup(w->agg_table_.get(), g,
+                                                         aggregates_, &blob));
+                      RETURN_IF_FAIL(route_row(std::move(packed)));
+                    }
+                    w->agg_table_.reset();
+                  }
+                  w->ResetInt64KeyIndex();
+                  w->ResetAllMemBytes();
 
-        std::vector<PartitionLeafSet> shard_leaves;
-        shard_leaves.reserve(num_shards);
-        for (size_t s = 0; s < num_shards; ++s) {
-          shard_leaves.emplace_back(&ctx->spill_store);
-        }
-        RETURN_IF_FAIL(
-            RunParallelScoped(ctx, num_shards, [&](size_t s) -> Status {
-              RETURN_IF_FAIL(shard_parts[s]->Finalize(&shard_leaves[s]));
-              shard_parts[s].reset();
-              return Status::kSuccess;
-            }));
-        for (size_t s = 0; s < num_shards; ++s) {
-          for (PartitionLeaf& leaf : shard_leaves[s].leaves) {
-            leaves.leaves.push_back(std::move(leaf));
+                  auto drain_leaves =
+                      [&](PartitionLeafSet* w_leaves) -> Status {
+                    size_t leaf_iter = 0;
+                    for (size_t li = 0; li < w_leaves->leaves.size(); ++li) {
+                      RETURN_IF_FAIL(RecursivePartitioner::ReadLeafRows(
+                          &ctx->spill_store, w_leaves->leaves[li],
+                          [&](Row&& r) -> Status {
+                            if ((leaf_iter++ & 4095U) == 0) {
+                              RETURN_IF_FAIL(CheckOocCancel(ctx));
+                            }
+                            return route_row(std::move(r));
+                          }));
+                      w_leaves->DropLeaf(li);
+                    }
+                    return Status::kSuccess;
+                  };
+
+                  if (wi < combined_worker_leaves_.size() &&
+                      combined_worker_leaves_[wi].has_value()) {
+                    RETURN_IF_FAIL(drain_leaves(&*combined_worker_leaves_[wi]));
+                    combined_worker_leaves_[wi].reset();
+                  } else if (w->partitioner_ != nullptr) {
+                    PartitionLeafSet w_leaves;
+                    RETURN_IF_FAIL(w->partitioner_->Finalize(&w_leaves));
+                    RETURN_IF_FAIL(w->partition_key_status_);
+                    w->partitioner_.reset();
+                    RETURN_IF_FAIL(drain_leaves(&w_leaves));
+                  }
+                  if (w->grant_cache_.has_value()) {
+                    w->grant_cache_->ReleaseAll();
+                  }
+                  w.reset();
+                }
+                for (size_t s = 0; s < batches.size(); ++s)
+                  RETURN_IF_FAIL(flush_shard(s));
+                return Status::kSuccess;
+              });
+          scatter.ReleaseAll();
+          workers_.clear();
+          combined_worker_leaves_.clear();
+          RETURN_IF_FAIL(scatter_st);
+
+          std::vector<PartitionLeafSet> shard_leaves;
+          shard_leaves.reserve(num_shards);
+          for (size_t s = 0; s < num_shards; ++s) {
+            shard_leaves.emplace_back(&ctx->spill_store);
           }
-          shard_leaves[s].leaves.clear();
+          RETURN_IF_FAIL(
+              RunParallelScoped(ctx, num_shards, [&](size_t s) -> Status {
+                RETURN_IF_FAIL(shard_parts[s]->Finalize(&shard_leaves[s]));
+                shard_parts[s].reset();
+                return Status::kSuccess;
+              }));
+          for (size_t s = 0; s < num_shards; ++s) {
+            for (PartitionLeaf& leaf : shard_leaves[s].leaves) {
+              leaves.leaves.push_back(std::move(leaf));
+            }
+            shard_leaves[s].leaves.clear();
+          }
         }
       }
 
