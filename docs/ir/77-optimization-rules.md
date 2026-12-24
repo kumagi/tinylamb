@@ -183,7 +183,7 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `R15` | 新規 | `ExistenceAndMarkAsMask` | P1/P2 | 未着手（P2） | `Semi`/`Anti`/`NullAwareAnti` を無コピーの `domain.filter` へ、`Mark` を 3VL `(mark_bit, mark_null)` の `Word64` 出力へ降格する。 | `build_empty` / `build_has_null` の 2 bit `Guard` で空ビルド・NULL 混在時の 3VL を保存する。残余述語のエラー順を維持する。 |
 | `R16` | 新規 | `AggFinalizeBoundPrune` | P1 | 未着手（P2） | `HAVING` / `TopN` フェンスを `GroupAgg::Finalize` および区画マージへ押し込み、厳密上界で不要群を事前フィルタする。 | 省略される群の最終化・後続式が無例外であることを G2/G4 で証明する（`SUM` 溢れ等を隠さない）。 |
 | `R17` | 新規 | `DistinctSetOpPhysicalCanon` | P1 | 未着手（P4） | `OocDistinct`/`OocSetOp` の `RowAt` 経路を廃止し、`GroupAgg(keys, {})`・`Semi`/`Anti`・`(cnt_L, cnt_R) + expand` へ物理正規化する（論理変換は Cascades 所有）。 | `K1b` の NULL/`±0.0`/`NaN`/照合同値性と `ALL` の多重度（`min`/`max(0, L-R)`）を保存する。 |
-| `R18` | 新規 | `SkewHotKeySplit` | P1/L0 | 未着手（P4） | `R12` の双対。MCV または実行時検出したホットキーを局所小キャッシュ / ブロードキャスト表へ分離し、単一区画の偏りを解消する。 | 外部結合・`Semi`/`Anti` の未一致フラグと重複度を保存し、ホット側と通常側で二重出力・欠落を起こさない。 |
+| `R18` | 新規 | `SkewHotKeySplit` | P1/L0 | 部分（`ooc_group_agg_sink.cpp:10458` で実装済・カウンタ未配線） | `R12` の双対。MCV または実行時検出したホットキーを局所小キャッシュ / ブロードキャスト表へ分離し、単一区画の偏りを解消する。 | 外部結合・`Semi`/`Anti` の未一致フラグと重複度を保存し、ホット側と通常側で二重出力・欠落を起こさない。 |
 
 ### 4.2 軸 2 — Frequency, Fiber & Codec（どの頻度・符号化空間で計算するか・13 規則）
 
@@ -310,9 +310,9 @@ Tier L の領域はタイル、ガード、マスク分岐、一時バッファ�
 | `L13` | 新規 | `DestPassingStyle` | P4 | 部分（P1完遂） | カーネルから最終 `ColumnVector`（または `StringArena`）と `uint64_t` NULL ビットマップへ直接書き込み、中間コピーと `uint8_t` NULL 再パックを廃止する。パススルー列は `SelectionVector` ビュー参照を使う。 | 未公開バッファのみ直書きし、失敗時は論理長・アリーナ水位を公開せず巻き戻す。 |
 | `L14` | 新規 | `RematVsMaterialize` | P4 | 部分（P2接続済） | `L3` の分割境界でスクラッチ書込・読出費と再計算費を比較し、安価な純粋式は再計算する。 | G4 `can_duplicate` かつ無例外（または前段で成功証明済み）のみ。 |
 | `R12` | 新規 | `AdaptivePreAggBypass` | P1 | 部分（P4完遂） | 2 段 Radix `GroupAgg` で局所前段 HT のヒット率が低い（高 NDV）とき、局所 HT 挿入を迂回して直接 `swc.scatter` へ流す（L0 適応）。 | 既に局所 HT に入った部分状態を欠落なく同一区画へ排出する。偏り（ホットキー）発生時は局所小キャッシュを再有効化できること。 |
-| `L22` | 新規 | `AlignedPaddedUninitDps` | P4 | 未着手（P1） | `TileView` バッファを 64 B 整列＋64 B 初期化済み末尾パディング＋非ゼロクリア DPS とし、タイル内動的確保・巨大 `memset` を廃止して `StringArena` へ直書きする。 | 有効レーンを全上書きし、ストアは常にマスクする。MSan ビルド時は初期化を維持し、失敗時は論理長・アリーナ水位のみ巻き戻す。全領域を `QueryMemoryGrant` へ課金する。 |
+| `L22` | 新規 | `AlignedPaddedUninitDps` | P4 | 部分（`TileArena` として `expression/tile_view.hpp:79` に実装済・カウンタ未配線） | `TileView` バッファを 64 B 整列＋64 B 初期化済み末尾パディング＋非ゼロクリア DPS とし、タイル内動的確保・巨大 `memset` を廃止して `StringArena` へ直書きする。 | 有効レーンを全上書きし、ストアは常にマスクする。MSan ビルド時は初期化を維持し、失敗時は論理長・アリーナ水位のみ巻き戻す。全領域を `QueryMemoryGrant` へ課金する。 |
 | `L23` | 新規 | `ColumnarOocSpill` | P4 | 未着手（P4） | `RecursivePartitioner`/`ExternalSorter` の `AddTile` で `TileView`/`TupleData` を `L8b` `swc.scatter` 経由で列指向直退避し、`RowAt`・1 B NULL を廃止する。 | `SpillStore` 経由・`QueryMemoryGrant` 課金・`kNoSpace`（`53100`）/`kMemoryLimitExceeded`（`53200`）契約と、借用スライスの退避前所有化を厳守する。 |
-| `L24` | 新規 | `PartitionOwnedParallelBuild` | P1/P4 | 未着手（P4） | `WritePlan {ThreadLocal, PartitionOwned(P), ReservedRange}`（`P ≥ 4 × DOP`）により、無ロックで区画並列構築し単一バリアで公開する。 | 全ワーカー・再分割タスク完了前に公開しない（TL-00/TL-01）。失敗・取消時も全予約を回収する。 |
+| `L24` | 新規 | `PartitionOwnedParallelBuild` | P1/P4 | 部分（`ooc_group_agg_sink.cpp:7265` で区画並列構築実装済・カウンタ未配線） | `WritePlan {ThreadLocal, PartitionOwned(P), ReservedRange}`（`P ≥ 4 × DOP`）により、無ロックで区画並列構築し単一バリアで公開する。 | 全ワーカー・再分割タスク完了前に公開しない（TL-00/TL-01）。失敗・取消時も全予約を回収する。 |
 
 ### 4.7 軸 7 — LLVM-IR Lowering Contract & Compile Policy（生成保証・コンパイル制御・13 規則）
 
