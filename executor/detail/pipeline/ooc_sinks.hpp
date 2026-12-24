@@ -1246,7 +1246,6 @@ class OocSemiProbeIntakeSink final : public PipelineSink {
   size_t worker_count_{1};
   std::atomic<bool> any_capped_{false};
   std::atomic<size_t> shared_domain_bytes_{0};
-  std::atomic<size_t> shared_domain_keys_{0};
   std::vector<WorkerState> workers_;
   std::mutex consume_mu_;
 };

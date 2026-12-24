@@ -5940,6 +5940,9 @@ Status PipelineJoinHashIndex::BuildIntegers(
               const uint64_t bit = uint64_t{1} << (off & 63U);
               std::atomic_ref<uint64_t> word(
                   direct_bits_[static_cast<size_t>(off >> 6)]);
+              if ((word.load(std::memory_order_relaxed) & bit) != 0) {
+                continue;
+              }
               if ((word.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
                 ++p.occupied;
               }
@@ -5973,8 +5976,11 @@ Status PipelineJoinHashIndex::BuildIntegers(
             while (w != 0) {
               const uint64_t off = (static_cast<uint64_t>(wi) << 6) +
                                    static_cast<uint64_t>(std::countr_zero(w));
-              rf_builder->Observe(
-                  static_cast<int64_t>(static_cast<uint64_t>(min_k) + off));
+              RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+                rf_builder->Observe(
+                    static_cast<int64_t>(static_cast<uint64_t>(min_k) + off));
+                return Status::kSuccess;
+              }));
               w &= w - 1;
             }
           }
@@ -6007,6 +6013,9 @@ Status PipelineJoinHashIndex::BuildIntegers(
                 const auto off = static_cast<size_t>(
                     static_cast<uint64_t>(*key) - static_cast<uint64_t>(min_k));
                 std::atomic_ref<uint32_t> head(direct_heads_[off]);
+                if (head.load(std::memory_order_relaxed) != kDirectNil) {
+                  continue;
+                }
                 if (head.exchange(static_cast<uint32_t>(r),
                                   std::memory_order_relaxed) == kDirectNil) {
                   ++p.occupied;
@@ -6930,9 +6939,11 @@ Status OocSemiProbeIntakeSink::Init(PipelineContext* ctx, size_t worker_count) {
   jc.semi_domain_guard.reset();
   any_capped_.store(false, std::memory_order_relaxed);
   shared_domain_bytes_.store(0, std::memory_order_relaxed);
-  shared_domain_keys_.store(0, std::memory_order_relaxed);
   workers_.clear();
-  workers_.resize(worker_count_);
+  RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+    workers_.resize(worker_count_);
+    return Status::kSuccess;
+  }));
   const bool rf_ok = !jc.any_null_safe && ProbeCols(jc.spec).size() == 1;
   const size_t w_floor =
       PipelineContext::WorkerBudgetBytes(domain_cap_bytes_, worker_count_);
@@ -7123,7 +7134,6 @@ Status OocSemiProbeIntakeSink::ConsumeTile(PipelineContext* ctx,
     drop_semi_rf(w);
   }
   const bool direct_has_nulls = direct_col != nullptr && direct_col->HasNulls();
-  size_t batch_new_keys = 0;
   for (uint32_t r = 0; r < input.Size(); ++r) {
     RETURN_IF_FAIL(PollCancel(ctx, r));
     uint64_t key_hash = 0;
@@ -7172,17 +7182,8 @@ Status OocSemiProbeIntakeSink::ConsumeTile(PipelineContext* ctx,
       return ins_st;
     }
     ++w.domain_keys;
-    ++batch_new_keys;
     w.domain_bytes += est;
     ObserveOocPeakMemory(w.domain_bytes, &w.last_reported_peak_bytes);
-  }
-  if (batch_new_keys > 0 && worker_count_ > 1) {
-    if (shared_domain_keys_.fetch_add(batch_new_keys,
-                                      std::memory_order_relaxed) +
-            batch_new_keys >
-        max_domain_keys_) {
-      cap_worker();
-    }
   }
   return Status::kSuccess;
 }
@@ -7281,7 +7282,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSemiProbeIntakeSink::Finalize(
       merged_keys = only.domain_keys;
       merged_bytes = only.domain_bytes;
       if (rf_ok && rf_type != Vt::kNull) {
-        rf_builder.Observe(only.semi_rf_keys);
+        RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+          rf_builder.Observe(only.semi_rf_keys);
+          return Status::kSuccess;
+        }));
       }
       release_rf_keys(only, merged_cache);
     } else {
@@ -7291,7 +7295,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSemiProbeIntakeSink::Finalize(
       merged_keys = base.domain_keys;
       merged_bytes = base.domain_bytes;
       if (rf_ok && rf_type != Vt::kNull) {
-        rf_builder.Observe(base.semi_rf_keys);
+        RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+          rf_builder.Observe(base.semi_rf_keys);
+          return Status::kSuccess;
+        }));
       }
       release_rf_keys(base, merged_cache);
       for (size_t i = first_non_empty + 1; i < workers_.size() && !capped;
@@ -7303,7 +7310,10 @@ StatusOr<std::shared_ptr<PipelineSource>> OocSemiProbeIntakeSink::Finalize(
           continue;
         }
         if (rf_ok && rf_type != Vt::kNull) {
-          rf_builder.Observe(w.semi_rf_keys);
+          RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+            rf_builder.Observe(w.semi_rf_keys);
+            return Status::kSuccess;
+          }));
         }
         release_rf_keys(w, w.grant_cache);
         Status merge_st = Status::kSuccess;
