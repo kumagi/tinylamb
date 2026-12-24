@@ -908,4 +908,91 @@ TEST_F(MaterializedViewTest,
   EXPECT_EQ(Run(gw_sql), gw_stale);
 }
 
+TEST_F(MaterializedViewTest, PlainSpjgCteAndSetOpMatchThroughProjBelowAgg) {
+  Run("CREATE TABLE mvp_dim (id INT64 PRIMARY KEY, region INT64 NOT NULL);");
+  Run("CREATE TABLE mvp_fact (id INT64 PRIMARY KEY, d_id INT64 NOT NULL, "
+      "cat INT64 NOT NULL, amt INT64 NOT NULL);");
+  std::string ins_dim = "INSERT INTO mvp_dim VALUES ";
+  for (int i = 0; i < 8; ++i) {
+    if (i > 0) ins_dim += ", ";
+    ins_dim += "(" + std::to_string(i) + ", " + std::to_string(i % 4) + ")";
+  }
+  Run(ins_dim + ";");
+  std::string ins_fact = "INSERT INTO mvp_fact VALUES ";
+  for (int i = 0; i < 200; ++i) {
+    if (i > 0) ins_fact += ", ";
+    ins_fact += "(" + std::to_string(i) + ", " + std::to_string(i % 8) + ", " +
+                std::to_string(i % 3) + ", " + std::to_string((i % 10) + 1) +
+                ")";
+  }
+  Run(ins_fact + ";");
+  Run("ANALYZE TABLE mvp_dim;");
+  Run("ANALYZE TABLE mvp_fact;");
+  Run("CREATE MATERIALIZED VIEW mvp_sales AS "
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt, COUNT(*) AS cnt "
+      "FROM mvp_fact f JOIN mvp_dim d ON f.d_id = d.id "
+      "GROUP BY d.region, f.cat;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  auto explain_text = [&](const std::string& prefix, const std::string& sql) {
+    auto ex = engine_->Execute(*context_, prefix + sql);
+    EXPECT_TRUE(ex.HasValue()) << sql << ": " << last_error_;
+    std::string text;
+    Row r;
+    while (ex.HasValue() && ex.Value().Next(&r)) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        text.append(r[0].value.varchar_value);
+        text.push_back('\n');
+      }
+    }
+    return text;
+  };
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  // Plain SPJG CTE without HAVING triggers `proj_below_agg` (empty ne.name)
+  // directly beneath kAggregation in OptimizeLogical.
+  const std::string plain_cte_sql =
+      "WITH agg AS ("
+      "  SELECT d.region, f.cat, SUM(f.amt) AS total_amt, COUNT(*) AS cnt "
+      "  FROM mvp_fact f JOIN mvp_dim d ON f.d_id = d.id "
+      "  GROUP BY d.region, f.cat"
+      ") "
+      "SELECT a1.region, a1.cat, a1.total_amt + a2.total_amt AS doubled "
+      "FROM agg a1 JOIN agg a2 ON a1.region = a2.region AND a1.cat = a2.cat "
+      "WHERE a1.region >= 2 ORDER BY a1.region, a1.cat";
+  const std::string ex_cte = explain_text("EXPLAIN (PIPELINE) ", plain_cte_sql);
+  EXPECT_NE(ex_cte.find("mvp_sales"), std::string::npos) << ex_cte;
+  EXPECT_EQ(ex_cte.find("mvp_fact"), std::string::npos) << ex_cte;
+  const auto cte_rows = Run(plain_cte_sql);
+  ASSERT_EQ(cte_rows.size(), 6U);
+
+  // Plain SPJG UNION ALL without HAVING triggers `proj_below_agg` on both
+  // branches in OptimizeLogical.
+  const std::string plain_setop_sql =
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt "
+      "FROM mvp_fact f JOIN mvp_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 1 GROUP BY d.region, f.cat "
+      "UNION ALL "
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt "
+      "FROM mvp_fact f JOIN mvp_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 2 GROUP BY d.region, f.cat "
+      "ORDER BY region, cat";
+  const std::string ex_setop = explain_text("EXPLAIN ", plain_setop_sql);
+  EXPECT_NE(ex_setop.find("mvp_sales"), std::string::npos) << ex_setop;
+  EXPECT_EQ(ex_setop.find("FullScan: mvp_fact"), std::string::npos) << ex_setop;
+  const auto setop_rows = Run(plain_setop_sql);
+  ASSERT_EQ(setop_rows.size(), 15U);
+
+  // Uncommitted base insert invalidates MV rewrite and changes totals.
+  Run("INSERT INTO mvp_fact VALUES (200, 2, 0, 1000);");
+  EXPECT_EQ(
+      explain_text("EXPLAIN (PIPELINE) ", plain_cte_sql).find("mvp_sales"),
+      std::string::npos);
+  EXPECT_EQ(explain_text("EXPLAIN ", plain_setop_sql).find("mvp_sales"),
+            std::string::npos);
+  EXPECT_NE(Run(plain_cte_sql), cte_rows);
+  EXPECT_NE(Run(plain_setop_sql), setop_rows);
+}
+
 }  // namespace tinylamb

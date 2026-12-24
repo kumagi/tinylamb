@@ -559,7 +559,7 @@ bool ExtractSpjgFromGroup(const Memo& memo, GroupId gid,
                                   depth + 1);
     }
     case LogicalOperator::kProjection: {
-      if (le.children.size() != 1) {
+      if (le.children.size() != 1 || le.target_list.empty()) {
         return false;
       }
       std::unordered_set<std::string> seen_proj_names;
@@ -568,16 +568,25 @@ bool ExtractSpjgFromGroup(const Memo& memo, GroupId gid,
           return false;
         }
         const ColumnName& src = ne.expression->AsColumnValue().GetColumnName();
-        if (src.name.empty() || ne.name.empty()) {
+        if (src.name.empty() || src.name == "*") {
           return false;
         }
-        const std::string out_low = AsciiToLower(ne.name);
-        if (out_low.find('.') != std::string::npos) {
-          if (src.schema.empty() || out_low != CanonicalColKey(src)) {
+        std::string out_low;
+        if (ne.name.empty()) {
+          // Bare pass-through projections (e.g. `proj_below_agg` from
+          // rbo:simplify_projections) preserve the source column's exact
+          // qualifier and name without aliasing.
+          out_low = src.schema.empty() ? AsciiToLower(src.name)
+                                       : CanonicalColKey(src);
+        } else {
+          out_low = AsciiToLower(ne.name);
+          if (out_low.find('.') != std::string::npos) {
+            if (src.schema.empty() || out_low != CanonicalColKey(src)) {
+              return false;
+            }
+          } else if (out_low != AsciiToLower(src.name)) {
             return false;
           }
-        } else if (out_low != AsciiToLower(src.name)) {
-          return false;
         }
         if (!seen_proj_names.insert(out_low).second) {
           return false;
