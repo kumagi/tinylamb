@@ -21783,6 +21783,88 @@ TEST(PipelineP3bTest, IEJoinMultiBlockUnderTightGrantMatchesOracle) {
   EXPECT_EQ(got_rows, expected);
 }
 
+TEST(PipelineP3bTest, IEJoinKeepsPendingRowAcrossMemoryLimitRetry) {
+  const Schema ls(
+      "l", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema rs(
+      "r", {Column("c", ValueType::kInt64), Column("d", ValueType::kInt64),
+            Column("p", ValueType::kVarChar)});
+  const Schema combined = ls + rs;
+  std::vector<Row> left_rows;
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 16; ++i) {
+    left_rows.emplace_back(std::vector<Value>{Value(i), Value(i * 2)});
+  }
+  for (int64_t j = 0; j < 24; ++j) {
+    right_rows.emplace_back(std::vector<Value>{Value(j), Value((j * 3) % 30),
+                                               Value(std::string(3072, 'r'))});
+  }
+  int64_t expected = 0;
+  for (const Row& l : left_rows) {
+    for (const Row& r : right_rows) {
+      if (l[0].AsInt64() < r[0].AsInt64() && l[1].AsInt64() > r[1].AsInt64()) {
+        ++expected;
+      }
+    }
+  }
+  ASSERT_GT(expected, 0);
+
+  // Exhaust the grant right after Open() so LoadNextRightBlock
+  // deterministically hits 53200 while block_r_ is empty: once on cap_delta
+  // (hold == avail) and once on row 0's entry_charge (leaving just enough for
+  // cap_delta only).
+  for (bool fail_on_entry_charge : {false, true}) {
+    const TestKnobsGuard knobs(size_t{256} << 10);
+    auto src = std::make_shared<OocIEJoinSource>(
+        OocSetOpInputStream{
+            .source = std::make_shared<RowVectorSource>(left_rows),
+            .operators = {},
+            .schema = ls},
+        OocSetOpInputStream{
+            .source = std::make_shared<RowVectorSource>(right_rows),
+            .operators = {},
+            .schema = rs},
+        0, 0, BinaryOperation::kLessThan,
+        std::make_shared<ColumnValue>(ColumnName("l", "b")),
+        std::make_shared<ColumnValue>(ColumnName("r", "d")),
+        BinaryOperation::kGreaterThan, Expression{}, ls, rs, combined,
+        JoinKind::kInner, 2, 3, combined, /*has_extra_residual=*/false);
+    ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                          QueryMemoryCoordinator::Global().AcquireGrant(
+                              size_t{256} << 10, size_t{64} << 10, 50));
+    PipelineContext ctx(nullptr, std::move(grant));
+    ASSERT_EQ(src->Open(&ctx), Status::kSuccess);
+    const size_t avail = ctx.grant.GrantedBytes() - ctx.grant.UsedBytes();
+    // On entry_charge test, leave room for the initial 16-entry capacity bump
+    // (16 * sizeof(RightEntry) <= 2 KiB) but not the 3 KiB row payload charge.
+    const size_t leave = fail_on_entry_charge ? size_t{2048} : size_t{0};
+    const size_t hold = avail > leave ? (avail - leave) : 0;
+    if (hold > 0) {
+      ASSERT_TRUE(ctx.grant.TryConsume(hold));
+    }
+    TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView tile;
+    const StatusOr<bool> first = src->NextTile(&ctx, arena, &tile, 1024);
+    ASSERT_FALSE(first.HasValue()) << "entry=" << fail_on_entry_charge;
+    EXPECT_EQ(first.GetStatus().GetCode(), StatusCode::kMemoryLimitExceeded)
+        << "entry=" << fail_on_entry_charge;
+    if (hold > 0) {
+      ctx.grant.ReleaseConsumed(hold);
+    }
+
+    int64_t got_rows = 0;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, got, src->NextTile(&ctx, arena, &tile, 1024));
+      if (!got) {
+        break;
+      }
+      got_rows += static_cast<int64_t>(tile.Size());
+    }
+    EXPECT_EQ(got_rows, expected) << "entry=" << fail_on_entry_charge;
+  }
+}
+
 TEST(PipelineP3bTest, SortAndDistinctShareOpBudgetAcrossSkewedWorkers) {
   constexpr size_t kOpBudget = size_t{256} << 10;
   constexpr size_t kDop = 8;

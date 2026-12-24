@@ -2448,7 +2448,8 @@ Status OocIEJoinSource::Open(PipelineContext* ctx) {
             .column_index = col, .ascending = k1_asc_, .nulls_first = true}},
         .limit = std::nullopt,
         .force_spill = force_spill,
-        .register_consumer_guard = false});
+        .register_consumer_guard = false,
+        .shared_op_bytes = nullptr});
   };
   right_sorter_ = make_sorter(right_col1_);
   left_sorter_ = make_sorter(left_col1_);
@@ -2600,23 +2601,29 @@ Status OocIEJoinSource::Open(PipelineContext* ctx) {
 }
 
 Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
-  ReleaseRightBlock();
-  if (right_sorter_eof_ && !has_pending_right_) {
+  // Do not release an in-progress block on re-entry: a serial kFailedPull
+  // retry after a 53200 error must keep rows already popped from
+  // right_sorter_ and appended to right_replay_store_. Fresh blocks are
+  // cleared by finish_block() / Open().
+  if (right_sorter_eof_ && !has_pending_right_ && block_r_.empty()) {
     return Status::kSuccess;
   }
   size_t iter = 0;
-  size_t used_bytes = 0;
+  size_t used_bytes = block_charged_bytes_;
+  auto stash_pending = [&](Row r, int64_t k1, int64_t k2) {
+    pending_right_row_ = std::move(r);
+    pending_right_k1_ = k1;
+    pending_right_k2_ = k2;
+    has_pending_right_ = true;
+  };
   auto defer_or_too_big = [&](Row r, int64_t k1, int64_t k2,
                               bool* deferred) -> Status {
+    stash_pending(std::move(r), k1, k2);
     if (!block_r_.empty()) {
-      pending_right_row_ = std::move(r);
-      pending_right_k1_ = k1;
-      pending_right_k2_ = k2;
-      has_pending_right_ = true;
       *deferred = true;
       return Status::kSuccess;
     }
-    return StatusError(StatusCode::kTooBigData,
+    return StatusError(StatusCode::kMemoryLimitExceeded,
                        "IEJoin single right row exceeds grant");
   };
   auto push_entry = [&](Row r, int64_t k1, int64_t k2,
@@ -2653,6 +2660,7 @@ Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
             size_t release_delta = cap_delta;
             ReleaseCacheBytes(grant_cache_, release_delta);
             block_charged_bytes_ -= cap_delta;
+            stash_pending(std::move(r), k1, k2);
           },
           "IEJoin right block allocation failed"));
     }
@@ -2660,10 +2668,18 @@ Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
       return defer_or_too_big(std::move(r), k1, k2, deferred);
     }
     block_charged_bytes_ += entry_charge;
-    used_bytes += entry_charge + sizeof(RightEntry);
     if (right_replay_store_) {
-      RETURN_IF_FAIL(right_replay_store_->AppendRow(r, RowPosition{}, k1));
+      const Status rep_st =
+          right_replay_store_->AppendRow(r, RowPosition{}, k1);
+      if (!rep_st.ok()) {
+        size_t release_delta = entry_charge;
+        ReleaseCacheBytes(grant_cache_, release_delta);
+        block_charged_bytes_ -= entry_charge;
+        stash_pending(std::move(r), k1, k2);
+        return rep_st;
+      }
     }
+    used_bytes += entry_charge + sizeof(RightEntry);
     block_r_.push_back(RightEntry{.k1 = k1,
                                   .k2 = k2,
                                   .r2_pos = 0,
@@ -2671,13 +2687,13 @@ Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
                                   .charged_bytes = row_bytes});
     return Status::kSuccess;
   };
+  bool deferred = false;
   if (has_pending_right_) {
     has_pending_right_ = false;
-    bool deferred = false;
     RETURN_IF_FAIL(push_entry(std::move(pending_right_row_), pending_right_k1_,
                               pending_right_k2_, &deferred));
   }
-  while (!right_sorter_eof_) {
+  while (!deferred && !right_sorter_eof_) {
     RETURN_IF_FAIL(PollCancel(ctx, iter, 1023U));
     Row r;
     ASSIGN_OR_RETURN(bool, got, right_sorter_->NextRow(&r));
@@ -2702,7 +2718,6 @@ Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
       has_pending_right_ = true;
       break;
     }
-    bool deferred = false;
     RETURN_IF_FAIL(push_entry(std::move(r), *k1, *k2, &deferred));
     if (deferred) {
       break;
@@ -2710,7 +2725,7 @@ Status OocIEJoinSource::LoadNextRightBlock(PipelineContext* ctx) {
   }
   if (block_index_ == 0) {
     multi_block_ = !right_sorter_eof_ || has_pending_right_;
-    if (multi_block_ && left_sorter_->TotalRows() > 0) {
+    if (multi_block_ && left_sorter_->TotalRows() > 0 && !left_replay_store_) {
       const size_t main_budget =
           ComputeIEJoinBudgets(budget_bytes_).main_budget;
       left_replay_store_ = MakeAppendStore(ctx, main_budget, false);
