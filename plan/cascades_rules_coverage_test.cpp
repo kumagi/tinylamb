@@ -1934,4 +1934,115 @@ TEST_F(CascadesRulesCoverageTest, UniqueSemiToInnerPreservesLeftOnlySchema) {
   EXPECT_EQ(rows[2], Row({Value(int64_t{3}), Value(int64_t{30})}));
 }
 
+TEST_F(CascadesRulesCoverageTest,
+       NestedExistsWithUnsafeStarReplaceOrWhereStaysCorrelated) {
+  (void)Run("CREATE TABLE ne_o (id INT64, region INT64)");
+  (void)Run("CREATE TABLE ne_m (id INT64, cat INT64)");
+  (void)Run("CREATE TABLE ne_i (m_id INT64, x INT64)");
+  const auto one = [] {
+    return std::vector<NamedExpression>{
+        NamedExpression("1", ConstantValueExp(Value(int64_t{1})))};
+  };
+  const auto optimize_dump = [&](Expression where_expr) {
+    QueryData q;
+    q.from_ = {"ne_o"};
+    q.select_ = {NamedExpression(ColumnName("ne_o", "id"))};
+    q.where_ = std::move(where_expr);
+    EXPECT_EQ(q.Rewrite(*context_), Status::kSuccess);
+    StatusOr<Plan> p =
+        Optimizer::Optimize(q, *context_, OptimizerOptions::Default());
+    EXPECT_TRUE(p.HasValue());
+    if (!p.HasValue()) {
+      return std::string{};
+    }
+    std::ostringstream oss;
+    p.Value()->Dump(oss, 0);
+    return oss.str();
+  };
+  const auto make_mid = [&](Expression nested_exists) {
+    Expression pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("ne_m", "cat")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("ne_o", "region")));
+    pred = BinaryExpressionExp(std::move(pred), BinaryOperation::kAnd,
+                               std::move(nested_exists));
+    return std::make_shared<SelectStatement>(
+        one(), std::vector<std::string>{"ne_m"}, std::move(pred));
+  };
+  const auto make_inner = [&]() {
+    Expression pred = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("ne_i", "m_id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("ne_m", "id")));
+    return std::make_shared<SelectStatement>(
+        one(), std::vector<std::string>{"ne_i"}, std::move(pred));
+  };
+  const auto wrap_exists = [](std::shared_ptr<SelectStatement> s) {
+    return QueryExpressionExp(std::move(s), nullptr, true, false);
+  };
+  const Expression div_expr = BinaryExpressionExp(
+      ConstantValueExp(Value(int64_t{10})), BinaryOperation::kDivide,
+      ColumnValueExp(ColumnName("ne_i", "x")));
+
+  const std::string baseline_dump =
+      optimize_dump(wrap_exists(make_mid(wrap_exists(make_inner()))));
+
+  EXPECT_NE(baseline_dump.find("Semi Join"), std::string::npos)
+      << baseline_dump;
+
+  {
+    auto mods = std::make_shared<StarModifiers>();
+    mods->replace_items.push_back(StarReplaceItem{"x", div_expr});
+    NamedExpression star(ColumnName("*"));
+    star.star_modifiers = std::move(mods);
+    auto inner = std::make_shared<SelectStatement>(
+        std::vector<NamedExpression>{std::move(star)},
+        std::vector<std::string>{"ne_i"}, make_inner()->WhereClause());
+
+    const std::string dump =
+        optimize_dump(wrap_exists(make_mid(wrap_exists(std::move(inner)))));
+
+    EXPECT_EQ(dump.find("Semi Join"), std::string::npos) << dump;
+  }
+  {
+    auto inner = std::make_shared<SelectStatement>(
+        std::vector<NamedExpression>{NamedExpression("d", div_expr)},
+        std::vector<std::string>{"ne_i"}, make_inner()->WhereClause());
+
+    const std::string dump =
+        optimize_dump(wrap_exists(make_mid(wrap_exists(std::move(inner)))));
+
+    EXPECT_EQ(dump.find("Semi Join"), std::string::npos) << dump;
+  }
+  {
+    auto inner = make_inner();
+    inner->SetWhereClause(BinaryExpressionExp(
+        inner->WhereClause(), BinaryOperation::kAnd,
+        BinaryExpressionExp(div_expr, BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0})))));
+
+    const std::string dump =
+        optimize_dump(wrap_exists(make_mid(wrap_exists(std::move(inner)))));
+
+    EXPECT_EQ(dump.find("Semi Join"), std::string::npos) << dump;
+  }
+  {
+    auto inner = make_inner();
+    inner->SetForUpdate(true);
+
+    const std::string dump =
+        optimize_dump(wrap_exists(make_mid(wrap_exists(std::move(inner)))));
+
+    EXPECT_EQ(dump.find("Semi Join"), std::string::npos) << dump;
+  }
+  {
+    auto arr_qe =
+        std::make_shared<QueryExpression>(make_inner(), nullptr, true, false);
+    arr_qe->SetArrayResult(true);
+
+    const std::string dump =
+        optimize_dump(wrap_exists(make_mid(std::move(arr_qe))));
+
+    EXPECT_EQ(dump.find("Semi Join"), std::string::npos) << dump;
+  }
+}
+
 }  // namespace tinylamb

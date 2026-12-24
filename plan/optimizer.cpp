@@ -3350,10 +3350,98 @@ Opt<DecorrSpec> TryDecorrelate(const Expr& conj, const ScopeMaps& outer_sc,
   if (!absorb(jconds) || !absorb(SplitConjuncts(sub.WhereClause()))) {
     return nullopt;
   }
+  auto safe_inner_conj = [&](auto&& self, const Expr& e, const Schema& sc,
+                             int depth) -> bool {
+    if (!e || depth > 4) {
+      return false;
+    }
+    Expr cur = e;
+    while (IsUn(cur, UO::kNot)) {
+      cur = UnOf(cur).Child();
+    }
+    if (!cur) {
+      return false;
+    }
+    if (cur->Type() != TT::kQueryExp) {
+      const ScopedActiveRewriteSchema guard(&sc);
+      return SafeNoThrow(cur);
+    }
+    const auto& nqe = cur->AsQueryExpression();
+    if (!nqe.Exists() || nqe.Test() != nullptr || nqe.ArrayResult() ||
+        !nqe.Query()) {
+      return false;
+    }
+    const SelectStatement& nested = *nqe.Query();
+    if (!nested.WithQueries().empty() || !nested.UnionAll().empty() ||
+        nested.GetSetOperationTree() != nullptr ||
+        nested.Qualify() != nullptr || nested.Having() != nullptr ||
+        !nested.GroupBy().empty() || nested.IsGroupAll() ||
+        nested.IsGroupByAll() || !nested.GroupingSets().empty() ||
+        !nested.GroupingSetKeys().empty() || nested.HasDistinctOn() ||
+        nested.WithTies() || !nested.OrderBy().empty() || nested.ForUpdate() ||
+        nested.Sources().empty()) {
+      return false;
+    }
+    Schema nested_sc;
+    Exprs nested_jconds;
+    for (const SelectSource& nsrc : nested.Sources()) {
+      if (nsrc.query != nullptr || nsrc.sample.has_value() ||
+          nsrc.vector_search.has_value() || nsrc.unnest != nullptr ||
+          nsrc.is_lateral || nsrc.from_nested_join ||
+          !nsrc.nested_sources.empty() || !nsrc.using_columns.empty() ||
+          nsrc.join_type == JoinType::kLeft ||
+          nsrc.join_type == JoinType::kRight ||
+          nsrc.join_type == JoinType::kFull) {
+        return false;
+      }
+      const Str nrel = nsrc.alias.empty() ? nsrc.table : nsrc.alias;
+      const auto ntbl = ctx.GetTable(nsrc.table);
+      if (!ntbl.HasValue() || ntbl.Value() == nullptr) {
+        return false;
+      }
+      nested_sc = nested_sc + BuildRelSchema(ntbl.Value()->GetSchema(), nrel,
+                                             true, nullptr);
+      if (nsrc.join_condition) {
+        for (Expr& jc : SplitConjuncts(nsrc.join_condition)) {
+          nested_jconds.push_back(std::move(jc));
+        }
+      }
+    }
+    // Place inner tables ahead of outer columns so unqualified names resolve
+    // to the inner scope first.
+    const Schema nested_combined = nested_sc + sc;
+    for (const Named& ne : nested.SelectList()) {
+      if (!ne.expression || ne.star_modifiers != nullptr ||
+          rd::ContainsAggregate(ne.expression) ||
+          rd::TreeContainsWindowCall(ne.expression) ||
+          ContainsVolatileCall(ne.expression) ||
+          !self(self, ne.expression, nested_combined, depth + 1)) {
+        return false;
+      }
+    }
+    for (const Expr& jc : nested_jconds) {
+      if (rd::ContainsAggregate(jc) || rd::TreeContainsWindowCall(jc) ||
+          ContainsVolatileCall(jc) ||
+          !self(self, jc, nested_combined, depth + 1)) {
+        return false;
+      }
+    }
+    if (nested.WhereClause()) {
+      for (const Expr& wc : SplitConjuncts(nested.WhereClause())) {
+        if (rd::ContainsAggregate(wc) || rd::TreeContainsWindowCall(wc) ||
+            ContainsVolatileCall(wc) ||
+            !self(self, wc, nested_combined, depth + 1)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
   if (!spec.inner_conjs.empty()) {
     const Schema combined = outer_schema + inner_schema;
-    const ScopedActiveRewriteSchema guard(&combined);
-    if (!rg::all_of(spec.inner_conjs, SafeNoThrow)) {
+    if (!rg::all_of(spec.inner_conjs, [&](const Expr& e) {
+          return safe_inner_conj(safe_inner_conj, e, combined, 0);
+        })) {
       return nullopt;
     }
   }
