@@ -2045,4 +2045,57 @@ TEST_F(CascadesRulesCoverageTest,
   }
 }
 
+TEST_F(CascadesRulesCoverageTest,
+       OrToUnionFiresOnSingleTableScanAndPreservesBagSemantics) {
+  (void)Run("CREATE TABLE otu_t (id INT64, a INT64, b INT64, c INT64)");
+  (void)Run("CREATE INDEX idx_otu_a ON otu_t (a)");
+  (void)Run("CREATE INDEX idx_otu_b ON otu_t (b)");
+  std::string bulk = "INSERT INTO otu_t VALUES ";
+  for (int64_t i = 0; i < 200; ++i) {
+    if (i > 0) {
+      bulk += ", ";
+    }
+    bulk += "(" + std::to_string(i + 100) + ", " + std::to_string(i + 10) +
+            ", " + std::to_string(i + 20) + ", 3)";
+  }
+  (void)Run(bulk);
+  (void)Run(
+      "INSERT INTO otu_t VALUES "
+      "(1, 1, 99, 3), "
+      "(2, 99, 2, 3), "
+      "(3, 1, 2, 3), "
+      "(4, NULL, 2, 3), "
+      "(5, 1, NULL, 3), "
+      "(6, NULL, NULL, 3), "
+      "(7, 1, 2, 9)");
+  (void)Run("ANALYZE otu_t");
+
+  const std::string sql1 =
+      "SELECT id FROM otu_t WHERE a = 1 OR b = 2 ORDER BY id";
+  const std::string plan1 = Explain(sql1);
+  const std::vector<Row> rows1 = Run(sql1);
+
+  EXPECT_NE(plan1.find("or_to_union"), std::string::npos) << plan1;
+  ASSERT_EQ(rows1.size(), 6U);
+  EXPECT_EQ(rows1[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows1[1][0], Value(int64_t{2}));
+  EXPECT_EQ(rows1[2][0], Value(int64_t{3}));
+  EXPECT_EQ(rows1[3][0], Value(int64_t{4}));
+  EXPECT_EQ(rows1[4][0], Value(int64_t{5}));
+  EXPECT_EQ(rows1[5][0], Value(int64_t{7}));
+
+  const std::string sql2 =
+      "SELECT id FROM otu_t WHERE c = 3 AND (a = 1 OR b = 2) ORDER BY id";
+  const std::string plan2 = Explain(sql2);
+  const std::vector<Row> rows2 = Run(sql2);
+
+  EXPECT_NE(plan2.find("or_to_union"), std::string::npos) << plan2;
+  ASSERT_EQ(rows2.size(), 5U);
+  EXPECT_EQ(rows2[0][0], Value(int64_t{1}));
+  EXPECT_EQ(rows2[1][0], Value(int64_t{2}));
+  EXPECT_EQ(rows2[2][0], Value(int64_t{3}));
+  EXPECT_EQ(rows2[3][0], Value(int64_t{4}));
+  EXPECT_EQ(rows2[4][0], Value(int64_t{5}));
+}
+
 }  // namespace tinylamb

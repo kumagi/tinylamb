@@ -2631,6 +2631,102 @@ TEST(CascadesTest, OrToUnionSplitsMultiRelationDisjunction) {
                                   }));
 }
 
+TEST(CascadesTest, OrToUnionFiresOnScanGroupWithFilterAndResidualConjunct) {
+  auto eq_const = [](const char* col, int64_t val) {
+    return BinaryExpressionExp(ColumnValueExp(ColumnName("t", col)),
+                               BinaryOperation::kEquals,
+                               ConstantValueExp(Value(val)));
+  };
+
+  {
+    Memo memo;
+    (void)memo.Build({"t"});
+    memo.SetTableSchemas(
+        {{"t", Schema("t", {Column("a", ValueType::kInt64),
+                            Column("b", ValueType::kInt64)})}});
+    const GroupId scan = memo.EnsureGroup({"t"});
+    ASSERT_TRUE(memo.MergeScanFilter(
+        scan, BinaryExpressionExp(eq_const("a", 1), BinaryOperation::kOr,
+                                  eq_const("b", 2))));
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(scan);
+
+    EXPECT_TRUE(search.AppliedRuleNames().contains("or_to_union"));
+    bool found_union = false;
+    for (const LogicalExpression& expr :
+         search.GetMemo().Get(scan).expressions) {
+      if (expr.operation != LogicalOperator::kUnionAll ||
+          expr.children.size() != 2) {
+        continue;
+      }
+      found_union = true;
+      for (const GroupId branch : expr.children) {
+        const Group& bg = search.GetMemo().Get(branch);
+        EXPECT_TRUE(bg.tag.starts_with("or_union_branch:")) << bg.tag;
+        EXPECT_TRUE(bg.branch_local);
+        ASSERT_TRUE(bg.filter);
+        // Branch filters must stay index-sargable (no outer IS TRUE wrapper).
+        EXPECT_EQ(bg.filter->ToString().find("IS TRUE"), std::string::npos)
+            << bg.filter->ToString();
+        EXPECT_TRUE(std::ranges::any_of(bg.expressions, [](const auto& be) {
+          return be.operation == LogicalOperator::kScan;
+        }));
+      }
+    }
+    EXPECT_TRUE(found_union);
+  }
+
+  {
+    Memo memo;
+    const Expression j_tu = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("t", "id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("u", "id")));
+    const Expression j_uv = BinaryExpressionExp(
+        ColumnValueExp(ColumnName("u", "id")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName("v", "id")));
+    const GroupId tuv =
+        memo.Build({"t", "u", "v"},
+                   {ConjunctInfo{.conjunct = j_tu, .relations = {"t", "u"}},
+                    ConjunctInfo{.conjunct = j_uv, .relations = {"u", "v"}}});
+    memo.SetTableSchemas(
+        {{"t", Schema("t", {Column("id", ValueType::kInt64),
+                            Column("a", ValueType::kInt64),
+                            Column("b", ValueType::kInt64),
+                            Column("c", ValueType::kInt64)})},
+         {"u", Schema("u", {Column("id", ValueType::kInt64)})},
+         {"v", Schema("v", {Column("id", ValueType::kInt64)})}});
+    const GroupId t_scan = memo.EnsureGroup({"t"});
+    ASSERT_TRUE(memo.MergeScanFilter(
+        t_scan, BinaryExpressionExp(
+                    eq_const("c", 3), BinaryOperation::kAnd,
+                    BinaryExpressionExp(eq_const("a", 1), BinaryOperation::kOr,
+                                        eq_const("b", 2)))));
+
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(tuv);
+
+    EXPECT_TRUE(search.AppliedRuleNames().contains("or_to_union"));
+    EXPECT_TRUE(search.AppliedRuleNames().contains("join_enumeration"));
+    bool found_branch_with_residual = false;
+    for (const LogicalExpression& expr :
+         search.GetMemo().Get(t_scan).expressions) {
+      if (expr.operation != LogicalOperator::kUnionAll ||
+          expr.children.size() != 2) {
+        continue;
+      }
+      found_branch_with_residual = true;
+      for (const GroupId branch : expr.children) {
+        const Group& bg = search.GetMemo().Get(branch);
+        ASSERT_TRUE(bg.filter);
+        EXPECT_NE(bg.filter->ToString().find("t.c = 3"), std::string::npos)
+            << bg.filter->ToString();
+      }
+    }
+    EXPECT_TRUE(found_branch_with_residual);
+  }
+}
+
 TEST(CascadesTest, DistinctEagerOverJoinPushesDistinctBelowJoin) {
   Memo memo;
   const Schema r_schema("r", {Column("id", ValueType::kInt64,

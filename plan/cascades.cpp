@@ -5180,6 +5180,15 @@ bool IsBaseInnerJoinGroup(const Memo& m, GroupId g) {
         m.Get(expr.children[1]).tag.starts_with("in_list_table:")) {
       continue;
     }
+    // `or_to_union` adds a kUnionAll(or_union_branch:...) alternative directly
+    // into a base kScan group; keep the group eligible for join enumeration.
+    if (expr.operation == LO::kUnionAll && expr.children.size() >= 2 &&
+        rg::all_of(expr.children, [&](GroupId cid) {
+          return cid < m.GroupCount() &&
+                 m.Get(cid).tag.starts_with("or_union_branch:");
+        })) {
+      continue;
+    }
     return false;
   }
   return has_base_op;
