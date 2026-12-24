@@ -7862,7 +7862,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             chunk.dict != nullptr ? chunk.dict : &morsel_tlcs_->Dictionary(tc);
         if (chunk.dict_encoded && dict != nullptr && dict->active &&
             dict->bytewise_equality && chunk.dict_codes.size() >= r0 + take &&
-            dict->StringEntryCount() > 0 && dict->StringEntryCount() <= 254) {
+            dict->StringEntryCount() > 0 && dict->StringEntryCount() <= 256) {
           const size_t dsz = dict->StringEntryCount();
           const uint8_t* codes = chunk.dict_codes.data() + r0;
           for (uint32_t i = 0; i < take; ++i) {
