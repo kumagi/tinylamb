@@ -11892,6 +11892,8 @@ Status OocDhjExpandSource::AppendFallbackRow(PipelineContext* ctx,
       opts.spill_store = &ctx->spill_store;
       opts.memory_budget_bytes = ctx->OperatorBudgetBytes();
       opts.grant = &ctx->grant;
+      opts.force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
+      opts.register_consumer_guard = false;
       fallback_store_ = std::make_unique<SpillableStore>(opts);
     }
     const size_t pw = state_->probe_width;
