@@ -108,6 +108,10 @@ class QueryMemoryGrant {
                                                   size_t b_min_bytes) noexcept;
 
   [[nodiscard]] bool TryConsume(size_t bytes) noexcept;
+  [[nodiscard]] bool TryGrow(size_t bytes) noexcept;
+  [[nodiscard]] bool IsBudgetUnderPressure() const noexcept;
+  [[nodiscard]] bool AllowAutoGrow() const noexcept { return allow_auto_grow_; }
+  void EnableAutoGrow(bool enabled) noexcept { allow_auto_grow_ = enabled; }
   void ReleaseConsumed(size_t bytes) noexcept;
   void ReleaseGrant() noexcept;
 
@@ -129,7 +133,8 @@ class QueryMemoryGrant {
   struct ReclaimState;
 
   QueryMemoryGrant(ProcessMemoryBudget* budget, size_t granted_bytes,
-                   bool limited, uint64_t wait_ns) noexcept;
+                   bool limited, uint64_t wait_ns,
+                   size_t max_grant_bytes = 0) noexcept;
 
   static std::shared_ptr<LifetimeAnchor> MakeFreshAliveToken() noexcept;
   void MoveFrom(QueryMemoryGrant& other) noexcept;
@@ -147,7 +152,9 @@ class QueryMemoryGrant {
   std::shared_ptr<ReclaimState> reclaim_state_;
   uint64_t reclaim_hook_id_{0};
   bool limited_{false};
+  bool allow_auto_grow_{false};
   uint64_t wait_ns_{0};
+  size_t max_grant_bytes_{0};
 };
 
 // Coordinates query memory grant admission (G_q) across concurrent queries.

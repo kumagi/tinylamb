@@ -545,4 +545,56 @@ TEST(QueryGrantTest, ReclaimSplitsTargetProportionallyAndIsLevelBased) {
   g2.ReleaseGrant();
 }
 
+TEST(QueryGrantTest, TryGrowExtendsGrantFromIdleHeadroomWithoutReclaim) {
+  auto& b = ProcessMemoryBudget::Global();
+  struct ResetGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ProcessMemoryBudget& budget;
+    ~ResetGuard() { budget.ResetForTest(0); }
+  } reset_guard{b};
+  b.ResetForTest(/*limit_bytes=*/size_t{8} << 20, /*storage_limit_bytes=*/0,
+                 /*columnar_limit_bytes=*/0, /*check_rss_pressure=*/false);
+  QueryMemoryCoordinator coord(&b);
+  std::atomic<uint64_t> reclaim_hits{0};
+  const ScopedReclaimHook hook(ReclaimStage::kColumnar, [&](size_t) -> size_t {
+    reclaim_hits.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+  });
+
+  auto g_or = coord.AcquireGrant(size_t{1} << 20, size_t{256} << 10, 50);
+  ASSERT_TRUE(g_or.HasValue());
+  QueryMemoryGrant grant = g_or.MoveValue();
+  ASSERT_EQ(grant.GrantedBytes(), size_t{1} << 20);
+
+  EXPECT_TRUE(grant.TryGrow(size_t{1} << 20));
+  EXPECT_EQ(grant.GrantedBytes(), size_t{2} << 20);
+  EXPECT_EQ(b.QueryUsed(), size_t{2} << 20);
+  EXPECT_EQ(reclaim_hits.load(), 0U);
+
+  // Exceeding remaining soft-limit headroom fails without triggering reclaim.
+  EXPECT_FALSE(grant.TryGrow(size_t{8} << 20));
+  EXPECT_EQ(reclaim_hits.load(), 0U);
+  ASSERT_TRUE(grant.TryConsume(size_t{2} << 20));
+
+  // Wait-for-preferred-quarter: hold 6 MiB (4 MiB resident on filler);
+  // AcquireGrant(4 MiB, 64 KiB, 200) must wait ~15ms and get >= 1 MiB instead
+  // of immediately settling for ~0.4 MiB.
+  auto filler_or = coord.AcquireGrant(size_t{4} << 20, size_t{4} << 20, 50);
+  ASSERT_TRUE(filler_or.HasValue());
+  QueryMemoryGrant filler = filler_or.MoveValue();
+  ASSERT_TRUE(filler.TryConsume(size_t{4} << 20));
+  std::thread releaser([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    filler.ReleaseConsumed(size_t{4} << 20);
+    filler.ReleaseGrant();
+  });
+  auto waited_or = coord.AcquireGrant(size_t{4} << 20, size_t{64} << 10,
+                                      /*wait_timeout_ms=*/200);
+  releaser.join();
+  ASSERT_TRUE(waited_or.HasValue());
+  EXPECT_GE(waited_or.Value().GrantedBytes(), size_t{1} << 20);
+  waited_or.Value().ReleaseGrant();
+  grant.ReleaseConsumed(size_t{2} << 20);
+  grant.ReleaseGrant();
+}
+
 }  // namespace tinylamb

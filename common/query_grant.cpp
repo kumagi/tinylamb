@@ -320,6 +320,36 @@ bool QueryMemoryGrant::LocalBatchCache::Reserve(size_t bytes) {
       cached_bytes_ = chunk - deficit;
     } else if (chunk != deficit && grant_->TryConsume(deficit)) {
       cached_bytes_ = 0;
+    } else if (grant_->AllowAutoGrow() &&
+               !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+               ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0) {
+      // MB-3: on real grant exhaustion against an idle pool, grow the grant
+      // dynamically before returning false / forcing a spill.
+      const size_t cur = grant_->GrantedBytes();
+      const size_t pool_max =
+          (grant_->budget_ == nullptr || grant_->budget_->Unlimited())
+              ? kMaxBytes
+              : grant_->budget_->EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+      const size_t max_grant =
+          grant_->max_grant_bytes_ > 0
+              ? std::min(grant_->max_grant_bytes_, pool_max)
+              : pool_max;
+      size_t grow = std::max(deficit, std::min<size_t>(cur, size_t{64} << 20));
+      if (max_grant > cur && grow > max_grant - cur) {
+        grow = max_grant - cur;
+      }
+      const bool grew = (grow > 0 && grant_->TryGrow(grow)) ||
+                        (grow > deficit && grant_->TryGrow(deficit));
+      if (!grew) {
+        return false;
+      }
+      if (grant_->TryConsume(chunk)) {
+        cached_bytes_ = chunk - deficit;
+      } else if (chunk != deficit && grant_->TryConsume(deficit)) {
+        cached_bytes_ = 0;
+      } else {
+        return false;
+      }
     } else {
       return false;
     }
@@ -358,11 +388,13 @@ void QueryMemoryGrant::LocalBatchCache::ReleaseAll() {
 
 QueryMemoryGrant::QueryMemoryGrant(ProcessMemoryBudget* budget,
                                    size_t granted_bytes, bool limited,
-                                   uint64_t wait_ns) noexcept
+                                   uint64_t wait_ns,
+                                   size_t max_grant_bytes) noexcept
     : budget_(budget),
       granted_bytes_(granted_bytes),
       limited_(limited),
-      wait_ns_(wait_ns) {
+      wait_ns_(wait_ns),
+      max_grant_bytes_(max_grant_bytes) {
   if (budget_ == nullptr || !limited_ || granted_bytes == 0) {
     return;
   }
@@ -418,7 +450,9 @@ void QueryMemoryGrant::MoveFrom(QueryMemoryGrant& other) noexcept {
   reclaim_state_ = std::move(other.reclaim_state_);
   reclaim_hook_id_ = std::exchange(other.reclaim_hook_id_, 0);
   limited_ = std::exchange(other.limited_, false);
+  allow_auto_grow_ = std::exchange(other.allow_auto_grow_, false);
   wait_ns_ = std::exchange(other.wait_ns_, 0);
+  max_grant_bytes_ = std::exchange(other.max_grant_bytes_, 0);
 }
 
 QueryMemoryGrant::QueryMemoryGrant(QueryMemoryGrant&& other) noexcept
@@ -529,6 +563,50 @@ void QueryMemoryGrant::ReleaseConsumed(size_t bytes) noexcept {
   SubSaturatingAtomic(
       reclaim_state_ != nullptr ? reclaim_state_->used_bytes : used_bytes_,
       bytes);
+}
+
+bool QueryMemoryGrant::IsBudgetUnderPressure() const noexcept {
+  return budget_ != nullptr && budget_->UnderMemoryPressure();
+}
+
+bool QueryMemoryGrant::TryGrow(size_t bytes) noexcept {
+  if (!limited_ || budget_ == nullptr || reclaim_state_ == nullptr ||
+      bytes == 0 || budget_->UnderMemoryPressure() || SpillRequested() ||
+      budget_->ConsumeInjectedMemoryFailure()) {
+    return false;
+  }
+  const size_t pool_max =
+      budget_->Unlimited()
+          ? std::numeric_limits<size_t>::max()
+          : budget_->EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
+  const size_t max_grant =
+      max_grant_bytes_ > 0 ? std::min(max_grant_bytes_, pool_max) : pool_max;
+  const size_t cur_granted = reclaim_state_->granted_bytes.load(kAcq);
+  if (cur_granted > max_grant || bytes > max_grant - cur_granted) {
+    return false;
+  }
+  // No reclaim fan-out (MB-3): grow only from idle headroom.
+  if (!budget_->TryReserveNoFault(MemoryPoolKind::kQuery, bytes, true)) {
+    return false;
+  }
+  std::shared_lock<std::shared_mutex> lk(reclaim_state_->mu);
+  if (!reclaim_state_->live) {
+    lk.unlock();
+    budget_->Release(MemoryPoolKind::kQuery, bytes);
+    return false;
+  }
+  size_t cur = reclaim_state_->granted_bytes.load(kAcq);
+  while (true) {
+    if (cur > max_grant || bytes > max_grant - cur) {
+      lk.unlock();
+      budget_->Release(MemoryPoolKind::kQuery, bytes);
+      return false;
+    }
+    if (reclaim_state_->granted_bytes.compare_exchange_weak(cur, cur + bytes,
+                                                            kAcqRel, kAcq)) {
+      return true;
+    }
+  }
 }
 
 bool QueryMemoryGrant::SpillRequested() const noexcept {
@@ -694,7 +772,20 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
             std::to_string(budget_ != nullptr ? budget_->SoftLimit() : 0) +
             ")");
   };
-  auto try_once = [&](size_t* granted_out, Status* err_out) -> bool {
+  const size_t max_env = MaxGrantFromEnv();
+  const size_t max_grant =
+      (max_env > 0 && budget_ != nullptr && !budget_->Unlimited())
+          ? std::min(max_env, pool_ceiling)
+          : (max_env > 0 ? max_env : pool_ceiling);
+  const size_t capped_max = (budget_ == nullptr || budget_->Unlimited())
+                                ? target_max
+                                : std::min(target_max, pool_ceiling);
+  const size_t preferred_floor = std::max(min_bytes, capped_max / 4);
+  const uint64_t preferred_wait_ms =
+      timeout == 0 ? 0 : std::min<uint64_t>(timeout / 2, 50);
+
+  auto try_once = [&](size_t floor_bytes, size_t* granted_out,
+                      Status* err_out) -> bool {
     if (budget_ == nullptr) {
       *granted_out = target_max;
       return true;
@@ -702,15 +793,15 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
     if (budget_->ConsumeInjectedMemoryFailure()) {
       return false;
     }
-    const size_t capped_max =
-        budget_->Unlimited() ? target_max : std::min(target_max, pool_ceiling);
+    const size_t probe_floor = std::min(capped_max, floor_bytes);
     auto probe_no_reclaim = [&]() -> bool {
-      for (size_t probe = capped_max;; probe = std::max(min_bytes, probe / 2)) {
+      for (size_t probe = capped_max;;
+           probe = std::max(probe_floor, probe / 2)) {
         if (budget_->TryReserveNoFault(MemoryPoolKind::kQuery, probe, true)) {
           *granted_out = probe;
           return true;
         }
-        if (probe <= min_bytes || probe <= 1) {
+        if (probe <= probe_floor || probe <= 1) {
           return false;
         }
       }
@@ -729,10 +820,14 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
 
   size_t granted = 0;
   Status last_err;
-  if (try_once(&granted, &last_err)) {
-    return QueryMemoryGrant(budget_, granted, true, elapsed_ns());
+  if (try_once(preferred_floor, &granted, &last_err)) {
+    return QueryMemoryGrant(budget_, granted, true, elapsed_ns(), max_grant);
   }
   if (timeout == 0) {
+    if (preferred_floor > min_bytes &&
+        try_once(min_bytes, &granted, &last_err)) {
+      return QueryMemoryGrant(budget_, granted, true, elapsed_ns(), max_grant);
+    }
     return timeout_err();
   }
 
@@ -740,18 +835,22 @@ StatusOr<QueryMemoryGrant> QueryMemoryCoordinator::AcquireGrant(
   const auto sig = signal_;
   while (true) {
     const uint64_t seen = sig->epoch.load(kAcq);
-    if (try_once(&granted, &last_err)) {
-      return QueryMemoryGrant(budget_, granted, true, elapsed_ns());
-    }
     const uint64_t elapsed_ms = elapsed_ns() / 1'000'000;
+    const size_t floor_now =
+        elapsed_ms < preferred_wait_ms ? preferred_floor : min_bytes;
+    if (try_once(floor_now, &granted, &last_err)) {
+      return QueryMemoryGrant(budget_, granted, true, elapsed_ns(), max_grant);
+    }
     if (elapsed_ms >= timeout) {
       return timeout_err();
     }
+    const uint64_t next_deadline_ms =
+        elapsed_ms < preferred_wait_ms ? preferred_wait_ms : timeout;
     std::unique_lock<std::mutex> lk(sig->mu);
-    sig->cv.wait_for(
-        lk,
-        std::chrono::milliseconds(std::min<uint64_t>(timeout - elapsed_ms, 10)),
-        [&] { return sig->epoch.load(kAcq) != seen; });
+    sig->cv.wait_for(lk,
+                     std::chrono::milliseconds(
+                         std::min<uint64_t>(next_deadline_ms - elapsed_ms, 10)),
+                     [&] { return sig->epoch.load(kAcq) != seen; });
   }
 }
 

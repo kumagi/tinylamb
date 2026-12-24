@@ -973,6 +973,21 @@ Status PipelineContext::Reclaim(PipelineSink& sink,
                                 std::optional<size_t> worker,
                                 ReclaimCause cause) {
   const size_t minimum = sink.MinWorkerBudgetBytes();
+  if (cause == ReclaimCause::kFailedPull && grant.AllowAutoGrow() &&
+      !grant.Unlimited() && !grant.SpillRequested() &&
+      !grant.IsBudgetUnderPressure() &&
+      !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+      ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0) {
+    // MB-3: grow an underestimated grant from idle pool headroom before
+    // spilling on a failed pull.
+    const size_t cur = grant.GrantedBytes();
+    const size_t grow =
+        std::max(minimum, std::min<size_t>(cur, size_t{64} << 20));
+    if (grow > 0 &&
+        (grant.TryGrow(grow) || (grow > minimum && grant.TryGrow(minimum)))) {
+      return Status::kSuccess;
+    }
+  }
   if (cause == ReclaimCause::kPressure) {
     // Releasing unused credit need not invalidate any resident state.
     // Always recheck after the release, even if a peer claimed all bytes.
@@ -3158,6 +3173,7 @@ Status PipelineRunner::Initialize() {
     ASSIGN_OR_RETURN(QueryMemoryGrant, acquired,
                      QueryMemoryCoordinator::Global().AcquireGrant(
                          graph_.estimated_grant_bytes, graph_.min_grant_bytes));
+    acquired.EnableAutoGrow(true);
     grant = std::move(acquired);
   }
 

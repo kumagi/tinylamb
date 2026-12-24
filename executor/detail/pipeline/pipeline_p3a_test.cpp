@@ -8204,5 +8204,71 @@ TEST(PipelineP3aTest,
   }
 }
 
+TEST(PipelineP3aTest,
+     UnderestimatedGrantAutoGrowsThroughPipelineWithoutSpilling) {
+  auto& budget = ProcessMemoryBudget::Global();
+  budget.ResetForTest(/*limit_bytes=*/size_t{16} << 20, 0, 0, false);
+  const ScopeExit reset(RestoreProcessBudget);
+  const auto before_spill = budget.TelemetrySnapshot().spill_bytes;
+
+  class GrowCheckingSink final : public PipelineSink {
+   public:
+    size_t granted_after_reserve{0};
+    bool spilled{false};
+    Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
+    Status ConsumeTile(PipelineContext* ctx, size_t, const TileView&) override {
+      QueryMemoryGrant::LocalBatchCache cache(&ctx->grant, size_t{64} << 10);
+      if (!cache.Reserve(size_t{512} << 10)) {
+        return Status::kMemoryLimitExceeded;
+      }
+      granted_after_reserve = ctx->grant.GrantedBytes();
+      cache.ReleaseAll();
+      return Status::kSuccess;
+    }
+    Status OnSpillRequested(PipelineContext*, size_t) override {
+      spilled = true;
+      return Status::kSuccess;
+    }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext*) override {
+      return std::make_shared<RowVectorSource>(std::vector<Row>{});
+    }
+    std::string Describe() const override { return "GrowCheckingSink"; }
+  };
+
+  auto sink = std::make_shared<GrowCheckingSink>();
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  std::vector<Row> rows = {Row({Value(int64_t{1})})};
+  PipelineGraph g;
+  g.requested_dop = 1;
+  g.estimated_grant_bytes = size_t{256} << 10;
+  g.min_grant_bytes = size_t{64} << 10;
+  g.stages.push_back(
+      PipelineStage{.id = 0,
+                    .name = "GrowSink",
+                    .source = std::make_shared<RowVectorSource>(rows),
+                    .operators = {},
+                    .sink = sink,
+                    .output_binding = nullptr});
+  PipelineExecutor exec(nullptr, std::move(g));
+  EXPECT_TRUE(DrainExecutor(&exec).empty());
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess)
+      << exec.GetStatus().GetMessage();
+  EXPECT_GT(sink->granted_after_reserve, size_t{256} << 10);
+  EXPECT_FALSE(sink->spilled);
+  EXPECT_EQ(budget.TelemetrySnapshot().spill_bytes, before_spill);
+
+  // Also verify kFailedPull Reclaim grows an auto-grow grant before spilling.
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, fp_grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{256} << 10, size_t{64} << 10, 50));
+  fp_grant.EnableAutoGrow(true);
+  PipelineContext fp_ctx(nullptr, std::move(fp_grant), 1);
+  ASSERT_SUCCESS(fp_ctx.Reclaim(*sink, std::nullopt,
+                                PipelineContext::ReclaimCause::kFailedPull));
+  EXPECT_GT(fp_ctx.grant.GrantedBytes(), size_t{256} << 10);
+  EXPECT_FALSE(sink->spilled);
+}
+
 }  // namespace
 }  // namespace tinylamb
