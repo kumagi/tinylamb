@@ -174,6 +174,12 @@ class P6StressBenchTest(unittest.TestCase):
     self.assertIn("EXPLAIN (ANALYZE, IR) SELECT 1;", script)
     self.assertIn("EXPLAIN ANALYZE ", plain)
     self.assertNotIn("EXPLAIN (ANALYZE, IR)", plain)
+    s5 = by_name["subq_s5_corr_in_hash"]
+    s5_script = p6._build_stress_session_script(s5, warmup=1, runs=1)
+    self.assertEqual(s5.marker_pattern, r"HashJoin\b")
+    self.assertIn(r"\bcall=%", s5.forbid_pattern or "")
+    self.assertIn("SCALAR_SUBQUERY", s5.forbid_pattern or "")
+    self.assertIn("EXPLAIN (ANALYZE, IR) ", s5_script)
 
 
 if __name__ == "__main__":

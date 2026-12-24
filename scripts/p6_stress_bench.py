@@ -946,13 +946,14 @@ def build_cases() -> tuple[StressCase, ...]:
       StressCase(
           name="subq_s5_corr_in_hash",
           area="subq",
-          description="S5 P1: correlated 3VL IN should hash rather than fall back to BNL",
+          description="S5 P1: correlated 3VL IN should hash rather than fall back to BNL/call=%",
           fixture_group="subq_s14",
           sql=(
               "SELECT d.id, d.id IN (SELECT f.c FROM p6s_s5f f WHERE f.d_id = d.id) "
               "FROM p6s_s5d d ORDER BY d.id"
           ),
-          forbid_pattern=r"\bBatchNestedLoopJoin\b",
+          marker_pattern=r"HashJoin\b",
+          forbid_pattern=r"\bBatchNestedLoopJoin\b|\bcall=%|SCALAR_SUBQUERY",
           build_setup=_setup_subq_audit_s14,
           build_oracle=lambda _: fb.CaseOracle(2, ("[1, 1]", "[2, 1]")),
       ),
@@ -1311,7 +1312,9 @@ def _build_stress_session_script(
   script = fb.build_session_script(
       case.name, case.sql, warmup=warmup, runs=runs, include_result=True
   )
-  if case.forbid_downgrade:
+  if case.forbid_downgrade or (
+      case.forbid_pattern is not None and "call=%" in case.forbid_pattern
+  ):
     script = script.replace("EXPLAIN ANALYZE ", "EXPLAIN (ANALYZE, IR) ")
   return script
 
