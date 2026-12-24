@@ -9117,12 +9117,16 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       std::optional<double> full_lp_ub;
       std::optional<double> bin_inter_ub;
       if (a.ctx.ce_cache != nullptr && a.ctx.ce_cache->lp_snap != nullptr) {
-        const auto& snap = *a.ctx.ce_cache->lp_snap;
-        full_lp_ub = EvalLpBoundSnapshotSubset(snap, a.m.Get(a.g).rel_bits);
-        const auto l_ub =
-            EvalLpBoundSnapshotSubset(snap, a.m.Get(a.le.children[0]).rel_bits);
-        const auto r_ub =
-            EvalLpBoundSnapshotSubset(snap, a.m.Get(a.le.children[1]).rel_bits);
+        if (!EvalCachedLpSnapshotMayBeCyclic(a.ctx.ce_cache,
+                                             a.m.Get(a.g).rel_bits)) {
+          return {};
+        }
+        full_lp_ub =
+            EvalCachedLpBoundSubset(a.ctx.ce_cache, a.m.Get(a.g).rel_bits);
+        const auto l_ub = EvalCachedLpBoundSubset(
+            a.ctx.ce_cache, a.m.Get(a.le.children[0]).rel_bits);
+        const auto r_ub = EvalCachedLpBoundSubset(
+            a.ctx.ce_cache, a.m.Get(a.le.children[1]).rel_bits);
         if (l_ub.has_value() || r_ub.has_value()) {
           bin_inter_ub = std::max(l_ub.value_or(0.0), r_ub.value_or(0.0));
         }

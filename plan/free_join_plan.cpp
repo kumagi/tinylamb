@@ -678,13 +678,11 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   }
 
   // Compute sound LpBound / AGM upper bound and compare against binary join
-  // intermediate blowup.
-  const std::optional<double> local_lp =
-      ComputeLocalLpBound(st.atom_plans, atom_vars, num_vars);
+  // intermediate blowup. Skip local LP when the cached snapshot already
+  // supplied `external_full_lp_ub`.
   std::optional<double> full_lp_ub = external_full_lp_ub;
-  if (local_lp.has_value()) {
-    full_lp_ub =
-        full_lp_ub.has_value() ? std::min(*full_lp_ub, *local_lp) : *local_lp;
+  if (!full_lp_ub.has_value()) {
+    full_lp_ub = ComputeLocalLpBound(st.atom_plans, atom_vars, num_vars);
   }
   double sum_atom_rows = 0.0;
   for (const Plan& ap : st.atom_plans) {

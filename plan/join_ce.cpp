@@ -1873,6 +1873,8 @@ bool PrimeJoinCeCache(JoinCeCache& cache, const cascades::Memo& memo,
   cache.filter_versions = std::move(fvs);
   cache.want_lp = want_lp;
   cache.lp_cache.clear();
+  cache.lp_cyclic_cache.clear();
+  cache.lp_distinct_cache.clear();
   cache.ce_cache.clear();
   cache.ce_snap = std::move(ce_snap);
   cache.lp_snap = std::move(lp_snap);
@@ -2023,6 +2025,266 @@ JoinCeOutcome EvalCachedJoinCeAndLpBound(JoinCeCache& cache,
     cache.ce_cache.emplace(cmask, ce_res);
   }
   return out;
+}
+
+namespace {
+
+bool SnapshotSubsetMayBeCyclic(const LpBoundSnapshot& snap,
+                               const plan_ir::RelBitSet& subset_bits) {
+  std::array<uint8_t, stats::kMaxLpQueryRels> snap_to_sub{};
+  snap_to_sub.fill(stats::kMaxLpQueryRels);
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < snap.rels.size(); ++i) {
+    if (!subset_bits.Test(snap.rels[i].rel_bit)) {
+      continue;
+    }
+    if (!snap.rels[i].valid || n >= stats::kMaxLpQueryRels) {
+      return true;
+    }
+    snap_to_sub[i] = n++;
+  }
+  if (n < 3) {
+    return false;
+  }
+  if (n < subset_bits.PopCount()) {
+    return true;
+  }
+  auto encode_rc = [](uint8_t r, uint16_t c) noexcept -> uint32_t {
+    return (static_cast<uint32_t>(r) << 16U) | c;
+  };
+  std::vector<uint32_t> node_keys;
+  node_keys.reserve(snap.eqs.size() * 2);
+  for (const LpBoundEqSnap& eq : snap.eqs) {
+    if (eq.r1 >= snap.rels.size() || eq.r2 >= snap.rels.size() ||
+        snap_to_sub[eq.r1] >= n || snap_to_sub[eq.r2] >= n) {
+      continue;
+    }
+    node_keys.push_back(encode_rc(snap_to_sub[eq.r1], eq.c1));
+    node_keys.push_back(encode_rc(snap_to_sub[eq.r2], eq.c2));
+  }
+  if (node_keys.empty()) {
+    return false;
+  }
+  std::ranges::sort(node_keys);
+  node_keys.erase(std::ranges::unique(node_keys).begin(), node_keys.end());
+  auto find_node = [&](uint8_t r, uint16_t c) -> size_t {
+    const uint32_t k = encode_rc(r, c);
+    const auto it = std::ranges::lower_bound(node_keys, k);
+    return (it != node_keys.end() && *it == k)
+               ? static_cast<size_t>(it - node_keys.begin())
+               : node_keys.size();
+  };
+  std::vector<size_t> parent(node_keys.size());
+  for (size_t i = 0; i < parent.size(); ++i) {
+    parent[i] = i;
+  }
+  auto dsu_find = [&](size_t x) -> size_t {
+    while (parent[x] != x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  for (const LpBoundEqSnap& eq : snap.eqs) {
+    if (eq.r1 >= snap.rels.size() || eq.r2 >= snap.rels.size() ||
+        snap_to_sub[eq.r1] >= n || snap_to_sub[eq.r2] >= n) {
+      continue;
+    }
+    const size_t a = dsu_find(find_node(snap_to_sub[eq.r1], eq.c1));
+    const size_t b = dsu_find(find_node(snap_to_sub[eq.r2], eq.c2));
+    if (a != b) {
+      parent[b] = a;
+    }
+  }
+  std::vector<uint8_t> root_to_var(node_keys.size(), stats::kMaxLpQueryVars);
+  uint8_t num_vars = 0;
+  std::array<uint32_t, stats::kMaxLpQueryRels> atom_masks{};
+  for (size_t i = 0; i < node_keys.size(); ++i) {
+    const size_t rt = dsu_find(i);
+    if (root_to_var[rt] == stats::kMaxLpQueryVars) {
+      if (num_vars >= stats::kMaxLpQueryVars) {
+        return true;
+      }
+      root_to_var[rt] = num_vars++;
+    }
+    const uint8_t r = static_cast<uint8_t>(node_keys[i] >> 16U);
+    atom_masks[r] |= uint32_t{1} << root_to_var[rt];
+  }
+  // GYO ear-removal test on hypergraph bitmasks.
+  std::array<uint8_t, stats::kMaxLpQueryRels> alive{};
+  for (uint8_t i = 0; i < n; ++i) {
+    if (atom_masks[i] == 0) {
+      return false;
+    }
+    alive[i] = 1;
+  }
+  uint32_t var_alive =
+      num_vars == 32 ? ~uint32_t{0} : ((uint32_t{1} << num_vars) - 1U);
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (uint8_t v = 0; v < num_vars; ++v) {
+      const uint32_t bit = uint32_t{1} << v;
+      if ((var_alive & bit) == 0) {
+        continue;
+      }
+      size_t deg = 0;
+      for (uint8_t a = 0; a < n; ++a) {
+        if (alive[a] && (atom_masks[a] & bit) != 0) {
+          ++deg;
+        }
+      }
+      if (deg <= 1) {
+        var_alive &= ~bit;
+        changed = true;
+      }
+    }
+    for (uint8_t a = 0; a < n; ++a) {
+      if (!alive[a]) {
+        continue;
+      }
+      const uint32_t ma = atom_masks[a] & var_alive;
+      if (ma == 0) {
+        alive[a] = 0;
+        changed = true;
+        continue;
+      }
+      for (uint8_t b = 0; b < n; ++b) {
+        if (a == b || !alive[b]) {
+          continue;
+        }
+        const uint32_t mb = atom_masks[b] & var_alive;
+        if ((ma & mb) == ma) {
+          alive[a] = 0;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+  for (uint8_t a = 0; a < n; ++a) {
+    if (alive[a]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool EvalCachedLpSnapshotMayBeCyclic(const std::shared_ptr<JoinCeCache>& cache,
+                                     const plan_ir::RelBitSet& subset_bits) {
+  if (cache == nullptr) {
+    return true;
+  }
+  std::shared_ptr<const LpBoundSnapshot> lp_snap;
+  uint16_t lmask = 0;
+  {
+    std::lock_guard<std::mutex> lk(cache->mu);
+    if (!cache->primed || cache->lp_snap == nullptr) {
+      return true;
+    }
+    uint8_t lcnt = 0;
+    for (size_t i = 0; i < cache->lp_snap->rels.size(); ++i) {
+      if (subset_bits.Test(cache->lp_snap->rels[i].rel_bit)) {
+        if (!cache->lp_snap->rels[i].valid) {
+          return true;
+        }
+        lmask |= static_cast<uint16_t>(uint16_t{1} << i);
+        ++lcnt;
+      }
+    }
+    if (lcnt < 3) {
+      return false;
+    }
+    if (lcnt != subset_bits.PopCount()) {
+      return true;
+    }
+    if (const auto it = cache->lp_cyclic_cache.find(lmask);
+        it != cache->lp_cyclic_cache.end()) {
+      return it->second;
+    }
+    lp_snap = cache->lp_snap;
+  }
+  const bool cyclic = SnapshotSubsetMayBeCyclic(*lp_snap, subset_bits);
+  std::lock_guard<std::mutex> lk(cache->mu);
+  if (cache->lp_snap == lp_snap) {
+    cache->lp_cyclic_cache.emplace(lmask, cyclic);
+  }
+  return cyclic;
+}
+
+std::optional<double> EvalCachedLpBoundSubset(
+    const std::shared_ptr<JoinCeCache>& cache,
+    const plan_ir::RelBitSet& subset_bits) {
+  if (cache == nullptr) {
+    return std::nullopt;
+  }
+  return EvalCachedJoinCeAndLpBound(*cache, subset_bits, /*want_ce=*/false,
+                                    /*want_lp=*/true)
+      .lp_bound;
+}
+
+std::optional<double> LookupCachedLpDistinctBound(
+    const std::shared_ptr<JoinCeCache>& cache,
+    const plan_ir::RelBitSet& subset_bits, bool* hit) {
+  if (hit != nullptr) {
+    *hit = false;
+  }
+  if (cache == nullptr) {
+    return std::nullopt;
+  }
+  std::lock_guard<std::mutex> lk(cache->mu);
+  if (!cache->primed || cache->lp_snap == nullptr) {
+    return std::nullopt;
+  }
+  uint16_t lmask = 0;
+  uint8_t lcnt = 0;
+  for (size_t i = 0; i < cache->lp_snap->rels.size(); ++i) {
+    if (subset_bits.Test(cache->lp_snap->rels[i].rel_bit)) {
+      lmask |= static_cast<uint16_t>(uint16_t{1} << i);
+      ++lcnt;
+    }
+  }
+  if (lcnt < 3 || lcnt != subset_bits.PopCount()) {
+    return std::nullopt;
+  }
+  const auto it = cache->lp_distinct_cache.find(lmask);
+  if (it == cache->lp_distinct_cache.end()) {
+    return std::nullopt;
+  }
+  if (hit != nullptr) {
+    *hit = true;
+  }
+  return std::isfinite(it->second) ? std::optional<double>(it->second)
+                                   : std::nullopt;
+}
+
+void StoreCachedLpDistinctBound(const std::shared_ptr<JoinCeCache>& cache,
+                                const plan_ir::RelBitSet& subset_bits,
+                                std::optional<double> value) {
+  if (cache == nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(cache->mu);
+  if (!cache->primed || cache->lp_snap == nullptr) {
+    return;
+  }
+  uint16_t lmask = 0;
+  uint8_t lcnt = 0;
+  for (size_t i = 0; i < cache->lp_snap->rels.size(); ++i) {
+    if (subset_bits.Test(cache->lp_snap->rels[i].rel_bit)) {
+      lmask |= static_cast<uint16_t>(uint16_t{1} << i);
+      ++lcnt;
+    }
+  }
+  if (lcnt < 3 || lcnt != subset_bits.PopCount()) {
+    return;
+  }
+  cache->lp_distinct_cache.emplace(
+      lmask, value.has_value() && std::isfinite(*value)
+                 ? *value
+                 : std::numeric_limits<double>::quiet_NaN());
 }
 
 JoinCeOutcome TryEvalCachedOrLocalJoinCeAndLpBound(

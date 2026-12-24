@@ -40,8 +40,28 @@ struct JoinCeCache {
   bool primed{false};
   bool want_lp{true};
   std::unordered_map<uint16_t, double> lp_cache;
+  std::unordered_map<uint16_t, bool> lp_cyclic_cache;
+  std::unordered_map<uint16_t, double> lp_distinct_cache;
   std::unordered_map<uint16_t, JoinCeResult> ce_cache;
 };
+
+[[nodiscard]] bool EvalCachedLpSnapshotMayBeCyclic(
+    const std::shared_ptr<JoinCeCache>& cache,
+    const plan_ir::RelBitSet& subset_bits);
+
+[[nodiscard]] std::optional<double> EvalCachedLpBoundSubset(
+    const std::shared_ptr<JoinCeCache>& cache,
+    const plan_ir::RelBitSet& subset_bits);
+
+// Looks up a cached distinct-key trie probe bound for `subset_bits`. Sets
+// `*hit = true` when present (returning `std::nullopt` for cached failures).
+[[nodiscard]] std::optional<double> LookupCachedLpDistinctBound(
+    const std::shared_ptr<JoinCeCache>& cache,
+    const plan_ir::RelBitSet& subset_bits, bool* hit);
+
+void StoreCachedLpDistinctBound(const std::shared_ptr<JoinCeCache>& cache,
+                                const plan_ir::RelBitSet& subset_bits,
+                                std::optional<double> value);
 
 [[nodiscard]] JoinCeOutcome TryEvalCachedOrLocalJoinCeAndLpBound(
     const std::shared_ptr<JoinCeCache>& cache, const cascades::Memo& memo,

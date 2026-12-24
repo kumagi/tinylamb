@@ -4128,6 +4128,51 @@ TEST_F(ImplementationRulesTest,
   db->DeleteAll();
 }
 
+TEST_F(ImplementationRulesTest, FreeJoinLpCacheAndCyclicityMemo) {
+  auto make_snap = [](bool cyclic) {
+    LpBoundSnapshot snap;
+    for (uint8_t i = 0; i < 3; ++i) {
+      LpBoundRelSnap r;
+      r.rel_bit = i;
+      r.base_rows = 100.0;
+      r.valid = true;
+      r.cols.push_back(
+          {.slot = 0, .l1 = 100.0, .linf = 10.0, .linf_exact_upper = true});
+      r.cols.push_back(
+          {.slot = 1, .l1 = 100.0, .linf = 10.0, .linf_exact_upper = true});
+      snap.rels.push_back(std::move(r));
+    }
+    snap.eqs.push_back({.r1 = 0, .c1 = 1, .r2 = 1, .c2 = 0});
+    snap.eqs.push_back({.r1 = 1, .c1 = 1, .r2 = 2, .c2 = 0});
+    if (cyclic) {
+      snap.eqs.push_back({.r1 = 2, .c1 = 1, .r2 = 0, .c2 = 0});
+    }
+    return std::make_shared<LpBoundSnapshot>(std::move(snap));
+  };
+  plan_ir::RelBitSet all3;
+  all3.Set(0);
+  all3.Set(1);
+  all3.Set(2);
+
+  auto acyclic_cache = std::make_shared<JoinCeCache>();
+  acyclic_cache->primed = true;
+  acyclic_cache->lp_snap = make_snap(/*cyclic=*/false);
+  EXPECT_FALSE(EvalCachedLpSnapshotMayBeCyclic(acyclic_cache, all3));
+  EXPECT_EQ(acyclic_cache->lp_cyclic_cache.size(), 1U);
+  EXPECT_TRUE(acyclic_cache->lp_cache.empty());
+
+  auto cyclic_cache = std::make_shared<JoinCeCache>();
+  cyclic_cache->primed = true;
+  cyclic_cache->lp_snap = make_snap(/*cyclic=*/true);
+  EXPECT_TRUE(EvalCachedLpSnapshotMayBeCyclic(cyclic_cache, all3));
+  const auto ub1 = EvalCachedLpBoundSubset(cyclic_cache, all3);
+  const auto ub2 = EvalCachedLpBoundSubset(cyclic_cache, all3);
+  ASSERT_TRUE(ub1.has_value());
+  ASSERT_TRUE(ub2.has_value());
+  EXPECT_DOUBLE_EQ(*ub1, *ub2);
+  EXPECT_EQ(cyclic_cache->lp_cache.size(), 1U);
+}
+
 TEST_F(ImplementationRulesTest, JoinCeCs2IbjsFactorJoinPrecedenceAndCache) {
   const std::string path = "join_ce_4c2b_" + RandomString(12);
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
