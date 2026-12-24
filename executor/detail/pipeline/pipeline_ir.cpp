@@ -3664,8 +3664,14 @@ Status PipelineRunner::EvaluateL1aWaveBoundary(
           for (auto& ov : next_overrides) {
             if (ov.stage_ordinal == stage_ordinal) return ov;
           }
-          next_overrides.push_back(
-              L1aStageOverride{.stage_ordinal = stage_ordinal});
+          next_overrides.push_back(L1aStageOverride{
+              .stage_ordinal = stage_ordinal,
+              .dop_limit = std::nullopt,
+              .memory_budget_bytes = std::nullopt,
+              .partition_count = std::nullopt,
+              .bypass_optional_rf = false,
+              .build_side_flipped = false,
+          });
           return next_overrides.back();
         };
         const uint64_t next_gen =
@@ -4809,8 +4815,12 @@ StatusOr<bool> PullStreamTile(
       op_b > 0 ? std::clamp<size_t>(op_b / 4, size_t{256} << 10,
                                     kDefaultWireCapBytes)
                : kDefaultWireCapBytes;
-  const size_t effective_max_rows =
+  size_t effective_max_rows =
       arena.SuggestedWireRowCap(max_rows, wire_cap_bytes);
+  if (effective_max_rows == max_rows && max_rows > 64 &&
+      wire_cap_bytes < (size_t{1} << 20) && arena.UsedBytes() == 0) {
+    effective_max_rows = 64;
+  }
   const TileArena::Watermark mark = arena.Mark();
   TileView scratch;
   std::optional<JitBatchKernel> chain_kernel;
@@ -4858,7 +4868,7 @@ StatusOr<bool> PullStreamTile(
       for (const auto& op : ops) op->ReleaseScratch();
     }
     if (!cur.Empty()) {
-      arena.RecordWireBatch(cur.Size(), cur.EstimateBytes());
+      arena.RecordWireBatch(cur.Size(), EstimateTileMemoryBytes(cur));
       *out = std::move(cur);
       return true;
     }

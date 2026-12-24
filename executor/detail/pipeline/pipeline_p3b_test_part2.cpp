@@ -22406,5 +22406,34 @@ TEST(PipelineP3bTest, MarkBuildLeftTwoValuedResidentSpillAndDynamicFilter) {
   EXPECT_EQ(bad_sink.Init(&ctx, 1).GetCode(), StatusCode::kInvalidArgument);
 }
 
+TEST(PipelineP3bTest, PullStreamTileCapsWideStringWireBatches) {
+  const TestKnobsGuard knobs(size_t{1} << 20);  // wire_cap = 256 KiB
+  const Schema sc("Wide", {Column("s", ValueType::kVarChar)});
+  const std::string payload(20000, 'x');
+  std::vector<Row> rows;
+  rows.reserve(128);
+  for (int i = 0; i < 128; ++i) {
+    rows.emplace_back(std::vector<Value>{Value(std::string(payload))});
+  }
+  RowVectorSource src(rows);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+  TileArena arena = MakePipelineWireArena();
+  TileView out;
+  bool eof = false;
+
+  ASSIGN_OR_ASSERT_FAIL(
+      bool, got1, PullStreamTile(&ctx, &src, {}, arena, &out, 1024, &eof));
+  ASSERT_TRUE(got1);
+  EXPECT_EQ(out.Size(), 64U);
+
+  arena.Reset();
+  out.Reset();
+  ASSIGN_OR_ASSERT_FAIL(
+      bool, got2, PullStreamTile(&ctx, &src, {}, arena, &out, 1024, &eof));
+  ASSERT_TRUE(got2);
+  EXPECT_LT(out.Size(), 32U);
+  EXPECT_GT(out.Size(), 0U);
+}
+
 }  // namespace
 }  // namespace tinylamb
