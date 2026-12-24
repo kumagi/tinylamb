@@ -3516,7 +3516,7 @@ void PipelineGroupTable::RehashTable(size_t min_capacity) {
   const relational_detail::GroupKeyTransparentHash hasher{};
   for (size_t gid = 0; gid < keys_.size(); ++gid) {
     const size_t h = hasher(keys_[gid]);
-    const auto h32 = static_cast<uint32_t>((h >> 32) ^ h);
+    const auto h32 = static_cast<uint32_t>(h >> 32);
     size_t slot = h & mask;
     while (next[slot].group_plus_1 != 0) {
       slot = (slot + 1) & mask;
@@ -3536,7 +3536,7 @@ StatusOr<size_t> PipelineGroupTable::FindOrCreate(
   const relational_detail::GroupKeyTransparentHash hasher{};
   const relational_detail::GroupKeyTransparentEqual eq{};
   const size_t h = hasher(canonical_key);
-  const auto h32 = static_cast<uint32_t>((h >> 32) ^ h);
+  const auto h32 = static_cast<uint32_t>(h >> 32);
   const size_t mask = table_.size() - 1;
   size_t slot = h & mask;
   while (table_[slot].group_plus_1 != 0) {
@@ -3563,7 +3563,7 @@ StatusOr<size_t> PipelineGroupTable::FindOrCreate(Row key) {
   const relational_detail::GroupKeyTransparentHash hasher{};
   const relational_detail::GroupKeyTransparentEqual eq{};
   const size_t h = hasher(key);
-  const auto h32 = static_cast<uint32_t>((h >> 32) ^ h);
+  const auto h32 = static_cast<uint32_t>(h >> 32);
   const size_t mask = table_.size() - 1;
   size_t slot = h & mask;
   while (table_[slot].group_plus_1 != 0) {
