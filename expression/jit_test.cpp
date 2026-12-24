@@ -5095,6 +5095,9 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
   check_decl("TinylambReadNumericLeaf", "ptr @TinylambReadNumericLeaf(", true);
   check_decl("TinylambStoreNumericParts", "ptr @TinylambStoreNumericParts(",
              true, "memory(readwrite");
+  check_decl("TinylambNumericOpRegsArith",
+             "{ ptr, i64 } @TinylambNumericOpRegsArith(", true,
+             "memory(readwrite");
   check_decl("TinylambConcat3", "{ ptr, i64 } @TinylambConcat3(", true,
              "memory(readwrite");
   check_decl("TinylambConcatN", "{ ptr, i64 } @TinylambConcatN(", true,
@@ -5103,7 +5106,8 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
   // (never narrow `other: read` or `other: none`).
   for (std::string_view alloc_sym :
        {"TinylambStoreNumericParts", "TinylambLiteralSlice", "TinylambConcat3",
-        "TinylambConcatN", "TinylambTextResult", "TinylambNumericOp"}) {
+        "TinylambConcatN", "TinylambTextResult",
+        "TinylambNumericOpRegsArith"}) {
     const auto decl = ExtractIrDeclare(all_pre, alloc_sym);
     ASSERT_FALSE(decl.empty()) << alloc_sym;
     for (const auto& pre :
@@ -5143,7 +5147,7 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
   EXPECT_TRUE(saw_alloc_cast);
   EXPECT_NE(all_pre.find("!alias.scope"), std::string::npos);
   EXPECT_NE(all_pre.find("out.val."), std::string::npos);
-  check_decl("TinylambNumericOpPtr", "{ i64, i64 } @TinylambNumericOpPtr(",
+  check_decl("TinylambNumericOpRegs", "{ i64, i64 } @TinylambNumericOpRegs(",
              true);
   check_decl("TinylambFixedBuiltin", "{ i64, i64 } @TinylambFixedBuiltin(",
              true);
@@ -6104,7 +6108,9 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
           pre_files[i].find("@TinylambCompareText(") != std::string::npos ||
           pre_files[i].find("@TinylambCompareTextOrd(") != std::string::npos;
       saw_numeric_helper |=
-          pre_files[i].find("@TinylambNumericOpPtr(") != std::string::npos ||
+          pre_files[i].find("@TinylambNumericOpRegs(") != std::string::npos ||
+          pre_files[i].find("@TinylambNumericOpRegsArith(") !=
+              std::string::npos ||
           pre_files[i].find("@TinylambNumericOp(") != std::string::npos;
       ++total_checked;
     }
@@ -7140,15 +7146,15 @@ TEST(JitTest, U3PackedDecimalDirectLoadIrAndZeroArenaLeafAlloc) {
     EXPECT_EQ(pre_files[i].find("alloca i64"), std::string::npos) << i;
   }
   // E10: k_cmp64 compiles to Tier A <W x i64> SIMD via TinylambPrepareDec64Cmp
-  // with zero allocas and zero TinylambNumericOpPtr calls; static-scale pair
+  // with zero allocas and zero TinylambNumericOpRegs calls; static-scale pair
   // comparison, addition, and passthrough emit zero allocas and zero fallback
   // calls on static paths.
   EXPECT_NE(pre_files[0].find("@TinylambPrepareDec64Cmp("), std::string::npos);
   EXPECT_NE(pre_files[0].find("icmp sgt <"), std::string::npos);
   EXPECT_EQ(pre_files[0].find("alloca "), std::string::npos);
-  EXPECT_EQ(pre_files[0].find("TinylambNumericOpPtr"), std::string::npos);
+  EXPECT_EQ(pre_files[0].find("TinylambNumericOpRegs"), std::string::npos);
   EXPECT_EQ(pre_files[2].find("alloca "), std::string::npos);
-  EXPECT_EQ(pre_files[2].find("TinylambNumericOpPtr"), std::string::npos);
+  EXPECT_EQ(pre_files[2].find("TinylambNumericOpRegs"), std::string::npos);
   EXPECT_EQ(pre_files[4].find("alloca "), std::string::npos);
   EXPECT_NE(pre_files[3].find("@TinylambStoreNumericParts("),
             std::string::npos);
@@ -16779,7 +16785,7 @@ TEST(JitTest, E10StaticScaleRegisterOpsAndDec64SimdParityAcrossTiers) {
     EXPECT_NE(pre[0].find("icmp sgt <"), std::string::npos);
     EXPECT_NE(pre[0].find("icmp sle <"), std::string::npos);
     EXPECT_EQ(pre[0].find("alloca "), std::string::npos);
-    EXPECT_EQ(pre[0].find("TinylambNumericOpPtr"), std::string::npos);
+    EXPECT_EQ(pre[0].find("TinylambNumericOpRegs"), std::string::npos);
 
     constexpr size_t kN = 200;
     std::vector<int64_t> vals(kN);
@@ -17165,7 +17171,7 @@ TEST(JitTest, E10StaticScaleRegisterOpsAndDec64SimdParityAcrossTiers) {
     ASSERT_EQ(pre.size(), 1U);
     ExpectCommonIrInvariants(pre[0], "e10.esc_mul64.pre");
     EXPECT_EQ(pre[0].find("alloca "), std::string::npos);
-    EXPECT_EQ(pre[0].find("TinylambNumericOpPtr"), std::string::npos);
+    EXPECT_EQ(pre[0].find("TinylambNumericOpRegs"), std::string::npos);
     EXPECT_NE(pre[0].find("@TinylambStoreNumericParts("), std::string::npos);
 
     std::vector<int64_t> a(kN), b(kN);
@@ -20149,6 +20155,81 @@ TEST(JitTest, DI11PackedSimdWideningNullHoistAndSimdInSet) {
          dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
       EXPECT_EQ(ir.find("vpin."), std::string::npos);
     }
+  }
+}
+
+TEST(JitTest, DI12NumericRegAbiZeroAllocaAndColdRoundParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  IrDumpCapture dump;
+
+  const LambScalar prog{{{kInput, 0, 0, {}, ValueType::kNumeric},
+                         {kInput, 1, 0, {}, ValueType::kNumeric},
+                         {kBinary, 0, 1, BO::kMultiply, ValueType::kNumeric},
+                         {kBinary, 2, 1, BO::kLessThan, ValueType::kInt64}}};
+  ASSERT_TRUE(prog.Valid());
+  auto k = JitInt64Kernels::CompileStage(prog);
+  ASSERT_TRUE(k);
+
+  const Numeric128 lhs_vals[] = {
+      Numeric128::Parse("12345678901234567890.123456789012345678").Value(),
+      Numeric128::Parse("12.50").Value(),
+      Numeric128::Parse("0.0").Value(),
+  };
+  const Numeric128 rhs_vals[] = {
+      Numeric128::Parse("2.00000000000000000000001").Value(),
+      Numeric128::Parse("2.00").Value(),
+      Numeric128::Parse("0.0").Value(),
+  };
+  Value lhs_boxed[3] = {Value::Numeric(lhs_vals[0]),
+                        Value::Numeric(lhs_vals[1]),
+                        Value::Numeric(lhs_vals[2])};
+  Value rhs_boxed[3] = {Value::Numeric(rhs_vals[0]),
+                        Value::Numeric(rhs_vals[1]),
+                        Value::Numeric(rhs_vals[2])};
+  uint64_t null_bm = 0b100ULL;
+  const LambScalar::Input inputs[2] = {{lhs_boxed, nullptr},
+                                       {rhs_boxed, &null_bm}};
+  int64_t out[3] = {-1, -1, -1};
+  uint64_t out_null = 0;
+  LambStageArena arena;
+  const std::array<LambScalar::Output, 1> outs{{
+      {inputs, nullptr, out, &out_null},
+  }};
+
+  const uint64_t ret =
+      k->RunStage(outs, nullptr, 3, nullptr, nullptr, nullptr, &arena);
+
+  ASSERT_EQ(ret, 3U);
+  for (size_t i = 0; i < 3; ++i) {
+    const bool expect_null = ((null_bm >> i) & 1ULL) != 0ULL;
+    const bool got_null = ((out_null >> i) & 1ULL) != 0ULL;
+    EXPECT_EQ(got_null, expect_null) << "i=" << i;
+    if (!expect_null) {
+      const auto prod =
+          TryEvaluateBinary(BO::kMultiply, lhs_boxed[i], rhs_boxed[i]);
+      ASSERT_TRUE(prod.HasValue()) << "i=" << i;
+      const auto cmp =
+          TryEvaluateBinary(BO::kLessThan, prod.Value(), rhs_boxed[i]);
+      ASSERT_TRUE(cmp.HasValue()) << "i=" << i;
+      EXPECT_EQ(out[i], cmp.Value().Truthy() ? 1 : 0) << "i=" << i;
+    }
+  }
+  const auto pres = dump.ReadMatching("tinylamb_scalar_stage", ".pre.ll");
+  const auto opts = dump.ReadMatching("tinylamb_scalar_stage", ".ll");
+  ASSERT_FALSE(pres.empty());
+  ASSERT_FALSE(opts.empty());
+  for (const auto& ir : pres) {
+    EXPECT_EQ(ir.find("alloca [24 x i8]"), std::string::npos);
+    EXPECT_EQ(ir.find("TinylambNumericOpPtr"), std::string::npos);
+    EXPECT_NE(ir.find("TinylambNumericOpRegsArith"), std::string::npos);
+    EXPECT_NE(ir.find("TinylambNumericOpRegs("), std::string::npos);
+  }
+  for (const auto& ir : opts) {
+    EXPECT_EQ(ir.find("alloca [24 x i8]"), std::string::npos);
+    EXPECT_EQ(ir.find("inttoptr"), std::string::npos);
   }
 }
 

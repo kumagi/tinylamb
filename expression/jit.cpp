@@ -7939,31 +7939,67 @@ extern "C" TINYLAMB_JIT_HELPER_CC JitWordResult TinylambNumericOp(
                                arena, nullptr);
 }
 
-// Pointer-typed sibling used by E10 inline decimal fast paths so LLVM never
-// folds a paired ptr/ptrtoint PHI into an inttoptr instruction. When `out_slot`
-// is non-null, numeric results are written straight into the lane-local stack
-// slot with zero arena allocation. `meta` packs `tags` (bits 0..15), `lhs_null`
-// (bit 24), `rhs_null` (bit 25), and `signature` (bits 32..63) so the call
-// takes 5 register arguments with zero stack arguments.
-extern "C" TINYLAMB_JIT_HELPER_CC JitWordResult TinylambNumericOpPtr(
-    uint64_t meta, const Numeric128* lhs, const Numeric128* rhs,
-    LambStageArena* arena, Numeric128* out_slot) noexcept {
+JitWordResult TinylambNumericOpRegsImpl(uint64_t meta, int64_t l_hi,
+                                        uint64_t l_lo, int64_t r_hi,
+                                        uint64_t r_lo, LambStageArena* arena,
+                                        bool want_ptr_result) noexcept {
   const auto raw_tags = static_cast<uint32_t>(meta);
   const uint32_t tags = raw_tags & 0xffffu;
+  const uint64_t l_scale = (raw_tags >> 16) & 0x3fu;
   const uint64_t lhs_null = (raw_tags >> 24) & 1u;
   const uint64_t rhs_null = (raw_tags >> 25) & 1u;
+  const uint64_t r_scale = (raw_tags >> 26) & 0x3fu;
   const auto signature = static_cast<uint32_t>(meta >> 32);
-  // Numeric results must write into the caller-supplied `out_slot` rather than
-  // allocating into arena slabs so the declaration's `Other = Ref` memory
-  // effect holds unconditionally.
+  const auto first = static_cast<ValueType>(signature & 255);
+  const auto second = static_cast<ValueType>((signature >> 8) & 255);
   const auto result = static_cast<ValueType>((signature >> 16) & 255);
-  if (result == ValueType::kNumeric && out_slot == nullptr) {
+  if ((result == ValueType::kNumeric) != want_ptr_result) {
     if (arena) arena->RecordFailure(StatusCode::kCorrupt);
     return {0, 2};
   }
-  return TinylambNumericOpImpl(tags, signature, std::bit_cast<uint64_t>(lhs),
-                               std::bit_cast<uint64_t>(rhs), lhs_null, rhs_null,
-                               arena, out_slot);
+  if ((first == ValueType::kNumeric && !lhs_null &&
+       l_scale > Numeric128::kMaxScale) ||
+      (second == ValueType::kNumeric && !rhs_null &&
+       r_scale > Numeric128::kMaxScale)) {
+    if (arena) arena->RecordFailure(StatusCode::kCorrupt);
+    return {0, 2};
+  }
+  Numeric128 l_num{};
+  Numeric128 r_num{};
+  uint64_t lhs_word = l_lo;
+  uint64_t rhs_word = r_lo;
+  if (!lhs_null && first == ValueType::kNumeric) {
+    l_num = Numeric128::FromRaw(l_hi, l_lo, static_cast<uint8_t>(l_scale));
+    lhs_word = std::bit_cast<uint64_t>(&l_num);
+  }
+  if (!rhs_null && second == ValueType::kNumeric) {
+    r_num = Numeric128::FromRaw(r_hi, r_lo, static_cast<uint8_t>(r_scale));
+    rhs_word = std::bit_cast<uint64_t>(&r_num);
+  }
+  return TinylambNumericOpImpl(tags, signature, lhs_word, rhs_word, lhs_null,
+                               rhs_null, arena, nullptr);
+}
+
+// Register-ABI sibling replacing TinylambNumericOpPtr (DI-12): passes both
+// Numeric128 operands as {hi, lo} GPR pairs with scales packed in `meta`
+// (bits 16..21 = l_scale, bits 26..31 = r_scale), eliminating 3x
+// `alloca [24 x i8]` stack slots on hot numeric stages.
+extern "C" TINYLAMB_JIT_HELPER_CC JitWordResult
+TinylambNumericOpRegs(uint64_t meta, int64_t l_hi, uint64_t l_lo, int64_t r_hi,
+                      uint64_t r_lo, LambStageArena* arena) noexcept {
+  return TinylambNumericOpRegsImpl(meta, l_hi, l_lo, r_hi, r_lo, arena,
+                                   /*want_ptr_result=*/false);
+}
+
+// Pointer-returning sibling for cold numeric-returning fallback ops (returns
+// {ptr, code} in %rax:%rdx with zero `inttoptr` and zero stack out-params).
+extern "C" TINYLAMB_JIT_HELPER_CC JitPtrResult TinylambNumericOpRegsArith(
+    uint64_t meta, int64_t l_hi, uint64_t l_lo, int64_t r_hi, uint64_t r_lo,
+    LambStageArena* arena) noexcept {
+  if (arena == nullptr) return {nullptr, 2};
+  const JitWordResult r = TinylambNumericOpRegsImpl(
+      meta, l_hi, l_lo, r_hi, r_lo, arena, /*want_ptr_result=*/true);
+  return {std::bit_cast<const void*>(r.bits), r.tag};
 }
 
 // Three argument words. `tag_and_sig` packs `tag` (low 32 bits: function id in
@@ -8963,9 +8999,10 @@ void CodegenBuilder::EmitStage(
     }
   }
   Val* const arena_val = arena_arg ? arena_arg : static_cast<Val*>(null_ptr);
-  // E10: register-resident Dec64/Dec128 keeps hot numeric paths alloca-free.
-  // Lazily allocate at most 3 shared 24-byte entry-block scratch slots ONLY if
-  // a stage actually emits a cold fallback or boxed-Value helper call.
+  // E10 + DI-12: register-resident Dec64/Dec128 and register-ABI fallback
+  // helpers keep hot numeric paths alloca-free. Lazily allocate at most 2
+  // shared 24-byte entry-block scratch slots ONLY if a stage mixes an arena
+  // Numeric128 operand with a register-resident operand in TinylambNumericOp.
   auto* num_slot_ty = llvm::ArrayType::get(u.i8, sizeof(Numeric128));
   auto alloc_cold_num_slot = [&]() -> Val* {
     llvm::IRBuilder<> eb(&fn->getEntryBlock(), fn->getEntryBlock().begin());
@@ -8978,7 +9015,6 @@ void CodegenBuilder::EmitStage(
   };
   Val* cold_num_lhs = nullptr;
   Val* cold_num_rhs = nullptr;
-  Val* cold_num_out = nullptr;
   auto get_cold_lhs = [&]() -> Val* {
     if (!cold_num_lhs) cold_num_lhs = alloc_cold_num_slot();
     return cold_num_lhs;
@@ -8986,10 +9022,6 @@ void CodegenBuilder::EmitStage(
   auto get_cold_rhs = [&]() -> Val* {
     if (!cold_num_rhs) cold_num_rhs = alloc_cold_num_slot();
     return cold_num_rhs;
-  };
-  auto get_cold_out = [&]() -> Val* {
-    if (!cold_num_out) cold_num_out = alloc_cold_num_slot();
-    return cold_num_out;
   };
   auto load_in = [&](Ty* ty, Val* base, Val* idx, bool inbounds = false) {
     auto* ld = u.LoadAt(ty, base, idx, 0, inbounds);
@@ -9431,6 +9463,18 @@ void CodegenBuilder::EmitStage(
     };
     auto mark_arena_dirty = [&](Val* active) {
       if (arena_dirty) *arena_dirty = u.Or(*arena_dirty, active);
+    };
+    auto* ptr_res_ty =
+        llvm::StructType::get(*u.ctx, {u.ptr, u.i64}, /*isPacked=*/false);
+    auto clamp_scale_6 = [&](Val* sc) -> Val* {
+      return u.Sel(u.Ule(sc, u.I64(Numeric128::kMaxScale)), sc, u.I64(63));
+    };
+    auto unpack_dec_args =
+        [&](const DecReg& d) -> std::tuple<Val*, Val*, Val*> {
+      if (d.i128_val == nullptr) return {u.I64(0), u.I64(0), u.I64(0)};
+      Val* hi = u.b.CreateTrunc(u.b.CreateLShr(d.i128_val, 64), u.i64);
+      Val* lo = u.b.CreateTrunc(d.i128_val, u.i64);
+      return {hi, lo, clamp_scale_6(d.scale_i64)};
     };
     auto load_num128 = [&](Val* ptr) -> pair<Val*, Val*> {
       Val* hi = u.b.CreateZExt(u.Load(u.i64, ptr), u.i128);
@@ -10071,7 +10115,8 @@ void CodegenBuilder::EmitStage(
             fast_sc = common;
           } else {
             // kMultiply: exact when sum_sc <= 38 and |prod| < 10^38; overflow
-            // or scale > 38 falls back to TinylambNumericOpPtr (256-bit round).
+            // or scale > 38 falls back to TinylambNumericOpRegsArith
+            // (256-bit round, register-ABI inputs with zero stack allocas).
             Val* sum_sc = u.Add(lsc, rsc);
             Val* sc_ok = u.Ule(sum_sc, u.I64(Numeric128::kMaxScale));
             auto* smul = u.b.CreateCall(
@@ -10089,11 +10134,8 @@ void CodegenBuilder::EmitStage(
           CBr(u, fast_ok, join_bb, fb_bb, u.LikelyWeights());
 
           SetIP(u, fb_bb);
-          Val* fb_lslot = get_cold_lhs();
-          Val* fb_rslot = get_cold_rhs();
-          materialize_dec(*ldec, fb_lslot);
-          materialize_dec(*rdec, fb_rslot);
-          Val* fb_oslot = is_num_arith ? get_cold_out() : null_ptr;
+          const auto [l_hi, l_lo, l_sc6] = unpack_dec_args(*ldec);
+          const auto [r_hi, r_lo, r_sc6] = unpack_dec_args(*rdec);
           const BO fb_op = (is_num_cmp && LambScalar::IsDistinct(inst.op))
                                ? BO::kEquals
                                : inst.op;
@@ -10108,28 +10150,43 @@ void CodegenBuilder::EmitStage(
           // fb_bb is reached only when `active` holds (both operands non-NULL).
           const uint64_t base_meta =
               uint64_t{tags & 0xffffu} | (uint64_t{signature} << 32);
-          auto* callee = u.DeclareHelper("TinylambNumericOpPtr", word_res_ty,
-                                         {u.i64, u.ptr, u.ptr, u.ptr, u.ptr},
-                                         numeric_ptr_mem, {1, 2}, {1, 2, 3, 4},
-                                         false, true);
-          auto* call = u.b.CreateCall(callee, {u.I64(base_meta), fb_lslot,
-                                               fb_rslot, arena_val, fb_oslot});
-          Val* fb_bits = u.b.CreateExtractValue(call, 0);
-          Val* fb_code = u.b.CreateExtractValue(call, 1);
+          Val* reg_meta = u.Or(u.I64(base_meta), u.Or(u.Shl(l_sc6, u.I64(16)),
+                                                      u.Shl(r_sc6, u.I64(26))));
+          Val* fb_bits = u.I64(0);
+          Val* fb_code = u.I64(0);
           Val* fb_v128 = zero128;
           Val* fb_sc = u.I64(0);
           if (is_num_arith) {
+            auto* callee =
+                u.DeclareHelper("TinylambNumericOpRegsArith", ptr_res_ty,
+                                {u.i64, u.i64, u.i64, u.i64, u.i64, u.ptr},
+                                arena_alloc_mem, {}, {5}, false, true);
+            auto* call = u.b.CreateCall(
+                callee, {reg_meta, l_hi, l_lo, r_hi, r_lo, arena_val});
+            TagAlias(call, nullptr, all_out_md);
+            Val* fb_ptr = u.b.CreateExtractValue(call, 0);
+            fb_code = u.b.CreateExtractValue(call, 1);
             BB* fb_call_bb = u.b.GetInsertBlock();
             BB* fb_ok_bb = u.BB(fn, "num.fb.ok");
             BB* fb_done_bb = u.BB(fn, "num.fb.d");
-            CBr(u, u.Eq(fb_code, u.I64(0)), fb_ok_bb, fb_done_bb,
-                u.LikelyWeights());
+            CBr(u, u.And(u.Eq(fb_code, u.I64(0)), u.b.CreateIsNotNull(fb_ptr)),
+                fb_ok_bb, fb_done_bb, u.LikelyWeights());
             SetIP(u, fb_ok_bb);
-            const auto [rv128, rsc64] = load_num128(fb_oslot);
+            const auto [rv128, rsc64] = load_num128(fb_ptr);
             Br(u, fb_done_bb);
             SetIP(u, fb_done_bb);
             fb_v128 = u.Phi2(u.i128, rv128, fb_ok_bb, zero128, fb_call_bb);
             fb_sc = u.Phi2(u.i64, rsc64, fb_ok_bb, u.I64(0), fb_call_bb);
+          } else {
+            auto* callee =
+                u.DeclareHelper("TinylambNumericOpRegs", word_res_ty,
+                                {u.i64, u.i64, u.i64, u.i64, u.i64, u.ptr},
+                                numeric_ptr_mem, {}, {5}, false, true);
+            auto* call = u.b.CreateCall(
+                callee, {reg_meta, l_hi, l_lo, r_hi, r_lo, arena_val});
+            TagAlias(call, nullptr, all_out_md);
+            fb_bits = u.b.CreateExtractValue(call, 0);
+            fb_code = u.b.CreateExtractValue(call, 1);
           }
           BB* fb_end = u.b.GetInsertBlock();
           Br(u, join_bb);
@@ -10144,6 +10201,10 @@ void CodegenBuilder::EmitStage(
           b_phi->addIncoming(fb_bits, fb_end);
           c_phi->addIncoming(fb_code, fb_end);
           if (is_num_arith) {
+            auto* dirty_phi = u.b.CreatePHI(u.i1, 3, "num.dirty");
+            dirty_phi->addIncoming(BFalse(u), skip_bb);
+            dirty_phi->addIncoming(BFalse(u), fast_end);
+            dirty_phi->addIncoming(BTrue(u), fb_end);
             auto* v_phi = u.b.CreatePHI(u.i128, 3, "num.v");
             auto* s_phi = u.b.CreatePHI(u.i64, 3, "num.sc");
             v_phi->addIncoming(zero128, skip_bb);
@@ -10152,6 +10213,7 @@ void CodegenBuilder::EmitStage(
             s_phi->addIncoming(fast_sc, fast_end);
             v_phi->addIncoming(fb_v128, fb_end);
             s_phi->addIncoming(fb_sc, fb_end);
+            mark_arena_dirty(dirty_phi);
             dec = DecReg{v_phi, s_phi, std::nullopt, nullptr, false};
           }
 
@@ -10186,6 +10248,59 @@ void CodegenBuilder::EmitStage(
         auto* res = u.IfElse(
             active, "numeric_op",
             [&]() -> Val* {
+              const bool lhs_in_arena =
+                  l_ty == ValueType::kNumeric &&
+                  (left.dec.in_arena || left.dec.i128_val == nullptr);
+              const bool rhs_in_arena =
+                  two_args && r_ty == ValueType::kNumeric &&
+                  (right.dec.in_arena || right.dec.i128_val == nullptr);
+              if (!lhs_in_arena && !rhs_in_arena) {
+                Val* l_hi = u.I64(0);
+                Val* l_lo = left.value.bits;
+                Val* l_sc6 = u.I64(0);
+                if (l_ty == ValueType::kNumeric) {
+                  std::tie(l_hi, l_lo, l_sc6) = unpack_dec_args(left.dec);
+                }
+                Val* r_hi = u.I64(0);
+                Val* r_lo = two_args ? right.value.bits : u.I64(0);
+                Val* r_sc6 = u.I64(0);
+                if (two_args && r_ty == ValueType::kNumeric) {
+                  std::tie(r_hi, r_lo, r_sc6) = unpack_dec_args(right.dec);
+                }
+                const uint64_t base_meta =
+                    uint64_t{tags & 0xffffu} | (uint64_t{signature} << 32);
+                Val* reg_meta = u.Or(
+                    u.I64(base_meta),
+                    u.Or(u.Shl(l_sc6, u.I64(16)),
+                         u.Or(u.Shl(r_sc6, u.I64(26)),
+                              u.Or(u.Shl(u.Z64(left.value.is_null), u.I64(24)),
+                                   u.Shl(u.Z64(right.value.is_null),
+                                         u.I64(25))))));
+                if (allocates_numeric) {
+                  auto* callee = u.DeclareHelper(
+                      "TinylambNumericOpRegsArith", ptr_res_ty,
+                      {u.i64, u.i64, u.i64, u.i64, u.i64, u.ptr},
+                      arena_alloc_mem, {}, {5}, false, true);
+                  auto* call = u.b.CreateCall(
+                      callee, {reg_meta, l_hi, l_lo, r_hi, r_lo, arena_val});
+                  TagAlias(call, nullptr, all_out_md);
+                  Val* p_bits = u.b.CreatePtrToInt(
+                      u.b.CreateExtractValue(call, 0), u.i64);
+                  Val* rc = u.b.CreateExtractValue(call, 1);
+                  return u.b.CreateInsertValue(
+                      u.b.CreateInsertValue(llvm::PoisonValue::get(word_res_ty),
+                                            p_bits, 0),
+                      rc, 1);
+                }
+                auto* callee =
+                    u.DeclareHelper("TinylambNumericOpRegs", word_res_ty,
+                                    {u.i64, u.i64, u.i64, u.i64, u.i64, u.ptr},
+                                    numeric_ptr_mem, {}, {5}, false, true);
+                auto* call = u.b.CreateCall(
+                    callee, {reg_meta, l_hi, l_lo, r_hi, r_lo, arena_val});
+                TagAlias(call, nullptr, all_out_md);
+                return call;
+              }
               Val* lhs_word = left.value.bits;
               if (l_ty == ValueType::kNumeric && !left.dec.in_arena &&
                   left.dec.i128_val != nullptr) {
@@ -19434,7 +19549,8 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambPrepareDec64Cmp", &TinylambPrepareDec64Cmp);
   add("TinylambPrepareDec64CmpParts", &TinylambPrepareDec64CmpParts);
   add("TinylambNumericOp", &TinylambNumericOp);
-  add("TinylambNumericOpPtr", &TinylambNumericOpPtr);
+  add("TinylambNumericOpRegs", &TinylambNumericOpRegs);
+  add("TinylambNumericOpRegsArith", &TinylambNumericOpRegsArith);
   add("TinylambFixedBuiltin", &TinylambFixedBuiltin);
   add("TinylambExactAddBits", &TinylambExactAddBits);
   add("TinylambExactAddWindow3", &TinylambExactAddWindow3);
