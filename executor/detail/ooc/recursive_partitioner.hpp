@@ -112,6 +112,12 @@ class RecursivePartitioner {
   void Reset() noexcept;
 
   [[nodiscard]] bool Spilled() const noexcept { return spilled_; }
+  [[nodiscard]] bool IsRowMode() const noexcept {
+    return input_mode_ == InputMode::kRow;
+  }
+  [[nodiscard]] bool IsTileMode() const noexcept {
+    return input_mode_ == InputMode::kTile;
+  }
   [[nodiscard]] uint32_t MaxObservedDepth() const noexcept {
     return max_observed_depth_;
   }
