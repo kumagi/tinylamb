@@ -22,6 +22,7 @@
 #include "plan/free_join_plan.hpp"
 #include "plan/full_scan_plan.hpp"
 #include "plan/ir/column_id.hpp"
+#include "plan/join_ce.hpp"
 #include "plan/join_order/dphyp.hpp"
 #include "plan/normalize/pass_manager.hpp"
 #include "plan/normalize/rbo_passes.hpp"
@@ -9440,6 +9441,183 @@ TEST(CascadesTest,
     EXPECT_GT(ga_ordered_opt_calls, 0U);
     EXPECT_EQ(gb_ordered_opt_calls, 0U);
   }
+}
+
+TEST(CascadesTest,
+     BranchAndBoundPrunesAcyclicJoinWhenLpSnapshotCannotCoverDerivedLeaf) {
+  const std::string db_name = "bnb_cyclic_fallback_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  {
+    TransactionContext wtx = db->BeginContext();
+    const Schema sb("b", {Column("k", ValueType::kInt64,
+                                 Constraint(Constraint::kPrimaryKey))});
+    const Schema sc("c", {Column("k", ValueType::kInt64,
+                                 Constraint(Constraint::kPrimaryKey))});
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db->CreateTable(wtx, sb));
+    ASSIGN_OR_ASSERT_FAIL(Table, tc, db->CreateTable(wtx, sc));
+    for (int64_t i = 0; i < 32; ++i) {
+      ASSERT_SUCCESS(tb.Insert(wtx.txn_, Row({Value(i)})).GetStatus());
+      ASSERT_SUCCESS(tc.Insert(wtx.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(wtx.PreCommit());
+  }
+  {
+    TransactionContext stx = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(stx, "b"));
+    ASSERT_SUCCESS(db->RefreshStatistics(stx, "c"));
+    ASSERT_SUCCESS(stx.PreCommit());
+  }
+
+  TransactionContext ctx_tx = db->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ctx_tx.GetTable("b"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, ctx_tx.GetTable("c"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_b,
+                        ctx_tx.GetStats("b"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, st_c,
+                        ctx_tx.GetStats("c"));
+
+  auto make_stub = [](const std::string& name) -> Plan {
+    return std::make_shared<ValuesPlan>(
+        Schema(name, {Column("k", ValueType::kInt64)}), std::vector<Row>{});
+  };
+  const Expression eq_ab = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("a", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("b", "k")));
+  const Expression eq_bc = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("b", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("c", "k")));
+  const Expression eq_ca = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("c", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("a", "k")));
+
+  auto run_case =
+      [&](bool cyclic) -> std::pair<std::optional<BestPlan>, size_t> {
+    std::vector<ConjunctInfo> conjs = {
+        ConjunctInfo{.conjunct = eq_ab, .relations = {"a", "b"}},
+        ConjunctInfo{.conjunct = eq_bc, .relations = {"b", "c"}},
+    };
+    if (cyclic) {
+      conjs.push_back(ConjunctInfo{.conjunct = eq_ca, .relations = {"a", "c"}});
+    }
+
+    Memo memo;
+    const GroupId root = memo.Build({"a", "b", "c"}, conjs);
+    const GroupId ga = memo.EnsureGroup({"a"});
+    const GroupId gb = memo.EnsureGroup({"b"});
+    const GroupId gc = memo.EnsureGroup({"c"});
+    const GroupId gab = memo.EnsureGroup({"a", "b"});
+    EXPECT_TRUE(memo.AddExpression(
+        gab, LogicalExpression{.operation = LogicalOperator::kJoin,
+                               .children = {ga, gb}}));
+    // Place a cheap baseline alternative before the binary join whose child
+    // costs 250 > 100.
+    EXPECT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kDerivedPlan,
+                                .derived_plan = make_stub("baseline")}));
+    EXPECT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kJoin,
+                                .children = {gab, gc}}));
+
+    RuleContext rc;
+    rc.transaction = &ctx_tx;
+    rc.tables = {{"b", tb}, {"c", tc}};
+    rc.statistics = {{"b", st_b}, {"c", st_c}};
+    rc.ce_cache = MakeJoinCeCache();
+    // Prime lp_snap on {b, c} only (omitting derived leaf "a") so
+    // EvalCachedLpSnapshotMayBeCyclic returns true conservatively for {a,b,c}.
+    EXPECT_TRUE(
+        PrimeJoinCeCache(*rc.ce_cache, memo, {"b", "c"}, {eq_bc}, rc, true));
+    EXPECT_NE(rc.ce_cache->lp_snap, nullptr);
+    EXPECT_TRUE(
+        EvalCachedLpSnapshotMayBeCyclic(rc.ce_cache, memo.Get(root).rel_bits));
+
+    Plan pa = make_stub("a");
+    Plan pb = make_stub("b");
+    Plan pc = make_stub("c");
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "derived_plan", Pattern::Op(LogicalOperator::kDerivedPlan, {}),
+        [](GroupId, const Memo&, const Bindings&, const LogicalExpression& e,
+           const std::vector<BestPlan>&, const PhysicalProperties&,
+           const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{.plan = e.derived_plan,
+                                  .local_cost = 100.0,
+                                  .estimated_rows = 10.0,
+                                  .cost_breakdown = {.cpu = 100.0}}};
+        },
+        LogicalOperator::kDerivedPlan));
+    impl.Add(ImplementationRule(
+        "scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression& e,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          Plan p = e.table == "a" ? pa : (e.table == "b" ? pb : pc);
+          return {PlanAlternative{.plan = p,
+                                  .local_cost = 10.0,
+                                  .estimated_rows = 10.0,
+                                  .cost_breakdown = {.seq_io = 10.0}}};
+        },
+        LogicalOperator::kScan));
+    impl.Add(ImplementationRule(
+        "hash_join",
+        Pattern::Op(LogicalOperator::kJoin, {Pattern::Any(), Pattern::Any()}),
+        [&](GroupId g, const Memo& m, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          const double lc = m.Get(g).relations.size() == 2 ? 230.0 : 50.0;
+          return {PlanAlternative{.plan = make_stub("bin_join"),
+                                  .local_cost = lc,
+                                  .estimated_rows = 500.0,
+                                  .cost_breakdown = {.cpu = lc}}};
+        },
+        LogicalOperator::kJoin));
+    impl.Add(ImplementationRule(
+        "free_join",
+        Pattern::Op(LogicalOperator::kJoin, {Pattern::Any(), Pattern::Any()}),
+        [&](GroupId g, const Memo& m, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          if (!cyclic || m.Get(g).relations.size() != 3) {
+            return {};
+          }
+          std::vector<FreeJoinAtom> atoms;
+          atoms.push_back(FreeJoinAtom{.input = pa});
+          atoms.push_back(FreeJoinAtom{.input = pb});
+          atoms.push_back(FreeJoinAtom{.input = pc});
+          Schema out_sc("fj", {Column("k", ValueType::kInt64)});
+          Plan fj = std::make_shared<FreeJoinPlan>(
+              std::move(atoms), std::vector<FreeJoinLevel>{},
+              std::vector<FreeJoinOutputRef>{}, 1, Expression{}, out_sc,
+              pa->GetStats());
+          return {PlanAlternative{.plan = std::move(fj),
+                                  .local_cost = 15.0,
+                                  .estimated_rows = 10.0,
+                                  .child_cost_override = 30.0,
+                                  .cost_breakdown = {.cpu = 15.0}}};
+        },
+        LogicalOperator::kJoin));
+
+    const RuleSet empty_rules;
+    SearchEngine eng(std::move(memo), empty_rules);
+    eng.SetBranchAndBoundForTest(true);
+    rc.implementation_rules = &impl;
+    const auto best = eng.Optimize(root, PhysicalProperties{}, impl, rc);
+    return {best, eng.PrunedBranchesForTest()};
+  };
+
+  const auto [acyclic_best, acyclic_pruned] = run_case(false);
+  const auto [cyclic_best, cyclic_pruned] = run_case(true);
+
+  ASSERT_TRUE(acyclic_best.has_value());
+  EXPECT_DOUBLE_EQ(acyclic_best->cost, 100.0);
+  EXPECT_GT(acyclic_pruned, 0U);
+
+  ASSERT_TRUE(cyclic_best.has_value());
+  EXPECT_EQ(cyclic_best->plan->NodeKind(), PlanKind::kFreeJoin);
+  EXPECT_DOUBLE_EQ(cyclic_best->cost, 45.0);
+  EXPECT_EQ(cyclic_pruned, 0U);
+  ASSERT_SUCCESS(ctx_tx.Abort());
 }
 
 }  // namespace tinylamb::cascades

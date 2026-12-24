@@ -2739,6 +2739,10 @@ bool SnapshotSubsetMayBeCyclic(const LpBoundSnapshot& snap,
 
 bool EvalCachedLpSnapshotMayBeCyclic(const std::shared_ptr<JoinCeCache>& cache,
                                      const plan_ir::RelBitSet& subset_bits) {
+  const size_t want_cnt = subset_bits.PopCount();
+  if (want_cnt < 3) {
+    return false;
+  }
   if (cache == nullptr) {
     return true;
   }
@@ -2759,10 +2763,7 @@ bool EvalCachedLpSnapshotMayBeCyclic(const std::shared_ptr<JoinCeCache>& cache,
         ++lcnt;
       }
     }
-    if (lcnt < 3) {
-      return false;
-    }
-    if (lcnt != subset_bits.PopCount()) {
+    if (lcnt != want_cnt) {
       return true;
     }
     if (const auto it = cache->lp_cyclic_cache.find(lmask);

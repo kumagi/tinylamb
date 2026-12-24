@@ -4084,7 +4084,8 @@ struct DphypCeContext {
 join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
     const cascades::Memo& memo, const Strs& from_rels,
     const std::vector<cascades::ConjunctInfo>& conjs,
-    const cascades::RuleContext& rctx, bool has_samples) {
+    const cascades::RuleContext& rctx, bool has_samples,
+    bool allow_shared_ce_cache = true, bool shared_ce_preprimed = false) {
   auto ctx = std::make_shared<DphypCeContext>();
   ctx->cardinality_oracle = rctx.cardinality_oracle;
   ctx->ce_feedback = rctx.ce_feedback;
@@ -4094,17 +4095,24 @@ join_order::JoinCardinalityFn BuildDphypCardinalityCallback(
                        !static_cast<bool>(ctx->cardinality_oracle);
   if (!has_samples && !static_cast<bool>(ctx->cardinality_oracle) &&
       from_rels.size() >= 2 && from_rels.size() <= stats::kMaxLpQueryRels) {
-    Exprs lp_exprs;
-    lp_exprs.reserve(conjs.size());
-    for (const auto& ci : conjs) {
-      if (ci.conjunct) {
-        lp_exprs.push_back(ci.conjunct);
+    if (shared_ce_preprimed && allow_shared_ce_cache &&
+        rctx.ce_cache != nullptr) {
+      ctx->ce_cache = rctx.ce_cache;
+    } else {
+      Exprs lp_exprs;
+      lp_exprs.reserve(conjs.size());
+      for (const auto& ci : conjs) {
+        if (ci.conjunct) {
+          lp_exprs.push_back(ci.conjunct);
+        }
       }
-    }
-    auto cache = rctx.ce_cache != nullptr ? rctx.ce_cache : MakeJoinCeCache();
-    if (PrimeJoinCeCache(*cache, memo, from_rels, lp_exprs, rctx,
-                         ctx->want_lp)) {
-      ctx->ce_cache = std::move(cache);
+      auto cache = (allow_shared_ce_cache && rctx.ce_cache != nullptr)
+                       ? rctx.ce_cache
+                       : MakeJoinCeCache();
+      if (PrimeJoinCeCache(*cache, memo, from_rels, lp_exprs, rctx,
+                           ctx->want_lp)) {
+        ctx->ce_cache = std::move(cache);
+      }
     }
   }
 
@@ -7148,43 +7156,6 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
     CollectLogicalTreePureInnerBlocks(
         *query.tree.root, memo, rctx.tables, base_rel_set, sampled_rels,
         query.tree.allow_strengthen_base_scans, &pure_inner_blocks);
-    struct ScopedBlockCb {
-      plan_ir::RelBitSet bits;
-      join_order::JoinCardinalityFn fn;
-    };
-    auto scoped_cbs = std::make_shared<std::vector<ScopedBlockCb>>();
-    scoped_cbs->reserve(pure_inner_blocks.size());
-    for (const LogicalPureInnerBlock& blk : pure_inner_blocks) {
-      if (auto cb = BuildDphypCardinalityCallback(memo, blk.rels, blk.conjs,
-                                                  rctx, has_samples)) {
-        scoped_cbs->push_back(ScopedBlockCb{
-            .bits = memo.RelBits(blk.rels),
-            .fn = std::move(cb),
-        });
-      }
-    }
-    if (!scoped_cbs->empty()) {
-      memo.SetJoinCardinalityCallback(
-          [scoped_cbs = std::move(scoped_cbs)](
-              const join_order::JoinCardinalityInput& in) -> double {
-            const plan_ir::RelBitSet all = in.lhs_rels.Union(in.rhs_rels);
-            if (in.kind == JoinKind::kInner) {
-              for (const ScopedBlockCb& blk : *scoped_cbs) {
-                if (all.IsSubsetOf(blk.bits)) {
-                  return blk.fn(in);
-                }
-              }
-            }
-            const double sel = join_order::detail::SanitizeSelectivity(
-                in.combined_selectivity);
-            const double log_l = join_order::detail::SafeLog(in.lhs_rows);
-            const double log_r = join_order::detail::SafeLog(in.rhs_rows);
-            return std::max(1.0,
-                            join_order::detail::SafeExp(
-                                join_order::detail::EstimateJoinLogRows(
-                                    log_l, log_r, std::log(sel), in.kind)));
-          });
-    }
   }
 
   cascades::PhysicalProperties req = std::move(query.root_required);
@@ -7260,6 +7231,87 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
 
   ASSIGN_OR_RETURN(GroupId, root,
                    normalize::ImportLogicalTreeIntoMemo(query.tree, memo));
+
+  // Prime the shared JoinCeCache and wire scoped DPhyp cardinality callbacks
+  // AFTER ImportLogicalTreeIntoMemo so every base relation group and its
+  // scan_filter already exist in `memo`.
+  if (!pure_inner_blocks.empty()) {
+    bool use_shared_ce_cache = true;
+    bool shared_ce_preprimed = false;
+    if (pure_inner_blocks.size() >= 2 && !has_samples &&
+        !static_cast<bool>(rctx.cardinality_oracle) &&
+        rctx.ce_cache != nullptr) {
+      Strs union_rels;
+      StrSet union_seen;
+      Exprs union_conjs;
+      bool disjoint_blocks = true;
+      for (const LogicalPureInnerBlock& blk : pure_inner_blocks) {
+        for (const Str& r : blk.rels) {
+          if (!union_seen.insert(r).second) {
+            disjoint_blocks = false;
+            break;
+          }
+          union_rels.push_back(r);
+        }
+        if (!disjoint_blocks) {
+          break;
+        }
+        for (const auto& ci : blk.conjs) {
+          if (ci.conjunct) {
+            union_conjs.push_back(ci.conjunct);
+          }
+        }
+      }
+      if (disjoint_blocks && union_rels.size() >= 2 &&
+          union_rels.size() <= stats::kMaxLpQueryRels) {
+        const bool want_lp = !platform::EnvTruthy("TINYLAMB_DISABLE_LPBOUND");
+        shared_ce_preprimed = PrimeJoinCeCache(*rctx.ce_cache, memo, union_rels,
+                                               union_conjs, rctx, want_lp);
+        use_shared_ce_cache = shared_ce_preprimed;
+      } else {
+        use_shared_ce_cache = false;
+      }
+    }
+    struct ScopedBlockCb {
+      plan_ir::RelBitSet bits;
+      join_order::JoinCardinalityFn fn;
+    };
+    auto scoped_cbs = std::make_shared<std::vector<ScopedBlockCb>>();
+    scoped_cbs->reserve(pure_inner_blocks.size());
+    for (const LogicalPureInnerBlock& blk : pure_inner_blocks) {
+      if (auto cb = BuildDphypCardinalityCallback(
+              memo, blk.rels, blk.conjs, rctx, has_samples, use_shared_ce_cache,
+              shared_ce_preprimed)) {
+        scoped_cbs->push_back(ScopedBlockCb{
+            .bits = memo.RelBits(blk.rels),
+            .fn = std::move(cb),
+        });
+      }
+    }
+    if (!scoped_cbs->empty()) {
+      memo.SetJoinCardinalityCallback(
+          [scoped_cbs = std::move(scoped_cbs)](
+              const join_order::JoinCardinalityInput& in) -> double {
+            const plan_ir::RelBitSet all = in.lhs_rels.Union(in.rhs_rels);
+            if (in.kind == JoinKind::kInner) {
+              for (const ScopedBlockCb& blk : *scoped_cbs) {
+                if (all.IsSubsetOf(blk.bits)) {
+                  return blk.fn(in);
+                }
+              }
+            }
+            const double sel = join_order::detail::SanitizeSelectivity(
+                in.combined_selectivity);
+            const double log_l = join_order::detail::SafeLog(in.lhs_rows);
+            const double log_r = join_order::detail::SafeLog(in.rhs_rows);
+            return std::max(1.0,
+                            join_order::detail::SafeExp(
+                                join_order::detail::EstimateJoinLogRows(
+                                    log_l, log_r, std::log(sel), in.kind)));
+          });
+    }
+  }
+
   if (!opts.matview_candidates.empty() && !req.require_row_position) {
     (void)InjectMatViewAlternatives(memo, root, opts.matview_candidates, rctx);
   }

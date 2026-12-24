@@ -10109,4 +10109,73 @@ TEST_F(OptimizerTest,
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 
+TEST_F(OptimizerTest,
+       OptimizeLogicalPrimesJoinCeCacheAcrossDisjointUnionAllInnerBlocks) {
+  {
+    TransactionContext setup = rs_->BeginContext();
+    auto make_t = [&](const std::string& name, int64_t rows) {
+      const Schema sc(name, {Column("k", ValueType::kInt64,
+                                    Constraint(Constraint::kPrimaryKey)),
+                             Column("v", ValueType::kInt64)});
+      ASSIGN_OR_ASSERT_FAIL(Table, t, rs_->CreateTable(setup, sc));
+      for (int64_t i = 0; i < rows; ++i) {
+        ASSERT_SUCCESS(
+            t.Insert(setup.txn_, Row({Value(i), Value(i * 10)})).GetStatus());
+      }
+    };
+    make_t("uce_a1", 20);
+    make_t("uce_b1", 20);
+    make_t("uce_a2", 20);
+    make_t("uce_b2", 20);
+    ASSERT_SUCCESS(setup.txn_.PreCommit());
+  }
+  {
+    TransactionContext st_ctx = rs_->BeginContext();
+    for (const char* name : {"uce_a1", "uce_b1", "uce_a2", "uce_b2"}) {
+      ASSERT_SUCCESS(rs_->RefreshStatistics(st_ctx, name));
+    }
+    ASSERT_SUCCESS(st_ctx.PreCommit());
+  }
+
+  auto make_branch = [](const std::string& a, const std::string& b) {
+    std::vector<std::unique_ptr<normalize::LogicalNode>> jkids;
+    jkids.push_back(MakeScanNode(a));
+    jkids.push_back(MakeScanNode(b));
+    auto join = normalize::MakeLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kJoin,
+            .predicate = BinaryExpressionExp(ColumnValueExp(a + ".k"),
+                                             BinaryOperation::kEquals,
+                                             ColumnValueExp(b + ".k"))},
+        std::move(jkids), {a, b});
+    return normalize::MakeUnaryLogicalNode(
+        cascades::LogicalExpression{
+            .operation = cascades::LogicalOperator::kProjection,
+            .target_list = {NamedExpression("k", ColumnValueExp(a + ".k")),
+                            NamedExpression("v", ColumnValueExp(b + ".v"))}},
+        std::move(join));
+  };
+  std::vector<std::unique_ptr<normalize::LogicalNode>> ukids;
+  ukids.push_back(make_branch("a1", "b1"));
+  ukids.push_back(make_branch("a2", "b2"));
+  auto union_root = normalize::MakeLogicalNode(
+      cascades::LogicalExpression{.operation =
+                                      cascades::LogicalOperator::kUnionAll},
+      std::move(ukids), {"a1", "a2", "b1", "b2"});
+
+  TransactionContext ctx = rs_->BeginContext();
+  LogicalQuery lq;
+  lq.tree.root = std::move(union_root);
+  lq.base_tables = {
+      {"a1", "uce_a1"}, {"b1", "uce_b1"}, {"a2", "uce_a2"}, {"b2", "uce_b2"}};
+
+  ASSIGN_OR_ASSERT_FAIL(LogicalOptimizeResult, res,
+                        Optimizer::OptimizeLogical(std::move(lq), ctx));
+  const auto rows = DrainLogicalPlan(res.plan, ctx);
+
+  ASSERT_EQ(rows.size(), 40U);
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+
 }  // namespace tinylamb

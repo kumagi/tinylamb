@@ -5430,6 +5430,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
   // alternatives can aggregate actual atom breakdowns instead of discarded
   // binary child join breakdowns.
   FlatHashMap<const PlanBase*, cost_model::PlanCost> plan_breakdowns;
+  FlatHashMap<GroupId, bool> group_may_be_cyclic_cache;
+  size_t cyclic_cache_rev = memo_.Revision();
 
   if (optimizing_mode) {
     frames.push_back(OptFrame{.g = root_g,
@@ -6320,73 +6322,94 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
              (!f.props.require_row_position &&
               is_single_indexed_group(e.children[1])));
         const auto memo_group_may_be_cyclic = [&]() -> bool {
-          if (ctx.ce_cache != nullptr && ctx.ce_cache->lp_snap != nullptr) {
-            return EvalCachedLpSnapshotMayBeCyclic(ctx.ce_cache, mg.rel_bits);
+          if (cyclic_cache_rev != memo_.Revision()) {
+            group_may_be_cyclic_cache.clear();
+            cyclic_cache_rev = memo_.Revision();
           }
-          if (!mg.tag.empty() || mg.relations.size() < 3) {
-            return true;
+          if (const auto cit = group_may_be_cyclic_cache.find(f.g);
+              cit != group_may_be_cyclic_cache.end()) {
+            return cit->second;
           }
-          const std::vector<Expr> conjs = memo_.ConjunctsWithin(mg.rel_bits);
-          if (conjs.empty()) {
-            return true;
-          }
-          const size_t nr = mg.relations.size();
-          std::vector<size_t> parent(nr);
-          for (size_t i = 0; i < nr; ++i) {
-            parent[i] = i;
-          }
-          const auto dsu_find = [&](size_t x) {
-            while (parent[x] != x) {
-              parent[x] = parent[parent[x]];
-              x = parent[x];
+          auto compute_cyclic = [&]() -> bool {
+            if (mg.relations.size() < 3) {
+              return false;
             }
-            return x;
-          };
-          std::unordered_set<uint64_t> seen_pairs;
-          for (const Expr& c : conjs) {
-            if (!c) {
-              continue;
+            if (ctx.ce_cache != nullptr && ctx.ce_cache->lp_snap != nullptr &&
+                !EvalCachedLpSnapshotMayBeCyclic(ctx.ce_cache, mg.rel_bits)) {
+              return false;
             }
-            size_t hits = 0;
-            size_t u = 0;
-            size_t v = 0;
-            for (const Col& col : c->TouchedColumns()) {
-              if (col.schema.empty()) {
-                return true;
-              }
-              const auto it = rg::find(mg.relations, col.schema);
-              if (it == mg.relations.end()) {
-                return true;
-              }
-              const size_t idx = static_cast<size_t>(it - mg.relations.begin());
-              if (hits == 0) {
-                u = idx;
-                hits = 1;
-              } else if (hits == 1 && idx != u) {
-                v = idx;
-                hits = 2;
-              } else if (idx != u && idx != v) {
-                return true;
-              }
-            }
-            if (hits < 2) {
-              continue;
-            }
-            if (u > v) {
-              std::swap(u, v);
-            }
-            const uint64_t pk = (static_cast<uint64_t>(u) << 32U) | v;
-            if (!seen_pairs.insert(pk).second) {
-              continue;
-            }
-            const size_t ru = dsu_find(u);
-            const size_t rv = dsu_find(v);
-            if (ru == rv) {
+            const bool canonical_inner_group =
+                mg.tag.empty() || (mg.preserves_base_cardinality &&
+                                   mg.tag.starts_with("join-project-join:"));
+            if (!canonical_inner_group) {
               return true;
             }
-            parent[rv] = ru;
-          }
-          return false;
+            const std::vector<Expr> conjs = memo_.ConjunctsWithin(mg.rel_bits);
+            if (conjs.empty()) {
+              return true;
+            }
+            const size_t nr = mg.relations.size();
+            std::vector<size_t> parent(nr);
+            for (size_t i = 0; i < nr; ++i) {
+              parent[i] = i;
+            }
+            const auto dsu_find = [&](size_t x) {
+              while (parent[x] != x) {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+              }
+              return x;
+            };
+            std::unordered_set<uint64_t> seen_pairs;
+            for (const Expr& c : conjs) {
+              if (!c) {
+                continue;
+              }
+              size_t hits = 0;
+              size_t u = 0;
+              size_t v = 0;
+              for (const Col& col : c->TouchedColumns()) {
+                if (col.schema.empty()) {
+                  return true;
+                }
+                const auto it = rg::find(mg.relations, col.schema);
+                if (it == mg.relations.end()) {
+                  return true;
+                }
+                const size_t idx =
+                    static_cast<size_t>(it - mg.relations.begin());
+                if (hits == 0) {
+                  u = idx;
+                  hits = 1;
+                } else if (hits == 1 && idx != u) {
+                  v = idx;
+                  hits = 2;
+                } else if (idx != u && idx != v) {
+                  return true;
+                }
+              }
+              if (hits < 2) {
+                continue;
+              }
+              if (u > v) {
+                std::swap(u, v);
+              }
+              const uint64_t pk = (static_cast<uint64_t>(u) << 32U) | v;
+              if (!seen_pairs.insert(pk).second) {
+                continue;
+              }
+              const size_t ru = dsu_find(u);
+              const size_t rv = dsu_find(v);
+              if (ru == rv) {
+                return true;
+              }
+              parent[rv] = ru;
+            }
+            return false;
+          };
+          const bool res = compute_cyclic();
+          group_may_be_cyclic_cache.emplace(f.g, res);
+          return res;
         };
         const bool free_join_may_override =
             e.operation == LO::kJoin && e.join_type == 0 &&
