@@ -476,3 +476,87 @@ SELECT COUNT(*)
 FROM t
 WHERE s IN ('PROMO_A', 'STD_C', 'OTHER_E')
   AND b IN (0, 7, 14, 21, 28, 35, 42, 49);
+
+-- ===========================================================================
+-- Phase 2-5 additive coverage (XC-07b: original G0/P1 queries unchanged for
+-- baseline comparability; new queries carry tag `p5`).
+-- ===========================================================================
+
+-- @query p5_freejoin_triangle_self tags=p5,join,freejoin
+SELECT COUNT(*)
+FROM dim d1
+JOIN dim d2 ON d1.region = d2.region
+JOIN dim d3 ON d2.region = d3.region AND d3.k = d1.k
+WHERE d1.region < 2 AND d1.k < 40;
+
+-- @query p5_dhj_diamond_shape tags=p5,join,dhj
+SELECT COUNT(*), COALESCE(SUM(b.a + c.a + d.r), 0)
+FROM dim a
+JOIN t b ON b.k = a.k
+JOIN t c ON c.k = a.k
+JOIN dim2 d ON d.r = b.r AND d.r = c.r
+WHERE a.region = 1 AND d.r < 5 AND b.a < 50 AND c.a < 50;
+
+-- @query p5_parachute_fk_inner tags=p5,join,parachute
+SELECT COUNT(*), SUM(f.v)
+FROM t_fk f
+JOIN dim d ON f.k = d.k
+WHERE d.region = 2;
+
+-- @query p5_numeric_collate_und_ci tags=p5,numeric,collate,agg
+SELECT LOWER(k1), COUNT(*), SUM(amt)
+FROM (SELECT COLLATE(s, 'und:ci') AS k1, amt FROM t WHERE amt >= NUMERIC '100.00')
+GROUP BY k1;
+
+-- @query p5_lateral_top1 tags=p5,subquery,lateral
+SELECT d.k, l.max_a
+FROM dim d,
+LATERAL (SELECT t.a AS max_a FROM t WHERE t.k = d.k ORDER BY t.a DESC LIMIT 1) l
+WHERE d.region = 0 AND d.k < 40;
+
+-- @query p5_cube_grouping_sets tags=p5,agg,cube
+SELECT r, g, GROUPING(r), GROUPING(g), SUM(a), COUNT(*)
+FROM t
+WHERE r < 3
+GROUP BY CUBE (r, g);
+
+-- @query p5_grouping_sets_numeric tags=p5,agg,numeric
+SELECT s, g, SUM(amt), COUNT(*)
+FROM t
+WHERE r < 4
+GROUP BY GROUPING SETS ((s), (g), ());
+
+-- @query p5_qualify_window_rank tags=p5,window,qualify
+SELECT id, r, a
+FROM t
+WHERE r < 3
+QUALIFY DENSE_RANK() OVER (PARTITION BY r ORDER BY a DESC, id) <= 2;
+
+-- @query p5_setop_intersect_all tags=p5,setop
+SELECT k FROM t WHERE a < 30
+INTERSECT ALL
+SELECT k FROM t WHERE a < 60 AND r < 10;
+
+-- @query p5_setop_except_all tags=p5,setop
+SELECT k FROM dim WHERE region < 3
+EXCEPT ALL
+SELECT k FROM t_fk WHERE v < 50;
+
+-- @query p5_with_recursive_counter tags=p5,cte,recursive
+WITH RECURSIVE cnt AS (
+  SELECT 1 AS n
+  UNION ALL
+  SELECT n + 1 FROM cnt WHERE n < 10
+)
+SELECT COUNT(*), SUM(n) FROM cnt;
+
+-- @query p5_corr_not_exists tags=p5,subquery,anti
+SELECT d.k
+FROM dim d
+WHERE d.region = 0
+  AND NOT EXISTS (SELECT 1 FROM t WHERE t.k = d.k AND t.a > 990);
+
+-- @query p5_high_card_count_distinct tags=p5,agg,distinct
+SELECT r, COUNT(DISTINCT k), COUNT(DISTINCT b), SUM(a)
+FROM t
+GROUP BY r;
