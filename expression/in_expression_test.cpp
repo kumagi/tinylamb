@@ -65,10 +65,18 @@ TEST(FastInExpressionTest, DenseSubqueryIndexFitsReclaimedGrant) {
   EXPECT_GE(grant.UsedBytes(), hash->EstimatedBytes());
   hash.reset();
   ASSERT_EQ(grant.UsedBytes(), 0U);
+  // Hold resident bytes so MB-1 Phase 0 cannot satisfy pressure by trimming
+  // idle credit alone and Phase 1 flags SpillRequested(); retain >64 KiB so
+  // ReleaseUnusedGrantForReclaim(64 KiB) below still reclaims unused slack.
+  constexpr size_t kPinnedResident = 256U << 10;
+  ASSERT_TRUE(grant.TryConsume(kPinnedResident));
   Status oom;
   ASSERT_FALSE(budget.TryReserveWithReclaim(
       MemoryPoolKind::kQuery,
       budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery), &oom));
+  ASSERT_TRUE(grant.SpillRequested());
+  grant.ReleaseConsumed(kPinnedResident);
+  ASSERT_EQ(grant.UsedBytes(), 0U);
   ASSERT_TRUE(grant.SpillRequested());
   ASSERT_FALSE(CompiledInConstantSet::CompileIntegers(sparse, &grant));
   ASSERT_EQ(grant.UsedBytes(), 0U);
