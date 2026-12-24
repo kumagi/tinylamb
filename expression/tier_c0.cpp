@@ -4301,7 +4301,10 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
         dcol.phys_rows = out_count;
         dcol.null_count = in_col.null_count;
         dcol.logical_type = root_inst.type;
-        dcol.phys_type = PhysType::FromLogical(root_inst.type);
+        dcol.phys_type = PhysType::FromLogical(
+            root_inst.type, pexec.is_identity && in_col.phys_type.is_unsigned);
+        dcol.collation =
+            pexec.is_identity ? in_col.collation : Collation::kNone;
         dcol.encoding = TileEncoding::kDict;
         dcol.is_bool = LambScalar::Predicate(root_inst);
         dcol.repr = {.alignment = kTileAlignBytes,
