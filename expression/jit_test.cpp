@@ -19258,9 +19258,11 @@ TEST(JitTest, K15SortStageFenceSelectionConstDiffMaskAndStringTiebreak) {
         .nulls_first = true,
         .nullable = true}}};
   EXPECT_FALSE(JitInt64Kernels::LookupSortStage(i_spec).has_value());
+  const uint64_t sort_c0 = jit_detail::TotalJitCompilesForTest();
   auto ik = JitInt64Kernels::CompileSortStage(i_spec);
   ASSERT_TRUE(ik);
   EXPECT_FALSE(ik->WasCacheHit());
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest(), sort_c0);
   auto ik_hit = JitInt64Kernels::LookupSortStage(i_spec);
   ASSERT_TRUE(ik_hit);
   EXPECT_TRUE(ik_hit->WasCacheHit());
@@ -19288,6 +19290,7 @@ TEST(JitTest, K15SortStageFenceSelectionConstDiffMaskAndStringTiebreak) {
                                          .count = sel.size(),
                                          .out_keys = iout.data(),
                                          .out_diff_mask = idiff.data()}));
+  EXPECT_EQ(jit_detail::TotalJitCompilesForTest() - sort_c0, 1U);
   EXPECT_EQ(iout, c0_iout);
   // Non-null values {5, 10, 20} have sign-flipped MSB 0x80, while sel[2] ==
   // kNullRowIndex zero-fills payload to 0x00, so byte 0 differs by 0x80.

@@ -3237,16 +3237,29 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
                 offsetof(SortFenceDesc, const_mask) == 40 &&
                 offsetof(SortFenceDesc, const_null_mask) == 48 &&
                 offsetof(SortFenceDesc, flags) == 56);
+  enum class SortStageVariant : uint8_t {
+    kNormCols = 0,
+    kNormRows = 1,
+    kFenceCols = 2,
+    kCmpRows = 3,
+  };
+  static constexpr size_t kSortVariantCount = 4;
   using SortNormColsFn = uint64_t (*)(uint64_t, const SortColDesc*, uint8_t*);
   using SortNormRowsFn = uint64_t (*)(uint64_t, const uint8_t* const*,
                                       uint8_t*);
   using SortFenceColsFn = uint64_t (*)(uint64_t, const SortFenceDesc*,
                                        uint32_t*, uint8_t*);
   using SortCmpRowsFn = int32_t (*)(const uint8_t*, const uint8_t*);
-  SortNormColsFn sort_norm_cols_fn{nullptr};
-  SortNormRowsFn sort_norm_rows_fn{nullptr};
-  SortFenceColsFn sort_fence_cols_fn{nullptr};
-  SortCmpRowsFn sort_cmp_rows_fn{nullptr};
+  alignas(64) array<std::atomic<void*>, kSortVariantCount> sort_fns{};
+  array<std::atomic<uint64_t>, kSortVariantCount> sort_failed_epoch{};
+  std::mutex sort_mu_;
+#ifdef TINYLAMB_HAS_LLVM
+  array<shared_ptr<const jit_detail::CompiledModuleHandle>, kSortVariantCount>
+      sort_jits{};
+  void* EnsureSortVariant(SortStageVariant v) noexcept;
+#endif
+  string sort_cache_key;
+  uint16_t sort_prefer_w{0};
   SortKeyLayout sort_layout{};
   array<JitSortKeySpec, kMaxSortStageKeys> sort_specs{};
   bool filtered{};
@@ -3421,7 +3434,7 @@ class CodegenBuilder {
                            LFn* precreated_outer = nullptr,
                            LFn* shared_gen_fn = nullptr);
   bool EmitSortStage(span<const JitSortKeySpec> keys,
-                     const SortKeyLayout& layout);
+                     const SortKeyLayout& layout, int only_variant = -1);
   void EmitStage(span<const LambScalar* const> programs,
                  const LambScalar* filter, span<const JitPackedLayout> layouts,
                  span<const uint8_t> input_columns,
@@ -20051,15 +20064,17 @@ pair<Val*, Val*> EmitResolveColCellIr(
 }  // namespace
 
 bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
-                                   const SortKeyLayout& layout) {
+                                   const SortKeyLayout& layout,
+                                   int only_variant) {
   if (!layout.Valid() || keys.size() != layout.key_count) {
     return false;
   }
+  const bool need_key_loop = keys.size() > 3U && only_variant != 3;
   const bool use_key_loop = keys.size() > 3U;
   llvm::GlobalVariable* key_table =
-      use_key_loop ? EmitSortKeyTable(u, keys, layout) : nullptr;
-  auto* entry_ty = use_key_loop ? SortKeyEntryType(*u.ctx) : nullptr;
-  LFn* enc_helper = use_key_loop ? EmitSortEncKeyHelper(u) : nullptr;
+      need_key_loop ? EmitSortKeyTable(u, keys, layout) : nullptr;
+  auto* entry_ty = need_key_loop ? SortKeyEntryType(*u.ctx) : nullptr;
+  LFn* enc_helper = need_key_loop ? EmitSortEncKeyHelper(u) : nullptr;
   auto call_enc_helper = [&](Val* dst, Val* fence, Val* cell, Val* key_off,
                              Val* payload, Val* kind, Val* flags, Val* is_null,
                              Val* row_tb, Val* state) -> SortKeyStepState {
@@ -20113,7 +20128,7 @@ bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
       llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(u.ptr));
 
   // 1. tinylamb_sort_norm_cols(count, desc, out_keys) -> uint64_t (needs_tb)
-  {
+  if (only_variant < 0 || only_variant == 0) {
     LFn* fn =
         u.CreateFn(u.i64, {u.i64, u.ptr, u.ptr}, "tinylamb_sort_norm_cols",
                    LFn::ExternalLinkage, /*noalias=*/{2},
@@ -20207,7 +20222,7 @@ bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
 
   // 2. tinylamb_sort_norm_rows(count, row_ptrs, out_keys) -> uint64_t
   //    Returns 0/1 needs_tiebreak, or UINT64_MAX on a null row pointer.
-  {
+  if (only_variant < 0 || only_variant == 1) {
     LFn* fn =
         u.CreateFn(u.i64, {u.i64, u.ptr, u.ptr}, "tinylamb_sort_norm_rows",
                    LFn::ExternalLinkage, /*noalias=*/{2},
@@ -20306,7 +20321,7 @@ bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
   // outer-loop state (count/out_rows/out_tb/selection/out_keys/i/out_n/any_tb)
   // does not collide with key-loop or per-key encoding registers and spill to
   // (%rsp).
-  {
+  if (only_variant < 0 || only_variant == 2) {
     LFn* fence_row_fn = nullptr;
     if (keys.size() >= 2U) {
       fence_row_fn = u.CreateFn(u.i64, {u.ptr, u.ptr, u.i64, u.i64},
@@ -20558,7 +20573,7 @@ bool CodegenBuilder::EmitSortStage(span<const JitSortKeySpec> keys,
   }
 
   // 4. tinylamb_sort_cmp_rows(lhs, rhs) -> int32_t (-1, 0, +1)
-  {
+  if (only_variant < 0 || only_variant == 3) {
     LFn* fn = u.CreateFn(u.i32, {u.ptr, u.ptr}, "tinylamb_sort_cmp_rows",
                          LFn::ExternalLinkage, /*noalias=*/{},
                          /*readonly=*/{0, 1}, /*writeonly=*/{},
@@ -20752,6 +20767,127 @@ optional<JitInt64Kernels> JitInt64Kernels::LookupSortStage(
   return Impl::Wrap(std::move(impl), /*cache_hit=*/true);
 }
 
+void* JitInt64Kernels::Impl::EnsureSortVariant(SortStageVariant v) noexcept {
+  const auto vidx = static_cast<size_t>(v);
+  if (vidx >= kSortVariantCount || jit_detail::IsJitProcessExiting()) {
+    return nullptr;
+  }
+  if (void* existing = sort_fns[vidx].load(std::memory_order_acquire)) {
+    return existing;
+  }
+  const auto failed_is_suppressed = [&](uint64_t failed_ep) noexcept {
+    return failed_ep == UINT64_MAX ||
+           (failed_ep != 0 && failed_ep == jit_detail::g_jit_reclaim_epoch.load(
+                                               std::memory_order_acquire));
+  };
+  if (failed_is_suppressed(
+          sort_failed_epoch[vidx].load(std::memory_order_acquire))) {
+    return nullptr;
+  }
+  const auto& mem_budget = ProcessMemoryBudget::Global();
+  const size_t col_limit = mem_budget.ColumnarPoolLimit();
+  if ((col_limit != 0 &&
+       col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
+      (mem_budget.Limit() != 0 &&
+       mem_budget.Limit() <
+           jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
+    return nullptr;
+  }
+  const auto* cancel_flag = ThreadStatementCancelFlag();
+  if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) {
+    return nullptr;
+  }
+  const int64_t deadline_ns = ThreadStatementDeadlineNs();
+  if (deadline_ns != 0 &&
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+              .count() >= deadline_ns) {
+    return nullptr;
+  }
+  std::unique_lock lk(sort_mu_);
+  if (jit_detail::IsJitProcessExiting()) return nullptr;
+  if (void* existing = sort_fns[vidx].load(std::memory_order_relaxed)) {
+    return existing;
+  }
+  const uint64_t epoch_before =
+      jit_detail::g_jit_reclaim_epoch.load(std::memory_order_acquire);
+  if (failed_is_suppressed(
+          sort_failed_epoch[vidx].load(std::memory_order_relaxed))) {
+    return nullptr;
+  }
+  const char* sym = "tinylamb_sort_norm_cols";
+  switch (v) {
+    case SortStageVariant::kNormCols:
+      sym = "tinylamb_sort_norm_cols";
+      break;
+    case SortStageVariant::kNormRows:
+      sym = "tinylamb_sort_norm_rows";
+      break;
+    case SortStageVariant::kFenceCols:
+      sym = "tinylamb_sort_fence_cols";
+      break;
+    case SortStageVariant::kCmpRows:
+      sym = "tinylamb_sort_cmp_rows";
+      break;
+  }
+  void* fn = nullptr;
+  size_t charged_bytes = 0;
+  try {
+    InitializeLlvm();
+    const auto t0 = Clock::now();
+    IrUnit u("tinylamb_sort_stage");
+    CodegenBuilder cb(u);
+    const span<const JitSortKeySpec> keys(sort_specs.data(),
+                                          sort_layout.key_count);
+    if (!cb.EmitSortStage(keys, sort_layout, static_cast<int>(v))) {
+      sort_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
+      return nullptr;
+    }
+    ApplyPreferVectorWidth(*u.mod, tier, sort_prefer_w);
+    auto handle = u.Compile("tinylamb_sort_stage", tier);
+    if (!handle) {
+      sort_failed_epoch[vidx].store(epoch_before, std::memory_order_release);
+      return nullptr;
+    }
+    switch (v) {
+      case SortStageVariant::kNormCols:
+        fn = reinterpret_cast<void*>(handle->Lookup<SortNormColsFn>(sym));
+        break;
+      case SortStageVariant::kNormRows:
+        fn = reinterpret_cast<void*>(handle->Lookup<SortNormRowsFn>(sym));
+        break;
+      case SortStageVariant::kFenceCols:
+        fn = reinterpret_cast<void*>(handle->Lookup<SortFenceColsFn>(sym));
+        break;
+      case SortStageVariant::kCmpRows:
+        fn = reinterpret_cast<void*>(handle->Lookup<SortCmpRowsFn>(sym));
+        break;
+    }
+    if (fn == nullptr) {
+      sort_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
+      return nullptr;
+    }
+    charged_bytes = handle->ChargedBytes();
+    sort_jits[vidx] = std::move(handle);
+    sort_fns[vidx].store(fn, std::memory_order_release);
+    sort_failed_epoch[vidx].store(0, std::memory_order_release);
+    compile_ms.store(compile_ms.load(std::memory_order_relaxed) + ElapsedMs(t0),
+                     std::memory_order_relaxed);
+  } catch (...) {
+    sort_failed_epoch[vidx].store(UINT64_MAX, std::memory_order_release);
+    return nullptr;
+  }
+  lk.unlock();
+  if (charged_bytes > 0 && !sort_cache_key.empty() &&
+      !jit_detail::IsJitProcessExiting()) {
+    try {
+      (void)sort_stage_cache.AddEntryBytes(sort_cache_key, this, charged_bytes);
+    } catch (...) {
+    }
+  }
+  return fn;
+}
+
 optional<JitInt64Kernels> JitInt64Kernels::CompileSortStage(
     span<const JitSortKeySpec> keys) {
   const SortKeyLayout layout = SortKeyLayout::Build(keys);
@@ -20796,46 +20932,15 @@ optional<JitInt64Kernels> JitInt64Kernels::CompileSortStage(
         if (!stage.Valid()) {
           return nullptr;
         }
-        InitializeLlvm();
-        const auto t0 = Clock::now();
-        IrUnit u("tinylamb_sort_stage");
-        CodegenBuilder cb(u);
-        if (!cb.EmitSortStage(keys, layout)) {
-          return nullptr;
-        }
-        ApplyPreferVectorWidth(*u.mod, tier, prefer_w);
-        auto jit = u.Compile("tinylamb_sort_stage", tier);
-        auto norm_cols =
-            jit ? jit->Lookup<Impl::SortNormColsFn>("tinylamb_sort_norm_cols")
-                : nullptr;
-        auto norm_rows =
-            jit ? jit->Lookup<Impl::SortNormRowsFn>("tinylamb_sort_norm_rows")
-                : nullptr;
-        auto fence_cols =
-            jit ? jit->Lookup<Impl::SortFenceColsFn>("tinylamb_sort_fence_cols")
-                : nullptr;
-        auto cmp_rows =
-            jit ? jit->Lookup<Impl::SortCmpRowsFn>("tinylamb_sort_cmp_rows")
-                : nullptr;
-        if (!norm_cols || !norm_rows || !fence_cols || !cmp_rows) {
-          return nullptr;
-        }
         auto out = std::make_shared<Impl>();
-        out->jit = std::move(jit);
-        out->sort_norm_cols_fn = norm_cols;
-        out->sort_norm_rows_fn = norm_rows;
-        out->sort_fence_cols_fn = fence_cols;
-        out->sort_cmp_rows_fn = cmp_rows;
+        out->sort_cache_key = key;
+        out->sort_prefer_w = prefer_w;
         out->sort_layout = layout;
         std::copy(keys.begin(), keys.end(), out->sort_specs.begin());
         out->tier = tier;
-        out->compile_ms = ElapsedMs(t0);
         return out;
       },
-      [](const KernelImplPtr& p) {
-        return p && p->jit ? p->jit->ChargedBytes() : 0;
-      },
-      &cache_hit);
+      [](const KernelImplPtr&) { return size_t{0}; }, &cache_hit);
   return Impl::Wrap(std::move(impl), cache_hit);
 }
 #endif
@@ -20865,8 +20970,7 @@ const SortKeyLayout& JitInt64Kernels::SortLayout() const noexcept {
 
 bool JitInt64Kernels::EncodeSortKeysColumns(
     const SortColumnArgs& args) const noexcept {
-  if (!impl_ || impl_->sort_norm_cols_fn == nullptr ||
-      !impl_->sort_layout.Valid()) {
+  if (!impl_ || !impl_->sort_layout.Valid()) {
     return false;
   }
   const SortKeyLayout& layout = impl_->sort_layout;
@@ -20886,14 +20990,22 @@ bool JitInt64Kernels::EncodeSortKeysColumns(
                              args.const_null_mask)) {
     return false;
   }
+  constexpr auto kV = Impl::SortStageVariant::kNormCols;
+  constexpr auto kIdx = static_cast<size_t>(kV);
+  void* raw_fn = impl_->sort_fns[kIdx].load(std::memory_order_acquire);
 #ifdef TINYLAMB_HAS_LLVM
-  if (impl_->jit) impl_->jit->RecordExecution(args.count);
+  if (raw_fn == nullptr) raw_fn = impl_->EnsureSortVariant(kV);
+#endif
+  if (raw_fn == nullptr) return false;
+#ifdef TINYLAMB_HAS_LLVM
+  if (impl_->sort_jits[kIdx])
+    impl_->sort_jits[kIdx]->RecordExecution(args.count);
 #endif
   const Impl::SortColDesc desc{args.col_vals,        args.col_nulls,
                                args.selection,       args.const_mask,
                                args.const_null_mask, 0};
-  const uint64_t tb =
-      CallJit(impl_->sort_norm_cols_fn, U64(args.count), &desc, args.out_keys);
+  const uint64_t tb = CallJit(reinterpret_cast<Impl::SortNormColsFn>(raw_fn),
+                              U64(args.count), &desc, args.out_keys);
   if (args.out_needs_tiebreak != nullptr) {
     *args.out_needs_tiebreak = static_cast<uint8_t>(tb != 0ULL ? 1U : 0U);
   }
@@ -20904,8 +21016,7 @@ bool JitInt64Kernels::EncodeSortKeysColumns(
 
 bool JitInt64Kernels::EncodeSortKeysRows(
     const SortRowArgs& args) const noexcept {
-  if (!impl_ || impl_->sort_norm_rows_fn == nullptr ||
-      !impl_->sort_layout.Valid()) {
+  if (!impl_ || !impl_->sort_layout.Valid()) {
     return false;
   }
   const SortKeyLayout& layout = impl_->sort_layout;
@@ -20921,11 +21032,19 @@ bool JitInt64Kernels::EncodeSortKeysRows(
   if (args.row_ptrs == nullptr || args.out_keys == nullptr) {
     return false;
   }
+  constexpr auto kV = Impl::SortStageVariant::kNormRows;
+  constexpr auto kIdx = static_cast<size_t>(kV);
+  void* raw_fn = impl_->sort_fns[kIdx].load(std::memory_order_acquire);
 #ifdef TINYLAMB_HAS_LLVM
-  if (impl_->jit) impl_->jit->RecordExecution(args.count);
+  if (raw_fn == nullptr) raw_fn = impl_->EnsureSortVariant(kV);
 #endif
-  const uint64_t tb = CallJit(impl_->sort_norm_rows_fn, U64(args.count),
-                              args.row_ptrs, args.out_keys);
+  if (raw_fn == nullptr) return false;
+#ifdef TINYLAMB_HAS_LLVM
+  if (impl_->sort_jits[kIdx])
+    impl_->sort_jits[kIdx]->RecordExecution(args.count);
+#endif
+  const uint64_t tb = CallJit(reinterpret_cast<Impl::SortNormRowsFn>(raw_fn),
+                              U64(args.count), args.row_ptrs, args.out_keys);
   if (tb == UINT64_MAX) {
     return false;
   }
@@ -20939,8 +21058,7 @@ bool JitInt64Kernels::EncodeSortKeysRows(
 
 size_t JitInt64Kernels::FilterTopNFenceColumns(
     const SortFenceArgs& args) const noexcept {
-  if (!impl_ || impl_->sort_fence_cols_fn == nullptr ||
-      !impl_->sort_layout.Valid()) {
+  if (!impl_ || !impl_->sort_layout.Valid()) {
     return SIZE_MAX;
   }
   const SortKeyLayout& layout = impl_->sort_layout;
@@ -20957,20 +21075,29 @@ size_t JitInt64Kernels::FilterTopNFenceColumns(
                              args.const_null_mask)) {
     return SIZE_MAX;
   }
+  constexpr auto kV = Impl::SortStageVariant::kFenceCols;
+  constexpr auto kIdx = static_cast<size_t>(kV);
+  void* raw_fn = impl_->sort_fns[kIdx].load(std::memory_order_acquire);
+#ifdef TINYLAMB_HAS_LLVM
+  if (raw_fn == nullptr) raw_fn = impl_->EnsureSortVariant(kV);
+#endif
+  if (raw_fn == nullptr) return SIZE_MAX;
   const bool strict_less = args.allow_equal_skip && layout.all_fixed_width;
   const bool need_rest =
       args.out_keys != nullptr || args.out_needs_tiebreak != nullptr;
   const uint64_t flags = (strict_less ? uint64_t{1} : uint64_t{0}) |
                          (need_rest ? uint64_t{2} : uint64_t{0});
 #ifdef TINYLAMB_HAS_LLVM
-  if (impl_->jit) impl_->jit->RecordExecution(args.count);
+  if (impl_->sort_jits[kIdx])
+    impl_->sort_jits[kIdx]->RecordExecution(args.count);
 #endif
   const Impl::SortFenceDesc desc{
       args.col_vals, args.col_nulls,  args.selection,       args.fence_key,
       args.out_keys, args.const_mask, args.const_null_mask, flags};
   uint8_t tb = 0;
-  const uint64_t out_n = CallJit(impl_->sort_fence_cols_fn, U64(args.count),
-                                 &desc, args.out_rows, &tb);
+  const uint64_t out_n =
+      CallJit(reinterpret_cast<Impl::SortFenceColsFn>(raw_fn), U64(args.count),
+              &desc, args.out_rows, &tb);
   if (args.out_needs_tiebreak != nullptr) {
     *args.out_needs_tiebreak = tb != 0U ? 1U : 0U;
   }
@@ -20988,16 +21115,24 @@ int32_t JitInt64Kernels::CompareSortRows(const uint8_t* lhs,
   if (rhs == nullptr) {
     return 1;
   }
-  assert(impl_ && impl_->sort_cmp_rows_fn != nullptr &&
-         impl_->sort_layout.Valid());
-  if (!impl_ || impl_->sort_cmp_rows_fn == nullptr ||
-      !impl_->sort_layout.Valid()) {
+  assert(impl_ && impl_->sort_layout.Valid());
+  if (!impl_ || !impl_->sort_layout.Valid()) {
     return 0;
   }
+  constexpr auto kV = Impl::SortStageVariant::kCmpRows;
+  constexpr auto kIdx = static_cast<size_t>(kV);
+  void* raw_fn = impl_->sort_fns[kIdx].load(std::memory_order_acquire);
 #ifdef TINYLAMB_HAS_LLVM
-  if (impl_->jit) impl_->jit->RecordExecution(1);
+  if (raw_fn == nullptr) raw_fn = impl_->EnsureSortVariant(kV);
 #endif
-  return CallJit(impl_->sort_cmp_rows_fn, lhs, rhs);
+  if (raw_fn == nullptr) {
+    return CompareSortRowsTierC0(
+        span(impl_->sort_specs.data(), impl_->sort_layout.key_count), lhs, rhs);
+  }
+#ifdef TINYLAMB_HAS_LLVM
+  if (impl_->sort_jits[kIdx]) impl_->sort_jits[kIdx]->RecordExecution(1);
+#endif
+  return CallJit(reinterpret_cast<Impl::SortCmpRowsFn>(raw_fn), lhs, rhs);
 }
 
 size_t JitDefaultThresholdRows() noexcept {
