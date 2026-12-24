@@ -6350,11 +6350,22 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     const double hj_dfac =
         hj_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(hj_dop, 0.88));
     double cost = (build_work + probe_work + emit_work) * hj_dfac;
+    const auto orientation_tie_breaker = [&](bool builds_left) {
+      if (kind != JK::kInner) {
+        return 0.0;
+      }
+      const double b_bytes =
+          (builds_left ? lr : rr) *
+          (builds_left == bl ? build_row_bytes : probe_row_bytes);
+      const double p_bytes =
+          (builds_left ? rr : lr) *
+          (builds_left == bl ? probe_row_bytes : build_row_bytes);
+      return (b_bytes > p_bytes ? (b_bytes - p_bytes) / 128.0 : 0.0) * hj_dfac;
+    };
+    const double base_tie_breaker = orientation_tie_breaker(bl);
     if (kind == JK::kInner) {
-      cost += (br * build_row_bytes > pr * probe_row_bytes
-                   ? ((br * build_row_bytes) - (pr * probe_row_bytes)) / 128.0
-                   : 0.0) +
-              ((bl && !pp->HasExplicitBuildSide()) ? 1e-6 : 0.0);
+      cost +=
+          base_tie_breaker + ((bl && !pp->HasExplicitBuildSide()) ? 1e-6 : 0.0);
     }
     c::MemoryBudget budget;
     const bool pref_h = ShouldUseHybridHashJoinForPlan(br, bsc, ctx, &budget);
@@ -6395,19 +6406,23 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       const bool r_hyb =
           bl ? ShouldUseHybridHashJoinForPlan(rr, rchild->GetSchema(), ctx)
              : pref_h;
-      const auto try_df = [&](bool build_l, const Plan& bp, const Cols& bc,
-                              double b_r, const Plan& qp, const Cols& qc,
-                              double q_r) {
+      struct DfCandidate {
+        bool build_l{false};
+        bool flipped{false};
+        double cost{0.0};
+        double flip_spill{0.0};
+        double delta{0.0};
+      };
+      const auto eval_df = [&](bool build_l, const Plan& bp, const Cols& bc,
+                               double b_r, const Plan& qp, const Cols& qc,
+                               double q_r) -> std::optional<DfCandidate> {
         double delta = 0.0;
         if (!DynamicFilterIsProfitable(bp, bc, b_r, qp, qc, q_r, ctx, &delta)) {
-          return false;
+          return std::nullopt;
         }
-        if (build_l && kind == JK::kSemi) {
-          // ForcesRightBuild runs before dynamic_filter_ in BuildLeft(), so
-          // kSemi left-build DF must also request PreferBuildLeft().
-          pp->PreferBuildLeft();
-        }
-        pp->PreferDynamicFilter(build_l);
+        DfCandidate cand;
+        cand.build_l = build_l;
+        cand.delta = delta;
         double flip_delta = 0.0;
         if (build_l != bl) {
           // Recompute build-side memory & spill penalty when DF flips build.
@@ -6418,9 +6433,10 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                                                &new_b);
           const double new_spill = EstimateHashJoinSpillCost(
               b_r, bp->GetSchema(), q_r, qp->GetSchema(), ctx, new_b);
-          flip_delta = ((b_r - br) * 0.5 * hj_dfac) + new_spill;
-          df_flip_spill = new_spill;
-          df_flipped = true;
+          flip_delta = ((b_r - br) * 0.5 * hj_dfac) + new_spill +
+                       (orientation_tie_breaker(build_l) - base_tie_breaker);
+          cand.flip_spill = new_spill;
+          cand.flipped = true;
         }
         const double df_build_work =
             build_l == bl ? build_work
@@ -6429,15 +6445,34 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         const double df_floor = std::min(
             cost, (df_build_work + (q_r * kDynamicFilterProbeMembershipCost)) *
                       hj_dfac);
-        cost = std::max(df_floor, cost + (delta * hj_dfac) + flip_delta);
-        return true;
+        cand.cost = std::max(df_floor, cost + (delta * hj_dfac) + flip_delta);
+        return cand;
       };
-      if (!(df_can_build_left && !l_hyb &&
-            CanAcceptDynamicFilterProbe(memo, right) &&
-            try_df(true, left.plan, eq.lcols, lr, right.plan, eq.rcols, rr)) &&
-          df_can_build_right && !r_hyb &&
+      std::optional<DfCandidate> best_df;
+      if (df_can_build_left && !l_hyb &&
+          CanAcceptDynamicFilterProbe(memo, right)) {
+        best_df =
+            eval_df(true, left.plan, eq.lcols, lr, right.plan, eq.rcols, rr);
+      }
+      if (df_can_build_right && !r_hyb &&
           CanAcceptDynamicFilterProbe(memo, left)) {
-        try_df(false, right.plan, eq.rcols, rr, left.plan, eq.lcols, lr);
+        auto right_df =
+            eval_df(false, right.plan, eq.rcols, rr, left.plan, eq.lcols, lr);
+        if (right_df.has_value() &&
+            (!best_df.has_value() || right_df->cost < best_df->cost)) {
+          best_df = std::move(right_df);
+        }
+      }
+      if (best_df.has_value()) {
+        if (best_df->build_l && kind == JK::kSemi) {
+          // ForcesRightBuild runs before dynamic_filter_ in BuildLeft(), so
+          // kSemi left-build DF must also request PreferBuildLeft().
+          pp->PreferBuildLeft();
+        }
+        pp->PreferDynamicFilter(best_df->build_l);
+        cost = best_df->cost;
+        df_flip_spill = best_df->flip_spill;
+        df_flipped = best_df->flipped;
       }
     }
     const HashJoinMode mode = (pref_h && !df_flipped) ? HashJoinMode::kHybrid
@@ -6951,15 +6986,41 @@ Alts TryIeJoinAlternative(const OptExpr& cond, const Exprs& conjs,
                                 : EstimateJoinOutput(kind, left, right, {},
                                                      *cond, nullptr, &ctx, memo)
                                       .out_rows);
-  // Charge sort startup plus O(L log R + out) probe/output; tiny cross
-  // products (e.g. 1x1) still favor BatchNestedLoopJoin.
-  const double cost = nl + nr + l_sort + r_sort + probe + ToD(out);
+  // Charge sort startup, O(L log R + out) probe/output, and multi-block
+  // spill/replay cost when the right side exceeds the IEJoin memory budget.
+  // IEJoin currently executes single-threaded (dop=1).
+  double spill_cost = 0.0;
+  c::MemoryBudget ie_budget;
+  if (ShouldUseHybridHashJoinForPlan(nr, right.plan->GetSchema(), ctx,
+                                     &ie_budget)) {
+    const double r_rb = ToD(c::EffectiveEstimatedRowBytes(
+        ctx, right.plan->GetSchema(), kSortEstimatedRowBytes));
+    const double l_rb = ToD(c::EffectiveEstimatedRowBytes(
+        ctx, left.plan->GetSchema(), kSortEstimatedRowBytes));
+    const double mem = ie_budget.max_memory_bytes;
+    if (mem > 0.0 && std::isfinite(r_rb) && r_rb > 0.0 && nr * r_rb > mem &&
+        std::isfinite(ie_budget.io_spill_cost_multiplier) &&
+        ie_budget.io_spill_cost_multiplier > 0.0) {
+      const double blocks = std::max(1.0, std::ceil((nr * r_rb) / mem));
+      const double mult = cost_model::kDefaultWeights.spill_byte_factor *
+                          (ie_budget.io_spill_cost_multiplier / 3.5);
+      const double raw_spill =
+          ((nr * r_rb) + ((blocks - 1.0) * nl * l_rb)) * mult;
+      if (std::isfinite(raw_spill) && raw_spill > 0.0) {
+        spill_cost = raw_spill;
+      }
+    }
+  }
+  const double cost = nl + nr + l_sort + r_sort + probe + ToD(out) + spill_cost;
   Alt alt = MkAlt(make_shared<BandJoinPlan>(left.plan, Cols{lc1}, right.plan,
                                             Cols{rc1}, kind, p1.op, p2.lexpr,
                                             p2.rexpr, p2.op, *cond, out),
                   cost, ToD(out));
   alt.startup_cost = left.cost + l_sort + right.cost + r_sort;
   alt.has_startup_cost = true;
+  alt.cost_breakdown = {.total = cost,
+                        .cpu = std::max(0.0, cost - spill_cost),
+                        .spill_io = spill_cost};
   return {std::move(alt)};
 }
 

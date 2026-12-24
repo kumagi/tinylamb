@@ -5351,10 +5351,7 @@ TEST_F(ImplementationRulesTest,
     size_t access_rows;
     size_t emit_rows;
     FilteredStubPlan(Schema s, TableStatistics t, size_t acc, size_t em)
-        : sc(std::move(s)),
-          ts(std::move(t)),
-          access_rows(acc),
-          emit_rows(em) {}
+        : sc(std::move(s)), ts(std::move(t)), access_rows(acc), emit_rows(em) {}
     PlanKind NodeKind() const noexcept override { return PlanKind::kFullScan; }
     const Table* ScanSource() const override { return nullptr; }
     const Schema& GetSchema() const override { return sc; }
@@ -5397,6 +5394,101 @@ TEST_F(ImplementationRulesTest,
   ASSERT_NE(prod, nullptr);
   EXPECT_TRUE(prod->PrefersDynamicFilter());
   EXPECT_TRUE(prod->DynamicFilterBuildsLeft());
+}
+
+TEST_F(ImplementationRulesTest,
+       JoinAlternativesComparesBothDfSidesAndPricesIeJoinSpill) {
+  struct ScanStubPlan final : public PlanBase {
+    Schema sc;
+    TableStatistics ts;
+    ScanStubPlan(Schema s, TableStatistics t)
+        : sc(std::move(s)), ts(std::move(t)) {}
+    PlanKind NodeKind() const noexcept override { return PlanKind::kFullScan; }
+    const Table* ScanSource() const override { return nullptr; }
+    const Schema& GetSchema() const override { return sc; }
+    const TableStatistics& GetStats() const override { return ts; }
+    size_t AccessRowCount() const override { return ts.Rows(); }
+    size_t EmitRowCount() const override { return ts.Rows(); }
+    void Dump(std::ostream& o, int) const override { o << sc.Name(); }
+    std::string ToString() const override { return std::string(sc.Name()); }
+  };
+  auto make_tbl = [](const char* alias, size_t rows, size_t ndv) {
+    Schema sc(alias,
+              {Column("k", ValueType::kInt64), Column("a", ValueType::kInt64),
+               Column("b", ValueType::kInt64)});
+    TableStatistics ts(sc);
+    ts.Assign(
+        rows,
+        {ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, ndv, {}, {}, {},
+                                   {}, 0.0, 0.0, 10.0, 8.0, 1, true),
+         ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kInt64)},
+        1, true);
+    return Plan(std::make_shared<ScanStubPlan>(sc, std::move(ts)));
+  };
+  // Semi-join where left (1000 rows, ndv=1000) vs right (200 rows, ndv=5):
+  // both sides pass CanAcceptDynamicFilterProbe; building DF on the smaller,
+  // much more selective right side must beat building DF on left.
+  const Plan lp = make_tbl("dim", 1000, 1000);
+  const Plan rp = make_tbl("fact", 200, 5);
+  {
+    Memo memo;
+    const GroupId root = memo.Build({"dim", "fact"});
+    const GroupId gl = memo.EnsureGroup({"dim"});
+    const GroupId gr = memo.EnsureGroup({"fact"});
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kSemiJoin;
+    le.join_type = 0;
+    le.predicate = MakeEq("dim", "k", "fact", "k");
+    RuleContext rctx;
+    rctx.operator_memory_budget_bytes = size_t{1} << 30;
+    const std::vector<BestPlan> children{
+        BestPlan{.plan = lp, .estimated_rows = 1000.0, .group = gl},
+        BestPlan{.plan = rp, .estimated_rows = 200.0, .group = gr}};
+    const auto alts =
+        FindRule("hash_join")
+            .Apply(memo, root, le, children, PhysicalProperties{}, rctx);
+    ASSERT_FALSE(alts.empty());
+    const auto prod = std::dynamic_pointer_cast<ProductPlan>(alts[0].plan);
+    ASSERT_NE(prod, nullptr);
+    EXPECT_TRUE(prod->PrefersDynamicFilter());
+    EXPECT_FALSE(prod->DynamicFilterBuildsLeft());
+  }
+
+  // IEJoin multi-block spill cost increases sharply when memory budget shrinks.
+  const Plan il = make_tbl("il", 10000, 1000);
+  const Plan ir = make_tbl("ir", 10000, 1000);
+  const Expression ie_pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp(ColumnName("il", "a")),
+                          BinaryOperation::kLessThan,
+                          ColumnValueExp(ColumnName("ir", "a"))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("il", "b")),
+                          BinaryOperation::kGreaterThan,
+                          ColumnValueExp(ColumnName("ir", "b"))));
+  auto run_ie = [&](size_t budget) {
+    Memo memo;
+    const GroupId root = memo.Build({"il", "ir"});
+    const GroupId gl = memo.EnsureGroup({"il"});
+    const GroupId gr = memo.EnsureGroup({"ir"});
+    LogicalExpression le = memo.Get(root).expressions.front();
+    le.operation = LogicalOperator::kJoin;
+    le.join_type = 0;
+    le.predicate = ie_pred;
+    RuleContext rctx;
+    rctx.operator_memory_budget_bytes = budget;
+    const std::vector<BestPlan> children{
+        BestPlan{.plan = il, .estimated_rows = 10000.0, .group = gl},
+        BestPlan{.plan = ir, .estimated_rows = 10000.0, .group = gr}};
+    return FindRule("band_join")
+        .Apply(memo, root, le, children, PhysicalProperties{}, rctx);
+  };
+  const auto ie_big = run_ie(size_t{1} << 30);
+  const auto ie_small = run_ie(size_t{64} << 10);
+  ASSERT_EQ(ie_big.size(), 1U);
+  ASSERT_EQ(ie_small.size(), 1U);
+  EXPECT_DOUBLE_EQ(ie_big[0].cost_breakdown.spill_io, 0.0);
+  EXPECT_GT(ie_small[0].cost_breakdown.spill_io, 0.0);
+  EXPECT_GT(ie_small[0].local_cost, ie_big[0].local_cost);
 }
 
 TEST_F(ImplementationRulesTest,
