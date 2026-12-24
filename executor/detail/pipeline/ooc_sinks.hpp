@@ -701,6 +701,7 @@ class OocGroupAggSink final : public PipelineSink {
   uint64_t represented_rows_{}, representative_rows_{};
   uint64_t group_agg_jit_batches_{0};
   bool all_aggregates_direct_{false};
+  bool stage_jit_enabled_{true};
   bool all_combinable_{false};
   bool compact_capable_{false};
   bool compact_active_{false};

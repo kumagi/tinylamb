@@ -9304,6 +9304,7 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
   group_key_programs_.clear();
   key_jit_batches_ = child_jit_batches_ = 0;
   const bool stage_disabled = platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+  stage_jit_enabled_ = !stage_disabled;
   batch_threshold_ = stage_disabled ? SIZE_MAX : JitDefaultThresholdRows();
   batch_early_threshold_ = stage_disabled ? SIZE_MAX : JitEarlyPromotionRows();
   agg_child_programs_.clear();
@@ -11504,8 +11505,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   size_t agg_batch_start = 0;
   const auto& updates = compact_->layout.updates;
   const size_t width = updates.size();
-  const bool jit_enabled =
-      width <= 32 && !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+  const bool jit_enabled = width <= 32 && stage_jit_enabled_;
   const AggStateLayout& compact_sl = compact_->state_layout;
   auto apply_scalar_one_row =
       [&](size_t idx, uint32_t weight,
