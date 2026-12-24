@@ -3098,6 +3098,10 @@ StatusOr<bool> OocIEJoinSource::NextTile(PipelineContext* ctx, TileArena& arena,
             }
             RETURN_IF_FAIL(EnsureLeftMatchedBit(cur_left_idx_));
             SetBit(&left_matched_bits_, cur_left_idx_);
+          } else if (multi_block_ &&
+                     (kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti)) {
+            RETURN_IF_FAIL(EnsureLeftMatchedBit(cur_left_idx_));
+            SetBit(&left_matched_bits_, cur_left_idx_);
           }
           ASSIGN_OR_RETURN(
               bool, sc,
