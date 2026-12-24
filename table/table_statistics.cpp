@@ -6828,6 +6828,65 @@ double EstimateEqualImpl(const ColumnStats& st, const Value& raw_value,
   const bool has_truncated = st.HasTruncatedValues();
   const bool is_str =
       (type == ValueType::kVarChar || type == ValueType::kBytes);
+  // When an explicit und:ci literal queries a binary/uncollated VARCHAR column,
+  // multiple distinct stored entries may fold to the same value and `hist` is
+  // ordered under `coll` rather than und:ci (so do not lower_bound `hist`).
+  if (type == ValueType::kVarChar && !value->IsJson() &&
+      coll != Collation::kCaseInsensitive &&
+      CollationOf(*value) == Collation::kCaseInsensitive) {
+    double mcv_mass = 0.0;
+    size_t mcv_ndv = 0;
+    if (mcv_summary != nullptr && mcv_summary->ready) {
+      mcv_mass = mcv_summary->mass;
+      mcv_ndv = mcv_summary->ndv;
+    } else {
+      for (const ValueFrequency& f : mcv) {
+        if ((!f.truncated || f.has_full_hash) && !IsDoubleNaN(f.value)) {
+          mcv_mass += Dbl(f.count) * ds;
+          ++mcv_ndv;
+        }
+      }
+      if (mcv_summary != nullptr) {
+        mcv_summary->mass = mcv_mass;
+        mcv_summary->ndv = mcv_ndv;
+        mcv_summary->ready = true;
+      }
+    }
+    std::vector<std::string_view> seen;
+    seen.reserve(mcv.size() + lowest.size() + highest.size());
+    double mcv_hits = 0.0;
+    double non_mcv_hits = 0.0;
+    auto accumulate = [&](const std::vector<ValueFrequency>& list,
+                          double* out) {
+      for (const ValueFrequency& f : list) {
+        if (f.count == 0 || f.truncated ||
+            f.value.type != ValueType::kVarChar || f.value.IsJson()) {
+          continue;
+        }
+        const std::string_view sv = f.value.value.varchar_value;
+        if (std::ranges::find(seen, sv) != seen.end()) {
+          continue;
+        }
+        seen.push_back(sv);
+        if (CmpStatsVal(f.value, *value, Collation::kCaseInsensitive) == 0) {
+          *out += Dbl(f.count) * ds;
+        }
+      }
+    };
+    if (check_mcv) {
+      accumulate(mcv, &mcv_hits);
+    }
+    accumulate(lowest, &non_mcv_hits);
+    accumulate(highest, &non_mcv_hits);
+    if (mcv_ndv > 0 && mcv_mass >= finite_nn - 1e-9) {
+      return std::min(finite_nn, mcv_hits + non_mcv_hits);
+    }
+    const double rem_rows = std::max(0.0, finite_nn - mcv_mass - non_mcv_hits);
+    const size_t rem_ndv =
+        distinct_count > mcv_ndv ? distinct_count - mcv_ndv : 1;
+    return std::min(finite_nn,
+                    mcv_hits + non_mcv_hits + (rem_rows / Dbl(rem_ndv)));
+  }
   // Check exact (up to 256 B) and hashed (>256 B) MCV/boundary entries before
   // compacting the query value to the 64 B histogram prefix.
   if (is_str) {

@@ -3029,6 +3029,40 @@ TEST(StatsV9CollectionTest, LongStringMcvsUpTo256BAndHashedOver256B) {
   EXPECT_EQ(u_mass, 200U);
 }
 
+TEST(StatsV9CollectionTest,
+     EstimateEqualHonorsExplicitCaseInsensitiveLiteralOnBinaryColumn) {
+  const Schema sc("ci_lit", {Column("btag", ValueType::kVarChar)});
+  StreamingStatsCollector c(sc);
+  for (int i = 0; i < 60; ++i) {
+    c.AddRow(Row({Value("Hit")}));
+  }
+  for (int i = 0; i < 40; ++i) {
+    c.AddRow(Row({Value("hit")}));
+  }
+  for (int i = 0; i < 100; ++i) {
+    c.AddRow(Row({Value("miss")}));
+  }
+  const auto stats = c.FinishStats();
+  ASSERT_EQ(stats.size(), 1U);
+  const Value ci_hit =
+      ApplyCollation(Value("HIT"), Collation::kCaseInsensitive);
+  EXPECT_DOUBLE_EQ(stats[0].EstimateEqual(Value("HIT")), 0.0);
+  EXPECT_DOUBLE_EQ(stats[0].EstimateEqual(ci_hit), 100.0);
+
+  // Also cover residual non-MCV tail so binary-ordered hist is never searched
+  // with und:ci.
+  StreamingStatsCollector c_tail(sc);
+  for (int i = 0; i < 50; ++i) {
+    c_tail.AddRow(Row({Value("Hit")}));
+  }
+  for (int i = 0; i < 250; ++i) {
+    c_tail.AddRow(Row({Value("k_" + std::to_string(i))}));
+  }
+  const auto tail_stats = c_tail.FinishStats();
+  ASSERT_EQ(tail_stats.size(), 1U);
+  EXPECT_GE(tail_stats[0].EstimateEqual(ci_hit), 50.0);
+}
+
 TEST(StatsV9CollectionTest, LpNormsOver16KSortedUnsortedAndUnique) {
   constexpr int64_t kRows = 20000;
   const double nan = std::numeric_limits<double>::quiet_NaN();
