@@ -71,6 +71,22 @@ uint64_t HashGroupKeyForPartition(const Row& key) noexcept {
   return SplitMix64Finalizer(h);
 }
 
+[[nodiscard]] int CompareTopKRows(const Row& a, const Row& b,
+                                  const HighTopKHint& hint) {
+  for (const auto& k : hint.keys) {
+    const Value& va = a[k.agg_output_slot];
+    const Value& vb = b[k.agg_output_slot];
+    if (va.IsNull() || vb.IsNull()) {
+      if (va.IsNull() == vb.IsNull()) continue;
+      const bool a_first = va.IsNull() ? k.nulls_first : !k.nulls_first;
+      return a_first ? -1 : 1;
+    }
+    const int c = CompareUnderCollation(va, vb, k.collation);
+    if (c != 0) return k.ascending ? c : -c;
+  }
+  return 0;
+}
+
 [[nodiscard]] int64_t CanonicalDoubleBitsForHash(double d) noexcept {
   if (std::isnan(d)) {
     return static_cast<int64_t>(0x7ff8000000000000ULL);
@@ -214,6 +230,115 @@ StatusOr<bool> EvaluateHavingOnRow(
   ASSIGN_OR_RETURN(Value, verdict,
                    EvalRowExpression(having_predicate, output_schema, row));
   return relational_detail::Truthy(verdict);
+}
+
+Status FilterChunksByHaving(PipelineContext* ctx,
+                            const Expression& having_predicate,
+                            const std::vector<Expression>& having_conjuncts,
+                            const Schema& output_schema,
+                            std::optional<size_t> output_limit,
+                            std::vector<TileView>* chunks, size_t* out_count) {
+  if (chunks == nullptr || out_count == nullptr) {
+    return Status::kSuccess;
+  }
+  std::optional<BatchExpression> pred;
+  // Single-conjunct (or empty-conjunct) predicates use the vectorized batch
+  // path; >=2 conjuncts keep EvaluateConjunctsTolerant error semantics.
+  if (having_predicate && having_conjuncts.size() <= 1) {
+    pred.emplace(having_predicate, output_schema);
+  }
+  size_t jit_batches = 0;
+  size_t kept_total = 0;
+  std::vector<TileView> out_chunks;
+  out_chunks.reserve(chunks->size());
+  std::vector<uint32_t> sel;
+  for (TileView& chunk : *chunks) {
+    RETURN_IF_FAIL(CheckOocCancel(ctx));
+    if (output_limit.has_value() && kept_total >= *output_limit) {
+      break;
+    }
+    const uint32_t n = chunk.Size();
+    if (n == 0) continue;
+    sel.clear();
+    if (!having_predicate) {
+      const size_t take = output_limit.has_value()
+                              ? std::min<size_t>(n, *output_limit - kept_total)
+                              : static_cast<size_t>(n);
+      if (take == n) {
+        kept_total += n;
+        out_chunks.push_back(std::move(chunk));
+        continue;
+      }
+      for (uint32_t r = 0; r < static_cast<uint32_t>(take); ++r) {
+        sel.push_back(r);
+      }
+    } else {
+      bool used_batch = false;
+      if (pred.has_value() && !pred->Empty()) {
+        auto cv_or = pred->Evaluate(chunk, output_schema, SIZE_MAX, SIZE_MAX,
+                                    jit_batches,
+                                    ctx ? ctx->JitSink() : JitCompileSink{});
+        if (cv_or.HasValue()) {
+          const ColumnVector& cv = cv_or.Value();
+          if (cv.Size() == n && cv.Type() == VT::kInt64) {
+            const auto& ints = cv.IntegerData();
+            if (ints.size() >= n) {
+              used_batch = true;
+              for (uint32_t r = 0; r < n; ++r) {
+                if (output_limit.has_value() &&
+                    kept_total + sel.size() >= *output_limit) {
+                  break;
+                }
+                if (!cv.IsNull(r) && ints[r] != 0) {
+                  sel.push_back(r);
+                }
+              }
+            }
+          } else if (cv.Size() == n && cv.Type() == VT::kNull) {
+            used_batch = true;
+          }
+        } else if (BatchExpression::MustAbort(cv_or.GetStatus())) {
+          return cv_or.GetStatus();
+        }
+      }
+      if (!used_batch) {
+        for (uint32_t r = 0; r < n; ++r) {
+          if (output_limit.has_value() &&
+              kept_total + sel.size() >= *output_limit) {
+            break;
+          }
+          ASSIGN_OR_RETURN(
+              bool, keep,
+              EvaluateHavingOnRow(having_predicate, having_conjuncts,
+                                  output_schema, chunk.RowAt(r)));
+          if (keep) sel.push_back(r);
+        }
+      }
+    }
+    if (sel.empty()) continue;
+    if (sel.size() == n) {
+      kept_total += n;
+      out_chunks.push_back(std::move(chunk));
+      continue;
+    }
+    auto sel_arena = std::make_shared<TileArena>(MakePipelineWireArena());
+    ASSIGN_OR_RETURN(uint32_t*, dst_sel,
+                     sel_arena->AllocTypedPadded<uint32_t>(sel.size(), false));
+    std::memcpy(dst_sel, sel.data(), sel.size() * sizeof(uint32_t));
+    if (chunk.HasSelection()) {
+      const uint32_t* base_sel = chunk.SelectionData();
+      for (size_t i = 0; i < sel.size(); ++i) {
+        dst_sel[i] = base_sel[sel[i]];
+      }
+    }
+    chunk.AddPin(BufferPin::Wrap(sel_arena));
+    chunk.SetSelection(dst_sel, static_cast<uint32_t>(sel.size()));
+    kept_total += sel.size();
+    out_chunks.push_back(std::move(chunk));
+  }
+  *chunks = std::move(out_chunks);
+  *out_count = kept_total;
+  return Status::kSuccess;
 }
 
 uint32_t ClampAggTileRows(size_t max_rows) noexcept {
@@ -1651,9 +1776,10 @@ class
       std::vector<Expression> aggregate_owners,
       std::vector<const AggregateExpression*> aggregates,
       Expression having_predicate, std::vector<Expression> having_conjuncts,
-      std::optional<size_t> output_limit, bool partial_mode,
-      std::shared_ptr<const StateBindings> layout, bool compact_only,
-      bool has_collection_agg, std::optional<slot_t> single_distinct_child_slot,
+      std::optional<size_t> output_limit, std::optional<HighTopKHint> topk_hint,
+      bool partial_mode, std::shared_ptr<const StateBindings> layout,
+      bool compact_only, bool has_collection_agg,
+      std::optional<slot_t> single_distinct_child_slot,
       std::vector<size_t> shared_distinct_agg_indices,
       std::vector<std::shared_ptr<AggregateExpression>> skew_strip_aggregates,
       size_t budget_bytes, QueryMemoryGrant* grant,
@@ -1670,6 +1796,7 @@ class
         having_predicate_(std::move(having_predicate)),
         having_conjuncts_(std::move(having_conjuncts)),
         output_limit_(output_limit),
+        topk_hint_(std::move(topk_hint)),
         partial_mode_(partial_mode),
         layout_(std::move(layout)),
         has_collection_agg_(has_collection_agg),
@@ -1720,7 +1847,15 @@ class
     if (grant_ != nullptr) {
       leaf_grant_cache_.emplace(grant_,
                                 ComputeOocGrantRefillBytes(budget_bytes_));
+      topk_grant_cache_.emplace(grant_,
+                                ComputeOocGrantRefillBytes(budget_bytes_));
     }
+    use_leaf_topk_ =
+        !output_limit_.has_value() && topk_hint_.has_value() &&
+        !topk_hint_->keys.empty() && topk_hint_->keep_count <= 16384 &&
+        std::ranges::all_of(topk_hint_->keys, [&](const auto& key) {
+          return key.agg_output_slot < output_schema_.ColumnCount();
+        });
   }
 
   ~GroupAggLeafSource() override { ReleaseResources(); }
@@ -1764,7 +1899,7 @@ class
         Row row = std::move(*multi_distinct_ready_row_);
         multi_distinct_ready_row_.reset();
         ASSIGN_OR_RETURN(bool, emitted, TryEmitGroupRow(std::move(row)));
-        if (emitted) {
+        if (emitted && !pending_out_.Empty()) {
           return flush_pending();
         }
         continue;
@@ -1814,6 +1949,24 @@ class
       }
 
       if (leaf_idx_ >= leaves_.leaves.size()) {
+        if (use_leaf_topk_ && !topk_emitted_) {
+          topk_emitted_ = true;
+          if (!topk_heap_.empty()) {
+            std::sort(topk_heap_.begin(), topk_heap_.end(),
+                      [&](const Row& a, const Row& b) {
+                        return CompareTopKRows(a, b, *topk_hint_) < 0;
+                      });
+            for (Row& r : topk_heap_) {
+              RETURN_IF_FAIL(pending_out_.Push(std::move(r)));
+            }
+            std::vector<Row>().swap(topk_heap_);
+            topk_bytes_ = 0;
+            if (topk_grant_cache_.has_value()) {
+              topk_grant_cache_->ReleaseAll();
+            }
+            return flush_pending();
+          }
+        }
         ReleaseResources();
         return false;
       }
@@ -1959,6 +2112,20 @@ class
     const size_t total = emitted_groups_ + pending_out_.Size();
     return *output_limit_ > total ? *output_limit_ - total : 0;
   }
+  StatusOr<bool> DisableTopKAndEmit(Row&& incoming) {
+    use_leaf_topk_ = false;
+    topk_emitted_ = true;
+    for (Row& r : topk_heap_) {
+      RETURN_IF_FAIL(pending_out_.Push(std::move(r)));
+    }
+    std::vector<Row>().swap(topk_heap_);
+    topk_bytes_ = 0;
+    if (topk_grant_cache_.has_value()) {
+      topk_grant_cache_->ReleaseAll();
+    }
+    RETURN_IF_FAIL(pending_out_.Push(std::move(incoming)));
+    return true;
+  }
   [[nodiscard]] StatusOr<bool> TryEmitGroupRow(Row&& row) {
     if (LimitReached()) {
       return false;
@@ -1970,6 +2137,77 @@ class
       if (!keep) {
         return false;
       }
+    }
+    if (use_leaf_topk_) {
+      const size_t keep = topk_hint_->keep_count;
+      if (keep == 0) {
+        return false;
+      }
+      auto heap_less = [&](const Row& a, const Row& b) {
+        return CompareTopKRows(a, b, *topk_hint_) < 0;
+      };
+      if (topk_heap_.size() < keep) {
+        const size_t rb = EstimateRowMemoryBytes(row);
+        const size_t op_budget = EffectiveLeafBudgetBytes();
+        const bool can_keep =
+            (op_budget == 0 || !WillAddExceed(topk_bytes_, rb, op_budget)) &&
+            (!topk_grant_cache_.has_value() || topk_grant_cache_->Reserve(rb));
+        if (!can_keep) {
+          return DisableTopKAndEmit(std::move(row));
+        }
+        const Status st = RunAllocSafeWithRollback(
+            [&]() -> Status {
+              topk_heap_.push_back(std::move(row));
+              std::push_heap(topk_heap_.begin(), topk_heap_.end(), heap_less);
+              return Status::kSuccess;
+            },
+            [&]() noexcept {
+              if (topk_grant_cache_.has_value()) {
+                topk_grant_cache_->Release(rb);
+              }
+            });
+        RETURN_IF_FAIL(st);
+        topk_bytes_ = SaturatingAddBytes(topk_bytes_, rb);
+        return false;
+      }
+      if (heap_less(row, topk_heap_.front())) {
+        const size_t old_bytes = EstimateRowMemoryBytes(topk_heap_.front());
+        const size_t new_bytes = EstimateRowMemoryBytes(row);
+        const size_t grow = new_bytes > old_bytes ? new_bytes - old_bytes : 0;
+        const size_t op_budget = EffectiveLeafBudgetBytes();
+        const bool can_keep =
+            grow == 0 ||
+            ((op_budget == 0 || !WillAddExceed(topk_bytes_, grow, op_budget)) &&
+             (!topk_grant_cache_.has_value() ||
+              topk_grant_cache_->Reserve(grow)));
+        if (!can_keep) {
+          return DisableTopKAndEmit(std::move(row));
+        }
+        const Status st = RunAllocSafeWithRollback(
+            [&]() -> Status {
+              std::pop_heap(topk_heap_.begin(), topk_heap_.end(), heap_less);
+              topk_heap_.back() = std::move(row);
+              std::push_heap(topk_heap_.begin(), topk_heap_.end(), heap_less);
+              return Status::kSuccess;
+            },
+            [&]() noexcept {
+              if (grow > 0 && topk_grant_cache_.has_value()) {
+                topk_grant_cache_->Release(grow);
+              }
+            });
+        RETURN_IF_FAIL(st);
+        if (new_bytes >= old_bytes) {
+          topk_bytes_ = SaturatingAddBytes(topk_bytes_, grow);
+        } else {
+          const size_t release = std::min(old_bytes - new_bytes, topk_bytes_);
+          topk_bytes_ -= release;
+          if (topk_grant_cache_.has_value() && release > 0) {
+            topk_grant_cache_->Release(release);
+          }
+        }
+        return false;
+      }
+      return false;
     }
     RETURN_IF_FAIL(pending_out_.Push(std::move(row)));
     return true;
@@ -2050,6 +2288,11 @@ class
     multi_distinct_grouped_.reset();
     skew_table_.reset();
     skew_sorter_.reset();
+    std::vector<Row>().swap(topk_heap_);
+    topk_bytes_ = 0;
+    if (topk_grant_cache_.has_value()) {
+      topk_grant_cache_->ReleaseAll();
+    }
     if (leaf_grant_cache_.has_value()) {
       leaf_grant_cache_->ReleaseAll();
     }
@@ -2980,6 +3223,12 @@ class
   Expression having_predicate_;
   std::vector<Expression> having_conjuncts_;
   std::optional<size_t> output_limit_;
+  std::optional<HighTopKHint> topk_hint_;
+  bool use_leaf_topk_{false};
+  bool topk_emitted_{false};
+  std::vector<Row> topk_heap_;
+  size_t topk_bytes_{0};
+  std::optional<QueryMemoryGrant::LocalBatchCache> topk_grant_cache_;
   size_t emitted_groups_{0};
   StagedRowTileBuffer pending_out_;
   // AnalyzeShape scans strings; compute once per aggregate rather than on
@@ -8214,11 +8463,11 @@ struct RadixMergeChunkPolicy {
     const Schema& output_schema,
     const std::optional<OocGroupAggSink::TopKHint>& topk_hint) noexcept {
   const bool emit_compact_chunks =
-      !has_having && !has_limit &&
       group_key_count + agg_count == output_schema.ColumnCount();
   const bool use_topk_hint =
-      topk_hint.has_value() && !topk_hint->keys.empty() &&
-      topk_hint->keep_count <= 16384 && emit_compact_chunks &&
+      !has_having && !has_limit && topk_hint.has_value() &&
+      !topk_hint->keys.empty() && topk_hint->keep_count <= 16384 &&
+      emit_compact_chunks &&
       std::ranges::all_of(topk_hint->keys, [&](const auto& key) {
         return key.agg_output_slot < output_schema.ColumnCount();
       });
@@ -13535,8 +13784,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
     return std::make_shared<GroupAggLeafSource>(
         &ctx->spill_store, std::move(leaves), input_schema_, output_schema_,
         group_keys_, group_key_slots_, aggregate_owners_, aggregates_,
-        having_predicate_, having_conjuncts_, output_limit_, all_combinable_,
-        compact_layout_, compact_only, has_collection_agg_,
+        having_predicate_, having_conjuncts_, output_limit_, topk_hint_,
+        all_combinable_, compact_layout_, compact_only, has_collection_agg_,
         single_distinct_child_slot_, shared_distinct_agg_indices_,
         skew_strip_aggregates_, budget_bytes_, &ctx->grant,
         std::move(leaf_guard), label_ + "Output", output_groups_);
@@ -14189,15 +14438,24 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             RETURN_IF_FAIL(
                 RunParallelScoped(ctx, num_active, [&](size_t ai) -> Status {
                   const auto& wc = *workers_[active_indices[ai]]->compact_;
-                  if (!buckets[ai].gids)
-                    return wc.FinishToChunks(
+                  if (!buckets[ai].gids) {
+                    RETURN_IF_FAIL(wc.FinishToChunks(
                         ctx, aggregates_, output_schema_, std::nullopt,
-                        &disjoint_out_chunks[ai], &disjoint_group_counts[ai]);
-                  const auto unique_gids = buckets[ai].Slice(num_parts);
-                  if (unique_gids.empty()) return Status::kSuccess;
-                  return wc.FinishGidsToChunks(
-                      ctx, unique_gids, aggregates_, output_schema_,
-                      &disjoint_out_chunks[ai], &disjoint_group_counts[ai]);
+                        &disjoint_out_chunks[ai], &disjoint_group_counts[ai]));
+                  } else {
+                    const auto unique_gids = buckets[ai].Slice(num_parts);
+                    if (unique_gids.empty()) return Status::kSuccess;
+                    RETURN_IF_FAIL(wc.FinishGidsToChunks(
+                        ctx, unique_gids, aggregates_, output_schema_,
+                        &disjoint_out_chunks[ai], &disjoint_group_counts[ai]));
+                  }
+                  if (having_predicate_) {
+                    return FilterChunksByHaving(
+                        ctx, having_predicate_, having_conjuncts_,
+                        output_schema_, std::nullopt, &disjoint_out_chunks[ai],
+                        &disjoint_group_counts[ai]);
+                  }
+                  return Status::kSuccess;
                 }));
           }
           auto run_compact_merge = [&](auto&& finish_part) -> Status {
@@ -14279,18 +14537,26 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
             RETURN_IF_FAIL(run_compact_merge(
                 [&](size_t p, const CompactState& lc,
                     std::span<const uint32_t> gids) -> Status {
-                  if (!gids.empty())
-                    return lc.FinishGidsToChunks(
+                  if (!gids.empty()) {
+                    RETURN_IF_FAIL(lc.FinishGidsToChunks(
                         ctx, gids, aggregates_, output_schema_,
-                        &part_out_chunks[p], &part_group_counts[p]);
-                  if (use_topk_hint) {
-                    return lc.FinishTopKToChunks(
+                        &part_out_chunks[p], &part_group_counts[p]));
+                  } else if (use_topk_hint) {
+                    RETURN_IF_FAIL(lc.FinishTopKToChunks(
                         ctx, aggregates_, output_schema_, *topk_hint_,
-                        &part_out_chunks[p], &part_group_counts[p]);
+                        &part_out_chunks[p], &part_group_counts[p]));
+                  } else {
+                    RETURN_IF_FAIL(lc.FinishToChunks(
+                        ctx, aggregates_, output_schema_, std::nullopt,
+                        &part_out_chunks[p], &part_group_counts[p]));
                   }
-                  return lc.FinishToChunks(ctx, aggregates_, output_schema_,
-                                           std::nullopt, &part_out_chunks[p],
-                                           &part_group_counts[p]);
+                  if (having_predicate_) {
+                    return FilterChunksByHaving(
+                        ctx, having_predicate_, having_conjuncts_,
+                        output_schema_, std::nullopt, &part_out_chunks[p],
+                        &part_group_counts[p]);
+                  }
+                  return Status::kSuccess;
                 }));
             size_t total_out_groups = 0;
             size_t total_out_chunks = 0;
@@ -14318,6 +14584,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
               std::vector<TileView>().swap(pc);
             }
             part_out_chunks.clear();
+            if (output_limit_.has_value()) {
+              RETURN_IF_FAIL(FilterChunksByHaving(
+                  ctx, Expression{}, {}, output_schema_, output_limit_,
+                  &all_chunks, &total_out_groups));
+            }
             // Keep the output continuously charged through publication.
             size_t actual = 0;
             for (const auto& chunk : all_chunks) {
@@ -15109,12 +15380,12 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
   }
   if (!partition_.Partitioned()) {
     if (compact_active_ && compact_ != nullptr) {
-      if (!having_predicate_ &&
-          !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+      if (!ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
           compact_->ng + compact_->na == output_schema_.ColumnCount()) {
         const bool use_topk_hint =
-            !output_limit_.has_value() && topk_hint_.has_value() &&
-            !topk_hint_->keys.empty() && topk_hint_->keep_count <= 16384 &&
+            !having_predicate_ && !output_limit_.has_value() &&
+            topk_hint_.has_value() && !topk_hint_->keys.empty() &&
+            topk_hint_->keep_count <= 16384 &&
             std::all_of(topk_hint_->keys.begin(), topk_hint_->keys.end(),
                         [&](const auto& key) {
                           return key.agg_output_slot <
@@ -15144,8 +15415,14 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::Finalize(
                 &out_count));
           } else {
             RETURN_IF_FAIL(compact_->FinishToChunks(
-                ctx, aggregates_, output_schema_, output_limit_, &out_chunks,
+                ctx, aggregates_, output_schema_,
+                having_predicate_ ? std::nullopt : output_limit_, &out_chunks,
                 &out_count));
+            if (having_predicate_) {
+              RETURN_IF_FAIL(FilterChunksByHaving(
+                  ctx, having_predicate_, having_conjuncts_, output_schema_,
+                  output_limit_, &out_chunks, &out_count));
+            }
           }
           return finish_chunk_source(out_count, mem_bytes_,
                                      std::move(out_chunks));
