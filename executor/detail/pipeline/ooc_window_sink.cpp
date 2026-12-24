@@ -9516,17 +9516,24 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
             return false;
           }
           const size_t tree_base = std::bit_ceil(m);
-          if (tree_base > (SIZE_MAX / 2) / sizeof(TupleCallAgg)) {
+          const size_t slot_wide_bytes =
+              (call.kind == TupleWinKind::kSumDouble ||
+               call.kind == TupleWinKind::kAvgDouble)
+                  ? kExactSumWideHeadroomBytes
+                  : size_t{0};
+          const size_t slot_budget = sizeof(TupleCallAgg) + slot_wide_bytes;
+          if (tree_base > (SIZE_MAX / 2) / slot_budget) {
             return false;
           }
           const size_t seg_bytes = 2 * tree_base * sizeof(TupleCallAgg);
+          const size_t seg_budget_bytes = 2 * tree_base * slot_budget;
           const bool need_groups = call.frame == TupleFrameKind::kGroupsBounded;
           if (need_groups && m >= SIZE_MAX / sizeof(size_t)) {
             return false;
           }
           const size_t g_bytes = need_groups ? (m + 1) * sizeof(size_t) : 0;
-          if (g_bytes > SIZE_MAX - seg_bytes ||
-              seg_bytes + g_bytes > extra_budget_per_worker ||
+          if (g_bytes > SIZE_MAX - seg_budget_bytes ||
+              seg_budget_bytes + g_bytes > extra_budget_per_worker ||
               !worker_scratch.Reserve(seg_bytes + g_bytes)) {
             return false;
           }
@@ -9814,11 +9821,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
                 std::min<size_t>(m, span128 >= static_cast<platform::Int128>(m)
                                         ? m
                                         : static_cast<size_t>(span128) + 1);
-            if (max_live > (SIZE_MAX / 2) / sizeof(TupleCallAgg)) {
+            const size_t slot_wide_bytes =
+                (call.kind == TupleWinKind::kSumDouble ||
+                 call.kind == TupleWinKind::kAvgDouble)
+                    ? kExactSumWideHeadroomBytes
+                    : size_t{0};
+            const size_t slot_budget = sizeof(TupleCallAgg) + slot_wide_bytes;
+            if (max_live > (SIZE_MAX / 2) / slot_budget) {
               return false;
             }
             const size_t queue_bytes = 2 * max_live * sizeof(TupleCallAgg);
-            if (queue_bytes > extra_budget_per_worker ||
+            const size_t queue_budget_bytes = 2 * max_live * slot_budget;
+            if (queue_budget_bytes > extra_budget_per_worker ||
                 !worker_scratch.Reserve(queue_bytes)) {
               return false;
             }
