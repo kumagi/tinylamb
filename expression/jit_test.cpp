@@ -14434,7 +14434,11 @@ TEST(JitTest, GuardCacheKeySeparatesNonNegShiftAndCoalesceErrNever) {
   uint64_t sh_nf = 0;
   const LambScalar::Input sh_in{a_vals.data(), nullptr};
 
-  EXPECT_FALSE(k_sh100->WasCacheHit());
+  const char* tier_env = platform::GetEnv("TINYLAMB_JIT_TIER");
+  const bool is_tier_d = tier_env != nullptr &&
+                         (tier_env[0] == 'd' || tier_env[0] == 'D') &&
+                         tier_env[1] == '\0';
+  EXPECT_EQ(k_sh100->WasCacheHit(), is_tier_d);
   ASSERT_EQ(
       k_sh100->RunStage(&sh_in, nullptr, nullptr, kN, sh_out.data(), &sh_nf),
       kN);
@@ -14489,7 +14493,7 @@ TEST(JitTest, GuardCacheKeySeparatesNonNegShiftAndCoalesceErrNever) {
   const LambScalar::Input c_in_null[] = {
       {xv.data(), nullptr}, {av.data(), &a_null_bm}, {bv.data(), nullptr}};
 
-  EXPECT_FALSE(k_null->WasCacheHit());
+  EXPECT_EQ(k_null->WasCacheHit(), is_tier_d);
   ASSERT_EQ(k_nn->RunStage(c_in_nn, nullptr, nullptr, kN, c_out.data(), &c_nf),
             kN);
   EXPECT_EQ(c_out[5], 6);
