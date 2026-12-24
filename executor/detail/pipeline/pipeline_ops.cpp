@@ -4478,11 +4478,22 @@ Status ParallelTableScanSource::PackTypedBatchToTile(TypedCellBatch* batch,
         const bool dict_ordered = vslot < batch->varchar_dict_ordered.size() &&
                                   batch->varchar_dict_ordered[vslot] != 0 &&
                                   collation != Collation::kCaseInsensitive;
+        bool ascii_only = !entries.empty() && (type == ValueType::kVarChar ||
+                                               type == ValueType::kBytes);
+        for (size_t i = 0; ascii_only && i < entries.size(); ++i) {
+          for (char ch : dict_slices[i].View()) {
+            if ((static_cast<unsigned char>(ch) & 0x80U) != 0U) {
+              ascii_only = false;
+              break;
+            }
+          }
+        }
         cv.meta.dict = TileDictMeta{
             .values = dict_slices,
             .dict_size = static_cast<uint32_t>(entries.size()),
             .code_bytes = code_bytes,
             .ordered = dict_ordered,
+            .ascii_only = ascii_only,
             .dict_id = dict_id,
             .gen = dict_gen,
         };

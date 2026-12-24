@@ -4662,6 +4662,8 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
             .ordered = in_col.meta.dict.ordered && !df.invalidates_order &&
                        !df.invalidates_uniqueness &&
                        df.monotonicity == Monotonicity::kAsc,
+            .ascii_only =
+                pexec.is_identity ? in_col.meta.dict.ascii_only : false,
             .dict_id = reuse_id ? in_col.meta.dict.dict_id : NextTileDictId(),
             .gen = reuse_id ? in_col.meta.dict.gen : 1ULL,
         };

@@ -598,11 +598,22 @@ StatusOr<TileColumnView> ConvertColumnFromChunk(
     out.encoding = TileEncoding::kDict;
     out.collation = coll;
     out.repr = ArenaRepr(opts.alias_set, true);
+    bool ascii_only = !entries.empty() &&
+                      (vt == ValueType::kVarChar || vt == ValueType::kBytes);
+    for (size_t i = 0; ascii_only && i < entries.size(); ++i) {
+      for (char ch : dict_slices[i].View()) {
+        if ((static_cast<unsigned char>(ch) & 0x80U) != 0U) {
+          ascii_only = false;
+          break;
+        }
+      }
+    }
     out.meta.dict = TileDictMeta{
         .values = dict_slices,
         .dict_size = static_cast<uint32_t>(entries.size()),
         .code_bytes = 1,
         .ordered = uvf.dict_ordered && coll != Collation::kCaseInsensitive,
+        .ascii_only = ascii_only,
         .dict_id = uvf.dict_id != 0
                        ? uvf.dict_id
                        : (dict_pin != nullptr ? NextTileDictId() : 0),

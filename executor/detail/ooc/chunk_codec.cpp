@@ -2840,11 +2840,27 @@ Status DecodeTilePayloadImpl(std::string_view* src, TileArena& arena,
               .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
               .slice_zero_padded = true,
           };
+          bool ascii_only =
+              (vt == ValueType::kVarChar || vt == ValueType::kBytes) &&
+              dict_size > 0;
+          bool any_used = false;
+          for (uint16_t i = 0; ascii_only && i < dict_size; ++i) {
+            if (used[i] == 0) continue;
+            any_used = true;
+            for (char ch : dict_sv[i]) {
+              if ((static_cast<unsigned char>(ch) & 0x80U) != 0U) {
+                ascii_only = false;
+                break;
+              }
+            }
+          }
+          ascii_only = ascii_only && any_used;
           cv.meta.dict = TileDictMeta{
               .values = dict_slices,
               .dict_size = dict_size,
               .code_bytes = 1,
               .ordered = false,
+              .ascii_only = ascii_only,
               .dict_id = NextTileDictId(),
               .gen = 1,
           };

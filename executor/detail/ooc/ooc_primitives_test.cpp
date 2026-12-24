@@ -6021,6 +6021,7 @@ TEST(OocTilePrimitivesTest, ChunkCodecDirectDictRoundTripAndCaseInsensitive) {
     EXPECT_EQ(dcol.encoding, TileEncoding::kDict);
     EXPECT_EQ(dcol.meta.dict.code_bytes, 1);
     EXPECT_EQ(dcol.meta.dict.dict_size, 3U);
+    EXPECT_TRUE(dcol.meta.dict.ascii_only);
     EXPECT_NE(dcol.meta.dict.dict_id, 0U);
     EXPECT_TRUE(dcol.repr.slice_zero_padded);
     EXPECT_EQ(dcol.null_count, expected_nulls);
@@ -6035,6 +6036,48 @@ TEST(OocTilePrimitivesTest, ChunkCodecDirectDictRoundTripAndCaseInsensitive) {
     for (uint32_t i = 0; i < kRows; ++i) {
       EXPECT_EQ(decoded.ValueAt(0, i), expected[i]);
     }
+  }
+
+  // Non-ASCII dictionary entries clear ascii_only on decode (R6-DI-08).
+  {
+    TileArena enc_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    const std::array<std::string, 2> utf8_strs = {"plain_ascii_00001",
+                                                  "caf\xC3\xA9_utf8_00002"};
+    auto slices = enc_arena.AllocTypedPadded<StringSlice>(2, false).Value();
+    slices[0] = enc_arena.StoreSlice(utf8_strs[0]).Value();
+    slices[1] = enc_arena.StoreSlice(utf8_strs[1]).Value();
+    auto* codes = enc_arena.AllocTypedPadded<uint8_t>(16, false).Value();
+    for (uint32_t r = 0; r < 16; ++r) {
+      codes[r] = static_cast<uint8_t>(r % 2U);
+    }
+    TileColumnView cv;
+    cv.logical_type = ValueType::kVarChar;
+    cv.phys_type = PhysType{.kind = PhysTypeKind::kSlice16};
+    cv.encoding = TileEncoding::kDict;
+    cv.data = codes;
+    cv.phys_rows = 16;
+    cv.repr = ReprFacts{
+        .alignment = static_cast<uint32_t>(kTileAlignBytes),
+        .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+        .slice_zero_padded = true};
+    cv.meta.dict = TileDictMeta{.values = slices,
+                                .dict_size = 2,
+                                .code_bytes = 1,
+                                .ordered = false,
+                                .ascii_only = false,
+                                .dict_id = NextTileDictId(),
+                                .gen = 1};
+    TileView src;
+    src.SetColumns(16, {cv});
+    std::string encoded;
+    ASSERT_EQ(EncodeTile(src, &encoded), Status::kSuccess);
+    TileArena dec_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    TileView decoded;
+    std::string_view wire(encoded);
+    ASSERT_EQ(DecodeTile(&wire, dec_arena, &decoded, {}), Status::kSuccess);
+    ASSERT_EQ(decoded.ColumnCount(), 1U);
+    EXPECT_EQ(decoded.Col(0).encoding, TileEncoding::kDict);
+    EXPECT_FALSE(decoded.Col(0).meta.dict.ascii_only);
   }
 
   // und:ci VARCHAR stays lossless on the Value-fallback path.
