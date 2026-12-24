@@ -841,6 +841,27 @@ StatusOr<bool> ForeignKeyCounts::Contains(const Value& key) const {
   return (base + delta) > 0;
 }
 
+void BuildSortedProjection(std::span<const size_t> offsets,
+                           std::vector<slot_t>* projection,
+                           std::vector<size_t>* proj_indices) {
+  projection->clear();
+  projection->reserve(offsets.size());
+  for (size_t off : offsets) {
+    projection->push_back(static_cast<slot_t>(off));
+  }
+  std::ranges::sort(*projection);
+  const auto [first, last] = std::ranges::unique(*projection);
+  projection->erase(first, last);
+  proj_indices->clear();
+  proj_indices->reserve(offsets.size());
+  for (size_t off : offsets) {
+    const auto it =
+        std::ranges::lower_bound(*projection, static_cast<slot_t>(off));
+    proj_indices->push_back(
+        static_cast<size_t>(std::distance(projection->begin(), it)));
+  }
+}
+
 StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(
     Table& parent, Transaction& txn, std::span<const size_t> parent_offsets) {
   ForeignKeyCounts counts;
@@ -848,13 +869,8 @@ StatusOr<ForeignKeyCounts> BuildForeignKeyCounts(
   bool use_sorter = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
 
   std::vector<slot_t> projection;
-  projection.reserve(parent_offsets.size());
   std::vector<size_t> proj_indices;
-  proj_indices.reserve(parent_offsets.size());
-  for (size_t i = 0; i < parent_offsets.size(); ++i) {
-    projection.push_back(static_cast<slot_t>(parent_offsets[i]));
-    proj_indices.push_back(i);
-  }
+  BuildSortedProjection(parent_offsets, &projection, &proj_indices);
   auto it = parent.BeginFullScan(txn, projection);
 
   if (!use_sorter) {
@@ -1218,13 +1234,8 @@ StatusOr<std::optional<std::string>> FindReferencedParentKey(
     }
   }
   std::vector<slot_t> projection;
-  projection.reserve(child_offsets.size());
   std::vector<size_t> proj_indices;
-  proj_indices.reserve(child_offsets.size());
-  for (size_t i = 0; i < child_offsets.size(); ++i) {
-    projection.push_back(static_cast<slot_t>(child_offsets[i]));
-    proj_indices.push_back(i);
-  }
+  BuildSortedProjection(child_offsets, &projection, &proj_indices);
   auto scan_child = [&](bool filter_ignore, auto&& on_row) -> Status {
     auto it = child.BeginFullScan(txn, projection);
     uint64_t steps = 0;
@@ -1361,13 +1372,8 @@ Status CancelVacatedKeysByTableScan(
     return Status::kSuccess;
   }
   std::vector<slot_t> projection;
-  projection.reserve(parent_offsets.size());
   std::vector<size_t> proj_indices;
-  proj_indices.reserve(parent_offsets.size());
-  for (size_t i = 0; i < parent_offsets.size(); ++i) {
-    projection.push_back(static_cast<slot_t>(parent_offsets[i]));
-    proj_indices.push_back(i);
-  }
+  BuildSortedProjection(parent_offsets, &projection, &proj_indices);
   auto current = target.BeginFullScan(txn, projection);
   size_t steps = 0;
   for (; current.IsValid(); ++current) {

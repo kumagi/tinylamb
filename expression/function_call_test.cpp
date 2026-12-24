@@ -3679,5 +3679,63 @@ TEST(FunctionCallTest, NativeTemporalBuiltinsAndResultTypes) {
             TypeTag::kDate);
 }
 
+TEST(FunctionCallTest, LikeEscapeAndTemporalPrecision) {
+  Schema schema;
+  Row row;
+  auto eval = [&](const std::string& fn, std::vector<Value> args) {
+    std::vector<Expression> exprs;
+    exprs.reserve(args.size());
+    for (auto& v : args) {
+      exprs.push_back(ConstantValueExp(std::move(v)));
+    }
+    return FunctionCallExp(fn, std::move(exprs))->TryEvaluate(row, schema);
+  };
+
+  const auto match_pct =
+      eval("__like_escape", {Value("a%b"), Value("a!%b"), Value("!")});
+  const auto no_match_pct =
+      eval("__like_escape", {Value("axxb"), Value("a!%b"), Value("!")});
+  const auto match_bs =
+      eval("__like_escape", {Value("a\\b"), Value("a\\b"), Value("!")});
+  const auto match_self =
+      eval("__like_escape", {Value("a!b"), Value("a!!b"), Value("!")});
+  const auto esc_letter =
+      eval("__like_escape", {Value("foo"), Value("foo"), Value("f")});
+  const auto null_arg =
+      eval("__like_escape", {Value("a"), Value("a"), Value()});
+  const auto trailing_esc =
+      eval("__like_escape", {Value("a"), Value("a!"), Value("!")});
+  const auto multi_char_esc =
+      eval("__like_escape", {Value("a"), Value("a"), Value("!!")});
+  const auto empty_esc =
+      eval("__like_escape", {Value("a"), Value("a"), Value("")});
+  const auto ts_prec = eval("current_timestamp", {Value(int64_t{0})});
+  const auto ts_bad_prec = eval("current_timestamp", {Value(int64_t{10})});
+  const auto tm_prec = eval("current_time", {Value(int64_t{0})});
+  const auto tm_bad_prec = eval("current_time", {Value(int64_t{-1})});
+
+  ASSERT_TRUE(match_pct.HasValue());
+  EXPECT_EQ(match_pct.Value(), Value(int64_t{1}));
+  ASSERT_TRUE(no_match_pct.HasValue());
+  EXPECT_EQ(no_match_pct.Value(), Value(int64_t{0}));
+  ASSERT_TRUE(match_bs.HasValue());
+  EXPECT_EQ(match_bs.Value(), Value(int64_t{1}));
+  ASSERT_TRUE(match_self.HasValue());
+  EXPECT_EQ(match_self.Value(), Value(int64_t{1}));
+  ASSERT_TRUE(esc_letter.HasValue());
+  EXPECT_EQ(esc_letter.Value(), Value(int64_t{0}));
+  ASSERT_TRUE(null_arg.HasValue());
+  EXPECT_TRUE(null_arg.Value().IsNull());
+  EXPECT_FALSE(trailing_esc.HasValue());
+  EXPECT_FALSE(multi_char_esc.HasValue());
+  EXPECT_FALSE(empty_esc.HasValue());
+  ASSERT_TRUE(ts_prec.HasValue());
+  EXPECT_EQ(ts_prec.Value().type, ValueType::kTimestamp);
+  EXPECT_FALSE(ts_bad_prec.HasValue());
+  ASSERT_TRUE(tm_prec.HasValue());
+  EXPECT_EQ(tm_prec.Value().type, ValueType::kTime);
+  EXPECT_FALSE(tm_bad_prec.HasValue());
+}
+
 }  // namespace
 }  // namespace tinylamb

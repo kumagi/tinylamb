@@ -2166,11 +2166,285 @@ void InjectWithTies(string& ast) {
   }
 }
 
+// Rewrites `<lhs> [NOT] LIKE <pat> ESCAPE <esc>` -> `[NOT ]__like_escape(lhs,
+// pat, esc)` using literal/comment masks. Called only from StandardSpelling.
+string NormalizeLikeEscape(string_view sql) {
+  string res(sql);
+  SqlMasks m(res);
+  static constexpr std::array<string_view, 18> kFollowers = {
+      "AND",   "OR",     "NOT",     "GROUP",     "ORDER",  "HAVING",
+      "LIMIT", "OFFSET", "QUALIFY", "WINDOW",    "THEN",   "ELSE",
+      "END",   "WHEN",   "UNION",   "INTERSECT", "EXCEPT", "AS"};
+  auto scan_concat = [&](size_t cur, bool forward) {
+    while (cur != kNpos) {
+      const size_t p = forward ? SkipChars(m.comment_mask, cur, kSqlWs)
+                               : SkipCharsBack(m.comment_mask, cur, kSqlWs);
+      const size_t i = forward ? p : p - 2;
+      if ((forward ? p + 1 >= res.size() : p < 2) || m.mask[i] != '|' ||
+          m.mask[i + 1] != '|') {
+        break;
+      }
+      cur = forward ? LikeOperandEnd(res, m, p + 2)
+                    : LikeOperandBegin(res, m, p - 2);
+    }
+    return cur;
+  };
+  for (size_t limit = res.size();;) {
+    size_t pos = kNpos;
+    for (size_t p = m.lower_mask.find("escape"); p < limit;
+         p = m.lower_mask.find("escape", p + 1)) {
+      if (MatchWordAt(m.lower_mask, p, "escape", true, true)) {
+        pos = p;
+      }
+    }
+    if (pos == kNpos) {
+      return res;
+    }
+    limit = pos;
+    const size_t esc_begin = pos + 6;
+    const size_t esc_end = scan_concat(LikeOperandEnd(res, m, esc_begin), true);
+    if (esc_end == kNpos) {
+      continue;
+    }
+    if (const size_t after = SkipChars(m.comment_mask, esc_end, kSqlWs);
+        after < res.size()) {
+      const char a = res[after];
+      const bool ok = string_view(";,)]").find(a) != kNpos ||
+                      (IsIdent(a) &&
+                       InWordList(string_view(res).substr(
+                                      after, ScanIdentEnd(res, after) - after),
+                                  kFollowers));
+      if (!ok) {
+        continue;
+      }
+    }
+    const size_t pat_begin = scan_concat(LikeOperandBegin(res, m, pos), false);
+    if (pat_begin == kNpos) {
+      continue;
+    }
+    const size_t like_end = SkipCharsBack(m.comment_mask, pat_begin, kSqlWs);
+    if (like_end < 4 ||
+        !IdentifierEquals(string_view(res).substr(like_end - 4, 4), "LIKE") ||
+        (like_end > 4 &&
+         (IsIdent(res[like_end - 5]) || IsQuote(res[like_end - 5])))) {
+      continue;
+    }
+    const size_t like_pos = like_end - 4;
+    const size_t k = SkipCharsBack(m.comment_mask, like_pos, kSqlWs);
+    const bool neg =
+        k >= 3 && IdentifierEquals(string_view(res).substr(k - 3, 3), "NOT") &&
+        (k == 3 || (!IsIdent(res[k - 4]) && !IsQuote(res[k - 4])));
+    const size_t op_end = neg ? k - 3 : like_pos;
+    const size_t lhs_begin =
+        scan_concat(LikeOperandBegin(res, m, op_end), false);
+    if (lhs_begin == kNpos ||
+        !HasValidLeftBoundary(res, m.comment_mask, lhs_begin, "(,=<>!+-*/")) {
+      continue;
+    }
+    string repl = neg ? "(NOT __like_escape(" : "__like_escape(";
+    repl.append(res, lhs_begin, op_end - lhs_begin)
+        .append(", ")
+        .append(res, pat_begin, pos - pat_begin)
+        .append(", ")
+        .append(res, esc_begin, esc_end - esc_begin)
+        .append(neg ? "))" : ")");
+    res.replace(lhs_begin, esc_end - lhs_begin, repl);
+    limit = lhs_begin;
+    m.Rebuild(res);
+  }
+}
+
+// Rewrites `<lhs> [NOT] BETWEEN SYMMETRIC <lo> AND <hi>` into the ISO SQL
+// disjunction `((lhs BETWEEN lo AND hi) OR (lhs BETWEEN hi AND lo))`.
+string NormalizeBetweenSymmetric(string_view sql) {
+  string res(sql);
+  SqlMasks m(res);
+  static constexpr std::array<string_view, 17> kLeftStop = {
+      "SELECT", "WHERE", "HAVING", "ON",   "AND",     "OR",
+      "NOT",    "WHEN",  "THEN",   "ELSE", "QUALIFY", "AS",
+      "CASE",   "IS",    "IN",     "LIKE", "BETWEEN"};
+  static constexpr std::array<string_view, 22> kRightStop = {
+      "AND",   "OR",     "NOT",     "GROUP",     "ORDER",  "HAVING",
+      "LIMIT", "OFFSET", "QUALIFY", "WINDOW",    "THEN",   "ELSE",
+      "END",   "WHEN",   "UNION",   "INTERSECT", "EXCEPT", "AS",
+      "FROM",  "WHERE",  "INTO",    "FOR"};
+  for (size_t limit = res.size();;) {
+    size_t pos = kNpos;
+    size_t sym_end = kNpos;
+    for (size_t p = m.lower_mask.find("between"); p < limit;
+         p = m.lower_mask.find("between", p + 1)) {
+      if (!MatchWordAt(m.lower_mask, p, "between", true, true)) {
+        continue;
+      }
+      const size_t s = SkipChars(m.comment_mask, p + 7, kSqlWs);
+      if (MatchWordAt(m.lower_mask, s, "symmetric", true, true)) {
+        pos = p;
+        sym_end = s + 9;
+      }
+    }
+    if (pos == kNpos) {
+      return res;
+    }
+    limit = pos;
+    const size_t k = SkipCharsBack(m.comment_mask, pos, kSqlWs);
+    const bool neg =
+        k >= 3 && IdentifierEquals(string_view(res).substr(k - 3, 3), "NOT") &&
+        (k == 3 || (!IsIdent(res[k - 4]) && !IsQuote(res[k - 4])));
+    const size_t op_end = neg ? k - 3 : pos;
+
+    // Scan left boundary of `<lhs>` respecting balanced delimiters & CASE.
+    size_t lhs_begin = op_end;
+    for (size_t j = SkipCharsBack(m.comment_mask, op_end, kSqlWs); j > 0;) {
+      const char mc = m.mask[j - 1];
+      if (mc == '(' || mc == '[' || mc == ',' || mc == ';' || mc == '=' ||
+          mc == '<' || mc == '>' || mc == '!') {
+        break;
+      }
+      if (mc == ')' || mc == ']') {
+        const size_t open =
+            ScanBalanced(m.mask, j - 1, mc == ')' ? '(' : '[', mc, false);
+        if (open == kNpos) {
+          lhs_begin = kNpos;
+          break;
+        }
+        lhs_begin = open;
+        j = SkipCharsBack(m.comment_mask, open, kSqlWs);
+        continue;
+      }
+      if (IsIdent(mc, false)) {
+        size_t wb = j;
+        while (wb > 0 && IsIdent(m.mask[wb - 1], false)) {
+          --wb;
+        }
+        const string_view w = string_view(res).substr(wb, j - wb);
+        if (IdentifierEquals(w, "END")) {
+          const size_t cb = ScanMatchingCaseEnd(res, m.mask, wb, false);
+          if (cb == kNpos) {
+            lhs_begin = kNpos;
+            break;
+          }
+          lhs_begin = cb;
+          j = SkipCharsBack(m.comment_mask, cb, kSqlWs);
+          continue;
+        }
+        if (InWordList(w, kLeftStop)) {
+          break;
+        }
+        lhs_begin = wb;
+        j = SkipCharsBack(m.comment_mask, wb, kSqlWs);
+        continue;
+      }
+      lhs_begin = j - 1;
+      j = SkipCharsBack(m.comment_mask, j - 1, kSqlWs);
+    }
+    if (lhs_begin == kNpos || lhs_begin >= op_end) {
+      continue;
+    }
+
+    // Scan `<lo>` until top-level `AND`.
+    size_t and_pos = kNpos;
+    for (size_t j = SkipChars(m.comment_mask, sym_end, kSqlWs);
+         j < res.size();) {
+      const char mc = m.mask[j];
+      if (mc == '(' || mc == '[') {
+        const size_t close = ScanBalanced(m.mask, j, mc, mc == '(' ? ')' : ']');
+        if (close == kNpos) break;
+        j = close;
+      } else if (IsIdent(mc)) {
+        if (MatchWordAt(m.lower_mask, j, "case")) {
+          const size_t ce = ScanMatchingCaseEnd(res, m.mask, j + 4, true);
+          if (ce == kNpos) break;
+          j = ce;
+        } else if (MatchWordAt(m.lower_mask, j, "and")) {
+          and_pos = j;
+          break;
+        } else {
+          j = ScanIdentEnd(m.mask, j);
+        }
+      } else if (mc == ';' || mc == ')' || mc == ']' || mc == ',') {
+        break;
+      } else {
+        ++j;
+      }
+    }
+    if (and_pos == kNpos) {
+      continue;
+    }
+
+    // Scan `<hi>` until top-level boundary.
+    const size_t hi_begin = SkipChars(m.comment_mask, and_pos + 3, kSqlWs);
+    size_t hi_end = hi_begin;
+    for (size_t j = hi_begin; j < res.size();) {
+      const char mc = m.mask[j];
+      if (mc == ';' || mc == ')' || mc == ']' || mc == ',') {
+        break;
+      }
+      if (mc == '(' || mc == '[') {
+        const size_t close = ScanBalanced(m.mask, j, mc, mc == '(' ? ')' : ']');
+        if (close == kNpos) {
+          hi_end = kNpos;
+          break;
+        }
+        hi_end = j = close;
+        continue;
+      }
+      if (IsIdent(mc)) {
+        if (MatchWordAt(m.lower_mask, j, "case")) {
+          const size_t ce = ScanMatchingCaseEnd(res, m.mask, j + 4, true);
+          if (ce == kNpos) {
+            hi_end = kNpos;
+            break;
+          }
+          hi_end = j = ce;
+          continue;
+        }
+        const size_t we = ScanIdentEnd(m.mask, j);
+        if (InWordList(string_view(res).substr(j, we - j), kRightStop)) {
+          break;
+        }
+        hi_end = j = we;
+        continue;
+      }
+      if (mc != ' ' && mc != '\t' && mc != '\n' && mc != '\r') {
+        hi_end = j + 1;
+      }
+      ++j;
+    }
+    if (hi_end == kNpos || hi_end <= hi_begin) {
+      continue;
+    }
+    const string_view lhs =
+        string_view(res).substr(lhs_begin, op_end - lhs_begin);
+    const string_view lo = string_view(res).substr(sym_end, and_pos - sym_end);
+    const string_view hi = string_view(res).substr(hi_begin, hi_end - hi_begin);
+    string repl = neg ? "(NOT ((" : "((";
+    repl.append(lhs)
+        .append(" BETWEEN ")
+        .append(lo)
+        .append(" AND ")
+        .append(hi)
+        .append(") OR (")
+        .append(lhs)
+        .append(" BETWEEN ")
+        .append(hi)
+        .append(" AND ")
+        .append(lo)
+        .append(neg ? ")))" : "))");
+    res.replace(lhs_begin, hi_end - lhs_begin, repl);
+    limit = lhs_begin;
+    m.Rebuild(res);
+  }
+}
+
 // Standard spellings accepted by the RelProgram frontend. Reuse the SQL
 // masks and balanced-delimiter scanner, and never re-evaluate an argument.
 // Only used on a syntax failure, so native calls, UDF names and * EXCEPT
 // keep the GoogleSQL parser's interpretation.
 string StandardSpelling(string_view sql) {
+  static constexpr std::array<string_view, 18> kAllQuantifierAggs = {
+      "avg",     "count",  "sum",        "min",         "max",      "every",
+      "any",     "some",   "array_agg",  "string_agg",  "bit_and",  "bit_or",
+      "bit_xor", "stddev", "stddev_pop", "stddev_samp", "variance", "var_pop"};
   const SqlMasks m(sql);
   const auto& mask = m.lower_mask;
   const auto next = [&](size_t pos) {
@@ -2209,6 +2483,89 @@ string StandardSpelling(string_view sql) {
     const auto w = string_view(mask).substr(b, i - b);
     const size_t p = prev(b), open = next(i);
     if (p && mask[p - 1] == '.') continue;
+    if (w == "alter" && MatchWordAt(mask, open, "table")) {
+      size_t q = next(open + 5);
+      // Skip optional IF EXISTS and table path (ident / backtick / dots).
+      if (const size_t ie =
+              MatchPhrase(mask, m.comment_mask, q, {"if", "exists"});
+          ie != kNpos) {
+        q = next(ie);
+      }
+      while (q < mask.size()) {
+        if (IsIdent(mask[q])) {
+          q = next(ScanIdentEnd(mask, q));
+        } else if (sql[q] == '`') {
+          const size_t cl = sql.find('`', q + 1);
+          if (cl == kNpos) break;
+          q = next(cl + 1);
+        } else {
+          break;
+        }
+        if (q < mask.size() && mask[q] == '.') {
+          q = next(q + 1);
+        } else {
+          break;
+        }
+      }
+      if (MatchWordAt(mask, q, "add")) {
+        const size_t after_add = next(q + 3);
+        if (after_add < mask.size() &&
+            (IsIdent(mask[after_add]) || sql[after_add] == '`')) {
+          const size_t wend = IsIdent(mask[after_add])
+                                  ? ScanIdentEnd(mask, after_add)
+                                  : after_add;
+          const string_view nw =
+              string_view(mask).substr(after_add, wend - after_add);
+          if (nw != "column" && nw != "constraint" && nw != "primary" &&
+              nw != "foreign" && nw != "unique" && nw != "check" &&
+              nw != "if") {
+            replace(after_add, after_add, "COLUMN ");
+            i = after_add;
+            continue;
+          }
+        }
+      }
+    }
+    if (w == "double" && MatchWordAt(mask, open, "precision")) {
+      replace(b, open + 9, "DOUBLE");
+      i = open + 9;
+      continue;
+    }
+    if ((w == "character" || w == "char") &&
+        MatchWordAt(mask, open, "varying")) {
+      replace(b, open + 7, "VARCHAR");
+      i = open + 7;
+      continue;
+    }
+    if (w == "timestamp" || w == "time") {
+      size_t tz = open;
+      if (tz < mask.size() && mask[tz] == '(') {
+        if (const size_t close = ScanBalanced(mask, tz, '(', ')');
+            close != kNpos) {
+          tz = next(close);
+        }
+      }
+      if (const size_t e = MatchPhrase(mask, m.comment_mask, tz,
+                                       {"without", "time", "zone"});
+          e != kNpos) {
+        replace(b, e, w == "timestamp" ? "DATETIME" : "TIME");
+        i = e;
+        continue;
+      }
+      if (const size_t e =
+              MatchPhrase(mask, m.comment_mask, tz, {"with", "time", "zone"});
+          e != kNpos) {
+        replace(b, e, w == "timestamp" ? "TIMESTAMP" : "TIME");
+        i = e;
+        continue;
+      }
+    }
+    if (w == "between" && MatchWordAt(mask, open, "asymmetric")) {
+      const size_t after = next(open + 10);
+      replace(open, after, "");
+      i = after;
+      continue;
+    }
     if (w == "union" || w == "intersect" || w == "except") {
       size_t q = open;
       while (q < mask.size() && mask[q] == '(') q = next(q + 1);
@@ -2217,6 +2574,17 @@ string StandardSpelling(string_view sql) {
       continue;
     }
     if (open >= mask.size() || mask[open] != '(') continue;
+    if ((InWordList(w, kAllQuantifierAggs) || w == "var_samp")) {
+      const size_t arg = next(open + 1);
+      if (MatchWordAt(mask, arg, "all")) {
+        const size_t after = next(arg + 3);
+        if (after < mask.size() && mask[after] != ')' && mask[after] != ',') {
+          replace(arg, after, "");
+          i = after;
+          continue;
+        }
+      }
+    }
     if (w == "filter" && p > copied && mask[p - 1] == ')') {
       const auto start = ScanBalanced(mask, p - 1, '(', ')', false);
       const auto where = next(open + 1);
@@ -2290,9 +2658,335 @@ string StandardSpelling(string_view sql) {
     out.push_back(')');
     i = end;
   }
-  if (!copied) return {};
-  out.append(sql.substr(copied));
-  return out;
+  string cur;
+  if (copied != 0) {
+    out.append(sql.substr(copied));
+    cur = std::move(out);
+  }
+  const string_view base = cur.empty() ? sql : string_view(cur);
+  string next_sql = NormalizeLikeEscape(NormalizeBetweenSymmetric(base));
+  if (next_sql != base) {
+    return next_sql;
+  }
+  return cur;
+}
+
+struct ExtractedUniqueConstraint {
+  string name;
+  std::vector<string> columns;
+};
+
+// Normalizes ISO SQL CREATE TABLE constraint spellings not accepted by
+// GoogleSQL:
+//  - Table-level `[CONSTRAINT name] UNIQUE (cols...)` -> extracted to `uniques`
+//  - Table-level `CONSTRAINT name PRIMARY KEY (...)` -> `PRIMARY KEY (...)`
+//  - Column-level `[CONSTRAINT name] UNIQUE` -> extracted to `uniques`
+//  - Column-level `[CONSTRAINT name] CHECK (...)` -> lifted to table-level
+//  - Column-level `CONSTRAINT name PRIMARY KEY / NOT NULL` -> unnamed attribute
+bool ExtractCreateTableStandardConstraints(
+    string_view sql, string* rewritten,
+    std::vector<ExtractedUniqueConstraint>* uniques) {
+  const SqlMasks m(sql);
+  const auto& mask = m.lower_mask;
+  const auto next = [&](size_t pos) {
+    return SkipChars(m.comment_mask, pos, kSqlWs);
+  };
+  auto read_ident = [&](size_t pos, string* out_ident,
+                        size_t* out_end) -> bool {
+    pos = next(pos);
+    if (pos >= sql.size()) return false;
+    if (sql[pos] == '`') {
+      const size_t cl = sql.find('`', pos + 1);
+      if (cl == kNpos || cl == pos + 1) return false;
+      *out_ident = string(sql.substr(pos + 1, cl - pos - 1));
+      *out_end = cl + 1;
+      return true;
+    }
+    if (!IsIdent(mask[pos])) return false;
+    const size_t end = ScanIdentEnd(mask, pos);
+    *out_ident = string(sql.substr(pos, end - pos));
+    *out_end = end;
+    return true;
+  };
+  auto parse_col_list = [&](size_t lparen, std::vector<string>* cols,
+                            size_t* out_close) -> bool {
+    if (lparen >= mask.size() || mask[lparen] != '(') return false;
+    const size_t close = ScanBalanced(mask, lparen, '(', ')');
+    if (close == kNpos) return false;
+    size_t p = next(lparen + 1);
+    while (p < close - 1) {
+      string col;
+      size_t ce = 0;
+      if (!read_ident(p, &col, &ce)) return false;
+      cols->push_back(std::move(col));
+      p = next(ce);
+      if (p < close - 1) {
+        if (mask[p] != ',') return false;
+        p = next(p + 1);
+      }
+    }
+    if (cols->empty()) return false;
+    *out_close = close;
+    return true;
+  };
+
+  size_t p = next(0);
+  if (!MatchWordAt(mask, p, "create")) return false;
+  p = next(p + 6);
+  if (const size_t rep =
+          MatchPhrase(mask, m.comment_mask, p, {"or", "replace"});
+      rep != kNpos) {
+    p = next(rep);
+  }
+  if (MatchWordAt(mask, p, "temp")) {
+    p = next(p + 4);
+  } else if (MatchWordAt(mask, p, "temporary")) {
+    p = next(p + 9);
+  }
+  if (!MatchWordAt(mask, p, "table")) return false;
+  p = next(p + 5);
+  if (const size_t ine =
+          MatchPhrase(mask, m.comment_mask, p, {"if", "not", "exists"});
+      ine != kNpos) {
+    p = next(ine);
+  }
+  // Skip table path.
+  string dummy;
+  size_t pe = p;
+  while (read_ident(pe, &dummy, &pe)) {
+    const size_t d = next(pe);
+    if (d < mask.size() && mask[d] == '.') {
+      pe = next(d + 1);
+    } else {
+      break;
+    }
+  }
+  const size_t open = next(pe);
+  if (open >= mask.size() || mask[open] != '(') return false;
+  const size_t close = ScanBalanced(mask, open, '(', ')');
+  if (close == kNpos) return false;
+
+  // Split TableElementList by top-level commas.
+  std::vector<std::pair<size_t, size_t>> spans;
+  size_t seg_start = open + 1;
+  int angle_depth = 0;
+  for (size_t j = open + 1; j < close - 1;) {
+    const char mc = mask[j];
+    if (mc == '(' || mc == '[') {
+      const size_t cl = ScanBalanced(mask, j, mc, mc == '(' ? ')' : ']');
+      if (cl == kNpos) return false;
+      j = cl;
+    } else if (mc == '<') {
+      ++angle_depth;
+      ++j;
+    } else if (mc == '>' && angle_depth > 0) {
+      --angle_depth;
+      ++j;
+    } else if (mc == ',' && angle_depth == 0) {
+      spans.emplace_back(seg_start, j);
+      seg_start = j + 1;
+      ++j;
+    } else {
+      ++j;
+    }
+  }
+  spans.emplace_back(seg_start, close - 1);
+
+  std::vector<string> kept_elems;
+  std::vector<string> lifted_elems;
+  bool changed = false;
+
+  for (const auto& [sb, se] : spans) {
+    const size_t eb = next(sb);
+    if (eb >= se) continue;
+    // Table-level CONSTRAINT <name> ...
+    if (MatchWordAt(mask, eb, "constraint")) {
+      string cname;
+      size_t ce = 0;
+      if (read_ident(eb + 10, &cname, &ce)) {
+        const size_t kw = next(ce);
+        if (MatchWordAt(mask, kw, "unique")) {
+          std::vector<string> cols;
+          size_t cl = 0;
+          if (parse_col_list(next(kw + 6), &cols, &cl) && next(cl) >= se) {
+            uniques->push_back(
+                {.name = std::move(cname), .columns = std::move(cols)});
+            changed = true;
+            continue;
+          }
+        }
+        if (const size_t pke =
+                MatchPhrase(mask, m.comment_mask, kw, {"primary", "key"});
+            pke != kNpos) {
+          kept_elems.push_back(string(sql.substr(kw, se - kw)));
+          changed = true;
+          continue;
+        }
+      }
+      kept_elems.push_back(string(sql.substr(eb, se - eb)));
+      continue;
+    }
+    // Table-level UNIQUE (...)
+    if (MatchWordAt(mask, eb, "unique")) {
+      std::vector<string> cols;
+      size_t cl = 0;
+      if (parse_col_list(next(eb + 6), &cols, &cl) && next(cl) >= se) {
+        uniques->push_back({.name = {}, .columns = std::move(cols)});
+        changed = true;
+        continue;
+      }
+    }
+    if (MatchWordAt(mask, eb, "primary") || MatchWordAt(mask, eb, "foreign") ||
+        MatchWordAt(mask, eb, "check")) {
+      kept_elems.push_back(string(sql.substr(eb, se - eb)));
+      continue;
+    }
+
+    // Column definition: `<col_name> <type> <attrs...>`.
+    string col_name;
+    size_t col_end = 0;
+    if (!read_ident(eb, &col_name, &col_end)) {
+      kept_elems.push_back(string(sql.substr(eb, se - eb)));
+      continue;
+    }
+    string col_out;
+    size_t col_copied = eb;
+    bool col_changed = false;
+    for (size_t j = next(col_end); j < se;) {
+      const char mc = mask[j];
+      if (mc == '(' || mc == '[') {
+        const size_t cl = ScanBalanced(mask, j, mc, mc == '(' ? ')' : ']');
+        if (cl == kNpos) break;
+        j = cl;
+        continue;
+      }
+      if (!IsIdent(mc)) {
+        ++j;
+        continue;
+      }
+      if (MatchWordAt(mask, j, "constraint")) {
+        string cname;
+        size_t ce = 0;
+        if (read_ident(j + 10, &cname, &ce)) {
+          const size_t kw = next(ce);
+          if (MatchWordAt(mask, kw, "unique")) {
+            uniques->push_back(
+                {.name = std::move(cname), .columns = {col_name}});
+            col_out.append(sql.substr(col_copied, j - col_copied));
+            col_copied = j = next(kw + 6);
+            col_changed = true;
+            continue;
+          }
+          if (MatchWordAt(mask, kw, "check")) {
+            const size_t lp = next(kw + 5);
+            if (lp < se && mask[lp] == '(') {
+              const size_t cl = ScanBalanced(mask, lp, '(', ')');
+              if (cl != kNpos && cl <= se) {
+                lifted_elems.push_back(string(sql.substr(j, cl - j)));
+                col_out.append(sql.substr(col_copied, j - col_copied));
+                col_copied = j = next(cl);
+                col_changed = true;
+                continue;
+              }
+            }
+          }
+          if (MatchPhrase(mask, m.comment_mask, kw, {"primary", "key"}) !=
+                  kNpos ||
+              MatchPhrase(mask, m.comment_mask, kw, {"not", "null"}) != kNpos) {
+            col_out.append(sql.substr(col_copied, j - col_copied));
+            col_copied = j = kw;
+            col_changed = true;
+            continue;
+          }
+        }
+      }
+      if (MatchWordAt(mask, j, "unique")) {
+        uniques->push_back({.name = {}, .columns = {col_name}});
+        col_out.append(sql.substr(col_copied, j - col_copied));
+        col_copied = j = next(j + 6);
+        col_changed = true;
+        continue;
+      }
+      if (MatchWordAt(mask, j, "check")) {
+        const size_t lp = next(j + 5);
+        if (lp < se && mask[lp] == '(') {
+          const size_t cl = ScanBalanced(mask, lp, '(', ')');
+          if (cl != kNpos && cl <= se) {
+            lifted_elems.push_back(string(sql.substr(j, cl - j)));
+            col_out.append(sql.substr(col_copied, j - col_copied));
+            col_copied = j = next(cl);
+            col_changed = true;
+            continue;
+          }
+        }
+      }
+      j = ScanIdentEnd(mask, j);
+    }
+    if (col_changed) {
+      col_out.append(sql.substr(col_copied, se - col_copied));
+      kept_elems.push_back(std::move(col_out));
+      changed = true;
+    } else {
+      kept_elems.push_back(string(sql.substr(eb, se - eb)));
+    }
+  }
+  if (!changed) return false;
+  for (string& l : lifted_elems) {
+    kept_elems.push_back(std::move(l));
+  }
+  rewritten->clear();
+  rewritten->append(sql.substr(0, open + 1));
+  for (size_t i = 0; i < kept_elems.size(); ++i) {
+    if (i != 0) rewritten->append(", ");
+    rewritten->append(kept_elems[i]);
+  }
+  rewritten->append(sql.substr(close - 1));
+  return true;
+}
+
+void InjectUniqueConstraints(
+    string* ast, const std::vector<ExtractedUniqueConstraint>& uniques) {
+  if (uniques.empty()) return;
+  size_t pos = 0;
+  size_t list_indent = kNpos;
+  size_t insert_at = ast->size();
+  while (pos < ast->size()) {
+    const size_t nl = ast->find('\n', pos);
+    const size_t end = nl == kNpos ? ast->size() : nl;
+    const size_t ind = SkipChars(*ast, pos, " ", end);
+    if (list_indent == kNpos) {
+      if (ind < end && ast->compare(ind, 16, "TableElementList") == 0) {
+        list_indent = ind - pos;
+      }
+    } else if (ind < end && (ind - pos) <= list_indent) {
+      insert_at = pos;
+      break;
+    }
+    pos = nl == kNpos ? ast->size() : nl + 1;
+  }
+  if (list_indent == kNpos) return;
+  string block;
+  const string pad0(list_indent + 2, ' ');
+  const string pad1(list_indent + 4, ' ');
+  const string pad2(list_indent + 6, ' ');
+  for (const auto& u : uniques) {
+    block.append(pad0).append("UniqueConstraint [0-0]\n");
+    if (!u.name.empty()) {
+      block.append(pad1)
+          .append("Identifier(")
+          .append(u.name)
+          .append(") [0-0]\n");
+    }
+    block.append(pad1).append("ColumnList [0-0]\n");
+    for (const string& c : u.columns) {
+      block.append(pad2).append("Identifier(").append(c).append(") [0-0]\n");
+    }
+  }
+  if (insert_at == ast->size() && !ast->empty() && ast->back() != '\n') {
+    ast->push_back('\n');
+    insert_at = ast->size();
+  }
+  ast->insert(insert_at, block);
 }
 
 Result ParseViaSubprocess(string_view sql, size_t depth = 0) {
@@ -2350,9 +3044,20 @@ Result ParseViaSubprocess(string_view sql, size_t depth = 0) {
   string& target = is_fetch ? rewritten : cur;
   Result res = ParseRawWithWindowExclude(target);
   if (!res.ok && !res.retryable && !IsStatementTimedOut(Clock::now())) {
-    if (auto standard = StandardSpelling(target); !standard.empty()) {
+    string candidate = StandardSpelling(target);
+    const string_view base =
+        candidate.empty() ? string_view(target) : string_view(candidate);
+    string ddl_rewritten;
+    std::vector<ExtractedUniqueConstraint> uniques;
+    const bool has_ddl =
+        ExtractCreateTableStandardConstraints(base, &ddl_rewritten, &uniques);
+    string standard = has_ddl ? std::move(ddl_rewritten) : std::move(candidate);
+    if (!standard.empty()) {
       auto converted = ParseRawWithWindowExclude(standard);
       if (converted.ok || converted.retryable) {
+        if (converted.ok && !uniques.empty()) {
+          InjectUniqueConstraints(&converted.ast, uniques);
+        }
         target = std::move(standard);
         res = std::move(converted);
       }

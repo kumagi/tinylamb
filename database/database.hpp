@@ -174,6 +174,8 @@ class Database final : public CatalogReader {
                      std::string_view to_name);
   Status RenameColumn(TransactionContext& ctx, std::string_view table_name,
                       std::string_view old_column, std::string_view new_column);
+  Status AddColumn(TransactionContext& ctx, std::string_view table_name,
+                   const Column& col, bool if_not_exists = false);
 
   Status SetTableForeignKeys(TransactionContext& ctx,
                              std::string_view table_name,

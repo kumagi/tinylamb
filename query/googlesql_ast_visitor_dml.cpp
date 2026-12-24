@@ -501,7 +501,7 @@ Status ParseColumnTypeParameters(const Node& type_params, const string& type,
                                  ColumnTypeInfo* info) {
   const auto params = NonTrivia(type_params);
   if (type == "string" || type == "varchar" || type == "char" ||
-      type == "bytes") {
+      type == "character" || type == "bytes") {
     if (params.size() != 1) {
       return AstErr(type + " accepts exactly 1 length parameter");
     }
@@ -531,8 +531,20 @@ Status ParseColumnTypeParameters(const Node& type_params, const string& type,
     info->vector_dimension = static_cast<uint16_t>(dim);
     return Status::kSuccess;
   }
+  if (type == "float") {
+    if (params.size() != 1 || params[0]->kind != "IntLiteral") {
+      return AstErr("float accepts a single integer precision parameter");
+    }
+    ASSIGN_OR_RETURN(int64_t, prec, ParseIntLiteral(*params[0]));
+    if (prec < 1 || prec > 53) {
+      return AstErr("float precision out of range (1..53)");
+    }
+    info->numeric_kind =
+        prec <= 24 ? DeclaredNumericKind::kFloat32 : DeclaredNumericKind::kNone;
+    return Status::kSuccess;
+  }
   const bool is_big = type == "bignumeric" || type == "bigdecimal";
-  if (is_big || type == "numeric" || type == "decimal") {
+  if (is_big || type == "numeric" || type == "decimal" || type == "dec") {
     if (params.empty() || params.size() > 2) {
       return AstErr(type + " accepts 1 or 2 type parameters");
     }
@@ -607,7 +619,7 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
                     NK k = NK::kNone)
         : name(n), type(ty), bits(b), flags(f), nk(k) {}
   };
-  static constexpr std::array<Entry, 34> kTypes = {{
+  static constexpr std::array<Entry, 37> kTypes = {{
       {"bool", VT::kInt64, 64, 2},
       {"boolean", VT::kInt64, 64, 2},
       {"int", VT::kInt64},
@@ -616,6 +628,7 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
       {"bigint", VT::kInt64},
       {"int32", VT::kInt64, 32},
       {"int16", VT::kInt64, 16},
+      {"smallint", VT::kInt64, 16},
       {"int8", VT::kInt64, 8},
       {"uint", VT::kInt64, 64, 1},
       {"uint64", VT::kInt64, 64, 1},
@@ -627,6 +640,7 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
       {"real", VT::kDouble, 64, 0, NK::kFloat32},
       {"numeric", VT::kNumeric, 64, 0, NK::kNumeric},
       {"decimal", VT::kNumeric, 64, 0, NK::kNumeric},
+      {"dec", VT::kNumeric, 64, 0, NK::kNumeric},
       {"bignumeric", VT::kNumeric, 64, 0, NK::kBigNumeric},
       {"bigdecimal", VT::kNumeric, 64, 0, NK::kBigNumeric},
       {"double", VT::kDouble},
@@ -636,6 +650,7 @@ StatusOr<ColumnTypeInfo> ColumnType(const Node* schema) {
       {"string", VT::kVarChar},
       {"varchar", VT::kVarChar},
       {"char", VT::kVarChar},
+      {"character", VT::kVarChar},
       {"timestamp", VT::kTimestamp},
       {"bytes", VT::kBytes},
       {"vector", VT::kBytes},
@@ -2498,7 +2513,7 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
 
   for (const auto& el : elems->children) {
     if (!In(el->kind, {"ColumnDefinition", "PrimaryKey", "ForeignKey",
-                       "CheckConstraint"})) {
+                       "CheckConstraint", "UniqueConstraint"})) {
       return AstErr("CREATE TABLE " + el->kind + " is not supported");
     }
   }
@@ -2750,6 +2765,32 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
     checks.push_back(std::move(def));
   }
 
+  std::vector<UniqueConstraintDef> uniques;
+  for (const Node* uc : elems->Children("UniqueConstraint")) {
+    ASSIGN_OR_RETURN(const Node*, cl,
+                     ReqChildAst(*uc, "ColumnList", "bad UNIQUE constraint"));
+    ASSIGN_OR_RETURN(StrVec, ucols, CollectIdentifiers(*cl));
+    if (ucols.empty()) {
+      return AstErr("empty UNIQUE constraint");
+    }
+    StrSet useen;
+    for (const string& cn : ucols) {
+      if (find_col(cn) == cols.end()) {
+        return AstErr("UNIQUE constraint on unknown column " + cn);
+      }
+      if (!useen.insert(Lower(cn)).second) {
+        return AstErr("duplicate column in UNIQUE constraint: " + cn);
+      }
+    }
+    UniqueConstraintDef def;
+    if (const Node* cname = uc->Child("Identifier"); cname != nullptr) {
+      ASSIGN_OR_RETURN(string, parsed_name, Identifier(*cname));
+      def.name = std::move(parsed_name);
+    }
+    def.columns = std::move(ucols);
+    uniques.push_back(std::move(def));
+  }
+
   StrSet seen;
   for (const Column& col : cols) {
     if (!seen.insert(Lower(col.Name().name)).second) {
@@ -2770,6 +2811,9 @@ StatusOr<StmtPtr> VisitCreate(const Node& root) {
   }
   if (!checks.empty()) {
     stmt->SetCheckConstraints(std::move(checks));
+  }
+  if (!uniques.empty()) {
+    stmt->SetUniqueConstraints(std::move(uniques));
   }
   return stmt;
 }
@@ -2983,16 +3027,98 @@ StatusOr<StmtPtr> VisitAlterTable(const Node& root) {
       }
       ASSIGN_OR_RETURN(string, old_n, Identifier(*ids[0]));
       ASSIGN_OR_RETURN(string, new_n, Identifier(*ids[1]));
-      parsed = {.kind = AlterTableAction::Kind::kRenameColumn,
-                .new_name = std::move(new_n),
-                .old_column = std::move(old_n),
-                .if_exists = HasDetail(*a, "is_if_exists")};
-    } else if (a->kind == "AddColumnAction" || a->kind == "DropColumnAction") {
+      parsed = AlterTableAction{};
+      parsed.kind = AlterTableAction::Kind::kRenameColumn;
+      parsed.new_name = std::move(new_n);
+      parsed.old_column = std::move(old_n);
+      parsed.if_exists = HasDetail(*a, "is_if_exists");
+    } else if (a->kind == "AddColumnAction") {
+      ASSIGN_OR_RETURN(const Node*, def,
+                       ReqChildAst(*a, "ColumnDefinition", "bad ADD COLUMN"));
+      ASSIGN_OR_RETURN(const Node*, nn,
+                       ReqChildAst(*def, "Identifier", "unnamed column"));
+      const Node* cs = ColumnSchemaOf(*def);
+      ASSIGN_OR_RETURN(ColumnTypeInfo, info, ColumnType(cs));
+      ASSIGN_OR_RETURN(string, col_name, Identifier(*nn));
+      std::optional<Value> def_val;
+      std::optional<Collation> coll;
+      bool saw_def = false;
+      if (cs != nullptr) {
+        for (const auto& c : cs->children) {
+          const string& k = c->kind;
+          if (In(k, {"PathExpression", "TypeParameterList",
+                     "ColumnAttributeList", "StructColumnField"}) ||
+              k.ends_with("ColumnSchema")) {
+            continue;
+          }
+          if (k == "Collate") {
+            ASSIGN_OR_RETURN(
+                const Node*, spec,
+                ReqChildAst(*c, "StringLiteral",
+                            "column COLLATE requires a string literal"));
+            ASSIGN_OR_RETURN(string, sname, DecodeString(*spec));
+            coll = CollationOfSpec(sname);
+            if (!coll.has_value()) {
+              return AstErr("unsupported column COLLATE spec: " + sname);
+            }
+            continue;
+          }
+          if (k == "OptionsList") {
+            return AstErr("column OPTIONS are not supported");
+          }
+          if (saw_def) {
+            return AstErr("column has more than one DEFAULT clause");
+          }
+          saw_def = true;
+          ASSIGN_OR_RETURN(Expression, de, VisitExpression(*c));
+          StatusOr<Value> ev = SafeToReduceEvaluationCount(de)
+                                   ? de->TryEvaluate(Row(), Schema())
+                                   : StatusOr<Value>(Status::kInvalidArgument);
+          if (!ev.HasValue()) {
+            return AstStatus("column DEFAULT must be a constant expression");
+          }
+          if (!ev.Value().IsNull()) {
+            def_val = ev.MoveValue();
+          }
+        }
+      }
+      Column col = ColumnOfInfo(col_name, info);
+      if (info.type == ValueType::kArray || info.type == ValueType::kStruct) {
+        RETURN_IF_FAIL(AttachNestedColumns(*cs, &col, 0));
+      }
+      if (coll.has_value()) {
+        if (col.Type() != ValueType::kVarChar) {
+          return AstErr("COLLATE is only supported on STRING columns");
+        }
+        col.SetCollation(static_cast<uint8_t>(*coll));
+      }
+      if (def_val.has_value()) {
+        RETURN_IF_FAIL(col.ValidateAndCoerceValue(&*def_val));
+      }
+      if (const Node* attrs =
+              cs != nullptr ? cs->Child("ColumnAttributeList") : nullptr) {
+        if (attrs->Child("PrimaryKeyColumnAttribute") != nullptr ||
+            attrs->Child("ForeignKeyColumnAttribute") != nullptr) {
+          return AstErr(
+              "ALTER TABLE ADD COLUMN with PRIMARY KEY or FOREIGN KEY is not "
+              "supported");
+        }
+        if (attrs->Child("NotNullColumnAttribute") != nullptr) {
+          col.SetNotNull(true);
+        }
+      }
+      if (def_val.has_value()) {
+        col.SetDefaultValue(def_val);
+      }
+      parsed = AlterTableAction{};
+      parsed.kind = AlterTableAction::Kind::kAddColumn;
+      parsed.new_name = col_name;
+      parsed.if_not_exists = HasDetail(*a, "is_if_not_exists");
+      parsed.added_column = std::move(col);
+    } else if (a->kind == "DropColumnAction") {
       return AstErr(
-          string("ALTER TABLE ") +
-          (a->kind == "AddColumnAction" ? "ADD" : "DROP") +
-          " COLUMN is not supported (a table rebuild path is required; create "
-          "a new table and INSERT SELECT instead)");
+          "ALTER TABLE DROP COLUMN is not supported (a table rebuild path is "
+          "required; create a new table and INSERT SELECT instead)");
     } else {
       return AstErr("unsupported ALTER TABLE action " + a->kind);
     }

@@ -4393,6 +4393,29 @@ ExecOr SqlEngine::ExecuteCreateTable(
         IndexSchema("__pk_" + target, std::move(pk_slots), {},
                     IndexMode::kUnique)));
   }
+  for (size_t ui = 0; ui < create.UniqueConstraints().size(); ++ui) {
+    const UniqueConstraintDef& uc = create.UniqueConstraints()[ui];
+    vector<slot_t> u_slots;
+    u_slots.reserve(uc.columns.size());
+    for (const Str& cn : uc.columns) {
+      const int off = table.GetSchema().Offset(CN(cn));
+      if (off < 0) {
+        (void)database_->DropTable(ctx, target);
+        return FailInvCode(&last_error_, "UNIQUE column not found: " + cn);
+      }
+      u_slots.push_back(static_cast<slot_t>(off));
+    }
+    const Str idx_name =
+        uc.name.empty() ? ("__uniq_" + target + "_" + to_string(ui)) : uc.name;
+    if (const Status st = database_->CreateIndex(
+            ctx, target,
+            IndexSchema(idx_name, std::move(u_slots), {}, IndexMode::kUnique));
+        !st.ok()) {
+      (void)database_->DropTable(ctx, target);
+      last_error_ = Str(st.GetMessage());
+      return st;
+    }
+  }
   if (!resolved_fks.empty()) {
     if (const Status st = database_->SetTableForeignKeys(
             ctx, target, std::move(resolved_fks));
@@ -5649,6 +5672,23 @@ ExecOr SqlEngine::ExecuteAlterTable(Txn& ctx,
       }
       RETURN_IF_FAIL(
           database_->RenameColumn(ctx, phys, act.old_column, act.new_name));
+      ctx.EraseCachedRelation(tname);
+      if (tp) {
+        ctx.EraseCachedRelation(*tp);
+      }
+      return TagResult("ALTER TABLE");
+    }
+    case AlterTableAction::Kind::kAddColumn: {
+      if (!act.added_column.has_value()) {
+        return FailInvCode(&last_error_, "ADD COLUMN requires a column");
+      }
+      RETURN_IF_FAIL(GetDbTableOrErr(*database_, ctx, phys, tname, &last_error_)
+                         .GetStatus());
+      if (const Status st = database_->AddColumn(ctx, phys, *act.added_column,
+                                                 act.if_not_exists);
+          !st.ok()) {
+        return PropagateErr(&last_error_, st);
+      }
       ctx.EraseCachedRelation(tname);
       if (tp) {
         ctx.EraseCachedRelation(*tp);

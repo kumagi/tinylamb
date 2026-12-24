@@ -160,11 +160,18 @@ enum class StatementType : uint8_t {
   kCreateConstant,
 };
 
+struct UniqueConstraintDef {
+  std::string name;
+  std::vector<std::string> columns;
+};
+
 struct AlterTableAction {
-  enum class Kind : uint8_t { kRenameTo, kRenameColumn };
+  enum class Kind : uint8_t { kRenameTo, kRenameColumn, kAddColumn };
   Kind kind{Kind::kRenameTo};
   std::string new_name, old_column;
   bool if_exists{false};
+  bool if_not_exists{false};
+  std::optional<Column> added_column;
 };
 
 inline std::string StatementTypeName(StatementType t) {
@@ -239,6 +246,13 @@ class AlterTableStatement : public Statement {
   [[nodiscard]] const std::string& TableName() const { return table_name_; }
   [[nodiscard]] const AlterTableAction& Action() const { return action_; }
   void Dump(std::ostream& o) const override {
+    if (action_.kind == AlterTableAction::Kind::kAddColumn) {
+      o << "table=" << table_name_ << " action=add-column ";
+      if (action_.added_column.has_value()) {
+        o << *action_.added_column;
+      }
+      return;
+    }
     const bool col = action_.kind == AlterTableAction::Kind::kRenameColumn;
     o << "table=" << table_name_
       << " action=" << (col ? "rename-column " : "rename-to ");
@@ -383,6 +397,13 @@ class CreateTableStatement : public Statement {
       const {
     return check_constraints_;
   }
+  void SetUniqueConstraints(std::vector<UniqueConstraintDef> uniques) {
+    unique_constraints_ = std::move(uniques);
+  }
+  [[nodiscard]] const std::vector<UniqueConstraintDef>& UniqueConstraints()
+      const {
+    return unique_constraints_;
+  }
   void Dump(std::ostream& o) const override {
     o << "table=" << table_name_ << (is_temp_ ? " temp" : "")
       << (if_not_exists_ ? " if_not_exists" : "")
@@ -417,6 +438,14 @@ class CreateTableStatement : public Statement {
         o << " NOT ENFORCED";
       }
     }
+    for (const UniqueConstraintDef& uc : unique_constraints_) {
+      if (!uc.name.empty()) {
+        o << " CONSTRAINT " << uc.name;
+      }
+      o << " UNIQUE (";
+      stmt_detail::DumpJoin(o, uc.columns);
+      o << ')';
+    }
     o << (as_query_ ? " AS SELECT" : "");
   }
 
@@ -431,6 +460,7 @@ class CreateTableStatement : public Statement {
   std::string engine_;
   std::vector<std::string> primary_key_columns_;
   std::vector<CheckConstraintDef> check_constraints_;
+  std::vector<UniqueConstraintDef> unique_constraints_;
 };
 
 class CreateMaterializedViewStatement : public Statement {

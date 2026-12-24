@@ -1163,11 +1163,22 @@ TEST(GoogleSqlAstTest, UnsupportedStatementKindsThrow) {
   // row-layout actions are rejected with a dedicated diagnostic naming the
   // unsupported action (not the generic unsupported-statement text).
   {
-    const std::string message = ThrowMessage(
-        [] { VisitSqlOrThrow("ALTER TABLE t ADD COLUMN b INT64;"); });
-    EXPECT_NE(message.find("ALTER TABLE ADD COLUMN is not supported"),
+    const std::string message =
+        ThrowMessage([] { VisitSqlOrThrow("ALTER TABLE t DROP COLUMN b;"); });
+    EXPECT_NE(message.find("ALTER TABLE DROP COLUMN is not supported"),
               std::string::npos)
         << message;
+  }
+  {
+    const std::unique_ptr<Statement> statement =
+        VisitSqlOrThrow("ALTER TABLE t ADD COLUMN b INT64;");
+    const auto* alter =
+        dynamic_cast<const AlterTableStatement*>(statement.get());
+    ASSERT_NE(alter, nullptr);
+    EXPECT_EQ(alter->TableName(), "t");
+    EXPECT_EQ(alter->Action().kind, AlterTableAction::Kind::kAddColumn);
+    ASSERT_TRUE(alter->Action().added_column.has_value());
+    EXPECT_EQ(alter->Action().added_column->Name().name, "b");
   }
   {
     const std::unique_ptr<Statement> statement =

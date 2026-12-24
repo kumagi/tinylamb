@@ -659,14 +659,15 @@ std::pair<VT, TypeTag> ParseType(SV type_name) {
   };
   static constexpr std::array<G, 9> kG = {{
       {" FLOAT64 DOUBLE FLOAT FLOAT32 REAL ", VT::kDouble, TT::kDouble},
-      {" NUMERIC BIGNUMERIC DECIMAL BIGDECIMAL ", VT::kNumeric, TT::kNumeric},
+      {" NUMERIC BIGNUMERIC DECIMAL DEC BIGDECIMAL ", VT::kNumeric,
+       TT::kNumeric},
       {" BYTES VECTOR ", VT::kBytes, TT::kBytes},
       {" DATE ", VT::kDate, TT::kDate},
       {" TIMESTAMP ", VT::kTimestamp, TT::kTimestamp},
       {" DATETIME ", VT::kDatetime, TT::kDatetime},
       {" TIME ", VT::kTime, TT::kTime},
       {" INTERVAL ", VT::kInterval, TT::kInterval},
-      {" STRUCT STRING VARCHAR UUID CHAR TEXT JSON ", VT::kVarChar,
+      {" STRUCT STRING VARCHAR UUID CHAR CHARACTER TEXT JSON ", VT::kVarChar,
        TT::kVarChar},
   }};
   const std::string needle = " " + u + " ";
@@ -692,11 +693,12 @@ Status ValidateIntWidth(SV upper, int64_t v, bool is_unsigned = false) {
     constexpr B(SV uu, const char* ll, int64_t ms, uint64_t mu)
         : u(uu), l(ll), min_s(ms), max_u(mu) {}
   };
-  static constexpr std::array<B, 8> kB = {{
+  static constexpr std::array<B, 9> kB = {{
       {"INT64", "int64", std::numeric_limits<int64_t>::min(),
        std::numeric_limits<int64_t>::max()},
       {"INT32", "int32", -2147483648LL, 2147483647ULL},
       {"INT16", "int16", -32768, 32767ULL},
+      {"SMALLINT", "smallint", -32768, 32767ULL},
       {"INT8", "int8", -128, 127ULL},
       {"UINT64", "uint64", 0, std::numeric_limits<uint64_t>::max()},
       {"UINT32", "uint32", 0, 4294967295ULL},
@@ -749,7 +751,7 @@ Status ParseLengthParam(SV upper_type, std::optional<uint64_t>* max_len) {
     return Status::kSuccess;
   }
   if (base != "STRING" && base != "VARCHAR" && base != "CHAR" &&
-      base != "BYTES") {
+      base != "CHARACTER" && base != "BYTES") {
     return Inv("type " + std::string(base) +
                " does not accept type parameters");
   }
@@ -774,14 +776,14 @@ Status ParseNumericParams(SV upper_type, ParsedNumericParams* out) {
   bool has_parens = false;
   if (const size_t open = upper_type.find('('); open != kNpos) {
     base = TrimWs(upper_type.substr(0, open));
-    if (base != "NUMERIC" && base != "DECIMAL" && base != "BIGNUMERIC" &&
-        base != "BIGDECIMAL") {
+    if (base != "NUMERIC" && base != "DECIMAL" && base != "DEC" &&
+        base != "BIGNUMERIC" && base != "BIGDECIMAL") {
       return Inv("type " + std::string(base) +
                  " does not accept type parameters");
     }
   }
   RETURN_IF_FAIL(SplitTypeParens(upper_type, &base, &inner, &has_parens));
-  out->is_numeric = (base == "NUMERIC" || base == "DECIMAL");
+  out->is_numeric = (base == "NUMERIC" || base == "DECIMAL" || base == "DEC");
   out->is_bignumeric = (base == "BIGNUMERIC" || base == "BIGDECIMAL");
   if (!has_parens) {
     return Status::kSuccess;

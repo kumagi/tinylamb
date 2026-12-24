@@ -2013,4 +2013,148 @@ TEST_F(SqlUdfTest,
   EXPECT_EQ(ro.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlUdfTest, StandardSqlTypesAndPredicates) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE std_types ("
+         "a SMALLINT, "
+         "b DOUBLE PRECISION, "
+         "c FLOAT(2), "
+         "d FLOAT(40), "
+         "e DEC(6, 2), "
+         "f DEC, "
+         "g CHARACTER(8), "
+         "h CHARACTER VARYING(16), "
+         "i CHAR VARYING(16), "
+         "j TIMESTAMP WITHOUT TIME ZONE, "
+         "k TIMESTAMP WITH TIME ZONE, "
+         "l TIME WITHOUT TIME ZONE, "
+         "m TIME WITH TIME ZONE)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO std_types VALUES ("
+         "10, 1.5, 2.5, 3.5, 12.34, 5, 'a%b', 'foo', "
+         "'bar', DATETIME '2016-03-26 01:02:03', "
+         "TIMESTAMP '2016-03-26 01:02:03+00', "
+         "TIME '01:02:03', TIME '01:02:03')");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO std_types VALUES ("
+         "20, 2.5, 3.5, 4.5, 23.45, 6, 'axxb', 'oo', "
+         "'baz', DATETIME '2016-03-26 01:02:03', "
+         "TIMESTAMP '2016-03-26 01:02:03+00', "
+         "TIME '01:02:03', TIME '01:02:03')");
+
+  const auto cast_dt = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT CAST('2016-03-26 01:02:03' AS TIMESTAMP WITHOUT TIME ZONE), "
+      "CAST(CAST('2016-03-26 01:02:03' AS TIMESTAMP WITHOUT TIME ZONE) AS "
+      "DATE), "
+      "CAST(CAST('2016-03-26 01:02:03' AS TIMESTAMP WITHOUT TIME ZONE) AS "
+      "VARCHAR), "
+      "CAST(42 AS SMALLINT), CAST(12.5 AS DEC(5, 1)), CAST('hi' AS "
+      "CHARACTER(4))");
+  const auto agg_all = RunSql(
+      engine_.get(), context_.get(),
+      "SELECT AVG(ALL a), COUNT(ALL a), SUM(ALL a), MIN(ALL a), MAX(ALL a) "
+      "FROM std_types");
+  const auto between_sym =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT a FROM std_types WHERE a BETWEEN SYMMETRIC 15 AND 5");
+  const auto not_between_sym =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT a FROM std_types WHERE a NOT BETWEEN SYMMETRIC 15 AND 5");
+  const auto between_asym =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT a FROM std_types WHERE a BETWEEN ASYMMETRIC 5 AND 15");
+  const auto like_esc =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT g FROM std_types WHERE g LIKE 'a!%b' ESCAPE '!'");
+  const auto not_like_esc =
+      RunSql(engine_.get(), context_.get(),
+             "SELECT g FROM std_types WHERE g NOT LIKE 'a!%b' ESCAPE '!'");
+  const auto cur_tm = RunSql(engine_.get(), context_.get(),
+                             "SELECT CURRENT_TIME(0), CURRENT_TIMESTAMP(0)");
+
+  ASSERT_EQ(cast_dt.size(), 1U);
+  EXPECT_EQ(cast_dt[0][0].type, ValueType::kDatetime);
+  EXPECT_EQ(cast_dt[0][1].type, ValueType::kDate);
+  EXPECT_EQ(cast_dt[0][2], Value("2016-03-26 01:02:03"));
+  EXPECT_EQ(cast_dt[0][3], Value(int64_t{42}));
+  EXPECT_EQ(cast_dt[0][5], Value("hi"));
+  EXPECT_EQ(
+      agg_all,
+      (std::vector<Row>{Row({Value(15.0), Value(int64_t{2}), Value(int64_t{30}),
+                             Value(int64_t{10}), Value(int64_t{20})})}));
+  EXPECT_EQ(between_sym, (std::vector<Row>{Row({Value(int64_t{10})})}));
+  EXPECT_EQ(not_between_sym, (std::vector<Row>{Row({Value(int64_t{20})})}));
+  EXPECT_EQ(between_asym, (std::vector<Row>{Row({Value(int64_t{10})})}));
+  EXPECT_EQ(like_esc, (std::vector<Row>{Row({Value("a%b")})}));
+  EXPECT_EQ(not_like_esc, (std::vector<Row>{Row({Value("axxb")})}));
+  ASSERT_EQ(cur_tm.size(), 1U);
+  EXPECT_EQ(cur_tm[0][0].type, ValueType::kTime);
+  EXPECT_EQ(cur_tm[0][1].type, ValueType::kTimestamp);
+}
+
+TEST_F(SqlUdfTest, StandardDdlConstraintsAndAlterTableAddColumn) {
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ddl_parent ("
+         "a INT CONSTRAINT c_nn NOT NULL, "
+         "b INT NOT NULL, "
+         "CONSTRAINT c_uab UNIQUE (a, b))");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ddl_child ("
+         "c INT NOT NULL, "
+         "d INT NOT NULL, "
+         "CONSTRAINT c_fk FOREIGN KEY (c, d) REFERENCES ddl_parent (b, a) "
+         "ON DELETE NO ACTION ON UPDATE NO ACTION)");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ddl_inline ("
+         "id INT CONSTRAINT c_pk PRIMARY KEY, "
+         "u INT CONSTRAINT c_u UNIQUE, "
+         "v INT CONSTRAINT c_ck CHECK (v > 0))");
+  RunSql(engine_.get(), context_.get(),
+         "CREATE TABLE ddl_comp_pk ("
+         "x INT NOT NULL, y INT NOT NULL, "
+         "CONSTRAINT c_cpk PRIMARY KEY (x, y))");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO ddl_parent VALUES (1, 2)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO ddl_child VALUES (2, 1)");
+  RunSql(
+      engine_.get(), context_.get(),
+      "INSERT INTO ddl_inline VALUES (1, 10, 5), (2, NULL, 6), (3, NULL, 7)");
+  RunSql(engine_.get(), context_.get(),
+         "INSERT INTO ddl_comp_pk VALUES (1, 1)");
+
+  EXPECT_THROW(RunSql(engine_.get(), context_.get(),
+                      "INSERT INTO ddl_parent VALUES (1, 2)"),
+               std::runtime_error);
+  EXPECT_THROW(RunSql(engine_.get(), context_.get(),
+                      "INSERT INTO ddl_child VALUES (9, 9)"),
+               std::runtime_error);
+  EXPECT_THROW(RunSql(engine_.get(), context_.get(),
+                      "INSERT INTO ddl_inline VALUES (4, 10, 5)"),
+               std::runtime_error);
+  EXPECT_THROW(RunSql(engine_.get(), context_.get(),
+                      "INSERT INTO ddl_inline VALUES (5, 20, 0)"),
+               std::runtime_error);
+  EXPECT_THROW(RunSql(engine_.get(), context_.get(),
+                      "INSERT INTO ddl_comp_pk VALUES (1, 1)"),
+               std::runtime_error);
+
+  RunSql(engine_.get(), context_.get(), "CREATE TABLE alter_t (a INT)");
+  RunSql(engine_.get(), context_.get(), "INSERT INTO alter_t VALUES (1), (2)");
+  RunSql(engine_.get(), context_.get(), "ALTER TABLE alter_t ADD b INT");
+  RunSql(engine_.get(), context_.get(),
+         "ALTER TABLE alter_t ADD COLUMN c INT DEFAULT 7");
+  RunSql(engine_.get(), context_.get(),
+         "ALTER TABLE alter_t ADD COLUMN IF NOT EXISTS c INT");
+
+  EXPECT_THROW(RunSql(engine_.get(), context_.get(),
+                      "ALTER TABLE alter_t ADD COLUMN d INT NOT NULL"),
+               std::runtime_error);
+  const auto rows = RunSql(engine_.get(), context_.get(),
+                           "SELECT a, b, c FROM alter_t ORDER BY a");
+
+  EXPECT_EQ(rows, (std::vector<Row>{
+                      Row({Value(int64_t{1}), Value(), Value(int64_t{7})}),
+                      Row({Value(int64_t{2}), Value(), Value(int64_t{7})})}));
+}
+
 }  // namespace tinylamb

@@ -160,8 +160,8 @@ void ExpectTileMatchesAstValues(ScalarFunctionId id,
 TEST(TileBuiltinTest, RegistryCoversAll286DeclaredIdsAndRejectsMissingSpecs) {
   using enum ScalarFunctionId;
 
-  EXPECT_EQ(TileBuiltinRegistry::kTotalDeclaredCount, 286U);
-  EXPECT_EQ(TileBuiltinRegistry::Entries().size(), 286U);
+  EXPECT_EQ(TileBuiltinRegistry::kTotalDeclaredCount, 287U);
+  EXPECT_EQ(TileBuiltinRegistry::Entries().size(), 287U);
   EXPECT_FALSE(SupportsTileBuiltin(kUnknown));
   EXPECT_EQ(DescribeTileBuiltin(kUnknown).kind, TileBuiltinKind::kUnsupported);
   EXPECT_FALSE(SupportsTileBuiltin(static_cast<ScalarFunctionId>(9999)));

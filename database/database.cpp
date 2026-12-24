@@ -3316,6 +3316,85 @@ Status Database::RenameColumn(TransactionContext& ctx,
   return Status::kSuccess;
 }
 
+Status Database::AddColumn(TransactionContext& ctx, std::string_view table_name,
+                           const Column& col, bool if_not_exists) {
+  if (col.Name().name.empty()) {
+    return Err(StatusCode::kInvalidArgument,
+               "ADD COLUMN requires a non-empty column name");
+  }
+  std::scoped_lock lock(catalog_mu_);
+  ASSIGN_OR_RETURN(Table, tbl, GetTable(ctx, table_name));
+  const std::string canonical(tbl.GetSchema().Name());
+  for (size_t i = 0; i < tbl.GetSchema().ColumnCount(); ++i) {
+    if (IdentifierEquals(tbl.GetSchema().GetColumn(i).Name().name,
+                         col.Name().name)) {
+      if (if_not_exists) {
+        return Status::kSuccess;
+      }
+      return Err(
+          StatusCode::kAlreadyExists,
+          "column " + col.Name().name + " already exists in " + canonical);
+    }
+  }
+  const std::optional<Value> default_val = col.DefaultValue();
+  std::vector<std::pair<RowPosition, Row>> existing;
+  for (auto it = tbl.BeginFullScan(ctx.txn_); it.IsValid(); ++it) {
+    if (col.IsNotNull() && !default_val.has_value()) {
+      return Err(StatusCode::kInvalidArgument,
+                 "cannot add NOT NULL column " + col.Name().name +
+                     " without DEFAULT to non-empty table " + canonical);
+    }
+    existing.emplace_back(it.Position(), *it);
+    if (!it.GetStatus().ok()) {
+      return it.GetStatus();
+    }
+  }
+  std::vector<Column> new_cols;
+  new_cols.reserve(tbl.GetSchema().ColumnCount() + 1);
+  for (size_t i = 0; i < tbl.GetSchema().ColumnCount(); ++i) {
+    new_cols.push_back(tbl.GetSchema().GetColumn(i));
+  }
+  new_cols.push_back(col);
+  Table updated = tbl;
+  updated.schema_ = Schema(canonical, std::move(new_cols));
+  if (!existing.empty()) {
+    const Value fill = default_val.has_value() ? *default_val : Value();
+    for (const auto& [pos, _] : existing) {
+      const Status del_st = tbl.Delete(ctx.txn_, pos);
+      if (!del_st.ok()) {
+        ctx.txn_.MarkFailed();
+        return del_st;
+      }
+    }
+    for (auto& [_, row] : existing) {
+      std::vector<Value> vals;
+      vals.reserve(row.Count() + 1);
+      for (size_t i = 0; i < row.Count(); ++i) {
+        vals.push_back(row[i]);
+      }
+      vals.push_back(fill);
+      const Status ins_st =
+          updated.Insert(ctx.txn_, Row(std::move(vals))).GetStatus();
+      if (!ins_st.ok()) {
+        ctx.txn_.MarkFailed();
+        return ins_st;
+      }
+    }
+    updated.RebuildLSTableStore(ctx.txn_);
+  }
+  ASSIGN_OR_RETURN(std::string, encoded, TryEncode(updated));
+  RETURN_IF_FAIL(catalog_.Update(ctx.txn_, canonical, encoded));
+  RETURN_IF_FAIL(DeleteTableStatistics(statistics_, ctx.txn_, canonical,
+                                       tbl.GetSchema().ColumnCount()));
+  TableStatistics new_stat(updated.GetSchema());
+  RETURN_IF_FAIL(
+      WriteSplitStatistics(statistics_, ctx.txn_, canonical, new_stat));
+  InvalidateSharedStatsCache(0, std::span<const std::string>(&canonical, 1));
+  ctx.EraseCachedRelation(canonical);
+  MarkCatalogMutated(ctx);
+  return Status::kSuccess;
+}
+
 Status Database::FinalizeIndexCatalogUpdate(
     TransactionContext& ctx, Table& tbl, const std::string& canonical,
     uint64_t before_schema_epoch, uint64_t pre_build_incarnation,

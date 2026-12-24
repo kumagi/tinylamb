@@ -2429,6 +2429,47 @@ ValOr EvalControlAndStructBuiltin(const string& name, const Vals& av, SF id,
     LET(Value, hi, EvalBin(BO::kLessThanEquals, av[0], av[2]));
     return EvalBin(BO::kAnd, lo, hi);
   }
+  if (id == SF::kInternalLikeEscape) {
+    TRY(CheckArity(av, 3, "__like_escape"));
+    NULL_IF(av[0].IsNull() || av[1].IsNull() || av[2].IsNull());
+    FAIL_IF(!IsStr(av[0]) || !IsStr(av[1]) || !IsStr(av[2]),
+            "LIKE ESCAPE requires string operands");
+    const SV esc = Sv(av[2]);
+    FAIL_IF(esc.empty() || Utf8SequenceLength(static_cast<unsigned char>(
+                               esc[0])) != esc.size(),
+            "LIKE ESCAPE string must be a single character");
+    const SV pat = Sv(av[1]);
+    string translated;
+    translated.reserve(pat.size());
+    for (size_t i = 0; i < pat.size();) {
+      const size_t step =
+          std::min(Utf8SequenceLength(static_cast<unsigned char>(pat[i])),
+                   pat.size() - i);
+      const SV ch = pat.substr(i, step);
+      if (ch == esc) {
+        i += step;
+        FAIL_IF(i >= pat.size(), "LIKE pattern ends with escape character");
+        const size_t nstep =
+            std::min(Utf8SequenceLength(static_cast<unsigned char>(pat[i])),
+                     pat.size() - i);
+        const SV nch = pat.substr(i, nstep);
+        if (nch == "%" || nch == "_" || nch == "\\") {
+          translated.push_back('\\');
+        }
+        translated.append(nch);
+        i += nstep;
+      } else if (ch == "\\") {
+        translated.append("\\\\");
+        i += step;
+      } else {
+        translated.append(ch);
+        i += step;
+      }
+    }
+    return EvalBin(
+        BO::kLike, av[0],
+        Value(std::move(translated)).WithCollation(av[1].Collation()));
+  }
   if (In(id, SF::kIfnull, SF::kCoalesce)) {
     FAIL_IF(id == SF::kIfnull && av.size() != 2, "IFNULL requires 2 arguments");
     TT common = TT::kInvalid;
@@ -4105,7 +4146,14 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
   RET_IF(id >= SF::kExtractDate && id <= SF::kExtractOther,
          EvalExtractTemporal(id, name_view, av));
   if (id == SF::kCurrentTimestamp) {
-    FAIL_IF(!av.empty(), "CURRENT_TIMESTAMP takes no arguments");
+    FAIL_IF(av.size() > 1, "CURRENT_TIMESTAMP takes at most 1 argument");
+    if (av.size() == 1) {
+      NULL_IF(av[0].IsNull());
+      FAIL_IF(!IsInt(av[0]), "CURRENT_TIMESTAMP precision must be an integer");
+      const int64_t prec = Iv(av[0]);
+      FAIL_IF(prec < 0 || prec > 9,
+              "CURRENT_TIMESTAMP precision out of range (0..9)");
+    }
     const auto now =
         chrono::system_clock::to_time_t(chrono::system_clock::now());
     return Value::TryTimestamp(ToI64(now), 0);
@@ -4115,6 +4163,15 @@ ValOr EvalTemporalBuiltin(const string& name, const Vals& av, SF id,
         id == SF::kCurrentDatetime
             ? "CURRENT_DATETIME"
             : (id == SF::kCurrentDate ? "CURRENT_DATE" : "CURRENT_TIME");
+    if (id == SF::kCurrentTime && av.size() == 1 && IsInt(av[0])) {
+      const int64_t prec = Iv(av[0]);
+      FAIL_IF(prec < 0 || prec > 9,
+              "CURRENT_TIME precision out of range (0..9)");
+      std::tm t{};
+      LET(bool, ok, ResolveCurrentLocalTm({}, lbl, &t));
+      NULL_IF(!ok);
+      return CivilToTimeVal(TmToCt(t));
+    }
     std::tm t{};
     LET(bool, ok, ResolveCurrentLocalTm(av, lbl, &t));
     NULL_IF(!ok);
