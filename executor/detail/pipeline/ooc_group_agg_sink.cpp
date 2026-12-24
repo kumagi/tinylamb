@@ -5160,7 +5160,7 @@ struct OocGroupAggSink::CompactState {
     const uint16_t salt = HashSalt(hash);
     size_t idx = HashSpec::Bucket(hash, mask);
     while (buckets[idx].gid != kEmptyBucket &&
-           (buckets[idx].salt != salt || key_hashes[buckets[idx].gid] != hash ||
+           (buckets[idx].salt != salt ||
             !KeysMatch(buckets[idx].gid, kvals, null_mask, strs))) {
       idx = (idx + 1) & mask;
     }
@@ -11759,22 +11759,56 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
   int64_t last_pair_k1 = 0;
   uint8_t last_pair_null = 0;
   uint32_t last_pair_gid = CompactState::kEmptyBucket;
-  const bool use_prefetch_i64 = !surrogate_active_ && !use_varchar_keys &&
-                                ng == 1 && !compact_->dense_active &&
-                                compact_->buckets.size() >= 16384 &&
-                                !key_all_null[0] && key_ptrs[0] != nullptr;
-  if (use_prefetch_i64) {
+  const bool use_prefetch = !surrogate_active_ && !compact_->dense_active &&
+                            compact_->buckets.size() >= 16384 && ng > 0;
+  if (use_prefetch) {
     compact_hashes_.resize(active_rows);
-    const int64_t* kp = key_ptrs[0];
-    const bool hn = key_has_nulls[0];
-    for (size_t i = 0; i < active_rows; ++i) {
-      const size_t pr = rows[i];
-      const bool isn = hn && key_is_null(0, pr);
-      const int64_t kv = isn ? 0 : kp[pr];
-      const uint16_t nm = isn ? uint16_t{1} : uint16_t{0};
-      compact_hashes_[i] = CompactState::MixKey(&kv, nm, 1);
+    if (!use_varchar_keys && ng == 1 && !key_all_null[0] &&
+        key_ptrs[0] != nullptr) {
+      const int64_t* kp = key_ptrs[0];
+      const bool hn = key_has_nulls[0];
+      for (size_t i = 0; i < active_rows; ++i) {
+        const size_t pr = rows[i];
+        const bool isn = hn && key_is_null(0, pr);
+        const int64_t kv = isn ? 0 : kp[pr];
+        const uint16_t nm = isn ? uint16_t{1} : uint16_t{0};
+        compact_hashes_[i] = CompactState::MixKey(&kv, nm, 1);
+      }
+    } else {
+      for (size_t i = 0; i < active_rows; ++i) {
+        uint16_t nm = 0;
+        size_t es = 0;
+        load_key(rows[i], &nm, &es);
+        compact_hashes_[i] =
+            es > 0 ? CompactState::MixKeyWithStrings(kvals.data(), kstrs.data(),
+                                                     nm, ng,
+                                                     compact_->key_types.data())
+                   : CompactState::MixKey(kvals.data(), nm, ng);
+      }
     }
   }
+  auto prefetch_ahead = [&](size_t cur_i, size_t limit_i,
+                            auto&& index_at) noexcept {
+    if (!use_prefetch || compact_->buckets.empty()) return;
+    const size_t bmask = compact_->buckets.size() - 1;
+    if (cur_i + 8 < limit_i) {
+      __builtin_prefetch(&compact_->buckets[HashSpec::Bucket(
+                             compact_hashes_[index_at(cur_i + 8)], bmask)],
+                         0, 1);
+    }
+    if (cur_i + 4 < limit_i) {
+      const uint32_t pgid =
+          compact_
+              ->buckets[HashSpec::Bucket(compact_hashes_[index_at(cur_i + 4)],
+                                         bmask)]
+              .gid;
+      if (pgid != CompactState::kEmptyBucket) {
+        __builtin_prefetch(&compact_->keys[static_cast<size_t>(pgid) * ng], 0,
+                           1);
+        __builtin_prefetch(compact_->GroupPtr(pgid), 0, 1);
+      }
+    }
+  };
   auto insert_missing_key = [&](size_t idx, uint16_t null_mask,
                                 size_t extra_str_bytes, bool* flushed_out,
                                 bool* inserted_out = nullptr) -> Status {
@@ -11824,7 +11858,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
     } else {
       const bool has_arena_str = extra_str_bytes > 0;
       const uint64_t khash =
-          use_prefetch_i64
+          use_prefetch
               ? compact_hashes_[idx]
               : (has_arena_str
                      ? CompactState::MixKeyWithStrings(
@@ -12462,22 +12496,14 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
             continue;
           }
           const uint64_t khash =
-              use_prefetch_i64
+              use_prefetch
                   ? compact_hashes_[idx]
                   : (has_arena_str
                          ? CompactState::MixKeyWithStrings(
                                kvals.data(), kstrs.data(), null_mask, ng,
                                compact_->key_types.data())
                          : CompactState::MixKey(kvals.data(), null_mask, ng));
-          if (use_prefetch_i64 && idx + 8 < active_rows &&
-              !compact_->buckets.empty()) {
-            const size_t bmask = compact_->buckets.size() - 1;
-            __builtin_prefetch(
-                &compact_
-                     ->buckets[static_cast<size_t>(compact_hashes_[idx + 8]) &
-                               bmask],
-                0, 1);
-          }
+          prefetch_ahead(idx, active_rows, [](size_t i) { return i; });
           const auto* strings = has_arena_str ? kstrs.data() : nullptr;
           gid = compact_->Locate(kvals.data(), null_mask, khash, strings).gid;
         }
@@ -12513,15 +12539,8 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           RETURN_IF_FAIL(CheckOocCancel(ctx));
         }
         const size_t idx = compact_miss_buf_[mi];
-        if (use_prefetch_i64 && mi + 8 < compact_miss_buf_.size() &&
-            !compact_->buckets.empty()) {
-          const size_t bmask = compact_->buckets.size() - 1;
-          const size_t p_idx = compact_miss_buf_[mi + 8];
-          __builtin_prefetch(
-              &compact_->buckets[static_cast<size_t>(compact_hashes_[p_idx]) &
-                                 bmask],
-              0, 1);
-        }
+        prefetch_ahead(mi, compact_miss_buf_.size(),
+                       [&](size_t i) { return compact_miss_buf_[i]; });
         uint16_t null_mask = 0;
         size_t extra_str_bytes = 0;
         load_key(rows[idx], &null_mask, &extra_str_bytes);
@@ -12562,14 +12581,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           compact_gids_[idx] = last_pair_gid;
           continue;
         }
-        if (use_prefetch_i64 && idx + 8 < active_rows &&
-            !compact_->buckets.empty()) {
-          const size_t bmask = compact_->buckets.size() - 1;
-          __builtin_prefetch(
-              &compact_->buckets[static_cast<size_t>(compact_hashes_[idx + 8]) &
-                                 bmask],
-              0, 1);
-        }
+        prefetch_ahead(idx, active_rows, [](size_t i) { return i; });
         if (group_limit_stop && !partition_.Partitioned() &&
             compact_->Size() >= *output_limit_) {
           uint32_t gid = CompactState::kEmptyBucket;
@@ -12579,7 +12591,7 @@ Status OocGroupAggSink::TryConsumeCompactChunk(
           } else {
             const bool has_arena_str = extra_str_bytes > 0;
             const uint64_t khash =
-                use_prefetch_i64
+                use_prefetch
                     ? compact_hashes_[idx]
                     : (has_arena_str
                            ? CompactState::MixKeyWithStrings(
