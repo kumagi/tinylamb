@@ -5325,6 +5325,107 @@ class DmlFreshnessTrackerExecutor final : public ExecutorBase {
   uint64_t recorded_rows_{0};
   size_t batches_seen_{0};
 };
+
+// Collects distinct lowercased catalog table names referenced anywhere inside
+// `root` (including CTEs, derived sources, nested joins, subqueries, and set
+// operation branches), excluding lexically shadowed CTE references.
+vector<string> CollectReferencedPhysicalTables(const SelStmt& root) {
+  vector<string> out;
+  unordered_set<string> seen_tbls;
+  unordered_set<const SelStmt*> seen_stmts;
+  auto add_tbl = [&](string_view name) {
+    if (name.empty()) {
+      return;
+    }
+    string lower = AsciiToLower(name);
+    if (seen_tbls.insert(lower).second) {
+      out.push_back(std::move(lower));
+    }
+  };
+  auto walk_stmt = [&](auto&& self, const SelStmt& st,
+                       const unordered_set<string>& outer_ctes) -> void {
+    if (!seen_stmts.insert(&st).second) {
+      return;
+    }
+    unordered_set<string> local_ctes = outer_ctes;
+    for (const auto& [cte_name, _] : st.WithQueries()) {
+      local_ctes.insert(AsciiToLower(cte_name));
+    }
+    for (const auto& [cte_name, body] : st.WithQueries()) {
+      if (!body) {
+        continue;
+      }
+      const string low_name = AsciiToLower(cte_name);
+      if (st.IsRecursiveWith(cte_name) || outer_ctes.contains(low_name)) {
+        self(self, *body, local_ctes);
+      } else {
+        unordered_set<string> body_ctes = local_ctes;
+        body_ctes.erase(low_name);
+        self(self, *body, body_ctes);
+      }
+    }
+    auto walk_expr = [&](const Expr& expr) {
+      if (!expr) {
+        return;
+      }
+      (void)AnyExpressionNode(expr, [&](const Expr& node) {
+        if (node && node->Type() == TT::kQueryExp &&
+            node->AsQueryExpression().Query()) {
+          self(self, *node->AsQueryExpression().Query(), local_ctes);
+        }
+        return false;
+      });
+    };
+    auto walk_src = [&](auto&& self_src, const SelSrc& ss) -> void {
+      if (!ss.table.empty() && !local_ctes.contains(AsciiToLower(ss.table))) {
+        add_tbl(ss.table);
+      }
+      if (ss.query) {
+        self(self, *ss.query, local_ctes);
+      }
+      for (const SelSrc& ns : ss.nested_sources) {
+        self_src(self_src, ns);
+      }
+      walk_expr(ss.unnest);
+      walk_expr(ss.join_condition);
+    };
+    for (const SelSrc& ss : st.Sources()) {
+      walk_src(walk_src, ss);
+    }
+    for (const NamedExpr& ne : st.SelectList()) {
+      walk_expr(ne.expression);
+    }
+    walk_expr(st.WhereClause());
+    walk_expr(st.Having());
+    walk_expr(st.Qualify());
+    for (const Expr& g : st.GroupBy()) {
+      walk_expr(g);
+    }
+    for (const Expr& d : st.DistinctOn()) {
+      walk_expr(d);
+    }
+    for (const auto& o : st.OrderBy()) {
+      walk_expr(o.expression);
+    }
+    for (const auto& br : st.UnionAll()) {
+      if (br) {
+        self(self, *br, local_ctes);
+      }
+    }
+    if (const auto& tree = st.GetSetOperationTree()) {
+      if (tree->first) {
+        self(self, *tree->first, local_ctes);
+      }
+      for (const auto& br : tree->branches) {
+        if (br) {
+          self(self, *br, local_ctes);
+        }
+      }
+    }
+  };
+  walk_stmt(walk_stmt, root, {});
+  return out;
+}
 }  // namespace
 
 Executor SqlEngine::MaybeWrapDmlFreshnessTracker(TxnCtx& ctx, Executor exec) {
@@ -6412,12 +6513,21 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
            st.GetCode() == SC::kMemoryLimitExceeded ||
            st.GetCode() == SC::kNoSpace;
   };
+  OptimizerOptions setop_opt_opts = BuildOptimizerOptions();
+  {
+    const vector<string> q_phys = CollectReferencedPhysicalTables(select);
+    bool has_any_mv = false;
+    PopulateMatViewCandidates(ctx, q_phys, &setop_opt_opts, &has_any_mv);
+    if (has_any_mv) {
+      clear_plan_cache_candidate();
+    }
+  }
   const auto try_opt_setop_body = [&]() -> StatusOr<bool> {
     if (ordered_concat || (select.HasLimit() && select.Limit() == 0)) {
       return false;
     }
-    auto opt_plan = TryOptimizeSetOperationPlan(root_plan, {}, ctx,
-                                                BuildOptimizerOptions());
+    auto opt_plan =
+        TryOptimizeSetOperationPlan(root_plan, {}, ctx, setop_opt_opts);
     if (opt_plan.HasValue() && opt_plan.Value() != nullptr) {
       root_plan = opt_plan.MoveValue();
       return true;
@@ -6518,8 +6628,8 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       }
       tail.limit_offset = select.Offset();
       tail.with_ties = select.WithTies();
-      auto opt_plan = TryOptimizeSetOperationPlan(root_plan, tail, ctx,
-                                                  BuildOptimizerOptions());
+      auto opt_plan =
+          TryOptimizeSetOperationPlan(root_plan, tail, ctx, setop_opt_opts);
       if (opt_plan.HasValue() && opt_plan.Value() != nullptr) {
         root_plan = opt_plan.MoveValue();
         return true;
@@ -6560,8 +6670,8 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
         tail.limit_count = select.Limit();
       }
       tail.limit_offset = select.Offset();
-      auto opt_plan = TryOptimizeSetOperationPlan(root_plan, tail, ctx,
-                                                  BuildOptimizerOptions());
+      auto opt_plan =
+          TryOptimizeSetOperationPlan(root_plan, tail, ctx, setop_opt_opts);
       if (opt_plan.HasValue() && opt_plan.Value() != nullptr) {
         root_plan = opt_plan.MoveValue();
         memo_ok = true;
@@ -10558,7 +10668,7 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         database_ == nullptr) {
       return nullopt;
     }
-    const bool may_cache_logical =
+    bool may_cache_logical =
         derived_plan_out == nullptr && !plan_cache_fingerprint_.empty() &&
         !dml_fold_applied_ && allow_snapshot_proof_scans_ &&
         IsCatalogClean(ctx, *database_) && !HasSessionLocalDefinitions() &&
@@ -10588,12 +10698,29 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     uint64_t logical_fill_catalog_id = 0;
     uint64_t logical_fill_epoch = 0;
     vector<pair<string, uint64_t>> logical_fill_stats_epochs;
+    const bool need_logical_tables =
+        may_cache_logical ||
+        (ce_feedback_ != nullptr && !ctx.HasUncommittedStatsUpdate()) ||
+        database_->HasAnyMaterializedViews();
+    vector<string> logical_phys_tables;
+    if (need_logical_tables) {
+      logical_phys_tables = CollectReferencedPhysicalTables(sel);
+    }
+    OptimizerOptions logical_opt_opts = BuildOptimizerOptions();
+    {
+      bool has_any_mv = false;
+      PopulateMatViewCandidates(ctx, logical_phys_tables, &logical_opt_opts,
+                                &has_any_mv);
+      if (has_any_mv) {
+        clear_plan_cache_candidate();
+        may_cache_logical = false;
+      }
+    }
     if (may_cache_logical ||
         (ce_feedback_ != nullptr && !ctx.HasUncommittedStatsUpdate())) {
       logical_fill_catalog_id = database_->CatalogInstanceId();
       logical_fill_epoch = database_->SchemaEpoch();
       unordered_set<string> seen_tbls;
-      unordered_set<const SelStmt*> seen_stmts;
       auto add_tbl = [&](string_view name) {
         if (name.empty()) {
           return;
@@ -10604,67 +10731,9 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
               lower, database_->TableStatsEpoch(lower));
         }
       };
-      auto walk_stmt = [&](auto&& self, const SelStmt& st) -> void {
-        if (!seen_stmts.insert(&st).second) {
-          return;
-        }
-        auto walk_expr = [&](const Expr& expr) {
-          if (!expr) {
-            return;
-          }
-          (void)AnyExpressionNode(expr, [&](const Expr& node) {
-            if (node && node->Type() == TT::kQueryExp &&
-                node->AsQueryExpression().Query()) {
-              self(self, *node->AsQueryExpression().Query());
-            }
-            return false;
-          });
-        };
-        for (const auto& [_, body] : st.WithQueries()) {
-          if (body) {
-            self(self, *body);
-          }
-        }
-        for (const SelSrc& ss : st.Sources()) {
-          add_tbl(ss.table);
-          if (ss.query) {
-            self(self, *ss.query);
-          }
-          walk_expr(ss.unnest);
-          walk_expr(ss.join_condition);
-        }
-        for (const NamedExpr& ne : st.SelectList()) {
-          walk_expr(ne.expression);
-        }
-        walk_expr(st.WhereClause());
-        walk_expr(st.Having());
-        walk_expr(st.Qualify());
-        for (const Expr& g : st.GroupBy()) {
-          walk_expr(g);
-        }
-        for (const Expr& d : st.DistinctOn()) {
-          walk_expr(d);
-        }
-        for (const auto& o : st.OrderBy()) {
-          walk_expr(o.expression);
-        }
-        for (const auto& br : st.UnionAll()) {
-          if (br) {
-            self(self, *br);
-          }
-        }
-        if (const auto& tree = st.GetSetOperationTree()) {
-          if (tree->first) {
-            self(self, *tree->first);
-          }
-          for (const auto& br : tree->branches) {
-            if (br) {
-              self(self, *br);
-            }
-          }
-        }
-      };
-      walk_stmt(walk_stmt, sel);
+      for (const string& tbl : logical_phys_tables) {
+        add_tbl(tbl);
+      }
       for (const auto& [name, tbl] : ctx.tables_) {
         add_tbl(tbl ? string_view(tbl->GetSchema().Name()) : string_view(name));
       }
@@ -10676,7 +10745,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         }
       }
     }
-    const OptimizerOptions logical_opt_opts = BuildOptimizerOptions();
     auto plan_or = TryOptimizeLogicalSelect(sel, database_, ce_feedback_.get(),
                                             ctx, logical_opt_opts);
     if (plan_or.HasValue() && plan_or.Value() != nullptr) {
@@ -12656,9 +12724,17 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
         sel.WithQueries().empty() && !HasSetOps(sel) &&
         sources_effectively_plain && outer_bridge_slice_eff &&
         !has_star_modifiers && database_ != nullptr) {
+      OptimizerOptions gw_opt_opts = BuildOptimizerOptions();
+      {
+        const vector<string> q_phys = CollectReferencedPhysicalTables(sel);
+        bool has_any_mv = false;
+        PopulateMatViewCandidates(ctx, q_phys, &gw_opt_opts, &has_any_mv);
+        if (has_any_mv) {
+          clear_plan_cache_candidate();
+        }
+      }
       auto gw_plan_or = TryOptimizeGroupedWindowSelect(
-          sel, derived_plans, database_, ce_feedback_.get(), ctx,
-          BuildOptimizerOptions());
+          sel, derived_plans, database_, ce_feedback_.get(), ctx, gw_opt_opts);
       if (gw_plan_or.HasValue() && gw_plan_or.Value() != nullptr) {
         clear_plan_cache_candidate();
         Plan gw_plan = gw_plan_or.MoveValue();

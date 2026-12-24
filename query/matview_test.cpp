@@ -738,4 +738,174 @@ TEST_F(MaterializedViewTest, SpjgSoundnessGuardsAndEdgeCases) {
             (std::vector<Row>{Row({Value(int64_t{777}), Value(int64_t{1})})}));
 }
 
+TEST_F(MaterializedViewTest,
+       OptimizeLogicalRoutesRewriteCteSubquerySetOpAndGroupedWindow) {
+  Run("CREATE TABLE mvl_dim (id INT64 PRIMARY KEY, region INT64 NOT NULL);");
+  Run("CREATE TABLE mvl_fact (id INT64 PRIMARY KEY, d_id INT64 NOT NULL, "
+      "cat INT64 NOT NULL, amt INT64 NOT NULL);");
+  std::string ins_dim = "INSERT INTO mvl_dim VALUES ";
+  for (int i = 0; i < 8; ++i) {
+    if (i > 0) ins_dim += ", ";
+    ins_dim += "(" + std::to_string(i) + ", " + std::to_string(i % 4) + ")";
+  }
+  Run(ins_dim + ";");
+  std::string ins_fact = "INSERT INTO mvl_fact VALUES ";
+  for (int i = 0; i < 200; ++i) {
+    if (i > 0) ins_fact += ", ";
+    ins_fact += "(" + std::to_string(i) + ", " + std::to_string(i % 8) + ", " +
+                std::to_string(i % 3) + ", " + std::to_string((i % 10) + 1) +
+                ")";
+  }
+  Run(ins_fact + ";");
+  Run("ANALYZE TABLE mvl_dim;");
+  Run("ANALYZE TABLE mvl_fact;");
+  Run("CREATE MATERIALIZED VIEW mvl_sales AS "
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt, COUNT(*) AS cnt "
+      "FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "GROUP BY d.region, f.cat;");
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+
+  auto explain_of = [&](const std::string& sql) {
+    auto ex = engine_->Execute(*context_, "EXPLAIN " + sql);
+    EXPECT_TRUE(ex.HasValue()) << sql << ": " << last_error_;
+    std::string text;
+    Row r;
+    while (ex.HasValue() && ex.Value().Next(&r)) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        text.append(r[0].value.varchar_value);
+        text.push_back('\n');
+      }
+    }
+    return text;
+  };
+  auto explain_pipeline_of = [&](const std::string& sql) {
+    auto ex = engine_->Execute(*context_, "EXPLAIN (PIPELINE) " + sql);
+    EXPECT_TRUE(ex.HasValue()) << sql << ": " << last_error_;
+    std::string text;
+    Row r;
+    while (ex.HasValue() && ex.Value().Next(&r)) {
+      if (r.Count() > 0 && !r[0].IsNull()) {
+        text.append(r[0].value.varchar_value);
+        text.push_back('\n');
+      }
+    }
+    return text;
+  };
+
+  context_ = std::make_unique<TransactionContext>(database_->BeginContext());
+
+  // 1. Multi-use WITH CTE routed through TryOptimizeLogicalSelect.
+  const std::string cte_sql =
+      "WITH agg AS ("
+      "  SELECT d.region, f.cat, SUM(f.amt) AS total_amt, COUNT(*) AS cnt "
+      "  FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "  GROUP BY d.region, f.cat HAVING SUM(f.amt) > 0"
+      ") "
+      "SELECT a1.region, a1.cat, a1.total_amt + a2.total_amt AS doubled "
+      "FROM agg a1 JOIN agg a2 ON a1.region = a2.region AND a1.cat = a2.cat "
+      "WHERE a1.region >= 2 ORDER BY a1.region, a1.cat";
+  const std::string ex_cte = explain_pipeline_of(cte_sql);
+  EXPECT_NE(ex_cte.find("mvl_sales"), std::string::npos) << ex_cte;
+  EXPECT_EQ(ex_cte.find("mvl_fact"), std::string::npos) << ex_cte;
+  const auto cte_fresh = Run(cte_sql);
+  ASSERT_EQ(cte_fresh.size(), 6U);
+
+  // 2. IN subquery routed through TryOptimizeLogicalSelect (with MV rollup).
+  const std::string subq_sql =
+      "SELECT d.id, d.region FROM mvl_dim d "
+      "WHERE d.region IN ("
+      "  SELECT d2.region FROM mvl_fact f JOIN mvl_dim d2 ON f.d_id = d2.id "
+      "  WHERE d2.region >= 2 GROUP BY d2.region HAVING SUM(f.amt) > 0"
+      ") ORDER BY d.id";
+  const std::string ex_subq = explain_of(subq_sql);
+  EXPECT_NE(ex_subq.find("mvl_sales"), std::string::npos) << ex_subq;
+  EXPECT_EQ(ex_subq.find("FullScan: mvl_fact"), std::string::npos) << ex_subq;
+  const auto subq_fresh = Run(subq_sql);
+  ASSERT_EQ(subq_fresh.size(), 4U);
+
+  // 3. SetOp (UNION ALL) routed through TryOptimizeLogicalSelect.
+  const std::string setop_sql =
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt "
+      "FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 1 GROUP BY d.region, f.cat HAVING SUM(f.amt) > 0 "
+      "UNION ALL "
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt "
+      "FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 2 GROUP BY d.region, f.cat HAVING SUM(f.amt) > 0 "
+      "ORDER BY region, cat";
+  const std::string ex_setop = explain_of(setop_sql);
+  EXPECT_NE(ex_setop.find("mvl_sales"), std::string::npos) << ex_setop;
+  EXPECT_EQ(ex_setop.find("FullScan: mvl_fact"), std::string::npos) << ex_setop;
+  const auto setop_fresh = Run(setop_sql);
+  ASSERT_EQ(setop_fresh.size(), 15U);
+
+  // 4. SetOp (BY NAME) routed through ExecuteSetOperation ->
+  // TryOptimizeSetOperationPlan.
+  const std::string by_name_setop_sql =
+      "SELECT d.region, SUM(f.amt) AS total_amt "
+      "FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "WHERE d.region = 1 GROUP BY d.region "
+      "UNION ALL BY NAME "
+      "SELECT SUM(f.amt) AS total_amt, d.region "
+      "FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "WHERE d.region = 2 GROUP BY d.region "
+      "ORDER BY region";
+  const std::string ex_by_name = explain_of(by_name_setop_sql);
+  EXPECT_NE(ex_by_name.find("mvl_sales"), std::string::npos) << ex_by_name;
+  EXPECT_EQ(ex_by_name.find("FullScan: mvl_fact"), std::string::npos)
+      << ex_by_name;
+  const auto by_name_fresh = Run(by_name_setop_sql);
+  ASSERT_EQ(by_name_fresh.size(), 2U);
+
+  // 5. Grouped + Window query routed through TryOptimizeGroupedWindowSelect.
+  const std::string gw_sql =
+      "SELECT d.region, f.cat, SUM(f.amt) AS total_amt, "
+      "SUM(SUM(f.amt)) OVER (PARTITION BY d.region) AS region_total "
+      "FROM mvl_fact f JOIN mvl_dim d ON f.d_id = d.id "
+      "WHERE d.region >= 1 GROUP BY d.region, f.cat "
+      "ORDER BY d.region, f.cat";
+  const std::string ex_gw = explain_of(gw_sql);
+  EXPECT_NE(ex_gw.find("mvl_sales"), std::string::npos) << ex_gw;
+  EXPECT_EQ(ex_gw.find("FullScan: mvl_fact"), std::string::npos) << ex_gw;
+  const auto gw_fresh = Run(gw_sql);
+  ASSERT_EQ(gw_fresh.size(), 9U);
+
+  // 6. Prior read of mvl_sales in the same txn must NOT suppress MV rewrite
+  // on subsequent OptimizeLogical queries (q_phys excludes unrelated
+  // ctx.tables_).
+  EXPECT_EQ(Run("SELECT COUNT(*) FROM mvl_sales;"),
+            (std::vector<Row>{Row({Value(int64_t{12})})}));
+  EXPECT_NE(explain_pipeline_of(cte_sql).find("mvl_sales"), std::string::npos);
+
+  // 7. Direct query referencing mvl_sales inside a CTE must never self-rewrite.
+  const auto self_cte =
+      Run("WITH s AS (SELECT region, cnt FROM mvl_sales) "
+          "SELECT region, SUM(cnt) FROM s GROUP BY region ORDER BY region;");
+  ASSERT_EQ(self_cte.size(), 4U);
+
+  // 8. Uncommitted DML immediately invalidates MV rewrite across all routes
+  // (no stale plan-cache replay either) and computes updated results.
+  Run("INSERT INTO mvl_fact VALUES (200, 2, 0, 1000);");
+  EXPECT_EQ(explain_pipeline_of(cte_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_EQ(explain_of(subq_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_EQ(explain_of(setop_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_EQ(explain_of(gw_sql).find("mvl_sales"), std::string::npos);
+  const auto cte_stale = Run(cte_sql);
+  const auto setop_stale = Run(setop_sql);
+  const auto gw_stale = Run(gw_sql);
+  EXPECT_NE(cte_stale, cte_fresh);
+  EXPECT_NE(setop_stale, setop_fresh);
+  EXPECT_NE(gw_stale, gw_fresh);
+
+  // 9. REFRESH restores MV freshness and re-enables rewrite with updated rows.
+  ASSERT_FALSE(Fails("REFRESH MATERIALIZED VIEW mvl_sales;")) << last_error_;
+  EXPECT_NE(explain_pipeline_of(cte_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_NE(explain_of(subq_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_NE(explain_of(setop_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_NE(explain_of(gw_sql).find("mvl_sales"), std::string::npos);
+  EXPECT_EQ(Run(cte_sql), cte_stale);
+  EXPECT_EQ(Run(setop_sql), setop_stale);
+  EXPECT_EQ(Run(gw_sql), gw_stale);
+}
+
 }  // namespace tinylamb
