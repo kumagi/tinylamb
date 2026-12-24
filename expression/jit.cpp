@@ -22225,7 +22225,7 @@ CompiledModPtr EmitDictFilterU8Module(jit_detail::JitCompileTier tier) {
     Val* splat80 = llvm::ConstantVector::getSplat(
         llvm::ElementCount::getFixed(w), u.b.getInt8(0x80));
     Val* vzero = llvm::Constant::getNullValue(vw_ty);
-    Val* has_null = u.Ne(null_bm, llvm::ConstantPointerNull::get(u.ptr));
+    Val* has_null = u.Ne(null_bm, llvm::Constant::getNullValue(u.ptr));
     Br(u, vec_hdr);
 
     SetIP(u, vec_hdr);
