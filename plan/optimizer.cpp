@@ -6298,6 +6298,33 @@ void HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
   }
 }
 
+std::unordered_map<Str, double> CollectMeasuredColumnNdvs(
+    const cascades::RuleContext& rctx) {
+  std::unordered_map<Str, double> col_ndvs;
+  for (const auto& [rel, st] : rctx.statistics) {
+    if (!st->IsMeasured()) {
+      continue;
+    }
+    const auto tit = rctx.tables.find(rel);
+    if (tit == rctx.tables.end() || tit->second == nullptr) {
+      continue;
+    }
+    const Schema& tsc = tit->second->GetSchema();
+    const size_t ncols =
+        std::min(static_cast<size_t>(tsc.ColumnCount()), st->Columns());
+    const Str rel_low = AsciiToLower(rel);
+    for (size_t ci = 0; ci < ncols; ++ci) {
+      const size_t ndv = st->Column(ci).Distinct();
+      if (ndv > 0) {
+        col_ndvs.emplace(
+            rel_low + "." + AsciiToLower(tsc.GetColumn(ci).Name().name),
+            static_cast<double>(ndv));
+      }
+    }
+  }
+  return col_ndvs;
+}
+
 }  // namespace
 
 StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
@@ -6450,7 +6477,6 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
 
   std::unordered_map<Str, double> rel_rows;
   std::unordered_map<Str, double> unfiltered_rows;
-  std::unordered_map<Str, double> col_ndvs;
   for (const auto& [rel, st] : rctx.statistics) {
     const double base_rows =
         (st->IsMeasured() || st->Rows() > 0)
@@ -6459,24 +6485,8 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
                   *rctx.tables.at(rel)));
     unfiltered_rows.emplace(rel, base_rows);
     rel_rows.emplace(rel, base_rows);
-    if (st->IsMeasured()) {
-      const auto tit = rctx.tables.find(rel);
-      if (tit != rctx.tables.end() && tit->second != nullptr) {
-        const Schema& tsc = tit->second->GetSchema();
-        const size_t ncols =
-            std::min(static_cast<size_t>(tsc.ColumnCount()), st->Columns());
-        const Str rel_low = AsciiToLower(rel);
-        for (size_t ci = 0; ci < ncols; ++ci) {
-          const size_t ndv = st->Column(ci).Distinct();
-          if (ndv > 0) {
-            col_ndvs.emplace(
-                rel_low + "." + AsciiToLower(tsc.GetColumn(ci).Name().name),
-                static_cast<double>(ndv));
-          }
-        }
-      }
-    }
   }
+  std::unordered_map<Str, double> col_ndvs = CollectMeasuredColumnNdvs(rctx);
   for (const auto& [rel, der] : query.derived_plans) {
     if (der != nullptr) {
       rel_rows.try_emplace(rel, static_cast<double>(der->EmitRowCount()));
@@ -7730,7 +7740,6 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     root_sel_pred = eff_pred;
   }
   std::unordered_map<Str, double> unfiltered_rows;
-  std::unordered_map<Str, double> col_ndvs;
   unfiltered_rows.reserve(rctx.statistics.size());
   for (const auto& [rel, st] : rctx.statistics) {
     const Schema sc =
@@ -7750,24 +7759,8 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
     unfiltered_rows.emplace(rel, base_rows);
     rel_rows.emplace(
         rel, base_rows * st->EstimateSelectivity(sc, CombineConjuncts(local)));
-    if (st->IsMeasured()) {
-      const auto tit = rctx.tables.find(rel);
-      if (tit != rctx.tables.end() && tit->second != nullptr) {
-        const Schema& tsc = tit->second->GetSchema();
-        const size_t ncols =
-            std::min(static_cast<size_t>(tsc.ColumnCount()), st->Columns());
-        const Str rel_low = AsciiToLower(rel);
-        for (size_t ci = 0; ci < ncols; ++ci) {
-          const size_t ndv = st->Column(ci).Distinct();
-          if (ndv > 0) {
-            col_ndvs.emplace(
-                rel_low + "." + AsciiToLower(tsc.GetColumn(ci).Name().name),
-                static_cast<double>(ndv));
-          }
-        }
-      }
-    }
   }
+  std::unordered_map<Str, double> col_ndvs = CollectMeasuredColumnNdvs(rctx);
   memo.SetRelationRows(std::move(rel_rows));
   memo.SetUnfilteredRelationRows(std::move(unfiltered_rows));
   memo.SetColumnNdvs(std::move(col_ndvs));
