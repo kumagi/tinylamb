@@ -5018,7 +5018,11 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
         &len_upper, &concat3, &concat4, &lit_coalesce, &num_add,
         &num_cmp_and_add, &num_div, &ln_dbl}) {
     ASSERT_TRUE(p->Valid());
-    ASSERT_TRUE(WarmStage(JitInt64Kernels::CompileStage(*p)));
+    auto k = JitInt64Kernels::CompileStage(*p);
+    ASSERT_TRUE(WarmStage(k));
+    if (p == &in_set) {
+      ASSERT_TRUE(WarmStage(k, /*variant=*/2));
+    }
   }
 
   std::string all_pre;
@@ -5077,7 +5081,13 @@ TEST(JitTest, Step0HelperDeclarationsUseOrcSymbolsAndRegisterReturnAbi) {
   }
   EXPECT_EQ(all_pre.find("@TinylambBindLike"), std::string::npos);
   EXPECT_EQ(all_pre.find("@TinylambBindIn"), std::string::npos);
-  check_decl("TinylambProbeIn", "i64 @TinylambProbeIn(", true);
+  check_decl("TinylambInSetView", "ptr @TinylambInSetView(", false);
+  std::string gen_pre;
+  for (const auto& pre :
+       dump.ReadMatching("tinylamb_scalar_stage_gen-", ".pre.ll")) {
+    gen_pre += pre;
+  }
+  EXPECT_NE(gen_pre.find("i64 @TinylambProbeIn("), std::string::npos);
   check_decl("TinylambCompareText", "i64 @TinylambCompareText(", true,
              "inaccessiblemem: readwrite");
   check_decl("TinylambCastScalarText", "{ i64, i64 } @TinylambCastScalarText(",
@@ -11237,19 +11247,24 @@ TEST(JitTest, E9InSetPhysicalLowerAllTiersAnd3VL) {
   auto cn = []() { return ConstantValueExp(Value()); };
   auto cs = [](std::string s) { return ConstantValueExp(Value(std::move(s))); };
 
-  // kInlineInt (1 and 4 keys, with & without NULL).
+  // kInlineInt (1, 4, and 8 keys, with & without NULL).
   run_int_in({ci(7)}, {7, 8, 0}, 0b100U, CompiledInPhysicalView::kInlineInt);
   run_int_in({ci(-10), ci(3), ci(999999), cn()}, {3, 4, 0}, 0b100U,
              CompiledInPhysicalView::kInlineInt);
-  // kMask64 (span < 64, >4 keys).
-  run_int_in({ci(-5), ci(0), ci(12), ci(31), ci(50), cn()}, {-5, 1, 50, 99, 0},
-             0b10000U, CompiledInPhysicalView::kMask64);
-  // kBitset (span >= 64, dense).
-  run_int_in({ci(100), ci(120), ci(160), ci(200), ci(240), cn()},
+  run_int_in({ci(1), ci(2), ci(3), ci(4), ci(5), ci(6), ci(7), ci(8), cn()},
+             {1, 8, 9, 0}, 0b1000U, CompiledInPhysicalView::kInlineInt);
+  // kMask64 (span < 64, >8 keys).
+  run_int_in({ci(-5), ci(0), ci(12), ci(20), ci(25), ci(31), ci(40), ci(45),
+              ci(50), cn()},
+             {-5, 1, 50, 99, 0}, 0b10000U, CompiledInPhysicalView::kMask64);
+  // kBitset (span >= 64, dense, >8 keys).
+  run_int_in({ci(100), ci(110), ci(120), ci(130), ci(140), ci(160), ci(180),
+              ci(200), ci(240), cn()},
              {100, 150, 240, 999}, 0U, CompiledInPhysicalView::kBitset);
-  // kIntHash (sparse, >4 keys).
+  // kIntHash (sparse, >8 keys).
   run_int_in({ci(0), ci(1000000), ci(-1000000), ci(123456789012LL),
-              ci(-987654321098LL), cn()},
+              ci(-987654321098LL), ci(55555555LL), ci(-66666666LL),
+              ci(777777777LL), ci(-888888888LL), cn()},
              {1000000, 42, -987654321098LL, 0}, 0b1000U,
              CompiledInPhysicalView::kIntHash);
 
@@ -11300,12 +11315,14 @@ TEST(JitTest, E9InSetPhysicalLowerAllTiersAnd3VL) {
     }
   };
 
-  run_str_in({cs(""), cs("a"), cs("12345678"), cn()},
+  run_str_in({cs(""), cs("a"), cs("b"), cs("c"), cs("d"), cs("e"), cs("f"),
+              cs("12345678"), cn()},
              {"", "a", "ab", "12345678", "123456789", "1234567890123456",
               std::string(64, 'z'), "x"},
              0b10000000U, CompiledInPhysicalView::kInlineSmallStr);
-  run_str_in({cs("a"), cs("b"), cs("c"), cs("d"), cs("e"), cn()},
-             {"a", "e", "z", "long_value_12345"}, 0U,
+  run_str_in({cs("a"), cs("b"), cs("c"), cs("d"), cs("e"), cs("f"), cs("g"),
+              cs("h"), cs("i"), cn()},
+             {"a", "i", "z", "long_value_12345"}, 0U,
              CompiledInPhysicalView::kFallback);
 
   for (const auto& pre :
@@ -19818,6 +19835,321 @@ TEST(JitTest, M12AsyncReduceStageBoundedSubmitRetriesLatchAndResetOnReclaim) {
   EXPECT_EQ(ret_ready, vals.size());
   EXPECT_DOUBLE_EQ(final_sum.Round(), 96.0);
   EXPECT_EQ(final_cnt, 64);
+}
+
+TEST(JitTest, DI11PackedSimdWideningNullHoistAndSimdInSet) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+
+  auto make_conj_lt_zero = [](size_t ncols) {
+    LambScalar prog;
+    prog.code.push_back({kImm, 0, 0});
+    prog.imm_words.push_back(100);
+    uint32_t prev = 0;
+    for (size_t c = 0; c < ncols; ++c) {
+      prog.code.push_back({kInput, static_cast<uint32_t>(c), 0});
+      const auto lhs = static_cast<uint32_t>(prog.code.size() - 1U);
+      prog.code.push_back({kBinary, lhs, 0, BO::kLessThan});
+      const auto cmp = static_cast<uint32_t>(prog.code.size() - 1U);
+      if (c > 0) {
+        prog.code.push_back({kBinary, prev, cmp, BO::kAnd});
+        prev = static_cast<uint32_t>(prog.code.size() - 1U);
+      } else {
+        prev = cmp;
+      }
+    }
+    prog.num_inputs = static_cast<uint32_t>(ncols);
+    return prog;
+  };
+
+  {
+    constexpr size_t kCols = 6U;
+    constexpr size_t kRows = 128U;
+    IrDumpCapture dump;
+    const auto pred = make_conj_lt_zero(kCols);
+    std::array<JitPackedLayout, kCols> layouts;
+    std::array<uint8_t, kCols> map{};
+    std::array<std::vector<uint8_t>, kCols> bufs;
+    std::array<JitPackedInput, kCols> inputs{};
+    for (size_t c = 0; c < kCols; ++c) {
+      layouts[c] = JitPackedLayout{.bits = 8};
+      map[c] = static_cast<uint8_t>(c);
+      bufs[c].resize(kRows);
+      for (size_t r = 0; r < kRows; ++r) {
+        bufs[c][r] = static_cast<uint8_t>((r + c * 7U) % 120U);
+      }
+      inputs[c] = JitPackedInput{bufs[c], 0, nullptr, 0};
+    }
+
+    auto k = JitInt64Kernels::CompilePackedSelection(pred, layouts, map);
+    ASSERT_TRUE(k);
+    std::vector<uint32_t> out(kRows, 0);
+    const uint64_t got =
+        k->RunPackedSelection(inputs, kRows, nullptr, out.data());
+
+    std::vector<uint32_t> expected;
+    for (size_t r = 0; r < kRows; ++r) {
+      bool ok = true;
+      for (size_t c = 0; c < kCols; ++c) {
+        ok = ok && (bufs[c][r] < 100U);
+      }
+      if (ok) expected.push_back(static_cast<uint32_t>(r));
+    }
+    EXPECT_EQ(got, expected.size());
+    out.resize(static_cast<size_t>(got));
+    EXPECT_EQ(out, expected);
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    bool saw_packed_simd = false;
+    for (const auto& ir : pres) {
+      if (ir.find("packed.simd") != std::string::npos) saw_packed_simd = true;
+    }
+    EXPECT_TRUE(saw_packed_simd);
+  }
+
+  {
+    constexpr size_t kCols = 13U;
+    constexpr size_t kRows = 70U;
+    IrDumpCapture dump;
+    const auto pred = make_conj_lt_zero(kCols);
+    std::array<JitPackedLayout, kCols> layouts;
+    std::array<uint8_t, kCols> map{};
+    std::array<std::vector<uint8_t>, kCols> bufs;
+    std::array<JitPackedInput, kCols> nn_inputs{};
+    std::array<JitPackedInput, kCols> null_inputs{};
+    std::vector<uint64_t> null_bm((kRows + 63U) / 64U, 0);
+    null_bm[0] = 0b00000101ULL;
+    for (size_t c = 0; c < kCols; ++c) {
+      layouts[c] = JitPackedLayout{.bits = 8};
+      map[c] = static_cast<uint8_t>(c);
+      bufs[c].assign(kRows, 50U);
+      nn_inputs[c] = JitPackedInput{bufs[c], 0, nullptr, 0};
+      null_inputs[c] = JitPackedInput{bufs[c], 0, nullptr, 0};
+    }
+    null_inputs[3] = JitPackedInput{bufs[3], 0, null_bm.data(), 0};
+
+    auto k = JitInt64Kernels::CompilePackedSelection(pred, layouts, map);
+    ASSERT_TRUE(k);
+    std::vector<uint32_t> out_nn(kRows, 0);
+    std::vector<uint32_t> out_null(kRows, 0);
+    const uint64_t got_nn =
+        k->RunPackedSelection(nn_inputs, kRows, nullptr, out_nn.data());
+    const uint64_t got_null =
+        k->RunPackedSelection(null_inputs, kRows, nullptr, out_null.data());
+
+    EXPECT_EQ(got_nn, kRows);
+    EXPECT_EQ(got_null, kRows - 2U);
+    const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+    bool saw_nn_split = false;
+    for (const auto& ir : pres) {
+      if (ir.find(".nn") != std::string::npos &&
+          ir.find(".null") != std::string::npos) {
+        saw_nn_split = true;
+      }
+    }
+    EXPECT_TRUE(saw_nn_split);
+  }
+
+  auto ci = [](int64_t v) { return ConstantValueExp(Value(v)); };
+  auto cn = []() { return ConstantValueExp(Value()); };
+  auto cs = [](std::string s) { return ConstantValueExp(Value(std::move(s))); };
+  constexpr size_t kVecRows = 130U;
+
+  auto run_int_vec = [&](const std::vector<Expression>& items,
+                         uint64_t expected_kind, bool expect_no_probe) {
+    IrDumpCapture dump;
+    InExpression expr(ConstantValueExp(Value(int64_t{0})), items);
+    const LambScalar prog{
+        {{kInput, 0, 0, {}, ValueType::kInt64},
+         LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 0,
+                                       0, ValueType::kInt64),
+         {kInSet, 0, 0}}};
+    ASSERT_TRUE(prog.Valid());
+    CompiledInPhysicalView view;
+    ASSERT_TRUE(expr.CompiledSetPtr());
+    expr.CompiledSetPtr()->ExportPhysicalView(&view);
+    EXPECT_EQ(view.kind, expected_kind);
+    auto k = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(k);
+    std::vector<int64_t> lits(prog.FrameHeaderWords(), 0);
+    lits[0] = std::bit_cast<int64_t>(&expr);
+    ASSERT_TRUE(PopulateLambDerivedFrame(prog, lits));
+    std::vector<int64_t> vals(kVecRows, 0);
+    for (size_t i = 0; i < kVecRows; ++i) {
+      vals[i] = static_cast<int64_t>(i * 2U);
+    }
+    const LambScalar::Input in{vals.data(), nullptr};
+    std::vector<int64_t> out(kVecRows, -9);
+    std::vector<uint64_t> null_bm((kVecRows + 63U) / 64U, 0);
+
+    const std::array<LambScalar::Output, 1> outs{{
+        {&in, lits.data(), out.data(), null_bm.data()},
+    }};
+    ASSERT_EQ(k->RunStage(outs, nullptr, kVecRows, nullptr, nullptr, nullptr),
+              kVecRows);
+
+    for (size_t i = 0; i < kVecRows; ++i) {
+      const auto ast = expr.ProbeConstantList(Value(vals[i]));
+      ASSERT_TRUE(ast.HasValue());
+      const bool out_null = ((null_bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
+      EXPECT_EQ(out_null, ast.Value().IsNull()) << "i=" << i;
+      if (!out_null) {
+        EXPECT_EQ(out[i], ast.Value().Truthy() ? 1 : 0) << "i=" << i;
+      }
+    }
+    if (expect_no_probe) {
+      for (const auto& ir :
+           dump.ReadMatching("tinylamb_scalar_stage-", ".ll")) {
+        EXPECT_EQ(ir.find("TinylambProbeIn"), std::string::npos);
+      }
+    }
+  };
+
+  run_int_vec(
+      {ci(2), ci(8), ci(14), ci(20), ci(30), ci(42), ci(88), ci(120), cn()},
+      CompiledInPhysicalView::kInlineInt, true);
+  run_int_vec({ci(2), ci(4), ci(6), ci(8), ci(10), ci(12), ci(14), ci(16),
+               ci(20), cn()},
+              CompiledInPhysicalView::kMask64, true);
+  run_int_vec({ci(0), ci(10), ci(20), ci(40), ci(60), ci(80), ci(100), ci(120),
+               ci(200)},
+              CompiledInPhysicalView::kBitset, true);
+  run_int_vec({ci(0), ci(100000), ci(200000), ci(300000), ci(400000),
+               ci(500000), ci(600000), ci(700000), ci(800000), cn()},
+              CompiledInPhysicalView::kIntHash, false);
+
+  {
+    IrDumpCapture dump;
+    const std::vector<Expression> items = {cs(""),         cs("k0"), cs("k2"),
+                                           cs("k4"),       cs("k6"), cs("k8"),
+                                           cs("12345678"), cs("xy"), cn()};
+    InExpression expr(ConstantValueExp(Value(std::string())), items);
+    const LambScalar prog{
+        {{kInput, 0, 0, {}, ValueType::kVarChar},
+         LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 0,
+                                       0, ValueType::kVarChar),
+         {kInSet, 0, 0}}};
+    ASSERT_TRUE(prog.Valid());
+    CompiledInPhysicalView view;
+    ASSERT_TRUE(expr.CompiledSetPtr());
+    expr.CompiledSetPtr()->ExportPhysicalView(&view);
+    EXPECT_EQ(view.kind, CompiledInPhysicalView::kInlineSmallStr);
+    auto k = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(k);
+    std::vector<int64_t> lits(prog.FrameHeaderWords(), 0);
+    lits[0] = std::bit_cast<int64_t>(&expr);
+    ASSERT_TRUE(PopulateLambDerivedFrame(prog, lits));
+    std::vector<std::string> raw_strs;
+    std::vector<StringSlice> slices;
+    raw_strs.reserve(kVecRows);
+    slices.reserve(kVecRows);
+    for (size_t i = 0; i < kVecRows; ++i) {
+      if (i % 13U == 0U) {
+        raw_strs.emplace_back("12345678");
+      } else if (i % 17U == 0U) {
+        raw_strs.emplace_back("long_string_value_12345");
+      } else if (i % 11U == 0U) {
+        raw_strs.emplace_back("");
+      } else {
+        raw_strs.emplace_back("k" + std::to_string(i % 12U));
+      }
+      const auto& s = raw_strs.back();
+      slices.push_back(s.size() <= StringSlice::kInlineLimit
+                           ? StringSlice::MakeInline(s)
+                           : StringSlice::MakePointer(
+                                 s.data(), static_cast<uint32_t>(s.size())));
+    }
+    const LambScalar::Input in{slices.data(), nullptr};
+    std::vector<int64_t> out(kVecRows, -9);
+    std::vector<uint64_t> null_bm((kVecRows + 63U) / 64U, 0);
+    const std::array<LambScalar::Output, 1> outs{{
+        {&in, lits.data(), out.data(), null_bm.data()},
+    }};
+
+    ASSERT_EQ(k->RunStage(outs, nullptr, kVecRows, nullptr, nullptr, nullptr),
+              kVecRows);
+
+    for (size_t i = 0; i < kVecRows; ++i) {
+      const auto ast = expr.ProbeConstantList(Value(std::string(raw_strs[i])));
+      ASSERT_TRUE(ast.HasValue());
+      const bool out_null = ((null_bm[i >> 6U] >> (i & 63U)) & 1ULL) != 0ULL;
+      EXPECT_EQ(out_null, ast.Value().IsNull()) << "i=" << i;
+      if (!out_null) {
+        EXPECT_EQ(out[i], ast.Value().Truthy() ? 1 : 0) << "i=" << i;
+      }
+    }
+    for (const auto& ir : dump.ReadMatching("tinylamb_scalar_stage-", ".ll")) {
+      EXPECT_EQ(ir.find("TinylambProbeIn"), std::string::npos);
+    }
+  }
+
+  {
+    IrDumpCapture dump;
+    InExpression e0(ConstantValueExp(Value(int64_t{0})), {ci(2), ci(4)});
+    InExpression e1(ConstantValueExp(Value(int64_t{0})), {ci(2), ci(6)});
+    InExpression e2(ConstantValueExp(Value(int64_t{0})), {ci(2), ci(8)});
+    InExpression e3(ConstantValueExp(Value(int64_t{0})), {ci(2), ci(10)});
+    InExpression e4(ConstantValueExp(Value(int64_t{0})), {ci(4), ci(10)});
+    const LambScalar flt{
+        {{kInput, 0, 0, {}, ValueType::kInt64},
+         LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 0,
+                                       0, ValueType::kInt64),
+         LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 1,
+                                       1, ValueType::kInt64),
+         LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 2,
+                                       2, ValueType::kInt64),
+         {kInSet, 0, 0},
+         {kInSet, 0, 1},
+         {kInSet, 0, 2},
+         {kBinary, 4, 5, BO::kOr},
+         {kBinary, 7, 6, BO::kOr}}};
+    const LambScalar proj{
+        {{kInput, 0, 0, {}, ValueType::kInt64},
+         LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 0,
+                                       0, ValueType::kInt64),
+         LambScalar::Inst::MakeDerived(LambScalar::DerivedKind::kInSetDesc, 1,
+                                       1, ValueType::kInt64),
+         {kInSet, 0, 0},
+         {kInSet, 0, 1},
+         {kBinary, 3, 4, BO::kOr}}};
+    ASSERT_TRUE(flt.Valid());
+    ASSERT_TRUE(proj.Valid());
+    const LambScalar* projs[1] = {&proj};
+    auto k = JitInt64Kernels::CompileStage(projs, &flt);
+    ASSERT_TRUE(k);
+    std::vector<int64_t> flt_lits(flt.FrameHeaderWords(), 0);
+    flt_lits[0] = std::bit_cast<int64_t>(&e0);
+    flt_lits[1] = std::bit_cast<int64_t>(&e1);
+    flt_lits[2] = std::bit_cast<int64_t>(&e2);
+    ASSERT_TRUE(PopulateLambDerivedFrame(flt, flt_lits));
+    std::vector<int64_t> proj_lits(proj.FrameHeaderWords(), 0);
+    proj_lits[0] = std::bit_cast<int64_t>(&e3);
+    proj_lits[1] = std::bit_cast<int64_t>(&e4);
+    ASSERT_TRUE(PopulateLambDerivedFrame(proj, proj_lits));
+    std::vector<int64_t> vals(kVecRows, 0);
+    for (size_t i = 0; i < kVecRows; ++i) vals[i] = static_cast<int64_t>(i);
+    const LambScalar::Input in{vals.data(), nullptr};
+    std::vector<int64_t> out(kVecRows, -9);
+    std::vector<uint64_t> null_bm((kVecRows + 63U) / 64U, 0);
+    std::vector<uint32_t> logical(kVecRows, 0);
+    const std::array<LambScalar::Output, 1> outs{{
+        {&in, proj_lits.data(), out.data(), null_bm.data()},
+    }};
+
+    const uint64_t kept = k->RunStage(outs, nullptr, kVecRows, &in,
+                                      flt_lits.data(), logical.data(), nullptr);
+
+    EXPECT_EQ(kept, 4U);
+    EXPECT_EQ(out[0], 1);
+    EXPECT_EQ(out[1], 1);
+    EXPECT_EQ(out[2], 0);
+    EXPECT_EQ(out[3], 0);
+    for (const auto& ir :
+         dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll")) {
+      EXPECT_EQ(ir.find("vpin."), std::string::npos);
+    }
+  }
 }
 
 }  // namespace tinylamb

@@ -311,15 +311,16 @@ void CompiledInConstantSet::ExportPhysicalView(
   out->has_null = has_null ? 1ULL : 0ULL;
   out->min_val = min_val;
   out->max_val = max_val;
+  constexpr size_t kMaxInline = CompiledInPhysicalView::kMaxInlineKeys;
   if (kind == Kind::kIntBitset && !bitset.empty()) {
-    std::array<int64_t, 4> small{};
+    std::array<int64_t, kMaxInline> small{};
     uint64_t n = 0;
-    bool overflow_4 = false;
-    for (size_t w = 0; w < bitset.size() && !overflow_4; ++w) {
+    bool overflow_inline = false;
+    for (size_t w = 0; w < bitset.size() && !overflow_inline; ++w) {
       uint64_t word = bitset[w];
       while (word != 0) {
-        if (n >= 4) {
-          overflow_4 = true;
+        if (n >= kMaxInline) {
+          overflow_inline = true;
           break;
         }
         const auto bit = static_cast<unsigned>(std::countr_zero(word));
@@ -330,7 +331,7 @@ void CompiledInConstantSet::ExportPhysicalView(
     }
     const uint64_t span =
         static_cast<uint64_t>(max_val) - static_cast<uint64_t>(min_val);
-    if (!overflow_4 && n >= 1) {
+    if (!overflow_inline && n >= 1) {
       out->kind = CompiledInPhysicalView::kInlineInt;
       out->mask_or_count = n;
       out->inline_keys = small;
@@ -345,18 +346,18 @@ void CompiledInConstantSet::ExportPhysicalView(
     return;
   }
   if (kind == Kind::kIntHash && !hash_keys.empty() && !hash_occupied.empty()) {
-    std::array<int64_t, 4> small{};
+    std::array<int64_t, kMaxInline> small{};
     uint64_t n = 0;
-    bool overflow_4 = false;
+    bool overflow_inline = false;
     for (size_t i = 0; i < hash_keys.size(); ++i) {
       if (hash_occupied[i] == 0) continue;
-      if (n >= 4) {
-        overflow_4 = true;
+      if (n >= kMaxInline) {
+        overflow_inline = true;
         break;
       }
       small[n++] = hash_keys[i];
     }
-    if (!overflow_4 && n >= 1) {
+    if (!overflow_inline && n >= 1) {
       out->kind = CompiledInPhysicalView::kInlineInt;
       out->mask_or_count = n;
       out->inline_keys = small;
@@ -370,7 +371,7 @@ void CompiledInConstantSet::ExportPhysicalView(
   }
   if constexpr (std::endian::native == std::endian::little) {
     if (kind == Kind::kStringHash && !string_set.empty() &&
-        string_set.size() <= 4) {
+        string_set.size() <= kMaxInline) {
       uint64_t n = 0;
       bool all_short = true;
       for (const std::string& s : string_set) {

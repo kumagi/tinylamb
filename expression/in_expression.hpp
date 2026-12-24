@@ -34,6 +34,7 @@ struct CompiledInPhysicalView {
     kIntHash = 4,
     kInlineSmallStr = 5,
   };
+  static constexpr size_t kMaxInlineKeys = 8;
   uint64_t kind{kFallback};
   uint64_t has_null{0};
   int64_t min_val{0};
@@ -42,13 +43,12 @@ struct CompiledInPhysicalView {
   const uint64_t* bitset{nullptr};
   const int64_t* hash_keys{nullptr};
   const uint8_t* hash_occupied{nullptr};
-  std::array<int64_t, 4> inline_keys{};
-  std::array<uint8_t, 4> inline_lens{};
-  uint32_t reserved{0};
+  std::array<int64_t, kMaxInlineKeys> inline_keys{};
+  std::array<uint8_t, kMaxInlineKeys> inline_lens{};
 };
 static_assert(std::is_standard_layout_v<CompiledInPhysicalView>);
 static_assert(std::is_trivially_copyable_v<CompiledInPhysicalView>);
-static_assert(sizeof(CompiledInPhysicalView) == 104);
+static_assert(sizeof(CompiledInPhysicalView) == 136);
 static_assert(offsetof(CompiledInPhysicalView, has_null) == 8);
 static_assert(offsetof(CompiledInPhysicalView, min_val) == 16);
 static_assert(offsetof(CompiledInPhysicalView, max_val) == 24);
@@ -57,7 +57,7 @@ static_assert(offsetof(CompiledInPhysicalView, bitset) == 40);
 static_assert(offsetof(CompiledInPhysicalView, hash_keys) == 48);
 static_assert(offsetof(CompiledInPhysicalView, hash_occupied) == 56);
 static_assert(offsetof(CompiledInPhysicalView, inline_keys) == 64);
-static_assert(offsetof(CompiledInPhysicalView, inline_lens) == 96);
+static_assert(offsetof(CompiledInPhysicalView, inline_lens) == 128);
 
 // CIDR 2026 "On the Vexing Difficulty of Evaluating IN Predicates"
 // (Birler & Neumann):
