@@ -619,5 +619,26 @@ TEST_F(LateMaterializationJoinTest, RejectsStaleIndexKeysWithConflict) {
   ASSERT_SUCCESS(reader.Abort());
 }
 
+TEST_F(LateMaterializationJoinTest,
+       RejectsNestedSharedIndexReadGuardWithConflict) {
+  TransactionContext reader = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, r_left, database_->GetTable(reader, "LMLeft"));
+  ASSIGN_OR_ASSERT_FAIL(Table, r_right, database_->GetTable(reader, "LMRight"));
+  const page_id_t root = r_right.GetIndex(0).Root();
+  auto outer_guard = reader.txn_.AcquireIndexReadGuard(root);
+  ASSERT_TRUE(outer_guard.IsSoleOwner());
+
+  {
+    LateMaterializationJoin join(
+        reader.txn_, std::make_shared<FullScan>(reader.txn_, r_left), {0},
+        r_right, r_right.GetIndex(0), {0}, LeftSchema() + RightSchema());
+
+    EXPECT_TRUE(Drain(&join).empty());
+    EXPECT_EQ(join.GetStatus(), Status::kConflicts);
+  }
+  outer_guard = TransactionManager::IndexReadGuard{};
+  ASSERT_SUCCESS(reader.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

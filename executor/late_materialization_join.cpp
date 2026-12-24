@@ -360,6 +360,8 @@ bool LateMaterializationJoin::LoadNextIdentity() {
         hold_left_.Clear();
         hold_left_position_ = RowPosition();
         have_left_ = false;
+        right_iterator_.reset();
+        index_read_guard_ = TransactionManager::IndexReadGuard{};
         if (left_->GetStatus() != Status::kSuccess) {
           return FailWith(left_->GetStatus());
         }
@@ -398,9 +400,15 @@ StatusOr<Row> LateMaterializationJoin::MaterializePayload(
                            txn_.IndexKeysMayBeStale(right_index_->Root());
     // Release the owning index read guard (L3) before latching heap pages (L2)
     // to preserve docs/lock_order.md.
-    if (right_index_ != nullptr && index_read_guard_.IsSoleOwner()) {
-      paused_guard = true;
-      index_read_guard_ = TransactionManager::IndexReadGuard{};
+    if (right_index_ != nullptr && index_read_guard_.HoldsLock()) {
+      if (!index_read_guard_.IsSoleOwner()) {
+        if (txn_.HasTransactionManager()) {
+          return Status::kConflicts;
+        }
+      } else {
+        paused_guard = true;
+        index_read_guard_ = TransactionManager::IndexReadGuard{};
+      }
     }
     const ScopeExit reacquire([&] {
       if (!paused_guard || right_index_ == nullptr) {
@@ -415,8 +423,9 @@ StatusOr<Row> LateMaterializationJoin::MaterializePayload(
     });
     full = right_table_->Read(txn_, candidate.position, /*resolve_head=*/false);
   }
-  if (!full.HasValue() && full.GetStatus() != Status::kNotExists &&
-      full.GetStatus() != Status::kDeleted) {
+  if (!full.HasValue() &&
+      (full.GetStatus().GetCode() == StatusCode::kQueryCanceled ||
+       full.GetStatus().GetCode() == StatusCode::kMemoryLimitExceeded)) {
     return full.GetStatus();
   }
   if (reacquire_failed || stale_after_reacquire) {

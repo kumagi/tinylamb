@@ -250,6 +250,7 @@ IndexScanIterator::IndexScanIterator(
     if (status_ == Status::kSuccess) {
       status_ = Status::kConflicts;
     }
+    Clear();
     return;
   }
   const bool has_guard =
@@ -257,6 +258,7 @@ IndexScanIterator::IndexScanIterator(
       (index_read_guard != nullptr && index_read_guard->HoldsLock());
   if (!resolve_head_ && txn_.HasTransactionManager() && !has_guard) {
     status_ = Status::kConflicts;
+    Clear();
     return;
   }
   if (OutOfLineStore* store = txn_.OutOfLineStorePtr(); store != nullptr) {
@@ -269,6 +271,7 @@ IndexScanIterator::IndexScanIterator(
     if (status_ == Status::kSuccess) {
       txn_.RecordPublishedCommitDurabilityDependence();
     }
+    Clear();
     return;
   }
   if (!resolve_head_) {
@@ -389,6 +392,7 @@ void IndexScanIterator::Clear() {
   heap_image_page_ = ~page_id_t{0};
   heap_images_.clear();
   heap_image_slots_.clear();
+  index_read_lock_ = TransactionManager::IndexReadGuard{};
 }
 
 void IndexScanIterator::Fail(Status st) const {
@@ -565,6 +569,14 @@ void IndexScanIterator::ResolveRow() const {
   } else if (external_index_read_lock_ != nullptr &&
              external_index_read_lock_->IsSoleOwner()) {
     active_guard = external_index_read_lock_;
+  } else if (txn_.HasTransactionManager() &&
+             (index_read_lock_.HoldsLock() ||
+              (external_index_read_lock_ != nullptr &&
+               external_index_read_lock_->HoldsLock()))) {
+    // A nested/same-thread IndexReadGuard holds this shard (L3), so pausing
+    // only our handle cannot drop L3 before latching a heap page (L2).
+    Fail(Status::kConflicts);
+    return;
   }
   const bool was_stale =
       active_guard != nullptr && txn_.IndexKeysMayBeStale(index_.Root());
