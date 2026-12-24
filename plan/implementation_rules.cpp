@@ -1918,16 +1918,20 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     }
     if (beg.empty() && end.empty()) {
       // Non-leading IndexSkipScan (Q32): composite index (k0, k1, ...) where k0
-      // is unconstrained with low NDV and k1 has a literal bound.
+      // is unconstrained with low NDV and k1 has a non-NULL literal bound.
       if (!req.require_row_position && !idx.RetainsDeletedEntries() && filter &&
           !ContainsParameterSlot(filter) && ks.size() >= 2 && st.IsMeasured() &&
           st.Rows() > 0 && ToSz(ks[0]) < st.Columns() &&
           st.Column(ks[0]).IsMeasured()) {
         const auto s1_it = ranges.find(ks[1]);
-        if (s1_it != ranges.end() && (s1_it->second.min || s1_it->second.max)) {
+        const bool has_valid_s1 =
+            s1_it != ranges.end() && (s1_it->second.min || s1_it->second.max) &&
+            (!s1_it->second.min || !s1_it->second.min->IsNull()) &&
+            (!s1_it->second.max || !s1_it->second.max->IsNull());
+        if (has_valid_s1) {
           const double lead_ndv =
-              std::max(1.0, ToD(st.Column(ks[0]).Distinct())) +
-              (st.Column(ks[0]).NullCount() > 0 ? 1.0 : 0.0);
+              std::max(1.0, ToD(st.Column(ks[0]).Distinct()) +
+                                (st.Column(ks[0]).NullCount() > 0 ? 1.0 : 0.0));
           if (lead_ndv <= 100.0 && lead_ndv * 4.0 < ToD(st.Rows())) {
             Vals sbeg, send;
             if (s1_it->second.min) {
@@ -1946,12 +1950,16 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
                 card_ov.value_or(ToD(sp->GetStats().Rows()));
             const double heap_fetch =
                 CalibratedHeapFetchCost(ctx, tbl.GetSchema());
-            const double seek_cost =
+            const double bloat = IndexBloatFactor(st, idx);
+            const double seek_cpu =
                 lead_ndv *
-                std::max(1.0, std::log2(std::max(2.0, ToD(st.Rows()))));
-            const double cost = std::max(1.0, (seek_cost + (acc * heap_fetch)) *
-                                                  IndexBloatFactor(st, idx));
-            push(fin(std::move(sp), true), cost, emit_rows);
+                std::max(1.0, std::log2(std::max(2.0, ToD(st.Rows())))) * bloat;
+            const double fetch_io = acc * heap_fetch * bloat;
+            const double cost = std::max(1.0, seek_cpu + fetch_io);
+            Alt salt = MkAlt(fin(std::move(sp), true), cost, emit_rows);
+            salt.cost_breakdown = {
+                .total = cost, .cpu = seek_cpu, .rand_io = fetch_io};
+            out.push_back(std::move(salt));
           }
         }
       }

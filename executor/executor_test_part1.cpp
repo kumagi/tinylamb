@@ -1508,18 +1508,80 @@ TEST_F(ExecutorTest, IndexScanSkipPrefixNonLeadingAndNullPrefix) {
               Row({Value(7 * 4 + a), Value(a), Value(int64_t{7})}));
   }
 
-  // Nullable leading key (NULL, 7) falls back seamlessly without duplicates.
-  ASSERT_SUCCESS(tbl->Insert(ctx.txn_, Row({Value(int64_t{999}), Value(),
+  // Nullable leading key (NULL, 7) skips directly into the NULL prefix range
+  // without degrading to a full scan or emitting duplicates.
+  for (int64_t b = 0; b < 50; ++b) {
+    ASSERT_SUCCESS(tbl->Insert(ctx.txn_, Row({Value(int64_t{1000 + b}), Value(),
+                                              Value(b)}))
+                       .GetStatus());
+  }
+  // Also insert a second (NULL, 7) row and a (NULL, NULL) row.
+  ASSERT_SUCCESS(tbl->Insert(ctx.txn_, Row({Value(int64_t{2007}), Value(),
                                             Value(int64_t{7})}))
                      .GetStatus());
+  ASSERT_SUCCESS(
+      tbl->Insert(ctx.txn_, Row({Value(int64_t{2099}), Value(), Value()}))
+          .GetStatus());
+
   IndexScan null_skip(ctx.txn_, *tbl, tbl->GetIndex(0), {Value(int64_t{7})},
                       {Value(int64_t{7})}, /*ascending=*/true, pred, sc,
                       /*lock_rows=*/false, /*wait_for_write_intent=*/true, {},
-                      /*prefetch=*/false, /*skip_prefix_cols=*/1);
+                      /*prefetch=*/true, /*skip_prefix_cols=*/1);
   const std::vector<Row> null_rows = Drain(null_skip);
-  ASSERT_EQ(null_rows.size(), 5U);
-  EXPECT_EQ(null_rows[0][0], Value(int64_t{999}));
+  ASSERT_EQ(null_rows.size(), 6U);
+  EXPECT_EQ(null_skip.RowsVisited(), 6U);
   EXPECT_TRUE(null_rows[0][1].IsNull());
+  EXPECT_TRUE(null_rows[1][1].IsNull());
+  EXPECT_EQ(null_rows[0][2], Value(int64_t{7}));
+  EXPECT_EQ(null_rows[1][2], Value(int64_t{7}));
+  EXPECT_EQ(null_rows[2][1], Value(int64_t{0}));
+  EXPECT_EQ(null_rows[5][1], Value(int64_t{3}));
+
+  // Missing suffix under NULL prefix skips cleanly to non-NULL prefixes.
+  const Expression pred_miss_null =
+      BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kEquals,
+                          ConstantValueExp(Value(int64_t{55})));
+  ASSERT_SUCCESS(
+      tbl->Insert(ctx.txn_, Row({Value(int64_t{3055}), Value(int64_t{2}),
+                                 Value(int64_t{55})}))
+          .GetStatus());
+  IndexScan miss_null_skip(ctx.txn_, *tbl, tbl->GetIndex(0),
+                           {Value(int64_t{55})}, {Value(int64_t{55})},
+                           /*ascending=*/true, pred_miss_null, sc,
+                           /*lock_rows=*/false, /*wait_for_write_intent=*/true,
+                           {}, /*prefetch=*/false, /*skip_prefix_cols=*/1);
+  const std::vector<Row> miss_rows = Drain(miss_null_skip);
+  ASSERT_EQ(miss_rows.size(), 1U);
+  EXPECT_EQ(miss_rows[0][0], Value(int64_t{3055}));
+  EXPECT_EQ(miss_null_skip.RowsVisited(), 1U);
+
+  // Open-ended suffix range (b >= 49) under NULL prefix skips earlier entries.
+  const Expression pred_ge = BinaryExpressionExp(
+      ColumnValueExp("b"), BinaryOperation::kGreaterThanEquals,
+      ConstantValueExp(Value(int64_t{49})));
+  IndexScan ge_skip(ctx.txn_, *tbl, tbl->GetIndex(0), {Value(int64_t{49})}, {},
+                    /*ascending=*/true, pred_ge, sc, /*lock_rows=*/false,
+                    /*wait_for_write_intent=*/true, {}, /*prefetch=*/false,
+                    /*skip_prefix_cols=*/1);
+  const std::vector<Row> ge_rows = Drain(ge_skip);
+  ASSERT_EQ(ge_rows.size(), 2U);
+  EXPECT_EQ(ge_skip.RowsVisited(), 2U);
+  EXPECT_TRUE(ge_rows[0][1].IsNull());
+  EXPECT_EQ(ge_rows[0][2], Value(int64_t{49}));
+  EXPECT_EQ(ge_rows[1][0], Value(int64_t{3055}));
+
+  // Open-ended upper suffix range (b <= 0) stops before later NULL entries.
+  const Expression pred_le =
+      BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kLessThanEquals,
+                          ConstantValueExp(Value(int64_t{0})));
+  IndexScan le_skip(ctx.txn_, *tbl, tbl->GetIndex(0), {}, {Value(int64_t{0})},
+                    /*ascending=*/true, pred_le, sc, /*lock_rows=*/false,
+                    /*wait_for_write_intent=*/true, {}, /*prefetch=*/false,
+                    /*skip_prefix_cols=*/1);
+  const std::vector<Row> le_rows = Drain(le_skip);
+  ASSERT_EQ(le_rows.size(), 5U);
+  // Visits (NULL, NULL) + (NULL, 0) + 4 rows of (0..3, 0) = 6 entries, not 113.
+  EXPECT_LE(le_skip.RowsVisited(), 6U);
   ASSERT_SUCCESS(ctx.Abort());
 }
 

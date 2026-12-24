@@ -318,6 +318,54 @@ void IndexScan::OpenRange(const std::vector<Value>& begin_key,
   OpenPrefetch(begin_key, end_key);
 }
 
+void IndexScan::OpenEncodedRange(const std::string& raw_begin,
+                                 const std::string& raw_end) {
+  iter_ = std::make_unique<IndexScanIterator>(
+      table_, index_, txn_, std::vector<Value>{}, std::vector<Value>{},
+      ascending_, lock_rows_, &index_read_guard_);
+  if (iter_->GetStatus() != Status::kSuccess) {
+    prefetch_iter_.reset();
+    return;
+  }
+  iter_->invalidated_ = false;
+  iter_->value_offset_ = -1;
+  iter_->value_list_.clear();
+  iter_->entry_loaded_ = false;
+  iter_->current_entry_composite_ = false;
+  iter_->has_last_composite_prefix_ = false;
+  iter_->current_key_prefix_.clear();
+  iter_->last_composite_key_prefix_.clear();
+  iter_->current_row_resolved_ = false;
+  iter_->pos_ = RowPosition();
+  iter_->keys_.Clear();
+  iter_->include_.Clear();
+  iter_->current_row_.Clear();
+  iter_->integer_peeks_ = compiled_integer_peeks_;
+  iter_->projection_ = projection_;
+  iter_->sparse_projection_ = sparse_projection_;
+  iter_->iter_ =
+      LsmIndexIterator(&iter_->bpt_, &txn_, raw_begin, raw_end, ascending_);
+  if (!iter_->iter_.IsValid()) {
+    iter_->status_ = iter_->iter_.GetStatus();
+    if (iter_->status_ == Status::kSuccess) {
+      txn_.RecordPublishedCommitDurabilityDependence();
+    }
+    iter_->Clear();
+    prefetch_iter_.reset();
+    return;
+  }
+  if (!lock_rows_) {
+    iter_->iter_.EnableStableLeafCache();
+  } else {
+    iter_->iter_.DisableStableLeafCache();
+  }
+  iter_->UpdateIteratorState();
+  if (!iter_->IsValid() && iter_->status_ == Status::kSuccess) {
+    txn_.RecordPublishedCommitDurabilityDependence();
+  }
+  OpenEncodedPrefetch(raw_begin, raw_end);
+}
+
 void IndexScan::OpenPrefetch(const std::vector<Value>& begin_key,
                              const std::vector<Value>& end_key) {
   prefetch_iter_.reset();
@@ -327,6 +375,51 @@ void IndexScan::OpenPrefetch(const std::vector<Value>& begin_key,
   prefetch_iter_ = std::make_unique<IndexScanIterator>(
       table_, index_, txn_, begin_key, end_key, ascending_, lock_rows_,
       &index_read_guard_);
+  for (size_t i = 0;
+       i < kIndexScanPrefetchDistance && prefetch_iter_->IsValid(); ++i) {
+    AdvancePrefetch();
+  }
+}
+
+void IndexScan::OpenEncodedPrefetch(const std::string& raw_begin,
+                                    const std::string& raw_end) {
+  prefetch_iter_.reset();
+  if (!prefetch_enabled_ || IndexScanPrefetchDisabled()) {
+    return;
+  }
+  prefetch_iter_ = std::make_unique<IndexScanIterator>(
+      table_, index_, txn_, std::vector<Value>{}, std::vector<Value>{},
+      ascending_, lock_rows_, &index_read_guard_);
+  if (prefetch_iter_->GetStatus() != Status::kSuccess) {
+    prefetch_iter_.reset();
+    return;
+  }
+  prefetch_iter_->invalidated_ = false;
+  prefetch_iter_->value_offset_ = -1;
+  prefetch_iter_->value_list_.clear();
+  prefetch_iter_->entry_loaded_ = false;
+  prefetch_iter_->current_entry_composite_ = false;
+  prefetch_iter_->has_last_composite_prefix_ = false;
+  prefetch_iter_->current_key_prefix_.clear();
+  prefetch_iter_->last_composite_key_prefix_.clear();
+  prefetch_iter_->current_row_resolved_ = false;
+  prefetch_iter_->pos_ = RowPosition();
+  prefetch_iter_->keys_.Clear();
+  prefetch_iter_->include_.Clear();
+  prefetch_iter_->current_row_.Clear();
+  prefetch_iter_->iter_ = LsmIndexIterator(&prefetch_iter_->bpt_, &txn_,
+                                           raw_begin, raw_end, ascending_);
+  if (!prefetch_iter_->iter_.IsValid()) {
+    prefetch_iter_->Clear();
+    prefetch_iter_.reset();
+    return;
+  }
+  if (!lock_rows_) {
+    prefetch_iter_->iter_.EnableStableLeafCache();
+  } else {
+    prefetch_iter_->iter_.DisableStableLeafCache();
+  }
+  prefetch_iter_->UpdateIteratorState();
   for (size_t i = 0;
        i < kIndexScanPrefetchDistance && prefetch_iter_->IsValid(); ++i) {
     AdvancePrefetch();
@@ -406,11 +499,40 @@ bool IndexScan::AdvanceSkipScanPrefix() {
   }
   const Value v0 = key_row[0];
   if (v0.IsNull()) {
-    // NULL is the smallest leading prefix and IndexScanIterator stops encoding
-    // at NULL; fall back once to scanning from the start (zero duplicates,
-    // full `cond_` applied).
-    skip_next_prefix_begin_.reset();
-    OpenRange({}, {});
+    // NULL encodes to a 1-byte `0x00` tag, strictly below every non-NULL key
+    // (`tag >= 0x01`). Seek directly into `[0x00 || suffix_begin,
+    // 0x00 || suffix_end || 0xFF]` and advance past all NULL-prefixed keys
+    // (`0x00 || 0xFF`) so NULL leading keys skip-scan without degrading to a
+    // full index scan.
+    const std::string null_pfx =
+        IndexSchema::EncodeKeyValue(Value(), index_.sc_.KeyCollation(0));
+    std::string raw_beg = null_pfx;
+    for (size_t i = 0;
+         i < skip_suffix_begin_.size() && !skip_suffix_begin_[i].IsNull();
+         ++i) {
+      raw_beg += IndexSchema::EncodeKeyValue(skip_suffix_begin_[i],
+                                             index_.sc_.KeyCollation(1 + i));
+    }
+    std::string raw_end = null_pfx;
+    for (size_t i = 0;
+         i < skip_suffix_end_.size() && !skip_suffix_end_[i].IsNull(); ++i) {
+      raw_end += IndexSchema::EncodeKeyValue(skip_suffix_end_[i],
+                                             index_.sc_.KeyCollation(1 + i));
+    }
+    raw_end.push_back(static_cast<char>(0xFF));
+    std::string next_pfx = null_pfx;
+    next_pfx.push_back(static_cast<char>(0xFF));
+    if (skip_last_prefix_key_.has_value() &&
+        *skip_last_prefix_key_ >= next_pfx) {
+      FailWith(StatusError(StatusCode::kCorrupt,
+                           "skip scan prefix did not advance"));
+      skip_next_prefix_begin_.reset();
+      iter_.reset();
+      return false;
+    }
+    skip_last_prefix_key_ = next_pfx;
+    skip_next_prefix_begin_ = std::move(next_pfx);
+    OpenEncodedRange(raw_beg, raw_end);
     return true;
   }
   std::string next_pfx =
