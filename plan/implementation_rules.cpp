@@ -5627,7 +5627,7 @@ double DynamicFilterSurvivalRate(const Plan& build, const Cols& bcols,
     }
     const double tot = ToD(pc->NonNullCount() + pc->NullCount());
     double ub = tot > 0.0 ? ToD(pc->NonNullCount()) / tot : 1.0;
-    if (!bc->Unmeasured() && bc->Type() == pc->Type() &&
+    if (bc != pc && !bc->Unmeasured() && bc->Type() == pc->Type() &&
         bc->Type() != VT::kArray && !bc->LowestValues().empty() &&
         !bc->HighestValues().empty() && !pc->LowestValues().empty() &&
         !pc->HighestValues().empty() && pc->NonNullCount() > 0) {
@@ -5638,9 +5638,42 @@ double DynamicFilterSurvivalRate(const Plan& build, const Cols& bcols,
           (bc->Type() != VT::kDouble ||
            (std::isfinite(lo.value.double_value) &&
             std::isfinite(hi.value.double_value)))) {
-        ub *= std::clamp(
-            pc->EstimateRange(lo, true, hi, true) / ToD(pc->NonNullCount()),
-            0.0, 1.0);
+        const auto& pc_lo_f = pc->LowestValues().front();
+        const auto& pc_hi_f = pc->HighestValues().back();
+        const Collation coll = CollationOf(pc->CollationId());
+        auto cmp_fast = [&](const Value& a, const Value& b) -> int {
+          if (a.type == VT::kInt64 && b.type == VT::kInt64 &&
+              a.IsUnsigned() == b.IsUnsigned()) {
+            if (a.IsUnsigned()) {
+              const auto ua = static_cast<uint64_t>(a.value.int_value);
+              const auto ubv = static_cast<uint64_t>(b.value.int_value);
+              return ua < ubv ? -1 : (ua > ubv ? 1 : 0);
+            }
+            return a.value.int_value < b.value.int_value
+                       ? -1
+                       : (a.value.int_value > b.value.int_value ? 1 : 0);
+          }
+          return CompareUnderCollation(a, b, coll);
+        };
+        const bool pc_bounds_ok =
+            !pc_lo_f.truncated && !pc_hi_f.truncated &&
+            !pc_lo_f.value.IsNull() && !pc_hi_f.value.IsNull() &&
+            pc_lo_f.value.type == pc->Type() &&
+            pc_hi_f.value.type == pc->Type() &&
+            (pc->Type() != VT::kDouble ||
+             (std::isfinite(pc_lo_f.value.value.double_value) &&
+              std::isfinite(pc_hi_f.value.value.double_value)));
+        if (pc_bounds_ok && cmp_fast(lo, pc_lo_f.value) <= 0 &&
+            cmp_fast(hi, pc_hi_f.value) >= 0) {
+          // Build range covers the entire probe domain: range factor is 1.0.
+        } else if (pc_bounds_ok && (cmp_fast(hi, pc_lo_f.value) < 0 ||
+                                    cmp_fast(lo, pc_hi_f.value) > 0)) {
+          ub = 0.0;
+        } else {
+          ub *= std::clamp(
+              pc->EstimateRange(lo, true, hi, true) / ToD(pc->NonNullCount()),
+              0.0, 1.0);
+        }
       }
     }
     surv = std::min(surv, std::clamp(ub, 0.0, 1.0));

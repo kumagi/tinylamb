@@ -2282,4 +2282,25 @@ TEST(StatsHashV9Test, GoldenHexVectorsAndCanonicalValueFolding) {
             StatsHashValueV9(Value("abc"), 0, kSeed));
 }
 
+TEST(ColumnStatsBoundaryTest, EstimateLessThanBoundaryShortCircuits) {
+  const ColumnStats cs = ColumnStats::FromRawParts(
+      ValueType::kInt64, 3, 0, 3,
+      {{Value(int64_t{10}), Value(int64_t{10}), 1, 1, 1},
+       {Value(int64_t{20}), Value(int64_t{20}), 1, 1, 1},
+       {Value(int64_t{30}), Value(int64_t{30}), 1, 1, 1}},
+      {{Value(int64_t{10}), 1, false}}, {{Value(int64_t{30}), 1, false}}, {},
+      1.0);
+
+  EXPECT_DOUBLE_EQ(
+      cs.EstimateRange(std::nullopt, false, Value(int64_t{5}), false), 0.0);
+  EXPECT_DOUBLE_EQ(
+      cs.EstimateRange(std::nullopt, false, Value(int64_t{10}), false), 0.0);
+  EXPECT_DOUBLE_EQ(
+      cs.EstimateRange(std::nullopt, false, Value(int64_t{11}), false), 1.0);
+  EXPECT_DOUBLE_EQ(
+      cs.EstimateRange(std::nullopt, false, Value(int64_t{30}), false), 2.0);
+  EXPECT_DOUBLE_EQ(
+      cs.EstimateRange(std::nullopt, false, Value(int64_t{31}), false), 3.0);
+}
+
 }  // namespace tinylamb

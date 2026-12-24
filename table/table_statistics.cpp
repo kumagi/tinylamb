@@ -8343,6 +8343,30 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
   const auto& lowest = LowestValues();
   const auto& highest = HighestValues();
   const auto& hist = Histogram();
+  auto cmp_fast = [&](const Value& a, const Value& b) -> int {
+    if (a.type == ValueType::kInt64 && b.type == ValueType::kInt64 &&
+        a.IsUnsigned() == b.IsUnsigned()) {
+      if (a.IsUnsigned()) {
+        const auto ua = static_cast<uint64_t>(a.value.int_value);
+        const auto ub = static_cast<uint64_t>(b.value.int_value);
+        return ua < ub ? -1 : (ua > ub ? 1 : 0);
+      }
+      return a.value.int_value < b.value.int_value
+                 ? -1
+                 : (a.value.int_value > b.value.int_value ? 1 : 0);
+    }
+    return CompareUnderCollation(a, b, coll);
+  };
+  if (!lowest.empty() && !lowest.front().truncated &&
+      !lowest.front().value.IsNull() && !IsDoubleNaN(lowest.front().value) &&
+      cmp_fast(*value, lowest.front().value) <= 0) {
+    return 0.0;
+  }
+  if (!highest.empty() && !highest.back().truncated &&
+      !highest.back().value.IsNull() && !IsDoubleNaN(highest.back().value) &&
+      cmp_fast(*value, highest.back().value) > 0) {
+    return finite_nn;
+  }
 
   if (!has_truncated_values_) {
     std::vector<const ValueFrequency*> tracked;
@@ -8355,7 +8379,7 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
         }
         if (std::ranges::none_of(tracked, [&](const ValueFrequency* k) {
               return k->value.type == f.value.type &&
-                     CompareUnderCollation(k->value, f.value, coll) == 0;
+                     cmp_fast(k->value, f.value) == 0;
             })) {
           tracked.push_back(&f);
           tracked_total += Dbl(f.count) * ds;
@@ -8365,8 +8389,7 @@ double ColumnStats::EstimateLessThan(const Value& raw_value) const {
     if (!tracked.empty() && tracked_total >= finite_nn - 1e-9) {
       double exact = 0.0;
       for (const ValueFrequency* f : tracked) {
-        if (!IsDoubleNaN(f->value) &&
-            CompareUnderCollation(f->value, *value, coll) < 0) {
+        if (!IsDoubleNaN(f->value) && cmp_fast(f->value, *value) < 0) {
           exact += Dbl(f->count) * ds;
         }
       }
