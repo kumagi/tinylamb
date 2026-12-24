@@ -62,7 +62,6 @@ bool Is(const Expr& e, TT t) { return e && e->Type() == t; }
 bool IsCol(const Expr& e) { return Is(e, TT::kColumnValue); }
 bool IsConst(const Expr& e) { return Is(e, TT::kConstantValue); }
 bool IsBin(const Expr& e) { return Is(e, TT::kBinaryExp); }
-bool IsQ(const Expr& e) { return Is(e, TT::kQueryExp); }
 const auto& Bin(const Expr& e) { return e->AsBinaryExpression(); }
 const auto& Un(const Expr& e) { return e->AsUnaryExpression(); }
 const auto& Agg(const Expr& e) { return e->AsAggregateExpression(); }
@@ -100,9 +99,6 @@ bool WinOrQ(const Expr& e) {
 }
 bool Cplx(const Expr& e) { return e->Type() == TT::kAggregateExp || WinOrQ(e); }
 bool HasCplx(const Expr& e) { return AnyExpressionNode(e, Cplx); }
-bool NonNullLit(const Expr& e) {
-  return IsNonParamConstant(e) && !Val(e).IsNull();
-}
 bool IsImpureOrAgg(const Expr& e) {
   return !DerivedExpressionIsImmutable(e) || rd::ContainsAggregate(e) ||
          AnyExpressionNode(e, [](const Expr& n) {
@@ -117,10 +113,6 @@ bool NullOnEmpty(AT t) { return In(t, AT::kSum, AT::kAvg, AT::kMin, AT::kMax); }
 bool IsArith(BO op) {
   return In(op, BO::kAdd, BO::kSubtract, BO::kMultiply, BO::kDivide,
             BO::kModulo, BO::kShiftLeft, BO::kShiftRight, BO::kXor);
-}
-bool IsScalarQ(const QueryExpression& q) {
-  return !q.Exists() && !q.Negated() && !q.Test() && !q.ArrayResult() &&
-         q.Query();
 }
 bool IsPlainAggSub(const Stmt& s, bool allow_multi = false,
                    bool allow_limit = false) {
@@ -200,22 +192,6 @@ bool BuildOutIdx(const Stmt& s, bool no_star, StrIdx* idx,
     }
   }
   return true;
-}
-StmtPtr MakeSub(Src src, SV fb, const ExprVec& preds, vector<NE> sel,
-                ExprVec gb = {}) {
-  if (src.alias.empty()) {
-    src.alias = Str(fb);
-  }
-  src.join_type = JT::kCross;
-  src.join_condition = nullptr;
-  auto s = std::make_shared<Stmt>();
-  s->SetSources({std::move(src)});
-  s->SetWhereClause(CombineConjuncts(preds));
-  if (!gb.empty()) {
-    s->SetGroupBy(std::move(gb));
-  }
-  s->SetSelectList(std::move(sel));
-  return s;
 }
 bool WalkPlain(const Expr& e, auto&& on_agg, auto&& on_col) {
   if (!e) {
@@ -1172,38 +1148,6 @@ bool StripHoisted(const ExprVec& h, vector<ExprVec>* bcs, ExprVec* rebuilt) {
     }
   }
   return any_empty;
-}
-Expr FactorOrTree(const Expr& e, size_t depth = 0) {
-  if (!e || depth > 64 || IsImpureOrAgg(e) || !IsBin(e)) {
-    return e;
-  }
-  const BO op = Bin(e).Op();
-  if (op != BO::kAnd && op != BO::kOr) {
-    return e;
-  }
-  ExprVec parts = op == BO::kAnd ? SplitConjuncts(e) : rd::SplitDisjuncts(e);
-  if (op == BO::kOr && parts.size() < 2) {
-    return e;
-  }
-  bool ch = false;
-  for (Expr& p : parts) {
-    if (Expr np = FactorOrTree(p, depth + 1); np.get() != p.get()) {
-      p = std::move(np);
-      ch = true;
-    }
-  }
-  if (op == BO::kAnd) {
-    return ch ? CombineConjuncts(parts) : e;
-  }
-  auto bcs = SplitAll(parts);
-  ExprVec hoisted = CommonConjuncts(bcs), rebuilt;
-  if (hoisted.empty()) {
-    return ch ? rd::CombineDisjuncts(parts) : e;
-  }
-  if (!StripHoisted(hoisted, &bcs, &rebuilt)) {
-    hoisted.push_back(rd::CombineDisjuncts(rebuilt));
-  }
-  return CombineConjuncts(hoisted);
 }
 
 struct Bound {
