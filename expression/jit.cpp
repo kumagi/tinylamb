@@ -12344,7 +12344,7 @@ void CodegenBuilder::EmitStage(
                                 const vector<Val*>& loop_inits,
                                 const std::string& tag, bool bounds_checked,
                                 bool disable_vec_unroll) -> vector<Val*> {
-      if (is_packed_edge) {
+      if (is_packed_edge || layouts.size() > 16) {
         return u.ForLoop(fn, begin_val, end_val, u.I64(1), loop_inits, nullptr,
                          tag, make_body(bounds_checked), /*nuw_step=*/true,
                          disable_vec_unroll);
