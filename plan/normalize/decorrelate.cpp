@@ -1070,6 +1070,9 @@ std::vector<Col> CollectNodeOutputCols(
   if (rd::IsSetOp(op) && !node.kids.empty() && node.kids[0]) {
     return CollectNodeOutputCols(*node.kids[0], ctx_memo);
   }
+  if (op == LO::kCteAnchor && node.kids.size() == 2 && node.kids[1]) {
+    return CollectNodeOutputCols(*node.kids[1], ctx_memo);
+  }
   if (op == LO::kSemiJoin || op == LO::kAntiJoin) {
     return !node.kids.empty() && node.kids[0]
                ? CollectNodeOutputCols(*node.kids[0], ctx_memo)
@@ -1218,6 +1221,10 @@ void CollectBareSyntheticCols(const LogicalNode& node,  // NOLINT
     }
     maybe_insert(e.unnest_alias);
     maybe_insert(e.offset_alias);
+    return;
+  }
+  if (op == LO::kCteAnchor && node.kids.size() == 2 && node.kids[1]) {
+    CollectBareSyntheticCols(*node.kids[1], out);
     return;
   }
   if (op == LO::kSemiJoin || op == LO::kAntiJoin) {
@@ -2716,22 +2723,177 @@ bool TryDecorrelateLimitOrTopN(NodePtr& node, JoinKind kind,
 // Case 2: General Neumann (2015 / 2024 / 2025) recursive PushDependentJoin
 // ============================================================================
 
+Schema BuildDomainSchema(const std::vector<Col>& corr_cols, const Str& col_pfx,
+                         const cascades::Memo* ctx_memo) {
+  if (ctx_memo == nullptr || corr_cols.empty()) {
+    return Schema{};
+  }
+  const auto& schemas = ctx_memo->GetTableSchemas();
+  std::vector<Column> cols;
+  cols.reserve(corr_cols.size());
+  for (size_t i = 0; i < corr_cols.size(); ++i) {
+    const Col& c = corr_cols[i];
+    if (c.schema.empty()) {
+      return Schema{};
+    }
+    const auto it = schemas.find(c.schema);
+    if (it == schemas.end()) {
+      return Schema{};
+    }
+    const Column* meta = rd::LookupSchemaCol(it->second, c.name);
+    if (meta == nullptr) {
+      return Schema{};
+    }
+    cols.push_back(meta->Projected(Col("", col_pfx + std::to_string(i))));
+  }
+  return Schema("", std::move(cols));
+}
+
 struct DomainTemplate {
   const LogicalNode* outer{nullptr};
   std::vector<Col> corr_cols{};
   Expr demand_guard{};
+  const cascades::Memo* ctx_memo{nullptr};
+  plan_ir::CteRegistry* cte_registry{nullptr};
+  mutable bool init_done{false};
+  mutable bool can_share{false};
+  mutable Str cte_name{};
+  mutable Str shared_col_pfx{};
+  mutable Schema prod_schema{};
+  mutable size_t instantiate_count{0};
 
-  [[nodiscard]] MagicDomain Instantiate() const {
+  void EnsureInit() const {
+    if (init_done) {
+      return;
+    }
+    init_done = true;
+    if (cte_registry == nullptr || ctx_memo == nullptr || corr_cols.empty()) {
+      return;
+    }
+    cte_name = NextMagicTag("$djoin_cte_");
+    shared_col_pfx = NextMagicTag("__dj_") + "_";
+    prod_schema = BuildDomainSchema(corr_cols, shared_col_pfx, ctx_memo);
+    can_share = (prod_schema.ColumnCount() == corr_cols.size());
+  }
+
+  [[nodiscard]] Exprs CorrExprs() const {
     Exprs exprs;
     exprs.reserve(corr_cols.size());
     for (const Col& c : corr_cols) {
       exprs.push_back(ColumnValueExp(c));
     }
-    const Str col_pfx = NextMagicTag("__dj_") + "_";
-    return BuildMagicDomainExprs(*outer, exprs, demand_guard, "$djoin_",
+    return exprs;
+  }
+
+  [[nodiscard]] MagicDomain InstantiateInline(const Str& col_pfx) const {
+    return BuildMagicDomainExprs(*outer, CorrExprs(), demand_guard, "$djoin_",
                                  col_pfx);
   }
+
+  [[nodiscard]] MagicDomain Instantiate() const {
+    EnsureInit();
+    if (!can_share) {
+      const Str col_pfx = NextMagicTag("__dj_") + "_";
+      return InstantiateInline(col_pfx);
+    }
+    ++instantiate_count;
+    const Str cons_rel = NextMagicTag("$djoin_c_");
+    const Str col_pfx = NextMagicTag("__dj_") + "_";
+    std::vector<Column> cons_cols;
+    cons_cols.reserve(prod_schema.ColumnCount());
+    std::vector<NamedExpression> rename_targets;
+    rename_targets.reserve(prod_schema.ColumnCount());
+    MagicDomain dom;
+    dom.domain_cols.reserve(prod_schema.ColumnCount());
+    for (size_t i = 0; i < prod_schema.ColumnCount(); ++i) {
+      const Column& pc = prod_schema.GetColumn(i);
+      const Str& src_name = pc.Name().name;
+      cons_cols.push_back(pc.Projected(Col(cons_rel, src_name)));
+      Str dst_name = col_pfx + std::to_string(i);
+      rename_targets.emplace_back(dst_name,
+                                  ColumnValueExp(Col(cons_rel, src_name)));
+      dom.domain_cols.emplace_back("", std::move(dst_name));
+    }
+    Schema cons_sc(cons_rel, std::move(cons_cols));
+    NodePtr cons = MakeLogicalNode(LE{.operation = LO::kCteConsumer,
+                                      .table = cons_rel,
+                                      .output_schema = std::move(cons_sc),
+                                      .cte_name = cte_name,
+                                      .cte_id = 0},
+                                   {}, {cons_rel}, "djoin_cte_cons");
+    dom.node =
+        MakeUnaryLogicalNode(LE{.operation = LO::kProjection,
+                                .target_list = std::move(rename_targets)},
+                             std::move(cons), "djoin_cte_proj");
+    return dom;
+  }
 };
+
+void RefreshNodeRelations(LogicalNode& node);
+
+size_t CountDjoinCteConsumers(
+    const LogicalNode& node,  // NOLINT(misc-no-recursion)
+    const Str& cte_name) {
+  if (node.expr.operation == LO::kCteConsumer && node.kids.empty() &&
+      node.expr.cte_name == cte_name) {
+    return 1;
+  }
+  size_t total = 0;
+  for (const NodePtr& k : node.kids) {
+    if (k) {
+      total += CountDjoinCteConsumers(*k, cte_name);
+    }
+  }
+  return total;
+}
+
+void ReplaceDjoinCteLeafWithInline(NodePtr& node,  // NOLINT(misc-no-recursion)
+                                   const DomainTemplate& tmpl) {
+  if (!node) {
+    return;
+  }
+  // `Instantiate()` wraps each `kCteConsumer` leaf in a rename projection
+  // (`djoin_cte_proj`) referencing `$djoin_c_*`. Replace the enclosing
+  // projection directly so no dangling `$djoin_c_*` qualifier survives.
+  if (node->expr.operation == LO::kProjection && node->kids.size() == 1 &&
+      node->kids[0] && node->kids[0]->expr.operation == LO::kCteConsumer &&
+      node->kids[0]->kids.empty() &&
+      node->kids[0]->expr.cte_name == tmpl.cte_name) {
+    Str dst_pfx = tmpl.shared_col_pfx;
+    if (!node->expr.target_list.empty() &&
+        node->expr.target_list[0].name.ends_with("_0")) {
+      dst_pfx = node->expr.target_list[0].name.substr(
+          0, node->expr.target_list[0].name.size() - 1);
+    }
+    MagicDomain dom = tmpl.InstantiateInline(dst_pfx);
+    node = std::move(dom.node);
+    return;
+  }
+  if (node->expr.operation == LO::kCteConsumer && node->kids.empty() &&
+      node->expr.cte_name == tmpl.cte_name) {
+    MagicDomain dom = tmpl.InstantiateInline(tmpl.shared_col_pfx);
+    node = std::move(dom.node);
+    return;
+  }
+  for (NodePtr& k : node->kids) {
+    ReplaceDjoinCteLeafWithInline(k, tmpl);
+  }
+  RefreshNodeRelations(*node);
+}
+
+void PatchDjoinCteId(LogicalNode& node,  // NOLINT(misc-no-recursion)
+                     const Str& cte_name, plan_ir::CteId cid) {
+  if (node.expr.operation == LO::kCteConsumer && node.kids.empty() &&
+      node.expr.cte_name == cte_name) {
+    node.expr.cte_id = cid;
+    return;
+  }
+  for (NodePtr& k : node.kids) {
+    if (k) {
+      PatchDjoinCteId(*k, cte_name, cid);
+    }
+  }
+}
 
 struct PushResult {
   NodePtr node;
@@ -3685,12 +3847,36 @@ bool TryPushDependentJoin(NodePtr& node, JoinKind kind,
       .outer = &outer,
       .corr_cols = corr_cols,
       .demand_guard = options.demand_guard,
+      .ctx_memo = ctx_memo,
+      .cte_registry = options.cte_registry,
   };
   NodePtr work_inner = CloneRenamedNode(*node->kids[1], {});
   PushResult pr =
       PushDependentJoin(tmpl, std::move(work_inner), corr_cols, ctx_memo);
   if (!pr.node) {
     return false;
+  }
+  NodePtr shared_prod_node;
+  plan_ir::CteId shared_cid = plan_ir::kInvalidCteId;
+  if (tmpl.can_share) {
+    const size_t consumer_count =
+        CountDjoinCteConsumers(*pr.node, tmpl.cte_name);
+    if (consumer_count == 1) {
+      ReplaceDjoinCteLeafWithInline(pr.node, tmpl);
+    } else if (consumer_count >= 2) {
+      MagicDomain prod_dom = tmpl.InstantiateInline(tmpl.shared_col_pfx);
+      plan_ir::CteMeta meta;
+      meta.name = tmpl.cte_name;
+      meta.output_schema = tmpl.prod_schema;
+      shared_cid = tmpl.cte_registry->Register(std::move(meta));
+      PatchDjoinCteId(*pr.node, tmpl.cte_name, shared_cid);
+      shared_prod_node =
+          MakeUnaryLogicalNode(LE{.operation = LO::kCteProducer,
+                                  .output_schema = tmpl.prod_schema,
+                                  .cte_name = tmpl.cte_name,
+                                  .cte_id = shared_cid},
+                               std::move(prod_dom.node), "djoin_cte_prod");
+    }
   }
   Expr rejoin_pred = PairwiseNotDistinct(corr_cols, pr.d_cols);
   if (options.demand_guard) {
@@ -3730,6 +3916,17 @@ bool TryPushDependentJoin(NodePtr& node, JoinKind kind,
     node = MakeUnaryLogicalNode(LE{.operation = LO::kProjection,
                                    .target_list = std::move(proj_targets)},
                                 std::move(filtered), "djoin_naa_proj");
+    if (shared_prod_node) {
+      StrVec anchor_rels = node->relations;
+      std::vector<NodePtr> akids;
+      akids.push_back(std::move(shared_prod_node));
+      akids.push_back(std::move(node));
+      node = MakeLogicalNode(LE{.operation = LO::kCteAnchor,
+                                .cte_name = tmpl.cte_name,
+                                .cte_id = shared_cid},
+                             std::move(akids), std::move(anchor_rels),
+                             "djoin_cte_anchor");
+    }
     return true;
   }
 
@@ -3753,6 +3950,17 @@ bool TryPushDependentJoin(NodePtr& node, JoinKind kind,
     joined = MakeUnaryLogicalNode(LE{.operation = LO::kProjection,
                                      .target_list = std::move(strip_targets)},
                                   std::move(joined), "djoin_strip_d");
+  }
+  if (shared_prod_node) {
+    StrVec anchor_rels = joined->relations;
+    std::vector<NodePtr> akids;
+    akids.push_back(std::move(shared_prod_node));
+    akids.push_back(std::move(joined));
+    joined = MakeLogicalNode(LE{.operation = LO::kCteAnchor,
+                                .cte_name = tmpl.cte_name,
+                                .cte_id = shared_cid},
+                             std::move(akids), std::move(anchor_rels),
+                             "djoin_cte_anchor");
   }
   node = std::move(joined);
   return true;
@@ -3811,7 +4019,8 @@ size_t DecorrelateTreeTopDown(NodePtr& root,  // NOLINT(misc-no-recursion)
       // nested kApply whose outer D was just pushed into its left child is
       // immediately unnested without a second pass.
       const size_t sub_rw = DecorrelateTreeTopDown(
-          root, context_memo, DecorrelateOptions{}, depth + 1);
+          root, context_memo,
+          DecorrelateOptions{.cte_registry = options.cte_registry}, depth + 1);
       if (sub_rw > 0) {
         RefreshNodeRelations(*root);
         rw += sub_rw;
@@ -3820,7 +4029,8 @@ size_t DecorrelateTreeTopDown(NodePtr& root,  // NOLINT(misc-no-recursion)
     }
     // Fail-closed outer kApply: still try to unnest inner kApply children.
     const size_t rhs_rw = DecorrelateTreeTopDown(
-        root->kids[1], context_memo, DecorrelateOptions{}, depth + 1);
+        root->kids[1], context_memo,
+        DecorrelateOptions{.cte_registry = options.cte_registry}, depth + 1);
     if (rhs_rw > 0) {
       RefreshNodeRelations(*root);
       rw += rhs_rw;
@@ -3830,8 +4040,9 @@ size_t DecorrelateTreeTopDown(NodePtr& root,  // NOLINT(misc-no-recursion)
   // Do not forward root-specific demand_guard/mark_null_aware into descendants.
   size_t child_rw = 0;
   for (NodePtr& kid : root->kids) {
-    child_rw += DecorrelateTreeTopDown(kid, context_memo, DecorrelateOptions{},
-                                       depth + 1);
+    child_rw += DecorrelateTreeTopDown(
+        kid, context_memo,
+        DecorrelateOptions{.cte_registry = options.cte_registry}, depth + 1);
   }
   if (child_rw > 0) {
     RefreshNodeRelations(*root);

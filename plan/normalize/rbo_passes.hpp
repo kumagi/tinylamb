@@ -12,6 +12,10 @@
 #include "plan/normalize/logical_tree.hpp"
 #include "plan/normalize/pass_manager.hpp"
 
+namespace tinylamb::plan_ir {
+class CteRegistry;
+}
+
 namespace tinylamb::normalize {
 
 struct RboOptions {
@@ -22,6 +26,9 @@ struct RboOptions {
   // Optional pass names to skip (e.g. for differential testing / fuzzing).
   std::unordered_set<std::string> disabled_passes{};
   size_t max_rounds{8};
+  // Optional mutable CTE registry so decorrelation can share D across multiple
+  // instantiation sites via kCteAnchor/kCteProducer/kCteConsumer.
+  plan_ir::CteRegistry* cte_registry{nullptr};
 };
 
 // Canonical ordered list of Stage 1b LogicalTree RBO pass names.

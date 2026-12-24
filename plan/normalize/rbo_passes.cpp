@@ -8440,9 +8440,13 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
       pm.AddPass(name, std::move(fn));
     }
   };
-  add("apply_decorrelate", [](LogicalTree& t) -> StatusOr<size_t> {
-    return DecorrelateTree(t.root, &ContextMemo(t));
-  });
+  add("apply_decorrelate",
+      [cte_registry =
+           options.cte_registry](LogicalTree& t) -> StatusOr<size_t> {
+        DecorrelateOptions dopts;
+        dopts.cte_registry = cte_registry;
+        return DecorrelateTree(t.root, &ContextMemo(t), dopts);
+      });
   const bool defer_cross_for_pushdown =
       !options.disabled_passes.contains("push_filter_through_ops");
   add("simplify_selections_and_joins",

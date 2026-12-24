@@ -2304,5 +2304,90 @@ TEST(DecorrelateTest, Wave2S6MagicSetsUsesRealColumnNdvAndChargesOuterRescan) {
       ShouldUseMagicSetDomain(10.0, 100000.0, 1000000.0, false, 10000.0, 1e9));
 }
 
+TEST(DecorrelateTest, Wave2S7SharedDomainUsesSingleCteAnchorAndProducer) {
+  cascades::Memo memo = MakeSchemaMemo();
+  // Q21-like global agg with non-equi correlation: forces TryPushDependentJoin
+  // which instantiates D twice (base selection + global aggregate empty wrap).
+  const Expression pred = BinaryExpressionExp(
+      EqCol("r", "k", "o", "k"), BO::kAnd,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("r", "v")), BO::kLessThan,
+                          ColumnValueExp(ColumnName("o", "x"))));
+  auto sel = MakeUnaryLogicalNode(
+      LE{.operation = LO::kSelection, .predicate = pred}, MakeScan("r"));
+  auto agg = MakeUnaryLogicalNode(
+      LE{.operation = LO::kAggregation,
+         .target_list = {NamedExpression(
+             "mx", AggregateExpressionExp(
+                       AT::kMax, ColumnValueExp(ColumnName("r", "v"))))}},
+      std::move(sel));
+  LogicalTree t{.root = MakeApply(MakeScan("o"), std::move(agg),
+                                  static_cast<uint8_t>(JoinKind::kSingle))};
+  DecorrelateOptions opts{.cte_registry = &memo.MutableCtes()};
+  ASSERT_EQ(DecorrelateTree(t.root, &memo, opts), 1U);
+  EXPECT_SUCCESS(VerifyLogicalTree(t));
+  EXPECT_EQ(t.root->expr.operation, LO::kCteAnchor);
+  auto count_op = [](const LogicalNode& root, LO target) {
+    size_t n = 0;
+    auto walk = [&](auto& self, const LogicalNode& cur) -> void {
+      if (cur.expr.operation == target) ++n;
+      for (const auto& k : cur.kids) {
+        if (k) self(self, *k);
+      }
+    };
+    walk(walk, root);
+    return n;
+  };
+  EXPECT_EQ(count_op(*t.root, LO::kCteProducer), 1U);
+  EXPECT_EQ(count_op(*t.root, LO::kCteConsumer), 2U);
+  EXPECT_EQ(count_op(*t.root, LO::kDistinct), 1U);
+  EXPECT_NE(memo.Ctes().Find(t.root->expr.cte_id), nullptr);
+}
+
+TEST(DecorrelateTest, Wave2S7SingleConsumerInlinesWithoutDanglingCteQualifier) {
+  cascades::Memo memo = MakeSchemaMemo();
+  const Expression pred = BinaryExpressionExp(
+      EqCol("r", "k", "o", "k"), BO::kAnd,
+      BinaryExpressionExp(
+          BinaryExpressionExp(ConstantValueExp(Value(int64_t{10})), BO::kDivide,
+                              ColumnValueExp(ColumnName("r", "v"))),
+          BO::kGreaterThan, ConstantValueExp(Value(int64_t{0}))));
+  auto sel = MakeUnaryLogicalNode(
+      LE{.operation = LO::kSelection, .predicate = pred}, MakeScan("r"));
+  auto proj = MakeUnaryLogicalNode(
+      LE{.operation = LO::kProjection,
+         .target_list = {
+             NamedExpression("__sq_0", ColumnValueExp(ColumnName("r", "v")))}},
+      std::move(sel));
+  LogicalTree t{.root = MakeApply(MakeScan("o"), std::move(proj),
+                                  static_cast<uint8_t>(JoinKind::kSingle))};
+  DecorrelateOptions opts{.cte_registry = &memo.MutableCtes()};
+  ASSERT_EQ(DecorrelateTree(t.root, &memo, opts), 1U);
+  EXPECT_SUCCESS(VerifyLogicalTree(t));
+  auto walk = [&](auto& self, const LogicalNode& cur) -> void {
+    EXPECT_NE(cur.expr.operation, LO::kCteAnchor);
+    EXPECT_NE(cur.expr.operation, LO::kCteProducer);
+    EXPECT_NE(cur.expr.operation, LO::kCteConsumer);
+    for (const std::string& rel : cur.relations) {
+      EXPECT_EQ(rel.find("$djoin_c_"), std::string::npos) << rel;
+    }
+    if (cur.expr.predicate.has_value() && *cur.expr.predicate) {
+      EXPECT_EQ((*cur.expr.predicate)->ToString().find("$djoin_c_"),
+                std::string::npos)
+          << (*cur.expr.predicate)->ToString();
+    }
+    for (const NamedExpression& ne : cur.expr.target_list) {
+      if (ne.expression) {
+        EXPECT_EQ(ne.expression->ToString().find("$djoin_c_"),
+                  std::string::npos)
+            << ne.expression->ToString();
+      }
+    }
+    for (const auto& k : cur.kids) {
+      if (k) self(self, *k);
+    }
+  };
+  walk(walk, *t.root);
+}
+
 }  // namespace
 }  // namespace tinylamb::normalize

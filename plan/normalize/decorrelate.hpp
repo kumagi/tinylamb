@@ -10,6 +10,10 @@
 #include "expression/expression.hpp"
 #include "plan/normalize/logical_tree.hpp"
 
+namespace tinylamb::plan_ir {
+class CteRegistry;
+}
+
 namespace tinylamb::normalize {
 
 struct DecorrelateOptions {
@@ -35,6 +39,9 @@ struct DecorrelateOptions {
   double inner_cost_hint{0.0};
   double inner_ndv_hint{0.0};
   bool inner_volatile{false};
+  // Optional mutable CTE registry so D-join unnesting can share D across
+  // multiple instantiation sites via kCteAnchor/kCteProducer/kCteConsumer.
+  plan_ir::CteRegistry* cte_registry{nullptr};
 };
 
 // Cost-based check deciding whether inserting a Magic Set semi-join domain

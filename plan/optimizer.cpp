@@ -6491,6 +6491,7 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
       FactorDisjunctivePredicatesInTree(query.tree.root.get(), factor_rw);
     }
   }
+  const size_t ctes_before_rbo = memo.Ctes().Count();
   std::vector<normalize::PassStats> rbo_stats;
   {
     Opt<ScopedActiveRewriteSchema> rbo_schema_guard;
@@ -6500,6 +6501,7 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
     normalize::RboOptions rbo_opts;
     rbo_opts.sample_safe = has_samples;
     rbo_opts.disabled_passes = opts.disabled_rbo_passes;
+    rbo_opts.cte_registry = &memo.MutableCtes();
     ASSIGN_OR_RETURN(std::vector<normalize::PassStats>, s1b_stats,
                      normalize::NormalizeLogicalTree(query.tree, rbo_opts));
     rbo_stats.insert(rbo_stats.end(), s1b_stats.begin(), s1b_stats.end());
@@ -6528,6 +6530,7 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
         normalize::RboOptions rbo_opts;
         rbo_opts.sample_safe = has_samples;
         rbo_opts.disabled_passes = opts.disabled_rbo_passes;
+        rbo_opts.cte_registry = &memo.MutableCtes();
         ASSIGN_OR_RETURN(std::vector<normalize::PassStats>, s1b_stats,
                          normalize::NormalizeLogicalTree(query.tree, rbo_opts));
         rbo_stats.insert(rbo_stats.end(), s1b_stats.begin(), s1b_stats.end());
@@ -6538,6 +6541,13 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
   // Refresh CteMeta / consumer schemas for any CTE pruned by Stage 1b RBO so
   // Memo table schemas never retain dropped projection columns.
   RefreshPrunedCteMetadata(*query.tree.root, memo, &schemas);
+
+  // Register any Orca CTEs newly emitted by Stage 1b RBO (e.g. shared D-join
+  // CTEs from S7) without touching pre-existing CTE metadata.
+  if (memo.Ctes().Count() > ctes_before_rbo) {
+    SyncLogicalCteRegistry(*query.tree.root, memo, &schemas);
+    memo.SetTableSchemas(schemas);
+  }
 
   // Re-sync synthetic columns created by Stage 1b RBO (e.g. $fd_any_*,
   // $djoin_*, $magic_d_*).
