@@ -7671,8 +7671,27 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
     const TileArena::Watermark mark = arena.Mark();
     ScopeExit rewind_arena([&]() noexcept { arena.Rewind(mark); });
     std::vector<TileColumnView> out_cols;
-    RETURN_IF_FAIL(RunAllocSafe([&]() { out_cols.reserve(col_count); },
-                                "tlcs tile cols alloc failed"));
+    std::shared_ptr<std::vector<ZoneMap>> zm_holder;
+    std::vector<const ZoneMap*> zms;
+    bool any_zm = false;
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() {
+          out_cols.reserve(col_count);
+          zms.assign(col_count, nullptr);
+        },
+        "tlcs tile cols alloc failed"));
+    auto ensure_zm = [&](size_t oc) -> Status {
+      if (zm_holder == nullptr) {
+        RETURN_IF_FAIL(RunAllocSafe(
+            [&]() {
+              zm_holder = std::make_shared<std::vector<ZoneMap>>(col_count);
+            },
+            "tlcs tile zone maps alloc failed"));
+      }
+      zms[oc] = &(*zm_holder)[oc];
+      any_zm = true;
+      return Status::kSuccess;
+    };
     for (size_t oc = 0; oc < col_count; ++oc) {
       const Column& sc = output_schema_.GetColumn(oc);
       const ValueType col_type = sc.Type();
@@ -7684,6 +7703,8 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             TileColumnView::MakeConstNull(col_type, phys_type, take, arena));
         null_cv.collation = static_cast<Collation>(sc.GetCollation());
         null_cv.is_bool = (col_type == ValueType::kInt64) && sc.IsBool();
+        RETURN_IF_FAIL(ensure_zm(oc));
+        (*zm_holder)[oc].AddNulls(take);
         out_cols.push_back(null_cv);
         continue;
       }
@@ -7749,7 +7770,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
               .alias_set = ReprFacts::kUnknownAliasSet,
               .alignment = 1,
               .tail_padding_bytes = 0,
-              .slice_zero_padded = false,
+              .slice_zero_padded = true,
           };
           cv.meta.dict = TileDictMeta{
               .values = dict_slices,
@@ -7774,7 +7795,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
               .alias_set = ReprFacts::kUnknownAliasSet,
               .alignment = static_cast<uint32_t>(kTileAlignBytes),
               .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
-              .slice_zero_padded = false,
+              .slice_zero_padded = true,
           };
         }
       } else if (col_type == ValueType::kDouble) {
@@ -7805,6 +7826,42 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
             .tail_padding_bytes = 0,
             .slice_zero_padded = false,
         };
+      }
+      if (take > 0) {
+        const uint32_t non_null = take - null_count;
+        if (non_null == 0) {
+          RETURN_IF_FAIL(ensure_zm(oc));
+          (*zm_holder)[oc].AddNulls(null_count);
+        } else if ((col_type == ValueType::kInt64 ||
+                    col_type == ValueType::kTime) &&
+                   !sc.IsUnsigned() && chunk.has_min_max &&
+                   chunk.min_int <= chunk.max_int) {
+          RETURN_IF_FAIL(ensure_zm(oc));
+          if (null_count > 0) {
+            (*zm_holder)[oc].AddNulls(null_count);
+          }
+          (*zm_holder)[oc].AddIntRange(chunk.min_int, chunk.max_int, non_null);
+        } else if (col_type == ValueType::kDate && chunk.has_min_max &&
+                   chunk.min_int <= chunk.max_int) {
+          RETURN_IF_FAIL(ensure_zm(oc));
+          if (null_count > 0) {
+            (*zm_holder)[oc].AddNulls(null_count);
+          }
+          (*zm_holder)[oc].AddDateRange(chunk.min_int, chunk.max_int, non_null);
+        } else if (col_type == ValueType::kDouble && chunk.has_double_min_max) {
+          const bool has_bounds = !std::isnan(chunk.min_double) &&
+                                  !std::isnan(chunk.max_double) &&
+                                  chunk.min_double <= chunk.max_double;
+          if (has_bounds || chunk.has_nan) {
+            RETURN_IF_FAIL(ensure_zm(oc));
+            if (null_count > 0) {
+              (*zm_holder)[oc].AddNulls(null_count);
+            }
+            (*zm_holder)[oc].AddDoubleRange(chunk.min_double, chunk.max_double,
+                                            has_bounds, chunk.has_nan,
+                                            non_null);
+          }
+        }
       }
       out_cols.push_back(cv);
     }
@@ -7880,19 +7937,14 @@ StatusOr<bool> ParallelTableScanSource::NextTileTlcsPinFast(
     }
     out_st = RunAllocSafe(
         [&]() {
+          if (any_zm) {
+            out->SetZoneMaps(std::move(zms));
+          }
           if (!emit_slots_.empty()) {
-            std::vector<TileColumnView> emit_cols;
-            emit_cols.reserve(emit_slots_.size());
-            for (size_t slot : emit_slots_) {
-              emit_cols.push_back(out->Col(slot));
-            }
-            const bool keep_sel = out->HasSelection();
-            const uint32_t* sel_data = keep_sel ? out->SelectionData() : nullptr;
-            const uint32_t sel_len = keep_sel ? out->Size() : 0;
-            out->SetColumns(take, std::move(emit_cols));
-            if (keep_sel) {
-              out->SetSelection(sel_data, sel_len);
-            }
+            out->ProjectSlotsInPlace(emit_slots_);
+          }
+          if (zm_holder != nullptr) {
+            out->AddPin(BufferPin::Wrap(zm_holder));
           }
           for (size_t oc = 0; oc < col_count; ++oc) {
             out->AddPin(BufferPin::Wrap(w.tlcs_pins[oc]));

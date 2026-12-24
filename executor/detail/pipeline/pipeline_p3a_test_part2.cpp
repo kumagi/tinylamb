@@ -6369,7 +6369,8 @@ TEST(PipelineP3aTest,
     if (!more) break;
     ++tiles_seen;
     EXPECT_TRUE(tile.Valid());
-    EXPECT_LE(tile.Pins().size(), schema.ColumnCount());
+    // Up to one pin per column plus one shared pin for block-level ZoneMaps.
+    EXPECT_LE(tile.Pins().size(), schema.ColumnCount() + 1U);
     (void)tlcs->EvictDecodedCacheForTest(SIZE_MAX);
     for (uint32_t r = 0; r < tile.Size(); ++r) {
       got.push_back(tile.RowAt(r));
@@ -7633,6 +7634,440 @@ TEST(PipelineP3aTest, ProjectOpTypedTileBuiltinUint64AndTemporalExtract) {
       EXPECT_EQ(out_tile.ValueAt(c, static_cast<uint32_t>(r)), want)
           << "row=" << r << " col=" << c;
     }
+  }
+}
+
+TEST(PipelineP3aTest, Wave4DictWideAndTlcsPinFiltersZoneMapsAndZeroPad) {
+  // Part 1 (DI-03): wide_code_bytes==2 LSTable VARCHAR emits kDict(u16).
+  {
+    const std::string db_name = "w4_wide_dict_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    const Schema schema("wd_t", {Column("id", ValueType::kInt64),
+                                 Column("k", ValueType::kVarChar)});
+    std::vector<Row> expected;
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+      for (int64_t i = 0; i < 2400; ++i) {
+        std::string s = "wide_dict_value_prefix_" + std::to_string(i % 300);
+        Value kv = (i % 41 == 0) ? Value() : Value(std::move(s));
+        Row r({Value(i), std::move(kv)});
+        ASSERT_SUCCESS(tbl.Insert(tx.txn_, r).GetStatus());
+        expected.push_back(std::move(r));
+      }
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "wd_t"));
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, warm,
+        SqlEngine(*db).Execute(
+            ro, "SELECT k, COUNT(*) FROM wd_t GROUP BY k LIMIT 1;"));
+    (void)warm.Collect();
+    ASSERT_SUCCESS(warm.GetStatus());
+    const auto store = tbl.GetLSTableStore();
+    ASSERT_NE(store, nullptr);
+    ASSERT_EQ(store->dictionaries[1].wide_code_bytes, 2);
+
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ParallelTableScanSource scan(&tbl, schema);
+    scan.SetCapturePositions(false);
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    std::vector<Row> got;
+    uint64_t seen_dict_id = 0;
+    size_t tiles = 0;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextTile(&ctx, arena, &tile, 512));
+      if (!more) break;
+      ++tiles;
+      const TileColumnView& kc = tile.Col(1);
+      EXPECT_EQ(kc.encoding, TileEncoding::kDict);
+      EXPECT_EQ(kc.meta.dict.code_bytes, 2);
+      EXPECT_NE(kc.meta.dict.dict_id, 0U);
+      if (seen_dict_id == 0) {
+        seen_dict_id = kc.meta.dict.dict_id;
+      } else {
+        EXPECT_EQ(kc.meta.dict.dict_id, seen_dict_id);
+      }
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        got.push_back(tile.RowAt(r));
+      }
+    }
+    EXPECT_GT(tiles, 1U);
+    EXPECT_EQ(got, expected);
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // Part 2 (DI-04, DI-14, DI-20): paged TLCS pin fast path stays active under
+  // row_filter_, varchar_runtime_filters_, and emit_slots_, preserves dict_id,
+  // sets slice_zero_padded=true, and attaches block-level ZoneMaps.
+  const std::string db_name = "w4_tlcs_pin_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const Schema schema("tp_t", {Column("id", ValueType::kInt64),
+                               Column("tag", ValueType::kVarChar),
+                               Column("payload", ValueType::kVarChar),
+                               Column("val", ValueType::kDouble)});
+  std::vector<Row> all_rows;
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+    for (int64_t i = 0; i < 600; ++i) {
+      Value tag = Value("t_" + std::to_string(i % 4));
+      Value payload =
+          Value("unique_payload_string_" + std::to_string(i) + "_padding");
+      Value val = (i % 17 == 0) ? Value() : Value(static_cast<double>(i) * 0.5);
+      Row r({Value(i), std::move(tag), std::move(payload), std::move(val)});
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, r).GetStatus());
+      all_rows.push_back(std::move(r));
+    }
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  {
+    TransactionContext c = db->BeginContext();
+    ASSERT_SUCCESS(db->CompactTableToTlcs(c, "tp_t"));
+    ASSERT_SUCCESS(c.PreCommit());
+  }
+  db.reset();
+
+  ScopedEnvVar tiny_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                        Database::Create(db_name));
+  db = std::move(reopened);
+
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "tp_t"));
+  const auto tlcs = tbl.GetBackingTlcsStore();
+  ASSERT_NE(tlcs, nullptr);
+  ASSERT_TRUE(tlcs->IsPaged());
+
+  Expression pred = BinaryExpressionExp(ColumnValueExp("id"),
+                                        BinaryOperation::kGreaterThanEquals,
+                                        ConstantValueExp(Value(int64_t{100})));
+  StringRuntimeFilterBuilder vrf_builder;
+  vrf_builder.Observe("t_0");
+  vrf_builder.Observe("t_2");
+  const auto vrf = vrf_builder.Build();
+
+  std::vector<Row> want_full;
+  std::vector<Row> want_proj;
+  for (const Row& r : all_rows) {
+    const int64_t id = r[0].AsInt64();
+    const std::string_view tag = r[1].AsStringView();
+    if (id >= 100 && (tag == "t_0" || tag == "t_2")) {
+      want_full.push_back(r);
+      want_proj.emplace_back(std::vector<Value>{r[1], r[3]});
+    }
+  }
+
+  // Full schema with row_filter_ + varchar_runtime_filters_.
+  {
+    auto compiled = relational_detail::CompileScanFilter(
+        {pred}, schema, nullptr, /*compile_residual=*/false);
+    auto programs = relational_detail::CompileWorkerFilter(compiled, schema);
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ParallelTableScanSource scan(&tbl, schema);
+    scan.SetCapturePositions(false);
+    scan.SetRowFilter({pred}, std::move(compiled), std::move(programs));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(vrf, 1, ValueType::kVarChar));
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    std::ostringstream exp;
+    scan.DumpExplain(exp, 0);
+    EXPECT_NE(exp.str().find("tlcs_pin=true"), std::string::npos) << exp.str();
+
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    std::vector<Row> got;
+    uint64_t dict_id = 0;
+    size_t tiles = 0;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextTile(&ctx, arena, &tile, 128));
+      if (!more) break;
+      ++tiles;
+      EXPECT_TRUE(tile.Col(1).repr.slice_zero_padded);
+      EXPECT_TRUE(tile.Col(2).repr.slice_zero_padded);
+      if (tile.Col(1).encoding == TileEncoding::kDict) {
+        EXPECT_NE(tile.Col(1).meta.dict.dict_id, 0U);
+        if (dict_id == 0) {
+          dict_id = tile.Col(1).meta.dict.dict_id;
+        } else {
+          EXPECT_EQ(tile.Col(1).meta.dict.dict_id, dict_id);
+        }
+      }
+      const ZoneMap* zm_id = tile.ZoneMapAt(0);
+      ASSERT_NE(zm_id, nullptr);
+      EXPECT_TRUE(zm_id->EnvelopeTrusted());
+      EXPECT_EQ(zm_id->ValueCount() + zm_id->NullCount(),
+                tile.Col(0).phys_rows);
+      const ZoneMap* zm_val = tile.ZoneMapAt(3);
+      ASSERT_NE(zm_val, nullptr);
+      EXPECT_EQ(zm_val->ValueCount() + zm_val->NullCount(),
+                tile.Col(3).phys_rows);
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        got.push_back(tile.RowAt(r));
+      }
+    }
+    EXPECT_GT(tiles, 1U);
+    EXPECT_EQ(got, want_full);
+  }
+
+  // Narrowed emit_slots_={1, 3} keeps tlcs_pin=true and remaps ZoneMaps.
+  {
+    auto compiled = relational_detail::CompileScanFilter(
+        {pred}, schema, nullptr, /*compile_residual=*/false);
+    auto programs = relational_detail::CompileWorkerFilter(compiled, schema);
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ParallelTableScanSource scan(&tbl, schema);
+    scan.SetCapturePositions(false);
+    scan.SetRowFilter({pred}, std::move(compiled), std::move(programs));
+    ASSERT_TRUE(scan.BindOutputColumns({1, 3}, 4));
+    ASSERT_TRUE(scan.AttachRuntimeFilter(vrf, 0, ValueType::kVarChar));
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    std::ostringstream exp;
+    scan.DumpExplain(exp, 0);
+    EXPECT_NE(exp.str().find("tlcs_pin=true"), std::string::npos) << exp.str();
+
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    std::vector<Row> got;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextTile(&ctx, arena, &tile, 128));
+      if (!more) break;
+      ASSERT_EQ(tile.ColumnCount(), 2U);
+      EXPECT_TRUE(tile.Col(0).repr.slice_zero_padded);
+      const ZoneMap* zm_val = tile.ZoneMapAt(1);
+      ASSERT_NE(zm_val, nullptr);
+      EXPECT_EQ(zm_val->ValueCount() + zm_val->NullCount(),
+                tile.Col(1).phys_rows);
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        got.push_back(tile.RowAt(r));
+      }
+    }
+    EXPECT_EQ(got, want_proj);
+  }
+  ASSERT_SUCCESS(ro.Abort());
+}
+
+TEST(PipelineP3aTest, Wave4WideDictScanTileWriterAndUncoveredBasePeek) {
+  // Part 1: u16 kDict ScanTileWriter::AppendNulls (keeping kDict) and
+  // EnsureWriter flat materialization across mixed wide dicts.
+  {
+    const std::string db_name = "w4_wd_mix_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    const Schema schema("wd_mix_t", {Column("k", ValueType::kVarChar)});
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+      ASSERT_SUCCESS(tbl.Insert(tx.txn_, Row({Value("seed")})).GetStatus());
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    db.reset();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(db_name));
+    db = std::move(reopened);
+
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "wd_mix_t"));
+
+    auto make_wide_dict = [](char prefix, std::span<const uint16_t> codes,
+                             uint64_t dict_id) {
+      LSTableColumnDictionary d;
+      d.active = false;
+      d.value_type = ValueType::kVarChar;
+      d.bytewise_equality = true;
+      d.wide_code_bytes = 2;
+      d.dict_id = dict_id;
+      d.entries.reserve(300);
+      for (size_t i = 0; i < 300; ++i) {
+        d.entries.push_back(std::string(1, prefix) + "_" + std::to_string(i));
+      }
+      d.shared_entries =
+          std::make_shared<const std::vector<std::string>>(d.entries);
+      d.wide_codes.resize(codes.size() * 2);
+      for (size_t i = 0; i < codes.size(); ++i) {
+        std::memcpy(d.wide_codes.data() + (i * 2), &codes[i], sizeof(uint16_t));
+      }
+      return d;
+    };
+
+    const std::array<uint16_t, 3> codes_a = {0, 299, 150};
+    const std::array<uint16_t, 2> codes_b = {257, 1};
+
+    auto build_store = [&](bool include_mix_block) {
+      auto store = std::make_shared<LSTableStore>();
+      store->layout_generation.store(tbl.LayoutGeneration(),
+                                     std::memory_order_relaxed);
+      store->first_pid = tbl.FirstPageId();
+      store->lstable_schema = schema;
+      store->dictionaries.reserve(2);
+      store->dictionaries.push_back(make_wide_dict('a', codes_a, 101));
+      store->dictionaries.push_back(make_wide_dict('b', codes_b, 202));
+
+      LSTablePageBlock b0;
+      b0.page_id = 1;
+      b0.row_count = 3;
+      b0.identity_slots = true;
+      b0.columns.resize(1);
+      b0.columns[0].type = ValueType::kVarChar;
+      b0.columns[0].dict = &store->dictionaries[0];
+      b0.columns[0].wide_code_begin = 0;
+      b0.columns[0].wide_code_count = 3;
+      store->blocks.push_back(std::move(b0));
+      store->page_ids.push_back(1);
+
+      LSTablePageBlock b1;
+      b1.page_id = 2;
+      b1.row_count = 2;
+      b1.has_any_null = true;
+      b1.identity_slots = true;
+      b1.columns.resize(1);
+      b1.columns[0].type = ValueType::kNull;
+      b1.columns[0].has_null = true;
+      b1.columns[0].nulls = {1, 1};
+      store->blocks.push_back(std::move(b1));
+      store->page_ids.push_back(2);
+
+      if (include_mix_block) {
+        LSTablePageBlock b2;
+        b2.page_id = 3;
+        b2.row_count = 2;
+        b2.identity_slots = true;
+        b2.columns.resize(1);
+        b2.columns[0].type = ValueType::kVarChar;
+        b2.columns[0].dict = &store->dictionaries[1];
+        b2.columns[0].wide_code_begin = 0;
+        b2.columns[0].wide_code_count = 2;
+        store->blocks.push_back(std::move(b2));
+        store->page_ids.push_back(3);
+      }
+      store->total_rows = include_mix_block ? 7 : 5;
+      return store;
+    };
+
+    // Block 0 (u16 kDict) + Block 1 (all-NULL AppendNulls): stays u16 kDict.
+    {
+      tbl.SetLSTableStore(build_store(/*include_mix_block=*/false));
+      PipelineContext ctx(&ro, QueryMemoryGrant{});
+      ParallelTableScanSource scan(&tbl, schema);
+      scan.SetCapturePositions(false);
+      ASSERT_SUCCESS(scan.Open(&ctx));
+      TileArena arena = MakePipelineWireArena();
+      TileView tile;
+      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextTile(&ctx, arena, &tile, 64));
+      ASSERT_TRUE(more);
+      EXPECT_EQ(tile.Col(0).encoding, TileEncoding::kDict);
+      EXPECT_EQ(tile.Col(0).meta.dict.code_bytes, 2);
+      const std::vector<Row> expected = {
+          Row({Value("a_0")}), Row({Value("a_299")}), Row({Value("a_150")}),
+          Row({Value()}),      Row({Value()}),
+      };
+      std::vector<Row> got;
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        got.push_back(tile.RowAt(r));
+      }
+      EXPECT_EQ(got, expected);
+    }
+
+    // Block 0 (u16 kDict) + Block 1 (AppendNulls) + Block 2 (different u16
+    // dict -> EnsureWriter flat materialization).
+    {
+      tbl.SetLSTableStore(build_store(/*include_mix_block=*/true));
+      PipelineContext ctx(&ro, QueryMemoryGrant{});
+      ParallelTableScanSource scan(&tbl, schema);
+      scan.SetCapturePositions(false);
+      ASSERT_SUCCESS(scan.Open(&ctx));
+      TileArena arena = MakePipelineWireArena();
+      TileView tile;
+      std::vector<Row> got;
+      while (true) {
+        arena.Reset();
+        ASSIGN_OR_ASSERT_FAIL(bool, more,
+                              scan.NextTile(&ctx, arena, &tile, 64));
+        if (!more) break;
+        for (uint32_t r = 0; r < tile.Size(); ++r) {
+          got.push_back(tile.RowAt(r));
+        }
+      }
+      const std::vector<Row> expected = {
+          Row({Value("a_0")}), Row({Value("a_299")}), Row({Value("a_150")}),
+          Row({Value()}),      Row({Value()}),        Row({Value("b_257")}),
+          Row({Value("b_1")}),
+      };
+      EXPECT_EQ(got, expected);
+    }
+    ASSERT_SUCCESS(ro.Abort());
+  }
+
+  // Part 2: Paged TLCS scan with uncovered base IntegerPeekCompare
+  // (row_filter_ == nullptr) must not use tlcs_pin and must filter rows.
+  {
+    const std::string db_name = "w4_tlcs_peek_" + RandomString();
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(db_name));
+    const Schema schema("tp_peek_t", {Column("id", ValueType::kInt64),
+                                      Column("tag", ValueType::kVarChar)});
+    std::vector<Row> expected;
+    {
+      TransactionContext tx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(tx, schema));
+      for (int64_t i = 0; i < 300; ++i) {
+        Row r({Value(i), Value("t_" + std::to_string(i % 4))});
+        ASSERT_SUCCESS(tbl.Insert(tx.txn_, r).GetStatus());
+        if (i >= 100) {
+          expected.push_back(std::move(r));
+        }
+      }
+      ASSERT_SUCCESS(tx.PreCommit());
+    }
+    {
+      TransactionContext c = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(c, "tp_peek_t"));
+      ASSERT_SUCCESS(c.PreCommit());
+    }
+    db.reset();
+
+    ScopedEnvVar tiny_mmap("TINYLAMB_TLCS_MMAP_LIMIT_BYTES", "1");
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(db_name));
+    db = std::move(reopened);
+
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "tp_peek_t"));
+    const auto tlcs = tbl.GetBackingTlcsStore();
+    ASSERT_NE(tlcs, nullptr);
+    ASSERT_TRUE(tlcs->IsPaged());
+
+    PipelineContext ctx(&ro, QueryMemoryGrant{});
+    ParallelTableScanSource scan(
+        &tbl, schema, {},
+        {IntegerPeekCompare{0, BinaryOperation::kGreaterThanEquals,
+                            int64_t{100}}});
+    scan.SetCapturePositions(false);
+    ASSERT_SUCCESS(scan.Open(&ctx));
+    std::ostringstream exp;
+    scan.DumpExplain(exp, 0);
+    EXPECT_EQ(exp.str().find("tlcs_pin=true"), std::string::npos) << exp.str();
+
+    TileArena arena = MakePipelineWireArena();
+    TileView tile;
+    std::vector<Row> got;
+    while (true) {
+      arena.Reset();
+      ASSIGN_OR_ASSERT_FAIL(bool, more, scan.NextTile(&ctx, arena, &tile, 128));
+      if (!more) break;
+      for (uint32_t r = 0; r < tile.Size(); ++r) {
+        got.push_back(tile.RowAt(r));
+      }
+    }
+    EXPECT_EQ(got, expected);
+    ASSERT_SUCCESS(ro.Abort());
   }
 }
 
