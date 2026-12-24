@@ -8160,7 +8160,7 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
     }
     RETURN_IF_FAIL(TileView::GatherInto(
         w.pending_tile, std::span<const uint32_t>(idx.data(), take), arena, out,
-        {}, /*copy_strings=*/true));
+        {}, /*copy_strings=*/true, /*preserve_dict=*/true));
     w.pending_tile_cursor += take;
     if (w.pending_tile_cursor >= total) {
       w.pending_tile_cursor = 0;
@@ -8504,9 +8504,9 @@ StatusOr<bool> ParallelTableScanSource::NextTileWorker(
               if (!emit_slots_.empty()) {
                 w.typed_tile.ProjectSlotsInPlace(emit_slots_);
               }
-              const Status gst =
-                  TileView::GatherInto(w.typed_tile, w.filter_sel, arena, out,
-                                       {}, /*copy_strings=*/true);
+              const Status gst = TileView::GatherInto(
+                  w.typed_tile, w.filter_sel, arena, out, {},
+                  /*copy_strings=*/true, /*preserve_dict=*/true);
               if (gst.ok()) {
                 full_swap = true;
               } else {
