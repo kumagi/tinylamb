@@ -4337,25 +4337,12 @@ ParsedLikePrefix ParseLikePrefix(std::string_view pat) {
   return out;
 }
 
-std::optional<LikePrefixRange> ExtractLikePrefixRange(std::string_view pat) {
-  ParsedLikePrefix parsed = ParseLikePrefix(pat);
-  if (!parsed.has_wildcard || parsed.literal.empty()) {
-    return std::nullopt;
-  }
-  std::string lo = std::move(parsed.literal);
-  std::string hi = lo;
-  while (!hi.empty() && static_cast<unsigned char>(hi.back()) == 0xFF) {
-    hi.pop_back();
-  }
-  std::optional<Value> upper;
-  if (!hi.empty()) {
-    hi.back() = static_cast<char>(static_cast<unsigned char>(hi.back()) + 1U);
-    upper = Value(std::move(hi));
-  }
+void CountLikeTailWildcards(std::string_view pat, size_t wild_pos,
+                            size_t* extra_segs_out, bool* has_underscore_out) {
   size_t extra_segs = 0;
   bool in_seg = false;
-  bool has_underscore = (pat[parsed.wild_pos] == '_');
-  for (size_t i = parsed.wild_pos + 1; i < pat.size(); ++i) {
+  bool has_underscore = (pat[wild_pos] == '_');
+  for (size_t i = wild_pos + 1; i < pat.size(); ++i) {
     const char c = pat[i];
     if (c == '\\' && i + 1 < pat.size()) {
       if (!in_seg) {
@@ -4375,10 +4362,117 @@ std::optional<LikePrefixRange> ExtractLikePrefixRange(std::string_view pat) {
       in_seg = true;
     }
   }
+  *extra_segs_out = extra_segs;
+  *has_underscore_out = has_underscore;
+}
+
+std::optional<LikePrefixRange> ExtractLikePrefixRange(std::string_view pat) {
+  ParsedLikePrefix parsed = ParseLikePrefix(pat);
+  if (!parsed.has_wildcard || parsed.literal.empty()) {
+    return std::nullopt;
+  }
+  std::string lo = std::move(parsed.literal);
+  std::string hi = lo;
+  while (!hi.empty() && static_cast<unsigned char>(hi.back()) == 0xFF) {
+    hi.pop_back();
+  }
+  std::optional<Value> upper;
+  if (!hi.empty()) {
+    hi.back() = static_cast<char>(static_cast<unsigned char>(hi.back()) + 1U);
+    upper = Value(std::move(hi));
+  }
+  size_t extra_segs = 0;
+  bool has_underscore = false;
+  CountLikeTailWildcards(pat, parsed.wild_pos, &extra_segs, &has_underscore);
   return LikePrefixRange{.lower = Value(std::move(lo)),
                          .upper = std::move(upper),
                          .extra_literal_segments = extra_segs,
                          .has_underscore = has_underscore};
+}
+
+// Prefix range under FoldCaseForCollation (`und:ci`, ASCII A-Z folded to a-z).
+// Because bytes 0x41..0x5A do not appear in folded sort order, incrementing
+// 0x40 ('@') jumps directly to 0x5B ('[') so ['@', '[') never falsely covers
+// '['..'`'.
+std::optional<LikePrefixRange> ExtractFoldedLikePrefixRange(
+    std::string_view pat) {
+  ParsedLikePrefix parsed = ParseLikePrefix(pat);
+  if (!parsed.has_wildcard || parsed.literal.empty()) {
+    return std::nullopt;
+  }
+  std::string lo = FoldCaseForCollation(parsed.literal);
+  std::string hi = lo;
+  while (!hi.empty() && static_cast<unsigned char>(hi.back()) == 0xFF) {
+    hi.pop_back();
+  }
+  constexpr auto kCi = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  std::optional<Value> upper;
+  if (!hi.empty()) {
+    auto b = static_cast<unsigned char>(hi.back());
+    b = (b == 0x40U) ? 0x5BU : static_cast<unsigned char>(b + 1U);
+    hi.back() = static_cast<char>(b);
+    upper = Value(std::move(hi)).WithCollation(kCi);
+  }
+  size_t extra_segs = 0;
+  bool has_underscore = false;
+  CountLikeTailWildcards(pat, parsed.wild_pos, &extra_segs, &has_underscore);
+  return LikePrefixRange{.lower = Value(std::move(lo)).WithCollation(kCi),
+                         .upper = std::move(upper),
+                         .extra_literal_segments = extra_segs,
+                         .has_underscore = has_underscore};
+}
+
+struct BinaryCaseVariantPrefixRanges {
+  std::vector<std::pair<Value, std::optional<Value>>> ranges;
+  size_t extra_literal_segments{0};
+  bool has_underscore{false};
+};
+
+// Enumerates up to 16 disjoint binary prefix ranges when a binary column is
+// probed with a short `und:ci` LIKE prefix (<= 4 ASCII letters).
+BinaryCaseVariantPrefixRanges ExtractBinaryCaseVariantPrefixRanges(
+    std::string_view pat) {
+  BinaryCaseVariantPrefixRanges out;
+  ParsedLikePrefix parsed = ParseLikePrefix(pat);
+  if (!parsed.has_wildcard || parsed.literal.empty()) {
+    return out;
+  }
+  std::vector<size_t> alpha_pos;
+  for (size_t i = 0; i < parsed.literal.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(parsed.literal[i]);
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+      alpha_pos.push_back(i);
+      if (alpha_pos.size() > 4) {
+        return out;
+      }
+    }
+  }
+  CountLikeTailWildcards(pat, parsed.wild_pos, &out.extra_literal_segments,
+                         &out.has_underscore);
+  const size_t nvar = size_t{1} << alpha_pos.size();
+  out.ranges.reserve(nvar);
+  for (size_t mask = 0; mask < nvar; ++mask) {
+    std::string lo = parsed.literal;
+    for (size_t b = 0; b < alpha_pos.size(); ++b) {
+      char& ch = lo[alpha_pos[b]];
+      const char lower =
+          (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+      ch = ((mask & (size_t{1} << b)) != 0)
+               ? static_cast<char>(lower - 'a' + 'A')
+               : lower;
+    }
+    std::string hi = lo;
+    while (!hi.empty() && static_cast<unsigned char>(hi.back()) == 0xFF) {
+      hi.pop_back();
+    }
+    std::optional<Value> upper;
+    if (!hi.empty()) {
+      hi.back() = static_cast<char>(static_cast<unsigned char>(hi.back()) + 1U);
+      upper = Value(std::move(hi));
+    }
+    out.ranges.emplace_back(Value(std::move(lo)), std::move(upper));
+  }
+  return out;
 }
 
 bool SharesTruncatedPrefix(const Value& full, const Value& prefix,
@@ -4746,74 +4840,165 @@ double ColumnConstantSelectivity(const ColumnStats& stats, size_t rows,
                                 : Value::Bytes(parsed.literal))
                          : *value;
       match = stats.EstimateEqual(lit);
-    } else if (value->type == ValueType::kVarChar &&
-               !value->IsCaseInsensitive() &&
-               CollationOf(stats.CollationId()) !=
-                   Collation::kCaseInsensitive) {
+    } else if (value->type == ValueType::kVarChar && !stats.IsJson() &&
+               !value->IsJson()) {
       const std::string_view pat = value->value.varchar_value;
-      const Collation coll = CollationOf(stats.CollationId());
+      const Collation col_coll = CollationOf(stats.CollationId());
+      const bool col_ci = (col_coll == Collation::kCaseInsensitive);
+      const bool pat_ci = value->IsCaseInsensitive();
+      const bool pat_explicit_binary =
+          (CollationOf(*value) == Collation::kBinary);
       const double ds = stats.DistScale();
-      double mcv_match = 0.0;
-      double mcv_total = 0.0;
-      double mcv_in_prefix = 0.0;
-      const auto pr = ExtractLikePrefixRange(pat);
-      for (const ValueFrequency& f : stats.MostCommonValues()) {
-        if (f.truncated || f.count == 0 ||
-            f.value.type != ValueType::kVarChar) {
-          continue;
-        }
-        const double fc = Dbl(f.count) * ds;
-        mcv_total += fc;
-        const auto sat =
-            ValueSatisfies(f.value, BinaryOperation::kLike, *value, coll);
-        if (sat.has_value() && *sat) {
-          mcv_match += fc;
-        }
-        if (pr.has_value()) {
-          const int cl = CompareUnderCollation(f.value, pr->lower, coll);
-          const bool ok_u =
-              !pr->upper.has_value() ||
-              CompareUnderCollation(f.value, *pr->upper, coll) < 0;
-          if (cl >= 0 && ok_u) {
-            mcv_in_prefix += fc;
+
+      if ((!col_ci && !pat_ci) || (col_ci && !pat_explicit_binary)) {
+        const Collation eff_coll =
+            col_ci ? Collation::kCaseInsensitive : col_coll;
+        double mcv_match = 0.0;
+        double mcv_total = 0.0;
+        double mcv_in_prefix = 0.0;
+        const auto pr = col_ci ? ExtractFoldedLikePrefixRange(pat)
+                               : ExtractLikePrefixRange(pat);
+        for (const ValueFrequency& f : stats.MostCommonValues()) {
+          if (f.truncated || f.count == 0 ||
+              f.value.type != ValueType::kVarChar) {
+            continue;
+          }
+          const double fc = Dbl(f.count) * ds;
+          mcv_total += fc;
+          const auto sat =
+              ValueSatisfies(f.value, BinaryOperation::kLike, *value, eff_coll);
+          if (sat.has_value() && *sat) {
+            mcv_match += fc;
+          }
+          if (pr.has_value()) {
+            const int cl = CompareUnderCollation(f.value, pr->lower, eff_coll);
+            const bool ok_u =
+                !pr->upper.has_value() ||
+                CompareUnderCollation(f.value, *pr->upper, eff_coll) < 0;
+            if (cl >= 0 && ok_u) {
+              mcv_in_prefix += fc;
+            }
           }
         }
-      }
-      const double residual_nn = std::max(0.0, nn - mcv_total);
-      if (mcv_total >= nn - 1e-9) {
-        match = mcv_match;
-      } else if (pr.has_value()) {
-        const double range_cnt =
-            stats.EstimateRange(pr->lower, true, pr->upper, false);
-        double res_range = std::max(0.0, range_cnt - mcv_in_prefix);
-        if (pr->extra_literal_segments > 0) {
-          res_range *= std::pow(
-              0.25, Dbl(std::min<size_t>(pr->extra_literal_segments, 4)));
-        }
-        if (pr->has_underscore) {
-          res_range *= 0.5;
-        }
-        match = std::min(nn, mcv_match + res_range);
-      } else {
-        std::optional<double> bigram_sel;
-        if (stats.BigramDf() != nullptr) {
-          if (const auto q = fulltext::LikePatternSearchQuery(pat);
-              q.has_value()) {
-            bigram_sel = stats.EstimateBigramSelectivity(*q, is_sampled);
+        const double residual_nn = std::max(0.0, nn - mcv_total);
+        if (mcv_total >= nn - 1e-9) {
+          match = mcv_match;
+        } else if (pr.has_value()) {
+          const double range_cnt =
+              stats.EstimateRange(pr->lower, true, pr->upper, false);
+          double res_range = std::max(0.0, range_cnt - mcv_in_prefix);
+          if (pr->extra_literal_segments > 0) {
+            res_range *= std::pow(
+                0.25, Dbl(std::min<size_t>(pr->extra_literal_segments, 4)));
           }
-        }
-        if (bigram_sel.has_value()) {
-          match = std::max(mcv_match, std::min(nn, nn * (*bigram_sel)));
+          if (pr->has_underscore) {
+            res_range *= 0.5;
+          }
+          match = std::min(nn, mcv_match + res_range);
         } else {
-          if (is_blind_fallback != nullptr) {
-            *is_blind_fallback = true;
+          std::optional<double> bigram_sel;
+          if (stats.BigramDf() != nullptr) {
+            if (const auto q = fulltext::LikePatternSearchQuery(pat);
+                q.has_value()) {
+              bigram_sel = stats.EstimateBigramSelectivity(*q, is_sampled);
+            }
           }
-          const double base = stats.Distinct() == 0
-                                  ? 0.0
-                                  : 1.0 / std::sqrt(Dbl(stats.Distinct()));
-          match = std::min(
-              nn, mcv_match + (residual_nn * std::clamp(base, 0.05, 0.25)));
+          if (bigram_sel.has_value()) {
+            match = std::max(mcv_match, std::min(nn, nn * (*bigram_sel)));
+          } else {
+            if (is_blind_fallback != nullptr) {
+              *is_blind_fallback = true;
+            }
+            const double base = stats.Distinct() == 0
+                                    ? 0.0
+                                    : 1.0 / std::sqrt(Dbl(stats.Distinct()));
+            match = std::min(
+                nn, mcv_match + (residual_nn * std::clamp(base, 0.05, 0.25)));
+          }
         }
+      } else if (!col_ci && pat_ci) {
+        // Binary column queried with `und:ci` LIKE pattern: match MCVs case-
+        // insensitively, sum disjoint binary case-variant ranges for short
+        // prefixes (<= 4 ASCII letters), or fall back to ASCII-folded
+        // BigramDfStats for contains/suffix/long prefixes.
+        double mcv_match = 0.0;
+        double mcv_total = 0.0;
+        double mcv_in_prefix = 0.0;
+        const BinaryCaseVariantPrefixRanges variants =
+            ExtractBinaryCaseVariantPrefixRanges(pat);
+        for (const ValueFrequency& f : stats.MostCommonValues()) {
+          if (f.truncated || f.count == 0 ||
+              f.value.type != ValueType::kVarChar) {
+            continue;
+          }
+          const double fc = Dbl(f.count) * ds;
+          mcv_total += fc;
+          const Value ci_val =
+              ApplyCollation(f.value, Collation::kCaseInsensitive);
+          const auto sat = ValueSatisfies(ci_val, BinaryOperation::kLike,
+                                          *value, Collation::kCaseInsensitive);
+          if (sat.has_value() && *sat) {
+            mcv_match += fc;
+          }
+          for (const auto& [vlo, vhi] : variants.ranges) {
+            const int cl = CompareUnderCollation(f.value, vlo, col_coll);
+            const bool ok_u =
+                !vhi.has_value() ||
+                CompareUnderCollation(f.value, *vhi, col_coll) < 0;
+            if (cl >= 0 && ok_u) {
+              mcv_in_prefix += fc;
+              break;
+            }
+          }
+        }
+        const double residual_nn = std::max(0.0, nn - mcv_total);
+        if (mcv_total >= nn - 1e-9) {
+          match = mcv_match;
+        } else if (!variants.ranges.empty()) {
+          double range_cnt = 0.0;
+          for (const auto& [vlo, vhi] : variants.ranges) {
+            range_cnt += stats.EstimateRange(vlo, true, vhi, false);
+          }
+          range_cnt = std::min(nn, range_cnt);
+          double res_range = std::max(0.0, range_cnt - mcv_in_prefix);
+          if (variants.extra_literal_segments > 0) {
+            res_range *= std::pow(
+                0.25,
+                Dbl(std::min<size_t>(variants.extra_literal_segments, 4)));
+          }
+          if (variants.has_underscore) {
+            res_range *= 0.5;
+          }
+          match = std::min(nn, mcv_match + res_range);
+        } else {
+          std::optional<double> bigram_sel;
+          if (stats.BigramDf() != nullptr) {
+            if (const auto q = fulltext::LikePatternSearchQuery(pat);
+                q.has_value()) {
+              bigram_sel = stats.EstimateBigramSelectivity(*q, is_sampled);
+            }
+          }
+          if (bigram_sel.has_value()) {
+            match = std::max(mcv_match, std::min(nn, nn * (*bigram_sel)));
+          } else {
+            if (is_blind_fallback != nullptr) {
+              *is_blind_fallback = true;
+            }
+            const double base = stats.Distinct() == 0
+                                    ? 0.0
+                                    : 1.0 / std::sqrt(Dbl(stats.Distinct()));
+            match = std::min(
+                nn, mcv_match + (residual_nn * std::clamp(base, 0.05, 0.25)));
+          }
+        }
+      } else {
+        if (is_blind_fallback != nullptr) {
+          *is_blind_fallback = true;
+        }
+        const double base = stats.Distinct() == 0
+                                ? 0.0
+                                : 1.0 / std::sqrt(Dbl(stats.Distinct()));
+        match = nn * std::clamp(base, 0.05, 0.25);
       }
     } else {
       if (is_blind_fallback != nullptr) {
@@ -14211,11 +14396,17 @@ void CollectDomainConstraints(const TableStatistics& table,
       return;
     }
     if (st.Type() == ValueType::kVarChar &&
-        atom->value.type == ValueType::kVarChar &&
-        !atom->value.IsCaseInsensitive() &&
-        coll != Collation::kCaseInsensitive) {
-      if (auto pr = ExtractLikePrefixRange(atom->value.value.varchar_value);
-          pr.has_value()) {
+        atom->value.type == ValueType::kVarChar && !st.IsJson() &&
+        !atom->value.IsJson()) {
+      std::optional<LikePrefixRange> pr;
+      if (!atom->value.IsCaseInsensitive() &&
+          coll != Collation::kCaseInsensitive) {
+        pr = ExtractLikePrefixRange(atom->value.value.varchar_value);
+      } else if (coll == Collation::kCaseInsensitive &&
+                 CollationOf(atom->value) != Collation::kBinary) {
+        pr = ExtractFoldedLikePrefixRange(atom->value.value.varchar_value);
+      }
+      if (pr.has_value()) {
         tighten_lo(dc, pr->lower, true, coll);
         if (pr->upper.has_value()) {
           tighten_hi(dc, *pr->upper, false, coll);

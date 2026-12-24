@@ -4792,4 +4792,98 @@ TEST(StatsV9CollectionTest,
   EXPECT_GT(elided.EstimateDistinctRows({0, 1}), 1000.0);
 }
 
+TEST(StatsV9CollectionTest,
+     CaseInsensitiveLikeUsesFoldedPrefixRangeAndBigramDfStats) {
+  Column ci_col("ci_s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sc("ci_like", {ci_col, Column("bin_s", ValueType::kVarChar)});
+  StreamingStatsCollector collector(sc);
+  constexpr int kRows = 3000;
+  for (int i = 0; i < kRows; ++i) {
+    std::string s;
+    if (i < 15) {
+      s = "Rare_" + std::to_string(i) + "_needle_end";
+    } else if (i < 60) {
+      s = (i < 30 ? "Rare_" : "rArE_") + std::to_string(i);
+    } else if (i < 120) {
+      s = "@tag_" + std::to_string(i);
+    } else if (i < 1500) {
+      s = "[bracket_" + std::to_string(i);
+    } else {
+      s = (i % 2 == 0 ? "Common_" : "COMMON_") + std::to_string(i);
+    }
+    Value ci_v{std::string(s)};
+    ci_v.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    collector.AddRow(Row({std::move(ci_v), Value(std::move(s))}));
+  }
+  const std::string encoded = collector.FinishEncoded();
+  ASSERT_FALSE(encoded.empty());
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, bundle,
+                        DecodeTlcsStatsV9(encoded, sc.ColumnCount()));
+  ASSERT_NE(bundle.columns[0].BigramDf(), nullptr);
+  ASSERT_NE(bundle.columns[1].BigramDf(), nullptr);
+
+  // Assign without row_sample so ColumnConstantSelectivity drives LIKE CE
+  // directly (not sample evaluation).
+  TableStatistics stats(sc);
+  stats.Assign(kRows, bundle.columns);
+
+  const auto ci_val = [](std::string pat) {
+    Value v(std::move(pat));
+    v.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    return ConstantValueExp(std::move(v));
+  };
+
+  // 1. und:ci column prefix LIKE 'RARE%' (40 / 2000 = 0.02; old blind
+  //    fallback returned clamp(1/sqrt(ndv), 0.05, 0.25) = 0.05).
+  const double ci_rare = stats.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("ci_s")),
+                              BinaryOperation::kLike, ci_val("RARE%")));
+  EXPECT_GT(ci_rare, 0.01);
+  EXPECT_LT(ci_rare, 0.035);
+
+  // 2. ASCII '@' (0x40) boundary: upper bound must jump to '[' (0x5B), NOT 'A'
+  //    (0x41 -> 'a'), so '@%' selects ~40/2000 = 0.02 and excludes '[bracket_'
+  //    (920 rows).
+  const double ci_at = stats.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("ci_s")),
+                              BinaryOperation::kLike, ci_val("@%")));
+  EXPECT_GT(ci_at, 0.01);
+  EXPECT_LT(ci_at, 0.035);
+
+  // 3. und:ci column contains LIKE '%NEEDLE%' uses ASCII-folded BigramDfStats
+  //    (10 / 2000 = 0.005, far below blind 0.05).
+  const double ci_needle = stats.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("ci_s")),
+                              BinaryOperation::kLike, ci_val("%NEEDLE%")));
+  EXPECT_LT(ci_needle, 0.02);
+
+  // 4. NOT LIKE 'RARE%' complements selectivity cleanly (> 0.96).
+  const double ci_not_rare = stats.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("ci_s")),
+                              BinaryOperation::kNotLike, ci_val("RARE%")));
+  EXPECT_GT(ci_not_rare, 0.96);
+
+  // 5. Binary column with und:ci short prefix ('rArE%') uses disjoint binary
+  //    case-variant ranges (~0.02, far below blind 0.05).
+  const double bin_ci_prefix = stats.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("bin_s")),
+                              BinaryOperation::kLike, ci_val("rArE%")));
+  EXPECT_GT(bin_ci_prefix, 0.01);
+  EXPECT_LT(bin_ci_prefix, 0.035);
+
+  // 6. Binary column with und:ci contains ('%NEEDLE%') uses BigramDfStats.
+  const double bin_ci_needle = stats.EstimateSelectivity(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("bin_s")),
+                              BinaryOperation::kLike, ci_val("%NEEDLE%")));
+  EXPECT_LT(bin_ci_needle, 0.02);
+
+  // 7. TableStatistics::Filter clips und:ci column domain for LIKE prefix.
+  const TableStatistics filtered = stats.Filter(
+      sc, BinaryExpressionExp(ColumnValueExp(ColumnName("ci_s")),
+                              BinaryOperation::kLike, ci_val("RARE%")));
+  EXPECT_GT(filtered.Rows(), 25U);
+  EXPECT_LT(filtered.Rows(), 105U);
+}
+
 }  // namespace tinylamb
