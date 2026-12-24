@@ -1267,10 +1267,6 @@ size_t Acc::ApproxQuantilesRetainedItemsForTest() const noexcept {
              : 0;
 }
 
-DistinctValueSet& Acc::EnsureDistinctSet() {
-  return EnsurePtr(EnsurePtr(distinct_values_).set);
-}
-
 Status Acc::TryApplyCore(const Value& value, const VV& trailing_values,
                          const VV& order_keys) {
   const AT t = expression->GetType();

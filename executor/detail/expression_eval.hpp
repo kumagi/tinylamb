@@ -186,7 +186,6 @@ struct AggregateAccumulator {
     return expression != nullptr ? expression->GetPartialMode()
                                  : PartialAggMode::kNone;
   }
-  DistinctValueSet& EnsureDistinctSet();
 
   Status Add(const Value& value);
   [[nodiscard]] bool CanMerge() const;
