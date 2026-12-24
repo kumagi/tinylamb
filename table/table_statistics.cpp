@@ -12300,10 +12300,12 @@ double TableStatistics::EstimateSelectivity(const Schema& schema,
         const auto [lower, upper] = WilsonBounds95(hits, n);
         const double floor_sel = std::min({1.0, 1.0 / Dbl(row_count_), upper});
         const double lo_clamp = std::max(floor_sel, lower);
-        if (blind) {
+        if (blind || (hits == 0 && est > upper)) {
           const double sample_est = std::max(Dbl(hits) / Dbl(n), 0.5 / Dbl(n));
-          // When hits == 0, do not let a blind fallback conjunct inflate a
-          // much sharper non-blind conjunct estimate (e.g. b = 1 AND f(c)).
+          // When hits == 0, do not let a blind fallback or sample-rejected
+          // independence estimate inflate to the 95% Wilson upper bound (nor
+          // inflate a sharper non-blind conjunct estimate, e.g. b = 1 AND
+          // f(c)).
           const double chosen =
               hits == 0 ? std::min(sample_est, est) : sample_est;
           return ClampProbability(std::clamp(chosen, lo_clamp, upper));

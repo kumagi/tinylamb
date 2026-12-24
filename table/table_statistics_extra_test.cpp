@@ -4069,4 +4069,74 @@ TEST(StatsV9CollectionTest,
   }
 }
 
+TEST(StatsV9CollectionTest,
+     SampleZeroHitsRejectsUpperClampedIndependenceEstimate) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "zero_hits_corr_fd_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc(
+      "corr_fd",
+      {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+       Column("city", ValueType::kInt64), Column("state", ValueType::kInt64)});
+  constexpr int64_t kRows = 4500;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < kRows; ++i) {
+      const int64_t a = i % 100;
+      const int64_t b = (i % 10 == 0) ? ((a + 1) % 100) : a;
+      const int64_t city = i % 50;
+      const int64_t state = city / 5;
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(a), Value(b), Value(city),
+                                               Value(state)}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "corr_fd"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                          db->GetStatistics(ro, "corr_fd"));
+    const Expression corr_disjoint = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("a")),
+                            BinaryOperation::kLessThan,
+                            ConstantValueExp(Value(int64_t{10}))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("b")),
+                            BinaryOperation::kGreaterThanEquals,
+                            ConstantValueExp(Value(int64_t{50}))));
+    const double corr_est =
+        st.Rows() * st.EstimateSelectivity(sc, corr_disjoint);
+    // 0.5 / 2048 * 4500 ~= 1.10 rows (vs Wilson 95% upper ~8.4 rows before).
+    EXPECT_LE(corr_est, 2.0);
+
+    const Expression fd_contradict = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("city")),
+                            BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{7}))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("state")),
+                            BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{9}))));
+    const double fd_est = st.Rows() * st.EstimateSelectivity(sc, fd_contradict);
+    EXPECT_LE(fd_est, 2.0);
+
+    const Expression fd_match = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp(ColumnName("city")),
+                            BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{7}))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp(ColumnName("state")),
+                            BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{1}))));
+    const double fd_match_est =
+        st.Rows() * st.EstimateSelectivity(sc, fd_match);
+    EXPECT_GT(fd_match_est, 40.0);
+
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb
