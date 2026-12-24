@@ -377,6 +377,8 @@ TEST_F(OptimizerTest, InListDrivesPointUnionIndexAccess) {
 }
 
 TEST_F(OptimizerTest, DisjointRangesUseBitmapOrWithResidualRecheck) {
+  // Project non-covering `c2` alongside `c1` so BitmapOr + BitmapHeapScan
+  // genuinely beats UnionAll(IndexOnlyScan) over the covering PK index.
   QueryData query{
       {"Sc1"},
       BinaryExpressionExp(
@@ -397,7 +399,8 @@ TEST_F(OptimizerTest, DisjointRangesUseBitmapOrWithResidualRecheck) {
               BinaryExpressionExp(ColumnValueExp("c1"),
                                   BinaryOperation::kLessThanEquals,
                                   ConstantValueExp(Value(99))))),
-      {NamedExpression("key", ColumnValueExp("c1"))}};
+      {NamedExpression("key", ColumnValueExp("c1")),
+       NamedExpression("val", ColumnValueExp("c2"))}};
   TransactionContext context = rs_->BeginContext();
   ASSERT_SUCCESS(query.Rewrite(context));
 
