@@ -9131,17 +9131,113 @@ double TableStatistics::EstimateDistinctRows(
   }
   const double unknown_prior =
       std::clamp(std::sqrt(rows), 1.0, std::min(rows, 200.0));
+  std::vector<size_t> rem_cols;
+  rem_cols.reserve(seen.size());
   for (size_t i = 0; i < seen.size(); ++i) {
-    if (dropped[i]) {
-      continue;
+    if (!dropped[i]) {
+      rem_cols.push_back(seen[i]);
     }
-    const auto& s = (*stats_)[seen[i]];
-    if (s.Unmeasured()) {
-      counts.push_back(unknown_prior);
-      continue;
+  }
+  bool used_row_sample = false;
+  if (rem_cols.size() >= 2 && row_sample_ != nullptr &&
+      !row_sample_->rows.empty()) {
+    const size_t ncols = stats_->size();
+    bool eligible = true;
+    for (const size_t c : rem_cols) {
+      if (row_sample_->IsColumnElided(c)) {
+        eligible = false;
+        break;
+      }
     }
-    const double ndv = Dbl(s.Distinct()) + (s.NullCount() > 0 ? 1.0 : 0.0);
-    counts.push_back(std::clamp(ndv, 1.0, rows));
+    if (eligible) {
+      const bool any_cell_trunc = row_sample_->HasAnyCellTruncated();
+      FlatHashMap<uint64_t, uint32_t> tuple_freq;
+      tuple_freq.reserve(std::min<size_t>(row_sample_->rows.size(), 4096));
+      size_t eval_n = 0;
+      size_t skipped_trunc = 0;
+      for (size_t ri = 0; ri < row_sample_->rows.size(); ++ri) {
+        const Row& r = row_sample_->rows[ri];
+        if (r.Count() < ncols) {
+          eligible = false;
+          break;
+        }
+        bool row_trunc = false;
+        if (any_cell_trunc) {
+          for (const size_t c : rem_cols) {
+            if (row_sample_->IsCellTruncated(ri, c, ncols)) {
+              row_trunc = true;
+              break;
+            }
+          }
+        }
+        if (row_trunc) {
+          ++skipped_trunc;
+          continue;
+        }
+        uint64_t h = kMultiColTupleHashSeed;
+        for (const size_t c : rem_cols) {
+          h = HashCombine64(h,
+                            StatsHashValueV9(r[c], (*stats_)[c].CollationId(),
+                                             kMultiColTupleHashSeed));
+        }
+        ++tuple_freq[SplitMix64Finalizer(h)];
+        ++eval_n;
+      }
+      if (eligible && eval_n > 0) {
+        double lo_bound = 1.0;
+        double prod_bound = 1.0;
+        for (const size_t c : rem_cols) {
+          const auto& s = (*stats_)[c];
+          const double c_ndv =
+              s.Unmeasured() ? unknown_prior
+                             : std::clamp(Dbl(s.Distinct()) +
+                                              (s.NullCount() > 0 ? 1.0 : 0.0),
+                                          1.0, rows);
+          if (!s.Unmeasured()) {
+            lo_bound = std::max(lo_bound, c_ndv);
+          }
+          prod_bound = std::min(rows, prod_bound * c_ndv);
+        }
+        const double hi_bound = std::clamp(prod_bound, lo_bound, rows);
+        const size_t d = tuple_freq.size();
+        if (eval_n == row_count_ && !is_sampled_ && skipped_trunc == 0) {
+          counts.push_back(std::clamp(Dbl(d), lo_bound, hi_bound));
+          used_row_sample = true;
+        } else if (eval_n >= 32 && eval_n * 2 >= row_sample_->rows.size()) {
+          size_t f1 = 0;
+          size_t f2 = 0;
+          for (const auto& [k, cnt] : tuple_freq) {
+            (void)k;
+            if (cnt == 1) {
+              ++f1;
+            } else if (cnt == 2) {
+              ++f2;
+            }
+          }
+          const double dn = Dbl(eval_n);
+          const double q = std::min(1.0, dn / rows);
+          const double chao_unseen =
+              (1.0 - q) * (Dbl(f1) * Dbl(f1)) / (2.0 * (Dbl(f2) + 1.0));
+          const double gt_unseen = (Dbl(f1) / dn) * std::max(0.0, rows - dn);
+          const double unseen = std::min(chao_unseen, gt_unseen);
+          const double est =
+              std::clamp(Dbl(d) + unseen, std::max(Dbl(d), lo_bound), hi_bound);
+          counts.push_back(est);
+          used_row_sample = true;
+        }
+      }
+    }
+  }
+  if (!used_row_sample) {
+    for (const size_t c : rem_cols) {
+      const auto& s = (*stats_)[c];
+      if (s.Unmeasured()) {
+        counts.push_back(unknown_prior);
+        continue;
+      }
+      const double ndv = Dbl(s.Distinct()) + (s.NullCount() > 0 ? 1.0 : 0.0);
+      counts.push_back(std::clamp(ndv, 1.0, rows));
+    }
   }
   for (size_t i = 0; i < out_of_range; ++i) {
     counts.push_back(unknown_prior);

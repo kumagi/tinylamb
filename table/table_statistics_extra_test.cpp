@@ -4722,4 +4722,74 @@ TEST(StatsV9CollectionTest, AnalyzeEndToEndUsesStructAndJsonCompositeStats) {
   db->DeleteAll();
 }
 
+TEST(StatsV9CollectionTest,
+     EstimateDistinctRowsUsesRowSampleForCorrelatedAndHighNdvPairs) {
+  Column ci_col("s", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sc(
+      "gb_sample",
+      {Column("a", ValueType::kInt64), Column("fk", ValueType::kInt64),
+       Column("hi1", ValueType::kInt64), Column("hi2", ValueType::kInt64),
+       Column("d", ValueType::kDouble), ci_col});
+  StreamingStatsCollector collector(sc);
+  std::mt19937_64 rng(424242);
+  constexpr int64_t kRows = 20000;
+  for (int64_t i = 0; i < kRows; ++i) {
+    // Correlated non-FD pair (a, fk): each a maps 50/50 to 2 fks and each fk
+    // maps 50/50 to 2 a's => NDV(a)=160, NDV(fk)=160, true NDV(a,fk)=320
+    // (neither direction has FD degree >= 0.99; backoff would predict ~2024).
+    const int64_t grp = i % 80;
+    const int64_t a = grp * 2 + ((i / 80) % 2);
+    const int64_t fk = grp * 2 + ((i / 160) % 2);
+    // Independent high-NDV pair: 500 x 500 over 20k rows => ~19,200 distinct.
+    const int64_t hi1 = static_cast<int64_t>(rng() % 500);
+    const int64_t hi2 = static_cast<int64_t>(rng() % 500);
+    // Special GROUP BY equivalence values: NULL, -0.0/+0.0, NaN, und:ci text.
+    Value dv;
+    if (i % 4 == 0) {
+      dv = Value();
+    } else if (i % 4 == 1) {
+      dv = Value(-0.0);
+    } else if (i % 4 == 2) {
+      dv = Value(0.0);
+    } else {
+      dv = Value(std::numeric_limits<double>::quiet_NaN());
+    }
+    Value sv((i % 2 == 0) ? "Alpha" : "aLpHa");
+    sv.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    collector.AddRow(
+        Row({Value(a), Value(fk), Value(hi1), Value(hi2), dv, sv}));
+  }
+  const std::string encoded = collector.FinishEncoded();
+  ASSERT_FALSE(encoded.empty());
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, bundle,
+                        DecodeTlcsStatsV9(encoded, sc.ColumnCount()));
+  ASSERT_NE(bundle.row_sample, nullptr);
+  TableStatistics stats(sc);
+  stats.Assign(static_cast<size_t>(kRows), bundle.columns, 1, true,
+               bundle.row_sample, bundle.functional_deps);
+
+  // Correlated pair: sample-backed Chao1+GT avoids 6x backoff blowup (~2024).
+  const double corr_ndv = stats.EstimateDistinctRows({0, 1});
+  EXPECT_DOUBLE_EQ(corr_ndv, stats.EstimateDistinctRows({1, 0}));
+  EXPECT_GE(corr_ndv, 280.0);
+  EXPECT_LE(corr_ndv, 420.0);
+
+  // Independent high-NDV pair extrapolates cleanly beyond sample size (2048).
+  const double ind_ndv = stats.EstimateDistinctRows({2, 3});
+  EXPECT_GT(ind_ndv, 10000.0);
+  EXPECT_LE(ind_ndv, static_cast<double>(kRows));
+
+  // NULL, -0.0/+0.0, NaN, and und:ci fold properly: 3 distinct d groups
+  // ({NULL, 0.0, NaN}) x 1 und:ci group ({"alpha"}) => 3.
+  const double fold_ndv = stats.EstimateDistinctRows({4, 5});
+  EXPECT_NEAR(fold_ndv, 3.0, 0.5);
+
+  // Elided sample column gracefully falls back to single-column backoff.
+  TableStatistics elided = stats;
+  elided.SetRowSampleForTesting(bundle.row_sample->rows,
+                                /*elided_col_mask=*/{0x01});
+  EXPECT_GT(elided.EstimateDistinctRows({0, 1}), 1000.0);
+}
+
 }  // namespace tinylamb
