@@ -2760,7 +2760,6 @@ struct DomainTemplate {
   mutable Str cte_name{};
   mutable Str shared_col_pfx{};
   mutable Schema prod_schema{};
-  mutable size_t instantiate_count{0};
 
   void EnsureInit() const {
     if (init_done) {
@@ -2796,7 +2795,6 @@ struct DomainTemplate {
       const Str col_pfx = NextMagicTag("__dj_") + "_";
       return InstantiateInline(col_pfx);
     }
-    ++instantiate_count;
     const Str cons_rel = NextMagicTag("$djoin_c_");
     const Str col_pfx = NextMagicTag("__dj_") + "_";
     std::vector<Column> cons_cols;
