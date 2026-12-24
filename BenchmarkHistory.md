@@ -6,6 +6,94 @@
 > paid down, so run the script directly before quoting a current number; a
 > difference from an older section is expected, not a regression.
 
+## 2026-12-24 — Phase 5 (G5) final gate (`539194fc0` / `7c4cde52` / `86fe736b0` → `2794c16b0`, offline `koguma`)
+
+Quiet 4-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
+with AVX-512, 117.91 GiB RAM) comparing `539194fc0` (baseline), `7c4cde52` (`wave-f-base`), and
+`84d18c6e0` (`g4-base`, binaries `86fe736b0`) against `2794c16b0` (Phase 5: `5-1` `L1a`
+wave-boundary reopt & sealed equi-inner build-side flip [`L1b`/`L2` remain frozen], `5-2a`
+`Diamond Hardened Joins`, `5-2b` `Yannakakis+` 2-pass exact full reducer, `5-2c` `Parachute` TLCS
+v5 `PCH1` 1-pass FK SIP, `5-2d` `Free Join` multi-way trie + OOC fallback, `5-3a`/`5-3b`
+`REFRESH MATERIALIZED VIEW` + durable `first_pid` freshness + Goldstein-Larson SPJG MV matching,
+`5-4` `plan/distribution` main-`Memo` integration, plus `902ef43ea` materialized `kCteConsumer`
+decorrelation and **Cycle 2** `2794c16b0` removing `ComputeStageDop`'s clamp on optimizer
+`estimated_input_rows`; **17 commits** over `g4-base`, **118** over `g3-base`, **246** over
+`g2-base`, **336** over `g1-base`, **474** over `g0-base`, **588** over `wave-f-base`).
+Toolchain/flags identical to G0–G4 (`RelWithDebInfo` `-O2 -g -DNDEBUG`, Debian `clang-23`,
+`LLVM 23.1.6`, `ld.bfd`, `TINYLAMB_ALLOCATOR=system`, `TINYLAMB_ENABLE_LLVM_JIT=ON`,
+`TINYLAMB_ENABLE_GOOGLESQL=ON`); fresh DB files per binary.
+
+- **Production C/C++ LOC** (strict, excl. `tools/`, `cloud/`, `benchmark/`, `*_test*`, `*_fuzz*`,
+  `*_benchmark*`, `testdata/`, measured at `3e782a47c`): `524 files, 471,991 physical / 452,652
+  non-blank` vs `516 / 461,813 / 442,872` at `g4-base` (`+8 / +10,178 / +9,780`; prod
+  `.hpp`/`.cpp` shortstat `g4-base..2794c16b0`: `46 files, +10,432 / -253`).
+- **`check_wiring.py --strict-stale --phase 5`**: PASS (**`0` allowlisted** across 21 headers /
+  1,065 symbols; `by_cat: none; due: none`).
+
+### Binary SHA-256 prefixes (12 hex)
+
+| Binary | `g4-base` (`86fe736b0`) | `2794c16b0` (G5) |
+|---|---|---|
+| `tinylamb` | `d87952e10891` | `b903398566ba` |
+| `tinylamb_server` | `c6786bd0ad0c` | `437302c7c5ce` |
+| `tinylamb_tpcds_compare` | `cdb7a698c9de` | `11b02404f8da` |
+| `tinylamb_tpcds_benchmark` | `a1db4de3b3e4` | `9324e12ac31d` |
+| `tinylamb_tpcc_benchmark` | `380c2cb066b0` | `08b715476170` |
+| `tinylamb_ooc_baseline_measure` | `8814428945f9` | `743fa128e106` |
+| `tinylamb_expression_jit_benchmark` | `4a47d2e3a3b3` | `4ace66506840` |
+| `jit_test` | `057ef719f3d4` | `9825f4e51bba` |
+
+### Paired `roadmap_bench.py` A/B (`2794c16b0`, `< 1.000x` is faster, 0 row/digest diffs)
+
+| Lane | vs `539194fc0` | vs `wave-f-base` | vs `g4-base` |
+|---|---|---|---|
+| `sql_session@1T` (500k) | **`0.689x`** (geo `0.701x`) | **`0.700x`** (geo `0.710x`) | `0.980x` (geo `0.966x`) |
+| `sql_session@8T` (500k) | **`0.549x`** (geo `0.718x`) | **`0.571x`** (geo `0.760x`) | `0.978x` (geo `0.954x`) |
+| `sql_micro@1T` / `@8T` | `0.948x` / `0.953x` | `0.956x` / `0.948x` | `1.002x` / `0.987x` |
+| `ooc_sql@1G` / `@512M` | **`0.805x`** / **`0.872x`** | **`0.925x`** / **`0.897x`** | `1.018x` / `0.976x` |
+| `ooc_spill@32M/8M` / `@64M/8M` | `0.934x` / `0.980x` | `0.960x` / `0.970x` | `1.006x` / `1.008x` |
+| `tpcds@1T` total | **`0.367x`** (`1135.4 ms`) | **`0.578x`** | **`0.911x`** (geo `0.89x`) |
+| `tpcds@1T` exec | **`0.634x`** (`646.4 ms`) | **`0.692x`** | **`0.988x`** (geo `0.977x`) |
+| `tpcds@1T` plan | **`0.236x`** (`489.0 ms`) | **`0.474x`** | **`0.825x`** (geo `0.818x`) |
+| `tpcds@8T` total | **`0.404x`** (`1179.2 ms`) | **`0.599x`** | **`0.907x`** (geo `0.90x`) |
+| `tpcds@8T` exec | **`0.762x`** (`644.8 ms`) | **`0.760x`** | **`0.988x`** (geo `0.988x`) |
+| `tpcds@8T` plan | **`0.258x`** (`534.4 ms`) | **`0.478x`** | **`0.826x`** (geo `0.829x`) |
+| `tpcds` peak RSS MiB (1T / 8T) | `401.9 / 460.2 → 322.8 / 379.2` | `433.4 / 494.7 → 322.8 / 379.2` | `321.7 / 384.2 → 322.8 / 379.2` |
+
+- **`scripts/bench_gate.py --threshold-pct 10` — 3/3 PASS (12/12 aggregate metrics each)**:
+  vs `539194fc0` **`geomean_ratio=0.8028x`** (`median=0.7945x`); vs `wave-f-base` **`0.8324x`**
+  (`0.8486x`); vs `g4-base` **`0.9875x` (`0.9882x`)**.
+- **G5 headline highlights**:
+  - `frontier_bench` **14/14 `ok|YES`** (`0` errors/mismatches/unsupported): all 7 G4 cases (`s=1`,
+    `exec_geo=0.998ms`) plus all 7 G5 cases (`parachute_fk 0.452ms`, `l1a_skew 3.568ms`, `mv_spjg
+    0.131ms` at `s=1`; `dhj_diamond 2.847ms`, `free_join_triangle 1.268ms`, `free_join_4clique
+    1.302ms` at `s=4, 4T`; `yannakakis_acyclic 3.493ms` at `s=16`, `spill=0B`).
+  - `tpcds --numeric` (g4 → cand): `1T` `1484.3 → 1489.4 ms` (`1.003x`, plan **`620.4 → 516.2`**);
+    `8T` `1130.0 → 1111.1 ms` (**`0.983x`**, plan **`664.7 → 552.7`**).
+  - `expression_jit_benchmark` (CPU 0, 5-run median): `100k` `warm=0.0844 ms` (`comp=0.0973,
+    bind=1.2797`); `1M` `warm=0.8957 ms` (`comp=0.0779, bind=1.2354`).
+  - `Q6` real SQL (100k, cold exec): `1T` `54.70 (G4) → 46.96 ms`; `8T` `18.81 → 19.22 ms`
+    (`async_tier_submits=2`).
+  - `ce_bench` vs `g4-base`: `1.000x` exact match (`0` diffs) across `4k`/`40k`/`200k`/`reopen`/
+    `oor_append`.
+  - `probe_s10` (0 SHA diffs): `q19_tpch` `1T 3.49 → 3.38 ms`, `8T 2.40 → 2.39 ms`; `q7_tpch` `1T
+    4.99 → 5.56 ms`, `8T 2.80 → 8.99 ms` (flagged as Phase 6 watch item).
+- **Cycle 1 (`3e782a47c`) + Cycle 2 (`2794c16b0`) verification**:
+  - Stage 1 (`3e782a47c`): `LINT_FAIL=0` (`non_c2y_warnings=57`), `check_wiring --phase 5` **`0`
+    allowlisted**, **CTest `7,963/7,963` PASS** (0 fail), Tier A/D, LLVM-OFF, ASan/UBSan all 0,
+    `check_rule_reachability --phase 5` PASS (`59/59`), `check_jit_ir_gate --gate G5` PASS
+    (`MemoryEffects::unknown=0`, `rsp 3.4–4.3%`, `ga_simd=3/16`), `optimizer_probes [G5]` **53/53
+    PASS**, `tpcds --audit --reopen` `94/94` (`total_spill_bytes=0`) & `--numeric --audit` `94/94`.
+  - Cycle 2 delta (`2794c16b0`): `check_wiring --phase 5` `0`, `PipelineP3aTest|PipelineP3bTest|
+    SqlOocFuzzer` **`443/443` PASS** (`49.07s`), all 7 G5 frontier cases `ok|YES`.
+  - Fuzzers (seed `20261225`): `rule_fuzzer` (135s), `sql_oracle` (193s), `expr_oracle` (191s),
+    `griffin` (182s) **0 findings**; 30m `sql_ooc_fuzz` **458 sessions / 177,427 stmts /
+    `pure_pipeline=2,168/2,168` / `1,662` spilled / `10.23 GB` spill / `max_partition_depth=8` /
+    `43,068` injections / `975` crashes / `708` reopens / `ignored_findings=0` — no findings**.
+- **Phase 6 handoff**: read-only Phase 6-A audits complete (`audit_subq.md`, `audit_joins.md`,
+  `audit_mem_agg.md`, `audit_dict_ir.md`, `audit_xcheck.md`, `membudget_findings.md`) plus
+  `probe_s10 q7_tpch@8T` (`2.80 → 8.99 ms`) watch item.
+
 ## 2026-12-23 — Phase 4 (G4) final gate (`539194fc0` / `7c4cde52` / `e7f9b267` → `86fe736b0`, test-only `76864898c`, offline `koguma`)
 
 Quiet 4-way paired A/B on `koguma` (48C Intel Xeon @ 2.60 GHz, JIT `target-cpu="icelake-server"`
