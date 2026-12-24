@@ -1834,6 +1834,14 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       return r == next_rel || acc_rels.contains(r);
     });
   };
+  auto can_attach_where_edge = [&](const ScopedConjunct& sc,
+                                   const std::string& next_rel) {
+    if (!subq_where_conjs.empty() &&
+        !SafeToReduceEvaluationCountWithSchema(sc.expr, scope_schema)) {
+      return false;
+    }
+    return can_attach_edge(sc, next_rel);
+  };
   const auto is_outer_join = [](JoinType jt) {
     return jt == JoinType::kLeft || jt == JoinType::kRight ||
            jt == JoinType::kFull;
@@ -1896,7 +1904,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
                                   }) ||
               (allow_where_in_run &&
                std::ranges::any_of(where_conjs, [&](const ScopedConjunct& sc) {
-                 return can_attach_edge(sc, cand);
+                 return can_attach_where_edge(sc, cand);
                }));
           if (connected) {
             pick = off;
@@ -1926,7 +1934,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         }
         if (allow_where_in_run) {
           for (ScopedConjunct& sc : where_conjs) {
-            if (can_attach_edge(sc, ps.lower_alias)) {
+            if (can_attach_where_edge(sc, ps.lower_alias)) {
               sc.placed = true;
               edge_preds.push_back(std::move(sc.expr));
             }
@@ -1955,9 +1963,15 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   }
 
   std::vector<Expression> remaining_where;
+  std::vector<Expression> deferred_unsafe_where;
   for (ScopedConjunct& sc : where_conjs) {
     if (!sc.placed) {
-      remaining_where.push_back(std::move(sc.expr));
+      if (!subq_where_conjs.empty() &&
+          !SafeToReduceEvaluationCountWithSchema(sc.expr, scope_schema)) {
+        deferred_unsafe_where.push_back(std::move(sc.expr));
+      } else {
+        remaining_where.push_back(std::move(sc.expr));
+      }
     }
   }
   if (!remaining_where.empty()) {
@@ -2305,7 +2319,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       (void)unused;
       const bool sc_threw = may_throw;
       may_throw = saved_may_throw || sc_threw;
-      if (sc_threw && i + 1 < subq_where_conjs.size()) {
+      if (sc_threw &&
+          (i + 1 < subq_where_conjs.size() || !deferred_unsafe_where.empty())) {
         return Status::kNotImplemented;
       }
       continue;
@@ -2321,11 +2336,16 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     track_safe(rewritten_sc, scope_schema);
     const bool sc_threw = may_throw;
     may_throw = saved_may_throw || sc_threw;
-    if (sc_threw && i + 1 < subq_where_conjs.size()) {
+    if (sc_threw &&
+        (i + 1 < subq_where_conjs.size() || !deferred_unsafe_where.empty())) {
       return Status::kNotImplemented;
     }
     current = builder.Select(std::move(current), std::move(rewritten_sc),
                              "selection");
+  }
+  if (!deferred_unsafe_where.empty()) {
+    current = builder.Select(std::move(current),
+                             combine_and(deferred_unsafe_where), "selection");
   }
 
   std::vector<NamedExpression> expanded_select;

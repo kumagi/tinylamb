@@ -9896,4 +9896,42 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       UnsafePlainWhereConjunctIsDeferredAboveSubqueryApply) {
+  TransactionContext rw = database_->BeginContext();
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r3_t (k INT64, x INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r3_u (k INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r3_w (k INT64, v INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r3_a (id INT64, x INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r3_b (id INT64, x INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r3_one (k INT64);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r3_t VALUES (1, 0);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r3_w VALUES (1, 1), (1, 2);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r3_a VALUES (1, 0), (2, 0);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r3_b VALUES (1, 0), (2, 0);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r3_one VALUES (99);");
+  ASSERT_EQ(rw.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginContext();
+  const auto exists_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT k FROM r3_t WHERE 10 / r3_t.x > 0 AND "
+             "EXISTS (SELECT 1 FROM r3_u WHERE r3_u.k = r3_t.k);");
+  const auto scalar_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT k FROM r3_t WHERE 10 / r3_t.x > 0 AND "
+             "(SELECT r3_w.v FROM r3_w WHERE r3_w.k = r3_t.k) = 1 AND "
+             "EXISTS (SELECT 1 FROM r3_u WHERE r3_u.k = r3_t.k);");
+  const auto multi_tbl_rows = RunSql(
+      engine_.get(), &ro,
+      "SELECT a.id FROM r3_a a JOIN r3_b b ON a.id = b.id "
+      "WHERE 10 / (a.x + b.x) > 0 AND "
+      "EXISTS (SELECT 1 FROM r3_one o WHERE o.k = a.id AND o.k = b.id);");
+
+  EXPECT_TRUE(exists_rows.empty());
+  EXPECT_TRUE(scalar_rows.empty());
+  EXPECT_TRUE(multi_tbl_rows.empty());
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
