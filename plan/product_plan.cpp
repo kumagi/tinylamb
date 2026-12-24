@@ -1069,8 +1069,11 @@ bool ProductPlan::CanBuildLeftForExistence() const noexcept {
   // effects after the first match would have ended a left probe. Semi
   // reduction may also drop unmatched build rows and collapse duplicates,
   // which is only sound when the build contributes no output rows.
-  return (kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti) &&
-         !right_tbl_ && !left_cols_.empty() && !residual_note_ &&
+  // Two-valued kMark (EXISTS) preserves every left row in build_matched and
+  // emits 1/0 during unmatched-build drain.
+  const bool kind_ok = kind_ == JoinKind::kSemi || kind_ == JoinKind::kAnti ||
+                       (kind_ == JoinKind::kMark && !mark_null_aware_);
+  return kind_ok && !right_tbl_ && !left_cols_.empty() && !residual_note_ &&
          !semi_reduction_;
 }
 

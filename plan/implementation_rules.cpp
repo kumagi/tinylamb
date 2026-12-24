@@ -6828,6 +6828,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           lchild, eq.lcols, rchild, eq.rcols,
           l_hyb ? HashJoinMode::kHybrid : HashJoinMode::kInMemory, kind,
           equi_rows);
+      if (kind == JK::kMark) {
+        rpp->SetMarkMetadata(mark_column, mark_null_aware);
+      }
       rpp->PreferBuildLeft();
       rpp->SetJoinNotes(eq.null_safe, residual);
       rpp->ApplyJoinCardinality(jce.out_rows, jce.unmatched_left,

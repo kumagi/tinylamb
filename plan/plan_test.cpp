@@ -506,6 +506,14 @@ TEST_F(PlanTest, ExistenceBuildPreservesResidualShortCircuitAndProbeRows) {
       EXPECT_EQ(tags, expected);
     }
   }
+  for (bool mark_null_aware : {false, true}) {
+    ProductPlan mark_join(left, {ColumnName("a.k")}, right, {ColumnName("b.k")},
+                          HashJoinMode::kHybrid, JoinKind::kMark);
+    mark_join.SetMarkMetadata(ColumnName("", "__mark"), mark_null_aware);
+    mark_join.PreferBuildLeft();
+    EXPECT_EQ(mark_join.CanBuildLeftForExistence(), !mark_null_aware);
+    EXPECT_EQ(mark_join.BuildLeft(), !mark_null_aware);
+  }
 }
 
 TEST_F(PlanTest, UnknownJoinRowsDoNotMakeTheWiderBuildFree) {

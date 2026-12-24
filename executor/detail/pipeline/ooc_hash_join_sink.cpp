@@ -1006,8 +1006,8 @@ bool KeepProbeUnmatched(const Spec& s) noexcept {
 }
 
 bool KeepBuildUnmatched(const Spec& s) noexcept {
-  if (s.build_left &&
-      (s.kind == JoinKind::kSemi || s.kind == JoinKind::kAnti)) {
+  if (s.build_left && (s.kind == JoinKind::kSemi || s.kind == JoinKind::kAnti ||
+                       s.kind == JoinKind::kMark)) {
     return true;
   }
   return s.kind == JoinKind::kFullOuter ||
@@ -1040,8 +1040,24 @@ Status ValidateMarkSingleSpec(const Spec& s) {
   if (s.kind != JoinKind::kMark && s.kind != JoinKind::kSingle) {
     return Status::kSuccess;
   }
-  if (s.build_left || s.dynamic_filter ||
-      s.runtime_filter_probe_target != nullptr ||
+  if (s.kind == JoinKind::kSingle) {
+    if (s.build_left || s.dynamic_filter ||
+        s.runtime_filter_probe_target != nullptr ||
+        !s.runtime_filter_bindings.empty()) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "HashJoin mark/single join must build right without a "
+                         "probe-side filter");
+    }
+    return Status::kSuccess;
+  }
+  if (s.build_left) {
+    if (s.mark_null_aware) {
+      return StatusError(StatusCode::kInvalidArgument,
+                         "HashJoin three-valued mark join must build right");
+    }
+    return Status::kSuccess;
+  }
+  if (s.dynamic_filter || s.runtime_filter_probe_target != nullptr ||
       !s.runtime_filter_bindings.empty()) {
     return StatusError(StatusCode::kInvalidArgument,
                        "HashJoin mark/single join must build right without a "
@@ -1212,6 +1228,12 @@ Status StepActiveProbeRow(const OocHashJoinSpec& spec,
                                      ProbeBitTarget::kProbeMatched, bit_undo));
     }
     if (spec.kind == JoinKind::kMark) {
+      if (spec.build_left) {
+        // Left-built two-valued mark: keep scanning so every matching left
+        // build row gets marked in build_matched; emission happens in
+        // DrainUnmatchedBuildRows/Tile with 1/0.
+        continue;
+      }
       if (!chunked_skew_mode || !TestBit(probe_matched_bits, state->gidx)) {
         if (chunked_skew_mode) {
           RETURN_IF_FAIL(MarkBitUndoable(probe_matched_bits, state->gidx,
@@ -2957,9 +2979,10 @@ bool CanProbeInt64Batch(const JoinCtx& jc, const TileView& probe_tile,
                         const JoinOutTile& out, const Slots& probe_cols,
                         bool encode) noexcept {
   const JoinKind kind = jc.spec.kind;
-  const bool build_only_outer = KeepBuildUnmatched(jc.spec) &&
-                                !KeepProbeUnmatched(jc.spec) &&
-                                !(jc.spec.build_left && IsExistenceJoin(kind));
+  const bool build_only_outer =
+      KeepBuildUnmatched(jc.spec) && !KeepProbeUnmatched(jc.spec) &&
+      !(jc.spec.build_left &&
+        (IsExistenceJoin(kind) || kind == JoinKind::kMark));
   const bool is_anti =
       !jc.spec.build_left &&
       (kind == JoinKind::kAnti ||
@@ -3193,9 +3216,10 @@ bool CanDirectArenaProbe(const JoinCtx& jc) noexcept {
     return false;
   }
   const JoinKind kind = jc.spec.kind;
-  const bool build_only_outer = KeepBuildUnmatched(jc.spec) &&
-                                !KeepProbeUnmatched(jc.spec) &&
-                                !(jc.spec.build_left && IsExistenceJoin(kind));
+  const bool build_only_outer =
+      KeepBuildUnmatched(jc.spec) && !KeepProbeUnmatched(jc.spec) &&
+      !(jc.spec.build_left &&
+        (IsExistenceJoin(kind) || kind == JoinKind::kMark));
   const bool is_anti =
       !jc.spec.build_left &&
       (kind == JoinKind::kAnti ||
@@ -4390,6 +4414,7 @@ Status DrainUnmatchedBuildRows(
     const std::vector<Row>& rows, const std::vector<RowPosition>& positions,
     const std::vector<uint8_t>& matched, size_t* cursor, JoinOutTile* out,
     size_t max_rows, const BuildIdEmitter& id_emitter = {}) {
+  const bool build_left_mark = spec.build_left && spec.kind == JoinKind::kMark;
   const bool want_matched = spec.build_left && spec.kind == JoinKind::kSemi;
   const bool emit_build_only =
       spec.build_left &&
@@ -4399,6 +4424,15 @@ Status DrainUnmatchedBuildRows(
   while (out->Size() < max_rows && *cursor < rows.size()) {
     RETURN_IF_FAIL(PollCancel(ctx, iter++));
     const size_t bi = (*cursor)++;
+    if (build_left_mark) {
+      RETURN_IF_FAIL(out->AppendCombined(
+          rows[bi], Row({Value(int64_t{matched[bi] != 0 ? 1 : 0})}),
+          positions[bi]));
+      if (id_emitter.Active()) {
+        id_emitter.out->push_back(id_emitter.Map(bi));
+      }
+      continue;
+    }
     const bool keep = want_matched ? (matched[bi] != 0) : (matched[bi] == 0);
     if (keep) {
       if (emit_build_only) {
@@ -4463,6 +4497,45 @@ Status DrainUnmatchedBuildTile(const PipelineContext* ctx,
   const size_t n = build_tile.Size();
   const size_t cap = max_rows > out->Size() ? (max_rows - out->Size()) : 0;
   if (cap == 0 || *cursor >= n) {
+    return Status::kSuccess;
+  }
+  if (spec.build_left && spec.kind == JoinKind::kMark) {
+    const uint32_t take = static_cast<uint32_t>(std::min(cap, n - *cursor));
+    std::vector<uint32_t> batch_idx(take);
+    ASSIGN_OR_RETURN(
+        TileColumnWriter, mark_writer,
+        TileColumnWriter::BeginFlat(out->arena, ValueType::kInt64,
+                                    PhysType{.kind = PhysTypeKind::kI64}, take,
+                                    /*may_have_nulls=*/false));
+    auto* marks = static_cast<int64_t*>(mark_writer.Data());
+    for (uint32_t i = 0; i < take; ++i) {
+      const size_t bi = (*cursor)++;
+      batch_idx[i] = static_cast<uint32_t>(bi);
+      marks[i] = matched[bi] != 0 ? 1 : 0;
+    }
+    ASSIGN_OR_RETURN(TileColumnView, mark_col, mark_writer.Commit(take));
+    const bool copy_strings = build_tile.Pins().empty();
+    TileView build_out;
+    RETURN_IF_FAIL(TileView::GatherInto(build_tile, batch_idx, out->arena,
+                                        &build_out, {}, copy_strings));
+    std::vector<TileColumnView> cols;
+    cols.reserve(build_out.ColumnCount() + 1);
+    for (size_t c = 0; c < build_out.ColumnCount(); ++c) {
+      cols.push_back(build_out.Col(c));
+    }
+    cols.push_back(mark_col);
+    TileView combined;
+    combined.SetColumns(take, std::move(cols));
+    combined.SetPositions(build_out.Positions());
+    for (const BufferPin& pin : build_out.Pins()) {
+      combined.AddPin(pin);
+    }
+    RETURN_IF_FAIL(out->AppendTile(std::move(combined)));
+    if (id_emitter.Active()) {
+      for (const uint32_t idx : batch_idx) {
+        id_emitter.out->push_back(id_emitter.Map(idx));
+      }
+    }
     return Status::kSuccess;
   }
   const bool want_matched = spec.build_left && spec.kind == JoinKind::kSemi;

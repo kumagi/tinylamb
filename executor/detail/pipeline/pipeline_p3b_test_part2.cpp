@@ -22232,5 +22232,97 @@ TEST(PipelineP3bTest,
   EXPECT_TRUE(jc->reduced_probe_store->Spilled());
 }
 
+TEST(PipelineP3bTest, MarkBuildLeftTwoValuedResidentSpillAndDynamicFilter) {
+  const Schema ls(
+      "L", {Column("k", ValueType::kInt64), Column("tag", ValueType::kInt64)});
+  const Schema rs(
+      "R", {Column("k", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  const Schema out_sc(
+      "Out", {Column("k", ValueType::kInt64), Column("tag", ValueType::kInt64),
+              Column("__mark", ValueType::kInt64)});
+  const std::vector<Row> left_rows{
+      Row({Value(int64_t{1}), Value(int64_t{10})}),
+      Row({Value(int64_t{1}), Value(int64_t{11})}),
+      Row({Value(int64_t{2}), Value(int64_t{20})}),
+      Row({Value(), Value(int64_t{30})}),
+      Row({Value(int64_t{3}), Value(int64_t{40})}),
+  };
+  const std::vector<Row> right_rows{
+      Row({Value(int64_t{1}), Value(int64_t{100})}),
+      Row({Value(int64_t{1}), Value(int64_t{101})}),
+      Row({Value(int64_t{3}), Value(int64_t{300})}),
+      Row({Value(), Value(int64_t{999})}),
+      Row({Value(int64_t{9}), Value(int64_t{900})}),
+  };
+  const std::vector<std::tuple<int64_t, int64_t>> expected{
+      {10, 1}, {11, 1}, {20, 0}, {30, 0}, {40, 1}};
+  for (bool force_spill : {false, true}) {
+    SCOPED_TRACE(force_spill);
+    const TestKnobsGuard knobs(
+        /*op_budget_bytes=*/force_spill ? (16ULL << 10) : 0,
+        /*always_spill=*/force_spill);
+    OocHashJoinSpec spec;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    spec.left_schema = ls;
+    spec.right_schema = rs;
+    spec.kind = JoinKind::kMark;
+    spec.build_left = true;
+    spec.mark_null_aware = false;
+    spec.dynamic_filter = true;
+    auto jc = std::make_shared<OocHashJoinContext>(spec);
+    auto build_sink = std::make_shared<OocHashBuildSink>(jc, "HashBuildLeft");
+    auto probe_src = std::make_shared<OocAdaptiveHashProbeSource>(
+        jc, std::make_shared<RowVectorSource>(right_rows),
+        std::vector<std::shared_ptr<PipelineOperator>>{}, "HashProbe",
+        std::nullopt);
+    PipelineGraph g;
+    g.output_schema = out_sc;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "Build",
+        .source = std::make_shared<RowVectorSource>(left_rows),
+        .operators = {},
+        .sink = build_sink,
+        .output_binding = nullptr,
+    });
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "Probe",
+        .source = probe_src,
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+    PipelineExecutor exec(nullptr, std::move(g));
+    const std::vector<Row> got_rows = DrainExecutor(&exec);
+    ASSERT_SUCCESS(exec.GetStatus());
+    std::vector<std::tuple<int64_t, int64_t>> got;
+    for (const Row& r : got_rows) {
+      ASSERT_EQ(r.Count(), 3U);
+      got.emplace_back(r[1].value.int_value, r[2].value.int_value);
+    }
+    std::sort(got.begin(), got.end());
+    EXPECT_EQ(got, expected);
+    if (force_spill) {
+      EXPECT_TRUE(jc->spilled);
+    }
+  }
+
+  // Three-valued kMark with build_left=true must still be rejected.
+  OocHashJoinSpec bad_spec;
+  bad_spec.left_cols = {0};
+  bad_spec.right_cols = {0};
+  bad_spec.left_schema = ls;
+  bad_spec.right_schema = rs;
+  bad_spec.kind = JoinKind::kMark;
+  bad_spec.build_left = true;
+  bad_spec.mark_null_aware = true;
+  auto bad_jc = std::make_shared<OocHashJoinContext>(bad_spec);
+  OocHashBuildSink bad_sink(bad_jc, "HashBuildLeft");
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+  EXPECT_EQ(bad_sink.Init(&ctx, 1).GetCode(), StatusCode::kInvalidArgument);
+}
+
 }  // namespace
 }  // namespace tinylamb

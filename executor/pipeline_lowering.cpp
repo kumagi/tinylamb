@@ -1561,9 +1561,17 @@ OocHashJoinSpec BuildEquiHashJoinSpec(const LambOp& ins, const Schema& left,
   }
   spec.build_left = prod.build_left;
   spec.allow_build_side_flip = prod.allow_build_side_flip;
-  if (spec.kind == JK::kMark || spec.kind == JK::kSingle) {
+  if (spec.kind == JK::kSingle) {
     spec.build_left = false;
     spec.dynamic_filter = false;
+    spec.allow_build_side_flip = false;
+  } else if (spec.kind == JK::kMark) {
+    if (spec.mark_null_aware) {
+      spec.build_left = false;
+      spec.dynamic_filter = false;
+    } else if (!spec.build_left) {
+      spec.dynamic_filter = false;
+    }
     spec.allow_build_side_flip = false;
   }
   spec.estimated_probe_rows =

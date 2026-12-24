@@ -1624,11 +1624,17 @@ std::optional<HighRepeat> LambOp::Repeat() const {
                     axis};
 }
 
+bool LambMarkIsNullAware(const LambOp& op) noexcept {
+  return op.Join() && op.Join()->kind == JoinKind::kMark &&
+         op.schema.ColumnCount() > 0 &&
+         !op.schema.GetColumn(op.schema.ColumnCount() - 1).IsNotNull();
+}
+
 bool LambOp::HasHashBuild() const {
   const auto& join = Join();
   return op == HighOp::kJoin && inputs.size() == 2 && join && !join->lookup &&
          ((Join()->kind != JoinKind::kSingle &&
-           Join()->kind != JoinKind::kMark) ||
+           !(Join()->kind == JoinKind::kMark && LambMarkIsNullAware(*this))) ||
           !join->build_left) &&
          !inputs[0].keys.empty();
 }
@@ -1642,6 +1648,7 @@ bool LambOp::HasProbeFilter() const {
   const JoinKind k = Join()->kind;
   const bool build_left = Join()->build_left;
   return k == JoinKind::kInner || k == JoinKind::kSemi ||
+         (k == JoinKind::kMark && build_left && !LambMarkIsNullAware(*this)) ||
          (k == JoinKind::kLeftOuter && build_left) ||
          (k == JoinKind::kRightOuter && !build_left);
 }
