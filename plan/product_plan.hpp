@@ -152,6 +152,9 @@ class ProductPlan final : public PlanBase {
     return dynamic_filter_build_left_;
   }
   [[nodiscard]] bool HasExplicitBuildSide() const noexcept;
+  // Same as `HasExplicitBuildSide()` except ignores optimizer-chosen
+  // `PreferDynamicFilter()`, allowing multi-way Free Join decomposition.
+  [[nodiscard]] bool HasPinnedBuildSide() const noexcept;
   [[nodiscard]] bool CanBuildLeftForExistence() const noexcept;
   [[nodiscard]] bool BuildLeft() const noexcept;
   void PreferSemiReduction() { semi_reduction_ = true; }

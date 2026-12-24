@@ -180,9 +180,18 @@ bool TryDecomposeSubtree(const Plan& node,
     if (ExprIsUnsafeForFreeJoin(fj.Residual())) {
       return false;
     }
+    double child_sum_rows = 0.0;
+    double child_max_rows = 0.0;
     for (const FreeJoinAtom& a : fj.Atoms()) {
       st->atom_plans.push_back(a.input);
+      const double ar =
+          a.input ? static_cast<double>(a.input->EmitRowCount()) : 0.0;
+      child_sum_rows += ar;
+      child_max_rows = std::max(child_max_rows, ar);
     }
+    st->binary_steps.emplace_back(
+        static_cast<double>(fj.EmitRowCount()),
+        std::max(0.0, child_sum_rows - child_max_rows));
     // Re-emit existing variable equalities as pairwise links between atoms.
     std::vector<std::optional<std::pair<size_t, int>>> first_var(fj.NumVars());
     for (size_t ai = 0; ai < fj.Atoms().size(); ++ai) {
@@ -213,7 +222,7 @@ bool TryDecomposeSubtree(const Plan& node,
     if (p.Kind() == JoinKind::kInner && p.Right() != nullptr &&
         !p.Lookup().has_value() && !p.LeftKeys().empty() &&
         p.LeftKeys().size() == p.RightKeys().size() &&
-        !p.HasExplicitBuildSide() && !p.PrefersBatchNestedLoop()) {
+        !p.HasPinnedBuildSide() && !p.PrefersBatchNestedLoop()) {
       const auto& ns = p.KeyNullSafe();
       for (size_t k = 0; k < ns.size(); ++k) {
         if (ns[k]) {
@@ -328,7 +337,8 @@ bool IsAlphaCyclicHypergraph(const std::vector<std::vector<size_t>>& atom_vars,
 // TableStatistics when no external LpBoundSnapshot is supplied.
 std::optional<double> ComputeLocalLpBound(
     const std::vector<Plan>& atom_plans,
-    const std::vector<std::vector<size_t>>& atom_vars, size_t num_vars) {
+    const std::vector<std::vector<size_t>>& atom_vars,
+    const std::vector<std::vector<size_t>>& atom_first_cols, size_t num_vars) {
   if (atom_plans.empty() || atom_plans.size() > stats::kMaxLpQueryRels ||
       num_vars > stats::kMaxLpQueryVars) {
     return std::nullopt;
@@ -338,6 +348,7 @@ std::optional<double> ComputeLocalLpBound(
   q.num_vars = static_cast<uint8_t>(num_vars);
   for (size_t i = 0; i < atom_plans.size(); ++i) {
     const TableStatistics& ts = atom_plans[i]->GetStats();
+    const Schema& sc = atom_plans[i]->GetSchema();
     const double rows = static_cast<double>(
         std::max<size_t>(ts.Rows(), atom_plans[i]->EmitRowCount()));
     q.rel_l1[i] = rows;
@@ -346,21 +357,100 @@ std::optional<double> ComputeLocalLpBound(
       const size_t v = atom_vars[i][k];
       const uint32_t vbit = uint32_t{1} << v;
       q.rel_key_masks[i] |= vbit;
+      const size_t ci = atom_first_cols[i][k];
+      if (ci < sc.ColumnCount() &&
+          sc.GetColumn(ci).GetConstraint().IsUnique()) {
+        q.constraints.push_back({static_cast<uint8_t>(i), vbit, 0, 1.0});
+      }
+      if (ci >= ts.Columns() || !ts.Column(ci).IsMeasured()) {
+        continue;
+      }
+      const ColumnStats& cs = ts.Column(ci);
+      const double nn = static_cast<double>(cs.NonNullCount());
+      if (std::isfinite(nn) && nn >= 0.0) {
+        q.rel_l1[i] = std::min(q.rel_l1[i], nn);
+      }
+      const double d = cs.DegreeLinfNorm();
+      if (cs.LinfExactUpper() && std::isfinite(d) && d > 0.0) {
+        q.constraints.push_back(
+            {static_cast<uint8_t>(i), vbit, 0, std::min(d, rows)});
+      }
+      if (cs.NormsExactUpper()) {
+        const double l4 = cs.DegreeL4Norm();
+        const double l2 = cs.DegreeL2Norm();
+        if (std::isfinite(l4) && l4 > 0.0) {
+          q.constraints.push_back({static_cast<uint8_t>(i), vbit, 1, l4});
+        }
+        if (std::isfinite(l2) && l2 > 0.0) {
+          q.constraints.push_back({static_cast<uint8_t>(i), vbit, 2, l2});
+        }
+      }
     }
-    // Distinct-key trie bound: each atom's unique key tuple appears once in the
-    // trie (set semantics for intersection work), giving the exact AGM /
-    // Shannon polymatroid upper bound via `ComputeLpBoundQueryUpperBound`.
-    if (q.rel_key_masks[i] != 0) {
-      q.constraints.push_back(
-          {static_cast<uint8_t>(i), q.rel_key_masks[i], 0, 1.0});
+  }
+  return stats::ComputeLpBoundQueryUpperBound(q);
+}
+
+// Computes the set-semantics distinct-key trie intersection upper bound when
+// every atom is measured and its key columns' NDV product supports near-unique
+// trie entries (`prod_ndv >= rows * 0.5`). Never used for bag `est_rows`.
+std::optional<double> ComputeDistinctTrieProbeBound(
+    const std::vector<Plan>& atom_plans,
+    const std::vector<std::vector<size_t>>& atom_vars,
+    const std::vector<std::vector<size_t>>& atom_first_cols, size_t num_vars) {
+  if (atom_plans.empty() || atom_plans.size() > stats::kMaxLpQueryRels ||
+      num_vars > stats::kMaxLpQueryVars) {
+    return std::nullopt;
+  }
+  stats::LpBoundQuery q;
+  q.num_rels = static_cast<uint8_t>(atom_plans.size());
+  q.num_vars = static_cast<uint8_t>(num_vars);
+  for (size_t i = 0; i < atom_plans.size(); ++i) {
+    const TableStatistics& ts = atom_plans[i]->GetStats();
+    if (!ts.IsMeasured()) {
+      return std::nullopt;
     }
+    const double rows = static_cast<double>(
+        std::max<size_t>(ts.Rows(), atom_plans[i]->EmitRowCount()));
+    q.rel_l1[i] = rows;
+    q.rel_key_masks[i] = 0;
+    double ndv_prod = 1.0;
+    bool all_cols_measured = true;
+    for (size_t k = 0; k < atom_vars[i].size(); ++k) {
+      const size_t v = atom_vars[i][k];
+      const uint32_t vbit = uint32_t{1} << v;
+      q.rel_key_masks[i] |= vbit;
+      const size_t ci = atom_first_cols[i][k];
+      if (ci >= ts.Columns() || !ts.Column(ci).IsMeasured()) {
+        all_cols_measured = false;
+        continue;
+      }
+      const ColumnStats& cs = ts.Column(ci);
+      if (cs.Distinct() > 0) {
+        ndv_prod =
+            std::min(1e18, ndv_prod * static_cast<double>(cs.Distinct()));
+      } else {
+        all_cols_measured = false;
+      }
+      const double d = cs.DegreeLinfNorm();
+      if (cs.LinfExactUpper() && std::isfinite(d) && d > 0.0) {
+        q.constraints.push_back(
+            {static_cast<uint8_t>(i), vbit, 0, std::min(d, rows)});
+      }
+    }
+    if (!all_cols_measured || q.rel_key_masks[i] == 0 ||
+        ndv_prod < rows * 0.5) {
+      return std::nullopt;
+    }
+    q.constraints.push_back(
+        {static_cast<uint8_t>(i), q.rel_key_masks[i], 0, 1.0});
   }
   return stats::ComputeLpBoundQueryUpperBound(q);
 }
 
 // Estimates the pairwise worst-case binary join upper bound across all pairs
 // of atoms sharing a variable (captures O(h^2) hub blowup even when uniform
-// NDV estimates underestimate it).
+// NDV estimates underestimate it). Unmeasured columns are skipped rather than
+// falling back to a Cartesian product `ri * rj`.
 double EstimateSkewedBinaryUpperBound(
     const std::vector<Plan>& atom_plans,
     const std::vector<std::vector<size_t>>& atom_vars,
@@ -373,16 +463,22 @@ double EstimateSkewedBinaryUpperBound(
     for (size_t ki = 0; ki < atom_vars[i].size(); ++ki) {
       const size_t v = atom_vars[i][ki];
       const size_t ci = atom_first_cols[i][ki];
-      double linf_i = ri;
+      bool has_linf_i = false;
+      double linf_i = 0.0;
       if (ci < tsi.Columns()) {
         const double d = tsi.Column(ci).DegreeLinfNorm();
         if (tsi.Column(ci).LinfExactUpper() && std::isfinite(d) && d > 0.0) {
           linf_i = std::min(d, ri);
+          has_linf_i = true;
         } else if (tsi.Column(ci).Distinct() > 0) {
           linf_i =
               std::min(ri, std::max(1.0, ri / static_cast<double>(
                                                   tsi.Column(ci).Distinct())));
+          has_linf_i = true;
         }
+      }
+      if (!has_linf_i) {
+        continue;
       }
       for (size_t j = i + 1; j < atom_plans.size(); ++j) {
         const TableStatistics& tsj = atom_plans[j]->GetStats();
@@ -391,17 +487,23 @@ double EstimateSkewedBinaryUpperBound(
         for (size_t kj = 0; kj < atom_vars[j].size(); ++kj) {
           if (atom_vars[j][kj] != v) continue;
           const size_t cj = atom_first_cols[j][kj];
-          double linf_j = rj;
+          bool has_linf_j = false;
+          double linf_j = 0.0;
           if (cj < tsj.Columns()) {
             const double d = tsj.Column(cj).DegreeLinfNorm();
             if (tsj.Column(cj).LinfExactUpper() && std::isfinite(d) &&
                 d > 0.0) {
               linf_j = std::min(d, rj);
+              has_linf_j = true;
             } else if (tsj.Column(cj).Distinct() > 0) {
               linf_j = std::min(
                   rj, std::max(1.0, rj / static_cast<double>(
                                              tsj.Column(cj).Distinct())));
+              has_linf_j = true;
             }
+          }
+          if (!has_linf_j) {
+            continue;
           }
           // Pairwise upper bound: min(|Ri| * linf_j, |Rj| * linf_i).
           const double pair_ub = std::min(ri * linf_j, rj * linf_i);
@@ -513,7 +615,10 @@ void FreeJoinPlan::Dump(std::ostream& o, int indent) const {
 std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
     const Plan& left, const Plan& right, const Expression& root_predicate,
     double root_estimated_rows, std::optional<double> external_full_lp_ub,
-    std::optional<double> external_binary_inter_ub) {
+    std::optional<double> external_binary_inter_ub, double binary_dop_factor,
+    bool has_cached_distinct_trie_ub,
+    std::optional<double> cached_distinct_trie_ub,
+    std::optional<double>* computed_distinct_trie_ub) {
   if (!left || !right || ExprIsUnsafeForFreeJoin(root_predicate)) {
     return std::nullopt;
   }
@@ -682,13 +787,19 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   // supplied `external_full_lp_ub`.
   std::optional<double> full_lp_ub = external_full_lp_ub;
   if (!full_lp_ub.has_value()) {
-    full_lp_ub = ComputeLocalLpBound(st.atom_plans, atom_vars, num_vars);
+    full_lp_ub = ComputeLocalLpBound(st.atom_plans, atom_vars, atom_first_cols,
+                                     num_vars);
   }
   double sum_atom_rows = 0.0;
+  double sum_atom_cost = 0.0;
   for (const Plan& ap : st.atom_plans) {
     sum_atom_rows += static_cast<double>(ap->EmitRowCount());
+    sum_atom_cost += ap->ExplainInfo().cumulative_cost.value_or(
+        static_cast<double>(ap->AccessRowCount()) *
+        cost_model::kDefaultWeights.seq_row_scan);
   }
-  if (!full_lp_ub.has_value() || !std::isfinite(*full_lp_ub)) {
+  if (!full_lp_ub.has_value() || !std::isfinite(*full_lp_ub) ||
+      sum_atom_rows <= 0.0) {
     return std::nullopt;
   }
 
@@ -791,8 +902,6 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   }
 
   const auto& w = cost_model::kDefaultWeights;
-  const double fj_cost =
-      fj_build_rows * w.hash_build_row + (*full_lp_ub) * w.hash_probe_row;
   double bin_cost = 0.0;
   for (const auto& [inter_rows, build_rows] : st.binary_steps) {
     bin_cost += inter_rows * w.hash_probe_row + build_rows * w.hash_build_row;
@@ -804,6 +913,31 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   if (eff_bin_inter > 0.0) {
     bin_cost = std::max(bin_cost, eff_bin_inter * w.hash_probe_row +
                                       sum_atom_rows * w.hash_build_row);
+  }
+  // FreeJoin currently executes single-threaded (dop=1), while binary HashJoin
+  // scales by `binary_dop_factor`.
+  const double bin_dfac = std::isfinite(binary_dop_factor)
+                              ? std::clamp(binary_dop_factor, 1e-6, 1.0)
+                              : 1.0;
+  bin_cost *= bin_dfac;
+  double fj_cost =
+      fj_build_rows * w.hash_build_row + (*full_lp_ub) * w.hash_probe_row;
+  if (!(fj_cost < bin_cost * kMinFreeJoinCostRatio)) {
+    std::optional<double> trie_ub;
+    if (has_cached_distinct_trie_ub) {
+      trie_ub = cached_distinct_trie_ub;
+    } else {
+      trie_ub = ComputeDistinctTrieProbeBound(st.atom_plans, atom_vars,
+                                              atom_first_cols, num_vars);
+      if (computed_distinct_trie_ub != nullptr) {
+        *computed_distinct_trie_ub =
+            trie_ub.value_or(std::numeric_limits<double>::quiet_NaN());
+      }
+    }
+    if (trie_ub.has_value() && std::isfinite(*trie_ub) && *trie_ub >= 0.0) {
+      fj_cost = fj_build_rows * w.hash_build_row +
+                std::min(*full_lp_ub, *trie_ub) * w.hash_probe_row;
+    }
   }
   if (!(fj_cost < bin_cost * kMinFreeJoinCostRatio)) {
     return std::nullopt;
@@ -833,6 +967,7 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
       .estimated_rows = static_cast<double>(est_rows),
       .free_join_cost = fj_cost,
       .binary_inter_cost = bin_cost,
+      .sum_atom_cost = sum_atom_cost,
   };
 }
 

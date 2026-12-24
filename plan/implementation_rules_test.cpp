@@ -5103,7 +5103,8 @@ TEST_F(ImplementationRulesTest,
   const Expression tri_root_pred = BinaryExpressionExp(
       MakeEq("e2", "dst", "e3", "src"), BinaryOperation::kAnd,
       MakeEq("e3", "dst", "e1", "src"));
-  const auto tri = TryBuildFreeJoinPlan(e12, e3, tri_root_pred, 330.0);
+  const auto tri = TryBuildFreeJoinPlan(e12, e3, tri_root_pred, 330.0,
+                                        /*external_full_lp_ub=*/19724.0);
   ASSERT_TRUE(tri.has_value());
   const auto* tri_fj = dynamic_cast<const FreeJoinPlan*>(tri->plan.get());
   ASSERT_NE(tri_fj, nullptr);
@@ -5223,7 +5224,8 @@ TEST_F(ImplementationRulesTest,
       ColumnValueExp(ColumnName("e1", "w")), BinaryOperation::kGreaterThan,
       ColumnValueExp(ColumnName("e2", "w")));
   e12_res->SetJoinNotes({false}, res_note);
-  const auto tri_res = TryBuildFreeJoinPlan(e12_res, e3, tri_root_pred, 330.0);
+  const auto tri_res = TryBuildFreeJoinPlan(e12_res, e3, tri_root_pred, 330.0,
+                                            /*external_full_lp_ub=*/19724.0);
   ASSERT_TRUE(tri_res.has_value());
   ASSERT_NE(dynamic_cast<const FreeJoinPlan*>(tri_res->plan.get())->Residual(),
             nullptr);
@@ -5259,6 +5261,68 @@ TEST_F(ImplementationRulesTest,
         HashJoinMode::kInMemory, JoinKind::kInner);
     EXPECT_FALSE(
         TryBuildFreeJoinPlan(d12, e3, tri_root_pred, 330.0).has_value());
+  }
+
+  // 9. JOIN-08: Unanalyzed uniform triangle must NOT fall back to ri*rj
+  //    Cartesian blowup, and PreferDynamicFilter() on a child join must not
+  //    block FreeJoin decomposition.
+  {
+    auto make_unanalyzed = [](const char* alias, size_t rows) {
+      Schema sc(alias, {Column("src", ValueType::kInt64),
+                        Column("dst", ValueType::kInt64),
+                        Column("w", ValueType::kInt64)});
+      TableStatistics ts(sc);
+      ts.Assign(rows,
+                {ColumnStats(ValueType::kInt64), ColumnStats(ValueType::kInt64),
+                 ColumnStats(ValueType::kInt64)},
+                1, false);
+      return Plan(std::make_shared<StatsStubPlan>(sc, std::move(ts)));
+    };
+    const Plan n1 = make_unanalyzed("n1", 730);
+    const Plan n2 = make_unanalyzed("n2", 730);
+    const Plan n3 = make_unanalyzed("n3", 730);
+    const auto n12 = std::make_shared<ProductPlan>(
+        n1, std::vector<ColumnName>{ColumnName("n1", "dst")}, n2,
+        std::vector<ColumnName>{ColumnName("n2", "src")},
+        HashJoinMode::kInMemory, JoinKind::kInner);
+    n12->ApplyJoinCardinality(730, std::nullopt, std::nullopt, false, false);
+    const Expression n_pred = BinaryExpressionExp(
+        MakeEq("n2", "dst", "n3", "src"), BinaryOperation::kAnd,
+        MakeEq("n3", "dst", "n1", "src"));
+    EXPECT_FALSE(TryBuildFreeJoinPlan(n12, n3, n_pred, 100.0).has_value());
+
+    const auto e12_df = std::make_shared<ProductPlan>(
+        e1, std::vector<ColumnName>{ColumnName("e1", "dst")}, e2,
+        std::vector<ColumnName>{ColumnName("e2", "src")},
+        HashJoinMode::kInMemory, JoinKind::kInner);
+    e12_df->ApplyJoinCardinality(1713, std::nullopt, std::nullopt, false,
+                                 false);
+    e12_df->PreferDynamicFilter(/*build_left=*/false);
+    EXPECT_TRUE(e12_df->HasExplicitBuildSide());
+    EXPECT_FALSE(e12_df->HasPinnedBuildSide());
+    EXPECT_TRUE(TryBuildFreeJoinPlan(e12_df, e3, tri_root_pred, 330.0, 19724.0)
+                    .has_value());
+
+    // Duplicate-key triangle (low NDV product) without external AGM bound
+    // does not assume linf=1.
+    const Plan dup1 = make_edge("dup1", 730, 5, 210);
+    const Plan dup2 = make_edge("dup2", 730, 5, 210);
+    const Plan dup3 = make_edge("dup3", 730, 5, 210);
+    const auto dup12 = std::make_shared<ProductPlan>(
+        dup1, std::vector<ColumnName>{ColumnName("dup1", "dst")}, dup2,
+        std::vector<ColumnName>{ColumnName("dup2", "src")},
+        HashJoinMode::kInMemory, JoinKind::kInner);
+    dup12->ApplyJoinCardinality(1713, std::nullopt, std::nullopt, false, false);
+    const Expression dup_pred = BinaryExpressionExp(
+        MakeEq("dup2", "dst", "dup3", "src"), BinaryOperation::kAnd,
+        MakeEq("dup3", "dst", "dup1", "src"));
+    EXPECT_FALSE(
+        TryBuildFreeJoinPlan(dup12, dup3, dup_pred, 330.0).has_value());
+    // Higher binary DOP penalizes single-threaded FreeJoin relative to
+    // HashJoin.
+    EXPECT_FALSE(TryBuildFreeJoinPlan(e12, e3, tri_root_pred, 330.0, 19724.0,
+                                      std::nullopt, /*binary_dop_factor=*/0.1)
+                     .has_value());
   }
 }
 

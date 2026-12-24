@@ -973,6 +973,11 @@ bool ProductPlan::HasExplicitBuildSide() const noexcept {
          dynamic_filter_ || prefer_build_left_;
 }
 
+bool ProductPlan::HasPinnedBuildSide() const noexcept {
+  return ForcesRightBuild(kind_, right_tbl_, left_cols_.empty()) ||
+         prefer_build_left_;
+}
+
 // Keep this cost hint separate from cardinality. A parent must not price a
 // join of unmeasured inputs as a free, empty build. Compute it bottom-up so
 // comparing orientations never walks the candidate subtree again.

@@ -9136,20 +9136,40 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       if (!a.ctx.cardinality_override.has_value() && full_lp_ub.has_value()) {
         est_rows = std::min(est_rows, *full_lp_ub);
       }
-      auto built = TryBuildFreeJoinPlan(a.ch[0].plan, a.ch[1].plan,
-                                        a.le.predicate.value_or(nullptr),
-                                        est_rows, full_lp_ub, bin_inter_ub);
+      const double total_input_rows =
+          a.ch[0].estimated_rows + a.ch[1].estimated_rows;
+      const size_t hj_dop = EffectivePlannerDop(a.ctx, total_input_rows,
+                                                total_input_rows >= 1024.0);
+      const double hj_dfac =
+          hj_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(hj_dop, 0.88));
+      bool has_distinct_ub = false;
+      std::optional<double> cached_distinct_ub;
+      std::optional<double> computed_distinct_ub;
+      const bool use_lp_cache =
+          a.ctx.ce_cache != nullptr && a.ctx.ce_cache->lp_snap != nullptr;
+      if (use_lp_cache) {
+        cached_distinct_ub = LookupCachedLpDistinctBound(
+            a.ctx.ce_cache, a.m.Get(a.g).rel_bits, &has_distinct_ub);
+      }
+      auto built = TryBuildFreeJoinPlan(
+          a.ch[0].plan, a.ch[1].plan, a.le.predicate.value_or(nullptr),
+          est_rows, full_lp_ub, bin_inter_ub, hj_dfac, has_distinct_ub,
+          cached_distinct_ub,
+          (use_lp_cache && !has_distinct_ub) ? &computed_distinct_ub : nullptr);
+      if (use_lp_cache && !has_distinct_ub &&
+          computed_distinct_ub.has_value()) {
+        StoreCachedLpDistinctBound(a.ctx.ce_cache, a.m.Get(a.g).rel_bits,
+                                   std::isfinite(*computed_distinct_ub)
+                                       ? computed_distinct_ub
+                                       : std::nullopt);
+      }
       if (!built.has_value()) {
         return {};
       }
-      const double savings =
-          std::max(0.0, built->binary_inter_cost - built->free_join_cost);
-      const double bin_root_local =
-          std::max(1.0, (a.ch[0].estimated_rows + a.ch[1].estimated_rows) *
-                            cost_model::kDefaultWeights.hash_probe_row);
-      return One(std::move(built->plan),
-                 std::max(0.0, bin_root_local - savings),
-                 built->estimated_rows);
+      Alts out = One(std::move(built->plan), built->free_join_cost,
+                     built->estimated_rows);
+      out[0].child_cost_override = built->sum_atom_cost;
+      return out;
     });
     addj_ops(
         "hash_join", {LO::kJoin, LO::kOuterJoin, LO::kSemiJoin, LO::kAntiJoin},
