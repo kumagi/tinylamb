@@ -1194,6 +1194,7 @@ void ExternalSorter::SetSharedTopKFence(
   shared_fence_ = std::move(fence);
   local_fence_version_ = 0;
   local_fence_has_ = false;
+  shared_dict_fence_cache_.fill({});
   ClearAndRelease(&local_fence_values_);
   last_fence_publish_rows_ = 0;
   local_heap_dirty_for_fence_ = false;
@@ -1351,12 +1352,28 @@ bool ExternalSorter::ShouldSkipTopKTileRow(
       sql_key_count > options_.keys.size() || row_idx >= tile.Size()) {
     return false;
   }
+  auto is_ordered_dict_varchar = [&](size_t key_idx,
+                                     const TileColumnView& col) noexcept {
+    const OocSortKey& key = options_.keys[key_idx];
+    return col.logical_type == ValueType::kVarChar &&
+           col.encoding == TileEncoding::kDict &&
+           col.phys_type.kind == PhysTypeKind::kSlice16 &&
+           col.meta.dict.ordered && col.meta.dict.dict_id != 0 &&
+           col.meta.dict.gen != 0 && col.meta.dict.dict_size > 0 &&
+           col.meta.dict.values != nullptr && col.data != nullptr &&
+           (col.meta.dict.code_bytes == 1 || col.meta.dict.code_bytes == 2 ||
+            col.meta.dict.code_bytes == 4) &&
+           col.collation == Collation::kNone && !col.has_mixed_collation &&
+           !col.is_json && key.collation == Collation::kNone &&
+           !key.fold_ci_values && !HasComplianceEnumRanks();
+  };
   for (size_t i = 0; i < sql_key_count; ++i) {
     const size_t col_idx = options_.keys[i].column_index;
     if (col_idx >= tile.ColumnCount()) continue;
     const TileColumnView& col = tile.Col(col_idx);
-    if (col.logical_type == ValueType::kVarChar || col.is_heterogeneous ||
-        col.encoding == TileEncoding::kRowRef ||
+    if ((col.logical_type == ValueType::kVarChar &&
+         !is_ordered_dict_varchar(i, col)) ||
+        col.is_heterogeneous || col.encoding == TileEncoding::kRowRef ||
         col.phys_type.kind == PhysTypeKind::kRowRef ||
         col.phys_type.kind == PhysTypeKind::kBoxedValue ||
         col.phys_type.kind == PhysTypeKind::kDictCode ||
@@ -1365,7 +1382,9 @@ bool ExternalSorter::ShouldSkipTopKTileRow(
     }
   }
   const uint32_t phys_idx = tile.MapRow(row_idx);
-  auto strictly_worse = [&](const auto& get_rhs, bool allow_eq_skip) -> bool {
+  auto strictly_worse = [&](const auto& get_rhs, bool allow_eq_skip,
+                            bool is_heap_fence,
+                            uint64_t fence_version) -> bool {
     for (size_t i = 0; i < sql_key_count; ++i) {
       const size_t col_idx = options_.keys[i].column_index;
       const SortKeyOrder& order = key_orders_[i];
@@ -1383,6 +1402,100 @@ bool ExternalSorter::ShouldSkipTopKTileRow(
       }
       const TileColumnView& col = tile.Col(col_idx);
       const ValueType vt = col.logical_type;
+      if (vt == ValueType::kVarChar) {
+        if (!is_ordered_dict_varchar(i, col) ||
+            rhs_ptr->type != ValueType::kVarChar || rhs_ptr->IsJson() ||
+            (!options_.keys[i].ignore_collation_tags &&
+             CollationOf(*rhs_ptr) != Collation::kNone)) {
+          return false;
+        }
+        const uint8_t cb = col.meta.dict.code_bytes;
+        const auto* code_bytes = static_cast<const uint8_t*>(col.data);
+        uint32_t lhs_code = 0;
+        if (cb == 1) {
+          lhs_code = code_bytes[phys_idx];
+        } else if (cb == 2) {
+          uint16_t c16 = 0;
+          std::memcpy(&c16, code_bytes + (static_cast<size_t>(phys_idx) * 2),
+                      sizeof(c16));
+          lhs_code = c16;
+        } else {
+          std::memcpy(&lhs_code,
+                      code_bytes + (static_cast<size_t>(phys_idx) * 4),
+                      sizeof(lhs_code));
+        }
+        const uint32_t dsz = col.meta.dict.dict_size;
+        if (lhs_code >= dsz) {
+          return false;
+        }
+        uint32_t lb = 0;
+        uint32_t ub = 0;
+        DictFenceCacheEntry* cache_entry =
+            i < kMaxDictFenceCacheKeys
+                ? (is_heap_fence ? &heap_dict_fence_cache_[i]
+                                 : &shared_dict_fence_cache_[i])
+                : nullptr;
+        if (cache_entry != nullptr && cache_entry->valid &&
+            cache_entry->dict_id == col.meta.dict.dict_id &&
+            cache_entry->dict_gen == col.meta.dict.gen &&
+            cache_entry->fence_version == fence_version) {
+          lb = cache_entry->lb;
+          ub = cache_entry->ub;
+        } else {
+          const auto* dict_bytes =
+              static_cast<const uint8_t*>(col.meta.dict.values);
+          auto slice_view = [dict_bytes](uint32_t idx) noexcept {
+            StringSlice sl;
+            std::memcpy(&sl,
+                        dict_bytes + (static_cast<size_t>(idx) * sizeof(sl)),
+                        sizeof(sl));
+            return sl.View();
+          };
+          const std::string_view rhs_sv = rhs_ptr->RawBytesView();
+          // Ordered dict guarantees dict[0] <= dict[1] <= ... <= dict[dsz - 1]
+          // in bytewise order (no compliance enum ranks).
+          uint32_t lo = 0;
+          uint32_t hi = dsz;
+          while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo) / 2);
+            if (slice_view(mid) < rhs_sv) {
+              lo = mid + 1;
+            } else {
+              hi = mid;
+            }
+          }
+          lb = lo;
+          lo = lb;
+          hi = dsz;
+          while (lo < hi) {
+            const uint32_t mid = lo + ((hi - lo) / 2);
+            if (slice_view(mid) <= rhs_sv) {
+              lo = mid + 1;
+            } else {
+              hi = mid;
+            }
+          }
+          ub = lo;
+          if (cache_entry != nullptr && fence_version != 0) {
+            *cache_entry = DictFenceCacheEntry{
+                .dict_id = col.meta.dict.dict_id,
+                .dict_gen = col.meta.dict.gen,
+                .fence_version = fence_version,
+                .lb = lb,
+                .ub = ub,
+                .valid = true,
+            };
+          }
+        }
+        int cmp = (lhs_code < lb) ? -1 : (lhs_code >= ub ? 1 : 0);
+        if (!order.Ascending()) {
+          cmp = -cmp;
+        }
+        if (cmp != 0) {
+          return cmp > 0;
+        }
+        continue;
+      }
       if (vt != rhs_ptr->type ||
           (vt != ValueType::kInt64 && vt != ValueType::kDate &&
            vt != ValueType::kTime && vt != ValueType::kTimestamp &&
@@ -1413,7 +1526,8 @@ bool ExternalSorter::ShouldSkipTopKTileRow(
                                       ? &local_fence_values_[i]
                                       : nullptr;
                          },
-                         /*allow_eq_skip=*/false)) {
+                         /*allow_eq_skip=*/false, /*is_heap_fence=*/false,
+                         local_fence_version_)) {
     return true;
   }
   if (have_heap && sql_key_count < key_orders_.size() &&
@@ -1423,7 +1537,7 @@ bool ExternalSorter::ShouldSkipTopKTileRow(
         [&](size_t, size_t col_idx) -> const Value* {
           return col_idx < heap_root.Count() ? &heap_root[col_idx] : nullptr;
         },
-        /*allow_eq_skip=*/true);
+        /*allow_eq_skip=*/true, /*is_heap_fence=*/true, heap_fence_gen_);
   }
   return false;
 }
@@ -1857,6 +1971,9 @@ void ExternalSorter::Reset() noexcept {
   in_limit_heap_ = false;
   local_fence_version_ = 0;
   local_fence_has_ = false;
+  ++heap_fence_gen_;
+  shared_dict_fence_cache_.fill({});
+  heap_dict_fence_cache_.fill({});
   ClearAndRelease(&local_fence_values_);
   last_fence_publish_rows_ = 0;
   local_heap_dirty_for_fence_ = false;
@@ -2030,6 +2147,7 @@ Status ExternalSorter::AddRow(Row&& row) {
     if (!in_limit_heap_ && run_rows_.size() == k &&
         (budget == 0 || run_bytes_ <= budget)) {
       std::make_heap(run_rows_.begin(), run_rows_.end(), less_fn);
+      ++heap_fence_gen_;
       in_limit_heap_ = true;
       local_heap_dirty_for_fence_ = true;
     }
@@ -2055,6 +2173,7 @@ Status ExternalSorter::AddRow(Row&& row) {
         std::pop_heap(run_rows_.begin(), run_rows_.end(), less_fn);
         run_rows_.back() = std::move(row);
         std::push_heap(run_rows_.begin(), run_rows_.end(), less_fn);
+        ++heap_fence_gen_;
         run_bytes_ = next_bytes;
         local_heap_dirty_for_fence_ = true;
         ObservePeakMemory(run_bytes_);

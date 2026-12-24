@@ -6168,5 +6168,199 @@ TEST(OocTilePrimitivesTest, ChunkCodecDirectDictRoundTripAndCaseInsensitive) {
   }
 }
 
+TEST(OocTilePrimitivesTest, ExternalSorterTopKOrderedDictVarcharFence) {
+  SpillStore spill_store;
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  const Schema schema("k", {Column("s", ValueType::kVarChar),
+                            Column("seq", ValueType::kInt64)});
+  const std::vector<Row> seed{
+      Row({Value("delta_long_string_payload"), Value(int64_t{0})}),
+      Row({Value("alpha_long_string_payload"), Value(int64_t{1})}),
+      Row({Value("gamma_long_string_payload"), Value(int64_t{2})}),
+  };
+  TileView seed_tile;
+  ASSERT_SUCCESS(PackRowSpanToTile(schema, seed, arena, &seed_tile));
+
+  auto make_dict_probe = [&](uint8_t cb, bool ordered) -> TileView {
+    const std::array<std::string, 4> dict = {
+        "alpha_long_string_payload",
+        "beta_long_string_payload",
+        "gamma_long_string_payload",
+        "zeta_long_string_payload",
+    };
+    auto slices = arena.AllocTypedPadded<StringSlice>(4, false).Value();
+    for (uint32_t i = 0; i < 4; ++i) {
+      slices[i] = arena.StoreSlice(dict[i]).Value();
+    }
+    const std::array<uint32_t, 4> codes = {1, 2, 3, 0};
+    void* raw_codes = arena.AllocPadded(4U * cb, false).Value();
+    for (uint32_t i = 0; i < 4; ++i) {
+      if (cb == 1) {
+        static_cast<uint8_t*>(raw_codes)[i] = static_cast<uint8_t>(codes[i]);
+      } else if (cb == 2) {
+        static_cast<uint16_t*>(raw_codes)[i] = static_cast<uint16_t>(codes[i]);
+      } else {
+        static_cast<uint32_t*>(raw_codes)[i] = codes[i];
+      }
+    }
+    TileColumnView sc;
+    sc.logical_type = ValueType::kVarChar;
+    sc.phys_type = PhysType{.kind = PhysTypeKind::kSlice16};
+    sc.encoding = TileEncoding::kDict;
+    sc.data = raw_codes;
+    sc.phys_rows = 4;
+    sc.repr = ReprFacts{
+        .alignment = static_cast<uint32_t>(kTileAlignBytes),
+        .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+        .slice_zero_padded = true,
+    };
+    sc.meta.dict = TileDictMeta{
+        .values = slices,
+        .dict_size = 4,
+        .code_bytes = cb,
+        .ordered = ordered,
+        .dict_id = NextTileDictId(),
+        .gen = 1,
+    };
+    auto* seqs = arena.AllocTypedPadded<int64_t>(4, false).Value();
+    for (int64_t i = 0; i < 4; ++i) seqs[i] = 10 + i;
+    TileColumnView qc;
+    qc.logical_type = ValueType::kInt64;
+    qc.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+    qc.encoding = TileEncoding::kFlat;
+    qc.data = seqs;
+    qc.phys_rows = 4;
+    TileView tv;
+    tv.SetColumns(4, {sc, qc});
+    return tv;
+  };
+
+  // ASC limit=2 -> heap root is "gamma".
+  {
+    ExternalSorter::Options opts;
+    opts.spill_store = &spill_store;
+    opts.keys = {
+        {.column_index = 0, .ascending = true, .nulls_first = false},
+        {.column_index = 1, .ascending = true, .nulls_first = false},
+    };
+    opts.limit = 2;
+    ExternalSorter sorter(opts);
+    ASSERT_SUCCESS(sorter.AddTile(seed_tile));
+
+    for (uint8_t cb : {uint8_t{1}, uint8_t{2}, uint8_t{4}}) {
+      const TileView ordered_probe = make_dict_probe(cb, /*ordered=*/true);
+      EXPECT_FALSE(sorter.ShouldSkipTopKTileRow(ordered_probe, 0, 1));  // beta
+      EXPECT_TRUE(sorter.ShouldSkipTopKTileRow(ordered_probe, 1, 1));   // gamma
+      EXPECT_TRUE(sorter.ShouldSkipTopKTileRow(ordered_probe, 2, 1));   // zeta
+      EXPECT_FALSE(sorter.ShouldSkipTopKTileRow(ordered_probe, 3, 1));  // alpha
+    }
+    const TileView unordered_probe = make_dict_probe(1, /*ordered=*/false);
+    EXPECT_FALSE(sorter.ShouldSkipTopKTileRow(unordered_probe, 2, 1));
+  }
+
+  // DESC limit=2 -> top 2 are ("gamma", "delta"), heap root is "delta".
+  {
+    ExternalSorter::Options opts;
+    opts.spill_store = &spill_store;
+    opts.keys = {
+        {.column_index = 0, .ascending = false, .nulls_first = false},
+        {.column_index = 1, .ascending = true, .nulls_first = false},
+    };
+    opts.limit = 2;
+    ExternalSorter sorter(opts);
+    ASSERT_SUCCESS(sorter.AddTile(seed_tile));
+
+    const TileView ordered_probe = make_dict_probe(2, /*ordered=*/true);
+    EXPECT_TRUE(sorter.ShouldSkipTopKTileRow(ordered_probe, 0, 1));   // beta
+    EXPECT_FALSE(sorter.ShouldSkipTopKTileRow(ordered_probe, 1, 1));  // gamma
+    EXPECT_FALSE(sorter.ShouldSkipTopKTileRow(ordered_probe, 2, 1));  // zeta
+    EXPECT_TRUE(sorter.ShouldSkipTopKTileRow(ordered_probe, 3, 1));   // alpha
+  }
+
+  // B1: collation != kNone and fold_ci_values fail open.
+  for (bool fold_ci : {false, true}) {
+    ExternalSorter::Options opts;
+    opts.spill_store = &spill_store;
+    opts.keys = {
+        {.column_index = 0,
+         .ascending = true,
+         .nulls_first = false,
+         .collation = fold_ci ? Collation::kNone : Collation::kCaseInsensitive,
+         .fold_ci_values = fold_ci},
+        {.column_index = 1, .ascending = true, .nulls_first = false},
+    };
+    opts.limit = 2;
+    ExternalSorter sorter(opts);
+    ASSERT_SUCCESS(sorter.AddTile(seed_tile));
+    const TileView ordered_probe = make_dict_probe(1, /*ordered=*/true);
+    EXPECT_FALSE(sorter.ShouldSkipTopKTileRow(ordered_probe, 2, 1));  // zeta
+  }
+
+  // B2: cache invalidates on heap root update and on new (dict_id, gen).
+  {
+    ExternalSorter::Options opts;
+    opts.spill_store = &spill_store;
+    opts.keys = {
+        {.column_index = 0, .ascending = true, .nulls_first = false},
+        {.column_index = 1, .ascending = true, .nulls_first = false},
+    };
+    opts.limit = 2;
+    ExternalSorter sorter(opts);
+    ASSERT_SUCCESS(sorter.AddTile(seed_tile));
+
+    const TileView probe1 = make_dict_probe(1, /*ordered=*/true);
+    EXPECT_FALSE(sorter.ShouldSkipTopKTileRow(probe1, 0, 1));  // beta < gamma
+    EXPECT_TRUE(sorter.ShouldSkipTopKTileRow(probe1, 1, 1));   // gamma >= gamma
+
+    // Tighten heap root from "gamma" down to "beta".
+    const std::vector<Row> tighten{
+        Row({Value("beta_long_string_payload"), Value(int64_t{3})})};
+    TileView tighten_tile;
+    ASSERT_SUCCESS(PackRowSpanToTile(schema, tighten, arena, &tighten_tile));
+    ASSERT_SUCCESS(sorter.AddTile(tighten_tile));
+    EXPECT_TRUE(sorter.ShouldSkipTopKTileRow(probe1, 0, 1));   // beta >= beta
+    EXPECT_FALSE(sorter.ShouldSkipTopKTileRow(probe1, 3, 1));  // alpha < beta
+
+    // Second ordered dict with different dict_id and shifted indices.
+    const std::array<std::string, 3> d2 = {
+        "aaaa_long_string_payload",
+        "beta_long_string_payload",
+        "zzzz_long_string_payload",
+    };
+    auto s2 = arena.AllocTypedPadded<StringSlice>(3, false).Value();
+    for (uint32_t i = 0; i < 3; ++i) s2[i] = arena.StoreSlice(d2[i]).Value();
+    auto c2 = arena.AllocTypedPadded<uint8_t>(3, false).Value();
+    c2[0] = 0;
+    c2[1] = 1;
+    c2[2] = 2;
+    TileColumnView sc2;
+    sc2.logical_type = ValueType::kVarChar;
+    sc2.phys_type = PhysType{.kind = PhysTypeKind::kSlice16};
+    sc2.encoding = TileEncoding::kDict;
+    sc2.data = c2;
+    sc2.phys_rows = 3;
+    sc2.repr = ReprFacts{
+        .alignment = static_cast<uint32_t>(kTileAlignBytes),
+        .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+        .slice_zero_padded = true,
+    };
+    sc2.meta.dict = TileDictMeta{
+        .values = s2,
+        .dict_size = 3,
+        .code_bytes = 1,
+        .ordered = true,
+        .dict_id = NextTileDictId(),
+        .gen = 2,
+    };
+    TileColumnView qc2 = probe1.Col(1);
+    qc2.phys_rows = 3;
+    TileView probe2;
+    probe2.SetColumns(3, {sc2, qc2});
+    EXPECT_FALSE(sorter.ShouldSkipTopKTileRow(probe2, 0, 1));  // aaaa < beta
+    EXPECT_TRUE(sorter.ShouldSkipTopKTileRow(probe2, 1, 1));   // beta >= beta
+    EXPECT_TRUE(sorter.ShouldSkipTopKTileRow(probe2, 2, 1));   // zzzz > beta
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

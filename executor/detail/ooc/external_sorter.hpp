@@ -2,6 +2,7 @@
 #ifndef TINYLAMB_EXECUTOR_DETAIL_OOC_EXTERNAL_SORTER_HPP
 #define TINYLAMB_EXECUTOR_DETAIL_OOC_EXTERNAL_SORTER_HPP
 
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -212,6 +213,21 @@ class ExternalSorter {
   std::vector<Value> local_fence_values_;
   size_t last_fence_publish_rows_{0};
   bool local_heap_dirty_for_fence_{false};
+
+  static constexpr size_t kMaxDictFenceCacheKeys = 8;
+  struct DictFenceCacheEntry {
+    uint64_t dict_id{0};
+    uint64_t dict_gen{0};
+    uint64_t fence_version{0};
+    uint32_t lb{0};
+    uint32_t ub{0};
+    bool valid{false};
+  };
+  uint64_t heap_fence_gen_{1};
+  mutable std::array<DictFenceCacheEntry, kMaxDictFenceCacheKeys>
+      shared_dict_fence_cache_{};
+  mutable std::array<DictFenceCacheEntry, kMaxDictFenceCacheKeys>
+      heap_dict_fence_cache_{};
 
   std::vector<SpillSegmentId> run_segments_;
   std::vector<MergeStream> final_streams_;
