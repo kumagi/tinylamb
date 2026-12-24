@@ -2222,5 +2222,115 @@ TEST(DetailDirectCoverageTest,
   }
 }
 
+TEST(DetailDirectCoverageTest,
+     WindowR2SuffixMinMaxAndExactWideDoubleSumPreserveSemantics) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("xc03a_win_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  TransactionContext ctx = db->BeginContext();
+  SqlEngine engine(*db);
+  ExecOk(engine, ctx, "CREATE TABLE ws (id INT64, x INT64, d FLOAT64);");
+  ExecOk(engine, ctx,
+         "INSERT INTO ws VALUES "
+         "(1, 5, 1e200), (2, NULL, 1.0), (3, -2, -1e200), "
+         "(4, 7, 2.5), (5, NULL, NULL), (6, 3, -0.5);");
+
+  const std::string q_suffix =
+      "SELECT id, "
+      "MIN(x) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED "
+      "FOLLOWING), "
+      "MAX(x) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED "
+      "FOLLOWING), "
+      "MIN(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED "
+      "FOLLOWING), "
+      "MAX(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED "
+      "FOLLOWING), "
+      "SUM(d) OVER () "
+      "FROM ws ORDER BY id;";
+  const std::vector<Row> expected = {
+      Row({Value(1), Value(-2), Value(7), Value(-1e200), Value(1e200),
+           Value(3.0)}),
+      Row({Value(2), Value(-2), Value(7), Value(-1e200), Value(2.5),
+           Value(3.0)}),
+      Row({Value(3), Value(-2), Value(7), Value(-1e200), Value(2.5),
+           Value(3.0)}),
+      Row({Value(4), Value(3), Value(7), Value(-0.5), Value(2.5), Value(3.0)}),
+      Row({Value(5), Value(3), Value(3), Value(-0.5), Value(-0.5), Value(3.0)}),
+      Row({Value(6), Value(3), Value(3), Value(-0.5), Value(-0.5), Value(3.0)}),
+  };
+
+  for (const bool always_spill : {false, true}) {
+    ProcessMemoryBudget::Global().SetTestAlwaysSpill(always_spill);
+    const ScopeExit reset_spill(
+        [] { ProcessMemoryBudget::Global().SetTestAlwaysSpill(false); });
+    ASSIGN_OR_ASSERT_FAIL(Executor, exec, engine.Prepare(ctx, q_suffix));
+    DataChunk batch;
+    std::vector<Row> actual;
+    while (exec->NextBatch(&batch) > 0) {
+      for (size_t r = 0; r < batch.Size(); ++r) {
+        actual.push_back(batch.RowAt(r));
+      }
+    }
+    ASSERT_SUCCESS(exec->GetStatus());
+    EXPECT_EQ(actual, expected) << "always_spill=" << always_spill;
+  }
+
+  // Also check NaN fallback path on suffix MIN/MAX.
+  ExecOk(engine, ctx, "INSERT INTO ws VALUES (7, 9, CAST('NaN' AS FLOAT64));");
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, nan_exec,
+      engine.Prepare(
+          ctx,
+          "SELECT id, "
+          "MIN(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED "
+          "FOLLOWING), "
+          "MAX(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED "
+          "FOLLOWING) "
+          "FROM ws WHERE id >= 6 ORDER BY id;"));
+  DataChunk nan_batch;
+  std::vector<Row> nan_rows;
+  while (nan_exec->NextBatch(&nan_batch) > 0) {
+    for (size_t r = 0; r < nan_batch.Size(); ++r) {
+      nan_rows.push_back(nan_batch.RowAt(r));
+    }
+  }
+  ASSERT_SUCCESS(nan_exec->GetStatus());
+  ASSERT_EQ(nan_rows.size(), 2U);
+  EXPECT_EQ(nan_rows[0][0].AsInt64(), 6);
+  EXPECT_TRUE(std::isnan(nan_rows[0][1].AsDouble()));
+  EXPECT_TRUE(std::isnan(nan_rows[0][2].AsDouble()));
+  EXPECT_EQ(nan_rows[1][0].AsInt64(), 7);
+  EXPECT_TRUE(std::isnan(nan_rows[1][1].AsDouble()));
+  EXPECT_TRUE(std::isnan(nan_rows[1][2].AsDouble()));
+
+  // Verify leftmost tie-break on suffix MIN/MAX between +0.0 and -0.0.
+  ExecOk(engine, ctx, "CREATE TABLE wsz (id INT64, d FLOAT64);");
+  ExecOk(engine, ctx, "INSERT INTO wsz VALUES (1, 0.0), (2, -0.0);");
+  ASSIGN_OR_ASSERT_FAIL(
+      Executor, zero_exec,
+      engine.Prepare(
+          ctx,
+          "SELECT id, "
+          "MIN(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED "
+          "FOLLOWING), "
+          "MAX(d) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND UNBOUNDED "
+          "FOLLOWING) "
+          "FROM wsz ORDER BY id;"));
+  DataChunk zero_batch;
+  std::vector<Row> zero_rows;
+  while (zero_exec->NextBatch(&zero_batch) > 0) {
+    for (size_t r = 0; r < zero_batch.Size(); ++r) {
+      zero_rows.push_back(zero_batch.RowAt(r));
+    }
+  }
+  ASSERT_SUCCESS(zero_exec->GetStatus());
+  ASSERT_EQ(zero_rows.size(), 2U);
+  EXPECT_FALSE(std::signbit(zero_rows[0][1].AsDouble()));
+  EXPECT_FALSE(std::signbit(zero_rows[0][2].AsDouble()));
+  EXPECT_TRUE(std::signbit(zero_rows[1][1].AsDouble()));
+  EXPECT_TRUE(std::signbit(zero_rows[1][2].AsDouble()));
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -8333,15 +8333,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
   if (full_key_width > 0) {
     const bool stage_disabled =
         platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT");
+    // One-shot finalize: reuse cached kernels via Lookup and compile only for
+    // very large sorts (matching OocSortSink's kOneShotSortJitMinRows).
+    constexpr size_t kOneShotSortJitMinRows = 1ULL << 20;
     const size_t sort_threshold =
         stage_disabled ? SIZE_MAX : JitDefaultThresholdRows();
-    const size_t sort_early_threshold =
-        stage_disabled ? SIZE_MAX : JitEarlyPromotionRows();
-    const JitInt64Kernels* sort_jit = R4bGate::Resolve(
-        sort_jit_rows_, sort_jit_slot_, n, sort_threshold,
+    const bool allow_compile =
+        sort_threshold != SIZE_MAX && n >= kOneShotSortJitMinRows;
+    const JitInt64Kernels* sort_jit = R4bGate::ResolveWithDecision(
+        allow_compile, sort_jit_slot_, n, sort_threshold,
         [&] { return JitInt64Kernels::LookupSortStage(jit_keys); },
         [&] { return JitInt64Kernels::CompileSortStage(jit_keys); },
-        ctx->JitSink(), sort_early_threshold);
+        ctx->JitSink());
     if (sort_jit != nullptr && sort_jit->SortLayout() != sort_layout) {
       sort_jit = nullptr;
     }
@@ -8608,10 +8611,26 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       buffered_bytes_ + scratch_bytes + result_bytes + reserved_mask_bytes;
   const bool single_threaded_eval =
       workers <= 1 || (single && !split && !simple_frames);
-  const size_t extra_budget_per_worker =
+  const size_t double_sum_calls = static_cast<size_t>(
+      std::ranges::count_if(calls, [](const TupleWinCall& c) {
+        return c.kind == TupleWinKind::kSumDouble ||
+               c.kind == TupleWinKind::kAvgDouble;
+      }));
+  // Reserve headroom (without double-charging ctx->grant) for lazy
+  // ExactF64Sum::Wide allocations (~656 B each) when wide exponents occur.
+  constexpr size_t kExactSumWideHeadroomBytes = 1024;
+  const size_t wide_headroom_per_worker =
+      double_sum_calls <= SIZE_MAX / kExactSumWideHeadroomBytes
+          ? double_sum_calls * kExactSumWideHeadroomBytes
+          : SIZE_MAX;
+  const size_t raw_extra_per_worker =
       budget_bytes_ > fixed_bytes
           ? (budget_bytes_ - fixed_bytes) /
                 (single_threaded_eval ? size_t{1} : workers)
+          : 0;
+  const size_t extra_budget_per_worker =
+      raw_extra_per_worker > wide_headroom_per_worker
+          ? raw_extra_per_worker - wide_headroom_per_worker
           : 0;
   struct TupleCallAgg {
     int64_t cnt{0};
@@ -8622,7 +8641,8 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     bool has_val{false};
   };
   auto step_agg = [&](const TupleWinCall& call, size_t col_off, size_t pos,
-                      TupleCallAgg* acc) -> StatusOr<bool> {
+                      TupleCallAgg* acc,
+                      bool prefer_new = false) -> StatusOr<bool> {
     const uint8_t* rp = row_ptrs[order[pos]];
     if (ooc::TupleRowLayout::IsNullBit(rp, call.arg_col)) {
       return true;
@@ -8672,8 +8692,9 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
           return false;
         }
         if (!acc->has_val ||
-            (call.kind == TupleWinKind::kMinDouble ? (v < acc->ext_d)
-                                                   : (v > acc->ext_d))) {
+            (call.kind == TupleWinKind::kMinDouble
+                 ? (prefer_new ? (v <= acc->ext_d) : (v < acc->ext_d))
+                 : (prefer_new ? (v >= acc->ext_d) : (v > acc->ext_d)))) {
           acc->ext_d = v;
           acc->has_val = true;
         }
@@ -9367,27 +9388,11 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
               const size_t lo = clamp_bound(rel, call.start_delta, m, 0);
               while (win_lo > lo) {
                 --win_lo;
-                if (call.kind == TupleWinKind::kCountCol ||
-                    call.kind == TupleWinKind::kSumInt ||
-                    call.kind == TupleWinKind::kAvgInt ||
-                    call.kind == TupleWinKind::kSumDouble ||
-                    call.kind == TupleWinKind::kAvgDouble) {
-                  ASSIGN_OR_RETURN(
-                      bool, ok,
-                      step_agg(call, col_off, p_start + win_lo, &acc));
-                  if (!ok) {
-                    return false;
-                  }
-                } else {
-                  TupleCallAgg single_row;
-                  ASSIGN_OR_RETURN(
-                      bool, ok,
-                      step_agg(call, col_off, p_start + win_lo, &single_row));
-                  if (!ok) {
-                    return false;
-                  }
-                  RETURN_IF_FAIL(merge_agg(call.kind, &single_row, acc));
-                  acc = std::move(single_row);
+                ASSIGN_OR_RETURN(bool, ok,
+                                 step_agg(call, col_off, p_start + win_lo, &acc,
+                                          /*prefer_new=*/true));
+                if (!ok) {
+                  return false;
                 }
               }
               if (!emit_agg(call, ob, lo >= m ? empty_acc : acc, p_start + rel,
@@ -9619,11 +9624,22 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
     const size_t nchunks = chunks.size();
     const size_t per_chunk =
         sizeof(ChunkRange) + 2 * calls.size() * sizeof(TupleCallAgg);
+    const size_t wide_headroom_per_chunk =
+        wide_headroom_per_worker <= SIZE_MAX / 2 ? 2 * wide_headroom_per_worker
+                                                 : SIZE_MAX;
+    const size_t per_chunk_budget =
+        per_chunk <= SIZE_MAX - wide_headroom_per_chunk
+            ? per_chunk + wide_headroom_per_chunk
+            : SIZE_MAX;
     const bool has_budget =
-        nchunks > 1 && nchunks <= SIZE_MAX / per_chunk &&
-        !WillAddExceed(buffered_bytes_,
-                       scratch_bytes + result_bytes + nchunks * per_chunk,
-                       budget_bytes_) &&
+        nchunks > 1 && nchunks <= SIZE_MAX / per_chunk_budget &&
+        !WillAddExceed(scratch_bytes, result_bytes, SIZE_MAX) &&
+        !WillAddExceed(scratch_bytes + result_bytes, nchunks * per_chunk_budget,
+                       SIZE_MAX) &&
+        !WillAddExceed(
+            buffered_bytes_,
+            scratch_bytes + result_bytes + nchunks * per_chunk_budget,
+            budget_bytes_) &&
         scratch.Reserve(nchunks * per_chunk);
     if (!has_budget) {
       Range range;
@@ -9641,6 +9657,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
 
     // Phase 1: summarize each peer-aligned chunk in parallel.
     RETURN_IF_FAIL(RunParallelTasks(nchunks, [&](size_t ci) {
+      OocQueryScope worker_scope(&ctx->ooc_metrics, &ctx->grant);
       ChunkRange& ch = chunks[ci];
       ch.result = [&]() -> StatusOr<bool> {
         if (needs_peer_alignment) {
@@ -9721,6 +9738,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
 
     // Phase 3: evaluate each chunk in parallel into disjoint output slots.
     RETURN_IF_FAIL(RunParallelTasks(nchunks, [&](size_t ci) {
+      OocQueryScope worker_scope(&ctx->ooc_metrics, &ctx->grant);
       ChunkRange& ch = chunks[ci];
       ch.result = [&]() -> StatusOr<bool> {
         for (size_t wi = 0; wi < calls.size(); ++wi) {
@@ -9889,6 +9907,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocWindowSink::TryFinalizeTupleWindow(
       }
     }
     RETURN_IF_FAIL(RunParallelTasks(workers, [&](size_t i) {
+      OocQueryScope worker_scope(&ctx->ooc_metrics, &ctx->grant);
       auto& range = ranges[i];
       range.result = evaluate(boundary(i), boundary(i + 1), range);
     }));

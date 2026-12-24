@@ -3252,9 +3252,9 @@ TEST(PipelineP3bTest, WindowK15SortTieBreakLongVarCharAndTrailingKey) {
 
   ASSERT_EQ(jit_rows.size(), items.size());
   EXPECT_EQ(jit_rows, c0_rows);
-  if (JitInt64Kernels::Available()) {
-    EXPECT_GT(parse_metric(jit_explain, "jit_compiles="), 0) << jit_explain;
-  }
+  // One-shot finalize gates CompileSortStage on n >= kOneShotSortJitMinRows
+  // (1M), matching OocSortSink; this 1200-row sort must skip sync compilation.
+  EXPECT_EQ(parse_metric(jit_explain, "jit_compiles="), 0) << jit_explain;
   EXPECT_EQ(parse_metric(c0_explain, "jit_compiles="), 0) << c0_explain;
   int64_t expected_rn = 1;
   for (size_t i = 0; i < items.size(); ++i) {

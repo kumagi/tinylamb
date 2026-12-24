@@ -1939,7 +1939,6 @@ class OocWindowSink final : public PipelineSink {
       std::make_shared<std::atomic<size_t>>(0)};
   std::shared_ptr<std::atomic<uint64_t>> runtime_streamed_partitions_{
       std::make_shared<std::atomic<uint64_t>>(0)};
-  std::atomic<size_t> sort_jit_rows_{0};
   R4bSlot<JitInt64Kernels> sort_jit_slot_;
 };
 
