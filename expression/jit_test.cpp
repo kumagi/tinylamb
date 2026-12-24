@@ -20579,4 +20579,89 @@ TEST(JitTest, R6DI06DuplicateHotFilterConstProjAndGroupAggExecDedup) {
   EXPECT_EQ(compiles_after_ga1, compiles_after_ga0);
 }
 
+TEST(JitTest, GroupAggKernelTwoPhaseLazyExactF64OnePassTwoSum) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+
+  IrDumpCapture dump;
+  ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  const std::array<JitGroupAggSpec, 3> specs{{
+      {.kind = JitStageAggKind::kCountStar},
+      {.kind = JitStageAggKind::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = true,
+       .lazy_exact_f64 = true,
+       .needs_count = true},
+      {.kind = JitStageAggKind::kSumDouble,
+       .meta_kind_byte = 3,
+       .nullable = false,
+       .lazy_exact_f64 = true,
+       .needs_count = false},
+  }};
+  const auto kernel = JitInt64Kernels::CompileGroupedAggStage(specs);
+  ASSERT_TRUE(kernel.has_value());
+
+  const std::array<double, 5> vals1 = {-0.0, 999.0, -0.0, 0.0, 0.1};
+  const std::array<double, 5> vals2 = {1.0, 2.0, 4.0, 8.0, 0.2};
+  const std::array<uint64_t, 1> nulls1 = {uint64_t{1} << 1};
+  const std::array<uint32_t, 5> gids = {0, 0, 0, 1, 0};
+  const std::array<const int64_t*, 3> col_vals = {
+      nullptr, reinterpret_cast<const int64_t*>(vals1.data()),
+      reinterpret_cast<const int64_t*>(vals2.data())};
+  const std::array<const uint64_t*, 3> col_nulls = {nullptr, nulls1.data(),
+                                                    nullptr};
+  AggStateBuf state(kernel->AggLayout(), 2);
+
+  // Row 0: group 0 gets (-0.0, 1.0) -> inline (-0.0, 1.0).
+  // Row 1: group 0 gets (NULL, 2.0) -> inline (-0.0, 3.0), count1 stays 1.
+  // Row 2: group 0 gets (-0.0, 4.0) -> inline (-0.0, 7.0) with sign bit intact.
+  // Row 3: group 1 gets (+0.0, 8.0) -> inline (+0.0, 8.0).
+  // Row 4: group 0 gets (0.1, 0.2) -> 7.0 + 0.2 has non-zero TwoSum error ->
+  //        bails out atomically before mutating count0, sum1, or sum2.
+  const size_t done = RunGroupAgg(kernel, gids.data(), 5, col_vals.data(),
+                                  col_nulls.data(), state.data());
+
+  EXPECT_EQ(done, 4U);
+  EXPECT_EQ(state.Count(0, 0), 3);
+  EXPECT_EQ(state.Count(0, 1), 2);
+  EXPECT_TRUE(std::signbit(state.F64(0, 1)));
+  EXPECT_DOUBLE_EQ(state.F64(0, 1), 0.0);
+  EXPECT_DOUBLE_EQ(state.F64(0, 2), 7.0);
+  EXPECT_EQ(state.Count(1, 0), 1);
+  EXPECT_FALSE(std::signbit(state.F64(1, 1)));
+  EXPECT_DOUBLE_EQ(state.F64(1, 2), 8.0);
+
+  // Promote group 0's spec 2 to ExactF64Sum and replay row 4 through
+  // lazy.exact.
+  ExactF64Sum exact2;
+  exact2.Add(state.F64(0, 2));
+  state.SetExact(0, 2, &exact2);
+  const size_t done2 = RunGroupAgg(kernel, gids.data() + 4, 1, col_vals.data(),
+                                   col_nulls.data(), state.data(), nullptr, 4);
+
+  EXPECT_EQ(done2, 1U);
+  EXPECT_EQ(state.Count(0, 0), 4);
+  EXPECT_EQ(state.Count(0, 1), 3);
+  EXPECT_DOUBLE_EQ(state.F64(0, 1), 0.1);
+  ExactF64Sum expected2;
+  expected2.Add(7.0);
+  expected2.Add(0.2);
+  EXPECT_DOUBLE_EQ(exact2.Round(), expected2.Round());
+
+  const auto dumps = dump.ReadMatching("tinylamb_group_agg-", ".ll");
+  ASSERT_FALSE(dumps.empty());
+  const std::string fn_ir =
+      ExtractIrFunction(dumps.front(), "tinylamb_group_agg_exec");
+  ASSERT_FALSE(fn_ir.empty());
+  size_t fadd_count = 0;
+  for (size_t pos = 0;
+       (pos = fn_ir.find("fadd double", pos)) != std::string::npos; pos += 11) {
+    ++fadd_count;
+  }
+  // 2 lazy_exact_f64 specs * 2 fadd per Knuth TwoSum (sum + err) = 4 total;
+  // zero duplicate fadd in Phase 2 `lazy.inline`.
+  EXPECT_EQ(fadd_count, 4U) << fn_ir;
+}
+
 }  // namespace tinylamb

@@ -19003,6 +19003,7 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
       }
       return u.LoadAt(u.i64, vp, row);
     };
+    vector<Val*> p1_twosum_cand(specs.size(), nullptr);
     if (two_phase) {
       for (size_t a = 0; a < specs.size(); ++a) {
         const auto& spec = specs[a];
@@ -19056,15 +19057,14 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
           SetIP(u, check_bb);
           Val* raw = load_raw_at(a, row);
           auto* x_f = u.b.CreateBitCast(raw, f64);
-          auto* cur_f = u.b.CreateBitCast(
-              u.Load(u.i64, byte_at(rec, f.value_offset)), f64);
+          auto* cur_f = u.Load(f64, byte_at(rec, f.value_offset));
           auto* sum_f = u.b.CreateFAdd(cur_f, x_f);
           auto* bb_f = u.b.CreateFSub(sum_f, cur_f);
           auto* err_f =
               u.b.CreateFAdd(u.b.CreateFSub(cur_f, u.b.CreateFSub(sum_f, bb_f)),
                              u.b.CreateFSub(x_f, bb_f));
-          auto* cand_bits =
-              u.Sel(is_empty, raw, u.b.CreateBitCast(sum_f, u.i64));
+          auto* cand_f = u.Sel(is_empty, x_f, sum_f);
+          auto* cand_bits = u.b.CreateBitCast(cand_f, u.i64);
           auto* inline_ok = u.b.CreateLogicalAnd(
               EmitIsFiniteBits(u, cand_bits),
               u.b.CreateLogicalOr(
@@ -19076,6 +19076,13 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
           auto* phi_failed = u.b.CreatePHI(u.i1, 2, "twosum.p1f");
           phi_failed->addIncoming(failed, cur_bb);
           phi_failed->addIncoming(next_failed, check_bb);
+          // Carry the exact Knuth TwoSum result as `double` (XMM register) into
+          // Phase 2 so `lazy.inline` stores directly in 1 pass without
+          // reloading `v_addr`, reloading `raw`, or re-executing `fadd`.
+          auto* phi_cand = u.b.CreatePHI(f64, 2, "twosum.p1c");
+          phi_cand->addIncoming(llvm::PoisonValue::get(f64), cur_bb);
+          phi_cand->addIncoming(cand_f, check_bb);
+          p1_twosum_cand[a] = phi_cand;
           failed = phi_failed;
         }
       }
@@ -19119,7 +19126,9 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
       if (spec.kind == Agg::kCountStar || spec.kind == Agg::kCountExpr)
         continue;
 
-      auto* raw = load_raw_at(a, row);
+      const bool reuse_p1_twosum =
+          two_phase && spec.kind == Agg::kSumDouble && spec.lazy_exact_f64;
+      auto* raw = reuse_p1_twosum ? nullptr : load_raw_at(a, row);
       Val* v_addr = byte_at(rec, f.value_offset);
       // Load ExactF64Sum* directly as ptr (never via i64 + inttoptr) to keep
       // pointer provenance intact and avoid GVN forwarding i64 into ptr.
@@ -19127,11 +19136,13 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
       Val* tag_val =
           f.has_tag ? u.Load(u.i8, byte_at(rec, f.tag_offset)) : nullptr;
       Val* first =
-          f.has_tag
-              ? u.Eq(u.And(tag_val, I8(u, 7)), I8(u, 0))
-              : (f.has_count ? u.Eq(cnt, u.I64(0))
-                             : u.Not(test_bit(rec, layout.non_empty_offset,
-                                              f.non_empty_bit)));
+          reuse_p1_twosum
+              ? nullptr
+              : (f.has_tag ? u.Eq(u.And(tag_val, I8(u, 7)), I8(u, 0))
+                           : (f.has_count
+                                  ? u.Eq(cnt, u.I64(0))
+                                  : u.Not(test_bit(rec, layout.non_empty_offset,
+                                                   f.non_empty_bit))));
       auto reject = [&](Val* bad) {
         if (!two_phase) failed = u.Or(failed, u.b.CreateLogicalAnd(valid, bad));
       };
@@ -19199,7 +19210,6 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
           auto* is_exact =
               f.has_tag ? u.Eq(u.And(tag_val, I8(u, 7)), I8(u, 5))
                         : test_bit(rec, layout.exact_offset, f.exact_bit);
-          auto* is_empty = first;
           if (two_phase) {
             auto* valid_bb = u.BB(fn, "lazy.valid");
             auto* inline_bb = u.BB(fn, "lazy.inline");
@@ -19209,11 +19219,7 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
             SetIP(u, valid_bb);
             CBr(u, is_exact, exact_bb, inline_bb);
             SetIP(u, inline_bb);
-            auto* x_f = u.b.CreateBitCast(raw, f64);
-            auto* cur_f = u.b.CreateBitCast(u.Load(u.i64, v_addr), f64);
-            auto* sum_bits =
-                u.b.CreateBitCast(u.b.CreateFAdd(cur_f, x_f), u.i64);
-            u.Store(u.Sel(is_empty, raw, sum_bits), v_addr);
+            u.Store(p1_twosum_cand[a], v_addr);
             if (f.has_tag) {
               u.Store(I8(u, 3), byte_at(rec, f.tag_offset));
             } else if (f.needs_non_empty_bit) {
@@ -19222,11 +19228,13 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
             }
             Br(u, done_bb);
             SetIP(u, exact_bb);
-            EmitExactAdd(u, fn, u.Load(u.ptr, v_addr), raw, BTrue(u));
+            EmitExactAdd(u, fn, u.Load(u.ptr, v_addr), load_raw_at(a, row),
+                         BTrue(u));
             Br(u, done_bb);
             SetIP(u, done_bb);
             continue;
           }
+          auto* is_empty = first;
           auto* check_bb = u.BB(fn, "twosum.check");
           auto* merge_bb = u.BB(fn, "twosum.merge");
           auto* cur_bb = u.b.GetInsertBlock();
