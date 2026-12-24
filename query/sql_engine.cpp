@@ -46,6 +46,7 @@
 #include "executor/detail/explain_format.hpp"
 #include "executor/detail/expression_eval.hpp"
 #include "executor/detail/high_access.hpp"
+#include "executor/detail/ooc/alloc_safe.hpp"
 #include "executor/detail/pipeline/ooc_sinks.hpp"
 #include "executor/detail/pipeline/pipeline_ir.hpp"
 #include "executor/detail/pipeline/tile_view_adapter.hpp"
@@ -60,6 +61,7 @@
 #include "executor/insert.hpp"
 #include "executor/pipeline_lowering.hpp"
 #include "executor/update.hpp"
+#include "executor/values.hpp"
 #include "expression/aggregate_expression.hpp"
 #include "expression/cast_expression.hpp"
 #include "expression/collation.hpp"
@@ -9600,6 +9602,62 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     last_statement_type_ = ST::kSelect;
     ASSIGN_OR_RETURN(Executor, exec,
                      PipelineLowering::LowerToExecutor(root, ctx, opts));
+    if (!is_pre && derived_plan_out == nullptr && !capture_pipeline_explain_) {
+      // #39665: post-filter VECTOR_SEARCH already materialized HNSW hits in
+      // OpenVectorScan during Prepare; drain now while `ctx` is live so the
+      // returned Executor never dereferences `ctx.txn_` after teardown.
+      vector<Row> drained;
+      QueryMemoryCharge drain_charge;
+      const Status drain_st = RunExceptionSafe(
+          [&]() -> Status {
+            RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+            DataChunk batch;
+            while (exec->NextBatch(&batch, kDefaultVectorSize) > 0) {
+              RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
+              for (size_t i = 0; i < batch.Size(); ++i) {
+                Row row = batch.RowAt(i);
+                if (!drain_charge.TryAdd(EstimateRowBytes(row))) {
+                  return StatusError(
+                      SC::kMemoryLimitExceeded,
+                      "VECTOR_SEARCH result exceeds query memory budget");
+                }
+                drained.push_back(std::move(row));
+              }
+            }
+            RETURN_IF_FAIL(exec->GetStatus());
+            return ctx.txn_.CheckStatementTimeout();
+          },
+          "VECTOR_SEARCH result exceeds query memory budget");
+      if (!drain_st.ok()) {
+        return Fail(&last_error_, drain_st.GetCode(), drain_st.GetMessage());
+      }
+      exec.reset();
+      class MaterializedVectorSearchExecutor final : public ExecutorBase {
+       public:
+        MaterializedVectorSearchExecutor(vector<Row> rows,
+                                         QueryMemoryCharge charge)
+            : inner_(std::move(rows)), charge_(std::move(charge)) {}
+        size_t NextBatch(DataChunk* dst, size_t max_rows) override {
+          const size_t n = inner_.NextBatch(dst, max_rows);
+          if (const Status s = inner_.GetStatus(); s != Status::kSuccess) {
+            FailWith(s);
+          }
+          if (n == 0 && max_rows > 0) {
+            charge_.ReleaseAll();
+          }
+          return n;
+        }
+        void Dump(std::ostream& o, int indent) const override {
+          o << Indent(indent) << "MaterializedVectorSearch";
+        }
+
+       private:
+        ValuesExecutor inner_;
+        QueryMemoryCharge charge_;
+      };
+      return Executor(make_shared<MaterializedVectorSearchExecutor>(
+          std::move(drained), std::move(drain_charge)));
+    }
     if (is_pre && capture_pipeline_explain_ && !vs_explain_header.empty()) {
       class ExplainPrefixExecutor final : public ExecutorBase {
        public:
