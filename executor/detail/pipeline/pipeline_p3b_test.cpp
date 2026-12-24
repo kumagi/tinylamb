@@ -4184,6 +4184,89 @@ TEST(PipelineP3bTest, ParachuteTlcsPinFastPathPrunesBlocksAndRows) {
       << empty_explain;
 }
 
+TEST(PipelineP3bTest, ParachuteSkipsAllOnesAllowMaskFilter) {
+  const std::string prefix = "p3b_parachute_noop_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(prefix));
+  const ScopeExit db_cleanup([&] { db->DeleteAll(); });
+  {
+    SqlEngine eng(*db);
+    TransactionContext txn = db->BeginContext();
+    ASSERT_EQ(
+        eng.Execute(txn, "CREATE TABLE np_p (id INT64 PRIMARY KEY, r1 INT64);")
+            .GetStatus(),
+        Status::kSuccess);
+    ASSERT_EQ(eng.Execute(txn,
+                          "CREATE TABLE np_c (id INT64 PRIMARY KEY, "
+                          "p_id INT64 REFERENCES np_p(id));")
+                  .GetStatus(),
+              Status::kSuccess);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, p_ins,
+        eng.Execute(txn, "INSERT INTO np_p VALUES (1, 10), (2, 20);"));
+    ASSERT_EQ(p_ins.AffectedRows(), 2) << eng.LastError();
+    ASSERT_EQ(p_ins.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, c_ins,
+        eng.Execute(txn, "INSERT INTO np_c VALUES (1, 1), (2, 2);"));
+    ASSERT_EQ(c_ins.AffectedRows(), 2) << eng.LastError();
+    ASSERT_EQ(c_ins.GetStatus(), Status::kSuccess) << eng.LastError();
+    ASSERT_EQ(txn.PreCommit(), Status::kSuccess);
+  }
+  for (const std::string& tbl : {"np_p", "np_c"}) {
+    TransactionContext cctx = db->BeginContext();
+    ASSERT_EQ(db->CompactTableToTlcs(cctx, tbl, /*write_checkpoint=*/false,
+                                     /*refresh_statistics=*/false),
+              Status::kSuccess);
+    ASSERT_EQ(cctx.PreCommit(), Status::kSuccess);
+  }
+  ASSERT_EQ(db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus(),
+            Status::kSuccess);
+  db.reset();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db2,
+                        Database::Create(prefix));
+  db = std::move(db2);
+  TransactionContext ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, parent_tbl, db->GetTable(ro, "np_p"));
+  ASSIGN_OR_ASSERT_FAIL(Table, child_tbl, db->GetTable(ro, "np_c"));
+  ASSERT_NE(child_tbl.GetBackingTlcsStore(), nullptr);
+  ParallelTableScanSource scan(&child_tbl, child_tbl.GetSchema());
+  scan.SetCapturePositions(false);
+  scan.AddParachuteFilterSpec(ParallelTableScanSource::ParachuteScanSpec{
+      .child_fk_col = 1,
+      .parent_table = &parent_tbl,
+      .parent_first_pid = parent_tbl.FirstPageId(),
+      .parent_pk_col = 0,
+      .parent_attr_col = 1,
+      .fk_is_unsigned = false,
+      .pk_is_unsigned = false,
+      .attr_is_unsigned = false,
+      .predicates = {ParachutePredicate{.kind = ParachutePredKind::kCompare,
+                                        .op = BinaryOperation::kIsDistinctFrom,
+                                        .value = 10,
+                                        .is_unsigned = false}},
+  });
+  PipelineContext ctx(&ro, QueryMemoryGrant{});
+  ASSERT_EQ(scan.OpenParallel(&ctx, 1), Status::kSuccess);
+  TileArena arena(nullptr);
+  TileView tile;
+  size_t seen = 0;
+
+  while (true) {
+    ASSIGN_OR_ASSERT_FAIL(bool, got,
+                          scan.NextTileParallel(&ctx, 0, arena, &tile, 1024));
+    if (!got) break;
+    seen += tile.Size();
+  }
+  std::ostringstream exp;
+  scan.DumpExplain(exp, 0);
+  const std::string explain = exp.str();
+  EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
+
+  EXPECT_EQ(seen, 2U);
+  EXPECT_EQ(explain.find("parachute"), std::string::npos) << explain;
+}
+
 TEST(PipelineP3bTest, ParachuteRejectsIncompleteUnionAllParentOrigin) {
   const std::string prefix = "p3b_parachute_union_" + RandomString();
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,

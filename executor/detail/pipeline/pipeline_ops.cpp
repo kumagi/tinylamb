@@ -2936,21 +2936,8 @@ bool HasMatchingEnforcedFk(const Table& child_table, slot_t child_fk_col,
   return false;
 }
 
-size_t EstimateParachuteIndexBytes(const ParachuteIndex& index) noexcept {
-  size_t bytes = sizeof(ParachuteIndex);
-  for (const ParachuteEntry& e : index.entries) {
-    bytes += sizeof(ParachuteEntry);
-    bytes += e.block_min.size() * sizeof(int64_t);
-    bytes += e.block_max.size() * sizeof(int64_t);
-    bytes += e.block_flags.size();
-    bytes += e.block_bloom64.size() * sizeof(uint64_t);
-    bytes += e.row_codes.size();
-  }
-  return bytes;
-}
-
 bool FilterMayPruneParachute(const ParachuteCompiledFilter& cf) noexcept {
-  if (cf.impossible || !cf.predicates.empty()) {
+  if (cf.impossible) {
     return true;
   }
   for (uint64_t word : cf.allow_codes) {
@@ -3063,37 +3050,28 @@ Status ParallelTableScanSource::PrepareParachute(Transaction& txn) {
           *table_, txn)) {
     return Status::kSuccess;
   }
-  const auto bytes_or = tlcs->ReadAuxSection(TlcsFile::kAuxTagParachute);
-  if (!bytes_or.HasValue()) {
-    if (bytes_or.GetStatus().GetCode() == StatusCode::kQueryCanceled) {
-      return bytes_or.GetStatus();
+  const auto idx_or = tlcs->GetOrDecodeParachute();
+  if (!idx_or.HasValue()) {
+    if (idx_or.GetStatus().GetCode() == StatusCode::kQueryCanceled) {
+      return idx_or.GetStatus();
     }
     return Status::kSuccess;
   }
-  if (!bytes_or.Value().has_value() || bytes_or.Value()->empty()) {
+  std::shared_ptr<const ParachuteIndex> index_ptr = idx_or.Value();
+  if (index_ptr == nullptr) {
     return Status::kSuccess;
   }
   const uint32_t block_count = tlcs->BlockCount();
   const uint64_t total_rows = tlcs->TotalRows();
-  auto idx_or =
-      DecodeParachuteIndex(*bytes_or.Value(), block_count, total_rows);
-  if (!idx_or.HasValue()) {
-    return Status::kSuccess;
-  }
-  ParachuteIndex decoded = idx_or.MoveValue();
   constexpr size_t kMaxOffsetCount =
       std::numeric_limits<size_t>::max() / sizeof(uint64_t);
   if (static_cast<size_t>(block_count) >= kMaxOffsetCount) {
     return Status::kSuccess;
   }
-  const size_t idx_bytes = EstimateParachuteIndexBytes(decoded);
   const size_t offset_bytes =
       (static_cast<size_t>(block_count) + 1) * sizeof(uint64_t);
-  if (idx_bytes > std::numeric_limits<size_t>::max() - offset_bytes) {
-    return Status::kSuccess;
-  }
   ProcessMemoryCharge charge(MemoryPoolKind::kColumnar);
-  if (!charge.TryAdd(idx_bytes + offset_bytes)) {
+  if (!charge.TryAdd(offset_bytes)) {
     return Status::kSuccess;
   }
   std::vector<uint64_t> offsets;
@@ -3148,8 +3126,8 @@ Status ParallelTableScanSource::PrepareParachute(Transaction& txn) {
       continue;
     }
     const ParachuteEntry* entry =
-        decoded.FindEntry(spec.child_fk_col, spec.parent_first_pid,
-                          spec.parent_pk_col, spec.parent_attr_col);
+        index_ptr->FindEntry(spec.child_fk_col, spec.parent_first_pid,
+                             spec.parent_pk_col, spec.parent_attr_col);
     if (entry == nullptr || entry->fk_is_unsigned != spec.fk_is_unsigned ||
         entry->is_unsigned != spec.attr_is_unsigned ||
         entry->parent_layout_generation == 0) {
@@ -3165,7 +3143,8 @@ Status ParallelTableScanSource::PrepareParachute(Transaction& txn) {
     if (!FilterMayPruneParachute(cf)) {
       continue;
     }
-    const auto entry_idx = static_cast<size_t>(entry - decoded.entries.data());
+    const auto entry_idx =
+        static_cast<size_t>(entry - index_ptr->entries.data());
     const Status act_st = RunAllocSafe(
         [&]() {
           active.push_back(ActiveParachuteFilter{
@@ -3182,15 +3161,6 @@ Status ParallelTableScanSource::PrepareParachute(Transaction& txn) {
     }
   }
   if (active.empty()) {
-    return Status::kSuccess;
-  }
-  std::shared_ptr<const ParachuteIndex> index_ptr;
-  const Status idx_st = RunAllocSafe(
-      [&]() {
-        index_ptr = std::make_shared<const ParachuteIndex>(std::move(decoded));
-      },
-      "parachute index shared_ptr alloc failed");
-  if (!idx_st.ok()) {
     return Status::kSuccess;
   }
   std::vector<std::pair<const ParachuteEntry*, const ParachuteCompiledFilter*>>
