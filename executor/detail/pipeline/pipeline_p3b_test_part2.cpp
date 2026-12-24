@@ -15388,7 +15388,7 @@ TEST(PipelineP3bTest,
   check_df(JoinKind::kSemi, false, true);
   check_df(JoinKind::kAnti, true, true);
   check_df(JoinKind::kAnti, false, false);
-  check_df(JoinKind::kNullAwareAnti, true, false);
+  // kNullAwareAnti with build_left=true is rejected by ValidateMarkSingleSpec.
   check_df(JoinKind::kNullAwareAnti, false, false);
   check_df(JoinKind::kRightOuter, false, true);
   check_df(JoinKind::kRightOuter, true, false);
@@ -21397,6 +21397,443 @@ TEST(PipelineP3bTest, L1aUnderestimatedInputRowsDoesNotClampStageDop) {
 
   ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
   EXPECT_EQ(sink->observed_dop, ParallelWorkerCount(4));
+}
+
+TEST(PipelineP3bTest,
+     LazyCrossJoinOpenParallelMultiTileSerialFallbackKeepsRightRows) {
+  class MultiTileRowSource final : public PipelineSource {
+   public:
+    explicit MultiTileRowSource(std::vector<std::vector<Row>> batches)
+        : batches_(std::move(batches)) {}
+    Status Open(PipelineContext* /*ctx*/) override {
+      idx_ = 0;
+      return Status::kSuccess;
+    }
+    StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& arena,
+                            TileView* out, size_t /*max_rows*/) override {
+      if (idx_ >= batches_.size()) return false;
+      const auto& rows = batches_[idx_++];
+      const Schema s("l", {Column("a", ValueType::kInt64)});
+      TileBuilder b;
+      b.Reset(arena, s, static_cast<uint32_t>(rows.size()), false, true);
+      for (const Row& r : rows) {
+        RETURN_IF_FAIL(b.AppendRow(r, RowPosition{}));
+      }
+      RETURN_IF_FAIL(b.Finish(out));
+      return true;
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return "MultiTileRowSource";
+    }
+
+   private:
+    std::vector<std::vector<Row>> batches_;
+    size_t idx_{0};
+  };
+
+  // Left yields [1, 16] rows across two tiles (total 17 > 16 broadcast cap,
+  // hitting EOF during OpenParallel); right yields 3 rows.
+  std::vector<Row> tile0 = {Row({Value(int64_t{0})})};
+  std::vector<Row> tile1;
+  for (int64_t i = 1; i <= 16; ++i) {
+    tile1.emplace_back(std::vector<Value>{Value(i)});
+  }
+  std::vector<Row> right_rows;
+  for (int64_t i = 100; i < 103; ++i) {
+    right_rows.emplace_back(std::vector<Value>{Value(i)});
+  }
+  const Schema ls("l", {Column("a", ValueType::kInt64)});
+  const Schema rs("r", {Column("b", ValueType::kInt64)});
+  auto ctx_j = std::make_shared<OocCrossJoinContext>();
+  ctx_j->kind = JoinKind::kInner;
+  ctx_j->left_width = 1;
+  ctx_j->right_width = 1;
+  ctx_j->left_schema = ls;
+  ctx_j->right_schema = rs;
+  ctx_j->combined_schema = ls + rs;
+  ctx_j->output_schema = ls + rs;
+  auto src = std::make_shared<OocLazyCrossJoinSource>(
+      ctx_j,
+      OocSetOpInputStream{.source = std::make_shared<MultiTileRowSource>(
+                              std::vector<std::vector<Row>>{tile0, tile1}),
+                          .operators = {},
+                          .schema = ls},
+      OocSetOpInputStream{
+          .source = std::make_shared<RowVectorSource>(right_rows),
+          .operators = {},
+          .schema = rs});
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  ASSERT_EQ(src->OpenParallel(&ctx, 2), Status::kSuccess);
+
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  size_t total = 0;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, got, src->NextTile(&ctx, arena, &tile, 1024));
+    if (!got) break;
+    total += tile.Size();
+  }
+
+  EXPECT_EQ(total, 51U);
+}
+
+TEST(PipelineP3bTest,
+     IEJoinOpenPropagatesNonPredicateErrorAndRejectsNonInnerResidual) {
+  class FixedStatusExpr final : public ExpressionBase {
+   public:
+    explicit FixedStatusExpr(Status st) : st_(st) {}
+    [[nodiscard]] TypeTag NodeKind() const override {
+      return TypeTag::kInvalid;
+    }
+    [[nodiscard]] Value Evaluate(const Row& /*row*/,
+                                 const Schema& /*schema*/) const override {
+      return {};
+    }
+    [[nodiscard]] StatusOr<Value> TryEvaluate(
+        const Row& /*row*/, const Schema& /*schema*/) const override {
+      return st_;
+    }
+    [[nodiscard]] std::string ToString() const override { return "ERR()"; }
+    void Dump(std::ostream& /*output*/) const override {}
+
+   private:
+    Status st_;
+  };
+
+  const Schema ls(
+      "l", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema rs(
+      "r", {Column("c", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  const Schema combined = ls + rs;
+  const std::vector<Row> one_row = {
+      Row({Value(int64_t{1}), Value(int64_t{2})})};
+
+  // Subcase 1: non-predicate EvalKey2 error propagates even with empty left.
+  {
+    auto src = std::make_shared<OocIEJoinSource>(
+        OocSetOpInputStream{
+            .source = std::make_shared<RowVectorSource>(std::vector<Row>{}),
+            .operators = {},
+            .schema = ls},
+        OocSetOpInputStream{
+            .source = std::make_shared<RowVectorSource>(one_row),
+            .operators = {},
+            .schema = rs},
+        0, 0, BinaryOperation::kLessThan,
+        std::make_shared<ColumnValue>(ColumnName("l", "b")),
+        std::make_shared<FixedStatusExpr>(Status::kQueryCanceled),
+        BinaryOperation::kGreaterThan, Expression{}, ls, rs, combined,
+        JoinKind::kInner, 2, 2, combined, /*has_extra_residual=*/false);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+
+    EXPECT_EQ(src->Open(&ctx), Status::kQueryCanceled);
+  }
+
+  // Subcase 2: non-INNER IEJoin with extra residual fails closed.
+  {
+    auto src = std::make_shared<OocIEJoinSource>(
+        OocSetOpInputStream{
+            .source = std::make_shared<RowVectorSource>(one_row),
+            .operators = {},
+            .schema = ls},
+        OocSetOpInputStream{
+            .source = std::make_shared<RowVectorSource>(one_row),
+            .operators = {},
+            .schema = rs},
+        0, 0, BinaryOperation::kLessThan,
+        std::make_shared<ColumnValue>(ColumnName("l", "b")),
+        std::make_shared<ColumnValue>(ColumnName("r", "d")),
+        BinaryOperation::kGreaterThan, Expression{}, ls, rs, combined,
+        JoinKind::kLeftOuter, 2, 2, combined, /*has_extra_residual=*/true);
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+
+    EXPECT_EQ(src->Open(&ctx).GetCode(), StatusCode::kNotImplemented);
+  }
+}
+
+TEST(PipelineP3bTest, IncrementalSortRetryAfterFirstRowErrorDoesNotSkipRow) {
+  class FailOnceExpr final : public ExpressionBase {
+   public:
+    FailOnceExpr(std::atomic<bool>* should_fail, ColumnName col)
+        : should_fail_(should_fail), col_(std::move(col)) {}
+    [[nodiscard]] TypeTag NodeKind() const override {
+      return TypeTag::kInvalid;
+    }
+    [[nodiscard]] Value Evaluate(const Row& row,
+                                 const Schema& schema) const override {
+      const int off = schema.Offset(col_);
+      return off >= 0 ? row[static_cast<size_t>(off)] : Value();
+    }
+    [[nodiscard]] StatusOr<Value> TryEvaluate(
+        const Row& row, const Schema& schema) const override {
+      if (should_fail_->exchange(false)) {
+        return Status::kMemoryLimitExceeded;
+      }
+      return Evaluate(row, schema);
+    }
+    [[nodiscard]] tinylamb::Type ResultType(
+        const Schema& /*schema*/) const override {
+      return {TypeTag::kBigInt};
+    }
+    [[nodiscard]] std::string ToString() const override {
+      return "FAIL_ONCE()";
+    }
+    void Dump(std::ostream& /*output*/) const override {}
+
+   private:
+    std::atomic<bool>* should_fail_;
+    ColumnName col_;
+  };
+
+  const Schema schema(
+      "t", {Column("p", ValueType::kInt64), Column("s", ValueType::kInt64)});
+  const std::vector<Row> rows = {
+      Row({Value(int64_t{1}), Value(int64_t{20})}),
+      Row({Value(int64_t{1}), Value(int64_t{10})}),
+      Row({Value(int64_t{2}), Value(int64_t{30})}),
+  };
+  std::atomic<bool> fail_once{true};
+  std::vector<OocSortSink::KeySpec> prefix = {
+      OocSortSink::KeySpec{.expression = {}, .column_slot = 0}};
+  std::vector<OocSortSink::KeySpec> suffix = {OocSortSink::KeySpec{
+      .expression =
+          std::make_shared<FailOnceExpr>(&fail_once, ColumnName("t", "s")),
+      .ascending = true}};
+  auto src = std::make_shared<IncrementalSortSource>(
+      std::make_shared<RowVectorSource>(rows),
+      std::vector<std::shared_ptr<PipelineOperator>>{}, schema, prefix, suffix);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  ASSERT_EQ(src->Open(&ctx), Status::kSuccess);
+
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  const StatusOr<bool> first = src->NextTile(&ctx, arena, &tile, 1024);
+  ASSERT_FALSE(first.HasValue());
+  EXPECT_EQ(first.GetStatus(), Status::kMemoryLimitExceeded);
+
+  std::vector<std::pair<int64_t, int64_t>> out;
+  while (true) {
+    arena.Reset();
+    ASSIGN_OR_ASSERT_FAIL(bool, got, src->NextTile(&ctx, arena, &tile, 1024));
+    if (!got) break;
+    for (uint32_t i = 0; i < tile.Size(); ++i) {
+      const Row r = tile.RowAt(i);
+      out.emplace_back(r[0].AsInt64(), r[1].AsInt64());
+    }
+  }
+
+  ASSERT_EQ(out.size(), 3U);
+  EXPECT_EQ(out[0], (std::pair<int64_t, int64_t>{1, 10}));
+  EXPECT_EQ(out[1], (std::pair<int64_t, int64_t>{1, 20}));
+  EXPECT_EQ(out[2], (std::pair<int64_t, int64_t>{2, 30}));
+}
+
+TEST(PipelineP3bTest, ValidateMarkSingleSpecRejectsInvalidNullAwareAnti) {
+  const Schema s2(
+      "s", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  auto make_bad_spec = [&]() {
+    OocHashJoinSpec spec;
+    spec.kind = JoinKind::kNullAwareAnti;
+    spec.left_schema = s2;
+    spec.right_schema = s2;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    return spec;
+  };
+  auto check_invalid = [&](OocHashJoinSpec spec) {
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    OocHashBuildSink sink(jctx, "BadNaa");
+    PipelineContext ctx(nullptr, QueryMemoryGrant{});
+    EXPECT_EQ(sink.Init(&ctx, 1).GetCode(), StatusCode::kInvalidArgument);
+  };
+
+  {
+    auto spec = make_bad_spec();
+    spec.left_cols = {0, 1};
+    spec.right_cols = {0, 1};
+    check_invalid(std::move(spec));
+  }
+  {
+    auto spec = make_bad_spec();
+    spec.key_null_safe = {true};
+    check_invalid(std::move(spec));
+  }
+  {
+    auto spec = make_bad_spec();
+    spec.residual_predicate = ConstantValueExp(Value(int64_t{1}));
+    check_invalid(std::move(spec));
+  }
+  {
+    auto spec = make_bad_spec();
+    spec.build_left = true;
+    check_invalid(std::move(spec));
+  }
+}
+
+TEST(PipelineP3bTest, GraceChunkedSkewSemiMarkSingleUnderTightSpill) {
+  const TestKnobsGuard knobs(8ULL << 10, /*force_spill=*/true);
+  const Schema ls(
+      "l", {Column("k", ValueType::kInt64), Column("p", ValueType::kInt64)});
+  const Schema rs(
+      "r", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  std::vector<Row> left_rows;
+  for (int64_t i = 0; i < 16; ++i) {
+    left_rows.emplace_back(std::vector<Value>{Value(int64_t{1}), Value(i)});
+  }
+  std::vector<Row> right_rows;
+  for (int64_t i = 0; i < 64; ++i) {
+    right_rows.emplace_back(std::vector<Value>{Value(int64_t{1}), Value(i)});
+  }
+  auto run_join = [&](JoinKind kind) {
+    OocHashJoinSpec spec;
+    spec.kind = kind;
+    spec.left_schema = ls;
+    spec.right_schema = rs;
+    spec.left_cols = {0};
+    spec.right_cols = {0};
+    auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+    PipelineGraph g;
+    g.requested_dop = 1;
+    g.stages.push_back(
+        PipelineStage{.id = 0,
+                      .name = "Build",
+                      .source = std::make_shared<RowVectorSource>(right_rows),
+                      .operators = {},
+                      .sink = std::make_shared<OocHashBuildSink>(jctx, "Build"),
+                      .output_binding = nullptr});
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "Probe",
+        .source = std::make_shared<OocAdaptiveHashProbeSource>(
+            jctx, std::make_shared<RowVectorSource>(left_rows),
+            std::vector<std::shared_ptr<PipelineOperator>>{}, "Probe"),
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr});
+    PipelineExecutor exec(nullptr, std::move(g));
+    auto rows = DrainExecutor(&exec);
+    return std::pair{exec.GetStatus(), std::move(rows)};
+  };
+
+  auto [semi_st, semi_rows] = run_join(JoinKind::kSemi);
+  ASSERT_EQ(semi_st, Status::kSuccess);
+  EXPECT_EQ(semi_rows.size(), 16U);
+
+  auto [mark_st, mark_rows] = run_join(JoinKind::kMark);
+  ASSERT_EQ(mark_st, Status::kSuccess);
+  ASSERT_EQ(mark_rows.size(), 16U);
+  for (const Row& r : mark_rows) {
+    EXPECT_EQ(r[2].AsInt64(), 1);
+  }
+
+  auto [single_st, single_rows] = run_join(JoinKind::kSingle);
+  EXPECT_EQ(single_st.GetCode(), StatusCode::kInvalidArgument);
+  (void)single_rows;
+}
+
+TEST(PipelineP3bTest, SemiProbeIntakeRespectsTightGrant) {
+  const Schema s("s", {Column("k", ValueType::kVarChar)});
+  std::vector<Row> rows;
+  for (int i = 0; i < 64; ++i) {
+    rows.emplace_back(
+        std::vector<Value>{Value(std::string(64, 'a') + std::to_string(i))});
+  }
+  OocHashJoinSpec spec;
+  spec.kind = JoinKind::kInner;
+  spec.left_schema = s;
+  spec.right_schema = s;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.semi_reduction = true;
+  auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{4096}, size_t{1024}));
+  PipelineContext ctx(nullptr, std::move(grant));
+  OocSemiProbeIntakeSink sink(jctx, "SemiIntake");
+  ASSERT_EQ(sink.Init(&ctx, 1), Status::kSuccess);
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  TileBuilder b;
+  b.Reset(arena, s, static_cast<uint32_t>(rows.size()), false, true);
+  for (const Row& r : rows) {
+    ASSERT_EQ(b.AppendRow(r, RowPosition{}), Status::kSuccess);
+  }
+  ASSERT_EQ(b.Finish(&tile), Status::kSuccess);
+  ASSERT_EQ(sink.ConsumeTile(&ctx, 0, tile), Status::kSuccess);
+  ASSERT_TRUE(sink.Finalize(&ctx).HasValue());
+  EXPECT_TRUE(jctx->semi_intake_completed);
+  EXPECT_EQ(jctx->semi_reduction_description, "fallback=domain_cap");
+  EXPECT_EQ(jctx->semi_probe_domain, nullptr);
+
+  // Also hit the Finalize Reserve(domain_keys_) branch: 70 distinct <=8B
+  // keys consume 70 * (10 + 48) = 4060B <= 4096B during ConsumeTile, then
+  // Finalize requires 70B more (4130B > 4096B) and must reset domain_.
+  OocHashJoinSpec fspec;
+  fspec.kind = JoinKind::kInner;
+  fspec.left_schema = s;
+  fspec.right_schema = s;
+  fspec.left_cols = {0};
+  fspec.right_cols = {0};
+  fspec.semi_reduction = true;
+  auto fjctx = std::make_shared<OocHashJoinContext>(std::move(fspec));
+  fjctx->semi_probe_rescan = true;
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, fgrant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{4096}, size_t{1024}));
+  PipelineContext fctx(nullptr, std::move(fgrant));
+  OocSemiProbeIntakeSink fsink(fjctx, "SemiIntakeFinalize");
+  ASSERT_EQ(fsink.Init(&fctx, 1), Status::kSuccess);
+  TileBuilder fb;
+  TileView ftile;
+  fb.Reset(arena, s, 70, false, true);
+  for (int i = 0; i < 70; ++i) {
+    ASSERT_EQ(
+        fb.AppendRow(Row({Value("k" + std::to_string(i))}), RowPosition{}),
+        Status::kSuccess);
+  }
+  ASSERT_EQ(fb.Finish(&ftile), Status::kSuccess);
+  ASSERT_EQ(fsink.ConsumeTile(&fctx, 0, ftile), Status::kSuccess);
+  ASSERT_TRUE(fsink.Finalize(&fctx).HasValue());
+  EXPECT_TRUE(fjctx->semi_intake_completed);
+  EXPECT_EQ(fjctx->semi_reduction_description, "fallback=domain_cap");
+  EXPECT_EQ(fjctx->semi_probe_domain, nullptr);
+  EXPECT_EQ(fjctx->semi_reduction_probe_keys, 0U);
+}
+
+TEST(PipelineP3bTest, TupleJoinIndexBuildHonorsCancellation) {
+  const Schema schema("t", {Column("k", ValueType::kVarChar)});
+  OocHashJoinSpec spec;
+  spec.left_schema = schema;
+  spec.right_schema = schema;
+  spec.left_cols = {0};
+  spec.right_cols = {0};
+  spec.kind = JoinKind::kInner;
+  auto jctx = std::make_shared<OocHashJoinContext>(std::move(spec));
+  jctx->planned_budget_bytes = size_t{16} << 20;
+  OocHashBuildSink build_sink(jctx, "CancelTupleBuild");
+  PipelineContext pctx(nullptr, QueryMemoryGrant{}, 2, {});
+  ASSERT_EQ(build_sink.Init(&pctx, 1), Status::kSuccess);
+  TileArena arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  TileView tile;
+  TileBuilder b;
+  b.Reset(arena, schema, 32, false, true);
+  for (int i = 0; i < 32; ++i) {
+    ASSERT_EQ(b.AppendRow(Row({Value("k" + std::to_string(i))}), RowPosition{}),
+              Status::kSuccess);
+  }
+  ASSERT_EQ(b.Finish(&tile), Status::kSuccess);
+  ASSERT_EQ(build_sink.ConsumeTile(&pctx, 0, tile), Status::kSuccess);
+
+  Status finalize_status;
+  {
+    Transaction::ScopedThreadStatementDeadline expired_deadline(1);
+    finalize_status = build_sink.Finalize(&pctx).GetStatus();
+  }
+
+  EXPECT_EQ(finalize_status.GetCode(), StatusCode::kQueryCanceled);
+  EXPECT_FALSE(jctx->tuple_index_ready);
 }
 
 }  // namespace
