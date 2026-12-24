@@ -9693,11 +9693,15 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
         cached_distinct_ub = LookupCachedLpDistinctBound(
             a.ctx.ce_cache, a.m.Get(a.g).rel_bits, &has_distinct_ub);
       }
+      const double fj_budget = ToD(c::EffectiveOperatorMemoryBudgetBytes(
+          a.ctx, c::DefaultPlannerOperatorMemoryBudgetBytes(
+                     a.ctx.concurrent_blocking_ops)));
       auto built = TryBuildFreeJoinPlan(
           a.ch[0].plan, a.ch[1].plan, a.le.predicate.value_or(nullptr),
           est_rows, full_lp_ub, bin_inter_ub, hj_dfac, has_distinct_ub,
           cached_distinct_ub,
-          (use_lp_cache && !has_distinct_ub) ? &computed_distinct_ub : nullptr);
+          (use_lp_cache && !has_distinct_ub) ? &computed_distinct_ub : nullptr,
+          fj_budget);
       if (use_lp_cache && !has_distinct_ub &&
           computed_distinct_ub.has_value()) {
         StoreCachedLpDistinctBound(a.ctx.ce_cache, a.m.Get(a.g).rel_bits,
@@ -9711,6 +9715,18 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       Alts out = One(std::move(built->plan), built->free_join_cost,
                      built->estimated_rows);
       out[0].child_cost_override = built->sum_atom_cost;
+      // FreeJoin materializes all input atoms and constructs its hash tries
+      // before emitting the first output row (blocking build phase).
+      const double total = built->sum_atom_cost + built->free_join_cost;
+      out[0].startup_cost = total;
+      out[0].has_startup_cost = true;
+      out[0].cost_breakdown = cost_model::PlanCost{
+          .startup = built->free_join_cost,
+          .total = built->free_join_cost,
+          .cpu = built->cpu_cost,
+          .mem_bw = built->mem_bw_cost,
+          .spill_io = built->spill_io_cost,
+      };
       return out;
     });
     addj_ops(

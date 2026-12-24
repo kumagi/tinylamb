@@ -111,6 +111,9 @@ struct FreeJoinBuildResult {
   double free_join_cost{0.0};
   double binary_inter_cost{0.0};
   double sum_atom_cost{0.0};
+  double cpu_cost{0.0};
+  double mem_bw_cost{0.0};
+  double spill_io_cost{0.0};
 };
 
 // Attempts to build a cost-selected `FreeJoinPlan` from a binary equi-inner
@@ -126,7 +129,8 @@ struct FreeJoinBuildResult {
     std::optional<double> external_binary_inter_ub = std::nullopt,
     double binary_dop_factor = 1.0, bool has_cached_distinct_trie_ub = false,
     std::optional<double> cached_distinct_trie_ub = std::nullopt,
-    std::optional<double>* computed_distinct_trie_ub = nullptr);
+    std::optional<double>* computed_distinct_trie_ub = nullptr,
+    double operator_memory_budget_bytes = 0.0);
 
 }  // namespace tinylamb
 

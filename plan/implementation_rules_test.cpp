@@ -5446,11 +5446,13 @@ TEST_F(ImplementationRulesTest,
         MakeEq("dup3", "dst", "dup1", "src"));
     EXPECT_FALSE(
         TryBuildFreeJoinPlan(dup12, dup3, dup_pred, 330.0).has_value());
-    // Higher binary DOP penalizes single-threaded FreeJoin relative to
-    // HashJoin.
-    EXPECT_FALSE(TryBuildFreeJoinPlan(e12, e3, tri_root_pred, 330.0, 19724.0,
-                                      std::nullopt, /*binary_dop_factor=*/0.1)
-                     .has_value());
+    // Parallel OocFreeJoinSource scales alongside binary HashJoin when resident
+    // tries fit the memory grant.
+    const auto tri_par =
+        TryBuildFreeJoinPlan(e12, e3, tri_root_pred, 330.0, 19724.0,
+                             std::nullopt, /*binary_dop_factor=*/0.1);
+    ASSERT_TRUE(tri_par.has_value());
+    EXPECT_LT(tri_par->free_join_cost, tri->free_join_cost);
   }
 }
 
@@ -6153,6 +6155,157 @@ TEST_F(ImplementationRulesTest,
     EXPECT_FALSE(p->PrefersDynamicFilter() && p->DynamicFilterBuildsLeft());
   }
   ASSERT_SUCCESS(ctx.Abort());
+}
+
+TEST_F(ImplementationRulesTest,
+       FreeJoinStartupCostParallelDopSpillAndPropagatedStats) {
+  struct StatsStubPlan final : public PlanBase {
+    Schema sc;
+    TableStatistics ts;
+    StatsStubPlan(Schema s, TableStatistics t)
+        : sc(std::move(s)), ts(std::move(t)) {}
+    PlanKind NodeKind() const noexcept override { return PlanKind::kValues; }
+    const Table* ScanSource() const override { return nullptr; }
+    const Schema& GetSchema() const override { return sc; }
+    const TableStatistics& GetStats() const override { return ts; }
+    size_t AccessRowCount() const override { return ts.Rows(); }
+    size_t EmitRowCount() const override { return ts.Rows(); }
+    void Dump(std::ostream& o, int) const override { o << sc.Name(); }
+    std::string ToString() const override { return std::string(sc.Name()); }
+  };
+
+  auto make_edge = [](const char* alias, size_t rows, size_t nulls, size_t ndv,
+                      size_t linf, int64_t lo, int64_t hi, bool with_fd) {
+    Schema sc(alias, {Column("src", ValueType::kInt64),
+                      Column("dst", ValueType::kInt64),
+                      Column("w", ValueType::kInt64)});
+    TableStatistics ts(sc);
+    const size_t nn = rows - nulls;
+    std::vector<ValueFrequency> lo_vf{{.value = Value(lo), .count = 1}};
+    std::vector<ValueFrequency> hi_vf{{.value = Value(hi), .count = 1}};
+    std::vector<ColumnStats> cols;
+    cols.push_back(ColumnStats::FromRawParts(
+        ValueType::kInt64, nn, nulls, ndv, {}, lo_vf, hi_vf, {}, 0.0, 0.0,
+        static_cast<double>(linf), 8.0, 0, /*norms_exact_upper=*/true,
+        /*is_measured=*/true));
+    cols.push_back(ColumnStats::FromRawParts(
+        ValueType::kInt64, nn, nulls, ndv, {}, lo_vf, hi_vf, {}, 0.0, 0.0,
+        static_cast<double>(linf), 8.0, 0, /*norms_exact_upper=*/true,
+        /*is_measured=*/true));
+    cols.push_back(ColumnStats::FromRawParts(
+        ValueType::kInt64, rows, 0, 50, {}, {}, {}, {}, 0.0, 0.0, 0.0, 16.0, 0,
+        /*norms_exact_upper=*/false, /*is_measured=*/true));
+    std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>> fds;
+    if (with_fd) {
+      fds = std::make_shared<std::vector<stats::FunctionalDependencyStat>>(
+          std::vector<stats::FunctionalDependencyStat>{
+              {.determinant_cols = {0},
+               .dependent_col = 2,
+               .degree = 1.0,
+               .support_rows = static_cast<uint32_t>(rows),
+               .exact_full_scan = true}});
+    }
+    ts.Assign(rows, std::move(cols), /*layout_generation=*/1,
+              /*is_measured=*/true, /*row_sample=*/nullptr, std::move(fds));
+    auto p = std::make_shared<StatsStubPlan>(sc, std::move(ts));
+    PlanExplainInfo ei;
+    ei.cumulative_cost = 100.0;
+    p->SetExplainInfo(std::move(ei));
+    return Plan(std::move(p));
+  };
+
+  const Plan e1 = make_edge("e1", 730, 30, 300, 210, 0, 500, /*with_fd=*/true);
+  const Plan e2 = make_edge("e2", 730, 20, 120, 210, 50, 400, false);
+  const Plan e3 = make_edge("e3", 730, 10, 200, 210, 10, 300, false);
+  const auto e12 = std::make_shared<ProductPlan>(
+      e1, std::vector<ColumnName>{ColumnName("e1", "dst")}, e2,
+      std::vector<ColumnName>{ColumnName("e2", "src")}, HashJoinMode::kInMemory,
+      JoinKind::kInner);
+  e12->ApplyJoinCardinality(1713, std::nullopt, std::nullopt, false, false);
+  const Expression tri_root_pred = BinaryExpressionExp(
+      MakeEq("e2", "dst", "e3", "src"), BinaryOperation::kAnd,
+      MakeEq("e3", "dst", "e1", "src"));
+
+  // 1. Parallel DOP parity: scaling binary HashJoin by DOP=8 must NOT
+  //    artificially reject FreeJoin due to a stale dop=1 handicap.
+  const double dop8_dfac = 1.0 / cost_model::ParallelSpeedup(8, 0.88);
+  const auto tri_dop1 = TryBuildFreeJoinPlan(
+      e12, e3, tri_root_pred, 330.0, /*external_full_lp_ub=*/19724.0,
+      std::nullopt, /*binary_dop_factor=*/1.0, false, std::nullopt, nullptr,
+      /*operator_memory_budget_bytes=*/static_cast<double>(size_t{64} << 20));
+  const auto tri_dop8 = TryBuildFreeJoinPlan(
+      e12, e3, tri_root_pred, 330.0, /*external_full_lp_ub=*/19724.0,
+      std::nullopt, /*binary_dop_factor=*/dop8_dfac, false, std::nullopt,
+      nullptr,
+      /*operator_memory_budget_bytes=*/static_cast<double>(size_t{64} << 20));
+  ASSERT_TRUE(tri_dop1.has_value());
+  ASSERT_TRUE(tri_dop8.has_value());
+  EXPECT_LT(tri_dop8->free_join_cost, tri_dop1->free_join_cost);
+  EXPECT_DOUBLE_EQ(tri_dop8->spill_io_cost, 0.0);
+
+  // 2. Grant overflow fallback: a tiny budget forces spill fallback penalty so
+  //    FreeJoin rejects instead of claiming cheap resident tries.
+  const auto tri_tiny_budget = TryBuildFreeJoinPlan(
+      e12, e3, tri_root_pred, 330.0, /*external_full_lp_ub=*/19724.0,
+      std::nullopt, /*binary_dop_factor=*/dop8_dfac, false, std::nullopt,
+      nullptr, /*operator_memory_budget_bytes=*/1024.0);
+  EXPECT_FALSE(tri_tiny_budget.has_value());
+
+  // 3. Propagated output column stats (not unmeasured MakeSchemaStats).
+  const TableStatistics& fjs = tri_dop8->plan->GetStats();
+  EXPECT_TRUE(fjs.IsMeasured());
+  EXPECT_EQ(fjs.Rows(), 330U);
+  ASSERT_EQ(fjs.Columns(), 9U);
+  // Join keys: NULLs cleared, NDV tightened to min participating NDV, and
+  // [min, max] bounds intersected across participating atoms.
+  EXPECT_EQ(fjs.Column(1).NullCount(), 0U);
+  EXPECT_EQ(fjs.Column(1).NonNullCount(), 330U);
+  EXPECT_LE(fjs.Column(1).Distinct(), 120U);
+  ASSERT_FALSE(fjs.Column(1).LowestValues().empty());
+  ASSERT_FALSE(fjs.Column(1).HighestValues().empty());
+  EXPECT_EQ(fjs.Column(1).LowestValues().front().value, Value(int64_t{50}));
+  EXPECT_EQ(fjs.Column(1).HighestValues().back().value, Value(int64_t{400}));
+  // Non-key column preserves measured AvgWidthBytes.
+  EXPECT_TRUE(fjs.Column(2).IsMeasured());
+  EXPECT_DOUBLE_EQ(fjs.Column(2).AvgWidthBytes(), 16.0);
+  // Intra-atom functional dependency (e1.src -> e1.w) remaps into output.
+  ASSERT_NE(fjs.FunctionalDeps(), nullptr);
+  ASSERT_EQ(fjs.FunctionalDeps()->size(), 1U);
+  EXPECT_EQ((*fjs.FunctionalDeps())[0].determinant_cols,
+            (std::vector<size_t>{0}));
+  EXPECT_EQ((*fjs.FunctionalDeps())[0].dependent_col, 2U);
+
+  // 4. Blocking startup_cost and cost_breakdown on the `free_join` rule.
+  Memo memo;
+  const GroupId root = memo.Build({"e1", "e2", "e3"});
+  const GroupId g12 = memo.EnsureGroup({"e1", "e2"});
+  const GroupId g3 = memo.EnsureGroup({"e3"});
+  LogicalExpression le;
+  le.operation = LogicalOperator::kJoin;
+  le.join_type = 0;
+  le.children = {g12, g3};
+  le.predicate = tri_root_pred;
+  RuleContext rctx;
+  rctx.effective_dop = 4;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+  const std::vector<BestPlan> ch{
+      BestPlan{
+          .plan = e12, .cost = 250.0, .estimated_rows = 1713.0, .group = g12},
+      BestPlan{
+          .plan = e3, .cost = 100.0, .estimated_rows = 730.0, .group = g3}};
+  const auto alts = FindRule("free_join")
+                        .Apply(memo, root, le, ch, PhysicalProperties{}, rctx);
+  ASSERT_EQ(alts.size(), 1U);
+  EXPECT_TRUE(alts[0].has_startup_cost);
+  ASSERT_TRUE(alts[0].child_cost_override.has_value());
+  const double expected_total =
+      *alts[0].child_cost_override + alts[0].local_cost;
+  EXPECT_DOUBLE_EQ(alts[0].startup_cost, expected_total);
+  EXPECT_GT(alts[0].cost_breakdown.cpu, 0.0);
+  EXPECT_DOUBLE_EQ(alts[0].cost_breakdown.total, alts[0].local_cost);
+  const cost_model::PlanCost fj_pc{.startup = alts[0].startup_cost,
+                                   .total = expected_total};
+  EXPECT_DOUBLE_EQ(fj_pc.ScoreForLimit(0.01), expected_total);
 }
 
 }  // namespace

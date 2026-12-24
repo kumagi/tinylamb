@@ -11,6 +11,7 @@
 #include <ostream>
 #include <queue>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -517,6 +518,257 @@ double EstimateSkewedBinaryUpperBound(
   return max_pair_ub;
 }
 
+bool IsNaNValue(const Value& v) noexcept {
+  return v.type == ValueType::kDouble && std::isnan(v.value.double_value);
+}
+
+std::optional<Value> ExtractFreeJoinBoundary(
+    const std::vector<ValueFrequency>& vals, Collation coll, bool want_max) {
+  std::optional<Value> best;
+  for (const ValueFrequency& vf : vals) {
+    if (vf.truncated || vf.value.IsNull() || IsNaNValue(vf.value)) {
+      return std::nullopt;
+    }
+    if (!best.has_value()) {
+      best = vf.value;
+      continue;
+    }
+    const int cmp = CompareUnderCollation(vf.value, *best, coll);
+    if (want_max ? (cmp > 0) : (cmp < 0)) {
+      best = vf.value;
+    }
+  }
+  return best;
+}
+
+// Propagates real output column statistics for a multi-way NULL-rejecting
+// equi-inner FreeJoin (comparable to plan_detail::JoinedStats): scales each
+// atom's column distributions to `est_rows`, clears layout proofs, clears NULLs
+// and intersects NDV/[min,max] domains across every join variable's equivalence
+// class, and remaps intra-atom functional dependencies into the output schema.
+TableStatistics BuildFreeJoinStats(
+    const std::vector<Plan>& atom_plans,
+    const std::vector<std::vector<std::pair<size_t, size_t>>>& var_members,
+    const std::vector<FreeJoinOutputRef>& output_map, const Schema& out_schema,
+    size_t est_rows) {
+  const size_t m = atom_plans.size();
+  std::vector<std::vector<ColumnStats>> atom_cols(m);
+  for (size_t a = 0; a < m; ++a) {
+    const Schema& asc = atom_plans[a]->GetSchema();
+    const TableStatistics& ast = atom_plans[a]->GetStats();
+    const TableStatistics scaled =
+        ast.ScaleCardinality(est_rows, /*is_subset=*/false);
+    atom_cols[a].reserve(asc.ColumnCount());
+    for (size_t c = 0; c < asc.ColumnCount(); ++c) {
+      ColumnStats cs = c < scaled.Columns()
+                           ? scaled.Column(c)
+                           : ColumnStats(asc.GetColumn(c).Type());
+      cs.ClearLayoutProofs();
+      atom_cols[a].push_back(std::move(cs));
+    }
+  }
+
+  for (const auto& members : var_members) {
+    if (members.size() < 2) {
+      continue;
+    }
+    bool any_measured = false;
+    size_t ndv_cap = std::numeric_limits<size_t>::max();
+    bool same_domain = true;
+    std::optional<ValueType> domain_type;
+    uint8_t domain_coll = 0;
+    bool domain_unsigned = false;
+    std::optional<Value> lo_bound;
+    std::optional<Value> hi_bound;
+
+    for (const auto& [a, c] : members) {
+      const TableStatistics& ast = atom_plans[a]->GetStats();
+      if (c >= ast.Columns() || !ast.Column(c).IsMeasured()) {
+        same_domain = false;
+        continue;
+      }
+      const ColumnStats& orig = ast.Column(c);
+      any_measured = true;
+      ndv_cap = std::min(ndv_cap, orig.Distinct());
+      const ValueType t = orig.Type();
+      const bool is_u = atom_plans[a]->GetSchema().GetColumn(c).IsUnsigned();
+      if (t == ValueType::kNull || t == ValueType::kArray ||
+          t == ValueType::kStruct) {
+        same_domain = false;
+        continue;
+      }
+      if (!domain_type.has_value()) {
+        domain_type = t;
+        domain_coll = orig.CollationId();
+        domain_unsigned = is_u;
+      } else if (*domain_type != t || domain_coll != orig.CollationId() ||
+                 (t == ValueType::kInt64 && domain_unsigned != is_u)) {
+        same_domain = false;
+      }
+      if (same_domain) {
+        const Collation coll = CollationOf(domain_coll);
+        const auto cmin = ExtractFreeJoinBoundary(orig.LowestValues(), coll,
+                                                  /*want_max=*/false);
+        const auto cmax = ExtractFreeJoinBoundary(orig.HighestValues(), coll,
+                                                  /*want_max=*/true);
+        if (cmin.has_value()) {
+          if (!lo_bound.has_value() ||
+              CompareUnderCollation(*cmin, *lo_bound, coll) > 0) {
+            lo_bound = cmin;
+          }
+        }
+        if (cmax.has_value()) {
+          if (!hi_bound.has_value() ||
+              CompareUnderCollation(*cmax, *hi_bound, coll) < 0) {
+            hi_bound = cmax;
+          }
+        }
+      }
+    }
+
+    const bool bounds_valid =
+        same_domain && domain_type.has_value() &&
+        (!lo_bound.has_value() || !hi_bound.has_value() ||
+         CompareUnderCollation(*lo_bound, *hi_bound,
+                               CollationOf(domain_coll)) <= 0);
+
+    for (const auto& [a, c] : members) {
+      if (c >= atom_cols[a].size()) {
+        continue;
+      }
+      ColumnStats& dst = atom_cols[a][c];
+      if (!dst.IsMeasured()) {
+        continue;
+      }
+      // FreeJoin is always NULL-rejecting (null_safe == false).
+      const size_t nn = est_rows;
+      size_t ndv = dst.Distinct();
+      if (any_measured) {
+        ndv = std::min(ndv, ndv_cap);
+        if (nn > 0 && ndv == 0 && ndv_cap > 0) {
+          ndv = 1;
+        }
+      }
+      dst.SetCounts(nn, /*null_count=*/0, nn == 0 ? 0 : std::min(ndv, nn));
+      dst.SetHll(nullptr);
+      if (same_domain && (lo_bound.has_value() || hi_bound.has_value())) {
+        dst.ClipToRange(lo_bound, true, hi_bound, true);
+        if (bounds_valid && dst.NonNullCount() > 0 &&
+            (dst.LowestValues().empty() || dst.HighestValues().empty()) &&
+            dst.Histogram().empty() && dst.MostCommonValues().empty()) {
+          std::vector<ValueFrequency> lo_vec = dst.LowestValues();
+          std::vector<ValueFrequency> hi_vec = dst.HighestValues();
+          if (dst.DistScale() != 1.0) {
+            for (ValueFrequency& vf : lo_vec) {
+              vf.count = 0;
+            }
+            for (ValueFrequency& vf : hi_vec) {
+              vf.count = 0;
+            }
+          }
+          if (lo_vec.empty() && lo_bound.has_value()) {
+            lo_vec.push_back(ValueFrequency{.value = *lo_bound, .count = 0});
+          }
+          if (hi_vec.empty() && hi_bound.has_value()) {
+            hi_vec.push_back(ValueFrequency{.value = *hi_bound, .count = 0});
+          }
+          const double l1 = dst.DegreeL1Norm();
+          const double l2 = dst.DegreeL2Norm();
+          const double l4 = dst.DegreeL4Norm();
+          const double linf = dst.DegreeLinfNorm();
+          const double l2_est = dst.DegreeL2Est();
+          const bool exact_u = dst.NormsExactUpper();
+          const bool linf_u = dst.LinfExactUpper();
+          auto vstats = dst.VectorStats();
+          dst = ColumnStats::FromRawParts(
+              dst.Type(), dst.NonNullCount(), dst.NullCount(), dst.Distinct(),
+              {}, std::move(lo_vec), std::move(hi_vec), {}, 0.0, l2, linf,
+              dst.AvgWidthBytes(), dst.CollationId(), exact_u,
+              /*is_measured=*/true, /*is_non_decreasing=*/false,
+              dst.BaseDomainNdv(), nullptr, dst.HasTruncatedValues());
+          dst.SetNormsV9(l1, l2, l4, linf, l2_est, exact_u, linf_u);
+          if (vstats.has_value()) {
+            dst.SetVectorStats(std::move(vstats));
+          }
+        }
+      }
+    }
+  }
+
+  std::vector<ColumnStats> out_cols;
+  out_cols.reserve(output_map.size());
+  std::vector<uint8_t> atom_used(m, 0);
+  std::vector<std::vector<int>> atom_out_slot(m);
+  for (size_t a = 0; a < m; ++a) {
+    atom_out_slot[a].assign(atom_plans[a]->GetSchema().ColumnCount(), -1);
+  }
+  for (size_t out_i = 0; out_i < output_map.size(); ++out_i) {
+    const FreeJoinOutputRef& ref = output_map[out_i];
+    atom_used[ref.atom] = 1;
+    if (ref.col < atom_out_slot[ref.atom].size() &&
+        atom_out_slot[ref.atom][ref.col] < 0) {
+      atom_out_slot[ref.atom][ref.col] = static_cast<int>(out_i);
+    }
+    if (ref.col < atom_cols[ref.atom].size()) {
+      out_cols.push_back(atom_cols[ref.atom][ref.col]);
+    } else {
+      out_cols.emplace_back(out_schema.GetColumn(out_i).Type());
+    }
+  }
+
+  bool out_measured = !output_map.empty();
+  for (size_t a = 0; a < m; ++a) {
+    if (atom_used[a] && !atom_plans[a]->GetStats().IsMeasured()) {
+      out_measured = false;
+      break;
+    }
+  }
+
+  std::vector<stats::FunctionalDependencyStat> merged_fds;
+  for (size_t a = 0; a < m; ++a) {
+    const auto* src_fds = atom_plans[a]->GetStats().FunctionalDeps();
+    if (src_fds == nullptr || src_fds->empty()) {
+      continue;
+    }
+    for (const auto& fd : *src_fds) {
+      if (fd.determinant_cols.empty() ||
+          fd.dependent_col >= atom_out_slot[a].size() ||
+          atom_out_slot[a][fd.dependent_col] < 0) {
+        continue;
+      }
+      bool ok = true;
+      stats::FunctionalDependencyStat remapped;
+      remapped.dependent_col =
+          static_cast<size_t>(atom_out_slot[a][fd.dependent_col]);
+      remapped.degree = fd.degree;
+      remapped.support_rows = fd.support_rows;
+      remapped.exact_full_scan = fd.exact_full_scan;
+      remapped.determinant_cols.reserve(fd.determinant_cols.size());
+      for (const size_t d : fd.determinant_cols) {
+        if (d >= atom_out_slot[a].size() || atom_out_slot[a][d] < 0) {
+          ok = false;
+          break;
+        }
+        remapped.determinant_cols.push_back(
+            static_cast<size_t>(atom_out_slot[a][d]));
+      }
+      if (ok) {
+        merged_fds.push_back(std::move(remapped));
+      }
+    }
+  }
+  std::shared_ptr<const std::vector<stats::FunctionalDependencyStat>> out_fds;
+  if (!merged_fds.empty()) {
+    out_fds = std::make_shared<std::vector<stats::FunctionalDependencyStat>>(
+        std::move(merged_fds));
+  }
+
+  TableStatistics stats(out_schema);
+  stats.Assign(est_rows, std::move(out_cols), /*layout_generation=*/0,
+               out_measured, /*row_sample=*/nullptr, std::move(out_fds));
+  return stats;
+}
+
 }  // namespace
 
 bool IsFreeJoinHashableKeyType(ValueType type, Collation collation) noexcept {
@@ -620,7 +872,8 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
     std::optional<double> external_binary_inter_ub, double binary_dop_factor,
     bool has_cached_distinct_trie_ub,
     std::optional<double> cached_distinct_trie_ub,
-    std::optional<double>* computed_distinct_trie_ub) {
+    std::optional<double>* computed_distinct_trie_ub,
+    double operator_memory_budget_bytes) {
   if (!left || !right || ExprIsUnsafeForFreeJoin(root_predicate)) {
     return std::nullopt;
   }
@@ -754,12 +1007,15 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   }
 
   // Deduplicate variables per atom; intra-atom self-equalities move to
-  // `residual`.
+  // `residual`. Record all `(atom, col)` members per variable for stats
+  // propagation.
   std::vector<std::vector<size_t>> atom_vars(m);
   std::vector<std::vector<size_t>> atom_first_cols(m);
+  std::vector<std::vector<std::pair<size_t, size_t>>> var_members(num_vars);
   for (size_t i = 0; i < nodes.size(); ++i) {
     const AtomCol& ac = nodes[i];
     const size_t v = root_to_var[dsu_find(i)];
+    var_members[v].emplace_back(ac.atom, ac.col);
     auto& av = atom_vars[ac.atom];
     const auto it = std::ranges::find(av, v);
     if (it == av.end()) {
@@ -882,6 +1138,8 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   std::vector<FreeJoinAtom> atoms;
   atoms.reserve(m);
   double fj_build_rows = 0.0;
+  double fj_build_bw_extra = 0.0;
+  double fj_resident_bytes = 0.0;
   for (size_t a = 0; a < m; ++a) {
     FreeJoinAtom fa;
     fa.input = st.atom_plans[a];
@@ -897,9 +1155,19 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
       fa.key_types.push_back(col.Type());
       fa.key_is_unsigned.push_back(col.IsUnsigned() ? 1U : 0U);
     }
-    fj_build_rows +=
-        static_cast<double>(fa.input->EmitRowCount()) *
+    const double atom_rows = static_cast<double>(fa.input->EmitRowCount());
+    const double levels_k =
         static_cast<double>(std::max<size_t>(1, fa.key_vars.size()));
+    const double row_bytes = static_cast<double>(
+        plan_detail::EstimatePlanRowBytes(sc, &fa.input->GetStats(), 64));
+    const double wscale = std::sqrt(std::max(1.0, row_bytes / 128.0));
+    fj_build_rows += atom_rows * levels_k;
+    fj_build_bw_extra += atom_rows * levels_k * (wscale - 1.0);
+    // Resident footprint: materialized tuple storage + row pointer index +
+    // per-level hash-trie entry overhead.
+    fj_resident_bytes +=
+        atom_rows * (row_bytes + static_cast<double>(sizeof(const uint8_t*)) +
+                     (24.0 * levels_k));
     atoms.push_back(std::move(fa));
   }
 
@@ -916,15 +1184,54 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
     bin_cost = std::max(bin_cost, eff_bin_inter * w.hash_probe_row +
                                       sum_atom_rows * w.hash_build_row);
   }
-  // FreeJoin currently executes single-threaded (dop=1), while binary HashJoin
-  // scales by `binary_dop_factor`.
+  // Both binary HashJoin and `OocFreeJoinSource` (lock-free parallel root
+  // range pull in `ooc_free_join_sink.cpp`) scale by `binary_dop_factor` when
+  // resident in memory; when resident tries exceed the operator memory grant,
+  // `OocFreeJoinSource::OpenFallbackChain` spills atoms to `SpillableStore`
+  // and falls back to a serial hash-join chain.
   const double bin_dfac = std::isfinite(binary_dop_factor)
                               ? std::clamp(binary_dop_factor, 1e-6, 1.0)
                               : 1.0;
   bin_cost *= bin_dfac;
-  double fj_cost =
-      fj_build_rows * w.hash_build_row + (*full_lp_ub) * w.hash_probe_row;
-  if (!(fj_cost < bin_cost * kMinFreeJoinCostRatio)) {
+
+  const bool exceeds_grant = operator_memory_budget_bytes > 0.0 &&
+                             std::isfinite(operator_memory_budget_bytes) &&
+                             (!std::isfinite(fj_resident_bytes) ||
+                              fj_resident_bytes > operator_memory_budget_bytes);
+  double fj_spill_io = 0.0;
+  if (exceeds_grant) {
+    if (!std::isfinite(fj_resident_bytes)) {
+      fj_spill_io = 1e18;
+    } else {
+      const double spilled_bytes =
+          std::max(0.0, fj_resident_bytes - operator_memory_budget_bytes);
+      const double fan =
+          std::clamp(operator_memory_budget_bytes / 65536.0, 2.0, 32.0);
+      const double passes =
+          std::log(fj_resident_bytes / operator_memory_budget_bytes) /
+          std::log(fan);
+      fj_spill_io = spilled_bytes * (1.0 + passes) * w.spill_byte_factor;
+      if (!std::isfinite(fj_spill_io)) {
+        fj_spill_io = 1e18;
+      }
+    }
+  }
+  const double fj_dfac = exceeds_grant ? 1.0 : bin_dfac;
+  const auto compute_fj_costs = [&](double probe_rows) {
+    const double cpu =
+        ((fj_build_rows * w.hash_build_row) + (probe_rows * w.hash_probe_row)) *
+        fj_dfac;
+    const double mem_bw = fj_build_bw_extra * w.hash_build_row * fj_dfac;
+    // Fallback chain loses WCOJ intersection and executes a serial binary
+    // hash-join chain over spilled atoms.
+    const double fallback_cpu =
+        exceeds_grant ? std::max(cpu, bin_cost / bin_dfac) : cpu;
+    return std::tuple<double, double, double, double>{
+        fallback_cpu + mem_bw + fj_spill_io, fallback_cpu, mem_bw, fj_spill_io};
+  };
+
+  auto [fj_cost, fj_cpu, fj_mem_bw, fj_spill] = compute_fj_costs(*full_lp_ub);
+  if (!exceeds_grant && !(fj_cost < bin_cost * kMinFreeJoinCostRatio)) {
     std::optional<double> trie_ub;
     if (has_cached_distinct_trie_ub) {
       trie_ub = cached_distinct_trie_ub;
@@ -937,8 +1244,8 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
       }
     }
     if (trie_ub.has_value() && std::isfinite(*trie_ub) && *trie_ub >= 0.0) {
-      fj_cost = fj_build_rows * w.hash_build_row +
-                std::min(*full_lp_ub, *trie_ub) * w.hash_probe_row;
+      std::tie(fj_cost, fj_cpu, fj_mem_bw, fj_spill) =
+          compute_fj_costs(std::min(*full_lp_ub, *trie_ub));
     }
   }
   if (!(fj_cost < bin_cost * kMinFreeJoinCostRatio)) {
@@ -959,7 +1266,8 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
   const size_t est_rows = static_cast<size_t>(
       std::clamp(std::max(0.0, root_estimated_rows), 0.0,
                  static_cast<double>(std::numeric_limits<size_t>::max() / 2)));
-  TableStatistics stats = plan_detail::MakeSchemaStats(out_schema, est_rows);
+  TableStatistics stats = BuildFreeJoinStats(
+      st.atom_plans, var_members, st.output_map, out_schema, est_rows);
   Expression residual = JoinResidualConjuncts(st.residuals);
   Plan plan = std::make_shared<FreeJoinPlan>(
       std::move(atoms), std::move(levels), std::move(st.output_map), num_vars,
@@ -970,6 +1278,9 @@ std::optional<FreeJoinBuildResult> TryBuildFreeJoinPlan(
       .free_join_cost = fj_cost,
       .binary_inter_cost = bin_cost,
       .sum_atom_cost = sum_atom_cost,
+      .cpu_cost = fj_cpu,
+      .mem_bw_cost = fj_mem_bw,
+      .spill_io_cost = fj_spill,
   };
 }
 
