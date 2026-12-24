@@ -27,9 +27,9 @@ synthetic Memo) through a built `tinylamb` CLI binary, OR parses pre-captured
        - `expr` (expression rewrite rules)
        - `lamb` (Lamb-IR atomic rules)
      from:
-       - `Rules fired: <cat>:<name>=<count>[,...]`
+       - `Rules fired: <cat>:<name>=<count>[,...]` (e.g. `expr:<name>=<count>`)
        - `LambIR rules: <id>=<count>[,...]`
-       - `Applied rules: <csv>` (existing format: `rbo:<name>` or `<cbo_name>`)
+       - `Applied rules: <csv>` (existing format: `rbo:<name>`, `expr:<name>`, or `<cbo_name>`)
        - `Rule: <name>` (existing root physical rule)
      (Pre-0-G `HighProgram::Explain()` markers such as `R3=removed`,
      `R7b=bounded`, `l12_chain=`, `empty_fold(rewritten=N)` are recorded
