@@ -3294,5 +3294,133 @@ TEST(StageOptTest, B1ShapeClassClassifiersCoverAllBuckets) {
   EXPECT_EQ(ClassifyDecScale(19), DecScaleClass::kWide);
 }
 
+TEST(StageOptTest, B3ParameterizedC14WpGuardOverFrameSlots) {
+  // 1) qty * $0 + $1 (frame slots instead of kImm).
+  const LambScalar affine_slot{
+      {{Kind::kInput, 0},
+       {Kind::kFrameSlot, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 0, 1, Op::kMultiply},
+       {Kind::kFrameSlot, 1, 1, {}, VT::kInt64},
+       {Kind::kBinary, 2, 3, Op::kAdd}},
+  };
+  // 2) price * ($0 - disc) (DOUBLE frame slot).
+  const LambScalar fp_slot{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kFrameSlot, 0, 0, {}, VT::kDouble},
+       {Kind::kInput, 1, 0, {}, VT::kDouble},
+       {Kind::kBinary, 1, 2, Op::kSubtract, VT::kDouble},
+       {Kind::kBinary, 0, 3, Op::kMultiply, VT::kDouble}},
+  };
+  // 3) MOD(qty, $0) (divisor frame slot).
+  const LambScalar mod_slot{
+      {{Kind::kInput, 0},
+       {Kind::kFrameSlot, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 0, 1, Op::kModulo}},
+  };
+  // 4) x << $0 (frame-slot-only shift guard).
+  const LambScalar shl_slot{
+      {{Kind::kInput, 0},
+       {Kind::kFrameSlot, 0, 0, {}, VT::kInt64},
+       {Kind::kBinary, 0, 1, Op::kShiftLeft}},
+  };
+  // 5) price * qty_dbl (two kInput DOUBLE slots -> kDblMulSlots).
+  const LambScalar dbl_mul_slots{
+      {{Kind::kInput, 0, 0, {}, VT::kDouble},
+       {Kind::kInput, 1, 0, {}, VT::kDouble},
+       {Kind::kBinary, 0, 1, Op::kMultiply, VT::kDouble}},
+  };
+  ASSERT_TRUE(affine_slot.Valid());
+  ASSERT_TRUE(fp_slot.Valid());
+  ASSERT_TRUE(mod_slot.Valid());
+  ASSERT_TRUE(shl_slot.Valid());
+  ASSERT_TRUE(dbl_mul_slots.Valid());
+
+  ZoneMap zm_qty_ok, zm_qty_big, zm_qty_min;
+  zm_qty_ok.AddIntRange(1, 50, 10);
+  zm_qty_big.AddIntRange(1, std::numeric_limits<int64_t>::max() / 2, 10);
+  zm_qty_min.AddIntRange(std::numeric_limits<int64_t>::min(), 10, 10);
+  ZoneMap zm_price, zm_disc, zm_huge, zm_nan;
+  zm_price.AddDoubleRange(1.0, 1000.0, true, false, 10);
+  zm_disc.AddDoubleRange(0.0, 0.1, true, false, 10);
+  zm_huge.AddDoubleRange(1e200, 1e201, true, false, 10);
+  zm_nan.AddDoubleRange(1.0, 2.0, true, true, 10);
+
+  const auto wp_aff = ComputeStageWpGuard(affine_slot);
+  const auto wp_fp = ComputeStageWpGuard(fp_slot);
+  const auto wp_mod = ComputeStageWpGuard(mod_slot);
+  const auto wp_shl = ComputeStageWpGuard(shl_slot);
+  const auto wp_dmul = ComputeStageWpGuard(dbl_mul_slots);
+
+  const Guard<const ZoneMap*> g_qty_ok[] = {Guard<const ZoneMap*>{&zm_qty_ok}};
+  const Guard<const ZoneMap*> g_qty_big[] = {
+      Guard<const ZoneMap*>{&zm_qty_big}};
+  const Guard<const ZoneMap*> g_qty_min[] = {
+      Guard<const ZoneMap*>{&zm_qty_min}};
+  const Guard<const ZoneMap*> g_fp_ok[] = {Guard<const ZoneMap*>{&zm_price},
+                                           Guard<const ZoneMap*>{&zm_disc}};
+  const Guard<const ZoneMap*> g_fp_nan[] = {Guard<const ZoneMap*>{&zm_price},
+                                            Guard<const ZoneMap*>{&zm_nan}};
+  const Guard<const ZoneMap*> g_dmul_ok[] = {Guard<const ZoneMap*>{&zm_huge},
+                                             Guard<const ZoneMap*>{&zm_disc}};
+  const Guard<const ZoneMap*> g_dmul_ovf[] = {Guard<const ZoneMap*>{&zm_huge},
+                                              Guard<const ZoneMap*>{&zm_huge}};
+  const int64_t aff_lits_ok[] = {2, 1};
+  const int64_t aff_lits_ovf[] = {10, 1};
+  const int64_t fp_one[] = {std::bit_cast<int64_t>(1.0)};
+  const int64_t fp_inf[] = {
+      std::bit_cast<int64_t>(std::numeric_limits<double>::infinity())};
+  const int64_t div_ok[] = {8};
+  const int64_t div_zero[] = {0};
+  const int64_t div_neg1[] = {-1};
+  const int64_t sh_ok[] = {3};
+  const int64_t sh_bad[] = {64};
+
+  EXPECT_TRUE(wp_aff.covers_all_checks);
+  EXPECT_TRUE(wp_aff.SatisfiedBy(
+      {.zone_maps = g_qty_ok, .frame_literals = aff_lits_ok}));
+  EXPECT_FALSE(wp_aff.SatisfiedBy({.zone_maps = g_qty_ok}));
+  EXPECT_FALSE(wp_aff.SatisfiedBy(
+      {.zone_maps = g_qty_big, .frame_literals = aff_lits_ovf}));
+
+  EXPECT_TRUE(wp_fp.covers_all_checks);
+  EXPECT_TRUE(
+      wp_fp.SatisfiedBy({.zone_maps = g_fp_ok, .frame_literals = fp_one}));
+  EXPECT_FALSE(
+      wp_fp.SatisfiedBy({.zone_maps = g_fp_nan, .frame_literals = fp_one}));
+  EXPECT_FALSE(
+      wp_fp.SatisfiedBy({.zone_maps = g_fp_ok, .frame_literals = fp_inf}));
+
+  EXPECT_TRUE(wp_mod.covers_all_checks);
+  EXPECT_TRUE(
+      wp_mod.SatisfiedBy({.zone_maps = g_qty_ok, .frame_literals = div_ok}));
+  EXPECT_FALSE(
+      wp_mod.SatisfiedBy({.zone_maps = g_qty_ok, .frame_literals = div_zero}));
+  EXPECT_FALSE(
+      wp_mod.SatisfiedBy({.zone_maps = g_qty_min, .frame_literals = div_neg1}));
+  EXPECT_TRUE(
+      wp_mod.SatisfiedBy({.zone_maps = g_qty_ok, .frame_literals = div_neg1}));
+
+  EXPECT_TRUE(wp_shl.covers_all_checks);
+  EXPECT_TRUE(wp_shl.slots.empty());
+  EXPECT_TRUE(wp_shl.SatisfiedBy({.frame_literals = sh_ok}));
+  EXPECT_FALSE(wp_shl.SatisfiedBy({.frame_literals = sh_bad}));
+
+  EXPECT_TRUE(wp_dmul.covers_all_checks);
+  EXPECT_TRUE(wp_dmul.SatisfiedBy({.zone_maps = g_dmul_ok}));
+  EXPECT_FALSE(wp_dmul.SatisfiedBy({.zone_maps = g_dmul_ovf}));
+
+  const auto opt_aff = AnalyzeLambScalar(
+      affine_slot, {}, {.zone_maps = g_qty_ok, .frame_literals = aff_lits_ok});
+  EXPECT_TRUE(opt_aff.all_unchecked);
+  EXPECT_EQ(opt_aff.facts[2].unchecked, FactStrength::kGuarded);
+  EXPECT_EQ(opt_aff.facts[4].unchecked, FactStrength::kGuarded);
+
+  const auto opt_fp = AnalyzeLambScalar(
+      fp_slot, {}, {.zone_maps = g_fp_ok, .frame_literals = fp_one});
+  EXPECT_TRUE(opt_fp.all_unchecked);
+  EXPECT_EQ(opt_fp.facts[3].unchecked, FactStrength::kGuarded);
+  EXPECT_EQ(opt_fp.facts[4].unchecked, FactStrength::kGuarded);
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -44,6 +44,9 @@ struct StageInputGuards {
   std::span<const Guard<const ZoneMap*>> zone_maps{};
   std::span<const Proven<bool>> not_null{};
   std::span<const Proven<bool>> bool_canonical{};
+  // Optional bound `LambLiteralFrame::words` (indexed by `kFrameSlot` slot)
+  // used by C14 parameterized WP guards and `AnalyzeLambScalar`.
+  std::span<const int64_t> frame_literals{};
 };
 
 // C13 finite ShapeClass tags for divisor magic words and slice byte lengths
@@ -307,12 +310,53 @@ struct WpSlotGuard {
   bool operator==(const WpSlotGuard&) const = default;
 };
 
+// C14: per-frame-slot sufficient weakest-precondition bound on bound literal
+// words (`StageInputGuards::frame_literals`).
+struct WpFrameSlotGuard {
+  uint32_t frame_slot{};
+  ValueType type{ValueType::kNull};
+  IntRange int_bounds{IntRange::Full()};
+  DoubleRange double_bounds{DoubleRange::Full()};
+  bool require_nonzero{false};
+  bool require_finite_no_nan{false};
+  bool require_bool_canonical{false};
+  bool operator==(const WpFrameSlotGuard&) const = default;
+};
+
+// C14: relational weakest-precondition constraint evaluated in O(1) at batch
+// entry against ZoneMap(input_slot) x frame_literals[rhs_slot] (or ZoneMap x
+// ZoneMap for `kDblMulSlots`).
+enum class WpParamOp : uint8_t {
+  kIntAdd = 0,
+  kIntSubRhs = 1,
+  kIntSubLhs = 2,
+  kIntMul = 3,
+  kIntDivMod = 4,
+  kDblAddSub = 5,
+  kDblMul = 6,
+  kDblDiv = 7,
+  kDblMulSlots = 8,
+};
+
+struct WpParamGuard {
+  WpParamOp op{WpParamOp::kIntAdd};
+  uint32_t input_slot{};
+  uint32_t rhs_slot{};
+  ValueType input_type{ValueType::kInt64};
+  ValueType rhs_type{ValueType::kInt64};
+  IntRange int_target{IntRange::Full()};
+  double dbl_target{std::numeric_limits<double>::max()};
+  bool operator==(const WpParamGuard&) const = default;
+};
+
 // C14: aggregated stage-entry weakest-precondition guard. When
 // `covers_all_checks && SatisfiedBy(guards)` holds, every live checked
 // instruction in the stage is guaranteed free of SQL/overflow/domain errors
 // (and no live instruction has fatal risk).
 struct StageWpGuard {
   std::vector<WpSlotGuard> slots;
+  std::vector<WpFrameSlotGuard> frame_slots;
+  std::vector<WpParamGuard> param_guards;
   bool covers_all_checks{false};
 
   [[nodiscard]] bool SatisfiedBy(const StageInputGuards& guards) const noexcept;

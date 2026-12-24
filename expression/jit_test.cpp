@@ -20825,4 +20825,121 @@ TEST(JitTest, B1ShapeClassLikeSimdAndZeroBranchPow2Mod) {
   }
 }
 
+TEST(JitTest, B3ParameterizedC14WpGuardRemovesIntAndFpOverflowChecks) {
+  if (!JitInt64Kernels::Available()) {
+    GTEST_SKIP() << "LLVM JIT unavailable";
+  }
+
+  ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  using VT = ValueType;
+
+  const LambScalar affine_slot{
+      {{kInput, 0, 0, {}, VT::kInt64},
+       {kFrameSlot, 0, 0, {}, VT::kInt64},
+       {kBinary, 0, 1, BO::kMultiply, VT::kInt64},
+       {kFrameSlot, 1, 1, {}, VT::kInt64},
+       {kBinary, 2, 3, BO::kAdd, VT::kInt64}},
+  };
+  const LambScalar fp_slot{
+      {{kInput, 0, 0, {}, VT::kDouble},
+       {kFrameSlot, 0, 0, {}, VT::kDouble},
+       {kInput, 1, 0, {}, VT::kDouble},
+       {kBinary, 1, 2, BO::kSubtract, VT::kDouble},
+       {kBinary, 0, 3, BO::kMultiply, VT::kDouble}},
+  };
+  const LambScalar shl_slot{
+      {{kInput, 0, 0, {}, VT::kInt64},
+       {kFrameSlot, 0, 0, {}, VT::kInt64},
+       {kBinary, 0, 1, BO::kShiftLeft, VT::kInt64}},
+  };
+  ASSERT_TRUE(affine_slot.Valid());
+  ASSERT_TRUE(fp_slot.Valid());
+  ASSERT_TRUE(shl_slot.Valid());
+
+  constexpr size_t kRows = 128;
+  ZoneMap zm_qty, zm_price, zm_disc;
+  zm_qty.AddIntRange(1, 50, kRows);
+  zm_price.AddDoubleRange(1.0, 500.0, true, false, kRows);
+  zm_disc.AddDoubleRange(0.0, 0.1, true, false, kRows);
+  const Guard<const ZoneMap*> g_qty[] = {Guard<const ZoneMap*>{&zm_qty}};
+  const Guard<const ZoneMap*> g_fp[] = {Guard<const ZoneMap*>{&zm_price},
+                                        Guard<const ZoneMap*>{&zm_disc}};
+  const int64_t aff_lits[] = {100, 7};
+  const int64_t fp_lits[] = {std::bit_cast<int64_t>(1.0)};
+  const StageInputGuards aff_guards{.zone_maps = g_qty,
+                                    .frame_literals = aff_lits};
+  const StageInputGuards fp_guards{.zone_maps = g_fp,
+                                   .frame_literals = fp_lits};
+
+  IrDumpCapture dump;
+  auto k_aff = JitInt64Kernels::CompileStage(affine_slot, nullptr, {}, nullptr,
+                                             &aff_guards);
+  auto k_fp =
+      JitInt64Kernels::CompileStage(fp_slot, nullptr, {}, nullptr, &fp_guards);
+  auto k_shl = JitInt64Kernels::CompileStage(shl_slot);
+  ASSERT_TRUE(k_aff.has_value());
+  ASSERT_TRUE(k_fp.has_value());
+  ASSERT_TRUE(k_shl.has_value());
+
+  std::vector<int64_t> qty(kRows);
+  std::vector<double> price(kRows), disc(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    qty[i] = static_cast<int64_t>((i % 50) + 1);
+    price[i] = static_cast<double>((i % 100) + 10) * 0.25;
+    disc[i] = static_cast<double>(i % 10) * 0.01;
+  }
+  const LambScalar::Input qty_in{qty.data(), nullptr};
+  const std::array<LambScalar::Input, 2> fp_in{
+      {{price.data(), nullptr}, {disc.data(), nullptr}}};
+  std::vector<int64_t> out_aff(kRows, 0), out_fp(kRows, 0), out_shl(kRows, 0),
+      out_shl_64(kRows, -1), out_shl_neg(kRows, 0);
+  std::vector<uint64_t> n_aff(kRows / 64, 0), n_fp(kRows / 64, 0),
+      n_shl(kRows / 64, 0), n_shl_64(kRows / 64, 0), n_shl_neg(kRows / 64, 0);
+  const LambScalar::Output o_aff{&qty_in, aff_lits, out_aff.data(),
+                                 n_aff.data()};
+  const LambScalar::Output o_fp{fp_in.data(), fp_lits, out_fp.data(),
+                                n_fp.data()};
+  const int64_t sh3 = 3;
+  const int64_t sh64 = 64;
+  const int64_t sh_neg = -1;
+  const LambScalar::Output o_shl_ok{&qty_in, &sh3, out_shl.data(),
+                                    n_shl.data()};
+  const LambScalar::Output o_shl_64{&qty_in, &sh64, out_shl_64.data(),
+                                    n_shl_64.data()};
+  const LambScalar::Output o_shl_neg{&qty_in, &sh_neg, out_shl_neg.data(),
+                                     n_shl_neg.data()};
+
+  ASSERT_EQ(k_aff->RunStage(std::span(&o_aff, 1), nullptr, kRows), kRows);
+  ASSERT_EQ(k_fp->RunStage(std::span(&o_fp, 1), nullptr, kRows), kRows);
+  ASSERT_EQ(k_shl->RunStage(std::span(&o_shl_ok, 1), nullptr, kRows), kRows);
+  ASSERT_EQ(k_shl->RunStage(std::span(&o_shl_64, 1), nullptr, kRows), kRows);
+  EXPECT_EQ(k_shl->RunStage(std::span(&o_shl_neg, 1), nullptr, kRows),
+            UINT64_MAX);
+
+  for (size_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(out_aff[i], qty[i] * 100 + 7) << i;
+    EXPECT_DOUBLE_EQ(std::bit_cast<double>(out_fp[i]),
+                     price[i] * (1.0 - disc[i]))
+        << i;
+    EXPECT_EQ(out_shl[i], qty[i] << 3) << i;
+    EXPECT_EQ(out_shl_64[i], 0) << i;
+  }
+
+  const auto irs = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+  ASSERT_GE(irs.size(), 3U);
+  const std::string aff_fn = ExtractIrFunction(irs[0], "tinylamb_scalar_stage");
+  const std::string fp_fn = ExtractIrFunction(irs[1], "tinylamb_scalar_stage");
+  ASSERT_FALSE(aff_fn.empty());
+  ASSERT_FALSE(fp_fn.empty());
+  // k_aff: zero 128-bit overflow emulation; k_fp: zero llvm.fabs overflow
+  // check.
+  EXPECT_EQ(aff_fn.find("smul.with.overflow"), std::string::npos) << aff_fn;
+  EXPECT_EQ(aff_fn.find("sadd.with.overflow"), std::string::npos) << aff_fn;
+  EXPECT_EQ(aff_fn.find("i128"), std::string::npos) << aff_fn;
+  EXPECT_EQ(fp_fn.find("llvm.fabs"), std::string::npos) << fp_fn;
+  EXPECT_EQ(fp_fn.find("+inf"), std::string::npos) << fp_fn;
+}
+
 }  // namespace tinylamb

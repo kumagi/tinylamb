@@ -3013,6 +3013,8 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
     vector<StageAggBinding> reduce_aggs;
     bool use_opt_facts{false};
     bool wp_all_unchecked{false};
+    StageWpGuard frame_only_wp;
+    uint32_t frame_only_wp_slots{0};
     uint16_t prefer_vector_width{0};
 
     bool is_hot_iota_filter{false};
@@ -3071,6 +3073,9 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
         bytes += o.facts.capacity() * sizeof(ScalarInstFacts);
       }
       bytes += reduce_aggs.capacity() * sizeof(StageAggBinding);
+      bytes += frame_only_wp.slots.capacity() * sizeof(WpSlotGuard) +
+               frame_only_wp.frame_slots.capacity() * sizeof(WpFrameSlotGuard) +
+               frame_only_wp.param_guards.capacity() * sizeof(WpParamGuard);
       return bytes;
     }
   };
@@ -3170,13 +3175,13 @@ struct JitInt64Kernels::Impl : std::enable_shared_from_this<Impl> {
       Variant v, shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
       bool* permanent_error, bool* already_charged,
       span<const DerivedShapeSpec> shape_specs = {},
-      string_view shape_cache_suffix = {}) const;
+      string_view shape_cache_suffix = {}, bool wp_override = false) const;
   StageFn EnsureVariant(Variant v, bool block_if_busy = false) noexcept;
   StageFn LookupOrCompileShapeVariant(
       Variant v, uint64_t sig, string_view tags,
       span<const DerivedShapeSpec> shape_specs,
       shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
-      bool* out_over_budget) noexcept;
+      bool* out_over_budget, bool wp_override = false) noexcept;
   ReduceFn EnsureReduceFn(bool two_limb, bool block_if_busy = false) noexcept;
   bool ScheduleReduceAsync(bool two_limb) noexcept;
   void ScheduleVariantAsync(Variant v) noexcept;
@@ -5533,7 +5538,8 @@ OptK JitInt64Kernels::Impl::Compile(
                     guards->bool_canonical.end(), is_true) ||
         std::any_of(guards->not_null.begin(), guards->not_null.end(), is_true);
     if (wp_all_unchecked && !has_date && !has_proven_guard && !has_role_op) {
-      if (!wp.slots.empty()) {
+      if (!wp.slots.empty() || !wp.frame_slots.empty() ||
+          !wp.param_guards.empty()) {
         guard_tag = 2;
         emit_wp_unchecked = true;
       }
@@ -5717,6 +5723,17 @@ OptK JitInt64Kernels::Impl::Compile(
           rec->use_opt_facts = use_opt_facts;
           rec->wp_all_unchecked = emit_wp_unchecked;
           rec->prefer_vector_width = prefer_w;
+          if (use_opt_facts && !emit_wp_unchecked &&
+              ((filter != nullptr && programs.empty()) ||
+               (filter == nullptr && programs.size() == 1U))) {
+            const LambScalar& gp = filter ? *filter : *programs[0];
+            StageWpGuard fwp = ComputeStageWpGuard(gp);
+            if (fwp.covers_all_checks && fwp.slots.empty() &&
+                fwp.param_guards.empty() && !fwp.frame_slots.empty()) {
+              rec->frame_only_wp = std::move(fwp);
+              rec->frame_only_wp_slots = gp.num_frame_slots;
+            }
+          }
           if (use_opt_facts) {
             AnalyzeStageFrames(filter, programs, /*packed=*/false, {}, columns,
                                effective_guards, emit_wp_unchecked,
@@ -6254,14 +6271,26 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
   Impl::StageFn fn = nullptr;
   shared_ptr<const jit_detail::CompiledModuleHandle> shape_jit;
   bool use_shape_fn = false;
-  if (simd_dense && !impl_->shape_refs.empty() &&
+  bool rt_wp_ok = false;
+  if (simd_dense && v == Impl::Variant::kHot && !rec.wp_all_unchecked &&
+      rec.frame_only_wp.covers_all_checks &&
+      !impl_->shape_budget_exhausted_.load(std::memory_order_relaxed)) {
+    const int64_t* wp_lits = rec.filter ? filter_literals : outputs[0].literals;
+    if (wp_lits != nullptr) {
+      const StageInputGuards rt_guards{.frame_literals = span<const int64_t>(
+                                           wp_lits, rec.frame_only_wp_slots)};
+      rt_wp_ok = rec.frame_only_wp.SatisfiedBy(rt_guards);
+    }
+  }
+  if (simd_dense && (!impl_->shape_refs.empty() || rt_wp_ok) &&
       !impl_->shape_budget_exhausted_.load(std::memory_order_relaxed)) {
     using DK = LambScalar::DerivedKind;
     const size_t nrefs = impl_->shape_refs.size();
     std::array<Impl::DerivedShapeSpec, Impl::kMaxShapeRefsPerStage> specs{};
     string tags;
-    tags.reserve(1U + nrefs);
+    tags.reserve(2U + nrefs);
     tags.push_back(static_cast<char>(v));
+    if (rt_wp_ok) tags.push_back('W');
     bool tags_ok = true;
     for (size_t i = 0; i < nrefs; ++i) {
       const auto& ref = impl_->shape_refs[i];
@@ -6317,7 +6346,7 @@ uint64_t JitInt64Kernels::RunStage(span<const LambScalar::Output> outputs,
         fn = impl_->LookupOrCompileShapeVariant(
             v, sig, tags,
             span<const Impl::DerivedShapeSpec>(specs.data(), nrefs), &shape_jit,
-            &over_budget);
+            &over_budget, rt_wp_ok);
         if (fn != nullptr) {
           use_shape_fn = true;
         } else if (!over_budget) {
@@ -12295,6 +12324,16 @@ void CodegenBuilder::EmitStage(
               failed = u.Or(values[inst.lhs].failed, values[inst.rhs].failed);
               break;
             }
+            const ScalarInstFacts* sh_sf =
+                opt && id < opt->facts.size() ? &opt->facts[id] : nullptr;
+            if (sh_sf && sh_sf->unchecked != FactStrength::kNone) {
+              Val* amt = u.And(rhs.bits, u.I64(63));
+              Val* shifted = inst.op == BO::kShiftLeft ? u.Shl(lhs.bits, amt)
+                                                       : u.LShr(lhs.bits, amt);
+              value = SsaLane{shifted, u.Or(lhs.is_null, rhs.is_null)};
+              failed = u.Or(values[inst.lhs].failed, values[inst.rhs].failed);
+              break;
+            }
           }
           if (inst.op == BO::kModulo) {
             Val* replay = BFalse(u);
@@ -16068,8 +16107,9 @@ void CodegenBuilder::EmitStage(
                        inst.op == BO::kShiftRight) {
               const ScalarInstFacts* rf = fact_at(inst.rhs);
               const bool sh_in_0_63 =
-                  rf != nullptr && rf->range_strength != FactStrength::kNone &&
-                  !rf->int_range.is_empty && rf->int_range.Within(0, 63);
+                  (sf && sf->unchecked != FactStrength::kNone) ||
+                  (rf != nullptr && rf->range_strength != FactStrength::kNone &&
+                   !rf->int_range.is_empty && rf->int_range.Within(0, 63));
               if (sh_in_0_63) {
                 // Keep `& 63` so NULL or inactive derived lanes outside [0,63]
                 // cannot produce LLVM poison while still eliding the error
@@ -20219,8 +20259,8 @@ bool CodegenBuilder::EmitGroupedAggStage(span<const JitGroupAggSpec> specs,
 JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
     Variant v, shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
     bool* permanent_error, bool* already_charged,
-    span<const DerivedShapeSpec> shape_specs,
-    string_view shape_cache_suffix) const {
+    span<const DerivedShapeSpec> shape_specs, string_view shape_cache_suffix,
+    bool wp_override) const {
   *permanent_error = false;
   if (already_charged != nullptr) *already_charged = false;
   if (!recipe) {
@@ -20238,7 +20278,7 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
     sym = "tinylamb_scalar_stage_gen";
   }
   const unsigned v_simd_w = v == Variant::kGen ? 0U : simd_width;
-  const bool has_shapes = !shape_specs.empty();
+  const bool has_shapes = !shape_specs.empty() || wp_override;
   const bool use_hot_cache = v == Variant::kHot && !r.hot_cache_key.empty();
   const LambScalar* flt = use_hot_cache && r.hot_filter
                               ? &*r.hot_filter
@@ -20256,12 +20296,38 @@ JitInt64Kernels::Impl::StageFn JitInt64Kernels::Impl::CompileVariantUnlocked(
                              ? span<const StageOptResult>{r.hot_proj_opts}
                              : span<const StageOptResult>{r.proj_opts})
                       : span<const StageOptResult>{};
+  StageOptResult wp_flt_opt;
+  vector<StageOptResult> wp_p_opts;
+  if (wp_override && r.use_opt_facts) {
+    auto promote = [](StageOptResult& opt) {
+      for (auto& f : opt.facts) {
+        if (f.unchecked == FactStrength::kNone) {
+          f.unchecked = FactStrength::kGuarded;
+        }
+      }
+      opt.all_unchecked = true;
+    };
+    if (flt_opt != nullptr) {
+      wp_flt_opt = *flt_opt;
+      promote(wp_flt_opt);
+      flt_opt = &wp_flt_opt;
+    }
+    if (!p_opts.empty()) {
+      wp_p_opts.assign(p_opts.begin(), p_opts.end());
+      for (auto& po : wp_p_opts) promote(po);
+    }
+  }
+  const span<const StageOptResult> eff_p_opts =
+      (wp_override && !wp_p_opts.empty())
+          ? span<const StageOptResult>{wp_p_opts}
+          : p_opts;
+  const bool eff_wp = r.wp_all_unchecked || wp_override;
   auto compile_mod = [&]() -> CompiledModPtr {
     IrUnit unit(sym);
     CodegenBuilder(unit).EmitStage(progs, flt, {}, {}, r.links, r.decimal_spans,
                                    r.stage_ir, v_simd_w, r.use_opt_facts,
-                                   nullptr, {}, sv, nullptr, r.wp_all_unchecked,
-                                   flt_opt, p_opts, {}, false, shape_specs);
+                                   nullptr, {}, sv, nullptr, eff_wp, flt_opt,
+                                   eff_p_opts, {}, false, shape_specs);
     ApplyPreferVectorWidth(*unit.mod, tier, r.prefer_vector_width);
     return unit.Compile(sym, tier);
   };
@@ -20304,7 +20370,7 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
     Variant v, uint64_t sig, string_view tags,
     span<const DerivedShapeSpec> shape_specs,
     shared_ptr<const jit_detail::CompiledModuleHandle>* out_jit,
-    bool* out_over_budget) noexcept {
+    bool* out_over_budget, bool wp_override) noexcept {
   *out_over_budget = false;
   if (jit_detail::IsJitProcessExiting()) return nullptr;
   const auto& mem_budget = ProcessMemoryBudget::Global();
@@ -20371,7 +20437,7 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
           const bool ok = TrySubmitBackgroundTask(
               [self = std::move(self), v, sig,
                owned_tags = std::move(owned_tags),
-               owned_specs = std::move(owned_specs)]() noexcept {
+               owned_specs = std::move(owned_specs), wp_override]() noexcept {
                 if (!jit_detail::IsJitProcessExiting()) {
                   shared_ptr<const jit_detail::CompiledModuleHandle> tmp;
                   bool ob = false;
@@ -20390,12 +20456,12 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
                     const uint64_t base_hash = SplitMix64Finalizer(
                         std::hash<string>{}(self->cache_key));
                     if (StageVersionBudget::Global().TryAdmit(base_hash, sig,
-                                                              false)) {
+                                                              wp_override)) {
                       bool perm = false;
                       bool charged = false;
                       if (StageFn cfn = self->CompileVariantUnlocked(
-                              v, &tmp, &perm, &charged, owned_specs,
-                              owned_tags)) {
+                              v, &tmp, &perm, &charged, owned_specs, owned_tags,
+                              wp_override)) {
                         self->shape_slots_[cur] = {sig, owned_tags, cfn,
                                                    std::move(tmp)};
                         self->shape_count_.store(static_cast<uint8_t>(cur + 1U),
@@ -20439,7 +20505,7 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
     }
     const uint64_t base_hash =
         SplitMix64Finalizer(std::hash<string>{}(cache_key));
-    if (!StageVersionBudget::Global().TryAdmit(base_hash, sig, false)) {
+    if (!StageVersionBudget::Global().TryAdmit(base_hash, sig, wp_override)) {
       shape_budget_exhausted_.store(true, std::memory_order_relaxed);
       *out_over_budget = true;
       return nullptr;
@@ -20447,8 +20513,8 @@ JitInt64Kernels::Impl::LookupOrCompileShapeVariant(
     bool perm = false;
     bool charged = false;
     shared_ptr<const jit_detail::CompiledModuleHandle> handle;
-    StageFn fn =
-        CompileVariantUnlocked(v, &handle, &perm, &charged, shape_specs, tags);
+    StageFn fn = CompileVariantUnlocked(v, &handle, &perm, &charged,
+                                        shape_specs, tags, wp_override);
     if (!fn) return nullptr;
     shape_slots_[cur] = {sig, string(tags), fn, handle};
     shape_count_.store(static_cast<uint8_t>(cur + 1U),

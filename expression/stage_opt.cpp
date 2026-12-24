@@ -903,8 +903,32 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
                 FactStrength::kProven);
         f.unchecked =
             meta[i].HasFatal() ? FactStrength::kNone : FactStrength::kProven;
-        // Raw RunStage callers may pass arbitrary int64 words in a DATE frame
-        // slot, so keep DATE range/clamp conservative here.
+        if (inst.lhs < guards.frame_literals.size()) {
+          const int64_t w = guards.frame_literals[inst.lhs];
+          if (IsIntegerLike(inst.type)) {
+            f.int_range = IntRange::Singleton(w);
+            f.range_strength = FactStrength::kGuarded;
+            result.used_zone_map_guard = true;
+            if (inst.type == ValueType::kInt64) {
+              cur_kb_g = KnownBits::Constant(w);
+              if (f.int_range.IsBoolCanonical()) {
+                f.bool_canonical = FactStrength::kGuarded;
+              }
+            }
+            if (inst.type == ValueType::kDate && w >= kDateMinDays &&
+                w <= kDateMaxDays) {
+              f.date_range_check_free = FactStrength::kGuarded;
+              f.date_clamp_redundant = FactStrength::kGuarded;
+            }
+          } else if (inst.type == ValueType::kDouble) {
+            const double d = std::bit_cast<double>(w);
+            f.double_range = DoubleRange::Singleton(d);
+            if (f.double_range.IsFiniteNoNan()) {
+              f.range_strength = FactStrength::kGuarded;
+              result.used_zone_map_guard = true;
+            }
+          }
+        }
         break;
       case Kind::kInput: {
         const uint32_t slot = inst.lhs;
@@ -1178,6 +1202,10 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
             if (rv && *rv >= 0 && *rv < 64) {
               f.unchecked = FactStrength::kProven;
               set_err(f, child_err, child_err_s);
+            } else if (rf.range_strength != FactStrength::kNone &&
+                       rf.int_range.Within(0, 63)) {
+              f.unchecked = rf.range_strength;
+              set_checked_err(f, child_err, child_err_s, f.unchecked);
             } else {
               set_err(f, JoinErrorState(child_err, ErrorState::kMaySqlError),
                       FactStrength::kNone);
@@ -1374,6 +1402,7 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
         if ((inst.builtin == kInternalShiftLeft ||
              inst.builtin == kInternalShiftRight) &&
             inst.arity == 2 && inst.type == ValueType::kInt64) {
+          const ScalarInstFacts rf = fact_at(inst.rhs, cur_m);
           const auto rv = Int64ImmValue(program, inst.rhs);
           if (rv && *rv >= 0) {
             const auto sh = static_cast<uint64_t>(*rv);
@@ -1386,6 +1415,10 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
           if (rv && *rv >= 0 && *rv < 64) {
             f.unchecked = FactStrength::kProven;
             set_err(f, child_err, child_err_s);
+          } else if (rf.range_strength != FactStrength::kNone &&
+                     rf.int_range.Within(0, 63)) {
+            f.unchecked = rf.range_strength;
+            set_checked_err(f, child_err, child_err_s, f.unchecked);
           } else {
             set_err(f, JoinErrorState(child_err, ErrorState::kMaySqlError),
                     FactStrength::kNone);
@@ -2658,6 +2691,162 @@ bool StageWpGuard::SatisfiedBy(const StageInputGuards& guards) const noexcept {
       }
     }
   }
+  for (const WpFrameSlotGuard& fg : frame_slots) {
+    if (fg.frame_slot >= guards.frame_literals.size()) return false;
+    const int64_t w = guards.frame_literals[fg.frame_slot];
+    const bool need_int = !fg.int_bounds.IsFull() ||
+                          fg.require_bool_canonical ||
+                          (fg.require_nonzero && IsIntegerLike(fg.type));
+    const bool need_dbl = fg.require_finite_no_nan ||
+                          fg.double_bounds.IsFiniteNoNan() ||
+                          (fg.require_nonzero && fg.type == ValueType::kDouble);
+    if (need_int) {
+      if (!IsIntegerLike(fg.type) || fg.int_bounds.is_empty ||
+          !fg.int_bounds.Contains(w)) {
+        return false;
+      }
+      if (fg.require_bool_canonical && w != 0 && w != 1) return false;
+      if (fg.require_nonzero && w == 0) return false;
+    }
+    if (need_dbl) {
+      if (fg.type != ValueType::kDouble || fg.double_bounds.is_empty) {
+        return false;
+      }
+      const double d = std::bit_cast<double>(w);
+      if (!std::isfinite(d)) return false;
+      if (fg.require_nonzero && d == 0.0) return false;
+      if (fg.double_bounds.IsFiniteNoNan() &&
+          (d < fg.double_bounds.lo || d > fg.double_bounds.hi)) {
+        return false;
+      }
+    }
+  }
+  auto read_int_zm = [&](uint32_t slot, ValueType ty,
+                         IntRange* out_ir) noexcept -> bool {
+    const ZoneMap* zm =
+        slot < guards.zone_maps.size() ? guards.zone_maps[slot].value : nullptr;
+    if (zm == nullptr || !zm->EnvelopeTrusted()) return false;
+    if (zm->ValueCount() == 0) {
+      *out_ir = IntRange::Empty();
+      return true;
+    }
+    if (!IsIntegerLike(ty) || !zm->Minimum() || !zm->Maximum() ||
+        zm->Minimum()->type != ty || zm->Maximum()->type != ty ||
+        zm->Minimum()->IsUnsigned() || zm->Maximum()->IsUnsigned()) {
+      return false;
+    }
+    const int64_t lo = zm->Minimum()->value.int_value;
+    const int64_t hi = zm->Maximum()->value.int_value;
+    if (lo > hi) return false;
+    *out_ir = IntRange::Bounded(lo, hi);
+    return true;
+  };
+  auto read_dbl_zm = [&](uint32_t slot, ValueType ty,
+                         DoubleRange* out_dr) noexcept -> bool {
+    if (ty == ValueType::kInt64) {
+      IntRange ir;
+      if (!read_int_zm(slot, ty, &ir)) return false;
+      *out_dr = DoubleRange::FromIntRange(ir);
+      return true;
+    }
+    const ZoneMap* zm =
+        slot < guards.zone_maps.size() ? guards.zone_maps[slot].value : nullptr;
+    if (zm == nullptr || !zm->EnvelopeTrusted()) return false;
+    if (zm->ValueCount() == 0) {
+      *out_dr = DoubleRange::Empty();
+      return true;
+    }
+    if (ty != ValueType::kDouble || zm->HasNan() || !zm->Minimum() ||
+        !zm->Maximum() || zm->Minimum()->type != ValueType::kDouble ||
+        zm->Maximum()->type != ValueType::kDouble) {
+      return false;
+    }
+    const double lo = zm->Minimum()->value.double_value;
+    const double hi = zm->Maximum()->value.double_value;
+    if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi) return false;
+    *out_dr = DoubleRange::Finite(lo, hi);
+    return true;
+  };
+  auto check_int_res = [](const CheckedIntRange& c,
+                          const IntRange& target) noexcept -> bool {
+    if (!c.overflow_free) return false;
+    if (c.is_empty) return true;
+    return !target.is_empty && c.lo >= target.lo && c.hi <= target.hi;
+  };
+  auto check_dbl_res = [](const CheckedDoubleRange& c,
+                          double sym_bound) noexcept -> bool {
+    if (!c.overflow_free) return false;
+    if (c.is_empty) return true;
+    return std::max(std::fabs(c.lo), std::fabs(c.hi)) <= sym_bound;
+  };
+  for (const WpParamGuard& pg : param_guards) {
+    if (pg.op == WpParamOp::kDblMulSlots) {
+      DoubleRange ar, br;
+      if (!read_dbl_zm(pg.input_slot, pg.input_type, &ar) ||
+          !read_dbl_zm(pg.rhs_slot, pg.rhs_type, &br)) {
+        return false;
+      }
+      if (!check_dbl_res(DoubleRange::Mul(ar, br), pg.dbl_target)) return false;
+      continue;
+    }
+    if (pg.rhs_slot >= guards.frame_literals.size()) return false;
+    const int64_t w = guards.frame_literals[pg.rhs_slot];
+    switch (pg.op) {
+      case WpParamOp::kIntAdd:
+      case WpParamOp::kIntSubRhs:
+      case WpParamOp::kIntSubLhs:
+      case WpParamOp::kIntMul: {
+        IntRange xr;
+        if (!read_int_zm(pg.input_slot, pg.input_type, &xr)) return false;
+        const IntRange cr = IntRange::Singleton(w);
+        const CheckedIntRange res =
+            pg.op == WpParamOp::kIntAdd      ? IntRange::Add(xr, cr)
+            : pg.op == WpParamOp::kIntSubRhs ? IntRange::Sub(xr, cr)
+            : pg.op == WpParamOp::kIntSubLhs ? IntRange::Sub(cr, xr)
+                                             : IntRange::Mul(xr, cr);
+        if (!check_int_res(res, pg.int_target)) return false;
+        break;
+      }
+      case WpParamOp::kIntDivMod: {
+        if (w == 0) return false;
+        IntRange xr;
+        if (!read_int_zm(pg.input_slot, pg.input_type, &xr)) return false;
+        if (!IntRange::Div(xr, IntRange::Singleton(w)).overflow_free) {
+          return false;
+        }
+        break;
+      }
+      case WpParamOp::kDblAddSub:
+      case WpParamOp::kDblMul:
+      case WpParamOp::kDblDiv: {
+        const double d = pg.rhs_type == ValueType::kDouble
+                             ? std::bit_cast<double>(w)
+                             : static_cast<double>(w);
+        if (!std::isfinite(d)) return false;
+        if (pg.op == WpParamOp::kDblDiv && d == 0.0) return false;
+        DoubleRange xr;
+        if (!read_dbl_zm(pg.input_slot, pg.input_type, &xr)) return false;
+        const DoubleRange cr = DoubleRange::Singleton(d);
+        if (pg.op == WpParamOp::kDblAddSub) {
+          if (!check_dbl_res(DoubleRange::Add(xr, cr), pg.dbl_target) ||
+              !check_dbl_res(DoubleRange::Sub(xr, cr), pg.dbl_target)) {
+            return false;
+          }
+        } else if (pg.op == WpParamOp::kDblMul) {
+          if (!check_dbl_res(DoubleRange::Mul(xr, cr), pg.dbl_target)) {
+            return false;
+          }
+        } else {
+          if (!check_dbl_res(DoubleRange::Div(xr, cr), pg.dbl_target)) {
+            return false;
+          }
+        }
+        break;
+      }
+      case WpParamOp::kDblMulSlots:
+        break;
+    }
+  }
   return true;
 }
 
@@ -2718,6 +2907,20 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
 
   std::vector<WpSlotGuard> by_slot(program.num_inputs);
   std::vector<uint8_t> slot_used(program.num_inputs, 0);
+  std::vector<WpFrameSlotGuard> by_frame_slot(program.num_frame_slots);
+  std::vector<uint8_t> frame_slot_used(program.num_frame_slots, 0);
+  auto record_frame_nonzero = [&](uint32_t slot, ValueType ty) {
+    if (slot >= by_frame_slot.size()) {
+      covered = false;
+      return;
+    }
+    WpFrameSlotGuard& fg = by_frame_slot[slot];
+    fg.frame_slot = slot;
+    fg.type = ty;
+    fg.require_nonzero = true;
+    if (ty == ValueType::kDouble) fg.require_finite_no_nan = true;
+    frame_slot_used[slot] = 1;
+  };
 
   for (size_t i = n; i-- > 0;) {
     if (!meta[i].IsLive()) continue;
@@ -2782,10 +2985,47 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
       }
       case Kind::kNull:
         break;
-      case Kind::kFrameSlot:
-        // Query-bound slot values are unknown at compile time without a frame.
-        if (has_int_req || has_dbl_req) covered = false;
+      case Kind::kFrameSlot: {
+        if (has_int_req || has_dbl_req) {
+          if (inst.lhs >= by_frame_slot.size()) {
+            covered = false;
+            break;
+          }
+          WpFrameSlotGuard& fg = by_frame_slot[inst.lhs];
+          fg.frame_slot = inst.lhs;
+          fg.type = inst.type;
+          if (has_int_req) {
+            if (!IsIntegerLike(inst.type)) {
+              covered = false;
+              break;
+            }
+            fg.int_bounds = IntRange::Intersect(fg.int_bounds, eff_ir);
+            fg.require_bool_canonical =
+                fg.require_bool_canonical || cur.need_bool;
+            if (fg.int_bounds.is_empty) covered = false;
+          }
+          if (has_dbl_req) {
+            if (inst.type != ValueType::kDouble) {
+              covered = false;
+              break;
+            }
+            fg.require_finite_no_nan = true;
+            if (cur.dr.IsFiniteNoNan()) {
+              if (!fg.double_bounds.IsFiniteNoNan()) {
+                fg.double_bounds = cur.dr;
+              } else if (!fg.double_bounds.is_empty) {
+                const double lo = std::max(fg.double_bounds.lo, cur.dr.lo);
+                const double hi = std::min(fg.double_bounds.hi, cur.dr.hi);
+                fg.double_bounds = lo > hi ? DoubleRange::Empty()
+                                           : DoubleRange::Finite(lo, hi);
+              }
+              if (fg.double_bounds.is_empty) covered = false;
+            }
+          }
+          frame_slot_used[inst.lhs] = 1;
+        }
         break;
+      }
       case Kind::kCheckBool:
         reqs[inst.lhs].need_bool = true;
         tighten_int(inst.lhs,
@@ -2918,6 +3158,10 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
           }
           const auto lc = Int64ImmValue(program, inst.lhs);
           const auto rc = Int64ImmValue(program, inst.rhs);
+          const bool l_in = li.kind == Kind::kInput;
+          const bool r_in = ri.kind == Kind::kInput;
+          const bool l_fs = li.kind == Kind::kFrameSlot;
+          const bool r_fs = ri.kind == Kind::kFrameSlot;
           if (inst.op == kAdd) {
             if (rc) {
               tighten_int(inst.lhs, ClampInt128Range(I128{target.lo} - *rc,
@@ -2925,6 +3169,24 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
             } else if (lc) {
               tighten_int(inst.rhs, ClampInt128Range(I128{target.lo} - *lc,
                                                      I128{target.hi} - *lc));
+            } else if (l_in && r_fs) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntAdd,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+                  .int_target = target,
+              });
+            } else if (l_fs && r_in) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntAdd,
+                  .input_slot = ri.lhs,
+                  .rhs_slot = li.lhs,
+                  .input_type = ri.type,
+                  .rhs_type = li.type,
+                  .int_target = target,
+              });
             } else {
               const I128 lh = CeilDivPos(I128{target.lo}, 2);
               const I128 hh = FloorDivPos(I128{target.hi}, 2);
@@ -2941,6 +3203,24 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
             } else if (lc) {
               tighten_int(inst.rhs, ClampInt128Range(I128{*lc} - target.hi,
                                                      I128{*lc} - target.lo));
+            } else if (l_in && r_fs) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntSubRhs,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+                  .int_target = target,
+              });
+            } else if (l_fs && r_in) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntSubLhs,
+                  .input_slot = ri.lhs,
+                  .rhs_slot = li.lhs,
+                  .input_type = ri.type,
+                  .rhs_type = li.type,
+                  .int_target = target,
+              });
             } else if (target.lo <= 0 && target.hi >= 0) {
               const I128 m =
                   std::min(-I128{target.lo}, I128{target.hi}) / I128{2};
@@ -2971,24 +3251,74 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
               mul_const(inst.lhs, *rc);
             } else if (lc) {
               mul_const(inst.rhs, *lc);
+            } else if (l_in && r_fs) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntMul,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+                  .int_target = target,
+              });
+            } else if (l_fs && r_in) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntMul,
+                  .input_slot = ri.lhs,
+                  .rhs_slot = li.lhs,
+                  .input_type = ri.type,
+                  .rhs_type = li.type,
+                  .int_target = target,
+              });
             } else if (target.IsFull()) {
               const IntRange i32 =
                   IntRange::Bounded(std::numeric_limits<int32_t>::min(),
                                     std::numeric_limits<int32_t>::max());
               tighten_int(inst.lhs, i32);
               tighten_int(inst.rhs, i32);
+            } else if (target.lo <= 0 && target.hi >= 0) {
+              const I128 m = std::min(-I128{target.lo}, I128{target.hi});
+              const double sd = std::floor(std::sqrt(static_cast<double>(m)));
+              int64_t s = static_cast<int64_t>(std::min<double>(
+                  sd,
+                  static_cast<double>(std::numeric_limits<int32_t>::max())));
+              while (s > 0 && I128{s} * I128{s} > m) --s;
+              if (s >= 1) {
+                const IntRange sr = IntRange::Bounded(-s, s);
+                tighten_int(inst.lhs, sr);
+                tighten_int(inst.rhs, sr);
+              } else {
+                covered = false;
+              }
             } else {
               covered = false;
             }
             break;
           }
-          if (inst.op == kModulo && inst.type == ValueType::kInt64 && rc &&
-              *rc != 0 && target.IsFull()) {
-            if (*rc == -1) {
-              tighten_int(inst.lhs, IntRange::Bounded(IntRange::kMin + 1,
-                                                      IntRange::kMax));
+          if (inst.op == kModulo && inst.type == ValueType::kInt64 &&
+              target.IsFull()) {
+            if (rc && *rc != 0) {
+              if (*rc == -1) {
+                tighten_int(inst.lhs, IntRange::Bounded(IntRange::kMin + 1,
+                                                        IntRange::kMax));
+              }
+              break;
             }
-            break;
+            if (r_fs && ri.type == ValueType::kInt64) {
+              if (l_in) {
+                out.param_guards.push_back(WpParamGuard{
+                    .op = WpParamOp::kIntDivMod,
+                    .input_slot = li.lhs,
+                    .rhs_slot = ri.lhs,
+                    .input_type = li.type,
+                    .rhs_type = ri.type,
+                });
+              } else {
+                record_frame_nonzero(ri.lhs, ri.type);
+                tighten_int(inst.lhs, IntRange::Bounded(IntRange::kMin + 1,
+                                                        IntRange::kMax));
+              }
+              break;
+            }
           }
           if ((inst.op == kShiftLeft || inst.op == kShiftRight) &&
               inst.type == ValueType::kInt64 && !has_int_req) {
@@ -3016,15 +3346,73 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
               covered = false;
             }
           };
+          const bool l_num =
+              li.type == ValueType::kDouble || li.type == ValueType::kInt64;
+          const bool r_num =
+              ri.type == ValueType::kDouble || ri.type == ValueType::kInt64;
           if (inst.op == kAdd || inst.op == kSubtract) {
-            push_dbl_op(inst.lhs, sym * 0.5);
-            push_dbl_op(inst.rhs, sym * 0.5);
+            if (li.kind == Kind::kInput && ri.kind == Kind::kFrameSlot &&
+                l_num && r_num) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kDblAddSub,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+                  .dbl_target = sym,
+              });
+            } else if (li.kind == Kind::kFrameSlot && ri.kind == Kind::kInput &&
+                       l_num && r_num) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kDblAddSub,
+                  .input_slot = ri.lhs,
+                  .rhs_slot = li.lhs,
+                  .input_type = ri.type,
+                  .rhs_type = li.type,
+                  .dbl_target = sym,
+              });
+            } else {
+              push_dbl_op(inst.lhs, sym * 0.5);
+              push_dbl_op(inst.rhs, sym * 0.5);
+            }
             break;
           }
           if (inst.op == kMultiply) {
-            const double b = std::sqrt(sym) * 0.5;
-            push_dbl_op(inst.lhs, b);
-            push_dbl_op(inst.rhs, b);
+            if (li.kind == Kind::kInput && ri.kind == Kind::kFrameSlot &&
+                l_num && r_num) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kDblMul,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+                  .dbl_target = sym,
+              });
+            } else if (li.kind == Kind::kFrameSlot && ri.kind == Kind::kInput &&
+                       l_num && r_num) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kDblMul,
+                  .input_slot = ri.lhs,
+                  .rhs_slot = li.lhs,
+                  .input_type = ri.type,
+                  .rhs_type = li.type,
+                  .dbl_target = sym,
+              });
+            } else if (li.kind == Kind::kInput && ri.kind == Kind::kInput &&
+                       l_num && r_num) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kDblMulSlots,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+                  .dbl_target = sym,
+              });
+            } else {
+              const double b = std::sqrt(sym) * 0.5;
+              push_dbl_op(inst.lhs, b);
+              push_dbl_op(inst.rhs, b);
+            }
             break;
           }
           if (inst.op == kDivide && ri.kind == Kind::kImm) {
@@ -3038,6 +3426,17 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
               push_dbl_op(inst.lhs, b);
               break;
             }
+          } else if (inst.op == kDivide && li.kind == Kind::kInput &&
+                     ri.kind == Kind::kFrameSlot && l_num && r_num) {
+            out.param_guards.push_back(WpParamGuard{
+                .op = WpParamOp::kDblDiv,
+                .input_slot = li.lhs,
+                .rhs_slot = ri.lhs,
+                .input_type = li.type,
+                .rhs_type = ri.type,
+                .dbl_target = sym,
+            });
+            break;
           }
         }
         if (meta[i].MayError() || has_int_req || has_dbl_req) covered = false;
@@ -3059,8 +3458,25 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
                    inst.arity == 2 && inst.type == ValueType::kInt64 &&
                    !has_int_req) {
           const auto rc = Int64ImmValue(program, inst.rhs);
+          const Inst& li = program.code[inst.lhs];
+          const Inst& ri = program.code[inst.rhs];
           if (rc && *rc != 0) {
             if (*rc == -1) {
+              tighten_int(inst.lhs, IntRange::Bounded(IntRange::kMin + 1,
+                                                      IntRange::kMax));
+            }
+          } else if (ri.kind == Kind::kFrameSlot &&
+                     ri.type == ValueType::kInt64) {
+            if (li.kind == Kind::kInput) {
+              out.param_guards.push_back(WpParamGuard{
+                  .op = WpParamOp::kIntDivMod,
+                  .input_slot = li.lhs,
+                  .rhs_slot = ri.lhs,
+                  .input_type = li.type,
+                  .rhs_type = ri.type,
+              });
+            } else {
+              record_frame_nonzero(ri.lhs, ri.type);
               tighten_int(inst.lhs, IntRange::Bounded(IntRange::kMin + 1,
                                                       IntRange::kMax));
             }
@@ -3144,6 +3560,9 @@ StageWpGuard ComputeStageWpGuard(const LambScalar& program) {
 
   for (size_t s = 0; s < by_slot.size(); ++s) {
     if (slot_used[s] != 0) out.slots.push_back(by_slot[s]);
+  }
+  for (size_t s = 0; s < by_frame_slot.size(); ++s) {
+    if (frame_slot_used[s] != 0) out.frame_slots.push_back(by_frame_slot[s]);
   }
   out.covers_all_checks = covered;
   return out;
