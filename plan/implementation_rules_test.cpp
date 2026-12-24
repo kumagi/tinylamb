@@ -4490,6 +4490,134 @@ TEST_F(ImplementationRulesTest,
 }
 
 TEST_F(ImplementationRulesTest,
+       FactorJoinDetectsImpliedSameEcTriangleOnlyWhenMatched) {
+  const std::string path = "fj_implied_ec_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx,
+                        Schema("ci_cust", {Column("c_id", ValueType::kInt64),
+                                           Column("c_seg", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(ctx,
+                        Schema("ci_ord", {Column("o_id", ValueType::kInt64),
+                                          Column("o_cust", ValueType::kInt64),
+                                          Column("o_stat", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(
+              ctx, Schema("ci_line_eq", {Column("l_ord", ValueType::kInt64),
+                                         Column("l_cust", ValueType::kInt64)}))
+            .GetStatus());
+    ASSERT_SUCCESS(
+        db->CreateTable(
+              ctx, Schema("ci_line_ind", {Column("l_ord", ValueType::kInt64),
+                                          Column("l_cust", ValueType::kInt64)}))
+            .GetStatus());
+    ASSIGN_OR_ASSERT_FAIL(Table, tc, db->GetTable(ctx, "ci_cust"));
+    ASSIGN_OR_ASSERT_FAIL(Table, to, db->GetTable(ctx, "ci_ord"));
+    ASSIGN_OR_ASSERT_FAIL(Table, teq, db->GetTable(ctx, "ci_line_eq"));
+    ASSIGN_OR_ASSERT_FAIL(Table, tind, db->GetTable(ctx, "ci_line_ind"));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(
+          tc.Insert(ctx.txn_, Row({Value(i), Value(i % 2)})).GetStatus());
+    }
+    for (int64_t i = 0; i < 400; ++i) {
+      const int64_t oc = i % 200;
+      ASSERT_SUCCESS(
+          to.Insert(ctx.txn_, Row({Value(i), Value(oc), Value(i % 2)}))
+              .GetStatus());
+    }
+    for (int64_t i = 0; i < 800; ++i) {
+      const int64_t oid = i % 400;
+      const int64_t oc = oid % 200;
+      ASSERT_SUCCESS(
+          teq.Insert(ctx.txn_, Row({Value(oid), Value(oc)})).GetStatus());
+      ASSERT_SUCCESS(
+          tind.Insert(ctx.txn_,
+                      Row({Value(oid), Value((oc + 1 + (i / 400)) % 200)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext st = db->BeginContext();
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "ci_cust"));
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "ci_ord"));
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "ci_line_eq"));
+    ASSERT_SUCCESS(db->RefreshStatistics(st, "ci_line_ind"));
+    ASSERT_SUCCESS(st.PreCommit());
+  }
+  TransactionContext ctx = db->BeginContext();
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, ctx.GetTable("ci_cust"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, to, ctx.GetTable("ci_ord"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, teq,
+                          ctx.GetTable("ci_line_eq"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tind,
+                          ctx.GetTable("ci_line_ind"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, rsc,
+                          ctx.GetStats("ci_cust"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, rso,
+                          ctx.GetStats("ci_ord"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, rseq,
+                          ctx.GetStats("ci_line_eq"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, rsind,
+                          ctx.GetStats("ci_line_ind"));
+    auto strip = [](const TableStatistics& in) {
+      auto out = std::make_shared<TableStatistics>(in);
+      out->SetExtendedStats({});
+      return out;
+    };
+    const auto sc = strip(*rsc);
+    const auto so = strip(*rso);
+    const auto seq = strip(*rseq);
+    const auto sind = strip(*rsind);
+
+    const auto eval_tri = [&](const std::string& lrel,
+                              const std::shared_ptr<Table>& ltbl,
+                              const std::shared_ptr<TableStatistics>& lst) {
+      const Expression e_lo = BinaryExpressionExp(
+          ColumnValueExp(lrel + ".l_ord"), BinaryOperation::kEquals,
+          ColumnValueExp("ci_ord.o_id"));
+      const Expression e_oc = BinaryExpressionExp(
+          ColumnValueExp("ci_ord.o_cust"), BinaryOperation::kEquals,
+          ColumnValueExp("ci_cust.c_id"));
+      const Expression e_lc = BinaryExpressionExp(
+          ColumnValueExp(lrel + ".l_cust"), BinaryOperation::kEquals,
+          ColumnValueExp("ci_cust.c_id"));
+      cascades::Memo m;
+      EXPECT_TRUE(m.TryBuild({lrel, "ci_ord", "ci_cust"},
+                             {{e_lo, {lrel, "ci_ord"}},
+                              {e_oc, {"ci_ord", "ci_cust"}},
+                              {e_lc, {lrel, "ci_cust"}}})
+                      .HasValue());
+      cascades::RuleContext rctx;
+      rctx.transaction = &ctx;
+      rctx.tables = {{lrel, ltbl}, {"ci_ord", to}, {"ci_cust", tc}};
+      rctx.statistics = {{lrel, lst}, {"ci_ord", so}, {"ci_cust", sc}};
+      auto cache = MakeJoinCeCache();
+      EXPECT_TRUE(PrimeJoinCeCache(*cache, m, {lrel, "ci_ord", "ci_cust"},
+                                   {e_lo, e_oc, e_lc}, rctx, false));
+      return EvalCachedJoinCeAndLpBound(
+          *cache, m.RelBits({lrel, "ci_ord", "ci_cust"}), true, false);
+    };
+
+    const JoinCeOutcome o_eq = eval_tri("ci_line_eq", teq, seq);
+    const JoinCeOutcome o_ind = eval_tri("ci_line_ind", tind, sind);
+
+    EXPECT_EQ(o_eq.ce.source, JoinCeSource::kFactorJoin);
+    EXPECT_EQ(o_ind.ce.source, JoinCeSource::kFactorJoin);
+    EXPECT_GT(o_eq.ce.rows, 400.0);
+    EXPECT_LT(o_ind.ce.rows, 50.0);
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+  db->DeleteAll();
+}
+
+TEST_F(ImplementationRulesTest,
        CoveringInListUsesIndexOnlyScanAndNonLeadingUsesSkipScan) {
   const std::string path = "in_skip_4c3a_" + RandomString(12);
   ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));

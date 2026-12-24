@@ -1602,7 +1602,174 @@ std::optional<double> EstimateSubsetFactorJoin(
     }
   }
 
-  // Build BFS spanning tree rooted at the node with highest degree (bridge).
+  // Detect implied same-EC correlations across edges of cyclic subsets using
+  // in-memory row-sample overlap (zero I/O): if an edge (u, v, ec_t) connects
+  // two relations that both carry columns in another EC `ec_x`, and `u.col_t =
+  // v.col_t` functionally agrees on `u.col_x = v.col_x` with zero mismatches
+  // across >= 16 distinct overlapping join keys, then `ec_t` bridges `ec_x`.
+  struct ImpliedSameEcEdge {
+    uint8_t u{0};
+    uint8_t v{0};
+    uint8_t ec_t{0};
+    uint8_t ec_x{0};
+  };
+  std::vector<ImpliedSameEcEdge> implied_same_ec;
+  std::vector<uint8_t> implied_incident(n, 0);
+  if (n >= 3 && sub_eqs.size() >= n) {
+    struct SampleEntry {
+      Value kt;
+      Value kx;
+      bool ambiguous{false};
+      bool matched{false};
+    };
+    const auto check_dir = [&](uint8_t a, uint8_t b, uint8_t ec_t, uint8_t ec_x,
+                               bool filtered) -> int {
+      const JoinCeRelSnap& ra = snap.rels[sub_rels[a]];
+      const JoinCeRelSnap& rb = snap.rels[sub_rels[b]];
+      const auto& rsd_a = ra.stats->RowSampleDataPtr();
+      const auto& rsd_b = rb.stats->RowSampleDataPtr();
+      if (!rsd_a || !rsd_b || rsd_a->rows.empty() || rsd_b->rows.empty()) {
+        return 0;
+      }
+      const auto at = static_cast<size_t>(rel_ec_slot[a][ec_t]);
+      const auto ax = static_cast<size_t>(rel_ec_slot[a][ec_x]);
+      const auto bt = static_cast<size_t>(rel_ec_slot[b][ec_t]);
+      const auto bx = static_cast<size_t>(rel_ec_slot[b][ec_x]);
+      if (rsd_a->IsColumnElided(at) || rsd_a->IsColumnElided(ax) ||
+          rsd_b->IsColumnElided(bt) || rsd_b->IsColumnElided(bx)) {
+        return 0;
+      }
+      if (filtered) {
+        EnsureFilteredRowSample(ra);
+        EnsureFilteredRowSample(rb);
+        if (!ra.sample->usable || !rb.sample->usable ||
+            ra.sample->surviving_rows.empty() ||
+            rb.sample->surviving_rows.empty()) {
+          return 0;
+        }
+      }
+      const Collation coll_t = doms[ec_t].coll;
+      const Collation coll_x = doms[ec_x].coll;
+      const bool trunc_a = rsd_a->HasAnyCellTruncated();
+      const bool trunc_b = rsd_b->HasAnyCellTruncated();
+      const size_t ncols_a = ra.eval_schema.ColumnCount();
+      const size_t ncols_b = rb.eval_schema.ColumnCount();
+      const size_t nb =
+          filtered ? rb.sample->surviving_rows.size() : rsd_b->rows.size();
+      const size_t na =
+          filtered ? ra.sample->surviving_rows.size() : rsd_a->rows.size();
+      std::unordered_map<uint64_t, std::vector<SampleEntry>> bmap;
+      bmap.reserve(std::min<size_t>(nb, 4096));
+      for (size_t i = 0; i < nb; ++i) {
+        const size_t ri = filtered ? rb.sample->surviving_rows[i] : i;
+        if (trunc_b && (rsd_b->IsCellTruncated(ri, bt, ncols_b) ||
+                        rsd_b->IsCellTruncated(ri, bx, ncols_b))) {
+          continue;
+        }
+        const Row& row = rsd_b->rows[ri];
+        if (row.Count() != ncols_b) {
+          continue;
+        }
+        const Value& vt = row[bt];
+        const Value& vx = row[bx];
+        if (IsNullOrNan(vt) || IsNullOrNan(vx)) {
+          continue;
+        }
+        const uint64_t h =
+            StatsHashValueV9(vt, static_cast<uint8_t>(coll_t), kFjBinSeed);
+        auto& bucket = bmap[h];
+        bool found = false;
+        for (SampleEntry& e : bucket) {
+          if (CompareUnderCollation(e.kt, vt, coll_t) == 0) {
+            if (CompareUnderCollation(e.kx, vx, coll_x) != 0) {
+              e.ambiguous = true;
+            }
+            found = true;
+            break;
+          }
+        }
+        if (!found) {
+          bucket.push_back(SampleEntry{vt, vx, false, false});
+        }
+      }
+      if (bmap.empty()) {
+        return 0;
+      }
+      size_t matched_distinct = 0;
+      bool saw_ambiguous = false;
+      for (size_t i = 0; i < na; ++i) {
+        const size_t ri = filtered ? ra.sample->surviving_rows[i] : i;
+        if (trunc_a && (rsd_a->IsCellTruncated(ri, at, ncols_a) ||
+                        rsd_a->IsCellTruncated(ri, ax, ncols_a))) {
+          continue;
+        }
+        const Row& row = rsd_a->rows[ri];
+        if (row.Count() != ncols_a) {
+          continue;
+        }
+        const Value& vt = row[at];
+        const Value& vx = row[ax];
+        if (IsNullOrNan(vt) || IsNullOrNan(vx)) {
+          continue;
+        }
+        const uint64_t h =
+            StatsHashValueV9(vt, static_cast<uint8_t>(coll_t), kFjBinSeed);
+        const auto it = bmap.find(h);
+        if (it == bmap.end()) {
+          continue;
+        }
+        for (SampleEntry& e : it->second) {
+          if (CompareUnderCollation(e.kt, vt, coll_t) == 0) {
+            if (e.ambiguous) {
+              saw_ambiguous = true;
+              break;
+            }
+            if (CompareUnderCollation(e.kx, vx, coll_x) != 0) {
+              return -1;
+            }
+            if (!e.matched) {
+              e.matched = true;
+              ++matched_distinct;
+            }
+            break;
+          }
+        }
+      }
+      return (!saw_ambiguous && matched_distinct >= 16)
+                 ? 1
+                 : (saw_ambiguous ? 2 : 0);
+    };
+    for (const JoinCeEq& eq : sub_eqs) {
+      const uint8_t u = g2s[eq.r1];
+      const uint8_t v = g2s[eq.r2];
+      const uint8_t ec_t = root_ec[dfind(find_n(u, eq.c1))];
+      for (size_t ec_x = 0; ec_x < num_ecs; ++ec_x) {
+        if (ec_x == ec_t || rel_ec_slot[u][ec_x] < 0 ||
+            rel_ec_slot[v][ec_x] < 0) {
+          continue;
+        }
+        const auto ex = static_cast<uint8_t>(ec_x);
+        int res = check_dir(u, v, ec_t, ex, /*filtered=*/true);
+        if (res == 2) {
+          res = check_dir(v, u, ec_t, ex, /*filtered=*/true);
+        }
+        if (res == 0 || res == 2) {
+          res = check_dir(u, v, ec_t, ex, /*filtered=*/false);
+          if (res == 2) {
+            res = check_dir(v, u, ec_t, ex, /*filtered=*/false);
+          }
+        }
+        if (res == 1) {
+          implied_same_ec.push_back(ImpliedSameEcEdge{u, v, ec_t, ex});
+          ++implied_incident[u];
+          ++implied_incident[v];
+        }
+      }
+    }
+  }
+
+  // Build BFS spanning tree rooted at the node with highest implied-edge
+  // incidence (then degree) so implied bridge edges stay in the tree.
   struct TreeEdge {
     uint8_t child{0};
     uint8_t ec{0};
@@ -1617,7 +1784,9 @@ std::optional<double> EstimateSubsetFactorJoin(
   }
   uint8_t root = 0;
   for (uint8_t i = 1; i < n; ++i) {
-    if (adj[i].size() > adj[root].size()) {
+    if (implied_incident[i] > implied_incident[root] ||
+        (implied_incident[i] == implied_incident[root] &&
+         adj[i].size() > adj[root].size())) {
       root = i;
     }
   }
@@ -1665,6 +1834,12 @@ std::optional<double> EstimateSubsetFactorJoin(
         parent_ec[v] = ec;
         children[u].push_back(TreeEdge{v, ec});
         ec_union(ec, u, v);
+        for (const ImpliedSameEcEdge& ie : implied_same_ec) {
+          if (ie.ec_t == ec &&
+              ((ie.u == u && ie.v == v) || (ie.u == v && ie.v == u))) {
+            ec_union(ie.ec_x, u, v);
+          }
+        }
         order.push_back(v);
       } else if (parent[u] != static_cast<int8_t>(v) && u < v) {
         extra_edges.emplace_back(u, v, ec);
