@@ -9912,12 +9912,117 @@ Status InterpretNumericRoots(const TileView& input,
       });
 }
 
+namespace {
+bool BatchSatisfiesGuardedStage(const TileView& input,
+                                std::span<const size_t> slot_inputs,
+                                const GuardedStageKernel& gs) {
+  if (gs.bounds.size() != slot_inputs.size()) return false;
+  for (size_t s = 0; s < gs.bounds.size(); ++s) {
+    const auto& sb = gs.bounds[s];
+    if (!sb.active) continue;
+    const ZoneMap* zm = input.ZoneMapAt(slot_inputs[s]);
+    if (!zm || !zm->EnvelopeTrusted() || (sb.no_null && zm->NullCount() != 0))
+      return false;
+    if (zm->ValueCount() == 0) continue;
+    if (!zm->Minimum() || !zm->Maximum() || zm->Minimum()->type != sb.type ||
+        zm->Maximum()->type != sb.type)
+      return false;
+    if (sb.type == ValueType::kDouble) {
+      if (zm->HasNan() || zm->Minimum()->value.double_value < sb.dlo ||
+          zm->Maximum()->value.double_value > sb.dhi)
+        return false;
+    } else {
+      if (zm->Minimum()->IsUnsigned() || zm->Maximum()->IsUnsigned() ||
+          zm->Minimum()->value.int_value < sb.lo ||
+          zm->Maximum()->value.int_value > sb.hi)
+        return false;
+    }
+  }
+  return true;
+}
+
+void TryBuildGuardedStage(const TileView& input,
+                          const LambProjectionStage::Bound& stage,
+                          const StageProgram* sp, bool is_selection,
+                          bool compile_on_miss, const JitCompileSink& sink,
+                          std::optional<GuardedStageKernel>* out) {
+  if (platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) return;
+  const size_t nslots = stage.stage.inputs.size();
+  std::vector<const ZoneMap*> zms(nslots, nullptr);
+  std::vector<Guard<const ZoneMap*>> g_zms;
+  std::vector<GuardedStageKernel::SlotBound> bounds(nslots);
+  bool any_zm = false;
+  g_zms.reserve(nslots);
+  for (size_t s = 0; s < nslots; ++s) {
+    const ZoneMap* zm = input.ZoneMapAt(stage.stage.inputs[s]);
+    if (zm && zm->EnvelopeTrusted() && zm->ValueCount() > 0 && zm->Minimum() &&
+        zm->Maximum() && zm->Minimum()->type == zm->Maximum()->type) {
+      const ValueType vt = zm->Minimum()->type;
+      if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
+          vt == ValueType::kTime) {
+        if (zm->Minimum()->IsUnsigned() || zm->Maximum()->IsUnsigned()) {
+          g_zms.emplace_back(nullptr);
+          continue;
+        }
+        bounds[s] = {.type = vt,
+                     .lo = zm->Minimum()->value.int_value,
+                     .hi = zm->Maximum()->value.int_value,
+                     .no_null = zm->NullCount() == 0,
+                     .active = true};
+        zms[s] = zm;
+        any_zm = true;
+      } else if (vt == ValueType::kDouble && !zm->HasNan() &&
+                 std::isfinite(zm->Minimum()->value.double_value) &&
+                 std::isfinite(zm->Maximum()->value.double_value)) {
+        bounds[s] = {.type = vt,
+                     .dlo = zm->Minimum()->value.double_value,
+                     .dhi = zm->Maximum()->value.double_value,
+                     .no_null = zm->NullCount() == 0,
+                     .active = true};
+        zms[s] = zm;
+        any_zm = true;
+      }
+    }
+    g_zms.emplace_back(zms[s]);
+  }
+  if (!any_zm) return;
+  StageInputGuards guards{.zone_maps = g_zms};
+  const auto analysis = AnalyzeLambScalar(
+      stage.stage.program, {.root_true_only = is_selection}, guards);
+  const bool guard_unlocks_fact =
+      analysis.used_zone_map_guard &&
+      std::ranges::any_of(analysis.facts, [](const auto& f) {
+        return f.unchecked == FactStrength::kGuarded ||
+               f.date_range_check_free == FactStrength::kGuarded ||
+               f.date_clamp_redundant == FactStrength::kGuarded;
+      });
+  if (!guard_unlocks_fact) return;
+  const LambScalar* prog_ptr = &stage.stage.program;
+  auto gk = is_selection
+                ? (compile_on_miss ? JitInt64Kernels::CompileSelection(
+                                         stage.stage.program, {}, sp, &guards)
+                                   : JitInt64Kernels::LookupSelection(
+                                         stage.stage.program, {}, sp, &guards))
+                : (compile_on_miss
+                       ? JitInt64Kernels::CompileStage(stage.stage.program,
+                                                       nullptr, {}, sp, &guards)
+                       : JitInt64Kernels::LookupStage(
+                             std::span<const LambScalar* const>(&prog_ptr, 1),
+                             nullptr, {}, {}, sp, &guards));
+  if (gk) {
+    if (compile_on_miss) sink.RecordIfFresh(gk);
+    out->emplace(GuardedStageKernel{std::move(bounds), std::move(*gk)});
+  }
+}
+}  // namespace
+
 StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
                                const Schema& schema,
                                const LambProjectionStage::Bound& filter,
                                LambSelectionKernel& binding, size_t threshold,
                                std::vector<uint32_t>& rows,
-                               const StageProgram* stage_program) {
+                               const StageProgram* stage_program,
+                               const JitInt64Kernels* precompiled_kernel) {
   rows.clear();
   const size_t n = input.Size();
   if (input.ColumnCount() != schema.ColumnCount() ||
@@ -9939,8 +10044,8 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
       BindStageInputs(input, filter.stage, views,
                       has_numeric ? &decimals : nullptr)) {
     const JitCompileSink sink = ctx ? ctx->JitSink() : JitCompileSink{};
-    const JitInt64Kernels* kernel = nullptr;
-    if (!HasPackedDecimal(decimals)) {
+    const JitInt64Kernels* kernel = precompiled_kernel;
+    if (kernel == nullptr && !HasPackedDecimal(decimals)) {
       kernel = R4bGate::Resolve(
           binding.rows, binding, n, threshold,
           [&] {
@@ -9952,7 +10057,7 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
                                                      stage_program);
           },
           sink);
-    } else if (threshold != SIZE_MAX) {
+    } else if (kernel == nullptr && threshold != SIZE_MAX) {
       std::call_once(binding.init_decimal, [&] {
         binding.decimal_kernels = std::make_unique<LambDecimalKernelCache>();
       });
@@ -11518,103 +11623,18 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
         return nullptr;
       }()
           : nullptr;
-      auto batch_satisfies_guard =
-          [&](const SharedCompiledProject::GuardedStage& gs) {
-            if (!single || gs.bounds.size() != single->stage.inputs.size())
-              return false;
-            for (size_t s = 0; s < gs.bounds.size(); ++s) {
-              const auto& sb = gs.bounds[s];
-              if (!sb.active) continue;
-              const ZoneMap* zm = input.ZoneMapAt(single->stage.inputs[s]);
-              if (!zm || !zm->EnvelopeTrusted() ||
-                  (sb.no_null && zm->NullCount() != 0))
-                return false;
-              if (zm->ValueCount() == 0) continue;
-              if (!zm->Minimum() || !zm->Maximum() ||
-                  zm->Minimum()->type != sb.type ||
-                  zm->Maximum()->type != sb.type)
-                return false;
-              if (sb.type == ValueType::kDouble) {
-                if (zm->HasNan() ||
-                    zm->Minimum()->value.double_value < sb.dlo ||
-                    zm->Maximum()->value.double_value > sb.dhi)
-                  return false;
-              } else {
-                if (zm->Minimum()->IsUnsigned() ||
-                    zm->Maximum()->IsUnsigned() ||
-                    zm->Minimum()->value.int_value < sb.lo ||
-                    zm->Maximum()->value.int_value > sb.hi)
-                  return false;
-              }
-            }
-            return true;
-          };
       if (single && allow_compile) {
         std::call_once(projection.init_guarded, [&] {
-          if (platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) return;
-          const size_t nslots = single->stage.inputs.size();
-          std::vector<const ZoneMap*> zms(nslots, nullptr);
-          std::vector<Guard<const ZoneMap*>> g_zms;
-          std::vector<SharedCompiledProject::GuardedStage::SlotBound> bounds(
-              nslots);
-          g_zms.reserve(nslots);
-          for (size_t s = 0; s < nslots; ++s) {
-            const ZoneMap* zm = input.ZoneMapAt(single->stage.inputs[s]);
-            if (zm && zm->EnvelopeTrusted() && zm->ValueCount() > 0 &&
-                zm->Minimum() && zm->Maximum() &&
-                zm->Minimum()->type == zm->Maximum()->type) {
-              const ValueType vt = zm->Minimum()->type;
-              if (vt == ValueType::kInt64 || vt == ValueType::kDate ||
-                  vt == ValueType::kTime) {
-                if (zm->Minimum()->IsUnsigned() ||
-                    zm->Maximum()->IsUnsigned()) {
-                  g_zms.emplace_back(nullptr);
-                  continue;
-                }
-                bounds[s] = {.type = vt,
-                             .lo = zm->Minimum()->value.int_value,
-                             .hi = zm->Maximum()->value.int_value,
-                             .no_null = zm->NullCount() == 0,
-                             .active = true};
-                zms[s] = zm;
-              } else if (vt == ValueType::kDouble && !zm->HasNan() &&
-                         std::isfinite(zm->Minimum()->value.double_value) &&
-                         std::isfinite(zm->Maximum()->value.double_value)) {
-                bounds[s] = {.type = vt,
-                             .dlo = zm->Minimum()->value.double_value,
-                             .dhi = zm->Maximum()->value.double_value,
-                             .no_null = zm->NullCount() == 0,
-                             .active = true};
-                zms[s] = zm;
-              }
-            }
-            g_zms.emplace_back(zms[s]);
-          }
-          StageInputGuards guards{.zone_maps = g_zms};
-          const auto analysis =
-              AnalyzeLambScalar(single->stage.program, {}, guards);
-          const bool guard_unlocks_fact =
-              analysis.used_zone_map_guard &&
-              std::ranges::any_of(analysis.facts, [](const auto& f) {
-                return f.unchecked == FactStrength::kGuarded ||
-                       f.date_range_check_free == FactStrength::kGuarded ||
-                       f.date_clamp_redundant == FactStrength::kGuarded;
-              });
-          if (guard_unlocks_fact) {
-            const StageProgram* sp = projection.stage_program.ops.empty()
-                                         ? nullptr
-                                         : &projection.stage_program;
-            if (auto gk = JitInt64Kernels::CompileStage(
-                    single->stage.program, nullptr, {}, sp, &guards)) {
-              sink.RecordIfFresh(gk);
-              projection.guarded_stage.emplace(
-                  SharedCompiledProject::GuardedStage{std::move(bounds),
-                                                      std::move(*gk)});
-            }
-          }
+          const StageProgram* sp = projection.stage_program.ops.empty()
+                                       ? nullptr
+                                       : &projection.stage_program;
+          TryBuildGuardedStage(input, *single, sp, /*is_selection=*/false,
+                               /*compile_on_miss=*/true, sink,
+                               &projection.guarded_stage);
         });
         if (projection.guarded_stage &&
-            batch_satisfies_guard(*projection.guarded_stage)) {
+            BatchSatisfiesGuardedStage(input, single->stage.inputs,
+                                       *projection.guarded_stage)) {
           kernel = &projection.guarded_stage->kernel;
         }
       }
@@ -11754,9 +11774,49 @@ Status FilterOp::EvaluateSelection(PipelineContext* ctx,
   const StageProgram* sp = compiled_->stage_program.ops.empty()
                                ? nullptr
                                : &compiled_->stage_program;
-  const auto selected =
-      SelectStageRows(ctx, input, input_schema_, filter, compiled_->flat,
-                      compiled_->threshold, selection_vector_, sp);
+  const JitInt64Kernels* guarded_kernel = nullptr;
+  std::optional<GuardedStageKernel> hit_guarded;
+  const bool guarded_enabled =
+      compiled_->threshold != SIZE_MAX &&
+      !platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT") &&
+      JitInt64Kernels::Available() && !input.Empty() &&
+      input.ColumnCount() == input_schema_.ColumnCount() &&
+      TileHasLayout(input, input_schema_) &&
+      !HasNumericStageInput(filter.stage.program);
+  if (guarded_enabled) {
+    const bool allow_guarded_compile =
+        compiled_->flat.rows.load(std::memory_order_relaxed) + input.Size() >=
+        compiled_->threshold;
+    const JitCompileSink sink = ctx ? ctx->JitSink() : JitCompileSink{};
+    if (allow_guarded_compile) {
+      std::call_once(compiled_->init_guarded, [&] {
+        TryBuildGuardedStage(input, filter, sp, /*is_selection=*/true,
+                             /*compile_on_miss=*/true, sink,
+                             &compiled_->guarded_stage);
+        compiled_->guarded_ready.store(compiled_->guarded_stage.has_value(),
+                                       std::memory_order_release);
+      });
+      if (compiled_->guarded_ready.load(std::memory_order_acquire) &&
+          BatchSatisfiesGuardedStage(input, filter.stage.inputs,
+                                     *compiled_->guarded_stage)) {
+        guarded_kernel = &compiled_->guarded_stage->kernel;
+      }
+    } else if (compiled_->guarded_ready.load(std::memory_order_acquire) &&
+               BatchSatisfiesGuardedStage(input, filter.stage.inputs,
+                                          *compiled_->guarded_stage)) {
+      guarded_kernel = &compiled_->guarded_stage->kernel;
+    } else {
+      TryBuildGuardedStage(input, filter, sp, /*is_selection=*/true,
+                           /*compile_on_miss=*/false, sink, &hit_guarded);
+      if (hit_guarded && BatchSatisfiesGuardedStage(input, filter.stage.inputs,
+                                                    *hit_guarded)) {
+        guarded_kernel = &hit_guarded->kernel;
+      }
+    }
+  }
+  const auto selected = SelectStageRows(ctx, input, input_schema_, filter,
+                                        compiled_->flat, compiled_->threshold,
+                                        selection_vector_, sp, guarded_kernel);
   if (selected.HasValue()) {
     if (selected.Value())
       compiled_->direct_batches.fetch_add(1, std::memory_order_relaxed);

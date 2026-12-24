@@ -3637,13 +3637,13 @@ bool JitInt64Kernels::WarmStageVariantForTest(uint8_t variant) const noexcept {
 OptK JitInt64Kernels::CompileSelection(
     const LambScalar& filter,
     span<const LambScalar::DecimalInput> decimal_inputs,
-    const StageProgram* stage) {
+    const StageProgram* stage, const StageInputGuards* guards) {
   if (decimal_inputs.empty())
-    return CompileStage(span<const LambScalar* const>{}, &filter, {}, {},
-                        stage);
+    return CompileStage(span<const LambScalar* const>{}, &filter, {}, {}, stage,
+                        guards);
   const span<const LambScalar::DecimalInput> frames[] = {decimal_inputs};
   return CompileStage(span<const LambScalar* const>{}, &filter, {}, frames,
-                      stage);
+                      stage, guards);
 }
 OptK JitInt64Kernels::CompileStage(const LambScalar& program,
                                    const LambScalar* filter,
@@ -3705,12 +3705,13 @@ OptK JitInt64Kernels::CompilePackedSelection(
 OptK JitInt64Kernels::LookupSelection(
     const LambScalar& filter,
     span<const LambScalar::DecimalInput> decimal_inputs,
-    const StageProgram* stage) {
+    const StageProgram* stage, const StageInputGuards* guards) {
   if (decimal_inputs.empty())
-    return LookupStage(span<const LambScalar* const>{}, &filter, {}, {}, stage);
+    return LookupStage(span<const LambScalar* const>{}, &filter, {}, {}, stage,
+                       guards);
   const span<const LambScalar::DecimalInput> frames[] = {decimal_inputs};
   return LookupStage(span<const LambScalar* const>{}, &filter, {}, frames,
-                     stage);
+                     stage, guards);
 }
 OptK JitInt64Kernels::LookupStage(const LambScalar& program,
                                   const LambScalar* filter,
@@ -3723,9 +3724,10 @@ OptK JitInt64Kernels::LookupStage(span<const LambScalar* const> programs,
                                   const LambScalar* filter,
                                   LambScalar::Columns columns,
                                   LambScalar::DecimalInputs decimal_inputs,
-                                  const StageProgram* stage) {
+                                  const StageProgram* stage,
+                                  const StageInputGuards* guards) {
   return Impl::Compile(programs, filter, {}, {}, columns, decimal_inputs,
-                       /*compile_on_miss=*/false, stage);
+                       /*compile_on_miss=*/false, stage, guards);
 }
 OptK JitInt64Kernels::LookupPackedSelection(const LambScalar& predicate,
                                             span<const JitPackedLayout> layouts,

@@ -270,13 +270,27 @@ struct LambSelectionKernel {
   std::unique_ptr<LambDecimalKernelCache> decimal_kernels;
 };
 
+struct GuardedStageKernel {
+  struct SlotBound {
+    ValueType type{ValueType::kNull};
+    int64_t lo{0};
+    int64_t hi{0};
+    double dlo{0.0};
+    double dhi{0.0};
+    bool no_null{false};
+    bool active{false};
+  };
+  std::vector<SlotBound> bounds;
+  JitInt64Kernels kernel;
+};
+
 // Success returns whether LLVM ran. Both modes produce logical positions.
-StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
-                               const Schema& schema,
-                               const LambProjectionStage::Bound& filter,
-                               LambSelectionKernel& binding, size_t threshold,
-                               std::vector<uint32_t>& rows,
-                               const StageProgram* stage_program = nullptr);
+StatusOr<bool> SelectStageRows(
+    PipelineContext* ctx, const TileView& input, const Schema& schema,
+    const LambProjectionStage::Bound& filter, LambSelectionKernel& binding,
+    size_t threshold, std::vector<uint32_t>& rows,
+    const StageProgram* stage_program = nullptr,
+    const JitInt64Kernels* precompiled_kernel = nullptr);
 
 // Lock-free morsel-driven parallel table scan source (`PIPE-02`).
 class ParallelTableScanSource final : public PipelineSource {
@@ -839,6 +853,9 @@ class FilterOp final : public PipelineOperator {
     StageProgram stage_program;
     // The prototype and all its workers belong to one graph activation.
     mutable LambSelectionKernel flat;
+    mutable std::once_flag init_guarded;
+    mutable std::atomic<bool> guarded_ready{false};
+    mutable std::optional<GuardedStageKernel> guarded_stage;
     std::optional<Estimate> estimate;
     mutable std::atomic<uint64_t> input_rows{}, output_rows{};
     mutable std::atomic<size_t> direct_batches{}, fused_batches{};
@@ -956,21 +973,8 @@ class ProjectOp final : public PipelineOperator {
     mutable LambSelectionKernel call_guard_jit;
     std::unique_ptr<LambSelectionKernel[]> output_jit;
     mutable R4bSlot<JitInt64Kernels> wide_slot;
-    struct GuardedStage {
-      struct SlotBound {
-        ValueType type{ValueType::kNull};
-        int64_t lo{0};
-        int64_t hi{0};
-        double dlo{0.0};
-        double dhi{0.0};
-        bool no_null{false};
-        bool active{false};
-      };
-      std::vector<SlotBound> bounds;
-      JitInt64Kernels kernel;
-    };
     mutable std::once_flag init_guarded;
-    mutable std::optional<GuardedStage> guarded_stage;
+    mutable std::optional<GuardedStageKernel> guarded_stage;
     mutable std::once_flag init_wide_decimal;
     mutable std::unique_ptr<LambDecimalKernelCache> wide_decimal_kernels;
     bool fused_stage{false};

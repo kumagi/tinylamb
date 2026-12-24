@@ -97,7 +97,8 @@ class JitInt64Kernels {
   static std::optional<JitInt64Kernels> CompileSelection(
       const LambScalar& filter,
       std::span<const LambScalar::DecimalInput> decimal_inputs = {},
-      const StageProgram* stage = nullptr);
+      const StageProgram* stage = nullptr,
+      const StageInputGuards* guards = nullptr);
   // Map each signed INT64 or DATE input occurrence to one physical column.
   static std::optional<JitInt64Kernels> CompilePackedSelection(
       const LambScalar& predicate, std::span<const JitPackedLayout> layouts,
@@ -122,7 +123,8 @@ class JitInt64Kernels {
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupSelection(
       const LambScalar& filter,
       std::span<const LambScalar::DecimalInput> decimal_inputs = {},
-      const StageProgram* stage = nullptr);
+      const StageProgram* stage = nullptr,
+      const StageInputGuards* guards = nullptr);
   [[nodiscard]] static std::optional<JitInt64Kernels> LookupPackedSelection(
       const LambScalar& predicate, std::span<const JitPackedLayout> layouts,
       std::span<const uint8_t> input_columns);
@@ -134,7 +136,8 @@ class JitInt64Kernels {
       std::span<const LambScalar* const> programs,
       const LambScalar* filter = nullptr, LambScalar::Columns columns = {},
       LambScalar::DecimalInputs decimal_inputs = {},
-      const StageProgram* stage = nullptr);
+      const StageProgram* stage = nullptr,
+      const StageInputGuards* guards = nullptr);
   // Bind one Output per compiled projection in program order. A single
   // multi-root program binds one Output per root in declared order and
   // takes its row and literal inputs only from the first descriptor.

@@ -22498,5 +22498,63 @@ TEST(PipelineP3bTest, PullStreamTileCapsWideStringWireBatches) {
   EXPECT_GT(out.Size(), 0U);
 }
 
+TEST(PipelineP3bTest, FilterOpGuardedSelectionFallsBackOnBoundViolation) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar thr("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+  const Schema schema("t", {Column("x", ValueType::kInt64)});
+  const Expression x = ColumnValueExp(ColumnName("t", "x"));
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(x, BinaryOperation::kAdd, x),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{10})));
+  const auto fstage = LambFilterStage::Match(pred, schema);
+  ASSERT_TRUE(fstage && fstage->predicate);
+  FilterOp op(pred, schema, fstage);
+  auto make_tile = [&](const std::vector<std::optional<int64_t>>& vals,
+                       TileArena& arena, ZoneMap* zm, TileView* out) {
+    DataChunk chunk;
+    for (const auto& v : vals) {
+      chunk.Append(Row({v ? Value(*v) : Value()}));
+      if (v) {
+        zm->Add(Value(*v));
+      } else {
+        zm->AddNulls(1);
+      }
+    }
+    ASSERT_SUCCESS(TileViewFromDataChunk(chunk, arena, out));
+    out->SetZoneMaps({zm});
+  };
+
+  bool exhausted = false;
+  TileArena a1(nullptr, TileArenaBilling::kExternallyAccounted);
+  ZoneMap zm1;
+  TileView t1, out1;
+  make_tile({1, 5, 6, 10}, a1, &zm1, &t1);
+  PipelineContext ctx1(nullptr, QueryMemoryGrant{}, 1);
+  ASSERT_SUCCESS(op.ProcessTile(&ctx1, t1, a1, &out1, &exhausted));
+
+  TileArena a2(nullptr, TileArenaBilling::kExternallyAccounted);
+  ZoneMap zm2;
+  TileView t2, out2;
+  make_tile({std::nullopt, 4, 8, 1000}, a2, &zm2, &t2);
+  PipelineContext ctx2(nullptr, QueryMemoryGrant{}, 1);
+  ASSERT_SUCCESS(op.ProcessTile(&ctx2, t2, a2, &out2, &exhausted));
+
+  TileArena a3(nullptr, TileArenaBilling::kExternallyAccounted);
+  ZoneMap zm3;
+  TileView t3, out3;
+  make_tile({1, std::numeric_limits<int64_t>::max()}, a3, &zm3, &t3);
+  PipelineContext ctx3(nullptr, QueryMemoryGrant{}, 1);
+  const Status st3 = op.ProcessTile(&ctx3, t3, a3, &out3, &exhausted);
+
+  ASSERT_EQ(out1.Size(), 2U);
+  EXPECT_EQ(out1.ValueAt(0, 0), Value(int64_t{6}));
+  EXPECT_EQ(out1.ValueAt(0, 1), Value(int64_t{10}));
+  EXPECT_GT(ctx1.lamb_select_jit_batches.load(), 0U);
+  ASSERT_EQ(out2.Size(), 2U);
+  EXPECT_EQ(out2.ValueAt(0, 0), Value(int64_t{8}));
+  EXPECT_EQ(out2.ValueAt(0, 1), Value(int64_t{1000}));
+  EXPECT_FALSE(st3.ok());
+}
+
 }  // namespace
 }  // namespace tinylamb
