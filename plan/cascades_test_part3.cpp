@@ -3809,6 +3809,111 @@ TEST(CascadesTest,
     search.ExploreForTest(semi);
     EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
   }
+
+  // 4. Derived/unregistered LHS (`Values` / CTE) must validate LHS column
+  // type/collation from resolved `ls` and fail closed on DOUBLE, und:ci, or
+  // unknown columns.
+  {
+    // 4a. Unregistered DOUBLE LHS vs UNIQUE INT64 RHS must NOT fire.
+    Memo memo;
+    (void)memo.Build({"c", "drv"});
+    memo.SetTableSchemas(
+        {{"c", Schema("c", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId c = memo.EnsureGroup({"c"});
+    const GroupId drv = memo.EnsureDerivedGroup({"drv"}, "drv_double");
+    ASSERT_TRUE(memo.AddExpression(
+        drv, LogicalExpression{
+                 .operation = LogicalOperator::kValues,
+                 .values = {Row({Value(1.0)})},
+                 .output_schema = Schema("", {Column(ColumnName("drv", "fk"),
+                                                     ValueType::kDouble)})}));
+    const GroupId semi =
+        memo.EnsureDerivedGroup({"c", "drv"}, "semi_drv_double");
+    ASSERT_TRUE(memo.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {drv, c},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("drv", "fk")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("c", "id")))}));
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(semi);
+    EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+  {
+    // 4b. Unregistered VARCHAR COLLATE 'und:ci' LHS vs binary UNIQUE VARCHAR
+    // RHS must NOT fire.
+    Column ci_fk(ColumnName("drv", "k"), ValueType::kVarChar);
+    ci_fk.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+    Memo memo;
+    (void)memo.Build({"c", "drv"});
+    memo.SetTableSchemas(
+        {{"c", Schema("c", {Column("k", ValueType::kVarChar,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId c = memo.EnsureGroup({"c"});
+    const GroupId drv = memo.EnsureDerivedGroup({"drv"}, "drv_ci");
+    ASSERT_TRUE(memo.AddExpression(
+        drv, LogicalExpression{.operation = LogicalOperator::kValues,
+                               .values = {Row({Value("a")})},
+                               .output_schema = Schema("", {ci_fk})}));
+    const GroupId semi = memo.EnsureDerivedGroup({"c", "drv"}, "semi_drv_ci");
+    ASSERT_TRUE(memo.AddExpression(
+        semi, LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                                .children = {drv, c},
+                                .predicate = BinaryExpressionExp(
+                                    ColumnValueExp(ColumnName("drv", "k")),
+                                    BinaryOperation::kEquals,
+                                    ColumnValueExp(ColumnName("c", "k")))}));
+    SearchEngine search(std::move(memo), RuleSet::Default());
+    search.ExploreForTest(semi);
+    EXPECT_FALSE(search.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
+  {
+    // 4c. Unregistered matching INT64 LHS vs UNIQUE INT64 RHS fires cleanly,
+    // while missing LHS column fails closed.
+    Memo memo;
+    (void)memo.Build({"c", "drv"});
+    memo.SetTableSchemas(
+        {{"c", Schema("c", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey))})}});
+    const GroupId c = memo.EnsureGroup({"c"});
+    const GroupId drv = memo.EnsureDerivedGroup({"drv"}, "drv_i64");
+    ASSERT_TRUE(memo.AddExpression(
+        drv, LogicalExpression{
+                 .operation = LogicalOperator::kValues,
+                 .values = {Row({Value(int64_t{1})})},
+                 .output_schema = Schema("", {Column(ColumnName("drv", "fk"),
+                                                     ValueType::kInt64)})}));
+    const GroupId semi_ok =
+        memo.EnsureDerivedGroup({"c", "drv"}, "semi_drv_i64_ok");
+    ASSERT_TRUE(memo.AddExpression(
+        semi_ok,
+        LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                          .children = {drv, c},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("drv", "fk")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("c", "id")))}));
+    SearchEngine search_ok(memo, RuleSet::Default());
+    search_ok.ExploreForTest(semi_ok);
+    EXPECT_TRUE(search_ok.AppliedRuleNames().contains("unique_semi_to_inner"));
+
+    const GroupId semi_missing =
+        memo.EnsureDerivedGroup({"c", "drv"}, "semi_drv_missing_col");
+    ASSERT_TRUE(memo.AddExpression(
+        semi_missing,
+        LogicalExpression{.operation = LogicalOperator::kSemiJoin,
+                          .children = {drv, c},
+                          .predicate = BinaryExpressionExp(
+                              ColumnValueExp(ColumnName("drv", "ghost")),
+                              BinaryOperation::kEquals,
+                              ColumnValueExp(ColumnName("c", "id")))}));
+    SearchEngine search_missing(std::move(memo), RuleSet::Default());
+    search_missing.ExploreForTest(semi_missing);
+    EXPECT_FALSE(
+        search_missing.AppliedRuleNames().contains("unique_semi_to_inner"));
+  }
 }
 
 TEST(CascadesTest, EagerAggLeftOuterRightCountUsesCoalesceAndCrossKeys) {

@@ -6858,7 +6858,8 @@ bool GroupPreservesSingleTableUniqueness(  // NOLINT(misc-no-recursion)
 }
 
 bool HasUniqueRightKeyEquality(const Memo& memo, const Expr& pred,
-                               const StrVec& lr, const std::string& rrel) {
+                               const StrVec& lr, const Schema& ls,
+                               const std::string& rrel) {
   if (!pred || lr.empty() || rrel.empty()) {
     return false;
   }
@@ -6892,14 +6893,17 @@ bool HasUniqueRightKeyEquality(const Memo& memo, const Expr& pred,
         CollationOf(uc->GetCollation()) == Collation::kCaseInsensitive) {
       continue;
     }
-    if (memo.GetTableSchemas().contains(lc.schema)) {
-      const Column* oc = FindCol(memo, lc.schema, lc.name);
-      if (oc == nullptr || uc->Type() != oc->Type() ||
-          uc->IsUnsigned() != oc->IsUnsigned() ||
-          uc->GetCollation() != oc->GetCollation() ||
-          CollationOf(oc->GetCollation()) == Collation::kCaseInsensitive) {
-        continue;
-      }
+    const Column* oc = nullptr;
+    if (const int off = ls.Offset(lc); off >= 0) {
+      oc = &ls.GetColumn(static_cast<size_t>(off));
+    } else {
+      oc = FindCol(memo, lc.schema, lc.name);
+    }
+    if (oc == nullptr || uc->Type() != oc->Type() ||
+        uc->IsUnsigned() != oc->IsUnsigned() ||
+        uc->GetCollation() != oc->GetCollation() ||
+        CollationOf(oc->GetCollation()) == Collation::kCaseInsensitive) {
+      continue;
     }
     if (uc->GetConstraint().IsUnique()) {
       return true;
@@ -6979,8 +6983,7 @@ const RuleSet& RuleSet::Default() {
           const StrVec grels = m.Get(g).relations;
           if (lr.empty() || rr.size() != 1 || !RelsDisjoint(lr, rr) ||
               UnionRels(lr, rr) != grels ||
-              !GroupPreservesSingleTableUniqueness(m, r, rr[0]) ||
-              !HasUniqueRightKeyEquality(m, *e.predicate, lr, rr[0])) {
+              !GroupPreservesSingleTableUniqueness(m, r, rr[0])) {
             return;
           }
           Schema ls = ResolveGroupSchema(m, l);
@@ -7020,7 +7023,8 @@ const RuleSet& RuleSet::Default() {
               ls = Schema("", std::move(qcols));
             }
           }
-          if (ls.ColumnCount() == 0) {
+          if (ls.ColumnCount() == 0 ||
+              !HasUniqueRightKeyEquality(m, *e.predicate, lr, ls, rr[0])) {
             return;
           }
           std::vector<NE> proj_tl;
