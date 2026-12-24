@@ -1600,6 +1600,36 @@ bool ExprObservesCaseOfCol(const Expr& e,  // NOLINT(misc-no-recursion)
         op == BO::kGreaterThanEquals || op == BO::kIsDistinctFrom ||
         op == BO::kIsNotDistinctFrom;
     if (is_cmp) {
+      auto is_known_non_varchar = [&](const Expr& side) {
+        if (!side) {
+          return false;
+        }
+        if (side->Type() == TT::kConstantValue) {
+          const Value& v = side->AsConstantValue().GetValue();
+          return !v.IsNull() && v.type != ValueType::kVarChar;
+        }
+        if (side->Type() == TT::kColumnValue && ctx_memo != nullptr) {
+          const Col& sc = side->AsColumnValue().GetColumnName();
+          if (!sc.schema.empty()) {
+            if (const auto it = ctx_memo->GetTableSchemas().find(sc.schema);
+                it != ctx_memo->GetTableSchemas().end()) {
+              if (const Column* m = rd::LookupSchemaCol(it->second, sc.name)) {
+                return m->Type() != ValueType::kVarChar;
+              }
+            }
+          }
+        }
+        return false;
+      };
+      auto is_col_cmp_non_varchar = [&](const Expr& a, const Expr& b_side) {
+        return a && a->Type() == TT::kColumnValue &&
+               SameColCi(a->AsColumnValue().GetColumnName(), col) &&
+               is_known_non_varchar(b_side);
+      };
+      if (is_col_cmp_non_varchar(b.Left(), b.Right()) ||
+          is_col_cmp_non_varchar(b.Right(), b.Left())) {
+        return false;
+      }
       const auto lc = ExprOperandCollation(b.Left(), ctx_memo);
       const auto rc = ExprOperandCollation(b.Right(), ctx_memo);
       const bool ci_cmp = lc.has_value() && rc.has_value() &&
@@ -1792,20 +1822,33 @@ bool NodeObservesFloatZeroSignOfCol(
 bool DomainColsCollationSafe(const std::vector<Col>& corr_cols,
                              const LogicalNode& inner,
                              const cascades::Memo* ctx_memo) {
+  auto col_unknown_safe = [&](const Col& c) {
+    return !NodeObservesCaseOfCol(inner, c, ctx_memo) &&
+           !NodeObservesFloatZeroSignOfCol(inner, c);
+  };
   if (ctx_memo == nullptr) {
-    return true;
+    return rg::all_of(corr_cols, col_unknown_safe);
   }
   const auto& schemas = ctx_memo->GetTableSchemas();
   for (const Col& c : corr_cols) {
     if (c.schema.empty()) {
+      if (!col_unknown_safe(c)) {
+        return false;
+      }
       continue;
     }
     const auto it = schemas.find(c.schema);
     if (it == schemas.end()) {
+      if (!col_unknown_safe(c)) {
+        return false;
+      }
       continue;
     }
     const Column* meta = rd::LookupSchemaCol(it->second, c.name);
     if (meta == nullptr) {
+      if (!col_unknown_safe(c)) {
+        return false;
+      }
       continue;
     }
     if (meta->Type() == ValueType::kVarChar &&
