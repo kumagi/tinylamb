@@ -134,8 +134,10 @@ in `expression/rewrite.cpp` or `plan/cascades*.cpp` per root
   Test: `MergeTest.TruncateTableDropsRowsAndKeepsSchema`.
 - CREATE MATERIALIZED VIEW materializes into a catalog table and stores its
   defining SELECT under `Database::kMaterializedViewKeyPrefix` in the functions
-  tree. Base writes do not refresh it. DROP removes rows/definition and rejects
-  plain tables. The pinned parser has no REFRESH; use DROP + CREATE.
+  tree. Base writes do not auto-refresh it; `REFRESH MATERIALIZED VIEW [IF EXISTS]
+  <name>` (parsed in `query/sql_engine_statements.cpp`, not rejected by the
+  pinned parser) recomputes the stored rows and updates freshness metadata.
+  DROP removes rows/definition and rejects plain tables.
   Test: `query/matview_test.cpp`.
 - CREATE TABLE FUNCTION stores an AST clone. FROM calls substitute
   statement-constant arguments (`SubstituteInSelect`); volatile arguments are
