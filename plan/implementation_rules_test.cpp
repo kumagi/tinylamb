@@ -5970,22 +5970,29 @@ TEST_F(ImplementationRulesTest,
 
     // Explicit und:ci vs plain literal on binary btag must not collide in
     // FilteredSampleCache or SimpleBinPred; jr_blo contains k in [0, 99].
+    auto shared_lo_cache = MakeJoinCeCache();
+    uint64_t lo_fv = 1;
     auto run_lo_filter = [&](const Expression& pred) {
       cascades::Memo ml;
       EXPECT_SUCCESS(
           ml.TryBuild({"jr_a", "jr_blo"},
                       {{eq_lo, {"jr_a", "jr_blo"}}, {pred, {"jr_a"}}})
               .GetStatus());
-      auto c = MakeJoinCeCache();
-      EXPECT_TRUE(
-          PrimeJoinCeCache(*c, ml, {"jr_a", "jr_blo"}, {eq_lo}, rctx, false));
-      return EvalCachedJoinCeAndLpBound(*c, ml.RelBits({"jr_a", "jr_blo"}),
-                                        true, false);
+      // Distinct Memos share `shared_lo_cache`, so mimic per-Memo filter
+      // invalidation so PrimeJoinCeCache refreshes `ce_snap` while reusing
+      // `FilteredSampleCache`.
+      ml.Get(ml.FindGroup({"jr_a"})).filter_version = lo_fv++;
+      EXPECT_TRUE(PrimeJoinCeCache(*shared_lo_cache, ml, {"jr_a", "jr_blo"},
+                                   {eq_lo}, rctx, false));
+      return EvalCachedJoinCeAndLpBound(
+          *shared_lo_cache, ml.RelBits({"jr_a", "jr_blo"}), true, false);
     };
     const JoinCeOutcome o_btag_ci = run_lo_filter(f_btag_ci_or);
     const JoinCeOutcome o_btag_plain = run_lo_filter(f_btag_plain_or);
+    const JoinCeOutcome o_btag_ci_reused = run_lo_filter(f_btag_ci_or);
     EXPECT_GT(o_btag_ci.ce.rows, 50.0);
     EXPECT_LT(o_btag_plain.ce.rows, 5.0);
+    EXPECT_DOUBLE_EQ(o_btag_ci_reused.ce.rows, o_btag_ci.ce.rows);
 
     // STRUCT with NULL must not match via SimpleBinPred OrderBy fallback.
     const JoinCeOutcome o_st = run_lo_filter(f_st_or);

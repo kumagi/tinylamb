@@ -2,7 +2,6 @@
 #include "plan/implementation_rules.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <cmath>
 #include <iterator>
 #include <mutex>

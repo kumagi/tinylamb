@@ -479,6 +479,7 @@ void EnsureFilteredRowSample(const JoinCeRelSnap& rel) {
                                    [](uint16_t) noexcept { return false; });
                 if (pm != PredMatch::kTrue) {
                   fail = true;
+                  break;
                 }
                 continue;
               }
