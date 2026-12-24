@@ -6049,6 +6049,58 @@ TEST_F(ImplementationRulesTest,
 }
 
 TEST_F(ImplementationRulesTest,
+       NullAwareAntiIneligibleForHashFallsBackToNestedLoop) {
+  auto make_two_col = [](const std::string& rel) {
+    return std::make_shared<ValuesPlan>(
+        Schema(rel, {Column(ColumnName(rel, "a"), ValueType::kInt64),
+                     Column(ColumnName(rel, "b"), ValueType::kInt64)}),
+        std::vector<Row>{});
+  };
+  const Plan lp = make_two_col("l");
+  const Plan rp = make_two_col("r");
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = lp, .estimated_rows = 100.0},
+      BestPlan{.plan = rp, .estimated_rows = 100.0}};
+  Memo memo;
+  const GroupId root = memo.Build({"l", "r"});
+  LogicalExpression le = memo.Get(root).expressions.front();
+  le.operation = LogicalOperator::kAntiJoin;
+  le.join_type = static_cast<uint8_t>(JoinKind::kNullAwareAnti);
+
+  const Expression eq_a = MakeEq("l", "a", "r", "a");
+  const Expression eq_b = MakeEq("l", "b", "r", "b");
+  const Expression lt_b = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "b")), BinaryOperation::kLessThan,
+      ColumnValueExp(ColumnName("r", "b")));
+  const Expression ns_a = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "a")), BinaryOperation::kIsNotDistinctFrom,
+      ColumnValueExp(ColumnName("r", "a")));
+  for (const Expression& bad_pred :
+       {BinaryExpressionExp(eq_a, BinaryOperation::kAnd, lt_b),
+        BinaryExpressionExp(eq_a, BinaryOperation::kAnd, eq_b), ns_a}) {
+    le.predicate = bad_pred;
+    EXPECT_TRUE(FindRule("hash_join")
+                    .Apply(memo, root, le, children, PhysicalProperties{},
+                           RuleContext::Empty())
+                    .empty());
+    EXPECT_FALSE(FindRule("nested_loop_join")
+                     .Apply(memo, root, le, children, PhysicalProperties{},
+                            RuleContext::Empty())
+                     .empty());
+  }
+
+  le.predicate = eq_a;
+  EXPECT_FALSE(FindRule("hash_join")
+                   .Apply(memo, root, le, children, PhysicalProperties{},
+                          RuleContext::Empty())
+                   .empty());
+  EXPECT_TRUE(FindRule("nested_loop_join")
+                  .Apply(memo, root, le, children, PhysicalProperties{},
+                         RuleContext::Empty())
+                  .empty());
+}
+
+TEST_F(ImplementationRulesTest,
        LeftBuildTwoValuedMarkAllowsDynamicFilterAndFullStartupCost) {
   TransactionContext ctx = db_->BeginContext();
   ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dim_tbl, ctx.GetTable("dim"));

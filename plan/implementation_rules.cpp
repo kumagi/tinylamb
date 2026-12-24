@@ -6569,6 +6569,13 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
       (!allow_outer_res || !allows_res || ExpressionContainsQuery(residual))) {
     return {};
   }
+  // Mirror OocHashJoinSink::ValidateMarkSingleSpec for kNullAwareAnti (R4 /
+  // R-JOIN-16): hash NAA requires exactly one non-null-safe key and no
+  // residual; otherwise fall back to cross/BNL.
+  if (hash && kind == JK::kNullAwareAnti &&
+      (eq.equi.size() != 1 || any_ns || residual)) {
+    return {};
+  }
   const auto keep_card_conj = [&](const Expr& conj) {
     return !is_redundant_equi_not_null(conj) &&
            !IsRedundantEquiJoinConj(left.plan, lsc, conj) &&
@@ -7579,8 +7586,21 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
   // Non-inner hash and merge join rules reject residuals containing subqueries
   // (ExpressionContainsQuery), so let nested loop serve equi+subquery
   // predicates for them.
-  const bool skip_equi_gate = allow_equi || (kind && *kind != JK::kInner &&
-                                             ExpressionContainsQuery(pred));
+  // Mirror JoinAlternatives' kNullAwareAnti hash preconditions (R4): when a
+  // NAA predicate cannot use hash join (more than one equi key, null-safe
+  // key, or any residual), bypass the equi gate so BNL provides a plan.
+  bool naa_hash_ineligible = false;
+  if (is_null_aware_anti) {
+    const EquiSplit naa_eq = SplitNonInnerEquiJoin(
+        pred, left.plan->GetSchema(), right.plan->GetSchema(), true, false,
+        left.plan, right.plan);
+    const bool any_ns = rg::any_of(naa_eq.null_safe, [](bool b) { return b; });
+    naa_hash_ineligible =
+        naa_eq.equi.size() != 1 || any_ns || !naa_eq.residuals.empty();
+  }
+  const bool skip_equi_gate =
+      allow_equi || naa_hash_ineligible ||
+      (kind && *kind != JK::kInner && ExpressionContainsQuery(pred));
   const Expr equi_check_pred =
       (!skip_equi_gate && kind && *kind != JK::kInner)
           ? SafePrefixBeforeThrowingConjunct(
