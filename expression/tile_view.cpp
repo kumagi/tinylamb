@@ -793,7 +793,8 @@ TileArena::TileArena(TileArena&& other) noexcept
       slabs_(std::move(other.slabs_)),
       dtors_(std::move(other.dtors_)),
       active_slab_(std::exchange(other.active_slab_, 0)),
-      offset_(std::exchange(other.offset_, 0)) {}
+      offset_(std::exchange(other.offset_, 0)),
+      slab_alloc_count_(std::exchange(other.slab_alloc_count_, 0)) {}
 
 TileArena& TileArena::operator=(TileArena&& other) noexcept {
   if (this != &other) {
@@ -808,6 +809,7 @@ TileArena& TileArena::operator=(TileArena&& other) noexcept {
     dtors_ = std::move(other.dtors_);
     active_slab_ = std::exchange(other.active_slab_, 0);
     offset_ = std::exchange(other.offset_, 0);
+    slab_alloc_count_ = std::exchange(other.slab_alloc_count_, 0);
   }
   return *this;
 }
@@ -914,6 +916,7 @@ StatusOr<std::byte*> TileArena::AllocRaw(size_t bytes, size_t align) noexcept {
     ReleaseCharge(cap);
     return Status(StatusCode::kMemoryLimitExceeded);
   }
+  ++slab_alloc_count_;
   active_slab_ = slabs_.size() - 1U;
   offset_ = bytes;
   return mem;
@@ -1053,8 +1056,54 @@ void TileArena::Reset() noexcept {
     offset_ = 0;
     return;
   }
-  const size_t keep = slabs_[0].capacity <= kMaxRetainedSlabBytes ? 1U : 0U;
-  FreeSlabsFrom(keep);
+  if (slabs_.size() == 1U) {
+    if (slabs_[0].capacity > kMaxRetainedSlabBytes) {
+      FreeSlabsFrom(0);
+    }
+    active_slab_ = 0;
+    offset_ = 0;
+    return;
+  }
+  // MB-6: retain a single slab covering the batch high-water mark (up to
+  // kMaxRetainedSlabBytes) instead of keeping the smallest slabs_[0].
+  size_t total_cap = 0;
+  size_t best = slabs_.size();
+  for (size_t i = 0; i < slabs_.size(); ++i) {
+    const size_t cap = slabs_[i].capacity;
+    total_cap = cap > SIZE_MAX - total_cap ? SIZE_MAX : total_cap + cap;
+    if (cap <= kMaxRetainedSlabBytes &&
+        (best == slabs_.size() || cap > slabs_[best].capacity)) {
+      best = i;
+    }
+  }
+  const size_t target_raw = std::min(total_cap, kMaxRetainedSlabBytes);
+  if (best < slabs_.size() && slabs_[best].capacity >= target_raw) {
+    if (best != 0) {
+      std::swap(slabs_[0], slabs_[best]);
+    }
+    FreeSlabsFrom(1U);
+  } else {
+    FreeSlabsFrom(0);
+    const size_t rounded = RoundUpAlign(target_raw, kTileAlignBytes);
+    const size_t target = rounded <= kMaxRetainedSlabBytes / 2U
+                              ? std::bit_ceil(rounded)
+                              : kMaxRetainedSlabBytes;
+    if (target > 0 && TryCharge(target)) {
+      auto* mem = static_cast<std::byte*>(::operator new(
+          target, std::align_val_t{kTileAlignBytes}, std::nothrow));
+      if (mem != nullptr) {
+        try {
+          slabs_.push_back(Slab{mem, target});
+          ++slab_alloc_count_;
+        } catch (...) {
+          FreeSlabMemory(Slab{mem, target});
+          ReleaseCharge(target);
+        }
+      } else {
+        ReleaseCharge(target);
+      }
+    }
+  }
   active_slab_ = 0;
   offset_ = 0;
 }

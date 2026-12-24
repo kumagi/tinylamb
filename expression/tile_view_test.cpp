@@ -261,11 +261,13 @@ TEST(TileViewTest, ArenaMarkRewindResetAndNonTrivialDtors) {
   ASSERT_NE(second, nullptr);
   arena.Reset();
   EXPECT_EQ(arena.UsedBytes(), 0U);
-  EXPECT_EQ(arena.CapacityBytes(), 1024U);
+  // MB-6: Reset retains a single high-water slab (1024 + 8192+ rounded to
+  // 16384 <= kMaxRetainedSlabBytes) rather than shrinking back to slabs_[0].
+  EXPECT_EQ(arena.CapacityBytes(), 16384U);
 
   TileArena moved(std::move(arena));
   EXPECT_EQ(arena.CapacityBytes(), 0U);
-  EXPECT_EQ(moved.ChargedBytes(), 1024U);
+  EXPECT_EQ(moved.ChargedBytes(), 16384U);
   moved.ReleaseAll();
   EXPECT_EQ(grant.UsedBytes(), 0U);
 
@@ -1311,6 +1313,39 @@ TEST(TileViewTest, NextTileDictIdSharesGlobalNextDictionaryIdSpace) {
   EXPECT_LT(a, b);
   EXPECT_LT(b, c);
   EXPECT_LT(c, d);
+}
+
+TEST(TileViewTest, TileArenaResetRetainsHighWaterSlabAcrossCycles) {
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/size_t{8} << 20, 0, 0, false);
+  struct ResetGuard {  // NOLINT(cppcoreguidelines-special-member-functions)
+    ProcessMemoryBudget& budget;
+    ~ResetGuard() { budget.ResetForTest(0); }
+  } reset{b};
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, grant,
+                        QueryMemoryCoordinator::Global().AcquireGrant(
+                            size_t{2} << 20, size_t{2} << 20, 50));
+  TileArena arena(&grant, TileArenaBilling::kGrantOrGlobal);
+  // First cycle grows across multiple slabs up to ~200 KiB.
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_TRUE(arena.AllocPadded(size_t{40} << 10).HasValue());
+  }
+  arena.Reset();
+  const size_t cap_after_reset1 = arena.CapacityBytes();
+  EXPECT_GE(cap_after_reset1, size_t{200} << 10);
+  EXPECT_LE(cap_after_reset1, TileArena::kMaxRetainedSlabBytes);
+  EXPECT_EQ(arena.ChargedBytes(), cap_after_reset1);
+  const size_t allocs_after_reset1 = arena.SlabAllocCountForTest();
+
+  // Subsequent cycles of the same size perform zero new slab allocations.
+  for (int cycle = 0; cycle < 2; ++cycle) {
+    for (int i = 0; i < 5; ++i) {
+      ASSERT_TRUE(arena.AllocPadded(size_t{40} << 10).HasValue());
+    }
+    arena.Reset();
+    EXPECT_EQ(arena.SlabAllocCountForTest(), allocs_after_reset1);
+    EXPECT_EQ(arena.ChargedBytes(), cap_after_reset1);
+  }
 }
 
 }  // namespace

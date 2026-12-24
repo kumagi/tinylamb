@@ -176,6 +176,9 @@ class TileArena {
   }
   [[nodiscard]] size_t CapacityBytes() const noexcept;
   [[nodiscard]] size_t UsedBytes() const noexcept;
+  [[nodiscard]] size_t SlabAllocCountForTest() const noexcept {
+    return slab_alloc_count_;
+  }
   [[nodiscard]] TileArenaBilling Billing() const noexcept { return billing_; }
 
  private:
@@ -212,6 +215,7 @@ class TileArena {
   std::vector<DtorRecord> dtors_;
   size_t active_slab_{0};
   size_t offset_{0};
+  size_t slab_alloc_count_{0};
 };
 
 // Q10=B / U4b: the 6 canonical TileView column encodings.
