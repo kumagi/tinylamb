@@ -1331,6 +1331,99 @@ TEST(RptTransferGraphTest, YannakakisFullReducerSelectsAcyclicMultiHopOnly) {
       0U);
 }
 
+TEST(RptTransferGraphTest, YannakakisFullReducerPiggybacksAndAppliesStageRoi) {
+  const std::vector<RptGraphNode> chain_nodes = {
+      {.est_rows = 100, .has_selective_pred = true, .est_ndv = 100},
+      {.est_rows = 1600, .has_selective_pred = false, .est_ndv = 400},
+      {.est_rows = 1600, .has_selective_pred = false, .est_ndv = 400},
+      {.est_rows = 1600, .has_selective_pred = false, .est_ndv = 400},
+      {.est_rows = 100, .has_selective_pred = true, .est_ndv = 100},
+  };
+  // Mutually exclusive can_piggyback_u_to_v / can_piggyback_v_to_u matching
+  // plan/rpt_transfer_pass.cpp:516-517 (root 0 -> 1 -> 2 -> 3 -> 4).
+  const auto mk_pb_edge = [](size_t u, size_t v, size_t u_ndv, size_t v_ndv,
+                             bool pb_uv, bool pb_vu) {
+    return RptGraphEdge{.u = u,
+                        .v = v,
+                        .u_slots = {0},
+                        .v_slots = {0},
+                        .key_types = {ValueType::kInt64},
+                        .can_piggyback_u_to_v = pb_uv,
+                        .can_piggyback_v_to_u = pb_vu,
+                        .u_est_ndv = u_ndv,
+                        .v_est_ndv = v_ndv};
+  };
+  // Rootward build-left chain (largest est_rows root is node 1, tree edges
+  // directed 1->0, 1->2, 2->3, 3->4): all 4 bwd edges piggyback while fwd edges
+  // run standalone.
+  const std::vector<RptGraphEdge> bwd_pb_edges = {
+      mk_pb_edge(0, 1, 100, 400, false, true),
+      mk_pb_edge(1, 2, 400, 400, true, false),
+      mk_pb_edge(2, 3, 400, 400, true, false),
+      mk_pb_edge(3, 4, 400, 100, true, false),
+  };
+
+  const auto fr_pb = SolveRptTransferGraph(chain_nodes, bwd_pb_edges);
+
+  EXPECT_EQ(fr_pb.full_reducer_components, 1U);
+  EXPECT_EQ(fr_pb.forward_edges, 4U);
+  EXPECT_EQ(fr_pb.backward_edges, 4U);
+  size_t fwd_pb = 0;
+  size_t bwd_pb = 0;
+  for (const RptSolvedEdge& e : fr_pb.edges) {
+    EXPECT_TRUE(e.full_reducer);
+    if (e.direction == RptTransferDirection::kForward && e.piggyback) ++fwd_pb;
+    if (e.direction == RptTransferDirection::kBackward && e.piggyback) ++bwd_pb;
+  }
+  EXPECT_EQ(fwd_pb, 0U);
+  EXPECT_EQ(bwd_pb, 4U);
+
+  // Mixed chain (root 1): standalone backward edge (2->3) promotes its
+  // ancestor backward edge (1->2) and incoming forward edges while keeping
+  // sibling (1->0) and leaf-ward (3->4) backward edges piggybacked.
+  const std::vector<RptGraphEdge> mixed_edges = {
+      mk_pb_edge(0, 1, 100, 400, false, true),
+      mk_pb_edge(1, 2, 400, 400, true, false),
+      mk_pb_edge(2, 3, 400, 400, false, true),
+      mk_pb_edge(3, 4, 400, 100, true, false),
+  };
+
+  const auto fr_mixed = SolveRptTransferGraph(chain_nodes, mixed_edges);
+
+  EXPECT_EQ(fr_mixed.full_reducer_components, 1U);
+  size_t mixed_bwd_pb = 0;
+  size_t mixed_fwd_pb = 0;
+  for (const RptSolvedEdge& e : fr_mixed.edges) {
+    EXPECT_TRUE(e.full_reducer);
+    if (e.direction == RptTransferDirection::kForward && e.piggyback) {
+      ++mixed_fwd_pb;
+    }
+    if (e.direction == RptTransferDirection::kBackward && e.piggyback) {
+      ++mixed_bwd_pb;
+    }
+  }
+  EXPECT_EQ(mixed_fwd_pb, 0U);
+  EXPECT_EQ(mixed_bwd_pb, 2U);
+
+  const std::vector<RptGraphNode> tiny_nodes = {
+      {.est_rows = 10, .has_selective_pred = true, .est_ndv = 10},
+      {.est_rows = 160, .has_selective_pred = false, .est_ndv = 40},
+      {.est_rows = 160, .has_selective_pred = false, .est_ndv = 40},
+      {.est_rows = 160, .has_selective_pred = false, .est_ndv = 40},
+      {.est_rows = 10, .has_selective_pred = true, .est_ndv = 10},
+  };
+  const std::vector<RptGraphEdge> tiny_standalone = {
+      mk_pb_edge(0, 1, 10, 40, false, false),
+      mk_pb_edge(1, 2, 40, 40, false, false),
+      mk_pb_edge(2, 3, 40, 40, false, false),
+      mk_pb_edge(3, 4, 40, 10, false, false),
+  };
+
+  const auto fr_tiny = SolveRptTransferGraph(tiny_nodes, tiny_standalone);
+
+  EXPECT_EQ(fr_tiny.full_reducer_components, 0U);
+}
+
 TEST(DetailDirectCoverageTest, NativeTemporalAggregatesSketchesAndTrackers) {
   using relational_detail::AggregateAccumulator;
   using relational_detail::AggregateInput;

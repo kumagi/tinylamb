@@ -420,8 +420,63 @@ RptGraphSolveResult SolveRptTransferGraph(
         bool sim_ok = true;
         double fr_scan_rows = 0.0;
         double fr_keys = 0.0;
+        size_t fr_standalone_stages = 0;
+        // Piggyback Yannakakis+ edges onto matching hash-join build stages when
+        // available, tracking forward and backward standalone dependencies
+        // separately to match the 2-pass DAG (forward c->p runs before backward
+        // p->u; a backward edge p->u only feeds descendant backward edges).
+        std::vector<uint8_t> pb_fwd(n, 0);
+        std::vector<uint8_t> pb_bwd(n, 0);
+        std::vector<uint8_t> fwd_standalone_src(n, 0);
+        std::vector<uint8_t> bwd_standalone_src(n, 0);
+        for (const size_t u : fwd_order) {
+          if (u == root || parent[u] == kNoNode) continue;
+          const RptGraphEdge& ge = edges[parent_edge[u]];
+          const bool u_is_src = parent_edge_u_is_child[u];
+          const bool pb =
+              u_is_src ? ge.can_piggyback_u_to_v : ge.can_piggyback_v_to_u;
+          pb_fwd[u] = pb ? 1U : 0U;
+          if (!pb) fwd_standalone_src[u] = 1U;
+        }
+        for (const size_t p : bfs_order) {
+          for (const size_t u : children[p]) {
+            const RptGraphEdge& ge = edges[parent_edge[u]];
+            const bool bwd_u_is_src = !parent_edge_u_is_child[u];
+            const bool pb = bwd_u_is_src ? ge.can_piggyback_u_to_v
+                                         : ge.can_piggyback_v_to_u;
+            pb_bwd[u] = pb ? 1U : 0U;
+            if (!pb) {
+              bwd_standalone_src[p] = 1U;
+              fwd_standalone_src[p] = 1U;
+            }
+          }
+        }
+        // Bottom-up: a standalone backward source at u requires its incoming
+        // backward edge p->u (and p's incoming forward filters) to run first.
+        for (const size_t u : fwd_order) {
+          if (u == root || parent[u] == kNoNode || !bwd_standalone_src[u]) {
+            continue;
+          }
+          if (pb_bwd[u] != 0U) {
+            pb_bwd[u] = 0U;
+            const size_t p = parent[u];
+            bwd_standalone_src[p] = 1U;
+            fwd_standalone_src[p] = 1U;
+          }
+        }
+        // Top-down: a standalone forward/backward source at p requires its
+        // incoming forward edges c->p to run standalone first.
+        for (const size_t p : bfs_order) {
+          if (!fwd_standalone_src[p]) continue;
+          for (const size_t c : children[p]) {
+            if (pb_fwd[c] != 0U) {
+              pb_fwd[c] = 0U;
+              fwd_standalone_src[c] = 1U;
+            }
+          }
+        }
         const auto step_edge = [&](size_t src, size_t dst, size_t ge_idx,
-                                   bool u_is_src) {
+                                   bool u_is_src, bool is_piggyback) {
           const RptGraphEdge& ge = edges[ge_idx];
           const size_t raw_s_ndv = ResolveEdgeNdv(
               nodes[src], u_is_src ? ge.u_est_ndv : ge.v_est_ndv);
@@ -441,8 +496,11 @@ RptGraphSolveResult SolveRptTransferGraph(
           }
           const double red = EstimateNdvReduction(
               sim_rows[src], eff_s_ndv, d_ndv, options.bloom_budget_bytes);
-          fr_scan_rows += static_cast<double>(nodes[src].est_rows);
-          fr_keys += static_cast<double>(eff_s_ndv);
+          if (!is_piggyback) {
+            fr_scan_rows += static_cast<double>(nodes[src].est_rows);
+            fr_keys += static_cast<double>(eff_s_ndv);
+            ++fr_standalone_stages;
+          }
           sim_rows[dst] = ApplyRowReduction(sim_rows[dst], red);
           const double min_scale = 1.0 / static_cast<double>(std::max<size_t>(
                                              1, nodes[dst].est_rows));
@@ -451,13 +509,15 @@ RptGraphSolveResult SolveRptTransferGraph(
         };
         for (const size_t u : fwd_order) {
           if (!sim_ok || u == root || parent[u] == kNoNode) continue;
-          step_edge(u, parent[u], parent_edge[u], parent_edge_u_is_child[u]);
+          step_edge(u, parent[u], parent_edge[u], parent_edge_u_is_child[u],
+                    pb_fwd[u] != 0U);
         }
         for (const size_t p : bfs_order) {
           if (!sim_ok) break;
           for (const size_t u : children[p]) {
             if (!sim_ok) break;
-            step_edge(p, u, parent_edge[u], !parent_edge_u_is_child[u]);
+            step_edge(p, u, parent_edge[u], !parent_edge_u_is_child[u],
+                      pb_bwd[u] != 0U);
           }
         }
         if (sim_ok) {
@@ -487,46 +547,49 @@ RptGraphSolveResult SolveRptTransferGraph(
                 std::max(0.0, unred_join_sum - red_join_sum);
             const double saved_cost =
                 saved_joins * cost_model::kDefaultWeights.hash_probe_row;
+            constexpr double kStandaloneStageScanEquiv = 128.0;
             const double fr_cost =
-                (fr_scan_rows * cost_model::kDefaultWeights.seq_row_scan *
-                 options.standalone_scan_cost_factor) +
+                ((fr_scan_rows * options.standalone_scan_cost_factor) +
+                 (static_cast<double>(fr_standalone_stages) *
+                  kStandaloneStageScanEquiv)) *
+                    cost_model::kDefaultWeights.seq_row_scan +
                 (fr_keys * kRfBuildCostPerKey);
             use_full_reducer = saved_cost > fr_cost;
           }
         }
-      }
-    }
-    if (use_full_reducer) {
-      ++out.full_reducer_components;
-      for (const size_t u : fwd_order) {
-        if (u == root || parent[u] == kNoNode) continue;
-        const size_t p = parent[u];
-        const size_t ge_idx = parent_edge[u];
-        const bool u_is_src = parent_edge_u_is_child[u];
-        RptSolvedEdge se = MakeSolvedEdge(
-            u, p, ge_idx, u_is_src, edges[ge_idx], nodes[u].est_rows,
-            nodes[p].est_rows, subtree_depth[u] + 1,
-            RptTransferDirection::kForward, /*piggyback=*/false);
-        se.full_reducer = true;
-        subtree_depth[p] = std::max(subtree_depth[p], subtree_depth[u] + 1);
-        out.edges.push_back(std::move(se));
-        ++out.forward_edges;
-      }
-      for (const size_t p : bfs_order) {
-        for (const size_t u : children[p]) {
-          const size_t ge_idx = parent_edge[u];
-          const bool bwd_u_is_src = !parent_edge_u_is_child[u];
-          RptSolvedEdge se = MakeSolvedEdge(
-              p, u, ge_idx, bwd_u_is_src, edges[ge_idx], nodes[p].est_rows,
-              nodes[u].est_rows, bwd_depth[p] + 1,
-              RptTransferDirection::kBackward, /*piggyback=*/false);
-          se.full_reducer = true;
-          bwd_depth[u] = bwd_depth[p] + 1;
-          out.edges.push_back(std::move(se));
-          ++out.backward_edges;
+        if (use_full_reducer) {
+          ++out.full_reducer_components;
+          for (const size_t u : fwd_order) {
+            if (u == root || parent[u] == kNoNode) continue;
+            const size_t p = parent[u];
+            const size_t ge_idx = parent_edge[u];
+            const bool u_is_src = parent_edge_u_is_child[u];
+            RptSolvedEdge se = MakeSolvedEdge(
+                u, p, ge_idx, u_is_src, edges[ge_idx], nodes[u].est_rows,
+                nodes[p].est_rows, subtree_depth[u] + 1,
+                RptTransferDirection::kForward, pb_fwd[u] != 0U);
+            se.full_reducer = true;
+            subtree_depth[p] = std::max(subtree_depth[p], subtree_depth[u] + 1);
+            out.edges.push_back(std::move(se));
+            ++out.forward_edges;
+          }
+          for (const size_t p : bfs_order) {
+            for (const size_t u : children[p]) {
+              const size_t ge_idx = parent_edge[u];
+              const bool bwd_u_is_src = !parent_edge_u_is_child[u];
+              RptSolvedEdge se = MakeSolvedEdge(
+                  p, u, ge_idx, bwd_u_is_src, edges[ge_idx], nodes[p].est_rows,
+                  nodes[u].est_rows, bwd_depth[p] + 1,
+                  RptTransferDirection::kBackward, pb_bwd[u] != 0U);
+              se.full_reducer = true;
+              bwd_depth[u] = bwd_depth[p] + 1;
+              out.edges.push_back(std::move(se));
+              ++out.backward_edges;
+            }
+          }
+          continue;
         }
       }
-      continue;
     }
 
     // 3. Forward pass (bottom-up toward component root).
