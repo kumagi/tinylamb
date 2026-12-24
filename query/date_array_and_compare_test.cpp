@@ -264,32 +264,26 @@ TEST_F(ArrayCompareTest, ArrayEqualityPredicateSurvivesScanFilter) {
 }
 
 TEST_F(ArrayCompareTest, NullElementPropagationMatchesNullSemantics) {
-  // Ordered array comparison is element-wise lexicographic through
-  // Value::TryLess: two NULL elements at the same position compare equal
-  // (NULL == NULL) and the scan moves on, so a NULL prefix does not decide
-  // the result by itself.
+  // Ordered array comparison follows GoogleSQL 3VL (matching STRUCT): a NULL
+  // element encountered before a decisive non-NULL difference propagates NULL.
   EXPECT_EQ(RunOnBothRoutes(engine_.get(), context_.get(),
                             "SELECT ARRAY[NULL] < ARRAY[NULL]"),
-            (std::vector<std::string>{"0"}));
+            (std::vector<std::string>{"NULL"}));
   EXPECT_EQ(RunOnBothRoutes(engine_.get(), context_.get(),
                             "SELECT ARRAY[NULL, 2] < ARRAY[NULL, 3]"),
-            (std::vector<std::string>{"1"}));
-  // A shared prefix that includes NULLs still lets the longer array win.
+            (std::vector<std::string>{"NULL"}));
   EXPECT_EQ(RunOnBothRoutes(engine_.get(), context_.get(),
                             "SELECT ARRAY[1, NULL] < ARRAY[1, NULL, 0]"),
-            (std::vector<std::string>{"1"}));
-  // A NULL element compared against a non-NULL element follows ORDER BY
-  // NULLS FIRST semantics (NULL < non-NULL), agreeing with CompareForOrderBy
-  // on both execution routes.
+            (std::vector<std::string>{"NULL"}));
   EXPECT_EQ(RunOnBothRoutes(engine_.get(), context_.get(),
                             "SELECT ARRAY[NULL] < ARRAY[1]"),
-            (std::vector<std::string>{"1"}));
+            (std::vector<std::string>{"NULL"}));
   EXPECT_EQ(RunOnBothRoutes(engine_.get(), context_.get(),
                             "SELECT ARRAY[1, NULL] < ARRAY[1, 2]"),
-            (std::vector<std::string>{"1"}));
+            (std::vector<std::string>{"NULL"}));
   EXPECT_EQ(RunOnBothRoutes(engine_.get(), context_.get(),
                             "SELECT ARRAY[1] < ARRAY[NULL]"),
-            (std::vector<std::string>{"0"}));
+            (std::vector<std::string>{"NULL"}));
 }
 
 }  // namespace tinylamb

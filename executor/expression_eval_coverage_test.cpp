@@ -596,6 +596,10 @@ TEST_F(ExpressionEvalSqlTest, ArrayConcatAndAggElementTypes) {
   ExpectScalar(
       "SELECT ARRAY_AGG(x) = [CAST(NULL AS INT64)] "
       "FROM (SELECT CAST(NULL AS INT64) AS x)",
+      Value());
+  ExpectScalar(
+      "SELECT ARRAY_AGG(x) IS NOT DISTINCT FROM [CAST(NULL AS INT64)] "
+      "FROM (SELECT CAST(NULL AS INT64) AS x)",
       Value(true));
   ExpectScalar(
       "SELECT ARRAY_AGG(arr) = [[1], [2]] "
