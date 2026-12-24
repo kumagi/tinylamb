@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cmath>
 #include <functional>
 #include <memory>
 #include <sstream>
@@ -10006,6 +10007,78 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_TRUE(multi_failed);
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
   EXPECT_EQ(ro2.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest,
+       AvgDoubleScalarSubqueryDecorrelatesAndMatchesInfSemantics) {
+  TransactionContext rw = database_->BeginContext();
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r8q6_d (m INT64, y INT64);");
+  (void)RunSql(engine_.get(), &rw,
+               "CREATE TABLE r8q6_i (cat INT64, price DOUBLE);");
+  (void)RunSql(engine_.get(), &rw,
+               "INSERT INTO r8q6_d VALUES (1, 2000), (2, 2001);");
+  (void)RunSql(engine_.get(), &rw,
+               "INSERT INTO r8q6_i VALUES (1, 10.0), (1, 20.0), (2, 1e308), "
+               "(2, 1e308), (3, 1.5e308);");
+  ASSERT_EQ(rw.PreCommit(), Status::kSuccess);
+  TransactionContext ro = database_->BeginContext();
+  const std::string q6_zero =
+      "SELECT i.cat FROM r8q6_d d, r8q6_i i "
+      "WHERE d.m = (SELECT DISTINCT d2.m FROM r8q6_d d2 WHERE d2.y = 9999) "
+      "AND i.price > 1.2 * (SELECT AVG(j.price) FROM r8q6_i j "
+      "                     WHERE j.cat = i.cat);";
+  const std::string q6_hit =
+      "SELECT i.cat FROM r8q6_d d, r8q6_i i "
+      "WHERE d.m = (SELECT DISTINCT d2.m FROM r8q6_d d2 WHERE d2.y = 2000) "
+      "AND i.cat = 1 "
+      "AND i.price > 1.2 * (SELECT AVG(j.price) FROM r8q6_i j "
+      "                     WHERE j.cat = i.cat);";
+  const std::string q6_inf =
+      "SELECT i.cat FROM r8q6_d d, r8q6_i i "
+      "WHERE d.m = (SELECT DISTINCT d2.m FROM r8q6_d d2 WHERE d2.y = 2000) "
+      "AND i.cat <= 2 "
+      "AND i.price > 1.2 * (SELECT AVG(j.price) FROM r8q6_i j "
+      "                     WHERE j.cat = i.cat);";
+  const std::string q6_ovf =
+      "SELECT i.cat FROM r8q6_d d, r8q6_i i "
+      "WHERE d.m = (SELECT DISTINCT d2.m FROM r8q6_d d2 WHERE d2.y = 2000) "
+      "AND i.price > 1.2 * (SELECT AVG(j.price) FROM r8q6_i j "
+      "                     WHERE j.cat = i.cat);";
+
+  const auto exp_rows = RunSql(engine_.get(), &ro, "EXPLAIN " + q6_hit);
+  std::string exp_text;
+  for (const Row& r : exp_rows) {
+    if (r.Size() > 0 && !r[0].IsNull()) {
+      exp_text += r[0].AsString() + "\n";
+    }
+  }
+  const auto zero_rows = RunSql(engine_.get(), &ro, q6_zero);
+  const auto hit_rows = RunSql(engine_.get(), &ro, q6_hit);
+  const auto inf_rows = RunSql(engine_.get(), &ro, q6_inf);
+  const auto raw_avg = RunSql(engine_.get(), &ro,
+                              "SELECT AVG(price) FROM r8q6_i WHERE cat = 2;");
+  auto ovf_res = engine_->Execute(ro, q6_ovf);
+  bool ovf_failed = !ovf_res.HasValue();
+  if (!ovf_failed) {
+    Row r;
+    while (ovf_res.Value().Next(&r)) {
+    }
+    ovf_failed =
+        ovf_res.Value().GetStatus().GetCode() == StatusCode::kIsInfinity;
+  }
+
+  EXPECT_NE(exp_text.find("rbo:apply_decorrelate"), std::string::npos)
+      << exp_text;
+  EXPECT_EQ(exp_text.find("SCALAR_SUBQUERY("), std::string::npos) << exp_text;
+  EXPECT_TRUE(zero_rows.empty());
+  ASSERT_EQ(hit_rows.size(), 1U);
+  EXPECT_EQ(hit_rows[0][0], Value(int64_t{1}));
+  ASSERT_EQ(inf_rows.size(), 1U);
+  EXPECT_EQ(inf_rows[0][0], Value(int64_t{1}));
+  ASSERT_EQ(raw_avg.size(), 1U);
+  EXPECT_TRUE(std::isinf(raw_avg[0][0].AsDouble()));
+  EXPECT_TRUE(ovf_failed);
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 
 TEST_F(SqlEngineExtraTest,

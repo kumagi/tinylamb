@@ -3061,6 +3061,26 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
         agg.GetNullHandling() != NullHandling::kDefault) {
       return false;
     }
+    if (agg.GetType() == AggregationType::kAvg) {
+      // Non-distinct AVG over a unique DOUBLE column accumulates in ExactF64Sum
+      // and divides in IEEE 754 double without an overflow/Inf throw (only the
+      // unreachable count == INT64_MAX guard matches kCount below).
+      if (agg.GetPartialMode() != PartialAggMode::kNone ||
+          !agg.ArrayElementSqlType().empty() || agg.Child() == nullptr ||
+          agg.Child()->Type() != TypeTag::kColumnValue) {
+        return false;
+      }
+      const ColumnName& cn = agg.Child()->AsColumnValue().GetColumnName();
+      int matches = 0;
+      ValueType col_type = ValueType::kNull;
+      for (slot_t i = 0; i < sc.ColumnCount(); ++i) {
+        if (sc.GetColumn(i).Name() == cn) {
+          col_type = sc.GetColumn(i).Type();
+          ++matches;
+        }
+      }
+      return matches == 1 && col_type == ValueType::kDouble;
+    }
     if (agg.GetType() != AggregationType::kCount &&
         agg.GetType() != AggregationType::kAnyValue) {
       return false;
