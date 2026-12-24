@@ -12379,6 +12379,35 @@ TEST(HighProgramTest, JoinWorkingSetFloorsOnlyUnreliableSmallBuilds) {
   const HighProgram unnest_build({probe, unnest, make_join(0, 1, r_sc)});
   ASSERT_SUCCESS(unnest_build.GetStatus());
   EXPECT_EQ(unnest_build.Instructions().back().working_set_bytes, kFloor * 4);
+
+  // Unknown-selectivity unary filter/map/alias over a fresh measured scan
+  // cannot expand rows past its input, avoiding the 64 MiB escalation (q44).
+  LambOp unknown_filter = filter;
+  unknown_filter.planned_rows = 0;
+  LambOp map_over_filter;
+  map_over_filter.op = HighOp::kMap;
+  map_over_filter.schema = r_sc;
+  map_over_filter.inputs = {{2, {}, {}}};
+  LambOp est_filter = filter;
+  est_filter.inputs = {{3, {}, {}}};
+  est_filter.planned_rows = 5;
+  const HighProgram fresh_unknown_filter({probe, make_scan(5, fresh_gen, 5),
+                                          unknown_filter, map_over_filter,
+                                          est_filter, make_join(0, 4, r_sc)});
+  ASSERT_SUCCESS(fresh_unknown_filter.GetStatus());
+  EXPECT_EQ(fresh_unknown_filter.Instructions().back().working_set_bytes,
+            kMinJoinFloor);
+
+  // The same unknown-selectivity filter over a stale scan still gets 64 MiB.
+  LambOp stale_est_filter = filter;
+  stale_est_filter.inputs = {{2, {}, {}}};
+  stale_est_filter.planned_rows = 5;
+  const HighProgram stale_unknown_filter({probe, make_scan(5, fresh_gen + 1, 5),
+                                          unknown_filter, stale_est_filter,
+                                          make_join(0, 3, r_sc)});
+  ASSERT_SUCCESS(stale_unknown_filter.GetStatus());
+  EXPECT_EQ(stale_unknown_filter.Instructions().back().working_set_bytes,
+            kFloor * 4);
 }
 
 TEST(HighProgramTest, OrderSurvivesProjectionOnlyThroughTheFirstMissingKey) {

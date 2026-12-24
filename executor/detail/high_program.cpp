@@ -1892,7 +1892,16 @@ bool HasUnreliableBuildCardinality(const HighProgram& high, size_t root) {
       continue;
     const auto& op = code[cur];
     if (IsFreshMeasuredEmptyScan(op)) continue;
-    if (c.basis == Basis::kUnknown || !c.rows) return true;
+    // A 1-input filter (e.g. HAVING with a scalar subquery), map, or alias
+    // cannot emit more rows than its input; inspect the input instead of
+    // escalating unknown selectivity to the 64 MiB unknown-card floor.
+    const bool non_expanding_unary =
+        (op.op == HighOp::kFilter || op.op == HighOp::kMap ||
+         op.op == HighOp::kAlias) &&
+        op.inputs.size() == 1;
+    if ((c.basis == Basis::kUnknown || !c.rows) && !non_expanding_unary) {
+      return true;
+    }
     switch (op.op) {
       case HighOp::kDelta:
       case HighOp::kRecursiveCte:
