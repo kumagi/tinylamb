@@ -582,6 +582,7 @@ struct BatchFrame {
   size_t budget{};
   size_t remaining{};
   bool* retry_pull{};
+  bool* grow_retried{};
   PipelineWeights* weights{};
 
   StatusOr<bool> Begin(uint32_t) {
@@ -630,6 +631,7 @@ struct BatchFrame {
       return next.GetStatus();
     }
     if (retry_pull) *retry_pull = false;
+    if (grow_retried) *grow_retried = false;
     pulled = next.Value();
     source_eof = !pulled && !skipped;
     if (pulled) {
@@ -1001,8 +1003,9 @@ Status PipelineContext::Reclaim(PipelineSink& sink,
     const size_t cur = grant.GrantedBytes();
     const size_t grow =
         std::max(minimum, std::min<size_t>(cur, size_t{64} << 20));
-    if (grow > 0 &&
-        (grant.TryGrow(grow) || (grow > minimum && grant.TryGrow(minimum)))) {
+    // Only skip spilling when the full target grow succeeds; partial grows or
+    // non-grant failures fall through to spill so the retry cannot fail 53200.
+    if (grow > 0 && grant.TryGrow(grow)) {
       return Status::kSuccess;
     }
   }
@@ -1818,6 +1821,7 @@ struct StageTask {
   TileView scratch;
   Status status{Status::kSuccess};
   bool retry_pull{false};
+  bool grow_retried{false};
   bool source_eof{}, early_stop{};
 };
 
@@ -1971,20 +1975,49 @@ struct StageFrame {
     if (weighted) frame.weights = &weights;
     frame.remaining = 32;
     frame.retry_pull = &task.retry_pull;
+    frame.grow_retried = &task.grow_retried;
     code->Run(&frame, kBatchCalls);
     if (!frame.status.ok()) {
       // Retry only an uncommitted serial pull. Never replay a consumer.
-      if (!frame.failed_pull || dop != 1 || task.retry_pull ||
+      if (!frame.failed_pull || dop != 1 ||
           frame.status.GetCode() != StatusCode::kMemoryLimitExceeded)
         return frame.status;
+      const bool can_grow =
+          !task.grow_retried && !task.retry_pull &&
+          ctx->grant.AllowAutoGrow() && !ctx->grant.Unlimited() &&
+          !ctx->grant.SpillRequested() && !ctx->grant.IsBudgetUnderPressure() &&
+          !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+          ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0;
+      if (can_grow) {
+        const size_t minimum = stage->sink->MinWorkerBudgetBytes();
+        const size_t cur = ctx->grant.GrantedBytes();
+        const size_t grow =
+            std::max(minimum, std::min<size_t>(cur, size_t{64} << 20));
+        if (grow > 0 && ctx->grant.TryGrow(grow)) {
+          task.grow_retried = true;
+          task.batch.Reset();
+          task.scratch.Reset();
+          task.arena.ReleaseAll();
+          if (task.eval) task.eval->ClearCache();
+          for (const auto& op : ops) op->ReleaseScratch();
+          return true;
+        }
+      }
+      if (task.retry_pull) return frame.status;
       task.retry_pull = true;
       task.batch.Reset();
       task.scratch.Reset();
       task.arena.ReleaseAll();
       if (task.eval) task.eval->ClearCache();
       for (const auto& op : ops) op->ReleaseScratch();
-      RETURN_IF_FAIL(ctx->Reclaim(*stage->sink, std::nullopt,
-                                  PipelineContext::ReclaimCause::kFailedPull));
+      if (task.grow_retried) {
+        RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx));
+        ctx->ReturnUnusedGrant(stage->sink->MinWorkerBudgetBytes());
+      } else {
+        RETURN_IF_FAIL(
+            ctx->Reclaim(*stage->sink, std::nullopt,
+                         PipelineContext::ReclaimCause::kFailedPull));
+      }
       return true;
     }
     task.early_stop = exhausted;

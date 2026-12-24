@@ -69,6 +69,36 @@ size_t SpillableStore::EffectiveBudgetBytes() const noexcept {
   return b;
 }
 
+namespace {
+bool TryGrowGrantForSpillableStore(const SpillableStore::Options& options,
+                                   size_t budget, size_t mem_bytes,
+                                   size_t incoming_bytes) noexcept {
+  if (options.force_spill ||
+      ProcessMemoryBudget::Global().AlwaysSpillEnabled() ||
+      options.grant == nullptr || options.grant->SpillRequested() ||
+      !options.grant->AllowAutoGrow() || options.grant->Unlimited() ||
+      options.grant->IsBudgetUnderPressure() ||
+      ProcessMemoryBudget::Global().OpMemoryOverrideBytes() != 0) {
+    return false;
+  }
+  // Only grow when the grant operator share is the binding limit.
+  const size_t grant_op = options.grant->OperatorBudgetBytes();
+  if (budget != grant_op || (options.memory_budget_bytes != 0 &&
+                             options.memory_budget_bytes <= grant_op)) {
+    return false;
+  }
+  const size_t avail = budget - std::min(mem_bytes, budget);
+  const size_t deficit = incoming_bytes > avail ? (incoming_bytes - avail) : 0;
+  if (deficit == 0) {
+    return false;
+  }
+  const size_t grow = std::max(
+      deficit,
+      std::min<size_t>(options.grant->GrantedBytes(), size_t{64} << 20));
+  return options.grant->TryGrow(grow);
+}
+}  // namespace
+
 size_t SpillableStore::EffectiveIoBufferBytes() const noexcept {
   const size_t budget = EffectiveBudgetBytes();
   if (budget > 0) {
@@ -283,16 +313,24 @@ Status SpillableStore::AppendReadyChunk(ChunkRef&& chunk, size_t reserved) {
   }
 
   const size_t chunk_bytes = EstimateChunkMemoryBytes(chunk);
-  const size_t budget = EffectiveBudgetBytes();
+  size_t budget = EffectiveBudgetBytes();
   const bool arbiter_spill = options_.grant != nullptr &&
                              options_.grant->SpillRequested() &&
                              options_.spill_store != nullptr;
-  const size_t resident_limit =
+  size_t resident_limit =
       budget == 0 ? std::numeric_limits<size_t>::max() : budget;
   bool need_spill =
       options_.force_spill ||
       ProcessMemoryBudget::Global().AlwaysSpillEnabled() || arbiter_spill ||
       (chunk_bytes > resident_limit - std::min(mem_bytes_, resident_limit));
+  if (need_spill && options_.spill_store != nullptr && !arbiter_spill &&
+      TryGrowGrantForSpillableStore(options_, budget, mem_bytes_,
+                                    chunk_bytes)) {
+    budget = EffectiveBudgetBytes();
+    resident_limit = budget == 0 ? std::numeric_limits<size_t>::max() : budget;
+    need_spill =
+        chunk_bytes > resident_limit - std::min(mem_bytes_, resident_limit);
+  }
 
   size_t vec_cap_delta = 0;
   if (mem_chunks_.size() + 1 > mem_chunks_.capacity()) {
@@ -396,15 +434,24 @@ Status SpillableStore::AppendTile(const TileView& tile) {
   }
   if (options_.spill_store != nullptr) {
     const size_t tile_bytes = EstimateTileMemoryBytes(tile);
-    const size_t budget = EffectiveBudgetBytes();
+    size_t budget = EffectiveBudgetBytes();
     const bool arbiter_spill =
         options_.grant != nullptr && options_.grant->SpillRequested();
-    const size_t resident_limit =
+    size_t resident_limit =
         budget == 0 ? std::numeric_limits<size_t>::max() : budget;
-    const bool need_spill =
+    bool need_spill =
         options_.force_spill ||
         ProcessMemoryBudget::Global().AlwaysSpillEnabled() || arbiter_spill ||
         (tile_bytes > resident_limit - std::min(mem_bytes_, resident_limit));
+    if (need_spill && !arbiter_spill &&
+        TryGrowGrantForSpillableStore(options_, budget, mem_bytes_,
+                                      tile_bytes)) {
+      budget = EffectiveBudgetBytes();
+      resident_limit =
+          budget == 0 ? std::numeric_limits<size_t>::max() : budget;
+      need_spill =
+          tile_bytes > resident_limit - std::min(mem_bytes_, resident_limit);
+    }
     if (need_spill) {
       RETURN_IF_FAIL(TransitionToSpill());
       const size_t tile_rows = tile.Size();
