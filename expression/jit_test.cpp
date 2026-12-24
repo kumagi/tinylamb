@@ -6091,7 +6091,8 @@ TEST(JitTest, M5TierDStripsOptionalAnnotationsAndDisablesVectorization) {
         saw_unaligned_i64 |= has_unaligned_i64_load(opt_files[i]);
       }
       saw_text_helper |=
-          pre_files[i].find("@TinylambCompareText(") != std::string::npos;
+          pre_files[i].find("@TinylambCompareText(") != std::string::npos ||
+          pre_files[i].find("@TinylambCompareTextOrd(") != std::string::npos;
       saw_numeric_helper |=
           pre_files[i].find("@TinylambNumericOpPtr(") != std::string::npos ||
           pre_files[i].find("@TinylambNumericOp(") != std::string::npos;
@@ -15777,7 +15778,15 @@ TEST(JitTest, MultiVarCharCompareUsesCompareTextHelperAndLicmHint) {
   ASSERT_TRUE(WarmStage(kernel, /*variant=*/1));
   const auto pres = dump.ReadMatching("tinylamb_scalar_stage_warm-", ".pre.ll");
   ASSERT_EQ(pres.size(), 1U);
-  EXPECT_NE(pres[0].find("@TinylambCompareText("), std::string::npos);
+  const auto cmp_decl = ExtractIrDeclare(pres[0], "TinylambCompareTextOrd");
+  ASSERT_FALSE(cmp_decl.empty());
+  EXPECT_EQ(pres[0].find("@TinylambCompareText("), std::string::npos);
+  const auto cmp_attrs = ExtractAttrGroup(pres[0], cmp_decl);
+  EXPECT_NE(cmp_attrs.find("memory(read"), std::string::npos) << cmp_attrs;
+  EXPECT_EQ(cmp_attrs.find("inaccessiblemem: readwrite"), std::string::npos)
+      << cmp_attrs;
+  EXPECT_EQ(cmp_attrs.find("errnomem: readwrite"), std::string::npos)
+      << cmp_attrs;
   EXPECT_NE(pres[0].find("llvm.licm.disable"), std::string::npos);
   EXPECT_EQ(pres[0].find("llvm.loop.licm.disable"), std::string::npos);
 

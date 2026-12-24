@@ -11325,13 +11325,21 @@ void CodegenBuilder::EmitStage(
             auto runtime_compare_op = [&](BO cmp_op) -> Val* {
               // LIKE/NOT LIKE reaches EscapedLikeMatch, which reads an atomic
               // flag, mutates a thread_local pattern cache, and may allocate
-              // (potentially setting errno on OOM before catching).
-              const auto cmp_mem = jit_detail::HelperMemoryEffects(
-                  llvm::ModRefInfo::Ref, llvm::ModRefInfo::Ref,
-                  llvm::ModRefInfo::ModRef, llvm::ModRefInfo::ModRef);
-              auto* callee = u.DeclareHelper("TinylambCompareText", u.i64,
-                                             {u.i32, u.ptr, u.ptr}, cmp_mem,
-                                             {1, 2}, {1, 2}, false, true);
+              // (potentially setting errno on OOM before catching). Plain
+              // relational comparisons call EvalOrdered on string_views only.
+              const bool is_ord =
+                  IsComparison(cmp_op) && !LambScalar::IsLike(cmp_op);
+              const auto cmp_mem =
+                  is_ord
+                      ? jit_detail::HelperMemoryEffects(llvm::ModRefInfo::Ref,
+                                                        llvm::ModRefInfo::Ref)
+                      : jit_detail::HelperMemoryEffects(
+                            llvm::ModRefInfo::Ref, llvm::ModRefInfo::Ref,
+                            llvm::ModRefInfo::ModRef, llvm::ModRefInfo::ModRef);
+              auto* callee = u.DeclareHelper(
+                  is_ord ? "TinylambCompareTextOrd" : "TinylambCompareText",
+                  u.i64, {u.i32, u.ptr, u.ptr}, cmp_mem, {1, 2}, {1, 2},
+                  /*no_sync_no_free=*/is_ord, /*preserve_most=*/true);
               const uint32_t op_and_mask =
                   (static_cast<uint32_t>(cmp_op) & 0xffffu) | (mask << 16);
               return u.b.CreateCall(callee,
@@ -19081,6 +19089,7 @@ bool RegisterJitRuntimeSymbols(llvm::orc::LLJIT& jit) {
   add("TinylambConcat3", &TinylambConcat3);
   add("TinylambConcatN", &TinylambConcatN);
   add("TinylambCompareText", &TinylambCompareText);
+  add("TinylambCompareTextOrd", &TinylambCompareText);
   add("TinylambCastScalarText", &TinylambCastScalarText);
   add("TinylambReadNumericLeaf", &TinylambReadNumericLeaf);
   add("TinylambNumericToDouble", &TinylambNumericToDouble);
