@@ -7391,41 +7391,175 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
                ? RefreshStatistics(ctx, schema_name)
                : Status::kSuccess;
   };
+  constexpr size_t kMaxParachuteParentRows = 262144;
+  constexpr size_t kChargeBatchRows = 64;
+  auto parachute_needs_refresh = [&](const TlcsFile& tlcs) -> StatusOr<bool> {
+    if (next || chunks != nullptr || tlcs.TotalRows() == 0 ||
+        tbl.EnforcedForeignKeys().empty() ||
+        (ctx.txn_.IsReadOnly() && tbl.IndexCount() > 0)) {
+      return false;
+    }
+    ctx.txn_.SweepCommittedVersionChains();
+    TransactionContext parent_ctx = BeginReadOnlyContext();
+    ScopeExit close_parent_ctx([&] {
+      if (!parent_ctx.txn_.IsFinished()) {
+        std::ignore = parent_ctx.Abort();
+      }
+    });
+    if (parent_ctx.txn_.HasAnyPageVersionChains()) {
+      return false;
+    }
+    std::optional<ParachuteIndex> existing_idx;
+    if (tlcs.HasAuxSection(TlcsFile::kAuxTagParachute)) {
+      auto aux_or = tlcs.ReadAuxSection(TlcsFile::kAuxTagParachute);
+      if (!aux_or.HasValue()) {
+        const StatusCode code = aux_or.GetStatus().GetCode();
+        if (code == StatusCode::kQueryCanceled ||
+            code == StatusCode::kMemoryLimitExceeded) {
+          return aux_or.GetStatus();
+        }
+        return true;
+      }
+      if (!aux_or.Value().has_value()) {
+        return true;
+      }
+      auto decoded = DecodeParachuteIndex(*aux_or.Value(), tlcs.BlockCount(),
+                                          tlcs.TotalRows());
+      if (!decoded.HasValue()) {
+        return true;
+      }
+      existing_idx.emplace(decoded.MoveValue());
+    }
+    size_t matched_entries = 0;
+    bool has_unmatched_eligible = false;
+    const Schema& child_schema = tbl.GetSchema();
+    for (const TableForeignKey& fk : tbl.EnforcedForeignKeys()) {
+      if (!fk.enforced || fk.child_columns.size() != 1 ||
+          fk.parent_columns.size() != 1) {
+        continue;
+      }
+      const int child_fk_off =
+          child_schema.Offset(ColumnName("", fk.child_columns[0]));
+      if (child_fk_off < 0) {
+        continue;
+      }
+      const Column& child_fk_col =
+          child_schema.GetColumn(static_cast<size_t>(child_fk_off));
+      if (!IsParachuteSupportedType(child_fk_col.Type())) {
+        continue;
+      }
+      StatusOr<Table> parent_or = GetTable(parent_ctx, fk.parent_table);
+      if (!parent_or.HasValue()) {
+        const StatusCode code = parent_or.GetStatus().GetCode();
+        if (code == StatusCode::kQueryCanceled ||
+            code == StatusCode::kMemoryLimitExceeded) {
+          return parent_or.GetStatus();
+        }
+        continue;
+      }
+      const Table& parent_tbl = parent_or.Value();
+      if (parent_tbl.FirstPageId() == tbl.FirstPageId() ||
+          parent_tbl.LayoutGeneration() == 0 ||
+          parent_tbl.RowsRewrittenInPlace() ||
+          (parent_tbl.IncarnationState() != nullptr &&
+           !parent_tbl.IncarnationState()->IsLive())) {
+        continue;
+      }
+      const Schema& parent_schema = parent_tbl.GetSchema();
+      const int parent_pk_off =
+          parent_schema.Offset(ColumnName("", fk.parent_columns[0]));
+      if (parent_pk_off < 0) {
+        continue;
+      }
+      const Column& parent_pk_col =
+          parent_schema.GetColumn(static_cast<size_t>(parent_pk_off));
+      if (!IsParachuteSupportedType(parent_pk_col.Type()) ||
+          parent_pk_col.Type() != child_fk_col.Type() ||
+          parent_pk_col.IsBool() != child_fk_col.IsBool() ||
+          parent_pk_col.IsUnsigned() != child_fk_col.IsUnsigned()) {
+        continue;
+      }
+      bool has_attr = false;
+      for (slot_t c = 0; c < parent_schema.ColumnCount(); ++c) {
+        if (c != static_cast<slot_t>(parent_pk_off) &&
+            IsParachuteSupportedType(parent_schema.GetColumn(c).Type())) {
+          has_attr = true;
+          break;
+        }
+      }
+      if (!has_attr) {
+        continue;
+      }
+      bool matched_entry = false;
+      if (existing_idx.has_value()) {
+        for (const ParachuteEntry& e : existing_idx->entries) {
+          if (e.child_fk_col == static_cast<slot_t>(child_fk_off) &&
+              e.parent_first_pid == parent_tbl.FirstPageId() &&
+              e.parent_pk_col == static_cast<slot_t>(parent_pk_off)) {
+            matched_entry = true;
+            ++matched_entries;
+            if (e.parent_layout_generation != parent_tbl.LayoutGeneration()) {
+              return true;
+            }
+          }
+        }
+      }
+      if (!matched_entry) {
+        auto stats_or = parent_ctx.GetStats(fk.parent_table);
+        if (stats_or.HasValue() && stats_or.Value() != nullptr &&
+            stats_or.Value()->IsMeasured() &&
+            stats_or.Value()->Rows() > kMaxParachuteParentRows) {
+          continue;
+        }
+        has_unmatched_eligible = true;
+      }
+    }
+    return has_unmatched_eligible && matched_entries < kMaxParachuteEntries;
+  };
   if (!force_recompact && existing_tlcs != nullptr &&
       existing_tlcs->FormatVersion() >= TlcsFile::kFormatVersion) {
     if (existing_tlcs->LayoutGeneration() == tbl.LayoutGeneration() &&
         existing_tlcs->FirstPageId() == tbl.FirstPageId()) {
-      return refresh_or_ok();
-    }
-    bool all_stub_pages = true;
-    size_t chain_count = 0;
-    std::unordered_set<page_id_t> seen;
-    for (page_id_t pid = tbl.FirstPageId(); pid != 0;) {
-      if (!seen.insert(pid).second) {
-        return Err(StatusCode::kCorrupt,
-                   "cycle detected while inspecting table chain");
+      ASSIGN_OR_RETURN(bool, need_prch,
+                       parachute_needs_refresh(*existing_tlcs));
+      if (!need_prch) {
+        return refresh_or_ok();
       }
-      ASSIGN_OR_RETURN(PageRef, page,
-                       storage_->pm_->GetPage(pid, /*shared=*/true));
-      if (page.IsNull() || page->Type() != PageType::kRowPage) {
-        return Err(StatusCode::kCorrupt,
-                   "invalid page type during tlcs compaction check");
+    } else {
+      bool all_stub_pages = true;
+      size_t chain_count = 0;
+      std::unordered_set<page_id_t> seen;
+      for (page_id_t pid = tbl.FirstPageId(); pid != 0;) {
+        if (!seen.insert(pid).second) {
+          return Err(StatusCode::kCorrupt,
+                     "cycle detected while inspecting table chain");
+        }
+        ASSIGN_OR_RETURN(PageRef, page,
+                         storage_->pm_->GetPage(pid, /*shared=*/true));
+        if (page.IsNull() || page->Type() != PageType::kRowPage) {
+          return Err(StatusCode::kCorrupt,
+                     "invalid page type during tlcs compaction check");
+        }
+        const RowPage& rp = page->body.row_page;
+        const page_id_t next_pid = rp.next_page_id_;
+        if (!rp.IsColumnarStub() &&
+            (existing_tlcs->TotalRows() != 0 || pid != tbl.FirstPageId() ||
+             next_pid != 0 || rp.RowMax() != 0)) {
+          all_stub_pages = false;
+          break;
+        }
+        ++chain_count;
+        pid = next_pid;
       }
-      const RowPage& rp = page->body.row_page;
-      const page_id_t next_pid = rp.next_page_id_;
-      if (!rp.IsColumnarStub() &&
-          (existing_tlcs->TotalRows() != 0 || pid != tbl.FirstPageId() ||
-           next_pid != 0 || rp.RowMax() != 0)) {
-        all_stub_pages = false;
-        break;
+      if (all_stub_pages &&
+          ((existing_tlcs->TotalRows() == 0 && chain_count == 1) ||
+           chain_count == existing_tlcs->BlockCount())) {
+        ASSIGN_OR_RETURN(bool, need_prch,
+                         parachute_needs_refresh(*existing_tlcs));
+        if (!need_prch) {
+          return refresh_or_ok();
+        }
       }
-      ++chain_count;
-      pid = next_pid;
-    }
-    if (all_stub_pages &&
-        ((existing_tlcs->TotalRows() == 0 && chain_count == 1) ||
-         chain_count == existing_tlcs->BlockCount())) {
-      return refresh_or_ok();
     }
   }
 
@@ -7453,11 +7587,9 @@ Status Database::CompactTableImpl(TransactionContext& ctx,
     return Status::kConflicts;
   }
 
-  constexpr size_t kMaxParachuteParentRows = 262144;
-  constexpr size_t kChargeBatchRows = 64;
   std::optional<ParachuteCollector> parachute_collector;
   std::vector<ProcessMemoryCharge> parachute_parent_charges;
-  if (!next && chunks == nullptr && !tbl.EnforcedForeignKeys().empty()) {
+  if (!tbl.EnforcedForeignKeys().empty()) {
     ctx.txn_.SweepCommittedVersionChains();
     TransactionContext parent_ctx = BeginReadOnlyContext();
     ScopeExit close_parent_ctx([&] {

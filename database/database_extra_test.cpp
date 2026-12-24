@@ -7026,4 +7026,182 @@ TEST_F(DatabaseExtraTest, CompactTableSkipsInvalidOrRewrittenParachuteParents) {
   }
 }
 
+TEST_F(DatabaseExtraTest,
+       CompactTableRefreshesStaleParachuteAndBuildsOnOfflineImport) {
+  const std::string p_name = "para_ref_p_" + RandomString();
+  const std::string c_name = "para_ref_c_" + RandomString();
+  const Schema p_sc(p_name, {Column("id", ValueType::kInt64,
+                                    Constraint(Constraint::kPrimaryKey)),
+                             Column("region", ValueType::kInt64)});
+  const Schema c_sc(c_name, {Column("id", ValueType::kInt64),
+                             Column("p_id", ValueType::kInt64)});
+  page_id_t parent_pid = 0;
+  page_id_t child_pid = 0;
+  uint64_t parent_gen_v1 = 0;
+  uint64_t parent_gen_v2 = 0;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, p, db_->CreateTable(ctx, p_sc));
+    ASSIGN_OR_ASSERT_FAIL(Table, c, db_->CreateTable(ctx, c_sc));
+    parent_pid = p.FirstPageId();
+    child_pid = c.FirstPageId();
+    for (int64_t i = 1; i <= 4; ++i) {
+      ASSERT_TRUE(
+          p.Insert(ctx.txn_, Row({Value(i), Value(i * 10)})).HasValue());
+    }
+    ASSERT_SUCCESS(db_->SetTableForeignKeys(
+        ctx, c_name,
+        std::vector<TableForeignKey>{{.name = "fk_p",
+                                      .child_columns = {"p_id"},
+                                      .parent_table = AsciiToLower(p_name),
+                                      .parent_columns = {"id"},
+                                      .enforced = true}}));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, p, db_->GetTable(ctx, p_name));
+    parent_gen_v1 = p.LayoutGeneration();
+    size_t idx = 0;
+    ASSERT_SUCCESS(db_->ImportOfflineTable(ctx, c_name, [&](Row& out) {
+      if (idx >= 4) {
+        return StatusOr<bool>(false);
+      }
+      ++idx;
+      out = Row(
+          {Value(static_cast<int64_t>(idx)), Value(static_cast<int64_t>(idx))});
+      return StatusOr<bool>(true);
+    }));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  const std::string tlcs_path =
+      prefix_ + ".db.tlcs." + std::to_string(child_pid);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, file,
+                          TlcsFile::Open(tlcs_path, c_sc));
+    ASSERT_TRUE(file->HasAuxSection(TlcsFile::kAuxTagParachute));
+    ASSIGN_OR_ASSERT_FAIL(std::optional<std::vector<uint8_t>>, payload,
+                          file->ReadAuxSection(TlcsFile::kAuxTagParachute));
+    ASSERT_TRUE(payload.has_value());
+    ASSIGN_OR_ASSERT_FAIL(
+        ParachuteIndex, idx,
+        DecodeParachuteIndex(*payload, file->BlockCount(), file->TotalRows()));
+    const ParachuteEntry* entry = idx.FindEntry(1, parent_pid, 0, 1);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(entry->parent_layout_generation, parent_gen_v1);
+  }
+  // Advance parent LayoutGeneration() without touching child.
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, p_name));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, p, db_->GetTable(ctx, p_name));
+    parent_gen_v2 = p.LayoutGeneration();
+    ASSERT_NE(parent_gen_v2, parent_gen_v1);
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, c_name));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, file,
+                          TlcsFile::Open(tlcs_path, c_sc));
+    ASSERT_TRUE(file->HasAuxSection(TlcsFile::kAuxTagParachute));
+    ASSIGN_OR_ASSERT_FAIL(std::optional<std::vector<uint8_t>>, payload,
+                          file->ReadAuxSection(TlcsFile::kAuxTagParachute));
+    ASSERT_TRUE(payload.has_value());
+    ASSIGN_OR_ASSERT_FAIL(
+        ParachuteIndex, idx,
+        DecodeParachuteIndex(*payload, file->BlockCount(), file->TotalRows()));
+    const ParachuteEntry* entry = idx.FindEntry(1, parent_pid, 0, 1);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(entry->parent_layout_generation, parent_gen_v2);
+  }
+}
+
+TEST_F(DatabaseExtraTest, CompactTableAtParachuteEntryCapDoesNotRecompact) {
+  const std::string suffix = RandomString();
+  std::vector<std::string> parents;
+  std::vector<Column> child_cols = {Column("id", ValueType::kInt64)};
+  std::vector<TableForeignKey> fks;
+  constexpr size_t kParentCount = 5;
+  constexpr size_t kAttrsPerParent = 8;
+  for (size_t p = 0; p < kParentCount; ++p) {
+    const std::string p_name = "para_cap_p" + std::to_string(p) + "_" + suffix;
+    const std::string fk_col = "p" + std::to_string(p) + "_id";
+    parents.push_back(p_name);
+    child_cols.push_back(Column(fk_col, ValueType::kInt64));
+    fks.push_back({.name = "fk_" + std::to_string(p),
+                   .child_columns = {fk_col},
+                   .parent_table = AsciiToLower(p_name),
+                   .parent_columns = {"id"},
+                   .enforced = true});
+  }
+  const std::string c_name = "para_cap_c_" + suffix;
+  const Schema c_sc(c_name, child_cols);
+  page_id_t child_pid = 0;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    for (size_t p = 0; p < kParentCount; ++p) {
+      std::vector<Column> p_cols = {
+          Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey))};
+      for (size_t a = 0; a < kAttrsPerParent; ++a) {
+        p_cols.push_back(Column("a" + std::to_string(a), ValueType::kInt64));
+      }
+      ASSIGN_OR_ASSERT_FAIL(Table, ptbl,
+                            db_->CreateTable(ctx, Schema(parents[p], p_cols)));
+      std::vector<Value> p_vals = {Value(int64_t{1})};
+      for (size_t a = 0; a < kAttrsPerParent; ++a) {
+        p_vals.emplace_back(static_cast<int64_t>(a + 1));
+      }
+      ASSERT_TRUE(ptbl.Insert(ctx.txn_, Row(std::move(p_vals))).HasValue());
+    }
+    ASSIGN_OR_ASSERT_FAIL(Table, ctbl, db_->CreateTable(ctx, c_sc));
+    child_pid = ctbl.FirstPageId();
+    ASSERT_SUCCESS(db_->SetTableForeignKeys(ctx, c_name, fks));
+    std::vector<Value> c_vals = {Value(int64_t{1})};
+    for (size_t p = 0; p < kParentCount; ++p) {
+      c_vals.emplace_back(int64_t{1});
+    }
+    ASSERT_TRUE(ctbl.Insert(ctx.txn_, Row(std::move(c_vals))).HasValue());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  uint64_t child_gen_after_first = 0;
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, c_name));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ctbl, db_->GetTable(ctx, c_name));
+    child_gen_after_first = ctbl.LayoutGeneration();
+  }
+  const std::string tlcs_path =
+      prefix_ + ".db.tlcs." + std::to_string(child_pid);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TlcsFile>, file,
+                          TlcsFile::Open(tlcs_path, c_sc));
+    ASSERT_TRUE(file->HasAuxSection(TlcsFile::kAuxTagParachute));
+    ASSIGN_OR_ASSERT_FAIL(std::optional<std::vector<uint8_t>>, payload,
+                          file->ReadAuxSection(TlcsFile::kAuxTagParachute));
+    ASSERT_TRUE(payload.has_value());
+    ASSIGN_OR_ASSERT_FAIL(
+        ParachuteIndex, idx,
+        DecodeParachuteIndex(*payload, file->BlockCount(), file->TotalRows()));
+    EXPECT_EQ(idx.entries.size(), kMaxParachuteEntries);
+  }
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CompactTableToTlcs(ctx, c_name));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ctbl, db_->GetTable(ctx, c_name));
+    EXPECT_EQ(ctbl.LayoutGeneration(), child_gen_after_first);
+  }
+}
+
 }  // namespace tinylamb
