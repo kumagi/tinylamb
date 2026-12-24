@@ -16724,13 +16724,23 @@ TEST(JitTest, ReduceStageErrorsEdgeValuesWideOomAndIrInvariants) {
     const auto opt = dump.ReadMatching("tinylamb_reduce_stage-", ".ll");
     ASSERT_EQ(pre.size(), 1U);
     ASSERT_EQ(opt.size(), 1U);
-    size_t add_reduces = 0;
-    for (size_t pos = pre[0].find("call i64 @llvm.vector.reduce.add.");
-         pos != std::string::npos;
-         pos = pre[0].find("call i64 @llvm.vector.reduce.add.", pos + 1)) {
-      ++add_reduces;
-    }
-    EXPECT_EQ(add_reduces, 3U);
+    auto count_add_reduces = [](const std::string& fn_ir) {
+      size_t n = 0;
+      for (size_t pos = fn_ir.find("call i64 @llvm.vector.reduce.add.");
+           pos != std::string::npos;
+           pos = fn_ir.find("call i64 @llvm.vector.reduce.add.", pos + 1)) {
+        ++n;
+      }
+      return n;
+    };
+    const std::string dns_fn =
+        ExtractIrFunction(pre[0], "tinylamb_reduce_stage");
+    const std::string sel_fn =
+        ExtractIrFunction(pre[0], "tinylamb_reduce_stage_sel");
+    ASSERT_FALSE(dns_fn.empty());
+    ASSERT_FALSE(sel_fn.empty());
+    EXPECT_EQ(count_add_reduces(dns_fn), 3U);
+    EXPECT_EQ(count_add_reduces(sel_fn), 3U);
     EXPECT_EQ(pre[0].find("@Tinylamb"), std::string::npos);
     EXPECT_EQ(opt[0].find("@Tinylamb"), std::string::npos);
     EXPECT_FALSE(HasForbiddenFastMath(pre[0]));
@@ -21067,18 +21077,18 @@ TEST(JitTest,
     const std::array<const uint64_t*, 2> nptrs{nullptr, nullptr};
     uint32_t miss_cnt = 0;
     std::array<uint16_t, 4> miss_rows{};
-    ASSERT_EQ(k_ga->RunGroupedAggStage({.col_vals = vptrs.data(),
-                                        .col_nulls = nptrs.data(),
-                                        .state_buf = state.data(),
-                                        .count = 4,
-                                        .dense_keys = keys.data(),
+    ASSERT_EQ(k_ga->RunGroupedAggStage({.dense_keys = keys.data(),
                                         .dense_gids = dense_gids.data(),
                                         .dense_base = 10,
                                         .dense_span = 4,
                                         .dense_null_gid = UINT32_MAX,
                                         .miss_rows = miss_rows.data(),
+                                        .miss_cap = 4,
                                         .miss_count = &miss_cnt,
-                                        .miss_cap = 4}),
+                                        .col_vals = vptrs.data(),
+                                        .col_nulls = nptrs.data(),
+                                        .state_buf = state.data(),
+                                        .count = 4}),
               4U);
     EXPECT_EQ(miss_cnt, 0U);
     const auto ga_pres = dump_ga.ReadMatching("tinylamb_group_agg", ".pre.ll");
@@ -21087,6 +21097,206 @@ TEST(JitTest,
       EXPECT_EQ(ir.find("llvm.licm.disable"), std::string::npos);
       EXPECT_EQ(ir.find("tinylamb.no_licm"), std::string::npos);
     }
+  }
+}
+
+TEST(JitTest, E4ReduceStageSelectionPreservingSimd) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using Agg = JitStageAggKind;
+  using BO = BinaryOperation;
+  using VT = ValueType;
+
+  // Q6-style expression: price * (1.0 - disc), plus direct SUM(qty),
+  // MIN(price), MAX(qty), COUNT(*), and an optional fused filter `qty > 10`.
+  const LambScalar rev_expr{
+      {{kInput, 0, 0, {}, VT::kDouble},
+       {kImm, 0, 0, {}, VT::kDouble},
+       {kInput, 1, 0, {}, VT::kDouble},
+       {kBinary, 1, 2, BO::kSubtract, VT::kDouble},
+       {kBinary, 0, 3, BO::kMultiply, VT::kDouble}},
+      {},
+      {},
+      {},
+      {std::bit_cast<int64_t>(1.0)},
+  };
+  const LambScalar flt_expr{
+      {{kInput, 0, 0, {}, VT::kInt64},
+       {kImm, 0, 0, {}, VT::kInt64},
+       {kBinary, 0, 1, BO::kGreaterThan, VT::kInt64}},
+      {},
+      {},
+      {},
+      {10},
+  };
+  ASSERT_TRUE(rev_expr.Valid());
+  ASSERT_TRUE(flt_expr.Valid());
+
+  const std::array<StageAggBinding, 5> aggs{{
+      {.spec = {.kind = Agg::kSumDouble, .nullable = true, .needs_count = true},
+       .expr_index = 0,
+       .root_index = 0},
+      {.spec = {.kind = Agg::kSumInt64, .nullable = true, .needs_count = true},
+       .expr_index = StageAggBinding::kDirectInput},
+      {.spec = {.kind = Agg::kMinDouble, .nullable = true},
+       .expr_index = StageAggBinding::kDirectInput},
+      {.spec = {.kind = Agg::kMaxInt64, .nullable = true},
+       .expr_index = StageAggBinding::kDirectInput},
+      {.spec = {.kind = Agg::kCountStar, .needs_count = true},
+       .expr_index = StageAggBinding::kDirectInput},
+  }};
+  const LambScalar* progs[] = {&rev_expr};
+
+  IrDumpCapture dump;
+  auto k_nofilt = JitInt64Kernels::CompileReduceStage(aggs, progs, nullptr);
+  auto k_filt = JitInt64Kernels::CompileReduceStage(aggs, progs, &flt_expr);
+  ASSERT_TRUE(k_nofilt.has_value());
+  ASSERT_TRUE(k_filt.has_value());
+
+  constexpr size_t kPhys = 300;
+  std::vector<double> price(kPhys), disc(kPhys);
+  std::vector<int64_t> qty(kPhys);
+  std::vector<uint64_t> price_nulls((kPhys + 63) / 64, 0);
+  std::vector<uint64_t> qty_nulls((kPhys + 63) / 64, 0);
+  for (size_t i = 0; i < kPhys; ++i) {
+    price[i] = (i % 41 == 0) ? 1e35 : (static_cast<double>((i % 97) + 1) * 1.5);
+    if (i == 13) price[i] = -0.0;
+    disc[i] = static_cast<double>(i % 10) * 0.01;
+    qty[i] = static_cast<int64_t>((i % 30) + 1);
+    if (i % 19 == 0) price_nulls[i >> 6] |= uint64_t{1} << (i & 63U);
+    if (i % 23 == 0) qty_nulls[i >> 6] |= uint64_t{1} << (i & 63U);
+  }
+  const auto is_null = [](const std::vector<uint64_t>& bm, size_t r) {
+    return ((bm[r >> 6] >> (r & 63U)) & 1ULL) != 0ULL;
+  };
+
+  std::array<JitGroupAggSpec, 5> agg_specs{};
+  for (size_t i = 0; i < aggs.size(); ++i) agg_specs[i] = aggs[i].spec;
+  const auto reduce_layout = AggStateLayout::Build(agg_specs);
+
+  auto check_case = [&](const JitInt64Kernels& kernel, bool with_flt,
+                        bool with_nulls, const std::vector<uint32_t>& sel) {
+    const std::array<LambScalar::Input, 2> rev_in{{
+        {price.data(), with_nulls ? price_nulls.data() : nullptr},
+        {disc.data(), nullptr},
+    }};
+    const LambScalar::Input flt_in{qty.data(),
+                                   with_nulls ? qty_nulls.data() : nullptr};
+    const LambScalar::Input* expr_ins[] = {rev_in.data()};
+    const int64_t* expr_lits[] = {nullptr};
+    const std::array<const int64_t*, 5> dvals{
+        nullptr, qty.data(), reinterpret_cast<const int64_t*>(price.data()),
+        qty.data(), nullptr};
+    const std::array<const uint64_t*, 5> dnulls{
+        nullptr, with_nulls ? qty_nulls.data() : nullptr,
+        with_nulls ? price_nulls.data() : nullptr,
+        with_nulls ? qty_nulls.data() : nullptr, nullptr};
+
+    AggStateBuf state(reduce_layout, 1);
+    ExactF64Sum exact_sum;
+    std::array<ExactF64Sum*, 5> exact_ptrs{&exact_sum, nullptr, nullptr,
+                                           nullptr, nullptr};
+    std::vector<uint64_t> miss_bits(256);
+    std::vector<uint16_t> miss_agg(256);
+    ExactF64MissBuf miss{miss_bits.data(), miss_agg.data(), 256, 0};
+
+    const uint64_t matched = kernel.RunReduceStage({
+        .expr_inputs = expr_ins,
+        .expr_literals = expr_lits,
+        .direct_vals = dvals.data(),
+        .direct_nulls = dnulls.data(),
+        .filter_inputs = with_flt ? &flt_in : nullptr,
+        .selection = sel.data(),
+        .state_buf = state.data(),
+        .exact_sums = exact_ptrs.data(),
+        .miss_buf = &miss,
+        .count = sel.size(),
+    });
+    ASSERT_NE(matched, UINT64_MAX);
+
+    ExactF64Sum ref_sum;
+    int64_t ref_qty = 0;
+    double ref_min_p = std::numeric_limits<double>::infinity();
+    bool has_min_p = false;
+    int64_t ref_max_q = std::numeric_limits<int64_t>::min();
+    bool has_max_q = false;
+    uint64_t ref_matched = 0;
+    for (uint32_t r : sel) {
+      if (with_flt && ((with_nulls && is_null(qty_nulls, r)) || qty[r] <= 10)) {
+        continue;
+      }
+      ++ref_matched;
+      if (!(with_nulls && is_null(price_nulls, r))) {
+        ref_sum.Add(price[r] * (1.0 - disc[r]));
+        if (!has_min_p || price[r] < ref_min_p) {
+          ref_min_p = price[r];
+          has_min_p = true;
+        }
+      }
+      if (!(with_nulls && is_null(qty_nulls, r))) {
+        ref_qty += qty[r];
+        if (!has_max_q || qty[r] > ref_max_q) {
+          ref_max_q = qty[r];
+          has_max_q = true;
+        }
+      }
+    }
+    EXPECT_EQ(matched, ref_matched);
+    EXPECT_EQ(std::bit_cast<uint64_t>(exact_sum.Round()),
+              std::bit_cast<uint64_t>(ref_sum.Round()));
+    const auto& layout = reduce_layout;
+    int64_t got_qty = 0;
+    std::memcpy(&got_qty, state.data() + layout.fields[1].value_offset, 8);
+    EXPECT_EQ(got_qty, ref_qty);
+    if (has_min_p) {
+      double got_min = 0.0;
+      std::memcpy(&got_min, state.data() + layout.fields[2].value_offset, 8);
+      EXPECT_DOUBLE_EQ(got_min, ref_min_p);
+    }
+    if (has_max_q) {
+      int64_t got_max = 0;
+      std::memcpy(&got_max, state.data() + layout.fields[3].value_offset, 8);
+      EXPECT_EQ(got_max, ref_max_q);
+    }
+  };
+
+  // Exercise non-multiple-of-8 (131), tiny (<W = 5), and exact-multiple (64)
+  // selection vectors with and without NULLs and fused filters.
+  std::vector<uint32_t> sel_131, sel_5, sel_64;
+  for (size_t i = 0; i < 131; ++i)
+    sel_131.push_back(static_cast<uint32_t>(i * 2 + 1));
+  for (size_t i = 0; i < 5; ++i)
+    sel_5.push_back(static_cast<uint32_t>(i * 11 + 3));
+  for (size_t i = 0; i < 64; ++i)
+    sel_64.push_back(static_cast<uint32_t>(i * 4));
+  for (const auto& sel : {sel_131, sel_5, sel_64}) {
+    check_case(*k_nofilt, false, false, sel);
+    check_case(*k_nofilt, false, true, sel);
+    check_case(*k_filt, true, false, sel);
+    check_case(*k_filt, true, true, sel);
+  }
+
+  // Verify IR: `r.sel` dispatches to SIMD `@tinylamb_reduce_stage_sel` with
+  // `llvm.masked.gather` (ZERO scalar fallback to
+  // `@tinylamb_reduce_stage_gen`).
+  const auto irs = dump.ReadMatching("tinylamb_reduce_stage", ".ll");
+  ASSERT_GE(irs.size(), 2U);
+  for (const auto& ir : irs) {
+    const auto outer_fn = ExtractIrFunction(ir, "tinylamb_reduce_stage");
+    const auto sel_fn = ExtractIrFunction(ir, "tinylamb_reduce_stage_sel");
+    ASSERT_FALSE(outer_fn.empty());
+    ASSERT_FALSE(sel_fn.empty());
+    for (const auto& blk : ParseIrBlocks(outer_fn)) {
+      if (blk.label == "r.sel") {
+        EXPECT_NE(blk.body.find("@tinylamb_reduce_stage_sel"),
+                  std::string::npos)
+            << blk.body;
+        EXPECT_EQ(blk.body.find("@tinylamb_reduce_stage_gen"),
+                  std::string::npos)
+            << blk.body;
+      }
+    }
+    EXPECT_NE(sel_fn.find("llvm.masked.gather"), std::string::npos) << sel_fn;
   }
 }
 

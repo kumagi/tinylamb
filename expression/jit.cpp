@@ -3472,6 +3472,7 @@ class CodegenBuilder {
     kSingleGen = 4,
     kPackedEdge = 5,
     kReduceSel = 6,
+    kReduceSelSimd = 7,
   };
   enum class GroupAggMode : uint8_t {
     kEntry = 0,
@@ -8982,6 +8983,7 @@ void CodegenBuilder::EmitStage(
   const bool packed = !layouts.empty();
   const bool is_reduce = !reduce_aggs.empty();
   const bool is_reduce_sel = variant == StageVariant::kReduceSel;
+  const bool is_reduce_sel_simd = variant == StageVariant::kReduceSelSimd;
   const bool is_single_hot = variant == StageVariant::kSingleHot;
   const bool is_single_warm = variant == StageVariant::kSingleWarm;
   const bool is_single_gen = variant == StageVariant::kSingleGen;
@@ -9183,6 +9185,7 @@ void CodegenBuilder::EmitStage(
   Val* init_cursor_arg = is_packed_edge ? outer->getArg(4) : nullptr;
   LFn* packed_edge_fn = nullptr;
   LFn* reduce_sel_fn = nullptr;
+  LFn* reduce_sel_simd_fn = nullptr;
   Val* reduce_desc = is_reduce ? outer->getArg(0) : nullptr;
   auto load_rdesc_raw = [&](Ty* ty, size_t off) -> llvm::LoadInst* {
     return u.b.CreateLoad(ty,
@@ -13262,6 +13265,30 @@ void CodegenBuilder::EmitStage(
       ld->setAlignment(llvm::Align(vec_align));
       return ld;
     };
+    auto gather_vec_lane = [&](bool flt, Val* base, Val* rows,
+                               Val* mask) -> Val* {
+      Val* ptrs = u.b.CreateInBoundsGEP(u.i64, base, rows);
+      Val* passthru = flt ? vf(0.0) : vi64(0);
+      auto* g =
+          u.b.CreateMaskedGather(flt ? vf64 : v64, ptrs,
+                                 llvm::Align(alignof(int64_t)), mask, passthru);
+      TagAlias(g, in_scope_md, in_noalias_md);
+      return g;
+    };
+    auto gather_bm_at = [&](Val* bm, Val* rows, Val* mask) -> Val* {
+      return u.IfElse(
+          u.b.CreateIsNull(bm), "gbm.0", [&]() -> Val* { return vi1(false); },
+          [&]() -> Val* {
+            Val* widx = u.b.CreateLShr(rows, vi64(6));
+            Val* bidx = u.b.CreateAnd(rows, vi64(63));
+            Val* ptrs = u.b.CreateInBoundsGEP(u.i64, bm, widx);
+            auto* words = u.b.CreateMaskedGather(
+                v64, ptrs, llvm::Align(alignof(uint64_t)), mask, vi64(0));
+            TagAlias(words, in_scope_md, in_noalias_md);
+            Val* bit = u.b.CreateAnd(u.b.CreateLShr(words, bidx), vi64(1));
+            return u.b.CreateICmpNE(bit, vi64(0));
+          });
+    };
     auto store_vec_lane = [&](const VecLane& x, Val* base, Val* idx,
                               unsigned vec_align = alignof(int64_t)) {
       Val* p = u.b.CreateInBoundsGEP(u.i64, base, idx);
@@ -13995,7 +14022,8 @@ void CodegenBuilder::EmitStage(
             span<const size_t> active_roots = {},
             const SimdDecFrame* dec_frame = nullptr,
             const SimdSliceFrame* slice_frame = nullptr,
-            unsigned vec_align = alignof(int64_t)) -> vector<VecChecked> {
+            unsigned vec_align = alignof(int64_t), Val* gather_rows = nullptr,
+            Val* gather_mask = nullptr) -> vector<VecChecked> {
       const size_t n = program.code.size();
       uint32_t frame_idx = UINT32_MAX;
       if (&program == filter) {
@@ -14536,6 +14564,23 @@ void CodegenBuilder::EmitStage(
             const auto& col = cols[inst.lhs];
             Val* data = col.data;
             Val* vnull = vi1(false);
+            if (gather_rows != nullptr) {
+              Val* bm = col.bitmap;
+              if (data == nullptr && col.inputs_base != nullptr) {
+                const uint64_t base_slot = uint64_t{col.col_idx} * 2;
+                data = load_in(u.ptr, col.inputs_base, u.I64(base_slot));
+                if (!all_nn) {
+                  bm = load_in(u.ptr, col.inputs_base, u.I64(base_slot + 1));
+                }
+              }
+              Val* active_m = gather_mask ? gather_mask : vi1(true);
+              if (!all_nn && bm != nullptr) {
+                vnull = gather_bm_at(bm, gather_rows, active_m);
+              }
+              Val* lv = gather_vec_lane(flt_ty, data, gather_rows, active_m);
+              value = {lv, vnull, flt_ty};
+              break;
+            }
             if (data == nullptr && col.inputs_base != nullptr) {
               const uint64_t base_slot = uint64_t{col.col_idx} * 2;
               data = load_in(u.ptr, col.inputs_base, u.I64(base_slot));
@@ -16912,7 +16957,8 @@ void CodegenBuilder::EmitStage(
       }
       auto step_vec_aggs = [&](Val* lane_base, Val* bit_off, Val* keep_v,
                                bool all_pass, bool reduce_all_nn,
-                               vector<Val*> st) -> vector<Val*> {
+                               vector<Val*> st, Val* gather_rows = nullptr,
+                               Val* gather_mask = nullptr) -> vector<Val*> {
         vector<vector<VecChecked>> evals(programs.size());
         for (size_t e = 0; e < programs.size(); ++e) {
           Val* pe = vi1(false);
@@ -16922,7 +16968,8 @@ void CodegenBuilder::EmitStage(
               bindings[e].derived, empty_bmw, lane_base, bit_off,
               /*all_nn=*/reduce_all_nn, &pe, &pr,
               use_opt_facts ? &proj_opts[e] : nullptr, {}, {}, {}, nullptr,
-              proj_slice_frames[e].has_slice ? &proj_slice_frames[e] : nullptr);
+              proj_slice_frames[e].has_slice ? &proj_slice_frames[e] : nullptr,
+              alignof(int64_t), gather_rows, gather_mask);
           Val* e_any = u.b.CreateOr(pe, pr);
           if (!is_i1_false(e_any)) {
             Val* em = all_pass ? e_any : u.b.CreateLogicalAnd(keep_v, e_any);
@@ -16933,12 +16980,15 @@ void CodegenBuilder::EmitStage(
           const auto& ab = reduce_aggs[a];
           if (ab.expr_index == StageAggBinding::kDirectInput) {
             Val* vnull = vi1(false);
+            Val* active_m = gather_mask ? gather_mask : vi1(true);
             if (ab.spec.nullable && !reduce_all_nn) {
               Val* bm = hoisted_dnulls[a] != nullptr
                             ? hoisted_dnulls[a]
                             : load_rdesc(u.ptr, offsetof(ReduceDesc, dnulls) +
                                                     a * sizeof(void*));
-              vnull = load_bm_slice_at(bm, lane_base);
+              vnull = gather_rows != nullptr
+                          ? gather_bm_at(bm, gather_rows, active_m)
+                          : load_bm_slice_at(bm, lane_base);
             }
             Val* act = all_pass
                            ? u.b.CreateNot(vnull)
@@ -16948,9 +16998,14 @@ void CodegenBuilder::EmitStage(
                           ? hoisted_dvals[a]
                           : load_rdesc(u.ptr, offsetof(ReduceDesc, dvals) +
                                                   a * sizeof(void*));
-            Val* ld = load_vec_lane(/*flt=*/false, dv, lane_base);
-            TagAlias(llvm::cast<llvm::Instruction>(ld), in_scope_md,
-                     in_noalias_md);
+            Val* ld =
+                gather_rows != nullptr
+                    ? gather_vec_lane(/*flt=*/false, dv, gather_rows, active_m)
+                    : load_vec_lane(/*flt=*/false, dv, lane_base);
+            if (gather_rows == nullptr) {
+              TagAlias(llvm::cast<llvm::Instruction>(ld), in_scope_md,
+                       in_noalias_md);
+            }
             return {ld, act};
           }
           const auto& prog = *programs[ab.expr_index];
@@ -17055,6 +17110,96 @@ void CodegenBuilder::EmitStage(
       // 64-aligned with count_arg - start_arg <= kWindowMaxRows.
       auto emit_reduce_body = [&](bool reduce_all_nn,
                                   const char* tag) -> vector<Val*> {
+        if (is_reduce_sel_simd) {
+          // E4: selection-preserving SIMD gather loop covering all [start_arg,
+          // count_arg) in one loop via full <W x i32> load on interior chunks
+          // and masked <W x i32> load on the final < W remainder (zero scalar
+          // fallback to tinylamb_reduce_stage_gen).
+          return u.ForLoop(
+              fn, start_arg, count_arg, u.I64(W), zero_state, nullptr, tag,
+              [&](Val* idx, const auto& st) -> vector<Val*> {
+                Val* rem = u.Sub(count_arg, idx);
+                Val* is_full = u.b.CreateICmpUGE(rem, u.I64(W));
+                BB* full_bb = u.BB(fn, "rsel.f");
+                BB* tail_bb = u.BB(fn, "rsel.t");
+                BB* mg_bb = u.BB(fn, "rsel.m");
+                CBr(u, is_full, full_bb, tail_bb, u.LikelyWeights());
+                SetIP(u, full_bb);
+                Val* sel_p_f = u.b.CreateInBoundsGEP(u.i32, selection_arg, idx);
+                auto* sel_ld_f = u.b.CreateLoad(v32, sel_p_f);
+                sel_ld_f->setAlignment(llvm::Align(alignof(uint32_t)));
+                TagAlias(sel_ld_f, in_scope_md, in_noalias_md);
+                Val* rows_f = u.b.CreateZExt(sel_ld_f, v64);
+                Br(u, mg_bb);
+                SetIP(u, tail_bb);
+                Val* mask_t = u.b.CreateICmpULT(
+                    ramp32, splat32(u.b.CreateTrunc(rem, u.i32)));
+                Val* sel_p_t = u.b.CreateInBoundsGEP(u.i32, selection_arg, idx);
+                auto* sel_ld_t = u.b.CreateMaskedLoad(
+                    v32, sel_p_t, llvm::Align(alignof(uint32_t)), mask_t,
+                    vi32(0));
+                TagAlias(sel_ld_t, in_scope_md, in_noalias_md);
+                Val* rows_t = u.b.CreateZExt(sel_ld_t, v64);
+                Br(u, mg_bb);
+                SetIP(u, mg_bb);
+                Val* gather_rows =
+                    u.Phi2(v64, rows_f, full_bb, rows_t, tail_bb);
+                Val* lane_mask =
+                    u.Phi2(v1, vi1(true), full_bb, mask_t, tail_bb);
+                vector<Val*> cur(st.begin(), st.end());
+                if (!filter) {
+                  return step_vec_aggs(idx, u.I64(0), lane_mask,
+                                       /*all_pass=*/false, reduce_all_nn,
+                                       std::move(cur), gather_rows, lane_mask);
+                }
+                Val* verr = vi1(false);
+                Val* vrep = vi1(false);
+                auto vals = eval_vec(
+                    *filter, filter_cols, filter_literals, filter_derived,
+                    empty_bmw, idx, u.I64(0), /*all_nn=*/reduce_all_nn, &verr,
+                    &vrep, use_opt_facts ? &filter_opt : nullptr, {}, {}, {},
+                    nullptr,
+                    filter_slice_frame.has_slice ? &filter_slice_frame
+                                                 : nullptr,
+                    alignof(int64_t), gather_rows, lane_mask);
+                const auto& t = vals.back().value;
+                Val* e_any = u.b.CreateOr(verr, vrep);
+                Val* f_err_v =
+                    is_i1_false(e_any)
+                        ? vi1(false)
+                        : u.b.CreateSelect(lane_mask, e_any, vi1(false));
+                if (!is_i1_false(f_err_v)) {
+                  cur[0] = set_vflag_if(cur[0], f_err_v, kErrBit);
+                }
+                Val* raw_kv =
+                    u.b.CreateLogicalAnd(u.b.CreateNot(t.is_null),
+                                         u.b.CreateICmpNE(as_i64(t), vi64(0)));
+                Val* kv = u.b.CreateSelect(lane_mask, raw_kv, vi1(false));
+                if (!is_i1_false(f_err_v)) {
+                  kv = u.b.CreateSelect(f_err_v, vi1(false), kv);
+                }
+                cur[matched_slot] = u.b.CreateAdd(
+                    cur[matched_slot], popcnt_mask(kv), "", true, false);
+                Val* kbits = pack_mask(kv);
+                BB* pre_agg = u.b.GetInsertBlock();
+                BB* do_agg = u.BB(fn, "rsel.agg");
+                BB* done_agg = u.BB(fn, "rsel.d");
+                CBr(u, u.Ne(kbits, u.I64(0)), do_agg, done_agg);
+                SetIP(u, do_agg);
+                auto nxt = step_vec_aggs(idx, u.I64(0), kv, /*all_pass=*/false,
+                                         reduce_all_nn, cur, gather_rows, kv);
+                BB* agg_end = u.b.GetInsertBlock();
+                Br(u, done_agg);
+                SetIP(u, done_agg);
+                vector<Val*> out(nslots);
+                for (size_t k = 0; k < nslots; ++k) {
+                  out[k] = u.Phi2(cur[k]->getType(), cur[k], pre_agg, nxt[k],
+                                  agg_end);
+                }
+                return out;
+              },
+              /*nuw_step=*/true);
+        }
         if (!filter) {
           return u.ForLoop(
               fn, start_arg, count_arg, u.I64(W), zero_state, nullptr, tag,
@@ -18142,7 +18287,24 @@ void CodegenBuilder::EmitStage(
   };
   if (is_packed_edge) {
     emit_loop(nullptr, /*assume_nonnull=*/false, "packed.edge");
+  } else if (is_reduce && simd_width >= 2U && is_reduce_sel_simd) {
+    emit_simd_dense();
   } else if (is_reduce && simd_width >= 2U && !is_reduce_sel) {
+    auto has_slice_or_num_input = [](const LambScalar* p) {
+      if (!p) return false;
+      for (const auto& inst : p->code) {
+        if (inst.kind == LambScalar::Kind::kInput &&
+            (LambScalar::SliceInput(inst.type) ||
+             inst.type == ValueType::kNumeric)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    bool can_simd_sel = !has_slice_or_num_input(filter);
+    for (const LambScalar* p : programs) {
+      can_simd_sel &= !has_slice_or_num_input(p);
+    }
     reduce_sel_fn =
         u.CreateFn(u.i64, {u.ptr, u.i64, u.i64}, "tinylamb_reduce_stage_gen",
                    LFn::InternalLinkage, {0}, {0}, {}, {0});
@@ -18151,17 +18313,46 @@ void CodegenBuilder::EmitStage(
     reduce_sel_fn->addFnAttr(llvm::Attribute::WillReturn);
     Val* unaligned =
         u.Ne(u.And(u.Or(start_arg, count_arg), u.I64(63)), u.I64(0));
-    Val* need_gen = u.Or(u.b.CreateIsNotNull(selection_arg), unaligned);
-    BB* sel_bb = u.BB(fn, "r.sel");
-    BB* dns_bb = u.BB(fn, "r.dns");
-    CBr(u, need_gen, sel_bb, dns_bb, u.UnlikelyWeights());
-    SetIP(u, sel_bb);
-    auto* tc =
-        u.b.CreateCall(reduce_sel_fn, {reduce_desc, start_arg, count_arg});
-    tc->setTailCallKind(llvm::CallInst::TCK_Tail);
-    Ret(u, tc);
-    SetIP(u, dns_bb);
-    emit_simd_dense();
+    if (can_simd_sel) {
+      reduce_sel_simd_fn =
+          u.CreateFn(u.i64, {u.ptr, u.i64, u.i64}, "tinylamb_reduce_stage_sel",
+                     LFn::InternalLinkage, {0}, {0}, {}, {0});
+      reduce_sel_simd_fn->addFnAttr(llvm::Attribute::NoInline);
+      reduce_sel_simd_fn->addFnAttr(llvm::Attribute::NoUnwind);
+      reduce_sel_simd_fn->addFnAttr(llvm::Attribute::WillReturn);
+      BB* sel_bb = u.BB(fn, "r.sel");
+      BB* nosel_bb = u.BB(fn, "r.nosel");
+      BB* tail_bb = u.BB(fn, "r.tail");
+      BB* dns_bb = u.BB(fn, "r.dns");
+      CBr(u, u.b.CreateIsNotNull(selection_arg), sel_bb, nosel_bb,
+          u.UnlikelyWeights());
+      SetIP(u, sel_bb);
+      auto* tc_sel = u.b.CreateCall(reduce_sel_simd_fn,
+                                    {reduce_desc, start_arg, count_arg});
+      tc_sel->setTailCallKind(llvm::CallInst::TCK_Tail);
+      Ret(u, tc_sel);
+      SetIP(u, nosel_bb);
+      CBr(u, unaligned, tail_bb, dns_bb, u.UnlikelyWeights());
+      SetIP(u, tail_bb);
+      auto* tc_tail =
+          u.b.CreateCall(reduce_sel_fn, {reduce_desc, start_arg, count_arg});
+      tc_tail->setTailCallKind(llvm::CallInst::TCK_Tail);
+      Ret(u, tc_tail);
+      SetIP(u, dns_bb);
+      emit_simd_dense();
+    } else {
+      Val* need_gen = u.Or(u.b.CreateIsNotNull(selection_arg), unaligned);
+      BB* sel_bb = u.BB(fn, "r.sel");
+      BB* dns_bb = u.BB(fn, "r.dns");
+      CBr(u, need_gen, sel_bb, dns_bb, u.UnlikelyWeights());
+      SetIP(u, sel_bb);
+      auto* tc =
+          u.b.CreateCall(reduce_sel_fn, {reduce_desc, start_arg, count_arg});
+      tc->setTailCallKind(llvm::CallInst::TCK_Tail);
+      Ret(u, tc);
+      SetIP(u, dns_bb);
+      emit_simd_dense();
+    }
   } else if (is_reduce) {
     using enum JitStageAggKind;
     const size_t na = reduce_aggs.size();
@@ -18726,6 +18917,13 @@ void CodegenBuilder::EmitStage(
               use_opt_facts, guards, frame_columns, StageVariant::kReduceSel,
               reduce_sel_fn, wp_all_unchecked, precomputed_filter_opt,
               precomputed_proj_opts, reduce_aggs, reduce_two_limb);
+  }
+  if (reduce_sel_simd_fn != nullptr) {
+    EmitStage(programs, filter, {}, {}, links, {}, stage_ir, simd_width,
+              use_opt_facts, guards, frame_columns,
+              StageVariant::kReduceSelSimd, reduce_sel_simd_fn,
+              wp_all_unchecked, precomputed_filter_opt, precomputed_proj_opts,
+              reduce_aggs, reduce_two_limb);
   }
 }
 
