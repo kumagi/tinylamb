@@ -1034,4 +1034,35 @@ TEST(MemoryBudgetTest, DefaultAndAutoLimitsRespectPhysicalMemoryBounds) {
   }
 }
 
+TEST(MemoryBudgetTest, ReclaimHookSnapshotDoesNotSkipUnderChurn) {
+  ScopedBudgetUncapped budget_guard;
+  auto& b = ProcessMemoryBudget::Global();
+  b.ResetForTest(/*limit_bytes=*/size_t{1} << 20);
+  std::atomic<uint64_t> persistent_hits{0};
+  const ScopedReclaimHook persistent(
+      ReclaimStage::kColumnar, [&](size_t) -> size_t {
+        persistent_hits.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+      });
+  std::atomic<bool> stop{false};
+  std::thread churn([&] {
+    while (!stop.load(std::memory_order_acquire)) {
+      const uint64_t id = b.RegisterReclaimHook(
+          ReclaimStage::kColumnar, [](size_t) { return size_t{0}; });
+      b.UnregisterReclaimHook(id);
+    }
+  });
+
+  constexpr uint64_t kIters = 128;
+  for (uint64_t i = 0; i < kIters; ++i) {
+    Status st;
+    EXPECT_FALSE(
+        b.TryReserveWithReclaim(MemoryPoolKind::kQuery, size_t{2} << 20, &st));
+  }
+  stop.store(true, std::memory_order_release);
+  churn.join();
+
+  EXPECT_EQ(persistent_hits.load(std::memory_order_relaxed), kIters);
+}
+
 }  // namespace tinylamb

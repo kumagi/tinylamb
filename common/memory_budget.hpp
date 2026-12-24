@@ -456,6 +456,10 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   size_t InvokeReclaimHooks(size_t target_bytes) noexcept;
   void NotifyReleaseListeners();
   void PublishReleaseListenerView();
+  void PublishReclaimHookView();
+  struct ReclaimHookEntry;
+  void StoreReclaimView(
+      std::shared_ptr<const std::vector<ReclaimHookEntry>> ptr) noexcept;
 
   struct ReclaimHookEntry {
     uint64_t id{0};
@@ -504,14 +508,18 @@ class ProcessMemoryBudget {  // NOLINT(clang-analyzer-optin.performance.Padding)
   alignas(64) std::atomic<uint32_t> active_waiters_{0};
   alignas(64) std::atomic<uint64_t> unconditional_release_listener_count_{0};
   std::atomic<uint64_t> release_listener_count_{0};
+  using ReclaimViewPtr = std::shared_ptr<const std::vector<ReclaimHookEntry>>;
   using ReleaseViewPtr =
       std::shared_ptr<const std::vector<ReleaseListenerEntry>>;
 #if defined(__cpp_lib_atomic_shared_ptr) && \
     __cpp_lib_atomic_shared_ptr >= 201711L
+  std::atomic<ReclaimViewPtr> reclaim_view_;
   std::atomic<ReleaseViewPtr> release_view_;
 #else
+  ReclaimViewPtr reclaim_view_;
   ReleaseViewPtr release_view_;
 #endif
+  std::atomic<bool> reclaim_view_dirty_{false};
 
   alignas(64) OocQueryMetrics telemetry_{};
 };

@@ -764,12 +764,54 @@ uint64_t ProcessMemoryBudget::RegisterReclaimHook(ReclaimStage stage,
   std::scoped_lock lk(hooks_mu_);
   const uint64_t id = next_hook_id_++;
   reclaim_hooks_.push_back({id, stage, std::move(cb), std::move(recency)});
+  try {
+    PublishReclaimHookView();
+  } catch (...) {
+    reclaim_hooks_.pop_back();
+    throw;
+  }
   return id;
 }
 
 void ProcessMemoryBudget::UnregisterReclaimHook(uint64_t hook_id) {
   std::scoped_lock lk(hooks_mu_);
-  (void)EraseEntryByIdLocked(reclaim_hooks_, hook_id);
+  if (EraseEntryByIdLocked(reclaim_hooks_, hook_id) > 0) {
+    try {
+      PublishReclaimHookView();
+    } catch (...) {
+      // Must remain noexcept during OOM unwind (~QueryMemoryGrant /
+      // ~ScopedReclaimHook); drop the stale snapshot and fall back to
+      // locked inspection via reclaim_view_dirty_.
+      StoreReclaimView(nullptr);
+      reclaim_view_dirty_.store(true, kRel);
+    }
+  }
+}
+
+void ProcessMemoryBudget::StoreReclaimView(ReclaimViewPtr ptr) noexcept {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+  reclaim_view_.store(std::move(ptr), kRel);
+#else
+  std::atomic_store_explicit(&reclaim_view_, std::move(ptr), kRel);
+#endif
+}
+
+void ProcessMemoryBudget::PublishReclaimHookView() {
+  if (reclaim_hooks_.empty()) {
+    StoreReclaimView(nullptr);
+    reclaim_view_dirty_.store(false, kRel);
+    return;
+  }
+  auto snapshot = std::make_shared<std::vector<ReclaimHookEntry>>();
+  snapshot->reserve(reclaim_hooks_.size());
+  for (const ReclaimHookEntry& e : reclaim_hooks_) {
+    if (e.cb) {
+      snapshot->push_back(e);
+    }
+  }
+  StoreReclaimView(std::move(snapshot));
+  reclaim_view_dirty_.store(false, kRel);
 }
 
 uint64_t ProcessMemoryBudget::RegisterReleaseListener(
@@ -817,17 +859,42 @@ size_t ProcessMemoryBudget::InvokeReclaimStageUnlocked(
   if (target_bytes == 0) {
     return 0;
   }
-  std::vector<std::pair<uint64_t, ReclaimCallback>> cbs;
-  try {
-    {
+#if defined(__cpp_lib_atomic_shared_ptr) && \
+    __cpp_lib_atomic_shared_ptr >= 201711L
+  ReclaimViewPtr view = reclaim_view_.load(kAcq);
+#else
+  ReclaimViewPtr view = std::atomic_load_explicit(&reclaim_view_, kAcq);
+#endif
+  if (!view) {
+    if (!reclaim_view_dirty_.load(kAcq)) {
+      return 0;
+    }
+    try {
       std::unique_lock<std::mutex> lk(hooks_mu_, std::try_to_lock);
-      if (!lk.owns_lock()) {
+      if (!lk.owns_lock() || reclaim_hooks_.empty()) {
         return 0;
       }
+      auto fallback = std::make_shared<std::vector<ReclaimHookEntry>>();
+      fallback->reserve(reclaim_hooks_.size());
       for (const ReclaimHookEntry& e : reclaim_hooks_) {
-        if (e.stage == stage && e.cb) {
-          cbs.emplace_back(e.recency ? e.recency->load(kRlx) : 0, e.cb);
+        if (e.cb) {
+          fallback->push_back(e);
         }
+      }
+      view = std::move(fallback);
+    } catch (...) {
+      return 0;
+    }
+  }
+  if (view->empty()) {
+    return 0;
+  }
+  std::vector<std::pair<uint64_t, ReclaimCallback>> cbs;
+  try {
+    cbs.reserve(view->size());
+    for (const ReclaimHookEntry& e : *view) {
+      if (e.stage == stage && e.cb) {
+        cbs.emplace_back(e.recency ? e.recency->load(kRlx) : 0, e.cb);
       }
     }
     std::stable_sort(cbs.begin(), cbs.end(), [](const auto& a, const auto& b) {
