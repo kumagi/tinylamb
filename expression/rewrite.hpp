@@ -342,6 +342,23 @@ class ScopedActiveRewriteSchema {
   bool saved_trust_not_null_;
 };
 
+// Thread-local observer recording names of ExpressionRules that rewrite a node
+// while active (zero overhead when no scope is installed).
+class ScopedExpressionRuleTrace {
+ public:
+  explicit ScopedExpressionRuleTrace(
+      std::unordered_set<std::string>* out) noexcept;
+  ~ScopedExpressionRuleTrace() noexcept;
+  ScopedExpressionRuleTrace(const ScopedExpressionRuleTrace&) = delete;
+  ScopedExpressionRuleTrace& operator=(const ScopedExpressionRuleTrace&) =
+      delete;
+  ScopedExpressionRuleTrace(ScopedExpressionRuleTrace&&) = delete;
+  ScopedExpressionRuleTrace& operator=(ScopedExpressionRuleTrace&&) = delete;
+
+ private:
+  std::unordered_set<std::string>* saved_;
+};
+
 // Column-metadata resolver used by `SummarizeEffects` so callers with
 // multi-table catalogs (e.g. Cascades `Memo::GetTableSchemas()`) avoid
 // materializing a merged `Schema`. Return `nullptr` for unknown or ambiguous

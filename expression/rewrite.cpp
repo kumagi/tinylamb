@@ -228,6 +228,8 @@ namespace {
 
 thread_local const Schema* g_active_rewrite_schema = nullptr;
 thread_local bool g_active_trust_not_null = false;
+thread_local std::unordered_set<std::string>* g_active_expr_rule_trace =
+    nullptr;
 const Schema* ActS() { return g_active_rewrite_schema; }
 const Schema* NEmpS() {
   return (g_active_rewrite_schema != nullptr &&
@@ -1931,6 +1933,14 @@ ScopedActiveRewriteSchema::ScopedActiveRewriteSchema(const Schema* schema,
 ScopedActiveRewriteSchema::~ScopedActiveRewriteSchema() {
   g_active_rewrite_schema = saved_;
   g_active_trust_not_null = saved_trust_not_null_;
+}
+ScopedExpressionRuleTrace::ScopedExpressionRuleTrace(
+    std::unordered_set<std::string>* out) noexcept
+    : saved_(g_active_expr_rule_trace) {
+  g_active_expr_rule_trace = out;
+}
+ScopedExpressionRuleTrace::~ScopedExpressionRuleTrace() noexcept {
+  g_active_expr_rule_trace = saved_;
 }
 bool SafeToReduceEvaluationCountWithSchema(const E& expr,
                                            const Schema& schema) {
@@ -7442,6 +7452,10 @@ StatusOr<Expression> ExpressionRewriter::TryRewriteOnce(
       continue;
     }
     if (E replacement = rule.Apply(current)) {
+      if (g_active_expr_rule_trace != nullptr && !rule.Name().empty() &&
+          !Same(current, replacement)) [[unlikely]] {
+        g_active_expr_rule_trace->insert(rule.Name());
+      }
       return replacement;
     }
   }

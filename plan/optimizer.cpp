@@ -6310,6 +6310,9 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
   RETURN_IF_FAIL(ctx.txn_.CheckStatementTimeout());
   RETURN_IF_FAIL(normalize::VerifyLogicalTree(query.tree));
 
+  std::unordered_set<std::string> expr_rules_fired;
+  const ScopedExpressionRuleTrace expr_trace(&expr_rules_fired);
+
   cascades::RuleContext rctx;
   rctx.transaction = &ctx;
 
@@ -6824,6 +6827,9 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
       names.push_back("rbo:" + ps.name);
     }
   }
+  for (const std::string& er : expr_rules_fired) {
+    names.push_back("expr:" + er);
+  }
   rg::sort(names);
   const auto dup = rg::unique(names);
   names.erase(dup.begin(), dup.end());
@@ -7015,6 +7021,9 @@ StatusOr<Plan> Optimizer::OptimizeUnionAllOrdering(
 StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
                                    TransactionContext& ctx,
                                    const OptimizerOptions& opts) {
+  std::unordered_set<std::string> expr_rules_fired;
+  const ScopedExpressionRuleTrace expr_trace(&expr_rules_fired);
+
   cascades::RuleContext rctx;
   rctx.transaction = &ctx;
   rctx.query = &input_query;
@@ -8373,6 +8382,9 @@ StatusOr<Plan> Optimizer::Optimize(const QueryData& input_query,
       if (ps.rewrites > 0) {
         names.push_back("rbo:" + ps.name);
       }
+    }
+    for (const std::string& er : expr_rules_fired) {
+      names.push_back("expr:" + er);
     }
     rg::sort(names);
     const auto dup = rg::unique(names);
