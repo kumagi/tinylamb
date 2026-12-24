@@ -310,7 +310,7 @@ TEST_F(TpcdsQueryTest, LeanProvenTpcdsRewritesMatchRelationalFallback) {
   constexpr std::array<std::string_view, 16> kTargetNames = {
       "q1",  "q4",  "q5",  "q11", "q30", "q38", "q44", "q65",
       "q71", "q72", "q74", "q76", "q78", "q81", "q87", "q97"};
-  auto exec_mode = [&](std::string_view sql, bool fallback) {
+  auto exec_mode = [&](std::string_view sql, bool /*fallback*/) {
     TransactionContext context = database_->BeginReadOnlyContext();
     SqlEngine engine(*database_);
     StatusOr<Executor> prepared = engine.Prepare(context, sql);

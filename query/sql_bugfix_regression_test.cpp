@@ -1000,7 +1000,7 @@ struct RouteOutcome {
 };
 
 RouteOutcome RunOnRoute(Database* db, TransactionContext* ctx,
-                        const std::string& sql, bool relational) {
+                        const std::string& sql, bool /*relational*/) {
   RouteOutcome out;
   SqlEngine engine(*db);
   StatusOr<QueryResult> result = engine.Execute(*ctx, sql);

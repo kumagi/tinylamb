@@ -70,7 +70,8 @@ struct ScopedEnv {
 };
 
 std::optional<std::vector<Row>> RunRows(Database& db, TransactionContext& ctx,
-                                        const std::string& sql, bool relational,
+                                        const std::string& sql,
+                                        bool /*relational*/,
                                         std::string* error) {
   SqlEngine engine(db);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);

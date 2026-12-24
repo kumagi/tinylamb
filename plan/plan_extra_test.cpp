@@ -884,7 +884,8 @@ TEST(PlanExtraTest, MinMaxSampleApplyAndSortAccessorsCoverage) {
   EXPECT_FALSE(capped_sdist.EnforcesLimit(10, 0));
   EXPECT_FALSE(capped_sdist.EnforcesLimit(10, 1));
   SortPlan capped_sort(capped_child, {SortKey{.expression = ColumnValueExp("v"),
-                                              .ascending = true}});
+                                              .ascending = true,
+                                              .nulls_first = std::nullopt}});
   EXPECT_FALSE(capped_sort.EnforcesLimit(10, 0));
   EXPECT_FALSE(capped_sort.EnforcesLimit(10, 1));
   EXPECT_FALSE(sdist.ContainsParameterSlots());

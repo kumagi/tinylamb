@@ -1250,7 +1250,7 @@ class Builder {
   OocGenQuery Numeric() {
     const OocGenTable& t = T();
     Inner in;
-    const std::string num = "CAST(" + std::string("v") + " AS NUMERIC(18, 2))";
+    const std::string num = "CAST(v AS NUMERIC(18, 2))";
     const int64_t variant = g_.Pick(0, 3);
     if (variant == 0) {
       const OocGenTable& u = T();

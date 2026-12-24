@@ -9283,12 +9283,11 @@ TEST_F(OptimizerTest, SpecializeUnionAllCteEmptyConsumerHasNoDanglingConsumer) {
     auto cn = normalize::MakeLogicalNode(
         cascades::LogicalExpression{
             .operation = cascades::LogicalOperator::kCteConsumer,
-            .cte_name = "u",
-            .cte_id = 1,
             .output_schema = Schema(
-                alias,
-                {Column(ColumnName(alias, "k"), ValueType::kInt64),
-                 Column(ColumnName(alias, "tag"), ValueType::kVarChar)})},
+                alias, {Column(ColumnName(alias, "k"), ValueType::kInt64),
+                        Column(ColumnName(alias, "tag"), ValueType::kVarChar)}),
+            .cte_name = "u",
+            .cte_id = 1},
         {}, {alias});
     cn->scan_filter = BinaryExpressionExp(
         ColumnValueExp(ColumnName(alias, "tag")), BinaryOperation::kEquals,

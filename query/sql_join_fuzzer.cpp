@@ -86,11 +86,9 @@ std::string FormatEngineValue(const Value& v) {
   return "|" + text + "|";
 }
 
-std::optional<std::vector<EngineRow>> RunQuery(Database& db,
-                                               TransactionContext& ctx,
-                                               const std::string& sql,
-                                               std::string* error,
-                                               bool force_relational = false) {
+std::optional<std::vector<EngineRow>> RunQuery(
+    Database& db, TransactionContext& ctx, const std::string& sql,
+    std::string* error, bool /*force_relational*/ = false) {
   SqlEngine engine(db);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);
   if (!result.HasValue()) {

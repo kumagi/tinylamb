@@ -54,7 +54,8 @@ struct EngineOutcome {
 };
 
 EngineOutcome RunScalar(Database& db, TransactionContext& ctx,
-                        const std::string& sql, bool force_relational = false) {
+                        const std::string& sql,
+                        bool /*force_relational*/ = false) {
   EngineOutcome outcome;
   SqlEngine engine(db);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);

@@ -414,7 +414,7 @@ struct ScopedQueryMemory {
 
 std::optional<std::vector<Row>> RunRowsMode(
     Database& db, TransactionContext& ctx, const std::string& sql,
-    bool force_relational, std::string* error, bool bypass_template_cache) {
+    bool /*force_relational*/, std::string* error, bool bypass_template_cache) {
   SqlEngine engine(db);
   engine.SetBypassTemplateCache(bypass_template_cache);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);

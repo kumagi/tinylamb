@@ -2124,7 +2124,7 @@ TEST_F(QueryTest, SqlEngineOuterNonRejectingFilterContract) {
     EXPECT_NE(bad.GetStatus(), Status::kSuccess);
   }
 
-  const auto run_fallback = [&](bool fallback) {
+  const auto run_fallback = [&](bool /*fallback*/) {
     SqlEngine engine(*db_);
     StatusOr<Executor> prepared = engine.Prepare(
         ctx,

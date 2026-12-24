@@ -955,7 +955,7 @@ std::optional<std::vector<Row>> RunSelect(Database& db, TransactionContext& ctx,
 }
 
 bool RunSql(Database& db, TransactionContext& ctx, const std::string& sql,
-            bool force_relational = false) {
+            bool /*force_relational*/ = false) {
   SqlEngine engine(db);
   StatusOr<QueryResult> result = engine.Execute(ctx, sql);
   // QueryResults are lazy: drain or the mutation never happens.
@@ -970,7 +970,7 @@ bool RunSql(Database& db, TransactionContext& ctx, const std::string& sql,
 // stream status) so an unexplained rejection names itself instead of
 // surfacing as an empty LastError.
 bool RunSqlWhy(Database& db, TransactionContext& ctx, const std::string& sql,
-               bool force_relational, std::string* why,
+               bool /*force_relational*/, std::string* why,
                StatusCode* failure_code = nullptr) {
   if (failure_code != nullptr) {
     *failure_code = StatusCode::kSuccess;

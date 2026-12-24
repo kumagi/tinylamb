@@ -108,29 +108,6 @@ void ExecSql(SqlEngine& engine, TransactionContext& ctx, std::string_view sql) {
   EXPECT_TRUE(engine.LastError().empty()) << engine.LastError();
 }
 
-std::shared_ptr<SelectStatement> ParseSelectStmt(std::string_view sql) {
-  GoogleSqlParseResult parsed = GoogleSqlFrontend::Parse(sql);
-  EXPECT_TRUE(parsed.ok) << parsed.error;
-  if (!parsed.ok) {
-    return nullptr;
-  }
-  auto ast_or = GoogleSqlAstParser::Parse(parsed.ast);
-  EXPECT_EQ(ast_or.GetStatus(), Status::kSuccess);
-  if (!ast_or.HasValue()) {
-    return nullptr;
-  }
-  auto stmt_or = GoogleSqlAstVisitor::Visit(*ast_or.Value(), sql);
-  EXPECT_EQ(stmt_or.GetStatus(), Status::kSuccess);
-  if (!stmt_or.HasValue()) {
-    return nullptr;
-  }
-  auto stmt = stmt_or.MoveValue();
-  auto sel = std::dynamic_pointer_cast<SelectStatement>(
-      std::shared_ptr(std::move(stmt)));
-  EXPECT_NE(sel, nullptr);
-  return sel;
-}
-
 TEST(ExecutorDirectCoverageTest, SimdComparisonKernelCoverage) {
   const std::vector<BinaryOperation> ops = {
       BinaryOperation::kEquals,      BinaryOperation::kNotEquals,
@@ -422,10 +399,16 @@ TEST(ExecutorDirectCoverageTest, DirectCoreOperatorsAndConstraintsCoverage) {
       Insert ins_fk(ctx.txn_, &tbl,
                     std::make_shared<ConstantExecutor>(upsert_rows),
                     InsertExecutionMode::kUpsert, true, {1, 2}, -1,
-                    {ForeignKeyCheck{
-                        .child_offset = 2, .parent = &tbl, .parent_offset = 1}},
-                    {ReferencedByCheck{
-                        .child = &tbl, .child_offset = 2, .parent_offset = 1}});
+                    {ForeignKeyCheck{.child_offset = 2,
+                                     .parent = &tbl,
+                                     .parent_offset = 1,
+                                     .child_offsets = {},
+                                     .parent_offsets = {}}},
+                    {ReferencedByCheck{.child = &tbl,
+                                       .child_offset = 2,
+                                       .parent_offset = 1,
+                                       .child_offsets = {},
+                                       .parent_offsets = {}}});
       (void)DrainExecutor(&ins_fk);
       EXPECT_NE(ins_fk.GetStatus(), Status::kSuccess);
     }
@@ -434,10 +417,16 @@ TEST(ExecutorDirectCoverageTest, DirectCoreOperatorsAndConstraintsCoverage) {
       ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ctx, "node"));
       auto scan = std::make_shared<FullScan>(ctx.txn_, tbl);
       Update upd(ctx.txn_, &tbl, std::move(scan), -1, false,
-                 {ForeignKeyCheck{
-                     .child_offset = 2, .parent = &tbl, .parent_offset = 1}},
-                 {ReferencedByCheck{
-                     .child = &tbl, .child_offset = 2, .parent_offset = 1}});
+                 {ForeignKeyCheck{.child_offset = 2,
+                                  .parent = &tbl,
+                                  .parent_offset = 1,
+                                  .child_offsets = {},
+                                  .parent_offsets = {}}},
+                 {ReferencedByCheck{.child = &tbl,
+                                    .child_offset = 2,
+                                    .parent_offset = 1,
+                                    .child_offsets = {},
+                                    .parent_offsets = {}}});
       (void)DrainExecutor(&upd);
     }
   }
@@ -561,18 +550,22 @@ TEST(ExecutorDirectCoverageTest, DirectTopNPipelinePlansAndScanCoverage) {
                             BinaryOperation::kEquals,
                             ConstantValueExp(Value(int64_t{10}))),
         np.GetSchema(), std::make_shared<FullScan>(ctx.txn_, np));
-    DeleteExecutor del_ok(
-        ctx.txn_, np, std::move(sel_one), -1,
-        {ReferencedByCheck{
-            .child = &nc, .child_offset = 1, .parent_offset = 0}});
+    DeleteExecutor del_ok(ctx.txn_, np, std::move(sel_one), -1,
+                          {ReferencedByCheck{.child = &nc,
+                                             .child_offset = 1,
+                                             .parent_offset = 0,
+                                             .child_offsets = {},
+                                             .parent_offsets = {}}});
     (void)DrainExecutor(&del_ok);
     EXPECT_EQ(del_ok.GetStatus(), Status::kSuccess);
 
     auto scan_all = std::make_shared<FullScan>(ctx.txn_, np);
-    DeleteExecutor del_fail(
-        ctx.txn_, np, std::move(scan_all), -1,
-        {ReferencedByCheck{
-            .child = &nc, .child_offset = 1, .parent_offset = 0}});
+    DeleteExecutor del_fail(ctx.txn_, np, std::move(scan_all), -1,
+                            {ReferencedByCheck{.child = &nc,
+                                               .child_offset = 1,
+                                               .parent_offset = 0,
+                                               .child_offsets = {},
+                                               .parent_offsets = {}}});
     (void)DrainExecutor(&del_fail);
     EXPECT_NE(del_fail.GetStatus(), Status::kSuccess);
   }
@@ -845,10 +838,12 @@ TEST(ExecutorDirectCoverageTest,
                             BinaryOperation::kEquals,
                             ConstantValueExp(Value(int64_t{10}))),
         dp.GetSchema(), std::make_shared<FullScan>(ctx.txn_, dp));
-    DeleteExecutor del_ok(
-        ctx.txn_, dp, std::move(sel10), -1,
-        {ReferencedByCheck{
-            .child = &dc, .child_offset = 1, .parent_offset = 0}});
+    DeleteExecutor del_ok(ctx.txn_, dp, std::move(sel10), -1,
+                          {ReferencedByCheck{.child = &dc,
+                                             .child_offset = 1,
+                                             .parent_offset = 0,
+                                             .child_offsets = {},
+                                             .parent_offsets = {}}});
     (void)DrainExecutor(&del_ok);
     EXPECT_EQ(del_ok.GetStatus(), Status::kSuccess);
 
@@ -857,10 +852,12 @@ TEST(ExecutorDirectCoverageTest,
                             BinaryOperation::kEquals,
                             ConstantValueExp(Value(int64_t{20}))),
         dp.GetSchema(), std::make_shared<FullScan>(ctx.txn_, dp));
-    DeleteExecutor del_fail(
-        ctx.txn_, dp, std::move(sel20), -1,
-        {ReferencedByCheck{
-            .child = &dc, .child_offset = 1, .parent_offset = 0}});
+    DeleteExecutor del_fail(ctx.txn_, dp, std::move(sel20), -1,
+                            {ReferencedByCheck{.child = &dc,
+                                               .child_offset = 1,
+                                               .parent_offset = 0,
+                                               .child_offsets = {},
+                                               .parent_offsets = {}}});
     (void)DrainExecutor(&del_fail);
     EXPECT_NE(del_fail.GetStatus(), Status::kSuccess);
   }
@@ -935,21 +932,27 @@ TEST(ExecutorDirectCoverageTest,
 
     std::vector<Row> valid_rows = {
         Row({Value(int64_t{2}), Value(int64_t{500}), Value("ok")})};
-    Insert ins_ok(
-        ctx.txn_, &child, std::make_shared<ConstantExecutor>(valid_rows),
-        InsertExecutionMode::kDefault, false, {}, -1,
-        {ForeignKeyCheck{
-            .child_offset = 1, .parent = &parent, .parent_offset = 0}});
+    Insert ins_ok(ctx.txn_, &child,
+                  std::make_shared<ConstantExecutor>(valid_rows),
+                  InsertExecutionMode::kDefault, false, {}, -1,
+                  {ForeignKeyCheck{.child_offset = 1,
+                                   .parent = &parent,
+                                   .parent_offset = 0,
+                                   .child_offsets = {},
+                                   .parent_offsets = {}}});
     (void)DrainExecutor(&ins_ok);
     EXPECT_EQ(ins_ok.GetStatus(), Status::kSuccess);
 
     std::vector<Row> bad_rows = {
         Row({Value(int64_t{3}), Value(int64_t{99999}), Value("bad")})};
-    Insert ins_bad(
-        ctx.txn_, &child, std::make_shared<ConstantExecutor>(bad_rows),
-        InsertExecutionMode::kDefault, false, {}, -1,
-        {ForeignKeyCheck{
-            .child_offset = 1, .parent = &parent, .parent_offset = 0}});
+    Insert ins_bad(ctx.txn_, &child,
+                   std::make_shared<ConstantExecutor>(bad_rows),
+                   InsertExecutionMode::kDefault, false, {}, -1,
+                   {ForeignKeyCheck{.child_offset = 1,
+                                    .parent = &parent,
+                                    .parent_offset = 0,
+                                    .child_offsets = {},
+                                    .parent_offsets = {}}});
     (void)DrainExecutor(&ins_bad);
     EXPECT_EQ(ins_bad.GetStatus().GetCode(), StatusCode::kConflicts);
     ASSERT_SUCCESS(ctx.Abort());
@@ -1006,8 +1009,11 @@ TEST(ExecutorDirectCoverageTest, BulkInsertChecksSelectedKeysInWriteOrder) {
   Insert insert(ctx.txn_, &child,
                 std::make_shared<SelectedRows>(std::move(rows)),
                 InsertExecutionMode::kDefault, false, {}, -1,
-                {ForeignKeyCheck{
-                    .child_offset = 0, .parent = &parent, .parent_offset = 0}});
+                {ForeignKeyCheck{.child_offset = 0,
+                                 .parent = &parent,
+                                 .parent_offset = 0,
+                                 .child_offsets = {},
+                                 .parent_offsets = {}}});
 
   const auto result = DrainExecutor(&insert);
 

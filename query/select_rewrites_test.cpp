@@ -689,7 +689,7 @@ TEST_F(SelectRewritesTest, BypassDisjointUnionGroupByStripsNonIntConstOrderBy) {
   EXPECT_TRUE(all_const_tree->first->OrderBy().empty());
   EXPECT_TRUE(all_const_tree->branches[0]->OrderBy().empty());
 
-  auto run_rows = [&](bool fallback, const std::string& sql) {
+  auto run_rows = [&](bool /*fallback*/, const std::string& sql) {
     auto r = engine_->Execute(*ctx_, sql);
     EXPECT_TRUE(r.HasValue()) << engine_->LastError();
     std::vector<Row> out;
@@ -725,7 +725,7 @@ TEST_F(SelectRewritesTest, TpcdsSelfJoinWindowAndNullKeyGuard) {
   ins.Value().Drain();
   ASSERT_EQ(ins.Value().GetStatus(), Status::kSuccess);
 
-  auto run_rows = [&](bool fallback, const std::string& sql) {
+  auto run_rows = [&](bool /*fallback*/, const std::string& sql) {
     auto r = engine_->Execute(*ctx_, sql);
     EXPECT_TRUE(r.HasValue()) << engine_->LastError();
     std::vector<Row> out;
@@ -797,7 +797,7 @@ TEST_F(SelectRewritesTest, TpcdsUnionCtePivotZeroPaddedAndFullOuterIndicators) {
     ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
   }
 
-  auto run_rows = [&](bool fallback, const std::string& sql) {
+  auto run_rows = [&](bool /*fallback*/, const std::string& sql) {
     auto r = engine_->Execute(*ctx_, sql);
     EXPECT_TRUE(r.HasValue()) << engine_->LastError();
     std::vector<Row> out;
@@ -1002,7 +1002,7 @@ TEST_F(SelectRewritesTest, TpchSf10DiscoveryRulesAndAllSemanticTraps) {
     ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess);
   }
 
-  auto run_rows = [&](bool fallback, const std::string& sql) {
+  auto run_rows = [&](bool /*fallback*/, const std::string& sql) {
     auto r = engine_->Execute(*ctx_, sql);
     EXPECT_TRUE(r.HasValue())
         << "SQL: " << sql << "\nErr: " << engine_->LastError();
@@ -1232,7 +1232,7 @@ TEST_F(SelectRewritesTest, ClickBenchRound2AffineLinearSumsAndTraps) {
   ASSERT_EQ(ctx_->txn_.PreCommit(), Status::kSuccess);
   ctx_ = std::make_unique<TransactionContext>(db_->BeginReadOnlyContext());
 
-  auto run_rows = [&](bool fallback, const std::string& sql,
+  auto run_rows = [&](bool /*fallback*/, const std::string& sql,
                       std::vector<std::string>* col_names = nullptr) {
     auto r = engine_->Execute(*ctx_, sql);
     EXPECT_TRUE(r.HasValue())

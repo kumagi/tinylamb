@@ -33,37 +33,6 @@
 namespace tinylamb {
 namespace {
 
-Expression MakeCol(const char* table, const char* name) {
-  return std::make_shared<ColumnValue>(ColumnName(table, name));
-}
-
-Expression MakeConstInt(int64_t val) {
-  return std::make_shared<ConstantValue>(Value(val));
-}
-
-Expression MakeBin(Expression lhs, BinaryOperation op, Expression rhs) {
-  return std::make_shared<BinaryExpression>(std::move(lhs), op, std::move(rhs));
-}
-
-Expression MakeUnaryMinusInt(int64_t val) {
-  return std::make_shared<UnaryExpression>(MakeConstInt(val),
-                                           UnaryOperation::kMinus);
-}
-
-relational_detail::Relation MakeIntPairRel(
-    const char* table_name, const std::vector<std::pair<int64_t, bool>>& keys,
-    const std::vector<int64_t>& ids) {
-  relational_detail::Relation rel;
-  rel.schema = Schema(
-      table_name, {Column(ColumnName(table_name, "k"), ValueType::kInt64),
-                   Column(ColumnName(table_name, "id"), ValueType::kInt64)});
-  for (size_t i = 0; i < keys.size(); ++i) {
-    rel.AddRow(
-        Row({keys[i].second ? Value() : Value(keys[i].first), Value(ids[i])}));
-  }
-  return rel;
-}
-
 // T996: these tests pin the EXPLAIN byte formatter, whose unit cutoffs
 // silently shift EXPLAIN ANALYZE / spill diagnostics text when touched.
 TEST(ExecutorOpsExtraTest, FormatBytesUsesBinaryUnitsAtExactCutoffs) {

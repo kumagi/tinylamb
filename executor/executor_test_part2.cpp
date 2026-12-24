@@ -765,7 +765,7 @@ TEST_F(ExecutorTest,
                 "INSERT INTO tree VALUES (1, NULL, 1.0), (2, 1, 2.5), "
                 "(3, 1, 2.5), (4, 2, NULL), (5, 5, 0.0);");
 
-  auto exec_status = [&](std::string_view sql, bool force_relational) {
+  auto exec_status = [&](std::string_view sql, bool /*force_relational*/) {
     TransactionContext ctx = rs_->BeginContext();
     SqlEngine engine(*rs_);
     StatusOr<Executor> prepared = engine.Prepare(ctx, sql);

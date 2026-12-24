@@ -2707,7 +2707,7 @@ TEST_F(QueryTest, WhereConjunctReorderSuppressesSiblingError) {
 
   const auto run_checked =
       [&](std::string_view sql,
-          bool fallback) -> std::pair<std::vector<Row>, Status> {
+          bool /*fallback*/) -> std::pair<std::vector<Row>, Status> {
     SCOPED_TRACE(sql);
     SqlEngine engine(*db_);
     StatusOr<Executor> prepared = engine.Prepare(ctx, sql);
@@ -4339,34 +4339,32 @@ TEST_F(QueryTest, GroupByAllowsAnyValueGroupedExpressionsAndPkDependency) {
          "CREATE TABLE gb_pk (a INT64 PRIMARY KEY, b INT64, c INT64);");
   RunSql(ctx, *db_, "INSERT INTO gb_pk VALUES (1, 10, 100), (2, 30, 300);");
 
-  for (const bool force_relational : {false, true}) {
-    SqlEngine engine(*db_);
+  SqlEngine engine(*db_);
 
-    const auto any_val_rows = RunPrepared(
-        &engine, &ctx,
-        "SELECT a, ANY_VALUE(b), SUM(c) FROM gb_ok GROUP BY a ORDER BY a;");
-    const auto expr_rows = RunPrepared(
-        &engine, &ctx,
-        "SELECT a + 1, SUM(c) FROM gb_ok GROUP BY a + 1 ORDER BY a + 1;");
-    const auto pk_rows = RunPrepared(
-        &engine, &ctx, "SELECT a, b, SUM(c) FROM gb_pk GROUP BY a ORDER BY a;");
+  const auto any_val_rows = RunPrepared(
+      &engine, &ctx,
+      "SELECT a, ANY_VALUE(b), SUM(c) FROM gb_ok GROUP BY a ORDER BY a;");
+  const auto expr_rows = RunPrepared(
+      &engine, &ctx,
+      "SELECT a + 1, SUM(c) FROM gb_ok GROUP BY a + 1 ORDER BY a + 1;");
+  const auto pk_rows = RunPrepared(
+      &engine, &ctx, "SELECT a, b, SUM(c) FROM gb_pk GROUP BY a ORDER BY a;");
 
-    ASSERT_EQ(any_val_rows.size(), 2U);
-    EXPECT_EQ(any_val_rows[0][0], Value(int64_t{1}));
-    EXPECT_EQ(any_val_rows[0][2], Value(int64_t{300}));
-    EXPECT_EQ(any_val_rows[1][0], Value(int64_t{2}));
-    EXPECT_EQ(any_val_rows[1][1], Value(int64_t{30}));
-    EXPECT_EQ(any_val_rows[1][2], Value(int64_t{300}));
+  ASSERT_EQ(any_val_rows.size(), 2U);
+  EXPECT_EQ(any_val_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(any_val_rows[0][2], Value(int64_t{300}));
+  EXPECT_EQ(any_val_rows[1][0], Value(int64_t{2}));
+  EXPECT_EQ(any_val_rows[1][1], Value(int64_t{30}));
+  EXPECT_EQ(any_val_rows[1][2], Value(int64_t{300}));
 
-    EXPECT_EQ(expr_rows, (std::vector<Row>{
-                             Row({Value(int64_t{2}), Value(int64_t{300})}),
-                             Row({Value(int64_t{3}), Value(int64_t{300})})}));
-    EXPECT_EQ(pk_rows,
-              (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{10}),
-                                     Value(int64_t{100})}),
-                                Row({Value(int64_t{2}), Value(int64_t{30}),
-                                     Value(int64_t{300})})}));
-  }
+  EXPECT_EQ(expr_rows,
+            (std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{300})}),
+                              Row({Value(int64_t{3}), Value(int64_t{300})})}));
+  EXPECT_EQ(
+      pk_rows,
+      (std::vector<Row>{
+          Row({Value(int64_t{1}), Value(int64_t{10}), Value(int64_t{100})}),
+          Row({Value(int64_t{2}), Value(int64_t{30}), Value(int64_t{300})})}));
   EXPECT_EQ(ctx.txn_.Abort(), Status::kSuccess);
 }
 
