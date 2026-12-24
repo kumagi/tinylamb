@@ -10299,11 +10299,13 @@ struct Cs2Collector {
     RecomputeBytes();
   }
 
-  void AddRow(const Row& row, const Cs2Spec& spec) {
+  template <typename GetCellFn>
+  void AddRowFn(GetCellFn&& get_cell, const Cs2Spec& spec,
+                std::span<const uint8_t> pre_trunc_cols = {}) {
     std::array<Value, kMaxCs2KeyCols> kv{};
     const size_t k = spec.key_cols.size();
     for (size_t i = 0; i < k; ++i) {
-      const Value& v = row[spec.key_cols[i]];
+      const Value& v = get_cell(spec.key_cols[i]);
       if (v.IsNull() ||
           (v.type == ValueType::kDouble && std::isnan(v.value.double_value))) {
         return;
@@ -10323,13 +10325,16 @@ struct Cs2Collector {
     it.values.reserve(pcount);
     for (size_t j = 0; j < pcount; ++j) {
       const uint16_t pc = spec.proj_cols[j];
-      bool trunc = false;
-      Value cv = CompactSampleCell(row[pc], spec.proj_is_vec[j] != 0, &trunc);
-      if (!trunc && !cv.IsNull() &&
-          (!IsValidStatsValueV9(cv, spec.proj_specs[j], /*allow_nan=*/true) ||
-           !ValueWithinCellCap(cv, kMaxCs2CellBytes))) {
-        cv = Value{};
-        trunc = true;
+      bool trunc = !pre_trunc_cols.empty() && IsMaskBitSet(pre_trunc_cols, pc);
+      Value cv;
+      if (!trunc) {
+        cv = CompactSampleCell(get_cell(pc), spec.proj_is_vec[j] != 0, &trunc);
+        if (!trunc && !cv.IsNull() &&
+            (!IsValidStatsValueV9(cv, spec.proj_specs[j], /*allow_nan=*/true) ||
+             !ValueWithinCellCap(cv, kMaxCs2CellBytes))) {
+          cv = Value{};
+          trunc = true;
+        }
       }
       if (trunc) {
         if (it.trunc_bits.empty()) {
@@ -10346,6 +10351,10 @@ struct Cs2Collector {
         total_est_bytes > kTargetCs2PayloadBytes * 2) {
       Compact(kTargetCs2SampleRows, kTargetCs2PayloadBytes);
     }
+  }
+
+  void AddRow(const Row& row, const Cs2Spec& spec) {
+    AddRowFn([&](size_t col) -> const Value& { return row[col]; }, spec);
   }
 
   void Merge(Cs2Collector&& other) {
@@ -10879,6 +10888,592 @@ std::shared_ptr<const std::vector<ExtendedStatEntry>> BuildMultiColStatsEntries(
   return std::make_shared<std::vector<ExtendedStatEntry>>(std::move(entries));
 }
 
+struct AutoExtendedSpecs {
+  std::vector<CompositeLpSpec> comp_lp;
+  std::vector<CondLpSpec> cond_lp;
+  std::vector<Cs2Spec> cs2;
+  size_t comp_lp_width{0};
+  size_t per_worker_bytes{0};
+};
+
+std::vector<bool> BuildSearchIndexCols(const Table& target, size_t col_count) {
+  std::vector<bool> has_search_index_col(col_count, false);
+  for (size_t i = 0; i < target.SearchIndexCount(); ++i) {
+    for (const slot_t kc : target.GetSearchIndex(i).sc_.key_) {
+      if (kc < col_count) {
+        has_search_index_col[kc] = true;
+      }
+    }
+  }
+  return has_search_index_col;
+}
+
+std::vector<CompositeIndexPrefixSpec> BuildCompositePrefixSpecs(
+    const Table& target, size_t col_count, size_t* total_prefix_hlls) {
+  std::vector<CompositeIndexPrefixSpec> prefix_specs;
+  size_t total = 0;
+  for (size_t i = 0; i < target.IndexCount(); ++i) {
+    const Index& idx = target.GetIndex(i);
+    if (idx.sc_.key_.size() < 2) {
+      continue;
+    }
+    const size_t klen = std::min(idx.sc_.key_.size(), kMaxIndexPrefixLen);
+    if (total + (klen - 1) > kMaxIndexPrefixHlls) {
+      break;
+    }
+    bool valid = true;
+    CompositeIndexPrefixSpec ps;
+    ps.index_offset = i;
+    ps.hll_base = total;
+    ps.keys.reserve(klen);
+    ps.collations.reserve(klen);
+    for (size_t k = 0; k < klen; ++k) {
+      const slot_t kc = idx.sc_.key_[k];
+      if (kc >= col_count) {
+        valid = false;
+        break;
+      }
+      ps.keys.push_back(kc);
+      ps.collations.push_back(static_cast<uint8_t>(idx.sc_.KeyCollation(k)));
+    }
+    if (valid) {
+      total += klen - 1;
+      prefix_specs.push_back(std::move(ps));
+    }
+  }
+  *total_prefix_hlls = total;
+  return prefix_specs;
+}
+
+std::vector<uint8_t> BuildFdPriority(
+    const Table& target, const Schema& schema,
+    const std::vector<ExtendedStatDefinition>& ext_defs) {
+  const size_t col_count = schema.ColumnCount();
+  std::vector<uint8_t> fd_priority(col_count, 0);
+  for (size_t i = 0; i < target.IndexCount(); ++i) {
+    const Index& idx = target.GetIndex(i);
+    if (idx.sc_.key_.size() >= 2) {
+      for (const slot_t k : idx.sc_.key_) {
+        if (k < col_count) {
+          fd_priority[k] = 1;
+        }
+      }
+    }
+  }
+  for (const ExtendedStatDefinition& def : ext_defs) {
+    for (const std::string& cn : def.col_names) {
+      const int off = schema.Offset(ColumnName("", cn));
+      if (off >= 0 && static_cast<size_t>(off) < col_count) {
+        fd_priority[static_cast<size_t>(off)] = 1;
+      }
+    }
+  }
+  for (const TableForeignKey& fk : target.AllForeignKeysForEstimation()) {
+    for (const std::string& cn : fk.child_columns) {
+      const int off = schema.Offset(ColumnName("", cn));
+      if (off >= 0 && static_cast<size_t>(off) < col_count) {
+        fd_priority[static_cast<size_t>(off)] = 1;
+      }
+    }
+  }
+  return fd_priority;
+}
+
+AutoExtendedSpecs BuildAutoExtendedSpecs(
+    const Schema& schema, const Table* target,
+    const std::vector<bool>& is_vector_col,
+    const std::vector<bool>& is_unique_col,
+    const std::vector<ColumnStats>* known_cols, size_t lp_cm_width,
+    size_t extra_budget, size_t requested_workers) {
+  AutoExtendedSpecs out;
+  const size_t col_count = schema.ColumnCount();
+  out.comp_lp_width = std::min(lp_cm_width, kCompositeLpMaxSketchWidth);
+  if (col_count == 0 || lp_cm_width < kCondLpSketchWidth) {
+    return out;
+  }
+  // 1. Unconditional composite-key LpNorms for composite indexes.
+  if (target != nullptr) {
+    for (size_t i = 0; i < target->IndexCount() &&
+                       out.comp_lp.size() < kMaxAutoCompositeLpEntries;
+         ++i) {
+      const Index& idx = target->GetIndex(i);
+      if (idx.sc_.key_.size() < 2 ||
+          idx.sc_.key_.size() > kMaxMultiColStatsCols) {
+        continue;
+      }
+      std::vector<uint16_t> sorted;
+      bool ok = true;
+      for (const slot_t kc : idx.sc_.key_) {
+        if (kc >= col_count || !IsLpSketchType(schema.GetColumn(kc).Type())) {
+          ok = false;
+          break;
+        }
+        sorted.push_back(static_cast<uint16_t>(kc));
+      }
+      if (!ok) {
+        continue;
+      }
+      std::ranges::sort(sorted);
+      sorted.erase(std::ranges::unique(sorted).begin(), sorted.end());
+      if (sorted.size() < 2 ||
+          std::ranges::any_of(out.comp_lp, [&](const CompositeLpSpec& s) {
+            return s.cols == sorted;
+          })) {
+        continue;
+      }
+      CompositeLpSpec spec;
+      spec.cols = std::move(sorted);
+      spec.collations.reserve(spec.cols.size());
+      bool has_double = false;
+      for (const uint16_t c : spec.cols) {
+        spec.collations.push_back(
+            static_cast<uint8_t>(schema.GetColumn(c).GetCollation()));
+        has_double =
+            has_double || schema.GetColumn(c).Type() == ValueType::kDouble;
+      }
+      spec.is_unique_no_double = idx.IsUnique() &&
+                                 spec.cols.size() == idx.sc_.key_.size() &&
+                                 !has_double;
+      out.comp_lp.push_back(std::move(spec));
+    }
+  }
+  // 2. Conditional single-key LpNorms for indexed/FK (or Schema PK/UNIQUE)
+  //    keys paired with low-NDV filter candidate columns.
+  std::vector<uint16_t> key_cands;
+  auto push_key = [&](uint16_t c) {
+    if (c >= col_count || !IsLpSketchType(schema.GetColumn(c).Type()) ||
+        std::ranges::find(key_cands, c) != key_cands.end()) {
+      return;
+    }
+    key_cands.push_back(c);
+  };
+  if (target != nullptr) {
+    for (size_t i = 0; i < target->IndexCount(); ++i) {
+      const Index& idx = target->GetIndex(i);
+      if (idx.sc_.key_.size() == 1) {
+        push_key(static_cast<uint16_t>(idx.sc_.key_[0]));
+      }
+    }
+    for (const TableForeignKey& fk : target->AllForeignKeysForEstimation()) {
+      if (fk.child_columns.size() == 1) {
+        const int off = schema.Offset(ColumnName("", fk.child_columns[0]));
+        if (off >= 0) {
+          push_key(static_cast<uint16_t>(off));
+        }
+      }
+    }
+  } else {
+    for (size_t c = 0; c < col_count; ++c) {
+      const Constraint::ConstraintType ct =
+          schema.GetColumn(c).GetConstraint().ctype;
+      if (ct == Constraint::kPrimaryKey || ct == Constraint::kUnique) {
+        push_key(static_cast<uint16_t>(c));
+      }
+    }
+  }
+  for (const uint16_t kc : key_cands) {
+    if (out.cond_lp.size() >= kMaxAutoCondLpEntries) {
+      break;
+    }
+    // Only trust uniqueness when backed by an enforced Table unique index
+    // (StreamingStatsCollector without Table stays sketch-sound).
+    const bool k_uniq = target != nullptr && is_unique_col[kc] &&
+                        schema.GetColumn(kc).Type() != ValueType::kDouble;
+    size_t added_for_k = 0;
+    for (size_t cc = 0; cc < col_count && added_for_k < 2 &&
+                        out.cond_lp.size() < kMaxAutoCondLpEntries;
+         ++cc) {
+      if (cc == kc || is_vector_col[cc] || is_unique_col[cc]) {
+        continue;
+      }
+      const tinylamb::Column& ccol = schema.GetColumn(cc);
+      if (!IsLpSketchType(ccol.Type()) || ccol.Type() == ValueType::kBytes ||
+          (ccol.Type() == ValueType::kVarChar && ccol.GetCollation() != 0)) {
+        continue;
+      }
+      if (known_cols != nullptr && cc < known_cols->size() &&
+          (*known_cols)[cc].IsMeasured() &&
+          (*known_cols)[cc].Distinct() > kMaxAutoCondBuckets * 2) {
+        continue;
+      }
+      out.cond_lp.push_back(CondLpSpec{
+          .key_col = kc,
+          .key_coll = static_cast<uint8_t>(schema.GetColumn(kc).GetCollation()),
+          .key_unique_no_double = k_uniq,
+          .cond_col = static_cast<uint16_t>(cc),
+          .cond_coll = static_cast<uint8_t>(ccol.GetCollation()),
+          .cond_is_unsigned = ccol.IsUnsigned()});
+      ++added_for_k;
+    }
+  }
+  // 3. Correlated key-hash samples (CS2) on indexed/FK/PK join keys.
+  std::vector<uint16_t> shared_proj;
+  shared_proj.reserve(std::min(col_count, kMaxCs2ProjCols));
+  for (size_t c = 0; c < col_count && shared_proj.size() < kMaxCs2ProjCols;
+       ++c) {
+    if (!is_vector_col[c] && IsLpSketchType(schema.GetColumn(c).Type())) {
+      shared_proj.push_back(static_cast<uint16_t>(c));
+    }
+  }
+  auto try_add_cs2 = [&](std::vector<uint16_t> kcols) {
+    if (out.cs2.size() >= kMaxAutoCs2Entries || kcols.empty() ||
+        kcols.size() > kMaxCs2KeyCols || shared_proj.empty()) {
+      return;
+    }
+    std::vector<uint16_t> sorted_k = kcols;
+    std::ranges::sort(sorted_k);
+    sorted_k.erase(std::ranges::unique(sorted_k).begin(), sorted_k.end());
+    if (sorted_k.size() != kcols.size()) {
+      return;
+    }
+    for (const Cs2Spec& prev : out.cs2) {
+      std::vector<uint16_t> pk = prev.key_cols;
+      std::ranges::sort(pk);
+      if (pk == sorted_k) {
+        return;
+      }
+    }
+    std::vector<uint16_t> proj = shared_proj;
+    for (const uint16_t kc : sorted_k) {
+      if (!std::ranges::binary_search(proj, kc)) {
+        if (proj.size() >= kMaxCs2ProjCols) {
+          return;
+        }
+        proj.push_back(kc);
+        std::ranges::sort(proj);
+      }
+    }
+    Cs2Spec sp;
+    sp.key_cols = std::move(kcols);
+    sp.key_colls.reserve(sp.key_cols.size());
+    for (const uint16_t kc : sp.key_cols) {
+      sp.key_colls.push_back(
+          static_cast<uint8_t>(schema.GetColumn(kc).GetCollation()));
+    }
+    sp.proj_cols = std::move(proj);
+    sp.proj_is_vec.reserve(sp.proj_cols.size());
+    sp.proj_specs.reserve(sp.proj_cols.size());
+    for (const uint16_t pc : sp.proj_cols) {
+      const tinylamb::Column& col = schema.GetColumn(pc);
+      sp.proj_is_vec.push_back(is_vector_col[pc] ? uint8_t{1} : uint8_t{0});
+      sp.proj_specs.push_back(StatsColumnSpec{.type = col.Type(),
+                                              .collation = col.GetCollation(),
+                                              .is_unsigned = col.IsUnsigned(),
+                                              .is_json = false});
+    }
+    out.cs2.push_back(std::move(sp));
+  };
+  for (const uint16_t kc : key_cands) {
+    try_add_cs2({kc});
+  }
+  for (const CompositeLpSpec& cs : out.comp_lp) {
+    if (cs.cols.size() == 2) {
+      try_add_cs2(cs.cols);
+    }
+  }
+  // Keep auto LpNorms + CS2 strictly best-effort inside extra_budget.
+  size_t per_w_comp = 0;
+  for (const CompositeLpSpec& s : out.comp_lp) {
+    if (!s.is_unique_no_double) {
+      per_w_comp = SatAddSize(
+          per_w_comp, LpNormSketch::EstimatedBytesForWidth(out.comp_lp_width));
+    }
+  }
+  size_t per_w_cond = 0;
+  for (const CondLpSpec& s : out.cond_lp) {
+    if (!s.key_unique_no_double) {
+      per_w_cond = SatAddSize(
+          per_w_cond,
+          SatMulSize(kMaxAutoCondBuckets + 2,
+                     LpNormSketch::EstimatedBytesForWidth(kCondLpSketchWidth)));
+    }
+  }
+  size_t per_w_cs2 = SatMulSize(out.cs2.size(), kCs2PerWorkerBudgetBytes);
+  const size_t w = std::max<size_t>(1, requested_workers);
+  if (SatMulSize(w, SatAddSize(SatAddSize(per_w_comp, per_w_cond), per_w_cs2)) >
+      extra_budget) {
+    out.cs2.clear();
+    per_w_cs2 = 0;
+  }
+  if (SatMulSize(w, SatAddSize(per_w_comp, per_w_cond)) > extra_budget) {
+    out.cond_lp.clear();
+    per_w_cond = 0;
+    if (SatMulSize(w, per_w_comp) > extra_budget) {
+      out.comp_lp.clear();
+      per_w_comp = 0;
+    }
+  }
+  out.per_worker_bytes =
+      SatAddSize(SatAddSize(per_w_comp, per_w_cond), per_w_cs2);
+  return out;
+}
+
+void AppendAutoExtendedEntries(const std::vector<ColumnStats>& cols,
+                               size_t row_count, uint8_t ex_flags,
+                               std::span<const CompositeLpSpec> comp_lp_specs,
+                               std::span<const CompactLpCounter> comp_lp,
+                               std::span<const CondLpSpec> cond_lp_specs,
+                               std::span<const CondLpCollector> cond_lp,
+                               std::span<const Cs2Spec> cs2_specs,
+                               std::span<Cs2Collector> cs2,
+                               std::vector<ExtendedStatEntry>* combined) {
+  const size_t col_count = cols.size();
+  size_t total_ext_bytes = 0;
+  for (const ExtendedStatEntry& e : *combined) {
+    total_ext_bytes = SatAddSize(total_ext_bytes, e.EstimatedMemoryBytes());
+  }
+  auto try_append = [&](ExtendedStatEntry entry) {
+    const size_t eb = entry.EstimatedMemoryBytes();
+    if (combined->size() < kMaxExtendedStatsEntries &&
+        eb <= kMaxExtendedStatBytes &&
+        SatAddSize(total_ext_bytes, eb) <= kMaxExtendedStatsTotalBytes) {
+      total_ext_bytes += eb;
+      combined->push_back(std::move(entry));
+    }
+  };
+  for (size_t ci = 0; ci < comp_lp_specs.size(); ++ci) {
+    const auto ub = comp_lp[ci].ComputeBounds();
+    if (!ub.has_value() || comp_lp[ci].total_nn == 0) {
+      continue;
+    }
+    ConditionalLpNorms payload;
+    payload.cond_col = kUnconditionalLpCondCol;
+    payload.buckets.push_back(ConditionalLpBucket{.cond_kind = 4,
+                                                  .bucket_flags = 0,
+                                                  .exact_flags = ex_flags,
+                                                  .val_lo = {},
+                                                  .val_hi = {},
+                                                  .l1 = ub->l1,
+                                                  .l2 = ub->l2,
+                                                  .l4 = ub->l4,
+                                                  .linf = ub->linf});
+    try_append(ExtendedStatEntry{.user_declared = false,
+                                 .is_sampled = false,
+                                 .stat_name = {},
+                                 .cols = comp_lp_specs[ci].cols,
+                                 .payload = std::move(payload)});
+  }
+  for (size_t ci = 0; ci < cond_lp_specs.size(); ++ci) {
+    const CondLpSpec& cs = cond_lp_specs[ci];
+    const CondLpCollector& col = cond_lp[ci];
+    if (col.exact_buckets.empty() && col.null_bucket.total_nn == 0) {
+      continue;
+    }
+    const ColumnStats& cond_cs = cols[cs.cond_col];
+    const StatsColumnSpec cond_spec{.type = cond_cs.Type(),
+                                    .collation = cond_cs.CollationId(),
+                                    .is_unsigned = cond_cs.IsUnsigned(),
+                                    .is_json = cond_cs.IsJson()};
+    const Collation coll = CollationOf(cs.cond_coll);
+    std::vector<size_t> order(col.exact_buckets.size());
+    for (size_t i = 0; i < order.size(); ++i) {
+      order[i] = i;
+    }
+    std::ranges::sort(order, [&](size_t a, size_t b) {
+      return CompareUnderCollation(col.exact_buckets[a].cond_val,
+                                   col.exact_buckets[b].cond_val, coll) < 0;
+    });
+    ConditionalLpNorms payload;
+    payload.cond_col = cs.cond_col;
+    std::optional<CompactLpCounter> folded_residual;
+    bool ok = true;
+    for (const size_t bi : order) {
+      const CondLpEntryBucket& b = col.exact_buckets[bi];
+      if (!IsValidStatsValueV9(b.cond_val, cond_spec, /*allow_nan=*/false)) {
+        if (!folded_residual.has_value()) {
+          folded_residual.emplace(col.width, col.unique);
+          folded_residual->Merge(col.residual_bucket);
+        }
+        folded_residual->Merge(b.counter);
+        continue;
+      }
+      const auto ub = b.counter.ComputeBounds();
+      if (!ub.has_value()) {
+        ok = false;
+        break;
+      }
+      payload.buckets.push_back(ConditionalLpBucket{.cond_kind = 0,
+                                                    .bucket_flags = 0,
+                                                    .exact_flags = ex_flags,
+                                                    .val_lo = b.cond_val,
+                                                    .val_hi = {},
+                                                    .l1 = ub->l1,
+                                                    .l2 = ub->l2,
+                                                    .l4 = ub->l4,
+                                                    .linf = ub->linf});
+    }
+    if (!ok || (payload.buckets.empty() && col.null_bucket.total_nn == 0)) {
+      continue;
+    }
+    if (col.null_bucket.total_nn > 0) {
+      const auto ub = col.null_bucket.ComputeBounds();
+      if (!ub.has_value()) {
+        continue;
+      }
+      payload.buckets.push_back(ConditionalLpBucket{.cond_kind = 3,
+                                                    .bucket_flags = 0,
+                                                    .exact_flags = ex_flags,
+                                                    .val_lo = {},
+                                                    .val_hi = {},
+                                                    .l1 = ub->l1,
+                                                    .l2 = ub->l2,
+                                                    .l4 = ub->l4,
+                                                    .linf = ub->linf});
+    }
+    const CompactLpCounter& eff_res =
+        folded_residual.has_value() ? *folded_residual : col.residual_bucket;
+    if (eff_res.total_nn > 0 || !col.overflowed) {
+      const auto ub = eff_res.ComputeBounds();
+      if (!ub.has_value()) {
+        continue;
+      }
+      payload.buckets.push_back(ConditionalLpBucket{.cond_kind = 2,
+                                                    .bucket_flags = 0,
+                                                    .exact_flags = ex_flags,
+                                                    .val_lo = {},
+                                                    .val_hi = {},
+                                                    .l1 = ub->l1,
+                                                    .l2 = ub->l2,
+                                                    .l4 = ub->l4,
+                                                    .linf = ub->linf});
+    }
+    if (!payload.buckets.empty() &&
+        payload.buckets.size() <= kMaxConditionalLpBuckets) {
+      try_append(ExtendedStatEntry{.user_declared = false,
+                                   .is_sampled = false,
+                                   .stat_name = {},
+                                   .cols = {cs.key_col},
+                                   .payload = std::move(payload)});
+    }
+  }
+  if (row_count > 0 && !cs2_specs.empty()) {
+    std::vector<StatsColumnSpec> all_specs;
+    all_specs.reserve(col_count);
+    for (size_t c = 0; c < col_count; ++c) {
+      const ColumnStats& cs = cols[c];
+      all_specs.push_back(StatsColumnSpec{.type = cs.Type(),
+                                          .collation = cs.CollationId(),
+                                          .is_unsigned = cs.IsUnsigned(),
+                                          .is_json = cs.IsJson()});
+    }
+    for (size_t ci = 0; ci < cs2_specs.size(); ++ci) {
+      const Cs2Spec& sp = cs2_specs[ci];
+      Cs2Collector& col = cs2[ci];
+      if (col.source_nn_rows == 0) {
+        continue;
+      }
+      size_t budget = kTargetCs2PayloadBytes;
+      for (int attempt = 0; attempt < 5; ++attempt) {
+        col.Compact(kTargetCs2SampleRows, budget);
+        if (col.items.empty()) {
+          break;
+        }
+        const size_t pcount = sp.proj_cols.size();
+        const size_t nrows = col.items.size();
+        bool any_trunc = false;
+        for (const Cs2Item& it : col.items) {
+          if (!it.trunc_bits.empty()) {
+            any_trunc = true;
+            break;
+          }
+        }
+        Cs2CorrelatedSample payload;
+        payload.hash_seed = kCs2HashSeed;
+        payload.hash_algo = kCs2HashAlgoV1;
+        payload.key_cols = sp.key_cols;
+        payload.threshold_u64 = col.threshold;
+        payload.source_nn_rows = col.source_nn_rows;
+        payload.proj_cols = sp.proj_cols;
+        if (any_trunc) {
+          const uint64_t total_cells = static_cast<uint64_t>(nrows) * pcount;
+          payload.cell_trunc_mask.assign(
+              static_cast<size_t>((total_cells + 7U) >> 3U), 0);
+        }
+        payload.rows.reserve(nrows);
+        for (size_t r = 0; r < nrows; ++r) {
+          const Cs2Item& it = col.items[r];
+          std::vector<Value> row_vals = it.values;
+          for (size_t j = 0; j < pcount; ++j) {
+            const bool was_trunc =
+                !it.trunc_bits.empty() && IsMaskBitSet(it.trunc_bits, j);
+            const bool bad_json =
+                !was_trunc && !row_vals[j].IsNull() &&
+                !IsValidStatsValueV9(row_vals[j], all_specs[sp.proj_cols[j]],
+                                     /*allow_nan=*/true);
+            if (was_trunc || bad_json) {
+              if (bad_json) {
+                row_vals[j] = Value{};
+              }
+              if (payload.cell_trunc_mask.empty()) {
+                const uint64_t total_cells =
+                    static_cast<uint64_t>(nrows) * pcount;
+                payload.cell_trunc_mask.assign(
+                    static_cast<size_t>((total_cells + 7U) >> 3U), 0);
+              }
+              MarkMaskBit(&payload.cell_trunc_mask,
+                          (static_cast<uint64_t>(r) * pcount) + j);
+            }
+          }
+          payload.rows.push_back(Cs2SampleRow{.key_hash = it.key_hash,
+                                              .weight = it.weight,
+                                              .values = std::move(row_vals)});
+        }
+        std::vector<uint16_t> entry_cols = sp.key_cols;
+        std::ranges::sort(entry_cols);
+        ExtendedStatEntry entry{.user_declared = false,
+                                .is_sampled = false,
+                                .stat_name = {},
+                                .cols = std::move(entry_cols),
+                                .payload = std::move(payload)};
+        auto enc = EncodeExtendedStatV9(entry, all_specs, U64(row_count),
+                                        /*table_is_sampled=*/false);
+        if (enc.HasValue() && enc.Value().size() <= kMaxExtendedStatBytes) {
+          try_append(std::move(entry));
+          break;
+        }
+        if (col.items.size() <= 1 || budget < 1024) {
+          break;
+        }
+        budget = (budget * 3) / 4;
+      }
+    }
+  }
+}
+
+void TightenUniqueConditionalLpNorms(const std::vector<bool>& unique_cols,
+                                     const std::vector<ColumnStats>& cols,
+                                     std::vector<ExtendedStatEntry>* entries) {
+  if (entries == nullptr || entries->empty()) {
+    return;
+  }
+  for (ExtendedStatEntry& e : *entries) {
+    if (e.is_sampled || e.cols.size() != 1) {
+      continue;
+    }
+    const uint16_t kc = e.cols[0];
+    if (kc >= unique_cols.size() || !unique_cols[kc] || kc >= cols.size() ||
+        cols[kc].NanCount() > 1) {
+      continue;
+    }
+    auto* lp = std::get_if<ConditionalLpNorms>(&e.payload);
+    if (lp == nullptr || lp->cond_col == kUnconditionalLpCondCol) {
+      continue;
+    }
+    for (ConditionalLpBucket& b : lp->buckets) {
+      if (b.exact_flags == 0 || !std::isfinite(b.l1) || b.l1 < 0.0) {
+        continue;
+      }
+      const uint64_t nn = U64(SafeRoundToSize(std::max(0.0, std::ceil(b.l1))));
+      const ExactLpNorms en = ComputeExactUniqueNorms(nn);
+      b.l1 = std::max(b.l1, en.l1);
+      b.l2 = std::min(b.l2 > 0.0 ? b.l2 : en.l2, en.l2);
+      b.l4 = std::min(b.l4 > 0.0 ? b.l4 : en.l4, en.l4);
+      b.linf = std::min(b.linf > 0.0 ? b.linf : en.linf, en.linf);
+      b.exact_flags = 0x03U;
+    }
+  }
+}
+
 }  // namespace
 
 Status TableStatistics::Update(Transaction& txn, const Table& target,
@@ -10919,8 +11514,9 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   const bool explicit_sampled = !options.full_scan &&
                                 options.sample_rate.has_value() &&
                                 *options.sample_rate < 1.0;
-  const bool allow_tlcs_shortcut =
-      !is_subset && !explicit_sampled && !options.sample_rows.has_value();
+  const bool allow_tlcs_shortcut = !options.full_scan && !is_subset &&
+                                   !explicit_sampled &&
+                                   !options.sample_rows.has_value();
   const auto prev_stats = stats_;
   const uint64_t prev_layout_gen = layout_generation_;
   const auto prev_ext = extended_stats_;
@@ -10939,17 +11535,389 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       return false;
     }
     TlcsStatsBundle decoded = decoded_or.MoveValue();
-    for (size_t i = 0; i < schema.ColumnCount(); ++i) {
-      if (schema.GetColumn(i).IsVector() && total_rows > 0 &&
-          !decoded.columns[i].VectorStats().has_value()) {
-        return false;
+    const size_t col_count = schema.ColumnCount();
+    std::vector<bool> is_vector_col(col_count, false);
+    for (size_t i = 0; i < col_count; ++i) {
+      if (schema.GetColumn(i).IsVector()) {
+        is_vector_col[i] = true;
+        if (total_rows > 0 && !decoded.columns[i].VectorStats().has_value()) {
+          return false;
+        }
       }
     }
+    const std::vector<bool> is_unique_col =
+        ComputeEnforcedUniqueSingleCols(target);
+    const std::vector<bool> has_search_index_col =
+        BuildSearchIndexCols(target, col_count);
+    size_t total_prefix_hlls = 0;
+    const std::vector<CompositeIndexPrefixSpec> prefix_specs =
+        BuildCompositePrefixSpecs(target, col_count, &total_prefix_hlls);
+
+    // Determine which auto extended stats, composite prefix HLLs, or
+    // search-index bigram tables are not already satisfied by TLCSST09.
+    const size_t avail_bytes = AvailableStatsMemoryBytes(effective_grant);
+    const size_t est_workers = ParallelWorkerCount(8);
+    const AutoExtendedSpecs wanted_ext = BuildAutoExtendedSpecs(
+        schema, &target, is_vector_col, is_unique_col, &decoded.columns,
+        kDefaultLpCmWidth, avail_bytes / 2, est_workers);
+
+    auto has_embedded_comp = [&](const CompositeLpSpec& sp) -> bool {
+      for (const uint16_t c : sp.cols) {
+        if (decoded.columns[c].NonNullCount() == 0) {
+          return true;
+        }
+      }
+      if (decoded.extended_stats == nullptr) {
+        return false;
+      }
+      for (const ExtendedStatEntry& e : *decoded.extended_stats) {
+        if (e.user_declared || e.is_sampled || e.cols != sp.cols) {
+          continue;
+        }
+        const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload);
+        if (lp != nullptr && lp->cond_col == kUnconditionalLpCondCol &&
+            lp->buckets.size() == 1 && lp->buckets[0].exact_flags == 0x03U) {
+          return true;
+        }
+      }
+      return false;
+    };
+    auto has_embedded_cond = [&](const CondLpSpec& sp) -> bool {
+      if (decoded.columns[sp.key_col].NonNullCount() == 0) {
+        return true;
+      }
+      if (decoded.extended_stats == nullptr) {
+        return false;
+      }
+      for (const ExtendedStatEntry& e : *decoded.extended_stats) {
+        if (e.user_declared || e.is_sampled || e.cols.size() != 1 ||
+            e.cols[0] != sp.key_col) {
+          continue;
+        }
+        const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload);
+        if (lp != nullptr && lp->cond_col == sp.cond_col &&
+            !lp->buckets.empty() &&
+            std::ranges::all_of(lp->buckets, [](const ConditionalLpBucket& b) {
+              return b.exact_flags == 0x03U;
+            })) {
+          return true;
+        }
+      }
+      return false;
+    };
+    auto has_embedded_cs2 = [&](const Cs2Spec& sp) -> bool {
+      for (const uint16_t kc : sp.key_cols) {
+        if (decoded.columns[kc].NonNullCount() == 0) {
+          return true;
+        }
+      }
+      if (decoded.extended_stats == nullptr) {
+        return false;
+      }
+      std::vector<uint16_t> sorted_k = sp.key_cols;
+      std::ranges::sort(sorted_k);
+      for (const ExtendedStatEntry& e : *decoded.extended_stats) {
+        if (e.user_declared || e.is_sampled) {
+          continue;
+        }
+        const auto* c2 = std::get_if<Cs2CorrelatedSample>(&e.payload);
+        if (c2 == nullptr) {
+          continue;
+        }
+        std::vector<uint16_t> ek = c2->key_cols;
+        std::ranges::sort(ek);
+        if (ek == sorted_k) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    std::vector<CompositeLpSpec> missing_comp;
+    for (const CompositeLpSpec& sp : wanted_ext.comp_lp) {
+      if (!has_embedded_comp(sp)) {
+        missing_comp.push_back(sp);
+      }
+    }
+    std::vector<CondLpSpec> missing_cond;
+    for (const CondLpSpec& sp : wanted_ext.cond_lp) {
+      if (!has_embedded_cond(sp)) {
+        missing_cond.push_back(sp);
+      }
+    }
+    std::vector<Cs2Spec> missing_cs2;
+    for (const Cs2Spec& sp : wanted_ext.cs2) {
+      if (!has_embedded_cs2(sp)) {
+        missing_cs2.push_back(sp);
+      }
+    }
+    std::vector<size_t> missing_search_cols;
+    for (size_t c = 0; c < col_count; ++c) {
+      if (has_search_index_col[c] &&
+          schema.GetColumn(c).Type() == ValueType::kVarChar &&
+          !decoded.columns[c].IsJson() &&
+          decoded.columns[c].NonNullCount() > 0) {
+        missing_search_cols.push_back(c);
+      }
+    }
+    const bool need_prefix_hlls = total_prefix_hlls > 0 && total_rows > 0;
+    const bool need_supplement =
+        total_rows > 0 && (!missing_comp.empty() || !missing_cond.empty() ||
+                           !missing_cs2.empty() || need_prefix_hlls ||
+                           !missing_search_cols.empty());
+
+    std::vector<Table::ScanMorsel> supp_morsels;
+    std::vector<HllSketch> supp_prefix_hlls;
+    std::vector<ExtendedStatEntry> auto_entries;
+    if (decoded.extended_stats != nullptr) {
+      for (const ExtendedStatEntry& e : *decoded.extended_stats) {
+        if (!e.user_declared) {
+          auto_entries.push_back(e);
+        }
+      }
+    }
+
+    if (need_supplement) {
+      if (txn.HasCommitsAfterSnapshot() && txn.HasAnyPageVersionChains()) {
+        return false;
+      }
+      StatusOr<TableLease> supp_lease_or = target.AcquireLease(txn.ID());
+      if (!supp_lease_or.HasValue()) {
+        *err_out = supp_lease_or.GetStatus();
+        return false;
+      }
+      Status ms = Status::kSuccess;
+      supp_morsels = target.BuildScanMorsels(txn, /*pages_per_morsel=*/8, &ms);
+      if (!ms.ok()) {
+        *err_out = ms;
+        return false;
+      }
+      struct alignas(64) SuppWorkerState {
+        std::vector<HllSketch> prefix_hlls;
+        std::vector<CompactLpCounter> comp_lp;
+        std::vector<CondLpCollector> cond_lp;
+        std::vector<Cs2Collector> cs2;
+        std::vector<std::unique_ptr<BigramCollector>> search_bigrams;
+        StatsMemoryTracker mem;
+        size_t scanned_rows{0};
+        Status status{Status::kSuccess};
+
+        [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept {
+          size_t total =
+              sizeof(*this) + (prefix_hlls.capacity() * sizeof(HllSketch));
+          for (const HllSketch& h : prefix_hlls) {
+            total = SatAddSize(total, h.MemoryBytes());
+          }
+          for (const CompactLpCounter& cl : comp_lp) {
+            total = SatAddSize(total, cl.MemoryBytes());
+          }
+          for (const CondLpCollector& cl : cond_lp) {
+            total = SatAddSize(total, cl.MemoryBytes());
+          }
+          for (const Cs2Collector& cc : cs2) {
+            total = SatAddSize(total, cc.MemoryBytes());
+          }
+          for (const auto& bg : search_bigrams) {
+            if (bg != nullptr) {
+              total = SatAddSize(total, bg->MemoryBytes());
+            }
+          }
+          return total;
+        }
+      };
+      const size_t req_w = supp_morsels.size() >= 2
+                               ? ParallelWorkerCount(supp_morsels.size())
+                               : 1;
+      const size_t per_w_est = SatAddSize(
+          SatMulSize(total_prefix_hlls, HllSketch::kNumRegisters),
+          SatAddSize(wanted_ext.per_worker_bytes,
+                     SatMulSize(missing_search_cols.size(), size_t{64} << 10)));
+      const size_t max_w_mem =
+          per_w_est > 0 ? std::max<size_t>(1, avail_bytes / per_w_est) : req_w;
+      const size_t nworkers = std::min(req_w, max_w_mem);
+      std::vector<SuppWorkerState> sw(nworkers);
+      for (size_t w = 0; w < nworkers; ++w) {
+        sw[w].mem = StatsMemoryTracker(effective_grant);
+        sw[w].prefix_hlls.resize(total_prefix_hlls);
+        sw[w].comp_lp.reserve(missing_comp.size());
+        for (const CompositeLpSpec& cs : missing_comp) {
+          sw[w].comp_lp.emplace_back(wanted_ext.comp_lp_width,
+                                     cs.is_unique_no_double);
+        }
+        sw[w].cond_lp.reserve(missing_cond.size());
+        for (const CondLpSpec& cs : missing_cond) {
+          sw[w].cond_lp.emplace_back(kCondLpSketchWidth,
+                                     cs.key_unique_no_double);
+        }
+        sw[w].cs2.resize(missing_cs2.size());
+        sw[w].search_bigrams.resize(missing_search_cols.size());
+        if (!sw[w].mem.SyncTo(sw[w].EstimatedMemoryBytes(),
+                              /*allow_reclaim=*/true)) {
+          *err_out = StatusError(StatusCode::kMemoryLimitExceeded,
+                                 "ANALYZE exceeded query memory budget");
+          return false;
+        }
+      }
+      const Status scan_st = RunRowScanPass(
+          target, txn, supp_morsels, nworkers, sw, col_count,
+          [&](const Row& row, SuppWorkerState& ws) -> Status {
+            ++ws.scanned_rows;
+            for (const CompositeIndexPrefixSpec& ps : prefix_specs) {
+              uint64_t h = kMultiColTupleHashSeed;
+              for (size_t k = 0; k < ps.keys.size(); ++k) {
+                const Value& v = row[ps.keys[k]];
+                const uint64_t ch =
+                    v.IsNull() ? 0x9E3779B97F4A7C15ULL
+                               : StatsHashValueV9(v, ps.collations[k],
+                                                  kMultiColTupleHashSeed);
+                h = HashCombine64(h, ch);
+                if (k >= 1) {
+                  ws.prefix_hlls[ps.hll_base + (k - 1)].AddHash(
+                      SplitMix64Finalizer(h));
+                }
+              }
+            }
+            for (size_t ci = 0; ci < missing_comp.size(); ++ci) {
+              const CompositeLpSpec& cs = missing_comp[ci];
+              bool any_null = false;
+              uint64_t h = kMultiColTupleHashSeed;
+              for (size_t k = 0; k < cs.cols.size(); ++k) {
+                const Value& v = row[cs.cols[k]];
+                if (v.IsNull()) {
+                  any_null = true;
+                  break;
+                }
+                if (!cs.is_unique_no_double) {
+                  h = HashCombine64(h,
+                                    StatsHashValueV9(v, cs.collations[k],
+                                                     kMultiColTupleHashSeed));
+                }
+              }
+              if (!any_null) {
+                ws.comp_lp[ci].Add(SplitMix64Finalizer(h));
+              }
+            }
+            for (size_t ci = 0; ci < missing_cond.size(); ++ci) {
+              const CondLpSpec& cs = missing_cond[ci];
+              const Value& kv = row[cs.key_col];
+              if (kv.IsNull()) {
+                continue;
+              }
+              const uint64_t kh =
+                  cs.key_unique_no_double
+                      ? 0ULL
+                      : StatsHashValueV9(kv, cs.key_coll, kMcvHashSeed);
+              ws.cond_lp[ci].Add(row[cs.cond_col], cs.cond_coll,
+                                 cs.cond_is_unsigned, kh);
+            }
+            for (size_t ci = 0; ci < missing_cs2.size(); ++ci) {
+              ws.cs2[ci].AddRow(row, missing_cs2[ci]);
+            }
+            for (size_t si = 0; si < missing_search_cols.size(); ++si) {
+              const Value& v = row[missing_search_cols[si]];
+              if (v.IsNull() || v.type != ValueType::kVarChar || v.IsJson()) {
+                continue;
+              }
+              if (ws.search_bigrams[si] == nullptr) {
+                ws.search_bigrams[si] = std::make_unique<BigramCollector>(10);
+              }
+              ws.search_bigrams[si]->AddDoc(v.value.varchar_value,
+                                            /*has_search_index=*/true);
+            }
+            if (ws.scanned_rows == 1 || (ws.scanned_rows & 255U) == 0) {
+              if (!ws.mem.SyncTo(ws.EstimatedMemoryBytes(),
+                                 /*allow_reclaim=*/false)) {
+                return StatusError(StatusCode::kMemoryLimitExceeded,
+                                   "ANALYZE exceeded query memory budget");
+              }
+            }
+            return Status::kSuccess;
+          });
+      if (!scan_st.ok()) {
+        *err_out = scan_st;
+        return false;
+      }
+      for (size_t w = 1; w < nworkers; ++w) {
+        sw[0].scanned_rows += sw[w].scanned_rows;
+        for (size_t h = 0; h < total_prefix_hlls; ++h) {
+          sw[0].prefix_hlls[h].Merge(sw[w].prefix_hlls[h]);
+        }
+        for (size_t ci = 0; ci < missing_comp.size(); ++ci) {
+          sw[0].comp_lp[ci].Merge(sw[w].comp_lp[ci]);
+        }
+        for (size_t ci = 0; ci < missing_cond.size(); ++ci) {
+          sw[0].cond_lp[ci].Merge(sw[w].cond_lp[ci],
+                                  missing_cond[ci].cond_coll);
+        }
+        for (size_t ci = 0; ci < missing_cs2.size(); ++ci) {
+          sw[0].cs2[ci].Merge(std::move(sw[w].cs2[ci]));
+        }
+        for (size_t si = 0; si < missing_search_cols.size(); ++si) {
+          if (sw[w].search_bigrams[si] != nullptr) {
+            if (sw[0].search_bigrams[si] == nullptr) {
+              sw[0].search_bigrams[si] = std::move(sw[w].search_bigrams[si]);
+            } else {
+              sw[0].search_bigrams[si]->Merge(*sw[w].search_bigrams[si]);
+            }
+          }
+        }
+        sw[w].mem.ReleaseAll();
+      }
+      if (target.LayoutGeneration() != generation ||
+          sw[0].scanned_rows != total_rows) {
+        return false;
+      }
+      for (size_t si = 0; si < missing_search_cols.size(); ++si) {
+        const size_t c = missing_search_cols[si];
+        const uint64_t nn = U64(decoded.columns[c].NonNullCount());
+        if (sw[0].search_bigrams[si] != nullptr) {
+          decoded.columns[c].SetBigramDf(sw[0].search_bigrams[si]->Finish(
+              nn, nn, /*pop_scale=*/1.0, kMaxBigramTopCount));
+        } else {
+          auto empty_bd = std::make_shared<BigramDfStats>();
+          empty_bd->doc_count = nn;
+          decoded.columns[c].SetBigramDf(std::move(empty_bd));
+        }
+      }
+      // Drop any superseded auto entries (e.g. non-exact LpNorms replaced by
+      // the supplemental pass) before appending freshly collected entries.
+      std::erase_if(auto_entries, [&](const ExtendedStatEntry& e) {
+        if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload)) {
+          if (lp->cond_col == kUnconditionalLpCondCol) {
+            return std::ranges::any_of(
+                missing_comp,
+                [&](const CompositeLpSpec& sp) { return e.cols == sp.cols; });
+          }
+          if (e.cols.size() == 1) {
+            return std::ranges::any_of(missing_cond, [&](const CondLpSpec& sp) {
+              return e.cols[0] == sp.key_col && lp->cond_col == sp.cond_col;
+            });
+          }
+        } else if (const auto* c2 =
+                       std::get_if<Cs2CorrelatedSample>(&e.payload)) {
+          std::vector<uint16_t> ek = c2->key_cols;
+          std::ranges::sort(ek);
+          return std::ranges::any_of(missing_cs2, [&](const Cs2Spec& sp) {
+            std::vector<uint16_t> sk = sp.key_cols;
+            std::ranges::sort(sk);
+            return ek == sk;
+          });
+        }
+        return false;
+      });
+      AppendAutoExtendedEntries(
+          decoded.columns, static_cast<size_t>(total_rows), /*ex_flags=*/0x03U,
+          missing_comp, sw[0].comp_lp, missing_cond, sw[0].cond_lp, missing_cs2,
+          sw[0].cs2, &auto_entries);
+      supp_prefix_hlls = std::move(sw[0].prefix_hlls);
+    }
+
     std::optional<PhysicalTableStats> phys;
     std::vector<IndexStats> idx_stats;
     if (const Status ps = PopulatePhysicalIndexAndSynopsisStats(
-            txn, target, /*prebuilt_morsels=*/nullptr,
-            /*prefix_specs=*/nullptr, /*prefix_hlls=*/nullptr,
+            txn, target, need_supplement ? &supp_morsels : nullptr,
+            need_prefix_hlls ? &prefix_specs : nullptr,
+            need_prefix_hlls ? &supp_prefix_hlls : nullptr,
             /*block_sampled=*/false, /*block_scale=*/1.0, total_rows,
             generation, decoded.row_sample.get(), &decoded.columns, &phys,
             &idx_stats);
@@ -10960,37 +11928,53 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     if (target.LayoutGeneration() != generation) {
       return false;
     }
+    TightenUniqueConditionalLpNorms(is_unique_col, decoded.columns,
+                                    &auto_entries);
     row_count_ = static_cast<size_t>(total_rows);
     stats_ =
         std::make_shared<std::vector<ColumnStats>>(std::move(decoded.columns));
     row_sample_ = std::move(decoded.row_sample);
-    extended_stats_ = std::move(decoded.extended_stats);
+    std::vector<ExtendedStatEntry> merged_ext;
     if (!options.ext_stats_defs.empty() && row_sample_ != nullptr) {
-      auto built_ext = BuildMultiColStatsEntries(
-          schema, *stats_, row_sample_.get(), static_cast<size_t>(total_rows),
-          /*block_sampled=*/false, options.ext_stats_defs);
-      if (built_ext != nullptr) {
-        std::vector<ExtendedStatEntry> merged = *built_ext;
-        if (extended_stats_ != nullptr) {
-          size_t total_b = 0;
-          for (const ExtendedStatEntry& e : merged) {
-            total_b += e.EstimatedMemoryBytes();
-          }
-          for (const ExtendedStatEntry& e : *extended_stats_) {
-            const size_t eb = e.EstimatedMemoryBytes();
-            if (!e.user_declared && merged.size() < kMaxExtendedStatsEntries &&
-                eb <= kMaxExtendedStatBytes &&
-                total_b + eb <= kMaxExtendedStatsTotalBytes) {
-              total_b += eb;
-              merged.push_back(e);
-            }
-          }
-        }
-        extended_stats_ =
-            std::make_shared<std::vector<ExtendedStatEntry>>(std::move(merged));
+      if (auto built_ext = BuildMultiColStatsEntries(
+              schema, *stats_, row_sample_.get(),
+              static_cast<size_t>(total_rows), /*block_sampled=*/false,
+              options.ext_stats_defs)) {
+        merged_ext = *built_ext;
       }
     }
-    functional_deps_ = std::move(decoded.functional_deps);
+    if (!auto_entries.empty()) {
+      size_t total_b = 0;
+      for (const ExtendedStatEntry& e : merged_ext) {
+        total_b = SatAddSize(total_b, e.EstimatedMemoryBytes());
+      }
+      for (ExtendedStatEntry& e : auto_entries) {
+        const size_t eb = e.EstimatedMemoryBytes();
+        if (!e.user_declared && merged_ext.size() < kMaxExtendedStatsEntries &&
+            eb <= kMaxExtendedStatBytes &&
+            SatAddSize(total_b, eb) <= kMaxExtendedStatsTotalBytes) {
+          total_b += eb;
+          merged_ext.push_back(std::move(e));
+        }
+      }
+    }
+    extended_stats_ = merged_ext.empty()
+                          ? nullptr
+                          : std::make_shared<std::vector<ExtendedStatEntry>>(
+                                std::move(merged_ext));
+    const std::vector<uint8_t> fd_priority =
+        BuildFdPriority(target, schema, options.ext_stats_defs);
+    const bool any_fd_priority =
+        std::ranges::any_of(fd_priority, [](uint8_t v) { return v != 0; });
+    if (row_sample_ != nullptr &&
+        (any_fd_priority || extended_stats_ != nullptr)) {
+      const bool fd_exact = row_sample_->rows.size() == row_count_;
+      functional_deps_ = DetectFunctionalDependencies(
+          schema, *stats_, row_sample_.get(), fd_exact, row_count_,
+          &fd_priority, extended_stats_.get());
+    } else {
+      functional_deps_ = std::move(decoded.functional_deps);
+    }
     SetPhysicalStats(std::move(phys));
     SetIndexStats(std::move(idx_stats));
     is_measured_ = decoded.is_measured;
@@ -11088,45 +12072,11 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   std::vector<bool> is_vector_col(col_count, false);
   const std::vector<bool> is_unique_col =
       ComputeEnforcedUniqueSingleCols(target);
-  std::vector<bool> has_search_index_col(col_count, false);
-  for (size_t i = 0; i < target.SearchIndexCount(); ++i) {
-    for (const slot_t kc : target.GetSearchIndex(i).sc_.key_) {
-      if (kc < col_count) {
-        has_search_index_col[kc] = true;
-      }
-    }
-  }
-  std::vector<CompositeIndexPrefixSpec> prefix_specs;
+  const std::vector<bool> has_search_index_col =
+      BuildSearchIndexCols(target, col_count);
   size_t total_prefix_hlls = 0;
-  for (size_t i = 0; i < target.IndexCount(); ++i) {
-    const Index& idx = target.GetIndex(i);
-    if (idx.sc_.key_.size() < 2) {
-      continue;
-    }
-    const size_t klen = std::min(idx.sc_.key_.size(), kMaxIndexPrefixLen);
-    if (total_prefix_hlls + (klen - 1) > kMaxIndexPrefixHlls) {
-      break;
-    }
-    bool valid = true;
-    CompositeIndexPrefixSpec ps;
-    ps.index_offset = i;
-    ps.hll_base = total_prefix_hlls;
-    ps.keys.reserve(klen);
-    ps.collations.reserve(klen);
-    for (size_t k = 0; k < klen; ++k) {
-      const slot_t kc = idx.sc_.key_[k];
-      if (kc >= col_count) {
-        valid = false;
-        break;
-      }
-      ps.keys.push_back(kc);
-      ps.collations.push_back(static_cast<uint8_t>(idx.sc_.KeyCollation(k)));
-    }
-    if (valid) {
-      total_prefix_hlls += klen - 1;
-      prefix_specs.push_back(std::move(ps));
-    }
-  }
+  const std::vector<CompositeIndexPrefixSpec> prefix_specs =
+      BuildCompositePrefixSpecs(target, col_count, &total_prefix_hlls);
   size_t total_vec_bytes = 0;
   size_t int64_col_count = 0;
   size_t lp_col_count = 0;
@@ -11275,221 +12225,22 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
   }
   const size_t requested_workers =
       morsels.size() >= 2 ? ParallelWorkerCount(morsels.size()) : 1;
-  std::vector<CompositeLpSpec> comp_lp_specs;
-  std::vector<CondLpSpec> cond_lp_specs;
-  std::vector<Cs2Spec> cs2_specs;
-  const size_t comp_lp_width =
-      std::min(lp_cm_width, kCompositeLpMaxSketchWidth);
-  size_t per_w_lp_extra = 0;
+  AutoExtendedSpecs auto_ext;
   if (!block_sampled && !is_subset && lp_cm_width >= kCondLpSketchWidth) {
-    // 1. Unconditional composite-key LpNorms for composite indexes.
-    for (size_t i = 0; i < target.IndexCount() &&
-                       comp_lp_specs.size() < kMaxAutoCompositeLpEntries;
-         ++i) {
-      const Index& idx = target.GetIndex(i);
-      if (idx.sc_.key_.size() < 2 ||
-          idx.sc_.key_.size() > kMaxMultiColStatsCols) {
-        continue;
-      }
-      std::vector<uint16_t> sorted;
-      bool ok = true;
-      for (const slot_t kc : idx.sc_.key_) {
-        if (kc >= col_count || !IsLpSketchType(schema.GetColumn(kc).Type())) {
-          ok = false;
-          break;
-        }
-        sorted.push_back(static_cast<uint16_t>(kc));
-      }
-      if (!ok) {
-        continue;
-      }
-      std::ranges::sort(sorted);
-      sorted.erase(std::ranges::unique(sorted).begin(), sorted.end());
-      if (sorted.size() < 2 ||
-          std::ranges::any_of(comp_lp_specs, [&](const CompositeLpSpec& s) {
-            return s.cols == sorted;
-          })) {
-        continue;
-      }
-      CompositeLpSpec spec;
-      spec.cols = std::move(sorted);
-      spec.collations.reserve(spec.cols.size());
-      bool has_double = false;
-      for (const uint16_t c : spec.cols) {
-        spec.collations.push_back(
-            static_cast<uint8_t>(schema.GetColumn(c).GetCollation()));
-        has_double =
-            has_double || schema.GetColumn(c).Type() == ValueType::kDouble;
-      }
-      spec.is_unique_no_double = idx.IsUnique() &&
-                                 spec.cols.size() == idx.sc_.key_.size() &&
-                                 !has_double;
-      comp_lp_specs.push_back(std::move(spec));
-    }
-    // 2. Conditional single-key LpNorms for indexed/FK keys paired with
-    //    low-NDV filter candidate columns.
-    std::vector<uint16_t> key_cands;
-    auto push_key = [&](uint16_t c) {
-      if (c >= col_count || !IsLpSketchType(schema.GetColumn(c).Type()) ||
-          std::ranges::find(key_cands, c) != key_cands.end()) {
-        return;
-      }
-      key_cands.push_back(c);
-    };
-    for (size_t i = 0; i < target.IndexCount(); ++i) {
-      const Index& idx = target.GetIndex(i);
-      if (idx.sc_.key_.size() == 1) {
-        push_key(static_cast<uint16_t>(idx.sc_.key_[0]));
-      }
-    }
-    for (const TableForeignKey& fk : target.AllForeignKeysForEstimation()) {
-      if (fk.child_columns.size() == 1) {
-        const int off = schema.Offset(ColumnName("", fk.child_columns[0]));
-        if (off >= 0) {
-          push_key(static_cast<uint16_t>(off));
-        }
-      }
-    }
-    for (const uint16_t kc : key_cands) {
-      if (cond_lp_specs.size() >= kMaxAutoCondLpEntries) {
-        break;
-      }
-      const bool k_uniq = is_unique_col[kc] &&
-                          schema.GetColumn(kc).Type() != ValueType::kDouble;
-      size_t added_for_k = 0;
-      for (size_t cc = 0; cc < col_count && added_for_k < 2 &&
-                          cond_lp_specs.size() < kMaxAutoCondLpEntries;
-           ++cc) {
-        if (cc == kc || is_vector_col[cc] || is_unique_col[cc]) {
-          continue;
-        }
-        const tinylamb::Column& ccol = schema.GetColumn(cc);
-        if (!IsLpSketchType(ccol.Type()) || ccol.Type() == ValueType::kBytes ||
-            (ccol.Type() == ValueType::kVarChar && ccol.GetCollation() != 0)) {
-          continue;
-        }
-        if (prev_stats != nullptr && cc < prev_stats->size() &&
-            (*prev_stats)[cc].IsMeasured() &&
-            (*prev_stats)[cc].Distinct() > kMaxAutoCondBuckets * 2) {
-          continue;
-        }
-        cond_lp_specs.push_back(CondLpSpec{
-            .key_col = kc,
-            .key_coll =
-                static_cast<uint8_t>(schema.GetColumn(kc).GetCollation()),
-            .key_unique_no_double = k_uniq,
-            .cond_col = static_cast<uint16_t>(cc),
-            .cond_coll = static_cast<uint8_t>(ccol.GetCollation()),
-            .cond_is_unsigned = ccol.IsUnsigned()});
-        ++added_for_k;
-      }
-    }
-    // 3. Correlated key-hash samples (CS2) on indexed/FK join keys.
-    std::vector<uint16_t> shared_proj;
-    shared_proj.reserve(std::min(col_count, kMaxCs2ProjCols));
-    for (size_t c = 0; c < col_count && shared_proj.size() < kMaxCs2ProjCols;
-         ++c) {
-      if (!is_vector_col[c] && IsLpSketchType(schema.GetColumn(c).Type())) {
-        shared_proj.push_back(static_cast<uint16_t>(c));
-      }
-    }
-    auto try_add_cs2 = [&](std::vector<uint16_t> kcols) {
-      if (cs2_specs.size() >= kMaxAutoCs2Entries || kcols.empty() ||
-          kcols.size() > kMaxCs2KeyCols || shared_proj.empty()) {
-        return;
-      }
-      std::vector<uint16_t> sorted_k = kcols;
-      std::ranges::sort(sorted_k);
-      sorted_k.erase(std::ranges::unique(sorted_k).begin(), sorted_k.end());
-      if (sorted_k.size() != kcols.size()) {
-        return;
-      }
-      for (const Cs2Spec& prev : cs2_specs) {
-        std::vector<uint16_t> pk = prev.key_cols;
-        std::ranges::sort(pk);
-        if (pk == sorted_k) {
-          return;
-        }
-      }
-      std::vector<uint16_t> proj = shared_proj;
-      for (const uint16_t kc : sorted_k) {
-        if (!std::ranges::binary_search(proj, kc)) {
-          if (proj.size() >= kMaxCs2ProjCols) {
-            return;
-          }
-          proj.push_back(kc);
-          std::ranges::sort(proj);
-        }
-      }
-      Cs2Spec sp;
-      sp.key_cols = std::move(kcols);
-      sp.key_colls.reserve(sp.key_cols.size());
-      for (const uint16_t kc : sp.key_cols) {
-        sp.key_colls.push_back(
-            static_cast<uint8_t>(schema.GetColumn(kc).GetCollation()));
-      }
-      sp.proj_cols = std::move(proj);
-      sp.proj_is_vec.reserve(sp.proj_cols.size());
-      sp.proj_specs.reserve(sp.proj_cols.size());
-      for (const uint16_t pc : sp.proj_cols) {
-        const tinylamb::Column& col = schema.GetColumn(pc);
-        sp.proj_is_vec.push_back(is_vector_col[pc] ? uint8_t{1} : uint8_t{0});
-        sp.proj_specs.push_back(StatsColumnSpec{.type = col.Type(),
-                                                .collation = col.GetCollation(),
-                                                .is_unsigned = col.IsUnsigned(),
-                                                .is_json = false});
-      }
-      cs2_specs.push_back(std::move(sp));
-    };
-    for (const uint16_t kc : key_cands) {
-      try_add_cs2({kc});
-    }
-    for (const CompositeLpSpec& cs : comp_lp_specs) {
-      if (cs.cols.size() == 2) {
-        try_add_cs2(cs.cols);
-      }
-    }
-    // Keep auto LpNorms + CS2 strictly best-effort inside 1/2 of remaining
-    // grant.
     const size_t base_peak =
         SatMulSize(requested_workers,
                    est_worker_peak(sample_cap, allow_sketch, lp_cm_width));
     const size_t extra_budget =
         avail_bytes > base_peak ? (avail_bytes - base_peak) / 2 : 0;
-    size_t per_w_comp = 0;
-    for (const CompositeLpSpec& s : comp_lp_specs) {
-      if (!s.is_unique_no_double) {
-        per_w_comp = SatAddSize(
-            per_w_comp, LpNormSketch::EstimatedBytesForWidth(comp_lp_width));
-      }
-    }
-    size_t per_w_cond = 0;
-    for (const CondLpSpec& s : cond_lp_specs) {
-      if (!s.key_unique_no_double) {
-        per_w_cond = SatAddSize(per_w_cond,
-                                SatMulSize(kMaxAutoCondBuckets + 2,
-                                           LpNormSketch::EstimatedBytesForWidth(
-                                               kCondLpSketchWidth)));
-      }
-    }
-    size_t per_w_cs2 = SatMulSize(cs2_specs.size(), kCs2PerWorkerBudgetBytes);
-    if (SatMulSize(requested_workers,
-                   SatAddSize(SatAddSize(per_w_comp, per_w_cond), per_w_cs2)) >
-        extra_budget) {
-      cs2_specs.clear();
-      per_w_cs2 = 0;
-    }
-    if (SatMulSize(requested_workers, SatAddSize(per_w_comp, per_w_cond)) >
-        extra_budget) {
-      cond_lp_specs.clear();
-      per_w_cond = 0;
-      if (SatMulSize(requested_workers, per_w_comp) > extra_budget) {
-        comp_lp_specs.clear();
-        per_w_comp = 0;
-      }
-    }
-    per_w_lp_extra = SatAddSize(SatAddSize(per_w_comp, per_w_cond), per_w_cs2);
+    auto_ext = BuildAutoExtendedSpecs(
+        schema, &target, is_vector_col, is_unique_col, prev_stats.get(),
+        lp_cm_width, extra_budget, requested_workers);
   }
+  const auto& comp_lp_specs = auto_ext.comp_lp;
+  const auto& cond_lp_specs = auto_ext.cond_lp;
+  const auto& cs2_specs = auto_ext.cs2;
+  const size_t comp_lp_width = auto_ext.comp_lp_width;
+  const size_t per_w_lp_extra = auto_ext.per_worker_bytes;
   const size_t peak_per_worker = SatAddSize(
       est_worker_peak(sample_cap, allow_sketch, lp_cm_width), per_w_lp_extra);
   const size_t max_workers_by_mem =
@@ -11918,33 +12669,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       block_sampled ? std::clamp(1.0 / block_scale, 1e-12, 1.0) : 1.0;
   stats_ = std::make_shared<std::vector<ColumnStats>>(std::move(rebuilt));
   row_sample_ = std::move(new_row_sample);
-  std::vector<uint8_t> fd_priority(col_count, 0);
-  for (size_t i = 0; i < target.IndexCount(); ++i) {
-    const Index& idx = target.GetIndex(i);
-    if (idx.sc_.key_.size() >= 2) {
-      for (const slot_t k : idx.sc_.key_) {
-        if (k < col_count) {
-          fd_priority[k] = 1;
-        }
-      }
-    }
-  }
-  for (const ExtendedStatDefinition& def : options.ext_stats_defs) {
-    for (const std::string& cn : def.col_names) {
-      const int off = schema.Offset(ColumnName("", cn));
-      if (off >= 0 && static_cast<size_t>(off) < col_count) {
-        fd_priority[static_cast<size_t>(off)] = 1;
-      }
-    }
-  }
-  for (const TableForeignKey& fk : target.AllForeignKeysForEstimation()) {
-    for (const std::string& cn : fk.child_columns) {
-      const int off = schema.Offset(ColumnName("", cn));
-      if (off >= 0 && static_cast<size_t>(off) < col_count) {
-        fd_priority[static_cast<size_t>(off)] = 1;
-      }
-    }
-  }
+  const std::vector<uint8_t> fd_priority =
+      BuildFdPriority(target, schema, options.ext_stats_defs);
   const bool fd_exact = !block_sampled && row_sample_ != nullptr &&
                         row_sample_->rows.size() == row_count_;
   if (is_subset && prev_ext != nullptr && !prev_ext->empty()) {
@@ -11996,221 +12722,13 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
       if (extended_stats_ != nullptr) {
         combined = *extended_stats_;
       }
-      size_t total_ext_bytes = 0;
-      for (const ExtendedStatEntry& e : combined) {
-        total_ext_bytes = SatAddSize(total_ext_bytes, e.EstimatedMemoryBytes());
-      }
-      auto try_append = [&](ExtendedStatEntry entry) {
-        const size_t eb = entry.EstimatedMemoryBytes();
-        if (combined.size() < kMaxExtendedStatsEntries &&
-            eb <= kMaxExtendedStatBytes &&
-            SatAddSize(total_ext_bytes, eb) <= kMaxExtendedStatsTotalBytes) {
-          total_ext_bytes += eb;
-          combined.push_back(std::move(entry));
-        }
-      };
       const uint8_t ex_flags = (new_layout_gen != 0 && !block_sampled)
                                    ? uint8_t{0x03U}
                                    : uint8_t{0x00U};
-      for (size_t ci = 0; ci < comp_lp_specs.size(); ++ci) {
-        const auto ub = workers[0].comp_lp[ci].ComputeBounds();
-        if (!ub.has_value() || workers[0].comp_lp[ci].total_nn == 0) {
-          continue;
-        }
-        ConditionalLpNorms payload;
-        payload.cond_col = kUnconditionalLpCondCol;
-        payload.buckets.push_back(ConditionalLpBucket{.cond_kind = 4,
-                                                      .bucket_flags = 0,
-                                                      .exact_flags = ex_flags,
-                                                      .val_lo = {},
-                                                      .val_hi = {},
-                                                      .l1 = ub->l1,
-                                                      .l2 = ub->l2,
-                                                      .l4 = ub->l4,
-                                                      .linf = ub->linf});
-        try_append(ExtendedStatEntry{.user_declared = false,
-                                     .is_sampled = false,
-                                     .stat_name = {},
-                                     .cols = comp_lp_specs[ci].cols,
-                                     .payload = std::move(payload)});
-      }
-      for (size_t ci = 0; ci < cond_lp_specs.size(); ++ci) {
-        const CondLpSpec& cs = cond_lp_specs[ci];
-        CondLpCollector& col = workers[0].cond_lp[ci];
-        if (col.exact_buckets.empty() && col.null_bucket.total_nn == 0) {
-          continue;
-        }
-        const ColumnStats& cond_cs = (*stats_)[cs.cond_col];
-        const StatsColumnSpec cond_spec{.type = cond_cs.Type(),
-                                        .collation = cond_cs.CollationId(),
-                                        .is_unsigned = cond_cs.IsUnsigned(),
-                                        .is_json = cond_cs.IsJson()};
-        const Collation coll = CollationOf(cs.cond_coll);
-        std::ranges::sort(col.exact_buckets, [&](const CondLpEntryBucket& a,
-                                                 const CondLpEntryBucket& b) {
-          return CompareUnderCollation(a.cond_val, b.cond_val, coll) < 0;
-        });
-        ConditionalLpNorms payload;
-        payload.cond_col = cs.cond_col;
-        bool ok = true;
-        for (const CondLpEntryBucket& b : col.exact_buckets) {
-          if (!IsValidStatsValueV9(b.cond_val, cond_spec,
-                                   /*allow_nan=*/false)) {
-            col.residual_bucket.Merge(b.counter);
-            continue;
-          }
-          const auto ub = b.counter.ComputeBounds();
-          if (!ub.has_value()) {
-            ok = false;
-            break;
-          }
-          payload.buckets.push_back(ConditionalLpBucket{.cond_kind = 0,
-                                                        .bucket_flags = 0,
-                                                        .exact_flags = ex_flags,
-                                                        .val_lo = b.cond_val,
-                                                        .val_hi = {},
-                                                        .l1 = ub->l1,
-                                                        .l2 = ub->l2,
-                                                        .l4 = ub->l4,
-                                                        .linf = ub->linf});
-        }
-        if (!ok || (payload.buckets.empty() && col.null_bucket.total_nn == 0)) {
-          continue;
-        }
-        if (col.null_bucket.total_nn > 0) {
-          const auto ub = col.null_bucket.ComputeBounds();
-          if (!ub.has_value()) {
-            continue;
-          }
-          payload.buckets.push_back(ConditionalLpBucket{.cond_kind = 3,
-                                                        .bucket_flags = 0,
-                                                        .exact_flags = ex_flags,
-                                                        .val_lo = {},
-                                                        .val_hi = {},
-                                                        .l1 = ub->l1,
-                                                        .l2 = ub->l2,
-                                                        .l4 = ub->l4,
-                                                        .linf = ub->linf});
-        }
-        if (col.residual_bucket.total_nn > 0 || !col.overflowed) {
-          const auto ub = col.residual_bucket.ComputeBounds();
-          if (!ub.has_value()) {
-            continue;
-          }
-          payload.buckets.push_back(ConditionalLpBucket{.cond_kind = 2,
-                                                        .bucket_flags = 0,
-                                                        .exact_flags = ex_flags,
-                                                        .val_lo = {},
-                                                        .val_hi = {},
-                                                        .l1 = ub->l1,
-                                                        .l2 = ub->l2,
-                                                        .l4 = ub->l4,
-                                                        .linf = ub->linf});
-        }
-        if (!payload.buckets.empty() &&
-            payload.buckets.size() <= kMaxConditionalLpBuckets) {
-          try_append(ExtendedStatEntry{.user_declared = false,
-                                       .is_sampled = false,
-                                       .stat_name = {},
-                                       .cols = {cs.key_col},
-                                       .payload = std::move(payload)});
-        }
-      }
-      if (row_count_ > 0 && !cs2_specs.empty()) {
-        std::vector<StatsColumnSpec> all_specs;
-        all_specs.reserve(col_count);
-        for (size_t c = 0; c < col_count; ++c) {
-          const ColumnStats& cs = (*stats_)[c];
-          all_specs.push_back(StatsColumnSpec{.type = cs.Type(),
-                                              .collation = cs.CollationId(),
-                                              .is_unsigned = cs.IsUnsigned(),
-                                              .is_json = cs.IsJson()});
-        }
-        for (size_t ci = 0; ci < cs2_specs.size(); ++ci) {
-          const Cs2Spec& sp = cs2_specs[ci];
-          Cs2Collector& col = workers[0].cs2[ci];
-          if (col.source_nn_rows == 0) {
-            continue;
-          }
-          size_t budget = kTargetCs2PayloadBytes;
-          for (int attempt = 0; attempt < 5; ++attempt) {
-            col.Compact(kTargetCs2SampleRows, budget);
-            if (col.items.empty()) {
-              break;
-            }
-            const size_t pcount = sp.proj_cols.size();
-            const size_t nrows = col.items.size();
-            bool any_trunc = false;
-            for (const Cs2Item& it : col.items) {
-              if (!it.trunc_bits.empty()) {
-                any_trunc = true;
-                break;
-              }
-            }
-            Cs2CorrelatedSample payload;
-            payload.hash_seed = kCs2HashSeed;
-            payload.hash_algo = kCs2HashAlgoV1;
-            payload.key_cols = sp.key_cols;
-            payload.threshold_u64 = col.threshold;
-            payload.source_nn_rows = col.source_nn_rows;
-            payload.proj_cols = sp.proj_cols;
-            if (any_trunc) {
-              const uint64_t total_cells =
-                  static_cast<uint64_t>(nrows) * pcount;
-              payload.cell_trunc_mask.assign(
-                  static_cast<size_t>((total_cells + 7U) >> 3U), 0);
-            }
-            payload.rows.reserve(nrows);
-            for (size_t r = 0; r < nrows; ++r) {
-              const Cs2Item& it = col.items[r];
-              std::vector<Value> row_vals = it.values;
-              for (size_t j = 0; j < pcount; ++j) {
-                const bool was_trunc =
-                    !it.trunc_bits.empty() && IsMaskBitSet(it.trunc_bits, j);
-                const bool bad_json =
-                    !was_trunc && !row_vals[j].IsNull() &&
-                    !IsValidStatsValueV9(row_vals[j],
-                                         all_specs[sp.proj_cols[j]],
-                                         /*allow_nan=*/true);
-                if (was_trunc || bad_json) {
-                  if (bad_json) {
-                    row_vals[j] = Value{};
-                  }
-                  if (payload.cell_trunc_mask.empty()) {
-                    const uint64_t total_cells =
-                        static_cast<uint64_t>(nrows) * pcount;
-                    payload.cell_trunc_mask.assign(
-                        static_cast<size_t>((total_cells + 7U) >> 3U), 0);
-                  }
-                  MarkMaskBit(&payload.cell_trunc_mask,
-                              (static_cast<uint64_t>(r) * pcount) + j);
-                }
-              }
-              payload.rows.push_back(
-                  Cs2SampleRow{.key_hash = it.key_hash,
-                               .weight = it.weight,
-                               .values = std::move(row_vals)});
-            }
-            std::vector<uint16_t> entry_cols = sp.key_cols;
-            std::ranges::sort(entry_cols);
-            ExtendedStatEntry entry{.user_declared = false,
-                                    .is_sampled = false,
-                                    .stat_name = {},
-                                    .cols = std::move(entry_cols),
-                                    .payload = std::move(payload)};
-            auto enc = EncodeExtendedStatV9(entry, all_specs, U64(row_count_),
-                                            /*table_is_sampled=*/false);
-            if (enc.HasValue() && enc.Value().size() <= kMaxExtendedStatBytes) {
-              try_append(std::move(entry));
-              break;
-            }
-            if (col.items.size() <= 1 || budget < 1024) {
-              break;
-            }
-            budget = (budget * 3) / 4;
-          }
-        }
-      }
+      AppendAutoExtendedEntries(*stats_, row_count_, ex_flags, comp_lp_specs,
+                                workers[0].comp_lp, cond_lp_specs,
+                                workers[0].cond_lp, cs2_specs, workers[0].cs2,
+                                &combined);
       extended_stats_ = combined.empty()
                             ? nullptr
                             : std::make_shared<std::vector<ExtendedStatEntry>>(
@@ -15331,14 +15849,28 @@ struct StreamingStatsCollector::Impl {
     types.reserve(cc);
     collations.reserve(cc);
     is_vector_col.assign(cc, false);
+    std::vector<bool> schema_unique_col(cc, false);
     collectors.reserve(cc);
+    size_t int64_cols = 0;
+    size_t lp_cols = 0;
     for (slot_t i = 0; i < schema.ColumnCount(); ++i) {
       const tinylamb::Column& col = schema.GetColumn(i);
       types.push_back(col.Type());
       collations.push_back(col.GetCollation());
+      const Constraint::ConstraintType ct = col.GetConstraint().ctype;
+      if (ct == Constraint::kPrimaryKey || ct == Constraint::kUnique) {
+        schema_unique_col[i] = true;
+      }
       if (col.IsVector()) {
         has_vector_columns = true;
         is_vector_col[i] = true;
+      } else {
+        if (col.Type() == ValueType::kInt64) {
+          ++int64_cols;
+        }
+        if (IsLpSketchType(col.Type())) {
+          ++lp_cols;
+        }
       }
       collectors.emplace_back(col.Type(), 0, col.GetCollation(), col.IsVector(),
                               kStatSampleSize, /*allow_sketch=*/true,
@@ -15350,6 +15882,57 @@ struct StreamingStatsCollector::Impl {
                            std::max<size_t>(
                                1, (size_t{4} << 20) /
                                       std::max<size_t>(1, cc * sizeof(Value))));
+    if (!has_vector_columns && cc > 0) {
+      const size_t avail =
+          AvailableStatsMemoryBytes(ResolveStatsGrant(nullptr));
+      const size_t per_col =
+          SatAddSize(sizeof(ColumnCollector),
+                     SatAddSize(SatMulSize(kStatSampleSize, sizeof(SampleItem)),
+                                HllSketch::kNumRegisters));
+      size_t base_peak = SatAddSize(
+          SatMulSize(cc, per_col),
+          SatAddSize(SatMulSize(int64_cols, kMaxSublimeSketchBytes),
+                     SatAddSize(SatMulSize(lp_cols,
+                                           LpNormSketch::EstimatedBytesForWidth(
+                                               kDefaultLpCmWidth)),
+                                kMaxRowSampleTotalBytes)));
+      const size_t extra_budget =
+          avail > base_peak ? (avail - base_peak) / 2 : 0;
+      auto_ext = BuildAutoExtendedSpecs(
+          schema, /*target=*/nullptr, is_vector_col, schema_unique_col,
+          /*known_cols=*/nullptr, kDefaultLpCmWidth, extra_budget,
+          /*requested_workers=*/1);
+      cond_lp.reserve(auto_ext.cond_lp.size());
+      for (const CondLpSpec& cs : auto_ext.cond_lp) {
+        cond_lp.emplace_back(kCondLpSketchWidth, cs.key_unique_no_double);
+      }
+      cs2.resize(auto_ext.cs2.size());
+      has_auto_ext = !auto_ext.cond_lp.empty() || !auto_ext.cs2.empty();
+      if (has_auto_ext) {
+        ext_needed_col.assign(cc, 0);
+        for (const Cs2Spec& sp : auto_ext.cs2) {
+          for (const uint16_t pc : sp.proj_cols) {
+            if (pc < cc && ext_needed_col[pc] < 1) {
+              ext_needed_col[pc] = 1;
+            }
+          }
+          for (const uint16_t kc : sp.key_cols) {
+            if (kc < cc) {
+              ext_needed_col[kc] = 2;
+            }
+          }
+        }
+        for (const CondLpSpec& sp : auto_ext.cond_lp) {
+          if (sp.key_col < cc) {
+            ext_needed_col[sp.key_col] = 2;
+          }
+          if (sp.cond_col < cc) {
+            ext_needed_col[sp.cond_col] = 2;
+          }
+        }
+        pending_ext_cells.resize(cc);
+      }
+    }
   }
   void CheckBudget() {
     if (!budget_exceeded && (row_count == 1 || (row_count & 255U) == 0)) {
@@ -15358,6 +15941,7 @@ struct StreamingStatsCollector::Impl {
           ProcessMemoryBudget::Global().TotalUsed() >= rss_hard) {
         budget_exceeded = true;
         pending_sample_active = false;
+        pending_ext_active = false;
         return;
       }
       size_t needed = sizeof(*this) + row_sample_mem_bytes +
@@ -15366,10 +15950,43 @@ struct StreamingStatsCollector::Impl {
       for (const ColumnCollector& c : collectors) {
         needed = SatAddSize(needed, c.EstimatedMemoryBytes());
       }
+      for (const CondLpCollector& cl : cond_lp) {
+        needed = SatAddSize(needed, cl.MemoryBytes());
+      }
+      for (const Cs2Collector& cc : cs2) {
+        needed = SatAddSize(needed, cc.MemoryBytes());
+      }
       if (!mem.SyncTo(needed, /*allow_reclaim=*/false)) {
         budget_exceeded = true;
         pending_sample_active = false;
+        pending_ext_active = false;
       }
+    }
+  }
+  void FlushPendingExt() {
+    if (!pending_ext_active) {
+      return;
+    }
+    pending_ext_active = false;
+    if (budget_exceeded || !has_auto_ext) {
+      return;
+    }
+    for (size_t ci = 0; ci < auto_ext.cond_lp.size(); ++ci) {
+      const CondLpSpec& cs = auto_ext.cond_lp[ci];
+      const Value& kv = pending_ext_cells[cs.key_col];
+      if (kv.IsNull()) {
+        continue;
+      }
+      const uint64_t kh = cs.key_unique_no_double
+                              ? 0ULL
+                              : StatsHashValueV9(kv, cs.key_coll, kMcvHashSeed);
+      cond_lp[ci].Add(pending_ext_cells[cs.cond_col], cs.cond_coll,
+                      cs.cond_is_unsigned, kh);
+    }
+    for (size_t ci = 0; ci < auto_ext.cs2.size(); ++ci) {
+      cs2[ci].AddRowFn(
+          [&](size_t col) -> const Value& { return pending_ext_cells[col]; },
+          auto_ext.cs2[ci], pending_ext_trunc);
     }
   }
   void StoreSampleRow(size_t slot, SampledRow compacted) {
@@ -15390,6 +16007,12 @@ struct StreamingStatsCollector::Impl {
   std::vector<uint8_t> collations;
   std::vector<bool> is_vector_col;
   std::vector<ColumnCollector> collectors;
+  AutoExtendedSpecs auto_ext;
+  std::vector<CondLpCollector> cond_lp;
+  std::vector<Cs2Collector> cs2;
+  std::vector<uint8_t> ext_needed_col;
+  std::vector<Value> pending_ext_cells;
+  std::vector<uint8_t> pending_ext_trunc;
   std::vector<SampledRow> row_sample;
   std::vector<Value> pending_sample_cells;
   std::vector<uint8_t> pending_sample_trunc;
@@ -15401,6 +16024,8 @@ struct StreamingStatsCollector::Impl {
   StatsMemoryTracker mem{ResolveStatsGrant(nullptr)};
   uint64_t row_count{0};
   bool pending_sample_active{false};
+  bool pending_ext_active{false};
+  bool has_auto_ext{false};
   bool has_vector_columns{false};
   bool budget_exceeded{false};
 };
@@ -15417,6 +16042,7 @@ void StreamingStatsCollector::AddRow(const Row& row) {
   if (!impl_) {
     return;
   }
+  impl_->FlushPendingExt();
   impl_->pending_sample_active = false;
   ++impl_->row_count;
   impl_->CheckBudget();
@@ -15426,6 +16052,23 @@ void StreamingStatsCollector::AddRow(const Row& row) {
   const size_t n = std::min(row.Count(), impl_->collectors.size());
   for (size_t i = 0; i < n; ++i) {
     impl_->collectors[i].Add(row[i]);
+  }
+  if (impl_->has_auto_ext && row.Count() == impl_->collectors.size()) {
+    for (size_t ci = 0; ci < impl_->auto_ext.cond_lp.size(); ++ci) {
+      const CondLpSpec& cs = impl_->auto_ext.cond_lp[ci];
+      const Value& kv = row[cs.key_col];
+      if (kv.IsNull()) {
+        continue;
+      }
+      const uint64_t kh = cs.key_unique_no_double
+                              ? 0ULL
+                              : StatsHashValueV9(kv, cs.key_coll, kMcvHashSeed);
+      impl_->cond_lp[ci].Add(row[cs.cond_col], cs.cond_coll,
+                             cs.cond_is_unsigned, kh);
+    }
+    for (size_t ci = 0; ci < impl_->auto_ext.cs2.size(); ++ci) {
+      impl_->cs2[ci].AddRow(row, impl_->auto_ext.cs2[ci]);
+    }
   }
   if (impl_->row_sample_cap > 0 && row.Count() == impl_->collectors.size()) {
     ++impl_->row_sample_seen;
@@ -15447,10 +16090,23 @@ void StreamingStatsCollector::BeginRow() {
   if (!impl_) {
     return;
   }
+  impl_->FlushPendingExt();
   impl_->pending_sample_active = false;
   ++impl_->row_count;
   impl_->CheckBudget();
-  if (impl_->budget_exceeded || impl_->row_sample_cap == 0) {
+  if (impl_->budget_exceeded) {
+    return;
+  }
+  if (impl_->has_auto_ext) {
+    impl_->pending_ext_active = true;
+    for (size_t c = 0; c < impl_->ext_needed_col.size(); ++c) {
+      if (impl_->ext_needed_col[c] != 0) {
+        impl_->pending_ext_cells[c].SetNull();
+      }
+    }
+    impl_->pending_ext_trunc.clear();
+  }
+  if (impl_->row_sample_cap == 0) {
     return;
   }
   // Decide reservoir acceptance upfront so non-sampled rows pay zero row-copy
@@ -15475,7 +16131,11 @@ void StreamingStatsCollector::BeginRow() {
 }
 
 void StreamingStatsCollector::EndRow() {
-  if (!impl_ || !impl_->pending_sample_active) {
+  if (!impl_) {
+    return;
+  }
+  impl_->FlushPendingExt();
+  if (!impl_->pending_sample_active) {
     return;
   }
   impl_->pending_sample_active = false;
@@ -15509,6 +16169,9 @@ void StreamingStatsCollector::AddInt(slot_t col, int64_t val,
   if (impl_->pending_sample_active) {
     impl_->pending_sample_cells[col] = v;
   }
+  if (impl_->pending_ext_active && impl_->ext_needed_col[col] != 0) {
+    impl_->pending_ext_cells[col] = v;
+  }
   impl_->collectors[col].Add(v);
 }
 
@@ -15517,6 +16180,9 @@ void StreamingStatsCollector::AddDouble(slot_t col, double val) {
     const Value v(val);
     if (impl_->pending_sample_active) {
       impl_->pending_sample_cells[col] = v;
+    }
+    if (impl_->pending_ext_active && impl_->ext_needed_col[col] != 0) {
+      impl_->pending_ext_cells[col] = v;
     }
     impl_->collectors[col].Add(v);
   }
@@ -15536,6 +16202,9 @@ void StreamingStatsCollector::AddTimestamp(slot_t col, TimestampValue val) {
   if (impl_->pending_sample_active) {
     impl_->pending_sample_cells[col] = v;
   }
+  if (impl_->pending_ext_active && impl_->ext_needed_col[col] != 0) {
+    impl_->pending_ext_cells[col] = v;
+  }
   impl_->collectors[col].Add(v);
 }
 
@@ -15548,6 +16217,9 @@ void StreamingStatsCollector::AddNumeric(slot_t col, const Numeric128& val) {
   if (impl_->pending_sample_active) {
     impl_->pending_sample_cells[col] = v;
   }
+  if (impl_->pending_ext_active && impl_->ext_needed_col[col] != 0) {
+    impl_->pending_ext_cells[col] = v;
+  }
   impl_->collectors[col].Add(v);
 }
 
@@ -15556,6 +16228,17 @@ void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val,
   if (!impl_ || impl_->budget_exceeded || col >= impl_->collectors.size()) {
     return;
   }
+  auto make_cell = [&]() -> Value {
+    const bool is_bytes = impl_->types[col] == ValueType::kBytes;
+    Value cell =
+        is_bytes ? Value::Bytes(std::string(val)) : Value(std::string(val));
+    if (!is_bytes && is_json) {
+      cell.SetJson();
+    } else if (!is_bytes && impl_->collations[col] != 0) {
+      cell.SetCollation(impl_->collations[col]);
+    }
+    return cell;
+  };
   if (impl_->pending_sample_active) {
     if (impl_->is_vector_col[col] || val.size() > kMaxRowSampleCellBytes) {
       if (!impl_->is_vector_col[col]) {
@@ -15563,15 +16246,18 @@ void StreamingStatsCollector::AddVarChar(slot_t col, std::string_view val,
       }
       impl_->pending_sample_cells[col].SetNull();
     } else {
-      const bool is_bytes = impl_->types[col] == ValueType::kBytes;
-      Value cell =
-          is_bytes ? Value::Bytes(std::string(val)) : Value(std::string(val));
-      if (!is_bytes && is_json) {
-        cell.SetJson();
-      } else if (!is_bytes && impl_->collations[col] != 0) {
-        cell.SetCollation(impl_->collations[col]);
-      }
-      impl_->pending_sample_cells[col] = std::move(cell);
+      impl_->pending_sample_cells[col] = make_cell();
+    }
+  }
+  if (impl_->pending_ext_active && impl_->ext_needed_col[col] != 0) {
+    if (impl_->ext_needed_col[col] == 1 && val.size() > kMaxCs2CellBytes) {
+      MarkMaskBit(&impl_->pending_ext_trunc, col);
+      impl_->pending_ext_cells[col].SetNull();
+    } else if (impl_->pending_sample_active &&
+               !impl_->pending_sample_cells[col].IsNull()) {
+      impl_->pending_ext_cells[col] = impl_->pending_sample_cells[col];
+    } else {
+      impl_->pending_ext_cells[col] = make_cell();
     }
   }
   impl_->collectors[col].AddVarChar(val, is_json);
@@ -15643,9 +16329,22 @@ std::string StreamingStatsCollector::FinishEncoded() const {
   if (!impl_ || impl_->budget_exceeded) {
     return {};
   }
+  impl_->FlushPendingExt();
   TlcsStatsBundle bundle;
   bundle.columns = FinishStats();
   bundle.is_measured = true;
+  if (impl_->has_auto_ext && impl_->row_count > 0) {
+    std::vector<ExtendedStatEntry> auto_entries;
+    std::vector<Cs2Collector> cs2_copy = impl_->cs2;
+    AppendAutoExtendedEntries(
+        bundle.columns, static_cast<size_t>(impl_->row_count),
+        /*ex_flags=*/0x03U, {}, {}, impl_->auto_ext.cond_lp, impl_->cond_lp,
+        impl_->auto_ext.cs2, cs2_copy, &auto_entries);
+    if (!auto_entries.empty()) {
+      bundle.extended_stats = std::make_shared<std::vector<ExtendedStatEntry>>(
+          std::move(auto_entries));
+    }
+  }
   if (!impl_->row_sample.empty()) {
     std::mt19937_64 rng_copy = impl_->row_rng;
     bundle.row_sample =
@@ -15655,9 +16354,14 @@ std::string StreamingStatsCollector::FinishEncoded() const {
                           bundle.row_sample->rows.size() == impl_->row_count;
     bundle.functional_deps = DetectFunctionalDependencies(
         impl_->schema, bundle.columns, bundle.row_sample.get(), fd_exact,
-        impl_->row_count);
+        impl_->row_count, /*priority_cols=*/nullptr,
+        bundle.extended_stats.get());
   }
   auto encoded = EncodeTlcsStats(bundle);
+  if (!encoded.HasValue() && bundle.extended_stats != nullptr) {
+    bundle.extended_stats.reset();
+    encoded = EncodeTlcsStats(bundle);
+  }
   return encoded.HasValue() ? encoded.MoveValue() : std::string{};
 }
 

@@ -4173,4 +4173,229 @@ TEST(StatsV9CollectionTest,
   db->DeleteAll();
 }
 
+TEST(StatsV9CollectionTest,
+     TlcsAnalyzePreservesAutoExtendedStatsPrefixHllAndFullScanOption) {
+  const Schema pk_sc("pk_stream", {Column("id", ValueType::kInt64,
+                                          Constraint(Constraint::kPrimaryKey)),
+                                   Column("cat", ValueType::kInt64)});
+  StreamingStatsCollector sc_stream(pk_sc);
+  for (int64_t i = 0; i < 300; ++i) {
+    sc_stream.BeginRow();
+    sc_stream.AddInt(0, i);
+    sc_stream.AddInt(1, i % 5);
+    sc_stream.EndRow();
+  }
+  const std::string encoded = sc_stream.FinishEncoded();
+  ASSERT_FALSE(encoded.empty());
+  ASSIGN_OR_ASSERT_FAIL(TlcsStatsBundle, decoded,
+                        DecodeTlcsStatsV9(encoded, pk_sc.ColumnCount()));
+  ASSERT_NE(decoded.extended_stats, nullptr);
+  bool stream_has_cond = false;
+  bool stream_has_cs2 = false;
+  for (const ExtendedStatEntry& e : *decoded.extended_stats) {
+    if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload)) {
+      if (e.cols == std::vector<uint16_t>({0}) && lp->cond_col == 1) {
+        stream_has_cond = true;
+        ASSERT_FALSE(lp->buckets.empty());
+        for (const ConditionalLpBucket& b : lp->buckets) {
+          EXPECT_EQ(b.exact_flags, 0x03U);
+        }
+      }
+    } else if (const auto* c2 = std::get_if<Cs2CorrelatedSample>(&e.payload)) {
+      if (c2->key_cols == std::vector<uint16_t>({0})) {
+        stream_has_cs2 = true;
+        EXPECT_EQ(c2->source_nn_rows, 300U);
+      }
+    }
+  }
+  EXPECT_TRUE(stream_has_cond);
+  EXPECT_TRUE(stream_has_cs2);
+
+  const std::string path = "tlcs_ext_stats_v9_" + RandomString(12);
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CreateTable(ctx, pk_sc).GetStatus());
+      ASSIGN_OR_ASSERT_FAIL(Table, t_pk, db->GetTable(ctx, "pk_stream"));
+      for (int64_t i = 0; i < 300; ++i) {
+        ASSERT_SUCCESS(
+            t_pk.Insert(ctx.txn_, Row({Value(i), Value(i % 5)})).GetStatus());
+      }
+
+      const Schema fact_sc(
+          "tlcs_fact",
+          {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+           Column("fk", ValueType::kInt64), Column("cat", ValueType::kInt64),
+           Column("sub", ValueType::kInt64)});
+      ASSERT_SUCCESS(db->CreateTable(ctx, fact_sc).GetStatus());
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "tlcs_fact",
+          IndexSchema("idx_fk", {1}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "tlcs_fact",
+          IndexSchema("idx_cat_sub", {2, 3}, {}, IndexMode::kNonUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, tf, db->GetTable(ctx, "tlcs_fact"));
+      for (int64_t i = 0; i < 600; ++i) {
+        const int64_t fk = (i < 150) ? 7 : (10 + (i % 50));
+        const int64_t cat = i % 6;
+        const int64_t sub = (cat * 10) + ((i / 6) % 4);
+        ASSERT_SUCCESS(tf.Insert(ctx.txn_, Row({Value(i), Value(fk), Value(cat),
+                                                Value(sub)}))
+                           .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // Compact both tables to TLCS, then run ANALYZE (RefreshStatistics).
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "pk_stream", true, false));
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "tlcs_fact", true, false));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // Single-PK TLCS table already has auto extended stats embedded in
+    // TLCSST09 and needs zero full scan; unique CondLp is tightened to linf=1.
+    const uint64_t scans_before_pk = TableStatistics::FullScanCountForTesting();
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "pk_stream"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    EXPECT_EQ(TableStatistics::FullScanCountForTesting(), scans_before_pk);
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ro, "pk_stream"));
+      ASSERT_NE(st.ExtendedStats(), nullptr);
+      bool found_cond = false;
+      bool found_cs2 = false;
+      for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+        if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload)) {
+          if (e.cols == std::vector<uint16_t>({0}) && lp->cond_col == 1) {
+            found_cond = true;
+            for (const ConditionalLpBucket& b : lp->buckets) {
+              if (b.l1 > 0.0) {
+                EXPECT_DOUBLE_EQ(b.linf, 1.0);
+              }
+            }
+          }
+        } else if (std::holds_alternative<Cs2CorrelatedSample>(e.payload)) {
+          found_cs2 = true;
+        }
+      }
+      EXPECT_TRUE(found_cond);
+      EXPECT_TRUE(found_cs2);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+
+    // FULL_SCAN = true must bypass the TLCS shortcut and run a full scan.
+    const uint64_t scans_before_full =
+        TableStatistics::FullScanCountForTesting();
+    {
+      TransactionContext ctx = db->BeginContext();
+      AnalyzeOptions full_opts;
+      full_opts.full_scan = true;
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "pk_stream", full_opts));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    EXPECT_EQ(TableStatistics::FullScanCountForTesting(),
+              scans_before_full + 1U);
+
+    // TLCS table with secondary + composite indexes must collect CompositeLp,
+    // ConditionalLp, CS2 (for PK, secondary FK, and composite key), and
+    // composite index prefix_ndv.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "tlcs_fact"));
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ro, "tlcs_fact"));
+      ASSERT_TRUE(st.PhysicalStats().has_value());
+      EXPECT_GT(st.PhysicalStats()->stub_page_count, 0U);
+      ASSERT_NE(st.ExtendedStats(), nullptr);
+      bool has_comp_lp = false;
+      bool has_fk_cond_lp = false;
+      bool has_fk_cs2 = false;
+      bool has_comp_cs2 = false;
+      for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+        if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload)) {
+          if (lp->cond_col == kUnconditionalLpCondCol &&
+              e.cols == std::vector<uint16_t>({2, 3})) {
+            has_comp_lp = true;
+            ASSERT_EQ(lp->buckets.size(), 1U);
+            EXPECT_EQ(lp->buckets[0].exact_flags, 0x03U);
+            EXPECT_DOUBLE_EQ(lp->buckets[0].l1, 600.0);
+          } else if (e.cols == std::vector<uint16_t>({1}) &&
+                     lp->cond_col == 2) {
+            has_fk_cond_lp = true;
+            ASSERT_FALSE(lp->buckets.empty());
+          }
+        } else if (const auto* c2 =
+                       std::get_if<Cs2CorrelatedSample>(&e.payload)) {
+          if (c2->key_cols == std::vector<uint16_t>({1})) {
+            has_fk_cs2 = true;
+            EXPECT_EQ(c2->source_nn_rows, 600U);
+          } else if (c2->key_cols == std::vector<uint16_t>({2, 3})) {
+            has_comp_cs2 = true;
+            EXPECT_EQ(c2->source_nn_rows, 600U);
+          }
+        }
+      }
+      EXPECT_TRUE(has_comp_lp);
+      EXPECT_TRUE(has_fk_cond_lp);
+      EXPECT_TRUE(has_fk_cs2);
+      EXPECT_TRUE(has_comp_cs2);
+      ASSERT_NE(st.Indexes(), nullptr);
+      bool checked_prefix = false;
+      for (const IndexStats& idx : *st.Indexes()) {
+        if (idx.index_name == "idx_cat_sub") {
+          ASSERT_EQ(idx.prefix_ndv.size(), 2U);
+          EXPECT_EQ(idx.prefix_ndv[0], 6U);
+          EXPECT_EQ(idx.prefix_ndv[1], 24U);
+          checked_prefix = true;
+        }
+      }
+      EXPECT_TRUE(checked_prefix);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen verifies persisted TLSTEXT9 entries survive checkpoint/restart.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    {
+      TransactionContext ro = db->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ro, "tlcs_fact"));
+      ASSERT_NE(st.ExtendedStats(), nullptr);
+      bool has_comp_lp = false;
+      bool has_fk_cs2 = false;
+      for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+        if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload);
+            lp != nullptr && lp->cond_col == kUnconditionalLpCondCol) {
+          has_comp_lp = true;
+        } else if (const auto* c2 =
+                       std::get_if<Cs2CorrelatedSample>(&e.payload);
+                   c2 != nullptr &&
+                   c2->key_cols == std::vector<uint16_t>({1})) {
+          has_fk_cs2 = true;
+        }
+      }
+      EXPECT_TRUE(has_comp_lp);
+      EXPECT_TRUE(has_fk_cs2);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    db->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb
