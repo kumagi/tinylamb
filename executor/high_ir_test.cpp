@@ -14229,13 +14229,20 @@ TEST(HighProgramTest, StageScratchIsReusedWhileOpenAndReleasedOnReclaim) {
   const size_t rest = budget.SoftLimit() - budget.TotalUsed();
   ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, peer,
                         coord.AcquireGrant(rest, rest, 50));
+  QueryMemoryGrant::LocalBatchCache peer_pin(&peer, 0);
+  ASSERT_TRUE(peer_pin.Reserve(rest));
+  QueryMemoryGrant::LocalBatchCache grant_pin(&ctx.grant, 0);
+  const size_t slack = kGrant - ctx.grant.UsedBytes();
+  ASSERT_TRUE(grant_pin.Reserve(slack));
   Status failure;
   ASSERT_FALSE(budget.TryReserveWithReclaim(MemoryPoolKind::kQuery, 512U << 10,
                                             &failure));
   ASSERT_TRUE(ctx.grant.SpillRequested());
+  grant_pin.ReleaseAll();
   ASSERT_SUCCESS(TestProcessChunk(op, &ctx, input, &out, &exhausted));
   EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
   EXPECT_EQ(out.RowAt(2), Row({Value(int64_t{3}), Value(int64_t{24})}));
+  peer_pin.ReleaseAll();
   peer.ReleaseGrant();
   (void)ctx.grant.ReleaseUnusedGrantForReclaim();
   ASSERT_FALSE(ctx.grant.SpillRequested());
@@ -18797,10 +18804,17 @@ TEST(HighProgramTest, L12PartitionChainLowersAndActivatesUnderTightGrant) {
       }
       Status Combine(PipelineContext* pctx) override {
         RETURN_IF_FAIL(inner->Combine(pctx));
+        QueryMemoryGrant::LocalBatchCache grant_pin(&pctx->grant, 0);
+        const size_t slack =
+            pctx->grant.GrantedBytes() > pctx->grant.UsedBytes()
+                ? (pctx->grant.GrantedBytes() - pctx->grant.UsedBytes())
+                : 0;
+        if (slack > 0) (void)grant_pin.Reserve(slack);
         Status failure;
         (void)budget->TryReserveWithReclaim(MemoryPoolKind::kQuery, 512U << 10,
                                             &failure);
         *tripped = pctx->grant.SpillRequested();
+        grant_pin.ReleaseAll();
         return Status::kSuccess;
       }
       StatusOr<std::shared_ptr<PipelineSource>> Finalize(
@@ -18825,6 +18839,8 @@ TEST(HighProgramTest, L12PartitionChainLowersAndActivatesUnderTightGrant) {
     const size_t rest = budget.SoftLimit() - kGrant;
     ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, peer,
                           coord.AcquireGrant(rest, rest, 50));
+    QueryMemoryGrant::LocalBatchCache peer_pin(&peer, 0);
+    ASSERT_TRUE(peer_pin.Reserve(rest));
     ASSERT_FALSE(grant.SpillRequested());
 
     struct ResettableRowsSource final : public PipelineSource {
