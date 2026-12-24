@@ -10064,4 +10064,70 @@ TEST_F(SqlEngineExtraTest,
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest, FallbackDefersUnsafePlainWhereAboveExistsSubquery) {
+  TransactionContext rw = database_->BeginContext();
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r3f_a (id INT64, x INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r3f_b (id INT64, x INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r3f_one (k INT64);");
+  (void)RunSql(engine_.get(), &rw,
+               "CREATE TABLE r3s_a (id INT64, x INT64, y INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r3s_b (id INT64, x INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r3s_one (k INT64);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r3f_a VALUES (1, 0), (2, 0);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r3f_b VALUES (1, 0), (2, 0);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r3f_one VALUES (1), (2), (3);");
+  (void)RunSql(engine_.get(), &rw,
+               "INSERT INTO r3s_a VALUES (1, -1, 0), (2, 1, 5);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r3s_b VALUES (1, -1), (2, 1);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r3s_one VALUES (1);");
+  ASSERT_EQ(rw.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginContext();
+  const auto expr_corr_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT a.id FROM r3f_a a JOIN r3f_b b ON a.id = b.id "
+             "WHERE 10 / (a.x + b.x) > 0 AND "
+             "EXISTS (SELECT 1 FROM r3f_one o WHERE o.k = a.id + b.id + 100);");
+  const auto uncorr_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT a.id FROM r3f_a a JOIN r3f_b b ON a.id = b.id "
+             "WHERE 10 / (a.x + b.x) > 0 AND "
+             "EXISTS (SELECT 1 FROM r3f_one o WHERE o.k = 999);");
+  const auto defer_proj_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT 10 / a.y FROM r3s_a a JOIN r3s_b b ON a.id = b.id "
+             "WHERE 10 / (a.x + b.x) > 0 AND "
+             "EXISTS (SELECT 1 FROM r3s_one WHERE r3s_one.k = 1);");
+  const auto defer_proj_subq_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT a.id, (SELECT 10 / a.y FROM r3s_one) "
+             "FROM r3s_a a JOIN r3s_b b ON a.id = b.id "
+             "WHERE 10 / (a.x + b.x) > 0 AND "
+             "EXISTS (SELECT 1 FROM r3s_one WHERE r3s_one.k = 1);");
+  const auto synth_alias_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT a.id AS __r3_def_0 FROM r3s_a a JOIN r3s_b b "
+             "ON a.id = b.id WHERE 10 / (a.x + b.x) > 0 AND "
+             "EXISTS (SELECT 1 FROM r3s_one WHERE r3s_one.k = 1);");
+  const auto dup_alias_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT a.id + 10 AS k, b.id + 20 AS k FROM r3s_a a JOIN r3s_b b "
+             "ON a.id = b.id WHERE 10 / (a.x + b.x) > 0 AND "
+             "EXISTS (SELECT 1 FROM r3s_one WHERE r3s_one.k = 1);");
+
+  EXPECT_TRUE(expr_corr_rows.empty());
+  EXPECT_TRUE(uncorr_rows.empty());
+  ASSERT_EQ(defer_proj_rows.size(), 1U);
+  EXPECT_EQ(defer_proj_rows[0][0], Value(int64_t{2}));
+  ASSERT_EQ(defer_proj_subq_rows.size(), 1U);
+  EXPECT_EQ(defer_proj_subq_rows[0][0], Value(int64_t{2}));
+  EXPECT_EQ(defer_proj_subq_rows[0][1], Value(int64_t{2}));
+  ASSERT_EQ(synth_alias_rows.size(), 1U);
+  EXPECT_EQ(synth_alias_rows[0][0], Value(int64_t{2}));
+  ASSERT_EQ(dup_alias_rows.size(), 1U);
+  EXPECT_EQ(dup_alias_rows[0][0], Value(int64_t{12}));
+  EXPECT_EQ(dup_alias_rows[0][1], Value(int64_t{22}));
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb

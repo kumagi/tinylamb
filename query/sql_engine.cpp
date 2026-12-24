@@ -13572,6 +13572,154 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
       (void)ce_feedback_->SyncTableStatsEpoch(tbl, ep);
     }
   }
+  vector<Expr> deferred_unsafe_where;
+  vector<NamedExpr> deferred_select;
+  const bool can_defer_fallback_where =
+      query.where_ != nullptr && !query.from_.empty() && !has_aggregate &&
+      sel.GroupBy().empty() && !sel.IsGroupAll() && !sel.Having() &&
+      !sel.Qualify() && !query.qualify_ && !rd::HasWindowFunctions(sel) &&
+      !sel.Distinct() && !sel.HasDistinctOn() && !sel.HasLimit() &&
+      sel.Offset() == 0 && !sel.WithTies() && sel.OrderBy().empty() &&
+      rg::none_of(query.select_, [](const NamedExpr& ne) {
+        return ne.star_modifiers != nullptr || IsStarColumn(ne.expression);
+      });
+  if (can_defer_fallback_where) {
+    const vector<Expr> conjs = SplitConjuncts(query.where_);
+    const bool any_subq = rg::any_of(
+        conjs, [](const Expr& c) { return ContainsQueryExpression(c); });
+    if (any_subq) {
+      Schema combined_sc;
+      bool schema_ok =
+          query.outer_joins_.empty() && query.join_tree_ == nullptr;
+      if (schema_ok) {
+        for (const string& rel : query.from_) {
+          Schema rel_sc;
+          if (const auto dit = query.derived_plans_.find(rel);
+              dit != query.derived_plans_.end() && dit->second != nullptr) {
+            rel_sc = dit->second->GetSchema();
+          } else {
+            const auto ait = query.aliases_.find(rel);
+            const string& phys =
+                ait != query.aliases_.end() ? ait->second : rel;
+            auto tbl_or = ctx.GetTable(phys);
+            if (!tbl_or.HasValue() || tbl_or.Value() == nullptr) {
+              schema_ok = false;
+              break;
+            }
+            rel_sc = tbl_or.Value()->GetSchema();
+          }
+          rel_sc = rel_sc.WithName(rel);
+          combined_sc = combined_sc.ColumnCount() == 0 ? std::move(rel_sc)
+                                                       : (combined_sc + rel_sc);
+        }
+      }
+      vector<Expr> kept_where;
+      vector<Expr> unsafe_where;
+      for (const Expr& c : conjs) {
+        if (!ContainsQueryExpression(c) &&
+            !(schema_ok ? SafeToReduceEvaluationCountWithSchema(c, combined_sc)
+                        : SafeToReduceEvaluationCount(c))) {
+          unsafe_where.push_back(c);
+        } else {
+          kept_where.push_back(c);
+        }
+      }
+      if (!unsafe_where.empty() && !kept_where.empty()) {
+        const bool any_select_query =
+            rg::any_of(query.select_, [](const NamedExpr& ne) {
+              return ContainsQueryExpression(ne.expression);
+            });
+        auto normalize_out_name = [](const NamedExpr& ne) -> string {
+          return (ne.name.empty() && ne.expression &&
+                  ne.expression->Type() == TT::kColumnValue)
+                     ? AsCol(ne.expression).name
+                     : ne.name;
+        };
+        if (schema_ok && combined_sc.ColumnCount() > 0) {
+          // Pass base columns with empty aliases (preserving exact relation
+          // qualifiers) so deferred WHERE/SELECT expressions, lambdas, and
+          // scalar subqueries evaluate strictly above EXISTS without user-alias
+          // collisions or duplicate-alias collapse.
+          vector<NamedExpr> pass_cols;
+          pass_cols.reserve(combined_sc.ColumnCount());
+          for (size_t ci = 0; ci < combined_sc.ColumnCount(); ++ci) {
+            pass_cols.emplace_back(
+                "", ColumnValueExp(combined_sc.GetColumn(ci).Name()));
+          }
+          deferred_select.reserve(query.select_.size());
+          for (const NamedExpr& ne : query.select_) {
+            deferred_select.emplace_back(normalize_out_name(ne), ne.expression);
+          }
+          deferred_unsafe_where = std::move(unsafe_where);
+          query.select_ = std::move(pass_cols);
+          query.where_ = CombineConjuncts(kept_where);
+          clear_plan_cache_candidate();
+        } else if (!any_select_query) {
+          bool rewrite_ok = true;
+          unordered_map<CN, string> col_to_synth;
+          vector<NamedExpr> pass_cols;
+          auto rewrite_cols = [&](auto&& self, const Expr& e) -> Expr {
+            if (!rewrite_ok || !e) {
+              return e;
+            }
+            const TT tt = e->Type();
+            if (tt == TT::kLambdaExp || tt == TT::kQueryExp) {
+              rewrite_ok = false;
+              return e;
+            }
+            if (tt == TT::kColumnValue) {
+              const CN& cn = AsCol(e);
+              if (cn.name == "*") {
+                rewrite_ok = false;
+                return e;
+              }
+              auto [it, inserted] = col_to_synth.emplace(cn, string{});
+              if (inserted) {
+                it->second = "__r3_def_" + to_string(col_to_synth.size() - 1);
+                pass_cols.emplace_back(it->second, ColumnValueExp(cn));
+              }
+              return ColumnValueExp(CN("", it->second));
+            }
+            vector<Expr> kids = ExpressionChildren(e);
+            bool ch = false;
+            for (Expr& k : kids) {
+              Expr nk = self(self, k);
+              if (!rewrite_ok) {
+                return e;
+              }
+              if (nk != k) {
+                k = std::move(nk);
+                ch = true;
+              }
+            }
+            return ch ? WithExpressionChildren(e, std::move(kids)) : e;
+          };
+          vector<Expr> rw_unsafe;
+          rw_unsafe.reserve(unsafe_where.size());
+          for (const Expr& c : unsafe_where) {
+            rw_unsafe.push_back(rewrite_cols(rewrite_cols, c));
+          }
+          vector<NamedExpr> rw_select;
+          rw_select.reserve(query.select_.size());
+          for (const NamedExpr& ne : query.select_) {
+            rw_select.emplace_back(normalize_out_name(ne),
+                                   rewrite_cols(rewrite_cols, ne.expression));
+          }
+          if (rewrite_ok) {
+            if (pass_cols.empty()) {
+              pass_cols.emplace_back("__r3_def_0",
+                                     ConstantValueExp(Value(int64_t{1})));
+            }
+            deferred_unsafe_where = std::move(rw_unsafe);
+            deferred_select = std::move(rw_select);
+            query.select_ = std::move(pass_cols);
+            query.where_ = CombineConjuncts(kept_where);
+            clear_plan_cache_candidate();
+          }
+        }
+      }
+    }
+  }
   StatusOr<Plan> plan_or = Optimizer::Optimize(query, ctx, opt_options);
   if (!plan_or.HasValue()) {
     WarnOnUnexpectedOptimizerFailure(plan_or.GetStatus(),
@@ -13580,6 +13728,35 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     return plan_or.GetStatus();
   }
   Plan plan = std::move(plan_or.Value());
+  if (!deferred_unsafe_where.empty()) {
+    const auto orig_explain = plan->ExplainInfo();
+    const bool snap_proof = plan->DependsOnSnapshotProof();
+    const bool search_inc = plan->SearchIncomplete();
+    auto sel_plan = make_shared<SelectionPlan>(
+        std::move(plan), CombineConjuncts(deferred_unsafe_where),
+        plan->GetStats());
+    sel_plan->SetExplainInfo(orig_explain);
+    if (snap_proof) {
+      sel_plan->MarkDependsOnSnapshotProof();
+    }
+    if (search_inc) {
+      sel_plan->MarkSearchIncomplete();
+    }
+    // Restore query.select_ width to visible_columns so line 13857 does not
+    // append a second name-based ProjectionPlan that collapses duplicate output
+    // aliases (e.g., `AS k, AS k`).
+    query.select_ = deferred_select;
+    auto proj_plan = make_shared<ProjectionPlan>(std::move(sel_plan),
+                                                 std::move(deferred_select));
+    proj_plan->SetExplainInfo(orig_explain);
+    if (snap_proof) {
+      proj_plan->MarkDependsOnSnapshotProof();
+    }
+    if (search_inc) {
+      proj_plan->MarkSearchIncomplete();
+    }
+    plan = std::move(proj_plan);
+  }
   struct LocalPendingCeFeedback {
     feedback::FeedbackKey key{};
     double estimated_rows{0.0};
@@ -13589,16 +13766,16 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   optional<LocalPendingCeFeedback> pending_ce_feedback;
   optional<CompiledPlan::SelectShape::CeFeedbackSpec> pending_ce_feedback_spec;
   const bool ce_feedback_eligible =
-      derived_plan_out == nullptr && !suppress_ce_feedback_record_ &&
-      ce_feedback_ != nullptr && !dml_fold_applied_ &&
-      !ctx.HasUncommittedStatsUpdate() && !sel.Distinct() &&
-      !sel.HasDistinctOn() && !sel.HasLimit() && sel.Offset() == 0 &&
-      !sel.WithTies() && !has_aggregate && sel.GroupBy().empty() &&
-      !sel.IsGroupAll() && !sel.Having() && !sel.Qualify() && !query.qualify_ &&
-      !rd::HasWindowFunctions(sel) && !query.from_.empty() &&
-      query.samples_.empty() && query.outer_joins_.empty() &&
-      query.join_tree_ == nullptr && query.derived_plans_.empty() &&
-      query.lifted_ctes_.recursive.empty() &&
+      deferred_unsafe_where.empty() && derived_plan_out == nullptr &&
+      !suppress_ce_feedback_record_ && ce_feedback_ != nullptr &&
+      !dml_fold_applied_ && !ctx.HasUncommittedStatsUpdate() &&
+      !sel.Distinct() && !sel.HasDistinctOn() && !sel.HasLimit() &&
+      sel.Offset() == 0 && !sel.WithTies() && !has_aggregate &&
+      sel.GroupBy().empty() && !sel.IsGroupAll() && !sel.Having() &&
+      !sel.Qualify() && !query.qualify_ && !rd::HasWindowFunctions(sel) &&
+      !query.from_.empty() && query.samples_.empty() &&
+      query.outer_joins_.empty() && query.join_tree_ == nullptr &&
+      query.derived_plans_.empty() && query.lifted_ctes_.recursive.empty() &&
       rg::all_of(sel.Sources(), [](const SelSrc& s) {
         return !s.table.empty() && !s.query && !s.unnest && !s.is_lateral &&
                !s.sample.has_value() && !s.vector_search.has_value() &&
