@@ -19,12 +19,13 @@
 
 namespace tinylamb {
 
-// SIGMOD'25 Parachute payload ("PCH1") stored under TLCS v5 optional aux tag
+// SIGMOD'25 Parachute payload ("PCH1" magic; authoritative version is
+// kParachuteVersion = 2) stored under TLCS v5 optional aux tag
 // `TlcsFile::kAuxTagParachute` ("PRCH", flags=0). All multi-byte fields are
 // little-endian. Unknown/unmatched rows carry code 255 and always pass through,
 // guaranteeing zero false negatives under MVCC deltas or missing parent rows.
 inline constexpr uint32_t kParachuteMagic = 0x31484350U;  // "PCH1"
-inline constexpr uint32_t kParachuteVersion = 1U;
+inline constexpr uint32_t kParachuteVersion = 2U;
 inline constexpr uint32_t kMaxParachuteEntries = 32U;
 inline constexpr size_t kMaxParachuteAttrsPerFk = 8U;
 inline constexpr size_t kMaxParachutePayloadBytes = size_t{64} << 20;  // 64 MiB
@@ -42,6 +43,7 @@ enum ParachuteSummaryFlags : uint8_t {
   kParachuteHasNull = 1U << 1,
   kParachuteHasUnknown = 1U << 2,
   kParachuteBloomValid = 1U << 3,
+  kParachuteHasNullFk = 1U << 4,
 };
 
 struct ParachuteAttrSpec {

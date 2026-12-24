@@ -21,9 +21,9 @@ static_assert(sizeof(slot_t) == 2, "PCH1 wire format encodes slot_t as u16");
 constexpr size_t kHeaderBytes = 16;
 constexpr size_t kEntryHeaderBytes = 56;
 constexpr uint64_t kExactU8MaxSpan = 253U;
-constexpr uint8_t kReservedMask =
-    static_cast<uint8_t>(~(kParachuteHasNonNull | kParachuteHasNull |
-                           kParachuteHasUnknown | kParachuteBloomValid));
+constexpr uint8_t kReservedMask = static_cast<uint8_t>(
+    ~(kParachuteHasNonNull | kParachuteHasNull | kParachuteHasUnknown |
+      kParachuteBloomValid | kParachuteHasNullFk));
 
 [[nodiscard]] constexpr bool IsStrictCompareOp(BinaryOperation op) noexcept {
   switch (op) {
@@ -678,8 +678,15 @@ void ParachuteCollector::ObserveBlockColumn(slot_t child_fk_col,
       }
     }
     for (uint32_t r = 0; r < row_count; ++r) {
-      if (!have_vals || truncated_nulls || (have_nulls && nulls[r] != 0)) {
+      if (!have_vals || truncated_nulls) {
         st.cur_flags |= kParachuteHasUnknown;
+        continue;
+      }
+      if (have_nulls && nulls[r] != 0) {
+        // NULL child FKs never match non-null-safe INNER/SEMI joins, so keep
+        // them distinct from kParachuteHasUnknown (missing parent / invalid)
+        // while leaving row_codes[r] = kParachuteCodeUnknown (fail-closed).
+        st.cur_flags |= kParachuteHasNullFk;
         continue;
       }
       const auto it = g.pk_to_row.find(vals[r]);
@@ -762,6 +769,9 @@ void ParachuteCollector::EndBlock() noexcept {
     }
     if ((st.cur_flags & kParachuteHasUnknown) != 0U) {
       st.entry.global_flags |= kParachuteHasUnknown;
+    }
+    if ((st.cur_flags & kParachuteHasNullFk) != 0U) {
+      st.entry.global_flags |= kParachuteHasNullFk;
     }
     const bool bloom_valid = (st.cur_flags & kParachuteHasUnknown) == 0U &&
                              (st.cur_flags & kParachuteHasNonNull) != 0U &&

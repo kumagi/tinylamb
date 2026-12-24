@@ -450,5 +450,72 @@ TEST(ParachuteTest, AllNullStrictCompareIsImpossibleAndNotEqualsIgnoresNulls) {
   EXPECT_FALSE(mixed_neq.MayMatchBlock(mixed_entry, 0));
 }
 
+TEST(ParachuteTest, PrchV2SeparatesNullFkFromUnknownAndRejectsV1) {
+  ParachuteFkGroup g;
+  g.child_fk_col = 0;
+  g.parent_pk_col = 0;
+  g.parent_first_pid = 21;
+  g.parent_layout_generation = 1;
+  g.attrs = {{.parent_attr_col = 1, .is_unsigned = false}};
+  const ParachuteAttrValue v10{.value = 10, .is_null = false};
+  ASSERT_TRUE(g.AddParentRow(1, {&v10, 1}));
+
+  ParachuteCollector col(4);
+  ASSERT_TRUE(col.AddFkGroup(std::move(g)));
+  col.BeginBlock(2);
+  col.ObserveBlockColumn(0, std::vector<int64_t>{1, 0},
+                         std::vector<uint8_t>{0, 1}, 2);
+  col.EndBlock();
+  col.BeginBlock(2);
+  col.ObserveBlockColumn(0, std::vector<int64_t>{0, 0},
+                         std::vector<uint8_t>{1, 1}, 2);
+  col.EndBlock();
+  const auto payload = col.Finish();
+  ASSERT_TRUE(payload.has_value());
+  ASSIGN_OR_ASSERT_FAIL(ParachuteIndex, idx,
+                        DecodeParachuteIndex(*payload, 2, 4));
+  const ParachuteEntry& entry = idx.entries[0];
+  std::vector<uint8_t> v1_payload = *payload;
+  v1_payload[4] = 1U;
+  v1_payload[5] = 0U;
+  v1_payload[6] = 0U;
+  v1_payload[7] = 0U;
+
+  const ParachutePredicate eq99{
+      .kind = ParachutePredKind::kCompare,
+      .op = BinaryOperation::kEquals,
+      .value = 99,
+      .is_unsigned = false,
+  };
+  const ParachutePredicate eq10{
+      .kind = ParachutePredKind::kCompare,
+      .op = BinaryOperation::kEquals,
+      .value = 10,
+      .is_unsigned = false,
+  };
+  const auto f_eq99 = ParachuteCompiledFilter::Compile(entry, {&eq99, 1});
+  const auto f_eq10 = ParachuteCompiledFilter::Compile(entry, {&eq10, 1});
+  std::vector<uint32_t> keep;
+  const std::pair<const ParachuteEntry*, const ParachuteCompiledFilter*>
+      row_filter{&entry, &f_eq99};
+  const bool row_ok = FilterParachuteBlockRows({&row_filter, 1}, 0, 2, &keep);
+
+  EXPECT_EQ(DecodeParachuteIndex(v1_payload, 2, 4).GetStatus().GetCode(),
+            StatusCode::kCorrupt);
+  EXPECT_NE(entry.global_flags & kParachuteHasNullFk, 0U);
+  EXPECT_EQ(entry.global_flags & kParachuteHasUnknown, 0U);
+  EXPECT_NE(entry.block_flags[0] & kParachuteHasNullFk, 0U);
+  EXPECT_EQ(entry.block_flags[0] & kParachuteHasUnknown, 0U);
+  EXPECT_NE(entry.block_flags[0] & kParachuteBloomValid, 0U);
+  EXPECT_NE(entry.block_flags[1] & kParachuteHasNullFk, 0U);
+  EXPECT_EQ(entry.block_flags[1] & kParachuteHasNonNull, 0U);
+  EXPECT_FALSE(f_eq99.MayMatchBlock(entry, 0));
+  EXPECT_TRUE(f_eq10.MayMatchBlock(entry, 0));
+  EXPECT_FALSE(f_eq10.MayMatchBlock(entry, 1));
+  EXPECT_EQ(entry.row_codes[1], kParachuteCodeUnknown);
+  EXPECT_TRUE(row_ok);
+  EXPECT_EQ(keep, (std::vector<uint32_t>{1}));
+}
+
 }  // namespace
 }  // namespace tinylamb
