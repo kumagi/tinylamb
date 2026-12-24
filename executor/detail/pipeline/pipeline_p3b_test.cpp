@@ -4334,7 +4334,6 @@ TEST(PipelineP3bTest, ParachuteRejectsIncompleteUnionAllParentOrigin) {
   }
   std::ostringstream exp;
   exec->Dump(exp, 0);
-  EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
 
   std::ranges::sort(seen_ids);
   EXPECT_EQ(seen_ids, (std::vector<int64_t>{0, 1}));
@@ -4361,6 +4360,7 @@ TEST(PipelineP3bTest, ParachuteRejectsIncompleteUnionAllParentOrigin) {
   }
   std::ostringstream exp_const;
   exec_const->Dump(exp_const, 0);
+  EXPECT_EQ(ro.PreCommit(), Status::kSuccess);
 
   std::ranges::sort(seen_const_ids);
   EXPECT_EQ(seen_const_ids, (std::vector<int64_t>{0, 1, 1}));
