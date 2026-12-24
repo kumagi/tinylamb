@@ -497,7 +497,8 @@ Status CompactTileSelection(TileArena& arena, TileView* tile,
     }
   }
   scratch->Reset();
-  RETURN_IF_FAIL(tile->CompactInto(arena, scratch, /*copy_strings=*/false));
+  RETURN_IF_FAIL(tile->CompactInto(arena, scratch, /*copy_strings=*/false,
+                                   /*preserve_dict=*/true));
   if (tile->ColumnCount() > 0 && n > 0) {
     OocQueryScope::RecordCompaction(n, scratch->EstimateBytes());
   }
@@ -4833,7 +4834,8 @@ Status CloneTileToPinned(const TileView& src, TileView* out,
       std::clamp<size_t>(est, kTileAlignBytes, TileArena::kMaxGrowthSlabBytes);
   TileArena owned(grant, billing, init_slab);
   TileView copy;
-  RETURN_IF_FAIL(src.CompactInto(owned, &copy, /*copy_strings=*/true));
+  RETURN_IF_FAIL(src.CompactInto(owned, &copy, /*copy_strings=*/true,
+                                 /*preserve_dict=*/true));
   const size_t cap = owned.CapacityBytes();
   ASSIGN_OR_RETURN(BufferPin, pin, owned.FreezeToPin());
   if (pin) {

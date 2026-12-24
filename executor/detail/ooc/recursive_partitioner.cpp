@@ -936,8 +936,9 @@ StatusOr<bool> RecursivePartitioner::TryBufferTileInMemory(
         MakePartitionTileArena(options_.grant, EffectiveBudgetBytes());
   }
   TileView owned;
-  const Status cs =
-      tile.CompactInto(*mem_tile_arena_, &owned, /*copy_strings=*/true);
+  const Status cs = tile.CompactInto(*mem_tile_arena_, &owned,
+                                     /*copy_strings=*/true,
+                                     /*preserve_dict=*/true);
   if (!cs.ok()) {
     if (cs.GetCode() == StatusCode::kMemoryLimitExceeded &&
         options_.spill_store != nullptr) {

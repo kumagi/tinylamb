@@ -11751,7 +11751,8 @@ Status FilterOp::ProcessTilePassThrough(PipelineContext* ctx,
                    SelectBatch(ctx, input, passed_through));
   if (!*passed_through && !rows.empty()) {
     RETURN_IF_FAIL(TileView::GatherInto(input, rows, arena, output, {},
-                                        /*copy_strings=*/false));
+                                        /*copy_strings=*/false,
+                                        /*preserve_dict=*/true));
   }
   RecordBatch(input.Size(), *passed_through ? input.Size() : output->Size());
   return Status::kSuccess;
@@ -12043,7 +12044,8 @@ Status ProjectOp::ProcessTile(PipelineContext* ctx, const TileView& input,
       *output = std::move(projected);
       return Status::kSuccess;
     }
-    return projected.CompactInto(arena, output, /*copy_strings=*/false);
+    return projected.CompactInto(arena, output, /*copy_strings=*/false,
+                                 /*preserve_dict=*/true);
   }
   if (!compiled_->outputs.empty() && TileHasLayout(input, input_schema_)) {
     return EvaluateColumns(ctx, input, arena, output);
@@ -12733,7 +12735,8 @@ Status AdjacentDistinctOp::ProcessTile(PipelineContext* /*ctx*/,
   }
   if (last_in_tile.has_value()) {
     RETURN_IF_FAIL(TileView::GatherInto(input, keep, arena, output, {},
-                                        /*copy_strings=*/false));
+                                        /*copy_strings=*/false,
+                                        /*preserve_dict=*/true));
     // Keep only one boundary key even when the payload is very wide.
     const auto width = keys_.empty() ? input.ColumnCount() : keys_.size();
     prev_.values_.clear();

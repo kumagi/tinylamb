@@ -479,7 +479,8 @@ Status OocFreeJoinAtomSink::ConsumeTile(PipelineContext* ctx,
   TileArena tmp_arena(nullptr, TileArenaBilling::kExternallyAccounted);
   if (any_null) {
     RETURN_IF_FAIL(TileView::GatherInto(input, keep_sel_, tmp_arena, &filtered,
-                                        {}, /*copy_strings=*/false));
+                                        {}, /*copy_strings=*/false,
+                                        /*preserve_dict=*/true));
   }
   const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
   if (atom.can_use_trie && !atom.spilled &&

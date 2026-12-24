@@ -3300,8 +3300,9 @@ Status BuildSingleBroadcastTile(const OocCrossJoinContext& cross_ctx,
     }
     if (has_null_sel) {
       TileView compacted;
-      RETURN_IF_FAIL(
-          left_tile.CompactInto(arena, &compacted, /*copy_strings=*/true));
+      RETURN_IF_FAIL(left_tile.CompactInto(arena, &compacted,
+                                           /*copy_strings=*/true,
+                                           /*preserve_dict=*/true));
       left_tile = std::move(compacted);
       phys_rows = left_tile.PhysicalSize();
       has_sel = left_tile.HasSelection();

@@ -8014,5 +8014,145 @@ TEST(PipelineP3aTest, Wave4WideDictScanTileWriterAndUncoveredBasePeek) {
   }
 }
 
+TEST(PipelineP3aTest, DictSurvivesFilterProjectSharedCteAndSpillableStore) {
+  constexpr uint32_t kRows = 64;
+  const Schema in_schema("d_in", {Column("id", ValueType::kInt64),
+                                  Column("tag", ValueType::kVarChar)});
+  const Schema proj_schema("d_proj", {Column("tag", ValueType::kVarChar),
+                                      Column("id", ValueType::kInt64)});
+  const std::array<std::string, 3> dict_strs = {
+      "dict_shared_alpha_payload_0001",
+      "dict_shared_beta_payload_0002",
+      "dict_shared_gamma_payload_0003",
+  };
+
+  TileArena src_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+  auto* ids = src_arena.AllocTypedPadded<int64_t>(kRows, false).Value();
+  auto* dict_slices =
+      src_arena.AllocTypedPadded<StringSlice>(dict_strs.size(), false).Value();
+  for (size_t i = 0; i < dict_strs.size(); ++i) {
+    dict_slices[i] = src_arena.StoreSlice(dict_strs[i]).Value();
+  }
+  auto* codes = src_arena.AllocTypedPadded<uint8_t>(kRows, false).Value();
+  auto* null_bm = src_arena.AllocNullBitmap(kRows, true).Value();
+  uint32_t nulls = 0;
+  std::vector<Row> expected;
+  for (uint32_t r = 0; r < kRows; ++r) {
+    ids[r] = static_cast<int64_t>(r);
+    if (r % 7 == 0) {
+      null_bm[r >> 6U] |= (uint64_t{1} << (r & 63U));
+      codes[r] = 0;
+      ++nulls;
+    } else {
+      codes[r] = static_cast<uint8_t>(r % dict_strs.size());
+    }
+    if (r % 2 == 0) {
+      Value tag = (r % 7 == 0) ? Value() : Value(std::string(dict_strs[r % 3]));
+      expected.emplace_back(std::vector<Value>{std::move(tag), Value(ids[r])});
+    }
+  }
+  TileColumnView id_col;
+  id_col.logical_type = ValueType::kInt64;
+  id_col.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+  id_col.encoding = TileEncoding::kFlat;
+  id_col.data = ids;
+  id_col.phys_rows = kRows;
+  TileColumnView tag_col;
+  tag_col.logical_type = ValueType::kVarChar;
+  tag_col.phys_type = PhysType{.kind = PhysTypeKind::kSlice16};
+  tag_col.encoding = TileEncoding::kDict;
+  tag_col.data = codes;
+  tag_col.null_bm = null_bm;
+  tag_col.phys_rows = kRows;
+  tag_col.null_count = nulls;
+  tag_col.repr = ReprFacts{
+      .alignment = static_cast<uint32_t>(kTileAlignBytes),
+      .tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes),
+      .slice_zero_padded = true,
+  };
+  tag_col.meta.dict = TileDictMeta{
+      .values = dict_slices,
+      .dict_size = static_cast<uint32_t>(dict_strs.size()),
+      .code_bytes = 1,
+      .ordered = true,
+      .dict_id = NextTileDictId(),
+      .gen = 1,
+  };
+  TileView input;
+  input.SetColumns(kRows, {id_col, tag_col});
+
+  // Filter (id % 2 == 0) -> Project (tag, id).
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kModulo,
+                          ConstantValueExp(Value(int64_t{2}))),
+      BinaryOperation::kEquals, ConstantValueExp(Value(int64_t{0})));
+  FilterOp filter(pred, in_schema);
+  ProjectOp project({NamedExpression("tag", ColumnName("tag")),
+                     NamedExpression("id", ColumnName("id"))},
+                    in_schema);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  ASSERT_SUCCESS(filter.Open(&ctx));
+  ASSERT_SUCCESS(project.Open(&ctx));
+
+  TileArena filter_arena = MakePipelineWireArena();
+  TileView filtered;
+  bool exhausted = false;
+  bool passed_through = false;
+  ASSERT_SUCCESS(filter.ProcessTilePassThrough(
+      &ctx, input, filter_arena, &filtered, &exhausted, &passed_through));
+  ASSERT_FALSE(passed_through);
+  EXPECT_EQ(filtered.Col(1).encoding, TileEncoding::kDict);
+
+  TileArena proj_arena = MakePipelineWireArena();
+  TileView projected;
+  ASSERT_SUCCESS(
+      project.ProcessTile(&ctx, filtered, proj_arena, &projected, &exhausted));
+  EXPECT_EQ(projected.Col(0).encoding, TileEncoding::kDict);
+
+  // SharedCte (in-memory CloneTileToPinned with preserve_dict=true).
+  {
+    auto state = std::make_shared<OocSharedCteState>(proj_schema);
+    OocSharedCteSink sink(state);
+    ASSERT_SUCCESS(sink.Init(&ctx, 1));
+    ASSERT_SUCCESS(sink.ConsumeTile(&ctx, 0, projected));
+    ASSERT_SUCCESS(sink.Combine(&ctx));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                          sink.Finalize(&ctx));
+    OocSharedCteSource reader(state);
+    ASSERT_SUCCESS(reader.Open(&ctx));
+    TileArena out_arena = MakePipelineWireArena();
+    TileView out;
+    ASSIGN_OR_ASSERT_FAIL(bool, got_more,
+                          reader.NextTile(&ctx, out_arena, &out, 128));
+    ASSERT_TRUE(got_more);
+    EXPECT_EQ(out.Col(0).encoding, TileEncoding::kDict);
+    EXPECT_NE(out.Col(0).meta.dict.dict_id, 0U);
+    std::vector<Row> got;
+    for (uint32_t r = 0; r < out.Size(); ++r) got.push_back(out.RowAt(r));
+    EXPECT_EQ(got, expected);
+    reader.MarkDone();
+  }
+
+  // SpillableStore (force_spill=true -> DI-06 WriteTile/DecodeTile kDict).
+  {
+    SpillStore spill_store;
+    SpillableStore store(SpillableStore::Options{
+        .spill_store = &spill_store,
+        .force_spill = true,
+    });
+    ASSERT_SUCCESS(store.AppendTile(projected));
+    ASSERT_SUCCESS(store.Seal());
+    TileArena out_arena = MakePipelineWireArena();
+    TileView out;
+    ASSIGN_OR_ASSERT_FAIL(bool, got_more, store.NextTile(out_arena, &out));
+    ASSERT_TRUE(got_more);
+    EXPECT_EQ(out.Col(0).encoding, TileEncoding::kDict);
+    EXPECT_NE(out.Col(0).meta.dict.dict_id, 0U);
+    std::vector<Row> got;
+    for (uint32_t r = 0; r < out.Size(); ++r) got.push_back(out.RowAt(r));
+    EXPECT_EQ(got, expected);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb
