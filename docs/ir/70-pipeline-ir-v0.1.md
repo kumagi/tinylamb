@@ -657,6 +657,10 @@ TPC-DS SF0.1（98 問）：すべて IR 56、一部 27、なし 15（§8.15 の�
 - 4 があるので、IR は例外を出しうる条件を走査まで押し下げてもよい（今はしていない。try 区間の命令の生成コード化と合わせて次の候補）。
 - 試験：`ir_sql_diff_test` の `RaisingWhereFollowsTheRules` が、3 の文は今の経路でも IR でも失敗すること、4 の文は失敗するか、`CASE` でくるんだ形と同じ行を返すことを確かめる。`ir_compare.py` は片方だけが失敗した問いを `ERROR-vs-ROWS` として分けて出す（4 なら許される。手で確かめる）。
 - コード：`executor/detail/scan_filter.hpp` の `EvaluateConjunctsTolerant` の注釈を 1〜5 に書き直した。
+- 非内部結合（`LEFT` / `RIGHT` / `FULL` / `SEMI` / `ANTI` / `MARK` / `SINGLE`）の `ON` 句の正規契約（Phase 6 `JOIN-05`）:
+  1. `INNER JOIN ON` と `WHERE` は上の規則 1〜5 に従う。`LookupJoin` も `kInner` では `EvaluateConjunctsTolerant` を使用する。
+  2. 非内部結合の `ON` 句に例外を出しうる結合子（`!ExpressionCannotThrowForPlanner`）が 1 つでも含まれる場合、実装は (a) 複数結合子の残差を伴う物理結合（`OocBandJoinSource` / `OocIEJoinSource`）では実行を拒否して安全側へフォールバックし、(b) 計画器（`is_redundant_equi_not_null`）は例外を抑制しうる `FALSE` 短絡ガード（`IS NOT NULL` など）を削除してはならない。
+  3. 複数結合子を持つ非内部結合の `ON` 句で、等号・不等号キーによる枝刈りを伴う演算子は、契約違反となる再配置・ガード削除を行わずに単一の規則に揃える。
 
 ### 8.18 カバレッジの続き（2026-12-13 未明）
 

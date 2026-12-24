@@ -5217,5 +5217,65 @@ TEST_F(ImplementationRulesTest,
   }
 }
 
+TEST_F(ImplementationRulesTest,
+       NonInnerResidualKeepsIsNotNullGuardWhenSiblingMayThrow) {
+  const Schema lsc("l", {Column("k", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("k", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  const Plan lp = std::make_shared<ValuesPlan>(lsc, std::vector<Row>{});
+  const Plan rp = std::make_shared<ValuesPlan>(rsc, std::vector<Row>{});
+  Memo memo;
+  memo.RegisterBaseRelation("l");
+  memo.RegisterBaseRelation("r");
+  ASSIGN_OR_ASSERT_FAIL(GroupId, lg, memo.TryEnsureGroup({"l"}));
+  ASSIGN_OR_ASSERT_FAIL(GroupId, rg, memo.TryEnsureGroup({"r"}));
+  const Expression equi = BinaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "k")), BinaryOperation::kEquals,
+      ColumnValueExp(ColumnName("r", "k")));
+  const Expression not_null = UnaryExpressionExp(
+      ColumnValueExp(ColumnName("l", "k")), UnaryOperation::kIsNotNull);
+  const Expression may_throw = BinaryExpressionExp(
+      BinaryExpressionExp(ConstantValueExp(Value(int64_t{1})),
+                          BinaryOperation::kDivide,
+                          ColumnValueExp(ColumnName("r", "v"))),
+      BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{0})));
+  const LogicalExpression loj_throwing{
+      .operation = LogicalOperator::kOuterJoin,
+      .children = {lg, rg},
+      .predicate = BinaryExpressionExp(
+          BinaryExpressionExp(equi, BinaryOperation::kAnd, not_null),
+          BinaryOperation::kAnd, may_throw),
+      .join_type = 0};
+  const LogicalExpression loj_safe{
+      .operation = LogicalOperator::kOuterJoin,
+      .children = {lg, rg},
+      .predicate = BinaryExpressionExp(equi, BinaryOperation::kAnd, not_null),
+      .join_type = 0};
+  ASSIGN_OR_ASSERT_FAIL(GroupId, root, memo.TryEnsureGroup({"l", "r"}));
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = lp, .estimated_rows = 4.0},
+      BestPlan{.plan = rp, .estimated_rows = 4.0}};
+  const ImplementationRule& hj = FindRule("hash_join");
+
+  const auto throwing_alts =
+      hj.Apply(memo, root, loj_throwing, children, PhysicalProperties{},
+               RuleContext::Empty());
+  ASSERT_FALSE(throwing_alts.empty());
+  const auto throwing_prod =
+      std::dynamic_pointer_cast<ProductPlan>(throwing_alts[0].plan);
+  ASSERT_NE(throwing_prod, nullptr);
+  ASSERT_NE(throwing_prod->ResidualNote(), nullptr);
+  EXPECT_NE(throwing_prod->ResidualNote()->ToString().find("IS NOT NULL"),
+            std::string::npos);
+
+  const auto safe_alts = hj.Apply(memo, root, loj_safe, children,
+                                  PhysicalProperties{}, RuleContext::Empty());
+  ASSERT_FALSE(safe_alts.empty());
+  const auto safe_prod =
+      std::dynamic_pointer_cast<ProductPlan>(safe_alts[0].plan);
+  ASSERT_NE(safe_prod, nullptr);
+  EXPECT_EQ(safe_prod->ResidualNote(), nullptr);
+}
+
 }  // namespace
 }  // namespace tinylamb

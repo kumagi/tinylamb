@@ -6084,8 +6084,12 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     return false;
   };
   if (kind == JK::kInner || kind == JK::kLeftOuter || kind == JK::kRightOuter) {
+    const bool non_inner_may_throw =
+        kind != JK::kInner && rg::any_of(eq.residuals, [](const Expr& conj) {
+          return conj && !ExpressionCannotThrowForPlanner(conj);
+        });
     for (const Expr& conj : eq.residuals) {
-      if (is_redundant_equi_not_null(conj)) {
+      if (!non_inner_may_throw && is_redundant_equi_not_null(conj)) {
         continue;
       }
       const auto touched = conj->TouchedColumns();
