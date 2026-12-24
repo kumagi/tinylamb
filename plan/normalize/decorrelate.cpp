@@ -1975,6 +1975,16 @@ bool TryDecorrelateProjectionOverSelection(NodePtr& node, JoinKind kind,
       !AllSafeForPushdown(ctx_memo, local_conjs)) {
     return false;
   }
+  Exprs target_exprs;
+  target_exprs.reserve(inner->expr.target_list.size());
+  for (const NamedExpression& ne : inner->expr.target_list) {
+    if (ne.expression) {
+      target_exprs.push_back(ne.expression);
+    }
+  }
+  if (!AllSafeForPushdown(ctx_memo, target_exprs)) {
+    return false;
+  }
   StrSet projected_cols;
   for (const NamedExpression& ne : inner->expr.target_list) {
     if (ne.expression && ne.expression->Type() == TT::kColumnValue) {

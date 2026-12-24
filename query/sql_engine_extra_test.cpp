@@ -9870,4 +9870,30 @@ TEST_F(SqlEngineExtraTest, UnionAllUnifiesIntegerBits) {
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 
+TEST_F(SqlEngineExtraTest,
+       DecorrelateProjectionOverSelectionDoesNotHoistThrowingTarget) {
+  TransactionContext rw = database_->BeginContext();
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r2_t (k INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE r2_u (k INT64, x INT64);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r2_t VALUES (1);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO r2_u VALUES (1, 1), (2, 0);");
+  ASSERT_EQ(rw.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginContext();
+  const auto scalar_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT k, (SELECT 10 / u.x FROM r2_u u WHERE u.k = t.k) "
+             "FROM r2_t t;");
+  const auto exists_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT k FROM r2_t t WHERE EXISTS "
+             "(SELECT 10 / u.x FROM r2_u u WHERE u.k = t.k);");
+
+  ASSERT_EQ(scalar_rows.size(), 1U);
+  EXPECT_EQ(scalar_rows[0][0], Value(int64_t{1}));
+  EXPECT_DOUBLE_EQ(scalar_rows[0][1].AsDouble(), 10.0);
+  EXPECT_EQ(exists_rows, (std::vector<Row>{Row({Value(int64_t{1})})}));
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
 }  // namespace tinylamb
