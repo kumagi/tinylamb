@@ -20432,4 +20432,85 @@ TEST(JitTest, DI07DI09NarrowI8SimdDictCodeFilterParityAndIr) {
                    .has_value());
 }
 
+TEST(JitTest, R6DI06DuplicateHotFilterConstProjAndGroupAggExecDedup) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync("TINYLAMB_JIT_SYNC", "1");
+  DrainBackgroundTasksForTest();
+  using Mode = jit_detail::JitCacheRegistry::Mode;
+  (void)jit_detail::JitCacheRegistry::Global().Reclaim(SIZE_MAX,
+                                                       Mode::kReleaseCode);
+  using enum LambScalar::Kind;
+  using enum LambScalar::MaskOp;
+
+  const LambScalar plain_flt(
+      {{kInput, 0, 0, {}, ValueType::kInt64},
+       {kImm, 0, 0, {}, ValueType::kInt64},
+       {kBinary, 0, 1, BinaryOperation::kGreaterThan, ValueType::kInt64}},
+      {}, {}, {}, {10});
+  const LambScalar masked_flt(
+      {{kInput, 0, 0, {}, ValueType::kInt64},
+       {kImm, 0, 0, {}, ValueType::kInt64},
+       {kBinary, 0, 1, BinaryOperation::kGreaterThan, ValueType::kInt64},
+       {kMask, 2, 0, {}, ValueType::kInt64},
+       {kInput, 1, 0, {}, ValueType::kInt64},
+       {kUnary, 4, 0, {}, ValueType::kInt64},
+       {kBinary, 2, 5, BinaryOperation::kAnd, ValueType::kInt64}},
+      {}, {0, 0, 0, 0, 4, 4, 0}, {}, {10});
+  LambScalar masked_flt_fixed = masked_flt;
+  masked_flt_fixed.code[3].op = static_cast<BinaryOperation>(kAndRight);
+  masked_flt_fixed.code[5].unary = UnaryOperation::kIsNotNull;
+  ASSERT_TRUE(plain_flt.Valid());
+  ASSERT_TRUE(masked_flt_fixed.Valid());
+
+  const std::span<const LambScalar* const> kNoProgs;
+  auto k_plain = JitInt64Kernels::CompileStage(kNoProgs, &plain_flt);
+  ASSERT_TRUE(k_plain);
+  ASSERT_TRUE(WarmStage(k_plain, /*variant=*/0));
+  const uint64_t compiles_after_plain = jit_detail::TotalJitCompilesForTest();
+  auto k_masked = JitInt64Kernels::CompileStage(kNoProgs, &masked_flt_fixed);
+  ASSERT_TRUE(k_masked);
+  ASSERT_TRUE(WarmStage(k_masked, /*variant=*/0));
+  const uint64_t compiles_after_masked = jit_detail::TotalJitCompilesForTest();
+
+  LambScalar const_p0({{kImm, 0, 0, {}, ValueType::kInt64}}, {}, {}, {}, {1});
+  const_p0.num_inputs = 2;
+  LambScalar const_p1({{kImm, 0, 0, {}, ValueType::kInt64}}, {}, {}, {}, {1});
+  const_p1.num_inputs = 5;
+  ASSERT_TRUE(const_p0.Valid());
+  ASSERT_TRUE(const_p1.Valid());
+  const std::array<const LambScalar*, 1> p0_list{&const_p0};
+  const std::array<const LambScalar*, 1> p1_list{&const_p1};
+  auto k_p0 = JitInt64Kernels::CompileStage(p0_list, nullptr);
+  ASSERT_TRUE(k_p0);
+  ASSERT_TRUE(WarmStage(k_p0, /*variant=*/0));
+  const uint64_t compiles_after_p0 = jit_detail::TotalJitCompilesForTest();
+  auto k_p1 = JitInt64Kernels::CompileStage(p1_list, nullptr);
+  ASSERT_TRUE(k_p1);
+  ASSERT_TRUE(WarmStage(k_p1, /*variant=*/0));
+  const uint64_t compiles_after_p1 = jit_detail::TotalJitCompilesForTest();
+
+  const std::array<JitGroupAggSpec, 1> ga_phys{
+      JitGroupAggSpec{.kind = JitStageAggKind::kSumInt64,
+                      .nullable = false,
+                      .logical = false,
+                      .needs_count = true}};
+  const std::array<JitGroupAggSpec, 1> ga_log{
+      JitGroupAggSpec{.kind = JitStageAggKind::kSumInt64,
+                      .nullable = false,
+                      .logical = true,
+                      .needs_count = true}};
+  auto k_ga0 = JitInt64Kernels::CompileGroupedAggStage(ga_phys);
+  ASSERT_TRUE(k_ga0);
+  ASSERT_TRUE(WarmGroupAgg(k_ga0));
+  const uint64_t compiles_after_ga0 = jit_detail::TotalJitCompilesForTest();
+  auto k_ga1 = JitInt64Kernels::CompileGroupedAggStage(ga_log);
+  ASSERT_TRUE(k_ga1);
+  ASSERT_TRUE(WarmGroupAgg(k_ga1));
+  const uint64_t compiles_after_ga1 = jit_detail::TotalJitCompilesForTest();
+
+  EXPECT_EQ(compiles_after_masked, compiles_after_plain);
+  EXPECT_EQ(compiles_after_p1, compiles_after_p0);
+  EXPECT_EQ(compiles_after_ga1, compiles_after_ga0);
+}
+
 }  // namespace tinylamb
