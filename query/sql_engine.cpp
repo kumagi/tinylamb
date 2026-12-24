@@ -6237,6 +6237,40 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
     }
   }
 
+  vector<uint8_t> unified_int_bits(schema_width, 64);
+  for (size_t c = 0; c < schema_width; ++c) {
+    if (unified_types[c] != VT::kInt64) {
+      continue;
+    }
+    bool saw_int = false;
+    bool first_unsigned = false;
+    bool mixed_sign = false;
+    uint8_t max_bits = 8;
+    for (size_t i = 0; i < branch_types.size(); ++i) {
+      const bool has_align =
+          i < branch_alignments.size() && !branch_alignments[i].empty();
+      const size_t src = has_align ? branch_alignments[i][c] : c;
+      if (src >= branch_types[i].size() || branch_types[i][src] != VT::kInt64 ||
+          i >= branch_columns.size() || src >= branch_columns[i].size()) {
+        continue;
+      }
+      const Column& bcol = branch_columns[i][src];
+      if (!saw_int) {
+        saw_int = true;
+        first_unsigned = bcol.IsUnsigned();
+        max_bits = bcol.IntegerBits();
+      } else {
+        if (bcol.IsUnsigned() != first_unsigned) {
+          mixed_sign = true;
+        }
+        max_bits = std::max(max_bits, bcol.IntegerBits());
+      }
+    }
+    if (saw_int) {
+      unified_int_bits[c] = mixed_sign ? uint8_t{64} : max_bits;
+    }
+  }
+
   vector<Plan> branch_plans;
   branch_plans.reserve(direct_branch_plans.size());
   for (size_t i = 0; i < direct_branch_plans.size(); ++i) {
@@ -6259,6 +6293,13 @@ StatusOr<Executor> SqlEngine::ExecuteSetOperation(const SelStmt& select,
       col.Name() = CN("", name);
       col.SetType(branch_types[i][c]);
       cols.push_back(std::move(col));
+    }
+    for (size_t c = 0; c < schema_width; ++c) {
+      const size_t src = aligned ? branch_alignments[i][c] : c;
+      if (src < cols.size() && cols[src].Type() == VT::kInt64 &&
+          unified_types[c] == VT::kInt64) {
+        cols[src].SetIntegerBits(unified_int_bits[c]);
+      }
     }
     LambOp alias;
     alias.op = HighOp::kAlias;

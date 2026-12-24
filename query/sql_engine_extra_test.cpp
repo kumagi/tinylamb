@@ -9732,15 +9732,17 @@ TEST_F(SqlEngineExtraTest, S8QuantifiedAggSubqueryAndArrayLimit) {
              "ORDER BY total DESC, d.id;");
   const auto agg_ord_mx = RunSql(
       engine_.get(), &ro,
-      "SELECT d.id, (SELECT MAX(u.x) FROM s8_u u WHERE u.d = d.id) AS mx "
+      "SELECT d.id, COUNT(*) AS cnt, "
+      "(SELECT MAX(u.x) FROM s8_u u WHERE u.d = d.id) AS mx "
       "FROM s8_d d WHERE d.id <= 3 GROUP BY d.id ORDER BY mx DESC, d.id;");
   const auto agg_empty_global =
       RunSql(engine_.get(), &ro,
              "SELECT COUNT(*), (SELECT MAX(u.x) FROM s8_u u) FROM s8_empty;");
-  const auto agg_alias_outer = RunSql(
-      engine_.get(), &ro,
-      "SELECT a.id, (SELECT MAX(u.x) FROM s8_u u WHERE u.d = a.id) AS mx "
-      "FROM s8_d a WHERE a.id <= 2 GROUP BY a.id ORDER BY a.id;");
+  const auto agg_alias_outer =
+      RunSql(engine_.get(), &ro,
+             "SELECT a.id, COUNT(*) AS cnt, "
+             "(SELECT MAX(u.x) FROM s8_u u WHERE u.d = a.id) AS mx "
+             "FROM s8_d a WHERE a.id <= 2 GROUP BY a.id ORDER BY a.id;");
   // Ungrouped column and subquery-inside-aggregate must still reject/fall back.
   EXPECT_FALSE(engine_
                    ->Prepare(ro,
@@ -9805,14 +9807,18 @@ TEST_F(SqlEngineExtraTest, S8QuantifiedAggSubqueryAndArrayLimit) {
                               Row({Value(int64_t{3}), Value(int64_t{2})}),
                               Row({Value(int64_t{4}), Value(int64_t{1})})}));
   EXPECT_EQ(agg_ord_mx,
-            (std::vector<Row>{Row({Value(int64_t{2}), Value(int64_t{25})}),
-                              Row({Value(int64_t{1}), Value(int64_t{15})}),
-                              Row({Value(int64_t{3}), Value(int64_t{1})})}));
+            (std::vector<Row>{
+                Row({Value(int64_t{2}), Value(int64_t{1}), Value(int64_t{25})}),
+                Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{15})}),
+                Row({Value(int64_t{3}), Value(int64_t{1}), Value(int64_t{1})}),
+            }));
   EXPECT_EQ(agg_empty_global,
             (std::vector<Row>{Row({Value(int64_t{0}), Value(int64_t{25})})}));
   EXPECT_EQ(agg_alias_outer,
-            (std::vector<Row>{Row({Value(int64_t{1}), Value(int64_t{15})}),
-                              Row({Value(int64_t{2}), Value(int64_t{25})})}));
+            (std::vector<Row>{
+                Row({Value(int64_t{1}), Value(int64_t{1}), Value(int64_t{15})}),
+                Row({Value(int64_t{2}), Value(int64_t{1}), Value(int64_t{25})}),
+            }));
   ASSERT_EQ(arr_lim.size(), 4U);
   EXPECT_EQ(arr_lim[0][1].ArrayElements(),
             (std::vector<Value>{Value(int64_t{15})}));
@@ -9831,6 +9837,36 @@ TEST_F(SqlEngineExtraTest, S8QuantifiedAggSubqueryAndArrayLimit) {
             (std::vector<Value>{Value(double{2.0})}));
   ASSERT_EQ(arr_nulls_last[1][1].ArrayElements().size(), 1U);
   EXPECT_TRUE(arr_nulls_last[1][1].ArrayElements()[0].IsNull());
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest, UnionAllUnifiesIntegerBits) {
+  TransactionContext rw = database_->BeginContext();
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE ub_i32 (x INT32);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE ub_i64 (x INT64);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO ub_i32 VALUES (1), (2);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO ub_i64 VALUES (3);");
+  ASSERT_EQ(rw.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, mixed_res,
+      engine_->Execute(ro,
+                       "SELECT x FROM ub_i32 UNION ALL SELECT x FROM ub_i64;"));
+  ASSERT_EQ(mixed_res.Columns().size(), 1U);
+  EXPECT_EQ(mixed_res.Columns()[0].IntegerBits(), 64);
+  const auto mixed_rows =
+      RunSql(engine_.get(), &ro,
+             "SELECT x FROM ub_i32 UNION ALL SELECT x FROM ub_i64 ORDER BY x;");
+  EXPECT_EQ(mixed_rows, (std::vector<Row>{Row({Value(int64_t{1})}),
+                                          Row({Value(int64_t{2})}),
+                                          Row({Value(int64_t{3})})}));
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryResult, same_res,
+      engine_->Execute(ro,
+                       "SELECT x FROM ub_i32 UNION ALL SELECT x FROM ub_i32;"));
+  ASSERT_EQ(same_res.Columns().size(), 1U);
+  EXPECT_EQ(same_res.Columns()[0].IntegerBits(), 32);
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
 }
 

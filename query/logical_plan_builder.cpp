@@ -3017,9 +3017,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     for (size_t i = 0; i < group_aliases.size(); ++i) {
       const auto uit = internal_to_user.find(AsciiToLower(group_aliases[i]));
       post_agg_sources.push_back(GwSourceSchema{
-          .internal_alias = group_aliases[i],
           .user_alias =
               uit != internal_to_user.end() ? uit->second : group_aliases[i],
+          .internal_alias = group_aliases[i],
           .schema = Schema(group_aliases[i], std::move(grouped_cols[i])),
       });
     }
