@@ -729,9 +729,7 @@ size_t QueryMemoryCoordinator::MaxGrantFromEnv() const noexcept {
                    : kDefaultMaxGrantBytes;
   const size_t req =
       platform::ReadEnvUnsignedSize("TINYLAMB_QUERY_MEMORY_BYTES", default_max);
-  return (req > 0 && budget_ != nullptr && !budget_->Unlimited())
-             ? std::min(req, proc_max)
-             : req;
+  return (req > 0 && bounded_pool) ? std::min(req, proc_max) : req;
 }
 
 uint64_t QueryMemoryCoordinator::WaitTimeoutMsFromEnv() noexcept {
