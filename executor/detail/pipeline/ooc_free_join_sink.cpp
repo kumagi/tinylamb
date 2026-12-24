@@ -379,14 +379,18 @@ OocFreeJoinAtomSink::OocFreeJoinAtomSink(
     std::shared_ptr<OocFreeJoinState> state, size_t atom_idx, std::string label)
     : state_(std::move(state)), atom_idx_(atom_idx), label_(std::move(label)) {}
 
-Status OocFreeJoinAtomSink::Init(PipelineContext* ctx,
-                                 size_t /*worker_count*/) {
+Status OocFreeJoinAtomSink::Init(PipelineContext* ctx, size_t worker_count) {
   if (ctx == nullptr || !state_ || atom_idx_ >= state_->atoms.size()) {
     return Status::kInvalidArgument;
   }
   RETURN_IF_FAIL(ctx->CheckCancelled());
   std::lock_guard<std::mutex> lk(state_->mu);
   if (initialized_) return Status::kSuccess;
+  const size_t wc = std::max<size_t>(1, worker_count);
+  RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
+    worker_keep_sel_.assign(wc, {});
+    return Status::kSuccess;
+  }));
   auto& atom = *state_->atoms[atom_idx_];
   const auto& aspec = state_->spec.atoms[atom_idx_];
   atom.cache.emplace(&ctx->grant);
@@ -419,15 +423,13 @@ Status OocFreeJoinAtomSink::Init(PipelineContext* ctx,
   return Status::kSuccess;
 }
 
-Status OocFreeJoinAtomSink::ConsumeTile(PipelineContext* ctx,
-                                        size_t /*worker_id*/,
+Status OocFreeJoinAtomSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
                                         const TileView& input) {
   if (ctx == nullptr || !state_ || !initialized_) {
     return Status::kInvalidArgument;
   }
   RETURN_IF_FAIL(ctx->CheckCancelled());
   if (input.Empty()) return Status::kSuccess;
-  auto& atom = *state_->atoms[atom_idx_];
   const auto& aspec = state_->spec.atoms[atom_idx_];
   if (input.ColumnCount() != aspec.schema.ColumnCount()) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -437,9 +439,13 @@ Status OocFreeJoinAtomSink::ConsumeTile(PipelineContext* ctx,
   bool any_null = false;
   const bool has_sel = input.HasSelection();
   const std::span<const uint32_t> in_sel = input.Selection();
+  std::vector<uint32_t> local_keep_sel;
+  std::vector<uint32_t>& keep_sel = worker_id < worker_keep_sel_.size()
+                                        ? worker_keep_sel_[worker_id]
+                                        : local_keep_sel;
   RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
-    keep_sel_.clear();
-    keep_sel_.reserve(n);
+    keep_sel.clear();
+    keep_sel.reserve(n);
     for (uint32_t r = 0; r < n; ++r) {
       const uint32_t pr = has_sel ? in_sel[r] : r;
       bool null_key = (pr == kNullRowIndex);
@@ -454,20 +460,22 @@ Status OocFreeJoinAtomSink::ConsumeTile(PipelineContext* ctx,
       if (null_key) {
         any_null = true;
       } else {
-        keep_sel_.push_back(r);
+        keep_sel.push_back(r);
       }
     }
     return Status::kSuccess;
   }));
-  if (keep_sel_.empty()) return Status::kSuccess;
+  if (keep_sel.empty()) return Status::kSuccess;
 
   TileView filtered = input;
   TileArena tmp_arena(nullptr, TileArenaBilling::kExternallyAccounted);
   if (any_null) {
-    RETURN_IF_FAIL(TileView::GatherInto(input, keep_sel_, tmp_arena, &filtered,
+    RETURN_IF_FAIL(TileView::GatherInto(input, keep_sel, tmp_arena, &filtered,
                                         {}, /*copy_strings=*/false,
                                         /*preserve_dict=*/true));
   }
+  std::lock_guard<std::mutex> lk(state_->mu);
+  auto& atom = *state_->atoms[atom_idx_];
   const bool force_spill = ProcessMemoryBudget::Global().AlwaysSpillEnabled();
   const bool spill_req = ctx->grant.SpillRequested();
   if (atom.can_use_trie && !atom.spilled && !spill_req &&
@@ -620,7 +628,6 @@ OocFreeJoinSource::OocFreeJoinSource(std::shared_ptr<OocFreeJoinState> state,
     }
     output_atom_col_.emplace_back(ref.atom, it->second);
   }
-  atom_out_ptrs_.resize(num_atoms);
 }
 
 OocFreeJoinSource::~OocFreeJoinSource() {
@@ -630,7 +637,8 @@ OocFreeJoinSource::~OocFreeJoinSource() {
   }
 }
 
-Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx, bool* ok) {
+Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx,
+                                             size_t worker_count, bool* ok) {
   *ok = false;
   return RunAllocSafe([&]() -> Status {
     const auto& spec = state_->spec;
@@ -860,15 +868,10 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx, bool* ok) {
       }
     }
 
-    frames_.resize(spec.levels.size());
-    for (auto& f : frames_) {
-      f.initialized = false;
-      f.saved_ranges.resize(num_atoms);
-    }
-    cur_ranges_.resize(num_atoms);
+    root_init_ranges_.resize(num_atoms);
     for (size_t a = 0; a < num_atoms; ++a) {
       const auto& atom = *state_->atoms[a];
-      cur_ranges_[a] = ActiveSlice{
+      root_init_ranges_[a] = ActiveSlice{
           .is_contiguous = true,
           .begin = 0,
           .end = static_cast<uint32_t>(atom.ptrs.size()),
@@ -876,13 +879,62 @@ Status OocFreeJoinSource::BuildResidentTries(PipelineContext* ctx, bool* ok) {
           .small_len = 0,
       };
     }
-    leaf_pos_.assign(num_atoms, 0);
+    // Choose the root-level iteration atom once (runtime min-cover) so
+    // parallel workers dynamically claim disjoint root ranges with zero locks.
+    const auto& lvl0 = spec.levels[0];
+    size_t best_atom = lvl0.cover_atom;
+    size_t best_count = SIZE_MAX;
+    auto consider = [&](size_t a) {
+      const auto& sl = root_init_ranges_[a];
+      const size_t est =
+          sl.node_id != ActiveSlice::kNoTable
+              ? state_->atoms[a]->tables[sl.node_id].entries.size()
+              : sl.Count();
+      if (est < best_count) {
+        best_count = est;
+        best_atom = a;
+      }
+    };
+    consider(lvl0.cover_atom);
+    for (size_t p : lvl0.probe_atoms) consider(p);
+    root_iter_atom_ = best_atom;
+    const auto& isl0 = root_init_ranges_[best_atom];
+    if (isl0.node_id != ActiveSlice::kNoTable) {
+      root_use_table_ = true;
+      root_iter_table_ = isl0.node_id;
+      root_end_pos_ = static_cast<uint32_t>(
+          state_->atoms[best_atom]->tables[isl0.node_id].entries.size());
+    } else {
+      root_use_table_ = false;
+      root_iter_table_ = ActiveSlice::kNoTable;
+      root_end_pos_ = isl0.Count();
+    }
+    const size_t wc = std::max<size_t>(1, worker_count);
+    root_chunk_size_ = std::max<uint32_t>(
+        1U, std::min<uint32_t>(
+                16U, root_end_pos_ /
+                         std::max<uint32_t>(
+                             1U, static_cast<uint32_t>(
+                                     std::min<size_t>(wc, 1024U) * 4U))));
+    next_root_pos_.store(0, std::memory_order_release);
+    workers_.assign(wc, {});
+    for (auto& cursor : workers_) {
+      cursor.frames.resize(spec.levels.size());
+      for (auto& f : cursor.frames) {
+        f.initialized = false;
+        f.saved_ranges.resize(num_atoms);
+      }
+      cursor.cur_ranges = root_init_ranges_;
+      cursor.leaf_pos.assign(num_atoms, 0);
+      cursor.atom_out_ptrs.resize(num_atoms);
+    }
     *ok = true;
     return Status::kSuccess;
   });
 }
 
-Status OocFreeJoinSource::OpenFallbackChain(PipelineContext* ctx) {
+Status OocFreeJoinSource::OpenFallbackChain(PipelineContext* ctx,
+                                            size_t worker_count) {
   return RunAllocSafe([&]() -> Status {
     use_fallback_ = true;
     state_->used_fallback.store(true, std::memory_order_release);
@@ -1026,12 +1078,21 @@ Status OocFreeJoinSource::OpenFallbackChain(PipelineContext* ctx) {
     for (const auto& ref : spec.output_map) {
       fallback_output_slots_.push_back(atom_offset[ref.atom] + ref.col);
     }
+    fallback_parallel_ = worker_count > 1 && cur_src->SupportsParallelPull();
     fallback_root_ = std::move(cur_src);
+    if (fallback_parallel_) {
+      return fallback_root_->OpenParallel(ctx, worker_count);
+    }
     return fallback_root_->Open(ctx);
   });
 }
 
 Status OocFreeJoinSource::Open(PipelineContext* ctx) {
+  return OpenParallel(ctx, 1);
+}
+
+Status OocFreeJoinSource::OpenParallel(PipelineContext* ctx,
+                                       size_t worker_count) {
   RETURN_IF_FAIL(PollFjCancel(ctx, 0));
   if (open_failed_) {
     return StatusError(StatusCode::kInvalidArgument,
@@ -1040,6 +1101,7 @@ Status OocFreeJoinSource::Open(PipelineContext* ctx) {
   if (opened_) return Status::kSuccess;
   if (ctx == nullptr || !state_) return Status::kInvalidArgument;
   std::lock_guard<std::mutex> lk(state_->mu);
+  if (opened_) return Status::kSuccess;
   if (state_->released.load(std::memory_order_acquire)) {
     open_failed_ = true;
     return StatusError(StatusCode::kInvalidArgument,
@@ -1068,29 +1130,48 @@ Status OocFreeJoinSource::Open(PipelineContext* ctx) {
       return Status::kSuccess;
     }
   }
+  const size_t wc = std::max<size_t>(1, worker_count);
   if (!state_->force_fallback.load(std::memory_order_acquire) &&
       !ProcessMemoryBudget::Global().AlwaysSpillEnabled()) {
     bool ok = false;
-    const Status bst = BuildResidentTries(ctx, &ok);
+    const Status bst = BuildResidentTries(ctx, wc, &ok);
     if (!bst.ok()) return fail_open(bst);
     if (ok) {
       opened_ = true;
       return Status::kSuccess;
     }
   }
-  const Status fst = OpenFallbackChain(ctx);
+  const Status fst = OpenFallbackChain(ctx, wc);
   if (!fst.ok()) return fail_open(fst);
   opened_ = true;
   return Status::kSuccess;
 }
 
-bool OocFreeJoinSource::AdvanceToNextLeaf(PipelineContext* ctx, Status* err) {
+bool OocFreeJoinSource::AdvanceToNextLeaf(PipelineContext* ctx,
+                                          PullCursor& cursor, Status* err) {
   const auto& levels = state_->spec.levels;
   const size_t num_levels = levels.size();
   size_t t = num_levels - 1;
-  if (!frames_[0].initialized) {
+  if (!cursor.frames[0].initialized) {
     t = 0;
   }
+  auto claim_root_chunk = [&](LevelFrame& f) -> bool {
+    const uint64_t pos =
+        next_root_pos_.fetch_add(root_chunk_size_, std::memory_order_relaxed);
+    if (pos >= static_cast<uint64_t>(root_end_pos_)) {
+      return false;
+    }
+    const uint64_t end =
+        std::min<uint64_t>(pos + root_chunk_size_, root_end_pos_);
+    f.iter_atom = root_iter_atom_;
+    f.use_table = root_use_table_;
+    f.iter_table = root_iter_table_;
+    f.cur_pos = static_cast<uint32_t>(pos);
+    f.end_pos = static_cast<uint32_t>(end);
+    f.saved_ranges = root_init_ranges_;
+    f.initialized = true;
+    return true;
+  };
   uint64_t iter = 0;
   while (true) {
     const Status cst = PollFjCancel(ctx, iter++);
@@ -1098,42 +1179,49 @@ bool OocFreeJoinSource::AdvanceToNextLeaf(PipelineContext* ctx, Status* err) {
       *err = cst;
       return false;
     }
-    LevelFrame& frame = frames_[t];
+    LevelFrame& frame = cursor.frames[t];
     const auto& lvl = levels[t];
     if (!frame.initialized) {
-      // Pick the participant with the fewest active entries (runtime min-cover
-      // for strict AGM worst-case optimality under skew).
-      size_t best_atom = lvl.cover_atom;
-      size_t best_count = SIZE_MAX;
-      auto consider = [&](size_t a) {
-        const auto& sl = cur_ranges_[a];
-        const size_t est =
-            sl.node_id != ActiveSlice::kNoTable
-                ? state_->atoms[a]->tables[sl.node_id].entries.size()
-                : sl.Count();
-        if (est < best_count) {
-          best_count = est;
-          best_atom = a;
+      if (t == 0) {
+        if (!claim_root_chunk(frame)) {
+          cursor.exhausted = true;
+          return false;
         }
-      };
-      consider(lvl.cover_atom);
-      for (size_t p : lvl.probe_atoms) consider(p);
-      frame.iter_atom = best_atom;
-      const auto& isl = cur_ranges_[best_atom];
-      if (isl.node_id != ActiveSlice::kNoTable) {
-        frame.use_table = true;
-        frame.iter_table = isl.node_id;
-        frame.cur_pos = 0;
-        frame.end_pos = static_cast<uint32_t>(
-            state_->atoms[best_atom]->tables[isl.node_id].entries.size());
       } else {
-        frame.use_table = false;
-        frame.iter_table = ActiveSlice::kNoTable;
-        frame.cur_pos = 0;
-        frame.end_pos = isl.Count();
+        // Pick the participant with the fewest active entries (runtime
+        // min-cover for strict AGM worst-case optimality under skew).
+        size_t best_atom = lvl.cover_atom;
+        size_t best_count = SIZE_MAX;
+        auto consider = [&](size_t a) {
+          const auto& sl = cursor.cur_ranges[a];
+          const size_t est =
+              sl.node_id != ActiveSlice::kNoTable
+                  ? state_->atoms[a]->tables[sl.node_id].entries.size()
+                  : sl.Count();
+          if (est < best_count) {
+            best_count = est;
+            best_atom = a;
+          }
+        };
+        consider(lvl.cover_atom);
+        for (size_t p : lvl.probe_atoms) consider(p);
+        frame.iter_atom = best_atom;
+        const auto& isl = cursor.cur_ranges[best_atom];
+        if (isl.node_id != ActiveSlice::kNoTable) {
+          frame.use_table = true;
+          frame.iter_table = isl.node_id;
+          frame.cur_pos = 0;
+          frame.end_pos = static_cast<uint32_t>(
+              state_->atoms[best_atom]->tables[isl.node_id].entries.size());
+        } else {
+          frame.use_table = false;
+          frame.iter_table = ActiveSlice::kNoTable;
+          frame.cur_pos = 0;
+          frame.end_pos = isl.Count();
+        }
+        frame.saved_ranges = cursor.cur_ranges;
+        frame.initialized = true;
       }
-      frame.saved_ranges = cur_ranges_;
-      frame.initialized = true;
     }
 
     bool descended = false;
@@ -1143,10 +1231,10 @@ bool OocFreeJoinSource::AdvanceToNextLeaf(PipelineContext* ctx, Status* err) {
         *err = lcst;
         return false;
       }
-      cur_ranges_ = frame.saved_ranges;
+      cursor.cur_ranges = frame.saved_ranges;
       const uint32_t pos = frame.cur_pos++;
       const size_t ia = frame.iter_atom;
-      auto& iatom = *state_->atoms[ia];
+      const auto& iatom = *state_->atoms[ia];
       const uint32_t igrp_idx = iatom.level_to_group[t];
       const auto& igrp = iatom.groups[igrp_idx];
       const uint8_t* sample_ptr = nullptr;
@@ -1155,7 +1243,7 @@ bool OocFreeJoinSource::AdvanceToNextLeaf(PipelineContext* ctx, Status* err) {
         const auto& entry = iatom.tables[frame.iter_table].entries[pos];
         sample_ptr = entry.key_ptr;
         sample_hash = entry.hash;
-        cur_ranges_[ia] = ActiveSlice{
+        cursor.cur_ranges[ia] = ActiveSlice{
             .is_contiguous = true,
             .begin = entry.begin,
             .end = entry.end,
@@ -1167,7 +1255,7 @@ bool OocFreeJoinSource::AdvanceToNextLeaf(PipelineContext* ctx, Status* err) {
         sample_ptr = iatom.ptrs[row_idx];
         sample_hash = HashGroupKey(iatom.layout, sample_ptr, igrp.key_slots,
                                    igrp.single_i64);
-        cur_ranges_[ia] = ActiveSlice{
+        cursor.cur_ranges[ia] = ActiveSlice{
             .is_contiguous = true,
             .begin = row_idx,
             .end = row_idx + 1,
@@ -1179,7 +1267,7 @@ bool OocFreeJoinSource::AdvanceToNextLeaf(PipelineContext* ctx, Status* err) {
       bool all_matched = true;
       auto probe_one = [&](size_t pa) -> bool {
         if (pa == ia) return true;
-        auto& patom = *state_->atoms[pa];
+        const auto& patom = *state_->atoms[pa];
         const uint32_t pgrp_idx = patom.level_to_group[t];
         const auto& pgrp = patom.groups[pgrp_idx];
         const ActiveSlice& psl = frame.saved_ranges[pa];
@@ -1191,7 +1279,7 @@ bool OocFreeJoinSource::AdvanceToNextLeaf(PipelineContext* ctx, Status* err) {
                 GroupKeyEqual(patom.layout, ptbl.entries[e].key_ptr,
                               pgrp.key_slots, iatom.layout, sample_ptr,
                               igrp.key_slots, igrp.single_i64)) {
-              cur_ranges_[pa] = ActiveSlice{
+              cursor.cur_ranges[pa] = ActiveSlice{
                   .is_contiguous = true,
                   .begin = ptbl.entries[e].begin,
                   .end = ptbl.entries[e].end,
@@ -1220,7 +1308,7 @@ bool OocFreeJoinSource::AdvanceToNextLeaf(PipelineContext* ctx, Status* err) {
           }
         }
         if (matched_slice.small_len == 0) return false;
-        cur_ranges_[pa] = matched_slice;
+        cursor.cur_ranges[pa] = matched_slice;
         return true;
       };
 
@@ -1236,26 +1324,30 @@ bool OocFreeJoinSource::AdvanceToNextLeaf(PipelineContext* ctx, Status* err) {
       }
       if (!all_matched) continue;
       if (t + 1 == num_levels) {
-        leaf_pos_.assign(state_->atoms.size(), 0);
-        have_leaf_ = true;
+        cursor.leaf_pos.assign(state_->atoms.size(), 0);
+        cursor.have_leaf = true;
         return true;
       }
       ++t;
-      frames_[t].initialized = false;
+      cursor.frames[t].initialized = false;
       descended = true;
       break;
     }
     if (descended) continue;
     frame.initialized = false;
     if (t == 0) {
-      exhausted_ = true;
+      if (claim_root_chunk(frame)) {
+        continue;
+      }
+      cursor.exhausted = true;
       return false;
     }
     --t;
   }
 }
 
-Status OocFreeJoinSource::EmitBufferedBatch(TileArena& arena, TileView* out,
+Status OocFreeJoinSource::EmitBufferedBatch(PullCursor& cursor,
+                                            TileArena& arena, TileView* out,
                                             uint32_t count) {
   return RunAllocSafe([&]() -> Status {
     const size_t num_atoms = state_->atoms.size();
@@ -1263,7 +1355,7 @@ Status OocFreeJoinSource::EmitBufferedBatch(TileArena& arena, TileView* out,
     for (size_t a = 0; a < num_atoms; ++a) {
       if (!atom_referenced_[a]) continue;
       RETURN_IF_FAIL(state_->atoms[a]->tuples->GatherRowsToTile(
-          atom_out_ptrs_[a], arena, &gathered[a], atom_proj_slots_[a],
+          cursor.atom_out_ptrs[a], arena, &gathered[a], atom_proj_slots_[a],
           /*copy_strings=*/true));
     }
     std::vector<TileColumnView> out_cols;
@@ -1279,6 +1371,7 @@ Status OocFreeJoinSource::EmitBufferedBatch(TileArena& arena, TileView* out,
 }
 
 StatusOr<bool> OocFreeJoinSource::NextResidentTile(PipelineContext* ctx,
+                                                   PullCursor& cursor,
                                                    TileArena& arena,
                                                    TileView* out,
                                                    size_t max_rows) {
@@ -1286,10 +1379,10 @@ StatusOr<bool> OocFreeJoinSource::NextResidentTile(PipelineContext* ctx,
   const uint32_t cap =
       static_cast<uint32_t>(std::min<size_t>(max_rows, kDefaultVectorSize));
   for (size_t a = 0; a < num_atoms; ++a) {
-    atom_out_ptrs_[a].clear();
+    cursor.atom_out_ptrs[a].clear();
     if (atom_referenced_[a]) {
       RETURN_IF_FAIL(RunAllocSafe([&]() -> Status {
-        atom_out_ptrs_[a].reserve(cap);
+        cursor.atom_out_ptrs[a].reserve(cap);
         return Status::kSuccess;
       }));
     }
@@ -1297,53 +1390,65 @@ StatusOr<bool> OocFreeJoinSource::NextResidentTile(PipelineContext* ctx,
   uint32_t count = 0;
   while (count < cap) {
     RETURN_IF_FAIL(PollFjCancel(ctx, count));
-    if (!have_leaf_) {
-      if (exhausted_) break;
+    if (!cursor.have_leaf) {
+      if (cursor.exhausted) break;
       Status err = Status::kSuccess;
-      if (!AdvanceToNextLeaf(ctx, &err)) {
+      if (!AdvanceToNextLeaf(ctx, cursor, &err)) {
         RETURN_IF_FAIL(err);
         break;
       }
     }
     for (size_t a = 0; a < num_atoms; ++a) {
       if (!atom_referenced_[a]) continue;
-      const uint32_t row_idx = cur_ranges_[a].RowAt(leaf_pos_[a]);
-      atom_out_ptrs_[a].push_back(state_->atoms[a]->ptrs[row_idx]);
+      const uint32_t row_idx = cursor.cur_ranges[a].RowAt(cursor.leaf_pos[a]);
+      cursor.atom_out_ptrs[a].push_back(state_->atoms[a]->ptrs[row_idx]);
     }
     ++count;
     // Advance Cartesian product odometer across atoms.
     size_t idx = num_atoms;
     while (idx > 0) {
       --idx;
-      ++leaf_pos_[idx];
-      if (leaf_pos_[idx] < cur_ranges_[idx].Count()) break;
-      leaf_pos_[idx] = 0;
+      ++cursor.leaf_pos[idx];
+      if (cursor.leaf_pos[idx] < cursor.cur_ranges[idx].Count()) break;
+      cursor.leaf_pos[idx] = 0;
       if (idx == 0) {
-        have_leaf_ = false;
+        cursor.have_leaf = false;
       }
     }
   }
   if (count == 0) {
-    state_->ReleaseAll();
     return false;
   }
-  RETURN_IF_FAIL(EmitBufferedBatch(arena, out, count));
+  RETURN_IF_FAIL(EmitBufferedBatch(cursor, arena, out, count));
   return true;
 }
 
 StatusOr<bool> OocFreeJoinSource::NextTile(PipelineContext* ctx,
                                            TileArena& arena, TileView* out,
                                            size_t max_rows) {
+  return NextTileParallel(ctx, 0, arena, out, max_rows);
+}
+
+StatusOr<bool> OocFreeJoinSource::NextTileParallel(PipelineContext* ctx,
+                                                   size_t worker_id,
+                                                   TileArena& arena,
+                                                   TileView* out,
+                                                   size_t max_rows) {
   if (!opened_) RETURN_IF_FAIL(Open(ctx));
   if (max_rows == 0 || empty_short_circuit_) return false;
   if (use_fallback_) {
     if (!fallback_root_) return false;
     TileView tmp;
-    ASSIGN_OR_RETURN(bool, got,
-                     fallback_root_->NextTile(ctx, arena, &tmp, max_rows));
+    StatusOr<bool> got_or(false);
+    if (fallback_parallel_) {
+      got_or = fallback_root_->NextTileParallel(ctx, worker_id, arena, &tmp,
+                                                max_rows);
+    } else {
+      std::lock_guard<std::mutex> lk(fallback_mu_);
+      got_or = fallback_root_->NextTile(ctx, arena, &tmp, max_rows);
+    }
+    ASSIGN_OR_RETURN(bool, got, std::move(got_or));
     if (!got) {
-      fallback_root_.reset();
-      state_->ReleaseAll();
       return false;
     }
     tmp.ProjectSlotsInPlace(fallback_output_slots_);
@@ -1352,7 +1457,11 @@ StatusOr<bool> OocFreeJoinSource::NextTile(PipelineContext* ctx,
     state_->output_rows.fetch_add(out->Size(), std::memory_order_relaxed);
     return true;
   }
-  return NextResidentTile(ctx, arena, out, max_rows);
+  if (worker_id >= workers_.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "FreeJoin pull worker_id out of range");
+  }
+  return NextResidentTile(ctx, workers_[worker_id], arena, out, max_rows);
 }
 
 void OocFreeJoinSource::RenderTree(std::ostream& out, int indent,

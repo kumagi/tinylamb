@@ -3181,7 +3181,7 @@ class OocFreeJoinAtomSink final : public PipelineSink {
                       std::string label = "FreeJoinBuild");
 
   [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
-    return false;
+    return true;
   }
   [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
     return true;
@@ -3202,7 +3202,7 @@ class OocFreeJoinAtomSink final : public PipelineSink {
   size_t atom_idx_{0};
   std::string label_;
   bool initialized_{false};
-  std::vector<uint32_t> keep_sel_;
+  std::vector<std::vector<uint32_t>> worker_keep_sel_;
 };
 
 class OocFreeJoinSource final : public PipelineSource {
@@ -3211,9 +3211,19 @@ class OocFreeJoinSource final : public PipelineSource {
                     std::string label = "FreeJoin");
   ~OocFreeJoinSource() override;
 
+  [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] bool SupportsParallelRoot() const noexcept override {
+    return true;
+  }
   Status Open(PipelineContext* ctx) override;
+  Status OpenParallel(PipelineContext* ctx, size_t worker_count) override;
   StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
                           size_t max_rows) override;
+  StatusOr<bool> NextTileParallel(
+      PipelineContext* ctx, size_t worker_id, TileArena& arena, TileView* out,
+      size_t max_rows = kDefaultVectorSize) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
   void Explain(std::ostream& out, int indent) const override;
   void DumpExplain(std::ostream& out, int indent) const override;
@@ -3245,12 +3255,24 @@ class OocFreeJoinSource final : public PipelineSource {
     std::vector<ActiveSlice> saved_ranges;
   };
 
-  Status BuildResidentTries(PipelineContext* ctx, bool* ok);
-  Status OpenFallbackChain(PipelineContext* ctx);
-  StatusOr<bool> NextResidentTile(PipelineContext* ctx, TileArena& arena,
-                                  TileView* out, size_t max_rows);
-  bool AdvanceToNextLeaf(PipelineContext* ctx, Status* err);
-  Status EmitBufferedBatch(TileArena& arena, TileView* out, uint32_t count);
+  struct PullCursor {
+    bool have_leaf{false};
+    bool exhausted{false};
+    std::vector<LevelFrame> frames;
+    std::vector<ActiveSlice> cur_ranges;
+    std::vector<uint32_t> leaf_pos;
+    std::vector<std::vector<const uint8_t*>> atom_out_ptrs;
+  };
+
+  Status BuildResidentTries(PipelineContext* ctx, size_t worker_count,
+                            bool* ok);
+  Status OpenFallbackChain(PipelineContext* ctx, size_t worker_count);
+  StatusOr<bool> NextResidentTile(PipelineContext* ctx, PullCursor& cursor,
+                                  TileArena& arena, TileView* out,
+                                  size_t max_rows);
+  bool AdvanceToNextLeaf(PipelineContext* ctx, PullCursor& cursor, Status* err);
+  Status EmitBufferedBatch(PullCursor& cursor, TileArena& arena, TileView* out,
+                           uint32_t count);
   void RenderTree(std::ostream& out, int indent, bool is_dump) const;
 
   std::shared_ptr<OocFreeJoinState> state_;
@@ -3259,15 +3281,19 @@ class OocFreeJoinSource final : public PipelineSource {
   bool open_failed_{false};
   bool empty_short_circuit_{false};
   bool use_fallback_{false};
-  bool have_leaf_{false};
-  bool exhausted_{false};
   std::vector<bool> atom_referenced_;
   std::vector<std::vector<size_t>> atom_proj_slots_;
   std::vector<std::pair<size_t, size_t>> output_atom_col_;
-  std::vector<std::vector<const uint8_t*>> atom_out_ptrs_;
-  std::vector<LevelFrame> frames_;
-  std::vector<ActiveSlice> cur_ranges_;
-  std::vector<uint32_t> leaf_pos_;
+  size_t root_iter_atom_{0};
+  bool root_use_table_{false};
+  uint32_t root_iter_table_{ActiveSlice::kNoTable};
+  uint32_t root_end_pos_{0};
+  uint32_t root_chunk_size_{1};
+  std::vector<ActiveSlice> root_init_ranges_;
+  std::atomic<uint64_t> next_root_pos_{0};
+  std::vector<PullCursor> workers_;
+  std::mutex fallback_mu_;
+  bool fallback_parallel_{false};
   std::shared_ptr<PipelineSource> fallback_root_;
   std::vector<size_t> fallback_output_slots_;
 };
