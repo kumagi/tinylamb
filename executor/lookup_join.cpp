@@ -313,6 +313,9 @@ bool LookupJoin::NextRow(Row* dst) {
       continue;
     }
     Row right_row = **right_it_;
+    if (right_it_->GetStatus() != Status::kSuccess) {
+      return FailWith(right_it_->GetStatus());
+    }
     if (!right_row.IsValid()) {
       ++*right_it_;
       continue;

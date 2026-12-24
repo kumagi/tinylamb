@@ -239,6 +239,11 @@ IndexScanIterator::IndexScanIterator(
       table_lease_(AcquireTableLease(table, txn, &status_)),
       index_read_lock_(AcquireIteratorIndexReadGuard(txn, index, resolve_head,
                                                      index_read_guard)),
+      external_index_read_lock_(!index_read_lock_.HoldsLock() &&
+                                        index_read_guard != nullptr &&
+                                        index_read_guard->HoldsLock()
+                                    ? index_read_guard
+                                    : nullptr),
       bpt_(index.Root()),
       iter_() {
   if (!table_lease_.Valid()) {
@@ -551,18 +556,37 @@ void IndexScanIterator::ResolveRow() const {
     DecodeVisibleRow(std::string_view(heap_images_).substr(offset, size));
     return;
   }
-  // Release index_read_lock_ before latching heap pages to preserve lock order.
+  // Release the owning index read guard (internal or caller-owned) before
+  // latching heap pages to preserve lock order (L2 Page::Latch before L3
+  // IndexReadGuard).
+  TransactionManager::IndexReadGuard* active_guard = nullptr;
+  if (index_read_lock_.IsSoleOwner()) {
+    active_guard = &index_read_lock_;
+  } else if (external_index_read_lock_ != nullptr &&
+             external_index_read_lock_->IsSoleOwner()) {
+    active_guard = external_index_read_lock_;
+  }
+  const bool was_stale =
+      active_guard != nullptr && txn_.IndexKeysMayBeStale(index_.Root());
   bool pause_guard_active = false;
-  if (index_read_lock_.HoldsLock()) {
+  if (active_guard != nullptr) {
     pause_guard_active = true;
-    index_read_lock_ = TransactionManager::IndexReadGuard{};
+    *active_guard = TransactionManager::IndexReadGuard{};
   }
   ScopeGuard reacquire_guard([&] {
-    if (!pause_guard_active || invalidated_ || status_ != Status::kSuccess) {
+    if (!pause_guard_active) {
       return;
     }
-    index_read_lock_ = txn_.AcquireIndexReadGuard(index_.Root());
-    if (!index_read_lock_.HoldsLock() && txn_.HasTransactionManager()) {
+    if (active_guard != external_index_read_lock_ &&
+        (invalidated_ || status_ != Status::kSuccess)) {
+      return;
+    }
+    *active_guard = txn_.AcquireIndexReadGuard(index_.Root());
+    if (invalidated_ || status_ != Status::kSuccess) {
+      return;
+    }
+    if ((!active_guard->HoldsLock() && txn_.HasTransactionManager()) ||
+        (!was_stale && txn_.IndexKeysMayBeStale(index_.Root()))) {
       Fail(Status::kConflicts);
     }
   });

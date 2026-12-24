@@ -141,6 +141,8 @@ class IndexScanIterator : public IteratorBase {
   TableLease table_lease_;
   std::shared_ptr<const OutOfLineGenerationPin> ool_pin_;
   mutable TransactionManager::IndexReadGuard index_read_lock_;
+  mutable TransactionManager::IndexReadGuard* external_index_read_lock_{
+      nullptr};
   BPlusTree bpt_;
   BPlusTreeIterator iter_;
   RowPosition pos_;

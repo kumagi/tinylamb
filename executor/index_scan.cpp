@@ -621,13 +621,17 @@ size_t IndexScan::NextBatch(DataChunk* destination, size_t max_rows) {
       return abort_scan(IntentLockErrorStatus(table_, txn_));
     }
     ++rows_visited_;
-    dst = (cond_ || lock_rows_) ? **iter_ : std::move(**iter_);
-    StepIterators();
     const auto release_intent = [&]() {
       if (lock_rows_ && !already_reserved) {
         txn_.ReleaseWriteIntent(pointed_row);
       }
     };
+    dst = (cond_ || lock_rows_) ? **iter_ : std::move(**iter_);
+    if (iter_->GetStatus() != Status::kSuccess) {
+      release_intent();
+      return abort_scan(iter_->GetStatus());
+    }
+    StepIterators();
     if (!dst.IsValid()) {
       ++rows_skipped_invalid_;
       release_intent();

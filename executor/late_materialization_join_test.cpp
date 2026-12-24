@@ -3,10 +3,13 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -530,6 +533,68 @@ TEST_F(LateMaterializationJoinTest,
     EXPECT_NE(r[3], Value(999));
   }
   ASSERT_EQ(rows.size(), 5U);
+  ASSERT_SUCCESS(t0.Abort());
+}
+
+TEST_F(LateMaterializationJoinTest,
+       OwnedReadGuardReleasedAroundPayloadReadAndRestored) {
+  TransactionContext t0 = database_->BeginContext();
+  TransactionContext writer = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, t0_left, database_->GetTable(t0, "LMLeft"));
+  ASSIGN_OR_ASSERT_FAIL(Table, t0_right, database_->GetTable(t0, "LMRight"));
+  const page_id_t root = t0_right.GetIndex(0).Root();
+  RowPosition target_pos;
+  {
+    Iterator it = t0_right.BeginFullScan(t0.txn_);
+    ASSERT_TRUE(it.IsValid());
+    target_pos = it.Position();
+  }
+  std::atomic<bool> l2_held{false};
+  std::atomic<bool> reader_entering{false};
+  bool writer_acquired_l3 = false;
+  Status join_status = Status::kSuccess;
+  size_t row_count = 0;
+
+  std::thread writer_thread([&] {
+    auto page_or =
+        writer.txn_.GetPageManager()->GetPage(target_pos.page_id, false);
+    ASSERT_TRUE(page_or.HasValue());
+    l2_held.store(true, std::memory_order_release);
+    while (!reader_entering.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    {
+      auto wg = writer.txn_.AcquireIndexWriteGuard(root);
+      writer_acquired_l3 = wg.owns_lock();
+    }
+    page_or.Value().PageUnlock();
+  });
+
+  std::thread reader_thread([&] {
+    while (!l2_held.load(std::memory_order_acquire)) {
+      std::this_thread::yield();
+    }
+    auto guard = t0.txn_.AcquireIndexReadGuard(root);
+    ASSERT_TRUE(guard.IsSoleOwner());
+    const Schema out_sc = LeftSchema() + RightSchema();
+    LateMaterializationJoin join(
+        t0.txn_, std::make_shared<FullScan>(t0.txn_, t0_left), {0}, t0_right,
+        t0_right.GetIndex(0), {0}, out_sc, /*residual=*/nullptr,
+        /*unique_winner=*/false, /*right_projection=*/{}, std::move(guard));
+    reader_entering.store(true, std::memory_order_release);
+    const std::vector<Row> rows = Drain(&join);
+    join_status = join.GetStatus();
+    row_count = rows.size();
+  });
+
+  reader_thread.join();
+  writer_thread.join();
+
+  EXPECT_TRUE(writer_acquired_l3);
+  EXPECT_EQ(join_status, Status::kSuccess);
+  ASSERT_EQ(row_count, 5U);
+  ASSERT_SUCCESS(writer.Abort());
   ASSERT_SUCCESS(t0.Abort());
 }
 

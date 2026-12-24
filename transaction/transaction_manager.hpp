@@ -302,6 +302,7 @@ class TransactionManager {  // NOLINT(clang-analyzer-optin.performance.Padding)
     [[nodiscard]] bool HoldsLock() const noexcept {
       return lock_.owns_lock() || borrowed_;
     }
+    [[nodiscard]] bool IsSoleOwner() const noexcept;
 
    private:
     friend class TransactionManager;

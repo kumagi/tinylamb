@@ -15,6 +15,7 @@
 
 #include "common/constants.hpp"
 #include "common/late_materialization.hpp"
+#include "common/scope_exit.hpp"
 #include "common/status_or.hpp"
 #include "common/value_type.hpp"
 #include "executor/detail/scan_filter.hpp"
@@ -385,8 +386,39 @@ bool LateMaterializationJoin::LoadNextIdentity() {
 
 StatusOr<Row> LateMaterializationJoin::MaterializePayload(
     const Candidate& candidate, const Row& left_row) const {
-  StatusOr<Row> full =
-      right_table_->Read(txn_, candidate.position, /*resolve_head=*/false);
+  bool paused_guard = false;
+  bool reacquire_failed = false;
+  bool stale_after_reacquire = false;
+  StatusOr<Row> full = Status::kNotExists;
+  {
+    const bool was_stale = right_index_ != nullptr &&
+                           txn_.IndexKeysMayBeStale(right_index_->Root());
+    // Release the owning index read guard (L3) before latching heap pages (L2)
+    // to preserve docs/lock_order.md.
+    if (right_index_ != nullptr && index_read_guard_.IsSoleOwner()) {
+      paused_guard = true;
+      index_read_guard_ = TransactionManager::IndexReadGuard{};
+    }
+    const ScopeExit reacquire([&] {
+      if (!paused_guard || right_index_ == nullptr) {
+        return;
+      }
+      index_read_guard_ = txn_.AcquireIndexReadGuard(right_index_->Root());
+      if (!index_read_guard_.HoldsLock() && txn_.HasTransactionManager()) {
+        reacquire_failed = true;
+      } else if (!was_stale && txn_.IndexKeysMayBeStale(right_index_->Root())) {
+        stale_after_reacquire = true;
+      }
+    });
+    full = right_table_->Read(txn_, candidate.position, /*resolve_head=*/false);
+  }
+  if (!full.HasValue() && full.GetStatus() != Status::kNotExists &&
+      full.GetStatus() != Status::kDeleted) {
+    return full.GetStatus();
+  }
+  if (reacquire_failed || stale_after_reacquire) {
+    return Status::kConflicts;
+  }
   if (!full.HasValue()) {
     return full.GetStatus();
   }

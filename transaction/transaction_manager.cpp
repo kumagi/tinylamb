@@ -2316,6 +2316,17 @@ TransactionManager::IndexReadGuard::~IndexReadGuard() {
   DecTlsGate(tracked_mutex_);
 }
 
+bool TransactionManager::IndexReadGuard::IsSoleOwner() const noexcept {
+  if (!lock_.owns_lock()) {
+    return false;
+  }
+  if (tracked_mutex_ == nullptr) {
+    return true;
+  }
+  const uint32_t* cnt = FindTlsGate(tracked_mutex_);
+  return cnt == nullptr || *cnt <= 1;
+}
+
 std::unique_lock<std::shared_mutex> TransactionManager::AcquireIndexWriteGuard(
     page_id_t root) const {
   const auto t0 = Clock::now();

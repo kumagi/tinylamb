@@ -17,6 +17,7 @@
 #include "index_scan_iterator.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <memory>
@@ -1742,6 +1743,174 @@ TEST_F(IndexScanIteratorTest,
   // 1 initial decode + 10 step reloads (no redundant 2nd decode per step).
   EXPECT_LE(scan.ValueListsDecoded(), 11U);
   ASSERT_SUCCESS(dml.PreCommit());
+}
+
+TEST_F(IndexScanIteratorTest, ExternalReadGuardOwnsLockAndAllowsHeapRead) {
+  const std::string table_name = "idx_ext_guard_" + RandomString();
+  {
+    auto writer = db_->BeginContext();
+    ASSERT_TRUE(db_->CreateTable(
+                       writer, Schema(table_name,
+                                      {Column("id", ValueType::kInt64),
+                                       Column("k", ValueType::kInt64),
+                                       Column("payload", ValueType::kVarChar)}))
+                    .HasValue());
+    ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, table,
+                                writer.GetTable(table_name));
+    for (int i = 0; i < 4; ++i) {
+      ASSERT_TRUE(table
+                      ->Insert(writer.txn_, Row({Value(i), Value(10),
+                                                 Value(std::string("v") +
+                                                       std::to_string(i))}))
+                      .HasValue());
+    }
+    ASSERT_SUCCESS(
+        db_->CreateIndex(writer, table_name,
+                         IndexSchema("k_idx", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(writer.PreCommit());
+  }
+
+  auto reader = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, table,
+                              reader.GetTable(table_name));
+  const page_id_t root = table->GetIndex(0).Root();
+  auto ext_guard = reader.txn_.AcquireIndexReadGuard(root);
+  EXPECT_TRUE(ext_guard.HoldsLock());
+  EXPECT_TRUE(ext_guard.IsSoleOwner());
+  {
+    auto nested = reader.txn_.AcquireIndexReadGuard(root);
+    EXPECT_TRUE(nested.HoldsLock());
+    EXPECT_FALSE(nested.IsSoleOwner());
+    EXPECT_FALSE(ext_guard.IsSoleOwner());
+  }
+  EXPECT_TRUE(ext_guard.IsSoleOwner());
+
+  IndexScanIterator scan(*table, table->GetIndex(0), reader.txn_,
+                         std::vector<Value>{Value(10)},
+                         std::vector<Value>{Value(10)}, /*ascending=*/true,
+                         /*resolve_head=*/false, &ext_guard);
+  int count = 0;
+  while (scan.IsValid()) {
+    const Row& row = *scan;
+    EXPECT_TRUE(row.IsValid());
+    EXPECT_TRUE(ext_guard.HoldsLock());
+    EXPECT_TRUE(ext_guard.IsSoleOwner());
+    ++count;
+    ++scan;
+  }
+
+  EXPECT_EQ(scan.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(count, 4);
+  ASSERT_SUCCESS(reader.Abort());
+}
+
+TEST_F(IndexScanIteratorTest,
+       ExternalReadGuardAllowsConcurrentL2ToL3AndDetectsStale) {
+  for (const bool mark_stale : {false, true}) {
+    const std::string table_name = "idx_l2l3_" + RandomString();
+    RowPosition first_pos;
+    page_id_t root = 0;
+    {
+      auto writer = db_->BeginContext();
+      ASSERT_TRUE(
+          db_->CreateTable(
+                 writer,
+                 Schema(table_name, {Column("id", ValueType::kInt64),
+                                     Column("k", ValueType::kInt64),
+                                     Column("payload", ValueType::kVarChar)}))
+              .HasValue());
+      ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, table,
+                                  writer.GetTable(table_name));
+      for (int i = 0; i < 4; ++i) {
+        ASSIGN_OR_ASSERT_FAIL(
+            RowPosition, pos,
+            table->Insert(writer.txn_,
+                          Row({Value(i), Value(10),
+                               Value(std::string("v") + std::to_string(i))})));
+        if (i == 0) {
+          first_pos = pos;
+        }
+      }
+      ASSERT_SUCCESS(db_->CreateIndex(
+          writer, table_name,
+          IndexSchema("k_idx", {1}, {}, IndexMode::kNonUnique)));
+      ASSERT_SUCCESS(writer.PreCommit());
+    }
+    {
+      auto meta_ctx = db_->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, table,
+                                  meta_ctx.GetTable(table_name));
+      root = table->GetIndex(0).Root();
+      ASSERT_SUCCESS(meta_ctx.Abort());
+    }
+
+    auto reader = db_->BeginContext();
+    auto writer = db_->BeginContext();
+    std::atomic<bool> l2_held{false};
+    std::atomic<bool> reader_entering{false};
+    bool writer_acquired_l3 = false;
+    Status scan_status = Status::kSuccess;
+    bool guard_held_after = false;
+    int read_count = 0;
+
+    std::thread writer_thread([&] {
+      auto page_or =
+          writer.txn_.GetPageManager()->GetPage(first_pos.page_id, false);
+      ASSERT_TRUE(page_or.HasValue());
+      l2_held.store(true, std::memory_order_release);
+      while (!reader_entering.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      {
+        auto wg = writer.txn_.AcquireIndexWriteGuard(root);
+        writer_acquired_l3 = wg.owns_lock();
+        if (mark_stale) {
+          writer.txn_.MarkIndexKeysChanged(root, "stale");
+        }
+      }
+      page_or.Value().PageUnlock();
+    });
+
+    std::thread reader_thread([&] {
+      while (!l2_held.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      ASSIGN_OR_ASSERT_FAIL_CONST(std::shared_ptr<Table>, table,
+                                  reader.GetTable(table_name));
+      auto ext_guard = reader.txn_.AcquireIndexReadGuard(root);
+      ASSERT_TRUE(ext_guard.IsSoleOwner());
+      IndexScanIterator scan(*table, table->GetIndex(0), reader.txn_,
+                             std::vector<Value>{Value(10)},
+                             std::vector<Value>{Value(10)}, /*ascending=*/true,
+                             /*resolve_head=*/false, &ext_guard);
+      ASSERT_TRUE(scan.IsValid());
+      reader_entering.store(true, std::memory_order_release);
+      while (scan.IsValid()) {
+        const Row& row = *scan;
+        if (row.IsValid()) {
+          ++read_count;
+        }
+        ++scan;
+      }
+      scan_status = scan.GetStatus();
+      guard_held_after = ext_guard.HoldsLock();
+    });
+
+    reader_thread.join();
+    writer_thread.join();
+
+    EXPECT_TRUE(writer_acquired_l3) << "mark_stale=" << mark_stale;
+    EXPECT_TRUE(guard_held_after) << "mark_stale=" << mark_stale;
+    if (mark_stale) {
+      EXPECT_EQ(scan_status, Status::kConflicts);
+    } else {
+      EXPECT_EQ(scan_status, Status::kSuccess);
+      EXPECT_EQ(read_count, 4);
+    }
+    ASSERT_SUCCESS(writer.Abort());
+    ASSERT_SUCCESS(reader.Abort());
+  }
 }
 
 }  // namespace tinylamb
