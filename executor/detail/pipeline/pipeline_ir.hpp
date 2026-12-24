@@ -1015,6 +1015,8 @@ struct PipelineStage {
   std::vector<std::shared_ptr<PipelineOperator>> operators;
   std::shared_ptr<PipelineSink> sink;
   std::shared_ptr<DeferredPipelineSource> output_binding;
+  // Optimizer estimate used by L1a wave-boundary observation (not a hard dop
+  // cap, since underestimated plans would serialize parallel scans/builds).
   std::optional<uint64_t> estimated_input_rows{std::nullopt};
   // Number of preceding stages that must have published before this task
   // can start. Unspecified dependencies make a serial boundary.

@@ -1046,7 +1046,6 @@ size_t ComputeStageDop(PipelineContext* ctx, const PipelineStageState& stage) {
     return dop;
   }
   auto rows = stage.source->EstimatedRowCount();
-  if (!rows) rows = stage.layout->estimated_input_rows;
   if (!rows && !output) rows = stage.source->TryExactUnfilteredRowCount(ctx);
   if (!rows || (*rows == 0 && (output || (max_w && *max_w > 1)))) return dop;
   const size_t rows_per_worker = output ? 2048 : 1024;

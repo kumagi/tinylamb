@@ -21326,5 +21326,78 @@ TEST(PipelineP3bTest, FreeJoinNumericDifferentScalesAndValidationErrors) {
   }
 }
 
+TEST(PipelineP3bTest, L1aUnderestimatedInputRowsDoesNotClampStageDop) {
+  class UnknownCountParallelSource final : public PipelineSource {
+   public:
+    Status Open(PipelineContext* /*ctx*/) override { return Status::kSuccess; }
+    Status OpenParallel(PipelineContext* /*ctx*/, size_t /*w*/) override {
+      return Status::kSuccess;
+    }
+    [[nodiscard]] bool SupportsParallelPull() const noexcept override {
+      return true;
+    }
+    [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
+        PipelineContext* /*ctx*/) override {
+      return size_t{4};
+    }
+    StatusOr<bool> NextTile(PipelineContext* /*ctx*/, TileArena& /*arena*/,
+                            TileView* /*out*/, size_t /*max_rows*/) override {
+      return false;
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return "UnknownCountParallelSource";
+    }
+  };
+  class RecordingParallelSink final : public PipelineSink {
+   public:
+    size_t observed_dop{0};
+    Status Init(PipelineContext* /*ctx*/, size_t worker_count) override {
+      observed_dop = worker_count;
+      return Status::kSuccess;
+    }
+    [[nodiscard]] bool SupportsParallelConsume() const noexcept override {
+      return true;
+    }
+    Status ConsumeTile(PipelineContext* /*ctx*/, size_t /*worker_id*/,
+                       const TileView& /*input*/) override {
+      return Status::kSuccess;
+    }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext* /*ctx*/) override {
+      return std::make_shared<UnknownCountParallelSource>();
+    }
+    [[nodiscard]] std::string Describe() const override {
+      return "RecordingParallelSink";
+    }
+  };
+
+  const Schema schema("s", {Column("k", ValueType::kInt64)});
+  auto sink = std::make_shared<RecordingParallelSink>();
+  PipelineGraph g;
+  g.output_schema = schema;
+  g.requested_dop = 4;
+  g.stages.push_back(
+      PipelineStage{.id = 0,
+                    .name = "UnderestimatedBuild",
+                    .source = std::make_shared<UnknownCountParallelSource>(),
+                    .operators = {},
+                    .sink = sink,
+                    .output_binding = nullptr,
+                    .estimated_input_rows = 10});
+  g.stages.push_back(
+      PipelineStage{.id = 1,
+                    .name = "Output",
+                    .source = std::make_shared<UnknownCountParallelSource>(),
+                    .operators = {},
+                    .sink = nullptr,
+                    .output_binding = nullptr});
+
+  PipelineExecutor exec(nullptr, std::move(g));
+  (void)DrainExecutor(&exec);
+
+  ASSERT_EQ(exec.GetStatus(), Status::kSuccess);
+  EXPECT_EQ(sink->observed_dop, ParallelWorkerCount(4));
+}
+
 }  // namespace
 }  // namespace tinylamb
