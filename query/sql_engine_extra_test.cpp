@@ -29,6 +29,7 @@
 #include "expression/constant_value.hpp"
 #include "expression/query_expression.hpp"
 #include "expression/statement.hpp"
+#include "plan/cascades.hpp"
 #include "query/googlesql_ast_visitor.hpp"
 #include "query/googlesql_frontend.hpp"
 #include "query/plan_cache.hpp"
@@ -10349,6 +10350,335 @@ TEST_F(SqlEngineExtraTest, FallbackDefersUnsafePlainWhereAboveExistsSubquery) {
   EXPECT_EQ(dup_alias_rows[0][0], Value(int64_t{12}));
   EXPECT_EQ(dup_alias_rows[0][1], Value(int64_t{22}));
   EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest, TryOptimizeLogicalSelectPspBucketsReplaysAndGuards) {
+  PreparedPlanCache::Instance().Clear();
+  CurrentCompiledPlans().clear();
+  CurrentPspTemplates().Clear();
+  const ScopeExit cleanup([] {
+    PreparedPlanCache::Instance().Clear();
+    CurrentCompiledPlans().clear();
+    CurrentPspTemplates().Clear();
+  });
+
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lpsp_d (id INT64 PRIMARY KEY, grp INT64)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lpsp_f (id INT64 PRIMARY KEY, d_id INT64, tag INT64)");
+    std::string ins_d = "INSERT INTO lpsp_d VALUES ";
+    std::string ins_f = "INSERT INTO lpsp_f VALUES ";
+    for (int i = 0; i < 200; ++i) {
+      if (i > 0) {
+        ins_d += ", ";
+        ins_f += ", ";
+      }
+      const int grp = (i < 190) ? 1 : (i - 188);
+      const int tag = (i < 180) ? 1 : (i < 190 ? 2 : 3);
+      const int d_id =
+          (tag == 1) ? i : (tag == 2 ? (180 + (i % 5)) : (190 + (i % 4)));
+      ins_d += "(" + std::to_string(i) + ", " + std::to_string(grp) + ")";
+      ins_f += "(" + std::to_string(i) + ", " + std::to_string(d_id) + ", " +
+               std::to_string(tag) + ")";
+    }
+    RunSql(engine_.get(), &setup, ins_d);
+    RunSql(engine_.get(), &setup, ins_f);
+    RunSql(engine_.get(), &setup, "ANALYZE lpsp_d");
+    RunSql(engine_.get(), &setup, "ANALYZE lpsp_f");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  TransactionContext ctx = database_->BeginReadOnlyContext();
+  const std::string q_single_common =
+      "SELECT COUNT(DISTINCT d_id) FROM lpsp_f WHERE tag = 1";
+  const std::string q_single_rare1 =
+      "SELECT COUNT(DISTINCT d_id) FROM lpsp_f WHERE tag = 2";
+  const std::string q_single_rare2 =
+      "SELECT COUNT(DISTINCT d_id) FROM lpsp_f WHERE tag = 3";
+  const uint64_t fills0 = PlanCacheStats().fills.load();
+
+  const auto r_s1 = RunSql(engine_.get(), &ctx, q_single_common);
+  const auto r_s2 = RunSql(engine_.get(), &ctx, q_single_rare1);
+  const uint64_t fills_after_single_pair = PlanCacheStats().fills.load();
+  const uint64_t replays_before_single_hit = PlanCacheStats().replays.load();
+  const auto r_s3 = RunSql(engine_.get(), &ctx, q_single_rare2);
+  const uint64_t replays_after_single_hit = PlanCacheStats().replays.load();
+  const uint64_t fills_after_single_hit = PlanCacheStats().fills.load();
+
+  EXPECT_EQ(r_s1, std::vector<Row>({Row({Value(int64_t{180})})}));
+  EXPECT_EQ(r_s2, std::vector<Row>({Row({Value(int64_t{5})})}));
+  EXPECT_EQ(r_s3, std::vector<Row>({Row({Value(int64_t{4})})}));
+  EXPECT_EQ(fills_after_single_pair, fills0 + 2);
+  EXPECT_EQ(replays_after_single_hit, replays_before_single_hit + 1);
+  EXPECT_EQ(fills_after_single_hit, fills0 + 2);
+  EXPECT_EQ(CurrentPspTemplates().Size(), 1U);
+
+  const std::string q_join_common =
+      "SELECT d.grp, COUNT(DISTINCT f.id) AS cnt "
+      "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+      "WHERE d.grp = 1 GROUP BY d.grp HAVING COUNT(DISTINCT f.id) > 0";
+  const std::string q_join_rare1 =
+      "SELECT d.grp, COUNT(DISTINCT f.id) AS cnt "
+      "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+      "WHERE d.grp = 2 GROUP BY d.grp HAVING COUNT(DISTINCT f.id) > 0";
+  const std::string q_join_rare2 =
+      "SELECT d.grp, COUNT(DISTINCT f.id) AS cnt "
+      "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+      "WHERE d.grp = 3 GROUP BY d.grp HAVING COUNT(DISTINCT f.id) > 0";
+  const std::string q_join_rare2_hi =
+      "SELECT d.grp, COUNT(DISTINCT f.id) AS cnt "
+      "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+      "WHERE d.grp = 3 GROUP BY d.grp HAVING COUNT(DISTINCT f.id) > 50";
+  const uint64_t fills_join0 = PlanCacheStats().fills.load();
+
+  const auto r_j1 = RunSql(engine_.get(), &ctx, q_join_common);
+  const auto r_j2 = RunSql(engine_.get(), &ctx, q_join_rare1);
+  const uint64_t fills_join_pair = PlanCacheStats().fills.load();
+  const uint64_t replays_join0 = PlanCacheStats().replays.load();
+  const auto r_j3 = RunSql(engine_.get(), &ctx, q_join_rare2);
+  const auto r_j3_hi = RunSql(engine_.get(), &ctx, q_join_rare2_hi);
+
+  EXPECT_EQ(r_j1,
+            std::vector<Row>({Row({Value(int64_t{1}), Value(int64_t{190})})}));
+  EXPECT_EQ(r_j2,
+            std::vector<Row>({Row({Value(int64_t{2}), Value(int64_t{2})})}));
+  EXPECT_EQ(r_j3,
+            std::vector<Row>({Row({Value(int64_t{3}), Value(int64_t{2})})}));
+  EXPECT_TRUE(r_j3_hi.empty());
+  EXPECT_EQ(fills_join_pair, fills_join0 + 2);
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_join0 + 2);
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills_join0 + 2);
+  EXPECT_EQ(CurrentPspTemplates().Size(), 2U);
+
+  const auto r_lj1 =
+      RunSql(engine_.get(), &ctx,
+             "SELECT f.id, COUNT(DISTINCT d.grp) "
+             "FROM lpsp_f f LEFT JOIN lpsp_d d ON f.d_id = d.id AND d.grp = 2 "
+             "WHERE f.id = 0 GROUP BY f.id");
+  const auto r_lj2 =
+      RunSql(engine_.get(), &ctx,
+             "SELECT f.id, COUNT(DISTINCT d.grp) "
+             "FROM lpsp_f f LEFT JOIN lpsp_d d ON f.d_id = d.id AND d.grp = 2 "
+             "WHERE f.id = 192 GROUP BY f.id");
+
+  EXPECT_EQ(r_lj1,
+            std::vector<Row>({Row({Value(int64_t{0}), Value(int64_t{0})})}));
+  EXPECT_EQ(r_lj2,
+            std::vector<Row>({Row({Value(int64_t{192}), Value(int64_t{1})})}));
+
+  const auto r_c1 = RunSql(engine_.get(), &ctx,
+                           "SELECT COUNT(DISTINCT f.id) "
+                           "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+                           "WHERE d.grp = 2 AND d.grp = 3");
+  const auto r_c2 = RunSql(engine_.get(), &ctx,
+                           "SELECT COUNT(DISTINCT f.id) "
+                           "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+                           "WHERE d.grp = 2 AND d.grp = 2");
+
+  EXPECT_EQ(r_c1, std::vector<Row>({Row({Value(int64_t{0})})}));
+  EXPECT_EQ(r_c2, std::vector<Row>({Row({Value(int64_t{2})})}));
+
+  const uint64_t replays_or0 = PlanCacheStats().replays.load();
+  const auto r_or1 = RunSql(engine_.get(), &ctx,
+                            "SELECT COUNT(DISTINCT f.id) "
+                            "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+                            "WHERE d.grp = 2 OR d.grp = 3");
+  const auto r_or2 = RunSql(engine_.get(), &ctx,
+                            "SELECT COUNT(DISTINCT f.id) "
+                            "FROM lpsp_f f JOIN lpsp_d d ON f.d_id = d.id "
+                            "WHERE d.grp = 4 OR d.grp = 5");
+
+  EXPECT_EQ(r_or1, std::vector<Row>({Row({Value(int64_t{4})})}));
+  EXPECT_EQ(r_or2, std::vector<Row>({Row({Value(int64_t{6})})}));
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_or0);
+
+  const uint64_t fills_ord0 = PlanCacheStats().fills.load();
+  const uint64_t replays_ord0 = PlanCacheStats().replays.load();
+  const auto r_ord1 = RunSql(engine_.get(), &ctx,
+                             "SELECT tag, COUNT(DISTINCT d_id) FROM lpsp_f "
+                             "WHERE tag = 2 GROUP BY 1");
+  const auto r_ord2 = RunSql(engine_.get(), &ctx,
+                             "SELECT tag, COUNT(DISTINCT d_id) FROM lpsp_f "
+                             "WHERE tag = 3 GROUP BY 1");
+
+  EXPECT_EQ(r_ord1,
+            std::vector<Row>({Row({Value(int64_t{2}), Value(int64_t{5})})}));
+  EXPECT_EQ(r_ord2,
+            std::vector<Row>({Row({Value(int64_t{3}), Value(int64_t{4})})}));
+  EXPECT_EQ(PlanCacheStats().replays.load(), replays_ord0);
+  EXPECT_EQ(PlanCacheStats().fills.load(), fills_ord0 + 2);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest,
+       TryOptimizeLogicalSelectIntermediateCeFeedbackAndSubqueryIsolation) {
+  ASSERT_EQ(context_->PreCommit(), Status::kSuccess);
+  {
+    TransactionContext setup = database_->BeginContext();
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lce_a (id INT64 NOT NULL, k INT64 NOT NULL, "
+           "m INT64 NOT NULL)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lce_b (id INT64 NOT NULL, k INT64 NOT NULL, "
+           "m INT64 NOT NULL)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lce_c (id INT64 NOT NULL, k INT64 NOT NULL, "
+           "m INT64 NOT NULL)");
+    RunSql(engine_.get(), &setup,
+           "CREATE TABLE lce_d (id INT64 NOT NULL, v INT64 NOT NULL)");
+    std::string vals_abc;
+    for (int i = 0; i < 200; ++i) {
+      if (i > 0) vals_abc += ", ";
+      const int km = i % 20;
+      vals_abc += "(" + std::to_string(i) + ", " + std::to_string(km) + ", " +
+                  std::to_string(km) + ")";
+    }
+    RunSql(engine_.get(), &setup, "INSERT INTO lce_a VALUES " + vals_abc);
+    RunSql(engine_.get(), &setup, "INSERT INTO lce_b VALUES " + vals_abc);
+    RunSql(engine_.get(), &setup, "INSERT INTO lce_c VALUES " + vals_abc);
+    std::string vals_d;
+    for (int i = 0; i < 50; ++i) {
+      if (i > 0) vals_d += ", ";
+      vals_d += "(" + std::to_string(i) + ", " + std::to_string(i) + ")";
+    }
+    RunSql(engine_.get(), &setup, "INSERT INTO lce_d VALUES " + vals_d);
+    RunSql(engine_.get(), &setup, "ANALYZE lce_a");
+    RunSql(engine_.get(), &setup, "ANALYZE lce_b");
+    RunSql(engine_.get(), &setup, "ANALYZE lce_c");
+    RunSql(engine_.get(), &setup, "ANALYZE lce_d");
+    ASSERT_EQ(setup.PreCommit(), Status::kSuccess);
+  }
+
+  engine_->CeFeedback().Clear();
+  TransactionContext ctx = database_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, ta, ctx.GetTable("lce_a"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tb, ctx.GetTable("lce_b"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tc, ctx.GetTable("lce_c"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, td, ctx.GetTable("lce_d"));
+
+  const auto make_inst = [](const std::string& alias, const std::string& tbl,
+                            const Table& t) {
+    return feedback::RelationInstance{
+        .alias = alias,
+        .physical_table = tbl,
+        .layout_generation = t.LayoutGeneration()};
+  };
+  const auto eq_col_const = [](const std::string& col, int64_t v) {
+    return BinaryExpressionExp(ColumnValueExp(col), BinaryOperation::kEquals,
+                               ConstantValueExp(Value(v)));
+  };
+  const auto eq_cols = [](const std::string& l, const std::string& r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+  const auto build_key = [](cascades::LogicalOperator op,
+                            std::vector<feedback::RelationInstance> insts,
+                            std::vector<Expression> preds) {
+    return feedback::BuildCanonicalFeedbackKey(static_cast<uint8_t>(op), insts,
+                                               preds);
+  };
+  const auto a_key = build_key(
+      cascades::LogicalOperator::kScan, {make_inst("a", "lce_a", *ta)},
+      {eq_col_const("a.k", 7), eq_col_const("a.m", 7)});
+  const auto b_key = build_key(
+      cascades::LogicalOperator::kScan, {make_inst("b", "lce_b", *tb)},
+      {eq_col_const("b.k", 7), eq_col_const("b.m", 7)});
+  const auto c_key =
+      build_key(cascades::LogicalOperator::kScan,
+                {make_inst("c", "lce_c", *tc)}, {eq_col_const("c.k", 7)});
+  const auto d_key = build_key(cascades::LogicalOperator::kScan,
+                               {make_inst("d", "lce_d", *td)}, {});
+  const auto ab_key = build_key(
+      cascades::LogicalOperator::kJoin,
+      {make_inst("a", "lce_a", *ta), make_inst("b", "lce_b", *tb)},
+      {eq_col_const("a.k", 7), eq_col_const("a.m", 7), eq_col_const("b.k", 7),
+       eq_col_const("b.m", 7), eq_cols("a.id", "b.id")});
+  const auto bc_key =
+      build_key(cascades::LogicalOperator::kJoin,
+                {make_inst("b", "lce_b", *tb), make_inst("c", "lce_c", *tc)},
+                {eq_col_const("b.k", 7), eq_col_const("b.m", 7),
+                 eq_col_const("c.k", 7), eq_cols("b.id", "c.id")});
+  ASSERT_TRUE(a_key.has_value());
+  ASSERT_TRUE(b_key.has_value());
+  ASSERT_TRUE(c_key.has_value());
+  ASSERT_TRUE(d_key.has_value());
+  ASSERT_TRUE(ab_key.has_value());
+  ASSERT_TRUE(bc_key.has_value());
+
+  const auto rows3 = RunSql(
+      engine_.get(), &ctx,
+      "SELECT a.id, (SELECT MAX(d.v) FROM lce_d d) AS mv "
+      "FROM lce_a a JOIN lce_b b ON a.id = b.id JOIN lce_c c ON b.id = c.id "
+      "WHERE a.k = 7 AND a.m = 7 AND b.k = 7 AND b.m = 7 AND c.k = 7");
+
+  ASSERT_EQ(rows3.size(), 10U);
+  for (const Row& r : rows3) {
+    EXPECT_EQ(r[1], Value(int64_t{49}));
+  }
+  const auto obs_a = engine_->CeFeedback().Peek(*a_key);
+  const auto obs_b = engine_->CeFeedback().Peek(*b_key);
+  const auto obs_c = engine_->CeFeedback().Peek(*c_key);
+  const auto obs_d = engine_->CeFeedback().Peek(*d_key);
+  const auto obs_ab = engine_->CeFeedback().Peek(*ab_key);
+  const auto obs_bc = engine_->CeFeedback().Peek(*bc_key);
+  EXPECT_GE(engine_->CeFeedback().Size(), 3U);
+  EXPECT_TRUE(obs_a.has_value() || obs_b.has_value() || obs_c.has_value());
+  if (obs_a.has_value()) EXPECT_DOUBLE_EQ(obs_a->observed_rows, 10.0);
+  if (obs_b.has_value()) EXPECT_DOUBLE_EQ(obs_b->observed_rows, 10.0);
+  if (obs_c.has_value()) EXPECT_DOUBLE_EQ(obs_c->observed_rows, 10.0);
+  EXPECT_FALSE(obs_d.has_value());
+  EXPECT_TRUE(obs_ab.has_value() || obs_bc.has_value());
+  if (obs_ab.has_value()) EXPECT_DOUBLE_EQ(obs_ab->observed_rows, 10.0);
+  if (obs_bc.has_value()) EXPECT_DOUBLE_EQ(obs_bc->observed_rows, 10.0);
+
+  const uint64_t hits_before = engine_->CeFeedback().HitCount();
+  (void)RunSql(engine_.get(), &ctx,
+               "EXPLAIN (FORMAT JSON) SELECT a.id FROM lce_a a "
+               "JOIN lce_b b ON a.id = b.id JOIN lce_c c ON b.id = c.id "
+               "WHERE a.k = 7 AND a.m = 7 AND b.k = 7 AND b.m = 7 AND c.k = 7");
+  EXPECT_GT(engine_->CeFeedback().HitCount(), hits_before);
+
+  // Same-table scalar COUNT(*) and LIMIT 1 subqueries must never corrupt the
+  // outer table's scan observation.
+  engine_->CeFeedback().Clear();
+  const auto a_unfiltered_key = build_key(
+      cascades::LogicalOperator::kScan, {make_inst("lce_a", "lce_a", *ta)}, {});
+  const auto b_filtered_key = build_key(
+      cascades::LogicalOperator::kScan, {make_inst("lce_b", "lce_b", *tb)},
+      {eq_col_const("lce_b.k", 7), eq_col_const("lce_b.m", 7)});
+  ASSERT_TRUE(a_unfiltered_key.has_value());
+  ASSERT_TRUE(b_filtered_key.has_value());
+
+  const auto rows_same =
+      RunSql(engine_.get(), &ctx,
+             "SELECT lce_a.id, (SELECT COUNT(*) FROM lce_a) AS total_a, "
+             "(SELECT lce_a.id FROM lce_a LIMIT 1) AS one_a "
+             "FROM lce_a JOIN lce_b ON lce_a.id = lce_b.id "
+             "WHERE lce_b.k = 7 AND lce_b.m = 7");
+
+  ASSERT_EQ(rows_same.size(), 10U);
+  for (const Row& r : rows_same) {
+    EXPECT_EQ(r[1], Value(int64_t{200}));
+  }
+  const auto obs_a_unfiltered = engine_->CeFeedback().Peek(*a_unfiltered_key);
+  if (obs_a_unfiltered.has_value()) {
+    EXPECT_DOUBLE_EQ(obs_a_unfiltered->observed_rows, 200.0);
+  }
+  const auto obs_b_filtered = engine_->CeFeedback().Peek(*b_filtered_key);
+  ASSERT_TRUE(obs_b_filtered.has_value());
+  EXPECT_DOUBLE_EQ(obs_b_filtered->observed_rows, 10.0);
+  ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
+
+  // Selective table DML invalidation drops lce_c-touching entries while
+  // keeping lce_b's standalone observation intact.
+  {
+    TransactionContext dml = database_->BeginContext();
+    RunSql(engine_.get(), &dml, "INSERT INTO lce_c VALUES (999, 1, 1)");
+    ASSERT_EQ(dml.PreCommit(), Status::kSuccess);
+  }
+  EXPECT_TRUE(engine_->CeFeedback().Peek(*b_filtered_key).has_value());
 }
 
 }  // namespace tinylamb
