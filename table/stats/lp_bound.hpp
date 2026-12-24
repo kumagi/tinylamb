@@ -32,6 +32,83 @@ struct JoinKeyNorms {
   bool linf_exact_upper{false};  // l1 and linf alone are sound upper bounds
 };
 
+// Relaxes sound `JoinKeyNorms` for an additive non-negative degree perturbation
+// `e >= 0` with `||e||_1 <= delta_rows` (e.g. `delta_rows` unanalyzed inserts,
+// or up to `delta_rows` bounded in-place row rewrites + live MVCC pre-images).
+//
+// Soundness proof (Minkowski + monotonicity of l_p norms):
+//   ||d_0 + e||_p <= ||d_0||_p + ||e||_p <= ||d_0||_p + ||e||_1
+//                 <= ||d_0||_p + delta_rows   for all p in {1, 2, 4, inf},
+// and ||d_0 + e||_p <= ||d_0 + e||_1 <= l1_0 + delta_rows. Deletions only
+// decrease degrees and never violate an upper bound.
+//
+// MVCC precondition: `TableIncarnation::RowsRewrittenInPlace()` is a sticky
+// 1-bit latch without a cumulative rewrite/version-chain count, so callers that
+// observe `RowsRewrittenInPlace() == true` without an explicit upper bound on
+// cumulative rewrites + active historical versions must continue to fail closed
+// (`exact_upper = false, linf_exact_upper = false`). Invalid or negative
+// `delta_rows` also fails closed.
+[[nodiscard]] inline JoinKeyNorms RelaxJoinKeyNormsForDelta(
+    const JoinKeyNorms& base, double delta_rows) noexcept {
+  auto fail_closed = [&]() noexcept {
+    JoinKeyNorms out = base;
+    out.exact_upper = false;
+    out.linf_exact_upper = false;
+    return out;
+  };
+  if (!std::isfinite(delta_rows) || delta_rows < 0.0 ||
+      (!base.exact_upper && !base.linf_exact_upper) ||
+      !std::isfinite(base.l1) || base.l1 < 0.0) {
+    return fail_closed();
+  }
+  if (delta_rows == 0.0) {
+    return base;
+  }
+  auto round_up_add = [](double a, double b) noexcept -> double {
+    const long double sum =
+        static_cast<long double>(a) + static_cast<long double>(b);
+    if (!std::isfinite(sum) ||
+        sum > static_cast<long double>(std::numeric_limits<double>::max())) {
+      return std::numeric_limits<double>::infinity();
+    }
+    double out = static_cast<double>(sum);
+    if (static_cast<long double>(out) < sum) {
+      out = std::nextafter(out, std::numeric_limits<double>::infinity());
+    }
+    return out;
+  };
+  const double new_l1 = round_up_add(base.l1, delta_rows);
+  if (!std::isfinite(new_l1)) {
+    return fail_closed();
+  }
+  JoinKeyNorms out = base;
+  out.l1 = new_l1;
+  if (std::isfinite(base.linf) && base.linf > 0.0) {
+    out.linf = std::min(new_l1, round_up_add(base.linf, delta_rows));
+  } else if (base.l1 == 0.0) {
+    out.linf = new_l1;
+  }
+  if (base.exact_upper) {
+    if (std::isfinite(base.l2) && base.l2 > 0.0) {
+      out.l2 = std::min(new_l1, round_up_add(base.l2, delta_rows));
+    } else if (base.l1 == 0.0) {
+      out.l2 = new_l1;
+    }
+    if (std::isfinite(base.l4) && base.l4 > 0.0) {
+      out.l4 = std::min(new_l1, round_up_add(base.l4, delta_rows));
+    } else if (base.l1 == 0.0) {
+      out.l4 = new_l1;
+    }
+    if (out.l4 > 0.0 && out.linf > out.l4) {
+      out.l4 = out.linf;
+    }
+    if (out.l2 > 0.0 && out.l4 > out.l2) {
+      out.l2 = out.l4;
+    }
+  }
+  return out;
+}
+
 // Multi-way LpBound upper bound for an equi-join chain / star on a shared key
 // or binary join using generalized Holder over p in {1, 2, 4, inf}:
 //   sum_x prod_i deg_i(x) <= prod_i ||deg_i||_{p_i} whenever sum_i 1/p_i >= 1.

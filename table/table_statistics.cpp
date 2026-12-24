@@ -9310,6 +9310,39 @@ double ColumnStats::EstimateJoinMatches(const ColumnStats& other,
   return std::clamp(pairs, 0.0, cross) + null_pairs;
 }
 
+stats::JoinKeyNorms TableStatistics::ExtractSoundJoinKeyNorms(
+    size_t col_idx, const Table& table,
+    std::optional<uint64_t> max_delta_rows) const noexcept {
+  stats::JoinKeyNorms empty{};
+  if (col_idx >= stats_->size()) {
+    return empty;
+  }
+  const ColumnStats& cs = (*stats_)[col_idx];
+  if (!cs.NormsExactUpper() && !cs.LinfExactUpper()) {
+    return empty;
+  }
+  const stats::JoinKeyNorms base{
+      .l1 = cs.DegreeL1Norm(),
+      .l2 = cs.DegreeL2Norm(),
+      .linf = cs.DegreeLinfNorm(),
+      .exact_upper = cs.NormsExactUpper(),
+      .l4 = cs.DegreeL4Norm(),
+      .linf_exact_upper = cs.LinfExactUpper(),
+  };
+  const uint64_t live_gen = table.LayoutGeneration();
+  const bool fresh = layout_generation_ != 0 && live_gen != 0 &&
+                     layout_generation_ == live_gen &&
+                     !table.RowsRewrittenInPlace();
+  if (fresh) {
+    return stats::RelaxJoinKeyNormsForDelta(
+        base, max_delta_rows.has_value() ? Dbl(*max_delta_rows) : 0.0);
+  }
+  if (!max_delta_rows.has_value()) {
+    return empty;
+  }
+  return stats::RelaxJoinKeyNormsForDelta(base, Dbl(*max_delta_rows));
+}
+
 double ColumnStats::DegreeL2Norm() const {
   return degree_l2_norm_ > 0.0 ? degree_l2_norm_ : 0.0;
 }

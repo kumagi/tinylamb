@@ -4993,4 +4993,155 @@ TEST(StatsV9CollectionTest,
   db->DeleteAll();
 }
 
+TEST(StatsV9CollectionTest, LpBoundMinkowskiDeltaRelaxationSoundness) {
+  auto exact_norms = [](const std::vector<uint64_t>& degs) {
+    long double l1 = 0.0L;
+    long double l2_sq = 0.0L;
+    long double l4_p4 = 0.0L;
+    long double linf = 0.0L;
+    for (const uint64_t d : degs) {
+      const auto dd = static_cast<long double>(d);
+      l1 += dd;
+      l2_sq += dd * dd;
+      l4_p4 += dd * dd * dd * dd;
+      linf = std::max(linf, dd);
+    }
+    return stats::JoinKeyNorms{
+        .l1 = static_cast<double>(l1),
+        .l2 = static_cast<double>(std::sqrt(l2_sq)),
+        .linf = static_cast<double>(linf),
+        .exact_upper = true,
+        .l4 = static_cast<double>(std::pow(l4_p4, 0.25L)),
+        .linf_exact_upper = true,
+    };
+  };
+
+  // Verify Minkowski delta upper-bound soundness across empty, unique, uniform,
+  // and heavy-skew degree distributions under adversarial key concentration,
+  // in-place rewrites + MVCC pre-image accumulation, and deletes.
+  const std::vector<std::vector<uint64_t>> base_cases = {
+      {},
+      {1, 1, 1, 1, 1, 1, 1, 1},
+      {50, 10, 5, 1, 1, 1},
+      {100},
+  };
+  const std::vector<uint64_t> deltas = {0, 1, 3, 17, 100};
+  for (const auto& base_degs : base_cases) {
+    const stats::JoinKeyNorms base = exact_norms(base_degs);
+    for (const uint64_t delta : deltas) {
+      const stats::JoinKeyNorms relaxed =
+          stats::RelaxJoinKeyNormsForDelta(base, static_cast<double>(delta));
+      EXPECT_TRUE(relaxed.exact_upper);
+      EXPECT_TRUE(relaxed.linf_exact_upper);
+      EXPECT_LE(relaxed.linf, relaxed.l4);
+      EXPECT_LE(relaxed.l4, relaxed.l2);
+      EXPECT_LE(relaxed.l2, relaxed.l1);
+
+      // Worst-case adversarial additive perturbation: concentrate all `delta`
+      // mutations onto the hottest existing key (maximizing every L_p norm).
+      std::vector<uint64_t> mutated = base_degs;
+      if (mutated.empty()) {
+        if (delta > 0) {
+          mutated.push_back(delta);
+        }
+      } else {
+        mutated[0] += delta;
+      }
+      const stats::JoinKeyNorms truth = exact_norms(mutated);
+      EXPECT_GE(relaxed.l1, truth.l1);
+      EXPECT_GE(relaxed.l2, truth.l2);
+      EXPECT_GE(relaxed.l4, truth.l4);
+      EXPECT_GE(relaxed.linf, truth.linf);
+
+      // Binary join upper bound against a skewed partner must never
+      // underestimate actual join cardinality after mutations.
+      const std::vector<uint64_t> rhs_degs = {30, 8, 4, 2, 1, 1};
+      const stats::JoinKeyNorms rhs_n = exact_norms(rhs_degs);
+      double actual_join = 0.0;
+      const size_t n = std::min(mutated.size(), rhs_degs.size());
+      for (size_t i = 0; i < n; ++i) {
+        actual_join +=
+            static_cast<double>(mutated[i]) * static_cast<double>(rhs_degs[i]);
+      }
+      const std::array<stats::JoinKeyNorms, 2> pair = {relaxed, rhs_n};
+      const auto ub = stats::ComputeExactLpUpperBound(pair);
+      ASSERT_TRUE(ub.has_value());
+      EXPECT_GE(*ub, actual_join);
+    }
+  }
+
+  // Fail-closed on negative, NaN, infinite delta, or uncertified base norms.
+  const stats::JoinKeyNorms valid = exact_norms({10, 5, 1});
+  EXPECT_FALSE(stats::RelaxJoinKeyNormsForDelta(valid, -1.0).exact_upper);
+  EXPECT_FALSE(stats::RelaxJoinKeyNormsForDelta(
+                   valid, std::numeric_limits<double>::quiet_NaN())
+                   .exact_upper);
+  EXPECT_FALSE(stats::RelaxJoinKeyNormsForDelta(
+                   valid, std::numeric_limits<double>::infinity())
+                   .exact_upper);
+  stats::JoinKeyNorms uncertified = valid;
+  uncertified.exact_upper = false;
+  uncertified.linf_exact_upper = false;
+  EXPECT_FALSE(stats::RelaxJoinKeyNormsForDelta(uncertified, 5.0).exact_upper);
+  EXPECT_FALSE(
+      stats::RelaxJoinKeyNormsForDelta(uncertified, 5.0).linf_exact_upper);
+
+  // TableStatistics::ExtractSoundJoinKeyNorms respects LayoutGeneration() and
+  // RowsRewrittenInPlace() fail-closed unless a bounded delta is provided.
+  const std::string path = "lp_delta_gate_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc("t", {Column("k", ValueType::kInt64)});
+  RowPosition first_pos;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 100; ++i) {
+      ASSIGN_OR_ASSERT_FAIL(RowPosition, pos,
+                            tbl.Insert(ctx.txn_, Row({Value(i % 10)})));
+      if (i == 0) {
+        first_pos = pos;
+      }
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "t"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("t"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "t"));
+    const stats::JoinKeyNorms fresh = st.ExtractSoundJoinKeyNorms(0, *tbl);
+    EXPECT_TRUE(fresh.exact_upper);
+    EXPECT_DOUBLE_EQ(fresh.l1, 100.0);
+    EXPECT_DOUBLE_EQ(fresh.linf, 10.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  // In-place UPDATE sets RowsRewrittenInPlace() and advances LayoutGeneration.
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ctx.GetTable("t"));
+    ASSERT_SUCCESS(tbl->Update(ctx.txn_, first_pos, Row({Value(int64_t{99})}))
+                       .GetStatus());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, ro.GetTable("t"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "t"));
+    ASSERT_TRUE(tbl->RowsRewrittenInPlace());
+    // Without an explicit delta bound, fails closed.
+    const stats::JoinKeyNorms no_delta = st.ExtractSoundJoinKeyNorms(0, *tbl);
+    EXPECT_FALSE(no_delta.exact_upper);
+    EXPECT_FALSE(no_delta.linf_exact_upper);
+    // With a verified delta bound (e.g. 2: 1 rewritten row + 1 pre-image),
+    // relaxes cleanly by Minkowski additive upper bound.
+    const stats::JoinKeyNorms with_delta =
+        st.ExtractSoundJoinKeyNorms(0, *tbl, /*max_delta_rows=*/2);
+    EXPECT_TRUE(with_delta.exact_upper);
+    EXPECT_DOUBLE_EQ(with_delta.l1, 102.0);
+    EXPECT_DOUBLE_EQ(with_delta.linf, 12.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb

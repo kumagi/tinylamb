@@ -19,6 +19,7 @@
 #include "expression/expression.hpp"
 #include "table/stats/extended_stats.hpp"
 #include "table/stats/hll_sketch.hpp"
+#include "table/stats/lp_bound.hpp"
 #include "table/vector_statistics.hpp"
 #include "type/row.hpp"
 #include "type/schema.hpp"
@@ -870,6 +871,16 @@ class TableStatistics {
   // when no joint distribution has been measured. NULL is one group.
   [[nodiscard]] double EstimateDistinctRows(
       const std::vector<size_t>& columns) const;
+  // Extracts sound `JoinKeyNorms` for `col_idx` against `table`.
+  // Fails closed whenever the column lacks certified norms, or when
+  // `layout_generation_` is stale/zero or `table.RowsRewrittenInPlace()` is
+  // set — unless the caller provides a verified cumulative upper bound
+  // `max_delta_rows` on unanalyzed inserts + in-place rewrites + live MVCC
+  // version pre-images, which is applied via Minkowski additive relaxation
+  // (`stats::RelaxJoinKeyNormsForDelta`).
+  [[nodiscard]] stats::JoinKeyNorms ExtractSoundJoinKeyNorms(
+      size_t col_idx, const Table& table,
+      std::optional<uint64_t> max_delta_rows = std::nullopt) const noexcept;
   [[nodiscard]] const ColumnStats& Column(size_t index) const {
     return stats_->at(index);
   }
