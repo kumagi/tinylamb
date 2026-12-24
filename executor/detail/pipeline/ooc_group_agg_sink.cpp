@@ -8024,6 +8024,14 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
         state_.agg_expected_types[a] = output_schema_.GetColumn(col).Type();
       }
     }
+    std::vector<VT> phys_types(phys_aggs_.size(), VT::kNull);
+    for (size_t a = 0; a < out_aggs_.size(); ++a) {
+      const size_t s = a < bindings_.states.size() ? bindings_.states[a] : a;
+      if (s < phys_types.size() && a < state_.agg_expected_types.size()) {
+        phys_types[s] = state_.agg_expected_types[a];
+      }
+    }
+    sum_storage_bytes_ = SumStorage(phys_aggs_, phys_types);
   }
 
   Status MergeTile(TileView&& tile,
@@ -8080,7 +8088,8 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
       }
     }
 
-    const size_t group_cost = state_.GroupCostBytes();
+    const size_t group_cost =
+        SaturatingAddBytes(state_.GroupCostBytes(), sum_storage_bytes_);
     std::array<int64_t, CS::kMaxCompactKeys> kvals{};
     std::array<std::string_view, CS::kMaxCompactKeys> kstrs{};
     for (uint32_t r = 0; r < n; ++r) {
@@ -8368,6 +8377,7 @@ class CompactLeafMergerImpl final : public CompactLeafMerger {
   std::vector<const AggregateExpression*> out_aggs_;
   std::vector<const AggregateExpression*> phys_aggs_;
   Schema output_schema_;
+  size_t sum_storage_bytes_{0};
   size_t budget_bytes_{0};
   size_t mem_bytes_{0};
 };
