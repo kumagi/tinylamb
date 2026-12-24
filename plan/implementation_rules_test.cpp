@@ -7701,5 +7701,137 @@ TEST_F(ImplementationRulesTest, OrderDfsaRespectsCollationAndNullOrderSafety) {
   }
 }
 
+TEST_F(ImplementationRulesTest,
+       ImplSetOpGuardsRowPositionAndAlignsOrUnionBranches) {
+  const Schema sc_wide(
+      "tbl1",
+      {Column("u", ValueType::kInt64), Column("c1", ValueType::kVarChar),
+       Column("c2", ValueType::kInt64), Column("c3", ValueType::kDouble)});
+  const Schema sc_narrow("tbl1", {Column("u", ValueType::kInt64),
+                                  Column("c2", ValueType::kInt64)});
+  const Schema sc_reordered(
+      "tbl1", {Column("c2", ValueType::kInt64), Column("u", ValueType::kInt64),
+               Column("c1", ValueType::kVarChar)});
+  const Schema sc_disjoint("tbl1", {Column("x", ValueType::kInt64)});
+  const Schema sc_dup(
+      "tbl1", {Column("u", ValueType::kInt64), Column("u", ValueType::kInt64)});
+
+  const Plan p_wide = std::make_shared<ValuesPlan>(sc_wide, std::vector<Row>{});
+  const Plan p_narrow =
+      std::make_shared<ValuesPlan>(sc_narrow, std::vector<Row>{});
+  const Plan p_reordered =
+      std::make_shared<ValuesPlan>(sc_reordered, std::vector<Row>{});
+  const Plan p_disjoint =
+      std::make_shared<ValuesPlan>(sc_disjoint, std::vector<Row>{});
+  const Plan p_dup = std::make_shared<ValuesPlan>(sc_dup, std::vector<Row>{});
+
+  RuleContext rctx;
+  rctx.effective_dop = 1;
+  rctx.operator_memory_budget_bytes = size_t{64} << 20;
+
+  // 1. require_row_position must reject ImplSetOp (UPDATE/DELETE sources cannot
+  //    consume SetOperationPlan without valid RowPositions).
+  {
+    Memo memo;
+    const GroupId root = memo.Build({"tbl1"});
+    const GroupId b0 = memo.EnsureDerivedGroup({"tbl1"}, "or_union_branch:0:0");
+    const GroupId b1 = memo.EnsureDerivedGroup({"tbl1"}, "or_union_branch:0:1");
+    const LogicalExpression le{.operation = LogicalOperator::kUnionAll,
+                               .children = {b0, b1}};
+    PhysicalProperties req;
+    req.require_row_position = true;
+    const auto alts =
+        FindRule("set_operation")
+            .Apply(
+                memo, root, le,
+                {BestPlan{.plan = p_wide, .estimated_rows = 10.0, .group = b0},
+                 BestPlan{.plan = p_wide, .estimated_rows = 10.0, .group = b1}},
+                req, rctx);
+    EXPECT_TRUE(alts.empty());
+  }
+
+  // 2. General (non-or_union_branch) SetOperation rejects mismatched widths.
+  {
+    Memo memo;
+    const GroupId root = memo.Build({"tbl1"});
+    const GroupId b0 = memo.EnsureDerivedGroup({"tbl1"}, "branch_a");
+    const GroupId b1 = memo.EnsureDerivedGroup({"tbl1"}, "branch_b");
+    const LogicalExpression le{.operation = LogicalOperator::kUnionAll,
+                               .children = {b0, b1}};
+    const auto alts =
+        FindRule("set_operation")
+            .Apply(
+                memo, root, le,
+                {BestPlan{.plan = p_wide, .estimated_rows = 10.0, .group = b0},
+                 BestPlan{
+                     .plan = p_narrow, .estimated_rows = 10.0, .group = b1}},
+                PhysicalProperties{}, rctx);
+    EXPECT_TRUE(alts.empty());
+  }
+
+  // 3. or_union_branch UNION ALL aligns mismatched width & column order to the
+  //    common columns in first-branch order via ProjectionPlan.
+  {
+    Memo memo;
+    const GroupId root = memo.Build({"tbl1"});
+    const GroupId b0 = memo.EnsureDerivedGroup({"tbl1"}, "or_union_branch:0:0");
+    const GroupId b1 = memo.EnsureDerivedGroup({"tbl1"}, "or_union_branch:0:1");
+    const LogicalExpression le{.operation = LogicalOperator::kUnionAll,
+                               .children = {b0, b1}};
+    const auto alts =
+        FindRule("set_operation")
+            .Apply(
+                memo, root, le,
+                {BestPlan{.plan = p_wide, .estimated_rows = 10.0, .group = b0},
+                 BestPlan{
+                     .plan = p_reordered, .estimated_rows = 10.0, .group = b1}},
+                PhysicalProperties{}, rctx);
+    ASSERT_EQ(alts.size(), 1U);
+    ASSERT_EQ(alts[0].plan->NodeKind(), PlanKind::kSetOperation);
+    const auto& sop = static_cast<const SetOperationPlan&>(*alts[0].plan);
+    ASSERT_EQ(sop.Children().size(), 2U);
+    const Schema& s0 = sop.Children()[0]->GetSchema();
+    const Schema& s1 = sop.Children()[1]->GetSchema();
+    ASSERT_EQ(s0.ColumnCount(), 3U);
+    ASSERT_EQ(s1.ColumnCount(), 3U);
+    EXPECT_EQ(s0.GetColumn(0).Name().name, "u");
+    EXPECT_EQ(s0.GetColumn(1).Name().name, "c1");
+    EXPECT_EQ(s0.GetColumn(2).Name().name, "c2");
+    EXPECT_EQ(s1.GetColumn(0).Name().name, "u");
+    EXPECT_EQ(s1.GetColumn(1).Name().name, "c1");
+    EXPECT_EQ(s1.GetColumn(2).Name().name, "c2");
+  }
+
+  // 4. or_union_branch rejects disjoint schemas and duplicate column names.
+  {
+    Memo memo;
+    const GroupId root = memo.Build({"tbl1"});
+    const GroupId b0 = memo.EnsureDerivedGroup({"tbl1"}, "or_union_branch:0:0");
+    const GroupId b1 = memo.EnsureDerivedGroup({"tbl1"}, "or_union_branch:0:1");
+    const LogicalExpression le{.operation = LogicalOperator::kUnionAll,
+                               .children = {b0, b1}};
+    const auto empty_inter =
+        FindRule("set_operation")
+            .Apply(
+                memo, root, le,
+                {BestPlan{
+                     .plan = p_narrow, .estimated_rows = 10.0, .group = b0},
+                 BestPlan{
+                     .plan = p_disjoint, .estimated_rows = 10.0, .group = b1}},
+                PhysicalProperties{}, rctx);
+    EXPECT_TRUE(empty_inter.empty());
+
+    const auto amb =
+        FindRule("set_operation")
+            .Apply(
+                memo, root, le,
+                {BestPlan{
+                     .plan = p_narrow, .estimated_rows = 10.0, .group = b0},
+                 BestPlan{.plan = p_dup, .estimated_rows = 10.0, .group = b1}},
+                PhysicalProperties{}, rctx);
+    EXPECT_TRUE(amb.empty());
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

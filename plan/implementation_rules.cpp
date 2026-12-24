@@ -9830,8 +9830,135 @@ Alts ImplSkipScanDistinct(const RuleArgs& a) {
   return {std::move(alt)};
 }
 Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
-  if (a.ch.size() < 2) {
+  if (a.ch.size() < 2 || a.req.require_row_position) {
     return {};
+  }
+  std::vector<Plan> base_plans;
+  base_plans.reserve(a.ch.size());
+  for (const BP& ch : a.ch) {
+    if (!ch.plan) {
+      return {};
+    }
+    base_plans.push_back(ch.plan);
+  }
+  const auto is_or_union_branch = [&](size_t bi) {
+    const GroupId cg = ResolveChildGroup(a.m, a.ch[bi], a.le, bi);
+    return cg < a.m.GroupCount() &&
+           a.m.Get(cg).tag.starts_with("or_union_branch:");
+  };
+  const bool all_or_union_branches =
+      op == SetOperationKind::kUnionAll &&
+      rg::all_of(std::views::iota(size_t{0}, a.ch.size()), is_or_union_branch);
+  if (all_or_union_branches) {
+    const Schema& ref_sc = base_plans.front()->GetSchema();
+    const auto same_col_sig = [](const Column& lhs, const Column& rhs) {
+      return IdentifierEquals(lhs.Name().name, rhs.Name().name) &&
+             lhs.Type() == rhs.Type() && lhs.IsUnsigned() == rhs.IsUnsigned() &&
+             lhs.GetCollation() == rhs.GetCollation();
+    };
+    bool already_aligned = true;
+    for (size_t bi = 1; bi < base_plans.size() && already_aligned; ++bi) {
+      const Schema& csc = base_plans[bi]->GetSchema();
+      if (csc.ColumnCount() != ref_sc.ColumnCount()) {
+        already_aligned = false;
+        break;
+      }
+      for (size_t c = 0; c < ref_sc.ColumnCount(); ++c) {
+        if (!same_col_sig(ref_sc.GetColumn(c), csc.GetColumn(c))) {
+          already_aligned = false;
+          break;
+        }
+      }
+    }
+    if (!already_aligned) {
+      const auto find_unique_slot =
+          [&](const Schema& csc, const Column& target,
+              bool* ambiguous) -> std::optional<size_t> {
+        std::optional<size_t> match;
+        for (size_t s = 0; s < csc.ColumnCount(); ++s) {
+          if (!IdentifierEquals(csc.GetColumn(s).Name().name,
+                                target.Name().name)) {
+            continue;
+          }
+          if (match.has_value()) {
+            *ambiguous = true;
+            return std::nullopt;
+          }
+          if (!same_col_sig(csc.GetColumn(s), target)) {
+            return std::nullopt;
+          }
+          match = s;
+        }
+        return match;
+      };
+      std::vector<std::vector<size_t>> branch_slots(base_plans.size());
+      for (size_t r = 0; r < ref_sc.ColumnCount(); ++r) {
+        const Column& rc = ref_sc.GetColumn(r);
+        bool ref_dup = false;
+        for (size_t j = 0; j < ref_sc.ColumnCount(); ++j) {
+          if (j != r && IdentifierEquals(ref_sc.GetColumn(j).Name().name,
+                                         rc.Name().name)) {
+            ref_dup = true;
+            break;
+          }
+        }
+        if (ref_dup) {
+          return {};
+        }
+        std::vector<size_t> per_branch(base_plans.size(), 0);
+        per_branch[0] = r;
+        bool in_all = true;
+        for (size_t bi = 1; bi < base_plans.size(); ++bi) {
+          bool amb = false;
+          const auto slot =
+              find_unique_slot(base_plans[bi]->GetSchema(), rc, &amb);
+          if (amb) {
+            return {};
+          }
+          if (!slot.has_value()) {
+            in_all = false;
+            break;
+          }
+          per_branch[bi] = *slot;
+        }
+        if (in_all) {
+          for (size_t bi = 0; bi < base_plans.size(); ++bi) {
+            branch_slots[bi].push_back(per_branch[bi]);
+          }
+        }
+      }
+      if (branch_slots[0].empty()) {
+        return {};
+      }
+      for (size_t bi = 0; bi < base_plans.size(); ++bi) {
+        const Schema& csc = base_plans[bi]->GetSchema();
+        const auto& slots = branch_slots[bi];
+        bool identity = csc.ColumnCount() == slots.size();
+        for (size_t k = 0; k < slots.size() && identity; ++k) {
+          if (slots[k] != k) {
+            identity = false;
+          }
+        }
+        if (!identity) {
+          NEs proj;
+          proj.reserve(slots.size());
+          for (size_t s : slots) {
+            proj.emplace_back("", ColumnValueExp(csc.GetColumn(s).Name()));
+          }
+          base_plans[bi] = make_shared<ProjectionPlan>(
+              std::move(base_plans[bi]), std::move(proj));
+        }
+      }
+    }
+  }
+  const Schema& first_sc = base_plans.front()->GetSchema();
+  if (first_sc.ColumnCount() == 0) {
+    return {};
+  }
+  for (size_t bi = 1; bi < base_plans.size(); ++bi) {
+    if (base_plans[bi]->GetSchema().ColumnCount() != first_sc.ColumnCount()) {
+      return {};
+    }
   }
   std::vector<SortKey> okeys;
   Exprs oexprs;
@@ -9862,7 +9989,6 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
           {oexprs[i], asc[i], i < nf.size() ? nf[i] : std::nullopt, key_coll});
     }
   }
-  const Schema& first_sc = a.ch.front().plan->GetSchema();
   std::vector<int> key_slots;
   bool can_merge = !oexprs.empty();
   if (can_merge) {
@@ -9886,7 +10012,7 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   bool any_child_sorted = false;
   for (size_t bi = 0; bi < a.ch.size(); ++bi) {
     const BP& ch = a.ch[bi];
-    Plan p = ch.plan;
+    Plan p = base_plans[bi];
     raw_plans.push_back(p);
     if (can_merge) {
       const Schema& csc = p->GetSchema();
@@ -9960,7 +10086,7 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   double op_spill = 0.0;
   if (op != SO::kUnionAll) {
     const c::MemoryBudget hmem =
-        c::EffectiveMemoryBudget(a.ctx, a.ch.front().plan->GetSchema(),
+        c::EffectiveMemoryBudget(a.ctx, first_sc,
                                  c::DefaultPlannerOperatorMemoryBudgetBytes(
                                      a.ctx.concurrent_blocking_ops),
                                  64);
@@ -9969,11 +10095,13 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   const double op_cost = op_cpu + op_spill;
   std::vector<SetOperationPlan::BranchCardInput> card_inputs;
   card_inputs.reserve(a.ch.size());
-  for (const BP& ch : a.ch) {
+  for (size_t bi = 0; bi < a.ch.size(); ++bi) {
+    const BP& ch = a.ch[bi];
+    const Plan& bp = base_plans[bi];
     card_inputs.push_back(SetOperationPlan::BranchCardInput{
         .rows = RowEstimate(ch.estimated_rows),
-        .stats = ch.plan ? &ch.plan->GetStats() : nullptr,
-        .schema = ch.plan ? &ch.plan->GetSchema() : nullptr});
+        .stats = bp ? &bp->GetStats() : nullptr,
+        .schema = bp ? &bp->GetSchema() : nullptr});
   }
   const double out_rows =
       op == SO::kUnionAll
@@ -10031,8 +10159,8 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
         domains_ok = false;
         break;
       }
-      for (size_t bi = 1; bi < a.ch.size(); ++bi) {
-        const Schema& csc = a.ch[bi].plan->GetSchema();
+      for (size_t bi = 1; bi < base_plans.size(); ++bi) {
+        const Schema& csc = base_plans[bi]->GetSchema();
         if (csc.ColumnCount() != width ||
             !same_set_domain(csc.GetColumn(c), fc)) {
           domains_ok = false;
@@ -10116,7 +10244,8 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
         double merge_st = 0.0;
         for (size_t bi = 0; bi < a.ch.size(); ++bi) {
           const BP& ch = a.ch[bi];
-          const Schema& csc = ch.plan->GetSchema();
+          const Plan& bp = base_plans[bi];
+          const Schema& csc = bp->GetSchema();
           Exprs cexprs;
           std::vector<Collation> ccolls;
           cexprs.reserve(width);
@@ -10132,7 +10261,7 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
           }
           const GroupId cg = ResolveChildGroup(a.m, ch, a.le, bi);
           if (!all_preordered ||
-              !OrderSatisfiedWithDfsa(&a.m, cg, ch.plan, cexprs, co.asc, co.nf,
+              !OrderSatisfiedWithDfsa(&a.m, cg, bp, cexprs, co.asc, co.nf,
                                       &ccolls)) {
             all_preordered = false;
             break;
