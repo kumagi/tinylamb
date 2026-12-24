@@ -4647,16 +4647,20 @@ bool GetDomainMinMax(const ColumnStats& stats, const Value** lo_out,
   return false;
 }
 
-// Extrapolates expected rows in `(dom_hi, dom_hi + avg_step * ext_rows]` for
-// ascending / strongly correlated numeric/temporal columns when uncommitted-to-
-// stats mutations exist (fixes Q49 OOR range underestimation after appends).
-double ExtrapolateAscendingOorRows(const ColumnStats& stats,
-                                   const std::optional<Value>& lower,
-                                   const std::optional<Value>& upper,
-                                   uint64_t mod_count) noexcept {
-  if (mod_count == 0 || stats.Unmeasured() || stats.NonNullCount() == 0 ||
-      stats.Distinct() < 10 || !IsGapMetricType(stats.Type()) ||
-      (!stats.IsNonDecreasing() && stats.Correlation() < 0.9)) {
+// Extrapolates expected rows outside `[dom_lo, dom_hi]` when unanalyzed
+// committed mutations exist (`mod_count > 0`):
+//  - For ascending / strongly correlated gap-metric columns, projects linear
+//    velocity over `(dom_hi, dom_hi + avg_step * ext_rows]`.
+//  - For non-ascending columns, allocates a smooth decaying share of
+//  `mod_count`
+//    to queries reaching above `dom_hi` (or pure lower-OOR below `dom_lo`) so
+//    appended out-of-range predicates do not collapse to 1 row.
+double ExtrapolateOorRangeRows(const ColumnStats& stats,
+                               const std::optional<Value>& lower,
+                               bool lower_inc,
+                               const std::optional<Value>& upper,
+                               bool upper_inc, uint64_t mod_count) noexcept {
+  if (mod_count == 0 || stats.Unmeasured() || stats.NonNullCount() == 0) {
     return 0.0;
   }
   const Value* dom_lo = nullptr;
@@ -4664,50 +4668,186 @@ double ExtrapolateAscendingOorRows(const ColumnStats& stats,
   if (!GetDomainMinMax(stats, &dom_lo, &dom_hi)) {
     return 0.0;
   }
-  const long double p_lo = Position(*dom_lo, 0, 0);
-  const long double p_hi = Position(*dom_hi, 0, 0);
-  const long double span = p_hi - p_lo;
-  if (!std::isfinite(p_lo) || !std::isfinite(p_hi) || !std::isfinite(span) ||
-      !(span > 0.0L)) {
-    return 0.0;
-  }
-  const double ext_rows =
-      stats.IsNonDecreasing() ? Dbl(mod_count) : (0.5 * Dbl(mod_count));
-  if (!(ext_rows > 0.0)) {
-    return 0.0;
-  }
-  const long double avg_step = span / static_cast<long double>(std::max<size_t>(
-                                          1, stats.Distinct() - 1));
-  const long double ext_span = avg_step * static_cast<long double>(ext_rows);
-  if (!std::isfinite(ext_span) || !(ext_span > 0.0L)) {
-    return 0.0;
-  }
-  const long double ext_hi = p_hi + ext_span;
-  long double a = p_hi;
-  if (lower.has_value()) {
-    const long double ql = Position(*lower, 0, 0);
-    if (std::isnan(ql) || ql >= ext_hi) {
+  const Collation coll = CollationOf(stats.CollationId());
+  if (lower.has_value() && upper.has_value()) {
+    const int c = CompareUnderCollation(*upper, *lower, coll);
+    if (c < 0 || (c == 0 && (!lower_inc || !upper_inc))) {
       return 0.0;
     }
-    if (ql > p_hi) {
-      a = ql;
+  }
+  if (IsGapMetricType(stats.Type()) && stats.Distinct() >= 10 &&
+      (stats.IsNonDecreasing() || stats.Correlation() >= 0.9)) {
+    const long double p_lo = Position(*dom_lo, 0, 0);
+    const long double p_hi = Position(*dom_hi, 0, 0);
+    const long double span = p_hi - p_lo;
+    if (!std::isfinite(p_lo) || !std::isfinite(p_hi) || !std::isfinite(span) ||
+        !(span > 0.0L)) {
+      return 0.0;
+    }
+    const double ext_rows =
+        stats.IsNonDecreasing() ? Dbl(mod_count) : (0.5 * Dbl(mod_count));
+    if (!(ext_rows > 0.0)) {
+      return 0.0;
+    }
+    const long double avg_step =
+        span /
+        static_cast<long double>(std::max<size_t>(1, stats.Distinct() - 1));
+    const long double ext_span = avg_step * static_cast<long double>(ext_rows);
+    if (!std::isfinite(ext_span) || !(ext_span > 0.0L)) {
+      return 0.0;
+    }
+    const long double ext_hi = p_hi + ext_span;
+    long double a = p_hi;
+    if (lower.has_value()) {
+      const long double ql = Position(*lower, 0, 0);
+      if (std::isnan(ql) || ql >= ext_hi) {
+        return 0.0;
+      }
+      if (ql > p_hi) {
+        a = ql;
+      }
+    }
+    long double b = ext_hi;
+    if (upper.has_value()) {
+      const long double qu = Position(*upper, 0, 0);
+      if (std::isnan(qu) || qu <= p_hi) {
+        return 0.0;
+      }
+      if (qu < ext_hi) {
+        b = qu;
+      }
+    }
+    if (!(b > a)) {
+      return 0.0;
+    }
+    const double frac = std::clamp(Dbl((b - a) / ext_span), 0.0, 1.0);
+    return ext_rows * frac;
+  }
+
+  const double nn = Dbl(stats.NonNullCount());
+  const double eff_mod =
+      Dbl(mod_count) * (nn / std::max(1.0, nn + Dbl(stats.NullCount())));
+  if (!(eff_mod > 0.0)) {
+    return 0.0;
+  }
+  double ext_above = 0.0;
+  if (lower.has_value() && (!upper.has_value() ||
+                            CompareUnderCollation(*upper, *dom_hi, coll) > 0)) {
+    if (IsGapMetricType(stats.Type())) {
+      const long double p_lo = Position(*dom_lo, 0, 0);
+      const long double p_hi = Position(*dom_hi, 0, 0);
+      const long double span = p_hi - p_lo;
+      const long double ql = Position(*lower, 0, 0);
+      if (std::isfinite(p_lo) && std::isfinite(p_hi) && std::isfinite(ql)) {
+        const double overshoot =
+            ql > p_hi ? (span > 0.0L ? Dbl((ql - p_hi) / span) : 1.0) : 0.0;
+        const double decay =
+            1.0 / (1.0 + (0.25 * std::log1p(std::max(0.0, overshoot))));
+        if (!upper.has_value()) {
+          ext_above = 0.5 * eff_mod * decay;
+        } else {
+          const long double qu = Position(*upper, 0, 0);
+          if (std::isfinite(qu) && qu > p_hi) {
+            const long double a = std::max(ql, p_hi);
+            const long double w = qu - a;
+            if (w > 0.0L) {
+              const long double ref_span = span > 0.0L ? span : 1.0L;
+              const double min_frac =
+                  1.0 / Dbl(std::max<size_t>(1, stats.Distinct()));
+              const double width_frac =
+                  std::clamp(Dbl(w / ref_span), min_frac, 1.0);
+              ext_above = 0.5 * eff_mod * width_frac * decay;
+            }
+          }
+        }
+      }
+    } else {
+      ext_above = upper.has_value() ? (0.25 * eff_mod) : (0.5 * eff_mod);
     }
   }
-  long double b = ext_hi;
+  double ext_below = 0.0;
   if (upper.has_value()) {
-    const long double qu = Position(*upper, 0, 0);
-    if (std::isnan(qu) || qu <= p_hi) {
-      return 0.0;
-    }
-    if (qu < ext_hi) {
-      b = qu;
+    const int u_vs_lo = CompareUnderCollation(*upper, *dom_lo, coll);
+    const bool touches_below =
+        u_vs_lo < 0 || (u_vs_lo == 0 && !upper_inc) ||
+        (lower.has_value() && CompareUnderCollation(*lower, *dom_lo, coll) < 0);
+    if (touches_below) {
+      if (IsGapMetricType(stats.Type())) {
+        const long double p_lo = Position(*dom_lo, 0, 0);
+        const long double p_hi = Position(*dom_hi, 0, 0);
+        const long double span = p_hi - p_lo;
+        const long double qu = Position(*upper, 0, 0);
+        if (std::isfinite(p_lo) && std::isfinite(p_hi) && std::isfinite(qu)) {
+          const double overshoot =
+              qu < p_lo ? (span > 0.0L ? Dbl((p_lo - qu) / span) : 1.0) : 0.0;
+          const double decay =
+              1.0 / (1.0 + (0.25 * std::log1p(std::max(0.0, overshoot))));
+          if (!lower.has_value()) {
+            ext_below = 0.25 * eff_mod * decay;
+          } else {
+            const long double ql = Position(*lower, 0, 0);
+            if (std::isfinite(ql) && ql < p_lo) {
+              const long double b = std::min(qu, p_lo);
+              const long double w = b - ql;
+              if (w > 0.0L) {
+                const long double ref_span = span > 0.0L ? span : 1.0L;
+                const double min_frac =
+                    1.0 / Dbl(std::max<size_t>(1, stats.Distinct()));
+                const double width_frac =
+                    std::clamp(Dbl(w / ref_span), min_frac, 1.0);
+                ext_below = 0.25 * eff_mod * width_frac * decay;
+              }
+            }
+          }
+        }
+      } else {
+        ext_below = lower.has_value() ? (0.125 * eff_mod) : (0.25 * eff_mod);
+      }
     }
   }
-  if (!(b > a)) {
+  return std::min(eff_mod, ext_above + ext_below);
+}
+
+// Extrapolates expected rows for an out-of-range equality predicate `col = val`
+// when `EstimateEqual(val) == 0` and unanalyzed mutations (`mod_count > 0`)
+// exist. Preserves exact 1-row estimates on unique / PK columns while avoiding
+// 1-row collapse on bulk-appended non-unique values.
+double ExtrapolateOorEqualRows(const ColumnStats& stats, const Value& val,
+                               uint64_t mod_count, bool is_unique) noexcept {
+  if (mod_count == 0 || stats.Unmeasured() || stats.NonNullCount() == 0 ||
+      IsDoubleNaN(val)) {
     return 0.0;
   }
-  const double frac = std::clamp(Dbl((b - a) / ext_span), 0.0, 1.0);
-  return ext_rows * frac;
+  const Value* dom_lo = nullptr;
+  const Value* dom_hi = nullptr;
+  if (!GetDomainMinMax(stats, &dom_lo, &dom_hi)) {
+    return 0.0;
+  }
+  const Collation coll = CollationOf(stats.CollationId());
+  if (CompareUnderCollation(val, *dom_lo, coll) >= 0 &&
+      CompareUnderCollation(val, *dom_hi, coll) <= 0) {
+    return 0.0;
+  }
+  const double nn = Dbl(stats.NonNullCount());
+  const double eff_mod =
+      Dbl(mod_count) * (nn / std::max(1.0, nn + Dbl(stats.NullCount())));
+  if (!(eff_mod > 0.0)) {
+    return 0.0;
+  }
+  if (is_unique || stats.Distinct() >= stats.NonNullCount()) {
+    return std::min(1.0, eff_mod);
+  }
+  const double avg_freq = nn / Dbl(std::max<size_t>(1, stats.Distinct()));
+  const double base = std::max(avg_freq, std::sqrt(eff_mod));
+  return std::clamp(base, 1.0, std::max(1.0, 0.5 * eff_mod));
+}
+
+bool IsUniqueSchemaCol(const Schema& schema, size_t col_idx) noexcept {
+  if (col_idx >= schema.ColumnCount()) {
+    return false;
+  }
+  const auto ct = schema.GetColumn(col_idx).GetConstraint().ctype;
+  return ct == Constraint::kPrimaryKey || ct == Constraint::kUnique;
 }
 
 double UniformLessThanProb(long double a, long double b, long double c,
@@ -4732,13 +4872,11 @@ double UniformLessThanProb(long double a, long double b, long double c,
   return std::clamp(Dbl(left_prob + mid_prob), 0.0, 1.0);
 }
 
-double ColumnConstantSelectivity(const ColumnStats& stats, size_t rows,
-                                 BinaryOperation op, const Value& raw_value,
-                                 bool* is_blind_fallback = nullptr,
-                                 bool apply_oor_floor = true,
-                                 bool schema_unsigned = false,
-                                 bool is_sampled = false,
-                                 uint64_t mod_count = 0) {
+double ColumnConstantSelectivity(
+    const ColumnStats& stats, size_t rows, BinaryOperation op,
+    const Value& raw_value, bool* is_blind_fallback = nullptr,
+    bool apply_oor_floor = true, bool schema_unsigned = false,
+    bool is_sampled = false, uint64_t mod_count = 0, bool is_unique = false) {
   if (raw_value.IsNull()) {
     return 0.0;
   }
@@ -4796,7 +4934,11 @@ double ColumnConstantSelectivity(const ColumnStats& stats, size_t rows,
     }
     double count = 0.0;
     if (cb.op == BinaryOperation::kEquals) {
-      count = floor_if_oor(stats.EstimateEqual(cb.value));
+      double eq = stats.EstimateEqual(cb.value);
+      if (eq == 0.0 && mod_count > 0) {
+        eq = ExtrapolateOorEqualRows(stats, cb.value, mod_count, is_unique);
+      }
+      count = floor_if_oor(std::min(nn, eq));
     } else if (cb.op == BinaryOperation::kNotEquals) {
       const double eq = stats.EstimateEqual(cb.value);
       count = floor_if_oor(std::max(0.0, nn - eq));
@@ -4805,10 +4947,12 @@ double ColumnConstantSelectivity(const ColumnStats& stats, size_t rows,
           is_upper ? std::nullopt : std::optional<Value>(cb.value);
       const std::optional<Value> hi =
           is_upper ? std::optional<Value>(cb.value) : std::nullopt;
+      const bool lo_inc = is_upper ? false : inc;
+      const bool hi_inc = is_upper ? inc : false;
       const double raw_cnt =
-          stats.EstimateRange(lo, is_upper ? false : inc, hi,
-                              is_upper ? inc : false) +
-          ExtrapolateAscendingOorRows(stats, lo, hi, mod_count);
+          std::min(nn, stats.EstimateRange(lo, lo_inc, hi, hi_inc) +
+                           ExtrapolateOorRangeRows(stats, lo, lo_inc, hi,
+                                                   hi_inc, mod_count));
       count = floor_if_oor(raw_cnt);
     }
     return ClampProbability(count / Dbl(rows));
@@ -6147,10 +6291,13 @@ double EstimateColumnConjuncts(const TableStatistics& table,
       }
     }
     double cnt =
-        any_range ? (stats.EstimateRange(lower, lower_inc, upper, upper_inc) +
-                     ExtrapolateAscendingOorRows(stats, lower, upper,
-                                                 table.ModificationCount()))
-                  : nn;
+        any_range
+            ? std::min(nn,
+                       stats.EstimateRange(lower, lower_inc, upper, upper_inc) +
+                           ExtrapolateOorRangeRows(stats, lower, lower_inc,
+                                                   upper, upper_inc,
+                                                   table.ModificationCount()))
+            : nn;
     const std::vector<size_t> distinct_neq =
         FirstDistinctValueIndices(neq_vals, coll);
     bool subtracted_any = false;
@@ -7032,9 +7179,21 @@ double EstimatePredicate(const TableStatistics& table,
       cand.push_back(std::move(cb.value));
     }
     const std::vector<size_t> distinct = FirstDistinctValueIndices(cand, coll);
+    const bool is_unique =
+        IsUniqueSchemaCol(schema, static_cast<size_t>(offset));
     double total_eq = 0.0;
+    double oor_eq_sum = 0.0;
     for (const size_t i : distinct) {
-      total_eq += st.EstimateEqual(cand[i]);
+      const double eq = st.EstimateEqual(cand[i]);
+      if (eq > 0.0) {
+        total_eq += eq;
+      } else if (table.ModificationCount() > 0) {
+        oor_eq_sum += ExtrapolateOorEqualRows(
+            st, cand[i], table.ModificationCount(), is_unique);
+      }
+    }
+    if (oor_eq_sum > 0.0) {
+      total_eq += std::min(oor_eq_sum, Dbl(table.ModificationCount()));
     }
     if (distinct.empty() && unknown_items == 0) {
       return 0.0;
@@ -7372,7 +7531,8 @@ double EstimatePredicate(const TableStatistics& table,
             st, table.Rows(), BinaryOperation::kEquals, v, nullptr, true,
             static_cast<size_t>(off) < schema.ColumnCount() &&
                 schema.GetColumn(static_cast<size_t>(off)).IsUnsigned(),
-            table.IsSampled(), table.ModificationCount());
+            table.IsSampled(), table.ModificationCount(),
+            IsUniqueSchemaCol(schema, static_cast<size_t>(off)));
       }
       return is_distinct ? ClampProbability(1.0 - eq_prob)
                          : ClampProbability(eq_prob);
@@ -7398,7 +7558,8 @@ double EstimatePredicate(const TableStatistics& table,
         is_blind_fallback, true,
         col_idx < schema.ColumnCount() &&
             schema.GetColumn(col_idx).IsUnsigned(),
-        table.IsSampled(), table.ModificationCount());
+        table.IsSampled(), table.ModificationCount(),
+        IsUniqueSchemaCol(schema, col_idx));
   }
   if (binary.Left()->Type() == TypeTag::kColumnValue &&
       binary.Right()->Type() == TypeTag::kColumnValue &&

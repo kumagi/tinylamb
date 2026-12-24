@@ -4886,4 +4886,111 @@ TEST(StatsV9CollectionTest,
   EXPECT_LT(filtered.Rows(), 105U);
 }
 
+TEST(StatsV9CollectionTest,
+     NonAscendingAndEqualityOorAppendExtrapolationAvoidsOneRowCollapse) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "oor_non_asc_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc(
+      "events",
+      {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("unif_v", ValueType::kInt64), Column("cat", ValueType::kInt64),
+       Column("dbl_v", ValueType::kDouble)});
+  constexpr int64_t kBaseRows = 3000;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < kBaseRows; ++i) {
+      const int64_t unif_v = (i * 37) % 1000;
+      const int64_t cat = (i * 13) % 50;
+      const double dbl_v = static_cast<double>((i * 29) % 1000);
+      ASSERT_SUCCESS(tbl.Insert(ctx.txn_, Row({Value(i), Value(unif_v),
+                                               Value(cat), Value(dbl_v)}))
+                         .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "events"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  // Baseline with 0 mutations: OOR predicates stay at the 1-row floor.
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "events"));
+    EXPECT_EQ(st.ModificationCount(), 0U);
+    const double base_unif =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kGreaterThanEquals,
+                                    ConstantValueExp(Value(int64_t{1000}))));
+    EXPECT_LE(base_unif, 2.0);
+    const double base_cat_eq =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("cat")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{9999}))));
+    EXPECT_LE(base_cat_eq, 2.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Record +33% unanalyzed inserts (+1000 rows).
+  db->RecordTableDmlCommitted("events", 1000);
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "events"));
+    EXPECT_EQ(st.ModificationCount(), 1000U);
+
+    // Non-ascending upper OOR ranges extrapolate ~0.5 * mod_count instead of 1.
+    const double unif_oor =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kGreaterThanEquals,
+                                    ConstantValueExp(Value(int64_t{1000}))));
+    EXPECT_GT(unif_oor, 300.0);
+    EXPECT_LE(unif_oor, 600.0);
+
+    const double dbl_oor =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("dbl_v")),
+                                    BinaryOperation::kGreaterThan,
+                                    ConstantValueExp(Value(1000.0))));
+    EXPECT_GT(dbl_oor, 300.0);
+    EXPECT_LE(dbl_oor, 600.0);
+
+    // Non-unique OOR equality `cat = 9999` avoids collapsing to 1 row
+    // (avg_freq = 3000 / 50 = 60).
+    const double cat_eq =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("cat")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{9999}))));
+    EXPECT_GE(cat_eq, 30.0);
+    EXPECT_LE(cat_eq, 500.0);
+
+    // Unique PK OOR equality `id = 3000` stays at 1.0 row.
+    const double pk_eq =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("id")),
+                                    BinaryOperation::kEquals,
+                                    ConstantValueExp(Value(int64_t{3000}))));
+    EXPECT_NEAR(pk_eq, 1.0, 0.5);
+
+    // In-domain query `unif_v < 100` is unaffected (~10% of 3000 = 300).
+    const double in_dom =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kLessThan,
+                                    ConstantValueExp(Value(int64_t{100}))));
+    EXPECT_NEAR(in_dom, 300.0, 40.0);
+
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  db->DeleteAll();
+}
+
 }  // namespace tinylamb
