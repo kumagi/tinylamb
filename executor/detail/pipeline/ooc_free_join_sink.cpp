@@ -335,6 +335,7 @@ struct OocFreeJoinState::AtomTrieTable {
 struct OocFreeJoinState::AtomData {
   ooc::TupleRowLayout layout;
   std::optional<ooc::TupleDataCollection> tuples;
+  size_t spilled_blocks{0};
   std::vector<const uint8_t*> ptrs;
   std::unique_ptr<SpillableStore> spill_store;
   std::vector<AtomTrieGroup> groups;
@@ -352,11 +353,34 @@ struct OocFreeJoinState::AtomData {
     FreeContainer(tables);
     FreeContainer(ptrs);
     tuples.reset();
+    spilled_blocks = 0;
     spill_store.reset();
     cache.reset();
     guard.reset();
   }
 };
+
+Status SpillAtomTuplesLocked(PipelineContext* ctx,
+                             OocFreeJoinState::AtomData& atom) {
+  if (atom.tuples.has_value() && !atom.tuples->Empty()) {
+    TileArena spill_arena(nullptr, TileArenaBilling::kExternallyAccounted);
+    const size_t block_count = atom.tuples->BlockCount();
+    while (atom.spilled_blocks < block_count) {
+      RETURN_IF_FAIL(PollFjCancel(ctx, atom.spilled_blocks));
+      spill_arena.Reset();
+      TileView bt;
+      RETURN_IF_FAIL(atom.tuples->ScatterBlockToTile(
+          atom.spilled_blocks, spill_arena, &bt, /*copy_strings=*/true));
+      RETURN_IF_FAIL(atom.spill_store->AppendTile(bt));
+      ++atom.spilled_blocks;
+    }
+  }
+  atom.tuples.reset();
+  atom.spilled_blocks = 0;
+  atom.cache.reset();
+  atom.guard.reset();
+  return Status::kSuccess;
+}
 
 OocFreeJoinState::OocFreeJoinState(OocFreeJoinSpec spec_in)
     : spec(std::move(spec_in)) {
@@ -514,19 +538,7 @@ Status OocFreeJoinAtomSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
       return Status::kSuccess;
     }));
   }
-  if (atom.tuples.has_value() && !atom.tuples->Empty()) {
-    TileArena spill_arena(nullptr, TileArenaBilling::kExternallyAccounted);
-    for (size_t b = 0; b < atom.tuples->BlockCount(); ++b) {
-      RETURN_IF_FAIL(PollFjCancel(ctx, b));
-      spill_arena.Reset();
-      TileView bt;
-      RETURN_IF_FAIL(atom.tuples->ScatterBlockToTile(b, spill_arena, &bt,
-                                                     /*copy_strings=*/true));
-      RETURN_IF_FAIL(atom.spill_store->AppendTile(bt));
-    }
-  }
-  atom.tuples.reset();
-  atom.cache.reset();
+  RETURN_IF_FAIL(SpillAtomTuplesLocked(ctx, atom));
   if (spill_req) {
     RETURN_IF_FAIL(atom.spill_store->ForceSpill());
   }
@@ -558,19 +570,7 @@ Status OocFreeJoinAtomSink::OnSpillRequested(PipelineContext* ctx) {
       return Status::kSuccess;
     }));
   }
-  if (atom.tuples.has_value() && !atom.tuples->Empty()) {
-    TileArena spill_arena(nullptr, TileArenaBilling::kExternallyAccounted);
-    for (size_t b = 0; b < atom.tuples->BlockCount(); ++b) {
-      RETURN_IF_FAIL(PollFjCancel(ctx, b));
-      spill_arena.Reset();
-      TileView bt;
-      RETURN_IF_FAIL(atom.tuples->ScatterBlockToTile(b, spill_arena, &bt,
-                                                     /*copy_strings=*/true));
-      RETURN_IF_FAIL(atom.spill_store->AppendTile(bt));
-    }
-  }
-  atom.tuples.reset();
-  atom.cache.reset();
+  RETURN_IF_FAIL(SpillAtomTuplesLocked(ctx, atom));
   return atom.spill_store->ForceSpill();
 }
 
@@ -588,6 +588,7 @@ StatusOr<std::shared_ptr<PipelineSource>> OocFreeJoinAtomSink::Finalize(
   std::lock_guard<std::mutex> lk(state_->mu);
   auto& atom = *state_->atoms[atom_idx_];
   if (atom.spill_store != nullptr) {
+    RETURN_IF_FAIL(SpillAtomTuplesLocked(ctx, atom));
     RETURN_IF_FAIL(atom.spill_store->Seal());
   }
   atom.row_count = (atom.spill_store ? atom.spill_store->RowCount() : 0) +
