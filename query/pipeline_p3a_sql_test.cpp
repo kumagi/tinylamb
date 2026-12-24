@@ -388,7 +388,8 @@ TEST_F(PipelineP3aSqlTest, G5TempLimitFaultAndMemoryCoordinatorSharing) {
                       /*columnar_limit_bytes=*/0, /*check_rss_pressure=*/false);
   const size_t qmax = budget.EffectivePoolMaxBytes(MemoryPoolKind::kQuery);
   ASSERT_GT(qmax, 64ULL << 10);
-  // Fill the query pool so less than the 64 KiB blocking minimum remains.
+  // Fill the query pool with in-use credit so less than the 64 KiB blocking
+  // minimum remains; MB-1 synchronously reclaims unconsumed grant credit.
   std::vector<QueryMemoryGrant> held_grants;
   while (true) {
     const size_t avail = budget.Available();
@@ -401,6 +402,7 @@ TEST_F(PipelineP3aSqlTest, G5TempLimitFaultAndMemoryCoordinatorSharing) {
     if (!g.HasValue()) {
       break;
     }
+    ASSERT_TRUE(g.Value().TryConsume(g.Value().GrantedBytes()));
     held_grants.push_back(std::move(g.Value()));
   }
   ASSERT_FALSE(held_grants.empty());
@@ -414,6 +416,9 @@ TEST_F(PipelineP3aSqlTest, G5TempLimitFaultAndMemoryCoordinatorSharing) {
   // Verify DOP scaling responds to tight operator budget.
   EXPECT_EQ(QueryMemoryGrant::ComputeEffectiveDop(8, 1ULL << 20, 512ULL << 10),
             2U);
+  for (auto& g : held_grants) {
+    g.ReleaseConsumed(g.UsedBytes());
+  }
   held_grants.clear();
   const auto ok_after =
       Run("SELECT f_id FROM fact ORDER BY f_key DESC, f_id ASC LIMIT 3;");
