@@ -3950,6 +3950,13 @@ struct CdcJoinBlock {
     Col mark_column{};
     bool mark_null_aware{false};
   };
+  struct SplitInnerEdge {
+    size_t pred_id{0};
+    plan_ir::RelBitSet ses;
+    plan_ir::RelBitSet left;
+    plan_ir::RelBitSet right;
+    double selectivity{0.1};
+  };
   std::vector<GroupId> leaf_groups;
   std::vector<StrVec> leaf_rels;
   std::vector<uint8_t> leaf_in_root_rels;
@@ -3959,6 +3966,7 @@ struct CdcJoinBlock {
   std::vector<Expr> preds;
   std::vector<MarkMeta> pred_mark_meta;
   std::vector<StrVec> pred_scopes;
+  FlatHashMap<size_t, std::vector<SplitInnerEdge>> split_inner_edges;
   StrVec all_rels;
   bool has_non_inner{false};
   bool has_any_pred{false};
@@ -4193,6 +4201,9 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
   // `unsafe_pred`, and record per-predicate relation scopes. Fail closed on any
   // unmapped or ambiguous column reference.
   std::unordered_map<const join_order::CdcNode*, StrVec> node_rels;
+  std::unordered_map<const join_order::CdcNode*, plan_ir::RelBitSet>
+      subtree_leaf_bits;
+  std::unordered_map<const join_order::CdcNode*, bool> subtree_non_inner;
   std::unordered_map<const join_order::CdcNode*,
                      FlatHashMap<std::string, std::optional<size_t>>>
       subtree_marks;
@@ -4202,6 +4213,19 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
       return blk.leaf_rels[static_cast<size_t>(n->rel_idx)];
     }
     return node_rels.at(n);
+  };
+  auto get_node_leaf_bits =
+      [&](const join_order::CdcNode* n) -> plan_ir::RelBitSet {
+    if (n->rel_idx >= 0) {
+      return plan_ir::RelBitSet::Single(static_cast<size_t>(n->rel_idx));
+    }
+    return subtree_leaf_bits.at(n);
+  };
+  auto node_has_non_inner = [&](const join_order::CdcNode* n) -> bool {
+    if (n->rel_idx >= 0) {
+      return false;
+    }
+    return subtree_non_inner.at(n);
   };
   auto resolve_unqualified_leaf =
       [&](const Col& col, const StrVec& scope) -> std::optional<size_t> {
@@ -4339,11 +4363,113 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
     rec.node->ses = std::move(ses);
     rec.node->unsafe_pred = IsUnsafeCdcPredicate(m, pred, scope);
     rec.node->selectivity = EstimateEdgeSelectivity(m, pred, lrows, rrows);
-    blk.preds.push_back(std::move(pred));
+    blk.preds.push_back(pred);
     blk.pred_mark_meta.push_back(
         CdcJoinBlock::MarkMeta{.mark_column = rec.chosen->mark_column,
                                .mark_null_aware = rec.chosen->mark_null_aware});
     blk.pred_scopes.push_back(scope);
+
+    const plan_ir::RelBitSet left_leaf_bits =
+        get_node_leaf_bits(rec.node->left.get());
+    const plan_ir::RelBitSet right_leaf_bits =
+        get_node_leaf_bits(rec.node->right.get());
+    const bool cur_has_non_inner = rec.node->kind != JoinKind::kInner ||
+                                   node_has_non_inner(rec.node->left.get()) ||
+                                   node_has_non_inner(rec.node->right.get());
+
+    // Split conjunctive AND predicates on pure inner-join subtrees into
+    // individual binary edges so `{A, B} <-> {C}` does not block reordering
+    // (while keeping the full combined TES on `rec.node` so any ancestor outer
+    // join still receives complete conflict rules).
+    if (!cur_has_non_inner && !rec.node->unsafe_pred && pred &&
+        rec.node->required_pred_ids.empty()) {
+      const auto conjs = SplitConjuncts(pred);
+      if (conjs.size() >= 2) {
+        struct PendingSplit {
+          Expr expr;
+          plan_ir::RelBitSet ses;
+          plan_ir::RelBitSet left;
+          plan_ir::RelBitSet right;
+          double selectivity{0.1};
+        };
+        std::vector<PendingSplit> pending;
+        pending.reserve(conjs.size());
+        bool can_split = true;
+        for (const Expr& c : conjs) {
+          if (!c || IsUnsafeCdcPredicate(m, c, scope)) {
+            can_split = false;
+            break;
+          }
+          plan_ir::RelBitSet c_ses;
+          for (const Col& col : c->TouchedColumns()) {
+            if (!col.schema.empty()) {
+              const auto it = rel_to_leaf.find(col.schema);
+              if (it == rel_to_leaf.end()) {
+                can_split = false;
+                break;
+              }
+              c_ses.Set(it->second);
+              continue;
+            }
+            if (pred_marks.contains(AsciiToLower(col.name))) {
+              can_split = false;
+              break;
+            }
+            const auto leaf = resolve_unqualified_leaf(col, scope);
+            if (!leaf.has_value()) {
+              can_split = false;
+              break;
+            }
+            c_ses.Set(*leaf);
+          }
+          if (!can_split || c_ses.PopCount() != 2 ||
+              c_ses.Disjoint(left_leaf_bits) ||
+              c_ses.Disjoint(right_leaf_bits)) {
+            can_split = false;
+            break;
+          }
+          const plan_ir::RelBitSet c_left = c_ses.Intersect(left_leaf_bits);
+          const plan_ir::RelBitSet c_right = c_ses.Intersect(right_leaf_bits);
+          if (c_left.PopCount() != 1 || c_right.PopCount() != 1) {
+            can_split = false;
+            break;
+          }
+          const size_t li = *c_left.MinBit();
+          const size_t ri = *c_right.MinBit();
+          const double cl_rows =
+              li < blk.leaf_rows.size() ? blk.leaf_rows[li] : lrows;
+          const double cr_rows =
+              ri < blk.leaf_rows.size() ? blk.leaf_rows[ri] : rrows;
+          pending.push_back(PendingSplit{
+              .expr = c,
+              .ses = std::move(c_ses),
+              .left = c_left,
+              .right = c_right,
+              .selectivity = EstimateEdgeSelectivity(m, c, cl_rows, cr_rows),
+          });
+        }
+        if (can_split && pending.size() >= 2) {
+          std::vector<CdcJoinBlock::SplitInnerEdge> splits;
+          splits.reserve(pending.size());
+          for (PendingSplit& sp : pending) {
+            const size_t sp_pid = blk.preds.size();
+            blk.preds.push_back(std::move(sp.expr));
+            blk.pred_mark_meta.push_back(CdcJoinBlock::MarkMeta{});
+            blk.pred_scopes.push_back(scope);
+            splits.push_back(CdcJoinBlock::SplitInnerEdge{
+                .pred_id = sp_pid,
+                .ses = std::move(sp.ses),
+                .left = std::move(sp.left),
+                .right = std::move(sp.right),
+                .selectivity = sp.selectivity,
+            });
+          }
+          blk.split_inner_edges.emplace(pid, std::move(splits));
+        }
+      }
+    }
+    subtree_leaf_bits.emplace(rec.node, left_leaf_bits.Union(right_leaf_bits));
+    subtree_non_inner.emplace(rec.node, cur_has_non_inner);
 
     // Propagate output-visible kMark columns only (semi/anti/mark hide RHS).
     // Fail closed if two visible kMark joins share an output column name,
@@ -4438,6 +4564,121 @@ join_order::NullRejectPredicate MakeDefaultCdcNullReject(
   };
 }
 
+void ExpandSplitInnerCdcEdges(const CdcJoinBlock& blk,
+                              std::vector<join_order::CdcEdge>* edges) {
+  if (blk.split_inner_edges.empty() || edges == nullptr) {
+    return;
+  }
+  std::vector<join_order::CdcEdge> expanded;
+  expanded.reserve(edges->size() + blk.split_inner_edges.size());
+  for (join_order::CdcEdge& ce : *edges) {
+    if (ce.kind == JoinKind::kInner && ce.rules.empty()) {
+      if (const auto it = blk.split_inner_edges.find(ce.pred_id);
+          it != blk.split_inner_edges.end() && !it->second.empty()) {
+        for (const CdcJoinBlock::SplitInnerEdge& sp : it->second) {
+          expanded.push_back(join_order::CdcEdge{
+              .pred_id = sp.pred_id,
+              .kind = JoinKind::kInner,
+              .ses = sp.ses,
+              .tes = sp.ses,
+              .left = sp.left,
+              .right = sp.right,
+              .rules = {},
+              .selectivity = sp.selectivity,
+          });
+        }
+        continue;
+      }
+    }
+    expanded.push_back(std::move(ce));
+  }
+  *edges = std::move(expanded);
+}
+
+std::vector<join_order::RelHyperGraph::EquivColPair> BuildCdcEquivColPairs(
+    const Memo& m, const std::vector<join_order::CdcEdge>& cdc_edges,
+    const std::vector<Expr>& preds,
+    const std::vector<StrVec>* pred_scopes = nullptr) {
+  std::vector<join_order::RelHyperGraph::EquivColPair> pairs(cdc_edges.size());
+  std::unordered_map<std::string, uint64_t> col_ids;
+  const auto& schemas = m.GetTableSchemas();
+  const auto resolve_col = [&](const Col& raw,
+                               const StrVec* scope) -> std::optional<Col> {
+    if (!raw.schema.empty()) {
+      return raw;
+    }
+    if (scope == nullptr) {
+      return std::nullopt;
+    }
+    if (const auto cid = m.ResolveColumnId(raw, scope)) {
+      if (const auto* info = m.Columns().LookupColumn(*cid); info != nullptr) {
+        if (const auto* tbl = m.Columns().LookupTable(info->table_occ);
+            tbl != nullptr && !tbl->alias.empty()) {
+          return Col(tbl->alias, info->name);
+        }
+        if (!info->qualifier.empty()) {
+          return Col(info->qualifier, info->name);
+        }
+      }
+    }
+    std::optional<Col> hit;
+    for (const std::string& r : *scope) {
+      const auto sit = schemas.find(r);
+      if (sit == schemas.end()) {
+        return std::nullopt;
+      }
+      if (LookupSchemaCol(sit->second, raw.name) != nullptr) {
+        if (hit.has_value()) {
+          return std::nullopt;
+        }
+        hit = Col(r, raw.name);
+      }
+    }
+    return hit;
+  };
+  const auto col_id = [&](const Col& c) -> uint64_t {
+    const std::string key = c.schema + '\0' + c.name;
+    const auto [it, ins] = col_ids.emplace(key, col_ids.size());
+    return it->second;
+  };
+  for (size_t i = 0; i < cdc_edges.size(); ++i) {
+    const join_order::CdcEdge& ce = cdc_edges[i];
+    if (ce.kind != JoinKind::kInner || !ce.rules.empty() ||
+        ce.pred_id >= preds.size() || !preds[ce.pred_id]) {
+      continue;
+    }
+    const auto eq = MatchColEq(preds[ce.pred_id]);
+    if (!eq) {
+      continue;
+    }
+    const StrVec* scope =
+        (pred_scopes != nullptr && ce.pred_id < pred_scopes->size())
+            ? &(*pred_scopes)[ce.pred_id]
+            : nullptr;
+    const auto c1_res = resolve_col(eq->first, scope);
+    const auto c2_res = resolve_col(eq->second, scope);
+    if (!c1_res || !c2_res) {
+      continue;
+    }
+    const Column* c1 = LookupMemoCol(m, *c1_res);
+    const Column* c2 = LookupMemoCol(m, *c2_res);
+    const bool compat = c1 == nullptr || c2 == nullptr
+                            ? schemas.empty()
+                            : (c1->Type() == c2->Type() &&
+                               c1->IsUnsigned() == c2->IsUnsigned() &&
+                               c1->GetCollation() == c2->GetCollation());
+    if (!compat) {
+      continue;
+    }
+    pairs[i] = join_order::RelHyperGraph::EquivColPair{
+        .lhs_col = col_id(*c1_res),
+        .rhs_col = col_id(*c2_res),
+        .valid = true,
+    };
+  }
+  return pairs;
+}
+
 }  // namespace
 
 std::optional<std::vector<join_order::CdcEdge>> Memo::GenerateCdcForRoot(
@@ -4460,8 +4701,11 @@ std::optional<std::vector<join_order::CdcEdge>> Memo::GenerateCdcForRoot(
   join_order::NullRejectPredicate effective_reject =
       rejects_null ? rejects_null : MakeDefaultCdcNullReject(*this, *blk);
   auto res = join_order::GenerateCdc(*blk->root, effective_reject);
-  if (res.has_value() && out_preds != nullptr) {
-    *out_preds = std::move(blk->preds);
+  if (res.has_value()) {
+    ExpandSplitInnerCdcEdges(*blk, &*res);
+    if (out_preds != nullptr) {
+      *out_preds = std::move(blk->preds);
+    }
   }
   return res;
 }
@@ -4484,8 +4728,70 @@ join_order::RelHyperGraph Memo::BuildRelHyperGraph(
     }
   }
   if (cdc_edges != nullptr && !cdc_edges->empty()) {
+    std::vector<join_order::RelHyperGraph::EquivColPair> equiv_pairs;
+    if (!conjuncts_.empty()) {
+      equiv_pairs.resize(cdc_edges->size());
+      std::unordered_map<std::string, uint64_t> col_ids;
+      const auto col_id = [&](const Col& c) -> uint64_t {
+        const std::string key = c.schema + '\0' + c.name;
+        const auto [it, ins] = col_ids.emplace(key, col_ids.size());
+        return it->second;
+      };
+      for (size_t ei = 0; ei < cdc_edges->size(); ++ei) {
+        const join_order::CdcEdge& ce = (*cdc_edges)[ei];
+        if (ce.kind != JoinKind::kInner || !ce.rules.empty() ||
+            ce.left.PopCount() != 1 || ce.right.PopCount() != 1) {
+          continue;
+        }
+        const size_t li = *ce.left.MinBit();
+        const size_t ri = *ce.right.MinBit();
+        if (li >= n || ri >= n) {
+          continue;
+        }
+        const auto lit = relation_index_.find(rels[li]);
+        const auto rit = relation_index_.find(rels[ri]);
+        if (lit == relation_index_.end() || rit == relation_index_.end()) {
+          continue;
+        }
+        plan_ir::RelBitSet pair_bits;
+        pair_bits.Set(lit->second);
+        pair_bits.Set(rit->second);
+        std::optional<std::pair<Col, Col>> unique_eq;
+        bool ambiguous = false;
+        for (size_t ci = 0;
+             ci < conjuncts_.size() && ci < conjunct_bits_.size(); ++ci) {
+          if (conjunct_root_only_[ci] != 0U ||
+              conjunct_bits_[ci] != pair_bits) {
+            continue;
+          }
+          if (const auto eq = MatchColEq(conjuncts_[ci])) {
+            if (unique_eq.has_value()) {
+              ambiguous = true;
+              break;
+            }
+            unique_eq = *eq;
+          }
+        }
+        if (!ambiguous && unique_eq.has_value()) {
+          const Column* c1 = LookupMemoCol(*this, unique_eq->first);
+          const Column* c2 = LookupMemoCol(*this, unique_eq->second);
+          const bool compat = c1 == nullptr || c2 == nullptr
+                                  ? table_schemas_.empty()
+                                  : (c1->Type() == c2->Type() &&
+                                     c1->IsUnsigned() == c2->IsUnsigned() &&
+                                     c1->GetCollation() == c2->GetCollation());
+          if (compat) {
+            equiv_pairs[ei] = join_order::RelHyperGraph::EquivColPair{
+                .lhs_col = col_id(unique_eq->first),
+                .rhs_col = col_id(unique_eq->second),
+                .valid = true,
+            };
+          }
+        }
+      }
+    }
     return join_order::RelHyperGraph::FromCdcEdges(n, std::move(hg.base_rows),
-                                                   *cdc_edges);
+                                                   *cdc_edges, equiv_pairs);
   }
   // Build hyperedges directly from multi-relation conjuncts (no binary-clique
   // flattening) with EC deduplication for transitive inner column equalities.
@@ -4595,55 +4901,68 @@ join_order::RelDpHypResult Memo::SolveJoinOrder(
   opts.max_visits = join_order::RelDpHypSolver::DefaultMaxVisits(max_pairs);
   opts.emit_pair_fn = std::move(emit_pair_fn);
   if (const auto& cb = JoinCardinalityCallback()) {
+    constexpr size_t kUnmappedLeaf = std::numeric_limits<size_t>::max();
     std::vector<size_t> local_to_global;
     plan_ir::RelBitSet seen_global;
-    bool all_mapped = false;
+    size_t mapped_count = 0;
     if (leaf_rels != nullptr && leaf_rels->size() == hg.num_relations) {
-      local_to_global.reserve(leaf_rels->size());
-      all_mapped = true;
-      for (const StrVec& lrs : *leaf_rels) {
+      local_to_global.assign(leaf_rels->size(), kUnmappedLeaf);
+      for (size_t i = 0; i < leaf_rels->size(); ++i) {
+        const StrVec& lrs = (*leaf_rels)[i];
         if (lrs.size() != 1) {
-          all_mapped = false;
-          break;
+          continue;
         }
         const auto it = relation_index_.find(lrs[0]);
         if (it == relation_index_.end() || seen_global.Test(it->second)) {
-          all_mapped = false;
-          break;
+          continue;
         }
         seen_global.Set(it->second);
-        local_to_global.push_back(it->second);
+        local_to_global[i] = it->second;
+        ++mapped_count;
       }
     } else if (leaf_payload_bytes == nullptr &&
                rels.size() == hg.num_relations) {
-      local_to_global.reserve(rels.size());
-      all_mapped = true;
-      for (const std::string& r : rels) {
-        const auto it = relation_index_.find(r);
+      local_to_global.assign(rels.size(), kUnmappedLeaf);
+      for (size_t i = 0; i < rels.size(); ++i) {
+        const auto it = relation_index_.find(rels[i]);
         if (it == relation_index_.end() || seen_global.Test(it->second)) {
-          all_mapped = false;
-          break;
+          continue;
         }
         seen_global.Set(it->second);
-        local_to_global.push_back(it->second);
+        local_to_global[i] = it->second;
+        ++mapped_count;
       }
     }
-    if (all_mapped) {
+    if (mapped_count >= 2) {
       opts.cardinality_fn =
           [cb, map = std::move(local_to_global)](
               const join_order::JoinCardinalityInput& in) -> double {
+        bool all_mapped = true;
         plan_ir::RelBitSet gl;
         plan_ir::RelBitSet gr;
         in.lhs_rels.ForEachBit([&](size_t b) {
-          if (b < map.size()) {
+          if (b >= map.size() || map[b] == kUnmappedLeaf) {
+            all_mapped = false;
+          } else {
             gl.Set(map[b]);
           }
         });
         in.rhs_rels.ForEachBit([&](size_t b) {
-          if (b < map.size()) {
+          if (b >= map.size() || map[b] == kUnmappedLeaf) {
+            all_mapped = false;
+          } else {
             gr.Set(map[b]);
           }
         });
+        if (!all_mapped) {
+          const double sel =
+              join_order::detail::SanitizeSelectivity(in.combined_selectivity);
+          const double log_l = join_order::detail::SafeLog(in.lhs_rows);
+          const double log_r = join_order::detail::SafeLog(in.rhs_rows);
+          return std::max(1.0, join_order::detail::SafeExp(
+                                   join_order::detail::EstimateJoinLogRows(
+                                       log_l, log_r, std::log(sel), in.kind)));
+        }
         return cb(join_order::JoinCardinalityInput{
             .lhs_rels = gl,
             .rhs_rels = gr,
@@ -5248,26 +5567,30 @@ void SolveAndEmitDphypCuts(
     };
   }
 
+  std::vector<StrVec> filtered_cb_leaf_rels;
   const std::vector<StrVec>* cb_leaf_rels = leaf_rels;
   if (cb_leaf_rels != nullptr && leaf_groups != nullptr &&
       leaf_groups->size() == cb_leaf_rels->size()) {
-    for (GroupId raw_lg : *leaf_groups) {
-      const GroupId lg = m.FindGroup(raw_lg);
+    filtered_cb_leaf_rels.resize(cb_leaf_rels->size());
+    size_t mapped_base_leaves = 0;
+    for (size_t i = 0; i < leaf_groups->size(); ++i) {
+      const GroupId lg = m.FindGroup((*leaf_groups)[i]);
       if (lg >= m.GroupCount()) {
-        cb_leaf_rels = nullptr;
-        break;
+        continue;
       }
       const Group& lgrp = m.Get(lg);
       const bool is_base_scan_leaf =
           !lgrp.sample_barrier && !lgrp.branch_local &&
-          lgrp.relations.size() == 1 && !lgrp.expressions.empty() &&
-          rg::all_of(lgrp.expressions,
+          lgrp.HasBaseCardinality() && lgrp.relations.size() == 1 &&
+          !lgrp.expressions.empty() &&
+          rg::any_of(lgrp.expressions,
                      [](const LE& ex) { return ex.operation == LO::kScan; });
-      if (!is_base_scan_leaf) {
-        cb_leaf_rels = nullptr;
-        break;
+      if (is_base_scan_leaf) {
+        filtered_cb_leaf_rels[i] = (*cb_leaf_rels)[i];
+        ++mapped_base_leaves;
       }
     }
+    cb_leaf_rels = mapped_base_leaves >= 2 ? &filtered_cb_leaf_rels : nullptr;
   }
   const join_order::RelDpHypResult res =
       m.SolveJoinOrder(rels, max_pairs, cdc_edges, &hg, std::move(emit_fn),
@@ -5415,15 +5738,18 @@ void EnumerateMixedJoinGroup(Memo& m, GroupId g, const LE& e) {
       (!blk->has_non_inner && gg.tag.empty()) || !blk->has_any_pred) {
     return;
   }
-  const auto cdc_edges =
+  auto cdc_edges =
       join_order::GenerateCdc(*blk->root, MakeDefaultCdcNullReject(m, *blk));
   if (!cdc_edges.has_value() || cdc_edges->empty() ||
       !m.ClaimJoinEnumeration(g)) {
     return;
   }
+  ExpandSplitInnerCdcEdges(*blk, &*cdc_edges);
   const size_t k = blk->leaf_groups.size();
-  const join_order::RelHyperGraph hg =
-      join_order::RelHyperGraph::FromCdcEdges(k, blk->leaf_rows, *cdc_edges);
+  const auto equiv_pairs =
+      BuildCdcEquivColPairs(m, *cdc_edges, blk->preds, &blk->pred_scopes);
+  const join_order::RelHyperGraph hg = join_order::RelHyperGraph::FromCdcEdges(
+      k, blk->leaf_rows, *cdc_edges, equiv_pairs);
   const size_t max_pairs =
       k <= 8 ? 2048
              : (k <= 16 ? 4096 : join_order::DpHypOptions::kDefaultMaxPairs);
@@ -5628,7 +5954,18 @@ void EnumerateJoinGroup(Memo& m, GroupId g, const LE& e) {
       });
   const std::vector<join_order::CdcEdge>* active_cdc =
       has_non_inner_or_rules ? &*cdc_edges : nullptr;
-  const join_order::RelHyperGraph hg = m.BuildRelHyperGraph(rels, active_cdc);
+  join_order::RelHyperGraph hg;
+  if (active_cdc != nullptr) {
+    std::vector<double> base_rows(n, 1.0);
+    for (size_t i = 0; i < n; ++i) {
+      base_rows[i] = std::max(1.0, m.RelationRows(rels[i]));
+    }
+    const auto equiv_pairs = BuildCdcEquivColPairs(m, *active_cdc, cdc_preds);
+    hg = join_order::RelHyperGraph::FromCdcEdges(n, std::move(base_rows),
+                                                 *active_cdc, equiv_pairs);
+  } else {
+    hg = m.BuildRelHyperGraph(rels, nullptr);
+  }
   const plan_ir::RelBitSet within = m.Get(g).rel_bits;
   const bool connected = m.InducedSubgraphConnected(within);
   const size_t max_pairs =

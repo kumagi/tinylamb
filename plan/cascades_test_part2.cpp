@@ -6070,4 +6070,176 @@ TEST(CascadesTest,
   ASSERT_SUCCESS(tx.Abort());
 }
 
+TEST(CascadesTest,
+     CdcSplitsInnerConjunctsComputesEquivClassAndKeepsMixedLeafCe) {
+  auto eq_cols = [](const char* a, const char* b) {
+    return BinaryExpressionExp(ColumnValueExp(a), BinaryOperation::kEquals,
+                               ColumnValueExp(b));
+  };
+
+  // 1. Splitting AND predicates on a pure inner-join node in a tagged block
+  //    `(a JOIN b ON a.k = b.k) JOIN c ON a.x = c.x AND b.y = c.y` produces
+  //    separate binary edges and unlocks `{a, c}` and `{b, c}` cuts.
+  {
+    const Schema sa(
+        "a", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+    const Schema sb(
+        "b", {Column("k", ValueType::kInt64), Column("y", ValueType::kInt64)});
+    const Schema sc(
+        "c", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+    Memo m;
+    m.SetTableSchemas({{"a", sa}, {"b", sb}, {"c", sc}});
+    ASSERT_TRUE(m.TryBuild({"a", "b", "c"}, {}).HasValue());
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId gab = m.EnsureDerivedGroup({"a", "b"}, "rbo_ab");
+    ASSERT_TRUE(m.AddExpression(gab, m.NewJoin(ga, gb, eq_cols("a.k", "b.k"))));
+    const GroupId gabc = m.EnsureDerivedGroup({"a", "b", "c"}, "rbo_abc");
+    const Expression conj_pred = BinaryExpressionExp(
+        eq_cols("a.x", "c.x"), BinaryOperation::kAnd, eq_cols("b.y", "c.y"));
+    ASSERT_TRUE(m.AddExpression(gabc, m.NewJoin(gab, gc, conj_pred)));
+
+    std::vector<Expression> preds;
+    const auto cdc = m.GenerateCdcForRoot(gabc, {"a", "b", "c"}, {}, &preds);
+    ASSERT_TRUE(cdc.has_value());
+    ASSERT_EQ(cdc->size(), 3U);
+    for (const join_order::CdcEdge& ce : *cdc) {
+      EXPECT_EQ(ce.left.PopCount(), 1U);
+      EXPECT_EQ(ce.right.PopCount(), 1U);
+    }
+
+    SearchEngine se(std::move(m), RuleSet::Default());
+    se.ExploreForTest(gabc);
+
+    const Memo& em = se.GetMemo();
+    EXPECT_TRUE(em.JoinEnumerationClaimed(gabc));
+    bool found_ac_join_b = false;
+    bool found_bc_join_a = false;
+    for (const LogicalExpression& ex : em.Get(gabc).expressions) {
+      if (ex.operation != LogicalOperator::kJoin || ex.children.size() != 2) {
+        continue;
+      }
+      const auto& lr = em.Get(ex.children[0]).relations;
+      const auto& rr = em.Get(ex.children[1]).relations;
+      if ((lr == std::vector<std::string>{"a", "c"} &&
+           rr == std::vector<std::string>{"b"}) ||
+          (rr == std::vector<std::string>{"a", "c"} &&
+           lr == std::vector<std::string>{"b"})) {
+        found_ac_join_b = true;
+      }
+      if ((lr == std::vector<std::string>{"b", "c"} &&
+           rr == std::vector<std::string>{"a"}) ||
+          (rr == std::vector<std::string>{"b", "c"} &&
+           lr == std::vector<std::string>{"a"})) {
+        found_bc_join_a = true;
+      }
+    }
+    EXPECT_TRUE(found_ac_join_b);
+    EXPECT_TRUE(found_bc_join_a);
+  }
+
+  // 2. Non-inner descendant `(a LEFT JOIN b) INNER JOIN c ON a.x=c.x AND
+  //    b.y=c.y` does NOT split the inner conjuncts so `b.y=c.y` can never be
+  //    dropped by reordering `a` with `c` before `LEFT JOIN b`.
+  {
+    const Schema sa(
+        "a", {Column("k", ValueType::kInt64), Column("x", ValueType::kInt64)});
+    const Schema sb(
+        "b", {Column("k", ValueType::kInt64), Column("y", ValueType::kInt64)});
+    const Schema sc(
+        "c", {Column("x", ValueType::kInt64), Column("y", ValueType::kInt64)});
+    Memo m;
+    m.SetTableSchemas({{"a", sa}, {"b", sb}, {"c", sc}});
+    ASSERT_TRUE(m.TryBuild({"a", "b", "c"}, {}).HasValue());
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId glo = m.EnsureDerivedGroup({"a", "b"}, "lo_ab");
+    ASSERT_TRUE(m.AddExpression(
+        glo, Memo::NewOuterJoin(ga, gb, eq_cols("a.k", "b.k"), 0)));
+    const GroupId gtop = m.EnsureDerivedGroup({"a", "b", "c"}, "lo_inner_top");
+    ASSERT_TRUE(m.AddExpression(
+        gtop, m.NewJoin(glo, gc,
+                        BinaryExpressionExp(eq_cols("a.x", "c.x"),
+                                            BinaryOperation::kAnd,
+                                            eq_cols("b.y", "c.y")))));
+
+    const auto cdc = m.GenerateCdcForRoot(gtop, {"a", "b", "c"});
+    ASSERT_TRUE(cdc.has_value());
+    EXPECT_EQ(cdc->size(), 2U);
+  }
+
+  // 3. SolveAndEmitDphypCuts keeps JoinCardinalityCallback active when a leaf
+  //    group has non-kScan alternatives alongside kScan AND when combined with
+  //    an opaque non-scan leaf in a mixed join block.
+  {
+    const Schema sa("a", {Column("k", ValueType::kInt64)});
+    const Schema sb("b", {Column("k", ValueType::kInt64)});
+    const Schema sc("c", {Column("k", ValueType::kInt64)});
+    const Schema sd("d", {Column("k", ValueType::kInt64)});
+    Memo m;
+    m.SetTableSchemas({{"a", sa}, {"b", sb}, {"c", sc}, {"d", sd}});
+    ASSERT_TRUE(m.TryBuild({"a", "b", "c", "d"}, {}).HasValue());
+    const GroupId ga = m.EnsureGroup({"a"});
+    const GroupId gb = m.EnsureGroup({"b"});
+    const GroupId gc = m.EnsureGroup({"c"});
+    const GroupId gd = m.EnsureGroup({"d"});
+    // Add a non-kScan alternative (`kSelection`) into base scan group `a`.
+    const GroupId a_alt = m.EnsureDerivedGroup({"a"}, "alt_a_child");
+    m.Get(a_alt).branch_local = true;
+    ASSERT_TRUE(m.AddExpression(
+        a_alt,
+        LogicalExpression{.operation = LogicalOperator::kScan, .table = "a"}));
+    ASSERT_TRUE(m.AddExpression(
+        ga, LogicalExpression{
+                .operation = LogicalOperator::kSelection,
+                .children = {a_alt},
+                .predicate = BinaryExpressionExp(
+                    ColumnValueExp("a.k"), BinaryOperation::kGreaterThan,
+                    ConstantValueExp(Value(int64_t{0})))}));
+    // Make leaf `d` an opaque kSelection group (no kScan expression).
+    const GroupId d_opaque = m.EnsureDerivedGroup({"d"}, "opaque_d");
+    ASSERT_TRUE(m.AddExpression(
+        d_opaque, LogicalExpression{
+                      .operation = LogicalOperator::kSelection,
+                      .children = {gd},
+                      .predicate = BinaryExpressionExp(
+                          ColumnValueExp("d.k"), BinaryOperation::kGreaterThan,
+                          ConstantValueExp(Value(int64_t{0})))}));
+    const GroupId gab = m.EnsureDerivedGroup({"a", "b"}, "mix_ab");
+    ASSERT_TRUE(m.AddExpression(gab, m.NewJoin(ga, gb, eq_cols("a.k", "b.k"))));
+    const GroupId gabc = m.EnsureDerivedGroup({"a", "b", "c"}, "mix_abc");
+    ASSERT_TRUE(
+        m.AddExpression(gabc, m.NewJoin(gab, gc, eq_cols("b.k", "c.k"))));
+    const GroupId groot =
+        m.EnsureDerivedGroup({"a", "b", "c", "d"}, "mix_root");
+    ASSERT_TRUE(m.AddExpression(
+        groot, Memo::NewOuterJoin(gabc, d_opaque, eq_cols("c.k", "d.k"), 0)));
+
+    const size_t bit_a = m.RelBits({"a"}).MinBit().value();
+    const size_t bit_b = m.RelBits({"b"}).MinBit().value();
+    const size_t bit_d = m.RelBits({"d"}).MinBit().value();
+    size_t saw_ab_cb = 0;
+    bool saw_opaque_d_in_cb = false;
+    m.SetJoinCardinalityCallback(
+        [&](const join_order::JoinCardinalityInput& in) {
+          const plan_ir::RelBitSet u = in.lhs_rels.Union(in.rhs_rels);
+          if (u.Test(bit_d)) {
+            saw_opaque_d_in_cb = true;
+          }
+          if (u.Test(bit_a) && u.Test(bit_b) && u.PopCount() == 2) {
+            ++saw_ab_cb;
+          }
+          return 42.0;
+        });
+
+    SearchEngine se(std::move(m), RuleSet::Default());
+    se.ExploreForTest(groot);
+
+    EXPECT_GT(saw_ab_cb, 0U);
+    EXPECT_FALSE(saw_opaque_d_in_cb);
+  }
+}
+
 }  // namespace tinylamb::cascades
