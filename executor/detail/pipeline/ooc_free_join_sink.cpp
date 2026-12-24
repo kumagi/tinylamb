@@ -16,7 +16,6 @@
 #include <utility>
 #include <vector>
 
-#include "common/container_util.hpp"
 #include "common/hash.hpp"
 #include "common/memory_budget.hpp"
 #include "executor/detail/ooc/alloc_safe.hpp"
@@ -67,12 +66,6 @@ uint64_t HashRowCol(const ooc::TupleRowLayout& layout, const uint8_t* row,
       std::memcpy(&ts, row + off, sizeof(ts));
       return MixHash(HashInt64(ts.seconds), HashInt64(ts.nanos));
     }
-    case ValueType::kInterval: {
-      IntervalValue iv{};
-      std::memcpy(&iv, row + off, sizeof(iv));
-      return MixHash(MixHash(HashInt64(iv.months), HashInt64(iv.days)),
-                     HashInt64(iv.nanos));
-    }
     case ValueType::kNumeric: {
       const DecimalLayout dl = layout.DecimalLayoutAt(col);
       if (dl == DecimalLayout::kDec64) {
@@ -122,12 +115,6 @@ bool RowColEqual(const ooc::TupleRowLayout& la, const uint8_t* ra, size_t ca,
     case ValueType::kTimestamp:
     case ValueType::kDatetime: {
       TimestampValue a{}, b{};
-      std::memcpy(&a, ra + oa, sizeof(a));
-      std::memcpy(&b, rb + ob, sizeof(b));
-      return a == b;
-    }
-    case ValueType::kInterval: {
-      IntervalValue a{}, b{};
       std::memcpy(&a, ra + oa, sizeof(a));
       std::memcpy(&b, rb + ob, sizeof(b));
       return a == b;
@@ -308,9 +295,8 @@ Status ValidateFreeJoinSpec(const OocFreeJoinSpec& spec) {
 bool IsHashableLayoutType(ValueType t) noexcept {
   return t == ValueType::kInt64 || t == ValueType::kDate ||
          t == ValueType::kTime || t == ValueType::kTimestamp ||
-         t == ValueType::kDatetime || t == ValueType::kInterval ||
-         t == ValueType::kNumeric || t == ValueType::kVarChar ||
-         t == ValueType::kBytes;
+         t == ValueType::kDatetime || t == ValueType::kNumeric ||
+         t == ValueType::kVarChar || t == ValueType::kBytes;
 }
 
 size_t NextPow2(size_t n) noexcept {

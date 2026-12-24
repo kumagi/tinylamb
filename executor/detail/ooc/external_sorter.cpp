@@ -1529,7 +1529,8 @@ bool ExternalSorter::ShouldSkipTopKTileRow(
           };
           const std::string_view rhs_sv = rhs_ptr->RawBytesView();
           if (cache_entry == nullptr || fence_version == 0) {
-            int cmp = slice_view(lhs_code).compare(rhs_sv);
+            const int raw_cmp = slice_view(lhs_code).compare(rhs_sv);
+            int cmp = (raw_cmp < 0) ? -1 : (raw_cmp > 0 ? 1 : 0);
             if (!order.Ascending()) {
               cmp = -cmp;
             }
@@ -1562,16 +1563,14 @@ bool ExternalSorter::ShouldSkipTopKTileRow(
             }
           }
           ub = lo;
-          if (cache_entry != nullptr && fence_version != 0) {
-            *cache_entry = DictFenceCacheEntry{
-                .dict_id = col.meta.dict.dict_id,
-                .dict_gen = col.meta.dict.gen,
-                .fence_version = fence_version,
-                .lb = lb,
-                .ub = ub,
-                .valid = true,
-            };
-          }
+          *cache_entry = DictFenceCacheEntry{
+              .dict_id = col.meta.dict.dict_id,
+              .dict_gen = col.meta.dict.gen,
+              .fence_version = fence_version,
+              .lb = lb,
+              .ub = ub,
+              .valid = true,
+          };
         }
         int cmp = (lhs_code < lb) ? -1 : (lhs_code >= ub ? 1 : 0);
         if (!order.Ascending()) {
@@ -2177,8 +2176,6 @@ Status ExternalSorter::ForceSpillCurrentRun() {
   }
   if (!run_rows_.empty()) {
     RETURN_IF_FAIL(FlushCurrentRun());
-  } else {
-    op_budget_cache_.FlushUnusedCache();
   }
   if (grant_cache_.has_value()) {
     grant_cache_->FlushUnusedCache();
