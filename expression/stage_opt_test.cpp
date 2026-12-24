@@ -3238,5 +3238,22 @@ TEST(StageOptTest, DivMagicSlotHashConsMergesEqualGroupAndKeepsMixedPinned) {
   EXPECT_NE(m_s1, m_s2);
 }
 
+TEST(StageOptTest, DI07DictFunctorWidensTo256) {
+  const LambScalar id{{{Kind::kInput, 0, 0, {}, VT::kInt64}}};
+  const CodecDesc d200 = BindPaxCodecDesc(PaxChunk::Scheme::kDict, VT::kInt64,
+                                          BlockVisibility::kAllVisible, false,
+                                          false, 64, 0, 1, 1, 200);
+  const CodecDesc d257 = BindPaxCodecDesc(PaxChunk::Scheme::kDict, VT::kInt64,
+                                          BlockVisibility::kAllVisible, false,
+                                          false, 64, 0, 1, 1, 257);
+
+  const auto f200 = PlanCodecStage(id, std::span{&d200, 1}).dict_functors[0];
+  const auto f257 = PlanCodecStage(id, std::span{&d257, 1}).dict_functors[0];
+
+  EXPECT_TRUE(f200.eligible);
+  EXPECT_TRUE(f200.u256_bitset_pred);
+  EXPECT_FALSE(f257.eligible);
+}
+
 }  // namespace
 }  // namespace tinylamb

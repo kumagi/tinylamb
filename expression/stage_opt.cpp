@@ -4195,13 +4195,13 @@ namespace {
       (desc.source_kind == CodecSourceKind::kTlcs &&
        (desc.tlcs_encoding == TlcsColumnEncoding::kNarrowDict ||
         desc.tlcs_encoding == TlcsColumnEncoding::kVarCharFrontDict));
-  if (!is_dict || desc.dict_size == 0 || desc.dict_size > 64) return out;
+  if (!is_dict || desc.dict_size == 0 || desc.dict_size > 256) return out;
   if (desc.dict_kind == TlcsDictKind::kPartialFrozen) {
     return out;
   }
   out.eligible = true;
   out.simd_shuffle_16 = (desc.dict_size <= 16);
-  out.u64_bitset_pred = (desc.dict_size <= 64);
+  out.u256_bitset_pred = (desc.dict_size <= 256);
   out.invalidates_uniqueness = !injective;
   out.invalidates_order = (monotonicity != Monotonicity::kAsc);
   out.monotonicity = monotonicity;

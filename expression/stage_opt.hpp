@@ -538,7 +538,7 @@ struct CodecPredPlan {
 struct DictFunctorPlan {
   bool eligible{false};
   bool simd_shuffle_16{false};
-  bool u64_bitset_pred{false};
+  bool u256_bitset_pred{false};
   bool invalidates_uniqueness{true};
   bool invalidates_order{true};
   Monotonicity monotonicity{Monotonicity::kNone};

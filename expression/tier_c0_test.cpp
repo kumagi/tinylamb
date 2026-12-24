@@ -3111,5 +3111,269 @@ TEST(TierC0Test, K6KeyBoundaryMaskContiguousIndexedAndAllWidths) {
   EXPECT_EQ(peer_mask, (std::vector<uint8_t>{1, 0, 1, 1, 0, 0}));
 }
 
+TEST(TierC0Test, DI07WideDict256OrderedBinarySearchAndStringDictLut) {
+  using Kind = LambScalar::Kind;
+  using BO = BinaryOperation;
+  using VT = ValueType;
+
+  constexpr uint32_t kDictSize = 128U;
+  constexpr uint32_t kRows = 260U;
+  TileArena in_arena;
+  ASSIGN_OR_ASSERT_FAIL(int64_t*, dvals,
+                        in_arena.AllocTypedPadded<int64_t>(kDictSize));
+  std::vector<std::string> dstrs(kDictSize);
+  ASSIGN_OR_ASSERT_FAIL(StringSlice*, dslices,
+                        in_arena.AllocTypedPadded<StringSlice>(kDictSize));
+  for (uint32_t i = 0; i < kDictSize; ++i) {
+    dvals[i] = static_cast<int64_t>(i * 3U);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf),
+                  (i % 2U == 0U) ? "item_%03u" : "long_prefix_item_%03u", i);
+    dstrs[i] = buf;
+    dslices[i] = MakeSlice(dstrs[i]);
+  }
+  ASSIGN_OR_ASSERT_FAIL(uint8_t*, codes,
+                        in_arena.AllocTypedPadded<uint8_t>(kRows));
+  for (uint32_t r = 0; r < kRows; ++r) {
+    codes[r] = static_cast<uint8_t>((r * 7U) % kDictSize);
+  }
+  ASSIGN_OR_ASSERT_FAIL(uint64_t*, null_bm,
+                        in_arena.AllocNullBitmap(kRows, true));
+  null_bm[0] |= (1ULL << 11U);
+
+  TileColumnView c_int;
+  c_int.data = codes;
+  c_int.null_bm = null_bm;
+  c_int.phys_rows = kRows;
+  c_int.null_count = 1U;
+  c_int.logical_type = VT::kInt64;
+  c_int.phys_type = PhysType{.kind = PhysTypeKind::kI64};
+  c_int.encoding = TileEncoding::kDict;
+  c_int.repr = {.alignment = kTileAlignBytes,
+                .tail_padding_bytes = kTileTailPadBytes};
+  c_int.meta.dict = TileDictMeta{
+      .values = dvals,
+      .dict_size = kDictSize,
+      .code_bytes = 1U,
+      .ordered = true,
+      .dict_id = 301ULL,
+      .gen = 1ULL,
+  };
+
+  TileColumnView c_str;
+  c_str.data = codes;
+  c_str.null_bm = null_bm;
+  c_str.phys_rows = kRows;
+  c_str.null_count = 1U;
+  c_str.logical_type = VT::kVarChar;
+  c_str.phys_type = PhysType{.kind = PhysTypeKind::kSlice16};
+  c_str.encoding = TileEncoding::kDict;
+  c_str.repr = {.alignment = kTileAlignBytes,
+                .tail_padding_bytes = kTileTailPadBytes,
+                .slice_zero_padded = true};
+  c_str.meta.dict = TileDictMeta{
+      .values = dslices,
+      .dict_size = kDictSize,
+      .code_bytes = 1U,
+      .ordered = false,
+      .dict_id = 302ULL,
+      .gen = 1ULL,
+  };
+
+  // Ordered string dict (strictly ascending).
+  std::vector<std::string> ostrs(kDictSize);
+  ASSIGN_OR_ASSERT_FAIL(StringSlice*, oslices,
+                        in_arena.AllocTypedPadded<StringSlice>(kDictSize));
+  for (uint32_t i = 0; i < kDictSize; ++i) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "k%03u", i);
+    ostrs[i] = buf;
+    oslices[i] = MakeSlice(ostrs[i]);
+  }
+  TileColumnView c_ostr = c_str;
+  c_ostr.meta.dict.values = oslices;
+  c_ostr.meta.dict.ordered = true;
+  c_ostr.meta.dict.dict_id = 303ULL;
+
+  TileView input;
+  input.SetColumns(kRows, {c_int, c_str, c_ostr});
+  ASSERT_TRUE(input.Valid());
+
+  const LambScalar p_add{
+      {{Kind::kInput, 0}, {Kind::kImm, 0}, {Kind::kBinary, 0, 1, BO::kAdd}},
+      {},
+      {},
+      {},
+      {10}};
+  const LambScalar p_upper{
+      {{Kind::kInput, 0, 0, {}, VT::kVarChar},
+       {Kind::kCallBuiltin, 0, 0, {}, VT::kVarChar, {}, SF::kUpper, 1}}};
+  const LambScalar* projs[] = {&p_add, &p_upper};
+  const size_t s0[] = {0};
+  const size_t s1[] = {1};
+  const TierC0FrameBinding f_proj[] = {{s0, nullptr}, {s1, nullptr}};
+  const StageProgram st_proj = StageProgram::Build(nullptr, projs);
+  TileArena arena_proj;
+  TierC0Result res_proj;
+
+  ASSERT_TRUE(ExecuteStageTierC0(st_proj, nullptr, projs, input, f_proj,
+                                 arena_proj, &res_proj)
+                  .ok());
+
+  const LambScalar flt_int{{{Kind::kInput, 0},
+                            {Kind::kImm, 0},
+                            {Kind::kBinary, 0, 1, BO::kGreaterThanEquals}},
+                           {},
+                           {},
+                           {},
+                           {180}};
+  int64_t lit_k050_word = 0;
+  std::memcpy(&lit_k050_word, "k050", 4);
+  const LambScalar flt_str{{{Kind::kInput, 0, 0, {}, VT::kVarChar},
+                            {Kind::kImm, 0, 4, {}, VT::kVarChar},
+                            {Kind::kBinary, 0, 1, BO::kLessThan, VT::kInt64}},
+                           {},
+                           {},
+                           {},
+                           {lit_k050_word}};
+  const size_t s2[] = {2};
+  const TierC0FrameBinding f_flt_i[] = {{s0, nullptr}};
+  const TierC0FrameBinding f_flt_s[] = {{s2, nullptr}};
+  TileArena arena_fi;
+  TierC0Result res_fi;
+  TileArena arena_fs;
+  TierC0Result res_fs;
+
+  ASSERT_TRUE(ExecuteStageTierC0(StageProgram::Build(&flt_int, {}), &flt_int,
+                                 {}, input, f_flt_i, arena_fi, &res_fi)
+                  .ok());
+  ASSERT_TRUE(ExecuteStageTierC0(StageProgram::Build(&flt_str, {}), &flt_str,
+                                 {}, input, f_flt_s, arena_fs, &res_fs)
+                  .ok());
+
+  ExpectL22Tile(res_proj.tile);
+  EXPECT_EQ(res_proj.tile.Col(0).encoding, TileEncoding::kDict);
+  EXPECT_EQ(res_proj.tile.Col(0).meta.dict.dict_size, kDictSize);
+  EXPECT_EQ(res_proj.tile.Col(1).encoding, TileEncoding::kDict);
+  EXPECT_EQ(res_proj.tile.Col(1).meta.dict.dict_size, kDictSize);
+  EXPECT_FALSE(res_proj.tile.Col(1).meta.dict.ordered);
+  for (uint32_t r = 0; r < kRows; ++r) {
+    if (r == 11U) {
+      EXPECT_TRUE(res_proj.tile.IsNull(0, r));
+      EXPECT_TRUE(res_proj.tile.IsNull(1, r));
+    } else {
+      EXPECT_EQ(res_proj.tile.ValueAt(0, r).AsInt64(), dvals[codes[r]] + 10);
+      std::string upper = dstrs[codes[r]];
+      for (char& ch : upper) ch = static_cast<char>(std::toupper(ch));
+      EXPECT_EQ(res_proj.tile.ValueAt(1, r).value.varchar_value, upper);
+    }
+  }
+  uint32_t exp_fi = 0U;
+  uint32_t exp_fs = 0U;
+  for (uint32_t r = 0; r < kRows; ++r) {
+    if (r == 11U) continue;
+    if (dvals[codes[r]] >= 180) ++exp_fi;
+    if (ostrs[codes[r]] < "k050") ++exp_fs;
+  }
+  EXPECT_EQ(res_fi.selected_count, exp_fi);
+  EXPECT_EQ(res_fs.selected_count, exp_fs);
+}
+
+TEST(TierC0Test, DI07OrderedDictRejectsNarrowIntAndRewindsArenaOnFallback) {
+  constexpr uint32_t kRows = 8U;
+  constexpr uint32_t kDictSize = 4U;
+  TileArena in_arena;
+  ASSIGN_OR_ASSERT_FAIL(uint8_t*, codes,
+                        in_arena.AllocTypedPadded<uint8_t>(kRows));
+  ASSIGN_OR_ASSERT_FAIL(int16_t*, vals16,
+                        in_arena.AllocTypedPadded<int16_t>(kDictSize));
+  ASSIGN_OR_ASSERT_FAIL(StringSlice*, dslices,
+                        in_arena.AllocTypedPadded<StringSlice>(kDictSize));
+  // Dict entries 0..2 are referenced; entry 3 is unreferenced and large enough
+  // to exhaust a tight TileArena grant when string kDictLut eagerly evaluates.
+  const std::string big_unused(32U * 1024U, 'z');
+  const std::array<std::string, kDictSize> strs = {
+      "alpha_0123456789", "beta__0123456789", "gamma_0123456789", big_unused};
+  for (uint32_t i = 0; i < kDictSize; ++i) {
+    vals16[i] = static_cast<int16_t>(i * 10);
+    dslices[i] = MakeSlice(strs[i]);
+  }
+  for (uint32_t r = 0; r < kRows; ++r) {
+    codes[r] = static_cast<uint8_t>(r % 3U);
+  }
+  TileColumnView c_i16;
+  c_i16.data = codes;
+  c_i16.phys_rows = kRows;
+  c_i16.logical_type = VT::kInt64;
+  c_i16.phys_type = PhysType{.kind = PhysTypeKind::kI16};
+  c_i16.encoding = TileEncoding::kDict;
+  c_i16.repr = {.alignment = kTileAlignBytes,
+                .tail_padding_bytes = kTileTailPadBytes,
+                .slice_zero_padded = true};
+  c_i16.meta.dict = TileDictMeta{
+      .values = vals16,
+      .dict_size = kDictSize,
+      .code_bytes = 1U,
+      .ordered = true,
+      .dict_id = 401ULL,
+      .gen = 1ULL,
+  };
+  TileColumnView c_str = c_i16;
+  c_str.logical_type = VT::kVarChar;
+  c_str.phys_type = PhysType{.kind = PhysTypeKind::kSlice16};
+  c_str.meta.dict.values = dslices;
+  c_str.meta.dict.ordered = false;
+  c_str.meta.dict.dict_id = 402ULL;
+  TileView input;
+  input.SetColumns(kRows, {c_i16, c_str});
+  ASSERT_TRUE(input.Valid());
+
+  const LambScalar flt_i16{{{Kind::kInput, 0},
+                            {Kind::kImm, 0},
+                            {Kind::kBinary, 0, 1, BO::kGreaterThanEquals}},
+                           {},
+                           {},
+                           {},
+                           {10}};
+  const size_t s0[] = {0};
+  const TierC0FrameBinding f_flt[] = {{s0, nullptr}};
+  TileArena arena_flt;
+  TierC0Result res_flt;
+  const Status st_flt =
+      ExecuteStageTierC0(StageProgram::Build(&flt_i16, {}), &flt_i16, {}, input,
+                         f_flt, arena_flt, &res_flt);
+
+  ASSERT_TRUE(st_flt.ok());
+  uint32_t exp_flt = 0U;
+  for (uint32_t r = 0; r < kRows; ++r) {
+    if (vals16[codes[r]] >= 10) ++exp_flt;
+  }
+  EXPECT_EQ(res_flt.selected_count, exp_flt);
+
+  QueryMemoryCoordinator coord(nullptr);
+  ASSIGN_OR_ASSERT_FAIL(QueryMemoryGrant, tiny_grant,
+                        coord.AcquireGrant(16U * 1024U));
+  TileArena tight_arena(&tiny_grant);
+  const LambScalar p_upper{
+      {{Kind::kInput, 0, 0, {}, VT::kVarChar},
+       {Kind::kCallBuiltin, 0, 0, {}, VT::kVarChar, {}, SF::kUpper, 1}}};
+  const LambScalar* projs[] = {&p_upper};
+  const size_t s1[] = {1};
+  const TierC0FrameBinding f_proj[] = {{s1, nullptr}};
+  const StageProgram st_proj = StageProgram::Build(nullptr, projs);
+  TierC0Result res_proj;
+
+  const Status st_up = ExecuteStageTierC0(st_proj, nullptr, projs, input,
+                                          f_proj, tight_arena, &res_proj);
+
+  ASSERT_TRUE(st_up.ok()) << st_up.GetMessage();
+  EXPECT_EQ(res_proj.tile.Col(0).encoding, TileEncoding::kFlat);
+  for (uint32_t r = 0; r < kRows; ++r) {
+    std::string exp = strs[codes[r]];
+    for (char& ch : exp) ch = static_cast<char>(std::toupper(ch));
+    EXPECT_EQ(res_proj.tile.ValueAt(0, r).value.varchar_value, exp);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -3099,18 +3099,25 @@ struct FilterClusterSchedule {
 // C1/C2/C4/C6: Codec-aware Tier C0 execution state
 // ============================================================================
 
-[[nodiscard]] bool IsCodecHoistableProgram(const LambScalar& program) noexcept {
+[[nodiscard]] bool IsImmutableSingleRootProgram(
+    const LambScalar& program) noexcept {
   if (!program.outputs.empty() || program.code.empty()) return false;
+  for (const auto& inst : program.code) {
+    if (inst.kind == LambScalar::Kind::kInSet) return false;
+    if (inst.kind == LambScalar::Kind::kCallBuiltin &&
+        GetScalarFunctionTraits(inst.builtin).volatility !=
+            Volatility::kImmutable) {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] bool IsCodecHoistableProgram(const LambScalar& program) noexcept {
+  if (!IsImmutableSingleRootProgram(program)) return false;
   const auto meta = program.Analyze();
   for (size_t i = 0; i < program.code.size(); ++i) {
     if (meta[i].HasFatal()) return false;
-    const auto& inst = program.code[i];
-    if (inst.kind == LambScalar::Kind::kCallBuiltin) {
-      if (GetScalarFunctionTraits(inst.builtin).volatility !=
-          Volatility::kImmutable) {
-        return false;
-      }
-    }
   }
   return true;
 }
@@ -3221,6 +3228,198 @@ struct SingleLaneResult {
   return res;
 }
 
+[[nodiscard]] constexpr bool DictBitGet(const std::array<uint64_t, 4>& w,
+                                        uint32_t c) noexcept {
+  return ((w[c >> 6U] >> (c & 63U)) & 1ULL) != 0ULL;
+}
+
+constexpr void DictBitSet(std::array<uint64_t, 4>* w, uint32_t c) noexcept {
+  (*w)[c >> 6U] |= (1ULL << (c & 63U));
+}
+
+[[nodiscard]] constexpr bool DictAnySet(
+    const std::array<uint64_t, 4>& w) noexcept {
+  return (w[0] | w[1] | w[2] | w[3]) != 0ULL;
+}
+
+[[nodiscard]] constexpr bool DictAllSet(const std::array<uint64_t, 4>& w,
+                                        uint32_t dsz) noexcept {
+  for (uint32_t c = 0; c < dsz; c += 64U) {
+    const uint32_t rem = std::min<uint32_t>(64U, dsz - c);
+    if ((w[c >> 6U] & LowBits(rem)) != LowBits(rem)) return false;
+  }
+  return true;
+}
+
+constexpr void DictSetRange(std::array<uint64_t, 4>* w, uint32_t lo,
+                            uint32_t hi) noexcept {
+  for (uint32_t c = lo; c < hi; ++c) {
+    DictBitSet(w, c);
+  }
+}
+
+[[nodiscard]] constexpr BinaryOperation FlipOrdCompareOp(
+    BinaryOperation op) noexcept {
+  switch (op) {
+    case BinaryOperation::kLessThan:
+      return BinaryOperation::kGreaterThan;
+    case BinaryOperation::kLessThanEquals:
+      return BinaryOperation::kGreaterThanEquals;
+    case BinaryOperation::kGreaterThan:
+      return BinaryOperation::kLessThan;
+    case BinaryOperation::kGreaterThanEquals:
+      return BinaryOperation::kLessThanEquals;
+    default:
+      return op;
+  }
+}
+
+[[nodiscard]] bool TryFillOrderedDictCompare(
+    const LambScalar& program, const TileColumnView& col,
+    const int64_t* literals, uint32_t dsz, std::array<uint64_t, 4>* eval_bits,
+    std::array<uint64_t, 4>* pass_bits) noexcept {
+  using K = LambScalar::Kind;
+  if (!col.meta.dict.ordered || col.collation != Collation::kNone ||
+      col.is_json || col.is_heterogeneous || col.phys_type.is_unsigned ||
+      col.meta.dict.values == nullptr || program.code.size() != 3U) {
+    return false;
+  }
+  const auto& root = program.code[2];
+  if (root.kind != K::kBinary) return false;
+  BinaryOperation op = root.op;
+  if (op != BinaryOperation::kEquals && op != BinaryOperation::kNotEquals &&
+      op != BinaryOperation::kLessThan &&
+      op != BinaryOperation::kLessThanEquals &&
+      op != BinaryOperation::kGreaterThan &&
+      op != BinaryOperation::kGreaterThanEquals) {
+    return false;
+  }
+  const auto& lhs = program.code[root.lhs];
+  const auto& rhs = program.code[root.rhs];
+  auto is_const = [](const LambScalar::Inst& inst) noexcept {
+    return inst.kind == K::kImm || inst.kind == K::kFrameSlot;
+  };
+  const LambScalar::Inst* cin = nullptr;
+  if (lhs.kind == K::kInput && lhs.lhs == 0U && is_const(rhs)) {
+    cin = &rhs;
+  } else if (rhs.kind == K::kInput && rhs.lhs == 0U && is_const(lhs)) {
+    cin = &lhs;
+    op = FlipOrdCompareOp(op);
+  } else {
+    return false;
+  }
+  if (cin->type != col.logical_type) return false;
+  uint32_t lo = dsz;
+  uint32_t hi = dsz;
+  if (col.logical_type == ValueType::kInt64 ||
+      col.logical_type == ValueType::kDate ||
+      col.logical_type == ValueType::kTime) {
+    if (col.phys_type.kind != PhysTypeKind::kI64) return false;
+    if (cin->kind == K::kFrameSlot && literals == nullptr) return false;
+    const int64_t target =
+        cin->kind == K::kImm ? program.imm_words[cin->lhs] : literals[cin->lhs];
+    const auto* raw = static_cast<const uint8_t*>(col.meta.dict.values);
+    auto read_i64 = [raw](uint32_t i) noexcept {
+      int64_t v = 0;
+      std::memcpy(&v, raw + static_cast<size_t>(i) * sizeof(int64_t),
+                  sizeof(int64_t));
+      return v;
+    };
+    uint32_t l = 0U;
+    uint32_t r = dsz;
+    while (l < r) {
+      const uint32_t mid = l + ((r - l) >> 1U);
+      if (read_i64(mid) < target) {
+        l = mid + 1U;
+      } else {
+        r = mid;
+      }
+    }
+    lo = l;
+    r = dsz;
+    while (l < r) {
+      const uint32_t mid = l + ((r - l) >> 1U);
+      if (!(target < read_i64(mid))) {
+        l = mid + 1U;
+      } else {
+        r = mid;
+      }
+    }
+    hi = l;
+  } else if (col.logical_type == ValueType::kVarChar ||
+             col.logical_type == ValueType::kBytes) {
+    if (col.phys_type.kind != PhysTypeKind::kSlice16) return false;
+    if (col.logical_type == ValueType::kVarChar && HasComplianceEnumRanks()) {
+      return false;
+    }
+    std::string_view target;
+    if (cin->kind == K::kImm) {
+      target = program.ImmText(*cin);
+    } else {
+      if (literals == nullptr) return false;
+      const int64_t off = literals[cin->lhs];
+      const int64_t* body = off >= 0 ? (literals + off) : nullptr;
+      if (body == nullptr || *body < 0) return false;
+      target = LambScalar::LiteralText(body);
+    }
+    const auto* raw = static_cast<const uint8_t*>(col.meta.dict.values);
+    auto read_slice = [raw](uint32_t i) noexcept {
+      StringSlice s;
+      std::memcpy(&s, raw + static_cast<size_t>(i) * sizeof(StringSlice),
+                  sizeof(StringSlice));
+      return s;
+    };
+    uint32_t l = 0U;
+    uint32_t r = dsz;
+    while (l < r) {
+      const uint32_t mid = l + ((r - l) >> 1U);
+      if (read_slice(mid).View() < target) {
+        l = mid + 1U;
+      } else {
+        r = mid;
+      }
+    }
+    lo = l;
+    r = dsz;
+    while (l < r) {
+      const uint32_t mid = l + ((r - l) >> 1U);
+      if (!(target < read_slice(mid).View())) {
+        l = mid + 1U;
+      } else {
+        r = mid;
+      }
+    }
+    hi = l;
+  } else {
+    return false;
+  }
+  DictSetRange(eval_bits, 0U, dsz);
+  switch (op) {
+    case BinaryOperation::kEquals:
+      DictSetRange(pass_bits, lo, hi);
+      break;
+    case BinaryOperation::kNotEquals:
+      DictSetRange(pass_bits, 0U, lo);
+      DictSetRange(pass_bits, hi, dsz);
+      break;
+    case BinaryOperation::kLessThan:
+      DictSetRange(pass_bits, 0U, lo);
+      break;
+    case BinaryOperation::kLessThanEquals:
+      DictSetRange(pass_bits, 0U, hi);
+      break;
+    case BinaryOperation::kGreaterThan:
+      DictSetRange(pass_bits, hi, dsz);
+      break;
+    case BinaryOperation::kGreaterThanEquals:
+      DictSetRange(pass_bits, lo, dsz);
+      break;
+    default:
+      return false;
+  }
+  return true;
+}
+
 struct FrameCodecExec {
   enum class Mode : uint8_t {
     kDirect = 0,
@@ -3241,15 +3440,17 @@ struct FrameCodecExec {
   DictFunctorPlan functor_plan{};
   TileView dict_tile;
   TileView dict_null_tile;
-  std::array<int64_t, 65> dict_vals{};
-  std::array<StatusCode, 65> dict_errs{};
-  uint64_t dict_eval_bits{0ULL};
-  uint64_t dict_null_bits{0ULL};
-  uint64_t dict_pass_bits{0ULL};
-  uint64_t dict_err_bits{0ULL};
+  std::array<int64_t, 257> dict_vals{};
+  std::array<StatusCode, 257> dict_errs{};
+  std::vector<StringSlice> dict_slices;
+  std::array<uint64_t, 4> dict_eval_bits{};
+  std::array<uint64_t, 4> dict_null_bits{};
+  std::array<uint64_t, 4> dict_pass_bits{};
+  std::array<uint64_t, 4> dict_err_bits{};
   bool dict_null_eval{false};
   bool dict_null_in_null_out{true};
   bool dict_null_pass{false};
+  bool dict_output_is_slice{false};
   bool emit_dict_output{false};
   bool is_identity{false};
 
@@ -3269,7 +3470,8 @@ struct FrameCodecExec {
     const LambScalar& program, const TileView& input,
     const TierC0FrameBinding& binding, bool is_filter, bool has_filter_stage,
     uint32_t row_count, const uint32_t* in_sel, uint32_t lane_cap,
-    std::byte* scratch_mem, FrameCodecExec* out) {
+    std::byte* scratch_mem, LambStageArena* temp_arena, TileArena* out_arena,
+    FrameCodecExec* out) {
   *out = FrameCodecExec{};
   const bool has_pins = !input.Pins().empty();
   bool any_encoded_or_pinned = false;
@@ -3313,12 +3515,21 @@ struct FrameCodecExec {
                             !program.NeedsArena();
   out->copy_slices_before_spill = !out->forward_input_pins;
 
-  if (!stage_plan.boundary_ok || !IsCodecHoistableProgram(program)) {
+  if (!stage_plan.boundary_ok) {
     return Status::kSuccess;
   }
   const uint32_t root_id = RootId(program, 0);
   const ValueType root_type = program.code[root_id].type;
-  if (!LambScalar::FixedWidth(root_type)) {
+  const bool is_fixed_root = LambScalar::FixedWidth(root_type);
+  const bool is_str_root =
+      root_type == ValueType::kVarChar || root_type == ValueType::kBytes;
+  const bool str_lut_candidate =
+      is_str_root && !is_filter && !has_filter_stage && in_sel == nullptr &&
+      program.num_inputs == 1U && IsImmutableSingleRootProgram(program);
+  if (!IsCodecHoistableProgram(program) && !str_lut_candidate) {
+    return Status::kSuccess;
+  }
+  if (!is_fixed_root && !str_lut_candidate) {
     return Status::kSuccess;
   }
 
@@ -3331,19 +3542,24 @@ struct FrameCodecExec {
     }
   }
 
-  // C4: Single-dictionary LUT for <= 64-entry kDict columns.
+  // C4: Single-dictionary LUT for <= 256-entry kDict columns.
   if (program.num_inputs == 1U) {
     const size_t col_idx = binding.input_slots[0];
     const TileColumnView& col = input.Col(col_idx);
     if (col.encoding == TileEncoding::kDict &&
         col.phys_type.kind != PhysTypeKind::kBoxedValue &&
-        col.meta.dict.dict_size > 0U && col.meta.dict.dict_size <= 64U &&
+        col.meta.dict.dict_size > 0U && col.meta.dict.dict_size <= 256U &&
         !stage_plan.dict_functors.empty()) {
       const DictFunctorPlan& df = stage_plan.dict_functors[0];
       const bool worth_lut =
           !stage_plan.remat_recommended || row_count > col.meta.dict.dict_size;
-      if (df.eligible && df.observe_err_on_referenced_only &&
-          (!is_filter || df.u64_bitset_pred) && worth_lut) {
+      const bool can_str_lut =
+          is_str_root && !is_filter && !has_filter_stage && in_sel == nullptr &&
+          col.meta.dict.code_bytes == 1U &&
+          row_count > col.meta.dict.dict_size && out_arena != nullptr;
+      if ((is_fixed_root || can_str_lut) && df.eligible &&
+          df.observe_err_on_referenced_only &&
+          (!is_filter || df.u256_bitset_pred) && worth_lut) {
         const uint32_t dsz = col.meta.dict.dict_size;
         TileColumnView dict_flat;
         dict_flat.data = col.meta.dict.values;
@@ -3387,6 +3603,119 @@ struct FrameCodecExec {
                            program.code[0].kind == LambScalar::Kind::kInput &&
                            program.code[0].lhs == 0U;
 
+        // String-returning kDictLut: pre-evaluate each dict entry once and
+        // emit compact TileEncoding::kDict StringSlice[dsz] only when every
+        // entry (and NULL if present) succeeds cleanly. Otherwise fall back
+        // to exact row-order direct evaluation.
+        if (is_str_root) {
+          const size_t slot0 = 0U;
+          const FrameInputSource dsrc{
+              .tile = &out->dict_tile,
+              .tile_slots = std::span<const size_t>(&slot0, 1U),
+              .literals = binding.literals,
+              .selection = nullptr,
+          };
+          const BoundScratch bs1 = BindFrameScratch(program, 1U, scratch_mem);
+          const TileArena::Watermark out_mark = out_arena->Mark();
+          bool all_clean = true;
+          try {
+            out->dict_slices.resize(dsz);
+          } catch (const std::bad_alloc&) {
+            return Status(StatusCode::kMemoryLimitExceeded);
+          }
+          for (uint32_t c = 0; c < dsz; ++c) {
+            EvalOutcome outcome;
+            const bool ok =
+                EvalFrame(program, dsrc, bs1, c, 1U, 1ULL, temp_arena, outcome);
+            if (!ok) {
+              if (outcome.arena_dirty && temp_arena != nullptr) {
+                temp_arena->FinishLane();
+              }
+              if (outcome.abort_code == StatusCode::kQueryCanceled) {
+                out_arena->Rewind(out_mark);
+                return Status(StatusCode::kQueryCanceled);
+              }
+              all_clean = false;
+              break;
+            }
+            const uint64_t errs = ComputeFrameRootErrors(
+                program, bs1.slots, 1ULL, outcome.replay_mask);
+            const Slot& root = bs1.slots[root_id];
+            if (errs != 0ULL || (root.null_mask & 1ULL) != 0ULL) {
+              if (outcome.arena_dirty && temp_arena != nullptr) {
+                temp_arena->FinishLane();
+              }
+              all_clean = false;
+              break;
+            }
+            const SliceLane& sl = root.Slice()[0];
+            StatusOr<StringSlice> stored = out_arena->StoreSlice(sl.view);
+            if (outcome.arena_dirty && temp_arena != nullptr) {
+              temp_arena->FinishLane();
+            }
+            if (!stored.HasValue()) {
+              if (stored.GetStatus() == StatusCode::kQueryCanceled) {
+                out_arena->Rewind(out_mark);
+                return stored.GetStatus();
+              }
+              all_clean = false;
+              break;
+            }
+            out->dict_slices[c] = stored.Value();
+          }
+          if (all_clean && col.null_count > 0U) {
+            const FrameInputSource nsrc{
+                .tile = &out->dict_null_tile,
+                .tile_slots = std::span<const size_t>(&slot0, 1U),
+                .literals = binding.literals,
+                .selection = nullptr,
+            };
+            EvalOutcome outcome;
+            const bool ok = EvalFrame(program, nsrc, bs1, 0U, 1U, 1ULL,
+                                      temp_arena, outcome);
+            if (outcome.arena_dirty && temp_arena != nullptr) {
+              temp_arena->FinishLane();
+            }
+            if (!ok) {
+              if (outcome.abort_code == StatusCode::kQueryCanceled) {
+                out_arena->Rewind(out_mark);
+                return Status(StatusCode::kQueryCanceled);
+              }
+              all_clean = false;
+            } else {
+              const uint64_t errs = ComputeFrameRootErrors(
+                  program, bs1.slots, 1ULL, outcome.replay_mask);
+              const Slot& root = bs1.slots[root_id];
+              if (errs != 0ULL || (root.null_mask & 1ULL) == 0ULL) {
+                all_clean = false;
+              } else {
+                out->dict_null_eval = true;
+                out->dict_null_in_null_out = true;
+              }
+            }
+          }
+          if (all_clean) {
+            DictSetRange(&out->dict_eval_bits, 0U, dsz);
+            out->dict_output_is_slice = true;
+            out->emit_dict_output = true;
+          } else {
+            out_arena->Rewind(out_mark);
+            out->dict_slices.clear();
+            out->dict_eval_bits = {};
+            out->dict_null_eval = false;
+            out->mode = FrameCodecExec::Mode::kDirect;
+          }
+          return Status::kSuccess;
+        }
+
+        // Ordered dictionary binary-search filter (O(log D)).
+        if (is_filter && dsz > 1U &&
+            TryFillOrderedDictCompare(program, col, binding.literals, dsz,
+                                      &out->dict_eval_bits,
+                                      &out->dict_pass_bits)) {
+          return Status::kSuccess;
+        }
+
         // Attempt eager pre-eval ONLY for arena-free unfiltered unselected
         // 1-byte code projections that can emit a compact TileEncoding::kDict
         // output. Never poison caller arenas; on any non-cancel entry error,
@@ -3404,30 +3733,33 @@ struct FrameCodecExec {
               .selection = nullptr,
           };
           bool all_clean = true;
-          if (lane_cap >= dsz) {
+          if (lane_cap > 1U) {
             const BoundScratch bs =
                 BindFrameScratch(program, lane_cap, scratch_mem);
-            EvalOutcome outcome;
-            const uint64_t all_m = LowBits(dsz);
-            if (!EvalFrame(program, dsrc, bs, 0U, dsz, all_m,
-                           /*arena=*/nullptr, outcome)) {
-              if (outcome.abort_code == StatusCode::kQueryCanceled) {
-                return Status(StatusCode::kQueryCanceled);
+            for (uint32_t base = 0U; base < dsz; base += lane_cap) {
+              const uint32_t chunk = std::min<uint32_t>(lane_cap, dsz - base);
+              const uint64_t all_m = LowBits(chunk);
+              EvalOutcome outcome;
+              if (!EvalFrame(program, dsrc, bs, base, chunk, all_m,
+                             /*arena=*/nullptr, outcome)) {
+                if (outcome.abort_code == StatusCode::kQueryCanceled) {
+                  return Status(StatusCode::kQueryCanceled);
+                }
+                all_clean = false;
+                break;
               }
-              all_clean = false;
-            } else {
               const uint64_t errs = ComputeFrameRootErrors(
                   program, bs.slots, all_m, outcome.replay_mask);
               const Slot& root = bs.slots[root_id];
               if (errs != 0ULL || (root.null_mask & all_m) != 0ULL) {
                 all_clean = false;
-              } else {
-                for (uint32_t c = 0; c < dsz; ++c) {
-                  out->dict_vals[c] = root.I64()[c];
-                }
-                out->dict_eval_bits = all_m;
+                break;
+              }
+              for (uint32_t c = 0U; c < chunk; ++c) {
+                out->dict_vals[base + c] = root.I64()[c];
               }
             }
+            if (all_clean) DictSetRange(&out->dict_eval_bits, 0U, dsz);
           } else {
             for (uint32_t c = 0; c < dsz; ++c) {
               const SingleLaneResult r = EvalSingleLaneFixed(
@@ -3445,7 +3777,7 @@ struct FrameCodecExec {
               }
               out->dict_vals[c] = r.bits;
             }
-            if (all_clean) out->dict_eval_bits = LowBits(dsz);
+            if (all_clean) DictSetRange(&out->dict_eval_bits, 0U, dsz);
           }
 
           if (all_clean && col.null_count > 0U) {
@@ -3475,17 +3807,20 @@ struct FrameCodecExec {
           } else {
             // Reset eager scratch state so EvalCachedFrame observes only
             // actively referenced entries in exact ascending row order.
-            out->dict_eval_bits = 0ULL;
+            out->dict_eval_bits = {};
             out->dict_null_eval = false;
-            out->dict_null_bits = 0ULL;
-            out->dict_pass_bits = 0ULL;
-            out->dict_err_bits = 0ULL;
+            out->dict_null_bits = {};
+            out->dict_pass_bits = {};
+            out->dict_err_bits = {};
             out->dict_errs.fill(StatusCode::kSuccess);
           }
         }
         return Status::kSuccess;
       }
     }
+  }
+  if (!is_fixed_root) {
+    return Status::kSuccess;
   }
 
   // C2: Uniform (kConst / literal) and RLE run-level hoisting from
@@ -3567,10 +3902,10 @@ struct FrameCodecExec {
     // Fast dense 1-byte code path once all <= 16 entries are populated and
     // proven null-free & error-free.
     if (!is_filter && exec.functor_plan.simd_shuffle_16 &&
-        exec.dict_eval_bits == LowBits(dsz) && col.meta.dict.code_bytes == 1U &&
-        in_sel == nullptr && col.null_bm == nullptr &&
-        exec.dict_err_bits == 0ULL && exec.dict_null_bits == 0ULL &&
-        active_mask == LowBits(mt_len)) {
+        DictAllSet(exec.dict_eval_bits, dsz) &&
+        col.meta.dict.code_bytes == 1U && in_sel == nullptr &&
+        col.null_bm == nullptr && !DictAnySet(exec.dict_err_bits) &&
+        !DictAnySet(exec.dict_null_bits) && active_mask == LowBits(mt_len)) {
       const auto* codes = static_cast<const uint8_t*>(col.data) + mt_begin;
       for (uint32_t l = 0; l < mt_len; ++l) {
         assert(codes[l] < dsz);
@@ -3631,7 +3966,7 @@ struct FrameCodecExec {
       }
       const uint32_t code = col.DictCodeAt(pr);
       assert(code < dsz);
-      if (((exec.dict_eval_bits >> code) & 1ULL) == 0ULL) {
+      if (!DictBitGet(exec.dict_eval_bits, code)) {
         const SingleLaneResult r =
             EvalSingleLaneFixed(program, dsrc, code, scratch_mem, arena_ptr);
         if (r.fatal) {
@@ -3640,23 +3975,23 @@ struct FrameCodecExec {
         }
         exec.dict_errs[code] = r.err_code;
         if (r.err_code != StatusCode::kSuccess) {
-          exec.dict_err_bits |= (1ULL << code);
+          DictBitSet(&exec.dict_err_bits, code);
         } else if (r.is_null) {
-          exec.dict_null_bits |= (1ULL << code);
+          DictBitSet(&exec.dict_null_bits, code);
         } else {
           exec.dict_vals[code] = r.bits;
-          if (r.bits != 0) exec.dict_pass_bits |= (1ULL << code);
+          if (r.bits != 0) DictBitSet(&exec.dict_pass_bits, code);
         }
-        exec.dict_eval_bits |= (1ULL << code);
+        DictBitSet(&exec.dict_eval_bits, code);
       }
-      if (exec.dict_err_bits != 0ULL &&
-          ((exec.dict_err_bits >> code) & 1ULL) != 0ULL) {
+      if (DictAnySet(exec.dict_err_bits) &&
+          DictBitGet(exec.dict_err_bits, code)) {
         record_lane_err(l, exec.dict_errs[code]);
       } else if (is_filter) {
-        if (((exec.dict_pass_bits >> code) & 1ULL) != 0ULL) {
+        if (DictBitGet(exec.dict_pass_bits, code)) {
           pass_m |= (1ULL << l);
         }
-      } else if (((exec.dict_null_bits >> code) & 1ULL) != 0ULL) {
+      } else if (DictBitGet(exec.dict_null_bits, code)) {
         null_m |= (1ULL << l);
         dst_i64[l] = 0;
       } else {
@@ -3975,20 +4310,20 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
     // allocating flat output writers (allowing kDict functor outputs to skip
     // flat row_count*8 buffers).
     if (filter != nullptr) {
-      RETURN_IF_FAIL(InitFrameCodecExec(*filter, input, frames[0],
-                                        /*is_filter=*/true,
-                                        /*has_filter_stage=*/true, row_count,
-                                        in_sel, lane_cap, scratch_mem,
-                                        &codec_execs[0]));
+      RETURN_IF_FAIL(InitFrameCodecExec(
+          *filter, input, frames[0],
+          /*is_filter=*/true,
+          /*has_filter_stage=*/true, row_count, in_sel, lane_cap, scratch_mem,
+          arena_ptr, &out_arena, &codec_execs[0]));
     }
     size_t out_init_idx = 0U;
     for (size_t i = 0; i < projections.size(); ++i) {
       const size_t fid = frame_base + i;
-      RETURN_IF_FAIL(InitFrameCodecExec(*projections[i], input, frames[fid],
-                                        /*is_filter=*/false,
-                                        /*has_filter_stage=*/filter != nullptr,
-                                        row_count, in_sel, lane_cap,
-                                        scratch_mem, &codec_execs[fid]));
+      RETURN_IF_FAIL(InitFrameCodecExec(
+          *projections[i], input, frames[fid],
+          /*is_filter=*/false,
+          /*has_filter_stage=*/filter != nullptr, row_count, in_sel, lane_cap,
+          scratch_mem, arena_ptr, &out_arena, &codec_execs[fid]));
       any_forward_pins |= codec_execs[fid].forward_input_pins;
       const size_t rc = RootCount(*projections[i]);
       if (codec_execs[fid].emit_dict_output && rc == 1U) {
@@ -4270,10 +4605,20 @@ Status ExecuteStageTierC0(const StageProgram& stage, const LambScalar* filter,
         const LambScalar::Inst& root_inst = proj.code[RootId(proj, 0)];
         const TileColumnView& in_col = input.Col(pexec.tile_col_idx);
         const uint32_t dsz = pexec.dict_size;
-        ASSIGN_OR_RETURN(int64_t*, dict_vals_dst,
-                         out_arena.AllocTypedPadded<int64_t>(dsz, false));
-        std::memcpy(dict_vals_dst, pexec.dict_vals.data(),
-                    static_cast<size_t>(dsz) * sizeof(int64_t));
+        const void* dict_vals_dst = nullptr;
+        if (pexec.dict_output_is_slice) {
+          ASSIGN_OR_RETURN(StringSlice*, dst_sl,
+                           out_arena.AllocTypedPadded<StringSlice>(dsz, false));
+          std::memcpy(dst_sl, pexec.dict_slices.data(),
+                      static_cast<size_t>(dsz) * sizeof(StringSlice));
+          dict_vals_dst = dst_sl;
+        } else {
+          ASSIGN_OR_RETURN(int64_t*, dst_i64,
+                           out_arena.AllocTypedPadded<int64_t>(dsz, false));
+          std::memcpy(dst_i64, pexec.dict_vals.data(),
+                      static_cast<size_t>(dsz) * sizeof(int64_t));
+          dict_vals_dst = dst_i64;
+        }
         ASSIGN_OR_RETURN(uint8_t*, codes_dst,
                          out_arena.AllocTypedPadded<uint8_t>(out_count, false));
         std::memcpy(codes_dst, in_col.data, out_count);
