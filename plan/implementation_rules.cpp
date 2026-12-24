@@ -6686,7 +6686,8 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     }
     const bool df_can_build_left =
         kind == JK::kInner || kind == JK::kLeftOuter ||
-        (kind == JK::kSemi && pp->CanBuildLeftForExistence());
+        ((kind == JK::kSemi || (kind == JK::kMark && !mark_null_aware)) &&
+         pp->CanBuildLeftForExistence());
     const bool df_can_build_right =
         kind == JK::kInner || kind == JK::kSemi || kind == JK::kRightOuter;
     // A dynamic filter needs an in-memory build (DynamicFilterIsProfitable
@@ -6759,9 +6760,9 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         }
       }
       if (best_df.has_value() && best_df->cost <= cost) {
-        if (best_df->build_l && kind == JK::kSemi) {
+        if (best_df->build_l && (kind == JK::kSemi || kind == JK::kMark)) {
           // ForcesRightBuild runs before dynamic_filter_ in BuildLeft(), so
-          // kSemi left-build DF must also request PreferBuildLeft().
+          // kSemi/kMark left-build DF must also request PreferBuildLeft().
           pp->PreferBuildLeft();
         }
         pp->PreferDynamicFilter(best_df->build_l);
@@ -6857,14 +6858,20 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
         const BP& probe_bp = final_bl ? right : left;
         const double build_local = std::clamp(final_build_local, 0.0, cost);
         const double probe_local = std::max(0.0, cost - build_local);
-        hj_alt.startup_cost = std::clamp(
-            cost_model::CombineBlocking(
-                {.startup = build_bp.startup_cost, .total = build_bp.cost},
-                {.startup = build_local, .total = build_local},
-                {.startup = probe_bp.startup_cost, .total = probe_bp.cost},
-                {.startup = 0.0, .total = probe_local})
-                .startup,
-            0.0, total);
+        const bool must_consume_probe =
+            final_bl && (kind == JK::kAnti || kind == JK::kMark);
+        hj_alt.startup_cost =
+            must_consume_probe
+                ? total
+                : std::clamp(cost_model::CombineBlocking(
+                                 {.startup = build_bp.startup_cost,
+                                  .total = build_bp.cost},
+                                 {.startup = build_local, .total = build_local},
+                                 {.startup = probe_bp.startup_cost,
+                                  .total = probe_bp.cost},
+                                 {.startup = 0.0, .total = probe_local})
+                                 .startup,
+                             0.0, total);
         hj_alt.has_startup_cost = true;
       }
     }
@@ -6897,8 +6904,8 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
                 : 0.0;
       const double lspill = l_hyb ? (l_hspill + (lr * 0.05)) : 0.0;
       double lcost = ((lb_work + lp_work) * hj_dfac) + lspill;
-      if (kind == JK::kSemi && !l_hyb && df_key_ok &&
-          CanAcceptDynamicFilterProbe(memo, right)) {
+      if ((kind == JK::kSemi || (kind == JK::kMark && !mark_null_aware)) &&
+          !l_hyb && df_key_ok && CanAcceptDynamicFilterProbe(memo, right)) {
         double df_delta = 0.0;
         if (DynamicFilterIsProfitable(left.plan, eq.lcols, lr, right.plan,
                                       eq.rcols, rr, ctx, &df_delta)) {
@@ -6932,10 +6939,10 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
           const double l_build_local =
               std::clamp((lb_work * hj_dfac) + lspill, 0.0, lcost);
           const double l_probe_local = std::max(0.0, lcost - l_build_local);
-          // RightAnti (kAnti && build_left) must consume the entire probe side
-          // before emitting any unmatched build row.
+          // RightAnti and left-built kMark must consume the entire probe side
+          // before emitting any build row.
           lb_alt.startup_cost =
-              kind == JK::kAnti
+              (kind == JK::kAnti || kind == JK::kMark)
                   ? ltotal
                   : std::clamp(
                         cost_model::CombineBlocking(

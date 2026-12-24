@@ -6048,5 +6048,60 @@ TEST_F(ImplementationRulesTest,
   EXPECT_NE(prod->ResidualNote(), nullptr);
 }
 
+TEST_F(ImplementationRulesTest,
+       LeftBuildTwoValuedMarkAllowsDynamicFilterAndFullStartupCost) {
+  TransactionContext ctx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, dim_tbl, ctx.GetTable("dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, fact_tbl, ctx.GetTable("fact"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, dim_st,
+                        ctx.GetStats("dim"));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, fact_st,
+                        ctx.GetStats("fact"));
+  const Plan dim_scan = std::make_shared<FullScanPlan>(*dim_tbl, *dim_st);
+  const Plan fact_scan = std::make_shared<FullScanPlan>(*fact_tbl, *fact_st);
+  Memo memo;
+  const GroupId root = memo.Build({"dim", "fact"});
+  const GroupId gl = memo.EnsureGroup({"dim"});
+  const GroupId gr = memo.EnsureGroup({"fact"});
+  LogicalExpression le = memo.Get(root).expressions.front();
+  le.operation = LogicalOperator::kJoin;
+  le.join_type = static_cast<uint8_t>(JoinKind::kMark);
+  le.mark_column = ColumnName("", "__mk");
+  le.mark_null_aware = false;
+  le.predicate = MakeEq("dim", "k", "fact", "k");
+  RuleContext rctx;
+  rctx.operator_memory_budget_bytes = size_t{1} << 30;
+  const std::vector<BestPlan> ch{
+      BestPlan{.plan = dim_scan, .estimated_rows = 5.0, .group = gl},
+      BestPlan{.plan = fact_scan, .estimated_rows = 40'000.0, .group = gr}};
+
+  const auto alts = FindRule("hash_join")
+                        .Apply(memo, root, le, ch, PhysicalProperties{}, rctx);
+  const auto left_alt = std::ranges::find_if(alts, [](const auto& alt) {
+    const auto* p = dynamic_cast<const ProductPlan*>(alt.plan.get());
+    return p != nullptr && p->BuildLeft();
+  });
+
+  ASSERT_NE(left_alt, alts.end());
+  const auto* prod = static_cast<const ProductPlan*>(left_alt->plan.get());
+  EXPECT_TRUE(prod->PrefersDynamicFilter());
+  EXPECT_TRUE(prod->DynamicFilterBuildsLeft());
+  ASSERT_TRUE(left_alt->has_startup_cost);
+  EXPECT_DOUBLE_EQ(left_alt->startup_cost,
+                   ch[0].cost + ch[1].cost + left_alt->local_cost);
+
+  // Null-aware 3VL kMark must never offer left-build DF.
+  le.mark_null_aware = true;
+  const auto na_alts =
+      FindRule("hash_join")
+          .Apply(memo, root, le, ch, PhysicalProperties{}, rctx);
+  for (const auto& alt : na_alts) {
+    const auto* p = dynamic_cast<const ProductPlan*>(alt.plan.get());
+    ASSERT_NE(p, nullptr);
+    EXPECT_FALSE(p->PrefersDynamicFilter() && p->DynamicFilterBuildsLeft());
+  }
+  ASSERT_SUCCESS(ctx.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb
