@@ -5444,6 +5444,50 @@ FilterProbe FilterProbeKind(const Plan& p) {
   return FilterProbe::kOther;
 }
 
+double ScaleNdvForFilterD(double base_ndv, double prev_rows,
+                          double next_rows) noexcept {
+  if (!(base_ndv >= 1.0) || !(next_rows >= 1.0) || !std::isfinite(base_ndv) ||
+      !std::isfinite(prev_rows) || !std::isfinite(next_rows)) {
+    return base_ndv;
+  }
+  if (prev_rows <= next_rows) {
+    return std::min(base_ndv, next_rows);
+  }
+  if (base_ndv <= 1.0) {
+    return 1.0;
+  }
+  if (base_ndv >= prev_rows) {
+    return next_rows;
+  }
+  const double p = next_rows / prev_rows;
+  if (p >= 1.0) {
+    return std::min(base_ndv, next_rows);
+  }
+  const double mult = prev_rows / base_ndv;
+  const double expected = base_ndv * (-std::expm1(mult * std::log1p(-p)));
+  if (!std::isfinite(expected) || expected <= 1.0) {
+    return 1.0;
+  }
+  return std::min(std::min(base_ndv, next_rows), std::max(1.0, expected));
+}
+
+double EffectiveBuildDomain(const Plan& build, const Cols& bcols,
+                            double brows) {
+  double bd = JoinKeyDomainEstimate(build, bcols);
+  if (bd >= 1.0 && build && build->AccessRowCount() > 0) {
+    const double base_rows = ToD(build->AccessRowCount());
+    // Apply Yao/Cardenas scaling only when `GetStats()` still reflects the
+    // unscaled base relation (`Rows() == AccessRowCount()`) to avoid
+    // double-scaling already-filtered stats.
+    if (brows < base_rows &&
+        build->GetStats().Rows() == build->AccessRowCount()) {
+      bd = ScaleNdvForFilterD(bd, base_rows, brows);
+    }
+    return std::min(bd, brows);
+  }
+  return brows;
+}
+
 bool DynamicFilterIsProfitable(const Plan& build, const Cols& bcols,
                                double brows, const Plan& probe,
                                const Cols& pcols, double prows, const RC& ctx,
@@ -5467,28 +5511,48 @@ bool DynamicFilterIsProfitable(const Plan& build, const Cols& bcols,
   }
   double surv =
       DynamicFilterSurvivalRate(build, bcols, brows, probe, pcols, prows);
-  if (grouped_probe && pcols.size() == 1) {
+  if (grouped_probe && !pcols.empty()) {
     Plan cur_plan = probe;
-    std::optional<CN> traced_col = pcols[0];
-    while (cur_plan != nullptr &&
+    std::vector<std::optional<CN>> traced(pcols.begin(), pcols.end());
+    bool trace_ok = true;
+    while (cur_plan != nullptr && trace_ok &&
            cur_plan->NodeKind() != PlanKind::kAggregation) {
       if (cur_plan->NodeKind() == PlanKind::kRelationRename) {
         const auto* rn = static_cast<const RelationRenamePlan*>(cur_plan.get());
-        const int off = cur_plan->GetSchema().Offset(*traced_col);
+        const Schema& cur_sc = cur_plan->GetSchema();
         cur_plan = rn->GetSource();
-        if (off >= 0 &&
-            static_cast<size_t>(off) < cur_plan->GetSchema().ColumnCount()) {
-          traced_col = cur_plan->GetSchema().GetColumn(off).Name();
+        const Schema& src_sc = cur_plan->GetSchema();
+        for (auto& tc : traced) {
+          if (!tc.has_value()) {
+            trace_ok = false;
+            break;
+          }
+          const int off = cur_sc.Offset(*tc);
+          if (off >= 0 && static_cast<size_t>(off) < src_sc.ColumnCount()) {
+            tc = src_sc.GetColumn(off).Name();
+          } else {
+            trace_ok = false;
+            break;
+          }
         }
       } else if (cur_plan->NodeKind() == PlanKind::kProjection) {
         const auto* pr = static_cast<const ProjectionPlan*>(cur_plan.get());
-        const int off = cur_plan->GetSchema().Offset(*traced_col);
+        const Schema& cur_sc = cur_plan->GetSchema();
         cur_plan = pr->GetSource();
-        if (off >= 0 && static_cast<size_t>(off) < pr->Columns().size() &&
-            pr->Columns()[off].expression &&
-            pr->Columns()[off].expression->Type() == TT::kColumnValue) {
-          traced_col =
-              pr->Columns()[off].expression->AsColumnValue().GetColumnName();
+        for (auto& tc : traced) {
+          if (!tc.has_value()) {
+            trace_ok = false;
+            break;
+          }
+          const int off = cur_sc.Offset(*tc);
+          if (off >= 0 && static_cast<size_t>(off) < pr->Columns().size() &&
+              pr->Columns()[off].expression &&
+              pr->Columns()[off].expression->Type() == TT::kColumnValue) {
+            tc = pr->Columns()[off].expression->AsColumnValue().GetColumnName();
+          } else {
+            trace_ok = false;
+            break;
+          }
         }
       } else if (cur_plan->NodeKind() == PlanKind::kSelection) {
         cur_plan = static_cast<const SelectionPlan*>(cur_plan.get())->Src();
@@ -5496,12 +5560,30 @@ bool DynamicFilterIsProfitable(const Plan& build, const Cols& bcols,
         const auto& domains =
             static_cast<const DerivedInputPlan*>(cur_plan.get())
                 ->GroupDomains();
-        const int off = cur_plan->GetSchema().Offset(*traced_col);
-        if (domains && off >= 0 && static_cast<size_t>(off) < domains->size()) {
-          const double child_dom = (*domains)[off];
-          if (child_dom >= 1.0) {
-            const double bd = JoinKeyDomainEstimate(build, bcols);
-            const double eb = bd >= 1.0 ? std::min(bd, brows) : brows;
+        if (domains.has_value()) {
+          const Schema& cur_sc = cur_plan->GetSchema();
+          std::vector<int> seen_offs;
+          double child_dom = 1.0;
+          bool all_ok = true;
+          for (const auto& tc : traced) {
+            const int off = tc.has_value() ? cur_sc.Offset(*tc) : -1;
+            if (off < 0 || static_cast<size_t>(off) >= domains->size()) {
+              all_ok = false;
+              break;
+            }
+            if (rg::find(seen_offs, off) != seen_offs.end()) {
+              continue;
+            }
+            seen_offs.push_back(off);
+            const double d = (*domains)[off];
+            if (!(d >= 1.0) || !std::isfinite(d)) {
+              all_ok = false;
+              break;
+            }
+            child_dom *= d;
+          }
+          if (all_ok && !seen_offs.empty() && child_dom >= 1.0) {
+            const double eb = EffectiveBuildDomain(build, bcols, brows);
             surv = std::clamp(eb / child_dom, 0.0, 1.0);
           }
         }
@@ -5510,24 +5592,55 @@ bool DynamicFilterIsProfitable(const Plan& build, const Cols& bcols,
         cur_plan = nullptr;
       }
     }
-    if (cur_plan != nullptr) {
+    if (cur_plan != nullptr && trace_ok) {
       const auto* agg = static_cast<const AggregationPlan*>(cur_plan.get());
-      if (agg->Child() && agg->GroupKeys().size() == 1 &&
-          agg->GroupKeys()[0].expression &&
-          agg->GroupKeys()[0].expression->Type() == TT::kColumnValue) {
-        const CN& gcol =
-            agg->GroupKeys()[0].expression->AsColumnValue().GetColumnName();
-        const double child_dom = JoinKeyDomainEstimate(agg->Child(), {gcol});
-        const double bd = JoinKeyDomainEstimate(build, bcols);
-        const double eb = bd >= 1.0 ? std::min(bd, brows) : brows;
-        if (child_dom >= 1.0) {
-          surv = std::clamp(eb / child_dom, 0.0, 1.0);
+      if (agg->Child() && !agg->GroupKeys().empty()) {
+        // Accept any probe key subset `pcols ⊆ agg->GroupKeys()`.
+        Cols matched_gcols;
+        bool all_in_group_keys = true;
+        for (const auto& tc : traced) {
+          if (!tc.has_value()) {
+            all_in_group_keys = false;
+            break;
+          }
+          const CN* matched = nullptr;
+          for (const NamedExpression& gk : agg->GroupKeys()) {
+            if (!gk.expression || gk.expression->Type() != TT::kColumnValue) {
+              continue;
+            }
+            const CN& gcn = gk.expression->AsColumnValue().GetColumnName();
+            const bool name_match =
+                (!gk.name.empty() && IdentifierEquals(gk.name, tc->name)) ||
+                IdentifierEquals(gcn.name, tc->name);
+            if (name_match &&
+                (tc->schema.empty() || gcn.schema.empty() ||
+                 IdentifierEquals(gcn.schema, tc->schema) ||
+                 (!gk.name.empty() && IdentifierEquals(gk.name, tc->name)))) {
+              matched = &gcn;
+              break;
+            }
+          }
+          if (matched == nullptr) {
+            all_in_group_keys = false;
+            break;
+          }
+          if (rg::find(matched_gcols, *matched) == matched_gcols.end()) {
+            matched_gcols.push_back(*matched);
+          }
+        }
+        if (all_in_group_keys && !matched_gcols.empty()) {
+          double child_dom = JoinKeyDomainEstimate(agg->Child(), matched_gcols);
+          const double eb = EffectiveBuildDomain(build, bcols, brows);
+          if (child_dom >= 1.0) {
+            surv = std::clamp(eb / child_dom, 0.0, 1.0);
+          }
         }
       }
     }
   }
   const double prunable = eff_prows * (1.0 - std::clamp(surv, 0.0, 1.0));
-  if (surv > 0.5 || prunable <= 0.0) {
+  const double max_surv = (grouped_probe && eff_prows >= 1024.0) ? 0.75 : 0.5;
+  if (surv > max_surv || prunable <= 0.0) {
     return false;
   }
   *delta_out = (brows * kDynamicFilterBuildRowCost) +

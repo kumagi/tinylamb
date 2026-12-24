@@ -5327,6 +5327,79 @@ TEST_F(ImplementationRulesTest,
 }
 
 TEST_F(ImplementationRulesTest,
+       GroupedDynamicFilterAcceptsSubsetKeysAndScalesFilteredBuild) {
+  auto make_stats = [](const Schema& sc, size_t rows,
+                       std::vector<size_t> ndvs) {
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(ndvs.size());
+    for (size_t ndv : ndvs) {
+      cols.push_back(ColumnStats::FromRawParts(ValueType::kInt64, rows, 0, ndv,
+                                               {}, {}, {}, {}, 0.0, 0.0, 10.0,
+                                               8.0, 1, true));
+    }
+    ts.Assign(rows, std::move(cols), 1, true);
+    return ts;
+  };
+  const Schema dim_sc("dim", {Column("k1", ValueType::kInt64)});
+  const Schema fact_sc("fact", {Column("k1", ValueType::kInt64),
+                                Column("k2", ValueType::kInt64)});
+  // Build stats remain at base rows (1000) while EmitRowCount = 60 (filtered).
+  struct FilteredStubPlan final : public PlanBase {
+    Schema sc;
+    TableStatistics ts;
+    size_t access_rows;
+    size_t emit_rows;
+    FilteredStubPlan(Schema s, TableStatistics t, size_t acc, size_t em)
+        : sc(std::move(s)),
+          ts(std::move(t)),
+          access_rows(acc),
+          emit_rows(em) {}
+    PlanKind NodeKind() const noexcept override { return PlanKind::kFullScan; }
+    const Table* ScanSource() const override { return nullptr; }
+    const Schema& GetSchema() const override { return sc; }
+    const TableStatistics& GetStats() const override { return ts; }
+    size_t AccessRowCount() const override { return access_rows; }
+    size_t EmitRowCount() const override { return emit_rows; }
+    void Dump(std::ostream& o, int) const override { o << sc.Name(); }
+    std::string ToString() const override { return std::string(sc.Name()); }
+  };
+  const Plan dim = std::make_shared<FilteredStubPlan>(
+      dim_sc, make_stats(dim_sc, 1000, {500}), 1000, 60);
+  const Plan fact = std::make_shared<FilteredStubPlan>(
+      fact_sc, make_stats(fact_sc, 10000, {100, 20}), 10000, 10000);
+  AggregatePayload payload;
+  payload.group_keys = {
+      NamedExpression("k1", ColumnValueExp(ColumnName("fact", "k1"))),
+      NamedExpression("k2", ColumnValueExp(ColumnName("fact", "k2")))};
+  payload.estimated_groups = 2000.0;
+  const Plan agg =
+      std::make_shared<HashAggregatePlan>(fact, std::move(payload));
+
+  Memo memo;
+  const GroupId root = memo.Build({"dim", "fact"});
+  const GroupId gl = memo.EnsureGroup({"dim"});
+  const GroupId gr = memo.EnsureGroup({"fact"});
+  LogicalExpression le = memo.Get(root).expressions.front();
+  le.operation = LogicalOperator::kJoin;
+  le.join_type = 0;
+  le.predicate = MakeEq("dim", "k1", "fact", "k1");
+  RuleContext rctx;
+  rctx.operator_memory_budget_bytes = size_t{1} << 30;
+  const std::vector<BestPlan> children{
+      BestPlan{.plan = dim, .estimated_rows = 60.0, .group = gl},
+      BestPlan{.plan = agg, .estimated_rows = 2000.0, .group = gr}};
+  const auto alts =
+      FindRule("hash_join")
+          .Apply(memo, root, le, children, PhysicalProperties{}, rctx);
+  ASSERT_FALSE(alts.empty());
+  const auto prod = std::dynamic_pointer_cast<ProductPlan>(alts[0].plan);
+  ASSERT_NE(prod, nullptr);
+  EXPECT_TRUE(prod->PrefersDynamicFilter());
+  EXPECT_TRUE(prod->DynamicFilterBuildsLeft());
+}
+
+TEST_F(ImplementationRulesTest,
        NonInnerResidualKeepsIsNotNullGuardWhenSiblingMayThrow) {
   const Schema lsc("l", {Column("k", ValueType::kInt64)});
   const Schema rsc(
