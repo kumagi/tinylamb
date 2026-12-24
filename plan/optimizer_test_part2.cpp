@@ -1976,7 +1976,11 @@ TEST_F(OptimizerTest, LimitOverSortAndProductBuildLeftContracts) {
     return;
   }
   EXPECT_DOUBLE_EQ(*child_cost, 42.0);
-  EXPECT_NEAR(alts[0].local_cost, 1024.0 * std::log2(10.0) * 0.25, 1e-6);
+  const double expected_topn_cpu = 1024.0 * std::log2(10.0) * 0.25;
+  const double expected_topn_mem = (1024.0 * 0.25) + 10.0;
+  EXPECT_NEAR(alts[0].cost_breakdown.cpu, expected_topn_cpu, 1e-6);
+  EXPECT_NEAR(alts[0].cost_breakdown.mem_bw, expected_topn_mem, 1e-6);
+  EXPECT_NEAR(alts[0].local_cost, expected_topn_cpu + expected_topn_mem, 1e-6);
   EXPECT_EQ(alts[0].plan->NodeKind(), PlanKind::kTopN);
   EXPECT_EQ(small_scan->NodeKind(), PlanKind::kFullScan);
   EXPECT_EQ(sorted->NodeKind(), PlanKind::kSort);

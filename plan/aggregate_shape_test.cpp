@@ -1176,10 +1176,10 @@ TEST_F(AggregateShapeTest,
       static_cast<double>(kAggregateDefaultMemoryBudgetBytes);
   budget.row_size_bytes = static_cast<double>(kAggregateEstimatedRowBytes);
   EXPECT_DOUBLE_EQ(cascades::EstimateMemorySpillCost(
-                       cascades::OperatorCostKind::kHashJoin, 1000.0, budget),
+                       cascades::OperatorCostKind::kSort, 1000.0, budget),
                    0.0);
   const double wide_hash_spill = cascades::EstimateMemorySpillCost(
-      cascades::OperatorCostKind::kHashJoin, 20000000.0, budget);
+      cascades::OperatorCostKind::kSort, 20000000.0, budget);
   EXPECT_GT(wide_hash_spill, 0.0);
   EXPECT_DOUBLE_EQ(wide[0].local_cost, 20000000.0 + wide_hash_spill);
   EXPECT_EQ(AggregateGroupCapacity(),

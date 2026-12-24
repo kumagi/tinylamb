@@ -108,8 +108,11 @@ struct Weights {
   double hash_build_row{1.5};
   double hash_probe_row{1.0};
   double sort_compare{0.25};
-  double spill_byte_factor{0.08};
+  // Calibrated for Zstd-compressed sequential spill chunk streams (~2x
+  // compression over uncompressed row bytes).
+  double spill_byte_factor{0.04};
   double expr_eval_unit{0.05};
+  double limit_pass_through{0.01};
 };
 
 inline constexpr Weights kDefaultWeights{};

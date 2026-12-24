@@ -22,6 +22,7 @@
 #include "common/platform/process.hpp"
 #include "common/set_operation.hpp"
 #include "common/string_util.hpp"
+#include "database/transaction_context.hpp"
 #include "distinct_plan.hpp"
 #include "empty_plan.hpp"
 #include "executor/detail/cost_model.hpp"
@@ -668,19 +669,59 @@ Expr CombineOrNull(const Exprs& es) {
 
 using c::EffectivePlannerDop;
 
-cost_model::PlanCost ComputeFullScanPlanCost(const Table& tbl, const TS& st,
-                                             const FullScanPlan& base,
-                                             size_t access_rows, bool narrow,
-                                             const PP& req, size_t scan_limit,
-                                             const RC& ctx) {
-  const size_t tb =
-      std::max<size_t>(1, c::EstimateSchemaRowBytes(tbl.GetSchema(), 0));
+bool HasUsableLSTableStore(const Table& tbl, const PP& req, const RC& ctx,
+                           bool narrow) {
+  if (req.require_row_position || tbl.RowsRewrittenInPlace()) {
+    return false;
+  }
+  const auto check_store = [&](const std::shared_ptr<const LSTableStore>& ls) {
+    if (ls == nullptr ||
+        ls->layout_generation.load(std::memory_order_acquire) !=
+            tbl.LayoutGeneration() ||
+        ls->first_pid != tbl.FirstPageId()) {
+      return false;
+    }
+    if (ctx.transaction != nullptr) {
+      const Transaction& txn = ctx.transaction->txn_;
+      if (ls->uncommitted_owner_txn != 0) {
+        if (ls->uncommitted_owner_txn != txn.ID()) {
+          return false;
+        }
+      } else if (!txn.IsReadOnly() && !txn.WriteSetEmpty()) {
+        return false;
+      }
+    } else if (ls->uncommitted_owner_txn != 0) {
+      return false;
+    }
+    return true;
+  };
+  if (const auto tlcs = tbl.GetBackingTlcsStore();
+      tlcs && check_store(tlcs->ResidentStore())) {
+    return true;
+  }
+  if (check_store(tbl.GetLSTableStore())) {
+    return true;
+  }
+  return narrow && check_store(tbl.GetProjectedLSTableStore());
+}
+
+cost_model::PlanCost ComputeFullScanPlanCost(
+    const Table& tbl, const TS& st, const FullScanPlan& base,
+    size_t access_rows, bool narrow, const PP& req, size_t scan_limit,
+    const RC& ctx,
+    const std::vector<IntegerPeekCompare>* zm_int_peeks = nullptr,
+    const std::vector<VarcharPeekCompare>* zm_vc_peeks = nullptr) {
+  const size_t tb = std::max<size_t>(
+      1, plan_detail::EstimatePlanRowBytes(tbl.GetSchema(), &st, 0));
   const size_t rb =
-      narrow ? std::min(tb, std::max<size_t>(1, c::EstimateSchemaRowBytes(
-                                                    base.GetSchema(), 0)))
+      narrow ? std::min(tb, std::max<size_t>(
+                                1, plan_detail::EstimatePlanRowBytes(
+                                       base.GetSchema(), &base.GetStats(), 0)))
              : tb;
   const double wscale = std::clamp(std::sqrt(ToD(tb) / 32.0), 1.0, 4.0);
   const auto tlcs = tbl.GetBackingTlcsStore();
+  const bool has_usable_ls = HasUsableLSTableStore(tbl, req, ctx, narrow);
+  const bool is_columnar = tlcs != nullptr || has_usable_ls;
   double ratio = std::clamp(ToD(rb) / ToD(tb), 0.1, 1.0);
   if (tlcs && narrow && st.Columns() == tbl.GetSchema().ColumnCount()) {
     double total_comp = 0.0;
@@ -710,7 +751,8 @@ cost_model::PlanCost ComputeFullScanPlanCost(const Table& tbl, const TS& st,
       }
     }
   }
-  const double pfac = tlcs ? (0.15 + (0.85 * ratio)) : (0.4 + (0.6 * ratio));
+  const double pfac =
+      is_columnar ? (0.15 + (0.85 * ratio)) : (0.4 + (0.6 * ratio));
   double tfac = tlcs ? cost_model::kDefaultWeights.tlcs_column_decode : 1.0;
   if (tlcs && st.PhysicalStats().has_value()) {
     const PhysicalTableStats& phys = *st.PhysicalStats();
@@ -720,15 +762,27 @@ cost_model::PlanCost ComputeFullScanPlanCost(const Table& tbl, const TS& st,
           0.1, 1.0);
     }
   }
+  if (has_usable_ls) {
+    // Resident in-memory columnar arrays (LSTableStore / TLCS ResidentStore)
+    // avoid row deserialization (and block decompression for TLCS).
+    tfac = tlcs ? std::max(0.08, tfac * 0.75) : 0.85;
+  }
   const uint32_t blks = tlcs ? tlcs->BlockCount() : 0;
-  if (const auto& peeks = base.PeekCompares(); blks > 0 && !peeks.empty()) {
+  const std::vector<IntegerPeekCompare>* eff_int_peeks =
+      (zm_int_peeks != nullptr && !zm_int_peeks->empty())
+          ? zm_int_peeks
+          : (!base.PeekCompares().empty() ? &base.PeekCompares() : nullptr);
+  const std::vector<VarcharPeekCompare>* eff_vc_peeks =
+      (zm_vc_peeks != nullptr && !zm_vc_peeks->empty()) ? zm_vc_peeks : nullptr;
+  if (blks > 0 && (eff_int_peeks != nullptr || eff_vc_peeks != nullptr)) {
     const uint32_t step = blks <= 64 ? 1 : (blks + 63) / 64;
     uint32_t sampled = 0, matched = 0;
     for (uint32_t b = 0; b < blks; b += step, ++sampled) {
-      matched += tlcs->BlockMatchesZoneMaps(b, &peeks, nullptr, std::nullopt,
-                                            nullptr, &tbl.GetSchema())
-                     ? 1U
-                     : 0U;
+      matched +=
+          tlcs->BlockMatchesZoneMaps(b, eff_int_peeks, nullptr, std::nullopt,
+                                     eff_vc_peeks, &tbl.GetSchema())
+              ? 1U
+              : 0U;
     }
     tfac *= sampled > 0 ? std::max(0.05, ToD(matched) / ToD(sampled)) : 1.0;
   }
@@ -1369,12 +1423,10 @@ std::string ResolveScanRelation(const c::Group& grp, const std::string& base,
   return {};
 }
 
-std::optional<Alt> BuildMultiIndexCovering(const Table& tbl, const TS& st,
-                                           const FilterRangeMap& ranges,
-                                           const Expr& filter,
-                                           const Expr& scan_pred,
-                                           const NEs& fb_sel, double fsel,
-                                           const std::string& rel) {
+std::optional<Alt> BuildMultiIndexCovering(
+    const Table& tbl, const TS& st, const FilterRangeMap& ranges,
+    const Expr& filter, const Expr& scan_pred, const NEs& fb_sel, double fsel,
+    const std::string& rel, const RC& ctx) {
   const Schema& sc = tbl.GetSchema();
   const SlotSet touched = CollectTouchedSlots(filter, fb_sel, sc);
   auto parts = CollectLeadingBitmapRanges(tbl, ranges, true, nullptr);
@@ -1438,24 +1490,44 @@ std::optional<Alt> BuildMultiIndexCovering(const Table& tbl, const TS& st,
   rg::stable_sort(chosen, {}, rrows);
   const double crows = std::max(1.0, ToD(st.Rows()) * fsel);
   double access = 0.0;
+  double index_io = 0.0;
   for (const BitmapIndexRange& r : chosen) {
-    access += std::max(1.0, rrows(r));
+    const double rr = std::max(1.0, rrows(r));
+    access += rr;
+    index_io += rr * kCoveringIndexCostFactor * IndexBloatFactor(st, *r.index);
   }
   access = std::max(access, crows * ToD(chosen.size()));
+  index_io = std::max(index_io, access * kCoveringIndexCostFactor);
   Plan cov = make_shared<MultiIndexCoveringScanPlan>(
       tbl, st, std::move(chosen), scan_pred, RowEstimate(crows),
       RowEstimate(access + crows));
+  const Schema cov_sc = cov->GetSchema();
   cov = RenameToRelation(RemoveIdentityProjection(std::move(cov), fb_sel), rel,
                          sc.Name());
-  const double sort_merge = access * std::log2(std::max(2.0, access)) * 0.05;
-  const double cost =
-      std::max(1.0, (access * 0.25 + sort_merge + crows * 0.25) *
-                        kCoveringIndexCostFactor);
+  const double sort_cpu = access * std::log2(std::max(2.0, access)) *
+                          cost_model::kDefaultWeights.sort_compare * 0.5;
+  const double merge_cpu = crows * 0.25;
+  const size_t cov_budget = c::EffectiveOperatorMemoryBudgetBytes(
+      ctx,
+      c::DefaultPlannerOperatorMemoryBudgetBytes(ctx.concurrent_blocking_ops));
+  const size_t cov_row_bytes =
+      c::EffectiveEstimatedRowBytes(ctx, cov_sc, kSortEstimatedRowBytes);
+  c::MemoryBudget cov_mb;
+  cov_mb.max_memory_bytes = ToD(cov_budget);
+  cov_mb.row_size_bytes = ToD(cov_row_bytes);
+  const double spill_io =
+      c::EstimateMemorySpillCost(c::OperatorCostKind::kSort, access, cov_mb);
+  const double cost = std::max(1.0, index_io + sort_cpu + merge_cpu + spill_io);
   Alt alt = MkAlt(std::move(cov), cost, crows);
   // Multi-index covering scan intersects/sorts all index ranges before
   // emitting the first row.
   alt.startup_cost = cost;
   alt.has_startup_cost = true;
+  alt.cost_breakdown = {.startup = cost,
+                        .total = cost,
+                        .cpu = sort_cpu + merge_cpu,
+                        .seq_io = index_io,
+                        .spill_io = spill_io};
   return alt;
 }
 
@@ -1485,6 +1557,33 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
     }
   }
   auto peeks = relational_detail::BuildIntegerPeeks(pf, nullptr, sc);
+  std::vector<IntegerPeekCompare> zm_int_peeks = peeks;
+  std::vector<VarcharPeekCompare> zm_vc_peeks =
+      relational_detail::BuildVarcharPeeks(pf, nullptr, sc);
+  for (const auto& sp : pf.simple) {
+    if (sp.column >= sc.ColumnCount() || sp.constant.IsNull()) {
+      continue;
+    }
+    const Column& col = sc.GetColumn(sp.column);
+    if (col.Type() == VT::kTime && sp.constant.type == VT::kTime) {
+      zm_int_peeks.push_back({sp.column, sp.op, sp.constant.value.int_value});
+    } else if (col.Type() == VT::kInt64 && col.IsUnsigned() &&
+               sp.constant.type == VT::kInt64 &&
+               (!sp.constant.IsUnsigned() ||
+                static_cast<uint64_t>(sp.constant.value.int_value) <=
+                    static_cast<uint64_t>(
+                        std::numeric_limits<int64_t>::max()))) {
+      zm_int_peeks.push_back({sp.column, sp.op, sp.constant.value.int_value});
+    } else if (sp.op == BO::kLike && col.Type() == VT::kVarChar &&
+               sp.constant.type == VT::kVarChar &&
+               !sp.constant.IsCaseInsensitive() &&
+               CollationOf(col.GetCollation()) != Collation::kCaseInsensitive) {
+      zm_vc_peeks.push_back(VarcharPeekCompare{
+          .column = sp.column,
+          .op = BO::kLike,
+          .constant = std::string(sp.constant.value.varchar_value)});
+    }
+  }
   const bool keep_clust = !req.ordering.empty() &&
                           ClusteredOrderColumn(tbl, st) != kNoClusteredColumn;
   const bool filter_has_query = filter && ExpressionContainsQuery(filter);
@@ -1595,15 +1694,18 @@ Alt BuildFullScanAlt(const Table& tbl, const TS& st, const Expr& filter,
       (!filter && ctx.cardinality_override.has_value())
           ? std::min(lim, RowEstimate(*ctx.cardinality_override))
           : raw_access_rows;
-  cost_model::PlanCost scan_cost = ComputeFullScanPlanCost(
-      tbl, st, *base, fs_access_rows, narrow, req, lim, ctx);
-  scan_cost.total = req.require_row_position
-                        ? 2.0 * std::max(1.0, scan_cost.total)
-                        : scan_cost.total;
-  scan_cost.total *= (req.access_method == c::AccessMethod::kPreferIndex &&
-                      tbl.IndexCount() > 0)
-                         ? 2.0
-                         : 1.0;
+  cost_model::PlanCost scan_cost =
+      ComputeFullScanPlanCost(tbl, st, *base, fs_access_rows, narrow, req, lim,
+                              ctx, &zm_int_peeks, &zm_vc_peeks);
+  if (req.require_row_position) {
+    scan_cost.total = 2.0 * std::max(1.0, scan_cost.total);
+    scan_cost.seq_io = std::max(0.0, scan_cost.total - scan_cost.startup);
+  }
+  if (req.access_method == c::AccessMethod::kPreferIndex &&
+      tbl.IndexCount() > 0) {
+    scan_cost.total *= 2.0;
+    scan_cost.seq_io *= 2.0;
+  }
   bool used_search_index = false;
   cost_model::PlanCost chosen = scan_cost;
   if (tbl.SearchIndexCount() > 0 && filter && !base->ReportsClusteredOrder() &&
@@ -1700,8 +1802,13 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
     }
     return RenameToRelation(std::move(p), out_rel, phys);
   };
-  const auto push = [&](Plan p, double cost, double rows) {
-    out.push_back(MkAlt(std::move(p), cost, rows));
+  const auto push = [&](Plan p, double cost, double rows,
+                        bool covering_io = false) {
+    Alt alt = MkAlt(std::move(p), cost, rows);
+    alt.cost_breakdown =
+        covering_io ? cost_model::PlanCost{.total = cost, .seq_io = cost}
+                    : cost_model::PlanCost{.total = cost, .rand_io = cost};
+    out.push_back(std::move(alt));
   };
   const auto push_bm = [&](std::vector<BitmapIndexRange> br, BitmapCombine comb,
                            double br_rows, double acc) {
@@ -1712,19 +1819,46 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       br_rows = std::max(br_rows, *card_ov);
       acc = std::max(acc, br_rows);
     }
+    double bloat_sum = 0.0;
+    for (const BitmapIndexRange& r : br) {
+      bloat_sum += r.index != nullptr ? IndexBloatFactor(st, *r.index) : 1.0;
+    }
+    const double avg_bloat = br.empty() ? 1.0 : (bloat_sum / ToD(br.size()));
     Plan bm = make_shared<BitmapScanPlan>(tbl, st, std::move(br), comb,
                                           scan_pred, RowEstimate(br_rows),
                                           RowEstimate(acc + br_rows));
-    const double sort_cost = acc * std::log2(std::max(2.0, acc)) * 0.01;
-    // BitmapScan fetches heap pages in sorted RowPosition order (sequential
-    // page locality rather than random per-tuple seeks).
+    const double index_io = acc * kCoveringIndexCostFactor * avg_bloat;
+    const double sort_cpu = acc * std::log2(std::max(2.0, acc)) *
+                            cost_model::kDefaultWeights.sort_compare * 0.5;
+    const size_t bm_budget = c::EffectiveOperatorMemoryBudgetBytes(
+        ctx, c::DefaultPlannerOperatorMemoryBudgetBytes(
+                 ctx.concurrent_blocking_ops));
+    c::MemoryBudget bm_mb;
+    bm_mb.max_memory_bytes = ToD(bm_budget);
+    bm_mb.row_size_bytes = 64.0;
+    const double spill_io =
+        c::EstimateMemorySpillCost(c::OperatorCostKind::kSort, acc, bm_mb);
+    // BitmapScan reads surviving heap rows via Table::Read in sorted
+    // RowPosition order: page locality reduces random seeks smoothly as match
+    // density rises, while still paying calibrated row-width heap-fetch cost.
+    const double heap_fetch = CalibratedHeapFetchCost(ctx, sc);
+    const double density =
+        st.Rows() > 0 ? std::clamp(br_rows / ToD(st.Rows()), 0.0, 1.0) : 0.0;
+    const double fetch_io =
+        br_rows * heap_fetch * (1.0 - (0.5 * std::sqrt(density)));
     const double cost =
-        std::max(1.0, (acc * 0.25) + sort_cost + (br_rows * 0.25));
+        std::max(1.0, index_io + sort_cpu + fetch_io + spill_io);
     Alt alt = MkAlt(fin(std::move(bm), true), cost, br_rows);
     // BitmapScan materializes and sorts all matching RowPositions before
     // emitting rows.
     alt.startup_cost = cost;
     alt.has_startup_cost = true;
+    alt.cost_breakdown = {.startup = cost,
+                          .total = cost,
+                          .cpu = sort_cpu,
+                          .seq_io = index_io,
+                          .rand_io = fetch_io,
+                          .spill_io = spill_io};
     out.push_back(std::move(alt));
   };
   const bool wants_desc =
@@ -1737,6 +1871,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
   const auto push_pts = [&](const Index& idx, std::vector<KeyRange> rs,
                             std::optional<double> er) {
     const double heap_fetch = CalibratedHeapFetchCost(ctx, tbl.GetSchema());
+    const double bloat = IndexBloatFactor(st, idx);
     const bool covering_pts =
         !req.require_row_position && !idx.RetainsDeletedEntries() &&
         !idx.sc_.HasCaseInsensitiveKey() &&
@@ -1768,7 +1903,8 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       }
       const double per_row =
           covering_pts ? kCoveringIndexCostFactor : heap_fetch;
-      push(std::move(p), std::max(1.0, acc_est * per_row), emit_est);
+      push(std::move(p), std::max(1.0, acc_est * per_row * bloat), emit_est,
+           covering_pts);
     }
   };
   std::unordered_map<slot_t, Vals> pt_sets;
@@ -1818,7 +1954,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
         }
         cost *= IndexBloatFactor(st, idx);
         const double out_rows = card_ov.value_or(unmeasured_rows * fsel);
-        push(fin(std::move(p), false), cost, out_rows);
+        push(fin(std::move(p), false), cost, out_rows, cov);
       }
     }
     if (!and_bm_done && !req.require_row_position && filter &&
@@ -2047,7 +2183,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
       cost = std::max(1.0, cost * (cov ? kCoveringIndexCostFactor : 1.0) *
                                IndexBloatFactor(st, idx));
       const double rows = card_ov.value_or(ToD(p->GetStats().Rows()));
-      push(std::move(p), cost, rows);
+      push(std::move(p), cost, rows, cov);
     }
   }
   if (!req.require_row_position && tbl.IndexCount() >= 2 && !disjs.empty()) {
@@ -2100,7 +2236,7 @@ Alts ScanAlternatives(const Memo& memo, GroupId group, const LE& logical,
   }
   if (!req.require_row_position && one_disj) {
     if (auto alt = BuildMultiIndexCovering(tbl, st, ranges, filter, scan_pred,
-                                           fb_sel, fsel, out_rel)) {
+                                           fb_sel, fsel, out_rel, ctx)) {
       out.push_back(std::move(*alt));
     }
   }
@@ -5475,6 +5611,19 @@ double SpillCost(c::OperatorCostKind k, double rows, const auto& m) {
   return c::EstimateMemorySpillCost(
       k, rows, MakeMemBudget(m.memory_budget_bytes, m.estimated_row_bytes));
 }
+// Unified 1x per-spilled-stream I/O cost shared across Sort, HashAgg,
+// HashDistinct, SetOp, Window, TopN, IncrementalSort, BitmapScan,
+// MultiIndexCoveringScan, and explicit per-stream HashJoin build/probe pricing.
+double SpillStreamCost(double rows, const c::MemoryBudget& mb) {
+  return c::EstimateMemorySpillCost(c::OperatorCostKind::kSort, rows, mb);
+}
+double SpillStreamCost(double rows, const auto& m) {
+  return SpillStreamCost(
+      rows, MakeMemBudget(m.memory_budget_bytes, m.estimated_row_bytes));
+}
+size_t HashJoinRowBytesForMemory(const RC& ctx, const Schema& sc) {
+  return c::EffectiveEstimatedRowBytes(ctx, sc, kSortEstimatedRowBytes);
+}
 double RowWidthScale(const RC& ctx, const Schema& sc, size_t fallback_bytes) {
   const double rb = ToD(c::EffectiveEstimatedRowBytes(ctx, sc, fallback_bytes));
   return std::sqrt(std::max(1.0, rb / 128.0));
@@ -5520,7 +5669,8 @@ bool EnsureOrderedInput(
     Plan* plan, double rows, const Exprs& ord,
     const std::vector<Collation>* colls, const RC& ctx, double* cost,
     double unknown_rows_floor = 0.0, const Bools* asc = nullptr,
-    const std::vector<std::optional<bool>>* nulls_first = nullptr) {
+    const std::vector<std::optional<bool>>* nulls_first = nullptr,
+    cost_model::PlanCost* sort_bd = nullptr) {
   const Bools eff_asc = asc != nullptr ? *asc : Bools(ord.size(), true);
   const std::vector<std::optional<bool>> eff_nf =
       nulls_first != nullptr ? *nulls_first
@@ -5548,15 +5698,19 @@ bool EnsureOrderedInput(
                               : rows;
   const double cost_rows =
       (std::isnan(raw_rows) || raw_rows < 0.0) ? 0.0 : raw_rows;
-  *cost += SortPlanCost(cost_rows, (*plan)->GetSchema(), ctx, m).total;
+  const cost_model::PlanCost sc =
+      SortPlanCost(cost_rows, (*plan)->GetSchema(), ctx, m);
+  *cost += sc.total;
+  if (sort_bd != nullptr) {
+    *sort_bd += sc;
+  }
   return false;
 }
 
 bool ShouldUseHybridHashJoinForPlan(double brows, const Schema& bsc,
                                     const RC& ctx,
                                     c::MemoryBudget* bout = nullptr) {
-  const size_t rb =
-      c::EffectiveEstimatedRowBytes(ctx, bsc, kHashJoinRowBytesEstimate);
+  const size_t rb = HashJoinRowBytesForMemory(ctx, bsc);
   const size_t bb =
       c::EffectiveOperatorMemoryBudgetBytes(ctx, kSortDefaultMemoryBudgetBytes);
   const size_t gl = ctx.operator_memory_budget_bytes == 0
@@ -5577,23 +5731,16 @@ double EstimateHashJoinSpillCost(double br, const Schema& bsc, double pr,
                                  const Schema& psc, const RC& ctx,
                                  const c::MemoryBudget& ht_budget) {
   const double mem = ht_budget.max_memory_bytes;
-  const size_t b_rb =
-      c::EffectiveEstimatedRowBytes(ctx, bsc, kSortEstimatedRowBytes);
+  const size_t b_rb = HashJoinRowBytesForMemory(ctx, bsc);
   c::MemoryBudget spill_budget = ht_budget;
   spill_budget.row_size_bytes = ToD(b_rb);
-  // EstimateMemorySpillCost(kHashJoin) applies a 2x factor for callers that
-  // only pass the build side; price both explicit build and probe streams at
-  // the 1x per-stream kSort rate so an equal-sized join pays 2x (matching two
-  // external sorts) instead of 4x.
-  double spill =
-      c::EstimateMemorySpillCost(c::OperatorCostKind::kSort, br, spill_budget);
+  double spill = SpillStreamCost(br, spill_budget);
   const double build_bytes = br * ToD(b_rb);
   if (mem > 0.0 && std::isfinite(build_bytes) && build_bytes > mem &&
       std::isfinite(pr) && pr > 0.0 &&
       std::isfinite(spill_budget.io_spill_cost_multiplier) &&
       spill_budget.io_spill_cost_multiplier > 0.0) {
-    const double p_rb =
-        ToD(c::EffectiveEstimatedRowBytes(ctx, psc, kSortEstimatedRowBytes));
+    const double p_rb = ToD(HashJoinRowBytesForMemory(ctx, psc));
     const double spill_frac =
         std::clamp((build_bytes - mem) / build_bytes, 0.0, 1.0);
     const double fan = std::clamp(mem / 65536.0, 2.0, 32.0);
@@ -6336,8 +6483,9 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
             ? 1.0
             : (has_stats ? std::max(1.0, ToD(rst->Rows()) / doms) : 16.0);
     const double heap_fetch = CalibratedHeapFetchCost(ctx, rtbl->GetSchema());
+    const double bloat = IndexBloatFactor(*rst, idx);
     constexpr double kIndexProbeCost = 1.5;
-    const double probe_cpu = 12.0 + (l_rows * pfac * kIndexProbeCost);
+    const double probe_cpu = 12.0 + (l_rows * pfac * kIndexProbeCost * bloat);
     const double base_crows =
         std::max(equi_est, std::max(1.0, l_rows) * base_per);
     const double unadopted_fetch = base_crows * heap_fetch;
@@ -6451,7 +6599,10 @@ Alts JoinAlternatives(const Memo& memo, GroupId rgrp, const OptExpr& cond,
     }
     const double rows = ToD(cje.out_rows);
     const double pairs = CrossWorkRows(left) * CrossWorkRows(right);
-    return MkAlt(std::move(p), pairs + lr + rr, rows);
+    const double ccost = pairs + lr + rr;
+    Alt calt = MkAlt(std::move(p), ccost, rows);
+    calt.cost_breakdown = {.total = ccost, .cpu = ccost};
+    return calt;
   };
   if (cross && !hash && !index && kind == JK::kInner) {
     return Alts{make_cross_alt()};
@@ -7100,6 +7251,14 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
   }
   Alts alts;
   const Schema decl = lsc + rsc;
+  const auto is_latemat_key_col = [](const Column* col) {
+    if (col == nullptr || col->IsUnsigned()) {
+      return false;
+    }
+    const VT t = col->Type();
+    return t == VT::kInt64 || t == VT::kDate || t == VT::kTime ||
+           t == VT::kTimestamp || t == VT::kDatetime;
+  };
   for (size_t i = 0; i < rtbl->IndexCount(); ++i) {
     const Index& idx = rtbl->GetIndex(i);
     if (idx.RetainsDeletedEntries() || idx.sc_.HasCaseInsensitiveKey()) {
@@ -7110,9 +7269,9 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
         rsc.ColumnCount() <= probe->right_columns.size() ||
         !rg::all_of(std::views::iota(size_t{0}, probe->right_columns.size()),
                     [&](size_t k) {
-                      return IsSignedIntOrDate(
+                      return is_latemat_key_col(
                                  FindCol(phys, probe->right_columns[k])) &&
-                             IsSignedIntOrDate(
+                             is_latemat_key_col(
                                  FindCol(lsc, probe->left_columns[k]));
                     })) {
       continue;
@@ -7172,12 +7331,14 @@ Alts LateMaterializationAlternative(const Memo& memo, GroupId rgrp,
                   0.1, 1.0)
             : 1.0;
     const double heap_fetch = CalibratedHeapFetchCost(ctx, rtbl->GetSchema());
+    const double bloat = IndexBloatFactor(*rst, idx);
     const double reread_cost = est * payload_ratio * heap_fetch;
     // When !selective_point_probe, cands * CalibratedHeapFetchCost already
     // prices a full heap fetch for every candidate row; only the index-only
     // selective_point_probe branch needs reread_cost for surviving payloads.
     const double cpu_cost =
-        selective_point_probe ? ((lr * 0.5) + (cands * 0.5)) : (12.0 + lr);
+        (selective_point_probe ? ((lr * 0.5) + (cands * 0.5)) : (12.0 + lr)) *
+        bloat;
     const double rand_io_cost =
         selective_point_probe ? reread_cost : (cands * heap_fetch);
     const double cost = cpu_cost + rand_io_cost;
@@ -7346,10 +7507,10 @@ Alts TryIeJoinAlternative(const OptExpr& cond, const Exprs& conjs,
   c::MemoryBudget ie_budget;
   if (ShouldUseHybridHashJoinForPlan(nr, right.plan->GetSchema(), ctx,
                                      &ie_budget)) {
-    const double r_rb = ToD(c::EffectiveEstimatedRowBytes(
-        ctx, right.plan->GetSchema(), kSortEstimatedRowBytes));
-    const double l_rb = ToD(c::EffectiveEstimatedRowBytes(
-        ctx, left.plan->GetSchema(), kSortEstimatedRowBytes));
+    const double r_rb =
+        ToD(HashJoinRowBytesForMemory(ctx, right.plan->GetSchema()));
+    const double l_rb =
+        ToD(HashJoinRowBytesForMemory(ctx, left.plan->GetSchema()));
     const double mem = ie_budget.max_memory_bytes;
     if (mem > 0.0 && std::isfinite(r_rb) && r_rb > 0.0 && nr * r_rb > mem &&
         std::isfinite(ie_budget.io_spill_cost_multiplier) &&
@@ -7404,13 +7565,16 @@ Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   }
   Plan lp = left.plan, rp = right.plan;
   double cost = left.estimated_rows + right.estimated_rows;
+  cost_model::PlanCost sort_bd{};
   const double before_l = cost;
-  const bool lo = EnsureOrderedInput(&lp, left.estimated_rows,
-                                     {ColumnValueExp(lc)}, nullptr, ctx, &cost);
+  const bool lo =
+      EnsureOrderedInput(&lp, left.estimated_rows, {ColumnValueExp(lc)},
+                         nullptr, ctx, &cost, 0.0, nullptr, nullptr, &sort_bd);
   const double l_sort_cost = cost - before_l;
   const double before_r = cost;
-  const bool ro = EnsureOrderedInput(&rp, right.estimated_rows,
-                                     {ColumnValueExp(rc)}, nullptr, ctx, &cost);
+  const bool ro =
+      EnsureOrderedInput(&rp, right.estimated_rows, {ColumnValueExp(rc)},
+                         nullptr, ctx, &cost, 0.0, nullptr, nullptr, &sort_bd);
   const double r_sort_cost = cost - before_r;
   const size_t out = ctx.cardinality_override.has_value()
                          ? RowEstimate(*ctx.cardinality_override)
@@ -7419,7 +7583,8 @@ Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
                                 : EstimateJoinOutput(kind, left, right, {},
                                                      *cond, nullptr, &ctx, memo)
                                       .out_rows);
-  cost = (cost + ToD(out)) * ((lo && ro) ? 0.8 : 1.0);
+  const double scale = (lo && ro) ? 0.8 : 1.0;
+  cost = (cost + ToD(out)) * scale;
   Alt alt =
       MkAlt(make_shared<BandJoinPlan>(std::move(lp), Cols{lc}, std::move(rp),
                                       Cols{rc}, kind, cmp, *cond, out),
@@ -7427,6 +7592,13 @@ Alts BandJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   alt.startup_cost = (lo ? left.startup_cost : (left.cost + l_sort_cost)) +
                      (ro ? right.startup_cost : (right.cost + r_sort_cost));
   alt.has_startup_cost = true;
+  const double bd_spill = std::clamp(sort_bd.spill_io, 0.0, cost);
+  const double bd_mem =
+      std::clamp(sort_bd.mem_bw * scale, 0.0, std::max(0.0, cost - bd_spill));
+  alt.cost_breakdown = {.total = cost,
+                        .cpu = std::max(0.0, cost - bd_spill - bd_mem),
+                        .mem_bw = bd_mem,
+                        .spill_io = bd_spill};
   return {std::move(alt)};
 }
 
@@ -7543,20 +7715,23 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
     }
     Plan lp = left.plan, rp = right.plan;
     double cost = (l_cost_rows * l_wscale) + (r_cost_rows * r_wscale);
+    cost_model::PlanCost sort_bd{};
     const double before_l = cost;
     const bool lo =
         EnsureOrderedInput(&lp, left.estimated_rows, ord_l, &colls, ctx, &cost,
-                           kUnknownSortRowsFloor, &dir, &nf_dir);
+                           kUnknownSortRowsFloor, &dir, &nf_dir, &sort_bd);
     const double l_sort_cost = cost - before_l;
     const double before_r = cost;
     const bool ro =
         EnsureOrderedInput(&rp, right.estimated_rows, ord_r, &colls, ctx, &cost,
-                           kUnknownSortRowsFloor, &dir, &nf_dir);
+                           kUnknownSortRowsFloor, &dir, &nf_dir, &sort_bd);
     const double r_sort_cost = cost - before_r;
-    if (lo && ro &&
-        std::max(left.estimated_rows, right.estimated_rows) >= 1024.0) {
-      cost *= 0.8;
-    }
+    const double scale =
+        (lo && ro &&
+         std::max(left.estimated_rows, right.estimated_rows) >= 1024.0)
+            ? 0.8
+            : 1.0;
+    cost *= scale;
     Plan m = make_shared<MergeJoinPlan>(
         std::move(lp), eq.lcols, std::move(rp), eq.rcols, kind, mres,
         plan_match, jce.left_matched, jce.right_matched, jce.left_unique,
@@ -7574,6 +7749,20 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
     alt.startup_cost = (lo ? left.startup_cost : (left.cost + l_sort_cost)) +
                        (ro ? right.startup_cost : (right.cost + r_sort_cost));
     alt.has_startup_cost = true;
+    const double bd_spill =
+        std::isfinite(cost) ? std::clamp(sort_bd.spill_io, 0.0, cost) : 0.0;
+    const double merge_bw =
+        ((l_cost_rows * (l_wscale - 1.0)) + (r_cost_rows * (r_wscale - 1.0)) +
+         sort_bd.mem_bw) *
+        scale;
+    const double bd_mem =
+        std::isfinite(cost) && std::isfinite(merge_bw)
+            ? std::clamp(merge_bw, 0.0, std::max(0.0, cost - bd_spill))
+            : 0.0;
+    alt.cost_breakdown = {.total = cost,
+                          .cpu = std::max(0.0, cost - bd_spill - bd_mem),
+                          .mem_bw = bd_mem,
+                          .spill_io = bd_spill};
     alts.push_back(std::move(alt));
   }
   return alts;
@@ -7646,7 +7835,10 @@ Alts BatchNestedLoopFor(const OptExpr& cond, const BP& left, const BP& right,
                ? WrapSel(std::move(pp), pred)
                : Plan(std::move(pp));
   const double pairs = CrossWorkRows(left) * CrossWorkRows(right);
-  return One(std::move(p), (pairs * 0.8) + lr + rr, ToD(jce.out_rows));
+  const double bnl_cost = (pairs * 0.8) + lr + rr;
+  Alt alt = MkAlt(std::move(p), bnl_cost, ToD(jce.out_rows));
+  alt.cost_breakdown = {.total = bnl_cost, .cpu = bnl_cost};
+  return {std::move(alt)};
 }
 
 struct SortShapeInput {
@@ -7742,8 +7934,17 @@ Alts ImplementSort(const LE& le, const BPs& ch, const PP& req, const RC& ctx) {
   if (prep->keys.size() >= 2 &&
       TryBuildIncrementalSort(prep->child, prep->keys, &inc, &groups)) {
     const double g = std::max(1.0, groups);
-    const double local = prep->rows * std::log2(std::max(2.0, prep->rows / g)) *
-                         cost_model::kDefaultWeights.sort_compare;
+    const double gr = std::max(1.0, prep->rows / g);
+    const Schema& isc = prep->child->GetSchema();
+    const SortMemoryPolicy im = MakeSortMem(isc, ctx);
+    const double wscale = RowWidthScale(ctx, isc, kSortEstimatedRowBytes);
+    const double inc_cpu = prep->rows * std::log2(std::max(2.0, gr)) *
+                           cost_model::kDefaultWeights.sort_compare * wscale;
+    const double inc_mem = prep->rows *
+                           cost_model::kDefaultWeights.seq_row_scan * wscale *
+                           (0.5 + (0.5 / g));
+    const double inc_spill = g * SpillStreamCost(gr, im);
+    const double local = inc_cpu + inc_mem + inc_spill;
     Alt inc_alt = MkAlt(std::move(inc), local, prep->rows);
     // IncrementalSort emits after consuming and sorting the first prefix group
     // rather than blocking on the entire input.
@@ -7751,6 +7952,11 @@ Alts ImplementSort(const LE& le, const BPs& ch, const PP& req, const RC& ctx) {
     const double ch_run = std::max(0.0, ch[0].cost - ch_startup);
     inc_alt.startup_cost = ch_startup + (ch_run / g) + (local / g);
     inc_alt.has_startup_cost = true;
+    inc_alt.cost_breakdown = {.startup = local / g,
+                              .total = local,
+                              .cpu = inc_cpu,
+                              .mem_bw = inc_mem,
+                              .spill_io = inc_spill};
     out.push_back(std::move(inc_alt));
   }
   const SortMemoryPolicy m = MakeSortMem(prep->child->GetSchema(), ctx);
@@ -7778,14 +7984,30 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
   }
   const double cap =
       std::min(in_rows, ToD(le.limit_count.value_or(0)) + ToD(le.limit_offset));
-  // WITH TIES sorts the full input in ooc_sort_distinct_sink; price it
-  // accordingly (including spill cost) instead of bounded heap capacity.
-  const double sort_width = le.with_ties ? in_rows : cap;
-  double cost = in_rows * std::log2(std::max(2.0, sort_width)) *
-                cost_model::kDefaultWeights.sort_compare;
+  const Schema& sc = child->GetSchema();
+  const SortMemoryPolicy m = MakeSortMem(sc, ctx);
+  cost_model::PlanCost bd{};
   if (le.with_ties) {
-    const SortMemoryPolicy m = MakeSortMem(child->GetSchema(), ctx);
-    cost = SortPlanCost(in_rows, child->GetSchema(), ctx, m).total;
+    // WITH TIES sorts the full input in ooc_sort_distinct_sink; price it
+    // accordingly (including spill cost) instead of bounded heap capacity.
+    bd = SortPlanCost(in_rows, sc, ctx, m);
+  } else {
+    const double wscale = RowWidthScale(ctx, sc, kSortEstimatedRowBytes);
+    const size_t dop = EffectivePlannerDop(ctx, in_rows, in_rows >= 1024.0);
+    const double dfac =
+        dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.75));
+    const double cpu = in_rows * std::log2(std::max(2.0, cap)) *
+                       cost_model::kDefaultWeights.sort_compare * wscale * dfac;
+    const double mem_bw = ((in_rows * 0.25) + cap) *
+                          cost_model::kDefaultWeights.seq_row_scan * wscale *
+                          dfac;
+    const double spill_io = SpillStreamCost(cap, m);
+    const double total = cpu + mem_bw + spill_io;
+    bd = {.startup = total,
+          .total = total,
+          .cpu = cpu,
+          .mem_bw = mem_bw,
+          .spill_io = spill_io};
   }
   Exprs key_exprs;
   key_exprs.reserve(skeys.size());
@@ -7798,10 +8020,12 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
                 RowEstimate(in_rows), &child->GetStats(), &child->GetSchema(),
                 key_exprs, le.limit_count, le.limit_offset, true))
           : LimitOutputRows(in_rows, le.limit_count, le.limit_offset);
-  return One(make_shared<TopNPlan>(std::move(child), std::move(keys),
-                                   le.limit_count, le.limit_offset,
-                                   le.with_ties, le.prior_limit_offset),
-             cost, out_rows, cc);
+  Alt alt = MkAlt(make_shared<TopNPlan>(std::move(child), std::move(keys),
+                                        le.limit_count, le.limit_offset,
+                                        le.with_ties, le.prior_limit_offset),
+                  bd.total, out_rows, cc);
+  alt.cost_breakdown = bd;
+  return {std::move(alt)};
 }
 
 bool ChildDeliversGroupKeyOrder(const BP& child, const Exprs& keys) {
@@ -8263,9 +8487,19 @@ Alts ImplAggregation(const RuleArgs& a) {
     if (ExprTextSet(gkeys) != tset) {
       return {};
     }
-    return One(
+    const double d_out = EstimateDistinctRows(ch.plan, gkeys);
+    const size_t d_dop = EffectivePlannerDop(a.ctx, rows, rows >= 1024.0);
+    const double d_dfac =
+        d_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(d_dop, 0.85));
+    const double d_cpu = rows * d_dfac;
+    const double d_spill = SpillStreamCost(d_out, MakeAggMem(csc, a.ctx));
+    const double d_cost = d_cpu + d_spill;
+    Alt dalt = MkAlt(
         make_shared<DistinctPlan>(RemoveIdentityProjection(ch.plan, targets)),
-        rows * 2.0, EstimateDistinctRows(ch.plan, gkeys));
+        d_cost, d_out);
+    dalt.cost_breakdown = {
+        .startup = d_cost, .total = d_cost, .cpu = d_cpu, .spill_io = d_spill};
+    return {std::move(dalt)};
   }
   const double orows =
       gkeys.empty() ? 1.0 : EstimateDistinctRows(ch.plan, gkeys);
@@ -8340,8 +8574,7 @@ Alts ImplAggregation(const RuleArgs& a) {
   const double agg_dfac =
       agg_dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(agg_dop, 0.85));
   const double agg_spill =
-      SpillCost(c::OperatorCostKind::kHashJoin,
-                std::max(orows, distinct_state_rows), pl.memory);
+      SpillStreamCost(std::max(orows, distinct_state_rows), pl.memory);
   const double agg_cpu = (((rows * row_unit) + state_codec) * agg_dfac) + carg;
   const double hcost = agg_cpu + agg_spill;
   auto hash_plan = make_shared<HashAggregatePlan>(in, pl);
@@ -8354,10 +8587,12 @@ Alts ImplAggregation(const RuleArgs& a) {
   if (gkeys.empty() ||
       (ChildDeliversGroupKeyOrder(ch, gkeys) &&
        lowering_admission::CanLowerStreamAggTargets(targets, gkeys, csc))) {
-    const double scost = (rows * 0.8 * row_unit) + state_codec + carg;
+    const double scost =
+        (((rows * 0.8 * row_unit) + state_codec) * agg_dfac) + carg;
     Alt salt =
         MkAlt(make_shared<StreamAggregatePlan>(in, pl), scost, emit_rows);
-    salt.cost_breakdown = {.total = scost, .cpu = scost};
+    salt.cost_breakdown = {
+        .startup = gkeys.empty() ? scost : 0.0, .total = scost, .cpu = scost};
     alts.push_back(std::move(salt));
   }
   // Exact one-entry MIN/MAX index endpoint probe inside Cascades (absorbs
@@ -8646,8 +8881,7 @@ Alts ImplAggregation(const RuleArgs& a) {
                 ? std::clamp(raw_d, std::min(1.0, rows), rows)
                 : 0.0;
         const auto s1_mem = MakeAggMem(s1_dist->GetSchema(), a.ctx);
-        const double s1_spill =
-            SpillCost(c::OperatorCostKind::kHashJoin, d_rows, s1_mem);
+        const double s1_spill = SpillStreamCost(d_rows, s1_mem);
         // Charge a fixed stage-startup cost for inserting a second blocking OOC
         // HashDistinct pipeline stage so tiny inputs stay single-phase.
         constexpr double kTwoPhaseDistinctStageOverhead = 32.0;
@@ -8660,7 +8894,7 @@ Alts ImplAggregation(const RuleArgs& a) {
                         : (1.0 / cost_model::ParallelSpeedup(s2_dop, 0.85));
         const double s2_carg = ToD(s2_count_aggs) * d_rows * 0.1;
         if (gkeys.empty()) {
-          const double s2_cpu = (d_rows * 0.8) + s2_carg;
+          const double s2_cpu = (d_rows * 0.8 * s2_dfac) + s2_carg;
           const double tp_cpu = s1_cpu + s2_cpu;
           const double tp_cost = tp_cpu + s1_spill;
           Alt tp_alt =
@@ -8672,8 +8906,7 @@ Alts ImplAggregation(const RuleArgs& a) {
                                    .spill_io = s1_spill};
           alts.push_back(std::move(tp_alt));
         } else {
-          const double s2_spill =
-              SpillCost(c::OperatorCostKind::kHashJoin, orows, pl2.memory);
+          const double s2_spill = SpillStreamCost(orows, pl2.memory);
           const double s2_cpu = (d_rows * s2_dfac) + s2_carg;
           const double tp_cpu = s1_cpu + s2_cpu;
           const double tp_spill = s1_spill + s2_spill;
@@ -8719,11 +8952,17 @@ Alts ImplTopN(const RuleArgs& a) {
   const double out =
       LimitOutputRows(prep->rows, a.le.limit_count, a.le.limit_offset);
   const auto mk_lim = [&](Plan p, double cost,
-                          std::optional<double> cc = std::nullopt) {
-    return One(
+                          std::optional<double> cc = std::nullopt,
+                          cost_model::PlanCost bd = {}) {
+    Alt alt = MkAlt(
         make_shared<LimitPlan>(std::move(p), a.le.limit_count,
                                a.le.limit_offset, a.le.prior_limit_offset),
         cost, out, cc);
+    if (bd.total == 0.0 && cost > 0.0) {
+      bd = {.total = cost, .cpu = cost};
+    }
+    alt.cost_breakdown = bd;
+    return Alts{std::move(alt)};
   };
   if (!a.le.with_ties && prep->elided) {
     const double read =
@@ -8734,13 +8973,26 @@ Alts ImplTopN(const RuleArgs& a) {
   double groups = 1.0;
   if (!a.le.with_ties && prep->keys.size() >= 2 &&
       TryBuildIncrementalSort(prep->child, prep->keys, &sorted, &groups)) {
-    const double gr = std::max(1.0, prep->rows / groups);
+    const double g = std::max(1.0, groups);
+    const double gr = std::max(1.0, prep->rows / g);
     const double read = std::min(
         prep->rows, ToD(*a.le.limit_count) + ToD(a.le.limit_offset) + gr);
-    return mk_lim(std::move(sorted),
-                  read * std::log2(std::max(2.0, gr)) *
-                      cost_model::kDefaultWeights.sort_compare,
-                  LimitChildCostOverride(a.ch[0], read));
+    const Schema& isc = prep->child->GetSchema();
+    const SortMemoryPolicy im = MakeSortMem(isc, a.ctx);
+    const double wscale = RowWidthScale(a.ctx, isc, kSortEstimatedRowBytes);
+    const double inc_cpu = read * std::log2(std::max(2.0, gr)) *
+                           cost_model::kDefaultWeights.sort_compare * wscale;
+    const double inc_mem = read * cost_model::kDefaultWeights.seq_row_scan *
+                           wscale * (0.5 + (0.5 / g));
+    const double groups_read = std::max(1.0, read / gr);
+    const double inc_spill = groups_read * SpillStreamCost(gr, im);
+    const double inc_total = inc_cpu + inc_mem + inc_spill;
+    return mk_lim(std::move(sorted), inc_total,
+                  LimitChildCostOverride(a.ch[0], read),
+                  cost_model::PlanCost{.total = inc_total,
+                                       .cpu = inc_cpu,
+                                       .mem_bw = inc_mem,
+                                       .spill_io = inc_spill});
   }
   return MakeTopNAlt(prep->child, prep->keys, a.le, prep->rows, a.ctx);
 }
@@ -8781,11 +9033,30 @@ Alts ImplSkipScanDistinct(const RuleArgs& a) {
   if (!ist.IsMeasured() && ist.Rows() == 0 && rows <= 0.0) {
     rows = total_rows;
   }
+  const TS* bloat_st = &ist;
+  if (bloat_st->Indexes() == nullptr) {
+    if (const auto it =
+            a.ctx.statistics.find(std::string(tbl->GetSchema().Name()));
+        it != a.ctx.statistics.end() && it->second != nullptr) {
+      bloat_st = it->second.get();
+    } else if (a.g < a.m.GroupCount()) {
+      const auto& rels = a.m.Get(a.g).relations;
+      if (rels.size() == 1) {
+        if (const auto rit = a.ctx.statistics.find(rels.front());
+            rit != a.ctx.statistics.end() && rit->second != nullptr) {
+          bloat_st = rit->second.get();
+        }
+      }
+    }
+  }
+  const double bloat = IndexBloatFactor(*bloat_st, idx);
   const double cost =
       rows <= 0.0
           ? 0.0
-          : rows * (1.0 +
-                    std::log2(std::max(2.0, total_rows / std::max(1.0, rows))));
+          : rows *
+                (1.0 +
+                 std::log2(std::max(2.0, total_rows / std::max(1.0, rows)))) *
+                bloat;
   // SkipScanDistinct replaces the child IndexOnlyScan rather than reading its
   // full output, so override the child cost to 0.0.
   Alt alt =
@@ -8847,6 +9118,7 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   std::vector<Plan> raw_plans;
   double in_rows = 0;
   double merge_sort_cost = 0.0;
+  cost_model::PlanCost merge_sort_bd{};
   double merge_startup = 0.0;
   double children_total = 0.0;
   bool any_child_sorted = false;
@@ -8899,11 +9171,15 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
             p->IsOrderedBy(qexprs, asc, a.req.sort_nulls_first)));
       if (can_merge && !child_ordered) {
         const SortMemoryPolicy sm = MakeSortMem(p->GetSchema(), a.ctx);
-        const double bsort = std::max(
-            kSortStartupCost,
-            SortPlanCost(ch.estimated_rows, p->GetSchema(), a.ctx, sm).total);
+        const cost_model::PlanCost bsc =
+            SortPlanCost(ch.estimated_rows, p->GetSchema(), a.ctx, sm);
+        const double bsort = std::max(kSortStartupCost, bsc.total);
         p = MakeSortPlan(std::move(p), std::move(ckeys), ch.estimated_rows, sm);
         merge_sort_cost += bsort;
+        merge_sort_bd += bsc;
+        if (bsort > bsc.total && std::isfinite(bsc.total)) {
+          merge_sort_bd.cpu += bsort - bsc.total;
+        }
         merge_startup += ch.cost + bsort;
         any_child_sorted = true;
       } else if (can_merge) {
@@ -8915,16 +9191,17 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
     in_rows += ch.estimated_rows;
   }
   using SO = SetOperationKind;
-  double op_cost = in_rows;
+  double op_cpu = in_rows;
+  double op_spill = 0.0;
   if (op != SO::kUnionAll) {
     const c::MemoryBudget hmem =
         c::EffectiveMemoryBudget(a.ctx, a.ch.front().plan->GetSchema(),
                                  c::DefaultPlannerOperatorMemoryBudgetBytes(
                                      a.ctx.concurrent_blocking_ops),
                                  64);
-    op_cost += c::EstimateMemorySpillCost(c::OperatorCostKind::kHashJoin,
-                                          in_rows, hmem);
+    op_spill = SpillStreamCost(in_rows, hmem);
   }
+  const double op_cost = op_cpu + op_spill;
   std::vector<SetOperationPlan::BranchCardInput> card_inputs;
   card_inputs.reserve(a.ch.size());
   for (const BP& ch : a.ch) {
@@ -8943,6 +9220,10 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
     alt.startup_cost = op == SO::kUnionAll ? a.ch.front().startup_cost
                                            : (children_total + op_cost);
     alt.has_startup_cost = true;
+    alt.cost_breakdown = {.startup = op == SO::kUnionAll ? 0.0 : op_cost,
+                          .total = op_cost,
+                          .cpu = op_cpu,
+                          .spill_io = op_spill};
     return alt;
   };
   Alts alts;
@@ -8952,14 +9233,21 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
   }
   {
     const bool is_merge_append = op == SO::kUnionAll && !okeys.empty();
+    const double total_local = op_cost + merge_sort_cost;
     Alt alt = MkAlt(
         make_shared<SetOperationPlan>(std::move(plans), op, std::move(okeys)),
-        op_cost + merge_sort_cost, out_rows);
+        total_local, out_rows);
     alt.startup_cost =
         op != SO::kUnionAll
             ? (children_total + op_cost)
             : (is_merge_append ? merge_startup : a.ch.front().startup_cost);
     alt.has_startup_cost = true;
+    alt.cost_breakdown = {
+        .startup = op != SO::kUnionAll ? op_cost : merge_sort_cost,
+        .total = total_local,
+        .cpu = op_cpu + merge_sort_bd.cpu,
+        .mem_bw = merge_sort_bd.mem_bw,
+        .spill_io = op_spill + merge_sort_bd.spill_io};
     alts.push_back(std::move(alt));
   }
   if (any_child_sorted) {
@@ -9090,6 +9378,7 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
               in_rows, out_rows);
           malt.startup_cost = merge_st;
           malt.has_startup_cost = true;
+          malt.cost_breakdown = {.total = in_rows, .cpu = in_rows};
           alts.push_back(std::move(malt));
           break;
         }
@@ -9121,11 +9410,15 @@ Alts ImplLimit(const RuleArgs& a) {
   }
   const double read =
       LimitReadRows(ch.estimated_rows, le.limit_count, le.limit_offset);
-  return One(
-      make_shared<LimitPlan>(ch.plan, le.limit_count, le.limit_offset,
-                             le.prior_limit_offset),
-      read, LimitOutputRows(ch.estimated_rows, le.limit_count, le.limit_offset),
-      LimitChildCostOverride(ch, read));
+  const double lim_cost = read * cost_model::kDefaultWeights.limit_pass_through;
+  Alt alt =
+      MkAlt(make_shared<LimitPlan>(ch.plan, le.limit_count, le.limit_offset,
+                                   le.prior_limit_offset),
+            lim_cost,
+            LimitOutputRows(ch.estimated_rows, le.limit_count, le.limit_offset),
+            LimitChildCostOverride(ch, read));
+  alt.cost_breakdown = {.total = lim_cost, .cpu = lim_cost};
+  return {std::move(alt)};
 }
 
 Alts ImplValues(const RuleArgs& a) {
@@ -9137,7 +9430,9 @@ Alts ImplValues(const RuleArgs& a) {
   Plan p = le.shared_values
                ? make_shared<ValuesPlan>(le.output_schema, le.shared_values)
                : make_shared<ValuesPlan>(le.output_schema, le.values);
-  return One(std::move(p), n, n);
+  Alt alt = MkAlt(std::move(p), n, n);
+  alt.cost_breakdown = {.total = n, .cpu = n};
+  return {std::move(alt)};
 }
 Alts ImplApply(const RuleArgs& a) {
   if (a.ch.size() != 1 && a.ch.size() != 2) {
@@ -9170,7 +9465,10 @@ Alts ImplApply(const RuleArgs& a) {
       RowEstimate(r), k, inner_rows, inner_measured,
       le.relational_statement.get(),
       le.predicate.has_value() && *le.predicate != nullptr));
-  return One(std::move(p), r * inner_total, out_rows);
+  const double cost = r * inner_total;
+  Alt alt = MkAlt(std::move(p), cost, out_rows);
+  alt.cost_breakdown = {.total = cost, .cpu = cost};
+  return {std::move(alt)};
 }
 Alts ImplRecCte(const RuleArgs& a) {
   if (a.ch.size() > 2) {
@@ -9208,6 +9506,7 @@ Alts ImplRecCte(const RuleArgs& a) {
   Alt alt = MkAlt(std::move(p), local, r);
   alt.startup_cost = ch_total + local;
   alt.has_startup_cost = true;
+  alt.cost_breakdown = {.startup = local, .total = local, .cpu = local};
   return {std::move(alt)};
 }
 Alts ImplWindow(const RuleArgs& a) {
@@ -9219,18 +9518,45 @@ Alts ImplWindow(const RuleArgs& a) {
     return {};
   }
   const double rows = a.ch[0].estimated_rows;
+  const Schema& csc = a.ch[0].plan->GetSchema();
   const size_t budget_bytes = c::EffectiveOperatorMemoryBudgetBytes(
       a.ctx, kWindowDefaultMemoryBudgetBytes);
-  const size_t row_bytes = c::EffectiveEstimatedRowBytes(
-      a.ctx, a.ch[0].plan->GetSchema(), kWindowEstimatedRowBytes);
+  const size_t row_bytes =
+      c::EffectiveEstimatedRowBytes(a.ctx, csc, kWindowEstimatedRowBytes);
   const auto pol = WindowPolicyForRows(rows, budget_bytes, row_bytes);
-  const double spill = pol.memory_budget_bytes > 0
-                           ? SpillCost(c::OperatorCostKind::kSort, rows, pol)
-                           : 0.0;
-  double cmp_cost = SortCmpCost(rows);
+  const double spill =
+      pol.memory_budget_bytes > 0 ? SpillStreamCost(rows, pol) : 0.0;
+  const double wscale = RowWidthScale(a.ctx, csc, kWindowEstimatedRowBytes);
+  // Count distinct (PARTITION BY, ORDER BY) sort specifications across all
+  // window calls in this node; each distinct sort spec requires its own sort
+  // pass during window evaluation.
+  StrSet sort_specs;
+  for (const NE& item : a.le.target_list) {
+    const auto& wf = item.expression->AsWindowFunctionCallExpression();
+    if (wf.partition_by.empty() && wf.order_by.empty()) {
+      continue;
+    }
+    std::string sig;
+    for (const Expr& pe : wf.partition_by) {
+      sig += pe ? pe->ToString() : "";
+      sig.push_back(',');
+    }
+    sig.push_back('|');
+    for (const auto& ob : wf.order_by) {
+      sig += ob.expression ? ob.expression->ToString() : "";
+      sig.push_back(ob.ascending ? '+' : '-');
+      sig.push_back(ob.nulls_first.has_value() ? (*ob.nulls_first ? 'F' : 'L')
+                                               : 'D');
+      sig.push_back(',');
+    }
+    sort_specs.insert(std::move(sig));
+  }
+  double cmp_cost = 0.0;
+  double mem_bw = 0.0;
   if (a.le.ranking_limit.has_value()) {
     if (*a.le.ranking_limit == 0) {
       cmp_cost = 0.0;
+      mem_bw = 0.0;
     } else {
       double partitions = 1.0;
       const auto& p0 =
@@ -9254,10 +9580,21 @@ Alts ImplWindow(const RuleArgs& a) {
       const double per_part = std::max(1.0, rows / partitions);
       const double heap_cap =
           std::max(2.0, std::min(per_part, ToD(*a.le.ranking_limit)));
-      cmp_cost =
-          rows * std::log2(heap_cap) * cost_model::kDefaultWeights.sort_compare;
+      const double n_specs = std::max(1.0, ToD(sort_specs.size()));
+      cmp_cost = n_specs * rows * std::log2(heap_cap) *
+                 cost_model::kDefaultWeights.sort_compare * wscale;
+      mem_bw = rows * cost_model::kDefaultWeights.seq_row_scan * wscale * 0.25;
     }
+  } else if (sort_specs.empty()) {
+    cmp_cost = rows * 0.5 * wscale;
+    mem_bw = rows * 0.5 * wscale;
+  } else {
+    const double n_specs = ToD(sort_specs.size());
+    cmp_cost = n_specs * SortCmpCost(rows) * wscale;
+    mem_bw = rows * cost_model::kDefaultWeights.seq_row_scan * wscale *
+             (0.5 + (0.5 * n_specs));
   }
+  const double total = cmp_cost + mem_bw + spill;
   const double out_rows =
       a.le.ranking_limit.has_value()
           ? ToD(WindowPlan::EstimateOutputRows(
@@ -9265,9 +9602,15 @@ Alts ImplWindow(const RuleArgs& a) {
                 &a.ch[0].plan->GetSchema(), a.le.target_list,
                 a.le.ranking_limit))
           : rows;
-  return One(make_shared<WindowPlan>(a.ch[0].plan, a.le.target_list, pol,
-                                     a.le.ranking_limit),
-             cmp_cost + spill, out_rows);
+  Alt alt = MkAlt(make_shared<WindowPlan>(a.ch[0].plan, a.le.target_list, pol,
+                                          a.le.ranking_limit),
+                  total, out_rows);
+  alt.cost_breakdown = {.startup = total,
+                        .total = total,
+                        .cpu = cmp_cost,
+                        .mem_bw = mem_bw,
+                        .spill_io = spill};
+  return {std::move(alt)};
 }
 Alts ImplDistinct(const RuleArgs& a) {
   const Schema& sc = a.ch[0].plan->GetSchema();
@@ -9280,11 +9623,18 @@ Alts ImplDistinct(const RuleArgs& a) {
       cols.push_back(ColumnValueExp(sc.GetColumn(i).Name()));
     }
   }
+  const double rows = a.ch[0].estimated_rows;
   const double out = EstimateDistinctRows(a.ch[0].plan, cols);
-  return One(make_shared<DistinctPlan>(a.ch[0].plan),
-             a.ch[0].estimated_rows + SpillCost(c::OperatorCostKind::kHashJoin,
-                                                out, MakeAggMem(sc, a.ctx)),
-             out);
+  const size_t dop = EffectivePlannerDop(a.ctx, rows, rows >= 1024.0);
+  const double dfac =
+      dop <= 1 ? 1.0 : (1.0 / cost_model::ParallelSpeedup(dop, 0.85));
+  const double cpu = rows * dfac;
+  const double spill = SpillStreamCost(out, MakeAggMem(sc, a.ctx));
+  const double total = cpu + spill;
+  Alt alt = MkAlt(make_shared<DistinctPlan>(a.ch[0].plan), total, out);
+  alt.cost_breakdown = {
+      .startup = total, .total = total, .cpu = cpu, .spill_io = spill};
+  return {std::move(alt)};
 }
 Alts ImplSortDistinct(const RuleArgs& a) {
   const Schema& sc = a.ch[0].plan->GetSchema();
@@ -9297,7 +9647,9 @@ Alts ImplSortDistinct(const RuleArgs& a) {
   }
   Plan in = a.ch[0].plan;
   const double rows = a.ch[0].estimated_rows;
-  double cost = rows * 0.8;
+  const double dedup_cpu = rows * 0.8;
+  double cost = dedup_cpu;
+  cost_model::PlanCost sort_bd{};
   double sort_cost = 0.0;
   bool inserted_sort = false;
   const bool need_sort = !SatisfiesSortKeysCollation(in, keys, keys.size()) ||
@@ -9307,7 +9659,8 @@ Alts ImplSortDistinct(const RuleArgs& a) {
   }
   if (need_sort) {
     const auto m = MakeSortMem(sc, a.ctx);
-    sort_cost = SortPlanCost(rows, sc, a.ctx, m).total;
+    sort_bd = SortPlanCost(rows, sc, a.ctx, m);
+    sort_cost = sort_bd.total;
     cost += sort_cost;
     in = MakeSortPlan(std::move(in), std::move(keys), rows, m);
     inserted_sort = true;
@@ -9319,6 +9672,11 @@ Alts ImplSortDistinct(const RuleArgs& a) {
   alt.startup_cost =
       inserted_sort ? (a.ch[0].cost + sort_cost) : a.ch[0].startup_cost;
   alt.has_startup_cost = true;
+  alt.cost_breakdown = {.startup = inserted_sort ? sort_cost : 0.0,
+                        .total = cost,
+                        .cpu = dedup_cpu + sort_bd.cpu,
+                        .mem_bw = sort_bd.mem_bw,
+                        .spill_io = sort_bd.spill_io};
   return {std::move(alt)};
 }
 
@@ -9563,7 +9921,9 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       if (a.ctx.cardinality_override.has_value()) {
         emit = *a.ctx.cardinality_override;
       }
-      return One(std::move(dp), access, emit);
+      Alt alt = MkAlt(std::move(dp), access, emit);
+      alt.cost_breakdown = {.total = access, .cpu = access};
+      return {std::move(alt)};
     });
     add1("unnest", d::Unnest(), [](const RA& a) {
       const Expr uexpr = a.le.predicate.value_or(nullptr);
@@ -9572,10 +9932,13 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
       const double rows = ToD(UnnestPlan::EstimateOutputRows(
           RowEstimate(a.ch[0].estimated_rows), &a.ch[0].plan->GetStats(),
           &a.ch[0].plan->GetSchema(), uexpr, left_outer));
-      return One(make_shared<UnnestPlan>(a.ch[0].plan, uexpr, a.le.unnest_alias,
-                                         a.le.offset_alias, a.le.output_schema,
-                                         left_outer),
-                 std::max(a.ch[0].estimated_rows, rows), rows);
+      const double ucost = std::max(a.ch[0].estimated_rows, rows);
+      Alt alt = MkAlt(make_shared<UnnestPlan>(
+                          a.ch[0].plan, uexpr, a.le.unnest_alias,
+                          a.le.offset_alias, a.le.output_schema, left_outer),
+                      ucost, rows);
+      alt.cost_breakdown = {.total = ucost, .cpu = ucost};
+      return Alts{std::move(alt)};
     });
     add0("apply", LO::kApply, ImplApply);
     add0("recursive_cte", LO::kRecursiveCte, ImplRecCte);
@@ -9611,7 +9974,10 @@ const cascades::ImplementationRuleSet& DefaultImplementationRules() {
                           .with_weight = le.sample_with_weight,
                           .weight_alias = le.sample_weight_alias});
       const double out = ToD(s->EmitRowCount());
-      return One(std::move(s), a.ch[0].estimated_rows, out);
+      const double scost = a.ch[0].estimated_rows;
+      Alt alt = MkAlt(std::move(s), scost, out);
+      alt.cost_breakdown = {.total = scost, .cpu = scost};
+      return Alts{std::move(alt)};
     });
     add1("projection", d::Projection(), ImplProjection);
     add1("aggregation", d::Aggregation(), ImplAggregation);
