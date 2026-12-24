@@ -2,9 +2,10 @@
 """Phase 6 stress benchmark suite covering all 5 focus areas.
 
 Deterministic, stdlib-only CLI harness reusing `frontier_bench.py` session,
-oracle, and subprocess helpers across 31 self-verifying cases in 5 areas:
-  - `subq`  (7): correlated EXISTS/NOT EXISTS/IN/NOT IN, COUNT bug, 3-level
-                 nesting, LATERAL, OR/CASE/HAVING/ON, ARRAY(SELECT ...)
+oracle, and subprocess helpers across 37 self-verifying cases in 5 areas:
+  - `subq`  (13): correlated EXISTS/NOT EXISTS/IN/NOT IN, COUNT bug, 3-level
+                  nesting, LATERAL, OR/CASE/HAVING/ON, ARRAY(SELECT ...), plus
+                  Phase 6-A audit-subq S14 regressions (S1-S5, S9)
   - `joins` (10): DirectArrayJoin, MergeJoin DESC + IS NOT DISTINCT FROM,
                   LookupJoin outer/semi/anti, IEJoin+BandJoin, kMark build_left,
                   skew+1:N forced OOC spill, plus DHJ, Yannakakis+, Parachute,
@@ -276,6 +277,50 @@ def _oracle_subq_array_correlated(scale: int) -> fb.CaseOracle:
     joined = ",".join(str(v) for v in vals)
     rows.append(f'[{p}, {len(vals)}, "{joined}"]')
   return fb.CaseOracle(len(rows), tuple(rows))
+
+
+def _setup_subq_audit_s14(_scale: int) -> Iterator[str]:
+  yield "CREATE TABLE p6s_s1t (k INT64);"
+  yield "CREATE TABLE p6s_s1u (k INT64, x INT64);"
+  yield "INSERT INTO p6s_s1t VALUES (1);"
+  yield "INSERT INTO p6s_s1u VALUES (1, 1), (2, 0);"
+  yield "CREATE TABLE p6s_s2t (id INT64, k STRING COLLATE 'und:ci');"
+  yield "CREATE TABLE p6s_s2u (k STRING, v INT64);"
+  yield "INSERT INTO p6s_s2t VALUES (1, 'a');"
+  yield "INSERT INTO p6s_s2u VALUES ('A', 1), ('a', 2);"
+  yield "CREATE TABLE p6s_s3t (id INT64, x FLOAT64);"
+  yield "CREATE TABLE p6s_s3o (id INT64);"
+  yield "INSERT INTO p6s_s3t VALUES (1, 0.0), (2, -0.0);"
+  yield "INSERT INTO p6s_s3o VALUES (1);"
+  yield "CREATE TABLE p6s_s4t (k INT64, x INT64);"
+  yield "CREATE TABLE p6s_s4u (k INT64, y INT64, z INT64);"
+  yield "INSERT INTO p6s_s4t VALUES (1, 5), (2, NULL), (3, 7);"
+  yield "INSERT INTO p6s_s4u VALUES (1, NULL, 1), (1, 1, 2), (3, 1, 1);"
+  yield "CREATE TABLE p6s_s5d (id INT64, cat INT64);"
+  yield "CREATE TABLE p6s_s5f (d_id INT64, c INT64);"
+  yield "INSERT INTO p6s_s5d VALUES (1, 0), (2, 1);"
+  yield "INSERT INTO p6s_s5f VALUES (1, 1), (2, 2), (2, NULL);"
+  yield "CREATE TABLE p6s_s9t (k INT64);"
+  yield "CREATE TABLE p6s_s9u (k INT64);"
+  yield "CREATE TABLE p6s_s9w (k INT64, v INT64);"
+  yield "INSERT INTO p6s_s9t VALUES (1);"
+  yield "INSERT INTO p6s_s9w VALUES (1, 1), (1, 2);"
+  for t in (
+      "p6s_s1t",
+      "p6s_s1u",
+      "p6s_s2t",
+      "p6s_s2u",
+      "p6s_s3t",
+      "p6s_s3o",
+      "p6s_s4t",
+      "p6s_s4u",
+      "p6s_s5d",
+      "p6s_s5f",
+      "p6s_s9t",
+      "p6s_s9u",
+      "p6s_s9w",
+  ):
+    yield f"ANALYZE TABLE {t};"
 
 
 # ---------------------------------------------------------------------------
@@ -736,10 +781,10 @@ def _oracle_agg_skew_spill(scale: int) -> fb.CaseOracle:
 
 
 def build_cases() -> tuple[StressCase, ...]:
-  """Return the 31 canonical Phase 6 stress benchmark cases."""
+  """Return the 37 canonical Phase 6 stress benchmark cases."""
   fb_by_name = {c.name: c for c in fb.build_cases()}
   return (
-      # --- Area 1: subq (7) ---
+      # --- Area 1: subq (13) ---
       StressCase(
           name="subq_exists_not_exists_null",
           area="subq",
@@ -840,6 +885,80 @@ def build_cases() -> tuple[StressCase, ...]:
           ),
           build_setup=_setup_subq,
           build_oracle=_oracle_subq_array_correlated,
+      ),
+      StressCase(
+          name="subq_s1_unsafe_local_div0",
+          area="subq",
+          description="S1 P0: EXISTS must not hoist throwing local 10/x past rejecting corr eq",
+          fixture_group="subq_s14",
+          sql=(
+              "SELECT k FROM p6s_s1t t WHERE EXISTS "
+              "(SELECT 1 FROM p6s_s1u u WHERE u.k = t.k AND 10 / u.x > 0)"
+          ),
+          build_setup=_setup_subq_audit_s14,
+          build_oracle=lambda _: fb.CaseOracle(1, ("[1]",)),
+      ),
+      StressCase(
+          name="subq_s2_und_ci_agg",
+          area="subq",
+          description="S2 P0: declared und:ci correlation key must not split binary groups",
+          fixture_group="subq_s14",
+          sql=(
+              "SELECT t.id, (SELECT COUNT(*) FROM p6s_s2u u WHERE u.k = t.k) "
+              "FROM p6s_s2t t"
+          ),
+          build_setup=_setup_subq_audit_s14,
+          build_oracle=lambda _: fb.CaseOracle(1, ("[1, 2]",)),
+      ),
+      StressCase(
+          name="subq_s3_neg_zero_domain",
+          area="subq",
+          description="S3 P0: D-join must preserve -0.0 sign for IEEE_DIVIDE(1, t.x)",
+          fixture_group="subq_s14",
+          sql=(
+              "SELECT t.id, (SELECT IEEE_DIVIDE(1, t.x) FROM p6s_s3o o WHERE o.id = 1) "
+              "FROM p6s_s3t t ORDER BY t.id"
+          ),
+          build_setup=_setup_subq_audit_s14,
+          build_oracle=lambda _: fb.CaseOracle(2, ("[1, inf]", "[2, -inf]")),
+      ),
+      StressCase(
+          name="subq_s4_naa_limit_null",
+          area="subq",
+          description="S4: correlated NOT IN with ORDER BY LIMIT and per-group NULL",
+          fixture_group="subq_s14",
+          sql=(
+              "SELECT t.k FROM p6s_s4t t WHERE t.x NOT IN "
+              "(SELECT u.y FROM p6s_s4u u WHERE u.k = t.k ORDER BY u.z LIMIT 2) "
+              "ORDER BY t.k"
+          ),
+          build_setup=_setup_subq_audit_s14,
+          build_oracle=lambda _: fb.CaseOracle(2, ("[2]", "[3]")),
+      ),
+      StressCase(
+          name="subq_s5_corr_in_hash",
+          area="subq",
+          description="S5 P1: correlated 3VL IN should hash rather than fall back to BNL",
+          fixture_group="subq_s14",
+          sql=(
+              "SELECT d.id, d.id IN (SELECT f.c FROM p6s_s5f f WHERE f.d_id = d.id) "
+              "FROM p6s_s5d d ORDER BY d.id"
+          ),
+          forbid_pattern=r"\bBatchNestedLoopJoin\b",
+          build_setup=_setup_subq_audit_s14,
+          build_oracle=lambda _: fb.CaseOracle(2, ("[1, 1]", "[2, 1]")),
+      ),
+      StressCase(
+          name="subq_s9_and_rhs_short_circuit",
+          area="subq",
+          description="S9 P0: RHS kSingle subquery under AND must honor LHS false guard",
+          fixture_group="subq_s14",
+          sql=(
+              "SELECT k, ((SELECT COUNT(*) FROM p6s_s9u u WHERE u.k = t.k) > 0 "
+              "AND (SELECT w.v FROM p6s_s9w w WHERE w.k = t.k) = 1) FROM p6s_s9t t"
+          ),
+          build_setup=_setup_subq_audit_s14,
+          build_oracle=lambda _: fb.CaseOracle(1, ("[1, 0]",)),
       ),
       # --- Area 2: joins (10) ---
       StressCase(
@@ -1566,7 +1685,7 @@ def _cmd_compare(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
   ap = argparse.ArgumentParser(description=__doc__)
   sub = ap.add_subparsers(dest="command", required=True)
-  lp = sub.add_parser("list-cases", help="List the 31 Phase 6 stress cases")
+  lp = sub.add_parser("list-cases", help="List the 37 Phase 6 stress cases")
   lp.set_defaults(func=_cmd_list_cases)
 
   rp = sub.add_parser("run", help="Run Phase 6 stress cases against tinylamb")

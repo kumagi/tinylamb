@@ -139,6 +139,12 @@ Not C++ layers; ignored by `check_layering.py` (`IGNORED_PREFIXES`).
   invalidation, `REFRESH`/`DROP`); supports
   `--gate G4|G5`, `--require-supported`, `--scale`, `--only`, `--json`,
   `--markdown`, `--save-raw`, and `compare` (`--fail-on-diff` default on).
+- `p6_stress_bench.py` — Phase 6 deterministic CLI stress harness
+  (`list-cases` / `run` / `compare`, stdlib-only, reuses `frontier_bench.py`)
+  covering 37 self-verifying cases across all 5 audit focus areas (`subq` incl.
+  `S1`–`S5`/`S9` regressions, `joins`, `mem`, `dict`, `agg`) with extended
+  `EXPLAIN ANALYZE` telemetry (`unaccounted_rss`, pools, `downgrade=`, dict/agg
+  batches, `compact_merge_width`, spill depth).
 - `compliance_summary.py` — runs the `googlesql_compliance_test` binary and
   aggregates results. Default is `build/googlesql_compliance_test`; pass
   `--binary PATH` to use a custom build directory (e.g. `build-fuzz/`).

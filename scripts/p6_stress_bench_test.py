@@ -20,7 +20,7 @@ class P6StressBenchTest(unittest.TestCase):
     names = [c.name for c in cases]
     areas = {c.area for c in cases}
 
-    self.assertEqual(len(cases), 31)
+    self.assertEqual(len(cases), 37)
     self.assertEqual(len(names), len(set(names)))
     self.assertEqual(areas, set(p6.AREAS))
     self.assertGreaterEqual(sum(1 for c in cases if c.require_spill), 5)
@@ -148,7 +148,7 @@ class P6StressBenchTest(unittest.TestCase):
     })
 
     self.assertEqual(rc, 0)
-    self.assertEqual(len(buf.getvalue().strip().splitlines()), 31)
+    self.assertEqual(len(buf.getvalue().strip().splitlines()), 37)
     self.assertIn("subq_not_in_null_trap", md)
     self.assertIn("1.0", md)
 
