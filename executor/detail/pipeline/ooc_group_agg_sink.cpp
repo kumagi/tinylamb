@@ -13642,6 +13642,16 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   if (raw_input.Empty()) {
     return Status::kSuccess;
   }
+  // Init collapses worker_count_ to 1 when !all_combinable_, while callers
+  // may still dispatch concurrent ConsumeTile calls using
+  // SupportsParallelConsume(). Serialize the entire non-combinable path
+  // (including reduce_stage_pending_ and total_input_rows_) against concurrent
+  // workers and OnSpillRequested.
+  std::unique_lock<std::mutex> non_combinable_lock(non_combinable_mu_,
+                                                   std::defer_lock);
+  if (!all_combinable_) {
+    non_combinable_lock.lock();
+  }
   reduce_stage_pending_ = false;
   if (HasUnresolvedRowRef(raw_input)) {
     return StatusError(SC::kInvalidArgument,
@@ -14274,7 +14284,6 @@ Status OocGroupAggSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
   // Non-combinable grouped aggregates (e.g. COUNT(DISTINCT), STRING_AGG,
   // ARRAY_AGG, STDDEV): buffer raw rows up to budget, spilling into
   // RecursivePartitioner once budget is exceeded.
-  std::lock_guard<std::mutex> non_combinable_lock(non_combinable_mu_);
   if (!partition_.Partitioned() && always_spill) {
     RETURN_IF_FAIL(TransitionNonCombinableToSpill(ctx));
   }

@@ -20,6 +20,7 @@
 #include "common/constants.hpp"
 #include "common/join_kind.hpp"
 #include "common/memory_budget.hpp"
+#include "common/parallel_work.hpp"
 #include "common/platform/process.hpp"
 #include "common/query_grant.hpp"
 #include "common/random_string.hpp"
@@ -5185,6 +5186,72 @@ TEST(PipelineP3bTest,
     EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
     EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
   }
+}
+
+TEST(PipelineP3bTest, NonCombinableParallelConsumeAndSpillIsRaceFree) {
+  const Schema in_schema(
+      "in", {Column("k", ValueType::kInt64), Column("d", ValueType::kInt64)});
+  const Schema out_schema(
+      "out", {Column("k", ValueType::kInt64), Column("cd", ValueType::kInt64)});
+  const std::vector<Expression> aggs{AggregateExpressionExp(
+      AggregationType::kCount, ColumnValueExp("d"), /*is_distinct=*/true)};
+  constexpr size_t kWorkers = 4;
+  constexpr int kGroups = 8;
+  constexpr int kRowsPerWorker = 200;
+  std::vector<DataChunk> chunks(kWorkers);
+  for (size_t wi = 0; wi < kWorkers; ++wi) {
+    DataChunk chunk(in_schema, kRowsPerWorker);
+    for (int i = 0; i < kRowsPerWorker; ++i) {
+      chunk.Append(Row({Value(int64_t{i % kGroups}),
+                        Value(int64_t{(static_cast<int>(wi) * 5 + i) % 10})}));
+    }
+    chunks[wi] = std::move(chunk);
+  }
+  TestKnobsGuard knobs(size_t{256} << 10, /*always_spill=*/true);
+  QueryMemoryCoordinator coord(&ProcessMemoryBudget::Global());
+  ASSIGN_OR_ASSERT_FAIL(
+      QueryMemoryGrant, grant,
+      coord.AcquireGrant(size_t{256} << 10, size_t{256} << 10, 50));
+  PipelineContext ctx(nullptr, std::move(grant), kWorkers);
+  OocGroupAggSink sink(in_schema, {ColumnValueExp("k")}, aggs, out_schema);
+  EXPECT_TRUE(sink.SupportsParallelConsume());
+  ASSERT_SUCCESS(sink.Init(&ctx, kWorkers));
+  ASSERT_SUCCESS(RunParallelTasks(kWorkers, [&](size_t wi) -> Status {
+    Status st = TestConsumeChunk(sink, &ctx, wi, chunks[wi]);
+    if (st.ok() && wi == 0) {
+      st = sink.OnSpillRequested(&ctx, wi);
+    }
+    return st;
+  }));
+  ASSERT_SUCCESS(sink.Combine(&ctx));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<PipelineSource>, src,
+                        sink.Finalize(&ctx));
+  ASSERT_SUCCESS(src->Open(&ctx));
+  std::unordered_map<int64_t, int64_t> got;
+  DataChunk out;
+  for (;;) {
+    ASSIGN_OR_ASSERT_FAIL(bool, more, TestNextChunk(*src, &ctx, &out, 64));
+    if (!more) break;
+    for (size_t r = 0; r < out.Size(); ++r) {
+      const Row row = out.RowAt(r);
+      got.emplace(row[0].AsInt64(), row[1].AsInt64());
+    }
+  }
+
+  ASSERT_EQ(got.size(), static_cast<size_t>(kGroups));
+  for (int k = 0; k < kGroups; ++k) {
+    std::unordered_set<int64_t> expected;
+    for (size_t wi = 0; wi < kWorkers; ++wi) {
+      for (int i = 0; i < kRowsPerWorker; ++i) {
+        if (i % kGroups == k) {
+          expected.insert((static_cast<int>(wi) * 5 + i) % 10);
+        }
+      }
+    }
+    EXPECT_EQ(got[k], static_cast<int64_t>(expected.size()));
+  }
+  EXPECT_EQ(ctx.spill_store.Stats().live_segments, 0U);
+  EXPECT_EQ(ctx.grant.UsedBytes(), 0U);
 }
 
 }  // namespace
