@@ -13448,17 +13448,26 @@ TEST(JitTest, C9ZeroNullRmwAndBmScanAndL17SingleK5bReduce) {
   const auto pre_after_kp =
       dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
   ASSERT_EQ(pre_after_kp.size(), pre_before_kp.size() + 1U);
+  auto has_hot_loop = [](const std::string& ir) {
+    return ir.find("simd.hot.b:") != std::string::npos;
+  };
   auto has_hot_memset = [](const std::string& ir) {
     return ir.find("simd.hot.b:") != std::string::npos &&
            ir.find("@llvm.memset") != std::string::npos;
   };
   EXPECT_EQ(std::ranges::count_if(pre_before_kp, has_hot_memset), 0);
-  EXPECT_EQ(std::ranges::count_if(pre_after_kp, has_hot_memset), 1);
+  EXPECT_EQ(std::ranges::count_if(pre_after_kp, has_hot_memset), 0);
+  EXPECT_EQ(std::ranges::count_if(pre_after_kp, has_hot_loop),
+            std::ranges::count_if(pre_before_kp, has_hot_loop) + 1);
   const LambScalar::Input pin_nn{pv.data(), nullptr};
-  std::vector<int64_t> out_hot(kN, -1), out_warm(kN, -1), out_sel(kN, -1);
+  std::vector<int64_t> out_hot(kN, -1), out_hot_no_bm(kN, -1), out_warm(kN, -1),
+      out_sel(kN, -1);
   std::vector<uint64_t> nf_hot(5, ~0ULL), nf_warm(5, ~0ULL), nf_sel(5, ~0ULL);
   ASSERT_EQ(kp->RunStage(&pin_nn, nullptr, nullptr, kN, out_hot.data(),
                          nf_hot.data()),
+            kN);
+  ASSERT_EQ(kp->RunStage(&pin_nn, nullptr, nullptr, kN, out_hot_no_bm.data(),
+                         nullptr),
             kN);
   ASSERT_EQ(
       kp->RunStage(&pin, nullptr, nullptr, kN, out_warm.data(), nf_warm.data()),
@@ -13476,6 +13485,7 @@ TEST(JitTest, C9ZeroNullRmwAndBmScanAndL17SingleK5bReduce) {
   EXPECT_EQ(nf_sel[4], ~0ULL);
   for (size_t i = 0; i < kN; ++i) {
     EXPECT_EQ(out_hot[i], pv[i] + 551);
+    EXPECT_EQ(out_hot_no_bm[i], pv[i] + 551);
     if (((pnull[i >> 6] >> (i & 63U)) & 1U) == 0) {
       EXPECT_EQ(out_warm[i], pv[i] + 551);
       EXPECT_EQ(out_sel[i], pv[i] + 551);
@@ -15818,7 +15828,7 @@ TEST(JitTest, MultiVarCharCompareUsesCompareTextHelperAndLicmHint) {
       << cmp_attrs;
   EXPECT_EQ(cmp_attrs.find("errnomem: readwrite"), std::string::npos)
       << cmp_attrs;
-  EXPECT_NE(pres[0].find("llvm.licm.disable"), std::string::npos);
+  EXPECT_EQ(pres[0].find("llvm.licm.disable"), std::string::npos);
   EXPECT_EQ(pres[0].find("llvm.loop.licm.disable"), std::string::npos);
 
   const std::string long_a = "alpha_long_string_value_01";
@@ -20940,6 +20950,144 @@ TEST(JitTest, B3ParameterizedC14WpGuardRemovesIntAndFpOverflowChecks) {
   EXPECT_EQ(aff_fn.find("i128"), std::string::npos) << aff_fn;
   EXPECT_EQ(fp_fn.find("llvm.fabs"), std::string::npos) << fp_fn;
   EXPECT_EQ(fp_fn.find("+inf"), std::string::npos) << fp_fn;
+}
+
+TEST(JitTest,
+     G1G3NoLicmEliminatedPreheaderHoistAlign64NoFpClassAndNullMemsetElided) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  using VT = ValueType;
+
+  const LambScalar fp_prog{
+      {{kInput, 0, 0, {}, VT::kDouble},
+       {kInput, 1, 0, {}, VT::kDouble},
+       {kBinary, 0, 1, BO::kMultiply, VT::kDouble}},
+  };
+  ASSERT_TRUE(fp_prog.Valid());
+
+  ZoneMap zm_a, zm_b;
+  zm_a.AddDoubleRange(1.0, 250.0, true, false, 131);
+  zm_b.AddDoubleRange(0.5, 4.0, true, false, 131);
+  const Guard<const ZoneMap*> zm_guards[] = {Guard<const ZoneMap*>{&zm_a},
+                                             Guard<const ZoneMap*>{&zm_b}};
+  const StageInputGuards guards{.zone_maps = zm_guards};
+
+  IrDumpCapture dump;
+  auto k_fp =
+      JitInt64Kernels::CompileStage(fp_prog, nullptr, {}, nullptr, &guards);
+  ASSERT_TRUE(WarmStage(k_fp));
+
+  alignas(64) std::array<double, 136> a_al{};
+  alignas(64) std::array<double, 136> b_al{};
+  alignas(64) std::array<int64_t, 136> out_al{};
+  for (size_t i = 0; i < 136; ++i) {
+    a_al[i] = static_cast<double>((i % 50) + 1) * 1.25;
+    b_al[i] = 1.5 + static_cast<double>(i % 4) * 0.25;
+  }
+
+  // Test 64B-aligned buffers with output_nulls == nullptr across exact-64
+  // multiple (128), non-multiple (131), and short (<64 -> 17) row counts.
+  const std::array<LambScalar::Input, 2> in_al{
+      {{a_al.data(), nullptr}, {b_al.data(), nullptr}}};
+  for (const uint64_t n : {uint64_t{128}, uint64_t{131}, uint64_t{17}}) {
+    out_al.fill(0);
+    const LambScalar::Output o{in_al.data(), nullptr, out_al.data(), nullptr};
+    ASSERT_EQ(k_fp->RunStage(std::span(&o, 1), nullptr, n), n);
+    for (uint64_t i = 0; i < n; ++i) {
+      EXPECT_DOUBLE_EQ(std::bit_cast<double>(out_al[i]), a_al[i] * b_al[i])
+          << n << ":" << i;
+    }
+  }
+
+  // Test intentionally unaligned (+1 element == 8B offset) buffers so the
+  // preheader alignment check routes cleanly to the align-8 fallback.
+  const std::array<LambScalar::Input, 2> in_un{
+      {{a_al.data() + 1, nullptr}, {b_al.data() + 1, nullptr}}};
+  std::array<int64_t, 136> out_un{};
+  const LambScalar::Output o_un{in_un.data(), nullptr, out_un.data() + 1,
+                                nullptr};
+  ASSERT_EQ(k_fp->RunStage(std::span(&o_un, 1), nullptr, 128), 128U);
+  for (size_t i = 0; i < 128; ++i) {
+    EXPECT_DOUBLE_EQ(std::bit_cast<double>(out_un[i + 1]),
+                     a_al[i + 1] * b_al[i + 1])
+        << i;
+  }
+
+  const auto pres = dump.ReadMatching("tinylamb_scalar_stage-", ".pre.ll");
+  const auto opts = dump.ReadMatching("tinylamb_scalar_stage-", ".ll");
+  ASSERT_EQ(pres.size(), 1U);
+  ASSERT_EQ(opts.size(), 1U);
+  EXPECT_EQ(pres[0].find("llvm.licm.disable"), std::string::npos);
+  EXPECT_EQ(pres[0].find("tinylamb.no_licm"), std::string::npos);
+  EXPECT_EQ(pres[0].find("@llvm.memset"), std::string::npos);
+  EXPECT_EQ(opts[0].find("@llvm.memset"), std::string::npos);
+  EXPECT_EQ(opts[0].find("fast "), std::string::npos);
+  EXPECT_EQ(opts[0].find("reassoc"), std::string::npos);
+  EXPECT_EQ(opts[0].find("contract"), std::string::npos);
+  bool saw_aligned_hot = false;
+  for (const auto& blk : ParseIrBlocks(opts[0])) {
+    if (blk.label == "simd.hot.b") {
+      saw_aligned_hot = blk.body.find("align 64") != std::string::npos ||
+                        blk.body.find("align 32") != std::string::npos ||
+                        blk.body.find("align 16") != std::string::npos;
+    }
+  }
+  EXPECT_TRUE(saw_aligned_hot) << opts[0];
+  EXPECT_NE(pres[0].find("!nofpclass"), std::string::npos) << pres[0];
+
+  // Verify Tier D strips `!nofpclass` cleanly.
+  {
+    jit_detail::ScopedJitCompileTierForTest tier_d(
+        jit_detail::JitCompileTier::kTierD);
+    IrDumpCapture dump_d;
+    auto k_d =
+        JitInt64Kernels::CompileStage(fp_prog, nullptr, {}, nullptr, &guards);
+    ASSERT_TRUE(WarmStage(k_d));
+    const auto d_irs = dump_d.ReadMatching("tinylamb_scalar_stage-", ".ll");
+    ASSERT_FALSE(d_irs.empty());
+    ExpectNoOptionalTierDAttrsInText(d_irs[0], "g1_g3_tier_d");
+  }
+
+  // Verify dense group_agg emits zero `llvm.licm.disable` and hoists dense
+  // key descriptors in entry.
+  {
+    IrDumpCapture dump_ga;
+    const std::array<JitGroupAggSpec, 2> specs{{
+        {JitStageAggKind::kCountStar, false, false, false, 0},
+        {JitStageAggKind::kSumInt64, false, false, false, 0},
+    }};
+    auto k_ga = JitInt64Kernels::CompileGroupedAggStage(specs);
+    ASSERT_TRUE(k_ga.has_value());
+    AggStateBuf state(k_ga->AggLayout(), 4);
+    std::array<uint32_t, 4> dense_gids{0, 1, 2, 3};
+    std::vector<int64_t> keys{10, 11, 12, 13};
+    std::vector<int64_t> vals{1, 2, 3, 4};
+    const std::array<const int64_t*, 2> vptrs{nullptr, vals.data()};
+    const std::array<const uint64_t*, 2> nptrs{nullptr, nullptr};
+    uint32_t miss_cnt = 0;
+    std::array<uint16_t, 4> miss_rows{};
+    ASSERT_EQ(k_ga->RunGroupedAggStage({.col_vals = vptrs.data(),
+                                        .col_nulls = nptrs.data(),
+                                        .state_buf = state.data(),
+                                        .count = 4,
+                                        .dense_keys = keys.data(),
+                                        .dense_gids = dense_gids.data(),
+                                        .dense_base = 10,
+                                        .dense_span = 4,
+                                        .dense_null_gid = UINT32_MAX,
+                                        .miss_rows = miss_rows.data(),
+                                        .miss_count = &miss_cnt,
+                                        .miss_cap = 4}),
+              4U);
+    EXPECT_EQ(miss_cnt, 0U);
+    const auto ga_pres = dump_ga.ReadMatching("tinylamb_group_agg", ".pre.ll");
+    ASSERT_FALSE(ga_pres.empty());
+    for (const auto& ir : ga_pres) {
+      EXPECT_EQ(ir.find("llvm.licm.disable"), std::string::npos);
+      EXPECT_EQ(ir.find("tinylamb.no_licm"), std::string::npos);
+    }
+  }
 }
 
 }  // namespace tinylamb

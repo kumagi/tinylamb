@@ -34,6 +34,7 @@
 #include <llvm/ExecutionEngine/JITLink/JITLinkMemoryManager.h>
 #include <llvm/ExecutionEngine/Orc/Core.h>
 #if LLVM_VERSION_MAJOR >= 23
+#include <llvm/ADT/FloatingPointMode.h>
 #include <llvm/ExecutionEngine/Orc/EHFrameRegistrationPlugin.h>
 #endif
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
@@ -835,6 +836,9 @@ inline void DropOptionalInstructionAnnotations(llvm::Instruction& inst) {
       llvm::LLVMContext::MD_align,
       llvm::LLVMContext::MD_noundef,
       llvm::LLVMContext::MD_noalias_addrspace,
+#if LLVM_VERSION_MAJOR >= 23
+      llvm::LLVMContext::MD_nofpclass,
+#endif
   };
   for (unsigned kind : kOptionalMd) {
     if (inst.getMetadata(kind) != nullptr) {
@@ -884,6 +888,27 @@ inline void SetSignedRangeMetadata(llvm::Instruction* inst, int64_t lo,
       llvm::LLVMContext::MD_range,
       mdb.createRange(llvm::APInt(64, static_cast<uint64_t>(lo), true),
                       llvm::APInt(64, static_cast<uint64_t>(hi + 1), true)));
+}
+
+// Attaches ZoneMap/stage_opt-proven `!nofpclass(nan inf)` metadata
+// (fcNan | fcInf == 519) to FP-typed loads (stripped in Tier D). Strictly zero
+// fast-math flags (`fast`/`reassoc`/`contract`/`nsz`).
+inline void SetNoFpClassNanInfMetadata(llvm::Instruction* inst) {
+#if LLVM_VERSION_MAJOR >= 23
+  if (!inst || !llvm::isa<llvm::LoadInst>(inst)) return;
+  if (!inst->getType()->isFPOrFPVectorTy()) return;
+  auto& ctx = inst->getContext();
+  constexpr uint32_t kNanInfMask =
+      static_cast<uint32_t>(llvm::fcNan | llvm::fcInf);
+  static_assert(kNanInfMask == 519U);
+  inst->setMetadata(
+      llvm::LLVMContext::MD_nofpclass,
+      llvm::MDNode::get(ctx,
+                        llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+                            llvm::Type::getInt32Ty(ctx), kNanInfMask))));
+#else
+  (void)inst;
+#endif
 }
 
 inline void SetFunctionMemoryEffects(llvm::Function* fn,
