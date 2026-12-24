@@ -8620,10 +8620,12 @@ Status OocGroupAggSink::DemoteGroupJoinToAggTable() {
         EstimateRowMemoryBytes(agg_table_->Key(gid)), aggregates_, 80);
   }
   ReleaseGroupJoinState();
-  ChargeMemBytes(new_mem);
-  if (grant_cache_.has_value() && new_mem > 0) {
-    (void)grant_cache_->Reserve(new_mem);
+  if (grant_cache_.has_value() && new_mem > 0 &&
+      !grant_cache_->Reserve(new_mem)) {
+    return StatusError(SC::kMemoryLimitExceeded,
+                       "OOC group-join demotion grant exhausted");
   }
+  ChargeMemBytes(new_mem);
   return Status::kSuccess;
 }
 
@@ -8964,12 +8966,18 @@ StatusOr<std::shared_ptr<PipelineSource>> OocGroupAggSink::FinalizeGroupJoin(
   }
   std::vector<uint32_t> active_slots;
   if (dst->group_join_state_ != nullptr) {
-    active_slots.reserve(dst->group_join_touched_.size());
-    for (size_t slot = 0; slot < dst->group_join_touched_.size(); ++slot) {
-      if (dst->group_join_touched_[slot] != 0) {
-        active_slots.push_back(static_cast<uint32_t>(slot));
-      }
-    }
+    RETURN_IF_FAIL(RunAllocSafe(
+        [&]() -> Status {
+          active_slots.reserve(dst->group_join_touched_.size());
+          for (size_t slot = 0; slot < dst->group_join_touched_.size();
+               ++slot) {
+            if (dst->group_join_touched_[slot] != 0) {
+              active_slots.push_back(static_cast<uint32_t>(slot));
+            }
+          }
+          return Status::kSuccess;
+        },
+        "OOC group-join active slots out of memory", SC::kMemoryLimitExceeded));
   }
   const size_t ng = group_keys_.size();
   const size_t na = aggregates_.size();
