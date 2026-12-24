@@ -2093,7 +2093,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   auto lower_query_expr =
       [&](const QueryExpression& qe, const Expression& cur_guard,
           bool in_short_circuit, bool root_where,
-          bool allow_defer_uncorr_scalar = false) -> StatusOr<Expression> {
+          bool allow_defer_uncorr_scalar = false,
+          std::vector<std::pair<std::string, std::string>>*
+              out_deferred_scalar_cols = nullptr) -> StatusOr<Expression> {
     if (!lopts.allow_subquery || !qe.Query() || qe.ArrayResult()) {
       return Status::kNotImplemented;
     }
@@ -2262,6 +2264,11 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       append_synth_col(val_col, sub.output_schema.GetColumn(0));
       append_synth_col(cnt_col,
                        Column(ColumnName("", cnt_col), ValueType::kInt64));
+      Expression val_expr = ColumnValueExp(ColumnName("", val_col));
+      if (out_deferred_scalar_cols != nullptr) {
+        out_deferred_scalar_cols->emplace_back(val_col, cnt_col);
+        return val_expr;
+      }
       Expression too_many = BinaryExpressionExp(
           ColumnValueExp(ColumnName("", cnt_col)),
           BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{1})));
@@ -2271,7 +2278,7 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       return Expression(std::make_shared<CaseExpression>(
           std::vector<std::pair<Expression, Expression>>{
               {std::move(too_many), std::move(err)}},
-          ColumnValueExp(ColumnName("", val_col))));
+          std::move(val_expr)));
     }
     const std::string sub_col = "__sq_" + std::to_string(state->sq_seq++);
     rename_single_output_col(&sub, sub_col);
@@ -2283,8 +2290,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   };
   auto lower_expr_with_subqueries =
       [&](auto&& self, const Expression& expr, const Expression& cur_guard,
-          bool in_short_circuit,
-          bool allow_defer_uncorr_scalar = false) -> StatusOr<Expression> {
+          bool in_short_circuit, bool allow_defer_uncorr_scalar = false,
+          std::vector<std::pair<std::string, std::string>>*
+              out_deferred_scalar_cols = nullptr) -> StatusOr<Expression> {
     if (!expr) {
       return expr;
     }
@@ -2297,7 +2305,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     if (tt == TypeTag::kQueryExp) {
       return lower_query_expr(expr->AsQueryExpression(), cur_guard,
                               in_short_circuit, /*root_where=*/false,
-                              allow_defer_uncorr_scalar);
+                              allow_defer_uncorr_scalar,
+                              out_deferred_scalar_cols);
     }
     if (!select_rewrite_detail::ContainsQueryExpression(expr)) {
       return QualifyInputExpr(expr, sources, /*allow_star=*/false, &ok,
@@ -2378,10 +2387,14 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
           std::move(new_whens), std::move(ne), ce.IsFromIf()));
     }
     std::vector<Expression> kids = ExpressionChildren(expr);
+    std::vector<std::pair<std::string, std::string>>* child_scalar_cols =
+        (tt == TypeTag::kBinaryExp || tt == TypeTag::kUnaryExp)
+            ? out_deferred_scalar_cols
+            : nullptr;
     for (Expression& k : kids) {
       ASSIGN_OR_RETURN(Expression, nk,
                        self(self, k, cur_guard, in_short_circuit,
-                            allow_defer_uncorr_scalar));
+                            allow_defer_uncorr_scalar, child_scalar_cols));
       if (!ok) {
         return Status::kNotImplemented;
       }
@@ -2418,9 +2431,9 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     if (!root) {
       return true;
     }
-    std::vector<Expression> stack{root};
+    std::vector<std::pair<Expression, bool>> stack{{root, false}};
     while (!stack.empty()) {
-      Expression cur = std::move(stack.back());
+      auto [cur, under_arith] = std::move(stack.back());
       stack.pop_back();
       if (!cur) {
         continue;
@@ -2428,21 +2441,32 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
       if (cur->Type() == TypeTag::kQueryExp) {
         const auto& qe = cur->AsQueryExpression();
         if (!qe.Exists() && qe.Test() == nullptr &&
-            (!qe.Query() || !IsLikelyAtMostOneRowScalarQuery(*qe.Query()))) {
+            (under_arith || !qe.Query() ||
+             !IsLikelyAtMostOneRowScalarQuery(*qe.Query()))) {
           return false;
         }
         continue;
       }
+      bool child_arith = under_arith;
+      if (cur->Type() == TypeTag::kBinaryExp) {
+        const BinaryOperation op = cur->AsBinaryExpression().Op();
+        if (op == BinaryOperation::kAdd || op == BinaryOperation::kSubtract ||
+            op == BinaryOperation::kMultiply ||
+            op == BinaryOperation::kDivide || op == BinaryOperation::kModulo) {
+          child_arith = true;
+        }
+      }
       for (const Expression& child : ExpressionChildren(cur)) {
-        stack.push_back(child);
+        stack.emplace_back(child, child_arith);
       }
     }
     return true;
   };
   if (subq_where_conjs.size() > 1) {
-    // Run EXISTS/IN first, then proven <=1-row scalar subqueries (e.g. global
-    // aggregates like TPC-DS q6's AVG), leaving possibly multi-row scalars last
-    // so tolerant WHERE ordering is preserved without losing decorrelation.
+    // Run EXISTS/IN first, then proven <=1-row scalar subqueries whose outer
+    // wrapper does not introduce arithmetic overflow (so e.g. `d.m = (SELECT
+    // DISTINCT ...)` can still push down below `i.price > 1.2 * (SELECT AVG)`),
+    // leaving remaining scalar conjuncts in SQL order.
     auto scalar_begin = std::stable_partition(
         subq_where_conjs.begin(), subq_where_conjs.end(),
         [&](const Expression& sc) { return !contains_scalar_subquery(sc); });
@@ -2469,12 +2493,14 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     }
     const bool has_later_or_deferred =
         i + 1 < subq_where_conjs.size() || !deferred_unsafe_where.empty();
+    std::vector<std::pair<std::string, std::string>> deferred_scalar_cols;
     ASSIGN_OR_RETURN(
         Expression, rewritten_sc,
-        lower_expr_with_subqueries(lower_expr_with_subqueries, sc, {},
-                                   /*in_short_circuit=*/false,
-                                   /*allow_defer_uncorr_scalar=*/
-                                   has_later_or_deferred));
+        lower_expr_with_subqueries(
+            lower_expr_with_subqueries, sc, {},
+            /*in_short_circuit=*/false,
+            /*allow_defer_uncorr_scalar=*/has_later_or_deferred,
+            has_later_or_deferred ? &deferred_scalar_cols : nullptr));
     if (!ok || !rewritten_sc) {
       may_throw = saved_may_throw || may_throw;
       return Status::kNotImplemented;
@@ -2482,9 +2508,156 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     const bool apply_threw = may_throw;
     track_safe(rewritten_sc, scope_schema);
     const bool sc_threw = may_throw;
-    may_throw = saved_may_throw || sc_threw;
+    may_throw = saved_may_throw || sc_threw || !deferred_scalar_cols.empty();
     if (apply_threw && has_later_or_deferred) {
       return Status::kNotImplemented;
+    }
+    if (!deferred_scalar_cols.empty()) {
+      Expression too_many;
+      for (const auto& [val_col, cnt_col] : deferred_scalar_cols) {
+        (void)val_col;
+        Expression gt1 = BinaryExpressionExp(
+            ColumnValueExp(ColumnName("", cnt_col)),
+            BinaryOperation::kGreaterThan, ConstantValueExp(Value(int64_t{1})));
+        too_many =
+            too_many ? BinaryExpressionExp(std::move(too_many),
+                                           BinaryOperation::kOr, std::move(gt1))
+                     : std::move(gt1);
+      }
+      Expression err = FunctionCallExp(
+          "error", {ConstantValueExp(Value(std::string(
+                       "Scalar subquery produced more than one row")))});
+      if (!sc_threw) {
+        Expression pre_filter = BinaryExpressionExp(
+            std::move(rewritten_sc), BinaryOperation::kOr, too_many);
+        bool attached_to_leaf = false;
+        if (deferred_scalar_cols.size() == 1 && current != nullptr &&
+            current->expr.operation == LO::kCrossJoin &&
+            current->kids.size() == 2 && current->kids[0] != nullptr &&
+            current->kids[1] != nullptr &&
+            current->kids[1]->expr.operation == LO::kAggregation) {
+          const std::string& only_val_col = deferred_scalar_cols[0].first;
+          std::string target_rel;
+          bool single_rel_ok = true;
+          for (const ColumnName& cn : pre_filter->TouchedColumns()) {
+            if (cn.schema.empty()) {
+              if (cn.name != only_val_col &&
+                  cn.name != deferred_scalar_cols[0].second) {
+                single_rel_ok = false;
+                break;
+              }
+            } else {
+              const std::string lr = AsciiToLower(cn.schema);
+              if (target_rel.empty()) {
+                target_rel = lr;
+              } else if (target_rel != lr) {
+                single_rel_ok = false;
+                break;
+              }
+            }
+          }
+          if (single_rel_ok && !target_rel.empty()) {
+            std::unordered_set<std::string> left_rels;
+            for (const std::string& r : current->kids[0]->relations) {
+              left_rels.insert(AsciiToLower(r));
+            }
+            const bool disjoint = std::ranges::none_of(
+                current->kids[1]->relations, [&](const std::string& r) {
+                  return left_rels.contains(AsciiToLower(r));
+                });
+            auto count_and_find = [&](auto&& self, LogicalNodePtr& node,
+                                      LogicalNodePtr** out_slot,
+                                      size_t* count) -> bool {
+              if (!node || node->sample_barrier) {
+                return false;
+              }
+              const LO op = node->expr.operation;
+              if ((op == LO::kJoin && node->expr.join_type == 0) ||
+                  op == LO::kCrossJoin) {
+                return node->kids.size() == 2 &&
+                       self(self, node->kids[0], out_slot, count) &&
+                       self(self, node->kids[1], out_slot, count);
+              }
+              if (op == LO::kSelection) {
+                return node->kids.size() == 1 &&
+                       self(self, node->kids[0], out_slot, count);
+              }
+              if (node->kids.empty() && node->relations.size() == 1 &&
+                  AsciiToLower(node->relations[0]) == target_rel) {
+                *out_slot = &node;
+                ++(*count);
+              }
+              return node->kids.empty();
+            };
+            auto refresh_rels =
+                [&](auto&& self, normalize::LogicalNode& node,
+                    const normalize::LogicalNode* stop_at) -> bool {
+              if (&node == stop_at) {
+                return true;
+              }
+              bool found = false;
+              for (LogicalNodePtr& k : node.kids) {
+                if (k && self(self, *k, stop_at)) {
+                  found = true;
+                }
+              }
+              if (found) {
+                std::vector<std::string> rels =
+                    node.kids.size() == 2
+                        ? ConcatRelations(*node.kids[0], *node.kids[1])
+                        : node.kids[0]->relations;
+                std::ranges::sort(rels);
+                const auto dup = std::ranges::unique(rels);
+                rels.erase(dup.begin(), dup.end());
+                node.relations = std::move(rels);
+              }
+              return found;
+            };
+            LogicalNodePtr* target_slot = nullptr;
+            size_t matches = 0;
+            if (disjoint &&
+                count_and_find(count_and_find, current->kids[0], &target_slot,
+                               &matches) &&
+                matches == 1 && target_slot != nullptr) {
+              // Attach the 1-row scalar aggregate directly onto the filtered
+              // base relation so Cascades can prune the join before larger
+              // fact tables (while `err` stays above in deferred_unsafe_where).
+              if (target_slot == &current->kids[0]) {
+                current = builder.Join(std::move(current->kids[0]),
+                                       std::move(current->kids[1]), LO::kJoin,
+                                       0, pre_filter);
+              } else {
+                LogicalNodePtr left_tree = std::move(current->kids[0]);
+                LogicalNodePtr agg_node = std::move(current->kids[1]);
+                LogicalNodePtr joined =
+                    builder.Join(std::move(*target_slot), std::move(agg_node),
+                                 LO::kJoin, 0, pre_filter);
+                const normalize::LogicalNode* joined_ptr = joined.get();
+                *target_slot = std::move(joined);
+                (void)refresh_rels(refresh_rels, *left_tree, joined_ptr);
+                current = std::move(left_tree);
+              }
+              attached_to_leaf = true;
+            }
+          }
+        }
+        if (!attached_to_leaf) {
+          current = builder.Select(std::move(current), std::move(pre_filter),
+                                   "selection");
+        }
+        deferred_unsafe_where.push_back(
+            Expression(std::make_shared<CaseExpression>(
+                std::vector<std::pair<Expression, Expression>>{
+                    {std::move(too_many), std::move(err)}},
+                ConstantValueExp(Value(true)))));
+      } else {
+        deferred_unsafe_where.push_back(
+            Expression(std::make_shared<CaseExpression>(
+                std::vector<std::pair<Expression, Expression>>{
+                    {std::move(too_many), std::move(err)}},
+                std::move(rewritten_sc))));
+      }
+      continue;
     }
     if (!apply_threw && sc_threw) {
       deferred_unsafe_where.push_back(std::move(rewritten_sc));

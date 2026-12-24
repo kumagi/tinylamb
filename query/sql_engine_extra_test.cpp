@@ -10082,6 +10082,154 @@ TEST_F(SqlEngineExtraTest,
 }
 
 TEST_F(SqlEngineExtraTest,
+       DeferredUncorrScalarLeafJoinPreservesErrorAndPushesDown) {
+  TransactionContext rw = database_->BeginContext();
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE q6l_d (k INT64, m INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE q6l_e (k INT64, m INT64);");
+  (void)RunSql(engine_.get(), &rw,
+               "CREATE TABLE q6l_i (k INT64, cat INT64, price DOUBLE);");
+  (void)RunSql(engine_.get(), &rw,
+               "INSERT INTO q6l_d VALUES (1, 10), (2, 20), (3, 99);");
+  (void)RunSql(engine_.get(), &rw,
+               "INSERT INTO q6l_i VALUES (1, 1, 10.0), (2, 1, 20.0), "
+               "(3, 2, 1.5e308);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE q6l_s (m INT64);");
+  (void)RunSql(engine_.get(), &rw, "CREATE TABLE q6l_s2 (m INT64, y INT64);");
+  (void)RunSql(engine_.get(), &rw, "INSERT INTO q6l_s VALUES (1), (2), (3);");
+  (void)RunSql(engine_.get(), &rw,
+               "INSERT INTO q6l_s2 VALUES (1, 2000), (2, 2001);");
+  ASSERT_EQ(rw.PreCommit(), Status::kSuccess);
+
+  TransactionContext ro = database_->BeginContext();
+  auto run_err = [&](const std::string& sql) -> std::string {
+    auto res = engine_->Execute(ro, sql);
+    if (!res.HasValue()) {
+      return engine_->LastError().empty() ? ToString(res.GetStatus())
+                                          : engine_->LastError();
+    }
+    Row r;
+    while (res.Value().Next(&r)) {
+    }
+    return res.Value().GetStatus().ok()
+               ? std::string{}
+               : (std::string(ToString(res.Value().GetStatus().GetCode())) +
+                  ": " + std::string(res.Value().GetStatus().GetMessage()));
+  };
+  const std::string q_push =
+      "SELECT i.cat FROM q6l_d d, q6l_i i "
+      "WHERE d.k = i.k "
+      "AND d.m = (SELECT DISTINCT d2.m FROM q6l_d d2 WHERE d2.k = 1) "
+      "AND i.price > 1.2 * (SELECT AVG(j.price) FROM q6l_i j "
+      "                     WHERE j.cat = i.cat);";
+  const std::string q_multi_unmatched =
+      "SELECT i.cat FROM q6l_d d, q6l_i i "
+      "WHERE d.k = i.k AND d.m = 99 "
+      "AND d.m = (SELECT DISTINCT d2.m FROM q6l_d d2 WHERE d2.k <= 2) "
+      "AND i.price > 1.2 * (SELECT AVG(j.price) FROM q6l_i j "
+      "                     WHERE j.cat = i.cat);";
+  const std::string q_multi_ovf =
+      "SELECT i.cat FROM q6l_d d, q6l_i i "
+      "WHERE d.k = i.k "
+      "AND d.m = (SELECT DISTINCT d2.m FROM q6l_d d2 WHERE d2.k <= 2) "
+      "AND i.price > 1.2 * (SELECT AVG(j.price) FROM q6l_i j "
+      "                     WHERE j.cat = i.cat);";
+  const std::string q_multi_empty_outer =
+      "SELECT i.cat FROM q6l_e d, q6l_i i "
+      "WHERE d.k = i.k "
+      "AND d.m = (SELECT DISTINCT d2.m FROM q6l_d d2 WHERE d2.k <= 2) "
+      "AND i.price > 1.2 * (SELECT AVG(j.price) FROM q6l_i j "
+      "                     WHERE j.cat = i.cat);";
+  const std::string q_zero_suppress_ovf =
+      "SELECT i.cat FROM q6l_d d, q6l_i i "
+      "WHERE d.k = i.k "
+      "AND d.m = (SELECT DISTINCT d2.m FROM q6l_d d2 WHERE d2.k = 999) "
+      "AND i.price > 1.2 * (SELECT AVG(j.price) FROM q6l_i j "
+      "                     WHERE j.cat = i.cat);";
+  const std::string q_one_ovf =
+      "SELECT i.cat FROM q6l_d d, q6l_i i "
+      "WHERE d.k = i.k "
+      "AND d.m = (SELECT DISTINCT d2.m FROM q6l_d d2 WHERE d2.k = 3) "
+      "AND i.price > 1.2 * (SELECT AVG(j.price) FROM q6l_i j "
+      "                     WHERE j.cat = i.cat);";
+  const std::string q_same_rel =
+      "SELECT q6l_d.m FROM q6l_d, q6l_i i "
+      "WHERE q6l_d.k = i.k AND q6l_d.k = 2 "
+      "AND q6l_d.m = (SELECT DISTINCT q6l_d.m FROM q6l_d WHERE q6l_d.k = 2) "
+      "AND i.price > 1.2 * (SELECT AVG(j.price) FROM q6l_i j "
+      "                     WHERE j.cat = i.cat);";
+  const std::string q_single_div =
+      "SELECT d.m FROM q6l_s d "
+      "WHERE d.m = (SELECT m FROM q6l_s2 WHERE y = 2000) "
+      "AND 10 / d.m > 0;";
+  const std::string q_single_two =
+      "SELECT d.m FROM q6l_s d "
+      "WHERE d.m = (SELECT m FROM q6l_s2 WHERE y = 2000) "
+      "AND d.m <= (SELECT m FROM q6l_s2 WHERE y = 2001);";
+  const std::string q_single_multi =
+      "SELECT d.m FROM q6l_s d "
+      "WHERE d.m = (SELECT m FROM q6l_s2) "
+      "AND d.m <= (SELECT m FROM q6l_s2 WHERE y = 2001);";
+  const std::string q_single_between =
+      "SELECT d.m FROM q6l_s d "
+      "WHERE d.m BETWEEN (SELECT m FROM q6l_s2 WHERE y = 2000) "
+      "AND (SELECT m FROM q6l_s2 WHERE y = 2001);";
+  const std::string q_safe_avg =
+      "SELECT i.cat FROM q6l_d d, q6l_i i "
+      "WHERE d.k = i.k "
+      "AND d.m = (SELECT DISTINCT d2.m FROM q6l_d d2 WHERE d2.k = 2) "
+      "AND i.price > (SELECT AVG(j.price) FROM q6l_i j "
+      "               WHERE j.cat = i.cat);";
+
+  const auto exp_rows = RunSql(engine_.get(), &ro, "EXPLAIN " + q_push);
+  std::string exp_text;
+  for (const Row& r : exp_rows) {
+    if (r.Size() > 0 && !r[0].IsNull()) {
+      exp_text += r[0].AsString() + "\n";
+    }
+  }
+  const auto push_rows = RunSql(engine_.get(), &ro, q_push);
+  const std::string multi_err = run_err(q_multi_unmatched);
+  const std::string multi_ovf_err = run_err(q_multi_ovf);
+  const auto empty_outer_rows = RunSql(engine_.get(), &ro, q_multi_empty_outer);
+  const auto zero_rows = RunSql(engine_.get(), &ro, q_zero_suppress_ovf);
+  const std::string ovf_err = run_err(q_one_ovf);
+  const auto same_rel_rows = RunSql(engine_.get(), &ro, q_same_rel);
+  const auto single_div_rows = RunSql(engine_.get(), &ro, q_single_div);
+  const auto single_two_rows = RunSql(engine_.get(), &ro, q_single_two);
+  const std::string single_multi_err = run_err(q_single_multi);
+  const auto single_between_rows = RunSql(engine_.get(), &ro, q_single_between);
+  const auto safe_avg_rows = RunSql(engine_.get(), &ro, q_safe_avg);
+
+  EXPECT_NE(exp_text.find("rbo:apply_decorrelate"), std::string::npos)
+      << exp_text;
+  EXPECT_EQ(exp_text.find("SCALAR_SUBQUERY("), std::string::npos) << exp_text;
+  EXPECT_NE(exp_text.find("(__sq_cnt_"), std::string::npos) << exp_text;
+  EXPECT_TRUE(push_rows.empty());
+  EXPECT_NE(multi_err.find("Scalar subquery produced more than one row"),
+            std::string::npos)
+      << multi_err;
+  EXPECT_NE(multi_ovf_err.find("Scalar subquery produced more than one row"),
+            std::string::npos)
+      << multi_ovf_err;
+  EXPECT_TRUE(empty_outer_rows.empty());
+  EXPECT_TRUE(zero_rows.empty());
+  EXPECT_NE(ovf_err.find("IsInfinity"), std::string::npos) << ovf_err;
+  ASSERT_EQ(same_rel_rows.size(), 1U);
+  EXPECT_EQ(same_rel_rows[0][0], Value(int64_t{20}));
+  ASSERT_EQ(single_div_rows.size(), 1U);
+  EXPECT_EQ(single_div_rows[0][0], Value(int64_t{1}));
+  ASSERT_EQ(single_two_rows.size(), 1U);
+  EXPECT_EQ(single_two_rows[0][0], Value(int64_t{1}));
+  EXPECT_NE(single_multi_err.find("Scalar subquery produced more than one row"),
+            std::string::npos)
+      << single_multi_err;
+  ASSERT_EQ(single_between_rows.size(), 2U);
+  ASSERT_EQ(safe_avg_rows.size(), 1U);
+  EXPECT_EQ(safe_avg_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(ro.txn_.Abort(), Status::kSuccess);
+}
+
+TEST_F(SqlEngineExtraTest,
        NonInnerOnThrowingBeforeEquiKeyThrowsInsteadOfUsingMergeJoin) {
   TransactionContext rw = database_->BeginContext();
   (void)RunSql(engine_.get(), &rw, "CREATE TABLE rj2_l (k INT64);");
