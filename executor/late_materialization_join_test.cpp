@@ -598,5 +598,26 @@ TEST_F(LateMaterializationJoinTest,
   ASSERT_SUCCESS(t0.Abort());
 }
 
+TEST_F(LateMaterializationJoinTest, RejectsStaleIndexKeysWithConflict) {
+  TransactionContext reader = database_->BeginContext();
+  TransactionContext writer = database_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, r_left, database_->GetTable(reader, "LMLeft"));
+  ASSIGN_OR_ASSERT_FAIL(Table, r_right, database_->GetTable(reader, "LMRight"));
+  const page_id_t root = r_right.GetIndex(0).Root();
+  writer.txn_.MarkIndexKeysChanged(root);
+  ASSERT_TRUE(reader.txn_.IndexKeysMayBeStale(root));
+
+  {
+    LateMaterializationJoin join(
+        reader.txn_, std::make_shared<FullScan>(reader.txn_, r_left), {0},
+        r_right, r_right.GetIndex(0), {0}, LeftSchema() + RightSchema());
+
+    EXPECT_TRUE(Drain(&join).empty());
+    EXPECT_EQ(join.GetStatus(), Status::kConflicts);
+  }
+  ASSERT_SUCCESS(writer.Abort());
+  ASSERT_SUCCESS(reader.Abort());
+}
+
 }  // namespace
 }  // namespace tinylamb

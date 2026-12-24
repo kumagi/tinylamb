@@ -165,6 +165,10 @@ bool LateMaterializationJoin::InitializeAndValidate() {
     return reject(
         "late materialization does not support retained index entries");
   }
+  if (txn_.IndexKeysMayBeStale(right_index_->Root())) {
+    initial_status_ = Status::kConflicts;
+    return false;
+  }
   for (size_t i = 0; i < right_columns_.size(); ++i) {
     const slot_t col = right_columns_[i];
     if (col >= rschema.ColumnCount() || col != right_index_->sc_.key_[i]) {
@@ -291,7 +295,6 @@ bool LateMaterializationJoin::LoadNextEquiCandidateChunk() {
           Candidate{.position = right_iterator_->Position(), .key = index_key});
       ++candidate_count_;
       if (unique_probe) {
-        ++*right_iterator_;
         right_iterator_.reset();
         return true;
       }
@@ -421,12 +424,6 @@ StatusOr<Row> LateMaterializationJoin::MaterializePayload(
   }
   if (!full.HasValue()) {
     return full.GetStatus();
-  }
-  if (right_index_ != nullptr && right_index_->RetainsDeletedEntries() &&
-      !candidate.key.values_.empty() &&
-      right_index_->GenerateKey(full.Value()) !=
-          candidate.key.EncodeMemcomparableFormat()) {
-    return Status::kNotExists;
   }
   if (right_index_ != nullptr) {
     for (size_t i = 0; i < right_columns_.size(); ++i) {
