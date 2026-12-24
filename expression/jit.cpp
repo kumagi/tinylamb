@@ -3928,12 +3928,16 @@ bool CanEmitSimdProgram(const LambScalar& program,
             return false;
           const BO op = inst.op;
           if (LambScalar::IsLike(op)) {
+            if constexpr (std::endian::native != std::endian::little) {
+              return false;
+            }
             if (!allow_speculative_slice) return false;
             const auto& li = program.code[inst.lhs];
             const auto& ri = program.code[inst.rhs];
-            if (li.type != VT::kVarChar || ri.type != VT::kVarChar ||
-                slice_kind[inst.lhs] != 1U || ri.kind != kFrameSlot ||
-                ri.lhs >= has_like_desc.size() || has_like_desc[ri.lhs] == 0U) {
+            if (li.kind != kInput || li.type != VT::kVarChar ||
+                ri.type != VT::kVarChar || slice_kind[inst.lhs] != 1U ||
+                ri.kind != kFrameSlot || ri.lhs >= has_like_desc.size() ||
+                has_like_desc[ri.lhs] == 0U) {
               return false;
             }
             break;
@@ -5833,7 +5837,8 @@ OptK JitInt64Kernels::Impl::Compile(
           const size_t meta_bytes =
               rec->EstimateBytes() + impl->cache_key.capacity() +
               impl->input_slots.capacity() * sizeof(StageInputSlot) +
-              impl->s8_derived_refs.capacity() * sizeof(S8DerivedRef);
+              impl->s8_derived_refs.capacity() * sizeof(S8DerivedRef) +
+              impl->shape_refs.capacity() * sizeof(ShapeRef);
           if (!impl->output_charge.TryAdd(meta_bytes)) return nullptr;
           impl->recipe = std::move(rec);
           impl->all_outputs_nonnull_hot =
@@ -13896,9 +13901,9 @@ void CodegenBuilder::EmitStage(
               return {u.Or(st[0], u.Shl(b, u.Shl(k, u.I64(3))))};
             },
             /*nuw_step=*/true);
-        Val* mask =
-            u.Sel(u.Eq(nbytes, u.I64(8)), u.I64(~uint64_t{0}),
-                  u.Sub(u.Shl(u.I64(1), u.Shl(nbytes, u.I64(3))), u.I64(1)));
+        Val* sh_bits = u.And(u.Shl(nbytes, u.I64(3)), u.I64(63));
+        Val* mask = u.Sel(u.Eq(nbytes, u.I64(8)), u.I64(~uint64_t{0}),
+                          u.Sub(u.Shl(u.I64(1), sh_bits), u.I64(1)));
         return {res[0], mask};
       };
       for (const auto& inst : program.code) {
@@ -15643,7 +15648,7 @@ void CodegenBuilder::EmitStage(
                   Val* need_long = u.b.CreateAnd(
                       act_nn, u.b.CreateAnd(head_eq, u.b.CreateNot(inl_v)));
                   if (l.slice_base == nullptr) {
-                    return {fast_eq, vi1(false)};
+                    return {fast_eq, need_long};
                   }
                   auto [mv, _na] = run_cand_lanes(
                       pack_mask(need_long), pack_mask(fast_eq),
@@ -15675,7 +15680,7 @@ void CodegenBuilder::EmitStage(
                           len_ok,
                           u.b.CreateAnd(pfx_ok, u.b.CreateNot(fast_done))));
                   if (l.slice_base == nullptr) {
-                    return {fast_hit, vi1(false)};
+                    return {fast_hit, need_long};
                   }
                   auto [mv, _na] = run_cand_lanes(
                       pack_mask(need_long), pack_mask(fast_hit),

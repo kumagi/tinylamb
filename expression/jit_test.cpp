@@ -21300,4 +21300,164 @@ TEST(JitTest, E4ReduceStageSelectionPreservingSimd) {
   }
 }
 
+TEST(JitTest, B1LikeConstantNullLhsAndLongStringsParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using BO = BinaryOperation;
+  using DK = LambScalar::DerivedKind;
+  using VT = ValueType;
+
+  auto append_lit = [](std::vector<int64_t>& frame, size_t slot,
+                       std::string_view s) {
+    frame[slot] = static_cast<int64_t>(frame.size());
+    frame.push_back(static_cast<int64_t>(s.size()));
+    const size_t nwords = (s.size() + 7U) / 8U;
+    for (size_t w = 0; w < nwords; ++w) {
+      int64_t word = 0;
+      const size_t n = std::min<size_t>(8U, s.size() - w * 8U);
+      std::memcpy(&word, s.data() + w * 8U, n);
+      frame.push_back(word);
+    }
+  };
+
+  // 1. Constant (kFrameSlot) LHS and kNull LHS LIKE must never mis-enter Tier A
+  //    columnar StringSlice indexing and must match Tier C0 bit-for-bit.
+  const LambScalar const_lhs_like{
+      {{kFrameSlot, 0, 0, {}, VT::kVarChar},
+       {kFrameSlot, 1, 0, {}, VT::kVarChar},
+       LambScalar::Inst::MakeDerived(DK::kLikeDesc, 0, 1, VT::kVarChar),
+       {kBinary, 0, 1, BO::kLike, VT::kInt64}},
+  };
+  const LambScalar null_lhs_like{
+      {{kNull, 0, 0, {}, VT::kVarChar},
+       {kFrameSlot, 0, 0, {}, VT::kVarChar},
+       LambScalar::Inst::MakeDerived(DK::kLikeDesc, 0, 0, VT::kVarChar),
+       {kBinary, 0, 1, BO::kLike, VT::kInt64}},
+  };
+  ASSERT_TRUE(const_lhs_like.Valid());
+  ASSERT_TRUE(null_lhs_like.Valid());
+
+  auto k_const = JitInt64Kernels::CompileStage(const_lhs_like);
+  auto k_null = JitInt64Kernels::CompileStage(null_lhs_like);
+  ASSERT_TRUE(k_const.has_value());
+  ASSERT_TRUE(k_null.has_value());
+
+  constexpr size_t kRows = 128;
+  std::vector<int64_t> c_frame(
+      const_lhs_like.num_frame_slots +
+          static_cast<size_t>(const_lhs_like.num_derived) *
+              LambScalar::kDerivedSlotWords,
+      0);
+  append_lit(c_frame, 0, "longer_constant_lhs_value_12345");
+  append_lit(c_frame, 1, "longer_constant%12345");
+  PopulateLambDerivedFrame(const_lhs_like, c_frame);
+
+  std::vector<int64_t> n_frame(
+      null_lhs_like.num_frame_slots +
+          static_cast<size_t>(null_lhs_like.num_derived) *
+              LambScalar::kDerivedSlotWords,
+      0);
+  append_lit(n_frame, 0, "prefix%");
+  PopulateLambDerivedFrame(null_lhs_like, n_frame);
+
+  LambStageArena arena;
+  std::vector<int64_t> out_c(kRows, -1), out_c_c0(kRows, -1);
+  std::vector<int64_t> out_n(kRows, -1), out_n_c0(kRows, -1);
+  std::vector<uint64_t> nf_c(kRows / 64, 0), nf_c_c0(kRows / 64, 0);
+  std::vector<uint64_t> nf_n(kRows / 64, 0), nf_n_c0(kRows / 64, 0);
+  const LambScalar::Output oc{nullptr, c_frame.data(), out_c.data(),
+                              nf_c.data()};
+  const LambScalar::Output oc_c0{nullptr, c_frame.data(), out_c_c0.data(),
+                                 nf_c_c0.data()};
+  const LambScalar::Output on{nullptr, n_frame.data(), out_n.data(),
+                              nf_n.data()};
+  const LambScalar::Output on_c0{nullptr, n_frame.data(), out_n_c0.data(),
+                                 nf_n_c0.data()};
+  const LambScalar* cp[] = {&const_lhs_like};
+  const LambScalar* np[] = {&null_lhs_like};
+
+  ASSERT_EQ(k_const->RunStage(std::span(&oc, 1), nullptr, kRows, nullptr,
+                              nullptr, nullptr, &arena),
+            kRows);
+  ASSERT_EQ(RunStageTierC0(cp, nullptr, std::span(&oc_c0, 1), nullptr, 0, kRows,
+                           nullptr, nullptr, nullptr, &arena),
+            kRows);
+  ASSERT_EQ(k_null->RunStage(std::span(&on, 1), nullptr, kRows, nullptr,
+                             nullptr, nullptr, &arena),
+            kRows);
+  ASSERT_EQ(RunStageTierC0(np, nullptr, std::span(&on_c0, 1), nullptr, 0, kRows,
+                           nullptr, nullptr, nullptr, &arena),
+            kRows);
+  EXPECT_EQ(out_c, out_c_c0);
+  EXPECT_EQ(nf_c, nf_c_c0);
+  EXPECT_EQ(nf_n, nf_n_c0);
+  for (size_t i = 0; i < kRows; ++i) {
+    EXPECT_EQ(out_c[i], 1);
+    EXPECT_NE((nf_n[i >> 6] >> (i & 63U)) & 1ULL, 0ULL);
+  }
+
+  // 2. >12B pointer-backed strings across Exact, Prefix, Suffix, Contains,
+  //    and NOT LIKE must match Tier C0 bit-for-bit.
+  const std::array<std::string, 8> pool = {
+      "PROMO_LONG_EXACT_MATCH_VALUE",
+      "PROMO_LONG_PREFIX_TAIL_99999",
+      "HEAD_1234567890_LONG_SUFFIX",
+      "AAA_BBB_CCC_NEEDLE_LONG_ZZZ",
+      "short_ok",
+      "PROMO_LONG_EXACT_MATCH_VALUX",
+      "PROMO_LONG_PREFIX_OTHER",
+      "NO_MATCH_AT_ALL_LONG_STRING",
+  };
+  std::vector<StringSlice> slices(kRows);
+  for (size_t i = 0; i < kRows; ++i) {
+    const std::string& s = pool[i % pool.size()];
+    slices[i] = s.size() <= StringSlice::kInlineLimit
+                    ? StringSlice::MakeInline(s)
+                    : StringSlice::MakePointer(s.data(),
+                                               static_cast<uint32_t>(s.size()));
+  }
+  const LambScalar::Input in_col{slices.data(), nullptr};
+
+  const std::array<std::string_view, 4> patterns = {
+      "PROMO_LONG_EXACT_MATCH_VALUE",  // >12B Exact
+      "PROMO_LONG_PREFIX%",            // >12B Prefix
+      "%LONG_SUFFIX",                  // >8B Suffix
+      "%NEEDLE_LONG%",                 // >8B Contains
+  };
+  for (const BO op : {BO::kLike, BO::kNotLike}) {
+    const LambScalar prog{
+        {{kInput, 0, 0, {}, VT::kVarChar},
+         {kFrameSlot, 0, 0, {}, VT::kVarChar},
+         LambScalar::Inst::MakeDerived(DK::kLikeDesc, 0, 0, VT::kVarChar),
+         {kBinary, 0, 1, op, VT::kInt64}},
+    };
+    ASSERT_TRUE(prog.Valid());
+    auto kernel = JitInt64Kernels::CompileStage(prog);
+    ASSERT_TRUE(kernel.has_value());
+    const LambScalar* pp[] = {&prog};
+    for (std::string_view pat : patterns) {
+      std::vector<int64_t> frame(
+          prog.num_frame_slots + static_cast<size_t>(prog.num_derived) *
+                                     LambScalar::kDerivedSlotWords,
+          0);
+      append_lit(frame, 0, pat);
+      PopulateLambDerivedFrame(prog, frame);
+
+      std::vector<int64_t> got(kRows, -1), ref(kRows, -1);
+      std::vector<uint64_t> gn(kRows / 64, 0), rn(kRows / 64, 0);
+      const LambScalar::Output og{&in_col, frame.data(), got.data(), gn.data()};
+      const LambScalar::Output orf{&in_col, frame.data(), ref.data(),
+                                   rn.data()};
+      ASSERT_EQ(kernel->RunStage(std::span(&og, 1), nullptr, kRows, nullptr,
+                                 nullptr, nullptr, &arena),
+                kRows);
+      ASSERT_EQ(RunStageTierC0(pp, nullptr, std::span(&orf, 1), nullptr, 0,
+                               kRows, nullptr, nullptr, nullptr, &arena),
+                kRows);
+      EXPECT_EQ(got, ref) << pat;
+      EXPECT_EQ(gn, rn) << pat;
+    }
+  }
+}
+
 }  // namespace tinylamb
