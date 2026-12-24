@@ -1443,6 +1443,23 @@ TEST(PipelineP3bTest, MinMaxIndexSourceSkipsNullsAndReturnsNullForEmptyScan) {
     EXPECT_EQ(output, (std::vector<Row>{Row({empty ? Value() : Value(7)})}));
     EXPECT_NE(explain.str().find("MinMaxIndex limit=1"), std::string::npos);
   }
+
+  auto oob_source = std::make_shared<MinMaxIndexSource>(
+      std::make_shared<RowVectorSource>(rows),
+      std::vector<std::shared_ptr<PipelineOperator>>{filter}, output_schema,
+      /*value_slot=*/99);
+  PipelineGraph oob_graph;
+  oob_graph.output_schema = output_schema;
+  oob_graph.stages.push_back(PipelineStage{.id = 0,
+                                           .name = "Root",
+                                           .source = oob_source,
+                                           .operators = {},
+                                           .sink = nullptr,
+                                           .output_binding = {}});
+  PipelineExecutor oob_exec(nullptr, std::move(oob_graph));
+
+  EXPECT_TRUE(DrainExecutor(&oob_exec).empty());
+  EXPECT_EQ(oob_exec.GetStatus(), Status::kCorrupt);
 }
 
 TEST(PipelineP3bTest, SpilledWindowAvgKeepsSignedNumeratorThroughCancellation) {

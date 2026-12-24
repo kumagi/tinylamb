@@ -2178,14 +2178,15 @@ StatusOr<bool> MinMaxIndexSource::NextTile(PipelineContext* ctx,
     if (!got || batch.Empty()) {
       break;
     }
-    if (value_slot_ < batch.ColumnCount()) {
-      for (uint32_t i = 0; i < batch.Size(); ++i) {
-        if (!batch.IsNull(value_slot_, i)) {
-          Value found = batch.ValueAt(value_slot_, i);
-          batch.Reset();
-          pull_arena.ReleaseAll();
-          return emit_single(std::move(found));
-        }
+    if (value_slot_ >= batch.ColumnCount()) {
+      return Corrupt("MinMaxIndex value_slot out of range");
+    }
+    for (uint32_t i = 0; i < batch.Size(); ++i) {
+      if (!batch.IsNull(value_slot_, i)) {
+        Value found = batch.ValueAt(value_slot_, i);
+        batch.Reset();
+        pull_arena.ReleaseAll();
+        return emit_single(std::move(found));
       }
     }
   }
