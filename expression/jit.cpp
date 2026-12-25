@@ -17341,12 +17341,10 @@ void CodegenBuilder::EmitStage(
                   res = u.b.CreateSub(l.v, r.v, "", /*HasNUW=*/false, has_nsw);
                 } else if (sf->pow2_shift != ScalarInstFacts::kNoPow2Shift &&
                            inst.type == ValueType::kInt64) {
-                  const int64_t p2 = int64_t{1} << sf->pow2_shift;
-                  const auto& ri = program.code[inst.rhs];
-                  Val* var =
-                      (ri.kind == kImm && program.imm_words[ri.lhs] == p2)
-                          ? l.v
-                          : r.v;
+                  // Shift the operand that is NOT the power-of-two factor
+                  // stage_opt proved (a kImm or a singleton-range operand
+                  // such as a guarded kFrameSlot literal).
+                  Val* var = sf->pow2_from_lhs ? r.v : l.v;
                   res = u.b.CreateShl(var, vi64(sf->pow2_shift), "",
                                       /*HasNUW=*/false, has_nsw);
                 } else if (is_narrow_i32(inst.lhs) && is_narrow_i32(inst.rhs) &&

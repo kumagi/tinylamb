@@ -82,7 +82,9 @@ after clearing null-supplying columns via `Column::Projected`.
   `JitEncodedCodecStage::Acquire(Kernel)` returns a handle only when that
   kernel is compiled (other methods serve Tier C0), so callers' `lamb_*` /
   `ht_probe_llvm_rows` counters stay exact. `FilterDictCodesU8` runs the
-  shared `kDictFilterU8` kernel.
+  shared `kDictFilterU8` kernel. Unchecked pow2 `*` lowering shifts the
+  operand opposite `ScalarInstFacts::pow2_from_lhs` (the factor may be a
+  guarded singleton such as a C14 `kFrameSlot`, not only a `kImm`).
   `CompileFusedSumDouble` is **deleted** (replaced by unified
   `CompileReduceStage` / `RunReduceStage` in Phase 2-J Slice A) and standalone
   `JitGroupAggKernel` / `EmitGroupAgg` is **deleted** (absorbed into unified

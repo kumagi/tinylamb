@@ -10843,6 +10843,58 @@ TEST(JitTest, C2M1TierAL10Word64SkipAndDivMagicReplay) {
   }
 }
 
+// Regression (Gate W6 P0): a guarded singleton-range operand (C14 frame
+// literal / ZoneMap [2, 2]) on either side of `*` must lower to `other << 1`,
+// never shift the power-of-two factor itself.
+TEST(JitTest, GuardedPow2MultiplyShiftsTheNonConstantOperand) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  using enum LambScalar::Kind;
+  using enum BinaryOperation;
+  using Tier = jit_detail::JitCompileTier;
+  using ScopedTier = jit_detail::ScopedJitCompileTierForTest;
+  ZoneMap var_zm;
+  var_zm.AddIntRange(0, 1000, 64);
+  ZoneMap two_zm;
+  two_zm.AddIntRange(2, 2, 64);
+  constexpr size_t kN = 64;
+  std::vector<int64_t> var(kN);
+  std::vector<int64_t> two(kN, 2);
+  for (size_t i = 0; i < kN; ++i) var[i] = static_cast<int64_t>(i * 7 + 3);
+  for (const bool const_on_lhs : {false, true}) {
+    const uint32_t lhs = const_on_lhs ? 1U : 0U;
+    const LambScalar mul(
+        {{kInput, 0, 0, {}, ValueType::kInt64},
+         {kInput, 1, 0, {}, ValueType::kInt64},
+         {kBinary, lhs, 1U - lhs, kMultiply, ValueType::kInt64},
+         {kImm, 0, 0, {}, ValueType::kInt64},
+         {kBinary, 2, 3, kAdd, ValueType::kInt64}},
+        {}, {}, {}, {1});
+    ASSERT_TRUE(mul.Valid());
+    const std::array<Guard<const ZoneMap*>, 2> zms{
+        Guard<const ZoneMap*>{&var_zm}, Guard<const ZoneMap*>{&two_zm}};
+    const StageInputGuards guards{.zone_maps = zms};
+    const auto facts = AnalyzeLambScalar(mul, {}, guards);
+    EXPECT_EQ(facts.facts[2].pow2_shift, 1U);
+    EXPECT_EQ(facts.facts[2].pow2_from_lhs, const_on_lhs);
+    const LambScalar::Input in[] = {{var.data(), nullptr},
+                                    {two.data(), nullptr}};
+    for (const Tier tier : {Tier::kTierA, Tier::kTierB, Tier::kTierD}) {
+      const ScopedTier force(tier);
+      auto k =
+          JitInt64Kernels::CompileStage(mul, nullptr, {}, nullptr, &guards);
+      ASSERT_TRUE(WarmStage(k));
+      std::vector<int64_t> out(kN, -1);
+      std::vector<uint64_t> nf(1, ~uint64_t{0});
+      ASSERT_EQ(k->RunStage(in, nullptr, nullptr, kN, out.data(), nf.data()),
+                kN);
+      for (size_t i = 0; i < kN; ++i) {
+        EXPECT_EQ(out[i], var[i] * 2 + 1)
+            << "const_on_lhs=" << const_on_lhs << " i=" << i;
+      }
+    }
+  }
+}
+
 TEST(JitTest, C2StageOptGuardsAndTierParity) {
   if (!JitInt64Kernels::Available()) GTEST_SKIP();
   using enum LambScalar::Kind;

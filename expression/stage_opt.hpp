@@ -240,6 +240,11 @@ struct ScalarInstFacts {
   // E4: positive power-of-two shift (1..62) for INT64 `*`, `/`, `%`, or
   // `kNoPow2Shift`. (General `kDivMagicI64` belongs to jit codegen.)
   uint8_t pow2_shift{kNoPow2Shift};
+  // E4: for INT64 `*`, true when the power-of-two factor is the LHS operand
+  // (codegen then shifts the RHS); `/` and `%` always take it from the RHS.
+  // The factor may be a `kImm` or any operand whose guarded/proven range is a
+  // singleton (e.g. a C14-guarded `kFrameSlot` literal).
+  bool pow2_from_lhs{false};
   // E1: every live consumer observes only `!null && bits != 0`.
   bool true_only{false};
   // E3: this operator catches/converts a catchable SQL error (never fatal).

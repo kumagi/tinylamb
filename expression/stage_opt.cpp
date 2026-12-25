@@ -1249,8 +1249,11 @@ StageOptResult AnalyzeImpl(const LambScalar& program,
               if (auto rv = singleton_int(inst.rhs, rf))
                 f.pow2_shift = PositivePow2Shift(*rv);
               if (f.pow2_shift == ScalarInstFacts::kNoPow2Shift) {
-                if (auto lv = singleton_int(inst.lhs, lf))
+                if (auto lv = singleton_int(inst.lhs, lf)) {
                   f.pow2_shift = PositivePow2Shift(*lv);
+                  f.pow2_from_lhs =
+                      f.pow2_shift != ScalarInstFacts::kNoPow2Shift;
+                }
               }
             } else if (inst.op == BinaryOperation::kModulo) {
               if (auto rv = singleton_int(inst.rhs, rf)) {
