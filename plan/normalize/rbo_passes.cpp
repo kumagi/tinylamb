@@ -5525,6 +5525,204 @@ bool HasDisjointBranchTags(const Memo& m, const std::vector<NodePtr>& kids,
   return true;
 }
 
+// The row condition without which an aggregate target consumes nothing from
+// a row: `AGG(...) FILTER (WHERE p)` -> `p`; a NULL-ignoring basic aggregate
+// over `CASE WHEN p1 THEN x1 [WHEN p2 THEN x2 ...] [ELSE NULL] END` (also the
+// normalized form of FILTER) -> `p1 OR p2 ...`. Every condition must be a pure
+// non-throwing planner expression so evaluating it once below the aggregate
+// neither adds nor hides errors. nullopt when the target may consume any row.
+OptExpr AggregateRowCondition(const Memo& m, const Expr& e) {
+  if (!e || e->Type() != TT::kAggregateExp) {
+    return std::nullopt;
+  }
+  const auto& a = e->AsAggregateExpression();
+  if (a.NeedsGroupContext() || a.HasInnerGroupBy() ||
+      a.GetPartialMode() != PartialAggMode::kNone) {
+    return std::nullopt;
+  }
+  if (a.HasWhereFilter()) {
+    const Expr& p = a.WhereFilter();
+    return (!ContainsParameterSlot(p) && rd::SafePlannerExpression(m, p))
+               ? OptExpr(p)
+               : std::nullopt;
+  }
+  if (!rd::OneOf(a.GetType(), AT::kCount, AT::kSum, AT::kAvg, AT::kMin,
+                 AT::kMax) ||
+      a.GetNullHandling() != NullHandling::kDefault || a.SecondaryArg() ||
+      !a.TrailingArgs().empty() || !a.Child() ||
+      a.Child()->Type() != TT::kCaseExp) {
+    return std::nullopt;
+  }
+  const auto& cs = static_cast<const CaseExpression&>(*a.Child());
+  if (cs.when_clauses_.empty() ||
+      (cs.else_clause_ &&
+       !(rd::IsConst(cs.else_clause_) && rd::ValOf(cs.else_clause_).IsNull() &&
+         !ContainsParameterSlot(cs.else_clause_)))) {
+    return std::nullopt;
+  }
+  std::vector<Expr> conds;
+  conds.reserve(cs.when_clauses_.size());
+  for (const auto& [cond, result] : cs.when_clauses_) {
+    if (!cond || !result || ContainsParameterSlot(cond) ||
+        !rd::SafePlannerExpression(m, cond)) {
+      return std::nullopt;
+    }
+    conds.push_back(cond);
+  }
+  return CombineDisjuncts(conds);
+}
+
+// Value an aggregate returns over an empty group (aggregate_accumulator.cpp),
+// restricted to the aggregates AggregateRowCondition accepts with a known
+// result; nullopt otherwise.
+std::optional<Value> EmptyGroupValueForRowCondition(const Expr& e) {
+  if (!e || e->Type() != TT::kAggregateExp) {
+    return std::nullopt;
+  }
+  switch (e->AsAggregateExpression().GetType()) {
+    case AT::kCount:
+    case AT::kCountIf:
+      return Value(int64_t{0});
+    case AT::kSum:
+    case AT::kAvg:
+    case AT::kMin:
+    case AT::kMax:
+      return Value();
+    default:
+      return std::nullopt;
+  }
+}
+
+// True when `having` (a selection directly above `agg`) can never be TRUE for
+// a group whose aggregates all hold their empty-group values: some conjunct,
+// with every aggregate output replaced by that value, folds to FALSE (which
+// dominates errors in AND), or the whole predicate is non-throwing and some
+// conjunct folds to FALSE/NULL. Conjuncts referencing grouping keys never
+// fold, so they cannot prove anything.
+bool HavingRejectsEmptyGroups(const Memo& m, const LE& agg,
+                              const Expr& having) {
+  std::unordered_map<Str, Value> empty_vals;
+  StrSet ambiguous;
+  for (const NE& t : agg.target_list) {
+    if (t.name.empty() || !t.expression ||
+        t.expression->Type() != TT::kAggregateExp) {
+      continue;
+    }
+    const auto v = EmptyGroupValueForRowCondition(t.expression);
+    const Str key = AsciiToLower(t.name);
+    if (!v || !empty_vals.emplace(key, *v).second) {
+      ambiguous.insert(key);
+    }
+  }
+  if (empty_vals.empty()) {
+    return false;
+  }
+  const bool all_safe =
+      !ContainsParameterSlot(having) && rd::SafePlannerExpression(m, having);
+  for (const Expr& c : SplitConjuncts(having)) {
+    if (!c || ContainsParameterSlot(c)) {
+      continue;
+    }
+    const auto sub = RewriteColumnsWithMap(c, [&](const Col& col) -> OptExpr {
+      const Str key = AsciiToLower(col.name);
+      const auto it = empty_vals.find(key);
+      if (!col.schema.empty() || it == empty_vals.end() ||
+          ambiguous.contains(key)) {
+        return std::nullopt;
+      }
+      return ConstantValueExp(it->second);
+    });
+    if (!sub || !(*sub)->TouchedColumns().empty()) {
+      continue;
+    }
+    const StatusOr<Value> v = (*sub)->TryEvaluate(Row{}, Schema{});
+    if (!v.HasValue()) {
+      continue;
+    }
+    if (!v.Value().IsNull() && !v.Value().Truthy()) {
+      return true;
+    }
+    if (all_safe && v.Value().IsNull()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// aggregate_filter_disjunction_pushdown: when every aggregate of `agg` only
+// consumes rows satisfying its row condition p_i, rows failing every p_i
+// contribute nothing, so `OR_i p_i` may filter the input -- for a global
+// aggregate (exactly one output row either way), or for a grouped one only
+// when `having` rejects groups left at empty-group values (otherwise a group
+// whose rows all fail must still be emitted, e.g. with COUNT 0). Grouping
+// keys must not throw (dropped rows would hide their errors). Idempotent:
+// skipped once the child already guarantees the disjunction.
+size_t PushAggregateRowConditionDisjunction(const Memo& m, LogicalNode& agg,
+                                            const Expr* having) {
+  if (agg.expr.operation != LO::kAggregation || agg.kids.size() != 1 ||
+      !agg.kids[0] || agg.sample_barrier || agg.kids[0]->sample_barrier ||
+      agg.kids[0]->expr.operation == LO::kEmpty ||
+      agg.expr.target_list.empty()) {
+    return 0;
+  }
+  const auto& gkeys = agg.expr.grouping_sets.empty() ? agg.expr.partition_by
+                                                     : agg.expr.grouping_sets;
+  if (!gkeys.empty()) {
+    if (having == nullptr || !*having ||
+        !rg::all_of(gkeys,
+                    [&](const Expr& k) {
+                      return k && !ContainsParameterSlot(k) &&
+                             rd::SafePlannerExpression(m, k);
+                    }) ||
+        !HavingRejectsEmptyGroups(m, agg.expr, *having)) {
+      return 0;
+    }
+  }
+  std::vector<Expr> conds;
+  StrSet seen;
+  for (const NE& t : agg.expr.target_list) {
+    if (!t.expression) {
+      return 0;
+    }
+    if (t.expression->Type() != TT::kAggregateExp) {
+      if (!rg::any_of(gkeys, [&](const Expr& k) {
+            return MatchesGroupKey(k, t.expression);
+          })) {
+        return 0;
+      }
+      continue;
+    }
+    const OptExpr p = AggregateRowCondition(m, t.expression);
+    if (!p) {
+      return 0;
+    }
+    for (const Expr& d : SplitDisjuncts(*p)) {
+      if (EvalConstPred(d) == ConstTruth::kTrue) {
+        return 0;
+      }
+      if (seen.insert(rd::ExpressionIdentity(d)).second) {
+        conds.push_back(d);
+      }
+    }
+  }
+  if (conds.empty()) {
+    return 0;
+  }
+  std::vector<Expr> pulled;
+  CollectPulledUpPredicates(m, *agg.kids[0], &pulled);
+  for (const Expr& g : pulled) {
+    if (rg::all_of(SplitDisjuncts(g), [&](const Expr& d) {
+          return d && seen.contains(rd::ExpressionIdentity(d));
+        })) {
+      return 0;
+    }
+  }
+  agg.kids[0] = MakeSelNode(std::move(agg.kids[0]), CombineDisjuncts(conds),
+                            "agg_row_condition", agg.branch_local);
+  agg.is_base_group = false;
+  return 1;
+}
+
 size_t SimplifyAggregatesRec(const Memo& m,
                              PropCache& props,  // NOLINT(misc-no-recursion)
                              NodePtr& node, bool is_root,
@@ -5536,6 +5734,28 @@ size_t SimplifyAggregatesRec(const Memo& m,
   for (auto& kid : node->kids) {
     rw += SimplifyAggregatesRec(m, props, kid, /*is_root=*/false,
                                 converted_to_proj);
+  }
+
+  // aggregate_filter_disjunction_pushdown (global aggregate, or a grouped
+  // aggregate directly under a HAVING selection that rejects empty groups).
+  if (node->expr.operation == LO::kAggregation) {
+    if (const size_t n =
+            PushAggregateRowConditionDisjunction(m, *node,
+                                                 /*having=*/nullptr);
+        n > 0) {
+      rw += n;
+      props.Invalidate();
+    }
+  } else if (node->expr.operation == LO::kSelection && node->kids.size() == 1 &&
+             node->kids[0] && rd::HasPred(node->expr) &&
+             !node->sample_barrier &&
+             node->kids[0]->expr.operation == LO::kAggregation) {
+    if (const size_t n = PushAggregateRowConditionDisjunction(
+            m, *node->kids[0], &*node->expr.predicate);
+        n > 0) {
+      rw += n;
+      props.Invalidate();
+    }
   }
 
   if (node->expr.operation == LO::kAggregation && node->kids.size() == 1 &&
