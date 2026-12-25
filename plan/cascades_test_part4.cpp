@@ -10473,4 +10473,104 @@ TEST(CascadesTest, CandidateChildPropsExploresIndexJoinProbeOrder) {
   }
 }
 
+TEST(CascadesTest, TopDownDemandDrivenSearchSkipsExploringPrunedSubtrees) {
+  const Schema sc("t", {Column("a", ValueType::kInt64)});
+
+  auto run_case = [&](double left_cost, size_t* right_rule_fires,
+                      double* best_cost, size_t* pruned_out) {
+    Memo memo;
+    const GroupId root = memo.Build({"l", "r"});
+    const GroupId gl = memo.EnsureGroup({"l"});
+    const GroupId gr = memo.EnsureGroup({"r"});
+    ASSERT_TRUE(memo.AddExpression(
+        root, LogicalExpression{.operation = LogicalOperator::kValues,
+                                .output_schema = sc}));
+
+    RuleSet rules;
+    size_t fires = 0;
+    rules.Add(Rule(
+        "probe_right_rewrite", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](const Bindings&, Memo& m, GroupId g, const LogicalExpression&) {
+          if (g == gr) {
+            ++fires;
+            m.AddExpression(
+                g, LogicalExpression{.operation = LogicalOperator::kValues,
+                                     .output_schema = sc});
+          }
+        }));
+
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "impl_values", Pattern::Op(LogicalOperator::kValues, {}),
+        [&](GroupId g, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          const double cost = (g == root) ? 10.0 : 2.0;
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = cost,
+              .estimated_rows = 1.0,
+              .rule_name = "values",
+              .cost_breakdown = {.cpu = cost},
+          }};
+        },
+        LogicalOperator::kValues));
+    impl.Add(ImplementationRule(
+        "impl_scan", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId g, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          const double cost = (g == gl) ? left_cost : 50.0;
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = cost,
+              .estimated_rows = 1.0,
+              .rule_name = "scan",
+              .cost_breakdown = {.seq_io = cost},
+          }};
+        },
+        LogicalOperator::kScan));
+    impl.Add(ImplementationRule(
+        "impl_join",
+        Pattern::Op(LogicalOperator::kJoin, {Pattern::Any(), Pattern::Any()}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{}),
+              .local_cost = 1.0,
+              .estimated_rows = 1.0,
+              .rule_name = "join",
+              .cost_breakdown = {.cpu = 1.0},
+          }};
+        },
+        LogicalOperator::kJoin));
+
+    SearchEngine search(std::move(memo), rules);
+    const auto best =
+        search.Optimize(root, PhysicalProperties{}, impl, RuleContext::Empty());
+    ASSERT_TRUE(best.has_value());
+    *right_rule_fires = fires;
+    *best_cost = best->cost;
+    *pruned_out = search.PrunedBranchesForTest();
+  };
+
+  size_t pruned_fires = 99;
+  double pruned_best = 0.0;
+  size_t pruned_count = 0;
+  run_case(500.0, &pruned_fires, &pruned_best, &pruned_count);
+
+  size_t unpruned_fires = 0;
+  double unpruned_best = 0.0;
+  size_t unpruned_count = 0;
+  run_case(1.0, &unpruned_fires, &unpruned_best, &unpruned_count);
+
+  EXPECT_EQ(pruned_fires, 0U);
+  EXPECT_DOUBLE_EQ(pruned_best, 10.0);
+  EXPECT_GT(pruned_count, 0U);
+
+  EXPECT_EQ(unpruned_fires, 1U);
+  EXPECT_DOUBLE_EQ(unpruned_best, 4.0);
+}
+
 }  // namespace tinylamb::cascades

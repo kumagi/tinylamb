@@ -5415,6 +5415,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
     std::vector<TaskItem> tasks{};
     size_t task_idx{0};
     size_t child_idx{0};
+    LE active_expr{};
     std::vector<BestPlan> kids{};
     double ccost{0.0};
     double ccost_non_overridden{0.0};
@@ -5600,16 +5601,24 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                                     .group = memo_.FindGroup(g)});
   };
 
+  std::vector<uint8_t> group_has_best;
+
   auto drain_memo_events = [&]() {
     for (GroupId inv : memo_.DrainInvalidatedGroups()) {
       InvalidateGroupCaches(inv);
+      if (inv < group_has_best.size()) {
+        group_has_best[inv] = 0;
+      }
       const GroupId cinv = memo_.FindGroup(inv);
       if (cinv != inv) {
         next_expression_.erase(inv);
         dirty_children_.erase(inv);
       } else {
         next_expression_[cinv] = 0;
-        push_explore_group(cinv);
+        if (!optimizing_mode ||
+            (cinv < group_explored_.size() && group_explored_[cinv] != 0)) {
+          push_explore_group(cinv);
+        }
       }
     }
     for (GroupId t : memo_.DrainTouchedGroups()) {
@@ -5622,7 +5631,105 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           push_explore_group(cp);
         }
       }
-      push_explore_group(ct);
+      // In optimizing mode (true top-down demand-driven search), newly created
+      // derived groups stay unexplored until kOptimizeGroup actually demands
+      // them (and they survive branch-and-bound pruning). Already-explored
+      // groups that receive new expressions are re-queued so rules fire on the
+      // new expressions, and any stale cached best_ for an inactive group is
+      // cleared only if it actually had cached entries.
+      if (!optimizing_mode) {
+        push_explore_group(ct);
+      } else if (ct < group_explored_.size() && group_explored_[ct] != 0) {
+        const auto nit = next_expression_.find(ct);
+        const size_t next_e = nit != next_expression_.end() ? nit->second : 0;
+        if (next_e < memo_.Get(ct).expressions.size()) {
+          if (ct < group_has_best.size() && group_has_best[ct] != 0) {
+            const bool active_on_stack = rg::any_of(
+                frames, [&](const OptFrame& fr) { return fr.g == ct; });
+            if (!active_on_stack) {
+              for (auto bit = best_.begin(); bit != best_.end();) {
+                if (bit->first.group == ct) {
+                  bit = best_.erase(bit);
+                } else {
+                  ++bit;
+                }
+              }
+              group_has_best[ct] = 0;
+              if (ct < group_min_lb_.size()) {
+                group_min_lb_[ct] = 0.0;
+              }
+              if (ct < group_min_startup_lb_.size()) {
+                group_min_startup_lb_[ct] = 0.0;
+              }
+            }
+          }
+          push_explore_group(ct);
+        }
+      }
+    }
+  };
+
+  // True top-down demand-driven pre-exploration predicate for optimizing_mode:
+  // only pre-explore a direct child group `c` of `parent_expr` when a
+  // multi-level transformation rule rooted at `parent_expr` inspects rewritten
+  // expressions inside `c`. Plain inner/left/right join children of a join are
+  // NOT pre-explored so `join_enumeration` fires top-down ONCE on the root of
+  // each join component, and derived/pruned subtrees stay unexplored unless
+  // demanded by `kOptimizeGroup` under the active upper bound `ub`.
+  auto group_has_join_pre_explore_trigger = [&](auto&& self, GroupId gid,
+                                                int depth) -> bool {
+    gid = memo_.FindGroup(gid);
+    if (gid == kInvalidGroup || gid >= memo_.GroupCount() || depth > 6) {
+      return false;
+    }
+    const Group& grp = memo_.Get(gid);
+    for (const LE& ce : grp.expressions) {
+      if ((ce.operation == LO::kCteConsumer && ce.children.empty() &&
+           ce.cte_id != plan_ir::kInvalidCteId) ||
+          ce.operation == LO::kSemiJoin ||
+          (ce.operation == LO::kOuterJoin && ce.join_type == 2) ||
+          ce.operation == LO::kIntersect || ce.operation == LO::kExcept) {
+        return true;
+      }
+      if (OneOf(ce.operation, LO::kJoin, LO::kOuterJoin, LO::kCrossJoin,
+                LO::kAntiJoin, LO::kProjection)) {
+        for (GroupId sub : ce.children) {
+          if (sub != kInvalidGroup && memo_.FindGroup(sub) != gid &&
+              self(self, sub, depth + 1)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+  auto child_needs_pre_explore = [&](const LE& parent_expr, GroupId c) -> bool {
+    if (!optimizing_mode) {
+      return true;
+    }
+    const Group& cg = memo_.Get(c);
+    switch (parent_expr.operation) {
+      case LO::kAggregation:
+      case LO::kDistinct:
+        return rg::any_of(cg.expressions, [](const LE& ce) {
+          return !OneOf(ce.operation, LO::kValues, LO::kDummyScan, LO::kEmpty,
+                        LO::kSort, LO::kLimit, LO::kTopN, LO::kWindow);
+        });
+      case LO::kProjection:
+        return rg::any_of(cg.expressions, [](const LE& ce) {
+          return OneOf(ce.operation, LO::kJoin, LO::kOuterJoin, LO::kSemiJoin,
+                       LO::kAntiJoin, LO::kCrossJoin, LO::kCteConsumer,
+                       LO::kProjection);
+        });
+      case LO::kJoin:
+      case LO::kOuterJoin:
+      case LO::kSemiJoin:
+      case LO::kAntiJoin:
+      case LO::kCrossJoin:
+        return group_has_join_pre_explore_trigger(
+            group_has_join_pre_explore_trigger, c, 0);
+      default:
+        return false;
     }
   };
 
@@ -5785,7 +5892,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
         }
         std::vector<GroupId> child_groups;
         for (size_t ei = prior; ei < expr_cnt; ++ei) {
-          for (GroupId raw_c : memo_.Get(g).expressions[ei].children) {
+          const LE& pe = memo_.Get(g).expressions[ei];
+          for (GroupId raw_c : pe.children) {
             if (raw_c == kInvalidGroup) {
               continue;
             }
@@ -5793,7 +5901,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             if (c == g || c >= memo_.GroupCount()) {
               continue;
             }
-            if (!is_group_explored(c) && !Has(child_groups, c)) {
+            if (!is_group_explored(c) && child_needs_pre_explore(pe, c) &&
+                !Has(child_groups, c)) {
               child_groups.push_back(c);
             }
           }
@@ -5862,12 +5971,14 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             if (memo_.JoinEnumerationClaimed(g) || gg.branch_local ||
                 gg.sample_barrier || gg.filter != nullptr ||
                 gg.tag.starts_with("cdc_sub:") ||
+                gg.tag.starts_with("join-project-join:") ||
                 (gg.relations.size() < 3 &&
                  !OneOf(e.operation, LO::kSemiJoin, LO::kAntiJoin))) {
               break;
             }
           } else if (is_join) {
-            if (memo_.JoinEnumerationClaimed(g) &&
+            if ((memo_.JoinEnumerationClaimed(g) ||
+                 gg.tag.starts_with("join-project-join:")) &&
                 rname == "join_commutativity") {
               break;
             }
@@ -6458,6 +6569,10 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           if (f.best || !f.any_pruned) {
             best_[f.key] = MemoizedBest{
                 .exact = true, .failed_lower_bound = 0.0, .best = f.best};
+            if (f.g >= group_has_best.size()) {
+              group_has_best.resize(static_cast<size_t>(f.g) + 1, 0);
+            }
+            group_has_best[f.g] = 1;
             if (f.best && f.best->plan) {
               plan_breakdowns[f.best->plan.get()] = f.best->cost_breakdown;
             }
@@ -6471,6 +6586,10 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               best_[f.key] = MemoizedBest{.exact = true,
                                           .failed_lower_bound = 0.0,
                                           .best = std::move(f.over_ub_best)};
+              if (f.g >= group_has_best.size()) {
+                group_has_best.resize(static_cast<size_t>(f.g) + 1, 0);
+              }
+              group_has_best[f.g] = 1;
               if (ov_ptr != nullptr) {
                 plan_breakdowns[ov_ptr] = ov_bd;
               }
@@ -6483,6 +6602,10 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                   best_.emplace(f.key, MemoizedBest{.exact = false,
                                                     .failed_lower_bound = lb,
                                                     .best = std::nullopt});
+              if (f.g >= group_has_best.size()) {
+                group_has_best.resize(static_cast<size_t>(f.g) + 1, 0);
+              }
+              group_has_best[f.g] = 1;
               if (!ins && !it->second.exact &&
                   lb > it->second.failed_lower_bound) {
                 it->second.failed_lower_bound = lb;
@@ -6541,8 +6664,27 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           break;
         }
         f.child_idx = 0;
+        f.g = memo_.FindGroup(f.g);
+        const TaskItem& next_item = f.tasks[f.task_idx];
+        const Group& next_mg = memo_.Get(f.g);
+        if (next_item.expr_idx >= next_mg.expressions.size()) {
+          ++f.task_idx;
+          f.stage = Stage::kNextTask;
+          task_stack.push_back(
+              SearchTask{.kind = TaskKind::kOptimizeExpr, .idx = cur_idx});
+          break;
+        }
+        f.active_expr = next_mg.expressions[next_item.expr_idx];
+        const size_t nkids = f.active_expr.children.size();
+        if (nkids != next_item.child_props.size()) {
+          ++f.task_idx;
+          f.stage = Stage::kNextTask;
+          task_stack.push_back(
+              SearchTask{.kind = TaskKind::kOptimizeExpr, .idx = cur_idx});
+          break;
+        }
         f.kids.clear();
-        f.kids.reserve(f.tasks[f.task_idx].child_props.size());
+        f.kids.reserve(nkids);
         f.ccost = 0.0;
         f.ccost_non_overridden = 0.0;
         f.cstartup_non_overridden = 0.0;
@@ -6555,9 +6697,10 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
       case TaskKind::kOptimizeInputs: {
         const size_t cur_idx = task.idx;
         OptFrame& f = frames[cur_idx];
+        f.g = memo_.FindGroup(f.g);
         const Group& mg = memo_.Get(f.g);
         const TaskItem& item = f.tasks[f.task_idx];
-        const LE& e = mg.expressions[item.expr_idx];
+        const LE& e = f.active_expr;
         const bool is_empty = e.operation == LO::kEmpty;
         const auto is_single_indexed_group = [&](GroupId gid) -> bool {
           if (gid >= memo_.GroupCount()) {
@@ -6723,8 +6866,9 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             double rem_after = 0.0;
             for (size_t t = f.child_idx + 1; t < e.children.size(); ++t) {
               if (!child_may_override(t)) {
-                rem_after += lookup_child_lb(e.children[t], item.child_props[t],
-                                             can_use_uncond_lb);
+                rem_after +=
+                    lookup_child_lb(memo_.FindGroup(e.children[t]),
+                                    item.child_props[t], can_use_uncond_lb);
               }
             }
             const double tlb =
@@ -6809,7 +6953,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
           f.kids.push_back(BestPlan{.plan = nullptr,
                                     .cost = 0.0,
                                     .estimated_rows = 0.0,
-                                    .group = e.children[0]});
+                                    .group = memo_.FindGroup(e.children[0])});
           f.child_idx = 1;
         }
         if (is_empty && f.child_idx == 0 && f.kids.empty() &&
@@ -6819,15 +6963,15 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
             empty_sc = e.output_schema;
           } else {
             std::unordered_set<GroupId> visited;
-            empty_sc = TryResolveEmptyGroupSchema(memo_, e.children[0], ctx, 0,
-                                                  &visited);
+            empty_sc = TryResolveEmptyGroupSchema(
+                memo_, memo_.FindGroup(e.children[0]), ctx, 0, &visited);
           }
           if (empty_sc.has_value()) {
             f.kids.push_back(BestPlan{
                 .plan = std::make_shared<EmptyPlan>(std::move(*empty_sc)),
                 .cost = 0.0,
                 .estimated_rows = 0.0,
-                .group = e.children[0]});
+                .group = memo_.FindGroup(e.children[0])});
             f.child_idx = e.children.size();
           }
         }
@@ -6840,8 +6984,9 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               double rem_lb_after_j = 0.0;
               for (size_t t = f.child_idx; t < e.children.size(); ++t) {
                 if (!child_may_override(t)) {
-                  const double tlb = lookup_child_lb(
-                      e.children[t], item.child_props[t], can_use_uncond_lb);
+                  const double tlb =
+                      lookup_child_lb(memo_.FindGroup(e.children[t]),
+                                      item.child_props[t], can_use_uncond_lb);
                   rem_lb_from_j += tlb;
                   if (t > f.child_idx) {
                     rem_lb_after_j += tlb;
@@ -6872,8 +7017,8 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               double rem_startup = 0.0;
               for (size_t t = f.child_idx; t < e.children.size(); ++t) {
                 if (!child_may_override(t)) {
-                  rem_startup += lookup_child_startup_lb(e.children[t],
-                                                         item.child_props[t]);
+                  rem_startup += lookup_child_startup_lb(
+                      memo_.FindGroup(e.children[t]), item.child_props[t]);
                 }
               }
               const double slb = f.cstartup_non_overridden + rem_startup;
@@ -6891,7 +7036,7 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
               }
             }
           }
-          const GroupId ch_gid = e.children[f.child_idx];
+          const GroupId ch_gid = memo_.FindGroup(e.children[f.child_idx]);
           PP ch_props = item.child_props[f.child_idx];
           push_child_opt(cur_idx, TaskKind::kOptimizeInputs, ch_gid,
                          std::move(ch_props), cb);
