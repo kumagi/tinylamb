@@ -302,8 +302,17 @@ TEST_F(ExecutorTest, RelationalExplainResultOnlyAndDerivedAlias) {
   const std::string aliased = RelationalExplain(
       *rs_, "SELECT * FROM (SELECT * FROM SampleTable) AS d;");
 
-  EXPECT_NE(aliased.find("Rename: d"), std::string::npos) << aliased;
+  // The 1-ref derived table `d` is flattened (no pass-through Rename or
+  // SubqueryScan); derived-alias column references still resolve and the
+  // result keeps the derived table's visible column names.
   EXPECT_EQ(aliased.find("SubqueryScan"), std::string::npos) << aliased;
+  EXPECT_NE(aliased.find("AS key"), std::string::npos) << aliased;
+  EXPECT_NE(aliased.find("AS score"), std::string::npos) << aliased;
+  EXPECT_EQ(RelationalRun(*rs_,
+                          "SELECT d.key, d.score FROM (SELECT * FROM "
+                          "SampleTable) AS d WHERE d.key >= 0;")
+                .size(),
+            4U);
   EXPECT_EQ(
       RelationalRun(*rs_, "SELECT * FROM (SELECT * FROM SampleTable) AS d;")
           .size(),
