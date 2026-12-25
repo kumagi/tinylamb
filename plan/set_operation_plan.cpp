@@ -245,11 +245,131 @@ Schema SetOperationPlan::GenerateSchema() const {
       }
     }
     Column out_col(first_col.Name(), type);
-    if (type == ValueType::kInt64 && any_unsigned && !any_signed_int) {
-      out_col.SetUnsigned(true);
+    // Preserve declared type metadata when every non-NULL arm carries the
+    // resolved physical type (untyped NULL arms adopt the non-NULL domain).
+    bool all_same_type = true;
+    size_t typed_count = 0;
+    bool all_bool = true;
+    bool any_bool = false;
+    uint8_t max_int_bits = 8;
+    bool all_has_max_len = true;
+    uint64_t max_len = 0;
+    bool all_vector = true;
+    bool any_vector = false;
+    uint16_t vec_dim = 0;
+    bool same_vec_dim = true;
+    DeclaredNumericKind ref_num_kind = DeclaredNumericKind::kNone;
+    bool same_num_kind = true;
+    bool any_big_numeric = false;
+    uint8_t ref_num_prec = 0;
+    uint8_t ref_num_scale = Column::kUnspecifiedNumericScale;
+    bool same_num_params = true;
+    const Column* ref_nested = nullptr;
+    bool same_nested = true;
+    for (const Plan& ch : children_) {
+      const Schema& schema = ch->GetSchema();
+      if (schema.ColumnCount() != first.ColumnCount()) {
+        continue;
+      }
+      const Column& cc = schema.GetColumn(column);
+      if (cc.Type() == ValueType::kNull) {
+        continue;
+      }
+      if (cc.Type() != type) {
+        all_same_type = false;
+        break;
+      }
+      all_bool = all_bool && cc.IsBool();
+      any_bool = any_bool || cc.IsBool();
+      max_int_bits = std::max(max_int_bits, cc.IntegerBits());
+      if (cc.MaxLength() == 0) {
+        all_has_max_len = false;
+      } else {
+        max_len = std::max(max_len, cc.MaxLength());
+      }
+      all_vector = all_vector && cc.IsVector();
+      any_vector = any_vector || cc.IsVector();
+      if (typed_count == 0) {
+        vec_dim = cc.VectorDimension();
+        ref_num_kind = cc.GetDeclaredNumericKind();
+        ref_num_prec = cc.NumericPrecision();
+        ref_num_scale = cc.NumericScale();
+        ref_nested = &cc;
+        same_nested = cc.HasNestedType();
+      } else {
+        if (cc.VectorDimension() != vec_dim) {
+          same_vec_dim = false;
+        }
+        if (cc.GetDeclaredNumericKind() != ref_num_kind) {
+          same_num_kind = false;
+        }
+        if (cc.NumericPrecision() != ref_num_prec ||
+            cc.NumericScale() != ref_num_scale) {
+          same_num_params = false;
+        }
+        if (same_nested &&
+            (!cc.HasNestedType() || cc.Projected(ColumnName()) !=
+                                        ref_nested->Projected(ColumnName()))) {
+          same_nested = false;
+        }
+      }
+      if (cc.GetDeclaredNumericKind() == DeclaredNumericKind::kBigNumeric) {
+        any_big_numeric = true;
+      }
+      ++typed_count;
     }
-    if (type == ValueType::kVarChar && collation != 0) {
-      out_col.SetCollation(collation);
+    if (type == ValueType::kInt64) {
+      if (all_same_type && typed_count > 0 && all_bool) {
+        out_col.SetBool(true);
+      } else {
+        const bool is_u = any_unsigned && !any_signed_int;
+        if (is_u) {
+          out_col.SetUnsigned(true);
+        }
+        const bool uniform_sign = is_u || !any_unsigned;
+        if (all_same_type && typed_count > 0 && !any_bool && uniform_sign &&
+            max_int_bits != 64) {
+          out_col.SetIntegerBits(max_int_bits);
+        }
+      }
+    } else if (type == ValueType::kDouble) {
+      if (all_same_type && typed_count > 0 && same_num_kind &&
+          ref_num_kind != DeclaredNumericKind::kNone) {
+        out_col.SetDeclaredNumericKind(ref_num_kind);
+        if (same_num_params &&
+            (ref_num_kind == DeclaredNumericKind::kNumeric ||
+             ref_num_kind == DeclaredNumericKind::kBigNumeric)) {
+          out_col.SetNumericParameters(ref_num_prec, ref_num_scale);
+        }
+      }
+    } else if (type == ValueType::kNumeric) {
+      if (all_same_type && typed_count > 0) {
+        out_col.SetDeclaredNumericKind(any_big_numeric
+                                           ? DeclaredNumericKind::kBigNumeric
+                                           : DeclaredNumericKind::kNumeric);
+        if (same_num_kind && same_num_params) {
+          out_col.SetNumericParameters(ref_num_prec, ref_num_scale);
+        }
+      }
+    } else if (type == ValueType::kVarChar) {
+      if (collation != 0) {
+        out_col.SetCollation(collation);
+      }
+      if (all_same_type && typed_count > 0 && all_has_max_len && max_len > 0) {
+        out_col.SetMaxLength(max_len);
+      }
+    } else if (type == ValueType::kBytes) {
+      if (all_same_type && typed_count > 0 && all_vector && same_vec_dim &&
+          vec_dim > 0) {
+        out_col.SetVectorDimension(vec_dim);
+      } else if (all_same_type && typed_count > 0 && !any_vector &&
+                 all_has_max_len && max_len > 0) {
+        out_col.SetMaxLength(max_len);
+      }
+    } else if ((type == ValueType::kArray || type == ValueType::kStruct) &&
+               all_same_type && typed_count > 0 && same_nested &&
+               ref_nested != nullptr) {
+      (void)out_col.SetNestedColumns(ref_nested->NestedColumns());
     }
     columns.push_back(std::move(out_col));
   }

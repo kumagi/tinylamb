@@ -2869,6 +2869,79 @@ TEST(SetOperationPlanExtraTest, CommonSetValueTypePromotesNumericAndStruct) {
   EXPECT_EQ(out.GetColumn(5).Type(), ValueType::kStruct);
 }
 
+TEST(SetOperationPlanExtraTest, PreservesDeclaredColumnTypeMetadata) {
+  auto arm = [](std::vector<Column> cols) -> Plan {
+    return std::make_shared<ValuesPlan>(Schema("t", std::move(cols)),
+                                        std::vector<Row>{});
+  };
+  Column bcol("b", ValueType::kInt64);
+  bcol.SetBool(true);
+  Column i32("i32", ValueType::kInt64);
+  i32.SetIntegerBits(32);
+  Column i16("i16", ValueType::kInt64);
+  i16.SetIntegerBits(16);
+  Column f32("f32", ValueType::kDouble);
+  f32.SetDeclaredNumericKind(DeclaredNumericKind::kFloat32);
+  Column s10("s", ValueType::kVarChar);
+  s10.SetMaxLength(10);
+  Column s20("s", ValueType::kVarChar);
+  s20.SetMaxLength(20);
+  Column num("n", ValueType::kNumeric);
+  num.SetNumericParameters(12, 3);
+  Column by8("by", ValueType::kBytes);
+  by8.SetMaxLength(8);
+  Column vec("v", ValueType::kBytes);
+  vec.SetVectorDimension(4);
+  Column arr("a", ValueType::kArray);
+  ASSERT_SUCCESS(arr.SetNestedColumns({Column("", ValueType::kInt64)}));
+  Column st("st", ValueType::kStruct);
+  ASSERT_SUCCESS(st.SetNestedColumns({Column("k", ValueType::kInt64)}));
+
+  const Plan p1 = arm({bcol, i32, f32, s10, num, by8, vec, arr, st});
+  const Plan p2 = arm({bcol, i16, f32, s20, num, by8, vec, arr, st});
+  const Plan pnull =
+      arm({Column("b", ValueType::kNull), Column("i32", ValueType::kNull),
+           Column("f32", ValueType::kNull), Column("s", ValueType::kNull),
+           Column("n", ValueType::kNull), Column("by", ValueType::kNull),
+           Column("v", ValueType::kNull), Column("a", ValueType::kNull),
+           Column("st", ValueType::kNull)});
+
+  const SetOperationPlan u({pnull, p1, p2}, SetOperationKind::kUnionAll);
+  const Schema& out = u.GetSchema();
+
+  EXPECT_TRUE(out.GetColumn(0).IsBool());
+  EXPECT_EQ(out.GetColumn(1).IntegerBits(), 32U);
+  EXPECT_TRUE(out.GetColumn(2).IsFloat32());
+  EXPECT_EQ(out.GetColumn(3).MaxLength(), 20U);
+  EXPECT_EQ(out.GetColumn(4).NumericPrecision(), 12U);
+  EXPECT_EQ(out.GetColumn(4).NumericScale(), 3U);
+  EXPECT_EQ(out.GetColumn(5).MaxLength(), 8U);
+  EXPECT_TRUE(out.GetColumn(6).IsVector());
+  EXPECT_EQ(out.GetColumn(6).VectorDimension(), 4U);
+  ASSERT_TRUE(out.GetColumn(7).HasNestedType());
+  EXPECT_EQ(out.GetColumn(7).NestedColumns()[0].Type(), ValueType::kInt64);
+  ASSERT_TRUE(out.GetColumn(8).HasNestedType());
+  EXPECT_EQ(out.GetColumn(8).NestedColumns()[0].Name().name, "k");
+
+  // Mixed BOOL + INT32 widens to plain INT64; VARCHAR(10) + VARCHAR(MAX) -> 0;
+  // INT64 + NUMERIC(12, 3) -> unconstrained NUMERIC; differing VECTOR dims ->
+  // 0.
+  Column vec8("v", ValueType::kBytes);
+  vec8.SetVectorDimension(8);
+  const Plan pmix = arm({i32, Column("s", ValueType::kVarChar),
+                         Column("n", ValueType::kInt64), vec8});
+  const Plan pref = arm({bcol, s10, num, vec});
+  const Schema& mix_out =
+      SetOperationPlan({pref, pmix}, SetOperationKind::kUnionAll).GetSchema();
+
+  EXPECT_FALSE(mix_out.GetColumn(0).IsBool());
+  EXPECT_EQ(mix_out.GetColumn(0).IntegerBits(), 64U);
+  EXPECT_EQ(mix_out.GetColumn(1).MaxLength(), 0U);
+  EXPECT_EQ(mix_out.GetColumn(2).Type(), ValueType::kNumeric);
+  EXPECT_EQ(mix_out.GetColumn(2).NumericPrecision(), 0U);
+  EXPECT_FALSE(mix_out.GetColumn(3).IsVector());
+}
+
 TEST(PlanExtraTest, ApplyAndLeftOuterUnnestClearNullSupplyingConstraints) {
   const Column l_pk("lid", ValueType::kInt64,
                     Constraint(Constraint::kPrimaryKey));
