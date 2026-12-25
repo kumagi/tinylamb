@@ -5380,4 +5380,242 @@ TEST(StatsV9CollectionTest, SecondaryIndexClusteringFactorAndLeafPages) {
   }
 }
 
+TEST(StatsV9CollectionTest, RangeConditionalLpNormsHeapTlcsAndSoundness) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  ScopedEnvVar parallel_threads("TINYLAMB_MAX_THREADS", "4");
+  const std::string path = "range_cond_lp_v9_" + RandomString(12);
+  const int64_t base_day = Value::Date("2020-01-01").value.int_value;
+  struct RowData {
+    int64_t k;
+    std::optional<int64_t> day;
+    int64_t amt;
+  };
+  std::vector<RowData> truth;
+  truth.reserve(1640);
+  for (int64_t d = 0; d < 10; ++d) {
+    for (int64_t r = 0; r < 50; ++r) {
+      truth.push_back({7, base_day + d, d * 10 + (r % 5)});
+    }
+  }
+  for (int64_t d = 10; d < 120; ++d) {
+    for (int64_t r = 0; r < 10; ++r) {
+      truth.push_back({10000 + d * 10 + r, base_day + d, d * 10 + r});
+    }
+  }
+  for (int64_t r = 0; r < 40; ++r) {
+    truth.push_back({42, std::nullopt, 5000 + r});
+  }
+
+  auto find_cond_lp = [](const TableStatistics& st, uint16_t key_col,
+                         uint16_t cond_col) -> const ConditionalLpNorms* {
+    if (st.ExtendedStats() == nullptr) {
+      return nullptr;
+    }
+    for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+      if (e.cols.size() == 1 && e.cols[0] == key_col) {
+        if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload);
+            lp != nullptr && lp->cond_col == cond_col) {
+          return lp;
+        }
+      }
+    }
+    return nullptr;
+  };
+
+  auto check_range_soundness = [&](const ConditionalLpNorms& lp,
+                                   bool is_date_col, int64_t qlo, int64_t qhi,
+                                   double* out_l1 = nullptr,
+                                   double* out_linf = nullptr) {
+    const ConditionalLpBucket* res_b = nullptr;
+    const ConditionalLpBucket* null_b = nullptr;
+    std::vector<const ConditionalLpBucket*> rb;
+    for (const ConditionalLpBucket& b : lp.buckets) {
+      if (b.cond_kind == 1) {
+        EXPECT_EQ(b.bucket_flags, 0x03U);
+        EXPECT_EQ(b.exact_flags, 0x03U);
+        rb.push_back(&b);
+      } else if (b.cond_kind == 2) {
+        EXPECT_EQ(b.exact_flags, 0x03U);
+        res_b = &b;
+      } else if (b.cond_kind == 3) {
+        null_b = &b;
+      }
+    }
+    ASSERT_NE(res_b, nullptr);
+    ASSERT_GE(rb.size(), 2U);
+    ASSERT_LE(rb.size(), 16U);
+    for (size_t i = 0; i < rb.size(); ++i) {
+      EXPECT_LE(rb[i]->val_lo.value.int_value, rb[i]->val_hi.value.int_value);
+      if (i > 0) {
+        EXPECT_LT(rb[i - 1]->val_hi.value.int_value,
+                  rb[i]->val_lo.value.int_value);
+      }
+    }
+    if (is_date_col) {
+      ASSERT_NE(null_b, nullptr);
+      EXPECT_NEAR(null_b->l1, 40.0, 1e-9);
+      EXPECT_NEAR(null_b->linf, 40.0, 1e-9);
+    }
+
+    std::unordered_map<int64_t, uint64_t> freq;
+    for (const RowData& rd : truth) {
+      if (is_date_col) {
+        if (!rd.day.has_value() || *rd.day < qlo || *rd.day > qhi) {
+          continue;
+        }
+      } else {
+        if (rd.amt < qlo || rd.amt > qhi) {
+          continue;
+        }
+      }
+      ++freq[rd.k];
+    }
+    double actual_l1 = 0.0;
+    double actual_l2_sq = 0.0;
+    double actual_l4_4 = 0.0;
+    double actual_linf = 0.0;
+    for (const auto& [_, c] : freq) {
+      const auto dc = static_cast<double>(c);
+      actual_l1 += dc;
+      actual_l2_sq += dc * dc;
+      actual_l4_4 += dc * dc * dc * dc;
+      actual_linf = std::max(actual_linf, dc);
+    }
+    const double actual_l2 = std::sqrt(actual_l2_sq);
+    const double actual_l4 = std::pow(actual_l4_4, 0.25);
+
+    double ub_l1 = res_b->l1;
+    double ub_l2 = res_b->l2;
+    double ub_l4 = res_b->l4;
+    double ub_linf = res_b->linf;
+    for (const ConditionalLpBucket* b : rb) {
+      const int64_t blo = b->val_lo.value.int_value;
+      const int64_t bhi = b->val_hi.value.int_value;
+      if (bhi < qlo || blo > qhi) {
+        continue;
+      }
+      ub_l1 += b->l1;
+      ub_l2 += b->l2;
+      ub_l4 += b->l4;
+      ub_linf += b->linf;
+    }
+    EXPECT_GE(ub_l1 + 1e-9, actual_l1);
+    EXPECT_GE(ub_l2 + 1e-9, actual_l2);
+    EXPECT_GE(ub_l4 + 1e-9, actual_l4);
+    EXPECT_GE(ub_linf + 1e-9, actual_linf);
+    if (out_l1 != nullptr) {
+      *out_l1 = ub_l1;
+    }
+    if (out_linf != nullptr) {
+      *out_linf = ub_linf;
+    }
+  };
+
+  std::optional<TableStatistics> saved_tlcs;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    const Schema sc(
+        "orders_rng",
+        {Column("k", ValueType::kInt64), Column("dt", ValueType::kDate),
+         Column("amt", ValueType::kInt64), Column("pad", ValueType::kVarChar)});
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "orders_rng",
+          IndexSchema("idx_k", {0}, {}, IndexMode::kNonUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, t2, db->GetTable(ctx, "orders_rng"));
+      const std::string pad(160, 'p');
+      for (const RowData& rd : truth) {
+        const Value dt_v =
+            rd.day.has_value() ? Value::DateFromDays(*rd.day) : Value{};
+        ASSERT_SUCCESS(
+            t2.Insert(ctx.txn_, Row({Value(rd.k), dt_v, Value(rd.amt),
+                                     Value(std::string(pad))}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // Heap parallel ANALYZE path.
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "orders_rng"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "orders_rng"));
+      const ConditionalLpNorms* lp_dt = find_cond_lp(st, 0, 1);
+      const ConditionalLpNorms* lp_amt = find_cond_lp(st, 0, 2);
+      ASSERT_NE(lp_dt, nullptr);
+      ASSERT_NE(lp_amt, nullptr);
+
+      // Early skewed window, clean middle window, and disjoint future window.
+      check_range_soundness(*lp_dt, true, base_day, base_day + 9);
+      double mid_l1 = 0.0;
+      double mid_linf = 0.0;
+      check_range_soundness(*lp_dt, true, base_day + 40, base_day + 60, &mid_l1,
+                            &mid_linf);
+      EXPECT_LT(mid_l1, 600.0);
+      EXPECT_LT(mid_linf, 20.0);
+      double empty_l1 = -1.0;
+      double empty_linf = -1.0;
+      check_range_soundness(*lp_dt, true, base_day + 500, base_day + 600,
+                            &empty_l1, &empty_linf);
+      EXPECT_DOUBLE_EQ(empty_l1, 0.0);
+      EXPECT_DOUBLE_EQ(empty_linf, 0.0);
+
+      double amt_hi_l1 = 0.0;
+      double amt_hi_linf = 0.0;
+      check_range_soundness(*lp_amt, false, 600, 1000, &amt_hi_l1,
+                            &amt_hi_linf);
+      EXPECT_LT(amt_hi_l1, 700.0);
+      EXPECT_LT(amt_hi_linf, 20.0);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    // TLCS compaction + ANALYZE path (exercises StreamingStatsCollector
+    // adaptive range buckets and/or TLCS histogram-split supplemental pass).
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->CompactTableToTlcs(ctx, "orders_rng", true, false));
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "orders_rng"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "orders_rng"));
+      const ConditionalLpNorms* lp_dt = find_cond_lp(st, 0, 1);
+      const ConditionalLpNorms* lp_amt = find_cond_lp(st, 0, 2);
+      ASSERT_NE(lp_dt, nullptr);
+      ASSERT_NE(lp_amt, nullptr);
+      double mid_l1 = 0.0;
+      double mid_linf = 0.0;
+      check_range_soundness(*lp_dt, true, base_day + 40, base_day + 60, &mid_l1,
+                            &mid_linf);
+      EXPECT_LT(mid_l1, 600.0);
+      EXPECT_LT(mid_linf, 20.0);
+      check_range_soundness(*lp_amt, false, 600, 1000);
+      saved_tlcs = std::move(st);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    ASSERT_SUCCESS(
+        db->WriteCheckpoint(/*allow_auto_compaction=*/false).GetStatus());
+  }
+
+  // Reopen confirms TLSTEXT9 persistence of cond_kind=1 range buckets.
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, reopened,
+                          Database::Create(path));
+    {
+      TransactionContext ro = reopened->BeginReadOnlyContext();
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, after,
+                            reopened->GetStatistics(ro, "orders_rng"));
+      ASSERT_TRUE(saved_tlcs.has_value());
+      EXPECT_EQ(after, *saved_tlcs);
+      const ConditionalLpNorms* lp_dt = find_cond_lp(after, 0, 1);
+      ASSERT_NE(lp_dt, nullptr);
+      check_range_soundness(*lp_dt, true, base_day + 40, base_day + 60);
+      ASSERT_SUCCESS(ro.PreCommit());
+    }
+    reopened->DeleteAll();
+  }
+}
+
 }  // namespace tinylamb

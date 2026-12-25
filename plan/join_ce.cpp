@@ -2368,6 +2368,368 @@ std::optional<double> EstimateSubsetFactorJoin(
              : std::nullopt;
 }
 
+double RoundUpLpSum(long double v) noexcept {
+  if (!std::isfinite(v) || v < 0.0L ||
+      v > static_cast<long double>(std::numeric_limits<double>::max())) {
+    return std::numeric_limits<double>::infinity();
+  }
+  double out = static_cast<double>(v);
+  if (static_cast<long double>(out) < v) {
+    out = std::nextafter(out, std::numeric_limits<double>::infinity());
+  }
+  return out;
+}
+
+// Tightens LpBoundSnapshot per-column norms using Stats v9 TLSTEXT9
+// `ConditionalLpNorms` range buckets (`cond_kind = 1`, as well as range
+// predicates over complete `cond_kind = 0` buckets) via sound Minkowski
+// upward-rounded sums over all overlapping buckets + residual.
+void TightenLpBoundSnapshotWithRangeConditionalLp(
+    const cascades::Memo& memo, const std::vector<std::string>& rels,
+    const cascades::RuleContext& context, LpBoundSnapshot* snap) {
+  if (snap == nullptr || snap->rels.size() != rels.size()) {
+    return;
+  }
+  struct ColRange {
+    bool active{false};
+    bool has_range_op{false};
+    bool empty{false};
+    std::optional<Value> lo;
+    bool lo_inc{true};
+    std::optional<Value> hi;
+    bool hi_inc{true};
+  };
+  for (size_t ri = 0; ri < rels.size(); ++ri) {
+    LpBoundRelSnap& rsnap = snap->rels[ri];
+    if (!rsnap.valid || rsnap.cols.empty()) {
+      continue;
+    }
+    const cascades::GroupId sg = memo.FindGroup({rels[ri]});
+    if (sg == cascades::kInvalidGroup || sg >= memo.GroupCount()) {
+      continue;
+    }
+    const Expression& filter = memo.Get(sg).filter;
+    if (!filter) {
+      continue;
+    }
+    const auto tit = context.tables.find(rels[ri]);
+    const auto sit = context.statistics.find(rels[ri]);
+    if (tit == context.tables.end() || tit->second == nullptr ||
+        sit == context.statistics.end() || sit->second == nullptr) {
+      continue;
+    }
+    const Table& tbl = *tit->second;
+    const TableStatistics& bst = *sit->second;
+    if (!bst.IsMeasured() || bst.IsSampled() || bst.LayoutGeneration() == 0 ||
+        bst.LayoutGeneration() != tbl.LayoutGeneration() ||
+        tbl.RowsRewrittenInPlace() || bst.ExtendedStats() == nullptr ||
+        bst.ExtendedStats()->empty()) {
+      continue;
+    }
+    const Schema& phys = tbl.GetSchema();
+    const size_t ncols = phys.ColumnCount();
+    std::vector<ColRange> ranges(ncols);
+    bool any_empty = false;
+    bool any_active = false;
+    for (const Expression& conj : SplitConjuncts(filter)) {
+      if (!conj || conj->Type() != TypeTag::kBinaryExp) {
+        continue;
+      }
+      const auto& bin = conj->AsBinaryExpression();
+      BinaryOperation op = bin.Op();
+      const bool rel_op = op == BinaryOperation::kEquals ||
+                          op == BinaryOperation::kLessThan ||
+                          op == BinaryOperation::kLessThanEquals ||
+                          op == BinaryOperation::kGreaterThan ||
+                          op == BinaryOperation::kGreaterThanEquals;
+      if (!rel_op || !bin.Left() || !bin.Right()) {
+        continue;
+      }
+      const Expression* col_e = nullptr;
+      const Expression* lit_e = nullptr;
+      bool flipped = false;
+      if (bin.Left()->Type() == TypeTag::kColumnValue &&
+          bin.Right()->Type() == TypeTag::kConstantValue &&
+          !ContainsParameterSlot(bin.Right())) {
+        col_e = &bin.Left();
+        lit_e = &bin.Right();
+      } else if (bin.Right()->Type() == TypeTag::kColumnValue &&
+                 bin.Left()->Type() == TypeTag::kConstantValue &&
+                 !ContainsParameterSlot(bin.Left())) {
+        col_e = &bin.Right();
+        lit_e = &bin.Left();
+        flipped = true;
+      } else {
+        continue;
+      }
+      if (flipped) {
+        if (op == BinaryOperation::kLessThan) {
+          op = BinaryOperation::kGreaterThan;
+        } else if (op == BinaryOperation::kLessThanEquals) {
+          op = BinaryOperation::kGreaterThanEquals;
+        } else if (op == BinaryOperation::kGreaterThan) {
+          op = BinaryOperation::kLessThan;
+        } else if (op == BinaryOperation::kGreaterThanEquals) {
+          op = BinaryOperation::kLessThanEquals;
+        }
+      }
+      const int off =
+          ResolveColInSchema(phys, (*col_e)->AsColumnValue().GetColumnName());
+      if (off < 0 || static_cast<size_t>(off) >= ncols) {
+        continue;
+      }
+      const Column& ccol = phys.GetColumn(static_cast<size_t>(off));
+      const Value& raw_lv = (*lit_e)->AsConstantValue().GetValue();
+      ColRange& cr = ranges[static_cast<size_t>(off)];
+      if (raw_lv.IsNull() || (raw_lv.type == ValueType::kDouble &&
+                              std::isnan(raw_lv.value.double_value))) {
+        cr.active = true;
+        cr.empty = true;
+        any_empty = true;
+        continue;
+      }
+      if (raw_lv.type != ccol.Type() ||
+          (raw_lv.type == ValueType::kInt64 &&
+           raw_lv.IsUnsigned() != ccol.IsUnsigned()) ||
+          (raw_lv.type == ValueType::kVarChar &&
+           (raw_lv.IsJson() || raw_lv.Collation() != 0 ||
+            ccol.GetCollation() != 0))) {
+        continue;
+      }
+      Value lv = raw_lv;
+      if (lv.type == ValueType::kDouble && lv.value.double_value == 0.0) {
+        lv = Value(0.0);
+      }
+      const Collation coll = CollationOf(ccol.GetCollation());
+      auto tighten_lo = [&](const Value& v, bool inc) {
+        if (!cr.lo.has_value()) {
+          cr.lo = v;
+          cr.lo_inc = inc;
+        } else {
+          const int cmp = CompareUnderCollation(v, *cr.lo, coll);
+          if (cmp > 0 || (cmp == 0 && !inc)) {
+            cr.lo = v;
+            cr.lo_inc = inc;
+          }
+        }
+      };
+      auto tighten_hi = [&](const Value& v, bool inc) {
+        if (!cr.hi.has_value()) {
+          cr.hi = v;
+          cr.hi_inc = inc;
+        } else {
+          const int cmp = CompareUnderCollation(v, *cr.hi, coll);
+          if (cmp < 0 || (cmp == 0 && !inc)) {
+            cr.hi = v;
+            cr.hi_inc = inc;
+          }
+        }
+      };
+      cr.active = true;
+      any_active = true;
+      if (op == BinaryOperation::kEquals) {
+        tighten_lo(lv, true);
+        tighten_hi(lv, true);
+      } else {
+        cr.has_range_op = true;
+        if (op == BinaryOperation::kGreaterThan) {
+          tighten_lo(lv, false);
+        } else if (op == BinaryOperation::kGreaterThanEquals) {
+          tighten_lo(lv, true);
+        } else if (op == BinaryOperation::kLessThan) {
+          tighten_hi(lv, false);
+        } else if (op == BinaryOperation::kLessThanEquals) {
+          tighten_hi(lv, true);
+        }
+      }
+      if (cr.lo.has_value() && cr.hi.has_value()) {
+        const int cmp = CompareUnderCollation(*cr.lo, *cr.hi, coll);
+        if (cmp > 0 || (cmp == 0 && (!cr.lo_inc || !cr.hi_inc))) {
+          cr.empty = true;
+          any_empty = true;
+        }
+      }
+    }
+    if (any_empty) {
+      for (LpBoundRelSnap::ColNorm& cn : rsnap.cols) {
+        cn.l1 = 0.0;
+        cn.l2 = 0.0;
+        cn.l4 = 0.0;
+        cn.linf = 0.0;
+        cn.exact_upper = true;
+        cn.linf_exact_upper = true;
+      }
+      continue;
+    }
+    if (!any_active) {
+      continue;
+    }
+    for (LpBoundRelSnap::ColNorm& cn : rsnap.cols) {
+      for (const ExtendedStatEntry& entry : *bst.ExtendedStats()) {
+        if (entry.is_sampled || entry.cols.size() != 1 ||
+            entry.cols[0] != cn.slot) {
+          continue;
+        }
+        const auto* lp = std::get_if<ConditionalLpNorms>(&entry.payload);
+        if (lp == nullptr || lp->cond_col == kUnconditionalLpCondCol ||
+            lp->cond_col >= ncols || lp->buckets.empty()) {
+          continue;
+        }
+        const ColRange& cr = ranges[lp->cond_col];
+        if (!cr.active) {
+          continue;
+        }
+        // Require completeness (residual bucket present with exact_flags != 0)
+        // and exact_flags != 0 on every value/range bucket before tightening.
+        const ConditionalLpBucket* residual = nullptr;
+        bool has_range_buckets = false;
+        bool all_complete = true;
+        for (const ConditionalLpBucket& b : lp->buckets) {
+          if (b.cond_kind == 2) {
+            if (b.exact_flags == 0 || !std::isfinite(b.l1) || b.l1 < 0.0) {
+              all_complete = false;
+              break;
+            }
+            residual = &b;
+          } else if (b.cond_kind == 0 || b.cond_kind == 1) {
+            if (b.exact_flags == 0 || !std::isfinite(b.l1) || b.l1 < 0.0) {
+              all_complete = false;
+              break;
+            }
+            if (b.cond_kind == 1) {
+              has_range_buckets = true;
+            }
+          }
+        }
+        if (!all_complete || residual == nullptr ||
+            (!has_range_buckets && !cr.has_range_op)) {
+          continue;
+        }
+        const Collation coll =
+            CollationOf(phys.GetColumn(lp->cond_col).GetCollation());
+        long double sum_l1 = 0.0L;
+        long double sum_l2 = 0.0L;
+        long double sum_l4 = 0.0L;
+        long double sum_linf = 0.0L;
+        bool all_norms_exact = true;
+        bool all_linf_exact = true;
+        size_t matched = 0;
+        auto add_bucket = [&](const ConditionalLpBucket& b) {
+          if (b.l1 == 0.0) {
+            return;
+          }
+          ++matched;
+          sum_l1 += static_cast<long double>(b.l1);
+          if ((b.exact_flags & 0x01U) != 0 && std::isfinite(b.l2) &&
+              std::isfinite(b.l4) && std::isfinite(b.linf)) {
+            sum_l2 += static_cast<long double>(b.l2);
+            sum_l4 += static_cast<long double>(b.l4);
+            sum_linf += static_cast<long double>(b.linf);
+          } else if ((b.exact_flags & 0x02U) != 0 && std::isfinite(b.linf)) {
+            all_norms_exact = false;
+            sum_linf += static_cast<long double>(b.linf);
+          } else {
+            all_norms_exact = false;
+            all_linf_exact = false;
+          }
+        };
+        for (const ConditionalLpBucket& b : lp->buckets) {
+          if (b.cond_kind == 1) {
+            const bool b_lo_inc = (b.bucket_flags & 0x01U) != 0;
+            const bool b_hi_inc = (b.bucket_flags & 0x02U) != 0;
+            const bool b_lo_trunc = (b.bucket_flags & 0x04U) != 0;
+            const bool b_hi_trunc = (b.bucket_flags & 0x08U) != 0;
+            const Column& cond_col_meta = phys.GetColumn(lp->cond_col);
+            const bool lo_valid =
+                !IsNullOrNan(b.val_lo) && b.val_lo.type == cond_col_meta.Type();
+            const bool hi_valid =
+                !IsNullOrNan(b.val_hi) && b.val_hi.type == cond_col_meta.Type();
+            bool disjoint = false;
+            if (hi_valid && !b_hi_trunc && cr.lo.has_value()) {
+              const int cmp = CompareUnderCollation(b.val_hi, *cr.lo, coll);
+              if (cmp < 0 || (cmp == 0 && !(b_hi_inc && cr.lo_inc))) {
+                disjoint = true;
+              }
+            }
+            if (!disjoint && lo_valid && !b_lo_trunc && cr.hi.has_value()) {
+              const int cmp = CompareUnderCollation(b.val_lo, *cr.hi, coll);
+              if (cmp > 0 || (cmp == 0 && !(b_lo_inc && cr.hi_inc))) {
+                disjoint = true;
+              }
+            }
+            if (!disjoint) {
+              add_bucket(b);
+            }
+          } else if (b.cond_kind == 0) {
+            const Column& cond_col_meta = phys.GetColumn(lp->cond_col);
+            const bool trunc = (b.bucket_flags & 0x04U) != 0;
+            const bool val_valid =
+                !IsNullOrNan(b.val_lo) && b.val_lo.type == cond_col_meta.Type();
+            bool overlaps = trunc || !val_valid;
+            if (!overlaps) {
+              bool ok_lo = true;
+              if (cr.lo.has_value()) {
+                const int cmp = CompareUnderCollation(b.val_lo, *cr.lo, coll);
+                ok_lo = cmp > 0 || (cmp == 0 && cr.lo_inc);
+              }
+              bool ok_hi = true;
+              if (cr.hi.has_value()) {
+                const int cmp = CompareUnderCollation(b.val_lo, *cr.hi, coll);
+                ok_hi = cmp < 0 || (cmp == 0 && cr.hi_inc);
+              }
+              overlaps = ok_lo && ok_hi;
+            }
+            if (overlaps) {
+              add_bucket(b);
+            }
+          }
+        }
+        if (residual->l1 > 0.0) {
+          add_bucket(*residual);
+        }
+        if (matched == 0) {
+          cn.l1 = 0.0;
+          cn.l2 = 0.0;
+          cn.l4 = 0.0;
+          cn.linf = 0.0;
+          cn.exact_upper = true;
+          cn.linf_exact_upper = true;
+          continue;
+        }
+        const double l1_ub = RoundUpLpSum(sum_l1);
+        if (!std::isfinite(l1_ub)) {
+          continue;
+        }
+        if (l1_ub < cn.l1) {
+          cn.l1 = l1_ub;
+          if (cn.l2 > cn.l1) cn.l2 = cn.l1;
+          if (cn.l4 > cn.l1) cn.l4 = cn.l1;
+          if (cn.linf > cn.l1) cn.linf = cn.l1;
+        }
+        auto min_pos = [](double* dst, double v, double cap) {
+          if (!std::isfinite(v) || v < 0.0) {
+            return;
+          }
+          const double clamped = std::min(v, cap);
+          if (*dst <= 0.0 || clamped < *dst) {
+            *dst = clamped;
+          }
+        };
+        if (all_norms_exact) {
+          min_pos(&cn.l2, RoundUpLpSum(sum_l2), cn.l1);
+          min_pos(&cn.l4, RoundUpLpSum(sum_l4), cn.l1);
+          min_pos(&cn.linf, RoundUpLpSum(sum_linf), cn.l1);
+          cn.exact_upper = true;
+          cn.linf_exact_upper = true;
+        } else if (all_linf_exact) {
+          min_pos(&cn.linf, RoundUpLpSum(sum_linf), cn.l1);
+          cn.linf_exact_upper = true;
+        }
+      }
+    }
+  }
+}
+
 }  // namespace plan_detail
 
 std::shared_ptr<JoinCeCache> MakeJoinCeCache() {
@@ -2417,6 +2779,8 @@ bool PrimeJoinCeCache(JoinCeCache& cache, const cascades::Memo& memo,
   std::shared_ptr<LpBoundSnapshot> lp_snap;
   if (want_lp) {
     if (auto ls = BuildLpBoundSnapshot(memo, rels, conj_exprs, context)) {
+      plan_detail::TightenLpBoundSnapshotWithRangeConditionalLp(memo, rels,
+                                                                context, &*ls);
       lp_snap = std::make_shared<LpBoundSnapshot>(std::move(*ls));
     }
   }
@@ -2926,6 +3290,8 @@ JoinCeOutcome TryEvalCachedOrLocalJoinCeAndLpBound(
   }
   if (want_lp) {
     if (auto ls = BuildLpBoundSnapshot(memo, mg_rels, lp_preds, context)) {
+      plan_detail::TightenLpBoundSnapshotWithRangeConditionalLp(memo, mg_rels,
+                                                                context, &*ls);
       local.lp_snap = std::make_shared<LpBoundSnapshot>(std::move(*ls));
     }
   }
