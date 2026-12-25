@@ -224,7 +224,7 @@ class Database final : public CatalogReader {
                               uint64_t mutated_rows);
   [[nodiscard]] bool TableNeedsAutoAnalyze(std::string_view table_name) const;
   [[nodiscard]] uint64_t TablePendingMutations(
-      std::string_view table_name) const;
+      std::string_view table_name) const override;
   // Per-table statistics epoch (backed by analyze_generation; incremented on
   // commit only, never on rollback). Case-insensitive on `canonical`.
   [[nodiscard]] uint64_t TableStatsEpoch(std::string_view canonical) const;
@@ -340,6 +340,9 @@ class Database final : public CatalogReader {
   }
   [[nodiscard]] uint64_t LastStatsCommitTimestamp() const noexcept override {
     return last_stats_commit_ts_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] uint64_t DmlMutationEpoch() const noexcept override {
+    return dml_mutation_epoch_.load(std::memory_order_acquire);
   }
   [[nodiscard]] bool TracksCatalogCommitTimestamp() const noexcept override {
     return true;
@@ -618,6 +621,7 @@ class Database final : public CatalogReader {
   uint64_t next_auto_analyze_attempt_seq_{0};
   std::atomic<uint64_t> pending_auto_analyze_hint_{0};
   std::atomic<uint64_t> dirty_tables_hint_{0};
+  std::atomic<uint64_t> dml_mutation_epoch_{0};
   std::atomic<int64_t> last_idle_check_steady_ms_{0};
   std::atomic<bool> auto_analyze_running_{false};
   std::atomic<bool> auto_analyze_enabled_{true};

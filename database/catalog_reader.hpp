@@ -43,6 +43,11 @@ class CatalogReader {
   [[nodiscard]] virtual uint64_t LastStatsCommitTimestamp() const noexcept {
     return LastCatalogCommitTimestamp();
   }
+  [[nodiscard]] virtual uint64_t DmlMutationEpoch() const noexcept { return 0; }
+  [[nodiscard]] virtual uint64_t TablePendingMutations(
+      std::string_view /*table_name*/) const {
+    return 0;
+  }
   [[nodiscard]] virtual bool TracksCatalogCommitTimestamp() const noexcept {
     return false;
   }

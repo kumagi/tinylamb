@@ -486,6 +486,10 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
     return Status::kNotExists;
   }
   struct ThreadStatsCache {
+    struct Entry {
+      std::shared_ptr<TableStatistics> stats;
+      uint64_t dml_epoch{0};
+    };
     CatalogReader* owner{nullptr};
     uint64_t owner_id{0};
     uint64_t epoch{0};
@@ -494,7 +498,7 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
     uint64_t stats_commit_ts{0};
     uint64_t snapshot{0};
     bool tracks_commit_ts{false};
-    detail::BoundedLruCache<std::shared_ptr<TableStatistics>> lru{256};
+    detail::BoundedLruCache<Entry> lru{256};
 
     void Sync(CatalogReader* new_owner, uint64_t new_owner_id,
               uint64_t new_epoch, uint64_t new_commit_ts,
@@ -528,6 +532,7 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
   const uint64_t catalog_commit_ts = catalog_->LastCatalogCommitTimestamp();
   const uint64_t stats_epoch = catalog_->StatsPublishEpoch();
   const uint64_t stats_commit_ts = catalog_->LastStatsCommitTimestamp();
+  const uint64_t dml_epoch = catalog_->DmlMutationEpoch();
   const bool tracks_commit_ts = catalog_->TracksCatalogCommitTimestamp();
   const uint64_t snapshot = txn_.SnapshotTimestamp();
   const bool cache_eligible =
@@ -538,8 +543,20 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
     cache.Sync(catalog_, owner_id, epoch, catalog_commit_ts, stats_epoch,
                stats_commit_ts, snapshot, tracks_commit_ts);
     if (const auto* cached = cache.lru.Get(cache_key)) {
+      std::shared_ptr<TableStatistics> resolved = cached->stats;
+      if (cached->dml_epoch != dml_epoch) {
+        const uint64_t live_mods = catalog_->TablePendingMutations(physical);
+        if (live_mods > resolved->ModificationCount()) {
+          // Copy-on-write shallow header copy (histograms/samples stay shared)
+          // so concurrent holders never observe in-place mutation.
+          TableStatistics updated(*resolved);
+          updated.SetModificationCount(live_mods);
+          resolved = std::make_shared<TableStatistics>(std::move(updated));
+        }
+        cache.lru.Put(cache_key, ThreadStatsCache::Entry{resolved, dml_epoch});
+      }
       std::scoped_lock lock(cache_mutex_);
-      return stats_.emplace(cache_key, *cached).first->second;
+      return stats_.emplace(cache_key, std::move(resolved)).first->second;
     }
   }
   ASSIGN_OR_RETURN(TableStatistics, tbl,
@@ -551,7 +568,7 @@ StatusOr<std::shared_ptr<TableStatistics>> TransactionContext::GetStats(
       catalog_->LastStatsCommitTimestamp() == stats_commit_ts) {
     cache.Sync(catalog_, owner_id, epoch, catalog_commit_ts, stats_epoch,
                stats_commit_ts, snapshot, tracks_commit_ts);
-    cache.lru.Put(cache_key, shared);
+    cache.lru.Put(cache_key, ThreadStatsCache::Entry{shared, dml_epoch});
   }
   std::scoped_lock lock(cache_mutex_);
   return stats_.emplace(cache_key, std::move(shared)).first->second;

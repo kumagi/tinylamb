@@ -7374,4 +7374,60 @@ TEST_F(DatabaseExtraTest,
   }
 }
 
+TEST_F(DatabaseExtraTest,
+       ThreadStatsCacheRefreshesPendingMutationsAfterWarmHit) {
+  const Schema sc_a("warm_a", {Column("a", ValueType::kInt64)});
+  const Schema sc_b("warm_b", {Column("b", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db_->CreateTable(ctx, sc_a));
+    ASSIGN_OR_ASSERT_FAIL(Table, tb, db_->CreateTable(ctx, sc_b));
+    for (int64_t i = 0; i < 200; ++i) {
+      ASSERT_SUCCESS(ta.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+      ASSERT_SUCCESS(tb.Insert(ctx.txn_, Row({Value(i)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "warm_a"));
+    ASSERT_SUCCESS(db_->RefreshStatistics(ctx, "warm_b"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  // Warm the thread-local ThreadStatsCache for both tables.
+  std::shared_ptr<TableStatistics> before_b;
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sa,
+                          ro.GetStats("warm_a"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sb,
+                          ro.GetStats("warm_b"));
+    EXPECT_EQ(sa->ModificationCount(), 0U);
+    EXPECT_EQ(sb->ModificationCount(), 0U);
+    before_b = sb;
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Commit DML on warm_a without bumping SchemaEpoch or StatsPublishEpoch.
+  {
+    TransactionContext dml = db_->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, ta, db_->GetTable(dml, "warm_a"));
+    ASSERT_SUCCESS(
+        ta.Insert(dml.txn_, Row({Value(int64_t{9999})})).GetStatus());
+    db_->RecordTableDmlOnCommit(dml, "warm_a", 10000);
+    ASSERT_SUCCESS(dml.PreCommit());
+  }
+
+  // On the same warm thread, warm_a must reflect the live committed mutation
+  // count while unrelated warm_b stays cached without copy/eviction.
+  {
+    TransactionContext ro = db_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sa,
+                          ro.GetStats("warm_a"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, sb,
+                          ro.GetStats("warm_b"));
+    EXPECT_EQ(sa->ModificationCount(), 10000U);
+    EXPECT_EQ(sb->ModificationCount(), 0U);
+    EXPECT_EQ(sb.get(), before_b.get());
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+}
+
 }  // namespace tinylamb

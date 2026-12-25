@@ -10965,4 +10965,75 @@ TEST_F(SqlEngineExtraTest,
   *context_ = database_->BeginContext();
 }
 
+TEST_F(SqlEngineExtraTest, WarmThreadOorExtrapolationReflectsCommittedInsert) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  database_->SetAutoAnalyzeEnabled(false);
+  ASSERT_SUCCESS(context_->PreCommit());
+
+  {
+    TransactionContext ctx = database_->BeginContext();
+    (void)RunSql(engine_.get(), &ctx,
+                 "CREATE TABLE oor_warm (a INT64 NOT NULL, v INT64 NOT NULL)");
+    // Duplicate-bearing domain [0, 99] (10 rows per key, 1000 total) so OOR
+    // equality extrapolation reflects multi-row key density, not unique 1.
+    (void)RunSql(engine_.get(), &ctx,
+                 "INSERT INTO oor_warm SELECT MOD(n, 100), n "
+                 "FROM UNNEST(GENERATE_ARRAY(0, 999)) AS n");
+    (void)RunSql(engine_.get(), &ctx, "ANALYZE oor_warm");
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  const auto explain_est = [&](TransactionContext* ctx,
+                               const std::string& sql) -> double {
+    const auto rows = RunSql(engine_.get(), ctx, sql);
+    std::string text;
+    for (const Row& r : rows) {
+      text.append(r[0].AsStringView());
+      text.push_back('\n');
+    }
+    const size_t pos = text.find("est_rows=");
+    EXPECT_NE(pos, std::string::npos) << text;
+    return pos == std::string::npos ? -1.0 : std::stod(text.substr(pos + 9));
+  };
+
+  // Warm the thread-local ThreadStatsCache on this thread before DML.
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    const double warm_in_range =
+        explain_est(&ro, "EXPLAIN SELECT a FROM oor_warm WHERE a = 50");
+    EXPECT_GT(warm_in_range, 5.0);
+    const double cold_oor_eq =
+        explain_est(&ro, "EXPLAIN SELECT a FROM oor_warm WHERE a = 9999");
+    EXPECT_LE(cold_oor_eq, 2.0);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+
+  // Insert 10,000 OOR rows and commit on the same warm thread (no ANALYZE).
+  {
+    TransactionContext dml = database_->BeginContext();
+    (void)RunSql(engine_.get(), &dml,
+                 "INSERT INTO oor_warm SELECT 9999, n "
+                 "FROM UNNEST(GENERATE_ARRAY(0, 9999)) AS n");
+    ASSERT_SUCCESS(dml.PreCommit());
+  }
+
+  // On the exact same warm thread, OOR equality and range EXPLAIN estimates
+  // must reflect the live committed mutation count (est_rows >> 1).
+  {
+    TransactionContext ro = database_->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, live_stats,
+                          ro.GetStats("oor_warm"));
+    EXPECT_EQ(live_stats->ModificationCount(), 10000U);
+    const double oor_eq =
+        explain_est(&ro, "EXPLAIN SELECT a FROM oor_warm WHERE a = 9999");
+    const double oor_gt =
+        explain_est(&ro, "EXPLAIN SELECT a FROM oor_warm WHERE a > 1000");
+    EXPECT_GT(oor_eq, 10.0) << "OOR equality collapsed on warm thread";
+    EXPECT_GT(oor_gt, 100.0) << "OOR range collapsed on warm thread";
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  database_->SetAutoAnalyzeEnabled(true);
+  *context_ = database_->BeginContext();
+}
+
 }  // namespace tinylamb

@@ -5750,6 +5750,7 @@ void Database::RecordTableDmlCommitted(std::string_view table_name,
   if (!was_dirty && entry.committed_mutations > 0) {
     dirty_tables_hint_.fetch_add(1, std::memory_order_relaxed);
   }
+  dml_mutation_epoch_.fetch_add(1, std::memory_order_release);
   const uint64_t threshold = std::max<uint64_t>(256, entry.analyzed_rows / 5);
   if (entry.committed_mutations >= threshold) {
     if (!entry.needs_auto_analyze) {
