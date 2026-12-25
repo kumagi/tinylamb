@@ -589,6 +589,35 @@ TEST(CdcTest, TrueTesScopesRulesAndEnforcesUnsafeAndMarkGuards) {
   EXPECT_EQ(FindEdge(*aedges, 1)->tes, Bits({0, 1, 2}));
   EXPECT_FALSE(EdgeAllows(*FindEdge(*aedges, 1), Bits({0}), Bits({2})));
 
+  // An unsafe predicate isolated in a subtree-wide residual no longer pins
+  // inner-inner reordering (q72: `inv_qty < cs_qty * 20` under the date joins),
+  // but still pins a non-inner ancestor.
+  auto isolated_child =
+      Join(JoinKind::kInner, 0, Bits({0, 1}), Leaf(0), Leaf(1));
+  isolated_child->unsafe_pred = true;
+  isolated_child->unsafe_isolated_in_residual = true;
+  auto above_isolated =
+      Join(JoinKind::kInner, 1, Bits({0, 2}), isolated_child, Leaf(2));
+  auto outer_above_isolated =
+      Join(JoinKind::kLeftOuter, 1, Bits({0, 2}), isolated_child, Leaf(2));
+  auto isolated_top =
+      Join(JoinKind::kInner, 1, Bits({1, 2}),
+           Join(JoinKind::kInner, 0, Bits({0, 1}), Leaf(0), Leaf(1)), Leaf(2));
+  isolated_top->unsafe_pred = true;
+  isolated_top->unsafe_isolated_in_residual = true;
+
+  const auto iedges = GenerateCdc(*above_isolated);
+  const auto oedges = GenerateCdc(*outer_above_isolated);
+  const auto tedges = GenerateCdc(*isolated_top);
+
+  ASSERT_TRUE(iedges.has_value());
+  EXPECT_EQ(FindEdge(*iedges, 1)->tes, Bits({0, 2}));
+  EXPECT_TRUE(EdgeAllows(*FindEdge(*iedges, 1), Bits({0}), Bits({2})));
+  ASSERT_TRUE(oedges.has_value());
+  EXPECT_EQ(FindEdge(*oedges, 1)->tes, Bits({0, 1, 2}));
+  ASSERT_TRUE(tedges.has_value());
+  EXPECT_EQ(FindEdge(*tedges, 1)->tes, Bits({1, 2}));
+
   // required_pred_ids absorbs a descendant kMark producer's TES (and fails
   // closed when referencing a non-descendant pred_id).
   auto mark_node = Join(JoinKind::kMark, 0, Bits({0, 1}), Leaf(0), Leaf(1));

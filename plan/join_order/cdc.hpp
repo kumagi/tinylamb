@@ -42,6 +42,12 @@ struct CdcNode {
   // reordering this join across any ancestor/descendant join so errors or
   // volatile evaluations are never introduced or suppressed.
   bool unsafe_pred{false};
+  // Pure-inner node whose unsafe conjuncts are all deterministic and isolated
+  // in a residual edge whose TES is this node's whole subtree (see
+  // `CdcEdge::residual`). Such a residual is only ever evaluated on a subset
+  // of the tuples the written order evaluated it on, so `unsafe_pred` does not
+  // need to pin inner-inner reassociation/commutation around this node.
+  bool unsafe_isolated_in_residual{false};
   // Descendant join `pred_id`s whose synthetic output (e.g. a `kMark` boolean
   // column) is referenced by this node's predicate; each producer's `TES` is
   // absorbed into this node's `TES` (fails closed if not in this subtree).

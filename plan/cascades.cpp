@@ -4488,6 +4488,8 @@ std::optional<CdcJoinBlock> ExtractCdcJoinBlock(
                 .selectivity = sel,
                 .residual = true,
             });
+            rec.node->unsafe_isolated_in_residual =
+                SummarizeEffects(blk.preds[r_pid]).IsPure();
           }
           blk.split_inner_edges.emplace(pid, std::move(splits));
         }

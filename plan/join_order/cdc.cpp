@@ -12,6 +12,7 @@ struct OperatorInfo {
   JoinKind kind{JoinKind::kInner};
   size_t pred_id{0};
   bool unsafe_pred{false};
+  bool unsafe_isolated_in_residual{false};
   RelBitSet ses;
   RelBitSet tes;
   RelBitSet left_rels;
@@ -152,10 +153,22 @@ bool BuildSubtree(const CdcNode& node, const NullRejectPredicate& rejects_null,
     return inter.Empty() ? side : inter;
   };
 
+  // An unsafe predicate isolated in a residual edge (TES = its whole written
+  // subtree) is evaluated after every join of that subtree in any order, so
+  // reordering two inner joins around it only shrinks its evaluation set.
+  const auto is_unsafe_pair = [&](const OperatorInfo& oa) {
+    const bool inner_pair =
+        kind == JoinKind::kInner && oa.kind == JoinKind::kInner;
+    const bool oa_unsafe =
+        oa.unsafe_pred && !(inner_pair && oa.unsafe_isolated_in_residual);
+    const bool node_unsafe =
+        node.unsafe_pred && !(inner_pair && node.unsafe_isolated_in_residual);
+    return oa_unsafe || node_unsafe;
+  };
   std::vector<RelConflictRule> raw_rules;
   // Left subtree descendants: (e1 oa e2) ob e3.
   for (const OperatorInfo& oa : left_info.ops) {
-    const bool unsafe_pair = oa.unsafe_pred || node.unsafe_pred;
+    const bool unsafe_pair = is_unsafe_pair(oa);
     const bool rej_a_e2 =
         RejectsNullOn(rejects_null, oa.pred_id, oa.ses, oa.right_rels);
     const bool rej_b_e2 =
@@ -177,7 +190,7 @@ bool BuildSubtree(const CdcNode& node, const NullRejectPredicate& rejects_null,
 
   // Right subtree descendants: e1 ob (e2 oa e3).
   for (const OperatorInfo& oa : right_info.ops) {
-    const bool unsafe_pair = oa.unsafe_pred || node.unsafe_pred;
+    const bool unsafe_pair = is_unsafe_pair(oa);
     const bool rej_b_e2 =
         RejectsNullOn(rejects_null, node.pred_id, node.ses, oa.left_rels);
     const bool rej_a_e2 =
@@ -256,6 +269,7 @@ bool BuildSubtree(const CdcNode& node, const NullRejectPredicate& rejects_null,
       .kind = kind,
       .pred_id = node.pred_id,
       .unsafe_pred = node.unsafe_pred,
+      .unsafe_isolated_in_residual = node.unsafe_isolated_in_residual,
       .ses = node.ses,
       .tes = std::move(op_tes),
       .left_rels = std::move(left_info.rels),
