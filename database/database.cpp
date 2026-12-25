@@ -4586,17 +4586,17 @@ Status Database::RefreshStatistics(TransactionContext& ctx,
   const bool preserve_uncompiled_exprs =
       !HasExprStatCompiler() &&
       HasUncompiledExprStatDef(effective.ext_stats_defs);
-  if (!effective.columns.empty() || preserve_uncompiled_exprs) {
-    if (auto existing = GetStatistics(ctx, canonical);
-        existing.HasValue() && existing.Value().IsMeasured() &&
-        existing.Value().Columns() == tbl.GetSchema().ColumnCount()) {
-      if (preserve_uncompiled_exprs) {
-        prev_for_uncompiled_exprs = existing.Value();
-      }
-      if (!effective.columns.empty()) {
-        stats = existing.MoveValue();
-      }
+  // Seed `stats` from existing measured stats even on full ANALYZE so
+  // BuildAutoExtendedSpecs can rank CondLp columns using prior NDV and
+  // histogram splits without an extra scan (`is_subset == false` still
+  // recomputes every column and extended stat entry).
+  if (auto existing = GetStatistics(ctx, canonical);
+      existing.HasValue() && existing.Value().IsMeasured() &&
+      existing.Value().Columns() == tbl.GetSchema().ColumnCount()) {
+    if (preserve_uncompiled_exprs) {
+      prev_for_uncompiled_exprs = existing.Value();
     }
+    stats = existing.MoveValue();
   }
   RETURN_IF_FAIL(stats.Update(ctx.txn_, tbl, nullptr, effective));
   if (prev_for_uncompiled_exprs.has_value()) {

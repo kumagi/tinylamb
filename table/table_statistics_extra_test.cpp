@@ -5619,6 +5619,233 @@ TEST(StatsV9CollectionTest, RangeConditionalLpNormsHeapTlcsAndSoundness) {
 }
 
 TEST(StatsV9CollectionTest,
+     AutoCondLpSelectsDateBoolAndLowNdvColumnsOnWideTable) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "wide_cond_lp_v9_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc(
+      "wide_fact",
+      {Column("pk", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+       Column("u0", ValueType::kInt64), Column("u1", ValueType::kInt64),
+       Column("u2", ValueType::kInt64), Column("u3", ValueType::kVarChar),
+       Column("u4", ValueType::kDouble), Column("cat", ValueType::kInt64),
+       Column("dt", ValueType::kDate)});
+  const int64_t base_day = Value::Date("2022-01-01").value.int_value;
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    ASSERT_SUCCESS(
+        db->CreateIndex(ctx, "wide_fact",
+                        IndexSchema("idx_u0", {1}, {}, IndexMode::kNonUnique)));
+    ASSIGN_OR_ASSERT_FAIL(Table, t2, db->GetTable(ctx, "wide_fact"));
+    for (int64_t i = 0; i < 400; ++i) {
+      // u1, u2, u3 are near-unique payloads; cat has NDV=4; dt has NDV=40.
+      const int64_t u0 = i % 20;
+      const int64_t u1 = i;
+      const int64_t u2 = i * 3 + 1;
+      const std::string u3 = "payload_" + std::to_string(i);
+      const double u4 = static_cast<double>(i) * 1.5;
+      const int64_t cat = i % 4;
+      const Value dt = Value::DateFromDays(base_day + (i % 40));
+      ASSERT_SUCCESS(t2.Insert(ctx.txn_, Row({Value(i), Value(u0), Value(u1),
+                                              Value(u2), Value(std::string(u3)),
+                                              Value(u4), Value(cat), dt}))
+                         .GetStatus());
+    }
+    auto cond_cols_of = [](const TableStatistics& st) {
+      std::vector<uint16_t> out;
+      if (st.ExtendedStats() == nullptr) {
+        return out;
+      }
+      for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+        if (e.cols.size() == 1 && e.cols[0] == 1) {
+          if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload);
+              lp != nullptr && lp->cond_col != kUnconditionalLpCondCol) {
+            out.push_back(lp->cond_col);
+          }
+        }
+      }
+      return out;
+    };
+
+    // First ANALYZE (no prior NDV stats) still prioritizes DATE over
+    // VARCHAR/DOUBLE payloads at earlier ordinals.
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "wide_fact"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st1,
+                          db->GetStatistics(ctx, "wide_fact"));
+    const std::vector<uint16_t> first_cols = cond_cols_of(st1);
+    EXPECT_TRUE(std::ranges::find(first_cols, uint16_t{7}) != first_cols.end());
+    EXPECT_TRUE(std::ranges::find(first_cols, uint16_t{4}) == first_cols.end());
+    EXPECT_TRUE(std::ranges::find(first_cols, uint16_t{5}) == first_cols.end());
+
+    // Subsequent ANALYZE (with measured NDV from prev_stats) picks dt (col 7)
+    // and low-NDV cat (col 6), skipping near-unique u1/u2/u3/u4.
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "wide_fact"));
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st2,
+                          db->GetStatistics(ctx, "wide_fact"));
+    const std::vector<uint16_t> chosen_cond_cols = cond_cols_of(st2);
+    EXPECT_TRUE(std::ranges::find(chosen_cond_cols, uint16_t{7}) !=
+                chosen_cond_cols.end());
+    EXPECT_TRUE(std::ranges::find(chosen_cond_cols, uint16_t{6}) !=
+                chosen_cond_cols.end());
+    EXPECT_TRUE(std::ranges::find(chosen_cond_cols, uint16_t{2}) ==
+                chosen_cond_cols.end());
+    EXPECT_TRUE(std::ranges::find(chosen_cond_cols, uint16_t{3}) ==
+                chosen_cond_cols.end());
+    EXPECT_TRUE(std::ranges::find(chosen_cond_cols, uint16_t{4}) ==
+                chosen_cond_cols.end());
+    EXPECT_TRUE(std::ranges::find(chosen_cond_cols, uint16_t{5}) ==
+                chosen_cond_cols.end());
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+  db->DeleteAll();
+}
+
+TEST(StatsV9CollectionTest,
+     CondLpParallelAdaptiveMergeMatchesSingleWorkerWhenProbeIsSkewed) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "skew_cond_lp_v9_" + RandomString(12);
+  const int64_t base_day = Value::Date("2021-01-01").value.int_value;
+  {
+    ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                          Database::Create(path));
+    const Schema sc("skew_lp", {Column("k", ValueType::kInt64),
+                                Column("dt", ValueType::kDate),
+                                Column("pad", ValueType::kVarChar)});
+    {
+      TransactionContext ctx = db->BeginContext();
+      ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+      ASSERT_SUCCESS(db->CreateIndex(
+          ctx, "skew_lp",
+          IndexSchema("idx_k", {0}, {}, IndexMode::kNonUnique)));
+      ASSIGN_OR_ASSERT_FAIL(Table, t2, db->GetTable(ctx, "skew_lp"));
+      const std::string pad(200, 's');
+      // Early rows are constant so a bounded pre-probe may see very few dates;
+      // late rows span 80 distinct dates.
+      for (int64_t i = 0; i < 1200; ++i) {
+        const int64_t day = (i < 800) ? base_day : (base_day + (i - 800) % 80);
+        ASSERT_SUCCESS(
+            t2.Insert(ctx.txn_, Row({Value(i % 50), Value::DateFromDays(day),
+                                     Value(std::string(pad))}))
+                .GetStatus());
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    auto extract_dt_lp =
+        [](const TableStatistics& st) -> const ConditionalLpNorms* {
+      if (st.ExtendedStats() == nullptr) {
+        return nullptr;
+      }
+      for (const ExtendedStatEntry& e : *st.ExtendedStats()) {
+        if (e.cols.size() == 1 && e.cols[0] == 0) {
+          if (const auto* lp = std::get_if<ConditionalLpNorms>(&e.payload);
+              lp != nullptr && lp->cond_col == 1) {
+            return lp;
+          }
+        }
+      }
+      return nullptr;
+    };
+
+    auto sum_l1 = [](const ConditionalLpNorms& lp, uint8_t kind) {
+      double s = 0.0;
+      for (const ConditionalLpBucket& b : lp.buckets) {
+        if (b.cond_kind == kind) {
+          s += b.l1;
+        }
+      }
+      return s;
+    };
+
+    double single_range_l1 = 0.0;
+    {
+      ScopedEnvVar one_thread("TINYLAMB_MAX_THREADS", "1");
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "skew_lp"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "skew_lp"));
+      const ConditionalLpNorms* lp = extract_dt_lp(st);
+      ASSERT_NE(lp, nullptr);
+      single_range_l1 = sum_l1(*lp, 1);
+      EXPECT_DOUBLE_EQ(single_range_l1, 1200.0);
+      EXPECT_DOUBLE_EQ(sum_l1(*lp, 2), 0.0);
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+
+    {
+      ScopedEnvVar four_threads("TINYLAMB_MAX_THREADS", "4");
+      TransactionContext ctx = db->BeginContext();
+      ASSERT_SUCCESS(db->RefreshStatistics(ctx, "skew_lp"));
+      ASSIGN_OR_ASSERT_FAIL(TableStatistics, st,
+                            db->GetStatistics(ctx, "skew_lp"));
+      const ConditionalLpNorms* lp = extract_dt_lp(st);
+      ASSERT_NE(lp, nullptr);
+      EXPECT_DOUBLE_EQ(sum_l1(*lp, 1), single_range_l1);
+      EXPECT_DOUBLE_EQ(sum_l1(*lp, 2), 0.0);
+      // Verify deterministic sorted disjoint range intervals.
+      std::vector<const ConditionalLpBucket*> ranges;
+      for (const ConditionalLpBucket& b : lp->buckets) {
+        if (b.cond_kind == 1) {
+          ranges.push_back(&b);
+        }
+      }
+      ASSERT_GE(ranges.size(), 2U);
+      ASSERT_LE(ranges.size(), 16U);
+      for (size_t i = 1; i < ranges.size(); ++i) {
+        EXPECT_LT(ranges[i - 1]->val_hi.value.int_value,
+                  ranges[i]->val_lo.value.int_value);
+      }
+      ASSERT_SUCCESS(ctx.PreCommit());
+    }
+    db->DeleteAll();
+  }
+}
+
+TEST(StatsV9CollectionTest, NonAscendingOorDecayTightensAtLargeOvershoot) {
+  ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
+  const std::string path = "oor_decay_v9_" + RandomString(12);
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db, Database::Create(path));
+  const Schema sc("oor_d", {Column("id", ValueType::kInt64,
+                                   Constraint(Constraint::kPrimaryKey)),
+                            Column("unif_v", ValueType::kInt64)});
+  {
+    TransactionContext ctx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->CreateTable(ctx, sc));
+    for (int64_t i = 0; i < 2000; ++i) {
+      ASSERT_SUCCESS(
+          tbl.Insert(ctx.txn_, Row({Value(i), Value((i * 37) % 1000)}))
+              .GetStatus());
+    }
+    ASSERT_SUCCESS(db->RefreshStatistics(ctx, "oor_d"));
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  db->RecordTableDmlCommitted("oor_d", 1000);
+  {
+    TransactionContext ro = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(TableStatistics, st, db->GetStatistics(ro, "oor_d"));
+    const double near_oor =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kGreaterThanEquals,
+                                    ConstantValueExp(Value(int64_t{1000}))));
+    const double far_oor =
+        st.Rows() *
+        st.EstimateSelectivity(
+            sc, BinaryExpressionExp(ColumnValueExp(ColumnName("unif_v")),
+                                    BinaryOperation::kGreaterThanEquals,
+                                    ConstantValueExp(Value(int64_t{11000}))));
+    EXPECT_GT(near_oor, 300.0);
+    EXPECT_LT(far_oor, 80.0);
+    EXPECT_LT(far_oor, near_oor * 0.2);
+    ASSERT_SUCCESS(ro.PreCommit());
+  }
+  db->DeleteAll();
+}
+
+TEST(StatsV9CollectionTest,
      ExpressionStatsCodecKeyMatchingFilterAndGroupByNdv) {
   ScopedEnvVar disable_auto_tlcs("TINYLAMB_ANALYZE_AUTO_TLCS", "0");
   const Schema sc(

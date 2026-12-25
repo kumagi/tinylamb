@@ -5014,8 +5014,7 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
       if (std::isfinite(p_lo) && std::isfinite(p_hi) && std::isfinite(ql)) {
         const double overshoot =
             ql > p_hi ? (span > 0.0L ? Dbl((ql - p_hi) / span) : 1.0) : 0.0;
-        const double decay =
-            1.0 / (1.0 + (0.25 * std::log1p(std::max(0.0, overshoot))));
+        const double decay = 1.0 / (1.0 + std::max(0.0, overshoot));
         if (!upper.has_value()) {
           ext_above = 0.5 * eff_mod * decay;
         } else {
@@ -5053,8 +5052,7 @@ double ExtrapolateOorRangeRows(const ColumnStats& stats,
         if (std::isfinite(p_lo) && std::isfinite(p_hi) && std::isfinite(qu)) {
           const double overshoot =
               qu < p_lo ? (span > 0.0L ? Dbl((p_lo - qu) / span) : 1.0) : 0.0;
-          const double decay =
-              1.0 / (1.0 + (0.25 * std::log1p(std::max(0.0, overshoot))));
+          const double decay = 1.0 / (1.0 + std::max(0.0, overshoot));
           if (!lower.has_value()) {
             ext_below = 0.25 * eff_mod * decay;
           } else {
@@ -13292,8 +13290,73 @@ struct CondLpCollector {
     ranges->erase(ranges->begin() + static_cast<ptrdiff_t>(best_i + 1));
   }
 
+  void PromoteExactToAdaptive(Collation coll) {
+    adaptive_range_mode = true;
+    std::vector<CondLpRangeBucket> promoted;
+    promoted.reserve(adaptive_ranges.size() + exact_buckets.size());
+    for (CondLpRangeBucket& rb : adaptive_ranges) {
+      promoted.push_back(std::move(rb));
+    }
+    for (CondLpEntryBucket& eb : exact_buckets) {
+      Value lo = eb.cond_val;
+      promoted.emplace_back(std::move(lo), std::move(eb.cond_val),
+                            std::move(eb.counter));
+    }
+    exact_buckets.clear();
+    std::ranges::sort(
+        promoted, [&](const CondLpRangeBucket& a, const CondLpRangeBucket& b) {
+          return CompareUnderCollation(a.min_val, b.min_val, coll) < 0;
+        });
+    adaptive_ranges = std::move(promoted);
+  }
+
+  void MergeAdaptiveRanges(std::vector<CondLpRangeBucket> incoming,
+                           Collation coll) {
+    std::vector<CondLpRangeBucket> all;
+    all.reserve(adaptive_ranges.size() + incoming.size());
+    for (CondLpRangeBucket& b : adaptive_ranges) {
+      if (b.has_val && b.counter.total_nn > 0) {
+        all.push_back(std::move(b));
+      }
+    }
+    for (CondLpRangeBucket& b : incoming) {
+      if (b.has_val && b.counter.total_nn > 0) {
+        all.push_back(std::move(b));
+      }
+    }
+    std::ranges::sort(
+        all, [&](const CondLpRangeBucket& a, const CondLpRangeBucket& b) {
+          const int cmp_lo = CompareUnderCollation(a.min_val, b.min_val, coll);
+          if (cmp_lo != 0) {
+            return cmp_lo < 0;
+          }
+          return CompareUnderCollation(a.max_val, b.max_val, coll) < 0;
+        });
+    std::vector<CondLpRangeBucket> merged;
+    merged.reserve(all.size());
+    for (CondLpRangeBucket& cur : all) {
+      if (merged.empty() ||
+          CompareUnderCollation(cur.min_val, merged.back().max_val, coll) > 0) {
+        merged.push_back(std::move(cur));
+      } else {
+        if (CompareUnderCollation(cur.max_val, merged.back().max_val, coll) >
+            0) {
+          merged.back().max_val = std::move(cur.max_val);
+        }
+        merged.back().counter.Merge(cur.counter);
+      }
+    }
+    constexpr size_t kAdaptiveWorkCap = kMaxAutoCondBuckets * 2;
+    while (merged.size() > kAdaptiveWorkCap) {
+      CoalesceAdaptiveStep(&merged);
+    }
+    adaptive_ranges = std::move(merged);
+  }
+
   // Sound parallel merge: fixed-split range bins merge strictly bin-by-bin
-  // (guaranteed disjoint across workers); equality mode folds missing entries
+  // (guaranteed disjoint across workers); adaptive range collectors coalesce
+  // overlapping intervals into sorted disjoint upper-bound ranges without
+  // losing rows to `residual_bucket`; equality mode folds missing entries
   // into `residual_bucket` whenever either worker overflowed.
   void Merge(const CondLpCollector& other, uint8_t cond_coll) {
     null_bucket.Merge(other.null_bucket);
@@ -13323,10 +13386,41 @@ struct CondLpCollector {
       }
       return;
     }
+    if (adaptive_range_mode || other.adaptive_range_mode) {
+      if (!adaptive_range_mode) {
+        PromoteExactToAdaptive(coll);
+      }
+      std::vector<CondLpRangeBucket> incoming;
+      if (other.adaptive_range_mode) {
+        incoming.reserve(other.adaptive_ranges.size());
+        for (const CondLpRangeBucket& src : other.adaptive_ranges) {
+          if (!src.has_val || src.counter.total_nn == 0) {
+            continue;
+          }
+          CompactLpCounter c(width, unique);
+          c.Merge(src.counter);
+          incoming.emplace_back(src.min_val, src.max_val, std::move(c));
+        }
+      } else {
+        incoming.reserve(other.exact_buckets.size());
+        for (const CondLpEntryBucket& eb : other.exact_buckets) {
+          if (eb.counter.total_nn == 0) {
+            continue;
+          }
+          CompactLpCounter c(width, unique);
+          c.Merge(eb.counter);
+          incoming.emplace_back(eb.cond_val, eb.cond_val, std::move(c));
+        }
+      }
+      MergeAdaptiveRanges(std::move(incoming), coll);
+      overflowed = overflowed || other.overflowed;
+      return;
+    }
     std::vector<uint8_t> other_used(other.exact_buckets.size(), 0);
     std::vector<CondLpEntryBucket> kept;
-    kept.reserve(std::min(kMaxAutoCondBuckets,
-                          exact_buckets.size() + other.exact_buckets.size()));
+    kept.reserve(std::min(
+        allow_adaptive_range ? adaptive_range_trigger : kMaxAutoCondBuckets,
+        exact_buckets.size() + other.exact_buckets.size()));
     for (CondLpEntryBucket& b : exact_buckets) {
       size_t match = other.exact_buckets.size();
       for (size_t j = 0; j < other.exact_buckets.size(); ++j) {
@@ -13361,6 +13455,15 @@ struct CondLpCollector {
         copy.counter.Merge(other.exact_buckets[j].counter);
         kept.push_back(std::move(copy));
       }
+    }
+    if (allow_adaptive_range && other.allow_adaptive_range && !overflowed &&
+        !other.overflowed) {
+      exact_buckets = std::move(kept);
+      if (exact_buckets.size() > adaptive_range_trigger) {
+        PromoteExactToAdaptive(coll);
+        MergeAdaptiveRanges({}, coll);
+      }
+      return;
     }
     overflowed = overflowed || other.overflowed;
     if (kept.size() > kMaxAutoCondBuckets) {
@@ -14219,6 +14322,34 @@ AutoExtendedSpecs BuildAutoExtendedSpecs(
       }
     }
   }
+  std::vector<bool> is_indexed_col(col_count, false);
+  std::vector<bool> is_fk_child_col(col_count, false);
+  if (target != nullptr) {
+    for (size_t i = 0; i < target->IndexCount(); ++i) {
+      const Index& idx = target->GetIndex(i);
+      if (!idx.sc_.key_.empty() && idx.sc_.key_[0] < col_count) {
+        is_indexed_col[idx.sc_.key_[0]] = true;
+      }
+    }
+    for (const TableForeignKey& fk : target->AllForeignKeysForEstimation()) {
+      if (fk.child_columns.size() == 1) {
+        const int off = schema.Offset(ColumnName("", fk.child_columns[0]));
+        if (off >= 0 && static_cast<size_t>(off) < col_count) {
+          is_fk_child_col[static_cast<size_t>(off)] = true;
+        }
+      }
+    }
+  }
+  auto is_date_time_type = [](ValueType vt) noexcept {
+    return vt == ValueType::kDate || vt == ValueType::kTime ||
+           vt == ValueType::kTimestamp || vt == ValueType::kDatetime;
+  };
+  constexpr size_t kMaxAutoCondLpPerKey = 3;
+  struct CondLpCandidate {
+    int score{0};
+    uint16_t col{0};
+    std::vector<Value> range_splits;
+  };
   for (const uint16_t kc : key_cands) {
     if (out.cond_lp.size() >= kMaxAutoCondLpEntries) {
       break;
@@ -14227,30 +14358,47 @@ AutoExtendedSpecs BuildAutoExtendedSpecs(
     // (StreamingStatsCollector without Table stays sketch-sound).
     const bool k_uniq = target != nullptr && is_unique_col[kc] &&
                         schema.GetColumn(kc).Type() != ValueType::kDouble;
-    size_t added_for_k = 0;
-    for (size_t cc = 0; cc < col_count && added_for_k < 3 &&
-                        out.cond_lp.size() < kMaxAutoCondLpEntries;
-         ++cc) {
+    std::vector<CondLpCandidate> candidates;
+    candidates.reserve(col_count);
+    for (size_t cc = 0; cc < col_count; ++cc) {
       if (cc == kc || is_vector_col[cc] || is_unique_col[cc]) {
         continue;
       }
       const tinylamb::Column& ccol = schema.GetColumn(cc);
-      if (!IsLpSketchType(ccol.Type()) || ccol.Type() == ValueType::kBytes ||
-          (ccol.Type() == ValueType::kVarChar && ccol.GetCollation() != 0)) {
+      const ValueType vt = ccol.Type();
+      if (!IsLpSketchType(vt) || vt == ValueType::kBytes ||
+          (vt == ValueType::kVarChar && ccol.GetCollation() != 0)) {
         continue;
+      }
+      const bool date_time = is_date_time_type(vt);
+      int score = 0;
+      if (date_time) {
+        score = 40;
+      } else if (ccol.IsBool()) {
+        score = 35;
       }
       std::vector<Value> range_splits;
       if (known_cols != nullptr && cc < known_cols->size() &&
           (*known_cols)[cc].IsMeasured()) {
         const ColumnStats& kcs = (*known_cols)[cc];
-        if (kcs.Distinct() < 2) {
+        const size_t ndv = kcs.Distinct();
+        const uint64_t nn = static_cast<uint64_t>(kcs.NonNullCount());
+        if (ndv < 2) {
           continue;
         }
-        const size_t range_thresh = CondLpRangeThreshold(ccol.Type());
-        if (kcs.Distinct() > range_thresh) {
-          if (!IsRangeCondLpType(ccol.Type())) {
+        // Skip effectively unique non-date/time columns (e.g. unindexed IDs
+        // or free-form strings) so slots go to filterable attributes.
+        if (!date_time && nn >= 64 && ndv * 20 >= nn * 19) {
+          continue;
+        }
+        const size_t range_thresh = CondLpRangeThreshold(vt);
+        if (ndv <= range_thresh) {
+          score += 25;
+        } else {
+          if (!IsRangeCondLpType(vt)) {
             continue;
           }
+          score += (ndv <= 2048) ? 15 : 5;
           const Collation coll = CollationOf(ccol.GetCollation());
           const auto& hist = kcs.Histogram();
           if (hist.size() >= 2) {
@@ -14281,16 +14429,52 @@ AutoExtendedSpecs BuildAutoExtendedSpecs(
             range_splits = std::move(cands);
           }
         }
+      } else if (!date_time && !ccol.IsBool()) {
+        if (vt == ValueType::kInt64) {
+          score = 20;
+        } else if (vt == ValueType::kNumeric) {
+          score = 15;
+        } else if (vt == ValueType::kDouble) {
+          score = 10;
+        } else {
+          score = 5;
+        }
       }
+      if (is_indexed_col[cc]) {
+        score += 6;
+      }
+      if (is_fk_child_col[cc]) {
+        score += 4;
+      }
+      candidates.push_back(CondLpCandidate{
+          .score = score,
+          .col = static_cast<uint16_t>(cc),
+          .range_splits = std::move(range_splits),
+      });
+    }
+    std::ranges::sort(candidates,
+                      [](const CondLpCandidate& a, const CondLpCandidate& b) {
+                        if (a.score != b.score) {
+                          return a.score > b.score;
+                        }
+                        return a.col < b.col;
+                      });
+    size_t added_for_k = 0;
+    for (CondLpCandidate& cand : candidates) {
+      if (added_for_k >= kMaxAutoCondLpPerKey ||
+          out.cond_lp.size() >= kMaxAutoCondLpEntries) {
+        break;
+      }
+      const tinylamb::Column& ccol = schema.GetColumn(cand.col);
       out.cond_lp.push_back(CondLpSpec{
           .key_col = kc,
           .key_coll = static_cast<uint8_t>(schema.GetColumn(kc).GetCollation()),
           .key_unique_no_double = k_uniq,
-          .cond_col = static_cast<uint16_t>(cc),
+          .cond_col = cand.col,
           .cond_coll = static_cast<uint8_t>(ccol.GetCollation()),
           .cond_is_unsigned = ccol.IsUnsigned(),
           .cond_type = ccol.Type(),
-          .range_splits = std::move(range_splits)});
+          .range_splits = std::move(cand.range_splits)});
       ++added_for_k;
     }
   }
@@ -15141,8 +15325,8 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
         for (const CondLpSpec& cs : missing_cond) {
           sw[w].cond_lp.emplace_back(
               kCondLpSketchWidth, cs.key_unique_no_double, cs.range_splits,
-              /*enable_adaptive_range=*/nworkers == 1 &&
-                  cs.range_splits.empty() && IsRangeCondLpType(cs.cond_type),
+              /*enable_adaptive_range=*/cs.range_splits.empty() &&
+                  IsRangeCondLpType(cs.cond_type),
               CondLpRangeThreshold(cs.cond_type));
         }
         sw[w].cs2.resize(missing_cs2.size());
@@ -15745,7 +15929,7 @@ Status TableStatistics::Update(Transaction& txn, const Table& target,
     for (const CondLpSpec& cs : cond_lp_specs) {
       workers[w].cond_lp.emplace_back(
           kCondLpSketchWidth, cs.key_unique_no_double, cs.range_splits,
-          /*enable_adaptive_range=*/nworkers == 1 && cs.range_splits.empty() &&
+          /*enable_adaptive_range=*/cs.range_splits.empty() &&
               IsRangeCondLpType(cs.cond_type),
           CondLpRangeThreshold(cs.cond_type));
     }
