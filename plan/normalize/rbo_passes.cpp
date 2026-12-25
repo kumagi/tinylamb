@@ -6532,7 +6532,8 @@ size_t PushLimitTopNThroughUnionAllRec(
 
 bool IsProvenOneToOneSide(const Memo& m, PropCache& props,
                           const LogicalNode& pnode, const LogicalNode& onode,
-                          const Str& prel, const Str& orel, const Expr& jpred) {
+                          const Str& prel, const Str& orel, const Expr& jpred,
+                          const SnapshotFkProofFn* snapshot_fk_proof) {
   if (onode.expr.operation != LO::kScan || onode.scan_filter ||
       onode.sample_barrier) {
     return false;
@@ -6586,11 +6587,28 @@ bool IsProvenOneToOneSide(const Memo& m, PropCache& props,
       base->relations[0] != prel) {
     return false;
   }
+  const LP& plp = props.Get(pnode);
+  // Without an enforced catalog FK, a snapshot inclusion proof over the base
+  // tables (non-null child values, each present in the unique parent key)
+  // gives the same guarantee for this statement; the optimizer marks the plan
+  // DependsOnSnapshotProof so it is never cached past a later write.
+  const auto snapshot_proves = [&]() {
+    if (snapshot_fk_proof == nullptr || !*snapshot_fk_proof) {
+      return false;
+    }
+    const auto eq = rd::MatchColEq(conjs[0]);
+    if (!eq) {
+      return false;
+    }
+    const bool l2r = eq->first.schema == prel;
+    const Col& ccol = l2r ? eq->first : eq->second;
+    const Col& pcol = l2r ? eq->second : eq->first;
+    return (*snapshot_fk_proof)(prel, ccol.name, orel, pcol.name);
+  };
   const auto fk_it = m.GetTableForeignKeys().find(prel);
   if (fk_it == m.GetTableForeignKeys().end()) {
-    return false;
+    return snapshot_proves();
   }
-  const LP& plp = props.Get(pnode);
   for (const TableForeignKey& fk : fk_it->second) {
     if (!fk.enforced || fk.child_columns.size() != 1 ||
         fk.parent_columns.size() != 1 ||
@@ -6614,12 +6632,13 @@ bool IsProvenOneToOneSide(const Memo& m, PropCache& props,
       return true;
     }
   }
-  return false;
+  return snapshot_proves();
 }
 
 size_t PushLimitTopNThroughJoinRec(
     const Memo& m, PropCache& props,  // NOLINT(misc-no-recursion)
-    NodePtr& node, bool sample_safe) {
+    NodePtr& node, bool sample_safe,
+    const SnapshotFkProofFn* snapshot_fk_proof) {
   if (!node || node->expr.operation == LO::kEmpty) {
     return 0;
   }
@@ -6748,7 +6767,7 @@ size_t PushLimitTopNThroughJoinRec(
           if (pn.tag_hint.starts_with(s_pfx) ||
               (is_topn && !rg::all_of(e.target_list, local)) ||
               !IsProvenOneToOneSide(m, props, pn, on, pr, or_,
-                                    *j.expr.predicate)) {
+                                    *j.expr.predicate, snapshot_fk_proof)) {
             continue;
           }
           if (is_topn) {
@@ -6772,7 +6791,8 @@ size_t PushLimitTopNThroughJoinRec(
     }
   }
   for (auto& kid : node->kids) {
-    rw += PushLimitTopNThroughJoinRec(m, props, kid, sample_safe);
+    rw += PushLimitTopNThroughJoinRec(m, props, kid, sample_safe,
+                                      snapshot_fk_proof);
   }
   return rw;
 }
@@ -10265,10 +10285,13 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
         return PushLimitTopNThroughUnionAllRec(ContextMemo(t), t.root);
       });
   add("push_limit_topn_through_join",
-      [sample_safe](LogicalTree& t) -> StatusOr<size_t> {
+      [sample_safe, snapshot_fk_proof = options.snapshot_fk_proof](
+          LogicalTree& t) -> StatusOr<size_t> {
         const Memo& m = ContextMemo(t);
         PropCache props(t, m);
-        return PushLimitTopNThroughJoinRec(m, props, t.root, sample_safe);
+        return PushLimitTopNThroughJoinRec(
+            m, props, t.root, sample_safe,
+            snapshot_fk_proof ? &snapshot_fk_proof : nullptr);
       });
   add("simplify_and_schedule_windows", [](LogicalTree& t) -> StatusOr<size_t> {
     const Memo& m = ContextMemo(t);

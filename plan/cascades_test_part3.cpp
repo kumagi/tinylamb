@@ -2279,6 +2279,40 @@ TEST(CascadesTest,
   EXPECT_FALSE(fixture.HasPushedTopN(fixture.memo));
 }
 
+TEST(CascadesTest, TopNPushThroughJoinAcceptsSnapshotInclusionProof) {
+  TopNProvenJoinFixture fixture(/*fk=*/false, /*mark=*/false);
+  std::vector<std::string> asked;
+  normalize::RboOptions opts;
+  opts.snapshot_fk_proof =
+      [&](const std::string& child_rel, const std::string& child_col,
+          const std::string& parent_rel, const std::string& parent_col) {
+        asked.push_back(child_rel + "." + child_col + "->" + parent_rel + "." +
+                        parent_col);
+        return true;
+      };
+
+  const normalize::NormalizedMemoRoot norm =
+      RunRbo(fixture.memo, fixture.topn, opts);
+
+  EXPECT_TRUE(RboPassFired(norm, "push_limit_topn_through_join"));
+  EXPECT_TRUE(fixture.HasPushedTopN(fixture.memo));
+  EXPECT_NE(std::ranges::find(asked, "fact.dim_id->dim.id"), asked.end());
+}
+
+TEST(CascadesTest, TopNPushThroughJoinRejectsFailedSnapshotInclusionProof) {
+  TopNProvenJoinFixture fixture(/*fk=*/false, /*mark=*/false);
+  normalize::RboOptions opts;
+  opts.snapshot_fk_proof = [](const std::string&, const std::string&,
+                              const std::string&,
+                              const std::string&) { return false; };
+
+  const normalize::NormalizedMemoRoot norm =
+      RunRbo(fixture.memo, fixture.topn, opts);
+
+  EXPECT_FALSE(RboPassFired(norm, "push_limit_topn_through_join"));
+  EXPECT_FALSE(fixture.HasPushedTopN(fixture.memo));
+}
+
 TEST(CascadesTest, InListToSemiJoinRejectsCaseInsensitiveColumn) {
   Column ci_col("s", ValueType::kVarChar);
   ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
