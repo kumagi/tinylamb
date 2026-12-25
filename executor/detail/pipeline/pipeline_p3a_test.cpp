@@ -7281,10 +7281,12 @@ TEST(PipelineP3aTest, F1CompiledHtProbeMatchesNaiveUniqueAndChainJoins) {
   const bool llvm = JitInt64Kernels::Available();
   if (llvm) {
     using K = JitHtProbeStage::Kernel;
-    for (const K k : {K::kFlatPairs, K::kFlatFirstHit, K::kInsertBuildFlat16}) {
+    for (const K k : {K::kFlatHeads, K::kFlatPairs, K::kFlatFirstHit,
+                      K::kInsertBuildFlat16}) {
       (void)JitHtProbeStage::Acquire(k);
     }
     DrainBackgroundTasksForTest();
+    ASSERT_TRUE(JitHtProbeStage::Lookup(K::kFlatHeads).has_value());
     ASSERT_TRUE(JitHtProbeStage::Lookup(K::kFlatPairs).has_value());
     ASSERT_TRUE(JitHtProbeStage::Lookup(K::kFlatFirstHit).has_value());
   }
