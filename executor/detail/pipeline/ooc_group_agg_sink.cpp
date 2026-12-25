@@ -10216,7 +10216,10 @@ Status OocGroupAggSink::InitSingleWorker(PipelineContext* ctx,
         group_key_programs_[ki].emplace(group_keys_[ki], input_schema_, ki);
     if (program.Empty()) {
       compact_capable_ = false;
-    } else if (stage_jit_enabled_) {
+    } else if (stage_jit_enabled_ && !group_join_is_worker_) {
+      // Populate shared guarded group-key entries once on the parent sink
+      // before parallel workers initialize concurrently against
+      // `child_stages_`.
       LambLiteralFrame lits;
       if (auto item = LambProjectionStage::Match(0, group_keys_[ki],
                                                  input_schema_, &lits);
