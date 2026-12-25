@@ -9361,5 +9361,69 @@ TEST(PipelineP3aTest, C3EncodedTileFilterProjectAndDictSafetyRunInLlvm) {
   }
 }
 
+TEST(PipelineP3aTest, C3EncodedMixedInt64DoubleCaseProjectParity) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  const ScopedEnvVar thresh("TINYLAMB_JIT_THRESHOLD_ROWS", "1");
+  const Schema sc("t", {Column("cond", ValueType::kInt64),
+                        Column("d_arm", ValueType::kDouble)});
+
+  TileArena in_arena;
+  constexpr uint32_t kN = 5;
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnWriter, cw,
+      TileColumnWriter::BeginFlat(in_arena, ValueType::kInt64,
+                                  PhysType::FromLogical(ValueType::kInt64), kN,
+                                  /*may_have_nulls=*/false));
+  int64_t* cdata = cw.DataAs<int64_t>();
+  cdata[0] = 1;
+  cdata[1] = 1;
+  cdata[2] = 0;
+  cdata[3] = 1;
+  cdata[4] = 1;
+  TileColumnView cond_col = cw.Commit(kN, 0);
+  ASSIGN_OR_ASSERT_FAIL(
+      TileColumnView, d_null_const,
+      TileColumnView::MakeConstNull(ValueType::kDouble,
+                                    PhysType::FromLogical(ValueType::kDouble),
+                                    kN, in_arena));
+
+  TileView tile;
+  tile.SetColumns(kN, {cond_col, d_null_const});
+
+  // CASE WHEN cond > 0 THEN 1 (INT64) ELSE d_arm (DOUBLE const-NULL) END
+  const Expression expr = CaseExpressionExp(
+      {{BinaryExpressionExp(ColumnValueExp("cond"),
+                            BinaryOperation::kGreaterThan,
+                            ConstantValueExp(Value(int64_t{0}))),
+        ConstantValueExp(Value(int64_t{1}))}},
+      ColumnValueExp("d_arm"));
+  const auto pitem = LambProjectionStage::Match(0, expr, sc);
+  ASSERT_TRUE(pitem.has_value());
+  auto pstage = std::make_shared<LambProjectionStage>();
+  pstage->items = {*pitem};
+  pstage->stage_program = pstage->BuildStageProgram(nullptr);
+
+  PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+  ProjectOp pop({NamedExpression("v", expr)}, sc, pstage);
+  ASSERT_SUCCESS(pop.Open(&ctx));
+  TileArena out_arena;
+  TileView out;
+  bool exhausted = false;
+  ASSERT_SUCCESS(pop.ProcessTile(&ctx, tile, out_arena, &out, &exhausted));
+  ASSERT_EQ(out.Size(), kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    const Row r = out.RowAt(i);
+    if (i == 2) {
+      EXPECT_TRUE(r[0].IsNull()) << "row=" << i;
+    } else {
+      ASSERT_EQ(r[0].type, ValueType::kDouble) << "row=" << i;
+      EXPECT_DOUBLE_EQ(r[0].AsDouble(), 1.0) << "row=" << i;
+    }
+  }
+  if (JitInt64Kernels::Available()) {
+    EXPECT_GT(ctx.lamb_encoded_jit_batches.load(), 0U);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

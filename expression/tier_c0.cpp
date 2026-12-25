@@ -6230,12 +6230,15 @@ bool ExecuteEncodedStageTierC0(
   // Pre-validate opcodes & literal types so unsupported ops fail closed.
   for (size_t i = 0; i < program.code.size(); ++i) {
     const auto& inst = program.code[i];
-    if (program.MaskOf(i) != LambScalar::kRootMask) return false;
+    using K = LambScalar::Kind;
+    if (inst.kind == K::kMask) {
+      if (inst.GetMaskOp() == LambScalar::MaskOp::kOnError) return false;
+      continue;
+    }
     if (inst.type != ValueType::kInt64 && inst.type != ValueType::kDate &&
         inst.type != ValueType::kTime && inst.type != ValueType::kDouble) {
       return false;
     }
-    using K = LambScalar::Kind;
     switch (inst.kind) {
       case K::kImm:
         if (inst.lhs >= program.imm_words.size()) return false;
@@ -6251,14 +6254,51 @@ bool ExecuteEncodedStageTierC0(
         if (inst.lhs >= specs.size()) return false;
         break;
       case K::kUnary:
+        if ((inst.unary == UnaryOperation::kBitwiseNot ||
+             inst.unary == UnaryOperation::kNot) &&
+            (inst.type == ValueType::kDouble ||
+             program.code[inst.lhs].type == ValueType::kDouble)) {
+          return false;
+        }
+        if (inst.type == ValueType::kDate &&
+            inst.unary == UnaryOperation::kMinus) {
+          return false;
+        }
+        break;
       case K::kBinary:
+        if ((inst.op == BinaryOperation::kModulo ||
+             inst.op == BinaryOperation::kXor) &&
+            (inst.type == ValueType::kDouble ||
+             program.code[inst.lhs].type == ValueType::kDouble ||
+             program.code[inst.rhs].type == ValueType::kDouble)) {
+          return false;
+        }
+        break;
       case K::kNullIf:
+        if (inst.type != ValueType::kDouble &&
+            program.code[inst.lhs].type == ValueType::kDouble) {
+          return false;
+        }
+        break;
       case K::kCoalesce:
+        if (inst.type != ValueType::kDouble &&
+            (program.code[inst.lhs].type == ValueType::kDouble ||
+             program.code[inst.rhs].type == ValueType::kDouble)) {
+          return false;
+        }
+        break;
       case K::kCast:
         break;
       case K::kInRange:
+        if (inst.rhs + 1U >= program.extra_operands.size()) return false;
+        break;
       case K::kSelect:
         if (inst.rhs + 1U >= program.extra_operands.size()) return false;
+        if (inst.type != ValueType::kDouble &&
+            (program.code[program.SelectThen(i)].type == ValueType::kDouble ||
+             program.code[program.SelectElse(i)].type == ValueType::kDouble)) {
+          return false;
+        }
         break;
       default:
         return false;
@@ -6273,6 +6313,18 @@ bool ExecuteEncodedStageTierC0(
   };
   const auto from_f64 = [](double d) noexcept {
     return std::bit_cast<uint64_t>(d);
+  };
+  const auto to_f64 = [&](uint64_t b, ValueType src_ty) noexcept {
+    return src_ty == ValueType::kDouble
+               ? as_f64(b)
+               : static_cast<double>(static_cast<int64_t>(b));
+  };
+  const auto coerce_bits = [&](uint64_t b, ValueType src_ty,
+                               ValueType dst_ty) noexcept {
+    if (dst_ty == ValueType::kDouble && src_ty != ValueType::kDouble) {
+      return from_f64(static_cast<double>(static_cast<int64_t>(b)));
+    }
+    return b;
   };
   size_t emitted = 0;
   for (size_t row = 0; row < count; ++row) {
@@ -6386,7 +6438,7 @@ bool ExecuteEncodedStageTierC0(
                 vals[i] = 0;
                 nulls[i] = 1U;
               } else if (is_f64) {
-                vals[i] = from_f64(-as_f64(lv));
+                vals[i] = from_f64(-to_f64(lv, program.code[inst.lhs].type));
                 nulls[i] = 0U;
               } else {
                 const auto x = static_cast<int64_t>(lv);
@@ -6445,12 +6497,16 @@ bool ExecuteEncodedStageTierC0(
           const uint8_t flags = inst.InRangeFlags();
           const bool lo_inc = (flags & LambScalar::kInRangeLoInclusive) != 0U;
           const bool hi_inc = (flags & LambScalar::kInRangeHiInclusive) != 0U;
+          const ValueType xt = program.code[inst.lhs].type;
+          const ValueType lot = program.code[lo_id].type;
+          const ValueType hit = program.code[hi_id].type;
           const bool op_f64 =
-              (program.code[inst.lhs].type == ValueType::kDouble);
+              (xt == ValueType::kDouble || lot == ValueType::kDouble ||
+               hit == ValueType::kDouble);
           if (op_f64) {
-            const double x = as_f64(vals[inst.lhs]);
-            const double lo = as_f64(vals[lo_id]);
-            const double hi = as_f64(vals[hi_id]);
+            const double x = to_f64(vals[inst.lhs], xt);
+            const double lo = to_f64(vals[lo_id], lot);
+            const double hi = to_f64(vals[hi_id], hit);
             const bool lok = lo_inc ? (x >= lo) : (x > lo);
             const bool hok = hi_inc ? (x <= hi) : (x < hi);
             vals[i] = (lok && hok) ? 1ULL : 0ULL;
@@ -6469,32 +6525,43 @@ bool ExecuteEncodedStageTierC0(
               (nulls[inst.lhs] == 0U && vals[inst.lhs] != 0ULL);
           const uint32_t pick =
               cond_true ? program.SelectThen(i) : program.SelectElse(i);
-          vals[i] = vals[pick];
           nulls[i] = nulls[pick];
+          vals[i] =
+              nulls[pick] != 0U
+                  ? 0ULL
+                  : coerce_bits(vals[pick], program.code[pick].type, inst.type);
           break;
         }
         case K::kCoalesce: {
           const uint32_t pick = nulls[inst.lhs] == 0U ? inst.lhs : inst.rhs;
-          vals[i] = vals[pick];
           nulls[i] = nulls[pick];
+          vals[i] =
+              nulls[pick] != 0U
+                  ? 0ULL
+                  : coerce_bits(vals[pick], program.code[pick].type, inst.type);
           break;
         }
         case K::kNullIf: {
+          const ValueType lt = program.code[inst.lhs].type;
+          const ValueType rt = program.code[inst.rhs].type;
           if (nulls[inst.lhs]) {
             vals[i] = 0;
             nulls[i] = 1U;
           } else if (nulls[inst.rhs]) {
-            vals[i] = vals[inst.lhs];
+            vals[i] = coerce_bits(vals[inst.lhs], lt, inst.type);
             nulls[i] = 0U;
           } else {
+            const bool cmp_f64 = (is_f64 || lt == ValueType::kDouble ||
+                                  rt == ValueType::kDouble);
             const bool eq =
-                is_f64 ? (as_f64(vals[inst.lhs]) == as_f64(vals[inst.rhs]))
-                       : (vals[inst.lhs] == vals[inst.rhs]);
+                cmp_f64
+                    ? (to_f64(vals[inst.lhs], lt) == to_f64(vals[inst.rhs], rt))
+                    : (vals[inst.lhs] == vals[inst.rhs]);
             if (eq) {
               vals[i] = 0;
               nulls[i] = 1U;
             } else {
-              vals[i] = vals[inst.lhs];
+              vals[i] = coerce_bits(vals[inst.lhs], lt, inst.type);
               nulls[i] = 0U;
             }
           }
@@ -6538,17 +6605,19 @@ bool ExecuteEncodedStageTierC0(
             }
             break;
           }
+          const ValueType lt = program.code[inst.lhs].type;
+          const ValueType rt = program.code[inst.rhs].type;
+          const bool op_f64 =
+              (is_f64 || lt == ValueType::kDouble || rt == ValueType::kDouble);
           if (inst.op == BO::kIsDistinctFrom ||
               inst.op == BO::kIsNotDistinctFrom) {
-            const bool op_f64 =
-                (program.code[inst.lhs].type == ValueType::kDouble);
             bool same = false;
             if (ln && rn) {
               same = true;
             } else if (!ln && !rn) {
               if (op_f64) {
-                const double a = as_f64(vals[inst.lhs]);
-                const double b = as_f64(vals[inst.rhs]);
+                const double a = to_f64(vals[inst.lhs], lt);
+                const double b = to_f64(vals[inst.rhs], rt);
                 same = (std::isnan(a) && std::isnan(b)) || (a == b);
               } else {
                 same = (vals[inst.lhs] == vals[inst.rhs]);
@@ -6565,11 +6634,9 @@ bool ExecuteEncodedStageTierC0(
             break;
           }
           nulls[i] = 0U;
-          const bool op_f64 =
-              (program.code[inst.lhs].type == ValueType::kDouble);
           if (op_f64) {
-            const double a = as_f64(vals[inst.lhs]);
-            const double b = as_f64(vals[inst.rhs]);
+            const double a = to_f64(vals[inst.lhs], lt);
+            const double b = to_f64(vals[inst.rhs], rt);
             switch (inst.op) {
               case BO::kAdd: {
                 const double r = a + b;
@@ -6628,14 +6695,26 @@ bool ExecuteEncodedStageTierC0(
             switch (inst.op) {
               case BO::kAdd:
                 if (__builtin_add_overflow(a, b, &out)) return false;
+                if (inst.type == ValueType::kDate &&
+                    (out < kDateMinDays || out > kDateMaxDays)) {
+                  return false;
+                }
                 vals[i] = static_cast<uint64_t>(out);
                 break;
               case BO::kSubtract:
                 if (__builtin_sub_overflow(a, b, &out)) return false;
+                if (inst.type == ValueType::kDate &&
+                    (out < kDateMinDays || out > kDateMaxDays)) {
+                  return false;
+                }
                 vals[i] = static_cast<uint64_t>(out);
                 break;
               case BO::kMultiply:
                 if (__builtin_mul_overflow(a, b, &out)) return false;
+                if (inst.type == ValueType::kDate &&
+                    (out < kDateMinDays || out > kDateMaxDays)) {
+                  return false;
+                }
                 vals[i] = static_cast<uint64_t>(out);
                 break;
               case BO::kDivide:

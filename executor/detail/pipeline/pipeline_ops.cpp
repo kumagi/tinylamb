@@ -10573,9 +10573,9 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
   }
   // C3/C4: Encoded-domain LLVM execution for non-flat TileColumnViews
   // (`kConst`, `kDict`, `kRle`, `kForBp` incl. FastLanes 1024-value unpack).
-  if (StageEvalEnabled() && JitInt64Kernels::Available() &&
-      !filter.stage.program.NeedsArena() && !has_numeric && n > 0 &&
-      TileHasLayout(input, schema)) {
+  if (StageEvalEnabled() && threshold != SIZE_MAX &&
+      JitInt64Kernels::Available() && !filter.stage.program.NeedsArena() &&
+      !has_numeric && n > 0 && TileHasLayout(input, schema)) {
     // 1. Schedule-early single-dictionary bitset filter (covers VARCHAR/BYTES
     //    and fixed-width kDict columns with narrow-lane SIMD u8 LUT).
     if (filter.stage.program.num_inputs == 1U &&

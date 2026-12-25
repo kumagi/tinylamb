@@ -23374,4 +23374,175 @@ TEST(JitTest, F5K6CompiledWindowStageAndSimdSortNormFourWayParity) {
   }
 }
 
+TEST(JitTest, C3EncodedStageMixedInt64DoubleCoercionParity) {
+  if (!JitInt64Kernels::Available()) GTEST_SKIP();
+  const ScopedEnvVar sync_env("TINYLAMB_JIT_SYNC", "1");
+
+  // Build IF(c > 0, 1 [INT64], d [DOUBLE]) -> DOUBLE with kMask on arms,
+  // matching correlated_subquery_with_top1_in_if / _in_case shapes.
+  LambScalar sel_prog;
+  sel_prog.num_inputs = 2;
+  sel_prog.imm_words = {0, 1};
+  const uint32_t in_c = static_cast<uint32_t>(sel_prog.code.size());
+  sel_prog.code.emplace_back(LambScalar::Kind::kInput, 0, 0, BinaryOperation{},
+                             ValueType::kInt64);
+  const uint32_t imm0 = static_cast<uint32_t>(sel_prog.code.size());
+  sel_prog.code.emplace_back(LambScalar::Kind::kImm, 0, 0, BinaryOperation{},
+                             ValueType::kInt64);
+  const uint32_t cond = static_cast<uint32_t>(sel_prog.code.size());
+  sel_prog.code.emplace_back(LambScalar::Kind::kBinary, in_c, imm0,
+                             BinaryOperation::kGreaterThan, ValueType::kInt64);
+  const uint32_t m_t = static_cast<uint32_t>(sel_prog.code.size());
+  sel_prog.code.push_back(
+      LambScalar::Inst::MakeMask(LambScalar::MaskOp::kIsTrue, cond));
+  const uint32_t m_e = static_cast<uint32_t>(sel_prog.code.size());
+  sel_prog.code.push_back(
+      LambScalar::Inst::MakeMask(LambScalar::MaskOp::kIsNotTrue, cond));
+  const uint32_t imm1 = static_cast<uint32_t>(sel_prog.code.size());
+  sel_prog.code.emplace_back(LambScalar::Kind::kImm, 1, 0, BinaryOperation{},
+                             ValueType::kInt64);
+  const uint32_t in_d = static_cast<uint32_t>(sel_prog.code.size());
+  sel_prog.code.emplace_back(LambScalar::Kind::kInput, 1, 0, BinaryOperation{},
+                             ValueType::kDouble);
+  const uint32_t extra = static_cast<uint32_t>(sel_prog.extra_operands.size());
+  sel_prog.extra_operands.push_back(imm1);
+  sel_prog.extra_operands.push_back(in_d);
+  sel_prog.code.emplace_back(LambScalar::Kind::kSelect, cond, extra,
+                             BinaryOperation{}, ValueType::kDouble);
+  sel_prog.masks = {0, 0, 0, 0, 0, m_t + 1U, m_e + 1U, 0};
+  ASSERT_TRUE(sel_prog.Valid());
+
+  // Mixed COALESCE(INT64, DOUBLE) -> DOUBLE and INT64 / INT64 -> DOUBLE.
+  LambScalar coal_prog;
+  coal_prog.num_inputs = 2;
+  coal_prog.code.emplace_back(LambScalar::Kind::kInput, 0, 0, BinaryOperation{},
+                              ValueType::kInt64);
+  coal_prog.code.emplace_back(LambScalar::Kind::kInput, 1, 0, BinaryOperation{},
+                              ValueType::kDouble);
+  coal_prog.code.emplace_back(LambScalar::Kind::kCoalesce, 0, 1,
+                              BinaryOperation{}, ValueType::kDouble);
+  ASSERT_TRUE(coal_prog.Valid());
+
+  LambScalar div_prog;
+  div_prog.num_inputs = 2;
+  div_prog.code.emplace_back(LambScalar::Kind::kInput, 0, 0, BinaryOperation{},
+                             ValueType::kInt64);
+  div_prog.code.emplace_back(LambScalar::Kind::kInput, 1, 0, BinaryOperation{},
+                             ValueType::kInt64);
+  div_prog.code.emplace_back(LambScalar::Kind::kBinary, 0, 1,
+                             BinaryOperation::kDivide, ValueType::kDouble);
+  ASSERT_TRUE(div_prog.Valid());
+
+  constexpr size_t kN = 8;
+  std::array<int64_t, kN> c_vals{1, 0, 1, 0, 1, 0, 1, 2};
+  std::array<double, kN> d_vals{0.0, 2.5, 0.0, -3.5, 0.0, 0.0, 0.0, 9.0};
+  const uint64_t d_null_bm = (uint64_t{1} << 5U);
+  const uint64_t c_null_bm = (uint64_t{1} << 1U) | (uint64_t{1} << 3U);
+
+  const std::array<StageProgram::EncodedReadSpec, 2> specs_sel{
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .is_f64 = false,
+          .has_nulls = false},
+      StageProgram::EncodedReadSpec{
+          .kind = StageProgram::EncodedReadKind::kFlat,
+          .is_f64 = true,
+          .has_nulls = true},
+  };
+  const std::array<EncodedColRuntime, 2> cols_sel{
+      EncodedColRuntime{
+          .data = c_vals.data(), .null_bm = nullptr, .phys_rows = kN},
+      EncodedColRuntime{
+          .data = d_vals.data(), .null_bm = &d_null_bm, .phys_rows = kN},
+  };
+
+  for (const char* tier : {"b", "d"}) {
+    SCOPED_TRACE(tier);
+    const ScopedEnvVar tier_env("TINYLAMB_JIT_TIER", tier);
+    const auto jit = JitEncodedStage::Compile(sel_prog, specs_sel, false);
+    ASSERT_TRUE(jit.has_value());
+    std::array<uint64_t, kN> jb{}, cb{};
+    uint64_t jn = 0, cn = 0;
+    size_t jout = 0, cout_n = 0;
+    ASSERT_TRUE(jit->Run(cols_sel, nullptr, nullptr, kN, nullptr, jb.data(),
+                         &jn, &jout));
+    ASSERT_TRUE(ExecuteEncodedStageTierC0(sel_prog, specs_sel, cols_sel,
+                                          nullptr, nullptr, kN, false, nullptr,
+                                          cb.data(), &cn, &cout_n));
+    ASSERT_EQ(jout, kN);
+    ASSERT_EQ(cout_n, kN);
+    EXPECT_EQ(jn, d_null_bm);
+    EXPECT_EQ(cn, d_null_bm);
+    for (size_t i = 0; i < kN; ++i) {
+      if (i == 5) continue;
+      const double exp = c_vals[i] > 0 ? 1.0 : d_vals[i];
+      EXPECT_DOUBLE_EQ(std::bit_cast<double>(jb[i]), exp) << "row=" << i;
+      EXPECT_DOUBLE_EQ(std::bit_cast<double>(cb[i]), exp) << "row=" << i;
+    }
+
+    // COALESCE(INT64 [nullable], DOUBLE [const=4.5]) -> DOUBLE.
+    const std::array<StageProgram::EncodedReadSpec, 2> specs_coal{
+        StageProgram::EncodedReadSpec{
+            .kind = StageProgram::EncodedReadKind::kFlat,
+            .is_f64 = false,
+            .has_nulls = true},
+        StageProgram::EncodedReadSpec{
+            .kind = StageProgram::EncodedReadKind::kConst,
+            .is_f64 = true,
+            .has_nulls = false},
+    };
+    const std::array<EncodedColRuntime, 2> cols_coal{
+        EncodedColRuntime{
+            .data = c_vals.data(), .null_bm = &c_null_bm, .phys_rows = kN},
+        EncodedColRuntime{.param0 = std::bit_cast<uint64_t>(4.5),
+                          .phys_rows = kN},
+    };
+    const auto cjit = JitEncodedStage::Compile(coal_prog, specs_coal, false);
+    ASSERT_TRUE(cjit.has_value());
+    ASSERT_TRUE(cjit->Run(cols_coal, nullptr, nullptr, kN, nullptr, jb.data(),
+                          &jn, &jout));
+    ASSERT_TRUE(ExecuteEncodedStageTierC0(coal_prog, specs_coal, cols_coal,
+                                          nullptr, nullptr, kN, false, nullptr,
+                                          cb.data(), &cn, &cout_n));
+    EXPECT_EQ(jn, 0ULL);
+    EXPECT_EQ(cn, 0ULL);
+    for (size_t i = 0; i < kN; ++i) {
+      const double exp = ((c_null_bm >> i) & 1ULL) != 0ULL
+                             ? 4.5
+                             : static_cast<double>(c_vals[i]);
+      EXPECT_DOUBLE_EQ(std::bit_cast<double>(jb[i]), exp) << "row=" << i;
+      EXPECT_DOUBLE_EQ(std::bit_cast<double>(cb[i]), exp) << "row=" << i;
+    }
+
+    // INT64 / INT64 -> DOUBLE (`1 / 2 == 0.5`, not integer `0`).
+    const std::array<StageProgram::EncodedReadSpec, 2> specs_div{
+        StageProgram::EncodedReadSpec{
+            .kind = StageProgram::EncodedReadKind::kConst,
+            .is_f64 = false,
+            .has_nulls = false},
+        StageProgram::EncodedReadSpec{
+            .kind = StageProgram::EncodedReadKind::kConst,
+            .is_f64 = false,
+            .has_nulls = false},
+    };
+    const std::array<EncodedColRuntime, 2> cols_div{
+        EncodedColRuntime{.param0 = 1ULL, .phys_rows = kN},
+        EncodedColRuntime{.param0 = 2ULL, .phys_rows = kN},
+    };
+    const auto djit = JitEncodedStage::Compile(div_prog, specs_div, false);
+    ASSERT_TRUE(djit.has_value());
+    ASSERT_TRUE(djit->Run(cols_div, nullptr, nullptr, kN, nullptr, jb.data(),
+                          &jn, &jout));
+    ASSERT_TRUE(ExecuteEncodedStageTierC0(div_prog, specs_div, cols_div,
+                                          nullptr, nullptr, kN, false, nullptr,
+                                          cb.data(), &cn, &cout_n));
+    EXPECT_EQ(jn, 0ULL);
+    EXPECT_EQ(cn, 0ULL);
+    for (size_t i = 0; i < kN; ++i) {
+      EXPECT_DOUBLE_EQ(std::bit_cast<double>(jb[i]), 0.5);
+      EXPECT_DOUBLE_EQ(std::bit_cast<double>(cb[i]), 0.5);
+    }
+  }
+}
+
 }  // namespace tinylamb

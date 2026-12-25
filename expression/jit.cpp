@@ -29617,16 +29617,41 @@ bool ValidateEncodedProgram(
         if (inst.lhs >= specs.size()) return false;
         break;
       case K::kInRange:
-      case K::kSelect:
         if (inst.rhs + 1U >= prog.extra_operands.size()) return false;
         break;
+      case K::kSelect: {
+        if (inst.rhs + 1U >= prog.extra_operands.size()) return false;
+        if (inst.type != ValueType::kDouble &&
+            (prog.code[prog.SelectThen(i)].type == ValueType::kDouble ||
+             prog.code[prog.SelectElse(i)].type == ValueType::kDouble)) {
+          return false;
+        }
+        break;
+      }
       case K::kNullIf:
+        if (inst.type != ValueType::kDouble &&
+            prog.code[inst.lhs].type == ValueType::kDouble) {
+          return false;
+        }
+        break;
       case K::kCoalesce:
+        if (inst.type != ValueType::kDouble &&
+            (prog.code[inst.lhs].type == ValueType::kDouble ||
+             prog.code[inst.rhs].type == ValueType::kDouble)) {
+          return false;
+        }
+        break;
       case K::kCast:
         break;
       case K::kUnary:
-        if (inst.unary == UnaryOperation::kBitwiseNot &&
-            inst.type == ValueType::kDouble) {
+        if ((inst.unary == UnaryOperation::kBitwiseNot ||
+             inst.unary == UnaryOperation::kNot) &&
+            (inst.type == ValueType::kDouble ||
+             prog.code[inst.lhs].type == ValueType::kDouble)) {
+          return false;
+        }
+        if (inst.type == ValueType::kDate &&
+            inst.unary == UnaryOperation::kMinus) {
           return false;
         }
         break;
@@ -29649,11 +29674,15 @@ bool ValidateEncodedProgram(
           case BO::kIsDistinctFrom:
           case BO::kIsNotDistinctFrom:
             if (inst.op == BO::kModulo &&
-                prog.code[inst.lhs].type == ValueType::kDouble) {
+                (inst.type == ValueType::kDouble ||
+                 prog.code[inst.lhs].type == ValueType::kDouble ||
+                 prog.code[inst.rhs].type == ValueType::kDouble)) {
               return false;
             }
             if (inst.op == BO::kXor &&
-                prog.code[inst.lhs].type == ValueType::kDouble) {
+                (inst.type == ValueType::kDouble ||
+                 prog.code[inst.lhs].type == ValueType::kDouble ||
+                 prog.code[inst.rhs].type == ValueType::kDouble)) {
               return false;
             }
             break;
@@ -30926,6 +30955,17 @@ bool CodegenBuilder::EmitEncodedStage(
 
   auto as_f64 = [&](Val* bits) { return u.b.CreateBitCast(bits, f64_ty); };
   auto as_i64 = [&](Val* f) { return u.b.CreateBitCast(f, u.i64); };
+  auto to_f64 = [&](Val* bits, ValueType src_ty) -> Val* {
+    return src_ty == ValueType::kDouble ? as_f64(bits)
+                                        : u.b.CreateSIToFP(bits, f64_ty);
+  };
+  auto coerce_bits = [&](Val* bits, ValueType src_ty,
+                         ValueType dst_ty) -> Val* {
+    if (dst_ty == ValueType::kDouble && src_ty != ValueType::kDouble) {
+      return as_i64(u.b.CreateSIToFP(bits, f64_ty));
+    }
+    return bits;
+  };
   auto emit_is_inf = [&](Val* f) {
     Val* bits = u.And(as_i64(f), u.I64(0x7FFFFFFFFFFFFFFFULL));
     return u.Eq(bits, u.I64(0x7FF0000000000000ULL));
@@ -31300,7 +31340,8 @@ bool CodegenBuilder::EmitEncodedStage(
               break;
             case UnaryOperation::kMinus:
               if (is_f64) {
-                Val* nf = as_i64(u.b.CreateFNeg(as_f64(a.bits)));
+                Val* nf = as_i64(u.b.CreateFNeg(
+                    to_f64(a.bits, program.code[inst.lhs].type)));
                 vals[i] = {u.Sel(a.is_null, u.I64(0), nf), a.is_null};
               } else {
                 auto* ovf_bb = u.BB(cur_fn, "es.uneg");
@@ -31353,55 +31394,70 @@ bool CodegenBuilder::EmitEncodedStage(
           break;
         }
         case K::kInRange: {
+          const uint32_t lo_id = program.InRangeLo(i);
+          const uint32_t hi_id = program.InRangeHi(i);
           const auto x = vals[inst.lhs];
-          const auto lo = vals[program.InRangeLo(i)];
-          const auto hi = vals[program.InRangeHi(i)];
+          const auto lo = vals[lo_id];
+          const auto hi = vals[hi_id];
           const uint8_t flags = inst.InRangeFlags();
           const bool lo_inc = (flags & LambScalar::kInRangeLoInclusive) != 0U;
           const bool hi_inc = (flags & LambScalar::kInRangeHiInclusive) != 0U;
           Val* any_n = u.Or(x.is_null, u.Or(lo.is_null, hi.is_null));
+          const ValueType xt = program.code[inst.lhs].type;
+          const ValueType lot = program.code[lo_id].type;
+          const ValueType hit = program.code[hi_id].type;
           const bool op_f64 =
-              (program.code[inst.lhs].type == ValueType::kDouble);
-          Val* lok =
-              op_f64
-                  ? (lo_inc
-                         ? u.b.CreateFCmpOGE(as_f64(x.bits), as_f64(lo.bits))
-                         : u.b.CreateFCmpOGT(as_f64(x.bits), as_f64(lo.bits)))
-                  : (lo_inc ? u.b.CreateICmpSGE(x.bits, lo.bits)
-                            : u.b.CreateICmpSGT(x.bits, lo.bits));
-          Val* hok =
-              op_f64
-                  ? (hi_inc
-                         ? u.b.CreateFCmpOLE(as_f64(x.bits), as_f64(hi.bits))
-                         : u.b.CreateFCmpOLT(as_f64(x.bits), as_f64(hi.bits)))
-                  : (hi_inc ? u.b.CreateICmpSLE(x.bits, hi.bits)
-                            : u.b.CreateICmpSLT(x.bits, hi.bits));
+              (xt == ValueType::kDouble || lot == ValueType::kDouble ||
+               hit == ValueType::kDouble);
+          Val* lok = op_f64 ? (lo_inc ? u.b.CreateFCmpOGE(to_f64(x.bits, xt),
+                                                          to_f64(lo.bits, lot))
+                                      : u.b.CreateFCmpOGT(to_f64(x.bits, xt),
+                                                          to_f64(lo.bits, lot)))
+                            : (lo_inc ? u.b.CreateICmpSGE(x.bits, lo.bits)
+                                      : u.b.CreateICmpSGT(x.bits, lo.bits));
+          Val* hok = op_f64 ? (hi_inc ? u.b.CreateFCmpOLE(to_f64(x.bits, xt),
+                                                          to_f64(hi.bits, hit))
+                                      : u.b.CreateFCmpOLT(to_f64(x.bits, xt),
+                                                          to_f64(hi.bits, hit)))
+                            : (hi_inc ? u.b.CreateICmpSLE(x.bits, hi.bits)
+                                      : u.b.CreateICmpSLT(x.bits, hi.bits));
           vals[i] = {u.Sel(any_n, u.I64(0), u.Z64(u.And(lok, hok))), any_n};
           break;
         }
         case K::kSelect: {
+          const uint32_t tid = program.SelectThen(i);
+          const uint32_t eid = program.SelectElse(i);
           const auto c = vals[inst.lhs];
-          const auto t = vals[program.SelectThen(i)];
-          const auto e = vals[program.SelectElse(i)];
+          const auto t = vals[tid];
+          const auto e = vals[eid];
           Val* ct = u.And(u.Not(c.is_null), u.Ne(c.bits, u.I64(0)));
-          vals[i] = {u.Sel(ct, t.bits, e.bits),
-                     u.Sel(ct, t.is_null, e.is_null)};
+          Val* tb = coerce_bits(t.bits, program.code[tid].type, inst.type);
+          Val* eb = coerce_bits(e.bits, program.code[eid].type, inst.type);
+          vals[i] = {u.Sel(ct, tb, eb), u.Sel(ct, t.is_null, e.is_null)};
           break;
         }
         case K::kCoalesce: {
           const auto a = vals[inst.lhs];
           const auto b = vals[inst.rhs];
-          vals[i] = {u.Sel(a.is_null, b.bits, a.bits),
+          Val* ab = coerce_bits(a.bits, program.code[inst.lhs].type, inst.type);
+          Val* bb = coerce_bits(b.bits, program.code[inst.rhs].type, inst.type);
+          vals[i] = {u.Sel(a.is_null, bb, ab),
                      u.Sel(a.is_null, b.is_null, BFalse(u))};
           break;
         }
         case K::kNullIf: {
           const auto a = vals[inst.lhs];
           const auto b = vals[inst.rhs];
-          Val* eq = is_f64 ? u.b.CreateFCmpOEQ(as_f64(a.bits), as_f64(b.bits))
-                           : u.Eq(a.bits, b.bits);
+          const ValueType lt = program.code[inst.lhs].type;
+          const ValueType rt = program.code[inst.rhs].type;
+          const bool cmp_f64 =
+              (is_f64 || lt == ValueType::kDouble || rt == ValueType::kDouble);
+          Val* eq = cmp_f64 ? u.b.CreateFCmpOEQ(to_f64(a.bits, lt),
+                                                to_f64(b.bits, rt))
+                            : u.Eq(a.bits, b.bits);
           Val* make_null = u.Or(a.is_null, u.And(u.Not(b.is_null), eq));
-          vals[i] = {u.Sel(make_null, u.I64(0), a.bits), make_null};
+          Val* ab = coerce_bits(a.bits, lt, inst.type);
+          vals[i] = {u.Sel(make_null, u.I64(0), ab), make_null};
           break;
         }
         case K::kBinary: {
@@ -31427,16 +31483,18 @@ bool CodegenBuilder::EmitEncodedStage(
             vals[i] = {u.Z64(res_t), u.Not(u.Or(res_t, res_f))};
             break;
           }
+          const ValueType lt = program.code[inst.lhs].type;
+          const ValueType rt = program.code[inst.rhs].type;
           const bool op_f64 =
-              (program.code[inst.lhs].type == ValueType::kDouble);
+              (is_f64 || lt == ValueType::kDouble || rt == ValueType::kDouble);
           if (inst.op == BO::kIsDistinctFrom ||
               inst.op == BO::kIsNotDistinctFrom) {
             Val* both_n = u.And(a.is_null, b.is_null);
             Val* both_v = u.And(u.Not(a.is_null), u.Not(b.is_null));
             Val* veq = nullptr;
             if (op_f64) {
-              Val* fa = as_f64(a.bits);
-              Val* fb = as_f64(b.bits);
+              Val* fa = to_f64(a.bits, lt);
+              Val* fb = to_f64(b.bits, rt);
               Val* both_nan =
                   u.And(u.b.CreateFCmpUNO(fa, fa), u.b.CreateFCmpUNO(fb, fb));
               veq = u.Or(both_nan, u.b.CreateFCmpOEQ(fa, fb));
@@ -31450,8 +31508,8 @@ bool CodegenBuilder::EmitEncodedStage(
           }
           Val* any_n = u.Or(a.is_null, b.is_null);
           if (op_f64) {
-            Val* fa = as_f64(a.bits);
-            Val* fb = as_f64(b.bits);
+            Val* fa = to_f64(a.bits, lt);
+            Val* fb = to_f64(b.bits, rt);
             switch (inst.op) {
               case BO::kAdd:
               case BO::kSubtract:
@@ -31535,8 +31593,15 @@ bool CodegenBuilder::EmitEncodedStage(
                     u.b.CreateCall(u.Intrinsic(iid, {u.i64}), {a.bits, b.bits});
                 Val* rv = u.b.CreateExtractValue(res, 0);
                 Val* ovf = u.b.CreateExtractValue(res, 1);
+                Val* bad_i = ovf;
+                if (inst.type == ValueType::kDate) {
+                  Val* out_date =
+                      u.Or(u.b.CreateICmpSLT(rv, u.I64(U64(kDateMinDays))),
+                           u.b.CreateICmpSGT(rv, u.I64(U64(kDateMaxDays))));
+                  bad_i = u.Or(bad_i, out_date);
+                }
                 auto* ok_bb = u.BB(cur_fn, "es.iok");
-                u.b.CreateCondBr(u.And(act, u.And(u.Not(any_n), ovf)),
+                u.b.CreateCondBr(u.And(act, u.And(u.Not(any_n), bad_i)),
                                  cur_err_bb, ok_bb, u.UnlikelyWeights());
                 u.b.SetInsertPoint(ok_bb);
                 vals[i] = {u.Sel(any_n, u.I64(0), rv), any_n};
