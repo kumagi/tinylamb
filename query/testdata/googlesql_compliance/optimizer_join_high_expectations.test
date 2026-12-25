@@ -111,10 +111,11 @@ ARRAY<STRUCT<customer_id INT64, region_id INT64>>[
 ==
 
 # M6: the null-rejecting WHERE collapses the LEFT join to an inner join
-# (statement-level reduction). With calibrated scan/HashJoin costs, inner
-# PartitionedHashJoin + 2-row BufferedSort beats MergeJoin on this 4x6 fixture.
+# (statement-level reduction). With IndexStats leaf-page I/O priced on
+# unfiltered IndexScans, 2-row PK LookupJoin into opt_customers beats building
+# a PartitionedHashJoin over all 4 customer rows.
 [mode=explain]
-[plan_contains=PartitionedHashJoin]
+[plan_contains=LookupJoin: right=opt_customers]
 [plan_not_contains=type=left]
 [plan_not_contains=LeftHashJoin]
 [name=null_rejecting_where_reduces_left_join_to_inner]

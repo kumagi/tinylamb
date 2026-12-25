@@ -116,13 +116,12 @@ GROUP BY c.region_id ORDER BY c.region_id
 ARRAY<STRUCT<region_id INT64, qty INT64>>[{10, 22}, {20, 12}, {30, 2}]
 ==
 
-# Future: TopN before LateDimensionLookup
-# TopN pushes below the join; with sort materialization priced symmetrically
-# against HashJoin, PartitionedHashJoin beats sorting the unsorted fact side
-# on this 4x2 join.
+# TopN(limit=2) pushes below the join onto opt_fact_sales; with IndexStats
+# leaf-page I/O priced on unfiltered IndexScans, 2-row PK LookupJoin into
+# opt_dim_customer beats scanning the dimension into PartitionedHashJoin.
 [mode=explain]
 [plan_contains=TopN (limit=2]
-[plan_contains=PartitionedHashJoin]
+[plan_contains=LookupJoin: right=opt_dim_customer]
 [name=topn_fact_measure_delays_dimension_lookup]
 SELECT f.sale_id, c.tier, f.revenue
 FROM opt_fact_sales f JOIN opt_dim_customer c
