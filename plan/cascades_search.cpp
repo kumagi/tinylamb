@@ -1332,15 +1332,29 @@ bool ExtractProvidedOrderingImpl(const Memo& memo, const Group& grp,
           if (!IsCol(cols[i].expression)) {
             continue;
           }
-          const auto src_id =
-              memo.ResolveColumnId(ColOf(cols[i].expression), &grp.relations);
+          const Col& src_col = ColOf(cols[i].expression);
+          auto resolve_proj_col =
+              [&](const Col& c) -> std::optional<plan_ir::ColumnId> {
+            auto id = memo.ResolveColumnId(c, &grp.relations);
+            if (!id.has_value() && !c.schema.empty() &&
+                grp.relations.size() == 1) {
+              const std::string& rel = grp.relations.front();
+              const auto& tschemas = memo.GetTableSchemas();
+              if (const auto sit = tschemas.find(rel);
+                  sit != tschemas.end() &&
+                  IdentifierEquals(sit->second.Name(), c.schema)) {
+                id = memo.ResolveColumnId(Col(rel, c.name), &grp.relations);
+              }
+            }
+            return id;
+          };
+          const auto src_id = resolve_proj_col(src_col);
           if (!src_id.has_value() || *src_id != ck.column) {
             continue;
           }
           const Col out_col = i < psc.ColumnCount() ? psc.GetColumn(i).Name()
                                                     : Col("", cols[i].name);
-          if (const auto out_id =
-                  memo.ResolveColumnId(out_col, &grp.relations)) {
+          if (const auto out_id = resolve_proj_col(out_col)) {
             out->push_back(ColumnOrderKeySpec{*out_id, ck.ascending,
                                               ck.nulls_first, ck.collation});
             mapped = true;

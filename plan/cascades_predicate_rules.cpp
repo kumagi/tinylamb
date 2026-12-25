@@ -231,20 +231,43 @@ std::optional<std::vector<std::string>> UnionOutputColumnNames(
   return out;
 }
 
-std::optional<Expression> RemapUnionExprToBranch(
+namespace {
+
+std::optional<Expression> RemapUnionExprToBranchImpl(
     const Expression& node, const std::vector<std::string>& union_col_names,
     const std::vector<NamedExpression>& branch_cols, bool require_safe_eval,
-    const std::vector<NamedExpression>* allowed_agg_aliases) {
+    const std::vector<NamedExpression>* allowed_agg_aliases,
+    bool allow_count_star) {
   if (!node) {
     return node;
   }
   if (node->Type() != Tag::kColumnValue) {
-    return MapKids(node, [&](const Expr& k) {
-      return RemapUnionExprToBranch(k, union_col_names, branch_cols,
-                                    require_safe_eval, allowed_agg_aliases);
-    });
+    const bool is_count_agg =
+        node->Type() == Tag::kAggregateExp &&
+        node->AsAggregateExpression().GetType() == AggregationType::kCount;
+    auto kids = ExpressionChildren(node);
+    if (kids.empty()) {
+      return node;
+    }
+    bool changed = false;
+    for (size_t i = 0; i < kids.size(); ++i) {
+      auto rk = RemapUnionExprToBranchImpl(
+          kids[i], union_col_names, branch_cols, require_safe_eval,
+          allowed_agg_aliases, is_count_agg && i == 0);
+      if (!rk) {
+        return std::nullopt;
+      }
+      if (rk->get() != kids[i].get()) {
+        kids[i] = std::move(*rk);
+        changed = true;
+      }
+    }
+    return changed ? WithExpressionChildren(node, std::move(kids)) : node;
   }
   const Col& col = ColOf(node);
+  if (allow_count_star && col.schema.empty() && col.name == "*") {
+    return node;
+  }
   auto eq = [&](const Str& s) { return IdentifierEquals(s, col.name); };
   const auto it = rg::find_if(union_col_names, eq);
   if (it == union_col_names.end()) {
@@ -268,10 +291,21 @@ std::optional<Expression> RemapUnionExprToBranch(
   return rep && (!require_safe_eval || rep_safe) ? OptExpr(rep) : std::nullopt;
 }
 
+}  // namespace
+
+std::optional<Expression> RemapUnionExprToBranch(
+    const Expression& node, const std::vector<std::string>& union_col_names,
+    const std::vector<NamedExpression>& branch_cols, bool require_safe_eval,
+    const std::vector<NamedExpression>* allowed_agg_aliases) {
+  return RemapUnionExprToBranchImpl(node, union_col_names, branch_cols,
+                                    require_safe_eval, allowed_agg_aliases,
+                                    /*allow_count_star=*/false);
+}
+
 namespace {
 
 void InListToSemiJoin(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
-  constexpr size_t kMinInExpElements = 16;
+  constexpr size_t kMinInExpElements = 3;
   constexpr size_t kMinOrElements = 3;
   const bool is_scan = expr.operation == Op::kScan;
   Expr raw_pred;

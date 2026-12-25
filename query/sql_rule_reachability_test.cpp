@@ -281,6 +281,15 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       "WITH c AS (SELECT id, k, v FROM t) "
       "SELECT c1.id, c2.v FROM c c1 JOIN c c2 ON c1.k = c2.k "
       "WHERE c1.id = 1 AND c2.id = 2",
+      // Live SQL coverage for aggregate_union_transpose,
+      // self_join_agg_to_window, and 3..15 element IN/OR in_list_to_semi_join.
+      "SELECT k, COUNT(*) FROM (SELECT k, v FROM t UNION ALL "
+      "SELECT k, v FROM u) s GROUP BY k",
+      "SELECT t.id, t.v FROM t JOIN "
+      "(WITH base AS (SELECT k, v FROM t) "
+      "SELECT k, AVG(v) AS avg_v FROM base GROUP BY k) d "
+      "ON t.k = d.k WHERE t.v > d.avg_v",
+      "SELECT id FROM t WHERE k IN (1, 2, 3, 4)",
   };
   ExplainCapture capture;
   auto ctx = database_->BeginReadOnlyContext();
@@ -290,23 +299,11 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
   }
   ASSERT_SUCCESS(ctx.PreCommit());
 
-  const std::set<std::string> kPendingWaveDSingleMemo = {
-      "self_join_agg_to_window",
-  };
-  // ExecuteSetOperation and TryOptimizeLogicalSelect route set-operation trees
-  // and non-recursive WITH CTEs through OptimizeLogical, making
-  // union_to_union_all_plus_distinct, setop_to_existence_join, and
-  // cte_inline_consumer live from SQL.
-  // Optimizer::Optimize only receives LO::kUnionAll via or_to_union (no
-  // kAggregation above it); OptimizeGrouping currently falls back to
-  // try_build_grouped_pipeline on LEFT JOIN + OR, leaving or_to_union below
-  // the core without kAggregation.
-  const std::set<std::string> kPendingWaveDUnionAgg = {
-      "aggregate_union_transpose",
-  };
+  const std::set<std::string> kPendingWaveDSingleMemo = {};
+  const std::set<std::string> kPendingWaveDUnionAgg = {};
   const std::set<std::string> kShadowedByJoinEnumeration = {};
-  ASSERT_EQ(kPendingWaveDSingleMemo.size(), 1U);
-  ASSERT_EQ(kPendingWaveDUnionAgg.size(), 1U);
+  ASSERT_EQ(kPendingWaveDSingleMemo.size(), 0U);
+  ASSERT_EQ(kPendingWaveDUnionAgg.size(), 0U);
   ASSERT_EQ(kShadowedByJoinEnumeration.size(), 0U);
 
   const auto cbo_names = cascades::RuleSet::Default().Names();
@@ -763,6 +760,73 @@ TEST_F(SqlRuleReachabilityTest,
       << cte_plan.all_text;
   ASSERT_EQ(cte_rows.size(), 1U);
   EXPECT_EQ(cte_rows[0][0], Value(int64_t{2}));
+  ASSERT_SUCCESS(ctx.PreCommit());
+}
+
+TEST_F(SqlRuleReachabilityTest,
+       LiveSqlUnblocksAggUnionTransposeSelfJoinWindowAndMidInList) {
+  auto ctx = database_->BeginReadOnlyContext();
+  auto run_rows = [&](std::string_view sql) {
+    std::vector<Row> rows;
+    StatusOr<Executor> prep = engine_->Prepare(ctx, sql);
+    EXPECT_EQ(prep.GetStatus(), Status::kSuccess) << sql << "\n"
+                                                  << engine_->LastError();
+    if (!prep.HasValue()) {
+      return rows;
+    }
+    Row r;
+    while (prep.Value()->Next(&r, nullptr)) {
+      rows.push_back(std::move(r));
+      r = Row();
+    }
+    EXPECT_EQ(prep.Value()->GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  };
+
+  // 1) aggregate_union_transpose fires from live SQL and returns exact rows.
+  const std::string_view agg_union_sql =
+      "SELECT k, COUNT(*) AS cnt, SUM(v) AS tot "
+      "FROM (SELECT k, v FROM t UNION ALL SELECT k, v FROM u) s "
+      "GROUP BY k ORDER BY k";
+  ExplainCapture agg_union_cap;
+  Explain(ctx, agg_union_sql, &agg_union_cap);
+  EXPECT_TRUE(agg_union_cap.applied_rules.contains("aggregate_union_transpose"))
+      << agg_union_cap.all_text;
+  const auto agg_union_rows = run_rows(agg_union_sql);
+  ASSERT_EQ(agg_union_rows.size(), 5U);
+  EXPECT_EQ(agg_union_rows[0][0], Value(int64_t{1}));
+  EXPECT_EQ(agg_union_rows[0][1], Value(int64_t{16}));
+
+  // 2) self_join_agg_to_window fires from live SQL and returns exact rows.
+  const std::string_view self_win_sql =
+      "SELECT t.id, t.v FROM t JOIN "
+      "(WITH base AS (SELECT k, v FROM t) "
+      "SELECT k, AVG(v) AS avg_v FROM base GROUP BY k) d "
+      "ON t.k = d.k WHERE t.v > d.avg_v ORDER BY t.id";
+  ExplainCapture self_win_cap;
+  Explain(ctx, self_win_sql, &self_win_cap);
+  EXPECT_TRUE(self_win_cap.applied_rules.contains("self_join_agg_to_window"))
+      << self_win_cap.all_text;
+  const auto self_win_rows = run_rows(self_win_sql);
+  EXPECT_EQ(self_win_rows.size(), 20U);
+
+  // 3) 3..15 element IN list and 4-way OR folded by or_equalities_to_in fire
+  //    in_list_to_semi_join from live SQL.
+  const std::string_view mid_in_sql =
+      "SELECT id FROM t WHERE k IN (1, 2, 3) ORDER BY id";
+  const std::string_view mid_or_sql =
+      "SELECT id FROM t WHERE k = 1 OR k = 2 OR k = 3 ORDER BY id";
+  ExplainCapture mid_in_cap;
+  ExplainCapture mid_or_cap;
+  Explain(ctx, mid_in_sql, &mid_in_cap);
+  Explain(ctx, mid_or_sql, &mid_or_cap);
+  EXPECT_TRUE(mid_in_cap.applied_rules.contains("in_list_to_semi_join"))
+      << mid_in_cap.all_text;
+  EXPECT_TRUE(mid_or_cap.applied_rules.contains("in_list_to_semi_join"))
+      << mid_or_cap.all_text;
+  EXPECT_EQ(run_rows(mid_in_sql), run_rows(mid_or_sql));
+  EXPECT_EQ(run_rows(mid_in_sql).size(), 24U);
+
   ASSERT_SUCCESS(ctx.PreCommit());
 }
 

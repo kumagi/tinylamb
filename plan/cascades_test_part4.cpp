@@ -137,7 +137,7 @@ TEST(CascadesTest, InListToSemiJoinSupportsLargeInExpAndScanFilter) {
         });
   };
 
-  // < 16 non-null elements on kInExp is skipped.
+  // < 3 non-null elements on kInExp is skipped.
   {
     Memo m;
     m.SetTableSchemas({{"t1", sc}});
@@ -146,10 +146,28 @@ TEST(CascadesTest, InListToSemiJoinSupportsLargeInExpAndScanFilter) {
     m.AddExpression(sel,
                     LogicalExpression{.operation = LogicalOperator::kSelection,
                                       .children = {scan},
-                                      .predicate = make_in(15, true)});
+                                      .predicate = make_in(2, true)});
     SearchEngine se(std::move(m), RuleSet::Default());
     se.ExploreForTest(sel);
     EXPECT_FALSE(has_semi(se.GetMemo(), sel));
+  }
+
+  // 3..15 non-null elements (closing the or_equalities_to_in gap) fire
+  // in_list_to_semi_join.
+  for (size_t n : {size_t{3}, size_t{7}, size_t{15}}) {
+    Memo m;
+    m.SetTableSchemas({{"t1", sc}});
+    const GroupId scan = m.Build({"t1"});
+    const GroupId sel = m.EnsureDerivedGroup({"t1"}, "mid_in");
+    m.AddExpression(sel,
+                    LogicalExpression{.operation = LogicalOperator::kSelection,
+                                      .children = {scan},
+                                      .predicate = make_in(n, true)});
+    SearchEngine se(std::move(m), RuleSet::Default());
+    se.ExploreForTest(sel);
+    EXPECT_TRUE(se.AppliedRuleNames().contains("in_list_to_semi_join"))
+        << "n=" << n;
+    EXPECT_TRUE(has_semi(se.GetMemo(), sel)) << "n=" << n;
   }
 
   // >= 16 non-null elements (plus NULL) with a safe residual on kScan filter.
@@ -9944,6 +9962,101 @@ TEST(CascadesTest, Stage1bIdempotentOuterJoinElimAndCompositePkSelfJoinRemap) {
       EXPECT_EQ(tree.root->relations, (std::vector<std::string>{"t1", "t2"}));
     }
   }
+}
+
+TEST(CascadesTest, SelfJoinAggToWindowMatchesDirectJoinAndCteWrapper) {
+  Memo memo;
+  (void)memo.Build({"s", "s_1", "d"});
+  const Schema sales_schema(
+      "sales", {Column("g", ValueType::kInt64), Column("v", ValueType::kInt64),
+                Column("id", ValueType::kInt64)});
+  const Schema cte_schema("", {Column("g", ValueType::kInt64),
+                               Column("avg_v", ValueType::kDouble)});
+  memo.SetTableSchemas(
+      {{"s", sales_schema}, {"s_1", sales_schema}, {"d", cte_schema}});
+  const GroupId gs = memo.EnsureGroup({"s"});
+  memo.AddExpression(
+      gs, LogicalExpression{.operation = LogicalOperator::kScan, .table = "s"});
+  const GroupId gb_scan = memo.EnsureGroup({"s_1"});
+  memo.AddExpression(
+      gb_scan,
+      LogicalExpression{.operation = LogicalOperator::kScan, .table = "s_1"});
+  const GroupId gb_pba = memo.EnsureDerivedGroup({"s_1"}, "proj_below_agg:s_1");
+  memo.AddExpression(
+      gb_pba,
+      LogicalExpression{
+          .operation = LogicalOperator::kProjection,
+          .children = {gb_scan},
+          .target_list = {
+              NamedExpression("", ColumnValueExp(ColumnName("s_1", "g"))),
+              NamedExpression("", ColumnValueExp(ColumnName("s_1", "v")))}});
+  const GroupId gb_agg = memo.EnsureDerivedGroup({"s_1"}, "b_agg");
+  memo.AddExpression(
+      gb_agg, LogicalExpression{
+                  .operation = LogicalOperator::kAggregation,
+                  .children = {gb_pba},
+                  .target_list = {NamedExpression(
+                      "__gw_agg_0",
+                      AggregateExpressionExp(
+                          AggregationType::kAvg,
+                          ColumnValueExp(ColumnName("s_1", "v")), false))},
+                  .grouping_sets = {ColumnValueExp(ColumnName("s_1", "g"))}});
+  const GroupId gb_proj = memo.EnsureDerivedGroup({"s_1"}, "b_proj");
+  memo.AddExpression(
+      gb_proj,
+      LogicalExpression{
+          .operation = LogicalOperator::kProjection,
+          .children = {gb_agg},
+          .target_list = {
+              NamedExpression("g", ColumnValueExp(ColumnName("s_1", "g"))),
+              NamedExpression("avg_v",
+                              ColumnValueExp(ColumnName("", "__gw_agg_0")))}});
+  const GroupId gd_cte = memo.EnsureDerivedGroup({"d"}, "cte_d");
+  memo.AddExpression(
+      gd_cte, LogicalExpression{.operation = LogicalOperator::kCteConsumer,
+                                .children = {gb_proj},
+                                .table = "d",
+                                .cte_id = plan_ir::CteId{1}});
+  // Predicate lives directly on kJoin (no enclosing kSelection).
+  const GroupId j = memo.EnsureDerivedGroup({"d", "s"}, "direct_join");
+  memo.AddExpression(
+      j,
+      LogicalExpression{
+          .operation = LogicalOperator::kJoin,
+          .children = {gs, gd_cte},
+          .predicate = BinaryExpressionExp(
+              BinaryExpressionExp(ColumnValueExp(ColumnName("s", "g")),
+                                  BinaryOperation::kEquals,
+                                  ColumnValueExp(ColumnName("d", "g"))),
+              BinaryOperation::kAnd,
+              BinaryExpressionExp(ColumnValueExp(ColumnName("s", "v")),
+                                  BinaryOperation::kGreaterThan,
+                                  ColumnValueExp(ColumnName("d", "avg_v"))))});
+  const GroupId proj = memo.EnsureDerivedGroup({"d", "s"}, "root_proj");
+  memo.AddExpression(
+      proj,
+      LogicalExpression{
+          .operation = LogicalOperator::kProjection,
+          .children = {j},
+          .target_list = {
+              NamedExpression("id", ColumnValueExp(ColumnName("s", "id"))),
+              NamedExpression("v", ColumnValueExp(ColumnName("s", "v")))}});
+
+  SearchEngine search(std::move(memo), RuleSet::Default());
+  search.ExploreForTest(proj);
+  EXPECT_TRUE(search.AppliedRuleNames().contains("self_join_agg_to_window"));
+  bool found_win_alt = false;
+  for (const auto& pe : search.GetMemo().Get(proj).expressions) {
+    if (pe.operation == LogicalOperator::kProjection &&
+        pe.children.size() == 1 &&
+        search.GetMemo()
+            .Get(pe.children[0])
+            .tag.starts_with("self_join_win_sel:")) {
+      found_win_alt = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_win_alt);
 }
 
 }  // namespace tinylamb::cascades

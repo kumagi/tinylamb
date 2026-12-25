@@ -4758,11 +4758,17 @@ size_t SimplifyProjectionsRec(const Memo& m,
           break;
         }
         for (NE& t : tl) {
+          const Str fallback_name = t.name.empty() && rd::IsCol(t.expression)
+                                        ? rd::ColOf(t.expression).name
+                                        : Str{};
           auto rm =
               rd::RemapUnionExprToBranch(t.expression, *names, *bo, false);
           if (!rm) {
             ok = false;
             break;
+          }
+          if (t.name.empty() && !fallback_name.empty()) {
+            t.name = fallback_name;
           }
           t.expression = std::move(*rm);
         }
@@ -8104,7 +8110,242 @@ bool CollectCteReferencedColumns(  // NOLINT(misc-no-recursion)
   return true;
 }
 
-size_t OptimizeCteAnchorNode(const Memo& m, NodePtr& node) {
+bool TryUnwrapSingleRefCteConsumer(const Memo& m,
+                                   const std::vector<AntiAncestor>& ancestors,
+                                   NodePtr& anchor, NodePtr* cslot,
+                                   NodePtr& prod_body, const Expr& cfilter) {
+  if (!anchor || !cslot || !*cslot || !prod_body ||
+      prod_body->relations.empty() || prod_body->sample_barrier) {
+    return false;
+  }
+  const LogicalNode& cons = **cslot;
+  if (cons.relations.size() != 1) {
+    return false;
+  }
+  const Str alias = cons.relations[0];
+  if (alias.empty() || anchor->kids[1]->relations.size() != 1 ||
+      anchor->kids[1]->relations[0] != alias) {
+    return false;
+  }
+  // Only unwrap when ancestors up to the enclosing kCteProducer (or root)
+  // inherit relations without sibling disjointness hazards or outer alias refs.
+  for (size_t i = ancestors.size(); i-- > 0;) {
+    const LogicalNode& an = *ancestors[i].node;
+    const LO aop = an.expr.operation;
+    if (aop == LO::kCteProducer) {
+      break;
+    }
+    if (aop == LO::kCteAnchor && ancestors[i].child_idx == 1) {
+      continue;
+    }
+    if (rd::IsSetOp(aop)) {
+      continue;
+    }
+    return false;
+  }
+  std::vector<Col> prod_cols;
+  if (!ResolveCteProducerOutputCols(m, *prod_body, &prod_cols) ||
+      prod_cols.empty()) {
+    return false;
+  }
+  if (rd::IsSetOp(prod_body->expr.operation)) {
+    for (Col& pc : prod_cols) {
+      pc.schema.clear();
+    }
+  }
+  std::unordered_map<Str, Col> by_name;
+  by_name.reserve(prod_cols.size());
+  for (const Col& pc : prod_cols) {
+    if (pc.name.empty() || pc.name == "*") {
+      return false;
+    }
+    if (!by_name.emplace(AsciiToLower(pc.name), pc).second) {
+      return false;
+    }
+  }
+  Expr translated_cfilter;
+  if (cfilter) {
+    translated_cfilter =
+        TranslateConsumerExprToProducer(m, cfilter, alias, *prod_body);
+    if (!translated_cfilter) {
+      return false;
+    }
+  }
+  // Collect the unary spine from anchor->kids[1] down to cons (exclusive).
+  std::vector<LogicalNode*> spine;
+  for (LogicalNode* cur = anchor->kids[1].get(); cur != &cons;) {
+    if (cur == nullptr || cur->kids.size() != 1 || !cur->kids[0] ||
+        cur->relations.size() != 1 || cur->relations[0] != alias) {
+      return false;
+    }
+    const LO op = cur->expr.operation;
+    if (!rd::OneOf(op, LO::kSelection, LO::kProjection, LO::kAggregation,
+                   LO::kSort, LO::kTopN, LO::kLimit, LO::kDistinct,
+                   LO::kWindow)) {
+      return false;
+    }
+    if (cur->expr.output_schema.ColumnCount() > 0 &&
+        SchemaMentionsRels(cur->expr.output_schema, StrSet{alias})) {
+      return false;
+    }
+    spine.push_back(cur);
+    cur = cur->kids[0].get();
+  }
+  auto rewrite_expr = [&](const Expr& root_e) -> std::optional<Expr> {
+    if (!root_e) {
+      return root_e;
+    }
+    if (ExpressionContainsQuery(root_e)) {
+      return std::nullopt;
+    }
+    bool ok = true;
+    auto walk = [&](auto&& self, const Expr& cur,
+                    bool allow_count_star) -> Expr {
+      if (!cur || !ok) {
+        return cur;
+      }
+      if (cur->Type() == TT::kColumnValue) {
+        const Col& c = rd::ColOf(cur);
+        if (c.name == "*") {
+          if (allow_count_star && c.schema.empty()) {
+            return cur;
+          }
+          ok = false;
+          return cur;
+        }
+        if (!c.schema.empty() && IdentifierEquals(c.schema, alias)) {
+          const auto it = by_name.find(AsciiToLower(c.name));
+          if (it == by_name.end()) {
+            ok = false;
+            return cur;
+          }
+          return ColumnValueExp(it->second);
+        }
+        return cur;
+      }
+      auto kids = ExpressionChildren(cur);
+      if (kids.empty()) {
+        return cur;
+      }
+      const bool is_count_agg =
+          cur->Type() == TT::kAggregateExp &&
+          cur->AsAggregateExpression().GetType() == AT::kCount;
+      bool changed = false;
+      for (size_t ki = 0; ki < kids.size(); ++ki) {
+        Expr nk = self(self, kids[ki], is_count_agg && ki == 0);
+        if (!ok) {
+          return cur;
+        }
+        if (nk.get() != kids[ki].get()) {
+          kids[ki] = std::move(nk);
+          changed = true;
+        }
+      }
+      return changed ? WithExpressionChildren(cur, std::move(kids)) : cur;
+    };
+    Expr out = walk(walk, root_e, /*allow_count_star=*/false);
+    return ok ? std::optional<Expr>(std::move(out)) : std::nullopt;
+  };
+  // Validate all expressions in the spine before mutating anything.
+  for (const LogicalNode* sp : spine) {
+    const LE& e = sp->expr;
+    if ((sp->scan_filter && !rewrite_expr(sp->scan_filter)) ||
+        (rd::HasPred(e) && !rewrite_expr(*e.predicate)) ||
+        (e.demand_guard && !rewrite_expr(*e.demand_guard))) {
+      return false;
+    }
+    for (const NE& t : e.target_list) {
+      if (!rewrite_expr(t.expression)) {
+        return false;
+      }
+    }
+    for (const Expr& g : e.grouping_sets) {
+      if (!rewrite_expr(g)) {
+        return false;
+      }
+    }
+    for (const Expr& p : e.partition_by) {
+      if (!rewrite_expr(p)) {
+        return false;
+      }
+    }
+  }
+  // Commit: attach translated filter, rewrite spine expressions, swap *cslot
+  // with prod_body, and refresh relations up through ancestors.
+  if (translated_cfilter) {
+    prod_body = MakeSelNode(std::move(prod_body), std::move(translated_cfilter),
+                            "cte-1ref-filter:", cons.branch_local);
+  }
+  PropagateFlags(*prod_body, cons.branch_local, cons.sample_barrier);
+  const StrVec new_rels = prod_body->relations;
+  for (LogicalNode* sp : spine) {
+    LE& e = sp->expr;
+    const auto apply = [&](Expr& slot) {
+      if (slot) {
+        slot = *rewrite_expr(slot);
+      }
+    };
+    apply(sp->scan_filter);
+    if (rd::HasPred(e)) {
+      apply(*e.predicate);
+    }
+    if (e.demand_guard) {
+      apply(*e.demand_guard);
+    }
+    for (NE& t : e.target_list) {
+      const Str orig_col_name =
+          (e.operation == LO::kProjection && t.name.empty() &&
+           rd::IsCol(t.expression) &&
+           IdentifierEquals(rd::ColOf(t.expression).schema, alias))
+              ? rd::ColOf(t.expression).name
+              : Str{};
+      apply(t.expression);
+      if (!orig_col_name.empty() && t.name.empty()) {
+        t.name = orig_col_name;
+      }
+    }
+    for (Expr& g : e.grouping_sets) {
+      apply(g);
+    }
+    for (Expr& p : e.partition_by) {
+      apply(p);
+    }
+    sp->relations = new_rels;
+    sp->is_base_group = false;
+  }
+  *cslot = std::move(prod_body);
+  const bool bl = anchor->branch_local;
+  const bool sb = anchor->sample_barrier;
+  anchor = std::move(anchor->kids[1]);
+  PropagateFlags(*anchor, bl, sb);
+  for (size_t i = ancestors.size(); i-- > 0;) {
+    LogicalNode& an = *ancestors[i].node;
+    const LO aop = an.expr.operation;
+    if (aop == LO::kCteProducer) {
+      an.relations = an.kids[0]->relations;
+      an.is_base_group = false;
+      break;
+    }
+    if (aop == LO::kCteAnchor && ancestors[i].child_idx == 1) {
+      an.relations = an.kids[1]->relations;
+      an.is_base_group = false;
+    } else if (rd::IsSetOp(aop)) {
+      StrVec u;
+      for (const auto& k : an.kids) {
+        if (k) {
+          u = rd::UnionRels(u, k->relations);
+        }
+      }
+      an.relations = std::move(u);
+      an.is_base_group = false;
+    }
+  }
+  return true;
+}
+
+size_t OptimizeCteAnchorNode(const Memo& m,
+                             const std::vector<AntiAncestor>& ancestors,
+                             NodePtr& node) {
   if (!node || node->expr.operation != LO::kCteAnchor ||
       node->kids.size() != 2 || !node->kids[0] || !node->kids[1] ||
       node->kids[0]->expr.operation != LO::kCteProducer ||
@@ -8150,6 +8391,10 @@ size_t OptimizeCteAnchorNode(const Memo& m, NodePtr& node) {
     const Expr cfilter = std::move(cons->scan_filter);
     cons->scan_filter.reset();
     cons->is_base_group = false;
+    if (TryUnwrapSingleRefCteConsumer(m, ancestors, node, cslot, prod_body,
+                                      cfilter)) {
+      return 1;
+    }
     bool keep_outer_sel = false;
     if (cfilter) {
       const Str alias =
@@ -9037,14 +9282,16 @@ size_t OptimizeCteAnchorNode(const Memo& m, NodePtr& node) {
 }
 
 size_t SimplifySetopsUnnestCteRec(
-    const Memo& m, NodePtr& node,
-    bool sample_safe) {  // NOLINT(misc-no-recursion)
+    const Memo& m, NodePtr& node, bool sample_safe,
+    std::vector<AntiAncestor>& ancestors) {  // NOLINT(misc-no-recursion)
   if (!node || node->expr.operation == LO::kEmpty) {
     return 0;
   }
   size_t rw = 0;
-  for (auto& kid : node->kids) {
-    rw += SimplifySetopsUnnestCteRec(m, kid, sample_safe);
+  for (size_t i = 0; i < node->kids.size(); ++i) {
+    ancestors.push_back(AntiAncestor{.node = node.get(), .child_idx = i});
+    rw += SimplifySetopsUnnestCteRec(m, node->kids[i], sample_safe, ancestors);
+    ancestors.pop_back();
   }
   const LO op = node->expr.operation;
 
@@ -9377,7 +9624,7 @@ size_t SimplifySetopsUnnestCteRec(
   // Reverse-topological Orca CTE RBO (dead prune, 1-ref inline, column prune,
   // safe disjunctive predicate pushdown).
   if (node->expr.operation == LO::kCteAnchor) {
-    rw += OptimizeCteAnchorNode(m, node);
+    rw += OptimizeCteAnchorNode(m, ancestors, node);
   }
   return rw;
 }
@@ -9506,7 +9753,9 @@ PassManager<LogicalTree> BuildLogicalTreePassManager(
   });
   add("simplify_setops_unnest_cte",
       [sample_safe](LogicalTree& t) -> StatusOr<size_t> {
-        return SimplifySetopsUnnestCteRec(ContextMemo(t), t.root, sample_safe);
+        std::vector<AntiAncestor> ancestors;
+        return SimplifySetopsUnnestCteRec(ContextMemo(t), t.root, sample_safe,
+                                          ancestors);
       });
   return pm;
 }
