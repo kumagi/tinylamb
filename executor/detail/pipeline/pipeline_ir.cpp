@@ -354,6 +354,7 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.operator_budget_bytes = OperatorBudgetBytes();
   m.native_stages = native_stages;
   m.interpreted_stages = interpreted_stages;
+  m.fused_reduce_stages = fused_reduce_stages;
   m.lamb_dict_jit_batches =
       lamb_dict_jit_batches.load(std::memory_order_relaxed);
   m.lamb_rle_jit_batches = lamb_rle_jit_batches.load(std::memory_order_relaxed);
@@ -797,7 +798,9 @@ constexpr JitBatchKernel::Calls kBatchCalls{
     }};
 
 JitBatchKernel LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
-                          bool reusable = false) {
+                          bool reusable = false,
+                          const PipelineSink* sink = nullptr,
+                          size_t* fused_reduce_spans_out = nullptr) {
   using Input = JitBatchKernel::Input;
   std::vector<Input> inputs;
   inputs.reserve(ops.size());
@@ -809,8 +812,12 @@ JitBatchKernel LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
       inputs.push_back(op->SupportsSelectionInput() ? Input::kSelection
                                                     : Input::kDense);
   }
-  if (ops.size() >= 2) {
-    std::vector<FusionNodeDesc> descs(ops.size());
+  const bool has_reduce_sink =
+      sink != nullptr && sink->SupportsSelectionInput() &&
+      dynamic_cast<const OocGroupAggSink*>(sink) != nullptr;
+  size_t fused_reduce_spans = 0;
+  if (ops.size() >= 2 || (has_reduce_sink && !ops.empty())) {
+    std::vector<FusionNodeDesc> descs(ops.size() + (has_reduce_sink ? 1U : 0U));
     uint32_t prev = FusionNodeDesc::kNoProducer;
     const FilterOp* prev_filter = nullptr;
     for (size_t i = 0; i < ops.size(); ++i) {
@@ -836,13 +843,24 @@ JitBatchKernel LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
       prev = static_cast<uint32_t>(i);
       prev_filter = cur_filter;
     }
-    // Each FusionSpan currently dispatches individual FilterOp -> ProjectOp
-    // pairs (skipping intervening kPassThrough ops), not yet a single
-    // multi-Filter/Project StageProgram.
+    if (has_reduce_sink && prev != FusionNodeDesc::kNoProducer) {
+      FusionNodeDesc& sd = descs[ops.size()];
+      sd.domain_kind = DomainKind::kGroup;
+      sd.producer = prev;
+      sd.user_count = 1U;
+      sd.scalar_eligible = false;
+      sd.covers_input = true;
+      sd.terminal_reduce_sink = true;
+    }
+    // Plan maximal vertical fusion across FilterOp* -> [ProjectOp] ->
+    // [OocGroupAggSink], wiring every fusible FilterOp -> ProjectOp edge into
+    // a single fused StageProgram and passing selection-bearing tiles directly
+    // into selection-capable OocGroupAggSink without intermediate compaction.
     for (const FusionSpan& span : PlanMaximalFusion(descs)) {
-      if (span.node_count < 2U || span.end_node >= ops.size()) continue;
+      if (span.node_count < 2U) continue;
+      const size_t op_limit = std::min<size_t>(span.end_node + 1U, ops.size());
       uint32_t last_active = FusionNodeDesc::kNoProducer;
-      for (size_t i = span.begin_node; i <= span.end_node; ++i) {
+      for (size_t i = span.begin_node; i < op_limit; ++i) {
         if (inputs[i] == Input::kPassThrough) continue;
         if (last_active != FusionNodeDesc::kNoProducer &&
             descs[last_active].domain_kind == DomainKind::kSubset &&
@@ -851,7 +869,14 @@ JitBatchKernel LowerBatch(std::span<const OpPtr> ops, bool pull, bool dense,
         }
         last_active = static_cast<uint32_t>(i);
       }
+      if (has_reduce_sink && span.end_node == ops.size()) {
+        ++fused_reduce_spans;
+        dense = false;
+      }
     }
+  }
+  if (fused_reduce_spans_out != nullptr) {
+    *fused_reduce_spans_out = fused_reduce_spans;
   }
   return JitBatchKernel(inputs, pull, dense);
 }
@@ -1859,10 +1884,27 @@ struct StageFrame {
     if (!stage->source || !stage->sink)
       return StatusError(StatusCode::kRuntimeError,
                          "blocking pipeline stage missing source or sink");
+    size_t fused_reduce_spans = 0;
     code = compiled ? compiled
-                    : &local.emplace(
-                          LowerBatch(stage->operators, true,
-                                     !stage->sink->SupportsSelectionInput()));
+                    : &local.emplace(LowerBatch(
+                          stage->operators, true,
+                          !stage->sink->SupportsSelectionInput(), false,
+                          stage->sink.get(), &fused_reduce_spans));
+    const bool has_filter_op =
+        std::ranges::any_of(stage->operators, [](const OpPtr& op) {
+          return dynamic_cast<const FilterOp*>(op.get()) != nullptr;
+        });
+    if (const auto* agg_sink =
+            dynamic_cast<const OocGroupAggSink*>(stage->sink.get());
+        agg_sink != nullptr &&
+        (fused_reduce_spans > 0 || (compiled != nullptr && has_filter_op) ||
+         (stage->operators.empty() &&
+          dynamic_cast<const ParallelTableScanSource*>(stage->source.get()) !=
+              nullptr &&
+          static_cast<const ParallelTableScanSource*>(stage->source.get())
+              ->HasRowFilter()))) {
+      ++ctx->fused_reduce_stages;
+    }
     if (stage->operators.empty()) {
       if (auto rows = stage->source->TryExactUnfilteredRowCount(ctx)) {
         ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, exact,
@@ -2080,7 +2122,8 @@ void PipelineGraph::CompileRegionControl() {
   for (const auto& stage : stages) {
     batches.push_back(
         LowerBatch(stage.operators, true,
-                   !stage.sink || !stage.sink->SupportsSelectionInput(), true));
+                   !stage.sink || !stage.sink->SupportsSelectionInput(), true,
+                   stage.sink.get()));
   }
 }
 
@@ -4619,6 +4662,7 @@ std::string PipelineRunner::ExplainPipeline() const {
       << " lamb_agg_jit_attempts=" << m.lamb_agg_jit_attempts
       << " lamb_agg_fused_batches=" << m.lamb_agg_fused_batches
       << " lamb_group_jit_batches=" << m.lamb_group_jit_batches
+      << " fused_reduce_stages=" << m.fused_reduce_stages
       << " interpreted_stages=" << m.interpreted_stages
       << " legacy_source_ms=" << m.legacy_source_ms
       << " jit_compiles=" << m.jit_compiles
@@ -4722,6 +4766,7 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
          << " lamb_agg_jit_attempts=" << m.lamb_agg_jit_attempts
          << " lamb_agg_fused_batches=" << m.lamb_agg_fused_batches
          << " lamb_group_jit_batches=" << m.lamb_group_jit_batches
+         << " fused_reduce_stages=" << m.fused_reduce_stages
          << " interpreted_stages=" << m.interpreted_stages
          << " legacy_source_ms=" << m.legacy_source_ms
          << " jit_compiles=" << m.jit_compiles

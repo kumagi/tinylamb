@@ -5411,6 +5411,7 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
       const auto& n = nodes_[i];
       DomainKind dk = DomainKind::kBase;
       bool eligible = false;
+      bool terminal_reduce = false;
       if (n.op == HighOp::kScan || n.op == HighOp::kVectorScan ||
           n.op == HighOp::kIndexScan || n.op == HighOp::kIndexOnlyScan) {
         eligible = true;
@@ -5422,9 +5423,17 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         dk = DomainKind::kBase;
         eligible = true;
       } else if (n.op == HighOp::kReduce) {
-        // Even an ungrouped kReduce is a blocking aggregation boundary, not a
-        // multiplicity-weighted scalar pipeline domain.
+        // Bare Scan -> Reduce stays an unfused blocking boundary, while a
+        // Filter/Map -> Reduce chain closes a single-loop fused span.
         dk = DomainKind::kGroup;
+        if (n.Reduction() && n.inputs.size() == 1 &&
+            n.inputs.front().producer < i) {
+          const auto& prod = nodes_[n.inputs.front().producer];
+          terminal_reduce =
+              (prod.op == HighOp::kFilter && prod.FilterStage()) ||
+              (prod.op == HighOp::kMap && prod.ProjectionStage() &&
+               !prod.ProjectionStage()->items.empty());
+        }
       } else if (n.op == HighOp::kUnnest) {
         dk = DomainKind::kExpand;
       }
@@ -5438,6 +5447,7 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
           .shared_cte = n.shared_cte != 0,
           .has_regions = !n.regions.empty(),
           .covers_input = true,
+          .terminal_reduce_sink = terminal_reduce,
       });
     }
     passes_.stage_opt_fused_spans = PlanMaximalFusion(descs).size();

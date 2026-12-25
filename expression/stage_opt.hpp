@@ -492,6 +492,10 @@ struct FusionNodeDesc {
   bool shared_cte{false};
   bool has_regions{false};
   bool covers_input{true};
+  // D1/A1: allows a terminal `DomainKind::kGroup` Reduce/GroupAgg sink to close
+  // a fused `Scan -> Filter* -> Map* -> Reduce` single-loop span (never a
+  // scalar producer for downstream ops).
+  bool terminal_reduce_sink{false};
 };
 
 struct FusionSpan {
@@ -503,7 +507,7 @@ struct FusionSpan {
 
 // Returns true iff `producer` may be vertically fused into `consumer` without
 // crossing a fan-out, shared-CTE, lexical-region, coverage, or non-scalar
-// domain boundary.
+// domain boundary (allowing a `terminal_reduce_sink` as the final consumer).
 [[nodiscard]] bool CanFuseStageEdge(const FusionNodeDesc& producer,
                                     const FusionNodeDesc& consumer) noexcept;
 

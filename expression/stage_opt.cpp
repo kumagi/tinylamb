@@ -4294,12 +4294,15 @@ void PlanStageRegions(StageProgram& stage,
 
 bool CanFuseStageEdge(const FusionNodeDesc& producer,
                       const FusionNodeDesc& consumer) noexcept {
-  return producer.scalar_eligible && consumer.scalar_eligible &&
-         CanFuseScalarDomain(producer.domain_kind) &&
-         CanFuseScalarDomain(consumer.domain_kind) && !producer.shared_cte &&
-         !consumer.shared_cte && !producer.has_regions &&
-         !consumer.has_regions && producer.user_count == 1 &&
-         consumer.covers_input;
+  const bool consumer_ok =
+      (consumer.scalar_eligible && CanFuseScalarDomain(consumer.domain_kind)) ||
+      (consumer.terminal_reduce_sink &&
+       consumer.domain_kind == DomainKind::kGroup);
+  return producer.scalar_eligible &&
+         CanFuseScalarDomain(producer.domain_kind) && consumer_ok &&
+         !producer.shared_cte && !consumer.shared_cte &&
+         !producer.has_regions && !consumer.has_regions &&
+         producer.user_count == 1 && consumer.covers_input;
 }
 
 std::vector<FusionSpan> PlanMaximalFusion(
@@ -4310,15 +4313,18 @@ std::vector<FusionSpan> PlanMaximalFusion(
   std::vector<uint8_t> extended(n, 0);
 
   for (size_t i = 0; i < n; ++i) {
-    if (!nodes[i].scalar_eligible || !CanFuseScalarDomain(nodes[i].domain_kind))
-      continue;
+    const bool is_scalar =
+        nodes[i].scalar_eligible && CanFuseScalarDomain(nodes[i].domain_kind);
+    const bool is_terminal_reduce = nodes[i].terminal_reduce_sink &&
+                                    nodes[i].domain_kind == DomainKind::kGroup;
+    if (!is_scalar && !is_terminal_reduce) continue;
     const uint32_t p = nodes[i].producer;
     if (p < i && CanFuseStageEdge(nodes[p], nodes[i])) {
       span_begin[i] =
           span_begin[p] != FusionNodeDesc::kNoProducer ? span_begin[p] : p;
       span_len[i] = span_len[p] + 1U;
       extended[p] = 1;
-    } else {
+    } else if (is_scalar) {
       span_begin[i] = static_cast<uint32_t>(i);
       span_len[i] = 1;
     }

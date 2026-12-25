@@ -3601,5 +3601,51 @@ TEST(StageOptTest, PlanStageRegionsCut3CallEscapeAndCut6L19VerticalSlicing) {
   EXPECT_EQ(wide_sp.regions[0].escape_root_mask, 0ULL);
 }
 
+TEST(StageOptTest, D1A1TerminalReduceFusionSpanPlanning) {
+  // 1. PlanMaximalFusion: Scan -> Filter -> Map -> Reduce(terminal) fuses into
+  //    one 4-node span, and never fuses Reduce into a downstream Map.
+  const std::vector<FusionNodeDesc> nodes = {
+      {.domain_kind = DomainKind::kBase,
+       .producer = FusionNodeDesc::kNoProducer,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kSubset,
+       .producer = 0,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kBase,
+       .producer = 1,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kGroup,
+       .producer = 2,
+       .user_count = 1,
+       .scalar_eligible = false,
+       .terminal_reduce_sink = true},
+      {.domain_kind = DomainKind::kBase,
+       .producer = 3,
+       .user_count = 0,
+       .scalar_eligible = true},
+  };
+  const auto spans = PlanMaximalFusion(nodes);
+  ASSERT_EQ(spans.size(), 1U);
+  EXPECT_EQ(spans[0], (FusionSpan{0, 3, 4}));
+
+  // 2. A non-terminal kGroup node (e.g. bare Scan -> Reduce without
+  //    terminal_reduce_sink) remains an unfused blocking boundary.
+  const std::vector<FusionNodeDesc> bare = {
+      {.domain_kind = DomainKind::kBase,
+       .producer = FusionNodeDesc::kNoProducer,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kGroup,
+       .producer = 0,
+       .user_count = 1,
+       .scalar_eligible = false,
+       .terminal_reduce_sink = false},
+  };
+  EXPECT_TRUE(PlanMaximalFusion(bare).empty());
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -20479,5 +20479,150 @@ TEST(HighProgramTest,
     EXPECT_TRUE(red.downgrade.empty());
   }
 }
+
+TEST(HighProgramTest, FusedScanFilterReduceAndGroupAggZeroCompaction) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("fused_red_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  const Schema sc(
+      "li",
+      {Column("rf", ValueType::kInt64), Column("ls", ValueType::kInt64),
+       Column("ext", ValueType::kDouble), Column("disc", ValueType::kDouble),
+       Column("tax", ValueType::kDouble)});
+  {
+    auto w = db->BeginContext();
+    ASSERT_TRUE(db->CreateTable(w, sc).HasValue());
+    ASSIGN_OR_ASSERT_FAIL(Table, t, db->GetTable(w, "li"));
+    for (int i = 0; i < 64; ++i) {
+      ASSERT_TRUE(
+          t.Insert(w.txn_, Row({Value(int64_t{i % 3}), Value(int64_t{i % 2}),
+                                Value(100.0 + i), Value(0.04 + (i % 5) * 0.01),
+                                Value(0.02)}))
+              .HasValue());
+    }
+    ASSERT_SUCCESS(w.PreCommit());
+  }
+  auto ro = db->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db->GetTable(ro, "li"));
+  const Plan scan = std::make_shared<FullScanPlan>(tbl, TableStatistics(sc));
+  using Op = BinaryOperation;
+
+  // Q1 shape: Scan -> Filter -> Ungrouped Reduce(SUM(ext * disc)).
+  {
+    const Expression pred = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp("li.disc"), Op::kGreaterThanEquals,
+                            ConstantValueExp(Value(0.05))),
+        Op::kAnd,
+        BinaryExpressionExp(ColumnValueExp("li.disc"), Op::kLessThanEquals,
+                            ConstantValueExp(Value(0.07))));
+    const Plan sel = std::make_shared<SelectionPlan>(scan, pred);
+    const Plan agg = std::make_shared<HashAggregatePlan>(
+        sel, AggregatePayload{
+                 .aggregates = {NamedExpression(
+                     "rev", AggregateExpressionExp(
+                                AggregationType::kSum,
+                                BinaryExpressionExp(
+                                    ColumnValueExp("li.ext"), Op::kMultiply,
+                                    ColumnValueExp("li.disc"))))}});
+
+    const HighProgram prog = ImportHigh(agg);
+
+    ASSERT_SUCCESS(prog.GetStatus());
+    const LambOp& red_op = prog.Instructions()[prog.Output().producer];
+    ASSERT_EQ(red_op.op, HighOp::kReduce);
+    ASSERT_NE(red_op.Reduction(), nullptr);
+    const std::string exp = prog.Explain();
+    EXPECT_NE(exp.find("fused=1,"), std::string::npos) << exp;
+
+    HighQuery q{prog, {}, {}};
+    PipelineGraph g;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(q, ro, &g));
+    PipelineExecutor exec(&ro, std::move(g));
+    DataChunk ch;
+    double got = 0.0;
+    size_t rows = 0;
+    while (exec.NextBatch(&ch) > 0) {
+      for (size_t r = 0; r < ch.Size(); ++r) {
+        got = ch.RowAt(r)[0].value.double_value;
+        ++rows;
+      }
+    }
+    EXPECT_EQ(rows, 1U);
+    double expected = 0.0;
+    for (int i = 0; i < 64; ++i) {
+      const double d = 0.04 + (i % 5) * 0.01;
+      if (d >= 0.05 && d <= 0.07) expected += (100.0 + i) * d;
+    }
+    EXPECT_NEAR(got, expected, 1e-9);
+    EXPECT_NE(exec.ExplainPipeline().find("fused_reduce_stages=1"),
+              std::string::npos)
+        << exec.ExplainPipeline();
+    EXPECT_NE(exec.ExplainPipeline().find("selection_compactions=0"),
+              std::string::npos)
+        << exec.ExplainPipeline();
+  }
+
+  // Q2 shape: Scan -> Filter -> GroupAgg(GROUP BY rf, ls; 2 shared expressions
+  // + COUNT(*)) verifies runtime selection passthrough & zero compaction.
+  {
+    const Expression pred =
+        BinaryExpressionExp(ColumnValueExp("li.ext"), Op::kGreaterThan,
+                            ConstantValueExp(Value(105.0)));
+    const Plan sel = std::make_shared<SelectionPlan>(scan, pred);
+    const Expression disc_price = BinaryExpressionExp(
+        ColumnValueExp("li.ext"), Op::kMultiply,
+        BinaryExpressionExp(ConstantValueExp(Value(1.0)), Op::kSubtract,
+                            ColumnValueExp("li.disc")));
+    const Expression charge = BinaryExpressionExp(
+        disc_price, Op::kMultiply,
+        BinaryExpressionExp(ConstantValueExp(Value(1.0)), Op::kAdd,
+                            ColumnValueExp("li.tax")));
+    const Plan agg = std::make_shared<HashAggregatePlan>(
+        sel,
+        AggregatePayload{
+            .group_keys = {NamedExpression("rf", ColumnValueExp("li.rf")),
+                           NamedExpression("ls", ColumnValueExp("li.ls"))},
+            .aggregates = {
+                NamedExpression("s1", AggregateExpressionExp(
+                                          AggregationType::kSum, disc_price)),
+                NamedExpression("s2", AggregateExpressionExp(
+                                          AggregationType::kSum, charge)),
+                NamedExpression("c",
+                                AggregateExpressionExp(AggregationType::kCount,
+                                                       ColumnValueExp("*"))),
+            }});
+
+    const HighProgram prog = ImportHigh(agg);
+
+    ASSERT_SUCCESS(prog.GetStatus());
+    const LambOp& red_op = prog.Instructions()[prog.Output().producer];
+    ASSERT_NE(red_op.Reduction(), nullptr);
+    const std::string exp = prog.Explain();
+    EXPECT_NE(exp.find("fused=1,"), std::string::npos) << exp;
+
+    HighQuery q{prog, {}, {}};
+    PipelineGraph g;
+    ASSERT_SUCCESS(PipelineLowering::LowerHigh(q, ro, &g));
+    PipelineExecutor exec(&ro, std::move(g));
+    DataChunk ch;
+    size_t groups = 0;
+    int64_t total_cnt = 0;
+    while (exec.NextBatch(&ch) > 0) {
+      for (size_t r = 0; r < ch.Size(); ++r) {
+        total_cnt += ch.RowAt(r)[4].value.int_value;
+        ++groups;
+      }
+    }
+    EXPECT_EQ(groups, 6U);
+    EXPECT_EQ(total_cnt, 58);
+    EXPECT_NE(exec.ExplainPipeline().find("fused_reduce_stages=1"),
+              std::string::npos)
+        << exec.ExplainPipeline();
+    EXPECT_NE(exec.ExplainPipeline().find("selection_compactions=0"),
+              std::string::npos)
+        << exec.ExplainPipeline();
+  }
+  ASSERT_SUCCESS(ro.Abort());
+}
 }  // namespace
 }  // namespace tinylamb

@@ -121,6 +121,7 @@ struct PipelineExecutionMetrics {
   uint64_t subquery_cache_hits{0};
   size_t native_stages{0};
   size_t interpreted_stages{0};
+  size_t fused_reduce_stages{0};
   uint64_t lamb_select_jit_batches{}, lamb_for_jit_batches{},
       lamb_dict_jit_batches{}, lamb_rle_jit_batches{},
       lamb_project_jit_batches{}, lamb_fused_jit_batches{}, lamb_agg_batches{},
@@ -368,6 +369,7 @@ class PipelineContext {
   size_t permitted_dop{1};
   size_t native_stages{0};
   size_t interpreted_stages{0};
+  size_t fused_reduce_stages{0};
   std::atomic<uint64_t> lamb_select_jit_batches{}, lamb_for_jit_batches{},
       lamb_dict_jit_batches{}, lamb_rle_jit_batches{},
       lamb_project_jit_batches{}, lamb_fused_jit_batches{}, lamb_agg_batches{},
