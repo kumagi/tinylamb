@@ -1032,6 +1032,7 @@ TEST_F(MaterializedViewTest, SargSetContainmentAcrossExactDomains) {
            (i % 9 == 0 ? std::string("NULL") : std::to_string(i)) + ")";
   }
   Run(ins + ";");
+  Run("ANALYZE TABLE mvs_t;");
   struct Probe {
     std::string mv;
     std::string sql;
@@ -1136,6 +1137,7 @@ TEST_F(MaterializedViewTest, AvgDerivesFromSumAndCount) {
            std::to_string(i % 11) + ".3')";
   }
   Run(ins + ";");
+  Run("ANALYZE TABLE mva_t;");
   struct Probe {
     std::string sql;
     bool expect_mv;
