@@ -3,13 +3,17 @@
 #define TINYLAMB_EXPRESSION_SARG_SET_HPP
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <span>
 #include <vector>
 
 #include "common/value_type.hpp"
 #include "expression/binary_expression.hpp"
+#include "expression/expression.hpp"
 #include "type/collation.hpp"
+#include "type/column.hpp"
+#include "type/column_name.hpp"
 #include "type/value.hpp"
 
 namespace tinylamb {
@@ -87,6 +91,36 @@ class SargSet {
   SargDomain domain_;
   std::vector<SargInterval> intervals_;
 };
+
+// The exact SargDomain a column's declared metadata compares in, or nullopt
+// when interval algebra over it would not match SQL comparison semantics:
+// DOUBLE (NaN / -0.0), BOOL, VECTOR, INTERVAL, ARRAY / STRUCT, any explicit
+// collation (only the default binary VARCHAR order is admitted), and every
+// domain SargDomain::IsSupported() refuses.
+[[nodiscard]] std::optional<SargDomain> SargDomainOfColumn(const Column* meta);
+
+// True when the non-NULL constant `v` belongs to `dom` without any implicit
+// coercion: same physical type and signedness, no collation / JSON / VECTOR /
+// BOOL tag.
+[[nodiscard]] bool SargLiteralInDomain(const Value& v, const SargDomain& dom);
+
+// One single-column search-argument conjunct as a SargSet over the column's
+// exact domain.
+struct ColumnSargAtom {
+  ColumnName column;
+  SargDomain domain;
+  SargSet set;
+};
+
+using SargColumnMetaFn = std::function<const Column*(const ColumnName&)>;
+
+// Parses `col op lit`, `lit op col` (op one of = <> < <= > >=) or
+// `col IN (lit, ...)` with parameter-free, non-NULL literals admitted by
+// SargLiteralInDomain into the column's SargSet; `meta_of` resolves the
+// column's declared metadata (nullptr fails closed). The atom is TRUE on a
+// row exactly when the column value is non-NULL and inside `set`.
+[[nodiscard]] std::optional<ColumnSargAtom> ParseColumnSargAtom(
+    const Expression& expr, const SargColumnMetaFn& meta_of);
 
 }  // namespace tinylamb
 

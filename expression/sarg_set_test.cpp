@@ -245,5 +245,72 @@ TEST(SargSetTest, TryExtractPointsRespectsCap) {
   EXPECT_EQ(got->size(), 3U);
 }
 
+TEST(SargSetTest, ColumnMetaDomainAndAtomParsing) {
+  Column ci("ci", VT::kVarChar);
+  ci.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column u("u", VT::kInt64);
+  u.SetUnsigned(true);
+  Column b("b", VT::kInt64);
+  b.SetBool(true);
+  const Column x("x", VT::kInt64);
+  const Column s("s", VT::kVarChar);
+  const Column d("d", VT::kDouble);
+  const auto meta_of = [&](const ColumnName& c) -> const Column* {
+    for (const Column* col :
+         std::initializer_list<const Column*>{&ci, &u, &b, &x, &s, &d}) {
+      if (c.name == col->Name().name) {
+        return col;
+      }
+    }
+    return nullptr;
+  };
+  const auto lit = [](const Value& v) { return ConstantValueExp(v); };
+  const Expression cx = ColumnValueExp(ColumnName("t", "x"));
+
+  const auto lt = ParseColumnSargAtom(
+      BinaryExpressionExp(cx, BO::kLessThan, lit(Value(int64_t{5}))), meta_of);
+  const auto flipped = ParseColumnSargAtom(
+      BinaryExpressionExp(lit(Value(int64_t{5})), BO::kGreaterThan, cx),
+      meta_of);
+  const auto in = ParseColumnSargAtom(
+      InExpressionExp(cx, {lit(Value(int64_t{1})), lit(Value(int64_t{3}))}),
+      meta_of);
+  const auto with_null = ParseColumnSargAtom(
+      InExpressionExp(cx, {lit(Value(int64_t{1})), lit(Value())}), meta_of);
+  const auto coerced = ParseColumnSargAtom(
+      BinaryExpressionExp(cx, BO::kLessThan, lit(Value(5.0))), meta_of);
+  const auto col_col = ParseColumnSargAtom(
+      BinaryExpressionExp(cx, BO::kLessThan, ColumnValueExp("s")), meta_of);
+  const auto unknown = ParseColumnSargAtom(
+      BinaryExpressionExp(ColumnValueExp("zz"), BO::kLessThan,
+                          lit(Value(int64_t{5}))),
+      meta_of);
+
+  EXPECT_TRUE(SargDomainOfColumn(&x).has_value());
+  EXPECT_TRUE(SargDomainOfColumn(&s).has_value());
+  EXPECT_TRUE(SargDomainOfColumn(&u).has_value());
+  EXPECT_FALSE(SargDomainOfColumn(&ci).has_value());
+  EXPECT_FALSE(SargDomainOfColumn(&b).has_value());
+  EXPECT_FALSE(SargDomainOfColumn(&d).has_value());
+  EXPECT_FALSE(SargDomainOfColumn(nullptr).has_value());
+  EXPECT_FALSE(SargLiteralInDomain(Value(int64_t{5}), *SargDomainOfColumn(&u)));
+  EXPECT_TRUE(SargLiteralInDomain(Value(int64_t{5}).WithUnsigned(),
+                                  *SargDomainOfColumn(&u)));
+  ASSERT_TRUE(lt.has_value());
+  EXPECT_EQ(lt->column, ColumnName("t", "x"));
+  EXPECT_TRUE(lt->set.Contains(Value(int64_t{4})));
+  EXPECT_FALSE(lt->set.Contains(Value(int64_t{5})));
+  ASSERT_TRUE(flipped.has_value());
+  EXPECT_TRUE(flipped->set.Contains(Value(int64_t{4})));
+  EXPECT_FALSE(flipped->set.Contains(Value(int64_t{5})));
+  ASSERT_TRUE(in.has_value());
+  EXPECT_TRUE(in->set.Contains(Value(int64_t{3})));
+  EXPECT_FALSE(in->set.Contains(Value(int64_t{2})));
+  EXPECT_FALSE(with_null.has_value());
+  EXPECT_FALSE(coerced.has_value());
+  EXPECT_FALSE(col_col.has_value());
+  EXPECT_FALSE(unknown.has_value());
+}
+
 }  // namespace
 }  // namespace tinylamb
