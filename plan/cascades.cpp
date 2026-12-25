@@ -5276,6 +5276,73 @@ Expr ResolveCdcCutPredicate(const plan_ir::RelBitSet& lhs,
                          : CanonicalizeConjuncts(CombineConjuncts(matched));
 }
 
+// Fail-closed guard for emitted CD-C join trees. In any binary join tree the
+// only cut that can apply an edge (see ResolveCdcCutPredicate) is the lowest
+// one covering the edge's whole TES, so a predicate is applied exactly once
+// iff that cut has the edge's kind and splits its TES endpoints. A cut that
+// first covers some edge but does not apply it would silently drop the
+// predicate (or change a non-inner join's kind); callers must not emit it.
+// Inner edges without a predicate are plain cross products and never dropped.
+bool CdcCutDropsEdge(const plan_ir::RelBitSet& lhs,
+                     const plan_ir::RelBitSet& rhs, JoinKind kind,
+                     const std::vector<join_order::CdcEdge>* cdc_edges,
+                     const std::vector<Expr>* cdc_preds) {
+  if (cdc_edges == nullptr || cdc_preds == nullptr) {
+    return false;
+  }
+  const plan_ir::RelBitSet both = lhs.Union(rhs);
+  const bool comm = join_order::detail::IsCommutativeJoin(kind);
+  for (const join_order::CdcEdge& ce : *cdc_edges) {
+    const bool has_pred =
+        ce.pred_id < cdc_preds->size() && (*cdc_preds)[ce.pred_id];
+    if (!has_pred && ce.kind == JoinKind::kInner) {
+      continue;
+    }
+    const plan_ir::RelBitSet cover =
+        ce.residual ? ce.tes : ce.tes.Union(ce.ses);
+    if (cover.Empty() || !cover.IsSubsetOf(both) || cover.IsSubsetOf(lhs) ||
+        cover.IsSubsetOf(rhs)) {
+      continue;
+    }
+    if (!has_pred || ce.kind != kind) {
+      return true;
+    }
+    if (ce.residual) {
+      continue;
+    }
+    const bool fwd = ce.left.IsSubsetOf(lhs) && ce.right.IsSubsetOf(rhs);
+    const bool bwd =
+        comm && ce.left.IsSubsetOf(rhs) && ce.right.IsSubsetOf(lhs);
+    if (!fwd && !bwd) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool CdcJoinTreeDropsEdge(const join_order::RelDpJoinNode* root,
+                          const std::vector<join_order::CdcEdge>* cdc_edges,
+                          const std::vector<Expr>* cdc_preds) {
+  if (cdc_edges == nullptr || cdc_preds == nullptr) {
+    return false;
+  }
+  std::vector<const join_order::RelDpJoinNode*> stack{root};
+  while (!stack.empty()) {
+    const join_order::RelDpJoinNode* cur = stack.back();
+    stack.pop_back();
+    if (cur == nullptr || !cur->left || !cur->right) {
+      continue;
+    }
+    if (CdcCutDropsEdge(cur->left->rels, cur->right->rels, cur->kind, cdc_edges,
+                        cdc_preds)) {
+      return true;
+    }
+    stack.push_back(cur->left.get());
+    stack.push_back(cur->right.get());
+  }
+  return false;
+}
+
 GroupId EnsureCdcIntermediateGroup(
     Memo& m, GroupId root_group, const plan_ir::RelBitSet& merged_bits,
     const plan_ir::RelBitSet& lhs_bits, const plan_ir::RelBitSet& rhs_bits,
@@ -5426,6 +5493,11 @@ void EmitJoinTreeIterative(
     const std::vector<uint8_t>* leaf_in_root_rels = nullptr,
     const std::vector<CdcJoinBlock::MarkMeta>* cdc_mark_meta = nullptr) {
   if (!root_node || !root_node->left || !root_node->right) {
+    return;
+  }
+  if (CdcJoinTreeDropsEdge(root_node.get(), cdc_edges, cdc_preds)) {
+    // Keep the written join order already in `root_group`.
+    m.MarkJoinEnumerationDegraded();
     return;
   }
   root_group = m.FindGroup(root_group);
@@ -5644,12 +5716,18 @@ void SolveAndEmitDphypCuts(
     m.MarkJoinEnumerationDegraded();
   }
   root_group = m.FindGroup(root_group);
-  const bool has_root_cut = collect_all_cuts && !res.truncated &&
-                            !res.deadline_exceeded && !cuts_overflow &&
-                            res.root != nullptr &&
-                            rg::any_of(cuts, [&](const RecordedCut& c) {
-                              return (c.l_mask | c.r_mask) == full_mask;
-                            });
+  const bool has_root_cut =
+      collect_all_cuts && !res.truncated && !res.deadline_exceeded &&
+      !cuts_overflow && res.root != nullptr &&
+      rg::any_of(cuts,
+                 [&](const RecordedCut& c) {
+                   return (c.l_mask | c.r_mask) == full_mask;
+                 }) &&
+      rg::none_of(cuts, [&](const RecordedCut& c) {
+        return CdcCutDropsEdge(Mask64ToRelBitSet(c.l_mask),
+                               Mask64ToRelBitSet(c.r_mask), c.kind, cdc_edges,
+                               cdc_preds);
+      });
   if (has_root_cut) {
     rg::sort(cuts, [](const RecordedCut& a, const RecordedCut& b) {
       const int pa = std::popcount(a.l_mask | a.r_mask);

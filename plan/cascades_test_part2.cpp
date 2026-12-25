@@ -3417,20 +3417,26 @@ TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
     const GroupId g_abc_na = m.EnsureDerivedGroup(rels, "emit_na");
     const GroupId g_ab_mark = m.EnsureDerivedGroup({"a", "b"}, "emit_mark");
     const GroupId g_ac_single = m.EnsureDerivedGroup({"a", "c"}, "emit_single");
+    // Each tree gets the edges of its own block: an edge that a tree's cuts
+    // cannot apply would be a dropped predicate and fail closed.
+    const std::vector<join_order::CdcEdge> left_edges{edges[0]};
+    const std::vector<join_order::CdcEdge> na_edges{edges[0], edges[1]};
+    const std::vector<join_order::CdcEdge> mark_edges{edges[2]};
+    const std::vector<join_order::CdcEdge> single_edges{edges[3]};
     EmitJoinTreeForTest(m, g_ab_left, rels,
                         mk_join(mk_leaf(0), mk_leaf(1), JoinKind::kLeftOuter),
-                        &edges, &preds);
+                        &left_edges, &preds);
     EmitJoinTreeForTest(
         m, g_abc_na, rels,
         mk_join(mk_join(mk_leaf(0), mk_leaf(1), JoinKind::kLeftOuter),
                 mk_leaf(2), JoinKind::kNullAwareAnti),
-        &edges, &preds);
+        &na_edges, &preds);
     EmitJoinTreeForTest(m, g_ab_mark, rels,
                         mk_join(mk_leaf(0), mk_leaf(1), JoinKind::kMark),
-                        &edges, &preds);
+                        &mark_edges, &preds);
     EmitJoinTreeForTest(m, g_ac_single, rels,
                         mk_join(mk_leaf(0), mk_leaf(2), JoinKind::kSingle),
-                        &edges, &preds);
+                        &single_edges, &preds);
     auto has_expr = [&](GroupId gid, LogicalOperator op, uint8_t jt,
                         const Expression& want_on) {
       for (const LogicalExpression& e : m.Get(gid).expressions) {
@@ -3450,6 +3456,93 @@ TEST(CascadesTest, WaveE1MemoReviewRegressionSuite) {
     EXPECT_TRUE(has_expr(g_ac_single, LogicalOperator::kJoin,
                          static_cast<uint8_t>(JoinKind::kSingle), on_single));
   }
+}
+
+TEST(CascadesTest, EmitJoinTreeFailsClosedWhenACutWouldDropAnEdge) {
+  auto eq_cols = [](std::string_view l, std::string_view r) {
+    return BinaryExpressionExp(ColumnValueExp(l), BinaryOperation::kEquals,
+                               ColumnValueExp(r));
+  };
+  auto mk_leaf = [](size_t idx) {
+    auto n = std::make_shared<join_order::RelDpJoinNode>();
+    n->rels = plan_ir::RelBitSet::Single(idx);
+    return n;
+  };
+  auto mk_join = [](auto l, auto r, JoinKind k) {
+    auto n = std::make_shared<join_order::RelDpJoinNode>();
+    n->rels = l->rels.Union(r->rels);
+    n->left = std::move(l);
+    n->right = std::move(r);
+    n->kind = k;
+    return n;
+  };
+  const Expression on_ab = eq_cols("a.k", "b.k");
+  const Expression on_ac = eq_cols("a.x", "c.x");
+  const std::vector<Expression> preds{on_ab, on_ac};
+  const std::vector<std::string> rels{"a", "b", "c"};
+  const auto b0 = plan_ir::RelBitSet::Single(0);
+  const auto b1 = plan_ir::RelBitSet::Single(1);
+  const auto b2 = plan_ir::RelBitSet::Single(2);
+  // `a.x = c.x` has a TES extended over b (as CD-C does above an unsafe
+  // residual), so it may only be applied by a cut that splits {a,b} | {c}.
+  const std::vector<join_order::CdcEdge> edges{
+      {.pred_id = 0,
+       .kind = JoinKind::kInner,
+       .ses = b0.Union(b1),
+       .tes = b0.Union(b1),
+       .left = b0,
+       .right = b1},
+      {.pred_id = 1,
+       .kind = JoinKind::kInner,
+       .ses = b0.Union(b2),
+       .tes = b0.Union(b1).Union(b2),
+       .left = b0.Union(b1),
+       .right = b2},
+  };
+  auto join_preds = [](const Memo& m, GroupId g) {
+    std::vector<std::string> out;
+    for (const LogicalExpression& e : m.Get(m.FindGroup(g)).expressions) {
+      if (e.operation == LogicalOperator::kJoin && e.predicate) {
+        out.push_back((*e.predicate)->ToString());
+      }
+    }
+    return out;
+  };
+  Memo bad;
+  (void)bad.Build(rels);
+  const GroupId g_bad = bad.EnsureDerivedGroup(rels, "emit_bad");
+  const size_t before = bad.Get(g_bad).expressions.size();
+  Memo good;
+  (void)good.Build(rels);
+  const GroupId g_good = good.EnsureDerivedGroup(rels, "emit_good");
+  Memo wrong_kind;
+  (void)wrong_kind.Build(rels);
+  const GroupId g_kind = wrong_kind.EnsureDerivedGroup({"a", "b"}, "emit_k");
+  const size_t kind_before = wrong_kind.Get(g_kind).expressions.size();
+  std::vector<join_order::CdcEdge> outer_edges{edges[0]};
+  outer_edges[0].kind = JoinKind::kLeftOuter;
+
+  EmitJoinTreeForTest(bad, g_bad, rels,
+                      mk_join(mk_join(mk_leaf(0), mk_leaf(2), JoinKind::kInner),
+                              mk_leaf(1), JoinKind::kInner),
+                      &edges, &preds);
+  EmitJoinTreeForTest(good, g_good, rels,
+                      mk_join(mk_join(mk_leaf(0), mk_leaf(1), JoinKind::kInner),
+                              mk_leaf(2), JoinKind::kInner),
+                      &edges, &preds);
+  EmitJoinTreeForTest(wrong_kind, g_kind, rels,
+                      mk_join(mk_leaf(0), mk_leaf(1), JoinKind::kInner),
+                      &outer_edges, &preds);
+
+  EXPECT_EQ(bad.Get(bad.FindGroup(g_bad)).expressions.size(), before);
+  EXPECT_TRUE(bad.JoinEnumerationDegraded());
+  EXPECT_FALSE(good.JoinEnumerationDegraded());
+  const std::vector<std::string> good_preds = join_preds(good, g_good);
+  EXPECT_TRUE(std::ranges::find(good_preds, on_ac->ToString()) !=
+              good_preds.end());
+  EXPECT_EQ(wrong_kind.Get(wrong_kind.FindGroup(g_kind)).expressions.size(),
+            kind_before);
+  EXPECT_TRUE(wrong_kind.JoinEnumerationDegraded());
 }
 
 TEST(CascadesTest, WaveE1SearchOrderingEnforcerLimitDopSpillAndDeepTree) {
@@ -5442,10 +5535,14 @@ TEST(CascadesTest, MixedJoinCdcEnumerationMultiCutAndGuards) {
 
     Memo m;
     ASSERT_TRUE(m.TryBuild({"a", "b", "c"}, {}).HasValue());
+    // Full-outer and inner edges over the same cut belong to different
+    // blocks; a block whose cut cannot apply one of its edges fails closed.
+    const std::vector<join_order::CdcEdge> fo_edges{edges[0]};
+    const std::vector<join_order::CdcEdge> inner_edges{edges[1], edges[2]};
     const GroupId g_fo = m.EnsureDerivedGroup({"a", "b"}, "fo_commuted");
     EmitJoinTreeForTest(m, g_fo, {"a", "b", "c"},
                         mk_join(mk_leaf(1), mk_leaf(0), JoinKind::kFullOuter),
-                        &edges, &preds);
+                        &fo_edges, &preds);
     bool fo_has_on = false;
     for (const LogicalExpression& ex : m.Get(g_fo).expressions) {
       if (ex.operation == LogicalOperator::kOuterJoin && ex.join_type == 2 &&
@@ -5458,7 +5555,7 @@ TEST(CascadesTest, MixedJoinCdcEnumerationMultiCutAndGuards) {
     const GroupId g_multi = m.EnsureDerivedGroup({"a", "b"}, "inner_multi");
     EmitJoinTreeForTest(m, g_multi, {"a", "b", "c"},
                         mk_join(mk_leaf(0), mk_leaf(1), JoinKind::kInner),
-                        &edges, &preds);
+                        &inner_edges, &preds);
     bool combined_both = false;
     for (const LogicalExpression& ex : m.Get(g_multi).expressions) {
       if (ex.operation == LogicalOperator::kJoin && ex.predicate) {
