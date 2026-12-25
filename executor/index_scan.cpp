@@ -928,6 +928,12 @@ bool IndexScan::TrySetSparseProjection(
     if (!expr) {
       return true;
     }
+    // A per-row subquery call reads its correlated outer columns from the
+    // whole input row through region captures, which TouchedColumns() does
+    // not report. Decode every column rather than hand it NULL captures.
+    if (relational_detail::ContainsQuery(expr)) {
+      return false;
+    }
     for (const ColumnName& col : expr->TouchedColumns()) {
       const int off = schema_.Offset(col);
       if (off < 0 || std::cmp_greater_equal(off, col_count)) {
