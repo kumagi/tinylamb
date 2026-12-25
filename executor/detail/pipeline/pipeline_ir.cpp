@@ -358,6 +358,8 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.lamb_dict_jit_batches =
       lamb_dict_jit_batches.load(std::memory_order_relaxed);
   m.lamb_rle_jit_batches = lamb_rle_jit_batches.load(std::memory_order_relaxed);
+  m.lamb_encoded_jit_batches =
+      lamb_encoded_jit_batches.load(std::memory_order_relaxed);
   m.lamb_for_jit_batches = lamb_for_jit_batches.load(std::memory_order_relaxed);
   m.lamb_select_jit_batches =
       lamb_select_jit_batches.load(std::memory_order_relaxed);
@@ -4655,6 +4657,7 @@ std::string PipelineRunner::ExplainPipeline() const {
       << " lamb_select_jit_batches=" << m.lamb_select_jit_batches
       << " lamb_dict_jit_batches=" << m.lamb_dict_jit_batches
       << " lamb_rle_jit_batches=" << m.lamb_rle_jit_batches
+      << " lamb_encoded_jit_batches=" << m.lamb_encoded_jit_batches
       << " lamb_for_jit_batches=" << m.lamb_for_jit_batches
       << " lamb_project_jit_batches=" << m.lamb_project_jit_batches
       << " lamb_fused_jit_batches=" << m.lamb_fused_jit_batches
@@ -4759,6 +4762,7 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
          << " lamb_select_jit_batches=" << m.lamb_select_jit_batches
          << " lamb_dict_jit_batches=" << m.lamb_dict_jit_batches
          << " lamb_rle_jit_batches=" << m.lamb_rle_jit_batches
+         << " lamb_encoded_jit_batches=" << m.lamb_encoded_jit_batches
          << " lamb_for_jit_batches=" << m.lamb_for_jit_batches
          << " lamb_project_jit_batches=" << m.lamb_project_jit_batches
          << " lamb_fused_jit_batches=" << m.lamb_fused_jit_batches

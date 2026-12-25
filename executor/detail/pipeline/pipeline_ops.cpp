@@ -9192,6 +9192,67 @@ StatusOr<TileColumnView> GatherPassthroughColumn(const TileColumnView& src,
                                                  const uint32_t* phys_sel,
                                                  uint32_t count,
                                                  TileArena& arena) {
+  if (count > 0 && phys_sel != nullptr && !src.is_heterogeneous &&
+      !src.is_json && !src.has_mixed_collation && !src.is_bool &&
+      src.collation == Collation::kNone &&
+      (src.phys_type.kind == PhysTypeKind::kI64 ||
+       src.phys_type.kind == PhysTypeKind::kF64) &&
+      JitInt64Kernels::Available()) {
+    if (const auto codec = JitEncodedCodecStage::Acquire()) {
+      if (src.encoding == TileEncoding::kFlat && src.data != nullptr) {
+        ASSIGN_OR_RETURN(
+            TileColumnWriter, writer,
+            TileColumnWriter::BeginFlat(
+                arena, src.logical_type, src.phys_type, count,
+                /*may_have_nulls=*/true,
+                TileColumnWriter::Options{.zero_null_bitmap = true}));
+        codec->GatherRowRefFixed8(
+            4, phys_sel, nullptr, nullptr,
+            static_cast<const uint64_t*>(src.data), src.null_bm, src.phys_rows,
+            count, writer.DataAs<uint64_t>(), writer.NullBitmap());
+        uint32_t null_cnt = 0;
+        const uint64_t* bm = writer.NullBitmap();
+        const size_t words = (static_cast<size_t>(count) + 63U) / 64U;
+        for (size_t wi = 0; wi < words; ++wi) {
+          null_cnt += static_cast<uint32_t>(std::popcount(bm[wi]));
+        }
+        TileColumnView out = writer.Commit(count, null_cnt);
+        out.precision = src.precision;
+        return out;
+      }
+      if (src.encoding == TileEncoding::kForBp && src.meta.for_bp.fastlanes &&
+          src.meta.for_bp.bit_width >= 1U && src.meta.for_bp.bit_width <= 64U &&
+          src.phys_rows <= 1024U && src.data != nullptr &&
+          src.phys_type.kind == PhysTypeKind::kI64) {
+        std::array<int64_t, 1024> unpacked{};
+        codec->UnpackFastLanesForI64(
+            static_cast<const uint8_t*>(src.data), src.meta.for_bp.bit_width,
+            src.meta.for_bp.first_row,
+            static_cast<uint64_t>(src.meta.for_bp.base), src.meta.for_bp.stride,
+            src.phys_rows, unpacked.data());
+        ASSIGN_OR_RETURN(
+            TileColumnWriter, writer,
+            TileColumnWriter::BeginFlat(
+                arena, src.logical_type, src.phys_type, count,
+                /*may_have_nulls=*/true,
+                TileColumnWriter::Options{.zero_null_bitmap = true}));
+        codec->GatherRowRefFixed8(
+            4, phys_sel, nullptr, nullptr,
+            reinterpret_cast<const uint64_t*>(unpacked.data()), src.null_bm,
+            src.phys_rows, count, writer.DataAs<uint64_t>(),
+            writer.NullBitmap());
+        uint32_t null_cnt = 0;
+        const uint64_t* bm = writer.NullBitmap();
+        const size_t words = (static_cast<size_t>(count) + 63U) / 64U;
+        for (size_t wi = 0; wi < words; ++wi) {
+          null_cnt += static_cast<uint32_t>(std::popcount(bm[wi]));
+        }
+        TileColumnView out = writer.Commit(count, null_cnt);
+        out.precision = src.precision;
+        return out;
+      }
+    }
+  }
   return TileView::GatherColumnPreservingDict(src, phys_sel, count, arena,
                                               /*copy_strings=*/false);
 }
@@ -10032,6 +10093,128 @@ void TryBuildGuardedStage(const TileView& input,
     out->emplace(GuardedStageKernel{std::move(bounds), std::move(*gk)});
   }
 }
+
+bool TryBindEncodedStageInputs(
+    const TileView& input, const LambProjectionStage::Item& stage,
+    std::vector<StageProgram::EncodedReadSpec>* specs,
+    std::vector<EncodedColRuntime>* cols, bool* any_encoded_out) {
+  specs->clear();
+  cols->clear();
+  *any_encoded_out = false;
+  const LambScalar& prog = stage.program;
+  if (stage.inputs.size() != prog.num_inputs || !prog.outputs.empty() ||
+      prog.NeedsArena() || stage.guard.is_unsigned || prog.num_inputs == 0U ||
+      prog.num_inputs > 32U || prog.code.size() > 128U ||
+      prog.num_frame_slots > 64U) {
+    return false;
+  }
+  const uint32_t phys_rows = input.PhysicalSize();
+  specs->resize(prog.num_inputs);
+  cols->resize(prog.num_inputs);
+  std::array<uint8_t, 32> seen{};
+  for (const auto& inst : prog.code) {
+    if (inst.kind != LambScalar::Kind::kInput) continue;
+    if (inst.lhs >= prog.num_inputs ||
+        stage.inputs[inst.lhs] >= input.ColumnCount()) {
+      return false;
+    }
+    if (seen[inst.lhs]) continue;
+    seen[inst.lhs] = 1U;
+    const TileColumnView& col = input.Col(stage.inputs[inst.lhs]);
+    if (col.logical_type != inst.type || col.phys_type.is_unsigned ||
+        col.is_heterogeneous || col.is_json || col.phys_rows != phys_rows) {
+      return false;
+    }
+    if (inst.type != ValueType::kInt64 && inst.type != ValueType::kDate &&
+        inst.type != ValueType::kTime && inst.type != ValueType::kDouble) {
+      return false;
+    }
+    if ((col.null_bm == nullptr) != (col.null_count == 0)) return false;
+    if (inst.predicate_result) return false;
+    const bool is_f64 = (inst.type == ValueType::kDouble);
+    if (is_f64 && col.phys_type.kind != PhysTypeKind::kF64 &&
+        !(col.encoding == TileEncoding::kConst && col.const_is_null)) {
+      return false;
+    }
+    if (!is_f64 && col.phys_type.kind != PhysTypeKind::kI64 &&
+        !(col.encoding == TileEncoding::kConst && col.const_is_null)) {
+      return false;
+    }
+    StageProgram::EncodedReadSpec rs;
+    rs.is_f64 = is_f64;
+    rs.has_nulls = col.HasNulls();
+    EncodedColRuntime rt;
+    rt.phys_rows = phys_rows;
+    switch (col.encoding) {
+      case TileEncoding::kFlat:
+        if (phys_rows > 0 && col.data == nullptr) return false;
+        rs.kind = StageProgram::EncodedReadKind::kFlat;
+        rt.data = col.data;
+        rt.null_bm = col.null_bm;
+        break;
+      case TileEncoding::kConst:
+        *any_encoded_out = true;
+        rs.kind = StageProgram::EncodedReadKind::kConst;
+        rs.const_is_null = col.const_is_null;
+        if (!col.const_is_null) {
+          if (col.data == nullptr) return false;
+          std::memcpy(&rt.param0, col.data, sizeof(int64_t));
+        }
+        break;
+      case TileEncoding::kDict:
+        *any_encoded_out = true;
+        if ((col.meta.dict.code_bytes != 1U && col.meta.dict.code_bytes != 2U &&
+             col.meta.dict.code_bytes != 4U) ||
+            col.meta.dict.dict_size == 0U || col.meta.dict.values == nullptr ||
+            (phys_rows > 0 && col.data == nullptr)) {
+          return false;
+        }
+        rs.kind = StageProgram::EncodedReadKind::kDict;
+        rs.width_spec = col.meta.dict.code_bytes;
+        rt.data = col.data;
+        rt.null_bm = col.null_bm;
+        rt.aux_ptr = col.meta.dict.values;
+        rt.param1 = col.meta.dict.dict_size;
+        break;
+      case TileEncoding::kRle:
+        *any_encoded_out = true;
+        if (col.meta.rle.run_count == 0U || col.meta.rle.run_ends == nullptr ||
+            col.data == nullptr) {
+          return false;
+        }
+        rs.kind = StageProgram::EncodedReadKind::kRle;
+        rt.data = col.data;
+        rt.null_bm = col.meta.rle.run_null_bm;
+        rt.aux_ptr = col.meta.rle.run_ends;
+        rt.param1 = col.meta.rle.run_count;
+        break;
+      case TileEncoding::kForBp:
+        *any_encoded_out = true;
+        if (is_f64 || col.meta.for_bp.bit_width > 64U ||
+            (col.meta.for_bp.bit_width > 0U && phys_rows > 0 &&
+             col.data == nullptr) ||
+            (col.meta.for_bp.fastlanes &&
+             col.meta.for_bp.first_row + phys_rows > 1024U)) {
+          return false;
+        }
+        rs.kind = StageProgram::EncodedReadKind::kForBp;
+        rs.width_spec = col.meta.for_bp.bit_width;
+        rs.fastlanes = col.meta.for_bp.fastlanes;
+        rs.msb_first = col.meta.for_bp.msb_first;
+        rt.data = col.data;
+        rt.null_bm = col.null_bm;
+        rt.param0 = col.meta.for_bp.base;
+        rt.param1 = col.meta.for_bp.stride;
+        rt.first_row = col.meta.for_bp.first_row;
+        break;
+      case TileEncoding::kRowRef:
+        return false;
+    }
+    (*specs)[inst.lhs] = rs;
+    (*cols)[inst.lhs] = rt;
+  }
+  return *any_encoded_out;
+}
 }  // namespace
 
 StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
@@ -10116,6 +10299,179 @@ StatusOr<bool> SelectStageRows(PipelineContext* ctx, const TileView& input,
       RETURN_IF_FAIL(status);
       RETURN_IF_FAIL(checked);
       if (arena) arena->Reset();
+    }
+  }
+  // C3/C4: Encoded-domain LLVM execution for non-flat TileColumnViews
+  // (`kConst`, `kDict`, `kRle`, `kForBp` incl. FastLanes 1024-value unpack).
+  if (JitInt64Kernels::Available() && !filter.stage.program.NeedsArena() &&
+      !has_numeric && n > 0 && TileHasLayout(input, schema)) {
+    // 1. Schedule-early single-dictionary bitset filter (covers VARCHAR/BYTES
+    //    and fixed-width kDict columns with narrow-lane SIMD u8 LUT).
+    if (filter.stage.program.num_inputs == 1U &&
+        filter.stage.inputs.size() == 1U &&
+        filter.stage.inputs[0] < input.ColumnCount()) {
+      const TileColumnView& dcol = input.Col(filter.stage.inputs[0]);
+      if (dcol.encoding == TileEncoding::kDict && !dcol.has_mixed_collation &&
+          dcol.phys_type.kind != PhysTypeKind::kBoxedValue &&
+          dcol.meta.dict.dict_size > 0U && dcol.meta.dict.dict_size <= 4096U &&
+          dcol.meta.dict.values != nullptr && dcol.data != nullptr &&
+          (dcol.meta.dict.code_bytes == 1U || dcol.meta.dict.code_bytes == 2U ||
+           dcol.meta.dict.code_bytes == 4U)) {
+        const CodecDesc cd = BindTlcsCodecDesc(
+            TlcsColumnEncoding::kNarrowDict, TlcsDictKind::kCompleteNarrow,
+            dcol.logical_type, BlockVisibility::kAllVisible,
+            dcol.phys_type.is_unsigned, dcol.HasNulls(),
+            static_cast<uint8_t>(dcol.meta.dict.code_bytes * 8U),
+            static_cast<uint8_t>(dcol.collation), dcol.meta.dict.dict_id,
+            dcol.meta.dict.gen, dcol.meta.dict.dict_size);
+        const CodecStagePlan cplan = PlanCodecStage(
+            filter.stage.program, std::span<const CodecDesc>(&cd, 1),
+            /*sink_spills=*/false);
+        if (cplan.boundary_ok && !cplan.pred_plans.empty() &&
+            cplan.pred_plans[0].can_push) {
+          if (const auto codec_jit = JitEncodedCodecStage::Acquire()) {
+            const StageProgram dict_sp =
+                StageProgram::Build(&filter.stage.program, {});
+            const size_t slot0 = 0;
+            const TierC0FrameBinding dframe{
+                .input_slots = std::span<const size_t>(&slot0, 1),
+                .literals = filter.literals.data(),
+            };
+            TileArena darena(ctx ? &ctx->grant : nullptr,
+                             TileArenaBilling::kGrantOrGlobal);
+            // Verify NULL rows are rejected (FilterDictCodes skips NULLs).
+            bool null_rejected = true;
+            if (dcol.HasNulls() || input.HasSelection()) {
+              const uint64_t one_null_bit = 1ULL;
+              TileColumnView null_col;
+              null_col.null_bm = &one_null_bit;
+              null_col.phys_rows = 1;
+              null_col.logical_type = dcol.logical_type;
+              null_col.phys_type = dcol.phys_type;
+              null_col.encoding = TileEncoding::kConst;
+              null_col.repr = ReprFacts{.alignment = 1};
+              null_col.const_is_null = true;
+              null_col.null_count = 1;
+              null_col.collation = dcol.collation;
+              null_col.precision = dcol.precision;
+              null_col.is_bool = dcol.is_bool;
+              null_col.is_json = dcol.is_json;
+              null_col.is_heterogeneous = dcol.is_heterogeneous;
+              TileView null_tile;
+              null_tile.SetColumns(1, {null_col});
+              TierC0Result nres;
+              const Status nst = ExecuteStageTierC0(
+                  dict_sp, &filter.stage.program, {}, null_tile,
+                  std::span<const TierC0FrameBinding>(&dframe, 1), darena,
+                  &nres);
+              if (!nst.ok() || nres.selected_count > 0) {
+                null_rejected = false;
+              }
+            }
+            if (null_rejected) {
+              const uint32_t dsz = dcol.meta.dict.dict_size;
+              TileColumnView dict_flat;
+              dict_flat.data = dcol.meta.dict.values;
+              dict_flat.phys_rows = dsz;
+              dict_flat.logical_type = dcol.logical_type;
+              dict_flat.phys_type = dcol.phys_type;
+              dict_flat.encoding = TileEncoding::kFlat;
+              dict_flat.repr = ReprFacts{.alignment = 1};
+              dict_flat.collation = dcol.collation;
+              dict_flat.precision = dcol.precision;
+              dict_flat.is_bool = dcol.is_bool;
+              dict_flat.is_json = dcol.is_json;
+              dict_flat.is_heterogeneous = dcol.is_heterogeneous;
+              dict_flat.has_mixed_collation = dcol.has_mixed_collation;
+              TileView dict_tile;
+              dict_tile.SetColumns(dsz, {dict_flat});
+              TierC0Result dres;
+              const Status dst = ExecuteStageTierC0(
+                  dict_sp, &filter.stage.program, {}, dict_tile,
+                  std::span<const TierC0FrameBinding>(&dframe, 1), darena,
+                  &dres);
+              if (dst.ok()) {
+                std::array<uint8_t, 512> bitset{};
+                for (uint32_t j = 0; j < dres.selected_count; ++j) {
+                  const uint32_t code = dres.selected_rows[j];
+                  if (code < dsz) {
+                    bitset[code >> 3U] |=
+                        static_cast<uint8_t>(1U << (code & 7U));
+                  }
+                }
+                rows.resize(n);
+                const size_t out_n = codec_jit->FilterDictCodes(
+                    dcol.meta.dict.code_bytes, dcol.data, dcol.null_bm,
+                    input.SelectionData(), bitset.data(), dsz, n, rows.data());
+                if (out_n <= n) {
+                  rows.resize(out_n);
+                  if (ctx) {
+                    ctx->lamb_select_jit_batches.fetch_add(
+                        1, std::memory_order_relaxed);
+                    ctx->lamb_encoded_jit_batches.fetch_add(
+                        1, std::memory_order_relaxed);
+                  }
+                  return true;
+                }
+                rows.clear();
+              }
+            }
+          }
+        }
+      }
+    }
+    // 2. General encoded fixed-width `JitEncodedStage`
+    // (Flat/Const/Dict/Rle/ForBp).
+    std::vector<StageProgram::EncodedReadSpec> enc_specs;
+    std::vector<EncodedColRuntime> enc_cols;
+    bool any_encoded = false;
+    if (TryBindEncodedStageInputs(input, filter.stage, &enc_specs, &enc_cols,
+                                  &any_encoded)) {
+      std::optional<JitEncodedStage> enc_jit =
+          JitEncodedStage::Lookup(filter.stage.program, enc_specs, true);
+      if (!enc_jit && threshold != SIZE_MAX) {
+        (void)R4bGate::ObserveRows(binding.rows, n, threshold);
+        enc_jit =
+            JitEncodedStage::Compile(filter.stage.program, enc_specs, true);
+      }
+      if (enc_jit) {
+        rows.resize(n);
+        size_t out_n = 0;
+        if (enc_jit->Run(enc_cols, filter.literals.data(),
+                         input.SelectionData(), n, rows.data(), nullptr,
+                         nullptr, &out_n) &&
+            out_n <= n) {
+          rows.resize(out_n);
+          if (ctx) {
+            ctx->lamb_select_jit_batches.fetch_add(1,
+                                                   std::memory_order_relaxed);
+            ctx->lamb_encoded_jit_batches.fetch_add(1,
+                                                    std::memory_order_relaxed);
+          }
+          return true;
+        }
+        rows.clear();
+      }
+    }
+  }
+  if (!JitInt64Kernels::Available() && !filter.stage.program.NeedsArena() &&
+      !has_numeric && n > 0 && TileHasLayout(input, schema)) {
+    std::vector<StageProgram::EncodedReadSpec> enc_specs;
+    std::vector<EncodedColRuntime> enc_cols;
+    bool any_encoded = false;
+    if (TryBindEncodedStageInputs(input, filter.stage, &enc_specs, &enc_cols,
+                                  &any_encoded)) {
+      rows.resize(n);
+      size_t out_n = 0;
+      if (ExecuteEncodedStageTierC0(filter.stage.program, enc_specs, enc_cols,
+                                    filter.literals.data(),
+                                    input.SelectionData(), n, true, rows.data(),
+                                    nullptr, nullptr, &out_n) &&
+          out_n <= n) {
+        rows.resize(out_n);
+        return false;
+      }
+      rows.clear();
     }
   }
   if (!filter.stage.program.NeedsArena() && !has_numeric && n > 0) {
@@ -11445,6 +11801,145 @@ StatusOr<bool> ProjectOp::TryRunStage(PipelineContext* ctx,
         native =
             R4bGate::ResolveWithDecision(false, *slot, n, projection.threshold,
                                          lookup_wide, no_compile) != nullptr;
+      }
+    }
+  }
+  // C3/C4: Try compiled encoded-domain `JitEncodedStage` for standalone
+  // fixed-width projections over Const/Dict/Rle/ForBp BEFORE Tier C0 fallback
+  // (flat `native` only promotes on flat batches).
+  if (!filter && !projection.dag && !has_numeric && n > 0 &&
+      n <= kDefaultVectorSize && projection.threshold != SIZE_MAX &&
+      JitInt64Kernels::Available()) {
+    bool any_col_encoded = false;
+    for (size_t ci = 0; ci < input.ColumnCount(); ++ci) {
+      if (input.Col(ci).encoding != TileEncoding::kFlat) {
+        any_col_encoded = true;
+        break;
+      }
+    }
+    if (any_col_encoded) {
+      std::vector<StageProgram::EncodedReadSpec> enc_specs;
+      std::vector<EncodedColRuntime> enc_cols;
+      bool any_item_encoded = false;
+      bool enc_ok = true;
+      for (const auto& ob : projection.outputs) {
+        if (std::holds_alternative<size_t>(ob)) continue;
+        const auto& bitem = std::get<LambProjectionStage::Bound>(ob);
+        bool item_enc = false;
+        if (!TryBindEncodedStageInputs(input, bitem.stage, &enc_specs,
+                                       &enc_cols, &item_enc)) {
+          enc_ok = false;
+          break;
+        }
+        any_item_encoded = any_item_encoded || item_enc;
+      }
+      if (enc_ok && any_item_encoded) {
+        const TileArena::Watermark emark = out_arena.Mark();
+        std::vector<TileColumnView> out_cols;
+        out_cols.reserve(projection.outputs.size());
+        bool keep_pins = false;
+        for (const auto& ob : projection.outputs) {
+          if (const auto* slot = std::get_if<size_t>(&ob)) {
+            if (*slot >= input.ColumnCount() ||
+                input.Col(*slot).phys_rows != input.PhysicalSize()) {
+              enc_ok = false;
+              break;
+            }
+            const TileColumnView& src = input.Col(*slot);
+            if (!input.HasSelection()) {
+              out_cols.push_back(src);
+              keep_pins = true;
+            } else {
+              std::array<uint32_t, kDefaultVectorSize> phys;
+              for (size_t r = 0; r < n; ++r) {
+                phys[r] = input.MapRow(static_cast<uint32_t>(r));
+              }
+              auto flat_or = GatherPassthroughColumn(
+                  src, phys.data(), static_cast<uint32_t>(n), out_arena);
+              if (!flat_or.HasValue()) {
+                enc_ok = false;
+                break;
+              }
+              out_cols.push_back(flat_or.Value());
+              keep_pins = true;
+            }
+            continue;
+          }
+          const auto& bitem = std::get<LambProjectionStage::Bound>(ob);
+          bool item_enc = false;
+          if (!TryBindEncodedStageInputs(input, bitem.stage, &enc_specs,
+                                         &enc_cols, &item_enc)) {
+            enc_ok = false;
+            break;
+          }
+          auto ej =
+              JitEncodedStage::Compile(bitem.stage.program, enc_specs, false);
+          if (!ej) {
+            enc_ok = false;
+            break;
+          }
+          const ValueType vt = bitem.stage.program.code.back().type;
+          const PhysType pt = PhysType::FromLogical(vt);
+          auto w_or = TileColumnWriter::BeginFlat(
+              out_arena, vt, pt, static_cast<uint32_t>(n),
+              /*may_have_nulls=*/true,
+              TileColumnWriter::Options{.zero_null_bitmap = true});
+          if (!w_or.HasValue()) {
+            enc_ok = false;
+            break;
+          }
+          TileColumnWriter writer = std::move(w_or.Value());
+          size_t out_n = 0;
+          if (!ej->Run(enc_cols, bitem.literals.data(), input.SelectionData(),
+                       n, nullptr, writer.DataAs<uint64_t>(),
+                       writer.NullBitmap(), &out_n) ||
+              out_n != n) {
+            enc_ok = false;
+            break;
+          }
+          uint32_t nc = 0;
+          const uint64_t* nbm = writer.NullBitmap();
+          const size_t words = (n + 63U) / 64U;
+          for (size_t wi = 0; wi < words; ++wi) {
+            nc += static_cast<uint32_t>(std::popcount(nbm[wi]));
+          }
+          out_cols.push_back(writer.Commit(static_cast<uint32_t>(n), nc));
+        }
+        if (enc_ok) {
+          TileView batch;
+          batch.SetColumns(static_cast<uint32_t>(n), std::move(out_cols));
+          if (input.HasPositions()) {
+            if (!input.HasSelection()) {
+              batch.SetPositions(input.Positions());
+              keep_pins = true;
+            } else {
+              auto pos_or = out_arena.AllocTypedPadded<RowPosition>(n, false);
+              if (pos_or.HasValue()) {
+                RowPosition* dst_p = pos_or.Value();
+                for (size_t r = 0; r < n; ++r) {
+                  dst_p[r] = input.PositionAt(static_cast<uint32_t>(r));
+                }
+                batch.SetPositions(dst_p);
+              } else {
+                enc_ok = false;
+              }
+            }
+          }
+          if (enc_ok) {
+            if (keep_pins) {
+              for (const BufferPin& pin : input.Pins()) batch.AddPin(pin);
+            }
+            *output = std::move(batch);
+            if (ctx) {
+              ctx->lamb_project_jit_batches.fetch_add(
+                  1, std::memory_order_relaxed);
+              ctx->lamb_encoded_jit_batches.fetch_add(
+                  1, std::memory_order_relaxed);
+            }
+            return true;
+          }
+        }
+        out_arena.Rewind(emark);
       }
     }
   }

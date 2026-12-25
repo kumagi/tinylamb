@@ -18,6 +18,7 @@
 #include "expression/lamb_scalar.hpp"
 #include "expression/stage_program.hpp"
 #include "expression/state_ir.hpp"
+#include "expression/tier_c0.hpp"
 
 namespace tinylamb {
 
@@ -461,6 +462,109 @@ class JitHtProbeStage {
   DescVoidFn swiss16_{nullptr};
   DescVoidFn insert_build_{nullptr};
   DescRetFn star_step_{nullptr};
+};
+
+// C3/C4/C6: Process-cached compiled encoded-domain codec primitives lowered
+// through `EmitLoopRegion<W>`:
+//  - Dictionary-domain bitset filter (u8 narrow-lane SIMD `vpshufb`/`tbl`,
+//    u16/u32 bitset test) with optional `null_bm` and `sel`.
+//  - Dictionary-domain join probe (`codes -> optional remap -> heads[bcode]`).
+//  - FastLanes 1024-value SIMD FOR unpack (`base + delta * stride`, bw 1..64).
+//  - Schedule-late `kRowRef` gather (`u32`/`u64` refs -> flat 8B target).
+class JitEncodedCodecStage {
+ public:
+  [[nodiscard]] static std::optional<JitEncodedCodecStage> Acquire() noexcept;
+
+  [[nodiscard]] size_t FilterDictCodes(uint8_t code_bytes, const void* codes,
+                                       const uint64_t* null_bm,
+                                       const uint32_t* sel,
+                                       const uint8_t* bitset,
+                                       uint32_t dict_size, size_t count,
+                                       uint32_t* out_rows) const noexcept;
+
+  [[nodiscard]] size_t ProbeDictCodes(
+      uint8_t code_bytes, const void* codes, const uint64_t* null_bm,
+      const uint32_t* sel, const uint32_t* remap, uint32_t p_dict_size,
+      const uint32_t* heads, uint32_t heads_size, size_t begin, size_t count,
+      bool invert_anti, uint32_t* out_probe, uint32_t* out_head) const noexcept;
+
+  void UnpackFastLanesForI64(const uint8_t* packed, uint8_t bit_width,
+                             uint32_t first_row, uint64_t base_u,
+                             uint64_t stride, size_t count,
+                             int64_t* out_vals) const noexcept;
+
+  void GatherRowRefFixed8(uint8_t ref_bytes, const void* refs,
+                          const uint64_t* ref_null_bm,
+                          const uint32_t* active_rows,
+                          const uint64_t* target_data,
+                          const uint64_t* target_null_bm, uint64_t target_rows,
+                          size_t count, uint64_t* out_vals,
+                          uint64_t* out_nulls) const noexcept;
+
+  using DescRetFn = uint64_t (*)(const void*);
+  using DescVoidFn = void (*)(const void*);
+
+ private:
+  JitEncodedCodecStage(
+      std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
+      DescRetFn dict_u8, DescRetFn dict_u16_u32, DescRetFn dict_probe,
+      DescVoidFn fl_unpack, DescVoidFn rowref_gather) noexcept
+      : pin_(std::move(pin)),
+        dict_u8_(dict_u8),
+        dict_u16_u32_(dict_u16_u32),
+        dict_probe_(dict_probe),
+        fl_unpack_(fl_unpack),
+        rowref_gather_(rowref_gather) {}
+  std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
+  DescRetFn dict_u8_{nullptr};
+  DescRetFn dict_u16_u32_{nullptr};
+  DescRetFn dict_probe_{nullptr};
+  DescVoidFn fl_unpack_{nullptr};
+  DescVoidFn rowref_gather_{nullptr};
+};
+
+// C1-C12 / S1-S5: Per-expression compiled encoded-domain `LambLoop` stage
+// specialized over all 6 canonical `EncodedReadKind`s (`Flat`, `Const`,
+// `Dict`, `Rle`, `ForBp` incl. FastLanes 1024-value SIMD unpack, `RowRef`).
+// Drives codegen from `PlanCodecStage`, `PlanConjunctOrder`,
+// `PlanPredicateClusters`, `ChooseMaskRepr`, `ChooseBranchStrategy`,
+// `ChooseLoadStrategy`, and `ComputeCacheAwareTileRows`.
+class JitEncodedStage {
+ public:
+  [[nodiscard]] static std::optional<JitEncodedStage> Lookup(
+      const LambScalar& program,
+      std::span<const StageProgram::EncodedReadSpec> read_specs,
+      bool is_filter) noexcept;
+
+  [[nodiscard]] static std::optional<JitEncodedStage> Compile(
+      const LambScalar& program,
+      std::span<const StageProgram::EncodedReadSpec> read_specs,
+      bool is_filter) noexcept;
+
+  // Evaluates the compiled encoded stage. Returns `true` on success (storing
+  // emitted row count into `*out_count`), or `false` on SQL error/corrupt input
+  // so caller replays via Tier C0 / AST for exact diagnostics.
+  [[nodiscard]] bool Run(std::span<const EncodedColRuntime> cols,
+                         const int64_t* literals, const uint32_t* sel,
+                         size_t count, uint32_t* out_rows, uint64_t* out_vals,
+                         uint64_t* out_nulls, size_t* out_count) const noexcept;
+
+  using DescRetFn = uint64_t (*)(const void*);
+
+ private:
+  JitEncodedStage(std::shared_ptr<const jit_detail::CompiledModuleHandle> pin,
+                  DescRetFn fn, size_t num_cols, size_t num_literals,
+                  bool is_filter) noexcept
+      : pin_(std::move(pin)),
+        fn_(fn),
+        num_cols_(num_cols),
+        num_literals_(num_literals),
+        is_filter_(is_filter) {}
+  std::shared_ptr<const jit_detail::CompiledModuleHandle> pin_;
+  DescRetFn fn_{nullptr};
+  size_t num_cols_{0};
+  size_t num_literals_{0};
+  bool is_filter_{false};
 };
 
 }  // namespace tinylamb

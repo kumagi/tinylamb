@@ -189,6 +189,62 @@ void InsertBuildFlatAoS16TierC0(FlatAoS16Slot* slots, size_t mask,
     const uint16_t* active_in, size_t count, bool invert_anti,
     uint16_t* out_surv_pos, uint32_t* out_build_row) noexcept;
 
+// C1/C3: 1-GPR-friendly POD runtime descriptor for any of the 6 canonical
+// `TileEncoding` read kinds (`Flat`, `Const`, `Dict`, `Rle`, `ForBp`,
+// `RowRef`), shared between Tier C0 references and LLVM `JitEncodedStage`.
+// All pointer fields carry typed pointers (zero `inttoptr` casts in LLVM).
+struct EncodedColRuntime {
+  const void* data{nullptr};         // Flat/Const/Dict codes/ForBp/Rle/RowRef
+  const uint64_t* null_bm{nullptr};  // Row null bitmap or Rle run_null_bm
+  const void* aux_ptr{nullptr};  // Dict values / Rle run_ends / RowRef target
+  const uint64_t* aux_null_bm{nullptr};  // RowRef target null bitmap
+  int64_t param0{0};                     // Const raw bits / ForBp base
+  uint64_t param1{
+      1};  // ForBp stride / Dict size / Rle runs / RowRef target_rows
+  uint32_t first_row{0};  // ForBp first_row
+  uint32_t phys_rows{0};  // Physical row count
+};
+
+// C3/C4: Tier C0 reference for compiled dictionary-code bitset filtering
+// across u8 / u16 / u32 code widths with optional `null_bm` and `sel`.
+// Returns matching logical row count, or `SIZE_MAX` on out-of-range code.
+[[nodiscard]] size_t FilterDictCodesTierC0(
+    uint8_t code_bytes, const void* codes, const uint64_t* null_bm,
+    const uint32_t* sel, const uint8_t* bitset, uint32_t dict_size,
+    size_t count, uint32_t* out_rows) noexcept;
+
+// C3: Tier C0 reference for compiled dictionary-domain join probing
+// (`codes[u8/u16/u32]` -> optional `remap` -> `heads[bcode]`) for unique-key
+// Inner / Semi / Anti probes. Returns emitted count, or `SIZE_MAX` on corrupt
+// code (`>= p_dict_size`).
+[[nodiscard]] size_t ProbeDictCodesTierC0(
+    uint8_t code_bytes, const void* codes, const uint64_t* null_bm,
+    const uint32_t* sel, const uint32_t* remap, uint32_t p_dict_size,
+    const uint32_t* heads, uint32_t heads_size, size_t begin, size_t count,
+    bool invert_anti, uint32_t* out_probe, uint32_t* out_head) noexcept;
+
+// C6: Tier C0 reference for schedule-late `kRowRef` gather of fixed-width 8B
+// values (`u32`/`u64` refs) on surviving logical rows only.
+void GatherRowRefFixed8TierC0(uint8_t ref_bytes, const void* refs,
+                              const uint64_t* ref_null_bm,
+                              const uint32_t* active_rows,
+                              const uint64_t* target_data,
+                              const uint64_t* target_null_bm,
+                              uint64_t target_rows, size_t count,
+                              uint64_t* out_vals, uint64_t* out_nulls) noexcept;
+
+// C1-C7: Tier C0 reference for `JitEncodedStage` across all 6 canonical
+// `EncodedReadKind`s (`Flat`, `Const`, `Dict`, `Rle`, `ForBp` incl. FastLanes,
+// `RowRef`). Evaluates fixed-width INT64/DATE/TIME/DOUBLE filter or single-root
+// projection stages. Returns true on success (setting `*out_count`), false on
+// SQL error/corrupt input/unsupported opcode (caller replays via AST/Tier C0).
+[[nodiscard]] bool ExecuteEncodedStageTierC0(
+    const LambScalar& program,
+    std::span<const StageProgram::EncodedReadSpec> specs,
+    std::span<const EncodedColRuntime> cols, const int64_t* literals,
+    const uint32_t* sel, size_t count, bool is_filter, uint32_t* out_rows,
+    uint64_t* out_vals, uint64_t* out_nulls, size_t* out_count) noexcept;
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXPRESSION_TIER_C0_HPP

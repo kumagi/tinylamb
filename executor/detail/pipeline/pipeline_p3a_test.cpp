@@ -61,6 +61,7 @@
 #include "plan/topn_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "query/sql_engine.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "table/tlcs_file.hpp"
 #include "transaction/transaction.hpp"
 #include "type/row_block_codec.hpp"
@@ -9149,6 +9150,215 @@ TEST(PipelineP3aTest, F1StarJoinChainFusesProbesOverL1U16Boundary) {
 
   run_star(1);
   run_star(4);
+}
+
+TEST(PipelineP3aTest, C3EncodedTileFilterProjectAndDictSafetyRunInLlvm) {
+  const ScopedEnvVar sync_jit("TINYLAMB_JIT_SYNC", "1");
+  constexpr uint32_t kN = 256;
+  const Schema sc(
+      "enc",
+      {Column("d_str", ValueType::kVarChar), Column("f_bp", ValueType::kInt64),
+       Column("r_val", ValueType::kInt64), Column("c_k", ValueType::kInt64)});
+
+  // Build an encoded TileView with kDict (u8 VARCHAR), kForBp (FastLanes 5b),
+  // kRle (4 runs, run 2 NULL), and kConst (int64=7).
+  std::vector<StringSlice> dict_strs;
+  std::vector<std::string> owned_strs{"alpha", "beta", "gamma", "delta"};
+  for (const auto& s : owned_strs) {
+    dict_strs.push_back(StringSlice::MakeInline(s));
+  }
+  std::vector<uint8_t> codes(kN);
+  std::vector<uint64_t> d_nulls((kN + 63) / 64, 0);
+  std::vector<uint64_t> fl_deltas(1024, 0);
+  for (uint32_t i = 0; i < kN; ++i) {
+    codes[i] = static_cast<uint8_t>(i & 3U);
+    if ((i % 17U) == 0U) d_nulls[i >> 6] |= (uint64_t{1} << (i & 63U));
+    fl_deltas[i] = i % 31U;
+  }
+  std::vector<uint8_t> fl_packed(fastlanes::TileByteSize(5));
+  fastlanes::PackTile1024U64(fl_deltas.data(), 5, fl_packed.data());
+  std::vector<int64_t> rle_vals{10, 20, 0, 40};
+  std::vector<uint32_t> rle_ends{64, 128, 192, 256};
+  const uint64_t rle_null_bm = uint64_t{1} << 2U;
+  std::vector<uint64_t> rle_row_nulls((kN + 63) / 64, 0);
+  rle_row_nulls[2] = ~uint64_t{0};  // rows [128, 192)
+  const int64_t const_seven = 7;
+
+  TileColumnView c_dict;
+  c_dict.data = codes.data();
+  c_dict.null_bm = d_nulls.data();
+  c_dict.phys_rows = kN;
+  c_dict.null_count = 16;  // 0, 17, ..., 255
+  c_dict.logical_type = ValueType::kVarChar;
+  c_dict.phys_type = PhysType::FromLogical(ValueType::kVarChar);
+  c_dict.encoding = TileEncoding::kDict;
+  c_dict.repr = ReprFacts{.alignment = 1};
+  c_dict.meta.dict.values = dict_strs.data();
+  c_dict.meta.dict.dict_size = 4;
+  c_dict.meta.dict.code_bytes = 1;
+  c_dict.meta.dict.dict_id = 42;
+  c_dict.meta.dict.gen = 1;
+
+  TileColumnView c_for;
+  c_for.data = fl_packed.data();
+  c_for.phys_rows = kN;
+  c_for.logical_type = ValueType::kInt64;
+  c_for.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_for.encoding = TileEncoding::kForBp;
+  c_for.repr = ReprFacts{.alignment = 1};
+  c_for.meta.for_bp.base = 100;
+  c_for.meta.for_bp.stride = 10;
+  c_for.meta.for_bp.bit_width = 5;
+  c_for.meta.for_bp.fastlanes = true;
+  c_for.meta.for_bp.first_row = 0;
+  c_for.meta.for_bp.packed_bytes = fl_packed.size();
+
+  TileColumnView c_rle;
+  c_rle.data = rle_vals.data();
+  c_rle.null_bm = rle_row_nulls.data();
+  c_rle.phys_rows = kN;
+  c_rle.null_count = 64;
+  c_rle.logical_type = ValueType::kInt64;
+  c_rle.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_rle.encoding = TileEncoding::kRle;
+  c_rle.repr = ReprFacts{.alignment = alignof(int64_t)};
+  c_rle.meta.rle.run_ends = rle_ends.data();
+  c_rle.meta.rle.run_null_bm = &rle_null_bm;
+  c_rle.meta.rle.run_count = 4;
+
+  TileColumnView c_const;
+  c_const.data = &const_seven;
+  c_const.phys_rows = kN;
+  c_const.logical_type = ValueType::kInt64;
+  c_const.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_const.encoding = TileEncoding::kConst;
+  c_const.repr = ReprFacts{.alignment = alignof(int64_t)};
+
+  TileView tile;
+  tile.SetColumns(kN, {c_dict, c_for, c_rle, c_const});
+  ASSERT_TRUE(tile.Valid());
+
+  // 1. Single-kDict VARCHAR equality filter (`d_str = 'beta'`) via LLVM u8 LUT.
+  {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    Expression p =
+        BinaryExpressionExp(ColumnValueExp("d_str"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value("beta")));
+    const auto fstage = LambFilterStage::Match(p, sc);
+    ASSERT_TRUE(fstage.has_value());
+    FilterOp fop(p, sc, fstage);
+    ASSERT_SUCCESS(fop.Open(&ctx));
+    TileArena out_arena;
+    TileView out;
+    bool exhausted = false;
+    ASSERT_SUCCESS(fop.ProcessTile(&ctx, tile, out_arena, &out, &exhausted));
+    std::vector<int64_t> got, exp;
+    for (uint32_t i = 0; i < kN; ++i) {
+      if ((i % 17U) != 0U && (i & 3U) == 1U) {
+        exp.push_back(static_cast<int64_t>(100 + (i % 31U) * 10));
+      }
+    }
+    for (size_t r = 0; r < out.Size(); ++r) {
+      got.push_back(out.RowAt(r)[1].AsInt64());
+    }
+    EXPECT_EQ(got, exp);
+    if (JitInt64Kernels::Available()) {
+      EXPECT_GT(ctx.lamb_encoded_jit_batches.load(), 0U);
+      EXPECT_GT(ctx.lamb_select_jit_batches.load(), 0U);
+    }
+  }
+
+  // 2. NULL-accepting predicate (`d_str IS NULL`) MUST NOT lose NULL rows!
+  {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    Expression p =
+        UnaryExpressionExp(ColumnValueExp("d_str"), UnaryOperation::kIsNull);
+    const auto fstage = LambFilterStage::Match(p, sc);
+    ASSERT_TRUE(fstage.has_value());
+    FilterOp fop(p, sc, fstage);
+    ASSERT_SUCCESS(fop.Open(&ctx));
+    TileArena out_arena;
+    TileView out;
+    bool exhausted = false;
+    ASSERT_SUCCESS(fop.ProcessTile(&ctx, tile, out_arena, &out, &exhausted));
+    EXPECT_EQ(out.Size(), 16U);
+    for (size_t r = 0; r < out.Size(); ++r) {
+      EXPECT_TRUE(out.RowAt(r)[0].IsNull());
+    }
+  }
+
+  // 3. Multi-encoded filter (`f_bp >= 200 AND r_val >= 20 AND c_k = 7`) via
+  //    JitEncodedStage (FastLanes ForBp + RLE + Const).
+  {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    Expression p = BinaryExpressionExp(
+        BinaryExpressionExp(
+            BinaryExpressionExp(ColumnValueExp("f_bp"),
+                                BinaryOperation::kGreaterThanEquals,
+                                ConstantValueExp(Value(int64_t{200}))),
+            BinaryOperation::kAnd,
+            BinaryExpressionExp(ColumnValueExp("r_val"),
+                                BinaryOperation::kGreaterThanEquals,
+                                ConstantValueExp(Value(int64_t{20})))),
+        BinaryOperation::kAnd,
+        BinaryExpressionExp(ColumnValueExp("c_k"), BinaryOperation::kEquals,
+                            ConstantValueExp(Value(int64_t{7}))));
+    const auto fstage = LambFilterStage::Match(p, sc);
+    ASSERT_TRUE(fstage.has_value());
+    FilterOp fop(p, sc, fstage);
+    ASSERT_SUCCESS(fop.Open(&ctx));
+    TileArena out_arena;
+    TileView out;
+    bool exhausted = false;
+    ASSERT_SUCCESS(fop.ProcessTile(&ctx, tile, out_arena, &out, &exhausted));
+    size_t exp_n = 0;
+    for (uint32_t i = 0; i < kN; ++i) {
+      const int64_t fb = static_cast<int64_t>(100 + (i % 31U) * 10);
+      const bool r_null = (i >= 128 && i < 192);
+      const int64_t rv = i < 64 ? 10 : (i < 128 ? 20 : 40);
+      if (fb >= 200 && !r_null && rv >= 20) ++exp_n;
+    }
+    EXPECT_EQ(out.Size(), exp_n);
+    if (JitInt64Kernels::Available()) {
+      EXPECT_GT(ctx.lamb_encoded_jit_batches.load(), 0U);
+      EXPECT_GT(ctx.lamb_select_jit_batches.load(), 0U);
+    }
+  }
+
+  // 4. Encoded ProjectOp (`f_bp + r_val + c_k`) via JitEncodedStage.
+  {
+    PipelineContext ctx(nullptr, QueryMemoryGrant{}, 1);
+    Expression expr = BinaryExpressionExp(
+        BinaryExpressionExp(ColumnValueExp("f_bp"), BinaryOperation::kAdd,
+                            ColumnValueExp("r_val")),
+        BinaryOperation::kAdd, ColumnValueExp("c_k"));
+    const auto pitem = LambProjectionStage::Match(0, expr, sc);
+    ASSERT_TRUE(pitem.has_value());
+    auto pstage = std::make_shared<LambProjectionStage>();
+    pstage->items = {*pitem};
+    pstage->stage_program = pstage->BuildStageProgram(nullptr);
+    ProjectOp pop({NamedExpression("sum_v", expr)}, sc, pstage);
+    ASSERT_SUCCESS(pop.Open(&ctx));
+    TileArena out_arena;
+    TileView out;
+    bool exhausted = false;
+    ASSERT_SUCCESS(pop.ProcessTile(&ctx, tile, out_arena, &out, &exhausted));
+    ASSERT_EQ(out.Size(), kN);
+    for (uint32_t i = 0; i < kN; ++i) {
+      const Row r = out.RowAt(i);
+      if (i >= 128 && i < 192) {
+        EXPECT_TRUE(r[0].IsNull()) << "row=" << i;
+      } else {
+        const int64_t fb = static_cast<int64_t>(100 + (i % 31U) * 10);
+        const int64_t rv = i < 64 ? 10 : (i < 128 ? 20 : 40);
+        EXPECT_EQ(r[0].AsInt64(), fb + rv + 7) << "row=" << i;
+      }
+    }
+    if (JitInt64Kernels::Available()) {
+      EXPECT_GT(ctx.lamb_project_jit_batches.load(), 0U);
+      EXPECT_GT(ctx.lamb_encoded_jit_batches.load(), 0U);
+    }
+  }
 }
 
 }  // namespace

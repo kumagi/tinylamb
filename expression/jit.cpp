@@ -59,6 +59,7 @@
 #include "expression/stage_program.hpp"
 #include "expression/text_encoding.hpp"
 #include "expression/tier_c0.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "type/date.hpp"
 #include "type/interval.hpp"
 #include "type/schema.hpp"
@@ -3551,6 +3552,11 @@ class CodegenBuilder {
                         jit_detail::JitCompileTier tier);
   bool EmitHtInsertBuildStage(const StageProgram& stage, string_view fn_name,
                               jit_detail::JitCompileTier tier);
+  bool EmitEncodedCodecStages(jit_detail::JitCompileTier tier);
+  bool EmitEncodedStage(const LambScalar& program,
+                        span<const StageProgram::EncodedReadSpec> read_specs,
+                        bool is_filter, string_view fn_name,
+                        jit_detail::JitCompileTier tier);
   void EmitStage(
       span<const LambScalar* const> programs, const LambScalar* filter,
       span<const JitPackedLayout> layouts, span<const uint8_t> input_columns,
@@ -3570,17 +3576,19 @@ class CodegenBuilder {
       bool escape_assume_nonnull = false, bool escape_elide_nulls = false);
 
  private:
-  // Unified lane-width-parameterized loop region emitter (Lamb-IR Stage 2
-  // `EmitLoopRegion<W>`, W ∈ {1, 2, 4, 8}). Shared across scalar, SIMD,
-  // packed-selection, reduce, and grouped-aggregate stages so every loop
-  // inherits identical NUW-step, Word64 block strip-mining, and cache-aware
-  // tile clamping semantics.
+  // Unified lane-width-parameterized loop region emitter (Lamb-IR Stage 2/3
+  // `EmitLoopRegion<W>`, W ∈ {1, 2, 4, 8, 16, 32, 64}). Shared across scalar,
+  // wide SIMD, narrow-lane SIMD (C4), packed-selection, encoded-column,
+  // join-probe, window, sort, reduce, and grouped-aggregate stages so every
+  // loop inherits identical NUW-step, Word64 block strip-mining, and
+  // cache-aware tile clamping semantics.
   template <unsigned W, typename BodyFn>
   vector<Val*> EmitLoopRegion(LFn* fn, Val* begin, Val* end,
                               llvm::ArrayRef<Val*> inits, string_view tag,
                               BodyFn&& body, bool nuw_step = true,
                               bool disable_vec_unroll = false) {
-    static_assert(W == 1U || W == 2U || W == 4U || W == 8U);
+    static_assert(W == 1U || W == 2U || W == 4U || W == 8U || W == 16U ||
+                  W == 32U || W == 64U);
     return u.ForLoop(fn, begin, end, u.I64(W), inits, nullptr, string(tag),
                      std::forward<BodyFn>(body), nuw_step, disable_vec_unroll);
   }
@@ -3591,6 +3599,18 @@ class CodegenBuilder {
                                   BodyFn&& body, bool nuw_step = true,
                                   bool disable_vec_unroll = false) {
     switch (width) {
+      case 64U:
+        return EmitLoopRegion<64U>(fn, begin, end, inits, tag,
+                                   std::forward<BodyFn>(body), nuw_step,
+                                   disable_vec_unroll);
+      case 32U:
+        return EmitLoopRegion<32U>(fn, begin, end, inits, tag,
+                                   std::forward<BodyFn>(body), nuw_step,
+                                   disable_vec_unroll);
+      case 16U:
+        return EmitLoopRegion<16U>(fn, begin, end, inits, tag,
+                                   std::forward<BodyFn>(body), nuw_step,
+                                   disable_vec_unroll);
       case 8U:
         return EmitLoopRegion<8U>(fn, begin, end, inits, tag,
                                   std::forward<BodyFn>(body), nuw_step,
@@ -4559,6 +4579,9 @@ struct StageRegionExecPlan {
   bool has_call_escape{false};
   uint64_t pure_root_mask{0ULL};
   uint64_t escape_root_mask{0ULL};
+  MaskRepr mask_repr{MaskRepr::kBitmask};
+  BranchStrategy branch_strategy{BranchStrategy::kTrapFreeSelect};
+  LoadStrategy load_strategy{LoadStrategy::kContiguousBulk};
 };
 
 [[nodiscard]] StageRegionExecPlan BuildStageRegionExecPlan(
@@ -4567,6 +4590,13 @@ struct StageRegionExecPlan {
     LambScalar::DecimalInputs decimal_inputs, bool allow_speculative_slice,
     bool is_reduce, bool packed) {
   StageRegionExecPlan plan;
+  size_t col_count = stage_ir.input_cols.size();
+  if (col_count == 0) {
+    if (filter != nullptr) col_count += filter->num_inputs;
+    for (const LambScalar* p : programs) {
+      if (p != nullptr) col_count += p->num_inputs;
+    }
+  }
   if (!stage_ir.regions.empty()) {
     uint32_t min_tile = TileSizingOptions::kMaxNarrowTileRows;
     for (size_t i = 0; i < stage_ir.regions.size(); ++i) {
@@ -4579,7 +4609,23 @@ struct StageRegionExecPlan {
       plan.escape_root_mask |= r.escape_root_mask;
     }
     plan.tile_rows = min_tile;
+  } else {
+    // L5a: cache-aware tile clamping even when caller did not pre-plan regions.
+    TileSizingOptions topts;
+    topts.bytes_per_row = std::max<size_t>(16U, col_count * 8U);
+    topts.has_k5b_window = is_reduce;
+    plan.tile_rows = ComputeCacheAwareTileRows(topts);
   }
+  // S3/S4/S5: select active-row representation, branch strategy, and load mode.
+  const double sel_est =
+      plan.has_selectivity_cut ? 0.03 : (filter != nullptr ? 0.25 : 1.0);
+  plan.mask_repr =
+      ChooseMaskRepr(plan.tile_rows, sel_est, /*contiguous_run=*/false);
+  plan.branch_strategy = ChooseBranchStrategy(
+      /*has_volatile_or_corr=*/false,
+      /*pure_and_light=*/!plan.has_call_escape && !is_reduce, sel_est);
+  plan.load_strategy = ChooseLoadStrategy(
+      /*is_flat_initialized_inbounds=*/!packed, /*elem_bytes=*/8U, sel_est);
   if (packed || is_reduce || programs.size() != 1U) {
     plan.pure_root_mask = 0ULL;
     plan.escape_root_mask = 0ULL;
@@ -18277,6 +18323,71 @@ void CodegenBuilder::EmitStage(
     };
 
     if (filter && simd_out_count == 0U) {
+      // S1/S2/S4: order pure commutable AND conjuncts by cost/P(stop) and gate
+      // heavy conjuncts (LIKE/IN/slice/numeric/builtin) behind an early
+      // empty-mask check after cheap fixed-width SIMD conjuncts.
+      vector<uint32_t> s2_cheap_ids;
+      vector<uint32_t> s2_heavy_ids;
+      vector<uint8_t> s2_cheap_cone;
+      vector<uint8_t> s2_heavy_cone;
+      bool use_s2_cluster_gate = false;
+      if (use_opt_facts && filter->outputs.empty() &&
+          filter->code.size() >= 3U && filter->code.back().kind == kBinary &&
+          filter->code.back().op == BO::kAnd &&
+          filter->MaskOf(filter->code.size() - 1U) == LambScalar::kRootMask &&
+          ChooseBranchStrategy(/*has_volatile_or_corr=*/false,
+                               /*pure_and_light=*/false,
+                               0.25) != BranchStrategy::kTrapFreeSelect) {
+        const auto root = static_cast<uint32_t>(filter->code.size() - 1U);
+        const auto ordered = PlanConjunctOrder(*filter, root);
+        const auto clusters = PlanPredicateClusters(*filter, filter_opt);
+        if (ordered.size() >= 2U && clusters.emit_empty_mask_check &&
+            !clusters.cheap_simd_ids.empty() &&
+            !clusters.gated_heavy_ids.empty()) {
+          auto in_vec = [](const vector<uint32_t>& v, uint32_t id) noexcept {
+            return std::ranges::find(v, id) != v.end();
+          };
+          bool ok = true;
+          for (const uint32_t id : ordered) {
+            if (id >= filter_opt.facts.size() ||
+                filter_opt.facts[id].error_state != ErrorState::kNever ||
+                filter->code[id].type != ValueType::kInt64) {
+              ok = false;
+              break;
+            }
+            if (in_vec(clusters.cheap_simd_ids, id)) {
+              s2_cheap_ids.push_back(id);
+            } else if (in_vec(clusters.gated_heavy_ids, id)) {
+              s2_heavy_ids.push_back(id);
+            } else {
+              ok = false;
+              break;
+            }
+          }
+          auto build_cone = [&](span<const uint32_t> roots,
+                                vector<uint8_t>* cone) -> bool {
+            cone->assign(filter->code.size(), 0U);
+            vector<uint32_t> stk(roots.begin(), roots.end());
+            while (!stk.empty()) {
+              const uint32_t cur_id = stk.back();
+              stk.pop_back();
+              if ((*cone)[cur_id] != 0U) continue;
+              if (filter->MaskOf(cur_id) != LambScalar::kRootMask) return false;
+              (*cone)[cur_id] = 1U;
+              filter->ForEachOperand(cur_id,
+                                     [&](uint32_t ch, LambScalar::Mask) {
+                                       if ((*cone)[ch] == 0U) stk.push_back(ch);
+                                     });
+            }
+            return true;
+          };
+          if (ok && !s2_cheap_ids.empty() && !s2_heavy_ids.empty() &&
+              build_cone(s2_cheap_ids, &s2_cheap_cone) &&
+              build_cone(s2_heavy_ids, &s2_heavy_cone)) {
+            use_s2_cluster_gate = true;
+          }
+        }
+      }
       // Filter-only SIMD: stream-compact matching 32-bit row ordinals with M9
       // (vpcompressd on AVX-512F/VL). `hot` runs a flat step=W loop with zero
       // bitmap loads and zero error PHIs when `all_frames_unchecked`.
@@ -18285,16 +18396,66 @@ void CodegenBuilder::EmitStage(
                           Val* verr, Val* vrep,
                           unsigned vec_align = alignof(
                               int64_t)) -> std::tuple<Val*, Val*, Val*> {
-        auto vals =
-            eval_vec(*filter, filter_cols, filter_literals, filter_derived, bmw,
-                     lane_base, off, simd_all_nn, &verr, &vrep,
-                     use_opt_facts ? &filter_opt : nullptr, {}, {}, {},
-                     flt_dec_ptr, flt_slice_ptr, vec_align);
-        const auto& t = vals.back().value;
-        Val* keep = u.b.CreateAnd(u.b.CreateNot(t.is_null),
-                                  u.b.CreateICmpNE(as_i64(t), vi64(0)));
-        if (!all_frames_unchecked) {
-          keep = u.b.CreateAnd(keep, u.b.CreateNot(vals.back().failed));
+        Val* keep = nullptr;
+        if (use_s2_cluster_gate) {
+          auto cheap_vals = eval_vec(
+              *filter, filter_cols, filter_literals, filter_derived, bmw,
+              lane_base, off, simd_all_nn, &verr, &vrep, &filter_opt, {},
+              s2_cheap_cone, {}, flt_dec_ptr, flt_slice_ptr, vec_align);
+          Val* cheap_keep = vi1(true);
+          for (const uint32_t cid : s2_cheap_ids) {
+            const auto& tv = cheap_vals[cid].value;
+            Val* ck = u.b.CreateAnd(u.b.CreateNot(tv.is_null),
+                                    u.b.CreateICmpNE(as_i64(tv), vi64(0)));
+            if (!all_frames_unchecked) {
+              ck = u.b.CreateAnd(ck, u.b.CreateNot(cheap_vals[cid].failed));
+            }
+            cheap_keep = u.b.CreateAnd(cheap_keep, ck);
+          }
+          BB* pre_bb = u.b.GetInsertBlock();
+          BB* heavy_bb = u.BB(fn, "s2.heavy");
+          BB* done_bb = u.BB(fn, "s2.done");
+          CBr(u, u.Ne(pack_mask(cheap_keep), u.I64(0)), heavy_bb, done_bb);
+
+          SetIP(u, heavy_bb);
+          Val* verr_h = vi1(false);
+          Val* vrep_h = vi1(false);
+          auto heavy_vals = eval_vec(
+              *filter, filter_cols, filter_literals, filter_derived, bmw,
+              lane_base, off, simd_all_nn, &verr_h, &vrep_h, &filter_opt, {},
+              s2_heavy_cone, {}, flt_dec_ptr, flt_slice_ptr, vec_align);
+          Val* heavy_keep = cheap_keep;
+          for (const uint32_t hid : s2_heavy_ids) {
+            const auto& tv = heavy_vals[hid].value;
+            Val* hk = u.b.CreateAnd(u.b.CreateNot(tv.is_null),
+                                    u.b.CreateICmpNE(as_i64(tv), vi64(0)));
+            if (!all_frames_unchecked) {
+              hk = u.b.CreateAnd(hk, u.b.CreateNot(heavy_vals[hid].failed));
+            }
+            heavy_keep = u.b.CreateAnd(heavy_keep, hk);
+          }
+          Val* verr_m = u.b.CreateOr(verr, u.b.CreateAnd(verr_h, cheap_keep));
+          Val* vrep_m = u.b.CreateOr(vrep, u.b.CreateAnd(vrep_h, cheap_keep));
+          BB* heavy_end = u.b.GetInsertBlock();
+          Br(u, done_bb);
+
+          SetIP(u, done_bb);
+          keep =
+              u.Phi2(v1, vi1(false), pre_bb, heavy_keep, heavy_end, "s2.keep");
+          verr = u.Phi2(v1, verr, pre_bb, verr_m, heavy_end, "s2.err");
+          vrep = u.Phi2(v1, vrep, pre_bb, vrep_m, heavy_end, "s2.rep");
+        } else {
+          auto vals =
+              eval_vec(*filter, filter_cols, filter_literals, filter_derived,
+                       bmw, lane_base, off, simd_all_nn, &verr, &vrep,
+                       use_opt_facts ? &filter_opt : nullptr, {}, {}, {},
+                       flt_dec_ptr, flt_slice_ptr, vec_align);
+          const auto& t = vals.back().value;
+          keep = u.b.CreateAnd(u.b.CreateNot(t.is_null),
+                               u.b.CreateICmpNE(as_i64(t), vi64(0)));
+          if (!all_frames_unchecked) {
+            keep = u.b.CreateAnd(keep, u.b.CreateNot(vals.back().failed));
+          }
         }
         emit_compress_rows(cur, lane_base, keep);
         Val* ncur = u.b.CreateAdd(cur, popcnt_mask(keep), "", true, false);
@@ -28764,6 +28925,3431 @@ size_t JitHtProbeStage::ProbeStarStep(
   return ProbeStarStepTierC0(layout, table_ptr, param0, param1, entries, keys,
                              key_nulls, key_row_map, active_in, count,
                              invert_anti, out_surv_pos, out_build_row);
+}
+
+// --- C1-C12 / S1-S5: Compiled Encoded-Domain LambLoop Stages ---
+namespace {
+#ifdef TINYLAMB_HAS_LLVM
+struct EncDictFilterDesc {
+  uint64_t code_bytes;
+  const void* codes;
+  const uint64_t* null_bm;
+  const uint32_t* sel;
+  const uint8_t* bitset;
+  uint64_t dict_size;
+  uint64_t count;
+  uint32_t* out_rows;
+};
+
+struct EncDictProbeDesc {
+  uint64_t code_bytes;
+  const void* codes;
+  const uint64_t* null_bm;
+  const uint32_t* sel;
+  const uint32_t* remap;
+  uint64_t p_dict_size;
+  const uint32_t* heads;
+  uint64_t heads_size;
+  uint64_t begin;
+  uint64_t end;
+  uint64_t invert_anti;
+  uint32_t* out_probe;
+  uint32_t* out_head;
+};
+
+struct EncFlUnpackDesc {
+  const uint8_t* packed;
+  uint64_t bit_width;
+  uint64_t first_row;
+  uint64_t base_u;
+  uint64_t stride;
+  uint64_t count;
+  int64_t* out_vals;
+};
+
+struct EncRowRefGatherDesc {
+  uint64_t ref_bytes;
+  const void* refs;
+  const uint64_t* ref_null_bm;
+  const uint32_t* active_rows;
+  const uint64_t* target_data;
+  const uint64_t* target_null_bm;
+  uint64_t target_rows;
+  uint64_t count;
+  uint64_t* out_vals;
+  uint64_t* out_nulls;
+};
+
+struct EncStageRunDesc {
+  const EncodedColRuntime* cols;
+  const int64_t* lit_vals;
+  const uint32_t* sel;
+  uint64_t count;
+  uint32_t* out_rows;
+  uint64_t* out_vals;
+  uint64_t* out_nulls;
+};
+
+constexpr const char* kEncDictU8Sym = "tinylamb_enc_dict_filter_u8";
+constexpr const char* kEncDictU16U32Sym = "tinylamb_enc_dict_filter_u16_u32";
+constexpr const char* kEncDictProbeSym = "tinylamb_enc_dict_probe";
+constexpr const char* kEncFlUnpackSym = "tinylamb_enc_forbp_unpack_fl";
+constexpr const char* kEncRowRefSym = "tinylamb_enc_rowref_gather";
+constexpr const char* kEncStageSym = "tinylamb_encoded_stage";
+
+struct EncStageCacheKey {
+  LambScalar program;
+  vector<StageProgram::EncodedReadSpec> specs;
+  bool is_filter{false};
+  uint8_t tier_opt{0};
+  bool operator==(const EncStageCacheKey&) const = default;
+};
+
+uint64_t HashEncodedProgram(const LambScalar& prog) noexcept {
+  uint64_t h = SplitMix64Finalizer((uint64_t{prog.num_inputs} << 32U) ^
+                                   uint64_t{prog.code.size()} ^
+                                   (uint64_t{prog.num_frame_slots} << 16U));
+  for (const auto& inst : prog.code) {
+    const uint64_t w0 = static_cast<uint64_t>(inst.kind) |
+                        (static_cast<uint64_t>(inst.op) << 8U) |
+                        (static_cast<uint64_t>(inst.unary) << 16U) |
+                        (static_cast<uint64_t>(inst.type) << 24U) |
+                        (static_cast<uint64_t>(inst.lhs) << 32U);
+    h = SplitMix64Finalizer(h ^ w0);
+    h = SplitMix64Finalizer(h ^ static_cast<uint64_t>(inst.rhs));
+  }
+  for (const int64_t w : prog.imm_words) {
+    h = SplitMix64Finalizer(h ^ static_cast<uint64_t>(w));
+  }
+  for (const uint32_t e : prog.extra_operands) {
+    h = SplitMix64Finalizer(h ^ static_cast<uint64_t>(e));
+  }
+  return h;
+}
+
+struct EncStageCacheKeyHash {
+  size_t operator()(const EncStageCacheKey& k) const noexcept {
+    uint64_t h = SplitMix64Finalizer(HashEncodedProgram(k.program) ^
+                                     (k.is_filter ? 1ULL : 0ULL) ^
+                                     (uint64_t{k.tier_opt} << 2U));
+    for (const auto& s : k.specs) {
+      const uint64_t pack = static_cast<uint64_t>(s.kind) |
+                            (static_cast<uint64_t>(s.width_spec) << 8U) |
+                            (static_cast<uint64_t>(s.is_f64) << 16U) |
+                            (static_cast<uint64_t>(s.is_slice) << 17U) |
+                            (static_cast<uint64_t>(s.is_unsigned) << 18U) |
+                            (static_cast<uint64_t>(s.fastlanes) << 19U) |
+                            (static_cast<uint64_t>(s.msb_first) << 20U) |
+                            (static_cast<uint64_t>(s.has_nulls) << 21U) |
+                            (static_cast<uint64_t>(s.const_is_null) << 22U);
+      h = SplitMix64Finalizer(h ^ (pack + 0x9e3779b97f4a7c15ULL));
+    }
+    return static_cast<size_t>(h);
+  }
+};
+
+using EncCodecCache = jit_detail::SingleflightJitCache<uint8_t, CompiledModPtr>;
+EncCodecCache& EncodedCodecJitCache() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const cache = new EncCodecCache(8, size_t{4} << 20);
+  return *cache;
+}
+std::atomic<uint8_t> g_enc_codec_inflight{0};
+std::atomic<uint8_t> g_enc_codec_failed{0};
+
+using EncStageCache =
+    jit_detail::SingleflightJitCache<EncStageCacheKey, CompiledModPtr,
+                                     EncStageCacheKeyHash>;
+EncStageCache& EncodedStageJitCache() {
+  // NOLINTNEXTLINE(cppcoreguidelines-owning-memory,cert-err58-cpp)
+  static auto* const cache = new EncStageCache(256, size_t{16} << 20);
+  return *cache;
+}
+
+bool ValidateEncodedProgram(
+    const LambScalar& prog,
+    span<const StageProgram::EncodedReadSpec> specs) noexcept {
+  if (!prog.Valid() || !prog.outputs.empty() ||
+      specs.size() != prog.num_inputs || prog.code.size() > 128U ||
+      prog.num_inputs > 32U || prog.num_frame_slots > 64U) {
+    return false;
+  }
+  for (const auto& s : specs) {
+    if (s.is_slice || s.is_unsigned) return false;
+  }
+  for (size_t i = 0; i < prog.code.size(); ++i) {
+    const auto& inst = prog.code[i];
+    using K = LambScalar::Kind;
+    if (inst.kind == K::kMask) {
+      if (inst.GetMaskOp() == LambScalar::MaskOp::kOnError) return false;
+      continue;
+    }
+    if (inst.type != ValueType::kInt64 && inst.type != ValueType::kDate &&
+        inst.type != ValueType::kTime && inst.type != ValueType::kDouble) {
+      return false;
+    }
+    switch (inst.kind) {
+      case K::kImm:
+        if (inst.lhs >= prog.imm_words.size()) return false;
+        break;
+      case K::kNull:
+        break;
+      case K::kFrameSlot:
+        if (inst.lhs >= prog.num_frame_slots) return false;
+        break;
+      case K::kInput:
+        if (inst.lhs >= specs.size()) return false;
+        break;
+      case K::kInRange:
+      case K::kSelect:
+        if (inst.rhs + 1U >= prog.extra_operands.size()) return false;
+        break;
+      case K::kNullIf:
+      case K::kCoalesce:
+      case K::kCast:
+        break;
+      case K::kUnary:
+        if (inst.unary == UnaryOperation::kBitwiseNot &&
+            inst.type == ValueType::kDouble) {
+          return false;
+        }
+        break;
+      case K::kBinary: {
+        switch (inst.op) {
+          case BO::kAdd:
+          case BO::kSubtract:
+          case BO::kMultiply:
+          case BO::kDivide:
+          case BO::kModulo:
+          case BO::kEquals:
+          case BO::kNotEquals:
+          case BO::kLessThan:
+          case BO::kLessThanEquals:
+          case BO::kGreaterThan:
+          case BO::kGreaterThanEquals:
+          case BO::kAnd:
+          case BO::kOr:
+          case BO::kXor:
+          case BO::kIsDistinctFrom:
+          case BO::kIsNotDistinctFrom:
+            if (inst.op == BO::kModulo &&
+                prog.code[inst.lhs].type == ValueType::kDouble) {
+              return false;
+            }
+            if (inst.op == BO::kXor &&
+                prog.code[inst.lhs].type == ValueType::kDouble) {
+              return false;
+            }
+            break;
+          default:
+            return false;
+        }
+        break;
+      }
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+CodecDesc CodecDescFromReadSpec(const StageProgram::EncodedReadSpec& s,
+                                ValueType vt) noexcept {
+  using K = StageProgram::EncodedReadKind;
+  TlcsColumnEncoding enc = TlcsColumnEncoding::kRawDouble;
+  TlcsDictKind dk = TlcsDictKind::kNone;
+  uint8_t wbits = 64;
+  switch (s.kind) {
+    case K::kFlat:
+      enc = TlcsColumnEncoding::kRawDouble;
+      break;
+    case K::kConst:
+      enc = TlcsColumnEncoding::kConstNull;
+      break;
+    case K::kDict:
+      enc = TlcsColumnEncoding::kNarrowDict;
+      dk = TlcsDictKind::kCompleteNarrow;
+      wbits = static_cast<uint8_t>(s.width_spec * 8U);
+      break;
+    case K::kRle:
+      enc = TlcsColumnEncoding::kRawDouble;
+      break;
+    case K::kForBp:
+      enc = TlcsColumnEncoding::kBitPackedFor;
+      wbits = s.width_spec;
+      break;
+    case K::kRowRef:
+      enc = TlcsColumnEncoding::kRawDouble;
+      wbits = static_cast<uint8_t>(s.width_spec * 8U);
+      break;
+  }
+  CodecDesc d = BindTlcsCodecDesc(enc, dk, vt, BlockVisibility::kAllVisible,
+                                  s.is_unsigned, s.has_nulls, wbits);
+  if (s.kind == K::kRle) d.canonical_repr = CanonicalRepr::kRle;
+  if (s.kind == K::kRowRef) d.canonical_repr = CanonicalRepr::kRowRef;
+  return d;
+}
+#endif
+}  // namespace
+
+#ifdef TINYLAMB_HAS_LLVM
+bool CodegenBuilder::EmitEncodedCodecStages(jit_detail::JitCompileTier tier) {
+  if constexpr (std::endian::native != std::endian::little) {
+    return false;
+  }
+  const auto feats_opt = jit_detail::TryGetHostTargetFeaturesLE();
+  const string_view feats = feats_opt ? string_view(*feats_opt) : string_view{};
+  const unsigned w8 = feats_opt ? jit_detail::SimdLaneWidth8(feats) : 1U;
+  const unsigned w64 = feats_opt ? jit_detail::SimdLaneWidth64(feats) : 1U;
+  const bool add_attrs = tier != jit_detail::JitCompileTier::kTierD;
+  auto* null_ptr =
+      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(u.ptr));
+
+  auto make_desc_fn = [&](Ty* ret_ty, const char* sym, size_t desc_bytes) {
+    auto* fty = llvm::FunctionType::get(ret_ty, {u.ptr}, false);
+    auto* fn = llvm::Function::Create(fty, LFn::ExternalLinkage, sym, *u.mod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    if (add_attrs) {
+      jit_detail::AddNoCaptureParamAttr(fn, 0);
+      fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+      fn->addParamAttr(
+          0, llvm::Attribute::getWithDereferenceableBytes(*u.ctx, desc_bytes));
+    }
+    return fn;
+  };
+  auto load_desc = [&](Val* d, Ty* ty, size_t off) -> Val* {
+    Val* p = u.b.CreateInBoundsGEP(u.i8, d, u.I64(off));
+    auto* ld = u.b.CreateLoad(ty, p);
+    ld->setAlignment(llvm::Align(8));
+    return ld;
+  };
+
+  // 1. tinylamb_enc_dict_filter_u8: narrow-lane <16/32/64 x i8> SIMD LUT via
+  //    EmitLoopRegion<W8> when sel == nullptr, plus EmitLoopRegion<1> tail/sel.
+  {
+    LFn* fn = make_desc_fn(u.i64, kEncDictU8Sym, sizeof(EncDictFilterDesc));
+    Val* d = fn->getArg(0);
+    u.Entry(fn);
+    Val* codes = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, codes));
+    Val* null_bm = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, null_bm));
+    Val* sel = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, sel));
+    Val* bitset = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, bitset));
+    Val* dict_sz = load_desc(d, u.i64, offsetof(EncDictFilterDesc, dict_size));
+    Val* count = load_desc(d, u.i64, offsetof(EncDictFilterDesc, count));
+    Val* out_rows = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, out_rows));
+    Val* has_null = u.Ne(null_bm, null_ptr);
+    Val* has_sel = u.Ne(sel, null_ptr);
+
+    auto* corrupt_bb = u.BB(fn, "ed8.bad");
+    u.b.SetInsertPoint(corrupt_bb);
+    u.b.CreateRet(u.I64(SIZE_MAX));
+
+    auto emit_scalar_range = [&](Val* start_i, Val* start_o, bool with_sel,
+                                 string_view tag) -> Val* {
+      auto res = EmitLoopRegion<1U>(
+          fn, start_i, count, {start_o}, tag,
+          [&](Val* i, const auto& st) -> vector<Val*> {
+            Val* o = st[0];
+            Val* pr =
+                with_sel
+                    ? u.Z64(u.LoadAt(u.i32, sel, i, alignof(uint32_t), true))
+                    : i;
+            Val* is_null = u.IfElse(
+                u.Eq(pr, u.I64(uint64_t{kNullRowIndex})), string(tag) + ".nr",
+                [&]() -> Val* { return BTrue(u); },
+                [&]() -> Val* {
+                  return u.IfElse(
+                      has_null, string(tag) + ".bm",
+                      [&]() -> Val* {
+                        Val* w = u.LoadAt(u.i64, null_bm, u.LShr(pr, u.I64(6)),
+                                          alignof(uint64_t), true);
+                        return u.Ne(
+                            u.And(u.LShr(w, u.And(pr, u.I64(63))), u.I64(1)),
+                            u.I64(0));
+                      },
+                      [&]() -> Val* { return BFalse(u); });
+                });
+            auto* chk_bb = u.BB(fn, "ed8.chk");
+            auto* bit_bb = u.BB(fn, "ed8.bit");
+            auto* st_bb = u.BB(fn, "ed8.st");
+            auto* join_bb = u.BB(fn, "ed8.j");
+            auto* pre_bb = u.b.GetInsertBlock();
+            u.b.CreateCondBr(is_null, join_bb, chk_bb);
+            u.b.SetInsertPoint(chk_bb);
+            Val* c = u.Z64(u.LoadAt(u.i8, codes, pr, 1, true));
+            u.b.CreateCondBr(u.b.CreateICmpUGE(c, dict_sz), corrupt_bb, bit_bb,
+                             u.UnlikelyWeights());
+            u.b.SetInsertPoint(bit_bb);
+            Val* b =
+                u.Z64(u.LoadAt(u.i8, bitset, u.LShr(c, u.I64(3)), 1, true));
+            Val* hit =
+                u.Ne(u.And(u.LShr(b, u.And(c, u.I64(7))), u.I64(1)), u.I64(0));
+            u.b.CreateCondBr(hit, st_bb, join_bb);
+            u.b.SetInsertPoint(st_bb);
+            u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), out_rows, o,
+                      alignof(uint32_t), true);
+            Val* o1 = u.b.CreateAdd(o, u.I64(1), "", /*HasNUW=*/true);
+            u.b.CreateBr(join_bb);
+            u.b.SetInsertPoint(join_bb);
+            auto* o_next = u.b.CreatePHI(u.i64, 3, "ed8.on");
+            o_next->addIncoming(o, pre_bb);
+            o_next->addIncoming(o, bit_bb);
+            o_next->addIncoming(o1, st_bb);
+            return {o_next};
+          },
+          /*nuw_step=*/true);
+      return res[0];
+    };
+
+    auto* fast_bb = u.BB(fn, "ed8.fast");
+    auto* sel_bb = u.BB(fn, "ed8.sel");
+    u.b.SetInsertPoint(&fn->getEntryBlock());
+    const bool can_simd8 = (w8 == 16U || w8 == 32U || w8 == 64U);
+    if (can_simd8) {
+      u.b.CreateCondBr(has_sel, sel_bb, fast_bb);
+      u.b.SetInsertPoint(fast_bb);
+      auto* v16_ty = llvm::FixedVectorType::get(u.i8, 16);
+      auto* vw_ty = llvm::FixedVectorType::get(u.i8, w8);
+      auto* mask_ty = w8 == 64U ? u.i64 : (w8 == 32U ? u.i32 : u.i16);
+      const unsigned shift_w = w8 == 64U ? 6U : (w8 == 32U ? 5U : 4U);
+      const uint64_t all_w_bits =
+          w8 == 64U ? ~uint64_t{0} : ((1ULL << w8) - 1ULL);
+      auto bcast16 = [&](Val* v16) -> Val* {
+        if (w8 == 16U) return v16;
+        std::vector<int> idx;
+        idx.reserve(w8);
+        for (unsigned j = 0; j < w8; ++j)
+          idx.push_back(static_cast<int>(j & 15U));
+        return u.b.CreateShuffleVector(v16, v16, idx);
+      };
+      Val* tbl0 =
+          bcast16(u.b.CreateAlignedLoad(v16_ty, bitset, llvm::Align(1)));
+      Val* tbl1 = bcast16(u.b.CreateAlignedLoad(
+          v16_ty, u.b.CreateInBoundsGEP(u.i8, bitset, u.I64(16)),
+          llvm::Align(1)));
+      const std::array<uint8_t, 16> pow2_arr = {1, 2, 4, 8, 16, 32, 64, 128,
+                                                1, 2, 4, 8, 16, 32, 64, 128};
+      Val* pow2 = bcast16(llvm::ConstantDataVector::get(*u.ctx, pow2_arr));
+      Val* splat3 = llvm::ConstantVector::getSplat(
+          llvm::ElementCount::getFixed(w8), u.b.getInt8(3));
+      Val* splat7 = llvm::ConstantVector::getSplat(
+          llvm::ElementCount::getFixed(w8), u.b.getInt8(7));
+      Val* splat16 = llvm::ConstantVector::getSplat(
+          llvm::ElementCount::getFixed(w8), u.b.getInt8(16));
+      Val* splat80 = llvm::ConstantVector::getSplat(
+          llvm::ElementCount::getFixed(w8), u.b.getInt8(0x80));
+      Val* vzero = llvm::Constant::getNullValue(vw_ty);
+      Val* need_oor = u.Ult(dict_sz, u.I64(256));
+      Val* dsz8 = u.b.CreateTrunc(u.Sel(need_oor, dict_sz, u.I64(255)), u.i8);
+      Val* splat_dsz =
+          u.b.CreateVectorSplat(llvm::ElementCount::getFixed(w8), dsz8);
+      Val* vec_end = u.And(count, u.I64(~uint64_t{w8 - 1U}));
+      auto vres = DispatchLoopRegion(
+          w8, fn, u.I64(0), vec_end, {u.I64(0)}, "ed8.v",
+          [&](Val* i_vec, const auto& st) -> vector<Val*> {
+            Val* o_vec = st[0];
+            Val* code_v = u.b.CreateAlignedLoad(
+                vw_ty, u.b.CreateInBoundsGEP(u.i8, codes, i_vec),
+                llvm::Align(1));
+            Val* null_m = u.IfElse(
+                has_null, "ed8.vn",
+                [&]() -> Val* {
+                  Val* nwp = u.b.CreateInBoundsGEP(
+                      mask_ty, null_bm, u.LShr(i_vec, u.I64(shift_w)));
+                  return u.b.CreateZExt(
+                      u.b.CreateAlignedLoad(mask_ty, nwp, llvm::Align(w8 / 8U)),
+                      u.i64);
+                },
+                [&]() -> Val* { return u.I64(0); });
+            Val* nonnull_m = u.Xor(null_m, u.I64(all_w_bits));
+            auto* oor_chk = u.BB(fn, "ed8.oor");
+            auto* lut_bb = u.BB(fn, "ed8.lut");
+            u.b.CreateCondBr(need_oor, oor_chk, lut_bb);
+            u.b.SetInsertPoint(oor_chk);
+            Val* oor_v = u.b.CreateICmpUGE(code_v, splat_dsz);
+            Val* oor_m =
+                u.And(u.b.CreateZExt(u.b.CreateBitCast(oor_v, mask_ty), u.i64),
+                      nonnull_m);
+            u.b.CreateCondBr(u.Ne(oor_m, u.I64(0)), corrupt_bb, lut_bb,
+                             u.UnlikelyWeights());
+
+            u.b.SetInsertPoint(lut_bb);
+            Val* byte_idx = u.b.CreateLShr(code_v, splat3);
+#if defined(__x86_64__) || defined(_M_X64)
+            Val* idx0 = u.b.CreateSelect(u.b.CreateICmpUGE(byte_idx, splat16),
+                                         splat80, byte_idx);
+#else
+            Val* idx0 = byte_idx;
+#endif
+            Val* idx1 = u.b.CreateSub(byte_idx, splat16);
+            Val* b0 = u.TryEmitSimdByteLutVec(tbl0, idx0, w8, feats);
+            Val* b1 = u.TryEmitSimdByteLutVec(tbl1, idx1, w8, feats);
+            Val* bit_mask = u.TryEmitSimdByteLutVec(
+                pow2, u.b.CreateAnd(code_v, splat7), w8, feats);
+            Val* hit_v = u.b.CreateICmpNE(
+                u.b.CreateAnd(u.b.CreateOr(b0, b1), bit_mask), vzero);
+            Val* hit_m =
+                u.b.CreateZExt(u.b.CreateBitCast(hit_v, mask_ty), u.i64);
+            Val* live_m = u.And(hit_m, nonnull_m);
+
+            auto* emit_hdr = u.BB(fn, "ed8.eh");
+            auto* emit_body = u.BB(fn, "ed8.eb");
+            auto* emit_done = u.BB(fn, "ed8.ed");
+            auto* lut_end = u.b.GetInsertBlock();
+            u.b.CreateBr(emit_hdr);
+            u.b.SetInsertPoint(emit_hdr);
+            auto* m_phi = u.b.CreatePHI(u.i64, 2, "ed8.mp");
+            auto* o_phi = u.b.CreatePHI(u.i64, 2, "ed8.op");
+            m_phi->addIncoming(live_m, lut_end);
+            o_phi->addIncoming(o_vec, lut_end);
+            u.b.CreateCondBr(u.Ne(m_phi, u.I64(0)), emit_body, emit_done);
+            u.b.SetInsertPoint(emit_body);
+            Val* bit = u.b.CreateCall(u.Intrinsic(Intr::cttz, {u.i64}),
+                                      {m_phi, BTrue(u)});
+            u.StoreAt(u.i32, u.b.CreateTrunc(u.Add(i_vec, bit), u.i32),
+                      out_rows, o_phi, alignof(uint32_t), true);
+            m_phi->addIncoming(u.And(m_phi, u.Sub(m_phi, u.I64(1))), emit_body);
+            o_phi->addIncoming(u.b.CreateAdd(o_phi, u.I64(1), "", true),
+                               emit_body);
+            u.b.CreateBr(emit_hdr);
+            u.b.SetInsertPoint(emit_done);
+            return {o_phi};
+          },
+          /*nuw_step=*/true);
+      Val* final_o = emit_scalar_range(vec_end, vres[0], false, "ed8.t");
+      u.b.CreateRet(final_o);
+
+      u.b.SetInsertPoint(sel_bb);
+      u.b.CreateRet(emit_scalar_range(u.I64(0), u.I64(0), true, "ed8.s"));
+    } else {
+      u.b.CreateCondBr(has_sel, sel_bb, fast_bb);
+      u.b.SetInsertPoint(fast_bb);
+      u.b.CreateRet(emit_scalar_range(u.I64(0), u.I64(0), false, "ed8.ns"));
+      u.b.SetInsertPoint(sel_bb);
+      u.b.CreateRet(emit_scalar_range(u.I64(0), u.I64(0), true, "ed8.s"));
+    }
+  }
+
+  // 2. tinylamb_enc_dict_filter_u16_u32: EmitLoopRegion<1> for u16/u32 codes.
+  {
+    LFn* fn = make_desc_fn(u.i64, kEncDictU16U32Sym, sizeof(EncDictFilterDesc));
+    Val* d = fn->getArg(0);
+    u.Entry(fn);
+    Val* cbytes = load_desc(d, u.i64, offsetof(EncDictFilterDesc, code_bytes));
+    Val* codes = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, codes));
+    Val* null_bm = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, null_bm));
+    Val* sel = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, sel));
+    Val* bitset = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, bitset));
+    Val* dict_sz = load_desc(d, u.i64, offsetof(EncDictFilterDesc, dict_size));
+    Val* count = load_desc(d, u.i64, offsetof(EncDictFilterDesc, count));
+    Val* out_rows = load_desc(d, u.ptr, offsetof(EncDictFilterDesc, out_rows));
+    Val* has_null = u.Ne(null_bm, null_ptr);
+    Val* has_sel = u.Ne(sel, null_ptr);
+
+    auto* bad_bb = u.BB(fn, "edw.bad");
+    u.b.SetInsertPoint(bad_bb);
+    u.b.CreateRet(u.I64(SIZE_MAX));
+
+    auto emit_arm = [&](bool is_u16, string_view tag) {
+      auto res = EmitLoopRegion<1U>(
+          fn, u.I64(0), count, {u.I64(0)}, tag,
+          [&](Val* i, const auto& st) -> vector<Val*> {
+            Val* o = st[0];
+            Val* pr = u.IfElse(
+                has_sel, string(tag) + ".sl",
+                [&]() -> Val* {
+                  return u.Z64(
+                      u.LoadAt(u.i32, sel, i, alignof(uint32_t), true));
+                },
+                [&]() -> Val* { return i; });
+            Val* is_null = u.IfElse(
+                u.Eq(pr, u.I64(uint64_t{kNullRowIndex})), string(tag) + ".nr",
+                [&]() -> Val* { return BTrue(u); },
+                [&]() -> Val* {
+                  return u.IfElse(
+                      has_null, string(tag) + ".bm",
+                      [&]() -> Val* {
+                        Val* w = u.LoadAt(u.i64, null_bm, u.LShr(pr, u.I64(6)),
+                                          alignof(uint64_t), true);
+                        return u.Ne(
+                            u.And(u.LShr(w, u.And(pr, u.I64(63))), u.I64(1)),
+                            u.I64(0));
+                      },
+                      [&]() -> Val* { return BFalse(u); });
+                });
+            auto* chk_bb = u.BB(fn, "edw.chk");
+            auto* bit_bb = u.BB(fn, "edw.bit");
+            auto* st_bb = u.BB(fn, "edw.st");
+            auto* join_bb = u.BB(fn, "edw.j");
+            auto* pre_bb = u.b.GetInsertBlock();
+            u.b.CreateCondBr(is_null, join_bb, chk_bb);
+            u.b.SetInsertPoint(chk_bb);
+            Val* c =
+                is_u16
+                    ? u.Z64(u.LoadAt(u.i16, codes, pr, alignof(uint16_t), true))
+                    : u.Z64(
+                          u.LoadAt(u.i32, codes, pr, alignof(uint32_t), true));
+            u.b.CreateCondBr(u.b.CreateICmpUGE(c, dict_sz), bad_bb, bit_bb,
+                             u.UnlikelyWeights());
+            u.b.SetInsertPoint(bit_bb);
+            Val* b =
+                u.Z64(u.LoadAt(u.i8, bitset, u.LShr(c, u.I64(3)), 1, true));
+            Val* hit =
+                u.Ne(u.And(u.LShr(b, u.And(c, u.I64(7))), u.I64(1)), u.I64(0));
+            u.b.CreateCondBr(hit, st_bb, join_bb);
+            u.b.SetInsertPoint(st_bb);
+            u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), out_rows, o,
+                      alignof(uint32_t), true);
+            Val* o1 = u.b.CreateAdd(o, u.I64(1), "", true);
+            u.b.CreateBr(join_bb);
+            u.b.SetInsertPoint(join_bb);
+            auto* o_next = u.b.CreatePHI(u.i64, 3, "edw.on");
+            o_next->addIncoming(o, pre_bb);
+            o_next->addIncoming(o, bit_bb);
+            o_next->addIncoming(o1, st_bb);
+            return {o_next};
+          },
+          /*nuw_step=*/true);
+      u.b.CreateRet(res[0]);
+    };
+
+    auto* arm16 = u.BB(fn, "edw.16");
+    auto* arm32 = u.BB(fn, "edw.32");
+    u.b.SetInsertPoint(&fn->getEntryBlock());
+    u.b.CreateCondBr(u.Eq(cbytes, u.I64(2)), arm16, arm32);
+    u.b.SetInsertPoint(arm16);
+    emit_arm(true, "ed16");
+    u.b.SetInsertPoint(arm32);
+    emit_arm(false, "ed32");
+  }
+
+  // 3. tinylamb_enc_dict_probe: compiled schedule-early dict-code join probe.
+  {
+    LFn* fn = make_desc_fn(u.i64, kEncDictProbeSym, sizeof(EncDictProbeDesc));
+    Val* d = fn->getArg(0);
+    u.Entry(fn);
+    Val* cbytes = load_desc(d, u.i64, offsetof(EncDictProbeDesc, code_bytes));
+    Val* codes = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, codes));
+    Val* null_bm = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, null_bm));
+    Val* sel = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, sel));
+    Val* remap = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, remap));
+    Val* pdsz = load_desc(d, u.i64, offsetof(EncDictProbeDesc, p_dict_size));
+    Val* heads = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, heads));
+    Val* hsz = load_desc(d, u.i64, offsetof(EncDictProbeDesc, heads_size));
+    Val* begin = load_desc(d, u.i64, offsetof(EncDictProbeDesc, begin));
+    Val* end = load_desc(d, u.i64, offsetof(EncDictProbeDesc, end));
+    Val* anti = u.Ne(
+        load_desc(d, u.i64, offsetof(EncDictProbeDesc, invert_anti)), u.I64(0));
+    Val* out_p = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, out_probe));
+    Val* out_h = load_desc(d, u.ptr, offsetof(EncDictProbeDesc, out_head));
+    Val* has_null = u.Ne(null_bm, null_ptr);
+    Val* has_sel = u.Ne(sel, null_ptr);
+    Val* has_remap = u.Ne(remap, null_ptr);
+    Val* has_oh = u.Ne(out_h, null_ptr);
+    constexpr uint32_t kNilHead = std::numeric_limits<uint32_t>::max();
+
+    auto* bad_bb = u.BB(fn, "edp.bad");
+    u.b.SetInsertPoint(bad_bb);
+    u.b.CreateRet(u.I64(SIZE_MAX));
+
+    auto emit_probe_arm = [&](uint8_t cb, string_view tag) {
+      auto res = EmitLoopRegion<1U>(
+          fn, begin, end, {u.I64(0)}, tag,
+          [&](Val* r, const auto& st) -> vector<Val*> {
+            Val* n = st[0];
+            Val* pr = u.IfElse(
+                has_sel, string(tag) + ".sl",
+                [&]() -> Val* {
+                  return u.Z64(
+                      u.LoadAt(u.i32, sel, r, alignof(uint32_t), true));
+                },
+                [&]() -> Val* { return r; });
+            Val* is_null = u.IfElse(
+                u.Eq(pr, u.I64(uint64_t{kNullRowIndex})), string(tag) + ".nr",
+                [&]() -> Val* { return BTrue(u); },
+                [&]() -> Val* {
+                  return u.IfElse(
+                      has_null, string(tag) + ".bm",
+                      [&]() -> Val* {
+                        Val* w = u.LoadAt(u.i64, null_bm, u.LShr(pr, u.I64(6)),
+                                          alignof(uint64_t), true);
+                        return u.Ne(
+                            u.And(u.LShr(w, u.And(pr, u.I64(63))), u.I64(1)),
+                            u.I64(0));
+                      },
+                      [&]() -> Val* { return BFalse(u); });
+                });
+            auto* null_bb = u.BB(fn, "edp.nu");
+            auto* probe_bb = u.BB(fn, "edp.pr");
+            auto* rm_bb = u.BB(fn, "edp.rm");
+            auto* ld_bb = u.BB(fn, "edp.ld");
+            auto* res_bb = u.BB(fn, "edp.rs");
+            auto* em_bb = u.BB(fn, "edp.em");
+            auto* join_bb = u.BB(fn, "edp.j");
+            u.b.CreateCondBr(is_null, null_bb, probe_bb);
+
+            u.b.SetInsertPoint(null_bb);
+            u.b.CreateCondBr(anti, em_bb, join_bb);
+
+            u.b.SetInsertPoint(probe_bb);
+            Val* pc =
+                cb == 1U
+                    ? u.Z64(u.LoadAt(u.i8, codes, pr, 1, true))
+                    : (cb == 2U ? u.Z64(u.LoadAt(u.i16, codes, pr,
+                                                 alignof(uint16_t), true))
+                                : u.Z64(u.LoadAt(u.i32, codes, pr,
+                                                 alignof(uint32_t), true)));
+            u.b.CreateCondBr(u.b.CreateICmpUGE(pc, pdsz), bad_bb, rm_bb,
+                             u.UnlikelyWeights());
+            u.b.SetInsertPoint(rm_bb);
+            Val* bc = u.IfElse(
+                has_remap, string(tag) + ".rm",
+                [&]() -> Val* {
+                  return u.Z64(
+                      u.LoadAt(u.i32, remap, pc, alignof(uint32_t), true));
+                },
+                [&]() -> Val* { return pc; });
+            auto* rm_end = u.b.GetInsertBlock();
+            u.b.CreateCondBr(u.Ult(bc, hsz), ld_bb, res_bb);
+            u.b.SetInsertPoint(ld_bb);
+            Val* h32 = u.LoadAt(u.i32, heads, bc, alignof(uint32_t), true);
+            u.b.CreateBr(res_bb);
+            u.b.SetInsertPoint(res_bb);
+            Val* rh = u.Phi2(u.i32, u.I32(kNilHead), rm_end, h32, ld_bb);
+            Val* hit = u.Ne(rh, u.I32(kNilHead));
+            u.b.CreateCondBr(u.Ne(hit, anti), em_bb, join_bb);
+
+            u.b.SetInsertPoint(em_bb);
+            Val* eh = u.Phi2(u.i32, u.I32(0), null_bb, rh, res_bb);
+            u.StoreAt(u.i32, u.b.CreateTrunc(r, u.i32), out_p, n,
+                      alignof(uint32_t), true);
+            auto* wh = u.BB(fn, "edp.wh");
+            auto* wj = u.BB(fn, "edp.wj");
+            u.b.CreateCondBr(has_oh, wh, wj);
+            u.b.SetInsertPoint(wh);
+            u.StoreAt(u.i32, eh, out_h, n, alignof(uint32_t), true);
+            u.b.CreateBr(wj);
+            u.b.SetInsertPoint(wj);
+            Val* n1 = u.b.CreateAdd(n, u.I64(1), "", true);
+            u.b.CreateBr(join_bb);
+
+            u.b.SetInsertPoint(join_bb);
+            auto* nn = u.b.CreatePHI(u.i64, 3, "edp.nn");
+            nn->addIncoming(n, null_bb);
+            nn->addIncoming(n, res_bb);
+            nn->addIncoming(n1, wj);
+            return {nn};
+          },
+          /*nuw_step=*/true);
+      u.b.CreateRet(res[0]);
+    };
+
+    auto* a1 = u.BB(fn, "edp.1");
+    auto* a2 = u.BB(fn, "edp.2");
+    auto* a4 = u.BB(fn, "edp.4");
+    u.b.SetInsertPoint(&fn->getEntryBlock());
+    auto* sw = u.b.CreateSwitch(cbytes, bad_bb, 3);
+    sw->addCase(u.I64(1), a1);
+    sw->addCase(u.I64(2), a2);
+    sw->addCase(u.I64(4), a4);
+    u.b.SetInsertPoint(a1);
+    emit_probe_arm(1, "edp1");
+    u.b.SetInsertPoint(a2);
+    emit_probe_arm(2, "edp2");
+    u.b.SetInsertPoint(a4);
+    emit_probe_arm(4, "edp4");
+  }
+
+  // 4. tinylamb_enc_forbp_unpack_fl: FastLanes 1024-value SIMD FOR unpack.
+  {
+    LFn* fn = make_desc_fn(u.void_ty, kEncFlUnpackSym, sizeof(EncFlUnpackDesc));
+    Val* d = fn->getArg(0);
+    u.Entry(fn);
+    Val* packed = load_desc(d, u.ptr, offsetof(EncFlUnpackDesc, packed));
+    Val* bw = load_desc(d, u.i64, offsetof(EncFlUnpackDesc, bit_width));
+    Val* first = load_desc(d, u.i64, offsetof(EncFlUnpackDesc, first_row));
+    Val* base_u = load_desc(d, u.i64, offsetof(EncFlUnpackDesc, base_u));
+    Val* stride = load_desc(d, u.i64, offsetof(EncFlUnpackDesc, stride));
+    Val* count = load_desc(d, u.i64, offsetof(EncFlUnpackDesc, count));
+    Val* out_v = load_desc(d, u.ptr, offsetof(EncFlUnpackDesc, out_vals));
+
+    auto* b0_bb = u.BB(fn, "efl.0");
+    auto* b31_bb = u.BB(fn, "efl.31");
+    auto* b32_bb = u.BB(fn, "efl.32");
+    auto* b63_bb = u.BB(fn, "efl.63");
+    auto* b64_bb = u.BB(fn, "efl.64");
+    auto* done_bb = u.BB(fn, "efl.done");
+    auto* chk31 = u.BB(fn, "efl.c31");
+    auto* chk32 = u.BB(fn, "efl.c32");
+    auto* chk63 = u.BB(fn, "efl.c63");
+
+    u.b.CreateCondBr(u.Eq(bw, u.I64(0)), b0_bb, chk31);
+    u.b.SetInsertPoint(chk31);
+    u.b.CreateCondBr(u.Ule(bw, u.I64(31)), b31_bb, chk32);
+    u.b.SetInsertPoint(chk32);
+    u.b.CreateCondBr(u.Eq(bw, u.I64(32)), b32_bb, chk63);
+    u.b.SetInsertPoint(chk63);
+    u.b.CreateCondBr(u.Ule(bw, u.I64(63)), b63_bb, b64_bb);
+
+    // bw == 0: constant base_u.
+    u.b.SetInsertPoint(b0_bb);
+    EmitLoopRegion<1U>(
+        fn, u.I64(0), count, {}, "efl0",
+        [&](Val* i, const auto&) -> vector<Val*> {
+          u.StoreAt(u.i64, base_u, out_v, i, alignof(int64_t), true);
+          return {};
+        },
+        /*nuw_step=*/true);
+    u.b.CreateBr(done_bb);
+
+    const unsigned vw = (w64 >= 2U) ? w64 : 1U;
+    auto* v32_ty = llvm::FixedVectorType::get(u.i32, vw);
+    auto* v64_ty = llvm::FixedVectorType::get(u.i64, vw);
+    auto splat64 = [&](Val* v) {
+      return u.b.CreateVectorSplat(llvm::ElementCount::getFixed(vw), v);
+    };
+    auto splat32 = [&](Val* v) {
+      return u.b.CreateVectorSplat(llvm::ElementCount::getFixed(vw), v);
+    };
+
+    // 1..31: FastLanes 32-lane u32 transposed SIMD unpack.
+    u.b.SetInsertPoint(b31_bb);
+    {
+      Val* mask32 = u.b.CreateSub(
+          u.b.CreateShl(u.I32(1), u.b.CreateTrunc(bw, u.i32)), u.I32(1));
+      Val* vmask32 = splat32(mask32);
+      Val* vbase = splat64(base_u);
+      Val* vstr = splat64(stride);
+      Val* mask64 = u.Z64(mask32);
+      Val* aligned = u.Eq(u.And(first, u.I64(vw - 1U)), u.I64(0));
+      Val* vec_end =
+          vw > 1U ? u.Sel(aligned, u.And(count, u.I64(~uint64_t{vw - 1U})),
+                          u.I64(0))
+                  : u.I64(0);
+      if (vw > 1U) {
+        DispatchLoopRegion(
+            vw, fn, u.I64(0), vec_end, {}, "efl31.v",
+            [&](Val* i, const auto&) -> vector<Val*> {
+              Val* row = u.Add(first, i);
+              Val* step = u.LShr(row, u.I64(5));
+              Val* lane_off = u.Shl(u.And(row, u.I64(31)), u.I64(2));
+              Val* bp = u.Mul(step, bw);
+              Val* widx = u.LShr(bp, u.I64(5));
+              Val* boff = u.And(bp, u.I64(31));
+              Val* byte_off = u.Or(u.Shl(widx, u.I64(7)), lane_off);
+              Val* w0 = u.b.CreateAlignedLoad(
+                  v32_ty, u.b.CreateInBoundsGEP(u.i8, packed, byte_off),
+                  llvm::Align(1));
+              Val* cross = u.Ult(u.Sub(u.I64(32), bw), boff);
+              Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
+              Val* w1 = u.b.CreateAlignedLoad(
+                  v32_ty, u.b.CreateInBoundsGEP(u.i8, packed, off1),
+                  llvm::Align(1));
+              Val* voff = splat32(u.b.CreateTrunc(boff, u.i32));
+              Val* q = u.b.CreateCall(u.Intrinsic(Intr::fshr, {v32_ty}),
+                                      {w1, w0, voff});
+              Val* d64 = u.b.CreateZExt(u.b.CreateAnd(q, vmask32), v64_ty);
+              Val* res = u.b.CreateAdd(vbase, u.b.CreateMul(d64, vstr));
+              u.b.CreateAlignedStore(res,
+                                     u.b.CreateInBoundsGEP(u.i64, out_v, i),
+                                     llvm::Align(alignof(int64_t)));
+              return {};
+            },
+            /*nuw_step=*/true);
+      }
+      EmitLoopRegion<1U>(
+          fn, vec_end, count, {}, "efl31.t",
+          [&](Val* i, const auto&) -> vector<Val*> {
+            Val* row = u.Add(first, i);
+            Val* step = u.LShr(row, u.I64(5));
+            Val* lane_off = u.Shl(u.And(row, u.I64(31)), u.I64(2));
+            Val* bp = u.Mul(step, bw);
+            Val* widx = u.LShr(bp, u.I64(5));
+            Val* boff = u.And(bp, u.I64(31));
+            Val* byte_off = u.Or(u.Shl(widx, u.I64(7)), lane_off);
+            Val* w0 = u.b.CreateAlignedLoad(
+                u.i32, u.b.CreateInBoundsGEP(u.i8, packed, byte_off),
+                llvm::Align(1));
+            Val* cross = u.Ult(u.Sub(u.I64(32), bw), boff);
+            Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
+            Val* w1 = u.b.CreateAlignedLoad(
+                u.i32, u.b.CreateInBoundsGEP(u.i8, packed, off1),
+                llvm::Align(1));
+            Val* q = u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i32}),
+                                    {w1, w0, u.b.CreateTrunc(boff, u.i32)});
+            Val* d64 = u.And(u.Z64(q), mask64);
+            u.StoreAt(u.i64, u.Add(base_u, u.Mul(d64, stride)), out_v, i,
+                      alignof(int64_t), true);
+            return {};
+          },
+          /*nuw_step=*/true);
+      u.b.CreateBr(done_bb);
+    }
+
+    // bw == 32: sequential LE u32.
+    u.b.SetInsertPoint(b32_bb);
+    {
+      Val* vbase = splat64(base_u);
+      Val* vstr = splat64(stride);
+      Val* vec_end =
+          vw > 1U ? u.And(count, u.I64(~uint64_t{vw - 1U})) : u.I64(0);
+      if (vw > 1U) {
+        DispatchLoopRegion(
+            vw, fn, u.I64(0), vec_end, {}, "efl32.v",
+            [&](Val* i, const auto&) -> vector<Val*> {
+              Val* w = u.b.CreateAlignedLoad(
+                  v32_ty, u.b.CreateInBoundsGEP(u.i32, packed, u.Add(first, i)),
+                  llvm::Align(1));
+              Val* res = u.b.CreateAdd(
+                  vbase, u.b.CreateMul(u.b.CreateZExt(w, v64_ty), vstr));
+              u.b.CreateAlignedStore(res,
+                                     u.b.CreateInBoundsGEP(u.i64, out_v, i),
+                                     llvm::Align(alignof(int64_t)));
+              return {};
+            },
+            /*nuw_step=*/true);
+      }
+      EmitLoopRegion<1U>(
+          fn, vec_end, count, {}, "efl32.t",
+          [&](Val* i, const auto&) -> vector<Val*> {
+            Val* d64 = u.Z64(u.b.CreateAlignedLoad(
+                u.i32, u.b.CreateInBoundsGEP(u.i32, packed, u.Add(first, i)),
+                llvm::Align(1)));
+            u.StoreAt(u.i64, u.Add(base_u, u.Mul(d64, stride)), out_v, i,
+                      alignof(int64_t), true);
+            return {};
+          },
+          /*nuw_step=*/true);
+      u.b.CreateBr(done_bb);
+    }
+
+    // 33..63: FastLanes 16-lane u64 transposed SIMD unpack.
+    u.b.SetInsertPoint(b63_bb);
+    {
+      Val* mask64 = u.Sub(u.Shl(u.I64(1), bw), u.I64(1));
+      Val* vmask64 = splat64(mask64);
+      Val* vbase = splat64(base_u);
+      Val* vstr = splat64(stride);
+      Val* aligned = u.Eq(u.And(first, u.I64(vw - 1U)), u.I64(0));
+      Val* vec_end =
+          vw > 1U ? u.Sel(aligned, u.And(count, u.I64(~uint64_t{vw - 1U})),
+                          u.I64(0))
+                  : u.I64(0);
+      if (vw > 1U) {
+        DispatchLoopRegion(
+            vw, fn, u.I64(0), vec_end, {}, "efl63.v",
+            [&](Val* i, const auto&) -> vector<Val*> {
+              Val* row = u.Add(first, i);
+              Val* step = u.LShr(row, u.I64(4));
+              Val* lane_off = u.Shl(u.And(row, u.I64(15)), u.I64(3));
+              Val* bp = u.Mul(step, bw);
+              Val* widx = u.LShr(bp, u.I64(6));
+              Val* boff = u.And(bp, u.I64(63));
+              Val* byte_off = u.Or(u.Shl(widx, u.I64(7)), lane_off);
+              Val* w0 = u.b.CreateAlignedLoad(
+                  v64_ty, u.b.CreateInBoundsGEP(u.i8, packed, byte_off),
+                  llvm::Align(1));
+              Val* cross = u.Ult(u.Sub(u.I64(64), bw), boff);
+              Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
+              Val* w1 = u.b.CreateAlignedLoad(
+                  v64_ty, u.b.CreateInBoundsGEP(u.i8, packed, off1),
+                  llvm::Align(1));
+              Val* q = u.b.CreateCall(u.Intrinsic(Intr::fshr, {v64_ty}),
+                                      {w1, w0, splat64(boff)});
+              Val* d64 = u.b.CreateAnd(q, vmask64);
+              Val* res = u.b.CreateAdd(vbase, u.b.CreateMul(d64, vstr));
+              u.b.CreateAlignedStore(res,
+                                     u.b.CreateInBoundsGEP(u.i64, out_v, i),
+                                     llvm::Align(alignof(int64_t)));
+              return {};
+            },
+            /*nuw_step=*/true);
+      }
+      EmitLoopRegion<1U>(
+          fn, vec_end, count, {}, "efl63.t",
+          [&](Val* i, const auto&) -> vector<Val*> {
+            Val* row = u.Add(first, i);
+            Val* step = u.LShr(row, u.I64(4));
+            Val* lane_off = u.Shl(u.And(row, u.I64(15)), u.I64(3));
+            Val* bp = u.Mul(step, bw);
+            Val* widx = u.LShr(bp, u.I64(6));
+            Val* boff = u.And(bp, u.I64(63));
+            Val* byte_off = u.Or(u.Shl(widx, u.I64(7)), lane_off);
+            Val* w0 = u.b.CreateAlignedLoad(
+                u.i64, u.b.CreateInBoundsGEP(u.i8, packed, byte_off),
+                llvm::Align(1));
+            Val* cross = u.Ult(u.Sub(u.I64(64), bw), boff);
+            Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
+            Val* w1 = u.b.CreateAlignedLoad(
+                u.i64, u.b.CreateInBoundsGEP(u.i8, packed, off1),
+                llvm::Align(1));
+            Val* q = u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}),
+                                    {w1, w0, boff});
+            Val* d64 = u.And(q, mask64);
+            u.StoreAt(u.i64, u.Add(base_u, u.Mul(d64, stride)), out_v, i,
+                      alignof(int64_t), true);
+            return {};
+          },
+          /*nuw_step=*/true);
+      u.b.CreateBr(done_bb);
+    }
+
+    // bw == 64: sequential LE u64.
+    u.b.SetInsertPoint(b64_bb);
+    EmitLoopRegion<1U>(
+        fn, u.I64(0), count, {}, "efl64",
+        [&](Val* i, const auto&) -> vector<Val*> {
+          Val* d64 = u.b.CreateAlignedLoad(
+              u.i64, u.b.CreateInBoundsGEP(u.i64, packed, u.Add(first, i)),
+              llvm::Align(1));
+          u.StoreAt(u.i64, u.Add(base_u, u.Mul(d64, stride)), out_v, i,
+                    alignof(int64_t), true);
+          return {};
+        },
+        /*nuw_step=*/true);
+    u.b.CreateBr(done_bb);
+
+    u.b.SetInsertPoint(done_bb);
+    u.b.CreateRetVoid();
+  }
+
+  // 5. tinylamb_enc_rowref_gather: schedule-late kRowRef gather.
+  {
+    LFn* fn =
+        make_desc_fn(u.void_ty, kEncRowRefSym, sizeof(EncRowRefGatherDesc));
+    Val* d = fn->getArg(0);
+    u.Entry(fn);
+    Val* rbytes = load_desc(d, u.i64, offsetof(EncRowRefGatherDesc, ref_bytes));
+    Val* refs = load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, refs));
+    Val* rnull =
+        load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, ref_null_bm));
+    Val* active =
+        load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, active_rows));
+    Val* tdata =
+        load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, target_data));
+    Val* tnull =
+        load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, target_null_bm));
+    Val* trows =
+        load_desc(d, u.i64, offsetof(EncRowRefGatherDesc, target_rows));
+    Val* count = load_desc(d, u.i64, offsetof(EncRowRefGatherDesc, count));
+    Val* out_v = load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, out_vals));
+    Val* out_n = load_desc(d, u.ptr, offsetof(EncRowRefGatherDesc, out_nulls));
+    Val* has_act = u.Ne(active, null_ptr);
+    Val* has_rnull = u.Ne(rnull, null_ptr);
+    Val* has_tnull = u.Ne(tnull, null_ptr);
+    Val* has_outn = u.Ne(out_n, null_ptr);
+    Val* is_u32 = u.Eq(rbytes, u.I64(4));
+
+    auto rres = EmitLoopRegion<1U>(
+        fn, u.I64(0), count, {u.I64(0)}, "errg",
+        [&](Val* i, const auto& st) -> vector<Val*> {
+          Val* nw = st[0];
+          Val* pr = u.IfElse(
+              has_act, "errg.act",
+              [&]() -> Val* {
+                return u.Z64(
+                    u.LoadAt(u.i32, active, i, alignof(uint32_t), true));
+              },
+              [&]() -> Val* { return i; });
+          Val* rn = u.IfElse(
+              u.Eq(pr, u.I64(uint64_t{kNullRowIndex})), "errg.nr",
+              [&]() -> Val* { return BTrue(u); },
+              [&]() -> Val* {
+                return u.IfElse(
+                    has_rnull, "errg.rbm",
+                    [&]() -> Val* {
+                      Val* w = u.LoadAt(u.i64, rnull, u.LShr(pr, u.I64(6)),
+                                        alignof(uint64_t), true);
+                      return u.Ne(
+                          u.And(u.LShr(w, u.And(pr, u.I64(63))), u.I64(1)),
+                          u.I64(0));
+                    },
+                    [&]() -> Val* { return BFalse(u); });
+              });
+          auto* load_ref = u.BB(fn, "errg.lr");
+          auto* load_tgt = u.BB(fn, "errg.lt");
+          auto* set_null = u.BB(fn, "errg.sn");
+          auto* set_val = u.BB(fn, "errg.sv");
+          auto* join = u.BB(fn, "errg.j");
+          u.b.CreateCondBr(rn, set_null, load_ref);
+
+          u.b.SetInsertPoint(load_ref);
+          Val* ref = u.IfElse(
+              is_u32, "errg.sz",
+              [&]() -> Val* {
+                return u.Z64(
+                    u.LoadAt(u.i32, refs, pr, alignof(uint32_t), true));
+              },
+              [&]() -> Val* {
+                return u.LoadAt(u.i64, refs, pr, alignof(uint64_t), true);
+              });
+          Val* bad_ref = u.Or(u.Eq(ref, u.I64(uint64_t{kNullRowIndex})),
+                              u.b.CreateICmpUGE(ref, trows));
+          u.b.CreateCondBr(bad_ref, set_null, load_tgt);
+
+          u.b.SetInsertPoint(load_tgt);
+          Val* tn = u.IfElse(
+              has_tnull, "errg.tbm",
+              [&]() -> Val* {
+                Val* w = u.LoadAt(u.i64, tnull, u.LShr(ref, u.I64(6)),
+                                  alignof(uint64_t), true);
+                return u.Ne(u.And(u.LShr(w, u.And(ref, u.I64(63))), u.I64(1)),
+                            u.I64(0));
+              },
+              [&]() -> Val* { return BFalse(u); });
+          u.b.CreateCondBr(tn, set_null, set_val);
+
+          u.b.SetInsertPoint(set_val);
+          Val* tv = u.LoadAt(u.i64, tdata, ref, alignof(uint64_t), true);
+          u.StoreAt(u.i64, tv, out_v, i, alignof(uint64_t), true);
+          u.b.CreateBr(join);
+
+          u.b.SetInsertPoint(set_null);
+          u.StoreAt(u.i64, u.I64(0), out_v, i, alignof(uint64_t), true);
+          u.b.CreateBr(join);
+
+          u.b.SetInsertPoint(join);
+          Val* is_n = u.Phi2(u.i1, BFalse(u), set_val, BTrue(u), set_null);
+          Val* nw1 = u.Or(nw, u.Shl(u.Z64(is_n), u.And(i, u.I64(63))));
+          Val* end_w = u.Eq(u.And(i, u.I64(63)), u.I64(63));
+          auto* fl_bb = u.BB(fn, "errg.fl");
+          auto* st_bb = u.BB(fn, "errg.st");
+          auto* fl_j = u.BB(fn, "errg.fj");
+          auto* pre_fl = u.b.GetInsertBlock();
+          u.b.CreateCondBr(end_w, fl_bb, fl_j);
+          u.b.SetInsertPoint(fl_bb);
+          u.b.CreateCondBr(has_outn, st_bb, fl_j);
+          u.b.SetInsertPoint(st_bb);
+          u.StoreAt(u.i64, nw1, out_n, u.LShr(i, u.I64(6)), alignof(uint64_t),
+                    true);
+          u.b.CreateBr(fl_j);
+          u.b.SetInsertPoint(fl_j);
+          auto* nw_next = u.b.CreatePHI(u.i64, 3, "errg.nwn");
+          nw_next->addIncoming(nw1, pre_fl);
+          nw_next->addIncoming(u.I64(0), fl_bb);
+          nw_next->addIncoming(u.I64(0), st_bb);
+          return {nw_next};
+        },
+        /*nuw_step=*/true);
+    auto* tail_fl = u.BB(fn, "errg.tfl");
+    auto* ret_bb = u.BB(fn, "errg.ret");
+    u.b.CreateCondBr(u.And(has_outn, u.Ne(u.And(count, u.I64(63)), u.I64(0))),
+                     tail_fl, ret_bb);
+    u.b.SetInsertPoint(tail_fl);
+    u.StoreAt(u.i64, rres[0], out_n, u.LShr(count, u.I64(6)), alignof(uint64_t),
+              true);
+    u.b.CreateBr(ret_bb);
+    u.b.SetInsertPoint(ret_bb);
+    u.b.CreateRetVoid();
+  }
+  return true;
+}
+
+bool CodegenBuilder::EmitEncodedStage(
+    const LambScalar& program,
+    span<const StageProgram::EncodedReadSpec> read_specs, bool is_filter,
+    string_view fn_name, jit_detail::JitCompileTier tier) {
+  if constexpr (std::endian::native != std::endian::little) {
+    return false;
+  }
+  if (!ValidateEncodedProgram(program, read_specs)) return false;
+
+  // Build & validate canonical StageProgram with
+  // kScanCol/kConst/kDecode/kGather.
+  const std::array<const LambScalar*, 1> proj_arr{&program};
+  const StageProgram sp = StageProgram::BuildEncoded(
+      is_filter ? &program : nullptr,
+      is_filter ? span<const LambScalar* const>{}
+                : span<const LambScalar* const>(proj_arr),
+      read_specs);
+  if (!sp.Valid()) return false;
+
+  // C1-C7 + L5a + S1-S5 planning.
+  vector<ValueType> input_types(read_specs.size(), ValueType::kInt64);
+  for (const auto& inst : program.code) {
+    if (inst.kind == LambScalar::Kind::kInput &&
+        inst.lhs < input_types.size()) {
+      input_types[inst.lhs] = inst.type;
+    }
+  }
+  vector<CodecDesc> codecs;
+  codecs.reserve(read_specs.size());
+  for (size_t c = 0; c < read_specs.size(); ++c) {
+    codecs.push_back(CodecDescFromReadSpec(read_specs[c], input_types[c]));
+  }
+  const CodecStagePlan codec_plan =
+      PlanCodecStage(program, codecs, /*sink_spills=*/false);
+  const StageOptResult opt =
+      AnalyzeLambScalar(program, {.root_true_only = is_filter});
+
+  TileSizingOptions topts;
+  topts.bytes_per_row = std::max<size_t>(16U, read_specs.size() * 8U);
+  const uint32_t tile_rows = ComputeCacheAwareTileRows(topts);
+  const double sel_est = is_filter ? 0.25 : 1.0;
+  const MaskRepr mask_repr =
+      ChooseMaskRepr(tile_rows, sel_est, /*contiguous_run=*/false);
+  (void)mask_repr;
+  const BranchStrategy br_strat = ChooseBranchStrategy(
+      /*has_volatile_or_corr=*/false, /*pure_and_light=*/opt.all_unchecked,
+      sel_est);
+  (void)br_strat;
+  const bool all_flat_inbounds =
+      std::ranges::all_of(read_specs, [](const auto& s) {
+        return s.kind == StageProgram::EncodedReadKind::kFlat ||
+               s.kind == StageProgram::EncodedReadKind::kConst;
+      });
+  const LoadStrategy load_strat =
+      ChooseLoadStrategy(all_flat_inbounds, /*elem_bytes=*/8U, sel_est);
+  (void)load_strat;
+
+  using EK = StageProgram::EncodedReadKind;
+  const bool all_const =
+      !read_specs.empty() &&
+      std::ranges::all_of(read_specs,
+                          [](const auto& s) { return s.kind == EK::kConst; }) &&
+      !codec_plan.hoist.scopes.empty() &&
+      codec_plan.hoist.scopes.back().fiber.kind == IndexFiberKind::kUniform &&
+      !codec_plan.hoist.scopes.back().IsRowVarying();
+  const bool single_rle =
+      read_specs.size() == 1U && read_specs[0].kind == EK::kRle;
+
+  // S1/S2: schedule-late conjunct ordering for multi-conjunct filters so
+  // kFlat/kConst/kForBp conjuncts filter rows BEFORE kDict/kRowRef decodes.
+  vector<uint32_t> conjunct_order;
+  vector<vector<uint32_t>> conjunct_insts;
+  if (is_filter && program.code.size() >= 3U &&
+      program.code.back().kind == LambScalar::Kind::kBinary &&
+      program.code.back().op == BinaryOperation::kAnd) {
+    const auto root = static_cast<uint32_t>(program.code.size() - 1U);
+    auto ordered = PlanConjunctOrder(program, root);
+    const auto clusters = PlanPredicateClusters(program, opt);
+    (void)clusters;
+    if (ordered.size() < 2U) {
+      ordered.clear();
+      vector<uint32_t> stk{root};
+      while (!stk.empty()) {
+        const uint32_t id = stk.back();
+        stk.pop_back();
+        const auto& ins = program.code[id];
+        if (ins.kind == LambScalar::Kind::kBinary &&
+            ins.op == BinaryOperation::kAnd) {
+          stk.push_back(ins.rhs);
+          stk.push_back(ins.lhs);
+        } else {
+          ordered.push_back(id);
+        }
+      }
+    }
+    if (ordered.size() >= 2U) {
+      bool all_pure = true;
+      for (const uint32_t cid : ordered) {
+        if (cid >= opt.facts.size() ||
+            opt.facts[cid].error_state != ErrorState::kNever ||
+            program.code[cid].type != ValueType::kInt64) {
+          all_pure = false;
+          break;
+        }
+      }
+      if (all_pure) {
+        // Stable-sort pure conjuncts: cheap direct reads first, Dict/RowRef
+        // schedule-late last.
+        auto touches_late = [&](uint32_t cid) -> int {
+          int rank = 0;
+          vector<uint8_t> vis(program.code.size(), 0);
+          vector<uint32_t> stk{cid};
+          while (!stk.empty()) {
+            const uint32_t cur = stk.back();
+            stk.pop_back();
+            if (vis[cur]) continue;
+            vis[cur] = 1;
+            const auto& ins = program.code[cur];
+            if (ins.kind == LambScalar::Kind::kInput) {
+              const EK k = read_specs[ins.lhs].kind;
+              if (k == EK::kRowRef)
+                rank = std::max(rank, 2);
+              else if (k == EK::kDict || k == EK::kRle)
+                rank = std::max(rank, 1);
+            }
+            program.ForEachOperand(cur, [&](uint32_t ch, LambScalar::Mask) {
+              if (!vis[ch]) stk.push_back(ch);
+            });
+          }
+          return rank;
+        };
+        std::stable_sort(ordered.begin(), ordered.end(),
+                         [&](uint32_t a, uint32_t b) {
+                           return touches_late(a) < touches_late(b);
+                         });
+        conjunct_order = ordered;
+        conjunct_insts.reserve(ordered.size());
+        for (const uint32_t cid : ordered) {
+          vector<uint8_t> vis_c(program.code.size(), 0);
+          vector<uint32_t> sub;
+          vector<uint32_t> stk{cid};
+          while (!stk.empty()) {
+            const uint32_t cur = stk.back();
+            stk.pop_back();
+            if (vis_c[cur]) continue;
+            vis_c[cur] = 1;
+            sub.push_back(cur);
+            program.ForEachOperand(cur, [&](uint32_t ch, LambScalar::Mask) {
+              if (!vis_c[ch]) stk.push_back(ch);
+            });
+          }
+          std::sort(sub.begin(), sub.end());
+          conjunct_insts.push_back(std::move(sub));
+        }
+      }
+    }
+  }
+
+  auto* null_ptr =
+      llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(u.ptr));
+  Ty* f64_ty = u.b.getDoubleTy();
+  struct HoistedCol {
+    Val* data{nullptr};
+    Val* null_bm{nullptr};
+    Val* aux_ptr{nullptr};
+    Val* aux_null_bm{nullptr};
+    Val* param0{nullptr};
+    Val* param1{nullptr};
+    Val* first_row{nullptr};
+  };
+  struct ScalarVal {
+    Val* bits{nullptr};
+    Val* is_null{nullptr};
+  };
+
+  auto hoist_used_cols = [&](Val* cols_arr_v,
+                             span<const uint8_t> needed) -> vector<HoistedCol> {
+    vector<HoistedCol> hc(read_specs.size());
+    for (size_t c = 0; c < read_specs.size(); ++c) {
+      if (c >= needed.size() || needed[c] == 0U) continue;
+      const auto& s = read_specs[c];
+      Val* cp = u.b.CreateInBoundsGEP(u.i8, cols_arr_v,
+                                      u.I64(c * sizeof(EncodedColRuntime)));
+      auto ld_c = [&](Ty* ty, size_t off, unsigned align = 8) -> Val* {
+        auto* ld =
+            u.b.CreateLoad(ty, u.b.CreateInBoundsGEP(u.i8, cp, u.I64(off)));
+        ld->setAlignment(llvm::Align(align));
+        return ld;
+      };
+      if (s.kind == EK::kConst) {
+        if (!s.const_is_null) {
+          hc[c].param0 = ld_c(u.i64, offsetof(EncodedColRuntime, param0));
+        }
+        continue;
+      }
+      hc[c].data = ld_c(u.ptr, offsetof(EncodedColRuntime, data));
+      hc[c].null_bm = s.has_nulls
+                          ? ld_c(u.ptr, offsetof(EncodedColRuntime, null_bm))
+                          : static_cast<Val*>(null_ptr);
+      if (s.kind == EK::kDict || s.kind == EK::kRle || s.kind == EK::kRowRef) {
+        hc[c].aux_ptr = ld_c(u.ptr, offsetof(EncodedColRuntime, aux_ptr));
+        hc[c].param1 = ld_c(u.i64, offsetof(EncodedColRuntime, param1));
+      }
+      if (s.kind == EK::kRowRef) {
+        hc[c].aux_null_bm =
+            ld_c(u.ptr, offsetof(EncodedColRuntime, aux_null_bm));
+      }
+      if (s.kind == EK::kForBp) {
+        hc[c].param0 = ld_c(u.i64, offsetof(EncodedColRuntime, param0));
+        hc[c].param1 = ld_c(u.i64, offsetof(EncodedColRuntime, param1));
+        hc[c].first_row =
+            u.Z64(ld_c(u.i32, offsetof(EncodedColRuntime, first_row), 4));
+      }
+    }
+    return hc;
+  };
+
+  auto hoist_used_lits = [&](Val* lit_vals_v,
+                             span<const uint32_t> inst_ids) -> vector<Val*> {
+    vector<Val*> hv(program.num_frame_slots, nullptr);
+    for (const uint32_t idx : inst_ids) {
+      const auto& inst = program.code[idx];
+      if (inst.kind == LambScalar::Kind::kFrameSlot &&
+          inst.lhs < program.num_frame_slots && hv[inst.lhs] == nullptr) {
+        hv[inst.lhs] = u.LoadAt(u.i64, lit_vals_v, u.I64(inst.lhs),
+                                alignof(int64_t), true);
+      }
+    }
+    return hv;
+  };
+
+  auto emit_check_bm = [&](Val* bm, Val* idx, string_view pfx) -> Val* {
+    if (bm == nullptr || bm == null_ptr) return BFalse(u);
+    return u.IfElse(
+        u.Ne(bm, null_ptr), string(pfx) + ".bm",
+        [&]() -> Val* {
+          Val* w = u.LoadAt(u.i64, bm, u.LShr(idx, u.I64(6)), alignof(uint64_t),
+                            true);
+          return u.Ne(u.And(u.LShr(w, u.And(idx, u.I64(63))), u.I64(1)),
+                      u.I64(0));
+        },
+        [&]() -> Val* { return BFalse(u); });
+  };
+
+  auto as_f64 = [&](Val* bits) { return u.b.CreateBitCast(bits, f64_ty); };
+  auto as_i64 = [&](Val* f) { return u.b.CreateBitCast(f, u.i64); };
+  auto emit_is_inf = [&](Val* f) {
+    Val* bits = u.And(as_i64(f), u.I64(0x7FFFFFFFFFFFFFFFULL));
+    return u.Eq(bits, u.I64(0x7FF0000000000000ULL));
+  };
+  auto emit_is_fin = [&](Val* f) {
+    Val* exp = u.And(as_i64(f), u.I64(0x7FF0000000000000ULL));
+    return u.Ne(exp, u.I64(0x7FF0000000000000ULL));
+  };
+
+  // Emit inline decode for column `c` inside `cur_fn`, updating loop-carried
+  // RLE cursor `rle_cur_io[c]` in-place (register PHI, zero stack alloca).
+  // When `dec_helpers` has a NoInline helper for `c` (multi-codec register
+  // pressure mitigation), call it instead to keep live GPRs within x86-64/ARM64
+  // limits and avoid (%rsp) spills.
+  vector<LFn*> dec_helpers(read_specs.size(), nullptr);
+  auto* dec_ret_ty = llvm::StructType::get(*u.ctx, {u.i64, u.i64});
+  auto emit_read_col =
+      [&](LFn* cur_fn, BB* cur_err_bb, const vector<HoistedCol>& hc_vec,
+          Val* cols_arr_v, size_t c, Val* pr, bool pr_may_be_null_idx,
+          Val* rle_run_override, vector<Val*>* rle_cur_io) -> ScalarVal {
+    if (cols_arr_v != nullptr && c < dec_helpers.size() &&
+        dec_helpers[c] != nullptr && rle_run_override == nullptr) {
+      Val* pair_v = u.b.CreateCall(dec_helpers[c], {cols_arr_v, pr});
+      Val* rv = u.b.CreateExtractValue(pair_v, 0);
+      Val* st = u.b.CreateExtractValue(pair_v, 1);
+      if (read_specs[c].kind == EK::kDict) {
+        auto* ok_bb = u.BB(cur_fn, "es.dok");
+        u.b.CreateCondBr(u.Eq(st, u.I64(2)), cur_err_bb, ok_bb,
+                         u.UnlikelyWeights());
+        u.b.SetInsertPoint(ok_bb);
+      }
+      return {rv, u.Ne(st, u.I64(0))};
+    }
+    const auto& spec = read_specs[c];
+    const auto& hc = hc_vec[c];
+    if (spec.kind == EK::kConst) {
+      if (spec.const_is_null) return {u.I64(0), BTrue(u)};
+      return {hc.param0, BFalse(u)};
+    }
+    Val* pr_null = pr_may_be_null_idx ? u.Eq(pr, u.I64(uint64_t{kNullRowIndex}))
+                                      : BFalse(u);
+    if (spec.kind == EK::kRle) {
+      Val* run_idx = rle_run_override;
+      if (run_idx == nullptr) {
+        auto* pre = u.b.GetInsertBlock();
+        if (rle_cur_io != nullptr && c < rle_cur_io->size() &&
+            (*rle_cur_io)[c] != nullptr) {
+          Val* cur_r = (*rle_cur_io)[c];
+          auto* adv_hdr = u.BB(cur_fn, "es.rah");
+          auto* adv_step = u.BB(cur_fn, "es.ras");
+          auto* adv_done = u.BB(cur_fn, "es.rad");
+          u.b.CreateBr(adv_hdr);
+          u.b.SetInsertPoint(adv_hdr);
+          auto* r_phi = u.b.CreatePHI(u.i64, 2, "es.r");
+          r_phi->addIncoming(cur_r, pre);
+          auto* cmp_bb = u.BB(cur_fn, "es.rcmp");
+          u.b.CreateCondBr(u.Ult(r_phi, hc.param1), cmp_bb, adv_done);
+          u.b.SetInsertPoint(cmp_bb);
+          Val* rend = u.Z64(
+              u.LoadAt(u.i32, hc.aux_ptr, r_phi, alignof(uint32_t), true));
+          u.b.CreateCondBr(u.b.CreateICmpUGE(pr, rend), adv_step, adv_done);
+          u.b.SetInsertPoint(adv_step);
+          Val* r_next = u.b.CreateAdd(r_phi, u.I64(1), "", true);
+          r_phi->addIncoming(r_next, adv_step);
+          u.b.CreateBr(adv_hdr);
+          u.b.SetInsertPoint(adv_done);
+          (*rle_cur_io)[c] = r_phi;
+          run_idx = r_phi;
+        } else {
+          auto* bs_hdr = u.BB(cur_fn, "es.rbh");
+          auto* bs_body = u.BB(cur_fn, "es.rbb");
+          auto* bs_done = u.BB(cur_fn, "es.rbd");
+          u.b.CreateBr(bs_hdr);
+          u.b.SetInsertPoint(bs_hdr);
+          auto* lo = u.b.CreatePHI(u.i64, 2, "es.lo");
+          auto* hi = u.b.CreatePHI(u.i64, 2, "es.hi");
+          lo->addIncoming(u.I64(0), pre);
+          hi->addIncoming(hc.param1, pre);
+          u.b.CreateCondBr(u.Ult(lo, hi), bs_body, bs_done);
+          u.b.SetInsertPoint(bs_body);
+          Val* mid = u.Add(lo, u.LShr(u.Sub(hi, lo), u.I64(1)));
+          Val* mend =
+              u.Z64(u.LoadAt(u.i32, hc.aux_ptr, mid, alignof(uint32_t), true));
+          Val* go_right = u.Ule(mend, pr);
+          lo->addIncoming(u.Sel(go_right, u.Add(mid, u.I64(1)), lo), bs_body);
+          hi->addIncoming(u.Sel(go_right, hi, mid), bs_body);
+          u.b.CreateBr(bs_hdr);
+          u.b.SetInsertPoint(bs_done);
+          run_idx = lo;
+        }
+      }
+      auto* chk_ok = u.BB(cur_fn, "es.rleok");
+      auto* do_rle = u.BB(cur_fn, "es.rled");
+      auto* rle_join = u.BB(cur_fn, "es.rlej");
+      auto* pre_rle = u.b.GetInsertBlock();
+      u.b.CreateCondBr(pr_null, rle_join, chk_ok);
+      u.b.SetInsertPoint(chk_ok);
+      u.b.CreateCondBr(u.b.CreateICmpUGE(run_idx, hc.param1), cur_err_bb,
+                       do_rle, u.UnlikelyWeights());
+      u.b.SetInsertPoint(do_rle);
+      Val* rnull = emit_check_bm(hc.null_bm, run_idx, "es.rn");
+      Val* rval = u.IfElse(
+          rnull, "es.rv", [&]() -> Val* { return u.I64(0); },
+          [&]() -> Val* {
+            return u.LoadAt(u.i64, hc.data, run_idx, alignof(uint64_t), true);
+          });
+      auto* do_rle_end = u.b.GetInsertBlock();
+      u.b.CreateBr(rle_join);
+      u.b.SetInsertPoint(rle_join);
+      return {u.Phi2(u.i64, u.I64(0), pre_rle, rval, do_rle_end),
+              u.Phi2(u.i1, BTrue(u), pre_rle, rnull, do_rle_end)};
+    }
+
+    Val* row_null =
+        spec.has_nulls
+            ? u.IfElse(
+                  pr_null, "es.prn", [&]() -> Val* { return BTrue(u); },
+                  [&]() -> Val* {
+                    return emit_check_bm(hc.null_bm, pr, "es.cm");
+                  })
+            : pr_null;
+    auto* dec_bb = u.BB(cur_fn, "es.dec");
+    auto* dec_join = u.BB(cur_fn, "es.dj");
+    auto* pre_dec = u.b.GetInsertBlock();
+    u.b.CreateCondBr(row_null, dec_join, dec_bb);
+
+    u.b.SetInsertPoint(dec_bb);
+    Val* dec_val = u.I64(0);
+    Val* dec_null = BFalse(u);
+    if (spec.kind == EK::kFlat) {
+      dec_val = u.LoadAt(u.i64, hc.data, pr, alignof(uint64_t), true);
+    } else if (spec.kind == EK::kDict) {
+      Val* code = spec.width_spec == 1U
+                      ? u.Z64(u.LoadAt(u.i8, hc.data, pr, 1, true))
+                      : (spec.width_spec == 2U
+                             ? u.Z64(u.LoadAt(u.i16, hc.data, pr,
+                                              alignof(uint16_t), true))
+                             : u.Z64(u.LoadAt(u.i32, hc.data, pr,
+                                              alignof(uint32_t), true)));
+      auto* ok_bb = u.BB(cur_fn, "es.dok");
+      u.b.CreateCondBr(u.b.CreateICmpUGE(code, hc.param1), cur_err_bb, ok_bb,
+                       u.UnlikelyWeights());
+      u.b.SetInsertPoint(ok_bb);
+      dec_val = u.LoadAt(u.i64, hc.aux_ptr, code, alignof(uint64_t), true);
+    } else if (spec.kind == EK::kForBp) {
+      const uint8_t bw = spec.width_spec;
+      Val* delta = u.I64(0);
+      if (bw > 0U) {
+        Val* idx = u.Add(hc.first_row, pr);
+        if (spec.fastlanes && bw != 32U && bw != 64U) {
+          if (bw <= 31U) {
+            Val* step = u.LShr(idx, u.I64(5));
+            Val* loff = u.Shl(u.And(idx, u.I64(31)), u.I64(2));
+            Val* bp = u.Mul(step, u.I64(bw));
+            Val* widx = u.LShr(bp, u.I64(5));
+            Val* boff = u.And(bp, u.I64(31));
+            Val* byte_off = u.Or(u.Shl(widx, u.I64(7)), loff);
+            Val* w0 = u.b.CreateAlignedLoad(
+                u.i32, u.b.CreateInBoundsGEP(u.i8, hc.data, byte_off),
+                llvm::Align(1));
+            Val* q = nullptr;
+            if ((32U % bw) == 0U) {
+              q = u.b.CreateLShr(w0, u.b.CreateTrunc(boff, u.i32));
+            } else {
+              Val* cross = u.Ult(u.I64(32U - bw), boff);
+              Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
+              Val* w1 = u.b.CreateAlignedLoad(
+                  u.i32, u.b.CreateInBoundsGEP(u.i8, hc.data, off1),
+                  llvm::Align(1));
+              q = u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i32}),
+                                 {w1, w0, u.b.CreateTrunc(boff, u.i32)});
+            }
+            delta = u.And(u.Z64(q), u.I64((uint64_t{1} << bw) - 1ULL));
+          } else {
+            Val* step = u.LShr(idx, u.I64(4));
+            Val* loff = u.Shl(u.And(idx, u.I64(15)), u.I64(3));
+            Val* bp = u.Mul(step, u.I64(bw));
+            Val* widx = u.LShr(bp, u.I64(6));
+            Val* boff = u.And(bp, u.I64(63));
+            Val* byte_off = u.Or(u.Shl(widx, u.I64(7)), loff);
+            Val* w0 = u.b.CreateAlignedLoad(
+                u.i64, u.b.CreateInBoundsGEP(u.i8, hc.data, byte_off),
+                llvm::Align(1));
+            Val* cross = u.Ult(u.I64(64U - bw), boff);
+            Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)), byte_off);
+            Val* w1 = u.b.CreateAlignedLoad(
+                u.i64, u.b.CreateInBoundsGEP(u.i8, hc.data, off1),
+                llvm::Align(1));
+            Val* q = u.b.CreateCall(u.Intrinsic(Intr::fshr, {u.i64}),
+                                    {w1, w0, boff});
+            delta = u.And(q, u.I64((uint64_t{1} << bw) - 1ULL));
+          }
+        } else if (bw == 8U || bw == 16U || bw == 32U || bw == 64U) {
+          Ty* et = bw == 8U ? u.i8
+                            : (bw == 16U ? u.i16 : (bw == 32U ? u.i32 : u.i64));
+          Val* raw = u.b.CreateAlignedLoad(
+              et, u.b.CreateInBoundsGEP(et, hc.data, idx), llvm::Align(1));
+          if (bw > 8U && spec.msb_first) {
+            raw = u.b.CreateCall(u.Intrinsic(Intr::bswap, {et}), {raw});
+          }
+          delta = bw == 64U ? raw : u.b.CreateZExt(raw, u.i64);
+        } else {
+          Val* bpos = u.Mul(idx, u.I64(bw));
+          Val* bi0 = u.LShr(bpos, u.I64(3));
+          Val* bo0 = u.And(bpos, u.I64(7));
+          auto* bhdr = u.BB(cur_fn, "es.bph");
+          auto* bbody = u.BB(cur_fn, "es.bpb");
+          auto* bdone = u.BB(cur_fn, "es.bpd");
+          auto* bpre = u.b.GetInsertBlock();
+          u.b.CreateBr(bhdr);
+          u.b.SetInsertPoint(bhdr);
+          auto* acc = u.b.CreatePHI(u.i64, 2, "es.ba");
+          auto* rem = u.b.CreatePHI(u.i64, 2, "es.br");
+          auto* bi = u.b.CreatePHI(u.i64, 2, "es.bi");
+          auto* bo = u.b.CreatePHI(u.i64, 2, "es.bo");
+          auto* dsh = u.b.CreatePHI(u.i64, 2, "es.bs");
+          acc->addIncoming(u.I64(0), bpre);
+          rem->addIncoming(u.I64(bw), bpre);
+          bi->addIncoming(bi0, bpre);
+          bo->addIncoming(bo0, bpre);
+          dsh->addIncoming(u.I64(0), bpre);
+          u.b.CreateCondBr(u.Ne(rem, u.I64(0)), bbody, bdone);
+          u.b.SetInsertPoint(bbody);
+          Val* avail = u.Sub(u.I64(8), bo);
+          Val* take = u.Sel(u.Ult(rem, avail), rem, avail);
+          Val* byte_v = u.Z64(u.LoadAt(u.i8, hc.data, bi, 1, true));
+          Val* mask_b = u.Sub(u.Shl(u.I64(1), take), u.I64(1));
+          Val* nacc = nullptr;
+          if (spec.msb_first) {
+            Val* sh = u.Sub(avail, take);
+            Val* chunk = u.And(u.LShr(byte_v, sh), mask_b);
+            nacc = u.Or(u.Shl(acc, take), chunk);
+          } else {
+            Val* chunk = u.And(u.LShr(byte_v, bo), mask_b);
+            nacc = u.Or(acc, u.Shl(chunk, dsh));
+          }
+          acc->addIncoming(nacc, bbody);
+          rem->addIncoming(u.Sub(rem, take), bbody);
+          bi->addIncoming(u.Add(bi, u.I64(1)), bbody);
+          bo->addIncoming(u.I64(0), bbody);
+          dsh->addIncoming(u.Add(dsh, take), bbody);
+          u.b.CreateBr(bhdr);
+          u.b.SetInsertPoint(bdone);
+          delta = acc;
+        }
+      }
+      dec_val = u.Add(hc.param0, u.Mul(delta, hc.param1));
+    } else if (spec.kind == EK::kRowRef) {
+      Val* ref =
+          spec.width_spec == 4U
+              ? u.Z64(u.LoadAt(u.i32, hc.data, pr, alignof(uint32_t), true))
+              : u.LoadAt(u.i64, hc.data, pr, alignof(uint64_t), true);
+      Val* bad_ref = u.Or(u.Eq(ref, u.I64(uint64_t{kNullRowIndex})),
+                          u.b.CreateICmpUGE(ref, hc.param1));
+      auto* tgt_bb = u.BB(cur_fn, "es.rrt");
+      auto* rr_j = u.BB(cur_fn, "es.rrj");
+      auto* rr_pre = u.b.GetInsertBlock();
+      u.b.CreateCondBr(bad_ref, rr_j, tgt_bb);
+      u.b.SetInsertPoint(tgt_bb);
+      Val* tnull = emit_check_bm(hc.aux_null_bm, ref, "es.rrn");
+      Val* tval = u.IfElse(
+          tnull, "es.rrv", [&]() -> Val* { return u.I64(0); },
+          [&]() -> Val* {
+            return u.LoadAt(u.i64, hc.aux_ptr, ref, alignof(uint64_t), true);
+          });
+      auto* tgt_end = u.b.GetInsertBlock();
+      u.b.CreateBr(rr_j);
+      u.b.SetInsertPoint(rr_j);
+      dec_val = u.Phi2(u.i64, u.I64(0), rr_pre, tval, tgt_end);
+      dec_null = u.Phi2(u.i1, BTrue(u), rr_pre, tnull, tgt_end);
+    }
+    auto* dec_end = u.b.GetInsertBlock();
+    u.b.CreateBr(dec_join);
+    u.b.SetInsertPoint(dec_join);
+    return {u.Phi2(u.i64, u.I64(0), pre_dec, dec_val, dec_end),
+            u.Phi2(u.i1, BTrue(u), pre_dec, dec_null, dec_end)};
+  };
+
+  auto emit_eval_insts = [&](LFn* cur_fn, BB* cur_err_bb,
+                             const vector<HoistedCol>& hc_vec,
+                             const vector<Val*>& hl_vec, Val* cols_arr_v,
+                             span<const uint32_t> order, Val* pr,
+                             bool pr_may_be_null_idx, Val* rle_run_override,
+                             vector<Val*>* rle_cur_io,
+                             vector<ScalarVal>& vals) {
+    vector<Val*> mask_act(program.code.size(), BTrue(u));
+    for (const uint32_t i : order) {
+      const auto& inst = program.code[i];
+      const uint32_t mid = program.MaskOf(i);
+      Val* act = (mid == LambScalar::kRootMask) ? static_cast<Val*>(BTrue(u))
+                                                : mask_act[mid - 1U];
+      const bool is_f64 = (inst.type == ValueType::kDouble);
+      using K = LambScalar::Kind;
+      switch (inst.kind) {
+        case K::kMask: {
+          const auto a = vals[inst.lhs];
+          using MO = LambScalar::MaskOp;
+          Val* cond = BTrue(u);
+          switch (inst.GetMaskOp()) {
+            case MO::kIsTrue:
+              cond = u.And(u.Not(a.is_null), u.Ne(a.bits, u.I64(0)));
+              break;
+            case MO::kIsNotTrue:
+              cond = u.Or(a.is_null, u.Eq(a.bits, u.I64(0)));
+              break;
+            case MO::kIsNull:
+              cond = a.is_null;
+              break;
+            case MO::kAndRight:
+              cond = u.Or(a.is_null, u.Ne(a.bits, u.I64(0)));
+              break;
+            case MO::kOrRight:
+              cond = u.Or(a.is_null, u.Eq(a.bits, u.I64(0)));
+              break;
+            case MO::kOnOk:
+            case MO::kOnError:
+              cond = BTrue(u);
+              break;
+          }
+          mask_act[i] = u.And(act, cond);
+          break;
+        }
+        case K::kImm:
+          vals[i] = {u.I64(static_cast<uint64_t>(program.imm_words[inst.lhs])),
+                     BFalse(u)};
+          break;
+        case K::kNull:
+          vals[i] = {u.I64(0), BTrue(u)};
+          break;
+        case K::kFrameSlot:
+          vals[i] = {hl_vec[inst.lhs], BFalse(u)};
+          break;
+        case K::kInput:
+          vals[i] = emit_read_col(cur_fn, cur_err_bb, hc_vec, cols_arr_v,
+                                  inst.lhs, pr, pr_may_be_null_idx,
+                                  rle_run_override, rle_cur_io);
+          break;
+        case K::kUnary: {
+          const auto a = vals[inst.lhs];
+          switch (inst.unary) {
+            case UnaryOperation::kIsNull:
+              vals[i] = {u.Z64(a.is_null), BFalse(u)};
+              break;
+            case UnaryOperation::kIsNotNull:
+              vals[i] = {u.Z64(u.Not(a.is_null)), BFalse(u)};
+              break;
+            case UnaryOperation::kIsTrue:
+              vals[i] = {u.Z64(u.And(u.Not(a.is_null), u.Ne(a.bits, u.I64(0)))),
+                         BFalse(u)};
+              break;
+            case UnaryOperation::kIsNotTrue:
+              vals[i] = {u.Z64(u.Or(a.is_null, u.Eq(a.bits, u.I64(0)))),
+                         BFalse(u)};
+              break;
+            case UnaryOperation::kIsFalse:
+              vals[i] = {u.Z64(u.And(u.Not(a.is_null), u.Eq(a.bits, u.I64(0)))),
+                         BFalse(u)};
+              break;
+            case UnaryOperation::kIsNotFalse:
+              vals[i] = {u.Z64(u.Or(a.is_null, u.Ne(a.bits, u.I64(0)))),
+                         BFalse(u)};
+              break;
+            case UnaryOperation::kNot: {
+              Val* r = u.Z64(u.Eq(a.bits, u.I64(0)));
+              vals[i] = {u.Sel(a.is_null, u.I64(0), r), a.is_null};
+              break;
+            }
+            case UnaryOperation::kBitwiseNot:
+              vals[i] = {u.Sel(a.is_null, u.I64(0),
+                               u.Xor(a.bits, u.I64(~uint64_t{0}))),
+                         a.is_null};
+              break;
+            case UnaryOperation::kMinus:
+              if (is_f64) {
+                Val* nf = as_i64(u.b.CreateFNeg(as_f64(a.bits)));
+                vals[i] = {u.Sel(a.is_null, u.I64(0), nf), a.is_null};
+              } else {
+                auto* ovf_bb = u.BB(cur_fn, "es.uneg");
+                auto* ok_bb = u.BB(cur_fn, "es.unok");
+                u.b.CreateCondBr(
+                    u.And(act,
+                          u.And(u.Not(a.is_null),
+                                u.Eq(a.bits, u.I64(0x8000000000000000ULL)))),
+                    ovf_bb, ok_bb, u.UnlikelyWeights());
+                u.b.SetInsertPoint(ovf_bb);
+                u.b.CreateBr(cur_err_bb);
+                u.b.SetInsertPoint(ok_bb);
+                vals[i] = {u.Sel(a.is_null, u.I64(0), u.Sub(u.I64(0), a.bits)),
+                           a.is_null};
+              }
+              break;
+          }
+          break;
+        }
+        case K::kCast: {
+          const auto a = vals[inst.lhs];
+          const bool src_f64 =
+              (program.code[inst.lhs].type == ValueType::kDouble);
+          if (!src_f64 && is_f64) {
+            Val* fv = as_i64(u.b.CreateSIToFP(a.bits, f64_ty));
+            vals[i] = {u.Sel(a.is_null, u.I64(0), fv), a.is_null};
+          } else if (src_f64 && !is_f64) {
+            auto* do_c = u.BB(cur_fn, "es.cast");
+            auto* c_ok = u.BB(cur_fn, "es.cok");
+            auto* c_j = u.BB(cur_fn, "es.cj");
+            auto* c_pre = u.b.GetInsertBlock();
+            u.b.CreateCondBr(u.Or(u.Not(act), a.is_null), c_j, do_c);
+            u.b.SetInsertPoint(do_c);
+            Val* fd = as_f64(a.bits);
+            Val* rd = u.b.CreateCall(u.Intrinsic(Intr::round, {f64_ty}), {fd});
+            Val* lo_ok = u.b.CreateFCmpOGE(
+                rd, llvm::ConstantFP::get(f64_ty, -9223372036854775808.0));
+            Val* hi_ok = u.b.CreateFCmpOLT(
+                rd, llvm::ConstantFP::get(f64_ty, 9223372036854775808.0));
+            u.b.CreateCondBr(u.And(emit_is_fin(fd), u.And(lo_ok, hi_ok)), c_ok,
+                             cur_err_bb, u.LikelyWeights());
+            u.b.SetInsertPoint(c_ok);
+            Val* iv = u.b.CreateFPToSI(rd, u.i64);
+            u.b.CreateBr(c_j);
+            u.b.SetInsertPoint(c_j);
+            vals[i] = {u.Phi2(u.i64, u.I64(0), c_pre, iv, c_ok), a.is_null};
+          } else {
+            vals[i] = a;
+          }
+          break;
+        }
+        case K::kInRange: {
+          const auto x = vals[inst.lhs];
+          const auto lo = vals[program.InRangeLo(i)];
+          const auto hi = vals[program.InRangeHi(i)];
+          const uint8_t flags = inst.InRangeFlags();
+          const bool lo_inc = (flags & LambScalar::kInRangeLoInclusive) != 0U;
+          const bool hi_inc = (flags & LambScalar::kInRangeHiInclusive) != 0U;
+          Val* any_n = u.Or(x.is_null, u.Or(lo.is_null, hi.is_null));
+          const bool op_f64 =
+              (program.code[inst.lhs].type == ValueType::kDouble);
+          Val* lok =
+              op_f64
+                  ? (lo_inc
+                         ? u.b.CreateFCmpOGE(as_f64(x.bits), as_f64(lo.bits))
+                         : u.b.CreateFCmpOGT(as_f64(x.bits), as_f64(lo.bits)))
+                  : (lo_inc ? u.b.CreateICmpSGE(x.bits, lo.bits)
+                            : u.b.CreateICmpSGT(x.bits, lo.bits));
+          Val* hok =
+              op_f64
+                  ? (hi_inc
+                         ? u.b.CreateFCmpOLE(as_f64(x.bits), as_f64(hi.bits))
+                         : u.b.CreateFCmpOLT(as_f64(x.bits), as_f64(hi.bits)))
+                  : (hi_inc ? u.b.CreateICmpSLE(x.bits, hi.bits)
+                            : u.b.CreateICmpSLT(x.bits, hi.bits));
+          vals[i] = {u.Sel(any_n, u.I64(0), u.Z64(u.And(lok, hok))), any_n};
+          break;
+        }
+        case K::kSelect: {
+          const auto c = vals[inst.lhs];
+          const auto t = vals[program.SelectThen(i)];
+          const auto e = vals[program.SelectElse(i)];
+          Val* ct = u.And(u.Not(c.is_null), u.Ne(c.bits, u.I64(0)));
+          vals[i] = {u.Sel(ct, t.bits, e.bits),
+                     u.Sel(ct, t.is_null, e.is_null)};
+          break;
+        }
+        case K::kCoalesce: {
+          const auto a = vals[inst.lhs];
+          const auto b = vals[inst.rhs];
+          vals[i] = {u.Sel(a.is_null, b.bits, a.bits),
+                     u.Sel(a.is_null, b.is_null, BFalse(u))};
+          break;
+        }
+        case K::kNullIf: {
+          const auto a = vals[inst.lhs];
+          const auto b = vals[inst.rhs];
+          Val* eq = is_f64 ? u.b.CreateFCmpOEQ(as_f64(a.bits), as_f64(b.bits))
+                           : u.Eq(a.bits, b.bits);
+          Val* make_null = u.Or(a.is_null, u.And(u.Not(b.is_null), eq));
+          vals[i] = {u.Sel(make_null, u.I64(0), a.bits), make_null};
+          break;
+        }
+        case K::kBinary: {
+          const auto a = vals[inst.lhs];
+          const auto b = vals[inst.rhs];
+          if (inst.op == BO::kAnd) {
+            Val* lt = u.And(u.Not(a.is_null), u.Ne(a.bits, u.I64(0)));
+            Val* lf = u.And(u.Not(a.is_null), u.Eq(a.bits, u.I64(0)));
+            Val* rt = u.And(u.Not(b.is_null), u.Ne(b.bits, u.I64(0)));
+            Val* rf = u.And(u.Not(b.is_null), u.Eq(b.bits, u.I64(0)));
+            Val* res_f = u.Or(lf, rf);
+            Val* res_t = u.And(lt, rt);
+            vals[i] = {u.Z64(res_t), u.Not(u.Or(res_f, res_t))};
+            break;
+          }
+          if (inst.op == BO::kOr) {
+            Val* lt = u.And(u.Not(a.is_null), u.Ne(a.bits, u.I64(0)));
+            Val* lf = u.And(u.Not(a.is_null), u.Eq(a.bits, u.I64(0)));
+            Val* rt = u.And(u.Not(b.is_null), u.Ne(b.bits, u.I64(0)));
+            Val* rf = u.And(u.Not(b.is_null), u.Eq(b.bits, u.I64(0)));
+            Val* res_t = u.Or(lt, rt);
+            Val* res_f = u.And(lf, rf);
+            vals[i] = {u.Z64(res_t), u.Not(u.Or(res_t, res_f))};
+            break;
+          }
+          const bool op_f64 =
+              (program.code[inst.lhs].type == ValueType::kDouble);
+          if (inst.op == BO::kIsDistinctFrom ||
+              inst.op == BO::kIsNotDistinctFrom) {
+            Val* both_n = u.And(a.is_null, b.is_null);
+            Val* both_v = u.And(u.Not(a.is_null), u.Not(b.is_null));
+            Val* veq = nullptr;
+            if (op_f64) {
+              Val* fa = as_f64(a.bits);
+              Val* fb = as_f64(b.bits);
+              Val* both_nan =
+                  u.And(u.b.CreateFCmpUNO(fa, fa), u.b.CreateFCmpUNO(fb, fb));
+              veq = u.Or(both_nan, u.b.CreateFCmpOEQ(fa, fb));
+            } else {
+              veq = u.Eq(a.bits, b.bits);
+            }
+            Val* same = u.Or(both_n, u.And(both_v, veq));
+            Val* out_b = inst.op == BO::kIsDistinctFrom ? u.Not(same) : same;
+            vals[i] = {u.Z64(out_b), BFalse(u)};
+            break;
+          }
+          Val* any_n = u.Or(a.is_null, b.is_null);
+          if (op_f64) {
+            Val* fa = as_f64(a.bits);
+            Val* fb = as_f64(b.bits);
+            switch (inst.op) {
+              case BO::kAdd:
+              case BO::kSubtract:
+              case BO::kMultiply:
+              case BO::kDivide: {
+                auto* do_fp = u.BB(cur_fn, "es.fp");
+                auto* fp_j = u.BB(cur_fn, "es.fpj");
+                auto* fp_pre = u.b.GetInsertBlock();
+                u.b.CreateCondBr(u.Or(u.Not(act), any_n), fp_j, do_fp);
+                u.b.SetInsertPoint(do_fp);
+                if (inst.op == BO::kDivide) {
+                  auto* nz_bb = u.BB(cur_fn, "es.fpnz");
+                  u.b.CreateCondBr(
+                      u.b.CreateFCmpOEQ(fb, llvm::ConstantFP::get(f64_ty, 0.0)),
+                      cur_err_bb, nz_bb, u.UnlikelyWeights());
+                  u.b.SetInsertPoint(nz_bb);
+                }
+                Val* fr = inst.op == BO::kAdd
+                              ? u.b.CreateFAdd(fa, fb)
+                              : (inst.op == BO::kSubtract
+                                     ? u.b.CreateFSub(fa, fb)
+                                     : (inst.op == BO::kMultiply
+                                            ? u.b.CreateFMul(fa, fb)
+                                            : u.b.CreateFDiv(fa, fb)));
+                Val* bad = u.And(emit_is_inf(fr),
+                                 u.And(emit_is_fin(fa), emit_is_fin(fb)));
+                auto* fp_ok = u.BB(cur_fn, "es.fpok");
+                u.b.CreateCondBr(bad, cur_err_bb, fp_ok, u.UnlikelyWeights());
+                u.b.SetInsertPoint(fp_ok);
+                Val* res_b = as_i64(fr);
+                u.b.CreateBr(fp_j);
+                u.b.SetInsertPoint(fp_j);
+                vals[i] = {u.Phi2(u.i64, u.I64(0), fp_pre, res_b, fp_ok),
+                           any_n};
+                break;
+              }
+              case BO::kEquals:
+                vals[i] = {
+                    u.Sel(any_n, u.I64(0), u.Z64(u.b.CreateFCmpOEQ(fa, fb))),
+                    any_n};
+                break;
+              case BO::kNotEquals:
+                vals[i] = {
+                    u.Sel(any_n, u.I64(0), u.Z64(u.b.CreateFCmpUNE(fa, fb))),
+                    any_n};
+                break;
+              case BO::kLessThan:
+                vals[i] = {
+                    u.Sel(any_n, u.I64(0), u.Z64(u.b.CreateFCmpOLT(fa, fb))),
+                    any_n};
+                break;
+              case BO::kLessThanEquals:
+                vals[i] = {
+                    u.Sel(any_n, u.I64(0), u.Z64(u.b.CreateFCmpOLE(fa, fb))),
+                    any_n};
+                break;
+              case BO::kGreaterThan:
+                vals[i] = {
+                    u.Sel(any_n, u.I64(0), u.Z64(u.b.CreateFCmpOGT(fa, fb))),
+                    any_n};
+                break;
+              case BO::kGreaterThanEquals:
+                vals[i] = {
+                    u.Sel(any_n, u.I64(0), u.Z64(u.b.CreateFCmpOGE(fa, fb))),
+                    any_n};
+                break;
+              default:
+                break;
+            }
+          } else {
+            switch (inst.op) {
+              case BO::kAdd:
+              case BO::kSubtract:
+              case BO::kMultiply: {
+                const Intr::ID iid =
+                    inst.op == BO::kAdd
+                        ? Intr::sadd_with_overflow
+                        : (inst.op == BO::kSubtract ? Intr::ssub_with_overflow
+                                                    : Intr::smul_with_overflow);
+                Val* res =
+                    u.b.CreateCall(u.Intrinsic(iid, {u.i64}), {a.bits, b.bits});
+                Val* rv = u.b.CreateExtractValue(res, 0);
+                Val* ovf = u.b.CreateExtractValue(res, 1);
+                auto* ok_bb = u.BB(cur_fn, "es.iok");
+                u.b.CreateCondBr(u.And(act, u.And(u.Not(any_n), ovf)),
+                                 cur_err_bb, ok_bb, u.UnlikelyWeights());
+                u.b.SetInsertPoint(ok_bb);
+                vals[i] = {u.Sel(any_n, u.I64(0), rv), any_n};
+                break;
+              }
+              case BO::kDivide:
+              case BO::kModulo: {
+                auto* do_d = u.BB(cur_fn, "es.idiv");
+                auto* d_ok = u.BB(cur_fn, "es.idok");
+                auto* d_j = u.BB(cur_fn, "es.idj");
+                auto* d_pre = u.b.GetInsertBlock();
+                u.b.CreateCondBr(u.Or(u.Not(act), any_n), d_j, do_d);
+                u.b.SetInsertPoint(do_d);
+                Val* zero_b = u.Eq(b.bits, u.I64(0));
+                Val* min_m1 =
+                    u.And(u.Eq(a.bits, u.I64(0x8000000000000000ULL)),
+                          u.Eq(b.bits, u.I64(static_cast<uint64_t>(-1))));
+                Val* bad =
+                    inst.op == BO::kDivide ? u.Or(zero_b, min_m1) : zero_b;
+                u.b.CreateCondBr(bad, cur_err_bb, d_ok, u.UnlikelyWeights());
+                u.b.SetInsertPoint(d_ok);
+                Val* res_d = nullptr;
+                if (inst.op == BO::kDivide) {
+                  res_d = u.b.CreateSDiv(a.bits, b.bits);
+                } else {
+                  Val* safe_b = u.Sel(min_m1, u.I64(1), b.bits);
+                  res_d =
+                      u.Sel(min_m1, u.I64(0), u.b.CreateSRem(a.bits, safe_b));
+                }
+                u.b.CreateBr(d_j);
+                u.b.SetInsertPoint(d_j);
+                vals[i] = {u.Phi2(u.i64, u.I64(0), d_pre, res_d, d_ok), any_n};
+                break;
+              }
+              case BO::kEquals:
+                vals[i] = {u.Sel(any_n, u.I64(0), u.Z64(u.Eq(a.bits, b.bits))),
+                           any_n};
+                break;
+              case BO::kNotEquals:
+                vals[i] = {u.Sel(any_n, u.I64(0), u.Z64(u.Ne(a.bits, b.bits))),
+                           any_n};
+                break;
+              case BO::kLessThan:
+                vals[i] = {u.Sel(any_n, u.I64(0),
+                                 u.Z64(u.b.CreateICmpSLT(a.bits, b.bits))),
+                           any_n};
+                break;
+              case BO::kLessThanEquals:
+                vals[i] = {u.Sel(any_n, u.I64(0),
+                                 u.Z64(u.b.CreateICmpSLE(a.bits, b.bits))),
+                           any_n};
+                break;
+              case BO::kGreaterThan:
+                vals[i] = {u.Sel(any_n, u.I64(0),
+                                 u.Z64(u.b.CreateICmpSGT(a.bits, b.bits))),
+                           any_n};
+                break;
+              case BO::kGreaterThanEquals:
+                vals[i] = {u.Sel(any_n, u.I64(0),
+                                 u.Z64(u.b.CreateICmpSGE(a.bits, b.bits))),
+                           any_n};
+                break;
+              case BO::kXor:
+                vals[i] = {u.Sel(any_n, u.I64(0),
+                                 u.Z64(u.Ne(u.Ne(a.bits, u.I64(0)),
+                                            u.Ne(b.bits, u.I64(0))))),
+                           any_n};
+                break;
+              default:
+                break;
+            }
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+  };
+
+  auto load_desc_at = [&](Val* desc_v, Ty* ty, size_t off) -> Val* {
+    auto* ld =
+        u.b.CreateLoad(ty, u.b.CreateInBoundsGEP(u.i8, desc_v, u.I64(off)));
+    ld->setAlignment(llvm::Align(8));
+    return ld;
+  };
+
+  // Path S1/S2 + L19 Vertical Slicing: multi-conjunct pure encoded filter
+  // lowers each conjunct to a focused PrivateLinkage NoInline helper that
+  // hoists ONLY its own 1-2 columns and compacts `out_rows` in-place (0% rsp
+  // spills, 0 inv_reload, schedule-late Dict/Rle/RowRef only touch survivors).
+  if (!all_const && is_filter && conjunct_order.size() >= 2U) {
+    vector<LFn*> conj_fns;
+    conj_fns.reserve(conjunct_order.size());
+    for (size_t ci = 0; ci < conjunct_order.size(); ++ci) {
+      const bool first_stage = (ci == 0U);
+      auto* cfty = llvm::FunctionType::get(u.i64, {u.ptr, u.i64}, false);
+      auto* cfn = llvm::Function::Create(
+          cfty, LFn::PrivateLinkage, "tinylamb_enc_conj_" + std::to_string(ci),
+          *u.mod);
+      cfn->addFnAttr(llvm::Attribute::NoUnwind);
+      cfn->addFnAttr(llvm::Attribute::WillReturn);
+      cfn->addFnAttr(llvm::Attribute::NoInline);
+      if (tier != jit_detail::JitCompileTier::kTierD) {
+        jit_detail::AddNoCaptureParamAttr(cfn, 0);
+        cfn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        cfn->addParamAttr(0, llvm::Attribute::getWithDereferenceableBytes(
+                                 *u.ctx, sizeof(EncStageRunDesc)));
+      }
+      Val* cd = cfn->getArg(0);
+      Val* in_n = cfn->getArg(1);
+      u.Entry(cfn);
+      auto* cerr_bb = u.BB(cfn, "ec.err");
+      u.b.SetInsertPoint(cerr_bb);
+      u.b.CreateRet(u.I64(UINT64_MAX));
+      u.b.SetInsertPoint(&cfn->getEntryBlock());
+
+      Val* c_cols = load_desc_at(cd, u.ptr, offsetof(EncStageRunDesc, cols));
+      Val* c_lits =
+          load_desc_at(cd, u.ptr, offsetof(EncStageRunDesc, lit_vals));
+      Val* c_sel = load_desc_at(cd, u.ptr, offsetof(EncStageRunDesc, sel));
+      Val* c_out = load_desc_at(cd, u.ptr, offsetof(EncStageRunDesc, out_rows));
+      Val* c_has_sel = u.Ne(c_sel, null_ptr);
+
+      vector<uint8_t> needed(read_specs.size(), 0);
+      vector<size_t> rle_cols;
+      for (const uint32_t iid : conjunct_insts[ci]) {
+        if (program.code[iid].kind == LambScalar::Kind::kInput) {
+          const size_t col_i = program.code[iid].lhs;
+          if (!needed[col_i]) {
+            needed[col_i] = 1U;
+            if (read_specs[col_i].kind == EK::kRle) rle_cols.push_back(col_i);
+          }
+        }
+      }
+      const auto hc = hoist_used_cols(c_cols, needed);
+      const auto hl = hoist_used_lits(c_lits, conjunct_insts[ci]);
+
+      auto emit_conj_loop = [&](bool with_sel, string_view tag) -> Val* {
+        vector<Val*> init_st{u.I64(0)};
+        if (!with_sel) {
+          for (size_t k = 0; k < rle_cols.size(); ++k) {
+            init_st.push_back(u.I64(0));
+          }
+        }
+        auto lres = EmitLoopRegion<1U>(
+            cfn, u.I64(0), in_n, init_st, tag,
+            [&](Val* j, const auto& st) -> vector<Val*> {
+              Val* o = st[0];
+              Val* li = first_stage ? j
+                                    : u.Z64(u.LoadAt(u.i32, c_out, j,
+                                                     alignof(uint32_t), true));
+              Val* pr = with_sel ? u.Z64(u.LoadAt(u.i32, c_sel, li,
+                                                  alignof(uint32_t), true))
+                                 : li;
+              vector<Val*> rle_io(read_specs.size(), nullptr);
+              if (!with_sel) {
+                for (size_t k = 0; k < rle_cols.size(); ++k) {
+                  rle_io[rle_cols[k]] = st[1 + k];
+                }
+              }
+              vector<ScalarVal> vals(program.code.size());
+              emit_eval_insts(cfn, cerr_bb, hc, hl, nullptr, conjunct_insts[ci],
+                              pr, with_sel, nullptr,
+                              with_sel ? nullptr : &rle_io, vals);
+              const auto cv = vals[conjunct_order[ci]];
+              Val* pass = u.And(u.Not(cv.is_null), u.Ne(cv.bits, u.I64(0)));
+              auto* em_bb = u.BB(cfn, "ec.em");
+              auto* j_bb = u.BB(cfn, "ec.j");
+              auto* pre_e = u.b.GetInsertBlock();
+              u.b.CreateCondBr(pass, em_bb, j_bb);
+              u.b.SetInsertPoint(em_bb);
+              u.StoreAt(u.i32, u.b.CreateTrunc(li, u.i32), c_out, o,
+                        alignof(uint32_t), true);
+              Val* o1 = u.b.CreateAdd(o, u.I64(1), "", true);
+              u.b.CreateBr(j_bb);
+              u.b.SetInsertPoint(j_bb);
+              vector<Val*> next_st{u.Phi2(u.i64, o, pre_e, o1, em_bb, "ec.on")};
+              if (!with_sel) {
+                for (size_t k = 0; k < rle_cols.size(); ++k) {
+                  next_st.push_back(rle_io[rle_cols[k]]);
+                }
+              }
+              return next_st;
+            },
+            /*nuw_step=*/true);
+        return lres[0];
+      };
+
+      auto* d_bb = u.BB(cfn, "ec.d");
+      auto* s_bb = u.BB(cfn, "ec.s");
+      u.b.CreateCondBr(c_has_sel, s_bb, d_bb);
+      u.b.SetInsertPoint(d_bb);
+      u.b.CreateRet(emit_conj_loop(false, "ec.dl"));
+      u.b.SetInsertPoint(s_bb);
+      u.b.CreateRet(emit_conj_loop(true, "ec.sl"));
+      conj_fns.push_back(cfn);
+    }
+
+    auto* fty = llvm::FunctionType::get(u.i64, {u.ptr}, false);
+    auto* fn = llvm::Function::Create(fty, LFn::ExternalLinkage,
+                                      string(fn_name), *u.mod);
+    fn->addFnAttr(llvm::Attribute::NoUnwind);
+    fn->addFnAttr(llvm::Attribute::WillReturn);
+    if (tier != jit_detail::JitCompileTier::kTierD) {
+      jit_detail::AddNoCaptureParamAttr(fn, 0);
+      fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+      fn->addParamAttr(0, llvm::Attribute::getWithDereferenceableBytes(
+                              *u.ctx, sizeof(EncStageRunDesc)));
+    }
+    Val* d = fn->getArg(0);
+    u.Entry(fn);
+    Val* cur_n = load_desc_at(d, u.i64, offsetof(EncStageRunDesc, count));
+    auto* exit_bb = u.BB(fn, "es.exit");
+    auto* exit_phi = llvm::PHINode::Create(
+        u.i64, static_cast<unsigned>(conj_fns.size() + 1U), "es.ret", exit_bb);
+    for (size_t ci = 0; ci < conj_fns.size(); ++ci) {
+      auto* next_bb = u.BB(fn, "es.c" + std::to_string(ci));
+      exit_phi->addIncoming(cur_n, u.b.GetInsertBlock());
+      u.b.CreateCondBr(
+          u.Or(u.Eq(cur_n, u.I64(0)), u.Eq(cur_n, u.I64(UINT64_MAX))), exit_bb,
+          next_bb);
+      u.b.SetInsertPoint(next_bb);
+      cur_n = u.b.CreateCall(conj_fns[ci], {d, cur_n});
+    }
+    exit_phi->addIncoming(cur_n, u.b.GetInsertBlock());
+    u.b.CreateBr(exit_bb);
+    u.b.SetInsertPoint(exit_bb);
+    u.b.CreateRet(exit_phi);
+    return true;
+  }
+
+  vector<uint32_t> full_order(program.code.size());
+  std::iota(full_order.begin(), full_order.end(), uint32_t{0});
+  vector<uint8_t> all_needed(read_specs.size(), 0);
+  vector<size_t> all_rle_cols;
+  size_t heavy_col_cnt = 0;
+  for (const auto& inst : program.code) {
+    if (inst.kind == LambScalar::Kind::kInput && !all_needed[inst.lhs]) {
+      all_needed[inst.lhs] = 1U;
+      const EK k = read_specs[inst.lhs].kind;
+      if (k == EK::kRle) all_rle_cols.push_back(inst.lhs);
+      if (k == EK::kForBp || k == EK::kRle || k == EK::kDict ||
+          k == EK::kRowRef) {
+        ++heavy_col_cnt;
+      }
+    }
+  }
+  vector<uint8_t> hoist_needed = all_needed;
+  if (heavy_col_cnt >= 2U && !all_const && !single_rle) {
+    // Outline heavy codec decodes into private NoInline helpers so multi-codec
+    // projections/filters never spill 12+ column descriptors to (%rsp).
+    all_rle_cols.clear();
+    auto* dfty = llvm::FunctionType::get(dec_ret_ty, {u.ptr, u.i64}, false);
+    for (size_t c = 0; c < read_specs.size(); ++c) {
+      const EK k = read_specs[c].kind;
+      if (!all_needed[c] || (k != EK::kForBp && k != EK::kRle &&
+                             k != EK::kDict && k != EK::kRowRef)) {
+        continue;
+      }
+      auto* dfn = llvm::Function::Create(
+          dfty, LFn::PrivateLinkage, "tinylamb_enc_dec_" + std::to_string(c),
+          *u.mod);
+      dfn->addFnAttr(llvm::Attribute::NoUnwind);
+      dfn->addFnAttr(llvm::Attribute::WillReturn);
+      dfn->addFnAttr(llvm::Attribute::NoInline);
+      if (tier != jit_detail::JitCompileTier::kTierD) {
+        jit_detail::AddNoCaptureParamAttr(dfn, 0);
+        dfn->addParamAttr(0, llvm::Attribute::ReadOnly);
+        dfn->addParamAttr(0, llvm::Attribute::NonNull);
+      }
+      u.Entry(dfn);
+      auto* derr_bb = u.BB(dfn, "ed.err");
+      u.b.SetInsertPoint(derr_bb);
+      u.b.CreateRet(
+          llvm::ConstantStruct::get(dec_ret_ty, {u.I64(0), u.I64(2)}));
+      u.b.SetInsertPoint(&dfn->getEntryBlock());
+      vector<uint8_t> one_need(read_specs.size(), 0);
+      one_need[c] = 1U;
+      const auto hc1 = hoist_used_cols(dfn->getArg(0), one_need);
+      const ScalarVal sv =
+          emit_read_col(dfn, derr_bb, hc1, nullptr, c, dfn->getArg(1),
+                        /*pr_may_be_null_idx=*/true, nullptr, nullptr);
+      Val* r = llvm::UndefValue::get(dec_ret_ty);
+      r = u.b.CreateInsertValue(r, sv.bits, 0);
+      r = u.b.CreateInsertValue(r, u.Z64(sv.is_null), 1);
+      u.b.CreateRet(r);
+      dec_helpers[c] = dfn;
+      hoist_needed[c] = 0U;
+    }
+  }
+
+  auto emit_scalar_loop_in =
+      [&](LFn* cur_fn, BB* cur_err_bb, const vector<HoistedCol>& hc_vec,
+          const vector<Val*>& hl_vec, Val* cols_arr_v, Val* sel_v, Val* count_v,
+          Val* out_rows_v, Val* out_vals_v, Val* out_nulls_v, Val* start_i,
+          Val* start_o, Val* start_nw, bool with_sel, string_view tag) -> Val* {
+    vector<Val*> init_st{start_o, start_nw};
+    if (!with_sel) {
+      for (size_t k = 0; k < all_rle_cols.size(); ++k) {
+        init_st.push_back(u.I64(0));
+      }
+    }
+    auto res = EmitLoopRegion<1U>(
+        cur_fn, start_i, count_v, init_st, tag,
+        [&](Val* i, const auto& st) -> vector<Val*> {
+          Val* o = st[0];
+          Val* nw = st[1];
+          Val* pr =
+              with_sel
+                  ? u.Z64(u.LoadAt(u.i32, sel_v, i, alignof(uint32_t), true))
+                  : i;
+          vector<Val*> rle_io(read_specs.size(), nullptr);
+          if (!with_sel) {
+            for (size_t k = 0; k < all_rle_cols.size(); ++k) {
+              rle_io[all_rle_cols[k]] = st[2 + k];
+            }
+          }
+          vector<ScalarVal> vals(program.code.size());
+          emit_eval_insts(cur_fn, cur_err_bb, hc_vec, hl_vec, cols_arr_v,
+                          full_order, pr, with_sel, nullptr,
+                          with_sel ? nullptr : &rle_io, vals);
+          const auto rv = vals.back();
+          Val* next_o = o;
+          Val* next_nw = nw;
+          if (is_filter) {
+            Val* pass = u.And(u.Not(rv.is_null), u.Ne(rv.bits, u.I64(0)));
+            auto* em_bb = u.BB(cur_fn, "es.em");
+            auto* j_bb = u.BB(cur_fn, "es.ej");
+            auto* pre_e = u.b.GetInsertBlock();
+            u.b.CreateCondBr(pass, em_bb, j_bb);
+            u.b.SetInsertPoint(em_bb);
+            u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), out_rows_v, o,
+                      alignof(uint32_t), true);
+            Val* o1 = u.b.CreateAdd(o, u.I64(1), "", true);
+            u.b.CreateBr(j_bb);
+            u.b.SetInsertPoint(j_bb);
+            next_o = u.Phi2(u.i64, o, pre_e, o1, em_bb, "es.on");
+          } else {
+            u.StoreAt(u.i64, u.Sel(rv.is_null, u.I64(0), rv.bits), out_vals_v,
+                      i, alignof(uint64_t), true);
+            Val* nw1 = u.Or(nw, u.Shl(u.Z64(rv.is_null), u.And(i, u.I64(63))));
+            auto* fl_bb = u.BB(cur_fn, "es.pfl");
+            auto* pj_bb = u.BB(cur_fn, "es.pj");
+            auto* pre_fl = u.b.GetInsertBlock();
+            u.b.CreateCondBr(u.Eq(u.And(i, u.I64(63)), u.I64(63)), fl_bb,
+                             pj_bb);
+            u.b.SetInsertPoint(fl_bb);
+            u.StoreAt(u.i64, nw1, out_nulls_v, u.LShr(i, u.I64(6)),
+                      alignof(uint64_t), true);
+            u.b.CreateBr(pj_bb);
+            u.b.SetInsertPoint(pj_bb);
+            next_nw = u.Phi2(u.i64, nw1, pre_fl, u.I64(0), fl_bb, "es.nwn");
+            next_o = u.b.CreateAdd(o, u.I64(1), "", true);
+          }
+          vector<Val*> next_st{next_o, next_nw};
+          if (!with_sel) {
+            for (size_t k = 0; k < all_rle_cols.size(); ++k) {
+              next_st.push_back(rle_io[all_rle_cols[k]]);
+            }
+          }
+          return next_st;
+        },
+        /*nuw_step=*/true);
+    if (!is_filter) {
+      auto* tfl_bb = u.BB(cur_fn, "es.tfl");
+      auto* td_bb = u.BB(cur_fn, "es.td");
+      u.b.CreateCondBr(u.Ne(u.And(count_v, u.I64(63)), u.I64(0)), tfl_bb,
+                       td_bb);
+      u.b.SetInsertPoint(tfl_bb);
+      u.StoreAt(u.i64, res[1], out_nulls_v, u.LShr(count_v, u.I64(6)),
+                alignof(uint64_t), true);
+      u.b.CreateBr(td_bb);
+      u.b.SetInsertPoint(td_bb);
+    }
+    return res[0];
+  };
+
+  LFn* sel_helper_fn = nullptr;
+  if (!all_const) {
+    auto* sfty = llvm::FunctionType::get(u.i64, {u.ptr}, false);
+    sel_helper_fn = llvm::Function::Create(sfty, LFn::PrivateLinkage,
+                                           "tinylamb_enc_sel", *u.mod);
+    sel_helper_fn->addFnAttr(llvm::Attribute::NoUnwind);
+    sel_helper_fn->addFnAttr(llvm::Attribute::WillReturn);
+    sel_helper_fn->addFnAttr(llvm::Attribute::NoInline);
+    if (tier != jit_detail::JitCompileTier::kTierD) {
+      jit_detail::AddNoCaptureParamAttr(sel_helper_fn, 0);
+      sel_helper_fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+      sel_helper_fn->addParamAttr(0,
+                                  llvm::Attribute::getWithDereferenceableBytes(
+                                      *u.ctx, sizeof(EncStageRunDesc)));
+    }
+    Val* sd = sel_helper_fn->getArg(0);
+    u.Entry(sel_helper_fn);
+    auto* serr_bb = u.BB(sel_helper_fn, "ess.err");
+    u.b.SetInsertPoint(serr_bb);
+    u.b.CreateRet(u.I64(UINT64_MAX));
+    u.b.SetInsertPoint(&sel_helper_fn->getEntryBlock());
+    Val* s_cols = load_desc_at(sd, u.ptr, offsetof(EncStageRunDesc, cols));
+    Val* s_lits = load_desc_at(sd, u.ptr, offsetof(EncStageRunDesc, lit_vals));
+    Val* s_sel = load_desc_at(sd, u.ptr, offsetof(EncStageRunDesc, sel));
+    Val* s_cnt = load_desc_at(sd, u.i64, offsetof(EncStageRunDesc, count));
+    Val* s_or = load_desc_at(sd, u.ptr, offsetof(EncStageRunDesc, out_rows));
+    Val* s_ov = load_desc_at(sd, u.ptr, offsetof(EncStageRunDesc, out_vals));
+    Val* s_on = load_desc_at(sd, u.ptr, offsetof(EncStageRunDesc, out_nulls));
+    const auto shc = hoist_used_cols(s_cols, hoist_needed);
+    const auto shl = hoist_used_lits(s_lits, full_order);
+    u.b.CreateRet(emit_scalar_loop_in(sel_helper_fn, serr_bb, shc, shl, s_cols,
+                                      s_sel, s_cnt, s_or, s_ov, s_on, u.I64(0),
+                                      u.I64(0), u.I64(0), true, "es.sl"));
+  }
+
+  auto* fty = llvm::FunctionType::get(u.i64, {u.ptr}, false);
+  auto* fn = llvm::Function::Create(fty, LFn::ExternalLinkage, string(fn_name),
+                                    *u.mod);
+  fn->addFnAttr(llvm::Attribute::NoUnwind);
+  fn->addFnAttr(llvm::Attribute::WillReturn);
+  if (tier != jit_detail::JitCompileTier::kTierD) {
+    jit_detail::AddNoCaptureParamAttr(fn, 0);
+    fn->addParamAttr(0, llvm::Attribute::ReadOnly);
+    fn->addParamAttr(0, llvm::Attribute::getWithDereferenceableBytes(
+                            *u.ctx, sizeof(EncStageRunDesc)));
+  }
+  Val* d = fn->getArg(0);
+  u.Entry(fn);
+  auto* err_bb = u.BB(fn, "es.err");
+  u.b.SetInsertPoint(err_bb);
+  u.b.CreateRet(u.I64(UINT64_MAX));
+  u.b.SetInsertPoint(&fn->getEntryBlock());
+
+  Val* cols_arr = load_desc_at(d, u.ptr, offsetof(EncStageRunDesc, cols));
+  Val* lit_vals = load_desc_at(d, u.ptr, offsetof(EncStageRunDesc, lit_vals));
+  Val* sel = load_desc_at(d, u.ptr, offsetof(EncStageRunDesc, sel));
+  Val* count = load_desc_at(d, u.i64, offsetof(EncStageRunDesc, count));
+  Val* out_rows = load_desc_at(d, u.ptr, offsetof(EncStageRunDesc, out_rows));
+  Val* out_vals = load_desc_at(d, u.ptr, offsetof(EncStageRunDesc, out_vals));
+  Val* out_nulls = load_desc_at(d, u.ptr, offsetof(EncStageRunDesc, out_nulls));
+
+  const auto feats_opt_pre = jit_detail::TryGetHostTargetFeaturesLE();
+  const unsigned w64_pre =
+      feats_opt_pre ? jit_detail::SimdLaneWidth64(*feats_opt_pre) : 1U;
+  const bool need_simd_hoist =
+      !all_const && !single_rle && w64_pre >= 2U &&
+      std::ranges::all_of(read_specs, [](const auto& s) {
+        if (s.is_f64 || s.has_nulls) return false;
+        if (s.kind == EK::kFlat || s.kind == EK::kConst) return true;
+        if (s.kind == EK::kForBp) {
+          return s.fastlanes || s.width_spec == 0U || s.width_spec == 8U ||
+                 s.width_spec == 16U || s.width_spec == 32U ||
+                 s.width_spec == 64U;
+        }
+        return false;
+      });
+  const auto hcols =
+      hoist_used_cols(cols_arr, need_simd_hoist ? all_needed : hoist_needed);
+  const auto hlit_v = hoist_used_lits(lit_vals, full_order);
+
+  // Path A: All-kConst uniform prologue evaluation (FreqScope::kUniform).
+  if (all_const) {
+    auto* nz_bb = u.BB(fn, "es.cnz");
+    auto* z_bb = u.BB(fn, "es.cz");
+    u.b.CreateCondBr(u.Eq(count, u.I64(0)), z_bb, nz_bb);
+    u.b.SetInsertPoint(z_bb);
+    u.b.CreateRet(u.I64(0));
+
+    u.b.SetInsertPoint(nz_bb);
+    vector<ScalarVal> cvals(program.code.size());
+    emit_eval_insts(fn, err_bb, hcols, hlit_v, cols_arr, full_order, u.I64(0),
+                    false, nullptr, nullptr, cvals);
+    const auto root_v = cvals.back();
+    if (is_filter) {
+      Val* pass = u.And(u.Not(root_v.is_null), u.Ne(root_v.bits, u.I64(0)));
+      auto* fill_bb = u.BB(fn, "es.cf");
+      u.b.CreateCondBr(pass, fill_bb, z_bb);
+      u.b.SetInsertPoint(fill_bb);
+      EmitLoopRegion<1U>(
+          fn, u.I64(0), count, {}, "es.cfl",
+          [&](Val* i, const auto&) -> vector<Val*> {
+            u.StoreAt(u.i32, u.b.CreateTrunc(i, u.i32), out_rows, i,
+                      alignof(uint32_t), true);
+            return {};
+          },
+          /*nuw_step=*/true);
+      u.b.CreateRet(count);
+    } else {
+      Val* sv = u.Sel(root_v.is_null, u.I64(0), root_v.bits);
+      EmitLoopRegion<1U>(
+          fn, u.I64(0), count, {}, "es.cp",
+          [&](Val* i, const auto&) -> vector<Val*> {
+            u.StoreAt(u.i64, sv, out_vals, i, alignof(uint64_t), true);
+            return {};
+          },
+          /*nuw_step=*/true);
+      Val* full_words = u.LShr(count, u.I64(6));
+      Val* fill_w = u.Sel(root_v.is_null, u.I64(~uint64_t{0}), u.I64(0));
+      EmitLoopRegion<1U>(
+          fn, u.I64(0), full_words, {}, "es.cnb",
+          [&](Val* wi, const auto&) -> vector<Val*> {
+            u.StoreAt(u.i64, fill_w, out_nulls, wi, alignof(uint64_t), true);
+            return {};
+          },
+          /*nuw_step=*/true);
+      Val* rem = u.And(count, u.I64(63));
+      auto* tr_bb = u.BB(fn, "es.ctr");
+      auto* sd_bb = u.BB(fn, "es.csd");
+      u.b.CreateCondBr(u.Ne(rem, u.I64(0)), tr_bb, sd_bb);
+      u.b.SetInsertPoint(tr_bb);
+      Val* tail_w = u.Sel(root_v.is_null, u.Sub(u.Shl(u.I64(1), rem), u.I64(1)),
+                          u.I64(0));
+      u.StoreAt(u.i64, tail_w, out_nulls, full_words, alignof(uint64_t), true);
+      u.b.CreateBr(sd_bb);
+      u.b.SetInsertPoint(sd_bb);
+      u.b.CreateRet(count);
+    }
+    return true;
+  }
+
+  auto* dense_bb = u.BB(fn, "es.dense");
+  auto* sel_bb = u.BB(fn, "es.sel");
+  u.b.CreateCondBr(u.Ne(sel, null_ptr), sel_bb, dense_bb);
+
+  u.b.SetInsertPoint(sel_bb);
+  u.b.CreateRet(u.b.CreateCall(sel_helper_fn, {d}));
+
+  // Path B: Single-RLE run-level evaluation (FreqScope::kRun) when sel==null.
+  u.b.SetInsertPoint(dense_bb);
+  if (single_rle) {
+    const auto& hc = hcols[0];
+    auto res = EmitLoopRegion<1U>(
+        fn, u.I64(0), hc.param1, {u.I64(0), u.I64(0), u.I64(0)}, "es.rle",
+        [&](Val* r, const auto& st) -> vector<Val*> {
+          Val* prev_end = st[0];
+          Val* out_n = st[1];
+          Val* nw = st[2];
+          Val* rend_raw =
+              u.Z64(u.LoadAt(u.i32, hc.aux_ptr, r, alignof(uint32_t), true));
+          Val* rend = u.Sel(u.Ult(rend_raw, count), rend_raw, count);
+          auto* do_run = u.BB(fn, "es.rrun");
+          auto* skip_run = u.BB(fn, "es.rskp");
+          auto* pre = u.b.GetInsertBlock();
+          u.b.CreateCondBr(u.Ult(prev_end, rend), do_run, skip_run);
+
+          u.b.SetInsertPoint(do_run);
+          vector<ScalarVal> rvals(program.code.size());
+          emit_eval_insts(fn, err_bb, hcols, hlit_v, cols_arr, full_order,
+                          prev_end, false, r, nullptr, rvals);
+          const auto rv = rvals.back();
+          Val* new_out = out_n;
+          Val* new_nw = nw;
+          if (is_filter) {
+            Val* pass = u.And(u.Not(rv.is_null), u.Ne(rv.bits, u.I64(0)));
+            auto* f_bb = u.BB(fn, "es.rf");
+            auto* fj_bb = u.BB(fn, "es.rfj");
+            auto* fp_pre = u.b.GetInsertBlock();
+            u.b.CreateCondBr(pass, f_bb, fj_bb);
+            u.b.SetInsertPoint(f_bb);
+            auto fres = EmitLoopRegion<1U>(
+                fn, prev_end, rend, {out_n}, "es.rfill",
+                [&](Val* row, const auto& fst) -> vector<Val*> {
+                  u.StoreAt(u.i32, u.b.CreateTrunc(row, u.i32), out_rows,
+                            fst[0], alignof(uint32_t), true);
+                  return {u.b.CreateAdd(fst[0], u.I64(1), "", true)};
+                },
+                /*nuw_step=*/true);
+            auto* f_end = u.b.GetInsertBlock();
+            u.b.CreateBr(fj_bb);
+            u.b.SetInsertPoint(fj_bb);
+            new_out = u.Phi2(u.i64, out_n, fp_pre, fres[0], f_end);
+          } else {
+            Val* sv = u.Sel(rv.is_null, u.I64(0), rv.bits);
+            EmitLoopRegion<1U>(
+                fn, prev_end, rend, {}, "es.rpf",
+                [&](Val* row, const auto&) -> vector<Val*> {
+                  u.StoreAt(u.i64, sv, out_vals, row, alignof(uint64_t), true);
+                  return {};
+                },
+                /*nuw_step=*/true);
+            auto* whdr = u.BB(fn, "es.rwh");
+            auto* wbody = u.BB(fn, "es.rwb");
+            auto* wfl = u.BB(fn, "es.rwf");
+            auto* wlat = u.BB(fn, "es.rwl");
+            auto* wdone = u.BB(fn, "es.rwd");
+            auto* wpre = u.b.GetInsertBlock();
+            u.b.CreateBr(whdr);
+            u.b.SetInsertPoint(whdr);
+            auto* pos_p = u.b.CreatePHI(u.i64, 2, "es.rp");
+            auto* nw_p = u.b.CreatePHI(u.i64, 2, "es.rnw");
+            pos_p->addIncoming(prev_end, wpre);
+            nw_p->addIncoming(nw, wpre);
+            u.b.CreateCondBr(u.Ult(pos_p, rend), wbody, wdone);
+            u.b.SetInsertPoint(wbody);
+            Val* next_bound =
+                u.Add(u.And(pos_p, u.I64(~uint64_t{63})), u.I64(64));
+            Val* w_end = u.Sel(u.Ult(next_bound, rend), next_bound, rend);
+            Val* nbits = u.Sub(w_end, pos_p);
+            Val* raw_m = u.Sel(u.Eq(nbits, u.I64(64)), u.I64(~uint64_t{0}),
+                               u.Shl(u.Sub(u.Shl(u.I64(1), nbits), u.I64(1)),
+                                     u.And(pos_p, u.I64(63))));
+            Val* nw1 = u.Sel(rv.is_null, u.Or(nw_p, raw_m), nw_p);
+            u.b.CreateCondBr(u.Eq(u.And(w_end, u.I64(63)), u.I64(0)), wfl,
+                             wlat);
+            u.b.SetInsertPoint(wfl);
+            u.StoreAt(u.i64, nw1, out_nulls, u.LShr(pos_p, u.I64(6)),
+                      alignof(uint64_t), true);
+            u.b.CreateBr(wlat);
+            u.b.SetInsertPoint(wlat);
+            Val* nw2 = u.Phi2(u.i64, nw1, wbody, u.I64(0), wfl);
+            pos_p->addIncoming(w_end, wlat);
+            nw_p->addIncoming(nw2, wlat);
+            u.b.CreateBr(whdr);
+            u.b.SetInsertPoint(wdone);
+            new_nw = nw_p;
+            new_out = u.Add(out_n, u.Sub(rend, prev_end));
+          }
+          auto* run_end_bb = u.b.GetInsertBlock();
+          u.b.CreateBr(skip_run);
+
+          u.b.SetInsertPoint(skip_run);
+          Val* next_out = u.Phi2(u.i64, out_n, pre, new_out, run_end_bb);
+          Val* next_nw = u.Phi2(u.i64, nw, pre, new_nw, run_end_bb);
+          return {rend, next_out, next_nw};
+        },
+        /*nuw_step=*/true);
+    if (!is_filter) {
+      auto* rtfl = u.BB(fn, "es.rtfl");
+      auto* rtd = u.BB(fn, "es.rtd");
+      u.b.CreateCondBr(u.Ne(u.And(count, u.I64(63)), u.I64(0)), rtfl, rtd);
+      u.b.SetInsertPoint(rtfl);
+      u.StoreAt(u.i64, res[2], out_nulls, u.LShr(count, u.I64(6)),
+                alignof(uint64_t), true);
+      u.b.CreateBr(rtd);
+      u.b.SetInsertPoint(rtd);
+    }
+    u.b.CreateRet(res[1]);
+  } else {
+    // Path C1: SIMD <W64 x i64> fast path for Flat/Const/FastLanes-ForBp/
+    // byte-aligned-ForBp when non-null & pure SIMD-safe INT64 ops, with
+    // EmitLoopRegion<1> scalar tail.
+    const auto feats_opt = jit_detail::TryGetHostTargetFeaturesLE();
+    const unsigned w64 =
+        feats_opt ? jit_detail::SimdLaneWidth64(*feats_opt) : 1U;
+    const bool simd_cols_ok =
+        w64 >= 2U && std::ranges::all_of(read_specs, [](const auto& s) {
+          if (s.is_f64 || s.has_nulls) return false;
+          if (s.kind == EK::kFlat || s.kind == EK::kConst) return true;
+          if (s.kind == EK::kForBp) {
+            return s.fastlanes || s.width_spec == 0U || s.width_spec == 8U ||
+                   s.width_spec == 16U || s.width_spec == 32U ||
+                   s.width_spec == 64U;
+          }
+          return false;
+        });
+    const bool simd_ops_ok =
+        simd_cols_ok && std::ranges::all_of(program.code, [&](const auto& ins) {
+          if (ins.type == ValueType::kDouble) return false;
+          using K = LambScalar::Kind;
+          switch (ins.kind) {
+            case K::kMask:
+              return ins.GetMaskOp() != LambScalar::MaskOp::kOnError;
+            case K::kImm:
+            case K::kNull:
+            case K::kFrameSlot:
+            case K::kInput:
+            case K::kInRange:
+            case K::kSelect:
+            case K::kCoalesce:
+              return true;
+            case K::kUnary:
+              return ins.unary != UnaryOperation::kMinus;
+            case K::kBinary:
+              return ins.op == BO::kAdd || ins.op == BO::kSubtract ||
+                     ins.op == BO::kMultiply || ins.op == BO::kEquals ||
+                     ins.op == BO::kNotEquals || ins.op == BO::kLessThan ||
+                     ins.op == BO::kLessThanEquals ||
+                     ins.op == BO::kGreaterThan ||
+                     ins.op == BO::kGreaterThanEquals || ins.op == BO::kAnd ||
+                     ins.op == BO::kOr;
+            default:
+              return false;
+          }
+        });
+    Val* tail_start = u.I64(0);
+    Val* tail_out = u.I64(0);
+    Val* tail_nw = u.I64(0);
+    if (simd_ops_ok) {
+      auto* v64_ty = llvm::FixedVectorType::get(u.i64, w64);
+      auto* v32_ty = llvm::FixedVectorType::get(u.i32, w64);
+      auto* v1_ty = llvm::FixedVectorType::get(u.i1, w64);
+      auto* mask_ty = w64 == 8U
+                          ? u.i8
+                          : (w64 == 4U ? llvm::Type::getIntNTy(*u.ctx, 4)
+                                       : llvm::Type::getIntNTy(*u.ctx, 2));
+      auto splat64 = [&](Val* v) {
+        return u.b.CreateVectorSplat(llvm::ElementCount::getFixed(w64), v);
+      };
+      auto splat32 = [&](Val* v) {
+        return u.b.CreateVectorSplat(llvm::ElementCount::getFixed(w64), v);
+      };
+      auto splat1 = [&](Val* v) {
+        return u.b.CreateVectorSplat(llvm::ElementCount::getFixed(w64), v);
+      };
+      Val* vzero64 = llvm::Constant::getNullValue(v64_ty);
+      Val* vone64 = splat64(u.I64(1));
+      Val* vfalse1 = llvm::Constant::getNullValue(v1_ty);
+
+      Val* can_vec = BTrue(u);
+      for (size_t c = 0; c < read_specs.size(); ++c) {
+        if (read_specs[c].kind == EK::kForBp && read_specs[c].fastlanes &&
+            read_specs[c].width_spec > 0U && read_specs[c].width_spec != 32U &&
+            read_specs[c].width_spec != 64U) {
+          can_vec =
+              u.And(can_vec,
+                    u.Eq(u.And(hcols[c].first_row, u.I64(w64 - 1U)), u.I64(0)));
+        }
+      }
+      vector<Val*> vcol_base(read_specs.size(), nullptr);
+      vector<Val*> vcol_stride(read_specs.size(), nullptr);
+      for (size_t c = 0; c < read_specs.size(); ++c) {
+        if (read_specs[c].kind == EK::kConst) {
+          vcol_base[c] =
+              splat64(read_specs[c].const_is_null ? u.I64(0) : hcols[c].param0);
+        } else if (read_specs[c].kind == EK::kForBp) {
+          vcol_base[c] = splat64(hcols[c].param0);
+          vcol_stride[c] = splat64(hcols[c].param1);
+        }
+      }
+      Val* vec_end =
+          u.Sel(can_vec, u.And(count, u.I64(~uint64_t{w64 - 1U})), u.I64(0));
+      auto vres = DispatchLoopRegion(
+          w64, fn, u.I64(0), vec_end, {u.I64(0), u.I64(0)}, "es.v",
+          [&](Val* lane, const auto& st) -> vector<Val*> {
+            Val* o = st[0];
+            Val* nw = st[1];
+            struct VVal {
+              Val* v;
+              Val* n;
+            };
+            vector<VVal> vv(program.code.size(), {vzero64, vfalse1});
+            vector<Val*> vmask(program.code.size(), splat1(BTrue(u)));
+            for (size_t i = 0; i < program.code.size(); ++i) {
+              const auto& ins = program.code[i];
+              const uint32_t mid = program.MaskOf(i);
+              Val* vact = (mid == LambScalar::kRootMask)
+                              ? static_cast<Val*>(splat1(BTrue(u)))
+                              : vmask[mid - 1U];
+              using K = LambScalar::Kind;
+              switch (ins.kind) {
+                case K::kMask: {
+                  const auto& a = vv[ins.lhs];
+                  using MO = LambScalar::MaskOp;
+                  Val* cond = splat1(BTrue(u));
+                  switch (ins.GetMaskOp()) {
+                    case MO::kIsTrue:
+                      cond = u.b.CreateAnd(u.b.CreateNot(a.n),
+                                           u.b.CreateICmpNE(a.v, vzero64));
+                      break;
+                    case MO::kIsNotTrue:
+                      cond = u.b.CreateOr(a.n, u.b.CreateICmpEQ(a.v, vzero64));
+                      break;
+                    case MO::kIsNull:
+                      cond = a.n;
+                      break;
+                    case MO::kAndRight:
+                      cond = u.b.CreateOr(a.n, u.b.CreateICmpNE(a.v, vzero64));
+                      break;
+                    case MO::kOrRight:
+                      cond = u.b.CreateOr(a.n, u.b.CreateICmpEQ(a.v, vzero64));
+                      break;
+                    case MO::kOnOk:
+                    case MO::kOnError:
+                      cond = splat1(BTrue(u));
+                      break;
+                  }
+                  vmask[i] = u.b.CreateAnd(vact, cond);
+                  break;
+                }
+                case K::kImm:
+                  vv[i] = {splat64(u.I64(static_cast<uint64_t>(
+                               program.imm_words[ins.lhs]))),
+                           vfalse1};
+                  break;
+                case K::kNull:
+                  vv[i] = {vzero64, splat1(BTrue(u))};
+                  break;
+                case K::kFrameSlot:
+                  vv[i] = {splat64(hlit_v[ins.lhs]), vfalse1};
+                  break;
+                case K::kInput: {
+                  const size_t c = ins.lhs;
+                  const auto& spc = read_specs[c];
+                  const auto& hc = hcols[c];
+                  if (spc.kind == EK::kConst) {
+                    vv[i] = {vcol_base[c],
+                             splat1(spc.const_is_null ? BTrue(u) : BFalse(u))};
+                  } else if (spc.kind == EK::kFlat) {
+                    Val* ld = u.b.CreateAlignedLoad(
+                        v64_ty, u.b.CreateInBoundsGEP(u.i64, hc.data, lane),
+                        llvm::Align(alignof(int64_t)));
+                    vv[i] = {ld, vfalse1};
+                  } else {
+                    const uint8_t bw = spc.width_spec;
+                    Val* delta = vzero64;
+                    if (bw > 0U) {
+                      Val* row = u.Add(hc.first_row, lane);
+                      if (spc.fastlanes && bw != 32U && bw != 64U) {
+                        if (bw <= 31U) {
+                          Val* step = u.LShr(row, u.I64(5));
+                          Val* loff = u.Shl(u.And(row, u.I64(31)), u.I64(2));
+                          Val* bp = u.Mul(step, u.I64(bw));
+                          Val* widx = u.LShr(bp, u.I64(5));
+                          Val* boff = u.And(bp, u.I64(31));
+                          Val* byte_off = u.Or(u.Shl(widx, u.I64(7)), loff);
+                          Val* w0 = u.b.CreateAlignedLoad(
+                              v32_ty,
+                              u.b.CreateInBoundsGEP(u.i8, hc.data, byte_off),
+                              llvm::Align(1));
+                          Val* voff = splat32(u.b.CreateTrunc(boff, u.i32));
+                          Val* q = nullptr;
+                          if ((32U % bw) == 0U) {
+                            q = u.b.CreateLShr(w0, voff);
+                          } else {
+                            Val* cross = u.Ult(u.I64(32U - bw), boff);
+                            Val* off1 = u.Sel(
+                                cross, u.Add(byte_off, u.I64(128)), byte_off);
+                            Val* w1 = u.b.CreateAlignedLoad(
+                                v32_ty,
+                                u.b.CreateInBoundsGEP(u.i8, hc.data, off1),
+                                llvm::Align(1));
+                            q = u.b.CreateCall(
+                                u.Intrinsic(Intr::fshr, {v32_ty}),
+                                {w1, w0, voff});
+                          }
+                          delta = u.b.CreateZExt(
+                              u.b.CreateAnd(
+                                  q, splat32(u.I32((uint32_t{1} << bw) - 1U))),
+                              v64_ty);
+                        } else {
+                          Val* step = u.LShr(row, u.I64(4));
+                          Val* loff = u.Shl(u.And(row, u.I64(15)), u.I64(3));
+                          Val* bp = u.Mul(step, u.I64(bw));
+                          Val* widx = u.LShr(bp, u.I64(6));
+                          Val* boff = u.And(bp, u.I64(63));
+                          Val* byte_off = u.Or(u.Shl(widx, u.I64(7)), loff);
+                          Val* w0 = u.b.CreateAlignedLoad(
+                              v64_ty,
+                              u.b.CreateInBoundsGEP(u.i8, hc.data, byte_off),
+                              llvm::Align(1));
+                          Val* cross = u.Ult(u.I64(64U - bw), boff);
+                          Val* off1 = u.Sel(cross, u.Add(byte_off, u.I64(128)),
+                                            byte_off);
+                          Val* w1 = u.b.CreateAlignedLoad(
+                              v64_ty,
+                              u.b.CreateInBoundsGEP(u.i8, hc.data, off1),
+                              llvm::Align(1));
+                          Val* q =
+                              u.b.CreateCall(u.Intrinsic(Intr::fshr, {v64_ty}),
+                                             {w1, w0, splat64(boff)});
+                          delta = u.b.CreateAnd(
+                              q, splat64(u.I64((uint64_t{1} << bw) - 1ULL)));
+                        }
+                      } else {
+                        Ty* et = bw == 8U ? u.i8
+                                          : (bw == 16U
+                                                 ? u.i16
+                                                 : (bw == 32U ? u.i32 : u.i64));
+                        Ty* vt = llvm::FixedVectorType::get(et, w64);
+                        Val* raw = u.b.CreateAlignedLoad(
+                            vt, u.b.CreateInBoundsGEP(et, hc.data, row),
+                            llvm::Align(1));
+                        if (bw > 8U && spc.msb_first) {
+                          raw = u.b.CreateCall(u.Intrinsic(Intr::bswap, {vt}),
+                                               {raw});
+                        }
+                        delta = bw == 64U ? raw : u.b.CreateZExt(raw, v64_ty);
+                      }
+                    }
+                    vv[i] = {
+                        u.b.CreateAdd(vcol_base[c],
+                                      u.b.CreateMul(delta, vcol_stride[c])),
+                        vfalse1};
+                  }
+                  break;
+                }
+                case K::kUnary: {
+                  const auto& a = vv[ins.lhs];
+                  switch (ins.unary) {
+                    case UnaryOperation::kIsNull:
+                      vv[i] = {u.b.CreateZExt(a.n, v64_ty), vfalse1};
+                      break;
+                    case UnaryOperation::kIsNotNull:
+                      vv[i] = {u.b.CreateZExt(u.b.CreateNot(a.n), v64_ty),
+                               vfalse1};
+                      break;
+                    case UnaryOperation::kIsTrue:
+                      vv[i] = {u.b.CreateZExt(u.b.CreateAnd(u.b.CreateNot(a.n),
+                                                            u.b.CreateICmpNE(
+                                                                a.v, vzero64)),
+                                              v64_ty),
+                               vfalse1};
+                      break;
+                    case UnaryOperation::kIsNotTrue:
+                      vv[i] = {
+                          u.b.CreateZExt(
+                              u.b.CreateOr(a.n, u.b.CreateICmpEQ(a.v, vzero64)),
+                              v64_ty),
+                          vfalse1};
+                      break;
+                    case UnaryOperation::kIsFalse:
+                      vv[i] = {u.b.CreateZExt(u.b.CreateAnd(u.b.CreateNot(a.n),
+                                                            u.b.CreateICmpEQ(
+                                                                a.v, vzero64)),
+                                              v64_ty),
+                               vfalse1};
+                      break;
+                    case UnaryOperation::kIsNotFalse:
+                      vv[i] = {
+                          u.b.CreateZExt(
+                              u.b.CreateOr(a.n, u.b.CreateICmpNE(a.v, vzero64)),
+                              v64_ty),
+                          vfalse1};
+                      break;
+                    case UnaryOperation::kNot: {
+                      Val* r = u.b.CreateZExt(u.b.CreateICmpEQ(a.v, vzero64),
+                                              v64_ty);
+                      vv[i] = {u.b.CreateSelect(a.n, vzero64, r), a.n};
+                      break;
+                    }
+                    case UnaryOperation::kBitwiseNot:
+                      vv[i] = {
+                          u.b.CreateSelect(
+                              a.n, vzero64,
+                              u.b.CreateXor(a.v, splat64(u.I64(~uint64_t{0})))),
+                          a.n};
+                      break;
+                    case UnaryOperation::kMinus:
+                      break;
+                  }
+                  break;
+                }
+                case K::kInRange: {
+                  const auto& x = vv[ins.lhs];
+                  const auto& lo = vv[program.InRangeLo(i)];
+                  const auto& hi = vv[program.InRangeHi(i)];
+                  const uint8_t flags = ins.InRangeFlags();
+                  const bool lo_inc =
+                      (flags & LambScalar::kInRangeLoInclusive) != 0U;
+                  const bool hi_inc =
+                      (flags & LambScalar::kInRangeHiInclusive) != 0U;
+                  Val* an = u.b.CreateOr(x.n, u.b.CreateOr(lo.n, hi.n));
+                  Val* lok = lo_inc ? u.b.CreateICmpSGE(x.v, lo.v)
+                                    : u.b.CreateICmpSGT(x.v, lo.v);
+                  Val* hok = hi_inc ? u.b.CreateICmpSLE(x.v, hi.v)
+                                    : u.b.CreateICmpSLT(x.v, hi.v);
+                  Val* ok = u.b.CreateAnd(lok, hok);
+                  vv[i] = {
+                      u.b.CreateSelect(an, vzero64, u.b.CreateZExt(ok, v64_ty)),
+                      an};
+                  break;
+                }
+                case K::kSelect: {
+                  const auto& c = vv[ins.lhs];
+                  const auto& t = vv[program.SelectThen(i)];
+                  const auto& e = vv[program.SelectElse(i)];
+                  Val* ct = u.b.CreateAnd(u.b.CreateNot(c.n),
+                                          u.b.CreateICmpNE(c.v, vzero64));
+                  vv[i] = {u.b.CreateSelect(ct, t.v, e.v),
+                           u.b.CreateSelect(ct, t.n, e.n)};
+                  break;
+                }
+                case K::kCoalesce: {
+                  const auto& a = vv[ins.lhs];
+                  const auto& b = vv[ins.rhs];
+                  vv[i] = {u.b.CreateSelect(a.n, b.v, a.v),
+                           u.b.CreateSelect(a.n, b.n, vfalse1)};
+                  break;
+                }
+                case K::kBinary: {
+                  const auto& a = vv[ins.lhs];
+                  const auto& b = vv[ins.rhs];
+                  if (ins.op == BO::kAnd) {
+                    Val* lt = u.b.CreateAnd(u.b.CreateNot(a.n),
+                                            u.b.CreateICmpNE(a.v, vzero64));
+                    Val* lf = u.b.CreateAnd(u.b.CreateNot(a.n),
+                                            u.b.CreateICmpEQ(a.v, vzero64));
+                    Val* rt = u.b.CreateAnd(u.b.CreateNot(b.n),
+                                            u.b.CreateICmpNE(b.v, vzero64));
+                    Val* rf = u.b.CreateAnd(u.b.CreateNot(b.n),
+                                            u.b.CreateICmpEQ(b.v, vzero64));
+                    Val* res_t = u.b.CreateAnd(lt, rt);
+                    Val* res_f = u.b.CreateOr(lf, rf);
+                    vv[i] = {u.b.CreateSelect(res_t, vone64, vzero64),
+                             u.b.CreateNot(u.b.CreateOr(res_t, res_f))};
+                    break;
+                  }
+                  if (ins.op == BO::kOr) {
+                    Val* lt = u.b.CreateAnd(u.b.CreateNot(a.n),
+                                            u.b.CreateICmpNE(a.v, vzero64));
+                    Val* lf = u.b.CreateAnd(u.b.CreateNot(a.n),
+                                            u.b.CreateICmpEQ(a.v, vzero64));
+                    Val* rt = u.b.CreateAnd(u.b.CreateNot(b.n),
+                                            u.b.CreateICmpNE(b.v, vzero64));
+                    Val* rf = u.b.CreateAnd(u.b.CreateNot(b.n),
+                                            u.b.CreateICmpEQ(b.v, vzero64));
+                    Val* res_t = u.b.CreateOr(lt, rt);
+                    Val* res_f = u.b.CreateAnd(lf, rf);
+                    vv[i] = {u.b.CreateSelect(res_t, vone64, vzero64),
+                             u.b.CreateNot(u.b.CreateOr(res_t, res_f))};
+                    break;
+                  }
+                  Val* an = u.b.CreateOr(a.n, b.n);
+                  if (ins.op == BO::kAdd || ins.op == BO::kSubtract ||
+                      ins.op == BO::kMultiply) {
+                    const Intr::ID iid = ins.op == BO::kAdd
+                                             ? Intr::sadd_with_overflow
+                                             : (ins.op == BO::kSubtract
+                                                    ? Intr::ssub_with_overflow
+                                                    : Intr::smul_with_overflow);
+                    Val* res =
+                        u.b.CreateCall(u.Intrinsic(iid, {v64_ty}), {a.v, b.v});
+                    Val* rv = u.b.CreateExtractValue(res, 0);
+                    Val* ovf = u.b.CreateAnd(
+                        vact, u.b.CreateAnd(u.b.CreateNot(an),
+                                            u.b.CreateExtractValue(res, 1)));
+                    auto* ok_bb = u.BB(fn, "es.vok");
+                    u.b.CreateCondBr(u.b.CreateOrReduce(ovf), err_bb, ok_bb,
+                                     u.UnlikelyWeights());
+                    u.b.SetInsertPoint(ok_bb);
+                    vv[i] = {u.b.CreateSelect(an, vzero64, rv), an};
+                  } else {
+                    Val* cmp = nullptr;
+                    switch (ins.op) {
+                      case BO::kEquals:
+                        cmp = u.b.CreateICmpEQ(a.v, b.v);
+                        break;
+                      case BO::kNotEquals:
+                        cmp = u.b.CreateICmpNE(a.v, b.v);
+                        break;
+                      case BO::kLessThan:
+                        cmp = u.b.CreateICmpSLT(a.v, b.v);
+                        break;
+                      case BO::kLessThanEquals:
+                        cmp = u.b.CreateICmpSLE(a.v, b.v);
+                        break;
+                      case BO::kGreaterThan:
+                        cmp = u.b.CreateICmpSGT(a.v, b.v);
+                        break;
+                      case BO::kGreaterThanEquals:
+                        cmp = u.b.CreateICmpSGE(a.v, b.v);
+                        break;
+                      default:
+                        cmp = vfalse1;
+                        break;
+                    }
+                    vv[i] = {u.b.CreateSelect(an, vzero64,
+                                              u.b.CreateZExt(cmp, v64_ty)),
+                             an};
+                  }
+                  break;
+                }
+                default:
+                  break;
+              }
+            }
+            const auto& rv = vv.back();
+            if (is_filter) {
+              Val* pass = u.b.CreateAnd(u.b.CreateNot(rv.n),
+                                        u.b.CreateICmpNE(rv.v, vzero64));
+              Val* pm = u.b.CreateZExt(u.b.CreateBitCast(pass, mask_ty), u.i64);
+              auto* eh = u.BB(fn, "es.veh");
+              auto* eb = u.BB(fn, "es.veb");
+              auto* ed = u.BB(fn, "es.ved");
+              auto* pre = u.b.GetInsertBlock();
+              u.b.CreateBr(eh);
+              u.b.SetInsertPoint(eh);
+              auto* mp = u.b.CreatePHI(u.i64, 2, "es.vmp");
+              auto* op = u.b.CreatePHI(u.i64, 2, "es.vop");
+              mp->addIncoming(pm, pre);
+              op->addIncoming(o, pre);
+              u.b.CreateCondBr(u.Ne(mp, u.I64(0)), eb, ed);
+              u.b.SetInsertPoint(eb);
+              Val* bit = u.b.CreateCall(u.Intrinsic(Intr::cttz, {u.i64}),
+                                        {mp, BTrue(u)});
+              u.StoreAt(u.i32, u.b.CreateTrunc(u.Add(lane, bit), u.i32),
+                        out_rows, op, alignof(uint32_t), true);
+              mp->addIncoming(u.And(mp, u.Sub(mp, u.I64(1))), eb);
+              op->addIncoming(u.b.CreateAdd(op, u.I64(1), "", true), eb);
+              u.b.CreateBr(eh);
+              u.b.SetInsertPoint(ed);
+              return {op, nw};
+            }
+            Val* sv = u.b.CreateSelect(rv.n, vzero64, rv.v);
+            u.b.CreateAlignedStore(sv,
+                                   u.b.CreateInBoundsGEP(u.i64, out_vals, lane),
+                                   llvm::Align(alignof(uint64_t)));
+            Val* nm = u.b.CreateZExt(u.b.CreateBitCast(rv.n, mask_ty), u.i64);
+            Val* nw1 = u.Or(nw, u.Shl(nm, u.And(lane, u.I64(63))));
+            auto* sn = u.BB(fn, "es.vsn");
+            auto* sd = u.BB(fn, "es.vsd");
+            auto* pre_sn = u.b.GetInsertBlock();
+            u.b.CreateCondBr(u.Eq(u.And(lane, u.I64(63)), u.I64(64U - w64)), sn,
+                             sd);
+            u.b.SetInsertPoint(sn);
+            u.StoreAt(u.i64, nw1, out_nulls, u.LShr(lane, u.I64(6)),
+                      alignof(uint64_t), true);
+            u.b.CreateBr(sd);
+            u.b.SetInsertPoint(sd);
+            Val* next_nw = u.Phi2(u.i64, nw1, pre_sn, u.I64(0), sn, "es.vnw");
+            return {u.b.CreateAdd(o, u.I64(w64), "", true), next_nw};
+          },
+          /*nuw_step=*/true);
+      tail_start = vec_end;
+      tail_out = vres[0];
+      tail_nw = vres[1];
+    }
+    Val* final_o = emit_scalar_loop_in(
+        fn, err_bb, hcols, hlit_v, cols_arr, sel, count, out_rows, out_vals,
+        out_nulls, tail_start, tail_out, tail_nw, false, "es.sc");
+    u.b.CreateRet(final_o);
+  }
+  return true;
+}
+
+namespace {
+CompiledModPtr EmitEncodedCodecModule(jit_detail::JitCompileTier tier) {
+  InitializeLlvm();
+  IrUnit u("tinylamb_encoded_codec_stage");
+  CodegenBuilder cb(u);
+  if (!cb.EmitEncodedCodecStages(tier)) return nullptr;
+  return u.Compile("tinylamb_encoded_codec_stage", tier);
+}
+}  // namespace
+
+std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire() noexcept {
+  if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting()) {
+    return std::nullopt;
+  }
+  try {
+    const auto tier =
+        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
+    const auto key =
+        static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
+                             (jit_detail::IsJitOptDisabled() ? 1U : 0U));
+    const auto bit = static_cast<uint8_t>(1U << key);
+    CompiledModPtr handle = EncodedCodecJitCache().Lookup(key);
+    if (!handle) {
+      if ((g_enc_codec_failed.load(std::memory_order_acquire) & bit) != 0U) {
+        return std::nullopt;
+      }
+      const auto& mem_budget = ProcessMemoryBudget::Global();
+      const size_t col_limit = mem_budget.ColumnarPoolLimit();
+      if ((col_limit != 0 &&
+           col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
+          (mem_budget.Limit() != 0 &&
+           mem_budget.Limit() <
+               jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
+        return std::nullopt;
+      }
+      auto compile = [key, bit, tier]() -> CompiledModPtr {
+        auto h = EncodedCodecJitCache().GetOrCompile(
+            key, [tier] { return EmitEncodedCodecModule(tier); },
+            [](const CompiledModPtr& m) noexcept {
+              return m ? m->ChargedBytes() : size_t{0};
+            });
+        if (!h || h->Lookup<DescRetFn>(kEncDictU8Sym) == nullptr ||
+            h->Lookup<DescRetFn>(kEncDictU16U32Sym) == nullptr ||
+            h->Lookup<DescRetFn>(kEncDictProbeSym) == nullptr ||
+            h->Lookup<DescVoidFn>(kEncFlUnpackSym) == nullptr ||
+            h->Lookup<DescVoidFn>(kEncRowRefSym) == nullptr) {
+          g_enc_codec_failed.fetch_or(bit, std::memory_order_acq_rel);
+          return nullptr;
+        }
+        return h;
+      };
+      if (jit_detail::CanRunAsyncJit()) {
+        if ((g_enc_codec_inflight.fetch_or(bit, std::memory_order_acq_rel) &
+             bit) == 0U) {
+          const bool ok = TrySubmitBackgroundTask([compile, bit]() noexcept {
+            try {
+              if (!jit_detail::IsJitProcessExiting()) (void)compile();
+            } catch (...) {
+            }
+            g_enc_codec_inflight.fetch_and(static_cast<uint8_t>(~bit),
+                                           std::memory_order_acq_rel);
+          });
+          if (!ok) {
+            g_enc_codec_inflight.fetch_and(static_cast<uint8_t>(~bit),
+                                           std::memory_order_acq_rel);
+          } else if (auto* submits = ThreadStatementAsyncTierSubmits();
+                     submits != nullptr) {
+            submits->fetch_add(1, std::memory_order_relaxed);
+          }
+        }
+        return std::nullopt;
+      }
+      handle = compile();
+      if (!handle) return std::nullopt;
+    }
+    auto du8 = handle->Lookup<DescRetFn>(kEncDictU8Sym);
+    auto duw = handle->Lookup<DescRetFn>(kEncDictU16U32Sym);
+    auto dpr = handle->Lookup<DescRetFn>(kEncDictProbeSym);
+    auto flu = handle->Lookup<DescVoidFn>(kEncFlUnpackSym);
+    auto rrg = handle->Lookup<DescVoidFn>(kEncRowRefSym);
+    if (!du8 || !duw || !dpr || !flu || !rrg) return std::nullopt;
+    return JitEncodedCodecStage(std::move(handle), du8, duw, dpr, flu, rrg);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+std::optional<JitEncodedStage> JitEncodedStage::Lookup(
+    const LambScalar& program,
+    std::span<const StageProgram::EncodedReadSpec> read_specs,
+    bool is_filter) noexcept {
+  if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting() ||
+      !ValidateEncodedProgram(program, read_specs)) {
+    return std::nullopt;
+  }
+  try {
+    const auto tier =
+        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
+    EncStageCacheKey key{
+        program,
+        vector<StageProgram::EncodedReadSpec>(read_specs.begin(),
+                                              read_specs.end()),
+        is_filter,
+        static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
+                             (jit_detail::IsJitOptDisabled() ? 1U : 0U))};
+    auto handle = EncodedStageJitCache().Lookup(key);
+    if (!handle) return std::nullopt;
+    auto fn = handle->Lookup<DescRetFn>(kEncStageSym);
+    if (!fn) return std::nullopt;
+    return JitEncodedStage(std::move(handle), fn, read_specs.size(),
+                           program.num_frame_slots, is_filter);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+
+std::optional<JitEncodedStage> JitEncodedStage::Compile(
+    const LambScalar& program,
+    std::span<const StageProgram::EncodedReadSpec> read_specs,
+    bool is_filter) noexcept {
+  if (!JitInt64Kernels::Available() || jit_detail::IsJitProcessExiting() ||
+      !ValidateEncodedProgram(program, read_specs)) {
+    return std::nullopt;
+  }
+  try {
+    const auto tier =
+        jit_detail::ResolveJitCompileTier(jit_detail::JitCompileTier::kTierB);
+    EncStageCacheKey key{
+        program,
+        vector<StageProgram::EncodedReadSpec>(read_specs.begin(),
+                                              read_specs.end()),
+        is_filter,
+        static_cast<uint8_t>((static_cast<unsigned>(tier) << 1U) |
+                             (jit_detail::IsJitOptDisabled() ? 1U : 0U))};
+    auto handle = EncodedStageJitCache().Lookup(key);
+    if (!handle) {
+      const auto& mem_budget = ProcessMemoryBudget::Global();
+      const size_t col_limit = mem_budget.ColumnarPoolLimit();
+      if ((col_limit != 0 &&
+           col_limit < jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes) ||
+          (mem_budget.Limit() != 0 &&
+           mem_budget.Limit() <
+               jit_detail::JitCacheRegistry::kMinGlobalBudgetBytes)) {
+        return std::nullopt;
+      }
+      handle = EncodedStageJitCache().GetOrCompile(
+          key,
+          [&]() -> CompiledModPtr {
+            InitializeLlvm();
+            IrUnit u("tinylamb_encoded_stage");
+            CodegenBuilder cb(u);
+            if (!cb.EmitEncodedStage(program, read_specs, is_filter,
+                                     kEncStageSym, tier)) {
+              return nullptr;
+            }
+            return u.Compile("tinylamb_encoded_stage", tier);
+          },
+          [](const CompiledModPtr& m) noexcept {
+            return m ? m->ChargedBytes() : size_t{0};
+          });
+      if (!handle) return std::nullopt;
+    }
+    auto fn = handle->Lookup<DescRetFn>(kEncStageSym);
+    if (!fn) return std::nullopt;
+    return JitEncodedStage(std::move(handle), fn, read_specs.size(),
+                           program.num_frame_slots, is_filter);
+  } catch (...) {
+    return std::nullopt;
+  }
+}
+#else
+std::optional<JitEncodedCodecStage> JitEncodedCodecStage::Acquire() noexcept {
+  return std::nullopt;
+}
+std::optional<JitEncodedStage> JitEncodedStage::Lookup(
+    const LambScalar&, std::span<const StageProgram::EncodedReadSpec>,
+    bool) noexcept {
+  return std::nullopt;
+}
+std::optional<JitEncodedStage> JitEncodedStage::Compile(
+    const LambScalar&, std::span<const StageProgram::EncodedReadSpec>,
+    bool) noexcept {
+  return std::nullopt;
+}
+#endif
+
+size_t JitEncodedCodecStage::FilterDictCodes(
+    uint8_t code_bytes, const void* codes, const uint64_t* null_bm,
+    const uint32_t* sel, const uint8_t* bitset, uint32_t dict_size,
+    size_t count, uint32_t* out_rows) const noexcept {
+  if (count == 0) return 0;
+#ifdef TINYLAMB_HAS_LLVM
+  if ((code_bytes == 1U && dict_u8_ != nullptr && dict_size <= 256U) ||
+      ((code_bytes == 2U || code_bytes == 4U) && dict_u16_u32_ != nullptr)) {
+    pin_->RecordExecution(count);
+    const EncDictFilterDesc desc{code_bytes,
+                                 codes,
+                                 null_bm,
+                                 sel,
+                                 bitset,
+                                 static_cast<uint64_t>(dict_size),
+                                 static_cast<uint64_t>(count),
+                                 out_rows};
+    auto fn = code_bytes == 1U ? dict_u8_ : dict_u16_u32_;
+    return static_cast<size_t>(CallJit(fn, &desc));
+  }
+#endif
+  return FilterDictCodesTierC0(code_bytes, codes, null_bm, sel, bitset,
+                               dict_size, count, out_rows);
+}
+
+size_t JitEncodedCodecStage::ProbeDictCodes(
+    uint8_t code_bytes, const void* codes, const uint64_t* null_bm,
+    const uint32_t* sel, const uint32_t* remap, uint32_t p_dict_size,
+    const uint32_t* heads, uint32_t heads_size, size_t begin, size_t count,
+    bool invert_anti, uint32_t* out_probe, uint32_t* out_head) const noexcept {
+  if (count == 0) return 0;
+#ifdef TINYLAMB_HAS_LLVM
+  if (dict_probe_ != nullptr &&
+      (code_bytes == 1U || code_bytes == 2U || code_bytes == 4U)) {
+    pin_->RecordExecution(count);
+    const EncDictProbeDesc desc{code_bytes,
+                                codes,
+                                null_bm,
+                                sel,
+                                remap,
+                                static_cast<uint64_t>(p_dict_size),
+                                heads,
+                                static_cast<uint64_t>(heads_size),
+                                static_cast<uint64_t>(begin),
+                                static_cast<uint64_t>(begin + count),
+                                invert_anti ? uint64_t{1} : uint64_t{0},
+                                out_probe,
+                                out_head};
+    return static_cast<size_t>(CallJit(dict_probe_, &desc));
+  }
+#endif
+  return ProbeDictCodesTierC0(code_bytes, codes, null_bm, sel, remap,
+                              p_dict_size, heads, heads_size, begin, count,
+                              invert_anti, out_probe, out_head);
+}
+
+void JitEncodedCodecStage::UnpackFastLanesForI64(
+    const uint8_t* packed, uint8_t bit_width, uint32_t first_row,
+    uint64_t base_u, uint64_t stride, size_t count,
+    int64_t* out_vals) const noexcept {
+  if (count == 0) return;
+#ifdef TINYLAMB_HAS_LLVM
+  if (fl_unpack_ != nullptr && bit_width <= 64U &&
+      first_row + count <= fastlanes::kTileSize) {
+    pin_->RecordExecution(count);
+    const EncFlUnpackDesc desc{packed,  bit_width, first_row,
+                               base_u,  stride,    static_cast<uint64_t>(count),
+                               out_vals};
+    CallJit(fl_unpack_, &desc);
+    return;
+  }
+#endif
+  for (size_t i = 0; i < count; ++i) {
+    const uint64_t delta =
+        bit_width == 0U
+            ? uint64_t{0}
+            : fastlanes::UnpackOneFromTile1024(
+                  packed, bit_width, first_row + static_cast<uint32_t>(i));
+    out_vals[i] = static_cast<int64_t>(base_u + delta * stride);
+  }
+}
+
+void JitEncodedCodecStage::GatherRowRefFixed8(
+    uint8_t ref_bytes, const void* refs, const uint64_t* ref_null_bm,
+    const uint32_t* active_rows, const uint64_t* target_data,
+    const uint64_t* target_null_bm, uint64_t target_rows, size_t count,
+    uint64_t* out_vals, uint64_t* out_nulls) const noexcept {
+  if (count == 0) return;
+  if (out_nulls != nullptr) {
+    std::fill_n(out_nulls, (count + 63U) / 64U, uint64_t{0});
+  }
+#ifdef TINYLAMB_HAS_LLVM
+  if (rowref_gather_ != nullptr && (ref_bytes == 4U || ref_bytes == 8U)) {
+    pin_->RecordExecution(count);
+    const EncRowRefGatherDesc desc{
+        ref_bytes,   refs,           ref_null_bm, active_rows,
+        target_data, target_null_bm, target_rows, static_cast<uint64_t>(count),
+        out_vals,    out_nulls};
+    CallJit(rowref_gather_, &desc);
+    return;
+  }
+#endif
+  GatherRowRefFixed8TierC0(ref_bytes, refs, ref_null_bm, active_rows,
+                           target_data, target_null_bm, target_rows, count,
+                           out_vals, out_nulls);
+}
+
+bool JitEncodedStage::Run(std::span<const EncodedColRuntime> cols,
+                          const int64_t* literals, const uint32_t* sel,
+                          size_t count, uint32_t* out_rows, uint64_t* out_vals,
+                          uint64_t* out_nulls,
+                          size_t* out_count) const noexcept {
+  if (out_count == nullptr || cols.size() != num_cols_) return false;
+  if (count == 0) {
+    *out_count = 0;
+    return true;
+  }
+  if (!is_filter_ && out_nulls != nullptr) {
+    std::fill_n(out_nulls, (count + 63U) / 64U, uint64_t{0});
+  }
+#ifdef TINYLAMB_HAS_LLVM
+  if (fn_ != nullptr) {
+    if (num_literals_ > 0U && literals == nullptr) return false;
+    pin_->RecordExecution(count);
+    const EncStageRunDesc desc{
+        cols.data(), literals, sel,      static_cast<uint64_t>(count),
+        out_rows,    out_vals, out_nulls};
+    const uint64_t rc = CallJit(fn_, &desc);
+    if (rc == UINT64_MAX) return false;
+    *out_count = static_cast<size_t>(rc);
+    return true;
+  }
+#endif
+  (void)literals;
+  (void)sel;
+  (void)out_rows;
+  (void)out_vals;
+  return false;
 }
 
 size_t JitDefaultThresholdRows() noexcept {

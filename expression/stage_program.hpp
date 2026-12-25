@@ -306,6 +306,36 @@ struct StageProgram {
   // `kScanCol(key) -> [kHash] -> kHtInsertBuild(layout) -> kErrorBarrier`.
   [[nodiscard]] static StageProgram BuildHtInsertBuild(HtLayout layout);
 
+  // C1/C3: the 6 canonical encoded read kinds matching `TileEncoding` 1:1.
+  enum class EncodedReadKind : uint8_t {
+    kFlat = 0,
+    kConst = 1,
+    kDict = 2,
+    kRle = 3,
+    kForBp = 4,
+    kRowRef = 5,
+  };
+  struct EncodedReadSpec {
+    EncodedReadKind kind{EncodedReadKind::kFlat};
+    uint8_t width_spec{8};  // Flat: bytes(8); Dict: code_bytes(1/2/4);
+                            // ForBp: bit_width(0..64); RowRef: ref_bytes(4/8).
+    bool is_f64{false};
+    bool is_slice{false};
+    bool is_unsigned{false};
+    bool fastlanes{false};
+    bool msb_first{false};
+    bool has_nulls{false};
+    bool const_is_null{false};
+    bool operator==(const EncodedReadSpec&) const = default;
+  };
+  // Builds an encoded-domain StageProgram with first-class `kScanCol` /
+  // `kConst` / `kDecode` (Dict/ForBp/Rle) / `kGather` (RowRef) read ops
+  // feeding `kFilter` / `kProject` + `kCompact` / `kOutStore`.
+  [[nodiscard]] static StageProgram BuildEncoded(
+      const LambScalar* filter, std::span<const LambScalar* const> projections,
+      std::span<const EncodedReadSpec> read_specs,
+      ErrorRegime regime = ErrorRegime::kStrict);
+
   // Structural validation independent of the backing LambScalar frames.
   [[nodiscard]] bool Valid() const noexcept;
 

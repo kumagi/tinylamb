@@ -2791,105 +2791,192 @@ StatusOr<bool> TryProbeDictCodeBatch(
   uint64_t df_null_rej = 0;
   uint64_t df_rej = 0;
 
-  while (r < n && psel->size() < cap) {
-    const uint32_t pr =
-        probe_sel != nullptr ? probe_sel[r] : static_cast<uint32_t>(r);
-    if (pr == kNullRowIndex || (col_has_nulls && pcol.IsNullPhysical(pr))) {
-      if (is_anti) {
-        if (kind == JoinKind::kAnti) {
+  // C3: Compiled dictionary-domain join probe via `JitEncodedCodecStage`
+  // (schedule-early dict-code probe with zero per-row string decoding).
+  const bool fast_dict_probe =
+      !encode && !is_probe_outer && cur_entry == kTupleNil &&
+      kind != JoinKind::kNullAwareAnti && (is_semi || is_anti);
+  if (fast_dict_probe) {
+    const size_t take = std::min(cap, n - start_r);
+    psel->resize(take);
+    const auto codec_jit = JitEncodedCodecStage::Acquire();
+    const size_t out_n =
+        codec_jit
+            ? codec_jit->ProbeDictCodes(
+                  static_cast<uint8_t>(code_width), pcol.data,
+                  col_has_nulls ? pcol.null_bm : nullptr, probe_sel, remap_ptr,
+                  p_dict_size, heads_ptr, static_cast<uint32_t>(heads_size),
+                  start_r, take, is_anti, psel->data(), nullptr)
+            : ProbeDictCodesTierC0(static_cast<uint8_t>(code_width), pcol.data,
+                                   col_has_nulls ? pcol.null_bm : nullptr,
+                                   probe_sel, remap_ptr, p_dict_size, heads_ptr,
+                                   static_cast<uint32_t>(heads_size), start_r,
+                                   take, is_anti, psel->data(), nullptr);
+    if (out_n == SIZE_MAX) return Status::kCorrupt;
+    if (codec_jit) stats.ht_probe_llvm_rows += take;
+    psel->resize(out_n);
+    r = start_r + take;
+    matched_count = out_n;
+    if (count_small && is_semi) df_rej = take - out_n;
+  } else if (!encode && !is_probe_outer && cur_entry == kTupleNil && !is_semi &&
+             !is_anti) {
+    // Compiled first-hit dict-code probe + 1:N chain continuation.
+    constexpr size_t kDictWin = 256;
+    std::array<uint32_t, kDictWin> fh_p;
+    std::array<uint32_t, kDictWin> fh_h;
+    const auto codec_jit = JitEncodedCodecStage::Acquire();
+    while (r < n && psel->size() < cap) {
+      const size_t win =
+          std::min<size_t>({cap - psel->size(), n - r, kDictWin});
+      const size_t fh_n =
+          codec_jit ? codec_jit->ProbeDictCodes(
+                          static_cast<uint8_t>(code_width), pcol.data,
+                          col_has_nulls ? pcol.null_bm : nullptr, probe_sel,
+                          remap_ptr, p_dict_size, heads_ptr,
+                          static_cast<uint32_t>(heads_size), r, win, false,
+                          fh_p.data(), fh_h.data())
+                    : ProbeDictCodesTierC0(
+                          static_cast<uint8_t>(code_width), pcol.data,
+                          col_has_nulls ? pcol.null_bm : nullptr, probe_sel,
+                          remap_ptr, p_dict_size, heads_ptr,
+                          static_cast<uint32_t>(heads_size), r, win, false,
+                          fh_p.data(), fh_h.data());
+      if (fh_n == SIZE_MAX) return Status::kCorrupt;
+      if (codec_jit) stats.ht_probe_llvm_rows += win;
+      size_t consumed = win;
+      size_t hits = fh_n;
+      for (size_t k = 0; k < fh_n; ++k) {
+        if (psel->size() >= cap) {
+          consumed = static_cast<size_t>(fh_p[k]) - r;
+          hits = k;
+          cur_entry = kTupleNil;
+          break;
+        }
+        uint32_t e = fh_h[k];
+        while (e != kTupleNil && psel->size() < cap) {
+          psel->push_back(fh_p[k]);
+          bsel->push_back(e);
+          if (build_matched != nullptr && !build_matched->empty()) {
+            std::atomic_ref<uint8_t> slot((*build_matched)[e]);
+            if (slot.load(std::memory_order_relaxed) == 0) {
+              slot.store(1, std::memory_order_relaxed);
+            }
+          }
+          ++matched_count;
+          e = next_ptr[e];
+        }
+        if (e != kTupleNil) {
+          consumed = static_cast<size_t>(fh_p[k]) - r;
+          hits = k + 1U;
+          cur_entry = e;
+          break;
+        }
+      }
+      r += consumed;
+      if (count_small && consumed >= hits) df_rej += consumed - hits;
+      if (cur_entry != kTupleNil) break;
+    }
+  } else {
+    while (r < n && psel->size() < cap) {
+      const uint32_t pr =
+          probe_sel != nullptr ? probe_sel[r] : static_cast<uint32_t>(r);
+      if (pr == kNullRowIndex || (col_has_nulls && pcol.IsNullPhysical(pr))) {
+        if (is_anti) {
+          if (kind == JoinKind::kAnti) {
+            psel->push_back(static_cast<uint32_t>(r));
+            ++matched_count;
+          }
+        } else if (is_probe_outer) {
+          psel->push_back(static_cast<uint32_t>(r));
+          bsel->push_back(kNullPadBuildIdx);
+        } else if (count_small) {
+          ++df_null_rej;
+        }
+        ++r;
+        cur_entry = kTupleNil;
+        continue;
+      }
+      const uint32_t pcode =
+          codes_u8 != nullptr
+              ? static_cast<uint32_t>(codes_u8[pr])
+              : (codes_u16 != nullptr ? static_cast<uint32_t>(codes_u16[pr])
+                                      : codes_u32[pr]);
+      if (pcode >= p_dict_size) {
+        return Status::kCorrupt;
+      }
+      const uint32_t bcode = direct_compare ? pcode : remap_ptr[pcode];
+      if (bcode == kPaxDictCodeMiss || bcode >= heads_size) {
+        if (is_anti) {
+          psel->push_back(static_cast<uint32_t>(r));
+          ++matched_count;
+        } else if (is_probe_outer) {
+          psel->push_back(static_cast<uint32_t>(r));
+          bsel->push_back(kNullPadBuildIdx);
+        } else if (count_small) {
+          ++df_rej;
+        }
+        ++r;
+        cur_entry = kTupleNil;
+        continue;
+      }
+      const bool resumed = (cur_entry != kTupleNil);
+      if (!resumed) {
+        cur_entry = heads_ptr[bcode];
+      }
+      if (is_semi || is_anti) {
+        const bool found = (cur_entry != kTupleNil);
+        if ((is_semi && found) || (is_anti && !found)) {
           psel->push_back(static_cast<uint32_t>(r));
           ++matched_count;
         }
-      } else if (is_probe_outer) {
-        psel->push_back(static_cast<uint32_t>(r));
-        bsel->push_back(kNullPadBuildIdx);
-      } else if (count_small) {
-        ++df_null_rej;
+        ++r;
+        cur_entry = kTupleNil;
+        continue;
       }
-      ++r;
-      cur_entry = kTupleNil;
-      continue;
-    }
-    const uint32_t pcode =
-        codes_u8 != nullptr
-            ? static_cast<uint32_t>(codes_u8[pr])
-            : (codes_u16 != nullptr ? static_cast<uint32_t>(codes_u16[pr])
-                                    : codes_u32[pr]);
-    if (pcode >= p_dict_size) {
-      return Status::kCorrupt;
-    }
-    const uint32_t bcode = direct_compare ? pcode : remap_ptr[pcode];
-    if (bcode == kPaxDictCodeMiss || bcode >= heads_size) {
-      if (is_anti) {
-        psel->push_back(static_cast<uint32_t>(r));
-        ++matched_count;
-      } else if (is_probe_outer) {
-        psel->push_back(static_cast<uint32_t>(r));
-        bsel->push_back(kNullPadBuildIdx);
-      } else if (count_small) {
-        ++df_rej;
-      }
-      ++r;
-      cur_entry = kTupleNil;
-      continue;
-    }
-    const bool resumed = (cur_entry != kTupleNil);
-    if (!resumed) {
-      cur_entry = heads_ptr[bcode];
-    }
-    if (is_semi || is_anti) {
-      const bool found = (cur_entry != kTupleNil);
-      if ((is_semi && found) || (is_anti && !found)) {
-        psel->push_back(static_cast<uint32_t>(r));
-        ++matched_count;
-      }
-      ++r;
-      cur_entry = kTupleNil;
-      continue;
-    }
-    if (encode) {
-      const uint32_t cnt = counts_ptr[bcode];
-      if (cnt > 0) {
-        weights->values[psel->size()] = cnt;
-        matched_count += cnt;
-        psel->push_back(static_cast<uint32_t>(r));
-      } else if (count_small) {
-        ++df_rej;
-      }
-      ++r;
-      cur_entry = kTupleNil;
-      continue;
-    }
-    if (cur_entry == kTupleNil && !resumed) {
-      if (is_probe_outer) {
-        psel->push_back(static_cast<uint32_t>(r));
-        bsel->push_back(kNullPadBuildIdx);
-      } else if (count_small) {
-        ++df_rej;
-      }
-      ++r;
-      continue;
-    }
-    bool matched = resumed;
-    while (cur_entry != kTupleNil && psel->size() < cap) {
-      psel->push_back(static_cast<uint32_t>(r));
-      bsel->push_back(cur_entry);
-      if (build_matched != nullptr && !build_matched->empty()) {
-        std::atomic_ref<uint8_t> slot((*build_matched)[cur_entry]);
-        if (slot.load(std::memory_order_relaxed) == 0) {
-          slot.store(1, std::memory_order_relaxed);
+      if (encode) {
+        const uint32_t cnt = counts_ptr[bcode];
+        if (cnt > 0) {
+          weights->values[psel->size()] = cnt;
+          matched_count += cnt;
+          psel->push_back(static_cast<uint32_t>(r));
+        } else if (count_small) {
+          ++df_rej;
         }
+        ++r;
+        cur_entry = kTupleNil;
+        continue;
       }
-      ++matched_count;
-      matched = true;
-      cur_entry = next_ptr[cur_entry];
-    }
-    if (cur_entry == kTupleNil) {
-      if (is_probe_outer && !matched) {
+      if (cur_entry == kTupleNil && !resumed) {
+        if (is_probe_outer) {
+          psel->push_back(static_cast<uint32_t>(r));
+          bsel->push_back(kNullPadBuildIdx);
+        } else if (count_small) {
+          ++df_rej;
+        }
+        ++r;
+        continue;
+      }
+      bool matched = resumed;
+      while (cur_entry != kTupleNil && psel->size() < cap) {
         psel->push_back(static_cast<uint32_t>(r));
-        bsel->push_back(kNullPadBuildIdx);
+        bsel->push_back(cur_entry);
+        if (build_matched != nullptr && !build_matched->empty()) {
+          std::atomic_ref<uint8_t> slot((*build_matched)[cur_entry]);
+          if (slot.load(std::memory_order_relaxed) == 0) {
+            slot.store(1, std::memory_order_relaxed);
+          }
+        }
+        ++matched_count;
+        matched = true;
+        cur_entry = next_ptr[cur_entry];
       }
-      ++r;
+      if (cur_entry == kTupleNil) {
+        if (is_probe_outer && !matched) {
+          psel->push_back(static_cast<uint32_t>(r));
+          bsel->push_back(kNullPadBuildIdx);
+        }
+        ++r;
+      }
     }
   }
 

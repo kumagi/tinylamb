@@ -281,6 +281,97 @@ StageProgram StageProgram::BuildHtInsertBuild(HtLayout layout) {
   return stage;
 }
 
+StageProgram StageProgram::BuildEncoded(
+    const LambScalar* filter, std::span<const LambScalar* const> projections,
+    std::span<const EncodedReadSpec> read_specs, ErrorRegime regime) {
+  StageProgram stage;
+  stage.domains.push_back(Domain{0, DomainKind::kBase, LambScalar::kRootMask});
+  stage.input_cols.reserve(read_specs.size());
+  for (size_t i = 0; i < read_specs.size(); ++i) {
+    stage.input_cols.push_back(i);
+    stage.ops.push_back(Op{.kind = OpKind::kScanCol,
+                           .regime = regime,
+                           .domain_in = 0,
+                           .domain_out = 0,
+                           .scalar_id = static_cast<uint32_t>(i),
+                           .aux = kInputAliasSet});
+    const EncodedReadSpec& rs = read_specs[i];
+    if (rs.kind == EncodedReadKind::kConst) {
+      stage.ops.push_back(Op{.kind = OpKind::kConst,
+                             .regime = regime,
+                             .domain_in = 0,
+                             .domain_out = 0,
+                             .scalar_id = static_cast<uint32_t>(i),
+                             .aux = static_cast<uint32_t>(rs.const_is_null)});
+    } else if (rs.kind == EncodedReadKind::kDict ||
+               rs.kind == EncodedReadKind::kRle ||
+               rs.kind == EncodedReadKind::kForBp) {
+      stage.ops.push_back(Op{.kind = OpKind::kDecode,
+                             .regime = regime,
+                             .domain_in = 0,
+                             .domain_out = 0,
+                             .scalar_id = static_cast<uint32_t>(i),
+                             .aux = static_cast<uint32_t>(rs.kind)});
+    } else if (rs.kind == EncodedReadKind::kRowRef) {
+      stage.ops.push_back(Op{.kind = OpKind::kGather,
+                             .regime = regime,
+                             .domain_in = 0,
+                             .domain_out = 0,
+                             .scalar_id = static_cast<uint32_t>(i),
+                             .aux = rs.width_spec});
+    }
+  }
+  uint32_t cur_dom = 0;
+  uint32_t frame_idx = 0;
+  if (filter != nullptr) {
+    const uint32_t next_dom = static_cast<uint32_t>(stage.domains.size());
+    stage.domains.push_back(
+        Domain{cur_dom, DomainKind::kSubset, LambScalar::kRootMask});
+    const uint32_t root_id =
+        filter->code.empty() ? 0U
+                             : static_cast<uint32_t>(filter->code.size() - 1U);
+    stage.ops.push_back(Op{.kind = OpKind::kFilter,
+                           .regime = regime,
+                           .domain_in = cur_dom,
+                           .domain_out = next_dom,
+                           .scalar_id = frame_idx++,
+                           .aux = root_id});
+    cur_dom = next_dom;
+    stage.ops.push_back(Op{.kind = OpKind::kCompact,
+                           .regime = regime,
+                           .domain_in = cur_dom,
+                           .domain_out = cur_dom,
+                           .scalar_id = 0,
+                           .aux = 0});
+  }
+  for (const LambScalar* proj : projections) {
+    const uint32_t roots =
+        proj == nullptr ? 0U
+                        : (proj->outputs.empty()
+                               ? 1U
+                               : static_cast<uint32_t>(proj->outputs.size()));
+    stage.ops.push_back(Op{.kind = OpKind::kProject,
+                           .regime = regime,
+                           .domain_in = cur_dom,
+                           .domain_out = cur_dom,
+                           .scalar_id = frame_idx++,
+                           .aux = std::max<uint32_t>(1U, roots)});
+  }
+  stage.ops.push_back(Op{.kind = OpKind::kOutStore,
+                         .regime = regime,
+                         .domain_in = cur_dom,
+                         .domain_out = cur_dom,
+                         .scalar_id = 0,
+                         .aux = 0});
+  stage.ops.push_back(Op{.kind = OpKind::kErrorBarrier,
+                         .regime = regime,
+                         .domain_in = cur_dom,
+                         .domain_out = cur_dom,
+                         .scalar_id = 0,
+                         .aux = static_cast<uint32_t>(BarrierMode::kPerLane)});
+  return stage;
+}
+
 bool StageProgram::Valid() const noexcept {
   if (domains.empty() || domains.size() > UINT32_MAX || ops.empty() ||
       input_cols.size() > UINT32_MAX)
