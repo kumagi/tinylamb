@@ -3920,6 +3920,7 @@ OptK JitInt64Kernels::LookupPackedSelection(const LambScalar& predicate,
   return Impl::Compile({}, &predicate, layouts, input_columns, {}, {},
                        /*compile_on_miss=*/false);
 }
+#ifdef TINYLAMB_HAS_LLVM
 namespace {
 constexpr size_t kMaxPackedSimdCols = 12U;
 constexpr uint32_t kMaxSimdInSets = 4U;
@@ -4664,6 +4665,7 @@ struct StageRegionExecPlan {
   return plan;
 }
 }  // namespace
+#endif  // TINYLAMB_HAS_LLVM
 namespace {
 [[nodiscard]] AggregationType StageAggToAggregationType(
     JitStageAggKind kind) noexcept {
