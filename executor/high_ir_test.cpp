@@ -21171,5 +21171,133 @@ TEST(HighProgramTest,
 
   ASSERT_SUCCESS(ro.Abort());
 }
+
+TEST(HighProgramTest, L12PartitionChainOffsetsNestedSubqueryRegionChainIds) {
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create("l12_nested_subq_" + RandomString()));
+  const ScopeExit cleanup([&] { db->DeleteAll(); });
+  auto ctx = db->BeginReadOnlyContext();
+  const Schema ls(
+      "l", {Column("lk", ValueType::kInt64), Column("lv", ValueType::kInt64)});
+  const Schema rs(
+      "r", {Column("rk", ValueType::kInt64), Column("rv", ValueType::kInt64)});
+  auto make_vals = [](const Schema& sc) {
+    LambOp op;
+    op.op = HighOp::kValues;
+    op.schema = sc;
+    op.attrs = std::make_shared<const std::vector<Row>>(std::vector<Row>{
+        Row({Value(int64_t{1}), Value(int64_t{10})}),
+        Row({Value(int64_t{2}), Value(int64_t{20})}),
+    });
+    return op;
+  };
+  auto make_join_reduce_tail = [&](bool subquery_in_reduce,
+                                   bool trailing_subquery_filter) {
+    auto hj = std::make_shared<HighJoin>();
+    hj->kind = JoinKind::kInner;
+    hj->left_keys = {ColumnName("l", "lk")};
+    hj->right_keys = {ColumnName("r", "rk")};
+    hj->null_safe = {false};
+    LambOp join;
+    join.op = HighOp::kJoin;
+    join.schema = ls + rs;
+    join.inputs = {{0, {}, {}}, {1, {}, {}}};
+    join.attrs = std::shared_ptr<const HighJoin>(std::move(hj));
+
+    auto rspec = std::make_shared<LambReduceSpec>();
+    rspec->groups.emplace_back("k", ColumnValueExp(ColumnName("l", "lk")));
+    Expression sum_arg = ColumnValueExp(ColumnName("l", "lv"));
+    if (subquery_in_reduce) {
+      sum_arg = BinaryExpressionExp(
+          std::move(sum_arg), BinaryOperation::kAdd,
+          QueryExpressionExp(std::make_shared<SelectStatement>()));
+    }
+    rspec->outputs.emplace_back(
+        "s", AggregateExpressionExp(AggregationType::kSum, std::move(sum_arg)));
+    LambOp red;
+    red.op = HighOp::kReduce;
+    red.schema = Schema(
+        "a", {Column("k", ValueType::kInt64), Column("s", ValueType::kInt64)});
+    red.inputs = {{2, {}, {}}};
+    red.attrs = std::shared_ptr<const LambReduceSpec>(std::move(rspec));
+
+    HighProgram::Tail tail{make_vals(ls), make_vals(rs), std::move(join),
+                           std::move(red)};
+    if (trailing_subquery_filter) {
+      LambOp flt;
+      flt.op = HighOp::kFilter;
+      flt.schema = tail.back().schema;
+      flt.inputs = {{3, {}, {}}};
+      flt.predicate = BinaryExpressionExp(
+          ColumnValueExp(ColumnName("a", "s")), BinaryOperation::kGreaterThan,
+          QueryExpressionExp(std::make_shared<SelectStatement>()));
+      tail.push_back(std::move(flt));
+    }
+    return tail;
+  };
+
+  auto ok_binder =
+      [&](TransactionContext&, const SelectStatement&, HighRegion&,
+          const Schema&,
+          HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
+    auto body =
+        std::make_shared<HighProgram>(make_join_reduce_tail(false, false));
+    RETURN_IF_FAIL(body->GetStatus());
+    return body;
+  };
+
+  // Case 1: Outer Join->Reduce followed by Filter owning a subquery region
+  // whose body ALSO has a Join->Reduce chain. Both chains survive with distinct
+  // chain_ids (0 and 1) and pass VerifyLamb.
+  {
+    HighProgram outer(make_join_reduce_tail(false, true));
+    ASSERT_SUCCESS(outer.GetStatus());
+    outer.BindRegions(ctx, ok_binder);
+    ASSERT_SUCCESS(outer.GetStatus()) << outer.Explain();
+    const std::string exp = outer.Explain();
+    EXPECT_NE(exp.find("l12_chain=0[0/2](keys=1)"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("l12_chain=0[1/2](keys=1)"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("l12_chain=1[0/2](keys=1)"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("l12_chain=1[1/2](keys=1)"), std::string::npos) << exp;
+  }
+
+  // Case 2: Outer Reduce itself gains a subquery region. Its own L12 chain is
+  // cleanly invalidated while the nested subquery chain survives with id 0.
+  {
+    HighProgram outer(make_join_reduce_tail(true, false));
+    ASSERT_SUCCESS(outer.GetStatus());
+    outer.BindRegions(ctx, ok_binder);
+    ASSERT_SUCCESS(outer.GetStatus()) << outer.Explain();
+    const auto code = outer.Instructions();
+    ASSERT_GE(code.size(), 8U);
+    EXPECT_FALSE(code[2].partition_chain.has_value()) << outer.Explain();
+    EXPECT_FALSE(code[3].partition_chain.has_value()) << outer.Explain();
+    const std::string exp = outer.Explain();
+    EXPECT_NE(exp.find("l12_chain=0[0/2](keys=1)"), std::string::npos) << exp;
+    EXPECT_NE(exp.find("l12_chain=0[1/2](keys=1)"), std::string::npos) << exp;
+  }
+
+  // Case 3: Outer Reduce gains a failing (error) subquery region (which skips
+  // AppendRegion). BindBlockingStages re-runs BindPartitionChains so VerifyLamb
+  // succeeds with outer chain cleanly cleared.
+  {
+    HighProgram outer(make_join_reduce_tail(true, false));
+    ASSERT_SUCCESS(outer.GetStatus());
+    auto err_binder =
+        [&](TransactionContext&, const SelectStatement&, HighRegion&,
+            const Schema&,
+            HighRegionScope&) -> StatusOr<std::shared_ptr<HighProgram>> {
+      return Status::kInvalidArgument;
+    };
+    outer.BindRegions(ctx, err_binder);
+    ASSERT_SUCCESS(outer.GetStatus()) << outer.Explain();
+    const auto code = outer.Instructions();
+    ASSERT_EQ(code.size(), 4U);
+    EXPECT_FALSE(code[2].partition_chain.has_value()) << outer.Explain();
+    EXPECT_FALSE(code[3].partition_chain.has_value()) << outer.Explain();
+  }
+
+  ASSERT_SUCCESS(ctx.Abort());
+}
 }  // namespace
 }  // namespace tinylamb

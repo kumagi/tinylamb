@@ -3363,6 +3363,9 @@ Status VerifyLamb(std::span<const LambOp> code, const HighInput& output) {
             for (const auto& edge : consumer.inputs) {
               if (edge.producer == target) ++uses;
             }
+            for (const auto& call : consumer.regions) {
+              if (call.error.ok() && call.root == target) ++uses;
+            }
           }
           return uses;
         };
@@ -5263,6 +5266,9 @@ void HighProgram::BindPartitionChains() {
     for (const auto& edge : n.inputs) {
       if (edge.producer < users.size()) ++users[edge.producer];
     }
+    for (const auto& call : n.regions) {
+      if (call.error.ok() && call.root < users.size()) ++users[call.root];
+    }
   }
   if (output_.producer < users.size()) ++users[output_.producer];
 
@@ -5328,6 +5334,10 @@ void HighProgram::BindBlockingStages() {
                                       .upper_bound.value_or(SIZE_MAX) <= 1 &&
                               CanForwardSingleton(nodes_, node);
     node.working_set_bytes = node.singleton_identity ? 0 : WorkingSet(*this, i);
+  }
+  if (std::ranges::any_of(nodes_,
+                          [](const LambOp& n) { return !n.regions.empty(); })) {
+    BindPartitionChains();
   }
 }
 
@@ -8070,6 +8080,13 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
   region.root = region.begin + body.output_.producer;
   const size_t region_base = region_count_;
   region_count_ += body.region_count_;
+  uint32_t chain_base = static_cast<uint32_t>(passes_.partition_chains);
+  for (const auto& existing : nodes_) {
+    if (existing.partition_chain) {
+      chain_base =
+          std::max(chain_base, existing.partition_chain->chain_id + 1U);
+    }
+  }
   for (auto& fact : body.cardinality_) {
     if (fact.snapshot_source) fact.snapshot_source->producer += region.begin;
   }
@@ -8077,6 +8094,7 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
                       body.cardinality_.end());
   for (auto& n : body.nodes_) {
     n.origin.region += region_base;
+    if (n.partition_chain) n.partition_chain->chain_id += chain_base;
     if (n.Stage()) n.Stage()->domain.producer += region.begin;
     for (auto& edge : n.inputs) edge.producer += region.begin;
     if (auto prior = n.Reduction(); prior && !prior->transitions.empty()) {
@@ -8107,7 +8125,9 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
   passes_.stage_opt_fanout_branches += body.passes_.stage_opt_fanout_branches;
   passes_.stage_opt_unchecked += body.passes_.stage_opt_unchecked;
   passes_.stage_opt_in_range += body.passes_.stage_opt_in_range;
+  passes_.partition_chains += body.passes_.partition_chains;
   nodes_[caller].regions.push_back(std::move(region));
+  BindPartitionChains();
   return Status::kSuccess;
 }
 
