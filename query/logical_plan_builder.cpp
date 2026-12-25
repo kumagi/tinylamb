@@ -1627,7 +1627,8 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
   }
   if (!select.IsGroupAll()) {
     for (const Expression& k : select.GroupBy()) {
-      if (!k || k->Type() == TypeTag::kConstantValue ||
+      if (!k ||
+          (k->Type() == TypeTag::kConstantValue && ContainsParameterSlot(k)) ||
           select_rewrite_detail::ContainsQueryExpression(k) ||
           ExprContainsAggregate(k) || ExprContainsWindow(k) ||
           ContainsVolatileCall(k)) {
@@ -2878,6 +2879,10 @@ StatusOr<LoweredSelect> LowerSelectToLogicalNode(  // NOLINT(misc-no-recursion)
     group_keys.reserve(select.GroupBy().size());
     std::unordered_set<std::string> group_key_expr_seen;
     for (const Expression& k : select.GroupBy()) {
+      if (k->Type() == TypeTag::kConstantValue) {
+        group_keys.push_back(k);
+        continue;
+      }
       if (k->Type() == TypeTag::kColumnValue) {
         ColumnName resolved;
         if (!ResolveInputColumn(sources, k->AsColumnValue().GetColumnName(),

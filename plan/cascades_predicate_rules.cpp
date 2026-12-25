@@ -187,6 +187,53 @@ std::optional<std::vector<NamedExpression>> ExprOutputColumns(const LE& be) {
     }
     return outputs;
   }
+  if (be.operation == Op::kAggregation) {
+    if (be.output_schema.ColumnCount() > 0) {
+      return SchemaToTargets(be.output_schema);
+    }
+    if (be.target_list.empty()) {
+      return std::nullopt;
+    }
+    const auto& gkeys =
+        be.grouping_sets.empty() ? be.partition_by : be.grouping_sets;
+    const bool has_agg = std::ranges::any_of(be.target_list, [](const NE& t) {
+      return t.expression && ContainsAggregate(t.expression);
+    });
+    TVec outputs;
+    if (has_agg) {
+      outputs.reserve(gkeys.size() + be.target_list.size());
+      for (size_t i = 0; i < gkeys.size(); ++i) {
+        const Expr& k = gkeys[i];
+        if (!k) {
+          return std::nullopt;
+        }
+        const Str name =
+            IsCol(k) ? ColOf(k).name : ("group_key_" + std::to_string(i));
+        outputs.emplace_back(name, ColumnValueExp(Col("", name)));
+      }
+      for (size_t i = 0; i < be.target_list.size(); ++i) {
+        const NE& t = be.target_list[i];
+        const Str name = !t.name.empty() ? t.name
+                                         : (IsCol(t.expression)
+                                                ? ColOf(t.expression).name
+                                                : "$col" + std::to_string(i));
+        outputs.emplace_back(name, ColumnValueExp(Col("", name)));
+      }
+      return outputs;
+    }
+    outputs = be.target_list;
+    for (size_t i = 0; i < outputs.size(); ++i) {
+      auto& out = outputs[i];
+      if (out.name.empty()) {
+        if (IsCol(out.expression)) {
+          continue;
+        }
+        out.name = "$col" + std::to_string(i);
+      }
+      out.expression = ColumnValueExp(out.name);
+    }
+    return outputs;
+  }
   if (!be.target_list.empty() || be.output_schema.ColumnCount() > 0) {
     return !be.target_list.empty() ? be.target_list
                                    : SchemaToTargets(be.output_schema);

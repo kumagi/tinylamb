@@ -9893,18 +9893,11 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
   };
   const uint32_t f = ComputeStatementFeatures(sel);
   bool structural = false, vol = false;
-  if ((f & SF::kHasNot) != 0U) {
-    (void)CanonicalizeTwoValuedNegations(&sel);
-  }
   if ((f & SF::kHasGroupBy) != 0U) {
     structural |= CanonicalizeSelectAliasGroupBy(&sel, ctx);
-    structural |= PruneRedundantGroupByKeys(&sel);
   }
   if (has_all(f, SF::kHasMultiSource | SF::kHasUnion)) {
     vol |= RewriteDistributeJoinOverUnionAll(&sel, ctx);
-  }
-  if ((f & SF::kHasQualify) != 0U) {
-    structural |= PushPartitionOnlyQualifyToWhere(&sel);
   }
   if (vol) {
     dml_fold_applied_ = true;
@@ -9913,9 +9906,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     plan_cache_exact_only_ = true;
   }
   uint32_t features = ComputeStatementFeatures(sel);
-  if ((features & SF::kHasGroupBy) != 0U) {
-    (void)ReduceGroupByFunctionalDependencies(&sel, ctx);
-  }
   if ((features & SF::kHasWith) != 0U) {
     // ExecuteSetOperation already ran single-use inlining across the full
     // set-op before preplanning its
@@ -9951,72 +9941,19 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
     (void)FlattenDerivedSources(&sel, ctx, &lifted);
     (void)DecorrelateSingleTableLaterals(&sel, ctx);
   }
-  // Always strip idempotent DISTINCT before OptimizeGrouping because
-  // IsSupportedGroupingAgg rejects a.Distinct() (so deferring MIN/MAX(DISTINCT)
-  // drops simple grouped queries onto GroupedPipeline). Defer HAVING extremum
-  // pushdown to Stage 1b simplify_aggregates only when OptimizeGrouping will
-  // actually accept the query (otherwise Stage 1b is never reached).
-  if ((features & SF::kHasDistinct) != 0U) {
-    (void)StripIdempotentDistinctAggregates(&sel);
-  }
   if (has_all(features, SF::kHasDerivedSource | SF::kHasMultiSource)) {
     if (const size_t fused = FuseSiblingDerivedAggregates(&sel); fused > 0) {
       fused_sibling_aggregates_ += fused;
       clear_plan_cache_candidate();
     }
   }
-  if ((features & SF::kHasHaving) != 0U && sel.Having()) {
-    const bool defer_having_to_stage1b =
-        !HasSetOps(sel) && sel.WithQueries().empty() &&
-        IsSimpleGroupedMemoShape(sel, sel.Sources().size()) &&
-        !rd::HasWindowFunctions(sel) &&
-        !ContainsQueryExpression(sel.WhereClause()) &&
-        !ContainsQueryExpression(sel.Having()) &&
-        Optimizer::SupportsGrouping(sel.GroupBy(), sel.SelectList()) &&
-        Optimizer::SupportsGrouping(sel.GroupBy(),
-                                    {NamedExpr("", sel.Having())}) &&
-        rg::none_of(sel.Sources(),
-                    [](const SelSrc& s) {
-                      return s.unnest || s.is_lateral ||
-                             s.vector_search.has_value() ||
-                             IsOuterJoinType(s.join_type);
-                    }) &&
-        rg::none_of(sel.OrderBy(),
-                    [](const SelStmt::OrderByTerm& t) {
-                      return !t.expression ||
-                             ContainsQueryExpression(t.expression) ||
-                             AnyExpressionNode(t.expression, [](const Expr& n) {
-                               return n && n->Type() == TT::kWindowFunctionExp;
-                             });
-                    }) &&
-        // OptimizeGrouping's bind_post_agg does not substitute SELECT-list
-        // aliases inside HAVING (e.g. `HAVING m > 2`).
-        rg::none_of(sel.Having()->TouchedColumns(), [&](const CN& c) {
-          return c.schema.empty() &&
-                 rg::any_of(sel.SelectList(), [&](const NamedExpr& ne) {
-                   return !ne.name.empty() && EqCi(ne.name, c.name);
-                 });
-        });
-    if (!defer_having_to_stage1b) {
-      (void)PushHavingExtremumBounds(&sel, ctx);
-    }
-  }
-  if ((features & SF::kHasOuterJoin) != 0U) {
-    ReduceOuterJoins(&sel, &ctx);
-    (void)EliminateUnusedOuterJoinsForIdempotentResult(&sel, ctx);
-  }
   features = ComputeStatementFeatures(sel);
-  bool post_vol = has_all(features, SF::kHasGroupBy | SF::kHasDerivedSource |
-                                        SF::kHasUnion) &&
-                  BypassDisjointUnionGroupBy(&sel);
+  bool post_vol = false;
   if ((features & SF::kHasOr) != 0U) {
     post_vol |= FactorAndEnvelopeDisjunctiveWhere(&sel, ctx);
   }
   if ((features & SF::kHasSubquery) != 0U) {
     post_vol |= LiftArraySubqueries(&sel, ctx);
-  }
-  if ((features & SF::kHasMultiSource) != 0U) {
-    post_vol |= SynthesizeTransitiveEquijoins(&sel, ctx);
   }
   if (post_vol) {
     plan_cache_exact_only_ = true;
@@ -12482,7 +12419,6 @@ StatusOr<Executor> SqlEngine::ExecuteSelectImpl(
           }
           sel.SetSources(std::move(updated_sources));
           sel.ClearWithQueries();
-          (void)SynthesizeTransitiveEquijoins(&sel, ctx);
           plan_cache_exact_only_ = true;
         }
       }

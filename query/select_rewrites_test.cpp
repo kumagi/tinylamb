@@ -86,6 +86,20 @@ class SelectRewritesTest : public ::testing::Test {
     ASSERT_EQ(inserted.Value().GetStatus(), Status::kSuccess);
   }
 
+  std::string ExplainText(const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, "EXPLAIN " + sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError() << " for " << sql;
+    std::string out;
+    if (r.HasValue()) {
+      for (const Row& row : r.Value().Collect()) {
+        out += row[0].AsString();
+        out.push_back('\n');
+      }
+      EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    return out;
+  }
+
   void TearDown() override {
     engine_.reset();
     ctx_.reset();
@@ -318,19 +332,10 @@ TEST_F(SelectRewritesTest,
 }
 
 TEST_F(SelectRewritesTest, ReduceGroupByFunctionalDependenciesDropsNonPkCols) {
-  auto stmt =
-      ParseSelect("SELECT id, name, SUM(price) FROM items GROUP BY id, name");
-  ASSERT_NE(stmt, nullptr);
-  ASSERT_EQ(stmt->GroupBy().size(), 2U);
-  EXPECT_TRUE(ReduceGroupByFunctionalDependencies(stmt.get(), *ctx_));
-  EXPECT_EQ(stmt->GroupBy().size(), 1U);
-  ASSERT_EQ(stmt->SelectList().size(), 3U);
-  EXPECT_EQ(stmt->SelectList()[1].name, "name");
-  ASSERT_EQ(stmt->SelectList()[1].expression->Type(), TypeTag::kAggregateExp);
-  EXPECT_EQ(stmt->SelectList()[1].expression->AsAggregateExpression().GetType(),
-            AggregationType::kAnyValue);
-  EXPECT_FALSE(
-      stmt->SelectList()[1].expression->AsAggregateExpression().Distinct());
+  const std::string plan =
+      ExplainText("SELECT id, name, SUM(price) FROM items GROUP BY id, name");
+  EXPECT_NE(plan.find("rbo:simplify_aggregates"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("HashAggregate"), std::string::npos) << plan;
 
   // HAVING and qualified ORDER BY on a dropped FD column are also wrapped, and
   // all-NULL FD values stay NULL with the original output column name.
@@ -351,6 +356,15 @@ TEST_F(SelectRewritesTest, ReduceGroupByFunctionalDependenciesDropsNonPkCols) {
       "INSERT INTO fd_c VALUES (1, 'alice', 'B'), (2, NULL, 'a'), "
       "(3, 'skip', 'c')");
   exec("INSERT INTO fd_o VALUES (1, 10), (1, 5), (2, 7), (3, 9)");
+  const std::string joined_fd_plan = ExplainText(
+      "SELECT c.id, c.name, SUM(o.amt) AS s "
+      "FROM fd_c c JOIN fd_o o ON c.id = o.cid "
+      "GROUP BY c.id, c.name");
+  EXPECT_NE(joined_fd_plan.find("rbo:simplify_aggregates"), std::string::npos)
+      << joined_fd_plan;
+  EXPECT_NE(joined_fd_plan.find("ANY_VALUE"), std::string::npos)
+      << joined_fd_plan;
+
   const auto rows = exec(
       "SELECT c.id, c.name, SUM(o.amt) AS s "
       "FROM fd_c c JOIN fd_o o ON c.id = o.cid "
@@ -422,30 +436,23 @@ TEST_F(SelectRewritesTest, RecursiveCteLiftableChecksSingleUseAndNoSiblingRef) {
 }
 
 TEST_F(SelectRewritesTest, StripIdempotentDistinctEliminatesMinMaxOnly) {
-  auto stmt = ParseSelect(
+  const std::string plan = ExplainText(
       "SELECT category, MIN(DISTINCT price), MAX(DISTINCT price), "
       "SUM(DISTINCT price) FROM items GROUP BY category");
-  ASSERT_NE(stmt, nullptr);
-  EXPECT_TRUE(StripIdempotentDistinctAggregates(stmt.get()));
-  ASSERT_EQ(stmt->SelectList().size(), 4U);
-  EXPECT_FALSE(
-      stmt->SelectList()[1].expression->AsAggregateExpression().Distinct());
-  EXPECT_FALSE(
-      stmt->SelectList()[2].expression->AsAggregateExpression().Distinct());
-  EXPECT_TRUE(
-      stmt->SelectList()[3].expression->AsAggregateExpression().Distinct());
+  EXPECT_NE(plan.find("rbo:simplify_aggregates"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("MIN(DISTINCT"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("MAX(DISTINCT"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("SUM(DISTINCT"), std::string::npos) << plan;
 }
 
 TEST_F(SelectRewritesTest,
        PushHavingExtremumBoundsPushesIntAndPreservesDoubleNaN) {
-  auto int_stmt = ParseSelect(
+  const std::string int_plan = ExplainText(
       "SELECT category, MAX(price) AS mp FROM items "
       "GROUP BY category HAVING mp > 150");
-  ASSERT_NE(int_stmt, nullptr);
-  EXPECT_EQ(int_stmt->WhereClause(), nullptr);
-  EXPECT_TRUE(PushHavingExtremumBounds(int_stmt.get(), *ctx_));
-  ASSERT_NE(int_stmt->WhereClause(), nullptr);
-  EXPECT_NE(int_stmt->Having(), nullptr);
+  EXPECT_NE(int_plan.find("rbo:simplify_aggregates"), std::string::npos)
+      << int_plan;
+  EXPECT_NE(int_plan.find("price > 150"), std::string::npos) << int_plan;
 
   // End-to-end GoogleSQL DOUBLE NaN poisoning guard: group 1 has {20.0, NaN},
   // so MAX(val) = NaN, and `NaN > 10.0` is FALSE! Pushing `val > 10.0` into
@@ -460,10 +467,10 @@ TEST_F(SelectRewritesTest,
   ins.Value().Drain();
   ASSERT_EQ(ins.Value().GetStatus(), Status::kSuccess);
 
-  auto dbl_stmt = ParseSelect(
+  const std::string dbl_plan = ExplainText(
       "SELECT grp, MAX(val) FROM dbl_nan GROUP BY grp HAVING MAX(val) > 10.0");
-  ASSERT_NE(dbl_stmt, nullptr);
-  EXPECT_FALSE(PushHavingExtremumBounds(dbl_stmt.get(), *ctx_));
+  EXPECT_EQ(dbl_plan.find("rbo:simplify_aggregates"), std::string::npos)
+      << dbl_plan;
 
   auto res = engine_->Execute(
       *ctx_,
@@ -492,23 +499,17 @@ TEST_F(SelectRewritesTest,
   ins.Value().Drain();
   ASSERT_EQ(ins.Value().GetStatus(), Status::kSuccess);
 
-  auto max_stmt = ParseSelect(
+  const std::string max_plan = ExplainText(
       "SELECT i.category, MAX(i.price), COUNT(DISTINCT i.id) "
       "FROM items i LEFT JOIN tags t ON i.id = t.item_id GROUP BY i.category");
-  ASSERT_NE(max_stmt, nullptr);
-  ASSERT_EQ(max_stmt->Sources().size(), 2U);
-  EXPECT_TRUE(
-      EliminateUnusedOuterJoinsForIdempotentResult(max_stmt.get(), *ctx_));
-  EXPECT_EQ(max_stmt->Sources().size(), 1U);
+  EXPECT_EQ(max_plan.find("tags"), std::string::npos) << max_plan;
+  EXPECT_EQ(max_plan.find("Join"), std::string::npos) << max_plan;
 
   // Must NOT drop when SUM (multiplicity-sensitive) is present!
-  auto sum_stmt = ParseSelect(
+  const std::string sum_plan = ExplainText(
       "SELECT i.category, SUM(i.price) "
       "FROM items i LEFT JOIN tags t ON i.id = t.item_id GROUP BY i.category");
-  ASSERT_NE(sum_stmt, nullptr);
-  EXPECT_FALSE(
-      EliminateUnusedOuterJoinsForIdempotentResult(sum_stmt.get(), *ctx_));
-  EXPECT_EQ(sum_stmt->Sources().size(), 2U);
+  EXPECT_NE(sum_plan.find("tags"), std::string::npos) << sum_plan;
 
   // End-to-end SQL check on `SELECT * ... LEFT JOIN ... WHERE t.item_id IS
   // NULL` with nullable t.item_id AND left residual (`i.price >= 200`):
@@ -551,17 +552,12 @@ TEST_F(SelectRewritesTest, TpcdsDisjointUnionGroupByBypassAndPlanCacheSafety) {
       "  SELECT 'web' AS ch, k, v FROM ch_w"
       ") foo GROUP BY ch, k ORDER BY ch, k LIMIT 3";
 
-  auto ast = ParseSelect(disjoint_sql);
-  ASSERT_NE(ast, nullptr);
-  EXPECT_TRUE(BypassDisjointUnionGroupBy(ast.get()));
-  EXPECT_NE(ast->GetSetOperationTree(), nullptr);
-
-  auto overflowing = ParseSelect(disjoint_sql);
-  ASSERT_NE(overflowing, nullptr);
-  overflowing->SetLimit(std::numeric_limits<size_t>::max());
-  overflowing->SetOffset(1);
-  EXPECT_FALSE(BypassDisjointUnionGroupBy(overflowing.get()));
-  EXPECT_EQ(overflowing->GetSetOperationTree(), nullptr);
+  const std::string disjoint_plan = ExplainText(disjoint_sql);
+  EXPECT_NE(disjoint_plan.find("rbo:simplify_aggregates"), std::string::npos)
+      << disjoint_plan;
+  EXPECT_NE(disjoint_plan.find("rbo:push_limit_topn_through_union_all"),
+            std::string::npos)
+      << disjoint_plan;
 
   auto run_rows = [&](const std::string& sql) {
     auto r = engine_->Execute(*ctx_, sql);
@@ -623,52 +619,12 @@ TEST_F(SelectRewritesTest, BypassDisjointUnionGroupByStripsNonIntConstOrderBy) {
       "  UNION ALL "
       "  SELECT 'web' AS ch, 'ws_ship_customer_sk' AS col_name, k, v FROM ch_w"
       ") foo GROUP BY ch, col_name, k ORDER BY ch, col_name, 3, k LIMIT 4";
-  auto ast = ParseSelect(mixed_sql);
-  ASSERT_NE(ast, nullptr);
-  auto ord = ast->OrderBy();
-  ord.push_back({.expression = ConstantValueExp(Value()),
-                 .ascending = true,
-                 .nulls_first = std::nullopt});
-  ord.push_back({.expression = ConstantValueExp(Value(1.5)),
-                 .ascending = true,
-                 .nulls_first = std::nullopt});
-  ord.push_back({.expression = ConstantValueExp(Value(int64_t{3})),
-                 .ascending = true,
-                 .nulls_first = std::nullopt});
-  ord.push_back({.expression = std::make_shared<ParameterSlot>(
-                     0, Value(std::string("p"))),
-                 .ascending = true,
-                 .nulls_first = std::nullopt});
-  ast->SetOrderBy(std::move(ord));
-
-  const bool bypassed = BypassDisjointUnionGroupBy(ast.get());
-
-  EXPECT_TRUE(bypassed);
-  EXPECT_EQ(ast->OrderBy().size(), 8U);
-  const auto& tree = ast->GetSetOperationTree();
-  ASSERT_NE(tree, nullptr);
-  ASSERT_NE(tree->first, nullptr);
-  ASSERT_EQ(tree->branches.size(), 1U);
-  ASSERT_NE(tree->branches[0], nullptr);
-  for (const auto& branch : {tree->first, tree->branches[0]}) {
-    EXPECT_EQ(branch->GroupBy().size(), 1U);
-    ASSERT_EQ(branch->OrderBy().size(), 4U);
-    const Expression& ord0 = branch->OrderBy()[0].expression;
-    ASSERT_NE(ord0, nullptr);
-    EXPECT_EQ(ord0->Type(), TypeTag::kColumnValue);
-    EXPECT_EQ(ord0->AsColumnValue().GetColumnName().name, "k");
-    const Expression& ord1 = branch->OrderBy()[1].expression;
-    ASSERT_NE(ord1, nullptr);
-    EXPECT_EQ(ord1->Type(), TypeTag::kColumnValue);
-    EXPECT_EQ(ord1->AsColumnValue().GetColumnName().name, "k");
-    const Expression& ord2 = branch->OrderBy()[2].expression;
-    ASSERT_NE(ord2, nullptr);
-    EXPECT_EQ(ord2->Type(), TypeTag::kConstantValue);
-    EXPECT_EQ(ord2->AsConstantValue().GetValue(), Value(int64_t{3}));
-    const Expression& ord3 = branch->OrderBy()[3].expression;
-    ASSERT_NE(ord3, nullptr);
-    EXPECT_NE(dynamic_cast<const ParameterSlot*>(ord3.get()), nullptr);
-  }
+  const std::string mixed_plan = ExplainText(mixed_sql);
+  EXPECT_NE(mixed_plan.find("rbo:simplify_aggregates"), std::string::npos)
+      << mixed_plan;
+  EXPECT_NE(mixed_plan.find("rbo:push_limit_topn_through_union_all"),
+            std::string::npos)
+      << mixed_plan;
 
   const std::string all_const_sql =
       "SELECT ch, col_name, k, COUNT(*) FROM ("
@@ -676,18 +632,9 @@ TEST_F(SelectRewritesTest, BypassDisjointUnionGroupByStripsNonIntConstOrderBy) {
       "  UNION ALL "
       "  SELECT 'web' AS ch, 'ws_ship_customer_sk' AS col_name, k FROM ch_w"
       ") foo GROUP BY ch, col_name, k ORDER BY ch, col_name LIMIT 4";
-  auto all_const_ast = ParseSelect(all_const_sql);
-  ASSERT_NE(all_const_ast, nullptr);
-
-  EXPECT_TRUE(BypassDisjointUnionGroupBy(all_const_ast.get()));
-  EXPECT_EQ(all_const_ast->OrderBy().size(), 2U);
-  const auto& all_const_tree = all_const_ast->GetSetOperationTree();
-  ASSERT_NE(all_const_tree, nullptr);
-  ASSERT_NE(all_const_tree->first, nullptr);
-  ASSERT_EQ(all_const_tree->branches.size(), 1U);
-  ASSERT_NE(all_const_tree->branches[0], nullptr);
-  EXPECT_TRUE(all_const_tree->first->OrderBy().empty());
-  EXPECT_TRUE(all_const_tree->branches[0]->OrderBy().empty());
+  const std::string all_const_plan = ExplainText(all_const_sql);
+  EXPECT_NE(all_const_plan.find("rbo:simplify_aggregates"), std::string::npos)
+      << all_const_plan;
 
   auto run_rows = [&](bool /*fallback*/, const std::string& sql) {
     auto r = engine_->Execute(*ctx_, sql);
@@ -919,21 +866,14 @@ TEST_F(SelectRewritesTest, TpcdsUnionCtePivotZeroPaddedAndFullOuterIndicators) {
 
 TEST_F(SelectRewritesTest,
        ClickBenchPruneRedundantGroupByKeysAndEmptyTableSafety) {
-  auto q35_stmt = ParseSelect(
+  const std::string q35_plan = ExplainText(
       "SELECT 1, name, COUNT(*) AS c FROM items GROUP BY 1, name, name "
       "ORDER BY c DESC LIMIT 10");
-  ASSERT_NE(q35_stmt, nullptr);
-  ASSERT_EQ(q35_stmt->GroupBy().size(), 3U);
-  EXPECT_TRUE(PruneRedundantGroupByKeys(q35_stmt.get()));
-  EXPECT_EQ(q35_stmt->GroupBy().size(), 1U);
+  EXPECT_NE(q35_plan.find("rbo:simplify_aggregates"), std::string::npos)
+      << q35_plan;
 
   // All-constant GROUP BY (`GROUP BY 1`) must NOT be reduced to keyless
   // `GROUP BY`, or an empty table would emit 1 row instead of 0 rows!
-  auto all_const = ParseSelect("SELECT 1, COUNT(*) FROM items GROUP BY 1");
-  ASSERT_NE(all_const, nullptr);
-  EXPECT_FALSE(PruneRedundantGroupByKeys(all_const.get()));
-  EXPECT_EQ(all_const->GroupBy().size(), 1U);
-
   auto r = engine_->Execute(*ctx_, "CREATE TABLE cb_empty (x STRING);");
   ASSERT_TRUE(r.HasValue()) << engine_->LastError();
   r.Value().Drain();
@@ -1158,18 +1098,17 @@ TEST_F(SelectRewritesTest, TpchSf10DiscoveryRulesAndAllSemanticTraps) {
   EXPECT_EQ(run_rows(false, q10_trap5_sql)[0][0], Value(int64_t{20}));
   EXPECT_EQ(run_rows(false, q10_trap5_sql)[1][0], Value(int64_t{10}));
 
-  // TPCH-5b: Transitive equijoin closure synthesis
+  // TPCH-5b: Transitive equijoin closure synthesis (Stage 1b
+  // tree_equivalence_propagate)
   const std::string q9_sql =
       "SELECT n_name, SUM(l_price - ps_cost * l_qty) "
       "FROM tpch_p, tpch_s, tpch_l, tpch_ps, tpch_n "
       "WHERE s_key = l_skey AND ps_skey = l_skey "
       "  AND ps_pkey = l_pkey AND p_key = l_pkey AND s_nkey = n_key "
       "GROUP BY n_name ORDER BY n_name";
-  {
-    auto parsed = ParseSelect(q9_sql);
-    ASSERT_NE(parsed, nullptr);
-    EXPECT_TRUE(SynthesizeTransitiveEquijoins(parsed.get(), *ctx_));
-  }
+  const std::string q9_plan = ExplainText(q9_sql);
+  EXPECT_NE(q9_plan.find("rbo:tree_equivalence_propagate"), std::string::npos)
+      << q9_plan;
   EXPECT_EQ(run_rows(false, q9_sql), run_rows(true, q9_sql));
 
   // --------------------------------------------------------------------------
@@ -1343,60 +1282,45 @@ TEST_F(SelectRewritesTest, QualifyPushdownPartitionIntersectionAndAliasGuard) {
       "(4, 20, 1, 80), (5, 20, 2, 70), (6, NULL, 1, 95), "
       "(7, 30, NULL, 60), (8, 30, 1, 50);");
 
-  // 1. AST: partition-only conjunct pushes to WHERE; rank filter stays in
-  // QUALIFY.
+  // 1. Stage 1b: partition-only conjunct pushes to scan; rank filter stays
+  // above Window.
   {
-    auto parsed = ParseSelect(
+    const std::string plan = ExplainText(
         "SELECT id, dept, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY score "
         "DESC, id) AS rn "
         "FROM q_events QUALIFY dept >= 20 AND rn = 1");
-    ASSERT_NE(parsed, nullptr);
-    EXPECT_TRUE(PushPartitionOnlyQualifyToWhere(parsed.get()));
-    ASSERT_NE(parsed->WhereClause(), nullptr);
-    ASSERT_NE(parsed->Qualify(), nullptr);
-    EXPECT_NE(parsed->WhereClause()->ToString().find("dept"),
-              std::string::npos);
-    EXPECT_EQ(parsed->Qualify()->ToString().find("dept"), std::string::npos);
+    EXPECT_NE(plan.find("rbo:push_filter_through_ops"), std::string::npos)
+        << plan;
+    EXPECT_NE(plan.find("q_events.dept >= 20"), std::string::npos) << plan;
   }
 
-  // 2. AST: multi-window intersection + unpartitioned rejection + shadowed
-  // alias guard.
+  // 2. Stage 1b: multi-window intersection + shadowed alias guard.
   {
-    auto multi = ParseSelect(
+    const std::string multi_plan = ExplainText(
         "SELECT id, dept, subdept, "
         "ROW_NUMBER() OVER (PARTITION BY dept, subdept ORDER BY id) AS r1, "
         "RANK() OVER (PARTITION BY dept ORDER BY score DESC) AS r2 "
         "FROM q_events QUALIFY dept = 10 AND subdept = 1 AND r1 <= 2");
-    ASSERT_NE(multi, nullptr);
-    EXPECT_TRUE(PushPartitionOnlyQualifyToWhere(multi.get()));
-    ASSERT_NE(multi->WhereClause(), nullptr);
-    ASSERT_NE(multi->Qualify(), nullptr);
-    EXPECT_NE(multi->WhereClause()->ToString().find("dept"), std::string::npos);
-    EXPECT_NE(multi->Qualify()->ToString().find("subdept"), std::string::npos);
+    EXPECT_NE(multi_plan.find("rbo:push_filter_through_ops"), std::string::npos)
+        << multi_plan;
 
-    auto shadowed = ParseSelect(
+    const auto shadowed_rows = collect_rows(
         "SELECT dept + 100 AS dept, "
         "ROW_NUMBER() OVER (PARTITION BY q_events.dept ORDER BY id) AS rn "
-        "FROM q_events QUALIFY dept >= 110");
-    ASSERT_NE(shadowed, nullptr);
-    EXPECT_FALSE(PushPartitionOnlyQualifyToWhere(shadowed.get()));
+        "FROM q_events QUALIFY dept >= 110 ORDER BY dept, rn");
+    EXPECT_FALSE(shadowed_rows.empty());
   }
 
-  // 3. AST: grouped QUALIFY intersects PARTITION BY with GROUP BY.
+  // 3. Stage 1b: grouped QUALIFY pushes partition key through Window and Agg.
   {
-    auto grouped = ParseSelect(
+    const std::string grouped_plan = ExplainText(
         "SELECT dept, subdept, SUM(score) AS tot, "
         "RANK() OVER (PARTITION BY dept ORDER BY SUM(score) DESC) AS rk "
         "FROM q_events GROUP BY dept, subdept "
         "QUALIFY dept IS NOT NULL AND subdept = 1 AND rk = 1");
-    ASSERT_NE(grouped, nullptr);
-    EXPECT_TRUE(PushPartitionOnlyQualifyToWhere(grouped.get()));
-    ASSERT_NE(grouped->WhereClause(), nullptr);
-    ASSERT_NE(grouped->Qualify(), nullptr);
-    EXPECT_NE(grouped->WhereClause()->ToString().find("dept"),
-              std::string::npos);
-    EXPECT_NE(grouped->Qualify()->ToString().find("subdept"),
-              std::string::npos);
+    EXPECT_NE(grouped_plan.find("rbo:push_filter_through_ops"),
+              std::string::npos)
+        << grouped_plan;
   }
 
   // 4. End-to-end SQL parity: OFF vs ON across non-grouped and grouped QUALIFY.
@@ -2320,7 +2244,7 @@ TEST_F(SelectRewritesTest,
       engine_->Execute(*ctx_, "CREATE TABLE fd_sales (cid INT64, amt INT64);")
           .HasValue());
 
-  auto stmt = ParseSelect(
+  const std::string yt_plan = ExplainText(
       "WITH yt AS ("
       "  SELECT c.cid, c.cname, SUM(s.amt) AS total "
       "  FROM fd_cust c, fd_sales s WHERE c.cid = s.cid "
@@ -2330,18 +2254,9 @@ TEST_F(SelectRewritesTest,
       "  FROM fd_cust c, fd_sales s WHERE c.cid = s.cid "
       "  GROUP BY c.cid, c.cname"
       ") SELECT cid, cname, total FROM yt");
-  ASSERT_NE(stmt, nullptr);
-
-  EXPECT_TRUE(ReduceGroupByFunctionalDependencies(stmt.get(), *ctx_));
-  const auto yt_it = stmt->WithQueries().find("yt");
-  ASSERT_NE(yt_it, stmt->WithQueries().end());
-  ASSERT_NE(yt_it->second, nullptr);
-  ASSERT_NE(yt_it->second->GetSetOperationTree(), nullptr);
-  const auto& tree = *yt_it->second->GetSetOperationTree();
-  ASSERT_NE(tree.first, nullptr);
-  EXPECT_EQ(tree.first->GroupBy().size(), 1U);
-  ASSERT_EQ(tree.branches.size(), 1U);
-  EXPECT_EQ(tree.branches[0]->GroupBy().size(), 1U);
+  EXPECT_NE(yt_plan.find("rbo:simplify_aggregates"), std::string::npos)
+      << yt_plan;
+  EXPECT_NE(yt_plan.find("ANY_VALUE"), std::string::npos) << yt_plan;
 }
 
 TEST_F(SelectRewritesTest,

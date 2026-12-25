@@ -275,11 +275,6 @@ TEST(QueryDirectCoverageTest, JoinReductionOuterAndHavingCoverage) {
            "SELECT l.a, COUNT(*) AS c FROM l_t l "
            "LEFT JOIN r_t r ON l.id = r.id GROUP BY l.a HAVING COUNT(*) > 1",
        }) {
-    auto stmt = ParseSelect(sql);
-    SelectStatement copy_no_ctx = *stmt;
-    (void)ReduceOuterJoins(stmt.get(), &ro);
-    (void)ReduceOuterJoins(&copy_no_ctx, nullptr);
-
     auto res = engine.Execute(ro, std::string(sql));
     ASSERT_TRUE(res.HasValue()) << sql << ": " << res.GetStatus();
     (void)res.Value().Collect();

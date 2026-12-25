@@ -816,7 +816,6 @@ TEST(GroupedPipelineLoweringPartialAggTest,
   SelectStatement fuse_partial = make_sibling_join(PartialAggMode::kPartial);
   SelectStatement fuse_final = make_sibling_join(PartialAggMode::kFinal);
 
-  const bool stripped = StripIdempotentDistinctAggregates(&strip_stmt);
   const size_t fused_plain = FuseSiblingDerivedAggregates(&fuse_plain);
   const size_t fused_partial = FuseSiblingDerivedAggregates(&fuse_partial);
   const size_t fused_final = FuseSiblingDerivedAggregates(&fuse_final);
@@ -826,13 +825,11 @@ TEST(GroupedPipelineLoweringPartialAggTest,
   EXPECT_FALSE(select_rewrite_detail::ExprAstEquals(s_none, s_part));
   EXPECT_FALSE(select_rewrite_detail::ExprAstEquals(s_none, s_fin));
   EXPECT_FALSE(select_rewrite_detail::ExprAstEquals(s_part, s_fin));
-  ASSERT_TRUE(stripped);
   ASSERT_EQ(strip_stmt.SelectList().size(), 1U);
-  const auto& stripped_agg =
+  const auto& partial_min =
       strip_stmt.SelectList()[0].expression->AsAggregateExpression();
-  EXPECT_FALSE(stripped_agg.Distinct());
-  EXPECT_EQ(stripped_agg.GetPartialMode(), PartialAggMode::kPartial);
-  EXPECT_EQ(stripped_agg.ArrayElementSqlType(), "INT64");
+  EXPECT_EQ(partial_min.GetPartialMode(), PartialAggMode::kPartial);
+  EXPECT_EQ(partial_min.ArrayElementSqlType(), "INT64");
   EXPECT_EQ(fused_plain, 1U);
   EXPECT_EQ(fused_partial, 0U);
   EXPECT_EQ(fused_final, 0U);

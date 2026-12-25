@@ -324,13 +324,9 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       << "Missing default CBO rules (" << missing_cbo.size()
       << "): " << ::testing::PrintToString(missing_cbo);
 
-  // Stage 1b passes currently shadowed before NormalizeLogicalTree sees them
-  // (by query/join_reduction.cpp).
-  const std::set<std::string> kShadowedStage1b = {
-      "outer_join_reduce_tree",
-      "tree_equivalence_propagate",
-  };
-  ASSERT_EQ(kShadowedStage1b.size(), 2U);
+  // All 17 Stage 1b RBO passes must fire live on real SQL (0 shadowed).
+  const std::set<std::string> kShadowedStage1b = {};
+  ASSERT_EQ(kShadowedStage1b.size(), 0U);
 
   const auto& rbo_names = normalize::DefaultLogicalRboPassNames();
   ASSERT_EQ(rbo_names.size(), 17U);
@@ -347,8 +343,10 @@ TEST_F(SqlRuleReachabilityTest, DefaultStackCoversLogicalRboAndPhysicalRules) {
       << "Missing Stage 1b RBO passes (" << missing_rbo.size()
       << "): " << ::testing::PrintToString(missing_rbo);
 
-  // Plain SELECT/JOIN/GROUP BY now runs on the unified OptimizeLogical path
-  // (Stage 1b RBO), so legacy Stage 1a passes only execute on fallback shapes.
+  // Plain SELECT/JOIN/GROUP BY runs on the unified OptimizeLogical path
+  // (Stage 1b RBO), so all 4 formerly shadowed Stage 1b passes fire live.
+  EXPECT_TRUE(capture.applied_rules.contains("rbo:outer_join_reduce_tree"));
+  EXPECT_TRUE(capture.applied_rules.contains("rbo:tree_equivalence_propagate"));
   EXPECT_TRUE(capture.applied_rules.contains("rbo:simplify_projections"));
   EXPECT_TRUE(capture.applied_rules.contains("rbo:simplify_sorts_and_limits"));
 

@@ -4124,8 +4124,9 @@ TEST_F(OptimizerTest, Stage1aOuterJoinReduceAndOnPushdown) {
       {1, 2, eq(col("OjA", "id"), col("OjB", "id"))});
   ASSIGN_OR_ASSERT_FAIL(Plan, fl_plan, Optimizer::Optimize(full_to_left, ctx));
   EXPECT_FALSE(has_full_outer(fl_plan)) << dump(fl_plan);
-  EXPECT_NE(fl_plan->ExplainInfo().applied_rules.find("rbo:outer_join_reduce"),
-            std::string::npos);
+  EXPECT_NE(
+      fl_plan->ExplainInfo().applied_rules.find("rbo:outer_join_reduce_tree"),
+      std::string::npos);
   const auto fl_rows = run_rows(fl_plan, ctx);
   ASSERT_EQ(fl_rows.size(), 1U);
   EXPECT_EQ(fl_rows[0][0], Value(int64_t{2}));
@@ -4378,7 +4379,8 @@ TEST_F(OptimizerTest, Stage1aOrderBySelfJoinAndFailClosedEc) {
                   NamedExpression("", col("t2", "b"))}};
   sj_q.aliases_ = {{"t1", "ObP"}, {"t2", "ObP"}};
   ASSIGN_OR_ASSERT_FAIL(Plan, sj_plan, Optimizer::Optimize(sj_q, ctx));
-  EXPECT_NE(sj_plan->ExplainInfo().applied_rules.find("rbo:unused_join_elim"),
+  EXPECT_NE(sj_plan->ExplainInfo().applied_rules.find(
+                "rbo:simplify_selections_and_joins"),
             std::string::npos)
       << dump(sj_plan);
   EXPECT_EQ(dump(sj_plan).find("Join"), std::string::npos) << dump(sj_plan);
@@ -4404,7 +4406,7 @@ TEST_F(OptimizerTest, Stage1aOrderBySelfJoinAndFailClosedEc) {
       {NamedExpression("b", col("ObP", "b"))}};
   ASSIGN_OR_ASSERT_FAIL(Plan, ec_dbl_plan, Optimizer::Optimize(ec_dbl, ctx));
   EXPECT_EQ(ec_dbl_plan->ExplainInfo().applied_rules.find(
-                "rbo:equivalence_class_propagate"),
+                "rbo:tree_equivalence_propagate"),
             std::string::npos);
 
   QueryData ec_ci{
@@ -4415,7 +4417,7 @@ TEST_F(OptimizerTest, Stage1aOrderBySelfJoinAndFailClosedEc) {
       {NamedExpression("s", col("ObP", "s"))}};
   ASSIGN_OR_ASSERT_FAIL(Plan, ec_ci_plan, Optimizer::Optimize(ec_ci, ctx));
   EXPECT_EQ(ec_ci_plan->ExplainInfo().applied_rules.find(
-                "rbo:equivalence_class_propagate"),
+                "rbo:tree_equivalence_propagate"),
             std::string::npos);
   ASSERT_SUCCESS(ctx.Abort());
 }

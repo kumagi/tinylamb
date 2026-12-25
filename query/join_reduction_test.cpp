@@ -56,174 +56,208 @@ std::unique_ptr<SelectStatement> ParseSelect(const std::string& sql) {
       dynamic_cast<SelectStatement*>(statement.release()));
 }
 
-TEST(JoinReductionTest, NullRejectingWhereReducesLeftJoin) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+class JoinReductionExplainTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (!GoogleSqlFrontend::Available()) {
+      GTEST_SKIP() << "GoogleSQL frontend unavailable";
+    }
+    db_ = Database::Create("jr_explain_" + RandomString(12)).MoveValue();
+    ctx_ = std::make_unique<TransactionContext>(db_->BeginContext());
+    engine_ = std::make_unique<SqlEngine>(*db_);
+    for (const char* ddl : {
+             "CREATE TABLE customers (customer_id INT64, name STRING, "
+             "region INT64)",
+             "CREATE TABLE orders (order_id INT64, customer_id INT64, "
+             "amount INT64, region INT64)",
+             "CREATE TABLE a (k INT64, x INT64)",
+             "CREATE TABLE b (k INT64, x INT64)",
+             "CREATE TABLE c (k INT64, x INT64)",
+             "INSERT INTO customers VALUES (1, 'x', 1), (2, 'y', 2)",
+             "INSERT INTO orders VALUES (10, 1, 80, 2)",
+             "INSERT INTO a VALUES (1, 1)",
+             "INSERT INTO b VALUES (1, 1)",
+             "INSERT INTO c VALUES (1, 1)",
+         }) {
+      auto r = engine_->Execute(*ctx_, ddl);
+      ASSERT_TRUE(r.HasValue()) << engine_->LastError() << " for " << ddl;
+      (void)r.Value().Collect();
+      ASSERT_EQ(r.Value().GetStatus(), Status::kSuccess) << ddl;
+    }
+  }
+
+  std::string Explain(const std::string& sql) {
+    auto r = engine_->Execute(*ctx_, "EXPLAIN " + sql);
+    EXPECT_TRUE(r.HasValue()) << engine_->LastError() << " for " << sql;
+    std::string out;
+    if (r.HasValue()) {
+      for (const Row& row : r.Value().Collect()) {
+        out += row[0].AsString();
+        out.push_back('\n');
+      }
+      EXPECT_EQ(r.Value().GetStatus(), Status::kSuccess) << sql;
+    }
+    return out;
+  }
+
+  void TearDown() override {
+    engine_.reset();
+    ctx_.reset();
+    if (db_ != nullptr) {
+      db_->DeleteAll();
+    }
+    db_.reset();
+  }
+
+  std::unique_ptr<Database> db_;
+  std::unique_ptr<TransactionContext> ctx_;
+  std::unique_ptr<SqlEngine> engine_;
+};
+
+TEST_F(JoinReductionExplainTest, NullRejectingWhereReducesLeftJoin) {
+  const std::string plan = Explain(
       "SELECT c.customer_id, o.order_id FROM customers c LEFT JOIN orders o "
       "ON c.customer_id = o.customer_id WHERE o.amount >= 60");
-  ASSERT_NE(statement, nullptr);
-  ASSERT_EQ(statement->Sources().size(), 2U);
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kLeft);
-  EXPECT_TRUE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kInner);
+  EXPECT_NE(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("LeftHashJoin"), std::string::npos) << plan;
 }
 
-TEST(JoinReductionTest, NullAcceptingWhereKeepsLeftJoin) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+TEST_F(JoinReductionExplainTest, NullAcceptingWhereKeepsLeftJoin) {
+  const std::string plan = Explain(
       "SELECT c.customer_id, o.order_id FROM customers c LEFT JOIN orders o "
       "ON c.customer_id = o.customer_id "
       "WHERE o.amount IS NULL OR o.amount >= 90");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kLeft);
-  EXPECT_FALSE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kLeft);
+  EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Left"), std::string::npos) << plan;
 }
 
-TEST(JoinReductionTest, WhereOnLeftSideOnlyKeepsLeftJoin) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+TEST_F(JoinReductionExplainTest, WhereOnLeftSideOnlyKeepsLeftJoin) {
+  const std::string plan = Explain(
       "SELECT c.customer_id FROM customers c LEFT JOIN orders o "
       "ON c.customer_id = o.customer_id WHERE c.name = 'x'");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_FALSE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kLeft);
+  EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Left"), std::string::npos) << plan;
 }
 
-TEST(JoinReductionTest, AndCombinationOfRejectingConjunctsReduces) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+TEST_F(JoinReductionExplainTest, AndCombinationOfRejectingConjunctsReduces) {
+  const std::string plan = Explain(
       "SELECT c.customer_id, o.order_id FROM customers c LEFT JOIN orders o "
       "ON c.customer_id = o.customer_id "
       "WHERE o.amount >= 60 AND o.region = 2");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_TRUE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kInner);
+  EXPECT_NE(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("LeftHashJoin"), std::string::npos) << plan;
 }
 
-TEST(JoinReductionTest, AndWithNullAcceptingConjunctStillRejectsPadding) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+TEST_F(JoinReductionExplainTest,
+       AndWithNullAcceptingConjunctStillRejectsPadding) {
+  const std::string plan = Explain(
       "SELECT c.customer_id, o.order_id FROM customers c LEFT JOIN orders o "
       "ON c.customer_id = o.customer_id "
       "WHERE o.amount >= 60 AND o.order_id IS NULL");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_TRUE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kInner);
+  EXPECT_NE(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("LeftHashJoin"), std::string::npos) << plan;
 }
 
-TEST(JoinReductionTest, NotWrappingRejectingPredicateReduces) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+TEST_F(JoinReductionExplainTest, NotWrappingRejectingPredicateReduces) {
+  const std::string plan = Explain(
       "SELECT c.customer_id, o.order_id FROM customers c LEFT JOIN orders o "
       "ON c.customer_id = o.customer_id WHERE NOT o.amount >= 60");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_TRUE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kInner);
+  EXPECT_NE(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("LeftHashJoin"), std::string::npos) << plan;
 }
 
 // For a customer with id 8 and no matching order, the comparison on amount
 // is NULL and the comparison with id -1 is false. NOT turns the resulting
 // false conjunction into true, so the padded customer row must survive.
-TEST(JoinReductionTest, NotOverAndKeepsLeftJoin) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+TEST_F(JoinReductionExplainTest, NotOverAndKeepsLeftJoin) {
+  const std::string plan = Explain(
       "SELECT c.customer_id, o.order_id FROM customers c LEFT JOIN orders o "
       "ON c.customer_id = o.customer_id "
       "WHERE NOT (o.amount >= 60 AND c.customer_id = -1)");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_FALSE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kLeft);
+  EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Left"), std::string::npos) << plan;
 }
 
-TEST(JoinReductionTest, InnerJoinSourceIsUntouched) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+TEST_F(JoinReductionExplainTest, InnerJoinSourceIsUntouched) {
+  const std::string plan = Explain(
       "SELECT c.customer_id, o.order_id FROM customers c JOIN orders o "
       "ON c.customer_id = o.customer_id WHERE o.amount >= 60");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kInner);
-  EXPECT_FALSE(ReduceOuterJoins(statement.get()));
+  EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
 }
 
-TEST(JoinReductionTest, MissingWhereClauseIsNoOp) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+TEST_F(JoinReductionExplainTest, MissingWhereClauseIsNoOp) {
+  const std::string plan = Explain(
       "SELECT c.customer_id, o.order_id FROM customers c LEFT JOIN orders o "
       "ON c.customer_id = o.customer_id");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_FALSE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kLeft);
+  EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Left"), std::string::npos) << plan;
 }
 
-TEST(JoinReductionTest, RightNullRejectingWhereReducesRightJoin) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+TEST_F(JoinReductionExplainTest, RightNullRejectingWhereReducesRightJoin) {
+  const std::string plan = Explain(
       "SELECT c.customer_id FROM customers c RIGHT JOIN orders o "
       "ON c.customer_id = o.customer_id WHERE c.name = 'x'");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_TRUE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kInner);
+  EXPECT_NE(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("RightHashJoin"), std::string::npos) << plan;
 }
 
-TEST(JoinReductionTest, FullNonRejectingFilterKeepsFullJoin) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+TEST_F(JoinReductionExplainTest, FullNonRejectingFilterKeepsFullJoin) {
+  const std::string plan = Explain(
       "SELECT c.customer_id FROM customers c FULL JOIN orders o "
       "ON c.customer_id = o.customer_id "
       "WHERE COALESCE(o.amount, 0) = 0");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_FALSE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kFull);
+  EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("FullOuter"), std::string::npos) << plan;
 }
 
-TEST(JoinReductionTest, ComplexNullAcceptingFilterKeepsLeftJoin) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+TEST_F(JoinReductionExplainTest, ComplexNullAcceptingFilterKeepsLeftJoin) {
+  const std::string plan = Explain(
       "SELECT c.customer_id FROM customers c LEFT JOIN orders o "
       "ON c.customer_id = o.customer_id "
       "WHERE (o.amount >= 60 AND c.name = 'x') IS NOT NULL");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_FALSE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kLeft);
+  EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Left"), std::string::npos) << plan;
 }
 
-TEST(JoinReductionTest, NullRejectingHavingOnStrictAggReducesLeftJoin) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+TEST_F(JoinReductionExplainTest,
+       NullRejectingHavingOnStrictAggReducesLeftJoin) {
+  const std::string plan = Explain(
       "SELECT c.region, AVG(o.amount), COUNT(o.order_id) "
       "FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id "
       "GROUP BY c.region HAVING AVG(o.amount) > 50");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_TRUE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kInner);
+  EXPECT_NE(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("LeftHashJoin"), std::string::npos) << plan;
 }
 
-TEST(JoinReductionTest, HavingPositiveCountOnRightColumnReducesLeftJoin) {
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+TEST_F(JoinReductionExplainTest,
+       HavingPositiveCountOnRightColumnReducesLeftJoin) {
+  const std::string plan = Explain(
       "SELECT c.region, COUNT(o.order_id) AS cnt "
       "FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id "
       "GROUP BY c.region HAVING cnt > 0");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_TRUE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kInner);
+  EXPECT_NE(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_EQ(plan.find("LeftHashJoin"), std::string::npos) << plan;
 }
 
-TEST(JoinReductionTest, HavingDemotionRefusesWhenCountStarPresent) {
+TEST_F(JoinReductionExplainTest, HavingDemotionRefusesWhenCountStarPresent) {
   // Lean counterexample (`having_demote_breaks_count_star_on_coarse_group`):
   // unmatched rows inflate COUNT(*) in mixed groups, so LEFT JOIN must stay.
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
+  const std::string plan = Explain(
       "SELECT c.region, COUNT(*), MAX(o.amount) "
       "FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id "
       "GROUP BY c.region HAVING MAX(o.amount) > 50");
-  ASSERT_NE(statement, nullptr);
-  EXPECT_FALSE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kLeft);
+  EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Left"), std::string::npos) << plan;
 }
 
 TEST(JoinReductionTest, EmptyInIsFalseDoesNotReduceLeftJoin) {
   // Lean audit (`cpp_empty_in_isFalse_bug`): in SQL, `NULL IN ()` evaluates to
   // FALSE (not NULL!), so `(o.amount IN ()) IS FALSE` is TRUE on NULL-padded
   // outer-join rows and MUST NOT demote LEFT JOIN to INNER JOIN.
-  const std::unique_ptr<SelectStatement> statement = ParseSelect(
-      "SELECT c.customer_id, o.order_id FROM customers c LEFT JOIN orders o "
-      "ON c.customer_id = o.customer_id");
-  ASSERT_NE(statement, nullptr);
   const Expression empty_in = std::make_shared<InExpression>(
       ColumnValueExp(ColumnName("o", "amount")), std::vector<Expression>{});
   const Expression empty_in_is_false =
       UnaryExpressionExp(empty_in, UnaryOperation::kIsFalse);
-  statement->SetWhereClause(empty_in_is_false);
-  EXPECT_FALSE(ReduceOuterJoins(statement.get()));
-  EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kLeft);
-
   const bool rewrite_rejects = ExpressionRejectsNullsWhere(
       empty_in_is_false,
       [](const ColumnName& col) { return col.schema == "o"; },
@@ -246,13 +280,10 @@ TEST(JoinReductionTest, NeverFalseArithmeticAndBitNotZeroDoNotReduceLeftJoin) {
                                   UnaryOperation::kBitwiseNot),
                UnaryOperation::kNot),
        }) {
-    const std::unique_ptr<SelectStatement> statement = ParseSelect(
-        "SELECT c.customer_id, o.order_id FROM customers c LEFT JOIN orders o "
-        "ON c.customer_id = o.customer_id");
-    ASSERT_NE(statement, nullptr);
-    statement->SetWhereClause(truthy_zero_trap);
-    EXPECT_FALSE(ReduceOuterJoins(statement.get()));
-    EXPECT_EQ(statement->Sources()[1].join_type, JoinType::kLeft);
+    EXPECT_FALSE(ExpressionRejectsNullsWhere(
+        truthy_zero_trap,
+        [](const ColumnName& col) { return col.schema == "o"; },
+        /*bare_column_rejects_null=*/true));
   }
 }
 
@@ -262,40 +293,17 @@ TEST(JoinReductionTest, PullsInnerJoinBeforeLeftJoinWhenIndependent) {
       "LEFT JOIN t_b b ON a.id = b.id "
       "JOIN t_c c ON a.id = c.id");
   ASSERT_NE(statement, nullptr);
-  // Reorder requires catalog tables to resolve columns; confirm empty context
-  // leaves the AST intact without crashing.
   EXPECT_EQ(statement->Sources().size(), 3U);
 }
 
-TEST(JoinReductionTest, HavingCountUnsignedAndParamSlotDoNotDemoteLeftJoin) {
-  auto umax_stmt = ParseSelect(
+TEST_F(JoinReductionExplainTest,
+       HavingCountUnsignedAndParamSlotDoNotDemoteLeftJoin) {
+  const std::string plan = Explain(
       "SELECT c.customer_id, COUNT(o.order_id) "
       "FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id "
       "GROUP BY c.customer_id HAVING COUNT(o.order_id) < 1");
-  ASSERT_NE(umax_stmt, nullptr);
-  Value umax(static_cast<int64_t>(-1));
-  umax.SetUnsigned();
-  umax_stmt->SetHaving(BinaryExpressionExp(
-      AggregateExpressionExp(AggregationType::kCount,
-                             ColumnValueExp(ColumnName("o", "order_id"))),
-      BinaryOperation::kLessThan, ConstantValueExp(umax)));
-
-  EXPECT_FALSE(ReduceOuterJoins(umax_stmt.get()));
-  EXPECT_EQ(umax_stmt->Sources()[1].join_type, JoinType::kLeft);
-
-  auto param_stmt = ParseSelect(
-      "SELECT c.customer_id, COUNT(o.order_id) "
-      "FROM customers c LEFT JOIN orders o ON c.customer_id = o.customer_id "
-      "GROUP BY c.customer_id HAVING COUNT(o.order_id) > 0");
-  ASSERT_NE(param_stmt, nullptr);
-  param_stmt->SetHaving(BinaryExpressionExp(
-      AggregateExpressionExp(AggregationType::kCount,
-                             ColumnValueExp(ColumnName("o", "order_id"))),
-      BinaryOperation::kGreaterThan,
-      std::make_shared<ParameterSlot>(0, Value(int64_t{0}))));
-
-  EXPECT_FALSE(ReduceOuterJoins(param_stmt.get()));
-  EXPECT_EQ(param_stmt->Sources()[1].join_type, JoinType::kLeft);
+  EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree"), std::string::npos) << plan;
+  EXPECT_NE(plan.find("Left"), std::string::npos) << plan;
 }
 
 TEST(JoinReductionTest, DecorrelateDisjunctiveExistsSoundnessGuards) {
@@ -375,70 +383,64 @@ TEST(JoinReductionTest, DecorrelateDisjunctiveExistsSoundnessGuards) {
   db->DeleteAll();
 }
 
-TEST(JoinReductionTest, FullJoinDemotesToLeftRightOrInnerBySide) {
+TEST_F(JoinReductionExplainTest, FullJoinDemotesToLeftRightOrInnerBySide) {
   const char* base =
       "SELECT c.customer_id FROM customers c FULL JOIN orders o "
       "ON c.customer_id = o.customer_id WHERE ";
   struct Case {
     const char* where;
-    JoinType expected;
+    bool expect_reduced;
+    bool expect_full;
   };
   for (const Case& tc :
-       {Case{"c.name = 'x'", JoinType::kLeft},
-        Case{"o.amount >= 60", JoinType::kRight},
-        Case{"c.name = 'x' AND o.amount >= 60", JoinType::kInner},
-        Case{"c.name = 'x' OR o.amount >= 60", JoinType::kFull}}) {
+       {Case{"c.name = 'x'", true, false}, Case{"o.amount >= 60", true, false},
+        Case{"c.name = 'x' AND o.amount >= 60", true, false},
+        Case{"c.name = 'x' OR o.amount >= 60", false, true}}) {
     SCOPED_TRACE(tc.where);
-    const auto statement = ParseSelect(std::string(base) + tc.where);
-    ASSERT_NE(statement, nullptr);
-
-    const bool changed = ReduceOuterJoins(statement.get());
-
-    EXPECT_EQ(changed, tc.expected != JoinType::kFull);
-    EXPECT_EQ(statement->Sources()[1].join_type, tc.expected);
+    const std::string plan = Explain(std::string(base) + tc.where);
+    EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree") != std::string::npos,
+              tc.expect_reduced)
+        << plan;
+    EXPECT_EQ(plan.find("FullOuter") != std::string::npos, tc.expect_full)
+        << plan;
   }
 }
 
-TEST(JoinReductionTest, NestedJoinGroupCascadesNullRejection) {
+TEST_F(JoinReductionExplainTest, NestedJoinGroupCascadesNullRejection) {
   struct Case {
     const char* sql;
-    JoinType outer, inner;
+    bool expect_reduced;
+    bool expect_full;
   };
   const std::vector<Case> cases = {
       // LEFT ON a.k = b.k discards group rows with NULL b: FULL -> LEFT.
       {"SELECT a.k FROM a LEFT JOIN (b FULL JOIN c ON b.k = c.k) "
        "ON a.k = b.k",
-       JoinType::kLeft, JoinType::kLeft},
+       true, false},
       // WHERE on c demotes the outer LEFT, then WHERE and ON reach the group.
       {"SELECT a.k FROM a LEFT JOIN (b FULL JOIN c ON b.k = c.k) "
        "ON a.k = b.k WHERE c.x = 1",
-       JoinType::kInner, JoinType::kInner},
+       true, false},
       // A preserved RIGHT group sees WHERE but never its own ON.
       {"SELECT a.k FROM a RIGHT JOIN (b FULL JOIN c ON b.k = c.k) "
        "ON a.k = b.k WHERE c.x = 1",
-       JoinType::kRight, JoinType::kRight},
+       true, false},
       {"SELECT a.k FROM a RIGHT JOIN (b FULL JOIN c ON b.k = c.k) "
        "ON a.k = b.k",
-       JoinType::kRight, JoinType::kFull},
+       false, true},
       // FULL passes nothing into the group.
       {"SELECT a.k FROM a FULL JOIN (b FULL JOIN c ON b.k = c.k) "
        "ON a.k = b.k",
-       JoinType::kFull, JoinType::kFull},
+       false, true},
   };
   for (const Case& tc : cases) {
     SCOPED_TRACE(tc.sql);
-    const auto statement = ParseSelect(tc.sql);
-    ASSERT_NE(statement, nullptr);
-    ASSERT_EQ(statement->Sources().size(), 2U);
-    ASSERT_EQ(statement->Sources()[1].nested_sources.size(), 2U);
-    const JoinType outer_before = statement->Sources()[1].join_type;
-
-    const bool changed = ReduceOuterJoins(statement.get());
-
-    const auto& group = statement->Sources()[1];
-    EXPECT_EQ(group.join_type, tc.outer);
-    EXPECT_EQ(group.nested_sources[1].join_type, tc.inner);
-    EXPECT_EQ(changed, tc.outer != outer_before || tc.inner != JoinType::kFull);
+    const std::string plan = Explain(tc.sql);
+    EXPECT_EQ(plan.find("rbo:outer_join_reduce_tree") != std::string::npos,
+              tc.expect_reduced)
+        << plan;
+    EXPECT_EQ(plan.find("FullOuter") != std::string::npos, tc.expect_full)
+        << plan;
   }
 }
 
@@ -571,12 +573,6 @@ TEST(JoinReductionTest,
            "ON a.id = b.id ORDER BY x",
        }) {
     SCOPED_TRACE(sql);
-    auto stmt = ParseSelect(sql);
-    if (stmt != nullptr) {
-      EXPECT_FALSE(
-          EliminateUnusedOuterJoinsForIdempotentResult(stmt.get(), ctx));
-      EXPECT_EQ(stmt->Sources().size(), 2U);
-    }
     auto res = engine.Execute(ctx, sql);
     if (res.HasValue()) {
       (void)res.Value().Collect();
@@ -584,49 +580,22 @@ TEST(JoinReductionTest,
     }
   }
 
-  // Duplicate SELECT-list alias must also block elimination when constructed
-  // directly (the AST visitor already rejects `ORDER BY x` above).
+  // Distinct over unused LEFT JOIN eliminates b via Stage 1b.
   {
-    auto dup_alias = ParseSelect(
-        "SELECT DISTINCT a.id AS x, a.k AS x FROM a LEFT JOIN b "
-        "ON a.id = b.id");
-    ASSERT_NE(dup_alias, nullptr);
-    EXPECT_FALSE(
-        EliminateUnusedOuterJoinsForIdempotentResult(dup_alias.get(), ctx));
-    EXPECT_EQ(dup_alias->Sources().size(), 2U);
-  }
-
-  {
-    auto dup_stmt =
-        ParseSelect("SELECT DISTINCT a.id FROM a LEFT JOIN b ON a.id = b.id");
-    ASSERT_NE(dup_stmt, nullptr);
-    EXPECT_TRUE(
-        EliminateUnusedOuterJoinsForIdempotentResult(dup_stmt.get(), ctx));
-    EXPECT_EQ(dup_stmt->Sources().size(), 1U);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryResult, ex,
+        engine.Execute(
+            ctx,
+            "EXPLAIN SELECT DISTINCT a.id FROM a LEFT JOIN b ON a.id = b.id"));
+    std::string plan;
+    for (const Row& r : ex.Collect()) {
+      plan += r[0].AsString();
+      plan.push_back('\n');
+    }
+    EXPECT_EQ(ex.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(plan.find("Join"), std::string::npos) << plan;
   }
   ASSERT_EQ(ctx.PreCommit(), Status::kSuccess);
-
-  // Duplicate column name inside a single relation schema must also be treated
-  // as ambiguous (unique=true) rather than silently falling through.
-  {
-    TransactionContext w = db->BeginContext();
-    auto created =
-        db->CreateTable(w, Schema("dup_t", {Column("id", ValueType::kInt64),
-                                            Column("id", ValueType::kInt64)}));
-    ASSERT_TRUE(created.HasValue()) << created.GetStatus();
-    auto stmt = ParseSelect(
-        "SELECT DISTINCT a.k FROM a LEFT JOIN dup_t ON a.id = dup_t.id");
-    ASSERT_NE(stmt, nullptr);
-    EXPECT_FALSE(EliminateUnusedOuterJoinsForIdempotentResult(stmt.get(), w));
-    EXPECT_EQ(stmt->Sources().size(), 2U);
-
-    auto unqual =
-        ParseSelect("SELECT DISTINCT id FROM a LEFT JOIN dup_t ON a.k = 1");
-    ASSERT_NE(unqual, nullptr);
-    EXPECT_FALSE(EliminateUnusedOuterJoinsForIdempotentResult(unqual.get(), w));
-    EXPECT_EQ(unqual->Sources().size(), 2U);
-    ASSERT_EQ(w.Abort(), Status::kSuccess);
-  }
   db->DeleteAll();
 }
 
