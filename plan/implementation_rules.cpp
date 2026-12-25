@@ -62,6 +62,7 @@
 #include "plan/product_plan.hpp"
 #include "plan/query_data.hpp"
 #include "plan/relation_rename_plan.hpp"
+#include "plan/rpt_transfer_pass.hpp"
 #include "plan/search/order_fsm.hpp"
 #include "projection_plan.hpp"
 #include "recursive_cte_plan.hpp"
@@ -7014,21 +7015,6 @@ double EstimateParachuteSurvivalOneDir(const Memo& memo, const BP& child_side,
   return std::clamp(ToD(matched) / ToD(sampled), 0.05, 1.0);
 }
 
-bool IsRptTransferableKeyPair(const Schema& bsc, const CN& bc,
-                              const Schema& psc, const CN& pc) noexcept {
-  const Column* b = FindCol(bsc, bc);
-  const Column* p = FindCol(psc, pc);
-  if (b == nullptr || p == nullptr) {
-    return false;
-  }
-  const auto ok_col = [](const Column& c) {
-    const VT t = c.Type();
-    return t != VT::kInterval && t != VT::kArray && t != VT::kStruct &&
-           !IsCi(c);
-  };
-  return ok_col(*b) && ok_col(*p) && b->Type() == p->Type();
-}
-
 // Counts inner/right-built-semi join hops below a probe subtree that can
 // receive transitive RPT / Yannakakis+ semi-join Bloom transfers. Fails closed
 // (returns 0) on sample barriers, shared CTEs, outer/anti/full joins, or
@@ -7094,7 +7080,19 @@ double EstimateRptTransferCredit(const Memo& memo, const BP& build_bp,
   const Schema& bsc = build_bp.plan->GetSchema();
   const Schema& psc = probe_bp.plan->GetSchema();
   for (size_t i = 0; i < nkeys; ++i) {
-    if (!IsRptTransferableKeyPair(bsc, bcols[i], psc, pcols[i])) {
+    const Column* b = FindCol(bsc, bcols[i]);
+    const Column* p = FindCol(psc, pcols[i]);
+    if (b == nullptr || p == nullptr || !IsTransferableKeyType(*b) ||
+        !IsTransferableKeyType(*p) || b->Type() != p->Type() ||
+        b->IsUnsigned() != p->IsUnsigned()) {
+      return 0.0;
+    }
+    const Collation bc_coll = CollationOf(b->GetCollation());
+    const Collation pc_coll = CollationOf(p->GetCollation());
+    const bool b_ci = bc_coll == Collation::kCaseInsensitive;
+    const bool p_ci = pc_coll == Collation::kCaseInsensitive;
+    if (b_ci != p_ci || !(bc_coll == Collation::kNone ||
+                          pc_coll == Collation::kNone || bc_coll == pc_coll)) {
       return 0.0;
     }
   }
@@ -9250,19 +9248,29 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
     // ZoneMap block skipping when K << N. Require > 1 vector batch (1,024 rows)
     // because the fence only tightens after the first batch enters OocSortSink.
     if (cap > 0.0 && in_rows > 1024.0 && cap < in_rows * 0.25 &&
-        !skeys.empty()) {
+        !skeys.empty() &&
+        !platform::EnvTruthy("TINYLAMB_DISABLE_PARALLEL_SCAN")) {
       const PlanBase* unwrapped = child.get();
       while (unwrapped != nullptr &&
              unwrapped->NodeKind() == PlanKind::kRelationRename) {
         const auto* rn = static_cast<const RelationRenamePlan*>(unwrapped);
-        unwrapped = rn->IsSharedCte() ? nullptr : rn->GetSource().get();
+        unwrapped = (!rn->IsSharedCte() && rn->RelationName().empty() &&
+                     rn->PhysicalName().empty())
+                        ? rn->GetSource().get()
+                        : nullptr;
       }
       if (unwrapped != nullptr &&
           unwrapped->NodeKind() == PlanKind::kFullScan) {
         const auto* fscan = static_cast<const FullScanPlan*>(unwrapped);
-        bool all_direct = true;
+        const bool fence_scan_eligible =
+            fscan->ScanSource() != nullptr && !fscan->LockRows() &&
+            !fscan->EmitRowPosition() &&
+            fscan->MaxRows() == std::numeric_limits<size_t>::max() &&
+            !fscan->ReportsClusteredOrder() && fscan->PeekCompares().empty() &&
+            !fscan->SearchIndex().has_value();
+        bool all_direct = fence_scan_eligible;
         int lead_off = -1;
-        for (size_t i = 0; i < skeys.size(); ++i) {
+        for (size_t i = 0; all_direct && i < skeys.size(); ++i) {
           const int off = ColOff(skeys[i].expression, sc);
           if (off < 0) {
             all_direct = false;
@@ -9832,11 +9840,55 @@ Alts ImplAggregation(const RuleArgs& a) {
   double carg = 0.0;
   bool has_partial_mode = false;
   bool has_noncompact_partial_mode = false;
+  bool has_noncompact_agg = (gkeys.size() > 16);
   bool has_distinct_agg = false;
   size_t partial_state_aggs = 0;
   size_t partial_consume_aggs = 0;
   double distinct_state_rows = 0.0;
+  const auto is_compact_agg_kind = [](AggregationType at) noexcept {
+    return at == AggregationType::kCount || at == AggregationType::kSum ||
+           at == AggregationType::kAvg || at == AggregationType::kMin ||
+           at == AggregationType::kMax;
+  };
+  const auto check_compact_agg = [&](const AggregateExpression& ag) {
+    const PartialAggMode pm = ag.GetPartialMode();
+    const AggregationType at = ag.GetType();
+    const bool simple_raw =
+        !ag.Distinct() && !ag.HasWhereFilter() && !ag.NeedsGroupContext() &&
+        !ag.HasInnerGroupBy() &&
+        (pm == PartialAggMode::kNone ||
+         (pm == PartialAggMode::kPartial &&
+          (at == AggregationType::kSum || at == AggregationType::kAvg)));
+    const bool partial_in =
+        !ag.Distinct() && !ag.HasWhereFilter() && !ag.NeedsGroupContext() &&
+        !ag.HasInnerGroupBy() &&
+        (at == AggregationType::kSum || at == AggregationType::kAvg) &&
+        (pm == PartialAggMode::kCombine || pm == PartialAggMode::kFinal);
+    const bool compact_ok =
+        gkeys.size() <= 16 && (simple_raw || partial_in) &&
+        is_compact_agg_kind(at) && ag.ArrayElementSqlType() != "BIGNUMERIC" &&
+        (partial_in ? (ColOff(ag.Child(), csc) >= 0)
+                    : (!ag.Child() || (!ExpressionContainsQuery(ag.Child()) &&
+                                       !ContainsVolatileCall(ag.Child()))));
+    if (!compact_ok) {
+      has_noncompact_agg = true;
+    }
+  };
+  const auto scan_expr_for_noncompact = [&](auto&& self,
+                                            const Expr& e) -> void {
+    if (!e || has_noncompact_agg) {
+      return;
+    }
+    if (e->Type() == TT::kAggregateExp) {
+      check_compact_agg(e->AsAggregateExpression());
+      return;
+    }
+    for (const Expr& ch : ExpressionChildren(e)) {
+      self(self, ch);
+    }
+  };
   for (const auto& t : targets) {
+    scan_expr_for_noncompact(scan_expr_for_noncompact, t.expression);
     if (t.expression && t.expression->Type() == TT::kAggregateExp) {
       const auto& ag = t.expression->AsAggregateExpression();
       carg += (ag.GetType() == AggregationType::kCount && ag.Child())
@@ -9923,7 +9975,8 @@ Alts ImplAggregation(const RuleArgs& a) {
   // executor indexes groups by dense build_row_id (GroupJoinFuse, when group
   // keys equal unique build join keys) or a build-side compact uint32 surrogate
   // dictionary (SurrogateDim). Applies to HashAggregatePlan only.
-  if (!gkeys.empty() && !has_distinct_agg && !has_noncompact_partial_mode) {
+  if (!gkeys.empty() && !has_distinct_agg && !has_noncompact_agg &&
+      !has_noncompact_partial_mode) {
     const PlanBase* unwrapped = in.get();
     while (unwrapped != nullptr &&
            unwrapped->NodeKind() == PlanKind::kRelationRename) {
@@ -10480,12 +10533,27 @@ Alts ImplTopN(const RuleArgs& a) {
     const double groups_read = std::max(1.0, read / gr);
     const double inc_spill = groups_read * SpillStreamCost(gr, im);
     const double inc_total = inc_cpu + inc_mem + inc_spill;
-    return mk_lim(std::move(sorted), inc_total,
-                  LimitChildCostOverride(a.ch[0], read),
-                  cost_model::PlanCost{.total = inc_total,
-                                       .cpu = inc_cpu,
-                                       .mem_bw = inc_mem,
-                                       .spill_io = inc_spill});
+    const std::optional<double> cc_override =
+        LimitChildCostOverride(a.ch[0], read);
+    const double child_eff = cc_override.value_or(a.ch[0].cost);
+    const double ch_startup = std::min(a.ch[0].startup_cost, child_eff);
+    const double ch_run = std::max(0.0, a.ch[0].cost - a.ch[0].startup_cost);
+    const double first_group_sort = inc_total / groups_read;
+    const double inc_startup =
+        std::clamp(ch_startup + (ch_run / g) + first_group_sort, 0.0,
+                   child_eff + inc_total);
+    Alt alt = MkAlt(
+        make_shared<LimitPlan>(std::move(sorted), a.le.limit_count,
+                               a.le.limit_offset, a.le.prior_limit_offset),
+        inc_total, out, cc_override);
+    alt.startup_cost = inc_startup;
+    alt.has_startup_cost = true;
+    alt.cost_breakdown = cost_model::PlanCost{.startup = first_group_sort,
+                                              .total = inc_total,
+                                              .cpu = inc_cpu,
+                                              .mem_bw = inc_mem,
+                                              .spill_io = inc_spill};
+    return Alts{std::move(alt)};
   }
   return MakeTopNAlt(prep->child, prep->keys, a.le, prep->rows, a.ctx);
 }
@@ -11428,6 +11496,8 @@ Alts ImplCteAnchor(const RuleArgs& a) {
     alt.estimated_rows = a.ch[1].estimated_rows;
     alt.child_cost_override = a.ch[1].cost;
     alt.rule_name = "cte_anchor_inline";
+    alt.startup_cost = a.ch[1].startup_cost;
+    alt.has_startup_cost = true;
     return {std::move(alt)};
   }
   const size_t uses = CountSharedCteUses(a.ch[1].plan, a.ch[0].plan.get());
@@ -11438,6 +11508,8 @@ Alts ImplCteAnchor(const RuleArgs& a) {
     alt.estimated_rows = a.ch[1].estimated_rows;
     alt.child_cost_override = a.ch[1].cost;
     alt.rule_name = "cte_anchor_inline";
+    alt.startup_cost = a.ch[1].startup_cost;
+    alt.has_startup_cost = true;
     return {std::move(alt)};
   }
   double write_cost = 0.0;

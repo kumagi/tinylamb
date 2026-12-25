@@ -7256,7 +7256,9 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
                             f.kids[1].cost) {
                       combined_bd += f.kids[0].cost_breakdown;
                     }
-                  } else if (e.operation == LO::kLimit && f.kids.size() == 1 &&
+                  } else if ((e.operation == LO::kLimit ||
+                              e.operation == LO::kTopN) &&
+                             f.kids.size() == 1 &&
                              alt.child_cost_override.value_or(0.0) > 0.0 &&
                              f.kids[0].cost > 0.0) {
                     const double ratio = std::clamp(

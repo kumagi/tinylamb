@@ -8274,12 +8274,22 @@ TEST_F(ImplementationRulesTest,
     return ts;
   };
 
+  Column u_col("uk", ValueType::kInt64);
+  u_col.SetUnsigned(true);
+  Column ci_col("ci", ValueType::kVarChar);
+  ci_col.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  Column vec_col("vk", ValueType::kBytes);
+  vec_col.SetVectorDimension(4);
   const Schema sf(
       "rf", {Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64),
-             Column("iv", ValueType::kInterval)});
+             Column("iv", ValueType::kInterval), ci_col,
+             Column("bin_s", ValueType::kVarChar),
+             Column("num", ValueType::kNumeric), u_col, vec_col});
   const Schema sd1("rd1", {Column("id", ValueType::kInt64)});
   const Schema sd2("rd2", {Column("id", ValueType::kInt64),
-                           Column("iv", ValueType::kInterval)});
+                           Column("iv", ValueType::kInterval), ci_col,
+                           Column("bin_s", ValueType::kVarChar),
+                           Column("num", ValueType::kNumeric), u_col, vec_col});
   std::vector<std::shared_ptr<Table>> owned_tables;
   auto dummy_scan = [&](const Schema& sc, size_t rows,
                         const std::vector<size_t>& ndvs) -> Plan {
@@ -8301,9 +8311,11 @@ TEST_F(ImplementationRulesTest,
         std::make_shared<FullScanPlan>(*tbl, st), std::string(sc.Name()), name);
   };
 
-  const Plan pf = dummy_scan(sf, 100000, {10000, 10000, 10000});
+  const Plan pf = dummy_scan(
+      sf, 100000, {10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000});
   const Plan pd1 = dummy_scan(sd1, 10000, {10000});
-  const Plan pd2 = dummy_scan(sd2, 6000, {6000, 6000});
+  const Plan pd2 =
+      dummy_scan(sd2, 6000, {6000, 6000, 6000, 6000, 6000, 6000, 6000});
 
   const Plan inner_join = std::make_shared<ProductPlan>(
       pf, std::vector<ColumnName>{ColumnName("rf", "k1")}, pd1,
@@ -8355,6 +8367,16 @@ TEST_F(ImplementationRulesTest,
       run_top_join(inner_join, "k2", "id", size_t{64} << 20);
   const double interval_with_rpt =
       run_top_join(inner_join, "iv", "iv", size_t{64} << 20);
+  const double ci_with_rpt =
+      run_top_join(inner_join, "ci", "ci", size_t{64} << 20);
+  const double mismatch_coll_with_rpt =
+      run_top_join(inner_join, "ci", "bin_s", size_t{64} << 20);
+  const double num_with_rpt =
+      run_top_join(inner_join, "num", "num", size_t{64} << 20);
+  const double uint_with_rpt =
+      run_top_join(inner_join, "uk", "uk", size_t{64} << 20);
+  const double vec_with_rpt =
+      run_top_join(inner_join, "vk", "vk", size_t{64} << 20);
   const double single_hop_with_rpt =
       run_top_join(pf, "k2", "id", size_t{64} << 20);
 
@@ -8363,13 +8385,30 @@ TEST_F(ImplementationRulesTest,
       run_top_join(inner_join, "k2", "id", size_t{64} << 20);
   const double interval_without_rpt =
       run_top_join(inner_join, "iv", "iv", size_t{64} << 20);
+  const double ci_without_rpt =
+      run_top_join(inner_join, "ci", "ci", size_t{64} << 20);
+  const double mismatch_coll_without_rpt =
+      run_top_join(inner_join, "ci", "bin_s", size_t{64} << 20);
+  const double num_without_rpt =
+      run_top_join(inner_join, "num", "num", size_t{64} << 20);
+  const double uint_without_rpt =
+      run_top_join(inner_join, "uk", "uk", size_t{64} << 20);
+  const double vec_without_rpt =
+      run_top_join(inner_join, "vk", "vk", size_t{64} << 20);
   const double single_hop_without_rpt =
       run_top_join(pf, "k2", "id", size_t{64} << 20);
 
-  // Multi-join probe subtree receives RPT credit when enabled.
+  // Transferable types per `rpt_transfer_pass.hpp::IsTransferableKeyType`:
+  // INT64, INTERVAL, and matching und:ci VARCHAR receive RPT credit.
   EXPECT_LT(with_rpt, without_rpt);
-  // Fail-closed: INTERVAL keys and 2-way (non-multi-join) probes get 0 credit.
-  EXPECT_DOUBLE_EQ(interval_with_rpt, interval_without_rpt);
+  EXPECT_LT(interval_with_rpt, interval_without_rpt);
+  EXPECT_LT(ci_with_rpt, ci_without_rpt);
+  // Fail-closed: NUMERIC, UINT64, VECTOR, mismatched collations, and 2-way
+  // (non-multi-join) probes get 0 credit.
+  EXPECT_DOUBLE_EQ(mismatch_coll_with_rpt, mismatch_coll_without_rpt);
+  EXPECT_DOUBLE_EQ(num_with_rpt, num_without_rpt);
+  EXPECT_DOUBLE_EQ(uint_with_rpt, uint_without_rpt);
+  EXPECT_DOUBLE_EQ(vec_with_rpt, vec_without_rpt);
   EXPECT_DOUBLE_EQ(single_hop_with_rpt, single_hop_without_rpt);
 }
 
@@ -9354,6 +9393,389 @@ TEST_F(ImplementationRulesTest,
 
   ASSERT_SUCCESS(ctx.Abort());
   db->DeleteAll();
+}
+
+TEST_F(ImplementationRulesTest,
+       TopNElidedAndIncrementalSortPreserveCostBreakdownAndStartup) {
+  const std::string suffix = RandomString();
+  const std::string tname = "topn_bd_" + suffix;
+  const Schema sc(
+      tname, {Column("a", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+              Column("b", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+              Column("v", ValueType::kInt64)});
+  {
+    TransactionContext tx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CreateTable(tx, sc).GetStatus());
+    ASSERT_SUCCESS(db_->CreateIndex(
+        tx, tname, IndexSchema("idx_a", {0}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+  TransactionContext rtx = db_->BeginReadOnlyContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl, rtx.GetTable(tname));
+  auto st = std::make_shared<TableStatistics>(sc);
+  st->Assign(100000, {ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0,
+                                                1000, {}, {}, {}, {}, 0.0),
+                      ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0,
+                                                100000, {}, {}, {}, {}, 0.0),
+                      ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0,
+                                                100000, {}, {}, {}, {}, 0.0)});
+  const Index& idx_a = tbl->GetIndex(0);
+  Plan idx_scan = std::make_shared<IndexScanPlan>(
+      *tbl, idx_a, *st, std::vector<Value>{}, std::vector<Value>{},
+      /*ascending=*/true, Expression{},
+      std::vector<ColumnName>{ColumnName(tname, "a")});
+
+  // 1. Elided TopN (ORDER BY a LIMIT 10 over IndexScan(a)): child cost
+  //    breakdown must be scaled and preserved (not zeroed out!).
+  {
+    Memo memo;
+    const GroupId gs = memo.Build({tname});
+    memo.SetTableSchemas({{tname, sc}});
+    const GroupId gt = memo.EnsureDerivedGroup({tname}, "topn_elided");
+    ASSERT_TRUE(memo.AddExpression(
+        gt, LogicalExpression{.operation = LogicalOperator::kTopN,
+                              .children = {gs},
+                              .target_list = {NamedExpression(
+                                  "a", ColumnValueExp(ColumnName(tname, "a")))},
+                              .sort_ascending = {true},
+                              .limit_count = size_t{10}}));
+
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "emit_idx", cascades::Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const cascades::Bindings&,
+            const LogicalExpression&, const std::vector<BestPlan>&,
+            const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = idx_scan,
+              .local_cost = 1000.0,
+              .estimated_rows = 100000.0,
+              .rule_name = "emit_idx",
+              .startup_cost = 10.0,
+              .has_startup_cost = true,
+              .cost_breakdown = {.startup = 10.0,
+                                 .total = 1000.0,
+                                 .cpu = 200.0,
+                                 .rand_io = 800.0},
+          }};
+        },
+        LogicalOperator::kScan));
+    impl.Add(FindRule("topn"));
+
+    RuleContext rctx;
+    rctx.tables = {{tname, tbl}};
+    rctx.statistics = {{tname, st}};
+    rctx.effective_dop = 1;
+    const cascades::RuleSet no_rules;
+    cascades::SearchEngine search(std::move(memo), no_rules);
+    const auto best = search.Optimize(gt, PhysicalProperties{}, impl, rctx);
+
+    ASSERT_TRUE(best.has_value());
+    EXPECT_EQ(best->plan->NodeKind(), PlanKind::kLimit);
+    EXPECT_GT(best->cost_breakdown.rand_io, 0.0);
+    EXPECT_GT(best->cost_breakdown.cpu, 0.0);
+    EXPECT_NEAR(best->cost_breakdown.cpu + best->cost_breakdown.rand_io,
+                best->cost, 1e-6);
+  }
+
+  // 2. IncrementalSort + Limit (ORDER BY a, b LIMIT 10 over IndexScan(a)):
+  //    preserves scaled child cost_breakdown AND sets has_startup_cost = true
+  //    with startup_cost strictly above child startup (includes first prefix
+  //    group sort work).
+  {
+    Memo memo;
+    const GroupId gs = memo.Build({tname});
+    memo.SetTableSchemas({{tname, sc}});
+    const GroupId gt = memo.EnsureDerivedGroup({tname}, "topn_inc");
+    LogicalExpression le{
+        .operation = LogicalOperator::kTopN,
+        .children = {gs},
+        .target_list = {
+            NamedExpression("a", ColumnValueExp(ColumnName(tname, "a"))),
+            NamedExpression("b", ColumnValueExp(ColumnName(tname, "b")))},
+        .sort_ascending = {true, true},
+        .limit_count = size_t{10}};
+    ASSERT_TRUE(memo.AddExpression(gt, le));
+
+    RuleContext rctx;
+    rctx.tables = {{tname, tbl}};
+    rctx.statistics = {{tname, st}};
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+
+    const auto direct_alts =
+        FindRule("topn").Apply(memo, gt, le,
+                               {BestPlan{.plan = idx_scan,
+                                         .cost = 1000.0,
+                                         .estimated_rows = 100000.0,
+                                         .group = gs,
+                                         .startup_cost = 10.0,
+                                         .cost_breakdown = {.startup = 10.0,
+                                                            .total = 1000.0,
+                                                            .cpu = 200.0,
+                                                            .rand_io = 800.0}}},
+                               PhysicalProperties{}, rctx);
+    ASSERT_EQ(direct_alts.size(), 1U);
+    EXPECT_TRUE(direct_alts[0].has_startup_cost);
+    EXPECT_GT(direct_alts[0].startup_cost, 10.0);
+    EXPECT_LE(direct_alts[0].startup_cost,
+              direct_alts[0].child_cost_override.value_or(0.0) +
+                  direct_alts[0].local_cost + 1e-6);
+
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "emit_idx", cascades::Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const cascades::Bindings&,
+            const LogicalExpression&, const std::vector<BestPlan>&,
+            const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{
+              .plan = idx_scan,
+              .local_cost = 1000.0,
+              .estimated_rows = 100000.0,
+              .rule_name = "emit_idx",
+              .startup_cost = 10.0,
+              .has_startup_cost = true,
+              .cost_breakdown = {.startup = 10.0,
+                                 .total = 1000.0,
+                                 .cpu = 200.0,
+                                 .rand_io = 800.0},
+          }};
+        },
+        LogicalOperator::kScan));
+    impl.Add(FindRule("topn"));
+    const cascades::RuleSet no_rules;
+    cascades::SearchEngine search(std::move(memo), no_rules);
+    const auto best = search.Optimize(gt, PhysicalProperties{}, impl, rctx);
+
+    ASSERT_TRUE(best.has_value());
+    EXPECT_EQ(best->plan->NodeKind(), PlanKind::kLimit);
+    EXPECT_GT(best->cost_breakdown.rand_io, 0.0);
+    EXPECT_GT(best->cost_breakdown.cpu, 0.0);
+    EXPECT_GT(best->startup_cost, 10.0);
+  }
+  ASSERT_SUCCESS(rtx.Abort());
+}
+
+TEST_F(ImplementationRulesTest, CteAnchorInlineSetsStartupCostFromConsumer) {
+  const Schema sc("t", {Column("a", ValueType::kInt64)});
+  Plan prod_plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  Plan cons_plan = std::make_shared<ValuesPlan>(sc, std::vector<Row>{});
+  Memo memo;
+  const GroupId g_prod = memo.Build({"t"});
+  const GroupId g_cons = memo.EnsureDerivedGroup({"t"}, "cons");
+  const GroupId g_anchor = memo.EnsureDerivedGroup({"t"}, "anchor");
+  LogicalExpression le{.operation = LogicalOperator::kCteAnchor,
+                       .children = {g_prod, g_cons},
+                       .cte_id = plan_ir::CteId{1}};
+
+  const BestPlan cons_bp{
+      .plan = cons_plan,
+      .cost = 250.0,
+      .estimated_rows = 100.0,
+      .group = g_cons,
+      .startup_cost = 42.5,
+      .cost_breakdown = {.startup = 42.5, .total = 250.0, .cpu = 250.0}};
+
+  // Branch 1: forced-inline (`ch[0].plan == nullptr`).
+  const auto alts_null_prod = FindRule("cte").Apply(
+      memo, g_anchor, le, {BestPlan{.plan = nullptr, .group = g_prod}, cons_bp},
+      PhysicalProperties{}, RuleContext::Empty());
+  ASSERT_EQ(alts_null_prod.size(), 1U);
+  EXPECT_EQ(alts_null_prod[0].rule_name, "cte_anchor_inline");
+  EXPECT_TRUE(alts_null_prod[0].has_startup_cost);
+  EXPECT_DOUBLE_EQ(alts_null_prod[0].startup_cost, 42.5);
+
+  // Branch 2: producer materialized but consumer uses == 0 (all sites inlined).
+  const auto alts_zero_uses =
+      FindRule("cte").Apply(memo, g_anchor, le,
+                            {BestPlan{.plan = prod_plan,
+                                      .cost = 999.0,
+                                      .estimated_rows = 500.0,
+                                      .group = g_prod,
+                                      .startup_cost = 500.0},
+                             cons_bp},
+                            PhysicalProperties{}, RuleContext::Empty());
+  ASSERT_EQ(alts_zero_uses.size(), 1U);
+  EXPECT_EQ(alts_zero_uses[0].rule_name, "cte_anchor_inline");
+  EXPECT_TRUE(alts_zero_uses[0].has_startup_cost);
+  EXPECT_DOUBLE_EQ(alts_zero_uses[0].startup_cost, 42.5);
+}
+
+TEST_F(ImplementationRulesTest,
+       SharedTopKFenceGuardsRowFiltersPeeksAndNonParallelScans) {
+  const std::string suffix = RandomString();
+  const std::string tname = "tkf_guard_" + suffix;
+  TransactionContext tx = db_->BeginContext();
+  const Schema sc(
+      tname, {Column("k", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+              Column("v", ValueType::kInt64)});
+  ASSIGN_OR_ASSERT_FAIL(Table, tbl, db_->CreateTable(tx, sc));
+  ASSERT_SUCCESS(tx.PreCommit());
+
+  TableStatistics st(sc);
+  st.Assign(100000, {ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0,
+                                               100000, {}, {}, {}, {}, 0.0),
+                     ColumnStats::FromRawParts(ValueType::kInt64, 100000, 0,
+                                               100000, {}, {}, {}, {}, 0.0)});
+  const Plan direct = std::make_shared<FullScanPlan>(tbl, st);
+  const Plan peeked = std::make_shared<FullScanPlan>(
+      tbl, st,
+      std::vector<IntegerPeekCompare>{IntegerPeekCompare{
+          .column = 1, .op = BinaryOperation::kGreaterThan, .constant = 5}});
+  auto search_idx_scan = std::make_shared<FullScanPlan>(tbl, st);
+  search_idx_scan->SetSearchIndexChoice(FullScanPlan::SearchIndexChoice{
+      .index_pos = 0, .index_name = "sidx", .query = "abc", .exact = false});
+  const Plan locked = std::make_shared<FullScanPlan>(
+      tbl, st, std::numeric_limits<size_t>::max(), /*lock_rows=*/true);
+  const Plan renamed =
+      std::make_shared<RelationRenamePlan>(direct, "alias_t", tname);
+
+  auto topn_cost = [&](const Plan& child, const std::string& rel_name) {
+    Memo memo;
+    const GroupId g = memo.Build({rel_name});
+    LogicalExpression le{.operation = LogicalOperator::kTopN,
+                         .children = {g},
+                         .target_list = {NamedExpression(
+                             "k", ColumnValueExp(ColumnName(rel_name, "k")))},
+                         .sort_ascending = {true},
+                         .limit_count = size_t{10}};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    const auto alts = FindRule("topn").Apply(
+        memo, g, le,
+        {BestPlan{.plan = child, .estimated_rows = 100000.0, .group = g}},
+        PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts[0].local_cost;
+  };
+
+  const double direct_cost = topn_cost(direct, tname);
+  const double peeked_cost = topn_cost(peeked, tname);
+  const double search_cost = topn_cost(search_idx_scan, tname);
+  const double locked_cost = topn_cost(locked, tname);
+  const double renamed_cost = topn_cost(renamed, "alias_t");
+
+  // Direct unfiltered parallel FullScan gets SharedTopKFence discount.
+  EXPECT_LT(direct_cost, peeked_cost);
+  // Peeks, search-index filters, lock_rows, and non-empty RelationRename
+  // (RenameOp prevents out->operators.empty()) all fail closed identically.
+  EXPECT_DOUBLE_EQ(peeked_cost, search_cost);
+  EXPECT_DOUBLE_EQ(peeked_cost, locked_cost);
+  EXPECT_DOUBLE_EQ(peeked_cost, renamed_cost);
+}
+
+TEST_F(ImplementationRulesTest, GroupJoinFuseExcludesNonCompactAggregates) {
+  const std::string suffix = RandomString();
+  TransactionContext tx = db_->BeginContext();
+  const Schema fact_sc(
+      "gjnc_f_" + suffix,
+      {Column("dim_id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+       Column("tag", ValueType::kVarChar),
+       Column("val", ValueType::kInt64, Constraint(Constraint::kNotNull))});
+  std::vector<Column> dim_cols{
+      Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+      Column("cat", ValueType::kVarChar)};
+  for (int i = 0; i < 16; ++i) {
+    dim_cols.emplace_back("k" + std::to_string(i), ValueType::kInt64);
+  }
+  const Schema dim_sc("gjnc_d_" + suffix, std::move(dim_cols));
+  ASSIGN_OR_ASSERT_FAIL(Table, ft, db_->CreateTable(tx, fact_sc));
+  ASSIGN_OR_ASSERT_FAIL(Table, dt, db_->CreateTable(tx, dim_sc));
+  ASSERT_SUCCESS(tx.PreCommit());
+
+  auto make_stats = [](const Schema& sc, size_t rows, size_t ndv) {
+    TableStatistics ts(sc);
+    std::vector<ColumnStats> cols;
+    cols.reserve(sc.ColumnCount());
+    for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+      cols.push_back(ColumnStats::FromRawParts(sc.GetColumn(i).Type(), rows, 0,
+                                               ndv, {}, {}, {}, {}, 0.0));
+    }
+    ts.Assign(rows, std::move(cols));
+    return ts;
+  };
+  const Plan f_scan = std::make_shared<RelationRenamePlan>(
+      std::make_shared<FullScanPlan>(ft, make_stats(fact_sc, 100000, 1000)),
+      "f", std::string(fact_sc.Name()));
+  const Plan d_scan = std::make_shared<RelationRenamePlan>(
+      std::make_shared<FullScanPlan>(dt, make_stats(dim_sc, 1000, 1000)), "d",
+      std::string(dim_sc.Name()));
+  const Plan hj_mem = std::make_shared<ProductPlan>(
+      f_scan, std::vector<ColumnName>{ColumnName("f", "dim_id")}, d_scan,
+      std::vector<ColumnName>{ColumnName("d", "id")}, HashJoinMode::kInMemory,
+      JoinKind::kInner, size_t{100000});
+  const Plan hj_hyb = std::make_shared<ProductPlan>(
+      f_scan, std::vector<ColumnName>{ColumnName("f", "dim_id")}, d_scan,
+      std::vector<ColumnName>{ColumnName("d", "id")}, HashJoinMode::kHybrid,
+      JoinKind::kInner, size_t{100000});
+
+  auto agg_cost = [&](const Plan& child, const std::vector<Expression>& gkeys,
+                      const Expression& agg_expr) {
+    Memo memo;
+    const GroupId gj = memo.Build({"f", "d"});
+    const GroupId ga = memo.EnsureDerivedGroup({"f", "d"}, "agg");
+    std::vector<NamedExpression> targets;
+    for (size_t i = 0; i < gkeys.size(); ++i) {
+      targets.emplace_back("g" + std::to_string(i), gkeys[i]);
+    }
+    targets.emplace_back("a", agg_expr);
+    LogicalExpression le{.operation = LogicalOperator::kAggregation,
+                         .children = {gj},
+                         .target_list = std::move(targets),
+                         .grouping_sets = gkeys};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 20;
+    const auto alts =
+        FindRule("aggregation")
+            .Apply(memo, ga, le,
+                   {BestPlan{
+                       .plan = child, .estimated_rows = 100000.0, .group = gj}},
+                   PhysicalProperties{}, rctx);
+    EXPECT_FALSE(alts.empty());
+    return alts[0].local_cost;
+  };
+
+  const std::vector<Expression> id_key{ColumnValueExp(ColumnName("d", "id"))};
+  const Expression sum_compact = AggregateExpressionExp(
+      AggregationType::kSum, ColumnValueExp(ColumnName("f", "val")), false);
+  const Expression string_agg =
+      AggregateExpressionExp(AggregationType::kStringAgg,
+                             ColumnValueExp(ColumnName("f", "tag")), false);
+  const Expression array_agg =
+      AggregateExpressionExp(AggregationType::kArrayAgg,
+                             ColumnValueExp(ColumnName("f", "val")), false);
+  auto filtered_sum_node = std::make_shared<AggregateExpression>(
+      AggregationType::kSum, ColumnValueExp(ColumnName("f", "val")), false);
+  filtered_sum_node->SetWhereFilter(BinaryExpressionExp(
+      ColumnValueExp(ColumnName("f", "val")), BinaryOperation::kGreaterThan,
+      ConstantValueExp(Value(int64_t{0}))));
+  const Expression filtered_sum = filtered_sum_node;
+
+  // Compact SUM gets GroupJoinFuse discount (hj_mem < hj_hyb).
+  EXPECT_LT(agg_cost(hj_mem, id_key, sum_compact),
+            agg_cost(hj_hyb, id_key, sum_compact));
+  // Non-compact STRING_AGG, ARRAY_AGG, and FILTER (WHERE) must fail closed
+  // (no GroupJoinFuse/SurrogateDim discount: hj_mem == hj_hyb).
+  EXPECT_DOUBLE_EQ(agg_cost(hj_mem, id_key, string_agg),
+                   agg_cost(hj_hyb, id_key, string_agg));
+  EXPECT_DOUBLE_EQ(agg_cost(hj_mem, id_key, array_agg),
+                   agg_cost(hj_hyb, id_key, array_agg));
+  EXPECT_DOUBLE_EQ(agg_cost(hj_mem, id_key, filtered_sum),
+                   agg_cost(hj_hyb, id_key, filtered_sum));
+
+  // > 16 group keys (exceeds CompactState::kMaxCompactKeys == 16) must also
+  // fail closed (no SurrogateDim/GroupJoinFuse discount).
+  std::vector<Expression> seventeen_keys{ColumnValueExp(ColumnName("d", "id"))};
+  for (int i = 0; i < 16; ++i) {
+    seventeen_keys.push_back(
+        ColumnValueExp(ColumnName("d", "k" + std::to_string(i))));
+  }
+  EXPECT_DOUBLE_EQ(agg_cost(hj_mem, seventeen_keys, sum_compact),
+                   agg_cost(hj_hyb, seventeen_keys, sum_compact));
 }
 
 }  // namespace
