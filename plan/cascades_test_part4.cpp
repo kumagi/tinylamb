@@ -26,11 +26,15 @@
 #include "plan/join_order/dphyp.hpp"
 #include "plan/normalize/pass_manager.hpp"
 #include "plan/normalize/rbo_passes.hpp"
+#include "plan/order_util.hpp"
 #include "plan/product_plan.hpp"
+#include "plan/relation_rename_plan.hpp"
+#include "plan/sample_plan.hpp"
 #include "plan/search/order_fsm.hpp"
 #include "plan/selection_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "plan/vector_search_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "table/stats/extended_stats.hpp"
 #include "table/stats/lp_bound.hpp"
@@ -10689,6 +10693,206 @@ TEST(CascadesTest, TopDownDemandDrivenSearchSkipsExploringPrunedSubtrees) {
 
   EXPECT_EQ(unpruned_fires, 1U);
   EXPECT_DOUBLE_EQ(unpruned_best, 4.0);
+}
+
+TEST(CascadesTest, SharedCteOrderingNeverOmitsSortEnforcer) {
+  const Schema base_sc(
+      "t", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+  const Schema cte_sc(
+      "c", {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64)});
+
+  auto make_sorted_rename = [&](bool shared_cte) {
+    Plan values = std::make_shared<ValuesPlan>(base_sc, std::vector<Row>{});
+    Plan sorted = MakeSortPlan(
+        std::move(values),
+        std::vector<SortKey>{SortKey{ColumnValueExp(ColumnName("t", "a")), true,
+                                     std::nullopt, Collation::kNone}},
+        100.0);
+    auto rename =
+        std::make_shared<RelationRenamePlan>(std::move(sorted), "c", "t");
+    rename->SetSharedCte(shared_cte);
+    return rename;
+  };
+
+  auto shared_rename = make_sorted_rename(/*shared_cte=*/true);
+  auto plain_rename = make_sorted_rename(/*shared_cte=*/false);
+
+  Memo memo_check;
+  const GroupId gc = memo_check.Build({"c"});
+  memo_check.SetTableSchemas({{"c", cte_sc}});
+
+  std::vector<OrderAtom> shared_atoms;
+  EXPECT_FALSE(ExtractProvidedOrderAtoms(memo_check, memo_check.Get(gc),
+                                         *shared_rename, &shared_atoms));
+  EXPECT_TRUE(shared_atoms.empty());
+  EXPECT_FALSE(OrderCollationFastPathSafe(*shared_rename));
+
+  std::vector<OrderAtom> plain_atoms;
+  EXPECT_TRUE(ExtractProvidedOrderAtoms(memo_check, memo_check.Get(gc),
+                                        *plain_rename, &plain_atoms));
+  ASSERT_EQ(plain_atoms.size(), 1U);
+  EXPECT_EQ(plain_atoms[0].column,
+            memo_check.ResolveColumnId(ColumnName("c", "a")));
+  EXPECT_TRUE(OrderCollationFastPathSafe(*plain_rename));
+
+  auto optimize_ordered = [&](const Plan& leaf_plan) {
+    Memo memo;
+    const GroupId root = memo.Build({"c"});
+    memo.SetTableSchemas({{"c", cte_sc}});
+    ImplementationRuleSet impl;
+    impl.Add(ImplementationRule(
+        "emit_cte_leaf", Pattern::Op(LogicalOperator::kScan, {}),
+        [&](GroupId, const Memo&, const Bindings&, const LogicalExpression&,
+            const std::vector<BestPlan>&, const PhysicalProperties&,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          return {PlanAlternative{.plan = leaf_plan,
+                                  .local_cost = 10.0,
+                                  .estimated_rows = 100.0,
+                                  .rule_name = "emit_cte_leaf",
+                                  .cost_breakdown = {.seq_io = 10.0}}};
+        },
+        LogicalOperator::kScan));
+    PhysicalProperties req;
+    req.ordering = {ColumnName("c", "a")};
+    req.sort_ascending = {true};
+    req.ordering_required = true;
+    const RuleSet no_rules;
+    SearchEngine search(std::move(memo), no_rules);
+    return search.Optimize(root, req, impl, RuleContext::Empty());
+  };
+
+  const auto shared_best = optimize_ordered(shared_rename);
+  ASSERT_TRUE(shared_best.has_value());
+  ASSERT_NE(shared_best->plan, nullptr);
+  EXPECT_EQ(shared_best->plan->NodeKind(), PlanKind::kSort);
+
+  const auto plain_best = optimize_ordered(plain_rename);
+  ASSERT_TRUE(plain_best.has_value());
+  ASSERT_NE(plain_best->plan, nullptr);
+  EXPECT_EQ(plain_best->plan->NodeKind(), PlanKind::kRelationRename);
+}
+
+TEST(CascadesTest, OrderCollationFastPathSafeHandlesProductSampleVectorSearch) {
+  const std::string suffix = RandomString();
+  auto db = Database::Create("order_util_" + suffix).MoveValue();
+  const Schema lsc(
+      "l", {Column("id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+            Column("v", ValueType::kInt64)});
+  const Schema rsc(
+      "r", {Column("id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+            Column("x", ValueType::kInt64)});
+  Column vec_col("emb", ValueType::kBytes);
+  vec_col.SetVectorDimension(4);
+  const Schema vsc(
+      "vt", {Column("id", ValueType::kInt64, Constraint(Constraint::kNotNull)),
+             vec_col});
+  {
+    TransactionContext tx = db->BeginContext();
+    ASSIGN_OR_ASSERT_FAIL(Table, tl, db->CreateTable(tx, lsc));
+    ASSIGN_OR_ASSERT_FAIL(Table, tr, db->CreateTable(tx, rsc));
+    ASSIGN_OR_ASSERT_FAIL(Table, tv, db->CreateTable(tx, vsc));
+    for (int64_t i = 1; i <= 8; ++i) {
+      ASSERT_SUCCESS(
+          tl.Insert(tx.txn_, Row({Value(i), Value(i * 10)})).GetStatus());
+      ASSERT_SUCCESS(
+          tr.Insert(tx.txn_, Row({Value(i), Value(i * 20)})).GetStatus());
+    }
+    ASSERT_SUCCESS(db->CreateIndex(
+        tx, "l", IndexSchema("pk_l", {0}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(db->CreateIndex(
+        tx, "r", IndexSchema("pk_r", {0}, {}, IndexMode::kUnique)));
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "l"));
+    ASSERT_SUCCESS(db->RefreshStatistics(tx, "r"));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  {
+    TransactionContext rtx = db->BeginReadOnlyContext();
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tl, rtx.GetTable("l"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tr, rtx.GetTable("r"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tv, rtx.GetTable("vt"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, stl,
+                          rtx.GetStats("l"));
+    ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<TableStatistics>, str,
+                          rtx.GetStats("r"));
+
+    Plan clustered_fs = std::make_shared<FullScanPlan>(*tl, *stl);
+    ASSERT_TRUE(static_cast<const FullScanPlan&>(*clustered_fs)
+                    .ReportsClusteredOrder());
+    EXPECT_FALSE(OrderCollationFastPathSafe(*clustered_fs));
+
+    Plan sorted_left = MakeSortPlan(
+        clustered_fs,
+        std::vector<SortKey>{SortKey{ColumnValueExp(ColumnName("l", "id")),
+                                     true, std::nullopt, Collation::kNone}},
+        8.0);
+    EXPECT_TRUE(OrderCollationFastPathSafe(*sorted_left));
+
+    const Index& r_idx = tr->GetIndex(0);
+    Plan lookup_over_clustered = std::make_shared<ProductPlan>(
+        clustered_fs, std::vector<ColumnName>{ColumnName("l", "id")}, *tr,
+        r_idx, std::vector<ColumnName>{ColumnName("r", "id")}, *str, size_t{8});
+    Plan lookup_over_sorted = std::make_shared<ProductPlan>(
+        sorted_left, std::vector<ColumnName>{ColumnName("l", "id")}, *tr, r_idx,
+        std::vector<ColumnName>{ColumnName("r", "id")}, *str, size_t{8});
+    Plan hash_join = std::make_shared<ProductPlan>(
+        sorted_left, std::vector<ColumnName>{ColumnName("l", "id")},
+        std::make_shared<FullScanPlan>(*tr, *str),
+        std::vector<ColumnName>{ColumnName("r", "id")}, HashJoinMode::kInMemory,
+        JoinKind::kInner, size_t{8});
+
+    EXPECT_FALSE(OrderCollationFastPathSafe(*lookup_over_clustered));
+    EXPECT_TRUE(OrderCollationFastPathSafe(*lookup_over_sorted));
+    EXPECT_FALSE(OrderCollationFastPathSafe(*hash_join));
+
+    TableSampleSpec res_spec;
+    res_spec.method = TableSampleMethod::kReservoir;
+    res_spec.unit = TableSampleUnit::kRows;
+    res_spec.size = ConstantValueExp(Value(int64_t{4}));
+    TableSampleSpec sys_spec;
+    sys_spec.method = TableSampleMethod::kSystem;
+    sys_spec.unit = TableSampleUnit::kPercent;
+    sys_spec.size = ConstantValueExp(Value(50.0));
+    TableSampleSpec bern_spec;
+    bern_spec.method = TableSampleMethod::kBernoulli;
+    bern_spec.unit = TableSampleUnit::kPercent;
+    bern_spec.size = ConstantValueExp(Value(50.0));
+    Plan sample_res = std::make_shared<SamplePlan>(sorted_left, res_spec);
+    Plan sample_sys = std::make_shared<SamplePlan>(sorted_left, sys_spec);
+    Plan sample_bern_sorted =
+        std::make_shared<SamplePlan>(sorted_left, bern_spec);
+    Plan sample_bern_clustered =
+        std::make_shared<SamplePlan>(clustered_fs, bern_spec);
+
+    EXPECT_FALSE(OrderCollationFastPathSafe(*sample_res));
+    EXPECT_FALSE(OrderCollationFastPathSafe(*sample_sys));
+    EXPECT_TRUE(OrderCollationFastPathSafe(*sample_bern_sorted));
+    EXPECT_FALSE(OrderCollationFastPathSafe(*sample_bern_clustered));
+
+    const float raw_vec[4] = {1.0F, 0.0F, 0.0F, 0.0F};
+    TableStatistics vst(vsc);
+    Plan vs = std::make_shared<VectorSearchPlan>(
+        *tv, vst, "vt", "idx_v", "emb", size_t{1},
+        Value::VectorFromPayload(std::string_view(
+            reinterpret_cast<const char*>(raw_vec), sizeof(raw_vec))),
+        size_t{5}, size_t{16});
+    EXPECT_TRUE(OrderCollationFastPathSafe(*vs));
+
+    Memo vmemo;
+    const GroupId vg = vmemo.Build({"vt"});
+    vmemo.SetTableSchemas({{"vt", vs->GetSchema()}});
+    std::vector<OrderAtom> vs_atoms;
+    EXPECT_TRUE(
+        ExtractProvidedOrderAtoms(vmemo, vmemo.Get(vg), *vs, &vs_atoms));
+    ASSERT_EQ(vs_atoms.size(), 1U);
+    EXPECT_EQ(vs_atoms[0].column,
+              vmemo.ResolveColumnId(ColumnName("vt", "distance")));
+    EXPECT_TRUE(vs_atoms[0].ascending);
+    EXPECT_FALSE(vs_atoms[0].nulls_first);
+
+    ASSERT_SUCCESS(rtx.Abort());
+  }
+  db->DeleteAll();
 }
 
 }  // namespace tinylamb::cascades

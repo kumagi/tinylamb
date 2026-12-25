@@ -60,6 +60,7 @@
 #include "plan/join_ce.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
+#include "plan/order_util.hpp"
 #include "plan/output_statistics.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
@@ -73,6 +74,7 @@
 #include "plan/sort_distinct_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/topn_plan.hpp"
+#include "plan/vector_search_plan.hpp"
 #include "plan/window_plan.hpp"
 #include "table/table.hpp"
 #include "table/table_statistics.hpp"
@@ -1322,342 +1324,6 @@ std::vector<std::vector<PP>> CandidateChildProps(const Memo& m, GroupId grp_id,
   return sets;
 }
 
-bool ExtractProvidedOrderingImpl(const Memo& memo, const Group& grp,
-                                 const PlanBase& plan,
-                                 std::vector<ColumnOrderKeySpec>* out) {
-  auto resolve_expr_key = [&](const Expr& expr, bool asc,
-                              std::optional<bool> nf, Collation coll) -> bool {
-    const ExpressionBase* u = coll != Collation::kNone
-                                  ? plan_detail::UnwrapCollateKey(expr)
-                                  : expr.get();
-    if (!u || u->Type() != TT::kColumnValue) {
-      return false;
-    }
-    const auto cid = memo.ResolveColumnId(u->AsColumnValue().GetColumnName(),
-                                          &grp.relations);
-    if (!cid.has_value()) {
-      return false;
-    }
-    out->push_back(ColumnOrderKeySpec{*cid, asc, nf, coll});
-    return true;
-  };
-  auto extract_sort_keys = [&](const std::vector<SortKey>& keys) {
-    for (const SortKey& k : keys) {
-      if (!resolve_expr_key(k.expression, k.ascending, k.nulls_first,
-                            k.collation)) {
-        break;
-      }
-    }
-    return !out->empty();
-  };
-  switch (plan.NodeKind()) {
-    case PlanKind::kSort:
-      return extract_sort_keys(static_cast<const SortPlan&>(plan).Keys());
-    case PlanKind::kIncrementalSort: {
-      const auto& is = static_cast<const IncrementalSortPlan&>(plan);
-      if (!extract_sort_keys(is.PrefixKeys())) {
-        return false;
-      }
-      if (out->size() == is.PrefixKeys().size()) {
-        extract_sort_keys(is.SuffixKeys());
-      }
-      return true;
-    }
-    case PlanKind::kTopN: {
-      const auto& tn = static_cast<const TopNPlan&>(plan);
-      for (const TopNKey& k : tn.Keys()) {
-        if (!resolve_expr_key(k.expression, k.ascending, k.nulls_first,
-                              k.collation)) {
-          break;
-        }
-      }
-      return !out->empty();
-    }
-    case PlanKind::kSetOperation:
-      return extract_sort_keys(
-          static_cast<const SetOperationPlan&>(plan).OrderKeys());
-    case PlanKind::kAggregation: {
-      const auto& agg = static_cast<const AggregationPlan&>(plan);
-      if (agg.Strategy() != AggregationStrategy::kStream) {
-        return false;
-      }
-      const auto& gks = agg.GroupKeys();
-      for (size_t i = 0; i < gks.size(); ++i) {
-        if (!resolve_expr_key(gks[i].expression, true, true,
-                              agg.OrderCollationAt(i))) {
-          break;
-        }
-      }
-      return !out->empty();
-    }
-    case PlanKind::kMergeJoin: {
-      const auto& mj = static_cast<const MergeJoinPlan&>(plan);
-      if (IsRightOuterJoinKind(mj.Kind()) || IsFullOuterJoinKind(mj.Kind()) ||
-          !mj.Left()) {
-        return false;
-      }
-      std::vector<ColumnOrderKeySpec> left_ord;
-      if (!ExtractProvidedOrderingImpl(memo, grp, *mj.Left(), &left_ord)) {
-        return false;
-      }
-      const auto& lkeys = mj.LeftKeys();
-      const size_t n = std::min(left_ord.size(), lkeys.size());
-      for (size_t i = 0; i < n; ++i) {
-        const auto lcid = memo.ResolveColumnId(lkeys[i], &grp.relations);
-        if (!lcid.has_value() || left_ord[i].column != *lcid ||
-            left_ord[i].ascending != mj.IsKeyAscending(i)) {
-          break;
-        }
-        out->push_back(left_ord[i]);
-      }
-      return !out->empty();
-    }
-    case PlanKind::kBandJoin: {
-      const auto& bj = static_cast<const BandJoinPlan&>(plan);
-      if (bj.IsIeJoin() || IsLeftOuterJoinKind(bj.Kind()) ||
-          IsRightOuterJoinKind(bj.Kind()) || IsFullOuterJoinKind(bj.Kind()) ||
-          bj.Kind() == JoinKind::kSingle || bj.LeftKeys().empty() ||
-          !bj.Left()) {
-        return false;
-      }
-      std::vector<ColumnOrderKeySpec> left_ord;
-      if (!ExtractProvidedOrderingImpl(memo, grp, *bj.Left(), &left_ord) ||
-          left_ord.empty()) {
-        return false;
-      }
-      const auto lcid =
-          memo.ResolveColumnId(bj.LeftKeys().front(), &grp.relations);
-      if (!lcid.has_value() || left_ord[0].column != *lcid ||
-          !left_ord[0].ascending) {
-        return false;
-      }
-      out->push_back(left_ord[0]);
-      return true;
-    }
-    case PlanKind::kFullScan: {
-      const auto& fs = static_cast<const FullScanPlan&>(plan);
-      if (!fs.ReportsClusteredOrder()) {
-        return false;
-      }
-      const slot_t col_slot = fs.ClusteredColumn();
-      const Schema& tsc = fs.ScanSource()->GetSchema();
-      if (col_slot >= tsc.ColumnCount()) {
-        return false;
-      }
-      const Column& col = tsc.GetColumn(col_slot);
-      const Col cname = col.Name();
-      auto cid = memo.ResolveColumnId(cname, &grp.relations);
-      if (!cid.has_value() && grp.relations.size() == 1) {
-        cid = memo.ResolveColumnId(Col(grp.relations.front(), cname.name),
-                                   &grp.relations);
-      }
-      if (!cid.has_value()) {
-        return false;
-      }
-      const Collation coll =
-          col.GetCollation() ==
-                  static_cast<uint8_t>(Collation::kCaseInsensitive)
-              ? Collation::kCaseInsensitive
-              : Collation::kNone;
-      out->push_back(ColumnOrderKeySpec{*cid, true, true, coll});
-      return true;
-    }
-    case PlanKind::kIndexScan:
-    case PlanKind::kIndexOnlyScan: {
-      const Table* tbl = plan.ScanSource();
-      if (tbl == nullptr) {
-        return false;
-      }
-      const Index& idx =
-          plan.NodeKind() == PlanKind::kIndexScan
-              ? static_cast<const IndexScanPlan&>(plan).GetIndex()
-              : static_cast<const IndexOnlyScanPlan&>(plan).GetIndex();
-      const bool asc =
-          plan.NodeKind() == PlanKind::kIndexScan
-              ? static_cast<const IndexScanPlan&>(plan).IsAscending()
-              : static_cast<const IndexOnlyScanPlan&>(plan).IsAscending();
-      const Schema& tsc = tbl->GetSchema();
-      std::vector<Expr> pexprs;
-      std::vector<bool> pasc;
-      std::vector<std::optional<bool>> pnf;
-      for (size_t i = 0; i < idx.sc_.key_.size(); ++i) {
-        const slot_t slot = idx.sc_.key_[i];
-        if (slot >= tsc.ColumnCount()) {
-          break;
-        }
-        const Col cname = tsc.GetColumn(slot).Name();
-        pexprs.push_back(ColumnValueExp(cname));
-        pasc.push_back(asc);
-        pnf.push_back(asc);
-        if (!plan.IsOrderedBy(pexprs, pasc, pnf)) {
-          break;
-        }
-        auto cid = memo.ResolveColumnId(cname, &grp.relations);
-        if (!cid.has_value() && grp.relations.size() == 1) {
-          cid = memo.ResolveColumnId(Col(grp.relations.front(), cname.name),
-                                     &grp.relations);
-        }
-        if (!cid.has_value()) {
-          break;
-        }
-        const Column& kcol = tsc.GetColumn(slot);
-        const Collation kcoll =
-            (idx.sc_.KeyCollation(i) == Collation::kCaseInsensitive ||
-             kcol.GetCollation() ==
-                 static_cast<uint8_t>(Collation::kCaseInsensitive))
-                ? Collation::kCaseInsensitive
-                : Collation::kNone;
-        out->push_back(ColumnOrderKeySpec{*cid, asc, asc, kcoll});
-      }
-      return !out->empty();
-    }
-    case PlanKind::kSkipScanDistinct: {
-      const auto& ss = static_cast<const SkipScanDistinctPlan&>(plan);
-      if (!ss.IsAscending() || ss.SelectItems().empty() ||
-          !IsCol(ss.SelectItems()[0].expression)) {
-        return false;
-      }
-      const Expr& key_expr = ss.SelectItems()[0].expression;
-      if (!ss.IsOrderedBy({key_expr}, {true}, {true})) {
-        return false;
-      }
-      const Collation expr_coll =
-          CollationOfExpression(key_expr, ss.GetSchema());
-      const Collation idx_coll = ss.GetIndex().sc_.key_.empty()
-                                     ? Collation::kNone
-                                     : ss.GetIndex().sc_.KeyCollation(0);
-      const Collation coll = (expr_coll == Collation::kCaseInsensitive ||
-                              idx_coll == Collation::kCaseInsensitive)
-                                 ? Collation::kCaseInsensitive
-                                 : Collation::kNone;
-      return resolve_expr_key(key_expr, true, true, coll);
-    }
-    case PlanKind::kSelection: {
-      const auto& s = static_cast<const SelectionPlan&>(plan);
-      return s.Src() && ExtractProvidedOrderingImpl(memo, grp, *s.Src(), out);
-    }
-    case PlanKind::kLimit: {
-      const auto& l = static_cast<const LimitPlan&>(plan);
-      return l.Src() && ExtractProvidedOrderingImpl(memo, grp, *l.Src(), out);
-    }
-    case PlanKind::kSortDistinct: {
-      const auto& sd = static_cast<const SortDistinctPlan&>(plan);
-      return sd.Child() &&
-             ExtractProvidedOrderingImpl(memo, grp, *sd.Child(), out);
-    }
-    case PlanKind::kWindow: {
-      const auto& w = static_cast<const WindowPlan&>(plan);
-      return !w.SpillCapable() && w.GetSource() &&
-             ExtractProvidedOrderingImpl(memo, grp, *w.GetSource(), out);
-    }
-    case PlanKind::kRelationRename: {
-      const auto& rr = static_cast<const RelationRenamePlan&>(plan);
-      return rr.GetSource() &&
-             ExtractProvidedOrderingImpl(memo, grp, *rr.GetSource(), out);
-    }
-    case PlanKind::kProjection: {
-      const auto& pr = static_cast<const ProjectionPlan&>(plan);
-      if (!pr.GetSource()) {
-        return false;
-      }
-      std::vector<ColumnOrderKeySpec> child_ord;
-      if (!ExtractProvidedOrderingImpl(memo, grp, *pr.GetSource(),
-                                       &child_ord)) {
-        return false;
-      }
-      const auto& cols = pr.Columns();
-      const Schema& psc = pr.GetSchema();
-      for (const ColumnOrderKeySpec& ck : child_ord) {
-        bool mapped = false;
-        for (size_t i = 0; i < cols.size(); ++i) {
-          if (!IsCol(cols[i].expression)) {
-            continue;
-          }
-          const Col& src_col = ColOf(cols[i].expression);
-          auto resolve_proj_col =
-              [&](const Col& c) -> std::optional<plan_ir::ColumnId> {
-            auto id = memo.ResolveColumnId(c, &grp.relations);
-            if (!id.has_value() && !c.schema.empty() &&
-                grp.relations.size() == 1) {
-              const std::string& rel = grp.relations.front();
-              const auto& tschemas = memo.GetTableSchemas();
-              if (const auto sit = tschemas.find(rel);
-                  sit != tschemas.end() &&
-                  IdentifierEquals(sit->second.Name(), c.schema)) {
-                id = memo.ResolveColumnId(Col(rel, c.name), &grp.relations);
-              }
-            }
-            return id;
-          };
-          const auto src_id = resolve_proj_col(src_col);
-          if (!src_id.has_value() || *src_id != ck.column) {
-            continue;
-          }
-          const Col out_col = i < psc.ColumnCount() ? psc.GetColumn(i).Name()
-                                                    : Col("", cols[i].name);
-          if (const auto out_id = resolve_proj_col(out_col)) {
-            out->push_back(ColumnOrderKeySpec{*out_id, ck.ascending,
-                                              ck.nulls_first, ck.collation});
-            mapped = true;
-            break;
-          }
-        }
-        if (!mapped) {
-          break;
-        }
-      }
-      return !out->empty();
-    }
-    default:
-      return false;
-  }
-}
-
-bool OrderCollationFastPathSafe(const PlanBase& plan) noexcept {
-  const PlanBase* cur = &plan;
-  for (size_t depth = 0; cur != nullptr && depth < 64; ++depth) {
-    switch (cur->NodeKind()) {
-      case PlanKind::kFullScan:
-      case PlanKind::kSkipScanDistinct:
-        return false;
-      case PlanKind::kSelection:
-        cur = static_cast<const SelectionPlan*>(cur)->Src().get();
-        break;
-      case PlanKind::kLimit:
-        cur = static_cast<const LimitPlan*>(cur)->Src().get();
-        break;
-      case PlanKind::kSortDistinct:
-        cur = static_cast<const SortDistinctPlan*>(cur)->Child().get();
-        break;
-      case PlanKind::kWindow:
-        cur = static_cast<const WindowPlan*>(cur)->GetSource().get();
-        break;
-      case PlanKind::kRelationRename:
-        cur = static_cast<const RelationRenamePlan*>(cur)->GetSource().get();
-        break;
-      case PlanKind::kProjection:
-        cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
-        break;
-      case PlanKind::kMergeJoin:
-        cur = static_cast<const MergeJoinPlan*>(cur)->Left().get();
-        break;
-      case PlanKind::kBandJoin:
-        cur = static_cast<const BandJoinPlan*>(cur)->Left().get();
-        break;
-      case PlanKind::kSample:
-        cur = static_cast<const SamplePlan*>(cur)->Child().get();
-        break;
-      default:
-        return true;
-    }
-  }
-  return false;
-}
-
-Collation CanonicalOrderCollation(Collation c) noexcept {
-  return c == Collation::kNone ? Collation::kBinary : c;
-}
-
 bool OrderSatisfiedByPlan(const Memo& memo, const Group& grp, const Plan& plan,
                           const PP& props, const std::vector<Expr>& req_ord,
                           const std::vector<bool>& req_asc) {
@@ -1691,10 +1357,13 @@ bool OrderSatisfiedByPlan(const Memo& memo, const Group& grp, const Plan& plan,
             : fb_coll);
     req_specs.push_back(ColumnOrderKeySpec{*cid, asc_k, nf_k, coll_k});
   }
+  std::vector<OrderAtom> prov_atoms;
+  (void)ExtractProvidedOrderAtoms(memo, grp, *plan, &prov_atoms);
   std::vector<ColumnOrderKeySpec> prov_specs;
-  (void)ExtractProvidedOrderingImpl(memo, grp, *plan, &prov_specs);
-  for (ColumnOrderKeySpec& ps : prov_specs) {
-    ps.collation = CanonicalOrderCollation(ps.collation);
+  prov_specs.reserve(prov_atoms.size());
+  for (const OrderAtom& pa : prov_atoms) {
+    prov_specs.push_back(ColumnOrderKeySpec{pa.column, pa.ascending,
+                                            pa.nulls_first, pa.collation});
   }
   ColumnOrderingEquivalenceSet oeq;
   lp.constant_column_ids.ForEachBit([&](size_t bit) {
@@ -5377,15 +5046,8 @@ bool SearchEngine::OrderSatisfiedByPlanCached(GroupId group, const Plan& plan,
     return true;
   }
   if (req_state != OrderDfsa::kOverflowState) {
-    std::vector<ColumnOrderKeySpec> prov_specs;
-    (void)ExtractProvidedOrderingImpl(memo_, grp, *plan, &prov_specs);
     std::vector<OrderAtom> prov_atoms;
-    prov_atoms.reserve(prov_specs.size());
-    for (const ColumnOrderKeySpec& ps : prov_specs) {
-      prov_atoms.push_back(OrderAtom{ps.column, ps.ascending,
-                                     ps.nulls_first.value_or(ps.ascending),
-                                     CanonicalOrderCollation(ps.collation)});
-    }
+    (void)ExtractProvidedOrderAtoms(memo_, grp, *plan, &prov_atoms);
     const uint32_t prov_state = order_dfsa_.Intern(prov_atoms);
     if (prov_state != OrderDfsa::kOverflowState) {
       return order_dfsa_.Satisfies(EnsureGroupOrderContext(group), prov_state,
@@ -5408,15 +5070,8 @@ size_t SearchEngine::LongestSatisfiedPrefixCached(
   bool dfsa_overflow = (req_state == OrderDfsa::kOverflowState);
   if (req_state != OrderDfsa::kOverflowState &&
       req_state != OrderDfsa::kAnyOrder) {
-    std::vector<ColumnOrderKeySpec> prov_specs;
-    (void)ExtractProvidedOrderingImpl(memo_, grp, *plan, &prov_specs);
     std::vector<OrderAtom> prov_atoms;
-    prov_atoms.reserve(prov_specs.size());
-    for (const ColumnOrderKeySpec& ps : prov_specs) {
-      prov_atoms.push_back(OrderAtom{ps.column, ps.ascending,
-                                     ps.nulls_first.value_or(ps.ascending),
-                                     CanonicalOrderCollation(ps.collation)});
-    }
+    (void)ExtractProvidedOrderAtoms(memo_, grp, *plan, &prov_atoms);
     const uint32_t prov_state = order_dfsa_.Intern(prov_atoms);
     if (prov_state != OrderDfsa::kOverflowState) {
       best_pfx = order_dfsa_.LongestPrefix(EnsureGroupOrderContext(group),
@@ -7523,6 +7178,448 @@ std::optional<BestPlan> SearchEngine::RunColumbiaEngine(
     LOG(INFO) << out.str();
   }
   return root_res.best;
+}
+
+std::optional<plan_ir::ColumnId> ResolveOrderColumnId(
+    const Memo& memo, const Group& grp, const ColumnName& col,
+    std::string_view schema_hint, std::optional<std::string_view> rel_hint) {
+  if (rel_hint.has_value() &&
+      (col.schema.empty() ||
+       (!schema_hint.empty() && IdentifierEquals(col.schema, schema_hint)))) {
+    if (const auto cid = memo.ResolveColumnId(
+            ColumnName(std::string(*rel_hint), col.name), &grp.relations)) {
+      return cid;
+    }
+  }
+  if (const auto cid = memo.ResolveColumnId(col, &grp.relations)) {
+    return cid;
+  }
+  if (col.schema.empty() && !schema_hint.empty()) {
+    if (const auto cid = memo.ResolveColumnId(
+            ColumnName(std::string(schema_hint), col.name), &grp.relations)) {
+      return cid;
+    }
+  }
+  if (col.schema.empty() && grp.relations.size() == 1) {
+    return memo.ResolveColumnId(ColumnName(grp.relations.front(), col.name),
+                                &grp.relations);
+  }
+  if (!col.schema.empty()) {
+    const auto try_physical_alias =
+        [&](std::string_view alias) -> std::optional<plan_ir::ColumnId> {
+      const auto& tschemas = memo.GetTableSchemas();
+      if (const auto sit = tschemas.find(std::string(alias));
+          sit != tschemas.end() &&
+          IdentifierEquals(sit->second.Name(), col.schema)) {
+        return memo.ResolveColumnId(ColumnName(std::string(alias), col.name),
+                                    &grp.relations);
+      }
+      return std::nullopt;
+    };
+    if (rel_hint.has_value()) {
+      if (const auto cid = try_physical_alias(*rel_hint)) {
+        return cid;
+      }
+    }
+    if (grp.relations.size() == 1) {
+      if (const auto cid = try_physical_alias(grp.relations.front())) {
+        return cid;
+      }
+    }
+  }
+  return std::nullopt;
+}
+
+bool ExtractProvidedOrderAtoms(  // NOLINT(misc-no-recursion)
+    const Memo& memo, const Group& grp, const PlanBase& plan,
+    std::vector<OrderAtom>* out, std::optional<std::string_view> rel_hint) {
+  constexpr uint8_t kCiByte = static_cast<uint8_t>(Collation::kCaseInsensitive);
+  const std::string_view sc_name = plan.GetSchema().Name();
+  auto push_expr_atom = [&](const Expr& expr, bool asc, std::optional<bool> nf,
+                            Collation coll) -> bool {
+    const ExpressionBase* u = coll != Collation::kNone
+                                  ? plan_detail::UnwrapCollateKey(expr)
+                                  : expr.get();
+    if (!u || u->Type() != TT::kColumnValue) {
+      return false;
+    }
+    const auto cid = ResolveOrderColumnId(
+        memo, grp, u->AsColumnValue().GetColumnName(), sc_name, rel_hint);
+    if (!cid.has_value()) {
+      return false;
+    }
+    out->push_back(
+        OrderAtom{*cid, asc, nf.value_or(asc), CanonicalOrderCollation(coll)});
+    return true;
+  };
+  auto extract_sort_keys = [&](const std::vector<SortKey>& keys) {
+    for (const SortKey& k : keys) {
+      if (!push_expr_atom(k.expression, k.ascending, k.nulls_first,
+                          k.collation)) {
+        break;
+      }
+    }
+    return !out->empty();
+  };
+  switch (plan.NodeKind()) {
+    case PlanKind::kSort:
+      return extract_sort_keys(static_cast<const SortPlan&>(plan).Keys());
+    case PlanKind::kIncrementalSort: {
+      const auto& is = static_cast<const IncrementalSortPlan&>(plan);
+      if (!extract_sort_keys(is.PrefixKeys())) {
+        return false;
+      }
+      if (out->size() == is.PrefixKeys().size()) {
+        extract_sort_keys(is.SuffixKeys());
+      }
+      return true;
+    }
+    case PlanKind::kTopN: {
+      const auto& tn = static_cast<const TopNPlan&>(plan);
+      for (const TopNKey& k : tn.Keys()) {
+        if (!push_expr_atom(k.expression, k.ascending, k.nulls_first,
+                            k.collation)) {
+          break;
+        }
+      }
+      return !out->empty();
+    }
+    case PlanKind::kSetOperation:
+      return extract_sort_keys(
+          static_cast<const SetOperationPlan&>(plan).OrderKeys());
+    case PlanKind::kAggregation: {
+      const auto& agg = static_cast<const AggregationPlan&>(plan);
+      if (agg.Strategy() != AggregationStrategy::kStream) {
+        return false;
+      }
+      const auto& gks = agg.GroupKeys();
+      for (size_t i = 0; i < gks.size(); ++i) {
+        if (!push_expr_atom(gks[i].expression, true, true,
+                            agg.OrderCollationAt(i))) {
+          break;
+        }
+      }
+      return !out->empty();
+    }
+    case PlanKind::kMergeJoin: {
+      const auto& mj = static_cast<const MergeJoinPlan&>(plan);
+      if (IsRightOuterJoinKind(mj.Kind()) || IsFullOuterJoinKind(mj.Kind()) ||
+          !mj.Left()) {
+        return false;
+      }
+      std::vector<OrderAtom> left_ord;
+      if (!ExtractProvidedOrderAtoms(memo, grp, *mj.Left(), &left_ord,
+                                     rel_hint)) {
+        return false;
+      }
+      const auto& lkeys = mj.LeftKeys();
+      const std::string_view lsc_name = mj.Left()->GetSchema().Name();
+      const size_t n = std::min(left_ord.size(), lkeys.size());
+      for (size_t i = 0; i < n; ++i) {
+        const auto lcid =
+            ResolveOrderColumnId(memo, grp, lkeys[i], lsc_name, rel_hint);
+        if (!lcid.has_value() || left_ord[i].column != *lcid ||
+            left_ord[i].ascending != mj.IsKeyAscending(i)) {
+          break;
+        }
+        out->push_back(left_ord[i]);
+      }
+      return !out->empty();
+    }
+    case PlanKind::kBandJoin: {
+      const auto& bj = static_cast<const BandJoinPlan&>(plan);
+      if (bj.IsIeJoin() || IsLeftOuterJoinKind(bj.Kind()) ||
+          IsRightOuterJoinKind(bj.Kind()) || IsFullOuterJoinKind(bj.Kind()) ||
+          bj.Kind() == JoinKind::kSingle || bj.LeftKeys().empty() ||
+          !bj.Left()) {
+        return false;
+      }
+      std::vector<OrderAtom> left_ord;
+      if (!ExtractProvidedOrderAtoms(memo, grp, *bj.Left(), &left_ord,
+                                     rel_hint) ||
+          left_ord.empty()) {
+        return false;
+      }
+      const auto lcid =
+          ResolveOrderColumnId(memo, grp, bj.LeftKeys().front(),
+                               bj.Left()->GetSchema().Name(), rel_hint);
+      if (!lcid.has_value() || left_ord[0].column != *lcid ||
+          !left_ord[0].ascending) {
+        return false;
+      }
+      out->push_back(left_ord[0]);
+      return true;
+    }
+    case PlanKind::kProduct: {
+      const auto& prod = static_cast<const ProductPlan&>(plan);
+      return prod.PreservesLeftOrder() && prod.Left() &&
+             ExtractProvidedOrderAtoms(memo, grp, *prod.Left(), out, rel_hint);
+    }
+    case PlanKind::kFullScan: {
+      const auto& fs = static_cast<const FullScanPlan&>(plan);
+      if (!fs.ReportsClusteredOrder()) {
+        return false;
+      }
+      const slot_t col_slot = fs.ClusteredColumn();
+      const Schema& tsc = fs.ScanSource()->GetSchema();
+      if (col_slot >= tsc.ColumnCount()) {
+        return false;
+      }
+      const Column& col = tsc.GetColumn(col_slot);
+      const auto cid =
+          ResolveOrderColumnId(memo, grp, col.Name(), tsc.Name(), rel_hint);
+      if (!cid.has_value()) {
+        return false;
+      }
+      const Collation coll = col.GetCollation() == kCiByte
+                                 ? Collation::kCaseInsensitive
+                                 : Collation::kBinary;
+      out->push_back(OrderAtom{*cid, true, true, coll});
+      return true;
+    }
+    case PlanKind::kIndexScan:
+    case PlanKind::kIndexOnlyScan: {
+      const Table* tbl = plan.ScanSource();
+      if (tbl == nullptr) {
+        return false;
+      }
+      const Index& idx =
+          plan.NodeKind() == PlanKind::kIndexScan
+              ? static_cast<const IndexScanPlan&>(plan).GetIndex()
+              : static_cast<const IndexOnlyScanPlan&>(plan).GetIndex();
+      const bool asc =
+          plan.NodeKind() == PlanKind::kIndexScan
+              ? static_cast<const IndexScanPlan&>(plan).IsAscending()
+              : static_cast<const IndexOnlyScanPlan&>(plan).IsAscending();
+      const Schema& tsc = tbl->GetSchema();
+      std::vector<Expr> pexprs;
+      std::vector<bool> pasc;
+      std::vector<std::optional<bool>> pnf;
+      for (size_t i = 0; i < idx.sc_.key_.size(); ++i) {
+        const slot_t slot = idx.sc_.key_[i];
+        if (slot >= tsc.ColumnCount()) {
+          break;
+        }
+        const Column& kcol = tsc.GetColumn(slot);
+        pexprs.push_back(ColumnValueExp(kcol.Name()));
+        pasc.push_back(asc);
+        pnf.push_back(asc);
+        if (!plan.IsOrderedBy(pexprs, pasc, pnf)) {
+          break;
+        }
+        const auto cid =
+            ResolveOrderColumnId(memo, grp, kcol.Name(), tsc.Name(), rel_hint);
+        if (!cid.has_value()) {
+          break;
+        }
+        const Collation kcoll =
+            (idx.sc_.KeyCollation(i) == Collation::kCaseInsensitive ||
+             kcol.GetCollation() == kCiByte)
+                ? Collation::kCaseInsensitive
+                : Collation::kBinary;
+        out->push_back(OrderAtom{*cid, asc, asc, kcoll});
+      }
+      return !out->empty();
+    }
+    case PlanKind::kSkipScanDistinct: {
+      const auto& ss = static_cast<const SkipScanDistinctPlan&>(plan);
+      if (!ss.IsAscending() || ss.SelectItems().empty() ||
+          !IsCol(ss.SelectItems()[0].expression)) {
+        return false;
+      }
+      const Expr& key_expr = ss.SelectItems()[0].expression;
+      if (!ss.IsOrderedBy({key_expr}, {true}, {true})) {
+        return false;
+      }
+      const Collation expr_coll =
+          CollationOfExpression(key_expr, ss.GetSchema());
+      const Collation idx_coll = ss.GetIndex().sc_.key_.empty()
+                                     ? Collation::kNone
+                                     : ss.GetIndex().sc_.KeyCollation(0);
+      const Collation coll = (expr_coll == Collation::kCaseInsensitive ||
+                              idx_coll == Collation::kCaseInsensitive)
+                                 ? Collation::kCaseInsensitive
+                                 : Collation::kBinary;
+      return push_expr_atom(key_expr, true, true, coll);
+    }
+    case PlanKind::kVectorSearch: {
+      const auto& vs = static_cast<const VectorSearchPlan&>(plan);
+      const Schema& vsc = vs.GetSchema();
+      if (vsc.ColumnCount() == 0) {
+        return false;
+      }
+      const Column& dist_col = vsc.GetColumn(vsc.ColumnCount() - 1);
+      if (!vs.IsOrderedBy({ColumnValueExp(dist_col.Name())}, {true}, {false})) {
+        return false;
+      }
+      const auto cid = ResolveOrderColumnId(memo, grp, dist_col.Name(),
+                                            vsc.Name(), rel_hint);
+      if (!cid.has_value()) {
+        return false;
+      }
+      out->push_back(OrderAtom{*cid, true, false, Collation::kBinary});
+      return true;
+    }
+    case PlanKind::kSelection: {
+      const auto& s = static_cast<const SelectionPlan&>(plan);
+      return s.Src() &&
+             ExtractProvidedOrderAtoms(memo, grp, *s.Src(), out, rel_hint);
+    }
+    case PlanKind::kLimit: {
+      const auto& l = static_cast<const LimitPlan&>(plan);
+      return l.Src() &&
+             ExtractProvidedOrderAtoms(memo, grp, *l.Src(), out, rel_hint);
+    }
+    case PlanKind::kSortDistinct: {
+      const auto& sd = static_cast<const SortDistinctPlan&>(plan);
+      return sd.Child() &&
+             ExtractProvidedOrderAtoms(memo, grp, *sd.Child(), out, rel_hint);
+    }
+    case PlanKind::kSample: {
+      const auto& sp = static_cast<const SamplePlan&>(plan);
+      return sp.Spec().method != TableSampleMethod::kReservoir &&
+             sp.Spec().method != TableSampleMethod::kSystem && sp.Child() &&
+             ExtractProvidedOrderAtoms(memo, grp, *sp.Child(), out, rel_hint);
+    }
+    case PlanKind::kWindow: {
+      const auto& w = static_cast<const WindowPlan&>(plan);
+      return !w.SpillCapable() && w.GetSource() &&
+             ExtractProvidedOrderAtoms(memo, grp, *w.GetSource(), out,
+                                       rel_hint);
+    }
+    case PlanKind::kRelationRename: {
+      const auto& rr = static_cast<const RelationRenamePlan&>(plan);
+      return !rr.IsSharedCte() && rr.GetSource() &&
+             ExtractProvidedOrderAtoms(memo, grp, *rr.GetSource(), out,
+                                       rr.RelationName());
+    }
+    case PlanKind::kProjection: {
+      const auto& pr = static_cast<const ProjectionPlan&>(plan);
+      if (!pr.GetSource()) {
+        return false;
+      }
+      std::vector<OrderAtom> child_ord;
+      if (!ExtractProvidedOrderAtoms(memo, grp, *pr.GetSource(), &child_ord,
+                                     rel_hint)) {
+        return false;
+      }
+      const auto& cols = pr.Columns();
+      const Schema& psc = pr.GetSchema();
+      const std::string_view src_sc = pr.GetSource()->GetSchema().Name();
+      for (const OrderAtom& ck : child_ord) {
+        bool mapped = false;
+        for (size_t i = 0; i < cols.size() && i < psc.ColumnCount(); ++i) {
+          if (!IsCol(cols[i].expression)) {
+            continue;
+          }
+          const auto src_id = ResolveOrderColumnId(
+              memo, grp, ColOf(cols[i].expression), src_sc, rel_hint);
+          if (!src_id.has_value() || *src_id != ck.column) {
+            continue;
+          }
+          const Col out_col = psc.GetColumn(i).Name();
+          if (psc.Offset(out_col) != static_cast<int>(i)) {
+            continue;
+          }
+          bool dup_name = false;
+          for (size_t j = 0; j < psc.ColumnCount(); ++j) {
+            if (j != i &&
+                IdentifierEquals(psc.GetColumn(j).Name().name, out_col.name)) {
+              dup_name = true;
+              break;
+            }
+          }
+          if (dup_name) {
+            continue;
+          }
+          const auto out_id =
+              ResolveOrderColumnId(memo, grp, out_col, psc.Name(), rel_hint);
+          // Only preserve unambiguous identity pass-through columns; renaming
+          // `a AS b` onto a distinct base column `b` must not inherit `b`'s
+          // ECs, constants, or FDs in `grp`.
+          if (out_id.has_value() && *out_id == *src_id) {
+            out->push_back(
+                OrderAtom{*out_id, ck.ascending, ck.nulls_first, ck.collation});
+            mapped = true;
+            break;
+          }
+        }
+        if (!mapped) {
+          break;
+        }
+      }
+      return !out->empty();
+    }
+    default:
+      return false;
+  }
+}
+
+bool OrderCollationFastPathSafe(const PlanBase& plan) noexcept {
+  const PlanBase* cur = &plan;
+  for (size_t depth = 0; cur != nullptr && depth < 64; ++depth) {
+    switch (cur->NodeKind()) {
+      case PlanKind::kFullScan:
+      case PlanKind::kSkipScanDistinct:
+        return false;
+      case PlanKind::kProduct: {
+        const auto* prod = static_cast<const ProductPlan*>(cur);
+        if (!prod->PreservesLeftOrder()) {
+          return false;
+        }
+        cur = prod->Left().get();
+        break;
+      }
+      case PlanKind::kRelationRename: {
+        const auto* rr = static_cast<const RelationRenamePlan*>(cur);
+        if (rr->IsSharedCte()) {
+          return false;
+        }
+        cur = rr->GetSource().get();
+        break;
+      }
+      case PlanKind::kSample: {
+        const auto* sp = static_cast<const SamplePlan*>(cur);
+        if (sp->Spec().method == TableSampleMethod::kReservoir ||
+            sp->Spec().method == TableSampleMethod::kSystem) {
+          return false;
+        }
+        cur = sp->Child().get();
+        break;
+      }
+      case PlanKind::kWindow: {
+        const auto* w = static_cast<const WindowPlan*>(cur);
+        if (w->SpillCapable()) {
+          return false;
+        }
+        cur = w->GetSource().get();
+        break;
+      }
+      case PlanKind::kVectorSearch:
+        return true;
+      case PlanKind::kSelection:
+        cur = static_cast<const SelectionPlan*>(cur)->Src().get();
+        break;
+      case PlanKind::kLimit:
+        cur = static_cast<const LimitPlan*>(cur)->Src().get();
+        break;
+      case PlanKind::kSortDistinct:
+        cur = static_cast<const SortDistinctPlan*>(cur)->Child().get();
+        break;
+      case PlanKind::kProjection:
+        cur = static_cast<const ProjectionPlan*>(cur)->GetSource().get();
+        break;
+      case PlanKind::kMergeJoin:
+        cur = static_cast<const MergeJoinPlan*>(cur)->Left().get();
+        break;
+      case PlanKind::kBandJoin:
+        cur = static_cast<const BandJoinPlan*>(cur)->Left().get();
+        break;
+      default:
+        return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace tinylamb::cascades

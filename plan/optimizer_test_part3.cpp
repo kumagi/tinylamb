@@ -214,33 +214,69 @@ TEST_F(OptimizerTest, AliasedOrderByLimitFoldsTopK) {
 }
 
 TEST_F(OptimizerTest, GeneralCascadesPathUsesLogicalTopN) {
-  QueryData query{
-      {"Sc1", "Sc2"},
-      BinaryExpressionExp(ColumnValueExp(ColumnName("Sc1", "c1")),
-                          BinaryOperation::kEquals,
-                          ColumnValueExp(ColumnName("Sc2", "d1"))),
-      {NamedExpression("key", ColumnValueExp(ColumnName("Sc1", "c1"))),
-       NamedExpression("name", ColumnValueExp(ColumnName("Sc2", "d3")))}};
-  query.order_expressions_ = {ColumnValueExp(ColumnName("Sc1", "c1"))};
-  query.order_ascending_ = {false};
-  query.limit_count_ = 2;
-  query.limit_offset_ = 1;
-  TransactionContext context = rs_->BeginContext();
-  ASSERT_SUCCESS(query.Rewrite(context));
+  // Unindexed ORDER BY column (`Sc2.d2`) cannot be satisfied by an index scan,
+  // so the general Cascades path emits a blocking TopN operator.
+  {
+    QueryData query{
+        {"Sc1", "Sc2"},
+        BinaryExpressionExp(ColumnValueExp(ColumnName("Sc1", "c1")),
+                            BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName("Sc2", "d1"))),
+        {NamedExpression("key", ColumnValueExp(ColumnName("Sc1", "c1"))),
+         NamedExpression("name", ColumnValueExp(ColumnName("Sc2", "d3")))}};
+    query.order_expressions_ = {ColumnValueExp(ColumnName("Sc2", "d2"))};
+    query.order_ascending_ = {false};
+    query.limit_count_ = 2;
+    query.limit_offset_ = 1;
+    TransactionContext context = rs_->BeginContext();
+    ASSERT_SUCCESS(query.Rewrite(context));
 
-  ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, context));
-  std::ostringstream dump;
-  plan->Dump(dump, 0);
-  EXPECT_NE(dump.str().find("TopN"), std::string::npos) << dump.str();
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, context));
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    EXPECT_NE(dump.str().find("TopN"), std::string::npos) << dump.str();
 
-  Executor executor = plan->EmitExecutor(context);
-  Row row;
-  std::vector<int64_t> keys;
-  while (executor->Next(&row, nullptr)) {
-    keys.push_back(row[0].value.int_value);
+    Executor executor = plan->EmitExecutor(context);
+    Row row;
+    std::vector<int64_t> keys;
+    while (executor->Next(&row, nullptr)) {
+      keys.push_back(row[0].value.int_value);
+    }
+    EXPECT_EQ(keys, (std::vector<int64_t>{98, 97}));
+    ASSERT_SUCCESS(context.PreCommit());
   }
-  EXPECT_EQ(keys, (std::vector<int64_t>{98, 97}));
-  ASSERT_SUCCESS(context.PreCommit());
+
+  // Indexed ORDER BY column (`Sc1.c1 DESC`) is preserved through the streaming
+  // Index Join over reverse `Sc1PK`, so Cascades elides TopN into Limit.
+  {
+    QueryData query{
+        {"Sc1", "Sc2"},
+        BinaryExpressionExp(ColumnValueExp(ColumnName("Sc1", "c1")),
+                            BinaryOperation::kEquals,
+                            ColumnValueExp(ColumnName("Sc2", "d1"))),
+        {NamedExpression("key", ColumnValueExp(ColumnName("Sc1", "c1"))),
+         NamedExpression("name", ColumnValueExp(ColumnName("Sc2", "d3")))}};
+    query.order_expressions_ = {ColumnValueExp(ColumnName("Sc1", "c1"))};
+    query.order_ascending_ = {false};
+    query.limit_count_ = 2;
+    query.limit_offset_ = 1;
+    TransactionContext context = rs_->BeginContext();
+    ASSERT_SUCCESS(query.Rewrite(context));
+
+    ASSIGN_OR_ASSERT_FAIL(Plan, plan, Optimizer::Optimize(query, context));
+    std::ostringstream dump;
+    plan->Dump(dump, 0);
+    EXPECT_NE(dump.str().find("Limit"), std::string::npos) << dump.str();
+
+    Executor executor = plan->EmitExecutor(context);
+    Row row;
+    std::vector<int64_t> keys;
+    while (executor->Next(&row, nullptr)) {
+      keys.push_back(row[0].value.int_value);
+    }
+    EXPECT_EQ(keys, (std::vector<int64_t>{98, 97}));
+    ASSERT_SUCCESS(context.PreCommit());
+  }
 }
 
 TEST_F(OptimizerTest, CommonEqualityInEveryOrBranchBecomesJoinKey) {
