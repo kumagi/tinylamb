@@ -5739,11 +5739,14 @@ void RefreshLogicalNodeRelations(  // NOLINT(misc-no-recursion)
 // subtrees (modulo base-scan alias alpha-renaming) and hoists them into
 // candidate Orca kCteAnchor/kCteProducer/kCteConsumer nodes at their LCA BEFORE
 // Stage 1b so hoisted CTEs benefit from column pruning, disjunctive predicate
-// pushdown, and Cascades cost comparison against inlining.
+// pushdown, and Cascades cost comparison against inlining. Subtrees reading a
+// physical table in `mv_base_tables` (lowercase) are left in place so
+// materialized-view matching still sees their original scan/join shape.
 size_t HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
                         cascades::Memo& memo, cascades::RuleContext& rctx,
                         std::unordered_map<Str, Str>* rel_to_phys,
-                        std::unordered_map<Str, Schema>* schemas) {
+                        std::unordered_map<Str, Schema>* schemas,
+                        const StrSet& mv_base_tables) {
   if (!root || rel_to_phys == nullptr || schemas == nullptr) {
     return 0;
   }
@@ -6197,6 +6200,14 @@ size_t HoistImplicitCse(std::unique_ptr<normalize::LogicalNode>& root,
       }
     }
     if (chosen.size() < 2) {
+      continue;
+    }
+    if (!mv_base_tables.empty() &&
+        rg::any_of(chosen[0]->scan_rels, [&](const Str& r) {
+          const auto pit = rel_to_phys->find(r);
+          return mv_base_tables.contains(
+              AsciiToLower(pit != rel_to_phys->end() ? pit->second : r));
+        })) {
       continue;
     }
 
@@ -6944,13 +6955,20 @@ StatusOr<LogicalOptimizeResult> Optimizer::OptimizeLogical(
   // Hoist identical disjoint single-relation or multi-table join subtrees into
   // candidate Orca CTEs BEFORE Stage 1b so hoisted CTEs benefit from column
   // pruning, disjunctive predicate pushdown, and Cascades sharing vs inlining.
+  StrSet mv_base_tables;
+  for (const plan_ir::MatViewCandidate& mv : opts.matview_candidates) {
+    for (const auto& [alias, phys] : mv.base_tables) {
+      (void)alias;
+      mv_base_tables.insert(AsciiToLower(phys));
+    }
+  }
   const auto run_implicit_cse = [&]() -> size_t {
     if (has_samples ||
         opts.disabled_rbo_passes.contains("simplify_setops_unnest_cte")) {
       return 0;
     }
-    const size_t hoisted =
-        HoistImplicitCse(query.tree.root, memo, rctx, &rel_to_phys, &schemas);
+    const size_t hoisted = HoistImplicitCse(
+        query.tree.root, memo, rctx, &rel_to_phys, &schemas, mv_base_tables);
     if (hoisted > 0) {
       SyncMemoColumnRegistry(memo, schemas, rel_to_phys, query.tree.root.get(),
                              &seen_synth);
