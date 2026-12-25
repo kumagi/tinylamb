@@ -290,6 +290,19 @@ std::optional<std::vector<NamedExpression>> ExprOutputColumns(
     const LogicalExpression& expr);
 std::optional<std::vector<NamedExpression>> BranchOutputColumns(
     const Memo& memo, const Group& branch);
+// Exact output columns (declared metadata, relation-qualified names) that
+// every alternative of `gid` emits, in base-relation order: single-relation
+// scan chains (honouring RuleContext scan projections) and inner / outer /
+// cross join trees over them. nullopt for anything else (projections,
+// aggregates, derived plans, samples). Rules that must pin a positional
+// order over commutable joins (UNION ALL branches) project these columns.
+std::optional<std::vector<Column>> ResolvePinnedOutputColumns(const Memo& memo,
+                                                              GroupId gid);
+// SetOperationPlan rebuilds every output column from (name, type, unsigned,
+// collation) alone, so only columns carrying nothing else stay lossless
+// through a rule-made UNION ALL (no BOOL / sized INT / FLOAT32 / NUMERIC
+// precision / length / nested / vector metadata).
+bool UnionLosslessColumn(const Column& column);
 std::optional<std::vector<std::string>> UnionOutputColumnNames(
     const Memo& memo, const LogicalExpression& union_expr);
 std::optional<Expression> RemapUnionExprToBranch(

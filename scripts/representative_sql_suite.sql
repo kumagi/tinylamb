@@ -574,3 +574,12 @@ WHERE DIV(a, 10) = 42;
 SELECT COUNT(*)
 FROM t
 WHERE b < a AND a <= 100;
+
+-- ===========================================================================
+-- cascades-rules: cost-based Cascades logical alternatives (each query
+-- makes one W3-A rule fire on real SQL)
+-- ===========================================================================
+
+-- @query cr_join_disjunction_union_all tags=cascades,join,or
+SELECT COUNT(*), SUM(t_fk.v)
+FROM dim JOIN t_fk ON dim.k = t_fk.k OR dim.w = t_fk.v;

@@ -1,8 +1,18 @@
 /** Copyright 2026 KUMAZAKI Hiroki. Licensed under Apache-2.0. */
+#include <sstream>
+
+#include "common/random_string.hpp"
+#include "common/test_util.hpp"
+#include "database/database.hpp"
+#include "database/transaction_context.hpp"
+#include "executor/executor_base.hpp"
 #include "plan/cascades_test.hpp"
 #include "plan/relation_rename_plan.hpp"
 #include "plan/sort_plan.hpp"
 #include "plan/values_plan.hpp"
+#include "query/googlesql_frontend.hpp"
+#include "query/sql_engine.hpp"
+#include "type/row.hpp"
 
 namespace tinylamb::cascades {
 
@@ -2576,13 +2586,14 @@ TEST(CascadesTest, EliminateTrueSelectionCopiesChildScan) {
 
 TEST(CascadesTest, DefaultRulesIncludePredicateAndProjectionTransforms) {
   const RuleSet& rules = RuleSet::Default();
-  const std::array<const char*, 15> expected_cbo = {
+  const std::array<const char*, 16> expected_cbo = {
       "join_enumeration",
       "join_commutativity",
       "full_outer_join_decomposition",
       "unique_semi_to_inner",
       "in_list_to_semi_join",
       "or_to_union",
+      "join_disjunction_to_union_all",
       "push_projection_through_join",
       "eager_distinct_below_join",
       "eager_aggregation_over_join",
@@ -3196,4 +3207,271 @@ TEST(CascadesTest, ImportLogicalTreeUnifiesPureInnerJoinIntoUntaggedBaseGroup) {
   }
 }
 
+namespace {
+
+struct DisjunctionJoinMemo {
+  Memo memo;
+  GroupId left{kInvalidGroup};
+  GroupId right{kInvalidGroup};
+  GroupId join{kInvalidGroup};
+
+  explicit DisjunctionJoinMemo(const Expression& predicate) {
+    const Schema l_schema(
+        "l",
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+    const Schema r_schema(
+        "r",
+        {Column("id", ValueType::kInt64, Constraint(Constraint::kPrimaryKey)),
+         Column("k1", ValueType::kInt64), Column("k2", ValueType::kInt64)});
+    memo.SetTableSchemas({{"l", l_schema}, {"r", r_schema}});
+    (void)memo.Build({"l", "r"});
+    left = memo.EnsureGroup({"l"});
+    memo.AddExpression(left,
+                       LogicalExpression{.operation = LogicalOperator::kScan,
+                                         .table = "l",
+                                         .output_schema = l_schema});
+    right = memo.EnsureGroup({"r"});
+    memo.AddExpression(right,
+                       LogicalExpression{.operation = LogicalOperator::kScan,
+                                         .table = "r",
+                                         .output_schema = r_schema});
+    join = memo.EnsureDerivedGroup({"l", "r"}, "inner_join");
+    memo.AddExpression(join,
+                       LogicalExpression{.operation = LogicalOperator::kJoin,
+                                         .children = {left, right},
+                                         .predicate = predicate});
+  }
+};
+
+Expression ColEq(std::string_view l, std::string_view r) {
+  return BinaryExpressionExp(ColumnValueExp(ColumnName(l)),
+                             BinaryOperation::kEquals,
+                             ColumnValueExp(ColumnName(r)));
+}
+
+}  // namespace
+
+TEST(CascadesTest, JoinDisjunctionToUnionAllBranchesOnFirstTrueDisjunct) {
+  DisjunctionJoinMemo fx(BinaryExpressionExp(
+      ColEq("l.k1", "r.k1"), BinaryOperation::kOr, ColEq("l.k2", "r.k2")));
+
+  SearchEngine search(std::move(fx.memo), RuleSet::Default());
+  search.ExploreForTest(fx.join);
+
+  EXPECT_TRUE(
+      search.AppliedRuleNames().contains("join_disjunction_to_union_all"));
+  const Memo& memo = search.GetMemo();
+  std::vector<std::string> branch_predicates;
+  for (const LogicalExpression& u : memo.Get(fx.join).expressions) {
+    if (u.operation != LogicalOperator::kUnionAll) {
+      continue;
+    }
+    ASSERT_EQ(u.children.size(), 2U);
+    for (const GroupId pin : u.children) {
+      ASSERT_TRUE(memo.Get(pin).tag.starts_with("join_or_union_pin:"));
+      const LogicalExpression& proj = memo.Get(pin).expressions.front();
+      ASSERT_EQ(proj.operation, LogicalOperator::kProjection);
+      // l.id, l.k1, l.k2, r.id, r.k1, r.k2 in a fixed positional order.
+      ASSERT_EQ(proj.target_list.size(), 6U);
+      EXPECT_EQ(proj.target_list[0].expression->ToString(), "l.id");
+      EXPECT_EQ(proj.target_list[5].expression->ToString(), "r.k2");
+      const LogicalExpression& branch =
+          memo.Get(proj.children[0]).expressions.front();
+      ASSERT_EQ(branch.operation, LogicalOperator::kJoin);
+      branch_predicates.push_back((*branch.predicate)->ToString());
+    }
+  }
+  ASSERT_EQ(branch_predicates.size(), 2U);
+  EXPECT_EQ(branch_predicates[0].find("IS NOT TRUE"), std::string::npos)
+      << branch_predicates[0];
+  EXPECT_NE(branch_predicates[1].find("IS NOT TRUE"), std::string::npos)
+      << branch_predicates[1];
+  EXPECT_NE(branch_predicates[1].find("l.k1 = r.k1"), std::string::npos)
+      << branch_predicates[1];
+}
+
+TEST(CascadesTest, JoinDisjunctionToUnionAllSkipsThrowingOrNonEquiDisjunct) {
+  // l.k2 / r.k2 can raise division by zero where the OR short-circuits.
+  const Expression throwing = BinaryExpressionExp(
+      BinaryExpressionExp(
+          ColEq("l.k1", "r.k1"), BinaryOperation::kAnd,
+          BinaryExpressionExp(
+              BinaryExpressionExp(ColumnValueExp(ColumnName("l.k2")),
+                                  BinaryOperation::kDivide,
+                                  ColumnValueExp(ColumnName("r.k2"))),
+              BinaryOperation::kGreaterThan,
+              ConstantValueExp(Value(int64_t{0})))),
+      BinaryOperation::kOr, ColEq("l.k2", "r.k2"));
+  const Expression non_equi = BinaryExpressionExp(
+      ColEq("l.k1", "r.k1"), BinaryOperation::kOr,
+      BinaryExpressionExp(ColumnValueExp(ColumnName("l.k2")),
+                          BinaryOperation::kGreaterThan,
+                          ColumnValueExp(ColumnName("r.k2"))));
+  for (const Expression& predicate : {throwing, non_equi}) {
+    DisjunctionJoinMemo fx(predicate);
+
+    SearchEngine search(std::move(fx.memo), RuleSet::Default());
+    search.ExploreForTest(fx.join);
+
+    EXPECT_FALSE(
+        search.AppliedRuleNames().contains("join_disjunction_to_union_all"))
+        << predicate->ToString();
+  }
+}
+
 }  // namespace tinylamb::cascades
+
+// ---------------------------------------------------------------------------
+// Rule-on / rule-off semantic parity through SqlEngine for the cost-based
+// logical alternatives (each rule must keep the bag of result rows).
+// ---------------------------------------------------------------------------
+namespace tinylamb {
+namespace {
+
+std::vector<std::string> SortedRowStrings(const std::vector<Row>& rows) {
+  std::vector<std::string> out;
+  out.reserve(rows.size());
+  for (const Row& row : rows) {
+    std::ostringstream os;
+    for (const Value& v : row.values_) {
+      os << (v.IsNull() ? std::string("NULL") : v.AsString()) << '|';
+    }
+    out.push_back(os.str());
+  }
+  std::ranges::sort(out);
+  return out;
+}
+
+class CascadesRuleParityTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    if (!GoogleSqlFrontend::Available()) {
+      GTEST_SKIP() << "GoogleSql frontend unavailable";
+    }
+    database_ =
+        Database::Create("cascades_rule_parity-" + RandomString()).MoveValue();
+    on_ = std::make_unique<SqlEngine>(*database_);
+    off_ = std::make_unique<SqlEngine>(*database_);
+    on_->SetBypassPlanCache(true);
+    on_->SetBypassTemplateCache(true);
+    TransactionContext ctx = database_->BeginContext();
+    for (const char* ddl :
+         {"CREATE TABLE p (id INT64 PRIMARY KEY, k1 INT64, k2 INT64, v INT64, "
+          "s STRING(MAX))",
+          "CREATE TABLE q (id INT64 PRIMARY KEY, k1 INT64, k2 INT64, w INT64)",
+          "CREATE TABLE dm (k INT64 PRIMARY KEY, cat STRING(MAX), "
+          "region INT64)",
+          "CREATE TABLE fx (id INT64 PRIMARY KEY, k INT64, v INT64, "
+          "x FLOAT64, r INT64)"}) {
+      Run(on_.get(), &ctx, ddl);
+    }
+    const auto nullable = [](int i, int mod, int null_every) {
+      return i % null_every == 0 ? std::string("NULL")
+                                 : std::to_string(i % mod);
+    };
+    std::string ins_p = "INSERT INTO p VALUES ";
+    std::string ins_q = "INSERT INTO q VALUES ";
+    std::string ins_f = "INSERT INTO fx VALUES ";
+    for (int i = 1; i <= 120; ++i) {
+      const std::string sep = i > 1 ? ", " : "";
+      ins_p += sep + "(" + std::to_string(i) + ", " + nullable(i, 7, 9) + ", " +
+               nullable(i, 5, 11) + ", " + nullable(i, 4, 13) + ", 's" +
+               std::to_string(i % 3) + "')";
+      ins_q += sep + "(" + std::to_string(i) + ", " + nullable(i * 3, 7, 10) +
+               ", " + nullable(i * 2, 5, 8) + ", " + nullable(i, 6, 17) + ")";
+      ins_f += sep + "(" + std::to_string(i) + ", " + nullable(i, 23, 19) +
+               ", " + nullable(i * 7, 9, 14) + ", " +
+               std::to_string((i % 5) * 0.5) + ", " + std::to_string(i % 3) +
+               ")";
+    }
+    std::string ins_d = "INSERT INTO dm VALUES ";
+    for (int k = 0; k < 20; ++k) {
+      ins_d += (k > 0 ? ", " : "") + std::string("(") + std::to_string(k) +
+               ", " +
+               (k % 6 == 5 ? "NULL" : "'c" + std::to_string(k % 4) + "'") +
+               ", " + std::to_string(k % 3) + ")";
+    }
+    for (const std::string& sql : {ins_p, ins_q, ins_f, ins_d}) {
+      Run(on_.get(), &ctx, sql);
+    }
+    for (const char* t : {"p", "q", "dm", "fx"}) {
+      Run(on_.get(), &ctx, std::string("ANALYZE TABLE ") + t);
+    }
+    ASSERT_SUCCESS(ctx.PreCommit());
+  }
+
+  static std::vector<Row> Run(SqlEngine* engine, TransactionContext* ctx,
+                              const std::string& sql) {
+    StatusOr<Executor> prepared = engine->Prepare(*ctx, sql);
+    EXPECT_TRUE(prepared.HasValue()) << sql << "\n" << engine->LastError();
+    std::vector<Row> rows;
+    if (!prepared.HasValue()) {
+      return rows;
+    }
+    Row row;
+    while (prepared.Value()->Next(&row, nullptr)) {
+      rows.push_back(row);
+      row = Row();
+    }
+    EXPECT_EQ(prepared.Value()->GetStatus(), Status::kSuccess) << sql;
+    return rows;
+  }
+
+  std::string Explain(const std::string& sql) {
+    TransactionContext ctx = database_->BeginReadOnlyContext();
+    std::string text;
+    for (const Row& row : Run(on_.get(), &ctx, "EXPLAIN " + sql)) {
+      text += row.values_.empty() ? std::string() : row[0].AsString();
+      text += '\n';
+    }
+    EXPECT_SUCCESS(ctx.PreCommit());
+    return text;
+  }
+
+  // Runs `sql` with `rule` enabled and disabled and expects the same bag of
+  // rows; returns whether the enabled plan reports `rule` as applied.
+  bool ExpectParity(const std::string& rule, const std::string& sql) {
+    off_->SetDisabledRelationalRulesForTest({rule});
+    TransactionContext ctx = database_->BeginReadOnlyContext();
+    const std::vector<Row> with = Run(on_.get(), &ctx, sql);
+    const std::vector<Row> without = Run(off_.get(), &ctx, sql);
+    EXPECT_SUCCESS(ctx.PreCommit());
+    EXPECT_EQ(SortedRowStrings(with), SortedRowStrings(without)) << sql;
+    const std::string plan = Explain(sql);
+    const size_t at = plan.find("Applied rules: ");
+    return at != std::string::npos && plan.find(rule, at) < plan.find('\n', at);
+  }
+
+  std::unique_ptr<Database> database_;
+  std::unique_ptr<SqlEngine> on_;
+  std::unique_ptr<SqlEngine> off_;
+};
+
+}  // namespace
+
+TEST_F(CascadesRuleParityTest, JoinDisjunctionToUnionAllKeepsBagSemantics) {
+  constexpr std::string_view kRule = "join_disjunction_to_union_all";
+  const std::vector<std::string> fired = {
+      "SELECT p.id, q.id FROM p JOIN q ON p.k1 = q.k1 OR p.k2 = q.k2",
+      "SELECT p.v, q.w FROM p JOIN q ON p.k1 = q.k1 OR p.k2 = q.k2",
+      "SELECT p.v, q.w, p.s FROM p JOIN q "
+      "ON (p.k1 = q.k1 OR p.k2 = q.k2) AND p.v <= q.w",
+      "SELECT p.id, q.id FROM p JOIN q "
+      "ON p.k1 = q.k1 OR p.k2 = q.k2 OR p.v = q.w",
+      "SELECT p.id, q.id FROM p JOIN q "
+      "ON (p.k1 = q.k1 AND p.v > 1) OR (p.k2 = q.k2 AND q.w IS NULL)",
+      "SELECT COUNT(*), SUM(p.v), COUNT(q.w) FROM p JOIN q "
+      "ON p.k2 = q.k2 OR p.k1 = q.k1",
+  };
+  for (const std::string& sql : fired) {
+    EXPECT_TRUE(ExpectParity(std::string(kRule), sql)) << sql;
+  }
+  EXPECT_NE(Explain(fired[0]).find("SetOperation"), std::string::npos);
+  // A disjunct without a cross-side equality gives no equi-join branch.
+  EXPECT_FALSE(ExpectParity(std::string(kRule),
+                            "SELECT p.id, q.id FROM p JOIN q "
+                            "ON p.k1 = q.k1 OR p.v > 2"));
+}
+
+}  // namespace tinylamb

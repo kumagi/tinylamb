@@ -172,6 +172,15 @@ class SqlEngine {
   void SetSearchStepBudgetForTest(size_t budget) noexcept {
     search_step_budget_for_test_ = budget;
   }
+  // Removes the named Cascades logical rules from every optimization this
+  // engine runs, for rule-on/rule-off semantic parity tests. Also bypasses the
+  // template and compiled-plan caches so a plan built under another rule set
+  // is never replayed.
+  void SetDisabledRelationalRulesForTest(std::vector<std::string> names) {
+    disabled_relational_rules_for_test_ = std::move(names);
+    bypass_template_cache_ = true;
+    bypass_plan_cache_ = true;
+  }
 
   enum class ForUpdateWaitMode { kWait, kNoWait };
   void SetForUpdateWaitMode(ForUpdateWaitMode m) { for_update_wait_mode_ = m; }
@@ -364,6 +373,7 @@ class SqlEngine {
   bool capture_pipeline_explain_{false};
   bool suppress_ce_feedback_record_{false};
   size_t search_step_budget_for_test_{0};
+  std::vector<std::string> disabled_relational_rules_for_test_;
 
   ForUpdateWaitMode for_update_wait_mode_{ForUpdateWaitMode::kWait};
   std::shared_ptr<feedback::CeFeedbackCache> ce_feedback_ =

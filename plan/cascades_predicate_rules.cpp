@@ -786,13 +786,239 @@ void OrToUnion(const Bindings& /*bd*/, Memo& m, GId g, const LE& expr) {
   m.AddExpression(g, MakeLE(Op::kUnionAll, std::move(branches)));
 }
 
+std::optional<std::vector<Column>> ResolvePinnedColumnsImpl(  // NOLINT
+    const Memo& m, GId gid, int depth) {
+  if (depth > 16 || gid >= m.GroupCount()) {
+    return std::nullopt;
+  }
+  const GId cg = m.FindGroup(gid);
+  const Group& grp = m.Get(cg);
+  const auto unary_child = [&](const LE& e) {
+    return e.children.size() == 1 && m.FindGroup(e.children[0]) != cg;
+  };
+  for (const LE& e : grp.expressions) {
+    switch (e.operation) {
+      case Op::kScan: {
+        if (grp.relations.size() != 1 || grp.sample_barrier ||
+            grp.tag.starts_with("self_join_win_base:")) {
+          break;
+        }
+        const Str& rel = grp.relations[0];
+        const RuleContext* rc = m.ActiveRuleContext();
+        const auto ts = m.GetTableSchemas().find(rel);
+        if (ts == m.GetTableSchemas().end() ||
+            (!e.table.empty() && e.table != rel) ||
+            (rc != nullptr && !rc->tables.empty() &&
+             !rc->tables.contains(rel))) {
+          break;
+        }
+        std::vector<Column> out;
+        const auto add = [&](const Str& name) {
+          const Column* c = LookupSchemaCol(ts->second, name);
+          if (c == nullptr) {
+            return false;
+          }
+          Column q = *c;
+          q.Name() = Col(rel, c->Name().name);
+          out.push_back(std::move(q));
+          return true;
+        };
+        const TVec* sp = nullptr;
+        if (rc != nullptr) {
+          if (const auto it = rc->scan_projections.find(rel);
+              it != rc->scan_projections.end()) {
+            sp = &it->second;
+          }
+        }
+        if (sp != nullptr) {
+          for (const NE& ne : *sp) {
+            if (!ne.name.empty() || !IsCol(ne.expression) ||
+                !add(ColOf(ne.expression).name)) {
+              return std::nullopt;
+            }
+          }
+        } else {
+          for (size_t i = 0; i < ts->second.ColumnCount(); ++i) {
+            out.push_back(ts->second.GetColumn(i));
+            out.back().Name() = Col(rel, ts->second.GetColumn(i).Name().name);
+          }
+        }
+        return out;
+      }
+      case Op::kSelection:
+      case Op::kSort:
+      case Op::kLimit:
+      case Op::kTopN:
+        if (unary_child(e) && e.target_list.empty() &&
+            e.output_schema.ColumnCount() == 0) {
+          return ResolvePinnedColumnsImpl(m, e.children[0], depth + 1);
+        }
+        break;
+      case Op::kJoin:
+      case Op::kCrossJoin:
+      case Op::kOuterJoin: {
+        // kJoin: join_type 0 is the inner join (others are mark / single).
+        if (e.children.size() != 2 || !e.target_list.empty() ||
+            e.output_schema.ColumnCount() != 0 ||
+            (e.operation == Op::kJoin && e.join_type != 0)) {
+          break;
+        }
+        auto l = ResolvePinnedColumnsImpl(m, e.children[0], depth + 1);
+        auto r = l ? ResolvePinnedColumnsImpl(m, e.children[1], depth + 1)
+                   : std::nullopt;
+        if (!r) {
+          return std::nullopt;
+        }
+        l->insert(l->end(), r->begin(), r->end());
+        return l;
+      }
+      default:
+        break;
+    }
+  }
+  return std::nullopt;
+}
+
+bool HasCrossSideColumnEquality(const Expr& disjunct, const StrVec& lr,
+                                const StrVec& rr) {
+  return rg::any_of(SplitConjuncts(disjunct), [&](const Expr& c) {
+    const auto eq = MatchColEq(c);
+    if (!eq) {
+      return false;
+    }
+    const auto& [x, y] = *eq;
+    return (Has(lr, x.schema) && Has(rr, y.schema)) ||
+           (Has(rr, x.schema) && Has(lr, y.schema));
+  });
+}
+
+// join_disjunction_to_union_all: an inner join whose ON clause carries a
+// disjunction of equi-join terms, `l JOIN r ON (d_1 OR ... OR d_n) AND rest`,
+// gets the cost-based alternative
+//   UNION ALL_i Pin(l JOIN r ON d_i AND rest AND d_1 IS NOT TRUE AND ...
+//                                          AND d_{i-1} IS NOT TRUE)
+// so each branch can run as a hash join on d_i's equality instead of one
+// nested-loop join over the disjunction. A pair is emitted by exactly the
+// branch of its first TRUE disjunct (3VL: NULL / FALSE disjuncts pass the
+// `IS NOT TRUE` guard and never satisfy `d_i`), which keeps bag semantics
+// exact including duplicates. Every conjunct must be pure and non-throwing
+// (branches evaluate disjuncts the OR could have short-circuited) and both
+// inputs free of volatile calls / samples (each is read once per branch).
+// `Pin` projects the base-table columns of `l` then `r` in a fixed order:
+// branch joins are commutable, and UNION ALL is positional.
+void JoinDisjunctionToUnionAll(const Bindings& /*bd*/, Memo& m, GId g,
+                               const LE& expr) {
+  constexpr size_t kMaxBranches = 8;
+  if (expr.operation != Op::kJoin || expr.join_type != 0 ||
+      expr.children.size() != 2 || !HasPred(expr) ||
+      !expr.target_list.empty() || expr.output_schema.ColumnCount() != 0 ||
+      Tagged(m, g, "join_or_union_branch:")) {
+    return;
+  }
+  GId l = expr.children[0], r = expr.children[1];
+  if (l > r) {
+    std::swap(l, r);
+  }
+  const StrVec lr = m.Get(l).relations;
+  const StrVec rr = m.Get(r).relations;
+  if (OneOf(g, l, r) || lr.empty() || rr.empty() || !RelsDisjoint(lr, rr) ||
+      GroupSubtreeHasVolatileOrSample(m, l) ||
+      GroupSubtreeHasVolatileOrSample(m, r)) {
+    return;
+  }
+  const auto conjs = SplitConjuncts(*expr.predicate);
+  if (!rg::all_of(conjs,
+                  [&](const Expr& c) { return SafePlannerExpression(m, c); })) {
+    return;
+  }
+  std::vector<Expr> disj;
+  std::vector<Expr> rest;
+  for (const Expr& c : conjs) {
+    auto cand = disj.empty() ? relational_detail::SplitDisjuncts(c)
+                             : std::vector<Expr>{};
+    if (cand.size() >= 2 && cand.size() <= kMaxBranches &&
+        rg::all_of(cand, [&](const Expr& d) {
+          return IsBoolValuedExpr(d) && HasCrossSideColumnEquality(d, lr, rr);
+        })) {
+      disj = std::move(cand);
+    } else {
+      rest.push_back(c);
+    }
+  }
+  if (disj.empty()) {
+    return;
+  }
+  auto lcols = ResolvePinnedOutputColumns(m, l);
+  auto rcols = lcols ? ResolvePinnedOutputColumns(m, r) : std::nullopt;
+  if (!rcols || lcols->empty() || rcols->empty()) {
+    return;
+  }
+  lcols->insert(lcols->end(), rcols->begin(), rcols->end());
+  TVec pin;
+  pin.reserve(lcols->size());
+  for (const Column& c : *lcols) {
+    if (!UnionLosslessColumn(c) || c.Name().schema.empty()) {
+      return;
+    }
+    pin.emplace_back("", ColumnValueExp(c.Name()));
+  }
+  const Bld b{m, g};
+  const StrVec rels = m.Get(g).relations;
+  const Str pin_fp = TargetListFingerprint(pin);
+  std::vector<GId> branches;
+  branches.reserve(disj.size());
+  for (size_t i = 0; i < disj.size(); ++i) {
+    std::vector<Expr> bp = rest;
+    bp.push_back(disj[i]);
+    for (size_t j = 0; j < i; ++j) {
+      bp.push_back(UnaryExpressionExp(disj[j], UO::kIsNotTrue));
+    }
+    const GId jb = b.DeriveBin(rels, "join_or_union_branch:", Op::kJoin, l, r,
+                               Canon(bp), {g});
+    const GId pb =
+        b.Derive(rels, "join_or_union_pin:" + GroupIdsTag({jb}) + pin_fp,
+                 MakeLE(Op::kProjection, {jb}, {}, pin), {g});
+    if (jb == kInvalidGroup || pb == kInvalidGroup) {
+      return;
+    }
+    branches.push_back(pb);
+  }
+  b.Emit(MakeLE(Op::kUnionAll, std::move(branches)));
+}
+
 }  // namespace
+
+std::optional<std::vector<Column>> ResolvePinnedOutputColumns(const Memo& memo,
+                                                              GroupId gid) {
+  return ResolvePinnedColumnsImpl(memo, gid, 0);
+}
+
+bool UnionLosslessColumn(const Column& c) {
+  switch (c.Type()) {
+    case VT::kInt64:
+      return !c.IsBool() && c.IntegerBits() == 64;
+    case VT::kDouble:
+      return c.GetDeclaredNumericKind() == DeclaredNumericKind::kNone;
+    case VT::kVarChar:
+      return c.MaxLength() == 0;
+    case VT::kDate:
+    case VT::kTimestamp:
+    case VT::kDatetime:
+    case VT::kTime:
+    case VT::kInterval:
+      return true;
+    default:
+      return false;
+  }
+}
 
 void RegisterPredicateAndJoinRules(RuleSet& built) {
   built.Add(Rule("in_list_to_semi_join", Pattern::Any(), &InListToSemiJoin,
                  {Op::kSelection, Op::kScan}));
   built.Add(Rule("or_to_union", Pattern::Any(), &OrToUnion,
                  {Op::kSelection, Op::kScan}));
+  built.Add(Rule("join_disjunction_to_union_all", Pattern::Any(),
+                 &JoinDisjunctionToUnionAll, {Op::kJoin}));
 }
 
 }  // namespace tinylamb::cascades::rule_detail
