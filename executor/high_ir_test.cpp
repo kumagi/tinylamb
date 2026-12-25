@@ -20916,16 +20916,21 @@ TEST(HighProgramTest,
         << exp.str();
   }
 
-  // Case 2: 200x overestimation on Wave-1 HashAggregate (est=2000, actual=10)
-  // feeding a downstream HashAggregate -> triggers L1b and adapts agg sizing.
+  // Case 2: 40x overestimation on Wave-1 HashAggregate (est=400, actual=10)
+  // on 2-key (g, g % 2) feeding a coarse downstream HashAggregate on (g) ->
+  // not an L12 partition chain (keys differ), so L1b triggers and adapts agg.
   {
     Plan scan_a = std::make_shared<FullScanPlan>(ta, *st_a);
     AggregatePayload p1{
-        .group_keys = {NamedExpression("g", ColumnValueExp("wa.g"))},
+        .group_keys = {NamedExpression("g", ColumnValueExp("wa.g")),
+                       NamedExpression("g2", BinaryExpressionExp(
+                                                 ColumnValueExp("wa.g"),
+                                                 BinaryOperation::kModulo,
+                                                 ConstantValueExp(Value(2))))},
         .aggregates = {NamedExpression(
             "c1", std::make_shared<AggregateExpression>(
                       AggregationType::kCount, ConstantValueExp(Value(1))))},
-        .estimated_groups = 2000.0,
+        .estimated_groups = 400.0,
     };
     Plan wave1 = std::make_shared<HashAggregatePlan>(scan_a, std::move(p1));
     AggregatePayload p2{
@@ -20933,7 +20938,7 @@ TEST(HighProgramTest,
         .aggregates = {NamedExpression(
             "c2", std::make_shared<AggregateExpression>(AggregationType::kSum,
                                                         ColumnValueExp("c1")))},
-        .estimated_groups = 1000.0,
+        .estimated_groups = 400.0,
     };
     Plan root = std::make_shared<HashAggregatePlan>(wave1, std::move(p2));
 

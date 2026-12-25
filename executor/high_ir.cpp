@@ -547,13 +547,12 @@ bool PlanTreeEligibleForL1b(const Plan& root) {
   return ok;
 }
 
-enum class BlockingWaveKind : uint8_t {
-  kNone,
-  kCompactBreaker,  // Aggregation / Distinct / Sort / TopN / Window
-  kHashJoin,        // Equi HashJoin (ProductPlan)
-};
-
-BlockingWaveKind ClassifyWaveSubtree(const Plan& p) {
+// Returns the underlying compact pipeline-breaking operator (Aggregation,
+// Distinct, Sort, TopN, or Window) beneath transparent unary wrappers, or
+// nullptr if `p` is a streaming scan/join subtree. L1b never cuts streaming
+// HashJoin probes because materializing a non-blocking stream adds overhead
+// and breaks RPT full-reducer transfers as well as K8/K11 join-agg fusion.
+const PlanBase* UnderlyingCompactBreaker(const Plan& p) {
   const PlanBase* cur = p.get();
   for (size_t depth = 0; cur != nullptr && depth < 16; ++depth) {
     switch (cur->NodeKind()) {
@@ -572,45 +571,43 @@ BlockingWaveKind ClassifyWaveSubtree(const Plan& p) {
       case PK::kSort:
       case PK::kTopN:
       case PK::kWindow:
-        return BlockingWaveKind::kCompactBreaker;
-      case PK::kProduct: {
-        const auto& prod = *As<ProductPlan>(cur);
-        if (prod.Right() != nullptr && !prod.LeftKeys().empty() &&
-            !prod.PrefersBatchNestedLoop()) {
-          return BlockingWaveKind::kHashJoin;
-        }
-        return BlockingWaveKind::kNone;
-      }
+        return cur;
       default:
-        return BlockingWaveKind::kNone;
+        return nullptr;
     }
   }
-  return BlockingWaveKind::kNone;
+  return nullptr;
 }
 
 struct L1bBoundaryCandidate {
   Plan cut_plan;
+  uint64_t breaker_rid{0};
   size_t planned_rows{0};
   int priority{0};
+  bool consumer_is_agg{false};
 };
 
-// Finds a blocking wave boundary where an upstream blocking subtree feeds an
-// unstarted downstream hash join or grouped hash aggregation, respecting
-// early-stop LIMITs and order-dependent downstream operators.
+// Finds a true compact blocking wave boundary where an upstream blocking
+// subtree feeds an unstarted downstream hash join or grouped hash aggregation,
+// respecting early-stop LIMITs, order-dependent downstream operators, and
+// L1a sealed-vs-sealed build-side flip boundaries.
 optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
   if (!PlanTreeEligibleForL1b(root)) {
     return std::nullopt;
   }
   optional<L1bBoundaryCandidate> best;
-  auto consider = [&](const Plan& cut, int priority) {
-    if (!cut || cut->GetSchema().ColumnCount() == 0) {
+  auto consider = [&](const Plan& cut, const PlanBase* breaker, int priority,
+                      bool consumer_is_agg) {
+    if (!cut || breaker == nullptr || cut->GetSchema().ColumnCount() == 0) {
       return;
     }
     if (!best.has_value() || priority > best->priority) {
       best = L1bBoundaryCandidate{
           .cut_plan = cut,
+          .breaker_rid = breaker->ResourceId(),
           .planned_rows = cut->EmitRowCount(),
           .priority = priority,
+          .consumer_is_agg = consumer_is_agg,
       };
     }
   };
@@ -669,12 +666,9 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
         const Plan& child = agg.Child();
         if (agg.Strategy() == AggregationStrategy::kHash &&
             !agg.GroupKeys().empty() && child != nullptr) {
-          const BlockingWaveKind bk = ClassifyWaveSubtree(child);
-          if (bk == BlockingWaveKind::kCompactBreaker) {
-            consider(child, /*priority=*/20);
-          } else if (bk == BlockingWaveKind::kHashJoin &&
-                     child->EmitRowCount() <= 50000U) {
-            consider(child, /*priority=*/10);
+          if (const PlanBase* breaker = UnderlyingCompactBreaker(child)) {
+            consider(child, breaker, /*priority=*/20,
+                     /*consumer_is_agg=*/true);
           }
         }
         self(self, child, has_small_limit, order_required);
@@ -686,42 +680,30 @@ optional<L1bBoundaryCandidate> FindL1bWaveBoundary(const Plan& root) {
             prod.PrefersBatchNestedLoop()) {
           return;
         }
-        const bool build_left = prod.BuildLeft();
-        const bool df = prod.PrefersDynamicFilter();
-        const bool df_left = prod.DynamicFilterBuildsLeft();
-        auto check_side = [&](const Plan& side, const Plan& other,
-                              bool is_left) {
-          const BlockingWaveKind bk = ClassifyWaveSubtree(side);
-          if (bk == BlockingWaveKind::kNone) {
-            return;
-          }
-          const bool side_is_build = (is_left == build_left);
-          const bool other_pushes_df_to_side = df && (df_left != is_left);
-          if (bk == BlockingWaveKind::kCompactBreaker) {
-            if (!other_pushes_df_to_side || side_is_build) {
-              consider(side, side_is_build ? 40 : 35);
+        const PlanBase* left_breaker = UnderlyingCompactBreaker(prod.Left());
+        const PlanBase* right_breaker = UnderlyingCompactBreaker(prod.Right());
+        // L1a inside PipelineRunner already handles sealed-vs-sealed equi-inner
+        // build-side flipping in a single graph without extra materialization.
+        if (!(prod.AllowBuildSideFlip() && left_breaker != nullptr &&
+              right_breaker != nullptr)) {
+          const bool build_left = prod.BuildLeft();
+          const bool df = prod.PrefersDynamicFilter();
+          const bool df_left = prod.DynamicFilterBuildsLeft();
+          auto check_side = [&](const Plan& side, const PlanBase* breaker,
+                                bool is_left) {
+            if (breaker == nullptr) {
+              return;
             }
-            return;
-          }
-          // Upstream HashJoin feeding downstream HashJoin:
-          // - If `side` is already the planned build side, it was going to be
-          //   fully materialized anyway; observing exact rows first protects
-          //   against 10x+ build-side blowups with minimal extra overhead.
-          // - If `side` is the probe side without an incoming dynamic filter
-          //   from `other`, cut only when `other` is non-tiny (>= 256) and
-          //   `side` is moderate (<= 50k) so a >=10x drop can flip build side.
-          if (side_is_build) {
-            consider(side, /*priority=*/30);
-          } else if (!other_pushes_df_to_side &&
-                     other->EmitRowCount() >= 256U &&
-                     side->EmitRowCount() <= 50000U) {
-            consider(side, /*priority=*/25);
-          }
-        };
-        check_side(prod.Left(), prod.Right(), /*is_left=*/true);
-        check_side(prod.Right(), prod.Left(), /*is_left=*/false);
-        // Recurse into both sides to see if an even higher-priority inner
-        // wave boundary exists.
+            const bool side_is_build = (is_left == build_left);
+            const bool other_pushes_df_to_side = df && (df_left != is_left);
+            if (!other_pushes_df_to_side || side_is_build) {
+              consider(side, breaker, side_is_build ? 40 : 35,
+                       /*consumer_is_agg=*/false);
+            }
+          };
+          check_side(prod.Left(), left_breaker, /*is_left=*/true);
+          check_side(prod.Right(), right_breaker, /*is_left=*/false);
+        }
         self(self, prod.Left(), has_small_limit, order_required);
         self(self, prod.Right(), has_small_limit, order_required);
         return;
@@ -1401,26 +1383,48 @@ StatusOr<Executor> PipelineLowering::LowerToExecutor(
     std::optional<HighQuery>* prepared) {
   if (options.enable_l1b && plan != nullptr) {
     if (auto cand = FindL1bWaveBoundary(plan); cand.has_value()) {
-      if (prepared) {
-        prepared->reset();
-        auto tail = BindOutput(plan, options);
-        auto query = Bind(plan, ctx, options.bind_high, std::move(tail),
-                          options.subquery_executor);
-        if (query.CanRetain()) {
-          prepared->emplace(std::move(query));
+      std::optional<HighQuery> bound_query;
+      auto ensure_bound = [&]() -> HighQuery& {
+        if (!bound_query.has_value()) {
+          auto tail = BindOutput(plan, options);
+          bound_query.emplace(Bind(plan, ctx, options.bind_high,
+                                   std::move(tail), options.subquery_executor));
+        }
+        return *bound_query;
+      };
+      bool blocked_by_l12 = false;
+      if (cand->consumer_is_agg && cand->breaker_rid != 0) {
+        const HighQuery& q = ensure_bound();
+        for (const LambOp& n : q.program.Instructions()) {
+          if (n.resource_id == cand->breaker_rid &&
+              n.partition_chain.has_value() &&
+              n.partition_chain->stage_index + 1U <
+                  n.partition_chain->chain_length) {
+            blocked_by_l12 = true;
+            break;
+          }
         }
       }
-      std::shared_ptr<PipelineExecutor> static_explain;
-      if (options.capture_explain) {
-        PipelineLoweringOptions static_opts = options;
-        static_opts.enable_l1b = false;
-        static_opts.on_l1b_triggered = {};
-        ASSIGN_OR_RETURN(PipelineGraph, sg, Lower(plan, ctx, static_opts));
-        static_explain = make_shared<PipelineExecutor>(&ctx, std::move(sg));
+      if (!blocked_by_l12) {
+        if (prepared) {
+          prepared->reset();
+          HighQuery& q = ensure_bound();
+          if (q.CanRetain()) {
+            prepared->emplace(std::move(q));
+          }
+        }
+        std::shared_ptr<PipelineExecutor> static_explain;
+        if (options.capture_explain) {
+          PipelineLoweringOptions static_opts = options;
+          static_opts.enable_l1b = false;
+          static_opts.on_l1b_triggered = {};
+          ASSIGN_OR_RETURN(PipelineGraph, sg, Lower(plan, ctx, static_opts));
+          static_explain = make_shared<PipelineExecutor>(&ctx, std::move(sg));
+        }
+        return Executor(make_shared<AdaptiveWaveBoundaryExecutor>(
+            ctx, plan, std::move(cand->cut_plan), cand->planned_rows, options,
+            std::move(static_explain)));
       }
-      return Executor(make_shared<AdaptiveWaveBoundaryExecutor>(
-          ctx, plan, std::move(cand->cut_plan), cand->planned_rows, options,
-          std::move(static_explain)));
     }
   }
   ASSIGN_OR_RETURN(PipelineGraph, graph, Lower(plan, ctx, options, prepared));
