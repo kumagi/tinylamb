@@ -33,6 +33,7 @@
 #include "executor/detail/query_memory.hpp"
 #include "executor/detail/relation.hpp"
 #include "executor/detail/subquery_runtime.hpp"
+#include "expression/binary_expression.hpp"
 #include "expression/evaluation_context.hpp"
 #include "expression/in_expression.hpp"
 #include "expression/parameter_slot.hpp"
@@ -355,6 +356,8 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.native_stages = native_stages;
   m.interpreted_stages = interpreted_stages;
   m.fused_reduce_stages = fused_reduce_stages;
+  m.multi_consumer_fanout_groups = multi_consumer_fanout_groups;
+  m.multi_consumer_fanout_branches = multi_consumer_fanout_branches;
   m.lamb_dict_jit_batches =
       lamb_dict_jit_batches.load(std::memory_order_relaxed);
   m.lamb_rle_jit_batches = lamb_rle_jit_batches.load(std::memory_order_relaxed);
@@ -945,6 +948,301 @@ Status ApplyOperatorChainTile(PipelineContext* ctx, std::span<const OpPtr> ops,
     LowerBatch(ops, false, materialize_selection).Run(&frame, kBatchCalls);
   }
   return frame.status;
+}
+
+namespace {
+StatusOr<std::vector<OpVec>> BuildWorkerOpChains(PipelineContext* ctx,
+                                                 const OpVec& ops, size_t dop);
+}  // namespace
+
+FanoutPipelineSink::FanoutPipelineSink(std::vector<Branch> branches) {
+  branches_.reserve(branches.size());
+  for (auto& b : branches) {
+    BranchRuntime rt;
+    rt.spec = std::move(b);
+    branches_.push_back(std::move(rt));
+  }
+}
+
+FanoutPipelineSink::~FanoutPipelineSink() = default;
+
+bool FanoutPipelineSink::SupportsParallelConsume() const noexcept {
+  if (branches_.empty()) return false;
+  for (const auto& b : branches_) {
+    if (!b.spec.sink || !b.spec.sink->SupportsParallelConsume()) return false;
+    if (b.spec.prefix_filter && !b.spec.prefix_filter->IsParallelSafe())
+      return false;
+    for (const auto& op : b.spec.operators) {
+      if (!op || !op->IsParallelSafe()) return false;
+    }
+  }
+  return true;
+}
+
+size_t FanoutPipelineSink::PreferredGrantBytes(size_t workers) const {
+  size_t total = 0;
+  for (const auto& b : branches_) {
+    if (!b.spec.sink) continue;
+    const size_t pref = b.spec.sink->PreferredGrantBytes(workers);
+    if (pref > std::numeric_limits<size_t>::max() - total) {
+      return std::numeric_limits<size_t>::max();
+    }
+    total += pref;
+  }
+  return total;
+}
+
+size_t FanoutPipelineSink::MinWorkerBudgetBytes() const noexcept {
+  size_t total = 0;
+  for (const auto& b : branches_) {
+    if (!b.spec.sink) continue;
+    const size_t min_b = b.spec.sink->MinWorkerBudgetBytes();
+    if (min_b > std::numeric_limits<size_t>::max() - total) {
+      return std::numeric_limits<size_t>::max();
+    }
+    total += min_b;
+  }
+  return std::max<size_t>(size_t{64} << 10, total);
+}
+
+Status FanoutPipelineSink::Init(PipelineContext* ctx, size_t worker_count) {
+  worker_count_ = std::max<size_t>(1, worker_count);
+  workers_.clear();
+  workers_.resize(worker_count_);
+  for (auto& ws : workers_) {
+    ws.arena = MakePipelineWireArena();
+    ws.exhausted.assign(branches_.size(), 0);
+  }
+  for (auto& b : branches_) {
+    if (!b.spec.sink) {
+      return StatusError(StatusCode::kRuntimeError,
+                         "fanout branch missing sink");
+    }
+    RETURN_IF_FAIL(b.spec.sink->Init(ctx, worker_count_));
+    b.kernel.emplace(
+        LowerBatch(b.spec.operators, /*pull=*/false,
+                   /*dense=*/!b.spec.sink->SupportsSelectionInput(),
+                   /*eager=*/false, b.spec.sink.get()));
+    b.parallel_ops = worker_count_ > 1;
+    if (worker_count_ == 1) {
+      if (b.spec.prefix_filter) {
+        RETURN_IF_FAIL(b.spec.prefix_filter->Open(ctx));
+        b.spec.prefix_filter->MarkObservedStarted();
+      }
+      for (const auto& op : b.spec.operators) {
+        if (op) {
+          RETURN_IF_FAIL(op->Open(ctx));
+          op->MarkObservedStarted();
+        }
+      }
+    } else {
+      if (b.spec.prefix_filter) {
+        OpVec single_pf{b.spec.prefix_filter};
+        ASSIGN_OR_RETURN(std::vector<OpVec>, pf_opened,
+                         BuildWorkerOpChains(ctx, single_pf, worker_count_));
+        b.worker_prefix_filters.reserve(worker_count_);
+        for (size_t w = 0; w < worker_count_; ++w) {
+          b.worker_prefix_filters.push_back(std::move(pf_opened[w][0]));
+        }
+        b.spec.prefix_filter->MarkObservedStarted();
+      }
+      ASSIGN_OR_RETURN(
+          std::vector<OpVec>, opened,
+          BuildWorkerOpChains(ctx, b.spec.operators, worker_count_));
+      b.worker_ops = std::move(opened);
+      for (const auto& op : b.spec.operators) {
+        if (op) op->MarkObservedStarted();
+      }
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status FanoutPipelineSink::ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                                       const TileView& input) {
+  if (worker_id >= workers_.size()) {
+    return StatusError(StatusCode::kInvalidArgument,
+                       "fanout worker_id out of range");
+  }
+  if (input.Empty()) return Status::kSuccess;
+  WorkerScratch& ws = workers_[worker_id];
+  for (size_t bi = 0; bi < branches_.size(); ++bi) {
+    if (ws.exhausted[bi] != 0) continue;
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    auto& b = branches_[bi];
+    ws.scratch.Reset();
+    ws.arena.Reset();
+    TileView branch_tile = input;
+    if (b.spec.input_projection.has_value()) {
+      branch_tile.ProjectSlotsInPlace(*b.spec.input_projection);
+    }
+    bool branch_exhausted = false;
+    PipelineOperator* pf =
+        b.parallel_ops && worker_id < b.worker_prefix_filters.size()
+            ? b.worker_prefix_filters[worker_id].get()
+            : b.spec.prefix_filter.get();
+    if (pf != nullptr && !branch_tile.Empty()) {
+      bool handled = false;
+      Status pf_st = pf->ProcessTileInPlaceSelection(
+          ctx, ws.arena, &branch_tile, &branch_exhausted, &handled);
+      if (pf_st.ok() && !handled) {
+        if (branch_tile.HasSelection()) {
+          pf_st = CompactTileSelection(ws.arena, &branch_tile, &ws.scratch);
+        }
+        if (pf_st.ok()) {
+          ws.scratch.Reset();
+          bool passed = false;
+          pf_st = pf->ProcessTileOwned(ctx, &branch_tile, ws.arena, &ws.scratch,
+                                       &branch_exhausted, &passed);
+          if (pf_st.ok() && !passed) {
+            std::swap(branch_tile, ws.scratch);
+            ws.scratch.Reset();
+          }
+        }
+      }
+      if (!pf_st.ok()) {
+        branch_tile.Reset();
+        ws.scratch.Reset();
+        ws.arena.ReleaseAll();
+        return pf_st;
+      }
+      pf->RecordObservedRows(branch_tile.Size());
+    }
+    if (b.spec.post_filter_projection.has_value() && !branch_tile.Empty()) {
+      branch_tile.ProjectSlotsInPlace(*b.spec.post_filter_projection);
+    }
+    const std::span<const OpPtr> ops =
+        b.parallel_ops ? std::span<const OpPtr>(b.worker_ops[worker_id])
+                       : std::span<const OpPtr>(b.spec.operators);
+    if (!branch_tile.Empty() &&
+        (!ops.empty() || (!b.spec.sink->SupportsSelectionInput() &&
+                          branch_tile.HasSelection()))) {
+      BatchFrame frame{ctx,          ops,         &ws.arena,
+                       &branch_tile, &ws.scratch, &branch_exhausted};
+      b.kernel->Run(&frame, kBatchCalls);
+      if (!frame.status.ok()) {
+        branch_tile.Reset();
+        ws.scratch.Reset();
+        ws.arena.ReleaseAll();
+        return frame.status;
+      }
+    }
+    if (!branch_tile.Empty()) {
+      const Status st = b.spec.sink->ConsumeTile(ctx, worker_id, branch_tile);
+      if (!st.ok()) {
+        branch_tile.Reset();
+        ws.scratch.Reset();
+        ws.arena.ReleaseAll();
+        return st;
+      }
+    }
+    if (branch_exhausted) {
+      ws.exhausted[bi] = 1;
+    }
+    branch_tile.Reset();
+    ws.scratch.Reset();
+    ws.arena.Reset();
+    if (ctx->grant.SpillRequested()) {
+      RETURN_IF_FAIL(OnSpillRequested(ctx, worker_id));
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status FanoutPipelineSink::OnSpillRequested(PipelineContext* ctx) {
+  for (auto& b : branches_) {
+    if (b.spec.sink) {
+      RETURN_IF_FAIL(b.spec.sink->OnSpillRequested(ctx));
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status FanoutPipelineSink::OnSpillRequested(PipelineContext* ctx,
+                                            size_t worker_id) {
+  for (auto& b : branches_) {
+    if (b.spec.sink) {
+      RETURN_IF_FAIL(b.spec.sink->OnSpillRequested(ctx, worker_id));
+    }
+  }
+  return Status::kSuccess;
+}
+
+Status FanoutPipelineSink::Combine(PipelineContext* ctx) {
+  for (auto& ws : workers_) {
+    ws.scratch.Reset();
+    ws.arena.ReleaseAll();
+  }
+  for (auto& b : branches_) {
+    const bool any_early_stop = std::ranges::any_of(
+        workers_, [bi = static_cast<size_t>(&b - branches_.data())](
+                      const WorkerScratch& ws) {
+          return bi < ws.exhausted.size() && ws.exhausted[bi] != 0;
+        });
+    b.worker_prefix_filters.clear();
+    b.worker_ops.clear();
+    if (!b.parallel_ops) {
+      if (b.spec.prefix_filter) b.spec.prefix_filter->ReleaseScratch();
+      for (const auto& op : b.spec.operators) {
+        if (op) op->ReleaseScratch();
+      }
+    }
+    if (!any_early_stop) {
+      if (b.spec.prefix_filter) {
+        b.spec.prefix_filter->MarkObservedComplete();
+        b.spec.prefix_filter->OnInputDrained();
+      }
+      for (const auto& op : b.spec.operators) {
+        if (op) {
+          op->MarkObservedComplete();
+          op->OnInputDrained();
+        }
+      }
+    }
+    RETURN_IF_FAIL(b.spec.sink->Combine(ctx));
+  }
+  workers_.clear();
+  return Status::kSuccess;
+}
+
+StatusOr<std::shared_ptr<PipelineSource>> FanoutPipelineSink::Finalize(
+    PipelineContext* ctx) {
+  for (auto& b : branches_) {
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    ASSIGN_OR_RETURN(std::shared_ptr<PipelineSource>, out,
+                     b.spec.sink->Finalize(ctx));
+    if (b.spec.output_binding) {
+      RETURN_IF_FAIL(
+          b.spec.output_binding->Bind(std::move(out), b.spec.completion));
+    } else if (b.spec.completion.has_value()) {
+      auto* build = dynamic_cast<OocHashBuildSink*>(b.spec.sink.get());
+      if (!build) return Status::kInvalidArgument;
+      RETURN_IF_FAIL(build->Publish(*b.spec.completion));
+    }
+    b.spec.output_binding.reset();
+    b.spec.prefix_filter.reset();
+    b.spec.operators.clear();
+    b.spec.sink.reset();
+    b.kernel.reset();
+  }
+  return std::make_shared<TileVectorSource>(std::vector<TileView>{},
+                                            "FanoutComplete");
+}
+
+std::string FanoutPipelineSink::Describe() const {
+  return "Fanout(" + std::to_string(branches_.size()) + ")";
+}
+
+void FanoutPipelineSink::DumpExplain(std::ostream& out, int indent) const {
+  out << PadIndent(indent) << Describe() << "\n";
+  for (size_t i = 0; i < branches_.size(); ++i) {
+    const auto& b = branches_[i].spec;
+    out << PadIndent(indent + 2) << "Branch[" << i << "]: " << b.name << "\n";
+    for (const auto& op : b.operators) {
+      if (op) op->DumpExplain(out, indent + 4);
+    }
+    if (b.sink) b.sink->DumpExplain(out, indent + 4);
+  }
 }
 
 StatusOr<Executor> PipelineGraph::ExecuteCommand(
@@ -1980,7 +2278,9 @@ struct StageFrame {
                                   &ops_rewritten);
     }
     size_t fused_reduce_spans = 0;
-    code = (compiled && !ops_rewritten)
+    const bool is_fanout =
+        dynamic_cast<const FanoutPipelineSink*>(stage->sink.get()) != nullptr;
+    code = (compiled && !ops_rewritten && !is_fanout)
                ? compiled
                : &local.emplace(LowerBatch(
                      active_ops, true, !stage->sink->SupportsSelectionInput(),
@@ -2233,6 +2533,9 @@ struct StageFrame {
   Status Publish(std::shared_ptr<PipelineSource> output,
                  std::optional<LambValue> done) {
     RETURN_IF_FAIL(ctx->CheckCancelled());
+    if (dynamic_cast<const FanoutPipelineSink*>(stage->sink.get()) != nullptr) {
+      return Status::kSuccess;
+    }
     if (stage->output_binding)
       return stage->output_binding->Bind(std::move(output), done);
     if (done) {
@@ -3517,9 +3820,25 @@ Status PipelineRunner::Initialize() {
         }
       }
     }
+    // Pre-size explain capture buffers before A5 fan-out wiring absorbs
+    // consumer stages so RenderStageTree preserves every branch's full explain.
+    if (graph_.capture_explain && stages_.size() > 1) {
+      if (stages_.size() > stage_source_dumps_.size()) {
+        stage_source_dumps_.resize(stages_.size());
+      }
+      if (stages_.size() > stage_descriptions_.size()) {
+        stage_descriptions_.resize(stages_.size());
+      }
+    }
+    // A5 (L2): Co-execute multi-consumer blocking branches sharing a CTE,
+    // materialized source, or base table scan in a single fan-out pass.
+    if (!has_transfer_filter_sink) {
+      WireMultiConsumerFanout(chain_active, rf_targets);
+    }
     if (!has_transfer_filter_sink) {
       std::map<PipelineSource*, std::vector<size_t>> shared_sources;
       for (size_t i = 0; i < stages_.size(); ++i) {
+        if (stages_[i].completed) continue;
         auto* src = stages_[i].source.get();
         if (src == nullptr || rf_targets.contains(src) ||
             IsInActivePartitionChain(graph_.partition_chains, chain_active,
@@ -3641,12 +3960,21 @@ Status PipelineRunner::Initialize() {
       ++i;
       continue;
     }
-    const size_t initial_end = ctx_->permitted_dop > 1
+    const bool cur_is_fanout = dynamic_cast<const FanoutPipelineSink*>(
+                                   stages_[i].sink.get()) != nullptr;
+    const size_t initial_end = (!cur_is_fanout && ctx_->permitted_dop > 1)
                                    ? StageWaveEnd(graph_.stages, i, stages_)
                                    : i + 1;
-    size_t end = ctx_->permitted_dop > 1 && !frame_
+    size_t end = (!cur_is_fanout && ctx_->permitted_dop > 1 && !frame_)
                      ? ExtendBuildGroup(stages_, i, initial_end, *ctx_)
                      : initial_end;
+    for (size_t k = i + 1; k < end; ++k) {
+      if (stages_[k].completed || dynamic_cast<const FanoutPipelineSink*>(
+                                      stages_[k].sink.get()) != nullptr) {
+        end = k;
+        break;
+      }
+    }
     for (size_t ci = 0; ci < graph_.partition_chains.size(); ++ci) {
       const auto& chain = graph_.partition_chains[ci];
       if (chain_active[ci] != 0 && chain && chain->stage_begin > i &&
@@ -3732,6 +4060,379 @@ PipelineExecutionMetrics PipelineRunner::SnapshotMetrics() const {
       active_plan_version_ ? active_plan_version_->generation : 1;
   m.l1a_records = l1a_records_;
   return m;
+}
+
+void PipelineRunner::WireMultiConsumerFanout(
+    std::span<const uint8_t> chain_active,
+    const std::unordered_set<const PipelineSource*>& rf_targets) {
+  if (stages_.size() < 3 || !ctx_) return;
+  const size_t blocking_end = stages_.size() - 1;  // exclude root stage
+  auto capture_absorbed_explain = [&](size_t idx) {
+    if (!graph_.capture_explain || idx >= stages_.size()) return;
+    if (idx < stage_descriptions_.size() && stage_descriptions_[idx].empty()) {
+      stage_descriptions_[idx] = FormatStageDescription(stages_[idx]);
+    }
+    if (idx < stage_source_dumps_.size() && stage_source_dumps_[idx].empty()) {
+      ScopedRenderExecutor render_guard(this);
+      std::ostringstream oss;
+      RenderStageTree(idx, oss, /*indent=*/0, /*is_dump=*/true);
+      stage_source_dumps_[idx] = oss.str();
+    }
+  };
+
+  auto is_consumer_eligible = [&](size_t idx) -> bool {
+    if (idx >= blocking_end) return false;
+    const auto& st = stages_[idx];
+    if (st.inherited || st.completed || st.sink == nullptr ||
+        (st.output_binding && st.output_binding->OnDemand())) {
+      return false;
+    }
+    if (IsInActivePartitionChain(graph_.partition_chains, chain_active, idx)) {
+      return false;
+    }
+    if (dynamic_cast<const OocSharedCteSink*>(st.sink.get()) != nullptr ||
+        dynamic_cast<const OocTransferFilterBuildSink*>(st.sink.get()) !=
+            nullptr ||
+        dynamic_cast<const OocSetOpInputSink*>(st.sink.get()) != nullptr ||
+        dynamic_cast<const FanoutPipelineSink*>(st.sink.get()) != nullptr) {
+      return false;
+    }
+    if (const auto* hb = dynamic_cast<const OocHashBuildSink*>(st.sink.get());
+        hb != nullptr && hb->State() != nullptr) {
+      const auto& sp = hb->State()->spec;
+      if (sp.semi_reduction || sp.allow_build_side_flip ||
+          sp.surrogate_dim_spec.has_value()) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  auto deps_satisfied_at = [&](size_t consumer_idx, size_t target_idx,
+                               bool allow_target_as_writer) -> bool {
+    const PipelineStage* layout = stages_[consumer_idx].layout;
+    if (layout != nullptr) {
+      for (const auto& pub : layout->publications) {
+        const bool ok_writer =
+            pub.writer < target_idx ||
+            (allow_target_as_writer && pub.writer == target_idx) ||
+            (pub.writer < stages_.size() && stages_[pub.writer].completed);
+        if (!ok_writer) return false;
+      }
+      if (layout->ready_after.has_value()) {
+        const size_t ra = *layout->ready_after;
+        const size_t start_check =
+            allow_target_as_writer ? (target_idx + 1) : target_idx;
+        for (size_t s = start_check; s < ra && s < stages_.size(); ++s) {
+          if (!stages_[s].completed && !stages_[s].inherited) {
+            return false;
+          }
+        }
+      }
+    }
+    // Never hoist a consumer across an intermediate unmaterialized CTE that a
+    // scalar/correlated subquery inside the consumer's operators could read.
+    for (size_t s = target_idx + 1; s < consumer_idx; ++s) {
+      if (!stages_[s].completed && !stages_[s].inherited &&
+          dynamic_cast<const OocSharedCteSink*>(stages_[s].sink.get()) !=
+              nullptr) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  // Pass 1 (Pattern A): Bypass OocSharedCteSink when ALL live readers are
+  // co-executable blocking stages, eliminating CTE materialization and reading
+  // the upstream source exactly once.
+  for (size_t p = 0; p < blocking_end; ++p) {
+    auto& prod = stages_[p];
+    if (prod.inherited || prod.completed || prod.source == nullptr ||
+        IsInActivePartitionChain(graph_.partition_chains, chain_active, p) ||
+        rf_targets.contains(prod.source.get())) {
+      continue;
+    }
+    auto* cte_sink = dynamic_cast<OocSharedCteSink*>(prod.sink.get());
+    if (cte_sink == nullptr) continue;
+    const OocSharedCteState* cte = cte_sink->State();
+    if (cte == nullptr || cte->owner != nullptr ||
+        cte->pinned_for_calls.load(std::memory_order_acquire)) {
+      continue;
+    }
+    const size_t total_readers =
+        cte->remaining_readers.load(std::memory_order_acquire);
+    if (total_readers < 2) continue;
+
+    // Ensure root stage does not read this CTE directly.
+    if (const auto* root_cte = dynamic_cast<const OocSharedCteSource*>(
+            stages_.back().source.get());
+        root_cte != nullptr && root_cte->State() == cte) {
+      continue;
+    }
+
+    std::vector<size_t> consumers;
+    bool abort_cte = false;
+    for (size_t c = p + 1; c < blocking_end; ++c) {
+      auto* cte_src =
+          dynamic_cast<OocSharedCteSource*>(stages_[c].source.get());
+      if (cte_src == nullptr || cte_src->State() != cte) continue;
+      if (!is_consumer_eligible(c) ||
+          !deps_satisfied_at(c, p, /*allow_target_as_writer=*/true)) {
+        abort_cte = true;
+        break;
+      }
+      consumers.push_back(c);
+    }
+    if (abort_cte || consumers.size() != total_readers) continue;
+
+    std::vector<FanoutPipelineSink::Branch> branches;
+    branches.reserve(consumers.size());
+    for (const size_t c : consumers) {
+      capture_absorbed_explain(c);
+      auto& cst = stages_[c];
+      if (auto* cte_src = dynamic_cast<OocSharedCteSource*>(cst.source.get())) {
+        cte_src->MarkDone();
+      }
+      branches.push_back(FanoutPipelineSink::Branch{
+          .name = cst.layout ? cst.layout->name : std::string("FanoutBranch"),
+          .prefix_filter = nullptr,
+          .post_filter_projection = std::nullopt,
+          .operators = std::move(cst.operators),
+          .sink = std::move(cst.sink),
+          .output_binding = std::move(cst.output_binding),
+          .completion = cst.layout ? cst.layout->completion : std::nullopt,
+          .input_projection = std::nullopt,
+      });
+      cst.source.reset();
+      cst.completed = true;
+    }
+    const size_t k = branches.size();
+    prod.sink = std::make_shared<FanoutPipelineSink>(std::move(branches));
+    prod.output_binding.reset();
+    ++ctx_->multi_consumer_fanout_groups;
+    ctx_->multi_consumer_fanout_branches += k;
+  }
+
+  // Pass 2 (Pattern B1/B2): Co-execute >= 2 eligible blocking stages sharing
+  // the same OocSharedCteState, DeferredPipelineSource, or PipelineSource*.
+  {
+    std::map<std::pair<uint8_t, const void*>, std::vector<size_t>> by_key;
+    for (size_t c = 0; c < blocking_end; ++c) {
+      if (!is_consumer_eligible(c)) continue;
+      PipelineSource* src = stages_[c].source.get();
+      if (src == nullptr || rf_targets.contains(src) ||
+          src->HasRuntimeFilterDependency()) {
+        continue;
+      }
+      if (const auto* cte_src = dynamic_cast<const OocSharedCteSource*>(src);
+          cte_src != nullptr && cte_src->State() != nullptr) {
+        by_key[{1, cte_src->State()}].push_back(c);
+      } else if (const auto* def_src =
+                     dynamic_cast<const DeferredPipelineSource*>(src);
+                 def_src != nullptr && !def_src->OnDemand()) {
+        by_key[{2, def_src}].push_back(c);
+      } else if (dynamic_cast<const OocAdaptiveHashProbeSource*>(src) ==
+                 nullptr) {
+        by_key[{3, src}].push_back(c);
+      }
+    }
+    for (const auto& [key, group] : by_key) {
+      if (group.size() < 2) continue;
+      const size_t leader = group.front();
+      std::vector<size_t> selected{leader};
+      for (size_t idx = 1; idx < group.size(); ++idx) {
+        const size_t c = group[idx];
+        if (deps_satisfied_at(c, leader, /*allow_target_as_writer=*/false)) {
+          selected.push_back(c);
+        }
+      }
+      if (selected.size() < 2) continue;
+      std::vector<FanoutPipelineSink::Branch> branches;
+      branches.reserve(selected.size());
+      for (size_t m = 0; m < selected.size(); ++m) {
+        const size_t c = selected[m];
+        capture_absorbed_explain(c);
+        auto& cst = stages_[c];
+        branches.push_back(FanoutPipelineSink::Branch{
+            .name = cst.layout ? cst.layout->name : std::string("FanoutBranch"),
+            .prefix_filter = nullptr,
+            .post_filter_projection = std::nullopt,
+            .operators = std::move(cst.operators),
+            .sink = std::move(cst.sink),
+            .output_binding = std::move(cst.output_binding),
+            .completion = cst.layout ? cst.layout->completion : std::nullopt,
+            .input_projection = std::nullopt,
+        });
+        if (m > 0) {
+          if (auto* cte_src =
+                  dynamic_cast<OocSharedCteSource*>(cst.source.get())) {
+            cte_src->MarkDone();
+          }
+          cst.source.reset();
+          cst.completed = true;
+        }
+      }
+      const size_t k = branches.size();
+      stages_[leader].operators.clear();
+      stages_[leader].sink =
+          std::make_shared<FanoutPipelineSink>(std::move(branches));
+      stages_[leader].output_binding.reset();
+      ++ctx_->multi_consumer_fanout_groups;
+      ctx_->multi_consumer_fanout_branches += k;
+    }
+  }
+
+  // Pass 3 (Pattern B3): Co-execute >= 2 eligible blocking stages scanning the
+  // same base Table* via ParallelTableScanSource in a single shared scan pass.
+  {
+    std::map<const Table*, std::vector<size_t>> by_table;
+    for (size_t c = 0; c < blocking_end; ++c) {
+      if (!is_consumer_eligible(c)) continue;
+      auto* ptss =
+          dynamic_cast<ParallelTableScanSource*>(stages_[c].source.get());
+      if (ptss == nullptr || !ptss->CanCoExecuteBaseScan() ||
+          rf_targets.contains(ptss)) {
+        continue;
+      }
+      // Fail closed if peek_compares exist without an explicit FilterOp or
+      // pushed RowFilterConjuncts covering them.
+      if (!ptss->HasRowFilter() && !ptss->PeekCompares().empty()) {
+        const bool has_filter =
+            std::ranges::any_of(stages_[c].operators, [](const OpPtr& op) {
+              return dynamic_cast<const FilterOp*>(op.get()) != nullptr;
+            });
+        if (!has_filter) continue;
+      }
+      by_table[ptss->TablePtr()].push_back(c);
+    }
+    for (const auto& [table, group] : by_table) {
+      if (table == nullptr || group.size() < 2) continue;
+      const size_t leader = group.front();
+      std::vector<size_t> selected{leader};
+      for (size_t idx = 1; idx < group.size(); ++idx) {
+        const size_t c = group[idx];
+        if (deps_satisfied_at(c, leader, /*allow_target_as_writer=*/false)) {
+          selected.push_back(c);
+        }
+      }
+      if (selected.size() < 2) continue;
+
+      const Schema& full_schema = table->GetSchema();
+      bool need_all_cols = false;
+      bool any_capture_pos = false;
+      bool any_parallel_explain = false;
+      std::optional<uint64_t> est_rows;
+      std::vector<slot_t> union_slots;
+      for (const size_t c : selected) {
+        const auto* ptss = static_cast<const ParallelTableScanSource*>(
+            stages_[c].source.get());
+        any_capture_pos |= ptss->CapturesPositions();
+        any_parallel_explain |= ptss->ExplainAsParallel();
+        if (const auto er = ptss->EstimatedRowCount(); er.has_value()) {
+          est_rows = est_rows ? std::max(*est_rows, *er) : *er;
+        }
+        if (!ptss->ProjectionSlots().has_value()) {
+          need_all_cols = true;
+        } else if (!need_all_cols) {
+          for (const slot_t s : *ptss->ProjectionSlots()) {
+            union_slots.push_back(s);
+          }
+        }
+      }
+      std::optional<std::vector<slot_t>> shared_proj;
+      Schema shared_schema = full_schema;
+      if (!need_all_cols) {
+        std::sort(union_slots.begin(), union_slots.end());
+        union_slots.erase(std::unique(union_slots.begin(), union_slots.end()),
+                          union_slots.end());
+        std::vector<Column> cols;
+        cols.reserve(union_slots.size());
+        for (const slot_t s : union_slots) {
+          if (s >= full_schema.ColumnCount()) {
+            need_all_cols = true;
+            break;
+          }
+          cols.push_back(full_schema.GetColumn(s));
+        }
+        if (!need_all_cols) {
+          shared_schema = Schema(full_schema.Name(), std::move(cols));
+          shared_proj = union_slots;
+        }
+      }
+      auto shared_scan = std::make_shared<ParallelTableScanSource>(
+          table, shared_schema, shared_proj, std::vector<IntegerPeekCompare>{},
+          /*pages_per_morsel=*/8, any_parallel_explain, est_rows,
+          "SharedFanoutScan");
+      shared_scan->SetCapturePositions(any_capture_pos);
+
+      std::vector<FanoutPipelineSink::Branch> branches;
+      branches.reserve(selected.size());
+      for (size_t m = 0; m < selected.size(); ++m) {
+        const size_t c = selected[m];
+        capture_absorbed_explain(c);
+        auto& cst = stages_[c];
+        const auto* ptss =
+            static_cast<const ParallelTableScanSource*>(cst.source.get());
+        std::optional<std::vector<size_t>> proj_map;
+        const size_t branch_cols = ptss->OutputSchema().ColumnCount();
+        std::vector<size_t> slots;
+        slots.reserve(branch_cols);
+        bool is_identity = (branch_cols == shared_schema.ColumnCount());
+        for (size_t bi = 0; bi < branch_cols; ++bi) {
+          const slot_t phys = ptss->OutputToTableSlot(bi);
+          size_t mapped = phys;
+          if (shared_proj.has_value()) {
+            const auto it = std::lower_bound(shared_proj->begin(),
+                                             shared_proj->end(), phys);
+            mapped = static_cast<size_t>(it - shared_proj->begin());
+          }
+          if (mapped != bi) is_identity = false;
+          slots.push_back(mapped);
+        }
+        if (!is_identity) {
+          proj_map = std::move(slots);
+        }
+        std::shared_ptr<PipelineOperator> prefix_filter;
+        if (ptss->HasRowFilter() && !ptss->RowFilterConjuncts().empty()) {
+          const auto& conj = ptss->RowFilterConjuncts();
+          Expression pred = conj.front();
+          for (size_t ci = 1; ci < conj.size(); ++ci) {
+            pred = BinaryExpressionExp(std::move(pred), BinaryOperation::kAnd,
+                                       conj[ci]);
+          }
+          auto stage_match = LambFilterStage::Match(pred, ptss->OutputSchema());
+          prefix_filter = std::make_shared<FilterOp>(
+              std::move(pred), ptss->OutputSchema(), std::move(stage_match));
+        }
+        std::optional<std::vector<size_t>> post_proj;
+        if (!ptss->EmitSlots().empty()) {
+          post_proj = ptss->EmitSlots();
+        }
+        branches.push_back(FanoutPipelineSink::Branch{
+            .name = cst.layout ? cst.layout->name : std::string("FanoutBranch"),
+            .prefix_filter = std::move(prefix_filter),
+            .post_filter_projection = std::move(post_proj),
+            .operators = std::move(cst.operators),
+            .sink = std::move(cst.sink),
+            .output_binding = std::move(cst.output_binding),
+            .completion = cst.layout ? cst.layout->completion : std::nullopt,
+            .input_projection = std::move(proj_map),
+        });
+        if (m > 0) {
+          cst.source.reset();
+          cst.completed = true;
+        }
+      }
+      const size_t k = branches.size();
+      stages_[leader].source = std::move(shared_scan);
+      stages_[leader].operators.clear();
+      stages_[leader].sink =
+          std::make_shared<FanoutPipelineSink>(std::move(branches));
+      stages_[leader].output_binding.reset();
+      ++ctx_->multi_consumer_fanout_groups;
+      ctx_->multi_consumer_fanout_branches += k;
+    }
+  }
 }
 
 Status PipelineRunner::EvaluateL1aWaveBoundary(
@@ -4867,8 +5568,12 @@ std::string PipelineRunner::ExplainPipeline() const {
       << " lamb_agg_fused_batches=" << m.lamb_agg_fused_batches
       << " lamb_group_jit_batches=" << m.lamb_group_jit_batches
       << " fused_reduce_stages=" << m.fused_reduce_stages
-      << " interpreted_stages=" << m.interpreted_stages
-      << " legacy_source_ms=" << m.legacy_source_ms
+      << " interpreted_stages=" << m.interpreted_stages;
+  if (m.multi_consumer_fanout_groups > 0) {
+    oss << " fanout_groups=" << m.multi_consumer_fanout_groups
+        << " fanout_branches=" << m.multi_consumer_fanout_branches;
+  }
+  oss << " legacy_source_ms=" << m.legacy_source_ms
       << " jit_compiles=" << m.jit_compiles
       << " jit_compile_ms=" << m.jit_compile_ms
       << " async_tier_submits=" << m.async_tier_submits;
@@ -4972,8 +5677,12 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
          << " lamb_agg_fused_batches=" << m.lamb_agg_fused_batches
          << " lamb_group_jit_batches=" << m.lamb_group_jit_batches
          << " fused_reduce_stages=" << m.fused_reduce_stages
-         << " interpreted_stages=" << m.interpreted_stages
-         << " legacy_source_ms=" << m.legacy_source_ms
+         << " interpreted_stages=" << m.interpreted_stages;
+  if (m.multi_consumer_fanout_groups > 0) {
+    output << " fanout_groups=" << m.multi_consumer_fanout_groups
+           << " fanout_branches=" << m.multi_consumer_fanout_branches;
+  }
+  output << " legacy_source_ms=" << m.legacy_source_ms
          << " jit_compiles=" << m.jit_compiles
          << " jit_compile_ms=" << m.jit_compile_ms
          << " async_tier_submits=" << m.async_tier_submits;

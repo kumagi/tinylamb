@@ -122,6 +122,8 @@ struct PipelineExecutionMetrics {
   size_t native_stages{0};
   size_t interpreted_stages{0};
   size_t fused_reduce_stages{0};
+  size_t multi_consumer_fanout_groups{0};
+  size_t multi_consumer_fanout_branches{0};
   uint64_t lamb_select_jit_batches{}, lamb_for_jit_batches{},
       lamb_dict_jit_batches{}, lamb_rle_jit_batches{},
       lamb_encoded_jit_batches{}, lamb_project_jit_batches{},
@@ -370,6 +372,8 @@ class PipelineContext {
   size_t native_stages{0};
   size_t interpreted_stages{0};
   size_t fused_reduce_stages{0};
+  size_t multi_consumer_fanout_groups{0};
+  size_t multi_consumer_fanout_branches{0};
   std::atomic<uint64_t> lamb_select_jit_batches{}, lamb_for_jit_batches{},
       lamb_dict_jit_batches{}, lamb_rle_jit_batches{},
       lamb_encoded_jit_batches{}, lamb_project_jit_batches{},
@@ -768,6 +772,64 @@ class PipelineSink {
   virtual void Explain(std::ostream& out, int indent) const {
     DumpExplain(out, indent);
   }
+};
+
+class DeferredPipelineSource;
+
+// A5 (L2): Multi-consumer fan-out sink that reads each upstream tile once and
+// feeds N independent consumer branches (each with its own filter/project
+// operator chain, selection mask, early-stop state, sink, and publication) in
+// a single L1/L2-resident pass with shared OOC spill propagation.
+class FanoutPipelineSink final : public PipelineSink {
+ public:
+  struct Branch {
+    std::string name;
+    std::shared_ptr<PipelineOperator> prefix_filter;
+    std::optional<std::vector<size_t>> post_filter_projection;
+    std::vector<std::shared_ptr<PipelineOperator>> operators;
+    std::shared_ptr<PipelineSink> sink;
+    std::shared_ptr<DeferredPipelineSource> output_binding;
+    std::optional<LambValue> completion;
+    std::optional<std::vector<size_t>> input_projection;
+  };
+
+  explicit FanoutPipelineSink(std::vector<Branch> branches);
+  ~FanoutPipelineSink() override;
+
+  [[nodiscard]] bool SupportsParallelConsume() const noexcept override;
+  [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+    return true;
+  }
+  [[nodiscard]] size_t PreferredGrantBytes(size_t workers) const override;
+  [[nodiscard]] size_t MinWorkerBudgetBytes() const noexcept override;
+  Status Init(PipelineContext* ctx, size_t worker_count) override;
+  Status ConsumeTile(PipelineContext* ctx, size_t worker_id,
+                     const TileView& input) override;
+  Status OnSpillRequested(PipelineContext* ctx) override;
+  Status OnSpillRequested(PipelineContext* ctx, size_t worker_id) override;
+  Status Combine(PipelineContext* ctx) override;
+  StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+      PipelineContext* ctx) override;
+  [[nodiscard]] std::string Describe() const override;
+  void DumpExplain(std::ostream& out, int indent) const override;
+
+ private:
+  struct BranchRuntime {
+    Branch spec;
+    std::optional<JitBatchKernel> kernel;
+    std::vector<std::shared_ptr<PipelineOperator>> worker_prefix_filters;
+    std::vector<std::vector<std::shared_ptr<PipelineOperator>>> worker_ops;
+    bool parallel_ops{false};
+  };
+  struct alignas(64) WorkerScratch {
+    TileArena arena{nullptr};
+    TileView scratch;
+    std::vector<uint8_t> exhausted;
+  };
+
+  std::vector<BranchRuntime> branches_;
+  std::vector<WorkerScratch> workers_;
+  size_t worker_count_{1};
 };
 
 // Late-bound source populated when an upstream stage finishes Finalize().
@@ -1344,6 +1406,9 @@ class PipelineRunner final {
     if (status_.ok()) status_ = std::move(st);
   }
   [[nodiscard]] Status Initialize();
+  void WireMultiConsumerFanout(
+      std::span<const uint8_t> chain_active,
+      const std::unordered_set<const PipelineSource*>& rf_targets);
   [[nodiscard]] Status ExecuteBlockingStages(
       std::span<PipelineStageState> group);
   [[nodiscard]] Status EvaluateL1aWaveBoundary(

@@ -23190,5 +23190,277 @@ TEST(PipelineP3bTest, L1aSqlEndToEndFlipWithDynamicFilterMatchesOracle) {
       << full_explain;
 }
 
+TEST(PipelineP3bTest, A5FanoutCoExecutionSingleReadParityLimitAndSpill) {
+  struct CountingRowSource final : public PipelineSource {
+    std::vector<Row> rows;
+    std::unique_ptr<RowVectorSource> inner;
+    std::atomic<size_t> open_count{0};
+    std::atomic<size_t> row_reads{0};
+
+    explicit CountingRowSource(std::vector<Row> r) : rows(std::move(r)) {}
+    Status Open(PipelineContext* ctx) override {
+      open_count.fetch_add(1, std::memory_order_relaxed);
+      inner = std::make_unique<RowVectorSource>(rows);
+      return inner->Open(ctx);
+    }
+    bool CanReset() const noexcept override { return true; }
+    Status Reset(PipelineContext* ctx) override { return Open(ctx); }
+    StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena,
+                            TileView* out, size_t max_rows) override {
+      out->Reset();
+      if (!inner) return false;
+      ASSIGN_OR_RETURN(bool, got, inner->NextTile(ctx, arena, out, max_rows));
+      if (got) {
+        row_reads.fetch_add(out->Size(), std::memory_order_relaxed);
+      }
+      return got;
+    }
+    std::string Describe() const override { return "CountingRowSource"; }
+  };
+
+  const Schema in_schema(
+      "t",
+      {Column("a", ValueType::kInt64), Column("b", ValueType::kInt64),
+       Column("v", ValueType::kInt64), Column("pad", ValueType::kVarChar)});
+  const Schema agg_schema(
+      "agg", {Column("a", ValueType::kInt64), Column("cnt", ValueType::kInt64),
+              Column("s", ValueType::kInt64)});
+  constexpr int64_t kRows = 2000;
+  std::vector<Row> rows;
+  rows.reserve(kRows);
+  int64_t exp_b1_sum = 0, exp_b2_sum = 0;
+  int64_t exp_b1_cnt = 0, exp_b2_cnt = 0;
+  for (int64_t i = 0; i < kRows; ++i) {
+    const int64_t a = i % 10;
+    const int64_t b = (i % 3) + 1;
+    const int64_t v = (i % 41) + 1;
+    if (b == 1) {
+      exp_b1_sum += v;
+      ++exp_b1_cnt;
+    } else if (b == 2) {
+      exp_b2_sum += v;
+      ++exp_b2_cnt;
+    }
+    rows.push_back(
+        Row({Value(a), Value(b), Value(v), Value(std::string(64, 'x'))}));
+  }
+
+  for (bool force_spill : {false, true}) {
+    auto shared_src = std::make_shared<CountingRowSource>(rows);
+    auto out0 = std::make_shared<DeferredPipelineSource>("OutB1");
+    auto out1 = std::make_shared<DeferredPipelineSource>("OutB2");
+    auto out2 = std::make_shared<DeferredPipelineSource>("OutLim");
+
+    auto pred_eq = [&](int64_t rhs) {
+      return BinaryExpressionExp(ColumnValueExp("b"), BinaryOperation::kEquals,
+                                 ConstantValueExp(Value(rhs)));
+    };
+    auto make_agg_sink = [&](const std::string& label) {
+      std::vector<Expression> gkeys{ColumnValueExp("a")};
+      std::vector<Expression> aggs{
+          AggregateExpressionExp(AggregationType::kCount,
+                                 ConstantValueExp(Value(int64_t{1}))),
+          AggregateExpressionExp(AggregationType::kSum, ColumnValueExp("v"))};
+      return std::make_shared<OocGroupAggSink>(
+          in_schema, std::move(gkeys), std::move(aggs), agg_schema, label);
+    };
+
+    PipelineGraph g;
+    g.output_schema = agg_schema;
+    g.requested_dop = 1;
+    g.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "AggB1",
+        .source = shared_src,
+        .operators = {std::make_shared<FilterOp>(pred_eq(1), in_schema)},
+        .sink = make_agg_sink("AggB1"),
+        .output_binding = out0});
+    g.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "AggB2",
+        .source = shared_src,
+        .operators = {std::make_shared<FilterOp>(pred_eq(2), in_schema)},
+        .sink = make_agg_sink("AggB2"),
+        .output_binding = out1});
+    // Branch 2 stops early via LimitOp(5) without truncating branches 0 and 1.
+    g.stages.push_back(PipelineStage{
+        .id = 2,
+        .name = "LimB3",
+        .source = shared_src,
+        .operators = {std::make_shared<FilterOp>(pred_eq(3), in_schema),
+                      std::make_shared<LimitOp>(5)},
+        .sink = make_agg_sink("AggLim"),
+        .output_binding = out2});
+    std::vector<OocSetOpInputStream> union_inputs;
+    union_inputs.push_back(OocSetOpInputStream{out0, {}, agg_schema});
+    union_inputs.push_back(OocSetOpInputStream{out1, {}, agg_schema});
+    union_inputs.push_back(OocSetOpInputStream{out2, {}, agg_schema});
+    g.stages.push_back(
+        PipelineStage{.id = 3,
+                      .name = "UnionRoot",
+                      .source = std::make_shared<OocConcatSource>(
+                          std::move(union_inputs), agg_schema),
+                      .operators = {},
+                      .sink = nullptr,
+                      .output_binding = nullptr});
+
+    ProcessMemoryBudget& mb = ProcessMemoryBudget::Global();
+    mb.ResetForTest(32ULL << 20, 32ULL << 20, 32ULL << 20, false);
+    const ScopeExit mb_guard([&mb] { mb.ResetForTest(0); });
+    QueryMemoryCoordinator coord(&mb);
+    ASSIGN_OR_ASSERT_FAIL(
+        QueryMemoryGrant, grant,
+        coord.AcquireGrant(force_spill ? (256ULL << 10) : (8ULL << 20),
+                           64ULL << 10));
+    PipelineRunner runner(nullptr, std::move(g), std::move(grant));
+    std::vector<Row> actual;
+    while (true) {
+      TileView tile;
+      if (runner.NextTile(&tile) == 0) break;
+      for (uint32_t i = 0; i < tile.Size(); ++i) {
+        actual.push_back(tile.RowAt(i));
+      }
+    }
+
+    ASSERT_EQ(runner.GetStatus(), Status::kSuccess) << "spill=" << force_spill;
+    EXPECT_EQ(shared_src->open_count.load(), 1U) << "spill=" << force_spill;
+    EXPECT_EQ(shared_src->row_reads.load(), static_cast<size_t>(kRows))
+        << "spill=" << force_spill;
+    EXPECT_EQ(runner.Metrics().multi_consumer_fanout_groups, 1U);
+    EXPECT_EQ(runner.Metrics().multi_consumer_fanout_branches, 3U);
+    int64_t total_cnt = 0;
+    int64_t total_sum = 0;
+    for (const Row& r : actual) {
+      total_cnt += r[1].AsInt64();
+      total_sum += r[2].AsInt64();
+    }
+    EXPECT_EQ(total_cnt, exp_b1_cnt + exp_b2_cnt + 5)
+        << "spill=" << force_spill;
+    EXPECT_GT(total_sum, exp_b1_sum + exp_b2_sum);
+  }
+}
+
+TEST(PipelineP3bTest, A5SqlEndToEndMultiBranchCteRollupAndSharedScan) {
+  const std::string db_name = "p5_a5_sql_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit db_cleanup([&db] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  auto run = [&](const std::string& sql) {
+    TransactionContext tx = db->BeginContext();
+    auto exec_or = eng.Prepare(tx, sql);
+    ASSERT_TRUE(exec_or.HasValue()) << sql << ": " << exec_or.GetStatus();
+    (void)DrainExecutor(exec_or.Value().get());
+    ASSERT_EQ(exec_or.Value()->GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess) << sql;
+  };
+  run("CREATE TABLE a5_t (id INT64 PRIMARY KEY, a INT64 NOT NULL, "
+      "b INT64 NOT NULL, v INT64 NOT NULL)");
+  std::ostringstream ins;
+  ins << "INSERT INTO a5_t VALUES ";
+  constexpr int kRows = 1200;
+  for (int i = 0; i < kRows; ++i) {
+    if (i > 0) ins << ",";
+    ins << "(" << i << "," << (i % 6) << "," << ((i % 3) + 1) << ","
+        << ((i % 17) + 1) << ")";
+  }
+  run(ins.str());
+  run("ANALYZE TABLE a5_t");
+
+  auto query_rows_and_explain = [&](const std::string& sql,
+                                    std::string* explain_out) {
+    auto ro = db->BeginReadOnlyContext();
+    std::vector<Row> rows;
+    auto exp_or = eng.Prepare(ro, "EXPLAIN ANALYZE " + sql);
+    EXPECT_TRUE(exp_or.HasValue())
+        << sql << ": " << exp_or.GetStatus() << " err=" << eng.LastError();
+    if (exp_or.HasValue()) {
+      const auto exp_rows = DrainExecutor(exp_or.Value().get());
+      EXPECT_EQ(exp_or.Value()->GetStatus(), Status::kSuccess)
+          << sql << " err=" << eng.LastError();
+      std::string exp_text;
+      for (const auto& r : exp_rows) {
+        if (r.Size() > 0 && !r[0].IsNull()) {
+          exp_text.append(r[0].AsStringView());
+          exp_text.push_back('\n');
+        }
+      }
+      if (explain_out) *explain_out = std::move(exp_text);
+    }
+    auto res_or = eng.Prepare(ro, sql);
+    EXPECT_TRUE(res_or.HasValue())
+        << sql << ": " << res_or.GetStatus() << " err=" << eng.LastError();
+    if (res_or.HasValue()) {
+      rows = DrainExecutor(res_or.Value().get());
+      EXPECT_EQ(res_or.Value()->GetStatus(), Status::kSuccess)
+          << sql << " err=" << eng.LastError();
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    return rows;
+  };
+
+  // 1. Multi-branch CTE: SharedCteSink bypassed into a single Fanout pass.
+  std::string cte_exp;
+  const auto cte_rows = query_rows_and_explain(
+      "WITH c AS (SELECT id, a, b, v FROM a5_t) "
+      "SELECT 1 AS br, a, COUNT(*) AS cnt, SUM(v) AS sv FROM c "
+      "WHERE b = 1 GROUP BY a "
+      "UNION ALL "
+      "SELECT 2 AS br, a, COUNT(*) AS cnt, SUM(v) AS sv FROM c "
+      "WHERE b = 2 GROUP BY a "
+      "UNION ALL "
+      "SELECT 3 AS br, a, COUNT(*) AS cnt, SUM(v) AS sv FROM c "
+      "WHERE b = 3 GROUP BY a "
+      "ORDER BY br, a",
+      &cte_exp);
+  EXPECT_NE(cte_exp.find("fanout_groups=1"), std::string::npos) << cte_exp;
+  EXPECT_NE(cte_exp.find("fanout_branches=3"), std::string::npos) << cte_exp;
+
+  // 2. Shared base-table filtered scan UNION ALL: single
+  // ParallelTableScanSource.
+  std::string scan_exp;
+  const auto scan_rows = query_rows_and_explain(
+      "SELECT 1 AS br, a, COUNT(*) AS cnt, SUM(v) AS sv FROM a5_t "
+      "WHERE b = 1 GROUP BY a "
+      "UNION ALL "
+      "SELECT 2 AS br, a, COUNT(*) AS cnt, SUM(v) AS sv FROM a5_t "
+      "WHERE b = 2 GROUP BY a "
+      "UNION ALL "
+      "SELECT 3 AS br, a, COUNT(*) AS cnt, SUM(v) AS sv FROM a5_t "
+      "WHERE b = 3 GROUP BY a "
+      "ORDER BY br, a",
+      &scan_exp);
+  EXPECT_NE(scan_exp.find("fanout_groups=1"), std::string::npos) << scan_exp;
+  EXPECT_NE(scan_exp.find("fanout_branches=3"), std::string::npos) << scan_exp;
+  EXPECT_EQ(cte_rows, scan_rows);
+
+  // Reference check via single-pass GROUP BY b, a.
+  const auto ref_rows = query_rows_and_explain(
+      "SELECT b AS br, a, COUNT(*) AS cnt, SUM(v) AS sv FROM a5_t "
+      "GROUP BY b, a ORDER BY br, a",
+      nullptr);
+  EXPECT_EQ(scan_rows, ref_rows);
+
+  // 3. ROLLUP parity check (also exercises A5 fan-out on ROLLUP CTE lattice).
+  std::string rollup_exp;
+  const auto rollup_rows = query_rows_and_explain(
+      "SELECT a, b, COUNT(*) AS cnt, SUM(v) AS sv FROM a5_t "
+      "GROUP BY ROLLUP(a, b) ORDER BY a NULLS LAST, b NULLS LAST",
+      &rollup_exp);
+  const auto rollup_oracle = query_rows_and_explain(
+      "SELECT a, b, cnt, sv FROM ("
+      "  SELECT a, b, COUNT(*) AS cnt, SUM(v) AS sv FROM a5_t GROUP BY a, b "
+      "  UNION ALL "
+      "  SELECT a, CAST(NULL AS INT64) AS b, COUNT(*) AS cnt, SUM(v) AS sv "
+      "  FROM a5_t GROUP BY a "
+      "  UNION ALL "
+      "  SELECT CAST(NULL AS INT64) AS a, CAST(NULL AS INT64) AS b, "
+      "  COUNT(*) AS cnt, SUM(v) AS sv FROM a5_t"
+      ") u ORDER BY a NULLS LAST, b NULLS LAST",
+      nullptr);
+  EXPECT_EQ(rollup_rows, rollup_oracle);
+  EXPECT_NE(rollup_exp.find("fanout_groups="), std::string::npos) << rollup_exp;
+}
+
 }  // namespace
 }  // namespace tinylamb

@@ -3647,5 +3647,67 @@ TEST(StageOptTest, D1A1TerminalReduceFusionSpanPlanning) {
   EXPECT_TRUE(PlanMaximalFusion(bare).empty());
 }
 
+TEST(StageOptTest, A5MultiConsumerFanoutLiftsSingleUserBarrier) {
+  // Single-use barrier remains fail-closed unless `allow_multi_consumer` is
+  // set.
+  const FusionNodeDesc prod_locked{.domain_kind = DomainKind::kBase,
+                                   .producer = FusionNodeDesc::kNoProducer,
+                                   .user_count = 2,
+                                   .scalar_eligible = true,
+                                   .allow_multi_consumer = false};
+  const FusionNodeDesc cons_filter{.domain_kind = DomainKind::kSubset,
+                                   .producer = 0,
+                                   .user_count = 1,
+                                   .scalar_eligible = true};
+  EXPECT_FALSE(CanFuseStageEdge(prod_locked, cons_filter));
+
+  FusionNodeDesc prod_fanout = prod_locked;
+  prod_fanout.allow_multi_consumer = true;
+  EXPECT_TRUE(CanFuseStageEdge(prod_fanout, cons_filter));
+
+  // Shared producer feeding 2 Filter branches + 1 terminal Reduce sink forms
+  // one FanoutGroup; a region-bearing producer stays excluded.
+  const std::vector<FusionNodeDesc> dag = {
+      {.domain_kind = DomainKind::kBase,
+       .producer = FusionNodeDesc::kNoProducer,
+       .user_count = 3,
+       .scalar_eligible = true,
+       .shared_cte = true,
+       .allow_multi_consumer = true},
+      {.domain_kind = DomainKind::kSubset,
+       .producer = 0,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kSubset,
+       .producer = 0,
+       .user_count = 1,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kGroup,
+       .producer = 0,
+       .user_count = 0,
+       .scalar_eligible = false,
+       .terminal_reduce_sink = true},
+      {.domain_kind = DomainKind::kBase,
+       .producer = FusionNodeDesc::kNoProducer,
+       .user_count = 2,
+       .scalar_eligible = true,
+       .has_regions = true,
+       .allow_multi_consumer = true},
+      {.domain_kind = DomainKind::kSubset,
+       .producer = 4,
+       .user_count = 0,
+       .scalar_eligible = true},
+      {.domain_kind = DomainKind::kSubset,
+       .producer = 4,
+       .user_count = 0,
+       .scalar_eligible = true},
+  };
+  const auto groups = PlanMultiConsumerFanout(dag);
+
+  ASSERT_EQ(groups.size(), 1U);
+  EXPECT_EQ(groups[0].producer, 0U);
+  EXPECT_EQ(groups[0].consumers, (std::vector<uint32_t>{1U, 2U, 3U}));
+}
+
 }  // namespace
 }  // namespace tinylamb

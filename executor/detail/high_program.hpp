@@ -1038,7 +1038,8 @@ class HighProgram {
     size_t revision{}, rewritten_filters{}, bounded_sorts{}, uses{},
         live_slots{}, reanalyzed{}, removed_identity_maps{}, folded_empty{},
         elided_const_cols{}, disjunctive_masks{}, unique_adjacent{},
-        stage_opt_regions{}, stage_opt_fused_spans{}, stage_opt_unchecked{},
+        stage_opt_regions{}, stage_opt_fused_spans{}, stage_opt_fanout_groups{},
+        stage_opt_fanout_branches{}, stage_opt_unchecked{},
         stage_opt_in_range{}, partition_chains{};
   } passes_;
   void BindInstructions();

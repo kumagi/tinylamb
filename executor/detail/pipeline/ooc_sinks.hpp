@@ -3199,6 +3199,9 @@ class OocSharedCteSource final : public PipelineSource {
   [[nodiscard]] std::optional<size_t> MaxParallelWorkers(
       PipelineContext* ctx) override;
   [[nodiscard]] std::string Describe() const override { return label_; }
+  [[nodiscard]] const OocSharedCteState* State() const noexcept {
+    return state_.get();
+  }
 
  private:
   struct alignas(64) ChunkWorkerCursor {

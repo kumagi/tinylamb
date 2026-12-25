@@ -473,6 +473,17 @@ class ParallelTableScanSource final : public PipelineSource {
       const noexcept {
     return projection_;
   }
+  [[nodiscard]] bool CanCoExecuteBaseScan() const noexcept {
+    return table_ != nullptr && !opened_ && !HasRuntimeFilterDependency() &&
+           !search_hint_.has_value() && top_k_fence_ == nullptr &&
+           parachute_specs_.empty();
+  }
+  [[nodiscard]] const std::vector<size_t>& EmitSlots() const noexcept {
+    return emit_slots_;
+  }
+  [[nodiscard]] bool CapturesPositions() const noexcept {
+    return capture_positions_;
+  }
   [[nodiscard]] bool TryFilterLSTableBlockSimpleForTest(
       const LSTablePageBlock& block, uint32_t r0, size_t take,
       std::vector<uint32_t>* out_sel) const {

@@ -496,6 +496,9 @@ struct FusionNodeDesc {
   // a fused `Scan -> Filter* -> Map* -> Reduce` single-loop span (never a
   // scalar producer for downstream ops).
   bool terminal_reduce_sink{false};
+  // A5 (L2): allows a shared producer (`user_count >= 2`) to fan out to
+  // multiple independent consumers in a single tile-reading loop.
+  bool allow_multi_consumer{false};
 };
 
 struct FusionSpan {
@@ -505,15 +508,28 @@ struct FusionSpan {
   bool operator==(const FusionSpan&) const = default;
 };
 
+struct FanoutGroup {
+  uint32_t producer{};
+  std::vector<uint32_t> consumers;
+  bool operator==(const FanoutGroup&) const = default;
+};
+
 // Returns true iff `producer` may be vertically fused into `consumer` without
-// crossing a fan-out, shared-CTE, lexical-region, coverage, or non-scalar
-// domain boundary (allowing a `terminal_reduce_sink` as the final consumer).
+// crossing an unguarded fan-out, shared-CTE, lexical-region, coverage, or
+// non-scalar domain boundary (allowing a `terminal_reduce_sink` as the final
+// consumer, and `user_count >= 2` when `producer.allow_multi_consumer`).
 [[nodiscard]] bool CanFuseStageEdge(const FusionNodeDesc& producer,
                                     const FusionNodeDesc& consumer) noexcept;
 
 // Returns maximal vertically-fusible chains of length >= 2 over topologically
 // ordered pipeline nodes (each `nodes[i].producer < i` or `kNoProducer`).
 [[nodiscard]] std::vector<FusionSpan> PlanMaximalFusion(
+    std::span<const FusionNodeDesc> nodes);
+
+// A5 (L2): identifies shared producers (`user_count >= 2` or >= 2 eligible
+// direct consumers) that can co-execute multiple scalar / terminal-reduce
+// branches in a single tile-reading fan-out pass.
+[[nodiscard]] std::vector<FanoutGroup> PlanMultiConsumerFanout(
     std::span<const FusionNodeDesc> nodes);
 
 // S1: orders pure, error-free, G4-commutable AND conjuncts ascending by

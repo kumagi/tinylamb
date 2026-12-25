@@ -4298,11 +4298,14 @@ bool CanFuseStageEdge(const FusionNodeDesc& producer,
       (consumer.scalar_eligible && CanFuseScalarDomain(consumer.domain_kind)) ||
       (consumer.terminal_reduce_sink &&
        consumer.domain_kind == DomainKind::kGroup);
+  const bool fanout_ok =
+      producer.user_count == 1 ||
+      (producer.allow_multi_consumer && producer.user_count >= 2);
   return producer.scalar_eligible &&
          CanFuseScalarDomain(producer.domain_kind) && consumer_ok &&
-         !producer.shared_cte && !consumer.shared_cte &&
-         !producer.has_regions && !consumer.has_regions &&
-         producer.user_count == 1 && consumer.covers_input;
+         (!producer.shared_cte || producer.allow_multi_consumer) &&
+         !consumer.shared_cte && !producer.has_regions &&
+         !consumer.has_regions && fanout_ok && consumer.covers_input;
 }
 
 std::vector<FusionSpan> PlanMaximalFusion(
@@ -4338,6 +4341,30 @@ std::vector<FusionSpan> PlanMaximalFusion(
     }
   }
   return spans;
+}
+
+std::vector<FanoutGroup> PlanMultiConsumerFanout(
+    std::span<const FusionNodeDesc> nodes) {
+  const size_t n = nodes.size();
+  std::vector<std::vector<uint32_t>> by_producer(n);
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t p = nodes[i].producer;
+    if (p >= i) continue;
+    const auto& prod = nodes[p];
+    const auto& cons = nodes[i];
+    if (!prod.allow_multi_consumer) continue;
+    if (CanFuseStageEdge(prod, cons)) {
+      by_producer[p].push_back(static_cast<uint32_t>(i));
+    }
+  }
+  std::vector<FanoutGroup> groups;
+  for (size_t p = 0; p < n; ++p) {
+    if (by_producer[p].size() >= 2) {
+      groups.push_back(FanoutGroup{.producer = static_cast<uint32_t>(p),
+                                   .consumers = std::move(by_producer[p])});
+    }
+  }
+  return groups;
 }
 
 namespace {

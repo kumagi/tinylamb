@@ -5265,6 +5265,8 @@ void HighProgram::BindBlockingStages() {
 void HighProgram::BindScalarStages(const LambEditor* edit) {
   passes_.stage_opt_regions = 0;
   passes_.stage_opt_fused_spans = 0;
+  passes_.stage_opt_fanout_groups = 0;
+  passes_.stage_opt_fanout_branches = 0;
   passes_.stage_opt_unchecked = 0;
   passes_.stage_opt_in_range = 0;
 
@@ -5427,6 +5429,8 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
       if (n.op == HighOp::kScan || n.op == HighOp::kVectorScan ||
           n.op == HighOp::kIndexScan || n.op == HighOp::kIndexOnlyScan) {
         eligible = true;
+      } else if (n.op == HighOp::kAlias && n.shared_cte != 0) {
+        eligible = true;
       } else if (n.op == HighOp::kFilter && n.FilterStage()) {
         dk = DomainKind::kSubset;
         eligible = true;
@@ -5436,7 +5440,7 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
         eligible = true;
       } else if (n.op == HighOp::kReduce) {
         // Bare Scan -> Reduce stays an unfused blocking boundary, while a
-        // Filter/Map -> Reduce chain closes a single-loop fused span.
+        // Filter/Map/SharedCTE -> Reduce chain closes a fused span / fanout.
         dk = DomainKind::kGroup;
         if (n.Reduction() && n.inputs.size() == 1 &&
             n.inputs.front().producer < i) {
@@ -5444,25 +5448,37 @@ void HighProgram::BindScalarStages(const LambEditor* edit) {
           terminal_reduce =
               (prod.op == HighOp::kFilter && prod.FilterStage()) ||
               (prod.op == HighOp::kMap && prod.ProjectionStage() &&
-               !prod.ProjectionStage()->items.empty());
+               !prod.ProjectionStage()->items.empty()) ||
+              (prod.op == HighOp::kAlias && prod.shared_cte != 0) ||
+              (edit->Users(n.inputs.front().producer).size() >= 2 &&
+               (prod.op == HighOp::kScan || prod.op == HighOp::kIndexScan ||
+                prod.op == HighOp::kIndexOnlyScan));
         }
       } else if (n.op == HighOp::kUnnest) {
         dk = DomainKind::kExpand;
       }
+      const auto ucnt = static_cast<uint32_t>(edit->Users(i).size());
       descs.push_back(FusionNodeDesc{
           .domain_kind = dk,
           .producer = n.inputs.size() == 1
                           ? static_cast<uint32_t>(n.inputs.front().producer)
                           : FusionNodeDesc::kNoProducer,
-          .user_count = static_cast<uint32_t>(edit->Users(i).size()),
+          .user_count = ucnt,
           .scalar_eligible = eligible,
           .shared_cte = n.shared_cte != 0,
           .has_regions = !n.regions.empty(),
           .covers_input = true,
           .terminal_reduce_sink = terminal_reduce,
+          .allow_multi_consumer = eligible && ucnt >= 2 && n.regions.empty(),
       });
     }
     passes_.stage_opt_fused_spans = PlanMaximalFusion(descs).size();
+    for (const FanoutGroup& fg : PlanMultiConsumerFanout(descs)) {
+      if (fg.producer < nodes_.size() && fg.consumers.size() >= 2) {
+        ++passes_.stage_opt_fanout_groups;
+        passes_.stage_opt_fanout_branches += fg.consumers.size();
+      }
+    }
   }
 }
 
@@ -8018,6 +8034,8 @@ Status HighProgram::AppendRegion(size_t caller, Region region,
   passes_.folded_empty += body.passes_.folded_empty;
   passes_.stage_opt_regions += body.passes_.stage_opt_regions;
   passes_.stage_opt_fused_spans += body.passes_.stage_opt_fused_spans;
+  passes_.stage_opt_fanout_groups += body.passes_.stage_opt_fanout_groups;
+  passes_.stage_opt_fanout_branches += body.passes_.stage_opt_fanout_branches;
   passes_.stage_opt_unchecked += body.passes_.stage_opt_unchecked;
   passes_.stage_opt_in_range += body.passes_.stage_opt_in_range;
   nodes_[caller].regions.push_back(std::move(region));
@@ -8271,11 +8289,16 @@ std::string HighProgram::Explain() const {
       out << " identity_map(removed=" << passes_.removed_identity_maps << ")";
     if (passes_.folded_empty)
       out << " empty_fold(rewritten=" << passes_.folded_empty << ")";
-    if (passes_.stage_opt_regions || passes_.stage_opt_fused_spans)
+    if (passes_.stage_opt_regions || passes_.stage_opt_fused_spans ||
+        passes_.stage_opt_fanout_groups) {
       out << " stage_opt(regions=" << passes_.stage_opt_regions
-          << ",fused=" << passes_.stage_opt_fused_spans
-          << ",unchecked=" << passes_.stage_opt_unchecked
+          << ",fused=" << passes_.stage_opt_fused_spans;
+      if (passes_.stage_opt_fanout_groups)
+        out << ",fanout=" << passes_.stage_opt_fanout_groups << "/"
+            << passes_.stage_opt_fanout_branches;
+      out << ",unchecked=" << passes_.stage_opt_unchecked
           << ",in_range=" << passes_.stage_opt_in_range << ")";
+    }
     out << "\n";
     const std::pair<const char*, size_t> fired[] = {
         {"R1", passes_.removed_identity_maps},
