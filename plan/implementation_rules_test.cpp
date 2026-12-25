@@ -54,6 +54,7 @@
 #include "plan/late_materialization_join_plan.hpp"
 #include "plan/limit_plan.hpp"
 #include "plan/merge_join_plan.hpp"
+#include "plan/order_util.hpp"
 #include "plan/plan.hpp"
 #include "plan/product_plan.hpp"
 #include "plan/projection_plan.hpp"
@@ -10250,6 +10251,380 @@ TEST_F(ImplementationRulesTest,
     EXPECT_LT(fs_dop8.cost_breakdown.cpu, fs_dop1.cost_breakdown.cpu);
     EXPECT_GT(fs_dop1.cost_breakdown.seq_io, 0.0);
   }
+}
+
+TEST_F(ImplementationRulesTest,
+       W64SharedOrderDfsaCacheImplWindowHardOrderKeyAndVectorSearch) {
+  const std::string suffix = RandomString();
+  const std::string ta = "w64_a_" + suffix;
+  const std::string tb = "w64_b_" + suffix;
+  const std::string tv = "w64_v_" + suffix;
+
+  Column a_id("id", ValueType::kInt64);
+  a_id.SetNotNull(true);
+  Column a_k("k", ValueType::kInt64);
+  a_k.SetNotNull(true);
+  Column a_p("p", ValueType::kInt64);
+  a_p.SetNotNull(true);
+  Column a_o("o", ValueType::kInt64);
+  Column a_s("s", ValueType::kVarChar);
+  Column b_k("k", ValueType::kInt64);
+  b_k.SetNotNull(true);
+  Column b_s("s", ValueType::kVarChar);
+  b_s.SetCollation(static_cast<uint8_t>(Collation::kCaseInsensitive));
+  const Schema sa(ta, {a_id, a_k, a_p, a_o, a_s});
+  const Schema sb(tb, {b_k, b_s});
+
+  Column v_id("id", ValueType::kInt64);
+  Column v_vec("v", ValueType::kVarChar);
+  v_vec.SetVectorDimension(4);
+  const Schema sv(tv, {v_id, v_vec});
+
+  {
+    TransactionContext tx = db_->BeginContext();
+    ASSERT_SUCCESS(db_->CreateTable(tx, sa).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(tx, sb).GetStatus());
+    ASSERT_SUCCESS(db_->CreateTable(tx, sv).GetStatus());
+    ASSERT_SUCCESS(db_->CreateVectorIndex(
+        tx, tv, IndexSchema("idx_v", {1}, {}, IndexMode::kNonUnique)));
+    ASSERT_SUCCESS(tx.PreCommit());
+  }
+
+  TransactionContext rtx = db_->BeginContext();
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_a, rtx.GetTable(ta));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_b, rtx.GetTable(tb));
+  ASSIGN_OR_ASSERT_FAIL(std::shared_ptr<Table>, tbl_v, rtx.GetTable(tv));
+
+  // 1. ScopedOrderDfsaCache shares OrderDfsa + GroupContext across repeated
+  //    OrderSatisfiedWithDfsa and TryBuildIncrementalSort calls.
+  {
+    const Expression p_eq_1 = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(ta, "p")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{1})));
+    Memo memo;
+    memo.SetTableSchemas({{ta, sa}});
+    const GroupId ga = memo.Build({ta}, {{p_eq_1, {ta}}});
+    memo.EnsureLogicalProperties(ga);
+
+    TableStatistics st_a(sa);
+    st_a.Assign(1000, {ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0,
+                                                 1000, {}, {}, {}, {}, 0.0),
+                       ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0,
+                                                 100, {}, {}, {}, {}, 0.0),
+                       ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0, 1,
+                                                 {}, {}, {}, {}, 0.0),
+                       ColumnStats::FromRawParts(ValueType::kInt64, 1000, 0,
+                                                 500, {}, {}, {}, {}, 0.0),
+                       ColumnStats::FromRawParts(ValueType::kVarChar, 1000, 0,
+                                                 200, {}, {}, {}, {}, 0.0)});
+    const Plan base_a = std::make_shared<FullScanPlan>(*tbl_a, st_a);
+    const Plan sorted_o = std::make_shared<BufferedSortPlan>(
+        base_a, std::vector<SortKey>{
+                    SortKey{ColumnValueExp(ColumnName(ta, "o")), true, true}});
+
+    cascades::OrderDfsa dfsa;
+    cascades::OrderDfsa::GroupContext base_gctx;
+    cascades::PopulateOrderDfsaGroupContext(memo, memo.Get(ga), nullptr,
+                                            &base_gctx);
+    RuleContext rctx;
+    rctx.stats_filter_cache = MakeStatsFilterCache();
+    ScopedOrderDfsaCache scope(
+        &rctx.stats_filter_cache, &dfsa, &memo, &base_gctx,
+        +[](void* p, GroupId) -> cascades::OrderDfsa::GroupContext& {
+          return *static_cast<cascades::OrderDfsa::GroupContext*>(p);
+        });
+
+    const GroupId gs = memo.EnsureDerivedGroup({ta}, "sort");
+    LogicalExpression sort_le{
+        .operation = LogicalOperator::kSort,
+        .children = {ga},
+        .target_list = {
+            NamedExpression("p", ColumnValueExp(ColumnName(ta, "p"))),
+            NamedExpression("o", ColumnValueExp(ColumnName(ta, "o")))},
+        .sort_ascending = {true, true}};
+    LogicalExpression inc_le{
+        .operation = LogicalOperator::kSort,
+        .children = {ga},
+        .target_list = {
+            NamedExpression("o", ColumnValueExp(ColumnName(ta, "o"))),
+            NamedExpression("k", ColumnValueExp(ColumnName(ta, "k"))),
+            NamedExpression("id", ColumnValueExp(ColumnName(ta, "id")))},
+        .sort_ascending = {true, true, true}};
+    const std::vector<BestPlan> ch{
+        BestPlan{.plan = sorted_o, .estimated_rows = 1000.0, .group = ga}};
+    const ImplementationRule& sort_rule = FindRule("sort");
+    for (int i = 0; i < 4; ++i) {
+      const auto alts =
+          sort_rule.Apply(memo, gs, sort_le, ch, PhysicalProperties{}, rctx);
+      ASSERT_EQ(alts.size(), 1U);
+      EXPECT_DOUBLE_EQ(alts[0].local_cost, 0.0);
+    }
+    const auto inc_alts =
+        sort_rule.Apply(memo, gs, inc_le, ch, PhysicalProperties{}, rctx);
+    EXPECT_FALSE(inc_alts.empty());
+    EXPECT_GE(scope.CacheHitsForTest(), 5U);
+    EXPECT_GT(dfsa.StateCountForTest(), 1U);
+  }
+
+  // 2. ImplWindow discounts sort and spill costs when child ordering satisfies
+  //    (PARTITION BY, ORDER BY) or PARTITION BY alone (incl. via OrderDfsa),
+  //    while rejecting direction/collation mismatches.
+  {
+    TableStatistics st_a(sa);
+    st_a.Assign(20000, {ColumnStats::FromRawParts(ValueType::kInt64, 20000, 0,
+                                                  20000, {}, {}, {}, {}, 0.0),
+                        ColumnStats::FromRawParts(ValueType::kInt64, 20000, 0,
+                                                  2000, {}, {}, {}, {}, 0.0),
+                        ColumnStats::FromRawParts(ValueType::kInt64, 20000, 0,
+                                                  100, {}, {}, {}, {}, 0.0),
+                        ColumnStats::FromRawParts(ValueType::kInt64, 20000, 0,
+                                                  20000, {}, {}, {}, {}, 0.0),
+                        ColumnStats::FromRawParts(ValueType::kVarChar, 20000, 0,
+                                                  500, {}, {}, {}, {}, 0.0)});
+    const Plan unord = std::make_shared<FullScanPlan>(*tbl_a, st_a);
+    const Plan ord_p = std::make_shared<BufferedSortPlan>(
+        unord, std::vector<SortKey>{
+                   SortKey{ColumnValueExp(ColumnName(ta, "p")), true, true}});
+    const Plan ord_po = std::make_shared<BufferedSortPlan>(
+        unord, std::vector<SortKey>{
+                   SortKey{ColumnValueExp(ColumnName(ta, "p")), true, true},
+                   SortKey{ColumnValueExp(ColumnName(ta, "o")), true, true}});
+    const Plan ord_po_desc = std::make_shared<BufferedSortPlan>(
+        unord, std::vector<SortKey>{
+                   SortKey{ColumnValueExp(ColumnName(ta, "p")), true, true},
+                   SortKey{ColumnValueExp(ColumnName(ta, "o")), false, false}});
+    const Plan ord_o = std::make_shared<BufferedSortPlan>(
+        unord, std::vector<SortKey>{
+                   SortKey{ColumnValueExp(ColumnName(ta, "o")), true, true}});
+
+    auto wf = std::make_shared<WindowFunctionCallExpression>();
+    wf->function = "ROW_NUMBER";
+    wf->partition_by = {ColumnValueExp(ColumnName(ta, "p"))};
+    wf->order_by = {
+        WindowOrderTerm{.expression = ColumnValueExp(ColumnName(ta, "o")),
+                        .ascending = true,
+                        .nulls_first = true}};
+
+    Memo memo;
+    memo.SetTableSchemas({{ta, sa}});
+    const GroupId ga = memo.Build({ta});
+    const GroupId gw = memo.EnsureDerivedGroup({ta}, "win");
+    LogicalExpression win_le{
+        .operation = LogicalOperator::kWindow,
+        .children = {ga},
+        .target_list = {NamedExpression("rn", Expression(wf))}};
+    RuleContext rctx;
+    rctx.effective_dop = 1;
+    rctx.operator_memory_budget_bytes = size_t{64} << 10;
+    const ImplementationRule& win_rule = FindRule("window");
+    auto eval_win = [&](const Plan& child) {
+      const auto alts = win_rule.Apply(
+          memo, gw, win_le,
+          {BestPlan{.plan = child, .estimated_rows = 20000.0, .group = ga}},
+          PhysicalProperties{}, rctx);
+      EXPECT_EQ(alts.size(), 1U);
+      return alts[0];
+    };
+
+    const PlanAlternative w_unord = eval_win(unord);
+    const PlanAlternative w_part = eval_win(ord_p);
+    const PlanAlternative w_full = eval_win(ord_po);
+    const PlanAlternative w_desc = eval_win(ord_po_desc);
+    EXPECT_LT(w_full.local_cost, w_part.local_cost);
+    EXPECT_LT(w_part.local_cost, w_unord.local_cost);
+    EXPECT_LT(w_part.cost_breakdown.spill_io, w_unord.cost_breakdown.spill_io);
+    // DESC order on `o` still covers partition `p`, not full (p, o ASC).
+    EXPECT_DOUBLE_EQ(w_desc.local_cost, w_part.local_cost);
+
+    // OrderDfsa constant `p = 1` turns `ord_o` into full (p, o ASC).
+    const Expression p_eq_1 = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(ta, "p")), BinaryOperation::kEquals,
+        ConstantValueExp(Value(int64_t{1})));
+    Memo memo_c;
+    memo_c.SetTableSchemas({{ta, sa}});
+    const GroupId gac = memo_c.Build({ta}, {{p_eq_1, {ta}}});
+    memo_c.EnsureLogicalProperties(gac);
+    const GroupId gwc = memo_c.EnsureDerivedGroup({ta}, "win");
+    LogicalExpression win_lec = win_le;
+    win_lec.children = {gac};
+    const auto w_const_alts = win_rule.Apply(
+        memo_c, gwc, win_lec,
+        {BestPlan{.plan = ord_o, .estimated_rows = 20000.0, .group = gac}},
+        PhysicalProperties{}, rctx);
+    ASSERT_EQ(w_const_alts.size(), 1U);
+    EXPECT_DOUBLE_EQ(w_const_alts[0].cost_breakdown.cpu,
+                     w_full.cost_breakdown.cpu);
+  }
+
+  // 3. MakeGroupPropKey shares hard-order cache entries via `red_s` for
+  //    equivalent keys (binary EC) while keeping und:ci vs binary and
+  //    nullable NULLS FIRST vs NULLS LAST distinct.
+  {
+    const Expression eq_k = BinaryExpressionExp(
+        ColumnValueExp(ColumnName(ta, "k")), BinaryOperation::kEquals,
+        ColumnValueExp(ColumnName(tb, "k")));
+    Memo memo;
+    memo.SetTableSchemas({{ta, sa}, {tb, sb}});
+    const GroupId gj = memo.Build({ta, tb}, {{eq_k, {ta, tb}}});
+    const GroupId gr = memo.EnsureDerivedGroup({ta, tb}, "proj_root");
+    ASSERT_TRUE(memo.AddExpression(
+        gr,
+        LogicalExpression{.operation = LogicalOperator::kProjection,
+                          .children = {gj},
+                          .target_list = {NamedExpression(
+                              "out_k", ColumnValueExp(ColumnName(ta, "k")))}}));
+    ASSERT_TRUE(memo.AddExpression(
+        gr,
+        LogicalExpression{.operation = LogicalOperator::kProjection,
+                          .children = {gj},
+                          .target_list = {NamedExpression(
+                              "out_k", ColumnValueExp(ColumnName(tb, "k")))}}));
+
+    const Plan dummy_a =
+        std::make_shared<FullScanPlan>(*tbl_a, TableStatistics(sa));
+    const Plan dummy_b =
+        std::make_shared<FullScanPlan>(*tbl_b, TableStatistics(sb));
+    const Plan dummy_j = std::make_shared<ProductPlan>(
+        dummy_a, std::vector<ColumnName>{ColumnName(ta, "k")}, dummy_b,
+        std::vector<ColumnName>{ColumnName(tb, "k")}, HashJoinMode::kInMemory,
+        JoinKind::kInner, 10);
+    const Plan sorted_j = std::make_shared<BufferedSortPlan>(
+        dummy_j, std::vector<SortKey>{
+                     SortKey{ColumnValueExp(ColumnName(ta, "k")), true, true}});
+
+    std::vector<std::string> hard_join_keys;
+    cascades::RuleSet empty_rules;
+    cascades::SearchEngine engine(std::move(memo), empty_rules);
+    PhysicalProperties req;
+    req.ordering = {ColumnName("", "out_k")};
+    req.sort_ascending = {true};
+    req.sort_nulls_first = {true};
+    req.ordering_required = true;
+    const auto best = engine.Optimize(
+        gr, req,
+        [&](GroupId g, const Memo&, const LogicalExpression& e,
+            const std::vector<BestPlan>& kids, const PhysicalProperties& p,
+            const RuleContext&) -> std::vector<PlanAlternative> {
+          if (e.operation == LogicalOperator::kProjection) {
+            return {PlanAlternative{.plan = std::make_shared<ProjectionPlan>(
+                                        kids[0].plan, e.target_list),
+                                    .local_cost = 1.0,
+                                    .estimated_rows = 10.0}};
+          }
+          if (g == gj && e.operation == LogicalOperator::kJoin) {
+            if (p.ordering_required) {
+              const std::string pk = p.Key();
+              if (std::ranges::find(hard_join_keys, pk) ==
+                  hard_join_keys.end()) {
+                hard_join_keys.push_back(pk);
+              }
+            }
+            return {PlanAlternative{
+                .plan = sorted_j, .local_cost = 10.0, .estimated_rows = 10.0}};
+          }
+          return {PlanAlternative{
+              .plan = dummy_a, .local_cost = 5.0, .estimated_rows = 10.0}};
+        },
+        RuleContext::Empty());
+    ASSERT_TRUE(best.has_value());
+    EXPECT_EQ(hard_join_keys.size(), 1U);
+
+    // Nullable column: ASC NULLS FIRST vs ASC NULLS LAST must NOT collide.
+    Memo memo_null;
+    memo_null.SetTableSchemas({{ta, sa}});
+    const GroupId gan = memo_null.Build({ta});
+    cascades::SearchEngine eng_nf(memo_null, empty_rules);
+    cascades::SearchEngine eng_nl(memo_null, empty_rules);
+    const Plan sorted_o_nf = std::make_shared<BufferedSortPlan>(
+        dummy_a, std::vector<SortKey>{
+                     SortKey{ColumnValueExp(ColumnName(ta, "o")), true, true}});
+    const Plan sorted_o_nl = std::make_shared<BufferedSortPlan>(
+        dummy_a, std::vector<SortKey>{SortKey{
+                     ColumnValueExp(ColumnName(ta, "o")), true, false}});
+    PhysicalProperties req_nf;
+    req_nf.ordering = {ColumnName(ta, "o")};
+    req_nf.sort_ascending = {true};
+    req_nf.sort_nulls_first = {true};
+    req_nf.ordering_required = true;
+    PhysicalProperties req_nl = req_nf;
+    req_nl.sort_nulls_first = {false};
+    auto scan_impl = [&](GroupId, const Memo&, const LogicalExpression&,
+                         const std::vector<BestPlan>&,
+                         const PhysicalProperties&,
+                         const RuleContext&) -> std::vector<PlanAlternative> {
+      return {
+          PlanAlternative{
+              .plan = sorted_o_nf, .local_cost = 5.0, .estimated_rows = 10},
+          PlanAlternative{
+              .plan = sorted_o_nl, .local_cost = 5.0, .estimated_rows = 10}};
+    };
+    const auto b_nf =
+        eng_nf.Optimize(gan, req_nf, scan_impl, RuleContext::Empty());
+    const auto b_nl =
+        eng_nl.Optimize(gan, req_nl, scan_impl, RuleContext::Empty());
+    ASSERT_TRUE(b_nf.has_value());
+    ASSERT_TRUE(b_nl.has_value());
+    EXPECT_EQ(b_nf->plan.get(), sorted_o_nf.get());
+    EXPECT_EQ(b_nl->plan.get(), sorted_o_nl.get());
+  }
+
+  // 4. VectorSearchPlan::IsOrderedBy accepts both ASC NULLS FIRST and ASC
+  //    NULLS LAST (distance is NOT NULL), and ExtractProvidedOrderAtoms +
+  //    PopulateOrderDfsaGroupContext agree.
+  {
+    std::vector<float> qvec{1.0F, 0.0F, 0.0F, 0.0F};
+    std::string qpayload;
+    ASSERT_TRUE(EncodeVectorPayload(qvec, &qpayload).ok());
+    Value qval = Value::VectorFromPayload(qpayload);
+    const VectorSearchPlan vs(*tbl_v, TableStatistics(sv), tv, "idx_v", "v", 1,
+                              qval, 5, 16);
+    const Expression dist_expr = ColumnValueExp(ColumnName(tv, "distance"));
+    const Expression id_expr = ColumnValueExp(ColumnName(tv, "id"));
+    EXPECT_TRUE(vs.IsOrderedBy({dist_expr}, {true}, {true}));
+    EXPECT_TRUE(vs.IsOrderedBy({dist_expr}, {true}, {false}));
+    EXPECT_TRUE(vs.IsOrderedBy({dist_expr}, {true}, {std::nullopt}));
+    EXPECT_FALSE(vs.IsOrderedBy({dist_expr}, {false}, {false}));
+    EXPECT_FALSE(vs.IsOrderedBy({id_expr}, {true}, {true}));
+
+    Memo memo;
+    memo.SetTableSchemas({{tv, vs.GetSchema()}});
+    const GroupId gv = memo.Build({tv});
+    auto spec = std::make_shared<cascades::VectorSearchLogicalSpec>(
+        cascades::VectorSearchLogicalSpec{.table = tv,
+                                          .index_name = "idx_v",
+                                          .vector_column = "v",
+                                          .vector_col_idx = 1,
+                                          .query_vector = qval,
+                                          .top_k = 5,
+                                          .ef_search = 16});
+    ASSERT_TRUE(memo.AddExpression(
+        gv, LogicalExpression{.operation = LogicalOperator::kVectorSearch,
+                              .table = tv,
+                              .vector_search = spec}));
+    const auto& grp = memo.Get(gv);
+    std::vector<cascades::OrderAtom> atoms;
+    ASSERT_TRUE(cascades::ExtractProvidedOrderAtoms(memo, grp, vs, &atoms));
+    ASSERT_EQ(atoms.size(), 1U);
+    EXPECT_TRUE(atoms[0].ascending);
+    EXPECT_FALSE(atoms[0].nulls_first);
+    EXPECT_EQ(atoms[0].collation, Collation::kBinary);
+
+    cascades::OrderDfsa dfsa;
+    cascades::OrderDfsa::GroupContext gctx;
+    cascades::PopulateOrderDfsaGroupContext(memo, grp, &vs.GetSchema(), &gctx);
+    const uint32_t prov = dfsa.Intern(atoms);
+    const cascades::OrderAtom nf_atom{atoms[0].column, true, true,
+                                      Collation::kBinary};
+    const cascades::OrderAtom nl_atom{atoms[0].column, true, false,
+                                      Collation::kBinary};
+    const cascades::OrderAtom desc_atom{atoms[0].column, false, false,
+                                        Collation::kBinary};
+    EXPECT_TRUE(dfsa.Satisfies(gctx, prov, dfsa.Intern({&nf_atom, 1})));
+    EXPECT_TRUE(dfsa.Satisfies(gctx, prov, dfsa.Intern({&nl_atom, 1})));
+    EXPECT_FALSE(dfsa.Satisfies(gctx, prov, dfsa.Intern({&desc_atom, 1})));
+  }
+
+  ASSERT_SUCCESS(rtx.Abort());
 }
 
 }  // namespace

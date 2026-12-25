@@ -161,13 +161,13 @@ bool VectorSearchPlan::IsOrderedBy(const std::vector<Expression>& expressions,
 bool VectorSearchPlan::IsOrderedBy(
     const std::vector<Expression>& expressions,
     const std::vector<bool>& ascending,
-    const std::vector<std::optional<bool>>& nulls_first) const {
+    const std::vector<std::optional<bool>>& /*nulls_first*/) const {
   if (expressions.size() != 1 || ascending.size() != 1 || !ascending[0]) {
     return false;
   }
-  if (!nulls_first.empty() && nulls_first[0].has_value() && *nulls_first[0]) {
-    return false;
-  }
+  // `distance` is declared `Constraint::kNotNull` and emitted as a non-null
+  // `double`, so ascending `distance` satisfies both `ASC NULLS FIRST` (SQL
+  // default in SortKeyOrder) and `ASC NULLS LAST`.
   return IsDistanceColumnExpr(expressions[0], output_schema_);
 }
 

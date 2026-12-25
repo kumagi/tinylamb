@@ -108,6 +108,34 @@ struct StatsFilterCache;
 [[nodiscard]] std::shared_ptr<JoinCeCache> MakeJoinCeCache();
 [[nodiscard]] std::shared_ptr<StatsFilterCache> MakeStatsFilterCache();
 
+// Scopes a non-owning binding of SearchEngine's OrderDfsa and per-group
+// GroupContext cache onto `slot` (typically `RuleContext::stats_filter_cache`),
+// preserving any existing filter/selectivity cache and keeping filter caching
+// disabled when `*slot` is null. Clears the binding on destruction so no
+// dangling pointer can outlive the scope even if the shared_ptr is copied.
+class ScopedOrderDfsaCache {
+ public:
+  using BaseGroupCtxFn =
+      cascades::OrderDfsa::GroupContext& (*)(void*, cascades::GroupId);
+
+  ScopedOrderDfsaCache(std::shared_ptr<StatsFilterCache>* slot,
+                       cascades::OrderDfsa* dfsa, const cascades::Memo* memo,
+                       void* engine_ctx, BaseGroupCtxFn get_base_ctx);
+  ~ScopedOrderDfsaCache();
+  ScopedOrderDfsaCache(const ScopedOrderDfsaCache&) = delete;
+  ScopedOrderDfsaCache& operator=(const ScopedOrderDfsaCache&) = delete;
+  ScopedOrderDfsaCache(ScopedOrderDfsaCache&&) = delete;
+  ScopedOrderDfsaCache& operator=(ScopedOrderDfsaCache&&) = delete;
+
+  [[nodiscard]] size_t CacheHitsForTest() const noexcept;
+  [[nodiscard]] size_t ContextBuildsForTest() const noexcept;
+
+ private:
+  std::shared_ptr<StatsFilterCache>* slot_{nullptr};
+  std::shared_ptr<StatsFilterCache> prev_{};
+  std::shared_ptr<StatsFilterCache> bound_{};
+};
+
 // Snapshots base-relation metadata (CS2/IBJS/FactorJoin + optional LpBound) for
 // an inner-join hypergraph into `cache`, replacing prior state if memo revision
 // or base-scan filter versions changed.

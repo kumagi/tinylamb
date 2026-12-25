@@ -31,6 +31,18 @@ bool ExtractProvidedOrderAtoms(
 
 [[nodiscard]] bool OrderCollationFastPathSafe(const PlanBase& plan) noexcept;
 
+// Populates `out` with `grp`'s NOT NULL columns (including non-null `distance`
+// for `kVectorSearch` groups), constants, typed equivalence classes, and
+// functional dependencies. Resolves FD column collations against
+// `memo.GetTableSchemas()` first, falling back to `plan_sc` when non-null. Sets
+// `*used_plan_sc = true` whenever any FD column fell back to `plan_sc` or
+// `plan_sc` supplied a `kVectorSearch` `distance` NOT NULL constraint, so
+// callers may share the context across every plan in `grp` when false.
+void PopulateOrderDfsaGroupContext(const Memo& memo, const Group& grp,
+                                   const Schema* plan_sc,
+                                   OrderDfsa::GroupContext* out,
+                                   bool* used_plan_sc = nullptr);
+
 }  // namespace tinylamb::cascades
 
 #endif  // TINYLAMB_PLAN_ORDER_UTIL_HPP

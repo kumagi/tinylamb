@@ -89,6 +89,7 @@ namespace tinylamb {
 struct StatsFilterCache {
   static constexpr size_t kMaxFilterEntries = 128;
   static constexpr size_t kMaxSelectivityEntries = 512;
+  static constexpr size_t kMaxPlanScOrderEntries = 1024;
 
   struct StatsIdentity {
     std::shared_ptr<const TableStatistics> owner;
@@ -124,16 +125,100 @@ struct StatsFilterCache {
     Expression pred;
     double sel{1.0};
   };
+  struct FilterData {
+    std::mutex mu;
+    std::unordered_map<std::string, std::vector<FilterEntry>> filters;
+    std::unordered_map<std::string, std::vector<SelEntry>> sels;
+    size_t filter_count{0};
+    size_t sel_count{0};
+  };
+  struct GroupVersion {
+    uint64_t filter_version{0};
+    uint64_t merge_epoch{0};
+    size_t fd_count{0};
+    size_t tec_count{0};
+    constexpr bool operator==(const GroupVersion&) const noexcept = default;
+  };
+  struct PlanScColSig {
+    std::string schema;
+    std::string name;
+    uint8_t collation{0};
+    bool not_null{false};
+    bool operator==(const PlanScColSig&) const noexcept = default;
+  };
+  struct PlanScGroupCtx {
+    GroupVersion ver{};
+    uint64_t schema_hash{0};
+    std::string schema_name;
+    std::vector<PlanScColSig> cols;
+    cascades::OrderDfsa::GroupContext ctx{};
+  };
+  struct OrderDfsaBinding {
+    cascades::OrderDfsa* dfsa{nullptr};
+    const cascades::Memo* memo{nullptr};
+    void* engine_ctx{nullptr};
+    ScopedOrderDfsaCache::BaseGroupCtxFn get_base_ctx{nullptr};
+    size_t revision{0};
+    FlatHashMap<cascades::GroupId, GroupVersion> table_schema_only;
+    FlatHashMap<cascades::GroupId, std::vector<PlanScGroupCtx>> plan_sc_ctx;
+    size_t plan_sc_entries{0};
+    size_t cache_hits{0};
+    size_t context_builds{0};
+  };
 
-  std::mutex mu;
-  std::unordered_map<std::string, std::vector<FilterEntry>> filters;
-  std::unordered_map<std::string, std::vector<SelEntry>> sels;
-  size_t filter_count{0};
-  size_t sel_count{0};
+  std::shared_ptr<FilterData> filter_data;
+  OrderDfsaBinding order_binding{};
 };
 
 std::shared_ptr<StatsFilterCache> MakeStatsFilterCache() {
-  return std::make_shared<StatsFilterCache>();
+  auto c = std::make_shared<StatsFilterCache>();
+  c->filter_data = std::make_shared<StatsFilterCache::FilterData>();
+  return c;
+}
+
+ScopedOrderDfsaCache::ScopedOrderDfsaCache(
+    std::shared_ptr<StatsFilterCache>* slot, cascades::OrderDfsa* dfsa,
+    const cascades::Memo* memo, void* engine_ctx, BaseGroupCtxFn get_base_ctx)
+    : slot_(slot) {
+  if (slot_ == nullptr || dfsa == nullptr || memo == nullptr ||
+      get_base_ctx == nullptr) {
+    slot_ = nullptr;
+    return;
+  }
+  prev_ = *slot_;
+  bound_ = std::make_shared<StatsFilterCache>();
+  if (prev_ != nullptr) {
+    bound_->filter_data = prev_->filter_data;
+  }
+  bound_->order_binding.dfsa = dfsa;
+  bound_->order_binding.memo = memo;
+  bound_->order_binding.engine_ctx = engine_ctx;
+  bound_->order_binding.get_base_ctx = get_base_ctx;
+  bound_->order_binding.revision = memo->Revision();
+  *slot_ = bound_;
+}
+
+ScopedOrderDfsaCache::~ScopedOrderDfsaCache() {
+  if (bound_ != nullptr) {
+    bound_->order_binding.dfsa = nullptr;
+    bound_->order_binding.memo = nullptr;
+    bound_->order_binding.engine_ctx = nullptr;
+    bound_->order_binding.get_base_ctx = nullptr;
+    bound_->order_binding.table_schema_only.clear();
+    bound_->order_binding.plan_sc_ctx.clear();
+    bound_->order_binding.plan_sc_entries = 0;
+  }
+  if (slot_ != nullptr) {
+    *slot_ = std::move(prev_);
+  }
+}
+
+size_t ScopedOrderDfsaCache::CacheHitsForTest() const noexcept {
+  return bound_ != nullptr ? bound_->order_binding.cache_hits : 0;
+}
+
+size_t ScopedOrderDfsaCache::ContextBuildsForTest() const noexcept {
+  return bound_ != nullptr ? bound_->order_binding.context_builds : 0;
 }
 
 namespace {
@@ -455,6 +540,7 @@ StatsFilterCache::StatsIdentity CaptureStatsIdentity(
 TS CachedFilterStats(const RC* ctx, const TS& st, const Schema& sc,
                      const Expr& pred) {
   if (ctx == nullptr || ctx->stats_filter_cache == nullptr ||
+      ctx->stats_filter_cache->filter_data == nullptr ||
       !CanCacheStatsPred(st, pred)) {
     return st.Filter(sc, pred);
   }
@@ -462,7 +548,7 @@ TS CachedFilterStats(const RC* ctx, const TS& st, const Schema& sc,
   if (!owner) {
     return st.Filter(sc, pred);
   }
-  StatsFilterCache& cache = *ctx->stats_filter_cache;
+  StatsFilterCache::FilterData& cache = *ctx->stats_filter_cache->filter_data;
   const std::string key = pred->ToString();
   {
     std::lock_guard<std::mutex> lk(cache.mu);
@@ -500,6 +586,7 @@ double CachedSelectivity(const RC* ctx, const TS& st, const Schema& sc,
     return 1.0;
   }
   if (ctx == nullptr || ctx->stats_filter_cache == nullptr ||
+      ctx->stats_filter_cache->filter_data == nullptr ||
       !CanCacheStatsPred(st, pred)) {
     return std::clamp(st.EstimateSelectivity(sc, pred), 0.0, 1.0);
   }
@@ -507,7 +594,7 @@ double CachedSelectivity(const RC* ctx, const TS& st, const Schema& sc,
   if (!owner) {
     return std::clamp(st.EstimateSelectivity(sc, pred), 0.0, 1.0);
   }
-  StatsFilterCache& cache = *ctx->stats_filter_cache;
+  StatsFilterCache::FilterData& cache = *ctx->stats_filter_cache->filter_data;
   const std::string key = pred->ToString();
   {
     std::lock_guard<std::mutex> lk(cache.mu);
@@ -5839,87 +5926,112 @@ bool HasOrderDfsaFacts(const c::LogicalProperties& lp) noexcept {
          !lp.functional_dependencies.empty() || !lp.not_null_column_ids.Empty();
 }
 
-c::OrderDfsa::GroupContext BuildOrderDfsaGroupContext(const Memo& memo,
-                                                      const c::Group& grp,
-                                                      const Schema& plan_sc) {
-  c::OrderDfsa::GroupContext gctx;
-  const c::LogicalProperties& lp = grp.logical_properties;
-  gctx.not_null = lp.not_null_column_ids;
-  lp.constant_column_ids.ForEachBit([&](size_t bit) {
-    gctx.AddConstant(plan_ir::ColumnId{static_cast<uint32_t>(bit)},
-                     Collation::kBinary);
-  });
-  for (const c::TypedEquivalenceClass& tec : lp.typed_equivalence_classes) {
-    if (tec.column_ids.size() < 2) {
-      continue;
-    }
-    const Collation tc = static_cast<Collation>(tec.collation);
-    for (size_t i = 1; i < tec.column_ids.size(); ++i) {
-      gctx.AddEquivalence(tec.column_ids[0], tec.column_ids[i], tc);
+uint64_t HashPlanScOrderSig(const Schema& sc) noexcept {
+  uint64_t h = SplitMix64(0x504c414e53434f52ULL ^ sc.ColumnCount());
+  h = HashCombine64(h, std::hash<std::string_view>{}(sc.Name()));
+  for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+    const Column& c = sc.GetColumn(i);
+    h = HashCombine64(h, std::hash<std::string_view>{}(c.Name().schema));
+    h = HashCombine64(h, std::hash<std::string_view>{}(c.Name().name));
+    const uint64_t flags = (static_cast<uint64_t>(c.GetCollation()) << 1U) |
+                           static_cast<uint64_t>(c.IsNotNull() ? 1U : 0U);
+    h = HashCombine64(h, SplitMix64(flags));
+  }
+  return h;
+}
+
+bool MatchesPlanScOrderSig(const StatsFilterCache::PlanScGroupCtx& entry,
+                           uint64_t schema_hash, const Schema& sc) noexcept {
+  if (entry.schema_hash != schema_hash ||
+      entry.cols.size() != sc.ColumnCount() || entry.schema_name != sc.Name()) {
+    return false;
+  }
+  for (size_t i = 0; i < sc.ColumnCount(); ++i) {
+    const Column& c = sc.GetColumn(i);
+    const auto& s = entry.cols[i];
+    if (s.collation != c.GetCollation() || s.not_null != c.IsNotNull() ||
+        s.schema != c.Name().schema || s.name != c.Name().name) {
+      return false;
     }
   }
-  const auto& tschemas = memo.GetTableSchemas();
-  auto col_is_ci_or_unknown = [&](const std::string& name) {
-    const auto dot = name.find('.');
-    const Column* col = nullptr;
-    if (dot != std::string::npos) {
-      const std::string rel = name.substr(0, dot);
-      const std::string cname = name.substr(dot + 1);
-      if (const auto it = tschemas.find(rel); it != tschemas.end()) {
-        if (const int off = it->second.Offset(CN("", cname)); off >= 0) {
-          col = &it->second.GetColumn(ToSz(off));
-        }
+  return true;
+}
+
+template <typename Fn>
+auto WithSharedOrderDfsa(const RC* ctx, const Memo& memo, GroupId canon_gid,
+                         const c::Group& grp, const Schema& plan_sc, Fn&& fn) {
+  if (ctx != nullptr && ctx->stats_filter_cache != nullptr) {
+    auto& b = ctx->stats_filter_cache->order_binding;
+    if (b.dfsa != nullptr && b.memo == &memo && b.get_base_ctx != nullptr) {
+      const size_t rev = memo.Revision();
+      if (b.revision != rev) {
+        b.table_schema_only.clear();
+        b.plan_sc_ctx.clear();
+        b.plan_sc_entries = 0;
+        b.revision = rev;
       }
-      if (col == nullptr) {
-        if (const int off = plan_sc.Offset(CN(rel, cname)); off >= 0) {
-          col = &plan_sc.GetColumn(ToSz(off));
-        }
+      const c::LogicalProperties& lp = grp.logical_properties;
+      const StatsFilterCache::GroupVersion ver{
+          .filter_version = grp.filter_version,
+          .merge_epoch = grp.merge_epoch,
+          .fd_count = lp.functional_dependencies.size(),
+          .tec_count = lp.typed_equivalence_classes.size()};
+      if (lp.functional_dependencies.empty()) {
+        ++b.cache_hits;
+        return fn(*b.dfsa, b.get_base_ctx(b.engine_ctx, canon_gid));
       }
-    } else {
-      for (const std::string& r : grp.relations) {
-        if (const auto it = tschemas.find(r); it != tschemas.end()) {
-          if (const int off = it->second.Offset(CN("", name)); off >= 0) {
-            col = &it->second.GetColumn(ToSz(off));
-            break;
+      if (const auto tit = b.table_schema_only.find(canon_gid);
+          tit != b.table_schema_only.end() && tit->second == ver) {
+        ++b.cache_hits;
+        return fn(*b.dfsa, b.get_base_ctx(b.engine_ctx, canon_gid));
+      }
+      const uint64_t sh = HashPlanScOrderSig(plan_sc);
+      if (const auto pit = b.plan_sc_ctx.find(canon_gid);
+          pit != b.plan_sc_ctx.end()) {
+        for (auto& entry : pit->second) {
+          if (entry.ver == ver && MatchesPlanScOrderSig(entry, sh, plan_sc)) {
+            ++b.cache_hits;
+            return fn(*b.dfsa, entry.ctx);
           }
         }
       }
-      if (col == nullptr) {
-        if (const int off = plan_sc.Offset(CN("", name)); off >= 0) {
-          col = &plan_sc.GetColumn(ToSz(off));
-        }
+      c::OrderDfsa::GroupContext built;
+      bool used_plan_sc = false;
+      c::PopulateOrderDfsaGroupContext(memo, grp, &plan_sc, &built,
+                                       &used_plan_sc);
+      ++b.context_builds;
+      if (!used_plan_sc) {
+        b.table_schema_only[canon_gid] = ver;
+        return fn(*b.dfsa, b.get_base_ctx(b.engine_ctx, canon_gid));
       }
-    }
-    return col == nullptr || col->GetCollation() == kCiByte;
-  };
-  for (const c::FunctionalDependency& fd : lp.functional_dependencies) {
-    if (fd.determinant_ids.empty() || fd.dependent_ids.empty() ||
-        fd.determinant_ids.size() != fd.determinant.size() ||
-        fd.dependent_ids.size() != fd.dependent.size()) {
-      continue;
-    }
-    Collation fc = Collation::kBinary;
-    for (const std::string& d : fd.determinant) {
-      if (col_is_ci_or_unknown(d)) {
-        fc = Collation::kCaseInsensitive;
-        break;
+      if (b.plan_sc_entries >= StatsFilterCache::kMaxPlanScOrderEntries) {
+        b.plan_sc_ctx.clear();
+        b.plan_sc_entries = 0;
       }
-    }
-    if (fc == Collation::kBinary) {
-      for (const std::string& d : fd.dependent) {
-        if (col_is_ci_or_unknown(d)) {
-          fc = Collation::kCaseInsensitive;
-          break;
-        }
+      StatsFilterCache::PlanScGroupCtx entry;
+      entry.ver = ver;
+      entry.schema_hash = sh;
+      entry.schema_name = plan_sc.Name();
+      entry.cols.reserve(plan_sc.ColumnCount());
+      for (size_t i = 0; i < plan_sc.ColumnCount(); ++i) {
+        const Column& c = plan_sc.GetColumn(i);
+        entry.cols.push_back(
+            StatsFilterCache::PlanScColSig{.schema = c.Name().schema,
+                                           .name = c.Name().name,
+                                           .collation = c.GetCollation(),
+                                           .not_null = c.IsNotNull()});
       }
+      entry.ctx = std::move(built);
+      auto& bucket = b.plan_sc_ctx[canon_gid];
+      bucket.push_back(std::move(entry));
+      ++b.plan_sc_entries;
+      return fn(*b.dfsa, bucket.back().ctx);
     }
-    gctx.AddFunctionalDep(c::ColumnFunctionalDep{
-        .determinant = fd.determinant_ids,
-        .dependent = fd.dependent_ids,
-        .collation = fc,
-    });
   }
-  return gctx;
+  c::OrderDfsa dfsa;
+  c::OrderDfsa::GroupContext gctx;
+  c::PopulateOrderDfsaGroupContext(memo, grp, &plan_sc, &gctx);
+  return fn(dfsa, gctx);
 }
 
 bool PlanPreservesColumnIdentity(
@@ -6009,7 +6121,8 @@ bool OrderSatisfiedWithDfsa(const Memo* memo, GroupId child_gid,
                             const Plan& plan, const Exprs& exprs,
                             const Bools& asc, const OptBools& nf,
                             const std::vector<Collation>* colls,
-                            bool* proven_by_dfsa = nullptr) {
+                            bool* proven_by_dfsa = nullptr,
+                            const RC* ctx = nullptr) {
   if (proven_by_dfsa != nullptr) {
     *proven_by_dfsa = false;
   }
@@ -6032,7 +6145,8 @@ bool OrderSatisfiedWithDfsa(const Memo* memo, GroupId child_gid,
   if (memo == nullptr || child_gid >= memo->GroupCount()) {
     return false;
   }
-  const c::Group& grp = memo->Get(memo->FindGroup(child_gid));
+  const GroupId canon_gid = memo->FindGroup(child_gid);
+  const c::Group& grp = memo->Get(canon_gid);
   if (!HasOrderDfsaFacts(grp.logical_properties)) {
     return false;
   }
@@ -6062,15 +6176,16 @@ bool OrderSatisfiedWithDfsa(const Memo* memo, GroupId child_gid,
   }
   std::vector<c::OrderAtom> prov_atoms;
   (void)c::ExtractProvidedOrderAtoms(*memo, grp, *plan, &prov_atoms);
-  c::OrderDfsa dfsa;
-  c::OrderDfsa::GroupContext gctx = BuildOrderDfsaGroupContext(*memo, grp, sc);
-  const uint32_t prov_state = dfsa.Intern(prov_atoms);
-  const uint32_t req_state = dfsa.Intern(req_atoms);
-  if (prov_state == c::OrderDfsa::kOverflowState ||
-      req_state == c::OrderDfsa::kOverflowState) {
-    return false;
-  }
-  if (!dfsa.Satisfies(gctx, prov_state, req_state)) {
+  const bool satisfied = WithSharedOrderDfsa(
+      ctx, *memo, canon_gid, grp, sc,
+      [&](c::OrderDfsa& dfsa, c::OrderDfsa::GroupContext& gctx) {
+        const uint32_t prov_state = dfsa.Intern(prov_atoms);
+        const uint32_t req_state = dfsa.Intern(req_atoms);
+        return prov_state != c::OrderDfsa::kOverflowState &&
+               req_state != c::OrderDfsa::kOverflowState &&
+               dfsa.Satisfies(gctx, prov_state, req_state);
+      });
+  if (!satisfied) {
     return false;
   }
   if (proven_by_dfsa != nullptr) {
@@ -6081,7 +6196,8 @@ bool OrderSatisfiedWithDfsa(const Memo* memo, GroupId child_gid,
 
 bool DeliversProbeOrder(const Memo* memo, GroupId left_gid, const Plan& p,
                         const Cols& cols,
-                        const std::vector<Collation>* colls = nullptr) {
+                        const std::vector<Collation>* colls = nullptr,
+                        const RC* ctx = nullptr) {
   if (!p || cols.empty()) {
     return false;
   }
@@ -6093,10 +6209,11 @@ bool DeliversProbeOrder(const Memo* memo, GroupId left_gid, const Plan& p,
     }
     const std::vector<Collation> eff_colls =
         CollationsOfExprs(exprs, p->GetSchema());
-    return OrderSatisfiedWithDfsa(memo, left_gid, p, exprs, asc, {},
-                                  &eff_colls);
+    return OrderSatisfiedWithDfsa(memo, left_gid, p, exprs, asc, {}, &eff_colls,
+                                  nullptr, ctx);
   }
-  return OrderSatisfiedWithDfsa(memo, left_gid, p, exprs, asc, {}, colls);
+  return OrderSatisfiedWithDfsa(memo, left_gid, p, exprs, asc, {}, colls,
+                                nullptr, ctx);
 }
 
 bool EnsureOrderedInput(
@@ -6111,7 +6228,7 @@ bool EnsureOrderedInput(
       nulls_first != nullptr ? *nulls_first
                              : std::vector<std::optional<bool>>{};
   if (OrderSatisfiedWithDfsa(memo, child_gid, *plan, ord, eff_asc, eff_nf,
-                             colls)) {
+                             colls, nullptr, &ctx)) {
     return true;
   }
   std::vector<SortKey> keys;
@@ -7421,10 +7538,11 @@ void AddIndexJoinAlts(const Memo& memo, GroupId rgrp, const Expr& pred,
       probe_colls.push_back(ci ? Collation::kCaseInsensitive
                                : Collation::kNone);
     }
-    const double pfac = DeliversProbeOrder(&memo, eff_lgrp, left.plan,
-                                           probe->left_columns, &probe_colls)
-                            ? kOrderedLookupProbeFactor
-                            : 1.0;
+    const double pfac =
+        DeliversProbeOrder(&memo, eff_lgrp, left.plan, probe->left_columns,
+                           &probe_colls, &ctx)
+            ? kOrderedLookupProbeFactor
+            : 1.0;
     const std::vector<size_t> pslots(
         idx.sc_.key_.begin(),
         idx.sc_.key_.begin() + static_cast<ptrdiff_t>(plen));
@@ -8886,10 +9004,12 @@ Alts MergeJoinAlternative(const OptExpr& cond, const BP& left, const BP& right,
   {
     const Bools all_desc(k, false);
     const std::vector<std::optional<bool>> nf_desc(k, false);
-    const bool l_desc = OrderSatisfiedWithDfsa(memo, eff_lgrp, left.plan, ord_l,
-                                               all_desc, nf_desc, &colls);
-    const bool r_desc = OrderSatisfiedWithDfsa(
-        memo, eff_rgrp, right.plan, ord_r, all_desc, nf_desc, &colls);
+    const bool l_desc =
+        OrderSatisfiedWithDfsa(memo, eff_lgrp, left.plan, ord_l, all_desc,
+                               nf_desc, &colls, nullptr, &ctx);
+    const bool r_desc =
+        OrderSatisfiedWithDfsa(memo, eff_rgrp, right.plan, ord_r, all_desc,
+                               nf_desc, &colls, nullptr, &ctx);
     if (l_desc || r_desc) {
       push_unique_dir(all_desc);
     }
@@ -9093,8 +9213,8 @@ bool SatisfiesSortKeysCollation(const Plan& child,
 
 std::optional<SortShapeInput> PrepareSortShape(const Memo& memo,
                                                GroupId child_gid, const LE& le,
-                                               const PP& /*req*/,
-                                               const BPs& ch) {
+                                               const PP& /*req*/, const BPs& ch,
+                                               const RC* ctx = nullptr) {
   if (ch.size() != 1 || le.target_list.size() != le.sort_ascending.size()) {
     return std::nullopt;
   }
@@ -9117,16 +9237,16 @@ std::optional<SortShapeInput> PrepareSortShape(const Memo& memo,
          i < le.sort_nulls_first.size() ? le.sort_nulls_first[i] : std::nullopt,
          kc});
   }
-  in.elided =
-      OrderSatisfiedWithDfsa(&memo, child_gid, in.child, exprs,
-                             le.sort_ascending, le.sort_nulls_first, &colls);
+  in.elided = OrderSatisfiedWithDfsa(&memo, child_gid, in.child, exprs,
+                                     le.sort_ascending, le.sort_nulls_first,
+                                     &colls, nullptr, ctx);
   return in;
 }
 
 bool TryBuildIncrementalSort(const Memo& memo, GroupId child_gid,
                              const Plan& child,
                              const std::vector<SortKey>& keys, Plan* out,
-                             double* groups) {
+                             double* groups, const RC* ctx = nullptr) {
   const Schema& sc = child->GetSchema();
   const auto emit_prefix = [&](size_t cnt, const Exprs& pe, bool dfsa_proven) {
     const auto mid = keys.begin() + static_cast<std::ptrdiff_t>(cnt);
@@ -9158,7 +9278,8 @@ bool TryBuildIncrementalSort(const Memo& memo, GroupId child_gid,
   }
   size_t dfsa_best = 0;
   if (child_gid < memo.GroupCount()) {
-    const c::Group& grp = memo.Get(memo.FindGroup(child_gid));
+    const GroupId canon_gid = memo.FindGroup(child_gid);
+    const c::Group& grp = memo.Get(canon_gid);
     if (HasOrderDfsaFacts(grp.logical_properties)) {
       std::vector<c::OrderAtom> req_atoms;
       req_atoms.reserve(keys.size() - 1);
@@ -9185,33 +9306,37 @@ bool TryBuildIncrementalSort(const Memo& memo, GroupId child_gid,
       if (!req_atoms.empty()) {
         std::vector<c::OrderAtom> prov_atoms;
         (void)c::ExtractProvidedOrderAtoms(memo, grp, *child, &prov_atoms);
-        c::OrderDfsa dfsa;
-        c::OrderDfsa::GroupContext gctx =
-            BuildOrderDfsaGroupContext(memo, grp, sc);
-        const uint32_t prov_state = dfsa.Intern(prov_atoms);
-        const uint32_t req_state = dfsa.Intern(req_atoms);
-        if (prov_state != c::OrderDfsa::kOverflowState &&
-            req_state != c::OrderDfsa::kOverflowState) {
-          const size_t max_pfx =
-              dfsa.LongestPrefix(gctx, prov_state, req_state);
-          for (size_t cnt = max_pfx; cnt > exact_best; --cnt) {
-            const uint32_t pfx_state = dfsa.PrefixOf(req_state, cnt);
-            // Skip pure-constant prefixes (satisfied even by an unordered
-            // child), which collapse IncrementalSort into a single giant group.
-            if (dfsa.Satisfies(gctx, c::OrderDfsa::kAnyOrder, pfx_state)) {
-              continue;
-            }
-            Exprs pe;
-            pe.reserve(cnt);
-            for (size_t i = 0; i < cnt; ++i) {
-              pe.push_back(keys[i].expression);
-            }
-            if (lowering_admission::CanLowerIncrementalSortPrefix(sc, pe)) {
-              dfsa_best = cnt;
-              break;
-            }
-          }
-        }
+        dfsa_best = WithSharedOrderDfsa(
+            ctx, memo, canon_gid, grp, sc,
+            [&](c::OrderDfsa& dfsa,
+                c::OrderDfsa::GroupContext& gctx) -> size_t {
+              const uint32_t prov_state = dfsa.Intern(prov_atoms);
+              const uint32_t req_state = dfsa.Intern(req_atoms);
+              if (prov_state == c::OrderDfsa::kOverflowState ||
+                  req_state == c::OrderDfsa::kOverflowState) {
+                return 0;
+              }
+              const size_t max_pfx =
+                  dfsa.LongestPrefix(gctx, prov_state, req_state);
+              for (size_t cnt = max_pfx; cnt > exact_best; --cnt) {
+                const uint32_t pfx_state = dfsa.PrefixOf(req_state, cnt);
+                // Skip pure-constant prefixes (satisfied even by an unordered
+                // child), which collapse IncrementalSort into a single giant
+                // group.
+                if (dfsa.Satisfies(gctx, c::OrderDfsa::kAnyOrder, pfx_state)) {
+                  continue;
+                }
+                Exprs pe;
+                pe.reserve(cnt);
+                for (size_t i = 0; i < cnt; ++i) {
+                  pe.push_back(keys[i].expression);
+                }
+                if (lowering_admission::CanLowerIncrementalSortPrefix(sc, pe)) {
+                  return cnt;
+                }
+              }
+              return 0;
+            });
       }
     }
   }
@@ -9234,7 +9359,7 @@ constexpr double kSortStartupCost = 1e-3;
 
 Alts ImplementSort(const Memo& memo, GroupId child_gid, const LE& le,
                    const BPs& ch, const PP& req, const RC& ctx) {
-  const auto prep = PrepareSortShape(memo, child_gid, le, req, ch);
+  const auto prep = PrepareSortShape(memo, child_gid, le, req, ch, &ctx);
   if (!prep) {
     return {};
   }
@@ -9246,7 +9371,7 @@ Alts ImplementSort(const Memo& memo, GroupId child_gid, const LE& le,
   double groups = 1.0;
   if (prep->keys.size() >= 2 &&
       TryBuildIncrementalSort(memo, child_gid, prep->child, prep->keys, &inc,
-                              &groups)) {
+                              &groups, &ctx)) {
     const double g = std::max(1.0, groups);
     const double gr = std::max(1.0, prep->rows / g);
     const Schema& isc = prep->child->GetSchema();
@@ -9422,7 +9547,8 @@ Alts MakeTopNAlt(Plan child, const std::vector<SortKey>& skeys, const LE& le,
 
 bool ChildDeliversGroupKeyOrder(const Memo& memo, GroupId child_gid,
                                 const BP& child, const Exprs& keys,
-                                bool* proven_by_dfsa = nullptr) {
+                                bool* proven_by_dfsa = nullptr,
+                                const RC* ctx = nullptr) {
   if (proven_by_dfsa != nullptr) {
     *proven_by_dfsa = false;
   }
@@ -9433,7 +9559,7 @@ bool ChildDeliversGroupKeyOrder(const Memo& memo, GroupId child_gid,
       CollationsOfExprs(keys, child.plan->GetSchema());
   return OrderSatisfiedWithDfsa(
       &memo, child_gid, child.plan, keys, Bools(keys.size(), true),
-      OptBools(keys.size(), true), &colls, proven_by_dfsa);
+      OptBools(keys.size(), true), &colls, proven_by_dfsa, ctx);
 }
 
 std::string SqlTypeNameForNullCast(VT t) {
@@ -10198,7 +10324,7 @@ Alts ImplAggregation(const RuleArgs& a) {
   bool stream_dfsa_proven = false;
   if (gkeys.empty() ||
       (ChildDeliversGroupKeyOrder(a.m, ResolveChildGroup(a.m, ch, a.le, 0), ch,
-                                  gkeys, &stream_dfsa_proven) &&
+                                  gkeys, &stream_dfsa_proven, &a.ctx) &&
        lowering_admission::CanLowerStreamAggTargets(targets, gkeys, csc))) {
     const double scost =
         (((rows * 0.8 * row_unit) + state_codec + partial_decode) * agg_dfac) +
@@ -10561,9 +10687,10 @@ Alts ImplTopN(const RuleArgs& a) {
   const GroupId child_gid = !a.ch.empty()
                                 ? ResolveChildGroup(a.m, a.ch[0], a.le, 0)
                                 : c::kInvalidGroup;
-  const auto prep = (a.le.limit_count.has_value() && *a.le.limit_count != 0)
-                        ? PrepareSortShape(a.m, child_gid, a.le, a.req, a.ch)
-                        : std::nullopt;
+  const auto prep =
+      (a.le.limit_count.has_value() && *a.le.limit_count != 0)
+          ? PrepareSortShape(a.m, child_gid, a.le, a.req, a.ch, &a.ctx)
+          : std::nullopt;
   if (!prep) {
     return {};
   }
@@ -10591,7 +10718,7 @@ Alts ImplTopN(const RuleArgs& a) {
   double groups = 1.0;
   if (!a.le.with_ties && prep->keys.size() >= 2 &&
       TryBuildIncrementalSort(a.m, child_gid, prep->child, prep->keys, &sorted,
-                              &groups)) {
+                              &groups, &a.ctx)) {
     const double g = std::max(1.0, groups);
     const double gr = std::max(1.0, prep->rows / g);
     const double read = std::min(
@@ -10928,10 +11055,11 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
       const bool child_ordered =
           can_merge &&
           (OrderSatisfiedWithDfsa(&a.m, cg, p, cexprs, asc,
-                                  a.req.sort_nulls_first, &ccolls) ||
-           (has_qexprs &&
-            OrderSatisfiedWithDfsa(&a.m, cg, p, qexprs, asc,
-                                   a.req.sort_nulls_first, &ccolls)));
+                                  a.req.sort_nulls_first, &ccolls, nullptr,
+                                  &a.ctx) ||
+           (has_qexprs && OrderSatisfiedWithDfsa(&a.m, cg, p, qexprs, asc,
+                                                 a.req.sort_nulls_first,
+                                                 &ccolls, nullptr, &a.ctx)));
       if (can_merge && !child_ordered) {
         const SortMemoryPolicy sm = MakeSortMem(p->GetSchema(), a.ctx);
         const cost_model::PlanCost bsc =
@@ -11134,7 +11262,7 @@ Alts ImplSetOp(SetOperationKind op, const RuleArgs& a) {
           const GroupId cg = ResolveChildGroup(a.m, ch, a.le, bi);
           if (!all_preordered ||
               !OrderSatisfiedWithDfsa(&a.m, cg, bp, cexprs, co.asc, co.nf,
-                                      &ccolls)) {
+                                      &ccolls, nullptr, &a.ctx)) {
             all_preordered = false;
             break;
           }
@@ -11173,7 +11301,7 @@ Alts ImplLimit(const RuleArgs& a) {
     const GroupId cg = ResolveChildGroup(a.m, ch, le, 0);
     if (!OrderSatisfiedWithDfsa(&a.m, cg, ch.plan, q->order_expressions_,
                                 q->order_ascending_, q->order_nulls_first_,
-                                &colls)) {
+                                &colls, nullptr, &a.ctx)) {
       return One(ch.plan, 0, ch.estimated_rows);
     }
   }
@@ -11293,33 +11421,91 @@ Alts ImplWindow(const RuleArgs& a) {
   const size_t row_bytes =
       c::EffectiveEstimatedRowBytes(a.ctx, csc, kWindowEstimatedRowBytes);
   const auto pol = WindowPolicyForRows(rows, budget_bytes, row_bytes);
-  const double spill =
-      pol.memory_budget_bytes > 0 ? SpillStreamCost(rows, pol) : 0.0;
   const double wscale = RowWidthScale(a.ctx, csc, kWindowEstimatedRowBytes);
-  // Count distinct (PARTITION BY, ORDER BY) sort specifications across all
+  // Collect distinct (PARTITION BY, ORDER BY) sort specifications across all
   // window calls in this node; each distinct sort spec requires its own sort
-  // pass during window evaluation.
+  // pass during window evaluation unless already satisfied by child ordering.
+  struct WindowSortSpec {
+    Exprs part_exprs;
+    std::vector<Collation> part_colls;
+    Exprs full_exprs;
+    Bools full_asc_part;
+    Bools full_desc_part;
+    OptBools full_nf_asc_part;
+    OptBools full_nf_desc_part;
+    std::vector<Collation> full_colls;
+  };
   StrSet sort_specs;
+  std::vector<WindowSortSpec> unique_specs;
+  bool all_share_partition = true;
+  std::string shared_part_sig;
   for (const NE& item : a.le.target_list) {
     const auto& wf = item.expression->AsWindowFunctionCallExpression();
+    std::string psig;
+    for (const Expr& pe : wf.partition_by) {
+      psig += pe ? pe->ToString() : "";
+      psig.push_back(':');
+      psig += CollationName(CollationOfExpression(pe, csc));
+      psig.push_back(',');
+    }
+    if (wf.partition_by.empty()) {
+      all_share_partition = false;
+    } else if (shared_part_sig.empty()) {
+      shared_part_sig = psig;
+    } else if (psig != shared_part_sig) {
+      all_share_partition = false;
+    }
     if (wf.partition_by.empty() && wf.order_by.empty()) {
       continue;
     }
-    std::string sig;
-    for (const Expr& pe : wf.partition_by) {
-      sig += pe ? pe->ToString() : "";
-      sig.push_back(',');
-    }
+    std::string sig = psig;
     sig.push_back('|');
     for (const auto& ob : wf.order_by) {
       sig += ob.expression ? ob.expression->ToString() : "";
       sig.push_back(ob.ascending ? '+' : '-');
       sig.push_back(ob.nulls_first.has_value() ? (*ob.nulls_first ? 'F' : 'L')
                                                : 'D');
+      sig.push_back(':');
+      sig += CollationName(CollationOfExpression(ob.expression, csc));
       sig.push_back(',');
     }
-    sort_specs.insert(std::move(sig));
+    if (!sort_specs.insert(std::move(sig)).second) {
+      continue;
+    }
+    WindowSortSpec spec;
+    const size_t np = wf.partition_by.size();
+    const size_t no = wf.order_by.size();
+    spec.part_exprs.reserve(np);
+    spec.part_colls.reserve(np);
+    spec.full_exprs.reserve(np + no);
+    spec.full_asc_part.reserve(np + no);
+    spec.full_desc_part.reserve(np + no);
+    spec.full_nf_asc_part.reserve(np + no);
+    spec.full_nf_desc_part.reserve(np + no);
+    spec.full_colls.reserve(np + no);
+    for (const Expr& pe : wf.partition_by) {
+      const Collation kc = CollationOfExpression(pe, csc);
+      spec.part_exprs.push_back(pe);
+      spec.part_colls.push_back(kc);
+      spec.full_exprs.push_back(pe);
+      spec.full_asc_part.push_back(true);
+      spec.full_desc_part.push_back(false);
+      spec.full_nf_asc_part.push_back(true);
+      spec.full_nf_desc_part.push_back(false);
+      spec.full_colls.push_back(kc);
+    }
+    for (const auto& ob : wf.order_by) {
+      const Collation kc = CollationOfExpression(ob.expression, csc);
+      spec.full_exprs.push_back(ob.expression);
+      spec.full_asc_part.push_back(ob.ascending);
+      spec.full_desc_part.push_back(ob.ascending);
+      spec.full_nf_asc_part.push_back(ob.nulls_first);
+      spec.full_nf_desc_part.push_back(ob.nulls_first);
+      spec.full_colls.push_back(kc);
+    }
+    unique_specs.push_back(std::move(spec));
   }
+  double spill = pol.memory_budget_bytes > 0 ? SpillStreamCost(rows, pol) : 0.0;
   double cmp_cost = 0.0;
   double mem_bw = 0.0;
   if (a.le.ranking_limit.has_value()) {
@@ -11358,10 +11544,63 @@ Alts ImplWindow(const RuleArgs& a) {
     cmp_cost = rows * 0.5 * wscale;
     mem_bw = rows * 0.5 * wscale;
   } else {
-    const double n_specs = ToD(sort_specs.size());
-    cmp_cost = n_specs * SortCmpCost(rows) * wscale;
-    mem_bw = rows * cost_model::kDefaultWeights.seq_row_scan * wscale *
-             (0.5 + (0.5 * n_specs));
+    const GroupId child_gid = ResolveChildGroup(a.m, a.ch[0], a.le, 0);
+    const Plan& child_plan = a.ch[0].plan;
+    const auto part_satisfied = [&](const WindowSortSpec& spec) -> bool {
+      if (spec.part_exprs.empty()) {
+        return false;
+      }
+      const size_t np = spec.part_exprs.size();
+      return OrderSatisfiedWithDfsa(
+                 &a.m, child_gid, child_plan, spec.part_exprs, Bools(np, true),
+                 OptBools(np, true), &spec.part_colls, nullptr, &a.ctx) ||
+             OrderSatisfiedWithDfsa(
+                 &a.m, child_gid, child_plan, spec.part_exprs, Bools(np, false),
+                 OptBools(np, false), &spec.part_colls, nullptr, &a.ctx);
+    };
+    bool shared_part_covered = false;
+    mem_bw = rows * cost_model::kDefaultWeights.seq_row_scan * wscale * 0.5;
+    for (const WindowSortSpec& spec : unique_specs) {
+      const bool full_ok =
+          OrderSatisfiedWithDfsa(&a.m, child_gid, child_plan, spec.full_exprs,
+                                 spec.full_asc_part, spec.full_nf_asc_part,
+                                 &spec.full_colls, nullptr, &a.ctx) ||
+          (!spec.part_exprs.empty() &&
+           OrderSatisfiedWithDfsa(&a.m, child_gid, child_plan, spec.full_exprs,
+                                  spec.full_desc_part, spec.full_nf_desc_part,
+                                  &spec.full_colls, nullptr, &a.ctx));
+      if (full_ok) {
+        cmp_cost += rows * cost_model::kDefaultWeights.sort_compare * wscale;
+        if (!spec.part_exprs.empty()) {
+          shared_part_covered = true;
+        }
+      } else if (part_satisfied(spec)) {
+        shared_part_covered = true;
+        const double parts = std::max(
+            1.0, std::min(std::max(1.0, rows),
+                          EstimateDistinctRows(child_plan, spec.part_exprs)));
+        const double per_part = std::max(1.0, rows / parts);
+        cmp_cost += rows * std::log2(std::max(2.0, per_part)) *
+                    cost_model::kDefaultWeights.sort_compare * wscale;
+        mem_bw +=
+            rows * cost_model::kDefaultWeights.seq_row_scan * wscale * 0.25;
+      } else {
+        cmp_cost += SortCmpCost(rows) * wscale;
+        mem_bw +=
+            rows * cost_model::kDefaultWeights.seq_row_scan * wscale * 0.5;
+      }
+    }
+    if (pol.memory_budget_bytes > 0 && all_share_partition &&
+        shared_part_covered && !unique_specs.empty()) {
+      // Matches OocWindowSink::partition_stream_mode_: evaluates one
+      // contiguous partition at a time instead of buffering all rows at once.
+      const double parts =
+          std::max(1.0, std::min(std::max(1.0, rows),
+                                 EstimateDistinctRows(
+                                     child_plan, unique_specs[0].part_exprs)));
+      const double per_part = std::max(1.0, rows / parts);
+      spill = std::min(spill, parts * SpillStreamCost(per_part, pol));
+    }
   }
   const double total = cmp_cost + mem_bw + spill;
   const double out_rows =
@@ -11426,8 +11665,9 @@ Alts ImplSortDistinct(const RuleArgs& a) {
   bool inserted_sort = false;
   const GroupId cg = ResolveChildGroup(a.m, a.ch[0], a.le, 0);
   bool sd_dfsa_proven = false;
-  const bool need_sort = !OrderSatisfiedWithDfsa(
-      &a.m, cg, in, ord, Bools(ord.size(), true), {}, &colls, &sd_dfsa_proven);
+  const bool need_sort =
+      !OrderSatisfiedWithDfsa(&a.m, cg, in, ord, Bools(ord.size(), true), {},
+                              &colls, &sd_dfsa_proven, &a.ctx);
   if (!lowering_admission::CanLowerSortDistinct(sc, {}, !need_sort)) {
     return {};
   }
