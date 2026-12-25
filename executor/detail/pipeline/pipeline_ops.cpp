@@ -1180,6 +1180,38 @@ const std::array<uint8_t, 256>& GetOrBuildDictCodeOk(
   return JitEncodedCodecStage::Acquire();
 }
 
+// Rebase marker for P1-1:
+// `Acquire(JitEncodedCodecStage::Kernel::kRowRefGather)`.
+[[nodiscard]] std::optional<JitEncodedCodecStage>
+AcquireEncodedRowRefGatherCodec(PipelineContext* ctx) noexcept {
+  if (!StageEvalEnabled() || !JitInt64Kernels::Available() ||
+      platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+    return std::nullopt;
+  }
+  std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
+  if (ctx != nullptr &&
+      !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
+    compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
+  }
+  return JitEncodedCodecStage::Acquire();
+}
+
+// Rebase marker for P1-1:
+// `Acquire(JitEncodedCodecStage::Kernel::kForBpUnpackFl)`.
+[[nodiscard]] std::optional<JitEncodedCodecStage>
+AcquireEncodedForBpUnpackCodec(PipelineContext* ctx) noexcept {
+  if (!StageEvalEnabled() || !JitInt64Kernels::Available() ||
+      platform::EnvTruthy("TINYLAMB_DISABLE_STAGE_JIT")) {
+    return std::nullopt;
+  }
+  std::optional<jit_detail::ScopedThreadJitCompileSink> compile_scope;
+  if (ctx != nullptr &&
+      !jit_detail::ScopedThreadJitCompileSink::HasActiveSink()) {
+    compile_scope.emplace(&ctx->jit_compile_ns, &ctx->jit_compiles);
+  }
+  return JitEncodedCodecStage::Acquire();
+}
+
 void ApplyDictCodeOkFilterU8(const uint8_t* codes, const uint64_t* null_bm,
                              const uint8_t* null_bytes, uint32_t dict_size,
                              const std::array<uint8_t, 256>& code_ok, size_t n,
@@ -4256,7 +4288,7 @@ struct ParallelTableScanSource::ScanTileWriter {
         TileColumnWriter, w,
         TileColumnWriter::BeginFlat(*arena_, c.type, c.phys_type, cap_,
                                     /*may_have_nulls=*/true, opts));
-    if (c.dict != nullptr) {
+    if (c.dict != nullptr || c.dict_slices != nullptr) {
       StringSlice* dst = w.DataAs<StringSlice>();
       uint64_t* dst_bm = w.NullBitmap();
       for (uint32_t r = 0; r < rows_; ++r) {
@@ -4372,7 +4404,7 @@ struct ParallelTableScanSource::ScanTileWriter {
     if (c.rle_count > 0 || c.has_for_bp) {
       RETURN_IF_FAIL(EnsureWriter(c));
     }
-    if (c.dict != nullptr) {
+    if (c.dict != nullptr || c.dict_slices != nullptr) {
       if (c.dict_null_bm == nullptr) {
         ASSIGN_OR_RETURN(uint64_t*, bm,
                          arena_->AllocNullBitmap(cap_, /*zero_init=*/true));
@@ -4502,7 +4534,7 @@ struct ParallelTableScanSource::ScanTileWriter {
   [[nodiscard]] bool CanAcceptForBp(size_t dc) const noexcept {
     const Col& c = cols_[dc];
     return !c.writer.Active() && !c.has_for_bp && c.rle_count == 0 &&
-           c.dict == nullptr && rows_ == 0;
+           c.dict == nullptr && c.dict_slices == nullptr && rows_ == 0;
   }
 
   [[nodiscard]] Status AppendForBp(size_t dc, const uint8_t* data,
@@ -4657,8 +4689,8 @@ struct ParallelTableScanSource::ScanTileWriter {
         entry_count > 0 && entry_count <= kMaxEmittedDictEntries &&
         (code_bytes == 4 || (code_bytes == 2 && entry_count <= 65536) ||
          (code_bytes == 1 && entry_count <= 256));
-    if (!c.writer.Active() &&
-        (c.dict == nullptr ||
+    if (!c.writer.Active() && !c.has_for_bp && c.rle_count == 0 &&
+        ((c.dict == nullptr && c.dict_slices == nullptr) ||
          (c.dict == dict && c.dict_code_bytes == code_bytes)) &&
         width_fits) {
       if (c.dict == nullptr) {
@@ -4791,6 +4823,70 @@ struct ParallelTableScanSource::ScanTileWriter {
         continue;
       }
       Col& c = cols_[dc];
+      if (c.phys_type.kind == PhysTypeKind::kSlice16 &&
+          scol.encoding == TileEncoding::kDict &&
+          scol.phys_type.kind == PhysTypeKind::kSlice16 &&
+          scol.meta.dict.dict_size > 0U &&
+          scol.meta.dict.dict_size <= std::max<uint32_t>(cap_, 256U) &&
+          scol.meta.dict.values != nullptr && scol.data != nullptr &&
+          (scol.meta.dict.code_bytes == 1U || scol.meta.dict.code_bytes == 2U ||
+           scol.meta.dict.code_bytes == 4U) &&
+          !c.writer.Active() && !c.has_for_bp && c.rle_count == 0 &&
+          c.dict == nullptr &&
+          (rows_ == 0 || (c.dict_slices != nullptr && c.dict_id != 0U &&
+                          c.dict_id == scol.meta.dict.dict_id &&
+                          c.dict_gen == scol.meta.dict.gen &&
+                          c.dict_size == scol.meta.dict.dict_size &&
+                          c.dict_code_bytes == scol.meta.dict.code_bytes))) {
+        const uint8_t cb = scol.meta.dict.code_bytes;
+        const uint32_t dsz = scol.meta.dict.dict_size;
+        if (c.dict_slices == nullptr) {
+          const auto* src_slices =
+              static_cast<const StringSlice*>(scol.meta.dict.values);
+          ASSIGN_OR_RETURN(StringSlice*, copied_dict,
+                           arena_->AllocTypedPadded<StringSlice>(dsz, false));
+          for (uint32_t di = 0; di < dsz; ++di) {
+            ASSIGN_OR_RETURN(StringSlice, stored,
+                             arena_->StoreSlice(src_slices[di].View()));
+            copied_dict[di] = stored;
+          }
+          ASSIGN_OR_RETURN(
+              uint8_t*, dst_codes,
+              arena_->AllocTypedPadded<uint8_t>(size_t{cap_} * cb, false));
+          c.dict_slices = copied_dict;
+          c.dict_codes = dst_codes;
+          c.dict_size = dsz;
+          c.dict_code_bytes = cb;
+          c.dict_id = scol.meta.dict.dict_id;
+          c.dict_gen = scol.meta.dict.gen;
+          c.dict_ordered = scol.meta.dict.ordered;
+          c.dict_ascii_only = scol.meta.dict.ascii_only;
+        }
+        const auto* in_codes = static_cast<const uint8_t*>(scol.data);
+        uint8_t* dst_codes = c.dict_codes + (static_cast<size_t>(rows_) * cb);
+        const bool has_nulls_d = scol.HasNulls();
+        for (uint32_t i = 0; i < n; ++i) {
+          const uint32_t pr = src.MapRow(sel[i]);
+          if (pr == kNullRowIndex || (has_nulls_d && scol.IsNullPhysical(pr))) {
+            if (c.dict_null_bm == nullptr) {
+              ASSIGN_OR_RETURN(uint64_t*, bm,
+                               arena_->AllocNullBitmap(cap_, true));
+              c.dict_null_bm = bm;
+            }
+            tile_detail::SetNullBit(c.dict_null_bm, rows_ + i);
+            std::memset(dst_codes + (static_cast<size_t>(i) * cb), 0, cb);
+            ++c.null_count;
+          } else {
+            const uint32_t code = scol.DictCodeAt(pr);
+            if (code >= dsz) {
+              return Status::kCorrupt;
+            }
+            std::memcpy(dst_codes + (static_cast<size_t>(i) * cb),
+                        in_codes + (static_cast<size_t>(pr) * cb), cb);
+          }
+        }
+        continue;
+      }
       RETURN_IF_FAIL(EnsureWriter(c));
       uint64_t* bm = c.writer.NullBitmap();
       const bool has_nulls = scol.HasNulls();
@@ -4934,7 +5030,7 @@ struct ParallelTableScanSource::ScanTileWriter {
     zms.reserve(cols_.size());
     bool any_zm = false;
     for (Col& c : cols_) {
-      if (c.dict != nullptr) {
+      if (c.dict != nullptr || c.dict_slices != nullptr) {
         TileColumnView cv;
         cv.data = c.dict_codes;
         cv.null_bm = c.null_count > 0 ? c.dict_null_bm : nullptr;
@@ -10433,22 +10529,270 @@ StatusOr<TileColumnView> StageResultTile(ValueType type, const int64_t* bits,
   return writer.Commit(count);
 }
 
-// Gathers a passthrough column under `phys_sel`, preserving
-// `TileEncoding::kDict` code arrays (borrowing `src.meta.dict.values`; caller
-// retains `input.Pins()` and `input`'s arena) and flattening other encodings
-// without copying strings.
-StatusOr<TileColumnView> GatherPassthroughColumn(const TileColumnView& src,
-                                                 const uint32_t* phys_sel,
-                                                 uint32_t count,
-                                                 TileArena& arena) {
-  if (count > 0 && phys_sel != nullptr && !src.is_heterogeneous &&
-      !src.is_json && !src.has_mixed_collation && !src.is_bool &&
+// C12 (`EncodingPreservingTransfer`): gathers a passthrough column under
+// `phys_sel`, preserving `kConst`, `kDict` (when `dict_size <= max(count,
+// 256)`), `kRle` (when avg run length >= 4), and contiguous `kForBp` slices.
+// Caller retains `input.Pins()` (and `input`'s arena when borrowing strings).
+StatusOr<TileColumnView> GatherPassthroughColumn(
+    const TileColumnView& src, const uint32_t* phys_sel, uint32_t count,
+    TileArena& arena, PipelineContext* ctx = nullptr) {
+  if (count == 0U) {
+    return TileView::FlattenColumn(src, phys_sel, 0U, arena,
+                                   /*copy_strings=*/false, src.repr.alias_set);
+  }
+  if (src.encoding == TileEncoding::kConst) {
+    bool any_null = src.const_is_null;
+    bool all_null = src.const_is_null;
+    if (!src.const_is_null && phys_sel != nullptr) {
+      all_null = true;
+      for (uint32_t i = 0; i < count; ++i) {
+        if (phys_sel[i] == kNullRowIndex) {
+          any_null = true;
+        } else {
+          all_null = false;
+        }
+      }
+    }
+    if (all_null) {
+      ASSIGN_OR_RETURN(
+          TileColumnView, out,
+          TileColumnView::MakeConstNull(src.logical_type, src.phys_type, count,
+                                        arena, src.repr.alias_set));
+      out.collation = src.collation;
+      out.precision = src.precision;
+      out.is_bool = src.is_bool;
+      out.is_json = src.is_json;
+      out.is_heterogeneous = src.is_heterogeneous;
+      out.has_mixed_collation = src.has_mixed_collation;
+      return out;
+    }
+    if (!any_null && src.data != nullptr) {
+      TileColumnView out = src;
+      out.phys_rows = count;
+      out.null_count = 0U;
+      out.null_bm = nullptr;
+      if (src.phys_type.kind == PhysTypeKind::kI64 ||
+          src.phys_type.kind == PhysTypeKind::kF64) {
+        ASSIGN_OR_RETURN(void*, copy, arena.AllocPadded(sizeof(uint64_t)));
+        std::memcpy(copy, src.data, sizeof(uint64_t));
+        out.data = copy;
+        out.repr.alignment = static_cast<uint32_t>(kTileAlignBytes);
+        out.repr.tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes);
+      }
+      return out;
+    }
+  }
+  if (src.encoding == TileEncoding::kDict && src.meta.dict.dict_size > 0U &&
+      src.meta.dict.values != nullptr && src.data != nullptr &&
+      (src.meta.dict.code_bytes == 1U || src.meta.dict.code_bytes == 2U ||
+       src.meta.dict.code_bytes == 4U)) {
+    if (src.meta.dict.dict_size > std::max<uint32_t>(count, 256U)) {
+      return TileView::FlattenColumn(src, phys_sel, count, arena,
+                                     /*copy_strings=*/false,
+                                     src.repr.alias_set);
+    }
+    if (src.phys_type.kind == PhysTypeKind::kSlice16) {
+      return TileView::GatherColumnPreservingDict(src, phys_sel, count, arena,
+                                                  /*copy_strings=*/false);
+    }
+    if (src.phys_type.IsTrivial() &&
+        src.phys_type.kind != PhysTypeKind::kNull &&
+        src.phys_type.kind != PhysTypeKind::kRowRef) {
+      const uint8_t cb = src.meta.dict.code_bytes;
+      const TileArena::Watermark mark = arena.Mark();
+      ScopeExit rewind([&]() noexcept { arena.Rewind(mark); });
+      ASSIGN_OR_RETURN(void*, raw_codes,
+                       arena.AllocPadded(static_cast<size_t>(count) * cb));
+      uint64_t* null_bm = nullptr;
+      uint32_t null_count = 0U;
+      const bool src_nulls = src.HasNulls();
+      const auto* in_codes = static_cast<const uint8_t*>(src.data);
+      auto* out_codes = static_cast<uint8_t*>(raw_codes);
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t pr = phys_sel != nullptr ? phys_sel[i] : i;
+        if (pr == kNullRowIndex || (src_nulls && src.IsNullPhysical(pr))) {
+          if (null_bm == nullptr) {
+            ASSIGN_OR_RETURN(uint64_t*, bm,
+                             arena.AllocNullBitmap(count, /*zero_init=*/true));
+            null_bm = bm;
+          }
+          tile_detail::SetNullBit(null_bm, i);
+          std::memset(out_codes + (static_cast<size_t>(i) * cb), 0, cb);
+          ++null_count;
+        } else {
+          std::memcpy(out_codes + (static_cast<size_t>(i) * cb),
+                      in_codes + (static_cast<size_t>(pr) * cb), cb);
+        }
+      }
+      TileColumnView out = src;
+      out.data = raw_codes;
+      out.null_bm = null_count > 0U ? null_bm : nullptr;
+      out.phys_rows = count;
+      out.null_count = null_count;
+      out.repr.alignment = static_cast<uint32_t>(kTileAlignBytes);
+      out.repr.tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes);
+      rewind.Release();
+      return out;
+    }
+  }
+  if (src.encoding == TileEncoding::kRle && count >= 4U &&
+      count <= kDefaultVectorSize && src.meta.rle.run_count > 0U &&
+      src.meta.rle.run_ends != nullptr &&
+      (src.phys_type.kind == PhysTypeKind::kI64 ||
+       src.phys_type.kind == PhysTypeKind::kF64) &&
+      (src.null_count == src.phys_rows || src.data != nullptr)) {
+    const uint32_t max_runs = count / 4U;
+    std::array<uint64_t, kDefaultVectorSize / 4U> rvals{};
+    std::array<uint32_t, kDefaultVectorSize / 4U> rends{};
+    std::array<uint64_t, ((kDefaultVectorSize / 4U) + 63U) / 64U> rnull_words{};
+    const auto* src_vals = static_cast<const uint64_t*>(src.data);
+    const uint64_t* src_rnull = src.meta.rle.run_null_bm;
+    uint32_t out_runs = 0U;
+    uint32_t null_count = 0U;
+    uint32_t cur_ri = 0U;
+    uint32_t prev_pr = 0U;
+    bool have_prev_pr = false;
+    bool prev_null = false;
+    bool keep_rle = true;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t pr = phys_sel != nullptr ? phys_sel[i] : i;
+      bool is_null = false;
+      uint64_t vbits = 0ULL;
+      if (pr == kNullRowIndex) {
+        is_null = true;
+      } else {
+        if (have_prev_pr && pr >= prev_pr) {
+          while (cur_ri < src.meta.rle.run_count &&
+                 src.meta.rle.run_ends[cur_ri] <= pr) {
+            ++cur_ri;
+          }
+          if (cur_ri >= src.meta.rle.run_count) {
+            keep_rle = false;
+            break;
+          }
+        } else {
+          cur_ri = src.RleRunIndex(pr);
+        }
+        prev_pr = pr;
+        have_prev_pr = true;
+        is_null = src_rnull != nullptr &&
+                  ((src_rnull[cur_ri >> 6U] >> (cur_ri & 63U)) & 1ULL) != 0ULL;
+        if (!is_null) {
+          vbits = src_vals[cur_ri];
+        }
+      }
+      if (is_null) {
+        ++null_count;
+      }
+      if (out_runs > 0U && prev_null == is_null &&
+          (is_null || rvals[out_runs - 1U] == vbits)) {
+        rends[out_runs - 1U] = i + 1U;
+      } else if (out_runs < max_runs) {
+        rvals[out_runs] = vbits;
+        rends[out_runs] = i + 1U;
+        if (is_null) {
+          rnull_words[out_runs >> 6U] |= uint64_t{1} << (out_runs & 63U);
+        }
+        prev_null = is_null;
+        ++out_runs;
+      } else {
+        keep_rle = false;
+        break;
+      }
+    }
+    if (keep_rle && out_runs > 0U) {
+      const TileArena::Watermark mark = arena.Mark();
+      ScopeExit rewind([&]() noexcept { arena.Rewind(mark); });
+      ASSIGN_OR_RETURN(uint64_t*, dst_vals,
+                       arena.AllocTypedPadded<uint64_t>(out_runs, false));
+      ASSIGN_OR_RETURN(uint32_t*, dst_ends,
+                       arena.AllocTypedPadded<uint32_t>(out_runs, false));
+      std::memcpy(dst_vals, rvals.data(), size_t{out_runs} * sizeof(uint64_t));
+      std::memcpy(dst_ends, rends.data(), size_t{out_runs} * sizeof(uint32_t));
+      uint64_t* dst_null_bm = nullptr;
+      uint64_t* dst_rnull_bm = nullptr;
+      if (null_count > 0U) {
+        ASSIGN_OR_RETURN(uint64_t*, nbm,
+                         arena.AllocNullBitmap(count, /*zero_init=*/true));
+        ASSIGN_OR_RETURN(uint64_t*, rnbm,
+                         arena.AllocNullBitmap(out_runs, /*zero_init=*/true));
+        uint32_t rstart = 0U;
+        for (uint32_t ri = 0; ri < out_runs; ++ri) {
+          const uint32_t rend = rends[ri];
+          if (((rnull_words[ri >> 6U] >> (ri & 63U)) & 1ULL) != 0ULL) {
+            tile_detail::SetNullBit(rnbm, ri);
+            tile_detail::SetNullBitRange(nbm, rstart, rend);
+          }
+          rstart = rend;
+        }
+        dst_null_bm = nbm;
+        dst_rnull_bm = rnbm;
+      }
+      TileColumnView out = src;
+      out.data = dst_vals;
+      out.null_bm = dst_null_bm;
+      out.phys_rows = count;
+      out.null_count = null_count;
+      out.repr.alignment = static_cast<uint32_t>(kTileAlignBytes);
+      out.repr.tail_padding_bytes = static_cast<uint32_t>(kTileTailPadBytes);
+      out.meta.rle = TileRleMeta{
+          .run_ends = dst_ends,
+          .run_null_bm = dst_rnull_bm,
+          .run_count = out_runs,
+          .run_id = NextTileDictId(),
+      };
+      rewind.Release();
+      return out;
+    }
+  }
+  if (src.encoding == TileEncoding::kForBp && src.meta.for_bp.stride != 0ULL) {
+    bool contiguous = (phys_sel == nullptr);
+    uint32_t start = 0U;
+    if (phys_sel != nullptr && phys_sel[0] != kNullRowIndex) {
+      start = phys_sel[0];
+      contiguous = (start <= src.phys_rows && count <= src.phys_rows - start);
+      for (uint32_t i = 1; contiguous && i < count; ++i) {
+        if (phys_sel[i] != start + i) {
+          contiguous = false;
+        }
+      }
+    }
+    if (contiguous &&
+        (!src.meta.for_bp.fastlanes ||
+         static_cast<uint64_t>(src.meta.for_bp.first_row) + start + count <=
+             fastlanes::kTileSize)) {
+      uint64_t* sliced_bm = nullptr;
+      uint32_t nc = 0U;
+      if (src.HasNulls()) {
+        for (uint32_t i = 0; i < count; ++i) {
+          if (src.IsNullPhysical(start + i)) {
+            if (sliced_bm == nullptr) {
+              ASSIGN_OR_RETURN(
+                  uint64_t*, bm,
+                  arena.AllocNullBitmap(count, /*zero_init=*/true));
+              sliced_bm = bm;
+            }
+            tile_detail::SetNullBit(sliced_bm, i);
+            ++nc;
+          }
+        }
+      }
+      TileColumnView out = src;
+      out.phys_rows = count;
+      out.null_bm = sliced_bm;
+      out.null_count = nc;
+      out.meta.for_bp.first_row += start;
+      return out;
+    }
+  }
+  if (phys_sel != nullptr && !src.is_heterogeneous && !src.is_json &&
+      !src.has_mixed_collation && !src.is_bool &&
       src.collation == Collation::kNone &&
       (src.phys_type.kind == PhysTypeKind::kI64 ||
        src.phys_type.kind == PhysTypeKind::kF64) &&
       JitInt64Kernels::Available()) {
-    if (const auto codec = JitEncodedCodecStage::Acquire()) {
-      if (src.encoding == TileEncoding::kFlat && src.data != nullptr) {
+    if (src.encoding == TileEncoding::kFlat && src.data != nullptr) {
+      if (const auto codec = AcquireEncodedRowRefGatherCodec(ctx)) {
         ASSIGN_OR_RETURN(
             TileColumnWriter, writer,
             TileColumnWriter::BeginFlat(
@@ -10469,12 +10813,16 @@ StatusOr<TileColumnView> GatherPassthroughColumn(const TileColumnView& src,
         out.precision = src.precision;
         return out;
       }
-      if (src.encoding == TileEncoding::kForBp && src.meta.for_bp.fastlanes &&
-          src.meta.for_bp.bit_width >= 1U && src.meta.for_bp.bit_width <= 64U &&
-          src.phys_rows <= 1024U && src.data != nullptr &&
-          src.phys_type.kind == PhysTypeKind::kI64) {
+    } else if (src.encoding == TileEncoding::kForBp &&
+               src.meta.for_bp.fastlanes && src.meta.for_bp.bit_width >= 1U &&
+               src.meta.for_bp.bit_width <= 64U && src.phys_rows <= 1024U &&
+               src.data != nullptr &&
+               src.phys_type.kind == PhysTypeKind::kI64) {
+      const auto unpack_codec = AcquireEncodedForBpUnpackCodec(ctx);
+      const auto gather_codec = AcquireEncodedRowRefGatherCodec(ctx);
+      if (unpack_codec && gather_codec) {
         std::array<int64_t, 1024> unpacked{};
-        codec->UnpackFastLanesForI64(
+        unpack_codec->UnpackFastLanesForI64(
             static_cast<const uint8_t*>(src.data), src.meta.for_bp.bit_width,
             src.meta.for_bp.first_row,
             static_cast<uint64_t>(src.meta.for_bp.base), src.meta.for_bp.stride,
@@ -10485,7 +10833,7 @@ StatusOr<TileColumnView> GatherPassthroughColumn(const TileColumnView& src,
                 arena, src.logical_type, src.phys_type, count,
                 /*may_have_nulls=*/true,
                 TileColumnWriter::Options{.zero_null_bitmap = true}));
-        codec->GatherRowRefFixed8(
+        gather_codec->GatherRowRefFixed8(
             4, phys_sel, nullptr, nullptr,
             reinterpret_cast<const uint64_t*>(unpacked.data()), src.null_bm,
             src.phys_rows, count, writer.DataAs<uint64_t>(),
@@ -10504,6 +10852,82 @@ StatusOr<TileColumnView> GatherPassthroughColumn(const TileColumnView& src,
   }
   return TileView::GatherColumnPreservingDict(src, phys_sel, count, arena,
                                               /*copy_strings=*/false);
+}
+
+// C12: dense gather over `rows` (logical by default, or physical when
+// `rows_are_physical` is true; empty `slots` = all columns) preserving
+// `kConst`/`kDict`/`kRle`/contiguous `kForBp` via `input.Pins()`.
+Status GatherPreservingEncodingInto(const TileView& input,
+                                    std::span<const uint32_t> rows,
+                                    TileArena& arena, TileView* output,
+                                    std::span<const size_t> slots = {},
+                                    PipelineContext* ctx = nullptr,
+                                    bool rows_are_physical = false) {
+  output->Reset();
+  const auto count = static_cast<uint32_t>(rows.size());
+  if (count == 0U) {
+    return Status::kSuccess;
+  }
+  const size_t out_n = slots.empty() ? input.ColumnCount() : slots.size();
+  const TileArena::Watermark mark = arena.Mark();
+  ScopeExit rewind([&]() noexcept {
+    output->Reset();
+    arena.Rewind(mark);
+  });
+  std::array<uint32_t, kDefaultVectorSize> stack_phys{};
+  std::vector<uint32_t> heap_phys;
+  const uint32_t* phys_sel = nullptr;
+  if (rows_are_physical) {
+    phys_sel = rows.data();
+  } else {
+    uint32_t* dst_phys = nullptr;
+    if (count <= kDefaultVectorSize) {
+      dst_phys = stack_phys.data();
+    } else {
+      RETURN_IF_FAIL(RunAllocSafe([&] { heap_phys.resize(count); },
+                                  "gather phys sel alloc failed"));
+      dst_phys = heap_phys.data();
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t lr = rows[i];
+      dst_phys[i] = lr == kNullRowIndex ? kNullRowIndex : input.MapRow(lr);
+    }
+    phys_sel = dst_phys;
+  }
+  std::vector<TileColumnView> out_cols;
+  RETURN_IF_FAIL(RunAllocSafe([&] { out_cols.reserve(out_n); },
+                              "gather cols alloc failed"));
+  for (size_t i = 0; i < out_n; ++i) {
+    const size_t sc = slots.empty() ? i : slots[i];
+    ASSIGN_OR_RETURN(
+        TileColumnView, col,
+        GatherPassthroughColumn(input.Col(sc), phys_sel, count, arena, ctx));
+    out_cols.push_back(col);
+  }
+  RowPosition* out_pos = nullptr;
+  if (input.HasPositions()) {
+    ASSIGN_OR_RETURN(RowPosition*, p,
+                     arena.AllocTypedPadded<RowPosition>(count, false));
+    const RowPosition* src_pos = input.Positions();
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t pr = phys_sel[i];
+      p[i] = pr == kNullRowIndex ? RowPosition{} : src_pos[pr];
+    }
+    out_pos = p;
+  }
+  RETURN_IF_FAIL(RunAllocSafe(
+      [&] {
+        output->SetColumns(count, std::move(out_cols));
+        if (out_pos != nullptr) {
+          output->SetPositions(out_pos);
+        }
+        for (const BufferPin& pin : input.Pins()) {
+          output->AddPin(pin);
+        }
+      },
+      "gather output tile alloc failed"));
+  rewind.Release();
+  return Status::kSuccess;
 }
 
 struct ScalarCell {
@@ -14023,9 +14447,8 @@ Status FilterOp::ProcessTilePassThrough(PipelineContext* ctx,
   ASSIGN_OR_RETURN(std::span<const uint32_t>, rows,
                    SelectBatch(ctx, input, passed_through));
   if (!*passed_through && !rows.empty()) {
-    RETURN_IF_FAIL(TileView::GatherInto(input, rows, arena, output, {},
-                                        /*copy_strings=*/false,
-                                        /*preserve_dict=*/true));
+    RETURN_IF_FAIL(
+        GatherPreservingEncodingInto(input, rows, arena, output, {}, ctx));
     RETURN_IF_FAIL(PreserveMonotoneZoneMaps(input, {}, arena, output));
   }
   RecordBatch(input.Size(), *passed_through ? input.Size() : output->Size());
@@ -14372,8 +14795,15 @@ Status ProjectOp::ProcessTile(PipelineContext* ctx, const TileView& input,
       *output = std::move(projected);
       return Status::kSuccess;
     }
-    RETURN_IF_FAIL(projected.CompactInto(arena, output, /*copy_strings=*/false,
-                                         /*preserve_dict=*/true));
+    if (compiled_->direct_cols.empty()) {
+      RETURN_IF_FAIL(projected.CompactInto(arena, output,
+                                           /*copy_strings=*/false,
+                                           /*preserve_dict=*/true));
+    } else {
+      RETURN_IF_FAIL(GatherPreservingEncodingInto(
+          input, input.Selection(), arena, output, compiled_->direct_cols, ctx,
+          /*rows_are_physical=*/true));
+    }
     return PreserveMonotoneZoneMaps(input, compiled_->direct_cols, arena,
                                     output);
   }

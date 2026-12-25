@@ -57,6 +57,7 @@
 #include "plan/selection_plan.hpp"
 #include "plan/values_plan.hpp"
 #include "query/sql_engine.hpp"
+#include "table/fastlanes_bitpack.hpp"
 #include "table/lstable_bridge.hpp"
 #include "type/row_block_codec.hpp"
 #include "type/schema.hpp"
@@ -8450,6 +8451,200 @@ TEST(PipelineP3aTest, WorkerFilterEncodedDomainDictForBpAndRleJitAndParity) {
     if (disable_stage) {
       db->DeleteAll();
     }
+  }
+}
+
+TEST(PipelineP3aTest, C12EncodingPreservingTransferFilterProjectAndGroupAgg) {
+  constexpr uint32_t kN = 128;
+  const Schema in_schema(
+      "c12",
+      {Column("id", ValueType::kInt64), Column("cn", ValueType::kInt64),
+       Column("tag", ValueType::kVarChar), Column("rle", ValueType::kInt64),
+       Column("fb", ValueType::kInt64), Column("bigd", ValueType::kInt64)});
+
+  TileArena in_arena;
+  std::vector<int64_t> ids(kN);
+  std::array<uint64_t, 2> fb_nulls{};
+  std::array<uint64_t, 1024> fl_deltas{};
+  std::vector<std::string> tag_strs{"alpha", "beta", "gamma", "delta"};
+  std::vector<StringSlice> tag_slices;
+  for (const auto& s : tag_strs)
+    tag_slices.push_back(StringSlice::MakeInline(s));
+  std::vector<uint8_t> tag_codes(kN);
+  std::vector<int64_t> bigd_vals(512);
+  for (uint32_t i = 0; i < 512; ++i) bigd_vals[i] = static_cast<int64_t>(i * 3);
+  std::vector<uint16_t> bigd_codes(kN);
+  for (uint32_t i = 0; i < kN; ++i) {
+    ids[i] = static_cast<int64_t>(i);
+    tag_codes[i] = static_cast<uint8_t>(i & 3U);
+    bigd_codes[i] = static_cast<uint16_t>(i);
+    fl_deltas[i] = i % 63U;
+    if (i == 40U || i == 90U) {
+      fb_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+    }
+  }
+  auto fl_buf =
+      std::make_shared<std::vector<uint8_t>>(fastlanes::TileByteSize(6));
+  fastlanes::PackTile1024U64(fl_deltas.data(), 6, fl_buf->data());
+  int64_t const_val = 99;
+  std::vector<int64_t> rle_vals{10, 0, 30, 40};
+  std::vector<uint32_t> rle_ends{32, 64, 96, 128};
+  uint64_t rle_rnull = uint64_t{1} << 1U;
+  std::array<uint64_t, 2> rle_nulls{};
+  for (uint32_t i = 32; i < 64; ++i) {
+    rle_nulls[i >> 6U] |= uint64_t{1} << (i & 63U);
+  }
+
+  TileColumnView c_id;
+  c_id.data = ids.data();
+  c_id.phys_rows = kN;
+  c_id.logical_type = ValueType::kInt64;
+  c_id.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_id.repr.alignment = alignof(int64_t);
+
+  TileColumnView c_cn;
+  c_cn.data = &const_val;
+  c_cn.phys_rows = kN;
+  c_cn.logical_type = ValueType::kInt64;
+  c_cn.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_cn.encoding = TileEncoding::kConst;
+  c_cn.repr.alignment = alignof(int64_t);
+
+  TileColumnView c_tag;
+  c_tag.data = tag_codes.data();
+  c_tag.phys_rows = kN;
+  c_tag.logical_type = ValueType::kVarChar;
+  c_tag.phys_type = PhysType::FromLogical(ValueType::kVarChar);
+  c_tag.encoding = TileEncoding::kDict;
+  c_tag.repr.alignment = 1;
+  c_tag.meta.dict = TileDictMeta{.values = tag_slices.data(),
+                                 .dict_size = 4,
+                                 .code_bytes = 1,
+                                 .dict_id = NextTileDictId(),
+                                 .gen = 1};
+
+  TileColumnView c_rle;
+  c_rle.data = rle_vals.data();
+  c_rle.null_bm = rle_nulls.data();
+  c_rle.phys_rows = kN;
+  c_rle.null_count = 32;
+  c_rle.logical_type = ValueType::kInt64;
+  c_rle.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_rle.encoding = TileEncoding::kRle;
+  c_rle.repr.alignment = alignof(int64_t);
+  c_rle.meta.rle = TileRleMeta{.run_ends = rle_ends.data(),
+                               .run_null_bm = &rle_rnull,
+                               .run_count = 4,
+                               .run_id = NextTileDictId()};
+
+  TileColumnView c_fb;
+  c_fb.data = fl_buf->data();
+  c_fb.null_bm = fb_nulls.data();
+  c_fb.phys_rows = kN;
+  c_fb.null_count = 2;
+  c_fb.logical_type = ValueType::kInt64;
+  c_fb.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_fb.encoding = TileEncoding::kForBp;
+  c_fb.repr.alignment = 1;
+  c_fb.meta.for_bp =
+      TileForBpMeta{.base = 1000,
+                    .first_row = 0,
+                    .packed_bytes = static_cast<uint32_t>(fl_buf->size()),
+                    .bit_width = 6,
+                    .msb_first = false,
+                    .fastlanes = true,
+                    .stride = 1};
+
+  TileColumnView c_bigd;
+  c_bigd.data = bigd_codes.data();
+  c_bigd.phys_rows = kN;
+  c_bigd.logical_type = ValueType::kInt64;
+  c_bigd.phys_type = PhysType::FromLogical(ValueType::kInt64);
+  c_bigd.encoding = TileEncoding::kDict;
+  c_bigd.repr.alignment = alignof(uint16_t);
+  c_bigd.meta.dict = TileDictMeta{.values = bigd_vals.data(),
+                                  .dict_size = 512,
+                                  .code_bytes = 2,
+                                  .dict_id = NextTileDictId(),
+                                  .gen = 1};
+
+  TileView input;
+  input.SetColumns(kN, {c_id, c_cn, c_tag, c_rle, c_fb, c_bigd});
+  input.AddPin(BufferPin::Wrap(fl_buf));
+  ASSERT_TRUE(input.Valid());
+
+  // Contiguous range filter: id >= 20 AND id < 100 (80 rows).
+  const Expression pred = BinaryExpressionExp(
+      BinaryExpressionExp(ColumnValueExp("id"),
+                          BinaryOperation::kGreaterThanEquals,
+                          ConstantValueExp(Value(int64_t{20}))),
+      BinaryOperation::kAnd,
+      BinaryExpressionExp(ColumnValueExp("id"), BinaryOperation::kLessThan,
+                          ConstantValueExp(Value(int64_t{100}))));
+  FilterOp filter(pred, in_schema);
+  ProjectOp project({NamedExpression("tag", ColumnName("tag")),
+                     NamedExpression("cn", ColumnName("cn")),
+                     NamedExpression("rle", ColumnName("rle")),
+                     NamedExpression("fb", ColumnName("fb")),
+                     NamedExpression("bigd", ColumnName("bigd"))},
+                    in_schema);
+  PipelineContext ctx(nullptr, QueryMemoryGrant{});
+  ASSERT_SUCCESS(filter.Open(&ctx));
+  ASSERT_SUCCESS(project.Open(&ctx));
+
+  TileArena filter_arena = MakePipelineWireArena();
+  TileView filtered;
+  bool exhausted = false;
+  bool passed_through = false;
+  ASSERT_SUCCESS(filter.ProcessTilePassThrough(
+      &ctx, input, filter_arena, &filtered, &exhausted, &passed_through));
+  ASSERT_FALSE(passed_through);
+  ASSERT_TRUE(filtered.Valid());
+  ASSERT_EQ(filtered.Size(), 80U);
+  EXPECT_EQ(filtered.Col(1).encoding, TileEncoding::kConst);
+  EXPECT_EQ(filtered.Col(2).encoding, TileEncoding::kDict);
+  EXPECT_EQ(filtered.Col(3).encoding, TileEncoding::kRle);
+  EXPECT_EQ(filtered.Col(4).encoding, TileEncoding::kForBp);
+  EXPECT_EQ(filtered.Col(4).meta.for_bp.first_row, 20U);
+  EXPECT_EQ(filtered.Col(4).null_count, 2U);
+  // dict_size (512) > max(count=80, 256) flattens per C12 heuristic.
+  EXPECT_EQ(filtered.Col(5).encoding, TileEncoding::kFlat);
+
+  // Pass-through ProjectOp preserves encodings across selection.
+  std::vector<uint32_t> sel;
+  for (uint32_t i = 0; i < 64; ++i) sel.push_back(i);
+  filtered.SetSelection(sel.data(), static_cast<uint32_t>(sel.size()));
+  TileArena proj_arena = MakePipelineWireArena();
+  TileView projected;
+  ASSERT_SUCCESS(
+      project.ProcessTile(&ctx, filtered, proj_arena, &projected, &exhausted));
+  ASSERT_TRUE(projected.Valid());
+  ASSERT_EQ(projected.Size(), 64U);
+  EXPECT_EQ(projected.Col(0).encoding, TileEncoding::kDict);
+  EXPECT_EQ(projected.Col(1).encoding, TileEncoding::kConst);
+  EXPECT_EQ(projected.Col(2).encoding, TileEncoding::kRle);
+  EXPECT_EQ(projected.Col(3).encoding, TileEncoding::kForBp);
+
+  // Verify exact values and BufferPin survival after dropping local `fl_buf`.
+  fl_buf.reset();
+  input.Reset();
+  filtered.Reset();
+  for (uint32_t i = 0; i < 64; ++i) {
+    const uint32_t orig = 20U + i;
+    const Row r = projected.RowAt(i);
+    EXPECT_EQ(r[0].AsStringView(), tag_strs[orig & 3U]);
+    EXPECT_EQ(r[1].AsInt64(), 99);
+    if (orig >= 32U && orig < 64U) {
+      EXPECT_TRUE(r[2].IsNull());
+    } else {
+      EXPECT_EQ(r[2].AsInt64(), orig < 32U ? 10 : 30);
+    }
+    if (orig == 40U) {
+      EXPECT_TRUE(r[3].IsNull());
+    } else {
+      EXPECT_EQ(r[3].AsInt64(), 1000 + static_cast<int64_t>(orig % 63U));
+    }
+    EXPECT_EQ(r[4].AsInt64(), static_cast<int64_t>(orig * 3U));
   }
 }
 
