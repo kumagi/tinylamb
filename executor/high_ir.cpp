@@ -1128,6 +1128,73 @@ AdaptedPlanResult AdaptDownstreamPlanForL1b(
   }
 }
 
+// 2-row sentinel source for L1b Wave 1 that lets PipelineRunner execute all
+// Wave-1 stages while keeping its PipelineContext (SpillStore + Grant) alive,
+// and delegates DumpExplain/Explain to the actual materialized Wave-1 stage
+// so Wave-1 scans, peek filters, and SelectionStats stay visible in Dump()
+// and EXPLAIN ANALYZE.
+class L1bWaveBarrierSource final : public PipelineSource {
+ public:
+  explicit L1bWaveBarrierSource(size_t wave1_stage_id)
+      : sentinel_(std::make_shared<StreamingExecutorSource>(
+            std::make_shared<ValuesExecutor>(std::vector<Row>{
+                Row({Value(int64_t{1})}), Row({Value(int64_t{2})})}),
+            "L1bWaveBoundaryBarrier")),
+        explain_ref_("L1bWave1") {
+    explain_ref_.SetUpstreamStageId(wave1_stage_id);
+  }
+
+  Status Open(PipelineContext* ctx) override { return sentinel_->Open(ctx); }
+  StatusOr<bool> NextTile(PipelineContext* ctx, TileArena& arena, TileView* out,
+                          size_t max_rows) override {
+    return sentinel_->NextTile(ctx, arena, out, max_rows);
+  }
+  [[nodiscard]] std::string Describe() const override {
+    return "L1bWaveBoundaryBarrier";
+  }
+  void DumpExplain(std::ostream& out, int indent) const override {
+    explain_ref_.DumpExplain(out, indent);
+  }
+  void Explain(std::ostream& out, int indent) const override {
+    explain_ref_.Explain(out, indent);
+  }
+
+ private:
+  std::shared_ptr<StreamingExecutorSource> sentinel_;
+  DeferredPipelineSource explain_ref_;
+};
+
+std::string FormatUpstreamWave1Dump(std::string raw) {
+  // Rewrite Wave 1's trailing `Pipeline: ` summary tag to `L1bWave1Pipeline: `
+  // so callers searching for `Pipeline:` still land on Wave 2's root summary
+  // while preserving every Wave-1 scan, peek filter, and SelectionStats token.
+  if (raw.starts_with("Pipeline: ")) {
+    raw.replace(0, 10, "L1bWave1Pipeline: ");
+  }
+  size_t pos = 0;
+  while ((pos = raw.find("\nPipeline: ", pos)) != std::string::npos) {
+    raw.replace(pos, 11, "\nL1bWave1Pipeline: ");
+    pos += 19;
+  }
+  return raw;
+}
+
+void WriteIndentedWaveLines(std::ostream& out, int indent,
+                            std::string_view text) {
+  const std::string prefix(static_cast<size_t>(std::max(indent, 0)), ' ');
+  size_t pos = 0;
+  while (pos < text.size()) {
+    const size_t nl = text.find('\n', pos);
+    const size_t len =
+        (nl == std::string::npos) ? (text.size() - pos) : (nl - pos);
+    out << prefix << text.substr(pos, len) << '\n';
+    if (nl == std::string::npos) {
+      break;
+    }
+    pos = nl + 1;
+  }
+}
+
 }  // namespace
 
 AdaptiveWaveBoundaryExecutor::AdaptiveWaveBoundaryExecutor(
@@ -1161,7 +1228,11 @@ Status AdaptiveWaveBoundaryExecutor::ExecuteWave1AndPrepareWave2() {
   RETURN_IF_FAIL(ctx_.txn_.CheckStatementTimeout());
   PipelineLoweringOptions w1_opts;
   w1_opts.requested_dop = options_.requested_dop;
-  w1_opts.capture_explain = options_.capture_explain;
+  // Always capture Wave-1 stage dumps before PipelineRunner releases Wave-1
+  // stage operators so Dump() (even when Prepare() did not set capture_explain)
+  // and EXPLAIN ANALYZE both retain Wave-1 scans, peek filters, and
+  // SelectionStats.
+  w1_opts.capture_explain = true;
   w1_opts.collect_runtime_facts =
       options_.collect_runtime_facts || options_.capture_explain;
   w1_opts.unpruned_facts = options_.unpruned_facts;
@@ -1179,6 +1250,7 @@ Status AdaptiveWaveBoundaryExecutor::ExecuteWave1AndPrepareWave2() {
       std::make_shared<OocSharedCteState>(cut_plan_->GetSchema());
   published_state_->PinForCalls();
 
+  const size_t mat_stage_id = w1_graph.stages.size() - 1;
   PipelineStage& mat_stage = w1_graph.stages.back();
   mat_stage.name = "L1bWaveBoundaryMaterialize";
   mat_stage.sink = std::make_shared<OocSharedCteSink>(
@@ -1186,10 +1258,7 @@ Status AdaptiveWaveBoundaryExecutor::ExecuteWave1AndPrepareWave2() {
   // Keep a 2-row sentinel root stage and pull only 1 row so PipelineRunner
   // completes all Wave-1 stages and publishes `published_state_` while keeping
   // its PipelineContext (SpillStore + QueryMemoryGrant) alive for Wave 2.
-  auto sentinel_exec = std::make_shared<ValuesExecutor>(
-      std::vector<Row>{Row({Value(int64_t{1})}), Row({Value(int64_t{2})})});
-  auto sentinel_src = std::make_shared<StreamingExecutorSource>(
-      std::move(sentinel_exec), "L1bWaveBoundaryBarrier");
+  auto sentinel_src = std::make_shared<L1bWaveBarrierSource>(mat_stage_id);
   w1_graph.stages.push_back(PipelineStage{
       .id = w1_graph.stages.size(),
       .name = "L1bWaveBoundaryBarrier",
@@ -1218,6 +1287,11 @@ Status AdaptiveWaveBoundaryExecutor::ExecuteWave1AndPrepareWave2() {
                        "L1b wave boundary did not publish state");
   }
   actual_wave_rows_ = published_state_->total_rows;
+  {
+    std::ostringstream w1_dump;
+    upstream_runner_->Dump(w1_dump, 0);
+    upstream_dump_ = FormatUpstreamWave1Dump(std::move(w1_dump).str());
+  }
   if (options_.collect_runtime_facts || options_.capture_explain) {
     upstream_facts_ = upstream_runner_->CollectRuntimeFacts();
   }
@@ -1327,14 +1401,18 @@ void AdaptiveWaveBoundaryExecutor::AppendL1bTelemetry(std::ostream& output,
   if (!initialized_) {
     return;
   }
+  const std::string pad(static_cast<size_t>(std::max(indent, 0)), ' ');
   output << "\n"
-         << std::string(static_cast<size_t>(std::max(indent, 0)), ' ')
-         << "L1bWaveReopt(candidates=" << local_stats_.candidates
+         << pad << "L1bWaveReopt(candidates=" << local_stats_.candidates
          << ", triggered=" << (local_stats_.triggered > 0 ? "true" : "false")
          << ", est=" << planned_wave_rows_ << ", actual=" << actual_wave_rows_
          << ", flipped_joins=" << local_stats_.flipped_joins
          << ", adapted_aggs=" << local_stats_.adapted_aggs
          << ", reassociated_joins=" << local_stats_.reassociated_joins << ")";
+  if (!upstream_dump_.empty()) {
+    output << "\n" << pad << "L1bWave1:\n";
+    WriteIndentedWaveLines(output, std::max(indent, 0) + 2, upstream_dump_);
+  }
 }
 
 void AdaptiveWaveBoundaryExecutor::Dump(std::ostream& output,

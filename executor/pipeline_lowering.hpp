@@ -194,6 +194,7 @@ class AdaptiveWaveBoundaryExecutor final : public ExecutorBase {
   std::shared_ptr<OocSharedCteState> published_state_;
   std::shared_ptr<PipelineExecutor> downstream_exec_;
   std::vector<RuntimeFacts> upstream_facts_;
+  std::string upstream_dump_;
   std::unordered_map<uint64_t, uint64_t> rid_remap_;
   L1bWaveReoptStats local_stats_{};
   uint64_t actual_wave_rows_{0};
