@@ -1533,5 +1533,74 @@ entry:
     self.assertTrue(any("jit_compile_ms=0" in e for e in f_fake))
 
 
+  def test_w6_enc_codec_single_fn_ceilings_and_filter_reduce_fusion(self):
+    # 1. Lazy encoded codec kernels classify separately from per-expression
+    #    encoded stages, with their own single-fn and compile ceilings.
+    self.assertEqual(
+        jg._classify_module_kind("tinylamb_enc_dict_probe"), "enc_codec")
+    self.assertEqual(
+        jg._classify_module_kind("tinylamb_enc_forbp_unpack_fl"), "enc_codec")
+    self.assertEqual(
+        jg._classify_module_kind("tinylamb_encoded_stage"), "encoded")
+    self.assertIn("enc_codec", jg.SINGLE_FN_MODULE_KINDS)
+    self.assertLessEqual(jg.DEFAULT_MAX_COMPILE_MS_BY_KIND["encoded"], 80.0)
+    self.assertLessEqual(jg.DEFAULT_MAX_COMPILE_MS_BY_KIND["enc_codec"], 45.0)
+    me_ok = {"total": 0, "unjustified": 0}
+    c_multi = _make_corpus("sql")
+    c_multi["max_fns_per_module_by_kind"] = {"enc_codec": 3, "encoded": 7}
+    f_multi, _ = jg.evaluate_gate("G5", {"sql": c_multi}, me_ok)
+    c_slow = _make_corpus("sql")
+    c_slow["jit_stats"]["compile_ms_by_kind"] = {
+        "encoded": {"count": 1,
+                    "stages_ms": {"total": {"max": 147.0}}},
+        "enc_codec": {"count": 1,
+                      "stages_ms": {"total": {"max": 30.0}}},
+    }
+    f_slow, _ = jg.evaluate_gate("G5", {"sql": c_slow}, me_ok)
+
+    # 2. P1-2(a) Filter -> Reduce fusion is parsed from EXPLAIN ANALYZE and
+    #    enforced by --require-filter-reduce-fusion.
+    fused_log = (
+        '["Pipeline: Stage 0 (SharedCteMaterialize): FullScan: fact -> '
+        'Projection -> Fanout(2) | Stage 1 (StreamAggregate): SharedCteScan '
+        '-> Rename -> Projection -> Selection -> Projection -> StreamAggregate '
+        'dop=9 fused_reduce_stages=2 interpreted_stages=4 '
+        'fused_filter_reduce_batches=82 fanout_groups=1 fanout_branches=2"]\n'
+    )
+    unfused_log = fused_log.replace(" fused_filter_reduce_batches=82", "")
+    with tempfile.TemporaryDirectory() as td:
+      root = Path(td)
+      p_fused = root / "fused.txt"
+      p_unfused = root / "unfused.txt"
+      p_fused.write_text(fused_log, encoding="utf-8")
+      p_unfused.write_text(unfused_log, encoding="utf-8")
+      info_fused = jg.parse_explain_materialization_boundaries([p_fused])
+      info_unfused = jg.parse_explain_materialization_boundaries([p_unfused])
+    c_fused = _make_corpus("sql")
+    c_fused["explain_materialization"] = info_fused
+    c_unfused = _make_corpus("sql")
+    c_unfused["explain_materialization"] = info_unfused
+    f_fused, _ = jg.evaluate_gate(
+        "G5", {"sql": c_fused}, me_ok, require_filter_reduce_fusion=True)
+    f_unfused, _ = jg.evaluate_gate(
+        "G5", {"sql": c_unfused}, me_ok, require_filter_reduce_fusion=True)
+    f_no_log, _ = jg.evaluate_gate(
+        "G5", {"sql": _make_corpus("sql")}, me_ok,
+        require_filter_reduce_fusion=True)
+
+    self.assertTrue(any("enc_codec max_fns/mod=3 > 2" in e for e in f_multi))
+    self.assertFalse(any("encoded max_fns" in e for e in f_multi))
+    self.assertTrue(
+        any("encoded compile max=147.00ms > 80.00ms" in e for e in f_slow))
+    self.assertFalse(any("enc_codec compile max" in e for e in f_slow))
+    self.assertEqual(info_fused["fused_filter_reduce_batches"], 82)
+    self.assertEqual(info_unfused["fused_filter_reduce_batches"], 0)
+    self.assertFalse(any("filter-reduce-fusion" in e for e in f_fused))
+    self.assertTrue(
+        any("fused_filter_reduce_batches=0" in e for e in f_unfused))
+    self.assertTrue(any("requires --explain-log" in e and
+                        "filter-reduce-fusion" in e for e in f_no_log))
+
+
 if __name__ == "__main__":
   unittest.main()

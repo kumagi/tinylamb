@@ -211,6 +211,10 @@ _EXPLAIN_RUNTIME_PIPELINE_LINE_RE = re.compile(
 _EXPLAIN_STAGE_HDR_RE = re.compile(r"\bStage\s+\d+\s*\(([^)]+)\)")
 _EXPLAIN_EXPLICIT_MAT_RE = re.compile(r"\b(?:Materialize|StageMaterialize)\b")
 _EXPLAIN_FUSED_REDUCE_RE = re.compile(r"\bfused_reduce_stages=(\d+)\b")
+# P1-2(a): FilterOp predicates evaluated inside the ungrouped reduce kernel.
+_EXPLAIN_FUSED_FILTER_REDUCE_RE = re.compile(
+    r"\bfused_filter_reduce_batches=(\d+)\b"
+)
 _EXPLAIN_SEL_COMPACT_RE = re.compile(r"\bselection_compactions=(\d+)\b")
 _EXPLAIN_HT_PROBE_LLVM_ROWS_RE = re.compile(r"\bht_probe_llvm_rows=(\d+)\b")
 _EXPLAIN_HT_PROBE_CPP_FB_ROWS_RE = re.compile(
@@ -245,11 +249,15 @@ _ALIGN_AND_MASK_RE = re.compile(
 _DEAD_LOOP_ALLOWED_OP_RE = re.compile(
     r"^(?:%[A-Za-z0-9_.$]+\s*=\s*(?:phi|add|sub|icmp)\b|br\b)"
 )
-SINGLE_FN_MODULE_KINDS = ("reduce", "group_agg", "window", "ht_probe")
+SINGLE_FN_MODULE_KINDS = ("reduce", "group_agg", "window", "ht_probe",
+                          "enc_codec")
 # Calibrated Wave 5 per-kind G5 compile-latency ceilings (ms) for non-Tier-D
 # modules (all strictly below Wave 4 regressions on split kinds: reduce 63.7->
 # 21.3ms, window 45.4->22.0ms, group_agg 56.4->33.5ms, ht_probe 18.0->16.5ms).
-# `encoded` stays at 180ms until Wave 6 P1-3 splits EmitEncodedCodecStages.
+# Wave 6 P1-1 split the 5-kernel Tier B `tinylamb_encoded_codec_stage`
+# module (190ms in jit_test) into lazy single-function Tier A `enc_codec`
+# kernels (<= 36.5ms); per-expression `tinylamb_encoded_stage` (`encoded`,
+# Tier B, S1-S5 conjunct helpers) peaks at ~61ms.
 DEFAULT_MAX_COMPILE_MS_BY_KIND: dict[str, float] = {
     "reduce": 30.0,
     "window": 30.0,
@@ -257,7 +265,8 @@ DEFAULT_MAX_COMPILE_MS_BY_KIND: dict[str, float] = {
     "group_agg": 40.0,
     "scalar_stage": 35.0,
     "sort": 55.0,
-    "encoded": 180.0,
+    "encoded": 80.0,
+    "enc_codec": 45.0,
 }
 DEFAULT_MAX_COMPILE_MS_JIT_TEST_OVERRIDES: dict[str, float] = {
     "scalar_stage": 65.0,
@@ -567,7 +576,9 @@ def _classify_module_kind(tag: str) -> str:
     return "ht_probe"
   if t.startswith("tinylamb_scalar_stage"):
     return "scalar_stage"
-  if t.startswith("tinylamb_encoded") or t.startswith("tinylamb_enc_"):
+  if t.startswith("tinylamb_enc_"):
+    return "enc_codec"
+  if t.startswith("tinylamb_encoded"):
     return "encoded"
   if t.startswith("tinylamb_sort"):
     return "sort"
@@ -742,6 +753,7 @@ def parse_explain_materialization_boundaries(
   lamb_select_jit_batches = 0
   lamb_project_jit_batches = 0
   lamb_group_jit_batches = 0
+  fused_filter_reduce_batches = 0
   jit_compiles = 0
   jit_compile_ms = 0.0
   jit_compile_ms_seen = False
@@ -780,6 +792,10 @@ def parse_explain_materialization_boundaries(
     )
     lamb_group_jit_batches += sum(
         int(m.group(1)) for m in _EXPLAIN_LAMB_GROUP_BATCHES_RE.finditer(text)
+    )
+    fused_filter_reduce_batches += sum(
+        int(m.group(1))
+        for m in _EXPLAIN_FUSED_FILTER_REDUCE_RE.finditer(text)
     )
     jit_compiles += sum(
         int(m.group(1)) for m in _EXPLAIN_JIT_COMPILES_RE.finditer(text)
@@ -831,6 +847,7 @@ def parse_explain_materialization_boundaries(
       "lamb_select_jit_batches": lamb_select_jit_batches,
       "lamb_project_jit_batches": lamb_project_jit_batches,
       "lamb_group_jit_batches": lamb_group_jit_batches,
+      "fused_filter_reduce_batches": fused_filter_reduce_batches,
       "jit_compiles": jit_compiles,
       "jit_compile_ms": round(jit_compile_ms, 4),
       "jit_compile_ms_seen": jit_compile_ms_seen,
@@ -976,8 +993,7 @@ def parse_ir_module(
       else 0
   )
   is_encoded_read_module = (
-      tag in ("tinylamb_encoded_stage", "tinylamb_encoded_codec_stage")
-      or encoded_read_fns > 0
+      tag == "tinylamb_encoded_stage" or encoded_read_fns > 0
   )
   is_window_stage_module = (
       module_kind == "window" or window_stage_fns > 0
@@ -2025,6 +2041,7 @@ def evaluate_gate(
     max_module_compile_ms: float | None = None,
     require_ht_window_alias_scope: bool = False,
     forbid_numeric_ptrtoint: bool = False,
+    require_filter_reduce_fusion: bool = False,
 ) -> tuple[list[str], list[str]]:
   """Evaluate plan §7.2 thresholds for `gate` (`G0`..`G5`).
 
@@ -2548,6 +2565,22 @@ def evaluate_gate(
         "encoded_read_modules=0 (--require-encoded-reads: no encoded-domain "
         "LambLoop modules emitted)"
     )
+  if require_filter_reduce_fusion:
+    fused_filter_batches = sum(
+        int((c.get("explain_materialization") or {}).get(
+            "fused_filter_reduce_batches", 0))
+        for c in corpora.values()
+    )
+    if explain_files == 0:
+      failures.append(
+          "explain_files=0 (--require-filter-reduce-fusion requires "
+          "--explain-log)"
+      )
+    elif fused_filter_batches == 0:
+      failures.append(
+          "fused_filter_reduce_batches=0 (--require-filter-reduce-fusion: no "
+          "FilterOp predicate ran inside the ungrouped reduce kernel)"
+      )
   if require_window_stage and win_mods == 0:
     failures.append(
         "window_stage_modules=0 (--require-window-stage: no compiled Window "
@@ -2663,6 +2696,10 @@ def format_summary(report: dict[str, Any]) -> str:
           f"cpp_fb:{int(em.get('ht_probe_cpp_fallback_rows', 0))}"
       )
       s4_parts: list[str] = []
+      if int(em.get("fused_filter_reduce_batches", 0)) > 0:
+        s4_parts.append(
+            f"filter_reduce:{int(em['fused_filter_reduce_batches'])}"
+        )
       if int(em.get("fanout_groups", 0)) > 0:
         s4_parts.append(
             f"fanout:{int(em['fanout_groups'])}/{int(em.get('fanout_branches', 0))}"
@@ -2877,6 +2914,12 @@ def main(argv: list[str] | None = None) -> int:
       help="Require >= 1 non-Tier-D compiled Sort/TopN stage module (K15).",
   )
   parser.add_argument(
+      "--require-filter-reduce-fusion",
+      action="store_true",
+      help="Require --explain-log with fused_filter_reduce_batches > 0 "
+      "(P1-2(a) Filter -> Reduce fusion fired on real SQL).",
+  )
+  parser.add_argument(
       "--require-zero-probe-fallback",
       action="store_true",
       help="Require --explain-log with ht_probe_llvm_rows > 0 and "
@@ -3025,6 +3068,7 @@ def main(argv: list[str] | None = None) -> int:
         max_module_compile_ms=args.max_module_compile_ms,
         require_ht_window_alias_scope=args.require_ht_window_alias_scope,
         forbid_numeric_ptrtoint=args.forbid_numeric_ptrtoint,
+        require_filter_reduce_fusion=args.require_filter_reduce_fusion,
     )
 
   report = {
