@@ -23462,5 +23462,339 @@ TEST(PipelineP3bTest, A5SqlEndToEndMultiBranchCteRollupAndSharedScan) {
   EXPECT_NE(rollup_exp.find("fanout_groups="), std::string::npos) << rollup_exp;
 }
 
+TEST(PipelineP3bTest, L20TileRefillBufferTypesNullsPositionsAndPinOwnership) {
+  const Schema schema(
+      "r", {Column("k", ValueType::kInt64), Column("d", ValueType::kDouble),
+            Column("s", ValueType::kVarChar), Column("n", ValueType::kNull)});
+  TileRefillBuffer buf;
+  std::vector<Row> expected;
+  std::vector<RowPosition> expected_pos;
+  const std::array<uint32_t, 5> piece_sizes{13, 64, 51, 17, 100};
+  int64_t next_id = 0;
+
+  for (size_t pi = 0; pi < piece_sizes.size(); ++pi) {
+    TileArena src_arena = MakePipelineWireArena();
+    DataChunk dc(schema);
+    std::vector<RowPosition> pos_vec;
+    for (uint32_t j = 0; j < piece_sizes[pi]; ++j) {
+      const int64_t id = next_id++;
+      Value kv = (id % 7 == 0) ? Value() : Value(id);
+      Value dv;
+      if (id % 11 == 0) {
+        dv = Value();
+      } else if (id % 13 == 0) {
+        dv = Value(-0.0);
+      } else if (id % 19 == 0) {
+        dv = Value(std::numeric_limits<double>::quiet_NaN());
+      } else {
+        dv = Value(static_cast<double>(id) * 0.5);
+      }
+      Value sv;
+      if (id % 5 == 0) {
+        sv = Value();
+      } else if (id % 2 == 0) {
+        sv = Value("short_" + std::to_string(id % 100));
+      } else {
+        sv = Value("long_indirect_payload_string_" + std::to_string(id));
+      }
+      Row row({kv, dv, sv, Value()});
+      const RowPosition rp{static_cast<page_id_t>(10 + pi),
+                           static_cast<slot_t>(j)};
+      dc.Append(row);
+      pos_vec.push_back(rp);
+      expected.push_back(std::move(row));
+      expected_pos.push_back(rp);
+    }
+    TileView tile;
+    ASSERT_SUCCESS(TileViewFromDataChunk(dc, src_arena, &tile));
+    ASSIGN_OR_ASSERT_FAIL(
+        RowPosition*, raw_pos,
+        src_arena.AllocTypedPadded<RowPosition>(pos_vec.size()));
+    std::memcpy(raw_pos, pos_vec.data(), pos_vec.size() * sizeof(RowPosition));
+    tile.SetPositions(raw_pos);
+    ASSIGN_OR_ASSERT_FAIL(bool, added, buf.AppendOrNeedsFlush(tile));
+    ASSERT_TRUE(added);
+    // Destroy src_arena immediately after each piece to prove copied payloads
+    // do not dangle.
+    src_arena.ReleaseAll();
+  }
+
+  EXPECT_EQ(buf.StagedTileCount(), piece_sizes.size());
+  EXPECT_EQ(buf.BufferedRows(), expected.size());
+  TileArena out_arena = MakePipelineWireArena();
+  TileView out;
+  uint64_t coalesced = 0;
+  ASSERT_SUCCESS(buf.Flush(out_arena, &out, &coalesced));
+  EXPECT_TRUE(buf.Empty());
+  EXPECT_EQ(coalesced, piece_sizes.size());
+  ASSERT_EQ(out.Size(), expected.size());
+  ASSERT_TRUE(out.HasPositions());
+  for (uint32_t i = 0; i < out.Size(); ++i) {
+    const Row got = out.RowAt(i);
+    EXPECT_EQ(out.PositionAt(i), expected_pos[i]) << "row " << i;
+    EXPECT_EQ(got[0], expected[i][0]) << "row " << i;
+    if (expected[i][1].IsNull()) {
+      EXPECT_TRUE(got[1].IsNull()) << "row " << i;
+    } else if (std::isnan(expected[i][1].AsDouble())) {
+      EXPECT_TRUE(std::isnan(got[1].AsDouble())) << "row " << i;
+    } else {
+      EXPECT_EQ(std::bit_cast<uint64_t>(got[1].AsDouble()),
+                std::bit_cast<uint64_t>(expected[i][1].AsDouble()))
+          << "row " << i;
+    }
+    EXPECT_EQ(got[2], expected[i][2]) << "row " << i;
+    EXPECT_TRUE(got[3].IsNull()) << "row " << i;
+  }
+
+  // Zero-column tiles and single-piece zero-copy pin path.
+  {
+    TileRefillBuffer zbuf;
+    TileView z1, z2;
+    z1.SetColumns(17, {});
+    z2.SetColumns(29, {});
+    ASSIGN_OR_ASSERT_FAIL(bool, a1, zbuf.AppendOrNeedsFlush(z1));
+    ASSIGN_OR_ASSERT_FAIL(bool, a2, zbuf.AppendOrNeedsFlush(z2));
+    ASSERT_TRUE(a1 && a2);
+    TileArena za = MakePipelineWireArena();
+    TileView zout;
+    uint64_t zc = 0;
+    ASSERT_SUCCESS(zbuf.Flush(za, &zout, &zc));
+    EXPECT_EQ(zout.Size(), 46U);
+    EXPECT_EQ(zout.ColumnCount(), 0U);
+    EXPECT_EQ(zc, 2U);
+  }
+}
+
+TEST(PipelineP3bTest,
+     L20MorselOuterLoopAndSparseFilterRefillParityAndTelemetry) {
+  // Part 1: Direct PipelineRunner test verifying sparse filtered tiles coalesce
+  // before downstream dense sink, reducing ConsumeTile calls while preserving
+  // exact FIFO order and LIMIT non-overpull.
+  const Schema schema(
+      "s", {Column("id", ValueType::kInt64), Column("v", ValueType::kInt64)});
+  class CountingSink final : public PipelineSink {
+   public:
+    Status Init(PipelineContext*, size_t) override { return Status::kSuccess; }
+    Status ConsumeTile(PipelineContext*, size_t, const TileView& in) override {
+      consume_calls.fetch_add(1, std::memory_order_relaxed);
+      for (uint32_t i = 0; i < in.Size(); ++i) {
+        rows.push_back(in.RowAt(i));
+      }
+      return Status::kSuccess;
+    }
+    Status OnSpillRequested(PipelineContext*) override {
+      return Status::kSuccess;
+    }
+    Status Combine(PipelineContext*) override { return Status::kSuccess; }
+    StatusOr<std::shared_ptr<PipelineSource>> Finalize(
+        PipelineContext*) override {
+      return std::make_shared<RowVectorSource>(rows, "Counted");
+    }
+    [[nodiscard]] bool SupportsSelectionInput() const noexcept override {
+      return false;
+    }
+    [[nodiscard]] std::string Describe() const override { return "Counting"; }
+
+    std::atomic<uint64_t> consume_calls{0};
+    std::vector<Row> rows;
+  };
+
+  constexpr int64_t kTiles = 16;
+  constexpr int64_t kRowsPerTile = 1024;
+  std::vector<Row> input_rows;
+  input_rows.reserve(kTiles * kRowsPerTile);
+  std::vector<Row> expected_sparse;
+  for (int64_t i = 0; i < kTiles * kRowsPerTile; ++i) {
+    Row r({Value(i), Value(i % 50)});
+    if ((i % 50) == 0) {
+      expected_sparse.push_back(r);
+    }
+    input_rows.push_back(std::move(r));
+  }
+  auto pred = BinaryExpressionExp(ColumnValueExp(ColumnName("s", "v")),
+                                  BinaryOperation::kEquals,
+                                  ConstantValueExp(Value(int64_t{0})));
+  {
+    auto sink = std::make_shared<CountingSink>();
+    auto def = std::make_shared<DeferredPipelineSource>("out");
+    PipelineGraph graph;
+    graph.stages.push_back(PipelineStage{
+        .id = 0,
+        .name = "SparseRefillStage",
+        .source = std::make_shared<RowVectorSource>(input_rows, "Input"),
+        .operators = {std::make_shared<FilterOp>(pred, schema)},
+        .sink = sink,
+        .output_binding = def,
+    });
+    graph.stages.push_back(PipelineStage{
+        .id = 1,
+        .name = "Root",
+        .source = def,
+        .operators = {},
+        .sink = nullptr,
+        .output_binding = nullptr,
+    });
+    ASSERT_SUCCESS(graph.Verify());
+    PipelineRunner runner(nullptr, std::move(graph), QueryMemoryGrant{});
+    std::vector<Row> got;
+    while (true) {
+      TileView tile;
+      if (runner.NextTile(&tile) == 0) break;
+      for (uint32_t i = 0; i < tile.Size(); ++i) {
+        got.push_back(tile.RowAt(i));
+      }
+    }
+    ASSERT_EQ(runner.GetStatus(), Status::kSuccess);
+    EXPECT_EQ(got, expected_sparse);
+    // 16 sparse ~20-row tiles (~328 rows total) coalesce into 1 dense sink
+    // call.
+    EXPECT_LE(sink->consume_calls.load(), 2U);
+    const auto metrics = runner.Metrics();
+    EXPECT_GE(metrics.morsel_refill_flushes, 1U);
+    EXPECT_GE(metrics.morsel_refill_tiles_coalesced, 10U);
+  }
+
+  // Part 2: Live SQL E2E across 0%, 1%, 10%, 50%, 100% selectivity, NULLs,
+  // LIMIT, and tight-grant OOC spill.
+  const std::string db_name = "p5_l20_sql_" + RandomString();
+  ASSIGN_OR_ASSERT_FAIL(std::unique_ptr<Database>, db,
+                        Database::Create(db_name));
+  const ScopeExit db_cleanup([&db] { db->DeleteAll(); });
+  SqlEngine eng(*db);
+  auto exec_dml = [&](const std::string& sql) {
+    TransactionContext tx = db->BeginContext();
+    auto ex_or = eng.Prepare(tx, sql);
+    ASSERT_TRUE(ex_or.HasValue()) << sql << ": " << eng.LastError();
+    (void)DrainExecutor(ex_or.Value().get());
+    ASSERT_EQ(ex_or.Value()->GetStatus(), Status::kSuccess) << sql;
+    ASSERT_EQ(tx.PreCommit(), Status::kSuccess) << sql;
+  };
+  exec_dml(
+      "CREATE TABLE l20_t (id INT64 PRIMARY KEY, k INT64, g INT64, "
+      "v INT64, tag STRING)");
+  constexpr int kSqlRows = 16000;
+  for (int base = 0; base < kSqlRows; base += 1000) {
+    std::ostringstream ins;
+    ins << "INSERT INTO l20_t VALUES ";
+    for (int i = base; i < base + 1000; ++i) {
+      if (i > base) ins << ",";
+      if (i % 97 == 0) {
+        ins << "(" << i << ",NULL," << (i % 8) << ",NULL,NULL)";
+      } else {
+        ins << "(" << i << "," << (i % 100) << "," << (i % 8) << ","
+            << ((i % 23) + 1) << ",'payload_string_" << (i % 37) << "')";
+      }
+    }
+    exec_dml(ins.str());
+  }
+  exec_dml("ANALYZE TABLE l20_t");
+
+  auto run_q = [&](const std::string& sql, std::string* exp_out) {
+    auto ro = db->BeginReadOnlyContext();
+    if (exp_out != nullptr) {
+      auto eor = eng.Prepare(ro, "EXPLAIN ANALYZE " + sql);
+      EXPECT_TRUE(eor.HasValue()) << sql << ": " << eng.LastError();
+      if (eor.HasValue()) {
+        std::string txt;
+        for (const auto& r : DrainExecutor(eor.Value().get())) {
+          if (r.Size() > 0 && !r[0].IsNull()) {
+            txt.append(r[0].AsStringView());
+            txt.push_back('\n');
+          }
+        }
+        *exp_out = std::move(txt);
+      }
+    }
+    auto qor = eng.Prepare(ro, sql);
+    EXPECT_TRUE(qor.HasValue()) << sql << ": " << eng.LastError();
+    std::vector<Row> rows;
+    if (qor.HasValue()) {
+      rows = DrainExecutor(qor.Value().get());
+      EXPECT_EQ(qor.Value()->GetStatus(), Status::kSuccess) << sql;
+    }
+    EXPECT_EQ(ro.Abort(), Status::kSuccess);
+    return rows;
+  };
+
+  // Compute reference answers in C++ for 0%, 1%, 10%, 50%, 100% selectivity.
+  for (const int cutoff : {0, 1, 10, 50, 100}) {
+    std::map<int64_t, std::pair<int64_t, int64_t>> expected_agg;
+    for (int i = 0; i < kSqlRows; ++i) {
+      if (i % 97 == 0) continue;  // k IS NULL -> filtered out by k < cutoff
+      if ((i % 100) < cutoff) {
+        auto& entry = expected_agg[i % 8];
+        entry.first += 1;
+        entry.second +=
+            ((i % 23) + 1) * 2 +
+            static_cast<int64_t>(
+                std::string("payload_string_" + std::to_string(i % 37)).size());
+      }
+    }
+    const std::string sql =
+        "SELECT g, COUNT(*) AS c, SUM(v * 2 + LENGTH(tag)) AS s "
+        "FROM l20_t WHERE k < " +
+        std::to_string(cutoff) + " GROUP BY g ORDER BY g";
+    std::string exp;
+    const auto got = run_q(sql, &exp);
+    ASSERT_EQ(got.size(), expected_agg.size()) << "cutoff=" << cutoff;
+    size_t idx = 0;
+    for (const auto& [g, cs] : expected_agg) {
+      EXPECT_EQ(got[idx][0].AsInt64(), g) << "cutoff=" << cutoff;
+      EXPECT_EQ(got[idx][1].AsInt64(), cs.first) << "cutoff=" << cutoff;
+      EXPECT_EQ(got[idx][2].AsInt64(), cs.second) << "cutoff=" << cutoff;
+      ++idx;
+    }
+  }
+
+  // Sparse non-pushed FilterOp on aggregate output over 16k grouped rows (~2.5%
+  // selectivity across 16 tiles): verifies L20 sparse-filter refill triggers
+  // live in SQL and matches exact reference aggregation.
+  {
+    std::map<int64_t, std::pair<int64_t, int64_t>> expected_mod;
+    for (int i = 0; i < kSqlRows; ++i) {
+      if (i % 97 == 0) continue;  // v IS NULL -> SUM(v) IS NULL
+      const int64_t s = (i % 23) + 1;
+      if (((s + i) % 40) == 0) {
+        auto& entry = expected_mod[i % 8];
+        entry.first += 1;
+        entry.second += s;
+      }
+    }
+    std::string mod_exp;
+    const auto mod_got = run_q(
+        "SELECT g, COUNT(*) AS c, SUM(s) AS tot FROM ("
+        "  SELECT id, g, SUM(v) AS s FROM l20_t GROUP BY id, g"
+        ") sub WHERE MOD(s + id, 40) = 0 GROUP BY g ORDER BY g",
+        &mod_exp);
+    ASSERT_EQ(mod_got.size(), expected_mod.size());
+    size_t idx = 0;
+    for (const auto& [g, cs] : expected_mod) {
+      EXPECT_EQ(mod_got[idx][0].AsInt64(), g);
+      EXPECT_EQ(mod_got[idx][1].AsInt64(), cs.first);
+      EXPECT_EQ(mod_got[idx][2].AsInt64(), cs.second);
+      ++idx;
+    }
+    EXPECT_NE(mod_exp.find("morsel_refills="), std::string::npos) << mod_exp;
+  }
+
+  // Tight-grant forced spill parity on sparse filtered aggregation.
+  {
+    TestKnobsGuard spill_guard(size_t{256} << 10, /*always_spill=*/true);
+    const auto spilled = run_q(
+        "SELECT g, COUNT(*) AS c, SUM(v * 2 + LENGTH(tag)) AS s "
+        "FROM l20_t WHERE k < 10 GROUP BY g ORDER BY g",
+        nullptr);
+    EXPECT_EQ(spilled.size(), 8U);
+  }
+
+  // LIMIT parity check.
+  const auto lim_rows = run_q(
+      "SELECT id, k FROM l20_t WHERE k < 10 ORDER BY id LIMIT 7", nullptr);
+  ASSERT_EQ(lim_rows.size(), 7U);
+  for (size_t i = 0; i < lim_rows.size(); ++i) {
+    EXPECT_LT(lim_rows[i][1].AsInt64(), 10);
+  }
+}
+
 }  // namespace
 }  // namespace tinylamb

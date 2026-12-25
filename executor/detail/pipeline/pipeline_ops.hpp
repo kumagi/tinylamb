@@ -1160,6 +1160,64 @@ class AdjacentDistinctOp final : public PipelineOperator {
   Row prev_;
 };
 
+// D3 (L20): Bounded per-worker sparse-filter tile refill buffer. Coalesces
+// sparse post-filter tiles (`0 < size < threshold`) into dense full-width
+// tiles (`<= kDefaultVectorSize`) in strict FIFO row order before downstream
+// SIMD projection / blocking sink stages.
+class TileRefillBuffer {
+ public:
+  static constexpr uint32_t kDefaultRefillThreshold =
+      static_cast<uint32_t>(kDefaultVectorSize / 2);
+  static constexpr uint32_t kSparseSelectionThreshold =
+      static_cast<uint32_t>(kDefaultVectorSize / 4);
+  static constexpr uint32_t kMaxTileRows =
+      static_cast<uint32_t>(kDefaultVectorSize);
+
+  TileRefillBuffer() noexcept;
+  TileRefillBuffer(const TileRefillBuffer&) = delete;
+  TileRefillBuffer& operator=(const TileRefillBuffer&) = delete;
+  TileRefillBuffer(TileRefillBuffer&&) noexcept = default;
+  TileRefillBuffer& operator=(TileRefillBuffer&&) noexcept = default;
+  ~TileRefillBuffer() = default;
+
+  [[nodiscard]] bool Empty() const noexcept { return buffered_rows_ == 0; }
+  [[nodiscard]] uint32_t BufferedRows() const noexcept {
+    return buffered_rows_;
+  }
+  [[nodiscard]] size_t StagedTileCount() const noexcept {
+    return staged_.size();
+  }
+
+  void Reset() noexcept;
+  void ReleaseAll() noexcept;
+
+  // Returns true iff `tile` uses trivially-copyable flat-compatible column
+  // types eligible for zero-overhead columnar refill coalescing.
+  [[nodiscard]] static bool CanBufferTile(const TileView& tile) noexcept;
+
+  // Attempts to compact and stage `in` into this buffer. Returns `true` if
+  // `in` was absorbed (or empty); returns `false` if the caller should flush
+  // currently buffered rows first (capacity exceeded, schema/type mismatch,
+  // non-bufferable tile, or staging OOM fallback).
+  [[nodiscard]] StatusOr<bool> AppendOrNeedsFlush(const TileView& in);
+
+  // Materializes all buffered tiles into a single dense `out` backed by
+  // `out_arena` (zero-copy pin handoff when exactly 1 tile is buffered).
+  // Resets the buffer upon success. If `coalesced_tiles_out` is non-null and
+  // >= 2 tiles were coalesced, adds the number of coalesced input tiles.
+  [[nodiscard]] Status Flush(TileArena& out_arena, TileView* out,
+                             uint64_t* coalesced_tiles_out = nullptr);
+
+ private:
+  [[nodiscard]] bool CompatibleWithStaged(
+      const TileView& flat_tile) const noexcept;
+
+  TileArena staging_arena_;
+  std::vector<TileView> staged_;
+  uint32_t buffered_rows_{0};
+  bool has_indirect_strings_{false};
+};
+
 }  // namespace tinylamb
 
 #endif  // TINYLAMB_EXECUTOR_DETAIL_PIPELINE_PIPELINE_OPS_HPP

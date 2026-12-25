@@ -13796,4 +13796,269 @@ Status AdjacentDistinctOp::ProcessTile(PipelineContext* /*ctx*/,
   return Status::kSuccess;
 }
 
+namespace {
+
+void CopyBitmapBits(uint64_t* dst, uint32_t dst_bit_off, const uint64_t* src,
+                    uint32_t num_bits) noexcept {
+  if (num_bits == 0 || dst == nullptr || src == nullptr) return;
+  const uint32_t full_words = num_bits >> 6U;
+  const uint32_t rem_bits = num_bits & 63U;
+  const uint32_t shift = dst_bit_off & 63U;
+  const size_t dw = dst_bit_off >> 6U;
+  if (shift == 0) {
+    if (full_words > 0) {
+      std::memcpy(dst + dw, src,
+                  static_cast<size_t>(full_words) * sizeof(uint64_t));
+    }
+    if (rem_bits > 0) {
+      const uint64_t mask = (uint64_t{1} << rem_bits) - 1ULL;
+      dst[dw + full_words] |= (src[full_words] & mask);
+    }
+    return;
+  }
+  const uint32_t rshift = 64U - shift;
+  for (uint32_t w = 0; w < full_words; ++w) {
+    const uint64_t v = src[w];
+    dst[dw + w] |= (v << shift);
+    dst[dw + w + 1] |= (v >> rshift);
+  }
+  if (rem_bits > 0) {
+    const uint64_t mask = (uint64_t{1} << rem_bits) - 1ULL;
+    const uint64_t v = src[full_words] & mask;
+    dst[dw + full_words] |= (v << shift);
+    if (shift + rem_bits > 64U) {
+      dst[dw + full_words + 1] |= (v >> rshift);
+    }
+  }
+}
+
+}  // namespace
+
+TileRefillBuffer::TileRefillBuffer() noexcept
+    : staging_arena_(MakePipelineWireArena()) {}
+
+void TileRefillBuffer::Reset() noexcept {
+  staged_.clear();
+  buffered_rows_ = 0;
+  has_indirect_strings_ = false;
+  staging_arena_.Reset();
+}
+
+void TileRefillBuffer::ReleaseAll() noexcept {
+  staged_.clear();
+  buffered_rows_ = 0;
+  has_indirect_strings_ = false;
+  staging_arena_.ReleaseAll();
+}
+
+bool TileRefillBuffer::CanBufferTile(const TileView& tile) noexcept {
+  if (!tile.Valid() || tile.Empty() || tile.Size() > kMaxTileRows) {
+    return false;
+  }
+  for (const TileColumnView& col : tile.Columns()) {
+    if (col.is_heterogeneous || col.has_mixed_collation ||
+        col.encoding == TileEncoding::kRowRef ||
+        (!tile.HasSelection() && col.encoding == TileEncoding::kDict)) {
+      return false;
+    }
+    const PhysTypeKind k = col.phys_type.kind;
+    if (!col.phys_type.IsTrivial() || k == PhysTypeKind::kRowRef ||
+        k == PhysTypeKind::kToken || k == PhysTypeKind::kDictCode) {
+      return false;
+    }
+    if (k != PhysTypeKind::kNull && col.phys_type.ElementBytes() == 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool TileRefillBuffer::CompatibleWithStaged(
+    const TileView& flat_tile) const noexcept {
+  if (staged_.empty()) return true;
+  const TileView& ref = staged_.front();
+  if (ref.ColumnCount() != flat_tile.ColumnCount() ||
+      ref.HasPositions() != flat_tile.HasPositions()) {
+    return false;
+  }
+  for (size_t c = 0; c < ref.ColumnCount(); ++c) {
+    const TileColumnView& a = ref.Col(c);
+    const TileColumnView& b = flat_tile.Col(c);
+    if (a.encoding != TileEncoding::kFlat ||
+        b.encoding != TileEncoding::kFlat || a.logical_type != b.logical_type ||
+        a.phys_type != b.phys_type || a.collation != b.collation ||
+        a.precision != b.precision || a.is_bool != b.is_bool ||
+        a.is_json != b.is_json || a.is_heterogeneous || b.is_heterogeneous ||
+        a.has_mixed_collation || b.has_mixed_collation) {
+      return false;
+    }
+  }
+  return true;
+}
+
+StatusOr<bool> TileRefillBuffer::AppendOrNeedsFlush(const TileView& in) {
+  if (in.Empty()) return true;
+  if (!CanBufferTile(in)) return false;
+  const uint32_t in_rows = in.Size();
+  if (buffered_rows_ > kMaxTileRows ||
+      in_rows > kMaxTileRows - buffered_rows_) {
+    return false;
+  }
+  const TileArena::Watermark mark = staging_arena_.Mark();
+  TileView flat;
+  const Status st = in.CompactInto(staging_arena_, &flat,
+                                   /*copy_strings=*/true,
+                                   /*preserve_dict=*/false);
+  if (!st.ok()) {
+    staging_arena_.Rewind(mark);
+    if (st.GetCode() == StatusCode::kMemoryLimitExceeded) {
+      return false;
+    }
+    return st;
+  }
+  if (!CompatibleWithStaged(flat)) {
+    staging_arena_.Rewind(mark);
+    return false;
+  }
+  for (const TileColumnView& col : flat.Columns()) {
+    if (col.phys_type.kind == PhysTypeKind::kSlice16) {
+      has_indirect_strings_ = true;
+      break;
+    }
+  }
+  try {
+    staged_.push_back(std::move(flat));
+  } catch (const std::bad_alloc&) {
+    staging_arena_.Rewind(mark);
+    return false;
+  }
+  buffered_rows_ += in_rows;
+  return true;
+}
+
+Status TileRefillBuffer::Flush(TileArena& out_arena, TileView* out,
+                               uint64_t* coalesced_tiles_out) {
+  if (out == nullptr) return Status::kInvalidArgument;
+  out->Reset();
+  if (staged_.empty() || buffered_rows_ == 0) {
+    Reset();
+    return Status::kSuccess;
+  }
+  if (staged_.size() == 1) {
+    ASSIGN_OR_RETURN(BufferPin, pin, staging_arena_.FreezeToPin());
+    *out = std::move(staged_[0]);
+    if (pin) out->AddPin(std::move(pin));
+    staged_.clear();
+    buffered_rows_ = 0;
+    has_indirect_strings_ = false;
+    return Status::kSuccess;
+  }
+
+  const uint32_t total_rows = buffered_rows_;
+  const size_t ncols = staged_.front().ColumnCount();
+  const TileArena::Watermark out_mark = out_arena.Mark();
+  std::vector<TileColumnView> out_cols;
+  RETURN_IF_FAIL(RunAllocSafe([&]() { out_cols.reserve(ncols); },
+                              "tile refill column vec alloc failed"));
+
+  for (size_t c = 0; c < ncols; ++c) {
+    const TileColumnView& col0 = staged_.front().Col(c);
+    if (col0.phys_type.kind == PhysTypeKind::kNull) {
+      auto null_col = TileColumnView::MakeConstNull(
+          col0.logical_type, col0.phys_type, total_rows, out_arena,
+          col0.repr.alias_set);
+      if (!null_col.HasValue()) {
+        out_arena.Rewind(out_mark);
+        return null_col.GetStatus();
+      }
+      out_cols.push_back(null_col.Value());
+      continue;
+    }
+    uint32_t total_nulls = 0;
+    bool any_nulls = false;
+    for (const TileView& piece : staged_) {
+      const TileColumnView& pcol = piece.Col(c);
+      if (pcol.HasNulls()) {
+        any_nulls = true;
+        total_nulls += pcol.null_count;
+      }
+    }
+    const TileColumnWriter::Options wopts{
+        .collation = col0.collation,
+        .precision = col0.precision,
+        .is_bool = col0.is_bool,
+        .is_json = col0.is_json,
+        .is_heterogeneous = false,
+        .has_mixed_collation = false,
+        .zero_null_bitmap = any_nulls,
+        .alias_set = col0.repr.alias_set,
+    };
+    auto writer_or = TileColumnWriter::BeginFlat(out_arena, col0.logical_type,
+                                                 col0.phys_type, total_rows,
+                                                 any_nulls, wopts);
+    if (!writer_or.HasValue()) {
+      out_arena.Rewind(out_mark);
+      return writer_or.GetStatus();
+    }
+    TileColumnWriter writer = std::move(writer_or.Value());
+    const size_t elem_bytes = col0.phys_type.ElementBytes();
+    auto* dst_bytes = static_cast<std::byte*>(writer.Data());
+    uint64_t* dst_bm = writer.NullBitmap();
+    uint32_t row_off = 0;
+    for (const TileView& piece : staged_) {
+      const uint32_t prows = piece.PhysicalSize();
+      if (prows == 0) continue;
+      const TileColumnView& pcol = piece.Col(c);
+      std::memcpy(dst_bytes + static_cast<size_t>(row_off) * elem_bytes,
+                  pcol.data, static_cast<size_t>(prows) * elem_bytes);
+      if (pcol.HasNulls()) {
+        CopyBitmapBits(dst_bm, row_off, pcol.null_bm, prows);
+      }
+      row_off += prows;
+    }
+    out_cols.push_back(writer.Commit(total_rows, total_nulls));
+  }
+
+  RowPosition* out_pos = nullptr;
+  if (staged_.front().HasPositions()) {
+    auto pos_or = out_arena.AllocTypedPadded<RowPosition>(total_rows, false);
+    if (!pos_or.HasValue()) {
+      out_arena.Rewind(out_mark);
+      return pos_or.GetStatus();
+    }
+    out_pos = pos_or.Value();
+    uint32_t row_off = 0;
+    for (const TileView& piece : staged_) {
+      const uint32_t prows = piece.PhysicalSize();
+      if (prows == 0) continue;
+      std::memcpy(out_pos + row_off, piece.Positions(),
+                  static_cast<size_t>(prows) * sizeof(RowPosition));
+      row_off += prows;
+    }
+  }
+
+  out->SetColumns(total_rows, std::move(out_cols));
+  if (out_pos != nullptr) {
+    out->SetPositions(out_pos);
+  }
+  if (has_indirect_strings_) {
+    auto pin_or = staging_arena_.FreezeToPin();
+    if (!pin_or.HasValue()) {
+      out->Reset();
+      out_arena.Rewind(out_mark);
+      return pin_or.GetStatus();
+    }
+    if (pin_or.Value()) out->AddPin(std::move(pin_or.Value()));
+  } else {
+    staging_arena_.Reset();
+  }
+  if (coalesced_tiles_out != nullptr) {
+    *coalesced_tiles_out += staged_.size();
+  }
+  staged_.clear();
+  buffered_rows_ = 0;
+  has_indirect_strings_ = false;
+  return Status::kSuccess;
+}
+
 }  // namespace tinylamb

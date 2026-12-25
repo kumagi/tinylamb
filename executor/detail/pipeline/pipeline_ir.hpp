@@ -124,6 +124,8 @@ struct PipelineExecutionMetrics {
   size_t fused_reduce_stages{0};
   size_t multi_consumer_fanout_groups{0};
   size_t multi_consumer_fanout_branches{0};
+  uint64_t morsel_refill_flushes{0};
+  uint64_t morsel_refill_tiles_coalesced{0};
   uint64_t lamb_select_jit_batches{}, lamb_for_jit_batches{},
       lamb_dict_jit_batches{}, lamb_rle_jit_batches{},
       lamb_encoded_jit_batches{}, lamb_project_jit_batches{},
@@ -384,6 +386,8 @@ class PipelineContext {
   std::atomic<uint64_t> jit_compiles{0};
   std::atomic<uint64_t> async_tier_submits{0};
   std::atomic<uint64_t> subquery_cache_hits{0};
+  std::atomic<uint64_t> morsel_refill_flushes{0};
+  std::atomic<uint64_t> morsel_refill_tiles_coalesced{0};
   [[nodiscard]] JitCompileSink JitSink() noexcept {
     return {&jit_compile_ns, &jit_compiles};
   }

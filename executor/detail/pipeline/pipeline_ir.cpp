@@ -358,6 +358,10 @@ PipelineExecutionMetrics PipelineContext::Snapshot() const noexcept {
   m.fused_reduce_stages = fused_reduce_stages;
   m.multi_consumer_fanout_groups = multi_consumer_fanout_groups;
   m.multi_consumer_fanout_branches = multi_consumer_fanout_branches;
+  m.morsel_refill_flushes =
+      morsel_refill_flushes.load(std::memory_order_relaxed);
+  m.morsel_refill_tiles_coalesced =
+      morsel_refill_tiles_coalesced.load(std::memory_order_relaxed);
   m.lamb_dict_jit_batches =
       lamb_dict_jit_batches.load(std::memory_order_relaxed);
   m.lamb_rle_jit_batches = lamb_rle_jit_batches.load(std::memory_order_relaxed);
@@ -616,6 +620,7 @@ struct BatchFrame {
   std::unique_ptr<SpillableStore>* output{};
   size_t budget{};
   size_t remaining{};
+  size_t morsel_tile_idx{0};
   bool* retry_pull{};
   bool* grow_retried{};
   size_t* parallel_pull_retries{};
@@ -625,7 +630,11 @@ struct BatchFrame {
 
   StatusOr<bool> Begin(uint32_t) {
     if (stop && stop->load(std::memory_order_acquire)) return false;
-    RETURN_IF_FAIL(ctx->CheckCancelled());
+    // L20: amortize cooperative statement timeout checks across tiles in a
+    // morsel while always checking tile 0 and every 4th tile.
+    if ((morsel_tile_idx++ & 3U) == 0U) {
+      RETURN_IF_FAIL(ctx->CheckCancelled());
+    }
     if (source != nullptr) {
       batch->Reset();
       scratch->Reset();
@@ -2227,6 +2236,9 @@ struct StageTask {
   TileArena arena{nullptr};
   TileView batch;
   TileView scratch;
+  TileRefillBuffer refill;
+  TileArena refill_out_arena{nullptr};
+  TileView refill_out_tile;
   Status status{Status::kSuccess};
   bool retry_pull{false};
   bool grow_retried{false};
@@ -2236,21 +2248,30 @@ struct StageTask {
 };
 
 struct StageFrame {
+  static constexpr size_t kMorselTileQuantum = 64;
+  static constexpr size_t kCancelCheckStride = 4;
+
   std::chrono::steady_clock::time_point started;
   PipelineContext* ctx{};
   PipelineStageState* stage{};
   std::optional<JitBatchKernel> local;
+  std::optional<JitBatchKernel> refill_prefix_code;
+  std::optional<JitBatchKernel> refill_suffix_code;
   const JitBatchKernel* code{};
   OpVec active_ops;
   std::vector<OpVec> chains;
   std::vector<StageTask> tasks;
   std::mutex source_mu;
   std::atomic<bool> stop{};
+  std::atomic<bool> failed{};
   ParallelReclaimSignal reclaim_signal;
   using SharedScalar = PipelineEvaluationContext::SharedScalar;
   using SharedScalarPool = PipelineEvaluationContext::SharedScalarPool;
   std::unique_ptr<SharedScalarPool> shared;
   size_t dop{1};
+  size_t refill_split_op{0};
+  uint32_t refill_threshold{TileRefillBuffer::kDefaultRefillThreshold};
+  bool refill_enabled{false};
   bool parallel_pull{}, weighted{}, drained{};
   // The queue mutex protects pending, remaining and all work links.
   StageWork open;
@@ -2364,9 +2385,81 @@ struct StageFrame {
       weighted = ready_weights;
     }
 
+    // D3 (L20): Enable outer morsel loop + sparse-filter tile refill on
+    // non-weighted, non-fanout blocking stages without row-count limits or
+    // order-sensitive adjacent dedup.
+    refill_enabled = false;
+    refill_prefix_code.reset();
+    refill_suffix_code.reset();
+    if (!weighted && !is_fanout && stage->sink != nullptr) {
+      const bool has_blocking_op =
+          std::ranges::any_of(active_ops, [](const OpPtr& op) {
+            return op == nullptr || op->MaxInputDemand().has_value() ||
+                   dynamic_cast<const LimitOp*>(op.get()) != nullptr ||
+                   dynamic_cast<const AdjacentDistinctOp*>(op.get()) != nullptr;
+          });
+      if (!has_blocking_op) {
+        std::optional<size_t> last_filter;
+        for (size_t i = 0; i < active_ops.size(); ++i) {
+          if (dynamic_cast<const FilterOp*>(active_ops[i].get()) != nullptr) {
+            last_filter = i;
+          }
+        }
+        size_t split = 0;
+        if (last_filter.has_value()) {
+          auto* flt = static_cast<FilterOp*>(active_ops[*last_filter].get());
+          split = *last_filter + 1;
+          size_t next = split;
+          while (next < active_ops.size() &&
+                 active_ops[next]->IsPassThrough()) {
+            ++next;
+          }
+          if (next < active_ops.size()) {
+            if (auto* proj = dynamic_cast<ProjectOp*>(active_ops[next].get());
+                proj != nullptr && proj->CanFuseFilter(*flt)) {
+              split = next + 1;
+            }
+          }
+        }
+        const bool has_filter_prefix = last_filter.has_value();
+        const bool has_sparse_source = [&]() {
+          const PipelineSource* src = stage->source.get();
+          if (const auto* ptss =
+                  dynamic_cast<const ParallelTableScanSource*>(src);
+              ptss != nullptr) {
+            return ptss->HasRowFilter() || ptss->HasRuntimeFilterDependency();
+          }
+          return false;
+        }();
+        if (has_filter_prefix || has_sparse_source) {
+          refill_enabled = true;
+          refill_split_op = split;
+          const bool dense_downstream = split < active_ops.size() ||
+                                        !stage->sink->SupportsSelectionInput();
+          refill_threshold = dense_downstream
+                                 ? TileRefillBuffer::kDefaultRefillThreshold
+                                 : TileRefillBuffer::kSparseSelectionThreshold;
+          if (split > 0) {
+            refill_prefix_code.emplace(
+                LowerBatch(std::span<const OpPtr>(active_ops).first(split),
+                           /*pull=*/false, /*dense=*/false));
+          }
+          if (split < active_ops.size()) {
+            refill_suffix_code.emplace(LowerBatch(
+                std::span<const OpPtr>(active_ops).subspan(split),
+                /*pull=*/false, !stage->sink->SupportsSelectionInput(),
+                /*reusable=*/false, stage->sink.get()));
+          }
+        }
+      }
+    }
+
     tasks.resize(dop);
     for (auto& t : tasks) {
       t.arena = MakePipelineWireArena();
+      if (refill_enabled) {
+        t.refill_out_arena = MakePipelineWireArena();
+      }
     }
     shared.reset();
     const auto& fn = ctx->subquery_executor;
@@ -2386,14 +2479,333 @@ struct StageFrame {
 
     return Status::kSuccess;
   }
+  StatusOr<bool> HandleFailedPullOom(size_t id, StageTask& task, OpVec& ops,
+                                     const Status& pull_status) {
+    if (dop > 1) {
+      constexpr size_t kMaxParallelPullRetries = 64;
+      if (task.parallel_pull_retries >= kMaxParallelPullRetries) {
+        return pull_status;
+      }
+      task.batch.Reset();
+      task.scratch.Reset();
+      task.arena.ReleaseAll();
+      if (task.eval) task.eval->ClearCache();
+      for (const auto& op : ops) op->ReleaseScratch();
+      const uint64_t prev_done = reclaim_signal.CompletedEpoch();
+      const uint64_t cur_req =
+          reclaim_signal.requested_epoch.load(std::memory_order_acquire);
+      const uint64_t target_req = (task.parallel_pull_retries == 0 ||
+                                   task.handled_spill_epoch == cur_req)
+                                      ? reclaim_signal.Request()
+                                      : cur_req;
+      RETURN_IF_FAIL(ctx->Reclaim(*stage->sink, id,
+                                  PipelineContext::ReclaimCause::kFailedPull));
+      task.handled_spill_epoch = target_req;
+      reclaim_signal.NotifyCompleted();
+      ++task.parallel_pull_retries;
+      if (task.parallel_pull_retries > 1) {
+        RETURN_IF_FAIL(ctx->CheckCancelled());
+        reclaim_signal.WaitForProgress(prev_done);
+      }
+      return !stop.load(std::memory_order_acquire);
+    }
+    const bool can_grow =
+        !task.grow_retried && !task.retry_pull && ctx->grant.AllowAutoGrow() &&
+        !ctx->grant.Unlimited() && !ctx->grant.SpillRequested() &&
+        !ctx->grant.IsBudgetUnderPressure() &&
+        !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
+        ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0;
+    if (can_grow) {
+      const size_t minimum = stage->sink->MinWorkerBudgetBytes();
+      const size_t cur = ctx->grant.GrantedBytes();
+      const size_t grow =
+          std::max(minimum, std::min<size_t>(cur, size_t{64} << 20));
+      if (grow > 0 && ctx->grant.TryGrow(grow)) {
+        task.grow_retried = true;
+        task.batch.Reset();
+        task.scratch.Reset();
+        task.arena.ReleaseAll();
+        if (task.eval) task.eval->ClearCache();
+        for (const auto& op : ops) op->ReleaseScratch();
+        return true;
+      }
+    }
+    if (task.retry_pull) return pull_status;
+    task.retry_pull = true;
+    task.batch.Reset();
+    task.scratch.Reset();
+    task.arena.ReleaseAll();
+    if (task.eval) task.eval->ClearCache();
+    for (const auto& op : ops) op->ReleaseScratch();
+    if (task.grow_retried) {
+      RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx));
+      ctx->ReturnUnusedGrant(stage->sink->MinWorkerBudgetBytes());
+    } else {
+      RETURN_IF_FAIL(ctx->Reclaim(*stage->sink, std::nullopt,
+                                  PipelineContext::ReclaimCause::kFailedPull));
+    }
+    return true;
+  }
+
+  Status DispatchRefillSuffix(size_t id, std::span<const OpPtr> suffix_ops,
+                              TileArena& arena, TileView& tile,
+                              TileView& scratch, bool* exhausted) {
+    if (tile.Empty()) return Status::kSuccess;
+    if (refill_suffix_code.has_value()) {
+      BatchFrame suffix_frame{ctx,      suffix_ops, &arena,  &tile,
+                              &scratch, exhausted,  nullptr, stage->sink.get(),
+                              id,       false};
+      refill_suffix_code->Run(&suffix_frame, kBatchCalls);
+      return suffix_frame.status;
+    }
+    if (!stage->sink->SupportsSelectionInput() && tile.HasSelection()) {
+      RETURN_IF_FAIL(CompactTileSelection(arena, &tile, &scratch));
+    }
+    return stage->sink->ConsumeTile(ctx, id, tile);
+  }
+
+  Status FlushWorkerRefill(size_t id, StageTask& task,
+                           std::span<const OpPtr> suffix_ops, bool* exhausted) {
+    if (task.refill.Empty()) return Status::kSuccess;
+    RETURN_IF_FAIL(ctx->CheckCancelled());
+    task.refill_out_tile.Reset();
+    task.refill_out_arena.Reset();
+    uint64_t coalesced = 0;
+    const Status fl_st = task.refill.Flush(task.refill_out_arena,
+                                           &task.refill_out_tile, &coalesced);
+    if (!fl_st.ok()) {
+      task.refill_out_tile.Reset();
+      task.refill_out_arena.ReleaseAll();
+      return fl_st;
+    }
+    if (coalesced > 0) {
+      ctx->morsel_refill_flushes.fetch_add(1, std::memory_order_relaxed);
+      ctx->morsel_refill_tiles_coalesced.fetch_add(coalesced,
+                                                   std::memory_order_relaxed);
+    }
+    const Status st =
+        DispatchRefillSuffix(id, suffix_ops, task.refill_out_arena,
+                             task.refill_out_tile, task.scratch, exhausted);
+    task.refill_out_tile.Reset();
+    task.refill_out_arena.Reset();
+    return st;
+  }
+
+  StatusOr<bool> ResumeMorselRefill(size_t id, StageTask& task, OpVec& ops) {
+    const std::span<const OpPtr> all_ops(ops);
+    const std::span<const OpPtr> prefix_ops = all_ops.first(refill_split_op);
+    const std::span<const OpPtr> suffix_ops = all_ops.subspan(refill_split_op);
+    bool exhausted = false;
+    auto abort_worker = [&](const Status& st) -> Status {
+      failed.store(true, std::memory_order_release);
+      stop.store(true, std::memory_order_release);
+      task.refill.ReleaseAll();
+      task.refill_out_tile.Reset();
+      task.refill_out_arena.ReleaseAll();
+      return st;
+    };
+    auto finish_worker = [&]() -> StatusOr<bool> {
+      if (!failed.load(std::memory_order_acquire) && !task.refill.Empty()) {
+        const Status fl = FlushWorkerRefill(id, task, suffix_ops, &exhausted);
+        if (!fl.ok()) return abort_worker(fl);
+      }
+      task.refill.ReleaseAll();
+      task.refill_out_tile.Reset();
+      task.refill_out_arena.ReleaseAll();
+      task.batch.Reset();
+      task.scratch.Reset();
+      task.arena.ReleaseAll();
+      if (exhausted) {
+        task.early_stop = true;
+        stop.store(true, std::memory_order_release);
+      }
+      return false;
+    };
+
+    if (stop.load(std::memory_order_acquire)) {
+      return finish_worker();
+    }
+
+    for (size_t tile_idx = 0; tile_idx < kMorselTileQuantum; ++tile_idx) {
+      if (stop.load(std::memory_order_acquire)) {
+        return finish_worker();
+      }
+      if ((tile_idx & (kCancelCheckStride - 1U)) == 0U) {
+        if (const Status cst = ctx->CheckCancelled(); !cst.ok()) {
+          return abort_worker(cst);
+        }
+      }
+      task.batch.Reset();
+      task.scratch.Reset();
+      task.arena.Reset();
+      exhausted = false;
+
+      bool skipped = false;
+      auto read_tile = [&]() -> StatusOr<bool> {
+        if (parallel_pull || dop <= 1) {
+          return stage->source->PullTile(
+              ctx, parallel_pull ? std::optional{id} : std::nullopt, task.arena,
+              &task.batch, kDefaultVectorSize, nullptr);
+        }
+        std::scoped_lock lock(source_mu);
+        if (stop.load(std::memory_order_acquire)) {
+          skipped = true;
+          return false;
+        }
+        return stage->source->PullTile(ctx, std::nullopt, task.arena,
+                                       &task.batch, kDefaultVectorSize,
+                                       nullptr);
+      };
+      StatusOr<bool> pulled_or =
+          RunExceptionSafe(read_tile, "pipeline morsel pull failed");
+      if (!pulled_or.HasValue()) {
+        if (pulled_or.GetStatus().GetCode() ==
+            StatusCode::kMemoryLimitExceeded) {
+          auto retry_or =
+              HandleFailedPullOom(id, task, ops, pulled_or.GetStatus());
+          if (!retry_or.HasValue()) {
+            return abort_worker(retry_or.GetStatus());
+          }
+          if (!retry_or.Value()) {
+            return finish_worker();
+          }
+          if (!task.refill.Empty()) {
+            const Status fl =
+                FlushWorkerRefill(id, task, suffix_ops, &exhausted);
+            if (!fl.ok()) return abort_worker(fl);
+            task.refill.ReleaseAll();
+            task.refill_out_tile.Reset();
+            task.refill_out_arena.ReleaseAll();
+          }
+          return !stop.load(std::memory_order_acquire);
+        }
+        return abort_worker(pulled_or.GetStatus());
+      }
+      task.retry_pull = false;
+      task.grow_retried = false;
+      task.parallel_pull_retries = 0;
+      if (!pulled_or.Value()) {
+        task.source_eof = !skipped;
+        if (!parallel_pull) stop.store(true, std::memory_order_release);
+        return finish_worker();
+      }
+      stage->source->RecordObservedRows(
+          static_cast<uint64_t>(task.batch.Size()));
+
+      if (!task.batch.Empty() && refill_prefix_code.has_value()) {
+        BatchFrame prefix_frame{ctx,         prefix_ops,    &task.arena,
+                                &task.batch, &task.scratch, &exhausted};
+        refill_prefix_code->Run(&prefix_frame, kBatchCalls);
+        if (!prefix_frame.status.ok()) {
+          return abort_worker(prefix_frame.status);
+        }
+      }
+
+      bool dispatched_to_sink = false;
+      if (!task.batch.Empty()) {
+        if (task.refill.Empty() && task.batch.Size() >= refill_threshold) {
+          const Status st = DispatchRefillSuffix(
+              id, suffix_ops, task.arena, task.batch, task.scratch, &exhausted);
+          if (!st.ok()) return abort_worker(st);
+          dispatched_to_sink = true;
+        } else {
+          auto buf_or = task.refill.AppendOrNeedsFlush(task.batch);
+          if (!buf_or.HasValue()) return abort_worker(buf_or.GetStatus());
+          if (buf_or.Value()) {
+            if (task.refill.BufferedRows() >= refill_threshold) {
+              const Status fl =
+                  FlushWorkerRefill(id, task, suffix_ops, &exhausted);
+              if (!fl.ok()) return abort_worker(fl);
+              dispatched_to_sink = true;
+            }
+          } else {
+            if (!task.refill.Empty()) {
+              const Status fl =
+                  FlushWorkerRefill(id, task, suffix_ops, &exhausted);
+              if (!fl.ok()) return abort_worker(fl);
+              dispatched_to_sink = true;
+            }
+            bool rebuffered = false;
+            if (!exhausted && task.batch.Size() < refill_threshold &&
+                TileRefillBuffer::CanBufferTile(task.batch)) {
+              auto retry_buf = task.refill.AppendOrNeedsFlush(task.batch);
+              if (!retry_buf.HasValue()) {
+                return abort_worker(retry_buf.GetStatus());
+              }
+              rebuffered = retry_buf.Value();
+            }
+            if (!exhausted && !rebuffered) {
+              const Status st =
+                  DispatchRefillSuffix(id, suffix_ops, task.arena, task.batch,
+                                       task.scratch, &exhausted);
+              if (!st.ok()) return abort_worker(st);
+              dispatched_to_sink = true;
+            }
+          }
+        }
+      }
+
+      if (exhausted) {
+        task.early_stop = true;
+        stop.store(true, std::memory_order_release);
+        return finish_worker();
+      }
+
+      // Amortized spill / peer-reclaim safe point.
+      if (dispatched_to_sink || ((tile_idx & (kCancelCheckStride - 1U)) ==
+                                 (kCancelCheckStride - 1U))) {
+        const uint64_t req_epoch =
+            dop > 1
+                ? reclaim_signal.requested_epoch.load(std::memory_order_acquire)
+                : 0;
+        const bool peer_spill =
+            dop > 1 && req_epoch != task.handled_spill_epoch;
+        if (ctx->grant.SpillRequested() || peer_spill) {
+          if (!task.refill.Empty()) {
+            const Status fl =
+                FlushWorkerRefill(id, task, suffix_ops, &exhausted);
+            if (!fl.ok()) return abort_worker(fl);
+          }
+          task.batch.Reset();
+          task.scratch.Reset();
+          task.arena.ReleaseAll();
+          task.refill.ReleaseAll();
+          task.refill_out_tile.Reset();
+          task.refill_out_arena.ReleaseAll();
+          for (const auto& op : ops) op->ReleaseScratch();
+          const Status rec_st = ctx->Reclaim(
+              *stage->sink, dop > 1 ? std::optional{id} : std::nullopt);
+          if (!rec_st.ok()) return abort_worker(rec_st);
+          if (peer_spill) {
+            task.handled_spill_epoch = req_epoch;
+            reclaim_signal.NotifyCompleted();
+          }
+          if (exhausted) {
+            task.early_stop = true;
+            stop.store(true, std::memory_order_release);
+            return finish_worker();
+          }
+        }
+      }
+    }
+
+    if (stop.load(std::memory_order_acquire)) {
+      return finish_worker();
+    }
+    return true;
+  }
+
   StatusOr<bool> Resume(size_t id) {
-    if (stop.load(std::memory_order_acquire)) return false;
     StageTask& task = tasks[id];
     if (ctx->subquery_executor && !task.eval)
       task.eval =
           std::make_unique<PipelineEvaluationContext>(ctx, shared.get());
     ScopedThreadEvaluationContext eval_guard(task.eval.get());
     auto& ops = dop == 1 ? active_ops : chains[id];
+    if (refill_enabled) {
+      return ResumeMorselRefill(id, task, ops);
+    }
+    if (stop.load(std::memory_order_acquire)) return false;
     bool exhausted = false;
     BatchFrame frame{ctx,
                      ops,
@@ -2410,7 +2822,7 @@ struct StageFrame {
                      &stop};
     PipelineWeights weights;
     if (weighted) frame.weights = &weights;
-    frame.remaining = 32;
+    frame.remaining = kMorselTileQuantum;
     frame.retry_pull = &task.retry_pull;
     frame.grow_retried = &task.grow_retried;
     if (dop > 1) {
@@ -2424,71 +2836,7 @@ struct StageFrame {
       if (!frame.failed_pull ||
           frame.status.GetCode() != StatusCode::kMemoryLimitExceeded)
         return frame.status;
-      if (dop > 1) {
-        constexpr size_t kMaxParallelPullRetries = 64;
-        if (task.parallel_pull_retries >= kMaxParallelPullRetries) {
-          return frame.status;
-        }
-        task.batch.Reset();
-        task.scratch.Reset();
-        task.arena.ReleaseAll();
-        if (task.eval) task.eval->ClearCache();
-        for (const auto& op : ops) op->ReleaseScratch();
-        const uint64_t prev_done = reclaim_signal.CompletedEpoch();
-        const uint64_t cur_req =
-            reclaim_signal.requested_epoch.load(std::memory_order_acquire);
-        const uint64_t target_req = (task.parallel_pull_retries == 0 ||
-                                     task.handled_spill_epoch == cur_req)
-                                        ? reclaim_signal.Request()
-                                        : cur_req;
-        RETURN_IF_FAIL(ctx->Reclaim(
-            *stage->sink, id, PipelineContext::ReclaimCause::kFailedPull));
-        task.handled_spill_epoch = target_req;
-        reclaim_signal.NotifyCompleted();
-        ++task.parallel_pull_retries;
-        if (task.parallel_pull_retries > 1) {
-          RETURN_IF_FAIL(ctx->CheckCancelled());
-          reclaim_signal.WaitForProgress(prev_done);
-        }
-        return !stop.load(std::memory_order_acquire);
-      }
-      const bool can_grow =
-          !task.grow_retried && !task.retry_pull &&
-          ctx->grant.AllowAutoGrow() && !ctx->grant.Unlimited() &&
-          !ctx->grant.SpillRequested() && !ctx->grant.IsBudgetUnderPressure() &&
-          !ProcessMemoryBudget::Global().AlwaysSpillEnabled() &&
-          ProcessMemoryBudget::Global().OpMemoryOverrideBytes() == 0;
-      if (can_grow) {
-        const size_t minimum = stage->sink->MinWorkerBudgetBytes();
-        const size_t cur = ctx->grant.GrantedBytes();
-        const size_t grow =
-            std::max(minimum, std::min<size_t>(cur, size_t{64} << 20));
-        if (grow > 0 && ctx->grant.TryGrow(grow)) {
-          task.grow_retried = true;
-          task.batch.Reset();
-          task.scratch.Reset();
-          task.arena.ReleaseAll();
-          if (task.eval) task.eval->ClearCache();
-          for (const auto& op : ops) op->ReleaseScratch();
-          return true;
-        }
-      }
-      if (task.retry_pull) return frame.status;
-      task.retry_pull = true;
-      task.batch.Reset();
-      task.scratch.Reset();
-      task.arena.ReleaseAll();
-      if (task.eval) task.eval->ClearCache();
-      for (const auto& op : ops) op->ReleaseScratch();
-      if (task.grow_retried) {
-        RETURN_IF_FAIL(stage->sink->OnSpillRequested(ctx));
-        ctx->ReturnUnusedGrant(stage->sink->MinWorkerBudgetBytes());
-      } else {
-        RETURN_IF_FAIL(
-            ctx->Reclaim(*stage->sink, std::nullopt,
-                         PipelineContext::ReclaimCause::kFailedPull));
-      }
-      return true;
+      return HandleFailedPullOom(id, task, ops, frame.status);
     }
     task.early_stop = exhausted;
     task.source_eof = frame.source_eof;
@@ -2748,8 +3096,10 @@ Status PipelineRunner::ExecuteBlockingStages(
               return Status::kSuccess;
             },
             "pipeline stage task out of memory");
-        if (!slot.status.ok())
+        if (!slot.status.ok()) {
+          frame.failed.store(true, std::memory_order_release);
           frame.stop.store(true, std::memory_order_release);
+        }
         if (!again) {
           if (frame.parallel_pull && frame.stage->source) {
             frame.stage->source->ReleaseParallelWorker(job->lane);
@@ -2761,6 +3111,9 @@ Status PipelineRunner::ExecuteBlockingStages(
           slot.batch.Reset();
           slot.scratch.Reset();
           slot.arena.ReleaseAll();
+          slot.refill.ReleaseAll();
+          slot.refill_out_tile.Reset();
+          slot.refill_out_arena.ReleaseAll();
           slot.eval.reset();
           if (frame.dop > 1) frame.chains[job->lane].clear();
         }
@@ -5573,6 +5926,10 @@ std::string PipelineRunner::ExplainPipeline() const {
     oss << " fanout_groups=" << m.multi_consumer_fanout_groups
         << " fanout_branches=" << m.multi_consumer_fanout_branches;
   }
+  if (m.morsel_refill_flushes > 0) {
+    oss << " morsel_refills=" << m.morsel_refill_flushes << "/"
+        << m.morsel_refill_tiles_coalesced;
+  }
   oss << " legacy_source_ms=" << m.legacy_source_ms
       << " jit_compiles=" << m.jit_compiles
       << " jit_compile_ms=" << m.jit_compile_ms
@@ -5681,6 +6038,10 @@ void PipelineRunner::Dump(std::ostream& output, int indent) const {
   if (m.multi_consumer_fanout_groups > 0) {
     output << " fanout_groups=" << m.multi_consumer_fanout_groups
            << " fanout_branches=" << m.multi_consumer_fanout_branches;
+  }
+  if (m.morsel_refill_flushes > 0) {
+    output << " morsel_refills=" << m.morsel_refill_flushes << "/"
+           << m.morsel_refill_tiles_coalesced;
   }
   output << " legacy_source_ms=" << m.legacy_source_ms
          << " jit_compiles=" << m.jit_compiles
